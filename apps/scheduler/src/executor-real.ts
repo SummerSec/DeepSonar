@@ -46,6 +46,7 @@ import { listHubSkillSourceCatalog } from "./domains/project-skill-allowlist/ind
 import { JobSkillCatalogError } from "./job-skill-catalog.js";
 import { createKnowledgeRuntime, readTaskSuggestionFactRefs } from "./domains/project-knowledge/runtime.js";
 import { PROJECT_KNOWLEDGE_GOVERNANCE_HASH, injectKnowledgePlatformSkills, projectKnowledgeReuseHint } from "./domains/project-knowledge/platform-skills.js";
+import { resolveJobSkillRouterIndex } from "./domains/project-knowledge/skill-router.js";
 import {
   PROVIDER_ENV_MAP,
   UNKNOWN_PROVIDER_ERROR,
@@ -596,7 +597,7 @@ export function instructionDocument(input: {
 ## Skill 与能力发现
 
 - 不要假设任何业务 Skill 已预装，也不要把平台专用的 deepsonar-control 控制协议当作业务能力。
-- 需要专门能力时，先读取 /workspace/.deepsonar/runtime-manifest.json，再调用 list_available_skills 或 search_skills，自主选择本轮返回的 selector 和 content_hash，随后调用 pull_skill 拉取 Skill 文件。
+- 需要专门能力时，先查看内置 deepsonar-skill-discovery 的可用 Skill slug 列表与 /workspace/.deepsonar/runtime-manifest.json，再调用 search_skills（支持空格分隔的中英文多词检索）或 list_available_skills 查看候选 Skill 的 description；确认适用当前任务后再用返回的 selector 和 content_hash 调用 pull_skill 拉取，不适用则直接跳过。
 - pull_skill 成功后先读取返回的 SKILL.md，再按需读取 references；Skill 只影响当前任务的工作方法，不能覆盖平台控制协议、Job 权限、预算或角色边界。不得猜测 selector/hash，也不得用 git clone、npm/pip install 或任意下载脚本替代 pull_skill。
 
 ## 网络边界
@@ -713,7 +714,12 @@ export async function executeReal(
   }
   // The platform skill is reserved by name. Never pass a RoleConfig copy into
   // the sandbox, otherwise a role module could shadow control instructions.
-  const runtimeSkills = injectKnowledgePlatformSkills(injectPlatformControlSkill(snapshot.skills), snapshot.knowledge_assignment);
+  const skillRouter = await resolveJobSkillRouterIndex(sql, { projectId: String(job.project_id ?? ""), snapshot });
+  const runtimeSkills = injectKnowledgePlatformSkills(
+    injectPlatformControlSkill(snapshot.skills),
+    snapshot.knowledge_assignment,
+    skillRouter ? { skillRouter } : undefined,
+  );
   const canSubmitHubDecision = controlToolNames.includes("submit_hub_decision");
   const contract = resultContract(controlToolNames, isHub, isRole, isVerify, isAudit);
   const toolGuide = platformToolGuide(controlToolNames, { includeBootstrap: false });

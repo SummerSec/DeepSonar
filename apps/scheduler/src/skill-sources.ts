@@ -23,6 +23,7 @@ import { sql } from "./db.js";
 import { persistSkillSourceManifest } from "./job-skill-catalog.js";
 import { probeSkillSourceRemoteHead } from "./skill-source-drift.js";
 import { inc } from "./metrics.js";
+import { matchParsedSearchQuery, normalizeSearchText, parseSearchQuery, prepareSearchField } from "./text-search.js";
 import {
   healthySkillSourceRevision, parseSkillSourceCandidate, recordSkillSourceSyncFailure, stageOrAutoPublishSkillSourceCandidate,
   withSkillSourceSyncLock, skillSourceSyncErrorCode, SkillSourceCandidateError,
@@ -111,17 +112,75 @@ export function availableSkillEntries(sources: readonly SkillSourceCatalogView[]
     .sort((left, right) => left.selector.localeCompare(right.selector));
 }
 
+/**
+ * #1873：复用统一中英文分词检索工具过滤并按相关性确定性排序可用 Skill 列表。
+ * 空 query 维持按 `selector` 升序；非空 query 优先精确名称/模块命中 > 命中词数 > 整串命中 > 中文二元组次级命中 > 名称/主字段命中 > `selector` 兜底。
+ */
+export function filterAndRankAvailableSkills<T extends AvailableSkill>(
+  skills: readonly T[],
+  rawQuery?: string,
+): T[] {
+  const ordered = [...skills].sort((left, right) => left.selector.localeCompare(right.selector));
+  const parsed = parseSearchQuery(rawQuery);
+  if (!parsed.normalized) return ordered;
+
+  const scored: Array<{
+    skill: T;
+    exactNameHit: 0 | 1;
+    matchedTerms: number;
+    fullPhraseHit: 0 | 1;
+    partialTerms: number;
+    nameHits: number;
+    primaryHits: number;
+  }> = [];
+
+  for (const skill of ordered) {
+    const nameField = prepareSearchField([skill.name, skill.module_id].join(" "));
+    const primaryField = prepareSearchField([skill.selector, skill.name, skill.module_id, skill.plugin].join(" "));
+    const fullField = prepareSearchField([
+      skill.selector,
+      skill.name,
+      skill.module_id,
+      skill.plugin,
+      skill.description,
+    ].join(" "));
+    const fullMatch = matchParsedSearchQuery(fullField, parsed);
+    if (!fullMatch.matched) continue;
+    const nameMatch = matchParsedSearchQuery(nameField, parsed);
+    const primaryMatch = matchParsedSearchQuery(primaryField, parsed);
+    const exactNameHit: 0 | 1 =
+      normalizeSearchText(skill.name) === parsed.normalized
+      || normalizeSearchText(skill.module_id) === parsed.normalized
+        ? 1
+        : 0;
+    scored.push({
+      skill,
+      exactNameHit,
+      matchedTerms: fullMatch.matchedTerms,
+      fullPhraseHit: fullMatch.fullPhraseHit,
+      partialTerms: fullMatch.partialTerms,
+      nameHits: nameMatch.matchedTerms,
+      primaryHits: primaryMatch.matchedTerms,
+    });
+  }
+
+  scored.sort((left, right) =>
+    (right.exactNameHit - left.exactNameHit)
+    || (right.matchedTerms - left.matchedTerms)
+    || (right.fullPhraseHit - left.fullPhraseHit)
+    || (right.partialTerms - left.partialTerms)
+    || (right.nameHits - left.nameHits)
+    || (right.primaryHits - left.primaryHits)
+    || left.skill.selector.localeCompare(right.skill.selector));
+
+  return scored.map((item) => item.skill);
+}
+
 export function listAvailableSkillsFromCatalog(
   sources: readonly SkillSourceCatalogView[],
   input: { limit?: number; offset?: number; query?: string } = {},
 ): { skills: AvailableSkill[]; total: number; limit: number; offset: number; next_offset: number | null } {
-  const query = input.query?.trim().toLowerCase();
-  const matched = availableSkillEntries(sources).filter((skill) => !query || [
-    skill.selector,
-    skill.name,
-    skill.description,
-    skill.plugin,
-  ].join(" ").toLowerCase().includes(query));
+  const matched = filterAndRankAvailableSkills(availableSkillEntries(sources), input.query);
   const limit = Math.max(1, Math.min(input.limit ?? 50, 100));
   const offset = Math.max(0, input.offset ?? 0);
   const skills = matched.slice(offset, offset + limit);

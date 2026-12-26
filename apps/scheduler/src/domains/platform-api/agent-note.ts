@@ -59,11 +59,25 @@ export function buildKnowledgeReadNote(allowedOperationIds: readonly string[], h
   return "按需阅读并结合当前任务继续执行；无需提交 record_knowledge_feedback 评价。";
 }
 
-export function buildSkillCatalogNote(allowedOperationIds: readonly string[]): string {
-  if (allowedOperationIds.includes("pull_skill")) {
-    return "列表与检索仅返回 Skill 元数据且不计为使用；按需复制 selector 与 content_hash 调用 pull_skill 拉取 SKILL.md 与关联文件后再决定是否采用。";
+export function buildSkillCatalogNote(
+  allowedOperationIds: readonly string[],
+  options?: { readonly total?: number },
+): string {
+  const hasPull = allowedOperationIds.includes("pull_skill");
+  if (options?.total === 0) {
+    if (!hasPull) {
+      return "本次未命中可用 Skill 且当前未授权 pull_skill；继续当前编排或任务。";
+    }
+    const browseOps = [
+      allowedOperationIds.includes("search_skills") ? "search_skills" : "",
+      allowedOperationIds.includes("list_available_skills") ? "list_available_skills" : "",
+    ].filter(Boolean).join(" / ");
+    return `本次未命中可用 Skill（不计为使用）；可更换关键词调用 ${browseOps || "search_skills"}，无适用 Skill 则直接继续当前任务，不得猜测 selector 调用 pull_skill。`;
   }
-  return "当前未授权 pull_skill，仅参考返回的 Skill 摘要继续当前编排或任务。";
+  if (hasPull) {
+    return "列表与检索仅返回 Skill 元数据与 description 且不计为使用；先核对返回条目的 description 判断是否适用当前任务，仅确认适用时再复制 selector 与 content_hash 调用 pull_skill 拉取 SKILL.md 与关联文件，不适用则跳过并继续当前任务。";
+  }
+  return "当前未授权 pull_skill，先核对返回条目的 description 仅作编排参考，继续当前任务。";
 }
 
 export function buildPullSkillNote(allowedOperationIds: readonly string[], hasUsageRef = true): string {
@@ -127,8 +141,10 @@ export const AGENT_OPERATION_NEXT_ACTION_NOTES: Readonly<Record<string, Operatio
     hasOp(ctx, "list_available_skills") || hasOp(ctx, "search_skills")
       ? "已获取可信 Skill 来源摘要；如需查看具体 Skill 请调用 list_available_skills 或 search_skills，否则继续编排决策。"
       : buildHubCatalogNextStep(ctx, "可信 Skill 来源摘要"),
-  list_available_skills: (ctx) => buildSkillCatalogNote(ctx.allowedOperationIds),
-  search_skills: (ctx) => buildSkillCatalogNote(ctx.allowedOperationIds),
+  list_available_skills: (ctx) =>
+    buildSkillCatalogNote(ctx.allowedOperationIds, { total: typeof ctx.body.total === "number" ? ctx.body.total : undefined }),
+  search_skills: (ctx) =>
+    buildSkillCatalogNote(ctx.allowedOperationIds, { total: typeof ctx.body.total === "number" ? ctx.body.total : undefined }),
   pull_skill: (ctx) => buildPullSkillNote(ctx.allowedOperationIds, typeof ctx.body.usage_ref === "string"),
   list_capabilities: (ctx) =>
     hasOp(ctx, "describe_capability")

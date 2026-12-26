@@ -16,15 +16,30 @@ test("platform discovery cannot be overridden and ordinary Jobs do not receive g
   assert.ok(!skills.some((skill) => skill.name === "deepsonar-project-knowledge"));
 });
 
-test("ordinary Jobs receive a bounded reuse pointer while independent and governance Jobs remain isolated", () => {
+test("ordinary Jobs receive a bounded reuse pointer while independent and governance Jobs remain isolated on Memory and unified on Skills", () => {
   const entries = [{ kind: "memory", title: "private title" }, { kind: "skill", title: "private skill title" }];
+  const memoryOnly = [{ kind: "memory", title: "private title" }];
   const snapshot = { project_knowledge_catalog: { entries, hash: sha256(canonical(entries)) },
     platform_tools: ["search_project_knowledge", "read_project_knowledge", "search_skills", "pull_skill"] };
   const hint = projectKnowledgeReuseHint(snapshot, "audit");
   assert.match(hint, /1 条项目 Memory、1 条项目 Skill/);
+  assert.match(hint, /description 判断是否适用/);
   assert.match(hint, /usage_ref/);
   assert.ok(!hint.includes("private"));
-  for (const type of ["report", "verify_finding", "independent_review"]) assert.equal(projectKnowledgeReuseHint(snapshot, type), "");
+  for (const type of ["report", "verify_finding", "independent_review", "goal_dispatcher"]) {
+    // 项目 Memory 对盲审/报告/目标调度仍严格隔离
+    assert.equal(projectKnowledgeReuseHint({
+      ...snapshot,
+      project_knowledge_catalog: { entries: memoryOnly, hash: sha256(canonical(memoryOnly)) },
+    }, type), "");
+    // 业务 Skill 采用与普通 Agent 统一的发现路由指引，且绝不提及 Memory 或 search_project_knowledge
+    const skillOnlyHint = projectKnowledgeReuseHint(snapshot, type);
+    assert.match(skillOnlyHint, /1 条项目 Skill/);
+    assert.match(skillOnlyHint, /search_skills\/pull_skill/);
+    assert.equal(skillOnlyHint.includes("Memory"), false);
+    assert.equal(skillOnlyHint.includes("search_project_knowledge"), false);
+    assert.ok(!skillOnlyHint.includes("private"));
+  }
   assert.equal(projectKnowledgeReuseHint({ ...snapshot, knowledge_assignment: {} }, "test"), "");
   assert.equal(projectKnowledgeReuseHint({ ...snapshot, platform_tools: [] }, "audit"), "");
   assert.equal(projectKnowledgeReuseHint({ ...snapshot, project_knowledge_catalog: { entries, hash: "invalid" } }, "audit"), "");
@@ -197,11 +212,16 @@ test("#1849 projectKnowledgeReuseHint surfaces verified numeric-only external sk
     platform_tools: ["pull_skill"],
     job_skill_catalog: jobSkillCatalog,
   }, "audit", projectId), "");
+  // #1873：report / verify_finding / independent_review / goal_dispatcher 获准外部 Skill 时采用与普通 Agent 相同的路由指引（仍不泄露 Memory 与自由文本）
   for (const type of ["verify_finding", "independent_review", "report", "goal_dispatcher"]) {
-    assert.equal(projectKnowledgeReuseHint({
+    const unified = projectKnowledgeReuseHint({
       platform_tools: ["search_skills", "list_available_skills", "pull_skill"],
       job_skill_catalog: jobSkillCatalog,
-    }, type, projectId), "");
+    }, type, projectId);
+    assert.match(unified, /0 条项目 Skill，以及 2 个外部 Skill 源（共 25 个冻结模块）/);
+    assert.match(unified, /description 判断是否适用/);
+    assert.equal(unified.includes("Memory"), false);
+    assert.equal(unified.includes(adversarialName), false);
   }
   assert.equal(projectKnowledgeReuseHint({
     knowledge_assignment: {},

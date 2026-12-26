@@ -1,7 +1,7 @@
 # 10 安全与信任边界
 
-> 状态：**as-built**（#741；#767/#775/#1768 同步）。标出用户、模型、执行环境、镜像、导入包和设备之间的信任边界及跨界校验点。
-> 同步日期：2026-12-25
+> 状态：**as-built**（#741；#767/#775/#1768/#1873 同步）。标出用户、模型、执行环境、镜像、导入包和设备之间的信任边界及跨界校验点。
+> 同步日期：2026-12-26
 
 DeepSonar 把用户输入、模型输出、第三方镜像、导入包、设备和外部 Provider 都当作不可信或可能失效的边界对象。Scheduler 是可信执行内核，持有最小必要的控制权；PostgreSQL、Canvas、Evidence 和 Sandbox 各自保存不同真相。安全设计事实见 [DESIGN.md](../../DESIGN.md)、[DEVICE_ACCESS.md](../DEVICE_ACCESS.md) 和 [AI_NATIVE_TRUSTED_KERNEL.md](../AI_NATIVE_TRUSTED_KERNEL.md)。
 
@@ -79,6 +79,10 @@ accepted human/完成与人工等待不替换，Agent 的 platform_blocker/busin
 既有控制面 live A 的授权事实保持，不额外伪造历史批准，不在 sync 自动发布 B。手动/boot/周期及多实例入口共享同源 session advisory lock，长 clone 不持有业务行事务，不阻塞撤信任/禁用；stage 短事务锁 source 后复核捕获身份与 AbortSignal，失效结果不能落入新配置或重建后的同 ID source。系统审计在显式事务内失败会回滚发布/selector heal，禁止先报批准成功。
 
 新 Job 只冻结已批准 A；旧 Job 只读取各自 CAS 并重验当前 source/project epoch，不用当前 live B 指针拒绝旧 A，也不改 manifest、Job snapshot、token 或 epoch 来掩盖身份错误。候选与新鲜度观察全部排除授权 hash；pending/陈旧 warning 不改变 scope 或运行权限。只有有效 live 的同 hash 健康核验可更新 live 成功时间，候选 B 的成功检查不能给 A “续鲜”；从未成功的监控值明确 unknown/+Inf，失败仅保留安全有限类别。权限/API 细则见[候选审批](09-interface-specs.md#全局-skill-源候选审批960)，数据归属见[已批准与候选](08-data-architecture.md#skill-源已批准目录与候选960)。本次只做源码/接线静态核对，真实 PG/HTTP/并发回归尚待最终 Actions。
+
+### 混合 Skill 路由的受检 slug 边界（#1873）
+
+获授权非 `trial` Job 的 `deepsonar-skill-discovery` frontmatter `description` 仅允许注入经严格机器正则校验的 ASCII kebab-case `slug` 清单（`^[a-z0-9]+(?:-[a-z0-9]+)*$`、单 slug 不超过 64 字符、整段 `description` 不超过 1024 UTF-16 码元并按完整 slug 截断，核对日期 2026-12-26，见[skill-router.ts](../../apps/scheduler/src/domains/project-knowledge/skill-router.ts)），保持 YAML 1.2 plain scalar 安全且严禁注入自由文本描述、标题或正文。官方源与第三方可信源、以及所有获授权非 `trial` Job 适用同一边界与实时撤权；目录或 CAS 异常 fail closed 退化为纯发现指引，`trial` 与未授权 Job 保持零清单；业务 Skill 正文仍只能经服务端 `pull_skill` 拉取，绝不预物化至沙箱文件系统。过程审计不记录原始查询词或 Skill 正文，审计写入失败仅告警，绝不阻塞业务调用或改写权限判定。
 
 ## 恢复与共享资源归属（#871/#874）
 
