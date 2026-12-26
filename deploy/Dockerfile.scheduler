@@ -2,6 +2,28 @@
 # 以原生内置 Lean 4 DeepSonar-Vulnology 验证内核，同时保持 linux/amd64 与 linux/arm64 一致。
 ARG SCHEDULER_NODE_BASE=node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 
+# 两个安装阶段共用清单，分别解析构建机和目标架构的原生依赖。
+FROM --platform=$BUILDPLATFORM scratch AS manifests
+WORKDIR /app
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY apps/scheduler/package.json apps/scheduler/package.json
+COPY apps/image-admission/package.json apps/image-admission/package.json
+COPY apps/web/package.json apps/web/package.json
+COPY packages/shared-types/package.json packages/shared-types/package.json
+COPY packages/runtime-manual-contract/package.json packages/runtime-manual-contract/package.json
+COPY packages/runtime-sandbox/package.json packages/runtime-sandbox/package.json
+
+# 只共享 TypeScript 产物。目标镜像继续自行安装依赖并运行原生验证。
+FROM --platform=$BUILDPLATFORM ${SCHEDULER_NODE_BASE} AS typescript
+WORKDIR /app
+COPY --from=manifests /app/ ./
+RUN corepack enable && pnpm install --frozen-lockfile --filter @deepsonar/scheduler...
+COPY apps/scheduler apps/scheduler
+COPY packages packages
+# docs-freshness.test.ts 与 apps/web 的文档守卫共用这个 .mjs（含类型声明）
+COPY agent-harness/doc-copy-guard.mjs agent-harness/doc-copy-guard.d.mts agent-harness/
+RUN pnpm -r --filter @deepsonar/shared-types --filter @deepsonar/runtime-manual-contract --filter @deepsonar/runtime-sandbox --filter @deepsonar/scheduler build
+
 FROM ${SCHEDULER_NODE_BASE} AS vulnology-builder
 ARG TARGETARCH
 ARG LEAN_VERSION=4.37.1
@@ -91,14 +113,7 @@ RUN if ls /usr/local/lib/lean-sysroot/lib/*.so* >/dev/null 2>&1; then \
 
 WORKDIR /app
 
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
-COPY apps/scheduler/package.json apps/scheduler/package.json
-COPY apps/image-admission/package.json apps/image-admission/package.json
-COPY apps/web/package.json apps/web/package.json
-COPY packages/shared-types/package.json packages/shared-types/package.json
-COPY packages/runtime-manual-contract/package.json packages/runtime-manual-contract/package.json
-COPY packages/runtime-sandbox/package.json packages/runtime-sandbox/package.json
-
+COPY --from=manifests /app/ ./
 RUN pnpm install --frozen-lockfile --filter @deepsonar/scheduler...
 
 COPY apps/scheduler apps/scheduler
@@ -106,13 +121,15 @@ COPY packages packages
 COPY database database
 COPY agent-harness/demo-repo agent-harness/demo-repo
 COPY --chmod=0444 agent-harness/official-skill-catalog.json agent-harness/official-skill-catalog.json
-# docs-freshness.test.ts 与 apps/web 的文档守卫共用这个 .mjs（含类型声明）
 COPY agent-harness/doc-copy-guard.mjs agent-harness/doc-copy-guard.d.mts agent-harness/smoke-vulnology-serve.mjs agent-harness/
 COPY deploy/runtime-image-registry.json deploy/runtime-image-registry.json
 COPY deploy/worker-register.mjs deploy/worker-register-contract.mjs deploy/
 
 # 生产制品（§12.1）：workspace 包 main/exports 指向 dist；start 先加载质量源码捕获 preload，再运行编译后的 index（不用 tsx）
-RUN pnpm -r --filter @deepsonar/shared-types --filter @deepsonar/runtime-manual-contract --filter @deepsonar/runtime-sandbox --filter @deepsonar/scheduler build
+COPY --from=typescript /app/apps/scheduler/dist apps/scheduler/dist
+COPY --from=typescript /app/packages/shared-types/dist packages/shared-types/dist
+COPY --from=typescript /app/packages/runtime-manual-contract/dist packages/runtime-manual-contract/dist
+COPY --from=typescript /app/packages/runtime-sandbox/dist packages/runtime-sandbox/dist
 RUN node --input-type=module -e 'await (await import("./apps/scheduler/dist/domains/skill-source/official-catalog-release.js")).readBundledOfficialCatalog()'
 # 使用编译后的 Scheduler 真实 VulnologyServeClient 离线冒烟常驻 `serve` 进程（CWE-125 正例 + CWE-362 反例）
 RUN node agent-harness/smoke-vulnology-serve.mjs
