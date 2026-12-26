@@ -76,6 +76,28 @@ const valuesFor = target => {
 export const resolvePlanValues = (target, currentValues, {channel} = {}) =>
   target.values ?? (target.values = resolvePlatformImageValues(target, currentValues, {channel}));
 
+const COMPLETED_DEPLOYMENT_BINDING_KEYS = ['root', 'projectName', 'postgresStorageHash', 'dockerIdentity'];
+
+/**
+ * Compare two deployment bindings when archiving a terminal journal (`complete`
+ * or `rollback_resumed`) before starting a new upgrade.
+ *
+ * Operators update Compose files to the target release before running
+ * `upgrade apply`, and may also add overlays or managed nodes between
+ * independent generations. Match the immutable deployment identity (same keys
+ * as `platform-upgrade-prune-host.mjs`) so Compose updates do not block
+ * archiving a finished generation, while in-flight recovery and
+ * `resume-rollback` still enforce full binding equality (including `composeHashes`).
+ */
+export function sameCompletedDeploymentBinding(prior, current) {
+  if (!prior || !current || typeof prior !== 'object' || typeof current !== 'object' || Array.isArray(prior) || Array.isArray(current)) {
+    return false;
+  }
+  return COMPLETED_DEPLOYMENT_BINDING_KEYS.every(
+    key => typeof prior[key] === 'string' && prior[key].length > 0 && prior[key] === current[key],
+  );
+}
+
 export function maintenanceHostAdapter(options = {}) {
   const root = resolve(options.directory ?? dirname(fileURLToPath(import.meta.url)));
   const recovery = resolve(root, '.upgrade'), envPath = resolve(root, '.env');
@@ -225,6 +247,66 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
       if (!/^[a-f0-9]{12,64}$/.test(id) || run(['inspect', '--format', '{{.Config.Image}}', id]).toString().trim() !== expected[imageKeys[i]]) throw new Error('platform image verification failed');
     }
   };
+  const waitSource = async ({state, saved, nodes, sourceTarget, preparing}) => {
+    const deadline = Date.now() + (options.readyTimeoutMs ?? 180000);
+    while (true) {
+      try {const value = health(); if (value.version === sourceTarget.version && (preparing ? value.maintenance_ready === true && value.upgrade_generation === saved.rollbackGeneration : value.ready === true)) break;} catch {}
+      if (Date.now() >= deadline) throw new Error('source readiness failed; preserve recorded activation boundary');
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    const maintenance = await adminScalar(state, {database: saved.source.database, sql: "SELECT to_regclass('public.platform_upgrade_state') IS NOT NULL"});
+    const configured = await source();
+    assertRollbackConnection(configured, saved);
+    for (const service of ['scheduler', 'image-admission']) {
+      const id = dc(['ps', '-q', service]).toString().trim();
+      if (!/^[a-f0-9]{12,64}$/.test(id)) throw new Error('rollback source container missing');
+      // pi-lens-ignore: unchecked-throwing-call-js
+      const entries = JSON.parse(run(['inspect', '--format', '{{json .Config.Env}}', id]).toString());
+      const urls = entries.filter(entry => entry.startsWith('DATABASE_URL='));
+      if (urls.length !== 1) throw new Error('rollback source database connection mismatch');
+      let url;
+      try {url = new URL(urls[0].slice('DATABASE_URL='.length));} catch {throw new Error('rollback source database connection mismatch');}
+      if (!['postgres:', 'postgresql:'].includes(url.protocol) || url.hostname !== configured.host) throw new Error('rollback source database connection mismatch');
+      assertRollbackConnection({role: decodeURIComponent(url.username), password: decodeURIComponent(url.password), database: decodeURIComponent(url.pathname.slice(1)), port: Number(url.port || 5432)}, saved);
+      const generations = entries.filter(entry => entry.startsWith('DEEPSONAR_UPGRADE_GENERATION='));
+      if (maintenance && (generations.length !== 1 || generations[0] !== `DEEPSONAR_UPGRADE_GENERATION=${saved.rollbackGeneration}`)) throw new Error('rollback source container generation mismatch');
+    }
+    const rows = await adminRows(state, {database: saved.source.database, sql: `SELECT
+(SELECT version FROM schema_meta WHERE id='global') AS schema_version,
+(SELECT claims_paused FROM global_settings WHERE id='global') AS claims_paused,
+(SELECT rolcanlogin FROM pg_roles WHERE rolname=${literal(saved.source.role)}) AS old_role_login,
+(SELECT rolcanlogin FROM pg_roles WHERE rolname=${literal(saved.rollbackRuntime.role)}) AS runtime_login,
+(SELECT rolsuper FROM pg_roles WHERE rolname=${literal(saved.rollbackRuntime.role)}) AS runtime_superuser
+${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM platform_upgrade_state p WHERE p.id='global'" : ''}`});
+    assertRollbackDatabase(rows[0], {state, saved, preparing, maintenance});
+    await verifyMaintenanceWeb({dc, webUrl: options.webUrl}); verifyContainers({target: sourceTarget});
+    if (saved.opensandbox?.managed) {
+      verifyOpenSandboxContainer({
+        dc, run,
+        expectedImage: saved.opensandbox.sourceImage,
+        expectedExecdImage: saved.opensandbox.sourceExecdImage,
+        expectedEgressImage: saved.opensandbox.sourceEgressImage,
+      });
+    }
+    await nodes.verify({generation: saved.rollbackGeneration, target: sourceTarget, active: !preparing});
+  };
+  const verifyResumedSource = async ({state, saved, nodes, sourceTarget}) => {
+    await waitSource({state, saved, nodes, sourceTarget, preparing: false});
+    const deadline = Date.now() + (options.readyTimeoutMs ?? 180000);
+    while (saved.registeredWorkerIds.length) {
+      const workers = await adminRows(state, {database: saved.source.database, sql: "SELECT id,platform_version,deployment_generation,status,protocol_version,(last_heartbeat_at>now()-interval '60 seconds') AS fresh FROM worker_nodes WHERE kind='remote'"});
+      if (saved.registeredWorkerIds.every(id => workers.some(worker => worker.id === id && worker.platform_version === sourceTarget.version && worker.deployment_generation === saved.rollbackGeneration && worker.status === 'online' && worker.protocol_version === 1 && worker.fresh === true))) break;
+      if (Date.now() >= deadline) throw new Error('source worker generation admission timeout');
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  };
+  const verifyRollbackResumed = async state => {
+    const saved = await secrets(state), nodes = await nodesFor(state);
+    const existing = await readSourceActivation({state, saved, scalar: input => adminScalar(state, input)});
+    if (!existing) throw new Error('rollback source activation missing; use resume-rollback for source repair');
+    const sourceTarget = {version: saved.source.values.DEEPSONAR_VERSION, values: saved.source.values};
+    await verifyResumedSource({state, saved, nodes, sourceTarget});
+  };
   const adapter = {
     async pruneGenerations() {
       const {runHostGenerationPrune, collectRuntimeDatabaseReferences} = await import('./platform-upgrade-prune-host.mjs');
@@ -236,8 +318,10 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
       await mkdir(recovery, {recursive: true, mode: 0o700}); await chmod(recovery, 0o700);
       await assertDirectoryDurability(root); await assertDirectoryDurability(recovery);
       // The independent OS-lock actor releases automatically when this process dies.
+      const lockPath = resolve(recovery, 'upgrade.lock');
+      if (typeof options.withLock === 'function') return options.withLock(lockPath, fn);
       const {withUpgradeLock} = await import('./platform-upgrade-lock.mjs');
-      return withUpgradeLock(resolve(recovery, 'upgrade.lock'), fn);
+      return withUpgradeLock(lockPath, fn);
     },
     readJournal: () => readPrivateJson(resolve(recovery, 'maintenance.json')),
     writeJournal: async state => {await mkdir(recovery, {recursive: true, mode: 0o700}); await chmod(recovery, 0o700); await durablePrivateWrite(resolve(recovery, 'maintenance.json'), JSON.stringify(state));},
@@ -580,11 +664,11 @@ UPDATE platform_upgrade_state SET phase='active' WHERE id='global'; COMMIT; SELE
         : startPeriodicBackup(saved.runtime, saved.candidateDatabase);
     },
     async verifyActive(state) {
+      const saved = await secrets(state);
       const actual = await adapter.inspectActivation(state); if (actual.status !== 'active' || actual.source_resumed) throw new Error('target active generation missing; use resume-rollback for source repair');
       const deadline = Date.now() + (options.readyTimeoutMs ?? 180000);
       while (true) {try {const result = health(); if (result.ready === true && result.version === state.target.version) break;} catch { /* Retry bounded startup. */ }
         if (Date.now() >= deadline) throw new Error('active readiness timeout'); await new Promise(resolve => setTimeout(resolve, 1000));}
-      const saved = await secrets(state);
       const workerDeadline = Date.now() + (options.readyTimeoutMs ?? 180000);
       while (saved.registeredWorkerIds.length) {
         const workers = await adminRows(state, {database: saved.candidateDatabase, sql: "SELECT id,platform_version,deployment_generation,status,protocol_version,(last_heartbeat_at > now()-interval '60 seconds') AS fresh FROM worker_nodes WHERE kind='remote'"});
@@ -606,7 +690,7 @@ UPDATE platform_upgrade_state SET phase='active' WHERE id='global'; COMMIT; SELE
     },
     async archiveCompleted(state) {
       if (state.status === 'complete') await adapter.verifyActive(state);
-      else if (state.status === 'rollback_resumed') await adapter.resumeRollback(state);
+      else if (state.status === 'rollback_resumed') await verifyRollbackResumed(state);
       else throw new Error('unfinished maintenance generation cannot be archived');
       await durableRename(resolve(recovery, 'maintenance.json'), resolve(recovery, `maintenance-${state.generation}.completed.json`));
     },
@@ -631,49 +715,6 @@ UPDATE platform_upgrade_state SET phase='active' WHERE id='global'; COMMIT; SELE
         // asserted over HTTP afterwards (health + version + schema), which is the stronger
         // check; do not reintroduce --wait here.
         dc(['up', '-d', '--no-deps', ...services]);
-      };
-      const waitSource = async preparing => {
-        const deadline = Date.now() + (options.readyTimeoutMs ?? 180000);
-        while (true) {
-          try {const value = health(); if (value.version === sourceTarget.version && (preparing ? value.maintenance_ready === true && value.upgrade_generation === saved.rollbackGeneration : value.ready === true)) break;} catch {}
-          if (Date.now() >= deadline) throw new Error('source readiness failed; preserve recorded activation boundary');
-          await new Promise(resolve => setTimeout(resolve, 1000));
-        }
-        const maintenance = await adminScalar(state, {database: saved.source.database, sql: "SELECT to_regclass('public.platform_upgrade_state') IS NOT NULL"});
-        const configured = await source();
-        assertRollbackConnection(configured, saved);
-        for (const service of ['scheduler', 'image-admission']) {
-          const id = dc(['ps', '-q', service]).toString().trim();
-          if (!/^[a-f0-9]{12,64}$/.test(id)) throw new Error('rollback source container missing');
-          // pi-lens-ignore: unchecked-throwing-call-js
-          const entries = JSON.parse(run(['inspect', '--format', '{{json .Config.Env}}', id]).toString());
-          const urls = entries.filter(entry => entry.startsWith('DATABASE_URL='));
-          if (urls.length !== 1) throw new Error('rollback source database connection mismatch');
-          let url;
-          try {url = new URL(urls[0].slice('DATABASE_URL='.length));} catch {throw new Error('rollback source database connection mismatch');}
-          if (!['postgres:', 'postgresql:'].includes(url.protocol) || url.hostname !== configured.host) throw new Error('rollback source database connection mismatch');
-          assertRollbackConnection({role: decodeURIComponent(url.username), password: decodeURIComponent(url.password), database: decodeURIComponent(url.pathname.slice(1)), port: Number(url.port || 5432)}, saved);
-          const generations = entries.filter(entry => entry.startsWith('DEEPSONAR_UPGRADE_GENERATION='));
-          if (maintenance && (generations.length !== 1 || generations[0] !== `DEEPSONAR_UPGRADE_GENERATION=${saved.rollbackGeneration}`)) throw new Error('rollback source container generation mismatch');
-        }
-        const rows = await adminRows(state, {database: saved.source.database, sql: `SELECT
-(SELECT version FROM schema_meta WHERE id='global') AS schema_version,
-(SELECT claims_paused FROM global_settings WHERE id='global') AS claims_paused,
-(SELECT rolcanlogin FROM pg_roles WHERE rolname=${literal(saved.source.role)}) AS old_role_login,
-(SELECT rolcanlogin FROM pg_roles WHERE rolname=${literal(saved.rollbackRuntime.role)}) AS runtime_login,
-(SELECT rolsuper FROM pg_roles WHERE rolname=${literal(saved.rollbackRuntime.role)}) AS runtime_superuser
-${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM platform_upgrade_state p WHERE p.id='global'" : ''}`});
-        assertRollbackDatabase(rows[0], {state, saved, preparing, maintenance});
-        await verifyMaintenanceWeb({dc, webUrl: options.webUrl}); verifyContainers({target: sourceTarget});
-        if (saved.opensandbox?.managed) {
-          verifyOpenSandboxContainer({
-            dc, run,
-            expectedImage: saved.opensandbox.sourceImage,
-            expectedExecdImage: saved.opensandbox.sourceExecdImage,
-            expectedEgressImage: saved.opensandbox.sourceEgressImage,
-          });
-        }
-        await nodes.verify({generation: saved.rollbackGeneration, target: sourceTarget, active: !preparing});
       };
       return resumeRollback({state, saved, scalar: input => adminScalar(state, input), rows: input => adminRows(state, input),
         saveJournal: adapter.writeJournal, saveSecrets: value => durablePrivateWrite(secretPath(state), JSON.stringify(value)),
@@ -715,21 +756,12 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
               restoreOpensandboxConfigFromGeneration: hasWorkerConfig ? state.generation : undefined,
               saved: {...saved, runtime: saved.rollbackRuntime, candidateDatabase: saved.source.database, workerToken: saved.rollbackWorkerToken},
             });
-            await waitSource(true);
+            await waitSource({state, saved, nodes, sourceTarget, preparing: true});
           }
         },
         start: startSource,
         startBackup: () => adapter.startActiveBackup(state, 'source'),
-        verify: async () => {
-          await waitSource(false);
-          const deadline = Date.now() + (options.readyTimeoutMs ?? 180000);
-          while (saved.registeredWorkerIds.length) {
-            const workers = await adminRows(state, {database: saved.source.database, sql: "SELECT id,platform_version,deployment_generation,status,protocol_version,(last_heartbeat_at>now()-interval '60 seconds') AS fresh FROM worker_nodes WHERE kind='remote'"});
-            if (saved.registeredWorkerIds.every(id => workers.some(worker => worker.id === id && worker.platform_version === sourceTarget.version && worker.deployment_generation === saved.rollbackGeneration && worker.status === 'online' && worker.protocol_version === 1 && worker.fresh === true))) break;
-            if (Date.now() >= deadline) throw new Error('source worker generation admission timeout');
-            await new Promise(resolve => setTimeout(resolve, 1000));
-          }
-        },
+        verify: () => verifyResumedSource({state, saved, nodes, sourceTarget}),
       });
     },
     async rollbackPreparing(state) {
@@ -811,7 +843,7 @@ export async function runHostMaintenance(action, options = {}) {
     }
     const prior = await io.readJournal();
     if (action === 'apply' && prior && ['complete', 'rollback_resumed'].includes(prior.status) && (prior.status === 'rollback_resumed' || (options.version && prior.requestedTarget !== options.version))) {
-      if (JSON.stringify(prior.binding) !== JSON.stringify(await io.deploymentBinding())) throw new Error('completed deployment binding mismatch');
+      if (!sameCompletedDeploymentBinding(prior.binding, await io.deploymentBinding())) throw new Error('completed deployment binding mismatch');
       await io.archiveCompleted(prior);
     }
     return runMaintenanceUpgrade(io, {action, target: options.version, approvedPlanHash: options.approvedPlanHash});
