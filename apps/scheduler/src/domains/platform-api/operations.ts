@@ -72,7 +72,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   pull_skill: {
     summary: "Pull one business Skill for the current Agent",
-    description: "Fetch the bounded Skill files for a selector returned by list_available_skills or search_skills. The content hash must match; the Agent then reads SKILL.md and any referenced files. Returns usage_ref and, when authorized for record_knowledge_feedback, a non-blocking feedback_hint — call record_knowledge_feedback only if you actually applied the Skill with checkable evidence (missing ratings stay unknown and never block completion). This does not install packages or grant platform permissions.",
+    description: "Fetch the bounded Skill files for a selector returned by list_available_skills or search_skills. The content hash must match; the Agent then reads SKILL.md and any referenced files. If SKILL.md frontmatter declares same-source requires/depends_on skills present in the same frozen catalog source, the response includes non-blocking required_skills metadata without auto-pulling or recording usage — inspect their descriptions and call pull_skill as needed. Returns usage_ref and, when authorized for record_knowledge_feedback, a non-blocking feedback_hint — call record_knowledge_feedback only if you actually applied the Skill with checkable evidence (missing ratings stay unknown and never block completion). This does not install packages or grant platform permissions.",
     readOnly: true,
     eventType: null,
   },
