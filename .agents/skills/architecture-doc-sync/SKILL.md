@@ -4,7 +4,7 @@ description: 在 DeepSonar 开发中，当功能域、API、schema、状态机�
 ---
 
 > 状态：**as-built（仓库开发 Skill）**。仅服务仓库文档同步，不得注入生产 Job，不授予任何 PR、tag、release、部署或外部操作权限。
-> 同步日期：2026-12-15
+> 同步日期：2026-12-26
 
 # Architecture Document Sync
 
@@ -24,6 +24,7 @@ description: 在 DeepSonar 开发中，当功能域、API、schema、状态机�
 | 工程规范或风险债务 | `11-engineering-specs.md`、`12-risks-and-tech-debt.md` |
 | 已定案的长期内核/数据/控制/准入取舍 | `docs/architecture/adr/`（决策改变时新增 ADR，**不得改写已采纳 ADR 的决策段**） |
 | 官方内置 Skill 目录变更 | `agent-harness/generate-official-skill-catalog.mjs`、`agent-harness/official-skill-catalog.json` 与 `apps/scheduler/src/domains/skill-source/official-catalog-release.ts` |
+| 内置角色提示词与角色能力边界 | `database/schema.sql`（`role_configs` 种子）、`apps/scheduler/src/schema-version.ts` 与 `docs/architecture/08-data-architecture.md` |
 | 顶层入口、索引与死代码收敛 | `docs/architecture/README.md`、`docs/README.md`、`DESIGN.md`（按边界同步 `AGENTS.md`） |
 
 ## 不可机检的语义规则
@@ -34,6 +35,7 @@ description: 在 DeepSonar 开发中，当功能域、API、schema、状态机�
 2. **不机械刷新同步日期**：`> 同步日期：YYYY-MM-DD` 表示最近一次事实核对；仅改措辞、链接或排版时不改日期。
 3. **ADR 如实溯源**：原决策日期未知时标注「原决策日期未核实」与回填日期；缺少历史讨论证据的替代方案标明为当前分析。
 4. **已完成不回流待办**：已落地能力留在 as-built，仅真实缺口、风险与暂缓设计记入风险文档。
+5. **内置角色提示词随新特性复审**：新增或调整特性、控制面工具或安全硬门时，必须评估 `database/schema.sql` 中全部 10 个内置角色提示词是否需要同步优化。无需修改时在交付摘要说明理由；确需修改时按 `/ste-zh` 与 `/humanizer-zh` 精炼（短句、无分号长链与过密顿号，保留全部契约与硬门），同步在当前基线上递增 `SCHEMA_VERSION` 并更新 `08-data-architecture.md` 与 `docs/architecture/README.md`，再运行 `pnpm ci:unit:verify-eligibility` / `pnpm ci:unit:migrations` / `pnpm ci:unit:management-skill` / `pnpm ci:unit:docs-freshness`。
 
 ## 验证与交付
 

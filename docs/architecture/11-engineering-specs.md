@@ -1,7 +1,7 @@
 # 11. 工程规范
 
 > 状态：**as-built（#741 PR 5 回填）**。本文记录当前仓库开发、验证和文档治理必须遵守的工程规则；实现冲突时以代码、schema、OpenAPI 和测试为准。
-> 同步日期：2026-12-24
+> 同步日期：2026-12-26
 
 本文是 DeepSonar 的开发规范视图。它把可重复的工程约束、测试分层、文档保鲜和发布前核查集中在一个位置；新架构事实以 [`docs/architecture/README.md`](README.md)、相关架构视图、追溯矩阵和 ADR 为准，`DESIGN.md`、`docs/README.md` 与其他专题文档提供摘要或专题证据。
 
@@ -222,6 +222,7 @@ Chrome Fuzz ARM64 的 CI/Release cache miss 构建前执行[受控宿主磁盘�
 | 上下文、约束、构件、运行时、部署、数据、接口或安全 | `02`–`10` 中的权威视图和受影响专题；每个视图文首状态/同步日期 |
 | 工程规范或风险边界 | 本文、`12-risks-and-tech-debt.md`，必要时更新 ADR 索引 |
 | 已定案的内核边界或长期取舍 | 相应 ADR；决策内容改变应新增 ADR，不能改写已采纳正文 |
+| 特性、工具或运行时变更影响角色指令 | 复审 `database/schema.sql` 中 10 个内置角色提示词；需优化时按 `/ste-zh` 与 `/humanizer-zh` 精炼，同步在当前基线上递增 `SCHEMA_VERSION` 并更新 `08-data-architecture.md` 与 `docs/architecture/README.md`；无需修改时在交付摘要写明理由 |
 | 顶层入口和专题状态 | `docs/architecture/README.md`、`docs/README.md`、`DESIGN.md` 及仓库入口，按仓库协作边界同步 |
 
 允许不更新文档的例外：局部实现未改变外部契约、架构边界、状态、不变量、测试接线和已有 as-built 描述。PR 必须写明核对过的文件及无需更新的理由；不能为了“保鲜”机械改同步日期。所有新架构文档前 12 行包含 `状态` 和 `同步日期：YYYY-MM-DD`，日期表示最近一次事实核对而不是编辑时间。
