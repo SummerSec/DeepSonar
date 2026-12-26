@@ -164,7 +164,7 @@ export function createPiShellOutputSpillExtension(env = process.env, options = {
         ? "\n\n[DeepSonar shell output spill] 输出已脱敏并截断：总计 "
           + totalChars + " 字符（" + totalBytes + " 字节，" + totalLines + " 行），"
           + "已省略中间 " + omittedChars + " 字符。脱敏后输出已保存至：" + spillPath
-          + "（仅当前沙箱会话有效，任务结束自动清理）\n请按需查看片段：sed -n '1,200p' '" + spillPath + "' 或 grep -n '<pattern>' '" + spillPath + "'\n\n"
+          + "（仅当前沙箱会话临时目录，正常结束时尝试清理）\n请按需查看片段：sed -n '1,200p' '" + spillPath + "' 或 grep -n '<pattern>' '" + spillPath + "'\n\n"
         : "\n\n[DeepSonar shell output spill] 输出已脱敏并截断：总计 "
           + totalChars + " 字符（" + totalBytes + " 字节，" + totalLines + " 行），"
           + "已省略中间 " + omittedChars + " 字符。脱敏输出落盘失败（" + spillDir
