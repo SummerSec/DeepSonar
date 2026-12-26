@@ -138,8 +138,8 @@ if (!testDatabaseUrl) {
         }
 
         // 未结清外部效果优先
-        const [attempt] = await sql`INSERT INTO job_attempts (job_id, attempt_no, status)
-          VALUES (${jobA}, 1, 'ended') RETURNING id`;
+        const [attempt] = await sql`INSERT INTO job_attempts (job_id, attempt_no, status, phase, finished_at)
+          VALUES (${jobA}, 1, 'succeeded', 'terminal', '2026-08-06 01:10Z') RETURNING id`;
         await sql`INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, status, replay_policy)
           VALUES (${attempt.id}, ${jobA}, 'eff-1', 'sandbox_command', 'effect_pending', 'never')`;
         assert.equal((await listOne()).unfinished_diagnostic.kind, "unsettled_effect");
