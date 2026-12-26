@@ -392,7 +392,7 @@ Barry 的全局 Git Skill 源通过既有 trusted + enabled 同步机制接入�
 `GET /projects/:id/skill-observability`（需 `projects:read` 与严格项目 scope，支持可选 `since`、`until`、`version`、`job_type`）与 `GET /jobs/:id` 附带的只读 `skill_observability` 用于解释业务 Skill 目录范围与加载环节证据，**不改 schema、不新增强制读取或重放**：
 
 - **目录范围分列**：分别返回 `project_skill_count`、`project_memory_count`、`external_source_count`、`external_module_count`、`snapshot_at` 与 `live_readable`（`true | false | "unknown"`）。项目 Skill 为 0 且外部来源非空时，`global_catalog_empty` 为 `false`。
-- **双分母与去重口径**：观察组占比（`business_skill_pulled_jobs / observed_group_jobs`）表示有业务 Skill 拉取记录的 Job 占比，不代表失败率或采用率；归档覆盖率（`archive_covered_jobs / total_jobs`）独立分母，缺失归档不等于未读。`business_skill_dedup_records` 按 `(job_id, attempt_id, selector, content_sha256)` 去重；无请求级审计证据时 `business_skill_request_count` 为 `null`（`unknown`），绝不等同去重记录数。
+- **双分母与去重口径**：观察组占比（`observed_group_pulled_jobs / observed_group_jobs`，其中分子严格限定在观察组交集内，`business_skill_pulled_jobs` 为全项目有业务 Skill 拉取记录的任务总数，含观察组外记录）表示有业务 Skill 拉取记录的 Job 占比，不代表失败率或采用率；归档覆盖率（`archive_covered_jobs / total_jobs`）独立分母，缺失归档不等于未读。`business_skill_dedup_records` 按 `(job_id, attempt_id, selector, content_sha256)` 去重；无请求级审计证据时 `business_skill_request_count` 为 `null`（`unknown`），绝不等同去重记录数。
 - **分类隔离与缺失值**：`project-memory:*`（`project_memory_records`）与内置控制说明（`builtin_instruction_reads`）单独分列，不计入业务 Skill。缺反馈时 `feedback_status` 为 `"unknown"`、`adoption_label` 为「未知」，绝不计作未采用；只有授权记录且无使用或失败证据时标「证据不足」。
 - **权限撤销与服务不可用**：无权或权限撤销返回 `403`，前端立即清空旧统计状态；服务不可用返回 `503`（Job 详情回退 `null`），前端明确展示「统计不可用（未知）」，绝不回填 `0`。
 
