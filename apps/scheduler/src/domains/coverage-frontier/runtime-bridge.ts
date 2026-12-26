@@ -85,10 +85,11 @@ export async function executeAgentListCoverageFrontier(input: {
   const parsed = ListCoverageFrontierPayload.safeParse(input.rawPayload ?? {});
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
+    const fieldPath = issue?.path.join(".") || undefined;
     throw new ControlInputError(
       "invalid_payload",
-      `list_coverage_frontier 参数不合法：${issue?.message ?? "invalid payload"}`,
-      issue?.path.join(".") || undefined,
+      `list_coverage_frontier 参数不合法${fieldPath ? `（${fieldPath}）` : ""}：${issue?.message ?? "invalid payload"}`,
+      fieldPath,
     );
   }
   const db = input.db ?? sql;

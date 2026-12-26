@@ -88,7 +88,7 @@ if (!testDatabaseUrl) {
     );
     await assert.rejects(
       executeAgentListCoverageFrontier({ canvasId: canvasCur, projectId: projectA, rawPayload: { scope: "global" } }),
-      (error: unknown) => error instanceof ControlInputError && error.code === "invalid_payload" && error.retryable && /scope/.test(error.message),
+      (error: unknown) => error instanceof ControlInputError && error.code === "invalid_payload" && error.retryable && error.path === "scope" && /scope/.test(error.message),
     );
     const projectPage = await executeAgentListCoverageFrontier({
       canvasId: canvasCur,
