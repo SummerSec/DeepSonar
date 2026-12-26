@@ -12,6 +12,14 @@ const release = yaml.parse(readFileSync(new URL("../.github/workflows/release.ym
 const resume = yaml.parse(readFileSync(new URL("../.github/workflows/release-resume.yml", import.meta.url), "utf8"));
 
 const jobs = release.jobs;
+const kaliSteps = jobs["kali-minimal"].steps;
+for (const arch of ["amd64", "arm64"]) {
+  const build = kaliSteps.find(step => step.id === `build-${arch}`);
+  const cache = "type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-" + arch;
+  assert.equal(build.with["cache-from"].trim(), cache);
+  assert.equal(build.with["cache-to"].trim(), `${cache},mode=max`, "Kali 发布只向各架构的镜像仓库写一次完整缓存");
+}
+
 assert.ok(jobs["release-publish"], "release.yml must publish in its own stage");
 assert.ok(jobs["release-writeback"], "release.yml must write back in its own stage");
 assert.equal(jobs.release, undefined, "the combined release job must be gone");

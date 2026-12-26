@@ -1235,12 +1235,8 @@ jobs:
           annotations: ${{ steps.meta.outputs.annotations }}
           provenance: false
           sbom: false
-          cache-from: |
-            type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-amd64
-            type=gha,scope=kali-minimal-amd64
-          cache-to: |
-            type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-amd64,mode=max
-            type=gha,mode=max,scope=kali-minimal-amd64
+          cache-from: type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-amd64
+          cache-to: type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-amd64,mode=max
       - name: Reclaim disk before arm64
         if: ${{ steps.resolve.outputs.skip != 'true' }}
         run: |
@@ -1262,12 +1258,8 @@ jobs:
           annotations: ${{ steps.meta.outputs.annotations }}
           provenance: false
           sbom: false
-          cache-from: |
-            type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-arm64
-            type=gha,scope=kali-minimal-arm64
-          cache-to: |
-            type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-arm64,mode=max
-            type=gha,mode=max,scope=kali-minimal-arm64
+          cache-from: type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-arm64
+          cache-to: type=registry,ref=${{ steps.release.outputs.image_name }}:buildcache-arm64,mode=max
       - name: Create multi-arch tags
         id: merge
         env:
