@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import Fastify from "fastify";
+import { PlatformRuntimeHandlerError } from "../platform-api/registry.js";
 import {
   CompletionPolicy,
   EmitFactDirectPayload,
@@ -19,11 +21,17 @@ import { factProposalToArtifact } from "../artifacts/model.js";
 import { hubDecisionRevisionFromState } from "../hub-orchestration/decision-revision.js";
 import { applyPlanObjectivePatch, type PersistedPlanObjective, type PlanExecutionState } from "../plan-protocol/objective.js";
 import {
+  COVERAGE_DEDUPE_HINT_MAX_CANVAS_IDS,
+  buildCoverageDedupeHint,
+  escapeCoverageLikePattern,
   evaluateCoverageCloseGateFromState,
   isPlanBudgetExhausted,
   isValidCoverageStatusTransition,
   summarizeCoverageStatusRows,
 } from "./model.js";
+import { listProjectCoverageFrontier, type CoverageDb } from "./store.js";
+import { executeAgentListCoverageFrontier, isBlindCoverageScope } from "./runtime-bridge.js";
+import { registerCanvasCoverageRoutes } from "./routes.js";
 
 const OBJECTIVE_ID = "00000000-0000-4000-8000-000000000101";
 const PLAN_JOB_ID = "00000000-0000-4000-8000-000000000102";
@@ -343,4 +351,274 @@ test("#1579 hubDecisionRevisionFromState reacts deterministically to coverage fr
     ],
   });
   assert.notEqual(revTransitioned, rev1);
+});
+
+test("#1849 P2-2 项目级共享覆盖面视图契约、LIKE 转义与跨画布去重提示", () => {
+  // scope="canvas"（默认）上限 100，禁止 q
+  assert.equal(ListCoverageFrontierPayload.safeParse({ status: "untested", limit: 100 }).success, true);
+  assert.equal(ListCoverageFrontierPayload.safeParse({ status: "untested", limit: 101 }).success, false);
+  assert.equal(ListCoverageFrontierPayload.safeParse({ q: "/api/" }).success, false);
+  // scope="project" 支持 q，上限 200，仍禁止 canvas_id / project_id / 未知 scope
+  assert.equal(ListCoverageFrontierPayload.safeParse({ scope: "project", q: "/api/orders", limit: 200 }).success, true);
+  assert.equal(ListCoverageFrontierPayload.safeParse({ scope: "project", limit: 201 }).success, false);
+  assert.equal(ListCoverageFrontierPayload.safeParse({ scope: "global" }).success, false);
+  assert.equal(ListCoverageFrontierPayload.safeParse({ scope: "project", project_id: "p1" }).success, false);
+  assert.equal(ListCoverageFrontierPayload.safeParse({ scope: "project", canvas_id: "c1" }).success, false);
+
+  // LIKE 通配符安全转义
+  assert.equal(escapeCoverageLikePattern("a%b_c\\d"), "a\\%b\\_c\\\\d");
+
+  // 跨画布去重提示截断 canvas_ids 上限、汇总真实五态并判定 already_covered
+  const manyCanvases = Array.from({ length: COVERAGE_DEDUPE_HINT_MAX_CANVAS_IDS + 5 }, (_, i) => `canvas-${i}`);
+  const hint = buildCoverageDedupeHint({
+    item_key: "GET /api/v1/users",
+    surface_kind: "endpoint",
+    canvas_count: manyCanvases.length,
+    canvas_ids: manyCanvases,
+    untested_count: 1,
+    in_progress_count: 2,
+    tested_count: 3,
+    blocked_count: 4,
+    ruled_out_count: 5,
+    latest_updated_at: "2026-12-26T00:00:00.000Z",
+  });
+  assert.equal(hint.canvas_count, COVERAGE_DEDUPE_HINT_MAX_CANVAS_IDS + 5);
+  assert.equal(hint.canvas_ids.length, COVERAGE_DEDUPE_HINT_MAX_CANVAS_IDS);
+  assert.deepEqual(hint.status_counts, {
+    untested: 1,
+    in_progress: 2,
+    tested: 3,
+    blocked: 4,
+    ruled_out: 5,
+    total: 15,
+  });
+  assert.equal(hint.already_covered, true);
+
+  const openOnlyHint = buildCoverageDedupeHint({
+    item_key: "POST /api/v1/login",
+    surface_kind: "endpoint",
+    canvas_count: 2,
+    canvas_ids: ["canvas-a", "canvas-b"],
+    untested_count: 2,
+    in_progress_count: 0,
+    tested_count: 0,
+    blocked_count: 0,
+    ruled_out_count: 0,
+  });
+  assert.equal(openOnlyHint.already_covered, false);
+
+  // 管理端项目级路由鉴权登记
+  assert.equal(requiredScopeForRoute("GET", "/projects/:id/coverage"), "tasks:read");
+});
+
+test("#1849 P2-2 listProjectCoverageFrontier 筛选、分页上限 200、项目级汇总与去重提示", async () => {
+  const projectId = "00000000-0000-4000-8000-000000000201";
+  const canvasA = "canvas-a";
+  const canvasB = "canvas-b";
+  const capturedQueries: Array<{ text: string; values: unknown[] }> = [];
+  const mockDb = (async (strings: TemplateStringsArray, ...values: unknown[]) => {
+    const text = strings.join("?");
+    capturedQueries.push({ text, values });
+    if (text.includes("COUNT(*)::int AS total")) {
+      return [{ total: 3 }];
+    }
+    if (text.includes("GROUP BY item_key")) {
+      return [
+        {
+          item_key: "GET /api/orders",
+          surface_kind: "endpoint",
+          canvas_count: 2,
+          canvas_ids: [canvasA, canvasB],
+          untested_count: 1,
+          in_progress_count: 0,
+          tested_count: 1,
+          blocked_count: 0,
+          ruled_out_count: 0,
+          latest_updated_at: "2026-12-26T01:00:00.000Z",
+        },
+      ];
+    }
+    if (text.includes("GROUP BY status")) {
+      return [
+        { status: "untested", count: 1 },
+        { status: "tested", count: 2 },
+      ];
+    }
+    return [
+      {
+        id: "00000000-0000-4000-8000-000000000301",
+        project_id: projectId,
+        canvas_id: canvasB,
+        item_key: "GET /api/orders",
+        surface_kind: "endpoint",
+        title: "Orders list",
+        status: "untested",
+        source_job_id: null,
+        last_job_id: null,
+        evidence_fact_id: null,
+        details_json: {},
+        created_at: "2026-12-26T00:00:00.000Z",
+        updated_at: "2026-12-26T01:00:00.000Z",
+      },
+    ];
+  }) as unknown as CoverageDb;
+
+  const res = await listProjectCoverageFrontier(mockDb, projectId, {
+    status: "untested",
+    surface_kind: "endpoint",
+    canvas_id: canvasB,
+    exclude_canvas_id: canvasA,
+    q: "orders_100%",
+    limit: 500,
+    offset: 1,
+    dedupe_hints_limit: 250,
+  });
+
+  // 分页上限被安全截断到 200；dedupe_hints 上限截断到 100
+  assert.equal(res.limit, 200);
+  assert.equal(res.offset, 1);
+  assert.equal(res.filtered_total, 3);
+  assert.equal(res.has_more, true);
+  assert.deepEqual(res.summary, {
+    untested: 1,
+    in_progress: 0,
+    tested: 2,
+    blocked: 0,
+    ruled_out: 0,
+    total: 3,
+  });
+  assert.equal(res.items.length, 1);
+  assert.equal(res.items[0]?.item_key, "GET /api/orders");
+  assert.equal(res.dedupe_hints.length, 1);
+  assert.equal(res.dedupe_hints[0]?.already_covered, true);
+
+  // 验证所有 4 条 SQL 均绑定 project_id，且通配符被安全转义
+  assert.equal(capturedQueries.length, 4);
+  for (const query of capturedQueries) {
+    assert.ok(query.text.includes("project_id ="));
+    assert.ok(query.values.includes(projectId));
+  }
+  const selectQuery = capturedQueries[1]!;
+  assert.ok(selectQuery.values.includes("%orders\\_100\\%%"));
+  assert.ok(selectQuery.values.includes(200));
+  const hintQuery = capturedQueries[2]!;
+  assert.ok(hintQuery.values.includes(100));
+  assert.ok(hintQuery.text.includes("status IN ('tested', 'ruled_out')"));
+});
+
+test("#1849 P2-2 Control API list_coverage_frontier(scope='project') 盲审隔离与只读放行", async () => {
+  const projectId = "00000000-0000-4000-8000-000000000202";
+  const canvasId = "canvas-current";
+  const mockDb = (async (strings: TemplateStringsArray) => {
+    const text = strings.join("?");
+    if (text.includes("COUNT(*)::int AS total")) return [{ total: 0 }];
+    if (text.includes("GROUP BY item_key")) return [];
+    if (text.includes("GROUP BY status")) return [];
+    return [];
+  }) as unknown as CoverageDb;
+
+  // 各类盲审上下文均判定为盲审并 fail closed（422、retryable=false）
+  const blindCases = [
+    { jobType: "verify_finding", graphScope: "verify", roleName: "verify", isolationMode: "independent_review" },
+    { jobType: "verify_finding", graphScope: "agent", roleName: "audit", isolationMode: "standard" },
+    { jobType: "explore", graphScope: "verify", roleName: "audit", isolationMode: "standard" },
+    { jobType: "explore", graphScope: "agent", roleName: "review", isolationMode: "standard" },
+    { jobType: "explore", graphScope: "agent", roleName: "audit", isolationMode: "independent_review" },
+  ];
+  for (const ctx of blindCases) {
+    assert.equal(isBlindCoverageScope(ctx), true);
+    await assert.rejects(
+      executeAgentListCoverageFrontier({
+        canvasId,
+        projectId,
+        ...ctx,
+        rawPayload: { scope: "project" },
+        db: mockDb,
+      }),
+      (error: unknown) =>
+        error instanceof PlatformRuntimeHandlerError &&
+        error.code === "OPERATION_REJECTED" &&
+        error.rejection?.statusCode === 422 &&
+        error.rejection?.errorCode === "invalid_payload" &&
+        error.rejection?.retryable === false &&
+        error.rejection?.path === "scope",
+    );
+  }
+
+  // 非盲审 Job 允许只读读取项目级覆盖面
+  const nonBlind = { jobType: "hub_reason", graphScope: "hub", roleName: "hub", isolationMode: "catalog_readonly" };
+  assert.equal(isBlindCoverageScope(nonBlind), false);
+  const projectRes = await executeAgentListCoverageFrontier({
+    canvasId,
+    projectId,
+    ...nonBlind,
+    rawPayload: { scope: "project", q: "/api/", limit: 150 },
+    db: mockDb,
+  });
+  assert.equal(projectRes.scope, "project");
+  assert.equal(projectRes.project_id, projectId);
+  assert.equal(projectRes.limit, 150);
+  assert.deepEqual(projectRes.dedupe_hints, []);
+
+  // 缺 projectId 时拒绝 scope='project'
+  await assert.rejects(
+    executeAgentListCoverageFrontier({
+      canvasId,
+      projectId: null,
+      ...nonBlind,
+      rawPayload: { scope: "project" },
+      db: mockDb,
+    }),
+    /Project/,
+  );
+
+  // 默认 scope='canvas' 不受盲审限制且维持原有画布查询路径
+  const canvasRes = await executeAgentListCoverageFrontier({
+    canvasId,
+    projectId,
+    jobType: "verify_finding",
+    graphScope: "verify",
+    rawPayload: { status: "untested", limit: 10 },
+    db: mockDb,
+  });
+  assert.equal(canvasRes.limit, 10);
+  assert.equal("dedupe_hints" in canvasRes, false);
+});
+
+test("#1849 P2-2 GET /projects/:id/coverage 跨项目 403 隔离与非法参数 400", async () => {
+  const app = Fastify({ logger: false });
+  app.addHook("onRequest", async (req) => {
+    const projectScope = req.headers["x-test-project-scope"];
+    if (typeof projectScope === "string") {
+      req.actor = { projectId: projectScope } as unknown as typeof req.actor;
+    }
+  });
+  registerCanvasCoverageRoutes(app);
+  await app.ready();
+  try {
+    const forbidden = await app.inject({
+      method: "GET",
+      url: "/projects/00000000-0000-4000-8000-000000000902/coverage",
+      headers: { "x-test-project-scope": "00000000-0000-4000-8000-000000000901" },
+    });
+    assert.equal(forbidden.statusCode, 403);
+    assert.equal(forbidden.json().error_code, "PROJECT_MISMATCH");
+
+    const invalidLimit = await app.inject({
+      method: "GET",
+      url: "/projects/00000000-0000-4000-8000-000000000901/coverage?limit=201",
+      headers: { "x-test-project-scope": "00000000-0000-4000-8000-000000000901" },
+    });
+    assert.equal(invalidLimit.statusCode, 400);
+    assert.equal(invalidLimit.json().error_code, "INVALID_QUERY");
+
+    const unknownQuery = await app.inject({
+      method: "GET",
+      url: "/projects/00000000-0000-4000-8000-000000000901/coverage?project_id=hack",
+      headers: { "x-test-project-scope": "00000000-0000-4000-8000-000000000901" },
+    });
+    assert.equal(unknownQuery.statusCode, 400);
+  } finally {
+    await app.close();
+  }
 });

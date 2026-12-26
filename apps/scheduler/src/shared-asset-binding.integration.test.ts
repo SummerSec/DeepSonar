@@ -69,10 +69,38 @@ if (!testDatabaseUrl) {
         (${projectA}, ${canvasArchived}, 'history-archived', 'module', 'untested'),
         (${projectB}, ${canvasForeign}, 'history-other-project', 'module', 'untested')`;
 
+    // #1849 P2-2：verify_finding 盲审作用域仍严禁 scope='project'；非盲审仅读取当前项目。
+    const { PlatformRuntimeHandlerError } = await import("./domains/platform-api/registry.js");
     await assert.rejects(
-      executeAgentListCoverageFrontier({ canvasId: canvasCur, rawPayload: { scope: "project" } }),
+      executeAgentListCoverageFrontier({
+        canvasId: canvasCur,
+        projectId: projectA,
+        jobType: "verify_finding",
+        graphScope: "verify",
+        rawPayload: { scope: "project" },
+      }),
+      (error: unknown) =>
+        error instanceof PlatformRuntimeHandlerError &&
+        error.code === "OPERATION_REJECTED" &&
+        error.rejection?.statusCode === 422 &&
+        error.rejection?.retryable === false &&
+        error.rejection?.path === "scope",
+    );
+    await assert.rejects(
+      executeAgentListCoverageFrontier({ canvasId: canvasCur, projectId: projectA, rawPayload: { scope: "global" } }),
       (error: unknown) => error instanceof ControlInputError && error.code === "invalid_payload" && error.retryable && /scope/.test(error.message),
     );
+    const projectPage = await executeAgentListCoverageFrontier({
+      canvasId: canvasCur,
+      projectId: projectA,
+      jobType: "hub_reason",
+      graphScope: "hub",
+      rawPayload: { scope: "project", surface_kind: "module", limit: 20 },
+    });
+    assert.equal(projectPage.scope, "project");
+    assert.equal(projectPage.project_id, projectA);
+    assert.doesNotMatch(JSON.stringify(projectPage), /history-other-project/);
+    assert.ok((projectPage.filtered_total as number) >= 2);
     const page = await executeAgentListCoverageFrontier({
       canvasId: canvasCur,
       rawPayload: { surface_kind: "module", status: "untested", limit: 10 },
