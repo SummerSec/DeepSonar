@@ -1,7 +1,7 @@
 # 12. 风险与技术债
 
 > 状态：**as-built（风险登记，#741 PR 5 回填）**。本文只登记当前实现仍有证据支持的缺口、风险和有意暂缓项；已完成的历史决策不重复列为待办。
-> 同步日期：2026-12-25
+> 同步日期：2026-12-26
 > **历史验收范围（v0.6.3，2026-11-01）**：当时暂缓的独立人工标注、隔离调参与留出验证、宿主外部证据认证、当前证书、CAS 晋升和强关系发布，不构成后续版本的豁免。质量保持 `unknown` / `not_evaluated`，强关系保持 `published=false`。工程检查不能代替独立质量验收。见[验收边界](../../AGENTS.md#豁免范围)。
 
 风险登记以当前代码、schema、OpenAPI、测试和已维护专题为证据。issue 只作为来源或后续协调入口；本次回填没有核实历史讨论的原始日期，也不把计划文本写成已实现能力。
@@ -163,7 +163,7 @@ Scheduler-owned 的只读 target-authorization protocol 已接线：authority/ac
 
 #### #923 原生 CLI 生成前预算兼容
 
-Pi 1.10.0 已接公开 provider streamSimple 入口，Claude Code 2.1.312 只支持本次 launch/resume 的原生输出上限；DSH 0.2.2-rc.1（base 镜像 Node 24.22.3，自带 Undici 7.30.2，满足上游 Node ≥24.9）的 agent/request 不覆盖 compaction，也不暴露请求局部 model.maxTokens。
+Pi 1.12.0 已接公开 provider streamSimple 入口，Claude Code 2.1.312 只支持本次 launch/resume 的原生输出上限；DSH 0.2.2-rc.1（base 镜像 Node 24.24.0，自带 Undici 7.30.2，满足上游 Node ≥24.9）的 agent/request 不覆盖 compaction，也不暴露请求局部 model.maxTokens。
 
 DSH 现已通过锁版本/摘要的独立 vendor adapter 在共用 SDK 调用前接入，待 Actions 验收；用户已接受 Claude Code 2.1.312 保留 start/resume 原生启动输出上限、运行中余额不足时明确拒绝并提示的兼容限制，不要求逐请求自动适配；该范围决定不再是发布阻塞。
 

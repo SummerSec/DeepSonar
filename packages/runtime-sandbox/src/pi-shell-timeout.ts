@@ -1,6 +1,6 @@
 /**
  * 平台内置 Pi 单条 Shell 命令超时扩展：将冻结的 `runtime_knobs.shell_command_timeout_sec`
- * 与剩余 Job 截止时间（DEEPSONAR_JOB_DEADLINE_AT）落到 Pi 1.10.0 官方 `tool_call` 事件，
+ * 与剩余 Job 截止时间（DEEPSONAR_JOB_DEADLINE_AT）落到 Pi 1.12.0 官方 `tool_call` 事件，
  * 仅对 `bash` / `powershell` 就地填充或封顶 `timeout`（秒），不覆盖文件读写、MCP 或子代理调用；
  * 命令超时失败时通过 `tool_result` 附加简洁自愈提示，不伪造或干预 Control API 的 RepairFeedback。
  * 与 DSH 的 `bash-local` (`timeoutMs` / `maxTimeoutMs`) 共用同一平台冻结配置。

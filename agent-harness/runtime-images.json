@@ -15,7 +15,7 @@
     "binutils": { "version": "2.40-2", "license": "GPL-3.0-or-later", "capabilities": ["binary-analysis"], "toolsets": ["audit"] }
   },
   "npm": {
-    "@earendil-works/pi-coding-agent": {"version": "1.10.0", "integrity": "sha512-9300XHCA+1ZeRH8QeDhA2JVKhDhRAtyUZ5/goIzDMy0dfmNH+K4/wtLZczrSy10KyULW3c2a6E8XLmHqr6rArg==", "license": "MIT", "capabilities": ["agent-runtime", "rpc", "platform-control-api"], "agent_cli": "pi", "compatible_image_keys": ["deepsonar-base", "deepsonar-audit"]},
+    "@earendil-works/pi-coding-agent": {"version": "1.12.0", "integrity": "sha512-DI7YaoRnLoudJD1Foj+eN1aqTuXowMkM8Biix+IAstlSNPOMSdcESqQO8/YGLenf/JZOBzt5Cgc4FZs+ZANtXQ==", "license": "MIT", "capabilities": ["agent-runtime", "rpc", "platform-control-api"], "agent_cli": "pi", "compatible_image_keys": ["deepsonar-base", "deepsonar-audit"]},
     "@deepseek-ai/dsh": {"version": "0.2.2-rc.1", "integrity": "sha512-ijR9UEVYkG15Q/Q79JzvzLBzQOQfc63VLr9n6flpwHPhr5IKn2UxthnSoto/P9l7qGd7pPvI1Ra6TW7LH3oKpg==", "license": "MIT", "capabilities": ["agent-runtime", "json-rpc", "platform-control-api"], "agent_cli": "dsh", "compatible_image_keys": ["deepsonar-base", "deepsonar-audit"]},
     "@deepseek-ai/dsh-sdk-jsonrpc-server": {"version": "0.2.2-rc.1", "integrity": "sha512-5x1B8WzCYmwoVyCP5PU6CYPek1ESuuy2Ft8dAq4Hi1XYrmwc5NvL4lhVKyWVoVGEO/vbADVSzxC+QnoJfcd6Jw==", "license": "MIT", "capabilities": ["json-rpc-runtime"]},
     "@deepseek-ai/dsh-sdk-protocol": {"version": "0.2.2-rc.1", "integrity": "sha512-SqLD1kzppEX/tx61a1IpsZ7as/OXooCkKmBI+GC4zTKOfDXOOuK4dB8cDp41/fBVjF3yeyvyrMgpUqLV6umIMw==", "license": "MIT", "capabilities": ["json-rpc-runtime"]},

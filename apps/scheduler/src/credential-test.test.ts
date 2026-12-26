@@ -1011,7 +1011,7 @@ test("native Pi catalog excludes model headers while inference uses the selected
     assert.equal(new Headers(requests[0]!.headers).get("x-model"), null);
     const inference = requests.find((request) => request.method === "POST")!;
     assert.ok(inference);
-    assert.equal(new Headers(inference.headers).get("x-layer"), "model");
+    assert.equal(new Headers(inference.headers).get("x-layer"), "override");
     assert.equal(new Headers(inference.headers).get("x-override"), "yes");
     assert.equal(new Headers(inference.headers).get("x-model"), "yes");
   } finally { globalThis.fetch = originalFetch; }

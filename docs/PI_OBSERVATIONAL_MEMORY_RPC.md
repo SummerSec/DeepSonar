@@ -3,9 +3,9 @@
 # 受治理的 Pi 观测记忆（Observational Memory）RPC 边界
 
 > 状态：[#831 主线 Actions 验收记录](<TASK_DISPATCH_ACCEPTANCE.md#831-engineering-acceptance-2026-11-01>)仅对应 `fdb55a01` 约定的工程范围。下文分别保留本地标准版 Pi/OM RPC、生产启动守卫独立检查和定向回归的历史证据。后续修复的 SHA 和正式发布镜像须单独验证。
-> 同步日期：2026-12-13
+> 同步日期：2026-12-26
 
-Pi（#1069 起，当前固定 1.10.0）集成了锁定版本的 `pi-observational-memory@3.1.4` 源码。观察记忆（OM）只提供会话上下文，不是 DeepSonar 事实（Fact）或独立评估（Evaluation），也不授予提交语义控制事件的权限。
+Pi（#1069 起，当前固定 1.12.0）集成了锁定版本的 `pi-observational-memory@3.1.4` 源码。观察记忆（OM）只提供会话上下文，不是 DeepSonar 事实（Fact）或独立评估（Evaluation），也不授予提交语义控制事件的权限。
 
 <a name="873-当前修复与待执行验收"></a>
 
@@ -90,7 +90,7 @@ PI_OM_WORKER_TRANSIENT
 
 在 Pi 序列化 `recall` 输出前，封装器将每个文本字段限制为最多 16 KiB，每个数组最多 32 项，整个结果最多 128 KiB。截断后，结果标记为不完整。超限结果仍保留记忆标识，以及大小受限的来源元数据和内容投影。重复引用同一数组不会抹去来源或支持依据的 ID。渲染器收到的是再次脱敏的投影。上游 `/om:view` 的剪贴板导出功能由通用提示替代。
 
-在 Pi 1.10.0 的 RPC 模式下，`ui.notify` 仍直接产生 `extension_ui_request`，携带 `notifyType`，发送后不等待响应。RPC 模式禁用 OM 的通知子协议。状态通过上文的常规消息 API 发送，不触发新一轮模型交互。
+在 Pi 1.12.0 的 RPC 模式下，`ui.notify` 仍直接产生 `extension_ui_request`，携带 `notifyType`，发送后不等待响应。RPC 模式禁用 OM 的通知子协议。状态通过上文的常规消息 API 发送，不触发新一轮模型交互。
 
 明确获准接收的官方 `entry_appended` 帧只向标准化遥测提供 OM 账本标识。按照 #765 的要求，遇到未知帧、无效 JSON 或 UTF-8、超大帧或截断帧时，仍一律拒绝处理。
 

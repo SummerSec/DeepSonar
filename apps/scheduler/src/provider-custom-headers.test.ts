@@ -228,7 +228,7 @@ test("compose keeps authentication final and lets configured headers ride below 
   const final = composeUpstreamRequestHeaders({ configured: sanitized, auth: { authorization: "Bearer real" } });
   assert.equal(final.authorization, "Bearer real");
 });
-test("Pi 1.5.2 inference layers are provider then override then selected definition; catalog is provider only", () => {
+test("Pi 1.12.0 inference layers are provider then selected definition then override; catalog is provider only", () => {
   const settings = { providers: { fixture: { baseUrl: "http://127.0.0.1/v1",
     headers: { "X-Route": "provider", "x-provider": "p" },
     modelOverrides: { selected: { headers: { "x-route": "override", "x-override": "o" } } },
@@ -238,7 +238,7 @@ test("Pi 1.5.2 inference layers are provider then override then selected definit
   assert.deepEqual(providerCustomHeadersFromSettings(settings, undefined, { purpose: "catalog" }).headers,
     { "x-route": "provider", "x-provider": "p" });
   assert.deepEqual(providerCustomHeadersFromSettings(settings, undefined, { purpose: "inference", model: "selected" }),
-    { headers: { "x-route": "model", "x-provider": "p", "x-override": "o", "x-model": "m" }, rejected: [] });
+    { headers: { "x-route": "override", "x-provider": "p", "x-override": "o", "x-model": "m" }, rejected: [] });
   assert.deepEqual(providerCustomHeadersFromSettings(settings, undefined,
     { purpose: "inference", model: "other-builtin" }),
     { headers: { "x-route": "provider", "x-provider": "p" }, rejected: [] });

@@ -20,13 +20,13 @@ const selectedHeaders = (headers: Record<string, unknown>) => Object.fromEntries
   Object.entries(headers).filter(([key]) => key.startsWith("x-synthetic-")).sort(([a], [b]) => a.localeCompare(b)),
 );
 
-test("Pi 1.10.0 real composer retains built-ins and agrees with Gateway header layers", { timeout: 60000 }, async () => {
+test("Pi 1.12.0 real composer retains built-ins and agrees with Gateway header layers", { timeout: 60000 }, async () => {
   const lock = JSON.parse(await readFile(join(fixture, "package-lock.json"), "utf8"));
   const locked = lock.packages["node_modules/@earendil-works/pi-coding-agent"];
-  assert.equal(locked.version, "1.10.0");
-  assert.equal(locked.integrity, "sha512-9300XHCA+1ZeRH8QeDhA2JVKhDhRAtyUZ5/goIzDMy0dfmNH+K4/wtLZczrSy10KyULW3c2a6E8XLmHqr6rArg==");
-  assert.equal(JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8")).version, "1.10.0");
-  assert.equal(JSON.parse(await readFile(join(fixture, "node_modules/@earendil-works/pi-ai/package.json"), "utf8")).version, "1.10.0");
+  assert.equal(locked.version, "1.12.0");
+  assert.equal(locked.integrity, "sha512-DI7YaoRnLoudJD1Foj+eN1aqTuXowMkM8Biix+IAstlSNPOMSdcESqQO8/YGLenf/JZOBzt5Cgc4FZs+ZANtXQ==");
+  assert.equal(JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8")).version, "1.12.0");
+  assert.equal(JSON.parse(await readFile(join(fixture, "node_modules/@earendil-works/pi-ai/package.json"), "utf8")).version, "1.12.0");
   const { ModelRuntime } = await import(pathToFileURL(join(packageRoot, "dist/core/model-runtime.js")).href);
   const { ModelRegistry } = await import(pathToFileURL(join(packageRoot, "dist/core/model-registry.js")).href);
   const directory = await mkdtemp(join(tmpdir(), "deepsonar-pi-composer-"));
@@ -88,8 +88,8 @@ test("Pi 1.10.0 real composer retains built-ins and agrees with Gateway header l
         assert.deepEqual(gateway.rejected, []);
         assert.deepEqual(selectedHeaders(resolved.headers ?? {}), selectedHeaders(gateway.headers));
         const expected = { ...providerHeaders,
-          ...(id === first.id ? overrideHeaders : {}),
           ...(scenario.name === "additional-custom" && id === first.id ? definitionHeaders : {}),
+          ...(id === first.id ? overrideHeaders : {}),
           ...(id === customId ? { "x-synthetic-custom": "custom-only" } : {}),
         };
         assert.deepEqual(selectedHeaders(gateway.headers), selectedHeaders(expected));

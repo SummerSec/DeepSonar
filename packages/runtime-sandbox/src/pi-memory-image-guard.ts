@@ -14,7 +14,8 @@ export const PI_MEMORY_GOVERNED_WRAPPER_SHA256 = "4a5451eac7ab4dfbe9c00dc56bc7af
 // #1519: 再次轮换——allowance pending 等待预算与单次 15s HTTP 超时拆离改了这个文件的字节。
 // #1572: 再次轮换——Pi 1.10.0 升级将 1.10.0 加入 SDK_VERSIONS 改了这个文件的字节。
 // #1609: 再次轮换——clamp 异常宿主码经 hostFailures 写入序列化诊断投影改了这个文件的字节。
-export const PI_MEMORY_CONTEXT_POLICY_SHA256 = "73e1ae33745103a5d5fe776c05b2a52b85c531812dd2e8a33fa9b6bfff38a9c0";
+// Pi 1.12.0 升级将 1.12.0 加入 SDK_VERSIONS 改了这个文件的字节。
+export const PI_MEMORY_CONTEXT_POLICY_SHA256 = "6094a141d6b1ea705d526f9dec1a9d393ca3cfabbcb79e3d60b386216526c3cd";
 
 /** Runs inside the selected image before Pi can receive a prompt. */
 export const PI_MEMORY_IMAGE_GUARD_SOURCE = `
