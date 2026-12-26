@@ -15,6 +15,12 @@ import { config } from "./config.js";
 import { inc, observe } from "./metrics.js";
 import type { FactFirstGateResult, VerificationStrategyDecision } from "./verify-fact-gate.js";
 import {
+  extractQualifiedPlatformVerifierEvidence,
+  mergeVulnologySources,
+  splitVulnologySources,
+  verifyCasBlobSourcesAgainstAuthoritative,
+} from "./vulnology-cas-anchor.js";
+import {
   VulnologyServeClient,
   type VulnologyRequest,
   type VulnologyResponse,
@@ -223,10 +229,51 @@ export async function resolveAuthoritativeVulnologyDigests(
       AND sa.project_id = ${pid}::uuid
       AND sa.finding_id = ${fid}::uuid
       AND sa.status = 'active'`;
-  if (!Array.isArray(rows)) return [];
-  return rows
-    .map((r) => (isObject(r) ? extractHexSha256(r.content_sha256) : null))
-    .filter((h): h is string => h !== null);
+  // 仅追加该最终采纳 Fact 节点自身由可信内核写入的 platform_verifier 实测摘要，绝不放宽到普通模型自报 Fact。
+  const pvRows = await sqlTag`
+    SELECT DISTINCT kv.value AS content_sha256
+    FROM canvas_nodes n
+    JOIN jobs j ON j.id = n.job_id
+    CROSS JOIN LATERAL jsonb_each_text(
+      CASE
+        WHEN jsonb_typeof(n.body_json->'verification'->'observed_content_digests') = 'object'
+          THEN n.body_json->'verification'->'observed_content_digests'
+        ELSE '{}'::jsonb
+      END
+    ) AS kv(key, value)
+    WHERE n.id = ${factId}::uuid
+      AND n.node_type = 'fact'
+      AND n.job_id = ${sourceJobId}::uuid
+      AND j.project_id = ${pid}::uuid
+      AND j.status = 'succeeded'
+      AND n.body_json->'verification'->>'finding_id' = ${fid}
+      AND n.body_json->'verification'->>'subject_revision' = ${revision}
+      AND n.body_json->'verification'->>'source_role' = 'platform_verifier'
+      AND n.body_json->'verification'->'deterministic_verification'->>'verifier' = 'platform_verifier'
+      AND CASE
+            WHEN jsonb_typeof(n.body_json->'verification'->'deterministic_verification'->'passed') = 'boolean'
+              THEN (n.body_json->'verification'->'deterministic_verification'->>'passed')::boolean = true
+            ELSE false
+          END
+      AND CASE
+            WHEN jsonb_typeof(n.body_json->'verification'->'deterministic_verification'->'control_baseline_verified') = 'boolean'
+              THEN (n.body_json->'verification'->'deterministic_verification'->>'control_baseline_verified')::boolean = true
+            ELSE false
+          END
+      AND CASE
+            WHEN jsonb_typeof(n.body_json->'verification'->'deterministic_verification'->'authorization_verified') = 'boolean'
+              THEN (n.body_json->'verification'->'deterministic_verification'->>'authorization_verified')::boolean = true
+            ELSE false
+          END`;
+  const out = new Set<string>();
+  for (const list of [rows, pvRows]) {
+    if (!Array.isArray(list)) continue;
+    for (const r of list) {
+      const hex = isObject(r) ? extractHexSha256(r.content_sha256) : null;
+      if (hex) out.add(hex);
+    }
+  }
+  return Array.from(out);
 }
 
 export function createAuthoritativeVulnologyDigestResolver(
@@ -570,10 +617,15 @@ export function buildHostAutoVulnologyCandidate(
     factId: string | null;
     sourceJobId: string;
     revision: string;
+    platformVerifier: ReturnType<typeof extractQualifiedPlatformVerifierEvidence>;
   }> = [];
   for (const row of rows) {
     const check = isQualifiedIndependentRow(row, findingId, originJobId, expectedRevision, qualifiedIds);
-    if (check.ok) qualifiedRows.push({ row, ...check });
+    if (!check.ok) continue;
+    const platformVerifier = extractQualifiedPlatformVerifierEvidence(row, originJobId);
+    // 严格禁止采信未通过 isQualifiedPlatformVerifierFact 的自报 deterministic_verification。
+    if (platformVerifier.status === "rejected") continue;
+    qualifiedRows.push({ row, ...check, platformVerifier });
   }
 
   const cwe = extractCweFromFinding(finding);
@@ -599,7 +651,10 @@ export function buildHostAutoVulnologyCandidate(
             notApplicableReason: `${cwe} 独立 Fact 缺少完整结构化机理前提字段，按 not_applicable 跳过（不猜测补全）`,
           };
         }
-        const sources = readSourceBindingsFromRow(item.row);
+        const sources = mergeVulnologySources(
+          readSourceBindingsFromRow(item.row),
+          item.platformVerifier.status === "qualified" ? item.platformVerifier.sources : undefined,
+        );
         const parsed = parseVulnologyRequest({
           cwe,
           ...(sources ? { sources } : {}),
@@ -623,9 +678,10 @@ export function buildHostAutoVulnologyCandidate(
     }
   }
 
-  // 2. 纯策略规则（finding.gate）：仅从 Finding 快照与已采纳独立 Fact 组装事实快照，不依赖 Agent 手填
-  const firstQualified = qualifiedRows[0];
-  if (!firstQualified) {
+  // 2. 纯策略规则（finding.gate）：优先选用已通过校验的 platform_verifier 独立 Fact，其次回退其他独立 Fact
+  const selected =
+    qualifiedRows.find((item) => item.platformVerifier.status === "qualified") ?? qualifiedRows[0];
+  if (!selected) {
     return {
       candidate: null,
       notApplicableReason: cwe && !SUPPORTED_AUTO_MECHANISM_CWES.has(cwe)
@@ -639,7 +695,7 @@ export function buildHostAutoVulnologyCandidate(
   });
   const hasTest = qualifiedRows.some((item) => {
     const kind = nonEmptyText(item.row.evidence_kind) || nonEmptyText(item.row.job_type);
-    return kind === "test";
+    return kind === "test" || kind === "platform_verifier";
   });
   const severity = nonEmptyText(finding.severity).toLowerCase() || "unset";
   const profile = nonEmptyText(finding.profile) || "general";
@@ -649,7 +705,10 @@ export function buildHostAutoVulnologyCandidate(
     nonEmptyText(impactObj?.impact_flow) ||
     nonEmptyText(finding.summary),
   );
-  const sources = readSourceBindingsFromRow(firstQualified.row);
+  const sources = mergeVulnologySources(
+    readSourceBindingsFromRow(selected.row),
+    selected.platformVerifier.status === "qualified" ? selected.platformVerifier.sources : undefined,
+  );
   const policyReq = parseVulnologyRequest({
     rule: "finding.gate",
     ...(sources ? { sources } : {}),
@@ -662,6 +721,7 @@ export function buildHostAutoVulnologyCandidate(
       severity,
       profile,
       ...(cwe ? { cwe } : {}),
+      ...(selected.platformVerifier.status === "qualified" ? selected.platformVerifier.evidence : {}),
     },
   });
   if (!policyReq) {
@@ -672,9 +732,9 @@ export function buildHostAutoVulnologyCandidate(
       request: policyReq,
       request_source: "host_auto_policy",
       independent_evidence_bound: true,
-      source_fact_id: firstQualified.factId,
-      source_job_id: firstQualified.sourceJobId || null,
-      subject_revision: firstQualified.revision || expectedRevision || null,
+      source_fact_id: selected.factId,
+      source_job_id: selected.sourceJobId || null,
+      subject_revision: selected.revision || expectedRevision || null,
       provenance_rejection: null,
     },
     notApplicableReason: null,
@@ -1092,16 +1152,45 @@ export async function evaluateVulnologyGate(
 
   const startedAt = Date.now();
   try {
+    const { localSources, casSources } = splitVulnologySources(request.sources);
+    const hasLocalSources = localSources.length > 0;
+    const hasCasSources = casSources.length > 0;
+    // 仅将本地工作区文件来源传给 Lean 4，避免 --base-dir 读取 cas:// 路径；仅含 CAS 来源时省略 sources 键。
+    const clientRequest: VulnologyRequest = hasCasSources
+      ? hasLocalSources
+        ? { ...request, sources: localSources }
+        : {
+            ...(request.rule !== undefined ? { rule: request.rule } : {}),
+            ...(request.cwe !== undefined ? { cwe: request.cwe } : {}),
+            ...(request.expect !== undefined ? { expect: request.expect } : {}),
+            evidence: request.evidence,
+          }
+      : request;
     const client = getSharedClient(opts);
-    const resp = await client.verify(request, opts.timeoutMs ?? config.vulnology.timeoutMs);
+    const resp = await client.verify(clientRequest, opts.timeoutMs ?? config.vulnology.timeoutMs);
     const deductionProved = resp.verdict === "proved";
     const independentBound = candidate.independent_evidence_bound;
-    const verifiedSources = Array.isArray(resp.verified_sources) ? resp.verified_sources : [];
-    const sourcesAnchored = verifiedSources.length > 0;
+    const localVerifiedSources = Array.isArray(resp.verified_sources) ? resp.verified_sources : [];
+    const hasAnyVerifiedLocal = localVerifiedSources.length > 0;
+    const allLocalVerified = !hasLocalSources || hasAnyVerifiedLocal;
+    const casResult = verifyCasBlobSourcesAgainstAuthoritative(casSources, authoritativeDigests);
+    const casAnchored = casResult.status === "anchored";
+    const casMismatch = casResult.status === "digest_mismatch";
+    const casAuthoritativeUnavailable = casResult.status === "authoritative_unavailable";
+    const hasLocalMismatch =
+      hasAnyVerifiedLocal &&
+      hasAuthoritativeList &&
+      !localVerifiedSources.every((src) => authoritativeDigests.has(src.sha256.toLowerCase()));
+    const hasLocalAuthoritativeUnavailable = hasAnyVerifiedLocal && !hasAuthoritativeList;
+    const verifiedSources = casAnchored
+      ? [...localVerifiedSources, ...casResult.verified_sources]
+      : localVerifiedSources;
+    const sourcesAnchored = hasCasSources ? casAnchored && allLocalVerified : hasAnyVerifiedLocal;
     const artifactAnchored =
       sourcesAnchored &&
       hasAuthoritativeList &&
-      verifiedSources.every((src) => authoritativeDigests.has(src.sha256.toLowerCase()));
+      !hasLocalMismatch &&
+      (!hasCasSources || casAnchored);
     const formalVerified = deductionProved && independentBound && sourcesAnchored && artifactAnchored;
 
     const rawFailedGates = Array.isArray(resp.failed_gates) ? resp.failed_gates : [];
@@ -1114,15 +1203,19 @@ export async function evaluateVulnologyGate(
       status = "rejected";
       extraGates.push("Vulnology.independent_evidence_required");
       errMsg = "Finding 创建方自报候选缺少独立复核 Fact 绑定，不能计为形式化证成";
-    } else if (deductionProved && independentBound && !sourcesAnchored) {
-      status = "deduction_only";
-      extraGates.push("Vulnology.unanchored_deduction");
-      errMsg = "仅完成纯逻辑推导检查，未附带已核验源码 SHA-256 锚定";
-    } else if (deductionProved && independentBound && sourcesAnchored && !hasAuthoritativeList) {
+    } else if (deductionProved && independentBound && (casMismatch || hasLocalMismatch)) {
+      status = "rejected";
+      extraGates.push("Vulnology.unfrozen_source_digest");
+      errMsg = "核验源码或 CAS Blob SHA-256 与平台权威冻结附件清单不一致";
+    } else if (deductionProved && independentBound && (casAuthoritativeUnavailable || hasLocalAuthoritativeUnavailable)) {
       status = "deduction_only";
       extraGates.push("Vulnology.authoritative_anchor_unavailable");
       errMsg = "缺少平台权威冻结附件清单，不采信提交方自报摘要，仅保留推导结论";
-    } else if (deductionProved && independentBound && sourcesAnchored && !artifactAnchored) {
+    } else if (deductionProved && independentBound && !sourcesAnchored) {
+      status = "deduction_only";
+      extraGates.push("Vulnology.unanchored_deduction");
+      errMsg = "仅完成纯逻辑推导检查，未附带已核验源码或 CAS Blob SHA-256 锚定";
+    } else if (deductionProved && independentBound && !artifactAnchored) {
       status = "rejected";
       extraGates.push("Vulnology.unfrozen_source_digest");
       errMsg = "核验源码 SHA-256 与平台权威冻结附件清单不一致";
@@ -1136,6 +1229,10 @@ export async function evaluateVulnologyGate(
       extraGates.push("Vulnology.not_applicable");
     } else {
       status = resp.verdict === "safe" ? "safe" : "rejected";
+      if (casMismatch || hasLocalMismatch) {
+        extraGates.push("Vulnology.unfrozen_source_digest");
+        errMsg = errMsg ?? "核验源码或 CAS Blob SHA-256 与平台权威冻结附件清单不一致";
+      }
     }
 
     const failedGates = Array.from(new Set([...rawFailedGates, ...extraGates]));

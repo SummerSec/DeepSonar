@@ -1068,12 +1068,13 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
     const projectUuid = "00000000-0000-4000-8000-000000000001";
     const factUuid = "00000000-0000-4000-8000-000000000009";
     const reviewJobUuid = "00000000-0000-4000-8000-000000000002";
-    let capturedSql = "";
-    let capturedParams: unknown[] = [];
+    const capturedQueries: Array<{ sql: string; params: unknown[] }> = [];
     const mockTx = async (parts: TemplateStringsArray, ...values: unknown[]) => {
-      capturedSql = parts.join("?");
-      capturedParams = values;
-      return [{ content_sha256: sha.toUpperCase() }, { content_sha256: "not-a-sha" }];
+      capturedQueries.push({ sql: parts.join("?"), params: values });
+      if (capturedQueries.length === 1) {
+        return [{ content_sha256: sha.toUpperCase() }, { content_sha256: "not-a-sha" }];
+      }
+      return [];
     };
     const digests = await resolveAuthoritativeVulnologyDigests(mockTx, projectUuid, {
       findingId,
@@ -1081,6 +1082,9 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
       sourceJobId: reviewJobUuid,
       subjectRevision: "rev-2",
     });
+    assert.equal(capturedQueries.length, 2);
+    const capturedSql = capturedQueries[0]!.sql;
+    const capturedParams = capturedQueries[0]!.params;
     assert.match(capturedSql, /FROM canvas_nodes n/);
     assert.match(capturedSql, /job_shared_asset_versions/);
     assert.match(capturedSql, /n\.id = \?::uuid/);
@@ -1090,6 +1094,9 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
     assert.doesNotMatch(capturedSql, /sa\.finding_id IS NULL/);
     assert.match(capturedSql, /sa\.status = 'active'/);
     assert.deepEqual(capturedParams, [factUuid, reviewJobUuid, projectUuid, findingId, "rev-2", projectUuid, findingId]);
+    assert.match(capturedQueries[1]!.sql, /source_role' = 'platform_verifier'/);
+    assert.match(capturedQueries[1]!.sql, /verifier' = 'platform_verifier'/);
+    assert.match(capturedQueries[1]!.sql, /passed'\)::boolean = true/);
     assert.deepEqual(digests, [sha]);
     // Missing subjectRevision or non-UUID ids must fail closed to []
     assert.deepEqual(
