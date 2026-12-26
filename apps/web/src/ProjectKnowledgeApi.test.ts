@@ -130,6 +130,7 @@ test("#1609 P2-8 全局与任务视角知识 API 保持查询参数与路径编�
     await projectKnowledgeApi.listGlobal({ project_id: "proj-1", kind: "memory", status: "active", query: "鉴权", offset: 10, limit: 15 });
     await projectKnowledgeApi.listCanvas("canvas/a", { kind: "memory", query: "固定", offset: 0, limit: 20 });
     await projectKnowledgeApi.list("proj-1", { sort: "human_up", order: "desc", offset: 0, limit: 20 });
+    await projectKnowledgeApi.list("proj-1", { sort: "helpful", order: "desc", offset: 0, limit: 20 });
     await projectKnowledgeApi.list("proj-1", { sort: "helpful", order: "asc", offset: 0, limit: 20 });
     await projectKnowledgeApi.listGlobal({ sort: "adoptions", order: "asc", offset: 0, limit: 20 });
     await projectKnowledgeApi.list("proj-1", { sort: "updated", order: "asc", offset: 0, limit: 20 });
@@ -138,10 +139,11 @@ test("#1609 P2-8 全局与任务视角知识 API 保持查询参数与路径编�
       "/api/knowledge?project_id=proj-1&kind=memory&status=active&query=%E9%89%B4%E6%9D%83&offset=10&limit=15",
       "/api/canvases/canvas%2Fa/knowledge?kind=memory&query=%E5%9B%BA%E5%AE%9A&offset=0&limit=20",
       "/api/projects/proj-1/knowledge?sort=human_up&offset=0&limit=20",
-      "/api/projects/proj-1/knowledge?sort=helpful&order=asc&offset=0&limit=20",
-      "/api/knowledge?sort=adoptions&order=asc&offset=0&limit=20",
-      "/api/projects/proj-1/knowledge?order=asc&offset=0&limit=20",
       "/api/projects/proj-1/knowledge?offset=0&limit=20",
+      "/api/projects/proj-1/knowledge?order=asc&offset=0&limit=20",
+      "/api/knowledge?sort=adoptions&order=asc&offset=0&limit=20",
+      "/api/projects/proj-1/knowledge?sort=updated&order=asc&offset=0&limit=20",
+      "/api/projects/proj-1/knowledge?sort=updated&offset=0&limit=20",
     ]);
   } finally {
     globalThis.fetch = originalFetch;
@@ -178,7 +180,7 @@ test("知识排序选项、升降序校验与标签解析遵循后端边界", as
   const { KNOWLEDGE_SORT_OPTIONS, isKnowledgeListOrder, isKnowledgeListSort, parseKnowledgeKeywords } = await import("./project-knowledge-card.js");
   assert.deepEqual(
     KNOWLEDGE_SORT_OPTIONS.map((item) => item.value),
-    ["updated", "human_up", "human_down", "adoptions", "hits", "reads", "helpful", "inapplicable", "failure", "unrated"],
+    ["helpful", "updated", "human_up", "human_down", "adoptions", "hits", "reads", "inapplicable", "failure", "unrated"],
   );
   assert.equal(isKnowledgeListSort("human_up"), true);
   assert.equal(isKnowledgeListSort("human_down"), true);

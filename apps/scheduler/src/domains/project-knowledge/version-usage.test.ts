@@ -21,13 +21,13 @@ import type { KnowledgeDb } from "./types.js";
 
 test("知识列表排序契约：全部排序条件与升降序校验、默认不额外连接、带稳定次级键", () => {
   assert.deepEqual([...KNOWLEDGE_LIST_SORTS], [
+    "helpful",
     "updated",
     "human_up",
     "human_down",
     "adoptions",
     "hits",
     "reads",
-    "helpful",
     "inapplicable",
     "failure",
     "unrated",

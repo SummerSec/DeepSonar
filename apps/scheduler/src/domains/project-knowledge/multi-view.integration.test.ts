@@ -331,8 +331,18 @@ test("knowledge list sort (human_up/helpful/adoptions/reads/failure/updated + as
       assert.equal(res.statusCode, 200, res.body);
       assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemHelpful.itemId, itemFailure.itemId, itemNewest.itemId]);
 
-      // 全局跨项目：默认 updated desc 按更新时间倒序。
+      // 项目级：默认 helpful desc 按 Agent 有用评价倒序。
+      res = await app.inject({ method: "GET", url: `/projects/${projectA.projectId}/knowledge` });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemHelpful.itemId, itemFailure.itemId]);
+
+      // 全局跨项目：默认 helpful desc 按 Agent 有用评价倒序，同分按 updated_at desc 兜底。
       res = await app.inject({ method: "GET", url: "/knowledge" });
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemHelpful.itemId, itemNewest.itemId, itemFailure.itemId]);
+
+      // 全局跨项目：显式 updated desc 按更新时间倒序。
+      res = await app.inject({ method: "GET", url: "/knowledge?sort=updated&order=desc" });
       assert.equal(res.statusCode, 200, res.body);
       assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemNewest.itemId, itemFailure.itemId, itemHelpful.itemId]);
 
