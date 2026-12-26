@@ -410,6 +410,7 @@ test("#1828 并发运行中一项成功不能证明整个任务已收尾", () =>
     assert.equal(value.status, "unfinished");
     assert.equal(value.label, "未收尾");
     assert.equal(value.interrupted, false);
+    assert.equal(value.reason, "最后结束的运行成功，任务尚无完成记录或有效报告。");
   }
   assert.equal(deriveTaskLifecycle({ ...input, rootStatus: "succeeded" }).status, "completed");
   assert.equal(deriveTaskLifecycle({ ...input, reportStatus: "succeeded" }).status, "completed");

@@ -905,3 +905,73 @@ test("#1821 已启动后失败/失联/超时且无后续工作的任务卡片主
     env.cleanup();
   }
 });
+
+test("#1822 未收尾任务卡片在目标非空且创建与结束顺序相反时原位说明并区分最后创建的运行", async () => {
+  const env = await mountTasksPage();
+  const base = {
+    job_count: 2, active_count: 0, execution_active_count: 0, has_running_job: false,
+    started_at: "2026-12-20T01:00:00.000Z", ended_at: "2026-12-20T01:10:00.000Z",
+    root_status: "active", report_status: null,
+  };
+  try {
+    await act(async () => env.request().resolve([
+      canvas("顺序相反-未收尾", 0, {
+        ...base,
+        target_json: { content: "核对目标站点的权限与回调路径" },
+        last_job_id: "job-b-created-later",
+        last_job_status: "failed",
+        last_terminal_job_id: "job-a-finished-last",
+        last_terminal_job_status: "succeeded",
+      }),
+      canvas("同运行成功-未收尾", 0, {
+        ...base,
+        job_count: 1,
+        target_json: { content: "核对单次成功但无报告的任务" },
+        last_job_id: "job-c-only",
+        last_job_status: "succeeded",
+        last_terminal_job_id: "job-c-only",
+        last_terminal_job_status: "succeeded",
+      }),
+    ]));
+
+    await env.select("未收尾");
+    assert.deepEqual(env.cardTitles(), ["顺序相反-未收尾", "同运行成功-未收尾"]);
+    assert.equal(env.detailCalls(), 0);
+
+    const cards = [...env.container.querySelectorAll("article")];
+    const reversedCard = cards.find((card) => card.textContent.includes("顺序相反-未收尾"));
+    assert.ok(reversedCard);
+    const reversedPill = reversedCard.querySelector("span.inline-flex.rounded-full");
+    assert.equal(reversedPill?.textContent?.trim(), "未收尾");
+    assert.equal(reversedPill?.getAttribute("title"), "最后结束的运行成功，任务尚无完成记录或有效报告。");
+    assert.match(reversedCard.textContent, /核对目标站点的权限与回调路径/);
+    assert.match(reversedCard.textContent, /最后结束的运行成功，任务尚无完成记录或有效报告。/);
+    assert.match(reversedCard.textContent, /最后创建的运行 · 失败/);
+    assert.doesNotMatch(reversedCard.textContent, /最近运行 · 失败/);
+    assert.doesNotMatch(reversedCard.textContent, /查看中断详情/);
+
+    const singleCard = cards.find((card) => card.textContent.includes("同运行成功-未收尾"));
+    assert.ok(singleCard);
+    assert.match(singleCard.textContent, /核对单次成功但无报告的任务/);
+    assert.match(singleCard.textContent, /最后结束的运行成功，任务尚无完成记录或有效报告。/);
+    assert.doesNotMatch(singleCard.textContent, /最近运行 · 成功/);
+    assert.doesNotMatch(singleCard.textContent, /最后创建的运行/);
+
+    await env.poll();
+    await act(async () => env.request().resolve([
+      canvas("顺序相反-未收尾", 0, {
+        ...base,
+        target_json: { content: "核对目标站点的权限与回调路径" },
+        report_status: "succeeded",
+        last_job_id: "job-b-created-later",
+        last_job_status: "failed",
+        last_terminal_job_id: "job-a-finished-last",
+        last_terminal_job_status: "succeeded",
+      }),
+    ]));
+    assert.deepEqual(env.cardTitles(), []);
+    assert.equal(env.detailCalls(), 0);
+  } finally {
+    env.cleanup();
+  }
+});
