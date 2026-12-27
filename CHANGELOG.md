@@ -27,10 +27,15 @@
 ### 升级注意事项
 
 - **数据库基线由 `v0.10.5`（Schema `106`）升级至 `v0.10.6`（Schema `107`，2026-12-27 核对，常量见 `apps/scheduler/src/schema-version.ts`）**：非空旧库无启动期自动增量迁移。升级前必须先备份并验证可还原，先执行 `pnpm db:rebuild -- --plan` 核对重建计划，再通过受控维护升级路径执行重建。
-- **历史空白项目行继承语义变化（有意设计，非「零行为变化」）**：旧 `v0.10.5` 若存在 `instructions_markdown` 为空或纯空白的项目级 `role_configs` 行，在升至 `v107` 后会规范为 `append + NULL`，运行时与项目配置视图将改为继承全局生效层（含全局用户自定义内容），不再像旧版那样遮蔽为空白；已创建 Job 的冻结快照不可变、不会被追溯改写。项目级读写权限边界未扩大（`v0.10.5` 的 `GET /projects/:id/role-configs` 已同口径返回 `global_config`）。
+- **历史空白项目行继承语义变化（有意设计，非「零行为变化」）**：旧 `v0.10.5` 若存在 `instructions_markdown` 为空或纯空白的项目级 `role_configs` 行，在升至 `v107` 后会规范为 `append + NULL`，运行时与项目配置视图将改为继承全局生效层（含全局用户自定义内容），不再像旧版那样遮蔽为空白；已创建 Job 的冻结快照不可变、不会被追溯改写。关于权限与响应字段边界：旧 `v0.10.5` 的 `GET /projects/:id/role-configs` 实际返回 `global_config_id` / `global_config_version` 与 `project_config`（并非完整 `global_config` 对象），旧版另提供独立 `GET /role-configs/global`，二者不能视为同一接口证据；本次未变更既有授权规则，但项目配置视图新增展示继承自全局生效层的指令内容。
 - **API 并发校验参数变更（不向后兼容）**：`POST /role-configs/:id/acknowledge-builtin` 必填 `expected_builtin_sha256`（可选 `expected_version`）；`POST /role-configs/:id/reset-instructions` 必填 `expected_version`。调用方与脚本须同步更新参数（仓内 `skills/deepsonar-management/scripts/deepsonar-api.py` 已同步）。
 - **工程验证范围、未实测边界与开放 Issue 声明**：`#1888` / `#1891`（最终 head `149a3fb4e`，`ci-summary` 与全部适用检查全绿，含 `ego-browser` 隔离预览验收）、`#1886`、`#1887`、`#1884` 均已通过 GitHub Actions 隔离工程门禁；`8c5aa8dee`（`#1890`）为 `v0.10.5` 发布后清单回写提交。**真实生产非空库 `106 → 107` 重建回滚演练、在线 Worker 容量准入生产表现、只读代理重试线上收益与真实模型行为收益均未实测，保持 `unknown`**。仓库当前开放 Issue：`#1892`、`#1849` 与 `#1693`。
 - **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
+### 已知问题
+
+- **角色配置「标记已知悉」刷新会覆盖本地未保存草稿（#1891）**：`acknowledge-builtin` 成功后递增 `version`，`RoleWorkbench` 将 `version` 写入 React `key`，父层刷新后重挂载 `RoleConfigEditor` 并重新读取已保存值，导致「长期指令」里尚未保存的浏览器草稿无提示丢失（已保存正文不受影响）。临时规避：执行「标记已知悉」或重置前先保存或处理未保存编辑。
+- **仅有用量待核实的归档任务卡不显示诊断条（#1886）**：归档任务若仅保留未知用量记录而无未决外部效果，`unfinished-diagnostic.ts` 当前返回 `kind=none` / `blocker=null`，任务卡 `TaskListCard` 按普通归档渲染且不展示待对账提示（`unsettled_effect` 状态仍正常提醒）。该已知限制限于任务卡与现有测试，不代表用量账本缺失记录。
 
 ## [0.10.5] - 2026-12-27
 
