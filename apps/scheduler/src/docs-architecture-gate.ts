@@ -23,6 +23,18 @@ export function stripMarkdownFences(markdown: string): string {
   return lines.join("\n");
 }
 
+function stripInlineHtmlTags(input: string): string {
+  let text = input;
+  for (;;) {
+    const start = text.indexOf("<");
+    if (start === -1) break;
+    const end = text.indexOf(">", start + 1);
+    if (end === -1) break;
+    text = text.slice(0, start) + text.slice(end + 1);
+  }
+  return text;
+}
+
 /** 按 Markdown 行内渲染语义提取标题纯文本：保留代码片段与标识符内的下划线，只剥离链接壳与成对强调标记。 */
 function renderHeadingInlineText(heading: string): string {
   const codeSpans: string[] = [];
@@ -31,8 +43,7 @@ function renderHeadingInlineText(heading: string): string {
     return `\u0000CODE${index}\u0000`;
   });
 
-  let text = withPlaceholders
-    .replace(/<[^>]+>/g, "")
+  let text = stripInlineHtmlTags(withPlaceholders)
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/~~([\s\S]+?)~~/g, "$1")
