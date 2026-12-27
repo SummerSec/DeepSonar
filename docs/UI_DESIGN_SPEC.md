@@ -77,6 +77,35 @@
 - **复用可搜索选择器**：筛选栏与表单禁止引入原生 `<select>`（会被 `pnpm ci:unit:searchable-selects` 拦截且脱离液态玻璃弹层材质），统一复用 `SearchableSelect` / `SearchableMultiSelect`。
 - **计算样式探针矩阵验收**：材质变更不可只靠目测，须在隔离真实预览中通过脚本校验关键容器的计算样式（玻璃面含 `backdropFilter` 与 `backgroundImage`、透明承托壳 `backdropFilter === "none"`、内嵌子块无二次模糊），并覆盖 5 组实测矩阵：浅色强档、深色强档、弱档实底、375 px 窄屏与 `prefers-reduced-motion: reduce`。
 
+## OpenUI 声明式界面与设计风格
+
+OpenUI 用于把结构化结果（任务报告、证据链、简报）和受控人工决策表单以声明式组件树呈现，不替代高频列表、画布或高风险授权弹窗。本节沉淀 PR #1909（任务报告与人工介入表单）落地的统一视觉风格、契约边界与避坑规则。
+
+### 视觉与设计风格
+
+- **双层液态玻璃材质映射**：OpenUI 根级容器（如 `.openui-report-hero`、`.openui-report-toolbar`、`.openui-report-card`、`.openui-human-banner`、`.openui-human-card`）统一接入 [共享材质样式](../apps/web/src/material.css) 的常规玻璃面 `--glass-card-bg`；内部嵌套子块（如 `.openui-report-subcard`、`.openui-human-option`、`.openui-report-table-wrap`、`.openui-report-code`）统一使用轻玻璃内衬 `--glass-subcard-bg`，严禁叠加第二层 `backdrop-filter`。选中态使用 `--glass-input-focus-bg` 与 `--accent` 描边；警示态（`.is-attention`）仅在 `--glass-card-bg` 上低透明混色，不覆盖玻璃底色；同步维护 `html[data-effect="weak"]` 及 `prefers-reduced-transparency` / `prefers-contrast` / `forced-colors` 实底降级。
+- **三段式信息节奏（先结论、后证据、再行动）**：
+  - **展示型 OpenUI（报告 / 证据链 / 简报）**：Hero 结论与判定（Verdict）→ 关键指标网格（`MetricGrid`，等宽数字对齐）→ 结构化证据与路径（`FindingTable` / `AttackPath` / `EvidenceMatrix`）→ 优先级行动清单（`RemediationChecklist`）。
+  - **交互型 OpenUI（人工介入 / 决策表单）**：风险横幅与只读上下文（`InterventionForm` / `ContextBrief`）→ 受控选择与确认控件（`DecisionChoice` 推荐项置顶、`ChecklistConfirm`、`TextInput`）→ 边界提示（`RiskNotice`）；默认提供「结构化表单 / 自由文本」胶囊双模式切换。
+- **克制与零装饰**：沿用全站冷色漫射底色、系统字体与主题语义色令牌，禁止外库默认白底卡片、多彩主题色、无依据仪表盘与防御性免责长文。
+
+### 共享协议与可信内核边界
+
+- **单一白名单真相源**：使用 `@openuidev/lang-core` 与 `zod/v4` 在 [报告协议](../packages/shared-types/src/openui-report.ts) 和 [人工表单协议](../packages/shared-types/src/openui-human-form.ts) 定义唯一组件白名单、props 校验、载荷体积/节点/深度上限及受控动作枚举（如 `open_finding`、`open_fact`、`copy_text`，禁止任意外链跳转或脚本执行）。前后端校验、[报告渲染器](../apps/web/src/components/openui-report/OpenUIReportRenderer.tsx)、[表单渲染器](../apps/web/src/components/openui-human/OpenUIHumanFormRenderer.tsx) 与模型提示词共用同一契约。
+- **安全硬拦截与只读隔离**：共享表单校验层硬拒绝收集明文密码、密钥、Token 或 Cookie 的字段，仅允许受管凭据引用（`*_ref` / `*_id` / `*_name`）；只读与终态上下文只渲染无按钮、无输入控件的预览态；表单提交仅生成受控文本草稿并经既有 `Idempotency-Key`、`expected_revision` 与渠道路由发送，不授予新权限，不将模型渲染按钮视作授权确认。
+- **可修正拒绝与确定性回退**：Agent 提交非法 OpenUI 时通过 `RepairFeedback` 精确返回字段与规则错误，允许同会话修正且不中止 Job；渲染或落盘解析失败自动回退平台确定性模板；历史旧产物缺 OpenUI 时平稳降级 Markdown 视图。
+
+### 接入实战避坑清单
+
+- **表单草稿与自由文本状态隔离**：[HumanMessageComposer.tsx](../apps/web/src/HumanMessageComposer.tsx) 与 [HumanContinuationReply.tsx](../apps/web/src/HumanContinuationReply.tsx) 中，`onDraftChange` 严禁隐式把 `formattedBody` 写回自由文本 `body`；表单模式的提交按钮可用状态与提交正文必须统一读取当前 `formDraft.formattedBody`，避免全可选表单在「填写 → 逐字清空」后仍残留旧草稿并误提交；仅在用户主动切换到自由文本且自由文本为空时按需带入一次。DOM 回归测试必须覆盖「填写 → 清空 → 点击发送零调用 → 切自由文本校验空值」。
+- **零外链离线 HTML 导出**：单文件离线 HTML 必须内联全部样式与极简交互脚本，响应头附严格 CSP 与 `X-Content-Type-Options: nosniff`，对嵌入脚本数据严格转义 `</script>` 边界；下载路由与原有导出共用权限、项目隔离与预热读白名单。
+- **路由与表列四处联动**：新增只读导出路由须同步登记 [auth.ts](../apps/scheduler/src/auth.ts)（`ROUTE_SCOPES`）、[route-surface.manifest.ts](../apps/scheduler/src/route-surface.manifest.ts) 与 `openapi.ts`、[platform-maintenance.ts](../apps/scheduler/src/platform-maintenance.ts)（预热读白名单）以及 [管理 Skill API 参考](../skills/deepsonar-management/references/api.md)；数据库表新增可空列须同步全部 `to_jsonb(t)` 全行重建集成夹具，避免 `gate-db-core` / `gate-db-domain` 失败。
+
+### 后续扩展准入边界
+
+- **优先接入**：只读结构化证据与简报（Finding 证据链、项目交付简报、阶段收口摘要）和受控人工决策表单（项目目标自动补位人工补充、场景化 `task_contract` 向导）。
+- **明确禁止接入**：高风险授权与破坏性确认弹窗（删凭据、取消活跃 Job、结清 `unknown` 效果、清空重跑、目标写授权）、高频列表/大表格/画布（流量审计、任务运行列表、执行画布）以及安全与系统配置页（设置页、运行镜像管理）。
+
 ## 列表筛选栏
 
 项目列表与任务工作台的事实证据、任务发现、任务运行共用 [FilterBar](../apps/web/src/components/FilterBar.tsx) 与[筛选样式](../apps/web/src/filter-bar.css)。新列表直接组合已有的 [SearchableMultiSelect](../apps/web/src/SearchableSelect.tsx)、单选或关键词框，不复制整条工具栏。
