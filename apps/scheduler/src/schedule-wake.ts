@@ -17,10 +17,12 @@ const MAX_TIMER_MS = 2_147_483_647;
 const WAKE_SLACK_MS = 25;
 const CLAIM_CONTENTION_RETRY_MS = 250;
 const CREDENTIAL_CAPACITY_RETRY_MS = 5_000;
+const WORKER_CAPACITY_RETRY_MS = 2_000;
 
 let timer: ReturnType<typeof setTimeout> | null = null;
 let claimContentionTimer: ReturnType<typeof setTimeout> | null = null;
 let credentialCapacityTimer: ReturnType<typeof setTimeout> | null = null;
+let workerCapacityTimer: ReturnType<typeof setTimeout> | null = null;
 let createCircuitTimer: ReturnType<typeof setTimeout> | null = null;
 let createCircuitWakeAtMs: number | null = null;
 let armedUntilMs: number | null = null;
@@ -102,6 +104,8 @@ export function unbindScheduleWake(): void {
   claimContentionTimer = null;
   if (credentialCapacityTimer) clearTimeout(credentialCapacityTimer);
   credentialCapacityTimer = null;
+  if (workerCapacityTimer) clearTimeout(workerCapacityTimer);
+  workerCapacityTimer = null;
   if (createCircuitTimer) clearTimeout(createCircuitTimer);
   createCircuitTimer = null;
   createCircuitWakeAtMs = null;
@@ -131,6 +135,16 @@ export function noteCredentialCapacityWake(): void {
     fireKick();
   }, CREDENTIAL_CAPACITY_RETRY_MS);
   credentialCapacityTimer.unref?.();
+}
+
+/** Coalesce observed worker-plane capacity waits as a fallback behind lease-release NOTIFY. */
+export function noteWorkerCapacityWake(): void {
+  if (!kick || workerCapacityTimer) return;
+  workerCapacityTimer = setTimeout(() => {
+    workerCapacityTimer = null;
+    fireKick();
+  }, WORKER_CAPACITY_RETRY_MS);
+  workerCapacityTimer.unref?.();
 }
 
 /**

@@ -1,6 +1,7 @@
 import { withProvisionTimeout } from "./dispatcher-provision-timeout.js"; import { prepareAttemptTrafficAudit } from "./domains/traffic-audit/provision-hook.js"; import { closeTrafficAuditAttempt, drainTrafficAuditAttemptBeforeDestroy } from "./domains/traffic-audit/capture-ingest.js";
 import { adoptUnknownProvisionSandbox } from "./provision-adoption.js";
 import { runPendingWorkerHealthChecks, startWorkerHealthCheckLoop } from "./domains/worker-nodes/health.js";
+import { countAvailableWorkerPlaneSlots } from "./domains/worker-nodes/index.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
 import { sanitizeTerminalMessage } from "./db-conflict-retry.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
@@ -31,7 +32,7 @@ import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index
 import { accumulateDispatchCounts, dispatchSkipReason, type DispatchCandidate, type ActiveDispatchRow } from "./dispatch-active-concurrency.js";
 import { assertPiSnapshotLaunchSelection } from "./provider-settings.js";
 import { sql } from "./db.js";
-import { SHARED_ASSETS_PUBLISHED_SUBDIR } from "@deepsonar/runtime-sandbox";
+import { SHARED_ASSETS_PUBLISHED_SUBDIR, isWorkerPlaneNoCapacityError } from "@deepsonar/runtime-sandbox";
 import { reserveInitialSharedAssetDeliveries, settleInitialSharedAssetDeliveries } from "./domains/shared-assets/index.js";
 import { materializeReservedInitialAssets, planAttemptSharedAssetsPreparation, settleFailedInitialSharedAssetsPreparation } from "./shared-asset-request-control.js";
 import { prepareWorkspaceSnapshotMountsForJob } from "./domains/workspace-snapshots/index.js";
@@ -175,7 +176,7 @@ import {
   assertChromeRuntimeEgressAllowed,
   requireFrozenSnapshotAllowEgress,
 } from "./domains/role-runtime-snapshot/index.js";
-import { bindScheduleWake, unbindScheduleWake, listenForJobSchedules, noteClaimContentionWake, noteCredentialCapacityWake, noteCreateCircuitCooldownWake } from "./schedule-wake.js";
+import { bindScheduleWake, unbindScheduleWake, listenForJobSchedules, noteClaimContentionWake, noteCredentialCapacityWake, noteCreateCircuitCooldownWake, noteWorkerCapacityWake } from "./schedule-wake.js";
 import { canvasScheduleBlocksDispatch } from "./task-schedule.js";
 import { canvasExecutionIsPaused } from "./task-execution-control.js";
 import { readPlatformClaimsControl } from "./domains/platform-claims/store.js";
@@ -435,6 +436,7 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
       (n, row) => n + (["claimed", "provisioning"].includes(String(row.status)) ? Number(row.count) : 0),
       0,
     );
+    let workerSlots = Number.POSITIVE_INFINITY;
     if (config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
       const admission = openSandboxCreateCircuitAllowsClaim();
       if (!admission.allowed) {
@@ -442,15 +444,21 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
         return stop;
       }
       createProbe = createCircuitProbeFor(admission);
+      if (!config.runtime.openSandbox.kubernetes) {
+        // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
+        workerSlots = await countAvailableWorkerPlaneSlots(tx as unknown as typeof sql);
+      }
     }
     const slots = Math.min(
       dispatchSlots(rules.maxGlobalJobs, totalActive),
       provisionSlots(rules.maxConcurrentProvisioning, activeProvisioning),
       createCircuitClaimSlots(createProbe, activeProvisioning),
+      workerSlots,
     );
     if (slots <= 0) {
+      if (workerSlots <= 0) noteWorkerCapacityWake();
       const holders = await tx<{ id: string; status: string; claimed_at: string | null; project_id: string; type: string }[]>`SELECT id, status, claimed_at::text AS claimed_at, project_id::text, type FROM jobs WHERE status IN ('claimed','provisioning') ORDER BY claimed_at NULLS FIRST, id LIMIT 5`;
-      logClaimStarved({ totalActive, activeProvisioning, maxGlobalJobs: rules.maxGlobalJobs, maxConcurrentProvisioning: rules.maxConcurrentProvisioning, holders: holders.map((row) => `${String(row.claimed_at ?? "-").slice(0, 10)}:${row.status}:${String(row.id).slice(0, 8)}@${String(row.project_id).slice(0, 8)}:${row.type}`) });
+      logClaimStarved({ totalActive, activeProvisioning, maxGlobalJobs: rules.maxGlobalJobs, maxConcurrentProvisioning: rules.maxConcurrentProvisioning, workerAvailableSlots: Number.isFinite(workerSlots) ? workerSlots : null, holders: holders.map((row) => `${String(row.claimed_at ?? "-").slice(0, 10)}:${row.status}:${String(row.id).slice(0, 8)}@${String(row.project_id).slice(0, 8)}:${row.type}`) });
       return stop;
     }
 
@@ -650,7 +658,7 @@ export async function retryProvisioningJob(
       reason,
     );
   });
-  if (retried) await sql`SELECT pg_notify('deepsonar_jobs', 'provision_retry')`;
+  if (retried && reason !== "provision_admission_deferred") await sql`SELECT pg_notify('deepsonar_jobs', 'provision_retry')`;
   return Boolean(retried);
 }
 
@@ -1035,7 +1043,10 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         try {
           await sharedAssetsPreparation?.assertCurrent();
           if (provider === "opensandbox") assertOpenSandboxCreateAdmission(createProbe);
-          provisionAttempted = true;
+          provisionInput.onExternalCreateStart = () => {
+            provisionAttempted = true;
+          };
+          if (!runner.supportsExternalCreateFence) provisionAttempted = true;
           handle = await withProvisionTimeout(
             runner.provision(provisionInput),
             provisionSec * 1000,
@@ -1068,7 +1079,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
             result: "error",
           });
           inc("deepsonar_sandbox_provision_failed_total", { provider });
-          if (provider === "opensandbox") {
+          if (provider === "opensandbox" && !isWorkerPlaneNoCapacityError(error)) {
             recordOpenSandboxProvisionError(formatDispatcherFailureMessage(error), provisionDiagnostic, createProbe);
             scheduleCreateCircuitCooldownWake();
           }
@@ -1233,14 +1244,17 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     if (classified.reason === CREDENTIAL_IN_BUSINESS_DATA_REASON) msg = classified.message;
     if (classified.reason === EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON) msg = classified.message;
     if (!nativeStatus && !provisionAttempted && !handle && attemptId && activeAttempt &&
-      (isRetryableProvisionFailure(e) || e instanceof OpenSandboxCreateAdmissionExpiredError)) {
-      const reason = e instanceof OpenSandboxCreateAdmissionExpiredError ? "provision_admission_deferred" : "provision_retry";
+      (isRetryableProvisionFailure(e) || e instanceof OpenSandboxCreateAdmissionExpiredError || isWorkerPlaneNoCapacityError(e))) {
+      const reason = (e instanceof OpenSandboxCreateAdmissionExpiredError || isWorkerPlaneNoCapacityError(e))
+        ? "provision_admission_deferred"
+        : "provision_retry";
       const retried = await retryProvisioningJob(jobId, activeAttempt, msg, reason).catch((retryError) => {
         console.error(`[dispatcher] provision retry scheduling failed for ${jobId}:`, retryError);
         return false;
       });
       if (retried) {
         inc("deepsonar_sandbox_provision_retry_total");
+        if (isWorkerPlaneNoCapacityError(e)) noteWorkerCapacityWake();
         return;
       }
     }

@@ -10,6 +10,8 @@ import {
 import {
   CleanSandboxPool,
   WARM_POOL_JOB_META,
+  WorkerPlaneNoCapacityError,
+  isWorkerPlaneNoCapacityError,
   resolveCleanPoolBucket,
   resolveWarmPoolMaxTotalSize,
   type CleanSandboxPoolEvent,
@@ -496,5 +498,147 @@ test("缺陷 4：invalidateImage 按代次拦截旧在途补池回填，即使�
     assert.ok(!pool.listIdleSandboxIds().includes("warm-sbx-1"));
   } finally {
     await pool.close();
+  }
+});
+
+test("WorkerPlaneNoCapacityError 与 onExternalCreateStart 围栏在冷创建、驱逐重试、未托管 client 和预热移交下的语义", async () => {
+  assert.equal(isWorkerPlaneNoCapacityError(new WorkerPlaneNoCapacityError()), true);
+  assert.equal(isWorkerPlaneNoCapacityError(Object.assign(new Error("saturated"), { code: "WORKER_PLANE_NO_CAPACITY" })), true);
+  assert.equal(isWorkerPlaneNoCapacityError(new Error("WORKER_PLANE_NO_CAPACITY")), true);
+  assert.equal(isWorkerPlaneNoCapacityError(new Error("ECONNRESET")), false);
+
+  const manifestBody = JSON.stringify({ contract: "deepsonar.runtime/v1" });
+  const makeSession = (id: string): OpenSandboxSession => ({
+    id,
+    async run(cmd) {
+      if (cmd.includes("tool-manifest.json") && cmd.includes("cat ")) {
+        return { exitCode: 0, stdout: manifestBody, stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    async runAsync() { throw new Error("unused"); },
+    async writeFile() {},
+    async readFile() { return Buffer.alloc(0); },
+    async getState() { return "Running"; },
+    async kill() {},
+    async close() {},
+  });
+
+  // 1) managesOutboundCreateFence=true 且驱逐后仍无容量 -> onExternalCreateStart 必须保持 0 次。
+  let warmIdle = new Set<string>(["warm-1"]);
+  let createCalls = 0;
+  let fenceCalls = 0;
+  const managedAlwaysFull: OpenSandboxClient = {
+    managesOutboundCreateFence: true,
+    async create() {
+      createCalls += 1;
+      throw new WorkerPlaneNoCapacityError();
+    },
+    async connect() { return undefined; },
+    async list() { return []; },
+    async destroy(id) { warmIdle.delete(id); },
+  };
+  const poolAlwaysFull = new CleanSandboxPool(managedAlwaysFull, { maxSizePerBucket: 1, maxTotalSize: 1, sweepIntervalMs: 0 });
+  const runnerFull = new OpenSandboxRunner(managedAlwaysFull, undefined, { warmPool: poolAlwaysFull });
+  assert.equal(runnerFull.supportsExternalCreateFence, true);
+  try {
+    warmIdle = new Set();
+    await assert.rejects(
+      () => runnerFull.provision(baseInput({
+        image: DIGEST_A,
+        env: { DEEPSONAR_ALLOW_EGRESS: "1", DEEPSONAR_DEVICE_BROKER_TOKEN: "tok" },
+        onExternalCreateStart: () => { fenceCalls += 1; },
+      })),
+      (err) => err instanceof WorkerPlaneNoCapacityError,
+    );
+    assert.equal(fenceCalls, 0);
+    assert.equal(createCalls, 1);
+  } finally {
+    await runnerFull.close();
+  }
+
+  // 2) managesOutboundCreateFence=true：先无容量再驱逐重试成功 -> 仅在真正发出 create 前触发 1 次。
+  const events: string[] = [];
+  let attempt = 0;
+  let warmCreated = false;
+  const retryClient: OpenSandboxClient = {
+    managesOutboundCreateFence: true,
+    async create(input) {
+      if (!warmCreated && input.metadata["deepsonar.job"] === WARM_POOL_JOB_META) {
+        warmCreated = true;
+        return makeSession("warm-evict-me");
+      }
+      attempt += 1;
+      if (attempt === 1) {
+        events.push("no_capacity");
+        throw new WorkerPlaneNoCapacityError();
+      }
+      input.onBeforeOutboundCreate?.();
+      events.push("outbound_create");
+      return makeSession("cold-ok");
+    },
+    async connect() { return undefined; },
+    async list() { return []; },
+    async destroy() { events.push("evict"); },
+  };
+  const retryPool = new CleanSandboxPool(retryClient, { maxSizePerBucket: 1, maxTotalSize: 1, sweepIntervalMs: 0 });
+  const runnerRetry = new OpenSandboxRunner(retryClient, undefined, { warmPool: retryPool });
+  try {
+    await retryPool.warm(baseInput({ image: DIGEST_A }), 1);
+    const handle = await runnerRetry.provision(baseInput({
+      image: DIGEST_A,
+      // 强制绕过预热池走冷创建，触发驱逐重试路径
+      env: { DEEPSONAR_ALLOW_EGRESS: "1", DEEPSONAR_DEVICE_BROKER_TOKEN: "tok" },
+      onExternalCreateStart: () => { events.push("fence"); },
+    }));
+    assert.equal(handle.sandboxId, "cold-ok");
+    assert.deepEqual(events, ["no_capacity", "evict", "fence", "outbound_create"]);
+  } finally {
+    await runnerRetry.close();
+  }
+
+  // 3) 未声明 managesOutboundCreateFence 的 client -> fail-closed 在调用 client.create 前触发围栏。
+  const unmanagedEvents: string[] = [];
+  const unmanagedClient: OpenSandboxClient = {
+    async create(input) {
+      assert.equal(input.onBeforeOutboundCreate, undefined);
+      unmanagedEvents.push("outbound_create");
+      throw new WorkerPlaneNoCapacityError();
+    },
+    async connect() { return undefined; },
+    async list() { return []; },
+  };
+  const runnerUnmanaged = new OpenSandboxRunner(unmanagedClient);
+  try {
+    await assert.rejects(() => runnerUnmanaged.provision(baseInput({
+      image: DIGEST_A,
+      onExternalCreateStart: () => { unmanagedEvents.push("fence"); },
+    })));
+    assert.deepEqual(unmanagedEvents, ["fence", "outbound_create"]);
+  } finally {
+    await runnerUnmanaged.close();
+  }
+
+  // 4) 命中预热池 -> 在 rebindLease 之前同步触发 onExternalCreateStart。
+  const warmEvents: string[] = [];
+  const warmClient: OpenSandboxClient = {
+    async create() { return makeSession("warm-hit-1"); },
+    async connect() { return undefined; },
+    async list() { return []; },
+    async destroy() {},
+    async rebindLease() { warmEvents.push("rebind"); },
+  };
+  const warmPool = new CleanSandboxPool(warmClient, { maxSizePerBucket: 1, maxTotalSize: 1, sweepIntervalMs: 0 });
+  const runnerWarm = new OpenSandboxRunner(warmClient, undefined, { warmPool });
+  try {
+    await warmPool.warm(baseInput({ image: DIGEST_A }), 1);
+    const handle = await runnerWarm.provision(baseInput({
+      image: DIGEST_A,
+      onExternalCreateStart: () => { warmEvents.push("fence"); },
+    }));
+    assert.equal(handle.sandboxId, "warm-hit-1");
+    assert.deepEqual(warmEvents, ["fence", "rebind"]);
+  } finally {
+    await runnerWarm.close();
   }
 });

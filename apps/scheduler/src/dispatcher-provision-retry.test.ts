@@ -94,10 +94,15 @@ test("source contract: opaque started failure stays unknown; retry requires curr
   assert.match(retry, /COALESCE\(settlement_json @> '\{"result":"never_started","external_effect":false\}'::jsonb, false\)/);
   // #1309 评审：host 实查「此刻没有沙箱」不得成为自动重跑授权，仍只认 never_started。
   assert.doesNotMatch(retry, /host_verified_absent/);
-  assert.match(source, /if \(!nativeStatus && !provisionAttempted && !handle && attemptId && activeAttempt &&\s*\(isRetryableProvisionFailure\(e\) \|\| e instanceof OpenSandboxCreateAdmissionExpiredError\)\)/);
+  assert.match(source, /if \(!nativeStatus && !provisionAttempted && !handle && attemptId && activeAttempt &&\s*\(isRetryableProvisionFailure\(e\) \|\| e instanceof OpenSandboxCreateAdmissionExpiredError \|\| isWorkerPlaneNoCapacityError\(e\)\)\)/);
+  assert.match(source, /provisionInput\.onExternalCreateStart = \(\) => \{\s*provisionAttempted = true;\s*\};/);
+  assert.match(source, /if \(!runner\.supportsExternalCreateFence\) provisionAttempted = true;/);
+  assert.match(source, /if \(retried && reason !== "provision_admission_deferred"\) await sql`SELECT pg_notify\('deepsonar_jobs', 'provision_retry'\)`;/);
+  assert.match(source, /if \(provider === "opensandbox" && !isWorkerPlaneNoCapacityError\(error\)\)/);
   const outboundFence = source.indexOf('if (provider === "opensandbox") assertOpenSandboxCreateAdmission(createProbe)');
   assert.ok(outboundFence > source.indexOf("await sharedAssetsPreparation?.assertCurrent()"));
   assert.ok(outboundFence < source.indexOf("provisionAttempted = true"));
+  assert.ok(outboundFence < source.indexOf("provisionInput.onExternalCreateStart = () => {"));
   // Behavioral proof is in shared-asset-lifecycle.integration.test.ts, not these source assertions.
 });
 
@@ -185,7 +190,7 @@ test("#1309 边界回归：本地 not_applied、错误文本与当日 host 实�
   assert.doesNotMatch(source, /isDefiniteSandboxStartFailure/);
   assert.doesNotMatch(source, /provisionAttempted && !isDefiniteSandboxStartFailure\(error\)/);
   // 3) 闸 1 仍要求「未发起创建」，host_verified_absent 不得进入重试分支。
-  assert.match(source, /if \(!nativeStatus && !provisionAttempted && !handle && attemptId && activeAttempt &&\s*\(isRetryableProvisionFailure\(e\) \|\| e instanceof OpenSandboxCreateAdmissionExpiredError\)\)/);
+  assert.match(source, /if \(!nativeStatus && !provisionAttempted && !handle && attemptId && activeAttempt &&\s*\(isRetryableProvisionFailure\(e\) \|\| e instanceof OpenSandboxCreateAdmissionExpiredError \|\| isWorkerPlaneNoCapacityError\(e\)\)\)/);
   // 4) 重试准入仅限 never_started；host 实查只作观测，不作结算值也不作授权。
   assert.match(source, /settlement_json @> '\{"result":"never_started","external_effect":false\}'::jsonb/);
   const retrySection = source.slice(source.indexOf("export async function retryProvisioningJob"), source.indexOf("async function retryTruncatedExecutionJob"));
@@ -278,4 +283,38 @@ test("dispatcher failure path destroys observed sandbox before failExecution and
       && executor.indexOf("options?.onExternalStart?.()") < executor.indexOf("runner.ensureHost("),
     "onExternalStart 必须在 runner.ensureHost 之前触发，防止已接触沙箱的失败误标 never_started",
   );
+});
+
+test("logClaimStarved includes workerAvailableSlots in signature and output", async () => {
+  const { logClaimStarved, resetClaimDiagnosticsForTests } = await import("./dispatch-claim-diagnostics.js");
+  resetClaimDiagnosticsForTests();
+  const lines: string[] = [];
+  const orig = console.error;
+  console.error = (...args: unknown[]) => { lines.push(args.join(" ")); };
+  try {
+    logClaimStarved({ totalActive: 7, activeProvisioning: 0, maxGlobalJobs: 12, maxConcurrentProvisioning: 2, workerAvailableSlots: 0, now: 1_000 });
+    logClaimStarved({ totalActive: 7, activeProvisioning: 0, maxGlobalJobs: 12, maxConcurrentProvisioning: 2, workerAvailableSlots: 0, now: 2_000 });
+    logClaimStarved({ totalActive: 7, activeProvisioning: 0, maxGlobalJobs: 12, maxConcurrentProvisioning: 2, workerAvailableSlots: 1, now: 3_000 });
+  } finally {
+    console.error = orig;
+    resetClaimDiagnosticsForTests();
+  }
+  assert.equal(lines.length, 2);
+  assert.match(lines[0]!, /workerSlots=0/);
+  assert.match(lines[1]!, /workerSlots=1/);
+});
+
+test("noteWorkerCapacityWake coalesces waits and unbindScheduleWake cancels pending timer", async () => {
+  const { bindScheduleWake, noteWorkerCapacityWake, unbindScheduleWake } = await import("./schedule-wake.js");
+  let kicks = 0;
+  bindScheduleWake(() => { kicks += 1; });
+  try {
+    noteWorkerCapacityWake();
+    noteWorkerCapacityWake();
+    unbindScheduleWake();
+    await new Promise((resolve) => setTimeout(resolve, 2_100));
+    assert.equal(kicks, 0);
+  } finally {
+    unbindScheduleWake();
+  }
 });
