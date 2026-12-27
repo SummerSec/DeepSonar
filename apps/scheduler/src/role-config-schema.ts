@@ -28,3 +28,12 @@ export const RoleConfigPutBody = z.object({
     runtime_knobs: z.unknown().optional(),
     config_files: z.array(z.object({ path: z.string().min(1), content: z.string() })).default([]),
   }).strict(); // #690: reject credentials / pi_extensions and any unknown RoleConfig fields
+
+export const AcknowledgeBuiltinBody = z.object({
+  expected_builtin_sha256: z.string().regex(/^[0-9a-f]{64}$/u),
+  expected_version: z.number().int().min(1).optional(),
+}).strict();
+
+export const ResetInstructionsBody = z.object({
+  expected_version: z.number().int().min(1),
+}).strict();

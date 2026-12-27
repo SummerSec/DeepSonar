@@ -11,6 +11,7 @@ import {
   validateCredentialRoleConfigBinding,
 } from "../credentials.js";
 import { DISPATCH_CLAIM_ADVISORY_KEY, scrubLeftoverRulesJson } from "../core.js";
+import { validateImportedAcknowledgedBuiltin } from "../domains/role-config/instructions-composition.js";
 import {
   ROLE_COLOR_ADVISORY_KEY,
   normalizeRoleUiColor,
@@ -602,6 +603,11 @@ export async function applyPlatformImport(
         if (instructionsMode === "replace" && (!instructionsMarkdown || instructionsMarkdown.trim().length === 0)) {
           throw new Error(`RoleConfig ${roleName} 使用 replace 模式时 instructions_markdown 不能为空`);
         }
+        const acknowledgedBuiltin = validateImportedAcknowledgedBuiltin(
+          roleName,
+          rc.acknowledged_builtin_sha256,
+          rc.acknowledged_builtin_markdown,
+        );
 
         await tx`DELETE FROM role_configs WHERE project_id IS NULL AND role_id = ${role.id as string}`;
         const [created] = await tx`
@@ -626,8 +632,8 @@ export async function applyPlatformImport(
             runtime_knobs_json: runtimeKnobs as never,
             instructions_mode: instructionsMode,
             instructions_markdown: instructionsMarkdown,
-            acknowledged_builtin_sha256: typeof rc.acknowledged_builtin_sha256 === "string" ? rc.acknowledged_builtin_sha256 : null,
-            acknowledged_builtin_markdown: typeof rc.acknowledged_builtin_markdown === "string" ? rc.acknowledged_builtin_markdown : null,
+            acknowledged_builtin_sha256: acknowledgedBuiltin.sha256,
+            acknowledged_builtin_markdown: acknowledgedBuiltin.markdown,
             runtime_image_key: (rc.runtime_image_key as string) ?? null,
             version: 1,
           })}

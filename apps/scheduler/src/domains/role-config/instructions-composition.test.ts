@@ -13,7 +13,9 @@ import {
   hasBuiltinInstructionsUpdate,
   hasCustomInstructions,
   parseInstructionsMode,
+  resolveBuiltinBaselineStatus,
   resolveRoleEffectiveInstructions,
+  validateImportedAcknowledgedBuiltin,
 } from "./instructions-composition.js";
 
 test("builtin instructions cover all 10 roles with required contract markers and exact v106 hashes", () => {
@@ -215,7 +217,17 @@ test("hasBuiltinInstructionsUpdate stays silent for uncustomized append rows and
     }),
     false,
   );
-  // Customized append row raises notice when sha differs or is null.
+  // Customized append row with NULL acknowledged sha is "unacknowledged" (NOT "updated").
+  assert.equal(
+    resolveBuiltinBaselineStatus({
+      isBuiltin: true,
+      roleName: "explore",
+      instructionsMode: "append",
+      instructionsMarkdown: "team rule",
+      acknowledgedBuiltinSha256: null,
+    }),
+    "unacknowledged",
+  );
   assert.equal(
     hasBuiltinInstructionsUpdate({
       isBuiltin: true,
@@ -224,7 +236,17 @@ test("hasBuiltinInstructionsUpdate stays silent for uncustomized append rows and
       instructionsMarkdown: "team rule",
       acknowledgedBuiltinSha256: null,
     }),
-    true,
+    false,
+  );
+  assert.equal(
+    resolveBuiltinBaselineStatus({
+      isBuiltin: true,
+      roleName: "explore",
+      instructionsMode: "append",
+      instructionsMarkdown: "team rule",
+      acknowledgedBuiltinSha256: currentSha,
+    }),
+    "current",
   );
   assert.equal(
     hasBuiltinInstructionsUpdate({
@@ -236,7 +258,17 @@ test("hasBuiltinInstructionsUpdate stays silent for uncustomized append rows and
     }),
     false,
   );
-  // Replace row raises notice when sha differs, clears when acknowledged.
+  // Replace row raises "updated" when known sha differs, clears when acknowledged.
+  assert.equal(
+    resolveBuiltinBaselineStatus({
+      isBuiltin: true,
+      roleName: "explore",
+      instructionsMode: "replace",
+      instructionsMarkdown: "custom full prompt",
+      acknowledgedBuiltinSha256: "0".repeat(64),
+    }),
+    "updated",
+  );
   assert.equal(
     hasBuiltinInstructionsUpdate({
       isBuiltin: true,
@@ -257,4 +289,16 @@ test("hasBuiltinInstructionsUpdate stays silent for uncustomized append rows and
     }),
     false,
   );
+});
+
+test("validateImportedAcknowledgedBuiltin requires paired consistent sha256 and markdown", () => {
+  assert.deepEqual(validateImportedAcknowledgedBuiltin("explore", null, null), { sha256: null, markdown: null });
+  assert.deepEqual(validateImportedAcknowledgedBuiltin("explore", undefined, undefined), { sha256: null, markdown: null });
+  const md = "historical baseline body\r\nline 2";
+  const sha = sha256InstructionText(md);
+  assert.deepEqual(validateImportedAcknowledgedBuiltin("explore", sha, md), { sha256: sha, markdown: md });
+  assert.throws(() => validateImportedAcknowledgedBuiltin("explore", sha, null), /必须同时存在或同时为空/u);
+  assert.throws(() => validateImportedAcknowledgedBuiltin("explore", null, md), /必须同时存在或同时为空/u);
+  assert.throws(() => validateImportedAcknowledgedBuiltin("explore", "bad-sha", md), /64 位小写十六进制/u);
+  assert.throws(() => validateImportedAcknowledgedBuiltin("explore", "0".repeat(64), md), /摘要不一致/u);
 });

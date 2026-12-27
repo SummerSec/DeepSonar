@@ -3150,17 +3150,34 @@ const OPS: Op[] = [
     method: "post",
     path: "/role-configs/{id}/acknowledge-builtin",
     summary: "确认已知悉内置角色提示词基线更新（不改写用户自定义层）",
-    description: "{id} 是 role_configs.id UUID。仅内置角色支持；非内置角色返回 400 BUILTIN_BASELINE_NOT_FOUND。仅更新 acknowledged_builtin_* 并递增 version。",
+    description: "{id} 是 role_configs.id UUID。仅内置角色支持；非内置角色返回 400 BUILTIN_BASELINE_NOT_FOUND。须传入 expected_builtin_sha256（可选 expected_version）绑定界面所见基线；基线或版本不一致返回 409（BUILTIN_BASELINE_CHANGED / ROLE_CONFIG_VERSION_CONFLICT），不覆盖最新记录。",
     scope: "agents:write",
     tags: ["RoleConfig"],
+    body: {
+      type: "object",
+      additionalProperties: false,
+      required: ["expected_builtin_sha256"],
+      properties: {
+        expected_builtin_sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        expected_version: { type: "integer", minimum: 1 },
+      },
+    },
   },
   {
     method: "post",
     path: "/role-configs/{id}/reset-instructions",
     summary: "重置内置角色提示词层为默认（append + NULL）",
-    description: "{id} 是 role_configs.id UUID。仅内置角色支持；非内置角色返回 400 BUILTIN_BASELINE_NOT_FOUND。仅重置 instructions_mode / instructions_markdown 并对齐 acknowledged_builtin_*，保留工具、模块、模型等其他配置。",
+    description: "{id} 是 role_configs.id UUID。仅内置角色支持；非内置角色返回 400 BUILTIN_BASELINE_NOT_FOUND。须传入 expected_version 绑定用户确认重置时所见版本；若已被并发修改返回 409 ROLE_CONFIG_VERSION_CONFLICT 并保留最新内容。",
     scope: "agents:write",
     tags: ["RoleConfig"],
+    body: {
+      type: "object",
+      additionalProperties: false,
+      required: ["expected_version"],
+      properties: {
+        expected_version: { type: "integer", minimum: 1 },
+      },
+    },
   },
   {
     method: "put",

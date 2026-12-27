@@ -1,5 +1,9 @@
 import { validateRoleConfigValues } from "../../role-config-values.js";
-import { RoleConfigPutBody } from "../../role-config-schema.js";
+import {
+  AcknowledgeBuiltinBody,
+  ResetInstructionsBody,
+  RoleConfigPutBody,
+} from "../../role-config-schema.js";
 import { createHash } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { AgentCliWriteSchema } from "@deepsonar/shared-types";
@@ -21,9 +25,9 @@ import { parseRuntimeKnobOverride } from "../../runtime-knobs.js";
 import { getBuiltinRoleInstructions, normalizeInstructionText } from "./builtin-instructions.js";
 import {
   composeLayerInstructions,
-  hasBuiltinInstructionsUpdate,
   hasCustomInstructions,
   parseInstructionsMode,
+  resolveBuiltinBaselineStatus,
   resolveRoleEffectiveInstructions,
 } from "./instructions-composition.js";
 const RoleBody = z.object({
@@ -257,13 +261,14 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
       ? (cfg.acknowledged_builtin_markdown as string | null | undefined) ?? null
       : null;
     const builtin = getBuiltinRoleInstructions(roleName, isBuiltin);
-    const hasBuiltinUpdate = hasBuiltinInstructionsUpdate({
+    const baselineStatus = resolveBuiltinBaselineStatus({
       isBuiltin,
       roleName,
       instructionsMode: mode,
       instructionsMarkdown,
       acknowledgedBuiltinSha256: acknowledgedSha256,
     });
+    const hasBuiltinUpdate = baselineStatus === "updated";
     let effectiveInstructions: string | null;
     if (cfg.project_id) {
       const [globalCfg] = await sql`
@@ -306,6 +311,7 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
       builtin_instructions_sha256: builtin?.sha256 ?? null,
       acknowledged_builtin_sha256: acknowledgedSha256,
       acknowledged_builtin_markdown: acknowledgedMarkdown,
+      builtin_baseline_status: baselineStatus,
       has_builtin_update: hasBuiltinUpdate,
       effective_instructions_markdown: effectiveInstructions,
       config_files: files,
@@ -689,6 +695,15 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
   app.post("/role-configs/:id/acknowledge-builtin", async (req, reply) => {
     const { id } = req.params as { id: string };
     if (rejectUnlessUuid(reply, id, INVALID_ROLE_CONFIG_ID)) return;
+    const parsed = AcknowledgeBuiltinBody.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "必须传入有效的 expected_builtin_sha256（64 位小写十六进制），可选传入 expected_version（正整数）。请先读取最新 RoleConfig 后再提交确认。",
+        error_code: "EXPECTED_BUILTIN_SHA256_REQUIRED",
+        issues: parsed.error.issues,
+      });
+    }
+    const body = parsed.data;
     const actorProjectId = req.actor?.projectId ?? null;
     const [row] = await sql`
       SELECT rc.id, rc.project_id, rc.role_id, r.name AS role_name, r.builtin AS role_builtin
@@ -709,17 +724,55 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
         error_code: "BUILTIN_BASELINE_NOT_FOUND",
       });
     }
-    await sql.begin(async (txRaw) => {
+    const conflict = await sql.begin(async (txRaw) => {
       const tx = txRaw as unknown as typeof sql;
       await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
-      await tx`
-        UPDATE role_configs
-        SET acknowledged_builtin_sha256 = ${builtin.sha256},
-            acknowledged_builtin_markdown = ${builtin.markdown},
-            version = version + 1,
-            updated_at = now()
-        WHERE id = ${id}`;
+      if (body.expected_builtin_sha256 !== builtin.sha256) {
+        return {
+          statusCode: 409 as const,
+          payload: {
+            error: "当前内置提示词基线已与所见摘要不一致，请刷新核对最新基线后再确认知悉。",
+            error_code: "BUILTIN_BASELINE_CHANGED",
+            expected_builtin_sha256: body.expected_builtin_sha256,
+            current_builtin_sha256: builtin.sha256,
+          },
+        };
+      }
+      if (body.expected_version !== undefined) {
+        const updated = await tx`
+          UPDATE role_configs
+          SET acknowledged_builtin_sha256 = ${builtin.sha256},
+              acknowledged_builtin_markdown = ${builtin.markdown},
+              version = version + 1,
+              updated_at = now()
+          WHERE id = ${id} AND version = ${body.expected_version}
+          RETURNING id`;
+        if (updated.length === 0) {
+          const [current] = await tx`SELECT version FROM role_configs WHERE id = ${id}`;
+          return {
+            statusCode: 409 as const,
+            payload: {
+              error: "RoleConfig 已被其他操作更新，请刷新核对最新内容后再确认知悉。",
+              error_code: "ROLE_CONFIG_VERSION_CONFLICT",
+              expected_version: body.expected_version,
+              current_version: current ? Number(current.version) : null,
+            },
+          };
+        }
+      } else {
+        await tx`
+          UPDATE role_configs
+          SET acknowledged_builtin_sha256 = ${builtin.sha256},
+              acknowledged_builtin_markdown = ${builtin.markdown},
+              version = version + 1,
+              updated_at = now()
+          WHERE id = ${id}`;
+      }
+      return null;
     });
+    if (conflict) {
+      return reply.code(conflict.statusCode).send(conflict.payload);
+    }
     await audit(req, {
       action: "role_config.acknowledge_builtin",
       resourceType: "role_config",
@@ -736,6 +789,15 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
   app.post("/role-configs/:id/reset-instructions", async (req, reply) => {
     const { id } = req.params as { id: string };
     if (rejectUnlessUuid(reply, id, INVALID_ROLE_CONFIG_ID)) return;
+    const parsed = ResetInstructionsBody.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "必须传入当前看到的 expected_version（正整数），防止并发保存时误清空最新提示词。请先读取最新 RoleConfig 后重试。",
+        error_code: "EXPECTED_VERSION_REQUIRED",
+        issues: parsed.error.issues,
+      });
+    }
+    const body = parsed.data;
     const actorProjectId = req.actor?.projectId ?? null;
     const [row] = await sql`
       SELECT rc.id, rc.project_id, rc.role_id, r.name AS role_name, r.builtin AS role_builtin
@@ -756,10 +818,10 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
         error_code: "BUILTIN_BASELINE_NOT_FOUND",
       });
     }
-    await sql.begin(async (txRaw) => {
+    const conflict = await sql.begin(async (txRaw) => {
       const tx = txRaw as unknown as typeof sql;
       await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
-      await tx`
+      const updated = await tx`
         UPDATE role_configs
         SET instructions_mode = 'append',
             instructions_markdown = NULL,
@@ -767,8 +829,25 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
             acknowledged_builtin_markdown = ${builtin.markdown},
             version = version + 1,
             updated_at = now()
-        WHERE id = ${id}`;
+        WHERE id = ${id} AND version = ${body.expected_version}
+        RETURNING id`;
+      if (updated.length === 0) {
+        const [current] = await tx`SELECT version FROM role_configs WHERE id = ${id}`;
+        return {
+          statusCode: 409 as const,
+          payload: {
+            error: "检测到版本变化，已取消重置以保护最新保存的自定义内容。请刷新页面核对后重试。",
+            error_code: "ROLE_CONFIG_VERSION_CONFLICT",
+            expected_version: body.expected_version,
+            current_version: current ? Number(current.version) : null,
+          },
+        };
+      }
+      return null;
     });
+    if (conflict) {
+      return reply.code(conflict.statusCode).send(conflict.payload);
+    }
     await audit(req, {
       action: "role_config.reset_instructions",
       resourceType: "role_config",

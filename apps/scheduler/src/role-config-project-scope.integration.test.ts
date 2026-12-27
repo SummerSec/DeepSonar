@@ -262,6 +262,14 @@ const ownDelete = await inject("DELETE", `/projects/${ownProjectId}/role-configs
       assert.ok(String(appendView.effective_instructions_markdown).includes("自定义追加段落"));
       assert.ok(String(appendView.effective_instructions_markdown).includes(String(appendView.builtin_instructions_markdown)));
 
+      // 历史确认记录缺失（NULL）不得被误报为「已更新」，应为 unacknowledged
+      await sql`UPDATE role_configs SET acknowledged_builtin_sha256 = NULL, acknowledged_builtin_markdown = NULL WHERE id = ${globalRoleConfigId}`;
+      const listNullAck = await inject("GET", "/role-configs/global", undefined, adminHeaders);
+      assert.equal(listNullAck.statusCode, 200, listNullAck.payload);
+      const nullAckView = JSON.parse(listNullAck.payload).find((row: { id: string }) => row.id === globalRoleConfigId);
+      assert.equal(nullAckView.builtin_baseline_status, "unacknowledged");
+      assert.equal(nullAckView.has_builtin_update, false);
+
       // 模拟旧已确认哈希后编辑自定义内容不得静默吞掉更新提醒，只有 acknowledge-builtin 才清零
       await sql`UPDATE role_configs SET acknowledged_builtin_sha256 = 'outdated-sha', acknowledged_builtin_markdown = 'old baseline' WHERE id = ${globalRoleConfigId}`;
       const editWithStaleAck = await inject("PUT", `/role-configs/global/${roleId}`, {
@@ -271,16 +279,55 @@ const ownDelete = await inject("DELETE", `/projects/${ownProjectId}/role-configs
       }, adminHeaders);
       assert.equal(editWithStaleAck.statusCode, 200, editWithStaleAck.payload);
       const staleView = JSON.parse(editWithStaleAck.payload);
+      assert.equal(staleView.builtin_baseline_status, "updated");
       assert.equal(staleView.has_builtin_update, true);
       assert.equal(staleView.acknowledged_builtin_sha256, "outdated-sha");
 
-      const ackResp = await inject("POST", `/role-configs/${globalRoleConfigId}/acknowledge-builtin`, undefined, adminHeaders);
+      // acknowledge-builtin 绑定 expected_builtin_sha256 / expected_version；不匹配时 409 拒绝
+      const ackMissingBody = await inject("POST", `/role-configs/${globalRoleConfigId}/acknowledge-builtin`, {}, adminHeaders);
+      assert.equal(ackMissingBody.statusCode, 400, ackMissingBody.payload);
+      assert.equal(JSON.parse(ackMissingBody.payload).error_code, "EXPECTED_BUILTIN_SHA256_REQUIRED");
+
+      const ackWrongSha = await inject("POST", `/role-configs/${globalRoleConfigId}/acknowledge-builtin`, {
+        expected_builtin_sha256: "0".repeat(64),
+        expected_version: staleView.version,
+      }, adminHeaders);
+      assert.equal(ackWrongSha.statusCode, 409, ackWrongSha.payload);
+      assert.equal(JSON.parse(ackWrongSha.payload).error_code, "BUILTIN_BASELINE_CHANGED");
+
+      const ackStaleVersion = await inject("POST", `/role-configs/${globalRoleConfigId}/acknowledge-builtin`, {
+        expected_builtin_sha256: staleView.builtin_instructions_sha256,
+        expected_version: staleView.version - 1,
+      }, adminHeaders);
+      assert.equal(ackStaleVersion.statusCode, 409, ackStaleVersion.payload);
+      assert.equal(JSON.parse(ackStaleVersion.payload).error_code, "ROLE_CONFIG_VERSION_CONFLICT");
+
+      const ackResp = await inject("POST", `/role-configs/${globalRoleConfigId}/acknowledge-builtin`, {
+        expected_builtin_sha256: staleView.builtin_instructions_sha256,
+        expected_version: staleView.version,
+      }, adminHeaders);
       assert.equal(ackResp.statusCode, 200, ackResp.payload);
       const ackView = JSON.parse(ackResp.payload);
+      assert.equal(ackView.builtin_baseline_status, "current");
       assert.equal(ackView.has_builtin_update, false);
       assert.equal(ackView.instructions_markdown, "再次编辑附加段落");
 
-      const resetResp = await inject("POST", `/role-configs/${globalRoleConfigId}/reset-instructions`, undefined, adminHeaders);
+      // reset-instructions 必须绑定 expected_version；过时版本 409 拒绝且保留最新保存的用户正文
+      const resetMissingBody = await inject("POST", `/role-configs/${globalRoleConfigId}/reset-instructions`, {}, adminHeaders);
+      assert.equal(resetMissingBody.statusCode, 400, resetMissingBody.payload);
+      assert.equal(JSON.parse(resetMissingBody.payload).error_code, "EXPECTED_VERSION_REQUIRED");
+
+      const resetStaleVersion = await inject("POST", `/role-configs/${globalRoleConfigId}/reset-instructions`, {
+        expected_version: ackView.version - 1,
+      }, adminHeaders);
+      assert.equal(resetStaleVersion.statusCode, 409, resetStaleVersion.payload);
+      assert.equal(JSON.parse(resetStaleVersion.payload).error_code, "ROLE_CONFIG_VERSION_CONFLICT");
+      const [preservedAfterConflict] = await sql`SELECT instructions_markdown FROM role_configs WHERE id = ${globalRoleConfigId}`;
+      assert.equal(preservedAfterConflict.instructions_markdown, "再次编辑附加段落");
+
+      const resetResp = await inject("POST", `/role-configs/${globalRoleConfigId}/reset-instructions`, {
+        expected_version: ackView.version,
+      }, adminHeaders);
       assert.equal(resetResp.statusCode, 200, resetResp.payload);
       const resetView = JSON.parse(resetResp.payload);
       assert.equal(resetView.instructions_mode, "append");
@@ -302,10 +349,14 @@ const ownDelete = await inject("DELETE", `/projects/${ownProjectId}/role-configs
       const customView = JSON.parse(customPut.payload);
       assert.equal(customView.builtin_instructions_markdown, null);
       assert.equal(customView.has_builtin_update, false);
-      const rejectNonBuiltinAck = await inject("POST", `/role-configs/${customView.id}/acknowledge-builtin`, undefined, adminHeaders);
+      const rejectNonBuiltinAck = await inject("POST", `/role-configs/${customView.id}/acknowledge-builtin`, {
+        expected_builtin_sha256: "0".repeat(64),
+      }, adminHeaders);
       assert.equal(rejectNonBuiltinAck.statusCode, 400, rejectNonBuiltinAck.payload);
       assert.equal(JSON.parse(rejectNonBuiltinAck.payload).error_code, "BUILTIN_BASELINE_NOT_FOUND");
-      const rejectNonBuiltinReset = await inject("POST", `/role-configs/${customView.id}/reset-instructions`, undefined, adminHeaders);
+      const rejectNonBuiltinReset = await inject("POST", `/role-configs/${customView.id}/reset-instructions`, {
+        expected_version: customView.version,
+      }, adminHeaders);
       assert.equal(rejectNonBuiltinReset.statusCode, 400, rejectNonBuiltinReset.payload);
       assert.equal(JSON.parse(rejectNonBuiltinReset.payload).error_code, "BUILTIN_BASELINE_NOT_FOUND");
       const updatedRole = await inject("PATCH", `/agent-roles/${createdRoleId}`, { description: "updated" }, adminHeaders);
