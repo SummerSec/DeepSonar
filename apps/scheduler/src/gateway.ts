@@ -22,6 +22,7 @@ import { gatewayEndToEndHeaders, appendGatewayHeaders, requestGatewayHttp } from
 import { assertGatewayOutputBudget, assertGatewayUnambiguousPolicyJson, gatewayObservationBytes, transparentGatewayUrl } from "./gateway-transparent-policy.js";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import rateLimit from "@fastify/rate-limit";
 import { audit, recordSystemAudit } from "./audit.js";
 import { config } from "./config.js";
 import { jobTokenQuotaExhausted } from "./runtime-knobs.js";
@@ -1259,6 +1260,7 @@ function recordGatewayRetryMetrics(
 export function registerGateway(app: FastifyInstance): void {
   // Encapsulation keeps raw-body parsing local to this proxy, never platform APIs.
   void app.register(async (app) => {
+  await app.register(rateLimit, { max: 6_000, timeWindow: "1 minute" });
   app.removeAllContentTypeParsers();
   app.addContentTypeParser("*", { parseAs: "buffer", bodyLimit: MODEL_GATEWAY_BODY_LIMIT },
     (_req, body, done) => done(null, body));

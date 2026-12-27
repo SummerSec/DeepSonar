@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import rateLimit from "@fastify/rate-limit";
 import { WorkspaceSnapshotKindSchema } from "@deepsonar/shared-types";
 import { z } from "zod";
 import { audit } from "../../audit.js";
@@ -167,7 +168,12 @@ export function registerWorkspaceSnapshotRoutes(app: FastifyInstance): void {
     },
   );
 
-  app.get("/projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId", async (req, reply) => {
+  void app.register(async (rateLimited) => {
+    await rateLimited.register(rateLimit, { global: false });
+    rateLimited.get(
+      "/projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId",
+      { config: { rateLimit: { max: 300, timeWindow: "1 minute" } } },
+      async (req, reply) => {
     try {
       const { id, canvasId, snapshotId } = req.params as { id: string; canvasId: string; snapshotId: string };
       const projectId = UuidParam.parse(id);
@@ -185,6 +191,7 @@ export function registerWorkspaceSnapshotRoutes(app: FastifyInstance): void {
     } catch (error) {
       return errorReply(reply, error);
     }
+    });
   });
 
   app.get("/projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId/archive", async (req, reply) => {

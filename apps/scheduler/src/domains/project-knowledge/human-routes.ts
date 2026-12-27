@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import rateLimit from "@fastify/rate-limit";
 import { z } from "zod";
 import { audit } from "../../audit.js";
 import { actorHasScope } from "../../auth.js";
@@ -65,7 +66,11 @@ export function registerHumanKnowledgeRoutes(
   const db = deps.db;
   const recordAudit = deps.recordAudit ?? audit;
 
-  app.post("/projects/:id/knowledge", async (req, reply) => {
+  void app.register(async (rateLimited) => {
+    await rateLimited.register(rateLimit, { global: false });
+    const knowledgeRateLimit = { config: { rateLimit: { max: 120, timeWindow: "1 minute" } } };
+
+    rateLimited.post("/projects/:id/knowledge", knowledgeRateLimit, async (req, reply) => {
     const projectId = Id.parse((req.params as { id: string }).id);
     if (!access(req, reply, projectId)) return reply;
     try {
@@ -78,7 +83,7 @@ export function registerHumanKnowledgeRoutes(
     } catch (error) { return reply_(reply, error); }
   });
 
-  app.post("/projects/:id/knowledge/:itemId/versions", async (req, reply) => {
+    rateLimited.post("/projects/:id/knowledge/:itemId/versions", knowledgeRateLimit, async (req, reply) => {
     const { id, itemId } = req.params as { id: string; itemId: string };
     const projectId = Id.parse(id);
     const parsedItem = Id.parse(itemId);
@@ -102,7 +107,7 @@ export function registerHumanKnowledgeRoutes(
     } catch (error) { return reply_(reply, error); }
   });
 
-  app.post("/projects/:id/knowledge/:itemId/archive", async (req, reply) => {
+    rateLimited.post("/projects/:id/knowledge/:itemId/archive", knowledgeRateLimit, async (req, reply) => {
     const { id, itemId } = req.params as { id: string; itemId: string };
     const projectId = Id.parse(id);
     const parsedItem = Id.parse(itemId);
@@ -115,7 +120,7 @@ export function registerHumanKnowledgeRoutes(
     } catch (error) { return reply_(reply, error); }
   });
 
-  app.post("/projects/:id/knowledge/:itemId/restore", async (req, reply) => {
+    rateLimited.post("/projects/:id/knowledge/:itemId/restore", knowledgeRateLimit, async (req, reply) => {
     const { id, itemId } = req.params as { id: string; itemId: string };
     const projectId = Id.parse(id);
     const parsedItem = Id.parse(itemId);
@@ -129,5 +134,6 @@ export function registerHumanKnowledgeRoutes(
         resourceId: parsedItem, after: { status: result.status, reason: body.reason ?? null } });
       return result;
     } catch (error) { return reply_(reply, error); }
+    });
   });
 }
