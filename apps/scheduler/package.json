@@ -16,6 +16,7 @@
     "@aws-sdk/client-s3": "^3.1194.0",
     "@deepsonar/runtime-sandbox": "workspace:*",
     "@deepsonar/shared-types": "workspace:*",
+    "@fastify/rate-limit": "^11.3.1",
     "@fastify/websocket": "^11.3.8",
     "ae-cvss-calculator": "1.0.13",
     "csv-parse": "^7.0.3",

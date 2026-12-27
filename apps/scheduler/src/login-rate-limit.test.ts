@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   evaluateLoginRateLimitWindow,
   LOGIN_IDENTITY_ATTEMPT_LIMIT,
+  LOGIN_IP_ATTEMPT_LIMIT,
   LOGIN_RATE_LIMIT_WINDOW_MS,
   LoginRateLimitError,
   loginIdentityKey,
@@ -60,16 +61,46 @@ test("LOGIN_RATE_LIMITED is a stable machine-readable error", () => {
 test("change-password and change-username routes apply consumeLoginAttempt before verifyPassword", async () => {
   const { readFileSync } = await import("node:fs");
   const source = readFileSync(new URL("./domains/auth/routes.ts", import.meta.url), "utf8");
-  for (const route of ["/auth/change-password", "/auth/change-username"]) {
-    const start = source.indexOf(`app.post("${route}"`);
-    assert.ok(start >= 0, `missing route ${route}`);
-    const end = source.indexOf("\n  });", start);
+  for (const route of ["/auth/login", "/auth/change-password", "/auth/change-username"]) {
+    const start = source.indexOf(`rateLimitedAuth.post("${route}"`);
+    assert.ok(start >= 0, `missing rateLimitedAuth route ${route}`);
+    const end = source.indexOf("\n    });", start);
     assert.ok(end > start, `missing end of route ${route}`);
     const body = source.slice(start, end);
-    const limitIdx = body.indexOf("consumeLoginAttempt({ username: `acct:${req.actor.id}`, ip: req.ip })");
-    const verifyIdx = body.indexOf("verifyPassword(");
-    assert.ok(limitIdx > 0 && verifyIdx > limitIdx, `${route} must rate-limit with isolated acct: bucket before verifyPassword`);
-    assert.match(body, /\.code\(429\)/u, `${route} must return 429 when rate-limited`);
-    assert.match(body, /\.header\("retry-after", String\(rateLimit\.retryAfterSec\)\)/u, `${route} must emit retry-after`);
+    assert.match(body, /config:\s*\{\s*rateLimit:/u, `${route} must declare inline config.rateLimit`);
+    if (route !== "/auth/login") {
+      const limitIdx = body.indexOf("consumeLoginAttempt({ username: `acct:${req.actor.id}`, ip: req.ip })");
+      const verifyIdx = body.indexOf("verifyPassword(");
+      assert.ok(limitIdx > 0 && verifyIdx > limitIdx, `${route} must rate-limit with isolated acct: bucket before verifyPassword`);
+      assert.match(body, /\.code\(429\)/u, `${route} must return 429 when rate-limited`);
+      assert.match(body, /\.header\("retry-after", String\(rateLimit\.retryAfterSec\)\)/u, `${route} must emit retry-after`);
+    }
+  }
+});
+
+test("@fastify/rate-limit enforces per-route 429 on /auth/change-password and leaves /auth/status unlimited", async () => {
+  const Fastify = (await import("fastify")).default;
+  const { registerAuthRoutes } = await import("./domains/auth/routes.js");
+  const app = Fastify({ logger: false });
+  const routeConfigs = new Map<string, unknown>();
+  app.addHook("onRoute", (route) => {
+    const methods = Array.isArray(route.method) ? route.method : [route.method];
+    for (const method of methods) routeConfigs.set(`${String(method).toUpperCase()} ${route.url}`, route.config);
+  });
+  registerAuthRoutes(app);
+  await app.ready();
+  try {
+    const statusConfig = routeConfigs.get("GET /auth/status") as { rateLimit?: unknown } | undefined;
+    assert.equal(statusConfig?.rateLimit, undefined, "/auth/status must remain exempt from global rate limit");
+    for (let i = 0; i < LOGIN_IP_ATTEMPT_LIMIT; i += 1) {
+      const res = await app.inject({ method: "POST", url: "/auth/change-password", payload: {} });
+      assert.equal(res.statusCode, 403, `attempt ${i + 1} should reach handler auth check`);
+    }
+    const limited = await app.inject({ method: "POST", url: "/auth/change-password", payload: {} });
+    assert.equal(limited.statusCode, 429);
+    assert.ok(Number(limited.headers["retry-after"]) >= 1, "429 response must include retry-after header");
+    assert.equal(limited.json().error_code, "LOGIN_RATE_LIMITED");
+  } finally {
+    await app.close();
   }
 });

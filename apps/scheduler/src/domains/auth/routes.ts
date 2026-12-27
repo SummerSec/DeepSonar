@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify";
+import rateLimit from "@fastify/rate-limit";
 import { z } from "zod";
 import { audit } from "../../audit.js";
 import { config } from "../../config.js";
@@ -17,7 +18,12 @@ import {
   verifyPassword,
   type UserRole,
 } from "../../users.js";
-import { consumeLoginAttempt, LoginRateLimitError } from "../../login-rate-limit.js";
+import {
+  consumeLoginAttempt,
+  LOGIN_IP_ATTEMPT_LIMIT,
+  LOGIN_RATE_LIMIT_WINDOW_MS,
+  LoginRateLimitError,
+} from "../../login-rate-limit.js";
 import { issueWsTicket } from "../../ws-tickets.js";
 
 const STREAMABLE_JOB_STATUSES = new Set(["running", "waiting_human"]);
@@ -81,46 +87,6 @@ export function registerAuthRoutes(app: FastifyInstance): void {
     return reply.code(403).send({ error: "首个管理员必须由部署秘密初始化", error_code: "BOOTSTRAP_REQUIRES_DEPLOYMENT_SECRET" });
   });
 
-  app.post("/auth/login", async (req, reply) => {
-    const body = z
-      .object({
-        username: z.string().min(1).max(64),
-        password: z.string().min(1).max(200),
-      })
-      .parse(req.body);
-    try {
-      const session = await loginUser(body.username, body.password, {
-        ip: req.ip,
-        userAgent: req.headers["user-agent"],
-      });
-      await audit(req, {
-        action: "auth.login",
-        resourceType: "user",
-        resourceId: session.user.id,
-        after: { username: session.user.username },
-      });
-      return session;
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      const code = e && typeof e === "object" && "code" in e ? String((e as { code: string }).code) : "LOGIN_FAILED";
-      await audit(req, {
-        action: "auth.login_failed",
-        resourceType: "user",
-        resourceId: body.username,
-        result: "denied",
-        errorCode: code,
-      });
-      if (e instanceof LoginRateLimitError || code === "LOGIN_RATE_LIMITED") {
-        const retryAfter = e instanceof LoginRateLimitError ? e.retryAfterSec : 300;
-        return reply
-          .code(429)
-          .header("Retry-After", String(retryAfter))
-          .send({ error: msg, error_code: "LOGIN_RATE_LIMITED", retry_after_sec: retryAfter });
-      }
-      return reply.code(401).send({ error: msg, error_code: code });
-    }
-  });
-
   app.post("/auth/logout", async (req, reply) => {
     const header = req.headers.authorization ?? "";
     const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
@@ -164,114 +130,187 @@ export function registerAuthRoutes(app: FastifyInstance): void {
     };
   });
 
-  app.post("/auth/change-password", async (req, reply) => {
-    if (req.actor?.type !== "user" || !req.actor.id) {
-      return reply.code(403).send({ error: "仅登录用户可修改自己的密码" });
-    }
-    const body = z
-      .object({
-        current_password: z.string().min(1),
-        new_password: z.string().min(8).max(200),
-      })
-      .parse(req.body);
-    const [row] = await sql`SELECT * FROM users WHERE id = ${req.actor.id}`;
-    if (!row) return reply.code(404).send({ error: "user not found" });
-    const rateLimit = await consumeLoginAttempt({ username: `acct:${req.actor.id}`, ip: req.ip });
-    if (rateLimit.limited) {
-      await audit(req, {
-        action: "auth.change_password",
-        resourceType: "user",
-        resourceId: req.actor.id,
-        result: "denied",
-        errorCode: "LOGIN_RATE_LIMITED",
-      });
-      return reply
-        .code(429)
-        .header("retry-after", String(rateLimit.retryAfterSec))
-        .send({ error: "操作过于频繁，请稍后再试", error_code: "LOGIN_RATE_LIMITED", retry_after_sec: rateLimit.retryAfterSec });
-    }
-    if (!verifyPassword(body.current_password, row.password_salt as string, row.password_hash as string)) {
-      await audit(req, {
-        action: "auth.change_password",
-        resourceType: "user",
-        resourceId: req.actor.id,
-        result: "denied",
-        errorCode: "BAD_CURRENT_PASSWORD",
-      });
-      return reply.code(401).send({ error: "当前密码错误" });
-    }
-    await setUserPassword(req.actor.id, body.new_password);
-    const session = await issueUserSession(req.actor.id, {
-      ip: req.ip,
-      userAgent: req.headers["user-agent"],
-    });
-    await audit(req, {
-      action: "auth.change_password",
-      resourceType: "user",
-      resourceId: req.actor.id,
-    });
-    return { ok: true, token: session.token, expires_at: session.expires_at, user: session.user };
+  app.register(rateLimit, {
+    global: false,
+    errorResponseBuilder: (_req, context) => ({
+      statusCode: 429,
+      error: "操作过于频繁，请稍后再试",
+      error_code: "LOGIN_RATE_LIMITED",
+      retry_after_sec: Math.max(1, Math.ceil(context.ttl / 1000)),
+    }),
   });
 
-  app.post("/auth/change-username", async (req, reply) => {
-    if (req.actor?.type !== "user" || !req.actor.id) {
-      return reply.code(403).send({ error: "仅登录用户可修改自己的登录名" });
-    }
-    const body = z
-      .object({
-        current_password: z.string().min(1),
-        new_username: z.string().min(2).max(64),
-      })
-      .parse(req.body);
-    const [row] = await sql`SELECT * FROM users WHERE id = ${req.actor.id}`;
-    if (!row) return reply.code(404).send({ error: "user not found" });
-    const rateLimit = await consumeLoginAttempt({ username: `acct:${req.actor.id}`, ip: req.ip });
-    if (rateLimit.limited) {
-      await audit(req, {
-        action: "auth.change_username",
-        resourceType: "user",
-        resourceId: req.actor.id,
-        result: "denied",
-        errorCode: "LOGIN_RATE_LIMITED",
-      });
-      return reply
-        .code(429)
-        .header("retry-after", String(rateLimit.retryAfterSec))
-        .send({ error: "操作过于频繁，请稍后再试", error_code: "LOGIN_RATE_LIMITED", retry_after_sec: rateLimit.retryAfterSec });
-    }
-    if (!verifyPassword(body.current_password, row.password_salt as string, row.password_hash as string)) {
-      await audit(req, {
-        action: "auth.change_username",
-        resourceType: "user",
-        resourceId: req.actor.id,
-        result: "denied",
-        errorCode: "BAD_CURRENT_PASSWORD",
-      });
-      return reply.code(401).send({ error: "当前密码错误" });
-    }
-    try {
-      const user = await setUserUsername(req.actor.id, body.new_username);
-      if (!user) return reply.code(404).send({ error: "user not found" });
-      // Username changes revoke all existing sessions (including this one),
-      // then issue one fresh session for the authenticated browser.
-      const session = await issueUserSession(user.id, {
+  app.register(async (rateLimitedAuth: FastifyInstance) => {
+    rateLimitedAuth.post("/auth/login", {
+      config: {
+        rateLimit: {
+          max: LOGIN_IP_ATTEMPT_LIMIT,
+          timeWindow: LOGIN_RATE_LIMIT_WINDOW_MS,
+        },
+      },
+    }, async (req, reply) => {
+      const body = z
+        .object({
+          username: z.string().min(1).max(64),
+          password: z.string().min(1).max(200),
+        })
+        .parse(req.body);
+      try {
+        const session = await loginUser(body.username, body.password, {
+          ip: req.ip,
+          userAgent: req.headers["user-agent"],
+        });
+        await audit(req, {
+          action: "auth.login",
+          resourceType: "user",
+          resourceId: session.user.id,
+          after: { username: session.user.username },
+        });
+        return session;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        const code = e && typeof e === "object" && "code" in e ? String((e as { code: string }).code) : "LOGIN_FAILED";
+        await audit(req, {
+          action: "auth.login_failed",
+          resourceType: "user",
+          resourceId: body.username,
+          result: "denied",
+          errorCode: code,
+        });
+        if (e instanceof LoginRateLimitError || code === "LOGIN_RATE_LIMITED") {
+          const retryAfter = e instanceof LoginRateLimitError ? e.retryAfterSec : 300;
+          return reply
+            .code(429)
+            .header("Retry-After", String(retryAfter))
+            .send({ error: msg, error_code: "LOGIN_RATE_LIMITED", retry_after_sec: retryAfter });
+        }
+        return reply.code(401).send({ error: msg, error_code: code });
+      }
+    });
+
+    rateLimitedAuth.post("/auth/change-password", {
+      config: {
+        rateLimit: {
+          max: LOGIN_IP_ATTEMPT_LIMIT,
+          timeWindow: LOGIN_RATE_LIMIT_WINDOW_MS,
+        },
+      },
+    }, async (req, reply) => {
+      if (req.actor?.type !== "user" || !req.actor.id) {
+        return reply.code(403).send({ error: "仅登录用户可修改自己的密码" });
+      }
+      const body = z
+        .object({
+          current_password: z.string().min(1),
+          new_password: z.string().min(8).max(200),
+        })
+        .parse(req.body);
+      const [row] = await sql`SELECT * FROM users WHERE id = ${req.actor.id}`;
+      if (!row) return reply.code(404).send({ error: "user not found" });
+      const rateLimit = await consumeLoginAttempt({ username: `acct:${req.actor.id}`, ip: req.ip });
+      if (rateLimit.limited) {
+        await audit(req, {
+          action: "auth.change_password",
+          resourceType: "user",
+          resourceId: req.actor.id,
+          result: "denied",
+          errorCode: "LOGIN_RATE_LIMITED",
+        });
+        return reply
+          .code(429)
+          .header("retry-after", String(rateLimit.retryAfterSec))
+          .send({ error: "操作过于频繁，请稍后再试", error_code: "LOGIN_RATE_LIMITED", retry_after_sec: rateLimit.retryAfterSec });
+      }
+      if (!verifyPassword(body.current_password, row.password_salt as string, row.password_hash as string)) {
+        await audit(req, {
+          action: "auth.change_password",
+          resourceType: "user",
+          resourceId: req.actor.id,
+          result: "denied",
+          errorCode: "BAD_CURRENT_PASSWORD",
+        });
+        return reply.code(401).send({ error: "当前密码错误" });
+      }
+      await setUserPassword(req.actor.id, body.new_password);
+      const session = await issueUserSession(req.actor.id, {
         ip: req.ip,
         userAgent: req.headers["user-agent"],
       });
       await audit(req, {
-        action: "auth.change_username",
+        action: "auth.change_password",
         resourceType: "user",
-        resourceId: user.id,
-        before: { username: row.username as string },
-        after: { username: user.username },
+        resourceId: req.actor.id,
       });
       return { ok: true, token: session.token, expires_at: session.expires_at, user: session.user };
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      const code = e && typeof e === "object" && "code" in e ? String((e as { code: string }).code) : "CHANGE_USERNAME_FAILED";
-      const status = code === "USERNAME_TAKEN" ? 409 : code === "BAD_USERNAME" ? 400 : 500;
-      return reply.code(status).send({ error: msg, error_code: code });
-    }
+    });
+
+    rateLimitedAuth.post("/auth/change-username", {
+      config: {
+        rateLimit: {
+          max: LOGIN_IP_ATTEMPT_LIMIT,
+          timeWindow: LOGIN_RATE_LIMIT_WINDOW_MS,
+        },
+      },
+    }, async (req, reply) => {
+      if (req.actor?.type !== "user" || !req.actor.id) {
+        return reply.code(403).send({ error: "仅登录用户可修改自己的登录名" });
+      }
+      const body = z
+        .object({
+          current_password: z.string().min(1),
+          new_username: z.string().min(2).max(64),
+        })
+        .parse(req.body);
+      const [row] = await sql`SELECT * FROM users WHERE id = ${req.actor.id}`;
+      if (!row) return reply.code(404).send({ error: "user not found" });
+      const rateLimit = await consumeLoginAttempt({ username: `acct:${req.actor.id}`, ip: req.ip });
+      if (rateLimit.limited) {
+        await audit(req, {
+          action: "auth.change_username",
+          resourceType: "user",
+          resourceId: req.actor.id,
+          result: "denied",
+          errorCode: "LOGIN_RATE_LIMITED",
+        });
+        return reply
+          .code(429)
+          .header("retry-after", String(rateLimit.retryAfterSec))
+          .send({ error: "操作过于频繁，请稍后再试", error_code: "LOGIN_RATE_LIMITED", retry_after_sec: rateLimit.retryAfterSec });
+      }
+      if (!verifyPassword(body.current_password, row.password_salt as string, row.password_hash as string)) {
+        await audit(req, {
+          action: "auth.change_username",
+          resourceType: "user",
+          resourceId: req.actor.id,
+          result: "denied",
+          errorCode: "BAD_CURRENT_PASSWORD",
+        });
+        return reply.code(401).send({ error: "当前密码错误" });
+      }
+      try {
+        const user = await setUserUsername(req.actor.id, body.new_username);
+        if (!user) return reply.code(404).send({ error: "user not found" });
+        // Username changes revoke all existing sessions (including this one),
+        // then issue one fresh session for the authenticated browser.
+        const session = await issueUserSession(user.id, {
+          ip: req.ip,
+          userAgent: req.headers["user-agent"],
+        });
+        await audit(req, {
+          action: "auth.change_username",
+          resourceType: "user",
+          resourceId: user.id,
+          before: { username: row.username as string },
+          after: { username: user.username },
+        });
+        return { ok: true, token: session.token, expires_at: session.expires_at, user: session.user };
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        const code = e && typeof e === "object" && "code" in e ? String((e as { code: string }).code) : "CHANGE_USERNAME_FAILED";
+        const status = code === "USERNAME_TAKEN" ? 409 : code === "BAD_USERNAME" ? 400 : 500;
+        return reply.code(status).send({ error: msg, error_code: code });
+      }
+    });
   });
 
   app.get("/users", async () => listUsers());
