@@ -485,5 +485,174 @@ test('in-flight apply and resume-rollback still reject modified Compose files', 
 test('maintenance host reuses shared PLATFORM_CLAIMS_SNAPSHOT_SQL excluding awaiting-usage gateway rows', () => {
   const source = readFileSync(`${fileURLToPath(new URL('..', import.meta.url))}deploy/platform-upgrade-maintenance-host.mjs`, 'utf8');
   assert.match(source, /PLATFORM_CLAIMS_SNAPSHOT_SQL as claimsSql/);
-  assert.doesNotMatch(source, /SELECT count\(\*\) FROM job_attempt_effects WHERE status='unknown'/);
+  assert.doesNotMatch(source, /SELECT count\(\*\) FROM job_attempt_effects WHERE status\s*=\s*'unknown'/);
+  assert.doesNotMatch(source, /legacy\.drain\(/);
+});
+
+import {createServer} from 'node:http';
+
+async function pauseAndDrainFixture(t, {
+  legacyBefore = {claims_paused: false, reason: null, drained: false, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 92},
+  legacyAfter = {claims_paused: true, reason: 'platform_upgrade', drained: false, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 92},
+  claimsForSql,
+  scansForSql = () => ({active: 0, stale: 0}),
+  drainTimeoutMs = 500,
+  drainIntervalMs = 10,
+} = {}) {
+  const directory = await mkdtemp(join(tmpdir(), 'maintenance-pause-drain-'));
+  const previousToken = process.env.DEEPSONAR_ADMIN_TOKEN;
+  process.env.DEEPSONAR_ADMIN_TOKEN = 'fixture-admin-token';
+  let paused = false;
+  let pauseRequested = false;
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && req.url === '/api/platform/claims') {
+      res.end(JSON.stringify(pauseRequested ? legacyAfter : legacyBefore));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/api/platform/claims/pause') {
+      pauseRequested = true;
+      paused = true;
+      res.end(JSON.stringify(legacyAfter));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({error: 'not found'}));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const {port} = server.address();
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    if (previousToken === undefined) delete process.env.DEEPSONAR_ADMIN_TOKEN;
+    else process.env.DEEPSONAR_ADMIN_TOKEN = previousToken;
+    await rm(directory, {recursive: true, force: true});
+  });
+
+  const state = {
+    generation: '11111111-1111-4111-8111-111111111111',
+    binding: {fixture: true},
+    target: {version: '2.0.0', values: {DEEPSONAR_SCHEDULER_IMAGE: 'trusted-image'}},
+  };
+  const saved = {
+    generation: state.generation,
+    bindingHash: createHash('sha256').update(JSON.stringify(state.binding)).digest('hex'),
+    admin: {role: 'ds_maintenance_fixture', password: 'x'.repeat(64)},
+    adminOperationId: state.generation,
+    clusterId: '1234567890',
+    source: {role: 'deepsonar', password: 'hidden', database: 'source', port: 5432},
+    sourceClaims: {claims_paused: false, reason: null},
+    candidateDatabase: 'ds_upgrade_11111111111141118111111111111111',
+    runtime: {role: 'ds_runtime_fixture'},
+    rollbackRuntime: {role: 'ds_rollback_fixture'},
+  };
+  await durablePrivateWrite(join(directory, '.upgrade', `identity-${state.generation}.json`), JSON.stringify(saved));
+
+  let sqlClaimsPolls = 0;
+  let sqlScanPolls = 0;
+  const run = (args, input) => {
+    if (args.includes('ps')) return Buffer.from('a'.repeat(64));
+    const {sql} = JSON.parse(input);
+    // Force unfenced branch so pauseAndDrain invokes the live API.
+    if (sql.includes('pg_control_system')) {
+      return Buffer.from(JSON.stringify([{value: {id: '1234567890'}}]));
+    }
+    if (sql.includes('pg_roles')) {
+      return Buffer.from(JSON.stringify([{value: [{oid: 10, name: 'deepsonar', login: true, superuser: true}]}]));
+    }
+    if (sql.includes("'claims_paused'")) {
+      sqlClaimsPolls += 1;
+      const result = claimsForSql
+        ? claimsForSql({poll: sqlClaimsPolls, paused})
+        : {claims_paused: paused, reason: paused ? 'platform_upgrade' : null, drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0};
+      return Buffer.from(JSON.stringify([{value: result}]));
+    }
+    if (sql.includes('FROM runtime_image_scans')) {
+      sqlScanPolls += 1;
+      return Buffer.from(JSON.stringify([{value: JSON.stringify(scansForSql({poll: sqlScanPolls}))}]));
+    }
+    throw new Error(`unrecognized query: ${sql}`);
+  };
+  const io = maintenanceHostAdapter({
+    directory,
+    api: `http://127.0.0.1:${port}/api/`,
+    drainTimeoutMs,
+    drainIntervalMs,
+    run,
+  });
+  return {io, state, requests, stats: () => ({sqlClaimsPolls, sqlScanPolls})};
+}
+
+test('pauseAndDrain waits on authoritative target SQL even when legacy scheduler API still reports awaiting-usage unknowns', async t => {
+  const {io, state, requests, stats} = await pauseAndDrainFixture(t);
+  const receipt = await io.pauseAndDrain(state);
+  assert.deepEqual(receipt, {paused: true});
+  assert.deepEqual(requests, ['GET /api/platform/claims', 'POST /api/platform/claims/pause']);
+  assert.equal(stats().sqlClaimsPolls, 1);
+  assert.equal(stats().sqlScanPolls, 1);
+});
+
+test('pauseAndDrain retries authoritative target SQL until in-flight jobs settle', async t => {
+  const {io, state, requests, stats} = await pauseAndDrainFixture(t, {
+    claimsForSql: ({poll, paused}) => ({
+      claims_paused: paused,
+      reason: paused ? 'platform_upgrade' : null,
+      drained: true,
+      in_flight: {total: poll === 1 ? 1 : 0},
+      effect_pending_attempts: 0,
+      unknown_effect_attempts: 0,
+    }),
+  });
+  const receipt = await io.pauseAndDrain(state);
+  assert.deepEqual(receipt, {paused: true});
+  assert.deepEqual(requests, ['GET /api/platform/claims', 'POST /api/platform/claims/pause']);
+  assert.equal(stats().sqlClaimsPolls, 2);
+});
+
+test('pauseAndDrain fails closed on timeout when authoritative DB stays unpaused, busy, unknown, or scanning', async t => {
+  const cases = [
+    {
+      name: 'claims remain unpaused (wrong --api target)',
+      options: {
+        claimsForSql: () => ({claims_paused: false, reason: null, drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0}),
+      },
+      pattern: /not safely paused and drained/,
+    },
+    {
+      name: 'in-flight job remains',
+      options: {
+        claimsForSql: ({paused}) => ({claims_paused: paused, reason: paused ? 'platform_upgrade' : null, drained: true, in_flight: {total: 1}, effect_pending_attempts: 0, unknown_effect_attempts: 0}),
+      },
+      pattern: /not safely paused and drained/,
+    },
+    {
+      name: 'non-exempt unknown effect remains',
+      options: {
+        claimsForSql: ({paused}) => ({claims_paused: paused, reason: paused ? 'platform_upgrade' : null, drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 1}),
+      },
+      pattern: /not safely paused and drained/,
+    },
+    {
+      name: 'active image admission scan remains',
+      options: {
+        scansForSql: () => ({active: 1, stale: 0}),
+      },
+      pattern: /image admission scans must settle before backup: 1 active, 0 stale/,
+    },
+  ];
+  for (const item of cases) {
+    await t.test(item.name, async sub => {
+      const {io, state} = await pauseAndDrainFixture(sub, {...item.options, drainTimeoutMs: 40, drainIntervalMs: 10});
+      await assert.rejects(io.pauseAndDrain(state), item.pattern);
+    });
+  }
+});
+
+test('pauseAndDrain preserves existing operator pause without calling legacy pause', async t => {
+  const {io, state, requests} = await pauseAndDrainFixture(t, {
+    legacyBefore: {claims_paused: true, reason: 'manual', drained: false, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0},
+  });
+  await assert.rejects(io.pauseAndDrain(state), /operator pause must be preserved/);
+  assert.deepEqual(requests, ['GET /api/platform/claims']);
 });
