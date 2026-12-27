@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { HumanPayload } from "@deepsonar/shared-types";
 import { isCurrentJobHumanRequest, projectJobHumanRequestPayload, redactJobHumanRequestText } from "./job-human-request.js";
 
 const subject = { type: "platform_blocker", kind: "credential" };
@@ -9,6 +10,43 @@ const guidance = {
   reply_instructions: "Reply with the reference without including any secret.",
   after_reply: "The Scheduler rechecks scope before deciding whether execution can continue.",
 };
+const validOpenUIForm = `root = InterventionForm("确认受管凭据", "缺少测试环境凭据引用。", "high", [choice, ref])
+choice = DecisionChoice("action", "选择操作", true, "仅使用受管凭据引用。", [{value: "use_ref", label: "使用已有引用", recommended: true}, {value: "pause", label: "暂缓验证"}])
+ref = TextInput("credential_ref", "受管凭据引用", false, "vault/staging", false, 120)`;
+
+test("human detail projects validated openui_form with redaction and strips invalid forms", () => {
+  const withSecret = validOpenUIForm.replace("缺少测试环境凭据引用。", "缺少 password=\\\"private-form-secret\\\" 的引用。");
+  const projected = projectJobHumanRequestPayload({
+    reason: "A credential reference is required.",
+    subject,
+    guidance,
+    openui_form: withSecret,
+  });
+  assert.equal(typeof projected.openui_form, "string");
+  assert.equal(projected.openui_form!.includes("private-form-secret"), false);
+  assert.match(projected.openui_form!, /已保存密钥/);
+
+  const badSecretPrompt = `root = InterventionForm("确认", "说明", "high", [f])
+f = TextInput("api_key", "API Key", true, "", false, 120)`;
+  const stripped = projectJobHumanRequestPayload({
+    reason: "A credential reference is required.",
+    subject,
+    guidance,
+    openui_form: badSecretPrompt,
+  });
+  assert.equal(stripped.openui_form, undefined);
+  assert.equal(stripped.reason, "A credential reference is required.");
+  assert.deepEqual(stripped.subject, subject);
+
+  const parsedBad = HumanPayload.safeParse({
+    reason: "A credential reference is required.",
+    subject,
+    guidance,
+    openui_form: badSecretPrompt,
+  });
+  assert.equal(parsedBad.success, false);
+  if (!parsedBad.success) assert.ok(parsedBad.error.issues.some((i) => i.path[0] === "openui_form"));
+});
 
 test("human detail projects only validated public fields without inventing historical guidance", () => {
   assert.deepEqual(projectJobHumanRequestPayload({ reason: "A credential reference is required.", subject }), {

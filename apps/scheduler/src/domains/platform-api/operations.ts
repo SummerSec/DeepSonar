@@ -198,7 +198,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   request_human: {
     summary: "Request human intervention",
-    description: "Request human intervention with a structured subject and required strict guidance. Guidance must state the missing input, impact, and concrete decision; list executable steps; give a reply format and available choices; and explain the post-reply plan. The four trimmed guidance fields are question (8-240), required_action (8-2000), reply_instructions (8-2000), and after_reply (8-1000). Missing or unknown fields are rejected. Never echo secrets or invent configuration entry points. Replies do not expand permissions, acknowledge a message, or mark work complete; platform blockers must not be framed as user business decisions.",
+    description: "Request human intervention with a structured subject and required strict guidance. Guidance must state the missing input, impact, and concrete decision; list executable steps; give a reply format and available choices; and explain the post-reply plan. The four trimmed guidance fields are question (8-240), required_action (8-2000), reply_instructions (8-2000), and after_reply (8-1000). Missing or unknown fields are rejected. Optionally include openui_form (OpenUI Lang with root = InterventionForm(...), max 16000 chars) to render a structured input form without collecting plaintext secrets (only *_ref / *_id / *_name fields may reference credentials). Never echo secrets or invent configuration entry points. Replies do not expand permissions, acknowledge a message, or mark work complete; platform blockers must not be framed as user business decisions.",
     readOnly: false,
     eventType: "human",
   },
@@ -283,7 +283,7 @@ function projectMarkJobDoneOperation(
     ? inputSchema.required.filter((item): item is string => typeof item === "string")
     : [];
 
-  if (jobType !== "report") delete properties.report_citations;
+  if (jobType !== "report") { delete properties.report_citations; delete properties.openui; }
   if (isVerifyJobType(jobType)) {
     const missingEvidence = properties.missing_evidence;
     if (missingEvidence && typeof missingEvidence === "object" && !Array.isArray(missingEvidence)) {
@@ -311,7 +311,7 @@ function projectMarkJobDoneOperation(
   return {
     ...definition,
     description: jobType === "report"
-      ? `提交 summary。只在报告实际引用共享文件时，附上 report_citations，填写本版 report_version，并从 shared_asset_sources 逐项复制 version_id 与 content_sha256 到 assets。section 取 technical_context（技术资料）或 summary（仅草稿），只保留最终交付区块的引用。${MARK_JOB_DONE_RECEIPT_GUIDANCE}`
+      ? `提交 summary（Markdown）与可选 openui（OpenUI Lang 只读交互报告，根节点必须为 ReportDocument）。只在报告实际引用共享文件时，附上 report_citations，填写本版 report_version，并从 shared_asset_sources 逐项复制 version_id 与 content_sha256 到 assets。section 取 technical_context（技术资料）或 summary（仅草稿），只保留最终交付区块的引用。${MARK_JOB_DONE_RECEIPT_GUIDANCE}`
       : MARK_JOB_DONE_NON_VERIFY_DESCRIPTION,
     inputSchema,
   };

@@ -91,6 +91,7 @@ import {
 import { runFindingResearchBestEffort } from "../finding-research/index.js";
 import { config } from "../../config.js";
 import { resolveReportCitations, type ReportAssetCitation } from "../../report-citations.js";
+import { resolveReportOpenUI } from "../../report-openui.js";
 import { validateCompletionRecoveryDecision, applyCompletionRecoveryDecision } from "../job-attempt/recovery.js";
 import { selectModelsForRequirements } from "../provider-adapter/index.js";
 import { findCompletionProhibition } from "../../prompt-completion-conflict.js";
@@ -1941,9 +1942,10 @@ export function createEventIngestionSideEffectApplication(
     }
 
     if (type === "done") {
-      const { report_citations, ...done } = validatedPayload as DonePayload;
+      const { report_citations, openui: rawOpenUI, ...done } = validatedPayload as DonePayload;
       const reportCitations = report_citations ? await resolveReportCitations(tx, jobId, report_citations, services.attemptId ?? undefined) : undefined;
-      await ports.finalizeJob(tx, jobId, "succeeded", { ...done, ...(reportCitations ? { reportCitations } : {}) });
+      const openui = rawOpenUI ? await resolveReportOpenUI(tx, jobId, rawOpenUI) : undefined;
+      await ports.finalizeJob(tx, jobId, "succeeded", { ...done, ...(reportCitations ? { reportCitations } : {}), ...(openui ? { openui } : {}) });
       return;
     }
 

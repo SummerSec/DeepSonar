@@ -179,7 +179,9 @@ GET /readiness
 GET /reports/:id/citations
 GET /reports/:id/citations/:versionId/content
 GET /reports/:id/citations/:versionId/preview
+GET /reports/:id/html
 GET /reports/:id/markdown
+GET /reports/:id/openui
 GET /reports/:id/sarif
 GET /role-configs/bindable
 GET /role-configs/global
@@ -506,7 +508,9 @@ GET /readiness
 GET /reports/{id}/citations
 GET /reports/{id}/citations/{versionId}/content
 GET /reports/{id}/citations/{versionId}/preview
+GET /reports/{id}/html
 GET /reports/{id}/markdown
+GET /reports/{id}/openui
 GET /reports/{id}/sarif
 GET /role-configs/bindable
 GET /role-configs/global

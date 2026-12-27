@@ -326,10 +326,11 @@ export function recordFirstSemanticDone<T>(state: { done: T | null }, proposal: 
   return true;
 }
 
+import { REPORT_OPENUI_FINDING_PROMPT_NOTE, REPORT_OPENUI_TASK_PROMPT_NOTE } from "./report-openui.js";
 export interface DeferredSemanticState {
   /** Set only after a current v2 Plan operation commits through ingestion. */
   executionPlan?: { eventId: string };
-  done: { eventId: string; summary: string; verdict?: VerifyVerdict; missingEvidence?: string[]; reportCitations?: ReportCitations } | null;
+  done: { eventId: string; summary: string; verdict?: VerifyVerdict; missingEvidence?: string[]; reportCitations?: ReportCitations; openui?: string } | null;
   hub: { eventId: string; payload: unknown } | null;
   human: { eventId: string; payload: HumanPayload } | null;
 }
@@ -388,6 +389,7 @@ export function buildDeferredSemanticTerminalEvents(input: {
     payload: {
       summary: state.done.summary,
       ...(state.done.reportCitations ? { report_citations: state.done.reportCitations } : {}),
+      ...(state.done.openui ? { openui: state.done.openui } : {}),
       ...(input.isVerify && verdict ? { verdict } : {}),
       ...(input.isVerify && state.done.missingEvidence ? { missing_evidence: state.done.missingEvidence } : {}),
     },
@@ -1046,7 +1048,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
       reportVersion: payload.report_version,
       quantityNote: REPORT_QUANTITY_VERBATIM_NOTE,
       taskReportFormatNote:
-        "在 mark_job_done.summary 的 8192 UTF-8 字节上限内提交 Markdown：可容纳完整报告时，使用「已确认问题」「已排除」「未证实」「待人工确认」与「未自动验证（严重度策略）」二级章节，每个 Finding ID 必须在正确状态章节中精确且唯一出现，标题或状态词不能代替 ID；不能容纳时只提交有界摘要，Scheduler 从冻结 report-input.json 生成保留全部 Finding ID 与数值口径的完整确定性模板。策略排除项不等于误报或待人工，未证实不等于已排除。即使没有 confirmed 也要明确「本次未形成已确认漏洞」。SARIF 仅含 confirmed。",
+        `在 mark_job_done.summary 的 8192 UTF-8 字节上限内提交 Markdown：可容纳完整报告时，使用「已确认问题」「已排除」「未证实」「待人工确认」与「未自动验证（严重度策略）」二级章节，每个 Finding ID 必须在正确状态章节中精确且唯一出现，标题或状态词不能代替 ID；不能容纳时只提交有界摘要，Scheduler 从冻结 report-input.json 生成保留全部 Finding ID 与数值口径的完整确定性模板。策略排除项不等于误报或待人工，未证实不等于已排除。即使没有 confirmed 也要明确「本次未形成已确认漏洞」。SARIF 仅含 confirmed。\n\n${findingScoped ? REPORT_OPENUI_FINDING_PROMPT_NOTE : REPORT_OPENUI_TASK_PROMPT_NOTE}`,
       taskGoal,
       counts: {
         confirmed: payload.confirmed_count,
@@ -1483,6 +1485,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
         ...(verdict ? { verdict } : {}),
         ...(missingEvidence ? { missingEvidence } : {}),
         ...(p.report_citations ? { reportCitations: p.report_citations } : {}),
+        ...(p.openui ? { openui: p.openui } : {}),
       });
       return;
     }

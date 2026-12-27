@@ -1463,7 +1463,7 @@ export async function finalizeJob(
   tx: Tx,
   jobId: string,
   status: "succeeded" | "failed",
-  result?: { summary?: string; error?: string; verdict?: string; reportCitations?: ReportAssetCitation[] },
+  result?: { summary?: string; error?: string; verdict?: string; reportCitations?: ReportAssetCitation[]; openui?: string },
 ) {
   // Terminal convergence is Canvas-first. Read the immutable canvas target
   // without a lock, acquire Canvas, then take the Job row through the guarded
@@ -1576,7 +1576,7 @@ export async function finalizeJob(
   if (job?.type === "report") {
     if (status === "succeeded") {
       await reportConvergence.finalizeReportJob(tx, jobId, {
-        summary: result?.summary ?? null, reportCitations: result?.reportCitations,
+        summary: result?.summary ?? null, reportCitations: result?.reportCitations, openui: result?.openui ?? null,
       });
       if (job.canvas_id) {
         await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {

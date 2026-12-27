@@ -1447,7 +1447,8 @@ export async function maybeDispatchReport(
   return { dispatched: true };
 }
 
-type ReportResult = { summary?: string | null; markdown?: string | null; error?: string | null; failed?: boolean; reportCitations?: ReportAssetCitation[] };
+import { finalizeFindingReportOpenUI, finalizeTaskReportOpenUI } from "./report-openui.js";
+type ReportResult = { summary?: string | null; markdown?: string | null; openui?: string | null; error?: string | null; failed?: boolean; reportCitations?: ReportAssetCitation[] };
 
 async function finalizeFindingReportJob(
   tx: Tx,
@@ -1499,9 +1500,11 @@ async function finalizeFindingReportJob(
     await writeFile(path.join(dir, "report.md"), markdown, "utf8");
     const markdownUri = path.posix.join("finding-reports", input.finding.id, `v${input.report_version}`, "report.md");
     await storeReportCitations(tx, "finding", String(report.id), deliveredCitations(opts.reportCitations, resolved.usedDefault));
+    const openuiRes = await finalizeFindingReportOpenUI({ dir, input, agentOpenUI: opts.openui, usedDefaultMarkdown: resolved.usedDefault, declaredQuantities: declaredQuantitiesFromPayloads([{ id: input.finding.id, verify_status: "confirmed", quantities: input.finding.quantities }]) });
     const summary = {
       asset_citations_recorded: true,
       generation_mode: resolved.usedDefault === "deterministic" ? "deterministic" : "llm",
+      openui_source: openuiRes.openuiSource,
       task_outcome: outcomeSarifProperties(input.task_outcome),
       finding_id: input.finding.id,
       fingerprint: input.finding.fingerprint,
@@ -1514,12 +1517,7 @@ async function finalizeFindingReportJob(
       frozen_at: input.frozen_at,
       generated_at: new Date().toISOString(),
     };
-    await tx`
-      UPDATE finding_reports SET
-        status = 'succeeded', summary_json = ${tx.json(summary as never)},
-        markdown_uri = ${markdownUri}, markdown_sha256 = ${sha256(markdown)},
-        error = null, updated_at = now()
-      WHERE id = ${report.id as string}`;
+    await tx`UPDATE finding_reports SET status = 'succeeded', summary_json = ${tx.json(summary as never)}, markdown_uri = ${markdownUri}, markdown_sha256 = ${sha256(markdown)}, openui_uri = ${openuiRes.openuiUri}, openui_sha256 = ${openuiRes.openuiSha256}, error = null, updated_at = now() WHERE id = ${report.id as string}`;
   } catch (error) {
     await tx`
       UPDATE finding_reports SET status = 'failed', error = ${error instanceof Error ? error.message : String(error)}, updated_at = now()
@@ -1724,9 +1722,11 @@ export async function finalizeReportJob(
   const mdUri = path.posix.join("reports", safeCanvasId, `v${version}`, "report.md");
   const sarifUri = path.posix.join("reports", safeCanvasId, `v${version}`, "report.sarif.json");
 
+  const openuiRes = await finalizeTaskReportOpenUI({ dir, safeCanvasId, version, input, agentOpenUI: opts.openui, usedDefaultMarkdown: resolved.usedDefault, declaredQuantities: declaredQuantitiesFromPayloads(input.confirmed_findings, input.facts ?? []) });
   await storeReportCitations(tx, "task", String(report.id), citations);
   const summaryJson = {
     asset_citations_recorded: true,
+    openui_source: openuiRes.openuiSource,
     task_outcome: outcomeSarifProperties(input.task_outcome),
     confirmed_count: input.statistics.confirmed_count,
     needs_human_count: input.statistics.needs_human_count,
@@ -1738,17 +1738,7 @@ export async function finalizeReportJob(
     generated_at: new Date().toISOString(),
   };
 
-  await tx`
-    UPDATE task_reports SET
-      status = 'succeeded',
-      summary_json = ${tx.json(summaryJson as never)},
-      markdown_uri = ${mdUri},
-      markdown_sha256 = ${mdSha},
-      sarif_uri = ${sarifUri},
-      sarif_sha256 = ${sarifSha},
-      error = null,
-      updated_at = now()
-    WHERE id = ${report.id as string}`;
+  await tx`UPDATE task_reports SET status = 'succeeded', summary_json = ${tx.json(summaryJson as never)}, markdown_uri = ${mdUri}, markdown_sha256 = ${mdSha}, sarif_uri = ${sarifUri}, sarif_sha256 = ${sarifSha}, openui_uri = ${openuiRes.openuiUri}, openui_sha256 = ${openuiRes.openuiSha256}, error = null, updated_at = now() WHERE id = ${report.id as string}`;
 
   await tx`
     UPDATE canvas_nodes SET status = 'succeeded',
