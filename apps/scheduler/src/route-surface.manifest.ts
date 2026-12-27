@@ -133,6 +133,7 @@ GET /findings/:id/shared-assets
 GET /gateway/*
 GET /global-settings
 GET /health
+GET /health/startup
 GET /imports/:id
 GET /jobs
 GET /jobs/:id
@@ -457,6 +458,7 @@ GET /findings/{id}/reports
 GET /findings/{id}/shared-assets
 GET /global-settings
 GET /health
+GET /health/startup
 GET /imports/{id}
 GET /jobs
 GET /jobs/waiting-classification

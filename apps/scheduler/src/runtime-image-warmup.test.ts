@@ -605,3 +605,34 @@ for (const generation of ["", "already-activated"]) {
     } finally { coordinator.stop(); gate.close(); await app.close(); }
   });
 }
+
+test("startup health limits image details to unscoped image readers and never caches the response", async () => {
+  const app = Fastify();
+  const progress = { stage: "downloading" as const, image: "private-base", version: "internal-v3",
+    completed: 1, total_bytes: 100, downloaded_bytes: 15, pull_attempt: 2, failure: "disk_full" as const };
+  let actor: import("./auth.js").Actor | undefined;
+  app.addHook("onRequest", async req => { req.actor = actor; });
+  registerSystemRoutes(app, {
+    runtimeImageStatus: () => ({ status: "failed", ready: false, required: 2, attempt: 1, error: "disk_full",
+      retry_at: null, progress }),
+    concurrencyLimits: async () => null,
+    officialImageWarnings: () => [],
+    openSandboxStatus: () => ({ level: "skipped", domain: "", checkedAt: null, error: null }),
+  });
+  try {
+    assert.equal((await app.inject("/health/startup")).statusCode, 401);
+    actor = { type: "api_token", id: "test", name: "test", projectId: null, scopes: ["tasks:read", "images:read"] };
+    const publicHealth = await app.inject("/health");
+    assert.equal(publicHealth.json().runtime_images.progress, undefined);
+    assert.doesNotMatch(publicHealth.payload, /internal-v3|private-base|disk_full/);
+    const authorized = await app.inject("/health/startup");
+    assert.deepEqual(authorized.json().runtime_images.progress, progress);
+    assert.match(String(authorized.headers["cache-control"]), /no-store/);
+    for (const access of [{ projectId: "limited", scopes: ["admin"] }, { projectId: null, scopes: ["tasks:read"] }]) {
+      actor = { ...actor, ...access };
+      const limited = await app.inject("/health/startup");
+      assert.equal(limited.json().runtime_images.progress.downloaded_bytes, 15);
+      assert.doesNotMatch(limited.payload, /internal-v3|private-base|disk_full/);
+    }
+  } finally { await app.close(); }
+});

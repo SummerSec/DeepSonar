@@ -114,7 +114,7 @@ test("active restart with a previous generation permits authenticated history on
   app.addHook("onRequest", async (req, reply) => {
     if (req.url.startsWith("/canvases/") && !req.headers.authorization) return reply.code(401).send({});
   });
-  const reads = ["/auth/status", "/auth/me", "/projects/:id/canvases", "/canvases/:id",
+  const reads = ["/health/startup", "/auth/status", "/auth/me", "/projects/:id/canvases", "/canvases/:id",
     "/canvases/:id/summary", "/jobs/:id/evidence", "/findings/:id", "/reports/:id/markdown"];
   for (const route of reads) app.get(route, async () => ({ ok: true }));
   app.get("/health", async () => ({ ready: false, runtime_images: { status: "preparing" } }));
@@ -137,6 +137,7 @@ test("active restart with a previous generation permits authenticated history on
     for (const state of [preparing, { ...active, current_role: "wrong" }, { ...active, target_version: "old" }, null]) {
       f.setState(state);
       assert.equal((await app.inject("/auth/status")).statusCode, 503);
+      assert.equal((await app.inject("/health/startup")).statusCode, 503);
       assert.equal((await app.inject({ method: "POST", url: "/auth/login" })).statusCode, 503);
       assert.equal((await app.inject("/health")).json().maintenance, true);
     }

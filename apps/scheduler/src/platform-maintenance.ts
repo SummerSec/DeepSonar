@@ -85,7 +85,7 @@ export type PlatformMaintenanceGate = ReturnType<typeof createPlatformMaintenanc
 // Match registered routes, never raw path prefixes. Normal auth and project
 // checks still run. Some GETs perform operations, so reads are opt-in too.
 const historyReads = new Set([
-  "/health", "/auth/status", "/auth/me", "/platform/claims", "/platform/updates",
+  "/health", "/health/startup", "/auth/status", "/auth/me", "/platform/claims", "/platform/updates",
   "/dashboard/overview", "/dashboard/ops", "/dashboard/usage", "/projects", "/projects/:id",
   "/projects/:id/canvases", "/projects/:id/findings/summary", "/projects/:id/reports",
   "/projects/:id/roles", "/projects/:id/settings", "/projects/:id/shared-assets",

@@ -22,6 +22,12 @@ test("startup notice uses only measured bytes and hides itself when ready", () =
     completed: 2, pull_attempt: 1, failure: null, downloaded_bytes: 512, total_bytes: 1024 };
   const state: WarmupHealth = { status: "preparing", attempt: 1, required: 4, error: null, retry_at: null, progress };
   assert.equal(warmupNotice(null), null);
+  const aggregate = warmupNotice({ ...state, progress: undefined })!;
+  assert.doesNotMatch(aggregate.details, /0\/4|deepsonar-base|%/);
+  const limited = warmupNotice({ ...state, status: "failed", error: null,
+    progress: { ...progress, image: null, version: null, failure: null } })!;
+  assert.match(limited.details, /2\/4.*联系管理员/);
+  assert.doesNotMatch(limited.details, /deepsonar-base|v1.2.3/);
   assert.equal(warmupNotice({ ...state, status: "ready" }), null);
   assert.match(warmupNotice(state)!.details, /2\/4.*deepsonar-base v1.2.3.*下载中.*512 B.*1.0 KB.*50%/);
   const partial = warmupNotice({ ...state, progress: { ...progress, total_bytes: null } })!;

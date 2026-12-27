@@ -59,13 +59,13 @@ export function warmupNotice(state?: WarmupHealth | null) {
     ? Math.floor(current / total * 100) : null;
   const failed = state.status === "failed";
   const details = [
-    state.required > 0 && `镜像已就绪 ${p?.completed ?? 0}/${state.required}`,
+    p && state.required > 0 && `镜像已就绪 ${p.completed}/${state.required}`,
     [p?.image, p?.version].filter(Boolean).join(" "),
     !failed && state.attempt > 1 && `准备重试中（第 ${state.attempt - 1} 次）`,
     p && p.pull_attempt > 1 && `下载重试中（第 ${p.pull_attempt - 1} 次）`,
     !failed && (p ? phases[p.stage] : "准备中"),
     current != null && `已下载 ${formatBytes(current)}${percent !== null && total ? ` / ${formatBytes(total)}（${percent}%）` : ""}`,
-    failed && (p?.stage === "gateway" ? "网关连接失败，请检查网关服务" : nextSteps[p?.failure ?? "other"]),
+    failed && (p?.failure ? (p.stage === "gateway" ? "网关连接失败，请检查网关服务" : nextSteps[p.failure]) : "如持续失败，请联系管理员"),
     failed && state.retry_at && `将自动重试（第 ${state.attempt} 次）`,
   ].filter(Boolean).join(" · ");
   return { title: failed ? "运行环境准备失败" : "任务等待运行环境", details, percent, failed };

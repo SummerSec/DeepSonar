@@ -3536,7 +3536,7 @@ export const api = {
       error: string | null;
     }>(`/credentials/${id}/compatibility?${query.toString()}`);
   },
-  health: () => get<{
+  health: (withStartup = false) => get<{
     ok: boolean;
     ready: boolean;
     version: string;
@@ -3546,7 +3546,7 @@ export const api = {
     concurrency_limits?: Pick<EffectiveRules, "maxGlobalJobs" | "maxJobsPerProject" | "maxConcurrentProvisioning"> | null;
     opensandbox: { level: "ok" | "error" | "unconfigured" | "skipped"; domain: string; ready: boolean };
     ts: number;
-  }>("/health"),
+  }>(withStartup ? "/health/startup" : "/health", { cache: "no-store" }),
   /** API schema 文档（OpenAPI 3 JSON；调度器豁免鉴权） */
   openApi: () => get<Record<string, unknown>>("/openapi.json"),
   /** schema 入口：format=openapi|summary|markdown */

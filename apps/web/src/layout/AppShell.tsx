@@ -191,16 +191,18 @@ function MainNav({ projectId, onNavigate }: { projectId?: string; onNavigate?: (
 }
 
 function useSchedulerHealth() {
+  const { me } = useAuth();
   const [images, setImages] = useState<WarmupHealth | null>(null);
   const [version, setVersion] = useState<string | null>(null);
   const [openSandbox, setOpenSandbox] = useState<HealthOpenSandbox | null>(null);
   useEffect(() => {
     let cancelled = false;
+    setImages(null);
     let latest = 0;
     let applied = 0;
     const tick = () => {
       const sequence = ++latest;
-      api.health()
+      api.health(canAccessAnyScope(me, ["tasks:read"]))
         .then((health) => {
           if (cancelled || sequence <= applied) return;
           applied = sequence;
@@ -209,7 +211,7 @@ function useSchedulerHealth() {
           setOpenSandbox(health.opensandbox ?? null);
         })
         .catch(() => {
-          if (!cancelled) setVersion((current) => current);
+          if (!cancelled && sequence > applied) { applied = sequence; setImages(null); }
         });
     };
     tick();
@@ -218,7 +220,7 @@ function useSchedulerHealth() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [me]);
   return { version, openSandbox, notice: warmupNotice(images) };
 }
 
