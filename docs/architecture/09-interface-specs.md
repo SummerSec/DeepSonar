@@ -45,7 +45,7 @@ Fact 列表、详情与人工动作响应的只读 `usage` 投影分别描述用
 
 [Management Skill](../../skills/deepsonar-management/SKILL.md) 及 Python CLI 遵循现行 credential-first 契约：RoleConfig 不再写账号绑定或 `reasoning`，项目角色由 Hub/Job 在可见目录内选择且不设角色启用开关。旧 `project-settings update --roles` 在发请求前明确拒绝；项目 CLI/Provider 白名单仍是授权边界，不因删角色开关而放宽。
 
-RoleConfig 提示词层（#1888）支持 `instructions_mode`（`append` / `replace`，`replace` 正文不可为空，返回 `INSTRUCTIONS_REQUIRED_FOR_REPLACE`），视图同时投影只读内置基线、已确认基线、`has_builtin_update` 与组合后的 `effective_instructions_markdown`；原 `role-configs sync-builtin-prompts` 已移除，改为 `POST /role-configs/:id/acknowledge-builtin` 与 `POST /role-configs/:id/reset-instructions`（管理 CLI 对应 `role-configs acknowledge-builtin` 与 `role-configs reset-instructions`），仅对内置角色开放并保留非提示词配置。`pnpm ci:unit:management-skill` 通过离线 CLI 请求与真实 `RoleConfigPutBody` 校验分层指令参数、新子命令与已删参数拒绝（工程验收以最终 SHA 的 GitHub Actions 为准）。
+RoleConfig 提示词层（#1888）支持 `instructions_mode`（`append` / `replace`，`replace` 正文不可为空，返回 `INSTRUCTIONS_REQUIRED_FOR_REPLACE`），视图同时投影只读内置基线、已确认基线、`builtin_baseline_status`（`current` / `updated` / `unacknowledged`，缺少历史确认记录归入 `unacknowledged` 而不误报已更新）、`has_builtin_update` 与组合后的 `effective_instructions_markdown`；原 `role-configs sync-builtin-prompts` 已移除，改为 `POST /role-configs/:id/acknowledge-builtin`（须传 `expected_builtin_sha256`，可选 `expected_version`）与 `POST /role-configs/:id/reset-instructions`（须传 `expected_version`），版本或基线不一致返回 `409`（`ROLE_CONFIG_VERSION_CONFLICT` / `BUILTIN_BASELINE_CHANGED`）并保留最新内容（管理 CLI 对应 `role-configs acknowledge-builtin` 与 `role-configs reset-instructions`），仅对内置角色开放并保留非提示词配置。`pnpm ci:unit:management-skill` 通过离线 CLI 请求与真实 `RoleConfigPutBody` 校验分层指令参数、新子命令与已删参数拒绝（工程验收以最终 SHA 的 GitHub Actions 为准）。
 
 ### 全局 Skill 源候选审批（#960）
 

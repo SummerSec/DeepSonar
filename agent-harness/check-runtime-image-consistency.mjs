@@ -127,6 +127,10 @@ const schedulerRuntimeSnapshot = [
 ].join("\n");
 const schedulerDispatcher = readFileSync(new URL("../apps/scheduler/src/dispatcher.ts", import.meta.url), "utf8");
 const schema = readFileSync(new URL("../database/schema.sql", import.meta.url), "utf8");
+const builtinRoleInstructions = readFileSync(
+  new URL("../apps/scheduler/src/domains/role-config/builtin-instructions.ts", import.meta.url),
+  "utf8",
+);
 const roleSmoke = readFileSync(new URL("./test-runtime-images-api.py", import.meta.url), "utf8");
 const dockerIgnore = readFileSync(new URL("../.dockerignore", import.meta.url), "utf8");
 const chromeWorkflow = readFileSync(new URL("../.github/workflows/chrome-runtime.yml", import.meta.url), "utf8");
@@ -555,7 +559,7 @@ expect(readFileSync(new URL("../package.json", import.meta.url), "utf8").include
 expect(schedulerRuntimeSnapshot.includes("Do **not** install or download JDK, Maven"), "Test snapshots must prohibit runtime JDK/Maven bootstrap");
 expect(schedulerDispatcher.includes("禁止 apt-get、下载 JDK/Maven"), "runtime_test intents must prohibit JDK/Maven downloads");
 expect(schema.includes("WHEN r.name = 'test' THEN 'deepsonar-kali-minimal'"), "schema Test RoleConfig default must select Kali Test");
-expect(schema.includes("Runtime test 工具链纪律"), "schema Test instructions must document prebuilt toolchain policy");
+expect(builtinRoleInstructions.includes("Runtime test 工具链纪律"), "builtin Test instructions must document prebuilt toolchain policy");
 expect(roleSmoke.includes("project_image_policy_removed"), "API smoke must reject removed project image_strategy writes");
 expect(roleSmoke.includes("assert verify_role[\"runtime_image_key\"] is None"), "API smoke must preserve global Verify Base default");
 for (const version of kaliConfig.managed.python.versions) {

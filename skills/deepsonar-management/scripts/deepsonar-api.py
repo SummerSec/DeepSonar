@@ -917,9 +917,12 @@ COMMANDS = {
             else f.get("image-key")
         )}),
     "role-configs.acknowledge-builtin": lambda pos, f: call(
-        "POST", f"/role-configs/{_p0(pos, 'roleConfigId')}/acknowledge-builtin"),
+        "POST", f"/role-configs/{_p0(pos, 'roleConfigId')}/acknowledge-builtin",
+        {"expected_builtin_sha256": need(f.get("expected-builtin-sha256"), "--expected-builtin-sha256 <64-hex>"),
+         **({"expected_version": int(f["expected-version"])} if f.get("expected-version") is not None else {})}),
     "role-configs.reset-instructions": lambda pos, f: call(
-        "POST", f"/role-configs/{_p0(pos, 'roleConfigId')}/reset-instructions"),
+        "POST", f"/role-configs/{_p0(pos, 'roleConfigId')}/reset-instructions",
+        {"expected_version": int(need(f.get("expected-version"), "--expected-version <int>"))}),
     "role-configs.list": lambda pos, f: call("GET", f"/projects/{_p0(pos, 'projectId')}/role-configs"),
     "role-configs.put": lambda pos, f: call(
         "PUT", f"/projects/{_p0(pos, 'projectId')}/role-configs/{_p1(pos, 'roleId')}",

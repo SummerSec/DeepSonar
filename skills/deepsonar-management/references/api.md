@@ -370,7 +370,7 @@ CLI 的 `project-settings update` 只封装 `--rules` 和 `--finding-protocol`�
 
 RoleConfig 不再接受 `credentials` / `reasoning` 或账号绑定；未知字段严格拒绝，不提供旧请求兼容。`dsh_task_mode` 接受 `standard` / `ptc`；上下文窗口、runtime knobs 与配置文件校验以 [值校验](../../../apps/scheduler/src/role-config-values.ts)为准。保存前服务端检查 env 白名单、镜像可信目录、资源上限、工具/能力以及配置文件路径和密钥特征；Credential 项目范围与 CLI/Provider 兼容性由项目设置及 credential-first 解析另行校验，不能用 RoleConfig 绕过。
 
-GET 的 `env_vars_json`、`modules_json`、`skills_json`、`commands_json`、`mcps_json`、`subagents_json`、`platform_tools_json`、`sandbox_limits_json`、`runtime_knobs_json` 对应 PUT 中去掉 `_json` 的字段；`config_files` 写入只含 `path` / `content`，不回传内容摘要或数据库元数据。内置角色提示词只读基线随代码发版自动演进，数据库只保存用户自定义层（`instructions_mode` 为 `append` 或 `replace`，`replace` 时正文不能为空）与 `acknowledged_builtin_*`；使用 `POST /role-configs/:id/acknowledge-builtin` 标记已知悉更新，使用 `POST /role-configs/:id/reset-instructions` 仅重置提示词层。
+GET 的 `env_vars_json`、`modules_json`、`skills_json`、`commands_json`、`mcps_json`、`subagents_json`、`platform_tools_json`、`sandbox_limits_json`、`runtime_knobs_json` 对应 PUT 中去掉 `_json` 的字段；`config_files` 写入只含 `path` / `content`，不回传内容摘要或数据库元数据。内置角色提示词只读基线随代码发版自动演进，数据库只保存用户自定义层（`instructions_mode` 为 `append` 或 `replace`，`replace` 时正文不能为空）与 `acknowledged_builtin_*`；使用 `POST /role-configs/:id/acknowledge-builtin`（须传 `expected_builtin_sha256`，可选 `expected_version`）标记已知悉更新，使用 `POST /role-configs/:id/reset-instructions`（须传 `expected_version`）仅重置提示词层。版本或基线不一致返回 `409`（`ROLE_CONFIG_VERSION_CONFLICT` / `BUILTIN_BASELINE_CHANGED`）。
 
 `modules` 接受 `<source_id>:<module_id>`、`<source_id>:plugin:<plugin_path>` 或 `<source_id>:source:*`。`source_id` 必须是固定格式 UUID；selector 原样落库。`plugin:` 和 `source:*` 在创建下一 Job 时按当前 trusted/enabled catalog 展开，因此同步后的新增模块会跟随组选择器进入新快照；历史 Job 不会漂移。导入导出会保留合法 selector，路径中的 `..`、绝对路径、空段和未知保留前缀会被拒绝。
 
@@ -405,8 +405,8 @@ OM 新 Job 还按 [shared registry](../../../packages/shared-types/src/pi-extens
 | GET | /role-configs/bindable | agents:read | RoleConfig 选择器元数据（含 `agent_cli` / `runtime_image_key` / `id` / `role_id`）；`can_bind` 恒为 false，不是账号绑定入口 |
 | PATCH | /role-configs/:id/agent-cli | agents:write | `:id` 为全局 RoleConfig UUID；仅修改 CLI 偏好，不修改 Credential；项目 RoleConfig 拒绝 |
 | PATCH | /role-configs/:id/runtime-image | agents:write | `:id` 为全局 RoleConfig UUID；仅改 `runtime_image_key`（`null`=系统底座），不改文件；项目 RoleConfig 拒绝 |
-| POST | /role-configs/:id/acknowledge-builtin | agents:write | `:id` 为内置角色 RoleConfig UUID；仅更新 `acknowledged_builtin_*` 并递增 version，不改用户自定义层 |
-| POST | /role-configs/:id/reset-instructions | agents:write | `:id` 为内置角色 RoleConfig UUID；仅重置提示词层为 `append` / `null` 并对齐当前基线，保留其他字段 |
+| POST | /role-configs/:id/acknowledge-builtin | agents:write | `:id` 为内置角色 RoleConfig UUID；须传 `expected_builtin_sha256`（可选 `expected_version`），仅更新 `acknowledged_builtin_*` 并递增 version，不改用户自定义层；基线/版本冲突返回 409 |
+| POST | /role-configs/:id/reset-instructions | agents:write | `:id` 为内置角色 RoleConfig UUID；须传 `expected_version`，仅重置提示词层为 `append` / `null` 并对齐当前基线，保留其他字段；版本冲突返回 409 |
 | PUT | /role-configs/global/:roleId | agents:write | `:roleId` 为角色 UUID；全局 upsert 并递增 version。全局显式 CLI 是候选消歧偏好，账号由 Scheduler credential-first 解析；不恢复旧角色账号绑定 |
 | GET | /projects/:id/role-configs | agents:read | 各角色来源 project / global / none；`project_config` 返回实时完整项目覆盖 |
 | PUT | /projects/:id/role-configs/:roleId | agents:write | `:roleId` 为角色 UUID；写入项目覆盖，不检查旧角色启用清单；拒绝 `agent_cli` / `model`，不绑定或修改 Credential |

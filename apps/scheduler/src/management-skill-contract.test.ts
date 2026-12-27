@@ -61,14 +61,34 @@ async function mockApi(t: TestContext) {
 test("role-configs acknowledge-builtin and reset-instructions hit expected POST endpoints", async (t) => {
   const api = await mockApi(t);
   const roleConfigId = "22222222-2222-4222-8222-000000000001";
-  const ack = await api.run(["role-configs", "acknowledge-builtin", roleConfigId]);
+  const sha = "a".repeat(64);
+  const ack = await api.run([
+    "role-configs", "acknowledge-builtin", roleConfigId,
+    "--expected-builtin-sha256", sha, "--expected-version", "3",
+  ]);
   assert.equal(ack.code, 0, ack.stderr);
-  const reset = await api.run(["role-configs", "reset-instructions", roleConfigId]);
+  const reset = await api.run([
+    "role-configs", "reset-instructions", roleConfigId,
+    "--expected-version", "4",
+  ]);
   assert.equal(reset.code, 0, reset.stderr);
   assert.deepEqual(api.requests, [
-    { method: "POST", path: `/role-configs/${roleConfigId}/acknowledge-builtin`, body: null },
-    { method: "POST", path: `/role-configs/${roleConfigId}/reset-instructions`, body: null },
+    {
+      method: "POST",
+      path: `/role-configs/${roleConfigId}/acknowledge-builtin`,
+      body: { expected_builtin_sha256: sha, expected_version: 3 },
+    },
+    {
+      method: "POST",
+      path: `/role-configs/${roleConfigId}/reset-instructions`,
+      body: { expected_version: 4 },
+    },
   ]);
+
+  const missingSha = await api.run(["role-configs", "acknowledge-builtin", roleConfigId]);
+  assert.notEqual(missingSha.code, 0, "acknowledge-builtin must require --expected-builtin-sha256");
+  const missingVer = await api.run(["role-configs", "reset-instructions", roleConfigId]);
+  assert.notEqual(missingVer.code, 0, "reset-instructions must require --expected-version");
 });
 
 test("role-configs global-put validates instructions_mode through strict RoleConfigPutBody", async (t) => {
