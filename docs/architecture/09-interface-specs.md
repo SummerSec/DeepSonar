@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-26
+> 同步日期：2026-12-27
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -9,6 +9,7 @@
 
 Management API 面向用户、Web 与受信任自动化，覆盖项目/任务、Canvas、Job 控制、Finding/报告、设置、镜像、凭据、设备、Worker、导入导出、平台 claim、只读平台版本发现与审计等入口：
 
+- **启动期访问（#1892）**：普通重启完成数据库、运行身份和认证初始化后，按[路由清单](../../apps/scheduler/src/platform-maintenance.ts)放行会话登录、退出、改密、健康与历史查询，继续执行原鉴权和项目检查。其余操作暂返 `503 RUNTIME_WARMING_UP`。维护、数据库不可用或身份失配时仍仅允许维护健康探针，其他请求返回 `503 PLATFORM_MAINTENANCE`。
 - **认证与脱敏边界**：管理 API token 以 hash/prefix 存储，明文只在创建或轮换时返回，token scope 与路径 project scope 同时校验。管理认证入口仅对健康检查、schema、bootstrap、Worker 注册与 WS ticket 保留明确例外；`/gateway` 与 `/control/v1/jobs` 使用独立 Job-scoped 凭据。认证失败与授权拒绝均写审计，但不记录 token、Provider 原文或内部堆栈；旧配置不通过兼容转换继续运行，不能借另一认证面绕过契约。
 - **凭据投影与项目角色约束**：Provider credential 与平台 API token 分离，密文以 nonce/auth tag 存储，常规 credential projection 不含 ciphertext；特定 `settings_config` 字段仍受管理 scope、审计与脱敏约束，Job snapshot 投影不携带长期 secret。项目 RoleConfig 写入拒绝 `agent_cli` / `model` 且读取不暴露，导出不含这两项、导入含这两项（即使为 `NULL`）亦拒绝；全局 CLI 接受 `NULL` 表示未指定偏好。项目 Agent 设置分别表达 CLI 与凭据白名单是否显式收紧，`credential_ids_configured` 区分未配置与空名单，读取不持久化凭据 ID。readiness 检查项携带与 Job 解析同源的 RepairFeedback，悬空或停用白名单须管理员修复（#757）。
 - **只读版本发现与 Worker 探针状态**：管理员只读 `GET /platform/updates` 读取 catalog 同步最近一次写入的当前部署与 `platform` 比较结果，不触发新比较，也不执行升级、apply 或 rollback，项目 token 不可调用。管理员只读 `GET /workers/:id/probe-state`（#1339）返回指定宿主探针轮次状态（`worker_id`、`check_token`、`probe_started_at`、`probe_attempted_at`、`probe_unknown_at`、`paused_at`、`pause_reason`、`resume_passes`），仅未绑定项目的平台级 `admin` 可读：项目限定 token（即使持有 `admin` scope）返回 `403 PROJECT_SCOPE_FORBIDDEN` 并写 `worker.probe_state` 拒绝审计，宿主不存在返回 `404 WORKER_NOT_FOUND`，且接口不提供解锁写入或凭据。

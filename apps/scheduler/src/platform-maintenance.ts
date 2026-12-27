@@ -29,6 +29,9 @@ export function createPlatformMaintenanceGate(deps: {
   let state: PlatformUpgradeState | null = null;
   let matched = false;
   let bootReady = false;
+  let consoleBootstrapped = false;
+  let bootPhase: string | undefined;
+  const warming = () => consoleBootstrapped && !closed && matched && state?.phase === "active" && !bootReady;
   let active = false;
   let closed = false;
   let refreshPending: Promise<void> | null = null;
@@ -47,6 +50,7 @@ export function createPlatformMaintenanceGate(deps: {
     refreshPending = (async () => {
       try { state = await deps.readState(); matched = maintenanceIdentityMatches(state, deps.identity); }
       catch { state = null; matched = false; }
+      if (matched) bootPhase ??= state?.phase;
       if (closed || !matched || !bootReady || state?.phase !== "active") { stop(); return; }
       if (active) return;
       try {
@@ -59,6 +63,9 @@ export function createPlatformMaintenanceGate(deps: {
   return {
     refresh,
     onClose: (close: () => void) => { closeHandlers.push(close); },
+    // Only a process booted against an already active database can enter this mode.
+    enableWarmupConsole: () => { consoleBootstrapped = bootPhase === "active"; },
+    warming,
     setBootReady: () => { bootReady = true; },
     active: () => active,
     identityMatches: () => matched,
@@ -75,6 +82,31 @@ export function createPlatformMaintenanceGate(deps: {
 }
 export type PlatformMaintenanceGate = ReturnType<typeof createPlatformMaintenanceGate>;
 
+// Match registered routes, never raw path prefixes. Normal auth and project
+// checks still run. Some GETs perform operations, so reads are opt-in too.
+const historyReads = new Set([
+  "/health", "/auth/status", "/auth/me", "/platform/claims", "/platform/updates",
+  "/dashboard/overview", "/dashboard/ops", "/dashboard/usage", "/projects", "/projects/:id",
+  "/projects/:id/canvases", "/projects/:id/findings/summary", "/projects/:id/reports",
+  "/projects/:id/roles", "/projects/:id/settings", "/projects/:id/shared-assets",
+  "/projects/:id/goal-autopilot", "/projects/:id/delivery-summary", "/tasks/:canvasId/retry-availability",
+  "/canvases/:id", "/canvases/:id/messages/:messageId/attachments/:versionId/content",
+  "/canvases/:id/messages/:messageId/attachments/:versionId/preview",
+  ...["summary", "delta", "nodes/:nodeId", "messages", "broadcasts", "convergence", "report",
+    "reports", "report/availability", "facts", "facts/:nodeId", "facts/summary", "coverage",
+    "finding-relations", "finding-research", "quality", "surface-traffic", "traffic", "traffic/facets",
+  ].map(path => `/canvases/:id/${path}`),
+  "/jobs", "/jobs/:id", "/jobs/waiting-classification",
+  ...["events", "evidence", "evidence/runtime", "evidence/session", "evidence/session/download",
+    "evidence/stream", "gateway-upstream-errors", "recovery-diagnostics"].map(path => `/jobs/:id/${path}`),
+  "/findings", "/findings/:id",
+  ...["report", "reports", "evidence-trace", "relations", "shared-assets", "duplicates",
+    "program-eligibility", "program-eligibility/reviews"].map(path => `/findings/:id/${path}`),
+  "/reports/:id/markdown", "/reports/:id/sarif", "/reports/:id/citations",
+  "/reports/:id/citations/:versionId/content", "/reports/:id/citations/:versionId/preview",
+]);
+const sessionWrites = new Set(["/auth/login", "/auth/logout", "/auth/change-password"]);
+
 /** Install before auth and WebSocket route registration: even GET and upgrade
  * requests must not reach business handlers during maintenance. Health bypasses
  * the usual runtime probe handler while closed and performs no upstream I/O.
@@ -86,6 +118,12 @@ export function registerPlatformMaintenanceGuard(app: FastifyInstance, gate: Pla
   app.addHook("onRequest", async (request, reply) => {
     await gate.refresh();
     if (gate.active()) return;
+    if (gate.warming() && !request.headers.upgrade) {
+      const route = request.routeOptions.url ?? "";
+      if (request.method === "GET" && historyReads.has(route)) return;
+      if (request.method === "POST" && sessionWrites.has(route)) return;
+      return reply.code(503).send({ error: "运行环境准备中，暂时只能查看历史任务", error_code: "RUNTIME_WARMING_UP" });
+    }
     if (request.method === "GET" && request.url.split("?")[0] === "/health" && !request.headers.upgrade) {
       return reply.send({ ok: true, ready: false, version, ...gate.status() });
     }

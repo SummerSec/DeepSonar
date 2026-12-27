@@ -3540,7 +3540,7 @@ export const api = {
     ok: boolean;
     ready: boolean;
     version: string;
-    runtime_images: { status: "idle" | "preparing" | "ready" | "failed"; error: string | null; retry_at: string | null };
+    runtime_images: import("./health-status").WarmupHealth;
     dispatcher: { enabled: boolean; started_at: string | null };
     /** null object means unavailable; null individual limits mean unlimited. */
     concurrency_limits?: Pick<EffectiveRules, "maxGlobalJobs" | "maxJobsPerProject" | "maxConcurrentProvisioning"> | null;

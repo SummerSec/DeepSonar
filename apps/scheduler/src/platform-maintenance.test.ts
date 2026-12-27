@@ -104,3 +104,57 @@ test("refreezing terminates already-upgraded WebSockets", async () => {
     assert.equal(socket.readyState, 3);
   } finally { socket.terminate(); f.gate.close(); await app.close(); }
 });
+
+test("active restart with a previous generation permits authenticated history only until services start", async () => {
+  const f = fixture();
+  const active = { ...preparing, phase: "active" };
+  f.setState(active);
+  const app = Fastify();
+  registerPlatformMaintenanceGuard(app, f.gate, identity.version);
+  app.addHook("onRequest", async (req, reply) => {
+    if (req.url.startsWith("/canvases/") && !req.headers.authorization) return reply.code(401).send({});
+  });
+  const reads = ["/auth/status", "/auth/me", "/projects/:id/canvases", "/canvases/:id",
+    "/canvases/:id/summary", "/jobs/:id/evidence", "/findings/:id", "/reports/:id/markdown"];
+  for (const route of reads) app.get(route, async () => ({ ok: true }));
+  app.get("/health", async () => ({ ready: false, runtime_images: { status: "preparing" } }));
+  app.post("/auth/login", async () => ({ ok: true }));
+  app.post("/projects/:id/tasks", async () => ({ ok: true }));
+  app.get("/side-effect", async () => ({ ok: true }));
+  try {
+    await f.gate.refresh();
+    assert.equal((await app.inject("/auth/status")).statusCode, 503);
+    f.gate.enableWarmupConsole();
+    assert.equal((await app.inject({ method: "POST", url: "/auth/login" })).statusCode, 200);
+    for (const route of reads) {
+      const url = route.replace(":id", "example") + "?refresh=1";
+      assert.equal((await app.inject({ url, headers: { authorization: "fixture" } })).statusCode, 200, url);
+    }
+    assert.equal((await app.inject("/canvases/example")).statusCode, 401);
+    assert.equal((await app.inject("/health")).json().runtime_images.status, "preparing");
+    assert.equal((await app.inject("/side-effect")).statusCode, 503);
+    assert.equal((await app.inject({ method: "POST", url: "/projects/example/tasks" })).json().error_code, "RUNTIME_WARMING_UP");
+    for (const state of [preparing, { ...active, current_role: "wrong" }, { ...active, target_version: "old" }, null]) {
+      f.setState(state);
+      assert.equal((await app.inject("/auth/status")).statusCode, 503);
+      assert.equal((await app.inject({ method: "POST", url: "/auth/login" })).statusCode, 503);
+      assert.equal((await app.inject("/health")).json().maintenance, true);
+    }
+    f.setState(active);
+    assert.equal((await app.inject("/auth/status")).statusCode, 200);
+    assert.equal(f.starts(), 0);
+    f.gate.setBootReady();
+    assert.equal((await app.inject({ method: "POST", url: "/projects/example/tasks" })).statusCode, 200);
+    assert.equal(f.starts(), 1);
+  } finally { f.gate.close(); await app.close(); }
+});
+
+test("a candidate cannot enable the warmup console even on early activation", async () => {
+  const f = fixture();
+  await f.gate.refresh();
+  f.setState({ ...preparing, phase: "active" });
+  await f.gate.refresh();
+  f.gate.enableWarmupConsole();
+  assert.equal(f.gate.warming(), false);
+  assert.equal(f.starts(), 0);
+});

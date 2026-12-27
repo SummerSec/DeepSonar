@@ -1,9 +1,13 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-24
+> 同步日期：2026-12-27
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
+
+## 普通重启与维护启动（NFR-OPS-001）
+
+[启动流程](../../apps/scheduler/src/index.ts)以首次通过身份检查的数据库阶段区分两条路径。普通重启即使带有升级代次，也在 `active` 下后台准备镜像，失败后按退避策略重试。每轮、每个镜像和网关准备前复核当前身份与阶段。网关准备完成后再次核对数据库，才启动调度等后台服务。`preparing` 候选仍同步校验一次，失败退出，激活前只返回维护健康信息。见[启动期访问范围](09-interface-specs.md#management-api)。
 
 ## 正常链路
 

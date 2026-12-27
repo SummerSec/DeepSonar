@@ -1,3 +1,8 @@
+import { createPullProgress, pullWithProgress } from "./runtime-image-progress.js";
+import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
 import Fastify from "fastify";
@@ -466,3 +471,137 @@ test("#1119 /health surfaces create circuit open and half_open states", async ()
     await app.close();
   }
 });
+
+test("layer snapshots exclude cached bytes and unknown totals, and never count extraction twice", () => {
+  const update = createPullProgress();
+  update({ id: "a", status: "Pulling fs layer" });
+  update({ id: "b", status: "Pulling fs layer" });
+  const a = { id: "a", status: "Downloading", progressDetail: { current: 20, total: 40 } };
+  assert.deepEqual(update(a), { stage: "downloading", downloaded_bytes: 20, total_bytes: null });
+  update(a);
+  update({ id: "c", status: "Already exists" });
+  assert.deepEqual(update({ id: "b", status: "Downloading", progressDetail: { current: 10, total: 60 } }),
+    { stage: "downloading", downloaded_bytes: 30, total_bytes: 100 });
+  update({ id: "a", status: "Download complete" });
+  update({ id: "b", status: "Download complete" });
+  assert.deepEqual(update({ id: "a", status: "Extracting", progressDetail: { current: 200, total: 400 } }),
+    { stage: "extracting", downloaded_bytes: 100, total_bytes: 100 });
+});
+
+test("Docker stream parses fragmented counters, preserves the digest and rejects in-band errors", async () => {
+  const path = process.platform === "win32" ? `\\\\.\\pipe\\ds-${randomUUID()}` : join(tmpdir(), `ds-${randomUUID()}.sock`);
+  const digest = "sha256:" + "a".repeat(64);
+  let fail = false;
+  const server = createServer((req, res) => {
+    const url = new URL(req.url!, "http://localhost");
+    assert.equal(req.method, "POST");
+    assert.equal(url.pathname, "/images/create");
+    assert.equal(url.searchParams.get("fromImage"), "example.invalid/base");
+    assert.equal(url.searchParams.get("tag"), digest);
+    res.write('{"status":"Downloading","id":"a","progressDetail":');
+    res.end('{"current":32,"total":64}}\n' + (fail ? '{"error":"network timeout"}' : ""));
+  });
+  await new Promise<void>(resolve => server.listen(path, resolve));
+  try {
+    let count = 0;
+    await pullWithProgress(path, "example.invalid/base@" + digest, 5000, p => { count += p.downloaded_bytes!; });
+    assert.equal(count, 32);
+    fail = true;
+    await assert.rejects(pullWithProgress(path, "example.invalid/base@" + digest, 5000, () => {}), /network timeout/);
+  } finally { server.close(); }
+});
+
+test("warmup snapshots track exact versions, retries and gateway without publishing registry URLs", async () => {
+  let release!: () => void;
+  let releaseGateway!: () => void;
+  let ready = false;
+  const coordinator = createRuntimeImageWarmupCoordinator({
+    resolveRefs: async () => [{ image_ref: "base" }, { image_ref: "base" },
+      { image_ref: "registry.invalid/private", image_key: "audit", image_version: "v2" }],
+    prepare: async (ref, report) => {
+      if (ref === "base") return;
+      report({ stage: "downloading", downloaded_bytes: 64, total_bytes: null }, 2);
+      await new Promise<void>(resolve => { release = resolve; });
+    },
+    afterPrepare: () => new Promise<void>(resolve => { releaseGateway = resolve; }),
+    onReady: () => { ready = true; },
+  });
+  coordinator.start();
+  await flush();
+  const snapshot = coordinator.status();
+  assert.equal(snapshot.required, 2);
+  assert.deepEqual(snapshot.progress, { completed: 1, image: "audit", version: "v2", stage: "downloading",
+    downloaded_bytes: 64, total_bytes: null, pull_attempt: 2, failure: null });
+  assert.doesNotMatch(JSON.stringify(snapshot), /registry.invalid/);
+  release(); await flush();
+  assert.equal(coordinator.status().progress?.stage, "gateway");
+  assert.equal(snapshot.progress?.completed, 1);
+  assert.equal(ready, false);
+  releaseGateway(); await flush();
+  assert.equal(ready, true);
+});
+
+for (const generation of ["", "already-activated"]) {
+  test(`restart (${generation || "baseline"}) serves history across a slow pull, failure and retry until gateway is ready`, async () => {
+    const { createPlatformMaintenanceGate, registerPlatformMaintenanceGuard } = await import("./platform-maintenance.js");
+    const app = Fastify();
+    let starts = 0;
+    const gate = createPlatformMaintenanceGate({
+      identity: { generation, version: "v1" },
+      readState: async () => ({ phase: "active", generation, target_version: "v1",
+        runtime_role: generation ? "current" : "", current_role: "current" }),
+      start: () => { starts++; },
+    });
+    await gate.refresh();
+    gate.enableWarmupConsole();
+    registerPlatformMaintenanceGuard(app, gate, "v1");
+    app.get("/auth/status", async () => ({ auth_required: true }));
+    app.post("/auth/login", async () => ({ ok: true }));
+    app.get("/jobs", async () => []);
+    app.get("/jobs/:id", async () => ({ id: "1" }));
+    function deferred() {
+      let resolve!: () => void;
+      let reject!: (error: Error) => void;
+      const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
+      return { promise, resolve, reject };
+    }
+    const pull = deferred();
+    const retry = deferred();
+    const gateway = deferred();
+    let pulls = 0;
+    const coordinator = createRuntimeImageWarmupCoordinator({
+      resolveRefs: async () => [{ image_ref: "base" }],
+      prepare: async () => { if (++pulls === 1) await pull.promise; },
+      sleep: () => retry.promise,
+      afterPrepare: () => gateway.promise,
+      onReady: () => { gate.setBootReady(); void gate.refresh(); },
+      log: () => {},
+    });
+    registerSystemRoutes(app, {
+      runtimeImageStatus: coordinator.status,
+      dispatcherStatus: () => ({ enabled: gate.active(), started_at: null }),
+      concurrencyLimits: async () => null, officialImageWarnings: () => [],
+      openSandboxStatus: () => ({ level: "ok", domain: "local", checkedAt: "", error: null }),
+    });
+    const check = async (status: string) => {
+      for (const url of ["/auth/status", "/jobs", "/jobs/1"]) assert.equal((await app.inject(url)).statusCode, 200);
+      assert.equal((await app.inject({ method: "POST", url: "/auth/login" })).statusCode, 200);
+      const health = (await app.inject("/health")).json();
+      assert.equal(health.runtime_images.status, status);
+      assert.equal(health.ready, status === "ready");
+      assert.equal(starts, status === "ready" ? 1 : 0);
+      assert.doesNotMatch(JSON.stringify(health), /secret-token/);
+    };
+    try {
+      coordinator.start(); await flush();
+      await check("preparing");
+      pull.reject(new Error("network timeout token=secret-token")); await flush();
+      await check("failed");
+      retry.resolve(); await flush();
+      await check("preparing");
+      assert.equal(coordinator.status().progress?.stage, "gateway");
+      gateway.resolve(); await flush();
+      await check("ready");
+    } finally { coordinator.stop(); gate.close(); await app.close(); }
+  });
+}

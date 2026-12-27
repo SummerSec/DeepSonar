@@ -1907,12 +1907,12 @@ async function lookupStartupRuntimeImageMeta(
 
 /** Startup warmup also prepares the shared-assets helper so the first Job is not inspect-miss. */
 export function withSharedAssetsHelperRef(
-  refs: Array<{ image_ref: string; image_key?: string | null }>,
+  refs: Array<{ image_ref: string; image_key?: string | null; image_version?: string | null }>,
   helperImage = config.sharedAssets.helperImage,
-): Array<{ image_ref: string; image_key?: string }> {
+): Array<{ image_ref: string; image_key?: string; image_version?: string }> {
   const mapped = refs.map((item) => ({
     image_ref: item.image_ref,
-    ...(item.image_key ? { image_key: item.image_key } : {}),
+    ...(item.image_key ? { image_key: item.image_key } : {}), ...(item.image_version ? { image_version: item.image_version } : {}),
   }));
   const helper = helperImage.trim();
   if (!helper || !(immutableDigest(helper) || localImageDigest(helper))) return mapped;

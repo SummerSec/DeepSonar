@@ -693,7 +693,7 @@ const OPS: Op[] = [
             type: "string",
             description: "运行中 scheduler 的 git revision（DEEPSONAR_GIT_REVISION / OPENCONTAINERS_IMAGE_REVISION）；用于对照目标 commit 是否已部署生效（#636）",
           },
-          runtime_images: { type: "object", additionalProperties: true },
+          runtime_images: { type: "object", additionalProperties: true, description: "启动镜像状态 status、轮次 attempt、总数 required、retry_at。progress 包含 completed、image、version、stage、pull_attempt、failure、downloaded_bytes、total_bytes。未知字节数为 null，仅总量已知时计算百分比。" },
           dispatcher: { type: "object", additionalProperties: true },
           concurrency_limits: {
             type: ["object", "null"],
@@ -4567,7 +4567,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         "403": { description: "权限不足", content: { "application/json": { schema: ErrorSchema } } },
         "404": { description: "不存在", content: { "application/json": { schema: ErrorSchema } } },
         "409": { description: "冲突", content: { "application/json": { schema: ErrorSchema } } },
-        "503": { description: "维护模式拒绝业务访问（PLATFORM_MAINTENANCE）；GET /health 返回维护状态", content: { "application/json": { schema: ErrorSchema } } },
+        "503": { description: "维护时拒绝业务访问（PLATFORM_MAINTENANCE），普通重启准备期间仅开放会话和已列明的历史查询（其余返回 RUNTIME_WARMING_UP）", content: { "application/json": { schema: ErrorSchema } } },
         ...Object.fromEntries(Object.entries(declaredResponses).filter(([status]) => status !== successStatus)),
       },
     };
