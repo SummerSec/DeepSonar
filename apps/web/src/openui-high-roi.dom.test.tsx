@@ -663,6 +663,88 @@ test("buildDeliverySummaryOpenUI 在材料已匹配但未验收时不得输出�
   }
 });
 
+test("buildDeliverySummaryOpenUI 在扫描结果截断时限定肯定结论并保留明确阻塞等级", () => {
+  const base = makeDeliverySummary();
+
+  // 场景 1：不筛选时已读取 100/100 均达标，但 truncated=true（例如第 101 条仍在进行中）
+  const truncatedAllCompliant = makeDeliverySummary({
+    truncated: true,
+    counts: {
+      ...base.counts,
+      total_tasks: 100,
+      baseline_matched: 100,
+      verdict_accepted: 100,
+      period_compliant: 100,
+    },
+  });
+  const compliantSrc = buildDeliverySummaryOpenUI(truncatedAllCompliant);
+  const compliantMd = buildDeliverySummaryMarkdown(truncatedAllCompliant);
+  assert.equal(validateOpenUIReportSource(compliantSrc).ok, true);
+  assert.match(compliantSrc, /"needs_review"/);
+  assert.match(compliantSrc, /"已读取的任务均达标（结果已截断）"/);
+  assert.doesNotMatch(compliantSrc, /"本期基线达标"/);
+  assert.match(compliantMd, /已读取的任务均达标（结果已截断）/);
+  assert.doesNotMatch(compliantMd, /本期基线达标/);
+  const compliantHtml = renderOfflineInteractiveReportHtml({
+    reportId: "delivery-summary-truncated-compliant",
+    title: "项目交付核对简报",
+    version: 1,
+    generatedAt: truncatedAllCompliant.generated_at,
+    markdown: compliantMd,
+    openuiSource: compliantSrc,
+  });
+  assert.match(compliantHtml, /已读取的任务均达标（结果已截断）/);
+  assert.doesNotMatch(compliantHtml, /本期基线达标/);
+
+  // 场景 2：只看进行中时已读取范围内 0 条匹配，但 truncated=true
+  const truncatedEmpty = makeDeliverySummary({
+    truncated: true,
+    items: [],
+    counts: {
+      ...base.counts,
+      total_tasks: 0,
+      baseline_matched: 0,
+      verdict_accepted: 0,
+      period_compliant: 0,
+    },
+  });
+  const emptySrc = buildDeliverySummaryOpenUI(truncatedEmpty);
+  const emptyMd = buildDeliverySummaryMarkdown(truncatedEmpty);
+  assert.equal(validateOpenUIReportSource(emptySrc).ok, true);
+  assert.match(emptySrc, /"needs_review"/);
+  assert.match(emptySrc, /"已读取范围内未找到匹配任务"/);
+  assert.match(emptySrc, /Callout\("warn",\s*"已读取范围内未找到匹配任务"/);
+  assert.doesNotMatch(emptySrc, /"暂无活跃任务"/);
+  assert.match(emptyMd, /已读取范围内未找到匹配任务/);
+  const emptyHtml = renderOfflineInteractiveReportHtml({
+    reportId: "delivery-summary-truncated-empty",
+    title: "项目交付核对简报",
+    version: 1,
+    generatedAt: truncatedEmpty.generated_at,
+    markdown: emptyMd,
+    openuiSource: emptySrc,
+  });
+  assert.match(emptyHtml, /已读取范围内未找到匹配任务/);
+  assert.doesNotMatch(emptyHtml, /暂无活跃任务/);
+
+  // 场景 3：截断时若已读取到阻塞或基线不符，不得降级 high 结论
+  const truncatedWithBlocker = makeDeliverySummary({
+    truncated: true,
+    counts: {
+      ...base.counts,
+      total_tasks: 100,
+      baseline_matched: 99,
+      baseline_version_mismatch: 1,
+      verdict_accepted: 99,
+      period_compliant: 99,
+    },
+  });
+  const blockerSrc = buildDeliverySummaryOpenUI(truncatedWithBlocker);
+  assert.equal(validateOpenUIReportSource(blockerSrc).ok, true);
+  assert.match(blockerSrc, /"high"/);
+  assert.match(blockerSrc, /"存在阻塞或基线不符"/);
+});
+
 test("ProjectDeliverySummaryPanel 筛选变更挂起或刷新失败时禁用离线导出，避免导出陈旧数据", async (t) => {
   const { dom, container, root } = await setupDom(t);
   const origGet = deliveryAutomationApi.getProjectDeliverySummary;

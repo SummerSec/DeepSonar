@@ -29,7 +29,7 @@ function formatActualCitation(item: DeliverySummaryResponse["items"][number], as
 
 function resolveVerdict(summary: DeliverySummaryResponse): OpenUIReportVerdict {
   const { counts } = summary;
-  if (counts.total_tasks === 0) return "clean";
+  if (counts.total_tasks === 0) return summary.truncated ? "needs_review" : "clean";
   const hasActiveBlocker = summary.shared_blockers.some((g) => g.platform_status === "active");
   const mismatchTotal = counts.baseline_version_mismatch + counts.baseline_object_mismatch;
   const unverifiedTotal = counts.baseline_unverified_missing_version + counts.baseline_unverified_missing_baseline;
@@ -42,13 +42,15 @@ function resolveVerdict(summary: DeliverySummaryResponse): OpenUIReportVerdict {
   ) {
     return "needs_review";
   }
-  if (counts.period_compliant === counts.total_tasks) return "clean";
+  if (counts.period_compliant === counts.total_tasks) return summary.truncated ? "needs_review" : "clean";
   return "low";
 }
 
 function resolveVerdictLabel(summary: DeliverySummaryResponse): string {
   const { counts } = summary;
-  if (counts.total_tasks === 0) return "暂无活跃任务";
+  if (counts.total_tasks === 0) {
+    return summary.truncated ? "已读取范围内未找到匹配任务" : "暂无活跃任务";
+  }
   const hasActiveBlocker = summary.shared_blockers.some((g) => g.platform_status === "active");
   const mismatchTotal = counts.baseline_version_mismatch + counts.baseline_object_mismatch;
   const unverifiedTotal = counts.baseline_unverified_missing_version + counts.baseline_unverified_missing_baseline;
@@ -62,7 +64,7 @@ function resolveVerdictLabel(summary: DeliverySummaryResponse): string {
   if (counts.verdict_in_progress > 0 || counts.period_compliant < counts.total_tasks) {
     return "材料已匹配 · 验收进行中";
   }
-  return "本期基线达标";
+  return summary.truncated ? "已读取的任务均达标（结果已截断）" : "本期基线达标";
 }
 
 interface RemediationEntry {
@@ -139,7 +141,8 @@ export function buildDeliverySummaryMarkdown(summary: DeliverySummaryResponse): 
     `# 项目交付核对简报${summary.scope.delivery_batch ? `（批次 ${summary.scope.delivery_batch}）` : ""}`,
     "",
     `- **生成时间**：${summary.generated_at}`,
-    `- **任务总数**：${counts.total_tasks}${summary.truncated ? "（已达单次只读扫描上限）" : ""}`,
+    `- **总体结论**：${resolveVerdictLabel(summary)}`,
+    `- **任务总数**：${counts.total_tasks}${summary.truncated ? "（已达单次只读扫描上限，仅覆盖已读取范围）" : ""}`,
     `- **符合基线且已验收**：${counts.period_compliant}`,
     `- **版本或对象不符**：${mismatchTotal}`,
     `- **待人工决定**：${counts.verdict_needs_human}`,
@@ -240,7 +243,9 @@ function buildSourceWithLimits(
   ]);
   if (summary.items.length === 0) {
     lines.push(
-      `emptyNotice = Callout("info", ${openuiQuote("当前筛选范围内无交付任务")}, ${openuiQuote("清空筛选条件，或前往任务工作台创建任务。")})`,
+      summary.truncated
+        ? `emptyNotice = Callout("warn", ${openuiQuote("已读取范围内未找到匹配任务")}, ${openuiQuote("已达单次只读扫描上限，当前筛选结果可能不完整。请缩小批次、关键词或状态范围后核对。")})`
+        : `emptyNotice = Callout("info", ${openuiQuote("当前筛选范围内无交付任务")}, ${openuiQuote("清空筛选条件，或前往任务工作台创建任务。")})`,
     );
     sectionRefs.push("emptyNotice");
   }
