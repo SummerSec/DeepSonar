@@ -17,7 +17,9 @@ import {
   retryReport,
 } from "../../report.js";
 
-function reportDownloadFilename(reportId: string, extension: "md" | "sarif"): string {
+import { renderOfflineInteractiveReportHtml } from "../../report-openui.js";
+
+function reportDownloadFilename(reportId: string, extension: "md" | "sarif" | "openui" | "html"): string {
   const safeId = reportId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "unknown";
   return `report-${safeId}.${extension}`;
 }
@@ -147,6 +149,58 @@ export function registerReportRoutes(app: FastifyInstance): void {
         .send(buf);
     } catch {
       return reply.code(404).send({ error: "sarif blob missing" });
+    }
+  });
+
+  app.get("/reports/:id/openui", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const report = await getTaskReportById(id) ?? await getFindingReportById(id);
+    if (!report) return reply.code(404).send({ error: "report not found" });
+    if (report.status !== "succeeded" || !report.openui_uri) {
+      return reply.code(409).send({ error: "report openui not ready", status: report.status });
+    }
+    try {
+      const buf = await readReportBlob(report.openui_uri as string);
+      return reply
+        .type("text/plain; charset=utf-8")
+        .header("content-disposition", `attachment; filename="${reportDownloadFilename(id, "openui")}"`)
+        .send(buf);
+    } catch {
+      return reply.code(404).send({ error: "openui blob missing" });
+    }
+  });
+
+  app.get("/reports/:id/html", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const report = await getTaskReportById(id) ?? await getFindingReportById(id);
+    if (!report) return reply.code(404).send({ error: "report not found" });
+    if (report.status !== "succeeded" || !report.markdown_uri) {
+      return reply.code(409).send({ error: "report not ready", status: report.status });
+    }
+    try {
+      const mdBuf = await readReportBlob(report.markdown_uri as string);
+      const openuiBuf = report.openui_uri
+        ? await readReportBlob(report.openui_uri as string).catch(() => null)
+        : null;
+      const summary = (report.summary_json ?? {}) as Record<string, unknown>;
+      const html = renderOfflineInteractiveReportHtml({
+        reportId: id,
+        title: typeof summary.finding_id === "string" ? `Finding 报告 v${report.version}` : `任务报告 v${report.version}`,
+        version: Number(report.version ?? 1),
+        generatedAt: typeof summary.generated_at === "string" ? summary.generated_at : new Date().toISOString(),
+        markdown: mdBuf.toString("utf8"),
+        openuiSource: openuiBuf ? openuiBuf.toString("utf8") : "",
+        markdownSha256: (report.markdown_sha256 as string | null) ?? null,
+        openuiSha256: (report.openui_sha256 as string | null) ?? null,
+      });
+      return reply
+        .type("text/html; charset=utf-8")
+        .header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:")
+        .header("x-content-type-options", "nosniff")
+        .header("content-disposition", `attachment; filename="${reportDownloadFilename(id, "html")}"`)
+        .send(html);
+    } catch {
+      return reply.code(404).send({ error: "report blob missing" });
     }
   });
 

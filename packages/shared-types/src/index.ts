@@ -818,6 +818,12 @@ export const HumanPayload = z
     reason: meaningfulText(8, 2000).trim(),
     guidance: HumanRequestGuidance,
     plan_basis: PlanDecisionBasis.optional(),
+    openui_form: z
+      .string()
+      .trim()
+      .min(1)
+      .max(HUMAN_OPENUI_FORM_MAX_CHARS)
+      .optional(),
     subject: z.discriminatedUnion("type", [
       z
         .object({
@@ -838,6 +844,14 @@ export const HumanPayload = z
     if (value.plan_basis && (!['blocked', 'needs_human'].includes(value.plan_basis.outcome)
       || value.subject.type !== 'platform_blocker' || value.subject.kind !== 'business_decision')) {
       ctx.addIssue({ code: "custom", path: ["plan_basis"], message: "Plan stops require blocked/needs_human and a business_decision subject" });
+    }
+    if (value.openui_form !== undefined) {
+      const checked = validateHumanOpenUIFormSource(value.openui_form);
+      if (!checked.ok) {
+        for (const err of checked.errors.slice(0, 4)) {
+          ctx.addIssue({ code: "custom", path: ["openui_form"], message: `${err.code}: ${err.message}` });
+        }
+      }
     }
   });
 export type HumanPayload = z.infer<typeof HumanPayload>;
@@ -861,6 +875,15 @@ export const DonePayload = z
     ),
     verdict: VerifyVerdict.optional(),
     report_citations: ReportCitations.optional(),
+    openui: z
+      .string()
+      .trim()
+      .min(1)
+      .refine(
+        (value) => utf8ByteLength(value) <= OPENUI_REPORT_MAX_BYTES,
+        `openui must not exceed ${OPENUI_REPORT_MAX_BYTES} UTF-8 bytes`,
+      )
+      .optional(),
     // Keep evidence labels canonical at the shared boundary: surrounding
     // whitespace is removed, while blank/whitespace-only entries are rejected.
     missing_evidence: z.array(z.string().trim().min(1).max(200).regex(/\S/)).max(8).optional(),
@@ -2132,7 +2155,14 @@ export async function computeFingerprint(
   return digest(norm);
 }
 
+import { OPENUI_REPORT_MAX_BYTES } from "./openui-report.js";
+import {
+  HUMAN_OPENUI_FORM_MAX_CHARS,
+  validateHumanOpenUIFormSource,
+} from "./openui-human-form.js";
 export * from "./task-contract.js";
 export * from "./program-eligibility.js";
 export * from "./delivery-automation.js";
 export * from "./project-goal-autopilot.js";
+export * from "./openui-report.js";
+export * from "./openui-human-form.js";

@@ -8,6 +8,8 @@ test("report download OpenAPI advertises scopes, attachment headers, and binary 
   };
   const markdown = document.paths["/reports/{id}/markdown"].get;
   const sarif = document.paths["/reports/{id}/sarif"].get;
+  const openui = document.paths["/reports/{id}/openui"].get;
+  const html = document.paths["/reports/{id}/html"].get;
   const retry = document.paths["/canvases/{id}/report/retry"].post;
   const findingReport = document.paths["/findings/{id}/report"];
   const projectReports = document.paths["/projects/{id}/reports"].get;
@@ -17,6 +19,12 @@ test("report download OpenAPI advertises scopes, attachment headers, and binary 
   assert.equal(sarif["x-deepsonar-scope"], "tasks:read");
   assert.ok(sarif.responses["200"].content["application/sarif+json"]);
   assert.ok(sarif.responses["200"].headers["Content-Disposition"]);
+  assert.equal(openui["x-deepsonar-scope"], "tasks:read | findings:read");
+  assert.ok(openui.responses["200"].content["text/plain"]);
+  assert.ok(openui.responses["200"].headers["Content-Disposition"]);
+  assert.equal(html["x-deepsonar-scope"], "tasks:read | findings:read");
+  assert.ok(html.responses["200"].content["text/html"]);
+  assert.ok(html.responses["200"].headers["Content-Disposition"]);
   assert.equal(retry["x-deepsonar-scope"], "jobs:control");
   assert.equal(findingReport.get["x-deepsonar-scope"], "findings:read");
   assert.equal(findingReport.post["x-deepsonar-scope"], "jobs:control");

@@ -150,6 +150,11 @@ export function testSharedAssetRebuild(version: number, commit: string) {
           retention_days: 90,
           retention_action: "archive",
         },
+        task_reports: {
+          ...(history.task_reports as Record<string, unknown>),
+          openui_uri: null,
+          openui_sha256: null,
+        },
       };
       assert.deepEqual(await captureHistory(db), expectedAfterRebuild, "重建须保留文件、策略和引用");
       assert.deepEqual(await store.get(blobUri), bytes);

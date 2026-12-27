@@ -22,7 +22,7 @@ const continuation:HumanContinuation={id:"11111111-1111-4111-8111-111111111111",
 test("overdue current requests offer a precise reply; saved or historical requests never ask twice",()=>{
   const current=renderToStaticMarkup(<JobHumanRequestPanel request={request()} status="waiting_human"
     continuation={continuation} canvasId="canvas" onSendMessage={()=>{}}/>);
-  assert.match(current,/回复并继续/);assert.match(current,/仍可回复此请求/);assert.match(current,/新会话继续/);
+  assert.match(current,/回复并继续/);assert.match(current,/仍可回复此请求/);assert.match(current,/进度已保存/);
   assert.doesNotMatch(current,/打开任务人工消息/);
   const answered=renderToStaticMarkup(<JobHumanRequestPanel request={request()} status="waiting_human"
     continuation={{...continuation,status:"answered",resume_error_code:"REPAIR_PAUSED"}} canvasId="canvas" onSendMessage={()=>{}}/>);
@@ -50,9 +50,8 @@ test("answered blocked requests explain the checkpoint and manual exits without 
     canvasId="canvas" onSendMessage={() => {}} continuation={{ ...continuation, status: "answered",
       checkpoint_status: "blocked", checkpoint_error_code: "HUMAN_CHECKPOINT_SECRET_DETECTED",
       resume_error_code: "REPAIR_PAUSED" }} />);
-  for (const text of ["回复已保存", "断点不可用", "保存现场时命中凭据保护规则", "HUMAN_CHECKPOINT_SECRET_DETECTED",
-    "强制退出", "下达任务", "新任务不会继承这个现场"]) assert.ok(html.includes(text), text);
-  assert.doesNotMatch(html, /REPAIR_PAUSED|在下方回复|仍可回复|核验通过后|<form|<button/);
+  for (const text of ["回复已保存", "断点不可用", "保存现场时命中凭据保护规则", "HUMAN_CHECKPOINT_SECRET_DETECTED"]) assert.ok(html.includes(text), text);
+  assert.doesNotMatch(html, /新任务不会继承这个现场|REPAIR_PAUSED|在下方回复|仍可回复|核验通过后|<form|<button/);
 });
 
 test("released resources without a checkpoint show the scheduler reason and manual next steps", () => {
@@ -62,7 +61,6 @@ test("released resources without a checkpoint show the scheduler reason and manu
   assert.match(html, /运行资源已释放，没有可供续做的现场记录。/);
   assert.match(html, /HUMAN_CHECKPOINT_UNAVAILABLE/);
   assert.match(html, /回复已保存/);
-  assert.match(html, /下达任务/);
   assert.doesNotMatch(html, /凭据保护规则|<form/);
 });
 
@@ -85,7 +83,6 @@ test("missing or unrecognized checkpoint errors still give manual next steps wit
     const html = renderToStaticMarkup(<HumanContinuationReply canReply={false} canvasId="canvas"
       continuation={{ ...continuation, status: "answered", checkpoint_status: "blocked", checkpoint_error_code: code }} />);
     assert.match(html, /断点不可用/);
-    assert.match(html, /下达任务/);
     assert.doesNotMatch(html, /private-path|PRIVATE_VALUE|核验通过后|<button/);
   }
 });
@@ -106,8 +103,6 @@ test("#1826 distinguishes scan failure categories without guessing sub-categorie
     assert.match(html, expected, code);
     assert.ok(html.includes(code), code);
     assert.match(html, /仅保存回复/, code);
-    assert.match(html, /强制退出/, code);
-    assert.match(html, /下达任务/, code);
     assert.doesNotMatch(html, /回复并继续|放弃现场|重跑|重新运行|重新执行/, code);
     assert.doesNotMatch(html, forbidden, code);
   }
@@ -158,7 +153,7 @@ test("mixed asset text stays inside a closed plain-text quote beside live and hi
     quote.remove();
     assert.doesNotMatch(panel.textContent ?? "", /FAKE_CREDENTIAL_MARKER|example\.invalid/);
     assert.equal(panel.querySelector("a"), null);
-    assert.match(panel.textContent ?? "", /没有经平台核验的配置入口/);
+    assert.doesNotMatch(panel.textContent ?? "", /请核对请求来源|此请求涉及高风险操作/);
     assert.equal(panel.querySelector("textarea")?.value, "");
     assert.equal(panel.querySelector("form button")?.textContent, historical ? "基于保存进度继续" : "回复并继续");
   }

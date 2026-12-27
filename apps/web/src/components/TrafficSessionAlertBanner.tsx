@@ -82,9 +82,6 @@ export function TrafficSessionAlertBanner({
             <span role="status" className="traffic-alert-title">
               最近 {summary.loadedSessionCount} 个采集会话无告警（更早会话未统计）
             </span>
-            <span className="traffic-alert-scope-hint">
-              仅统计按开始时间倒序返回的最近 {summary.sampleLimit} 个会话；缩小范围可核对更早运行。
-            </span>
           </div>
         </div>
       </section>

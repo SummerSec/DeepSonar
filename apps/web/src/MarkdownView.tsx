@@ -205,6 +205,69 @@ export function MarkdownView({
       continue;
     }
 
+    // GFM 表格（表头行 + 分隔行 + 数据行）
+    const isTableSep = (raw: string) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(raw);
+    const splitRow = (raw: string) =>
+      raw
+        .trim()
+        .replace(/^\|/, "")
+        .replace(/\|$/, "")
+        .split("|")
+        .map((cell) => cell.trim());
+    if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const header = splitRow(line);
+      const alignments = splitRow(lines[i + 1]).map((cell) => {
+        if (cell.startsWith(":") && cell.endsWith(":")) return "center" as const;
+        if (cell.endsWith(":")) return "right" as const;
+        return "left" as const;
+      });
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length && lines[i].trim() !== "" && lines[i].includes("|")) {
+        bodyRows.push(splitRow(lines[i]));
+        i++;
+      }
+      blocks.push(
+        <div
+          key={key++}
+          className="my-3 overflow-x-auto rounded-xl border"
+          style={{ borderColor: "var(--line)" }}
+        >
+          <table className="w-full min-w-[420px] border-collapse text-[13px]">
+            <thead>
+              <tr style={{ background: "var(--surface-selected)", color: "var(--muted)" }}>
+                {header.map((cell, colIdx) => (
+                  <th
+                    key={colIdx}
+                    className="whitespace-nowrap border-b px-3 py-2 text-[12px] font-semibold"
+                    style={{ borderColor: "var(--line)", textAlign: alignments[colIdx] ?? "left" }}
+                  >
+                    {renderInline(cell)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {bodyRows.map((row, rowIdx) => (
+                <tr key={rowIdx} className="border-t" style={{ borderColor: "var(--line)" }}>
+                  {header.map((_, colIdx) => (
+                    <td
+                      key={colIdx}
+                      className="break-words px-3 py-2 align-top leading-relaxed"
+                      style={{ color: "var(--text)", textAlign: alignments[colIdx] ?? "left" }}
+                    >
+                      {renderInline(row[colIdx] ?? "")}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
     // 空行
     if (line.trim() === "") {
       i++;
@@ -217,6 +280,7 @@ export function MarkdownView({
     while (
       i < lines.length &&
       lines[i].trim() !== "" &&
+      !(lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) &&
       !/^(#{1,4}\s|\s*[-*]\s|\s*\d+[.)]\s|\s*>\s?|\s*```|\s*(-{3,}|\*{3,})\s*$)/.test(lines[i])
     ) {
       buf.push(lines[i]);

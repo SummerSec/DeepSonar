@@ -1,7 +1,12 @@
+import { validateHumanOpenUIFormSource, type HumanOpenUIFormValues } from "@deepsonar/shared-types";
 import { CheckCircle, File, PaperPlaneTilt, UploadSimple, X } from "@phosphor-icons/react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { api, type CanvasHumanMessage, type CanvasNode, type CreateCanvasHumanMessage } from "./api";
 import { createClientUuid } from "./client-uuid";
+import {
+  OpenUIHumanFormRenderer,
+  type HumanFormDraftState,
+} from "./components/openui-human/OpenUIHumanFormRenderer";
 import { HumanRequestDetails } from "./HumanRequestDetails";
 import { useHumanMessageRequest } from "./use-human-message-request";
 import {
@@ -87,9 +92,44 @@ export function HumanMessageComposer({
   const waitingForCurrentRequest = Boolean(targetKind) && (Boolean(activeReplyPurpose && !activeWaiting)
     || Boolean(activeWaiting && (!request.target || !draftRequest || requestChanged))
     || Boolean(matchingIntervention?.pending && (matchingIntervention.detailStatus !== "loaded" || matchingIntervention.detailVersionMatches !== true)));
-  const canSubmit = Boolean(projectId && target && trimmed.length >= 1 && trimmed.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy && !waitingForCurrentRequest);
   const targetTitle = targetKind === "hub" ? "Hub" : targetKind === "job" ? selectedNode?.title ?? "当前运行" : "未选择";
   const currentPayload = activeWaiting ? request.request?.payload : null;
+  const rawOpenUIForm = currentPayload?.openui_form ?? matchingIntervention?.openuiForm ?? null;
+  const validOpenUIForm = useMemo(() => {
+    if (!rawOpenUIForm) return null;
+    return validateHumanOpenUIFormSource(rawOpenUIForm).ok ? rawOpenUIForm : null;
+  }, [rawOpenUIForm]);
+  const [formInvalid, setFormInvalid] = useState(false);
+  const [composerMode, setComposerMode] = useState<"form" | "text">("form");
+  const [formValues, setFormValues] = useState<HumanOpenUIFormValues>({});
+  const [formDraft, setFormDraft] = useState<HumanFormDraftState>({
+    formattedBody: "",
+    missingRequired: [],
+    hasInput: false,
+  });
+  const [showFormValidation, setShowFormValidation] = useState(false);
+  const hasValidOpenUIForm = Boolean(validOpenUIForm && !formInvalid);
+  const activeComposerMode = hasValidOpenUIForm ? composerMode : "text";
+  const effectiveBody = activeComposerMode === "form" ? formDraft.formattedBody : body;
+  const effectiveTrimmed = effectiveBody.trim();
+  const canSubmit = Boolean(
+    projectId
+    && target
+    && effectiveTrimmed.length >= 1
+    && effectiveTrimmed.length <= HUMAN_MESSAGE_MAX_LENGTH
+    && !busy
+    && !waitingForCurrentRequest,
+  );
+  const handleFormDraftChange = useCallback((draft: HumanFormDraftState) => {
+    setFormDraft(draft);
+  }, []);
+  const handleFormInvalid = useCallback(() => {
+    setFormInvalid(true);
+    setComposerMode("text");
+  }, []);
+  useEffect(() => {
+    setFormInvalid(false);
+  }, [rawOpenUIForm]);
   const showCurrentRequest = activeWaiting;
   const canvasDetailFailed = matchingIntervention?.pending && matchingIntervention.detailStatus === "error";
   const retryRequest = () => { request.retry(); onRetryIntervention?.(); setError(""); };
@@ -103,6 +143,11 @@ export function HumanMessageComposer({
   };
 
   const submit = async () => {
+    if (activeComposerMode === "form" && formDraft.missingRequired.length > 0) {
+      setShowFormValidation(true);
+      setError(`请先完成必填项：${formDraft.missingRequired.map((f) => f.label).join("、")}`);
+      return;
+    }
     if (!canSubmit || !projectId || !target) return;
     setBusy(true);
     setError("");
@@ -142,7 +187,7 @@ export function HumanMessageComposer({
       const created = await api.createCanvasMessage(canvasId, {
         message_id: messageId,
         target,
-        body: trimmed,
+        body: effectiveTrimmed,
         attachment_version_ids: versionIds,
       });
       if (!mountedRef.current) return;
@@ -205,17 +250,64 @@ export function HumanMessageComposer({
             </label>
           </fieldset>
 
-          <label className="human-message-body-field" htmlFor={`${inputId}-body`}>
-            <span><strong>消息正文</strong><small className={trimmed.length > HUMAN_MESSAGE_MAX_LENGTH ? "is-error" : ""}>{body.length} / {HUMAN_MESSAGE_MAX_LENGTH}</small></span>
-            <textarea id={`${inputId}-body`} value={body} disabled={busy} maxLength={HUMAN_MESSAGE_MAX_LENGTH} rows={8} onChange={(event) => setBody(event.target.value)} placeholder={`写给 ${targetTitle} 的明确上下文、要求或更正…`} />
-          </label>
+          {hasValidOpenUIForm && (
+            <div className="inline-flex self-start rounded-full p-0.5" role="tablist" aria-label="回复编辑模式" data-glass="thin">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeComposerMode === "form"}
+                disabled={busy}
+                onClick={() => setComposerMode("form")}
+                className={`rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
+                  activeComposerMode === "form" ? "text-[var(--accent)]" : "text-[var(--muted)]"
+                }`}
+                style={activeComposerMode === "form" ? { background: "var(--glass-input-focus-bg)" } : undefined}
+              >
+                结构化表单
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeComposerMode === "text"}
+                disabled={busy}
+                onClick={() => {
+                  if (formDraft.formattedBody && !body.trim()) setBody(formDraft.formattedBody);
+                  setComposerMode("text");
+                }}
+                className={`rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
+                  activeComposerMode === "text" ? "text-[var(--accent)]" : "text-[var(--muted)]"
+                }`}
+                style={activeComposerMode === "text" ? { background: "var(--glass-input-focus-bg)" } : undefined}
+              >
+                自由文本
+              </button>
+            </div>
+          )}
+
+          {activeComposerMode === "form" && validOpenUIForm && (
+            <OpenUIHumanFormRenderer
+              source={validOpenUIForm}
+              disabled={busy}
+              showValidation={showFormValidation}
+              values={formValues}
+              onValuesChange={setFormValues}
+              onDraftChange={handleFormDraftChange}
+              onInvalid={handleFormInvalid}
+            />
+          )}
+
+          {activeComposerMode === "text" && (
+            <label className="human-message-body-field" htmlFor={`${inputId}-body`}>
+              <span><strong>消息正文</strong><small className={trimmed.length > HUMAN_MESSAGE_MAX_LENGTH ? "is-error" : ""}>{body.length} / {HUMAN_MESSAGE_MAX_LENGTH}</small></span>
+              <textarea id={`${inputId}-body`} value={body} disabled={busy} maxLength={HUMAN_MESSAGE_MAX_LENGTH} rows={8} onChange={(event) => setBody(event.target.value)} placeholder={`写给 ${targetTitle} 的明确上下文、要求或更正…`} />
+            </label>
+          )}
 
           <div className="human-message-files">
             <div><strong>附件</strong><small>{files.length} / {MAX_ATTACHMENTS}{files.length ? ` · ${totalBytes.toLocaleString()} bytes` : ""}</small></div>
             <input ref={fileRef} type="file" multiple disabled={busy || files.length >= MAX_ATTACHMENTS} onChange={(event) => addFiles(event.target.files)} aria-label="选择消息附件" />
             <button type="button" disabled={busy || files.length >= MAX_ATTACHMENTS} onClick={() => fileRef.current?.click()}><UploadSimple size={15} /> 选择文件</button>
             {files.length > 0 && <ul>{files.map((file, index) => <li key={`${file.name}:${file.lastModified}:${index}`}><File size={14} /><span><strong>{file.name}</strong><small>{file.size.toLocaleString()} bytes · {file.type || "未知类型"}</small></span><button type="button" disabled={busy} aria-label={`移除 ${file.name}`} onClick={() => setFiles((current) => current.filter((_, fileIndex) => fileIndex !== index))}><X size={13} /></button></li>)}</ul>}
-            <p>附件会先作为项目共享资产完整上传，再一次性引用；任一上传失败都不会发送残缺消息。</p>
           </div>
 
           {error && <div className="human-message-feedback is-error" role="alert">{error}

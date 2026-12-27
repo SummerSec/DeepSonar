@@ -166,6 +166,8 @@ const ROUTE_SCOPES: Record<string, string> = {
   // Internal resolver marker: authHook maps it to tasks:read or findings:read
   // after resolving the report scope. It is not an assignable token scope.
   "GET /reports/:id/markdown": "report:read",
+  "GET /reports/:id/openui": "report:read",
+  "GET /reports/:id/html": "report:read",
   "GET /reports/:id/citations": "report:read",
   "GET /reports/:id/citations/:versionId/content": "report:read",
   "GET /reports/:id/citations/:versionId/preview": "report:read",

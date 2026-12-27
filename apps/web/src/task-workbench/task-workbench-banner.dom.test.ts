@@ -92,8 +92,8 @@ test("只有历史、0 条待处理时横幅降噪并默认收起，但历史必
   const history = item({ pending: false, node: { id: "node-2", title: "旧的介入", status: "succeeded", node_type: "job", job_id: "job-2" } as never });
   const banner = renderBanner(harness, [history], { ...PREFS, hideProcessed: false });
   try {
-    assert.match(banner.className, /bg-white\/\[\.015\]/);
-    assert.doesNotMatch(banner.className, /amber/);
+    assert.match(banner.className, /\bopenui-human-banner\b/);
+    assert.doesNotMatch(banner.className, /\bis-attention\b|amber/);
     const toggle = banner.querySelector("button[aria-expanded]") as HTMLElement;
     assert.equal(toggle.getAttribute("aria-expanded"), "false");
 
@@ -113,7 +113,8 @@ test("存在待处理项时保留琥珀横幅并展开条目", () => {
   const harness = setup();
   const banner = renderBanner(harness, [item({})]);
   try {
-    assert.match(banner.className, /bg-amber-400/);
+    assert.match(banner.className, /\bopenui-human-banner\b/);
+    assert.match(banner.className, /\bis-attention\b/);
     const toggle = banner.querySelector("button[aria-expanded]") as HTMLElement;
     assert.equal(toggle.getAttribute("aria-expanded"), "true");
     assert.match(banner.textContent ?? "", /1 条待处理/);

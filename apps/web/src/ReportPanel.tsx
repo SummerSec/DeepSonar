@@ -21,10 +21,12 @@ export function ReportPanel({
   canvasId,
   projectId,
   onOpenFinding,
+  onOpenFact,
 }: {
   canvasId: string;
   projectId: string;
   onOpenFinding?: (findingId: string) => void;
+  onOpenFact?: (factId: string) => void;
 }) {
   const [report, setReport] = useState<TaskReport | null>(null);
   const [versions, setVersions] = useState<TaskReport[]>([]);
@@ -260,6 +262,7 @@ export function ReportPanel({
 
     const s = report.summary_json ?? {};
     const bySev = s.confirmed_by_severity ?? {};
+    const hasOpenUI = Boolean(report.openui_uri && report.openui_sha256);
     return (
       <div className="flex min-w-0 flex-col gap-4">
         <div className="flex flex-wrap items-center justify-between gap-3 font-mono text-[12px]" style={{ color: "var(--muted)" }}>
@@ -288,6 +291,7 @@ export function ReportPanel({
             </button>
           </div>
         </div>
+        {!hasOpenUI && (
         <div className="rpt-kpi-strip is-static">
           <div className="rpt-kpi-card is-static">
             <span className="rpt-kpi-label">已确认漏洞</span>
@@ -319,14 +323,15 @@ export function ReportPanel({
             </span>
           </div>
         </div>
+        )}
 
-        <div className="theme-surface flex flex-wrap items-center gap-2 rounded-2xl px-4 py-3 ring-1">
-          <ReportDownloads key={report.id} reportId={report.id} hasSarif={!!report.sarif_uri && !!report.sarif_sha256} />
+        <div className="openui-report-toolbar flex flex-wrap items-center gap-2 rounded-2xl border px-4 py-3">
+          <ReportDownloads key={report.id} reportId={report.id} hasSarif={!!report.sarif_uri && !!report.sarif_sha256} hasOpenUI={hasOpenUI} hasHtml={hasOpenUI} />
           {report.markdown_sha256 && (
             <span
               className="ml-auto truncate font-mono text-[11px]"
               style={{ color: "var(--muted)" }}
-              title={`Markdown SHA256: ${report.markdown_sha256}${report.sarif_sha256 ? `\nSARIF SHA256: ${report.sarif_sha256}` : ""}`}
+              title={`Markdown SHA256: ${report.markdown_sha256}${report.sarif_sha256 ? `\nSARIF SHA256: ${report.sarif_sha256}` : ""}${report.openui_sha256 ? `\nOpenUI SHA256: ${report.openui_sha256}` : ""}`}
             >
               sha256 {report.markdown_sha256.slice(0, 16)}…
             </span>
@@ -350,14 +355,21 @@ export function ReportPanel({
           </div>
         )}
 
-        <ReportContent reportId={report.id} scrollContainer={scrollContainerRef.current} />
+        <ReportContent
+          reportId={report.id}
+          scrollContainer={scrollContainerRef.current}
+          hasOpenUI={hasOpenUI}
+          openuiSourceKind={s.openui_source ?? null}
+          onOpenFinding={onOpenFinding}
+          onOpenFact={onOpenFact}
+        />
       </div>
     );
   };
 
   return (
     <div ref={scrollContainerRef} className="h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-contain p-5">
-      <div className="mx-auto flex min-w-0 max-w-6xl flex-col gap-6">
+      <div className="openui-report-stage mx-auto flex min-w-0 max-w-6xl flex-col gap-6">
         <section className="min-w-0">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-[15px] font-semibold" style={{ color: "var(--text)" }}>任务总报告</h2>

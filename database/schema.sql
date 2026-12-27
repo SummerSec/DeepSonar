@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 107);
+INSERT INTO schema_meta (id, version) VALUES ('global', 108);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -959,6 +959,8 @@ CREATE TABLE task_reports (
   markdown_sha256 text,
   sarif_uri text,
   sarif_sha256 text,
+  openui_uri text,
+  openui_sha256 text,
   error text,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
@@ -986,6 +988,8 @@ CREATE TABLE finding_reports (
   summary_json jsonb NOT NULL DEFAULT '{}',
   markdown_uri text,
   markdown_sha256 text,
+  openui_uri text,
+  openui_sha256 text,
   error text,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),

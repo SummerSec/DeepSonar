@@ -207,6 +207,8 @@ test("every registered management route is documented in OpenAPI (#492)", () => 
  */
 const DOCUMENTED_SCOPE_EXCEPTIONS: Record<string, string> = {
   "GET /reports/{id}/markdown": "tasks:read | findings:read",
+  "GET /reports/{id}/openui": "tasks:read | findings:read",
+  "GET /reports/{id}/html": "tasks:read | findings:read",
   "GET /reports/{id}/citations": "tasks:read | findings:read",
   "GET /reports/{id}/citations/{versionId}/content": "tasks:read | findings:read",
   "GET /reports/{id}/citations/{versionId}/preview": "tasks:read | findings:read",

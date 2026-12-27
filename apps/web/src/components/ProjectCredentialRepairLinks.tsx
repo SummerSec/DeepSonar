@@ -12,6 +12,5 @@ export function ProjectCredentialRepairLinks({ references }: {
       {"（"}{[reference.enabled && "启用账号", reference.default && "默认账号"].filter(Boolean).join("、")}{"）"}
     </li>)}</ul>
     {references.count > references.items.length && <p>仅显示前 {references.items.length} 项，其余项目请管理员处理。</p>}
-    <p>请明确移除或更换引用并保存，再返回此页重试删除。此入口不修改历史 Job 或自动重跑。</p>
   </details>;
 }

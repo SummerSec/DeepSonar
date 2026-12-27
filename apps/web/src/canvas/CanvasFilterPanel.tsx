@@ -3,10 +3,7 @@ import { CaretDown, CaretUp, Crosshair, DownloadSimple, Eye, EyeSlash, Funnel, T
 import { CANVAS_FILTER_TOGGLE_LABEL } from "../canvas-process-chrome";
 import type { TraceFocusMode } from "../finding-trace-focus";
 import {
-  DEFAULT_CHILD_LIMIT,
   DEFAULT_MAX_DEPTH,
-  DEFAULT_VISIBLE_NODE_BUDGET,
-  MAX_RENDERED_NODES,
   VISIBLE_NODE_REVEAL_STEP,
 } from "../graph-depth";
 import { SEMANTIC_STYLE } from "../nodes";
@@ -304,9 +301,6 @@ export function CanvasFilterPanel({
                   {collapsedCount > 0 ? ` · 收 ${collapsedCount}` : ""}
                 </span>
               )}
-              <span className="w-full font-mono text-[9px] leading-relaxed text-zinc-600 sm:ml-auto sm:w-auto">
-                默认深度 {DEFAULT_MAX_DEPTH}；首批总计 {DEFAULT_VISIBLE_NODE_BUDGET} 个节点；每个父节点首批 {DEFAULT_CHILD_LIMIT} 个后继；常规上限 {MAX_RENDERED_NODES}
-              </span>
             </div>
 
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">

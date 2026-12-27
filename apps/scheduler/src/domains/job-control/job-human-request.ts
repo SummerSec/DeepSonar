@@ -1,9 +1,9 @@
-import { HumanPayload } from "@deepsonar/shared-types";
+import { HumanPayload, validateHumanOpenUIFormSource } from "@deepsonar/shared-types";
 import { projectJobEventPayload } from "../../credentials.js";
 import { collectSecretValues, MASKED_SECRET_PLACEHOLDER, redactSecretProjection } from "../../credential-secret-projection.js";
 import type { sql } from "../../db.js";
 
-type HumanRequestPayload = Partial<Pick<HumanPayload, "reason" | "subject" | "guidance">>;
+type HumanRequestPayload = Partial<Pick<HumanPayload, "reason" | "subject" | "guidance" | "openui_form">>;
 type HumanRequestAttempt = { id: string; status: string; cancel_requested: boolean };
 
 export function redactJobHumanRequestText(value: unknown): unknown {
@@ -25,9 +25,13 @@ export function projectJobHumanRequestPayload(value: unknown): HumanRequestPaylo
     const reason = HumanPayload.shape.reason.safeParse(source.reason);
     const subject = HumanPayload.shape.subject.safeParse(source.subject);
     const guidance = HumanPayload.shape.guidance.safeParse(source.guidance);
+    const openuiForm = HumanPayload.shape.openui_form.safeParse(source.openui_form);
     if (reason.success) payload.reason = reason.data;
     if (subject.success) payload.subject = subject.data;
     if (guidance.success) payload.guidance = guidance.data;
+    if (openuiForm.success && typeof openuiForm.data === "string" && validateHumanOpenUIFormSource(openuiForm.data).ok) {
+      payload.openui_form = openuiForm.data;
+    }
   }
   return redactJobHumanRequestText(projectJobEventPayload(payload)) as HumanRequestPayload;
 }

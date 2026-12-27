@@ -577,9 +577,9 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                             <span className="font-mono text-[10px] text-zinc-600">
                               {findingReport.summary_json.verification_attempts != null && "验证 " + findingReport.summary_json.verification_attempts + " 轮"}
                             </span>
-                            <ReportDownloads key={findingReport.id} reportId={findingReport.id} />
+                            <ReportDownloads key={findingReport.id} reportId={findingReport.id} hasOpenUI={Boolean(findingReport.openui_uri && findingReport.openui_sha256)} hasHtml={Boolean(findingReport.openui_uri && findingReport.openui_sha256)} />
                           </div>
-                          <ReportContent reportId={findingReport.id} />
+                          <ReportContent reportId={findingReport.id} hasOpenUI={Boolean(findingReport.openui_uri && findingReport.openui_sha256)} openuiSourceKind={findingReport.summary_json.openui_source ?? null} />
                         </>
                       )}
                     </div>

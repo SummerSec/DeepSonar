@@ -130,7 +130,6 @@ test("网关流失败诊断在详情页区分上游报错、流截断、非法 J
   assert.match(upstreamHtml, /网关流诊断 · 上游报错（upstream_error）/);
   assert.match(upstreamHtml, /客户端 SSE JSON 解析失败/);
   assert.match(upstreamHtml, /观测 256 字节 · 扫描 3 帧/);
-  assert.match(upstreamHtml, /不推断任务失败根因，也不触发自动重放/);
 
   const truncatedHtml = render({ ...base, gateway_reason: "truncated", category: "stream_truncated", workload: "observational_memory", client_error_category: "compaction_failed" });
   assert.match(truncatedHtml, /网关流诊断 · 流截断（truncated）/);

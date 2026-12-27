@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { HumanRequestGuidance } from "@deepsonar/shared-types";
+import { HumanRequestGuidance, validateHumanOpenUIFormSource } from "@deepsonar/shared-types";
 import { api, type CanvasNode } from "./api";
 import { humanInterventionJobId, isPendingHumanIntervention, subjectFindingId, type HumanInterventionItem } from "./human-messages";
 
@@ -132,6 +132,8 @@ export function mergeHumanInterventionDetails(
     const node = loaded ?? item.node;
     const body = node.body_json;
     const parsedGuidance = HumanRequestGuidance.safeParse(body.guidance);
+    const rawOpenUIForm = typeof body.openui_form === "string" ? body.openui_form : null;
+    const validOpenUIForm = loaded && rawOpenUIForm && validateHumanOpenUIFormSource(rawOpenUIForm).ok ? rawOpenUIForm : null;
     return {
       ...item,
       node,
@@ -140,6 +142,7 @@ export function mergeHumanInterventionDetails(
       jobId: loaded ? humanInterventionJobId(node) : item.jobId,
       pending: loaded ? isPendingHumanIntervention(node) : item.pending,
       guidance: loaded && parsedGuidance.success ? parsedGuidance.data : null,
+      openuiForm: validOpenUIForm,
       guidanceStatus: !loaded
         ? detail?.status === "error" ? "error" : "loading"
         : parsedGuidance.success ? "available" : "missing",

@@ -102,6 +102,24 @@ test("authenticated report download sends Bearer and uses server filename/object
   assert.doesNotMatch(requestUrl, /token|Bearer/i);
 });
 
+test("authenticated report download supports openui and offline html formats", async () => {
+  const browser = installBrowserMocks();
+  installStorage({ deepsonar_session: "deepsonar_user_test_token" });
+  const urls: string[] = [];
+  globalThis.fetch = async (input) => {
+    urls.push(String(input));
+    return new Response("payload", { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
+  };
+
+  await api.downloadReport("rep-9", "openui");
+  await api.downloadReport("rep-9", "html");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.deepEqual(urls, ["/api/reports/rep-9/openui", "/api/reports/rep-9/html"]);
+  assert.equal(browser.anchors[0]?.download, "report-rep-9.openui");
+  assert.equal(browser.anchors[1]?.download, "report-rep-9.html");
+});
+
 test("missing/expired authorization errors never create a report download", async () => {
   const browser = installBrowserMocks();
   installStorage();

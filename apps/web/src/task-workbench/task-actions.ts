@@ -283,7 +283,7 @@ export function projectTaskActions(input: TaskActionInput): TaskAction[] {
       title: "人工请求等待处理",
       reason: "请核对请求原文与关联证据",
       impact: item.guidance
-        ? "回复只写入消息账本；恢复仍须宿主重新准入，Agent 确认与任务完成分别记录"
+        ? "不回复则当前运行会保持等待，无法继续"
         : item.guidanceStatus === "missing"
           ? "此请求没有完整操作指引；请查看完整原因或关联证据，不要推测缺失步骤"
           : "需要读取完整人工请求后，再核对所需操作与关联证据",

@@ -1,7 +1,9 @@
 import { useState } from "react";
+import { validateHumanOpenUIFormSource } from "@deepsonar/shared-types";
 import { CaretDown, CaretRight, Eye, EyeSlash, HandPalm, PaperPlaneTilt, Prohibit } from "@phosphor-icons/react";
 import { ActionButton, SemanticChip, SmoothCollapse } from "./components/interactions/ActionPrimitives";
 import { UndoBar } from "./components/interactions/UndoBar";
+import { OpenUIHumanFormRenderer } from "./components/openui-human/OpenUIHumanFormRenderer";
 import type { HumanInterventionItem, HumanInterventionPrefs } from "./human-messages";
 import {
   countVisiblePendingHumanInterventions,
@@ -61,8 +63,8 @@ export function HumanInterventionBanner({
 
   return (
     <section
-      className={`relative z-20 mx-3 mb-2 rounded-2xl px-3 sm:px-4 ${
-        needsAttention ? "bg-amber-400/[.06] py-2 ring-1 ring-amber-300/20" : "bg-white/[.015] py-1.5 ring-1 ring-[var(--line)]"
+      className={`openui-human-banner relative z-20 mx-3 mb-2 rounded-2xl border px-3 sm:px-4 ${
+        needsAttention ? "is-attention py-2" : "py-1.5"
       }`}
       aria-label="人工介入"
     >
@@ -114,10 +116,11 @@ export function HumanInterventionBanner({
             const hasReplied = replied.has(item.node.id);
             const isHidden = hidden.has(item.node.id);
             const canReply = item.detailStatus === "loaded" && item.detailVersionMatches === true;
+            const hasValidForm = Boolean(item.openuiForm && validateHumanOpenUIFormSource(item.openuiForm).ok);
             return (
               <div
                 key={item.node.id}
-                className={`theme-surface flex min-w-[290px] max-w-[460px] flex-1 flex-col gap-2.5 rounded-xl px-3.5 py-2.5 ring-1 ${
+                className={`openui-human-card flex min-w-[290px] max-w-[460px] flex-1 flex-col gap-2.5 rounded-xl border px-3.5 py-2.5 ${
                   item.pending ? "border-l-[3px] border-l-[var(--badge-warn)]" : ""
                 }`}
               >
@@ -132,6 +135,7 @@ export function HumanInterventionBanner({
                     <span className="min-w-0 flex-1">
                       <span className="flex flex-wrap items-center gap-1.5">
                         <span className="text-[12px] font-medium text-[var(--text-strong)]">{humanInterventionKindLabel(item.node)} · 查看请求</span>
+                        {hasValidForm && <SemanticChip tone="neutral" compact value="结构化表单" />}
                         {hasReplied && <SemanticChip tone="running" compact value="已发送消息" />}
                         {!item.pending && !hasReplied && (
                           <SemanticChip tone="neutral" compact value={item.node.status === "ignored" ? "已忽略" : "已处理"} />
@@ -148,7 +152,7 @@ export function HumanInterventionBanner({
                     </p>
                   )}
                   <SmoothCollapse open={expanded}>
-                    <div className="mt-1.5">
+                    <div className="mt-1.5 max-h-[260px] space-y-2.5 overflow-y-auto pr-1">
                       <HumanRequestDetails
                         reason={item.reason}
                         guidance={item.guidance ?? null}
@@ -159,6 +163,9 @@ export function HumanInterventionBanner({
                         subjectKind={humanInterventionSubjectKind(item.node)}
                         onRetry={() => onRetryDetail?.(item)}
                       />
+                      {hasValidForm && item.openuiForm && (
+                        <OpenUIHumanFormRenderer source={item.openuiForm} readOnly />
+                      )}
                     </div>
                   </SmoothCollapse>
                 </div>

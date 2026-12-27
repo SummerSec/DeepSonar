@@ -241,9 +241,6 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
           <div className="da-surface-header">
             <div className="da-surface-heading">
               <h2 className="da-surface-title">共同平台阻塞归并</h2>
-              <p className="da-surface-subtitle">
-                只读聚合平台层停滞原因；平台恢复后仍按任务自身状态区分已恢复推进与仍受阻任务。
-              </p>
             </div>
           </div>
           <div className="da-list">
@@ -379,9 +376,6 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
         <div className="da-surface-header">
           <div className="da-surface-heading">
             <h2 className="da-surface-title">只读交付基线核对</h2>
-            <p className="da-surface-subtitle">
-              材料版本核对与交付判据严格分开展示；同版仅证明材料版本匹配，不自动计为已验收，且绝不改写历史报告或计划。
-            </p>
           </div>
           <div className="da-actions-row">
             <button
@@ -547,13 +541,13 @@ function DeliverySummaryRow({
           </div>
           {item.declared_baseline && (
             <div>
-              <strong>任务结果自述基线（仅作声明，不参与基线达标匹配）：</strong>
+              <strong>任务结果自述基线：</strong>
               <span className="da-mono">{item.declared_baseline}</span>
             </div>
           )}
           {item.context_asset_bindings && item.context_asset_bindings.length > 0 && (
             <div>
-              <strong>作业挂载与未绑定报告背景（不参与基线达标匹配）：</strong>
+              <strong>作业挂载与未绑定报告背景：</strong>
               <span className="da-mono">
                 {item.context_asset_bindings
                   .map((b) => `${b.logical_key ?? b.asset_id ?? "资产"} ${b.version_label ?? ""}`.trim())

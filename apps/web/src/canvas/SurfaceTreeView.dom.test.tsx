@@ -255,12 +255,16 @@ test("场景 1/4/5：细粒度权限分裂（有 tasks:read 无 findings:read）
     assert.match(text, /当前凭据缺少发现读取权限/);
     assert.doesNotMatch(text, /0\s*条发现|显示发现（0）/);
 
-    // 4. 五态保真：4 tested + 1 blocked + 1 ruled_out 不得写成「6 项全部已测」
-    const caption = env.container.querySelector('[data-testid="surface-five-state-caption"]')?.textContent ?? "";
-    assert.match(caption, /已测 4/);
-    assert.match(caption, /受阻 1/);
-    assert.match(caption, /已排除 1/);
-    assert.doesNotMatch(caption, /6\s*项全部已测|全部已测/);
+    // 4. 五态保真：4 tested + 1 blocked + 1 ruled_out 由五态胶囊分别呈现，不显示冗余解释行
+    assert.equal(env.container.querySelector('[data-testid="surface-five-state-caption"]'), null);
+    assert.doesNotMatch(text, /尚未定列覆盖前沿条目|无公开模板来源|不展开路径|不展开原始路径/);
+    const testedPill = env.container.querySelector('[data-testid="coverage-status-pill-tested"]')?.textContent ?? "";
+    const blockedPill = env.container.querySelector('[data-testid="coverage-status-pill-blocked"]')?.textContent ?? "";
+    const ruledOutPill = env.container.querySelector('[data-testid="coverage-status-pill-ruled_out"]')?.textContent ?? "";
+    assert.match(testedPill, /已测\s*4/);
+    assert.match(blockedPill, /受阻\s*1/);
+    assert.match(ruledOutPill, /已排除\s*1/);
+    assert.doesNotMatch(text, /6\s*项全部已测|全部已测/);
 
     // 5. 三类计数严格区分：画布总数 6 / 筛选结果 4 / 当前页 2 条
     const trio = env.container.querySelector('[data-testid="surface-count-trio"]')?.textContent ?? "";
@@ -270,8 +274,6 @@ test("场景 1/4/5：细粒度权限分裂（有 tasks:read 无 findings:read）
 
     // 3. 首屏防泄漏：不回显 query 中的敏感 token、未命中模板路径合成短标记（普通与编码）与未知 HTTP 方法合成标记
     assert.doesNotMatch(text, /LEAK_IN_KEY|mk-plain|mk-enc|mk%2Denc|MKMETH7A/i);
-    assert.match(caption, /未定列未知路径合计 2 次/);
-    assert.match(caption, /方法 GET \/ 其他/);
   } finally {
     env.cleanup();
   }

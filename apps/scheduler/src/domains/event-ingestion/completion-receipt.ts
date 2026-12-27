@@ -6,6 +6,7 @@ import { DonePayload, projectCompletionRecovery, type RepairFeedback } from "@de
 import { sql } from "../../db.js";
 import { ControlInputError } from "../../control-input.js";
 import { resolveReportCitations } from "../../report-citations.js";
+import { resolveReportOpenUI } from "../../report-openui.js";
 import { consumeEventRateLimit } from "./rate-limit.js";
 import { configuredRepairTokenLimit, readCompletionRepairTokenBudget, assertRepairTokenBudget, RepairTokenBudgetError } from "./repair-token-budget.js";
 import { readCompletionRecovery, readCompletionRecoveryEvidence, recordCompletionRecovery, recordCompletionRecoveryAccepted, completionRecoveryFeedback } from "../job-attempt/recovery.js";
@@ -196,6 +197,17 @@ export async function recordCompletionProposal(input: {
           if (!(error instanceof ControlInputError)) throw error;
           citationFailure = { statusCode: 409, body: { ...controlRuntimeRejection({
             operation: "mark_job_done", code: "INVALID_REPORT_CITATIONS", message: error.message,
+            path: error.path, category: "model_correctable", retryable: true, idempotencyKey: input.key,
+          }) } };
+        }
+      }
+      if (!citationFailure && proposal.success && proposal.data.openui) {
+        try {
+          await resolveReportOpenUI(tx, input.jobId, proposal.data.openui);
+        } catch (error) {
+          if (!(error instanceof ControlInputError)) throw error;
+          citationFailure = { statusCode: 409, body: { ...controlRuntimeRejection({
+            operation: "mark_job_done", code: "INVALID_REPORT_OPENUI", message: error.message,
             path: error.path, category: "model_correctable", retryable: true, idempotencyKey: input.key,
           }) } };
         }

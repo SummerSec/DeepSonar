@@ -2885,6 +2885,46 @@ const OPS: Op[] = [
     },
   },
   {
+    method: "get",
+    path: "/reports/{id}/openui",
+    summary: "下载 OpenUI Lang 交互报告源码",
+    description: "仅返回服务端已校验落盘的 OpenUI Lang 只读报告源文件；响应为 attachment。",
+    scope: "tasks:read | findings:read",
+    tags: ["Reports"],
+    responses: {
+      "200": {
+        description: "OpenUI Lang attachment",
+        headers: {
+          "Content-Disposition": {
+            description: "安全的 report-<id>.openui 下载文件名",
+            schema: { type: "string" },
+          },
+        },
+        content: { "text/plain": { schema: { type: "string", format: "binary" } } },
+      },
+    },
+  },
+  {
+    method: "get",
+    path: "/reports/{id}/html",
+    summary: "下载离线交互式 HTML 报告",
+    description: "零外网 CDN 的单文件离线交互报告，内联 Markdown 底稿与 OpenUI 源码。",
+    scope: "tasks:read | findings:read",
+    tags: ["Reports"],
+    responses: {
+      "200": {
+        description: "Offline interactive HTML attachment",
+        headers: {
+          "Content-Disposition": {
+            description: "安全的 report-<id>.html 下载文件名",
+            schema: { type: "string" },
+          },
+        },
+        content: { "text/html": { schema: { type: "string", format: "binary" } } },
+      },
+    },
+  },
+  {
     method: "post",
     path: "/canvases/{id}/report/retry",
     summary: "失败报告重试",

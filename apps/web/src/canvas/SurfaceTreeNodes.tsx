@@ -105,7 +105,7 @@ export const SurfaceGoalNode = memo(function SurfaceGoalNode({
         流量观测：{data.trafficPathCount > 0
           ? `${data.trafficPathCount} 条公开模板 · ${data.trafficObservationCount} 次`
           : data.trafficObservationCount > 0
-            ? `合计 ${data.trafficObservationCount} 次（不展开未授权公开路径）`
+            ? `合计 ${data.trafficObservationCount} 次`
             : captureText}
       </span>
       {data.findingsAccess === "allowed" && data.findingCount !== null ? (
@@ -349,11 +349,7 @@ export function SurfaceDetailDrawer({
                     </li>
                   ))}
                 </ul>
-              ) : data.layer === "traffic_only" ? (
-                <div className="text-[var(--muted)]">
-                  尚未在覆盖前沿中定列；此处仅展示只读流量观测。
-                </div>
-              ) : (
+              ) : data.layer === "traffic_only" ? null : (
                 <div className="text-[var(--text)]">
                   子树汇总：{formatFiveStateBreakdown(data.subtreeSummary)}
                 </div>

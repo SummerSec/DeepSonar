@@ -363,7 +363,7 @@ test("mark_job_done projection prunes verdict and missing_evidence for non-verif
     });
     const op = projection.operations[0]!;
     const props = op.input_schema.properties as Record<string, unknown>;
-    const expected = jobType === "report" ? ["summary", "report_citations"] : ["summary"];
+    const expected = jobType === "report" ? ["summary", "report_citations", "openui"] : ["summary"];
     const usage = jobType === "report" ? /shared_asset_sources/ : /only summary is accepted/i;
     assert.deepEqual(Object.keys(props), expected);
     assert.equal("verdict" in props, false);
@@ -446,7 +446,7 @@ test("mark_job_done projection keeps required verdict and rework-only missing_ev
   }
 
   const sharedProps = (ControlToolInputSchemasJson.mark_job_done as Record<string, any>).properties;
-  assert.deepEqual(Object.keys(sharedProps).sort(), ["missing_evidence", "report_citations", "summary", "verdict"]);
+  assert.deepEqual(Object.keys(sharedProps).sort(), ["missing_evidence", "openui", "report_citations", "summary", "verdict"]);
 });
 
 test("#1753 repairBudgetRequiresReconciliation only exempts current active-attempt pending repair usage", () => {

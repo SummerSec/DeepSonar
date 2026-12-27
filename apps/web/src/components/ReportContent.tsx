@@ -1,14 +1,30 @@
 import { useEffect, useState } from "react";
-import { Download, FileDown } from "kubai-icons-react";
+import { Code, Download, FileCode, FileDown, Globe, Sparkles } from "kubai-icons-react";
 import { api, AssetReadError } from "../api";
 import { MarkdownView } from "../MarkdownView";
-import { HistoricalFiles } from "./MessageAttachments";
+import { CopyMorphButton } from "./interactions/CopyMorphButton";
+import { SlidingTabPill } from "./interactions/ActionPrimitives";
 import { ScrollSpyToc } from "./interactions/ScrollSpyToc";
+import { HistoricalFiles } from "./MessageAttachments";
+import { OpenUIReportRenderer } from "./openui-report/OpenUIReportRenderer";
 
-export function ReportDownloads({ reportId, hasSarif = false }: { reportId: string; hasSarif?: boolean }) {
-  const [downloading, setDownloading] = useState<"markdown" | "sarif" | null>(null);
+type DownloadFormat = "markdown" | "sarif" | "openui" | "html";
+type ReportViewMode = "interactive" | "markdown" | "openui";
+
+export function ReportDownloads({
+  reportId,
+  hasSarif = false,
+  hasOpenUI = false,
+  hasHtml = false,
+}: {
+  reportId: string;
+  hasSarif?: boolean;
+  hasOpenUI?: boolean;
+  hasHtml?: boolean;
+}) {
+  const [downloading, setDownloading] = useState<DownloadFormat | null>(null);
   const [error, setError] = useState<string | null>(null);
-  async function download(format: "markdown" | "sarif") {
+  async function download(format: DownloadFormat) {
     if (downloading) return;
     setError(null);
     setDownloading(format);
@@ -21,6 +37,12 @@ export function ReportDownloads({ reportId, hasSarif = false }: { reportId: stri
     }
   }
   return <>
+    {hasHtml && <button type="button" onClick={() => void download("html")} aria-disabled={!!downloading} className="ds-chip-btn">
+      <Globe size={13} trigger="auto" /> {downloading === "html" ? "下载中…" : "下载离线 HTML"}
+    </button>}
+    {hasOpenUI && <button type="button" onClick={() => void download("openui")} aria-disabled={!!downloading} className="ds-chip-btn">
+      <FileCode size={13} trigger="auto" /> {downloading === "openui" ? "下载中…" : "下载 OpenUI"}
+    </button>}
     <button type="button" onClick={() => void download("markdown")} aria-disabled={!!downloading} className="ds-chip-btn">
       <FileDown size={13} trigger="auto" /> {downloading === "markdown" ? "下载中…" : "下载 Markdown"}
     </button>
@@ -31,10 +53,31 @@ export function ReportDownloads({ reportId, hasSarif = false }: { reportId: stri
   </>;
 }
 
-export function ReportContent({ reportId, scrollContainer }: { reportId: string; scrollContainer?: HTMLElement | null }) {
+export function ReportContent({
+  reportId,
+  scrollContainer,
+  hasOpenUI = false,
+  openuiSourceKind: _openuiSourceKind = null,
+  onOpenFinding,
+  onOpenFact,
+}: {
+  reportId: string;
+  scrollContainer?: HTMLElement | null;
+  hasOpenUI?: boolean;
+  openuiSourceKind?: "agent" | "deterministic" | null;
+  onOpenFinding?: (findingId: string) => void;
+  onOpenFact?: (factId: string) => void;
+}) {
   return <>
     <ReportCitations key={`citations-${reportId}`} reportId={reportId} />
-    <ReportText key={reportId} reportId={reportId} scrollContainer={scrollContainer} />
+    <ReportBody
+      key={reportId}
+      reportId={reportId}
+      scrollContainer={scrollContainer}
+      hasOpenUI={hasOpenUI}
+      onOpenFinding={onOpenFinding}
+      onOpenFact={onOpenFact}
+    />
   </>;
 }
 
@@ -65,33 +108,168 @@ function ReportCitations({ reportId }: { reportId: string }) {
   );
 }
 
-function ReportText({ reportId, scrollContainer }: { reportId: string; scrollContainer?: HTMLElement | null }) {
+function ReportBody({
+  reportId,
+  scrollContainer,
+  hasOpenUI,
+  onOpenFinding,
+  onOpenFact,
+}: {
+  reportId: string;
+  scrollContainer?: HTMLElement | null;
+  hasOpenUI: boolean;
+  onOpenFinding?: (findingId: string) => void;
+  onOpenFact?: (factId: string) => void;
+}) {
+  const [mode, setMode] = useState<ReportViewMode>(hasOpenUI ? "interactive" : "markdown");
   const [markdown, setMarkdown] = useState<string | null>(null);
-  const [error, setError] = useState<AssetReadError | null>(null);
-  const [retry, setRetry] = useState(0);
+  const [mdError, setMdError] = useState<AssetReadError | null>(null);
+  const [mdRetry, setMdRetry] = useState(0);
+
+  const [openui, setOpenui] = useState<string | null>(null);
+  const [openuiError, setOpenuiError] = useState<AssetReadError | null>(null);
+  const [openuiRetry, setOpenuiRetry] = useState(0);
+
   useEffect(() => {
     const controller = new AbortController();
-    setError(null);
+    setMdError(null);
     api.reportMarkdown(reportId, controller.signal)
-      .then(md => { if (!controller.signal.aborted) setMarkdown(md); })
-      .catch((reason) => { if (!controller.signal.aborted) setError(AssetReadError.from(reason)); });
+      .then((md) => { if (!controller.signal.aborted) setMarkdown(md); })
+      .catch((reason) => { if (!controller.signal.aborted) setMdError(AssetReadError.from(reason)); });
     return () => controller.abort();
-  }, [reportId, retry]);
+  }, [reportId, mdRetry]);
 
-  if (error) return <div className="ds-attachment-alert" role="alert">
-    {error.message} {error.action === "retry" && <button type="button" className="ds-chip-btn" onClick={() => setRetry(n => n + 1)}>重试读取正文</button>}
-  </div>;
-  if (markdown === null) return <p className="ds-field-hint" role="status">正在读取报告正文…</p>;
-  if (scrollContainer === undefined) return <MarkdownView markdown={markdown} scrollable={false} />;
-  const anchorPrefix = `report-${reportId.slice(0, 8)}`;
-  const toc = <ScrollSpyToc markdown={markdown} anchorPrefix={anchorPrefix} scrollContainer={scrollContainer} />;
-  return (
-    <div className="flex min-w-0 flex-col gap-5 lg:flex-row lg:items-start">
-      <div className="theme-surface min-w-0 flex-1 rounded-[24px] px-5 py-5 ring-1 sm:px-8 sm:py-7">
-        <div className="lg:hidden">{toc}</div>
-        <MarkdownView markdown={markdown} scrollable={false} headingAnchorPrefix={anchorPrefix} />
+  useEffect(() => {
+    if (!hasOpenUI) return;
+    const controller = new AbortController();
+    setOpenuiError(null);
+    api.reportOpenUI(reportId, controller.signal)
+      .then((src) => { if (!controller.signal.aborted) setOpenui(src); })
+      .catch((reason) => { if (!controller.signal.aborted) setOpenuiError(AssetReadError.from(reason)); });
+    return () => controller.abort();
+  }, [reportId, hasOpenUI, openuiRetry]);
+
+  const renderMarkdownPane = () => {
+    if (mdError) return <div className="ds-attachment-alert" role="alert">
+      {mdError.message} {mdError.action === "retry" && <button type="button" className="ds-chip-btn" onClick={() => setMdRetry((n) => n + 1)}>重试读取正文</button>}
+    </div>;
+    if (markdown === null) return <p className="ds-field-hint" role="status">正在读取报告正文…</p>;
+    if (scrollContainer === undefined) return <MarkdownView markdown={markdown} scrollable={false} />;
+    const anchorPrefix = `report-${reportId.slice(0, 8)}`;
+    const toc = <ScrollSpyToc markdown={markdown} anchorPrefix={anchorPrefix} scrollContainer={scrollContainer} />;
+    return (
+      <div className="flex min-w-0 flex-col gap-5 lg:flex-row lg:items-start">
+        <div className="openui-report-card min-w-0 flex-1 rounded-[24px] border px-5 py-5 sm:px-8 sm:py-7">
+          <div className="lg:hidden">{toc}</div>
+          <MarkdownView markdown={markdown} scrollable={false} headingAnchorPrefix={anchorPrefix} />
+        </div>
+        {toc}
       </div>
-      {toc}
+    );
+  };
+
+  if (!hasOpenUI) return renderMarkdownPane();
+
+  const tabs: Array<{ key: ReportViewMode; label: string; icon: typeof Sparkles }> = [
+    { key: "interactive", label: "交互报告", icon: Sparkles },
+    { key: "markdown", label: "Markdown 原文", icon: FileDown },
+    { key: "openui", label: "OpenUI 源码", icon: Code },
+  ];
+  const layoutId = `report-mode-pill-${reportId}`;
+
+  return (
+    <div className="flex min-w-0 flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div
+          role="tablist"
+          aria-label="报告视图模式"
+          data-glass="thin"
+          className="inline-flex flex-wrap items-center gap-1 rounded-full border p-1"
+        >
+          {tabs.map((tab) => {
+            const Icon = tab.icon;
+            const active = mode === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setMode(tab.key)}
+                className={`relative inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-medium transition-colors ${
+                  active ? "text-[var(--text)]" : "text-[var(--muted)] hover:text-[var(--text)]"
+                }`}
+              >
+                {active && <SlidingTabPill layoutId={layoutId} />}
+                <span className="relative z-10 inline-flex items-center gap-1.5">
+                  <Icon size={13} trigger="none" />
+                  {tab.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {mode === "interactive" && (
+        openuiError ? (
+          <div className="flex min-w-0 flex-col gap-3">
+            <div className="ds-attachment-alert flex flex-wrap items-center gap-2" role="alert">
+              <span>{openuiError.message} 已可切换或查看 Markdown 原文。</span>
+              {openuiError.action === "retry" && (
+                <button type="button" className="ds-chip-btn" onClick={() => setOpenuiRetry((n) => n + 1)}>
+                  重试加载交互视图
+                </button>
+              )}
+              <button type="button" className="ds-chip-btn" onClick={() => setMode("markdown")}>
+                查看 Markdown 原文
+              </button>
+            </div>
+            {markdown !== null && <MarkdownView markdown={markdown} scrollable={false} />}
+          </div>
+        ) : openui === null ? (
+          <p className="ds-field-hint" role="status">正在加载交互报告…</p>
+        ) : (
+          <OpenUIReportRenderer
+            source={openui}
+            fallbackMarkdown={markdown}
+            onOpenFinding={onOpenFinding}
+            onOpenFact={onOpenFact}
+          />
+        )
+      )}
+
+      {mode === "markdown" && renderMarkdownPane()}
+
+      {mode === "openui" && (
+        openuiError ? (
+          <div className="ds-attachment-alert" role="alert">
+            {openuiError.message}
+            {openuiError.action === "retry" && (
+              <button type="button" className="ds-chip-btn ml-2" onClick={() => setOpenuiRetry((n) => n + 1)}>
+                重试读取源码
+              </button>
+            )}
+          </div>
+        ) : openui === null ? (
+          <p className="ds-field-hint" role="status">正在读取 OpenUI 源码…</p>
+        ) : (
+          <div className="openui-report-card min-w-0 rounded-[20px] border p-4">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="font-mono text-[11px]" style={{ color: "var(--muted)" }}>
+                report.openui · {openui.length} 字符
+              </span>
+              <CopyMorphButton text={openui} label="复制源码" ariaLabel="复制 OpenUI 源码" />
+            </div>
+            <pre
+              className="theme-input-surface max-h-[65vh] overflow-auto whitespace-pre-wrap break-words rounded-xl border p-4 font-mono text-[12px] leading-relaxed"
+              style={{ borderColor: "var(--line)", color: "var(--text)" }}
+            >
+              {openui}
+            </pre>
+          </div>
+        )
+      )}
     </div>
   );
 }

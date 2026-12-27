@@ -488,9 +488,6 @@ export function TaskGroupChat({
                 )}
                 <MessagesSquare size={15} trigger="none" className="shrink-0 text-[var(--accent)]" />
                 <strong className="shrink-0 text-[13px] text-[var(--text)]"># 任务群聊</strong>
-                <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-[var(--muted)]" title="汇聚人工消息、跨 Agent 广播、人工求助与关键产出；点左侧成员切换 Pi 单聊">
-                  汇聚人工消息、跨 Agent 广播、人工求助与关键产出；点左侧成员切换 Pi 单聊
-                </span>
               </div>
               <div className="mt-1.5 flex w-full min-w-0 flex-wrap items-center gap-1.5">
                 {FILTER_OPTIONS.map((opt) => {
@@ -636,17 +633,6 @@ export function TaskGroupChat({
                   >
                     <span>{parallelDispatch ? "已授权并行增派（单次生效）" : "授权并行增派给 Hub"}</span>
                   </button>
-                  <span className="text-[var(--muted)]">
-                    {parallelDispatch
-                      ? "本次消息将授权 Hub 豁免活跃 Worker 忙碌门禁并立即调度增派"
-                      : "默认普通消息遵守画布忙碌门禁，不立即发起新并行工作"}
-                  </span>
-                </div>
-              )}
-
-              {mention.target?.kind === "hub" && !hasActiveHub && activeWorkers.length > 0 && hasWaitingHuman && (
-                <div className="font-mono text-[10px] text-amber-400">
-                  当前存在待回复人工请求，Hub 保持等待人工门禁，直到对应请求处理完成。
                 </div>
               )}
 
