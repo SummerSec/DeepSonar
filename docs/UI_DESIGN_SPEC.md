@@ -1,6 +1,6 @@
 # DeepSonar 界面设计规范
 
-> 状态：Web 设计与评审规范。适用于新页面、既有页面改动和交互修复。核对基线：2026-12-26。规范不是全站验收记录。
+> 状态：Web 设计与评审规范。适用于新页面、既有页面改动和交互修复。核对基线：2026-12-27。规范不是全站验收记录。
 
 修改 Web 界面前必须读本页与 [前端信息架构](../DESIGN.md#10-前端信息架构)。评审按 [注意力成本](architecture/11-engineering-specs.md#11-注意力成本评审830) 和本文末尾的检查项验收。
 
@@ -67,6 +67,15 @@
 - 侧栏「光感」默认自适应。[效果选择](../apps/web/src/material.ts)只参考浏览器模糊支持与可见逻辑核心数，不把它当成 GPU 或帧率实测。弱档使用实底；均衡档缩小模糊半径；强档增加一次边缘流光。没有模糊能力时不能强开。
 - 光照位置按控件坐标计算。按压缩放与光晕扩散不改变布局。键盘焦点不能依赖悬停光晕。减少动态优先于手动档位；高对比或减少透明度优先保证文字可读。
 - 材质更新前，核对真实背景上的文字、图标、焦点和触控尺寸。菜单不能透出可辨认的底层文字。禁止用连续扫光、全屏渐变和粒子效果装饰工作区。
+
+### 沉浸光感落地避坑清单
+
+- **四区块同步登记**：新页面、新卡片或第三方组件壳（如 `.openui-report-*`、`.openui-human-*`、`.project-layout-header`、`.findings-risk-summary`）在 [共享材质样式](../apps/web/src/material.css) 必须成套接入四个区块：常规玻璃面（`--glass-card-bg`）、高密强玻璃面（`--glass-card-bg-strong`）、玻璃卡内嵌轻玻璃子块（`--glass-subcard-bg`，不叠二次模糊），以及 `html[data-effect="weak"]` 和 `prefers-reduced-transparency` / `prefers-contrast` / `forced-colors` 实底降级块；漏任一处都会造成局部失光或无障碍降级失效。
+- **禁止双层 `backdrop-filter` 与透明壳残余模糊**：外层承托容器切换为透明壳时（例如非画布页的 `.task-workbench-content:has(> .theme-drawer)` 与 `> .theme-drawer`），除清空背景、边框与阴影外，必须显式设置 `backdrop-filter: none !important; -webkit-backdrop-filter: none !important;`，防止透明壳上的残余模糊在浅色或窄屏形成色带。底层常驻画布（`.task-workbench-content > .invisible` 内的 ReactFlow）须同步隐藏自身及后代（`opacity: 0 !important; visibility: hidden !important`），避免透过上层玻璃产生残影透底。
+- **暗色回退特异性隔离与语义类名纳管**：局部样式表（如 [层级样式](../apps/web/src/ux-hierarchy.css)）中的暗色回退规则不得使用裸 `html:not([data-color-scheme="light"])`（其特异性高于 `material.css` 通用玻璃规则，会导致深色强/均衡档失光），必须收窄为 `html:not([data-color-scheme="light"]):is([data-effect="weak"], :not([data-effect]))`。禁止直接用裸 Tailwind 透明类（如 `bg-white/[.035]`）替代玻璃面，须挂语义类名交由 `material.css` 统一纳管。
+- **动作卡网格等高与底栏单行对齐**：多列动作卡网格（如 `.ds-action-grid`）采用 `align-items: stretch`（禁止 `align-items: start`），卡片及外层链接铺满 `h-full` 纵向 flex，底栏用 `mt-auto` 贴底单行，操作按钮 `shrink-0`、元数据/引用 ID `min-w-0 truncate` 并保留 `title` 提示；同步清除防御性免责长文，避免单张卡被冗余说明撑高破坏网格对齐。
+- **复用可搜索选择器**：筛选栏与表单禁止引入原生 `<select>`（会被 `pnpm ci:unit:searchable-selects` 拦截且脱离液态玻璃弹层材质），统一复用 `SearchableSelect` / `SearchableMultiSelect`。
+- **计算样式探针矩阵验收**：材质变更不可只靠目测，须在隔离真实预览中通过脚本校验关键容器的计算样式（玻璃面含 `backdropFilter` 与 `backgroundImage`、透明承托壳 `backdropFilter === "none"`、内嵌子块无二次模糊），并覆盖 5 组实测矩阵：浅色强档、深色强档、弱档实底、375 px 窄屏与 `prefers-reduced-motion: reduce`。
 
 ## 列表筛选栏
 
