@@ -17,7 +17,7 @@ import {
   verifyPassword,
   type UserRole,
 } from "../../users.js";
-import { LoginRateLimitError } from "../../login-rate-limit.js";
+import { consumeLoginAttempt, LoginRateLimitError } from "../../login-rate-limit.js";
 import { issueWsTicket } from "../../ws-tickets.js";
 
 const STREAMABLE_JOB_STATUSES = new Set(["running", "waiting_human"]);
@@ -176,6 +176,20 @@ export function registerAuthRoutes(app: FastifyInstance): void {
       .parse(req.body);
     const [row] = await sql`SELECT * FROM users WHERE id = ${req.actor.id}`;
     if (!row) return reply.code(404).send({ error: "user not found" });
+    const rateLimit = await consumeLoginAttempt({ username: `acct:${req.actor.id}`, ip: req.ip });
+    if (rateLimit.limited) {
+      await audit(req, {
+        action: "auth.change_password",
+        resourceType: "user",
+        resourceId: req.actor.id,
+        result: "denied",
+        errorCode: "LOGIN_RATE_LIMITED",
+      });
+      return reply
+        .code(429)
+        .header("retry-after", String(rateLimit.retryAfterSec))
+        .send({ error: "操作过于频繁，请稍后再试", error_code: "LOGIN_RATE_LIMITED", retry_after_sec: rateLimit.retryAfterSec });
+    }
     if (!verifyPassword(body.current_password, row.password_salt as string, row.password_hash as string)) {
       await audit(req, {
         action: "auth.change_password",
@@ -211,6 +225,20 @@ export function registerAuthRoutes(app: FastifyInstance): void {
       .parse(req.body);
     const [row] = await sql`SELECT * FROM users WHERE id = ${req.actor.id}`;
     if (!row) return reply.code(404).send({ error: "user not found" });
+    const rateLimit = await consumeLoginAttempt({ username: `acct:${req.actor.id}`, ip: req.ip });
+    if (rateLimit.limited) {
+      await audit(req, {
+        action: "auth.change_username",
+        resourceType: "user",
+        resourceId: req.actor.id,
+        result: "denied",
+        errorCode: "LOGIN_RATE_LIMITED",
+      });
+      return reply
+        .code(429)
+        .header("retry-after", String(rateLimit.retryAfterSec))
+        .send({ error: "操作过于频繁，请稍后再试", error_code: "LOGIN_RATE_LIMITED", retry_after_sec: rateLimit.retryAfterSec });
+    }
     if (!verifyPassword(body.current_password, row.password_salt as string, row.password_hash as string)) {
       await audit(req, {
         action: "auth.change_username",
