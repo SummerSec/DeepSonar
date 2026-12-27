@@ -1,5 +1,6 @@
 import { Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply } from "fastify";
+import rateLimit from "@fastify/rate-limit";
 import { sql } from "../../db.js";
 import { DatabaseConflictExhaustedError } from "../../db-conflict-retry.js";
 import { isUuid, PROJECT_MISMATCH, projectScopeAllows } from "../../project-scope.js";
@@ -519,7 +520,12 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
    * Internal sidecar-only handshake endpoint (#1484 Phase 2).
    * Authenticated strictly via the short-lived per-Attempt token delivered only to the egress sidecar.
    */
-  app.post("/internal/traffic-audit/v1/attempts/:attemptId/attach", async (req, reply) => {
+  void app.register(async (rateLimited) => {
+    await rateLimited.register(rateLimit, { global: false });
+    rateLimited.post(
+      "/internal/traffic-audit/v1/attempts/:attemptId/attach",
+      { config: { rateLimit: { max: 3_000, timeWindow: "1 minute" } } },
+      async (req, reply) => {
     const { attemptId } = req.params as { attemptId: string };
     if (!isUuid(attemptId)) {
       return reply.code(400).send({ error: "invalid attempt id", error_code: "INVALID_ID" });
@@ -543,6 +549,7 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
       attached: true,
       attached_at: updated?.attachedAt ?? new Date().toISOString(),
     };
+    });
   });
 
   /**
@@ -550,11 +557,15 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
    * Streams arbitrarily large request/response bodies directly into CAS BlobStore with O(1) RAM.
    */
   void app.register(async (blobApp) => {
+    await blobApp.register(rateLimit, { global: false });
     blobApp.removeAllContentTypeParsers();
     blobApp.addContentTypeParser("*", (_req, payload, done) => {
       done(null, payload);
     });
-    blobApp.post("/internal/traffic-audit/v1/attempts/:attemptId/blobs", async (req, reply) => {
+    blobApp.post(
+      "/internal/traffic-audit/v1/attempts/:attemptId/blobs",
+      { config: { rateLimit: { max: 3_000, timeWindow: "1 minute" } } },
+      async (req, reply) => {
       const { attemptId } = req.params as { attemptId: string };
       if (!isUuid(attemptId)) {
         return reply.code(400).send({ error: "invalid attempt id", error_code: "INVALID_ID" });
@@ -604,10 +615,12 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
    * Internal sidecar-only batch ingest endpoint (#1484 Phase 2).
    * Scope (project/canvas/job/attempt) is forced from the verified Attempt lease, never trusted from body.
    */
-  app.post(
-    "/internal/traffic-audit/v1/attempts/:attemptId/ingest",
-    { bodyLimit: TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES },
-    async (req, reply) => {
+  void app.register(async (rateLimited) => {
+    await rateLimited.register(rateLimit, { global: false });
+    rateLimited.post(
+      "/internal/traffic-audit/v1/attempts/:attemptId/ingest",
+      { bodyLimit: TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES, config: { rateLimit: { max: 3_000, timeWindow: "1 minute" } } },
+      async (req, reply) => {
     const { attemptId } = req.params as { attemptId: string };
     if (!isUuid(attemptId)) {
       return reply.code(400).send({ error: "invalid attempt id", error_code: "INVALID_ID" });
@@ -731,5 +744,6 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
     } finally {
       endInFlight();
     }
+    });
   });
 }
