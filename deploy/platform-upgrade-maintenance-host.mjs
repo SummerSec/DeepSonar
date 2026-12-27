@@ -175,6 +175,14 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
     const blocked = scanBlockMessage(scans, scanLeaseMinutes);
     if (blocked) throw new Error(blocked);
     return result;};
+  const drainClaims = async state => {
+    const deadline = Date.now() + (options.drainTimeoutMs ?? 300_000);
+    const intervalMs = options.drainIntervalMs ?? 2000;
+    while (true) {
+      try {return await checkClaims(state);} catch (error) {if (Date.now() >= deadline) throw error;}
+      await new Promise(resolve => setTimeout(resolve, Math.min(intervalMs, Math.max(0, deadline - Date.now()))));
+    }
+  };
   const stop = () => dc(['stop', ...services, ...(rendered({}).services.backup ? ['backup'] : [])]);
   const startPeriodicBackup = (identity, database) => {
     const backup = rendered({}).services.backup;
@@ -449,7 +457,7 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
       const claims = await legacy.claims();
       if (claims.claims_paused && claims.reason !== 'platform_upgrade') throw new Error('operator pause must be preserved');
       if (!claims.claims_paused) await legacy.pause();
-      await legacy.drain(); await checkClaims(state); return {paused: true};
+      await drainClaims(state); return {paused: true};
     },
     async fence(state) {
       await checkClaims(state);
