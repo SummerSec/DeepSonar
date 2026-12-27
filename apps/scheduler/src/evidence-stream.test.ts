@@ -13,6 +13,7 @@ import {
   appendOtlpEnvelope,
   clearJobEvidenceSecrets,
   parseStreamFile,
+  readEvidenceManifest,
   readEvidenceManifestOrInflight,
   readGzipTail,
   readNormalizedStream,
@@ -614,4 +615,19 @@ test("#990 unindexed archives and interrupted temporary writes consume restart b
     const ref = "attempts/rpc-unindexed/runtime/pi-rpc-abcd-0.json";
     await assert.rejects(readRuntimeArtifact(jobId, { path: ref, attempt_id: "rpc-unindexed", sha256: createHash("sha256").update("{}").digest("hex") }), /PI_RPC_ARCHIVE_NOT_FOUND/);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("path traversal jobId is rejected by evidence and runtime artifact readers", async () => {
+  const traversalJobId = "../../etc/passwd";
+  await assert.rejects(readEvidenceManifest(traversalJobId), /非法 job id/);
+  await assert.rejects(readEvidenceManifestOrInflight(traversalJobId), /非法 job id/);
+  await assert.rejects(readNormalizedStreamPage(traversalJobId), /非法 job id/);
+  await assert.rejects(
+    readRuntimeArtifact(traversalJobId, {
+      path: "attempts/a1/runtime/pi-rpc-abcd-0.json",
+      attempt_id: "a1",
+      sha256: createHash("sha256").update("{}").digest("hex"),
+    }),
+    /PI_RPC_READ_INVALID/,
+  );
 });
