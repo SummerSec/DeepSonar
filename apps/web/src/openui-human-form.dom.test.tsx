@@ -371,3 +371,497 @@ test("HumanMessageComposer disables submit and avoids stale body when optional O
   assert.equal(sent.length, 1);
   assert.match(sent[0].payload.body, /备注：最终确认说明/);
 });
+
+async function renderRichDom(t: TestContext) {
+  const dom = new JSDOM("<div id='root'></div>", { url: "http://127.0.0.1:5173", pretendToBeVisual: true });
+  dom.window.Element.prototype.scrollIntoView = () => {};
+  if (typeof dom.window.matchMedia !== "function") {
+    Object.defineProperty(dom.window, "matchMedia", {
+      configurable: true,
+      value: (query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }),
+    });
+  }
+  const globals: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    location: dom.window.location,
+    Element: dom.window.Element,
+    HTMLElement: dom.window.HTMLElement,
+    HTMLInputElement: dom.window.HTMLInputElement,
+    HTMLTextAreaElement: dom.window.HTMLTextAreaElement,
+    HTMLSelectElement: dom.window.HTMLSelectElement,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    InputEvent: dom.window.InputEvent,
+    MouseEvent: dom.window.MouseEvent,
+    localStorage: dom.window.localStorage,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    matchMedia: dom.window.matchMedia.bind(dom.window),
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  }
+  const originalApi = { ...api };
+  const { createRoot } = await import("react-dom/client");
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  t.after(async () => {
+    await act(async () => { root.unmount(); });
+    Object.assign(api, originalApi);
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    dom.window.close();
+  });
+  return { container, root, dom };
+}
+
+test("InlineJobMessageComposer 支持 waiting_human OpenUI 表单提交、自由文本同步、可选清空与非法降级", async (t) => {
+  const { root, container, dom } = await renderRichDom(t);
+  const { InlineJobMessageComposer } = await import("./components/InlineJobMessageComposer.js");
+
+  const OPTIONAL_ONLY_FORM = [
+    'root = InterventionForm("补充说明", "如需补充背景，可填写可选备注。", "medium", [note])',
+    'note = TextInput("note", "备注", false, "可选备注", false, 120)',
+  ].join("\n");
+
+  const sent: Array<{ canvasId: string; payload: CreateCanvasHumanMessage }> = [];
+  let currentForm = VALID_OPENUI_FORM;
+  api.job = (async (requestedJobId: string) => ({
+    job: { id: requestedJobId, canvas_id: "canvas-1", status: "waiting_human", type: "explore" },
+    human_request: {
+      event_id: BASE_CONTINUATION.id,
+      attempt_id: "att-1",
+      created_at: "2026-12-27T00:00:00Z",
+      current: true,
+      payload: {
+        reason: "确认出站 SSRF 验证范围",
+        subject: { type: "platform_blocker", kind: "high_risk_action" },
+        guidance: BASE_GUIDANCE,
+        openui_form: currentForm,
+      },
+    },
+    human_continuation: BASE_CONTINUATION,
+  })) as unknown as typeof api.job;
+  api.createCanvasMessage = (async (canvasId: string, payload: CreateCanvasHumanMessage) => {
+    sent.push({ canvasId, payload });
+    return {
+      id: payload.message_id,
+      canvas_id: canvasId,
+      target_kind: "request",
+      target_job_id: "job-1",
+      body: payload.body,
+      status: "planned",
+      attachments: [],
+    } as never;
+  }) as typeof api.createCanvasMessage;
+
+  // 1) waiting_human + 合法表单：默认表单模式、必填缺失阻断、切换同步、提交清空
+  await act(async () => {
+    root.render(createElement(InlineJobMessageComposer, {
+      canvasId: "canvas-1",
+      projectId: "proj-1",
+      jobId: "job-1",
+      jobType: "explore",
+      jobStatus: "waiting_human",
+      targetNodeId: "node-1",
+      targetLabel: "@explore-1",
+    }));
+  });
+
+  assert.ok(container.querySelector('[role="tablist"]'), "应渲染双模式切换");
+  const getSendBtn = () => Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
+    .find((b) => b.textContent?.trim() === "发送")!;
+  // 缺少必填项时按钮被禁用且不提交
+  assert.equal(getSendBtn().disabled, true);
+
+  const decisionRadio = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="radio"]'))
+    .find((b) => b.textContent?.includes("只读确认连通性"))!;
+  const checkInput = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
+  await act(async () => {
+    decisionRadio.click();
+    checkInput.click();
+  });
+  // 仍缺第二项前置条件或已勾选第 1 项，先验证提示；单选 + 勾选第一项会显示缺失或提交校验
+  const checkboxes = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
+  for (const cb of checkboxes) {
+    if (!cb.checked) await act(async () => { cb.click(); });
+  }
+  assert.equal(getSendBtn().disabled, false);
+
+  // 切到自由文本并校验同步内容
+  const textTab = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="tab"]'))
+    .find((b) => b.textContent?.includes("自由文本"))!;
+  await act(async () => { textTab.click(); });
+  const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+  assert.match(textarea.value, /【结构化人工回复】/);
+  assert.match(textarea.value, /选择下一步动作：只读确认连通性（readonly_check）/);
+
+  // 切回结构化表单并提交
+  const formTab = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="tab"]'))
+    .find((b) => b.textContent?.includes("结构化表单"))!;
+  await act(async () => { formTab.click(); });
+  await act(async () => { getSendBtn().click(); });
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0]!.payload.target, {
+    kind: "request",
+    request_id: BASE_CONTINUATION.id,
+    expected_revision: 3,
+  });
+  assert.match(sent[0]!.payload.body, /【结构化人工回复】/);
+
+  // 2) 可选表单清空后禁用发送
+  currentForm = OPTIONAL_ONLY_FORM;
+  await act(async () => {
+    root.render(createElement(InlineJobMessageComposer, {
+      canvasId: "canvas-1",
+      projectId: "proj-1",
+      jobId: "job-opt",
+      jobType: "explore",
+      jobStatus: "waiting_human",
+      targetNodeId: "node-opt",
+      targetLabel: "@explore-2",
+    }));
+  });
+  await act(async () => { await Promise.resolve(); });
+  const optInput = container.querySelector('input[type="text"]') as HTMLInputElement | null;
+  assert.ok(optInput, "切换 job-opt 后应渲染可选文本输入框");
+  const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
+  await act(async () => {
+    setter.call(optInput, "临时备注");
+    optInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  assert.equal(getSendBtn().disabled, false);
+  await act(async () => {
+    setter.call(optInput, "");
+    optInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  assert.equal(getSendBtn().disabled, true);
+
+  // 3) 非法表单降级回自由文本且无 tablist
+  currentForm = INVALID_OPENUI_FORM;
+  await act(async () => {
+    root.render(createElement(InlineJobMessageComposer, {
+      canvasId: "canvas-1",
+      projectId: "proj-1",
+      jobId: "job-invalid",
+      jobType: "explore",
+      jobStatus: "waiting_human",
+      targetNodeId: "node-inv",
+      targetLabel: "@explore-3",
+    }));
+  });
+  await act(async () => { await Promise.resolve(); });
+  assert.doesNotMatch(container.textContent ?? "", /读取请求失败/, "job-invalid 应成功加载请求后按非法表单降级");
+  assert.equal(container.querySelector('[role="tablist"]'), null);
+  assert.ok(container.querySelector("textarea"));
+
+  // 4) 非 waiting_human 保持纯文本输入框
+  await act(async () => {
+    root.render(createElement(InlineJobMessageComposer, {
+      canvasId: "canvas-1",
+      projectId: "proj-1",
+      jobId: "job-running",
+      jobType: "explore",
+      jobStatus: "running",
+      targetNodeId: "node-run",
+      targetLabel: "@explore-4",
+    }));
+  });
+  assert.equal(container.querySelector('[role="tablist"]'), null);
+  assert.ok(container.querySelector("textarea"));
+});
+
+test("TaskGroupChat 群聊 @ 回复此请求支持 OpenUI 表单、保留 @mention 前缀且切回 @hub 恢复纯文本", async (t) => {
+  const { root, container } = await renderRichDom(t);
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  const { TaskGroupChat } = await import("./task-workbench/TaskGroupChat.js");
+
+  const sent: Array<{ canvasId: string; payload: CreateCanvasHumanMessage }> = [];
+  api.canvasMessages = async () => ({ items: [] }) as never;
+  api.canvasBroadcasts = async () => ({ items: [] }) as never;
+  api.job = (async () => ({
+    job: { id: "worker-1", canvas_id: "canvas-1", status: "waiting_human", type: "explore" },
+    human_request: {
+      event_id: BASE_CONTINUATION.id,
+      attempt_id: "att-1",
+      created_at: "2026-12-27T00:00:00Z",
+      current: true,
+      payload: {
+        reason: "确认出站 SSRF 验证范围",
+        subject: { type: "platform_blocker", kind: "high_risk_action" },
+        guidance: BASE_GUIDANCE,
+        openui_form: VALID_OPENUI_FORM,
+      },
+    },
+    human_continuation: BASE_CONTINUATION,
+  })) as unknown as typeof api.job;
+  api.createCanvasMessage = (async (canvasId: string, payload: CreateCanvasHumanMessage) => {
+    sent.push({ canvasId, payload });
+    return {
+      id: payload.message_id,
+      canvas_id: canvasId,
+      target_kind: "request",
+      target_job_id: "worker-1",
+      body: payload.body,
+      status: "planned",
+      planned_at: "2026-12-27T00:01:00Z",
+      attachments: [],
+    } as never;
+  }) as typeof api.createCanvasMessage;
+
+  const jobs = [{
+    id: "worker-1",
+    project_id: "proj-1",
+    canvas_id: "canvas-1",
+    type: "explore",
+    status: "waiting_human",
+    priority: 0,
+    created_at: "2026-12-27T00:00:00Z",
+    started_at: "2026-12-27T00:00:01Z",
+    finished_at: null,
+    role_name: "Explore",
+    agent_cli: "pi",
+    model: "test-model",
+    runtime_image_key: "base",
+    credential_provider: "openai",
+    error: null,
+  }];
+  const nodes: CanvasNode[] = [
+    {
+      id: "node-worker-1",
+      node_type: "job",
+      title: "Explore",
+      body_json: {},
+      x: 0, y: 0, w: 200, h: 100,
+      status: "waiting_human",
+      verification_status: null,
+      job_id: "worker-1",
+      updated_at: "2026-12-27T00:00:02Z",
+    },
+    {
+      id: "node-human-1",
+      node_type: "human",
+      title: "需要确认",
+      body_json: { reason: "确认出站 SSRF 验证范围", job_id: "worker-1" },
+      x: 0, y: 0, w: 200, h: 100,
+      status: "open",
+      verification_status: null,
+      job_id: "worker-1",
+      updated_at: "2026-12-27T00:00:03Z",
+    },
+  ];
+
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-1",
+      projectId: "proj-1",
+      jobs,
+      nodes,
+      onOpenJob: () => {},
+    }));
+  });
+
+  // 点击人工求助卡片的 "@ 回复此请求"
+  const replyBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
+    .find((b) => b.textContent?.includes("@ 回复此请求"))!;
+  assert.ok(replyBtn);
+  await act(async () => { replyBtn.click(); });
+  await act(async () => { await Promise.resolve(); });
+
+  assert.ok(container.querySelector('[role="tablist"]'), "群聊回复人工请求时应出现结构化表单切换");
+
+  // 勾选必填项
+  const decisionRadio = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="radio"]'))
+    .find((b) => b.textContent?.includes("只读确认连通性"))!;
+  await act(async () => { decisionRadio.click(); });
+  for (const cb of Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))) {
+    if (!cb.checked) await act(async () => { cb.click(); });
+  }
+
+  // 切到自由文本应保留 @explore-1 前缀并回填格式化正文
+  const textTab = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="tab"]'))
+    .find((b) => b.textContent?.includes("自由文本"))!;
+  await act(async () => { textTab.click(); });
+  const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+  assert.match(textarea.value, /^@explore-1 【结构化人工回复】/);
+
+  // 切回结构化表单并提交
+  const formTab = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="tab"]'))
+    .find((b) => b.textContent?.includes("结构化表单"))!;
+  await act(async () => { formTab.click(); });
+  const sendBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
+    .find((b) => b.textContent?.trim() === "发送")!;
+  await act(async () => { sendBtn.click(); });
+
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0]!.payload.target, {
+    kind: "request",
+    request_id: BASE_CONTINUATION.id,
+    expected_revision: 3,
+  });
+  assert.match(sent[0]!.payload.body, /选择下一步动作：只读确认连通性（readonly_check）/);
+
+  // 再次点 "@ 回复此请求" 然后切回 "@hub"：应立刻退出表单模式回到纯文本
+  await act(async () => { replyBtn.click(); });
+  await act(async () => { await Promise.resolve(); });
+  assert.ok(container.querySelector('[role="tablist"]'));
+  const hubChip = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
+    .find((b) => b.textContent?.trim() === "@hub")!;
+  await act(async () => { hubChip.click(); });
+  assert.equal(container.querySelector('[role="tablist"]'), null);
+  assert.ok(container.querySelector("textarea"));
+});
+
+test("TaskGroupChat 仅填写结构化表单时遇到请求版本变更会触发 GroupDraftRequestGuard 并保留表单值", async (t) => {
+  const { root, container } = await renderRichDom(t);
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  const { TaskGroupChat } = await import("./task-workbench/TaskGroupChat.js");
+
+  const sent: Array<{ canvasId: string; payload: CreateCanvasHumanMessage }> = [];
+  let rev = 3;
+  api.canvasMessages = async () => ({ items: [] }) as never;
+  api.canvasBroadcasts = async () => ({ items: [] }) as never;
+  api.job = (async () => ({
+    job: { id: "worker-1", canvas_id: "canvas-1", status: "waiting_human", type: "explore" },
+    human_request: {
+      event_id: BASE_CONTINUATION.id,
+      attempt_id: "att-1",
+      created_at: "2026-12-27T00:00:00Z",
+      current: true,
+      payload: {
+        reason: `确认范围 rev=${rev}`,
+        subject: { type: "platform_blocker", kind: "high_risk_action" },
+        guidance: BASE_GUIDANCE,
+        openui_form: VALID_OPENUI_FORM,
+      },
+    },
+    human_continuation: { ...BASE_CONTINUATION, revision: rev },
+  })) as unknown as typeof api.job;
+  api.createCanvasMessage = (async (canvasId: string, payload: CreateCanvasHumanMessage) => {
+    sent.push({ canvasId, payload });
+    return {
+      id: payload.message_id,
+      canvas_id: canvasId,
+      target_kind: "request",
+      target_job_id: "worker-1",
+      body: payload.body,
+      status: "planned",
+      planned_at: "2026-12-27T00:01:00Z",
+      attachments: [],
+    } as never;
+  }) as typeof api.createCanvasMessage;
+
+  const jobs = [{
+    id: "worker-1",
+    project_id: "proj-1",
+    canvas_id: "canvas-1",
+    type: "explore",
+    status: "waiting_human",
+    priority: 0,
+    created_at: "2026-12-27T00:00:00Z",
+    started_at: "2026-12-27T00:00:01Z",
+    finished_at: null,
+    role_name: "Explore",
+    agent_cli: "pi",
+    model: "test-model",
+    runtime_image_key: "base",
+    credential_provider: "openai",
+    error: null,
+  }];
+  const makeNodes = (updatedAt: string): CanvasNode[] => [
+    {
+      id: "node-worker-1",
+      node_type: "job",
+      title: "Explore",
+      body_json: {},
+      x: 0, y: 0, w: 200, h: 100,
+      status: "waiting_human",
+      verification_status: null,
+      job_id: "worker-1",
+      updated_at: "2026-12-27T00:00:02Z",
+    },
+    {
+      id: "node-human-1",
+      node_type: "human",
+      title: "需要确认",
+      body_json: { reason: "确认出站 SSRF 验证范围", job_id: "worker-1" },
+      x: 0, y: 0, w: 200, h: 100,
+      status: "open",
+      verification_status: null,
+      job_id: "worker-1",
+      updated_at: updatedAt,
+    },
+  ];
+
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-1",
+      projectId: "proj-1",
+      jobs,
+      nodes: makeNodes("2026-12-27T00:00:03Z"),
+      onOpenJob: () => {},
+    }));
+  });
+
+  const replyBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
+    .find((b) => b.textContent?.includes("@ 回复此请求"))!;
+  await act(async () => { replyBtn.click(); });
+  await act(async () => { await Promise.resolve(); });
+
+  // 仅在结构化表单中勾选选项（mention.body 为空）
+  const decisionRadio = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="radio"]'))
+    .find((b) => b.textContent?.includes("只读确认连通性"))!;
+  await act(async () => { decisionRadio.click(); });
+  for (const cb of Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))) {
+    if (!cb.checked) await act(async () => { cb.click(); });
+  }
+
+  // 请求版本从 rev 3 变更到 rev 4
+  rev = 4;
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-1",
+      projectId: "proj-1",
+      jobs,
+      nodes: makeNodes("2026-12-27T00:05:00Z"),
+      onOpenJob: () => {},
+    }));
+  });
+  await act(async () => { await Promise.resolve(); });
+
+  assert.match(container.textContent ?? "", /人工请求或版本已变化/);
+  const getSendBtn = () => Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
+    .find((b) => b.textContent?.trim() === "发送")!;
+  assert.equal(getSendBtn().disabled, true);
+  // 表单选中值必须保留
+  const keptRadio = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="radio"]'))
+    .find((b) => b.textContent?.includes("只读确认连通性"))!;
+  assert.equal(keptRadio.getAttribute("aria-checked"), "true");
+
+  // 点击确认用此草稿回复当前请求后按 rev 4 提交
+  const confirmBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
+    .find((b) => b.textContent?.includes("确认用此草稿回复当前请求"))!;
+  await act(async () => { confirmBtn.click(); });
+  assert.equal(getSendBtn().disabled, false);
+  await act(async () => { getSendBtn().click(); });
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0]!.payload.target, {
+    kind: "request",
+    request_id: BASE_CONTINUATION.id,
+    expected_revision: 4,
+  });
+});

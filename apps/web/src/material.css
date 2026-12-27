@@ -455,3 +455,17 @@ html[data-effect="weak"] :is(.primary-button,.secondary-button,.searchable-selec
   .canvas-ledger-stack :is(.human-message-status-panel, .broadcast-status-panel).is-open { width: min(240px, 36%); flex-shrink: 1; }
   .canvas-ledger-stack :is(.human-message-status-panel, .broadcast-status-panel).is-collapsed { width: auto; }
 }
+
+/* 抽屉与内联输入框内嵌 OpenUI 人工介入表单时禁用第二层模糊，改为轻玻璃内衬。 */
+html[data-effect]:not([data-effect="weak"]) :is(.theme-drawer, .ds-pi-composer) :is(.openui-human-banner, .openui-human-card) {
+  background: var(--glass-subcard-bg);
+  border-color: var(--glass-subcard-border);
+  box-shadow: inset 0 1px 0 var(--rim);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+html[data-effect]:not([data-effect="weak"]) .ds-pi-composer .openui-human-banner.is-attention {
+  background:
+    linear-gradient(96deg, color-mix(in srgb, var(--badge-warn) 12%, transparent), transparent 62%),
+    var(--glass-subcard-bg);
+}

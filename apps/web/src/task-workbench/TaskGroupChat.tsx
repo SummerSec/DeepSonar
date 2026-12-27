@@ -1,5 +1,6 @@
-import { CaretRight, File, UploadSimple, X } from "@phosphor-icons/react";
-import { MessagesSquare, Send } from "kubai-icons-react";
+import { type HumanOpenUIFormValues } from "@deepsonar/shared-types";
+import { CaretRight, File, X } from "@phosphor-icons/react";
+import { MessagesSquare } from "kubai-icons-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   api,
@@ -11,10 +12,15 @@ import {
 } from "../api";
 import { createClientUuid } from "../client-uuid";
 import {
-  ActionButton,
   SemanticChip,
   SlidingTabPill,
 } from "../components/interactions/ActionPrimitives";
+import {
+  EMPTY_HUMAN_FORM_DRAFT,
+  InlineOpenUIHumanFormSwitch,
+  useInlineOpenUIHumanForm,
+} from "../components/openui-human/InlineOpenUIHumanFormSlot";
+import type { HumanFormDraftState } from "../components/openui-human/OpenUIHumanFormRenderer";
 import {
   ACTIVE_ATTEMPT_JOB_STATUSES,
   formatHumanMessageSubmitFeedback,
@@ -37,6 +43,7 @@ import {
   type GroupChatMember,
   type HubWakeSelectionMode,
 } from "./task-group-chat-model";
+import { GroupChatComposerInput } from "./GroupChatComposerInput";
 import { GroupDraftRecipientBanner, useGroupDraftRecipientGuard } from "./GroupDraftRecipientGuard";
 import { memberStatusTone, TaskGroupChatRail, useGroupChatRailFoldState } from "./TaskGroupChatRail";
 import { GroupDraftRequestBanner, GroupHubWakeModePicker, GroupTimelineCard, SelectedMemberChatPane, useGroupDraftRequestGuard } from "./TaskGroupChatViews";
@@ -240,6 +247,8 @@ export function TaskGroupChat({
   }, [visibleTimeline.length, selectedChannel, follow]);
 
   const mention = useMemo(() => parseGroupChatMention(draft, members), [draft, members]);
+  const [formValues, setFormValues] = useState<HumanOpenUIFormValues>({});
+  const [formDraft, setFormDraft] = useState<HumanFormDraftState>(EMPTY_HUMAN_FORM_DRAFT);
   const recipientGuardState = useGroupDraftRecipientGuard({ canvasId, mention, members });
   const recipientGuard = recipientGuardState.guard;
   const waitingRequestJobId = mention.target?.kind === "waiting_request" ? mention.target.jobId : null;
@@ -247,7 +256,16 @@ export function TaskGroupChat({
     canvasId,
     nodes,
     waitingRequestJobId,
-    hasDraftContent: mention.body.length > 0 || files.length > 0,
+    hasDraftContent: mention.body.length > 0 || files.length > 0 || formDraft.hasInput,
+  });
+  const rawOpenUIForm = waitingRequestJobId && requestGuard.bound.status === "loaded"
+    ? (requestGuard.bound.request?.payload.openui_form ?? null)
+    : null;
+  const openuiForm = useInlineOpenUIHumanForm(rawOpenUIForm, canvasId, {
+    values: formValues,
+    setValues: setFormValues,
+    draft: formDraft,
+    setDraft: setFormDraft,
   });
   const hasWaitingHuman = useMemo(() => members.some((m) => m.status === "waiting_human"), [members]);
   const offerParallelDispatch = useMemo(() => canOfferParallelHubDispatch({
@@ -275,13 +293,17 @@ export function TaskGroupChat({
     return requestGuard.matchedRequestTarget;
   }, [groupHubMode, hasActiveHub, mention.error, mention.target, offerParallelDispatch, parallelDispatch, recipientGuard.blocked, requestGuard.guard.blocked, requestGuard.matchedRequestTarget, selectedResumeHub?.jobId]);
 
+  const effectiveBody = openuiForm.activeComposerMode === "form"
+    ? openuiForm.formDraft.formattedBody.trim()
+    : mention.body;
   const canSendGroup = Boolean(
-    projectId && resolvedTarget && !recipientGuard.blocked && !requestGuard.guard.blocked && mention.body.length >= 1 && mention.body.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy,
+    projectId && resolvedTarget && !recipientGuard.blocked && !requestGuard.guard.blocked && effectiveBody.length >= 1 && effectiveBody.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy,
   );
 
   const insertGenericHubMention = () => {
     setSelectedChannel("group");
     recipientGuardState.reset();
+    openuiForm.resetForm();
     setDraft((current) => `@hub ${current.replace(/^@[^\s@]+\s*/u, "")}`);
     setFeedback(null);
     window.setTimeout(() => inputRef.current?.focus(), 0);
@@ -294,6 +316,7 @@ export function TaskGroupChat({
     }
     setSelectedChannel("group");
     recipientGuardState.lockMember(member);
+    if (member.jobId !== waitingRequestJobId) openuiForm.resetForm();
     setDraft((current) => `@${member.handle} ${current.replace(/^@[^\s@]+\s*/u, "")}`);
     setFeedback(null);
     window.setTimeout(() => inputRef.current?.focus(), 0);
@@ -334,6 +357,14 @@ export function TaskGroupChat({
   };
 
   const submitGroupMessage = async () => {
+    if (openuiForm.activeComposerMode === "form" && openuiForm.formDraft.missingRequired.length > 0) {
+      openuiForm.setShowFormValidation(true);
+      setFeedback({
+        tone: "error",
+        text: `请先完成必填项：${openuiForm.formDraft.missingRequired.map((f) => f.label).join("、")}`,
+      });
+      return;
+    }
     if (!canSendGroup || !projectId || !resolvedTarget || recipientGuard.blocked || requestGuard.guard.blocked) return;
     setBusy(true);
     setFeedback({ tone: "info", text: files.length ? `正在上传 0 / ${files.length} 个附件…` : "正在写入群聊消息账本…" });
@@ -370,7 +401,7 @@ export function TaskGroupChat({
       const created = await api.createCanvasMessage(canvasId, {
         message_id: messageId,
         target: resolvedTarget,
-        body: mention.body,
+        body: effectiveBody,
         attachment_version_ids: versionIds,
       });
       const normalizedStatus = created.status ?? created.delivery_status ?? "planned";
@@ -384,6 +415,7 @@ export function TaskGroupChat({
       registerAwakenedHub(normalized);
       setDraft("");
       setFiles([]);
+      openuiForm.resetForm();
       recipientGuardState.reset();
       requestGuard.reset();
       setParallelDispatch(false);
@@ -594,7 +626,10 @@ export function TaskGroupChat({
                   busy={busy}
                   onRetry={requestGuard.bound.retry}
                   onConfirmChanged={requestGuard.confirmChanged}
-                  onConfirmEnded={requestGuard.confirmEnded}
+                  onConfirmEnded={() => {
+                    requestGuard.confirmEnded();
+                    openuiForm.resetForm();
+                  }}
                 />
               )}
 
@@ -636,62 +671,49 @@ export function TaskGroupChat({
                 </div>
               )}
 
-              <div className="ds-pi-composer-row">
-                <span className="ds-pi-prompt-sigil" aria-hidden="true">›</span>
-                <textarea
-                  ref={inputRef}
-                  aria-label="在任务群聊发送消息"
-                  value={draft}
-                  disabled={busy}
-                  maxLength={HUMAN_MESSAGE_MAX_LENGTH}
-                  rows={2}
-                  onChange={(e) => {
-                    setDraft(e.target.value);
-                    if (feedback?.tone === "ok") setFeedback(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                      e.preventDefault();
-                      void submitGroupMessage();
-                    }
-                  }}
-                  placeholder="直接输入默认发给 Hub；输入 @活跃成员 定向注入（⌘/Ctrl + Enter 发送）…"
-                  className="ds-pi-composer-input"
-                />
-                <div className="ds-pi-composer-actions">
-                  <input
-                    ref={fileRef}
-                    type="file"
-                    multiple
-                    className="hidden"
-                    disabled={busy || files.length >= MAX_ATTACHMENTS}
-                    onChange={(e) => addFiles(e.target.files)}
-                    aria-label="添加群聊附件"
+              {openuiForm.hasValidOpenUIForm && !recipientGuard.blocked && (
+                <div className="mt-1">
+                  <InlineOpenUIHumanFormSwitch
+                    mode={openuiForm.activeComposerMode}
+                    disabled={busy}
+                    onSelectForm={() => openuiForm.setComposerMode("form")}
+                    onSelectText={() => {
+                      if (!mention.body && openuiForm.formDraft.formattedBody) {
+                        setDraft(
+                          mention.mentionToken
+                            ? `${mention.mentionToken} ${openuiForm.formDraft.formattedBody}`
+                            : openuiForm.formDraft.formattedBody,
+                        );
+                      }
+                      openuiForm.setComposerMode("text");
+                    }}
                   />
-                  <button
-                    type="button"
-                    disabled={busy || files.length >= MAX_ATTACHMENTS}
-                    onClick={() => fileRef.current?.click()}
-                    title="添加附件（先上传至项目共享资产）"
-                    aria-label="添加附件"
-                    className="ds-pi-composer-icon-btn"
-                  >
-                    <UploadSimple size={14} />
-                  </button>
-                  <ActionButton
-                    variant="primary"
-                    size="xs"
-                    busy={busy}
-                    busyLabel="发送中…"
-                    disabled={!canSendGroup}
-                    onClick={() => void submitGroupMessage()}
-                    icon={<Send size={13} trigger="auto" />}
-                    className="ds-pi-composer-send"
-                  >
-                    发送
-                  </ActionButton>
                 </div>
-              </div>
+              )}
+
+              <GroupChatComposerInput
+                fileRef={fileRef}
+                inputRef={inputRef}
+                busy={busy}
+                canSend={canSendGroup}
+                filesCount={files.length}
+                maxAttachments={MAX_ATTACHMENTS}
+                draft={draft}
+                activeComposerMode={openuiForm.activeComposerMode}
+                validOpenUIForm={openuiForm.validOpenUIForm}
+                formDisabled={busy || requestGuard.guard.blocked}
+                showFormValidation={openuiForm.showFormValidation}
+                formValues={openuiForm.formValues}
+                onDraftChange={(value) => {
+                  setDraft(value);
+                  if (feedback?.tone === "ok") setFeedback(null);
+                }}
+                onAddFiles={addFiles}
+                onSubmit={() => void submitGroupMessage()}
+                onFormValuesChange={openuiForm.setFormValues}
+                onFormDraftChange={openuiForm.handleFormDraftChange}
+                onFormInvalid={openuiForm.handleFormInvalid}
+              />
 
               <div className="ds-pi-composer-meta">
                 <span>
@@ -711,7 +733,7 @@ export function TaskGroupChat({
                         ? `路由：定向注入 ${mention.member.label}（${STATUS_LABEL[mention.member.status] ?? mention.member.status}）`
                         : "路由：Hub"}
                 </span>
-                <span>{mention.body.length}/{HUMAN_MESSAGE_MAX_LENGTH}</span>
+                <span>{effectiveBody.length}/{HUMAN_MESSAGE_MAX_LENGTH}</span>
               </div>
 
               {feedback && (

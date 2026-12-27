@@ -16,6 +16,11 @@ import {
 import { useHumanMessageRequest } from "../use-human-message-request";
 import { ActionButton } from "./interactions/ActionPrimitives";
 import {
+  InlineOpenUIHumanFormBody,
+  InlineOpenUIHumanFormSwitch,
+  useInlineOpenUIHumanForm,
+} from "./openui-human/InlineOpenUIHumanFormSlot";
+import {
   describeHubResumeHint,
   formatHubResumeFeedback,
   resolveHubMessageTarget,
@@ -234,6 +239,10 @@ export function InlineJobMessageComposer({
   }, [canvasId, isActive, isHub, isWaitingHuman, jobId, targetNodeId]);
 
   const request = useHumanMessageRequest(canvasId ?? "", isWaitingHuman && canvasId ? jobId : null);
+  const rawOpenUIForm = isWaitingHuman && request.status === "loaded"
+    ? (request.request?.payload.openui_form ?? null)
+    : null;
+  const openuiForm = useInlineOpenUIHumanForm(rawOpenUIForm, `${canvasId ?? ""}:${jobId}`);
   const target: CreateCanvasHumanMessage["target"] | null = useMemo(() => {
     if (!canvasId || !projectId) return null;
     if (isWaitingHuman) return request.target;
@@ -250,7 +259,9 @@ export function InlineJobMessageComposer({
     return null;
   }, [allowWakeHub, canvasId, hubWakeMode, isActive, isHub, isWaitingHuman, jobId, parallelDispatch, projectId, request.target, resolvedNodeId, showParallelToggle]);
 
-  const trimmed = body.trim();
+  const trimmed = openuiForm.activeComposerMode === "form"
+    ? openuiForm.formDraft.formattedBody.trim()
+    : body.trim();
   const canSubmit = Boolean(
     target && projectId && canvasId && trimmed.length >= 1 && trimmed.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy,
   );
@@ -264,6 +275,14 @@ export function InlineJobMessageComposer({
   };
 
   const submit = async () => {
+    if (openuiForm.activeComposerMode === "form" && openuiForm.formDraft.missingRequired.length > 0) {
+      openuiForm.setShowFormValidation(true);
+      setFeedback({
+        tone: "error",
+        text: `请先完成必填项：${openuiForm.formDraft.missingRequired.map((f) => f.label).join("、")}`,
+      });
+      return;
+    }
     if (!canSubmit || !canvasId || !projectId || !target) return;
     setBusy(true);
     setFeedback({ tone: "info", text: files.length ? `正在上传 0 / ${files.length} 个附件…` : "正在写入消息账本…" });
@@ -316,6 +335,7 @@ export function InlineJobMessageComposer({
       setBody("");
       setFiles([]);
       setParallelDispatch(false);
+      openuiForm.resetForm();
       const baseFeedback = formatHumanMessageSubmitFeedback({
         targetKind: isWaitingHuman ? "request" : target.kind,
         targetLabel: displayTarget,
@@ -461,66 +481,102 @@ export function InlineJobMessageComposer({
         </div>
       )}
 
-      <div className="ds-pi-composer-row">
-        <span className="ds-pi-prompt-sigil" aria-hidden="true">›</span>
-        <textarea
-          id={inputId}
-          aria-label={`发消息给 ${displayTarget}`}
-          value={body}
-          disabled={busy || (isWaitingHuman && !request.target)}
-          maxLength={HUMAN_MESSAGE_MAX_LENGTH}
-          rows={2}
-          onChange={(event) => {
-            setBody(event.target.value);
-            if (feedback?.tone === "ok") setFeedback(null);
-          }}
-          onKeyDown={(event) => {
-            if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-              event.preventDefault();
-              void submit();
-            }
-          }}
-          placeholder={
-            isWaitingHuman
-              ? `回复 ${displayTarget} 的人工请求（⌘/Ctrl + Enter 发送）…`
-              : `向 ${displayTarget} 发送实时消息或纠偏（⌘/Ctrl + Enter 发送）…`
-          }
-          className="ds-pi-composer-input"
-        />
-        <div className="ds-pi-composer-actions">
-          <input
-            ref={fileRef}
-            type="file"
-            multiple
-            className="hidden"
-            disabled={busy || files.length >= MAX_ATTACHMENTS}
-            onChange={(event) => addFiles(event.target.files)}
-            aria-label="添加消息附件"
+      {openuiForm.hasValidOpenUIForm && (
+        <div className="mb-1.5">
+          <InlineOpenUIHumanFormSwitch
+            mode={openuiForm.activeComposerMode}
+            disabled={busy}
+            onSelectForm={() => openuiForm.setComposerMode("form")}
+            onSelectText={() => {
+              if (openuiForm.formDraft.formattedBody && !body.trim()) {
+                setBody(openuiForm.formDraft.formattedBody);
+              }
+              openuiForm.setComposerMode("text");
+            }}
           />
-          <button
-            type="button"
-            disabled={busy || files.length >= MAX_ATTACHMENTS}
-            onClick={() => fileRef.current?.click()}
-            title="添加附件（先上传至项目共享资产）"
-            aria-label="添加附件"
-            className="ds-pi-composer-icon-btn"
-          >
-            <UploadSimple size={14} />
-          </button>
-          <ActionButton
-            variant="primary"
-            size="xs"
-            busy={busy}
-            busyLabel="发送中…"
-            disabled={!canSubmit}
-            onClick={() => void submit()}
-            icon={<Send size={13} trigger="auto" />}
-            className="ds-pi-composer-send"
-          >
-            发送
-          </ActionButton>
         </div>
-      </div>
+      )}
+
+      {(() => {
+        const composerActions = (
+          <div className="ds-pi-composer-actions">
+            <input
+              ref={fileRef}
+              type="file"
+              multiple
+              className="hidden"
+              disabled={busy || files.length >= MAX_ATTACHMENTS}
+              onChange={(event) => addFiles(event.target.files)}
+              aria-label="添加消息附件"
+            />
+            <button
+              type="button"
+              disabled={busy || files.length >= MAX_ATTACHMENTS}
+              onClick={() => fileRef.current?.click()}
+              title="添加附件（先上传至项目共享资产）"
+              aria-label="添加附件"
+              className="ds-pi-composer-icon-btn"
+            >
+              <UploadSimple size={14} />
+            </button>
+            <ActionButton
+              variant="primary"
+              size="xs"
+              busy={busy}
+              busyLabel="发送中…"
+              disabled={!canSubmit}
+              onClick={() => void submit()}
+              icon={<Send size={13} trigger="auto" />}
+              className="ds-pi-composer-send"
+            >
+              发送
+            </ActionButton>
+          </div>
+        );
+        return openuiForm.activeComposerMode === "form" && openuiForm.validOpenUIForm ? (
+          <>
+            <InlineOpenUIHumanFormBody
+              source={openuiForm.validOpenUIForm}
+              disabled={busy || (isWaitingHuman && !request.target)}
+              showValidation={openuiForm.showFormValidation}
+              values={openuiForm.formValues}
+              onValuesChange={openuiForm.setFormValues}
+              onDraftChange={openuiForm.handleFormDraftChange}
+              onInvalid={openuiForm.handleFormInvalid}
+            />
+            <div className="ds-pi-composer-row justify-end">{composerActions}</div>
+          </>
+        ) : (
+          <div className="ds-pi-composer-row">
+            <span className="ds-pi-prompt-sigil" aria-hidden="true">›</span>
+            <textarea
+              id={inputId}
+              aria-label={`发消息给 ${displayTarget}`}
+              value={body}
+              disabled={busy || (isWaitingHuman && !request.target)}
+              maxLength={HUMAN_MESSAGE_MAX_LENGTH}
+              rows={2}
+              onChange={(event) => {
+                setBody(event.target.value);
+                if (feedback?.tone === "ok") setFeedback(null);
+              }}
+              onKeyDown={(event) => {
+                if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                  event.preventDefault();
+                  void submit();
+                }
+              }}
+              placeholder={
+                isWaitingHuman
+                  ? `回复 ${displayTarget} 的人工请求（⌘/Ctrl + Enter 发送）…`
+                  : `向 ${displayTarget} 发送实时消息或纠偏（⌘/Ctrl + Enter 发送）…`
+              }
+              className="ds-pi-composer-input"
+            />
+            {composerActions}
+          </div>
+        );
+      })()}
 
       <div className="ds-pi-composer-meta">
         <span>
@@ -528,7 +584,7 @@ export function InlineJobMessageComposer({
           {!target && isActive && !isWaitingHuman && !isHub ? "（正在解析节点…）" : ""}
         </span>
         <span className={trimmed.length > HUMAN_MESSAGE_MAX_LENGTH ? "text-red-400" : ""}>
-          {body.length}/{HUMAN_MESSAGE_MAX_LENGTH}
+          {openuiForm.activeComposerMode === "form" ? trimmed.length : body.length}/{HUMAN_MESSAGE_MAX_LENGTH}
         </span>
       </div>
 
