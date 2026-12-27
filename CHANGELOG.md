@@ -13,7 +13,7 @@
 - **在任务群聊与成员单聊 `waiting_human` 回复接入 OpenUI 结构化表单（#1912）**：新增 `InlineOpenUIHumanFormSlot.tsx` 与 `GroupChatComposerInput.tsx`，在 `InlineJobMessageComposer` 与 `TaskGroupChat` 中支持「结构化表单 / 自由文本」切换、限高滚动与非法 `openui_form` 自动降级；将 `formDraft.hasInput` 纳入 `useGroupDraftRequestGuard`，确保仅填写表单遇请求版本变更时仍触发护栏并保留用户已填表单值；补齐 `.theme-drawer` 与 `.ds-pi-composer` 内嵌表单去重模糊轻玻璃规则。
 - **接入三个高收益 OpenUI 交互视图并共享离线交互 HTML 渲染器（#1911）**：
   - 将零外链单文件离线交互 HTML 渲染器抽离至 `packages/shared-types/src/openui-report-html.ts` 供前后端共用，新增顶栏离线保密提示「离线副本无法撤权，分享前请核对敏感信息」，并为 `OpenUIReportDocumentProps` 新增可选 `verdictLabel`（避免非漏洞域误显示漏洞定级徽标）。
-  - 在 Finding 详情（拆分 `FindingTraceSection.tsx` 满足行数门禁）、项目交付核对（`ProjectDeliverySummaryPanel.tsx`）与项目目标推进（`ProjectGoalBarPanels.tsx`）接入 OpenUI 交互视图切换与离线 HTML 导出；交付简报在筛选未同步、请求挂起、刷新失败或无权时禁用导出，并在 `summary.truncated` 为真时限定肯定结论，避免误报「本期基线达标」或「暂无活跃任务」。
+  - Finding 证据链（拆分 `FindingTraceSection.tsx` 满足行数门禁）、项目交付核对（`ProjectDeliverySummaryPanel.tsx`）与项目目标推进（`ProjectGoalBarPanels.tsx`）支持切换 OpenUI 交互视图。项目交付核对还支持将交付简报导出为离线 HTML；交付简报在筛选未同步、请求挂起、刷新失败或无权时禁用导出，并在 `summary.truncated` 为真时限定肯定结论，避免误报「本期基线达标」或「暂无活跃任务」。
   - 在 `agent-harness/classify-ci-changes.mjs` 将 `docs/UI_DESIGN_SPEC.md` 加入 `DOCS_ONLY_PATHS` 白名单并补充正反例测试。
 - **新增全局 Skill 观测、统一任务口径漏斗与运行态势入口（#1908）**：
   - 新增全局跨项目只读入口 `GET /skill-observability`（`projects:read`，按 `actor.projectId` 严格隔离，独立封装 `@fastify/rate-limit`，沿用 `403`/`503` 错误契约），同步登记 OpenAPI、`route-surface.manifest.ts` 与管理 Skill API 参考；拆分关键词搜索（`search_skills` / `has_query=true`）与目录浏览（`list_available_skills` / `has_query=false`），将 `DeepSonar-Builtin` 归类为 `builtin`，补齐零拉取休眠目录项 `unused_in_catalog`，新增 `evidence_insufficient` 信号（避免无反馈且无搜索转化样本被误标为 `healthy`）。
@@ -50,6 +50,11 @@
 - **API key 指纹算法变更（#1902）**：`fingerprintApiKey` 改用 `scryptSync` 输出确定性 16 位小写 hex，与旧版 SHA-256 截断值不同；既有 API key 验证与库表主键不变，仅外部比对指纹字符串的脚本需注意口径变化。
 - **工程验证范围、未实测边界与开放 Issue 声明**：`#1900`、`#1901`、`#1902`、`#1905` / `#1906`、`#1907`、`#1908`、`#1909`、`#1910`、`#1911` 与 `#1912` 均已通过各自 PR 在 GitHub Actions 的隔离工程门禁；`c3b596c72`（`#1904`）为 `v0.10.7` 发布后清单回写提交。**生产宿主机实机部署、真实非空生产库从 `v0.10.7` 或更早版本升至 `v0.10.8` 的受控演练、在线 OpenSandbox 传输重建与 PTY 建连超时恢复实测、Trivy 持久化缓存卷线上复用收益、全局 Skill 观测真实生产数据收益与真实模型生成的 OpenUI 报告/表单质量均未实测，保持 `unknown`**。仓库当前开放 Issue：`#1849` 与 `#1693`。
 - **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
+### 已知问题
+
+- **群聊表单改作普通消息时可能丢失草稿或恢复已清空备注（#1912）**：在任务群聊中，人工请求结束后点击「确认改作普通消息」时，`TaskGroupChat.tsx` 确认回调直接重置表单而发送取自由文本副本——仅填写表单的内容会丢失；若此前曾切到自由文本又切回表单删空备注，转换后旧备注可能重新出现在自由文本输入框中（不会自动发送，旧内容在输入框内可见且仍须手动确认点击发送；与 `#1909` 的 `HumanMessageComposer` 清空回归并非同一路径）。详见 [#1912 组件复测记录](https://github.com/SummerSec/DeepSonar/pull/1912#issuecomment-8125505774)。
+- **同机多实例下 Trivy 缓存卷同名且扫描容器清理未按实例隔离（#1907）**：`deploy/docker-compose.prod.yml` 将 `DEEPSONAR_TRIVY_CACHE_VOLUME` 与 `trivy_cache` 卷名固定为 `deepsonar_trivy_cache`，隔离配置 `deploy/docker-compose.opensandbox.prod-isolated.yml` 未覆盖该卷名；此外 `apps/image-admission/src/index.ts` 启动与定时清理按通用标签列出 `created`/`exited`/`dead` 容器后强制删除，未核对所属工作进程标签（目前无证据表明已发生实际资源丢失或误停，多实例部署前应注意隔离风险）。详见 [#1907 合入后复核](https://github.com/SummerSec/DeepSonar/pull/1907#issuecomment-8120686804)。
 
 ## [0.10.7] - 2026-12-27
 
