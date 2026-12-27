@@ -241,15 +241,24 @@ const ownDelete = await inject("DELETE", `/projects/${ownProjectId}/role-configs
       assert.equal(rejectedCredentials.statusCode, 400, rejectedCredentials.payload);
       const unscopedPut = await inject("PUT", `/role-configs/global/${roleId}`, { agent_cli: "pi" }, adminHeaders);
       assert.equal(unscopedPut.statusCode, 200, unscopedPut.payload);
-      // #1888: replace 模式下正文为空必须被拒绝；内置角色 acknowledge/reset 保留其他字段。
-      const blankReplace = await inject("PUT", `/role-configs/global/${roleId}`, {
+      // #1888: 使用内置角色 audit 校验基线分层、replace 非空校验、三态与并发确认/重置。
+      const [builtinAuditCfg] = await sql`
+        SELECT rc.id AS config_id, rc.role_id
+        FROM role_configs rc
+        JOIN agent_roles r ON r.id = rc.role_id
+        WHERE r.name = 'audit' AND r.builtin = true AND rc.project_id IS NULL`;
+      assert.ok(builtinAuditCfg, "seeded global audit role_config must exist");
+      const builtinRoleId = String(builtinAuditCfg.role_id);
+      const builtinGlobalConfigId = String(builtinAuditCfg.config_id);
+
+      const blankReplace = await inject("PUT", `/role-configs/global/${builtinRoleId}`, {
         instructions_mode: "replace",
         instructions_markdown: "   ",
       }, adminHeaders);
       assert.equal(blankReplace.statusCode, 400, blankReplace.payload);
       assert.equal(JSON.parse(blankReplace.payload).error_code, "INSTRUCTIONS_REQUIRED_FOR_REPLACE");
 
-      const appendCustom = await inject("PUT", `/role-configs/global/${roleId}`, {
+      const appendCustom = await inject("PUT", `/role-configs/global/${builtinRoleId}`, {
         agent_cli: "pi",
         instructions_mode: "append",
         instructions_markdown: "自定义追加段落",
@@ -258,21 +267,23 @@ const ownDelete = await inject("DELETE", `/projects/${ownProjectId}/role-configs
       const appendView = JSON.parse(appendCustom.payload);
       assert.equal(appendView.instructions_mode, "append");
       assert.equal(appendView.instructions_markdown, "自定义追加段落");
+      assert.ok(typeof appendView.builtin_instructions_markdown === "string" && appendView.builtin_instructions_markdown.length > 0);
+      assert.equal(appendView.builtin_baseline_status, "current");
       assert.equal(appendView.has_builtin_update, false);
       assert.ok(String(appendView.effective_instructions_markdown).includes("自定义追加段落"));
       assert.ok(String(appendView.effective_instructions_markdown).includes(String(appendView.builtin_instructions_markdown)));
 
       // 历史确认记录缺失（NULL）不得被误报为「已更新」，应为 unacknowledged
-      await sql`UPDATE role_configs SET acknowledged_builtin_sha256 = NULL, acknowledged_builtin_markdown = NULL WHERE id = ${globalRoleConfigId}`;
+      await sql`UPDATE role_configs SET acknowledged_builtin_sha256 = NULL, acknowledged_builtin_markdown = NULL WHERE id = ${builtinGlobalConfigId}`;
       const listNullAck = await inject("GET", "/role-configs/global", undefined, adminHeaders);
       assert.equal(listNullAck.statusCode, 200, listNullAck.payload);
-      const nullAckView = JSON.parse(listNullAck.payload).find((row: { id: string }) => row.id === globalRoleConfigId);
+      const nullAckView = JSON.parse(listNullAck.payload).find((row: { id: string }) => row.id === builtinGlobalConfigId);
       assert.equal(nullAckView.builtin_baseline_status, "unacknowledged");
       assert.equal(nullAckView.has_builtin_update, false);
 
       // 模拟旧已确认哈希后编辑自定义内容不得静默吞掉更新提醒，只有 acknowledge-builtin 才清零
-      await sql`UPDATE role_configs SET acknowledged_builtin_sha256 = 'outdated-sha', acknowledged_builtin_markdown = 'old baseline' WHERE id = ${globalRoleConfigId}`;
-      const editWithStaleAck = await inject("PUT", `/role-configs/global/${roleId}`, {
+      await sql`UPDATE role_configs SET acknowledged_builtin_sha256 = 'outdated-sha', acknowledged_builtin_markdown = 'old baseline' WHERE id = ${builtinGlobalConfigId}`;
+      const editWithStaleAck = await inject("PUT", `/role-configs/global/${builtinRoleId}`, {
         agent_cli: "pi",
         instructions_mode: "append",
         instructions_markdown: "再次编辑附加段落",
@@ -284,25 +295,25 @@ const ownDelete = await inject("DELETE", `/projects/${ownProjectId}/role-configs
       assert.equal(staleView.acknowledged_builtin_sha256, "outdated-sha");
 
       // acknowledge-builtin 绑定 expected_builtin_sha256 / expected_version；不匹配时 409 拒绝
-      const ackMissingBody = await inject("POST", `/role-configs/${globalRoleConfigId}/acknowledge-builtin`, {}, adminHeaders);
+      const ackMissingBody = await inject("POST", `/role-configs/${builtinGlobalConfigId}/acknowledge-builtin`, {}, adminHeaders);
       assert.equal(ackMissingBody.statusCode, 400, ackMissingBody.payload);
       assert.equal(JSON.parse(ackMissingBody.payload).error_code, "EXPECTED_BUILTIN_SHA256_REQUIRED");
 
-      const ackWrongSha = await inject("POST", `/role-configs/${globalRoleConfigId}/acknowledge-builtin`, {
+      const ackWrongSha = await inject("POST", `/role-configs/${builtinGlobalConfigId}/acknowledge-builtin`, {
         expected_builtin_sha256: "0".repeat(64),
         expected_version: staleView.version,
       }, adminHeaders);
       assert.equal(ackWrongSha.statusCode, 409, ackWrongSha.payload);
       assert.equal(JSON.parse(ackWrongSha.payload).error_code, "BUILTIN_BASELINE_CHANGED");
 
-      const ackStaleVersion = await inject("POST", `/role-configs/${globalRoleConfigId}/acknowledge-builtin`, {
+      const ackStaleVersion = await inject("POST", `/role-configs/${builtinGlobalConfigId}/acknowledge-builtin`, {
         expected_builtin_sha256: staleView.builtin_instructions_sha256,
         expected_version: staleView.version - 1,
       }, adminHeaders);
       assert.equal(ackStaleVersion.statusCode, 409, ackStaleVersion.payload);
       assert.equal(JSON.parse(ackStaleVersion.payload).error_code, "ROLE_CONFIG_VERSION_CONFLICT");
 
-      const ackResp = await inject("POST", `/role-configs/${globalRoleConfigId}/acknowledge-builtin`, {
+      const ackResp = await inject("POST", `/role-configs/${builtinGlobalConfigId}/acknowledge-builtin`, {
         expected_builtin_sha256: staleView.builtin_instructions_sha256,
         expected_version: staleView.version,
       }, adminHeaders);
@@ -313,19 +324,19 @@ const ownDelete = await inject("DELETE", `/projects/${ownProjectId}/role-configs
       assert.equal(ackView.instructions_markdown, "再次编辑附加段落");
 
       // reset-instructions 必须绑定 expected_version；过时版本 409 拒绝且保留最新保存的用户正文
-      const resetMissingBody = await inject("POST", `/role-configs/${globalRoleConfigId}/reset-instructions`, {}, adminHeaders);
+      const resetMissingBody = await inject("POST", `/role-configs/${builtinGlobalConfigId}/reset-instructions`, {}, adminHeaders);
       assert.equal(resetMissingBody.statusCode, 400, resetMissingBody.payload);
       assert.equal(JSON.parse(resetMissingBody.payload).error_code, "EXPECTED_VERSION_REQUIRED");
 
-      const resetStaleVersion = await inject("POST", `/role-configs/${globalRoleConfigId}/reset-instructions`, {
+      const resetStaleVersion = await inject("POST", `/role-configs/${builtinGlobalConfigId}/reset-instructions`, {
         expected_version: ackView.version - 1,
       }, adminHeaders);
       assert.equal(resetStaleVersion.statusCode, 409, resetStaleVersion.payload);
       assert.equal(JSON.parse(resetStaleVersion.payload).error_code, "ROLE_CONFIG_VERSION_CONFLICT");
-      const [preservedAfterConflict] = await sql`SELECT instructions_markdown FROM role_configs WHERE id = ${globalRoleConfigId}`;
+      const [preservedAfterConflict] = await sql`SELECT instructions_markdown FROM role_configs WHERE id = ${builtinGlobalConfigId}`;
       assert.equal(preservedAfterConflict.instructions_markdown, "再次编辑附加段落");
 
-      const resetResp = await inject("POST", `/role-configs/${globalRoleConfigId}/reset-instructions`, {
+      const resetResp = await inject("POST", `/role-configs/${builtinGlobalConfigId}/reset-instructions`, {
         expected_version: ackView.version,
       }, adminHeaders);
       assert.equal(resetResp.statusCode, 200, resetResp.payload);
