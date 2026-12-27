@@ -11,6 +11,7 @@ import { SharedAssetInputValidationError } from "../shared-assets/index.js";
 import { ControlInputError } from "../../control-input.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 import type { FastifyInstance, FastifyReply } from "fastify";
+import rateLimit from "@fastify/rate-limit";
 import { registerRuntimeEvidenceRoutes } from "./runtime-evidence-routes.js";
 import { registerEffectSettlementRoutes } from "./effect-settlement-routes.js";
 import { registerRecoveryDiagnosticsRoutes } from "./recovery-diagnostics-routes.js";
@@ -598,7 +599,9 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     };
   });
 
-  app.get("/jobs/:id", async (req, reply) => {
+  void app.register(async (rateLimited) => {
+    await rateLimited.register(rateLimit, { global: false });
+    rateLimited.get("/jobs/:id", { config: { rateLimit: { max: 600, timeWindow: "1 minute" } } }, async (req, reply) => {
     const { id } = req.params as { id: string };
     const [job] = await sql`SELECT * FROM jobs WHERE id = ${id}`;
     if (!job) return reply.code(404).send({ error: "not found" });
@@ -774,6 +777,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       }),
       ...(skillObservability !== undefined ? { skill_observability: skillObservability } : {}),
     };
+    });
   });
 
   /** job_attempts.outcome_json.reason 是调度器分类后的终态原因；只取字符串，不猜其它形状。 */
