@@ -286,6 +286,18 @@ html[data-effect]:not([data-effect="weak"]) :is(
   border-color: var(--glass-subcard-border);
   box-shadow: var(--glass-subcard-shadow);
 }
+/* 抽屉与目标条等外层已模糊容器内嵌 OpenUI 卡片，改用轻内衬层禁止双层模糊。 */
+html[data-effect]:not([data-effect="weak"]) :is(.theme-drawer, .ds-goal-surface) :is(.openui-report-hero, .openui-report-card, .rpt-kpi-card) {
+  background: var(--glass-subcard-bg);
+  border-color: var(--glass-subcard-border);
+  box-shadow: var(--glass-subcard-shadow);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+html[data-effect]:not([data-effect="weak"]) .openui-inline-tabs {
+  background: var(--glass-input-bg);
+  border-color: var(--glass-subcard-border);
+}
 html[data-effect]:not([data-effect="weak"]) .openui-human-option.is-selected {
   background: var(--glass-input-focus-bg);
   border-color: var(--accent);
@@ -315,6 +327,7 @@ html[data-effect="weak"] :is(
   .openui-report-subcard,
   .openui-report-table-wrap,
   .openui-report-code,
+  .openui-inline-tabs,
   .rpt-kpi-card,
   .rpt-list,
   .rpt-pending-card,
@@ -388,6 +401,7 @@ html[data-effect="weak"] .command-panel {
     .openui-report-subcard,
     .openui-report-table-wrap,
     .openui-report-code,
+    .openui-inline-tabs,
     .rpt-kpi-card,
     .rpt-list,
     .rpt-pending-card,

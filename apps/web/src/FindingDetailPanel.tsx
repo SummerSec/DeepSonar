@@ -1,7 +1,7 @@
 import { ArrowsClockwise, ArrowRight, ArrowSquareOut, ChatCircle, FileText, HandPalm, Link as LinkIcon, Trash, TreeStructure, X } from "@phosphor-icons/react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import {
   api,
   type FindingComment,
@@ -12,6 +12,11 @@ import {
 import { FindingLocation } from "./FindingLocation";
 import { MarkdownView } from "./MarkdownView";
 import { ReportContent, ReportDownloads } from "./components/ReportContent";
+import {
+  buildFindingEvidenceMarkdown,
+  buildFindingEvidenceOpenUI,
+} from "./components/openui-report/finding-evidence-openui";
+import { OpenUIReportRenderer } from "./components/openui-report/OpenUIReportRenderer";
 import { FindingVerificationClose } from "./FindingVerificationClose";
 import { FindingDispositionEditor } from "./FindingDispositionEditor";
 import { FINDING_VERIFY_LABELS } from "./finding-verification";
@@ -29,7 +34,7 @@ import { DerivedFromFindingsSection } from "./components/DerivedFromFindingsSect
 import { FindingControlCheckPanel } from "./ControlCheckDiagnosisPanel";
 import { FindingSharedAssets } from "./SharedAssetsPanel";
 import { useConfirmDialog } from "./components/ConfirmDialog";
-import { MotionDrawerShell } from "./components/interactions/ActionPrimitives";
+import { MotionDrawerShell, SlidingTabPill } from "./components/interactions/ActionPrimitives";
 import { RepairFeedbackPanel } from "./task-workbench/RepairFeedbackPanel";
 import { TaskActionCard } from "./task-workbench/TaskActionCard";
 import {
@@ -119,7 +124,9 @@ function TraceRow({
 
 export function FindingDetailPanel({ findingId, onClose }: { findingId: string; onClose: () => void }) {
   const confirm = useConfirmDialog();
+  const navigate = useNavigate();
   const [detail, setDetail] = useState<FindingDetail | null>(null);
+  const [traceViewMode, setTraceViewMode] = useState<"openui" | "timeline">("openui");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [verificationAction, setVerificationAction] = useState<"needs_human" | "verify" | "review" | "test" | null>(null);
@@ -211,11 +218,33 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   const jobUrl = (jobId: string) =>
     f?.canvas_id ? `/projects/${f.project_id}/tasks/${f.canvas_id}?tab=jobs&job=${jobId}` : "#";
   const flowNodes = new Map((detail?.trace.flow.nodes ?? []).map((node) => [node.node_id, node]));
+  const traceJobIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!detail) return ids;
+    ids.add(detail.trace.source.job_id);
+    for (const item of detail.trace.evidence.review) ids.add(item.job_id);
+    for (const item of detail.trace.evidence.test) ids.add(item.job_id);
+    for (const round of detail.trace.rounds) {
+      if (round.verify_job_id) ids.add(round.verify_job_id);
+    }
+    for (const hub of detail.trace.hubs) ids.add(hub.job_id);
+    return ids;
+  }, [detail]);
+  const handleEvidenceRef = useCallback(
+    (ref: string) => {
+      if (!f?.canvas_id) return;
+      if (flowNodes.has(ref)) navigate(traceUrl(ref));
+      else if (traceJobIds.has(ref)) navigate(jobUrl(ref));
+    },
+    [f?.canvas_id, flowNodes, traceJobIds, navigate],
+  );
   const linkedFlowNodeIds = new Set(
     (detail?.trace.flow.edges ?? []).flatMap((edge) => [edge.from_node_id, edge.to_node_id]),
   );
   const unlinkedIntents = (detail?.trace.flow.nodes ?? [])
     .filter((node) => node.node_type === "intent" && !linkedFlowNodeIds.has(node.node_id));
+  const evidenceOpenUI = useMemo(() => (detail ? buildFindingEvidenceOpenUI(detail) : ""), [detail]);
+  const evidenceMarkdown = useMemo(() => (detail ? buildFindingEvidenceMarkdown(detail) : ""), [detail]);
 
   const setDisposition = async (disposition: FindingDisposition) => {
     setBusy(true);
@@ -595,17 +624,66 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                     <span className="font-mono text-[10px] text-zinc-600">
                       {detail.trace.node_ids.length} 节点 · {detail.trace.rounds.length} 轮
                     </span>
-                    {f.canvas_id && (
-                      <Link
-                        to={traceUrl()}
-                        className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] text-acc-300 ring-1 ring-acc-400/20 hover:bg-acc-500/[.07]"
+                    <div className="ml-auto flex flex-wrap items-center gap-2">
+                      <div
+                        role="tablist"
+                        aria-label="验证追踪视图模式"
+                        className="openui-inline-tabs inline-flex items-center gap-1 rounded-full border p-0.5"
                       >
-                        在画布中查看链路 <ArrowRight size={12} />
-                      </Link>
-                    )}
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={traceViewMode === "openui"}
+                          onClick={() => setTraceViewMode("openui")}
+                          className={`relative rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            traceViewMode === "openui"
+                              ? "text-[var(--text)]"
+                              : "text-[var(--muted)] hover:text-[var(--text)]"
+                          }`}
+                        >
+                          {traceViewMode === "openui" && (
+                            <SlidingTabPill layoutId={`finding-trace-mode-pill-${findingId}`} />
+                          )}
+                          <span className="relative z-10">交互证据链</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={traceViewMode === "timeline"}
+                          onClick={() => setTraceViewMode("timeline")}
+                          className={`relative rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            traceViewMode === "timeline"
+                              ? "text-[var(--text)]"
+                              : "text-[var(--muted)] hover:text-[var(--text)]"
+                          }`}
+                        >
+                          {traceViewMode === "timeline" && (
+                            <SlidingTabPill layoutId={`finding-trace-mode-pill-${findingId}`} />
+                          )}
+                          <span className="relative z-10">原始时间线</span>
+                        </button>
+                      </div>
+                      {f.canvas_id && (
+                        <Link
+                          to={traceUrl()}
+                          className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] text-acc-300 ring-1 ring-acc-400/20 hover:bg-acc-500/[.07]"
+                        >
+                          在画布中查看链路 <ArrowRight size={12} />
+                        </Link>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="relative pl-1 before:absolute before:bottom-2 before:left-[7px] before:top-2 before:w-px before:bg-white/[.07]">
+                  {traceViewMode === "openui" ? (
+                    <OpenUIReportRenderer
+                      source={evidenceOpenUI}
+                      fallbackMarkdown={evidenceMarkdown}
+                      onOpenFact={handleEvidenceRef}
+                      onOpenFinding={handleEvidenceRef}
+                    />
+                  ) : (
+                    <>
+                      <div className="relative pl-1 before:absolute before:bottom-2 before:left-[7px] before:top-2 before:w-px before:bg-white/[.07]">
                     <TraceRow
                       label="发现"
                       title={`${detail.trace.source.job_type} 产生 Finding`}
@@ -723,6 +801,8 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                         </span>
                       ))}
                     </div>
+                  )}
+                    </>
                   )}
                 </section>
 

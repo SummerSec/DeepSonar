@@ -8,6 +8,7 @@ import {
   ShieldAlert,
   TriangleAlert,
 } from "kubai-icons-react";
+import { useMemo, useState } from "react";
 import type React from "react";
 import { Link } from "react-router-dom";
 import type {
@@ -18,6 +19,12 @@ import type {
 } from "@deepsonar/shared-types";
 import { MAX_MAX_DISPATCH_PER_WAKE, MIN_MAX_DISPATCH_PER_WAKE } from "@deepsonar/shared-types";
 import { formatTime } from "../../ui";
+import { SlidingTabPill } from "../interactions/ActionPrimitives";
+import {
+  buildGoalAutopilotMarkdown,
+  buildGoalAutopilotOpenUI,
+} from "../openui-report/goal-autopilot-openui";
+import { OpenUIReportRenderer } from "../openui-report/OpenUIReportRenderer";
 import {
   clampTaskCount,
   decisionStripClass,
@@ -616,10 +623,76 @@ export function GoalDecisionHistoryPanel({
   data: ProjectGoalAutopilotResponse;
   onInspectJob: (jobId: string) => void;
 }) {
+  const [viewMode, setViewMode] = useState<"timeline" | "brief">("timeline");
   const messages = data.messages ?? [];
+  const briefOpenUI = useMemo(() => buildGoalAutopilotOpenUI(data), [data]);
+  const briefMarkdown = useMemo(() => buildGoalAutopilotMarkdown(data), [data]);
+  const decisionJobIds = useMemo(
+    () =>
+      new Set(
+        data.decisions
+          .map((d) => d.decision_job_id)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    [data.decisions],
+  );
+  const handleDecisionRef = (ref: string) => {
+    if (decisionJobIds.has(ref)) onInspectJob(ref);
+  };
+
   return (
     <div className="ds-goal-history" aria-label="目标推进记录">
-      {messages.length > 0 && (
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div
+          role="tablist"
+          aria-label="目标推进视图模式"
+          className="openui-inline-tabs inline-flex items-center gap-1 rounded-full border p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "timeline"}
+            onClick={() => setViewMode("timeline")}
+            className={`relative rounded-full px-3 py-1 text-[12px] font-medium transition-colors ${
+              viewMode === "timeline"
+                ? "text-[var(--text)]"
+                : "text-[var(--muted)] hover:text-[var(--text)]"
+            }`}
+          >
+            {viewMode === "timeline" && (
+              <SlidingTabPill layoutId={`goal-history-mode-pill-${projectId}`} />
+            )}
+            <span className="relative z-10">记录时间线</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "brief"}
+            onClick={() => setViewMode("brief")}
+            className={`relative rounded-full px-3 py-1 text-[12px] font-medium transition-colors ${
+              viewMode === "brief"
+                ? "text-[var(--text)]"
+                : "text-[var(--muted)] hover:text-[var(--text)]"
+            }`}
+          >
+            {viewMode === "brief" && (
+              <SlidingTabPill layoutId={`goal-history-mode-pill-${projectId}`} />
+            )}
+            <span className="relative z-10">推进简报</span>
+          </button>
+        </div>
+      </div>
+
+      {viewMode === "brief" ? (
+        <OpenUIReportRenderer
+          source={briefOpenUI}
+          fallbackMarkdown={briefMarkdown}
+          onOpenFinding={handleDecisionRef}
+          onOpenFact={handleDecisionRef}
+        />
+      ) : (
+        <>
+          {messages.length > 0 && (
         <div className="ds-goal-history-section">
           <h3 className="ds-goal-history-title">本轮补充回复</h3>
           <ul className="ds-goal-history-list">
@@ -679,6 +752,8 @@ export function GoalDecisionHistoryPanel({
             ))}
           </ul>
         </div>
+      )}
+        </>
       )}
     </div>
   );

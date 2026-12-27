@@ -1,0 +1,595 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { JSDOM } from "jsdom";
+import { act, createElement } from "react";
+import { MemoryRouter, useLocation } from "react-router-dom";
+import {
+  OPENUI_REPORT_MAX_BYTES,
+  renderOfflineInteractiveReportHtml,
+  validateOpenUIReportSource,
+  type DeliverySummaryResponse,
+  type ProjectGoalAutopilotResponse,
+} from "@deepsonar/shared-types";
+import { api, type FindingDetail } from "./api";
+import { ConfirmDialogProvider } from "./components/ConfirmDialog";
+import { deliveryAutomationApi } from "./delivery-automation-api";
+import { ProjectDeliverySummaryPanel } from "./components/delivery-automation/ProjectDeliverySummaryPanel";
+import { GoalDecisionHistoryPanel } from "./components/goal-autopilot/ProjectGoalBarPanels";
+import {
+  buildDeliverySummaryMarkdown,
+  buildDeliverySummaryOpenUI,
+} from "./components/openui-report/delivery-summary-openui";
+import {
+  buildFindingEvidenceMarkdown,
+  buildFindingEvidenceOpenUI,
+} from "./components/openui-report/finding-evidence-openui";
+import {
+  buildGoalAutopilotMarkdown,
+  buildGoalAutopilotOpenUI,
+} from "./components/openui-report/goal-autopilot-openui";
+import { FindingDetailPanel } from "./FindingDetailPanel";
+
+const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
+const CANVAS_ID = "22222222-2222-4222-8222-222222222222";
+const FINDING_ID = "33333333-3333-4333-8333-333333333333";
+const DECISION_JOB_ID = "44444444-4444-4444-8444-444444444444";
+
+function makeFindingDetail(overrides?: {
+  verify_status?: FindingDetail["finding"]["verify_status"];
+  rounds?: FindingDetail["trace"]["rounds"];
+  gaps?: FindingDetail["trace"]["gaps"];
+}): FindingDetail {
+  const verifyStatus = overrides?.verify_status ?? "pending";
+  return {
+    verification_control: {
+      verify_status: verifyStatus,
+      subject_revision: "git:abc12345",
+      latest_round_id: null,
+    },
+    finding: {
+      id: FINDING_ID,
+      project_id: PROJECT_ID,
+      canvas_id: CANVAS_ID,
+      job_id: "job-analyze-1",
+      node_id: "node-finding-1",
+      fingerprint: "fp-1",
+      title: "Webhook SSRF 探测云元数据",
+      severity: "high",
+      profile: "web-authz",
+      category: "ssrf",
+      tags_json: [],
+      evidence_refs_json: ["fact-entry-1"],
+      scoring_json: {},
+      location: "POST /api/webhooks/test",
+      summary: "服务端未校验回调地址归属。",
+      verify_status: verifyStatus,
+      disposition: "open",
+      disposition_note: null,
+      disposition_by: null,
+      disposition_at: null,
+      created_at: "2026-12-23T08:00:00.000Z",
+      raw_json: {},
+      source_job_type: "analyze",
+      source_job_status: "succeeded",
+    },
+    verification_jobs: [],
+    source_events: [],
+    verification_rounds: [],
+    trace: {
+      source: {
+        job_id: "job-analyze-1",
+        job_type: "analyze",
+        job_status: "succeeded",
+        node_id: "node-finding-1",
+        job_node_id: "node-job-1",
+        canvas_id: CANVAS_ID,
+        at: "2026-12-23T08:00:00.000Z",
+      },
+      evidence: {
+        review: [
+          {
+            node_id: "node-review-1",
+            job_id: "job-review-1",
+            job_type: "review",
+            job_status: "succeeded",
+            outcome: "supports",
+            title: "独立复核确认目标校验缺失",
+            at: "2026-12-23T08:05:00.000Z",
+          },
+        ],
+        test: [],
+      },
+      rounds: overrides?.rounds ?? [],
+      intents: [],
+      hubs: [],
+      flow: {
+        nodes: [
+          { node_id: "node-finding-1", node_type: "finding", title: "Webhook SSRF", status: "open", role: null },
+          { node_id: "node-review-1", node_type: "fact", title: "独立复核事实", status: "supports", role: null },
+        ],
+        edges: [
+          {
+            edge_id: "edge-1",
+            from_node_id: "node-review-1",
+            to_node_id: "node-finding-1",
+            edge_type: "evidences",
+          },
+        ],
+      },
+      gaps: overrides?.gaps ?? ["missing_test"],
+      node_ids: ["node-finding-1", "node-review-1"],
+      edge_ids: ["edge-1"],
+    },
+  };
+}
+
+function makeDeliverySummary(overrides?: Partial<DeliverySummaryResponse>): DeliverySummaryResponse {
+  return {
+    generated_at: "2026-12-27T12:00:00.000Z",
+    scope: { mode: "project", project_id: PROJECT_ID, delivery_batch: "2026-W52" },
+    source_access: {
+      assets_readable: true,
+      findings_readable: true,
+      platform_ops_readable: true,
+    },
+    counts: {
+      total_tasks: 1,
+      period_compliant: 1,
+      baseline_matched: 1,
+      baseline_version_mismatch: 0,
+      baseline_object_mismatch: 0,
+      baseline_unverified_missing_version: 0,
+      baseline_unverified_missing_baseline: 0,
+      verdict_accepted: 1,
+      verdict_insufficient_evidence: 0,
+      verdict_not_satisfied: 0,
+      verdict_needs_human: 0,
+      verdict_in_progress: 0,
+      shared_blocker_still_blocked_tasks: 0,
+    },
+    available_batches: ["2026-W52"],
+    shared_blockers: [],
+    items: [
+      {
+        canvas_id: CANVAS_ID,
+        project_id: PROJECT_ID,
+        project_name: "Alpha",
+        title: "v2 达标且独立验收通过",
+        canvas_status: "active",
+        created_at: "2026-12-27T08:00:00Z",
+        delivery_batch: "2026-W52",
+        check_item_key: "sec-1",
+        expected_baseline: {
+          declared: true,
+          target_asset_id: "a1",
+          object_key: "spec-A.md",
+          target_version: "v2",
+          source: "task_contract_delivery",
+        },
+        declared_baseline: "v2",
+        context_asset_bindings: [],
+        actual_citation: {
+          asset_id: "a1",
+          logical_key: "spec-A.md",
+          version: 2,
+          version_label: "v2",
+          source: "report_citation",
+          source_id: "r1",
+          citations: [],
+        },
+        catalog_latest: {
+          asset_id: "a1",
+          logical_key: "spec-A.md",
+          current_version: 2,
+          newer_than_expected: false,
+        },
+        baseline_status: "matched",
+        baseline_reason: "结果引用 spec-A.md 的 v2。",
+        delivery_verdict: "accepted",
+        verdict_reason: "独立判据评审已通过全部判据。",
+        verdict_sources: [{ kind: "goal_review", id: "gr1", label: "独立判据评审", status: "satisfied" }],
+        period_compliant: true,
+        needs_human_reason: null,
+        latest_job_id: "j1",
+        latest_job_status: "succeeded",
+        automation_origin: null,
+      },
+    ],
+    truncated: false,
+    ...overrides,
+  };
+}
+
+function makeGoalAutopilotData(overrides?: Partial<ProjectGoalAutopilotResponse>): ProjectGoalAutopilotResponse {
+  return {
+    project_id: PROJECT_ID,
+    ui_mode: "waiting_human",
+    current_round: {
+      id: "round-1",
+      project_id: PROJECT_ID,
+      round_number: 2,
+      revision: 3,
+      goal_text: "完成认证与支付模块静态和动态安全审计",
+      max_dispatch_per_wake: 2,
+      status: "active",
+      autopilot_enabled: true,
+      sleep_reason_code: "waiting_human",
+      sleep_reason_detail: "等待人工确认生产测试窗口",
+      consecutive_no_progress: 0,
+      created_by: "admin",
+      updated_by: "admin",
+      created_at: "2026-12-27T10:00:00.000Z",
+      updated_at: "2026-12-27T10:00:00.000Z",
+    },
+    slots: {
+      project_limit: 2,
+      occupied_slots: 1,
+      free_slots: 1,
+      running_count: 0,
+      waiting_human_count: 1,
+      idle_count: 0,
+      completed_count: 1,
+      failed_count: 0,
+      paused_count: 0,
+      scheduled_count: 0,
+    },
+    in_flight_decision_job: null,
+    latest_decision_job: null,
+    platform_blocker: { active: false, cause_code: null, cause_label: null, detail: null },
+    waiting_human_tasks: [
+      {
+        canvas_id: CANVAS_ID,
+        title: "支付回调验签复核",
+        status: "waiting_human",
+        updated_at: "2026-12-27T10:15:00.000Z",
+      },
+    ],
+    latest_decision: null,
+    decisions: [
+      {
+        id: "dec-1",
+        project_id: PROJECT_ID,
+        goal_round_id: "round-1",
+        goal_revision: 3,
+        trigger_signal: "task_completed",
+        trigger_canvas_id: null,
+        decision_job_id: DECISION_JOB_ID,
+        decision_job_status: "succeeded",
+        decision_job_started_at: "2026-12-27T10:14:00.000Z",
+        decision_job_finished_at: "2026-12-27T10:15:00.000Z",
+        decision_job_error: null,
+        outcome: "dispatched",
+        reason_code: "dispatched",
+        reason_detail: "补位支付回调验签审计任务",
+        dispatched_canvas_ids: [CANVAS_ID],
+        dispatched_tasks: [{ canvas_id: CANVAS_ID, title: "支付回调验签复核" }],
+        created_at: "2026-12-27T10:15:00.000Z",
+      },
+    ],
+    messages: [],
+    past_rounds: [],
+    ...overrides,
+  };
+}
+
+async function setupDom(t: TestContext, url = `http://127.0.0.1/projects/${PROJECT_ID}/findings`) {
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
+    url,
+    pretendToBeVisual: true,
+  });
+  if (typeof dom.window.matchMedia !== "function") {
+    Object.defineProperty(dom.window, "matchMedia", {
+      configurable: true,
+      value: (query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }),
+    });
+  }
+  const globals: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    navigator: dom.window.navigator,
+    Element: dom.window.Element,
+    HTMLElement: dom.window.HTMLElement,
+    HTMLAnchorElement: dom.window.HTMLAnchorElement,
+    HTMLInputElement: dom.window.HTMLInputElement,
+    HTMLTextAreaElement: dom.window.HTMLTextAreaElement,
+    HTMLSelectElement: dom.window.HTMLSelectElement,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    matchMedia: dom.window.matchMedia.bind(dom.window),
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    InputEvent: dom.window.InputEvent,
+    MouseEvent: dom.window.MouseEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  for (const [k, v] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
+  }
+  const { createRoot } = await import("react-dom/client");
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  t.after(() => {
+    act(() => root.unmount());
+    dom.window.close();
+    for (const [k, desc] of previous) {
+      if (desc) Object.defineProperty(globalThis, k, desc);
+      else Reflect.deleteProperty(globalThis, k);
+    }
+  });
+  return { dom, container, root };
+}
+
+test("纯构建器满足 OpenUI 协议校验、领域 verdictLabel、无噪音与字节上限", () => {
+  // 1) Finding pending 且 0 轮 Verify：不输出证据缺口噪音，无死 findingId 按钮
+  const pendingDetail = makeFindingDetail({ verify_status: "pending", rounds: [], gaps: ["missing_test"] });
+  const pendingSrc = buildFindingEvidenceOpenUI(pendingDetail);
+  const pendingMd = buildFindingEvidenceMarkdown(pendingDetail);
+  assert.equal(validateOpenUIReportSource(pendingSrc).ok, true);
+  assert.ok(Buffer.byteLength(pendingSrc, "utf8") <= OPENUI_REPORT_MAX_BYTES);
+  assert.doesNotMatch(pendingSrc, /当前存在 .* 项证据缺口/);
+  assert.doesNotMatch(pendingMd, /## 当前证据缺口/);
+  assert.match(pendingSrc, /"待验证 · 高危"/);
+  assert.match(pendingSrc, /AttackPath\("证据链时序", "high", "",/);
+
+  // 2) Finding 已有验证轮次：正确展示证据缺口提醒
+  const roundDetail = makeFindingDetail({
+    verify_status: "inconclusive",
+    rounds: [
+      {
+        attempt: 1,
+        status: "completed",
+        outcome: "inconclusive",
+        proposed_verdict: "inconclusive",
+        summary: "缺少可复现报文",
+        missing: ["poc"],
+        verify_job_id: "job-verify-1",
+        at: "2026-12-23T08:10:00.000Z",
+        finished_at: "2026-12-23T08:12:00.000Z",
+      },
+    ],
+    gaps: ["missing_test"],
+  });
+  const roundSrc = buildFindingEvidenceOpenUI(roundDetail);
+  assert.equal(validateOpenUIReportSource(roundSrc).ok, true);
+  assert.match(roundSrc, /当前存在 1 项证据缺口/);
+  assert.match(buildFindingEvidenceMarkdown(roundDetail), /## 当前证据缺口/);
+
+  // 3) 交付核对简报：正常、空态、权限受限均合法，且使用领域 verdictLabel
+  const okSummary = makeDeliverySummary();
+  const okSrc = buildDeliverySummaryOpenUI(okSummary);
+  assert.equal(validateOpenUIReportSource(okSrc).ok, true);
+  assert.ok(Buffer.byteLength(okSrc, "utf8") <= OPENUI_REPORT_MAX_BYTES);
+  assert.match(okSrc, /"本期基线达标"/);
+  assert.doesNotMatch(okSrc, /"无已确认漏洞"/);
+
+  const emptySummary = makeDeliverySummary({
+    source_access: { assets_readable: false, findings_readable: false, platform_ops_readable: false },
+    counts: {
+      total_tasks: 0,
+      period_compliant: 0,
+      baseline_matched: 0,
+      baseline_version_mismatch: 0,
+      baseline_object_mismatch: 0,
+      baseline_unverified_missing_version: 0,
+      baseline_unverified_missing_baseline: 0,
+      verdict_accepted: 0,
+      verdict_insufficient_evidence: 0,
+      verdict_not_satisfied: 0,
+      verdict_needs_human: 0,
+      verdict_in_progress: 0,
+      shared_blocker_still_blocked_tasks: 0,
+    },
+    items: [],
+  });
+  const emptySrc = buildDeliverySummaryOpenUI(emptySummary);
+  assert.equal(validateOpenUIReportSource(emptySrc).ok, true);
+  assert.match(emptySrc, /"暂无活跃任务"/);
+  assert.match(emptySrc, /当前筛选范围内无交付任务/);
+  assert.match(emptySrc, /来源权限范围受限/);
+
+  // 4) Goal Autopilot 推进简报：保留完整 decision_job_id、使用模式徽标文案、无漏洞 severity 徽标
+  const goalData = makeGoalAutopilotData();
+  const goalSrc = buildGoalAutopilotOpenUI(goalData);
+  assert.equal(validateOpenUIReportSource(goalSrc).ok, true);
+  assert.ok(Buffer.byteLength(goalSrc, "utf8") <= OPENUI_REPORT_MAX_BYTES);
+  assert.match(goalSrc, /"等待人工处理"/);
+  assert.match(goalSrc, new RegExp(DECISION_JOB_ID));
+  assert.match(goalSrc, /AttackPath\("调度决策时序（旧 → 新）", "", "",/);
+  assert.match(buildGoalAutopilotMarkdown(goalData), /等待人工处理/);
+});
+
+test("renderOfflineInteractiveReportHtml 输出零外链 HTML、转义脚本标签并包含离线隐私提示", () => {
+  const openui = buildDeliverySummaryOpenUI(
+    makeDeliverySummary({
+      scope: { mode: "project", project_id: PROJECT_ID, delivery_batch: "批次</script><script>alert(1)" },
+    }),
+  );
+  const html = renderOfflineInteractiveReportHtml({
+    reportId: "delivery-summary-test",
+    title: "测试简报</script>",
+    version: 1,
+    generatedAt: "2026-12-27T12:00:00.000Z",
+    markdown: "# 测试简报",
+    openuiSource: openui,
+  });
+  assert.doesNotMatch(html, /<(script|link)[^>]+(src|href)=["']https?:\/\//i);
+  assert.doesNotMatch(html, /<\/script><script>alert\(1\)/i);
+  assert.match(html, /\\u003c\/script\\u003e/);
+  assert.match(html, /本地离线副本脱离服务端撤权，分享前请核对敏感信息/);
+  assert.match(html, /p\.verdictLabel \|\| SEV_LABEL\[v\] \|\| v/);
+});
+
+test("FindingDetailPanel 默认交互证据链无死按钮、支持引用跳转并可切换原始时间线", async (t) => {
+  const { container, root } = await setupDom(t, `http://127.0.0.1/projects/${PROJECT_ID}/findings?finding=${FINDING_ID}`);
+  const origFinding = api.finding;
+  const origShared = api.findingSharedAssets;
+  const origReports = api.findingReports;
+  t.after(() => {
+    api.finding = origFinding;
+    api.findingSharedAssets = origShared;
+    api.findingReports = origReports;
+  });
+
+  api.finding = async () => makeFindingDetail({ verify_status: "pending", rounds: [], gaps: ["missing_test"] });
+  api.findingSharedAssets = async () => ({
+    items: [],
+    result_revision: "a".repeat(64),
+    limit: 50,
+    offset: 0,
+    counts: { exact: 0, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+  });
+  api.findingReports = async () => [];
+
+  let currentLoc = "";
+  function LocationProbe() {
+    const loc = useLocation();
+    currentLoc = `${loc.pathname}${loc.search}`;
+    return null;
+  }
+
+  await act(async () => {
+    root.render(
+      createElement(
+        MemoryRouter,
+        { initialEntries: [`/projects/${PROJECT_ID}/findings`] },
+        createElement(LocationProbe),
+        createElement(
+          ConfirmDialogProvider,
+          null,
+          createElement(FindingDetailPanel, { findingId: FINDING_ID, onClose: () => {} }),
+        ),
+      ),
+    );
+  });
+
+  const body = document.body;
+  assert.match(body.textContent ?? "", /待验证 · 高危/);
+  assert.doesNotMatch(body.textContent ?? "", /当前存在 1 项证据缺口/);
+  assert.doesNotMatch(body.textContent ?? "", /打开漏洞/);
+
+  // 点击 node-review-1 引用触发路由导航到 traceUrl
+  const refBtn = [...body.querySelectorAll("button")].find((b) => b.textContent?.includes("node-review-1"));
+  assert.ok(refBtn, "应渲染证据节点引用按钮");
+  await act(async () => { refBtn.click(); });
+  assert.match(currentLoc, new RegExp(`focusNode=node-review-1`));
+
+  // 切换到原始时间线
+  const timelineTab = [...body.querySelectorAll('button[role="tab"]')].find((b) => b.textContent?.includes("原始时间线"));
+  assert.ok(timelineTab);
+  await act(async () => { timelineTab.click(); });
+  assert.match(body.textContent ?? "", /Fact \/ Intent 流向/);
+});
+
+test("ProjectDeliverySummaryPanel 切换交付简报保留 FilterBar、显示领域徽标并支持离线 HTML 下载", async (t) => {
+  const { dom, container, root } = await setupDom(t);
+  const origGet = deliveryAutomationApi.getProjectDeliverySummary;
+  const origClick = dom.window.HTMLAnchorElement.prototype.click;
+  const origCreateObj = URL.createObjectURL;
+  const origRevokeObj = URL.revokeObjectURL;
+
+  let createdBlob: Blob | null = null;
+  let downloadedName = "";
+  let revoked = false;
+  t.after(() => {
+    deliveryAutomationApi.getProjectDeliverySummary = origGet;
+    URL.createObjectURL = origCreateObj;
+    URL.revokeObjectURL = origRevokeObj;
+    dom.window.HTMLAnchorElement.prototype.click = origClick;
+  });
+
+  deliveryAutomationApi.getProjectDeliverySummary = async () => makeDeliverySummary();
+  URL.createObjectURL = (obj: Blob | MediaSource) => {
+    createdBlob = obj as Blob;
+    return "blob:http://127.0.0.1/test-delivery";
+  };
+  URL.revokeObjectURL = () => { revoked = true; };
+  dom.window.HTMLAnchorElement.prototype.click = function click(this: HTMLAnchorElement) {
+    downloadedName = this.download;
+  };
+
+  await act(async () => {
+    root.render(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(ProjectDeliverySummaryPanel, { projectId: PROJECT_ID }),
+      ),
+    );
+  });
+
+  assert.ok(container.querySelector('input[id="da-summary-search"]'), "明细模式下应展示 FilterBar");
+
+  const briefTab = [...container.querySelectorAll('button[role="tab"]')].find((b) => b.textContent?.includes("交付简报"));
+  assert.ok(briefTab);
+  await act(async () => { briefTab.click(); });
+
+  assert.ok(container.querySelector('input[id="da-summary-search"]'), "交付简报模式下 FilterBar 必须保持可见");
+  assert.match(container.textContent ?? "", /本期基线达标/);
+  assert.doesNotMatch(container.textContent ?? "", /无已确认漏洞/);
+
+  const exportBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("导出离线 HTML"));
+  assert.ok(exportBtn);
+  await act(async () => { exportBtn.click(); });
+  assert.equal(downloadedName, `delivery-summary-${PROJECT_ID.slice(0, 8)}.html`);
+  assert.ok(createdBlob);
+  const exportedHtml = await createdBlob!.text();
+  assert.match(exportedHtml, /本期基线达标/);
+  assert.match(exportedHtml, /本地离线副本脱离服务端撤权/);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(revoked, true);
+});
+
+test("GoalDecisionHistoryPanel 切换推进简报显示模式徽标，点击完整决策 Job ID 触发 onInspectJob", async (t) => {
+  const { dom, container, root } = await setupDom(t);
+  const inspected: string[] = [];
+
+  await act(async () => {
+    root.render(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(GoalDecisionHistoryPanel, {
+          projectId: PROJECT_ID,
+          data: makeGoalAutopilotData(),
+          onInspectJob: (jobId: string) => inspected.push(jobId),
+        }),
+      ),
+    );
+  });
+
+  assert.match(container.textContent ?? "", /近期调度记录/);
+  const briefTab = [...container.querySelectorAll('button[role="tab"]')].find((b) => b.textContent?.includes("推进简报"));
+  assert.ok(briefTab);
+  await act(async () => { briefTab.click(); });
+
+  assert.match(container.textContent ?? "", /等待人工处理/);
+  assert.doesNotMatch(container.textContent ?? "", /无已确认漏洞/);
+
+  const refBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes(DECISION_JOB_ID));
+  assert.ok(refBtn, "应展示完整 decision_job_id 供点击跳转");
+  await act(async () => { refBtn.click(); });
+  assert.deepEqual(inspected, [DECISION_JOB_ID]);
+});
+
+test("material.css 禁止嵌套双层模糊并为 .openui-inline-tabs 配置弱效果与透明降级", () => {
+  const cssPath = path.resolve(import.meta.dirname, "material.css");
+  const css = fs.readFileSync(cssPath, "utf8");
+  assert.match(
+    css,
+    /:is\(\.theme-drawer,\s*\.ds-goal-surface\)\s*:is\(\.openui-report-hero,\s*\.openui-report-card,\s*\.rpt-kpi-card\)[\s\S]*?backdrop-filter:\s*none;/,
+    "抽屉与目标条内嵌 OpenUI 卡片必须禁用第二层 backdrop-filter",
+  );
+  const weakMatches = css.match(/\.openui-inline-tabs/g) ?? [];
+  assert.ok(weakMatches.length >= 3, ".openui-inline-tabs 必须覆盖常态、弱效果与系统降级块");
+});
