@@ -91,6 +91,7 @@ const ROUTE_SCOPES: Record<string, string> = {
   "DELETE /projects/:id/knowledge/:itemId/human-review": "projects:write",
   "GET /projects/:id/knowledge/activity": "projects:read",
   "GET /projects/:id/skill-observability": "projects:read",
+  "GET /skill-observability": "projects:read",
   "GET /projects/:id/knowledge/receipts": "projects:read",
   "GET /projects/:id/knowledge/receipts/:receiptId": "projects:read",
   "GET /projects/:id/knowledge/:itemId": "projects:read",

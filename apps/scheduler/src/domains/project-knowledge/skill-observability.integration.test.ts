@@ -151,9 +151,20 @@ test("GET /projects/:id/skill-observability separates catalog scopes, denominato
 
       // 跨项目隔离与权限撤销
       assert.equal((await app.inject({ method: "GET", url: `/projects/${foreign.projectId}/skill-observability` })).statusCode, 403);
+      // 单项目 token 调用全局接口仅聚合自身项目
+      const scopedGlobalRes = await app.inject({ method: "GET", url: "/skill-observability" });
+      assert.equal(scopedGlobalRes.statusCode, 200, scopedGlobalRes.body);
+      assert.equal(scopedGlobalRes.json().scope, "global");
+      assert.equal(scopedGlobalRes.json().project_scope_summary.total_projects, 1);
+      assert.equal(scopedGlobalRes.json().job_counts.total_jobs, 3);
+
       actor = { ...actor!, scopes: ["projects:write"] };
       assert.equal((await app.inject({ method: "GET", url: `/projects/${pulled.projectId}/skill-observability` })).statusCode, 403);
+      assert.equal((await app.inject({ method: "GET", url: "/skill-observability" })).statusCode, 403);
       actor = { type: "api_token", id: "global", name: "global", projectId: null, scopes: ["projects:read"] };
+      const globalRes = await app.inject({ method: "GET", url: "/skill-observability" });
+      assert.equal(globalRes.statusCode, 200, globalRes.body);
+      assert.ok(globalRes.json().project_scope_summary.total_projects >= 2);
       assert.equal((await app.inject({ method: "GET", url: `/projects/${randomUUID()}/skill-observability` })).statusCode, 404);
     } finally {
       await app.close();

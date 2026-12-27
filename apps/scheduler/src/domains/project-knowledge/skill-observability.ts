@@ -10,6 +10,7 @@
  */
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import rateLimit from "@fastify/rate-limit";
 import {
   SkillObservabilityFiltersSchema,
   type JobPlatformApiCall,
@@ -32,6 +33,14 @@ import { sql } from "../../db.js";
 import { validationHttpError } from "../../http-validation-error.js";
 import { projectScopeAllows } from "../../project-scope.js";
 import type { KnowledgeDb } from "./types.js";
+import {
+  canReadGlobalSkillObservability,
+  isBrowseQueryAudit,
+  readGlobalSkillObservability,
+  readLiveCatalogEntries,
+  resolveSkillDisplayMeta,
+  type ObservabilityCatalogEntry,
+} from "./skill-observability-global.js";
 
 const ProjectIdSchema = z.string().uuid();
 const PROJECT_MEMORY_PREFIX = "project-memory:";
@@ -55,12 +64,6 @@ export const SKILL_OBSERVABILITY_DATA_NOTES: readonly string[] = Object.freeze([
   "历史审计缺少 returned_selectors 时，搜索命中与搜中未用保持未知（—）。",
   "平台 API 统计仅反映已落盘的异步审计记录；0 条表示暂无记录，未证实实际调用次数。",
 ]);
-
-function skillSourceKind(selector: string): "project" | "external" {
-  return selector.startsWith("project:") || selector.startsWith("project-skill:")
-    ? "project"
-    : "external";
-}
 
 function toIsoStringOrNull(value: string | Date | null | undefined): string | null {
   if (!value) return null;
@@ -192,8 +195,9 @@ const SIGNAL_PRIORITY: Record<SkillOptimizationSignal, number> = {
   pull_errors: 0,
   unhelpful_feedback: 1,
   high_drop_off: 2,
-  healthy: 3,
-  unused_in_catalog: 4,
+  evidence_insufficient: 3,
+  healthy: 4,
+  unused_in_catalog: 5,
 };
 
 export function isBusinessSkillSelector(selector: string): boolean {
@@ -311,6 +315,7 @@ export interface ProjectSkillObservabilityComputeInput {
   jobs: readonly ObservabilityJobInput[];
   usages: readonly ObservabilityUsageInput[];
   auditEvidence?: readonly ObservabilityAuditInput[];
+  catalogEntries?: readonly ObservabilityCatalogEntry[];
 }
 
 function ratioOrNull(numerator: number, denominator: number): number | null {
@@ -351,6 +356,9 @@ export function computeProjectSkillObservability(
   const seenMemoryUsage = new Set<string>();
   const businessPulledJobIds = new Set<string>();
   const observedGroupPulledJobIds = new Set<string>();
+  const feedbackJobIds = new Set<string>();
+  const adoptedJobIds = new Set<string>();
+  const unhelpfulJobIds = new Set<string>();
   let businessFeedbackRecorded = 0;
   let businessFeedbackUnknown = 0;
   let businessAdoptedConfirmed = 0;
@@ -370,8 +378,13 @@ export function computeProjectSkillObservability(
     }
     if (usage.feedback_json && typeof usage.feedback_json === "object") {
       businessFeedbackRecorded += 1;
+      feedbackJobIds.add(usage.job_id);
       if (usage.feedback_json.adopted === true) {
         businessAdoptedConfirmed += 1;
+        adoptedJobIds.add(usage.job_id);
+      }
+      if (isUnhelpfulFeedback(usage.feedback_json)) {
+        unhelpfulJobIds.add(usage.job_id);
       }
     } else {
       businessFeedbackUnknown += 1;
@@ -451,12 +464,14 @@ export function computeProjectSkillObservability(
     }
   }
 
-  // 逐 Skill 聚合：使用/搜索命中/搜中未用/反馈/拉取异常与确定性优化信号。
+  // 逐 Skill 聚合：使用/关键词搜索命中/目录浏览命中/搜中未用/反馈/拉取异常与确定性优化信号。
   interface SkillBucket {
     selector: string;
     searchHits: number;
+    browseHits: number;
     hasSearchEvidence: boolean;
     searchedJobs: Set<string>;
+    browsedJobs: Set<string>;
     pulledJobs: Set<string>;
     pullRequestJobs: Set<string>;
     pullRequests: number;
@@ -475,8 +490,10 @@ export function computeProjectSkillObservability(
       bucket = {
         selector,
         searchHits: 0,
+        browseHits: 0,
         hasSearchEvidence: false,
         searchedJobs: new Set(),
+        browsedJobs: new Set(),
         pulledJobs: new Set(),
         pullRequestJobs: new Set(),
         pullRequests: 0,
@@ -492,7 +509,17 @@ export function computeProjectSkillObservability(
     }
     return bucket;
   };
+  const catalogMap = new Map<string, ObservabilityCatalogEntry>();
+  for (const entry of input.catalogEntries ?? []) {
+    if (!isBusinessSkillSelector(entry.selector)) continue;
+    catalogMap.set(entry.selector, entry);
+    ensureSkill(entry.selector);
+  }
   let anySearchSelectorEvidence = false;
+  let anyBrowseSelectorEvidence = false;
+  const searchedJobIds = new Set<string>();
+  const browsedJobIds = new Set<string>();
+  const discoveredJobIds = new Set<string>();
   const knownAuthorizedSelectors = new Set<string>();
   const seenSkillUsageKeys = new Set<string>();
   for (const usage of input.usages) {
@@ -511,18 +538,36 @@ export function computeProjectSkillObservability(
     }
     bucket.lastUsedAt = maxIso(bucket.lastUsedAt, toIsoStringOrNull(usage.created_at));
   }
-  // 先收集 queryMatched 返回的已授权目录标识，再投影审计事件。
+  // 先收集 queryMatched 返回的已授权目录标识；严格区分关键词搜索与目录浏览。
   for (const row of auditRows) {
     if (row.action !== SKILL_AUDIT_ACTIONS.queryMatched) continue;
     const returned = readReturnedSelectors(row.after_json);
     if (returned === null) continue;
-    anySearchSelectorEvidence = true;
+    const isBrowse = isBrowseQueryAudit(row.after_json);
+    if (isBrowse) {
+      anyBrowseSelectorEvidence = true;
+      if (row.job_id) {
+        browsedJobIds.add(row.job_id);
+        discoveredJobIds.add(row.job_id);
+      }
+    } else {
+      anySearchSelectorEvidence = true;
+      if (row.job_id) {
+        searchedJobIds.add(row.job_id);
+        discoveredJobIds.add(row.job_id);
+      }
+    }
     for (const selector of new Set(returned)) {
       knownAuthorizedSelectors.add(selector);
       const bucket = ensureSkill(selector);
-      bucket.hasSearchEvidence = true;
-      bucket.searchHits += 1;
-      if (row.job_id) bucket.searchedJobs.add(row.job_id);
+      if (isBrowse) {
+        bucket.browseHits += 1;
+        if (row.job_id) bucket.browsedJobs.add(row.job_id);
+      } else {
+        bucket.hasSearchEvidence = true;
+        bucket.searchHits += 1;
+        if (row.job_id) bucket.searchedJobs.add(row.job_id);
+      }
     }
   }
   for (const row of auditRows) {
@@ -545,10 +590,12 @@ export function computeProjectSkillObservability(
   }
   const skillItems: SkillObservabilitySkillItem[] = [...skillBuckets.values()]
     .map((b) => {
+      const meta = resolveSkillDisplayMeta(b.selector, catalogMap);
       const pullCount = b.pullRequests > 0 ? b.pullRequests : b.dedupUsages;
       const pullCountSource: "exact" | "dedup" = b.pullRequests > 0 ? "exact" : "dedup";
       const allPulledJobs = new Set([...b.pulledJobs, ...b.pullRequestJobs]);
       const searchHitCount = anySearchSelectorEvidence ? b.searchHits : null;
+      const browseHitCount = anyBrowseSelectorEvidence ? b.browseHits : null;
       let searchedNotPulledCount: number | null = null;
       if (anySearchSelectorEvidence) {
         if (b.searchedJobs.size > 0) {
@@ -570,12 +617,23 @@ export function computeProjectSkillObservability(
         (pullCount === 0 || (searchedNotPulledCount ?? 0) / Math.max(1, b.searchedJobs.size || searchHitCount) >= 0.7)
       ) {
         signal = "high_drop_off";
+      } else if (pullCount === 0) {
+        signal = "unused_in_catalog";
+      } else if (
+        b.feedbackRecorded === 0 &&
+        !(searchHitCount !== null && searchHitCount > 0 && pullCount > 0)
+      ) {
+        signal = "evidence_insufficient";
       }
       return {
         selector: b.selector,
-        source_kind: skillSourceKind(b.selector),
+        display_name: meta.displayName,
+        source_name: meta.sourceName,
+        source_kind: meta.sourceKind,
         search_hit_count: searchHitCount,
+        browse_hit_count: browseHitCount,
         pull_count: pullCount,
+        dedup_pull_count: b.dedupUsages,
         pull_count_source: pullCountSource,
         pulled_jobs: allPulledJobs.size,
         searched_not_pulled_count: searchedNotPulledCount,
@@ -584,6 +642,7 @@ export function computeProjectSkillObservability(
         adopted_count: b.adoptedCount,
         feedback_recorded_count: b.feedbackRecorded,
         feedback_unhelpful_count: b.feedbackUnhelpful,
+        feedback_unrated_count: Math.max(0, b.dedupUsages - b.feedbackRecorded),
         last_used_at: b.lastUsedAt,
         optimization_signal: signal,
       };
@@ -593,7 +652,7 @@ export function computeProjectSkillObservability(
       if (pDiff !== 0) return pDiff;
       const aVol = (a.search_hit_count ?? 0) + a.pull_count;
       const bVol = (b.search_hit_count ?? 0) + b.pull_count;
-      return bVol - aVol || a.selector.localeCompare(b.selector);
+      return bVol - aVol || a.display_name.localeCompare(b.display_name);
     });
 
   const { summary: platformApiSummary } = aggregatePlatformApiCalls(auditRows);
@@ -659,6 +718,16 @@ export function computeProjectSkillObservability(
       client_read_confirmed_jobs: countOrUnknown(hasClientReadEvidence, clientReadConfirmedJobs.size),
       client_read_unknown_jobs: clientReadUnknownJobs,
     },
+    funnel: {
+      authorized_jobs: authorizedJobIds.size,
+      discovered_jobs: anySearchSelectorEvidence || anyBrowseSelectorEvidence ? discoveredJobIds.size : null,
+      searched_jobs: anySearchSelectorEvidence ? searchedJobIds.size : null,
+      browsed_jobs: anyBrowseSelectorEvidence ? browsedJobIds.size : null,
+      pulled_jobs: businessPulledJobIds.size,
+      feedback_jobs: feedbackJobIds.size,
+      adopted_jobs: adoptedJobIds.size,
+      unhelpful_jobs: unhelpfulJobIds.size,
+    },
     skill_items: skillItems,
     platform_api_summary: platformApiSummary,
     data_notes: [...SKILL_OBSERVABILITY_DATA_NOTES],
@@ -673,6 +742,7 @@ export function computeJobSkillObservability(input: {
   liveReadable: SkillObservabilityReadability;
   usages: readonly ObservabilityUsageInput[];
   auditEvidence?: readonly ObservabilityAuditInput[];
+  catalogEntries?: readonly ObservabilityCatalogEntry[];
 }): JobSkillObservabilitySummary {
   const authorized = isSkillCatalogAuthorized(input.job.agent_snapshot_json);
   const catalogScope = countSnapshotCatalogScope(input.job.agent_snapshot_json);
@@ -796,6 +866,10 @@ export function computeJobSkillObservability(input: {
       rec.lastAt = maxIso(rec.lastAt, rowAt);
     }
   }
+  const jobCatalogMap = new Map<string, ObservabilityCatalogEntry>();
+  for (const entry of input.catalogEntries ?? []) {
+    jobCatalogMap.set(entry.selector, entry);
+  }
   const jobStatusOrder: Record<JobSkillRecord["status"], number> = {
     adopted: 0,
     pulled: 1,
@@ -812,7 +886,7 @@ export function computeJobSkillObservability(input: {
       else if (r.pullDenied > 0) status = "denied";
       return {
         selector: r.selector,
-        source_kind: skillSourceKind(r.selector),
+        source_kind: resolveSkillDisplayMeta(r.selector, jobCatalogMap).sourceKind,
         search_hits: r.searchHits,
         pulled: r.pulled || r.pullRequests > 0,
         pull_requests: r.pullRequests,
@@ -880,34 +954,6 @@ export function computeJobSkillObservability(input: {
   };
 }
 
-async function readLiveExternalCatalog(
-  db: KnowledgeDb,
-  projectId: string,
-): Promise<{ sourceCount: number; moduleCount: number; liveReadable: SkillObservabilityReadability }> {
-  try {
-    const rows = await db<Array<{ module_count: number | string }>>`
-      SELECT COALESCE(jsonb_array_length(ss.catalog_json), 0)::int AS module_count
-      FROM skill_sources ss
-      LEFT JOIN project_skill_sources ps
-        ON ps.skill_source_id = ss.id AND ps.project_id = ${projectId}
-      WHERE ss.enabled = true
-        AND ss.trust_status = 'trusted'
-        AND COALESCE(ps.enabled, true) = true`;
-    let sourceCount = 0;
-    let moduleCount = 0;
-    for (const row of rows) {
-      const count = Number(row.module_count ?? 0);
-      if (Number.isSafeInteger(count) && count > 0) {
-        sourceCount += 1;
-        moduleCount += count;
-      }
-    }
-    return { sourceCount, moduleCount, liveReadable: true };
-  } catch {
-    return { sourceCount: 0, moduleCount: 0, liveReadable: "unknown" };
-  }
-}
-
 /** 只读加载项目级 Skill 观测统计（严格按 project_id 与筛选条件隔离）。 */
 export async function readProjectSkillObservability(
   db: KnowledgeDb,
@@ -930,7 +976,7 @@ export async function readProjectSkillObservability(
         AND i.status = 'active'
         AND v.revoked_at IS NULL
       GROUP BY i.kind`,
-    readLiveExternalCatalog(db, projectId),
+    readLiveCatalogEntries(db, projectId),
     db<Array<ObservabilityJobInput>>`
       SELECT id, type, transcript_uri, agent_snapshot_json
       FROM jobs
@@ -1006,6 +1052,7 @@ export async function readProjectSkillObservability(
     jobs,
     usages,
     auditEvidence,
+    catalogEntries: externalCatalog.entries,
   });
 }
 
@@ -1022,7 +1069,7 @@ export async function readJobSkillObservability(
 ): Promise<JobSkillObservabilitySummary> {
   const auditActions = [...Object.values(SKILL_AUDIT_ACTIONS), PLATFORM_API_CALLED_ACTION];
   const [externalCatalog, usages, auditRows] = await Promise.all([
-    readLiveExternalCatalog(db, projectId),
+    readLiveCatalogEntries(db, projectId),
     db<Array<ObservabilityUsageInput>>`
       SELECT job_id, attempt_id, selector, content_sha256, feedback_json, created_at
       FROM project_knowledge_usages
@@ -1066,6 +1113,7 @@ export async function readJobSkillObservability(
       error_code: row.error_code,
       at: row.at,
     })),
+    catalogEntries: externalCatalog.entries,
   });
 }
 
@@ -1103,37 +1151,62 @@ export async function readAuthorizedJobSkillObservability(
   return readJobSkillObservability(db, job, projectId).catch(() => null);
 }
 
-/** 注册项目级只读 Skill 观测统计路由（严守权限隔离与不可用返 503）。 */
+/** 注册项目级与全局只读 Skill 观测统计路由（封装级限流、严守权限隔离与不可用返 503）。 */
 export function registerSkillObservabilityRoutes(
   app: FastifyInstance,
   deps: { db?: KnowledgeDb } = {},
 ): void {
   const db = deps.db ?? sql;
-  app.get("/projects/:id/skill-observability", async (req, reply) => {
-    try {
-      const projectId = ProjectIdSchema.parse((req.params as { id: string }).id);
-      if (!canReadProjectSkillObservability(req.actor, projectId)) {
-        return reply.code(403).send({
-          error_code: "SKILL_OBSERVABILITY_SCOPE_DENIED",
-          error: "无权查看项目技能观测统计",
+  void app.register(async (rateLimited) => {
+    await rateLimited.register(rateLimit, { global: false });
+    const obsRateLimit = { config: { rateLimit: { max: 300, timeWindow: "1 minute" } } };
+
+    rateLimited.get("/skill-observability", obsRateLimit, async (req, reply) => {
+      try {
+        if (!canReadGlobalSkillObservability(req.actor)) {
+          return reply.code(403).send({
+            error_code: "SKILL_OBSERVABILITY_SCOPE_DENIED",
+            error: "无权查看全局技能观测统计",
+          });
+        }
+        const filters = SkillObservabilityFiltersSchema.parse(req.query ?? {});
+        return await readGlobalSkillObservability(db, req.actor?.projectId ?? null, filters);
+      } catch (error) {
+        const validation = validationHttpError(error);
+        if (validation) return reply.code(validation.statusCode).send(validation.body);
+        return reply.code(503).send({
+          error_code: "SKILL_OBSERVABILITY_UNAVAILABLE",
+          error: "技能观测统计暂时不可用（未知）",
         });
       }
-      const filters = SkillObservabilityFiltersSchema.parse(req.query ?? {});
-      const [project] = await db`SELECT id FROM projects WHERE id = ${projectId}`;
-      if (!project) {
-        return reply.code(404).send({
-          error_code: "SKILL_OBSERVABILITY_PROJECT_NOT_FOUND",
-          error: "项目不存在",
+    });
+
+    rateLimited.get("/projects/:id/skill-observability", obsRateLimit, async (req, reply) => {
+      try {
+        const projectId = ProjectIdSchema.parse((req.params as { id: string }).id);
+        if (!canReadProjectSkillObservability(req.actor, projectId)) {
+          return reply.code(403).send({
+            error_code: "SKILL_OBSERVABILITY_SCOPE_DENIED",
+            error: "无权查看项目技能观测统计",
+          });
+        }
+        const filters = SkillObservabilityFiltersSchema.parse(req.query ?? {});
+        const [project] = await db`SELECT id FROM projects WHERE id = ${projectId}`;
+        if (!project) {
+          return reply.code(404).send({
+            error_code: "SKILL_OBSERVABILITY_PROJECT_NOT_FOUND",
+            error: "项目不存在",
+          });
+        }
+        return await readProjectSkillObservability(db, projectId, filters);
+      } catch (error) {
+        const validation = validationHttpError(error);
+        if (validation) return reply.code(validation.statusCode).send(validation.body);
+        return reply.code(503).send({
+          error_code: "SKILL_OBSERVABILITY_UNAVAILABLE",
+          error: "技能观测统计暂时不可用（未知）",
         });
       }
-      return await readProjectSkillObservability(db, projectId, filters);
-    } catch (error) {
-      const validation = validationHttpError(error);
-      if (validation) return reply.code(validation.statusCode).send(validation.body);
-      return reply.code(503).send({
-        error_code: "SKILL_OBSERVABILITY_UNAVAILABLE",
-        error: "技能观测统计暂时不可用（未知）",
-      });
-    }
+    });
   });
 }
