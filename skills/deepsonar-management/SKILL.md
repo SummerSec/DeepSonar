@@ -68,7 +68,7 @@ python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" schema markdown   # GET /s
 - **全局与项目边界**：全局 `agent_cli: null` / `model: null` / `runtime_image_key: null` 表示不设全局覆写（系统底座）；`reasoning` 在 Credential `settings_config_json` 中配置。项目 RoleConfig 不接受 `agent_cli`、`model`、`runtime_image_key`，仅可通过非空 `sandbox_limits` 做受上限约束的资源覆盖。项目设置解析见 [接口契约](references/api.md#设置规则与项目-agent-授权)。
 - **保留独立字段**：`dsh_task_mode` 为 `standard` 或 `ptc`；更新 Prompt 不得重置上下文窗口、runtime knobs、工具/能力与配置文件。`platform_tools` 未声明项默认启用，`mark_job_done` 不可关闭。
 - **Finding 协议**：默认 CVSS 3.1（接受 3.1/4.0），UI 模式为 `hybrid` / `fixed`，`finding_protocol` 走设置顶层字段，不写进 `rules`。
-- **同步内置 Prompt**：`role-configs sync-builtin-prompts` 从所选 checkout 的 `database/schema.sql` 读取内置 Prompt，只替换全局 `instructions_markdown`；`--dry-run` 只报告差异，不更新项目覆盖或已冻结 Job。
+- **内置提示词基线**：内置角色只读基线随代码发版自动演进；`role-configs acknowledge-builtin <roleConfigId>` 标记已知悉基线更新（不改用户自定义），`role-configs reset-instructions <roleConfigId>` 将提示词层重置为默认 `append` 空值（保留工具、模块、模型等其他配置）。
 
 ## 推荐工作流：核对授权 → 配多模型 → 下发审计
 

@@ -20,6 +20,7 @@ export const RoleConfigPutBody = z.object({
     mcps: z.array(z.record(z.string(), z.unknown())).default([]),
     subagents: z.array(z.record(z.string(), z.unknown())).default([]),
     platform_tools: z.partialRecord(PlatformToolName, z.boolean()).default({}),
+    instructions_mode: z.enum(["append", "replace"]).default("append"),
     instructions_markdown: z.string().max(100_000).nullish(),
     runtime_image_key: z.string().nullish(),
     /** Project-only numeric sandbox resource overrides; capability flags stay server-owned. */

@@ -33,6 +33,12 @@ export function validateRoleConfigValues(
         error_code: SANDBOX_LIMITS_EXCEED_PLATFORM,
       };
     }
+    if (body.instructions_mode === "replace" && (typeof body.instructions_markdown !== "string" || body.instructions_markdown.trim().length === 0)) {
+      return {
+        error: "replace 模式下 instructions_markdown 不能为空；如需恢复内置默认请切换为 append 并留空",
+        error_code: "INSTRUCTIONS_REQUIRED_FOR_REPLACE",
+      };
+    }
     const knobsErr = validateRuntimeKnobOverride(body.runtime_knobs);
     if (knobsErr) return { error: knobsErr };
     const envErr = validateEnvVars(body.env_vars);

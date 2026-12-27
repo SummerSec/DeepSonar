@@ -84,6 +84,8 @@ export interface RoleRuntimeSnapshotResult {
   subagents: unknown[];
   role_description: string;
   instructions_markdown: string | null;
+  /** Builtin prompt baseline digest frozen when this Job was created (omitted for non-builtin roles). */
+  builtin_instructions_sha256?: string | null;
   /** Optional Hub-composed role profile frozen into this Job. */
   role_profile?: import("@deepsonar/shared-types").HubRoleDefinitionPayload;
   platform_tools: PlatformToolName[];

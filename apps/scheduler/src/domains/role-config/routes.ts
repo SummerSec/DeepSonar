@@ -18,6 +18,14 @@ import {
   parseSandboxLimitsOverride,
 } from "../role-runtime-snapshot/sandbox-limits.js";
 import { parseRuntimeKnobOverride } from "../../runtime-knobs.js";
+import { getBuiltinRoleInstructions, normalizeInstructionText } from "./builtin-instructions.js";
+import {
+  composeLayerInstructions,
+  hasBuiltinInstructionsUpdate,
+  hasCustomInstructions,
+  parseInstructionsMode,
+  resolveRoleEffectiveInstructions,
+} from "./instructions-composition.js";
 const RoleBody = z.object({
   name: z.string().regex(/^[a-z][a-z0-9_]{0,30}$/, "小写字母开头的标识符"),
   title: z.string().default(""),
@@ -87,14 +95,15 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
     roleId: string,
     projectId: string | null,
     body: z.infer<typeof RoleConfigPutBody>,
+    role: { name: string; builtin: boolean },
   ): Promise<{
     configId: string;
     dropped_fields: Array<{ field: string; reason: string }>;
     before_allow_model_catalog_passthrough: boolean;
   }> {
     const [existing] = projectId
-      ? await tx`SELECT id, version, allow_model_catalog_passthrough FROM role_configs WHERE role_id = ${roleId} AND project_id = ${projectId}`
-      : await tx`SELECT id, version, allow_model_catalog_passthrough FROM role_configs WHERE role_id = ${roleId} AND project_id IS NULL`;
+      ? await tx`SELECT id, version, allow_model_catalog_passthrough, instructions_mode, instructions_markdown, acknowledged_builtin_sha256, acknowledged_builtin_markdown FROM role_configs WHERE role_id = ${roleId} AND project_id = ${projectId}`
+      : await tx`SELECT id, version, allow_model_catalog_passthrough, instructions_mode, instructions_markdown, acknowledged_builtin_sha256, acknowledged_builtin_markdown FROM role_configs WHERE role_id = ${roleId} AND project_id IS NULL`;
     const dropped_fields: Array<{ field: string; reason: string }> = [];
     const persistModel = projectId ? null : body.model ?? null;
     // #697: RoleConfig 不再写入/授权 allow_model_catalog_passthrough（仅平台 env + 管理员项目设置）
@@ -103,6 +112,30 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
         field: "allow_model_catalog_passthrough",
         reason: "role_config_passthrough_retired_use_project_allowlist_or_env",
       });
+    }
+    const mode = parseInstructionsMode(body.instructions_mode);
+    const normalizedInstructions = normalizeInstructionText(body.instructions_markdown);
+    const persistInstructions = normalizedInstructions.length > 0 ? body.instructions_markdown ?? null : null;
+    const builtin = getBuiltinRoleInstructions(role.name, role.builtin);
+    const nextHasCustom = hasCustomInstructions(mode, persistInstructions);
+    const prevHasCustom = existing
+      ? hasCustomInstructions(
+        parseInstructionsMode(existing.instructions_mode),
+        existing.instructions_markdown as string | null | undefined,
+      )
+      : false;
+    // 内置角色编辑已自定义行时保留原 acknowledged_builtin_*，避免静默吞掉待知悉的内置基线更新提醒；
+    // 未自定义或首次从默认转为自定义时对齐当前基线；非内置角色恒为 NULL。
+    let acknowledgedSha256: string | null = null;
+    let acknowledgedMarkdown: string | null = null;
+    if (builtin) {
+      if (existing && prevHasCustom && nextHasCustom) {
+        acknowledgedSha256 = (existing.acknowledged_builtin_sha256 as string | null | undefined) ?? null;
+        acknowledgedMarkdown = (existing.acknowledged_builtin_markdown as string | null | undefined) ?? null;
+      } else {
+        acknowledgedSha256 = builtin.sha256;
+        acknowledgedMarkdown = builtin.markdown;
+      }
     }
     const row = {
       role_id: roleId,
@@ -122,7 +155,10 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
       platform_tools_json: body.platform_tools as never,
       sandbox_limits_json: parseSandboxLimitsOverride(body.sandbox_limits) as never,
       runtime_knobs_json: parseRuntimeKnobOverride(body.runtime_knobs) as never,
-      instructions_markdown: body.instructions_markdown ?? null,
+      instructions_mode: mode,
+      instructions_markdown: persistInstructions,
+      acknowledged_builtin_sha256: acknowledgedSha256,
+      acknowledged_builtin_markdown: acknowledgedMarkdown,
       runtime_image_key: projectId ? null : body.runtime_image_key ?? null,
     };
     let configId: string;
@@ -163,7 +199,7 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
     roleId: string,
     projectId: string | null,
     body: z.infer<typeof RoleConfigPutBody>,
-    role: { name: string; kind: "role" | "hub" | "system" },
+    role: { name: string; kind: "role" | "hub" | "system"; builtin: boolean },
   ): Promise<
     | {
       configId: string;
@@ -189,7 +225,10 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
           ...(validation.error_code ? { error_code: validation.error_code } : {}),
         };
       }
-      return await upsertRoleConfigInTx(tx, roleId, projectId, body);
+      return await upsertRoleConfigInTx(tx, roleId, projectId, body, {
+        name: role.name,
+        builtin: role.builtin,
+      });
     });
   }
 
@@ -198,12 +237,62 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
     configId: string,
     _actorProjectId: string | null = null,
   ): Promise<Record<string, unknown> | null> {
-    const [cfg] = await sql`SELECT * FROM role_configs WHERE id = ${configId}`;
+    const [cfg] = await sql`
+      SELECT rc.*, r.name AS _role_name, r.builtin AS _role_builtin
+      FROM role_configs rc
+      JOIN agent_roles r ON r.id = rc.role_id
+      WHERE rc.id = ${configId}`;
     if (!cfg) return null;
     const files = await sql`
       SELECT path, content, content_sha256 FROM role_config_files
       WHERE role_config_id = ${configId} ORDER BY path`;
+    const roleName = String(cfg._role_name);
+    const isBuiltin = Boolean(cfg._role_builtin);
+    const mode = parseInstructionsMode(cfg.instructions_mode);
+    const instructionsMarkdown = (cfg.instructions_markdown as string | null | undefined) ?? null;
+    const acknowledgedSha256 = isBuiltin
+      ? (cfg.acknowledged_builtin_sha256 as string | null | undefined) ?? null
+      : null;
+    const acknowledgedMarkdown = isBuiltin
+      ? (cfg.acknowledged_builtin_markdown as string | null | undefined) ?? null
+      : null;
+    const builtin = getBuiltinRoleInstructions(roleName, isBuiltin);
+    const hasBuiltinUpdate = hasBuiltinInstructionsUpdate({
+      isBuiltin,
+      roleName,
+      instructionsMode: mode,
+      instructionsMarkdown,
+      acknowledgedBuiltinSha256: acknowledgedSha256,
+    });
+    let effectiveInstructions: string | null;
+    if (cfg.project_id) {
+      const [globalCfg] = await sql`
+        SELECT instructions_mode, instructions_markdown
+        FROM role_configs
+        WHERE role_id = ${cfg.role_id} AND project_id IS NULL`;
+      effectiveInstructions = resolveRoleEffectiveInstructions({
+        roleName,
+        isBuiltin,
+        globalConfig: globalCfg
+          ? {
+            instructions_mode: globalCfg.instructions_mode as string | null,
+            instructions_markdown: globalCfg.instructions_markdown as string | null,
+          }
+          : null,
+        projectConfig: {
+          instructions_mode: mode,
+          instructions_markdown: instructionsMarkdown,
+        },
+      }).effective;
+    } else {
+      effectiveInstructions = composeLayerInstructions(builtin?.markdown ?? null, {
+        instructions_mode: mode,
+        instructions_markdown: instructionsMarkdown,
+      });
+    }
     const view = { ...cfg } as Record<string, unknown>;
+    delete view._role_name;
+    delete view._role_builtin;
     if (cfg.project_id) { delete view.agent_cli; delete view.model; }
     return {
       ...view,
@@ -211,6 +300,14 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
       allow_model_catalog_passthrough: false,
       context_window_tokens: cfg.context_window_tokens == null ? null : Number(cfg.context_window_tokens),
       runtime_image_key: cfg.project_id ? null : cfg.runtime_image_key ?? null,
+      instructions_mode: mode,
+      instructions_markdown: instructionsMarkdown,
+      builtin_instructions_markdown: builtin?.markdown ?? null,
+      builtin_instructions_sha256: builtin?.sha256 ?? null,
+      acknowledged_builtin_sha256: acknowledgedSha256,
+      acknowledged_builtin_markdown: acknowledgedMarkdown,
+      has_builtin_update: hasBuiltinUpdate,
+      effective_instructions_markdown: effectiveInstructions,
       config_files: files,
     };
   }
@@ -455,11 +552,12 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
       });
     }
     const body = RoleConfigPutBody.parse(req.body);
-    const [role] = await sql`SELECT id, name, kind FROM agent_roles WHERE id = ${roleId}`;
+    const [role] = await sql`SELECT id, name, kind, builtin FROM agent_roles WHERE id = ${roleId}`;
     if (!role) return reply.code(404).send({ error: "role not found" });
     const mutation = await mutateRoleConfig(roleId, null, body, {
       name: role.name as string,
       kind: role.kind as "role" | "hub" | "system",
+      builtin: Boolean(role.builtin),
     });
     if ("error" in mutation) {
       return reply.code(mutation.statusCode).send({
@@ -543,11 +641,12 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
     const body = RoleConfigPutBody.omit({ agent_cli: true, model: true }).parse(req.body);
     const [p] = await sql`SELECT id FROM projects WHERE id = ${id}`;
     if (!p) return reply.code(404).send({ error: "project not found" });
-    const [role] = await sql`SELECT id, name, kind FROM agent_roles WHERE id = ${roleId}`;
+    const [role] = await sql`SELECT id, name, kind, builtin FROM agent_roles WHERE id = ${roleId}`;
     if (!role) return reply.code(404).send({ error: "role not found" });
     const mutation = await mutateRoleConfig(roleId, id, body, {
       name: role.name as string,
       kind: role.kind as "role" | "hub" | "system",
+      builtin: Boolean(role.builtin),
     });
     if ("error" in mutation) {
       return reply.code(mutation.statusCode).send({
@@ -585,6 +684,103 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
       dropped_fields: mutation.dropped_fields,
       ...(upsert_warnings.length > 0 ? { upsert_warnings } : {}),
     };
+  });
+
+  app.post("/role-configs/:id/acknowledge-builtin", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (rejectUnlessUuid(reply, id, INVALID_ROLE_CONFIG_ID)) return;
+    const actorProjectId = req.actor?.projectId ?? null;
+    const [row] = await sql`
+      SELECT rc.id, rc.project_id, rc.role_id, r.name AS role_name, r.builtin AS role_builtin
+      FROM role_configs rc
+      JOIN agent_roles r ON r.id = rc.role_id
+      WHERE rc.id = ${id}`;
+    if (!row) return reply.code(404).send({ error: "RoleConfig not found" });
+    if (actorProjectId && (!row.project_id || String(row.project_id) !== actorProjectId)) {
+      return reply.code(403).send({
+        error: "project-scoped actors may only acknowledge RoleConfigs in their own project",
+        error_code: "PROJECT_SCOPE_FORBIDDEN",
+      });
+    }
+    const builtin = getBuiltinRoleInstructions(String(row.role_name), Boolean(row.role_builtin));
+    if (!builtin) {
+      return reply.code(400).send({
+        error: "非内置角色没有平台内置提示词基线",
+        error_code: "BUILTIN_BASELINE_NOT_FOUND",
+      });
+    }
+    await sql.begin(async (txRaw) => {
+      const tx = txRaw as unknown as typeof sql;
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
+      await tx`
+        UPDATE role_configs
+        SET acknowledged_builtin_sha256 = ${builtin.sha256},
+            acknowledged_builtin_markdown = ${builtin.markdown},
+            version = version + 1,
+            updated_at = now()
+        WHERE id = ${id}`;
+    });
+    await audit(req, {
+      action: "role_config.acknowledge_builtin",
+      resourceType: "role_config",
+      resourceId: id,
+      projectId: row.project_id ? String(row.project_id) : undefined,
+      after: {
+        role: row.role_name,
+        acknowledged_builtin_sha256: builtin.sha256,
+      },
+    });
+    return await roleConfigView(id, actorProjectId);
+  });
+
+  app.post("/role-configs/:id/reset-instructions", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (rejectUnlessUuid(reply, id, INVALID_ROLE_CONFIG_ID)) return;
+    const actorProjectId = req.actor?.projectId ?? null;
+    const [row] = await sql`
+      SELECT rc.id, rc.project_id, rc.role_id, r.name AS role_name, r.builtin AS role_builtin
+      FROM role_configs rc
+      JOIN agent_roles r ON r.id = rc.role_id
+      WHERE rc.id = ${id}`;
+    if (!row) return reply.code(404).send({ error: "RoleConfig not found" });
+    if (actorProjectId && (!row.project_id || String(row.project_id) !== actorProjectId)) {
+      return reply.code(403).send({
+        error: "project-scoped actors may only reset RoleConfigs in their own project",
+        error_code: "PROJECT_SCOPE_FORBIDDEN",
+      });
+    }
+    const builtin = getBuiltinRoleInstructions(String(row.role_name), Boolean(row.role_builtin));
+    if (!builtin) {
+      return reply.code(400).send({
+        error: "非内置角色没有平台内置提示词基线",
+        error_code: "BUILTIN_BASELINE_NOT_FOUND",
+      });
+    }
+    await sql.begin(async (txRaw) => {
+      const tx = txRaw as unknown as typeof sql;
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
+      await tx`
+        UPDATE role_configs
+        SET instructions_mode = 'append',
+            instructions_markdown = NULL,
+            acknowledged_builtin_sha256 = ${builtin.sha256},
+            acknowledged_builtin_markdown = ${builtin.markdown},
+            version = version + 1,
+            updated_at = now()
+        WHERE id = ${id}`;
+    });
+    await audit(req, {
+      action: "role_config.reset_instructions",
+      resourceType: "role_config",
+      resourceId: id,
+      projectId: row.project_id ? String(row.project_id) : undefined,
+      after: {
+        role: row.role_name,
+        instructions_mode: "append",
+        acknowledged_builtin_sha256: builtin.sha256,
+      },
+    });
+    return await roleConfigView(id, actorProjectId);
   });
 
   app.delete("/projects/:id/role-configs/:roleId", async (req, reply) => {

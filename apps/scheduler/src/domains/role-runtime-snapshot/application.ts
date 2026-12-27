@@ -80,6 +80,7 @@ export {
 } from "./runtime-image-boundary-policy.js";
 import { freezePiExtensions, observationalMemoryConfig } from "../../pi-extensions.js";
 import { parseRuntimeKnobOverride } from "../../runtime-knobs.js";
+import { resolveRoleEffectiveInstructions } from "../role-config/instructions-composition.js";
 import {
   assertAgentCliAllowlisted,
   assertCredentialAllowlisted,
@@ -332,7 +333,7 @@ async function resolveAgentSnapshotForJobUnchecked(
   options?: { existingCredentialId?: string | null; existingJobId?: string | null; runtimeImageKey?: string | null; agentCli?: string | null; provider?: string | null; modelRef?: string | null; modelRequirements?: Record<string, unknown> | null; runtimeProfile?: import("@deepsonar/shared-types").RuntimeProfileOverridePayload | null; taskPromptOverride?: string | null; roleDefinition?: import("@deepsonar/shared-types").HubRoleDefinitionPayload | null; baseRoleName?: string | null; languageServerCapabilityId?: string | null; cliCapabilityIds?: readonly string[] | null; piExtensionIds?: readonly string[] | null },
 ): Promise<RoleRuntimeSnapshotResult> {
   const roleName = roleNameForJobType(jobType);
-  const [role] = (await db`SELECT id, name, description, kind, ui_color, project_id
+  const [role] = (await db`SELECT id, name, description, kind, builtin, ui_color, project_id
     FROM agent_roles
     WHERE name = ${roleName}
       AND (project_id IS NULL OR project_id = ${projectId})
@@ -358,9 +359,25 @@ async function resolveAgentSnapshotForJobUnchecked(
   if (roleDefinition && taskPromptOverride) {
     throw new Error("role_definition and role_prompt are mutually exclusive");
   }
+  const composedInstructions = resolveRoleEffectiveInstructions({
+    roleName,
+    isBuiltin: role.builtin === true,
+    globalConfig: globalCfg
+      ? {
+        instructions_mode: globalCfg.instructions_mode as string | null | undefined,
+        instructions_markdown: globalCfg.instructions_markdown as string | null | undefined,
+      }
+      : null,
+    projectConfig: projectCfg
+      ? {
+        instructions_mode: projectCfg.instructions_mode as string | null | undefined,
+        instructions_markdown: projectCfg.instructions_markdown as string | null | undefined,
+      }
+      : null,
+  });
   const effectiveInstructions = roleDefinition?.instructions_markdown
     || taskPromptOverride
-    || (cfg?.instructions_markdown as string | null | undefined);
+    || composedInstructions.effective;
   const identity = roleIdentityForProjectPolicy(parseProjectImagePolicy(undefined), projectCfg, globalCfg);
   const hubCli = typeof options?.agentCli === "string" && options.agentCli.trim() ? options.agentCli.trim() : null;
   const preferredAgentCli = agentAllowlist.default_agent_cli ?? identity.agent_cli;
@@ -770,6 +787,9 @@ async function resolveAgentSnapshotForJobUnchecked(
     subagents: (cfg?.subagents_json as unknown[]) ?? [],
     role_description: roleDefinition?.description ?? (role.description as string) ?? roleName,
     instructions_markdown: withRuntimeTestToolchainPolicy(governedRoleName, effectiveInstructions ?? null, runtimeImage.image_key),
+    ...(composedInstructions.builtinSha256
+      ? { builtin_instructions_sha256: composedInstructions.builtinSha256 }
+      : {}),
     ...(roleDefinition ? { role_profile: roleDefinition } : {}),
     platform_tools: platformTools as PlatformToolName[],
     context_window_tokens: contextWindowTokens,

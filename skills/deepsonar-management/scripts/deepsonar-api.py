@@ -739,86 +739,6 @@ def _schema_cmd(pos, f):
     raise ApiError(f"未知 schema 格式: {kind}（openapi|summary|markdown）")
 
 
-def _builtin_prompt_templates(schema_path: Path) -> Dict[str, str]:
-    """从空库基线提取内置 RoleConfig Prompt，避免线上同步维护第二份模板。"""
-    if not schema_path.is_file():
-        raise ApiError(f"schema 文件不存在: {schema_path}")
-    # newline="" 保留 Windows CRLF；Scheduler 基线执行时同样保留文件原字节。
-    with schema_path.open("r", encoding="utf-8", newline="") as fh:
-        text = fh.read()
-    pairs = re.findall(
-        r"\('([a-z][a-z0-9_]*)',\s*\$instructions\$(.*?)\$instructions\$\)",
-        text,
-        flags=re.DOTALL,
-    )
-    # 保留 dollar-quoted 文本的原始换行，使全新数据库与线上同步得到完全相同的 Prompt 哈希。
-    templates = {name: prompt for name, prompt in pairs}
-    expected = {"explore", "analyze", "review", "test", "code", "audit", "hub_reason", "verify", "report", "goal_dispatcher"}
-    missing = sorted(expected - templates.keys())
-    if missing:
-        raise ApiError(f"schema 缺少内置 Prompt: {', '.join(missing)}")
-    return templates
-
-
-def _role_config_put_body(cfg: dict, instructions: str) -> dict:
-    """按当前全局 GET→PUT 契约只替换 Prompt；缺字段时拒绝，不猜测运行配置。"""
-    try:
-        return {
-            "agent_cli": cfg["agent_cli"],
-            "dsh_task_mode": cfg["dsh_task_mode"],
-            "model": cfg["model"],
-            "allow_model_catalog_passthrough": cfg["allow_model_catalog_passthrough"],
-            "context_window_tokens": cfg["context_window_tokens"],
-            "env_keys": cfg["env_keys"],
-            "env_vars": cfg["env_vars_json"],
-            "modules": cfg["modules_json"],
-            "skills": cfg["skills_json"],
-            "commands": cfg["commands_json"],
-            "mcps": cfg["mcps_json"],
-            "subagents": cfg["subagents_json"],
-            "platform_tools": cfg["platform_tools_json"],
-            "instructions_markdown": instructions,
-            "runtime_image_key": cfg["runtime_image_key"],
-            "sandbox_limits": cfg["sandbox_limits_json"],
-            "runtime_knobs": cfg["runtime_knobs_json"],
-            "config_files": [
-                {"path": item["path"], "content": item["content"]}
-                for item in cfg["config_files"]
-            ],
-        }
-    except KeyError as error:
-        raise ApiError(f"全局 RoleConfig GET 缺少字段 {error.args[0]}；拒绝猜测配置，请核对当前 API 契约") from error
-
-
-def _role_configs_sync_builtin_prompts(_pos, f):
-    """从 database/schema.sql 同步全局内置 Prompt；不覆盖其它 RoleConfig 字段。"""
-    default_schema = Path(__file__).resolve().parents[3] / "database" / "schema.sql"
-    schema_path = Path(str(f.get("schema") or default_schema)).resolve()
-    templates = _builtin_prompt_templates(schema_path)
-    configs = call("GET", "/role-configs/global") or []
-    by_name = {str(cfg.get("role_name")): cfg for cfg in configs}
-    missing_online = sorted(set(templates) - set(by_name))
-    if missing_online:
-        raise ApiError(f"线上缺少全局内置 RoleConfig: {', '.join(missing_online)}")
-
-    dry_run = bool(f.get("dry-run"))
-    results = []
-    for role_name, instructions in templates.items():
-        cfg = by_name[role_name]
-        before = str(cfg.get("instructions_markdown") or "")
-        changed = before != instructions
-        if not dry_run and changed:
-            role_id = need(cfg.get("role_id"), f"线上 {role_name}.role_id")
-            call("PUT", f"/role-configs/global/{role_id}", _role_config_put_body(cfg, instructions))
-        results.append({
-            "role": role_name,
-            "changed": changed,
-            "current_prompt_sha256": hashlib.sha256(before.encode("utf-8")).hexdigest(),
-            "prompt_sha256": hashlib.sha256(instructions.encode("utf-8")).hexdigest(),
-        })
-    return {"ok": True, "dry_run": dry_run, "schema": str(schema_path), "roles": results}
-
-
 def _p0(pos, name):
     return need(pos[0] if len(pos) > 0 else None, name)
 
@@ -996,7 +916,10 @@ COMMANDS = {
             None if (f.get("image-key") in (None, "", "null", "base", "system"))
             else f.get("image-key")
         )}),
-    "role-configs.sync-builtin-prompts": _role_configs_sync_builtin_prompts,
+    "role-configs.acknowledge-builtin": lambda pos, f: call(
+        "POST", f"/role-configs/{_p0(pos, 'roleConfigId')}/acknowledge-builtin"),
+    "role-configs.reset-instructions": lambda pos, f: call(
+        "POST", f"/role-configs/{_p0(pos, 'roleConfigId')}/reset-instructions"),
     "role-configs.list": lambda pos, f: call("GET", f"/projects/{_p0(pos, 'projectId')}/role-configs"),
     "role-configs.put": lambda pos, f: call(
         "PUT", f"/projects/{_p0(pos, 'projectId')}/role-configs/{_p1(pos, 'roleId')}",

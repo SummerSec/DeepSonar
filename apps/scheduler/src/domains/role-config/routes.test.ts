@@ -34,7 +34,7 @@ function assertClientError(
 
 test("RoleConfig path params reject non-UUID values before SQL", async () => {
   await withApp(async (app) => {
-    const cases: Array<{ method: "PUT" | "PATCH" | "DELETE" | "GET"; url: string; payload?: unknown; errorCode: string }> = [
+    const cases: Array<{ method: "POST" | "PUT" | "PATCH" | "DELETE" | "GET"; url: string; payload?: unknown; errorCode: string }> = [
       { method: "PUT", url: `/role-configs/global/${INVALID_NAME}`, payload: {}, errorCode: INVALID_ROLE_ID.error_code },
       { method: "PUT", url: `/projects/${VALID_UUID}/role-configs/${INVALID_NAME}`, payload: {}, errorCode: INVALID_ROLE_ID.error_code },
       { method: "PUT", url: `/projects/${INVALID_NAME}/role-configs/${VALID_UUID}`, payload: {}, errorCode: "INVALID_ID" },
@@ -42,6 +42,8 @@ test("RoleConfig path params reject non-UUID values before SQL", async () => {
       { method: "DELETE", url: `/projects/${INVALID_NAME}/role-configs/${VALID_UUID}`, errorCode: "INVALID_ID" },
       { method: "PATCH", url: `/role-configs/${INVALID_NAME}/agent-cli`, payload: { agent_cli: "claude-code" }, errorCode: INVALID_ROLE_CONFIG_ID.error_code },
       { method: "PATCH", url: `/role-configs/${INVALID_NAME}/runtime-image`, payload: { runtime_image_key: null }, errorCode: INVALID_ROLE_CONFIG_ID.error_code },
+      { method: "POST", url: `/role-configs/${INVALID_NAME}/acknowledge-builtin`, errorCode: INVALID_ROLE_CONFIG_ID.error_code },
+      { method: "POST", url: `/role-configs/${INVALID_NAME}/reset-instructions`, errorCode: INVALID_ROLE_CONFIG_ID.error_code },
       { method: "GET", url: `/projects/${INVALID_NAME}/role-configs`, errorCode: "INVALID_ID" },
       { method: "PATCH", url: `/agent-roles/${INVALID_NAME}`, payload: { title: "x" }, errorCode: INVALID_ROLE_ID.error_code },
       { method: "DELETE", url: `/agent-roles/${INVALID_NAME}`, errorCode: INVALID_ROLE_ID.error_code },

@@ -32,7 +32,7 @@ function snapshotDb(input: {
     const sql = strings.join("?");
     input.queries?.push(sql);
     if (sql.includes("FROM agent_roles")) {
-      return [input.role ?? { id: "role-audit", name: "audit", description: "audit", kind: "role", ui_color: "#f59e0b" }];
+      return [input.role ?? { id: "role-audit", name: "audit", description: "audit", kind: "role", builtin: true, ui_color: "#f59e0b" }];
     }
     if (sql.includes("FROM projects")) {
       return [{ config_json: input.projectConfig }];
@@ -972,4 +972,71 @@ test("Job freezes raw credential binding independently of the selected role mode
     bindings.push(snapshot.gateway_provider_binding);
   }
   assert.deepEqual(bindings[0], bindings[1]);
+});
+
+test("#1888 snapshot composes builtin baseline with global and project instruction layers", async () => {
+  const { BUILTIN_ROLE_INSTRUCTION_SHA256, BUILTIN_ROLE_INSTRUCTIONS } = await import("../role-config/builtin-instructions.js");
+  const baseGlobal = { id: "g-1", version: 2, agent_cli: "pi", model: null, modules_json: [] };
+  const cred = {
+    id: "cred-1888", name: "syn", provider: "anthropic", status: "active", project_id: null,
+    agent_cli: "pi", public_metadata_json: {}, meta_json: {},
+    settings_config_json: { provider: "anthropic", models: [{ id: "m-1" }] },
+  };
+
+  // 默认未自定义：自动使用代码内置基线并记录 builtin_instructions_sha256
+  const defaultSnap = await resolveAgentSnapshotForJob(
+    snapshotDb({
+      globalCfg: { ...baseGlobal, instructions_mode: "append", instructions_markdown: null },
+      projectCfg: undefined,
+      credential: cred,
+    }),
+    "project-1",
+    "audit",
+  );
+  assert.ok((defaultSnap.instructions_markdown ?? "").includes(BUILTIN_ROLE_INSTRUCTIONS.audit));
+  assert.equal(defaultSnap.builtin_instructions_sha256, BUILTIN_ROLE_INSTRUCTION_SHA256.audit);
+
+  // 全局 append + 项目 append：顺序叠加
+  const appendAppend = await resolveAgentSnapshotForJob(
+    snapshotDb({
+      globalCfg: { ...baseGlobal, instructions_mode: "append", instructions_markdown: "GLOBAL_EXTRA" },
+      projectCfg: { id: "p-1", version: 3, instructions_mode: "append", instructions_markdown: "PROJECT_EXTRA", modules_json: [] },
+      credential: cred,
+    }),
+    "project-1",
+    "audit",
+  );
+  const textAA = appendAppend.instructions_markdown ?? "";
+  assert.ok(textAA.indexOf("### 长期职责") >= 0);
+  assert.ok(textAA.indexOf("GLOBAL_EXTRA") > textAA.indexOf("### 长期职责"));
+  assert.ok(textAA.indexOf("PROJECT_EXTRA") > textAA.indexOf("GLOBAL_EXTRA"));
+
+  // 项目 replace：仅保留项目层
+  const projectReplace = await resolveAgentSnapshotForJob(
+    snapshotDb({
+      globalCfg: { ...baseGlobal, instructions_mode: "append", instructions_markdown: "GLOBAL_EXTRA" },
+      projectCfg: { id: "p-1", version: 4, instructions_mode: "replace", instructions_markdown: "ONLY_PROJECT", modules_json: [] },
+      credential: cred,
+    }),
+    "project-1",
+    "audit",
+  );
+  const textPR = projectReplace.instructions_markdown ?? "";
+  assert.ok(textPR.includes("ONLY_PROJECT"));
+  assert.equal(textPR.includes("GLOBAL_EXTRA"), false);
+  assert.equal(textPR.includes("### 长期职责"), false);
+
+  // 非内置角色：无 builtin_instructions_sha256，仅使用自定义正文
+  const nonBuiltin = await resolveAgentSnapshotForJob(
+    snapshotDb({
+      role: { id: "role-custom", name: "custom_role", description: "custom", kind: "role", builtin: false, ui_color: "#f59e0b" },
+      globalCfg: { ...baseGlobal, instructions_mode: "replace", instructions_markdown: "CUSTOM_ONLY" },
+      projectCfg: undefined,
+      credential: cred,
+    }),
+    "project-1",
+    "custom_role",
+  );
+  assert.ok((nonBuiltin.instructions_markdown ?? "").includes("CUSTOM_ONLY"));
+  assert.equal(nonBuiltin.builtin_instructions_sha256, undefined);
 });
