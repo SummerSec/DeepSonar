@@ -1,4 +1,9 @@
-import type { OpenSandboxClient, OpenSandboxConnection, OpenSandboxCreateInput } from "@deepsonar/runtime-sandbox";
+import {
+  WorkerPlaneNoCapacityError,
+  type OpenSandboxClient,
+  type OpenSandboxConnection,
+  type OpenSandboxCreateInput,
+} from "@deepsonar/runtime-sandbox";
 import type { DispatchableWorker } from "./model.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 import {
@@ -80,12 +85,13 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
   }
 
   return {
+    managesOutboundCreateFence: true,
     async create(input) {
       const requireLocal = createNeedsLocalWorker(input);
       const jobId = input.metadata["deepsonar.job"];
       const attemptId = input.metadata["deepsonar.attempt"];
       const claimed = await claimWorker({ requireLocal, now: options.now?.(), jobId, attemptId });
-      if (!claimed) throw new Error("WORKER_PLANE_NO_CAPACITY");
+      if (!claimed) throw new WorkerPlaneNoCapacityError();
       if (jobId && attemptId) {
         if (attemptedCreateWorkers.size >= 1024) {
           const oldest = attemptedCreateWorkers.keys().next().value;
@@ -97,7 +103,9 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
       try {
         const client = clientFor(claimed);
         if (!client) throw new Error(`WORKER_PLANE_API_KEY_MISSING: ${claimed.id}`);
-        const session = await client.create(input);
+        const { onBeforeOutboundCreate, ...outboundInput } = input;
+        onBeforeOutboundCreate?.();
+        const session = await client.create(outboundInput);
         try {
           await finalizeLease({
             reservationId: claimed.reservationId,

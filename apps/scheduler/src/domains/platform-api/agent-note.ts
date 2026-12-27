@@ -80,11 +80,19 @@ export function buildSkillCatalogNote(
   return "当前未授权 pull_skill，先核对返回条目的 description 仅作编排参考，继续当前任务。";
 }
 
-export function buildPullSkillNote(allowedOperationIds: readonly string[], hasUsageRef = true): string {
+export function buildPullSkillNote(
+  allowedOperationIds: readonly string[],
+  hasUsageRef = true,
+  options?: { readonly requiredSkillCount?: number },
+): string {
+  const requiredCount = options?.requiredSkillCount ?? 0;
+  const requiredPrefix = requiredCount > 0 && allowedOperationIds.includes("pull_skill")
+    ? `本 Skill 声明了 ${requiredCount} 个同源关联前置 Skill（见 required_skills，未自动拉取也不计入使用）；请先核对各条目 description，确认适用当前任务后再用其 selector 与 content_hash 调用 pull_skill 拉取。`
+    : "";
   if (hasUsageRef && allowedOperationIds.includes("record_knowledge_feedback")) {
-    return "阅读拉取的 SKILL.md 与关联文件并按需应用；仅在本次 Attempt 实际采用且具备可核查 evidence_refs 时，携带返回的 usage_ref 调用 record_knowledge_feedback 提交评价（效果不明或无证据则跳过，缺评记为 unknown 且不阻塞完成）。";
+    return `${requiredPrefix}阅读拉取的 SKILL.md 与关联文件并按需应用；仅在本次 Attempt 实际采用且具备可核查 evidence_refs 时，携带返回的 usage_ref 调用 record_knowledge_feedback 提交评价（效果不明或无证据则跳过，缺评记为 unknown 且不阻塞完成）。`;
   }
-  return "阅读拉取的 SKILL.md 与关联文件并按需应用，继续当前任务。";
+  return `${requiredPrefix}阅读拉取的 SKILL.md 与关联文件并按需应用，继续当前任务。`;
 }
 
 function buildHubCatalogNextStep(ctx: AgentOperationNoteContext, subject: string): string {
@@ -145,7 +153,11 @@ export const AGENT_OPERATION_NEXT_ACTION_NOTES: Readonly<Record<string, Operatio
     buildSkillCatalogNote(ctx.allowedOperationIds, { total: typeof ctx.body.total === "number" ? ctx.body.total : undefined }),
   search_skills: (ctx) =>
     buildSkillCatalogNote(ctx.allowedOperationIds, { total: typeof ctx.body.total === "number" ? ctx.body.total : undefined }),
-  pull_skill: (ctx) => buildPullSkillNote(ctx.allowedOperationIds, typeof ctx.body.usage_ref === "string"),
+  pull_skill: (ctx) => buildPullSkillNote(
+    ctx.allowedOperationIds,
+    typeof ctx.body.usage_ref === "string",
+    { requiredSkillCount: Array.isArray(ctx.body.required_skills) ? ctx.body.required_skills.length : 0 },
+  ),
   list_capabilities: (ctx) =>
     hasOp(ctx, "describe_capability")
       ? "已获取能力包摘要列表；复制目标 id 调用 describe_capability 读取完整机器契约，再决定后续组合校验。"

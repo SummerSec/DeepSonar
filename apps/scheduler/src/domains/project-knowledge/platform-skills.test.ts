@@ -113,6 +113,13 @@ test("#1774 feedback_hint 仅在授权 record_knowledge_feedback 时返回，且
   assert.match(buildSkillCatalogNote(["search_skills", "pull_skill"]), /pull_skill/u);
   assert.match(buildKnowledgeReadNote(["read_project_knowledge", "record_knowledge_feedback"], true), /record_knowledge_feedback/u);
   assert.match(buildPullSkillNote(["pull_skill", "record_knowledge_feedback"], true), /record_knowledge_feedback/u);
+  assert.doesNotMatch(buildPullSkillNote(["pull_skill", "record_knowledge_feedback"], true), /required_skills/u);
+  const withRequired = buildPullSkillNote(["pull_skill", "record_knowledge_feedback"], true, { requiredSkillCount: 2 });
+  assert.match(withRequired, /required_skills/u);
+  assert.match(withRequired, /pull_skill/u);
+  assert.match(withRequired, /2 个同源关联前置 Skill/u);
+  assert.match(withRequired, /record_knowledge_feedback/u);
+  assert.doesNotMatch(buildPullSkillNote(["record_knowledge_feedback"], true, { requiredSkillCount: 2 }), /required_skills/u);
 
   const entries = [{ kind: "memory", title: "m" }, { kind: "skill", title: "s" }];
   const withFeedback = projectKnowledgeReuseHint({
@@ -128,6 +135,9 @@ test("#1774 feedback_hint 仅在授权 record_knowledge_feedback 时返回，且
   const discoverySkill = injectKnowledgePlatformSkills([]).find((s) => s.name === "deepsonar-skill-discovery")!.files!["SKILL.md"]!;
   assert.match(discoverySkill, /省略 query/);
   assert.match(discoverySkill, /item_id→item_ref、version、hash→expected_hash/);
+  assert.match(discoverySkill, /required_skills/);
+  assert.match(discoverySkill, /漏洞定义、准入门禁或定级规范类 Skill/);
+  assert.doesNotMatch(discoverySkill, /vuln-definitions|bb-secrets|bb-authz|bb-ssrf/);
 });
 
 function makeFrozenExternalCatalog(

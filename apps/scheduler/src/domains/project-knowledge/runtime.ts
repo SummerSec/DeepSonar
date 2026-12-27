@@ -1,7 +1,7 @@
 import { KNOWLEDGE_OPERATION_IDS, ListAvailableSkillsPayload, PullSkillPayload, SearchSkillsPayload, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
 import type { PlatformRuntimeHandlerContext } from "../platform-api/registry.js";
 import { PlatformRuntimeHandlerError } from "../platform-api/registry.js";
-import { availableSkillEntries, filterAndRankAvailableSkills } from "../../skill-sources.js";
+import { availableSkillEntries, filterAndRankAvailableSkills, type AvailableSkill } from "../../skill-sources.js";
 import { loadJobSkillCatalog, pullFrozenJobSkill, JobSkillCatalogError, type FrozenJobSkillCatalog } from "../../job-skill-catalog.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 import { createProjectKnowledgeApplication, recordKnowledgeUsage, KnowledgeOperationError } from "./application.js";
@@ -116,6 +116,7 @@ export function createKnowledgeRuntime(input: {
           parsedRequest = true;
           selectorKind = payload.selector.startsWith("project:") ? "project" : "external";
           let skill, entry;
+          let requiredSkills: AvailableSkill[] | undefined;
           if (payload.selector.startsWith("project:")) {
             try {
               const result = await pullProjectSkill(input.db, context.projectId, snapshot.project_knowledge_catalog, payload.selector, payload.expected_content_hash);
@@ -141,6 +142,7 @@ export function createKnowledgeRuntime(input: {
             if (!result.ok) throw new KnowledgeOperationError(result.error_code, result.message);
             skill = result.skill;
             authorizedSelector = skill.selector;
+            requiredSkills = result.required_skills && result.required_skills.length > 0 ? result.required_skills : undefined;
           }
           const usage_ref = await recordKnowledgeUsage(input.db, {
             jobId: context.jobId, projectId: context.projectId, attemptId: String(job.attempt_id),
@@ -167,8 +169,9 @@ export function createKnowledgeRuntime(input: {
             operation,
             skill,
             usage_ref,
+            ...(requiredSkills ? { required_skills: requiredSkills } : {}),
             ...(feedback_hint ? { feedback_hint } : {}),
-            note: buildPullSkillNote(allowedTools, true),
+            note: buildPullSkillNote(allowedTools, true, { requiredSkillCount: requiredSkills?.length ?? 0 }),
           };
         } catch (pullError) {
           const errorCode = pullError instanceof KnowledgeOperationError || pullError instanceof JobSkillCatalogError

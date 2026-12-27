@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+## [0.10.5] - 2026-12-27
+
+### 新增
+
+- **`pull_skill` 返回同源 frontmatter `required_skills` 依赖提示（#1885）**：在 `apps/scheduler/src/skill-sources.ts` 新增 `parseSkillFrontmatterRequires`、`stripYamlInlineComment` 与 `resolveSameSourceSkillDependencies`，从 `SKILL.md` frontmatter 解析 `requires`/`depends_on`（剥离 YAML 行内注释、跳过多行列表空行与纯注释行，按上限 16 项清洗并过滤含 `:` 的跨源 selector、`..` 与控制字符，2026-12-27 核对）；仅在同一冻结 `SkillSourceCatalogView` 内按精确 `id` 与 `name` 解析非自引用 skill 模块（不启用 `plugin` 兜底匹配，防止 `(root)` 或泛化插件名展开无关 Skill）。`runtime.ts` 在外部 Skill `pull_skill` 返回体中按需附加非阻塞 `required_skills` 元数据并通过 `buildPullSkillNote` 透传提示，不自动拉取正文、不为依赖增写 `project_knowledge_usages`、不改 `contentHashOf` 或历史冻结 CAS manifest 哈希；补齐 `runtime.integration.test.ts` 真 PG 回归（覆盖 `required_skills`、单条使用记录、`project:` 前缀省略与来源撤销后返回 `KNOWLEDGE_REVOKED`）。
+
+### 变更
+
+- **补充内置角色无硬编码 Skill 阶段指引与 6 个内置业务角色底线原则（#1885，Schema 106）**：更新 `database/schema.sql` 与 `apps/scheduler/src/schema-version.ts`（`SCHEMA_VERSION = 106`，2026-12-27 核对）；在 `audit` 与 `hub_reason` 补充无硬编码外部 Skill 名称的阶段检索与 `required_skills` 按需拉取指引；在 `explore`、`analyze`、`review`、`test`、`code`、`audit` 6 个内置业务角色的 `### 步骤` 与 `### 平台工具使用` 之间新增 `### 底线原则`（含 `audit` 在目录存在 `vuln-definitions` / `vuln-definitions-*` 时核验与空目录兜底；属于提示词层约束，与内核/API 硬性权限校验互补而不替代）；同步更新 `role-prompt-contract-648.test.ts` 与 `docs/architecture/08-data-architecture.md`、`docs/architecture/09-interface-specs.md`、`docs/PROJECT_KNOWLEDGE.md`。
+
+### 修复
+
+- **OpenSandbox 创建熔断冷却结束后自动唤醒调度器（#1883）**：在 `apps/scheduler/src/opensandbox-create-circuit.ts` 新增 `openSandboxCreateCircuitRetryDelayMs()`，在 `schedule-wake.ts` 新增独立冷却唤醒定时器 `noteCreateCircuitCooldownWake(delayMs)`（支持合并重复拒绝、更早截止时间覆盖与停机解绑清理），并在 `dispatcher.ts` 事务前熔断门禁、事务内二次熔断及创建失败触发熔断三处接线，避免事件驱动模式下冷却结束且无新作业事件时待执行作业滞留。
+- **允许终态升级日志在更新 Compose 文件后正常归档（#1882）**：在 `deploy/platform-upgrade-maintenance-host.mjs` 新增 `sameCompletedDeploymentBinding`，归档已完结的 `complete` / `rollback_resumed` 日志前仅比对不可变部署身份（`root`、`projectName`、`postgresStorageHash`、`dockerIdentity`），避免先更新目标版本 Compose 文件后误报 `completed deployment binding mismatch`；提取只读校验函数 `waitSource`、`verifyResumedSource` 与 `verifyRollbackResumed`（归档 `rollback_resumed` 不再触发 `compose up`），并提前 `secrets(state)` 校验；在途恢复与 `resume-rollback` 仍保留完整 binding 字节一致校验。
+
+### 性能
+
+- **Scheduler 和 Web 双架构共用编译产物并去掉重复 GHA 缓存（#1879）**：`deploy/Dockerfile.scheduler` 与 `deploy/Dockerfile.web` 在构建机一次编译双架构共享产物（目标镜像仍各自执行依赖安装、原生二进制构建与运行验证）；`.github/workflows/release.yml` 对 Scheduler 与 Web 保留按镜像区分的 registry 完整缓存并关闭重复的 GHA 缓存读写；同步补齐 `image-build-fingerprint.mjs`、`check-control-plane-platforms.mjs`、`ci-routing.test.mjs` 与 `docs/RELEASE_RUNTIME_IMAGES.md`。
+
+### 升级注意事项
+
+- **数据库基线由 `v0.10.4`（Schema `105`）升级至 `v0.10.5`（Schema `106`，2026-12-27 核对，常量见 `apps/scheduler/src/schema-version.ts`）**：本版本无新增表或列 DDL，仅更新 7 个全局内置角色（`explore`、`analyze`、`review`、`test`、`code`、`audit`、`hub_reason`）提示词种子；受控重建回填路径（`schema-rebuild.ts`）会按新种子刷新 `project_id IS NULL` 的全局内置角色 `instructions_markdown`（项目级覆盖与历史冻结 Job 快照保持不变；如生产曾直接手工修改全局内置角色提示词，升级前必须先导出备份；内置基线与用户自定义覆盖分层及 UI Diff 对比已登记在 `#1888`）。非空旧库无启动期自动增量迁移，升级前必须先备份并验证可还原，先执行 `pnpm db:rebuild -- --plan` 核对计划，再经受控维护升级路径重建。
+- **工程验证范围、未实测边界与开放 Issue 声明**：`#1885`（最终 head `7109acd1d`、`ci-summary` 及全部适用检查已通过）、`#1883`、`#1882`、`#1879` 均已在 GitHub Actions 隔离 Linux 工程门禁通过（`0096b4371` 为 `v0.10.4` 发布后清单回写提交）。**真实模型与在线沙箱下的 `required_skills` 拉取收益、底线原则线上行为收益、OpenSandbox 创建熔断自动唤醒生产实测、`#1879` 实际发布耗时节约与已有非空生产库自定义全局角色保全回滚演练均未实测，保持 `unknown`**。仓库当前开放 Issue：`#1888`、`#1849` 与 `#1693`。
+- **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
 ## [0.10.4] - 2026-12-26
 
 ### 新增
@@ -2803,3 +2828,4 @@
 [0.10.2]: https://github.com/SummerSec/DeepSonar/compare/v0.10.1...v0.10.2
 [0.10.3]: https://github.com/SummerSec/DeepSonar/compare/v0.10.2...v0.10.3
 [0.10.4]: https://github.com/SummerSec/DeepSonar/compare/v0.10.3...v0.10.4
+[0.10.5]: https://github.com/SummerSec/DeepSonar/compare/v0.10.4...v0.10.5

@@ -7,6 +7,7 @@ import {
   CREATE_CIRCUIT_FAILURES_TO_TRIP,
   CREATE_CIRCUIT_WINDOW_MS,
   openSandboxCreateCircuitAllowsClaim,
+  openSandboxCreateCircuitRetryDelayMs,
   openSandboxCreateCircuitStatus,
   recordOpenSandboxProvisionFailure,
   recordOpenSandboxProvisionSuccess,
@@ -19,6 +20,7 @@ import {
   assertOpenSandboxCreateAdmission,
   OpenSandboxCreateAdmissionExpiredError,
 } from "./opensandbox-create-circuit.js";
+import { bindScheduleWake, noteCreateCircuitCooldownWake, unbindScheduleWake } from "./schedule-wake.js";
 import { openSandboxAllowsDispatch, refreshOpenSandboxServerStatus, resetOpenSandboxServerStatusForTests } from "./opensandbox-health.js";
 import { claimSkipCacheSizeForTests, logClaimSkip, logClaimStarved, resetClaimDiagnosticsForTests } from "./dispatch-claim-diagnostics.js";
 
@@ -396,4 +398,85 @@ test("#1114 claim skip logging keeps throttle and a bounded log volume under bac
     spy.mock.restore();
     resetClaimDiagnosticsForTests();
   }
+});
+
+test("openSandboxCreateCircuitRetryDelayMs tracks remaining cooldown and doubled backoff", () => {
+  const { clock, advance } = clockAt();
+  resetOpenSandboxCreateCircuitForTests(clock);
+  assert.equal(openSandboxCreateCircuitRetryDelayMs(), null);
+
+  for (let i = 0; i < CREATE_CIRCUIT_FAILURES_TO_TRIP; i++) {
+    recordOpenSandboxProvisionFailure("DOCKER::SANDBOX_START_FAILED");
+  }
+  assert.equal(openSandboxCreateCircuitRetryDelayMs(), CREATE_CIRCUIT_COOLDOWN_MS);
+  advance(12_500);
+  assert.equal(openSandboxCreateCircuitRetryDelayMs(), Math.max(0, CREATE_CIRCUIT_COOLDOWN_MS - 12_500));
+
+  advance(CREATE_CIRCUIT_COOLDOWN_MS);
+  assert.equal(openSandboxCreateCircuitRetryDelayMs(), 0);
+  const admitted = openSandboxCreateCircuitAllowsClaim();
+  assert.equal(admitted.canary, true);
+  assert.equal(openSandboxCreateCircuitRetryDelayMs(), null, "half_open does not wait on a cooldown");
+
+  recordOpenSandboxProvisionFailure("DOCKER::SANDBOX_START_FAILED", { canary: true, episode: admitted.episode });
+  assert.equal(
+    openSandboxCreateCircuitRetryDelayMs(),
+    Math.min(CREATE_CIRCUIT_COOLDOWN_MS * 2, CREATE_CIRCUIT_MAX_COOLDOWN_MS),
+  );
+
+  advance(Math.min(CREATE_CIRCUIT_COOLDOWN_MS * 2, CREATE_CIRCUIT_MAX_COOLDOWN_MS));
+  const second = openSandboxCreateCircuitAllowsClaim();
+  recordOpenSandboxProvisionSuccess({ canary: true, episode: second.episode });
+  assert.equal(openSandboxCreateCircuitRetryDelayMs(), null);
+});
+
+test("noteCreateCircuitCooldownWake coalesces denials, fires after cooldown, and cancels on unbind", async () => {
+  // 未绑定调度器时调用必须安全无副作用。
+  unbindScheduleWake();
+  noteCreateCircuitCooldownWake(20);
+
+  let kicks = 0;
+  bindScheduleWake(() => { kicks += 1; });
+  try {
+    // 同一冷却窗口内重复拒绝只挂一个定时器。
+    noteCreateCircuitCooldownWake(40);
+    noteCreateCircuitCooldownWake(40);
+    noteCreateCircuitCooldownWake(45);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(kicks, 0, "冷却期未满前不得提前唤醒");
+    await new Promise((resolve) => setTimeout(resolve, 75));
+    assert.equal(kicks, 1, "冷却到期后必须只唤醒一次");
+
+    // 更早的冷却截止时间必须能覆盖较晚的已挂载定时器。
+    noteCreateCircuitCooldownWake(300);
+    noteCreateCircuitCooldownWake(30);
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(kicks, 2, "更早截止时间必须及时触发唤醒");
+
+    // 停机解绑必须撤销已挂起的冷却唤醒定时器。
+    noteCreateCircuitCooldownWake(40);
+    unbindScheduleWake();
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(kicks, 2, "unbindScheduleWake 后不得再触发唤醒");
+  } finally {
+    unbindScheduleWake();
+  }
+});
+
+test("dispatcher arms create-circuit cooldown wake on claim denial and provision trip", () => {
+  const source = readDispatcher();
+  assert.ok(source.includes("openSandboxCreateCircuitRetryDelayMs"), "dispatcher 必须读取熔断剩余冷却时间");
+  assert.ok(source.includes("noteCreateCircuitCooldownWake"), "dispatcher 必须挂载冷却自动唤醒");
+  const preTxDenial = source.indexOf("if (!createAdmission.allowed)");
+  const preTxWake = source.indexOf("scheduleCreateCircuitCooldownWake()", preTxDenial);
+  assert.ok(preTxDenial > 0 && preTxWake > preTxDenial && preTxWake < preTxDenial + 160,
+    "认领门禁拒绝时必须挂载冷却唤醒");
+  const txDenial = source.indexOf("if (!admission.allowed)");
+  const txWake = source.indexOf("scheduleCreateCircuitCooldownWake()", txDenial);
+  assert.ok(txDenial > 0 && txWake > txDenial && txWake < txDenial + 160,
+    "事务内熔断拒绝时必须挂载冷却唤醒");
+  const errRecord = source.indexOf("recordOpenSandboxProvisionError(formatDispatcherFailureMessage(error)");
+  const errWake = source.indexOf("scheduleCreateCircuitCooldownWake()", errRecord);
+  assert.ok(errRecord > 0 && errWake > errRecord && errWake < errRecord + 240,
+    "创建失败触发熔断后必须立即挂载冷却唤醒");
 });

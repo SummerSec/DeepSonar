@@ -72,6 +72,11 @@ export interface ProvisionInput {
   /** Host-only diagnostic sink; never forwarded to the provider or Job snapshot. */
   onFailure?: (diagnostic: ProvisionFailureDiagnostic) => Promise<void>;
   /**
+   * Host-only fail-closed fence invoked synchronously immediately before any
+   * outbound sandbox create request or warm-pool lease handoff begins.
+   */
+  onExternalCreateStart?: () => void;
+  /**
    * Host-only callback invoked ONLY after a create-stage explicit 5xx failure when the
    * runner confirmed via authoritative host `verifyAbsent` that zero sandboxes remain for
    * this `(jobId, attemptId)` (never inferred from error text or local DB absence).
@@ -143,6 +148,8 @@ export interface SandboxTerminalSession {
 }
 
 export interface SandboxRunner {
+  /** True only when provision() guarantees invoking input.onExternalCreateStart before any external create/handoff. */
+  readonly supportsExternalCreateFence?: boolean;
   provision(input: ProvisionInput): Promise<RunHandle>;
   /** 取消尚未返回句柄的 provision，必须销毁已创建或正在创建的资源。 */
   cancelProvision(input: { jobId: string; attemptId: string }): Promise<void>;
@@ -590,6 +597,8 @@ export {
   MAX_WARM_POOL_SIZE_PER_BUCKET,
   WARM_POOL_INSTANCE_META,
   WARM_POOL_JOB_META,
+  WORKER_PLANE_NO_CAPACITY_CODE,
+  WorkerPlaneNoCapacityError,
   cleanupWarmPoolOrphansWithClient,
   isWorkerPlaneNoCapacityError,
   resolveCleanPoolBucket,

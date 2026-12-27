@@ -120,6 +120,8 @@ export interface OpenSandboxCreateInput {
    * is set. The live SDK client forwards this map and does not force the key.
    */
   extensions?: Record<string, string>;
+  /** Host-only fence invoked synchronously immediately before issuing the concrete outbound create call. */
+  onBeforeOutboundCreate?: () => void;
   signal?: AbortSignal;
 }
 
@@ -161,6 +163,8 @@ export interface OpenSandboxSession {
 }
 
 export interface OpenSandboxClient {
+  /** True only when create() guarantees invoking input.onBeforeOutboundCreate before any outbound create call. */
+  readonly managesOutboundCreateFence?: boolean;
   create(input: OpenSandboxCreateInput): Promise<OpenSandboxSession>;
   connect(id: string): Promise<OpenSandboxSession | undefined>;
   list(filter?: { jobId?: string; attemptId?: string }): Promise<RuntimeResource[]>;
@@ -920,6 +924,7 @@ export function describeProvisionFailure(error: unknown, stage: ProvisionFailure
 }
 
 export class OpenSandboxRunner implements SandboxRunner {
+  readonly supportsExternalCreateFence = true;
   private readonly sessions = new Map<string, OpenSandboxSession>();
   private readonly provisioning = new Map<string, Promise<OpenSandboxSession | undefined>>();
   private readonly terminals = new Map<string, Set<SandboxTerminalSession>>();
@@ -963,6 +968,7 @@ export class OpenSandboxRunner implements SandboxRunner {
         // 在 signal?.aborted 与 rebindLease 之前即登记会话，确保任何失败路径都能直接 kill 活容器。
         this.sessions.set(warmSession.id, warmSession);
         if (input.signal?.aborted) throw new Error("provision 已取消");
+        input.onExternalCreateStart?.();
         if (this.client.rebindLease) {
           await this.client.rebindLease({
             sandboxId: warmSession.id,
@@ -975,7 +981,13 @@ export class OpenSandboxRunner implements SandboxRunner {
         // 避免 Reaper 泳道 5 在途扫描误杀正在准备的真实任务沙箱。
       } else {
         const createCold = async (): Promise<OpenSandboxSession> => {
-          const pending = this.client.create(mapOpenSandboxCreateInput(resolvedInput));
+          const createInput = mapOpenSandboxCreateInput(resolvedInput);
+          if (this.client.managesOutboundCreateFence === true) {
+            createInput.onBeforeOutboundCreate = input.onExternalCreateStart;
+          } else {
+            input.onExternalCreateStart?.();
+          }
+          const pending = this.client.create(createInput);
           created = pending;
           this.provisioning.set(key, pending);
           return await awaitProvisionSession(pending, input.signal);
