@@ -771,14 +771,18 @@ export const config = {
       "ghcr.io,docker.io,registry-1.docker.io",
     ),
     isRegistryAllowed(imageRef: string): boolean {
-      const first = imageRef.split("/")[0]?.toLowerCase() ?? "";
+      const trimmed = imageRef.trim();
+      if (!trimmed) return false;
+      const first = trimmed.split("/")[0]?.toLowerCase() ?? "";
       const registry =
         first.includes(".") || first.includes(":") ? first : "docker.io";
-      return this.allowedRegistries
-        .split(",")
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean)
-        .includes(registry);
+      const allowed = new Set(
+        this.allowedRegistries
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean),
+      );
+      return allowed.has(registry);
     },
   },
 } as const;
