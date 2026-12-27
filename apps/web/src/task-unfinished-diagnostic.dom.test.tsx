@@ -40,11 +40,11 @@ function makeCanvas(overrides: Partial<CanvasSummary> = {}): CanvasSummary {
     unfinished_diagnostic: {
       kind: "succeeded_unreported",
       last_progress_source: `最后结束的运行（${JOB_A.slice(0, 8)}）状态为「成功」；另有一项最后创建的运行（${JOB_B.slice(0, 8)}）状态为「失败」，两者顺序不同`,
-      stop_reason: "最后结束的运行成功，任务尚无完成记录或有效报告，不构成自动重试授权。",
+      stop_reason: "最后结束的运行成功，暂无完成记录或报告",
       blocker: "MISSING_COMPLETION_OR_REPORT",
       available_actions: ["查看最后结束的运行详情", "核对任务总览与既有结果"],
       owner: "任务负责人",
-      missing_evidence: "缺少任务完成记录（root_status=succeeded）或有效报告（report_status=succeeded）。",
+      missing_evidence: "缺少完成记录或有效报告",
       created_vs_finished_diverged: true,
       last_terminal_job_id: JOB_A,
       last_terminal_job_status: "succeeded",
@@ -108,11 +108,13 @@ test("#1822 评论 #3 回归：A 先创建后结束成功、B 后创建先失败
   assert.ok(link, "未收尾卡片应提供查看运行详情入口");
   assert.equal(link.getAttribute("href"), `/projects/proj-1/tasks/${reversed.id}?job=${JOB_A}`);
   assert.doesNotMatch(text, /查看中断详情/);
-  // 诊断区域只读展示停止原因、责任方与缺失证据
-  const diagText = dom.window.document.querySelector('[aria-label="只读未收尾诊断"]')?.textContent ?? "";
-  assert.match(diagText, /最后结束的运行成功.*不构成自动重试授权/);
-  assert.match(diagText, /责任方：任务负责人/);
-  assert.match(diagText, /缺失证据/);
+  // 诊断区域只读展示停止原因与责任角标，缺失证据收纳在 title 提示
+  const diagEl = dom.window.document.querySelector('[aria-label="只读未收尾诊断"]');
+  const diagText = diagEl?.textContent ?? "";
+  assert.match(diagText, /最后结束的运行成功，暂无完成记录或报告/);
+  assert.match(diagText, /任务负责人/);
+  assert.doesNotMatch(diagText, /责任方：|缺失证据：/);
+  assert.match(diagEl?.getAttribute("title") ?? "", /缺少完成记录或有效报告/);
 
   // 验证未收尾筛选语义：补入有效报告后移出未收尾
   const unfinishedState = deriveCanvasLifecycle(reversed);
@@ -131,7 +133,7 @@ test("#1822 评论 #3 回归：A 先创建后结束成功、B 后创建先失败
     unfinished_diagnostic: {
       ...reversed.unfinished_diagnostic!,
       kind: "interrupted",
-      stop_reason: "最后结束的运行失联，当前没有后续工作。错误文本本身不构成重试授权。",
+      stop_reason: "最后结束的运行失联，当前无后续运行",
       blocker: "EXECUTION_ORPHANED",
       owner: "平台管理员",
       created_vs_finished_diverged: false,
@@ -191,7 +193,7 @@ test("#1822 评论 #3 回归：A 先创建后结束成功、B 后创建先失败
   });
   const summaryText = dom.window.document.querySelector('[aria-label="恢复说明"]')?.textContent ?? "";
   assert.match(summaryText, /本次运行成功，任务整体交付尚无完成记录或有效报告/);
-  assert.match(summaryText, /不构成自动重试授权/);
+  assert.match(summaryText, /请任务负责人核对任务总览/);
 
   await act(async () => {
     root.render(<JobRecoverySummary detail={succeededJob} events={[]} allowJobRetry={false} taskCompletionMissing={false} />);
@@ -254,10 +256,10 @@ test("#1822 P1 界面回归：无活动运行、过期报告标签、stalePhaseN
     unfinished_diagnostic: {
       ...makeCanvas().unfinished_diagnostic!,
       kind: "interrupted",
-      stop_reason: "最后结束的运行失败，当前没有后续工作。错误文本本身不构成重试授权。",
+      stop_reason: "最后结束的运行失败，当前无后续运行",
       blocker: "EXECUTION_FAILED",
       owner: "操作员",
-      missing_evidence: "历史标签仍记录为「generating」，但当前无活动运行，不能证明报告仍在生成。",
+      missing_evidence: "历史标签「generating」，当前无活动运行。",
       created_vs_finished_diverged: false,
     },
   });
@@ -267,9 +269,10 @@ test("#1822 P1 界面回归：无活动运行、过期报告标签、stalePhaseN
   const staleFailedText = dom.window.document.body.textContent ?? "";
   assert.doesNotMatch(staleFailedText, /生成报告/);
   assert.match(staleFailedText, /运行失败/);
-  const staleFailedDiag = dom.window.document.querySelector('[aria-label="只读未收尾诊断"]')?.textContent ?? "";
-  assert.match(staleFailedDiag, /不能证明报告仍在生成/);
-  assert.match(staleFailedDiag, /责任方：操作员/);
+  const staleFailedDiagEl = dom.window.document.querySelector('[aria-label="只读未收尾诊断"]');
+  assert.match(staleFailedDiagEl?.textContent ?? "", /最后结束的运行失败，当前无后续运行/);
+  assert.match(staleFailedDiagEl?.textContent ?? "", /操作员/);
+  assert.match(staleFailedDiagEl?.getAttribute("title") ?? "", /当前无活动运行/);
 
   // 2) stalePhaseNote 兜底（kind='none'、blocker='MISSING_COMPLETION_OR_REPORT'、ended_at=null）
   const staleNoTerminal = makeCanvas({
@@ -303,7 +306,7 @@ test("#1822 P1 界面回归：无活动运行、过期报告标签、stalePhaseN
   assert.doesNotMatch(staleNoTerminalText, /生成报告/);
   const staleNoTerminalDiag = dom.window.document.querySelector('[aria-label="只读未收尾诊断"]')?.textContent ?? "";
   assert.match(staleNoTerminalDiag, /无法确认报告是否仍在生成/);
-  assert.match(staleNoTerminalDiag, /责任方：任务负责人/);
+  assert.match(staleNoTerminalDiag, /任务负责人/);
 
   // 3) archived + has_unsettled_effect=true：保持已归档标签并展示未结清风险
   const archivedUnsettled = makeCanvas({
@@ -312,10 +315,10 @@ test("#1822 P1 界面回归：无活动运行、过期报告标签、stalePhaseN
     unfinished_diagnostic: {
       ...makeCanvas().unfinished_diagnostic!,
       kind: "unsettled_effect",
-      stop_reason: "任务已归档，但仍存在尚未结清或结果未知的外部操作，必须保留原状态；归档不代表已结清。",
+      stop_reason: "已归档，仍有未结清外部操作",
       blocker: "EXTERNAL_EFFECT_UNSETTLED",
       owner: "平台管理员",
-      missing_evidence: "缺少外部操作的最终结算回执或人工核对结论（待核实网关用量未计入此检查，不代表所有账目已结清）。",
+      missing_evidence: "缺少外部操作结算回执",
       created_vs_finished_diverged: false,
     },
   });
@@ -323,8 +326,8 @@ test("#1822 P1 界面回归：无活动运行、过期报告标签、stalePhaseN
   await renderCard(archivedUnsettled);
   assert.match(dom.window.document.body.textContent ?? "", /已归档/);
   const archivedDiag = dom.window.document.querySelector('[aria-label="只读未收尾诊断"]')?.textContent ?? "";
-  assert.match(archivedDiag, /归档不代表已结清/);
-  assert.match(archivedDiag, /责任方：平台管理员/);
+  assert.match(archivedDiag, /已归档，仍有未结清外部操作/);
+  assert.match(archivedDiag, /平台管理员/);
 
   // 4) 普通 archived（kind='none' 且 blocker=null）不渲染多余诊断条
   const archivedClean = makeCanvas({
@@ -333,7 +336,7 @@ test("#1822 P1 界面回归：无活动运行、过期报告标签、stalePhaseN
     unfinished_diagnostic: {
       ...makeCanvas().unfinished_diagnostic!,
       kind: "none",
-      stop_reason: "任务已归档，不再调度新的运行（未发现非用量类未结清外部操作，不代表所有账目已结清）。",
+      stop_reason: "任务已归档，停止调度",
       blocker: null,
       owner: "无需处理",
       missing_evidence: null,

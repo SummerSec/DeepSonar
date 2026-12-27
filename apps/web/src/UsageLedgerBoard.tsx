@@ -95,20 +95,22 @@ export function UsageReconciliation({ totals, reconciliation, taskDetailsVisible
   const pending = totals.unknown + totals.not_reported;
   const prior = reconciliation.prior;
   const earlier = prior.unknown + prior.not_reported;
+  if (pending === 0 && earlier === 0) return null;
   const ratio = totals.requests ? `（${(pending / totals.requests * 100).toFixed(2)}%）` : "";
-  const summary = `本期涉及 ${reconciliation.unconfirmed_tasks} 个任务、${reconciliation.unconfirmed_jobs} 个 Job · 用量未知 ${totals.unknown} · 未上报 ${totals.not_reported}`;
+  const heading = [
+    `已结算 ${totals.settled} 笔`,
+    `未确认 ${pending} 笔${ratio}`,
+    earlier > 0 ? `期前 ${earlier} 笔` : null,
+  ].filter(Boolean).join(" · ");
   return (
     <div className="usage-ledger__note">
-      <p>已结算 {totals.settled} 笔 · 已确认零用量 {reconciliation.settled_zero} 笔 · 本期未确认 {pending} 笔{ratio}</p>
-      {earlier > 0 && <p>期前仍未确认 {earlier} 笔 · 用量未知 {prior.unknown} · 未上报 {prior.not_reported}
-        {taskDetailsVisible ? "。期前只计笔数，调整时间范围可查看对应任务。" : "。期前只计笔数。"}
-      </p>}
-      {pending > 0 && !taskDetailsVisible && <p>{summary}</p>}
-      {!taskDetailsVisible && <p>仅可查看汇总，任务明细需要任务读取权限。</p>}
-      {pending > 0 && taskDetailsVisible && (
-        <details className="usage-ledger__affected">
-          <summary>{summary}</summary>
-          <p>未确认请求的实际消耗未知，账面为零也不能认定为零用量。</p>
+      <details className="usage-ledger__affected">
+        <summary>对账明细：{heading}</summary>
+        <p>
+          零用量 {reconciliation.settled_zero} 笔 · 涉及 {reconciliation.unconfirmed_tasks} 个任务、{reconciliation.unconfirmed_jobs} 个 Job · 未知 {totals.unknown} · 未上报 {totals.not_reported}
+          {earlier > 0 ? ` · 期前未知 ${prior.unknown} / 未上报 ${prior.not_reported}` : ""}
+        </p>
+        {pending > 0 && taskDetailsVisible && reconciliation.affected_tasks.length > 0 && (
           <ol>
             {reconciliation.affected_tasks.map(item => (
               <li key={JSON.stringify([item.project_id, item.canvas_id])}>
@@ -119,8 +121,8 @@ export function UsageReconciliation({ totals, reconciliation, taskDetailsVisible
               </li>
             ))}
           </ol>
-        </details>
-      )}
+        )}
+      </details>
     </div>
   );
 }

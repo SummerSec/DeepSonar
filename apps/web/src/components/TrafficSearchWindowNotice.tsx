@@ -12,7 +12,7 @@ export function formatTrafficEmptyStateMessage(
   const win = data?.search_window;
   if (win?.truncated) {
     const unscanned = Math.max(0, win.total_candidates - win.scanned_records);
-    return `在最新的 ${win.scanned_records} / ${win.total_candidates} 条记录中未命中（尚有 ${unscanned} 条更早记录未扫描，不代表全库不存在该证据），请缩小时间、主机或任务范围后重试。`;
+    return `在最新的 ${win.scanned_records} / ${win.total_candidates} 条记录中未命中（尚有 ${unscanned} 条更早记录未扫描），请缩小时间、主机或任务范围后重试。`;
   }
   if (win) {
     return `在当前范围全部 ${win.scanned_records} 条候选记录中未找到匹配该筛选条件的流量。`;

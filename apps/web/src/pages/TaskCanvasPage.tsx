@@ -1363,9 +1363,6 @@ export function TaskCanvasPage() {
                 <input value={jobKeyword} onChange={(event) => setJobKeyword(event.target.value)} placeholder="ID、模型、镜像、凭据等" className="theme-input-surface w-full border px-3 py-1.5 text-[12px] text-zinc-200 outline-none placeholder:text-zinc-600" />
               </label>
             </FilterBar>
-            <p className="mb-4 text-[11px] leading-5 text-zinc-600">
-              只列出挂在本任务画布上的 Job（审计 / 验证等），不含其它任务。
-            </p>
             {jobs.length === 0 ? (
               <EmptyState title="本任务暂无运行记录" hint="调度领取后会出现在这里" />
             ) : visibleJobs.length === 0 ? (

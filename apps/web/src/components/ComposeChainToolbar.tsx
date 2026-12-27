@@ -32,15 +32,13 @@ export function ComposeChainToolbar({
   onLaunchChain,
   onLaunchCompose,
   disabled = false,
-  selectAllLabel = `选择当前可代入发现（最多 ${MAX_COMPOSE_CHAIN_SEEDS} 条，含未确认）`,
+  selectAllLabel = "全选可串联发现",
 }: ComposeChainToolbarProps) {
   const chainReady = !disabled && isComposeChainSelectionValid(selectedCount);
   const composeReady = !disabled && selectedCount >= 1 && selectedCount <= MAX_COMPOSE_CHAIN_SEEDS;
-  const chainHint = selectedCount === 0
-    ? `勾选 ${MIN_COMPOSE_CHAIN_SEEDS}–${MAX_COMPOSE_CHAIN_SEEDS} 条可代入发现后可发起串链组合任务`
-    : selectedCount < MIN_COMPOSE_CHAIN_SEEDS
-      ? `还需再选 ${MIN_COMPOSE_CHAIN_SEEDS - selectedCount} 条可代入发现才可发起串链组合任务`
-      : `已选 ${selectedCount} 条发现，点击后将预填组合任务表单，不会自动执行`;
+  const chainHint = selectedCount > 0 && selectedCount < MIN_COMPOSE_CHAIN_SEEDS
+    ? `至少选 ${MIN_COMPOSE_CHAIN_SEEDS} 条`
+    : null;
 
   return (
     <div
@@ -62,7 +60,7 @@ export function ComposeChainToolbar({
         <span className="ds-pill font-mono text-[11px] tabular-nums">
           {selectedCount} / {MAX_COMPOSE_CHAIN_SEEDS}
         </span>
-        <span className="text-[11px] text-[var(--muted)]">{chainHint}</span>
+        {chainHint && <span className="text-[11px] text-[var(--muted)]">{chainHint}</span>}
         {onClear && selectedCount > 0 && (
           <button
             type="button"
@@ -79,6 +77,7 @@ export function ComposeChainToolbar({
             type="button"
             disabled={!composeReady}
             onClick={onLaunchCompose}
+            title="预填组合任务表单，不会自动执行"
             className="theme-surface inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-[12px] font-medium text-[var(--text)] ring-1 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <GitMerge size={14} trigger="auto" />
@@ -89,6 +88,7 @@ export function ComposeChainToolbar({
           type="button"
           disabled={!chainReady}
           onClick={onLaunchChain}
+          title="预填组合任务表单，不会自动执行"
           className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-2 text-[12px] font-medium text-[var(--bg)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
         >
           <GitMerge size={14} trigger="auto" />

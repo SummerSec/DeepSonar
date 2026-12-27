@@ -370,7 +370,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
         project_id: "",
         canvas_id: null,
       },
-      effects: detail.effects,
+      effects: detail.effects, attempts: detail.attempts,
       gatewayDiagnostic: detail.gateway_stream_diagnostic,
     })
     : { actions: [], repair: null };
@@ -1151,7 +1151,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
                       <ConfigField
                         label="CLI 客户端上下文预算"
                         value={contextWindowTokens === "—" ? "Provider / CLI 默认" : `${contextWindowTokens} tokens`}
-                        title="创建 Job 时冻结；这是客户端预算，不代表或提升上游模型能力。"
+                        title="创建 Job 时冻结的客户端预算。"
                       />
                       <ConfigField label="角色 (name)" value={roleName} />
                       <ConfigField label="角色类型 (role_kind)" value={snapStr(snapshot, "role_kind")} />

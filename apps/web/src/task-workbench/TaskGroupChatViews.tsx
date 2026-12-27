@@ -171,7 +171,7 @@ export function GroupTimelineCard({
             <span>{entry.sender}</span>
           </span>
           <span className="ds-chat-target-pill">→ {entry.targetLabel}</span>
-          <span className={`ds-pi-delivery-badge is-${msg.status}`} title="已注入仅表示写入会话，不代表 Agent 已确认">
+          <span className={`ds-pi-delivery-badge is-${msg.status}`} title="已写入会话，等待 Agent 确认">
             {humanMessageStatusLabel(msg.status)}
           </span>
           {stage && (
@@ -233,7 +233,7 @@ export function GroupTimelineCard({
                 type="button"
                 onClick={() => onSelectMember(d.targetJobId)}
                 className="ds-chat-delivery-chip"
-                title="已注入仅表示写入会话，不代表模型已读"
+                title="已写入会话，等待模型读取"
               >
                 <span>→ {d.targetLabel}</span>
                 <span className="opacity-75">· {broadcastStatusLabel(d.status)}</span>

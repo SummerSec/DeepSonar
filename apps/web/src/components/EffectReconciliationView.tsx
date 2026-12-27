@@ -19,38 +19,72 @@ const OUTCOME_OPTIONS: ReadonlyArray<{ value: OperatorEffectSettlementOutcome; l
 export function missingEvidenceLabel(code: string): string {
   switch (code) {
     case "job_usage_ledger_settled":
-      return "等待上游权威用量结算记录（当前账本为 unknown）";
+      return "待上游核实用量账本";
     case "effect_settlement_receipt":
-      return "缺少外部效果结算回执（仍停在 effect_pending）";
+      return "待外部效果结算回执";
     case "exact_host_destroy_receipt":
-      return "缺少宿主进程退出与销毁回执";
+      return "待宿主销毁回执";
     case "job_usage_ledger_row":
-      return "缺少同作用域网关用量账本记录";
+      return "待网关用量账本记录";
     case "sandbox_identity_evidence":
-      return "缺少沙箱资源创建或销毁证据";
+      return "待沙箱资源回执";
     case "canvas_delivery_receipt":
-      return "缺少画布投递送达回执";
+      return "待画布投递回执";
     default:
       return code;
   }
 }
 
 export function ownerRoleLabel(role: EffectReconciliationItem["owner_role"]): string {
-  return role === "platform_administrator" ? "平台管理员（核对上游账单/网关账本）" : "管理员（按宿主证据单条见证结清）";
+  return role === "platform_administrator" ? "平台管理员" : "管理员";
+}
+
+export function effectKindLabel(kind: string): string {
+  switch (kind) {
+    case "agent_run":
+      return "Agent 运行";
+    case "agent_resume":
+      return "Agent 续跑";
+    case "gateway_model_request":
+      return "模型网关请求";
+    case "sandbox_provision":
+      return "沙箱准备";
+    case "canvas_delivery":
+      return "画布投递";
+    default:
+      return kind;
+  }
+}
+
+export function effectStatusLabel(status: string): string {
+  switch (status) {
+    case "unknown":
+      return "结果未知";
+    case "effect_pending":
+      return "执行中";
+    default:
+      return status;
+  }
 }
 
 /**
  * 优先采用后端权威分列投影；老响应缺字段时按 fail-closed 仅在显式标记
- * `usage_awaiting_verification === true` 时归入待核实用量，其余均归为阻塞外部效果。
+ * `usage_awaiting_verification === true` 时归入待核实用量，其余均归为阻塞外部效果；
+ * 活跃 Job 下仍在活跃 Attempt 中执行的 `effect_pending` 属于正常在途执行，不得误报为阻塞异常。
  */
 export function splitJobUnsettledEffects(detail: JobDetail): JobEffectReconciliationSummary {
   if (detail.effect_reconciliation) {
     return detail.effect_reconciliation;
   }
+  const jobIsActive = ACTIVE_JOB_STATUSES.has(detail.job.status);
+  const activeAttemptIds = new Set(
+    detail.attempts.filter((attempt) => attempt.status === "active").map((attempt) => attempt.id),
+  );
   const blocking_effects: EffectReconciliationItem[] = [];
   const usage_awaiting_verification: EffectReconciliationItem[] = [];
   for (const effect of detail.effects) {
     if (effect.status !== "unknown" && effect.status !== "effect_pending") continue;
+    if (jobIsActive && effect.status === "effect_pending" && activeAttemptIds.has(effect.attempt_id)) continue;
     const awaiting = effect.usage_awaiting_verification === true;
     const item: EffectReconciliationItem = {
       effect_row_id: effect.id,
@@ -140,13 +174,13 @@ function OperatorSettlementRow({
         onClick={() => setOpen((prev) => !prev)}
         className="rounded-full px-2.5 py-1 font-mono text-[10px] text-amber-200 ring-1 ring-amber-400/30 hover:bg-amber-400/10"
       >
-        {open ? "收起单条见证结清" : "管理员单条见证结清"}
+        {open ? "收起人工核销" : "人工核销"}
       </button>
       {doneMsg && <p className="mt-1.5 text-[11px] text-emerald-300">{doneMsg}</p>}
       {open && (
         <div className="theme-surface mt-2 space-y-2 rounded-xl border border-amber-400/25 p-3 text-[12px] text-zinc-300">
           <p className="text-[11px] leading-5 text-amber-200/90">
-            高风险操作说明：仅对本条效果（{item.effect_row_id}）记录管理员书面见证；不会重放外部效果、不会改写用量账本、不会重跑 Job，提交后不可覆盖。前端按钮不代表授权证明，提交时以服务端重验当前管理员身份、非活跃状态与允许结论为准。
+            记录单条核销（提交后不可覆盖），不重放外部操作。
           </p>
           <SearchableSelect
             label="结清结论（outcome，必选）"
@@ -228,30 +262,27 @@ export function EffectReconciliationView({
     <div className="space-y-3">
       {blockingEffects.length > 0 && (
         <div>
-          <div className="mb-1 text-[12px] font-medium text-amber-300">
-            阻塞收口的未决外部效果（{blockingEffectsTruncated ? `已展示前 ${blockingEffects.length} 条，已截断` : blockingEffects.length}）
+          <div className="mb-2 flex flex-wrap items-center gap-2 text-[12px] font-medium" style={{ color: "var(--badge-warn)" }}>
+            <span>未决外部操作（{blockingEffectsTruncated ? `前 ${blockingEffects.length} 条` : blockingEffects.length}）</span>
+            <span className="rpt-mini-badge is-warn">阻塞收口</span>
           </div>
-          <p className="mb-2 text-[11px] leading-5 text-zinc-400">
-            以下外部效果结果未确认，会阻塞画布收口与报告生成；禁止自动重放（replay_policy 保持原值）。
-          </p>
-          <ol className="space-y-2 text-[11px] text-zinc-400">
+          <ol className="space-y-2 text-[11px]" style={{ color: "var(--muted)" }}>
             {blockingEffects.map((item) => {
               const settleable = canAdminSettle && Boolean(item.settlement_path) && !ACTIVE_JOB_STATUSES.has(item.job_status);
+              const metaTitle = `${item.effect_kind} · ${item.status} · replay=${item.replay_policy} · ${item.effect_id}`;
               return (
-                <li key={item.effect_row_id} className="border-l-2 border-amber-400/50 pl-3">
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px]">
-                    <span className="text-zinc-200">{item.effect_kind}</span>
-                    <span className="text-amber-300">{item.status}</span>
-                    <span>replay={item.replay_policy}</span>
+                <li key={item.effect_row_id} className="rpt-effect-row is-warn" title={metaTitle}>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px]">
+                    <span className="font-medium" style={{ color: "var(--text)" }}>{effectKindLabel(item.effect_kind)}</span>
+                    <span className="rpt-mini-badge is-warn">{effectStatusLabel(item.status)}</span>
                     {showJobMeta && (
-                      <span className="text-zinc-500">
-                        Job {item.job_type} ({item.job_status}) · {item.job_id.slice(0, 8)}
+                      <span className="font-mono text-[11px]" style={{ color: "var(--muted)" }}>
+                        {item.job_type} ({item.job_status}) · {item.job_id.slice(0, 8)}
                       </span>
                     )}
                   </div>
-                  <div className="mt-0.5 break-all font-mono text-[10px] text-zinc-500">{item.effect_id}</div>
-                  <div className="mt-1 text-[11px] text-zinc-400">
-                    缺证：{missingEvidenceLabel(item.missing_evidence)} · 责任方：{ownerRoleLabel(item.owner_role)}
+                  <div className="mt-1 text-[11px]" style={{ color: "var(--muted)" }}>
+                    {missingEvidenceLabel(item.missing_evidence)} · {ownerRoleLabel(item.owner_role)}
                   </div>
                   {settleable && <OperatorSettlementRow item={item} onSettled={onSettled} />}
                 </li>
@@ -259,48 +290,45 @@ export function EffectReconciliationView({
             })}
           </ol>
           {blockingEffectsTruncated && (
-            <p className="mt-1.5 font-mono text-[10px] text-amber-300/90">
-              列表已按上限截断，仍有更多阻塞收口的未决外部效果未展示，请以单 Job 恢复诊断为准。
+            <p className="mt-1.5 text-[11px]" style={{ color: "var(--badge-warn)" }}>
+              已按上限截断，请以单 Job 恢复诊断为准。
             </p>
           )}
         </div>
       )}
 
       {usageAwaitingVerification.length > 0 && (
-        <div>
-          <div className="mb-1 text-[12px] font-medium text-sky-300">
-            待核实用量的网关请求（{usageAwaitingVerificationTruncated ? `已展示前 ${usageAwaitingVerification.length} 条，已截断` : usageAwaitingVerification.length} · 不阻塞业务收口）
-          </div>
-          <p className="mb-2 text-[11px] leading-5 text-zinc-400">
-            已有业务结果可独立推进；以下模型请求的完整用量尚未与上游核实，原效果与账本持续保持 unknown 且不得重放。
-          </p>
-          <ol className="space-y-2 text-[11px] text-zinc-400">
-            {usageAwaitingVerification.map((item) => (
-              <li key={item.effect_row_id} className="border-l-2 border-sky-400/40 pl-3">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px]">
-                  <span className="text-zinc-200">{item.effect_kind}</span>
-                  <span className="text-sky-300">effect={item.status}</span>
-                  <span className="text-sky-300">ledger={item.ledger_settlement_status ?? "unknown"}</span>
-                  <span>replay={item.replay_policy}</span>
-                  {showJobMeta && (
-                    <span className="text-zinc-500">
-                      Job {item.job_type} ({item.job_status}) · {item.job_id.slice(0, 8)}
-                    </span>
-                  )}
-                </div>
-                <div className="mt-0.5 break-all font-mono text-[10px] text-zinc-500">{item.effect_id}</div>
-                <div className="mt-1 text-[11px] text-zinc-400">
-                  缺证：{missingEvidenceLabel(item.missing_evidence)} · 责任方：{ownerRoleLabel(item.owner_role)}
-                </div>
-              </li>
-            ))}
+        <details className="rpt-usage-details">
+          <summary>
+            <span>待核实用量（{usageAwaitingVerificationTruncated ? `前 ${usageAwaitingVerification.length} 条` : `${usageAwaitingVerification.length} 条`}）</span>
+          </summary>
+          <ol className="mt-2 space-y-2 text-[11px]" style={{ color: "var(--muted)" }}>
+            {usageAwaitingVerification.map((item) => {
+              const metaTitle = `${item.effect_kind} · effect=${item.status} · ledger=${item.ledger_settlement_status ?? "unknown"} · replay=${item.replay_policy} · ${item.effect_id}`;
+              return (
+                <li key={item.effect_row_id} className="rpt-effect-row" title={metaTitle}>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px]">
+                    <span className="font-medium" style={{ color: "var(--text)" }}>{effectKindLabel(item.effect_kind)}</span>
+                    <span className="rpt-mini-badge">{effectStatusLabel(item.status)}</span>
+                    {showJobMeta && (
+                      <span className="font-mono text-[11px]" style={{ color: "var(--muted)" }}>
+                        {item.job_type} ({item.job_status}) · {item.job_id.slice(0, 8)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1 text-[11px]" style={{ color: "var(--muted)" }}>
+                    {missingEvidenceLabel(item.missing_evidence)} · {ownerRoleLabel(item.owner_role)}
+                  </div>
+                </li>
+              );
+            })}
           </ol>
           {usageAwaitingVerificationTruncated && (
-            <p className="mt-1.5 font-mono text-[10px] text-sky-300/90">
-              列表已按上限截断，仍有更多待核实用量的网关请求未展示。
+            <p className="mt-1.5 text-[11px]" style={{ color: "var(--muted)" }}>
+              已按上限截断。
             </p>
           )}
-        </div>
+        </details>
       )}
     </div>
   );

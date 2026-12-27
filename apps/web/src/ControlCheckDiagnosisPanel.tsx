@@ -233,7 +233,6 @@ function ControlCheckThreeDimensionGrid({ diagnosis }: { diagnosis: ControlCheck
           style={badgeStyle("warn")}
         >
           <div className="font-medium">{CONTROL_CHECK_EXECUTION_ASSURANCE_LABEL}</div>
-          <div className="mt-1 opacity-90">{diagnosis.boundary_note}</div>
         </div>
       </div>
     </div>

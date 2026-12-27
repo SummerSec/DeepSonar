@@ -466,7 +466,7 @@ export function SharedAssetDetailDrawer({
                     {details.usage.last_accessed_at ? ` · 最后服务端访问：${formatDate(details.usage.last_accessed_at)}` : ""}
                   </p>
                   {details.usage.observation_state === "no_recorded_usage" && (
-                    <p>说明：历史数据可能缺少访问记录，未观察到记录不代表资产无价值或可直接删除。</p>
+                    <p>暂无历史访问记录。</p>
                   )}
                 </div>
               )}

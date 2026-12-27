@@ -278,6 +278,63 @@ export interface SkillObservabilityQuery {
   job_type?: string;
 }
 
+export type SkillOptimizationSignal =
+  | "pull_errors"
+  | "unhelpful_feedback"
+  | "high_drop_off"
+  | "healthy"
+  | "unused_in_catalog";
+
+export interface SkillObservabilitySkillItem {
+  selector: string;
+  source_kind: "project" | "external";
+  search_hit_count: number | null;
+  pull_count: number;
+  pull_count_source: "exact" | "dedup";
+  pulled_jobs: number;
+  searched_not_pulled_count: number | null;
+  pull_denied_count: number;
+  pull_failed_count: number;
+  adopted_count: number;
+  feedback_recorded_count: number;
+  feedback_unhelpful_count: number;
+  last_used_at: string | null;
+  optimization_signal: SkillOptimizationSignal;
+}
+
+export interface PlatformApiOperationSummary {
+  operation: string;
+  total_calls: number;
+  ok_calls: number;
+  denied_calls: number;
+  error_calls: number;
+  avg_duration_ms: number | null;
+  last_called_at: string | null;
+}
+
+export interface JobSkillRecord {
+  selector: string;
+  source_kind: "project" | "external";
+  search_hits: number;
+  pulled: boolean;
+  pull_requests: number;
+  pull_denied: number;
+  pull_failed: number;
+  adopted: boolean | null;
+  feedback_outcome: string | null;
+  status: "adopted" | "pulled" | "searched_only" | "denied" | "failed";
+  last_at: string | null;
+}
+
+export interface JobPlatformApiCall {
+  operation: string;
+  status: "ok" | "denied" | "error";
+  status_code: number | null;
+  error_code: string | null;
+  duration_ms: number | null;
+  at: string;
+}
+
 export interface SkillObservabilitySummary {
   project_id: string;
   sampling_snapshot_at: string;
@@ -327,6 +384,8 @@ export interface SkillObservabilitySummary {
     client_read_confirmed_jobs: SkillObservabilityCountOrUnknown;
     client_read_unknown_jobs: number;
   };
+  skill_items?: SkillObservabilitySkillItem[];
+  platform_api_summary?: PlatformApiOperationSummary[];
   data_notes: string[];
 }
 
@@ -352,6 +411,9 @@ export interface JobSkillObservabilitySummary {
   builtin_instruction_reads: SkillObservabilityCountOrUnknown;
   evidence_label: string;
   adoption_label: "已确认采用" | "未知";
+  skill_records?: JobSkillRecord[];
+  platform_api_calls?: JobPlatformApiCall[];
+  platform_api_summary?: PlatformApiOperationSummary[];
 }
 
 export class SkillObservabilityHttpError extends Error {

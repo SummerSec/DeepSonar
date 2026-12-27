@@ -17,7 +17,7 @@ function dispositionActiveStyle(value: string): string {
   return "border-[var(--line-strong)] bg-[var(--surface-selected)] text-[var(--text-strong)] font-medium";
 }
 
-export function FindingDispositionEditor({ disposition, verifyStatus, busy, note, onNoteChange, onChange }: {
+export function FindingDispositionEditor({ disposition, busy, note, onNoteChange, onChange }: {
   disposition: string;
   verifyStatus: string;
   busy: boolean;
@@ -49,7 +49,6 @@ export function FindingDispositionEditor({ disposition, verifyStatus, busy, note
         </button>;
       })}
     </div>
-    {verifyStatus !== "confirmed" && <p className="mt-2 text-[11px] leading-4 text-zinc-500">{confirmationHint}</p>}
     <textarea
       value={note}
       onChange={event => onNoteChange(event.target.value)}

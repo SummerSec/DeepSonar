@@ -160,9 +160,7 @@ export function HumanMessageComposer({
       <section className="theme-drawer human-message-composer" role="dialog" aria-modal="true" aria-labelledby={`${inputId}-title`}>
         <header>
           <div>
-            <span>HUMAN → RUNTIME</span>
             <h2 id={`${inputId}-title`}>发送人工消息</h2>
-            <p>发送成功表示消息已记录并进入投递流程，不代表 Agent 已确认、授权已批准或任务已完成。若运行正在等待此回复，平台核验当前权限和恢复条件后，才会重新排队。</p>
           </div>
           <button type="button" onClick={onClose} disabled={busy} aria-label="关闭发消息面板"><X size={17} /></button>
         </header>
@@ -182,9 +180,6 @@ export function HumanMessageComposer({
                   : matchingIntervention ? humanInterventionSubjectKind(matchingIntervention.node) : null}
                 onRetry={showCurrentRequest ? retryRequest : onRetryIntervention}
               />
-              <p className="mt-2 text-[10px] leading-5 text-zinc-500">
-                本消息等待投递；若运行正在等待此回复，平台核验当前权限和恢复条件后，才会重新排队。消息送达、Agent 确认和任务完成分别更新。
-              </p>
             </section>
           )}
           {Boolean(targetKind) && activeReplyPurpose && !activeWaiting && <div className="human-message-feedback" role="alert">

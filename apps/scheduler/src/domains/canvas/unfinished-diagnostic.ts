@@ -118,20 +118,19 @@ export function deriveUnfinishedTaskDiagnostic(
     authorizes_retry: false as const,
   };
 
-  // 外部效果未知/待结算始终优先于归档与终态标签；归档不代表已结清，严禁自动重放。
-  // 注：has_unsettled_effect 仅覆盖非「待核实网关用量」类的 effect_pending/unknown 操作，false 不代表所有账目已结清。
+  // 外部效果未知/待结算始终优先于归档与终态标签；归档后仍须保留未结清提醒，严禁自动重放。
   if (input.has_unsettled_effect === true) {
     return {
       ...base,
       kind: "unsettled_effect",
       stop_reason:
         canvasStatus === "archived"
-          ? "任务已归档，但仍存在尚未结清或结果未知的外部操作，必须保留原状态；归档不代表已结清。"
-          : "存在尚未结清或结果未知的外部操作，必须保留原状态。",
+          ? "已归档，仍有未结清外部操作"
+          : "存在未结清外部操作，请核对回执",
       blocker: "EXTERNAL_EFFECT_UNSETTLED",
       available_actions: ["核对外部操作执行回执", "查看运行详情"],
       owner: "平台管理员",
-      missing_evidence: "缺少外部操作的最终结算回执或人工核对结论（待核实网关用量未计入此检查，不代表所有账目已结清）。",
+      missing_evidence: "缺少外部操作结算回执",
     };
   }
 
@@ -139,7 +138,7 @@ export function deriveUnfinishedTaskDiagnostic(
     return {
       ...base,
       kind: "none",
-      stop_reason: "任务已归档，不再调度新的运行（未发现非用量类未结清外部操作，不代表所有账目已结清）。",
+      stop_reason: "任务已归档，停止调度",
       blocker: null,
       available_actions: ["查看历史记录"],
       owner: "无需处理",
@@ -202,20 +201,20 @@ export function deriveUnfinishedTaskDiagnostic(
   // active_count === 0 时，历史 reporting/pending/generating/analysis_complete 标签不能证明此刻仍在执行。
   const stalePhaseNote =
     rootStatus === "reporting" || isReportPhase(reportStatus) || rootStatus === "analysis_complete"
-      ? `历史标签仍记录为「${rootStatus === "reporting" || rootStatus === "analysis_complete" ? rootStatus : reportStatus}」，但当前无活动运行，不能证明报告仍在生成。`
+      ? `历史标签「${rootStatus === "reporting" || rootStatus === "analysis_complete" ? rootStatus : reportStatus}」，当前无活动运行。`
       : null;
 
   if (jobCount > 0 && hasEnded && !hasStarted) {
     return {
       ...base,
       kind: "never_started_failed",
-      stop_reason: "运行在真正进入执行前就已终态结束，不能视为任务完成。",
+      stop_reason: "运行在进入执行前已终态结束",
       blocker: "NEVER_STARTED_TERMINAL",
       available_actions: ["查看最后结束的运行详情", "核对授权、预算与环境准入"],
       owner: "平台管理员",
       missing_evidence: stalePhaseNote
-        ? `${stalePhaseNote}缺少实际进入运行（started_at）的执行证据。`
-        : "缺少实际进入运行（started_at）的执行证据。",
+        ? `${stalePhaseNote}缺少实际启动记录`
+        : "缺少实际启动记录",
     };
   }
 
@@ -224,7 +223,7 @@ export function deriveUnfinishedTaskDiagnostic(
     return {
       ...base,
       kind: "interrupted",
-      stop_reason: `最后结束的运行${label}，当前没有后续工作。错误文本本身不构成重试授权。`,
+      stop_reason: `最后结束的运行${label}，当前无后续运行`,
       blocker:
         lastTerminalJobStatus === "orphan"
           ? "EXECUTION_ORPHANED"
@@ -234,8 +233,8 @@ export function deriveUnfinishedTaskDiagnostic(
       available_actions: ["查看中断运行详情", "核对执行回执、权限与预算后再决定是否人工恢复"],
       owner: lastTerminalJobStatus === "orphan" ? "平台管理员" : "操作员",
       missing_evidence: stalePhaseNote
-        ? `${stalePhaseNote}仅凭终态无法确认根因或恢复条件；须在运行详情中核对调度器状态、执行回执与权限预算。`
-        : "仅凭终态无法确认根因或恢复条件；须在运行详情中核对调度器状态、执行回执与权限预算。",
+        ? `${stalePhaseNote}待核对运行回执与权限预算`
+        : "待核对运行回执与权限预算",
     };
   }
 
@@ -243,13 +242,13 @@ export function deriveUnfinishedTaskDiagnostic(
     return {
       ...base,
       kind: "cancelled_unreported",
-      stop_reason: "最后结束的运行已取消，任务尚无完成记录或有效报告。已取消运行不得自动重放。",
+      stop_reason: "最后结束的运行已取消，暂无有效报告",
       blocker: "EXECUTION_CANCELLED",
       available_actions: ["查看运行详情与取消事件"],
       owner: "任务负责人",
       missing_evidence: stalePhaseNote
-        ? `${stalePhaseNote}缺少取消后的任务处置决定、完成记录或有效报告。`
-        : "缺少取消后的任务处置决定、完成记录或有效报告。",
+        ? `${stalePhaseNote}缺少取消后处置决定或有效报告`
+        : "缺少取消后处置决定或有效报告",
     };
   }
 
@@ -257,13 +256,13 @@ export function deriveUnfinishedTaskDiagnostic(
     return {
       ...base,
       kind: "succeeded_unreported",
-      stop_reason: "最后结束的运行成功，任务尚无完成记录或有效报告，不构成自动重试授权。",
+      stop_reason: "最后结束的运行成功，暂无完成记录或报告",
       blocker: "MISSING_COMPLETION_OR_REPORT",
       available_actions: ["查看最后结束的运行详情", "核对任务总览与既有结果"],
       owner: "任务负责人",
       missing_evidence: stalePhaseNote
-        ? `${stalePhaseNote}缺少任务完成记录（root_status=succeeded）或有效报告（report_status=succeeded）。`
-        : "缺少任务完成记录（root_status=succeeded）或有效报告（report_status=succeeded）。",
+        ? `${stalePhaseNote}缺少完成记录或有效报告`
+        : "缺少完成记录或有效报告",
     };
   }
 

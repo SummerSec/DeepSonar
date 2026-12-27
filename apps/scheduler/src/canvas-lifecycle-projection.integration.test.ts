@@ -179,7 +179,7 @@ if (!testDatabaseUrl) {
           assert.equal(d.kind, "interrupted");
           assert.notEqual(d.owner, "无需处理");
           assert.doesNotMatch(d.stop_reason, /正在生成报告/);
-          assert.match(d.missing_evidence ?? "", /不能证明报告仍在生成/);
+          assert.match(d.missing_evidence ?? "", /历史标签「generating」，当前无活动运行/);
         }
 
         // 恢复为成功并补入有效报告 -> 收口为 none
@@ -209,7 +209,8 @@ if (!testDatabaseUrl) {
         for (const row of [await listOne(), await detailOne()]) {
           assertNoInternalFields(row);
           assert.equal(row.unfinished_diagnostic.kind, "none");
-          assert.match(row.unfinished_diagnostic.stop_reason, /不代表所有账目已结清/);
+          assert.match(row.unfinished_diagnostic.stop_reason, /任务已归档，停止调度/);
+          assert.doesNotMatch(row.unfinished_diagnostic.stop_reason, /所有账目已结清/);
         }
         await sql`UPDATE canvases SET status = 'active', archived_at = NULL WHERE id = ${canvasId}`;
         await sql`DELETE FROM job_usage_ledger WHERE attempt_id = ${attempt.id}`;

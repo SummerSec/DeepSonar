@@ -467,10 +467,10 @@ test("empty states distinguish no tasks, no confirmed Finding, and loading", () 
   assert.equal(projectReportsWorkbenchKind({ loading: false, error: null, taskCount: 0, deliverableCount: 0 }), "no_tasks");
   assert.equal(projectReportsWorkbenchKind({ loading: false, error: null, taskCount: 3, deliverableCount: 0 }), "no_confirmed_finding");
   assert.equal(projectReportsWorkbenchKind({ loading: false, error: "stale", taskCount: 3, deliverableCount: 2 }), "ready");
-  assert.equal(PROJECT_REPORTS_EMPTY.no_confirmed_finding.title, "没有可交付报告");
-  assert.match(PROJECT_REPORTS_EMPTY.no_confirmed_finding.hint, /confirmed Finding/);
+  assert.equal(PROJECT_REPORTS_EMPTY.no_confirmed_finding.title, "暂无可交付报告");
+  assert.match(PROJECT_REPORTS_EMPTY.no_confirmed_finding.hint, /已确认漏洞报告/);
   assert.notEqual(FINDING_REPORT_LIST_EMPTY.title, PROJECT_REPORTS_EMPTY.no_tasks.title);
-  assert.match(FINDING_REPORT_LIST_EMPTY.title, /没有 confirmed Finding/);
+  assert.match(FINDING_REPORT_LIST_EMPTY.title, /暂无已确认漏洞/);
 });
 
 test("tasks with content stay collapsed by default and only appear as context", () => {

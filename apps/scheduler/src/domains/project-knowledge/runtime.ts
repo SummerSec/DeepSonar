@@ -8,7 +8,7 @@ import { createProjectKnowledgeApplication, recordKnowledgeUsage, KnowledgeOpera
 import { buildKnowledgeFeedbackHint } from "./feedback-hint.js";
 import { buildPullSkillNote, buildSkillCatalogNote } from "../platform-api/agent-note.js";
 import { submitTaskKnowledgeSuggestion } from "./closeout-intake.js";
-import { projectSkillMetadata, pullProjectSkill, visibleKnowledgeEntries, type FrozenKnowledgeCatalog } from "./catalog-snapshot.js";
+import { projectSkillMetadata, projectSkillSelector, pullProjectSkill, visibleKnowledgeEntries, type FrozenKnowledgeCatalog } from "./catalog-snapshot.js";
 import { SKILL_AUDIT_ACTIONS } from "./skill-observability.js";
 import type { KnowledgeDb } from "./types.js";
 import { EventRateLimitError } from "../event-ingestion/rate-limit.js";
@@ -109,32 +109,58 @@ export function createKnowledgeRuntime(input: {
       }
       if (operation === "pull_skill") {
         let selectorKind: "project" | "external" | "unknown" = "unknown";
+        let authorizedSelector: string | null = null;
+        let parsedRequest = false;
         try {
           const payload = PullSkillPayload.parse(context.input);
+          parsedRequest = true;
           selectorKind = payload.selector.startsWith("project:") ? "project" : "external";
-          await recordSkillRuntimeAudit(input.db, {
-            action: SKILL_AUDIT_ACTIONS.pullRequested,
-            projectId: context.projectId,
-            jobId: context.jobId,
-            result: "ok",
-            after: { operation, request_count: 1, selector_kind: selectorKind },
-          });
           let skill, entry;
           let requiredSkills: AvailableSkill[] | undefined;
           if (payload.selector.startsWith("project:")) {
-            const result = await pullProjectSkill(input.db, context.projectId, snapshot.project_knowledge_catalog, payload.selector, payload.expected_content_hash);
-            skill = result.skill; entry = result.entry;
+            try {
+              const result = await pullProjectSkill(input.db, context.projectId, snapshot.project_knowledge_catalog, payload.selector, payload.expected_content_hash);
+              skill = result.skill;
+              entry = result.entry;
+              authorizedSelector = skill.selector;
+            } catch (projectErr) {
+              // 仅当已通过可见性与撤销校验（哈希不匹配）时，记录冻结目录内的规范标识。
+              if (projectErr instanceof KnowledgeOperationError && projectErr.error_code === "KNOWLEDGE_HASH_MISMATCH") {
+                const matchedEntry = snapshot.project_knowledge_catalog?.entries?.find(
+                  (item) => item.kind === "skill" && projectSkillSelector(item) === payload.selector,
+                );
+                if (matchedEntry) authorizedSelector = projectSkillSelector(matchedEntry);
+              }
+              throw projectErr;
+            }
           } else {
             const sources = await loadJobSkillCatalog(input.db as never, context.projectId, snapshot.job_skill_catalog);
+            // 仅当请求 selector 精确命中冻结授权目录时，才允许写入规范标识。
+            const matchedExternal = availableSkillEntries(sources).find((item) => item.selector === payload.selector);
+            if (matchedExternal) authorizedSelector = matchedExternal.selector;
             const result = pullFrozenJobSkill(snapshot.job_skill_catalog!, sources, payload.selector, payload.expected_content_hash);
             if (!result.ok) throw new KnowledgeOperationError(result.error_code, result.message);
             skill = result.skill;
+            authorizedSelector = skill.selector;
             requiredSkills = result.required_skills && result.required_skills.length > 0 ? result.required_skills : undefined;
           }
           const usage_ref = await recordKnowledgeUsage(input.db, {
             jobId: context.jobId, projectId: context.projectId, attemptId: String(job.attempt_id),
             selector: skill.selector, contentHash: skill.content_hash,
             ...(entry ? { ownerProjectId: entry.owner_project_id, versionId: entry.version_id } : {}),
+          });
+          await recordSkillRuntimeAudit(input.db, {
+            action: SKILL_AUDIT_ACTIONS.pullRequested,
+            projectId: context.projectId,
+            jobId: context.jobId,
+            result: "ok",
+            after: {
+              operation,
+              request_count: 1,
+              selector_kind: selectorKind,
+              selector: skill.selector,
+              selector_verified: true,
+            },
           });
           const allowedTools = snapshot.platform_tools ?? [];
           const feedback_hint = buildKnowledgeFeedbackHint(usage_ref, allowedTools);
@@ -152,13 +178,36 @@ export function createKnowledgeRuntime(input: {
             ? pullError.error_code
             : "SKILL_PULL_FAILED";
           const isDenied = SKILL_PULL_DENIED_CODES.has(errorCode);
+          // 拒绝或未授权输入绝不写入原始 selector，防止伪造或越权标识进入审计与观测投影。
+          const safeSelectorFields = !isDenied && authorizedSelector
+            ? { selector: authorizedSelector, selector_verified: true }
+            : {};
+          if (parsedRequest) {
+            await recordSkillRuntimeAudit(input.db, {
+              action: SKILL_AUDIT_ACTIONS.pullRequested,
+              projectId: context.projectId,
+              jobId: context.jobId,
+              result: isDenied ? "denied" : "error",
+              errorCode,
+              after: {
+                operation,
+                request_count: 1,
+                selector_kind: selectorKind,
+                ...safeSelectorFields,
+              },
+            });
+          }
           await recordSkillRuntimeAudit(input.db, {
             action: isDenied ? SKILL_AUDIT_ACTIONS.pullDenied : SKILL_AUDIT_ACTIONS.pullFailed,
             projectId: context.projectId,
             jobId: context.jobId,
             result: isDenied ? "denied" : "error",
             errorCode,
-            after: { operation, selector_kind: selectorKind },
+            after: {
+              operation,
+              selector_kind: selectorKind,
+              ...safeSelectorFields,
+            },
           });
           throw pullError;
         }
@@ -182,6 +231,7 @@ export function createKnowledgeRuntime(input: {
           matched_count: all.length,
           returned_count: page.length,
           has_query: Boolean(query?.trim()),
+          ...(all.length > 0 ? { returned_selectors: page.map((item) => item.selector) } : {}),
         },
       });
       return {

@@ -327,23 +327,23 @@ async function run() {
     // 1. 非 admin：分列展示阻塞外部效果与待核实用量及截断提示，但不显示管理员结清按钮。
     state.isAdmin = false;
     await cdp.send("Page.navigate", { url: reportUrl });
-    const opText = await waitForText(cdp, /阻塞收口的未决外部效果/);
-    assert.match(opText, /已展示前 1 条，已截断/);
-    assert.match(opText, /待核实用量的网关请求/);
-    assert.match(opText, /仍有更多阻塞收口的未决外部效果未展示/);
-    assert.match(opText, /仍有更多待核实用量的网关请求未展示/);
+    const opText = await waitForText(cdp, /未决外部操作（前 1 条）/);
+    assert.match(opText, /阻塞收口/);
+    assert.match(opText, /已按上限截断，请以单 Job 恢复诊断为准。/);
+    assert.match(opText, /待核实用量（前 1 条）/);
+    assert.match(opText, /已按上限截断。/);
     const opButtons = await cdp.evaluate(
-      `[...document.querySelectorAll('button')].filter((b) => (b.textContent ?? '').includes('管理员单条见证结清')).length`,
+      `[...document.querySelectorAll('button')].filter((b) => (b.textContent ?? '').includes('人工核销')).length`,
     );
-    assert.equal(Number(opButtons), 0, "非 admin 不得渲染管理员单条见证结清按钮");
+    assert.equal(Number(opButtons), 0, "非 admin 不得渲染人工核销按钮");
     console.log("[effect-reconciliation-browser] 场景 1 通过：非 admin 分列展示、截断提示与隐藏结清入口");
 
     // 2. admin：初始不预选 outcome（提交按钮禁用）；主动选结论后 403 原地保留错误与输入；随后 200 结清并刷新出报告。
     state.isAdmin = true;
     await cdp.send("Page.navigate", { url: reportUrl });
-    await waitForText(cdp, /管理员单条见证结清/);
+    await waitForText(cdp, /人工核销/);
     await cdp.evaluate(`(() => {
-      const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('管理员单条见证结清'));
+      const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('人工核销'));
       btn?.click();
     })()`);
     await sleep(250);
@@ -380,7 +380,8 @@ async function run() {
     })()`);
     const errText = await waitForText(cdp, /operator effect settlement requires admin|OPERATOR_SETTLEMENT_FORBIDDEN|403/i);
     assert.equal(state.settled, false);
-    assert.match(errText, /阻塞收口的未决外部效果/);
+    assert.match(errText, /未决外部操作（前 1 条）/);
+    assert.match(errText, /阻塞收口/);
 
     // 再次提交（200 成功）-> 触发 onSettled 刷新并展示生成的报告正文
     await cdp.evaluate(`(() => {

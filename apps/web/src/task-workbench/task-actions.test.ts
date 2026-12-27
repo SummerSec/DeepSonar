@@ -382,3 +382,99 @@ test("terminal human history keeps unresolved effects ahead of read-only history
   assert.equal(rows[0].recommended_action, "confirm_unknown_effect");
   assert.doesNotMatch(rows[0].title, /等待人工|等待处理/);
 });
+
+test("active job with in-flight effect_pending entries never triggers false-positive diagnostics", () => {
+  const activeAttempt = { id: "att-active", status: "active", finished_at: null };
+  const inFlightEffects = [
+    { effect_id: "agent_run:1", attempt_id: "att-active", effect_kind: "agent_run", status: "effect_pending" },
+    { effect_id: "gateway_model_request:1", attempt_id: "att-active", effect_kind: "gateway_model_request", status: "effect_pending" },
+  ];
+  const running = projectJobActions({
+    job: { id: "job-running", status: "running", error: null },
+    attempts: [activeAttempt],
+    effects: inFlightEffects,
+  });
+  assert.deepEqual(running, { actions: [], repair: null });
+
+  const waitingHuman = projectJobActions({
+    job: { id: "job-wait", status: "waiting_human", error: null },
+    attempts: [activeAttempt],
+    effects: inFlightEffects,
+  });
+  assert.deepEqual(waitingHuman, { actions: [], repair: null });
+
+  // 混合历史状态：活跃 Job 下历史已结束 Attempt 的 effect_pending 仍必须报错且保留对账入口
+  const mixed = projectJobActions({
+    job: { id: "job-mixed", status: "running", error: null },
+    attempts: [
+      { id: "att-old", status: "failed", finished_at: "2026-12-26T00:00:00.000Z" },
+      { id: "att-cur", status: "active", finished_at: null },
+    ],
+    effects: [
+      { effect_id: "agent_run:old", attempt_id: "att-old", effect_kind: "agent_run", status: "effect_pending" },
+      { effect_id: "agent_run:cur", attempt_id: "att-cur", effect_kind: "agent_run", status: "effect_pending" },
+    ],
+  });
+  assert.equal(mixed.actions[0]?.kind, "unknown_effect");
+  assert.equal(mixed.repair?.category, "unknown_external_effect");
+  assert.deepEqual(
+    mixed.repair?.unknown_effects.map((e) => e.effect_id),
+    ["agent_run:old"],
+  );
+
+  // 缺少 Attempt 证据、缺失 attempt_id 或 Attempt 已有 finished_at 时必须 fail closed
+  const missingAttempts = projectJobActions({
+    job: { id: "job-no-attempts", status: "running", error: null },
+    effects: [{ effect_id: "agent_run:1", attempt_id: "att-active", effect_kind: "agent_run", status: "effect_pending" }],
+  });
+  assert.equal(missingAttempts.actions[0]?.kind, "unknown_effect");
+
+  const missingAttemptId = projectJobActions({
+    job: { id: "job-no-att-id", status: "running", error: null },
+    attempts: [activeAttempt],
+    effects: [{ effect_id: "agent_run:1", effect_kind: "agent_run", status: "effect_pending" }],
+  });
+  assert.equal(missingAttemptId.actions[0]?.kind, "unknown_effect");
+
+  const finishedActiveAttempt = projectJobActions({
+    job: { id: "job-finished-att", status: "running", error: null },
+    attempts: [{ id: "att-active", status: "active", finished_at: "2026-12-26T00:01:00.000Z" }],
+    effects: [{ effect_id: "agent_run:1", attempt_id: "att-active", effect_kind: "agent_run", status: "effect_pending" }],
+  });
+  assert.equal(finishedActiveAttempt.actions[0]?.kind, "unknown_effect");
+
+  // 仅含待核实网关用量的 unknown 效果不得被误判为 replay_safe=true
+  const timeoutWithUsageUnknown = projectJobActions({
+    job: { id: "job-timeout-usage", status: "timeout", error: null },
+    effects: [{
+      effect_id: "gateway_model_request:1",
+      attempt_id: "att-old",
+      effect_kind: "gateway_model_request",
+      status: "unknown",
+      usage_awaiting_verification: true,
+    }],
+  });
+  assert.equal(timeoutWithUsageUnknown.actions[0]?.kind, "unknown_effect");
+  assert.notEqual(timeoutWithUsageUnknown.actions[0]?.kind, "transient_retry");
+  assert.doesNotMatch(timeoutWithUsageUnknown.actions[0]?.reason ?? "", /证明没有未决外部效果/);
+
+  // 终态遗留相同 effect_pending 仍必须报错并拦截自动重试
+  for (const terminalStatus of ["failed", "timeout"] as const) {
+    const ended = projectJobActions({
+      job: { id: `job-${terminalStatus}`, status: terminalStatus, error: null },
+      attempts: [activeAttempt],
+      effects: inFlightEffects,
+    });
+    assert.equal(ended.actions[0]?.kind, "unknown_effect");
+    assert.equal(ended.repair?.category, "unknown_external_effect");
+  }
+
+  // 活跃 Job 中明确为 unknown 的效果仍需警示
+  const runningUnknown = projectJobActions({
+    job: { id: "job-running-unknown", status: "running", error: null },
+    attempts: [activeAttempt],
+    effects: [{ effect_id: "agent_run:1", attempt_id: "att-active", effect_kind: "agent_run", status: "unknown" }],
+  });
+  assert.equal(runningUnknown.actions[0]?.kind, "unknown_effect");
+  assert.equal(runningUnknown.repair?.category, "unknown_external_effect");
+});

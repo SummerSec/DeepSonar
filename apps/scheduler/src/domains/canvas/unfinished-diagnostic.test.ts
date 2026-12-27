@@ -31,9 +31,9 @@ test("#1822 只读诊断：区分创建顺序与结束顺序，并明确无完�
   assert.equal(diag.last_created_job_status, "failed");
   assert.equal(diag.read_only, true);
   assert.equal(diag.authorizes_retry, false);
-  assert.match(diag.stop_reason, /最后结束的运行成功.*尚无完成记录/);
+  assert.match(diag.stop_reason, /最后结束的运行成功.*暂无完成记录或报告/);
   assert.match(diag.last_progress_source, /00000000.*成功.*最后创建的运行.*失败/);
-  assert.match(diag.missing_evidence ?? "", /root_status=succeeded|report_status=succeeded/);
+  assert.match(diag.missing_evidence ?? "", /缺少完成记录或有效报告/);
 });
 
 test("#1822 只读诊断：覆盖失败/失联/超时/取消/从未开始失败/暂停/等待人工/未结清外部效果", () => {
@@ -74,7 +74,7 @@ test("#1822 只读诊断：覆盖失败/失联/超时/取消/从未开始失败/
   });
   assert.equal(cancelled.kind, "cancelled_unreported");
   assert.equal(cancelled.blocker, "EXECUTION_CANCELLED");
-  assert.match(cancelled.stop_reason, /不得自动重放/);
+  assert.match(cancelled.stop_reason, /已取消/);
   assert.equal(cancelled.authorizes_retry, false);
 
   const neverStarted = deriveUnfinishedTaskDiagnostic({
@@ -148,7 +148,7 @@ test("#1822 只读诊断：覆盖失败/失联/超时/取消/从未开始失败/
     last_job_status: "failed",
   });
   assert.equal(archived.kind, "none");
-  assert.match(archived.stop_reason, /不代表所有账目已结清/);
+  assert.match(archived.stop_reason, /任务已归档/);
 
   // 归档但仍存在未结清外部效果：必须保留风险提示，不得等同于已结清
   const archivedUnsettled = deriveUnfinishedTaskDiagnostic({
@@ -160,7 +160,7 @@ test("#1822 只读诊断：覆盖失败/失联/超时/取消/从未开始失败/
   });
   assert.equal(archivedUnsettled.kind, "unsettled_effect");
   assert.equal(archivedUnsettled.owner, "平台管理员");
-  assert.match(archivedUnsettled.stop_reason, /归档不代表已结清/);
+  assert.match(archivedUnsettled.stop_reason, /已归档，仍有未结清外部操作/);
   assert.equal(archivedUnsettled.authorizes_retry, false);
 
   // active_count=0 时历史 generating / reporting 标签不得再判为「正在生成报告」「无需处理」
@@ -173,7 +173,7 @@ test("#1822 只读诊断：覆盖失败/失联/超时/取消/从未开始失败/
   assert.equal(staleGeneratingFailed.kind, "interrupted");
   assert.notEqual(staleGeneratingFailed.owner, "无需处理");
   assert.doesNotMatch(staleGeneratingFailed.stop_reason, /正在生成报告/);
-  assert.match(staleGeneratingFailed.missing_evidence ?? "", /generating.*不能证明报告仍在生成/);
+  assert.match(staleGeneratingFailed.missing_evidence ?? "", /generating.*当前无活动运行/);
 
   const staleGeneratingSucceeded = deriveUnfinishedTaskDiagnostic({
     ...base,
@@ -185,7 +185,7 @@ test("#1822 只读诊断：覆盖失败/失联/超时/取消/从未开始失败/
   assert.equal(staleGeneratingSucceeded.kind, "succeeded_unreported");
   assert.equal(staleGeneratingSucceeded.owner, "任务负责人");
   assert.doesNotMatch(staleGeneratingSucceeded.stop_reason, /正在生成报告/);
-  assert.match(staleGeneratingSucceeded.missing_evidence ?? "", /不能证明报告仍在生成/);
+  assert.match(staleGeneratingSucceeded.missing_evidence ?? "", /当前无活动运行/);
 
   const stalePhaseNoTerminal = deriveUnfinishedTaskDiagnostic({
     ...base,

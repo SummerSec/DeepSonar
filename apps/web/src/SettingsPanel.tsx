@@ -1,6 +1,5 @@
 import { ProjectRuntimeImageAuthority } from "./components/ProjectRuntimeImageAuthority";
-import { FloppyDisk, GearSix, PencilSimple, Plus, Trash, X } from "@phosphor-icons/react";
-import { ROLE_UI_COLOR_PATTERN } from "@deepsonar/shared-types";
+import { FloppyDisk, Plus, X } from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
@@ -14,7 +13,6 @@ import {
   type FindingProtocolConfig,
   type EffectiveFindingProtocol,
   type RoleConfigInput,
-  type RoleConfigView,
   type SkillSource,
   type SkillSourceDetail,
 } from "./api";
@@ -23,7 +21,7 @@ import { canAccessAnyScope } from "./permissions";
 
 import { TokensPanel } from "./TokensPanel";
 import { CredentialsPanel } from "./CredentialsPanel";
-import { RoleConfigEditor } from "./RoleConfigEditor";
+import { RoleWorkbench } from "./components/RoleWorkbench";
 import {
   type GlobalSettingsSection,
   type SettingsTab as Tab,
@@ -35,7 +33,6 @@ import {
 import { TransferPanel } from "./TransferPanel";
 import { UsersPanel } from "./UsersPanel";
 import { AccountPanel } from "./AccountPanel";
-import { MarkdownView } from "./MarkdownView";
 import { FindingProtocolEditor } from "./FindingProtocolEditor";
 import { SharedAssetsPanel } from "./SharedAssetsPanel";
 import { SearchableSelect } from "./SearchableSelect";
@@ -67,26 +64,6 @@ export function nextEnabledRoleNames(roles: ProjectRole[], targetName: string): 
 
 const inputCls = "theme-input-surface ds-input ds-input-mono";
 const labelCls = "ds-field-label";
-
-// ---------- 角色表单状态（§8.3） ----------
-
-interface RoleForm {
-  id: string | null;
-  name: string;
-  title: string;
-  description: string;
-  builtin: boolean;
-  kind: "hub" | "system" | "role";
-}
-
-const EMPTY_ROLE: RoleForm = {
-  id: null,
-  name: "",
-  title: "",
-  description: "",
-  builtin: false,
-  kind: "role",
-};
 
 export function SettingsPanel({
   projectId,
@@ -127,11 +104,9 @@ export function SettingsPanel({
   const [sourceDetails, setSourceDetails] = useState<Record<string, SkillSourceDetail>>({});
   const [newSource, setNewSource] = useState({ name: "", repo_url: "", branch: "main" });
   const [roles, setRoles] = useState<ProjectRole[]>([]);
-  const [roleForm, setRoleForm] = useState<RoleForm>(EMPTY_ROLE);
-  // 角色即配置：全局缺省清单 + 项目视角清单 + 正在编辑运行配置的角色 id
+  // 角色即配置：全局缺省清单 + 项目视角清单
   const [globalConfigs, setGlobalConfigs] = useState<GlobalRoleConfigEntry[]>([]);
   const [projConfigs, setProjConfigs] = useState<ProjectRoleConfigEntry[]>([]);
-  const [configRoleId, setConfigRoleId] = useState<string | null>(null);
   const [configBusy, setConfigBusy] = useState(false);
   const canManageSources = canAccessAnyScope(me, ["skills:write"]) && !me?.actor?.project_id;
   const feedbackScope = `${projectId ?? "global"}:${globalSection}`;
@@ -320,9 +295,8 @@ export function SettingsPanel({
       flash(projectId ? "项目覆盖已保存（下一 job 生效）" : "全局缺省已保存（下一 job 生效）");
       setConfigSaved(true);
       window.setTimeout(() => {
-        setConfigRoleId(null);
         setConfigSaved(false);
-      }, 1200);
+      }, 1600);
       reload();
     } catch (e) {
       setConfigFailed(true);
@@ -341,27 +315,6 @@ export function SettingsPanel({
       reload();
     } catch (e) {
       flash(`移除失败：${e instanceof Error ? e.message : e}`, "error");
-    }
-  };
-
-  const saveRole = async () => {
-    try {
-      const body = {
-        title: roleForm.title.trim(),
-        description: roleForm.description.trim(),
-      };
-      if (roleForm.id) {
-        await api.updateRole(roleForm.id, body);
-        flash("角色已保存（下一 job 生效）");
-      } else {
-        if (!roleForm.name.trim()) return flash("角色标识必填", "error");
-        await api.createRole({ name: roleForm.name.trim(), ...body });
-        flash("角色已创建（默认可用，由 Hub 决定是否派发）");
-      }
-      setRoleForm(EMPTY_ROLE);
-      reload();
-    } catch (e) {
-      flash(`保存失败：${e instanceof Error ? e.message : e}`, "error");
     }
   };
 
@@ -400,177 +353,6 @@ export function SettingsPanel({
       else next[provider] = Math.max(0, Number(raw));
       return { ...current, maxConcurrentByProvider: next };
     });
-  };
-
-  // ---------- 角色行（运行配置入口 + 配置来源徽标） ----------
-
-  const globalConfigOf = (roleId: string): RoleConfigView | null =>
-    globalConfigs.find((c) => c.role_id === roleId) ?? null;
-  const projConfigOf = (roleId: string) => projConfigs.find((c) => c.role_id === roleId) ?? null;
-  /** kind 只读徽标：Hub / 系统角色；普通角色不展示 */
-  const kindBadge = (kind: string) =>
-    kind === "hub" ? (
-      <span className="kind-badge kind-badge-hub">
-        Hub 中枢
-      </span>
-    ) : kind === "system" ? (
-      <span className="kind-badge kind-badge-system">
-        系统角色
-      </span>
-    ) : null;
-
-  /** 项目模式：配置来源徽标（项目覆盖 / 全局缺省 / 未配置） */
-  const sourceBadge = (roleId: string) => {
-    const src = projConfigOf(roleId)?.config_source;
-    if (src === "project")
-      return (
-        <span className="rounded-full bg-acc-500/[.07] px-2 py-1 font-mono text-[9px] text-acc-400 ring-1 ring-acc-400/15">项目覆盖</span>
-      );
-    if (src === "global")
-      return (
-        <span className="rounded-full bg-white/[.035] px-2 py-1 font-mono text-[9px] text-zinc-500 ring-1 ring-white/[.06]">全局缺省</span>
-      );
-    return (
-      <span className="theme-chip rounded-full px-2 py-1 font-mono text-[9px] text-zinc-600 ring-1">未配置</span>
-    );
-  };
-
-  /** 单个角色行：启用勾选（项目）+ 模板编辑入口（全局）+ 运行配置编辑器 */
-  const renderRoleRow = (r: ProjectRole) => {
-    const globalCfg = globalConfigOf(r.id);
-    const projEntry = projConfigOf(r.id);
-    const editing = configRoleId === r.id;
-    const kindTone =
-      r.kind === "system"
-        ? "bg-amber-400/[.06] ring-amber-400/30 hover:bg-amber-400/[.09] hover:ring-amber-400/45"
-        : r.kind === "hub"
-          ? "bg-violet-400/[.06] ring-violet-400/30 hover:bg-violet-400/[.09] hover:ring-violet-400/45"
-          : "bg-white/[.022] ring-white/[.055] hover:bg-white/[.038] hover:ring-white/[.09]";
-    const editingTone =
-      r.kind === "system"
-        ? "bg-amber-400/[.1] ring-amber-400/45"
-        : r.kind === "hub"
-          ? "bg-violet-400/[.1] ring-violet-400/45"
-          : "bg-acc-500/[.045] ring-acc-400/25";
-    return (
-      <div
-        key={r.id}
-        className={`role-card min-w-0 rounded-[22px] p-4 ring-1 transition-all ${editing ? "sm:col-span-2 xl:col-span-3" : ""} ${
-          roleForm.id === r.id || editing ? editingTone : kindTone
-        } ${r.kind === "system" ? "shadow-[inset_3px_0_0_#f0a35e]" : r.kind === "hub" ? "shadow-[inset_3px_0_0_#c084fc]" : ""}`}
-      >
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1.5">
-          {projectId ? (
-            <span className="flex items-center gap-1.5">
-              {r.kind === "role" && typeof r.ui_color === "string" && ROLE_UI_COLOR_PATTERN.test(r.ui_color) && (
-                <span
-                  className="inline-block size-2.5 rounded-full ring-1 ring-white/20"
-                  style={{ background: r.ui_color }}
-                  title={`工作角色专色 ${r.ui_color}`}
-                  aria-label={`工作角色专色 ${r.ui_color}`}
-                />
-              )}
-              <span className="font-mono text-[13px] font-medium text-zinc-100">{r.name}</span>
-              <span className="text-[11px] text-zinc-500">{r.title}</span>
-            </span>
-          ) : (
-            <button
-              onClick={() =>
-                setRoleForm({
-                  id: r.id,
-                  name: r.name,
-                  title: r.title,
-                  description: r.description,
-                  builtin: r.builtin,
-                  kind: r.kind,
-                })
-              }
-              className="flex items-center gap-1.5 text-left"
-              title="编辑角色职责"
-            >
-              {r.kind === "role" && typeof r.ui_color === "string" && ROLE_UI_COLOR_PATTERN.test(r.ui_color) && (
-                <span
-                  className="inline-block size-2.5 rounded-full ring-1 ring-white/20"
-                  style={{ background: r.ui_color }}
-                  title={`工作角色专色 ${r.ui_color}`}
-                  aria-label={`工作角色专色 ${r.ui_color}`}
-                />
-              )}
-              <span className="font-mono text-[13px] font-medium text-zinc-100">{r.name}</span>
-              <span className="text-[11px] text-zinc-500">{r.title}</span>
-              <PencilSimple size={12} className="text-zinc-600" />
-            </button>
-          )}
-          {kindBadge(r.kind)}
-          {r.builtin && r.kind === "role" && (
-            <span className="rounded-full bg-white/[.03] px-2 py-1 font-mono text-[9px] text-zinc-600 ring-1 ring-white/[.05]">内置</span>
-          )}
-          {projectId && sourceBadge(r.id)}
-          {!projectId && (
-            <span className="font-mono text-[9px] text-zinc-600">
-              {globalCfg
-                ? `职责配置 · v${globalCfg.version}`
-                : "未配置"}
-            </span>
-          )}
-          </div>
-          {/* 运行配置入口：全局=编辑缺省；项目=添加/编辑覆盖 */}
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-          <button
-            onClick={() => setConfigRoleId(editing ? null : r.id)}
-            className="flex items-center gap-1 whitespace-nowrap rounded-full bg-white/[.035] px-3 py-1.5 font-mono text-[10px] text-zinc-400 ring-1 ring-white/[.06] transition-colors hover:bg-acc-500/[.07] hover:text-acc-300 hover:ring-acc-400/20"
-            title={projectId ? "项目覆盖：指令 / 平台工具 / 模块" : "全局缺省：指令 / 平台工具 / 模块"}
-          >
-            <GearSix size={12} />
-            {projectId ? (projEntry?.project_config_id ? "编辑覆盖" : "添加覆盖") : "角色配置"}
-          </button>
-          {projectId && projEntry?.project_config_id && (
-            <button
-              onClick={() => removeProjectConfig(r.id)}
-              className="flex items-center gap-1 whitespace-nowrap rounded-full bg-red-400/[.05] px-3 py-1.5 font-mono text-[10px] text-red-300 ring-1 ring-red-300/15 transition-colors hover:bg-red-400/[.09]"
-              title="删除项目覆盖，回落全局缺省"
-            >
-              <Trash size={11} /> 移除覆盖
-            </button>
-          )}
-          </div>
-        </div>
-        {r.description && (
-          <div className={`mt-3 text-[11px] leading-5 text-zinc-600 ${projectId && r.kind === "role" ? "pl-6" : ""}`}>
-            <MarkdownView markdown={r.description} controls={false} />
-          </div>
-        )}
-        {editing && (
-          <div className="mt-4 border-t border-white/[.05] pt-4">
-            <RoleConfigEditor
-              title={`${projectId ? "项目覆盖" : "全局缺省配置"} · ${r.name}`}
-              roleName={r.name}
-              roleKind={r.kind}
-              projectId={projectId ?? undefined}
-              initial={projectId ? (projEntry?.project_config ?? globalCfg) : globalCfg}
-              credentials={
-                projectId
-                  ? credentials.filter((c) => c.project_id === null || c.project_id === projectId)
-                  : credentials.filter((c) => c.project_id === null)
-              }
-              sources={sources}
-              sourceDetails={sourceDetails}
-              busy={configBusy}
-              saved={configSaved}
-              failed={configFailed}
-              onSave={(body) => saveRoleConfig(r.id, body)}
-              onCancel={() => setConfigRoleId(null)}
-            />
-            {projectId && projEntry?.project_config_id && (
-              <div className="mt-1 font-mono text-[12px] text-zinc-600">
-                已有项目覆盖（v{projEntry.project_config_version}）：表单已载入项目实时配置，保存将整体替换现有覆盖。
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-    );
   };
 
   const shellCls =
@@ -907,147 +689,41 @@ export function SettingsPanel({
         {activeTab === "assets" && !projectId && <SharedAssetsPanel projectId={null} />}
 
         {activeTab === "roles" && (
-          <div className="flex flex-col gap-3">
-            <div className="settings-role-intro flex items-center gap-1 text-[13px] text-zinc-400">
-              {projectId ? "项目角色启用与覆盖" : "角色注册与全局运行缺省"}
-              <HelpTip>
-                {projectId ? (
-                  <>
-                    本项目只声明与全局缺省的差异：<strong>启用 Hub 可派发的角色，并在确有需要时覆盖运行配置</strong>。
-                    未覆盖项继续继承全局值，避免项目配置漂移。
-                  </>
-                ) : (
-                  <>
-                    系统角色由调度器调用，工作角色由 Hub 按意图派发。先为需要使用的角色设置<strong>可信的全局运行配置</strong>，
-                    再由各项目决定启用范围或少量覆盖。点击角色名称编辑 Hub 可见的职责描述。
-                  </>
-                )}
-              </HelpTip>
-            </div>
-
-            {/* Hub 与 系统角色分开展示，颜色显著不同 */}
-            {roles.some((r) => r.kind === "hub") && (
-              <>
-                <div className="mt-1 flex flex-wrap items-baseline gap-2">
-                  <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.14em] text-violet-300">
-                    Hub 中枢
-                    <HelpTip>决策与派发；与调度内核系统角色不同色</HelpTip>
-                  </span>
-                </div>
-                <div className="ds-role-card-grid">
-                  {roles.filter((r) => r.kind === "hub").map(renderRoleRow)}
-                </div>
-              </>
-            )}
-            {roles.some((r) => r.kind === "system") && (
-              <>
-                <div className="mt-1 flex flex-wrap items-baseline gap-2">
-                  <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.14em] text-amber-300">
-                    系统角色（调度内核）
-                    <HelpTip>verify / report 等由调度器调用，非 Hub 派发</HelpTip>
-                  </span>
-                </div>
-                <div className="ds-role-card-grid">
-                  {roles.filter((r) => r.kind === "system").map(renderRoleRow)}
-                </div>
-              </>
-            )}
-
-            {/* 普通角色分组：全局=注册表；项目=启用勾选 + 项目覆盖 */}
-            <div className="mt-1 font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">
-              {projectId ? "工作角色（Hub 可下发）" : "工作角色注册表（Hub 可下发）"}
-            </div>
-            <div className="ds-role-card-grid">
-              {roles.filter((r) => r.kind === "role").map(renderRoleRow)}
-              {!agentLoadError && roles.filter((r) => r.kind === "role").length === 0 && (
-                <div className="col-span-full py-2 font-mono text-[13px] text-zinc-600">角色注册表为空，请检查当前 schema 基线数据</div>
-              )}
-            </div>
-
-            {/* 角色/模板编辑表单：仅全局模式（项目设置只负责启用与覆盖） */}
-            {!projectId && (
-            <div className="role-form-panel surface-shell mt-4"><div className="surface-core flex flex-col gap-4 p-4 sm:p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">
-                  {roleForm.id ? `编辑 ${roleForm.name}` : "新建自定义角色"}
-                  {roleForm.id && roleForm.kind !== "role" && (
-                    <span className={`ml-2 rounded px-1.5 text-[11px] normal-case ${
-                      roleForm.kind === "hub"
-                        ? "border border-violet-400/35 bg-violet-400/10 text-violet-200"
-                        : "border border-amber-400/35 bg-amber-400/10 text-amber-200"
-                    }`}>
-                      {roleForm.kind === "hub" ? "Hub 中枢" : "系统角色（调度内核）"}
-                      ：可改展示名、职责与角色配置，不可删除或修改 kind
-                    </span>
-                  )}
-                </span>
-                <button
-                  onClick={() => setRoleForm(EMPTY_ROLE)}
-                  className="flex items-center gap-1 rounded-md border border-ink-700 px-2 py-0.5 font-mono text-[12px] text-zinc-400 hover:border-ink-600 hover:text-zinc-200"
-                >
-                  <Plus size={12} weight="bold" className="block" />新建
-                </button>
-              </div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className={labelCls}>标识（job 类型名）</label>
-                  <input
-                    value={roleForm.name}
-                    onChange={(e) => setRoleForm({ ...roleForm, name: e.target.value })}
-                    disabled={Boolean(roleForm.id)}
-                    className={`${inputCls} disabled:opacity-50`}
-                    placeholder="如 threat_model"
-                  />
-                </div>
-                <div>
-                  <label className={labelCls}>展示名</label>
-                  <input
-                    value={roleForm.title}
-                    onChange={(e) => setRoleForm({ ...roleForm, title: e.target.value })}
-                    className={`${inputCls} disabled:opacity-50`}
-                    placeholder="如 威胁建模"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className={labelCls}>能力描述（hub 决策时看到的角色说明）</label>
-                <textarea
-                  value={roleForm.description}
-                  onChange={(e) => setRoleForm({ ...roleForm, description: e.target.value })}
-                  rows={2}
-                  className={`${inputCls} resize-y`}
-                  placeholder="这个角色擅长什么、适合接什么意图"
-                />
-              </div>
-              <div className="mt-1 flex gap-2">
-                <button
-                  onClick={saveRole}
-                  className="flex items-center gap-1.5 rounded-md bg-acc-500 px-3 py-1.5 text-[14px] font-medium text-ink-950 transition-colors hover:bg-acc-400"
-                >
-                  <FloppyDisk size={13} /> {roleForm.id ? "保存" : "创建"}
-                </button>
-                {roleForm.id && roleForm.kind === "role" && (
-                  <button
-                    onClick={async () => {
-                      try {
-                        await api.deleteRole(roleForm.id!);
-                      } catch (e) {
-                        flash(`删除失败：${e instanceof Error ? e.message : e}`, "error");
-                        return;
-                      }
-                      setRoleForm(EMPTY_ROLE);
-                      flash("已删除");
-                      reload();
-                    }}
-                    className="flex items-center gap-1.5 rounded-md border border-red-900/60 px-3 py-1.5 text-[14px] text-red-300 transition-colors hover:bg-red-950/40"
-                  >
-                    <Trash size={13} /> 删除
-                  </button>
-                )}
-              </div>
-            </div></div>
-            )}
-          </div>
+          <RoleWorkbench
+            projectId={projectId}
+            roles={roles}
+            globalConfigs={globalConfigs}
+            projConfigs={projConfigs}
+            credentials={credentials}
+            sources={sources}
+            sourceDetails={sourceDetails}
+            loadError={agentLoadError}
+            busy={configBusy}
+            saved={configSaved}
+            failed={configFailed}
+            onSaveConfig={(roleId, body) => void saveRoleConfig(roleId, body)}
+            onRemoveProjectConfig={projectId ? (roleId) => void removeProjectConfig(roleId) : undefined}
+            onCreateRole={!projectId ? async (body) => {
+              await api.createRole(body);
+              flash("角色已创建（默认可用，由 Hub 决定是否派发）");
+              reload();
+            } : undefined}
+            onUpdateRole={!projectId ? async (roleId, body) => {
+              await api.updateRole(roleId, body);
+              flash("角色已保存（下一 job 生效）");
+              reload();
+            } : undefined}
+            onDeleteRole={!projectId ? async (roleId) => {
+              try {
+                await api.deleteRole(roleId);
+                flash("已删除");
+                reload();
+              } catch (e) {
+                flash(`删除失败：${e instanceof Error ? e.message : String(e)}`, "error");
+                throw e;
+              }
+            } : undefined}
+          />
         )}
 
         {activeTab === "users" && !projectId && <UsersPanel />}

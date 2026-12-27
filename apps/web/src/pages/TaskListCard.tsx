@@ -195,12 +195,15 @@ export function TaskListCard({
         </div>
 
         {showDiagnosticSummary && diagnostic && (
-          <div aria-label="只读未收尾诊断" className="border-t border-[var(--line)] pt-2 text-[11px] leading-4 text-[var(--muted)]">
-            <p className="text-[var(--text)]">{diagnostic.stop_reason}</p>
-            <p className="mt-0.5">
-              责任方：{diagnostic.owner}
-              {diagnostic.missing_evidence ? ` · 缺失证据：${diagnostic.missing_evidence}` : ""}
-            </p>
+          <div
+            aria-label="只读未收尾诊断"
+            title={diagnostic.missing_evidence ?? undefined}
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2 text-[11px] leading-4 text-[var(--muted)]"
+          >
+            <span className="min-w-0 truncate text-[var(--text)]">{diagnostic.stop_reason}</span>
+            <span className="shrink-0 rounded-full border border-[var(--line)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
+              {diagnostic.owner}
+            </span>
           </div>
         )}
 

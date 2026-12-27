@@ -125,7 +125,7 @@ test("pages explain stale omission, rebuild, provenance and terminal empty windo
     page.status = "stale"; page.rebuilding = true; page.stale_results_omitted = true;
     page.source_window.rank_truncated = true; page.items[0].text_truncated = true;
     await act(async () => env.requests[0].pending.resolve(page));
-    for (const phrase of ["后台正在重建", "已隐藏来源失效", "128", "25", "另一端的窗口", "不是全项目排名或关系总量", "窗口内候选已截断", "声明文本线索已截断", "词法分值 0.556（非概率）", "generation-a", "candidates/v1", "非证据摘要", "input-subject-a", "candidate-digest"]) {
+    for (const phrase of ["后台正在重建", "已隐藏失效候选", "128", "25", "另一端的窗口", "不是全项目排名或关系总量", "窗口内候选已截断", "声明文本线索已截断", "词法分值 0.556", "generation-a", "candidates/v1", "主体声明文本摘要", "input-subject-a", "candidate-digest"]) {
       assert.ok(env.container.textContent!.includes(phrase), phrase);
     }
     assert.equal(env.container.querySelector("a")?.getAttribute("href"), "/projects/project-a/findings?finding=finding-candidate-one");

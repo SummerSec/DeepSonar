@@ -58,7 +58,7 @@ test("overview leads with actionable work and labels projected phases honestly",
   const findings = overview.indexOf('title="得到了什么"');
 
   assert.ok(actionHeading >= 0 && actionHeading < stats && stats < findings);
-  assert.match(overview, /title="任务阶段" description="阶段状态汇总，不代表逐条运行事件。"/);
+  assert.match(overview, /title="任务阶段">/);
   assert.match(overview, /max-w-\[1360px\]/);
   assert.match(overview, /succeeded: "成功"/);
   assert.match(overview, /TRACE_STATUS_LABEL\[status\.toLowerCase\(\)\] \?\? status/);

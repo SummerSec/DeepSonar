@@ -488,10 +488,10 @@ export function TrafficAuditExplorer({
                     ? "is-ok"
                     : ""
             }`}
+            title={stateMeta?.hint}
           >
             {stateMeta?.label ?? "加载中…"}
           </span>
-          {stateMeta?.hint && <span className="traffic-kpi-meta">{stateMeta.hint}</span>}
         </div>
         <div className="traffic-kpi-cell">
           <span className="traffic-kpi-label">匹配记录</span>
@@ -502,16 +502,20 @@ export function TrafficAuditExplorer({
                 ? `${data.items.length}${data.has_more ? "+" : ""}`
                 : "—"}
           </span>
-          <span className="traffic-kpi-meta">
-            当前已载 {data?.items.length ?? 0} · 未知归属 {unknownAttributionCount}
-          </span>
+          {(unknownAttributionCount > 0 || (data && effectiveTotal !== null && data.items.length < effectiveTotal)) && (
+            <span className="traffic-kpi-meta">
+              {[
+                data && effectiveTotal !== null && data.items.length < effectiveTotal ? `已载 ${data.items.length}` : null,
+                unknownAttributionCount > 0 ? `未知归属 ${unknownAttributionCount}` : null,
+              ].filter(Boolean).join(" · ")}
+            </span>
+          )}
         </div>
-        <div className="traffic-kpi-cell">
+        <div className="traffic-kpi-cell" title="中断、截断或明文不可见">
           <span className="traffic-kpi-label">缺口与异常</span>
           <span className={`traffic-kpi-value ${data ? (incompleteCount > 0 ? "is-warn" : "is-ok") : ""}`}>
             {data ? incompleteCount : "—"}
           </span>
-          <span className="traffic-kpi-meta">中断、截断或明文不可见</span>
         </div>
         <div className="traffic-kpi-cell">
           <span className="traffic-kpi-label">采集会话</span>
