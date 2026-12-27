@@ -140,7 +140,7 @@ function buildSourceWithLimits(
         ["priority", openuiQuote("p1")],
         ["title", openuiQuote(truncateOpenUIText(`回复任务：${task.title}`, 90))],
         ["target", openuiQuote(task.canvas_id.slice(0, 8))],
-        ["action", openuiQuote("前往该任务画布处理人工介入请求，完成后自动唤醒下一轮评估。")],
+        ["action", openuiQuote("打开任务画布回复人工请求。")],
       ]),
     );
   }
@@ -161,7 +161,7 @@ function buildSourceWithLimits(
           ["priority", openuiQuote("p1")],
           ["title", openuiQuote(`复核 ${data.slots.failed_count} 项失败任务`)],
           ["target", openuiQuote("项目任务列表")],
-          ["action", openuiQuote("核查失败日志，判断是否需要补充信息或重新发起评估。")],
+          ["action", openuiQuote("打开任务查看失败日志。")],
         ]),
       );
     }

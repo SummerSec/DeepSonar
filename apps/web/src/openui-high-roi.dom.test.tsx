@@ -106,8 +106,8 @@ function makeFindingDetail(overrides?: {
       hubs: [],
       flow: {
         nodes: [
-          { node_id: "node-finding-1", node_type: "finding", title: "Webhook SSRF", status: "open", role: null },
-          { node_id: "node-review-1", node_type: "fact", title: "独立复核事实", status: "supports", role: null },
+          { node_id: "node-finding-1", node_type: "finding", title: "Webhook SSRF", status: "open", job_id: "job-analyze-1", role: null, at: "2026-12-23T08:00:00.000Z" },
+          { node_id: "node-review-1", node_type: "fact", title: "独立复核事实", status: "supports", job_id: "job-review-1", role: null, at: "2026-12-23T08:05:00.000Z" },
         ],
         edges: [
           {
@@ -242,8 +242,7 @@ function makeGoalAutopilotData(overrides?: Partial<ProjectGoalAutopilotResponse>
       {
         canvas_id: CANVAS_ID,
         title: "支付回调验签复核",
-        status: "waiting_human",
-        updated_at: "2026-12-27T10:15:00.000Z",
+        reason: "等待人工确认生产测试窗口",
       },
     ],
     latest_decision: null,
@@ -397,6 +396,7 @@ test("纯构建器满足 OpenUI 协议校验、领域 verdictLabel、无噪音�
   assert.match(emptySrc, /"暂无活跃任务"/);
   assert.match(emptySrc, /当前筛选范围内无交付任务/);
   assert.match(emptySrc, /来源权限范围受限/);
+  assert.match(buildDeliverySummaryMarkdown(emptySummary), /未授权来源已跳过/);
 
   // 4) Goal Autopilot 推进简报：保留完整 decision_job_id、使用模式徽标文案、无漏洞 severity 徽标
   const goalData = makeGoalAutopilotData();
@@ -426,7 +426,7 @@ test("renderOfflineInteractiveReportHtml 输出零外链 HTML、转义脚本标�
   assert.doesNotMatch(html, /<(script|link)[^>]+(src|href)=["']https?:\/\//i);
   assert.doesNotMatch(html, /<\/script><script>alert\(1\)/i);
   assert.match(html, /\\u003c\/script\\u003e/);
-  assert.match(html, /本地离线副本脱离服务端撤权，分享前请核对敏感信息/);
+  assert.match(html, /离线副本无法撤权，分享前请核对敏感信息/);
   assert.match(html, /p\.verdictLabel \|\| SEV_LABEL\[v\] \|\| v/);
 });
 
@@ -485,7 +485,7 @@ test("FindingDetailPanel 默认交互证据链无死按钮、支持引用跳转�
   assert.match(currentLoc, new RegExp(`focusNode=node-review-1`));
 
   // 切换到原始时间线
-  const timelineTab = [...body.querySelectorAll('button[role="tab"]')].find((b) => b.textContent?.includes("原始时间线"));
+  const timelineTab = [...body.querySelectorAll<HTMLButtonElement>('button[role="tab"]')].find((b) => b.textContent?.includes("原始时间线"));
   assert.ok(timelineTab);
   await act(async () => { timelineTab.click(); });
   assert.match(body.textContent ?? "", /Fact \/ Intent 流向/);
@@ -498,7 +498,7 @@ test("ProjectDeliverySummaryPanel 切换交付简报保留 FilterBar、显示领
   const origCreateObj = URL.createObjectURL;
   const origRevokeObj = URL.revokeObjectURL;
 
-  let createdBlob: Blob | null = null;
+  const createdBlobs: Blob[] = [];
   let downloadedName = "";
   let revoked = false;
   t.after(() => {
@@ -510,7 +510,7 @@ test("ProjectDeliverySummaryPanel 切换交付简报保留 FilterBar、显示领
 
   deliveryAutomationApi.getProjectDeliverySummary = async () => makeDeliverySummary();
   URL.createObjectURL = (obj: Blob | MediaSource) => {
-    createdBlob = obj as Blob;
+    createdBlobs.push(obj as Blob);
     return "blob:http://127.0.0.1/test-delivery";
   };
   URL.revokeObjectURL = () => { revoked = true; };
@@ -530,7 +530,7 @@ test("ProjectDeliverySummaryPanel 切换交付简报保留 FilterBar、显示领
 
   assert.ok(container.querySelector('input[id="da-summary-search"]'), "明细模式下应展示 FilterBar");
 
-  const briefTab = [...container.querySelectorAll('button[role="tab"]')].find((b) => b.textContent?.includes("交付简报"));
+  const briefTab = [...container.querySelectorAll<HTMLButtonElement>('button[role="tab"]')].find((b) => b.textContent?.includes("交付简报"));
   assert.ok(briefTab);
   await act(async () => { briefTab.click(); });
 
@@ -542,10 +542,11 @@ test("ProjectDeliverySummaryPanel 切换交付简报保留 FilterBar、显示领
   assert.ok(exportBtn);
   await act(async () => { exportBtn.click(); });
   assert.equal(downloadedName, `delivery-summary-${PROJECT_ID.slice(0, 8)}.html`);
-  assert.ok(createdBlob);
-  const exportedHtml = await createdBlob!.text();
+  const blob = createdBlobs[0];
+  assert.ok(blob);
+  const exportedHtml = await blob.text();
   assert.match(exportedHtml, /本期基线达标/);
-  assert.match(exportedHtml, /本地离线副本脱离服务端撤权/);
+  assert.match(exportedHtml, /离线副本无法撤权，分享前请核对敏感信息/);
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(revoked, true);
 });
@@ -569,7 +570,7 @@ test("GoalDecisionHistoryPanel 切换推进简报显示模式徽标，点击完�
   });
 
   assert.match(container.textContent ?? "", /近期调度记录/);
-  const briefTab = [...container.querySelectorAll('button[role="tab"]')].find((b) => b.textContent?.includes("推进简报"));
+  const briefTab = [...container.querySelectorAll<HTMLButtonElement>('button[role="tab"]')].find((b) => b.textContent?.includes("推进简报"));
   assert.ok(briefTab);
   await act(async () => { briefTab.click(); });
 
@@ -592,4 +593,167 @@ test("material.css 禁止嵌套双层模糊并为 .openui-inline-tabs 配置弱�
   );
   const weakMatches = css.match(/\.openui-inline-tabs/g) ?? [];
   assert.ok(weakMatches.length >= 3, ".openui-inline-tabs 必须覆盖常态、弱效果与系统降级块");
+});
+
+test("buildDeliverySummaryOpenUI 在材料已匹配但未验收时不得输出本期基线达标", () => {
+  const cases = [
+    {
+      verdict: "accepted" as const,
+      periodCompliant: 1,
+      countsPatch: { verdict_accepted: 1 },
+      expectedDocVerdict: "clean",
+      expectedLabel: "本期基线达标",
+    },
+    {
+      verdict: "insufficient_evidence" as const,
+      periodCompliant: 0,
+      countsPatch: { verdict_accepted: 0, verdict_insufficient_evidence: 1 },
+      expectedDocVerdict: "needs_review",
+      expectedLabel: "材料已匹配 · 证据不足",
+    },
+    {
+      verdict: "in_progress" as const,
+      periodCompliant: 0,
+      countsPatch: { verdict_accepted: 0, verdict_in_progress: 1 },
+      expectedDocVerdict: "low",
+      expectedLabel: "材料已匹配 · 验收进行中",
+    },
+    {
+      verdict: "not_satisfied" as const,
+      periodCompliant: 0,
+      countsPatch: { verdict_accepted: 0, verdict_not_satisfied: 1 },
+      expectedDocVerdict: "needs_review",
+      expectedLabel: "交付判据未满足",
+    },
+    {
+      verdict: "needs_human" as const,
+      periodCompliant: 0,
+      countsPatch: { verdict_accepted: 0, verdict_needs_human: 1 },
+      expectedDocVerdict: "needs_review",
+      expectedLabel: "待人工复核",
+    },
+  ];
+
+  for (const c of cases) {
+    const base = makeDeliverySummary();
+    const summary = makeDeliverySummary({
+      counts: {
+        ...base.counts,
+        total_tasks: 1,
+        baseline_matched: 1,
+        period_compliant: c.periodCompliant,
+        ...c.countsPatch,
+      },
+      items: [
+        {
+          ...base.items[0]!,
+          baseline_status: "matched",
+          delivery_verdict: c.verdict,
+          period_compliant: c.periodCompliant === 1,
+        },
+      ],
+    });
+    const src = buildDeliverySummaryOpenUI(summary);
+    assert.equal(validateOpenUIReportSource(src).ok, true, `${c.verdict} 应通过 OpenUI 校验`);
+    assert.match(src, new RegExp(`"${c.expectedDocVerdict}"`), `${c.verdict} doc verdict 不符`);
+    assert.match(src, new RegExp(`"${c.expectedLabel}"`), `${c.verdict} label 不符`);
+    if (c.periodCompliant === 0) {
+      assert.doesNotMatch(src, /"本期基线达标"/, `${c.verdict} 且 0 验收时不得输出本期基线达标`);
+    }
+  }
+});
+
+test("ProjectDeliverySummaryPanel 筛选变更挂起或刷新失败时禁用离线导出，避免导出陈旧数据", async (t) => {
+  const { dom, container, root } = await setupDom(t);
+  const origGet = deliveryAutomationApi.getProjectDeliverySummary;
+  const origClick = dom.window.HTMLAnchorElement.prototype.click;
+  const origCreateObj = URL.createObjectURL;
+  const origRevokeObj = URL.revokeObjectURL;
+
+  const createdBlobs: Blob[] = [];
+  t.after(() => {
+    deliveryAutomationApi.getProjectDeliverySummary = origGet;
+    URL.createObjectURL = origCreateObj;
+    URL.revokeObjectURL = origRevokeObj;
+    dom.window.HTMLAnchorElement.prototype.click = origClick;
+  });
+
+  URL.createObjectURL = (obj: Blob | MediaSource) => {
+    createdBlobs.push(obj as Blob);
+    return "blob:http://127.0.0.1/test-sync";
+  };
+  URL.revokeObjectURL = () => {};
+  dom.window.HTMLAnchorElement.prototype.click = () => {};
+
+  const alphaSummary = makeDeliverySummary({
+    items: [{ ...makeDeliverySummary().items[0]!, title: "任务 ALPHA" }],
+  });
+  const betaSummary = makeDeliverySummary({
+    items: [{ ...makeDeliverySummary().items[0]!, title: "任务 BETA" }],
+  });
+
+  let rejectBeta!: (reason: Error) => void;
+  let resolveBetaRetry!: (value: DeliverySummaryResponse) => void;
+  let callIndex = 0;
+  deliveryAutomationApi.getProjectDeliverySummary = async (_projectId, params) => {
+    callIndex += 1;
+    if (callIndex === 1) return alphaSummary;
+    if (params?.search === "BETA" && callIndex === 2) {
+      return new Promise<DeliverySummaryResponse>((_resolve, reject) => {
+        rejectBeta = reject;
+      });
+    }
+    return new Promise<DeliverySummaryResponse>((resolve) => {
+      resolveBetaRetry = resolve;
+    });
+  };
+
+  await act(async () => {
+    root.render(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(ProjectDeliverySummaryPanel, { projectId: PROJECT_ID }),
+      ),
+    );
+  });
+
+  const getExportBtn = () =>
+    [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("导出离线 HTML"));
+  const searchInput = container.querySelector<HTMLInputElement>('input[id="da-summary-search"]');
+  assert.ok(searchInput);
+  assert.equal(getExportBtn()?.disabled, false, "初始 ALPHA 已同步时应允许导出");
+
+  const setInputValue = (el: HTMLInputElement, value: string) => {
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")?.set;
+    setter?.call(el, value);
+    el.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  };
+
+  // 输入 BETA 后请求挂起：必须立即禁用导出并阻止生成 Blob
+  await act(async () => { setInputValue(searchInput, "BETA"); });
+  assert.equal(getExportBtn()?.disabled, true, "BETA 请求挂起期间应禁用导出");
+  await act(async () => { getExportBtn()?.click(); });
+  assert.equal(createdBlobs.length, 0, "挂起期间不得导出旧 ALPHA 数据");
+
+  // BETA 刷新失败：仍须禁用导出，避免导出陈旧 ALPHA 数据
+  await act(async () => { rejectBeta(new Error("网络波动")); });
+  assert.equal(getExportBtn()?.disabled, true, "BETA 刷新失败期间应继续禁用导出");
+  await act(async () => { getExportBtn()?.click(); });
+  assert.equal(createdBlobs.length, 0, "刷新失败期间不得导出旧 ALPHA 数据");
+
+  // 点击重新刷新并成功返回 BETA：恢复导出且内容仅含 BETA
+  const retryBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("重新刷新"));
+  assert.ok(retryBtn);
+  await act(async () => { retryBtn.click(); });
+  await act(async () => { resolveBetaRetry(betaSummary); });
+
+  assert.equal(getExportBtn()?.disabled, false, "BETA 同步成功后应恢复导出");
+  await act(async () => { getExportBtn()?.click(); });
+  assert.equal(createdBlobs.length, 1);
+  const blob = createdBlobs[0];
+  assert.ok(blob);
+  const html = await blob.text();
+  assert.match(html, /任务 BETA/);
+  assert.doesNotMatch(html, /任务 ALPHA/);
 });

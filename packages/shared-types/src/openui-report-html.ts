@@ -178,7 +178,7 @@ export function renderOfflineInteractiveReportHtml(params: OfflineInteractiveRep
         <div class="meta">
           <span class="pill">版本 v${params.version}</span>
           <span class="pill info">离线交互报告（零外链）</span>
-          <span class="pill">本地离线副本脱离服务端撤权，分享前请核对敏感信息</span>
+          <span class="pill">离线副本无法撤权，分享前请核对敏感信息</span>
           <span>报告 ID：${escapeHtml(params.reportId)}</span>
           <span>生成时间：${escapeHtml(params.generatedAt)}</span>
           ${params.markdownSha256 ? `<span class="mono">MD ${escapeHtml(params.markdownSha256.slice(0, 12))}…</span>` : ""}

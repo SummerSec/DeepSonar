@@ -52,16 +52,30 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
   const [baselineFilter, setBaselineFilter] = useState<DeliveryBaselineStatus | "">("");
   const [verdictFilter, setVerdictFilter] = useState<DeliveryVerdict | "">("");
   const [search, setSearch] = useState("");
+  const [loadedFilterKey, setLoadedFilterKey] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"detail" | "brief">("detail");
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+
+  const currentFilterKey = useMemo(
+    () =>
+      JSON.stringify({
+        projectId,
+        batchFilter,
+        baselineFilter,
+        verdictFilter,
+        search: search.trim(),
+      }),
+    [projectId, batchFilter, baselineFilter, verdictFilter, search],
+  );
 
   const load = useCallback(async (isRefresh = false) => {
     const seq = ++requestSeqRef.current;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    const requestFilterKey = currentFilterKey;
 
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
@@ -81,11 +95,13 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
       if (seq !== requestSeqRef.current) return;
       setAccessDenied(false);
       setSummary(data);
+      setLoadedFilterKey(requestFilterKey);
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
       if (err instanceof DOMException && err.name === "AbortError") return;
       if (isAccessDeniedError(err)) {
         setSummary(null);
+        setLoadedFilterKey(null);
         setAccessDenied(true);
         setError(err instanceof Error ? err.message : "无权读取本项目的交付核对摘要");
       } else {
@@ -97,7 +113,7 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
         setRefreshing(false);
       }
     }
-  }, [projectId, batchFilter, baselineFilter, verdictFilter, search]);
+  }, [projectId, batchFilter, baselineFilter, verdictFilter, search, currentFilterKey]);
 
   useEffect(() => {
     void load(summary !== null);
@@ -113,11 +129,13 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
 
   const hasFilters = Boolean(batchFilter || baselineFilter || verdictFilter || search.trim());
 
+  const summarySynced = Boolean(summary) && loadedFilterKey === currentFilterKey && !loading && !refreshing && !error;
+
   const briefOpenUI = useMemo(() => (summary ? buildDeliverySummaryOpenUI(summary) : ""), [summary]);
   const briefMarkdown = useMemo(() => (summary ? buildDeliverySummaryMarkdown(summary) : ""), [summary]);
 
   const exportOfflineHtml = () => {
-    if (!summary) return;
+    if (!summary || !summarySynced) return;
     const html = renderOfflineInteractiveReportHtml({
       reportId: `delivery-summary-${projectId.slice(0, 8)}`,
       title: summary.scope.delivery_batch
@@ -280,7 +298,12 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
           type="button"
           className="ds-chip-btn"
           onClick={exportOfflineHtml}
-          title="导出零外链离线交互 HTML 简报（本地副本脱离服务端权限回收，分享前请核对敏感信息）"
+          disabled={!summarySynced}
+          title={
+            summarySynced
+              ? "导出离线 HTML（本地副本无法撤权）"
+              : "筛选条件变更或刷新未完成，暂不可导出"
+          }
         >
           <Globe size={13} trigger="auto" />
           导出离线 HTML

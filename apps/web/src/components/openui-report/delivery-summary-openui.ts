@@ -29,12 +29,40 @@ function formatActualCitation(item: DeliverySummaryResponse["items"][number], as
 
 function resolveVerdict(summary: DeliverySummaryResponse): OpenUIReportVerdict {
   const { counts } = summary;
+  if (counts.total_tasks === 0) return "clean";
   const hasActiveBlocker = summary.shared_blockers.some((g) => g.platform_status === "active");
   const mismatchTotal = counts.baseline_version_mismatch + counts.baseline_object_mismatch;
   const unverifiedTotal = counts.baseline_unverified_missing_version + counts.baseline_unverified_missing_baseline;
   if (hasActiveBlocker || mismatchTotal > 0 || counts.shared_blocker_still_blocked_tasks > 0) return "high";
-  if (counts.verdict_needs_human > 0 || unverifiedTotal > 0 || counts.verdict_not_satisfied > 0) return "needs_review";
-  return "clean";
+  if (
+    counts.verdict_needs_human > 0
+    || counts.verdict_not_satisfied > 0
+    || unverifiedTotal > 0
+    || counts.verdict_insufficient_evidence > 0
+  ) {
+    return "needs_review";
+  }
+  if (counts.period_compliant === counts.total_tasks) return "clean";
+  return "low";
+}
+
+function resolveVerdictLabel(summary: DeliverySummaryResponse): string {
+  const { counts } = summary;
+  if (counts.total_tasks === 0) return "暂无活跃任务";
+  const hasActiveBlocker = summary.shared_blockers.some((g) => g.platform_status === "active");
+  const mismatchTotal = counts.baseline_version_mismatch + counts.baseline_object_mismatch;
+  const unverifiedTotal = counts.baseline_unverified_missing_version + counts.baseline_unverified_missing_baseline;
+  if (hasActiveBlocker || mismatchTotal > 0 || counts.shared_blocker_still_blocked_tasks > 0) {
+    return "存在阻塞或基线不符";
+  }
+  if (counts.verdict_needs_human > 0) return "待人工复核";
+  if (counts.verdict_not_satisfied > 0) return "交付判据未满足";
+  if (unverifiedTotal > 0) return "材料未核实";
+  if (counts.verdict_insufficient_evidence > 0) return "材料已匹配 · 证据不足";
+  if (counts.verdict_in_progress > 0 || counts.period_compliant < counts.total_tasks) {
+    return "材料已匹配 · 验收进行中";
+  }
+  return "本期基线达标";
 }
 
 interface RemediationEntry {
@@ -56,8 +84,8 @@ function collectRemediationEntries(summary: DeliverySummaryResponse): Remediatio
         title: `跟进滞留阻塞：${group.cause_label}`,
         target: `${group.still_blocked_count} 项仍受阻任务`,
         action: group.platform_status === "active"
-          ? "平台当前仍受阻，恢复后核对受影响任务状态。"
-          : "平台服务已恢复，逐项核对仍滞留任务是否需要人工介入。",
+          ? "平台受阻中，恢复后核对任务。"
+          : "平台已恢复，核对滞留任务。",
       });
     }
   }
@@ -94,10 +122,19 @@ function collectRemediationEntries(summary: DeliverySummaryResponse): Remediatio
   return [...p0, ...p1, ...p2].slice(0, MAX_REMEDIATION_ITEMS);
 }
 
+function collectMissingScopes(sourceAccess: DeliverySummaryResponse["source_access"]): string[] {
+  const missingScopes: string[] = [];
+  if (!sourceAccess.assets_readable) missingScopes.push("共享资产与版本引用（assets:read）");
+  if (!sourceAccess.findings_readable) missingScopes.push("Finding 验证来源（findings:read）");
+  if (!sourceAccess.platform_ops_readable) missingScopes.push("平台级共同阻塞状态");
+  return missingScopes;
+}
+
 export function buildDeliverySummaryMarkdown(summary: DeliverySummaryResponse): string {
   const { counts } = summary;
   const mismatchTotal = counts.baseline_version_mismatch + counts.baseline_object_mismatch;
   const unverifiedTotal = counts.baseline_unverified_missing_version + counts.baseline_unverified_missing_baseline;
+  const missingScopes = collectMissingScopes(summary.source_access);
   const lines: string[] = [
     `# 项目交付核对简报${summary.scope.delivery_batch ? `（批次 ${summary.scope.delivery_batch}）` : ""}`,
     "",
@@ -109,6 +146,9 @@ export function buildDeliverySummaryMarkdown(summary: DeliverySummaryResponse): 
     `- **材料未核实**：${unverifiedTotal}`,
     `- **平台阻塞仍滞留**：${counts.shared_blocker_still_blocked_tasks}`,
   ];
+  if (missingScopes.length > 0) {
+    lines.push(`- **来源权限受限**：未授权来源已跳过：${missingScopes.join("、")}。`);
+  }
   if (summary.items.length > 0) {
     lines.push("", "## 逐任务基线与判据对照", "", "| 任务 | 批次 | 本期基线 | 实际引用 | 材料核对 | 交付判据 |", "| --- | --- | --- | --- | --- | --- |");
     for (const item of summary.items.slice(0, MAX_MATRIX_ROWS)) {
@@ -169,13 +209,10 @@ function buildSourceWithLimits(
   ];
   lines.push(`metrics = MetricGrid([${metrics.join(", ")}])`);
 
-  const missingScopes: string[] = [];
-  if (!sourceAccess.assets_readable) missingScopes.push("共享资产与版本引用（assets:read）");
-  if (!sourceAccess.findings_readable) missingScopes.push("Finding 验证来源（findings:read）");
-  if (!sourceAccess.platform_ops_readable) missingScopes.push("平台级共同阻塞状态");
+  const missingScopes = collectMissingScopes(sourceAccess);
   if (missingScopes.length > 0) {
     lines.push(
-      `scopeNotice = Callout("info", ${openuiQuote("来源权限范围受限")}, ${openuiQuote(`已按源权限跳过读取且不视作数据不存在：${missingScopes.join("、")}。`)})`,
+      `scopeNotice = Callout("info", ${openuiQuote("来源权限范围受限")}, ${openuiQuote(`未授权来源已跳过：${missingScopes.join("、")}。`)})`,
     );
     sectionRefs.push("scopeNotice");
   }
@@ -203,7 +240,7 @@ function buildSourceWithLimits(
   ]);
   if (summary.items.length === 0) {
     lines.push(
-      `emptyNotice = Callout("info", ${openuiQuote("当前筛选范围内无交付任务")}, ${openuiQuote("清空筛选条件或创建带基线契约的任务后，这里将汇总本期核对结论。")})`,
+      `emptyNotice = Callout("info", ${openuiQuote("当前筛选范围内无交付任务")}, ${openuiQuote("清空筛选条件，或前往任务工作台创建任务。")})`,
     );
     sectionRefs.push("emptyNotice");
   }
@@ -249,13 +286,7 @@ function buildSourceWithLimits(
     ? `当前筛选展示 ${counts.total_tasks} 项任务（已截断），其中 ${counts.period_compliant} 项符合基线且已验收。`
     : `当前筛选共 ${counts.total_tasks} 项任务，其中 ${counts.period_compliant} 项符合基线且已验收。`;
 
-  const verdictLabel = counts.total_tasks === 0
-    ? "暂无活跃任务"
-    : verdict === "high"
-      ? "存在阻塞或基线不符"
-      : verdict === "needs_review"
-        ? "待人工复核"
-        : "本期基线达标";
+  const verdictLabel = resolveVerdictLabel(summary);
   const rootLine = `root = ReportDocument(${openuiQuote(truncateOpenUIText(title, 120))}, ${openuiQuote(subtitle)}, ${openuiQuote(verdict)}, ${openuiQuote(execSummary)}, [${sectionRefs.join(", ")}], ${openuiQuote(verdictLabel)})`;
   return [rootLine, ...lines].join("\n");
 }
