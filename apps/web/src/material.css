@@ -10,6 +10,9 @@
   --glass-card-bg-strong: linear-gradient(162deg, rgba(196, 228, 255, .08) 0%, rgba(20, 31, 48, .80) 42%, rgba(14, 23, 37, .88) 100%);
   --glass-card-border: rgba(206, 232, 255, .14);
   --glass-card-shadow: inset 0 1px 0 rgba(226, 244, 255, .18), inset 0 0 0 1px rgba(255, 255, 255, .025), 0 14px 32px -18px rgba(2, 8, 18, .64);
+  --glass-subcard-bg: linear-gradient(155deg, rgba(196, 228, 255, .06) 0%, rgba(16, 28, 46, .28) 100%);
+  --glass-subcard-border: rgba(206, 232, 255, .13);
+  --glass-subcard-shadow: inset 0 1px 0 rgba(226, 244, 255, .14);
   --glass-input-bg: rgba(11, 19, 32, .56);
   --glass-input-focus-bg: rgba(15, 26, 44, .82);
 }
@@ -19,10 +22,13 @@ html[data-color-scheme="light"] {
   --shine: rgb(255 255 255 / .78);
   --glass-shadow: rgb(15 23 42 / .08);
   --halo: rgb(62 155 255 / .22);
-  --glass-card-bg: linear-gradient(155deg, rgba(255, 255, 255, .64) 0%, rgba(244, 249, 255, .42) 52%, rgba(232, 243, 255, .52) 100%);
-  --glass-card-bg-strong: linear-gradient(158deg, rgba(255, 255, 255, .74) 0%, rgba(246, 250, 255, .58) 54%, rgba(238, 246, 255, .66) 100%);
+  --glass-card-bg: linear-gradient(155deg, rgba(255, 255, 255, .58) 0%, rgba(240, 247, 255, .36) 52%, rgba(226, 241, 255, .48) 100%);
+  --glass-card-bg-strong: linear-gradient(158deg, rgba(255, 255, 255, .72) 0%, rgba(244, 249, 255, .54) 54%, rgba(232, 243, 255, .64) 100%);
   --glass-card-border: rgba(255, 255, 255, .78);
   --glass-card-shadow: inset 0 1px 0.5px rgba(255, 255, 255, .96), inset 1px 0 0 rgba(255, 255, 255, .58), inset 0 -1px 0 rgba(18, 52, 108, .05), 0 0 0 1px rgba(18, 54, 114, .075), 0 12px 28px -14px rgba(18, 56, 114, .16), 0 2px 6px -2px rgba(15, 39, 74, .06);
+  --glass-subcard-bg: linear-gradient(155deg, rgba(255, 255, 255, .28) 0%, rgba(224, 240, 255, .16) 56%, rgba(214, 234, 255, .24) 100%);
+  --glass-subcard-border: rgba(255, 255, 255, .68);
+  --glass-subcard-shadow: inset 0 1px 0 rgba(255, 255, 255, .86), 0 0 0 1px rgba(18, 54, 114, .06);
   --glass-input-bg: rgba(255, 255, 255, .50);
   --glass-input-focus-bg: rgba(255, 255, 255, .82);
 }
@@ -31,6 +37,9 @@ html[data-effect="weak"] {
   --glass-card-bg-strong: var(--panel-raised);
   --glass-card-border: var(--line);
   --glass-card-shadow: inset 0 0 0 1px var(--line);
+  --glass-subcard-bg: var(--surface-control);
+  --glass-subcard-border: var(--line);
+  --glass-subcard-shadow: none;
   --glass-input-bg: var(--surface-control);
   --glass-input-focus-bg: var(--panel-raised);
 }
@@ -41,6 +50,9 @@ html[data-effect="weak"] {
     --glass-card-bg-strong: var(--panel-raised);
     --glass-card-border: var(--line-strong);
     --glass-card-shadow: none;
+    --glass-subcard-bg: var(--panel-raised);
+    --glass-subcard-border: var(--line-strong);
+    --glass-subcard-shadow: none;
     --glass-input-bg: var(--panel-raised);
     --glass-input-focus-bg: var(--panel-raised);
   }
@@ -125,11 +137,35 @@ html[data-effect]:not([data-effect="weak"]) .surface-shell:not(.is-selected, .de
   padding: 0;
   background: transparent;
 }
+/* 非画布标签页消除双层实底外壳，并无条件隐藏底层的 ReactFlow 避免透出。 */
+html[data-effect]:not([data-effect="weak"]) .task-workbench-content:has(> .theme-drawer),
+html[data-effect]:not([data-effect="weak"]) .task-workbench-content > .theme-drawer {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  --tw-ring-color: transparent;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+.task-workbench-content > .invisible {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+.task-workbench-content > .invisible * {
+  visibility: hidden !important;
+}
 html[data-effect]:not([data-effect="weak"]) :is(
-  .surface-shell:not(.is-selected, .desktop-rail) > .surface-core:not(.rail-core),
+  .surface-shell:not(.is-selected, .desktop-rail, .table-shell) > .surface-core:not(.rail-core),
   .intent-launch-core,
   .role-card,
   .metrics-strip,
+  .project-layout-header,
+  .findings-risk-summary,
+  .rw-sidebar,
+  .da-kpi-cell,
+  .st-toolbar,
+  .st-legend,
   .task-workbench-header,
   .task-workbench-scope,
   .task-workbench-tabs,
@@ -140,13 +176,27 @@ html[data-effect]:not([data-effect="weak"]) :is(
   .traffic-kpi-strip,
   .traffic-filter-bar,
   .theme-surface-raised,
-  .mobile-island
+  .mobile-island,
+  .openui-report-hero,
+  .openui-report-toolbar,
+  .openui-report-card,
+  .rpt-kpi-card,
+  .rpt-list,
+  .rpt-pending-card,
+  .openui-human-banner,
+  .openui-human-card
 ) {
   background: var(--glass-card-bg);
   border-color: var(--glass-card-border);
   box-shadow: var(--glass-card-shadow);
   -webkit-backdrop-filter: blur(calc(20px * var(--blur-factor, 1))) saturate(180%);
   backdrop-filter: blur(calc(20px * var(--blur-factor, 1))) saturate(180%);
+}
+html[data-effect]:not([data-effect="weak"]) .openui-human-banner.is-attention {
+  background:
+    linear-gradient(96deg, color-mix(in srgb, var(--badge-warn) 14%, transparent), color-mix(in srgb, var(--badge-warn) 4%, transparent) 62%, transparent),
+    var(--glass-card-bg);
+  border-color: color-mix(in srgb, var(--badge-warn) 30%, var(--glass-card-border));
 }
 html[data-effect]:not([data-effect="weak"]) .traffic-kpi-strip .traffic-kpi-cell {
   background: transparent;
@@ -157,8 +207,17 @@ html[data-effect]:not([data-effect="weak"]) .traffic-filter-group {
 html[data-effect]:not([data-effect="weak"]) :is(
   .ds-surface,
   .provider-surface,
+  .table-shell > .data-table,
   .traffic-table-wrap,
-  .table-shell,
+  .traffic-detail.is-standalone,
+  .traffic-empty,
+  .rw-detail,
+  .st-detail-drawer,
+  .react-flow__minimap,
+  .ds-bulk-bar,
+  .ds-undo-pill,
+  .ds-citation-popover,
+  .ds-col-popover,
   .task-workbench-content,
   .ds-chat-shell,
   .ds-chat-card,
@@ -171,7 +230,34 @@ html[data-effect]:not([data-effect="weak"]) :is(
   -webkit-backdrop-filter: blur(calc(18px * var(--blur-factor, 1))) saturate(170%);
   backdrop-filter: blur(calc(18px * var(--blur-factor, 1))) saturate(170%);
 }
-html[data-color-scheme="light"][data-effect]:not([data-effect="weak"]) .surface-shell:not(.is-selected, .desktop-rail):hover > .surface-core:not(.rail-core) {
+/* 高密度表头、抽屉顶栏与暴露面画布底透出环境光。 */
+html[data-effect]:not([data-effect="weak"]) .data-table thead {
+  background: color-mix(in srgb, var(--surface-thead) 52%, transparent);
+}
+html[data-effect]:not([data-effect="weak"]) .openui-report-table th {
+  background: color-mix(in srgb, var(--surface-thead) 48%, transparent);
+}
+html[data-effect]:not([data-effect="weak"]) :is(.surface-tree-root, .st-stage) {
+  background: transparent;
+}
+html[data-effect]:not([data-effect="weak"]) .st-stage .react-flow {
+  --xy-background-color: transparent;
+}
+html[data-effect]:not([data-effect="weak"]) :is(.st-search-wrap, .st-select) {
+  background: var(--glass-input-bg);
+  border-color: var(--glass-card-border);
+}
+html[data-effect]:not([data-effect="weak"]) .theme-drawer-header {
+  background: color-mix(in srgb, var(--glass-base) 26%, transparent);
+  box-shadow: inset 0 1px 0 var(--rim);
+}
+html[data-effect]:not([data-effect="weak"]) :is(.kb-catalog-head, .kb-catalog-pager, .kb-detail-toolbar, .kb-version-bar, .kb-sources-block) {
+  background: color-mix(in srgb, var(--glass-base) 20%, transparent);
+}
+html[data-effect]:not([data-effect="weak"]) .filter-bar .filter-control :is(input, select, .searchable-select-trigger:not([data-selected])) {
+  background: var(--glass-input-bg);
+}
+html[data-color-scheme="light"][data-effect]:not([data-effect="weak"]) .surface-shell:not(.is-selected, .desktop-rail, .table-shell):hover > .surface-core:not(.rail-core) {
   background: linear-gradient(155deg, rgba(255, 255, 255, .74) 0%, rgba(244, 249, 255, .54) 52%, rgba(234, 244, 255, .64) 100%);
   box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 1), inset 1px 0 0 rgba(255, 255, 255, .72), 0 0 0 1px rgba(0, 88, 189, .14), 0 16px 34px -14px rgba(18, 56, 114, .20);
 }
@@ -187,6 +273,61 @@ html[data-color-scheme="light"][data-effect]:not([data-effect="weak"]) :is(.seco
   background: var(--glass-input-focus-bg);
 }
 
+/* 玻璃卡内嵌子块使用低不透明内衬层，不叠第二层模糊与白实底。 */
+html[data-effect]:not([data-effect="weak"]) :is(
+  .openui-report-subcard,
+  .openui-human-option,
+  .openui-report-table-wrap,
+  .openui-report-code,
+  .kb-human-bar,
+  .traffic-payload-pane
+) {
+  background: var(--glass-subcard-bg);
+  border-color: var(--glass-subcard-border);
+  box-shadow: var(--glass-subcard-shadow);
+}
+html[data-effect]:not([data-effect="weak"]) .openui-human-option.is-selected {
+  background: var(--glass-input-focus-bg);
+  border-color: var(--accent);
+  box-shadow: inset 0 1px 0 var(--rim), 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+html[data-effect="weak"] :is(
+  .project-layout-header,
+  .findings-risk-summary,
+  .rw-sidebar,
+  .rw-detail,
+  .da-kpi-cell,
+  .st-toolbar,
+  .st-legend,
+  .st-detail-drawer,
+  .react-flow__minimap,
+  .traffic-detail.is-standalone,
+  .traffic-empty,
+  .traffic-payload-pane,
+  .ds-bulk-bar,
+  .ds-undo-pill,
+  .ds-citation-popover,
+  .ds-col-popover,
+  .kb-human-bar,
+  .openui-report-hero,
+  .openui-report-toolbar,
+  .openui-report-card,
+  .openui-report-subcard,
+  .openui-report-table-wrap,
+  .openui-report-code,
+  .rpt-kpi-card,
+  .rpt-list,
+  .rpt-pending-card,
+  .openui-human-banner,
+  .openui-human-card,
+  .openui-human-option
+) {
+  background: var(--panel-raised);
+  border-color: var(--line);
+  box-shadow: inset 0 0 0 1px var(--line);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
 html[data-effect="weak"] .theme-overlay { backdrop-filter: none; }
 html[data-effect="weak"] :is([data-glass], .canvas-filter-panel, .react-flow__controls, .broadcast-status-panel, .human-message-status-panel, [role="alertdialog"].theme-drawer),
 html[data-effect="weak"] .command-panel {
@@ -205,12 +346,28 @@ html[data-effect="weak"] .command-panel {
     .intent-launch-core,
     .role-card,
     .metrics-strip,
+    .project-layout-header,
+    .findings-risk-summary,
+    .rw-sidebar,
+    .rw-detail,
+    .da-kpi-cell,
+    .st-toolbar,
+    .st-legend,
+    .st-detail-drawer,
+    .react-flow__minimap,
     .ds-surface,
     .provider-surface,
     .traffic-kpi-strip,
     .traffic-filter-bar,
     .traffic-table-wrap,
-    .table-shell,
+    .traffic-detail.is-standalone,
+    .traffic-empty,
+    .traffic-payload-pane,
+    .ds-bulk-bar,
+    .ds-undo-pill,
+    .ds-citation-popover,
+    .ds-col-popover,
+    .kb-human-bar,
     .task-workbench-header,
     .task-workbench-scope,
     .task-workbench-tabs,
@@ -224,7 +381,19 @@ html[data-effect="weak"] .command-panel {
     .ds-trace-group,
     .theme-surface-raised,
     .theme-drawer,
-    .mobile-island
+    .mobile-island,
+    .openui-report-hero,
+    .openui-report-toolbar,
+    .openui-report-card,
+    .openui-report-subcard,
+    .openui-report-table-wrap,
+    .openui-report-code,
+    .rpt-kpi-card,
+    .rpt-list,
+    .rpt-pending-card,
+    .openui-human-banner,
+    .openui-human-card,
+    .openui-human-option
   ) {
     background: var(--panel-raised); border: 1px solid var(--text-muted); box-shadow: none;
     -webkit-backdrop-filter: none; backdrop-filter: none;

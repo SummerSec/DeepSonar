@@ -653,7 +653,7 @@ function ProjectRiskSummary({
   onDisposition: (values: string[]) => void;
 }) {
   return (
-    <section className="mb-4 rounded-2xl bg-white/[.035] px-3.5 py-3 ring-1 ring-white/[.08] sm:px-5 sm:py-3.5" aria-label="项目风险汇总">
+    <section className="findings-risk-summary mb-4 rounded-2xl bg-white/[.035] px-3.5 py-3 ring-1 ring-white/[.08] sm:px-5 sm:py-3.5" aria-label="项目风险汇总">
       <div className="mb-2 font-mono text-[10px] uppercase tracking-[0.16em] text-zinc-500">
         当前筛选 {summary.total} 条 · 全项目 {summary.project_total} 条
       </div>

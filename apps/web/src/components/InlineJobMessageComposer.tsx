@@ -458,11 +458,6 @@ export function InlineJobMessageComposer({
           >
             <span>{parallelDispatch ? "已授权并行增派（单次生效）" : "授权并行增派给 Hub"}</span>
           </button>
-          <span className="text-[var(--muted)]">
-            {parallelDispatch
-              ? "本次消息将授权 Hub 豁免活跃 Worker 忙碌门禁并立即调度增派"
-              : "默认普通消息遵守画布忙碌门禁，不立即发起新并行工作"}
-          </span>
         </div>
       )}
 

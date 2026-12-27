@@ -97,9 +97,6 @@ export function GatewayStreamDiagnosticView({ diagnostic }: { diagnostic?: Gatew
           {diagnostic.ledger_settlement_status ? ` · 账本 ${diagnostic.ledger_settlement_status}` : ""}
         </p>
         {diagnostic.observed_at && <p>观测时间：{diagnostic.observed_at}</p>}
-        <p className="text-[11px] text-zinc-500">
-          仅作只读脱敏关联诊断，不含响应正文，不推断任务失败根因，也不触发自动重放。
-        </p>
       </div>
     </details>
   );

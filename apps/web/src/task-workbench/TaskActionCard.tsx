@@ -78,7 +78,7 @@ export function TaskActionCard({
   const card = (
     <article
       data-tone={tone}
-      className="task-action-card flex min-w-0 flex-col gap-2 rounded-2xl px-4 py-3"
+      className="task-action-card flex h-full min-w-0 flex-col gap-2 rounded-2xl px-4 py-3"
     >
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
         <SemanticChip
@@ -113,20 +113,13 @@ export function TaskActionCard({
         {!onOpen && action.href && <ChevronRight size={15} trigger="auto" className="task-action-chevron mt-0.5 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />}
       </div>
       {!action.human_request && <p className="break-words text-[12px] leading-5 text-[var(--text-muted)] [overflow-wrap:anywhere]">{action.reason}</p>}
-      {action.human_request && (
-        <>
-          <HumanRequestDetails {...action.human_request} />
-          {isReply && <p className="break-words text-[11px] leading-5 text-[var(--text-muted)] [overflow-wrap:anywhere]">
-            回复会进入消息投递；若运行正在等待此回复，平台核验当前权限和恢复条件后，才会重新排队。消息送达、Agent 确认和任务完成分别更新；回复本身不会批准授权。
-          </p>}
-        </>
-      )}
+      {action.human_request && <HumanRequestDetails {...action.human_request} />}
       <p className="break-words text-[12px] leading-5 text-[var(--text)] [overflow-wrap:anywhere]">影响：{action.impact}</p>
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-[var(--text-muted)]">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-          {!action.human_request && <span>完成后 → {NEXT_STATE_LABEL[action.next_state] ?? action.next_state}</span>}
+      <div className="mt-auto flex items-center justify-between gap-2 pt-2 text-[11px] text-[var(--text-muted)]">
+        <div className="flex min-w-0 flex-1 items-center gap-x-2.5 overflow-hidden">
+          {!action.human_request && <span className="shrink-0 whitespace-nowrap">完成后 → {NEXT_STATE_LABEL[action.next_state] ?? action.next_state}</span>}
           {action.evidence_refs.length > 0 && (
-            <span className="font-mono text-[11px]" title={action.evidence_refs.join(" · ")}>
+            <span className="min-w-0 truncate font-mono text-[11px]" title={action.evidence_refs.join(" · ")}>
               {action.evidence_refs.map(formatEvidenceRef).join(" · ")}
             </span>
           )}
@@ -135,6 +128,7 @@ export function TaskActionCard({
           <ActionButton
             variant={isReply ? "warn" : tone === "danger" ? "danger" : "secondary"}
             size="xs"
+            className="shrink-0"
             onClick={() => onOpen(action)}
             iconRight={<ChevronRight size={12} trigger="auto" />}
           >
@@ -145,7 +139,7 @@ export function TaskActionCard({
     </article>
   );
   if (!onOpen && action.href) {
-    return <Link to={action.href} className="block min-w-0 no-underline">{card}</Link>;
+    return <Link to={action.href} className="block h-full min-w-0 no-underline">{card}</Link>;
   }
   return card;
 }

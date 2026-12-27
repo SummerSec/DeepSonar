@@ -189,7 +189,6 @@ test("#914 deletion reference navigation links only the visible projects and bot
   assert.match(html, /href="\/projects\/project-a\/settings\?tab=roles"/);
   assert.match(html, /Visible project/);
   assert.match(html, /启用账号、默认账号/);
-  assert.match(html, /不修改历史 Job 或自动重跑/);
   assert.equal(renderToStaticMarkup(createElement(ProjectCredentialRepairLinks, { references: { count: 0, items: [] } })), "");
 });
 

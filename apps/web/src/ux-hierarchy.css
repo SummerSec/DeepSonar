@@ -546,17 +546,12 @@ html[data-color-scheme="light"] .ds-pi-composer-send:hover:not(:disabled) {
 html:not([data-color-scheme="light"]) .task-workbench {
   background: transparent;
 }
-html:not([data-color-scheme="light"]) .task-workbench-header,
-html:not([data-color-scheme="light"]) .task-workbench-scope {
+html:not([data-color-scheme="light"]):is([data-effect="weak"], :not([data-effect])) .task-workbench-header,
+html:not([data-color-scheme="light"]):is([data-effect="weak"], :not([data-effect])) .task-workbench-scope {
   background: color-mix(in srgb, var(--panel) 78%, transparent);
   box-shadow: inset 0 1px 0 rgba(220, 238, 255, .09), inset 0 0 0 1px var(--line), 0 8px 24px -14px rgba(0, 4, 14, .58);
 }
-html:not([data-color-scheme="light"]):not([data-effect="weak"]) .task-workbench-header,
-html:not([data-color-scheme="light"]):not([data-effect="weak"]) .task-workbench-scope {
-  -webkit-backdrop-filter: blur(14px) saturate(150%);
-  backdrop-filter: blur(14px) saturate(150%);
-}
-html:not([data-color-scheme="light"]) .task-workbench-content {
+html:not([data-color-scheme="light"]):is([data-effect="weak"], :not([data-effect])) .task-workbench-content {
   background: color-mix(in srgb, var(--panel) 90%, var(--bg));
   box-shadow: inset 0 1px 0 rgba(220, 238, 255, .08), 0 14px 36px -16px rgba(0, 4, 14, .65);
 }
@@ -571,8 +566,8 @@ html:not([data-color-scheme="light"]) .ds-pi-composer {
   background: color-mix(in srgb, var(--panel-raised) 82%, transparent);
   box-shadow: inset 0 1px 0 rgba(220, 238, 255, .06);
 }
-html:not([data-color-scheme="light"]) .ds-chat-card,
-html:not([data-color-scheme="light"]) .ds-trace-group {
+html:not([data-color-scheme="light"]):is([data-effect="weak"], :not([data-effect])) .ds-chat-card,
+html:not([data-color-scheme="light"]):is([data-effect="weak"], :not([data-effect])) .ds-trace-group {
   background: color-mix(in srgb, var(--panel-raised) 80%, transparent);
   box-shadow: inset 0 1px 0 rgba(220, 238, 255, .055);
 }
@@ -841,7 +836,7 @@ html[data-color-scheme="light"] .task-overview-gap-item {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
   gap: 12px;
-  align-items: start;
+  align-items: stretch;
 }
 @media (min-width: 720px) {
   .ds-action-grid.is-pair-grid {

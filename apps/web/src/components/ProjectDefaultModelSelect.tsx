@@ -13,7 +13,6 @@ export function ProjectDefaultModelSelect({ value, models, hasDefaultCredential,
   return (
     <fieldset disabled={busy || !loaded} className="ds-field m-0 border-0 p-0 disabled:opacity-60">
       <legend className="ds-field-label px-0">项目默认模型</legend>
-      <p className="ds-field-hint">模型优先级：任务显式 modelRef → 项目默认模型 → 全局角色模型。CLI 启用范围不等于默认运行模型。</p>
       <p role="status" className="text-[12px] text-[var(--text)]">{value ? `当前选择的项目默认模型（保存后生效）：${value}` : "未设置项目默认模型：沿用全局角色模型，不自动选择账号中的模型。"}</p>
       <fieldset disabled={!hasDefaultCredential} className="m-0 border-0 p-0">
         <SearchableSelect

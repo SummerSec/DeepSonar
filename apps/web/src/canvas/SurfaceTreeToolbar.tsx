@@ -21,9 +21,6 @@ import {
   COVERAGE_STATUS_LABELS,
   COVERAGE_STATUS_ORDER,
   COVERAGE_SURFACE_KIND_LABELS,
-  TRAFFIC_CAPTURE_STATE_LABELS,
-  describeCoverageFiveStateSummary,
-  formatSurfaceTrafficMethods,
   type SurfaceFindingsAccess,
 } from "./surface-tree-model";
 
@@ -73,7 +70,6 @@ export interface SurfaceTreeToolbarProps {
 
 export function SurfaceTreeToolbar({
   coverageData,
-  trafficData,
   effectiveSummary,
   statusFilter,
   kindFilter,
@@ -164,38 +160,6 @@ export function SurfaceTreeToolbar({
           )}
         </div>
       </div>
-
-      {/* 五态保真收口状态一行明示（不把受阻/已排除合并为已测） */}
-      {coverageData && (
-        <div
-          className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--muted)]"
-          data-testid="surface-five-state-caption"
-        >
-          <span>覆盖前沿：{describeCoverageFiveStateSummary(effectiveSummary)}</span>
-          {trafficData && (() => {
-            const unmatchedMethodsText = formatSurfaceTrafficMethods(trafficData.unmatched_summary?.methods);
-            const unmatchedCount = trafficData.unmatched_observations ?? 0;
-            const captureSuffix = `${TRAFFIC_CAPTURE_STATE_LABELS[trafficData.capture_state]}${trafficData.truncated ? "，已按上限截断" : ""}`;
-            if (trafficData.total_paths === 0 && trafficData.total_observations > 0) {
-              return (
-                <span>
-                  流量观测（只读合计）：共 {trafficData.total_observations} 次（无公开模板来源，不展开路径
-                  {unmatchedMethodsText ? `；方法 ${unmatchedMethodsText}` : ""}；{captureSuffix}）
-                </span>
-              );
-            }
-            return (
-              <span>
-                流量观测（只读）：已匹配公开模板 {trafficData.total_paths} 条 · {trafficData.matched_observations ?? trafficData.total_observations} 次
-                {unmatchedCount > 0
-                  ? `；未定列未知路径合计 ${unmatchedCount} 次${unmatchedMethodsText ? `（方法 ${unmatchedMethodsText}，不展开原始路径）` : "（不展开原始路径）"}`
-                  : ""}
-                （{captureSuffix}）
-              </span>
-            );
-          })()}
-        </div>
-      )}
 
       {/* 筛选、分层开关与视口操作 */}
       <div className="st-controls-row">

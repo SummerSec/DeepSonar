@@ -61,7 +61,6 @@ test("Provider 白名单面板不展示上游模型目录诊断", () => {
   assert.doesNotMatch(panel + modelSelect, /model_catalog_json|health\.model_catalog|modelDescriptorsForCredential/);
   assert.doesNotMatch(panel, /模型目录未探测|上游模型目录|上游探测到|连接 \/ 目录失败/);
   assert.match(panel, /modelIds\(defaultCredential\)/);
-  assert.match(modelSelect, /任务显式 modelRef → 项目默认模型 → 全局角色模型/);
 });
 
 

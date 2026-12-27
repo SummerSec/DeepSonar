@@ -1,5 +1,4 @@
 import type { HumanRequestGuidance } from "@deepsonar/shared-types";
-import { humanInterventionSafetyMessage } from "./human-messages";
 
 export function HumanRequestDetails({
   reason,
@@ -8,7 +7,6 @@ export function HumanRequestDetails({
   detailStatus,
   detailVersionMatches,
   detailError,
-  subjectKind,
   onRetry,
 }: {
   reason: string;
@@ -21,7 +19,6 @@ export function HumanRequestDetails({
   onRetry?: () => void;
 }) {
   const fullReasonLoaded = detailStatus === "loaded";
-  const safetyMessage = humanInterventionSafetyMessage(subjectKind ?? null);
 
   return (
     <div className="mt-2 space-y-2 text-[11px] leading-5 text-zinc-400">
@@ -38,8 +35,6 @@ export function HumanRequestDetails({
       {guidanceStatus === "missing" && <p>此请求未提供完整操作指引。</p>}
       {guidanceStatus === "error" && <p>尚未读取到完整操作指引。</p>}
       {guidanceStatus === "loading" && <p>正在读取完整操作指引。</p>}
-      <p>请核对请求来源，只回复核对结果或配置引用。请勿在回复或附件中提供密码、令牌或密钥。</p>
-      {safetyMessage && <p className="text-amber-200">{safetyMessage}</p>}
       <details>
         <summary className="cursor-pointer text-zinc-500 hover:text-zinc-300">
           {fullReasonLoaded ? "查看请求原文（未经核验）" : "查看请求摘要（未经核验，最多 500 字）"}

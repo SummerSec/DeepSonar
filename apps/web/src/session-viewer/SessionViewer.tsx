@@ -522,7 +522,6 @@ function SessionUsagePane({ usage }: { usage: SessionTokenUsage }) {
     return (
       <div className="session-viewer__empty-state">
         <strong>没有可展示的 Token 消耗</strong>
-        <p>Session 归档未带 usage，且该 Job 尚无 Gateway 用量账本。成本定价不在本页计算。</p>
       </div>
     );
   }
@@ -566,7 +565,6 @@ function SessionUsagePane({ usage }: { usage: SessionTokenUsage }) {
               {gateway.notReported ? ` · 未上报 ${gateway.notReported}` : ""}
               。主任务 {gateway.workloads.main.requests} 请求 / {formatTokenCount(gateway.workloads.main.total)} tokens；
               记忆后台 {gateway.workloads.observational_memory.requests} 请求 / {formatTokenCount(gateway.workloads.observational_memory.total)} tokens。
-              与 Session 归档数字不必相等，本页不对账、不定价。
             </p>
           </>
         ) : (

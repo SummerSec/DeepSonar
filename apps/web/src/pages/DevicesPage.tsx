@@ -6,7 +6,6 @@ import { canAccessAnyScope } from "../permissions";
 import { SearchableSelect } from "../SearchableSelect";
 import {
   DEVICE_TRANSPORT_OPTIONS,
-  deviceActionLabel,
   deviceAdmissionLabel,
   deviceCanManage,
   deviceErrorCode,
@@ -206,7 +205,9 @@ export function DevicesPage() {
           </div>
         </div>
         <div className="ds-surface-body gap-2">
-          <p className="text-[13px] text-[var(--text)]">{rigAdmissionSummary(registry?.rig)}</p>
+          {registry?.rig.enabled !== false && (
+            <p className="text-[13px] text-[var(--text)]">{rigAdmissionSummary(registry?.rig)}</p>
+          )}
           {registry?.rig.rigs.map((rig) => (
             <p key={rig.id} className="font-mono text-[12px] text-[var(--muted)]">
               {rig.id} · {rigAdmissionLine(rig)}
@@ -277,8 +278,7 @@ export function DevicesPage() {
                 </div>
               </div>
             </div>
-            <div className="ds-surface-footer">
-              <span className="ds-surface-meta">登记后自动同步到目标节点</span>
+            <div className="ds-surface-footer justify-end">
               <PrimaryButton type="submit" busy={busy === "register"}>
                 登记并同步
               </PrimaryButton>
@@ -482,9 +482,6 @@ export function DevicesPage() {
         )}
       </section>
 
-      <p className="ds-field-hint">
-        {deviceActionLabel("revoke")}会保留审计记录；仅从未租用过的设备可直接删除。
-      </p>
       </div>
     </div>
   );

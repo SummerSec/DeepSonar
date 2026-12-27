@@ -188,10 +188,6 @@ export function WorkspaceSnapshotsPanel({ projectId, canvasId, onOpenJob }: Work
         </div>
       </div>
 
-      <p className="text-[11px] leading-5 text-zinc-500">
-        本任务画布内的只读工作区快照均按精确版本冻结挂载（不自动漂移，且独立复核角色禁止读取 maker 产出的深度分析上下文或代理构建缓存）。
-      </p>
-
       {feedback && (
         <div
           role="status"

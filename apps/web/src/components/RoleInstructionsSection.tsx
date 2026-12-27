@@ -114,11 +114,7 @@ export function RoleInstructionsSection({
           <div className="role-baseline-banner" role="status">
             <div className="min-w-0 flex-1">
               <strong>{isUnacknowledged ? "历史基线未确认" : "内置基线有更新"}</strong>
-              <p>
-                {isUnacknowledged
-                  ? "当前自定义指令缺少历史内置基线确认记录，无法自动判定是否滞后于当前内置基线；请核对只读基线后按需标记已知悉。"
-                  : "平台内置提示词已更新，当前自定义内容保持不变。"}
-              </p>
+              {!isUnacknowledged && <p>平台内置提示词已更新，当前自定义内容保持不变。</p>}
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {!isUnacknowledged && baselineChanged && (

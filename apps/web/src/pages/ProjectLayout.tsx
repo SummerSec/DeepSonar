@@ -85,7 +85,7 @@ export function ProjectLayout() {
   return (
     <div className="flex h-full min-h-0 flex-col">
       {!onCanvas && (
-        <header className="mx-3 mt-3 flex shrink-0 flex-col items-stretch gap-2 rounded-[20px] bg-white/[.025] px-3 py-2 ring-1 ring-white/[.055] sm:min-h-14 sm:flex-row sm:items-center sm:gap-3 sm:px-4">
+        <header className="project-layout-header mx-3 mt-3 flex shrink-0 flex-col items-stretch gap-2 rounded-[20px] bg-white/[.025] px-3 py-2 ring-1 ring-white/[.055] sm:min-h-14 sm:flex-row sm:items-center sm:gap-3 sm:px-4">
           <div className="flex min-w-0 shrink items-center gap-2">
             <span className="hidden shrink-0 text-[11px] text-zinc-500 sm:inline">项目</span>
             <ChevronRight size={11} trigger="none" className="hidden shrink-0 text-zinc-600 sm:block" />

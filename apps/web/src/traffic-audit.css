@@ -294,12 +294,6 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
   font-weight: 550;
 }
 
-.traffic-alert-scope-hint {
-  color: var(--muted);
-  font-size: 0.75rem;
-  line-height: 1.45;
-}
-
 .traffic-alert-head {
   display: flex;
   flex-wrap: wrap;
