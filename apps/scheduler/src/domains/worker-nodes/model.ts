@@ -1,4 +1,6 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+
+const API_KEY_FINGERPRINT_SALT = "deepsonar-worker-api-key-fingerprint-v1";
 
 export const WORKER_NODE_STALE_DEFAULT_SEC = 45;
 /** Registration-agent protocol; unrelated to the OpenSandbox server version. */
@@ -131,7 +133,7 @@ export function parseWorkerLabels(input: Record<string, string> | undefined): Re
 }
 
 export function fingerprintApiKey(apiKey: string): string {
-  return createHash("sha256").update(apiKey).digest("hex").slice(0, 16);
+  return scryptSync(apiKey, API_KEY_FINGERPRINT_SALT, 8, { N: 16384, r: 8, p: 1 }).toString("hex");
 }
 
 export function hashWorkerToken(token: string): string {
