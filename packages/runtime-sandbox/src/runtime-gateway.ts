@@ -338,7 +338,9 @@ export function gatewayUpstreamSocketFromEnv(env: NodeJS.ProcessEnv = process.en
     throw new Error(`DEEPSONAR_GATEWAY_UPSTREAM_SOCKET_VOLUME 不是合法卷名: ${volume}`);
   }
   const rawDir = env.DEEPSONAR_GATEWAY_UPSTREAM_SOCKET_DIR?.trim() || DEFAULT_GATEWAY_UPSTREAM_SOCKET_DIR;
-  const dir = rawDir.replace(/\/+$/, "");
+  let dirEnd = rawDir.length;
+  while (dirEnd > 0 && rawDir.charCodeAt(dirEnd - 1) === 47) dirEnd -= 1;
+  const dir = dirEnd === rawDir.length ? rawDir : rawDir.slice(0, dirEnd);
   if (!/^\/[A-Za-z0-9_./-]+$/.test(dir) || dir.split("/").includes("..")) {
     throw new Error(`DEEPSONAR_GATEWAY_UPSTREAM_SOCKET_DIR 必须是绝对路径: ${rawDir}`);
   }

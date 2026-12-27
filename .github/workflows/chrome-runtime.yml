@@ -38,6 +38,9 @@ on:
       - ".github/workflows/chrome-runtime.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: chrome-runtime-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true

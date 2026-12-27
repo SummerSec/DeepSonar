@@ -318,6 +318,21 @@ export const OPENSANDBOX_TRAFFIC_DECRYPT_META = "deepsonar.traffic_decrypt";
 export const OPENSANDBOX_TLS_INTERCEPT_META = "deepsonar.tls_intercept";
 export const OPENSANDBOX_TLS_IMPERSONATE_META = "deepsonar.tls_impersonate";
 
+function isAsciiAlnum(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function trimNonAlnum(value: string, trimLeading: boolean): string {
+  let start = 0;
+  let end = value.length;
+  if (trimLeading) {
+    while (start < end && !isAsciiAlnum(value[start]!)) start += 1;
+  }
+  while (end > start && !isAsciiAlnum(value[end - 1]!)) end -= 1;
+  return start === 0 && end === value.length ? value : value.slice(start, end);
+}
+
 /**
  * OpenSandbox 1.3.0 validates metadata values with Kubernetes label-value syntax:
  * <= 63 chars, alphanumeric start/end, only `[A-Za-z0-9._-]`.
@@ -325,11 +340,8 @@ export const OPENSANDBOX_TLS_IMPERSONATE_META = "deepsonar.tls_impersonate";
  */
 export function sanitizeOpenSandboxMetadataLabelValue(raw: string): string | undefined {
   if (raw.trim().length === 0) return undefined;
-  const sanitized = raw
-    .replace(/[^A-Za-z0-9._-]+/g, "-")
-    .replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "")
-    .slice(0, 63)
-    .replace(/[^A-Za-z0-9]+$/g, "");
+  const normalized = raw.replace(/[^A-Za-z0-9._-]+/g, "-");
+  const sanitized = trimNonAlnum(trimNonAlnum(normalized, true).slice(0, 63), false);
   if (sanitized.length > 0) return sanitized;
   return `h-${createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 12)}`;
 }

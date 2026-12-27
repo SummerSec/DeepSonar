@@ -122,7 +122,10 @@ export function readOfficialLlmPiAiDocument(settingsConfig: unknown): Record<str
 
 function trimUrl(value: unknown): string | null {
   if (typeof value !== "string" || !value.trim()) return null;
-  return value.trim().replace(/\/+$/u, "");
+  const trimmed = value.trim();
+  let end = trimmed.length;
+  while (end > 0 && trimmed.charCodeAt(end - 1) === 47) end -= 1;
+  return end === trimmed.length ? trimmed : trimmed.slice(0, end);
 }
 
 function trimText(value: unknown): string | null {

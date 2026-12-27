@@ -100,7 +100,7 @@ export async function audit(req: FastifyRequest, entry: AuditEntry): Promise<voi
     await recordDurableAudit(req, entry, sql);
   } catch (e) {
     // 审计失败不阻断业务，但必须留痕（否则静默丢审计）
-    console.error(`[audit] 写入失败 ${entry.action}:`, e instanceof Error ? e.message : e);
+    console.error("[audit] 写入失败 %s:", entry.action, e instanceof Error ? e.message : e);
   }
 }
 

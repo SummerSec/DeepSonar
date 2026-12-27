@@ -56,3 +56,10 @@ test("runtime manual index must agree with manifest metadata", () => {
     /runtime manual index path is invalid/,
   );
 });
+
+test("parseToolManifest strips repeated literal trailing \\n linearly", () => {
+  const start = Date.now();
+  const parsed = parseToolManifest(`{"contract":"deepsonar.runtime/v1"}${"\\n ".repeat(10_000)}`);
+  assert.ok(Date.now() - start < 500, "trailing literal \\n stripping must stay linear");
+  assert.equal(parsed.contract, "deepsonar.runtime/v1");
+});

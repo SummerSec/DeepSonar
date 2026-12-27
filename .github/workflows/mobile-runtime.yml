@@ -44,6 +44,9 @@ on:
       - ".github/workflows/mobile-runtime.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: mobile-runtime-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true

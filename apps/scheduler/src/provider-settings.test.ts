@@ -915,3 +915,33 @@ test("Job freezing rejects raw CRLF and case-insensitive duplicates in every hea
       /Invalid Provider headers/u);
   }
 });
+
+test("extractBaseUrlFromSettings parses TOML base_url linearly and rejects prototype-chain model lookup", () => {
+  assert.equal(
+    extractBaseUrlFromSettings({ config: '[model_providers.custom]\nbase_url = "http://127.0.0.1:8080///"\n' }),
+    "http://127.0.0.1:8080",
+  );
+  assert.equal(
+    extractBaseUrlFromSettings({ config: "base_url = 'http://127.0.0.1:9090/'\n[model_providers.a]\nbase_url = 'http://127.0.0.1:9091//'\n" }),
+    "http://127.0.0.1:9091",
+  );
+  const hostile = "[model_providers.".repeat(20_000) + "/".repeat(5_000);
+  const start = Date.now();
+  assert.equal(extractBaseUrlFromSettings({ config: hostile }), null);
+  assert.ok(Date.now() - start < 500, "TOML base_url extraction must stay linear on hostile input");
+  assert.equal(
+    extractBaseUrlFromSettings({ env: { OPENAI_BASE_URL: "http://127.0.0.1:7070////" } }),
+    "http://127.0.0.1:7070",
+  );
+  const modelsContent = JSON.stringify({ providers: { custom: { models: {} } } });
+  assert.throws(() => projectProviderRuntimeSnapshot({
+    agentCli: "pi",
+    roleModel: "custom/constructor",
+    settingsConfig: {},
+    manualConfigFiles: [{
+      path: ".pi/agent/models.json",
+      content: modelsContent,
+      content_sha256: createHash("sha256").update(modelsContent).digest("hex"),
+    }],
+  }), /PI_SELECTED_MODEL_NOT_MATERIALIZED/u);
+});

@@ -1526,3 +1526,15 @@ async function assertPersistedCounters(task: RuntimeImagePullTask, attempts: num
     assert.equal(item.target_digest, DIGEST);
   }
 }
+
+test("sanitizeRuntimeImageError redacts URL userinfo linearly on hostile inputs", async () => {
+  const { sanitizeRuntimeImageError } = await import("./runtime-image-oci.js");
+  assert.equal(
+    sanitizeRuntimeImageError("pull failed for https://alice:secret@registry.local/org/app:v1"),
+    "pull failed for https://<redacted>@registry.local/org/app:v1",
+  );
+  const start = Date.now();
+  const output = sanitizeRuntimeImageError(`${"a".repeat(20_000)}://${"u".repeat(100)}:${"p".repeat(100)}@host/path`);
+  assert.ok(Date.now() - start < 500, "userinfo redaction must stay linear");
+  assert.match(output, /:\/\/<redacted>@host\/path|…\[truncated\]$/u);
+});

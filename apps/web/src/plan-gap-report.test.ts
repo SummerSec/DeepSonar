@@ -195,3 +195,14 @@ test("#1256 报告里的知识摘要不携带可识别元数据，页面也不�
   assert.doesNotMatch(html, /<img\s/iu);
   assert.match(html, /本轮读取的项目知识/u);
 });
+
+test("MarkdownView validates link URLs and sets rel=noopener noreferrer", () => {
+  const html = renderToStaticMarkup(createElement(MarkdownView, {
+    markdown: "[安全链接](https://example.com/a) 与 [危险协议](javascript:alert(1))",
+    controls: false,
+  }));
+  assert.match(html, /href="https:\/\/example\.com\/a"/u);
+  assert.match(html, /rel="noopener noreferrer"/u);
+  assert.doesNotMatch(html, /href="javascript:/iu);
+  assert.equal((html.match(/<a\s/gu) ?? []).length, 1);
+});

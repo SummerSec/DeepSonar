@@ -275,9 +275,9 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
         }
       });
     } catch (settlementError) {
-      console.error(`[human-message] delivery settlement failed message=${messageId}:`, boundedError(settlementError));
+      console.error("[human-message] delivery settlement failed message=%s:", messageId, boundedError(settlementError));
     }
-    console.error(`[human-message] delivery failed message=${messageId} status=${status}:`, safeError);
+    console.error("[human-message] delivery failed message=%s status=%s:", messageId, status, safeError);
     return status;
   }
 }
@@ -576,7 +576,7 @@ export async function createHumanMessage(input: {
   if (result.created) {
     if(result.message.request_id) void pumpHumanContinuations(1,String(result.message.request_id)).catch((err) => warnSwallowedError("human-messages", "pump_human_continuations", err, { requestId: String(result.message.request_id) }));
     void deliverHumanMessage(input.id).catch((error) => {
-      console.error(`[human-message] unexpected delivery rejection message=${input.id}:`, boundedError(error));
+      console.error("[human-message] unexpected delivery rejection message=%s:", input.id, boundedError(error));
     });
   }
   const payload = result.message.request_id

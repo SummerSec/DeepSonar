@@ -9,6 +9,16 @@ import { CopyMorphButton } from "./components/interactions/CopyMorphButton";
  * 行内支持 **加粗**、`行内代码`、~~删除线~~、[链接](http/https)。
  */
 
+function safeHttpHref(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 /** 行内解析：**bold** / `code` / ~~strike~~ / [text](url) */
 function renderInline(text: string): ReactNode[] {
   const out: ReactNode[] = [];
@@ -38,17 +48,22 @@ function renderInline(text: string): ReactNode[] {
         </del>,
       );
     } else if (m[8] !== undefined) {
-      out.push(
-        <a
-          key={key++}
-          href={m[9]}
-          target="_blank"
-          rel="noreferrer"
-          className="text-acc-400 underline decoration-acc-500/40 hover:text-acc-300"
-        >
-          {m[8]}
-        </a>,
-      );
+      const href = m[9] ? safeHttpHref(m[9]) : null;
+      if (href) {
+        out.push(
+          <a
+            key={key++}
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-acc-400 underline decoration-acc-500/40 hover:text-acc-300"
+          >
+            {m[8]}
+          </a>,
+        );
+      } else {
+        out.push(m[8]);
+      }
     }
     last = m.index + m[0].length;
   }

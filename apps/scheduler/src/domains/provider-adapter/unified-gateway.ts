@@ -276,6 +276,27 @@ export interface GatewayIdentityProbeResult {
   version: string | null;
 }
 
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
+function isBlockedMetadataHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  return host === "metadata"
+    || host === "metadata.google.internal"
+    || host === "metadata.goog"
+    || host === "100.100.100.200"
+    || host === "fd00:ec2::254"
+    || host.startsWith("169.254.")
+    || host.startsWith("fe80:")
+    || host.startsWith("::ffff:169.254.")
+    || host.startsWith("::ffff:a9fe:")
+    || host === "::ffff:100.100.100.200"
+    || host === "::ffff:6464:64c8";
+}
+
 /**
  * Bounded, fail-safe identification of a Magpie gateway via `GET <root>/api/hello`.
  * Never throws and never leaks untrusted body content.
@@ -289,7 +310,10 @@ export async function probeGatewayIdentity(
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return { vendor: "generic", version: null };
     }
-    const strippedPath = parsed.pathname.replace(/\/+$/u, "").replace(/\/v\d+$/iu, "");
+    if (isBlockedMetadataHostname(parsed.hostname)) {
+      return { vendor: "generic", version: null };
+    }
+    const strippedPath = trimTrailingSlashes(trimTrailingSlashes(parsed.pathname).replace(/\/v\d+$/iu, ""));
     const helloUrl = `${parsed.origin}${strippedPath}/api/hello`;
     const response = await fetch(helloUrl, {
       redirect: "manual",
