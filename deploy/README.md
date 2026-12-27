@@ -56,6 +56,8 @@ Linux 使用 `flock` 和文件/目录 `fsync`；Windows 原生后端使用本地
 `--catalog` 只改变**字节来源**，`verifyPlatformRelease` 仍会对结果做跨 registry digest 校验 —— 不因离线通道降低校验强度。
 ### 维护升级的前置断言与扫描租约（#845）
 
+暂停领取后，维护升级在同一个等待时限内查询目标数据库的任务和镜像扫描状态。每次定位 PostgreSQL 容器、执行查询和等待下一轮都共用剩余时间。到期后不再发起下一次轮询，也不接受迟到的成功结果。超时保留暂停状态，待排空后可对同一目标续做。这里的时限只覆盖排空轮询，不包含前置暂停请求、后续复核或进程清理。
+
 维护流程每一步都先跑 `checkClaims`：claims 必须处于 `platform_upgrade` 暂停、已排空、无 unsettled effect。image-admission 扫描用**租约窗口**判定：
 
 - 只有 `started_at`（无则 `created_at`）在最近 **10 分钟**内的 `claimed`/`running` 扫描才算仍未结算，会阻断升级；
