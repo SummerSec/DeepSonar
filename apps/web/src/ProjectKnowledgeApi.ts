@@ -278,18 +278,25 @@ export interface SkillObservabilityQuery {
   job_type?: string;
 }
 
+export type SkillSourceKind = "project" | "external" | "builtin";
+
 export type SkillOptimizationSignal =
   | "pull_errors"
   | "unhelpful_feedback"
   | "high_drop_off"
+  | "evidence_insufficient"
   | "healthy"
   | "unused_in_catalog";
 
 export interface SkillObservabilitySkillItem {
   selector: string;
-  source_kind: "project" | "external";
+  display_name?: string;
+  source_name?: string | null;
+  source_kind: SkillSourceKind;
   search_hit_count: number | null;
+  browse_hit_count?: number | null;
   pull_count: number;
+  dedup_pull_count?: number;
   pull_count_source: "exact" | "dedup";
   pulled_jobs: number;
   searched_not_pulled_count: number | null;
@@ -298,8 +305,44 @@ export interface SkillObservabilitySkillItem {
   adopted_count: number;
   feedback_recorded_count: number;
   feedback_unhelpful_count: number;
+  feedback_unrated_count?: number;
+  project_coverage_count?: number;
   last_used_at: string | null;
   optimization_signal: SkillOptimizationSignal;
+}
+
+export interface SkillObservabilityFunnel {
+  authorized_jobs: number;
+  discovered_jobs: number | null;
+  searched_jobs: number | null;
+  browsed_jobs: number | null;
+  pulled_jobs: number;
+  feedback_jobs: number;
+  adopted_jobs: number;
+  unhelpful_jobs: number;
+}
+
+export interface SkillObservabilityPullRateBuckets {
+  high: number;
+  medium: number;
+  low: number;
+  zero: number;
+}
+
+export interface SkillObservabilityProjectSummary {
+  project_id: string;
+  project_name: string;
+  authorized_jobs: number;
+  observed_group_jobs: number;
+  observed_group_pulled_jobs: number;
+  observed_group_pull_rate: number | null;
+  unpulled_authorized_jobs: number;
+  business_skill_dedup_records: number;
+  adopted_jobs: number;
+  unhelpful_count: number;
+  pull_error_count: number;
+  pulled_skill_count: number;
+  catalog_skill_count: number;
 }
 
 export interface PlatformApiOperationSummary {
@@ -314,7 +357,7 @@ export interface PlatformApiOperationSummary {
 
 export interface JobSkillRecord {
   selector: string;
-  source_kind: "project" | "external";
+  source_kind: SkillSourceKind;
   search_hits: number;
   pulled: boolean;
   pull_requests: number;
@@ -384,9 +427,22 @@ export interface SkillObservabilitySummary {
     client_read_confirmed_jobs: SkillObservabilityCountOrUnknown;
     client_read_unknown_jobs: number;
   };
+  funnel?: SkillObservabilityFunnel;
   skill_items?: SkillObservabilitySkillItem[];
   platform_api_summary?: PlatformApiOperationSummary[];
   data_notes: string[];
+}
+
+export interface GlobalSkillObservabilitySummary extends Omit<SkillObservabilitySummary, "project_id"> {
+  scope: "global";
+  funnel: SkillObservabilityFunnel;
+  project_scope_summary: {
+    total_projects: number;
+    active_projects: number;
+    pulled_projects: number;
+    pull_rate_buckets: SkillObservabilityPullRateBuckets;
+  };
+  project_summaries: SkillObservabilityProjectSummary[];
 }
 
 export interface JobSkillObservabilitySummary {
@@ -450,6 +506,28 @@ export const projectKnowledgeApi = {
       );
     }
     return parseValidatedJson<SkillObservabilitySummary>(response, path);
+  },
+  globalSkillObservability: async (
+    query: SkillObservabilityQuery = {},
+    signal?: AbortSignal,
+  ): Promise<GlobalSkillObservabilitySummary> => {
+    const params = new URLSearchParams();
+    if (query.since) params.set("since", query.since);
+    if (query.until) params.set("until", query.until);
+    if (query.version) params.set("version", query.version);
+    if (query.job_type) params.set("job_type", query.job_type);
+    const qs = params.toString();
+    const path = `/skill-observability${qs ? `?${qs}` : ""}`;
+    const response = await authFetch(path, { method: "GET", cache: "no-store", signal });
+    if (!response.ok) {
+      const { errorCode, message } = extractJsonErrorDetail(await readOptionalJsonRecord(response));
+      throw new SkillObservabilityHttpError(
+        response.status,
+        errorCode,
+        message ?? errorCode ?? `HTTP ${response.status}`,
+      );
+    }
+    return parseValidatedJson<GlobalSkillObservabilitySummary>(response, path);
   },
   evaluateCloseout: (projectId: string, rootId: string, candidateRef: string) =>
     request<{ work_ref: string }>(`${base(projectId)}/closeout/${encodeURIComponent(rootId)}/evaluate`,

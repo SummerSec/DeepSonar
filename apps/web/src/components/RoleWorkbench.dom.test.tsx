@@ -159,7 +159,9 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
   assert.ok(container.querySelector(".rw-role-list"), "点击矩阵列头应跳回角色配置视图");
   assert.equal(options()[1]?.getAttribute("aria-selected"), "true");
 
-  // 5) 切换到使用观测视图，按需加载项目并渲染 SkillObservabilityPanel
+  // 5) 切换到使用观测视图，默认加载全局「全部项目」，下钻项目后调用单项目观测
+  let globalCalls = 0;
+  const projectCalls: string[] = [];
   await act(async () => {
     root.render(
       <RoleWorkbench
@@ -177,54 +179,141 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
         projectsLoader={async () => [
           { id: "00000000-0000-4000-8000-000000000001", name: "示例项目", description: "", status: "active", created_at: "2026-12-26T00:00:00.000Z" } as never,
         ]}
-        loadObservabilityFn={async (pid) => ({
-          project_id: pid,
-          sampling_snapshot_at: "2026-12-26T09:00:00.000Z",
-          filters: { since: null, until: null, version: null, job_type: null },
-          catalog_scope: {
-            project_skill_count: 1,
-            project_memory_count: 0,
-            external_source_count: 1,
-            external_module_count: 4,
-            snapshot_at: "2026-12-26T09:00:00.000Z",
-            live_readable: true,
-            global_catalog_empty: false,
-          },
-          job_counts: {
-            total_jobs: 5,
-            authorized_jobs: 5,
-            observed_group_jobs: 5,
-            observed_group_pulled_jobs: 2,
-            business_skill_pulled_jobs: 2,
-            observed_group_pull_rate: 0.4,
-            archive_covered_jobs: 5,
-            archive_missing_jobs: 0,
-            archive_coverage_rate: 1,
-          },
-          usage_counts: {
-            business_skill_dedup_records: 2,
-            business_skill_request_count: 2,
-            business_skill_request_count_status: "exact",
-            project_memory_records: 0,
-            builtin_instruction_reads: "unknown",
-            business_skill_feedback_recorded: 1,
-            business_skill_feedback_unknown: 1,
-            business_skill_adopted_confirmed: 1,
-          },
-          stage_breakdown: {
-            server_recorded_jobs: 2,
-            authorized_without_usage_jobs: 3,
-            evidence_insufficient_jobs: 2,
-            query_no_match_jobs: 0,
-            pull_denied_jobs: 0,
-            pull_failed_jobs: 0,
-            client_read_confirmed_jobs: "unknown",
-            client_read_unknown_jobs: 2,
-          },
-          skill_items: [],
-          platform_api_summary: [],
-          data_notes: [],
-        })}
+        loadGlobalObservabilityFn={async () => {
+          globalCalls += 1;
+          return {
+            scope: "global",
+            sampling_snapshot_at: "2026-12-26T09:00:00.000Z",
+            filters: { since: null, until: null, version: null, job_type: null },
+            catalog_scope: {
+              project_skill_count: 1,
+              project_memory_count: 0,
+              external_source_count: 1,
+              external_module_count: 4,
+              snapshot_at: "2026-12-26T09:00:00.000Z",
+              live_readable: true,
+              global_catalog_empty: false,
+            },
+            project_scope_summary: {
+              total_projects: 1,
+              active_projects: 1,
+              pulled_projects: 1,
+              pull_rate_buckets: { high: 0, medium: 1, low: 0, zero: 0 },
+            },
+            project_summaries: [
+              {
+                project_id: "00000000-0000-4000-8000-000000000001",
+                project_name: "示例项目",
+                authorized_jobs: 5,
+                observed_group_jobs: 5,
+                observed_group_pulled_jobs: 2,
+                observed_group_pull_rate: 0.4,
+                unpulled_authorized_jobs: 3,
+                business_skill_dedup_records: 2,
+                adopted_jobs: 1,
+                unhelpful_count: 0,
+                pull_error_count: 0,
+                pulled_skill_count: 1,
+                catalog_skill_count: 4,
+              },
+            ],
+            job_counts: {
+              total_jobs: 5,
+              authorized_jobs: 5,
+              observed_group_jobs: 5,
+              observed_group_pulled_jobs: 2,
+              business_skill_pulled_jobs: 2,
+              observed_group_pull_rate: 0.4,
+              archive_covered_jobs: 5,
+              archive_missing_jobs: 0,
+              archive_coverage_rate: 1,
+            },
+            usage_counts: {
+              business_skill_dedup_records: 2,
+              business_skill_request_count: 2,
+              business_skill_request_count_status: "exact",
+              project_memory_records: 0,
+              builtin_instruction_reads: "unknown",
+              business_skill_feedback_recorded: 1,
+              business_skill_feedback_unknown: 1,
+              business_skill_adopted_confirmed: 1,
+            },
+            stage_breakdown: {
+              server_recorded_jobs: 2,
+              authorized_without_usage_jobs: 3,
+              evidence_insufficient_jobs: 2,
+              query_no_match_jobs: 0,
+              pull_denied_jobs: 0,
+              pull_failed_jobs: 0,
+              client_read_confirmed_jobs: "unknown",
+              client_read_unknown_jobs: 2,
+            },
+            funnel: {
+              authorized_jobs: 5,
+              discovered_jobs: 3,
+              searched_jobs: 1,
+              browsed_jobs: 2,
+              pulled_jobs: 2,
+              feedback_jobs: 1,
+              adopted_jobs: 1,
+              unhelpful_jobs: 0,
+            },
+            skill_items: [],
+            platform_api_summary: [],
+            data_notes: [],
+          };
+        }}
+        loadObservabilityFn={async (pid) => {
+          projectCalls.push(pid);
+          return {
+            project_id: pid,
+            sampling_snapshot_at: "2026-12-26T09:00:00.000Z",
+            filters: { since: null, until: null, version: null, job_type: null },
+            catalog_scope: {
+              project_skill_count: 1,
+              project_memory_count: 0,
+              external_source_count: 1,
+              external_module_count: 4,
+              snapshot_at: "2026-12-26T09:00:00.000Z",
+              live_readable: true,
+              global_catalog_empty: false,
+            },
+            job_counts: {
+              total_jobs: 5,
+              authorized_jobs: 5,
+              observed_group_jobs: 5,
+              observed_group_pulled_jobs: 2,
+              business_skill_pulled_jobs: 2,
+              observed_group_pull_rate: 0.4,
+              archive_covered_jobs: 5,
+              archive_missing_jobs: 0,
+              archive_coverage_rate: 1,
+            },
+            usage_counts: {
+              business_skill_dedup_records: 2,
+              business_skill_request_count: 2,
+              business_skill_request_count_status: "exact",
+              project_memory_records: 0,
+              builtin_instruction_reads: "unknown",
+              business_skill_feedback_recorded: 1,
+              business_skill_feedback_unknown: 1,
+              business_skill_adopted_confirmed: 1,
+            },
+            stage_breakdown: {
+              server_recorded_jobs: 2,
+              authorized_without_usage_jobs: 3,
+              evidence_insufficient_jobs: 2,
+              query_no_match_jobs: 0,
+              pull_denied_jobs: 0,
+              pull_failed_jobs: 0,
+              client_read_confirmed_jobs: "unknown",
+              client_read_unknown_jobs: 2,
+            },
+            skill_items: [],
+            platform_api_summary: [],
+            data_notes: [],
+          };
+        }}
       />,
     );
   });
@@ -240,8 +329,22 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   assert.ok(container.querySelector(".rw-obs-pane"), "应渲染使用观测视图");
-  assert.match(container.textContent ?? "", /Skill 使用与平台 API 观测/);
+  assert.equal(globalCalls, 1, "默认无项目时应调用全局观测接口");
+  assert.match(container.textContent ?? "", /全局 Skill 使用观测/);
   assert.match(container.textContent ?? "", /2 \/ 5/);
+
+  // 点击示例项目行下钻至单项目视图
+  const drillBtn = [...container.querySelectorAll<HTMLButtonElement>("button.so-proj-link")].find((b) =>
+    (b.textContent ?? "").includes("示例项目"),
+  );
+  assert.ok(drillBtn);
+  await act(async () => {
+    drillBtn.click();
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  assert.deepEqual(projectCalls, ["00000000-0000-4000-8000-000000000001"]);
 
   await act(async () => root.unmount());
 });

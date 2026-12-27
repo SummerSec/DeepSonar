@@ -1,6 +1,9 @@
 import { Activity, Ban, CircleCheck, Library, Terminal } from "kubai-icons-react";
 import { useState } from "react";
-import { PLATFORM_TOOL_META } from "../../platform-tool-groups";
+import {
+  platformOpLabel,
+  SOURCE_KIND_META,
+} from "./skill-observability-format";
 import type {
   JobPlatformApiCall,
   JobSkillObservabilitySummary,
@@ -9,8 +12,7 @@ import type {
 } from "../../ProjectKnowledgeApi";
 
 export function toolDisplayName(operation: string): string {
-  const meta = (PLATFORM_TOOL_META as Record<string, { title: string } | undefined>)[operation];
-  return meta?.title ?? operation;
+  return platformOpLabel(operation);
 }
 
 function formatShortTime(iso: string): string {
@@ -119,8 +121,8 @@ export function JobSkillObservabilitySection({
                       <div className="min-w-0 flex-1">
                         <div className="so-skill-cell">
                           <code className="so-skill-name">{rec.selector}</code>
-                          <span className={`so-src-tag is-${rec.source_kind}`}>
-                            {rec.source_kind === "project" ? "项目" : "外部"}
+                          <span className={`so-src-tag ${SOURCE_KIND_META[rec.source_kind].className}`}>
+                            {SOURCE_KIND_META[rec.source_kind].label}
                           </span>
                         </div>
                         <div className="so-skill-sub">

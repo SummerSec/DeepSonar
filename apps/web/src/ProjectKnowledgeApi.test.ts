@@ -197,3 +197,94 @@ test("知识排序选项、升降序校验与标签解析遵循后端边界", as
     ["auth", "sw:nginx:1.25", "proxy"],
   );
 });
+
+test("全局 Skill 观测 API 路径编码与 403/503 错误类型保留", async () => {
+  const { SkillObservabilityHttpError } = await import("./ProjectKnowledgeApi");
+  const originalFetch = globalThis.fetch;
+  const paths: string[] = [];
+  let mode: "ok" | "403" | "503" = "ok";
+  globalThis.fetch = (async (input) => {
+    paths.push(String(input));
+    if (mode === "403") return new Response(JSON.stringify({ error: "forbidden" }), { status: 403 });
+    if (mode === "503") return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
+    return new Response(
+      JSON.stringify({
+        scope: "global",
+        project_id: null,
+        window: { since: "2026-12-01T00:00:00.000Z", until: null },
+        project_scope_summary: {
+          total_projects: 2,
+          active_projects: 2,
+          pulled_projects: 1,
+          pull_rate_buckets: { high: 1, medium: 0, low: 0, zero: 1 },
+        },
+        project_summaries: [],
+        job_counts: {
+          total_jobs: 10,
+          authorized_jobs: 8,
+          observed_group_jobs: 8,
+          business_skill_pulled_jobs: 4,
+          observed_group_pulled_jobs: 4,
+          pull_rate: 0.5,
+          observed_group_pull_rate: 0.5,
+        },
+        usage_counts: {
+          platform_op_events: 0,
+          business_skill_pull_attempts: 4,
+          business_skill_pull_succeeded: 4,
+          business_skill_pull_errors: 0,
+          business_skill_dedup_records: 4,
+          business_skill_adopted_confirmed: 3,
+          business_skill_feedback_recorded: 3,
+          business_skill_feedback_unknown: 1,
+          business_skill_out_of_cohort_pulls: 0,
+        },
+        discovery_counts: {
+          search_events: 0,
+          search_hit_events: 0,
+          browse_events: 0,
+          browse_hit_events: 0,
+          catalog_list_events: 0,
+        },
+        funnel: {
+          authorized_jobs: 8,
+          discovered_jobs: 5,
+          searched_jobs: 2,
+          browsed_jobs: 4,
+          pulled_jobs: 4,
+          feedback_jobs: 3,
+          adopted_jobs: 3,
+          unhelpful_jobs: 0,
+        },
+        audit_sources: {
+          catalog_list_audit: true,
+          business_skill_pull_audit: true,
+          platform_op_audit: true,
+          search_hit_audit: true,
+        },
+        skill_items: [],
+      }),
+      { status: 200 },
+    );
+  }) as typeof fetch;
+  try {
+    const res = await projectKnowledgeApi.globalSkillObservability({ since: "2026-12-01T00:00:00.000Z" });
+    assert.equal(res.scope, "global");
+    assert.equal(res.project_scope_summary.total_projects, 2);
+    assert.equal(paths[0], "/api/skill-observability?since=2026-12-01T00%3A00%3A00.000Z");
+
+    mode = "403";
+    await assert.rejects(
+      projectKnowledgeApi.globalSkillObservability({}),
+      (err: unknown) => err instanceof SkillObservabilityHttpError && err.status === 403,
+    );
+
+    mode = "503";
+    await assert.rejects(
+      projectKnowledgeApi.globalSkillObservability({}),
+      (err: unknown) => err instanceof SkillObservabilityHttpError && err.status === 503,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
