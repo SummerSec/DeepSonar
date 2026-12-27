@@ -771,3 +771,15 @@ test('an engine with no identity at all fails closed instead of inventing one', 
   };
   assert.throws(() => resolveEngineIdentity({commandEnv: {}, run: broken}), /cannot identify the Docker deployment target/u);
 });
+
+import {PLATFORM_CLAIMS_SNAPSHOT_SQL, GATEWAY_USAGE_AWAITING_VERIFICATION_SQL} from './platform-upgrade.mjs';
+
+test('shared PLATFORM_CLAIMS_SNAPSHOT_SQL excludes awaiting-usage rows and keeps effect_pending fail-closed', () => {
+  assert.match(PLATFORM_CLAIMS_SNAPSHOT_SQL, /'effect_pending_attempts', \(SELECT count\(\*\) FROM job_attempt_effects WHERE status='effect_pending'\)/);
+  assert.match(PLATFORM_CLAIMS_SNAPSHOT_SQL, /LEFT JOIN jobs j ON j\.id = e\.job_id/);
+  assert.match(PLATFORM_CLAIMS_SNAPSHOT_SQL, /NOT EXISTS \(\s*SELECT 1 FROM job_usage_ledger l/i);
+  assert.ok(PLATFORM_CLAIMS_SNAPSHOT_SQL.includes(GATEWAY_USAGE_AWAITING_VERIFICATION_SQL));
+  const hostSource = readFileSync(new URL('./platform-upgrade-host.mjs', import.meta.url), 'utf8');
+  assert.match(hostSource, /sql\(PLATFORM_CLAIMS_SNAPSHOT_SQL\)/);
+  assert.doesNotMatch(hostSource, /SELECT count\(\*\) FROM job_attempt_effects WHERE status='unknown'/);
+});

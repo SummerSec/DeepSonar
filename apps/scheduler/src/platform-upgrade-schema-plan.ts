@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { SCHEMA_FILE, type MigrationConnection } from "./migration-runner.js";
+import { BLOCKING_UNSETTLED_EFFECTS_COUNT_SQL } from "./domains/job-attempt/gateway-usage-evidence.js";
 import { planSchemaRebuild } from "./schema-rebuild.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 
@@ -21,7 +22,12 @@ export async function readUpgradePlan(db: MigrationConnection, {reset_role_ident
     const constraints = await db`SELECT c.relname AS table_name,k.conname,pg_get_constraintdef(k.oid, true) AS definition
       FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
       WHERE n.nspname='public' ORDER BY c.relname,k.conname`;
-    const effects = await db<{ count: number }>`SELECT count(*)::int AS count FROM job_attempt_effects WHERE status IN ('effect_pending','unknown')`;
+    const hasUsageLedger =
+      plan.tables.some(table => table.table === "job_usage_ledger" && table.action === "copy")
+      && plan.tables.some(table => table.table === "jobs" && table.action === "copy");
+    const effects = hasUsageLedger
+      ? (await db.unsafe(BLOCKING_UNSETTLED_EFFECTS_COUNT_SQL)) as { count: number }[]
+      : await db<{ count: number }>`SELECT count(*)::int AS count FROM job_attempt_effects WHERE status IN ('effect_pending','unknown')`;
     const paused = await db<{ paused: boolean }>`SELECT claims_paused AS paused FROM global_settings WHERE id='global'`;
     const roleTable = plan.tables.find(table => table.table === "role_configs" && table.action === "copy");
     const oldRoleIdentity = plan.currentVersion === null || plan.currentVersion < 60;

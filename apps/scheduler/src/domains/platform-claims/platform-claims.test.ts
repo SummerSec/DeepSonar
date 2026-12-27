@@ -129,4 +129,6 @@ test("dispatcher reads the platform gate inside the claim advisory lock", () => 
   assert.ok(gate < firstPendingScan, "platform gate must be checked before scanning pending Jobs");
   const store = readFileSync(new URL("./store.ts", import.meta.url), "utf8");
   assert.match(store, /pg_advisory_xact_lock\(hashtext\(\$\{DISPATCH_CLAIM_ADVISORY_KEY\}\)\)/);
+  assert.match(store, /gatewayUsageAwaitingVerification\(db\)/, "unknown_effect_attempts must share the #1624 awaiting-usage predicate");
+  assert.match(store, /COUNT\(DISTINCT e\.attempt_id\) FILTER \(WHERE e\.status = 'effect_pending'\)/, "effect_pending must remain unfiltered");
 });

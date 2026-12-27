@@ -401,3 +401,11 @@ test("#1598 legacy credential model_catalog_json backfill strips retired CLIs wi
   assert.match(sql, /'\[\]'::jsonb/);
   assert.doesNotMatch(sql, /\["pi",\s*"dsh"\]/, "retired-only entries must normalize to [], never all CLIs");
 });
+
+test("waiting_human v2 maintenance gate exempts gatewayUsageAwaitingVerification when job_usage_ledger exists and fails closed when absent", async () => {
+  const source = await readFile(new URL("./schema-rebuild.ts", import.meta.url), "utf8");
+  assert.match(source, /import \{ GATEWAY_USAGE_AWAITING_EXISTS_SQL \} from "\.\/domains\/job-attempt\/gateway-usage-evidence\.js";/);
+  assert.match(source, /table_name='job_usage_ledger'/);
+  assert.match(source, /e\.status<>'settled' AND NOT \$\{GATEWAY_USAGE_AWAITING_EXISTS_SQL\}/);
+  assert.match(source, /SELECT 1 FROM job_attempt_effects WHERE job_id=j\.id AND status<>'settled'/);
+});

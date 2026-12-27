@@ -52,7 +52,7 @@ export type PlatformClaimsWorkload = {
   waiting_human: number;
   /** 所有 Attempt（含终态）中仍有 `effect_pending` 外部效果的数量。 */
   effect_pending_attempts: number;
-  /** 所有 Attempt（含终态）中有 `unknown` 外部效果的数量；不得在此状态下继续升级。 */
+  /** 所有 Attempt（含终态）中仍有阻断性 `unknown` 外部效果的数量（豁免同源用量待核实请求 #1624）；不得在此状态下继续升级。 */
   unknown_effect_attempts: number;
 };
 

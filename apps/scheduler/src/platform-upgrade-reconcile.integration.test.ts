@@ -458,6 +458,97 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       await db.unsafe("DROP TRIGGER fixture_break_count ON job_attempt_effects; DROP FUNCTION fixture_break_count()");
       assert.equal((await effect(f.id)).status, "settled");
     });
+
+    await t.test("upgrade schema plan and host drain SQL exempt gatewayUsageAwaitingVerification while failing closed on blocking effects", async () => {
+      await reset();
+      const deployUpgrade = await import(new URL("../../../deploy/platform-upgrade.mjs", import.meta.url).href) as {
+        PLATFORM_CLAIMS_SNAPSHOT_SQL: string;
+      };
+      const sourceSchemaHash = createHash("sha256").update(readFileSync(SCHEMA_FILE)).digest("hex");
+      const foreignProject = randomUUID();
+      await db`INSERT INTO projects(id,name) VALUES(${foreignProject},'foreign awaiting fixture')`;
+      const queryHostClaims = async () => {
+        const [row] = (await db.unsafe(deployUpgrade.PLATFORM_CLAIMS_SNAPSHOT_SQL)) as { json_build_object: Record<string, unknown> }[];
+        return row.json_build_object;
+      };
+
+      const seededIds: { effectId: string; ledgerId: string }[] = [];
+      for (const [index, source] of (["gateway_error", "gateway_response", "gateway_stream"] as const).entries()) {
+        const job = randomUUID();
+        const tokenId = randomUUID();
+        const effectKey = `gateway_model_request:${source}:${index + 1}`;
+        await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${job},${project},'explore','succeeded','{}')`;
+        await db`INSERT INTO job_tokens(id,job_id,project_id,token_prefix,token_hash,max_requests,workload,status,expires_at)
+          VALUES(${tokenId},${job},${project},${`tok_up_${tokenId.slice(0, 8)}`},'fixture-hash',100,'main','revoked',now()+interval '1 hour')`;
+        const attempt = await db.begin(async (tx) => {
+          const kernel = tx as unknown as AttemptDatabase;
+          const row = await createAttempt(kernel, job);
+          return String(row.id);
+        });
+        await db`UPDATE job_attempts SET status='succeeded', finished_at=now() WHERE id=${attempt}`;
+        const [eff] = await db`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status,replay_policy,intent_json,resource_identity_json,settlement_json)
+          VALUES(${attempt},${job},${effectKey},'gateway_model_request','unknown','never',
+            ${db.json({ workload: "main" })},
+            ${db.json({ job_token_id: tokenId, request_no: index + 1 })},
+            ${db.json({ result: "unknown_effect" })}) RETURNING id`;
+        const [led] = await db`INSERT INTO job_usage_ledger(job_id,project_id,attempt_id,job_token_id,effect_id,request_no,provider,settlement_status,source,workload)
+          VALUES(${job},${project},${attempt},${tokenId},${effectKey},${index + 1},'openai','unknown',${source},'main') RETURNING id`;
+        seededIds.push({ effectId: String(eff.id), ledgerId: String(led.id) });
+      }
+
+      const reserved = await db.reserve();
+      try {
+        const plan = () => readUpgradePlan(reserved as unknown as MigrationConnection, { source_schema_sha256: sourceSchemaHash });
+        const clear = await plan();
+        assert.equal(clear.blocking_errors.some(e => e.code === "UNSETTLED_SOURCE_EFFECTS"), false, "awaiting-usage rows must not block schema plan");
+        const claimsClear = await queryHostClaims();
+        assert.equal(claimsClear.effect_pending_attempts, 0);
+        assert.equal(claimsClear.unknown_effect_attempts, 0, "awaiting-usage rows must not block host drain SQL");
+
+        // Original rows stay unknown + replay_policy='never' + ledger unknown.
+        for (const item of seededIds) {
+          const eff = await effect(item.effectId);
+          assert.equal(eff.status, "unknown");
+          assert.equal(eff.replay_policy, "never");
+          const [led] = await db`SELECT settlement_status FROM job_usage_ledger WHERE id=${item.ledgerId}`;
+          assert.equal(led.settlement_status, "unknown");
+        }
+
+        // Negative guard 1: foreign project ledger fails closed.
+        await db`UPDATE job_usage_ledger SET project_id=${foreignProject} WHERE id=${seededIds[0].ledgerId}`;
+        assert.equal((await plan()).blocking_errors.some(e => e.code === "UNSETTLED_SOURCE_EFFECTS"), true);
+        assert.equal((await queryHostClaims()).unknown_effect_attempts, 1);
+        await db`UPDATE job_usage_ledger SET project_id=${project} WHERE id=${seededIds[0].ledgerId}`;
+
+        // Negative guard 2: not_reported ledger status fails closed.
+        await db`UPDATE job_usage_ledger SET settlement_status='not_reported' WHERE id=${seededIds[0].ledgerId}`;
+        assert.equal((await plan()).blocking_errors.some(e => e.code === "UNSETTLED_SOURCE_EFFECTS"), true);
+        assert.equal((await queryHostClaims()).unknown_effect_attempts, 1);
+        await db`UPDATE job_usage_ledger SET settlement_status='unknown' WHERE id=${seededIds[0].ledgerId}`;
+
+        // Negative guard 3: orphan gateway_model_request (no ledger row) fails closed.
+        const orphan = await fixture("gateway_model_request", "unknown", false);
+        assert.equal((await plan()).blocking_errors.some(e => e.code === "UNSETTLED_SOURCE_EFFECTS"), true);
+        assert.equal((await queryHostClaims()).unknown_effect_attempts, 1);
+        await db`DELETE FROM jobs WHERE id=${orphan.job}`;
+
+        // Negative guard 4: effect_pending fails closed.
+        const pending = await fixture("gateway_model_request", "effect_pending", false);
+        assert.equal((await plan()).blocking_errors.some(e => e.code === "UNSETTLED_SOURCE_EFFECTS"), true);
+        assert.equal((await queryHostClaims()).effect_pending_attempts, 1);
+        await db`DELETE FROM jobs WHERE id=${pending.job}`;
+
+        // Negative guard 5: agent_run unknown fails closed.
+        const run = await fixture("agent_run", "unknown", false);
+        assert.equal((await plan()).blocking_errors.some(e => e.code === "UNSETTLED_SOURCE_EFFECTS"), true);
+        assert.equal((await queryHostClaims()).unknown_effect_attempts, 1);
+        await db`DELETE FROM jobs WHERE id=${run.job}`;
+
+        // Back to clear when only awaiting-usage rows remain.
+        assert.equal((await plan()).blocking_errors.some(e => e.code === "UNSETTLED_SOURCE_EFFECTS"), false);
+        assert.equal((await queryHostClaims()).unknown_effect_attempts, 0);
+      } finally { reserved.release(); }
+    });
   } finally {
     await contender.end({ timeout: 5 }); await db.end({ timeout: 5 });
     if (created) await admin.unsafe(`DROP DATABASE "${name}"`);

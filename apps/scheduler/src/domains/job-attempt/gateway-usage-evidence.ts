@@ -20,6 +20,29 @@ export const GATEWAY_USAGE_AWAITING_VERIFICATION_SQL = `COALESCE(e.status='unkno
     AND l.request_no::text=e.resource_identity_json->>'request_no'
     AND l.workload=e.intent_json->>'workload',false)`;
 
+/**
+ * e 是效果，j 是所属 Job。
+ * 用 EXISTS 避免账本多行导致外层计数翻倍，并保留缺账本/缺 Job/跨作用域时的 fail-closed 行为。
+ */
+export const GATEWAY_USAGE_AWAITING_EXISTS_SQL = `EXISTS (
+  SELECT 1 FROM job_usage_ledger l
+  WHERE l.attempt_id = e.attempt_id
+    AND l.effect_id = e.effect_id
+    AND l.job_id = e.job_id
+    AND l.project_id = j.project_id
+    AND ${GATEWAY_USAGE_AWAITING_VERIFICATION_SQL}
+)`;
+
+/**
+ * 全库阻断升级的未决效果计数：保留全部 effect_pending 与其余 unknown，
+ * 仅豁免同源用量待核实请求（不改写原效果行、账本或 replay_policy）。
+ */
+export const BLOCKING_UNSETTLED_EFFECTS_COUNT_SQL = `SELECT count(*)::int AS count
+FROM job_attempt_effects e
+LEFT JOIN jobs j ON j.id = e.job_id
+WHERE e.status = 'effect_pending'
+   OR (e.status = 'unknown' AND NOT ${GATEWAY_USAGE_AWAITING_EXISTS_SQL})`;
+
 /** e 是效果，l 是网关账本。仅识别已返回失败且用量待核实的请求。 */
 export function gatewayUsageAwaitingVerification(db: typeof sql) {
   return db`COALESCE(e.status='unknown' AND e.effect_kind='gateway_model_request'

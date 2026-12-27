@@ -1,5 +1,5 @@
 import type { MigrationConnection } from "../../migration-runner.js";
-import { GATEWAY_USAGE_AWAITING_VERIFICATION_SQL, SETTLED_GATEWAY_USAGE_COUNT_SQL } from "./gateway-usage-evidence.js";
+import { GATEWAY_USAGE_AWAITING_EXISTS_SQL, GATEWAY_USAGE_AWAITING_VERIFICATION_SQL, SETTLED_GATEWAY_USAGE_COUNT_SQL } from "./gateway-usage-evidence.js";
 import {
   classifyEffect,
   summarizeEvidence,
@@ -134,21 +134,9 @@ SELECT count(*)::int AS count
 FROM job_attempt_effects e
 JOIN job_attempts a ON a.id = e.attempt_id
 JOIN jobs j ON j.id = e.job_id
-LEFT JOIN job_usage_ledger l
-  ON l.attempt_id = e.attempt_id
- AND l.effect_id = e.effect_id
- AND l.job_id = e.job_id
- AND l.project_id = j.project_id
 WHERE e.status = 'unknown'
   AND a.status <> 'active'
-  AND e.effect_kind = 'gateway_model_request'
-  AND e.settlement_json->>'result' = 'unknown_effect'
-  AND l.job_id = e.job_id
-  AND l.settlement_status = 'unknown'
-  AND l.source IN ('gateway_error','gateway_response','gateway_stream')
-  AND l.job_token_id::text = e.resource_identity_json->>'job_token_id'
-  AND l.request_no::text = e.resource_identity_json->>'request_no'
-  AND l.workload = e.intent_json->>'workload'`;
+  AND ${GATEWAY_USAGE_AWAITING_EXISTS_SQL}`;
 
 async function countAwaitingUsageNonActive(db: MigrationConnection): Promise<number> {
   try {

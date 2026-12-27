@@ -9,7 +9,7 @@ import { gzipSync } from 'node:zlib';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getDefaultResultOrder, setDefaultResultOrder } from 'node:dns';
-import { assertDrained, verifyBackup } from './platform-upgrade.mjs';
+import { assertDrained, PLATFORM_CLAIMS_SNAPSHOT_SQL, verifyBackup } from './platform-upgrade.mjs';
 import { CONFIG_SNAPSHOT_SQL, preflightBlock, targetConfigurationPreflight } from './platform-upgrade-preflight.mjs';
 import { verifyPlatformReleaseAsync } from '../agent-harness/check-platform-release.mjs';
 import { PLATFORM_IMAGE_KEYS, PLATFORM_IMAGE_CHANNEL_NAMES, platformImageKey, platformImageRefPattern, resolvePlatformImageValues } from './platform-release-catalog.mjs';
@@ -335,13 +335,7 @@ export function hostAdapter(options = {}) {
       dc(['stop', 'scheduler', 'image-admission', 'web']);
     },
     async recoveryClaims() {
-      const value = sql(`SELECT json_build_object(
-        'claims_paused', claims_paused, 'reason', claims_pause_reason,
-        'drained', true,
-        'in_flight', json_build_object('total', (SELECT count(*) FROM jobs WHERE status IN ('claimed','provisioning','running'))),
-        'effect_pending_attempts', (SELECT count(*) FROM job_attempt_effects WHERE status='effect_pending'),
-        'unknown_effect_attempts', (SELECT count(*) FROM job_attempt_effects WHERE status='unknown'))
-        FROM global_settings WHERE id='global'`);
+      const value = sql(PLATFORM_CLAIMS_SNAPSHOT_SQL);
       return JSON.parse(value);
     },
     async forcePaused() {
