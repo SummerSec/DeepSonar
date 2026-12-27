@@ -131,7 +131,8 @@ python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" role-configs bindable
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" role-configs agent-cli <roleConfigId> --agent-cli pi
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" role-configs runtime-image <roleConfigId> --image-key deepsonar-audit
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" role-configs runtime-image <roleConfigId> --image-key null   # 系统底座
-python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" role-configs sync-builtin-prompts [--dry-run] [--schema database/schema.sql]
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" role-configs acknowledge-builtin <roleConfigId> --expected-builtin-sha256 <sha256> [--expected-version <v>]
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" role-configs reset-instructions <roleConfigId> --expected-version <v>
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" role-configs list <projectId>
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" role-configs put <projectId> <roleId> --data @role-config.json
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" role-configs delete <projectId> <roleId>

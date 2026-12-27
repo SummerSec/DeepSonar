@@ -21,13 +21,14 @@ import {
 } from "@deepsonar/shared-types";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import {
+  api,
   type ProviderCredential,
   type RoleConfigInput,
   type RoleConfigView,
   type SkillSource,
   type SkillSourceDetail,
 } from "./api";
-import { MarkdownView } from "./MarkdownView";
+import { RoleInstructionsSection } from "./components/RoleInstructionsSection";
 import { CliIcon } from "./components/CliBadge";
 import { SearchableSelect } from "./SearchableSelect";
 import { RoleModulePicker } from "./components/RoleModulePicker";
@@ -56,6 +57,7 @@ interface ConfigForm {
   env_keys: string[];
   env_vars: Record<string, string>;
   config_files: Array<{ path: string; content: string }>;
+  instructions_mode: "append" | "replace";
   instructions_markdown: string;
   runtime_image_key: string;
   modules: string[];
@@ -73,6 +75,7 @@ const EMPTY: ConfigForm = {
   env_keys: [],
   env_vars: {},
   config_files: [],
+  instructions_mode: "append",
   instructions_markdown: "",
   runtime_image_key: "",
   modules: [],
@@ -83,7 +86,7 @@ const EMPTY: ConfigForm = {
   platform_tools: {},
 };
 
-function formOf(cfg: RoleConfigView | null | undefined): ConfigForm {
+function formOf(cfg: RoleConfigView | null | undefined, isNewProjectOverride = false): ConfigForm {
   if (!cfg) return EMPTY;
   return {
     agent_cli: cfg.agent_cli ?? "",
@@ -92,7 +95,8 @@ function formOf(cfg: RoleConfigView | null | undefined): ConfigForm {
     env_keys: cfg.env_keys ?? [],
     env_vars: cfg.env_vars_json ?? {},
     config_files: (cfg.config_files ?? []).map((file) => ({ path: file.path, content: file.content })),
-    instructions_markdown: cfg.instructions_markdown ?? "",
+    instructions_mode: isNewProjectOverride ? "append" : (cfg.instructions_mode ?? "append"),
+    instructions_markdown: isNewProjectOverride ? "" : (cfg.instructions_markdown ?? ""),
     runtime_image_key: cfg.runtime_image_key ?? "",
     modules: cfg.modules_json ?? [],
     skills: JSON.stringify(cfg.skills_json ?? [], null, 2),
@@ -149,6 +153,9 @@ export function RoleConfigEditor({
   title,
   roleName,
   roleKind,
+  isBuiltin = false,
+  isNewProjectOverride = false,
+  globalEffectiveInstructions = null,
   projectId,
   initial,
   credentials,
@@ -159,6 +166,7 @@ export function RoleConfigEditor({
   saved = false,
   failed = false,
   onSave,
+  onInstructionsSynced,
   onCancel,
   onDirtyChange,
   headerExtra,
@@ -169,6 +177,9 @@ export function RoleConfigEditor({
   title: string;
   roleName: string;
   roleKind: "role" | "hub" | "system";
+  isBuiltin?: boolean;
+  isNewProjectOverride?: boolean;
+  globalEffectiveInstructions?: string | null;
   projectId?: string;
   initial: RoleConfigView | null | undefined;
   credentials: ProviderCredential[];
@@ -179,6 +190,7 @@ export function RoleConfigEditor({
   saved?: boolean;
   failed?: boolean;
   onSave: (body: RoleConfigInput) => void;
+  onInstructionsSynced?: () => void;
   onCancel: () => void;
   onDirtyChange?: (dirty: boolean, changeCount: number) => void;
   headerExtra?: ReactNode;
@@ -186,13 +198,17 @@ export function RoleConfigEditor({
   activeSection?: RoleEditorSection;
   onSectionChange?: (section: RoleEditorSection) => void;
 }) {
-  const [form, setForm] = useState<ConfigForm>(() => formOf(initial));
+  const [form, setForm] = useState<ConfigForm>(() => formOf(initial, isNewProjectOverride));
   const [internalSection, setInternalSection] = useState<RoleEditorSection>(defaultSection);
   const [toolQuery, setToolQuery] = useState("");
   const [toolFilter, setToolFilter] = useState<PlatformToolFilterStatus>("all");
   const [collapsedGroups, setCollapsedGroups] = useState<Set<PlatformToolGroupId>>(() => new Set());
   const [expandedTools, setExpandedTools] = useState<Set<PlatformToolName>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
+  const [baselineBusy, setBaselineBusy] = useState(false);
+  const [baselineError, setBaselineError] = useState<string | null>(null);
+  const [syncedView, setSyncedView] = useState<RoleConfigView | null>(null);
+  const activeView = syncedView ?? initial ?? null;
 
   const section = controlledSection ?? internalSection;
   const setSection = (next: RoleEditorSection) => {
@@ -201,7 +217,7 @@ export function RoleConfigEditor({
   };
 
   void credentials; // 保留签名兼容；运行时凭据由项目授权解析
-  const baseline = useMemo(() => formOf(initial), [initial]);
+  const baseline = useMemo(() => formOf(activeView, isNewProjectOverride), [activeView, isNewProjectOverride]);
   const pickerSources = useMemo(() => {
     if (!enabledSkillSourceIds) return sources;
     const allow = new Set(enabledSkillSourceIds);
@@ -226,7 +242,9 @@ export function RoleConfigEditor({
   const generalDirty =
     (!projectId && (form.agent_cli !== baseline.agent_cli || form.model.trim() !== baseline.model.trim())) ||
     form.dsh_task_mode !== baseline.dsh_task_mode;
-  const instructionsDirty = form.instructions_markdown.trim() !== baseline.instructions_markdown.trim();
+  const instructionsDirty =
+    form.instructions_mode !== baseline.instructions_mode
+    || form.instructions_markdown.trim() !== baseline.instructions_markdown.trim();
   const modulesDirty = !arraysEqual(form.modules, baseline.modules);
   const dirtyCount =
     changedToolCount + (generalDirty ? 1 : 0) + (instructionsDirty ? 1 : 0) + (modulesDirty ? 1 : 0);
@@ -299,6 +317,11 @@ export function RoleConfigEditor({
 
   const submit = () => {
     try {
+      if (isBuiltin && form.instructions_mode === "replace" && form.instructions_markdown.trim().length === 0) {
+        setError("替换模式下指令正文不能为空；如需恢复默认请切回追加并留空。");
+        setSection("instructions");
+        return;
+      }
       // RoleConfig 只保存职责/指令/工具；运行时凭据由项目授权解析。
       const body: RoleConfigInput = {
         ...(!projectId ? {
@@ -314,6 +337,7 @@ export function RoleConfigEditor({
         mcps: parseJsonArray(form.mcps),
         subagents: parseJsonArray(form.subagents),
         platform_tools: form.platform_tools,
+        instructions_mode: form.instructions_mode,
         instructions_markdown: form.instructions_markdown.trim() || null,
         runtime_image_key: projectId ? null : form.runtime_image_key.trim() || null,
         config_files: form.config_files,
@@ -324,6 +348,55 @@ export function RoleConfigEditor({
       setError(e instanceof Error ? e.message : String(e));
     }
   };
+
+  const handleAcknowledgeBuiltin = async () => {
+    if (!activeView?.id) return;
+    if (!activeView.builtin_instructions_sha256) {
+      setBaselineError("缺少当前内置基线摘要，请刷新页面后重试。");
+      return;
+    }
+    setBaselineBusy(true);
+    setBaselineError(null);
+    try {
+      const updated = await api.acknowledgeRoleConfigBuiltin(activeView.id, {
+        expected_builtin_sha256: activeView.builtin_instructions_sha256,
+        expected_version: activeView.version,
+      });
+      setSyncedView(updated);
+      onInstructionsSynced?.();
+    } catch (e) {
+      setBaselineError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBaselineBusy(false);
+    }
+  };
+
+  const handleResetInstructions = async () => {
+    if (!activeView?.id) return;
+    if (typeof activeView.version !== "number") {
+      setBaselineError("缺少当前配置版本号，请刷新页面后重试。");
+      return;
+    }
+    setBaselineBusy(true);
+    setBaselineError(null);
+    try {
+      const updated = await api.resetRoleConfigInstructions(activeView.id, {
+        expected_version: activeView.version,
+      });
+      setSyncedView(updated);
+      setForm((current) => ({ ...current, instructions_mode: "append", instructions_markdown: "" }));
+      onInstructionsSynced?.();
+    } catch (e) {
+      setBaselineError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBaselineBusy(false);
+    }
+  };
+
+  const baselineStatus: "current" | "updated" | "unacknowledged" = isNewProjectOverride
+    ? "current"
+    : (activeView?.builtin_baseline_status ?? (activeView?.has_builtin_update ? "updated" : "current"));
+  const hasBuiltinUpdate = baselineStatus === "updated";
 
   const tabs: Array<{
     id: RoleEditorSection;
@@ -349,7 +422,11 @@ export function RoleConfigEditor({
     {
       id: "instructions",
       label: "长期指令",
-      meta: instructionLength > 0 ? `${instructionLength} 字` : "空",
+      meta: baselineStatus === "updated"
+        ? "有更新"
+        : baselineStatus === "unacknowledged"
+          ? "待确认"
+          : (instructionLength > 0 ? `${instructionLength} 字` : (isBuiltin ? "默认" : "空")),
       dirty: instructionsDirty,
       icon: FileText,
     },
@@ -651,16 +728,29 @@ export function RoleConfigEditor({
                 </HelpTip>
               </div>
               <span className="rw-meta-mono">
-                {instructionLength > 0 ? `${instructionLength} 字` : "未填写"}
+                {instructionLength > 0
+                  ? `${form.instructions_mode === "replace" ? "替换" : "追加"} · ${instructionLength} 字`
+                  : (isBuiltin && form.instructions_mode === "append" ? "使用内置默认" : "未填写")}
               </span>
             </div>
-            <MarkdownView
+            <RoleInstructionsSection
+              alwaysOpen
+              isBuiltin={isBuiltin}
+              isProjectOverride={Boolean(projectId)}
+              mode={form.instructions_mode}
               markdown={form.instructions_markdown}
-              editable
-              onChange={(value) => setForm({ ...form, instructions_markdown: value })}
-              rows={16}
-              placeholder="每个运行会冻结并生成 AGENTS.md 与 CLAUDE.md；不要在这里填写某一次任务内容。支持 Markdown。"
-              className="rw-markdown-editor"
+              builtinMarkdown={activeView?.builtin_instructions_markdown ?? null}
+              acknowledgedBuiltinMarkdown={activeView?.acknowledged_builtin_markdown ?? null}
+              baseLayerMarkdown={projectId ? globalEffectiveInstructions : (activeView?.builtin_instructions_markdown ?? null)}
+              baselineStatus={baselineStatus}
+              hasBuiltinUpdate={hasBuiltinUpdate}
+              actionBusy={baselineBusy}
+              actionError={baselineError}
+              canManageBaselineActions={Boolean(activeView?.id && !isNewProjectOverride)}
+              onModeChange={(nextMode) => setForm((current) => ({ ...current, instructions_mode: nextMode }))}
+              onMarkdownChange={(value) => setForm((current) => ({ ...current, instructions_markdown: value }))}
+              onAcknowledgeBuiltin={handleAcknowledgeBuiltin}
+              onResetInstructions={handleResetInstructions}
             />
           </div>
         )}

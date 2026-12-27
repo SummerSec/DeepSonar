@@ -78,6 +78,7 @@ export interface RoleWorkbenchProps {
   saved: boolean;
   failed: boolean;
   onSaveConfig: (roleId: string, body: RoleConfigInput) => void;
+  onInstructionsSynced?: () => void;
   onRemoveProjectConfig?: (roleId: string) => void;
   onCreateRole?: (body: { name: string; title: string; description: string }) => Promise<void>;
   onUpdateRole?: (roleId: string, body: { title: string; description: string }) => Promise<void>;
@@ -107,6 +108,7 @@ export function RoleWorkbench({
   saved,
   failed,
   onSaveConfig,
+  onInstructionsSynced,
   onRemoveProjectConfig,
   onCreateRole,
   onUpdateRole,
@@ -455,6 +457,20 @@ export function RoleWorkbench({
                             ) : stats.version ? (
                               <span>v{stats.version}</span>
                             ) : null}
+                            {(() => {
+                              const cfg = projectId
+                                ? projConfigOf(role.id)?.project_config
+                                : globalConfigOf(role.id);
+                              const status = cfg?.builtin_baseline_status
+                                ?? (cfg?.has_builtin_update ? "updated" : "current");
+                              if (status === "updated") {
+                                return <span className="role-update-badge">内置基线有更新</span>;
+                              }
+                              if (status === "unacknowledged") {
+                                return <span className="role-update-badge">历史基线未确认</span>;
+                              }
+                              return null;
+                            })()}
                           </div>
                         </button>
                       );
@@ -492,6 +508,13 @@ export function RoleWorkbench({
                   title={`${selectedRole.title || selectedRole.name} · ${selectedRole.name}`}
                   roleName={selectedRole.name}
                   roleKind={selectedRole.kind}
+                  isBuiltin={selectedRole.builtin}
+                  isNewProjectOverride={Boolean(projectId && !projConfigOf(selectedRole.id)?.project_config)}
+                  globalEffectiveInstructions={
+                    globalConfigOf(selectedRole.id)?.effective_instructions_markdown
+                    ?? globalConfigOf(selectedRole.id)?.builtin_instructions_markdown
+                    ?? null
+                  }
                   projectId={projectId ?? undefined}
                   initial={
                     projectId
@@ -515,6 +538,7 @@ export function RoleWorkbench({
                     setDirtyCount(count);
                   }}
                   onSave={(body) => onSaveConfig(selectedRole.id, body)}
+                  onInstructionsSynced={onInstructionsSynced}
                   onCancel={() => {
                     if (mobileShowDetail) setMobileShowDetail(false);
                   }}

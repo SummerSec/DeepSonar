@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TextDecoder } from "node:util";
 import { reconcileOwnedSequences } from "./owned-sequences.js";
+import { alignUncustomizedBuiltinRoleConfigsSql } from "./schema-rebuild-role-instructions.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 
 /** The subset of postgres.js used by the schema bootstrap runner. */
@@ -315,6 +316,7 @@ export async function runMigrations(
     const apply = async (): Promise<void> => {
       await db.unsafe(body);
       await assertStructure(db, expectedManifest, `fresh baseline v${targetVersion}`);
+      await db.unsafe(alignUncustomizedBuiltinRoleConfigsSql());
       await reconcileOwnedSequences(db);
       const version = await readSchemaVersion(db);
       if (version !== targetVersion) {

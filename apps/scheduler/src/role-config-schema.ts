@@ -20,6 +20,7 @@ export const RoleConfigPutBody = z.object({
     mcps: z.array(z.record(z.string(), z.unknown())).default([]),
     subagents: z.array(z.record(z.string(), z.unknown())).default([]),
     platform_tools: z.partialRecord(PlatformToolName, z.boolean()).default({}),
+    instructions_mode: z.enum(["append", "replace"]).default("append"),
     instructions_markdown: z.string().max(100_000).nullish(),
     runtime_image_key: z.string().nullish(),
     /** Project-only numeric sandbox resource overrides; capability flags stay server-owned. */
@@ -27,3 +28,12 @@ export const RoleConfigPutBody = z.object({
     runtime_knobs: z.unknown().optional(),
     config_files: z.array(z.object({ path: z.string().min(1), content: z.string() })).default([]),
   }).strict(); // #690: reject credentials / pi_extensions and any unknown RoleConfig fields
+
+export const AcknowledgeBuiltinBody = z.object({
+  expected_builtin_sha256: z.string().regex(/^[0-9a-f]{64}$/u),
+  expected_version: z.number().int().min(1).optional(),
+}).strict();
+
+export const ResetInstructionsBody = z.object({
+  expected_version: z.number().int().min(1),
+}).strict();

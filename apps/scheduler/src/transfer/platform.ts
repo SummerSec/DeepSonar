@@ -11,6 +11,7 @@ import {
   validateCredentialRoleConfigBinding,
 } from "../credentials.js";
 import { DISPATCH_CLAIM_ADVISORY_KEY, scrubLeftoverRulesJson } from "../core.js";
+import { validateImportedAcknowledgedBuiltin } from "../domains/role-config/instructions-composition.js";
 import {
   ROLE_COLOR_ADVISORY_KEY,
   normalizeRoleUiColor,
@@ -197,7 +198,10 @@ export async function runPlatformExport(exportId: string): Promise<void> {
           platform_tools_json: rc.platform_tools_json,
           sandbox_limits_json: rc.sandbox_limits_json,
           runtime_knobs_json: rc.runtime_knobs_json,
+          instructions_mode: rc.instructions_mode === "replace" ? "replace" : "append",
           instructions_markdown: rc.instructions_markdown,
+          acknowledged_builtin_sha256: typeof rc.acknowledged_builtin_sha256 === "string" ? rc.acknowledged_builtin_sha256 : null,
+          acknowledged_builtin_markdown: typeof rc.acknowledged_builtin_markdown === "string" ? rc.acknowledged_builtin_markdown : null,
           runtime_image_key: rc.runtime_image_key,
           version: rc.version,
           files: filesRows,
@@ -594,6 +598,17 @@ export async function applyPlatformImport(
           config.runtime.sandboxMaxLimits,
         ).clamped;
 
+        const instructionsMode = rc.instructions_mode === "replace" ? "replace" : "append";
+        const instructionsMarkdown = typeof rc.instructions_markdown === "string" ? rc.instructions_markdown : null;
+        if (instructionsMode === "replace" && (!instructionsMarkdown || instructionsMarkdown.trim().length === 0)) {
+          throw new Error(`RoleConfig ${roleName} 使用 replace 模式时 instructions_markdown 不能为空`);
+        }
+        const acknowledgedBuiltin = validateImportedAcknowledgedBuiltin(
+          roleName,
+          rc.acknowledged_builtin_sha256,
+          rc.acknowledged_builtin_markdown,
+        );
+
         await tx`DELETE FROM role_configs WHERE project_id IS NULL AND role_id = ${role.id as string}`;
         const [created] = await tx`
           INSERT INTO role_configs ${tx({
@@ -615,7 +630,10 @@ export async function applyPlatformImport(
             platform_tools_json: ((rc.platform_tools_json as unknown) ?? {}) as never,
             sandbox_limits_json: sandboxLimits as never,
             runtime_knobs_json: runtimeKnobs as never,
-            instructions_markdown: (rc.instructions_markdown as string) ?? null,
+            instructions_mode: instructionsMode,
+            instructions_markdown: instructionsMarkdown,
+            acknowledged_builtin_sha256: acknowledgedBuiltin.sha256,
+            acknowledged_builtin_markdown: acknowledgedBuiltin.markdown,
             runtime_image_key: (rc.runtime_image_key as string) ?? null,
             version: 1,
           })}

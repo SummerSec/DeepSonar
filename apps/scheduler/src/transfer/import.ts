@@ -18,6 +18,7 @@ import { freezeAgentSnapshotNetworkPolicy } from "../domains/role-runtime-snapsh
 import {
   scrubStoredProjectImagePolicy,
 } from "../domains/role-runtime-snapshot/application.js";
+import { validateImportedAcknowledgedBuiltin } from "../domains/role-config/instructions-composition.js";
 import {
   clampSandboxLimitsOverrideToPlatform,
   parseSandboxLimitsOverride,
@@ -516,6 +517,17 @@ async function importRoleConfigs(
       );
     }
 
+    const instructionsMode = rc.instructions_mode === "replace" ? "replace" : "append";
+    const instructionsMarkdown = typeof rc.instructions_markdown === "string" ? rc.instructions_markdown : null;
+    if (instructionsMode === "replace" && (!instructionsMarkdown || instructionsMarkdown.trim().length === 0)) {
+      throw new Error(`RoleConfig ${roleName} 使用 replace 模式时 instructions_markdown 不能为空`);
+    }
+    const acknowledgedBuiltin = validateImportedAcknowledgedBuiltin(
+      roleName,
+      rc.acknowledged_builtin_sha256,
+      rc.acknowledged_builtin_markdown,
+    );
+
     // upsert 项目覆盖
     await tx`DELETE FROM role_configs WHERE project_id = ${projectId} AND role_id = ${role.id as string}`;
     const [created] = await tx`
@@ -537,7 +549,10 @@ async function importRoleConfigs(
         platform_tools_json: ((rc.platform_tools_json as unknown) ?? {}) as never,
         sandbox_limits_json: sandboxLimits as never,
         runtime_knobs_json: runtimeKnobs as never,
-        instructions_markdown: (rc.instructions_markdown as string) ?? null,
+        instructions_mode: instructionsMode,
+        instructions_markdown: instructionsMarkdown,
+        acknowledged_builtin_sha256: acknowledgedBuiltin.sha256,
+        acknowledged_builtin_markdown: acknowledgedBuiltin.markdown,
         runtime_image_key: null,
         version: 1,
       })}

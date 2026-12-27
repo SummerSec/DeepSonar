@@ -342,8 +342,11 @@ async function collectRoles(
       platform_tools_json: rc.platform_tools_json,
       sandbox_limits_json: rc.sandbox_limits_json,
       runtime_knobs_json: rc.runtime_knobs_json,
+      instructions_mode: rc.instructions_mode === "replace" ? "replace" : "append",
       // #697 P2: 项目导出补齐 instructions_markdown（此前静默丢失）
       instructions_markdown: typeof rc.instructions_markdown === "string" ? rc.instructions_markdown : null,
+      acknowledged_builtin_sha256: typeof rc.acknowledged_builtin_sha256 === "string" ? rc.acknowledged_builtin_sha256 : null,
+      acknowledged_builtin_markdown: typeof rc.acknowledged_builtin_markdown === "string" ? rc.acknowledged_builtin_markdown : null,
       // #697: RoleConfig passthrough 已收回；导出恒 false，避免目标环境误开
       allow_model_catalog_passthrough: false,
       // #691: 项目不再导出镜像策略；镜像可用性由平台目录 + visible_project_ids + 项目排除/启用决定。

@@ -10,6 +10,11 @@ import {
 } from "./owned-sequences.js";
 import { LEFTOVER_AGENT_CLIS } from "@deepsonar/shared-types";
 import {
+  alignUncustomizedBuiltinRoleConfigsSql,
+  firstHopBuiltinRoleInstructionsBackfillSql,
+  roleConfigInsertMissingSql,
+} from "./schema-rebuild-role-instructions.js";
+import {
   buildCopyInsertSql,
   CATALOG_TABLES,
   intersectColumns,
@@ -19,7 +24,6 @@ import {
   officialCatalogBackfillSql,
   officialSkillSourceIdentityBackfillSql,
   agentRoleDescriptionOverwriteSql,
-  roleConfigBackfillSql,
   roleConfigModuleBackfillSql,
   topologicalCopyOrder,
 } from "./schema-rebuild.js";
@@ -60,24 +64,23 @@ test("copy INSERT quotes identifiers and overrides identity columns", () => {
   );
 });
 
-test("official catalog backfill overwrites builtin prompts and keeps project role_configs", async () => {
+test("official catalog backfill inserts missing default role_configs and aligns uncustomized builtin rows without overwriting custom prompts", async () => {
   const body = await readFile(SCHEMA_FILE, "utf8");
   const statements = officialCatalogBackfillSql(body);
   assert.equal(statements.length, 4);
   assert.ok(statements.every(statement => !statement.includes("INSERT INTO skill_sources")));
   assert.match(statements[0] ?? "", /ON CONFLICT \(image_key\) DO NOTHING/);
   assert.match(statements[2] ?? "", /ON CONFLICT \(name\) DO NOTHING/);
-  const roleStatements = roleConfigBackfillSql(body);
-  assert.equal(roleStatements.length, 2);
-  const [overwrite, insertMissing] = roleStatements;
-  assert.match(overwrite ?? "", /UPDATE role_configs rc/);
-  assert.match(overwrite ?? "", /instructions_markdown = templates\.instructions/);
-  assert.match(overwrite ?? "", /rc\.project_id IS NULL/);
-  assert.doesNotMatch(overwrite ?? "", /AND NOT EXISTS/);
-  assert.match(insertMissing ?? "", /AND NOT EXISTS/);
-  assert.match(insertMissing ?? "", /SELECT r\.id, NULL, templates\.instructions/);
-  assert.doesNotMatch(overwrite ?? "", /SELECT r\.id/);
-  assert.match(insertMissing ?? "", /rc\.project_id IS NULL/);
+  const insertMissing = roleConfigInsertMissingSql();
+  assert.match(insertMissing, /AND NOT EXISTS/);
+  assert.match(insertMissing, /SELECT r\.id, NULL, 'append', NULL/);
+  assert.match(insertMissing, /rc\.project_id IS NULL/);
+  const align = alignUncustomizedBuiltinRoleConfigsSql();
+  assert.match(align, /UPDATE role_configs rc/);
+  assert.match(align, /rc\.project_id IS NULL/);
+  assert.match(align, /r\.builtin = true/);
+  assert.match(align, /rc\.instructions_mode = 'append'/);
+  assert.doesNotMatch(align, /SET instructions_markdown/);
   const roleDesc = agentRoleDescriptionOverwriteSql(body);
   assert.equal(roleDesc.length, 3);
   assert.match(roleDesc[0] ?? "", /WHERE name = 'verify'/);
@@ -98,7 +101,7 @@ test("rebuild plan treats catalog tables as baseline-owned when source is empty"
      CREATE TABLE role_configs (id uuid);`,
   );
   assert.equal(manifest.has("schema_meta"), true);
-  assert.equal(SCHEMA_VERSION, 106);
+  assert.equal(SCHEMA_VERSION, 107);
   const dataLayerBackfill = legacyRuntimeDataLayersBackfillSql();
   assert.match(dataLayerBackfill, /UPDATE runtime_data_layers/);
   assert.match(dataLayerBackfill, /SET enabled = true/);
@@ -106,9 +109,30 @@ test("rebuild plan treats catalog tables as baseline-owned when source is empty"
   assert.match(dataLayerBackfill, /AND enabled = false/);
 });
 
-test("role prompt backfill accepts LF and Windows CRLF baselines", async () => {
-  const body = (await readFile(SCHEMA_FILE, "utf8")).replace(/\r\n/g, "\n");
-  assert.deepEqual(roleConfigBackfillSql(body.replace(/\n/g, "\r\n")), roleConfigBackfillSql(body));
+test("first-hop role instruction backfill uses exact source version map and falls back to replace conservatively", () => {
+  const from106 = firstHopBuiltinRoleInstructionsBackfillSql(106);
+  assert.equal(from106.length, 3);
+  assert.match(from106[0] ?? "", /instructions_mode = 'append'/);
+  assert.match(from106[0] ?? "", /acknowledged_builtin_sha256 = NULL/);
+  assert.match(from106[0] ?? "", /= ''/);
+  assert.match(from106[1] ?? "", /instructions_mode = 'append'/);
+  assert.match(from106[1] ?? "", /instructions_markdown = NULL/);
+  assert.match(from106[1] ?? "", /encode\(sha256\(convert_to\(/);
+  assert.match(from106[2] ?? "", /instructions_mode = 'replace'/);
+  assert.match(from106[2] ?? "", /acknowledged_builtin_sha256 = NULL/);
+  assert.doesNotMatch(from106[2] ?? "", /instructions_markdown = NULL/);
+  assert.doesNotMatch(from106[2] ?? "", /NOT EXISTS/);
+
+  const fromUnknown = firstHopBuiltinRoleInstructionsBackfillSql(null);
+  assert.equal(fromUnknown.length, 2);
+  assert.match(fromUnknown[0] ?? "", /instructions_mode = 'append'/);
+  assert.match(fromUnknown[1] ?? "", /instructions_mode = 'replace'/);
+  assert.doesNotMatch(fromUnknown[1] ?? "", /expected\.source_sha256/);
+
+  const fromUnverified = firstHopBuiltinRoleInstructionsBackfillSql(99);
+  assert.equal(fromUnverified.length, 2);
+  assert.match(fromUnverified[0] ?? "", /instructions_mode = 'append'/);
+  assert.match(fromUnverified[1] ?? "", /instructions_mode = 'replace'/);
 });
 
 /** 基线 CREATE TABLE 里声明了 serial / IDENTITY 的列（information_schema 投影）。 */

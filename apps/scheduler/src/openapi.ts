@@ -3147,6 +3147,39 @@ const OPS: Op[] = [
     },
   },
   {
+    method: "post",
+    path: "/role-configs/{id}/acknowledge-builtin",
+    summary: "确认已知悉内置角色提示词基线更新（不改写用户自定义层）",
+    description: "{id} 是 role_configs.id UUID。仅内置角色支持；非内置角色返回 400 BUILTIN_BASELINE_NOT_FOUND。须传入 expected_builtin_sha256（可选 expected_version）绑定界面所见基线；基线或版本不一致返回 409（BUILTIN_BASELINE_CHANGED / ROLE_CONFIG_VERSION_CONFLICT），不覆盖最新记录。",
+    scope: "agents:write",
+    tags: ["RoleConfig"],
+    body: {
+      type: "object",
+      additionalProperties: false,
+      required: ["expected_builtin_sha256"],
+      properties: {
+        expected_builtin_sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        expected_version: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  {
+    method: "post",
+    path: "/role-configs/{id}/reset-instructions",
+    summary: "重置内置角色提示词层为默认（append + NULL）",
+    description: "{id} 是 role_configs.id UUID。仅内置角色支持；非内置角色返回 400 BUILTIN_BASELINE_NOT_FOUND。须传入 expected_version 绑定用户确认重置时所见版本；若已被并发修改返回 409 ROLE_CONFIG_VERSION_CONFLICT 并保留最新内容。",
+    scope: "agents:write",
+    tags: ["RoleConfig"],
+    body: {
+      type: "object",
+      additionalProperties: false,
+      required: ["expected_version"],
+      properties: {
+        expected_version: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  {
     method: "put",
     path: "/role-configs/global/{roleId}",
     summary: "全局 RoleConfig upsert（声明式全量替换）",
@@ -4894,6 +4927,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
               additionalProperties: { type: "boolean" },
               description: "平台工具启用开关（全量 list 对每个 Agent 可选）；未声明默认启用。仅 mark_job_done 不可关闭。",
             },
+            instructions_mode: { type: "string", enum: ["append", "replace"], default: "append", description: "提示词叠加模式：append 在基准层后追加，replace 替换基准层（正文不能为空）" },
             instructions_markdown: { type: "string", nullable: true },
             runtime_image_key: { type: "string", nullable: true, description: "仅全局 RoleConfig 使用；项目覆盖必须传 null，并由平台目录与 Hub 提案选择" },
             sandbox_limits: { $ref: "#/components/schemas/SandboxLimitsOverride" },

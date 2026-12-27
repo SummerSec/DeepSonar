@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-26
+> 同步日期：2026-12-27
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -45,7 +45,7 @@ Fact 列表、详情与人工动作响应的只读 `usage` 投影分别描述用
 
 [Management Skill](../../skills/deepsonar-management/SKILL.md) 及 Python CLI 遵循现行 credential-first 契约：RoleConfig 不再写账号绑定或 `reasoning`，项目角色由 Hub/Job 在可见目录内选择且不设角色启用开关。旧 `project-settings update --roles` 在发请求前明确拒绝；项目 CLI/Provider 白名单仍是授权边界，不因删角色开关而放宽。
 
-`role-configs sync-builtin-prompts` 从同 checkout schema 基线读取 Prompt，将全局 GET 投影映射至严格 PUT 且仅替换指令；空 CLI、DSH 模式、上下文窗口、runtime knobs、工具/能力与配置文件内容保持原值，缺必要字段时停止而非补默认。相同 Prompt 与 dry-run 不写入，不改项目覆盖、Job 快照或服务端协议。`pnpm ci:unit:management-skill` 通过离线 CLI 请求与真实 `RoleConfigPutBody` 校验非 Prompt 字段往返及删除参数拒绝（工程验收以最终 SHA 的 GitHub Actions 为准）。
+RoleConfig 提示词层（#1888）支持 `instructions_mode`（`append` / `replace`，`replace` 正文不可为空，返回 `INSTRUCTIONS_REQUIRED_FOR_REPLACE`），视图同时投影只读内置基线、已确认基线、`builtin_baseline_status`（`current` / `updated` / `unacknowledged`，缺少历史确认记录归入 `unacknowledged` 而不误报已更新）、`has_builtin_update` 与组合后的 `effective_instructions_markdown`；原 `role-configs sync-builtin-prompts` 已移除，改为 `POST /role-configs/:id/acknowledge-builtin`（须传 `expected_builtin_sha256`，可选 `expected_version`）与 `POST /role-configs/:id/reset-instructions`（须传 `expected_version`），版本或基线不一致返回 `409`（`ROLE_CONFIG_VERSION_CONFLICT` / `BUILTIN_BASELINE_CHANGED`）并保留最新内容（管理 CLI 对应 `role-configs acknowledge-builtin` 与 `role-configs reset-instructions`），仅对内置角色开放并保留非提示词配置。`pnpm ci:unit:management-skill` 通过离线 CLI 请求与真实 `RoleConfigPutBody` 校验分层指令参数、新子命令与已删参数拒绝（工程验收以最终 SHA 的 GitHub Actions 为准）。
 
 ### 全局 Skill 源候选审批（#960）
 

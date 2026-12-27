@@ -1,7 +1,7 @@
 # 11. 工程规范
 
 > 状态：**as-built（#741 PR 5 回填）**。本文记录当前仓库开发、验证和文档治理必须遵守的工程规则；实现冲突时以代码、schema、OpenAPI 和测试为准。
-> 同步日期：2026-12-26
+> 同步日期：2026-12-27
 
 本文是 DeepSonar 的开发规范视图。它把可重复的工程约束、测试分层、文档保鲜和发布前核查集中在一个位置；新架构事实以 [`docs/architecture/README.md`](README.md)、相关架构视图、追溯矩阵和 ADR 为准，`DESIGN.md`、`docs/README.md` 与其他专题文档提供摘要或专题证据。
 
@@ -222,14 +222,14 @@ Chrome Fuzz ARM64 的 CI/Release cache miss 构建前执行[受控宿主磁盘�
 | 上下文、约束、构件、运行时、部署、数据、接口或安全 | `02`–`10` 中的权威视图和受影响专题；每个视图文首状态/同步日期 |
 | 工程规范或风险边界 | 本文、`12-risks-and-tech-debt.md`，必要时更新 ADR 索引 |
 | 已定案的内核边界或长期取舍 | 相应 ADR；决策内容改变应新增 ADR，不能改写已采纳正文 |
-| 特性、工具或运行时变更影响角色指令 | 复审 `database/schema.sql` 中 10 个内置角色提示词；需优化时按 `/ste-zh` 与 `/humanizer-zh` 精炼，同步在当前基线上递增 `SCHEMA_VERSION` 并更新 `08-data-architecture.md` 与 `docs/architecture/README.md`；无需修改时在交付摘要写明理由 |
+| 特性、工具或运行时变更影响角色指令 | 复审 [`builtin-instructions.ts`](../../apps/scheduler/src/domains/role-config/builtin-instructions.ts) 中 10 个内置角色只读基线；需优化时按 `/ste-zh` 与 `/humanizer-zh` 精炼，同步更新 `08-data-architecture.md` 与 `docs/architecture/README.md`；涉及 schema 结构变更时才递增 `SCHEMA_VERSION`；无需修改时在交付摘要写明理由 |
 | 顶层入口和专题状态 | `docs/architecture/README.md`、`docs/README.md`、`DESIGN.md` 及仓库入口，按仓库协作边界同步 |
 
 允许不更新文档的例外：局部实现未改变外部契约、架构边界、状态、不变量、测试接线和已有 as-built 描述。PR 必须写明核对过的文件及无需更新的理由；不能为了“保鲜”机械改同步日期。所有新架构文档前 12 行包含 `状态` 和 `同步日期：YYYY-MM-DD`，日期表示最近一次事实核对而不是编辑时间。
 
 发版、修改 `CHANGELOG.md`、创建或移动 `v*` tag 前，执行 [`AGENTS.md`](../../AGENTS.md) 的文档保鲜清单：schema 主线版本与代码一致、文档命令和链接可解析、已删机制只作解释性出现、as-built 段落人工对照代码、可变数字带核对基线，并核对状态索引和发布证据。`pnpm ci:unit:docs-freshness` 只能覆盖其中的机检项，不能替代语义审查。
 
-议题 #996 的版本回归同时覆盖 Skill 中的「当前主线」和「最新基线为」等当前 schema 声明，并保留明确历史记录；可复用 Skill 优先链接同 checkout 的 schema 基线与 `SCHEMA_VERSION`，不复制临时工作树状态。CLI 端点存在不代表请求体合法：`pnpm ci:unit:management-skill` 在原 Python 回归之外，用真实 Zod 契约检查 Prompt 同步的 PUT 与非 Prompt 字段往返。两套入口均由现有 [CI workflow](../../.github/workflows/ci.yml) 的 docs-freshness job 调用，不以静态对账代替实际 Actions 结果。
+议题 #996 的版本回归同时覆盖 Skill 中的「当前主线」和「最新基线为」等当前 schema 声明，并保留明确历史记录；可复用 Skill 优先链接同 checkout 的 schema 基线与 `SCHEMA_VERSION`，不复制临时工作树状态。CLI 端点存在不代表请求体合法：`pnpm ci:unit:management-skill` 在原 Python 回归之外，用真实 Zod 契约检查分层提示词 `instructions_mode`、`acknowledge-builtin` / `reset-instructions` 与已移除的旧同步入口（#1888）。两套入口均由现有 [CI workflow](../../.github/workflows/ci.yml) 的 docs-freshness job 调用，不以静态对账代替实际 Actions 结果。
 
 **可变数字的时效要求（人工项）**：env 默认值、阈值、上限、超时、计数、池大小、冻结额度这类会随代码变化的值，只能二选一——写核对基线（`main <sha>` 或 `YYYY-MM-DD`），或不复制数字、直接链接代码与权威文档（如 [`USAGE_LIMITS.md`](../USAGE_LIMITS.md)）。同一数字已存在于权威文档时，其他文档应链接而不复述。禁止「未注明基线的默认值」这类无归属写法；这类漂移机检抓不到，实测案例是默认请求额度从 500 改为 0 后，一份标了基线但正文复述旧数字的文档在门禁全绿的情况下过期了一整轮。
 

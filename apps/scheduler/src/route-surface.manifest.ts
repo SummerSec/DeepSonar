@@ -296,6 +296,8 @@ POST /projects/:id/finding-research/recluster
 POST /projects/:id/shared-assets
 POST /projects/:id/shared-assets/retention/sweep
 POST /projects/:id/tasks
+POST /role-configs/:id/acknowledge-builtin
+POST /role-configs/:id/reset-instructions
 POST /runtime-images/:id([0-9a-fA-F-]{36})/adopt-local
 POST /runtime-images/:id([0-9a-fA-F-]{36})/detect-local
 POST /runtime-images/:id/official-digest
@@ -610,6 +612,8 @@ POST /projects/{id}/finding-research/recluster
 POST /projects/{id}/shared-assets
 POST /projects/{id}/shared-assets/retention/sweep
 POST /projects/{id}/tasks
+POST /role-configs/{id}/acknowledge-builtin
+POST /role-configs/{id}/reset-instructions
 POST /runtime-image-versions/{id}/rescan
 POST /runtime-image-versions/{id}/status
 POST /runtime-images/import

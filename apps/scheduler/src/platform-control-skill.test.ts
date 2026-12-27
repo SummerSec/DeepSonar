@@ -11,6 +11,7 @@ import {
   platformApiBaseUrl,
 } from "./platform-control-skill.js";
 import { platformToolGuide } from "./platform-tools.js";
+import { BUILTIN_ROLE_INSTRUCTIONS } from "./domains/role-config/builtin-instructions.js";
 
 test("任务知识建议使用严格的普通业务 Job 契约", () => {
   const operation = "submit_task_knowledge_suggestion";
@@ -130,12 +131,10 @@ test("静态 Skill 和动态 request_human guide 要求可行动回复且不扩�
 test("Hub guidance and built-in role examples use the actionable human contract", () => {
   const executor = readFileSync(new URL("./executor-real.ts", import.meta.url), "utf8");
   assert.match(executor, /人工提问必须可行动[\s\S]*guidance\.question.*guidance\.required_action.*guidance\.reply_instructions.*guidance\.after_reply/);
-  const schema = readFileSync(new URL("../../../database/schema.sql", import.meta.url), "utf8");
-  const roles = [...schema.matchAll(/\('([^']+)', \$instructions\$([\s\S]*?)\$instructions\$\)/g)];
-  for (const name of ["explore", "analyze", "review", "test", "code", "audit", "hub_reason"]) {
-    const role = roles.find(match => match[1] === name);
-    assert.ok(role, name);
-    assert.match(role[2]!, /guidance\.question.*guidance\.required_action.*guidance\.reply_instructions.*guidance\.after_reply/, name);
+  for (const name of ["explore", "analyze", "review", "test", "code", "audit", "hub_reason"] as const) {
+    const instructions = BUILTIN_ROLE_INSTRUCTIONS[name];
+    assert.ok(instructions, name);
+    assert.match(instructions, /guidance\.question.*guidance\.required_action.*guidance\.reply_instructions.*guidance\.after_reply/, name);
   }
   const guide = platformToolGuide(["request_human"]);
   const examples = [...guide.matchAll(/示例：`([^`]+)`/g)];

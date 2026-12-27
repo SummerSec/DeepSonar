@@ -1,6 +1,11 @@
 import { LEFTOVER_AGENT_CLIS } from "@deepsonar/shared-types";
 import { assertRetiredQueueSource, retiredQueueTargetProjection } from "./schema-rebuild-queue-retirement.js";
 import { legacyPlanObjectiveBackfillSql } from "./schema-rebuild-plan-objective.js";
+import {
+  alignUncustomizedBuiltinRoleConfigsSql,
+  firstHopBuiltinRoleInstructionsBackfillSql,
+  roleConfigInsertMissingSql,
+} from "./schema-rebuild-role-instructions.js";
 import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -365,43 +370,6 @@ export function officialCatalogBackfillSql(schemaSql: string): string[] {
   ];
 }
 
-/** #648: overwrite drifted builtin global role prompts from schema seed, then insert missing. */
-export function roleConfigBackfillSql(schemaSql: string): string[] {
-  const original = extractStatement(
-    schemaSql.replace(/\r\n/g, "\n"),
-    "INSERT INTO role_configs (role_id, agent_cli, instructions_markdown, runtime_image_key)",
-    "WHERE r.builtin = true;",
-  );
-  const insertMissing = original.replace(
-    /WHERE r\.builtin = true;$/,
-    `WHERE r.builtin = true
-  AND NOT EXISTS (
-    SELECT 1 FROM role_configs rc
-    WHERE rc.role_id = r.id AND rc.project_id IS NULL
-  );`,
-  );
-  const overwrite = original
-    .replace(
-      "INSERT INTO role_configs (role_id, agent_cli, instructions_markdown, runtime_image_key)\nSELECT r.id, NULL, templates.instructions,\n       CASE\n         WHEN r.name = 'test' THEN 'deepsonar-kali-minimal'\n         WHEN r.name = 'audit' THEN 'deepsonar-audit'\n         ELSE NULL\n       END\nFROM agent_roles r\nJOIN (VALUES",
-      `UPDATE role_configs rc
-SET instructions_markdown = templates.instructions,
-    updated_at = now()
-FROM agent_roles r
-JOIN (VALUES`,
-    )
-    .replace(
-      /\) AS templates\(name, instructions\) ON templates\.name = r\.name\nWHERE r\.builtin = true;$/,
-      `) AS templates(name, instructions) ON templates.name = r.name
-WHERE rc.role_id = r.id
-  AND rc.project_id IS NULL
-  AND r.builtin = true;`,
-    );
-  if (overwrite === original) {
-    throw new Error("roleConfigBackfillSql failed to build prompt overwrite UPDATE from schema.sql");
-  }
-  return [overwrite, insertMissing];
-}
-
 /** #648: re-apply builtin system role descriptions after catalog insert. */
 export function agentRoleDescriptionOverwriteSql(schemaSql: string): string[] {
   const startMarker = "-- 覆盖内置系统角色描述";
@@ -583,9 +551,8 @@ async function ensureOfficialSeeds(db: MigrationConnection, schemaSql: string): 
   for (const statement of agentRoleDescriptionOverwriteSql(schemaSql)) {
     await db.unsafe(statement);
   }
-  for (const statement of roleConfigBackfillSql(schemaSql)) {
-    await db.unsafe(statement);
-  }
+  await db.unsafe(roleConfigInsertMissingSql());
+  await db.unsafe(alignUncustomizedBuiltinRoleConfigsSql());
   await db.unsafe(roleConfigModuleBackfillSql(schemaSql));
   await db.unsafe(officialSkillSourceIdentityBackfillSql());
   await db.unsafe(legacyPlanObjectiveBackfillSql());
@@ -780,6 +747,12 @@ export async function rebuildSchemaToLatest(
 
   if (plan.currentVersion !== null && plan.currentVersion < 96) {
     await db.unsafe(legacyRuntimeDataLayersBackfillSql());
+  }
+  const sourceRoleConfigs = sourceColumns.get("role_configs");
+  if (sourceRoleConfigs && !sourceRoleConfigs.columns.has("instructions_mode")) {
+    for (const statement of firstHopBuiltinRoleInstructionsBackfillSql(plan.currentVersion)) {
+      await db.unsafe(statement);
+    }
   }
   await ensureOfficialSeeds(db, schemaSql);
   await reconcileOwnedSequences(db);

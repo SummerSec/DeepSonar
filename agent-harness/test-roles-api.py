@@ -111,22 +111,26 @@ def main() -> None:
 
     global_configs = req("GET", "/role-configs/global")
     assert {c["role_name"] for c in global_configs} == set(taxonomy), global_configs
-    assert all(len((c.get("instructions_markdown") or "").strip()) >= 200 for c in global_configs), global_configs
-    assert all("### 长期职责" in (c.get("instructions_markdown") or "") for c in global_configs), global_configs
-    assert all("### 平台工具使用" in (c.get("instructions_markdown") or "") for c in global_configs), global_configs
-    assert all("emit_progress" in (c.get("instructions_markdown") or "") for c in global_configs), global_configs
-    assert all("mark_job_done" in (c.get("instructions_markdown") or "") for c in global_configs), global_configs
+    assert all(c.get("instructions_mode") == "append" for c in global_configs), global_configs
+    assert all(c.get("instructions_markdown") is None for c in global_configs), global_configs
+    assert all(c.get("has_builtin_update") is False for c in global_configs), global_configs
+    assert all(len((c.get("builtin_instructions_markdown") or "").strip()) >= 200 for c in global_configs), global_configs
+    assert all(c.get("effective_instructions_markdown") == c.get("builtin_instructions_markdown") for c in global_configs), global_configs
+    assert all("### 长期职责" in (c.get("effective_instructions_markdown") or "") for c in global_configs), global_configs
+    assert all("### 平台工具使用" in (c.get("effective_instructions_markdown") or "") for c in global_configs), global_configs
+    assert all("emit_progress" in (c.get("effective_instructions_markdown") or "") for c in global_configs), global_configs
+    assert all("mark_job_done" in (c.get("effective_instructions_markdown") or "") for c in global_configs), global_configs
     assert all("request_human" in by_prompt for by_prompt in [
-        (c.get("instructions_markdown") or "")
+        (c.get("effective_instructions_markdown") or "")
         for c in global_configs
         if c.get("role_name") not in {"verify", "report", "goal_dispatcher"}
     ]), global_configs
     assert all(
-        has_job_scoped_http_api_contract(c.get("instructions_markdown") or "")
+        has_job_scoped_http_api_contract(c.get("effective_instructions_markdown") or "")
         for c in global_configs
     ), "每个全局 RoleConfig 都必须说明 Job-scoped HTTP API-only 控制契约（短指针 deepsonar-control Skill / 显式 Control API / 或遗留长文案均可）"
     assert all(c.get("platform_tools_json") == {} for c in global_configs), global_configs
-    by_role = {c["role_name"]: c.get("instructions_markdown") or "" for c in global_configs}
+    by_role = {c["role_name"]: c.get("effective_instructions_markdown") or "" for c in global_configs}
     for role in ("explore", "analyze", "review", "test", "code"):
         assert "emit_fact" in by_role[role], role
     assert "emit_finding" in by_role["audit"]
