@@ -7,7 +7,7 @@ import { z } from "zod";
 import { AgentCliWriteSchema, FindingProtocolConfig, CURRENT_AGENT_CLIS } from "@deepsonar/shared-types";
 import { config, configInputErrors } from "./config.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
-import { GlobalRulesPatch, SettingsPatchBody } from "./settings-validation.js";
+import { GlobalRulesPatch, KNOWN_RULE_KEYS, StoredProjectConfig } from "./settings-validation.js";
 import { RoleConfigPutBody } from "./role-config-schema.js";
 import { validateRoleConfigValues } from "./role-config-values.js";
 import { providerCatalogEntry, sanitizeCredentialMetadata, validateCredentialCompatibility } from "./credentials.js";
@@ -22,14 +22,7 @@ const Snapshot = z.object({
   host_files: z.array(z.object({ key: z.string(), path: z.string(), exists: z.boolean(), regular_file: z.boolean(), readable: z.boolean(), read_only: z.boolean(), mode: z.number().int().min(0).max(4095), permission_model: z.literal("windows_acl").optional(), private_acl: z.boolean().optional() }).strict()).max(100).optional(),
   ...Object.fromEntries(PREFLIGHT_TABLES.map((table) => [table, z.array(Row)])),
 }).strict();
-const ProjectConfig = SettingsPatchBody.extend({ skill_source_allowlist_configured: z.boolean().optional() }).strict();
 const Role = z.object({ name: z.string().regex(/^[a-z][a-z0-9_]{0,30}$/), kind: z.enum(["role", "hub", "system"]) });
-const RULE_KEYS = new Set([
-  "minVerifySeverity", "maxFollowupsPerJob", "maxFollowupDepth", "maxAutoRetries", "maxVerificationRounds",
-  "maxNoProgressRounds", "auditTimeoutSec", "verifyTimeoutSec", "stallSec", "jobTokenMaxRequests", "provisionTimeoutSec",
-  "hubEnabled", "maxHubRounds", "maxIntentsPerDecision", "allowEgress", "maxGlobalJobs", "maxJobsPerProject",
-  "maxConcurrentJobs", "maxConcurrentProvisioning", "maxConcurrentByProvider", "maxConcurrentByAgentCli",
-]);
 const ROW_KEYS: Record<string, string> = {
   global_settings: "id transfer_instance_id dispatch_service_sequence dispatch_scan_served dispatch_scan_project_id rules_json updated_at runtime_registry_channel claims_paused claims_pause_reason claims_pause_note claims_paused_by claims_paused_at",
   projects: "id name description status config_json dispatch_last_served dispatch_scan_priority dispatch_scan_created_at dispatch_scan_job_id created_at updated_at archived_at",
@@ -78,7 +71,7 @@ export function validatePlatformUpgradeSnapshot(input: unknown): PreflightResult
   if (snapshot.global_settings.length !== 1 || snapshot.global_settings[0].id !== "global") block("GLOBAL_SETTINGS_MISSING", "global_settings");
   const checkRules = (value: unknown, location: string) => {
     if (!record(value)) { block("INVALID_RULES", location); return; }
-    if (Object.keys(value).some((key) => !RULE_KEYS.has(key))) block("UNKNOWN_OR_REMOVED_RULE", location);
+    if (Object.keys(value).some((key) => !KNOWN_RULE_KEYS.has(key))) block("UNKNOWN_OR_REMOVED_RULE", location);
     for (const key of ["maxFollowupsPerJob", "maxFollowupDepth", "maxAutoRetries", "maxVerificationRounds", "maxIntentsPerDecision"]) {
       if (key in value && (typeof value[key] !== "number" || !Number.isInteger(value[key]) || (value[key] as number) < 0)) block("INVALID_RULE_VALUE", location + "." + key);
     }
@@ -129,7 +122,7 @@ export function validatePlatformUpgradeSnapshot(input: unknown): PreflightResult
   });
   snapshot.projects.forEach((row, i) => {
     const location = `projects[${i}].config_json`;
-    const parsed = ProjectConfig.safeParse(row.config_json);
+    const parsed = StoredProjectConfig.safeParse(row.config_json);
     if (!parsed.success) { block("INVALID_PROJECT_CONFIG", location); return; }
     const cfg = parsed.data;
     if (cfg.rules != null) checkRules(cfg.rules, location + ".rules");

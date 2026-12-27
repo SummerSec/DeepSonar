@@ -10,6 +10,16 @@ import { fileURLToPath } from "node:url";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import { PREFLIGHT_SCHEMA, type PreflightSnapshot } from "./platform-upgrade-preflight-contract.js";
 import { validatePlatformUpgradeSnapshot, validatePlatformUpgradeConfiguration } from "./platform-upgrade-preflight.js";
+import {
+  GLOBAL_ONLY_RULE_KEYS,
+  KNOWN_GLOBAL_RULE_KEYS,
+  KNOWN_PROJECT_RULE_KEYS,
+  KNOWN_RULE_KEYS,
+  PROJECT_ONLY_RULE_KEYS,
+  SHARED_RULE_KEYS,
+  StoredProjectConfig,
+} from "./settings-validation.js";
+import { GATEWAY_USAGE_AWAITING_VERIFICATION_SQL } from "./domains/job-attempt/gateway-usage-evidence.js";
 
 const projectId = "11111111-1111-4111-8111-111111111111";
 const roleId = "22222222-2222-4222-8222-222222222222";
@@ -491,6 +501,156 @@ test("preflight ROW_KEYS covers every full-row schema column including dispatch 
       validatePlatformUpgradeSnapshot(badSnap).blocking_errors
         .some((error) => error.code === "UNKNOWN_OR_REMOVED_FIELD" && error.location === `${table}[0]`),
       `${table} must still reject unknown columns`,
+    );
+  }
+});
+
+test("preflight accepts all canonical global/project rules and stored project config fields while failing closed on scope or value violations", () => {
+  const validGlobalRules: Record<string, unknown> = {
+    minVerifySeverity: "high",
+    maxFollowupsPerJob: 3,
+    maxFollowupDepth: 2,
+    maxAutoRetries: 1,
+    maxVerificationRounds: 2,
+    maxNoProgressRounds: 2,
+    auditTimeoutSec: 1800,
+    verifyTimeoutSec: 900,
+    stallSec: 600,
+    jobTokenMaxRequests: 200,
+    shellCommandTimeoutSec: 300,
+    hubEnabled: true,
+    maxHubRounds: "unlimited",
+    maxIntentsPerDecision: 4,
+    allowEgress: false,
+    maxGlobalJobs: 10,
+    maxJobsPerProject: 4,
+    maxConcurrentProvisioning: 2,
+    maxConcurrentByProvider: { anthropic: 2 },
+    maxConcurrentByAgentCli: { pi: 2, dsh: 1 },
+    provisionTimeoutSec: 180,
+    knowledge_retirement_enabled_at: "2026-01-01T00:00:00.000Z",
+    knowledge_retirement_negative_tasks: 5,
+    knowledge_retirement_idle_days: 365,
+    knowledge_retirement_grace_days: 30,
+    traffic_audit_retention_days: 30,
+  };
+  const validProjectRules: Record<string, unknown> = {
+    minVerifySeverity: "medium",
+    maxFollowupsPerJob: 2,
+    maxFollowupDepth: 1,
+    maxAutoRetries: 1,
+    maxVerificationRounds: 1,
+    maxNoProgressRounds: 2,
+    auditTimeoutSec: 1200,
+    verifyTimeoutSec: 600,
+    stallSec: 300,
+    jobTokenMaxRequests: 100,
+    shellCommandTimeoutSec: 600,
+    hubEnabled: true,
+    maxHubRounds: 12,
+    maxIntentsPerDecision: 3,
+    allowEgress: true,
+    maxConcurrentJobs: 2,
+  };
+  // Verify the representative sets cover every single declared rule key.
+  assert.deepEqual(Object.keys(validGlobalRules).sort(), [...KNOWN_GLOBAL_RULE_KEYS].sort());
+  assert.deepEqual(Object.keys(validProjectRules).sort(), [...KNOWN_PROJECT_RULE_KEYS].sort());
+
+  const snapshot = fixture();
+  snapshot.global_settings[0].rules_json = validGlobalRules;
+  snapshot.projects[0].config_json = {
+    rules: validProjectRules,
+    skill_source_allowlist_configured: true,
+    target_environment: { software: "nginx", version: "1.24.0" },
+    knowledge_retirement: { idle_days: 90, negative_tasks: 3, enabled_at: "2026-01-01T00:00:00.000Z" },
+  };
+  const before = JSON.stringify(snapshot);
+  assert.deepEqual(codes(snapshot), []);
+  assert.equal(JSON.stringify(snapshot), before);
+
+  // Global-only rules must still fail closed inside project rules.
+  for (const globalOnlyKey of GLOBAL_ONLY_RULE_KEYS) {
+    const bad = fixture();
+    bad.projects[0].config_json = { rules: { [globalOnlyKey]: validGlobalRules[globalOnlyKey] } };
+    assert.ok(codes(bad).includes("INVALID_PROJECT_CONFIG"), `project rules must reject global-only key ${globalOnlyKey}`);
+  }
+  // Project-only rules must still fail closed inside global rules.
+  for (const projectOnlyKey of PROJECT_ONLY_RULE_KEYS) {
+    const bad = fixture();
+    bad.global_settings[0].rules_json = { [projectOnlyKey]: validProjectRules[projectOnlyKey] };
+    assert.ok(codes(bad).includes("INVALID_GLOBAL_RULES"), `global rules must reject project-only key ${projectOnlyKey}`);
+  }
+  // Out-of-bounds and unknown rule/project keys must still fail closed.
+  const outOfBounds = fixture();
+  outOfBounds.global_settings[0].rules_json = { shellCommandTimeoutSec: 1 };
+  assert.ok(codes(outOfBounds).includes("INVALID_GLOBAL_RULES"));
+
+  const unknownRule = fixture();
+  unknownRule.global_settings[0].rules_json = { unknownFutureRule: 1 };
+  assert.ok(codes(unknownRule).includes("UNKNOWN_OR_REMOVED_RULE"));
+
+  for (const invalidProjectConfig of [
+    { target_environment: { software: "" } },
+    { target_environment: { software: "nginx", extra: "bad" } },
+    { knowledge_retirement: { grace_days: 7 } },
+    { knowledge_retirement: { knowledge_retirement_grace_days: 7 } },
+    { knowledge_retirement: { idle_days: 0 } },
+  ]) {
+    const bad = fixture();
+    bad.projects[0].config_json = invalidProjectConfig;
+    assert.ok(codes(bad).includes("INVALID_PROJECT_CONFIG"), JSON.stringify(invalidProjectConfig));
+  }
+});
+
+test("structural CI guard: preflight rules, stored project config, and deploy drain SQL stay single-source", async () => {
+  // 1. Disjointness & completeness of rule key partitions in settings-validation.ts.
+  for (const key of GLOBAL_ONLY_RULE_KEYS) {
+    assert.equal(SHARED_RULE_KEYS.has(key), false, `${key} must not be in both SHARED_RULE_KEYS and GLOBAL_ONLY_RULE_KEYS`);
+    assert.equal(PROJECT_ONLY_RULE_KEYS.has(key), false, `${key} must not be in both GLOBAL_ONLY_RULE_KEYS and PROJECT_ONLY_RULE_KEYS`);
+  }
+  for (const key of PROJECT_ONLY_RULE_KEYS) {
+    assert.equal(SHARED_RULE_KEYS.has(key), false, `${key} must not be in both SHARED_RULE_KEYS and PROJECT_ONLY_RULE_KEYS`);
+  }
+
+  // 2. Every stored property of interface ProjectRules in core.ts must exist in KNOWN_RULE_KEYS.
+  const coreSource = readFileSync(new URL("./core.ts", import.meta.url), "utf8");
+  const projectRulesMatch = coreSource.match(/export interface ProjectRules \{([\s\S]*?)\n\}/);
+  assert.ok(projectRulesMatch, "expected export interface ProjectRules in apps/scheduler/src/core.ts");
+  const computedOnlyProjectRuleFields = new Set(["maxConcurrentJobsSource"]);
+  const coreRuleKeys = [...projectRulesMatch[1].matchAll(/^\s*([A-Za-z_][A-Za-z0-9_]*)\??\s*:/gm)]
+    .map((m) => m[1])
+    .filter((key) => !computedOnlyProjectRuleFields.has(key));
+  assert.ok(coreRuleKeys.length >= 20, "ProjectRules field parser must capture stored rule fields");
+  for (const key of coreRuleKeys) {
+    assert.ok(KNOWN_RULE_KEYS.has(key), `ProjectRules.${key} is missing from KNOWN_RULE_KEYS in settings-validation.ts`);
+  }
+
+  // 3. preflight must not hardcode a duplicated RULE_KEYS set; routes must reuse ProjectEnvironmentBody SSOT.
+  const preflightSource = readFileSync(new URL("./platform-upgrade-preflight.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(preflightSource, /\bconst\s+RULE_KEYS\s*=/, "platform-upgrade-preflight.ts must import KNOWN_RULE_KEYS from settings-validation.ts");
+  assert.ok(Object.hasOwn(StoredProjectConfig.shape, "target_environment"));
+  assert.ok(Object.hasOwn(StoredProjectConfig.shape, "knowledge_retirement"));
+  const projectTaskRoutes = readFileSync(new URL("./domains/project-task/routes.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(projectTaskRoutes, /\bconst\s+ProjectEnvironmentBody\s*=/, "project-task/routes.ts must import ProjectEnvironmentBody from settings-validation.ts");
+
+  // 4. Deploy host awaiting-usage SQL must stay identical to scheduler SSOT and have no raw unknown_effect_attempts copies.
+  const deployUpgrade = await import(new URL("../../../deploy/platform-upgrade.mjs", import.meta.url).href) as {
+    GATEWAY_USAGE_AWAITING_VERIFICATION_SQL: string;
+    PLATFORM_CLAIMS_SNAPSHOT_SQL: string;
+  };
+  const normalizeSql = (sql: string) => sql.replace(/\s+/g, " ").trim();
+  assert.equal(
+    normalizeSql(deployUpgrade.GATEWAY_USAGE_AWAITING_VERIFICATION_SQL),
+    normalizeSql(GATEWAY_USAGE_AWAITING_VERIFICATION_SQL),
+    "deploy/platform-upgrade.mjs GATEWAY_USAGE_AWAITING_VERIFICATION_SQL drifted from gateway-usage-evidence.ts",
+  );
+  assert.match(deployUpgrade.PLATFORM_CLAIMS_SNAPSHOT_SQL, /NOT EXISTS\s*\(\s*SELECT 1 FROM job_usage_ledger l/i);
+  for (const rel of ["../../../deploy/platform-upgrade-maintenance-host.mjs", "../../../deploy/platform-upgrade-host.mjs"]) {
+    const source = readFileSync(new URL(rel, import.meta.url), "utf8");
+    assert.doesNotMatch(
+      source,
+      /SELECT count\(\*\) FROM job_attempt_effects WHERE status\s*=\s*'unknown'/i,
+      `${rel} must reuse PLATFORM_CLAIMS_SNAPSHOT_SQL instead of raw unfiltered unknown count`,
     );
   }
 });
