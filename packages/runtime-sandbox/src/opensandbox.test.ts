@@ -1993,10 +1993,7 @@ test("OpenSandbox provision marks only read-only probe commands as idempotent", 
 });
 
 test("sanitizeOpenSandboxMetadataLabelValue handles repeated symbols linearly", async () => {
-  const { sanitizeOpenSandboxMetadataLabelValue } = await import("./opensandbox.js");
-  assert.equal(sanitizeOpenSandboxMetadataLabelValue("///abc-123///"), "abc-123");
-  const start = Date.now();
-  assert.equal(sanitizeOpenSandboxMetadataLabelValue(`/${"!".repeat(20_000)}ok${"!".repeat(20_000)}`), "ok");
-  assert.ok(Date.now() - start < 500, "metadata label sanitization must stay linear");
-  assert.match(sanitizeOpenSandboxMetadataLabelValue("!!!中文!!!") ?? "", /^h-[0-9a-f]{12}$/u);
+  const { sanitizeOpenSandboxMetadataLabelValue: s } = await import("./opensandbox.js"); const t = Date.now();
+  assert.equal(s("///abc-123///"), "abc-123"); assert.equal(s(`/${"!".repeat(20_000)}ok${"!".repeat(20_000)}`), "ok");
+  assert.ok(Date.now() - t < 500 && /^h-[0-9a-f]{12}$/u.test(s("!!!中文!!!") ?? ""));
 });
