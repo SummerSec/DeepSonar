@@ -516,3 +516,9 @@ test("#1643 database/schema.sql 相对已发布 tag 变化时 SCHEMA_VERSION 必
   const script = path.join(ROOT, "agent-harness/schema-version-guard.mjs");
   execFileSync(process.execPath, [script, "--root", ROOT], { cwd: ROOT, encoding: "utf8" });
 });
+
+test("githubHeadingSlug strips nested inline HTML tags without leaving script fragments", () => {
+  assert.equal(githubHeadingSlug("<span>标题</span>"), "标题");
+  assert.equal(githubHeadingSlug("<scr<script>ipt>标题"), "ipt标题");
+  assert.equal(githubHeadingSlug("<a><b>A</b></a> `raw_code`"), "a-raw_code");
+});

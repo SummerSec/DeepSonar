@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import {
   effectiveWorkerStatus,
@@ -124,6 +125,9 @@ test("local worker from OPEN_SANDBOX_DOMAIN stays dispatchable without heartbeat
   assert.equal(seeded.kind, "local");
   assert.equal(seeded.endpoint, "opensandbox:8080");
   assert.equal(seeded.apiKeyFingerprint, fingerprintApiKey("scheduler-key"));
+  assert.match(seeded.apiKeyFingerprint, /^[a-f0-9]{16}$/u);
+  assert.notEqual(fingerprintApiKey("scheduler-key"), fingerprintApiKey("other-key"));
+  assert.notEqual(seeded.apiKeyFingerprint, createHash("sha256").update("scheduler-key").digest("hex").slice(0, 16));
   const node = worker({
     id: seeded.id,
     kind: "local",
