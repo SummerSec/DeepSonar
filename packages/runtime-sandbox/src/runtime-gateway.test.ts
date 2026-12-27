@@ -927,3 +927,15 @@ test("proxy preserves early 413 response while client is still streaming a large
   assert.equal(result.status, 413);
   assert.equal(result.body, '{"error":"too_large"}');
 });
+
+test("gatewayUpstreamSocketFromEnv trims long trailing slashes linearly", () => {
+  const start = Date.now();
+  assert.deepEqual(
+    gatewayUpstreamSocketFromEnv({
+      DEEPSONAR_GATEWAY_UPSTREAM_SOCKET_VOLUME: "v1",
+      DEEPSONAR_GATEWAY_UPSTREAM_SOCKET_DIR: `/run/x${"/".repeat(20_000)}`,
+    }),
+    { volume: "v1", dir: "/run/x" },
+  );
+  assert.ok(Date.now() - start < 500, "socket dir trimming must stay linear");
+});

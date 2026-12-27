@@ -1991,3 +1991,12 @@ test("OpenSandbox provision marks only read-only probe commands as idempotent", 
   assert.ok(writeHostsRun, "kubernetes path must write /etc/hosts via execd");
   assert.equal(writeHostsRun.options?.idempotent, undefined, "side-effecting /etc/hosts write must not set idempotent");
 });
+
+test("sanitizeOpenSandboxMetadataLabelValue handles repeated symbols linearly", async () => {
+  const { sanitizeOpenSandboxMetadataLabelValue } = await import("./opensandbox.js");
+  assert.equal(sanitizeOpenSandboxMetadataLabelValue("///abc-123///"), "abc-123");
+  const start = Date.now();
+  assert.equal(sanitizeOpenSandboxMetadataLabelValue(`/${"!".repeat(20_000)}ok${"!".repeat(20_000)}`), "ok");
+  assert.ok(Date.now() - start < 500, "metadata label sanitization must stay linear");
+  assert.match(sanitizeOpenSandboxMetadataLabelValue("!!!中文!!!") ?? "", /^h-[0-9a-f]{12}$/u);
+});

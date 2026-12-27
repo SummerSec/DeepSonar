@@ -160,3 +160,22 @@ test("DSH rejects malformed provider headers without enabling model or nested he
   assert.throws(() => parseDshPiAiSettings({ ...thirdPartySettings, config: stringify(document) }, "openai"),
     /禁止字段 headers/u);
 });
+
+test("readOfficialLlmPiAiSettings trims long trailing slashes linearly", () => {
+  const start = Date.now();
+  const parsed = readOfficialLlmPiAiSettings({
+    config: stringify({
+      "llm-pi-ai": {
+        providers: {
+          local: {
+            api: "openai-responses",
+            baseURL: `http://127.0.0.1/v1${"/".repeat(20_000)}`,
+            models: [{ id: "m1", name: "M1" }],
+          },
+        },
+      },
+    }),
+  });
+  assert.ok(Date.now() - start < 500, "trimUrl must stay linear");
+  assert.equal(parsed?.baseURL, "http://127.0.0.1/v1");
+});

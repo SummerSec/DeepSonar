@@ -56,3 +56,20 @@ test("LOGIN_RATE_LIMITED is a stable machine-readable error", () => {
   assert.equal(error.message, "登录尝试过于频繁，请稍后再试");
   assert.equal(new LoginRateLimitError(0).retryAfterSec, 1);
 });
+
+test("change-password and change-username routes apply consumeLoginAttempt before verifyPassword", async () => {
+  const { readFileSync } = await import("node:fs");
+  const source = readFileSync(new URL("./domains/auth/routes.ts", import.meta.url), "utf8");
+  for (const route of ["/auth/change-password", "/auth/change-username"]) {
+    const start = source.indexOf(`app.post("${route}"`);
+    assert.ok(start >= 0, `missing route ${route}`);
+    const end = source.indexOf("\n  });", start);
+    assert.ok(end > start, `missing end of route ${route}`);
+    const body = source.slice(start, end);
+    const limitIdx = body.indexOf("consumeLoginAttempt({ username: `acct:${req.actor.id}`, ip: req.ip })");
+    const verifyIdx = body.indexOf("verifyPassword(");
+    assert.ok(limitIdx > 0 && verifyIdx > limitIdx, `${route} must rate-limit with isolated acct: bucket before verifyPassword`);
+    assert.match(body, /\.code\(429\)/u, `${route} must return 429 when rate-limited`);
+    assert.match(body, /\.header\("retry-after", String\(rateLimit\.retryAfterSec\)\)/u, `${route} must emit retry-after`);
+  }
+});

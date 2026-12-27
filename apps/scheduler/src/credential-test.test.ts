@@ -1112,3 +1112,35 @@ test("gateway catalog probe follows same-origin redirect and falls back past HTM
     assert.ok(seenUrls.includes("http://127.0.0.1:18081/v1/models"));
   } finally { globalThis.fetch = originalFetch; }
 });
+
+test("probeGatewayIdentity blocks cloud metadata hosts without issuing fetch while keeping loopback allowed", async () => {
+  const { probeGatewayIdentity } = await import("./domains/provider-adapter/unified-gateway.js");
+  const originalFetch = globalThis.fetch;
+  const calledUrls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    calledUrls.push(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    return new Response(JSON.stringify({ name: "magpie", version: "1.2.3" }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  try {
+    for (const blocked of [
+      "http://169.254.169.254/latest/meta-data",
+      "http://metadata.google.internal/computeMetadata/v1",
+      "http://100.100.100.200/latest/meta-data",
+      "http://[fd00:ec2::254]/latest/meta-data",
+      "http://[::ffff:169.254.169.254]/latest/meta-data",
+      "http://[::ffff:100.100.100.200]/latest/meta-data",
+    ]) {
+      const result = await probeGatewayIdentity(blocked);
+      assert.deepEqual(result, { vendor: "generic", version: null }, blocked);
+    }
+    assert.deepEqual(calledUrls, [], "metadata hosts must be blocked before fetch");
+    const allowed = await probeGatewayIdentity("http://127.0.0.1:3425///v1///");
+    assert.deepEqual(allowed, { vendor: "magpie", version: "1.2.3" });
+    assert.deepEqual(calledUrls, ["http://127.0.0.1:3425/api/hello"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
