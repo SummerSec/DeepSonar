@@ -595,15 +595,22 @@ export function projectProviderRuntimeSnapshot(input: {
     configFiles = manualConfigFiles.map((item) => {
       if (item.path !== ".pi/agent/models.json") return item;
       const document = asObject(JSON.parse(item.content));
-      const provider = asObject(asObject(document.providers)[selected.provider]);
+      const providers = asObject(document.providers);
+      const rawProvider = safeOwnProperty(providers, selected.provider);
+      const provider = asObject(rawProvider);
       const target = Array.isArray(provider.models)
         ? provider.models.find((row) => asObject(row).id === selected.cliModel)
-        : asObject(provider.models)[selected.cliModel];
+        : safeOwnProperty(asObject(provider.models), selected.cliModel);
       if (!target || typeof target !== "object" || Array.isArray(target)) throw new Error("PI_SELECTED_MODEL_NOT_MATERIALIZED");
       const entry = asObject(target);
       let changed = false;
-      for (const [key, value] of [["contextWindow", contextWindowTokens], ["maxTokens", modelBudget.max_output_tokens.effective]] as const) {
-        if (value != null && entry[key] !== value) { entry[key] = value; changed = true; }
+      if (contextWindowTokens != null && entry.contextWindow !== contextWindowTokens) {
+        entry.contextWindow = contextWindowTokens;
+        changed = true;
+      }
+      if (modelBudget.max_output_tokens.effective != null && entry.maxTokens !== modelBudget.max_output_tokens.effective) {
+        entry.maxTokens = modelBudget.max_output_tokens.effective;
+        changed = true;
       }
       return changed ? file(item.path, JSON.stringify(document, null, 2) + "\n") : item;
     });
@@ -653,6 +660,63 @@ export function projectProviderRuntimeSnapshot(input: {
   };
 }
 
+const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function safeOwnProperty(record: Record<string, unknown>, key: string): unknown {
+  if (UNSAFE_OBJECT_KEYS.has(key) || !Object.hasOwn(record, key)) return undefined;
+  return record[key];
+}
+
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
+function parseTomlBaseUrlAssignment(line: string): string | null {
+  let searchFrom = 0;
+  while (searchFrom < line.length) {
+    const keyIndex = line.indexOf("base_url", searchFrom);
+    if (keyIndex < 0) return null;
+    let i = keyIndex + "base_url".length;
+    while (i < line.length && (line[i] === " " || line[i] === "\t")) i += 1;
+    if (line[i] !== "=") {
+      searchFrom = keyIndex + "base_url".length;
+      continue;
+    }
+    i += 1;
+    while (i < line.length && (line[i] === " " || line[i] === "\t")) i += 1;
+    const quote = line[i];
+    if (quote !== "\"" && quote !== "'") {
+      searchFrom = i;
+      continue;
+    }
+    const end = line.indexOf(quote, i + 1);
+    if (end <= i + 1) return null;
+    return line.slice(i + 1, end);
+  }
+  return null;
+}
+
+function extractTomlBaseUrl(configText: string): string | null {
+  let seenModelProviderHeader = false;
+  let firstAny: string | null = null;
+  for (const line of configText.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("[model_providers.")) {
+      const closeBracket = trimmed.indexOf("]");
+      if (closeBracket > "[model_providers.".length) {
+        seenModelProviderHeader = true;
+      }
+    }
+    const candidate = parseTomlBaseUrlAssignment(line);
+    if (!candidate) continue;
+    if (seenModelProviderHeader) return trimTrailingSlashes(candidate);
+    if (firstAny === null) firstAny = candidate;
+  }
+  return firstAny ? trimTrailingSlashes(firstAny) : null;
+}
+
 /** Resolve an endpoint and its owning profile together, before Job Gateway projection. */
 export function resolveProviderUpstreamFromSettings(settingsConfig: unknown): {
   baseUrl: string | null;
@@ -664,18 +728,16 @@ export function resolveProviderUpstreamFromSettings(settingsConfig: unknown): {
   const env = asObject(settings.env);
   for (const key of ["ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"]) {
     const value = env[key];
-    if (typeof value === "string" && value.trim()) return { baseUrl: value.trim().replace(/\/+$/u, ""), profile: settings };
+    if (typeof value === "string" && value.trim()) return { baseUrl: trimTrailingSlashes(value.trim()), profile: settings };
   }
   if (typeof settings.config === "string") {
-    const nested = /\[model_providers\.[^\]]+\][\s\S]*?base_url\s*=\s*(?:"([^"]+)"|'([^']+)')/m.exec(settings.config);
-    if (nested?.[1] || nested?.[2]) return { baseUrl: (nested[1] || nested[2])!.replace(/\/+$/u, ""), profile: settings };
-    const any = /base_url\s*=\s*(?:"([^"]+)"|'([^']+)')/m.exec(settings.config);
-    if (any?.[1] || any?.[2]) return { baseUrl: (any[1] || any[2])!.replace(/\/+$/u, ""), profile: settings };
+    const tomlBaseUrl = extractTomlBaseUrl(settings.config);
+    if (tomlBaseUrl) return { baseUrl: tomlBaseUrl, profile: settings };
   }
   const options = asObject(settings.options);
   for (const key of ["baseURL", "baseUrl", "base_url"]) {
     const value = options[key];
-    if (typeof value === "string" && value.trim()) return { baseUrl: value.trim().replace(/\/+$/u, ""), profile: settings };
+    if (typeof value === "string" && value.trim()) return { baseUrl: trimTrailingSlashes(value.trim()), profile: settings };
   }
   const providers = asObject(settings.providers);
   const providerEntries = Object.values(providers);
@@ -684,7 +746,7 @@ export function resolveProviderUpstreamFromSettings(settingsConfig: unknown): {
     const provider = asObject(rawProvider);
     for (const key of ["baseUrl", "baseURL", "base_url"]) {
       const value = provider[key];
-      if (typeof value === "string" && value.trim()) return { baseUrl: value.trim().replace(/\/+$/u, ""), profile: provider };
+      if (typeof value === "string" && value.trim()) return { baseUrl: trimTrailingSlashes(value.trim()), profile: provider };
     }
   }
   if (official) return { baseUrl: null, profile: official.providers[official.route]! };

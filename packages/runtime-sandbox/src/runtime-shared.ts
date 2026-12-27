@@ -106,7 +106,10 @@ export function parseToolManifest(raw: string): { contract?: string; manual?: Ru
     if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) throw new RuntimeImageContractError("tool manifest must be an object");
     return { ...manifest, ...(manifest.manual === undefined ? {} : { manual: parseRuntimeManualMetadata(manifest.manual) }) };
   } catch (first) {
-    const stripped = text.replace(/(?:\\n)+\s*$/g, "").trim();
+    let stripped = text.trimEnd();
+    while (stripped.endsWith("\\n")) {
+      stripped = stripped.slice(0, -2).trimEnd();
+    }
     if (stripped !== text) {
       try {
         const manifest = JSON.parse(stripped) as Record<string, unknown>;

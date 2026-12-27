@@ -183,13 +183,21 @@ export function builtinPackIdForRole(roleName: string): string | undefined {
   return ROLE_PACK_ID[roleName];
 }
 
+function trimChar(value: string, char: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value[start] === char) start += 1;
+  while (end > start && value[end - 1] === char) end -= 1;
+  return start === 0 && end === value.length ? value : value.slice(start, end);
+}
+
 export function moduleCapabilityId(sourceId: string, moduleId: string): string {
-  const slug = moduleId.toLowerCase().replace(/[^a-z0-9]+/g, ".").replace(/^\.+|\.+$/g, "");
+  const slug = trimChar(moduleId.toLowerCase().replace(/[^a-z0-9]+/g, "."), ".");
   return `module.${sourceId}.${slug}`.slice(0, 160);
 }
 
 export function roleCapabilityId(roleName: string): string {
-  const slug = roleName.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "role";
+  const slug = trimChar(roleName.toLowerCase().replace(/[^a-z0-9-]+/g, "-"), "-") || "role";
   return `role.${slug}`.slice(0, 160);
 }
 
