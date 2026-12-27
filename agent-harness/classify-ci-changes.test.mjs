@@ -37,11 +37,31 @@ test("recognizes a rename record and never treats either side as docs-only", () 
 test("only the explicit plain-text allowlist can produce docs-only", () => {
   assert.equal(isDocsOnlyPath("README.md"), true);
   assert.equal(isDocsOnlyPath("LESSONS.md"), true, "根目录经验文档只改它时不该跑重型 CI");
+  assert.equal(isDocsOnlyPath("docs/UI_DESIGN_SPEC.md"), true, "界面设计规范纯文档改动走文档快车道");
   assert.equal(isDocsOnlyPath("docs/architecture/01-system-specification.md"), true);
   assert.equal(isDocsOnlyPath("docs/skills/example.md"), false);
   assert.equal(isDocsOnlyPath("notes.md"), false);
   assert.equal(isDocsOnlyPath("docs/说明 文档.md"), false);
   assert.equal(isDocsOnlyPath("apps/scheduler/src/index.ts"), false);
+});
+
+test("docs/UI_DESIGN_SPEC.md hits docs-only alone and fails closed on mix, delete or rename", () => {
+  assert.deepEqual(classifyRecords([
+    record("M", "docs/UI_DESIGN_SPEC.md"),
+    record("M", "docs/README.md"),
+  ], pr), {
+    mode: CLASSIFIER_MODES.DOCS_ONLY,
+    status: CLASSIFIER_STATUSES.OK,
+    reason: "all_paths_allowlisted",
+    changedCount: 2,
+  });
+  for (const records of [
+    [record("M", "docs/UI_DESIGN_SPEC.md"), record("M", "apps/web/src/material.css")],
+    [record("D", "docs/UI_DESIGN_SPEC.md")],
+    [record("R100", "docs/UI_DESIGN_SPEC.md", "docs/UI_DESIGN_SPEC_NEW.md")],
+  ]) {
+    assert.equal(classifyRecords(records, pr).mode, CLASSIFIER_MODES.FULL);
+  }
 });
 
 test("classifies safe docs, mixed changes, deletes, and runtime-like paths conservatively", () => {

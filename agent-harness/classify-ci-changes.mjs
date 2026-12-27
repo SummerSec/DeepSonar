@@ -119,6 +119,7 @@ export const DOCS_ONLY_PATHS = Object.freeze([
   "docs/TASK_RESULT_REVIEW.md",
   "docs/TASTE_SKILL_TUTORIAL_LANDING_PROMPTS.md",
   "docs/TODO_CANVAS_PROCESS_TRUTH.md",
+  "docs/UI_DESIGN_SPEC.md",
   "docs/USAGE_LIMITS.md",
   "docs/architecture/01-system-specification.md",
   "docs/architecture/02-context-and-scope.md",
