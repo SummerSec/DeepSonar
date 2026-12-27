@@ -40,12 +40,17 @@ type Capture=Owner & {host:RuntimeHost;readSession:()=>Promise<SessionBundle>;pr
 function directory(jobId:string,attemptId:string,checkpointId:string) {
   // Private checkpoint bytes share the Job evidence lifetime; they are not
   // Session artifacts and are never published by a Control/Management route.
-  return path.join(config.storage.blobDir,"jobs",Uuid.parse(jobId),"attempts",Uuid.parse(attemptId),
+  const jobsRoot = path.resolve(config.storage.blobDir,"jobs");
+  const dir = path.resolve(jobsRoot,Uuid.parse(jobId),"attempts",Uuid.parse(attemptId),
     "pty-checkpoints",Uuid.parse(checkpointId));
+  if(!dir.startsWith(jobsRoot + path.sep)) throw new Error("PTY_CHECKPOINT_BYTES_INVALID");
+  return dir;
 }
 async function readBlob(dir:string,ref:{bytes:number;sha256:string}) {
-  const source=path.join(dir,Digest.parse(ref.sha256));
   const invalid=()=>new Error("PTY_CHECKPOINT_BYTES_INVALID");
+  const root=path.resolve(dir);
+  const source=path.resolve(root,Digest.parse(ref.sha256));
+  if(!source.startsWith(root + path.sep))throw invalid();
   if(!Number.isSafeInteger(ref.bytes)||ref.bytes<0||ref.bytes>HUMAN_CHECKPOINT_FILE_BYTES)throw invalid();
   const before=await lstat(source);
   if(!before.isFile()||before.isSymbolicLink()||before.nlink!==1||before.size!==ref.bytes)throw invalid();
