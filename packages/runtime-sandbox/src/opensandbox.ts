@@ -1038,16 +1038,13 @@ export class OpenSandboxRunner implements SandboxRunner {
       }
       if (input.sharedAssetsMount || snapshotMounts.length > 0) {
         stage = "shared_assets";
-        const [mounts, subtreeProbe] = input.sharedAssetsMount
-          ? await Promise.all([
-              host.run("cat /proc/mounts", { timeoutMs: 5_000, idempotent: true }),
-              host.run(sharedAssetsPublishedSubtreeProbeCommand(), { timeoutMs: 5_000, idempotent: true }),
-            ])
-          : [await host.run("cat /proc/mounts", { timeoutMs: 5_000, idempotent: true }), undefined];
+        // 保持同一沙箱探测命令串行：防止刚启动沙箱经 host.docker.internal 代理并发执行两条 POST /command 时触发 30 秒挂起与 502 BACKEND_RESPONSE_FAILED。
+        const mounts = await host.run("cat /proc/mounts", { timeoutMs: 5_000, idempotent: true });
         if (mounts.exitCode !== 0) throw new RuntimeImageContractError("shared assets mount probe failed");
         if (input.sharedAssetsMount) {
           assertSharedAssetsGuestMount(mounts.stdout);
-          if (!subtreeProbe || subtreeProbe.exitCode !== 0) {
+          const subtreeProbe = await host.run(sharedAssetsPublishedSubtreeProbeCommand(), { timeoutMs: 5_000, idempotent: true });
+          if (subtreeProbe.exitCode !== 0) {
             throw new OnDemandVolumeAdmissionError(
               "VOLUME_ROOT_EXPOSED",
               "来宾共享资产挂载点暴露了卷根、staging 或 host-meta 私有目录",
