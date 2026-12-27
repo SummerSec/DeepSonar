@@ -63,13 +63,38 @@ export async function runHumanMaintenanceFixture(databaseUrl: string) {
     await db`UPDATE jobs SET sandbox_id=NULL WHERE id=${jobId}`;
 
     const effectId = randomUUID();
-    await db`INSERT INTO job_attempt_effects(id,attempt_id,job_id,effect_id,effect_kind,status)
-      VALUES(${effectId},${attemptId},${jobId},'request:fixture','gateway_model_request','effect_pending')`;
+    const gatewayTokenId = randomUUID();
+    await db`INSERT INTO job_tokens(id,job_id,project_id,token_prefix,token_hash,max_requests,workload,status,expires_at)
+      VALUES(${gatewayTokenId},${jobId},${projectId},${`tok_hr_${gatewayTokenId.slice(0, 8)}`},'fixture-hash',100,'main','revoked',now()+interval '1 hour')`;
+    await db`INSERT INTO job_attempt_effects(id,attempt_id,job_id,effect_id,effect_kind,status,replay_policy,intent_json,resource_identity_json,settlement_json)
+      VALUES(${effectId},${attemptId},${jobId},'request:fixture','gateway_model_request','effect_pending','never',
+        ${db.json({ workload: "main" })},${db.json({ job_token_id: gatewayTokenId, request_no: 7 })},${db.json({ result: "unknown_effect" })})`;
+    const setEffect = (status: string, effectKind = "gateway_model_request") =>
+      db`UPDATE job_attempt_effects SET effect_kind=${effectKind}, status=${status} WHERE id=${effectId}`;
     for (const status of ["effect_pending", "unknown", "planned"]) {
-      await db`UPDATE job_attempt_effects SET status=${status} WHERE id=${effectId}`;
-      await assertBlocked(true, `${status} effects require reconciliation before maintenance`);
+      await setEffect(status);
+      await assertBlocked(true, `${status} effects without matching awaiting-usage ledger require reconciliation before maintenance`);
     }
-    await db`UPDATE job_attempt_effects SET status='settled' WHERE id=${effectId}`;
+    // #1624: matching same-scope awaiting-usage ledger exempts waiting_human v2 without mutating original rows.
+    const [ledgerRow] = await db`INSERT INTO job_usage_ledger(job_id,project_id,attempt_id,job_token_id,effect_id,request_no,provider,settlement_status,source,workload)
+      VALUES(${jobId},${projectId},${attemptId},${gatewayTokenId},'request:fixture',7,'openai','unknown','gateway_error','main') RETURNING *`;
+    await setEffect("unknown");
+    await assertBlocked(false, "gatewayUsageAwaitingVerification does not hold an otherwise released v2 wait");
+    const [untouchedEffect] = await db`SELECT status, replay_policy FROM job_attempt_effects WHERE id=${effectId}`;
+    assert.equal(untouchedEffect!.status, "unknown");
+    assert.equal(untouchedEffect!.replay_policy, "never");
+    const [untouchedLedger] = await db`SELECT * FROM job_usage_ledger WHERE id=${ledgerRow!.id}`;
+    assert.deepEqual(untouchedLedger, ledgerRow);
+
+    // Mismatched ledger identity or non-awaiting status still fails closed.
+    await db`UPDATE job_usage_ledger SET request_no=8 WHERE id=${ledgerRow!.id}`;
+    await assertBlocked(true, "mismatched request_no must still block waiting_human maintenance exemption");
+    await db`UPDATE job_usage_ledger SET request_no=7, settlement_status='not_reported' WHERE id=${ledgerRow!.id}`;
+    await assertBlocked(true, "not_reported ledger status must still block waiting_human maintenance exemption");
+    await db`UPDATE job_usage_ledger SET settlement_status='unknown' WHERE id=${ledgerRow!.id}`;
+    await setEffect("unknown", "agent_run");
+    await assertBlocked(true, "non-gateway unknown effect must still block waiting_human maintenance exemption");
+    await setEffect("settled");
     await assertBlocked(false, "settled effects do not hold an otherwise released wait");
 
     const tokenId = randomUUID();

@@ -481,3 +481,9 @@ test('in-flight apply and resume-rollback still reject modified Compose files', 
     /MAINTENANCE_RECOVERY_BINDING_MISMATCH/,
   );
 });
+
+test('maintenance host reuses shared PLATFORM_CLAIMS_SNAPSHOT_SQL excluding awaiting-usage gateway rows', () => {
+  const source = readFileSync(`${fileURLToPath(new URL('..', import.meta.url))}deploy/platform-upgrade-maintenance-host.mjs`, 'utf8');
+  assert.match(source, /PLATFORM_CLAIMS_SNAPSHOT_SQL as claimsSql/);
+  assert.doesNotMatch(source, /SELECT count\(\*\) FROM job_attempt_effects WHERE status='unknown'/);
+});

@@ -22,7 +22,24 @@ const KNOWLEDGE_RETIREMENT_INT_KEYS = {
   knowledge_retirement_idle_days: KNOWLEDGE_RETIRE_BOUNDS.idleDays,
   knowledge_retirement_grace_days: KNOWLEDGE_RETIRE_BOUNDS.graceDays,
 } as const;
-const GLOBAL_ONLY_RULE_KEYS = new Set([
+export const SHARED_RULE_KEYS = new Set([
+  "minVerifySeverity",
+  "maxFollowupsPerJob",
+  "maxFollowupDepth",
+  "maxAutoRetries",
+  "maxVerificationRounds",
+  "maxNoProgressRounds",
+  "auditTimeoutSec",
+  "verifyTimeoutSec",
+  "stallSec",
+  "jobTokenMaxRequests",
+  "shellCommandTimeoutSec",
+  "hubEnabled",
+  "maxHubRounds",
+  "maxIntentsPerDecision",
+  "allowEgress",
+]);
+export const GLOBAL_ONLY_RULE_KEYS = new Set([
   "maxGlobalJobs",
   "maxJobsPerProject",
   "maxConcurrentProvisioning",
@@ -34,6 +51,20 @@ const GLOBAL_ONLY_RULE_KEYS = new Set([
   "knowledge_retirement_idle_days",
   "knowledge_retirement_grace_days",
   "traffic_audit_retention_days",
+]);
+export const PROJECT_ONLY_RULE_KEYS = new Set(["maxConcurrentJobs"]);
+export const KNOWN_GLOBAL_RULE_KEYS = new Set([
+  ...SHARED_RULE_KEYS,
+  ...GLOBAL_ONLY_RULE_KEYS,
+]);
+export const KNOWN_PROJECT_RULE_KEYS = new Set([
+  ...SHARED_RULE_KEYS,
+  ...PROJECT_ONLY_RULE_KEYS,
+]);
+export const KNOWN_RULE_KEYS = new Set([
+  ...SHARED_RULE_KEYS,
+  ...GLOBAL_ONLY_RULE_KEYS,
+  ...PROJECT_ONLY_RULE_KEYS,
 ]);
 const CLI_CONCURRENCY_KEYS = new Set(["pi", "dsh"]);
 const RulesPatch = z.record(z.string(), z.unknown()).superRefine((rules, ctx) => {
@@ -185,6 +216,35 @@ export const ProjectRulesPatch = RulesPatch.superRefine((rules, ctx) => {
   }
 });
 
+export const ProjectEnvironmentBody = z.object({
+  software: z.string().trim().min(1).max(80).optional(),
+  version: z.string().trim().min(1).max(80).optional(),
+}).strict();
+
+const boundedKnowledgeRetireInt = (bound: { min: number; max: number }) =>
+  z.number().int().min(bound.min).max(bound.max).nullable().optional();
+
+const knowledgeRetireEnabledAt = z.string()
+  .refine((value) => isValidRetirementEffectiveAt(value), {
+    message: "knowledge_retirement_enabled_at 必须是 null 或不晚于当前时间的 UTC ISO-8601 时间串",
+  })
+  .nullable()
+  .optional();
+
+/**
+ * 项目级知识淘汰覆盖（`projects.config_json.knowledge_retirement`，#1321）。
+ * 与 `mergeRetirementRules` 白名单同源：仅允许闲置天数、负评任务数与启用时间，
+ * 宽限期（`grace_days`）始终全局、在项目级拒绝。
+ */
+export const ProjectKnowledgeRetirementOverrideBody = z.object({
+  idle_days: boundedKnowledgeRetireInt(KNOWLEDGE_RETIRE_BOUNDS.idleDays),
+  negative_tasks: boundedKnowledgeRetireInt(KNOWLEDGE_RETIRE_BOUNDS.negativeTasks),
+  enabled_at: knowledgeRetireEnabledAt,
+  knowledge_retirement_idle_days: boundedKnowledgeRetireInt(KNOWLEDGE_RETIRE_BOUNDS.idleDays),
+  knowledge_retirement_negative_tasks: boundedKnowledgeRetireInt(KNOWLEDGE_RETIRE_BOUNDS.negativeTasks),
+  knowledge_retirement_enabled_at: knowledgeRetireEnabledAt,
+}).strict();
+
 export const SettingsPatchBody = z.object({
   rules: ProjectRulesPatch.optional(),
   finding_protocol: FindingProtocolConfig.nullable().optional(),
@@ -205,6 +265,13 @@ export const SettingsPatchBody = z.object({
   /** Project opt-in for aliases outside the observed Provider catalog. */
   allow_model_catalog_passthrough: z.boolean().optional(),
 });
+
+/** 持久化在 `projects.config_json` 中的完整受控契约（供离线升级预检复用）。 */
+export const StoredProjectConfig = SettingsPatchBody.extend({
+  skill_source_allowlist_configured: z.boolean().optional(),
+  target_environment: ProjectEnvironmentBody.optional(),
+  knowledge_retirement: ProjectKnowledgeRetirementOverrideBody.optional(),
+}).strict();
 
 export const GlobalSettingsPatchBody = z.object({
   rules: GlobalRulesPatch.optional(),

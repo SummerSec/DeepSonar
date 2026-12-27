@@ -85,6 +85,7 @@ import { applyPlanObjectivePatch, PlanObjectivePatch, readPersistedPlanObjective
 import { classifyRetryRetention, retryRetentionGuidance } from "./retry-retention.js";
 import { SharedAssetScopeError } from "../shared-assets/application.js";
 import { normalizeEnvironment, type MergedEnvironment } from "../../target-environment-merge.js";
+import { ProjectEnvironmentBody } from "../../settings-validation.js";
 import { readProjectEnvironment } from "./project-environment.js";
 import { CreateProjectTrafficAuditSchema, upsertProjectTrafficAuditPolicyInTx } from "../traffic-audit/index.js";
 
@@ -93,10 +94,6 @@ const CreateProjectBody = z.object({
   description: z.string().default(""),
   traffic_audit: CreateProjectTrafficAuditSchema.optional(),
 });
-const ProjectEnvironmentBody = z.object({
-  software: z.string().trim().min(1).max(80).optional(),
-  version: z.string().trim().min(1).max(80).optional(),
-}).strict();
 const PatchProjectBody = z.object({
   name: z.string().min(1).optional(),
   description: z.string().optional(),

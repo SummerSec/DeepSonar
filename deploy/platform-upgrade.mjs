@@ -23,6 +23,41 @@ export function assertDrained(status) {
   }
 }
 
+/**
+ * Must remain semantically identical to GATEWAY_USAGE_AWAITING_VERIFICATION_SQL
+ * in apps/scheduler/src/domains/job-attempt/gateway-usage-evidence.ts
+ * (enforced by apps/scheduler/src/platform-upgrade-preflight.test.ts).
+ */
+export const GATEWAY_USAGE_AWAITING_VERIFICATION_SQL = `COALESCE(e.status='unknown' AND e.effect_kind='gateway_model_request'
+    AND e.settlement_json->>'result'='unknown_effect'
+    AND l.job_id=e.job_id AND l.settlement_status='unknown'
+    AND l.source IN ('gateway_error','gateway_response','gateway_stream')
+    AND l.job_token_id::text=e.resource_identity_json->>'job_token_id'
+    AND l.request_no::text=e.resource_identity_json->>'request_no'
+    AND l.workload=e.intent_json->>'workload',false)`;
+
+/**
+ * Shared read-only host drain snapshot SQL for maintenance and same-schema upgrades.
+ * Keeps effect_pending and all non-matching unknown effects fail-closed while
+ * excluding gatewayUsageAwaitingVerification (#1624) without mutating stored rows.
+ */
+export const PLATFORM_CLAIMS_SNAPSHOT_SQL = `SELECT json_build_object(
+  'claims_paused', claims_paused, 'reason', claims_pause_reason, 'drained', true,
+  'in_flight', json_build_object('total', (SELECT count(*) FROM jobs WHERE status IN ('claimed','provisioning','running'))),
+  'effect_pending_attempts', (SELECT count(*) FROM job_attempt_effects WHERE status='effect_pending'),
+  'unknown_effect_attempts', (SELECT count(*) FROM job_attempt_effects e
+    LEFT JOIN jobs j ON j.id = e.job_id
+    WHERE e.status='unknown'
+      AND NOT EXISTS (
+        SELECT 1 FROM job_usage_ledger l
+        WHERE l.attempt_id = e.attempt_id
+          AND l.effect_id = e.effect_id
+          AND l.job_id = e.job_id
+          AND l.project_id = j.project_id
+          AND ${GATEWAY_USAGE_AWAITING_VERIFICATION_SQL}
+      )))
+  FROM global_settings WHERE id='global'`;
+
 export function verifyBackup(bytes, expectedHash) {
   if (!bytes?.length) throw new Error('empty backup');
   const hash = createHash('sha256').update(bytes).digest('hex');

@@ -208,6 +208,50 @@ if (!testDatabaseUrl) {
         UPDATE job_attempt_effects SET status = 'settled', settled_at = now()
         WHERE attempt_id = ${attemptId}`;
       await sql`UPDATE job_attempts SET status = 'succeeded', finished_at = now() WHERE id = ${attemptId}`;
+
+      // #1624: gateway_model_request awaiting usage verification must not block drain,
+      // while orphan or mismatched gateway_model_request rows must keep blocking.
+      const gatewayTokenId = randomUUID();
+      await sql`
+        INSERT INTO job_tokens (id, job_id, project_id, token_prefix, token_hash, max_requests, workload, status, expires_at)
+        VALUES (${gatewayTokenId}, ${runningId}, ${projectId}, ${`tok_pc_${gatewayTokenId.slice(0, 8)}`}, 'hash-pc', 100, 'main', 'revoked', now() + interval '1 hour')`;
+      const [awaitingEffect] = await sql`
+        INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, status, replay_policy, intent_json, resource_identity_json, settlement_json)
+        VALUES (
+          ${attemptId}, ${runningId}, 'gateway_model_request:awaiting:1', 'gateway_model_request', 'unknown', 'never',
+          ${sql.json({ workload: "main" })},
+          ${sql.json({ job_token_id: gatewayTokenId, request_no: 1 })},
+          ${sql.json({ result: "unknown_effect" })}
+        )
+        RETURNING id, status, replay_policy`;
+      // Without a matching ledger row, orphan gateway_model_request must block drain.
+      const orphanGateway = await status();
+      assert.equal(orphanGateway.unknown_effect_attempts, 1, "orphan gateway_model_request must block drain");
+      assert.equal(orphanGateway.drained, false);
+
+      const [awaitingLedger] = await sql`
+        INSERT INTO job_usage_ledger (job_id, project_id, attempt_id, job_token_id, effect_id, request_no, provider, settlement_status, source, workload)
+        VALUES (${runningId}, ${projectId}, ${attemptId}, ${gatewayTokenId}, 'gateway_model_request:awaiting:1', 1, 'openai', 'unknown', 'gateway_error', 'main')
+        RETURNING *`;
+      const drainedWithAwaiting = await status();
+      assert.equal(drainedWithAwaiting.effect_pending_attempts, 0);
+      assert.equal(drainedWithAwaiting.unknown_effect_attempts, 0, "matching awaiting-usage row must not block drain");
+      assert.equal(drainedWithAwaiting.state, "paused");
+      assert.equal(drainedWithAwaiting.drained, true);
+
+      // Original rows must remain untouched (unknown + replay_policy='never').
+      const [effectAfterDrain] = await sql`SELECT id, status, replay_policy FROM job_attempt_effects WHERE id = ${awaitingEffect.id}`;
+      assert.deepEqual(effectAfterDrain, awaitingEffect);
+      const [ledgerAfterDrain] = await sql`SELECT * FROM job_usage_ledger WHERE id = ${awaitingLedger.id}`;
+      assert.deepEqual(ledgerAfterDrain, awaitingLedger);
+
+      // Mismatched workload must fail closed and block drain again.
+      await sql`UPDATE job_usage_ledger SET workload = 'observational_memory' WHERE id = ${awaitingLedger.id}`;
+      const mismatchedWorkload = await status();
+      assert.equal(mismatchedWorkload.unknown_effect_attempts, 1, "mismatched workload must fail closed");
+      assert.equal(mismatchedWorkload.drained, false);
+      await sql`UPDATE job_usage_ledger SET workload = 'main' WHERE id = ${awaitingLedger.id}`;
+
       const drained = await status();
       assert.equal(drained.state, "paused");
       assert.equal(drained.drained, true);

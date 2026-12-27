@@ -420,7 +420,11 @@ const PlatformClaimsStatusSchema = {
     pending: { type: "integer", minimum: 0, description: "已入队、暂停期间不会被领取的 Job 数" },
     waiting_human: { type: "integer", minimum: 0, description: "等待人工的 Job 数；不计入排空判定" },
     effect_pending_attempts: { type: "integer", minimum: 0 },
-    unknown_effect_attempts: { type: "integer", minimum: 0 },
+    unknown_effect_attempts: {
+      type: "integer",
+      minimum: 0,
+      description: "仍有阻断性 unknown 外部效果的 Attempt 数（豁免同源 gatewayUsageAwaitingVerification 用量待核实请求）",
+    },
   },
 };
 

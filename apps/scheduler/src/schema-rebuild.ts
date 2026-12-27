@@ -15,6 +15,11 @@ import { assertOwnedSequencesAligned, preparePublicSearchPath, reconcileOwnedSeq
 import { SCHEMA_VERSION } from "./schema-version.js";
 import { capturePublicAcl, restorePublicSchemaAcl, restorePublicObjectAcl } from "./schema-rebuild-acl.js";
 import { DEEPSONAR_SKILLS_SOURCE_ID, OFFICIAL_SKILL_SOURCE_ID } from "./domains/skill-source/official-catalog.js";
+import {
+  GATEWAY_USAGE_AWAITING_EXISTS_SQL,
+  GATEWAY_USAGE_AWAITING_REQUIRED_EFFECT_COLUMNS,
+  GATEWAY_USAGE_AWAITING_REQUIRED_LEDGER_COLUMNS,
+} from "./domains/job-attempt/gateway-usage-evidence.js";
 import { warnSwallowedError } from "./safe-error-log.js";
 
 const execFileAsync = promisify(execFile);
@@ -214,7 +219,10 @@ async function readSchemaVersion(db: MigrationConnection): Promise<number | null
   return meta && Number.isInteger(meta.version) ? meta.version : null;
 }
 
-async function readActiveJobs(db: MigrationConnection): Promise<RebuildPlan["activeJobs"]> {
+async function readActiveJobs(
+  db: MigrationConnection,
+  sourceColumns: Map<string, { columns: Set<string>; identity: Set<string> }>,
+): Promise<RebuildPlan["activeJobs"]> {
   const [exists] = await db<CountRow>`
     SELECT count(*)::int AS count
     FROM information_schema.tables
@@ -223,24 +231,39 @@ async function readActiveJobs(db: MigrationConnection): Promise<RebuildPlan["act
   if (!exists || exists.count === 0) return [];
   const [requests] = await db<CountRow>`SELECT count(*)::int AS count FROM information_schema.tables
     WHERE table_schema='public' AND table_name='human_requests'`;
-  if(requests?.count) return db<JobRow>`SELECT j.id::text,j.status,j.type FROM jobs j
-    WHERE j.status IN ('claimed','provisioning','running','waiting_human')
-      AND (j.status<>'waiting_human' OR j.sandbox_id IS NOT NULL OR NOT EXISTS (
-        SELECT 1 FROM human_requests r JOIN job_attempts a ON a.id=r.attempt_id AND a.job_id=r.job_id
-        WHERE r.job_id=j.id AND r.status IN ('open','answered') AND r.resumed_at IS NULL
-          -- v0.6.20 v1 has no per-file permissions and cannot be resumed by this target.
-          -- Keep the original record unchanged and block maintenance instead of migrating it.
-          AND r.manifest_json->'v' = '2'::jsonb
-          AND r.checkpoint_status='ready' AND r.process_exited_at IS NOT NULL AND r.resources_released_at IS NOT NULL
-          AND r.checkpoint_expires_at>clock_timestamp()
-          AND a.status='interrupted' AND NOT a.cancel_requested
-          AND a.attempt_no=(SELECT MAX(attempt_no) FROM job_attempts WHERE job_id=j.id)
-          AND NOT EXISTS(SELECT 1 FROM job_attempt_effects WHERE job_id=j.id AND status<>'settled')
-          AND NOT EXISTS(SELECT 1 FROM job_tokens WHERE job_id=j.id AND status='active')
-          AND NOT EXISTS(SELECT 1 FROM job_capability_tokens WHERE job_id=j.id AND revoked_at IS NULL)
-          AND NOT EXISTS(SELECT 1 FROM worker_sandbox_leases WHERE job_id=j.id::text)
-          AND NOT EXISTS(SELECT 1 FROM device_leases WHERE job_id=j.id AND state IN ('pending','active'))))
-    ORDER BY j.created_at`;
+  if (requests?.count) {
+    const ledgerCols = sourceColumns.get("job_usage_ledger")?.columns;
+    const effectCols = sourceColumns.get("job_attempt_effects")?.columns;
+    const jobCols = sourceColumns.get("jobs")?.columns;
+    const hasUsageLedger = Boolean(
+      ledgerCols
+      && effectCols
+      && jobCols?.has("project_id")
+      && GATEWAY_USAGE_AWAITING_REQUIRED_LEDGER_COLUMNS.every((column) => ledgerCols.has(column))
+      && GATEWAY_USAGE_AWAITING_REQUIRED_EFFECT_COLUMNS.every((column) => effectCols.has(column)),
+    );
+    const effectBlockerSql = hasUsageLedger
+      ? `SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND e.status<>'settled' AND NOT ${GATEWAY_USAGE_AWAITING_EXISTS_SQL}`
+      : `SELECT 1 FROM job_attempt_effects WHERE job_id=j.id AND status<>'settled'`;
+    return db.unsafe(`SELECT j.id::text,j.status,j.type FROM jobs j
+      WHERE j.status IN ('claimed','provisioning','running','waiting_human')
+        AND (j.status<>'waiting_human' OR j.sandbox_id IS NOT NULL OR NOT EXISTS (
+          SELECT 1 FROM human_requests r JOIN job_attempts a ON a.id=r.attempt_id AND a.job_id=r.job_id
+          WHERE r.job_id=j.id AND r.status IN ('open','answered') AND r.resumed_at IS NULL
+            -- v0.6.20 v1 has no per-file permissions and cannot be resumed by this target.
+            -- Keep the original record unchanged and block maintenance instead of migrating it.
+            AND r.manifest_json->'v' = '2'::jsonb
+            AND r.checkpoint_status='ready' AND r.process_exited_at IS NOT NULL AND r.resources_released_at IS NOT NULL
+            AND r.checkpoint_expires_at>clock_timestamp()
+            AND a.status='interrupted' AND NOT a.cancel_requested
+            AND a.attempt_no=(SELECT MAX(attempt_no) FROM job_attempts WHERE job_id=j.id)
+            AND NOT EXISTS(${effectBlockerSql})
+            AND NOT EXISTS(SELECT 1 FROM job_tokens WHERE job_id=j.id AND status='active')
+            AND NOT EXISTS(SELECT 1 FROM job_capability_tokens WHERE job_id=j.id AND revoked_at IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM worker_sandbox_leases WHERE job_id=j.id::text)
+            AND NOT EXISTS(SELECT 1 FROM device_leases WHERE job_id=j.id AND state IN ('pending','active'))))
+      ORDER BY j.created_at`) as Promise<JobRow[]>;
+  }
   return db<JobRow>`
     SELECT id::text, status, type
     FROM jobs
@@ -260,7 +283,7 @@ export async function planSchemaRebuild(
   const sourceColumns = await readColumnMap(db, "public");
   assertRetiredQueueSource(sourceColumns, expected);
   const currentVersion = await readSchemaVersion(db);
-  const activeJobs = await readActiveJobs(db);
+  const activeJobs = await readActiveJobs(db, sourceColumns);
   const sourceSet = new Set(sourceTables);
   const targetNames = [...expected.keys()];
   const droppedTables = sourceTables.filter((table) => !expected.has(table) && table !== "schema_migrations");

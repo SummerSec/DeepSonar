@@ -1,5 +1,6 @@
 import { DISPATCH_CLAIM_ADVISORY_KEY } from "../../core.js";
 import type { sql as Sql } from "../../db.js";
+import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import {
   decidePause,
   decideResume,
@@ -38,11 +39,24 @@ export async function loadPlatformClaimsWorkload(db: Db): Promise<PlatformClaims
     FROM jobs
     WHERE status IN ('pending', 'claimed', 'provisioning', 'running', 'waiting_human')`;
   // Terminal Attempt status does not prove its external effects have settled.
+  // #1624: gateway_model_request rows whose ledger already records gateway-observed
+  // unknown usage stay unknown + replay_policy='never' and do not block drain.
   const [effects] = await db`
     SELECT
       COUNT(DISTINCT e.attempt_id) FILTER (WHERE e.status = 'effect_pending')::int AS effect_pending_attempts,
-      COUNT(DISTINCT e.attempt_id) FILTER (WHERE e.status = 'unknown')::int AS unknown_effect_attempts
+      COUNT(DISTINCT e.attempt_id) FILTER (
+        WHERE e.status = 'unknown'
+          AND NOT EXISTS (
+            SELECT 1 FROM job_usage_ledger l
+            WHERE l.attempt_id = e.attempt_id
+              AND l.effect_id = e.effect_id
+              AND l.job_id = e.job_id
+              AND l.project_id = j.project_id
+              AND ${gatewayUsageAwaitingVerification(db)}
+          )
+      )::int AS unknown_effect_attempts
     FROM job_attempt_effects e
+    LEFT JOIN jobs j ON j.id = e.job_id
     WHERE e.status IN ('effect_pending', 'unknown')`;
   const claimed = Number(jobs?.claimed ?? 0);
   const provisioning = Number(jobs?.provisioning ?? 0);

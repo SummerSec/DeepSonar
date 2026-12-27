@@ -4,7 +4,7 @@ import {resolve, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHash, randomBytes} from 'node:crypto';
 import {hostAdapter, platformValues} from './platform-upgrade-host.mjs';
-import {assertDrained, forwardVersion} from './platform-upgrade.mjs';
+import {assertDrained, forwardVersion, PLATFORM_CLAIMS_SNAPSHOT_SQL as claimsSql} from './platform-upgrade.mjs';
 import {createDatabaseFence, databaseIdentity} from './platform-upgrade-database.mjs';
 import {createCandidateManager} from './platform-upgrade-candidate.mjs';
 import {runMaintenanceUpgrade} from './platform-upgrade-maintenance.mjs';
@@ -52,10 +52,6 @@ export const scanBlockMessage = ({active, stale}, leaseMinutes) => active === 0
   ? null
   : `image admission scans must settle before backup: ${active} active, ${stale} stale beyond ${leaseMinutes}m`;
 const literal = value => "'" + String(value).replaceAll("'", "''") + "'";
-const claimsSql = `SELECT json_build_object('claims_paused',claims_paused,'reason',claims_pause_reason,'drained',true,
-'in_flight',json_build_object('total',(SELECT count(*) FROM jobs WHERE status IN ('claimed','provisioning','running'))),
-'effect_pending_attempts',(SELECT count(*) FROM job_attempt_effects WHERE status='effect_pending'),
-'unknown_effect_attempts',(SELECT count(*) FROM job_attempt_effects WHERE status='unknown')) FROM global_settings WHERE id='global'`;
 // #842: values come from the journaled target, already resolved against the
 // deployment's current registry channel by hostAdapter.release().
 const valuesFor = target => {
