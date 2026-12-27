@@ -328,7 +328,7 @@ export function computeGlobalSkillObservability(
       observed_group_jobs: obsJobs,
       observed_group_pulled_jobs: obsPulled,
       observed_group_pull_rate: pullRate,
-      unpulled_authorized_jobs: Math.max(0, summary.job_counts.authorized_jobs - summary.job_counts.business_skill_pulled_jobs),
+      unpulled_authorized_jobs: summary.stage_breakdown.authorized_without_usage_jobs,
       business_skill_dedup_records: summary.usage_counts.business_skill_dedup_records,
       adopted_jobs: summary.funnel.adopted_jobs,
       unhelpful_count: unhelpfulCount,

@@ -1059,3 +1059,74 @@ test("全局跨项目聚合：4 档拉取率分桶、按未拉取拖累排序、
     await app.close();
   }
 });
+
+test("全局 unpulled_authorized_jobs 复用逐任务口径，不受非授权拉取记录抵消", () => {
+  const projA = "00000000-0000-4000-8000-0000000000a1";
+  const projB = "00000000-0000-4000-8000-0000000000b1";
+  const authSnapshot = { platform_tools: ["search_skills", "pull_skill"] };
+  const pullOnlySnapshot = { platform_tools: ["pull_skill"] };
+  const mkJob = (id: string, snapshot: Record<string, unknown>) => ({
+    id,
+    type: "explore",
+    transcript_uri: `evidence://${id}`,
+    agent_snapshot_json: snapshot,
+  });
+  const aAuth1 = mkJob("a-auth-1", authSnapshot);
+  const aAuth2 = mkJob("a-auth-2", authSnapshot);
+  const aPullOnly1 = mkJob("a-pull-1", pullOnlySnapshot);
+  const aPullOnly2 = mkJob("a-pull-2", pullOnlySnapshot);
+  const bAuth1 = mkJob("b-auth-1", authSnapshot);
+  const mkUsage = (jobId: string): ObservabilityUsageInput => ({
+    job_id: jobId,
+    attempt_id: `att-${jobId}`,
+    selector: "official:sqli",
+    content_sha256: "b".repeat(64),
+    feedback_json: null,
+  });
+
+  const result = computeGlobalSkillObservability({
+    samplingSnapshotAt: "2026-12-27T00:00:00.000Z",
+    filters: {},
+    liveReadable: true,
+    globalExternalSourceCount: 1,
+    globalExternalModuleCount: 1,
+    globalExternalEntries: [
+      { selector: "official:sqli", displayName: "SQL 注入", sourceName: "Official", sourceKind: "external" },
+    ],
+    projects: [
+      {
+        id: projA,
+        name: "Project-A",
+        projectSkillCount: 0,
+        projectMemoryCount: 0,
+        externalSourceCount: 1,
+        externalModuleCount: 1,
+        catalogEntries: [],
+        jobs: [aAuth1, aAuth2, aPullOnly1, aPullOnly2],
+        usages: [mkUsage(aPullOnly1.id), mkUsage(aPullOnly2.id)],
+        auditEvidence: [],
+      },
+      {
+        id: projB,
+        name: "Project-B",
+        projectSkillCount: 0,
+        projectMemoryCount: 0,
+        externalSourceCount: 1,
+        externalModuleCount: 1,
+        catalogEntries: [],
+        jobs: [bAuth1],
+        usages: [],
+        auditEvidence: [],
+      },
+    ],
+  });
+
+  const parsed = GlobalSkillObservabilitySummarySchema.parse(result);
+  assert.equal(parsed.project_summaries[0]!.project_id, projA);
+  assert.equal(parsed.project_summaries[0]!.unpulled_authorized_jobs, 2);
+  assert.equal(parsed.project_summaries[1]!.project_id, projB);
+  assert.equal(parsed.project_summaries[1]!.unpulled_authorized_jobs, 1);
+  const sumUnpulled = parsed.project_summaries.reduce((acc, p) => acc + p.unpulled_authorized_jobs, 0);
+  assert.equal(sumUnpulled, parsed.stage_breakdown.authorized_without_usage_jobs);
+  assert.equal(parsed.stage_breakdown.authorized_without_usage_jobs, 3);
+});

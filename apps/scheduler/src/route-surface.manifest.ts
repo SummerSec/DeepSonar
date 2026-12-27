@@ -522,10 +522,10 @@ GET /schema.md
 GET /shared-assets/{id}
 GET /shared-assets/{id}/content
 GET /shared-assets/{id}/preview
-GET /tasks/{canvasId}/retry-availability
 GET /skill-observability
 GET /skill-sources
 GET /skill-sources/{id}
+GET /tasks/{canvasId}/retry-availability
 GET /tokens
 GET /traffic-audit
 GET /traffic-audit/facets
