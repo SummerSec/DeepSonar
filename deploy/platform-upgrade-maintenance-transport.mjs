@@ -105,22 +105,28 @@ export function createMaintenanceTransport({
   archiveTimeoutMs = DEFAULT_ARCHIVE_STREAM_TIMEOUT_MS,
 }) {
   const spawnImpl = injectedSpawn ?? spawn;
-  const run = injectedRun ?? ((args, input, env = commandEnv, allowed = [0]) => {
-    const result = spawnSync(dockerBinary, args, {input, env, maxBuffer: STDOUT_LIMIT, timeout: 600_000});
+  const run = injectedRun ?? ((args, input, env = commandEnv, allowed = [0], timeoutMs = 600_000) => {
+    const result = spawnSync(dockerBinary, args, {input, env, maxBuffer: STDOUT_LIMIT, timeout: Math.min(timeoutMs, 600_000)});
     // #845: the exit status decides the outcome; EPIPE after a successful child
     // (podman) must not be reported as a failed upgrade step.
     if (isRunFailure(result, allowed)) throw new Error(runFailureMessage(args, result));
     return allowed.length > 1 ? {stdout: result.stdout, status: result.status} : result.stdout;
   });
   const dc = (args, input, env = commandEnv) => run([...compose, ...args], input, env);
-  const pgContainer = () => {
-    const id = dc(['ps', '-q', 'postgres']).toString().trim();
+  const pgContainer = remainingMs => {
+    const id = run([...compose, 'ps', '-q', 'postgres'], undefined, commandEnv, [0], remainingMs?.()).toString().trim();
     if (!/^[a-f0-9]{12,64}$/.test(id)) throw new Error('expected one running PostgreSQL container');
     return id;
   };
-  const invoke = ({image, connection, args, payload, allowed = [0]}) => run(['run', '--rm', '-i', '--network', `container:${pgContainer()}`, '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=64', '--memory=512m', '--entrypoint=node', image, ...args], JSON.stringify({...payload, connection: {host: '127.0.0.1', port: 5432, ...connection}}), commandEnv, allowed);
-  const rows = async ({image, role, password, database, port = 5432, sql}) => {
-    const output = invoke({image, connection: {username: role, password, database, port}, args: ['-e', SQL_PROGRAM], payload: {sql}});
+  const invoke = ({image, connection, args, payload, allowed = [0], remainingMs}) => {
+    const container = pgContainer(remainingMs);
+    const input = JSON.stringify({...payload, connection: {host: '127.0.0.1', port: 5432, ...connection}});
+    return run(['run', '--rm', '-i', '--network', `container:${container}`, '--read-only', '--cap-drop=ALL',
+      '--security-opt=no-new-privileges', '--pids-limit=64', '--memory=512m', '--entrypoint=node', image, ...args],
+      input, commandEnv, allowed, remainingMs?.());
+  };
+  const rows = async ({image, role, password, database, port = 5432, sql, remainingMs}) => {
+    const output = invoke({image, connection: {username: role, password, database, port}, args: ['-e', SQL_PROGRAM], payload: {sql}, remainingMs});
     const value = JSON.parse(output.toString());
     if (!Array.isArray(value)) throw new Error('invalid maintenance SQL response');
     return value;

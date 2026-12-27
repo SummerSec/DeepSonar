@@ -24,6 +24,15 @@ test('private durable state rejects broadly readable credentials and supports re
   } finally {await rm(directory, {recursive: true, force: true});}
 });
 
+test('maintenance transport passes the remaining drain budget to the actual child process', async () => {
+  const transport = createMaintenanceTransport({
+    compose: ['-e', 'setTimeout(() => process.exit(1), 3000)'],
+    commandEnv: process.env,
+    dockerBinary: process.execPath,
+  });
+  await assert.rejects(transport.rows({image: 'unused', sql: 'SELECT 1', remainingMs: () => 100}), /ETIMEDOUT/);
+});
+
 test('SQL credentials and SQL stay on stdin, target transport is confined to PostgreSQL network', async () => {
   const calls = [], password = 'secret-never-in-argv', sql = "SELECT 'private-query'";
   const transport = createMaintenanceTransport({compose: ['compose', '-p', 'fixture'], commandEnv: {}, run: (args, input, env) => {

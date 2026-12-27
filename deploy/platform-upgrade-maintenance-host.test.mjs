@@ -498,6 +498,7 @@ async function pauseAndDrainFixture(t, {
   scansForSql = () => ({active: 0, stale: 0}),
   drainTimeoutMs = 500,
   drainIntervalMs = 10,
+  onTimedCommand,
 } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'maintenance-pause-drain-'));
   const previousToken = process.env.DEEPSONAR_ADMIN_TOKEN;
@@ -551,7 +552,11 @@ async function pauseAndDrainFixture(t, {
 
   let sqlClaimsPolls = 0;
   let sqlScanPolls = 0;
-  const run = (args, input) => {
+  // Exclude real filesystem/ACL latency from the simulated command budget.
+  let elapsedMs = 0;
+  const advance = ms => { elapsedMs += ms; };
+  const run = (args, input, _env, _allowed, timeoutMs) => {
+    if (timeoutMs !== undefined) onTimedCommand?.({timeoutMs, advance});
     if (args.includes('ps')) return Buffer.from('a'.repeat(64));
     const {sql} = JSON.parse(input);
     // Force unfenced branch so pauseAndDrain invokes the live API.
@@ -564,13 +569,13 @@ async function pauseAndDrainFixture(t, {
     if (sql.includes("'claims_paused'")) {
       sqlClaimsPolls += 1;
       const result = claimsForSql
-        ? claimsForSql({poll: sqlClaimsPolls, paused})
+        ? claimsForSql({poll: sqlClaimsPolls, paused, advance})
         : {claims_paused: paused, reason: paused ? 'platform_upgrade' : null, drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0};
       return Buffer.from(JSON.stringify([{value: result}]));
     }
     if (sql.includes('FROM runtime_image_scans')) {
       sqlScanPolls += 1;
-      return Buffer.from(JSON.stringify([{value: JSON.stringify(scansForSql({poll: sqlScanPolls}))}]));
+      return Buffer.from(JSON.stringify([{value: JSON.stringify(scansForSql({poll: sqlScanPolls, advance}))}]));
     }
     throw new Error(`unrecognized query: ${sql}`);
   };
@@ -579,6 +584,8 @@ async function pauseAndDrainFixture(t, {
     api: `http://127.0.0.1:${port}/api/`,
     drainTimeoutMs,
     drainIntervalMs,
+    drainNow: () => elapsedMs,
+    drainSleep: async ms => advance(ms),
     run,
   });
   return {io, state, requests, stats: () => ({sqlClaimsPolls, sqlScanPolls})};
@@ -655,4 +662,57 @@ test('pauseAndDrain preserves existing operator pause without calling legacy pau
   });
   await assert.rejects(io.pauseAndDrain(state), /operator pause must be preserved/);
   assert.deepEqual(requests, ['GET /api/platform/claims']);
+});
+
+test('pauseAndDrain rejects late claims and does not start a scan after expiry', async t => {
+  const {io, state, stats} = await pauseAndDrainFixture(t, {
+    drainTimeoutMs: 40,
+    claimsForSql: ({advance}) => {
+      advance(65);
+      return {claims_paused: true, reason: 'platform_upgrade', drained: true,
+        in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0};
+    },
+  });
+  await assert.rejects(io.pauseAndDrain(state), /drain deadline/);
+  assert.deepEqual(stats(), {sqlClaimsPolls: 1, sqlScanPolls: 0});
+});
+
+test('pauseAndDrain does not poll again when the retry delay consumes the remaining budget', async t => {
+  const {io, state, stats} = await pauseAndDrainFixture(t, {
+    drainTimeoutMs: 40, drainIntervalMs: 10,
+    claimsForSql: ({poll, advance}) => {
+      advance(35);
+      return {claims_paused: true, reason: 'platform_upgrade', drained: true,
+        in_flight: {total: poll === 1 ? 1 : 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0};
+    },
+  });
+  await assert.rejects(io.pauseAndDrain(state), /not safely paused and drained/);
+  assert.deepEqual(stats(), {sqlClaimsPolls: 1, sqlScanPolls: 0});
+});
+
+test('pauseAndDrain rejects a successful scan exactly at the deadline', async t => {
+  const {io, state} = await pauseAndDrainFixture(t, {
+    drainTimeoutMs: 40,
+    scansForSql: ({advance}) => { advance(40); return {active: 0, stale: 0}; },
+  });
+  await assert.rejects(io.pauseAndDrain(state), /drain deadline/);
+});
+
+test('pauseAndDrain shares one shrinking timeout across Compose lookups and SQL containers', async t => {
+  const timeouts = [];
+  const {io, state} = await pauseAndDrainFixture(t, {
+    drainTimeoutMs: 40,
+    onTimedCommand: ({timeoutMs, advance}) => { timeouts.push(timeoutMs); advance(7); },
+  });
+  assert.deepEqual(await io.pauseAndDrain(state), {paused: true});
+  assert.deepEqual(timeouts, [40, 33, 26, 19]);
+});
+
+test('pauseAndDrain skips SQL if Compose lookup uses the entire remaining time', async t => {
+  const {io, state, stats} = await pauseAndDrainFixture(t, {
+    drainTimeoutMs: 40,
+    onTimedCommand: ({advance}) => advance(40),
+  });
+  await assert.rejects(io.pauseAndDrain(state), /drain deadline/);
+  assert.deepEqual(stats(), {sqlClaimsPolls: 0, sqlScanPolls: 0});
 });

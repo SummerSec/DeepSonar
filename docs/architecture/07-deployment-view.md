@@ -5,6 +5,7 @@
 
 部署事实来自 `deploy/` 下的 Compose 文件、运行时包和镜像准入代码。下图省略环境变量值、镜像摘要和密钥，仅保留拓扑和连接方向。
 
+- **维护升级排空（#1905）**：暂停后，[宿主轮询](../../deploy/platform-upgrade-maintenance-host.mjs)按单调时钟计算统一截止时间。定位容器、任务查询和扫描查询共用剩余时间，达到截止时间后不接受成功结果或开启新一轮。[部署说明](../../deploy/README.md#维护升级的前置断言与扫描租约845)列出超时后的续做方式。
 - **普通重启（#1892）**：登录和历史查询可用时，部署仍须等 `/health.ready=true`。默认 Linux 本机 Docker 通过已挂载的引擎套接字读取分层下载进度。显式客户端配置和其他连接沿用 Docker CLI，缺少字节事件时只显示阶段。两条路径共用摘要校验和单次准备的重试预算，见[进度与排障](../runbooks/runtime-image-pull-partial-failure.md)。
 - **不可变平台镜像**：Compose 的 Scheduler、Web、image-admission 服务分别由 Release 同步的完整不可变 digest 引用指定（`DEEPSONAR_SCHEDULER_IMAGE` / `DEEPSONAR_WEB_IMAGE` / `DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/<name>@sha256:...`，#740 P1），部署版本由 `DEEPSONAR_VERSION` 显式声明。`DEEPSONAR_IMAGE_TAG` 已删除，`deploy.sh` / `deploy.ps1` 对旧变量与非 digest 引用 fail closed。
 - **沙箱与运行时镜像分离**：OpenSandbox/Worker 基础服务由 Compose 按摘要固定；Job 运行时镜像须经准入市场并在快照中保存解析后的不可变 digest，二者不可混用。

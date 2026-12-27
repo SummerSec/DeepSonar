@@ -161,26 +161,48 @@ export function maintenanceHostAdapter(options = {}) {
     ? options.scanLeaseMinutes : DEFAULT_SCAN_LEASE_MINUTES;
   // Stale scans are reported, never silently ignored: an operator must still see how
   // many admission rows were abandoned by a dead worker.
-  const unsettledScans = async state => {
+  const unsettledScans = async (state, remainingMs) => {
     const saved = await secrets(state);
-    const value = await adminScalar(state, {database: saved.source.database, sql: `SELECT json_build_object(
+    const value = await adminScalar(state, {database: saved.source.database, remainingMs, sql: `SELECT json_build_object(
 'active', count(*) FILTER (WHERE coalesce(started_at, created_at) > now() - interval '${scanLeaseMinutes} minutes'),
 'stale', count(*) FILTER (WHERE coalesce(started_at, created_at) <= now() - interval '${scanLeaseMinutes} minutes'))::text
 FROM runtime_image_scans WHERE status IN ('claimed','running')`});
     const parsed = JSON.parse(value);
     return {active: Number(parsed?.active ?? 0), stale: Number(parsed?.stale ?? 0)};
   };
-  const checkClaims = async state => {const saved = await secrets(state); const result = await adminScalar(state, {database: saved.source.database, sql: claimsSql}); assertDrained(result);
-    const scans = await unsettledScans(state);
+  const checkClaims = async (state, remainingMs) => {
+    const saved = await secrets(state);
+    const result = await adminScalar(state, {database: saved.source.database, sql: claimsSql, remainingMs});
+    assertDrained(result);
+    remainingMs?.();
+    const scans = await unsettledScans(state, remainingMs);
     const blocked = scanBlockMessage(scans, scanLeaseMinutes);
     if (blocked) throw new Error(blocked);
-    return result;};
+    return result;
+  };
   const drainClaims = async state => {
-    const deadline = Date.now() + (options.drainTimeoutMs ?? 300_000);
+    const now = options.drainNow ?? (() => performance.now());
+    const sleep = options.drainSleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    const deadline = now() + (options.drainTimeoutMs ?? 300_000);
     const intervalMs = options.drainIntervalMs ?? 2000;
+    // A zero spawnSync timeout disables the limit. Never dispatch at expiry.
+    const remainingMs = () => {
+      const left = deadline - now();
+      if (!Number.isFinite(left) || left <= 0) throw new Error('maintenance drain deadline exceeded');
+      return Math.ceil(left);
+    };
     while (true) {
-      try {return await checkClaims(state);} catch (error) {if (Date.now() >= deadline) throw error;}
-      await new Promise(resolve => setTimeout(resolve, Math.min(intervalMs, Math.max(0, deadline - Date.now()))));
+      remainingMs();
+      try {
+        const result = await checkClaims(state, remainingMs);
+        remainingMs();
+        return result;
+      } catch (error) {
+        const left = deadline - now();
+        if (left <= 0) throw error;
+        await sleep(Math.min(intervalMs, Math.ceil(left)));
+        if (now() >= deadline) throw error;
+      }
     }
   };
   const stop = () => dc(['stop', ...services, ...(rendered({}).services.backup ? ['backup'] : [])]);
