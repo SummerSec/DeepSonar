@@ -251,3 +251,123 @@ test("HumanMessageComposer syncs OpenUI form draft and keeps version guards", as
   assert.match(textarea.value, /只读确认连通性（readonly_check）/);
   void dom;
 });
+
+test("HumanMessageComposer disables submit and avoids stale body when optional OpenUI form is cleared", async (t) => {
+  const { root, container, dom } = await renderRoot(t);
+  const { HumanMessageComposer } = await import("./HumanMessageComposer.js");
+  const OPTIONAL_ONLY_FORM = [
+    'root = InterventionForm("补充说明", "如需补充背景，可填写可选备注。", "medium", [note])',
+    'note = TextInput("note", "备注", false, "可选备注", false, 120)',
+  ].join("\n");
+
+  const origJob = api.job;
+  const origSend = api.createCanvasMessage;
+  const sent: Array<{ canvasId: string; payload: CreateCanvasHumanMessage }> = [];
+
+  api.job = (async () => ({
+    job: {
+      id: "job-1",
+      canvas_id: "canvas-1",
+      status: "waiting_human",
+      type: "verify",
+    },
+    human_request: {
+      event_id: BASE_CONTINUATION.id,
+      attempt_id: "att-1",
+      created_at: "2026-12-27T00:00:00Z",
+      current: true,
+      payload: {
+        reason: "如需补充背景，可填写可选备注。",
+        subject: { type: "platform_blocker", kind: "high_risk_action" },
+        guidance: BASE_GUIDANCE,
+        openui_form: OPTIONAL_ONLY_FORM,
+      },
+    },
+    human_continuation: BASE_CONTINUATION,
+  })) as unknown as typeof api.job;
+
+  api.createCanvasMessage = (async (canvasId: string, payload: CreateCanvasHumanMessage) => {
+    sent.push({ canvasId, payload });
+    return {
+      id: payload.message_id,
+      canvas_id: canvasId,
+      target_kind: "request",
+      body: payload.body,
+      status: "planned",
+      attachments: [],
+    } as never;
+  }) as typeof api.createCanvasMessage;
+
+  t.after(() => {
+    api.job = origJob;
+    api.createCanvasMessage = origSend;
+  });
+
+  const jobNode: CanvasNode = {
+    id: "node-job-1",
+    canvas_id: "canvas-1",
+    node_type: "job",
+    title: "验证 SSRF 漏洞",
+    status: "waiting_human",
+    job_id: "job-1",
+    body_json: { job_id: "job-1" },
+    updated_at: "2026-12-27T00:00:00Z",
+  } as unknown as CanvasNode;
+
+  await act(async () => {
+    root.render(createElement(HumanMessageComposer, {
+      canvasId: "canvas-1",
+      projectId: "proj-1",
+      selectedNode: jobNode,
+      jobs: [{ id: "job-1", type: "verify", status: "waiting_human" }],
+      onClose: () => undefined,
+      onSent: () => undefined,
+    }));
+  });
+
+  const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
+  const getInput = () => container.querySelector('input[type="text"]') as HTMLInputElement;
+  const getSendBtn = () => Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
+    .find((b) => b.textContent?.includes("发送消息"))!;
+
+  await act(async () => {
+    setter.call(getInput(), "示例");
+    getInput().dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  assert.equal(getSendBtn().disabled, false);
+
+  await act(async () => {
+    setter.call(getInput(), "示");
+    getInput().dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  await act(async () => {
+    setter.call(getInput(), "");
+    getInput().dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  assert.equal(getSendBtn().disabled, true);
+
+  await act(async () => {
+    getSendBtn().click();
+  });
+  assert.equal(sent.length, 0);
+
+  const textTab = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="tab"]'))
+    .find((b) => b.textContent?.includes("自由文本"))!;
+  await act(async () => { textTab.click(); });
+  const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+  assert.equal(textarea.value, "");
+
+  const formTab = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="tab"]'))
+    .find((b) => b.textContent?.includes("结构化表单"))!;
+  await act(async () => { formTab.click(); });
+  await act(async () => {
+    setter.call(getInput(), "最终确认说明");
+    getInput().dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  assert.equal(getSendBtn().disabled, false);
+  await act(async () => {
+    getSendBtn().click();
+  });
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].payload.body, /备注：最终确认说明/);
+});

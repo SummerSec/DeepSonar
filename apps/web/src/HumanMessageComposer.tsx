@@ -92,7 +92,6 @@ export function HumanMessageComposer({
   const waitingForCurrentRequest = Boolean(targetKind) && (Boolean(activeReplyPurpose && !activeWaiting)
     || Boolean(activeWaiting && (!request.target || !draftRequest || requestChanged))
     || Boolean(matchingIntervention?.pending && (matchingIntervention.detailStatus !== "loaded" || matchingIntervention.detailVersionMatches !== true)));
-  const canSubmit = Boolean(projectId && target && trimmed.length >= 1 && trimmed.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy && !waitingForCurrentRequest);
   const targetTitle = targetKind === "hub" ? "Hub" : targetKind === "job" ? selectedNode?.title ?? "当前运行" : "未选择";
   const currentPayload = activeWaiting ? request.request?.payload : null;
   const rawOpenUIForm = currentPayload?.openui_form ?? matchingIntervention?.openuiForm ?? null;
@@ -111,9 +110,18 @@ export function HumanMessageComposer({
   const [showFormValidation, setShowFormValidation] = useState(false);
   const hasValidOpenUIForm = Boolean(validOpenUIForm && !formInvalid);
   const activeComposerMode = hasValidOpenUIForm ? composerMode : "text";
+  const effectiveBody = activeComposerMode === "form" ? formDraft.formattedBody : body;
+  const effectiveTrimmed = effectiveBody.trim();
+  const canSubmit = Boolean(
+    projectId
+    && target
+    && effectiveTrimmed.length >= 1
+    && effectiveTrimmed.length <= HUMAN_MESSAGE_MAX_LENGTH
+    && !busy
+    && !waitingForCurrentRequest,
+  );
   const handleFormDraftChange = useCallback((draft: HumanFormDraftState) => {
     setFormDraft(draft);
-    if (draft.formattedBody) setBody(draft.formattedBody);
   }, []);
   const handleFormInvalid = useCallback(() => {
     setFormInvalid(true);
@@ -179,7 +187,7 @@ export function HumanMessageComposer({
       const created = await api.createCanvasMessage(canvasId, {
         message_id: messageId,
         target,
-        body: trimmed,
+        body: effectiveTrimmed,
         attachment_version_ids: versionIds,
       });
       if (!mountedRef.current) return;

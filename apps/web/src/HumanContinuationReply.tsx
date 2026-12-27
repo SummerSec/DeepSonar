@@ -68,7 +68,6 @@ export function HumanContinuationReply({ continuation, canvasId, canReply, openu
 
   const handleDraftChange = useCallback((draft: HumanFormDraftState) => {
     setFormDraft(draft);
-    if (draft.formattedBody) setBody(draft.formattedBody);
   }, []);
 
   const handleInvalidForm = useCallback(() => {
