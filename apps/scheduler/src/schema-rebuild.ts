@@ -15,7 +15,11 @@ import { assertOwnedSequencesAligned, preparePublicSearchPath, reconcileOwnedSeq
 import { SCHEMA_VERSION } from "./schema-version.js";
 import { capturePublicAcl, restorePublicSchemaAcl, restorePublicObjectAcl } from "./schema-rebuild-acl.js";
 import { DEEPSONAR_SKILLS_SOURCE_ID, OFFICIAL_SKILL_SOURCE_ID } from "./domains/skill-source/official-catalog.js";
-import { GATEWAY_USAGE_AWAITING_EXISTS_SQL } from "./domains/job-attempt/gateway-usage-evidence.js";
+import {
+  GATEWAY_USAGE_AWAITING_EXISTS_SQL,
+  GATEWAY_USAGE_AWAITING_REQUIRED_EFFECT_COLUMNS,
+  GATEWAY_USAGE_AWAITING_REQUIRED_LEDGER_COLUMNS,
+} from "./domains/job-attempt/gateway-usage-evidence.js";
 import { warnSwallowedError } from "./safe-error-log.js";
 
 const execFileAsync = promisify(execFile);
@@ -215,7 +219,10 @@ async function readSchemaVersion(db: MigrationConnection): Promise<number | null
   return meta && Number.isInteger(meta.version) ? meta.version : null;
 }
 
-async function readActiveJobs(db: MigrationConnection): Promise<RebuildPlan["activeJobs"]> {
+async function readActiveJobs(
+  db: MigrationConnection,
+  sourceColumns: Map<string, { columns: Set<string>; identity: Set<string> }>,
+): Promise<RebuildPlan["activeJobs"]> {
   const [exists] = await db<CountRow>`
     SELECT count(*)::int AS count
     FROM information_schema.tables
@@ -225,9 +232,17 @@ async function readActiveJobs(db: MigrationConnection): Promise<RebuildPlan["act
   const [requests] = await db<CountRow>`SELECT count(*)::int AS count FROM information_schema.tables
     WHERE table_schema='public' AND table_name='human_requests'`;
   if (requests?.count) {
-    const [usageLedger] = await db<CountRow>`SELECT count(*)::int AS count FROM information_schema.tables
-      WHERE table_schema='public' AND table_name='job_usage_ledger'`;
-    const effectBlockerSql = usageLedger?.count
+    const ledgerCols = sourceColumns.get("job_usage_ledger")?.columns;
+    const effectCols = sourceColumns.get("job_attempt_effects")?.columns;
+    const jobCols = sourceColumns.get("jobs")?.columns;
+    const hasUsageLedger = Boolean(
+      ledgerCols
+      && effectCols
+      && jobCols?.has("project_id")
+      && GATEWAY_USAGE_AWAITING_REQUIRED_LEDGER_COLUMNS.every((column) => ledgerCols.has(column))
+      && GATEWAY_USAGE_AWAITING_REQUIRED_EFFECT_COLUMNS.every((column) => effectCols.has(column)),
+    );
+    const effectBlockerSql = hasUsageLedger
       ? `SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND e.status<>'settled' AND NOT ${GATEWAY_USAGE_AWAITING_EXISTS_SQL}`
       : `SELECT 1 FROM job_attempt_effects WHERE job_id=j.id AND status<>'settled'`;
     return db.unsafe(`SELECT j.id::text,j.status,j.type FROM jobs j
@@ -268,7 +283,7 @@ export async function planSchemaRebuild(
   const sourceColumns = await readColumnMap(db, "public");
   assertRetiredQueueSource(sourceColumns, expected);
   const currentVersion = await readSchemaVersion(db);
-  const activeJobs = await readActiveJobs(db);
+  const activeJobs = await readActiveJobs(db, sourceColumns);
   const sourceSet = new Set(sourceTables);
   const targetNames = [...expected.keys()];
   const droppedTables = sourceTables.filter((table) => !expected.has(table) && table !== "schema_migrations");

@@ -11,6 +11,31 @@ export const GATEWAY_USAGE_AWAITING_SOURCES = new Set([
   "gateway_stream",
 ]);
 
+/** GATEWAY_USAGE_AWAITING_EXISTS_SQL 依赖的账本列（Schema 76 之前历史库缺 job_token_id）。 */
+export const GATEWAY_USAGE_AWAITING_REQUIRED_LEDGER_COLUMNS = [
+  "attempt_id",
+  "effect_id",
+  "job_id",
+  "project_id",
+  "job_token_id",
+  "request_no",
+  "settlement_status",
+  "source",
+  "workload",
+] as const;
+
+/** GATEWAY_USAGE_AWAITING_EXISTS_SQL 依赖的效果表列。 */
+export const GATEWAY_USAGE_AWAITING_REQUIRED_EFFECT_COLUMNS = [
+  "attempt_id",
+  "effect_id",
+  "job_id",
+  "effect_kind",
+  "status",
+  "intent_json",
+  "resource_identity_json",
+  "settlement_json",
+] as const;
+
 /** e 是效果，l 是网关账本。仅识别已返回失败且用量待核实的请求（静态 SQL 片段供 unsafe 与模板共用）。 */
 export const GATEWAY_USAGE_AWAITING_VERIFICATION_SQL = `COALESCE(e.status='unknown' AND e.effect_kind='gateway_model_request'
     AND e.settlement_json->>'result'='unknown_effect'
