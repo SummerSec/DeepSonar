@@ -275,6 +275,11 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
         retention_days: 90,
         retention_action: "archive",
       })),
+      task_reports: history.task_reports.map((row) => ({
+        ...(row as Record<string, unknown>),
+        openui_uri: null,
+        openui_sha256: null,
+      })),
     };
 
     // 3. 只读 plan：确认 v97 → v99 新增知识人工评审与目标自动补位表、精确退役旧手工自动化三表，不改历史。
