@@ -2091,6 +2091,7 @@ export type RoleConfigInput = {
   subagents: Record<string, unknown>[];
   /** 本角色平台工具开关；未声明的合法工具默认启用。 */
   platform_tools: PlatformToolConfig;
+  instructions_mode?: "append" | "replace";
   instructions_markdown?: string | null;
   /** 只能引用服务端可信镜像目录，不是任意 OCI 地址 */
   runtime_image_key?: string | null;
@@ -2119,7 +2120,14 @@ export interface RoleConfigView {
   mcps_json: Record<string, unknown>[];
   subagents_json: Record<string, unknown>[];
   platform_tools_json: PlatformToolConfig;
+  instructions_mode?: "append" | "replace";
   instructions_markdown: string | null;
+  builtin_instructions_markdown?: string | null;
+  builtin_instructions_sha256?: string | null;
+  acknowledged_builtin_sha256?: string | null;
+  acknowledged_builtin_markdown?: string | null;
+  has_builtin_update?: boolean;
+  effective_instructions_markdown?: string | null;
   runtime_image_key: string | null;
   sandbox_limits_json: SandboxLimitsOverride;
   runtime_knobs_json?: RuntimeKnobOverride;
@@ -3189,6 +3197,10 @@ export const api = {
     send<RoleConfigView>("PUT", `/projects/${projectId}/role-configs/${roleId}`, body),
   deleteProjectRoleConfig: (projectId: string, roleId: string) =>
     send<{ ok: boolean }>("DELETE", `/projects/${projectId}/role-configs/${roleId}`),
+  acknowledgeRoleConfigBuiltin: (roleConfigId: string) =>
+    send<RoleConfigView>("POST", `/role-configs/${roleConfigId}/acknowledge-builtin`),
+  resetRoleConfigInstructions: (roleConfigId: string) =>
+    send<RoleConfigView>("POST", `/role-configs/${roleConfigId}/reset-instructions`),
   /** 任务报告（§8）：404 返回服务端完成门阻塞原因 */
   canvasReport: (canvasId: string) => getTaskReport(`/canvases/${canvasId}/report`),
   canvasReports: (canvasId: string) => get<TaskReport[]>(`/canvases/${canvasId}/reports`),
