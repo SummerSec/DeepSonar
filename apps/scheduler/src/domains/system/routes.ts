@@ -1,3 +1,4 @@
+import { actorHasScope, type Actor } from "../../auth.js";
 import type { FastifyInstance } from "fastify";
 import { renderMetrics } from "../../metrics.js";
 import { observeQuantileBucketSeconds, observeThresholdCounts } from "../../metrics.js";
@@ -78,8 +79,17 @@ export function registerSystemRoutes(
   });
 
   // Liveness stays HTTP 200 while startup images are preparing or retrying.
-  app.get("/health", async () => {
+  app.get("/health", async () => health());
+  app.get("/health/startup", async (req, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    if (!req.actor) return reply.code(401).send({ error: "需要登录" });
+    return health(req.actor);
+  });
+
+  async function health(actor?: Actor) {
     const runtimeImages = (dependencies.runtimeImageStatus ?? runtimeImageWarmupStatus)();
+    const { progress, ...summary } = runtimeImages;
+    const canReadImages = actor && !actor.projectId && actorHasScope(actor, "images:read");
     const dispatcher = (dependencies.dispatcherStatus ?? dispatcherRuntimeStatus)();
     const officialTrustWarnings = await Promise.resolve(
       (dependencies.officialImageWarnings ?? defaultOfficialImageWarnings)(),
@@ -105,8 +115,13 @@ export function registerSystemRoutes(
       version: resolveProductVersion(),
       git_revision: resolveGitRevision(),
       runtime_images: {
-        ...runtimeImages,
-        official_trust_warnings: officialTrustWarnings,
+        ...summary,
+        ...(progress && {
+          error: canReadImages ? summary.error : null,
+          ...(actor && { progress: canReadImages ? progress
+            : { ...progress, image: null, version: null, failure: null } }),
+        }),
+        official_trust_warnings: !runtimeImages.ready && !canReadImages ? [] : officialTrustWarnings,
       },
       dispatcher,
       concurrency_limits: concurrencyLimits,
@@ -136,5 +151,5 @@ export function registerSystemRoutes(
       },
       ts: Date.now(),
     };
-  });
+  }
 }

@@ -170,6 +170,18 @@ if (!testDatabaseUrl) {
       assert.equal((await inject("GET", `/reports/${otherReportId}/markdown`, ownRead)).statusCode, 403, "cross-project report must be denied");
       assert.equal((await inject("GET", `/canvases/${otherCanvasId}/report`, ownRead)).statusCode, 403, "canvas ownership remains enforced");
 
+      const { startupConsoleFixture } = await import("./startup-console.fixture.js");
+      const warming = await startupConsoleFixture();
+      try {
+        const url = `/reports/${ownReportId}/markdown`;
+        assert.equal((await warming.inject({ url })).statusCode, 401);
+        assert.equal((await warming.inject({ url, headers: ownWrongScope })).statusCode, 403);
+        assert.equal((await warming.inject({ url, headers: ownRead })).payload, markdown);
+        const cross = await warming.inject({ url: `/reports/${otherReportId}/markdown`, headers: ownRead });
+        assert.equal(cross.statusCode, 403);
+        assert.doesNotMatch(cross.payload, /# other/);
+      } finally { await warming.close(); }
+
       const noAuthRetry = await inject("POST", `/canvases/${ownCanvasId}/report/retry`, ownRead);
       assert.equal(noAuthRetry.statusCode, 403, "tasks:read cannot retry");
       const controlRetry = await inject("POST", `/canvases/${ownCanvasId}/report/retry`, ownControl);

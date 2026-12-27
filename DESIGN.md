@@ -319,6 +319,7 @@ pending → claimed → provisioning → running → succeeded
   - 镜像须来自已准入市场、按不可变 digest 执行；第三方经 `apps/image-admission` 扫描批准。基础镜像 CLI/OM npm closure、Debian 快照与原生资产按固定摘要冻结构建（[ADR 0018](docs/architecture/adr/0018-frozen-base-build-inputs.md)）；DSH/Pi OM 启动前核对镜像内治理代码（[#979](docs/RUNTIME_IMAGE_GOVERNANCE_979.md)）。官方目录 `versions[].tools` 同步写入 `runtime_image_versions.tools_json`（空输入不覆盖已有非空清单），本地采纳与本地官方登记采用零进程 `docker create/cp/rm` 有界 tar 提取与权威摘要校验（[`runtime-image-local-inspection.ts`](apps/scheduler/src/runtime-image-local-inspection.ts)），并经 `list_available_runtime_images` 按需透出工具名而不提前写入首轮提示词（#1815）。
   - 退休镜像由共享精确 key 策略阻断回流、登记、启用与新执行，历史快照不改写（[#952/#964](docs/DEPRECATIONS.md#软件拒绝边界9642026-11-07-核对)）。
   - 每个官方镜像须携带覆盖全部可见工具的离线手册 `/opt/deepsonar/manuals/index.json`（仅作操作资料，不扩权）；`deepsonar-mobile` 默认 `rust-asc` CLI（[RUNTIME_TEST_TOOLCHAINS.md](docs/RUNTIME_TEST_TOOLCHAINS.md)）。
+  - 普通重启的登录、历史查询与调度分开就绪（[#1892 启动路径](docs/architecture/06-runtime-view.md#普通重启与维护启动nfr-ops-001)）。升级维护和身份失配时继续关闭业务入口。
   - `deploy.sh` / `deploy.ps1` 成功门须核对入口健康 JSON 的 `ok=true` 与 `ready=true`（#726）；镜像拉取与远端节点对账如实记录 `attempts` / `unsupported`（[runbook](docs/runbooks/runtime-image-pull-partial-failure.md)）。
 
 **受治理断点续做（#1181）**：只写续做审计不能授权执行。Dispatcher 在分配凭据或启动沙箱前拒绝仅有审计的后继。

@@ -693,7 +693,7 @@ const OPS: Op[] = [
             type: "string",
             description: "运行中 scheduler 的 git revision（DEEPSONAR_GIT_REVISION / OPENCONTAINERS_IMAGE_REVISION）；用于对照目标 commit 是否已部署生效（#636）",
           },
-          runtime_images: { type: "object", additionalProperties: true },
+          runtime_images: { type: "object", additionalProperties: true, description: "启动镜像状态 status、轮次 attempt、总数 required、retry_at。详细进度见 GET /health/startup。" },
           dispatcher: { type: "object", additionalProperties: true },
           concurrency_limits: {
             type: ["object", "null"],
@@ -721,6 +721,11 @@ const OPS: Op[] = [
         },
       },
     },
+  },
+  {
+    method: "get", path: "/health/startup", scope: "tasks:read", tags: ["Meta"],
+    summary: "控制台健康状态与运行环境准备进度",
+    description: "返回正常健康响应及 runtime_images.progress（completed、stage、pull_attempt、downloaded_bytes、total_bytes）。未知字节数为 null。仅平台级 images:read 主体可见 image、version 和 failure。维护期返回 503。",
   },
   { method: "get", path: "/openapi.json", summary: "OpenAPI 3 JSON schema", scope: null, tags: ["Meta"] },
   { method: "get", path: "/schema", summary: "API schema（默认 OpenAPI JSON；?format=markdown 返回 Markdown）", scope: null, tags: ["Meta"] },
@@ -4600,7 +4605,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         "403": { description: "权限不足", content: { "application/json": { schema: ErrorSchema } } },
         "404": { description: "不存在", content: { "application/json": { schema: ErrorSchema } } },
         "409": { description: "冲突", content: { "application/json": { schema: ErrorSchema } } },
-        "503": { description: "维护模式拒绝业务访问（PLATFORM_MAINTENANCE）；GET /health 返回维护状态", content: { "application/json": { schema: ErrorSchema } } },
+        "503": { description: "维护时拒绝业务访问（PLATFORM_MAINTENANCE），普通重启准备期间仅开放会话和已列明的历史查询（其余返回 RUNTIME_WARMING_UP）", content: { "application/json": { schema: ErrorSchema } } },
         ...Object.fromEntries(Object.entries(declaredResponses).filter(([status]) => status !== successStatus)),
       },
     };

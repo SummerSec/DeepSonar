@@ -1,6 +1,7 @@
 /**
  * Runtime image docker pull + digest-fixed ensure with unified retry budget (#724).
  */
+import { localProgressSocket, pullWithProgress, type PullProgress } from "./runtime-image-progress.js";
 import { spawn } from "node:child_process";
 import { inspectLocalRuntimeImage } from "./runtime-image-local-inspection.js";
 import {
@@ -25,6 +26,7 @@ import {
 import { RuntimeImageNotReadyError } from "./runtime-image-errors.js";
 
 export type RuntimeImagePullOptions = {
+  onProgress?: (progress: PullProgress) => void;
   timeoutSec?: number;
   sizeBytes?: number | null;
 };
@@ -33,8 +35,18 @@ function pullRuntimeImage(imageRef: string, options: RuntimeImagePullOptions = {
   const resolved = resolveRuntimeImagePullTimeoutSec({ sizeBytes: options.sizeBytes ?? null });
   const timeoutSec = options.timeoutSec ?? resolved.timeout_sec;
   const timeoutMs = Math.max(1, Math.round(timeoutSec * 1000));
+  const socket = options.onProgress && localProgressSocket();
+  if (socket && options.onProgress) return pullWithProgress(socket, imageRef, timeoutMs, options.onProgress);
   return new Promise((resolve, reject) => {
-    const child = spawn("docker", ["pull", imageRef], { shell: false, stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+    const child = spawn("docker", ["pull", imageRef], { shell: false, stdio: ["ignore", options.onProgress ? "pipe" : "ignore", "pipe"], windowsHide: true });
+    if (options.onProgress) {
+      // Non-interactive clients may emit only phase changes, without byte counters.
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (/Extracting|Verifying Checksum/.test(chunk.toString())) options.onProgress?.({
+          stage: chunk.includes("Extracting") ? "extracting" : "verifying", downloaded_bytes: null, total_bytes: null,
+        });
+      });
+    }
     let stderr = "";
     const capture = (chunk: Buffer | string) => {
       if (Buffer.byteLength(stderr, "utf8") >= RUNTIME_IMAGE_PULL_MAX_ERROR_BYTES) return;
@@ -282,6 +294,7 @@ async function ensureRuntimeImageAvailableOnce(
   imageRef: string,
   expectedDigest: string,
   dependencies: RuntimeImageEnsureDependencies,
+  report?: (progress: PullProgress, attempt: number) => void,
 ): Promise<RuntimeImagePreparationResult> {
   let inspection = await inspectFrozenDigest(imageRef, expectedDigest, dependencies);
   if (localRuntimeImageMatchesRef(inspection, imageRef, expectedDigest)) {
@@ -317,7 +330,13 @@ async function ensureRuntimeImageAvailableOnce(
     if (candidate !== imageRef) fallbackAttempted = true;
     const started = Date.now();
     try {
-      await dependencies.pull(candidate, pullOptions);
+      const attempt = attempts;
+      let last: PullProgress = { stage: "downloading", downloaded_bytes: null, total_bytes: null };
+      report?.(last, attempt);
+      await dependencies.pull(candidate, report ? {
+        ...pullOptions, onProgress: update => { last = update; report(update, attempt); },
+      } : pullOptions);
+      report?.({ ...last, stage: "verifying" }, attempt);
       const durationMs = Date.now() - started;
       if (sizeBytes != null) recordRuntimeImagePullSpeed(sizeBytes, durationMs);
       logRuntimeImagePullAttempt({
@@ -398,6 +417,7 @@ async function ensureRuntimeImageAvailableOnce(
 export async function prepareRuntimeImage(
   imageRef: string,
   dependencies: RuntimeImageEnsureDependencies = defaultRuntimeImageEnsureDependencies(),
+  report?: (progress: PullProgress, attempt: number) => void,
 ): Promise<RuntimeImagePreparationResult> {
   const normalizedRef = imageRef.trim();
   const expectedDigest = immutableDigest(normalizedRef);
@@ -405,7 +425,7 @@ export async function prepareRuntimeImage(
 
   const existing = runtimeImageEnsureInFlight.get(normalizedRef);
   if (existing) return existing;
-  const operation = ensureRuntimeImageAvailableOnce(normalizedRef, expectedDigest, dependencies);
+  const operation = ensureRuntimeImageAvailableOnce(normalizedRef, expectedDigest, dependencies, report);
   runtimeImageEnsureInFlight.set(normalizedRef, operation);
   try {
     return await operation;

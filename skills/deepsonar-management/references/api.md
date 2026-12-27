@@ -45,6 +45,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
+| GET | /health/startup | tasks:read | 控制台健康与运行环境准备进度，镜像名称、版本与失败分类仅平台级 images:read 可见，维护期间返回 503 |
 | GET | /health | 豁免 | 存活检查 `{ok, ready, version, runtime_images, dispatcher, ts}`；`version` 只来自 `DEEPSONAR_VERSION`；warmup/dispatcher 未就绪时仍 200 且 `ready=false` |
 | GET | /openapi.json | 豁免 | OpenAPI 3.0.3 完整文档 |
 | GET | /schema | 豁免 | `?format=openapi`（默认）/ `summary` / `markdown` |

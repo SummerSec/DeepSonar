@@ -374,7 +374,7 @@ test("#969 real quick-start preflight shows safe model conflicts without creatin
   api.authStatus = async () => ({ ...authStatus, auth_required: false });
   api.health = async () => ({
     ok: true, ready: true, version: "fixture", ts: 0,
-    runtime_images: { status: "ready", error: null, retry_at: null },
+    runtime_images: { status: "ready", required: 0, attempt: 1, error: null, retry_at: null },
     dispatcher: { enabled: true, started_at: null },
     opensandbox: { level: "skipped", domain: "", ready: true },
   });

@@ -1619,10 +1619,8 @@ export async function runRuntimeImagePreparationTask(
       } catch (error) {
         item.status = "failed";
         item.error = sanitizeRuntimeImageError(error) || "runtime image preparation failed";
-        const meta = error as { failure_class?: string; attempts?: number; retry_count?: number; timeout_budget_sec?: number };
-        item.failure_class = typeof meta.failure_class === "string"
-          ? meta.failure_class
-          : classifyRuntimeImagePullFailure(error);
+        const meta = error as { attempts?: number; retry_count?: number; timeout_budget_sec?: number };
+        item.failure_class = classifyRuntimeImagePullFailure(error);
         item.error_code = error instanceof RuntimeImageRetiredError ? error.code : item.failure_class === "digest_missing"
           ? "digest_missing"
           : item.failure_class === "auth"
@@ -1907,12 +1905,12 @@ async function lookupStartupRuntimeImageMeta(
 
 /** Startup warmup also prepares the shared-assets helper so the first Job is not inspect-miss. */
 export function withSharedAssetsHelperRef(
-  refs: Array<{ image_ref: string; image_key?: string | null }>,
+  refs: Array<{ image_ref: string; image_key?: string | null; image_version?: string | null }>,
   helperImage = config.sharedAssets.helperImage,
-): Array<{ image_ref: string; image_key?: string }> {
+): Array<{ image_ref: string; image_key?: string; image_version?: string }> {
   const mapped = refs.map((item) => ({
     image_ref: item.image_ref,
-    ...(item.image_key ? { image_key: item.image_key } : {}),
+    ...(item.image_key ? { image_key: item.image_key } : {}), ...(item.image_version ? { image_version: item.image_version } : {}),
   }));
   const helper = helperImage.trim();
   if (!helper || !(immutableDigest(helper) || localImageDigest(helper))) return mapped;

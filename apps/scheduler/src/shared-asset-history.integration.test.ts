@@ -90,6 +90,25 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
   const original = Buffer.from("原件第一版");
   const file = await putFile("notes/review.txt", original);
   const ref = await attach(file.version);
+  await t.test("启动准备中仍按项目与当前资料权限读取原附件", async () => {
+    const { startupConsoleFixture } = await import("./startup-console.fixture.js");
+    const warming = await startupConsoleFixture();
+    try {
+      const limited = await token(project, ["tasks:read", "assets:read"]);
+      const url = ref.path + "/content";
+      assert.equal((await warming.inject({ url })).statusCode, 401);
+      assert.deepEqual((await warming.inject({ url, headers: limited })).rawPayload, original);
+      await sql`UPDATE api_tokens SET scopes=${["tasks:read"]} WHERE project_id=${project} AND NOT ('assets:write'=ANY(scopes))`;
+      for (const headers of [limited, outsider]) {
+        for (const kind of ["preview", "content"]) {
+          const denied = await warming.inject({ url: ref.path + "/" + kind, headers });
+          assert.equal(denied.statusCode, 403);
+          assert.ok(!denied.rawPayload.includes(original));
+        }
+      }
+    } finally { await warming.close(); }
+  });
+
   const secondCanvas = randomUUID(), secondNode = randomUUID(), secondJob = randomUUID(), secondMessage = randomUUID();
   await sql`INSERT INTO canvases(id,project_id,title) VALUES (${secondCanvas},${project},'第二份归档')`;
   await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)

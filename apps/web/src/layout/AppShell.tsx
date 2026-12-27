@@ -34,7 +34,7 @@ import { useAuth } from "../auth";
 import { resolveRailAuthPresentation } from "../auth-status";
 import { DeepSonarMark } from "../components/DeepSonarMark";
 import { canAccessAnyScope } from "../permissions";
-import { formatHealthOpenSandbox, healthOpenSandboxDegraded, type HealthOpenSandbox } from "../health-status";
+import { warmupNotice, type WarmupHealth, formatHealthOpenSandbox, healthOpenSandboxDegraded, type HealthOpenSandbox } from "../health-status";
 import { formatHealthVersion, githubReleaseUrlForVersion } from "../product-version";
 import { platformClaimsBanner, type PlatformClaimsStatus } from "../platform-claims";
 import { platformUpdatePrompt, type PlatformUpdateStatus } from "../platform-updates";
@@ -191,19 +191,27 @@ function MainNav({ projectId, onNavigate }: { projectId?: string; onNavigate?: (
 }
 
 function useSchedulerHealth() {
+  const { me } = useAuth();
+  const [images, setImages] = useState<WarmupHealth | null>(null);
   const [version, setVersion] = useState<string | null>(null);
   const [openSandbox, setOpenSandbox] = useState<HealthOpenSandbox | null>(null);
   useEffect(() => {
     let cancelled = false;
+    setImages(null);
+    let latest = 0;
+    let applied = 0;
     const tick = () => {
-      api.health()
+      const sequence = ++latest;
+      api.health(canAccessAnyScope(me, ["tasks:read"]))
         .then((health) => {
-          if (cancelled) return;
+          if (cancelled || sequence <= applied) return;
+          applied = sequence;
+          setImages(health.runtime_images ?? null);
           setVersion(formatHealthVersion(health.version));
           setOpenSandbox(health.opensandbox ?? null);
         })
         .catch(() => {
-          if (!cancelled) setVersion((current) => current);
+          if (!cancelled && sequence > applied) { applied = sequence; setImages(null); }
         });
     };
     tick();
@@ -212,8 +220,8 @@ function useSchedulerHealth() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, []);
-  return { version, openSandbox };
+  }, [me]);
+  return { version, openSandbox, notice: warmupNotice(images) };
 }
 
 /** #740: poll the persistent platform claim gate so every page shows the global pause banner. */
@@ -300,6 +308,7 @@ export function AppShell() {
   const projectMatch = useMatch("/projects/:projectId/*");
   const projectId = projectMatch?.params.projectId;
   const schedulerHealth = useSchedulerHealth();
+  const { notice } = schedulerHealth;
   const platformClaims = usePlatformClaims();
   const platformUpdates = usePlatformUpdates();
   const versionLabel = schedulerHealth.version ?? "—";
@@ -420,7 +429,17 @@ export function AppShell() {
     <header className="mobile-island" data-glass="regular"><div className="brand-lockup compact"><div className="brand-mark"><DeepSonarMark /></div><div className="brand-copy"><strong>DeepSonar</strong><span>深流循迹</span></div></div><button type="button" className="mobile-search" onClick={() => setCommandOpen(true)} aria-label="搜索与跳转"><Search size={17} trigger="auto" /></button><button type="button" className={`menu-trigger ${menuOpen ? "is-open" : ""}`} onClick={() => setMenuOpen((value) => !value)} aria-label={menuOpen ? "关闭导航" : "打开导航"} aria-expanded={menuOpen}><span /><span /></button></header>
     <div className={`mobile-menu ${menuOpen ? "is-open" : ""}`} aria-hidden={!menuOpen} inert={!menuOpen}><div className="mobile-menu-head">{picker}<button type="button" onClick={() => setMenuOpen(false)} aria-label="关闭"><X size={18} /></button></div><MainNav projectId={projectId} onNavigate={() => setMenuOpen(false)} /><UserRailFooter collapsed={false} /><div className={`mobile-menu-foot${statusDegraded ? " is-degraded" : ""}`} title={statusTitle}><span className="deepsonar-live-dot" /> 调度器在线 {versionMark}{openSandboxLabel ? ` · ${openSandboxLabel}` : ""}</div></div>
     {commandOpen && <CommandMenu projectId={projectId} onClose={() => setCommandOpen(false)} onNavigate={(to) => { navigate(to); setCommandOpen(false); }} />}
-    <main id="main-content" className="app-stage"><PlatformClaimsBannerView status={platformClaims} /><PlatformUpdatePromptView status={platformUpdates} /><Outlet /></main>
+    <main id="main-content" className="app-stage">
+      {notice && <section aria-label="运行环境准备进度" className="warmup-notice">
+        <strong role="status">{notice.title}</strong>
+        <span>{notice.details}</span>
+        {!notice.failed && notice.percent !== null &&
+          <progress aria-label="镜像下载进度" value={notice.percent} max={100} />}
+      </section>}
+      <PlatformClaimsBannerView status={platformClaims} />
+      <PlatformUpdatePromptView status={platformUpdates} />
+      <div className="relative min-h-0 flex-1"><Outlet /></div>
+    </main>
   </div>;
 }
 

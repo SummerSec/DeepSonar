@@ -1,10 +1,11 @@
 # 07 部署视图
 
 > 状态：**as-built**（#741）。描述生产 Compose、运行时网络、镜像准入、远程 Worker/设备和多副本限制；地址与凭据由部署环境提供。
-> 同步日期：2026-12-26
+> 同步日期：2026-12-27
 
 部署事实来自 `deploy/` 下的 Compose 文件、运行时包和镜像准入代码。下图省略环境变量值、镜像摘要和密钥，仅保留拓扑和连接方向。
 
+- **普通重启（#1892）**：登录和历史查询可用时，部署仍须等 `/health.ready=true`。默认 Linux 本机 Docker 通过已挂载的引擎套接字读取分层下载进度。显式客户端配置和其他连接沿用 Docker CLI，缺少字节事件时只显示阶段。两条路径共用摘要校验和单次准备的重试预算，见[进度与排障](../runbooks/runtime-image-pull-partial-failure.md)。
 - **不可变平台镜像**：Compose 的 Scheduler、Web、image-admission 服务分别由 Release 同步的完整不可变 digest 引用指定（`DEEPSONAR_SCHEDULER_IMAGE` / `DEEPSONAR_WEB_IMAGE` / `DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/<name>@sha256:...`，#740 P1），部署版本由 `DEEPSONAR_VERSION` 显式声明。`DEEPSONAR_IMAGE_TAG` 已删除，`deploy.sh` / `deploy.ps1` 对旧变量与非 digest 引用 fail closed。
 - **沙箱与运行时镜像分离**：OpenSandbox/Worker 基础服务由 Compose 按摘要固定；Job 运行时镜像须经准入市场并在快照中保存解析后的不可变 digest，二者不可混用。
 - **版本发现与通道绑定**：`platform` catalog（#745）用于版本发现，发布路径提供经 inspect 校验的平台 digest 供宿主升级选择目标。registry 通道由 `deploy/platform-release-catalog.mjs` 单点定义，升级沿用当前通道且不静默迁移，签名验证固定 GHCR（#842）。同 schema 升级路径继续保留；维护升级的身份隔离、候选库和受管节点路径已接线，但模块存在不等同于生产实测通过。
