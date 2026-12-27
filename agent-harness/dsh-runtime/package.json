@@ -5,6 +5,11 @@
     "@deepseek-ai/dsh": "0.2.2-rc.1"
   },
   "overrides": {
-    "undici": "8.12.4"
+    "undici": "8.12.4",
+    "cross-spawn": "7.1.1",
+    "ws": "8.23.0",
+    "zod": "4.6.7",
+    "@modelcontextprotocol/client": "2.3.0",
+    "fflate": "0.8.3"
   }
 }
