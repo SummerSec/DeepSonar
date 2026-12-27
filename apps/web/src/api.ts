@@ -2126,6 +2126,7 @@ export interface RoleConfigView {
   builtin_instructions_sha256?: string | null;
   acknowledged_builtin_sha256?: string | null;
   acknowledged_builtin_markdown?: string | null;
+  builtin_baseline_status?: "current" | "updated" | "unacknowledged";
   has_builtin_update?: boolean;
   effective_instructions_markdown?: string | null;
   runtime_image_key: string | null;
@@ -3197,10 +3198,16 @@ export const api = {
     send<RoleConfigView>("PUT", `/projects/${projectId}/role-configs/${roleId}`, body),
   deleteProjectRoleConfig: (projectId: string, roleId: string) =>
     send<{ ok: boolean }>("DELETE", `/projects/${projectId}/role-configs/${roleId}`),
-  acknowledgeRoleConfigBuiltin: (roleConfigId: string) =>
-    send<RoleConfigView>("POST", `/role-configs/${roleConfigId}/acknowledge-builtin`),
-  resetRoleConfigInstructions: (roleConfigId: string) =>
-    send<RoleConfigView>("POST", `/role-configs/${roleConfigId}/reset-instructions`),
+  acknowledgeRoleConfigBuiltin: (
+    roleConfigId: string,
+    body: { expected_builtin_sha256: string; expected_version?: number },
+  ) =>
+    send<RoleConfigView>("POST", `/role-configs/${roleConfigId}/acknowledge-builtin`, body),
+  resetRoleConfigInstructions: (
+    roleConfigId: string,
+    body: { expected_version: number },
+  ) =>
+    send<RoleConfigView>("POST", `/role-configs/${roleConfigId}/reset-instructions`, body),
   /** 任务报告（§8）：404 返回服务端完成门阻塞原因 */
   canvasReport: (canvasId: string) => getTaskReport(`/canvases/${canvasId}/report`),
   canvasReports: (canvasId: string) => get<TaskReport[]>(`/canvases/${canvasId}/reports`),

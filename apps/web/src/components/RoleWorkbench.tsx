@@ -457,11 +457,20 @@ export function RoleWorkbench({
                             ) : stats.version ? (
                               <span>v{stats.version}</span>
                             ) : null}
-                            {(projectId
-                              ? projConfigOf(role.id)?.project_config?.has_builtin_update
-                              : globalConfigOf(role.id)?.has_builtin_update) && (
-                              <span className="role-update-badge">内置基线有更新</span>
-                            )}
+                            {(() => {
+                              const cfg = projectId
+                                ? projConfigOf(role.id)?.project_config
+                                : globalConfigOf(role.id);
+                              const status = cfg?.builtin_baseline_status
+                                ?? (cfg?.has_builtin_update ? "updated" : "current");
+                              if (status === "updated") {
+                                return <span className="role-update-badge">内置基线有更新</span>;
+                              }
+                              if (status === "unacknowledged") {
+                                return <span className="role-update-badge">历史基线未确认</span>;
+                              }
+                              return null;
+                            })()}
                           </div>
                         </button>
                       );

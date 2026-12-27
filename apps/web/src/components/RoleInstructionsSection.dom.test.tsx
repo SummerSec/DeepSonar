@@ -104,3 +104,36 @@ test("RoleInstructionsSection handles update notice, diff toggle, blank replace 
     cleanup();
   }
 });
+
+test("RoleInstructionsSection distinguishes unacknowledged legacy baseline from confirmed update", async () => {
+  const { rootEl, cleanup } = setupDom();
+  const root = createRoot(rootEl);
+  let ackCount = 0;
+  try {
+    await act(async () => {
+      root.render(React.createElement(RoleInstructionsSection, {
+        isBuiltin: true,
+        isProjectOverride: false,
+        mode: "replace",
+        markdown: "历史自定义全文",
+        builtinMarkdown: "line1\nline2-current",
+        acknowledgedBuiltinMarkdown: null,
+        baseLayerMarkdown: "line1\nline2-current",
+        baselineStatus: "unacknowledged",
+        hasBuiltinUpdate: false,
+        canManageBaselineActions: true,
+        onModeChange: () => {},
+        onMarkdownChange: () => {},
+        onAcknowledgeBuiltin: () => { ackCount += 1; },
+      }));
+    });
+    assert.ok(rootEl.textContent?.includes("历史基线未确认"));
+    assert.equal(rootEl.textContent?.includes("平台内置提示词已更新"), false);
+    assert.equal(findButton(rootEl, "查看基线差异"), undefined);
+    await act(async () => { findButton(rootEl, "标记已知悉")?.click(); });
+    assert.equal(ackCount, 1);
+  } finally {
+    await act(async () => { root.unmount(); });
+    cleanup();
+  }
+});

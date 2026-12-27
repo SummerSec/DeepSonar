@@ -40,6 +40,7 @@ export interface RoleInstructionsSectionProps {
   builtinMarkdown: string | null;
   acknowledgedBuiltinMarkdown: string | null;
   baseLayerMarkdown: string | null;
+  baselineStatus?: "current" | "updated" | "unacknowledged";
   hasBuiltinUpdate: boolean;
   actionBusy?: boolean;
   actionError?: string | null;
@@ -59,6 +60,7 @@ export function RoleInstructionsSection({
   builtinMarkdown,
   acknowledgedBuiltinMarkdown,
   baseLayerMarkdown,
+  baselineStatus,
   hasBuiltinUpdate,
   actionBusy = false,
   actionError = null,
@@ -76,6 +78,10 @@ export function RoleInstructionsSection({
   const [effectivePreviewOpen, setEffectivePreviewOpen] = useState(false);
 
   const showBuiltinUi = isBuiltin && typeof builtinMarkdown === "string" && builtinMarkdown.length > 0;
+  const effectiveStatus: "current" | "updated" | "unacknowledged" =
+    baselineStatus ?? (hasBuiltinUpdate ? "updated" : "current");
+  const showBanner = showBuiltinUi && effectiveStatus !== "current";
+  const isUnacknowledged = effectiveStatus === "unacknowledged";
   const effectiveBase = isProjectOverride
     ? (baseLayerMarkdown ?? builtinMarkdown ?? "")
     : (builtinMarkdown ?? "");
@@ -84,6 +90,7 @@ export function RoleInstructionsSection({
     [effectiveBase, mode, markdown],
   );
   const baselineChanged = showBuiltinUi
+    && effectiveStatus !== "unacknowledged"
     && typeof acknowledgedBuiltinMarkdown === "string"
     && normalizeLineEndings(acknowledgedBuiltinMarkdown).trim() !== normalizeLineEndings(builtinMarkdown).trim();
   const baselineDiff = useMemo(
@@ -103,14 +110,18 @@ export function RoleInstructionsSection({
 
   const body = (
     <div className="role-config-instructions-body space-y-3">
-        {showBuiltinUi && hasBuiltinUpdate && (
+        {showBanner && (
           <div className="role-baseline-banner" role="status">
             <div className="min-w-0 flex-1">
-              <strong>内置基线有更新</strong>
-              <p>平台内置提示词已更新，当前自定义内容保持不变。</p>
+              <strong>{isUnacknowledged ? "历史基线未确认" : "内置基线有更新"}</strong>
+              <p>
+                {isUnacknowledged
+                  ? "当前自定义指令缺少历史内置基线确认记录，无法自动判定是否滞后于当前内置基线；请核对只读基线后按需标记已知悉。"
+                  : "平台内置提示词已更新，当前自定义内容保持不变。"}
+              </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {baselineChanged && (
+              {!isUnacknowledged && baselineChanged && (
                 <button
                   type="button"
                   className="role-inline-btn"
@@ -311,7 +322,7 @@ export function RoleInstructionsSection({
   }
 
   return (
-    <details className="role-config-instructions" open={hasBuiltinUpdate || hasCustomContent || !showBuiltinUi}>
+    <details className="role-config-instructions" open={showBanner || hasCustomContent || !showBuiltinUi}>
       <summary className="role-config-instructions-summary">
         <span className="role-config-instructions-title">
           Worker 长期指令
@@ -321,7 +332,11 @@ export function RoleInstructionsSection({
         </span>
         <small>
           {showBuiltinUi
-            ? (hasBuiltinUpdate ? "内置基线有更新 · " : "") + (hasCustomContent ? (mode === "replace" ? "已替换" : "已追加") : "使用内置默认")
+            ? (effectiveStatus === "updated"
+              ? "内置基线有更新 · "
+              : effectiveStatus === "unacknowledged"
+                ? "历史基线未确认 · "
+                : "") + (hasCustomContent ? (mode === "replace" ? "已替换" : "已追加") : "使用内置默认")
             : (markdown.trim() ? `${markdown.trim().length} 字` : "未填写")}
         </small>
         <CaretDown size={14} />

@@ -351,10 +351,17 @@ export function RoleConfigEditor({
 
   const handleAcknowledgeBuiltin = async () => {
     if (!activeView?.id) return;
+    if (!activeView.builtin_instructions_sha256) {
+      setBaselineError("缺少当前内置基线摘要，请刷新页面后重试。");
+      return;
+    }
     setBaselineBusy(true);
     setBaselineError(null);
     try {
-      const updated = await api.acknowledgeRoleConfigBuiltin(activeView.id);
+      const updated = await api.acknowledgeRoleConfigBuiltin(activeView.id, {
+        expected_builtin_sha256: activeView.builtin_instructions_sha256,
+        expected_version: activeView.version,
+      });
       setSyncedView(updated);
       onInstructionsSynced?.();
     } catch (e) {
@@ -366,10 +373,16 @@ export function RoleConfigEditor({
 
   const handleResetInstructions = async () => {
     if (!activeView?.id) return;
+    if (typeof activeView.version !== "number") {
+      setBaselineError("缺少当前配置版本号，请刷新页面后重试。");
+      return;
+    }
     setBaselineBusy(true);
     setBaselineError(null);
     try {
-      const updated = await api.resetRoleConfigInstructions(activeView.id);
+      const updated = await api.resetRoleConfigInstructions(activeView.id, {
+        expected_version: activeView.version,
+      });
       setSyncedView(updated);
       setForm((current) => ({ ...current, instructions_mode: "append", instructions_markdown: "" }));
       onInstructionsSynced?.();
@@ -380,7 +393,10 @@ export function RoleConfigEditor({
     }
   };
 
-  const hasBuiltinUpdate = Boolean(activeView?.has_builtin_update && !isNewProjectOverride);
+  const baselineStatus: "current" | "updated" | "unacknowledged" = isNewProjectOverride
+    ? "current"
+    : (activeView?.builtin_baseline_status ?? (activeView?.has_builtin_update ? "updated" : "current"));
+  const hasBuiltinUpdate = baselineStatus === "updated";
 
   const tabs: Array<{
     id: RoleEditorSection;
@@ -406,9 +422,11 @@ export function RoleConfigEditor({
     {
       id: "instructions",
       label: "长期指令",
-      meta: hasBuiltinUpdate
+      meta: baselineStatus === "updated"
         ? "有更新"
-        : (instructionLength > 0 ? `${instructionLength} 字` : (isBuiltin ? "默认" : "空")),
+        : baselineStatus === "unacknowledged"
+          ? "待确认"
+          : (instructionLength > 0 ? `${instructionLength} 字` : (isBuiltin ? "默认" : "空")),
       dirty: instructionsDirty,
       icon: FileText,
     },
@@ -724,6 +742,7 @@ export function RoleConfigEditor({
               builtinMarkdown={activeView?.builtin_instructions_markdown ?? null}
               acknowledgedBuiltinMarkdown={activeView?.acknowledged_builtin_markdown ?? null}
               baseLayerMarkdown={projectId ? globalEffectiveInstructions : (activeView?.builtin_instructions_markdown ?? null)}
+              baselineStatus={baselineStatus}
               hasBuiltinUpdate={hasBuiltinUpdate}
               actionBusy={baselineBusy}
               actionError={baselineError}
