@@ -724,3 +724,81 @@ test("create 握手阶段（write 之前）瞬时失败在预算内自动重试�
   assert.equal(postWriteSent, 1);
   assert.equal(postWriteRuns, 1, "凭据发出后断连必须保持 fail closed，绝不重试");
 });
+
+test("waitForSandboxReady 在 commandReady 后 PTY 探活超期时不泄漏 unhandledRejection 并取消信号", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
+  const seenOptions: Array<{ connectTimeoutMs?: number; signal?: AbortSignal }> = [];
+  let commandRuns = 0;
+  let createCalls = 0;
+  try {
+    await withProbeBudget(180, async () => {
+      const host = {
+        run: async (_command: string, options?: { timeoutMs?: number; idempotent?: boolean }) => {
+          commandRuns += 1;
+          assert.equal(options?.idempotent, true, "只读 /command 探活必须标记 idempotent");
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+        runAsync: async (command: string, options?: { connectTimeoutMs?: number; signal?: AbortSignal }) => {
+          if (command === "true") {
+            seenOptions.push({ connectTimeoutMs: options?.connectTimeoutMs, signal: options?.signal });
+            return await new Promise<never>(() => {});
+          }
+          createCalls += 1;
+          return {
+            stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
+            async *[Symbol.asyncIterator]() { yield { type: "stdout", chunk: "ok\n" }; yield { type: "exit", exitCode: 0 }; },
+          };
+        },
+      };
+      await assert.rejects(
+        materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" }),
+        /^Error: PRIVATE_JOB_FILES_REJECTED reason=host_unavailable operation=create detail=timeout_ms=180,count=1$/u,
+      );
+    });
+    // 等待额外微任务与定时器周期，确保没有迟到的未捕获 rejected promise。
+    await new Promise(resolve => setTimeout(resolve, 60));
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+  assert.equal(commandRuns, 1);
+  assert.equal(createCalls, 0);
+  assert.equal(unhandled.length, 0, "commandReady 后不得残留无人 await 的 rejected timer promise");
+  assert.equal(seenOptions.length, 1);
+  assert.ok(seenOptions[0]!.connectTimeoutMs !== undefined && seenOptions[0]!.connectTimeoutMs! <= 180);
+  assert.equal(seenOptions[0]!.signal?.aborted, true, "总预算到期时必须中止 PTY 探活信号");
+});
+
+test("probePtyReady 在单次短建连超时后继续重试并在预算内成功", async () => {
+  let ptyProbes = 0;
+  let creates = 0;
+  const seenConnectTimeouts: number[] = [];
+  await withProbeBudget(4_500, async () => {
+    const host = {
+      run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      runAsync: async (command: string, options?: { connectTimeoutMs?: number; signal?: AbortSignal }) => {
+        if (command === "true") {
+          ptyProbes += 1;
+          if (options?.connectTimeoutMs !== undefined) seenConnectTimeouts.push(options.connectTimeoutMs);
+          if (ptyProbes === 1) {
+            throw new Error("OPENSANDBOX_PTY_CONNECT_TIMEOUT");
+          }
+          return {
+            stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
+            async *[Symbol.asyncIterator]() { yield { type: "exit", exitCode: 0 }; },
+          };
+        }
+        creates += 1;
+        return {
+          stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
+          async *[Symbol.asyncIterator]() { yield { type: "stdout", chunk: "ok\n" }; yield { type: "exit", exitCode: 0 }; },
+        };
+      },
+    };
+    await materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" });
+  });
+  assert.equal(ptyProbes, 2);
+  assert.equal(creates, 1);
+  assert.ok(seenConnectTimeouts.length === 2 && seenConnectTimeouts.every((v) => v <= 4_000));
+});

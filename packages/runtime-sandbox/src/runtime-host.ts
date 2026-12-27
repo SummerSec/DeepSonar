@@ -21,12 +21,18 @@ export interface RuntimeRunOptions {
   cwd?: string;
   env?: Record<string, string>;
   timeoutMs?: number;
+  /** 仅限无副作用的只读探测/探活命令显式开启瞬态代理重试；默认 false（fail closed）。 */
+  idempotent?: boolean;
 }
 
 export interface RuntimeAsyncRunOptions extends RuntimeRunOptions {
   pty?: boolean;
   /** Host-only redaction inputs; never serialize into command, env or provider HTTP input. */
   diagnosticSecrets?: readonly string[];
+  /** 仅作用于建连/握手阶段，用于收紧单次建连等待超时（不得放宽适配器默认上限）。 */
+  connectTimeoutMs?: number;
+  /** 仅作用于建连/握手阶段，用于在外层预算到期时取消在途建连与重试退避。 */
+  signal?: AbortSignal;
 }
 
 export const STDIN_CLOSED_BEFORE_WRITE_CODE = "STDIN_CLOSED_BEFORE_WRITE" as const;

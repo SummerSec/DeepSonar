@@ -975,3 +975,110 @@ test("#1671 isStdinClosedBeforeWriteError rejects structural duck-typing and pro
   assert.equal(isStdinClosedBeforeWriteError(null), false);
   assert.equal(isStdinClosedBeforeWriteError(undefined), false);
 });
+
+test("openOpenSandboxPtyWithConnectRetry uses tightened connectTimeoutMs to retry stalled handshakes", async () => {
+  let creates = 0;
+  let deletes = 0;
+  let opens = 0;
+  const handle = await openOpenSandboxPtyWithConnectRetry(
+    { httpUrl: "http://localhost:44772", headers: {} },
+    { command: "true", pty: false, connectTimeoutMs: 40 },
+    {
+      connectMaxAttempts: 3,
+      connectRetryDelaysMs: [10, 10],
+      fetchImpl: async (_url, options) => {
+        if (options?.method === "DELETE") {
+          deletes += 1;
+          return new Response(null, { status: 204 });
+        }
+        creates += 1;
+        return new Response(JSON.stringify({ session_id: `pty-tight-${creates}` }));
+      },
+      openWebSocket: () => {
+        opens += 1;
+        const attempt = opens;
+        return {
+          readyState: 0,
+          binaryType: "arraybuffer",
+          send() {},
+          close() {},
+          addEventListener(type, listener) {
+            // First attempt hangs forever (must time out at ~40ms); second attempt opens immediately.
+            if (attempt >= 2 && type === "open") queueMicrotask(() => listener({}));
+          },
+        };
+      },
+    },
+  );
+  assert.equal(creates, 2);
+  assert.equal(deletes, 1);
+  assert.equal(opens, 2);
+  await handle.kill();
+});
+
+test("openOpenSandboxPtyWithConnectRetry stops immediately and cleans up when signal aborts", async () => {
+  // 1. Already-aborted signal must not issue POST /pty.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  let preAbortFetches = 0;
+  await assert.rejects(
+    openOpenSandboxPtyWithConnectRetry(
+      { httpUrl: "http://localhost:44772", headers: {} },
+      { command: "true", pty: false, signal: preAborted.signal },
+      {
+        fetchImpl: async () => {
+          preAbortFetches += 1;
+          return new Response(JSON.stringify({ session_id: "should-not-create" }));
+        },
+      },
+    ),
+    (error: unknown) =>
+      error instanceof RuntimeProcessFailure
+      && error.diagnostic.termination === "host_kill"
+      && error.diagnostic.host_kill_requested === true
+      && !isRetryablePtyConnectFailure(error),
+  );
+  assert.equal(preAbortFetches, 0);
+
+  // 2. Abort during stalled handshake cleans up the PTY session and performs zero retries.
+  const controller = new AbortController();
+  let creates = 0;
+  let deletes = 0;
+  const startedAt = Date.now();
+  await assert.rejects(
+    openOpenSandboxPtyWithConnectRetry(
+      { httpUrl: "http://localhost:44772", headers: {} },
+      { command: "true", pty: false, connectTimeoutMs: 5_000, signal: controller.signal },
+      {
+        connectMaxAttempts: 3,
+        connectRetryDelaysMs: [10, 10],
+        fetchImpl: async (_url, options) => {
+          if (options?.method === "DELETE") {
+            deletes += 1;
+            return new Response(null, { status: 204 });
+          }
+          creates += 1;
+          return new Response(JSON.stringify({ session_id: `pty-abort-${creates}` }));
+        },
+        openWebSocket: () => {
+          setTimeout(() => controller.abort(), 30);
+          return {
+            readyState: 0,
+            binaryType: "arraybuffer",
+            send() {},
+            close() {},
+            addEventListener() {},
+          };
+        },
+      },
+    ),
+    (error: unknown) =>
+      error instanceof RuntimeProcessFailure
+      && error.diagnostic.termination === "host_kill"
+      && error.diagnostic.host_kill_requested === true
+      && !isRetryablePtyConnectFailure(error),
+  );
+  assert.equal(creates, 1);
+  assert.equal(deletes, 1);
+  assert.ok(Date.now() - startedAt < 2_000);
+});

@@ -23,6 +23,10 @@ export interface OpenSandboxPtyOpenInput {
   pty: boolean;
   /** Host-only; never included in the execd create body or command. */
   diagnosticSecrets?: readonly string[];
+  /** 仅允许收紧单次 WebSocket 建连握手超时，不得放宽 PTY_CONNECT_TIMEOUT_MS。 */
+  connectTimeoutMs?: number;
+  /** 仅作用于 POST /pty 与 WebSocket 建连握手阶段；建连完成后不再触发取消。 */
+  signal?: AbortSignal;
 }
 
 export interface PtyWebSocketEvent {
@@ -135,6 +139,45 @@ export function isRetryablePtyConnectFailure(error: unknown): error is RuntimePr
     && error.cleanup?.outcome === "confirmed";
 }
 
+async function sleepWithAbort(
+  ms: number,
+  signal: AbortSignal | undefined,
+  sleepImpl?: (ms: number) => Promise<void>,
+): Promise<boolean> {
+  if (signal?.aborted) return false;
+  if (!sleepImpl) {
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(!signal?.aborted);
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  if (!signal) {
+    await sleepImpl(ms);
+    return true;
+  }
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => resolve(false);
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(sleepImpl(ms)).then(
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(!signal.aborted);
+      },
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(false);
+      },
+    );
+  });
+}
+
 export async function openOpenSandboxPtyWithConnectRetry(
   endpoint: OpenSandboxPtyEndpoint,
   input: OpenSandboxPtyOpenInput,
@@ -142,14 +185,16 @@ export async function openOpenSandboxPtyWithConnectRetry(
 ): Promise<OpenSandboxExecHandle> {
   const maxAttempts = Math.max(1, Math.trunc(deps.connectMaxAttempts ?? PTY_CONNECT_MAX_ATTEMPTS));
   const delays = deps.connectRetryDelaysMs ?? PTY_CONNECT_RETRY_DELAYS_MS;
-  const sleep = deps.sleepImpl ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
   for (let attempt = 1; ; attempt++) {
     try {
       return await openOpenSandboxPty(endpoint, input, deps);
     } catch (error) {
-      if (attempt >= maxAttempts || !isRetryablePtyConnectFailure(error)) throw error;
+      if (attempt >= maxAttempts || input.signal?.aborted || !isRetryablePtyConnectFailure(error)) throw error;
       const delayMs = delays[Math.min(attempt - 1, delays.length - 1)] ?? 250;
-      if (delayMs > 0) await sleep(delayMs);
+      if (delayMs > 0) {
+        const completed = await sleepWithAbort(delayMs, input.signal, deps.sleepImpl);
+        if (!completed || input.signal?.aborted) throw error;
+      }
     }
   }
 }
@@ -189,11 +234,21 @@ export async function openOpenSandboxPty(
   });
   const failure = (code?: string) => new RuntimeProcessFailure(
     code ?? `OPENSANDBOX_PTY_${termination!.toUpperCase()}`, diagnostic(), sessionId, cleanupDiagnostic);
+  const effectiveConnectTimeoutMs =
+    typeof input.connectTimeoutMs === "number" && Number.isSafeInteger(input.connectTimeoutMs) && input.connectTimeoutMs > 0
+      ? Math.min(input.connectTimeoutMs, PTY_CONNECT_TIMEOUT_MS)
+      : PTY_CONNECT_TIMEOUT_MS;
   let sessionId: string | undefined;
+  if (input.signal?.aborted) {
+    termination = "host_kill";
+    hostKillRequested = true;
+    throw failure();
+  }
   try {
     const created = await fetchImpl(joinUrl(endpoint.httpUrl, "pty"), {
       method: "POST", headers: { "content-type": "application/json", ...endpoint.headers },
       body: JSON.stringify({ cwd: input.cwd ?? "/workspace", command: input.command }),
+      ...(input.signal ? { signal: input.signal } : {}),
     });
     if (!created.ok) throw new Error(`OPENSANDBOX_PTY_CREATE_FAILED HTTP_${created.status}`);
     const body = await created.json() as { session_id?: unknown };
@@ -202,7 +257,12 @@ export async function openOpenSandboxPty(
     }
     sessionId = body.session_id;
   } catch (error) {
-    termination = "create_error";
+    if (input.signal?.aborted) {
+      termination = "host_kill";
+      hostKillRequested = true;
+    } else {
+      termination = "create_error";
+    }
     websocketError = projectProcessError(error, secrets);
     throw failure();
   }
@@ -225,6 +285,12 @@ export async function openOpenSandboxPty(
       cleanupDiagnostic = { ...result, requested_at: requestedAt, completed_at: new Date().toISOString() };
     } finally { if (timer) clearTimeout(timer); }
   })();
+  if (input.signal?.aborted) {
+    termination = "host_kill";
+    hostKillRequested = true;
+    await cleanup();
+    throw failure();
+  }
 
   phase = "connect";
   let ws: WebSocketLike;
@@ -258,11 +324,17 @@ export async function openOpenSandboxPty(
     try { ws.close(); } catch { /* local cleanup cannot replace the first terminal source */ }
   };
   const listeners: Array<["open" | "message" | "error" | "close", (event: PtyWebSocketEvent) => void]> = [];
+  const onAbort = () => {
+    if (done || termination) return;
+    hostKillRequested = true;
+    terminate("host_kill");
+  };
   const finish = () => {
     if (done) return;
     done = true;
     if (connectTimer) clearTimeout(connectTimer);
     if (settleTimer) clearTimeout(settleTimer);
+    input.signal?.removeEventListener("abort", onAbort);
     for (const [type, listener] of listeners) ws.removeEventListener?.(type, listener);
     if (termination === "process_exit") chunks.push({ type: "exit", exitCode: exitFrame!.exit_code! });
     // Freeze observations before local close. Disposal of a dead transport
@@ -324,9 +396,12 @@ export async function openOpenSandboxPty(
     connectedAt = nowMs();
     phase = "stream";
     if (connectTimer) clearTimeout(connectTimer);
+    input.signal?.removeEventListener("abort", onAbort);
     resolveOpen();
   });
-  if (!opened && !termination) connectTimer = setTimeout(() => terminate("connect_timeout"), PTY_CONNECT_TIMEOUT_MS);
+  input.signal?.addEventListener("abort", onAbort, { once: true });
+  if (!opened && !termination && input.signal?.aborted) onAbort();
+  if (!opened && !termination) connectTimer = setTimeout(() => terminate("connect_timeout"), effectiveConnectTimeoutMs);
   try { await connected; }
   catch { await cleanup(); throw failure(); }
 

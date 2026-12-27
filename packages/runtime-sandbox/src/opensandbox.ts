@@ -141,6 +141,8 @@ export interface OpenSandboxRunOptions {
   env?: Record<string, string>;
   timeoutMs?: number;
   stdin?: Buffer;
+  /** 仅限无副作用的只读探测/探活命令显式开启瞬态代理重试；默认 false（fail closed）。 */
+  idempotent?: boolean;
   /** Provision-only. Agent-visible RuntimeHost.run never forwards uid/gid. */
   uid?: number;
   gid?: number;
@@ -154,7 +156,14 @@ export interface OpenSandboxSession {
     stderr: string;
     stdoutBytes?: Buffer;
   }>;
-  runAsync(command: string, options?: { cwd?: string; env?: Record<string, string>; pty?: boolean; diagnosticSecrets?: readonly string[] }): Promise<OpenSandboxExecHandle>;
+  runAsync(command: string, options?: {
+    cwd?: string;
+    env?: Record<string, string>;
+    pty?: boolean;
+    diagnosticSecrets?: readonly string[];
+    connectTimeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<OpenSandboxExecHandle>;
   writeFile(destPath: string, content: string | Buffer): Promise<void>;
   readFile(filePath: string): Promise<Buffer>;
   getState(): Promise<string>;
@@ -686,8 +695,8 @@ export async function ensureSharedAssetsParentWritable(
   input: { repair: SharedAssetsParentRepairer | "execd" },
 ): Promise<void> {
   const probe = sharedAssetsParentWritableProbeCommand();
-  if ((await host.run(probe, { timeoutMs: 5_000 })).exitCode === 0) return;
-  const ids = await host.run("id -u && id -g", { timeoutMs: 5_000 });
+  if ((await host.run(probe, { timeoutMs: 5_000, idempotent: true })).exitCode === 0) return;
+  const ids = await host.run("id -u && id -g", { timeoutMs: 5_000, idempotent: true });
   const [uidText, gidText] = ids.stdout.trim().split(/\s+/);
   const uid = Number(uidText);
   const gid = Number(gidText);
@@ -701,7 +710,7 @@ export async function ensureSharedAssetsParentWritable(
         ...(await session.run(command, { timeoutMs: 5_000, uid: GATEWAY_HOSTS_ROOT_UID, gid: GATEWAY_HOSTS_ROOT_GID })),
       }
     : await input.repair({ sandboxId: session.id, command });
-  if (repaired.exitCode !== 0 || (await host.run(probe, { timeoutMs: 5_000 })).exitCode !== 0) {
+  if (repaired.exitCode !== 0 || (await host.run(probe, { timeoutMs: 5_000, idempotent: true })).exitCode !== 0) {
     const detail = [repaired.stderr, repaired.stdout].map((part) => part?.trim()).filter(Boolean).join(" ");
     throw new RuntimeImageContractError(
       `shared assets parent ${SHARED_ASSETS_PARENT_PATH} is not writable by the sandbox user (method=${repaired.method} exit=${repaired.exitCode} uid=${uid} gid=${gid}${detail ? ` ${detail}` : ""})`,
@@ -823,7 +832,7 @@ export async function bindGatewayHostnameAsRoot(
       ...injected,
     }), injected);
   }
-  const resolved = await host.run(gatewayHostsResolveCommand(bind.hostname), { timeoutMs: 5_000 });
+  const resolved = await host.run(gatewayHostsResolveCommand(bind.hostname), { timeoutMs: 5_000, idempotent: true });
   if (resolved.exitCode !== 0) {
     throw new GatewayHostsBindError(formatGatewayHostsBindFailure({
       headline: "gateway hosts bind did not resolve for the guest user",
@@ -1022,7 +1031,7 @@ export class OpenSandboxRunner implements SandboxRunner {
       const snapshotMountChecks = snapshotMounts.map((mount) => ` && test -d ${mount.mountPath}`).join("");
       const contractResult = await host.run(
         `test -d /workspace && test -x /bin/sh${snapshotMountChecks} && cat /opt/deepsonar/tool-manifest.json`,
-        { timeoutMs: 15_000 },
+        { timeoutMs: 15_000, idempotent: true },
       );
       if (contractResult.exitCode !== 0) {
         throw new RuntimeImageContractError("runtime image missing /workspace, /bin/sh, or tool manifest");
@@ -1031,10 +1040,10 @@ export class OpenSandboxRunner implements SandboxRunner {
         stage = "shared_assets";
         const [mounts, subtreeProbe] = input.sharedAssetsMount
           ? await Promise.all([
-              host.run("cat /proc/mounts", { timeoutMs: 5_000 }),
-              host.run(sharedAssetsPublishedSubtreeProbeCommand(), { timeoutMs: 5_000 }),
+              host.run("cat /proc/mounts", { timeoutMs: 5_000, idempotent: true }),
+              host.run(sharedAssetsPublishedSubtreeProbeCommand(), { timeoutMs: 5_000, idempotent: true }),
             ])
-          : [await host.run("cat /proc/mounts", { timeoutMs: 5_000 }), undefined];
+          : [await host.run("cat /proc/mounts", { timeoutMs: 5_000, idempotent: true }), undefined];
         if (mounts.exitCode !== 0) throw new RuntimeImageContractError("shared assets mount probe failed");
         if (input.sharedAssetsMount) {
           assertSharedAssetsGuestMount(mounts.stdout);
@@ -1070,7 +1079,7 @@ export class OpenSandboxRunner implements SandboxRunner {
         const inlineHash = createHash("sha256").update(contractResult.stdout, "utf8").digest("hex");
         let matched = Boolean(expected) && (inlineHash === expected || embedded === expected);
         if (expected && !matched) {
-          const hashResult = await host.run("sha256sum /opt/deepsonar/tool-manifest.json | cut -d' ' -f1", { timeoutMs: 5_000 });
+          const hashResult = await host.run("sha256sum /opt/deepsonar/tool-manifest.json | cut -d' ' -f1", { timeoutMs: 5_000, idempotent: true });
           const fileHash = hashResult.exitCode === 0 ? hashResult.stdout.trim().toLowerCase() : "";
           matched = fileHash === expected;
         }
@@ -1111,7 +1120,7 @@ export class OpenSandboxRunner implements SandboxRunner {
         }
         const manualResult = await host.run(
           `test -f ${RUNTIME_MANUAL_INDEX_PATH} && test -r ${RUNTIME_MANUAL_INDEX_PATH} && cat ${RUNTIME_MANUAL_INDEX_PATH}`,
-          { timeoutMs: 15_000 },
+          { timeoutMs: 15_000, idempotent: true },
         );
         if (manualResult.exitCode !== 0) throw new RuntimeImageContractError("runtime image missing readable runtime manual index");
         const index = parseRuntimeManualIndex(manualResult.stdout);
@@ -1269,7 +1278,7 @@ export class OpenSandboxRunner implements SandboxRunner {
     if (!session) return false;
     return evaluateOpenSandboxAlive({
       getState: () => session.getState(),
-      probe: () => session.run("true", { timeoutMs: 5_000 }),
+      probe: () => session.run("true", { timeoutMs: 5_000, idempotent: true }),
     });
   }
 
