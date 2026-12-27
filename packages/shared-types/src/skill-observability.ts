@@ -21,6 +21,9 @@ export type SkillObservabilityClientReadEvidence = z.infer<typeof SkillObservabi
 export const SkillObservabilityFeedbackStatusSchema = z.enum(["recorded", "unknown"]);
 export type SkillObservabilityFeedbackStatus = z.infer<typeof SkillObservabilityFeedbackStatusSchema>;
 
+export const SkillSourceKindSchema = z.enum(["project", "external", "builtin"]);
+export type SkillSourceKind = z.infer<typeof SkillSourceKindSchema>;
+
 export const SkillObservabilityFiltersSchema = z
   .object({
     since: z.string().datetime({ offset: true }).optional(),
@@ -46,6 +49,7 @@ export const SkillOptimizationSignalSchema = z.enum([
   "pull_errors",
   "unhelpful_feedback",
   "high_drop_off",
+  "evidence_insufficient",
   "healthy",
   "unused_in_catalog",
 ]);
@@ -53,9 +57,13 @@ export type SkillOptimizationSignal = z.infer<typeof SkillOptimizationSignalSche
 
 export const SkillObservabilitySkillItemSchema = z.object({
   selector: z.string(),
-  source_kind: z.enum(["project", "external"]),
+  display_name: z.string(),
+  source_name: z.string().nullable(),
+  source_kind: SkillSourceKindSchema,
   search_hit_count: z.number().int().min(0).nullable(),
+  browse_hit_count: z.number().int().min(0).nullable(),
   pull_count: z.number().int().min(0),
+  dedup_pull_count: z.number().int().min(0),
   pull_count_source: z.enum(["exact", "dedup"]),
   pulled_jobs: z.number().int().min(0),
   searched_not_pulled_count: z.number().int().min(0).nullable(),
@@ -64,6 +72,8 @@ export const SkillObservabilitySkillItemSchema = z.object({
   adopted_count: z.number().int().min(0),
   feedback_recorded_count: z.number().int().min(0),
   feedback_unhelpful_count: z.number().int().min(0),
+  feedback_unrated_count: z.number().int().min(0),
+  project_coverage_count: z.number().int().min(0).optional(),
   last_used_at: z.string().nullable(),
   optimization_signal: SkillOptimizationSignalSchema,
 });
@@ -82,7 +92,7 @@ export type PlatformApiOperationSummary = z.infer<typeof PlatformApiOperationSum
 
 export const JobSkillRecordSchema = z.object({
   selector: z.string(),
-  source_kind: z.enum(["project", "external"]),
+  source_kind: SkillSourceKindSchema,
   search_hits: z.number().int().min(0),
   pulled: z.boolean(),
   pull_requests: z.number().int().min(0),
@@ -105,52 +115,123 @@ export const JobPlatformApiCallSchema = z.object({
 });
 export type JobPlatformApiCall = z.infer<typeof JobPlatformApiCallSchema>;
 
+export const SkillObservabilityFunnelSchema = z.object({
+  authorized_jobs: z.number().int().min(0),
+  discovered_jobs: z.number().int().min(0).nullable(),
+  searched_jobs: z.number().int().min(0).nullable(),
+  browsed_jobs: z.number().int().min(0).nullable(),
+  pulled_jobs: z.number().int().min(0),
+  feedback_jobs: z.number().int().min(0),
+  adopted_jobs: z.number().int().min(0),
+  unhelpful_jobs: z.number().int().min(0),
+});
+export type SkillObservabilityFunnel = z.infer<typeof SkillObservabilityFunnelSchema>;
+
+export const SkillObservabilityJobCountsSchema = z.object({
+  total_jobs: z.number().int().min(0),
+  authorized_jobs: z.number().int().min(0),
+  observed_group_jobs: z.number().int().min(0),
+  observed_group_pulled_jobs: z.number().int().min(0),
+  business_skill_pulled_jobs: z.number().int().min(0),
+  observed_group_pull_rate: z.number().min(0).max(1).nullable(),
+  archive_covered_jobs: z.number().int().min(0),
+  archive_missing_jobs: z.number().int().min(0),
+  archive_coverage_rate: z.number().min(0).max(1).nullable(),
+});
+export type SkillObservabilityJobCounts = z.infer<typeof SkillObservabilityJobCountsSchema>;
+
+export const SkillObservabilityUsageCountsSchema = z.object({
+  business_skill_dedup_records: z.number().int().min(0),
+  business_skill_request_count: z.number().int().min(0).nullable(),
+  business_skill_request_count_status: z.enum(["exact", "unknown"]),
+  project_memory_records: z.number().int().min(0),
+  builtin_instruction_reads: SkillObservabilityCountOrUnknownSchema,
+  business_skill_feedback_recorded: z.number().int().min(0),
+  business_skill_feedback_unknown: z.number().int().min(0),
+  business_skill_adopted_confirmed: z.number().int().min(0),
+});
+export type SkillObservabilityUsageCounts = z.infer<typeof SkillObservabilityUsageCountsSchema>;
+
+export const SkillObservabilityStageBreakdownSchema = z.object({
+  server_recorded_jobs: z.number().int().min(0),
+  authorized_without_usage_jobs: z.number().int().min(0),
+  evidence_insufficient_jobs: z.number().int().min(0),
+  query_no_match_jobs: SkillObservabilityCountOrUnknownSchema,
+  pull_denied_jobs: SkillObservabilityCountOrUnknownSchema,
+  pull_failed_jobs: SkillObservabilityCountOrUnknownSchema,
+  client_read_confirmed_jobs: SkillObservabilityCountOrUnknownSchema,
+  client_read_unknown_jobs: z.number().int().min(0),
+});
+export type SkillObservabilityStageBreakdown = z.infer<typeof SkillObservabilityStageBreakdownSchema>;
+
+export const SkillObservabilityFilterStateSchema = z.object({
+  since: z.string().nullable(),
+  until: z.string().nullable(),
+  version: z.string().nullable(),
+  job_type: z.string().nullable(),
+});
+
 export const SkillObservabilitySummarySchema = z.object({
   project_id: z.string().uuid(),
   sampling_snapshot_at: z.string(),
-  filters: z.object({
-    since: z.string().nullable(),
-    until: z.string().nullable(),
-    version: z.string().nullable(),
-    job_type: z.string().nullable(),
-  }),
+  filters: SkillObservabilityFilterStateSchema,
   catalog_scope: SkillObservabilityCatalogScopeSchema,
-  job_counts: z.object({
-    total_jobs: z.number().int().min(0),
-    authorized_jobs: z.number().int().min(0),
-    observed_group_jobs: z.number().int().min(0),
-    observed_group_pulled_jobs: z.number().int().min(0),
-    business_skill_pulled_jobs: z.number().int().min(0),
-    observed_group_pull_rate: z.number().min(0).max(1).nullable(),
-    archive_covered_jobs: z.number().int().min(0),
-    archive_missing_jobs: z.number().int().min(0),
-    archive_coverage_rate: z.number().min(0).max(1).nullable(),
-  }),
-  usage_counts: z.object({
-    business_skill_dedup_records: z.number().int().min(0),
-    business_skill_request_count: z.number().int().min(0).nullable(),
-    business_skill_request_count_status: z.enum(["exact", "unknown"]),
-    project_memory_records: z.number().int().min(0),
-    builtin_instruction_reads: SkillObservabilityCountOrUnknownSchema,
-    business_skill_feedback_recorded: z.number().int().min(0),
-    business_skill_feedback_unknown: z.number().int().min(0),
-    business_skill_adopted_confirmed: z.number().int().min(0),
-  }),
-  stage_breakdown: z.object({
-    server_recorded_jobs: z.number().int().min(0),
-    authorized_without_usage_jobs: z.number().int().min(0),
-    evidence_insufficient_jobs: z.number().int().min(0),
-    query_no_match_jobs: SkillObservabilityCountOrUnknownSchema,
-    pull_denied_jobs: SkillObservabilityCountOrUnknownSchema,
-    pull_failed_jobs: SkillObservabilityCountOrUnknownSchema,
-    client_read_confirmed_jobs: SkillObservabilityCountOrUnknownSchema,
-    client_read_unknown_jobs: z.number().int().min(0),
-  }),
+  job_counts: SkillObservabilityJobCountsSchema,
+  usage_counts: SkillObservabilityUsageCountsSchema,
+  stage_breakdown: SkillObservabilityStageBreakdownSchema,
+  funnel: SkillObservabilityFunnelSchema,
   skill_items: z.array(SkillObservabilitySkillItemSchema).default([]),
   platform_api_summary: z.array(PlatformApiOperationSummarySchema).default([]),
   data_notes: z.array(z.string()),
 });
 export type SkillObservabilitySummary = z.infer<typeof SkillObservabilitySummarySchema>;
+
+export const SkillObservabilityPullRateBucketsSchema = z.object({
+  high: z.number().int().min(0),
+  medium: z.number().int().min(0),
+  low: z.number().int().min(0),
+  zero: z.number().int().min(0),
+});
+export type SkillObservabilityPullRateBuckets = z.infer<typeof SkillObservabilityPullRateBucketsSchema>;
+
+export const SkillObservabilityProjectSummarySchema = z.object({
+  project_id: z.string().uuid(),
+  project_name: z.string(),
+  authorized_jobs: z.number().int().min(0),
+  observed_group_jobs: z.number().int().min(0),
+  observed_group_pulled_jobs: z.number().int().min(0),
+  observed_group_pull_rate: z.number().min(0).max(1).nullable(),
+  unpulled_authorized_jobs: z.number().int().min(0),
+  business_skill_dedup_records: z.number().int().min(0),
+  adopted_jobs: z.number().int().min(0),
+  unhelpful_count: z.number().int().min(0),
+  pull_error_count: z.number().int().min(0),
+  pulled_skill_count: z.number().int().min(0),
+  catalog_skill_count: z.number().int().min(0),
+});
+export type SkillObservabilityProjectSummary = z.infer<typeof SkillObservabilityProjectSummarySchema>;
+
+export const GlobalSkillObservabilitySummarySchema = z.object({
+  scope: z.literal("global"),
+  sampling_snapshot_at: z.string(),
+  filters: SkillObservabilityFilterStateSchema,
+  catalog_scope: SkillObservabilityCatalogScopeSchema,
+  job_counts: SkillObservabilityJobCountsSchema,
+  usage_counts: SkillObservabilityUsageCountsSchema,
+  stage_breakdown: SkillObservabilityStageBreakdownSchema,
+  funnel: SkillObservabilityFunnelSchema,
+  project_scope_summary: z.object({
+    total_projects: z.number().int().min(0),
+    active_projects: z.number().int().min(0),
+    pulled_projects: z.number().int().min(0),
+    pull_rate_buckets: SkillObservabilityPullRateBucketsSchema,
+  }),
+  project_summaries: z.array(SkillObservabilityProjectSummarySchema).default([]),
+  skill_items: z.array(SkillObservabilitySkillItemSchema).default([]),
+  platform_api_summary: z.array(PlatformApiOperationSummarySchema).default([]),
+  data_notes: z.array(z.string()),
+});
+export type GlobalSkillObservabilitySummary = z.infer<typeof GlobalSkillObservabilitySummarySchema>;
 
 export const JobSkillObservabilitySummarySchema = z.object({
   authorized: z.boolean(),

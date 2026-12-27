@@ -48,12 +48,29 @@ test("GET /projects/:id/skill-observability separates catalog scopes, denominato
       VALUES(${randomUUID()}, ${`obs-src-${randomUUID()}`}, 'https://127.0.0.1/repo.git', 'main',
         ${db.json([{ id: "m1" }, { id: "m2" }] as never)}, 'trusted', true)`;
 
-    // 写入 1 条 Memory 使用记录 + 同一业务 Skill 在两次 attempt 的记录（无请求级审计，仅测跨执行去重）。
+    // 为 foreign 项目写入辨识度高的名称、专属活跃 Skill 与拉取记录，供逐字段隐私隔离验收。
+    const foreignProjectName = `foreign-secret-project-${foreign.projectId.slice(0, 8)}`;
+    const foreignItemId = randomUUID();
+    const foreignVersionId = randomUUID();
+    const foreignBlobSha = "b".repeat(64);
+    const foreignSkillTitle = "外项目绝密技能";
+    const foreignSkillSelector = `project:${foreignItemId}@1`;
+    await db`UPDATE projects SET name = ${foreignProjectName} WHERE id = ${foreign.projectId}`;
+    await db`INSERT INTO shared_asset_blobs(content_sha256, bytes, content_type, blob_uri)
+      VALUES(${foreignBlobSha}, 12, 'text/markdown', ${`blob://test/${foreignBlobSha}`})`;
+    await db`INSERT INTO project_knowledge_items(id, project_id, kind, logical_key, title, status)
+      VALUES(${foreignItemId}, ${foreign.projectId}, 'skill', 'foreign-secret-skill', ${foreignSkillTitle}, 'draft')`;
+    await db`INSERT INTO project_knowledge_versions(id, project_id, item_id, version, content_sha256, created_by_type, created_by, sources_json, governance_hash)
+      VALUES(${foreignVersionId}, ${foreign.projectId}, ${foreignItemId}, 1, ${foreignBlobSha}, 'human', 'fixture', '[]'::jsonb, ${foreignBlobSha})`;
+    await db`UPDATE project_knowledge_items SET status = 'active', active_version_id = ${foreignVersionId} WHERE id = ${foreignItemId}`;
+
+    // 写入 1 条 Memory 使用记录 + 同一业务 Skill 在两次 attempt 的记录（无请求级审计，仅测跨执行去重）+ 1 条 foreign 专属记录。
     await db`INSERT INTO project_knowledge_usages(project_id, job_id, attempt_id, selector, content_sha256, feedback_json)
       VALUES
         (${pulled.projectId}, ${pulled.jobId}, ${pulled.attemptId}, 'project-memory:auth', ${HASH}, NULL),
         (${pulled.projectId}, ${pulled.jobId}, ${pulled.attemptId}, 'official:sqli', ${HASH}, NULL),
-        (${pulled.projectId}, ${pulled.jobId}, ${secondAttempt}, 'official:sqli', ${HASH}, ${db.json({ outcome: "success", adopted: true } as never)})`;
+        (${pulled.projectId}, ${pulled.jobId}, ${secondAttempt}, 'official:sqli', ${HASH}, ${db.json({ outcome: "success", adopted: true } as never)}),
+        (${foreign.projectId}, ${foreign.jobId}, ${foreign.attemptId}, ${foreignSkillSelector}, ${foreignBlobSha}, NULL)`;
 
     // 仅给 noMatch 写入 query_no_match 审计证据；给 pulled 写入内置说明读取 3 次。
     await db`INSERT INTO audit_logs(actor_type, actor_id, action, project_id, resource_type, resource_id, result, after_json)
@@ -151,9 +168,36 @@ test("GET /projects/:id/skill-observability separates catalog scopes, denominato
 
       // 跨项目隔离与权限撤销
       assert.equal((await app.inject({ method: "GET", url: `/projects/${foreign.projectId}/skill-observability` })).statusCode, 403);
+      // 单项目 token 调用全局接口仅聚合自身项目，且完整响应不得泄露任何 foreign 项目字段
+      const scopedGlobalRes = await app.inject({ method: "GET", url: "/skill-observability" });
+      assert.equal(scopedGlobalRes.statusCode, 200, scopedGlobalRes.body);
+      const scopedBody = scopedGlobalRes.json();
+      assert.equal(scopedBody.scope, "global");
+      assert.equal(scopedBody.project_scope_summary.total_projects, 1);
+      assert.equal(scopedBody.job_counts.total_jobs, 3);
+      assert.equal(scopedBody.project_summaries.length, 1);
+      assert.equal(scopedBody.project_summaries[0].project_id, pulled.projectId);
+      assert.equal(scopedBody.stage_breakdown.pull_denied_jobs, "unknown");
+      assert.equal(
+        scopedBody.skill_items.some(
+          (item: { selector: string; display_name?: string | null }) =>
+            item.selector === foreignSkillSelector || item.display_name === foreignSkillTitle,
+        ),
+        false,
+      );
+      const serializedScoped = JSON.stringify(scopedBody);
+      assert.equal(serializedScoped.includes(foreign.projectId), false);
+      assert.equal(serializedScoped.includes(foreignProjectName), false);
+      assert.equal(serializedScoped.includes("foreign-secret-skill"), false);
+      assert.equal(serializedScoped.includes(foreignSkillTitle), false);
+
       actor = { ...actor!, scopes: ["projects:write"] };
       assert.equal((await app.inject({ method: "GET", url: `/projects/${pulled.projectId}/skill-observability` })).statusCode, 403);
+      assert.equal((await app.inject({ method: "GET", url: "/skill-observability" })).statusCode, 403);
       actor = { type: "api_token", id: "global", name: "global", projectId: null, scopes: ["projects:read"] };
+      const globalRes = await app.inject({ method: "GET", url: "/skill-observability" });
+      assert.equal(globalRes.statusCode, 200, globalRes.body);
+      assert.ok(globalRes.json().project_scope_summary.total_projects >= 2);
       assert.equal((await app.inject({ method: "GET", url: `/projects/${randomUUID()}/skill-observability` })).statusCode, 404);
     } finally {
       await app.close();

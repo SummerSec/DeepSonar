@@ -29,6 +29,12 @@ export const KNOWLEDGE_MANAGEMENT_OPERATIONS: Op[] = [
   get(prefix + "/activity", "项目知识来源、积累、复用/反馈摘要及分页整理工作；反馈不是质量认证", {
     limit: { type: "integer", minimum: 1, maximum: 50, default: 10 }, offset: page.offset,
   }),
+  get("/skill-observability", "全局跨项目只读业务 Skill 加载观测统计：按调用方可见项目集聚合目录范围、统一任务漏斗、项目拉取率分桶与全量目录 Skill 生效清单；分离关键词搜索与目录浏览；无权返回 403，不可用返回 503", {
+    since: { type: "string", format: "date-time" },
+    until: { type: "string", format: "date-time" },
+    version: { type: "string", minLength: 1, maxLength: 128 },
+    job_type: { type: "string", minLength: 1, maxLength: 64 },
+  }),
   get("/projects/{id}/skill-observability", "只读业务 Skill 加载观测统计（#1850）：分列项目 Skill、可信外部来源目录（快照与当前实时可读性）、project-memory 与内置控制说明；返回观察组分子分母、独立归档覆盖率及环节状态；缺失请求证据与缺失反馈显式保持未知，不回填零；无权/撤销返回 403，不可用返回 503", {
     since: { type: "string", format: "date-time" },
     until: { type: "string", format: "date-time" },

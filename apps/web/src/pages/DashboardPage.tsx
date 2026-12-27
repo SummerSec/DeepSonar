@@ -15,6 +15,7 @@ import {
   type UnifiedProjectRow,
 } from "../components/dashboard/DashboardKeySignals";
 import { DashboardKpiGrid, type DashboardKpiSelection } from "../components/dashboard/DashboardKpiGrid";
+import { DashboardSkillSummaryCard } from "../components/dashboard/DashboardSkillSummaryCard";
 import {
   DashboardSignalDrawer,
   type DashboardInspectedItem,
@@ -441,6 +442,9 @@ export function DashboardPage() {
                 </div>
               </section>
             )}
+
+            {/* 全局 Skill 态势概览（第二层分析区，下钻至 /agents?tab=observability） */}
+            {emptyKind === "none" && <DashboardSkillSummaryCard />}
 
             {/* 底部资源与消耗明细：复用 UsageLedgerBoard 自带收起能力 */}
             {emptyKind === "none" && <UsageLedgerBoard scope="global" />}

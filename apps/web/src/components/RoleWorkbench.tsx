@@ -27,7 +27,12 @@ import {
   type SkillSource,
   type SkillSourceDetail,
 } from "../api";
-import type { SkillObservabilityQuery, SkillObservabilitySummary } from "../ProjectKnowledgeApi";
+import type {
+  GlobalSkillObservabilitySummary,
+  SkillObservabilityQuery,
+  SkillObservabilitySummary,
+  SkillOptimizationSignal,
+} from "../ProjectKnowledgeApi";
 import { RoleConfigEditor, type RoleEditorSection } from "../RoleConfigEditor";
 import { SearchableSelect } from "../SearchableSelect";
 import { RolePermissionMatrix } from "./RolePermissionMatrix";
@@ -85,6 +90,10 @@ export interface RoleWorkbenchProps {
   onDeleteRole?: (roleId: string) => Promise<void>;
   /** 兼容测试或外层预选视图。 */
   defaultView?: WorkbenchView;
+  /** 预选的观测项目（null 为全局全部项目）。 */
+  initialObservabilityProjectId?: string | null;
+  /** 预选的观测状态筛选。 */
+  initialObservabilitySignal?: SkillOptimizationSignal | "all" | "attention";
   /** 可选注入，默认在全局「使用观测」视图中按需调用 api.projects。 */
   projectsLoader?: () => Promise<Project[]>;
   /** 可选注入，透传给 SkillObservabilityPanel。 */
@@ -93,6 +102,11 @@ export interface RoleWorkbenchProps {
     query: SkillObservabilityQuery,
     signal: AbortSignal,
   ) => Promise<SkillObservabilitySummary>;
+  /** 可选注入，透传给 SkillObservabilityPanel 全局模式。 */
+  loadGlobalObservabilityFn?: (
+    query: SkillObservabilityQuery,
+    signal: AbortSignal,
+  ) => Promise<GlobalSkillObservabilitySummary>;
 }
 
 export function RoleWorkbench({
@@ -114,10 +128,16 @@ export function RoleWorkbench({
   onUpdateRole,
   onDeleteRole,
   defaultView = "roles",
+  initialObservabilityProjectId = null,
+  initialObservabilitySignal,
   projectsLoader,
   loadObservabilityFn,
+  loadGlobalObservabilityFn,
 }: RoleWorkbenchProps) {
   const [view, setView] = useState<WorkbenchView>(defaultView);
+  useEffect(() => {
+    if (defaultView === "observability") setView("observability");
+  }, [defaultView]);
   const [roleQuery, setRoleQuery] = useState("");
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
   const [mobileShowDetail, setMobileShowDetail] = useState(false);
@@ -132,7 +152,9 @@ export function RoleWorkbench({
   const [roleModalError, setRoleModalError] = useState<string | null>(null);
 
   const [obsProjects, setObsProjects] = useState<Project[] | null>(null);
-  const [obsProjectId, setObsProjectId] = useState<string | null>(projectId);
+  const [obsProjectId, setObsProjectId] = useState<string | null>(
+    projectId ?? initialObservabilityProjectId ?? null,
+  );
   const [obsProjectsError, setObsProjectsError] = useState<string | null>(null);
 
   const listRef = useRef<HTMLDivElement>(null);
@@ -142,7 +164,13 @@ export function RoleWorkbench({
       setObsProjectId(projectId);
       return;
     }
-    if (view !== "observability" || obsProjects !== null) return;
+    if (initialObservabilityProjectId) {
+      setObsProjectId(initialObservabilityProjectId);
+    }
+  }, [projectId, initialObservabilityProjectId]);
+
+  useEffect(() => {
+    if (projectId || view !== "observability" || obsProjects !== null) return;
     let active = true;
     const loader = projectsLoader ?? (() => api.projects());
     loader()
@@ -150,7 +178,6 @@ export function RoleWorkbench({
         if (!active) return;
         setObsProjects(list);
         setObsProjectsError(null);
-        setObsProjectId((prev) => prev && list.some((p) => p.id === prev) ? prev : (list[0]?.id ?? null));
       })
       .catch(() => {
         if (!active) return;
@@ -581,35 +608,31 @@ export function RoleWorkbench({
         <div className="rw-obs-pane" aria-label="Skill 使用与平台 API 观测视图">
           {!projectId && (
             <div className="rw-obs-toolbar">
-              <span className="rw-meta-text">所属项目</span>
+              <span className="rw-meta-text">观测范围</span>
               <div className="rw-obs-picker">
                 <SearchableSelect
                   ariaLabel="选择观测项目"
                   value={obsProjectId ?? ""}
                   onChange={(value) => setObsProjectId(value || null)}
-                  options={(obsProjects ?? []).map((p) => ({ value: p.id, label: p.name }))}
-                  placeholder={obsProjects === null ? "正在加载项目…" : "选择项目"}
+                  options={[
+                    { value: "", label: "全部项目" },
+                    ...(obsProjects ?? []).map((p) => ({ value: p.id, label: p.name })),
+                  ]}
+                  placeholder="全部项目"
                   className="w-full"
                 />
               </div>
+              {obsProjectsError && <span className="rw-meta-text">{obsProjectsError}</span>}
             </div>
           )}
-          {obsProjectsError ? (
-            <div className="rw-empty-state">
-              <ChartBar size={18} trigger="none" />
-              <p>{obsProjectsError}</p>
-            </div>
-          ) : obsProjectId ? (
-            <SkillObservabilityPanel
-              projectId={obsProjectId}
-              loadFn={loadObservabilityFn}
-            />
-          ) : (
-            <div className="rw-empty-state">
-              <ChartBar size={18} trigger="none" />
-              <p>{obsProjects === null ? "正在加载可观测项目…" : "暂无可查看的项目。"}</p>
-            </div>
-          )}
+          <SkillObservabilityPanel
+            projectId={projectId ?? obsProjectId}
+            projectName={(obsProjects ?? []).find((p) => p.id === (projectId ?? obsProjectId))?.name ?? null}
+            onSelectProject={projectId ? undefined : (nextId) => setObsProjectId(nextId)}
+            initialSignalFilter={initialObservabilitySignal}
+            loadFn={loadObservabilityFn}
+            loadGlobalFn={loadGlobalObservabilityFn}
+          />
         </div>
       ) : (
         <RolePermissionMatrix

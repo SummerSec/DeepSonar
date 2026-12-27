@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import Fastify from "fastify";
-import { SkillObservabilitySummarySchema } from "@deepsonar/shared-types";
+import {
+  GlobalSkillObservabilitySummarySchema,
+  SkillObservabilitySummarySchema,
+} from "@deepsonar/shared-types";
 import type { Actor } from "../../auth.js";
 import {
   canReadProjectSkillObservability,
@@ -16,6 +19,13 @@ import {
   type ObservabilityJobInput,
   type ObservabilityUsageInput,
 } from "./skill-observability.js";
+import {
+  BUILTIN_SKILL_SOURCE_NAME,
+  computeGlobalSkillObservability,
+  extractCatalogEntriesFromSourceRow,
+  isBrowseQueryAudit,
+  resolveSkillDisplayMeta,
+} from "./skill-observability-global.js";
 
 const HASH_A = "a".repeat(64);
 const HASH_B = "b".repeat(64);
@@ -376,7 +386,7 @@ test("场景6：路由严格执行权限隔离（403）、参数校验（400）�
       return [{ kind: "memory", count: 2 }];
     }
     if (query.includes("FROM skill_sources")) {
-      return [{ module_count: 3 }];
+      return [{ id: "src-1", name: "ext", official_catalog_version: null, catalog_json: [{ id: "m1" }, { id: "m2" }, { id: "m3" }] }];
     }
     if (query.includes("FROM jobs")) {
       return [];
@@ -444,7 +454,9 @@ test("任务详情单 Job 观测摘要与项目级入口权限一致：仅 tasks
   const mockDb = async (strings: TemplateStringsArray) => {
     dbCalls += 1;
     const query = strings.join("?");
-    if (query.includes("FROM skill_sources")) return [{ module_count: 2 }];
+    if (query.includes("FROM skill_sources")) {
+      return [{ id: "src-1", name: "ext", official_catalog_version: null, catalog_json: [{ id: "m1" }, { id: "m2" }] }];
+    }
     return [];
   };
 
@@ -795,4 +807,326 @@ test("逐 Skill 优化信号、历史无 returned_selectors 诚实为 null 与�
   assert.equal(jobSummary.platform_api_calls[0]!.status, "denied");
   assert.equal(jobSummary.platform_api_calls[0]!.error_code, "OPERATION_NOT_ALLOWED");
   assert.equal(jobSummary.platform_api_summary.length, 2);
+});
+
+test("目录浏览与关键词搜索分离：has_query=false 计入 browse_hit_count 且不触发 high_drop_off", () => {
+  const projectId = randomUUID();
+  const job1: ObservabilityJobInput = {
+    id: randomUUID(),
+    type: "explore",
+    transcript_uri: "evidence://b1",
+    agent_snapshot_json: makeSnapshot({ externalSources: [{ module_count: 2 }] }),
+  };
+  const job2: ObservabilityJobInput = {
+    id: randomUUID(),
+    type: "explore",
+    transcript_uri: "evidence://b2",
+    agent_snapshot_json: makeSnapshot({ externalSources: [{ module_count: 2 }] }),
+  };
+  const builtinId = "f150e774-1111-4444-8888-000000000001";
+  const parsedSource = extractCatalogEntriesFromSourceRow({
+    id: builtinId,
+    name: BUILTIN_SKILL_SOURCE_NAME,
+    official_catalog_version: 2,
+    catalog_json: [
+      { id: "vuln-definitions", name: "漏洞定义", kind: "skill" },
+      { id: "dormant-guide", name: "休眠指南", kind: "skill" },
+      { id: "internal-agent", name: "非技能模块", kind: "agent" },
+    ],
+  });
+  assert.equal(parsedSource.entries.length, 2);
+  assert.equal(parsedSource.entries[0]!.sourceKind, "builtin");
+  assert.equal(isBrowseQueryAudit({ operation: "list_available_skills", has_query: false }), true);
+  assert.equal(isBrowseQueryAudit({ operation: "search_skills", has_query: true }), false);
+
+  const summary = computeProjectSkillObservability({
+    projectId,
+    samplingSnapshotAt: SNAPSHOT_AT,
+    filters: {},
+    projectSkillCount: 0,
+    projectMemoryCount: 0,
+    externalSourceCount: 1,
+    externalModuleCount: 2,
+    liveReadable: true,
+    jobs: [job1, job2],
+    usages: [
+      {
+        job_id: job1.id,
+        attempt_id: "att-1",
+        selector: `${builtinId}:vuln-definitions`,
+        content_sha256: HASH_A,
+        feedback_json: null,
+        created_at: "2026-12-26T10:00:00.000Z",
+      },
+    ],
+    auditEvidence: [
+      {
+        job_id: job1.id,
+        action: "project_knowledge.skill_query_matched",
+        after_json: {
+          operation: "list_available_skills",
+          has_query: false,
+          returned_selectors: [`${builtinId}:vuln-definitions`, `${builtinId}:dormant-guide`],
+        },
+      },
+      {
+        job_id: job2.id,
+        action: "project_knowledge.skill_query_matched",
+        after_json: {
+          operation: "list_available_skills",
+          has_query: false,
+          returned_selectors: [`${builtinId}:dormant-guide`],
+        },
+      },
+    ],
+    catalogEntries: parsedSource.entries,
+  });
+
+  const parsed = SkillObservabilitySummarySchema.parse(summary);
+  const pulled = parsed.skill_items.find((i) => i.selector === `${builtinId}:vuln-definitions`)!;
+  const dormant = parsed.skill_items.find((i) => i.selector === `${builtinId}:dormant-guide`)!;
+
+  // 无反馈且无关键词搜索转化 -> evidence_insufficient（绝不误标 healthy）
+  assert.equal(pulled.source_kind, "builtin");
+  assert.equal(pulled.display_name, "漏洞定义");
+  assert.equal(pulled.search_hit_count, null);
+  assert.equal(pulled.browse_hit_count, 1);
+  assert.equal(pulled.feedback_unrated_count, 1);
+  assert.equal(pulled.optimization_signal, "evidence_insufficient");
+
+  // 仅被目录浏览命中 2 次且零拉取 -> unused_in_catalog（绝不误触发 high_drop_off）
+  assert.equal(dormant.browse_hit_count, 2);
+  assert.equal(dormant.pull_count, 0);
+  assert.equal(dormant.optimization_signal, "unused_in_catalog");
+
+  // 统一任务口径漏斗
+  assert.deepEqual(parsed.funnel, {
+    authorized_jobs: 2,
+    discovered_jobs: 2,
+    searched_jobs: null,
+    browsed_jobs: 2,
+    pulled_jobs: 1,
+    feedback_jobs: 0,
+    adopted_jobs: 0,
+    unhelpful_jobs: 0,
+  });
+
+  // 回退解析剥离 UUID 前缀
+  const meta = resolveSkillDisplayMeta("f250e774-2222-4444-8888-000000000002:idor-guide");
+  assert.equal(meta.displayName, "idor-guide");
+  assert.equal(meta.sourceKind, "external");
+});
+
+test("全局跨项目聚合：4 档拉取率分桶、按未拉取拖累排序、覆盖项目数与 GET /skill-observability 鉴权", async () => {
+  const mkJobs = (n: number): ObservabilityJobInput[] =>
+    Array.from({ length: n }, (_, i) => ({
+      id: randomUUID(),
+      type: "explore",
+      transcript_uri: `evidence://j-${i}`,
+      agent_snapshot_json: makeSnapshot({ externalSources: [{ module_count: 2 }] }),
+    }));
+  const builtinEntry = {
+    selector: "src-b:vuln-def",
+    displayName: "漏洞定义",
+    sourceName: BUILTIN_SKILL_SOURCE_NAME,
+    sourceKind: "builtin" as const,
+  };
+  const pHighJobs = mkJobs(2);
+  const pMedJobs = mkJobs(4);
+  const pLowJobs = mkJobs(20);
+  const pZeroJobs = mkJobs(5);
+  const pInactiveJobs = mkJobs(0);
+  const pHighId = randomUUID();
+  const pMedId = randomUUID();
+  const pLowId = randomUUID();
+  const pZeroId = randomUUID();
+  const pInactiveId = randomUUID();
+
+  const useJob = (job: ObservabilityJobInput, adopted = false): ObservabilityUsageInput => ({
+    job_id: job.id,
+    attempt_id: "att-1",
+    selector: builtinEntry.selector,
+    content_sha256: HASH_A,
+    feedback_json: adopted ? { adopted: true, outcome: "helpful" } : null,
+  });
+
+  const global = computeGlobalSkillObservability({
+    samplingSnapshotAt: SNAPSHOT_AT,
+    filters: {},
+    liveReadable: true,
+    globalExternalSourceCount: 1,
+    globalExternalModuleCount: 1,
+    globalExternalEntries: [builtinEntry],
+    projects: [
+      {
+        id: pHighId, name: "P-High", projectSkillCount: 0, projectMemoryCount: 0,
+        externalSourceCount: 1, externalModuleCount: 1, catalogEntries: [builtinEntry],
+        jobs: pHighJobs, usages: [useJob(pHighJobs[0]!, true)], auditEvidence: [],
+      },
+      {
+        id: pMedId, name: "P-Med", projectSkillCount: 0, projectMemoryCount: 0,
+        externalSourceCount: 1, externalModuleCount: 1, catalogEntries: [builtinEntry],
+        jobs: pMedJobs, usages: [useJob(pMedJobs[0]!)], auditEvidence: [],
+      },
+      {
+        id: pLowId, name: "P-Low", projectSkillCount: 0, projectMemoryCount: 0,
+        externalSourceCount: 1, externalModuleCount: 1, catalogEntries: [builtinEntry],
+        jobs: pLowJobs, usages: [useJob(pLowJobs[0]!)], auditEvidence: [],
+      },
+      {
+        id: pZeroId, name: "P-Zero", projectSkillCount: 0, projectMemoryCount: 0,
+        externalSourceCount: 1, externalModuleCount: 1, catalogEntries: [builtinEntry],
+        jobs: pZeroJobs, usages: [], auditEvidence: [],
+      },
+      {
+        id: pInactiveId, name: "P-Inactive", projectSkillCount: 0, projectMemoryCount: 0,
+        externalSourceCount: 1, externalModuleCount: 1, catalogEntries: [builtinEntry],
+        jobs: pInactiveJobs, usages: [], auditEvidence: [],
+      },
+    ],
+  });
+
+  const parsed = GlobalSkillObservabilitySummarySchema.parse(global);
+  assert.equal(parsed.project_scope_summary.total_projects, 5);
+  assert.equal(parsed.project_scope_summary.active_projects, 4);
+  assert.equal(parsed.project_scope_summary.pulled_projects, 3);
+  assert.deepEqual(parsed.project_scope_summary.pull_rate_buckets, {
+    high: 1,   // P-High 1/2 = 50%
+    medium: 1, // P-Med 1/4 = 25%
+    low: 1,    // P-Low 1/20 = 5%
+    zero: 1,   // P-Zero 0/5 = 0%
+  });
+  // 默认按未拉取授权任务数降序：P-Low (19) > P-Zero (5) > P-Med (3) > P-High (1) > P-Inactive (0)
+  assert.deepEqual(
+    parsed.project_summaries.map((p) => p.project_name),
+    ["P-Low", "P-Zero", "P-Med", "P-High", "P-Inactive"],
+  );
+  assert.equal(parsed.skill_items[0]!.project_coverage_count, 3);
+
+  // 验证 GET /skill-observability 鉴权、项目 token 隔离与 503 不可用
+  let actor: Actor | undefined = {
+    type: "api_token",
+    id: "tok-global",
+    name: "global-reader",
+    projectId: null,
+    scopes: ["projects:read"],
+  };
+  let seenActorProjectId: string | null = "unset";
+  let throwDb = false;
+  const mockDb = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+    if (throwDb) throw new Error("boom");
+    const q = strings.join("?");
+    if (q.includes("FROM projects")) {
+      seenActorProjectId = (values[0] as string | null) ?? null;
+      return [{ id: pHighId, name: "P-High" }];
+    }
+    if (q.includes("FROM skill_sources")) {
+      return [{ id: "src-b", name: BUILTIN_SKILL_SOURCE_NAME, official_catalog_version: 1, catalog_json: [{ id: "vuln-def", name: "漏洞定义", kind: "skill" }] }];
+    }
+    return [];
+  };
+  const app = Fastify();
+  app.addHook("onRequest", async (req) => { req.actor = actor; });
+  registerSkillObservabilityRoutes(app, { db: mockDb as never });
+  try {
+    const okGlobal = await app.inject({ method: "GET", url: "/skill-observability" });
+    assert.equal(okGlobal.statusCode, 200, okGlobal.body);
+    assert.equal(seenActorProjectId, null);
+    assert.equal(okGlobal.json().scope, "global");
+    assert.ok(Number(okGlobal.headers["x-ratelimit-limit"]) === 300);
+
+    // 项目 token 仅查本项目
+    actor = { type: "api_token", id: "tok-p", name: "p-reader", projectId: pHighId, scopes: ["projects:read"] };
+    const okScoped = await app.inject({ method: "GET", url: "/skill-observability" });
+    assert.equal(okScoped.statusCode, 200);
+    assert.equal(seenActorProjectId, pHighId);
+
+    // 缺 scope -> 403
+    actor = { type: "api_token", id: "tok-w", name: "w", projectId: null, scopes: ["tasks:read"] };
+    assert.equal((await app.inject({ method: "GET", url: "/skill-observability" })).statusCode, 403);
+
+    // 无 actor -> 403
+    actor = undefined;
+    assert.equal((await app.inject({ method: "GET", url: "/skill-observability" })).statusCode, 403);
+
+    // DB 故障 -> 503
+    actor = { type: "api_token", id: "tok-global", name: "global-reader", projectId: null, scopes: ["projects:read"] };
+    throwDb = true;
+    const failRes = await app.inject({ method: "GET", url: "/skill-observability" });
+    assert.equal(failRes.statusCode, 503);
+    assert.equal(failRes.json().error_code, "SKILL_OBSERVABILITY_UNAVAILABLE");
+  } finally {
+    await app.close();
+  }
+});
+
+test("全局 unpulled_authorized_jobs 复用逐任务口径，不受非授权拉取记录抵消", () => {
+  const projA = "00000000-0000-4000-8000-0000000000a1";
+  const projB = "00000000-0000-4000-8000-0000000000b1";
+  const authSnapshot = { platform_tools: ["search_skills", "pull_skill"] };
+  const pullOnlySnapshot = { platform_tools: ["pull_skill"] };
+  const mkJob = (id: string, snapshot: Record<string, unknown>) => ({
+    id,
+    type: "explore",
+    transcript_uri: `evidence://${id}`,
+    agent_snapshot_json: snapshot,
+  });
+  const aAuth1 = mkJob("a-auth-1", authSnapshot);
+  const aAuth2 = mkJob("a-auth-2", authSnapshot);
+  const aPullOnly1 = mkJob("a-pull-1", pullOnlySnapshot);
+  const aPullOnly2 = mkJob("a-pull-2", pullOnlySnapshot);
+  const bAuth1 = mkJob("b-auth-1", authSnapshot);
+  const mkUsage = (jobId: string): ObservabilityUsageInput => ({
+    job_id: jobId,
+    attempt_id: `att-${jobId}`,
+    selector: "official:sqli",
+    content_sha256: "b".repeat(64),
+    feedback_json: null,
+  });
+
+  const result = computeGlobalSkillObservability({
+    samplingSnapshotAt: "2026-12-27T00:00:00.000Z",
+    filters: {},
+    liveReadable: true,
+    globalExternalSourceCount: 1,
+    globalExternalModuleCount: 1,
+    globalExternalEntries: [
+      { selector: "official:sqli", displayName: "SQL 注入", sourceName: "Official", sourceKind: "external" },
+    ],
+    projects: [
+      {
+        id: projA,
+        name: "Project-A",
+        projectSkillCount: 0,
+        projectMemoryCount: 0,
+        externalSourceCount: 1,
+        externalModuleCount: 1,
+        catalogEntries: [],
+        jobs: [aAuth1, aAuth2, aPullOnly1, aPullOnly2],
+        usages: [mkUsage(aPullOnly1.id), mkUsage(aPullOnly2.id)],
+        auditEvidence: [],
+      },
+      {
+        id: projB,
+        name: "Project-B",
+        projectSkillCount: 0,
+        projectMemoryCount: 0,
+        externalSourceCount: 1,
+        externalModuleCount: 1,
+        catalogEntries: [],
+        jobs: [bAuth1],
+        usages: [],
+        auditEvidence: [],
+      },
+    ],
+  });
+
+  const parsed = GlobalSkillObservabilitySummarySchema.parse(result);
+  assert.equal(parsed.project_summaries[0]!.project_id, projA);
+  assert.equal(parsed.project_summaries[0]!.unpulled_authorized_jobs, 2);
+  assert.equal(parsed.project_summaries[1]!.project_id, projB);
+  assert.equal(parsed.project_summaries[1]!.unpulled_authorized_jobs, 1);
+  const sumUnpulled = parsed.project_summaries.reduce((acc, p) => acc + p.unpulled_authorized_jobs, 0);
+  assert.equal(sumUnpulled, parsed.stage_breakdown.authorized_without_usage_jobs);
+  assert.equal(parsed.stage_breakdown.authorized_without_usage_jobs, 3);
 });

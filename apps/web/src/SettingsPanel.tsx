@@ -691,6 +691,9 @@ export function SettingsPanel({
         {activeTab === "roles" && (
           <RoleWorkbench
             projectId={projectId}
+            defaultView={searchParams.get("tab") === "observability" ? "observability" : "roles"}
+            initialObservabilityProjectId={searchParams.get("project_id")}
+            initialObservabilitySignal={searchParams.get("signal") === "attention" ? "attention" : undefined}
             roles={roles}
             globalConfigs={globalConfigs}
             projConfigs={projConfigs}
