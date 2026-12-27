@@ -55,7 +55,11 @@ export async function readRuntimeArtifact(jobId: string, input: RuntimeArtifactR
     if (!Number.isSafeInteger(meta.bytes) || meta.bytes < 0 || meta.bytes > PI_RPC_READ_MAX_BYTES) {
       throw new RuntimeArtifactReadError("PI_RPC_READ_BUDGET_EXCEEDED", 413);
     }
-    const filePath = path.join(config.storage.blobDir, "jobs", jobId, input.path);
+    const jobsRoot = path.resolve(config.storage.blobDir, "jobs");
+    const jobRoot = path.resolve(jobsRoot, jobId);
+    if (!jobRoot.startsWith(jobsRoot + path.sep)) throw new RuntimeArtifactReadError("PI_RPC_ARCHIVE_NOT_FOUND", 404);
+    const filePath = path.resolve(jobRoot, input.path);
+    if (!filePath.startsWith(jobRoot + path.sep)) throw new RuntimeArtifactReadError("PI_RPC_ARCHIVE_NOT_FOUND", 404);
     const handle = await open(filePath, "r");
     let source: Buffer;
     try {
