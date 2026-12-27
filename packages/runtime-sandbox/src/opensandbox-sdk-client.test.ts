@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { ConnectionConfig, Sandbox, SandboxManager } from "@alibaba-group/opensandbox";
-import { createSdkOpenSandboxClient, assertOpenSandboxSdkPin, commandWithEnv, installedOpenSandboxSdkVersion, isOpenSandboxGoneError, classifyOpenSandboxUploadFault, isOpenSandboxUploadFailureMessage, isTransientOpenSandboxProxyError, isTransientOpenSandboxUploadError, joinCommandLogText, normalizeOpenSandboxSdkError, runCommandWithRetry, writeFilesWithRetry } from "./opensandbox-sdk-client.js";
+import { createSdkOpenSandboxClient, assertOpenSandboxSdkPin, commandTransportTimeoutMs, commandWithEnv, installedOpenSandboxSdkVersion, isOpenSandboxGoneError, classifyOpenSandboxUploadFault, isOpenSandboxUploadFailureMessage, isTransientOpenSandboxProxyError, isTransientOpenSandboxUploadError, joinCommandLogText, normalizeOpenSandboxSdkError, recycleSandboxTransport, runCommandWithRetry, writeFilesWithRetry, type RecycleSandboxTransportState } from "./opensandbox-sdk-client.js";
 import { OPENSANDBOX_SDK_VERSION } from "./opensandbox-version.js";
 import { AGENT_CLI_RUNTIME_ADAPTERS } from "./runtime-adapters.js";
 
@@ -478,4 +478,152 @@ test("wrapSandbox.run retries transient 502 only when idempotent is true", async
   await assert.rejects(session2.run("touch /tmp/side-effect"), /Server disconnected without sending a response/);
   assert.equal(nonIdempotentRuns, 1);
   assert.equal(nonIdempotentCloses, 0);
+});
+
+test("recycleSandboxTransport keeps previous transport intact on connect failure", async () => {
+  let closeCalls = 0;
+  const previous = {
+    id: "sbx-keep",
+    connectionConfig: {
+      closeTransport: async () => { closeCalls += 1; },
+    },
+  } as unknown as Sandbox;
+  const state: RecycleSandboxTransportState = { sandbox: previous };
+
+  await assert.rejects(
+    recycleSandboxTransport(
+      state,
+      { domain: "127.0.0.1:1", apiKey: "" },
+      async () => { throw new Error("proxy temporarily unavailable"); },
+    ),
+    /proxy temporarily unavailable/,
+  );
+
+  assert.equal(state.sandbox, previous, "failed reconnect must keep the existing sandbox handle");
+  assert.equal(closeCalls, 0, "must never close the previous transport when reconnect fails");
+  assert.equal(state.recycling, undefined, "recycling latch must clear after rejection");
+});
+
+test("recycleSandboxTransport connects with skipHealthCheck, swaps before closing, and coalesces concurrent calls", async () => {
+  const sequence: string[] = [];
+  let connectCalls = 0;
+  let releaseConnect!: () => void;
+  const connectGate = new Promise<void>((resolve) => { releaseConnect = resolve; });
+  const previous = {
+    id: "sbx-swap",
+    connectionConfig: {
+      closeTransport: async () => {
+        assert.equal(state.sandbox, next, "previous transport must only close after swap");
+        sequence.push("close-previous");
+      },
+    },
+  } as unknown as Sandbox;
+  const next = { id: "sbx-swap", connectionConfig: { closeTransport: async () => {} } } as unknown as Sandbox;
+  const state: RecycleSandboxTransportState = { sandbox: previous };
+
+  const fakeConnect = async (opts: { sandboxId: string; skipHealthCheck?: boolean }) => {
+    connectCalls += 1;
+    assert.equal(opts.sandboxId, "sbx-swap");
+    assert.equal(opts.skipHealthCheck, true);
+    sequence.push("connect-start");
+    await connectGate;
+    sequence.push("connect-done");
+    return next;
+  };
+
+  const p1 = recycleSandboxTransport(state, { domain: "127.0.0.1:1", apiKey: "" }, fakeConnect as unknown as typeof Sandbox.connect);
+  const p2 = recycleSandboxTransport(state, { domain: "127.0.0.1:1", apiKey: "" }, fakeConnect as unknown as typeof Sandbox.connect);
+  releaseConnect();
+  await Promise.all([p1, p2]);
+
+  assert.equal(connectCalls, 1, "concurrent callers must share one in-flight reconnect");
+  assert.equal(state.sandbox, next);
+  assert.equal(state.recycling, undefined);
+  assert.deepEqual(sequence, ["connect-start", "connect-done", "close-previous"]);
+});
+
+test("wrapSandbox.run passes an AbortSignal when timeoutMs is set and recycles idempotent hung commands", async (t) => {
+  assert.equal(commandTransportTimeoutMs(undefined), undefined);
+  assert.equal(commandTransportTimeoutMs(0), undefined);
+  assert.equal(commandTransportTimeoutMs(5_000), 10_000);
+  assert.equal(commandTransportTimeoutMs(1_200), 7_000);
+
+  let attempt = 0;
+  let closeCalls = 0;
+  let abortedSignals = 0;
+  const observedSignals: Array<AbortSignal | undefined> = [];
+
+  const makeSandbox = () => ({
+    id: "sbx-sse-timeout",
+    connectionConfig: {
+      protocol: "http",
+      closeTransport: async () => { closeCalls += 1; },
+    },
+    commands: {
+      run: async (_cmd: string, _opts: unknown, _handlers: unknown, signal?: AbortSignal) => {
+        attempt += 1;
+        observedSignals.push(signal);
+        if (attempt === 1) {
+          assert.ok(signal instanceof AbortSignal, "timeoutMs must attach an AbortSignal to commands.run");
+          return await new Promise<never>((_resolve, reject) => {
+            signal.addEventListener("abort", () => {
+              abortedSignals += 1;
+              reject(signal.reason ?? new Error("aborted"));
+            }, { once: true });
+          });
+        }
+        return { exitCode: 0, logs: { stdout: [{ text: "recovered" }], stderr: [] } };
+      },
+    },
+    files: { writeFiles: async () => {}, readBytes: async () => new Uint8Array() },
+    getInfo: async () => ({ status: { state: "Running" } }),
+    getEndpoint: async () => ({ endpoint: "127.0.0.1:44772", headers: {} }),
+    kill: async () => {},
+    close: async () => {},
+  });
+
+  t.mock.method(Sandbox, "connect", async () => makeSandbox() as unknown as Sandbox);
+  const client = createSdkOpenSandboxClient({ domain: "127.0.0.1:1", apiKey: "" });
+  const session = await client.connect("sbx-sse-timeout");
+  assert.ok(session);
+
+  // Use mock setTimeout for deterministic fast test: immediately fire timeout for the 6000ms transport deadline.
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms === 6_000) return realSetTimeout(fn, 5, ...args);
+    return realSetTimeout(fn, ms, ...args);
+  }) as typeof setTimeout);
+
+  const ok = await session.run("true", { timeoutMs: 1_000, idempotent: true });
+  assert.deepEqual(ok, { exitCode: 0, stdout: "recovered", stderr: "" });
+  assert.equal(attempt, 2);
+  assert.equal(abortedSignals, 1);
+  assert.equal(closeCalls, 1);
+  assert.ok(observedSignals[0] instanceof AbortSignal);
+  assert.ok(observedSignals[1] instanceof AbortSignal);
+
+  // Non-idempotent command must fail closed on transport timeout without retrying or recycling.
+  let nonIdemAttempts = 0;
+  let nonIdemCloses = 0;
+  t.mock.method(Sandbox, "connect", async () => ({
+    ...makeSandbox(),
+    connectionConfig: {
+      protocol: "http",
+      closeTransport: async () => { nonIdemCloses += 1; },
+    },
+    commands: {
+      run: async (_cmd: string, _opts: unknown, _handlers: unknown, signal?: AbortSignal) => {
+        nonIdemAttempts += 1;
+        assert.ok(signal instanceof AbortSignal);
+        return await new Promise<never>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      },
+    },
+  }) as unknown as Sandbox);
+  const session2 = await client.connect("sbx-sse-timeout");
+  assert.ok(session2);
+  await assert.rejects(session2.run("touch /tmp/once", { timeoutMs: 1_000 }), /OPENSANDBOX_COMMAND_TRANSPORT_TIMEOUT/);
+  assert.equal(nonIdemAttempts, 1);
+  assert.equal(nonIdemCloses, 0);
 });

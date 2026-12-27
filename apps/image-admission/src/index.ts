@@ -27,6 +27,16 @@ import {
   type RuntimeManualMetadata,
 } from "./runtime-manual.js";
 import { normalizeAdmissionToolsManifest } from "./tool-manifest.js";
+import {
+  ACTIVE_RESCAN_JOB_STATUSES,
+  ADMISSION_SCANNER_LABEL,
+  buildClamavRunArgs,
+  buildScannerRunArgs,
+  resolveFailedRescanBackoffSec,
+  resolveTrivyCacheVolume,
+  resolveTrivyDbRepository,
+  scannerContainerName,
+} from "./rescan-policy.js";
 
 const execFileP = promisify(execFile);
 const databaseUrl = process.env.DATABASE_URL ?? "postgres://deepsonar:deepsonar@localhost:5432/deepsonar";
@@ -34,12 +44,16 @@ const workerId = process.env.DEEPSONAR_IMAGE_ADMISSION_WORKER_ID ?? `admission-$
 const pollMs = Math.max(1_000, Number(process.env.DEEPSONAR_IMAGE_ADMISSION_POLL_MS ?? 5_000));
 const updateCheckMs = Math.max(60_000, Number(process.env.DEEPSONAR_IMAGE_UPDATE_CHECK_SEC ?? 21_600) * 1_000);
 const continuousRescanMs = Math.max(60_000, Number(process.env.DEEPSONAR_IMAGE_RESCAN_SEC ?? 86_400) * 1_000);
+const failedRescanBackoffSec = resolveFailedRescanBackoffSec();
 const scanSweepMs = Math.max(60_000, Number(process.env.DEEPSONAR_IMAGE_SCAN_SWEEP_SEC ?? 3_600) * 1_000);
 const preferredRegistry = normalizePreferredRegistry(process.env.DEEPSONAR_IMAGE_REGISTRY ?? "");
 const allowedRegistries = new Set((process.env.DEEPSONAR_ALLOWED_IMAGE_REGISTRIES ?? "ghcr.io,docker.io,registry-1.docker.io").split(",").map((value) => value.trim().toLowerCase()).filter(Boolean));
 const scannerImages = resolveScannerImages();
 const scanVolume = process.env.DEEPSONAR_IMAGE_SCAN_VOLUME ?? "deepsonar_admission_scan";
+const trivyCacheVolume = resolveTrivyCacheVolume();
+const trivyDbRepository = resolveTrivyDbRepository();
 const ADMISSION_PROBE_LABEL = "deepsonar.resource=image-admission-probe";
+const activeScannerContainers = new Set<string>();
 const sql = postgres(databaseUrl, { max: 2, connection: { application_name: "deepsonar-image-admission" } });
 
 function masterKey(): Buffer {
@@ -123,27 +137,72 @@ async function removeAdmissionProbe(containerId: string): Promise<void> {
 }
 
 async function cleanupAdmissionProbes(): Promise<void> {
-  const ids = (await docker(["ps", "-aq", "--filter", `label=${ADMISSION_PROBE_LABEL}`], 30_000))
+  const probeIds = (await docker(["ps", "-aq", "--filter", `label=${ADMISSION_PROBE_LABEL}`], 30_000))
     .split(/\s+/u)
     .filter(Boolean);
-  for (const id of ids) {
+  const scannerIds = new Set<string>();
+  for (const status of ["created", "exited", "dead"] as const) {
+    const ids = (await docker([
+      "ps", "-aq",
+      "--filter", `label=${ADMISSION_SCANNER_LABEL}`,
+      "--filter", `status=${status}`,
+    ], 30_000))
+      .split(/\s+/u)
+      .filter(Boolean);
+    for (const id of ids) scannerIds.add(id);
+  }
+  for (const id of [...probeIds, ...scannerIds]) {
     await removeAdmissionProbe(id).catch((error) => {
       console.error(`[image-admission] probe cleanup failed ${id}:`, error instanceof Error ? error.message : error);
     });
   }
 }
 
-async function scanner(name: keyof typeof scannerImages, args: string[]): Promise<string> {
-  return docker(["run", "--rm", "--network", "bridge", "-v", "/var/run/docker.sock:/var/run/docker.sock", requireImmutableScanner(name), ...args]);
+async function runNamedScanner(
+  scannerName: ScannerName,
+  scanId: string | undefined,
+  dockerArgs: string[],
+  timeout = 15 * 60_000,
+): Promise<string> {
+  const nameIdx = dockerArgs.indexOf("--name");
+  const containerName = nameIdx >= 0 ? dockerArgs[nameIdx + 1]! : scannerContainerName(scannerName, scanId);
+  activeScannerContainers.add(containerName);
+  try {
+    return await docker(dockerArgs, timeout);
+  } catch (error) {
+    // execFile timeout kills only the local docker CLI; explicitly remove the daemon container.
+    await removeAdmissionProbe(containerName).catch(() => {});
+    throw error;
+  } finally {
+    activeScannerContainers.delete(containerName);
+  }
 }
 
-async function verifyImageSignature(resolvedRef: string) {
+async function scanner(name: keyof typeof scannerImages, args: string[], scanId?: string): Promise<string> {
+  const containerName = scannerContainerName(name, scanId);
+  return runNamedScanner(
+    name,
+    scanId,
+    buildScannerRunArgs({
+      scannerImage: requireImmutableScanner(name),
+      scannerName: name,
+      containerName,
+      workerId,
+      scanId,
+      args,
+      trivyCacheVolume,
+      trivyDbRepository,
+    }),
+  );
+}
+
+async function verifyImageSignature(resolvedRef: string, scanId?: string) {
   const policy = resolveCosignVerifyPolicy();
   if (policy.mode === "skip") return skippedSignatureResult(policy.reason);
   if (policy.mode === "misconfigured") throw new Error(`scanner_misconfigured: ${policy.reason}`);
   try {
     return {
-      signature: JSON.parse(await scanner("cosign", buildCosignVerifyArgs(resolvedRef, policy))),
+      signature: JSON.parse(await scanner("cosign", buildCosignVerifyArgs(resolvedRef, policy), scanId)),
       status: "verified" as const,
     };
   } catch (error) {
@@ -264,11 +323,19 @@ async function inspectAndScanAuthorized(row: Record<string, unknown>) {
     // 同一 scanId 的历史残留先清掉（export 中途被杀会留下同名或 CLI 临时文件）。
     await unlink(archivePath).catch(() => {});
     await docker(["export", "-o", archivePath, probeId]);
-    await docker([
-      "run", "--rm", "--network", "none", "-v", `${scanVolume}:/scan:ro`,
-      "--entrypoint", "clamscan", requireImmutableScanner("clamav"),
-      "--infected", "--no-summary", archivePath,
-    ], 30 * 60_000);
+    await runNamedScanner(
+      "clamav",
+      scanId,
+      buildClamavRunArgs({
+        scannerImage: requireImmutableScanner("clamav"),
+        containerName: scannerContainerName("clamav", scanId),
+        workerId,
+        scanId,
+        scanVolume,
+        archivePath,
+      }),
+      30 * 60_000,
+    );
   } catch (error) {
     probeError = error;
   } finally {
@@ -278,9 +345,9 @@ async function inspectAndScanAuthorized(row: Record<string, unknown>) {
     if (cleanupError) throw cleanupError;
   }
 
-  const signatureScan = await verifyImageSignature(resolvedRef);
-  const sbom = JSON.parse(await scanner("syft", [resolvedRef, "-o", "cyclonedx-json"]));
-  const vulnerabilityReport = JSON.parse(await scanner("trivy", ["image", "--scanners", "vuln,secret", "--format", "json", "--severity", "HIGH,CRITICAL", resolvedRef]));
+  const signatureScan = await verifyImageSignature(resolvedRef, scanId);
+  const sbom = JSON.parse(await scanner("syft", [resolvedRef, "-o", "cyclonedx-json"], scanId));
+  const vulnerabilityReport = JSON.parse(await scanner("trivy", ["image", "--scanners", "vuln,secret", "--format", "json", "--severity", "HIGH,CRITICAL", resolvedRef], scanId));
   const criticalCount = ((vulnerabilityReport.Results ?? []) as Array<{ Vulnerabilities?: Array<{ Severity?: string }> }>).flatMap((result) => result.Vulnerabilities ?? []).filter((item) => item.Severity === "CRITICAL").length;
   const secretCount = ((vulnerabilityReport.Results ?? []) as Array<{ Secrets?: unknown[] }>).reduce((sum, result) => sum + (result.Secrets?.length ?? 0), 0);
   const vulnPolicy = evaluateVulnerabilityAdmissionPolicy({
@@ -442,17 +509,27 @@ async function tick() {
 /** 只发现新 digest，不自动替换；新版本仍从 quarantined 开始。 */
 async function checkTrackedTags() {
   const tracked = await sql`
+    WITH current_promoted AS (
+      SELECT DISTINCT ON (v.runtime_image_id) v.id
+      FROM runtime_image_versions v
+      JOIN runtime_images ri ON ri.id = v.runtime_image_id
+      WHERE v.trust_status = 'trusted'
+        AND v.promoted_at IS NOT NULL
+        AND ri.enabled = true
+        AND ri.image_key <> ALL(${[...RETIRED_RUNTIME_IMAGE_KEYS]}::text[])
+      ORDER BY v.runtime_image_id, v.promoted_at DESC, v.approved_at DESC NULLS LAST, v.created_at DESC
+    )
     SELECT v.id, v.runtime_image_id, v.version, v.image_ref, v.digest, ri.image_key
     FROM runtime_image_versions v
     JOIN runtime_images ri ON ri.id = v.runtime_image_id
     WHERE v.trust_status = 'trusted' AND ri.enabled = true
       AND v.image_ref !~ '@sha256:[0-9a-f]{64}$'
       AND (
-        v.promoted_at IS NOT NULL
+        v.id IN (SELECT id FROM current_promoted)
         OR EXISTS (
           SELECT 1 FROM jobs j
           WHERE j.agent_snapshot_json #>> '{runtime_image,runtime_image_version_id}' = v.id::text
-            AND j.status IN ('pending','claimed','provisioning','running','waiting_human','failed','timeout','orphan')
+            AND j.status = ANY(${[...ACTIVE_RESCAN_JOB_STATUSES]}::text[])
         )
       )`;
   for (const row of tracked) {
@@ -495,6 +572,16 @@ async function sweepScanVolumeTask() {
 /** 可信版本周期复扫。第三方扫描失败会自动 revoked；官方 catalog 只记失败与告警，不自动吊销。 */
 async function queueContinuousRescans() {
   await sql`
+    WITH current_promoted AS (
+      SELECT DISTINCT ON (v.runtime_image_id) v.id
+      FROM runtime_image_versions v
+      JOIN runtime_images ri ON ri.id = v.runtime_image_id
+      WHERE v.trust_status = 'trusted'
+        AND v.promoted_at IS NOT NULL
+        AND ri.enabled = true
+        AND ri.image_key <> ALL(${[...RETIRED_RUNTIME_IMAGE_KEYS]}::text[])
+      ORDER BY v.runtime_image_id, v.promoted_at DESC, v.approved_at DESC NULLS LAST, v.created_at DESC
+    )
     INSERT INTO runtime_image_scans (runtime_image_version_id)
     SELECT v.id FROM runtime_image_versions v
     JOIN runtime_images ri ON ri.id = v.runtime_image_id
@@ -502,16 +589,22 @@ async function queueContinuousRescans() {
       AND ri.image_key <> ALL(${[...RETIRED_RUNTIME_IMAGE_KEYS]}::text[])
       AND COALESCE(v.scanned_at, '-infinity'::timestamptz) < now() - (${Math.round(continuousRescanMs / 1000)} * interval '1 second')
       AND (
-        v.promoted_at IS NOT NULL
+        v.id IN (SELECT id FROM current_promoted)
         OR EXISTS (
           SELECT 1 FROM jobs j
           WHERE j.agent_snapshot_json #>> '{runtime_image,runtime_image_version_id}' = v.id::text
-            AND j.status IN ('pending','claimed','provisioning','running','waiting_human','failed','timeout','orphan')
+            AND j.status = ANY(${[...ACTIVE_RESCAN_JOB_STATUSES]}::text[])
         )
       )
       AND NOT EXISTS (
         SELECT 1 FROM runtime_image_scans s WHERE s.runtime_image_version_id = v.id
           AND s.status IN ('queued','claimed','running')
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM runtime_image_scans s
+        WHERE s.runtime_image_version_id = v.id
+          AND s.status = 'failed'
+          AND COALESCE(s.finished_at, s.started_at, s.created_at) > now() - (${failedRescanBackoffSec} * interval '1 second')
       )`;
 }
 
@@ -546,6 +639,11 @@ void maintenance.refresh();
 const shutdown = async () => {
   clearInterval(maintenanceTimer);
   maintenance.close();
+  const running = [...activeScannerContainers];
+  activeScannerContainers.clear();
+  for (const name of running) {
+    await execFileP("docker", ["rm", "-f", name], { timeout: 10_000 }).catch(() => {});
+  }
   await sql.end();
   process.exit(0);
 };

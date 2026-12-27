@@ -149,7 +149,7 @@ export function commandWithEnv(command: string, env?: Record<string, string>): s
 
 /** Transient execd/proxy failures under rootless hostfwd / ingress churn (#548). */
 export const TRANSIENT_UPLOAD_RE =
-  /Upload failed\s*\(\s*status\s*=\s*5\d\d\s*\)|UNEXPECTED_RESPONSE|BACKEND_RESPONSE_FAILED|BACKEND_CONNECTION_FAILED|Server disconnected without sending a response|An internal error occurred in the proxy|websocket proxy failure|ECONNRESET|EPIPE|socket hang up/i;
+  /Upload failed\s*\(\s*status\s*=\s*5\d\d\s*\)|UNEXPECTED_RESPONSE|BACKEND_RESPONSE_FAILED|BACKEND_CONNECTION_FAILED|OPENSANDBOX_COMMAND_TRANSPORT_TIMEOUT|Server disconnected without sending a response|An internal error occurred in the proxy|websocket proxy failure|ECONNRESET|EPIPE|socket hang up/i;
 
 export type OpenSandboxUploadFaultKind = "none" | "transient" | "persistent_signal";
 
@@ -253,27 +253,63 @@ export async function writeFilesWithRetry(
 }
 
 /**
- * Refresh the local SDK transport after a transient upload 5xx (#609).
+ * Extra grace period added on top of execd's command timeout for the client-side
+ * SSE AbortSignal so a hung proxy stream cannot block lease heartbeats indefinitely.
+ */
+export const COMMAND_TRANSPORT_TIMEOUT_GRACE_MS = 5_000;
+
+export interface RecycleSandboxTransportState {
+  sandbox: Sandbox;
+  recycling?: Promise<void>;
+}
+
+/**
+ * Refresh the local SDK transport after a transient upload/proxy 5xx (#609).
  *
  * SDK `closeTransport()` closes the undici Agent but does NOT clear
  * `_transportInitialized` / the closed dispatcher reference, so the next
  * attempt must use a brand-new `ConnectionConfig` + `Sandbox.connect`.
+ * Connect the replacement FIRST (with `skipHealthCheck: true`) and close the
+ * previous transport ONLY after `current.sandbox` is swapped, so a transient
+ * reconnect failure never bricks the cached session with a closed dispatcher.
+ * Concurrent callers share a single in-flight recycle.
  * Does not kill the remote sandbox lifecycle — only replaces local adapters.
  */
-async function recycleSandboxTransport(
-  current: { sandbox: Sandbox },
+export async function recycleSandboxTransport(
+  current: RecycleSandboxTransportState,
   connection: OpenSandboxConnection,
+  connect: typeof Sandbox.connect = Sandbox.connect,
 ): Promise<void> {
-  const previous = current.sandbox;
-  await previous.connectionConfig.closeTransport().catch(() => undefined);
-  current.sandbox = await Sandbox.connect({
-    sandboxId: previous.id,
-    connectionConfig: connectionConfig(connection),
-  });
+  if (current.recycling) return current.recycling;
+  const run = (async () => {
+    const previous = current.sandbox;
+    const next = await connect({
+      sandboxId: previous.id,
+      connectionConfig: connectionConfig(connection),
+      skipHealthCheck: true,
+    });
+    current.sandbox = next;
+    await previous.connectionConfig.closeTransport().catch(() => undefined);
+  })();
+  current.recycling = run;
+  try {
+    await run;
+  } finally {
+    if (current.recycling === run) current.recycling = undefined;
+  }
+}
+
+export function commandTransportTimeoutMs(
+  timeoutMs: number | undefined,
+  graceMs: number = COMMAND_TRANSPORT_TIMEOUT_GRACE_MS,
+): number | undefined {
+  if (timeoutMs == null || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return undefined;
+  const commandTimeoutMs = Math.max(1, Math.ceil(timeoutMs / 1000)) * 1000;
+  return commandTimeoutMs + Math.max(0, graceMs);
 }
 
 function wrapSandbox(sandbox: Sandbox, connection: OpenSandboxConnection): OpenSandboxSession {
-  const current = { sandbox };
+  const current: RecycleSandboxTransportState = { sandbox };
 
   const onTransientUploadRetry = () => recycleSandboxTransport(current, connection);
 
@@ -295,12 +331,28 @@ function wrapSandbox(sandbox: Sandbox, connection: OpenSandboxConnection): OpenS
         cmd = `sh -c ${shellQuote(command)} < ${shellQuote(tmp)}`;
       }
       try {
-        const execute = () => current.sandbox.commands.run(cmd, {
-          workingDirectory: options?.cwd,
-          timeoutSeconds: options?.timeoutMs != null ? Math.max(1, Math.ceil(options.timeoutMs / 1000)) : undefined,
-          envs: options?.env,
-          ...(options?.uid != null ? { uid: options.uid, gid: options.gid ?? 0 } : {}),
-        });
+        const execute = async () => {
+          const transportTimeoutMs = commandTransportTimeoutMs(options?.timeoutMs);
+          const runOpts = {
+            workingDirectory: options?.cwd,
+            timeoutSeconds: options?.timeoutMs != null ? Math.max(1, Math.ceil(options.timeoutMs / 1000)) : undefined,
+            envs: options?.env,
+            ...(options?.uid != null ? { uid: options.uid, gid: options.gid ?? 0 } : {}),
+          };
+          if (transportTimeoutMs === undefined) {
+            return current.sandbox.commands.run(cmd, runOpts);
+          }
+          const controller = new AbortController();
+          const timer = setTimeout(
+            () => controller.abort(new Error(`OPENSANDBOX_COMMAND_TRANSPORT_TIMEOUT after ${transportTimeoutMs}ms`)),
+            transportTimeoutMs,
+          );
+          try {
+            return await current.sandbox.commands.run(cmd, runOpts, undefined, controller.signal);
+          } finally {
+            clearTimeout(timer);
+          }
+        };
         // 仅显式标记 idempotent: true 的只读探测命令允许瞬态代理重试；其余命令 fail closed。
         const execution = options?.idempotent === true
           ? await runCommandWithRetry(execute, { onTransientRetry: onTransientUploadRetry })
