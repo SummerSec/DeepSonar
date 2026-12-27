@@ -1,5 +1,56 @@
 ## [Unreleased]
 
+## [0.10.8] - 2026-12-28
+
+### 新增
+
+- **接入 OpenUI 交互式报告、零外链离线 HTML 导出与人工介入结构化表单（#1909，Schema 108）**：
+  - 在 `packages/shared-types` 新增 `openui-report.ts` 与 `openui-human-form.ts` 作为组件白名单、props 校验、载荷体积/深度上限及受控动作枚举的单一真相源（硬拒绝收集明文密码/密钥/Token/Cookie 的字段）。
+  - 在 `database/schema.sql` 与 `apps/scheduler/src/schema-version.ts` 将 `SCHEMA_VERSION` 由 `107` 升至 `108`（2026-12-28 核对），为 `task_reports` 与 `finding_reports` 新增可空列 `openui_uri` 与 `openui_sha256` 保存经服务端校验落盘的只读 OpenUI Lang 报告引用与摘要（历史报告不迁移，按需回退 Markdown 原文）。
+  - Control API 在 `mark_job_done` 与 `request_human` 中接入可选 `openui` / `openui_form` 负载及可修正 `RepairFeedback`（单次拒绝不中止 Job，落盘失败自动回退确定性模板，不授予额外权限）。
+  - 新增只读导出路由 `GET /reports/:id/openui` 与 `GET /reports/:id/html`（API token scope 为 `report:read`，按 `tasks:read` / `findings:read` 与项目隔离校验，并同步登记 `auth.ts`、`openapi.ts`、`route-surface.manifest.ts`、启动预热读白名单与 `skills/deepsonar-management/references/api.md`），离线 HTML 附严格 CSP 与 `X-Content-Type-Options: nosniff`。
+  - Web 端接入交互报告 / Markdown 原文 / OpenUI 源码切换（含 GFM 表格安全渲染与异常回退）、人工介入结构化表单 / 自由文本双模式切换（隔离表单草稿与自由文本状态，防止全可选表单清空后残留旧文本提交），补齐单层液态玻璃材质覆盖、动作卡等高布局并清理冗余说明文案。
+- **在任务群聊与成员单聊 `waiting_human` 回复接入 OpenUI 结构化表单（#1912）**：新增 `InlineOpenUIHumanFormSlot.tsx` 与 `GroupChatComposerInput.tsx`，在 `InlineJobMessageComposer` 与 `TaskGroupChat` 中支持「结构化表单 / 自由文本」切换、限高滚动与非法 `openui_form` 自动降级；将 `formDraft.hasInput` 纳入 `useGroupDraftRequestGuard`，确保仅填写表单遇请求版本变更时仍触发护栏并保留用户已填表单值；补齐 `.theme-drawer` 与 `.ds-pi-composer` 内嵌表单去重模糊轻玻璃规则。
+- **接入三个高收益 OpenUI 交互视图并共享离线交互 HTML 渲染器（#1911）**：
+  - 将零外链单文件离线交互 HTML 渲染器抽离至 `packages/shared-types/src/openui-report-html.ts` 供前后端共用，新增顶栏离线保密提示「离线副本无法撤权，分享前请核对敏感信息」，并为 `OpenUIReportDocumentProps` 新增可选 `verdictLabel`（避免非漏洞域误显示漏洞定级徽标）。
+  - 在 Finding 详情（拆分 `FindingTraceSection.tsx` 满足行数门禁）、项目交付核对（`ProjectDeliverySummaryPanel.tsx`）与项目目标推进（`ProjectGoalBarPanels.tsx`）接入 OpenUI 交互视图切换与离线 HTML 导出；交付简报在筛选未同步、请求挂起、刷新失败或无权时禁用导出，并在 `summary.truncated` 为真时限定肯定结论，避免误报「本期基线达标」或「暂无活跃任务」。
+  - 在 `agent-harness/classify-ci-changes.mjs` 将 `docs/UI_DESIGN_SPEC.md` 加入 `DOCS_ONLY_PATHS` 白名单并补充正反例测试。
+- **新增全局 Skill 观测、统一任务口径漏斗与运行态势入口（#1908）**：
+  - 新增全局跨项目只读入口 `GET /skill-observability`（`projects:read`，按 `actor.projectId` 严格隔离，独立封装 `@fastify/rate-limit`，沿用 `403`/`503` 错误契约），同步登记 OpenAPI、`route-surface.manifest.ts` 与管理 Skill API 参考；拆分关键词搜索（`search_skills` / `has_query=true`）与目录浏览（`list_available_skills` / `has_query=false`），将 `DeepSonar-Builtin` 归类为 `builtin`，补齐零拉取休眠目录项 `unused_in_catalog`，新增 `evidence_insufficient` 信号（避免无反馈且无搜索转化样本被误标为 `healthy`）。
+  - 统一单项目与全局响应的四步任务口径 `funnel`，全局返回多项目活跃拉取率 4 档分桶（高/中/低/零拉取，口径见 `apps/scheduler/src/domains/project-knowledge/skill-observability-global.ts`）与按 `authorized_without_usage_jobs` 排序的未拉取项目摘要。
+  - 重构 `SkillObservabilityPanel.tsx` 与 `SkillObservabilityMultiProjectSection.tsx`，在运行态势页新增 `DashboardSkillSummaryCard` 并支持深链下钻至 `/agents?tab=observability`；补充跨项目隐私隔离真 PG 回归测试。
+
+### 变更
+
+- 同步 `v0.10.7` 发布后的 `deploy/runtime-image-registry.json` 与 `deploy/.env.example` 平台镜像摘要（#1904，`c3b596c72`）。
+- 在 `docs/UI_DESIGN_SPEC.md` 与 `docs/README.md` 沉淀单层液态玻璃落地避坑清单及 OpenUI 声明式界面设计风格、安全边界与后续扩展准入规则（#1909 / #1910）。
+
+### 修复
+
+- **维护升级 `pauseAndDrain` 改用目标库权威 SQL 轮询排空并拒绝超时后迟到成功结果（#1905 / #1906）**：
+  - 在 `deploy/platform-upgrade-maintenance-host.mjs` 新增 `drainClaims(state)`，保留 `legacy.claims()` 人工暂停保护与 `legacy.pause()` 协作暂停请求，将排空等待从旧版 Scheduler `GET /platform/claims`（不含 #1899 `gatewayUsageAwaitingVerification` 豁免口径）改为按单调时钟有界轮询目标库权威 `PLATFORM_CLAIMS_SNAPSHOT_SQL` 与活跃扫描租约（超时与间隔常量见 `deploy/platform-upgrade-maintenance-host.mjs` `drainClaims`）。
+  - 每次定位 PostgreSQL 容器、执行查询与等待下一轮共用同一剩余截止时间；到期后不再发起新轮询且拒绝迟到的成功结果，保留暂停状态供排空后同目标续做；同步更新 `deploy/README.md`、`docs/architecture/01-system-specification.md` 与 `docs/architecture/07-deployment-view.md`。
+- **修复 OpenSandbox 传输重建误关旧连接、命令 SSE 与 PTY 创建缺超时及 `image-admission` 复扫稳定性问题（#1907）**：
+  - `packages/runtime-sandbox/src/opensandbox-sdk-client.ts`：将 `OPENSANDBOX_COMMAND_TRANSPORT_TIMEOUT` 纳入瞬态重试正则（仅限 `idempotent: true` 命令，非幂等继续 fail closed）；`recycleSandboxTransport` 改为先 `skipHealthCheck: true` 建连并切换后再关闭旧 transport（合并并发重建）；为 `commands.run` 传入受客户端 `AbortController` 约束的 `AbortSignal`（宽限常量见 `COMMAND_TRANSPORT_TIMEOUT_GRACE_MS`）。
+  - `packages/runtime-sandbox/src/opensandbox-pty.ts`：为 `POST /pty` 建连请求补充 `connectTimeoutMs` 限时取消并透传外部 `input.signal`，区分 `create_error` 超时与 `host_kill` 外部中止。
+  - `apps/image-admission/src/rescan-policy.ts`、`index.ts` 与 `deploy/docker-compose.prod.yml`：复扫收敛至当前晋升版本与活跃任务，失败扫描引入退避，声明持久化 Trivy 缓存卷 `deepsonar_trivy_cache`（可选覆写 `DEEPSONAR_TRIVY_DB_REPOSITORY`），并在超时/清理/关停时回收扫描子容器。
+
+### 安全
+
+- **修复 CodeQL 报告的路径注入、未限流、标签剥离、仓库校验与 API key 指纹风险（#1900 / #1901 / #1902）**：
+  - `#1900`（CodeQL #25–#36，`js/path-injection`）：在 `pty-checkpoint.ts`、`evidence.ts`（统一 `resolvePathUnder`）与 `runtime-evidence.ts` 补齐 `path.resolve` + `startsWith(root + path.sep)` 路径包含校验，并补充 `../../etc/passwd` 拒绝回归。
+  - `#1901`（CodeQL #40–#54，`js/missing-rate-limiting`）：为 `GET /jobs/:id`、5 条 `/control/v1/jobs` 路由、4 条项目知识人工写路由、3 条流量审计 sidecar 上报路由、工作区快照元数据路由与 `/gateway/*` 代理作用域接入封装级 `@fastify/rate-limit`（具体每分钟配额见各路由文件，2026-12-28 核对），并验证多域同时注册无装饰器冲突。
+  - `#1902`（CodeQL #17 / #59 / #67）：将 `docs-architecture-gate.ts` 行内 HTML 标签剥离改为循环扫描（防止嵌套标签残留）；将 `config.images.isRegistryAllowed` 改为 `Set.has` 精确主机名匹配；将 `fingerprintApiKey` 改为确定性 `scryptSync`（16 位小写 hex，参数见 `apps/scheduler/src/domains/worker-nodes/model.ts`）。
+
+### 升级注意事项
+
+- **数据库基线由 `v0.10.7`（Schema `107`）升至 `v0.10.8`（Schema `108`，2026-12-28 核对，常量见 `apps/scheduler/src/schema-version.ts`）**：本次变更由 `#1909` 引入，仅在 `task_reports` 与 `finding_reports` 新增可空列 `openui_uri` 与 `openui_sha256`（不涉及历史行删除或改写）。非空旧库无启动期自动增量迁移，升级前必须先备份并验证可还原，执行 `pnpm db:rebuild -- --plan` 核对计划后，通过受控维护升级路径（`deploy.sh` / `deploy.ps1` `upgrade check` 与 `upgrade apply`）执行候选库重建；历史报告缺少 OpenUI 产物时前端自动回退 Markdown，`GET /reports/:id/openui` 返回 `409`。
+- **从 `v0.10.7` 及更早版本升级的排空口径（#1905 / #1906）**：新版本宿主机维护升级脚本在暂停领取后直接轮询目标库权威 SQL 排空并遵守统一截止时间，不再被旧版 Scheduler `GET /platform/claims` 缺少待核实用量豁免的口径阻塞；若旧库仍含 `v0.10.5` / `v0.10.4` 及更早结构，请一并参阅 `[0.10.6]` 的首跳角色提示词保全说明。
+- **持久化 Trivy 缓存卷（#1907）**：`deploy/docker-compose.prod.yml` 新增顶层命名卷 `trivy_cache`（固定卷名 `deepsonar_trivy_cache`）挂载至 `image-admission` 的 `/var/cache/trivy`，并开放可选 `DEEPSONAR_TRIVY_DB_REPOSITORY` 覆盖 DB 仓库源。
+- **API key 指纹算法变更（#1902）**：`fingerprintApiKey` 改用 `scryptSync` 输出确定性 16 位小写 hex，与旧版 SHA-256 截断值不同；既有 API key 验证与库表主键不变，仅外部比对指纹字符串的脚本需注意口径变化。
+- **工程验证范围、未实测边界与开放 Issue 声明**：`#1900`、`#1901`、`#1902`、`#1905` / `#1906`、`#1907`、`#1908`、`#1909`、`#1910`、`#1911` 与 `#1912` 均已通过各自 PR 在 GitHub Actions 的隔离工程门禁；`c3b596c72`（`#1904`）为 `v0.10.7` 发布后清单回写提交。**生产宿主机实机部署、真实非空生产库从 `v0.10.7` 或更早版本升至 `v0.10.8` 的受控演练、在线 OpenSandbox 传输重建与 PTY 建连超时恢复实测、Trivy 持久化缓存卷线上复用收益、全局 Skill 观测真实生产数据收益与真实模型生成的 OpenUI 报告/表单质量均未实测，保持 `unknown`**。仓库当前开放 Issue：`#1849` 与 `#1693`。
+- **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
 ## [0.10.7] - 2026-12-27
 
 ### 新增
@@ -2894,3 +2945,4 @@
 [0.10.5]: https://github.com/SummerSec/DeepSonar/compare/v0.10.4...v0.10.5
 [0.10.6]: https://github.com/SummerSec/DeepSonar/compare/v0.10.5...v0.10.6
 [0.10.7]: https://github.com/SummerSec/DeepSonar/compare/v0.10.6...v0.10.7
+[0.10.8]: https://github.com/SummerSec/DeepSonar/compare/v0.10.7...v0.10.8
