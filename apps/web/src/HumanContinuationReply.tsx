@@ -1,6 +1,11 @@
-import { useRef, useState } from "react";
+import { validateHumanOpenUIFormSource, type HumanOpenUIFormValues } from "@deepsonar/shared-types";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { api, type HumanContinuation } from "./api";
 import { createClientUuid } from "./client-uuid";
+import {
+  OpenUIHumanFormRenderer,
+  type HumanFormDraftState,
+} from "./components/openui-human/OpenUIHumanFormRenderer";
 
 const checkpointReasons = new Map<string, string>([
   ["HUMAN_CHECKPOINT_SECRET_DETECTED", "保存现场时命中凭据保护规则，平台已停止保存。"],
@@ -31,9 +36,24 @@ const checkpointReasons = new Map<string, string>([
   ["SNAPSHOT_STALE", "原运行的配置已失效，请联系管理员核对。"],
 ]);
 
-export function HumanContinuationReply({ continuation, canvasId, canReply }: {
-  continuation: HumanContinuation; canvasId?: string | null; canReply: boolean;
+export function HumanContinuationReply({ continuation, canvasId, canReply, openuiForm }: {
+  continuation: HumanContinuation; canvasId?: string | null; canReply: boolean; openuiForm?: string | null;
 }) {
+  const validFormSource = useMemo(() => {
+    if (!openuiForm) return null;
+    return validateHumanOpenUIFormSource(openuiForm).ok ? openuiForm : null;
+  }, [openuiForm]);
+  const [formInvalid, setFormInvalid] = useState(false);
+  const hasValidForm = Boolean(validFormSource && !formInvalid);
+  const [mode, setMode] = useState<"form" | "text">(validFormSource ? "form" : "text");
+  const activeMode = hasValidForm ? mode : "text";
+  const [formValues, setFormValues] = useState<HumanOpenUIFormValues>({});
+  const [formDraft, setFormDraft] = useState<HumanFormDraftState>({
+    formattedBody: "",
+    missingRequired: [],
+    hasInput: false,
+  });
+  const [showValidation, setShowValidation] = useState(false);
   const [body, setBody] = useState("");
   const [sending, setSending] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -45,15 +65,38 @@ export function HumanContinuationReply({ continuation, canvasId, canReply }: {
   const blocked = continuation.checkpoint_status === "blocked";
   const blocker = blocked ? continuation.checkpoint_error_code : continuation.resume_error_code;
   const reason = checkpointReasons.get(blocker ?? "");
+
+  const handleDraftChange = useCallback((draft: HumanFormDraftState) => {
+    setFormDraft(draft);
+    if (draft.formattedBody) setBody(draft.formattedBody);
+  }, []);
+
+  const handleInvalidForm = useCallback(() => {
+    setFormInvalid(true);
+    setMode("text");
+  }, []);
+
+  const effectiveBody = activeMode === "form" ? formDraft.formattedBody : body;
+  const canSubmit = activeMode === "form"
+    ? Boolean(formDraft.hasInput && formDraft.missingRequired.length === 0 && effectiveBody.trim())
+    : Boolean(effectiveBody.trim());
+
   async function submit(event: React.FormEvent) {
     event.preventDefault();
-    if (!canvasId || sendingRef.current || answered || !body.trim()) return;
+    if (!canvasId || sendingRef.current || answered) return;
+    if (activeMode === "form" && formDraft.missingRequired.length > 0) {
+      setShowValidation(true);
+      setError(`请先完成必填项：${formDraft.missingRequired.map((f) => f.label).join("、")}`);
+      return;
+    }
+    const payloadBody = effectiveBody.trim();
+    if (!payloadBody) return;
     sendingRef.current = true;
     setSending(true); setError(null);
     try {
       // A transport retry retains its exact payload and ID. Editing creates a new proposal.
-      if (!submission.current || submission.current.body !== body.trim()) {
-        submission.current = { id: createClientUuid(), body: body.trim() };
+      if (!submission.current || submission.current.body !== payloadBody) {
+        submission.current = { id: createClientUuid(), body: payloadBody };
       }
       await api.createCanvasMessage(canvasId, { message_id: submission.current.id,
         target: { kind: "request", request_id: continuation.id, expected_revision: continuation.revision },
@@ -71,19 +114,63 @@ export function HumanContinuationReply({ continuation, canvasId, canReply }: {
     {blocked ? <div role="status" className="text-amber-300 [overflow-wrap:anywhere]">
       <p>断点不可用。{reason ?? "当前运行无法从这个现场继续。"}
         {reason && <>（{blocker}）</>}</p>
-      <p>要结束本次运行，有操作权限的人可在运行详情选择「强制退出」并确认。要从头开始，可到项目的「任务工作台」选择「下达任务」，新任务不会继承这个现场。</p>
     </div> : <>
       <p>{continuation.checkpoint_status === "preparing" ? "正在保存进度和释放运行资源。"
-        : "进度已保存。平台核验通过后可在新会话继续。"}</p>
+        : "进度已保存。"}</p>
       {blocker && <p role="status">续做暂受阻。{reason ? <>{reason}（{blocker}）</> : "请联系管理员核对本次运行记录。"}</p>}
     </>}
-    {showReplyForm && <form onSubmit={submit}>
-        <label className="mt-3 block">回复人工请求
-          <textarea value={body} maxLength={8000} disabled={sending} onChange={event => setBody(event.target.value)}
-            className="mt-1 block min-h-24 w-full rounded-lg bg-zinc-950 p-3 text-zinc-200 ring-1 ring-zinc-700"
-            placeholder="说明核对结果或配置引用，请勿粘贴密钥。" />
-        </label>
-        <button type="submit" disabled={sending || !body.trim()} className="human-message-inline-action mt-2 min-h-11 disabled:opacity-50">
+    {showReplyForm && <form onSubmit={submit} className="mt-3 space-y-2.5">
+        {hasValidForm && (
+          <div className="inline-flex rounded-full p-0.5" role="tablist" aria-label="回复模式" data-glass="thin">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeMode === "form"}
+              disabled={sending}
+              onClick={() => setMode("form")}
+              className={`rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
+                activeMode === "form" ? "text-[var(--accent)]" : "text-[var(--muted)]"
+              }`}
+              style={activeMode === "form" ? { background: "var(--glass-input-focus-bg)" } : undefined}
+            >
+              结构化表单
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeMode === "text"}
+              disabled={sending}
+              onClick={() => {
+                if (formDraft.formattedBody && !body.trim()) setBody(formDraft.formattedBody);
+                setMode("text");
+              }}
+              className={`rounded-full px-3 py-1 text-[11px] font-medium transition-colors ${
+                activeMode === "text" ? "text-[var(--accent)]" : "text-[var(--muted)]"
+              }`}
+              style={activeMode === "text" ? { background: "var(--glass-input-focus-bg)" } : undefined}
+            >
+              自由文本
+            </button>
+          </div>
+        )}
+        {activeMode === "form" && validFormSource ? (
+          <OpenUIHumanFormRenderer
+            source={validFormSource}
+            disabled={sending}
+            showValidation={showValidation}
+            values={formValues}
+            onValuesChange={setFormValues}
+            onDraftChange={handleDraftChange}
+            onInvalid={handleInvalidForm}
+          />
+        ) : (
+          <label className="block">回复人工请求
+            <textarea value={body} maxLength={8000} disabled={sending} onChange={event => setBody(event.target.value)}
+              className="openui-human-option mt-1 block min-h-24 w-full rounded-xl border p-3 text-[var(--text)]"
+              placeholder="说明核对结果或配置引用，请勿粘贴密钥。" />
+          </label>
+        )}
+        <button type="submit" disabled={sending || (activeMode === "text" && !canSubmit)} className="human-message-inline-action mt-2 min-h-11 disabled:opacity-50">
           {sending ? "正在保存回复…" : blocked ? "仅保存回复" : "回复并继续"}
         </button>
         {error && <p role="alert">{error}</p>}

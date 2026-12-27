@@ -380,13 +380,14 @@ function checkAssetVisibility(operation: "read" | "write", status: number, code?
   if (status === 409 && code === "asset_archived") throw new AssetUnavailableError("文件已归档。可从原消息或报告的引用查看。", "file");
 }
 
-async function readReportPart(reportId: string, part: "citations" | "markdown", signal: AbortSignal) {
+async function readReportPart(reportId: string, part: "citations" | "markdown" | "openui", signal: AbortSignal) {
   const res = await authFetch(`/reports/${encodeURIComponent(reportId)}/${part}`, { cache: "no-store", signal });
   if (res.ok) return res;
   if (res.status === 401) throw new AssetReadError("登录已失效，请重新登录。");
   if (res.status === 403) throw new AssetReadError("当前账号无权读取这版报告。");
-  if (res.status === 404) throw new AssetReadError(part === "markdown" ? "找不到该版报告正文。" : "找不到对应的报告记录。");
-  throw new AssetReadError(part === "markdown" ? "报告正文暂时无法读取。" : "引用清单暂时无法读取。", "retry");
+  const label = part === "markdown" ? "报告正文" : part === "openui" ? "交互报告数据" : "引用清单";
+  if (res.status === 404) throw new AssetReadError(`找不到该版${label}。`);
+  throw new AssetReadError(`${label}暂时无法读取。`, "retry");
 }
 
 async function readAsset(path: string, signal?: AbortSignal): Promise<Response> {
@@ -930,6 +931,7 @@ export interface JobHumanRequest {
     reason?: string;
     subject?: HumanPayload["subject"] | null;
     guidance?: HumanRequestGuidance | null;
+    openui_form?: string | null;
   };
 }
 
@@ -2183,11 +2185,14 @@ export interface TaskReport {
     findings_total?: number;
     confirmed_by_severity?: Record<string, number>;
     generated_at?: string;
+    openui_source?: "agent" | "deterministic";
   };
   markdown_uri: string | null;
   markdown_sha256: string | null;
   sarif_uri: string | null;
   sarif_sha256: string | null;
+  openui_uri?: string | null;
+  openui_sha256?: string | null;
   error: string | null;
   created_at: string;
   updated_at: string;
@@ -2293,9 +2298,12 @@ export interface FindingReport {
     report_version?: number;
     frozen_at?: string;
     generated_at?: string;
+    openui_source?: "agent" | "deterministic";
   };
   markdown_uri: string | null;
   markdown_sha256: string | null;
+  openui_uri?: string | null;
+  openui_sha256?: string | null;
   error: string | null;
   created_at: string;
   updated_at: string;
@@ -3084,7 +3092,7 @@ export const api = {
     await saveFileResponse(res, safeDownloadFilename(asset.logical_key.split("/").at(-1), "asset"), signal);
   },
   findingReports: (id: string) =>
-    get<Pick<FindingReport, "id" | "version" | "status" | "summary_json" | "created_at" | "error">[]>(`/findings/${encodeURIComponent(id)}/reports`),
+    get<Pick<FindingReport, "id" | "version" | "status" | "summary_json" | "created_at" | "error" | "openui_uri" | "openui_sha256">[]>(`/findings/${encodeURIComponent(id)}/reports`),
   createFindingReport: (id: string) =>
     send<{ dispatched: boolean; reason?: string; report_id?: string; job_id?: string; version?: number }>(
       "POST",
@@ -3240,12 +3248,20 @@ export const api = {
       "报告引用清单",
     ),
   reportMarkdown: async (id: string, signal: AbortSignal) => (await readReportPart(id, "markdown", signal)).text(),
+  reportOpenUI: async (id: string, signal: AbortSignal) => (await readReportPart(id, "openui", signal)).text(),
   /** 报告二进制下载（Bearer 不进 URL，成功后才触发 Blob 下载）。 */
-  downloadReport: (reportId: string, format: "markdown" | "sarif"): Promise<void> =>
-    downloadAuthenticatedFile(
+  downloadReport: (reportId: string, format: "markdown" | "sarif" | "openui" | "html"): Promise<void> => {
+    const extMap: Record<"markdown" | "sarif" | "openui" | "html", string> = {
+      markdown: "md",
+      sarif: "sarif",
+      openui: "openui",
+      html: "html",
+    };
+    return downloadAuthenticatedFile(
       `/reports/${encodeURIComponent(reportId)}/${format}`,
-      `report-${safeDownloadFilename(reportId, "unknown")}.${format === "markdown" ? "md" : "sarif"}`,
-    ),
+      `report-${safeDownloadFilename(reportId, "unknown")}.${extMap[format]}`,
+    );
+  },
   projectRoles: (projectId: string) => get<ProjectRole[]>(`/projects/${projectId}/roles`),
   /** 项目数据包导出 */
   previewExport: (projectId: string, body: ProjectExportBody, signal: AbortSignal) =>

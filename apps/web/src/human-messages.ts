@@ -185,6 +185,7 @@ export interface HumanInterventionItem {
   jobId: string | null;
   pending: boolean;
   guidance?: HumanRequestGuidance | null;
+  openuiForm?: string | null;
   guidanceStatus?: "loading" | "error" | "available" | "missing";
   detailStatus?: "loading" | "error" | "loaded";
   detailVersionMatches?: boolean;
@@ -343,16 +344,6 @@ export function humanInterventionSubjectKind(node: CanvasNode): string | null {
   if (!subject || typeof subject !== "object" || Array.isArray(subject)) return null;
   const value = subject as Record<string, unknown>;
   return value.type === "platform_blocker" && typeof value.kind === "string" ? value.kind : null;
-}
-
-export function humanInterventionSafetyMessage(kind: string | null): string | null {
-  switch (kind) {
-    case "credential": return "请求涉及凭据。此处没有经平台核验的配置入口，凭据配置仍待核实。";
-    case "authorization": return "请求涉及授权。此处没有经平台核验的授权入口，回复不会替代平台核验或扩大权限。";
-    case "high_risk_action": return "此请求涉及高风险操作；请按现有授权边界核对，回复不会增加操作权限。";
-    case "business_decision": return "此请求需要业务决定；回复内容不会自动转成平台执行授权。";
-    default: return null;
-  }
 }
 
 export function humanInterventionUiPrefUserKey(me: { user?: { id?: string | null } | null; actor?: { name?: string | null } | null } | null | undefined): string {

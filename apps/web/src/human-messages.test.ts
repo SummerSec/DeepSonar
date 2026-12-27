@@ -11,7 +11,6 @@ import {
   humanInterventionPrefKey,
   humanInterventionUiPrefUserKey,
   humanInterventionKindLabel,
-  humanInterventionSafetyMessage,
   humanMessageAssetKey,
   humanMessageStatusLabel,
   humanMessageTargetForNode,
@@ -199,13 +198,11 @@ test("pending requests stay visible after a local send until the node is actuall
   assert.equal(countVisiblePendingHumanInterventions(items, ["human-open"]), 1);
 });
 
-test("credential and authorization requests are described without inviting secrets or implying approval", () => {
+test("credential and authorization requests keep distinct kind labels", () => {
   const credential = node({ node_type: "human", body_json: { subject: { type: "platform_blocker", kind: "credential" } } });
   const authorization = node({ node_type: "human", body_json: { subject: { type: "platform_blocker", kind: "authorization" } } });
   assert.equal(humanInterventionKindLabel(credential), "凭据配置");
-  assert.match(humanInterventionSafetyMessage("credential") ?? "", /没有经平台核验的配置入口/);
   assert.equal(humanInterventionKindLabel(authorization), "授权确认");
-  assert.match(humanInterventionSafetyMessage("authorization") ?? "", /不会替代平台核验或扩大权限/);
 });
 
 test("human detail store caches by updated_at and requires an explicit retry after failure", async () => {
