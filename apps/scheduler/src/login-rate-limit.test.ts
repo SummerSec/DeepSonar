@@ -104,3 +104,20 @@ test("@fastify/rate-limit enforces per-route 429 on /auth/change-password and le
     await app.close();
   }
 });
+
+test("registerRoutes wires @fastify/rate-limit across domains without decorator collisions", async () => {
+  const Fastify = (await import("fastify")).default;
+  const websocket = (await import("@fastify/websocket")).default;
+  const { registerRoutes } = await import("./routes.js");
+  const app = Fastify({ logger: false });
+  await app.register(websocket);
+  registerRoutes(app);
+  await app.ready();
+  try {
+    const gatewayRes = await app.inject({ method: "POST", url: "/gateway/v1/messages", payload: {} });
+    assert.equal(gatewayRes.statusCode, 401);
+    assert.ok(Number(gatewayRes.headers["x-ratelimit-limit"]) >= 1_000, "gateway route must emit generous rate-limit header");
+  } finally {
+    await app.close();
+  }
+});
