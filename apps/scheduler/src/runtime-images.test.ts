@@ -1538,3 +1538,15 @@ test("sanitizeRuntimeImageError redacts URL userinfo linearly on hostile inputs"
   assert.ok(Date.now() - start < 500, "userinfo redaction must stay linear");
   assert.match(output, /:\/\/<redacted>@host\/path|…\[truncated\]$/u);
 });
+
+test("config.images.isRegistryAllowed enforces exact registry host matching", async () => {
+  const { config } = await import("./config.js");
+  assert.equal(config.images.isRegistryAllowed("ghcr.io/example/app:latest"), true);
+  assert.equal(config.images.isRegistryAllowed("library/ubuntu:24.04"), true);
+  assert.equal(config.images.isRegistryAllowed("docker.io/library/ubuntu:24.04"), true);
+  assert.equal(config.images.isRegistryAllowed("registry-1.docker.io/library/alpine"), true);
+  assert.equal(config.images.isRegistryAllowed("evil-docker.io/library/alpine"), false);
+  assert.equal(config.images.isRegistryAllowed("docker.io.evil.com/library/alpine"), false);
+  assert.equal(config.images.isRegistryAllowed(""), false);
+  assert.equal(config.images.isRegistryAllowed("   "), false);
+});
