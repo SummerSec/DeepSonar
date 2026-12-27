@@ -44,6 +44,7 @@ export interface RoleInstructionsSectionProps {
   actionBusy?: boolean;
   actionError?: string | null;
   canManageBaselineActions: boolean;
+  alwaysOpen?: boolean;
   onModeChange: (mode: "append" | "replace") => void;
   onMarkdownChange: (value: string) => void;
   onAcknowledgeBuiltin?: () => Promise<void> | void;
@@ -62,6 +63,7 @@ export function RoleInstructionsSection({
   actionBusy = false,
   actionError = null,
   canManageBaselineActions,
+  alwaysOpen = false,
   onModeChange,
   onMarkdownChange,
   onAcknowledgeBuiltin,
@@ -99,23 +101,8 @@ export function RoleInstructionsSection({
     [effectiveDiffOpen, showBuiltinUi, hasCustomContent, effectiveBase, effectivePreview],
   );
 
-  return (
-    <details className="role-config-instructions" open={hasBuiltinUpdate || hasCustomContent || !showBuiltinUi}>
-      <summary className="role-config-instructions-summary">
-        <span className="role-config-instructions-title">
-          Worker 长期指令
-          <HelpTip>
-            平台会自动补充工作区、输入说明、运行时清单、可用工具与边界契约；此处维护角色长期职责与方法。
-          </HelpTip>
-        </span>
-        <small>
-          {showBuiltinUi
-            ? (hasBuiltinUpdate ? "内置基线有更新 · " : "") + (hasCustomContent ? (mode === "replace" ? "已替换" : "已追加") : "使用内置默认")
-            : (markdown.trim() ? `${markdown.trim().length} 字` : "未填写")}
-        </small>
-        <CaretDown size={14} />
-      </summary>
-      <div className="role-config-instructions-body space-y-3">
+  const body = (
+    <div className="role-config-instructions-body space-y-3">
         {showBuiltinUi && hasBuiltinUpdate && (
           <div className="role-baseline-banner" role="status">
             <div className="min-w-0 flex-1">
@@ -313,6 +300,33 @@ export function RoleInstructionsSection({
           <p className="role-inline-error" role="alert">{actionError}</p>
         )}
       </div>
+  );
+
+  if (alwaysOpen) {
+    return (
+      <div className="role-config-instructions is-always-open">
+        {body}
+      </div>
+    );
+  }
+
+  return (
+    <details className="role-config-instructions" open={hasBuiltinUpdate || hasCustomContent || !showBuiltinUi}>
+      <summary className="role-config-instructions-summary">
+        <span className="role-config-instructions-title">
+          Worker 长期指令
+          <HelpTip>
+            平台会自动补充工作区、输入说明、运行时清单、可用工具与边界契约；此处维护角色长期职责与方法。
+          </HelpTip>
+        </span>
+        <small>
+          {showBuiltinUi
+            ? (hasBuiltinUpdate ? "内置基线有更新 · " : "") + (hasCustomContent ? (mode === "replace" ? "已替换" : "已追加") : "使用内置默认")
+            : (markdown.trim() ? `${markdown.trim().length} 字` : "未填写")}
+        </small>
+        <CaretDown size={14} />
+      </summary>
+      {body}
     </details>
   );
 }

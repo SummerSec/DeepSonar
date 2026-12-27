@@ -702,6 +702,7 @@ export function SettingsPanel({
             saved={configSaved}
             failed={configFailed}
             onSaveConfig={(roleId, body) => void saveRoleConfig(roleId, body)}
+            onInstructionsSynced={reload}
             onRemoveProjectConfig={projectId ? (roleId) => void removeProjectConfig(roleId) : undefined}
             onCreateRole={!projectId ? async (body) => {
               await api.createRole(body);
