@@ -2165,4 +2165,5 @@ export * from "./program-eligibility.js";
 export * from "./delivery-automation.js";
 export * from "./project-goal-autopilot.js";
 export * from "./openui-report.js";
+export * from "./openui-report-html.js";
 export * from "./openui-human-form.js";
