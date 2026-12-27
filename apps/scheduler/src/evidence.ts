@@ -123,9 +123,19 @@ function sha256(data: Buffer | string): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
+function resolvePathUnder(rootDir: string, ...segments: string[]): string {
+  const root = path.resolve(rootDir);
+  const target = path.resolve(root, ...segments);
+  if (!target.startsWith(root + path.sep)) throw new Error("Evidence 文件路径越界");
+  return target;
+}
+
 function jobDir(jobId: string): string {
   if (!/^[0-9a-f-]{36}$/i.test(jobId)) throw new Error("非法 job id");
-  return path.join(config.storage.blobDir, "jobs", jobId);
+  const jobsRoot = path.resolve(config.storage.blobDir, "jobs");
+  const dir = path.resolve(jobsRoot, jobId);
+  if (!dir.startsWith(jobsRoot + path.sep)) throw new Error("非法 job id");
+  return dir;
 }
 
 function manifestRel(jobId: string): string {
@@ -384,7 +394,7 @@ export function appendOtlpEnvelope(
 
 export async function readEvidenceManifest(jobId: string): Promise<JobEvidenceManifest | null> {
   try {
-    return JSON.parse(await readFile(path.join(jobDir(jobId), "manifest.json"), "utf8")) as JobEvidenceManifest;
+    return JSON.parse(await readFile(resolvePathUnder(jobDir(jobId), "manifest.json"), "utf8")) as JobEvidenceManifest;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
@@ -409,7 +419,7 @@ export async function readEvidenceManifestOrInflight(
   const partial = finalized ? { ...finalized, inflight: true, ...(captureError ? { capture_error: captureError } : {}) } : null;
 
   const root = jobDir(jobId);
-  const attemptsRoot = path.join(root, "attempts");
+  const attemptsRoot = resolvePathUnder(root, "attempts");
   const files: EvidenceFileMeta[] = [];
   let truncated = false;
   let createdAt = Number.POSITIVE_INFINITY;
@@ -433,7 +443,7 @@ export async function readEvidenceManifestOrInflight(
         truncated = true;
         break;
       }
-      const streamPath = path.join(attemptsRoot, entry.name, "stream.ndjson");
+      const streamPath = resolvePathUnder(attemptsRoot, entry.name, "stream.ndjson");
       try {
         const info = await stat(streamPath);
         if (!info.isFile()) continue;
@@ -472,10 +482,7 @@ export async function readEvidenceManifestOrInflight(
 }
 
 function resolveManifestFile(jobId: string, file: EvidenceFileMeta): string {
-  const root = jobDir(jobId);
-  const target = path.resolve(root, file.path);
-  if (!target.startsWith(root + path.sep)) throw new Error("Evidence 文件路径越界");
-  return target;
+  return resolvePathUnder(jobDir(jobId), file.path);
 }
 
 const SESSION_ARTIFACT_KINDS = new Set<EvidenceFileMeta["kind"]>(["main", "subagent", "vendor_export"]);
@@ -812,13 +819,13 @@ async function evidenceStreamRecords(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   };
-  const attemptsRoot = path.join(jobDir(jobId), "attempts");
+  const attemptsRoot = resolvePathUnder(jobDir(jobId), "attempts");
   const rawFiles: Array<StreamFileCandidate & { mtime: number }> = [];
   try {
     const entries = await readdir(attemptsRoot, { withFileTypes: true });
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      const file = path.join(attemptsRoot, entry.name, "stream.ndjson");
+      const file = resolvePathUnder(attemptsRoot, entry.name, "stream.ndjson");
       try {
         const info = await stat(file);
         hasRaw = true;
