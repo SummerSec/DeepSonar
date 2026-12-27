@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+## [0.10.7] - 2026-12-27
+
+### 新增
+
+- **启动镜像准备期间开放登录与历史查询并展示下载进度（#1892 / #1893）**：在普通重启的运行时镜像预热期间分离登录/历史只读查询与调度就绪状态，控制台实时展示镜像下载进度并限制对外进度明细；对历史查询补齐实际权限校验与缓存禁用回归测试，并保留真实拉取失败类别以区分等待重试与下载重试；升级维护模式与部署身份失配时继续保持业务入口关闭。
+
+### 变更
+
+- 同步 `v0.10.6` 发布后的 `runtime-image-registry.json` 与平台镜像摘要（#1897，`7b939f8d4`）。
+- 升级主仓（`apps/scheduler`、`apps/web` 与根 `pnpm.overrides`）及 `agent-harness/dsh-runtime` 受影响依赖，修复全部 40 条 Dependabot 安全告警，同时保持全部 `@deepseek-ai/dsh*` 包版本与完整性摘要不变（#1895）。
+
+### 修复
+
+- **统一五个升级与排空门禁豁免待核实用量网关效果并收口离线预检单一真相源（#1899）**：
+  - 将 `gateway-usage-evidence.ts` 的同域账本待核实谓词（`GATEWAY_USAGE_AWAITING_EXISTS_SQL` / `BLOCKING_UNSETTLED_EFFECTS_COUNT_SQL`）及 `deploy/platform-upgrade.mjs` 的共享排空 SQL 统一接入升级计划 `UNSETTLED_SOURCE_EFFECTS`、`schema-rebuild.ts` 的 `waiting_human` v2 校验、`GET /platform/claims`（`unknown_effect_attempts`）及两处宿主机排空查询；仅当源库具备所需账本与效果列时启用该豁免，兼容 Schema `61` 等旧库（缺表或缺列维持全量 fail closed）；原样保留底层 `status='unknown'`、`replay_policy='never'` 与 `job_usage_ledger` 待核实记录，不改写历史事实，`effect_pending` 与非匹配 `unknown` 继续全量阻断。
+  - 将离线升级配置预检（`platform-upgrade-preflight.ts`）的规则白名单（27 项，2026-12-27 核对，常量见 `apps/scheduler/src/settings-validation.ts` `KNOWN_RULE_KEYS`）与 `StoredProjectConfig` 收口到 `settings-validation.ts` 单一真相源，补齐 `shellCommandTimeoutSec`、`knowledge_retirement_*`、`traffic_audit_retention_days`、`target_environment` 与 `knowledge_retirement` 校验，并增补三项结构漂移 CI 守卫；同步更新 `apps/scheduler/src/openapi.ts`、`docs/architecture/09-interface-specs.md` 与 `deploy/README.md`。
+- **加固 CodeQL 报告的权限、日志、正则、限流与 SSRF 风险（#1896）**：为 `chrome-runtime.yml`、`mobile-runtime.yml` 与 `openharmony-runtime.yml` 补齐顶层 `permissions: { contents: read }`；将 `audit.ts` 与 `human-messages.ts` 异常日志改为固定格式串 `"%s"` 传参；将 `provider-settings.ts`、`runtime-image-oci.ts`、`capability-pack/catalog.ts` 及 `packages/runtime-sandbox` 多处回溯正则改为线性实现并拒绝 `__proto__`/`constructor`/`prototype` 原型链属性访问；为 `/auth/change-password` 与 `/auth/change-username` 补齐隔离 `acct:<user_id>` 桶限流并为认证敏感路由接入 `@fastify/rate-limit` 双层限流（保留既有 PostgreSQL 持久化限流）；在 `probeGatewayIdentity` 阻断云元数据探测地址（保留 loopback 与 RFC1918）；在 `MarkdownView` 限定 `http:`/`https:` 协议并补齐 `rel="noopener noreferrer"`。
+- **将沙箱 `shared_assets` 阶段并发只读探测改为严格串行（#1898）**：将 `OpenSandboxRunner.provision()` 中 `cat /proc/mounts` 与 `sharedAssetsPublishedSubtreeProbeCommand()` 从 `Promise.all` 并发执行改为先验证挂载再执行子树探测的严格串行顺序（保留 `idempotent: true` 与超时边界，见 `packages/runtime-sandbox/src/opensandbox.ts`），避免沙箱刚启动经 `host.docker.internal` 并发探测触发 `502 BACKEND_RESPONSE_FAILED` 或挂起，并接入 `opensandbox-shared-assets-probe.test.ts` 回归测试。
+
+### 升级注意事项
+
+- **数据库基线与 `v0.10.6` 保持一致（Schema `107`，2026-12-27 核对，常量见 `apps/scheduler/src/schema-version.ts`）**：本版本未修改 `database/schema.sql` 与 `SCHEMA_VERSION`。已处于 `v0.10.6`（Schema `107`）的实例可按同基线不可变平台镜像方式升级（无需重建表结构）；仍处于 `v0.10.5`（Schema `106`）、`v0.10.4`（Schema `105`）及更早版本的非空库升级前必须先备份、验证备份可还原，并通过受控维护升级路径（`deploy.sh` / `deploy.ps1` `upgrade check` 与 `upgrade apply`）执行候选库重建（请一并参阅 `[0.10.6]` 的首跳保全与并发参数说明）。
+- **`unknown_effect_attempts` 统计口径与待核实用量账本边界（#1899）**：`GET /platform/claims` 的 `unknown_effect_attempts` 统计阻断性未知外部效果数量（排除已关联同域 `job_usage_ledger` 待核实用量记录的网关行），仅用于升级与排空门禁判定；底层 `job_attempt_effects`（`status='unknown'`、`replay_policy='never'`）与 `job_usage_ledger` 待核实用量记录均原样保留、未被自动结清或归零，运维核对未确认费用时须查阅用量与对账视图而非以 `unknown_effect_attempts == 0` 推断费用已结清。
+- **工程验证范围、未实测边界与开放 Issue 声明**：`#1892` / `#1893`、`#1895`、`#1896`、`#1898` 与 `#1899`（最终 head `cc42b0476`，`ci-summary` 与全部适用检查全绿，含 `gate-db-core` 真 PostgreSQL Schema `61` 与升级门禁回归）均已在 GitHub Actions 隔离工程门禁通过；`7b939f8d4`（`#1897`）为 `v0.10.6` 发布后清单回写提交。**生产宿主机实机部署、真实非空生产库从 `v0.10.4` / `v0.10.5` 升至 `v0.10.7` 的受控演练、在线沙箱 `shared_assets` 串行探测实际延迟收益与真实模型行为收益均未实测，保持 `unknown`**。仓库当前开放 Issue：`#1849` 与 `#1693`（`#1892` 已随 `#1893` 关闭）。
+- **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
 ## [0.10.6] - 2026-12-27
 
 ### 新增
@@ -2867,3 +2893,4 @@
 [0.10.4]: https://github.com/SummerSec/DeepSonar/compare/v0.10.3...v0.10.4
 [0.10.5]: https://github.com/SummerSec/DeepSonar/compare/v0.10.4...v0.10.5
 [0.10.6]: https://github.com/SummerSec/DeepSonar/compare/v0.10.5...v0.10.6
+[0.10.7]: https://github.com/SummerSec/DeepSonar/compare/v0.10.6...v0.10.7

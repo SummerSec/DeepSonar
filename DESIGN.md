@@ -1,7 +1,7 @@
 # DeepSonar Design
 
 > 状态：**当前主线 as-built 执行摘要与演进边界**。实现、工程验收与独立质量分开记录。
-> 同步日期：2026-12-26
+> 同步日期：2026-12-27
 > **事实入口**：本文为架构执行摘要；详细规格与专题按 [架构归属表](docs/architecture/README.md) 定位，专题状态见 [`docs/README.md`](docs/README.md)，长期 AI-native 演进方案见 [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)。实现事实以代码、[`database/schema.sql`](database/schema.sql)、OpenAPI 和测试为准；规范违约记录为缺陷，不改写规范迎合 bug。
 >
 > **质量验收与历史范围边界**：常规开发按 [`AGENTS.md#豁免范围`](AGENTS.md#豁免范围)不要求生产部署与真实模型试验，但非模型质量验收原则上不豁免。2026-11-01/02 的独立标注、留出集、后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系暂缓决定仅限 **v0.6.3 / v0.6.4** 历史发布窗口，不作为后续 PR/发布的长期豁免。工程验收以最终 SHA 在 GitHub Actions 的全部适用检查实际全绿为准；质量效果如实保持 `unknown` / `not_evaluated`，强关系保持 `published=false`，**工程完成不等于质量通过**。
@@ -273,11 +273,11 @@ pending → claimed → provisioning → running → succeeded
 - **完成恢复与重试前检（#874 / #903 / #1126 / #1236）**：完成恢复 v1 仅允许 Scheduler 冻结授权的精确对账/停止提案进入原事务（[REPAIR_FEEDBACK_DONE_REPAIR.md](docs/REPAIR_FEEDBACK_DONE_REPAIR.md#completion-recovery-v1)）；Web 恢复面板按当前动作与权限结论优先展示，技术诊断默认折叠（[#1126](docs/architecture/05-building-blocks.md#job-恢复提示1126)）。清空重试先做确认前检查展示历史保留原因，实际提交仍在事务内按当前状态重验（[#1236](docs/architecture/09-interface-specs.md#清空重试的确认前检查1236)）。Job `resume` 沿用冻结快照，`rerun-current` 才重解当前配置并重冻（身份漂移返回 `SNAPSHOT_STALE`）。
 - **OpenSandbox 创建熔断与鉴权探针（#1046 / #1119）**：进程内熔断以真实 provision/create 5xx 驱动（窗口、半开单名额 canary、指数退避上限及 episode 归因隔离，日志仅留允许名单失败码，不截断保存错误原文）；生产/远程 Worker/K8s 共用同一鉴权 List 探针；熔断状态独立于重放权限，未知效果继续禁自动重放。详见 [OPENSANDBOX_1_2_UPGRADE.md](docs/OPENSANDBOX_1_2_UPGRADE.md#创建熔断与鉴权管理探测1119--1046) 与 [ADR 0015](docs/architecture/adr/0015-governed-completion-recovery.md)。
 
-### 7.3 全局暂停、平台版本发现与维护升级（#740 / #842 / #1124）
+### 7.3 全局暂停、平台版本发现与维护升级（#740 / #842 / #1124 / #1899）
 
-- **全局暂停领取**：`POST /platform/claims/pause` 持久化到 `global_settings` 单例行（缺失 fail closed 视作暂停），仅阻断新 `pending → claimed` 不杀在途；`GET /platform/claims` 报告在途与全库 `effect_pending`/`unknown`（三者归零即排空，`waiting_human` 单列）。
+- **全局暂停领取**：`POST /platform/claims/pause` 持久化到 `global_settings` 单例行（缺失 fail closed 视作暂停），仅阻断新 `pending → claimed` 不杀在途；`GET /platform/claims` 报告在途与全库阻断性 `effect_pending`/`unknown`（`unknown_effect_attempts` 与升级计划、`waiting_human` v2 校验及宿主机排空 SQL 统一复用同域账本 `gatewayUsageAwaitingVerification` 谓词排除仅待核实用量的网关记录，同时原样保留底层 `unknown` 与 `replay_policy='never'`，三者归零即排空，`waiting_human` 单列，#1899）。
 - **不可变平台镜像部署契约**：Compose 强制要求 `DEEPSONAR_SCHEDULER_IMAGE` / `DEEPSONAR_WEB_IMAGE` / `DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/<name>@sha256:<digest>` 与显式 `DEEPSONAR_VERSION`（`DEEPSONAR_IMAGE_TAG` 已物理删除）；registry 通道由 `deploy/platform-release-catalog.mjs` 单点定义（`github`/`dockerhub`/`aliyun-acr`），cosign 验签恒用 `registry_refs.github`（#842）。
-- **维护模式候选库重建与历史库回收**：跨 schema 升级进入维护模式，停写排空、冻结源库并验证备份后重建候选库，配置离线预检校验密钥与全量凭据 AES-GCM；激活前/后恢复边界分明，无人值守默认关闭。历史候选库回收（#1124 B）提供默认预览与显式审批执行，保留当前库、最近恢复源及未决引用（[GENERATION_GC.md](deploy/GENERATION_GC.md)）。详见 [deploy/README.md](deploy/README.md)、[UPGRADE_REHEARSAL.md](deploy/UPGRADE_REHEARSAL.md) 与 [ADR 0008](docs/architecture/adr/0008-maintenance-candidate-upgrade.md)。
+- **维护模式候选库重建与历史库回收**：跨 schema 升级进入维护模式，停写排空、冻结源库并验证备份后重建候选库，配置离线预检从 [`settings-validation.ts`](apps/scheduler/src/settings-validation.ts) 单一真相源复用规则白名单与 `StoredProjectConfig` 并校验密钥与全量凭据 AES-GCM（#1899）；激活前/后恢复边界分明，无人值守默认关闭。历史候选库回收（#1124 B）提供默认预览与显式审批执行，保留当前库、最近恢复源及未决引用（[GENERATION_GC.md](deploy/GENERATION_GC.md)）。详见 [deploy/README.md](deploy/README.md)、[UPGRADE_REHEARSAL.md](deploy/UPGRADE_REHEARSAL.md) 与 [ADR 0008](docs/architecture/adr/0008-maintenance-candidate-upgrade.md)。
 - **发布恢复边界**：仅复用绑定 GitHub 原运行/成功阶段/artifact 摘要的冻结载荷与原签名回执，默认分支恢复身份与原 tag 发布身份分离，不重建镜像、不移动 tag、不重签名（[恢复身份与原发布证据](docs/RELEASE_RUNTIME_IMAGES.md#恢复身份与原发布证据)）。
 
 ---
@@ -394,7 +394,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 | Quality / Replay（#445/#580） | 只读指标与 Hub replay 基线已落地；人工标签为质量真值 | Experience、成本感知计划与冻结基线对比 |
 | 任务与报告工作台（#449/#561/#1606/#1768） | 八视图工作台（含群聊与一级流量审计页签）、「风险与报告」统一台、恢复面板与重试前检，以及流量审计无大小上限流式采集/两级保留期（全局默认+项目覆盖、到期物理清理，schema 100）/三模块滚动懒加载与高数据量索引优化已落地 | 研究地图增强、统一详情抽屉、服务端 overview 聚合；生产 S3 大载荷与百万级实库压测未实测（`unknown`） |
 | 项目目标自动补位与交付摘要（ADR-0034 / #1689 Phase 2 / #1819） | 单项目目标驱动自动补位（`project_goal_rounds`/`project_goal_revisions`/`project_autodispatch_decisions`/`project_goal_messages`、`pg_notify('deepsonar_goal_autopilot')`、10 态槽位与 `#1759` 恢复等待隔离、平台阻塞零 LLM 熔断、同错连续熔断自动暂停与人工恢复重置 [`circuit-breaker.ts`](apps/scheduler/src/domains/project-goal-autopilot/circuit-breaker.ts)、目标轮次人工补充回复 `POST /projects/:id/goal-autopilot/messages` 与 `goal_messages` 摘要注入、受治理 `goal_dispatcher` 与 `propose_next_tasks`/`enter_idle_sleep` 行锁修订复核、前端单表面「项目目标条」内联回复/重评与无画布 `JobDetailPanel` 目标回复框）及 Phase 2 只读交付基线核对摘要已落地（schema 103）；旧 `#1689` 手工触发规则已整套退役 | 真实模型自动补位质量收益 `unknown`；独立 RBAC 跨项目撤权待后续独立评估 |
-| 平台升级与运维（#740/#1124） | 全局暂停、不可变 digest 契约、维护模式候选库重建、历史库回收与受管 SSH 已落地 | P3 Web 发起升级未实现；正式发布签名以对应 Release 证据为准 |
+| 平台升级与运维（#740/#1124/#1899） | 全局暂停、不可变 digest 契约、维护模式候选库重建、历史库回收、离线预检单一真相源、五个升级/排空门禁 `gatewayUsageAwaitingVerification` 统一豁免与受管 SSH 已落地 | P3 Web 发起升级未实现；正式发布签名以对应 Release 证据为准 |
 | 真实设备接入（#494/#505/#1211） | device broker 租约、多 rig 准入、任务创建冻结与补证继承已落地 | 真机 rig 验收、Phase 2 hdc/串口/电源、跨 rig 调度 |
 | CI 治理与成本（#836/#972/#992/#1794/#1801–#1804） | Draft/Ready 分层、五片 gate、Reverse 子套件分流、构建输入冻结、只读成本观测、真实 CI 脚本调用核验（ratchet 豁免清单已清零，以 [`ci-test-hook.manifest.json`](apps/scheduler/src/ci-test-hook.manifest.json) 为准，#1801）、`.py` 行数 ratchet 治理、`CanvasLockedTx` 编译期锁令牌、核心状态写入盘点、状态机随机交错测试、双层全仓 SQL 门禁（静态 Schema 校验 [`sql-schema-gate.ts`](apps/scheduler/src/sql-schema-gate.ts) + 真 PG `PREPARE` 扫雷 [`sql-prepare-audit.integration.test.ts`](apps/scheduler/src/sql-prepare-audit.integration.test.ts)，#1803）、高风险 SQL 路径真 PG 覆盖与强类型工具收敛（[`db-types.ts`](apps/scheduler/src/db-types.ts)、[`json-record.ts`](apps/scheduler/src/json-record.ts)，#1802）、生产空 `catch` AST 守卫（[`silent-catch-gate.test.ts`](apps/scheduler/src/silent-catch-gate.test.ts)）与前端零 `.json() as` 响应校验守卫（[`api-response-guard.ts`](apps/web/src/api-response-guard.ts)，#1804）已落地 | PR→main 同 tree 结论复用未实现，详见 [CI 验收记录](docs/CI_COST_ACCEPTANCE_992.md) |
 
