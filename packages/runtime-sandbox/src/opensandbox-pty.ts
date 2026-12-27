@@ -244,11 +244,19 @@ export async function openOpenSandboxPty(
     hostKillRequested = true;
     throw failure();
   }
+  const createController = new AbortController();
+  let createTimedOut = false;
+  const onCreateAbort = () => createController.abort(input.signal?.reason);
+  input.signal?.addEventListener("abort", onCreateAbort, { once: true });
+  const createTimer = setTimeout(() => {
+    createTimedOut = true;
+    createController.abort(new Error(`OPENSANDBOX_PTY_CREATE_TIMEOUT after ${effectiveConnectTimeoutMs}ms`));
+  }, effectiveConnectTimeoutMs);
   try {
     const created = await fetchImpl(joinUrl(endpoint.httpUrl, "pty"), {
       method: "POST", headers: { "content-type": "application/json", ...endpoint.headers },
       body: JSON.stringify({ cwd: input.cwd ?? "/workspace", command: input.command }),
-      ...(input.signal ? { signal: input.signal } : {}),
+      signal: createController.signal,
     });
     if (!created.ok) throw new Error(`OPENSANDBOX_PTY_CREATE_FAILED HTTP_${created.status}`);
     const body = await created.json() as { session_id?: unknown };
@@ -263,8 +271,14 @@ export async function openOpenSandboxPty(
     } else {
       termination = "create_error";
     }
-    websocketError = projectProcessError(error, secrets);
+    const reported = createTimedOut && !input.signal?.aborted
+      ? new Error(`OPENSANDBOX_PTY_CREATE_TIMEOUT after ${effectiveConnectTimeoutMs}ms`)
+      : error;
+    websocketError = projectProcessError(reported, secrets);
     throw failure();
+  } finally {
+    clearTimeout(createTimer);
+    input.signal?.removeEventListener("abort", onCreateAbort);
   }
   const processId = sessionId;
   let cleanupPromise: Promise<void> | undefined;

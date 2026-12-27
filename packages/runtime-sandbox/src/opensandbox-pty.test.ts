@@ -1082,3 +1082,56 @@ test("openOpenSandboxPtyWithConnectRetry stops immediately and cleans up when si
   assert.equal(deletes, 1);
   assert.ok(Date.now() - startedAt < 2_000);
 });
+
+test("openOpenSandboxPty bounds stalled POST /pty by connectTimeoutMs and distinguishes caller abort", async () => {
+  // 1. Stalled POST /pty aborts within connectTimeoutMs as create_error (not host_kill).
+  let seenSignal: AbortSignal | undefined;
+  const startedAt = Date.now();
+  await assert.rejects(
+    openOpenSandboxPty(
+      { httpUrl: "http://localhost:44772", headers: {} },
+      { command: "true", pty: false, connectTimeoutMs: 40 },
+      {
+        fetchImpl: async (_url, options) => {
+          seenSignal = options?.signal as AbortSignal | undefined;
+          return await new Promise<Response>((_resolve, reject) => {
+            seenSignal?.addEventListener("abort", () => reject(seenSignal?.reason ?? new Error("aborted")), { once: true });
+          });
+        },
+      },
+    ),
+    (error: unknown) =>
+      error instanceof RuntimeProcessFailure
+      && error.diagnostic.phase === "create"
+      && error.diagnostic.termination === "create_error"
+      && error.diagnostic.host_kill_requested === false
+      && /OPENSANDBOX_PTY_CREATE_TIMEOUT/.test(error.diagnostic.websocket_error?.message ?? ""),
+  );
+  assert.equal(seenSignal?.aborted, true);
+  assert.ok(Date.now() - startedAt < 1_000);
+
+  // 2. Caller signal abort during POST /pty still reports host_kill.
+  const controller = new AbortController();
+  let abortSignalSeen: AbortSignal | undefined;
+  await assert.rejects(
+    openOpenSandboxPty(
+      { httpUrl: "http://localhost:44772", headers: {} },
+      { command: "true", pty: false, connectTimeoutMs: 5_000, signal: controller.signal },
+      {
+        fetchImpl: async (_url, options) => {
+          abortSignalSeen = options?.signal as AbortSignal | undefined;
+          setTimeout(() => controller.abort(new Error("caller cancelled")), 20);
+          return await new Promise<Response>((_resolve, reject) => {
+            abortSignalSeen?.addEventListener("abort", () => reject(abortSignalSeen?.reason ?? new Error("aborted")), { once: true });
+          });
+        },
+      },
+    ),
+    (error: unknown) =>
+      error instanceof RuntimeProcessFailure
+      && error.diagnostic.phase === "create"
+      && error.diagnostic.termination === "host_kill"
+      && error.diagnostic.host_kill_requested === true,
+  );
+  assert.equal(abortSignalSeen?.aborted, true);
+});
