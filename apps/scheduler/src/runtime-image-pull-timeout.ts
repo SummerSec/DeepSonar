@@ -20,13 +20,8 @@ export const RUNTIME_IMAGE_PULL_TIMEOUT_ENV_MAX_SEC = 7_200;
 /** Conservative default download speed when no history exists (~2 MiB/s). */
 export const RUNTIME_IMAGE_PULL_DEFAULT_SPEED_BPS = 2 * 1024 * 1024;
 
-export type RuntimeImagePullFailureClass =
-  | "timeout"
-  | "transport"
-  | "auth"
-  | "digest_missing"
-  | "disk_full"
-  | "other";
+const pullFailureClasses = ["timeout", "transport", "auth", "digest_missing", "disk_full", "other"] as const;
+export type RuntimeImagePullFailureClass = typeof pullFailureClasses[number];
 
 export type RuntimeImagePullTimeoutSource = "env" | "estimate" | "default_min";
 
@@ -129,13 +124,15 @@ function normalizeSizeBytes(value: number | null | undefined): number | null {
 }
 
 export function classifyRuntimeImagePullFailure(error: unknown): RuntimeImagePullFailureClass {
-  const text = typeof error === "string"
-    ? error
-    : error instanceof Error
-      ? `${error.message}\n${error.stack ?? ""}`
-      : String(error ?? "");
+  // The ensure layer already classified the original Docker error. Wrapped
+  // messages also contain image digests, and stack frames contain line numbers.
+  if (error && typeof error === "object" && "failure_class" in error) {
+    const known = pullFailureClasses.find(value => value === error.failure_class);
+    if (known) return known;
+  }
+  const text = error instanceof Error ? error.message : String(error ?? "");
   if (/no space left|disk (?:is )?full|ENOSPC|out of disk|insufficient storage/i.test(text)) return "disk_full";
-  if (/unauthorized|authentication required|denied|forbidden|401|403|invalid username\/password|access denied/i.test(text)) {
+  if (/unauthorized|authentication required|denied|forbidden|\b(?:401|403)\b|invalid username\/password|access denied/i.test(text)) {
     return "auth";
   }
   if (/digest not found|manifest unknown|not found|no such image|unknown blob|repository does not exist/i.test(text)) {

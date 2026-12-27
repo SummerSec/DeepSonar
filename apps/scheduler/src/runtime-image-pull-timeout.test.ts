@@ -106,3 +106,15 @@ test("failure classes separate auth / digest / disk / timeout / transport", () =
 test("env constant name is documented publicly", () => {
   assert.equal(RUNTIME_IMAGE_PULL_TIMEOUT_ENV, "DEEPSONAR_RUNTIME_IMAGE_PULL_TIMEOUT_SEC");
 });
+
+test("validated pull metadata takes priority over unrelated numbers in diagnostic text", () => {
+  const withClass = (failure_class: unknown) => Object.assign(new Error("HTTP 403"), { failure_class });
+  assert.equal(classifyRuntimeImagePullFailure(withClass("timeout")), "timeout");
+  assert.equal(classifyRuntimeImagePullFailure(withClass("unknown")), "auth");
+  assert.equal(classifyRuntimeImagePullFailure(withClass({})), "auth");
+  assert.equal(classifyRuntimeImagePullFailure("HTTP 401"), "auth");
+  assert.equal(classifyRuntimeImagePullFailure("network timeout sha256:" + "403".padEnd(64, "a")), "timeout");
+  const timeout = new Error("network timeout");
+  timeout.stack = "at file.ts:401:12";
+  assert.equal(classifyRuntimeImagePullFailure(timeout), "timeout");
+});

@@ -89,7 +89,6 @@ async function main() {
     },
     onClose: () => {
       markDispatcherEnabled(false);
-      if (!maintenance.identityMatches()) stopRuntimeImageWarmup();
     },
     start: (registerStop) => {
       registerStop(startSkillSourceBootSync());
@@ -125,6 +124,7 @@ async function main() {
   });
   await maintenance.refresh();
   if (!maintenance.identityMatches()) throw new Error("platform upgrade state does not authorize this runtime");
+  const candidateBoot = maintenance.status().upgrade_phase === "preparing";
   await bootstrapOfficialSkillCatalog();
   const bootstrapAdmin = await ensureBootstrapAdmin();
   if (bootstrapAdmin.created) console.log("[boot] 已通过部署秘密初始化管理员账号");
@@ -243,7 +243,9 @@ async function main() {
   console.log(`[boot] scheduler 已启动: http://${config.host}:${config.port}`);
   // #685: bridge deploys keep Scheduler off sandbox networks; the managed proxy
   // reaches it through this socket on a shared volume instead of DNS.
-  try {
+  let relayStarted = false;
+  const ensureRelay = async () => {
+    if (relayStarted) return;
     const upstreamSocket = gatewayUpstreamSocketFromEnv();
     if (upstreamSocket) {
       const relay = await startGatewayUpstreamSocket({
@@ -255,11 +257,11 @@ async function main() {
       stopGatewayUpstreamSocket = relay.close;
       console.log(`[gateway-upstream] proxy upstream socket ready: ${relay.path} (volume ${upstreamSocket.volume})`);
     }
-  } catch (error) {
-    console.error("[gateway-upstream] 无法创建 proxy 上游 socket，沙箱 Gateway/Control API 将不可达:", error);
-    if (identity.generation) throw error;
-  }
+    relayStarted = true;
+  };
+  if (candidateBoot) await ensureRelay();
   const afterPrepare = async (refs: Array<{ image_ref: string; image_key?: string }>) => {
+    await ensureRelay();
     if (config.runtime.agentMode === "fake" || config.runtime.provider !== "opensandbox") return;
     const base = refs.find((item) => item.image_key === "deepsonar-base") ?? refs[0];
     if (!base) return;
@@ -273,13 +275,21 @@ async function main() {
     maintenance.setBootReady();
     void maintenance.refresh();
   };
-  if (identity.generation) {
+  if (candidateBoot) {
     await prepareRuntimeImageWarmupForMaintenance(afterPrepare);
     bootReady();
   } else {
     // Preserve ordinary startup retries; the dispatcher still starts only after
     // warmup and a fresh successful DB authorization read.
-    stopRuntimeImageWarmup = startRuntimeImageWarmupOnBoot(bootReady, { afterPrepare });
+    await maintenance.refresh();
+    maintenance.enableWarmupConsole();
+    stopRuntimeImageWarmup = startRuntimeImageWarmupOnBoot(bootReady, {
+      afterPrepare,
+      async checkActive() {
+        await maintenance.refresh();
+        if (!maintenance.warming()) throw new Error("platform not active");
+      },
+    });
   }
 }
 

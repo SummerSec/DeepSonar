@@ -18,6 +18,22 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
+test("health requests select the public or authenticated endpoint and avoid cached progress", async () => {
+  const calls: Array<[string, RequestCache | undefined]> = [];
+  globalThis.fetch = async (input, init) => {
+    calls.push([String(input), init?.cache]);
+    return jsonResponse({ ok: true, ready: false, version: "fixture" });
+  };
+  await api.health();
+  await api.health(true);
+  await api.health(false);
+  assert.deepEqual(calls, [
+    ["/api/health", "no-store"],
+    ["/api/health/startup", "no-store"],
+    ["/api/health", "no-store"],
+  ]);
+});
+
 function htmlOkResponse(): Response {
   return new Response("<html><body>502 Bad Gateway</body></html>", {
     status: 200,

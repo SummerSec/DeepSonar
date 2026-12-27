@@ -291,6 +291,41 @@ if (!testDatabaseUrl) {
           (${randomUUID()}, ${ownProjectId}, ${ownJobId}, 'own-fp', 'own finding', 'own'),
           (${randomUUID()}, ${otherProjectId}, ${otherJobId}, 'other-fp', 'secret finding', 'leaked')`;
 
+      // #1892: real authentication, session revocation and project filters
+      // must run after the startup gate grants access to the route.
+      {
+        const { startupConsoleFixture } = await import("./startup-console.fixture.js");
+        const consoleApp = await startupConsoleFixture();
+        try {
+          const username = "restart-" + randomUUID().slice(0, 8);
+          const password = randomUUID() + "A!";
+          await createUser({ username, password, role: "viewer" });
+          const login = await consoleApp.inject({ method: "POST", url: "/auth/login", payload: { username, password } });
+          assert.equal(login.statusCode, 200);
+          const headers = { authorization: `Bearer ${login.json().token}` };
+          const detail = `/canvases/${ownCanvasId}/summary`;
+          const list = `/projects/${ownProjectId}/canvases`;
+          for (const url of [list, detail, `/jobs/${ownJobId}`]) {
+            assert.equal((await consoleApp.inject({ url })).statusCode, 401);
+            assert.equal((await consoleApp.inject({ url, headers })).statusCode, 200, url);
+            assert.equal((await consoleApp.inject({ url, headers: operatorUserHeaders })).statusCode, 200);
+            assert.equal((await consoleApp.inject({ url, headers: projectTok.headers })).statusCode, 200);
+            const cross = await consoleApp.inject({ url, headers: otherProjectTok.headers });
+            assert.equal(cross.statusCode, 403);
+            assert.doesNotMatch(cross.payload, /own canvas/);
+          }
+          assert.match((await consoleApp.inject({ url: list, headers })).payload, /own canvas/);
+          assert.equal((await consoleApp.inject({ url: "/health/startup" })).statusCode, 401);
+          assert.equal((await consoleApp.inject({ url: "/health/startup", headers })).statusCode, 200);
+          const withoutRead = await insertToken("restart-no-read", ["projects:read"], null);
+          assert.equal((await consoleApp.inject({ url: "/health/startup", headers: withoutRead.headers })).statusCode, 403);
+          assert.equal((await consoleApp.inject({ method: "POST", url: "/auth/logout", headers })).statusCode, 200);
+          for (const url of [list, detail, "/health/startup"]) {
+            assert.equal((await consoleApp.inject({ url, headers })).statusCode, 401);
+          }
+        } finally { await consoleApp.close(); }
+      }
+
       // #990 full RPC reads inherit task-read and the existing early job tenancy hook.
       {
         const { JobEvidenceWriter } = await import("./evidence.js");
