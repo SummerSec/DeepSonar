@@ -179,6 +179,7 @@ export const OpenUIReportDocumentProps = z.object({
   verdict: OpenUIReportVerdict.describe("总体风险结论：critical/high/medium/low/clean/needs_review"),
   executiveSummary: z.string().min(1).describe("管理层一两句核心结论"),
   sections: z.array(rootChildRef).min(1).describe("报告主体组件列表"),
+  verdictLabel: z.string().min(1).optional().describe("自定义结论徽标文案（可选，缺省时按 verdict 映射）"),
 });
 
 const ReportDocumentSpec = defineComponent({

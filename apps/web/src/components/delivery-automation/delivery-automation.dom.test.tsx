@@ -24,6 +24,7 @@ async function setupDom() {
     Node: dom.window.Node,
     Event: dom.window.Event,
     MouseEvent: dom.window.MouseEvent,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
     IS_REACT_ACT_ENVIRONMENT: true,
   };
   const previous = Object.getOwnPropertyDescriptors(globalThis);

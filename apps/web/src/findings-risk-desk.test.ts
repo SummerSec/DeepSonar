@@ -231,7 +231,7 @@ test("finding, job, report and detail layouts stay responsive without inline tab
   const findings = readFileSync(new URL("./pages/FindingsPage.tsx", import.meta.url), "utf8");
   const jobs = readFileSync(new URL("./pages/JobsPage.tsx", import.meta.url), "utf8");
   const reports = readFileSync(new URL("./pages/ProjectReportsPage.tsx", import.meta.url), "utf8");
-  const detail = readFileSync(new URL("./FindingDetailPanel.tsx", import.meta.url), "utf8");
+  const detail = readFileSync(new URL("./FindingTraceSection.tsx", import.meta.url), "utf8");
 
   for (const [name, src] of [["FindingsPage", findings], ["JobsPage", jobs]] as const) {
     assert.match(src, /<FilterBar\b/, `${name} should use shared responsive FilterBar`);

@@ -705,7 +705,7 @@ const ReportDocumentComponent = defineComponent({
               className="inline-flex rounded-full border px-2.5 py-0.5 text-[11px] font-semibold"
               style={{ color: meta.color, borderColor: "var(--line)" }}
             >
-              {meta.label}
+              {props.verdictLabel || meta.label}
             </span>
             <h3 className="break-words text-[18px] font-semibold leading-snug" style={{ color: "var(--text)" }}>
               {props.title}

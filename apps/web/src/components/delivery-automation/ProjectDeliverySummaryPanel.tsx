@@ -3,20 +3,28 @@ import {
   ArrowRight,
   ChevronRight,
   CircleCheck,
+  Globe,
   RotateCw,
   ShieldAlert,
   TriangleAlert,
 } from "kubai-icons-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import type {
-  DeliveryBaselineStatus,
-  DeliverySummaryItem,
-  DeliverySummaryResponse,
-  DeliveryVerdict,
+import {
+  renderOfflineInteractiveReportHtml,
+  type DeliveryBaselineStatus,
+  type DeliverySummaryItem,
+  type DeliverySummaryResponse,
+  type DeliveryVerdict,
 } from "@deepsonar/shared-types";
 import { deliveryAutomationApi } from "../../delivery-automation-api";
 import { FilterBar } from "../FilterBar";
+import { SlidingTabPill } from "../interactions/ActionPrimitives";
+import {
+  buildDeliverySummaryMarkdown,
+  buildDeliverySummaryOpenUI,
+} from "../openui-report/delivery-summary-openui";
+import { OpenUIReportRenderer } from "../openui-report/OpenUIReportRenderer";
 import { SearchableSelect } from "../../SearchableSelect";
 import { EmptyState, PageSkeleton, SecondaryButton } from "../../ui";
 import {
@@ -44,15 +52,30 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
   const [baselineFilter, setBaselineFilter] = useState<DeliveryBaselineStatus | "">("");
   const [verdictFilter, setVerdictFilter] = useState<DeliveryVerdict | "">("");
   const [search, setSearch] = useState("");
+  const [loadedFilterKey, setLoadedFilterKey] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<"detail" | "brief">("detail");
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+
+  const currentFilterKey = useMemo(
+    () =>
+      JSON.stringify({
+        projectId,
+        batchFilter,
+        baselineFilter,
+        verdictFilter,
+        search: search.trim(),
+      }),
+    [projectId, batchFilter, baselineFilter, verdictFilter, search],
+  );
 
   const load = useCallback(async (isRefresh = false) => {
     const seq = ++requestSeqRef.current;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    const requestFilterKey = currentFilterKey;
 
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
@@ -72,11 +95,13 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
       if (seq !== requestSeqRef.current) return;
       setAccessDenied(false);
       setSummary(data);
+      setLoadedFilterKey(requestFilterKey);
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
       if (err instanceof DOMException && err.name === "AbortError") return;
       if (isAccessDeniedError(err)) {
         setSummary(null);
+        setLoadedFilterKey(null);
         setAccessDenied(true);
         setError(err instanceof Error ? err.message : "无权读取本项目的交付核对摘要");
       } else {
@@ -88,7 +113,7 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
         setRefreshing(false);
       }
     }
-  }, [projectId, batchFilter, baselineFilter, verdictFilter, search]);
+  }, [projectId, batchFilter, baselineFilter, verdictFilter, search, currentFilterKey]);
 
   useEffect(() => {
     void load(summary !== null);
@@ -103,6 +128,34 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
   }, [summary]);
 
   const hasFilters = Boolean(batchFilter || baselineFilter || verdictFilter || search.trim());
+
+  const summarySynced = Boolean(summary) && loadedFilterKey === currentFilterKey && !loading && !refreshing && !error;
+
+  const briefOpenUI = useMemo(() => (summary ? buildDeliverySummaryOpenUI(summary) : ""), [summary]);
+  const briefMarkdown = useMemo(() => (summary ? buildDeliverySummaryMarkdown(summary) : ""), [summary]);
+
+  const exportOfflineHtml = () => {
+    if (!summary || !summarySynced) return;
+    const html = renderOfflineInteractiveReportHtml({
+      reportId: `delivery-summary-${projectId.slice(0, 8)}`,
+      title: summary.scope.delivery_batch
+        ? `项目交付核对简报 · ${summary.scope.delivery_batch}`
+        : "项目交付核对简报",
+      version: 1,
+      generatedAt: summary.generated_at,
+      markdown: briefMarkdown,
+      openuiSource: briefOpenUI,
+    });
+    const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `delivery-summary-${projectId.slice(0, 8)}.html`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    globalThis.setTimeout(() => URL.revokeObjectURL(url), 0);
+  };
 
   const toggleExpand = (canvasId: string) => {
     setExpandedIds((prev) => {
@@ -200,8 +253,119 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
         </div>
       )}
 
-      {/* 核心计数总览：数字严格对齐当前筛选视图 */}
-      <section className="da-kpi-grid" aria-label="交付核对核心计数">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div
+          role="tablist"
+          aria-label="交付核对视图模式"
+          data-glass="thin"
+          className="inline-flex items-center gap-1 rounded-full border p-1"
+          style={{ borderColor: "var(--line)" }}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "detail"}
+            onClick={() => setViewMode("detail")}
+            className={`relative rounded-full px-3 py-1 text-[12px] font-medium transition-colors ${
+              viewMode === "detail"
+                ? "text-[var(--text)]"
+                : "text-[var(--muted)] hover:text-[var(--text)]"
+            }`}
+          >
+            {viewMode === "detail" && (
+              <SlidingTabPill layoutId={`delivery-summary-mode-pill-${projectId}`} />
+            )}
+            <span className="relative z-10">核对明细</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "brief"}
+            onClick={() => setViewMode("brief")}
+            className={`relative rounded-full px-3 py-1 text-[12px] font-medium transition-colors ${
+              viewMode === "brief"
+                ? "text-[var(--text)]"
+                : "text-[var(--muted)] hover:text-[var(--text)]"
+            }`}
+          >
+            {viewMode === "brief" && (
+              <SlidingTabPill layoutId={`delivery-summary-mode-pill-${projectId}`} />
+            )}
+            <span className="relative z-10">交付简报</span>
+          </button>
+        </div>
+        <button
+          type="button"
+          className="ds-chip-btn"
+          onClick={exportOfflineHtml}
+          disabled={!summarySynced}
+          title={
+            summarySynced
+              ? "导出离线 HTML（本地副本无法撤权）"
+              : "筛选条件变更或刷新未完成，暂不可导出"
+          }
+        >
+          <Globe size={13} trigger="auto" />
+          导出离线 HTML
+        </button>
+      </div>
+
+      {/* 筛选栏：核对明细与交付简报共享同一筛选条件与计数口径 */}
+      <FilterBar
+        label="交付核对筛选"
+        summary={filterSummary}
+        onClear={hasFilters ? clearFilters : undefined}
+      >
+        <div className="filter-control">
+          <label className="da-field-label" htmlFor="da-summary-search">关键词</label>
+          <input
+            id="da-summary-search"
+            type="search"
+            className="da-input"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="任务标题、对象或批次"
+          />
+        </div>
+        <SearchableSelect
+          label="交付批次"
+          placeholder="全部批次"
+          value={batchFilter}
+          onChange={setBatchFilter}
+          options={batchOptions}
+          clearable
+          searchable={batchOptions.length > 6}
+          emptyText="暂无声明批次"
+        />
+        <SearchableSelect
+          label="材料版本核对"
+          placeholder="全部核对状态"
+          value={baselineFilter}
+          onChange={(v) => setBaselineFilter(v as DeliveryBaselineStatus | "")}
+          options={BASELINE_FILTER_OPTIONS}
+          clearable
+          searchable={false}
+        />
+        <SearchableSelect
+          label="交付判据"
+          placeholder="全部判据状态"
+          value={verdictFilter}
+          onChange={(v) => setVerdictFilter(v as DeliveryVerdict | "")}
+          options={VERDICT_FILTER_OPTIONS}
+          clearable
+          searchable={false}
+        />
+      </FilterBar>
+
+      {viewMode === "brief" ? (
+        <OpenUIReportRenderer
+          source={briefOpenUI}
+          fallbackMarkdown={briefMarkdown}
+        />
+      ) : (
+        <>
+          {/* 核心计数总览：数字严格对齐当前筛选视图 */}
+          <section className="da-kpi-grid" aria-label="交付核对核心计数">
         <div className="da-kpi-cell">
           <span className="da-kpi-label">符合基线且已验收</span>
           <strong className="da-kpi-value" data-tone="ok">{counts.period_compliant}</strong>
@@ -324,53 +488,6 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
         </section>
       )}
 
-      {/* 筛选栏 + 跨页直达入口 */}
-      <FilterBar
-        label="交付核对筛选"
-        summary={filterSummary}
-        onClear={hasFilters ? clearFilters : undefined}
-      >
-        <div className="filter-control">
-          <label className="da-field-label" htmlFor="da-summary-search">关键词</label>
-          <input
-            id="da-summary-search"
-            type="search"
-            className="da-input"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="任务标题、对象或批次"
-          />
-        </div>
-        <SearchableSelect
-          label="交付批次"
-          placeholder="全部批次"
-          value={batchFilter}
-          onChange={setBatchFilter}
-          options={batchOptions}
-          clearable
-          searchable={batchOptions.length > 6}
-          emptyText="暂无声明批次"
-        />
-        <SearchableSelect
-          label="材料版本核对"
-          placeholder="全部核对状态"
-          value={baselineFilter}
-          onChange={(v) => setBaselineFilter(v as DeliveryBaselineStatus | "")}
-          options={BASELINE_FILTER_OPTIONS}
-          clearable
-          searchable={false}
-        />
-        <SearchableSelect
-          label="交付判据"
-          placeholder="全部判据状态"
-          value={verdictFilter}
-          onChange={(v) => setVerdictFilter(v as DeliveryVerdict | "")}
-          options={VERDICT_FILTER_OPTIONS}
-          clearable
-          searchable={false}
-        />
-      </FilterBar>
-
       {/* 逐任务交付核对清单 */}
       <section className="ds-surface" aria-label="逐任务基线与判据核对列表">
         <div className="da-surface-header">
@@ -424,6 +541,8 @@ export function ProjectDeliverySummaryPanel({ projectId }: ProjectDeliverySummar
           </div>
         )}
       </section>
+        </>
+      )}
     </div>
   );
 }
