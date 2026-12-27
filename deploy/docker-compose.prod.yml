@@ -204,11 +204,14 @@ services:
       DATABASE_URL: postgres://${DEEPSONAR_DATABASE_USER:-deepsonar}:${DEEPSONAR_DATABASE_PASSWORD:-${POSTGRES_PASSWORD}}@postgres:5432/${DEEPSONAR_DATABASE_NAME:-deepsonar}
       DEEPSONAR_IMAGE_REGISTRY: ${DEEPSONAR_IMAGE_REGISTRY:-crpi-6s5wwv0nhl6dq1l0.cn-hangzhou.personal.cr.aliyuncs.com/summersec}
       DEEPSONAR_IMAGE_SCAN_VOLUME: deepsonar_admission_scan
+      DEEPSONAR_TRIVY_CACHE_VOLUME: deepsonar_trivy_cache
+      DEEPSONAR_TRIVY_DB_REPOSITORY: ${DEEPSONAR_TRIVY_DB_REPOSITORY:-}
     volumes:
       # Rootless Podman: set DEEPSONAR_DOCKER_SOCK to the user podman.sock path.
       - ${DEEPSONAR_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
       - ./master.key:/run/secrets/deepsonar_master_key:ro
       - admission_scan:/scan
+      - trivy_cache:/var/cache/trivy
     depends_on:
       postgres:
         condition: service_healthy
@@ -236,6 +239,8 @@ volumes:
   backup_data:
   admission_scan:
     name: deepsonar_admission_scan
+  trivy_cache:
+    name: deepsonar_trivy_cache
   # Fixed name: Scheduler mounts it here and the managed proxy mounts it read-only
   # by the same name through the container runtime (#685).
   gateway_upstream:
