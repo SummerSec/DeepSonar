@@ -8,6 +8,7 @@ import { readCompletionExecutionState } from "./completion-state.js";
 import { readCompletionReceipt } from "../event-ingestion/completion-receipt.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import rateLimit from "@fastify/rate-limit";
 import { ControlToolPayloadSchemas, KNOWLEDGE_OPERATION_IDS, REQUEST_SHARED_ASSET_OPERATION, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
 import { readSharedAssetDeliveryReceipt, type SharedAssetDeliveryRuntime } from "../shared-assets/on-demand-delivery.js";
 import {
@@ -550,10 +551,13 @@ export function registerPlatformControlRoutes(
     }));
   };
 
-  app.get("/control/v1/jobs/:jobId/capabilities", sendCapabilities);
-  app.get("/control/v1/jobs/:jobId/agent/capabilities_list", sendCapabilities);
+  void app.register(async (rateLimited) => {
+    await rateLimited.register(rateLimit, { global: false });
+    const controlRateLimit = { config: { rateLimit: { max: 1_200, timeWindow: "1 minute" } } };
+    rateLimited.get("/control/v1/jobs/:jobId/capabilities", controlRateLimit, sendCapabilities);
+    rateLimited.get("/control/v1/jobs/:jobId/agent/capabilities_list", controlRateLimit, sendCapabilities);
 
-  app.get("/control/v1/jobs/:jobId/openapi.json", async (req, reply) => {
+    rateLimited.get("/control/v1/jobs/:jobId/openapi.json", controlRateLimit, async (req, reply) => {
     const principal = await authenticateRequest(req as CapabilityRequest, reply);
     if (!principal) return;
     return reply.header("cache-control", "no-store").type("application/json; charset=utf-8").send(buildPlatformOpenApiDocument({
@@ -563,7 +567,7 @@ export function registerPlatformControlRoutes(
     }));
   });
 
-  app.get("/control/v1/jobs/:jobId/operations/:operationId", async (req, reply) => {
+  rateLimited.get("/control/v1/jobs/:jobId/operations/:operationId", controlRateLimit, async (req, reply) => {
     const typed = req as CapabilityRequest;
     const principal = await authenticateRequest(typed, reply);
     if (!principal) return;
@@ -642,13 +646,14 @@ export function registerPlatformControlRoutes(
     });
   });
 
-  app.post("/control/v1/jobs/:jobId/operations/:operationId", async (req, reply) => {
+  rateLimited.post("/control/v1/jobs/:jobId/operations/:operationId", controlRateLimit, async (req, reply) => {
     const typed = req as CapabilityRequest;
     const principal = await authenticateRequest(typed, reply);
     if (!principal) return;
     const definition = operationForRequest(typed, principal.jobType);
     if (!definition) return sendError(reply, 404, "OPERATION_NOT_FOUND", "Operation is not registered");
     return invokeOperation(typed, reply, principal, definition);
+  });
   });
 }
 
