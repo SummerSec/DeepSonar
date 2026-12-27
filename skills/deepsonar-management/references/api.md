@@ -1,7 +1,7 @@
 # DeepSonar Management API 契约
 
 > 状态：当前集成分支 API 参考；字段与授权以运行时 schema 和宿主实现为准，未验收范围明确保留。
-> 同步日期：2026-12-16
+> 同步日期：2026-12-27
 
 > **权威机器可读 schema（运行时）**：调度器提供以下豁免鉴权端点，优先以此为准。
 > - `GET /openapi.json` — OpenAPI 3.0.3 完整 JSON
@@ -245,6 +245,8 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | GET | /reports/:id/citations/:versionId/content | report:read + assets:read | 重新判权并下载同一版本，隔离或校验失败拒绝交付 |
 | GET | /reports/:id/markdown | report:read | 任务报告检查 `tasks:read`，单项报告检查 `findings:read`。**非 JSON attachment**，`text/markdown; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.md"` |
 | GET | /reports/:id/sarif | tasks:read | **非 JSON attachment**，`application/sarif+json; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.sarif"` |
+| GET | /reports/:id/openui | report:read | 任务报告检查 `tasks:read`，单项报告检查 `findings:read`。**非 JSON attachment**，`text/plain; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.openui"`；历史报告未生成 OpenUI 产物时返回 409 |
+| GET | /reports/:id/html | report:read | 任务报告检查 `tasks:read`，单项报告检查 `findings:read`。**非 JSON attachment**，`text/html; charset=utf-8`（附严格 CSP 与 `nosniff` 头），`Content-Disposition: attachment; filename="report-<id>.html"`，返回自包含零外链离线交互式 HTML 报告 |
 | POST | /canvases/:id/report/retry | jobs:control | 仅 `failed` 可重试，否则 409 |
 | GET | /canvases/:id/report/availability | tasks:read | 报告可生成性投影：缺什么输入、是否冻结可投影；`GET /canvases/:id/report` 为 404 时同一份 availability 随错误返回 |
 | POST | /canvases/:id/report/refresh | jobs:control | 对同一冻结输入重算投影（幂等）；输入变化才追加版本，返回 `{ok, report_id}`，失败 409 |

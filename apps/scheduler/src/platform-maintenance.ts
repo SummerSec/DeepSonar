@@ -102,7 +102,7 @@ const historyReads = new Set([
   "/findings", "/findings/:id",
   ...["report", "reports", "evidence-trace", "relations", "shared-assets", "duplicates",
     "program-eligibility", "program-eligibility/reviews"].map(path => `/findings/:id/${path}`),
-  "/reports/:id/markdown", "/reports/:id/sarif", "/reports/:id/citations",
+  "/reports/:id/markdown", "/reports/:id/sarif", "/reports/:id/openui", "/reports/:id/html", "/reports/:id/citations",
   "/reports/:id/citations/:versionId/content", "/reports/:id/citations/:versionId/preview",
 ]);
 const sessionWrites = new Set(["/auth/login", "/auth/logout", "/auth/change-password"]);
