@@ -1619,10 +1619,8 @@ export async function runRuntimeImagePreparationTask(
       } catch (error) {
         item.status = "failed";
         item.error = sanitizeRuntimeImageError(error) || "runtime image preparation failed";
-        const meta = error as { failure_class?: string; attempts?: number; retry_count?: number; timeout_budget_sec?: number };
-        item.failure_class = typeof meta.failure_class === "string"
-          ? meta.failure_class
-          : classifyRuntimeImagePullFailure(error);
+        const meta = error as { attempts?: number; retry_count?: number; timeout_budget_sec?: number };
+        item.failure_class = classifyRuntimeImagePullFailure(error);
         item.error_code = error instanceof RuntimeImageRetiredError ? error.code : item.failure_class === "digest_missing"
           ? "digest_missing"
           : item.failure_class === "auth"

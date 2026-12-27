@@ -37,7 +37,11 @@ test("startup notice uses only measured bytes and hides itself when ready", () =
   const retry = warmupNotice({ ...state, attempt: 3, progress: { ...progress, pull_attempt: 2, stage: "extracting" } })!;
   assert.match(retry.details, /准备重试中（第 2 次）.*下载重试中（第 1 次）.*解压中/);
   const failure = warmupNotice({ ...state, status: "failed", error: "raw-error", retry_at: "later",
-    progress: { ...progress, failure: "disk_full" } })!;
+    progress: { ...progress, pull_attempt: 2, failure: "disk_full" } })!;
+  assert.doesNotMatch(failure.details, /重试中/);
+  const resumed = warmupNotice({ ...state, progress: { ...progress, pull_attempt: 2 } })!;
+  assert.match(resumed.details, /下载重试中（第 1 次）/);
+  assert.doesNotMatch(resumed.details, /将自动重试/);
   assert.match(failure.details, /清理磁盘.*自动重试/);
   assert.doesNotMatch(failure.details, /raw-error/);
 });

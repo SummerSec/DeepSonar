@@ -62,7 +62,7 @@ export function warmupNotice(state?: WarmupHealth | null) {
     p && state.required > 0 && `镜像已就绪 ${p.completed}/${state.required}`,
     [p?.image, p?.version].filter(Boolean).join(" "),
     !failed && state.attempt > 1 && `准备重试中（第 ${state.attempt - 1} 次）`,
-    p && p.pull_attempt > 1 && `下载重试中（第 ${p.pull_attempt - 1} 次）`,
+    !failed && p && p.pull_attempt > 1 && `下载重试中（第 ${p.pull_attempt - 1} 次）`,
     !failed && (p ? phases[p.stage] : "准备中"),
     current != null && `已下载 ${formatBytes(current)}${percent !== null && total ? ` / ${formatBytes(total)}（${percent}%）` : ""}`,
     failed && (p?.failure ? (p.stage === "gateway" ? "网关连接失败，请检查网关服务" : nextSteps[p.failure]) : "如持续失败，请联系管理员"),

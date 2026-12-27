@@ -1,3 +1,4 @@
+import { prepareRuntimeImage } from "./runtime-image-ensure.js";
 import { createPullProgress, pullWithProgress } from "./runtime-image-progress.js";
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -635,4 +636,34 @@ test("startup health limits image details to unscoped image readers and never ca
       assert.doesNotMatch(limited.payload, /internal-v3|private-base|disk_full/);
     }
   } finally { await app.close(); }
+});
+
+test("warmup preserves the pull failure class even when the digest contains 401 or 403", async () => {
+  for (const [prefix, message, expected, attempts] of [
+    ["aaa", "network timeout", "timeout", 2],
+    ["401", "network timeout", "timeout", 2],
+    ["403", "network timeout", "timeout", 2],
+    ["aaa", "unauthorized", "auth", 1],
+  ] as const) {
+    const ref = `registry.invalid/base@sha256:${prefix.padEnd(64, "a")}`;
+    let calls = 0;
+    const coordinator = createRuntimeImageWarmupCoordinator({
+      resolveRefs: async () => [{ image_ref: ref }],
+      prepare: (image, report) => prepareRuntimeImage(image, {
+        inspect: async () => ({ exists: false }),
+        pull: async () => { calls++; throw new Error(message); },
+      }, report),
+      sleep: () => new Promise<void>(() => {}),
+      log: () => {},
+      onReady: () => assert.fail("failed pull must not enable dispatch"),
+    });
+    coordinator.start();
+    await flush();
+    const status = coordinator.status();
+    coordinator.stop();
+    assert.equal(status.status, "failed");
+    assert.equal(status.progress?.failure, expected, prefix);
+    assert.equal(status.progress?.pull_attempt, attempts);
+    assert.equal(calls, attempts);
+  }
 });
