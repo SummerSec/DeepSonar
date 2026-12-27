@@ -34,14 +34,14 @@ const ROW_KEYS: Record<string, string> = {
   global_settings: "id transfer_instance_id dispatch_service_sequence dispatch_scan_served dispatch_scan_project_id rules_json updated_at runtime_registry_channel claims_paused claims_pause_reason claims_pause_note claims_paused_by claims_paused_at",
   projects: "id name description status config_json dispatch_last_served dispatch_scan_priority dispatch_scan_created_at dispatch_scan_job_id created_at updated_at archived_at",
   agent_roles: "id name title description builtin kind project_id created_at updated_at ui_color",
-  role_configs: "id role_id project_id agent_cli dsh_task_mode model allow_model_catalog_passthrough context_window_tokens env_keys env_vars_json modules_json skills_json commands_json mcps_json subagents_json platform_tools_json sandbox_limits_json runtime_knobs_json instructions_markdown runtime_image_key version created_at updated_at",
+  role_configs: "id role_id project_id agent_cli dsh_task_mode model allow_model_catalog_passthrough context_window_tokens env_keys env_vars_json modules_json skills_json commands_json mcps_json subagents_json platform_tools_json sandbox_limits_json runtime_knobs_json instructions_mode instructions_markdown acknowledged_builtin_sha256 acknowledged_builtin_markdown runtime_image_key version created_at updated_at",
   role_config_files: "id role_config_id path content content_sha256 created_at updated_at",
   runtime_images: "id image_key enabled official",
   runtime_image_versions: "runtime_image_id trust_status",
   credentials: "id kind provider project_id status agent_cli public_metadata_json settings_config_json meta_json ciphertext nonce auth_tag",
 };
 const ROLE_JSON_FIELDS = ["env_vars", "modules", "skills", "commands", "mcps", "subagents", "platform_tools", "sandbox_limits", "runtime_knobs"];
-const ROLE_METADATA = new Set("id role_id project_id version created_at updated_at".split(" "));
+const ROLE_METADATA = new Set("id role_id project_id acknowledged_builtin_sha256 acknowledged_builtin_markdown version created_at updated_at".split(" "));
 function record(value: unknown): value is PreflightRow {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }

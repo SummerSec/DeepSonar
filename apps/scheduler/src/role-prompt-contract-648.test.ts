@@ -18,9 +18,10 @@ import {
 import { instructionDocument, resultContract, PLATFORM_SYSTEM_PROMPT } from "./executor-real.js";
 import { platformControlNudge, platformControlPrompt, platformToolGuide } from "./platform-tools.js";
 import { buildVerifyJobPrompt } from "./verify-prompt.js";
+import { BUILTIN_ROLE_INSTRUCTIONS, isBuiltinRoleName } from "./domains/role-config/builtin-instructions.js";
 import { RUNTIME_TEST_TOOLCHAIN_POLICY, withRuntimeTestToolchainPolicy, runtimeEvidencePolicy, SPECIALTY_RUNTIME_IMAGE_POLICIES } from "./domains/role-runtime-snapshot/application.js";
 
-const schemaSql = readFileSync(new URL("../../../database/schema.sql", import.meta.url), "utf8");
+const allBuiltinPrompts = Object.values(BUILTIN_ROLE_INSTRUCTIONS).join("\n\n");
 const executorSource = readFileSync(new URL("./executor-real.ts", import.meta.url), "utf8");
 const platformToolsSource = readFileSync(new URL("./platform-tools.ts", import.meta.url), "utf8");
 
@@ -87,50 +88,43 @@ test("#648 verify/report empty platform_tools_json expands to strict allowlist o
 });
 
 test("#648 schema seed documents verify terminals and report five sections", () => {
-  assert.match(schemaSql, /outcome=supports.*confirmed|supports` 且门禁通过/);
-  assert.match(schemaSql, /outcome=refutes.*refuted|全量 `outcome=refutes`/);
-  assert.match(schemaSql, /inconclusive/);
-  assert.match(schemaSql, /可修复的证据不足/);
-  assert.doesNotMatch(schemaSql, /否定结论走 rework/);
-  assert.match(schemaSql, /固定五类章节/);
-  assert.match(schemaSql, /已确认/);
-  assert.match(schemaSql, /已排除/);
-  assert.match(schemaSql, /未证实/);
-  assert.match(schemaSql, /待人工确认/);
-  assert.match(schemaSql, /未自动验证/);
-  assert.match(schemaSql, /禁止访问 Scheduler 管理 API/);
-  assert.match(schemaSql, /结果仅允许通过本 Job 的受治理平台工具提交/);
-  assert.doesNotMatch(schemaSql, /行号等细节可以后补/);
-  assert.match(schemaSql, /重置令牌可重复使用/);
-  assert.match(schemaSql, /成功重置后令牌未失效/);
+  assert.match(allBuiltinPrompts, /outcome=supports.*confirmed|supports` 且门禁通过/);
+  assert.match(allBuiltinPrompts, /outcome=refutes.*refuted|全量 `outcome=refutes`/);
+  assert.match(allBuiltinPrompts, /inconclusive/);
+  assert.match(allBuiltinPrompts, /可修复的证据不足/);
+  assert.doesNotMatch(allBuiltinPrompts, /否定结论走 rework/);
+  assert.match(allBuiltinPrompts, /固定五类章节/);
+  assert.match(allBuiltinPrompts, /已确认/);
+  assert.match(allBuiltinPrompts, /已排除/);
+  assert.match(allBuiltinPrompts, /未证实/);
+  assert.match(allBuiltinPrompts, /待人工确认/);
+  assert.match(allBuiltinPrompts, /未自动验证/);
+  assert.match(allBuiltinPrompts, /禁止访问 Scheduler 管理 API/);
+  assert.match(allBuiltinPrompts, /结果仅允许通过本 Job 的受治理平台工具提交/);
+  assert.doesNotMatch(allBuiltinPrompts, /行号等细节可以后补/);
+  assert.match(allBuiltinPrompts, /重置令牌可重复使用/);
+  assert.match(allBuiltinPrompts, /成功重置后令牌未失效/);
 });
 
 test("RoleConfig seed prompts do not embed the platform control Skill", () => {
-  const seedStart = schemaSql.indexOf("INSERT INTO role_configs (role_id, agent_cli, instructions_markdown, runtime_image_key)");
-  const seedEnd = schemaSql.indexOf(") AS templates(name, instructions) ON templates.name = r.name", seedStart);
-  assert.ok(seedStart >= 0 && seedEnd > seedStart, "role config seed block missing");
-  const rolePromptSeed = schemaSql.slice(seedStart, seedEnd);
-  assert.doesNotMatch(rolePromptSeed, /deepsonar-control/);
-  assert.doesNotMatch(rolePromptSeed, /静态[^\n]*Skill/);
+  assert.doesNotMatch(allBuiltinPrompts, /deepsonar-control/);
+  assert.doesNotMatch(allBuiltinPrompts, /静态[^\n]*Skill/);
   // The control Skill remains platform-owned in the runtime composition.
   assert.match(executorSource, /injectPlatformControlSkill\(snapshot\.skills\)/);
   assert.match(executorSource, /deepsonar-control Skill/);
 });
 
 test("RoleConfig seed prompts point Agents to self-service Skill pulling", () => {
-  const seedStart = schemaSql.indexOf("INSERT INTO role_configs (role_id, agent_cli, instructions_markdown, runtime_image_key)");
-  const seedEnd = schemaSql.indexOf(") AS templates(name, instructions) ON templates.name = r.name", seedStart);
-  const rolePromptSeed = schemaSql.slice(seedStart, seedEnd);
   // 平台机制正文由 executor 按本 Job 实际授权注入；种子只留一句指向它的短指针（10 个内置角色含 goal_dispatcher）。
-  assert.equal((rolePromptSeed.match(/「动态系统工具与结果契约」/g) ?? []).length, 10);
-  assert.doesNotMatch(rolePromptSeed, /平台控制、Skill 拉取/);
-  assert.doesNotMatch(rolePromptSeed, /可行动人工请求/);
-  assert.doesNotMatch(rolePromptSeed, /单 Job 最多/);
-  assert.doesNotMatch(rolePromptSeed, /完整画布/);
-  assert.doesNotMatch(rolePromptSeed, /deepsonar-control/);
-  assert.match(rolePromptSeed, /list_available_skills/);
-  assert.match(rolePromptSeed, /search_skills/);
-  assert.match(rolePromptSeed, /pull_skill/);
+  assert.equal((allBuiltinPrompts.match(/「动态系统工具与结果契约」/g) ?? []).length, 10);
+  assert.doesNotMatch(allBuiltinPrompts, /平台控制、Skill 拉取/);
+  assert.doesNotMatch(allBuiltinPrompts, /可行动人工请求/);
+  assert.doesNotMatch(allBuiltinPrompts, /单 Job 最多/);
+  assert.doesNotMatch(allBuiltinPrompts, /完整画布/);
+  assert.doesNotMatch(allBuiltinPrompts, /deepsonar-control/);
+  assert.match(allBuiltinPrompts, /list_available_skills/);
+  assert.match(allBuiltinPrompts, /search_skills/);
+  assert.match(allBuiltinPrompts, /pull_skill/);
   const auditSeed = seededRole("audit");
   assert.ok(auditSeed.includes("vuln-definitions"), "audit prompt must guide pulling vuln-definitions");
   assert.ok(auditSeed.includes("vuln-definitions-*"), "audit prompt must guide pulling vuln-definitions-*");
@@ -141,9 +135,9 @@ test("RoleConfig seed prompts point Agents to self-service Skill pulling", () =>
 });
 
 test("Hub prompt treats injected YAML as an initial projection and scopes Worker edits", () => {
-  assert.match(schemaSql, /画布（YAML）.*初始投影/);
-  assert.match(schemaSql, /graph_query.*overview/);
-  assert.match(schemaSql, /必须明确目标材料是只读还是允许修改/);
+  assert.match(allBuiltinPrompts, /画布（YAML）.*初始投影/);
+  assert.match(allBuiltinPrompts, /graph_query.*overview/);
+  assert.match(allBuiltinPrompts, /必须明确目标材料是只读还是允许修改/);
   assert.match(executorSource, /画布 YAML 是启动时的初始投影/);
   assert.match(executorSource, /graph_query\(\{kind:\"overview\"\}\)/);
   assert.match(executorSource, /未明确授权不得修改目标/);
@@ -154,15 +148,15 @@ test("#648 test toolchain policy does not conflate inconclusive with needs_human
   assert.match(runtimeEvidencePolicy("test"), /outcome=inconclusive/);
   assert.match(runtimeEvidencePolicy("test"), /mark_job_done\.verdict only/);
   assert.doesNotMatch(RUNTIME_TEST_TOOLCHAIN_POLICY, /inconclusive\/needs-human evidence/);
-  assert.match(schemaSql, /outcome=inconclusive/);
-  assert.match(schemaSql, /needs_human` 仅是 `mark_job_done\.verdict`/);
+  assert.match(allBuiltinPrompts, /outcome=inconclusive/);
+  assert.match(allBuiltinPrompts, /needs_human` 仅是 `mark_job_done\.verdict`/);
 });
 
 test("#648 review/test emit_fact.description examples meet min length 16", () => {
-  const reviewMatch = schemaSql.match(/普通复核：`emit_fact\(\{"title":"复核结论","description":"([^"]+)"\}/);
-  const testMatch = schemaSql.match(/普通测试事实：`emit_fact\(\{"title":"测试结果","description":"([^"]+)"\}/);
-  const verifyReview = schemaSql.match(/"title":"独立复核：权限前提成立","description":"([^"]+)"/);
-  const verifyTest = schemaSql.match(/"title":"实测：未授权读取可复现","description":"([^"]+)"/);
+  const reviewMatch = allBuiltinPrompts.match(/普通复核：`emit_fact\(\{"title":"复核结论","description":"([^"]+)"\}/);
+  const testMatch = allBuiltinPrompts.match(/普通测试事实：`emit_fact\(\{"title":"测试结果","description":"([^"]+)"\}/);
+  const verifyReview = allBuiltinPrompts.match(/"title":"独立复核：权限前提成立","description":"([^"]+)"/);
+  const verifyTest = allBuiltinPrompts.match(/"title":"实测：未授权读取可复现","description":"([^"]+)"/);
   for (const [label, m] of [
     ["ordinary review", reviewMatch],
     ["ordinary test", testMatch],
@@ -176,10 +170,8 @@ test("#648 review/test emit_fact.description examples meet min length 16", () =>
 
 
 function seededRole(name: string): string {
-  const marker = `('${name}', $instructions$`;
-  const start = schemaSql.indexOf(marker);
-  assert.ok(start >= 0);
-  return schemaSql.slice(start + marker.length, schemaSql.indexOf("$instructions$)", start));
+  assert.ok(isBuiltinRoleName(name), `unknown builtin role: ${name}`);
+  return BUILTIN_ROLE_INSTRUCTIONS[name];
 }
 
 function composedInstructions(role: "verify" | "test" | "report", image: string): string {
@@ -329,12 +321,8 @@ test("规则文件标题按角色 kind 区分，普通角色保持 Worker", () =
 });
 
 test("builtin role prompts stay aligned with current platform capabilities and drop hollow boilerplate", () => {
-  const seedStart = schemaSql.indexOf("INSERT INTO role_configs (role_id, agent_cli, instructions_markdown, runtime_image_key)");
-  const seedEnd = schemaSql.indexOf(") AS templates(name, instructions) ON templates.name = r.name", seedStart);
-  const rolePromptSeed = schemaSql.slice(seedStart, seedEnd);
-
   // No hollow copy-pasted request_human boilerplate; test keeps concise prebuilt toolchain section.
-  assert.doesNotMatch(rolePromptSeed, /请确认是否能够提供本请求列明的测试条件/);
+  assert.doesNotMatch(allBuiltinPrompts, /请确认是否能够提供本请求列明的测试条件/);
   const testPrompt = seededRole("test");
   assert.match(testPrompt, /### Runtime test 工具链纪律/);
   assert.doesNotMatch(testPrompt, /SDKMAN|\.\/*mvnw/);

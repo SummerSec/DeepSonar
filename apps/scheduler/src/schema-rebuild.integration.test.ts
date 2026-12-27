@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -609,6 +609,143 @@ if (testDatabaseUrl) {
     } finally {
       setSharedAssetBlobStoreForTests(null);
       await rm(blobDir, { recursive: true, force: true });
+      await admin.end();
+    }
+  });
+}
+
+if (testDatabaseUrl) {
+  test("#1888 first-hop pre-v107 rebuild preserves custom prompts, rejects cross-version matches, and stays idempotent on v107", async () => {
+    const {
+      BUILTIN_ROLE_INSTRUCTION_SHA256,
+      BUILTIN_ROLE_INSTRUCTIONS,
+      HISTORICAL_BUILTIN_INSTRUCTION_SHA256_BY_SCHEMA_VERSION,
+    } = await import("./domains/role-config/builtin-instructions.js");
+    const loadHistoricalPrompt = (commit: string, roleName: string): string => {
+      const sql = execFileSync("git", ["show", `${commit}:database/schema.sql`], {
+        encoding: "utf8",
+        cwd: resolve(import.meta.dirname, "../../.."),
+      });
+      const marker = `('${roleName}', $instructions$`;
+      const start = sql.indexOf(marker);
+      assert.ok(start >= 0, `${roleName} missing at ${commit}`);
+      return sql.slice(start + marker.length, sql.indexOf("$instructions$)", start));
+    };
+
+    const adminUrl = new URL(testDatabaseUrl);
+    adminUrl.pathname = "/postgres";
+    const admin = postgres(adminUrl.toString(), { max: 1 });
+    const runRebuild = (db: ReturnType<typeof postgres>) => rebuildSchemaOnReservedSession(
+      () => db.reserve() as unknown as Promise<MigrationConnection & { release: () => void | Promise<void> }>,
+      { mode: "apply", dump: false, force: true, terminateScheduler: false },
+    );
+
+    try {
+      const v106Explore = loadHistoricalPrompt("54045a695", "explore");
+      const v103Explore = loadHistoricalPrompt("d72cbcd62", "explore");
+      const target = await createDatabase(admin);
+      const db = postgres(target.url, { max: 2 });
+      try {
+        await withReserved(db, (conn) => runMigrations(conn));
+        const projectId = randomUUID();
+        await db`INSERT INTO projects (id, name) VALUES (${projectId}::uuid, 'p-1888')`;
+        const customRoleId = randomUUID();
+        await db`INSERT INTO agent_roles (id, name, title, description, builtin, kind)
+          VALUES (${customRoleId}::uuid, 'custom_1888', 'Custom', 'desc', false, 'role')`;
+        await db`INSERT INTO role_configs (role_id, project_id, instructions_markdown)
+          VALUES (${customRoleId}::uuid, NULL, 'custom non-builtin prompt')`;
+        await db`INSERT INTO role_configs (role_id, project_id, instructions_markdown)
+          SELECT id, ${projectId}::uuid, ${v106Explore} FROM agent_roles WHERE name = 'explore'`;
+
+        // 模拟 pre-v107 库结构：移除 v107 新增三列，写入历史正文与版本 106
+        await db`ALTER TABLE role_configs
+          DROP CONSTRAINT role_configs_instructions_mode_check,
+          DROP COLUMN instructions_mode,
+          DROP COLUMN acknowledged_builtin_sha256,
+          DROP COLUMN acknowledged_builtin_markdown`;
+        await db`UPDATE role_configs rc SET instructions_markdown = ${v106Explore}
+          FROM agent_roles r WHERE r.id = rc.role_id AND r.name = 'explore' AND rc.project_id IS NULL`;
+        await db`UPDATE role_configs rc SET instructions_markdown = 'user custom audit prompt'
+          FROM agent_roles r WHERE r.id = rc.role_id AND r.name = 'audit' AND rc.project_id IS NULL`;
+        await db`UPDATE role_configs rc SET instructions_markdown = ${v103Explore}
+          FROM agent_roles r WHERE r.id = rc.role_id AND r.name = 'review' AND rc.project_id IS NULL`;
+        await db`UPDATE schema_meta SET version = 106 WHERE id = 'global'`;
+
+        await runRebuild(db);
+
+        const [explore] = await db`SELECT rc.instructions_mode, rc.instructions_markdown, rc.acknowledged_builtin_sha256, rc.acknowledged_builtin_markdown
+          FROM role_configs rc JOIN agent_roles r ON r.id = rc.role_id WHERE r.name = 'explore' AND rc.project_id IS NULL`;
+        assert.equal(explore.instructions_mode, "append");
+        assert.equal(explore.instructions_markdown, null);
+        assert.equal(explore.acknowledged_builtin_sha256, BUILTIN_ROLE_INSTRUCTION_SHA256.explore);
+        assert.equal(explore.acknowledged_builtin_markdown, BUILTIN_ROLE_INSTRUCTIONS.explore);
+
+        const [audit] = await db`SELECT rc.instructions_mode, rc.instructions_markdown, rc.acknowledged_builtin_sha256
+          FROM role_configs rc JOIN agent_roles r ON r.id = rc.role_id WHERE r.name = 'audit' AND rc.project_id IS NULL`;
+        assert.equal(audit.instructions_mode, "replace");
+        assert.equal(audit.instructions_markdown, "user custom audit prompt");
+        assert.equal(audit.acknowledged_builtin_sha256, null);
+
+        // v106 库里放了 v103 文本（跨版本不匹配）必须保守保留为 replace，不得清空
+        const [review] = await db`SELECT rc.instructions_mode, rc.instructions_markdown
+          FROM role_configs rc JOIN agent_roles r ON r.id = rc.role_id WHERE r.name = 'review' AND rc.project_id IS NULL`;
+        assert.equal(review.instructions_mode, "replace");
+        assert.equal(review.instructions_markdown, v103Explore);
+
+        // 项目级覆盖即便文本等于全局默认，也保守转为 replace 保留
+        const [projExplore] = await db`SELECT rc.instructions_mode, rc.instructions_markdown
+          FROM role_configs rc JOIN agent_roles r ON r.id = rc.role_id WHERE r.name = 'explore' AND rc.project_id = ${projectId}::uuid`;
+        assert.equal(projExplore.instructions_mode, "replace");
+        assert.equal(projExplore.instructions_markdown, v106Explore);
+
+        // 非内置角色始终保留正文且无 acknowledged_builtin_sha256
+        const [custom] = await db`SELECT rc.instructions_mode, rc.instructions_markdown, rc.acknowledged_builtin_sha256
+          FROM role_configs rc WHERE rc.role_id = ${customRoleId}::uuid`;
+        assert.equal(custom.instructions_mode, "replace");
+        assert.equal(custom.instructions_markdown, "custom non-builtin prompt");
+        assert.equal(custom.acknowledged_builtin_sha256, null);
+
+        // v107 再次幂等重建不得覆盖用户自定义的 replace 或非空 append 层
+        await db`UPDATE role_configs rc SET instructions_mode = 'append', instructions_markdown = 'extra note', acknowledged_builtin_sha256 = ${HISTORICAL_BUILTIN_INSTRUCTION_SHA256_BY_SCHEMA_VERSION[105].code}
+          FROM agent_roles r WHERE r.id = rc.role_id AND r.name = 'code' AND rc.project_id IS NULL`;
+        await runRebuild(db);
+        const [auditAfter] = await db`SELECT rc.instructions_mode, rc.instructions_markdown
+          FROM role_configs rc JOIN agent_roles r ON r.id = rc.role_id WHERE r.name = 'audit' AND rc.project_id IS NULL`;
+        assert.equal(auditAfter.instructions_mode, "replace");
+        assert.equal(auditAfter.instructions_markdown, "user custom audit prompt");
+        const [codeAfter] = await db`SELECT rc.instructions_mode, rc.instructions_markdown, rc.acknowledged_builtin_sha256
+          FROM role_configs rc JOIN agent_roles r ON r.id = rc.role_id WHERE r.name = 'code' AND rc.project_id IS NULL`;
+        assert.equal(codeAfter.instructions_mode, "append");
+        assert.equal(codeAfter.instructions_markdown, "extra note");
+        assert.equal(codeAfter.acknowledged_builtin_sha256, HISTORICAL_BUILTIN_INSTRUCTION_SHA256_BY_SCHEMA_VERSION[105].code);
+      } finally {
+        await db.end();
+        await admin.unsafe(`DROP DATABASE IF EXISTS "${target.name}"`);
+      }
+
+      // 未知版本（无 schema_meta）首跳必须保守将所有非空行转为 replace
+      const unknownTarget = await createDatabase(admin);
+      const unknownDb = postgres(unknownTarget.url, { max: 2 });
+      try {
+        await withReserved(unknownDb, (conn) => runMigrations(conn));
+        await unknownDb`ALTER TABLE role_configs
+          DROP CONSTRAINT role_configs_instructions_mode_check,
+          DROP COLUMN instructions_mode,
+          DROP COLUMN acknowledged_builtin_sha256,
+          DROP COLUMN acknowledged_builtin_markdown`;
+        await unknownDb`UPDATE role_configs rc SET instructions_markdown = ${v106Explore}
+          FROM agent_roles r WHERE r.id = rc.role_id AND r.name = 'explore' AND rc.project_id IS NULL`;
+        await unknownDb`DELETE FROM schema_meta WHERE id = 'global'`;
+        await runRebuild(unknownDb);
+        const [exploreUnknown] = await unknownDb`SELECT rc.instructions_mode, rc.instructions_markdown
+          FROM role_configs rc JOIN agent_roles r ON r.id = rc.role_id WHERE r.name = 'explore' AND rc.project_id IS NULL`;
+        assert.equal(exploreUnknown.instructions_mode, "replace");
+        assert.equal(exploreUnknown.instructions_markdown, v106Explore);
+      } finally {
+        await unknownDb.end();
+        await admin.unsafe(`DROP DATABASE IF EXISTS "${unknownTarget.name}"`);
+      }
+    } finally {
       await admin.end();
     }
   });

@@ -13,6 +13,7 @@ import {
   SCHEMA_FILE,
   type MigrationConnection,
 } from "./migration-runner.js";
+import { BUILTIN_ROLE_INSTRUCTIONS } from "./domains/role-config/builtin-instructions.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 
 test("schema baseline declares SCHEMA_VERSION and has no migration ledger", async () => {
@@ -22,7 +23,7 @@ test("schema baseline declares SCHEMA_VERSION and has no migration ledger", asyn
   );
   assert.ok(match, "schema.sql must declare schema_meta version");
   assert.equal(Number(match[1]), SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 106);
+  assert.equal(SCHEMA_VERSION, 107);
   for (const definition of [
     "CREATE INDEX jobs_finding_idx ON jobs (finding_id) WHERE finding_id IS NOT NULL;",
     "CREATE INDEX findings_project_created_idx ON findings (project_id, created_at DESC, id DESC);",
@@ -69,8 +70,9 @@ test("schema baseline declares SCHEMA_VERSION and has no migration ledger", asyn
   assert.match(body, /canvas_nodes_facts_keyset_idx[\s\S]+WHERE\s+node_type\s*=\s*'fact'/i);
   assert.match(body, /node_type\s*=\s*'fact'\s+AND\s+verification_status\s+IS\s+NOT\s+NULL/i);
   assert.match(body, /human_reproducing/);
-  assert.doesNotMatch(body, /request_human\(\{"reason":"[^"}]+"\}\)/, "内置角色不得保留缺少 subject 的 request_human 示例");
-  assert.match(body, /request_human[\s\S]+platform_blocker[\s\S]+subject_revision/, "内置角色必须说明两类结构化 human subject");
+  const builtinPrompts = Object.values(BUILTIN_ROLE_INSTRUCTIONS).join("\n\n");
+  assert.doesNotMatch(builtinPrompts, /request_human\(\{"reason":"[^"}]+"\}\)/, "内置角色不得保留缺少 subject 的 request_human 示例");
+  assert.match(builtinPrompts, /request_human[\s\S]+platform_blocker[\s\S]+subject_revision/, "内置角色必须说明两类结构化 human subject");
   assert.match(body, /runtime_registry_channel\s+text\s+NOT\s+NULL\s+DEFAULT\s+'aliyun-acr'/i);
   assert.doesNotMatch(body, /project_runtime_images_pin_policy_check/i);
   assert.match(body, /visible_project_ids\s+uuid\[\]/i);
