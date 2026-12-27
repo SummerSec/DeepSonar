@@ -1,5 +1,42 @@
 ## [Unreleased]
 
+## [0.10.6] - 2026-12-27
+
+### 新增
+
+- **分离内置角色提示词只读基线与用户自定义覆盖层并提供 UI 差异对比（#1888 / #1891，Schema 107）**：
+  - **单一真相源与分层叠加**：新增 `apps/scheduler/src/domains/role-config/builtin-instructions.ts` 作为 10 个内置角色提示词的只读不可变代码基线，`database/schema.sql` 不再硬编码提示词正文，删除旧 `roleConfigBackfillSql`。`role_configs` 新增 `instructions_mode`（`append` / `replace`，默认 `append`）、`acknowledged_builtin_sha256`、`acknowledged_builtin_markdown`，按「项目 > 全局 > 平台内置基线」组合生效（非内置角色无平台基线）。
+  - **首跳保全升级（`schema-rebuild-role-instructions.ts`）**：首次从无 `instructions_mode` 列的旧库（pre-v107）升至 `v107` 时，先将空/纯空白行规范为 `append + NULL`；仅当全局内置行规范化 SHA-256 与精确 `(sourceSchemaVersion, roleName)` 历史基线（`v103`–`v106`）严格一致时转为 `append + NULL` 并对齐当前基线；其余非空行（用户自定义、跨版本不匹配、项目级覆盖、非内置角色）一律保守转为 `replace` 并原样保留正文、`acknowledged_builtin_* = NULL`。
+  - **三态基线状态、并发安全与导入校验**：新增 `builtin_baseline_status`（`current` / `updated` / `unacknowledged`），缺失确认记录（`NULL`）报为 `unacknowledged`（`has_builtin_update: false`），不误报为有更新；`POST /role-configs/:id/acknowledge-builtin` 必填 `expected_builtin_sha256`（可选 `expected_version`），基线变更或版本冲突返回 `409`；`POST /role-configs/:id/reset-instructions` 必填 `expected_version`，冲突返回 `409` 并保留最新正文；`transfer/import.ts` 与 `transfer/platform.ts` 对导入的 `acknowledged_builtin_*` 执行成对与 SHA-256 一致性 fail-closed 校验。
+  - **Web 差异对比工作台与管理 CLI**：新增 `RoleInstructionsSection` 与基线行级差异算法，区分「内置基线有更新」（支持查看差异并确认）与「历史基线未确认」（不展示虚假差异按钮）；`RoleWorkbench` 侧边栏与 `RoleConfigEditor` 标签副标题同步三态提示，确认/重置请求绑定摘要与版本；管理 CLI（`deepsonar-api.py`）、OpenAPI 与接口文档同步更新。
+
+### 变更
+
+- **重构角色工作台、报告页面、Skill 使用观测并清理全站冗余文案（#1886）**：
+  - 将全局与项目级角色管理统一升级为单屏主从工作台 `RoleWorkbench`，按 7 个领域分组展示平台工具与中文能力名，将 `RoleConfigEditor` 重构为平台工具 / 运行偏好 / 长期指令 / 模块目录四分段编辑器并拆出 `RoleModulePicker`。
+  - 将 Skill 使用观测从知识库迁移至 Agent 工作台「使用观测」视图与 Job 详情页，扩展逐 Skill 优化信号、检索命中/未拉取统计与平台 API 调用审计（无敏感词、写入失败不阻塞主响应）。
+  - 重设计项目报告页 `ProjectReportsPage` 与任务报告视图 `ReportPanel`，修复 Skill 源登记行宽度规则，并清理全站多处冗余状态文案。
+- 同步 `v0.10.5` 发布后的 `runtime-image-registry.json` 与平台镜像摘要（#1890，`8c5aa8dee`）。
+
+### 修复
+
+- **调度器认领准入计入 Worker 容量并对未出站容量不足平滑延后（#1884）**：在 `apps/scheduler/src/domains/worker-nodes/registry.ts` 新增 `countAvailableWorkerPlaneSlots` 并于 `dispatcher.ts` `claimPendingJobs`（`real + opensandbox + !kubernetes`）纳入准入限制，避免全局并发上限高于 Worker 沙箱容量时过度认领并在租约释放窗口误标失败；`multiplex-client.ts` 将外部创建围栏收口到 `claimWorker` 与 API key 校验成功之后；`schedule-wake.ts` 新增 `noteWorkerCapacityWake`（2 秒合并退避兜底，核对日期 2026-12-27），`dispatch-claim-diagnostics.ts` 补充 `workerAvailableSlots` 诊断，保持 `#1309` 外部创建 `unknown` 结算契约不变。
+- **只读探测代理瞬态重试并收紧 PTY 探活建连超时（#1887）**：`packages/runtime-sandbox` 为 `RuntimeRunOptions` / `OpenSandboxRunOptions` 新增 `idempotent?: boolean`（默认 `false`），仅显式幂等的只读探测在命中 `BACKEND_RESPONSE_FAILED`、`BACKEND_CONNECTION_FAILED` 等瞬态代理错误时执行重试并回收 transport（非幂等命令保持 fail closed）；将 PTY 只读探活及写前建连超时收紧至 `4000ms`（核对日期 2026-12-27）并透传 `signal`，修复 `commandReady` 后 PTY 探活超期产生 `unhandledRejection` 的问题。
+- **消除活跃任务未决效果误报（#1886）**：收紧 `apps/scheduler/src/domains/canvas/routes.ts` 中 `has_unsettled_effect` 与 `unfinished-diagnostic.ts` 口径，仅将已离开活跃执行或 Attempt 已结束的 `effect_pending` 计为未决阻塞，避免正常执行中的任务被误报。
+
+### 升级注意事项
+
+- **数据库基线由 `v0.10.5`（Schema `106`）升级至 `v0.10.6`（Schema `107`，2026-12-27 核对，常量见 `apps/scheduler/src/schema-version.ts`）**：非空旧库无启动期自动增量迁移。升级前必须先备份并验证可还原，先执行 `pnpm db:rebuild -- --plan` 核对重建计划，再通过受控维护升级路径执行重建。
+- **历史空白项目行继承语义变化（有意设计，非「零行为变化」）**：旧 `v0.10.5` 若存在 `instructions_markdown` 为空或纯空白的项目级 `role_configs` 行，在升至 `v107` 后会规范为 `append + NULL`，运行时与项目配置视图将改为继承全局生效层（含全局用户自定义内容），不再像旧版那样遮蔽为空白；已创建 Job 的冻结快照不可变、不会被追溯改写。关于权限与响应字段边界：旧 `v0.10.5` 的 `GET /projects/:id/role-configs` 实际返回 `global_config_id` / `global_config_version` 与 `project_config`（并非完整 `global_config` 对象），旧版另提供独立 `GET /role-configs/global`，二者不能视为同一接口证据；本次未变更既有授权规则，但项目配置视图新增展示继承自全局生效层的指令内容。
+- **API 并发校验参数变更（不向后兼容）**：`POST /role-configs/:id/acknowledge-builtin` 必填 `expected_builtin_sha256`（可选 `expected_version`）；`POST /role-configs/:id/reset-instructions` 必填 `expected_version`。调用方与脚本须同步更新参数（仓内 `skills/deepsonar-management/scripts/deepsonar-api.py` 已同步）。
+- **工程验证范围、未实测边界与开放 Issue 声明**：`#1888` / `#1891`（最终 head `149a3fb4e`，`ci-summary` 与全部适用检查全绿，含 `ego-browser` 隔离预览验收）、`#1886`、`#1887`、`#1884` 均已通过 GitHub Actions 隔离工程门禁；`8c5aa8dee`（`#1890`）为 `v0.10.5` 发布后清单回写提交。**真实生产非空库 `106 → 107` 重建回滚演练、在线 Worker 容量准入生产表现、只读代理重试线上收益与真实模型行为收益均未实测，保持 `unknown`**。仓库当前开放 Issue：`#1892`、`#1849` 与 `#1693`。
+- **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
+### 已知问题
+
+- **角色配置「标记已知悉」刷新会覆盖本地未保存草稿（#1891）**：`acknowledge-builtin` 成功后递增 `version`，`RoleWorkbench` 将 `version` 写入 React `key`，父层刷新后重挂载 `RoleConfigEditor` 并重新读取已保存值，导致「长期指令」里尚未保存的浏览器草稿无提示丢失（已保存正文不受影响）。临时规避：执行「标记已知悉」或重置前先保存或处理未保存编辑。
+- **仅有用量待核实的归档任务卡不显示诊断条（#1886）**：归档任务若仅保留未知用量记录而无未决外部效果，`unfinished-diagnostic.ts` 当前返回 `kind=none` / `blocker=null`，任务卡 `TaskListCard` 按普通归档渲染且不展示待对账提示（`unsettled_effect` 状态仍正常提醒）。该已知限制限于任务卡与现有测试，不代表用量账本缺失记录。
+
 ## [0.10.5] - 2026-12-27
 
 ### 新增
@@ -2829,3 +2866,4 @@
 [0.10.3]: https://github.com/SummerSec/DeepSonar/compare/v0.10.2...v0.10.3
 [0.10.4]: https://github.com/SummerSec/DeepSonar/compare/v0.10.3...v0.10.4
 [0.10.5]: https://github.com/SummerSec/DeepSonar/compare/v0.10.4...v0.10.5
+[0.10.6]: https://github.com/SummerSec/DeepSonar/compare/v0.10.5...v0.10.6
