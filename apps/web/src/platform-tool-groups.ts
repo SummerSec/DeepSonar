@@ -91,15 +91,15 @@ export const PLATFORM_TOOL_META: Record<PlatformToolName, PlatformToolMetaEntry>
   },
   propose_next_tasks: {
     group: "workflow",
-    title: "提案补位任务",
-    summary: "仅目标补位角色按空槽提案新任务",
-    description: "仅目标自动补位系统角色可用，按空闲槽位与任务数量提案下一批独立任务。",
+    title: "提案目标驱动任务",
+    summary: "仅目标驱动角色按空槽提案新任务",
+    description: "仅目标驱动系统角色可用，按空闲槽位与任务数量提案下一批独立任务。",
   },
   enter_idle_sleep: {
     group: "workflow",
     title: "目标休眠与达成",
-    summary: "仅目标补位角色记录达成或休眠",
-    description: "仅目标自动补位系统角色可用，记录目标已达成或绑定状态指纹的事件休眠。",
+    summary: "仅目标驱动角色记录达成或休眠",
+    description: "仅目标驱动系统角色可用，记录目标已达成或绑定状态指纹的事件休眠。",
   },
   graph_query: {
     group: "graph",

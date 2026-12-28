@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 111);
+INSERT INTO schema_meta (id, version) VALUES ('global', 112);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -276,6 +276,22 @@ END $$;
 CREATE TRIGGER jobs_close_human_requests AFTER UPDATE OF status ON jobs FOR EACH ROW
   WHEN (NEW.status IN ('succeeded','failed','timeout','cancelled','orphan') AND OLD.status IS DISTINCT FROM NEW.status)
   EXECUTE FUNCTION close_job_human_requests();
+
+-- Terminal job statuses (succeeded/cancelled) are immutable at the database level.
+-- Any SQL path attempting to overwrite a terminal status fails closed with 23514.
+CREATE OR REPLACE FUNCTION deepsonar_guard_job_terminal_status() RETURNS trigger AS $$
+BEGIN
+  IF OLD.status IN ('succeeded', 'cancelled') AND NEW.status IS DISTINCT FROM OLD.status THEN
+    RAISE EXCEPTION 'terminal job status % cannot transition to %', OLD.status, NEW.status
+      USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER jobs_guard_terminal_status
+  BEFORE UPDATE OF status ON jobs
+  FOR EACH ROW EXECUTE FUNCTION deepsonar_guard_job_terminal_status();
 
 -- Durable per-Job fixed-window semantic-event budgets.  Scheduler ingestion
 -- locks one row instead of scanning events; progress and terminal/control
@@ -2650,7 +2666,7 @@ INSERT INTO agent_roles (name, title, description, builtin, kind, ui_color) VALU
   ('hub_reason', '决策中枢', '读取任务画布并判断完成度；未完成时选择角色并编写自包含 Worker prompt；不可下发 verify/report', true, 'hub', NULL),
   ('verify', '验证', '系统角色：默认在最小基础环境中验证 Finding；提案 confirmed/rework/needs_human/refuted，Scheduler 证据与形式化硬门通过后才可写终态（冲突/预算耗尽可落库 inconclusive）；需要专项工具时可由 RoleConfig 覆盖镜像；Hub 不可下发', true, 'system', NULL),
   ('report', '报告', '系统角色：整合全部 Finding，分栏已确认/已排除/未证实/待人工确认/未自动验证撰写任务总报告；Hub 不可下发', true, 'system', NULL),
-  ('goal_dispatcher', '目标补位', '系统角色：围绕项目当前目标，在任务完成、阻塞或空闲且存在空槽时，只读审阅项目状态并提案不重复的新任务或进入休眠；Hub 不可下发', true, 'system', NULL)
+  ('goal_dispatcher', '目标驱动', '系统角色：围绕项目当前目标，在任务完成、阻塞或空闲且存在空槽时，只读审阅项目状态并提案不重复的新任务或进入休眠；Hub 不可下发', true, 'system', NULL)
 ON CONFLICT (name) DO NOTHING;
 
 -- 覆盖内置系统角色描述（与上方 VALUES 对齐，避免旧库描述漂移）
@@ -2663,6 +2679,7 @@ UPDATE agent_roles SET
   updated_at = now()
 WHERE name = 'report' AND builtin = true;
 UPDATE agent_roles SET
+  title = '目标驱动',
   description = '系统角色：围绕项目当前目标，在任务完成、阻塞或空闲且存在空槽时，只读审阅项目状态并提案不重复的新任务或进入休眠；Hub 不可下发',
   updated_at = now()
 WHERE name = 'goal_dispatcher' AND builtin = true;
@@ -3420,7 +3437,7 @@ CREATE INDEX canvas_coverage_items_source_job_idx
 CREATE INDEX canvas_coverage_items_last_job_idx
   ON canvas_coverage_items (last_job_id);
 
--- ADR-0034：项目目标驱动单项目自动补位（替代 #1689 手工触发规则表，保留只读交付基线核对摘要）。
+-- ADR-0034：单项目目标驱动（替代 #1689 手工触发规则表，保留只读交付基线核对摘要）。
 CREATE TABLE project_goal_rounds (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,

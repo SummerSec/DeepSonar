@@ -49,7 +49,7 @@ if (!testDatabaseUrl) {
     skip: "TEST_DATABASE_URL is not set",
   }, () => {});
 } else {
-  test("ADR-0034 目标自动补位全链路（默认开启/任务数量/等待人工与恢复等待隔离/旧修订防覆写/平台阻塞熔断）与只读交付摘要权限隔离", async () => {
+  test("ADR-0034 目标驱动全链路（默认开启/任务数量/等待人工与恢复等待隔离/旧修订防覆写/平台阻塞熔断）与只读交付摘要权限隔离", async () => {
     const adminUrl = new URL(testDatabaseUrl);
     adminUrl.pathname = "/postgres";
     adminUrl.search = "";
@@ -245,7 +245,7 @@ if (!testDatabaseUrl) {
           tasks: [
             { title: "审计支付回调签名校验", content: "核查支付回调验签与重放保护。", dedupe_rationale: "尚未审计支付模块" },
           ],
-          summary: "补位支付回调审计任务",
+          summary: "派发支付回调审计任务",
         },
       });
       assert.equal(accepted.dispatched_count, 1);
@@ -728,7 +728,7 @@ if (!testDatabaseUrl) {
         method: "PUT",
         url: `/projects/${projectB}/goal-autopilot/goal`,
         headers: globalHeaders,
-        payload: { goal_text: "后排项目待补位目标", max_dispatch_per_wake: 1 },
+        payload: { goal_text: "后排项目待评估目标", max_dispatch_per_wake: 1 },
       });
       assert.equal(setGoalB.statusCode, 201, setGoalB.payload);
       const page1 = await goalAutopilot.sweepActiveProjectGoalAutopilot(sql, { pageSize: 1 });
@@ -1540,7 +1540,7 @@ if (!testDatabaseUrl) {
       assert.equal(summaryA.scope.project_id, projectA);
       const projAByCanvas = new Map(summaryA.items.map((item) => [item.canvas_id, item]));
       const autoSummaryItem = projAByCanvas.get(dispatchedCanvasId);
-      assert.ok(autoSummaryItem, "项目交付摘要必须包含自动补位创建的画布");
+      assert.ok(autoSummaryItem, "项目交付摘要必须包含目标驱动创建的画布");
       assert.deepEqual(autoSummaryItem.automation_origin, {
         rule_id: createdView.current_round!.id,
         receipt_id: String(accepted.decision_id),

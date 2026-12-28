@@ -32,7 +32,10 @@ if (!databaseUrl) {
         await sql`INSERT INTO api_tokens(name,project_id,token_prefix,token_hash,scopes) VALUES('trace reader',${projectId},${token.prefix},${token.hash},${scopes})`;
         return { authorization: `Bearer ${token.plaintext}` };
       };
-      const fixture = async (referenceMode: "exact" | "none" | "wrong_attempt" | "suffix" | "prefixed" = "exact") => {
+      const fixture = async (
+        referenceMode: "exact" | "none" | "wrong_attempt" | "suffix" | "prefixed" = "exact",
+        options: { finalize?: boolean; reviewerFinalStatus?: "succeeded" | "failed" } = {},
+      ) => {
         const projectId = randomUUID(), canvasId = randomUUID();
         await sql`INSERT INTO projects(id,name,config_json) VALUES(${projectId},'trace fixture','{"rules":{"hubEnabled":false}}'::jsonb)`;
         await sql`INSERT INTO canvases(id,project_id,title,target_json) VALUES(${canvasId},${projectId},'trace fixture',${sql.json({ effective_finding_protocol: {
@@ -63,9 +66,11 @@ if (!databaseUrl) {
         } } as never);
         const [artifact] = await sql`SELECT id,node_id FROM artifacts WHERE job_id=${reviewer.jobId} AND source_event_id=${eventId}`;
         assert.ok(artifact?.node_id); const factId = String(artifact.node_id);
-        for (const current of [maker, reviewer]) {
-          await sql`UPDATE job_attempts SET status='succeeded',phase='terminal' WHERE id=${current.attemptId}`;
-          await sql`UPDATE jobs SET status='succeeded' WHERE id=${current.jobId}`;
+        if (options.finalize !== false) {
+          await sql`UPDATE job_attempts SET status='succeeded',phase='terminal' WHERE id=${maker.attemptId}`;
+          await sql`UPDATE jobs SET status='succeeded' WHERE id=${maker.jobId}`;
+          await sql`UPDATE job_attempts SET status='succeeded',phase='terminal' WHERE id=${reviewer.attemptId}`;
+          await sql`UPDATE jobs SET status=${options.reviewerFinalStatus ?? "succeeded"} WHERE id=${reviewer.jobId}`;
         }
         await sql`UPDATE findings SET verify_status='confirmed',raw_json=raw_json || ${sql.json({ verification_state: { subject_revision: "fixture-v1", used_fact_ids: [factId] } })} WHERE id=${findingId}`;
         const headers = await tokenFor(projectId, ["findings:read"]);
@@ -111,10 +116,9 @@ if (!databaseUrl) {
       });
       await t.test("superseded Attempt, unknown effects and rejected Fact invalidate reads", async () => {
         for (const mode of ["old_attempt", "unknown", "rejected", "failed"]) {
-          const f = await fixture();
+          const f = await fixture("exact", mode === "failed" ? { reviewerFinalStatus: "failed" } : {});
           if (mode === "old_attempt") await sql`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase) VALUES(${randomUUID()},${f.reviewer.jobId},2,'succeeded','terminal')`;
           if (mode === "unknown") await sql`INSERT INTO job_attempt_effects(id,attempt_id,job_id,effect_id,effect_kind,status) VALUES(${randomUUID()},${f.reviewer.attemptId},${f.reviewer.jobId},'trace-fixture','fixture','unknown')`;
-          if (mode === "failed") await sql`UPDATE jobs SET status='failed' WHERE id=${f.reviewer.jobId}`;
           if (mode === "rejected") await sql`UPDATE canvas_nodes SET verification_status='rejected' WHERE id=${f.factId}`;
           await blocked(f);
         }
@@ -130,11 +134,7 @@ if (!databaseUrl) {
         }
       });
       await t.test("same-Canvas other-Finding proof and changed role or Job Canvas cannot be borrowed", async () => {
-        const f = await fixture();
-        for (const current of [f.maker, f.reviewer]) {
-          await sql`UPDATE jobs SET status='running' WHERE id=${current.jobId}`;
-          await sql`UPDATE job_attempts SET status='active',phase='agent.ready' WHERE id=${current.attemptId}`;
-        }
+        const f = await fixture("exact", { finalize: false });
         await ingestEvent(f.maker.jobId, { v: 1, event_id: randomUUID(), type: "finding", payload: { title: "Separate fixture finding", summary: "A distinct local fixture finding used to verify proof cannot cross Finding identity.", profile: "general" } } as never);
         const [other] = await sql`SELECT id FROM findings WHERE job_id=${f.maker.jobId} AND id<>${f.findingId}`;
         const [event] = await sql`SELECT payload_json FROM events WHERE job_id=${f.reviewer.jobId} AND event_id=${f.eventId}`;
@@ -161,7 +161,7 @@ if (!databaseUrl) {
         }
       });
       await t.test("multiple Facts share one bounded byte scan and cannot retain overall success", async () => {
-        const f = await fixture(), entries = [], directory = path.dirname(path.dirname(path.dirname(f.file)));
+        const f = await fixture("exact", { finalize: false }), entries = [], directory = path.dirname(path.dirname(path.dirname(f.file)));
         for (let index = 0; index < 3; index++) {
           const relative = `attempts/${f.reviewer.attemptId}/large-${index}.txt`, bytes = Buffer.alloc(1536 * 1024, 65 + index);
           const sha256 = createHash("sha256").update(bytes).digest("hex");
@@ -169,8 +169,6 @@ if (!databaseUrl) {
         }
         await writeFile(path.join(directory, "manifest.json"), JSON.stringify({ v: 1, job_id: f.reviewer.jobId, finalized_at: new Date().toISOString(), files: entries }));
         const [sourceEvent] = await sql`SELECT payload_json FROM events WHERE job_id=${f.reviewer.jobId} AND event_id=${f.eventId}`;
-        await sql`UPDATE jobs SET status='running' WHERE id=${f.reviewer.jobId}`;
-        await sql`UPDATE job_attempts SET status='active',phase='agent.ready' WHERE id=${f.reviewer.attemptId}`;
         const ids: string[] = [];
         for (let index = 0; index < 2; index++) {
           const eventId = randomUUID();
@@ -181,8 +179,10 @@ if (!databaseUrl) {
           const [artifact] = await sql`SELECT node_id FROM artifacts WHERE job_id=${f.reviewer.jobId} AND source_event_id=${eventId}`;
           ids.push(String(artifact.node_id));
         }
-        await sql`UPDATE jobs SET status='succeeded' WHERE id=${f.reviewer.jobId}`;
-        await sql`UPDATE job_attempts SET status='succeeded',phase='terminal' WHERE id=${f.reviewer.attemptId}`;
+        for (const current of [f.maker, f.reviewer]) {
+          await sql`UPDATE jobs SET status='succeeded' WHERE id=${current.jobId}`;
+          await sql`UPDATE job_attempts SET status='succeeded',phase='terminal' WHERE id=${current.attemptId}`;
+        }
         await sql`UPDATE findings SET raw_json=jsonb_set(raw_json,'{verification_state,used_fact_ids}',${sql.json(ids)}) WHERE id=${f.findingId}`;
         const before = (await sql`SELECT verify_status,raw_json FROM findings WHERE id=${f.findingId}`)[0], trace = await f.trace();
         assert.equal(trace.replay.ok, false); assert.equal(trace.facts.length, 2);
@@ -231,9 +231,7 @@ if (!databaseUrl) {
           controlOutcome?: "supports" | "refutes";
           controlActual?: string;
         }) => {
-          const base = await fixture();
-          await sql`UPDATE jobs SET status='running' WHERE id=${base.reviewer.jobId}`;
-          await sql`UPDATE job_attempts SET status='active',phase='agent.ready' WHERE id=${base.reviewer.attemptId}`;
+          const base = await fixture("exact", { finalize: false });
           const jobDir = path.join(blobDir, "jobs", base.reviewer.jobId);
           const primaryRel = `attempts/${base.reviewer.attemptId}/primary.txt`;
           const primaryBytes = Buffer.from("HTTP/1.1 200 OK\nsecret_leak=1\n");
@@ -298,8 +296,10 @@ if (!databaseUrl) {
           const [art] = await sql`SELECT node_id FROM artifacts WHERE job_id=${base.reviewer.jobId} AND source_event_id=${evId}`;
           assert.ok(art?.node_id);
           const factNodeId = String(art.node_id);
-          await sql`UPDATE jobs SET status='succeeded' WHERE id=${base.reviewer.jobId}`;
-          await sql`UPDATE job_attempts SET status='succeeded',phase='terminal' WHERE id=${base.reviewer.attemptId}`;
+          for (const current of [base.maker, base.reviewer]) {
+            await sql`UPDATE jobs SET status='succeeded' WHERE id=${current.jobId}`;
+            await sql`UPDATE job_attempts SET status='succeeded',phase='terminal' WHERE id=${current.attemptId}`;
+          }
           await sql`UPDATE findings SET raw_json=jsonb_set(raw_json,'{verification_state,used_fact_ids}',${sql.json([factNodeId])}) WHERE id=${base.findingId}`;
           const traceRes = await base.trace();
           const factRes = await app.inject({

@@ -20,7 +20,7 @@ import { PROGRAM_ELIGIBILITY_OPERATIONS, PROGRAM_ELIGIBILITY_OPENAPI_SCHEMAS } f
 import { FINDING_RELATION_OPERATIONS, FINDING_RELATION_SCHEMAS } from "./domains/project-finding-research/relation-openapi.js";
 import { FINDING_QUALITY_OPERATIONS, FINDING_QUALITY_SCHEMAS } from "./domains/project-finding-research/quality-openapi.js";
 import { DELIVERY_AUTOMATION_OPERATIONS } from "./domains/delivery-automation/openapi.js";
-import { PROJECT_GOAL_AUTOPILOT_OPERATIONS } from "./domains/project-goal-autopilot/openapi.js";
+import { PROJECT_GOAL_AUTOPILOT_OPENAPI_SCHEMAS, PROJECT_GOAL_AUTOPILOT_OPERATIONS } from "./domains/project-goal-autopilot/openapi.js";
 import {
   REJECTED_COMPLETION_CAUSES,
   WAITING_CATEGORIES,
@@ -4760,6 +4760,8 @@ export function buildOpenApiDocument(): Record<string, unknown> {
       { name: "Dashboard" },
       { name: "Projects" },
       { name: "Tasks" },
+      { name: "Project Goal Autopilot" },
+      { name: "Delivery Automation" },
       { name: "Jobs" },
       { name: "Findings" },
       { name: "Finding Quality" },
@@ -4796,6 +4798,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
       schemas: {
         ...FINDING_RELATION_SCHEMAS,
         ...FINDING_QUALITY_SCHEMAS,
+        ...PROJECT_GOAL_AUTOPILOT_OPENAPI_SCHEMAS,
         Error: ErrorSchema,
         ...PROGRAM_ELIGIBILITY_OPENAPI_SCHEMAS,
         DashboardStatusBucket: {

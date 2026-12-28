@@ -54,7 +54,7 @@ test("operator criterion bindings are scoped, versioned, atomic and rebuilt from
       // emit_fact's real projection can have a null node.job_id; provenance must follow Artifact.
       await sql`INSERT INTO canvas_nodes (id,canvas_id,node_type,title,verification_status,body_json) VALUES (${fact},${canvas},'fact','Scoped evidence','unverified',${sql.json({ artifact_id: artifact, description: "Observed scoped execution" })})`;
       await sql`INSERT INTO artifact_evidence (id,artifact_id,statement,uri,sha256) VALUES (${evidence},${artifact},'Execution record',${uri},${sha})`;
-      return { fact, artifact, uri, bytes };
+      return { fact, artifact, uri, bytes, event };
     }
     const first = await factFixture(), second = await factFixture();
     const detail = async (fact: string) => {
@@ -214,11 +214,33 @@ test("operator criterion bindings are scoped, versioned, atomic and rebuilt from
     await sql`INSERT INTO job_attempt_effects (attempt_id,job_id,effect_id,effect_kind,status) VALUES (${attempt},${sourceJob},'unknown-fixture','execution','unknown')`;
     assert.equal((await criteria())[0]?.state,"blocked");
     await sql`UPDATE job_attempt_effects SET status='settled' WHERE attempt_id=${attempt}`;
-    for (const status of ["cancelled","timeout","failed"]) {
-      await sql`UPDATE jobs SET status=${status} WHERE id=${sourceJob}`;
-      assert.equal((await criteria())[0]?.state,"blocked");
+    const blockedJob = randomUUID(), blockedAttempt = randomUUID(), blockedEvent = randomUUID();
+    const blockedUri = `attempts/${blockedAttempt}/${first.fact}.txt`;
+    const blockedSha = createHash("sha256").update(first.bytes).digest("hex");
+    await sql`INSERT INTO jobs (id,project_id,canvas_id,type,status,agent_snapshot_json,payload_json)
+      VALUES (${blockedJob},${project},${canvas},'test','failed','{}','{}')`;
+    await sql`INSERT INTO job_attempts (id,job_id,attempt_no,status,phase)
+      VALUES (${blockedAttempt},${blockedJob},1,'succeeded','terminal')`;
+    await mkdir(path.dirname(path.join(blob, "jobs", blockedJob, blockedUri)), { recursive: true });
+    await writeFile(path.join(blob, "jobs", blockedJob, blockedUri), first.bytes);
+    await writeFile(path.join(blob, "jobs", blockedJob, "manifest.json"), JSON.stringify({
+      job_id: blockedJob,
+      finalized_at: new Date().toISOString(),
+      files: [{ path: blockedUri, bytes: first.bytes.length, sha256: blockedSha }],
+    }));
+    await sql`INSERT INTO events (job_id,event_id,job_seq,attempt_id,type)
+      VALUES (${blockedJob},${blockedEvent},1,${blockedAttempt},'fact')`;
+    try {
+      await sql`UPDATE artifacts SET job_id=${blockedJob}, source_event_id=${blockedEvent} WHERE id=${first.artifact}`;
+      await sql`UPDATE artifact_evidence SET uri=${blockedUri} WHERE artifact_id=${first.artifact}`;
+      for (const status of ["failed","timeout","cancelled"]) {
+        await sql`UPDATE jobs SET status=${status} WHERE id=${blockedJob}`;
+        assert.equal((await criteria())[0]?.state,"blocked");
+      }
+    } finally {
+      await sql`UPDATE artifacts SET job_id=${sourceJob}, source_event_id=${first.event} WHERE id=${first.artifact}`;
+      await sql`UPDATE artifact_evidence SET uri=${first.uri} WHERE artifact_id=${first.artifact}`;
     }
-    await sql`UPDATE jobs SET status='succeeded' WHERE id=${sourceJob}`;
     await sql`UPDATE artifact_evidence SET statement='Revised interpretation' WHERE artifact_id=${first.artifact}`;
     assert.equal((await criteria())[0]?.state,"stale");
     await sql`UPDATE artifact_evidence SET statement='Execution record' WHERE artifact_id=${first.artifact}`;

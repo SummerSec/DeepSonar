@@ -711,9 +711,10 @@ if (!testDatabaseUrl) {
       await t.test("actual claim skips a busy Canvas without owning its Job, and still claims another Canvas", async () => {
         await sql.begin(async (txRaw) => {
           const tx = txRaw as unknown as typeof sql;
-          const jobs = await tx`SELECT id FROM jobs WHERE project_id = ${projectId} ORDER BY id FOR UPDATE`;
+          const jobs = await tx`SELECT id FROM jobs
+            WHERE project_id = ${projectId} AND status NOT IN ('succeeded', 'cancelled') ORDER BY id FOR UPDATE`;
           for (const job of jobs) await settleAttemptTerminal(tx, String(job.id), "failed", { reason: "fixture_cleanup" });
-          await tx`UPDATE jobs SET status = 'failed' WHERE project_id = ${projectId}`;
+          await tx`UPDATE jobs SET status = 'failed' WHERE project_id = ${projectId} AND status NOT IN ('succeeded', 'cancelled')`;
         });
         await sql`UPDATE global_settings SET rules_json = ${sql.json({ maxGlobalJobs: 2, maxJobsPerProject: 8, maxConcurrentProvisioning: 2 } as never)} WHERE id = 'global'`;
         const readyCanvasId = randomUUID();

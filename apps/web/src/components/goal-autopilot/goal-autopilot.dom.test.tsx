@@ -32,7 +32,7 @@ function makeDecision(overrides: Partial<ProjectAutodispatchDecisionItem> = {}):
     decision_job_error: null,
     outcome: "dispatched",
     reason_code: "dispatched",
-    reason_detail: "补位支付回调验签审计任务",
+    reason_detail: "派发支付回调验签审计任务",
     dispatched_canvas_ids: dispatchedCanvasIds,
     dispatched_tasks: dispatchedCanvasIds.map((canvas_id) => ({ canvas_id, title: `任务 ${canvas_id.slice(0, 8)}` })),
     created_at: "2026-12-22T10:15:00.000Z",
@@ -232,7 +232,7 @@ test("项目目标条：未设目标填目标默认开启、任务数量默认 1
     });
 
     // 1. unset 状态：默认任务数量为 1
-    const input = env.container.querySelector<HTMLInputElement>('input[aria-label="项目目标"]');
+    const input = env.container.querySelector<HTMLTextAreaElement>('textarea[aria-label="项目目标"]');
     assert.ok(input);
     const valNode = env.container.querySelector<HTMLElement>(".ds-goal-step-val");
     assert.equal(valNode?.textContent?.trim(), "1");
@@ -383,7 +383,7 @@ test("项目目标条：暂停/恢复、已达成开启下一轮、等待人工�
     const historyBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
       .find((b) => b.textContent?.includes("记录"));
     await act(async () => { historyBtn!.click(); });
-    assert.match(env.container.textContent ?? "", /近期调度记录.*补位支付回调验签审计任务/);
+    assert.match(env.container.textContent ?? "", /近期调度记录.*派发支付回调验签审计任务/);
 
     // 2. 暂停 -> 恢复进入 achieved -> 开启下一轮目标
     const pauseBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
@@ -421,7 +421,7 @@ test("项目目标条：暂停/恢复、已达成开启下一轮、等待人工�
   }
 });
 
-test("项目目标条：展示评估补位实时阶段、运行成功结果、失败诊断、首派回调与运行详情抽屉", async () => {
+test("项目目标条：展示目标评估实时阶段、运行成功结果、失败诊断、首派回调与运行详情抽屉", async () => {
   const moduleHooks = registerHooks({
     load(url, options, nextLoad) {
       if (url.endsWith("/TerminalPanel.tsx")) {
@@ -534,8 +534,8 @@ test("项目目标条：展示评估补位实时阶段、运行成功结果、�
     // 1. 评估中：可见具体阶段、触发原因、最新动态与「查看实时过程」按钮，且只安装单个 2.5s 轮询
     assert.equal(env.polls.size, 1, "同一项目只应保留一个轮询定时器");
     assert.deepEqual([...env.pollDelays.values()], [2500]);
-    assert.match(env.container.textContent ?? "", /评估补位中/);
-    assert.match(env.container.textContent ?? "", /评估补位 · 正在评估并规划任务/);
+    assert.match(env.container.textContent ?? "", /目标评估中/);
+    assert.match(env.container.textContent ?? "", /目标评估 · 正在评估并规划任务/);
     assert.match(env.container.textContent ?? "", /触发：目标更新/);
     assert.match(env.container.textContent ?? "", /最新动态：正在比对未覆盖的支付回调与退款接口/);
 
@@ -646,7 +646,7 @@ test("项目目标条：首次从空调度记录收到 dispatched 决策时触�
   const makeDispatched = (id: string, canvasId: string) => makeDecision({
     id,
     trigger_signal: "project_idle",
-    reason_detail: "自动补位新任务",
+    reason_detail: "目标驱动派发新任务",
     dispatched_canvas_ids: [canvasId],
     created_at: "2026-12-23T12:00:00.000Z",
   });
@@ -738,7 +738,7 @@ test("项目目标条：单轮询串行调度使慢响应（>2.5s）不被自取
     decision_job_started_at: "2026-12-23T12:00:02.000Z",
     decision_job_finished_at: "2026-12-23T12:00:15.000Z",
     outcome: "dispatched",
-    reason_detail: "补位高危认证接口审计",
+    reason_detail: "派发高危认证接口审计",
     dispatched_canvas_ids: [TASK_CANVAS_ID],
     dispatched_tasks: [{ canvas_id: TASK_CANVAS_ID, title: "审计认证令牌刷新接口" }],
   });
@@ -782,7 +782,7 @@ test("项目目标条：单轮询串行调度使慢响应（>2.5s）不被自取
         ),
       );
     });
-    assert.match(env.container.textContent ?? "", /评估补位中/);
+    assert.match(env.container.textContent ?? "", /目标评估中/);
     assert.equal(env.polls.size, 1, "评估态只应挂接单一轮询定时器");
     assert.deepEqual([...env.pollDelays.values()], [2500]);
 
@@ -800,7 +800,7 @@ test("项目目标条：单轮询串行调度使慢响应（>2.5s）不被自取
       slowPoll.resolve(dispatchedResp);
     });
     assert.equal(dispatchedCalls, 1, "慢响应返回已派发结果后必须精确刷新任务列表一次");
-    assert.doesNotMatch(env.container.textContent ?? "", /评估补位中/);
+    assert.doesNotMatch(env.container.textContent ?? "", /目标评估中/);
     assert.match(env.container.textContent ?? "", /最近评估 · 运行成功 · 已派发 1 项任务/);
     assert.equal(env.polls.size, 1);
     assert.deepEqual([...env.pollDelays.values()], [6000], "退出评估态后应恢复 6 秒单轮询");
@@ -1136,6 +1136,103 @@ test("项目目标条：写操作返回 write-only 最小回执时立即清屏�
     assert.match(env.container.textContent ?? "", /操作已保存，但当前账号无权查看项目目标推进状态/);
     assert.equal(env.container.textContent?.includes("完成认证与支付模块"), false, "write-only 回执不得残留旧目标正文");
     assert.equal(env.polls.size, 0, "write-only 回执必须停止轮询");
+  } finally {
+    for (const m of mocks.reverse()) m.mock.restore();
+    await env.cleanup();
+  }
+});
+
+test("项目目标条：超长目标支持展开/收起，最近评估渲染 OpenUI 卡片并支持点击 Finding 跳转", async () => {
+  const env = await setupDom();
+  const FINDING_ID = "99999999-9999-4999-8999-999999999999";
+  const longGoal = `## 目标\n${"验证认证与支付链路越权风险，保留完整证据与复现链。".repeat(8)}`;
+  const decision = makeDecision({
+    id: "dec-openui-1",
+    outcome: "slept",
+    reason_code: "goal_achieved",
+    reason_detail: "已确认高危发现满足本轮目标阈值。",
+  });
+  const mocks = [
+    mock.method(goalAutopilotApi, "get", async () =>
+      makeResponse({
+        ui_mode: "achieved",
+        current_round: makeRound({ status: "achieved", goal_text: longGoal }),
+        findings_summary: {
+          confirmed_distinct_clusters: 3,
+          confirmed_raw_count: 5,
+          pending_or_verifying_count: 2,
+          needs_human_count: 0,
+          refuted_or_false_positive_count: 1,
+          inconclusive_count: 0,
+          truncated: false,
+        },
+        recent_confirmed_findings: [
+          {
+            id: FINDING_ID,
+            title: "支付回调验签绕过",
+            severity: "high",
+            verify_status: "confirmed",
+            canvas_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            dedupe_cluster_id: null,
+            cluster_confirmed_count: 1,
+          },
+        ],
+        latest_decision: decision,
+        decisions: [decision],
+      }),
+    ),
+  ];
+
+  const { Route, Routes } = await import("react-router-dom");
+  try {
+    await act(async () => {
+      env.root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: [`/projects/${PROJECT_ID}/tasks`] },
+          createElement(
+            Routes,
+            null,
+            createElement(Route, {
+              path: `/projects/${PROJECT_ID}/tasks`,
+              element: createElement(ProjectGoalBar, { projectId: PROJECT_ID, projectActive: true }),
+            }),
+            createElement(Route, {
+              path: `/projects/${PROJECT_ID}/findings/:findingId`,
+              element: createElement("div", { "data-testid": "finding-target" }, `finding:${FINDING_ID}`),
+            }),
+          ),
+        ),
+      );
+    });
+
+    const expandBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((b) => b.textContent?.includes("展开完整目标"));
+    assert.ok(expandBtn, "超长目标默认应显示展开完整目标按钮");
+    await act(async () => { expandBtn.click(); });
+    assert.ok(
+      [...env.container.querySelectorAll<HTMLButtonElement>("button")].some((b) => b.textContent?.includes("收起目标")),
+      "点击后应切换为收起目标",
+    );
+
+    assert.match(env.container.textContent ?? "", /已确认发现簇/);
+
+    const findingSectionToggle = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((b) => b.textContent?.includes("近期已确认发现"));
+    if (findingSectionToggle && findingSectionToggle.getAttribute("aria-expanded") === "false") {
+      await act(async () => { findingSectionToggle.click(); });
+    }
+    assert.match(env.container.textContent ?? "", /支付回调验签绕过/);
+    const findingRow = [...env.container.querySelectorAll<HTMLTableRowElement>("tr")]
+      .find((row) => row.textContent?.includes("支付回调验签绕过"));
+    const findingLink = [...(findingRow?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
+      .find((el) => el.textContent?.includes("查看详情"));
+    assert.ok(findingLink, "OpenUI FindingTable 应渲染可点击的「查看详情」按钮");
+    await act(async () => { findingLink.click(); });
+    assert.equal(
+      env.container.querySelector('[data-testid="finding-target"]')?.textContent,
+      `finding:${FINDING_ID}`,
+    );
   } finally {
     for (const m of mocks.reverse()) m.mock.restore();
     await env.cleanup();

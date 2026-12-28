@@ -425,3 +425,72 @@ test("#1918 画布列表与详情 OpenAPI 声明等待态细分计数", () => {
     }
   }
 });
+
+test("goal-autopilot 与 delivery-summary OpenAPI 声明完整请求/响应契约、tags 与 query 参数", () => {
+  const doc = buildOpenApiDocument();
+  const paths = doc.paths as Record<string, Record<string, any>>;
+  const schemas = (doc.components as Record<string, any>).schemas as Record<string, any>;
+  const tags = (doc.tags as Array<{ name: string }>).map((tag) => tag.name);
+
+  assert.ok(tags.includes("Project Goal Autopilot"));
+  assert.ok(tags.includes("Delivery Automation"));
+
+  for (const name of [
+    "GoalAutopilotFindingSummaryCounts",
+    "GoalAutopilotConfirmedFindingItem",
+    "PutProjectGoalBody",
+    "CreateProjectGoalRoundBody",
+    "PatchProjectGoalStateBody",
+    "CreateProjectGoalMessageBody",
+    "ProjectGoalWriteReceipt",
+    "ProjectGoalAutopilotResponse",
+  ]) {
+    assert.ok(schemas[name], `missing OpenAPI schema ${name}`);
+  }
+
+  const getGoal = paths["/projects/{id}/goal-autopilot"].get;
+  assert.equal(getGoal["x-deepsonar-scope"], "tasks:read");
+  assert.match(getGoal.description, /findings:read/);
+  assert.equal(
+    getGoal.responses["200"].content["application/json"].schema.$ref,
+    "#/components/schemas/ProjectGoalAutopilotResponse",
+  );
+  assert.equal(
+    schemas.ProjectGoalAutopilotResponse.properties.findings_summary.$ref,
+    "#/components/schemas/GoalAutopilotFindingSummaryCounts",
+  );
+  assert.equal(schemas.ProjectGoalAutopilotResponse.properties.findings_summary.nullable, true);
+  assert.equal(
+    schemas.ProjectGoalAutopilotResponse.properties.recent_confirmed_findings.items.$ref,
+    "#/components/schemas/GoalAutopilotConfirmedFindingItem",
+  );
+
+  for (const [pathKey, method, bodyRef, statusCode] of [
+    ["/projects/{id}/goal-autopilot/goal", "put", "#/components/schemas/PutProjectGoalBody", "200"],
+    ["/projects/{id}/goal-autopilot/rounds", "post", "#/components/schemas/CreateProjectGoalRoundBody", "201"],
+    ["/projects/{id}/goal-autopilot/state", "patch", "#/components/schemas/PatchProjectGoalStateBody", "200"],
+    ["/projects/{id}/goal-autopilot/messages", "post", "#/components/schemas/CreateProjectGoalMessageBody", "201"],
+  ] as const) {
+    const op = paths[pathKey][method];
+    assert.equal(op["x-deepsonar-scope"], "tasks:write");
+    assert.equal(op.requestBody.content["application/json"].schema.$ref, bodyRef);
+    const refs = op.responses[statusCode].content["application/json"].schema.oneOf.map((s: any) => s.$ref);
+    assert.deepEqual(refs, [
+      "#/components/schemas/ProjectGoalAutopilotResponse",
+      "#/components/schemas/ProjectGoalWriteReceipt",
+    ]);
+    assert.ok(op.responses["409"].description);
+  }
+
+  const projectSummaryParams = (paths["/projects/{id}/delivery-summary"].get.parameters as Array<{ name: string }>).map((p) => p.name);
+  assert.ok(projectSummaryParams.includes("delivery_batch"));
+  assert.ok(projectSummaryParams.includes("baseline_status"));
+  assert.ok(projectSummaryParams.includes("delivery_verdict"));
+  assert.ok(projectSummaryParams.includes("search"));
+  assert.ok(projectSummaryParams.includes("limit"));
+
+  const globalSummaryParams = (paths["/delivery-summary"].get.parameters as Array<{ name: string }>).map((p) => p.name);
+  assert.ok(globalSummaryParams.includes("project_id"));
+  assert.ok(globalSummaryParams.includes("delivery_batch"));
+  assert.ok(globalSummaryParams.includes("limit"));
+});

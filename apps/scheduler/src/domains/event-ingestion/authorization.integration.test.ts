@@ -606,26 +606,18 @@ const extraCanvasIds: string[] = [];
       await assertRejectedWithoutWrites(priorTerminalJob, "hub_decision", "job_not_running");
 
       const duplicateDoneJob = await makeJob("review", "running", workerSnapshot);
-      await ingestEvent(duplicateDoneJob, {
-        v: 1,
-        event_id: randomUUID(),
-        type: "done",
-        payload: { summary: "first done" },
-      });
-      await sql`UPDATE jobs SET status = 'running' WHERE id = ${duplicateDoneJob}`;
+      await sql`
+        INSERT INTO events (job_id, event_id, job_seq, type, payload_json)
+        VALUES (${duplicateDoneJob}, ${randomUUID()}, 1, 'done', ${sql.json({ summary: "first done" })})`;
       await assertRejectedWithoutWrites(duplicateDoneJob, "done", "duplicate_tool_call");
 
       const doneThenHubJob = await makeJob("hub_reason", "running", hubSnapshot);
-      await ingestEvent(doneThenHubJob, {
-        v: 1,
-        event_id: randomUUID(),
-        type: "done",
-        payload: { summary: "done before Hub" },
-      });
-      // A recovery/status repair can temporarily restore running. The history
-      // guard must still reject the impossible done -> hub order after the
-      // current event has been appended in the outer transaction.
-      await sql`UPDATE jobs SET status = 'running' WHERE id = ${doneThenHubJob}`;
+      // Seed an accepted done history row while keeping the Job running so the
+      // history guard rejects the impossible done -> hub order without bypassing
+      // the terminal-status DB trigger.
+      await sql`
+        INSERT INTO events (job_id, event_id, job_seq, type, payload_json)
+        VALUES (${doneThenHubJob}, ${randomUUID()}, 1, 'done', ${sql.json({ summary: "done before Hub" })})`;
       await assertRejectedWithoutWrites(doneThenHubJob, "hub_decision", "duplicate_tool_call");
     } finally {
       const allCanvasIds = [canvasId, ...extraCanvasIds];

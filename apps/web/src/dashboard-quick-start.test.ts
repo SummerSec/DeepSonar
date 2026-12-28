@@ -22,6 +22,7 @@ import {
   quickStartTaskPayload,
   resolveReadinessFix,
   readinessFailures,
+  runGoalQuickStart,
   runQuickStart,
   shouldShowNewProjectForm,
   shouldShowQuickStartRail,
@@ -317,7 +318,7 @@ test("ProjectsPage creates an empty project without hijacking new-project into a
   assert.match(page, /shouldShowNewProjectForm/);
   assert.match(page, /quickStartRailIntentSearch/);
   assert.match(form, /createProjectSpace/);
-  assert.match(form, /navigate\(`\/projects\/\$\{result\.project\.id\}\/tasks`\)/);
+  assert.match(form, /navigate\(`\/projects\/\$\{projectId\}\/tasks`\)/);
   assert.doesNotMatch(form, /createTask/);
 });
 
@@ -538,4 +539,152 @@ test("#1567 项目创建入口透传显式流量审计授权，未勾选时不�
   assert.match(form, /默认开启 TLS 解密（创建前可取消）/);
   assert.match(rail, /默认开启网络流量审计（创建前可取消；仅在允许外部网络时生效）/);
   assert.match(rail, /默认开启 TLS 解密（创建前可取消；取消勾选时仅采集元信息与明文）/);
+});
+
+test("runGoalQuickStart 校验空目标、支持复用已有项目与新建项目后设定初始目标", async () => {
+  const calls: string[] = [];
+  const client = {
+    createProject: async (input: { name: string }) => {
+      calls.push(`create:${input.name}`);
+      return project;
+    },
+    saveGoal: async (projectId: string, body: { goal_text: string; max_dispatch_per_wake?: number }) => {
+      calls.push(`goal:${projectId}:${body.goal_text}:${body.max_dispatch_per_wake ?? ""}`);
+      return {};
+    },
+  };
+
+  assert.deepEqual(
+    await runGoalQuickStart({ goalText: "   ", project }, client),
+    { kind: "invalid", message: "请填写项目目标与达成标准。" },
+  );
+  assert.deepEqual(
+    await runGoalQuickStart({ goalText: "完成鉴权审计", project: null, newProject: { name: "  " } }, client),
+    { kind: "invalid", message: "请选择一个项目，或填写新项目名称。" },
+  );
+  assert.deepEqual(calls, []);
+
+  const reused = await runGoalQuickStart({ goalText: "完成鉴权审计", maxDispatchPerWake: 2, project }, client);
+  assert.equal(reused.kind, "success");
+  const created = await runGoalQuickStart(
+    { goalText: "首轮目标", project: null, newProject: { name: "新项目" } },
+    client,
+  );
+  assert.equal(created.kind, "success");
+  assert.deepEqual(calls, [
+    `goal:${project.id}:完成鉴权审计:2`,
+    "create:新项目",
+    `goal:${project.id}:首轮目标:`,
+  ]);
+});
+
+test("NewProjectForm 可选初始项目目标串联创建并在目标保存失败时保留 createdProjectId 支持重试", async () => {
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
+    url: "http://127.0.0.1/",
+  });
+  const savedGlobals: Record<string, unknown> = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLTextAreaElement: globalThis.HTMLTextAreaElement,
+    Event: globalThis.Event,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  };
+  Object.assign(globalThis, {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    HTMLInputElement: dom.window.HTMLInputElement,
+    HTMLTextAreaElement: dom.window.HTMLTextAreaElement,
+    Event: dom.window.Event,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  });
+
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter } = await import("react-router-dom");
+  const { AuthProvider } = await import("./auth.js");
+  const { NewProjectForm } = await import("./components/NewProjectForm.js");
+  const { goalAutopilotApi } = await import("./components/goal-autopilot/goal-autopilot-api.js");
+  const origAuthStatus = api.authStatus;
+  const origAuthMe = api.authMe;
+  const origCreate = api.createProject;
+  const origSaveGoal = goalAutopilotApi.saveGoal;
+  let createCalls = 0;
+  let saveCalls = 0;
+  const openedIds: string[] = [];
+
+  api.authStatus = async () => ({ ...authStatus, auth_required: false });
+  api.authMe = async () => actor({ scopes: ["admin"] });
+  api.createProject = (async () => {
+    createCalls += 1;
+    return project;
+  }) as typeof api.createProject;
+  goalAutopilotApi.saveGoal = (async () => {
+    saveCalls += 1;
+    if (saveCalls === 1) throw new Error("goal temporarily failed");
+    return {
+      view_omitted: true as const,
+      project_id: project.id,
+      goal_round_id: "r-1",
+      round_number: 1,
+      revision: 1,
+      status: "active" as const,
+      autopilot_enabled: true,
+    };
+  }) as typeof goalAutopilotApi.saveGoal;
+
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  const setVal = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+    const proto = el instanceof dom.window.HTMLTextAreaElement
+      ? dom.window.HTMLTextAreaElement.prototype
+      : dom.window.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(el, value);
+    el.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    el.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          null,
+          createElement(AuthProvider, {
+            children: createElement(NewProjectForm, {
+              onProjectCreated: (created: Project) => { openedIds.push(created.id); },
+            }),
+          }),
+        ),
+      );
+    });
+    const nameInput = container.querySelector<HTMLInputElement>('input[id^="new-project-name-"]');
+    const goalTextarea = container.querySelector<HTMLTextAreaElement>('textarea[id^="new-project-goal-"]');
+    assert.ok(nameInput && goalTextarea);
+    await act(async () => {
+      setVal(nameInput, "目标项目");
+      setVal(goalTextarea, "发现至少 2 条高危缺陷");
+    });
+
+    const submit = () => container.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    await act(async () => { submit().click(); });
+    assert.equal(createCalls, 1);
+    assert.equal(saveCalls, 1);
+    assert.match(container.textContent ?? "", /重试开启目标驱动/);
+    assert.deepEqual(openedIds, [project.id], "项目已创建时先回调父级刷新项目列表");
+
+    await act(async () => { submit().click(); });
+    assert.equal(createCalls, 1, "重试时不得重复创建项目");
+    assert.equal(saveCalls, 2);
+    assert.deepEqual(openedIds, [project.id]);
+  } finally {
+    await act(async () => { root.unmount(); });
+    api.authStatus = origAuthStatus;
+    api.authMe = origAuthMe;
+    api.createProject = origCreate;
+    goalAutopilotApi.saveGoal = origSaveGoal;
+    Object.assign(globalThis, savedGlobals);
+    dom.window.close();
+  }
 });

@@ -230,7 +230,7 @@ if (!testDatabaseUrl) {
         VALUES(${nextJob},${projectId},${nextCanvas},'audit','pending','{}','{}')`;
       // Finish the outstanding v5 projection and complete A.
       await sql.begin(tx => reportModule.finalizeReportJob(tx as unknown as typeof sql, String(fifth.job_id), { summary: "v5" }));
-      await sql`UPDATE jobs SET status='succeeded',started_at=clock_timestamp(),finished_at=clock_timestamp() WHERE canvas_id=${canvasId}`;
+      await sql`UPDATE jobs SET status='succeeded',started_at=clock_timestamp(),finished_at=clock_timestamp() WHERE canvas_id=${canvasId} AND status NOT IN ('succeeded','cancelled')`;
       await sql`UPDATE canvas_nodes SET status='succeeded',updated_at=clock_timestamp() WHERE canvas_id=${canvasId} AND node_type='root'`;
       const regenerated = await app.inject({ method: "POST", url: `/findings/${findingId}/report` });
       assert.equal(regenerated.statusCode, 200, regenerated.payload);

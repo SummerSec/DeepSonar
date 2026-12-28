@@ -21,7 +21,7 @@ if (!databaseUrl) {
       await admin.unsafe(`CREATE DATABASE "${name}"`); created = true;
       process.env.DATABASE_URL = dbUrl.toString(); process.env.BLOB_DIR = blobDir;
       process.env.AGENT_MODE = "fake"; process.env.DEEPSONAR_MASTER_KEY = "00".repeat(32);
-      const [{ sql, migrate }, { ingestEvent }, { freezeGoalReviewAssignment, loadGoalReviewSource }, { loadTaskGoalReviews }, { taskContractDigest }] = await Promise.all([
+      const [{ sql, migrate }, { ingestEvent }, { freezeGoalReviewAssignment, goalReviewDigest, loadGoalReviewSource }, { loadTaskGoalReviews }, { taskContractDigest }] = await Promise.all([
         import("./db.js"), import("./core.js"), import("./task-goal-review-source.js"), import("./task-goal-review.js"), import("./task-outcome-snapshot.js"),
       ]);
       close = () => sql.end({ timeout: 5 }); await migrate();
@@ -156,10 +156,25 @@ if (!databaseUrl) {
         await assert.rejects(freezeGoalReviewAssignment(sql, randomUUID(), candidate.canvasId, snapshot, candidate.request));
         await assert.rejects(freezeGoalReviewAssignment(sql, candidate.projectId, candidate.canvasId, snapshot, { ...candidate.request, task_contract_sha256: `sha256:${"b".repeat(64)}` }));
         await assert.rejects(ingestEvent(job.jobId, proposal({ ...result(job, [proof.factId]), criteria: [{ ...result(job, [proof.factId]).criteria[0], criterion_id: "objective" }] })));
-        await sql`UPDATE jobs SET status='running',agent_snapshot_json=${sql.json({ ...snapshot, task_goal_review: job.assignment } as never)} WHERE id=${candidate.jobId}`;
-        await sql`UPDATE job_attempts SET status='active' WHERE id=${candidate.attemptId}`;
-        await assert.rejects(ingestEvent(candidate.jobId, proposal(result(job, [proof.factId]))), /goal_review_self_review_forbidden/);
-        assert.equal(await count(candidate), 0); assert.equal(await count(unassigned), 0);
+        const selfReviewer = await seedJob(candidate.projectId, candidate.canvasId, snapshot);
+        const selfAssignmentBody = {
+          ...job.assignment!,
+          forbidden_job_ids: [...new Set([...job.assignment!.forbidden_job_ids, selfReviewer.jobId])].sort(),
+        };
+        const { assignment_sha256: _ignoredSelfDigest, ...selfBodyWithoutDigest } = selfAssignmentBody;
+        const selfAssignment = {
+          ...selfBodyWithoutDigest,
+          assignment_sha256: goalReviewDigest(selfBodyWithoutDigest),
+        };
+        await sql`UPDATE jobs SET agent_snapshot_json=${sql.json({ ...snapshot, task_goal_review: selfAssignment } as never)} WHERE id=${selfReviewer.jobId}`;
+        await assert.rejects(
+          ingestEvent(selfReviewer.jobId, proposal({
+            ...result(job, [proof.factId]),
+            assignment_sha256: selfAssignment.assignment_sha256,
+          })),
+          /goal_review_self_review_forbidden/,
+        );
+        assert.equal(await count(selfReviewer), 0); assert.equal(await count(candidate), 0); assert.equal(await count(unassigned), 0);
       });
       await t.test("ordinary and assigned Jobs cannot forge reserved review artifact authority", async () => {
         const candidate = await source(), assigned = await reviewer(candidate), ordinary = await reviewer(candidate, false);

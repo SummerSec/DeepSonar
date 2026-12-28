@@ -361,7 +361,7 @@ if (!testDatabaseUrl) {
         await sql`INSERT INTO projects(id,name) VALUES (${summaryProject},'只读摘要验收')`;
         const jobId = await enqueuePlatformStatusSummary(summaryProject);
         const [counter] = await sql`INSERT INTO jobs(project_id,type,status,agent_snapshot_json)
-          VALUES (${summaryProject},'fixture','cancelled','{}') RETURNING id`;
+          VALUES (${summaryProject},'fixture','failed','{}') RETURNING id`;
         const child = (source: string) => promisify(execFile)(process.execPath,
           ["--import", "tsx", "--input-type=module", "--eval", source], {
             cwd: fileURLToPath(new URL("../", import.meta.url)), timeout: 30_000,

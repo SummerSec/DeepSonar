@@ -282,7 +282,7 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
       })),
     };
 
-    // 3. 只读 plan：确认 v97 → v99 新增知识人工评审与目标自动补位表、精确退役旧手工自动化三表，不改历史。
+    // 3. 只读 plan：确认 v97 → v99 新增知识人工评审与项目目标驱动表、精确退役旧手工自动化三表，不改历史。
     process.env.DATABASE_URL = target.url.toString();
     const reserve = () => db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>;
     const preview = await rebuildSchemaOnReservedSession(reserve, { mode: "plan", terminateScheduler: false });

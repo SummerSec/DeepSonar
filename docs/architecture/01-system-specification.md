@@ -80,12 +80,12 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 非 Finding 交付与执行观察的实现边界见[任务执行结果评审](../TASK_RESULT_REVIEW.md)：通过既有 Fact Artifact 表达 delivery/negative_result/blocked/not_executed，声明种类与判据满足分离；工程任务不得被迫生成漏洞 Finding，阻塞和未执行不计成果。该扩展已接严格声明、恰好一个 Finding/Fact subject 的评审请求、宿主来源绑定和报告投影；失败 Job 的声明仍可显示缺口，不贡献正向成果。来源/评审/报告共享[证据预算](../../apps/scheduler/src/domains/plan-protocol/criterion-evidence.ts)，超限 fail closed；实际验收见 PR，不自动改变 #775 的完成 authority。
 
-### FR-TASK-009 单项目目标驱动自动补位与只读基线交付摘要
+### FR-TASK-009 单项目目标驱动与只读基线交付摘要
 
-- **规范要求**：系统必须在单项目边界内支持目标驱动的自动任务补位（零手工 Cron/事件规则表单）：用户设定或修改项目目标后默认开启自动推进并可在目标编辑交互内联配置任务数量（运行时受项目剩余空闲并发槽位封顶）；任务完成、失败、空闲、单任务 `waiting_human`、人工回复、共享资产发布、目标更新及平台恢复经 `pg_notify('deepsonar_goal_autopilot')` 与低频补扫唤醒内核评估器。`waiting_human` 与 `#1759` 无开放 `human_requests` 的单任务恢复等待均不占并发槽位，且后者不向用户展示虚假人工处理入口；`paused`、`pausing`、`scheduled`、`archived` 画布绝不自动重启。平台阻塞熔断、状态指纹休眠去重与连续无进展停机必须零 LLM 执行；需规划下一步任务时仅通过只读受治理系统 Job（`goal_dispatcher`）与 Job-scoped Control API（`propose_next_tasks` / `enter_idle_sleep`）提案，并在 `project_goal_rounds` 行锁事务内复核轮次状态、开关与精确目标修订号，旧修订提案新增 `0` 个画布且不覆写新目标状态。保留的只读交付摘要（#1689 Phase 2）必须将材料版本核对与独立交付判据正交分离，聚合共同平台阻塞并严格遵守 `project-scope.ts` 权限隔离且零写操作。
+- **规范要求**：系统必须在单项目边界内支持目标驱动的自动任务派发（零手工 Cron/事件规则表单）：用户可在新建项目表单、任务工作台顶部「项目目标条」、下达任务表单（`目标驱动` 模式）、首页快速发起入口与管理 CLI（`goal.*`）提交多行长目标，设定或修改项目目标后默认开启推进并可在目标编辑交互内联配置任务数量（运行时受项目剩余空闲并发槽位封顶）；任务完成、失败、空闲、单任务 `waiting_human`、人工回复、共享资产发布、目标更新及平台恢复经 `pg_notify('deepsonar_goal_autopilot')` 与低频补扫唤醒内核评估器。`waiting_human` 与 `#1759` 无开放 `human_requests` 的单任务恢复等待均不占并发槽位，且后者不向用户展示虚假人工处理入口；`paused`、`pausing`、`scheduled`、`archived` 画布绝不自动重启。平台阻塞熔断、状态指纹休眠去重与连续无进展停机必须零 LLM 执行；需规划下一步任务时仅通过只读受治理系统 Job（`goal_dispatcher`）与 Job-scoped Control API（`propose_next_tasks` / `enter_idle_sleep`）提案，并在 `project_goal_rounds` 行锁事务内复核轮次状态、开关与精确目标修订号，旧修订提案新增 `0` 个画布且不覆写新目标状态。`GET /projects/:id/goal-autopilot` 的发现统计与近期已确认发现须受 `findings:read` 权限门控；前端以确定性 OpenUI 卡片（回退 Markdown）呈现评估结论与长目标折叠视图。保留的只读交付摘要（#1689 Phase 2）必须将材料版本核对与独立交付判据正交分离，聚合共同平台阻塞并严格遵守 `project-scope.ts` 权限隔离且零写操作。
 - **决策来源**：[ADR-0034](adr/0034-project-goal-autodispatch.md)（优化人的注意力，替代 `#1689` Phase 1 手工规则并保留 Phase 2 只读基线摘要）；不引入跨项目大模型调度器或独立 RBAC。
-- **实现状态**：as-built（单项目目标自动补位、前端项目目标条与 Phase 2 只读交付摘要已接线，schema v99）；独立 RBAC 跨项目撤权留作后续。
-- **代码入口**：[项目目标契约](../../packages/shared-types/src/project-goal-autopilot.ts)、[交付契约](../../packages/shared-types/src/delivery-automation.ts)、[目标自动补位域](../../apps/scheduler/src/domains/project-goal-autopilot/)、[交付摘要域](../../apps/scheduler/src/domains/delivery-automation/)、[专题文档](../DELIVERY_AUTOMATION.md)、[前端项目目标条](../../apps/web/src/components/goal-autopilot/)、[前端只读交付摘要](../../apps/web/src/components/delivery-automation/)。
+- **实现状态**：as-built（单项目目标驱动、多入口长目标创建、前端确定性 OpenUI 评估卡片与 Phase 2 只读交付摘要已接线，schema v99）；独立 RBAC 跨项目撤权留作后续。
+- **代码入口**：[项目目标契约](../../packages/shared-types/src/project-goal-autopilot.ts)、[交付契约](../../packages/shared-types/src/delivery-automation.ts)、[目标驱动域](../../apps/scheduler/src/domains/project-goal-autopilot/)、[交付摘要域](../../apps/scheduler/src/domains/delivery-automation/)、[专题文档](../DELIVERY_AUTOMATION.md)、[前端项目目标条](../../apps/web/src/components/goal-autopilot/)、[前端只读交付摘要](../../apps/web/src/components/delivery-automation/)。
 - **验证证据**：`pnpm ci:unit:delivery-automation`、`pnpm ci:integration:delivery-automation`、`pnpm ci:unit:authz`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:docs-freshness`。
 
 ### FR-HUB-001 Scheduler 派生 Hub Job
@@ -746,7 +746,7 @@ Plan 可选显式关联目标评审已接线：plan_binding.goal_review 记录�
 
 - **规范要求**：平台按镜像版本冻结的 `tools_json` 清单提供宿主机白名单单工具直接调用观测（仅存规范工具名、计数、Job/Attempt/项目归属与采集状态，严禁保存原始命令、参数或环境变量），五态区分 `observed_used`、`no_direct_usage_observed`、`partial_no_usage_observed`、`uncollected`、`no_runs`（后两态统计值返回 `null`，不得以 `0` 替代未知）；统一观测接入决策与约束见 [ADR-0035](adr/0035-runtime-image-tool-aspect-observability.md) 与[工程规范 §3.3](11-engineering-specs.md#33-运行时与镜像)；Agent 可经非阻塞 Control API `submit_runtime_tool_request` 提报新工具需求，按 `(target_image_key, normalized_tool_key)` 自动归并，Agent 认同按 `(request_id, job_id)` 去重，人类认同按 `(request_id, actor_id)` 去重；任何反馈数量或审议状态均不得自动安装、删除或修改镜像、授权、角色配置或运行中任务；项目级主体严格隔离跨项目私有理由、`job_id` 与 `project_id`。
 - **决策来源**：镜像工具清单与实际使用需要可核验观测，同时防止原始命令泄密、刷票和自动化扩权修改供应链。
-- **实现状态**：as-built（#1957，schema 111）；已在 `/images` 页面新增「工具观测」与「工具需求」两个独立标签页，Control API 写入复用 `RepairFeedback` 同会话闭环。
+- **实现状态**：as-built（#1957，schema 112）；已在 `/images` 页面新增「工具观测」与「工具需求」两个独立标签页，Control API 写入复用 `RepairFeedback` 同会话闭环。
 - **代码入口**：[schema](../../database/schema.sql)、[tool-usage-observer](../../apps/scheduler/src/domains/runtime-image/tool-usage-observer.ts)、[tool-observability](../../apps/scheduler/src/domains/runtime-image/tool-observability.ts)、[tool-requests](../../apps/scheduler/src/domains/runtime-image/tool-requests.ts)、[tool-governance-routes](../../apps/scheduler/src/domains/runtime-image/tool-governance-routes.ts)、[RuntimeImagesPage](../../apps/web/src/pages/RuntimeImagesPage.tsx)。
 - **验证证据**：`pnpm ci:unit:runtime-images`、`pnpm ci:unit:web-facts`、`pnpm ci:integration:runtime-image-promotions`。
 

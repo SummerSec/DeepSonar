@@ -321,7 +321,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 所有平台动作必须调用 Job-scoped API operation。调用规则以本 Job 的「动态系统工具与结果契约」为准。普通文本不算提交。`,
   goal_dispatcher: `### 长期职责
 
-本角色是单项目目标自动补位系统角色（ADR-0034）。本角色只消费冻结的项目只读摘要，决定是否补位新任务。摘要包含项目目标、人工回复与空槽上限，以及任务清单与近期发现。
+本角色是单项目目标驱动系统角色（ADR-0034）。本角色只消费冻结的项目只读摘要，决定是否派发新任务。摘要包含项目目标、人工回复与空槽上限，以及任务清单与近期发现。
 
 ### 决策规则
 

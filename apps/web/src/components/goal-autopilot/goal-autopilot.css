@@ -161,12 +161,78 @@
   border: 1px solid var(--line);
 }
 
+.ds-goal-empty-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ds-goal-empty-input-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.ds-goal-inline-textarea {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 54px;
+  padding: 9px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--glass-input-bg);
+  color: var(--text-strong);
+  font: 400 13px/1.5 var(--font-sans);
+  resize: vertical;
+  transition: background-color 140ms var(--ease-decel, ease-out), border-color 140ms var(--ease-decel, ease-out);
+}
+
+.ds-goal-inline-textarea::placeholder {
+  color: var(--muted);
+}
+
+.ds-goal-inline-textarea:focus {
+  outline: none;
+  background: var(--glass-input-focus-bg);
+  border-color: var(--accent);
+}
+
+.ds-goal-empty-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.ds-goal-text-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
 .ds-goal-text {
   margin: 0;
   font-size: 14px;
   line-height: 1.55;
   color: var(--text-strong);
   word-break: break-word;
+}
+
+.ds-goal-text.is-clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ds-goal-text-expanded {
+  width: 100%;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-strong);
 }
 
 .ds-goal-meta-row {
@@ -571,6 +637,39 @@
   color: var(--badge-success);
 }
 
+.ds-goal-openui-surface {
+  min-width: 0;
+  color: var(--text);
+}
+
+.ds-goal-openui-surface .openui-report-hero {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 2px 0 0;
+  border-radius: 0;
+}
+
+.ds-goal-openui-surface .openui-report-hero h3 {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.ds-goal-openui-surface .openui-report-hero p {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.ds-goal-openui-surface .openui-report-card {
+  border-radius: 14px;
+  box-shadow: none;
+}
+
+.ds-goal-openui-surface article {
+  gap: 10px;
+}
+
 /* Collapsible history */
 .ds-goal-history {
   border-top: 1px solid var(--line);
@@ -579,6 +678,10 @@
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 16px;
   background: var(--surface-tint);
+}
+
+.ds-goal-history.is-brief {
+  grid-template-columns: 1fr;
 }
 
 .ds-goal-history-title {
@@ -659,7 +762,8 @@
     padding: 12px 14px;
   }
   .ds-goal-btn,
-  .ds-goal-inline-input {
+  .ds-goal-inline-input,
+  .ds-goal-inline-textarea {
     min-height: 44px;
   }
   .ds-goal-btn-sm {
@@ -682,6 +786,7 @@
   }
   .ds-goal-btn,
   .ds-goal-inline-input,
+  .ds-goal-inline-textarea,
   .ds-goal-reply-textarea,
   .ds-goal-chevron {
     transition: none;
