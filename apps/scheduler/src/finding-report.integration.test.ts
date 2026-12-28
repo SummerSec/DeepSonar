@@ -354,7 +354,12 @@ if (!testDatabaseUrl) {
           ) VALUES (
             ${fId}, ${projectId}, ${sourceJobId}, ${fingerprint},
             'Advisory Vulnology report finding', 'high', 'Impact verified', 'verifying', 'security.vulnerability',
-            ${sql.json({})}
+            ${sql.json({
+              impact: {
+                observed_impact: "Unauthorized cross-tenant data read observed in runtime test",
+                impact_flow: "attacker request -> missing authz check -> victim data returned",
+              },
+            })}
           )`;
         await sql`UPDATE jobs SET finding_id = ${fId} WHERE id = ${vJobId}`;
         await sql`
@@ -375,6 +380,7 @@ if (!testDatabaseUrl) {
                 subject_revision: "rev-1934",
                 expected: "holds",
                 actual: "holds",
+                attempted_refutation: ["checked authz middleware and confirmed tenant boundary bypass still reproduces"],
                 source_job_id: rJobId,
                 source_role: "review",
               },
@@ -389,6 +395,7 @@ if (!testDatabaseUrl) {
                 steps: ["reproduce"],
                 expected: "blocked",
                 actual: "exploited",
+                attempted_refutation: ["checked authz middleware and confirmed tenant boundary bypass still reproduces"],
                 artifact_refs: [{ uri: "shared://repro.log", sha256: "cd".repeat(32) }],
                 source_job_id: tJobId,
                 source_role: "test",
@@ -532,10 +539,10 @@ if (!testDatabaseUrl) {
         const reconciled3 = await reconcileDeferredFindingReportsOnBoot(sql, {
           precompute: async (_db, fId) => {
             assert.equal(fId, adv3.fId);
-            const [row] = await sql`SELECT job_id FROM findings WHERE id = ${fId}`;
+            const [row] = await sql`SELECT * FROM findings WHERE id = ${fId}`;
             const { collectEvidenceSnapshot, evaluateFindingFactGate } = verifyModule;
             const ev = await collectEvidenceSnapshot(sql as unknown as Parameters<typeof collectEvidenceSnapshot>[0], fId, (row?.job_id as string) ?? null);
-            const { subjectRevision } = evaluateFindingFactGate({ id: fId, job_id: row?.job_id }, ev, (row?.job_id as string) ?? null);
+            const { subjectRevision } = evaluateFindingFactGate(row as Record<string, unknown>, ev, (row?.job_id as string) ?? null);
             const { evidenceSignature } = await import("./verify-evidence-state.js");
             return {
               findingId: fId,
