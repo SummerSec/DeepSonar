@@ -183,7 +183,7 @@ export function JobSkillObservabilitySection({
             {apiSummary.length === 0 && apiCalls.length === 0 ? (
               <p className="text-[12px]" style={{ color: "var(--muted)" }}>
                 {dataNotes.length > 0
-                  ? "部分历史审计详情格式异常，当前证据不完整；未显示调用不代表未发生调用。"
+                  ? "部分历史审计详情格式异常，当前证据不完整；未显示调用时无法确认实际调用情况。"
                   : "本次运行暂无平台 API 调用审计记录。"}
               </p>
             ) : (

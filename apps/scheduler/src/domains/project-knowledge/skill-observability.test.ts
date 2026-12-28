@@ -1185,7 +1185,7 @@ test("#1915：字符串化 after_json 历史审计不静默改写或反序列化
   });
   const note = formatMalformedAuditDataNote(summary);
   assert.ok(note && note.includes("平台调用审计 1 条") && note.includes("Skill 审计 1 条"));
-  assert.ok(note.includes("原始历史记录未改写") && note.includes("0 条不代表未发生调用"));
+  assert.ok(note.includes("原始历史记录未改写") && note.includes("无法确认实际调用次数"));
 
   const projId = "00000000-0000-4000-8000-0000000000c1";
   const job1 = {

@@ -89,7 +89,7 @@ export function formatMalformedAuditDataNote(summary: MalformedAuditSummary): st
     parts.push(`Skill 审计 ${summary.skill_audit_malformed_rows} 条`);
   }
   const jobText = summary.affected_job_count > 0 ? `，涉及 ${summary.affected_job_count} 个运行` : "";
-  return `检测到历史审计详情格式异常（${parts.join("、")}${jobText}）；原始历史记录未改写，证据不完整，列表为空或 0 条不代表未发生调用。`;
+  return `检测到历史审计详情格式异常（${parts.join("、")}${jobText}）；原始历史记录未改写，证据不完整，列表为空或 0 条时无法确认实际调用次数。`;
 }
 
 export async function readMalformedSkillAndPlatformAuditSummaryWithActions(

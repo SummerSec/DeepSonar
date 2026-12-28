@@ -12,6 +12,7 @@ import {
 } from "./skill-observability.js";
 import { readGlobalSkillObservability } from "./skill-observability-global.js";
 import { createKnowledgeRuntime } from "./runtime.js";
+import { freezeProjectKnowledgeCatalog } from "./catalog-snapshot.js";
 import { freezeJobSkillCatalog } from "../../job-skill-catalog.js";
 import { seedKnowledgeJob, withKnowledgeDatabase } from "./test-support.js";
 
@@ -220,7 +221,8 @@ test("#1915：真实 JSONB 写入可读且历史字符串化审计保持原样�
     const seeded = await seedKnowledgeJob(db, undefined, tools);
     const other = await seedKnowledgeJob(db, undefined, tools);
     const frozenCatalog = await freezeJobSkillCatalog(db as never, seeded.projectId);
-    const snapshot = { platform_tools: tools, job_skill_catalog: frozenCatalog, project_knowledge_catalog: { entries: [] } };
+    const frozenKnowledgeCatalog = await freezeProjectKnowledgeCatalog(db, seeded.projectId);
+    const snapshot = { platform_tools: tools, job_skill_catalog: frozenCatalog, project_knowledge_catalog: frozenKnowledgeCatalog };
     await db`UPDATE jobs SET agent_snapshot_json = ${db.json(snapshot as never)} WHERE id IN (${seeded.jobId}, ${other.jobId})`;
 
     // 1) 通过真实知识运行时触发审计写入，验证 PostgreSQL jsonb_typeof(after_json) === 'object'。
