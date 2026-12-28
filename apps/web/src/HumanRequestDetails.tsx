@@ -41,7 +41,7 @@ export function HumanRequestDetails({
       {guidanceStatus === "loading" && <p>正在读取完整操作指引。</p>}
       <details open={defaultOpen || undefined}>
         <summary className="cursor-pointer text-[12px] text-[var(--muted)] hover:text-[var(--text)]">
-          {fullReasonLoaded ? "查看请求原文（未经核验）" : "查看请求摘要（未经核验，最多 500 字）"}
+          {fullReasonLoaded ? "查看请求简报（未经核验）" : "查看请求摘要（未经核验，最多 500 字）"}
         </summary>
         <blockquote className="mt-2 border-l-2 border-[var(--line-strong)] pl-3">
           <OpenUIHumanRequestBriefRenderer
@@ -49,6 +49,22 @@ export function HumanRequestDetails({
             guidance={guidance}
             subjectKind={subjectKind}
           />
+          <details className="mt-2.5">
+            <summary className="cursor-pointer text-[11px] text-[var(--muted)] hover:text-[var(--text)]">
+              {fullReasonLoaded ? "核对逐字原文（未经核验）" : "核对逐字摘要（未经核验，最多 500 字）"}
+            </summary>
+            <div className="mt-1.5 space-y-1.5 whitespace-pre-wrap break-words rounded-lg border border-[var(--line)] px-3 py-2 text-[12px] leading-5 text-[var(--muted)] [overflow-wrap:anywhere]">
+              {guidance && (
+                <>
+                  <p>原问题 · {guidance.question}</p>
+                  <p>请求方建议 · {guidance.required_action}</p>
+                  <p>请求方建议的回复方式 · {guidance.reply_instructions}</p>
+                  <p>请求方计划 · {guidance.after_reply}</p>
+                </>
+              )}
+              <p>请求原因 · {reason || "此请求没有提供原因正文。"}</p>
+            </div>
+          </details>
         </blockquote>
       </details>
     </div>

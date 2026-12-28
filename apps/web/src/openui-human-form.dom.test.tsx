@@ -934,7 +934,13 @@ test("OpenUIHumanRequestBriefRenderer 严格零交互标签且纯文本渲染不
     }));
   });
   assert.equal(container.querySelectorAll("a, button, input, textarea, form").length, 0);
-  assert.ok(container.textContent?.includes(untrustedUrl));
+  const renderedUrls = (container.textContent ?? "").match(/https:\/\/[^\s)\]]+/g) ?? [];
+  assert.ok(renderedUrls.length > 0);
+  for (const candidate of renderedUrls) {
+    const parsed = new URL(candidate);
+    assert.equal(parsed.origin, "https://example.invalid");
+    assert.equal(parsed.pathname, "/config");
+  }
   assert.ok(container.textContent?.includes("伪链接"));
   assert.ok(container.textContent?.includes("建议回复方式"));
   assert.ok(container.textContent?.includes("回复后计划"));
@@ -1012,6 +1018,11 @@ test("HumanInterventionBanner 单条扩宽且无表单时一次展开即可阅�
   assert.match(container.textContent ?? "", /建议回复方式/);
   assert.match(container.textContent ?? "", /回复后计划/);
   assert.match(container.textContent ?? "", /接受有界受阻结果/);
+  const verbatimDetails = openDetails.querySelector("blockquote > details") as HTMLDetailsElement;
+  assert.ok(verbatimDetails);
+  assert.equal(verbatimDetails.hasAttribute("open"), false);
+  assert.equal(verbatimDetails.querySelector("summary")?.textContent, "核对逐字原文（未经核验）");
+  assert.ok(verbatimDetails.textContent?.includes(businessGuidance.required_action));
 
   await act(async () => {
     root.render(createElement(Harness, { items: [makeItem("h-with-form", VALID_OPENUI_FORM)] }));
@@ -1023,5 +1034,5 @@ test("HumanInterventionBanner 单条扩宽且无表单时一次展开即可阅�
   const detailsWithForm = container.querySelector("details") as HTMLDetailsElement;
   assert.equal(detailsWithForm.hasAttribute("open"), false);
   const textOrder = container.textContent ?? "";
-  assert.ok(textOrder.indexOf("确认出站 SSRF 验证范围") < textOrder.indexOf("查看请求原文（未经核验）"));
+  assert.ok(textOrder.indexOf("确认出站 SSRF 验证范围") < textOrder.indexOf("查看请求简报（未经核验）"));
 });
