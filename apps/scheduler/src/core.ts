@@ -6,6 +6,7 @@ import { LEFTOVER_RULE_ALIAS_KEYS } from "./settings-validation.js";
 import { persistPreparedJob } from "./job-creation.js";
 import { freezeJobRuntimeConfiguration } from "./job-runtime-freeze.js";
 import { freezeProjectKnowledgeCatalog } from "./domains/project-knowledge/catalog-snapshot.js";
+import { recordJobStatusTransitionAudit } from "./domains/job-lifecycle/transition-audit.js";
 import { onKnowledgeJobTerminal } from "./domains/project-knowledge/recovery.js";
 import {
   notifyProjectGoalAutopilotInTx,
@@ -1508,14 +1509,23 @@ export async function finalizeJob(
     throw new Error(`job ${jobId} Canvas nodes are outside the finalization Canvas`);
   }
 
-  const [updated] = await tx<{ id: string; canvas_id: string | null }[]>`
-    UPDATE jobs SET status = ${status}, finished_at = now(), error = ${result?.error ?? null}
+  const [updated] = await tx<{ id: string; canvas_id: string | null; project_id: string | null }[]>`
+    UPDATE jobs SET status = ${status}, finished_at = now(), error = ${result?.error ?? null},
+      lease_expires_at = NULL, heartbeat_at = NULL
     WHERE id = ${jobId} AND status = 'running'
-    RETURNING id, canvas_id`;
+    RETURNING id, canvas_id, project_id`;
   if (!updated) {
     console.warn(`[finalize] job ${jobId} 已不在 running，跳过重复 ${status} 终态提交`);
     return false;
   }
+  await recordJobStatusTransitionAudit(tx as unknown as typeof sql, {
+    jobId,
+    projectId: (updated.project_id as string | null) ?? null,
+    fromStatus: "running",
+    toStatus: status,
+    trigger: "finalize",
+    reason: status === "succeeded" ? "finalize_succeeded" : (result?.error ? "finalize_failed" : "finalize_terminal"),
+  });
   // Job 与 Attempt 的终态必须在同一事务提交；Attempt 没有活动行时兼容
   // 早期手工/导入 Job，但不会凭空创建第二套生命周期。
   await settleAttemptTerminal(

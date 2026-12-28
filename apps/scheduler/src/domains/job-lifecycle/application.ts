@@ -14,6 +14,7 @@ import { provisionCopyDue } from "./provision-copy-clock.js";
 import { hasPtyRecoveryReceipt, PTY_RECOVERY_EXECUTION_UNAUTHORIZED } from "./auto-recovery.js";
 import { PLATFORM_STATUS_SUMMARY } from "./platform-status-summary.js";
 import { recordPendingTerminalCloseout, type ReaperCloseoutReason } from "./reaper-closeout.js";
+import { recordJobStatusTransitionAudit } from "./transition-audit.js";
 
 export { archiveTerminalSnapshot };
 import type {
@@ -363,35 +364,76 @@ export function createSqlJobLifecycleApplication(
       return atomically(async (tx) => {
         const sets = { status: to, ...patch };
         const [row] = await tx`
+          WITH prev AS (
+            SELECT id, status AS prev_status, project_id
+              FROM jobs
+             WHERE id = ${jobId} AND status = ANY(${allowedFrom})
+             FOR UPDATE
+          )
           UPDATE jobs SET ${tx(sets)}
-          WHERE id = ${jobId} AND status = ANY(${allowedFrom})
-          RETURNING id, status`;
+            FROM prev
+           WHERE jobs.id = prev.id AND jobs.status = ANY(${allowedFrom})
+          RETURNING jobs.id, jobs.status, prev.prev_status, prev.project_id`;
         if (!row) return null;
+        await recordJobStatusTransitionAudit(tx, {
+          jobId: String(row.id),
+          projectId: (row.project_id as string | null) ?? null,
+          fromStatus: String(row.prev_status ?? "unknown"),
+          toStatus: String(row.status),
+          trigger: "lifecycle",
+          reason: `transition_${String(row.prev_status ?? "unknown")}_to_${String(row.status)}`,
+        });
         // #1260 P1-2：只有终态才归档；非终态更新不再取回整份冻结快照。
         if (TERMINAL_JOB_STATUSES.has(String(row.status))) await archiveTerminalSnapshot(tx, String(row.id));
-        return row as JobTransitionRow;
+        return { id: row.id, status: row.status } as JobTransitionRow;
       });
     },
 
     /** Dispatcher claim：pending -> claimed，并保留领取时间。 */
     async claimPendingJob(jobId) {
-      const [row] = await db`
-        UPDATE jobs SET status = 'claimed', claimed_at = now()
-        WHERE id = ${jobId} AND status = 'pending'
-        RETURNING id`;
-      return row ? (row as JobLifecycleRow) : null;
+      return atomically(async (tx) => {
+        const [row] = await tx`
+          UPDATE jobs SET status = 'claimed', claimed_at = now()
+          WHERE id = ${jobId} AND status = 'pending'
+          RETURNING id, project_id`;
+        if (!row) return null;
+        await recordJobStatusTransitionAudit(tx, {
+          jobId: String(row.id),
+          projectId: (row.project_id as string | null) ?? null,
+          fromStatus: "pending",
+          toStatus: "claimed",
+          trigger: "dispatcher",
+          reason: "claim_pending",
+        });
+        return { id: row.id } as JobLifecycleRow;
+      });
     },
 
     /** Requeue a transient pre-running provision failure with a fresh Attempt. */
     async retryProvisioning(jobId, error, snapshotIdentity, resourceLabels, reason = "provision_retry") {
       return atomically(async (tx) => {
         const [row] = await tx`
+          WITH prev AS (
+            SELECT id, status AS prev_status, project_id
+              FROM jobs
+             WHERE id = ${jobId} AND status IN ('claimed','provisioning') AND started_at IS NULL
+             FOR UPDATE
+          )
           UPDATE jobs
           SET status = 'pending', claimed_at = NULL, started_at = NULL,
               finished_at = NULL, lease_expires_at = NULL, sandbox_id = NULL, error = NULL
-          WHERE id = ${jobId} AND status IN ('claimed','provisioning') AND started_at IS NULL
-          RETURNING id, status`;
+          FROM prev
+          WHERE jobs.id = prev.id AND jobs.status IN ('claimed','provisioning') AND jobs.started_at IS NULL
+          RETURNING jobs.id, jobs.status, prev.prev_status, prev.project_id`;
         if (!row) return null;
+        await recordJobStatusTransitionAudit(tx, {
+          jobId: String(row.id),
+          projectId: (row.project_id as string | null) ?? null,
+          fromStatus: String(row.prev_status ?? "provisioning"),
+          toStatus: "pending",
+          trigger: "dispatcher",
+          reason,
+        });
         await settleAttemptTerminal(tx, jobId, "failed", {
           reason,
           retry_scheduled: true,
@@ -401,7 +443,7 @@ export function createSqlJobLifecycleApplication(
           WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})
             AND status IN ('running', 'failed')`;
         await createAttempt(tx, jobId, snapshotIdentity, resourceLabels);
-        return row as JobLifecycleRow;
+        return { id: row.id, status: row.status } as JobLifecycleRow;
       });
     },
 
@@ -412,12 +454,27 @@ export function createSqlJobLifecycleApplication(
     async retryTruncatedExecution(jobId, error, snapshotIdentity, resourceLabels) {
       return atomically(async (tx) => {
         const [row] = await tx`
+          WITH prev AS (
+            SELECT id, status AS prev_status, project_id
+              FROM jobs
+             WHERE id = ${jobId} AND status = 'running' AND started_at IS NOT NULL
+             FOR UPDATE
+          )
           UPDATE jobs
           SET status = 'pending', claimed_at = NULL, started_at = NULL,
               finished_at = NULL, lease_expires_at = NULL, sandbox_id = NULL, error = NULL
-          WHERE id = ${jobId} AND status = 'running' AND started_at IS NOT NULL
-          RETURNING id, status`;
+          FROM prev
+          WHERE jobs.id = prev.id AND jobs.status = 'running' AND jobs.started_at IS NOT NULL
+          RETURNING jobs.id, jobs.status, prev.prev_status, prev.project_id`;
         if (!row) return null;
+        await recordJobStatusTransitionAudit(tx, {
+          jobId: String(row.id),
+          projectId: (row.project_id as string | null) ?? null,
+          fromStatus: String(row.prev_status ?? "running"),
+          toStatus: "pending",
+          trigger: "dispatcher",
+          reason: "pi_stream_truncated",
+        });
         await settleAttemptTerminal(tx, jobId, "failed", {
           reason: "pi_stream_truncated",
           retry_scheduled: true,
@@ -427,7 +484,7 @@ export function createSqlJobLifecycleApplication(
           WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})
             AND status IN ('running', 'failed')`;
         await createAttempt(tx, jobId, snapshotIdentity, resourceLabels);
-        return row as JobLifecycleRow;
+        return { id: row.id, status: row.status } as JobLifecycleRow;
       });
     },
 
@@ -439,12 +496,27 @@ export function createSqlJobLifecycleApplication(
     async retryContextWindowExceeded(jobId, error, snapshotIdentity, resourceLabels) {
       return atomically(async (tx) => {
         const [row] = await tx`
+          WITH prev AS (
+            SELECT id, status AS prev_status, project_id
+              FROM jobs
+             WHERE id = ${jobId} AND status = 'running' AND started_at IS NOT NULL
+             FOR UPDATE
+          )
           UPDATE jobs
           SET status = 'pending', claimed_at = NULL, started_at = NULL,
               finished_at = NULL, lease_expires_at = NULL, sandbox_id = NULL, error = NULL
-          WHERE id = ${jobId} AND status = 'running' AND started_at IS NOT NULL
-          RETURNING id, status`;
+          FROM prev
+          WHERE jobs.id = prev.id AND jobs.status = 'running' AND jobs.started_at IS NOT NULL
+          RETURNING jobs.id, jobs.status, prev.prev_status, prev.project_id`;
         if (!row) return null;
+        await recordJobStatusTransitionAudit(tx, {
+          jobId: String(row.id),
+          projectId: (row.project_id as string | null) ?? null,
+          fromStatus: String(row.prev_status ?? "running"),
+          toStatus: "pending",
+          trigger: "dispatcher",
+          reason: "context_window_exceeded",
+        });
         await settleAttemptTerminal(tx, jobId, "failed", {
           reason: "context_window_exceeded",
           retry_scheduled: true,
@@ -454,7 +526,7 @@ export function createSqlJobLifecycleApplication(
           WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})
             AND status IN ('running', 'failed')`;
         await createAttempt(tx, jobId, snapshotIdentity, resourceLabels);
-        return row as JobLifecycleRow;
+        return { id: row.id, status: row.status } as JobLifecycleRow;
       });
     },
 
@@ -464,8 +536,26 @@ export function createSqlJobLifecycleApplication(
       // 与 transitionJob 同一契约：状态更新与终态归档同事务，归档失败要连带回滚状态。
       return atomically(async (tx) => {
         if (!await lockActiveExecution(tx, jobId, attemptId, options)) return null;
-        const [row] = await tx`UPDATE jobs SET status='failed', finished_at=now(), error=${persistedError}
-          WHERE id=${jobId} RETURNING id,type,EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
+        const [row] = await tx`
+          WITH prev AS (
+            SELECT id, status AS prev_status, project_id FROM jobs WHERE id = ${jobId} FOR UPDATE
+          )
+          UPDATE jobs SET status='failed', finished_at=now(), error=${persistedError},
+            lease_expires_at=NULL, heartbeat_at=NULL
+          FROM prev
+          WHERE jobs.id = prev.id AND jobs.status IN ('claimed','provisioning','running','waiting_human')
+          RETURNING jobs.id, jobs.type, prev.prev_status, prev.project_id,
+            EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`;
+        if (!row) return null;
+        await recordJobStatusTransitionAudit(tx, {
+          jobId: String(row.id),
+          projectId: (row.project_id as string | null) ?? null,
+          fromStatus: String(row.prev_status ?? "running"),
+          toStatus: "failed",
+          trigger: "dispatcher",
+          reason: String(outcome.reason ?? "execution_failed"),
+          attemptId,
+        });
         await settleStoppedJob(tx, jobId, "failed", outcome, persistedError, outcome.reason);
         return row as JobLifecycleRow;
       });
@@ -481,11 +571,13 @@ export function createSqlJobLifecycleApplication(
           tx,
           "execution_timeout",
           async (batchTx) => (await batchTx`
-            WITH due(due_id) AS (
-              SELECT id FROM jobs
+            WITH due(due_id, prev_status) AS (
+              SELECT id, status FROM jobs
               WHERE status IN ('claimed','provisioning','running')
                 AND started_at IS NOT NULL
                 AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
+                AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
                 AND NOT EXISTS (
                   SELECT 1 FROM (
                     SELECT payload_json->>'status' AS recovery_status
@@ -505,18 +597,26 @@ export function createSqlJobLifecycleApplication(
               FOR UPDATE OF jobs SKIP LOCKED
             )
             UPDATE jobs SET status = 'timeout', finished_at = now(),
+                            lease_expires_at = NULL, heartbeat_at = NULL,
                             error = COALESCE(error, '') || '超时（Reaper 判定）'
             FROM due
             WHERE jobs.id = due.due_id
-            RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
+              AND jobs.status IN ('claimed','provisioning','running')
+              AND jobs.started_at IS NOT NULL
+              AND COALESCE(jobs.execution_deadline_at,jobs.started_at+jobs.timeout_sec*interval '1 second') < now()
+              AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
+            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, due.prev_status, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
           async (rowTx, id) => {
             const [row] = await rowTx`
-              WITH due(due_id) AS (
-                SELECT id FROM jobs
+              WITH due(due_id, prev_status) AS (
+                SELECT id, status FROM jobs
                 WHERE id = ${id}
                   AND status IN ('claimed','provisioning','running')
                   AND started_at IS NOT NULL
                   AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
+                  AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+                  AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
                   AND NOT EXISTS (
                     SELECT 1 FROM (
                       SELECT payload_json->>'status' AS recovery_status
@@ -534,21 +634,37 @@ export function createSqlJobLifecycleApplication(
                 FOR UPDATE OF jobs SKIP LOCKED
               )
               UPDATE jobs SET status = 'timeout', finished_at = now(),
+                              lease_expires_at = NULL, heartbeat_at = NULL,
                               error = COALESCE(error, '') || '超时（Reaper 判定）'
               FROM due
               WHERE jobs.id = due.due_id
-              RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
+                AND jobs.status IN ('claimed','provisioning','running')
+                AND jobs.started_at IS NOT NULL
+                AND COALESCE(jobs.execution_deadline_at,jobs.started_at+jobs.timeout_sec*interval '1 second') < now()
+                AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
+              RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, due.prev_status, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`;
             return (row as Record<string, unknown> | undefined) ?? null;
           },
-          (settleTx, row) => settleStoppedJobWithCompletionEvidence(
-            settleTx,
-            row,
-            "timeout",
-            { reason: "reaper_timeout" },
-            "超时（Reaper 判定）",
-            "reaper",
-            "timeout",
-          ),
+          async (settleTx, row) => {
+            await recordJobStatusTransitionAudit(settleTx, {
+              jobId: String(row.id),
+              projectId: (row.project_id as string | null) ?? null,
+              fromStatus: String(row.prev_status ?? "running"),
+              toStatus: "timeout",
+              trigger: "reaper",
+              reason: "reaper_timeout",
+            });
+            await settleStoppedJobWithCompletionEvidence(
+              settleTx,
+              row,
+              "timeout",
+              { reason: "reaper_timeout" },
+              "超时（Reaper 判定）",
+              "reaper",
+              "timeout",
+            );
+          },
         );
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
@@ -634,11 +750,27 @@ export function createSqlJobLifecycleApplication(
         }
         if (!dueIds.length) return [];
         const result = await tx`
+          WITH prev AS (
+            SELECT id, status AS prev_status, project_id
+              FROM jobs
+             WHERE id = ANY(${dueIds}::uuid[]) AND status IN ('claimed','provisioning')
+             FOR UPDATE
+          )
           UPDATE jobs SET status = 'failed', finished_at = now(),
+                          lease_expires_at = NULL, heartbeat_at = NULL,
                           error = COALESCE(error, '') || 'provision 超时（Reaper 判定）'
-          WHERE id = ANY(${dueIds}::uuid[]) AND status IN ('claimed','provisioning')
-          RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
+          FROM prev
+          WHERE jobs.id = prev.id AND jobs.status IN ('claimed','provisioning')
+          RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, prev.prev_status, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`;
         for (const row of result) {
+          await recordJobStatusTransitionAudit(tx, {
+            jobId: String(row.id),
+            projectId: (row.project_id as string | null) ?? null,
+            fromStatus: String(row.prev_status ?? "provisioning"),
+            toStatus: "failed",
+            trigger: "reaper",
+            reason: "provision_timeout",
+          });
           await settleStoppedJob(tx, String(row.id), "failed", { reason: "provision_timeout" }, "provision 超时（Reaper 判定）", "reaper");
           await recordPendingTerminalCloseout(tx, {
             jobId: String(row.id),
@@ -677,15 +809,28 @@ export function createSqlJobLifecycleApplication(
                   (SELECT max(e.created_at) FROM events e WHERE e.job_id = jobs.id),
                   '-infinity'::timestamptz
                 ) < lease_expires_at
+                AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
               ORDER BY lease_expires_at ASC, id ASC
               LIMIT ${REAPER_BATCH_LIMIT}
               FOR UPDATE OF jobs SKIP LOCKED
             )
             UPDATE jobs SET status = 'orphan', finished_at = now(),
+                            lease_expires_at = NULL, heartbeat_at = NULL,
                             error = COALESCE(error, '') || 'lease 过期（Reaper 判定孤儿）'
             FROM due
             WHERE jobs.id = due.due_id
-            RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
+              AND jobs.status = 'running'
+              AND jobs.lease_expires_at IS NOT NULL
+              AND jobs.lease_expires_at < now()
+              AND COALESCE(jobs.heartbeat_at, '-infinity'::timestamptz) < jobs.lease_expires_at
+              AND COALESCE(
+                (SELECT max(e.created_at) FROM events e WHERE e.job_id = jobs.id),
+                '-infinity'::timestamptz
+              ) < jobs.lease_expires_at
+              AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
+            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
           async (rowTx, id) => {
             const [row] = await rowTx`
               WITH due(due_id) AS (
@@ -699,24 +844,47 @@ export function createSqlJobLifecycleApplication(
                     (SELECT max(e.created_at) FROM events e WHERE e.job_id = jobs.id),
                     '-infinity'::timestamptz
                   ) < lease_expires_at
+                  AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+                  AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
                 FOR UPDATE OF jobs SKIP LOCKED
               )
               UPDATE jobs SET status = 'orphan', finished_at = now(),
+                              lease_expires_at = NULL, heartbeat_at = NULL,
                               error = COALESCE(error, '') || 'lease 过期（Reaper 判定孤儿）'
               FROM due
               WHERE jobs.id = due.due_id
-              RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
+                AND jobs.status = 'running'
+                AND jobs.lease_expires_at IS NOT NULL
+                AND jobs.lease_expires_at < now()
+                AND COALESCE(jobs.heartbeat_at, '-infinity'::timestamptz) < jobs.lease_expires_at
+                AND COALESCE(
+                  (SELECT max(e.created_at) FROM events e WHERE e.job_id = jobs.id),
+                  '-infinity'::timestamptz
+                ) < jobs.lease_expires_at
+                AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
+              RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`;
             return (row as Record<string, unknown> | undefined) ?? null;
           },
-          (settleTx, row) => settleStoppedJobWithCompletionEvidence(
-            settleTx,
-            row,
-            "orphan",
-            { reason: "lease_expired" },
-            "lease 过期（Reaper 判定孤儿）",
-            "reaper",
-            "orphan",
-          ),
+          async (settleTx, row) => {
+            await recordJobStatusTransitionAudit(settleTx, {
+              jobId: String(row.id),
+              projectId: (row.project_id as string | null) ?? null,
+              fromStatus: "running",
+              toStatus: "orphan",
+              trigger: "reaper",
+              reason: "lease_expired",
+            });
+            await settleStoppedJobWithCompletionEvidence(
+              settleTx,
+              row,
+              "orphan",
+              { reason: "lease_expired" },
+              "lease 过期（Reaper 判定孤儿）",
+              "reaper",
+              "orphan",
+            );
+          },
         );
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
@@ -830,6 +998,8 @@ export function createSqlJobLifecycleApplication(
                 AND ${configuredSec}::int > 0
                 AND ${leaseLive}
                 AND ${inflightSignal}
+                AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
                 -- 「能否确认是工具超时」必须由可信标记时间证明；坏值/缺时间不得写成
                 -- 「已确认工具超时」（#1306 评审）。
                 AND ${trustedMarkerAt} IS NOT NULL
@@ -842,6 +1012,7 @@ export function createSqlJobLifecycleApplication(
               FOR UPDATE OF jobs SKIP LOCKED
             )
             UPDATE jobs SET status = 'failed', finished_at = now(),
+                            lease_expires_at = NULL, heartbeat_at = NULL,
                             error = COALESCE(NULLIF(error, ''), '')
                               || CASE WHEN COALESCE(NULLIF(error, ''), '') = '' THEN '' ELSE E'\n' END
                               || ${INFLIGHT_TOOL_STALL_ERROR}
@@ -849,7 +1020,10 @@ export function createSqlJobLifecycleApplication(
                               || '；signal_at=' || COALESCE(payload_json #>> '{runtime_activity,at}', 'unknown')
             FROM due
             WHERE jobs.id = due.due_id
-            RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at, ${trustedMarkerAt} AS signal_at, ${lastActivity} AS last_activity_at,
+              AND jobs.status = 'running'
+              AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
+            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at, ${trustedMarkerAt} AS signal_at, ${lastActivity} AS last_activity_at,
               EXTRACT(EPOCH FROM ${inflightBudget})::int AS budget_sec`) as unknown as Record<string, unknown>[],
           async (rowTx, id) => {
             const [row] = await rowTx`
@@ -861,12 +1035,15 @@ export function createSqlJobLifecycleApplication(
                   AND ${configuredSec}::int > 0
                   AND ${leaseLive}
                   AND ${inflightSignal}
+                  AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+                  AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
                   AND ${trustedMarkerAt} IS NOT NULL
                   AND ${trustedMarkerAt} + ${inflightBudget} < now()
                   AND ${lastActivity} + ${inflightBudget} < now()
                 FOR UPDATE OF jobs SKIP LOCKED
               )
               UPDATE jobs SET status = 'failed', finished_at = now(),
+                              lease_expires_at = NULL, heartbeat_at = NULL,
                               error = COALESCE(NULLIF(error, ''), '')
                                 || CASE WHEN COALESCE(NULLIF(error, ''), '') = '' THEN '' ELSE E'\n' END
                                 || ${INFLIGHT_TOOL_STALL_ERROR}
@@ -874,21 +1051,34 @@ export function createSqlJobLifecycleApplication(
                                 || '；signal_at=' || COALESCE(payload_json #>> '{runtime_activity,at}', 'unknown')
               FROM due
               WHERE jobs.id = due.due_id
-              RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at, ${trustedMarkerAt} AS signal_at, ${lastActivity} AS last_activity_at,
+                AND jobs.status = 'running'
+                AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
+              RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at, ${trustedMarkerAt} AS signal_at, ${lastActivity} AS last_activity_at,
                 EXTRACT(EPOCH FROM ${inflightBudget})::int AS budget_sec`;
             return (row as Record<string, unknown> | undefined) ?? null;
           },
-          (settleTx, row) => settleStoppedJobWithCompletionEvidence(
-            settleTx,
-            row,
-            "failed",
-            { reason: INFLIGHT_TOOL_STALL_REASON, signal_at: (row.signal_at as Date).toISOString(),
-              last_activity_at: (row.last_activity_at as Date).toISOString(), budget_sec: row.budget_sec,
-              process_liveness: "unknown" },
-            INFLIGHT_TOOL_STALL_ERROR,
-            "reaper",
-            "stalled",
-          ),
+          async (settleTx, row) => {
+            await recordJobStatusTransitionAudit(settleTx, {
+              jobId: String(row.id),
+              projectId: (row.project_id as string | null) ?? null,
+              fromStatus: "running",
+              toStatus: "failed",
+              trigger: "reaper",
+              reason: INFLIGHT_TOOL_STALL_REASON,
+            });
+            await settleStoppedJobWithCompletionEvidence(
+              settleTx,
+              row,
+              "failed",
+              { reason: INFLIGHT_TOOL_STALL_REASON, signal_at: (row.signal_at as Date).toISOString(),
+                last_activity_at: (row.last_activity_at as Date).toISOString(), budget_sec: row.budget_sec,
+                process_liveness: "unknown" },
+              INFLIGHT_TOOL_STALL_ERROR,
+              "reaper",
+              "stalled",
+            );
+          },
         );
         const result = await executeIsolatedReapBatch(
           tx,
@@ -900,6 +1090,8 @@ export function createSqlJobLifecycleApplication(
                 AND started_at IS NOT NULL
                 AND ${configuredSec}::int > 0
                 AND ${lastActivity} + ${floorSec}::int * interval '1 second' < now()
+                AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
                 -- #1304 评审：清理资格与原因归类分开。有效租约 + 有工具信号的行属于「工具在飞」：
                 -- 未超预算由上面的分支继续等，超预算由上一段记成工具超时；租约过期/为空但留下
                 -- 旧信号的行没有 owner 可等，必须由普通停滞兜底，否则永远没人清理。
@@ -909,10 +1101,14 @@ export function createSqlJobLifecycleApplication(
               FOR UPDATE OF jobs SKIP LOCKED
             )
             UPDATE jobs SET status = 'failed', finished_at = now(),
+                            lease_expires_at = NULL, heartbeat_at = NULL,
                             error = COALESCE(error, '') || '产出停滞（Reaper 判定）'
             FROM due
             WHERE jobs.id = due.due_id
-            RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
+              AND jobs.status = 'running'
+              AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
+            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
           async (rowTx, id) => {
             const [row] = await rowTx`
               WITH due(due_id) AS (
@@ -922,25 +1118,41 @@ export function createSqlJobLifecycleApplication(
                   AND started_at IS NOT NULL
                   AND ${configuredSec}::int > 0
                   AND ${lastActivity} + ${floorSec}::int * interval '1 second' < now()
+                  AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+                  AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
                   AND NOT (${leaseLive} AND ${inflightSignalFresh})
                 FOR UPDATE OF jobs SKIP LOCKED
               )
               UPDATE jobs SET status = 'failed', finished_at = now(),
+                              lease_expires_at = NULL, heartbeat_at = NULL,
                               error = COALESCE(error, '') || '产出停滞（Reaper 判定）'
               FROM due
               WHERE jobs.id = due.due_id
-              RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
+                AND jobs.status = 'running'
+                AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
+              RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`;
             return (row as Record<string, unknown> | undefined) ?? null;
           },
-          (settleTx, row) => settleStoppedJobWithCompletionEvidence(
-            settleTx,
-            row,
-            "failed",
-            { reason: "reaper_stall" },
-            "产出停滞（Reaper 判定）",
-            "reaper",
-            "stalled",
-          ),
+          async (settleTx, row) => {
+            await recordJobStatusTransitionAudit(settleTx, {
+              jobId: String(row.id),
+              projectId: (row.project_id as string | null) ?? null,
+              fromStatus: "running",
+              toStatus: "failed",
+              trigger: "reaper",
+              reason: "reaper_stall",
+            });
+            await settleStoppedJobWithCompletionEvidence(
+              settleTx,
+              row,
+              "failed",
+              { reason: "reaper_stall" },
+              "产出停滞（Reaper 判定）",
+              "reaper",
+              "stalled",
+            );
+          },
         );
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         const reaped = rows([...inflightStalled, ...result] as unknown as JobLifecycleRow[]);
@@ -1055,8 +1267,16 @@ export function createSqlJobLifecycleApplication(
             const [reset] = await tx`
               UPDATE jobs SET status = 'pending', claimed_at = NULL, lease_expires_at = NULL
                WHERE id = ${jobId} AND status IN ('claimed','provisioning')
-               RETURNING id, status`;
+               RETURNING id, status, project_id`;
             if (reset) {
+              await recordJobStatusTransitionAudit(tx, {
+                jobId: String(reset.id),
+                projectId: (reset.project_id as string | null) ?? null,
+                fromStatus: String(row.status ?? "provisioning"),
+                toStatus: "pending",
+                trigger: "reconcile",
+                reason: "provision_requeue_no_effect",
+              });
               await markAttemptInterrupted(tx, jobId, "调度器重启（provision 尚未产生效果）");
               requeued.push(reset as Record<string, unknown>);
             }
@@ -1072,11 +1292,19 @@ export function createSqlJobLifecycleApplication(
           const [orphaned] = await tx`
             UPDATE jobs SET status = 'orphan', finished_at = now(),
               error = CASE WHEN ${recoveryDenied}::boolean THEN ${error} ELSE COALESCE(error, ${error}) END,
-              claimed_at = NULL, lease_expires_at = NULL
+              claimed_at = NULL, lease_expires_at = NULL, heartbeat_at = NULL
              WHERE id = ${jobId} AND status IN ('claimed','provisioning')
              RETURNING id, status, sandbox_id, type, canvas_id, project_id, priority, error, agent_snapshot_json,
                ${recoveryDenied}::boolean AS recovery_denied`;
           if (orphaned) {
+            await recordJobStatusTransitionAudit(tx, {
+              jobId: String(orphaned.id),
+              projectId: (orphaned.project_id as string | null) ?? null,
+              fromStatus: String(row.status ?? "provisioning"),
+              toStatus: "orphan",
+              trigger: "reconcile",
+              reason,
+            });
             await settleStoppedJob(
               tx,
               jobId,
@@ -1099,10 +1327,19 @@ export function createSqlJobLifecycleApplication(
       return atomically(async (tx) => {
         const result = await tx`
           UPDATE jobs SET status = 'orphan', finished_at = now(),
+                          lease_expires_at = NULL, heartbeat_at = NULL,
                           error = COALESCE(error, '') || '调度器重启（执行中断）'
           WHERE status = 'running'
           RETURNING id, sandbox_id, type, canvas_id, project_id, priority, error, agent_snapshot_json`;
         for (const row of result) {
+          await recordJobStatusTransitionAudit(tx, {
+            jobId: String(row.id),
+            projectId: (row.project_id as string | null) ?? null,
+            fromStatus: "running",
+            toStatus: "orphan",
+            trigger: "reconcile",
+            reason: "scheduler_restart",
+          });
           await settleStoppedJobWithCompletionEvidence(
             tx,
             row as Record<string, unknown>,
@@ -1123,11 +1360,26 @@ export function createSqlJobLifecycleApplication(
         await tx`SELECT id FROM jobs WHERE id = ${jobId} FOR UPDATE`;
         await requestAttemptCancel(tx, jobId, error);
         const [row] = await tx`
+          WITH prev AS (
+            SELECT id, status AS prev_status, project_id
+              FROM jobs
+             WHERE id = ${jobId} AND status IN ('pending','claimed','provisioning','running','waiting_human')
+             FOR UPDATE
+          )
           UPDATE jobs SET status = 'cancelled', finished_at = now(),
             error = ${error}, lease_expires_at = NULL, heartbeat_at = NULL
-          WHERE id = ${jobId} AND status IN ('pending','claimed','provisioning','running','waiting_human')
-          RETURNING id, status, sandbox_id, project_id, type, canvas_id`;
+          FROM prev
+          WHERE jobs.id = prev.id AND jobs.status IN ('pending','claimed','provisioning','running','waiting_human')
+          RETURNING jobs.id, jobs.status, jobs.sandbox_id, jobs.project_id, jobs.type, jobs.canvas_id, prev.prev_status`;
         if (row) {
+          await recordJobStatusTransitionAudit(tx, {
+            jobId: String(row.id),
+            projectId: (row.project_id as string | null) ?? null,
+            fromStatus: String(row.prev_status ?? "active"),
+            toStatus: "cancelled",
+            trigger: "control",
+            reason: "cancel_job",
+          });
           await settleStoppedJob(tx, jobId, "cancelled", { reason: error }, error, "cancelled");
         }
         return row ? (row as JobLifecycleRow) : null;
@@ -1145,31 +1397,67 @@ export function createSqlJobLifecycleApplication(
         const result = preserveExistingError
         ? clearRuntimeMetadata
           ? await tx`
+              WITH prev AS (
+                SELECT id, status AS prev_status FROM jobs
+                WHERE canvas_id = ${canvasId}
+                  AND status IN ('pending','claimed','provisioning','running','waiting_human')
+                FOR UPDATE
+              )
               UPDATE jobs SET status = 'cancelled', finished_at = now(),
                 error = COALESCE(error, 'task archived/deleted'),
                 lease_expires_at = NULL, heartbeat_at = NULL
-              WHERE canvas_id = ${canvasId}
-                AND status IN ('pending','claimed','provisioning','running','waiting_human')
-              RETURNING id, status, sandbox_id, project_id, type, canvas_id`
+              FROM prev
+              WHERE jobs.id = prev.id
+                AND jobs.status IN ('pending','claimed','provisioning','running','waiting_human')
+              RETURNING jobs.id, jobs.status, jobs.sandbox_id, jobs.project_id, jobs.type, jobs.canvas_id, prev.prev_status`
           : await tx`
+              WITH prev AS (
+                SELECT id, status AS prev_status FROM jobs
+                WHERE canvas_id = ${canvasId}
+                  AND status IN ('pending','claimed','provisioning','running','waiting_human')
+                FOR UPDATE
+              )
               UPDATE jobs SET status = 'cancelled', finished_at = now(),
                 error = COALESCE(error, 'task archived/deleted')
-              WHERE canvas_id = ${canvasId}
-                AND status IN ('pending','claimed','provisioning','running','waiting_human')
-              RETURNING id, status, sandbox_id, project_id, type, canvas_id`
+              FROM prev
+              WHERE jobs.id = prev.id
+                AND jobs.status IN ('pending','claimed','provisioning','running','waiting_human')
+              RETURNING jobs.id, jobs.status, jobs.sandbox_id, jobs.project_id, jobs.type, jobs.canvas_id, prev.prev_status`
         : clearRuntimeMetadata
           ? await tx`
+              WITH prev AS (
+                SELECT id, status AS prev_status FROM jobs
+                WHERE canvas_id = ${canvasId}
+                  AND status IN ('pending','claimed','provisioning','running','waiting_human')
+                FOR UPDATE
+              )
               UPDATE jobs SET status = 'cancelled', finished_at = now(),
                 error = ${error}, lease_expires_at = NULL, heartbeat_at = NULL
-              WHERE canvas_id = ${canvasId}
-                AND status IN ('pending','claimed','provisioning','running','waiting_human')
-              RETURNING id, status, sandbox_id, project_id, type, canvas_id`
+              FROM prev
+              WHERE jobs.id = prev.id
+                AND jobs.status IN ('pending','claimed','provisioning','running','waiting_human')
+              RETURNING jobs.id, jobs.status, jobs.sandbox_id, jobs.project_id, jobs.type, jobs.canvas_id, prev.prev_status`
           : await tx`
+              WITH prev AS (
+                SELECT id, status AS prev_status FROM jobs
+                WHERE canvas_id = ${canvasId}
+                  AND status IN ('pending','claimed','provisioning','running','waiting_human')
+                FOR UPDATE
+              )
               UPDATE jobs SET status = 'cancelled', finished_at = now(), error = ${error}
-              WHERE canvas_id = ${canvasId}
-                AND status IN ('pending','claimed','provisioning','running','waiting_human')
-              RETURNING id, status, sandbox_id, project_id, type, canvas_id`;
+              FROM prev
+              WHERE jobs.id = prev.id
+                AND jobs.status IN ('pending','claimed','provisioning','running','waiting_human')
+              RETURNING jobs.id, jobs.status, jobs.sandbox_id, jobs.project_id, jobs.type, jobs.canvas_id, prev.prev_status`;
         for (const row of result) {
+          await recordJobStatusTransitionAudit(tx, {
+            jobId: String(row.id),
+            projectId: (row.project_id as string | null) ?? null,
+            fromStatus: String(row.prev_status ?? "active"),
+            toStatus: "cancelled",
+            trigger: "control",
+            reason: "cancel_jobs_on_canvas",
+          });
           await requestAttemptCancel(tx, String(row.id), error);
           await settleStoppedJob(tx, String(row.id), "cancelled", { reason: error }, error, "cancelled");
         }
@@ -1188,11 +1476,27 @@ export function createSqlJobLifecycleApplication(
     async cancelJobsForRuntimeImageVersion(versionId, error) {
       const cancelled = await atomically(async (tx) => {
         const result = await tx`
-          UPDATE jobs SET status = 'cancelled', finished_at = now(), error = ${error}
-          WHERE agent_snapshot_json #>> '{runtime_image,runtime_image_version_id}' = ${versionId}
-            AND status IN ('pending','claimed','provisioning','running','waiting_human')
-          RETURNING id, sandbox_id`;
+          WITH prev AS (
+            SELECT id, status AS prev_status, project_id FROM jobs
+            WHERE agent_snapshot_json #>> '{runtime_image,runtime_image_version_id}' = ${versionId}
+              AND status IN ('pending','claimed','provisioning','running','waiting_human')
+            FOR UPDATE
+          )
+          UPDATE jobs SET status = 'cancelled', finished_at = now(),
+            lease_expires_at = NULL, heartbeat_at = NULL, error = ${error}
+          FROM prev
+          WHERE jobs.id = prev.id
+            AND jobs.status IN ('pending','claimed','provisioning','running','waiting_human')
+          RETURNING jobs.id, jobs.sandbox_id, prev.project_id, prev.prev_status`;
         for (const row of result) {
+          await recordJobStatusTransitionAudit(tx, {
+            jobId: String(row.id),
+            projectId: (row.project_id as string | null) ?? null,
+            fromStatus: String(row.prev_status ?? "active"),
+            toStatus: "cancelled",
+            trigger: "control",
+            reason: "runtime_image_revoked",
+          });
           await requestAttemptCancel(tx, String(row.id), error);
           await settleStoppedJob(tx, String(row.id), "cancelled", { reason: error }, error, "runtime_image_revoked");
         }

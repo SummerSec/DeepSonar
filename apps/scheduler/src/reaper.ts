@@ -261,7 +261,8 @@ export async function defaultConvergeTerminalJob(
     }
     await tx`
       UPDATE canvas_nodes SET status = 'failed', updated_at = now()
-      WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})`;
+      WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})
+        AND status NOT IN ('succeeded', 'cancelled')`;
     if (!isPlatformStop) await advancePlanTaskAfterTerminalJob(tx, jobId);
     if (!isPlatformStop && meta?.canvas_id) await expireDanglingHumanNodes(tx, meta.canvas_id);
     if (meta?.type === "goal_dispatcher") {

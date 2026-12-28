@@ -495,3 +495,99 @@ test("lock-order contract keeps Canvas-aware event ingress out of Job-first tran
   assert.doesNotMatch(architectureDoc, /compatibility facade/i);
   assert.match(architectureDoc, /rejects a `patch\.status` property/);
 });
+
+test("#1950 reaper UPDATE WHERE clauses re-check status, lease/heartbeat/events, and completion guards", async () => {
+  const queries: string[] = [];
+  const db = Object.assign(
+    ((strings: TemplateStringsArray) => {
+      queries.push(strings.join(" ").replace(/\s+/gu, " ").trim());
+      return [];
+    }) as unknown as typeof sql,
+    { json: (value: unknown) => value },
+  );
+  const app = createSqlJobLifecycleApplication(db);
+  await app.reapExecutionTimeout();
+  await app.reapLeaseOrphans();
+  await app.reapStalledExecution(900);
+
+  const afterUpdate = (label: string, query: string | undefined): string => {
+    assert.ok(query, `${label} query must exist`);
+    const index = query.indexOf("UPDATE jobs");
+    assert.ok(index >= 0, `${label} query must contain UPDATE jobs`);
+    return query.slice(index);
+  };
+  const assertCompletionGuards = (label: string, updateSql: string) => {
+    assert.match(updateSql, /lease_expires_at\s*=\s*NULL/i, `${label} must clear lease_expires_at`);
+    assert.match(updateSql, /heartbeat_at\s*=\s*NULL/i, `${label} must clear heartbeat_at`);
+    assert.match(
+      updateSql,
+      /NOT EXISTS\s*\(\s*SELECT 1 FROM job_attempts a WHERE a\.job_id = jobs\.id AND a\.status = 'succeeded'\s*\)/i,
+      `${label} must re-check no succeeded Attempt inside UPDATE WHERE`,
+    );
+    assert.match(
+      updateSql,
+      /NOT EXISTS\s*\(\s*SELECT 1 FROM events e WHERE e\.job_id = jobs\.id AND e\.type = 'done'\s*\)/i,
+      `${label} must re-check no done event inside UPDATE WHERE`,
+    );
+  };
+
+  const timeoutUpdate = afterUpdate(
+    "reapExecutionTimeout",
+    queries.find((q) => q.includes("超时（Reaper 判定）") && q.includes("FOR UPDATE OF jobs SKIP LOCKED")),
+  );
+  assert.match(timeoutUpdate, /jobs\.status IN \('claimed','provisioning','running'\)/i);
+  assert.match(timeoutUpdate, /jobs\.started_at IS NOT NULL/i);
+  assertCompletionGuards("reapExecutionTimeout", timeoutUpdate);
+
+  const orphanUpdate = afterUpdate(
+    "reapLeaseOrphans",
+    queries.find((q) => q.includes("lease 过期（Reaper 判定孤儿）") && q.includes("FOR UPDATE OF jobs SKIP LOCKED")),
+  );
+  assert.match(orphanUpdate, /jobs\.status = 'running'/i);
+  assert.match(orphanUpdate, /jobs\.lease_expires_at IS NOT NULL/i);
+  assert.match(orphanUpdate, /jobs\.lease_expires_at < now\(\)/i);
+  assert.match(orphanUpdate, /jobs\.heartbeat_at/i);
+  assert.match(orphanUpdate, /max\(e\.created_at\)/i);
+  assertCompletionGuards("reapLeaseOrphans", orphanUpdate);
+
+  const inflightUpdate = afterUpdate(
+    "reapStalledExecution(inflight)",
+    queries.find(
+      (q) =>
+        q.includes("UPDATE jobs SET status = 'failed'") &&
+        q.includes("tool=") &&
+        q.includes("FOR UPDATE OF jobs SKIP LOCKED"),
+    ),
+  );
+  assert.match(inflightUpdate, /jobs\.status = 'running'/i);
+  assertCompletionGuards("reapStalledExecution(inflight)", inflightUpdate);
+
+  const stallUpdate = afterUpdate(
+    "reapStalledExecution(stall)",
+    queries.find((q) => q.includes("产出停滞（Reaper 判定）") && q.includes("FOR UPDATE OF jobs SKIP LOCKED")),
+  );
+  assert.match(stallUpdate, /jobs\.status = 'running'/i);
+  assertCompletionGuards("reapStalledExecution(stall)", stallUpdate);
+});
+
+test("#1950 schema trigger, finalizeJob lease clearing/audit, and reaper canvas_nodes guard", () => {
+  const schemaSql = readFileSync(new URL("../../../../../database/schema.sql", import.meta.url), "utf8");
+  assert.match(schemaSql, /CREATE OR REPLACE FUNCTION deepsonar_guard_job_terminal_status\(\)/);
+  assert.match(schemaSql, /CREATE TRIGGER jobs_guard_terminal_status\s+BEFORE UPDATE OF status ON jobs/s);
+  assert.match(schemaSql, /OLD\.status IN \('succeeded', 'cancelled'\)/);
+  assert.match(schemaSql, /ERRCODE = '23514'/);
+
+  const coreSrc = readFileSync(new URL("../../core.ts", import.meta.url), "utf8");
+  const finalizeStart = coreSrc.indexOf("export async function finalizeJob(");
+  assert.ok(finalizeStart >= 0, "finalizeJob must exist in core.ts");
+  const finalizeBody = coreSrc.slice(finalizeStart, finalizeStart + 4500);
+  assert.match(finalizeBody, /lease_expires_at\s*=\s*NULL,\s*heartbeat_at\s*=\s*NULL/);
+  assert.match(finalizeBody, /recordJobStatusTransitionAudit\(/);
+  assert.match(finalizeBody, /trigger:\s*"finalize"/);
+
+  const reaperSrc = readFileSync(new URL("../../reaper.ts", import.meta.url), "utf8");
+  assert.match(
+    reaperSrc,
+    /UPDATE canvas_nodes SET status = 'failed', updated_at = now\(\)\s+WHERE job_id = \$\{jobId\} AND node_type = ANY\(\$\{\["job", "intent", "report"\]\}\)\s+AND status NOT IN \('succeeded', 'cancelled'\)/,
+  );
+});
