@@ -54,6 +54,7 @@ import {
 } from "../../graph.js";
 import {
   ControlInputError,
+  classifyHubSnapshotControlError,
   invalidControlPayload,
   invalidRole,
   invalidRuntimeImage,
@@ -808,11 +809,10 @@ export function createEventIngestionSideEffectApplication(
             },
           );
         } catch (error) {
-          if (error instanceof ControlInputError) throw error;
-          if (isHubRuntimeImageResolutionError(error)) {
-            throw invalidRuntimeImage(`intents.${index}.runtime_image_key`, allowedImageKeys);
-          }
-          throw error;
+          if (isHubRuntimeImageResolutionError(error)) throw invalidRuntimeImage(`intents.${index}.runtime_image_key`, allowedImageKeys);
+          throw classifyHubSnapshotControlError(error, {
+            intentPathPrefix: `intents.${index}`, allowedImageKeys, allowedAgentClis, allowedProviders, roleName: intent.role,
+          }) ?? error;
         }
       }
     }
@@ -927,6 +927,8 @@ export function createEventIngestionSideEffectApplication(
       composeCanvas,
       canvasSharedAssetInputs,
       allowedImageKeys,
+      allowedAgentClis,
+      allowedProviders,
     };
   }
 
@@ -962,6 +964,8 @@ export function createEventIngestionSideEffectApplication(
       composeCanvas,
       canvasSharedAssetInputs,
       allowedImageKeys,
+      allowedAgentClis,
+      allowedProviders,
     } = validation;
     const title = intent.description.trim().slice(0, 120);
     if (duplicateMode !== "allow") {
@@ -1074,11 +1078,9 @@ export function createEventIngestionSideEffectApplication(
       if (error instanceof DeviceNotAuthorizedError) {
         throw new ControlInputError("tool_not_allowed", "画布设备要求尚未获得平台授权，请由管理员核对设备接入配置。", "intents");
       }
-      if (error instanceof ControlInputError) throw error;
-      if (isHubRuntimeImageResolutionError(error)) {
-        throw invalidRuntimeImage("intents.runtime_image_key", allowedImageKeys);
-      }
-      throw error;
+      throw classifyHubSnapshotControlError(error, {
+        intentPathPrefix: "intents", allowedImageKeys, allowedAgentClis, allowedProviders, roleName: baseRole,
+      }) ?? error;
     }
     // Read-only preparation shared by Control preflight and final ingestion.
     // Final apply resolves again under its transaction before publishing pending.
@@ -1569,7 +1571,8 @@ export function createEventIngestionSideEffectApplication(
       };
       await tx`
       UPDATE canvas_nodes SET body_json = body_json || ${tx.json({ last_progress: p })}, updated_at = now()
-      WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent"]})`;
+      WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent"]})
+        AND (${job.canvas_id ?? null}::text IS NULL OR canvas_id = ${job.canvas_id ?? null})`;
       await tx`
         UPDATE jobs
         SET heartbeat_at = now()

@@ -147,22 +147,29 @@ test("ADR-0033 阶段 C：request_shared_asset 按需交付、幂等、RepairFee
     contentType: "text/plain",
   });
 
-  const makeCandidate = (row: Record<string, unknown>, scope: "project" | "platform") => {
+  const makeCandidate = (
+    row: Record<string, unknown>,
+    scope: "project" | "platform" | "finding",
+    findingId: string | null = null,
+  ) => {
     const key = String(row.logical_key ?? row.key ?? "");
     assert.ok(key && key !== "undefined", `shared asset row 缺少 logical_key: ${JSON.stringify(row)}`);
+    const mountPath = scope === "finding"
+      ? `${SHARED_ASSETS_READONLY_ROOT}/finding/${findingId}/${key}`
+      : `${SHARED_ASSETS_READONLY_ROOT}/${scope}/${key}`;
     return {
       asset_id: String(row.id),
       version_id: String(row.version_id),
       scope,
-      project_id: scope === "project" ? projectA : null,
+      project_id: scope === "platform" ? null : projectA,
       key,
       version: Number(row.current_version ?? 1),
       sha256: String(row.content_sha256),
       bytes: Number(row.bytes),
       content_type: String(row.content_type ?? "application/octet-stream"),
       labels: (row.labels_json as Record<string, string> | undefined) ?? {},
-      mount_path: `${SHARED_ASSETS_READONLY_ROOT}/${scope}/${key}`,
-      finding_id: null,
+      mount_path: mountPath,
+      finding_id: findingId,
       origin: "human" as const,
       classification: {
         domains: [],
@@ -756,6 +763,184 @@ test("ADR-0033 阶段 C：request_shared_asset 按需交付、幂等、RepairFee
     }, reportAttemptId);
     assert.equal(acceptedDelivered.length, 1);
     assert.equal(acceptedDelivered[0]!.version_id, deliveredSource.version_id);
+
+    // P0-2 回归：task_report（job.finding_id = null）可引用同项目同画布 finding 资产，
+    // 跨画布 finding 资产必须 fail closed；finding_report 仅允许引用自身 finding_id 的资产。
+    const findingCanvas = randomUUID();
+    const otherCanvas = randomUUID();
+    const findingJobId = randomUUID();
+    const otherFindingJobId = randomUUID();
+    const sameFindingId = randomUUID();
+    const siblingFindingId = randomUUID();
+    const otherFindingId = randomUUID();
+    await sql`INSERT INTO canvases(id, project_id, title, target_json)
+      VALUES
+        (${findingCanvas}, ${projectA}, '同画布 finding 资产报告引用', ${sql.json({ network_policy: { allow_egress: false } })}),
+        (${otherCanvas}, ${projectA}, '跨画布 finding 资产隔离', ${sql.json({ network_policy: { allow_egress: false } })})`;
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, agent_snapshot_json)
+      VALUES
+        (${findingJobId}, ${projectA}, ${findingCanvas}, 'audit', 'succeeded', '{}'),
+        (${otherFindingJobId}, ${projectA}, ${otherCanvas}, 'audit', 'succeeded', '{}')`;
+    await sql`INSERT INTO findings(id, project_id, job_id, fingerprint, title, severity, verify_status, disposition)
+      VALUES
+        (${sameFindingId}, ${projectA}, ${findingJobId}, 'fp-same-finding', '同画布漏洞甲', 'high', 'confirmed', 'open'),
+        (${siblingFindingId}, ${projectA}, ${findingJobId}, 'fp-sibling-finding', '同画布漏洞乙', 'medium', 'confirmed', 'open'),
+        (${otherFindingId}, ${projectA}, ${otherFindingJobId}, 'fp-other-finding', '跨画布漏洞丙', 'high', 'confirmed', 'open')`;
+    await sql`INSERT INTO finding_verification_rounds(finding_id, attempt, status, proposed_verdict, final_outcome, finished_at)
+      VALUES
+        (${sameFindingId}, 1, 'confirmed', 'confirmed', 'confirmed', now()),
+        (${siblingFindingId}, 1, 'confirmed', 'confirmed', 'confirmed', now()),
+        (${otherFindingId}, 1, 'confirmed', 'confirmed', 'confirmed', now())`;
+    const sameFindingAsset = await createSharedAsset({
+      key: "proof/same-canvas.json",
+      bytes: Buffer.from("{\"same\":true}\n"),
+      scope: "finding",
+      projectId: projectA,
+      findingId: sameFindingId,
+      origin: "human",
+      actor: "测试者",
+      contentType: "application/json",
+    });
+    const otherFindingAsset = await createSharedAsset({
+      key: "proof/other-canvas.json",
+      bytes: Buffer.from("{\"other\":true}\n"),
+      scope: "finding",
+      projectId: projectA,
+      findingId: otherFindingId,
+      origin: "human",
+      actor: "测试者",
+      contentType: "application/json",
+    });
+    await sql`INSERT INTO canvas_nodes(canvas_id, node_type, title, status) VALUES (${findingCanvas}, 'root', '同画布 finding 资产报告引用', 'analysis_complete')`;
+    const dispatchedFindingCanvas = await sql.begin((tx) => maybeDispatchReport(tx as unknown as typeof sql, findingCanvas));
+    assert.equal(dispatchedFindingCanvas.dispatched, true, JSON.stringify(dispatchedFindingCanvas));
+    const [taskReportRow] = await sql`SELECT id, report_job_id, version FROM task_reports WHERE canvas_id = ${findingCanvas} ORDER BY version DESC LIMIT 1`;
+    const taskReportJobId = String(taskReportRow!.report_job_id);
+    const [taskReportJob] = await sql`SELECT payload_json, agent_snapshot_json FROM jobs WHERE id = ${taskReportJobId}`;
+    const taskReportInput = JSON.parse(String((taskReportJob!.payload_json as Record<string, unknown>).report_input_json)) as {
+      shared_asset_sources: Array<{ version_id: string; content_sha256: string; mount_path: string }>;
+    };
+    const sameFindingSource = taskReportInput.shared_asset_sources.find((s) => s.version_id === String(sameFindingAsset.version_id));
+    assert.ok(sameFindingSource, "task_report 冻结来源应包含同画布 finding 资产");
+    const taskReportAttempt = await sql.begin((tx) => createAttempt(tx as unknown as typeof sql, taskReportJobId));
+    const taskReportAttemptId = String(taskReportAttempt.id);
+    await sql`
+      INSERT INTO job_attempt_effects (
+        attempt_id, job_id, effect_id, effect_kind, replay_policy, status,
+        resource_identity_json, intent_json, settlement_json, settled_at
+      ) VALUES (
+        ${taskReportAttemptId}, ${taskReportJobId}, ${`shared_asset_deliver:${sameFindingSource.version_id}`},
+        'shared_asset_deliver', 'never', 'settled',
+        ${sql.json({ version_id: sameFindingSource.version_id, content_sha256: sameFindingSource.content_sha256, mount_path: sameFindingSource.mount_path, bytes: 0 })},
+        ${sql.json({ mode: "initial" })},
+        ${sql.json({ outcome: "delivered", external_effect: true, read_path: sameFindingSource.mount_path, delivered_bytes: 0 })},
+        now()
+      )`;
+    const acceptedTaskFinding = await resolveReportCitations(sql, taskReportJobId, {
+      report_version: Number(taskReportRow!.version),
+      assets: [{ section: "technical_context", version_id: sameFindingSource.version_id, content_sha256: sameFindingSource.content_sha256 }],
+    }, taskReportAttemptId);
+    assert.equal(acceptedTaskFinding.length, 1);
+    assert.equal(acceptedTaskFinding[0]!.scope_type, "finding");
+    assert.equal(acceptedTaskFinding[0]!.version_id, String(sameFindingAsset.version_id));
+
+    // 跨画布 finding 资产即使强行注入冻结输入/快照/绑定/交付，仍必须 fail closed 拒绝
+    const { createHash: createSha256 } = await import("node:crypto");
+    const otherMountPath = `${SHARED_ASSETS_READONLY_ROOT}/finding/${otherFindingId}/proof/other-canvas.json`;
+    const tamperedTaskInputJson = JSON.stringify({
+      ...taskReportInput,
+      shared_asset_sources: [
+        ...taskReportInput.shared_asset_sources,
+        { version_id: String(otherFindingAsset.version_id), content_sha256: String(otherFindingAsset.content_sha256), mount_path: otherMountPath },
+      ],
+    });
+    const tamperedTaskInputSha = createSha256("sha256").update(tamperedTaskInputJson).digest("hex");
+    const tamperedTaskPayload = {
+      ...(taskReportJob!.payload_json as Record<string, unknown>),
+      report_input_json: tamperedTaskInputJson,
+      report_input_sha256: tamperedTaskInputSha,
+    };
+    const tamperedTaskSnapshot = {
+      ...(taskReportJob!.agent_snapshot_json as Record<string, unknown>),
+      shared_assets: [
+        ...((taskReportJob!.agent_snapshot_json as { shared_assets?: unknown[] }).shared_assets ?? []),
+        makeCandidate(otherFindingAsset, "finding", otherFindingId),
+      ],
+    };
+    await sql`UPDATE task_reports SET input_sha256 = ${tamperedTaskInputSha} WHERE id = ${taskReportRow!.id}`;
+    await sql`UPDATE jobs SET payload_json = ${sql.json(tamperedTaskPayload as never)}, agent_snapshot_json = ${sql.json(tamperedTaskSnapshot as never)} WHERE id = ${taskReportJobId}`;
+    await sql`INSERT INTO job_shared_asset_versions(job_id, version_id, mount_path, content_sha256)
+      VALUES (${taskReportJobId}, ${String(otherFindingAsset.version_id)}, ${otherMountPath}, ${String(otherFindingAsset.content_sha256)})
+      ON CONFLICT DO NOTHING`;
+    await sql`
+      INSERT INTO job_attempt_effects (
+        attempt_id, job_id, effect_id, effect_kind, replay_policy, status,
+        resource_identity_json, intent_json, settlement_json, settled_at
+      ) VALUES (
+        ${taskReportAttemptId}, ${taskReportJobId}, ${`shared_asset_deliver:${String(otherFindingAsset.version_id)}`},
+        'shared_asset_deliver', 'never', 'settled',
+        ${sql.json({ version_id: String(otherFindingAsset.version_id), content_sha256: String(otherFindingAsset.content_sha256), mount_path: otherMountPath, bytes: 0 })},
+        ${sql.json({ mode: "initial" })},
+        ${sql.json({ outcome: "delivered", external_effect: true, read_path: otherMountPath, delivered_bytes: 0 })},
+        now()
+      )`;
+    await assert.rejects(
+      () => resolveReportCitations(sql, taskReportJobId, {
+        report_version: Number(taskReportRow!.version),
+        assets: [{ section: "technical_context", version_id: String(otherFindingAsset.version_id), content_sha256: String(otherFindingAsset.content_sha256) }],
+      }, taskReportAttemptId),
+      /报告冻结来源与作业清单不一致/,
+    );
+
+    // finding_report 仅允许自身 finding_id，即使强行注入同画布其他 finding 资产也必须 fail closed 拒绝
+    const frJobId = randomUUID();
+    const frId = randomUUID();
+    const frInputUri = `finding-reports/${siblingFindingId}/v1/report-input.json`;
+    const frInputJson = JSON.stringify({
+      scope: "finding",
+      report_version: 1,
+      project: { id: projectA },
+      task: { canvas_id: findingCanvas },
+      finding: { id: siblingFindingId },
+      shared_asset_sources: [{ version_id: String(sameFindingAsset.version_id), content_sha256: String(sameFindingAsset.content_sha256), mount_path: sameFindingSource.mount_path }],
+    });
+    const frInputSha = createSha256("sha256").update(frInputJson).digest("hex");
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, finding_id, type, status, payload_json, agent_snapshot_json)
+      VALUES (${frJobId}, ${projectA}, ${findingCanvas}, ${siblingFindingId}, 'report', 'running',
+        ${sql.json({
+          kind: "finding_report",
+          finding_report_id: frId,
+          finding_id: siblingFindingId,
+          report_version: 1,
+          report_input_uri: frInputUri,
+          report_input_json: frInputJson,
+          report_input_sha256: frInputSha,
+        })},
+        ${sql.json({ shared_assets: [makeCandidate(sameFindingAsset, "finding", sameFindingId)] })})`;
+    await sql`INSERT INTO finding_reports(id, finding_id, project_id, canvas_id, version, report_job_id, status, input_uri, input_sha256)
+      VALUES (${frId}, ${siblingFindingId}, ${projectA}, ${findingCanvas}, 1, ${frJobId}, 'generating', ${frInputUri}, ${frInputSha})`;
+    await sql`INSERT INTO job_shared_asset_versions(job_id, version_id, mount_path, content_sha256)
+      VALUES (${frJobId}, ${String(sameFindingAsset.version_id)}, ${sameFindingSource.mount_path}, ${String(sameFindingAsset.content_sha256)})`;
+    const frAttempt = await sql.begin((tx) => createAttempt(tx as unknown as typeof sql, frJobId));
+    await sql`
+      INSERT INTO job_attempt_effects (
+        attempt_id, job_id, effect_id, effect_kind, replay_policy, status,
+        resource_identity_json, intent_json, settlement_json, settled_at
+      ) VALUES (
+        ${String(frAttempt.id)}, ${frJobId}, ${`shared_asset_deliver:${sameFindingSource.version_id}`},
+        'shared_asset_deliver', 'never', 'settled',
+        ${sql.json({ version_id: sameFindingSource.version_id, content_sha256: sameFindingSource.content_sha256, mount_path: sameFindingSource.mount_path, bytes: 0 })},
+        ${sql.json({ mode: "initial" })},
+        ${sql.json({ outcome: "delivered", external_effect: true, read_path: sameFindingSource.mount_path, delivered_bytes: 0 })},
+        now()
+      )`;
+    await assert.rejects(
+      () => resolveReportCitations(sql, frJobId, {
+        report_version: 1,
+        assets: [{ section: "technical_context", version_id: sameFindingSource.version_id, content_sha256: sameFindingSource.content_sha256 }],
+      }, String(frAttempt.id)),
+      /报告冻结来源与作业清单不一致/,
+    );
   });
 
   await t.test("#34 回归：link() 后抛 VOLUME_LAYOUT_INVALID 必须落 unknown 保留额度；running 缺 provision generation 必须阻断", async () => {

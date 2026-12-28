@@ -1,6 +1,7 @@
 import type { sql } from "../../db.js";
 import { toolCallActivityPatch, toolCallProgressMessage, type ToolCallPhase } from "./stall-policy.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
+import { withOperationConflictRetry } from "../../db-conflict-retry.js";
 
 const PROGRESS_THROTTLE_MS = 20_000;
 
@@ -41,7 +42,7 @@ export function createToolCallActivityRecorder(options: ToolCallActivityOptions)
     // 单调比较用 (at, seq) 双键：同一毫秒内靠 seq 分先后，< 与 <= 都不会把后发的
     // completed 挡掉、也不会让早发的 started 覆盖它。
     const atText = at.toISOString();
-    void options.db`
+    void withOperationConflictRetry("persist_runtime_activity", () => options.db`
       UPDATE jobs SET payload_json = payload_json || ${options.db.json(toolCallActivityPatch(phase, summary, at, seq) as never)}
       WHERE id = ${options.jobId} AND status = 'running'
         AND (
@@ -52,7 +53,7 @@ export function createToolCallActivityRecorder(options: ToolCallActivityOptions)
               CASE WHEN payload_json #>> '{runtime_activity,seq}' ~ '^[0-9]{1,12}$'
                    THEN (payload_json #>> '{runtime_activity,seq}')::bigint END, 0) <= ${seq}
           )
-        )`.catch((err) => warnSwallowedError("tool-call-activity", "persist_runtime_activity", err, { jobId: options.jobId, phase }));
+        )`, { context: { jobId: options.jobId } }).catch((err) => warnSwallowedError("tool-call-activity", "persist_runtime_activity", err, { jobId: options.jobId, phase }));
     const key = callId && callId.trim() ? callId : toolName;
     const now = Date.now();
     // 同一 callId 的重复 started 只投递一次；没有 callId 时退回工具名，不能据此去重

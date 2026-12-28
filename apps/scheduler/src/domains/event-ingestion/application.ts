@@ -9,6 +9,12 @@ import {
   type EventEnvelopeInput,
 } from "@deepsonar/shared-types";
 import { sql } from "../../db.js";
+import { inc } from "../../metrics.js";
+import {
+  DB_CONFLICT_BACKOFF_MS,
+  DatabaseConflictExhaustedError,
+  conflictSqlstateLabel,
+} from "../../db-conflict-retry.js";
 import { CONTROL_INPUT_ERROR_CODES, ControlInputError } from "../../control-input.js";
 import {
   consumeEventRateLimit,
@@ -112,6 +118,8 @@ export interface EventIngestionOptions {
   onRateLimited?: (error: EventRateLimitError, jobId: string) => void;
   /** Override only in deterministic tests; production uses PostgreSQL time. */
   clock?: () => Date;
+  /** Override backoff sleep in deterministic tests. */
+  conflictSleep?: (ms: number) => Promise<void>;
 }
 
 class RetryCanvasResolution extends Error {
@@ -128,9 +136,15 @@ const MAX_INGEST_LOCK_ATTEMPTS = 3;
  */
 export function isRetryableCanvasLockError(error: unknown): boolean {
   if (error instanceof RetryCanvasResolution) return true;
-  if (!error || typeof error !== "object" || !("code" in error)) return false;
-  const code = String((error as { code?: unknown }).code);
-  return code === "40P01" || code === "55P03" || code === "40001";
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
+    if ("code" in current) {
+      const code = String((current as { code?: unknown }).code);
+      if (code === "40P01" || code === "55P03" || code === "40001") return true;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -449,13 +463,33 @@ export function createEventIngestionApplication(
 
     // A Job's canvas_id is immutable in normal operation. Bounded retries cover
     // a legacy canvas reassignment between the hint read and the transaction,
-    // plus Postgres lock conflicts (40P01/55P03) from the canvas-change trigger.
+    // plus Postgres lock conflicts (40P01/55P03/40001) from concurrent writes.
+    const conflictSleep = options.conflictSleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }));
     for (let attempt = 0; attempt < MAX_INGEST_LOCK_ATTEMPTS; attempt += 1) {
       const hint = await resolveCanvasHint(db, jobId, envelopes[0]!);
       try {
         return await appendAndApplyBundle(db, jobId, envelopes, hint, sideEffects, options, expectedAttemptId);
       } catch (error) {
-        if (isRetryableCanvasLockError(error) && attempt < MAX_INGEST_LOCK_ATTEMPTS - 1) continue;
+        const isDbConflict = isRetryableCanvasLockError(error) && !(error instanceof RetryCanvasResolution);
+        const exhausted = attempt === MAX_INGEST_LOCK_ATTEMPTS - 1;
+        if (isDbConflict) {
+          const labels = { operation: "event_ingestion", code: conflictSqlstateLabel(error) };
+          inc("deepsonar_database_conflict_retries_total", labels);
+          if (exhausted) inc("deepsonar_database_conflict_exhausted_total", labels);
+          console.warn("[db-conflict] recoverable conflict", {
+            ...labels,
+            attempt: attempt + 1,
+            exhausted,
+            jobId,
+            ...(expectedAttemptId ? { attemptId: expectedAttemptId } : {}),
+            ...(hint.canvasId ? { canvasId: hint.canvasId } : {}),
+          });
+        }
+        if (isRetryableCanvasLockError(error) && attempt < MAX_INGEST_LOCK_ATTEMPTS - 1) {
+          if (isDbConflict) await conflictSleep(DB_CONFLICT_BACKOFF_MS * 2 ** attempt);
+          continue;
+        }
+        if (isDbConflict) throw new DatabaseConflictExhaustedError(MAX_INGEST_LOCK_ATTEMPTS, error);
         throw error;
       }
     }

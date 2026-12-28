@@ -147,7 +147,8 @@ const fakeSql = Object.assign(async (strings: TemplateStringsArray, ...values: u
   if (query.startsWith("UPDATE jobs SET payload_json") || query.startsWith("UPDATE jobs SET transcript_uri")) return [];
   if (query.startsWith("SELECT j.id FROM jobs j JOIN job_attempts")) { assert.deepEqual(values, [jobId, attemptId]); return [{ id: jobId }]; }
   if (query.includes("AS artifacts")) return [{ artifacts: "0", findings: "0", facts: "0", unattributed_job_artifacts: "0" }];
-  if (query.startsWith("SELECT event_id,payload_json FROM events")) {
+  if (query.startsWith("SELECT event_id,payload_json,created_at FROM events")
+    || query.startsWith("SELECT event_id,payload_json FROM events")) {
     return completionDiagnosticStub.receipt ? [completionDiagnosticStub.receipt] : [];
   }
   if (query.startsWith("SELECT payload_json,job_seq FROM events")) {

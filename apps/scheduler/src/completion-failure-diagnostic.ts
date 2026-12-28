@@ -95,11 +95,25 @@ type RecordedPlatformHandlerFailure = {
   error_name: string | null;
 };
 
+const MAX_UNWRAP_DEPTH = 8;
+
 function unwrapRootHandlerError(error: unknown): unknown {
-  if (error instanceof PlatformRuntimeHandlerError && error.code === "HANDLER_FAILED" && "cause" in error && error.cause !== undefined) {
-    return error.cause;
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < MAX_UNWRAP_DEPTH; depth += 1) {
+    if (!current || typeof current !== "object" || seen.has(current)) break;
+    seen.add(current);
+    const rec = current as { name?: unknown; code?: unknown; cause?: unknown };
+    const isHandlerFailed = (current instanceof PlatformRuntimeHandlerError || rec.name === "PlatformRuntimeHandlerError")
+      && rec.code === "HANDLER_FAILED";
+    const isSnapshotEnvelope = rec.name === "SnapshotUnresolvableError";
+    if ((isHandlerFailed || isSnapshotEnvelope) && "cause" in rec && rec.cause !== undefined) {
+      current = rec.cause;
+      continue;
+    }
+    break;
   }
-  return error;
+  return current;
 }
 
 function selectPrimaryPlatformHandlerFailure(
@@ -117,14 +131,27 @@ function selectPrimaryPlatformHandlerFailure(
   return candidates[0] ?? null;
 }
 
-function toHandlerFailureSummary(recorded: RecordedPlatformHandlerFailure | null): PlatformHandlerFailureSummary | null {
+function toHandlerFailureSummary(
+  recorded: RecordedPlatformHandlerFailure | null,
+  options?: { lastCompletionRejectionSequence: number | null; rejectedReceiptObservedAtMs: number | null },
+): PlatformHandlerFailureSummary | null {
   if (!recorded) return null;
+  let occurredAfterCompletionRejection = false;
+  if (options && COMPLETION_CRITICAL_CONTROL_OPERATIONS.has(recorded.operation)) {
+    if (options.lastCompletionRejectionSequence !== null) {
+      occurredAfterCompletionRejection = recorded.last_sequence > options.lastCompletionRejectionSequence;
+    } else if (options.rejectedReceiptObservedAtMs !== null) {
+      const lastObservedMs = Date.parse(recorded.last_observed_at);
+      occurredAfterCompletionRejection = Number.isFinite(lastObservedMs) && lastObservedMs > options.rejectedReceiptObservedAtMs;
+    }
+  }
   return {
     operation: recorded.operation,
     code: "HANDLER_FAILED",
     repairCategory: "unknown_external_effect",
     count: recorded.count,
     ...(recorded.error_name ? { errorName: recorded.error_name } : {}),
+    ...(occurredAfterCompletionRejection ? { occurredAfterCompletionRejection: true } : {}),
   };
 }
 
@@ -243,7 +270,7 @@ export async function readCompletionFailureDiagnostic(input: {
     const outputCounts = { scope: "event_attributed_current_attempt", artifacts: count(outputs?.artifacts),
       findings: count(outputs?.findings), facts: count(outputs?.facts), reports: null,
       report_attribution: "report tables have no Attempt identity", unattributed_job_artifacts: count(outputs?.unattributed_job_artifacts) };
-    const [row] = await database`SELECT event_id,payload_json FROM events WHERE job_id=${input.jobId}
+    const [row] = await database`SELECT event_id,payload_json,created_at FROM events WHERE job_id=${input.jobId}
       AND attempt_id=${input.attemptId} AND type='control_receipt' AND payload_json->>'operation'='mark_job_done'
       ORDER BY job_seq DESC LIMIT 1`;
     if (!row) return { ...base, read_status: "ok", output_counts: outputCounts, completion_state: "no_durable_receipt_observed" };
@@ -256,8 +283,15 @@ export async function readCompletionFailureDiagnostic(input: {
     }
     const receipt = parsed.data;
     const rejectionCode = code(receipt.result.body.error_code);
+    const createdAtRaw = row.created_at;
+    const createdAtMs = createdAtRaw instanceof Date
+      ? createdAtRaw.getTime()
+      : typeof createdAtRaw === "string"
+        ? Date.parse(createdAtRaw)
+        : NaN;
     const receiptMetadata = { key: receipt.idempotency_key, revision: receipt.proposal_revision,
-      status: receipt.status, status_code: receipt.result.statusCode, rejection_code: rejectionCode };
+      status: receipt.status, status_code: receipt.result.statusCode, rejection_code: rejectionCode,
+      ...(Number.isFinite(createdAtMs) ? { observed_at: new Date(createdAtMs).toISOString() } : {}) };
     const receiptReference = `${references.completion}?receipt_key=${receipt.idempotency_key}`;
     if (receipt.status === "rejected" && receipt.result.statusCode >= 400 && receipt.result.statusCode < 500
       && receipt.result.body.accepted !== true) {
@@ -302,6 +336,8 @@ export function createCompletionFailureDiagnostics(input: {
   let lastHostRejection: RecordedHostRejection | null = null;
   let lastAnalysisGateRejection: RecordedHostRejection | null = null;
   let lastOptionalToolRejection: RecordedHostRejection | null = null;
+  let lastCompletionRejectionSequence: number | null = null;
+  let rejectedReceiptObservedAtMs: number | null = null;
   const platformHandlerFailures = new Map<string, RecordedPlatformHandlerFailure>();
   let completionState: CompletionDiagnosticState | undefined;
   let acceptedReceiptEventId: string | null = null;
@@ -312,6 +348,7 @@ export function createCompletionFailureDiagnostics(input: {
 
   const messageInput = (): CompletionUnobservedInput => {
     const primary = selectPrimaryPlatformHandlerFailure(platformHandlerFailures);
+    const sequenceCtx = { lastCompletionRejectionSequence, rejectedReceiptObservedAtMs };
     return {
       jobId: input.jobId,
       attemptId: input.attemptId,
@@ -323,9 +360,9 @@ export function createCompletionFailureDiagnostics(input: {
       lastHostRejection: toHostRejectionSummary(lastHostRejection),
       analysisGateRejection: toHostRejectionSummary(lastAnalysisGateRejection),
       completionRecovery: completionRecoverySummary,
-      platformHandlerFailure: toHandlerFailureSummary(primary),
+      platformHandlerFailure: toHandlerFailureSummary(primary, sequenceCtx),
       platformHandlerFailures: [...platformHandlerFailures.values()]
-        .map((item) => toHandlerFailureSummary(item))
+        .map((item) => toHandlerFailureSummary(item, sequenceCtx))
         .filter((item): item is PlatformHandlerFailureSummary => item !== null),
     };
   };
@@ -371,6 +408,9 @@ export function createCompletionFailureDiagnostics(input: {
           if (isOptionalAuxiliaryControlOperation(operation)) {
             lastOptionalToolRejection = nextRejection;
           } else {
+            if (operation === "mark_job_done" && isOperationRejected) {
+              lastCompletionRejectionSequence = rejectionSequence;
+            }
             if (isHandlerFailed && operation) {
               const errName = code(summarizeErrorForLog(unwrapRootHandlerError(error)).error_name) ?? "Error";
               const prev = platformHandlerFailures.get(operation);
@@ -415,7 +455,7 @@ export function createCompletionFailureDiagnostics(input: {
       // #1457 / #1498 / #1749：只复用已核验诊断事实，不额外查未核验回执；区分平台阻塞、未观察到回执、已拒绝、已接受未结算与未知兜底。
       completionState = isCompletionDiagnosticState(diagnostic.completion_state) ? diagnostic.completion_state : "unknown";
       const receipt = diagnostic.receipt && typeof diagnostic.receipt === "object"
-        ? diagnostic.receipt as { key?: unknown; rejection_code?: unknown }
+        ? diagnostic.receipt as { key?: unknown; rejection_code?: unknown; observed_at?: unknown }
         : null;
       const verifiedReceiptEventId = typeof receipt?.key === "string"
         ? completionReceiptId(input.jobId, receipt.key)
@@ -425,6 +465,10 @@ export function createCompletionFailureDiagnostics(input: {
         : null;
       rejectedReceiptEventId = completionState === "rejected" ? verifiedReceiptEventId : null;
       rejectionCode = completionState === "rejected" ? code(receipt?.rejection_code) : null;
+      const parsedReceiptObservedMs = completionState === "rejected" && typeof receipt?.observed_at === "string"
+        ? Date.parse(receipt.observed_at)
+        : NaN;
+      rejectedReceiptObservedAtMs = Number.isFinite(parsedReceiptObservedMs) ? parsedReceiptObservedMs : null;
       completionRecoverySummary = completionState === "rejected" ? toRecoverySummary(diagnostic.completion_recovery) : null;
       const primaryHandlerFailure = selectPrimaryPlatformHandlerFailure(platformHandlerFailures);
       const allHandlerFailures = [...platformHandlerFailures.values()];

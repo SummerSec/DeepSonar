@@ -412,11 +412,15 @@ export function createSqlJobLifecycleApplication(
     /** Requeue a transient pre-running provision failure with a fresh Attempt. */
     async retryProvisioning(jobId, error, snapshotIdentity, resourceLabels, reason = "provision_retry") {
       return atomically(async (tx) => {
+        const [locator] = await tx<{ canvas_id: string | null }[]>`SELECT canvas_id FROM jobs WHERE id = ${jobId}`;
+        const canvasId = (locator?.canvas_id as string | null) ?? null;
+        if (canvasId) await tx`SELECT id FROM canvases WHERE id = ${canvasId} FOR NO KEY UPDATE`;
         const [row] = await tx`
           WITH prev AS (
             SELECT id, status AS prev_status, project_id
               FROM jobs
              WHERE id = ${jobId} AND status IN ('claimed','provisioning') AND started_at IS NULL
+               AND canvas_id IS NOT DISTINCT FROM ${canvasId}
              FOR NO KEY UPDATE
           )
           UPDATE jobs
@@ -424,6 +428,7 @@ export function createSqlJobLifecycleApplication(
               finished_at = NULL, lease_expires_at = NULL, sandbox_id = NULL, error = NULL
           FROM prev
           WHERE jobs.id = prev.id AND jobs.status IN ('claimed','provisioning') AND jobs.started_at IS NULL
+            AND jobs.canvas_id IS NOT DISTINCT FROM ${canvasId}
           RETURNING jobs.id, jobs.status, prev.prev_status, prev.project_id`;
         if (!row) return null;
         await recordJobStatusTransitionAudit(tx, {
@@ -438,10 +443,17 @@ export function createSqlJobLifecycleApplication(
           reason,
           retry_scheduled: true,
         }, error);
-        await tx`
-          UPDATE canvas_nodes SET status = 'pending', updated_at = now()
-          WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})
-            AND status IN ('running', 'failed')`;
+        if (canvasId) {
+          await tx`
+            UPDATE canvas_nodes SET status = 'pending', updated_at = now()
+            WHERE canvas_id = ${canvasId} AND job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})
+              AND status IN ('running', 'failed')`;
+        } else {
+          await tx`
+            UPDATE canvas_nodes SET status = 'pending', updated_at = now()
+            WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})
+              AND status IN ('running', 'failed')`;
+        }
         await createAttempt(tx, jobId, snapshotIdentity, resourceLabels);
         return { id: row.id, status: row.status } as JobLifecycleRow;
       });
@@ -453,11 +465,15 @@ export function createSqlJobLifecycleApplication(
      */
     async retryTruncatedExecution(jobId, error, snapshotIdentity, resourceLabels) {
       return atomically(async (tx) => {
+        const [locator] = await tx<{ canvas_id: string | null }[]>`SELECT canvas_id FROM jobs WHERE id = ${jobId}`;
+        const canvasId = (locator?.canvas_id as string | null) ?? null;
+        if (canvasId) await tx`SELECT id FROM canvases WHERE id = ${canvasId} FOR NO KEY UPDATE`;
         const [row] = await tx`
           WITH prev AS (
             SELECT id, status AS prev_status, project_id
               FROM jobs
              WHERE id = ${jobId} AND status = 'running' AND started_at IS NOT NULL
+               AND canvas_id IS NOT DISTINCT FROM ${canvasId}
              FOR NO KEY UPDATE
           )
           UPDATE jobs
@@ -465,6 +481,7 @@ export function createSqlJobLifecycleApplication(
               finished_at = NULL, lease_expires_at = NULL, sandbox_id = NULL, error = NULL
           FROM prev
           WHERE jobs.id = prev.id AND jobs.status = 'running' AND jobs.started_at IS NOT NULL
+            AND jobs.canvas_id IS NOT DISTINCT FROM ${canvasId}
           RETURNING jobs.id, jobs.status, prev.prev_status, prev.project_id`;
         if (!row) return null;
         await recordJobStatusTransitionAudit(tx, {
@@ -479,10 +496,17 @@ export function createSqlJobLifecycleApplication(
           reason: "pi_stream_truncated",
           retry_scheduled: true,
         }, error);
-        await tx`
-          UPDATE canvas_nodes SET status = 'pending', updated_at = now()
-          WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})
-            AND status IN ('running', 'failed')`;
+        if (canvasId) {
+          await tx`
+            UPDATE canvas_nodes SET status = 'pending', updated_at = now()
+            WHERE canvas_id = ${canvasId} AND job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})
+              AND status IN ('running', 'failed')`;
+        } else {
+          await tx`
+            UPDATE canvas_nodes SET status = 'pending', updated_at = now()
+            WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})
+              AND status IN ('running', 'failed')`;
+        }
         await createAttempt(tx, jobId, snapshotIdentity, resourceLabels);
         return { id: row.id, status: row.status } as JobLifecycleRow;
       });
@@ -495,11 +519,15 @@ export function createSqlJobLifecycleApplication(
      */
     async retryContextWindowExceeded(jobId, error, snapshotIdentity, resourceLabels) {
       return atomically(async (tx) => {
+        const [locator] = await tx<{ canvas_id: string | null }[]>`SELECT canvas_id FROM jobs WHERE id = ${jobId}`;
+        const canvasId = (locator?.canvas_id as string | null) ?? null;
+        if (canvasId) await tx`SELECT id FROM canvases WHERE id = ${canvasId} FOR NO KEY UPDATE`;
         const [row] = await tx`
           WITH prev AS (
             SELECT id, status AS prev_status, project_id
               FROM jobs
              WHERE id = ${jobId} AND status = 'running' AND started_at IS NOT NULL
+               AND canvas_id IS NOT DISTINCT FROM ${canvasId}
              FOR NO KEY UPDATE
           )
           UPDATE jobs
@@ -507,6 +535,7 @@ export function createSqlJobLifecycleApplication(
               finished_at = NULL, lease_expires_at = NULL, sandbox_id = NULL, error = NULL
           FROM prev
           WHERE jobs.id = prev.id AND jobs.status = 'running' AND jobs.started_at IS NOT NULL
+            AND jobs.canvas_id IS NOT DISTINCT FROM ${canvasId}
           RETURNING jobs.id, jobs.status, prev.prev_status, prev.project_id`;
         if (!row) return null;
         await recordJobStatusTransitionAudit(tx, {
@@ -521,10 +550,17 @@ export function createSqlJobLifecycleApplication(
           reason: "context_window_exceeded",
           retry_scheduled: true,
         }, error);
-        await tx`
-          UPDATE canvas_nodes SET status = 'pending', updated_at = now()
-          WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})
-            AND status IN ('running', 'failed')`;
+        if (canvasId) {
+          await tx`
+            UPDATE canvas_nodes SET status = 'pending', updated_at = now()
+            WHERE canvas_id = ${canvasId} AND job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})
+              AND status IN ('running', 'failed')`;
+        } else {
+          await tx`
+            UPDATE canvas_nodes SET status = 'pending', updated_at = now()
+            WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})
+              AND status IN ('running', 'failed')`;
+        }
         await createAttempt(tx, jobId, snapshotIdentity, resourceLabels);
         return { id: row.id, status: row.status } as JobLifecycleRow;
       });

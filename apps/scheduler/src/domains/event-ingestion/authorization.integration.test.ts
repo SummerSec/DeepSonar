@@ -18,6 +18,7 @@ if (!testDatabaseUrl) {
     const { migrate, sql } = await import("../../db.js");
     const { ingestEvent, ingestEventBundle } = await import("../../core.js");
     const { ControlInputError } = await import("../../control-input.js");
+    const { DatabaseConflictExhaustedError } = await import("../../db-conflict-retry.js");
     const { createAttempt, markAttemptInterrupted } = await import("../job-attempt/application.js");
     await migrate();
 
@@ -549,8 +550,11 @@ const extraCanvasIds: string[] = [];
             { v: 1, event_id: randomUUID(), type: "hub_decision", payload: { complete: { from: [], description: rollbackConclusion } } },
             { v: 1, event_id: randomUUID(), type: "done", payload: { summary: "bundle rollback fixture done" } },
           ]),
-          (error: unknown) => (error as { code?: unknown })?.code === "40P01",
-          "耗尽后必须把数据库死锁原样抛出",
+          (error: unknown) =>
+            error instanceof DatabaseConflictExhaustedError
+            && error.code === "DATABASE_CONFLICT_EXHAUSTED"
+            && (error.cause as { code?: unknown } | undefined)?.code === "40P01",
+          "耗尽后必须抛出 DatabaseConflictExhaustedError 并保留底层 40P01 死锁原因",
         );
         assert.equal(await bundleAttempts(), 3, "持续死锁的尝试次数必须恰好 3 次（耗尽边界）");
         assert.deepEqual(await rootState(rolledBack.rootId), beforeRoot,

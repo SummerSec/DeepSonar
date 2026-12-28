@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 110);
+INSERT INTO schema_meta (id, version) VALUES ('global', 111);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2465,12 +2465,16 @@ BEGIN
     -- Lexical ordering alone cannot prevent a cycle in that case, so acquire
     -- the second lock with NOWAIT and let the caller retry on 55P03 instead of
     -- waiting for PostgreSQL's deadlock detector (40P01).
+    -- deepsonar_canvas_append_change only updates non-key columns
+    -- (change_revision/change_floor_revision), so FOR NO KEY UPDATE preserves
+    -- strict writer serialization while staying compatible with FOR KEY SHARE
+    -- readers/FK locks (e.g. forwardCanvasEvent).
     IF old_canvas_id < new_canvas_id THEN
-      PERFORM 1 FROM canvases WHERE id = old_canvas_id FOR UPDATE NOWAIT;
-      PERFORM 1 FROM canvases WHERE id = new_canvas_id FOR UPDATE NOWAIT;
+      PERFORM 1 FROM canvases WHERE id = old_canvas_id FOR NO KEY UPDATE NOWAIT;
+      PERFORM 1 FROM canvases WHERE id = new_canvas_id FOR NO KEY UPDATE NOWAIT;
     ELSE
-      PERFORM 1 FROM canvases WHERE id = new_canvas_id FOR UPDATE NOWAIT;
-      PERFORM 1 FROM canvases WHERE id = old_canvas_id FOR UPDATE NOWAIT;
+      PERFORM 1 FROM canvases WHERE id = new_canvas_id FOR NO KEY UPDATE NOWAIT;
+      PERFORM 1 FROM canvases WHERE id = old_canvas_id FOR NO KEY UPDATE NOWAIT;
     END IF;
     PERFORM deepsonar_canvas_append_change(old_canvas_id, entity_type, old_entity_id, 'delete', old_projection);
     PERFORM deepsonar_canvas_append_change(new_canvas_id, entity_type, new_entity_id, 'upsert', new_projection);
@@ -2478,12 +2482,12 @@ BEGIN
   END IF;
 
   IF TG_OP = 'DELETE' THEN
-    PERFORM 1 FROM canvases WHERE id = old_canvas_id FOR UPDATE;
+    PERFORM 1 FROM canvases WHERE id = old_canvas_id FOR NO KEY UPDATE;
     PERFORM deepsonar_canvas_append_change(old_canvas_id, entity_type, old_entity_id, 'delete', old_projection);
     RETURN OLD;
   END IF;
 
-  PERFORM 1 FROM canvases WHERE id = new_canvas_id FOR UPDATE;
+  PERFORM 1 FROM canvases WHERE id = new_canvas_id FOR NO KEY UPDATE;
   PERFORM deepsonar_canvas_append_change(new_canvas_id, entity_type, new_entity_id, 'upsert', new_projection);
   RETURN NEW;
 END;
@@ -2493,7 +2497,7 @@ CREATE OR REPLACE FUNCTION deepsonar_canvas_record_meta_change() RETURNS trigger
 BEGIN
   -- The append helper updates only change_revision/change_floor_revision, so
   -- this UPDATE OF trigger cannot recurse on its own bookkeeping columns.
-  PERFORM 1 FROM canvases WHERE id = NEW.id FOR UPDATE;
+  PERFORM 1 FROM canvases WHERE id = NEW.id FOR NO KEY UPDATE;
   PERFORM deepsonar_canvas_append_change(NEW.id, 'meta', NEW.id, 'upsert', deepsonar_canvas_meta_l0_projection(NEW));
   RETURN NEW;
 END;

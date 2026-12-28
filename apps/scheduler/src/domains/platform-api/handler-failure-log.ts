@@ -10,6 +10,7 @@ export { recordConsecutiveHandlerFailure, resetConsecutiveHandlerFailure };
 
 const SAFE_STACK_FRAME_MAX = 3;
 const SAFE_ID_MAX = 128;
+const MAX_UNWRAP_DEPTH = 8;
 
 export interface PlatformHandlerFailureAuditDetail {
   error_name: string;
@@ -41,17 +42,21 @@ function safeLabel(value: string | null | undefined, fallback: string): string {
 }
 
 function unwrapHandlerFailureCause(error: unknown): unknown {
-  if (
-    error
-    && typeof error === "object"
-    && (error as { name?: unknown }).name === "PlatformRuntimeHandlerError"
-    && (error as { code?: unknown }).code === "HANDLER_FAILED"
-    && "cause" in error
-    && (error as { cause?: unknown }).cause !== undefined
-  ) {
-    return (error as { cause?: unknown }).cause;
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < MAX_UNWRAP_DEPTH; depth += 1) {
+    if (!current || typeof current !== "object" || seen.has(current)) break;
+    seen.add(current);
+    const rec = current as { name?: unknown; code?: unknown; cause?: unknown };
+    const isHandlerFailed = rec.name === "PlatformRuntimeHandlerError" && rec.code === "HANDLER_FAILED";
+    const isSnapshotEnvelope = rec.name === "SnapshotUnresolvableError";
+    if ((isHandlerFailed || isSnapshotEnvelope) && "cause" in rec && rec.cause !== undefined) {
+      current = rec.cause;
+      continue;
+    }
+    break;
   }
-  return error;
+  return current;
 }
 
 /** 仅提取跳过首行原始消息后的前 N 条 `at ...` 栈帧并逐帧脱敏，避免泄露内联消息或凭据。 */

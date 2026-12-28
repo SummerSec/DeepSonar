@@ -36,7 +36,7 @@ import { sql } from "./db.js";
 import { revokeJobTokensInTransaction } from "./gateway-token-revocation.js";
 import { inc, observe } from "./metrics.js";
 import { allowanceRefusalGroup } from "./gateway-allowance-refusal.js";
-import { DatabaseConflictExhaustedError, withDatabaseConflictRetry } from "./db-conflict-retry.js";
+import { DatabaseConflictExhaustedError, databaseConflictSummary, withDatabaseConflictRetry, withOperationConflictRetry } from "./db-conflict-retry.js";
 import { appendOtlpEnvelope } from "./evidence.js";
 import { extractBaseUrlFromSettings } from "./provider-settings.js";
 import { hasInvalidProviderHeaders, providerCustomHeadersFromSettings } from "./provider-custom-headers.js";
@@ -726,7 +726,7 @@ async function trySettleGatewayUsage(
   error?: unknown,
 ): Promise<boolean> {
   try {
-    await sql.begin(async (tx) => {
+    await withOperationConflictRetry("gateway_usage_settlement", () => sql.begin(async (tx) => {
       // Serialize against admission and revocation. An already-started
       // request still owns a durable usage record after Job termination.
       await lockContinuationBudget(tx as unknown as typeof sql, input.jobId, false);
@@ -773,14 +773,15 @@ async function trySettleGatewayUsage(
              WHERE id = ${input.jobTokenId}`;
         }
       }
-    });
+    }), { context: { jobId: input.jobId, attemptId: input.attemptId } });
     return true;
   } catch (settlementError) {
     // 响应已经可能发送给 Worker，不能把账本写失败变成未处理异常；
     // 事务失败会留下未结算 effect，后续 OM 请求因此 fail closed，
     // 同时保留低基数指标和脱敏错误日志，不能假装账本已成功。
     inc("deepsonar_usage_ledger_write_failures_total", { source: input.source });
-    console.error(`[gateway] 模型请求结算失败 effect=${input.effectId}:`, settlementError instanceof Error ? settlementError.message : String(settlementError));
+    console.error(`[gateway] 模型请求结算失败 job=${input.jobId} attempt=${input.attemptId} effect=${input.effectId}:`,
+      databaseConflictSummary(settlementError) ?? (settlementError instanceof Error ? settlementError.message : String(settlementError)));
     return false;
   }
 }
@@ -793,7 +794,7 @@ async function trySettleGatewayUsage(
  */
 async function trySettleGatewayNoExternalUsage(input: GatewayUsageLedgerInput): Promise<boolean> {
   try {
-    await sql.begin(async (tx) => {
+    await withOperationConflictRetry("gateway_no_external_usage_settlement", () => sql.begin(async (tx) => {
       await lockContinuationBudget(tx as unknown as typeof sql, input.jobId, false);
       const [effect] = await tx`
         SELECT job_id, effect_kind, status
@@ -851,12 +852,12 @@ async function trySettleGatewayNoExternalUsage(input: GatewayUsageLedgerInput): 
         || settlement.external_effect !== false) {
         throw new Error("gateway no-effect settlement did not close the reservation");
       }
-    });
+    }), { context: { jobId: input.jobId, attemptId: input.attemptId } });
     return true;
   } catch (settlementError) {
     inc("deepsonar_usage_ledger_write_failures_total", { source: input.source });
-    console.error(`[gateway] known no-effect settlement failed effect=${input.effectId}:`,
-      settlementError instanceof Error ? settlementError.message : "unknown settlement error");
+    console.error(`[gateway] known no-effect settlement failed job=${input.jobId} attempt=${input.attemptId} effect=${input.effectId}:`,
+      databaseConflictSummary(settlementError) ?? (settlementError instanceof Error ? settlementError.message : "unknown settlement error"));
     return false;
   }
 }

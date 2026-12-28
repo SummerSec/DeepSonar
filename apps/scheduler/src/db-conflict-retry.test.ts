@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import {
   DB_CONFLICT_MAX_ATTEMPTS,
   DatabaseConflictExhaustedError,
+  conflictSqlstateLabel,
   databaseConflictSummary,
   sanitizeTerminalMessage,
   isRetryableDatabaseConflict,
@@ -177,4 +178,53 @@ test("#1314 冲突摘要只认可信 SQLSTATE，没有类别时只脱敏不臆�
   assert.equal(databaseConflictSummary(Object.assign(new Error("x"), { code: "toString" })), null, "不得取继承属性当摘要");
   assert.equal(databaseConflictSummary(Object.assign(new Error("x"), { code: "40001" }))?.includes("40001"), true);
   assert.equal(databaseConflictSummary(Object.assign(new Error("x"), { code: "55P03" }))?.includes("55P03"), true);
+});
+
+test("#1951 conflict retry correlates Job/Attempt/Canvas context and unwraps cause SQLSTATE", async (t) => {
+  const warnings: unknown[][] = [];
+  t.mock.method(console, "warn", (...args: unknown[]) => { warnings.push(args); });
+  assert.equal(conflictSqlstateLabel({ code: "XX000", cause: conflict("40P01") }), "40P01");
+  assert.equal(conflictSqlstateLabel({ code: "23505" }), "unknown");
+
+  let calls = 0;
+  const result = await withOperationConflictRetry("ctx_probe", async () => {
+    calls += 1;
+    if (calls === 1) throw { code: "XX000", cause: conflict("55P03") };
+    return "ok";
+  }, {
+    sleep: async () => {},
+    context: { jobId: "job-1951", attemptId: "att-1951", canvasId: "canvas-1951" },
+  });
+  assert.equal(result, "ok");
+  assert.equal(calls, 2);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(warnings[0]?.[1], {
+    operation: "ctx_probe",
+    code: "55P03",
+    attempt: 1,
+    exhausted: false,
+    jobId: "job-1951",
+    attemptId: "att-1951",
+    canvasId: "canvas-1951",
+  });
+
+  // Static contract guards for #1951 hot paths and canvas triggers.
+  const attemptLease = readFileSync(new URL("./attempt-lease.ts", import.meta.url), "utf8");
+  const toolActivity = readFileSync(new URL("./domains/job-lifecycle/tool-call-activity.ts", import.meta.url), "utf8");
+  const gateway = readFileSync(new URL("./gateway.ts", import.meta.url), "utf8");
+  const canvasUpdates = readFileSync(new URL("./canvas-updates.ts", import.meta.url), "utf8");
+  const schema = readFileSync(new URL("../../../database/schema.sql", import.meta.url), "utf8");
+
+  assert.match(attemptLease, /withOperationConflictRetry\(\s*"attempt_lease_renewal"/u);
+  assert.match(toolActivity, /withOperationConflictRetry\(\s*"persist_runtime_activity"/u);
+  assert.match(gateway, /withOperationConflictRetry\(\s*"gateway_usage_settlement"/u);
+  assert.match(gateway, /withOperationConflictRetry\(\s*"gateway_no_external_usage_settlement"/u);
+  assert.match(canvasUpdates, /ORDER BY id FOR NO KEY UPDATE NOWAIT/u);
+  assert.match(canvasUpdates, /AND NOT cancel_requested FOR NO KEY UPDATE NOWAIT/u);
+
+  const triggerMatch = schema.match(/CREATE OR REPLACE FUNCTION deepsonar_canvas_record_change[\s\S]*?CREATE TRIGGER canvas_nodes_revision_change/u);
+  assert.ok(triggerMatch, "canvas revision trigger functions must exist");
+  assert.doesNotMatch(triggerMatch[0], /PERFORM 1 FROM canvases WHERE id = [^;]+FOR UPDATE(?:\s+NOWAIT)?;/u,
+    "canvas revision triggers must use FOR NO KEY UPDATE instead of FOR UPDATE to prevent 40P01 upgrades");
+  assert.match(triggerMatch[0], /FOR NO KEY UPDATE NOWAIT;/u);
 });
