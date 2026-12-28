@@ -116,20 +116,23 @@ test("Fact 筛选 key 只随内容变化，不随新数组引用变化", () => {
   assert.equal(factPageFilterKey(tabOnly), factPageFilterKey(factOpen), "tab/fact 深链不得扰动轮询 key");
 });
 
-test("Fact 轮询 interval 依赖稳定筛选 key，不把每渲染新建的数组放进 useEffect", () => {
+test("Fact 轮询依赖稳定筛选 key，并使用串行非重叠轮询而非固定 setInterval", () => {
   const page = source("pages/TaskCanvasPage.tsx");
+  const pollingHelper = source("workbench-report-polling.ts");
   assert.match(page, /const factFilterKey = factPageFilterKey\(readFactPageFilters\(searchParams\)\)/);
   assert.match(page, /const factFilters = useMemo\(/);
   assert.match(page, /\[canvasId, factFilterKey, factsRefresh\]/);
-  const effectStart = page.indexOf("const tick = async () => {");
+  const effectStart = page.indexOf("startWorkbenchFactsPolling({");
   const effectEnd = page.indexOf("[canvasId, factFilterKey, factsRefresh]");
   assert.ok(effectStart >= 0 && effectEnd > effectStart, "找不到 facts 轮询 effect");
   const effect = page.slice(effectStart, effectEnd);
-  assert.match(effect, /window\.setInterval\(\(\) => void tick\(\), 5000\)/);
+  assert.doesNotMatch(effect, /setInterval/);
   assert.doesNotMatch(effect, /factFilters\.evidence_kind,/);
   assert.doesNotMatch(effect, /factFilters\.finding_id,/);
   assert.doesNotMatch(effect, /factFilters\.job_id,/);
   assert.doesNotMatch(effect, /factFilters\.verification_status,/);
+  assert.match(pollingHelper, /export function startWorkbenchFactsPolling\(/);
+  assert.match(pollingHelper, /startSequentialPolling\(/);
 });
 
 test("Fact 与 Finding 人工动作发送画布作用域路径和严格请求体", async () => {

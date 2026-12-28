@@ -25,6 +25,13 @@ import {
   type TaskReport,
 } from "../api";
 import { useAuth } from "../auth";
+import { getAuthGeneration } from "../auth-session";
+import {
+  accessDeniedMessage,
+  isAccessDeniedError,
+  startWorkbenchFactsPolling,
+  startWorkbenchReportSummaryPolling,
+} from "../workbench-report-polling";
 import { canEditTaskIntent, taskIntentContentFromTarget, taskScopeEntriesFromTarget } from "../task-intent";
 import { CanvasView } from "../CanvasView";
 import { ResearchMapModeBar, SurfaceTreeView, readResearchMapMode, writeResearchMapMode, type ResearchMapMode } from "../canvas/SurfaceTreeView";
@@ -227,6 +234,7 @@ export function TaskCanvasPage() {
   const [error, setError] = useState<string | null>(null);
   const { message, kind, flash, clear } = useOperationFeedback(`${projectId}:${canvasId}`);
   const [taskReport, setTaskReport] = useState<TaskReport | null>(null);
+  const [taskReportError, setTaskReportError] = useState<string | null>(null);
   const [findingTrace, setFindingTrace] = useState<FindingTrace | null>(null);
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerNode, setComposerNode] = useState<CanvasNode | null>(null);
@@ -234,6 +242,7 @@ export function TaskCanvasPage() {
   const [composerCanvasId, setComposerCanvasId] = useState<string | null>(null);
   const [ignoreBusyId, setIgnoreBusyId] = useState<string | null>(null);
   const prefUserKey = humanInterventionUiPrefUserKey(me);
+  const reportAuthScopeKey = `${prefUserKey}:${getAuthGeneration()}`;
   const jobsPage = useCursorPageLoad(JSON.stringify([projectId, canvasId, prefUserKey]));
   const refreshJobsRef = useRef<() => void>(() => {});
   const scopedNodes = useMemo(() => nodesCanvasId === canvasId ? nodes : [], [canvasId, nodes, nodesCanvasId]);
@@ -277,6 +286,7 @@ export function TaskCanvasPage() {
     setNodes([]);
     setNodesCanvasId(null);
     setTaskReport(null);
+    setTaskReportError(null);
     setConvergence(null);
     setError(null);
     setComposerOpen(false);
@@ -316,39 +326,21 @@ export function TaskCanvasPage() {
 
   useEffect(() => {
     if (!projectId || !canvasId) return;
-    let stop = false;
-    let seq = 0;
-    let controller: AbortController | null = null;
-    const tick = () => {
-      controller?.abort();
-      const nextController = new AbortController();
-      controller = nextController;
-      const currentSeq = ++seq;
-      api.projectReports(projectId, { canvas_id: canvasId }, nextController.signal)
-        .then((aggregation) => {
-          if (!stop && currentSeq === seq && !nextController.signal.aborted) {
-            setTaskReport(aggregation.tasks[0]?.task_reports[0] ?? null);
-          }
-        })
-        .catch(() => {
-          if (!stop && currentSeq === seq && !nextController.signal.aborted) setTaskReport(null);
-        });
-    };
-    tick();
-    const timer = window.setInterval(tick, 5000);
-    return () => {
-      stop = true;
-      seq += 1;
-      controller?.abort();
-      window.clearInterval(timer);
-    };
-  }, [projectId, canvasId]);
+    return startWorkbenchReportSummaryPolling({
+      projectId,
+      canvasId,
+      authScopeKey: reportAuthScopeKey,
+      onReport: setTaskReport,
+      onError: setTaskReportError,
+      onAccessDenied: (msg) => {
+        setTaskReport(null);
+        setTaskReportError(msg);
+      },
+    });
+  }, [projectId, canvasId, reportAuthScopeKey]);
 
   useEffect(() => {
     if (!canvasId) return;
-    let stop = false;
-    let seq = 0;
-    let controller: AbortController | null = null;
     factsGenRef.current += 1;
     setFacts([]);
     setFactsCursor(null);
@@ -357,20 +349,16 @@ export function TaskCanvasPage() {
     setFactsLoading(true);
     setFactsError(null);
     paginationRef.current.facts = null;
-    const tick = async () => {
-      controller?.abort();
-      const nextController = new AbortController();
-      controller = nextController;
-      const currentSeq = ++seq;
-      try {
-        const page = await api.factsPage(canvasId, {
-          verification_status: factFilters.verification_status || undefined,
-          evidence_kind: factFilters.evidence_kind || undefined,
-          finding_id: factFilters.finding_id || undefined,
-          job_id: factFilters.job_id || undefined,
-          limit: 50,
-        }, nextController.signal);
-        if (stop || currentSeq !== seq || nextController.signal.aborted) return;
+    const stopPolling = startWorkbenchFactsPolling({
+      canvasId,
+      query: {
+        verification_status: factFilters.verification_status || undefined,
+        evidence_kind: factFilters.evidence_kind || undefined,
+        finding_id: factFilters.finding_id || undefined,
+        job_id: factFilters.job_id || undefined,
+        limit: 50,
+      },
+      onPage: (page) => {
         setFacts((before) => mergeRefreshedPage(page.items, before));
         setFactsLoading(false);
         setFactsError(null);
@@ -379,21 +367,24 @@ export function TaskCanvasPage() {
           setFactsCursor(paginationRef.current.facts.cursor);
           setFactsHasMore(paginationRef.current.facts.hasMore);
         }
-      } catch (cause) {
-        if (!stop && currentSeq === seq && !nextController.signal.aborted) {
-          setFactsLoading(false);
-          setFactsError(cause instanceof Error ? cause.message : String(cause));
-        }
-      }
-    };
-    void tick();
-    const timer = window.setInterval(() => void tick(), 5000);
+      },
+      onError: (msg) => {
+        setFactsLoading(false);
+        setFactsError(msg);
+      },
+      onAccessDenied: (msg) => {
+        factsGenRef.current += 1;
+        paginationRef.current.facts = null;
+        setFacts([]);
+        setFactsCursor(null);
+        setFactsHasMore(false);
+        setFactsLoading(false);
+        setFactsError(msg);
+      },
+    });
     return () => {
-      stop = true;
-      seq += 1;
-      controller?.abort();
+      stopPolling();
       factsGenRef.current += 1;
-      window.clearInterval(timer);
     };
   }, [canvasId, factFilterKey, factsRefresh]);
 
@@ -452,7 +443,15 @@ export function TaskCanvasPage() {
         onAppend: (next) => { setFacts((before) => appendUniqueRows(before, next.items)); applyFactsPage(next); },
         onReplace: (first) => { setFacts(first.items); applyFactsPage(first); },
         onClearCursor: () => { paginationRef.current.facts = null; setFactsCursor(null); setFactsHasMore(false); },
-        onError: (cause) => setFactsError(cause instanceof Error ? cause.message : String(cause)),
+        onError: (cause) => {
+          if (isAccessDeniedError(cause)) {
+            factsGenRef.current += 1; paginationRef.current.facts = null;
+            setFacts([]); setFactsCursor(null); setFactsHasMore(false); setFactsLoading(false);
+            setFactsError(accessDeniedMessage("facts"));
+            return;
+          }
+          setFactsError(cause instanceof Error ? cause.message : String(cause));
+        },
       });
     } finally {
       if (factsGenRef.current === generation) setFactsLoadingMore(false);
@@ -1271,6 +1270,7 @@ export function TaskCanvasPage() {
               actions={pendingActions}
               trace={trace}
               confirmedFindings={findingsForProjection.filter((finding) => finding.verify_status === "confirmed")}
+              reportError={taskReportError}
               onOpenFinding={(findingId) => setQuery("finding", findingId)}
               onOpenAction={openAction}
               onOpenView={setTab}
@@ -1302,7 +1302,7 @@ export function TaskCanvasPage() {
               <SearchableMultiSelect label="产出 Job" value={factFilters.job_id} onChange={(values) => setFactQuery("job_id", values)} placeholder="全部 Job" options={factJobFilterOptions} />
             </FilterBar>
 
-            {factsError ? (
+            {factsError && facts.length === 0 ? (
               <EmptyState title="事实加载失败" hint={factsError} action={<button type="button" onClick={() => setFactsRefresh((value) => value + 1)} className="rounded-md bg-white/[.06] px-3 py-1.5 text-[11px] text-zinc-300 ring-1 ring-white/[.1]">重新加载</button>} />
             ) : factsLoading ? (
               <div className="p-8 text-center font-mono text-[12px] text-zinc-600">正在加载事实…</div>
@@ -1310,6 +1310,12 @@ export function TaskCanvasPage() {
               <EmptyState title="没有匹配的事实" />
             ) : (
               <>
+                {factsError && (
+                  <div role="alert" className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-[var(--badge-failed)]">
+                    <span>事实刷新失败（已保留上次数据）：{factsError}</span>
+                    <button type="button" onClick={() => setFactsRefresh((value) => value + 1)} className="rounded-md bg-white/[.06] px-2.5 py-1 text-[11px] text-zinc-200 ring-1 ring-white/[.1]">重新加载</button>
+                  </div>
+                )}
                 <FactEvidenceTable facts={facts} onOpenFact={(id) => setFactQuery("fact", id)}
                   onOpenFinding={(id) => setQuery("finding", id)} onOpenJob={(id) => setQuery("job", id)} />
                 {factsHasMore && (

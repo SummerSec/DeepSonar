@@ -2352,16 +2352,17 @@ async function get<T>(
   return parseValidatedJson<T>(res, path);
 }
 
-async function getTaskReport(path: string): Promise<TaskReport> {
-  const res = await authFetch(path);
+async function getTaskReport(path: string, signal?: AbortSignal): Promise<TaskReport> {
+  const res = await authFetch(path, signal ? { signal } : undefined);
   if (!res.ok) {
     const body = await readOptionalJsonRecord(res);
     if (res.status === 404) {
       try {
-        const availability = await get<TaskReportAvailability>(`${path}/availability`);
+        const availability = await get<TaskReportAvailability>(`${path}/availability`, signal);
         throw new TaskReportUnavailableError(availability);
       } catch (availabilityError) {
         if (availabilityError instanceof TaskReportUnavailableError) throw availabilityError;
+        if (signal?.aborted) throw availabilityError;
         if (
           body &&
           "reason" in body &&
@@ -2373,7 +2374,10 @@ async function getTaskReport(path: string): Promise<TaskReport> {
       }
     }
     const { detail } = extractJsonErrorDetail(body);
-    throw new Error(detail ? `${path} -> ${res.status}: ${detail}` : `${path} -> ${res.status}`);
+    throw Object.assign(
+      new Error(detail ? `${path} -> ${res.status}: ${detail}` : `${path} -> ${res.status}`),
+      { status: res.status },
+    );
   }
   return parseValidatedJsonRecord<TaskReport>(res, path, isTaskReportShape, "任务报告对象");
 }
@@ -3217,7 +3221,7 @@ export const api = {
   ) =>
     send<RoleConfigView>("POST", `/role-configs/${roleConfigId}/reset-instructions`, body),
   /** 任务报告（§8）：404 返回服务端完成门阻塞原因 */
-  canvasReport: (canvasId: string) => getTaskReport(`/canvases/${canvasId}/report`),
+  canvasReport: (canvasId: string, signal?: AbortSignal) => getTaskReport(`/canvases/${canvasId}/report`, signal),
   canvasReports: (canvasId: string) => get<TaskReport[]>(`/canvases/${canvasId}/reports`),
   projectReports: (projectId: string, opts?: { canvas_id?: string; range?: ListTimeRange }, signal?: AbortSignal) =>
     get<ProjectReportAggregation>(`/projects/${projectId}/reports${qs({ canvas_id: opts?.canvas_id, ...opts?.range })}`, signal),
