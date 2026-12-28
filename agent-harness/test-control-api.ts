@@ -181,6 +181,7 @@ assert.deepEqual(restrictedTools, [
   "get_knowledge_receipt",
   "list_available_roles",
   "list_available_runtime_images",
+  "submit_runtime_tool_request",
   "list_available_agent_clis",
   "list_available_providers",
   "list_available_skill_sources",
