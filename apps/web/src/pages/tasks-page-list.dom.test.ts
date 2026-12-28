@@ -180,6 +180,12 @@ async function mountTasksPage(options: {
     await act(async () => button.click());
     return button;
   };
+  const clickAttentionAll = async () => {
+    const button = [...container.querySelectorAll<HTMLButtonElement>(".attn-bar button")]
+      .find((node) => node.textContent?.trim() === "全部任务");
+    assert.ok(button, "attention bar 全部任务 button exists");
+    await act(async () => button.click());
+  };
   const pollGoalBar = () => act(async () => {
     for (const callback of [...goalPolls.values()]) callback();
     await Promise.resolve();
@@ -196,7 +202,7 @@ async function mountTasksPage(options: {
   };
   return {
     dom, container, requests, polls, navigate: (to: string) => act(async () => navigate(to)),
-    text, statsGroup, counters, cardTitles, request, poll, pollGoalBar, select, clickButton, cleanup,
+    text, statsGroup, counters, cardTitles, request, poll, pollGoalBar, select, clickButton, clickAttentionAll, cleanup,
     detailCalls: () => detailCalls,
   };
 }
@@ -298,6 +304,7 @@ test("#1821 未收尾按最近结束的运行筛选，刷新后移除已恢复�
       canvas("正常空画布", 0),
     ]));
     assert.match(env.text(), /运行失联/);
+    await env.clickAttentionAll();
     const delivered = [...env.container.querySelectorAll("article")].find(card => card.textContent.includes("已有报告"));
     assert.ok(delivered);
     assert.doesNotMatch(delivered.textContent, /等待范围解析/);
@@ -877,6 +884,7 @@ test("#1821 已启动后失败/失联/超时且无后续工作的任务卡片主
     ];
 
     await act(async () => env.request().resolve(samples));
+    await env.clickAttentionAll();
 
     const badgeByTitle = new Map<string, { text: string; title: string }>();
     for (const article of env.container.querySelectorAll("article")) {

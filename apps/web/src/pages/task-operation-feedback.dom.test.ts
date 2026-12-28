@@ -94,7 +94,7 @@ async function setup(context: TestContext, projects: Project[] = [], task: Canva
   });
   await act(async () => {
     toastRoot.render(createElement(ToastHost));
-    root.render(createElement(MemoryRouter, { initialEntries: ["/projects/A/tasks"] },
+    root.render(createElement(MemoryRouter, { initialEntries: ["/projects/A/tasks?task_view=all"] },
       createElement(AuthProvider, null, createElement(ConfirmDialogProvider, null,
         createElement(Routes, null, createElement(Route, { path: "/projects/:projectId/tasks", element: createElement(Page) }))))));
   });
@@ -112,7 +112,7 @@ async function setup(context: TestContext, projects: Project[] = [], task: Canva
   return {
     container, dom, click, archive, unmountPage,
     tick: async (ms: number) => { await act(async () => context.mock.timers.tick(ms)); },
-    switchProject: () => act(async () => navigate("/projects/B/tasks")),
+    switchProject: () => act(async () => navigate("/projects/B/tasks?task_view=all")),
     toasts: () => [...dom.window.document.querySelectorAll(".app-toast")],
   };
 }

@@ -12,6 +12,7 @@ export interface ProjectFindingReportItem {
   title: string;
   severity: string | null;
   verify_status: string;
+  disposition: string;
   report: Record<string, unknown> | null;
 }
 
@@ -59,6 +60,7 @@ export function assembleProjectReports(input: {
     title: string;
     severity: string | null;
     verify_status: string;
+    disposition?: string | null;
     canvas_id: string;
   }[];
   findingReports: readonly (Record<string, unknown> & { finding_id: string; version: number })[];
@@ -85,6 +87,7 @@ export function assembleProjectReports(input: {
       title: finding.title,
       severity: finding.severity,
       verify_status: finding.verify_status,
+      disposition: finding.disposition ?? "open",
       report: latestFindingReport.get(finding.id) ?? null,
     });
     findingsByCanvas.set(finding.canvas_id, list);
@@ -145,7 +148,7 @@ export async function listProjectReports(
         ${generated}
       ORDER BY canvas_id, version DESC`,
     sql`
-      SELECT f.id, f.title, f.severity, f.verify_status, j.canvas_id, f.created_at
+      SELECT f.id, f.title, f.severity, f.verify_status, f.disposition, j.canvas_id, f.created_at
       FROM findings f
       JOIN jobs j ON j.id = f.job_id
       WHERE f.project_id = ${projectId}
@@ -188,6 +191,7 @@ export async function listProjectReports(
         title: String(row.title),
         severity: (row.severity as string | null) ?? null,
         verify_status: String(row.verify_status),
+        disposition: typeof row.disposition === "string" ? row.disposition : "open",
         canvas_id: String(row.canvas_id),
       })),
       findingReports: findingReports.map((row) => ({
