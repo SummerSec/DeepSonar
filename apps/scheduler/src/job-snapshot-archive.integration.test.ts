@@ -49,14 +49,24 @@ if (!testDatabaseUrl) {
       assert.equal(String(a?.status), "failed", "首个终态应落库");
       assert.equal((await archived())?.sha256, hashJobSnapshot(first), "归档哈希必须等于冻结快照");
 
-      // B：换配置后再次终态，归档刷新为最新快照，不保留旧 A。
+      // B：换配置后再次终态（保持 failed 以便后续 C/D 合法切回 running 验证回滚），归档刷新为最新快照，不保留旧 A。
       await sql`UPDATE jobs SET status = 'running' WHERE id = ${jobId}`;
       const second = { model: "gpt-b", credential_id: randomUUID() };
       await sql`UPDATE jobs SET agent_snapshot_json = ${sql.json(second as never)} WHERE id = ${jobId}`;
-      const b = await app.transitionJob(jobId, "succeeded");
-      assert.equal(String(b?.status), "succeeded");
+      const b = await app.transitionJob(jobId, "failed");
+      assert.equal(String(b?.status), "failed");
       assert.equal((await archived())?.sha256, hashJobSnapshot(second), "换配置后归档必须更新为最新快照");
       assert.deepEqual((await archived())?.snapshot, second, "归档内容必须是最新快照，而不是旧 A");
+
+      // B2：独立 Job 验证 succeeded 终态归档，避免触发终态保护阻止后续 C/D 复用 jobId。
+      const succeededJobId = randomUUID();
+      await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
+        VALUES (${succeededJobId}, ${projectId}, ${canvasId}, ${"explore"}, ${"running"}, ${sql.json({})}, ${sql.json(second as never)})`;
+      const b2 = await app.transitionJob(succeededJobId, "succeeded");
+      assert.equal(String(b2?.status), "succeeded");
+      const [succeededArchived] = await sql<{ sha256: string; snapshot: unknown }[]>`SELECT sha256, snapshot FROM job_snapshots WHERE job_id = ${succeededJobId}`;
+      assert.equal(succeededArchived?.sha256, hashJobSnapshot(second), "succeeded 终态归档哈希必须等于冻结快照");
+      assert.deepEqual(succeededArchived?.snapshot, second, "succeeded 终态归档内容必须等于最新快照");
 
       // C：归档写入失败时状态不得先落库。这里直接调用默认适配器（不外包 sql.begin），
       // 由入口自己的事务回滚，才能证明实际入口在归档失败时也把状态退回。

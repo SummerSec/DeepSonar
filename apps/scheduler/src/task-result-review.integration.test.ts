@@ -62,7 +62,7 @@ if (!databaseUrl) {
         const fact = await emit(job, { evidence: [{ kind: "runtime.result", statement: "Scoped parser test matrix output", uri: `jobs/${job.jobId}/${relative}`, sha256 }] });
         return { ...fact, file, bytes };
       };
-      const source = async (kind: TaskResultProposal["kind"] = "delivery", limitations?: string[]) => {
+      const source = async (kind: TaskResultProposal["kind"] = "delivery", limitations?: string[], finalStatus: "succeeded" | "failed" = "succeeded") => {
         const projectId = randomUUID(), canvasId = randomUUID(), jobId = randomUUID();
         await sql`INSERT INTO projects(id,name,config_json) VALUES(${projectId},'task result fixture',${sql.json({ rules: { hubEnabled: false }, enabled_credential_ids: [] })})`;
         await sql`INSERT INTO canvases(id,project_id,title,target_json) VALUES(${canvasId},${projectId},'Task result fixture',${sql.json({ task_contract: contract, network_policy: { allow_egress: false } } as never)})`;
@@ -75,7 +75,13 @@ if (!databaseUrl) {
         const proposal: TaskResultProposal = { schema_version: 1, kind, task_contract_sha256: hash, target: "fixture-parser", criterion_ids: criterionIds,
           method: executed ? "Execute the declared malformed-input matrix" : "Execution could not start", observed: executed ? "No specified crash observed in the scoped test matrix" : "No test execution occurred",
           limitations: limitations ?? (executed ? [] : ["Required fixture unavailable"]), evidence_refs: evidence ? [evidence.factId] : [] };
-        const result = await emit(maker, { task_result: proposal }); await finish(maker);
+        const result = await emit(maker, { task_result: proposal });
+        if (finalStatus === "failed") {
+          await sql`UPDATE job_attempts SET status='failed',phase='terminal' WHERE id=${maker.attemptId}`;
+          await sql`UPDATE jobs SET status='failed' WHERE id=${maker.jobId}`;
+        } else {
+          await finish(maker);
+        }
         const token = generateToken(); await sql`INSERT INTO api_tokens(name,project_id,token_prefix,token_hash,scopes)
           VALUES('result reviewer',${projectId},${token.prefix},${token.hash},${["tasks:write", "tasks:read", "jobs:control"]})`;
         const request = { schema_version: 1, fact_id: result.factId, candidate_artifact_id: result.artifactId, task_contract_sha256: hash, criterion_ids: criterionIds };
@@ -245,9 +251,7 @@ if (!databaseUrl) {
         assert.ok(report.task_results?.[0].gaps.includes("task_result_not_reviewable")); assert.equal(report.goal_assessment, "blocked");
       });
       for (const kind of ["blocked", "not_executed"] as const) await t.test(`failed ${kind} declaration retains bounded limitations and execution provenance`, async () => {
-        const candidate = await source(kind, ["Required fixture unavailable: " + "x".repeat(300)]);
-        await sql`UPDATE jobs SET status='failed' WHERE id=${candidate.jobId}`;
-        await sql`UPDATE job_attempts SET status='failed' WHERE id=${candidate.attemptId}`;
+        const candidate = await source(kind, ["Required fixture unavailable: " + "x".repeat(300)], "failed");
         const report = await loadTaskOutcomeReport(sql, candidate.canvasId, candidate.projectId), item = report.task_results![0];
         assert.equal(item.kind, kind); assert.equal(item.assessment, "blocked");
         assert.equal(item.source_job_id, candidate.jobId); assert.equal(item.source_attempt_id, candidate.attemptId);
@@ -376,10 +380,12 @@ if (!databaseUrl) {
       });
       await t.test("truncated task-result source scan cannot retain an otherwise positive task assessment", async () => {
         const candidate = await source(); await evaluate(candidate);
-        await sql`UPDATE jobs SET status='running' WHERE id=${candidate.jobId}`;
-        await sql`UPDATE job_attempts SET status='active' WHERE id=${candidate.attemptId}`;
-        for (let index = 0; index < 100; index++) await emit(candidate, { task_result: { ...candidate.proposal, observed: `Additional scoped observation ${index}` } });
-        await finish(candidate);
+        const extraJobId = randomUUID();
+        await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json,payload_json) VALUES(${extraJobId},${candidate.projectId},${candidate.canvasId},'audit','pending',${sql.json(snapshot as never)},'{}'::jsonb)`;
+        await sql`INSERT INTO canvas_nodes(canvas_id,job_id,node_type,title,status) VALUES(${candidate.canvasId},${extraJobId},'intent','fixture','pending')`;
+        const extra = await start(extraJobId, candidate.projectId, candidate.canvasId);
+        for (let index = 0; index < 100; index++) await emit(extra, { task_result: { ...candidate.proposal, observed: `Additional scoped observation ${index}` } });
+        await finish(extra);
         const report = await loadTaskOutcomeReport(sql, candidate.canvasId, candidate.projectId);
         assert.equal(report.truncated, true); assert.equal(report.task_results?.length, 100);
         assert.ok(report.gaps.includes("task_result_projection_truncated"));
