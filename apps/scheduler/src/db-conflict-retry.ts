@@ -24,11 +24,18 @@ export function isRetryableDatabaseConflict(error: unknown): boolean {
   return record.cause ? isRetryableDatabaseConflict(record.cause) : false;
 }
 
+export type DatabaseConflictContext = {
+  jobId?: string | null;
+  attemptId?: string | null;
+  canvasId?: string | null;
+};
+
 export type DatabaseConflictRetryOptions = {
   attempts?: number;
   baseDelayMs?: number;
   sleep?: (ms: number) => Promise<void>;
   onConflict?: (error: unknown, attempt: number) => void;
+  context?: DatabaseConflictContext;
 };
 
 export class DatabaseConflictExhaustedError extends Error {
@@ -124,9 +131,23 @@ export function sanitizeTerminalMessage(message: string, error: unknown): string
   return message.replace(DRIVER_IDENTIFIER_RE, (_match, word: string) => `${word} N`);
 }
 
-function sqlstateLabel(error: unknown): string {
-  const code = (error as { code?: unknown } | null)?.code;
-  return typeof code === "string" && SQLSTATE_LABEL_CODES.has(code) ? code : "unknown";
+export function conflictSqlstateLabel(error: unknown): string {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && SQLSTATE_LABEL_CODES.has(code)) return code;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return "unknown";
+}
+
+function compactConflictContext(context?: DatabaseConflictContext): Record<string, string> {
+  if (!context) return {};
+  const fields: Record<string, string> = {};
+  if (context.jobId) fields.jobId = context.jobId;
+  if (context.attemptId) fields.attemptId = context.attemptId;
+  if (context.canvasId) fields.canvasId = context.canvasId;
+  return fields;
 }
 
 /**
@@ -145,14 +166,15 @@ export async function withOperationConflictRetry<T>(
   options: DatabaseConflictRetryOptions = {},
 ): Promise<T> {
   const attempts = Math.max(1, Math.trunc(options.attempts ?? DB_CONFLICT_MAX_ATTEMPTS));
+  const contextFields = compactConflictContext(options.context);
   return withDatabaseConflictRetry(run, {
     ...options,
     onConflict(error, attempt) {
-      const labels = { operation, code: sqlstateLabel(error) };
+      const labels = { operation, code: conflictSqlstateLabel(error) };
       inc("deepsonar_database_conflict_retries_total", labels);
       const exhausted = attempt === attempts;
       if (exhausted) inc("deepsonar_database_conflict_exhausted_total", labels);
-      console.warn("[db-conflict] recoverable conflict", { ...labels, attempt, exhausted });
+      console.warn("[db-conflict] recoverable conflict", { ...labels, attempt, exhausted, ...contextFields });
       options.onConflict?.(error, attempt);
     },
   });

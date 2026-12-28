@@ -14,6 +14,7 @@ if (testDatabaseUrl) {
 
     const { migrate, sql } = await import("./db.js");
     const { ingestEvent } = await import("./core.js");
+    const { DatabaseConflictExhaustedError } = await import("./db-conflict-retry.js");
     await migrate();
 
     const projectId = randomUUID();
@@ -75,8 +76,11 @@ if (testDatabaseUrl) {
       const rejectedId = randomUUID();
       await assert.rejects(
         ingestEvent(jobId, { v: 1, event_id: rejectedId, type: "progress", payload: { message: "never lands" } }, attemptId),
-        (error: unknown) => (error as { code?: unknown })?.code === "40001",
-        "耗尽时必须把数据库冲突原样抛出（可诊断），而不是静默成功",
+        (error: unknown) =>
+          error instanceof DatabaseConflictExhaustedError
+          && error.code === "DATABASE_CONFLICT_EXHAUSTED"
+          && (error.cause as { code?: unknown } | undefined)?.code === "40001",
+        "耗尽时必须抛出 DatabaseConflictExhaustedError 并保留底层 40001 序列化冲突原因，而不是静默成功",
       );
       const conflicts = await sql`SELECT last_value::int AS n FROM test_ingest_conflict_seq`;
       assert.equal(Number(conflicts[0]?.n ?? 0), 3, "冲突次数必须恰好 3 次：重试只应有一层");

@@ -798,3 +798,116 @@ test("#1944 SkillObservabilityPanel 支持首屏 4 步骨架、25 项分批展�
   assert.match(dom.window.document.body.textContent ?? "", /无权查看项目技能统计/u);
   assert.doesNotMatch(dom.window.document.body.textContent ?? "", /当前范围暂无 Skill 记录/u);
 });
+
+test("#1944 SkillObservabilityPanel 首屏请求 core，折叠零明细请求，展开按需加载并隔离 503 重试与 401/403 整页清空", async (context) => {
+  const { dom, root, flush } = await withDom(context);
+  const { SkillObservabilityPanel } = await import("./SkillObservabilityPanel");
+
+  const coreQueries: Array<{ section?: string }> = [];
+  let detailsCalls = 0;
+  let detailsMode: "empty" | "503" | "ok" | "401" = "503";
+
+  await act(async () => {
+    root.render(
+      createElement(SkillObservabilityPanel, {
+        projectId: BASE_SUMMARY.project_id,
+        loadFn: async (_pid, q) => {
+          coreQueries.push(q);
+          return {
+            ...BASE_SUMMARY,
+            loaded_sections: { core: true, skill_items: true, platform_api: false },
+            platform_api_summary: [],
+          };
+        },
+        loadDetailsFn: async () => {
+          detailsCalls += 1;
+          if (detailsMode === "503") {
+            throw new SkillObservabilityHttpError(503, "UNAVAILABLE", "down");
+          }
+          if (detailsMode === "401") {
+            throw new SkillObservabilityHttpError(401, "UNAUTHORIZED", "unauth");
+          }
+          return {
+            scope: "project" as const,
+            project_id: BASE_SUMMARY.project_id,
+            sampling_snapshot_at: "2026-12-28T08:00:00.000Z",
+            filters: BASE_SUMMARY.filters,
+            loaded_sections: { core: false, skill_items: false, platform_api: true },
+            platform_api_summary: detailsMode === "empty"
+              ? []
+              : [
+                {
+                  operation: "emit_progress",
+                  total_calls: 7,
+                  ok_calls: 6,
+                  denied_calls: 0,
+                  error_calls: 1,
+                  avg_duration_ms: 42,
+                  last_called_at: "2026-12-28T08:00:00.000Z",
+                },
+              ],
+            data_notes: detailsMode === "ok" ? ["明细额外口径说明"] : [],
+          };
+        },
+      }),
+    );
+  });
+  await flush();
+
+  // 1) 首屏只发 section=core，折叠状态下零明细请求
+  assert.equal(coreQueries[0]?.section, "core");
+  assert.equal(detailsCalls, 0);
+
+  // 2) 首次展开触发 section=details，503 仅在展开区降级，保留核心漏斗
+  const toggleBtn = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleBtn);
+  await act(async () => { toggleBtn.click(); });
+  await flush();
+  assert.equal(detailsCalls, 1);
+  assert.match(dom.window.document.body.textContent ?? "", /平台接口明细暂不可用（未知）/u);
+  assert.match(dom.window.document.body.textContent ?? "", /1 \/ 1867/u, "明细失败不得抹掉核心统计");
+
+  // 3) 重试明细成功（空记录显式文案）
+  detailsMode = "empty";
+  const retryBtn = [...dom.window.document.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "重试明细",
+  );
+  assert.ok(retryBtn);
+  await act(async () => { retryBtn.click(); });
+  await flush();
+  assert.equal(detailsCalls, 2);
+  assert.match(dom.window.document.body.textContent ?? "", /当前范围暂无平台接口调用记录/u);
+
+  // 4) 刷新重置明细状态，再展开拉取非空明细并合并额外口径说明
+  detailsMode = "ok";
+  await act(async () => {
+    const refreshBtn = [...dom.window.document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      (b.textContent ?? "").includes("刷新统计"),
+    );
+    refreshBtn?.click();
+  });
+  await flush();
+  const toggleAfterRefresh = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleAfterRefresh && toggleAfterRefresh.getAttribute("aria-expanded") === "false");
+  await act(async () => { toggleAfterRefresh.click(); });
+  await flush();
+  assert.equal(detailsCalls, 3);
+  assert.match(dom.window.document.body.textContent ?? "", /汇报进度/u);
+  assert.match(dom.window.document.body.textContent ?? "", /42ms/u);
+  assert.match(dom.window.document.body.textContent ?? "", /明细额外口径说明/u);
+
+  // 5) 切换时间范围并展开触发 401 -> 立即清空整页统计
+  detailsMode = "401";
+  const weekBtn = [...dom.window.document.querySelectorAll<HTMLButtonElement>(".so-seg-btn")].find(
+    (b) => b.textContent === "近 7 天",
+  );
+  assert.ok(weekBtn);
+  await act(async () => { weekBtn.click(); });
+  await flush();
+  const toggleAgain = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleAgain);
+  await act(async () => { toggleAgain.click(); });
+  await flush();
+  assert.match(dom.window.document.body.textContent ?? "", /无权查看项目技能统计/u);
+  assert.doesNotMatch(dom.window.document.body.textContent ?? "", /1867/u);
+});

@@ -235,7 +235,8 @@ export async function resolveReportCitations(
   if (proposal.report_version !== payload.report_version) invalid("报告版本不符，请使用本次报告作业的 report_version。");
   const ids = proposal.assets.map(item => item.version_id);
   if (new Set(ids).size !== ids.length) invalid("同一版本只能引用一次，请删除重复的 version_id。");
-  const [report] = payload.kind === "finding_report"
+  const isFindingReport = payload.kind === "finding_report";
+  const [report] = isFindingReport
     ? await db`SELECT input_uri,input_sha256,version FROM finding_reports
         WHERE report_job_id=${jobId} AND project_id=${job.project_id} AND canvas_id=${job.canvas_id}
           AND finding_id=${job.finding_id} AND id=${payload.finding_report_id as string} AND version=${proposal.report_version}
@@ -287,7 +288,16 @@ export async function resolveReportCitations(
     FROM job_shared_asset_versions j JOIN shared_asset_versions v ON v.id=j.version_id AND v.content_sha256=j.content_sha256
     JOIN shared_assets a ON a.id=v.asset_id WHERE j.job_id=${jobId} AND j.version_id=ANY(${ids}::uuid[])
       AND (a.scope_type='platform' OR (a.project_id=${job.project_id} AND
-           (a.scope_type='project' OR (a.scope_type='finding' AND a.finding_id=${job.finding_id}))))`;
+           (a.scope_type='project' OR (a.scope_type='finding' AND ${isFindingReport
+             ? db`a.finding_id=${job.finding_id}`
+             : db`EXISTS (
+               SELECT 1
+               FROM findings f
+               JOIN jobs fj ON fj.id = f.job_id
+               WHERE f.id = a.finding_id
+                 AND f.project_id = ${job.project_id}
+                 AND fj.canvas_id = ${job.canvas_id}
+             )`}))))`;
   return proposal.assets.map(item => {
     const row = rows.find(v => v.id === item.version_id);
     const snapshot = selected.find(v => v.version_id === item.version_id);

@@ -1571,7 +1571,8 @@ export function createEventIngestionSideEffectApplication(
       };
       await tx`
       UPDATE canvas_nodes SET body_json = body_json || ${tx.json({ last_progress: p })}, updated_at = now()
-      WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent"]})`;
+      WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent"]})
+        AND (${job.canvas_id ?? null}::text IS NULL OR canvas_id = ${job.canvas_id ?? null})`;
       await tx`
         UPDATE jobs
         SET heartbeat_at = now()

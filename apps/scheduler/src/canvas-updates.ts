@@ -283,19 +283,20 @@ export async function forwardCanvasEvent(raw: string): Promise<void> {
     let planned: { id: string; targetRole: string | null } | null;
     try {
       // 仅重试发送前的纯 SQL 事务。先锁 Canvas、按 id 排序的 Job、订阅绑定的
-      // Attempt，再插入带外键的广播行，避免先持有外键共享锁再升级行锁。
+      // Attempt，再插入带外键的广播行；对 Job/Attempt 使用 NOWAIT，避免持有
+      // Canvas 锁时长时间阻塞并把锁冲突立即交给有界重试（55P03）。
       planned = await withOperationConflictRetry("canvas_broadcast_intent", () => sql.begin(async (tx) => {
         const [canvas] = await tx`SELECT id FROM canvases WHERE id = ${canvasId} FOR KEY SHARE`;
         if (!canvas) return null;
         const jobs = await tx`
           SELECT id, type, status, agent_snapshot_json->'name' AS role_name, agent_snapshot_json->'role_kind' AS role_kind FROM jobs
           WHERE canvas_id = ${canvas.id} AND id IN (${node.job_id}, ${jobId})
-          ORDER BY id FOR NO KEY UPDATE`;
+          ORDER BY id FOR NO KEY UPDATE NOWAIT`;
         const target = jobs.find(job => job.id === jobId);
         if (jobs.length !== 2 || !target || !["claimed", "provisioning", "running", "waiting_human"].includes(target.status)) return null;
         const [attempt] = await tx`
           SELECT attempt_no FROM job_attempts WHERE job_id = ${jobId} AND id = ${attemptId}
-            AND status = 'active' AND NOT cancel_requested FOR NO KEY UPDATE`;
+            AND status = 'active' AND NOT cancel_requested FOR NO KEY UPDATE NOWAIT`;
         if (!attempt || targets.get(jobId) !== subscription) return null;
         const attemptNo = Number(attempt.attempt_no);
         const targetRole = roleFromSnapshot({ name: target.role_name }, target.type);
@@ -342,7 +343,7 @@ export async function forwardCanvasEvent(raw: string): Promise<void> {
         });
         if (!started) throw new Error("目标 Job 的活动 Attempt 已结束");
         return { id: String(row.id), targetRole };
-      }));
+      }), { context: { jobId, attemptId, canvasId } });
     } catch (error) {
       console.warn("[canvas-update] 无法建立投递意图", {
         ...delivery, stage: "canvas_broadcast_intent", reason: databaseConflictSummary(error) ?? "建账失败，未发送",

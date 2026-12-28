@@ -4,6 +4,7 @@ import test from "node:test";
 import Fastify from "fastify";
 import {
   GlobalSkillObservabilitySummarySchema,
+  SkillObservabilityDetailsSummarySchema,
   SkillObservabilitySummarySchema,
 } from "@deepsonar/shared-types";
 import type { Actor } from "../../auth.js";
@@ -1261,4 +1262,179 @@ test("#1915：字符串化 after_json 历史审计不静默改写或反序列化
   });
   assert.equal(globalObs.platform_api_summary.length, 0);
   assert.ok(globalObs.data_notes.some((line) => line.includes("证据不完整")));
+});
+
+test("#1944 技能观测服务端 section=summary|core|details 分节、跳过平台 API 审计与非法参数拒绝", async () => {
+  const projectId = randomUUID();
+  const jobId = randomUUID();
+  const actor: Actor = {
+    type: "api_token",
+    id: "tok-1944",
+    name: "reader",
+    projectId: null,
+    scopes: ["projects:read"],
+  };
+  const executedAuditParams: unknown[][] = [];
+  let mode: "ok" | "missing" | "throw" = "ok";
+
+  const mockDb = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+    if (mode === "throw") throw new Error("boom");
+    const q = strings.join("?");
+    if (q.includes("FROM projects")) {
+      return mode === "missing" ? [] : [{ id: projectId, name: "支付核心" }];
+    }
+    if (q.includes("FROM skill_sources")) {
+      return [
+        {
+          id: "src-1",
+          name: "Official",
+          official_catalog_version: null,
+          catalog_json: [
+            { id: "sqli-check", name: "SQL 注入", kind: "skill" },
+            { id: "idor-check", name: "越权检测", kind: "skill" },
+          ],
+        },
+      ];
+    }
+    if (q.includes("FROM jobs")) {
+      return [
+        {
+          id: jobId,
+          project_id: projectId,
+          type: "explore",
+          transcript_uri: "evidence://j1",
+          agent_snapshot_json: makeSnapshot({ externalSources: [{ module_count: 2 }] }),
+        },
+      ];
+    }
+    if (q.includes("FROM project_knowledge_usages")) {
+      return [
+        {
+          project_id: projectId,
+          job_id: jobId,
+          attempt_id: "att-1",
+          selector: "src-1:sqli-check",
+          content_sha256: HASH_A,
+          feedback_json: { adopted: false, outcome: "unhelpful" },
+          created_at: "2026-12-28T08:00:00.000Z",
+        },
+      ];
+    }
+    if (q.includes("FROM audit_logs")) {
+      executedAuditParams.push(values);
+      const flatActions = values.flatMap((v) => (Array.isArray(v) ? v : [v]));
+      const hasPlatformApi = q.includes("platform_api.operation_called") || flatActions.includes("platform_api.operation_called");
+      if (q.includes("action = ?") && values.includes("platform_api.operation_called")) {
+        return [
+          {
+            resource_id: jobId,
+            action: "platform_api.operation_called",
+            result: "ok",
+            error_code: null,
+            after_json: { operation: "emit_progress", status_code: 200, duration_ms: 35 },
+            at: "2026-12-28T08:05:00.000Z",
+          },
+        ];
+      }
+      if (hasPlatformApi) {
+        return [
+          {
+            project_id: projectId,
+            resource_id: jobId,
+            action: "platform_api.operation_called",
+            result: "ok",
+            error_code: null,
+            after_json: { operation: "emit_progress", status_code: 200, duration_ms: 35 },
+            at: "2026-12-28T08:05:00.000Z",
+          },
+        ];
+      }
+      return [];
+    }
+    return [];
+  };
+
+  const app = Fastify();
+  app.addHook("onRequest", async (req) => {
+    req.actor = actor;
+  });
+  registerSkillObservabilityRoutes(app, { db: mockDb as never });
+
+  try {
+    // 1) 全局 summary：跳过 platform_api.operation_called，保留 skill_counts 但清空 skill_items / platform_api_summary
+    executedAuditParams.length = 0;
+    const gSummaryRes = await app.inject({ method: "GET", url: "/skill-observability?section=summary" });
+    assert.equal(gSummaryRes.statusCode, 200, gSummaryRes.body);
+    const gSummary = GlobalSkillObservabilitySummarySchema.parse(gSummaryRes.json());
+    assert.deepEqual(gSummary.loaded_sections, { core: true, skill_items: false, platform_api: false });
+    assert.equal(gSummary.skill_items.length, 0);
+    assert.equal(gSummary.platform_api_summary.length, 0);
+    assert.deepEqual(gSummary.skill_counts, {
+      total_count: 2,
+      attention_count: 1,
+      unused_count: 1,
+      pull_errors_count: 0,
+      unhelpful_feedback_count: 1,
+      high_drop_off_count: 0,
+    });
+    assert.equal(
+      executedAuditParams.some((vals) => vals.flat().includes("platform_api.operation_called")),
+      false,
+      "section=summary 不得查询 platform_api.operation_called",
+    );
+
+    // 2) 全局 core：返回 skill_items，仍跳过 platform_api.operation_called
+    executedAuditParams.length = 0;
+    const gCoreRes = await app.inject({ method: "GET", url: "/skill-observability?section=core" });
+    assert.equal(gCoreRes.statusCode, 200, gCoreRes.body);
+    const gCore = GlobalSkillObservabilitySummarySchema.parse(gCoreRes.json());
+    assert.deepEqual(gCore.loaded_sections, { core: true, skill_items: true, platform_api: false });
+    assert.equal(gCore.skill_items.length, 2);
+    assert.equal(gCore.platform_api_summary.length, 0);
+    assert.equal(
+      executedAuditParams.some((vals) => vals.flat().includes("platform_api.operation_called")),
+      false,
+      "section=core 不得查询 platform_api.operation_called",
+    );
+
+    // 3) 全局 details：仅返回 platform_api_summary，不包含虚构 job_counts
+    executedAuditParams.length = 0;
+    const gDetailsRes = await app.inject({ method: "GET", url: "/skill-observability?section=details" });
+    assert.equal(gDetailsRes.statusCode, 200, gDetailsRes.body);
+    const gDetails = SkillObservabilityDetailsSummarySchema.parse(gDetailsRes.json());
+    assert.equal(gDetails.scope, "global");
+    assert.deepEqual(gDetails.loaded_sections, { core: false, skill_items: false, platform_api: true });
+    assert.equal(gDetails.platform_api_summary.length, 1);
+    assert.equal(gDetails.platform_api_summary[0]!.operation, "emit_progress");
+    assert.equal("job_counts" in gDetailsRes.json(), false);
+
+    // 4) 单项目 summary / core / details
+    executedAuditParams.length = 0;
+    const pSummaryRes = await app.inject({ method: "GET", url: `/projects/${projectId}/skill-observability?section=summary` });
+    assert.equal(pSummaryRes.statusCode, 200);
+    const pSummary = SkillObservabilitySummarySchema.parse(pSummaryRes.json());
+    assert.deepEqual(pSummary.loaded_sections, { core: true, skill_items: false, platform_api: false });
+    assert.equal(pSummary.skill_items.length, 0);
+    assert.equal(pSummary.skill_counts?.attention_count, 1);
+
+    const pDetailsRes = await app.inject({ method: "GET", url: `/projects/${projectId}/skill-observability?section=details` });
+    assert.equal(pDetailsRes.statusCode, 200);
+    const pDetails = SkillObservabilityDetailsSummarySchema.parse(pDetailsRes.json());
+    assert.equal(pDetails.scope, "project");
+    assert.equal(pDetails.project_id, projectId);
+    assert.equal(pDetails.platform_api_summary.length, 1);
+
+    // 5) 非法 section -> 400
+    assert.equal((await app.inject({ method: "GET", url: "/skill-observability?section=bad" })).statusCode, 400);
+    assert.equal((await app.inject({ method: "GET", url: `/projects/${projectId}/skill-observability?section=bad` })).statusCode, 400);
+
+    // 6) details 分支保留 404 与 503
+    mode = "missing";
+    assert.equal((await app.inject({ method: "GET", url: `/projects/${projectId}/skill-observability?section=details` })).statusCode, 404);
+    mode = "throw";
+    assert.equal((await app.inject({ method: "GET", url: `/projects/${projectId}/skill-observability?section=details` })).statusCode, 503);
+    assert.equal((await app.inject({ method: "GET", url: "/skill-observability?section=details" })).statusCode, 503);
+  } finally {
+    await app.close();
+  }
 });
