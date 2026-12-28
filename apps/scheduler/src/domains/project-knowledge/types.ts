@@ -18,6 +18,7 @@ const STOP_ACTIONS: Readonly<Record<string, string>> = {
 };
 const CORRECTABLE_ACTIONS: Readonly<Record<string, string>> = {
   KNOWLEDGE_IDEMPOTENCY_REQUIRED: "Provide a UUID Idempotency-Key, correct the request, and submit with a new Idempotency-Key while this Job and Attempt remain active.",
+  KNOWLEDGE_SOURCE_REF_INVALID: "Replace ref with a valid platform UUID (for kind='fact' or kind='evidence', copy {kind, ref, content_hash} verbatim from emit_fact.knowledge_source_refs; for kind='asset', use the shared asset version_id UUID, not a workspace file path), correct the input, and submit with a new Idempotency-Key while this Job and Attempt remain active.",
   KNOWLEDGE_SUGGESTION_EVIDENCE_UNAVAILABLE: "Replace the rejected evidence_refs entry with an authorized current-Attempt Fact or Evidence {kind, ref} copied from emit_fact knowledge_source_refs (within the read size limit), correct the input, and submit with a new Idempotency-Key while this Job and Attempt remain active; or submit {\"result\":\"no_new\",\"items\":[]} or omit this optional suggestion and continue normal task completion.",
   KNOWLEDGE_SUGGESTION_SECRET: "Remove credential or secret material from the rejected field, correct the input, and submit with a new Idempotency-Key while this Job and Attempt remain active; or omit this optional suggestion and continue normal task completion.",
 };

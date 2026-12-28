@@ -105,6 +105,18 @@ test("Knowledge feedback survives domain, runtime registry and real Control HTTP
     // #1917: 2nd ref hash mismatch in record_knowledge_feedback points to evidence_refs[1].content_hash,
     // without leaking the expected hash; fixing with emittedRefs succeeds (RepairFeedback round-trip).
     const staleHash = "0".repeat(64);
+    const workspacePathFeedback = await post("record_knowledge_feedback", {
+      usage_ref: corrected.json().usage_ref,
+      outcome: "success",
+      evidence_refs: [{ kind: "evidence", ref: "evidence/qst-up-1.json", content_hash: staleHash }],
+      next_action: "reuse",
+      reason: "verified locally",
+    });
+    assert.equal(workspacePathFeedback.statusCode, 422, workspacePathFeedback.body);
+    assert.notEqual(workspacePathFeedback.json().error_code, "HANDLER_FAILED");
+    assert.equal(workspacePathFeedback.json().repair.category, "model_correctable");
+    assert.match(String(workspacePathFeedback.json().repair.path ?? ""), /evidence_refs.*ref/);
+
     const badFeedback = await post("record_knowledge_feedback", {
       usage_ref: corrected.json().usage_ref,
       outcome: "failure",

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import {
+  RecordKnowledgeFeedbackPayload,
   repairFeedbackFromControlRejection,
   TASK_KNOWLEDGE_SUGGESTION_OPERATION,
 } from "@deepsonar/shared-types";
@@ -19,7 +20,7 @@ const permanent = ["KNOWLEDGE_JOB_INACTIVE", "KNOWLEDGE_SCOPE_DENIED", "KNOWLEDG
   "KNOWLEDGE_IDEMPOTENCY_CONFLICT", "KNOWLEDGE_SUGGESTION_ALREADY_ACCEPTED", "KNOWLEDGE_STORAGE_CORRUPTED"];
 test("Knowledge constructor and reject share fail-closed classification without making input errors permanent", () => {
   for (const code of [...permanent, "KNOWLEDGE_INPUT_INVALID", "KNOWLEDGE_HASH_MISMATCH", "KNOWLEDGE_INPUT_TOO_LARGE",
-    "KNOWLEDGE_IDEMPOTENCY_REQUIRED", "KNOWLEDGE_SUGGESTION_EVIDENCE_UNAVAILABLE", "KNOWLEDGE_SUGGESTION_SECRET"]) {
+    "KNOWLEDGE_IDEMPOTENCY_REQUIRED", "KNOWLEDGE_SOURCE_REF_INVALID", "KNOWLEDGE_SUGGESTION_EVIDENCE_UNAVAILABLE", "KNOWLEDGE_SUGGESTION_SECRET"]) {
     const direct = new KnowledgeOperationError(code, "fixture", undefined, undefined, "input");
     assert.equal(direct.category, permanent.includes(code) ? "permanent_failure" : "model_correctable", code);
     assert.match(direct.next_action, permanent.includes(code) ? /^Stop/ : /correct.*new Idempotency-Key/);
@@ -592,6 +593,7 @@ test("#1917 shouldEmitKnowledgeSourceRefs, hash helpers, error paths, storage co
     materializeLocal: async () => { throw new Error("unused"); },
   });
   try {
+    const corruptedAssetId = randomUUID();
     const resolveDb = (async (parts: TemplateStringsArray, ...values: unknown[]) => {
       const query = parts.join("?");
       if (query.includes("FROM canvas_nodes")) {
@@ -603,7 +605,7 @@ test("#1917 shouldEmitKnowledgeSourceRefs, hash helpers, error paths, storage co
         return values[0] === evidenceId ? [evidenceRow] : [];
       }
       if (query.includes("FROM shared_asset_versions")) {
-        return values.includes("corrupted-asset")
+        return values.includes(corruptedAssetId)
           ? [{ content_sha256: "c".repeat(64), bytes: 4, blob_uri: "asset://corrupted" }]
           : [];
       }
@@ -664,7 +666,7 @@ test("#1917 shouldEmitKnowledgeSourceRefs, hash helpers, error paths, storage co
     // Storage corruption -> KNOWLEDGE_STORAGE_CORRUPTED, permanent_failure at itemPath
     blobs.set("asset://corrupted", Buffer.from("bad!"));
     await assert.rejects(
-      resolveKnowledgeSource(resolveDb, actor, { kind: "asset", ref: "corrupted-asset", content_hash: "c".repeat(64) }, { fieldName: "evidence_refs", index: 0 }),
+      resolveKnowledgeSource(resolveDb, actor, { kind: "asset", ref: corruptedAssetId, content_hash: "c".repeat(64) }, { fieldName: "evidence_refs", index: 0 }),
       (err: unknown) => {
         assert.ok(err instanceof KnowledgeOperationError);
         assert.equal(err.error_code, "KNOWLEDGE_STORAGE_CORRUPTED");
@@ -673,6 +675,54 @@ test("#1917 shouldEmitKnowledgeSourceRefs, hash helpers, error paths, storage co
         return true;
       },
     );
+
+    // Non-UUID workspace path ref is rejected before hitting DB (never triggers PG 22P02 / 500 HANDLER_FAILED)
+    const parsedBadFeedback = RecordKnowledgeFeedbackPayload.safeParse({
+      usage_ref: randomUUID(),
+      outcome: "success",
+      next_action: "reuse",
+      reason: "verified locally",
+      evidence_refs: [{ kind: "evidence", ref: "evidence/qst-up-1.json", content_hash: staleHash }],
+    });
+    assert.equal(parsedBadFeedback.success, false);
+    assert.deepEqual(parsedBadFeedback.error.issues[0]?.path, ["evidence_refs", 0, "ref"]);
+
+    let dbCalledForInvalidRef = false;
+    const guardDb = (async () => {
+      dbCalledForInvalidRef = true;
+      return [];
+    }) as unknown as KnowledgeDb;
+    await assert.rejects(
+      resolveKnowledgeSource(
+        guardDb,
+        actor,
+        { kind: "evidence", ref: "evidence/qst-up-1.json", content_hash: staleHash },
+        { fieldName: "evidence_refs", index: 0 },
+      ),
+      (err: unknown) => {
+        assert.ok(err instanceof KnowledgeOperationError);
+        assert.equal(err.error_code, "KNOWLEDGE_SOURCE_REF_INVALID");
+        assert.equal(err.category, "model_correctable");
+        assert.equal(err.path, "evidence_refs[0].ref");
+        return true;
+      },
+    );
+    await assert.rejects(
+      recheckKnowledgeSources(
+        guardDb,
+        actor,
+        [{ kind: "evidence", ref: "evidence/qst-up-1.json", content_hash: staleHash }],
+        { fieldName: "evidence_refs" },
+      ),
+      (err: unknown) => {
+        assert.ok(err instanceof KnowledgeOperationError);
+        assert.equal(err.error_code, "KNOWLEDGE_SOURCE_REF_INVALID");
+        assert.equal(err.category, "model_correctable");
+        assert.equal(err.path, "evidence_refs[0].ref");
+        return true;
+      },
+    );
+    assert.equal(dbCalledForInvalidRef, false);
 
     // recheckKnowledgeSources distinguishes scope denial vs hash mismatch with exact index
     await assert.rejects(

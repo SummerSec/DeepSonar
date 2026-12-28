@@ -7,9 +7,21 @@ import { pageKnowledgeInput } from "./input-page.js";
 export interface KnowledgeActor { jobId: string; projectId: string; attemptId: string; canvasId: string | null; snapshot: Record<string, unknown> }
 export interface KnowledgeSourceRefLocation { fieldName?: "source_refs" | "evidence_refs"; index?: number }
 
+const SOURCE_REF_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function sourceRefPath(location?: KnowledgeSourceRefLocation): string {
   const fieldName = location?.fieldName ?? "source_refs";
   return location?.index !== undefined ? `${fieldName}[${location.index}]` : fieldName;
+}
+
+function assertValidSourceRefUuid(ref: KnowledgeSourceRef, itemPath: string): void {
+  if (!SOURCE_REF_UUID_RE.test(ref.ref)) {
+    return reject(
+      "KNOWLEDGE_SOURCE_REF_INVALID",
+      `${ref.kind} ref must be a platform UUID (copied from emit_fact.knowledge_source_refs or shared asset version_id), not a workspace file path`,
+      `${itemPath}.ref`,
+    );
+  }
 }
 
 export function computeFactSourceHash(row: { id: unknown; body_json: unknown; verification_status: unknown }): string {
@@ -28,6 +40,7 @@ export async function resolveKnowledgeSource(
 ): Promise<KnowledgeInputManifestEntry> {
   const itemPath = sourceRefPath(location);
   const hashPath = `${itemPath}.content_hash`;
+  assertValidSourceRefUuid(ref, itemPath);
   let payload: unknown;
   if (ref.kind === "asset") {
     const [row] = await db`SELECT v.content_sha256,v.bytes,b.blob_uri FROM shared_asset_versions v
@@ -71,6 +84,7 @@ export async function recheckKnowledgeSources(
     const ref = refs[i]!;
     const itemPath = sourceRefPath({ fieldName: location?.fieldName, index: location?.index ?? i });
     const hashPath = `${itemPath}.content_hash`;
+    assertValidSourceRefUuid(ref, itemPath);
     if (ref.kind === "asset") {
       const [row] = await tx`SELECT v.content_sha256 FROM shared_asset_versions v JOIN shared_assets a ON a.id=v.asset_id
         LEFT JOIN job_shared_asset_versions j ON j.version_id=v.id AND j.job_id=${actor.jobId}
