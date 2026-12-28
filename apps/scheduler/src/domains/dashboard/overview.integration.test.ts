@@ -515,7 +515,7 @@ if (!testDatabaseUrl) {
       });
     } finally {
       await sql`DELETE FROM api_tokens WHERE project_id = ${projectId}`;
-      await sql`DELETE FROM canvas_nodes WHERE canvas_id = ANY(${createdCanvasIds}::uuid[])`;
+      await sql`DELETE FROM canvas_nodes WHERE canvas_id = ANY(${createdCanvasIds}::text[])`;
       await sql`DELETE FROM jobs WHERE project_id = ${projectId}`;
       await sql`DELETE FROM canvases WHERE project_id = ${projectId}`;
       await deleteProjectsLeavingAuditShells(sql, [projectId]);
