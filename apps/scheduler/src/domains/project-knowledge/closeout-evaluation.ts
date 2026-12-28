@@ -37,7 +37,7 @@ export async function requestCloseoutEvaluation(db: KnowledgeDb, req: FastifyReq
   const actor = { ...owner, snapshot: {} };
   // Outside the transaction, resolve only manifest text and deduplication references.
   // Authorization is established by recheckKnowledgeSources inside the transaction.
-  const manifest = await Promise.all(refs.map(ref => resolveKnowledgeSource(db, actor, ref)));
+  const manifest = await Promise.all(refs.map((ref, index) => resolveKnowledgeSource(db, actor, ref, { fieldName: "source_refs", index })));
   return db.begin(async raw => {
     const tx = raw as unknown as KnowledgeDb;
     await tx`SELECT id FROM canvases WHERE id=${owner.canvasId} AND project_id=${projectId} FOR UPDATE`;
@@ -67,7 +67,7 @@ export async function requestCloseoutEvaluation(db: KnowledgeDb, req: FastifyReq
       AND resource_id=${owner.jobId} AND actor_type='system' AND actor_id='scheduler' AND action=${SOURCE_COLLECTED_ACTION}
       AND result='ok' LIMIT 1`;
     if (claimed || collected) return reject("KNOWLEDGE_CLOSEOUT_SOURCE_CLAIMED", "Source is already part of a knowledge work");
-    await recheckKnowledgeSources(tx, actor, refs);
+    await recheckKnowledgeSources(tx, actor, refs, { fieldName: "source_refs" });
     const entries = [...manifest, { input_ref: closeoutDraftRef(draft.hash, bases), kind: "candidate",
       project_id: projectId, content_hash: descriptor.hash, blob_hash: descriptor.hash, bytes: descriptor.bytes, audience: ["maker"] }];
     for (const entry of entries) await registerKnowledgeBlob(tx, entry.blob_hash, entry.bytes);

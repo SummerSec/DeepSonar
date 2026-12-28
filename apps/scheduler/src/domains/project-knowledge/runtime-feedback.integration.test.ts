@@ -14,7 +14,7 @@ test("Knowledge feedback survives domain, runtime registry and real Control HTTP
   await admin.unsafe(`CREATE DATABASE "${name}"`);
   url.pathname = `/${name}`;
   process.env.DATABASE_URL = url.toString(); process.env.AGENT_MODE = "fake";
-  const [{ default: Fastify }, { sql, migrate }, api, { createKnowledgeRuntime }, support, catalog, blobs, store, types] = await Promise.all([
+  const [{ default: Fastify }, { sql, migrate }, api, { createKnowledgeRuntime, readTaskSuggestionFactRefs }, support, catalog, blobs, store, types] = await Promise.all([
     import("fastify"), import("../../db.js"), import("../platform-api/index.js"), import("./runtime.js"),
     import("./test-support.js"), import("./catalog-snapshot.js"), import("./blobs.js"),
     import("../../blob-store/index.js"), import("./types.js"),
@@ -29,7 +29,7 @@ test("Knowledge feedback survives domain, runtime registry and real Control HTTP
   try {
     await migrate(); api.registerPlatformControlRoutes(app); await app.ready();
     const owner = await support.seedKnowledgeJob(sql);
-    const consumer = await support.seedKnowledgeJob(sql, undefined, ["pull_skill", "search_project_knowledge", "record_knowledge_feedback", "get_knowledge_receipt"]);
+    const consumer = await support.seedKnowledgeJob(sql, undefined, ["pull_skill", "search_project_knowledge", "record_knowledge_feedback", "request_project_knowledge", "get_knowledge_receipt"]);
     const item = randomUUID(), version = randomUUID();
     const blob = await blobs.writeKnowledgeBlob(sql, { kind: "skill", logical_key: "feedback", title: "Feedback fixture",
       keywords: [], files: { "SKILL.md": "Use assigned inputs only." } });
@@ -42,11 +42,11 @@ test("Knowledge feedback survives domain, runtime registry and real Control HTTP
     const [grant] = await sql`INSERT INTO project_knowledge_grants(owner_project_id,item_id,version_id,grantee_project_id,granted_by)
       VALUES(${owner.projectId},${item},${version},${consumer.projectId},'fixture') RETURNING id`;
     const frozen = await catalog.freezeProjectKnowledgeCatalog(sql, consumer.projectId);
-    await sql`UPDATE jobs SET agent_snapshot_json=${sql.json({ platform_tools: ["pull_skill", "search_project_knowledge", "record_knowledge_feedback", "get_knowledge_receipt"], project_knowledge_catalog: frozen } as never)} WHERE id=${consumer.jobId}`;
+    await sql`UPDATE jobs SET agent_snapshot_json=${sql.json({ platform_tools: ["pull_skill", "search_project_knowledge", "record_knowledge_feedback", "request_project_knowledge", "get_knowledge_receipt"], project_knowledge_catalog: frozen } as never)} WHERE id=${consumer.jobId}`;
     const token = await api.mintJobCapabilityToken(consumer.jobId);
     const runtime = createKnowledgeRuntime({ db: sql, governanceHash: blob.hash });
     let calls = 0;
-    api.registerRuntimeHandler(consumer.jobId, context => { calls++; return runtime(context); }, ["pull_skill", "search_project_knowledge", "record_knowledge_feedback", "get_knowledge_receipt"]);
+    api.registerRuntimeHandler(consumer.jobId, context => { calls++; return runtime(context); }, ["pull_skill", "search_project_knowledge", "record_knowledge_feedback", "request_project_knowledge", "get_knowledge_receipt"]);
     registered.push(consumer.jobId);
     const post = (operation: string, input: unknown, key = randomUUID()) => app.inject({ method: "POST",
       url: `/control/v1/jobs/${consumer.jobId}/operations/${operation}`,
@@ -83,11 +83,99 @@ test("Knowledge feedback survives domain, runtime registry and real Control HTTP
 
     // A different request key does not authorize replacing feedback on one usage.
     const factId = randomUUID(), factBody = { observation: "needs clarification" };
+    const factEventId = randomUUID(), evidenceId = randomUUID();
     await sql`INSERT INTO canvas_nodes(id,canvas_id,job_id,node_type,title,body_json,verification_status)
       VALUES(${factId},${consumer.canvasId},${consumer.jobId},'fact','feedback evidence',${sql.json(factBody)},'unverified')`;
-    const factHash = types.sha256(types.canonical({ kind: "fact", id: factId, body: factBody, verification_status: "unverified" }));
+    await sql`INSERT INTO events(job_id,event_id,job_seq,attempt_id,type)
+      SELECT ${consumer.jobId}::uuid,${factEventId}::text,COALESCE(MAX(job_seq),0)+1,${consumer.attemptId}::uuid,'fact'
+      FROM events WHERE job_id=${consumer.jobId}`;
+    const [{ id: artifactId }] = await sql<{ id: string }[]>`INSERT INTO artifacts(project_id,canvas_id,job_id,node_id,artifact_key,kind,source_event_id,source_operation)
+      VALUES(${consumer.projectId},${consumer.canvasId},${consumer.jobId},${factId},'feedback-fact','fact',${factEventId},'emit_fact') RETURNING id`;
+    await sql`INSERT INTO artifact_evidence(id,artifact_id,statement) VALUES(${evidenceId},${artifactId},'feedback artifact evidence')`;
+    const emittedRefs = await readTaskSuggestionFactRefs(sql, {
+      jobId: consumer.jobId,
+      projectId: consumer.projectId,
+      canvasId: consumer.canvasId!,
+      attemptId: consumer.attemptId,
+      eventId: factEventId,
+    });
+    assert.ok(emittedRefs && emittedRefs.knowledge_source_refs.length === 2, "emit_fact refs must include fact and evidence with content_hash");
+    const [factRef, evidenceRef] = emittedRefs.knowledge_source_refs;
+
+    // #1917: 2nd ref hash mismatch in record_knowledge_feedback points to evidence_refs[1].content_hash,
+    // without leaking the expected hash; fixing with emittedRefs succeeds (RepairFeedback round-trip).
+    const staleHash = "0".repeat(64);
+    const badFeedback = await post("record_knowledge_feedback", {
+      usage_ref: corrected.json().usage_ref,
+      outcome: "failure",
+      evidence_refs: [factRef!, { ...evidenceRef!, content_hash: staleHash }],
+      next_action: "revise",
+      reason: "clarify the method",
+    });
+    assert.equal(badFeedback.statusCode, 422, badFeedback.body);
+    assert.equal(badFeedback.json().error_code, "KNOWLEDGE_HASH_MISMATCH");
+    assert.equal(badFeedback.json().repair.category, "model_correctable");
+    assert.equal(badFeedback.json().repair.path, "evidence_refs[1].content_hash");
+    assert.equal(badFeedback.body.includes(evidenceRef!.content_hash), false);
+
+    // #1917: request_project_knowledge 2nd ref mismatch preserves source_refs[1].content_hash.
+    const badRequest = await post("request_project_knowledge", {
+      source_refs: [factRef!, { ...evidenceRef!, content_hash: staleHash }],
+      reason: "retain observation",
+    });
+    assert.equal(badRequest.statusCode, 422, badRequest.body);
+    assert.equal(badRequest.json().error_code, "KNOWLEDGE_HASH_MISMATCH");
+    assert.equal(badRequest.json().repair.path, "source_refs[1].content_hash");
+
+    // #1917: foreign fact ref is denied at evidence_refs[1] without leaking foreign content/hash/existence.
+    const foreign = await support.seedKnowledgeJob(sql);
+    const foreignFactId = randomUUID();
+    await sql`INSERT INTO canvas_nodes(id,canvas_id,job_id,node_type,title,body_json,verification_status)
+      VALUES(${foreignFactId},${foreign.canvasId},${foreign.jobId},'fact','SECRET_FOREIGN_TITLE',${sql.json({ secret: "FOREIGN_BODY" })},'unverified')`;
+    const foreignFeedback = await post("record_knowledge_feedback", {
+      usage_ref: corrected.json().usage_ref,
+      outcome: "failure",
+      evidence_refs: [factRef!, { kind: "fact", ref: foreignFactId, content_hash: staleHash }],
+      next_action: "revise",
+      reason: "clarify the method",
+    });
+    assert.equal(foreignFeedback.statusCode, 422, foreignFeedback.body);
+    assert.equal(foreignFeedback.json().error_code, "KNOWLEDGE_SCOPE_DENIED");
+    assert.equal(foreignFeedback.json().repair.category, "permanent_failure");
+    assert.equal(foreignFeedback.json().repair.path, "evidence_refs[1]");
+    assert.equal(foreignFeedback.body.includes("FOREIGN_BODY"), false);
+    assert.equal(foreignFeedback.body.includes("SECRET_FOREIGN_TITLE"), false);
+
+    // #1917: corrupted stored asset blob returns KNOWLEDGE_STORAGE_CORRUPTED (permanent_failure).
+    const assetBytes = Buffer.from("expected-bytes");
+    const assetHash = types.sha256(assetBytes);
+    const assetUri = store.sharedAssetBlobUri(assetHash);
+    await sql`INSERT INTO shared_asset_blobs(content_sha256,bytes,content_type,blob_uri) VALUES(${assetHash},${assetBytes.length},'text/plain',${assetUri}) ON CONFLICT DO NOTHING`;
+    const [asset] = await sql`INSERT INTO shared_assets(scope_type,project_id,logical_key,origin) VALUES('project',${consumer.projectId},'corrupt-input','system') RETURNING id`;
+    const [assetVersion] = await sql`INSERT INTO shared_asset_versions(asset_id,version,content_sha256,bytes,content_type,origin)
+      VALUES(${asset!.id},1,${assetHash},${assetBytes.length},'text/plain','system') RETURNING id`;
+    await sql`INSERT INTO job_shared_asset_versions(job_id,version_id,mount_path,content_sha256)
+      VALUES(${consumer.jobId},${assetVersion!.id},'/workspace/.deepsonar/shared/project/corrupt-input',${assetHash})`;
+    bytes.set(assetUri, Buffer.from("tampered-bytes"));
+    const corruptFeedback = await post("record_knowledge_feedback", {
+      usage_ref: corrected.json().usage_ref,
+      outcome: "failure",
+      evidence_refs: [{ kind: "asset", ref: String(assetVersion!.id), content_hash: assetHash }],
+      next_action: "revise",
+      reason: "clarify the method",
+    });
+    assert.equal(corruptFeedback.statusCode, 422, corruptFeedback.body);
+    assert.equal(corruptFeedback.json().error_code, "KNOWLEDGE_STORAGE_CORRUPTED");
+    assert.equal(corruptFeedback.json().repair.category, "permanent_failure");
+    assert.equal(corruptFeedback.json().repair.path, "evidence_refs[0]");
+
+    // No-evidence skip: usage remains feedback_json IS NULL (unknown) while not blocking subsequent valid feedback.
+    const [beforeFeedbackUsage] = await sql`SELECT feedback_json FROM project_knowledge_usages WHERE id=${corrected.json().usage_ref}`;
+    assert.equal(beforeFeedbackUsage?.feedback_json, null);
+
+    // Valid feedback using exact knowledge_source_refs from emit_fact succeeds.
     const feedback = { usage_ref: corrected.json().usage_ref, outcome: "failure",
-      evidence_refs: [{ kind: "fact", ref: factId, content_hash: factHash }], next_action: "revise", reason: "clarify the method" };
+      evidence_refs: [factRef!, evidenceRef!], next_action: "revise", reason: "clarify the method" };
     const keyA = randomUUID(), keyB = randomUUID();
     const acceptedFeedback = await post("record_knowledge_feedback", feedback, keyA);
     assert.equal(acceptedFeedback.statusCode, 200, acceptedFeedback.body);

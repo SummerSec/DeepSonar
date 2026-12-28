@@ -54,7 +54,7 @@ export function buildKnowledgeSearchNote(allowedOperationIds: readonly string[])
 
 export function buildKnowledgeReadNote(allowedOperationIds: readonly string[], hasUsageRef = true): string {
   if (hasUsageRef && allowedOperationIds.includes("record_knowledge_feedback")) {
-    return "按需应用本知识条目并继续任务；仅在本次 Attempt 实际采用且具备可核查 evidence_refs 时，携带返回的 usage_ref 调用 record_knowledge_feedback 提交评价（效果不明或无证据则跳过，缺评记为 unknown 且不阻塞完成）。";
+    return "按需应用本知识条目并继续任务；仅在本次 Attempt 实际采用且具备可核查 evidence_refs（直接复制 emit_fact 返回的 knowledge_source_refs 中 {kind,ref,content_hash}）时，携带返回的 usage_ref 调用 record_knowledge_feedback 提交评价（效果不明或无证据则跳过，缺评记为 unknown 且不阻塞完成）。";
   }
   return "按需阅读并结合当前任务继续执行；无需提交 record_knowledge_feedback 评价。";
 }
@@ -90,7 +90,7 @@ export function buildPullSkillNote(
     ? `本 Skill 声明了 ${requiredCount} 个同源关联前置 Skill（见 required_skills，未自动拉取也不计入使用）；请先核对各条目 description，确认适用当前任务后再用其 selector 与 content_hash 调用 pull_skill 拉取。`
     : "";
   if (hasUsageRef && allowedOperationIds.includes("record_knowledge_feedback")) {
-    return `${requiredPrefix}阅读拉取的 SKILL.md 与关联文件并按需应用；仅在本次 Attempt 实际采用且具备可核查 evidence_refs 时，携带返回的 usage_ref 调用 record_knowledge_feedback 提交评价（效果不明或无证据则跳过，缺评记为 unknown 且不阻塞完成）。`;
+    return `${requiredPrefix}阅读拉取的 SKILL.md 与关联文件并按需应用；仅在本次 Attempt 实际采用且具备可核查 evidence_refs（直接复制 emit_fact 返回的 knowledge_source_refs 中 {kind,ref,content_hash}）时，携带返回的 usage_ref 调用 record_knowledge_feedback 提交评价（效果不明或无证据则跳过，缺评记为 unknown 且不阻塞完成）。`;
   }
   return `${requiredPrefix}阅读拉取的 SKILL.md 与关联文件并按需应用，继续当前任务。`;
 }
@@ -243,8 +243,14 @@ export const AGENT_OPERATION_NEXT_ACTION_NOTES: Readonly<Record<string, Operatio
     `阶段进展已记录；继续执行当前步骤，取得可核查结论后提交 emit_fact / emit_finding，${doneHint(ctx)}`,
   emit_fact: (ctx) => {
     const hasRefs = Array.isArray(ctx.body.knowledge_source_refs) && ctx.body.knowledge_source_refs.length > 0;
-    if (hasRefs && hasOp(ctx, "submit_task_knowledge_suggestion")) {
-      return `Fact 已接纳；继续核验剩余证据。收尾如需登记知识建议，可复制返回的 knowledge_source_refs 供 submit_task_knowledge_suggestion 引用；${doneHint(ctx)}`;
+    if (hasRefs) {
+      const targets: string[] = [];
+      if (hasOp(ctx, "record_knowledge_feedback")) targets.push("record_knowledge_feedback（原样复制 {kind,ref,content_hash} 到 evidence_refs；无证据或效果不明则跳过）");
+      if (hasOp(ctx, "request_project_knowledge")) targets.push("request_project_knowledge（原样复制 {kind,ref,content_hash} 到 source_refs）");
+      if (hasOp(ctx, "submit_task_knowledge_suggestion")) targets.push("submit_task_knowledge_suggestion（仅复制 {kind,ref}，不要附带 content_hash）");
+      if (targets.length > 0) {
+        return `Fact 已接纳；继续核验剩余证据。返回的 knowledge_source_refs 可用于 ${targets.join("；")}；${doneHint(ctx)}`;
+      }
     }
     return `Fact 已接纳；继续收集与核验剩余证据，${doneHint(ctx)}`;
   },

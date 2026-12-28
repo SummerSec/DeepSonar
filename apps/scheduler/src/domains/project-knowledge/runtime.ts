@@ -5,6 +5,7 @@ import { availableSkillEntries, filterAndRankAvailableSkills, type AvailableSkil
 import { loadJobSkillCatalog, pullFrozenJobSkill, JobSkillCatalogError, type FrozenJobSkillCatalog } from "../../job-skill-catalog.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 import { createProjectKnowledgeApplication, recordKnowledgeUsage, KnowledgeOperationError } from "./application.js";
+import { computeEvidenceSourceHash, computeFactSourceHash } from "./inputs.js";
 import { buildKnowledgeFeedbackHint } from "./feedback-hint.js";
 import { buildPullSkillNote, buildSkillCatalogNote } from "../platform-api/agent-note.js";
 import { submitTaskKnowledgeSuggestion } from "./closeout-intake.js";
@@ -49,23 +50,65 @@ async function recordSkillRuntimeAudit(
   }
 }
 
+export const KNOWLEDGE_SOURCE_REF_OPERATIONS = [
+  TASK_KNOWLEDGE_SUGGESTION_OPERATION,
+  "record_knowledge_feedback",
+  "request_project_knowledge",
+] as const;
+
+export function shouldEmitKnowledgeSourceRefs(controlToolNames: readonly string[]): boolean {
+  return KNOWLEDGE_SOURCE_REF_OPERATIONS.some((op) => controlToolNames.includes(op));
+}
+
 /** Return only published references from this exact Fact submission and Attempt. */
 export async function readTaskSuggestionFactRefs(db: KnowledgeDb, owner: {
   jobId: string; projectId: string; canvasId: string; attemptId: string; eventId: string;
-}): Promise<{ knowledge_source_refs: { kind: "fact" | "evidence"; ref: string }[] } | undefined> {
+}): Promise<{ knowledge_source_refs: { kind: "fact" | "evidence"; ref: string; content_hash: string }[] } | undefined> {
   try {
-    const [fact] = await db<{ node_id: string; evidence_ids: string[] }[]>`SELECT a.node_id,
-      ARRAY(SELECT ae.id FROM artifact_evidence ae WHERE ae.artifact_id=a.id ORDER BY ae.ordinal LIMIT 4) AS evidence_ids
+    const [fact] = await db<{
+      artifact_id: string;
+      node_id: string;
+      body_json: unknown;
+      verification_status: string | null;
+    }[]>`SELECT a.id AS artifact_id, a.node_id, n.body_json, n.verification_status
       FROM artifacts a JOIN canvas_nodes n ON n.id=a.node_id AND n.job_id=a.job_id AND n.canvas_id=a.canvas_id
       JOIN events e ON e.job_id=a.job_id AND e.event_id=a.source_event_id AND e.type='fact'
       WHERE a.job_id=${owner.jobId} AND a.project_id=${owner.projectId} AND a.canvas_id=${owner.canvasId}
         AND a.source_event_id=${owner.eventId} AND e.attempt_id=${owner.attemptId}
         AND a.status='submitted' AND n.node_type='fact' LIMIT 1`;
     if (!fact) return undefined;
-    return { knowledge_source_refs: [
-      { kind: "fact", ref: fact.node_id },
-      ...fact.evidence_ids.map(ref => ({ kind: "evidence" as const, ref })),
-    ] };
+    const evidences = await db<{
+      id: string;
+      statement: string;
+      payload_json: unknown;
+      sha256: string | null;
+    }[]>`SELECT ae.id, ae.statement, ae.payload_json, ae.sha256
+      FROM artifact_evidence ae
+      WHERE ae.artifact_id=${fact.artifact_id}
+      ORDER BY ae.ordinal LIMIT 4`;
+    return {
+      knowledge_source_refs: [
+        {
+          kind: "fact",
+          ref: fact.node_id,
+          content_hash: computeFactSourceHash({
+            id: fact.node_id,
+            body_json: fact.body_json,
+            verification_status: fact.verification_status,
+          }),
+        },
+        ...evidences.map((ev) => ({
+          kind: "evidence" as const,
+          ref: ev.id,
+          content_hash: computeEvidenceSourceHash({
+            id: ev.id,
+            statement: ev.statement,
+            payload_json: ev.payload_json,
+            sha256: ev.sha256,
+          }),
+        })),
+      ],
+    };
   } catch {
     // The Fact already committed. A failed reference lookup must not reject it.
     return undefined;

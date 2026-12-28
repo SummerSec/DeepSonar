@@ -342,11 +342,12 @@ export function createProjectKnowledgeApplication({ db, governanceHash }: Knowle
       let trialEvidence: Awaited<ReturnType<typeof prepareTrialEvidence>> = new Map();
       if (operation === "request_project_knowledge") {
         const refs = input.source_refs as Array<{ kind: "asset" | "fact" | "evidence"; ref: string; content_hash: string }>;
-        prepared = { manifest: await Promise.all(refs.map((ref) => resolveKnowledgeSource(db, actor, ref))) };
+        prepared = { manifest: await Promise.all(refs.map((ref, index) => resolveKnowledgeSource(db, actor, ref, { fieldName: "source_refs", index }))) };
       }
       if (operation === "record_knowledge_feedback") {
         feedbackInput = await prepareKnowledgeFeedback(db, actor, input as never);
-        await Promise.all((input.evidence_refs as Array<{ kind: "asset" | "fact" | "evidence"; ref: string; content_hash: string }>).map((ref) => resolveKnowledgeSource(db, actor, ref)));
+        const refs = input.evidence_refs as Array<{ kind: "asset" | "fact" | "evidence"; ref: string; content_hash: string }>;
+        await Promise.all(refs.map((ref, index) => resolveKnowledgeSource(db, actor, ref, { fieldName: "evidence_refs", index })));
       }
       if (operation === "propose_project_knowledge" && input.candidate) candidate = await writeKnowledgeBlob(db, input.candidate);
       if (operation === "submit_knowledge_evaluation") trialEvidence = await prepareTrialEvidence(db, input as never);
@@ -379,7 +380,7 @@ export function createProjectKnowledgeApplication({ db, governanceHash }: Knowle
         if (operation === "record_skill_choice") {
           result = await recordSkillChoice(tx, actor, input as never, suggestions!);
         } else if (operation === "request_project_knowledge") {
-          await recheckKnowledgeSources(tx, actor, input.source_refs as never);
+          await recheckKnowledgeSources(tx, actor, input.source_refs as never, { fieldName: "source_refs" });
           const work = await enqueueKnowledgeWork(tx, { actor, governanceHash, trigger: input.source_refs, manifest: prepared.manifest!, recipe, reason: String(input.reason) });
           result = { work_ref: work, status: "pending" };
         } else if (operation === "propose_project_knowledge") {
@@ -389,7 +390,7 @@ export function createProjectKnowledgeApplication({ db, governanceHash }: Knowle
         } else if (operation === "review_project_knowledge") {
           result = await reviewKnowledge(tx, actor, input as never, reviewCandidate);
         } else if (operation === "record_knowledge_feedback") {
-          await recheckKnowledgeSources(tx, actor, input.evidence_refs as never);
+          await recheckKnowledgeSources(tx, actor, input.evidence_refs as never, { fieldName: "evidence_refs" });
           result = await recordKnowledgeFeedback(tx, actor, input as never, feedbackInput);
         } else return reject("KNOWLEDGE_OPERATION_INVALID", "Knowledge mutation is not implemented");
         result = { accepted: true, operation, receipt_ref: receiptId, ...result };

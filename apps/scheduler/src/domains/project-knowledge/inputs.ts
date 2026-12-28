@@ -5,58 +5,90 @@ import { writeKnowledgeBlob, readKnowledgeBlob } from "./blobs.js";
 import { pageKnowledgeInput } from "./input-page.js";
 
 export interface KnowledgeActor { jobId: string; projectId: string; attemptId: string; canvasId: string | null; snapshot: Record<string, unknown> }
+export interface KnowledgeSourceRefLocation { fieldName?: "source_refs" | "evidence_refs"; index?: number }
 
-export async function resolveKnowledgeSource(db: KnowledgeDb, actor: KnowledgeActor, ref: KnowledgeSourceRef): Promise<KnowledgeInputManifestEntry> {
+function sourceRefPath(location?: KnowledgeSourceRefLocation): string {
+  const fieldName = location?.fieldName ?? "source_refs";
+  return location?.index !== undefined ? `${fieldName}[${location.index}]` : fieldName;
+}
+
+export function computeFactSourceHash(row: { id: unknown; body_json: unknown; verification_status: unknown }): string {
+  return sha256(canonical({ kind: "fact", id: row.id, body: row.body_json, verification_status: row.verification_status }));
+}
+
+export function computeEvidenceSourceHash(row: { id: unknown; statement: unknown; payload_json: unknown; sha256: unknown }): string {
+  return sha256(canonical({ kind: "evidence", id: row.id, statement: row.statement, payload: row.payload_json, sha256: row.sha256 }));
+}
+
+export async function resolveKnowledgeSource(
+  db: KnowledgeDb,
+  actor: KnowledgeActor,
+  ref: KnowledgeSourceRef,
+  location?: KnowledgeSourceRefLocation,
+): Promise<KnowledgeInputManifestEntry> {
+  const itemPath = sourceRefPath(location);
+  const hashPath = `${itemPath}.content_hash`;
   let payload: unknown;
   if (ref.kind === "asset") {
     const [row] = await db`SELECT v.content_sha256,v.bytes,b.blob_uri FROM shared_asset_versions v
       JOIN shared_assets a ON a.id=v.asset_id LEFT JOIN job_shared_asset_versions j ON j.version_id=v.id AND j.job_id=${actor.jobId}
       JOIN shared_asset_blobs b ON b.content_sha256=v.content_sha256
       WHERE v.id=${ref.ref} AND a.project_id=${actor.projectId} AND (j.job_id IS NOT NULL OR v.created_by_job_id=${actor.jobId})`;
-    if (!row) return reject("KNOWLEDGE_SCOPE_DENIED", "Asset is not frozen for this Job", "source_refs");
-    if (row.content_sha256 !== ref.content_hash) return reject("KNOWLEDGE_HASH_MISMATCH", "Asset version hash changed", "source_refs.content_hash");
-    if (Number(row.bytes) > KNOWLEDGE_LIMITS.readBytes) return reject("KNOWLEDGE_INPUT_TOO_LARGE", "Asset exceeds the bounded knowledge input budget");
+    if (!row) return reject("KNOWLEDGE_SCOPE_DENIED", "Asset is not frozen for this Job", itemPath);
+    if (row.content_sha256 !== ref.content_hash) return reject("KNOWLEDGE_HASH_MISMATCH", "Asset version hash changed", hashPath);
+    if (Number(row.bytes) > KNOWLEDGE_LIMITS.readBytes) return reject("KNOWLEDGE_INPUT_TOO_LARGE", "Asset exceeds the bounded knowledge input budget", itemPath);
     const bytes = await getSharedAssetBlobStore().get(String(row.blob_uri));
-    if (bytes.length !== Number(row.bytes) || sha256(bytes) !== ref.content_hash) return reject("KNOWLEDGE_HASH_MISMATCH", "Asset bytes fail verification");
-    if (bytes.length > KNOWLEDGE_LIMITS.readBytes) return reject("KNOWLEDGE_INPUT_TOO_LARGE", "Asset exceeds bounded knowledge input; select a smaller source");
+    if (bytes.length !== Number(row.bytes) || sha256(bytes) !== ref.content_hash) return reject("KNOWLEDGE_STORAGE_CORRUPTED", "Asset bytes fail verification", itemPath);
+    if (bytes.length > KNOWLEDGE_LIMITS.readBytes) return reject("KNOWLEDGE_INPUT_TOO_LARGE", "Asset exceeds bounded knowledge input; select a smaller source", itemPath);
     payload = { kind: "asset", version_id: ref.ref, content_hash: ref.content_hash, content: bytes.toString("base64") };
   } else if (ref.kind === "fact") {
     const [row] = await db`SELECT n.id,n.body_json,n.verification_status FROM canvas_nodes n
       WHERE n.id=${ref.ref} AND n.node_type='fact' AND n.job_id=${actor.jobId} AND n.canvas_id=${actor.canvasId}`;
-    if (!row) return reject("KNOWLEDGE_SCOPE_DENIED", "Fact is not in this Job scope", "source_refs");
+    if (!row) return reject("KNOWLEDGE_SCOPE_DENIED", "Fact is not in this Job scope", itemPath);
     payload = { kind: "fact", id: row.id, body: row.body_json, verification_status: row.verification_status };
-    if (sha256(canonical(payload)) !== ref.content_hash) return reject("KNOWLEDGE_HASH_MISMATCH", "Fact hash mismatch", "source_refs.content_hash");
+    if (computeFactSourceHash({ id: row.id, body_json: row.body_json, verification_status: row.verification_status }) !== ref.content_hash) return reject("KNOWLEDGE_HASH_MISMATCH", "Fact hash mismatch", hashPath);
   } else {
     const [row] = await db`SELECT e.id,e.statement,e.payload_json,e.sha256 FROM artifact_evidence e
       JOIN artifacts a ON a.id=e.artifact_id WHERE e.id=${ref.ref} AND a.project_id=${actor.projectId} AND a.job_id=${actor.jobId}`;
-    if (!row) return reject("KNOWLEDGE_SCOPE_DENIED", "Evidence is not in this Job scope", "source_refs");
+    if (!row) return reject("KNOWLEDGE_SCOPE_DENIED", "Evidence is not in this Job scope", itemPath);
     payload = { kind: "evidence", id: row.id, statement: row.statement, payload: row.payload_json, sha256: row.sha256 };
-    if (sha256(canonical(payload)) !== ref.content_hash) return reject("KNOWLEDGE_HASH_MISMATCH", "Evidence hash mismatch", "source_refs.content_hash");
+    if (computeEvidenceSourceHash({ id: row.id, statement: row.statement, payload_json: row.payload_json, sha256: row.sha256 }) !== ref.content_hash) return reject("KNOWLEDGE_HASH_MISMATCH", "Evidence hash mismatch", hashPath);
   }
-  if (Buffer.byteLength(canonical(payload), "utf8") > KNOWLEDGE_LIMITS.readBytes) return reject("KNOWLEDGE_INPUT_TOO_LARGE", "Source exceeds bounded knowledge input");
+  if (Buffer.byteLength(canonical(payload), "utf8") > KNOWLEDGE_LIMITS.readBytes) return reject("KNOWLEDGE_INPUT_TOO_LARGE", "Source exceeds bounded knowledge input", itemPath);
   const blob = await writeKnowledgeBlob(db, payload);
   return { input_ref: `${ref.kind}:${ref.ref}`, kind: ref.kind, project_id: actor.projectId, content_hash: ref.content_hash,
     bytes: blob.bytes, blob_hash: blob.hash, audience: ["maker", "evaluator", "reviewer"] };
 }
 
 /** Transaction-only recheck; external blob reads have already happened before event ingestion. */
-export async function recheckKnowledgeSources(tx: KnowledgeDb, actor: KnowledgeActor, refs: KnowledgeSourceRef[]): Promise<void> {
-  for (const ref of refs) {
+export async function recheckKnowledgeSources(
+  tx: KnowledgeDb,
+  actor: KnowledgeActor,
+  refs: KnowledgeSourceRef[],
+  location?: KnowledgeSourceRefLocation,
+): Promise<void> {
+  for (let i = 0; i < refs.length; i++) {
+    const ref = refs[i]!;
+    const itemPath = sourceRefPath({ fieldName: location?.fieldName, index: location?.index ?? i });
+    const hashPath = `${itemPath}.content_hash`;
     if (ref.kind === "asset") {
       const [row] = await tx`SELECT v.content_sha256 FROM shared_asset_versions v JOIN shared_assets a ON a.id=v.asset_id
         LEFT JOIN job_shared_asset_versions j ON j.version_id=v.id AND j.job_id=${actor.jobId}
         WHERE v.id=${ref.ref} AND a.project_id=${actor.projectId} AND (j.job_id IS NOT NULL OR v.created_by_job_id=${actor.jobId})`;
-      if (!row || row.content_sha256 !== ref.content_hash) return reject("KNOWLEDGE_HASH_MISMATCH", "Frozen asset changed before settlement");
+      if (!row) return reject("KNOWLEDGE_SCOPE_DENIED", "Asset is not frozen for this Job", itemPath);
+      if (row.content_sha256 !== ref.content_hash) return reject("KNOWLEDGE_HASH_MISMATCH", "Frozen asset changed before settlement", hashPath);
     } else if (ref.kind === "fact") {
       const [row] = await tx`SELECT id,body_json,verification_status FROM canvas_nodes WHERE id=${ref.ref}
         AND node_type='fact' AND job_id=${actor.jobId} AND canvas_id=${actor.canvasId}`;
-      if (!row || sha256(canonical({ kind: "fact", id: row.id, body: row.body_json, verification_status: row.verification_status })) !== ref.content_hash)
-        return reject("KNOWLEDGE_HASH_MISMATCH", "Fact changed before settlement");
+      if (!row) return reject("KNOWLEDGE_SCOPE_DENIED", "Fact is not in this Job scope", itemPath);
+      if (computeFactSourceHash({ id: row.id, body_json: row.body_json, verification_status: row.verification_status }) !== ref.content_hash)
+        return reject("KNOWLEDGE_HASH_MISMATCH", "Fact changed before settlement", hashPath);
     } else {
       const [row] = await tx`SELECT e.id,e.statement,e.payload_json,e.sha256 FROM artifact_evidence e JOIN artifacts a ON a.id=e.artifact_id
         WHERE e.id=${ref.ref} AND a.project_id=${actor.projectId} AND a.job_id=${actor.jobId}`;
-      if (!row || sha256(canonical({ kind: "evidence", id: row.id, statement: row.statement, payload: row.payload_json, sha256: row.sha256 })) !== ref.content_hash)
-        return reject("KNOWLEDGE_HASH_MISMATCH", "Evidence changed before settlement");
+      if (!row) return reject("KNOWLEDGE_SCOPE_DENIED", "Evidence is not in this Job scope", itemPath);
+      if (computeEvidenceSourceHash({ id: row.id, statement: row.statement, payload_json: row.payload_json, sha256: row.sha256 }) !== ref.content_hash)
+        return reject("KNOWLEDGE_HASH_MISMATCH", "Evidence changed before settlement", hashPath);
     }
   }
 }
