@@ -424,7 +424,15 @@ async function runAutonomousDagDecouplingMatrix(h: PlanFixture): Promise<void> {
   const firstChild = String((await h.children(auto.hub))[0].id);
   const firstOutput = await h.emit(firstChild);
   await h.finish(firstChild);
-  const secondChild = String((await h.children(auto.hub)).find((job) => String(job.id) !== firstChild)!.id);
+  const afterFirstChildren = await h.children(auto.hub);
+  const secondChildRow = afterFirstChildren.find((job) => String(job.id) !== firstChild);
+  if (!secondChildRow) {
+    const afterFirstState = await h.state(auto.canvas);
+    assert.fail(
+      `Expected secondChild after finishing ${firstChild}; children=${JSON.stringify(afterFirstChildren.map((job) => ({ id: String(job.id), status: job.status })))} plan_execution=${JSON.stringify(afterFirstState.plan_execution)} plan_objective_status=${JSON.stringify(afterFirstState.plan_objective?.status)}`,
+    );
+  }
+  const secondChild = String(secondChildRow.id);
   const secondOutput = await h.emit(secondChild);
   await h.finish(secondChild);
   const afterDag = await h.state(auto.canvas);
