@@ -30,6 +30,10 @@ import { recoverPlatformStatusSummaries } from "./domains/job-lifecycle/platform
 import { recoverNativeStatusSummaries } from "./domains/job-lifecycle/native-status-recovery.js";
 import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./domains/job-lifecycle/replay-licence.js";
 import { onGoalDispatcherJobTerminal } from "./domains/project-goal-autopilot/index.js";
+import {
+  countStaleActiveTrafficCaptureSessions,
+  reconcileTerminatedTrafficCaptureSessions,
+} from "./domains/traffic-audit/store.js";
 
 /**
  * 重启 reconcile（JOB-04）：进程重启后内存沙箱注册表清空，DB 与 docker 引擎可能不一致：
@@ -177,6 +181,11 @@ export async function reconcileOnBoot(): Promise<void> {
     console.warn(`[reconcile] 回收 ${releasedLeases} 条终态/缺失 Job 的沙箱租约`);
   }
 
+  const staleTrafficSessions = await countStaleActiveTrafficCaptureSessions(sql).catch(() => null);
+  if (staleTrafficSessions !== null && staleTrafficSessions > 0) {
+    console.warn(`[reconcile] 检测到 ${staleTrafficSessions} 条已终止任务遗留的 active 流量采集会话`);
+  }
+
   await refreshSharedAssetsOrphanMetrics();
   if (managesReal) {
     const cleanup = await cleanupManagedResourcesOnce();
@@ -300,6 +309,19 @@ export async function finalizeBootOrphanJobs(jobs: readonly Record<string, unkno
     const isRoleWorker = roleNames.has(type)
       || (snapshot.role_kind === "role" && !["hub_reason", "verify_finding", "report"].includes(type));
     await closeOrphanJob(job, { deferCanvasAdvance: isRoleWorker });
+  }
+  const jobIds = [...new Set(jobs.map((job) => String(job.id)).filter(Boolean))];
+  if (jobIds.length > 0) {
+    const closedTrafficSessions = await reconcileTerminatedTrafficCaptureSessions(sql, {
+      reason: "boot_reconcile",
+      jobIds,
+    }).catch((error) => {
+      console.error("[reconcile] traffic capture session closeout failed:", error);
+      return [];
+    });
+    if (closedTrafficSessions.length > 0) {
+      console.warn(`[reconcile] 补结 ${closedTrafficSessions.length} 个 orphan 任务的残留流量采集会话`);
+    }
   }
 }
 

@@ -20,12 +20,18 @@ import {
   resolveGlobalTrafficAuditRetentionDays,
 } from "./contract.js";
 import {
+  TERMINAL_ATTEMPT_STATUSES,
+  TERMINAL_JOB_STATUSES,
+  countStaleActiveTrafficCaptureSessions,
+  finalizeTrafficCaptureSession,
   ingestTrafficRecordIdempotent,
   ingestTrafficRecordsBatch,
   purgeExpiredTrafficEvidence,
   putTrafficBodyBlobStream,
   queryTrafficEvidence,
   readBlobPrefix,
+  reconcileTerminatedTrafficCaptureSessions,
+  recordTrafficCaptureAlert,
 } from "./store.js";
 import { DatabaseConflictExhaustedError } from "../../db-conflict-retry.js";
 import { LocalBlobStore } from "../../blob-store/local.js";
@@ -1450,4 +1456,147 @@ test("#1772 ingestTrafficRecordsBatch 单事务聚合会话计数，40P01 原子
   );
   assert.equal(exhausted.stats().committedSeqs.length, 0);
   assert.equal(exhausted.stats().sessionRecords, 0);
+});
+
+test("#1920 reconcileTerminatedTrafficCaptureSessions, countStaleActiveTrafficCaptureSessions, and closeout guards preserve closed sessions", async () => {
+  const queries: Array<{ sql: string; values: unknown[] }> = [];
+  const makeDb = (rows: unknown[] = []) =>
+    Object.assign(
+      (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
+        queries.push({ sql: text, values });
+        return Promise.resolve(rows);
+      },
+      { json: (v: unknown) => v },
+    ) as unknown as Parameters<typeof reconcileTerminatedTrafficCaptureSessions>[0];
+
+  // 空 jobIds / attemptIds 直接返回空数组，不执行全表扫描
+  assert.deepEqual(
+    await reconcileTerminatedTrafficCaptureSessions(makeDb(), { reason: "boot_reconcile", jobIds: [] }),
+    [],
+  );
+  assert.deepEqual(
+    await reconcileTerminatedTrafficCaptureSessions(makeDb(), { reason: "reaper", attemptIds: [] }),
+    [],
+  );
+  assert.equal(queries.length, 0);
+
+  // boot_reconcile -> restarted，使用精确终止状态集合并保留既有告警/计数
+  const bootDb = makeDb([{
+    id: "sess-1",
+    project_id: "proj-1",
+    canvas_id: "canvas-1",
+    job_id: "job-1",
+    attempt_id: "att-1",
+    agent_instance_id: null,
+    agent_role: "audit",
+    capture_mode: "metadata_only",
+    status: "restarted",
+    decryption_authorized: false,
+    records_captured: 0,
+    records_dropped: 0,
+    bytes_captured: 0,
+    alert_code: "boot_reconcile_orphan",
+    alert_message: "closed by boot reconcile after job/attempt termination (ended_at=attempt_finished_at; reconciled_at=2026-12-28T04:00:00.000Z)",
+    started_at: "2026-12-20T00:00:00.000Z",
+    ended_at: "2026-12-20T00:10:00.000Z",
+    updated_at: "2026-12-28T04:00:00.000Z",
+  }]);
+  const bootClosed = await reconcileTerminatedTrafficCaptureSessions(bootDb, {
+    reason: "boot_reconcile",
+    jobIds: ["00000000-0000-4000-8000-000000000001"],
+  });
+  assert.equal(bootClosed.length, 1);
+  assert.equal(bootClosed[0]?.status, "restarted");
+  const bootQuery = queries.find((q) => q.sql.includes("UPDATE traffic_capture_sessions AS s"))!;
+  assert.ok(bootQuery.sql.includes("s.status = 'active'"));
+  assert.ok(bootQuery.sql.includes("COALESCE(s.ended_at, a.finished_at, j.finished_at, now())"));
+  assert.ok(bootQuery.sql.includes("COALESCE(s.alert_code,"));
+  assert.ok(bootQuery.sql.includes("COALESCE(\n          s.alert_message,"));
+  assert.ok(!bootQuery.sql.includes("records_captured ="));
+  assert.ok(!bootQuery.sql.includes("records_dropped ="));
+  assert.equal(bootQuery.values[0], "restarted");
+  assert.equal(bootQuery.values[1], "boot_reconcile_orphan");
+  assert.deepEqual(bootQuery.values[3], [...TERMINAL_ATTEMPT_STATUSES]);
+  assert.deepEqual(bootQuery.values[4], [...TERMINAL_JOB_STATUSES]);
+  assert.ok(TERMINAL_JOB_STATUSES.includes("timeout"));
+  assert.ok(TERMINAL_ATTEMPT_STATUSES.includes("timeout"));
+
+  // reaper -> incomplete（绝不标记为 complete）
+  queries.length = 0;
+  const reaperDb = makeDb([]);
+  await reconcileTerminatedTrafficCaptureSessions(reaperDb, { reason: "reaper" });
+  const reaperQuery = queries.find((q) => q.sql.includes("UPDATE traffic_capture_sessions AS s"))!;
+  assert.equal(reaperQuery.values[0], "incomplete");
+  assert.equal(reaperQuery.values[1], "reaper_terminated");
+
+  // finalizeTrafficCaptureSession 与 recordTrafficCaptureAlert 均仅作用于未关闭会话（ended_at IS NULL）
+  queries.length = 0;
+  assert.equal(await finalizeTrafficCaptureSession("job-1", "att-1", makeDb([]), true), null);
+  assert.ok(queries[0]!.sql.includes("AND ended_at IS NULL"));
+
+  queries.length = 0;
+  assert.equal(
+    await recordTrafficCaptureAlert({
+      jobId: "job-1",
+      attemptId: "att-1",
+      status: "incomplete",
+      alertCode: "late_alert",
+      alertMessage: "late",
+      recordsDroppedDelta: 1,
+    }, makeDb([])),
+    null,
+  );
+  assert.ok(queries[0]!.sql.includes("AND ended_at IS NULL"));
+
+  // countStaleActiveTrafficCaptureSessions 只读统计
+  queries.length = 0;
+  const count = await countStaleActiveTrafficCaptureSessions(makeDb([{ count: 4 }]));
+  assert.equal(count, 4);
+  assert.ok(queries[0]!.sql.includes("SELECT count(*)::int AS count"));
+  assert.ok(queries[0]!.sql.includes("WHERE s.status = 'active'"));
+  assert.ok(!queries[0]!.sql.includes("UPDATE "));
+  assert.deepEqual(queries[0]!.values, [[...TERMINAL_ATTEMPT_STATUSES], [...TERMINAL_JOB_STATUSES]]);
+});
+
+test("#1920 ingestTrafficRecordIdempotent guards closed sessions against late capture_failed/truncated status overwrite", async () => {
+  const queries: string[] = [];
+  const tx = Object.assign((strings: TemplateStringsArray, ...values: unknown[]) => {
+    const q = strings.join("?");
+    queries.push(q);
+    if (q.includes("FROM project_traffic_audit_policies")) {
+      return Promise.resolve([{ project_id: "p1", enabled: true, allow_tls_decryption: true, retention_days: 30 }]);
+    }
+    if (q.includes("FROM traffic_evidence_records") && q.includes("SELECT *")) return Promise.resolve([]);
+    if (q.includes("INSERT INTO traffic_evidence_records")) {
+      return Promise.resolve([{
+        id: "00000000-0000-4000-8000-000000000001",
+        project_id: "p1", canvas_id: "c1", job_id: "j1", attempt_id: "a1",
+        seq: 1, agent_instance_id: "agent-1", agent_role: "explore", attribution_status: "verified",
+        traffic_class: "target", protocol: "https", capture_status: "capture_failed", visibility_reason: "late",
+        method: "GET", scheme: "https", target_host: "target.internal", target_port: 443, path_query: "/late",
+        status_code: null, observed_proxy_entry: null, observed_target_ip: null, observed_egress_ip: null,
+        path_evidence_json: { target_host: "target.internal", target_port: 443, dns_candidates: [], configured_proxy_hops: [], observed_proxy_entry: null, observed_target_ip: null, observed_egress_ip: null, evidence_sources: { dns: "unavailable", proxy_config: "unavailable", proxy_entry: "unavailable", target_ip: "unavailable", egress_ip: "unavailable" } },
+        dns_evidence_json: null, summary_json: {}, blob_key: null, auxiliary_blob_keys: [], blob_sha256: null, blob_bytes: 0,
+        expires_at: new Date("2027-01-15T00:00:00.000Z"), deleted_at: null, deleted_by: null, deletion_reason: null,
+        observed_at: new Date("2026-12-16T12:00:00.000Z"), created_at: new Date("2026-12-16T12:00:00.000Z"),
+      }]);
+    }
+    return Promise.resolve([]);
+  }, { json: (v: unknown) => v });
+  const mockDb = Object.assign(tx, {
+    begin: async <T>(fn: (txSql: typeof tx) => Promise<T>) => fn(tx),
+  }) as unknown as NonNullable<Parameters<typeof ingestTrafficRecordIdempotent>[1]>["db"];
+
+  await ingestTrafficRecordIdempotent({
+    projectId: "p1", canvasId: "c1", jobId: "j1", attemptId: "a1", seq: 1,
+    agentInstanceId: "agent-1", agentRole: "explore", trafficClass: "target", protocol: "https",
+    captureStatus: "capture_failed", visibilityReason: "late", method: "GET", scheme: "https",
+    targetHost: "target.internal", targetPort: 443, pathQuery: "/late", statusCode: null,
+    observedAt: "2026-12-16T12:00:00.000Z",
+  }, { db: mockDb });
+
+  const sessionUpsert = queries.find((q) => q.includes("INSERT INTO traffic_capture_sessions"))!;
+  assert.ok(sessionUpsert.includes("traffic_capture_sessions.ended_at IS NULL"));
+  assert.equal((sessionUpsert.match(/traffic_capture_sessions\.ended_at IS NULL/g) ?? []).length, 2);
 });

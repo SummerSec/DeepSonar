@@ -335,6 +335,32 @@ export async function openTrafficCaptureSession(
   return mapSessionRow(row as Record<string, unknown>);
 }
 
+export const TERMINAL_JOB_STATUSES = [
+  "succeeded",
+  "failed",
+  "timeout",
+  "cancelled",
+  "orphan",
+] as const;
+
+export const TERMINAL_ATTEMPT_STATUSES = [
+  "succeeded",
+  "failed",
+  "cancelled",
+  "timeout",
+  "orphan",
+  "interrupted",
+  "unknown",
+] as const;
+
+export type ReconcileTrafficSessionReason = "boot_reconcile" | "reaper";
+
+export interface ReconcileTrafficCaptureSessionsOptions {
+  reason: ReconcileTrafficSessionReason;
+  jobIds?: readonly string[];
+  attemptIds?: readonly string[];
+}
+
 export async function recordTrafficCaptureAlert(
   input: {
     jobId: string;
@@ -354,6 +380,7 @@ export async function recordTrafficCaptureAlert(
         records_dropped = records_dropped + ${Math.max(0, input.recordsDroppedDelta ?? 0)},
         updated_at = now()
     WHERE job_id = ${input.jobId} AND attempt_id = ${input.attemptId}
+      AND ended_at IS NULL
     RETURNING *`;
   return row ? mapSessionRow(row as Record<string, unknown>) : null;
 }
@@ -375,8 +402,91 @@ export async function finalizeTrafficCaptureSession(
         ended_at = COALESCE(ended_at, now()),
         updated_at = now()
     WHERE job_id = ${jobId} AND attempt_id = ${attemptId}
+      AND ended_at IS NULL
     RETURNING *`;
   return row ? mapSessionRow(row as Record<string, unknown>) : null;
+}
+
+/**
+ * 幂等补结已确认终止 Job/Attempt 遗留的 active 流量采集会话。
+ * 绝不将缺失接入或完整性证明的会话标记为 complete，也不覆盖已有告警、计数或已关闭状态。
+ */
+export async function reconcileTerminatedTrafficCaptureSessions(
+  db: Db,
+  opts: ReconcileTrafficCaptureSessionsOptions,
+): Promise<TrafficCaptureSessionRecord[]> {
+  const jobIds = opts.jobIds ? [...new Set(opts.jobIds.filter(Boolean))] : undefined;
+  const attemptIds = opts.attemptIds ? [...new Set(opts.attemptIds.filter(Boolean))] : undefined;
+  if (jobIds !== undefined && jobIds.length === 0 && (attemptIds === undefined || attemptIds.length === 0)) {
+    return [];
+  }
+  if (attemptIds !== undefined && attemptIds.length === 0 && jobIds === undefined) {
+    return [];
+  }
+  const nextStatus: Extract<CaptureSessionStatus, "restarted" | "incomplete"> =
+    opts.reason === "boot_reconcile" ? "restarted" : "incomplete";
+  const defaultAlertCode =
+    opts.reason === "boot_reconcile" ? "boot_reconcile_orphan" : "reaper_terminated";
+  const reasonLabel =
+    opts.reason === "boot_reconcile"
+      ? "closed by boot reconcile after job/attempt termination"
+      : "closed by reaper after job/attempt termination";
+
+  const scopeParts: ReturnType<Db>[] = [];
+  if (jobIds && jobIds.length > 0) {
+    scopeParts.push(db`AND s.job_id = ANY(${jobIds}::uuid[])`);
+  }
+  if (attemptIds && attemptIds.length > 0) {
+    scopeParts.push(db`AND s.attempt_id = ANY(${attemptIds}::uuid[])`);
+  }
+  const scopeClause = scopeParts.length > 0
+    ? scopeParts.reduce((acc, cur) => db`${acc} ${cur}`)
+    : db``;
+
+  const rows = await db`
+    UPDATE traffic_capture_sessions AS s
+    SET status = ${nextStatus},
+        ended_at = COALESCE(s.ended_at, a.finished_at, j.finished_at, now()),
+        alert_code = COALESCE(s.alert_code, ${defaultAlertCode}),
+        alert_message = COALESCE(
+          s.alert_message,
+          ${reasonLabel}::text || CASE
+            WHEN s.ended_at IS NOT NULL THEN ' (ended_at=session_existing)'
+            WHEN a.finished_at IS NOT NULL THEN ' (ended_at=attempt_finished_at; reconciled_at=' || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') || ')'
+            WHEN j.finished_at IS NOT NULL THEN ' (ended_at=job_finished_at; reconciled_at=' || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') || ')'
+            ELSE ' (ended_at=reconcile_time; reconciled_at=' || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') || ')'
+          END
+        ),
+        updated_at = now()
+    FROM job_attempts AS a
+    JOIN jobs AS j ON j.id = a.job_id
+    WHERE s.job_id = a.job_id
+      AND s.attempt_id = a.id
+      AND s.status = 'active'
+      AND (
+        a.status = ANY(${TERMINAL_ATTEMPT_STATUSES as unknown as string[]}::text[])
+        OR j.status = ANY(${TERMINAL_JOB_STATUSES as unknown as string[]}::text[])
+      )
+      ${scopeClause}
+    RETURNING s.*`;
+  return (rows as Array<Record<string, unknown>>).map((row) => mapSessionRow(row));
+}
+
+/** 只读统计所属 Attempt 或 Job 已终止但仍处于 active 状态的流量采集会话数量。 */
+export async function countStaleActiveTrafficCaptureSessions(
+  db: Db = defaultSql,
+): Promise<number> {
+  const [row] = await db<Array<{ count: number }>>`
+    SELECT count(*)::int AS count
+    FROM traffic_capture_sessions AS s
+    JOIN job_attempts AS a ON a.job_id = s.job_id AND a.id = s.attempt_id
+    JOIN jobs AS j ON j.id = a.job_id
+    WHERE s.status = 'active'
+      AND (
+        a.status = ANY(${TERMINAL_ATTEMPT_STATUSES as unknown as string[]}::text[])
+        OR j.status = ANY(${TERMINAL_JOB_STATUSES as unknown as string[]}::text[])
+      )`;
+  return Number(row?.count ?? 0);
 }
 
 export interface IngestTrafficRecordResult {
@@ -632,8 +742,8 @@ export async function ingestTrafficRecordIdempotent(
         records_captured = traffic_capture_sessions.records_captured + 1,
         bytes_captured = traffic_capture_sessions.bytes_captured + ${blobBytes},
         status = CASE
-          WHEN ${captureStatus === "capture_failed"} THEN 'failed'
-          WHEN ${captureStatus === "truncated"} AND traffic_capture_sessions.status = 'active' THEN 'incomplete'
+          WHEN ${captureStatus === "capture_failed"} AND traffic_capture_sessions.ended_at IS NULL THEN 'failed'
+          WHEN ${captureStatus === "truncated"} AND traffic_capture_sessions.status = 'active' AND traffic_capture_sessions.ended_at IS NULL THEN 'incomplete'
           ELSE traffic_capture_sessions.status
         END,
         updated_at = now()`;
@@ -884,8 +994,8 @@ export async function ingestTrafficRecordsBatch(
           records_captured = traffic_capture_sessions.records_captured + ${agg.insertedCount},
           bytes_captured = traffic_capture_sessions.bytes_captured + ${agg.insertedBytes},
           status = CASE
-            WHEN ${agg.hasCaptureFailed} THEN 'failed'
-            WHEN ${agg.hasTruncated} AND traffic_capture_sessions.status = 'active' THEN 'incomplete'
+            WHEN ${agg.hasCaptureFailed} AND traffic_capture_sessions.ended_at IS NULL THEN 'failed'
+            WHEN ${agg.hasTruncated} AND traffic_capture_sessions.status = 'active' AND traffic_capture_sessions.ended_at IS NULL THEN 'incomplete'
             ELSE traffic_capture_sessions.status
           END,
           updated_at = now()`;
