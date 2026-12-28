@@ -67,7 +67,7 @@ export function registerReportRoutes(app: FastifyInstance): void {
   app.get("/findings/:id/reports", async (req, reply) => {
     const { id } = req.params as { id: string };
     if (!isUuid(id)) return reply.code(400).send({ error: "单项记录标识无效" });
-    return sql`SELECT id, version, status, summary_json, error, created_at FROM finding_reports
+    return sql`SELECT id, version, status, summary_json, openui_uri, openui_sha256, error, created_at FROM finding_reports
       WHERE finding_id = ${id} ORDER BY version DESC`;
   });
 
