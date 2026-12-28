@@ -1,7 +1,13 @@
-import { useEffect, useState } from "react";
-import { Code, Download, FileCode, FileDown, Globe, Sparkles } from "kubai-icons-react";
+import { useEffect, useMemo, useState } from "react";
+import { ChevronDown, ChevronRight, Code, Download, FileCode, FileDown, Globe, Sparkles } from "kubai-icons-react";
 import { api, AssetReadError } from "../api";
 import { MarkdownView } from "../MarkdownView";
+import {
+  disposedFindingLabel,
+  formatCurrentDispositionLabel,
+  projectTaskReportBody,
+} from "../report-body-attention";
+import { formatTime } from "../ui";
 import { CopyMorphButton } from "./interactions/CopyMorphButton";
 import { SlidingTabPill } from "./interactions/ActionPrimitives";
 import { ScrollSpyToc } from "./interactions/ScrollSpyToc";
@@ -10,6 +16,7 @@ import { OpenUIReportRenderer } from "./openui-report/OpenUIReportRenderer";
 
 type DownloadFormat = "markdown" | "sarif" | "openui" | "html";
 type ReportViewMode = "interactive" | "markdown" | "openui";
+type MarkdownAttentionMode = "focus" | "full";
 
 export function ReportDownloads({
   reportId,
@@ -58,6 +65,9 @@ export function ReportContent({
   scrollContainer,
   hasOpenUI = false,
   openuiSourceKind: _openuiSourceKind = null,
+  reportKind,
+  snapshotAt = null,
+  findingDispositions,
   onOpenFinding,
   onOpenFact,
 }: {
@@ -65,6 +75,9 @@ export function ReportContent({
   scrollContainer?: HTMLElement | null;
   hasOpenUI?: boolean;
   openuiSourceKind?: "agent" | "deterministic" | null;
+  reportKind?: "task_report" | "finding_report";
+  snapshotAt?: string | null;
+  findingDispositions?: ReadonlyMap<string, string | null | undefined>;
   onOpenFinding?: (findingId: string) => void;
   onOpenFact?: (factId: string) => void;
 }) {
@@ -75,6 +88,9 @@ export function ReportContent({
       reportId={reportId}
       scrollContainer={scrollContainer}
       hasOpenUI={hasOpenUI}
+      reportKind={reportKind}
+      snapshotAt={snapshotAt}
+      findingDispositions={findingDispositions}
       onOpenFinding={onOpenFinding}
       onOpenFact={onOpenFact}
     />
@@ -90,7 +106,12 @@ function ReportCitations({ reportId }: { reportId: string }) {
     setError(null);
     api.reportCitations(reportId, controller.signal)
       .then((value) => { if (!controller.signal.aborted) setList(value); })
-      .catch((reason) => { if (!controller.signal.aborted) setError(AssetReadError.from(reason)); });
+      .catch((reason) => {
+        if (!controller.signal.aborted) {
+          setList(null);
+          setError(AssetReadError.from(reason));
+        }
+      });
     return () => controller.abort();
   }, [reportId, retry]);
 
@@ -112,16 +133,25 @@ function ReportBody({
   reportId,
   scrollContainer,
   hasOpenUI,
+  reportKind,
+  snapshotAt,
+  findingDispositions,
   onOpenFinding,
   onOpenFact,
 }: {
   reportId: string;
   scrollContainer?: HTMLElement | null;
   hasOpenUI: boolean;
+  reportKind?: "task_report" | "finding_report";
+  snapshotAt?: string | null;
+  findingDispositions?: ReadonlyMap<string, string | null | undefined>;
   onOpenFinding?: (findingId: string) => void;
   onOpenFact?: (factId: string) => void;
 }) {
   const [mode, setMode] = useState<ReportViewMode>(hasOpenUI ? "interactive" : "markdown");
+  const [attnMode, setAttnMode] = useState<MarkdownAttentionMode>("focus");
+  const [disposedBucketOpen, setDisposedBucketOpen] = useState(false);
+  const [appendixBucketOpen, setAppendixBucketOpen] = useState(false);
   const [markdown, setMarkdown] = useState<string | null>(null);
   const [mdError, setMdError] = useState<AssetReadError | null>(null);
   const [mdRetry, setMdRetry] = useState(0);
@@ -135,7 +165,12 @@ function ReportBody({
     setMdError(null);
     api.reportMarkdown(reportId, controller.signal)
       .then((md) => { if (!controller.signal.aborted) setMarkdown(md); })
-      .catch((reason) => { if (!controller.signal.aborted) setMdError(AssetReadError.from(reason)); });
+      .catch((reason) => {
+        if (!controller.signal.aborted) {
+          setMarkdown(null);
+          setMdError(AssetReadError.from(reason));
+        }
+      });
     return () => controller.abort();
   }, [reportId, mdRetry]);
 
@@ -145,25 +180,173 @@ function ReportBody({
     setOpenuiError(null);
     api.reportOpenUI(reportId, controller.signal)
       .then((src) => { if (!controller.signal.aborted) setOpenui(src); })
-      .catch((reason) => { if (!controller.signal.aborted) setOpenuiError(AssetReadError.from(reason)); });
+      .catch((reason) => {
+        if (!controller.signal.aborted) {
+          setOpenui(null);
+          setOpenuiError(AssetReadError.from(reason));
+        }
+      });
     return () => controller.abort();
   }, [reportId, hasOpenUI, openuiRetry]);
+
+  const projection = useMemo(
+    () => (reportKind === "task_report" && markdown !== null ? projectTaskReportBody(markdown, findingDispositions) : null),
+    [reportKind, markdown, findingDispositions],
+  );
+  const canFocusMarkdown = Boolean(projection?.hasFoldedContent);
+  const isFocused = canFocusMarkdown && attnMode === "focus";
+  const displayedMarkdown = isFocused ? projection!.primaryMarkdown : (markdown ?? "");
+
+  const renderMarkdownAttentionBar = () => {
+    if (!canFocusMarkdown || !projection) return null;
+    const foldedParts: string[] = [];
+    if (projection.disposedFindings.length > 0) {
+      foldedParts.push(
+        projection.disposedFindings.length !== projection.disposedUniqueCount
+          ? `当前已人工处置 ${projection.disposedUniqueCount} 个唯一漏洞（${projection.disposedFindings.length} 条记录）`
+          : `当前已人工处置 ${projection.disposedUniqueCount} 条`,
+      );
+    }
+    if (projection.historicalAppendix.length > 0) {
+      foldedParts.push(`历史附注 ${projection.historicalAppendix.length} 节`);
+    }
+    return (
+      <div className="rpt-body-attn-bar" role="region" aria-label="报告正文视图">
+        <div className="ds-segmented" role="group" aria-label="正文聚焦模式">
+          <button
+            type="button"
+            className="ds-segmented-btn"
+            aria-pressed={attnMode === "focus"}
+            onClick={() => setAttnMode("focus")}
+          >
+            聚焦正文
+          </button>
+          <button
+            type="button"
+            className="ds-segmented-btn"
+            aria-pressed={attnMode === "full"}
+            onClick={() => setAttnMode("full")}
+          >
+            完整原文
+          </button>
+        </div>
+        <div className="rpt-body-attn-summary">
+          <span>
+            {snapshotAt
+              ? `正文为 ${formatTime(snapshotAt)} 冻结的历史快照；当前人工处置状态按最新记录折叠，原始 Markdown 与导出不变。`
+              : "正文为冻结的历史快照；当前人工处置状态按最新记录折叠，原始 Markdown 与导出不变。"}
+          </span>
+          {isFocused && foldedParts.length > 0 && (
+            <span className="rpt-body-attn-muted">默认已收起：{foldedParts.join(" · ")}</span>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderFoldedBodyBuckets = () => {
+    if (!isFocused || !projection) return null;
+    return (
+      <div className="attn-buckets rpt-body-attn-buckets">
+        {projection.disposedFindings.length > 0 && (
+          <section className="attn-bucket" aria-label="当前已人工处置的漏洞条目">
+            <button
+              type="button"
+              className="attn-bucket-toggle"
+              aria-expanded={disposedBucketOpen}
+              onClick={() => setDisposedBucketOpen((open) => !open)}
+            >
+              {disposedBucketOpen ? <ChevronDown size={14} trigger="none" /> : <ChevronRight size={14} trigger="none" />}
+              <span className="attn-bucket-title">当前已人工处置</span>
+              <span className="rpt-section-count tabular-nums">{projection.disposedUniqueCount}</span>
+              <span className="attn-bucket-hint">
+                {projection.disposedFindings.length !== projection.disposedUniqueCount
+                  ? `历史报告快照中仍记录为已确认，当前已归档或确认误报（${projection.disposedFindings.length} 条记录）`
+                  : "历史报告快照中仍记录为已确认，当前已归档或确认误报"}
+              </span>
+            </button>
+            {disposedBucketOpen && (
+              <div className="attn-bucket-body rpt-body-attn-list">
+                {projection.disposedFindings.map((item) => (
+                  <article key={item.blockKey} className="rpt-body-attn-item">
+                    <div className="rpt-body-attn-item-head">
+                      <span className="rpt-mini-badge">{disposedFindingLabel(item.disposition)}</span>
+                      <span className="rpt-body-attn-item-meta">当前状态 · 快照内仍为已确认</span>
+                    </div>
+                    <MarkdownView markdown={item.markdown} scrollable={false} />
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+        {projection.historicalAppendix.length > 0 && (
+          <section className="attn-bucket" aria-label="报告历史附注章节">
+            <button
+              type="button"
+              className="attn-bucket-toggle"
+              aria-expanded={appendixBucketOpen}
+              onClick={() => setAppendixBucketOpen((open) => !open)}
+            >
+              {appendixBucketOpen ? <ChevronDown size={14} trigger="none" /> : <ChevronRight size={14} trigger="none" />}
+              <span className="attn-bucket-title">报告历史附注</span>
+              <span className="rpt-section-count tabular-nums">{projection.historicalAppendix.length}</span>
+              <span className="attn-bucket-hint">报告生成时快照（已排除 / 未证实 / 未自动验证）；当前人工状态单独展示，未知项保持未知，不视为已处理</span>
+            </button>
+            {appendixBucketOpen && (
+              <div className="attn-bucket-body rpt-body-attn-list">
+                {projection.historicalAppendix.map((sec) => (
+                  <article key={sec.id} className="rpt-body-attn-item">
+                    <div className="rpt-body-attn-item-head">
+                      <span className="rpt-mini-badge">{sec.label}</span>
+                      {sec.currentDispositions.length === 0 ? (
+                        <span className="rpt-body-attn-item-meta">当前人工处置：未知</span>
+                      ) : (
+                        sec.currentDispositions.map((entry) => (
+                          <span key={entry.findingId} className="rpt-body-attn-item-meta">
+                            {entry.findingId} · 当前人工处置：{formatCurrentDispositionLabel(entry.disposition)}
+                          </span>
+                        ))
+                      )}
+                    </div>
+                    <MarkdownView markdown={sec.markdown} scrollable={false} />
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+      </div>
+    );
+  };
 
   const renderMarkdownPane = () => {
     if (mdError) return <div className="ds-attachment-alert" role="alert">
       {mdError.message} {mdError.action === "retry" && <button type="button" className="ds-chip-btn" onClick={() => setMdRetry((n) => n + 1)}>重试读取正文</button>}
     </div>;
     if (markdown === null) return <p className="ds-field-hint" role="status">正在读取报告正文…</p>;
-    if (scrollContainer === undefined) return <MarkdownView markdown={markdown} scrollable={false} />;
-    const anchorPrefix = `report-${reportId.slice(0, 8)}`;
-    const toc = <ScrollSpyToc markdown={markdown} anchorPrefix={anchorPrefix} scrollContainer={scrollContainer} />;
-    return (
-      <div className="flex min-w-0 flex-col gap-5 lg:flex-row lg:items-start">
-        <div className="openui-report-card min-w-0 flex-1 rounded-[24px] border px-5 py-5 sm:px-8 sm:py-7">
-          <div className="lg:hidden">{toc}</div>
-          <MarkdownView markdown={markdown} scrollable={false} headingAnchorPrefix={anchorPrefix} />
+    if (scrollContainer === undefined) {
+      return (
+        <div className="flex min-w-0 flex-col gap-3">
+          {renderMarkdownAttentionBar()}
+          <MarkdownView markdown={displayedMarkdown} scrollable={false} />
+          {renderFoldedBodyBuckets()}
         </div>
-        {toc}
+      );
+    }
+    const anchorPrefix = `report-${reportId.slice(0, 8)}`;
+    const toc = <ScrollSpyToc markdown={displayedMarkdown} anchorPrefix={anchorPrefix} scrollContainer={scrollContainer} />;
+    return (
+      <div className="flex min-w-0 flex-col gap-4">
+        {renderMarkdownAttentionBar()}
+        <div className="flex min-w-0 flex-col gap-5 lg:flex-row lg:items-start">
+          <div className="openui-report-card min-w-0 flex-1 rounded-[24px] border px-5 py-5 sm:px-8 sm:py-7">
+            <div className="lg:hidden">{toc}</div>
+            <MarkdownView markdown={displayedMarkdown} scrollable={false} headingAnchorPrefix={anchorPrefix} />
+          </div>
+          {toc}
+        </div>
+        {renderFoldedBodyBuckets()}
       </div>
     );
   };
@@ -212,31 +395,49 @@ function ReportBody({
       </div>
 
       {mode === "interactive" && (
-        openuiError ? (
-          <div className="flex min-w-0 flex-col gap-3">
-            <div className="ds-attachment-alert flex flex-wrap items-center gap-2" role="alert">
-              <span>{openuiError.message} 已可切换或查看 Markdown 原文。</span>
-              {openuiError.action === "retry" && (
-                <button type="button" className="ds-chip-btn" onClick={() => setOpenuiRetry((n) => n + 1)}>
-                  重试加载交互视图
+        <div className="flex min-w-0 flex-col gap-3">
+          {reportKind === "task_report" && (
+            <div className="rpt-body-attn-bar" role="note" aria-label="交互式报告视图范围">
+              <div className="rpt-body-attn-summary">
+                <span>交互式报告保持完整快照视图；按当前人工处置折叠仅作用于 Markdown 正文视图。</span>
+              </div>
+              {canFocusMarkdown && (
+                <button
+                  type="button"
+                  className="ds-chip-btn"
+                  onClick={() => setMode("markdown")}
+                >
+                  切换到 Markdown 聚焦视图
                 </button>
               )}
-              <button type="button" className="ds-chip-btn" onClick={() => setMode("markdown")}>
-                查看 Markdown 原文
-              </button>
             </div>
-            {markdown !== null && <MarkdownView markdown={markdown} scrollable={false} />}
-          </div>
-        ) : openui === null ? (
-          <p className="ds-field-hint" role="status">正在加载交互报告…</p>
-        ) : (
-          <OpenUIReportRenderer
-            source={openui}
-            fallbackMarkdown={markdown}
-            onOpenFinding={onOpenFinding}
-            onOpenFact={onOpenFact}
-          />
-        )
+          )}
+          {openuiError ? (
+            <div className="flex min-w-0 flex-col gap-3">
+              <div className="ds-attachment-alert flex flex-wrap items-center gap-2" role="alert">
+                <span>{openuiError.message} 已可切换或查看 Markdown 原文。</span>
+                {openuiError.action === "retry" && (
+                  <button type="button" className="ds-chip-btn" onClick={() => setOpenuiRetry((n) => n + 1)}>
+                    重试加载交互视图
+                  </button>
+                )}
+                <button type="button" className="ds-chip-btn" onClick={() => setMode("markdown")}>
+                  查看 Markdown 原文
+                </button>
+              </div>
+              {markdown !== null && <MarkdownView markdown={markdown} scrollable={false} />}
+            </div>
+          ) : openui === null ? (
+            <p className="ds-field-hint" role="status">正在加载交互报告…</p>
+          ) : (
+            <OpenUIReportRenderer
+              source={openui}
+              fallbackMarkdown={markdown}
+              onOpenFinding={onOpenFinding}
+              onOpenFact={onOpenFact}
+            />
+          )}
+        </div>
       )}
 
       {mode === "markdown" && renderMarkdownPane()}

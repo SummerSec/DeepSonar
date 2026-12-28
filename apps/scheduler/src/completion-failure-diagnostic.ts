@@ -7,16 +7,21 @@ import { PlatformRuntimeHandlerError, type PlatformRuntimeHandlerContext } from 
 import { completionDoneEventId, completionInputDigest, completionReceiptId } from "./domains/event-ingestion/completion-receipt.js";
 import { completionRecoveryIdentity } from "./domains/job-attempt/recovery.js";
 import { handoffJobToCompletionRecoveryWait } from "./domains/job-attempt/completion-recovery-handoff.js";
+import { summarizeErrorForLog } from "./safe-error-log.js";
 import {
+  COMPLETION_CRITICAL_CONTROL_OPERATIONS,
   completionUnobservedMessage,
   isOptionalAuxiliaryControlOperation,
   isPlatformCompletionBlocked,
   isPlatformCompletionBlockerCode,
+  isPlatformHandlerBlocked,
   platformCompletionBlockedMessage,
+  platformHandlerBlockedMessage,
   type CompletionDiagnosticState,
   type CompletionHostRejectionSummary,
   type CompletionRecoveryDiagnosticSummary,
   type CompletionUnobservedInput,
+  type PlatformHandlerFailureSummary,
 } from "./completion-unobserved-message.js";
 
 const ANALYSIS_GATE_BLOCKER_KEYS = [
@@ -77,6 +82,51 @@ type RecordedHostRejection = CompletionHostRejectionSummary & {
   sequence: number;
   observed_at: string;
 };
+
+type RecordedPlatformHandlerFailure = {
+  operation: string;
+  code: "HANDLER_FAILED";
+  repair_category: "unknown_external_effect";
+  count: number;
+  first_sequence: number;
+  last_sequence: number;
+  first_observed_at: string;
+  last_observed_at: string;
+  error_name: string | null;
+};
+
+function unwrapRootHandlerError(error: unknown): unknown {
+  if (error instanceof PlatformRuntimeHandlerError && error.code === "HANDLER_FAILED" && "cause" in error && error.cause !== undefined) {
+    return error.cause;
+  }
+  return error;
+}
+
+function selectPrimaryPlatformHandlerFailure(
+  failures: ReadonlyMap<string, RecordedPlatformHandlerFailure>,
+): RecordedPlatformHandlerFailure | null {
+  const candidates = [...failures.values()].filter((item) => !isOptionalAuxiliaryControlOperation(item.operation));
+  if (candidates.length === 0) return null;
+  candidates.sort((left, right) => {
+    const leftCritical = COMPLETION_CRITICAL_CONTROL_OPERATIONS.has(left.operation) ? 1 : 0;
+    const rightCritical = COMPLETION_CRITICAL_CONTROL_OPERATIONS.has(right.operation) ? 1 : 0;
+    if (leftCritical !== rightCritical) return rightCritical - leftCritical;
+    if (left.count !== right.count) return right.count - left.count;
+    return left.first_sequence - right.first_sequence;
+  });
+  return candidates[0] ?? null;
+}
+
+function toHandlerFailureSummary(recorded: RecordedPlatformHandlerFailure | null): PlatformHandlerFailureSummary | null {
+  if (!recorded) return null;
+  return {
+    operation: recorded.operation,
+    code: "HANDLER_FAILED",
+    repairCategory: "unknown_external_effect",
+    count: recorded.count,
+    ...(recorded.error_name ? { errorName: recorded.error_name } : {}),
+  };
+}
 
 type SanitizedRecoveryDiagnostic = {
   recovery_ref: string;
@@ -252,6 +302,7 @@ export function createCompletionFailureDiagnostics(input: {
   let lastHostRejection: RecordedHostRejection | null = null;
   let lastAnalysisGateRejection: RecordedHostRejection | null = null;
   let lastOptionalToolRejection: RecordedHostRejection | null = null;
+  const platformHandlerFailures = new Map<string, RecordedPlatformHandlerFailure>();
   let completionState: CompletionDiagnosticState | undefined;
   let acceptedReceiptEventId: string | null = null;
   let rejectedReceiptEventId: string | null = null;
@@ -259,18 +310,25 @@ export function createCompletionFailureDiagnostics(input: {
   let completionRecoverySummary: CompletionRecoveryDiagnosticSummary | null = null;
   let captureState: "not_attempted" | "persisted" | "unavailable" = "not_attempted";
 
-  const messageInput = (): CompletionUnobservedInput => ({
-    jobId: input.jobId,
-    attemptId: input.attemptId,
-    diagnostic: captureState,
-    completionState,
-    acceptedReceiptEventId,
-    rejectedReceiptEventId,
-    rejectionCode,
-    lastHostRejection: toHostRejectionSummary(lastHostRejection),
-    analysisGateRejection: toHostRejectionSummary(lastAnalysisGateRejection),
-    completionRecovery: completionRecoverySummary,
-  });
+  const messageInput = (): CompletionUnobservedInput => {
+    const primary = selectPrimaryPlatformHandlerFailure(platformHandlerFailures);
+    return {
+      jobId: input.jobId,
+      attemptId: input.attemptId,
+      diagnostic: captureState,
+      completionState,
+      acceptedReceiptEventId,
+      rejectedReceiptEventId,
+      rejectionCode,
+      lastHostRejection: toHostRejectionSummary(lastHostRejection),
+      analysisGateRejection: toHostRejectionSummary(lastAnalysisGateRejection),
+      completionRecovery: completionRecoverySummary,
+      platformHandlerFailure: toHandlerFailureSummary(primary),
+      platformHandlerFailures: [...platformHandlerFailures.values()]
+        .map((item) => toHandlerFailureSummary(item))
+        .filter((item): item is PlatformHandlerFailureSummary => item !== null),
+    };
+  };
 
   return {
     observePersisted(event: Record<string, unknown>, evidenceSeq: number) {
@@ -286,23 +344,65 @@ export function createCompletionFailureDiagnostics(input: {
       return async (context: PlatformRuntimeHandlerContext) => {
         try { return await handler(context); } catch (error) {
           rejectionSequence += 1;
+          const observedAt = new Date().toISOString();
           const operation = code(context.operationId);
           const gateBlockers = error instanceof PlatformRuntimeHandlerError
             ? extractAnalysisGateBlockers(error.rejection?.details)
             : [];
+          const isUnavailable = error instanceof PlatformRuntimeHandlerError
+            && (error.code === "HANDLER_NOT_REGISTERED" || error.code === "OPERATION_HANDLER_NOT_REGISTERED");
+          const isOperationRejected = error instanceof PlatformRuntimeHandlerError
+            && error.code === "OPERATION_REJECTED";
+          const isHandlerFailed = !isOperationRejected && !isUnavailable;
+          const resolvedCode = isOperationRejected
+            ? code(error.rejection?.errorCode ?? error.code)
+            : isUnavailable
+              ? "HANDLER_UNAVAILABLE"
+              : "HANDLER_FAILED";
           const nextRejection: RecordedHostRejection = {
             operation,
-            code: error instanceof PlatformRuntimeHandlerError ? code(error.rejection?.errorCode ?? error.code) : "UNCLASSIFIED",
+            code: resolvedCode,
             ...(gateBlockers.length ? { gateBlockers } : {}),
             sequence: rejectionSequence,
-            observed_at: new Date().toISOString(),
+            observed_at: observedAt,
           };
           // #1751 / #1749：可选收尾/辅助工具拒绝独立隔离，不覆盖核心工具拒绝，也不混入完成失败主因。
-          // 核心工具拒绝按真实发生顺序记录，不再被更早的 analysis_complete_gate 覆盖；早先收口门阻塞项另存独立历史字段（#1624）。
+          // #1938：HANDLER_FAILED（含原生未分类异常）按操作累计，且关键完成操作的平台 500 不得被后续非关键操作覆盖。
           if (isOptionalAuxiliaryControlOperation(operation)) {
             lastOptionalToolRejection = nextRejection;
           } else {
-            lastHostRejection = nextRejection;
+            if (isHandlerFailed && operation) {
+              const errName = code(summarizeErrorForLog(unwrapRootHandlerError(error)).error_name) ?? "Error";
+              const prev = platformHandlerFailures.get(operation);
+              if (prev) {
+                prev.count += 1;
+                prev.last_sequence = rejectionSequence;
+                prev.last_observed_at = observedAt;
+                prev.error_name = errName;
+              } else {
+                platformHandlerFailures.set(operation, {
+                  operation,
+                  code: "HANDLER_FAILED",
+                  repair_category: "unknown_external_effect",
+                  count: 1,
+                  first_sequence: rejectionSequence,
+                  last_sequence: rejectionSequence,
+                  first_observed_at: observedAt,
+                  last_observed_at: observedAt,
+                  error_name: errName,
+                });
+              }
+            }
+            const preserveCriticalHandlerFailure = Boolean(
+              lastHostRejection
+              && lastHostRejection.code === "HANDLER_FAILED"
+              && lastHostRejection.operation
+              && COMPLETION_CRITICAL_CONTROL_OPERATIONS.has(lastHostRejection.operation)
+              && !(operation && COMPLETION_CRITICAL_CONTROL_OPERATIONS.has(operation)),
+            );
+            if (!preserveCriticalHandlerFailure) {
+              lastHostRejection = nextRejection;
+            }
             if (gateBlockers.length > 0) lastAnalysisGateRejection = nextRejection;
           }
           throw error;
@@ -326,16 +426,25 @@ export function createCompletionFailureDiagnostics(input: {
       rejectedReceiptEventId = completionState === "rejected" ? verifiedReceiptEventId : null;
       rejectionCode = completionState === "rejected" ? code(receipt?.rejection_code) : null;
       completionRecoverySummary = completionState === "rejected" ? toRecoverySummary(diagnostic.completion_recovery) : null;
+      const primaryHandlerFailure = selectPrimaryPlatformHandlerFailure(platformHandlerFailures);
+      const allHandlerFailures = [...platformHandlerFailures.values()];
+      const handlerBlocked = isPlatformHandlerBlocked(messageInput());
       try {
         await input.writer.appendNormalized({
           type: "run.completion_diagnostic",
           v: 1,
           ...diagnostic,
+          ...(handlerBlocked ? {
+            failure_classification: "platform_handler_failed",
+            next_action: "inspect_platform_handler_failure_and_reconcile",
+          } : {}),
           reason,
           last_persisted_tool: lastTool,
           last_host_rejection: lastHostRejection,
           ...(lastAnalysisGateRejection ? { analysis_gate_rejection: lastAnalysisGateRejection } : {}),
           ...(lastOptionalToolRejection ? { optional_tool_rejection: lastOptionalToolRejection } : {}),
+          ...(primaryHandlerFailure ? { platform_handler_failure: primaryHandlerFailure } : {}),
+          ...(allHandlerFailures.length > 0 ? { platform_handler_failures: allHandlerFailures } : {}),
         });
         captureState = "persisted";
       } catch { captureState = "unavailable"; }
@@ -367,6 +476,11 @@ export function createCompletionFailureDiagnostics(input: {
       if (isPlatformCompletionBlocked(current)) {
         const error = new Error(platformCompletionBlockedMessage(current));
         Object.assign(error, { code: "PLATFORM_COMPLETION_BLOCKED" });
+        return error;
+      }
+      if (isPlatformHandlerBlocked(current)) {
+        const error = new Error(platformHandlerBlockedMessage(current));
+        Object.assign(error, { code: "PLATFORM_HANDLER_FAILED" });
         return error;
       }
       const error = new Error(completionUnobservedMessage(current));

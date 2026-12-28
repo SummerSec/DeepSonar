@@ -28,6 +28,7 @@ import {
   type SkillSource,
   type SkillSourceDetail,
 } from "./api";
+import { ApiRequestError } from "./login-error";
 import { RoleInstructionsSection } from "./components/RoleInstructionsSection";
 import { CliIcon } from "./components/CliBadge";
 import { SearchableSelect } from "./SearchableSelect";
@@ -208,7 +209,12 @@ export function RoleConfigEditor({
   const [baselineBusy, setBaselineBusy] = useState(false);
   const [baselineError, setBaselineError] = useState<string | null>(null);
   const [syncedView, setSyncedView] = useState<RoleConfigView | null>(null);
-  const activeView = syncedView ?? initial ?? null;
+  const [authRevoked, setAuthRevoked] = useState(false);
+  useEffect(() => {
+    if (!initial) setSyncedView(null);
+    setAuthRevoked(false);
+  }, [initial, roleName, projectId]);
+  const activeView = authRevoked ? null : (syncedView ?? initial ?? null);
 
   const section = controlledSection ?? internalSection;
   const setSection = (next: RoleEditorSection) => {
@@ -365,6 +371,12 @@ export function RoleConfigEditor({
       setSyncedView(updated);
       onInstructionsSynced?.();
     } catch (e) {
+      if (e instanceof ApiRequestError && (e.status === 401 || e.status === 403)) {
+        setSyncedView(null);
+        setAuthRevoked(true);
+        setForm((current) => ({ ...current, instructions_mode: "append", instructions_markdown: "" }));
+        onInstructionsSynced?.();
+      }
       setBaselineError(e instanceof Error ? e.message : String(e));
     } finally {
       setBaselineBusy(false);
@@ -387,6 +399,12 @@ export function RoleConfigEditor({
       setForm((current) => ({ ...current, instructions_mode: "append", instructions_markdown: "" }));
       onInstructionsSynced?.();
     } catch (e) {
+      if (e instanceof ApiRequestError && (e.status === 401 || e.status === 403)) {
+        setSyncedView(null);
+        setAuthRevoked(true);
+        setForm((current) => ({ ...current, instructions_mode: "append", instructions_markdown: "" }));
+        onInstructionsSynced?.();
+      }
       setBaselineError(e instanceof Error ? e.message : String(e));
     } finally {
       setBaselineBusy(false);
@@ -728,30 +746,38 @@ export function RoleConfigEditor({
                 </HelpTip>
               </div>
               <span className="rw-meta-mono">
-                {instructionLength > 0
-                  ? `${form.instructions_mode === "replace" ? "替换" : "追加"} · ${instructionLength} 字`
-                  : (isBuiltin && form.instructions_mode === "append" ? "使用内置默认" : "未填写")}
+                {authRevoked
+                  ? "权限已失效"
+                  : instructionLength > 0
+                    ? `${form.instructions_mode === "replace" ? "替换" : "追加"} · ${instructionLength} 字`
+                    : (isBuiltin && form.instructions_mode === "append" ? "使用内置默认" : "未填写")}
               </span>
             </div>
-            <RoleInstructionsSection
-              alwaysOpen
-              isBuiltin={isBuiltin}
-              isProjectOverride={Boolean(projectId)}
-              mode={form.instructions_mode}
-              markdown={form.instructions_markdown}
-              builtinMarkdown={activeView?.builtin_instructions_markdown ?? null}
-              acknowledgedBuiltinMarkdown={activeView?.acknowledged_builtin_markdown ?? null}
-              baseLayerMarkdown={projectId ? globalEffectiveInstructions : (activeView?.builtin_instructions_markdown ?? null)}
-              baselineStatus={baselineStatus}
-              hasBuiltinUpdate={hasBuiltinUpdate}
-              actionBusy={baselineBusy}
-              actionError={baselineError}
-              canManageBaselineActions={Boolean(activeView?.id && !isNewProjectOverride)}
-              onModeChange={(nextMode) => setForm((current) => ({ ...current, instructions_mode: nextMode }))}
-              onMarkdownChange={(value) => setForm((current) => ({ ...current, instructions_markdown: value }))}
-              onAcknowledgeBuiltin={handleAcknowledgeBuiltin}
-              onResetInstructions={handleResetInstructions}
-            />
+            {authRevoked ? (
+              <div className="ds-attachment-alert" role="alert">
+                {baselineError ?? "当前会话已无权查看该角色的长期指令。"}
+              </div>
+            ) : (
+              <RoleInstructionsSection
+                alwaysOpen
+                isBuiltin={isBuiltin}
+                isProjectOverride={Boolean(projectId)}
+                mode={form.instructions_mode}
+                markdown={form.instructions_markdown}
+                builtinMarkdown={activeView?.builtin_instructions_markdown ?? null}
+                acknowledgedBuiltinMarkdown={activeView?.acknowledged_builtin_markdown ?? null}
+                baseLayerMarkdown={authRevoked ? null : (projectId ? globalEffectiveInstructions : (activeView?.builtin_instructions_markdown ?? null))}
+                baselineStatus={baselineStatus}
+                hasBuiltinUpdate={hasBuiltinUpdate}
+                actionBusy={baselineBusy}
+                actionError={baselineError}
+                canManageBaselineActions={Boolean(activeView?.id && !isNewProjectOverride)}
+                onModeChange={(nextMode) => setForm((current) => ({ ...current, instructions_mode: nextMode }))}
+                onMarkdownChange={(value) => setForm((current) => ({ ...current, instructions_markdown: value }))}
+                onAcknowledgeBuiltin={handleAcknowledgeBuiltin}
+                onResetInstructions={handleResetInstructions}
+              />
+            )}
           </div>
         )}
 

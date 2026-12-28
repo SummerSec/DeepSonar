@@ -55,8 +55,8 @@ test("assembleProjectReports groups versions and latest confirmed Finding report
       { id: "tr-b1", canvas_id: "canvas-b", version: 1, status: "generating" },
     ],
     findings: [
-      { id: "f-1", title: "XSS", severity: "high", verify_status: "confirmed", canvas_id: "canvas-a" },
-      { id: "f-2", title: "SQLi", severity: "critical", verify_status: "confirmed", canvas_id: "canvas-a" },
+      { id: "f-1", title: "XSS", severity: "high", verify_status: "confirmed", disposition: "archived", canvas_id: "canvas-a" },
+      { id: "f-2", title: "SQLi", severity: "critical", verify_status: "confirmed", disposition: "open", canvas_id: "canvas-a" },
       { id: "f-3", title: "No report yet", severity: null, verify_status: "confirmed", canvas_id: "canvas-b" },
     ],
     findingReports: [
@@ -73,6 +73,9 @@ test("assembleProjectReports groups versions and latest confirmed Finding report
   assert.equal(aggregated.tasks[1].kind, "compose");
   assert.deepEqual(aggregated.tasks[1].task_reports.map((report) => report.id), ["tr-a2", "tr-a1"]);
   assert.equal(aggregated.tasks[1].finding_reports.length, 2);
+  assert.equal(aggregated.tasks[1].finding_reports[0].disposition, "archived");
+  assert.equal(aggregated.tasks[1].finding_reports[1].disposition, "open");
+  assert.equal(aggregated.tasks[0].finding_reports[0].disposition, "open");
   assert.equal(aggregated.tasks[1].finding_reports[0].report?.id, "fr-1-new");
   assert.equal(aggregated.tasks[1].finding_reports[1].report?.id, "fr-2");
   assert.equal(aggregated.tasks[0].finding_reports[0].report, null);

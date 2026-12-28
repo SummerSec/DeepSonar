@@ -1,5 +1,5 @@
 import { FileText, RotateCw } from "kubai-icons-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, TaskReportUnavailableError, type ProjectFindingReportItem, type TaskReport, type TaskReportAvailability } from "./api";
 import { useOptionalAuth } from "./auth";
 import { getAuthGeneration } from "./auth-session";
@@ -203,6 +203,14 @@ export function ReportPanel({
   useEffect(() => {
     setReport(resolveSelectedTaskReport(versions, selectedVersionId));
   }, [versions, selectedVersionId]);
+
+  const findingDispositions = useMemo(() => {
+    const map = new Map<string, string | null | undefined>();
+    for (const item of findingReports) {
+      map.set(item.finding_id, item.disposition ?? null);
+    }
+    return map;
+  }, [findingReports]);
 
   const versionSwitcher = versions.length > 0 && (
     <SearchableSelect
@@ -440,6 +448,9 @@ export function ReportPanel({
           scrollContainer={scrollContainerRef.current}
           hasOpenUI={hasOpenUI}
           openuiSourceKind={s.openui_source ?? null}
+          reportKind="task_report"
+          snapshotAt={s.generated_at ?? report.updated_at}
+          findingDispositions={findingDispositions}
           onOpenFinding={onOpenFinding}
           onOpenFact={onOpenFact}
         />

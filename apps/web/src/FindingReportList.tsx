@@ -1,6 +1,8 @@
-import { ArrowRight, Download } from "kubai-icons-react";
+import { ArrowRight, ChevronDown, ChevronRight, Download } from "kubai-icons-react";
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { api, type ProjectFindingReportItem } from "./api";
+import { partitionFindingReportsByDisposition } from "./report-attention-view";
 import {
   DELIVERABLE_STATUS_LABEL,
   FINDING_REPORT_LIST_EMPTY,
@@ -20,13 +22,16 @@ export function FindingReportList({
   onOpenFinding?: (findingId: string) => void;
   findingHref?: (findingId: string) => string;
 }) {
+  const [showDisposed, setShowDisposed] = useState(false);
+
   if (items.length === 0) {
     return <EmptyState title={FINDING_REPORT_LIST_EMPTY.title} hint={FINDING_REPORT_LIST_EMPTY.hint} />;
   }
 
-  return (
+  const { active, disposed } = partitionFindingReportsByDisposition(items);
+  const renderList = (list: ProjectFindingReportItem[]) => (
     <ul className="rpt-list">
-      {items.map((item) => {
+      {list.map((item) => {
         const report = item.report;
         const href = findingHref?.(item.finding_id);
         const status = findingItemDeliverableStatus(item);
@@ -84,5 +89,34 @@ export function FindingReportList({
         );
       })}
     </ul>
+  );
+
+  return (
+    <div className="flex flex-col gap-3">
+      {active.length > 0 ? (
+        renderList(active)
+      ) : (
+        <EmptyState
+          title="当前没有待跟进漏洞报告"
+          hint={`共 ${disposed.length} 条已归档或标记为误报的漏洞报告已收敛到下方，内容与下载保持完整。`}
+        />
+      )}
+      {disposed.length > 0 && (
+        <section className="attn-bucket" aria-label="已处置漏洞报告">
+          <button
+            type="button"
+            className="attn-bucket-toggle"
+            aria-expanded={showDisposed}
+            onClick={() => setShowDisposed((prev) => !prev)}
+          >
+            {showDisposed ? <ChevronDown size={14} trigger="none" /> : <ChevronRight size={14} trigger="none" />}
+            <span className="attn-bucket-title">已处置漏洞报告</span>
+            <span className="rpt-section-count tabular-nums">{disposed.length}</span>
+            <span className="attn-bucket-hint">已归档或标记为误报的漏洞报告</span>
+          </button>
+          {showDisposed && <div className="attn-bucket-body">{renderList(disposed)}</div>}
+        </section>
+      )}
+    </div>
   );
 }
