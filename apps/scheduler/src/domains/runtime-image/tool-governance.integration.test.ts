@@ -170,13 +170,20 @@ if (!testDatabaseUrl) {
       assert.equal(second.support_job_count, 2);
       assert.equal(second.support_project_count, 2);
 
-      // Project A scoped list cannot see Project B's private reason or job_id
+      // Project A scoped list only sees Project A's own counts and reasons (no cross-project leakage)
       const scopedListA = await listRuntimeImageToolRequests(sql, { projectId: projectA }, { targetImageKey: imageKey });
       assert.equal(scopedListA.items.length, 1);
       const itemA = scopedListA.items[0]!;
-      assert.equal(itemA.support_job_count, 2);
+      assert.equal(itemA.support_job_count, 1);
+      assert.equal(itemA.support_project_count, 1);
       assert.equal(itemA.recent_reasons.some((r) => r.reason.includes("项目B私有理由")), false);
       assert.equal(itemA.recent_reasons.some((r) => r.job_id === jobB1), false);
+
+      // Platform-level global list aggregates deduplicated votes across both projects
+      const globalList = await listRuntimeImageToolRequests(sql, {}, { targetImageKey: imageKey });
+      assert.equal(globalList.items.length, 1);
+      assert.equal(globalList.items[0]?.support_job_count, 2);
+      assert.equal(globalList.items[0]?.support_project_count, 2);
 
       // Review decision never mutates runtime_images or runtime_image_versions
       const [imgBefore] = await sql`SELECT updated_at, enabled FROM runtime_images WHERE id = ${imageId}`;
@@ -184,11 +191,12 @@ if (!testDatabaseUrl) {
 
       const reviewed = await reviewRuntimeImageToolRequest(
         sql,
-        { actor: { id: "admin-test", role: "admin" }, ip: "127.0.0.1", headers: {} } as never,
+        { actor: { type: "user", name: "admin-test" }, ip: "127.0.0.1", headers: {} } as never,
         reqIdA,
         { status: "planned", decision_reason: "纳入下个迭代评审" },
       );
       assert.equal(reviewed.status, "planned");
+      assert.equal(reviewed.reviewed_by, "admin-test");
 
       const [imgAfter] = await sql`SELECT updated_at, enabled FROM runtime_images WHERE id = ${imageId}`;
       const [verAfter] = await sql`SELECT trust_status, tools_json FROM runtime_image_versions WHERE id = ${versionId}`;
