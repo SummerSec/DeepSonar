@@ -196,4 +196,4 @@ Web 界面在镜像市场页提供平台全局的 `selected_channel` 选择器�
 - 官方目录版本条目支持可选字段 `tools`（由发布流水线从镜像内 `/opt/deepsonar/tool-manifest.json` 规范化提取，格式为 `{ name, version, capabilities?, source? }[]`，解析与严格校验见 `apps/scheduler/src/runtime-image-tools.ts` 与 `agent-harness/generate-runtime-image-registry.mjs`）。
 - 同步入库（`applyOfficialRuntimeCatalog`）、本地采纳（`adopt-local` / `official-digest` 本地探测）与 `apps/image-admission` 准入扫描均将规范化后的工具列表写入 `runtime_image_versions.tools_json`；若后续同步输入缺少 `tools`（空数组），保留数据库中已有非空 `tools_json` 不覆盖清空。
 - 远端发布清单某官方版本缺少 `tools` 时，若随包内置目录存在同 `(image_key, digest)` 或 `(image_key, tools_manifest_sha256)` 声明，Scheduler 合并补齐该工具清单；`list_available_runtime_images` 透出规范化工具名列表 `tools`。
-- `runtime_image_versions.tools_json` 同时是宿主机侧工具观测切面（`apps/scheduler/src/domains/runtime-image/tool-usage-observer.ts`）的唯一白名单输入。后续新接入镜像或新增工具在 `/opt/deepsonar/tool-manifest.json`（及 `versions[].tools`）如实声明，并确保主命令名与 `tools_json[].name` 对齐（或登记于 `SAFE_COMMAND_ALIASES`），即自动纳入使用观测，无需在容器内埋点。
+- `runtime_image_versions.tools_json` 同时是宿主机观测切面（`apps/scheduler/src/domains/runtime-image/tool-usage-observer.ts`）的唯一白名单输入；接入规则与不变量见 [ADR-0035](architecture/adr/0035-runtime-image-tool-aspect-observability.md)。

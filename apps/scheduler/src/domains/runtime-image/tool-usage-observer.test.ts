@@ -113,3 +113,49 @@ test("deriveObservationStatus cleanly separates all 5 states", () => {
   assert.equal(deriveObservationStatus({ totalJobs: 3, observedJobs: 3, invocationCount: 0 }), "no_direct_usage_observed");
   assert.equal(deriveObservationStatus({ totalJobs: 3, observedJobs: 2, invocationCount: 5 }), "observed_used");
 });
+
+test("aspect automatically observes future custom image tools from frozen tools_json without hardcoding", async () => {
+  const capturedQueries: Array<{ sql: string; values: unknown[] }> = [];
+  const fakeDb = (strings: TemplateStringsArray, ...values: unknown[]) => {
+    const sqlText = strings.join("?");
+    capturedQueries.push({ sql: sqlText, values });
+    if (sqlText.includes("SELECT tools_json")) {
+      return Promise.resolve([{ tools_json: [{ name: "fn-scanner", version: "2.1.0" }] }]);
+    }
+    return Promise.resolve([]);
+  };
+
+  const aspect = createRuntimeImageToolUsageObserver({
+    db: fakeDb as never,
+    projectId: "00000000-0000-4000-8000-000000000011",
+    jobId: "00000000-0000-4000-8000-000000000012",
+    attemptId: "00000000-0000-4000-8000-000000000013",
+    runtimeImageId: "00000000-0000-4000-8000-000000000014",
+    runtimeImageVersionId: "00000000-0000-4000-8000-000000000015",
+    imageKey: "deepsonar-future-custom",
+    toolsManifestSha256: "b".repeat(64),
+    flushIntervalMs: 60_000,
+  });
+
+  aspect.observeStreamEvent("bash", { command: "fn-scanner --token SECRET_FUTURE_TOKEN --target app.internal" });
+  await aspect.flush();
+
+  const serialized = JSON.stringify(capturedQueries);
+  assert.equal(serialized.includes("SECRET_FUTURE_TOKEN"), false);
+  assert.equal(serialized.includes("app.internal"), false);
+  assert.ok(
+    capturedQueries.some(
+      (q) =>
+        q.sql.includes("INSERT INTO runtime_image_tool_usage_runs")
+        && q.values.includes("deepsonar-future-custom"),
+    ),
+  );
+  assert.ok(
+    capturedQueries.some(
+      (q) =>
+        q.sql.includes("INSERT INTO runtime_image_tool_usages")
+        && q.values.includes("fn-scanner")
+        && q.values.includes(1),
+    ),
+  );
+});

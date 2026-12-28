@@ -104,7 +104,12 @@ APT 快照预检遇到连接或请求超时时，在[同一固定地址](../../a
 
 新增或升级任何第三方依赖库、镜像内工具或容器镜像前，必须先实时查询上游最新稳定版本（本地可执行 `pnpm deps:check-freshness` 或直接查询官方 registry / Release），按精确版本与内容哈希或不可变 digest 锁定，不得凭记忆手写过期版本；补充传递依赖哈希时须对齐基础镜像既有版本，禁止静默降级基础镜像中预装的更新系统包（例如 `certifi` 根证书包）。若因上游兼容边界锁死旧版本，必须在同一锁文件或配置旁标注原因与解除条件，并同步更新 [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md)。
 
-**镜像工具切面观测规范（#1957）**：后续任何新接入镜像或镜像新增工具，都必须纳入统一使用观测。观测必须采用宿主机侧横切切面（Aspect）实现，统一挂接于归一化工具/命令事件流（`executor-real.ts` → `apps/scheduler/src/domains/runtime-image/tool-usage-observer.ts`），与具体镜像、业务角色及工具实现解耦；禁止在镜像内埋点、注入拦截 wrapper 或按单个工具散落硬编码统计逻辑。切面以当前 Job 冻结版本的 `runtime_image_versions.tools_json` 为唯一白名单真相源：新镜像或新工具在 `/opt/deepsonar/tool-manifest.json` 及目录 `versions[].tools` 如实声明后即自动接入观测。若包名与可执行命令名不一致，优先使 `tools_json[].name` 与主命令名对齐，或在 `tool-usage-observer.ts` 的 `SAFE_COMMAND_ALIASES` 登记安全别名，严禁越过冻结 `tools_json` 扩大白名单。切面必须守住三项不变量：仅落库规范工具名、计数与运行覆盖记录（严禁保存原始命令、参数或环境变量）；观测失败 fail-open（经 `warnSwallowedError` 记录），绝不阻塞或改变主任务状态；未采集（`uncollected`）与无运行（`no_runs`）必须返回 `null` / `—`，严禁用 `0` 代替未知。
+**镜像工具切面观测清单（#1957）**：权威决策与不变量见 [ADR-0035](adr/0035-runtime-image-tool-aspect-observability.md)。后续接入新镜像或新增工具时按以下四步执行：
+
+1. 在镜像 `/opt/deepsonar/tool-manifest.json`（及 `versions[].tools`）如实声明工具，并尽量让 `tools_json[].name` 与主命令名对齐；
+2. 包名与可执行命令名不一致时，在 [`tool-usage-observer.ts`](../../apps/scheduler/src/domains/runtime-image/tool-usage-observer.ts) 的 `SAFE_COMMAND_ALIASES` 登记安全别名；
+3. 严禁在容器镜像内埋点、注入 PATH wrapper 或另建旁路统计表；
+4. 若新增非 Shell 的受治理工具调用通道，统一在 `tool-usage-observer.ts` 扩展事件抽取，仍受冻结 `tools_json` 白名单约束。
 
 ### 3.4 Pi 观测内存的条件准入（#815）
 

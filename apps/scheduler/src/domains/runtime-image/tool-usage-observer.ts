@@ -1,5 +1,6 @@
 /**
  * #1957 镜像单工具使用观测（宿主侧白名单抽取）。
+ * 遵循 ADR-0035 宿主机横切切面契约：以冻结 `tools_json` 为唯一白名单真相源。
  *
  * 硬边界：
  * - 只从顶层 Shell 命令提取命令名，并仅保留命中当前 Job 冻结 `tools_json` 白名单的规范工具名；
@@ -289,6 +290,9 @@ export interface RuntimeImageToolUsageObserver {
   observeStreamEvent(toolName: string, input: unknown): void;
   flush(): Promise<void>;
 }
+
+/** ADR-0035：宿主机侧镜像工具观测横切切面契约别名。 */
+export type RuntimeToolObservationAspect = RuntimeImageToolUsageObserver;
 
 const NOOP_OBSERVER: RuntimeImageToolUsageObserver = {
   observeStreamEvent() {},
