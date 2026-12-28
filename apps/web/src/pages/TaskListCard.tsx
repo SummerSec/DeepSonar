@@ -141,7 +141,7 @@ export function TaskListCard({
                 <SemanticChip tone="warn" dot live compact value="待人工" />
               )}
               {isGoalAutodispatch && (
-                <SemanticChip tone="running" compact value="自动补位" />
+                <SemanticChip tone="running" compact value="目标驱动" />
               )}
               {isCompose && (
                 <SemanticChip
