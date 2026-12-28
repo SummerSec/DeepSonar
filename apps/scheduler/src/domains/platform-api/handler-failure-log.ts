@@ -4,12 +4,12 @@
  */
 import { inc } from "../../metrics.js";
 import { redactErrorMessageForLog, summarizeErrorForLog } from "../../safe-error-log.js";
+import { recordConsecutiveHandlerFailure, resetConsecutiveHandlerFailure } from "./registry.js";
 
-const MAX_TRACKED_KEYS = 2048;
+export { recordConsecutiveHandlerFailure, resetConsecutiveHandlerFailure };
+
 const SAFE_STACK_FRAME_MAX = 3;
 const SAFE_ID_MAX = 128;
-
-const consecutiveHandlerFailures = new Map<string, number>();
 
 export interface PlatformHandlerFailureAuditDetail {
   error_name: string;
@@ -38,10 +38,6 @@ function safeLabel(value: string | null | undefined, fallback: string): string {
   if (typeof value !== "string") return fallback;
   const cleaned = value.trim();
   return /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/u.test(cleaned) ? cleaned : fallback;
-}
-
-function failureCounterKey(jobId: string, operation: string): string {
-  return `${jobId}:${operation}`;
 }
 
 function unwrapHandlerFailureCause(error: unknown): unknown {
@@ -75,31 +71,6 @@ export function extractSanitizedStackFrames(error: unknown, maxFrames = SAFE_STA
     if (frames.length >= maxFrames) break;
   }
   return frames;
-}
-
-export function recordConsecutiveHandlerFailure(jobId: string, operation: string): number {
-  const key = failureCounterKey(jobId, operation);
-  const existing = consecutiveHandlerFailures.get(key) ?? 0;
-  const next = existing + 1;
-  if (consecutiveHandlerFailures.has(key)) {
-    consecutiveHandlerFailures.delete(key);
-  } else if (consecutiveHandlerFailures.size >= MAX_TRACKED_KEYS) {
-    const oldest = consecutiveHandlerFailures.keys().next().value;
-    if (oldest !== undefined) consecutiveHandlerFailures.delete(oldest);
-  }
-  consecutiveHandlerFailures.set(key, next);
-  return next;
-}
-
-export function resetConsecutiveHandlerFailure(jobId: string, operation?: string): void {
-  if (operation !== undefined) {
-    consecutiveHandlerFailures.delete(failureCounterKey(jobId, operation));
-    return;
-  }
-  const prefix = `${jobId}:`;
-  for (const key of consecutiveHandlerFailures.keys()) {
-    if (key.startsWith(prefix)) consecutiveHandlerFailures.delete(key);
-  }
 }
 
 export function logPlatformHandlerFailure(

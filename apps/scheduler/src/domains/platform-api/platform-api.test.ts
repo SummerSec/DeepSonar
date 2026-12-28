@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { ControlToolInputSchemasJson, ReadProjectKnowledgePayload } from "@deepsonar/shared-types";
 import type { sql } from "../../db.js";
 import { isActiveInflightPendingEffect } from "../job-attempt/active-inflight-effect.js";
@@ -1333,4 +1336,32 @@ test("#1938 invokeDurablePlanDecision 在 prepare 失败时仅当 abort 确认�
   assert.equal(abortFailed.result.body.retryable, false);
   assert.equal(JSON.stringify(abortFailed.result.body).includes("secret-token-abcdef1234567890"), false);
   assert.ok(abortFailed.handlerLogs.some((line) => JSON.parse(line).phase === "plan_prepare_abort_unconfirmed"));
+});
+
+test("#1938 registry.ts remains free of eager config/db/metrics imports", () => {
+  const schedulerRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      "-e",
+      [
+        "process.env.BLOB_DIR = '/sentinel-before';",
+        "await import('./src/domains/platform-api/registry.ts');",
+        "process.env.BLOB_DIR = '/sentinel-after';",
+        "const { config } = await import('./src/config.ts');",
+        "if (config.storage.blobDir !== '/sentinel-after') {",
+        "  throw new Error('config.storage.blobDir locked early: ' + config.storage.blobDir);",
+        "}",
+      ].join("\n"),
+    ],
+    {
+      cwd: schedulerRoot,
+      env: { ...process.env, BLOB_DIR: "/sentinel-before" },
+      encoding: "utf8",
+      timeout: 15_000,
+    },
+  );
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
 });

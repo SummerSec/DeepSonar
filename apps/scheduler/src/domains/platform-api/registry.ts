@@ -1,5 +1,4 @@
 import type { RepairFeedbackCategory, HumanPayload } from "@deepsonar/shared-types";
-import { resetConsecutiveHandlerFailure } from "./handler-failure-log.js";
 
 /**
  * Process-local bridge between a running Agent Job and the Platform Tool API.
@@ -221,6 +220,38 @@ export function registerRuntimeHandler(
   operationIds?: readonly string[],
 ): PlatformRuntimeHandlerRegistration {
   return platformRuntimeHandlerRegistry.register(jobId, handlerOrMap as never, operationIds);
+}
+
+const MAX_TRACKED_HANDLER_FAILURE_KEYS = 2048;
+const consecutiveHandlerFailures = new Map<string, number>();
+
+function failureCounterKey(jobId: string, operation: string): string {
+  return `${jobId}:${operation}`;
+}
+
+export function recordConsecutiveHandlerFailure(jobId: string, operation: string): number {
+  const key = failureCounterKey(jobId, operation);
+  const existing = consecutiveHandlerFailures.get(key) ?? 0;
+  const next = existing + 1;
+  if (consecutiveHandlerFailures.has(key)) {
+    consecutiveHandlerFailures.delete(key);
+  } else if (consecutiveHandlerFailures.size >= MAX_TRACKED_HANDLER_FAILURE_KEYS) {
+    const oldest = consecutiveHandlerFailures.keys().next().value;
+    if (oldest !== undefined) consecutiveHandlerFailures.delete(oldest);
+  }
+  consecutiveHandlerFailures.set(key, next);
+  return next;
+}
+
+export function resetConsecutiveHandlerFailure(jobId: string, operation?: string): void {
+  if (operation !== undefined) {
+    consecutiveHandlerFailures.delete(failureCounterKey(jobId, operation));
+    return;
+  }
+  const prefix = `${jobId}:`;
+  for (const key of consecutiveHandlerFailures.keys()) {
+    if (key.startsWith(prefix)) consecutiveHandlerFailures.delete(key);
+  }
 }
 
 export function unregisterRuntimeHandler(jobId: string, operationId?: string): boolean {
