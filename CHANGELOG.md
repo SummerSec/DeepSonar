@@ -1,5 +1,92 @@
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-28
+
+### 新增
+
+- **镜像工具切面观测、Agent 需求认同与人工审议（#1957 / #1958，Schema 112）**：
+  - 新增 `runtime_image_tool_usage_runs`、`runtime_image_tool_usages`、`runtime_image_tool_requests`、`runtime_image_tool_request_votes` 四张表及共享契约（`packages/shared-types/src/runtime-image-tool-governance.ts`），沉淀 ADR-0035 与 `FR-IMG-005`。
+  - 宿主机切面观测器基于冻结 `tools_json` 白名单仅记录直接工具调用计数与运行覆盖账本，不持久化原始命令或参数，非阻塞接入执行器。
+  - 新增 `submit_runtime_tool_request` Control API 与 5 条管理路由（`GET /runtime-images/tools/observability`、`GET/POST /runtime-images/tool-requests`、`POST /runtime-images/tool-requests/:id/support`、`POST /runtime-images/tool-requests/:id/review`），按 `images:manage` 与 `images:approve` 分权并严格按项目隔离认同计数与理由；消除需求键规范化正则多项式回溯风险（CodeQL `js/polynomial-redos`）。
+  - Web 镜像页新增「镜像目录 / 工具观测 / 工具需求」三标签页（`?tab=catalog|tools|requests`），统一使用 `SearchableSelect`，无采集或无运行时显示破折号而非 0，并补充 `ui-copy-guard` 守卫。
+- **新增 Chromium ASAN 专用运行时镜像 `deepsonar-chrome-asan`（#1937 / #1943，Schema 109）**：
+  - 新增项目 opt-in 的 `linux/amd64` 固定版本 Chromium ASAN 运行时（含 `llvm-symbolizer`，要求 ≥4096 MiB 沙箱内存），补齐 Debian Bookworm 缺失共享库依赖、前置 `ldd` 检查与启动/冒烟脚本。
+  - 纳入镜像边界策略、Hub 能力映射、局部检查、工具手册目录（12 镜像、831 条目，2026-12-28 核对）及 `.github/workflows/chrome-runtime.yml` 与 `.github/workflows/release.yml` 发布链路；同步更新官方镜像目录单测兼容首次发布前后状态。
+- **统一「目标驱动」术语并补齐多入口、OpenUI 评估卡片、OpenAPI 与管理 Skill（#1956）**：
+  - 统一代码、数据库 `goal_dispatcher` 标题、内置指令（保留历史 `v103`–`v106` 摘要不变）与文档中的「目标驱动」术语。
+  - 新增 `findings-summary.ts` 按簇去重已确认发现并按 `findings:read` 裁剪视图，导出 8 个目标驱动 OpenAPI schema 与交付汇总查询参数契约。
+  - Web 端新增多行长目标展示/展开、新建项目串联初始目标与失败重试、任务空态「开启目标驱动 / 下达单次任务」入口及首屏「最近评估」OpenUI 卡片；拆分超限组件以通过 `file-size` 门禁。
+  - 管理 Skill `deepsonar-management` 补齐 `delivery.summary`、`reports.openui`、`reports.html` 与 `tasks.create --content @file` 命令。
+- **人工介入请求接入确定性只读 OpenUI 简报并补充 `openui_form` 引导（#1959）**：
+  - Web 端新增 `human-request-brief-openui.ts` 与纯只读渲染器 `OpenUIHumanRequestBriefRenderer.tsx`（零交互标签，阻断危险 URL，内置回退），区分「查看请求简报（未经核验）」与默认折叠的「核对逐字原文（未经核验）」，并放宽横幅宽度与滚动高度。
+  - 在 `platform-tools.ts`、`platform-control-skill.ts` 与 7 个可调用 `request_human` 的内置角色提示词（`explore`、`analyze`、`review`、`test`、`code`、`audit`、`hub_reason`）中补充可选 `openui_form`（`InterventionForm`）引导。
+- **报告与任务列表默认视图按注意力优先级收敛（#1940 / #1942）**：
+  - 后端为 `GET /projects/:id/canvases` 增加汇总计数字段，为 finding 报告透出 `disposition`；前端提供「重点关注 / 全部」切换与 URL 持久化，将已处置漏洞报告与历史附注默认折叠。
+  - 报告正文阅读视图支持「聚焦正文 / 完整原文」切换、唯一漏洞去重计数、历史附注与当前人工处置分开展示，并在交互式 OpenUI 模式下明确提示折叠范围。
+- **角色提示词版本对比采用 GitHub 式只读 Diff（#1936 / #1941）**：
+  - 新增 `RoleInstructionsDiffView.tsx` 与行级折叠/分栏算法，展示 `+N / −M` 统计、统一/分栏切换与历史基线不可用说明；明确标注未保存编辑预览标签，并在 `401`/`403` 鉴权失效时彻底清空私有草稿、继承基准与差异面板。
+- **技能观测服务端分节与首页/工作台渐进按需加载（#1944 / #1945 / #1955）**：
+  - 为 `/skill-observability` 与 `/projects/:id/skill-observability` 新增 `section=full|summary|core|details` 分节查询与任务快照投影瘦身，跳过首屏非必要高频审计查询；Web 端 `DashboardPage`、`JobsPage`、`ProjectReportsPage`、`UsageLedgerBoard` 与 `SkillObservabilityPanel` 实现分切片渐进加载、局部重试与 `401`/`403` 清屏停轮询。
+
+### 变更
+
+- 同步 `v0.10.8` 发布后的 `deploy/runtime-image-registry.json` 与平台镜像摘要（#1914，`6e48335ac`）。
+- 明确项目愿景与人工监督边界文档（#1947，`6541a0107`）。
+
+### 修复
+
+- **补齐 Plan v2 沙箱证据留存闭环、前置 `RepairFeedback` 与未收尾停止原因展示（#1961 / #1962）**：
+  - `evidence.ts` 新增 `"plan_output"` 文件类型（不进入 Session Viewer）、单文件 2MiB 与单次 Attempt 8MiB / 32 文件上限（2026-12-28 核对）及 `JobEvidenceWriter.retainPlanOutputArtifact`（写入前扫描 `exactSecrets`、校验配额并原子更新 `manifest.json`）。
+  - 新增 `workspace-payload-file.ts` 与 `domains/plan-protocol/runtime-output.ts`，接入 `emit_finding` 误传拒接、`emit_fact` 留存改写、`mark_job_done` 前置 `RepairFeedback` 拦截与 `evidenceFinalizeCaptureError`（防止被接纳完成覆盖的运行报错污染 `manifest.capture_error`）；离线内核保持 fail-closed。
+  - `unfinished_diagnostic` 读取 `target_json` 中的 `plan_execution.stop_reason` 并在保留原终态运行事实与独立 `missing_evidence` 字段的前提下追加中文「；历史计划状态：……」。
+  - Web 总览页仅在无待处理动作且非活跃/非完成态显示只读未收尾诊断与跳转入口，正常活跃/完成态保持无警告噪音；执行轨迹中文显示停止原因标签。
+- **收紧 Reaper 孤儿判定条件并增加终态保护触发器与状态转换审计（#1950 / #1953，Schema 111）**：
+  - 新增数据库函数 `deepsonar_guard_job_terminal_status()` 与 `jobs_guard_terminal_status` 触发器（拒绝将 `succeeded` 或 `cancelled` 改写为其他状态，`ERRCODE = 23514`）。
+  - 新增 `recordJobStatusTransitionAudit()` 写入 `job.status_transition` 审计；`finalizeJob` 提交终态时清空 `lease_expires_at` 与 `heartbeat_at`；Reaper 在 CTE 与 `UPDATE ... WHERE` 双重校验并降级前导锁为 `FOR NO KEY UPDATE`。
+- **降低画布触发器锁强度并补齐关键事务数据库冲突有界重试（#1951 / #1952，Schema 110）**：
+  - 将 `deepsonar_canvas_record_change()` 与 `deepsonar_canvas_record_meta_change()` 行锁由 `FOR UPDATE` 调整为 `FOR NO KEY UPDATE`（含 `NOWAIT`），消除外键 `FOR KEY SHARE` 死锁。
+  - 关键事务耗尽重试后统一抛出 `DatabaseConflictExhaustedError` 并保留原始 PostgreSQL `cause`。
+- **在 `GET /findings/:id/reports` 返回 `openui_uri` 与 `openui_sha256`（#1960）**：
+  - 补齐 SQL 查询、OpenAPI 可空 schema、跨项目/撤权 `401`/`403` 零泄露回归与真实 SHA-256 校验，修复 Finding 独立报告被误降级为仅 Markdown 下载。
+- **修复任务报告 finding 资产引用校验、503 脱敏日志与知识源非 UUID 校验（#1954）**：
+  - `resolveReportCitations` 区分 `task_report`（同项目同画布归属）与 `finding_report`；`invokeDurableCompletion` 返回 `503 COMPLETION_RECEIPT_UNCERTAIN` 前记录脱敏告警。
+  - `KnowledgeSourceRef.ref` 收紧为 UUID，入库前拦截非 UUID 并返回 `422 KNOWLEDGE_SOURCE_REF_INVALID`（`model_correctable`）。
+- **收敛快照解析受控拒绝并修正完成拒绝后复发 500 归因（#1946 / #1948）**：
+  - 新增 `classifyHubSnapshotControlError` 与 `controlInputRejectionFields`，将已知配置/模型目录/凭据校验错误映射为受控 `409`/`422`/`503`；解包外层 `SnapshotUnresolvableError` 信封以保留真实 `cause.code`。
+  - 修正 `isPlatformHandlerBlocked`，在历史完成拒绝后关键操作再次发生 `HANDLER_FAILED` 时准确归类为 `PLATFORM_HANDLER_FAILED`。
+- **补齐 `HANDLER_FAILED` 脱敏诊断并避免误收口为 `AGENT_COMPLETION_UNOBSERVED`（#1938 / #1939）**：
+  - 新增 `handler-failure-log.ts`、低基数 Prometheus 指标与 `audit_logs.after_json.failure_detail` 脱敏摘要；`plan-receipt.ts` 在 `abort` 未确认时 fail-closed 返回 `503 PLAN_RECEIPT_UNCERTAIN`；保持 `registry.ts` 零 DB/配置依赖避免提前固化 `BLOB_DIR`。
+- **延后 advisory 报告分发至 Vulnology 观察回写并补齐 `finding.gate` claim 契约（#1934 / #1935）**：
+  - 确认事务内写入持久延迟标记，观察提交后独立事务补发并支持启动恢复对账与优雅停机排空。
+  - 重构 `buildHostAutoVulnologyCandidate`，仅从经独立校验的 Fact 读取结构化佐证，未佐证前提一律显式置 `false`，覆盖 5 大域并补充真实 Lean 4 回归。
+- **区分任务卡待人工请求、平台完成恢复等待与未归因等待（#1918 / #1931）**：
+  - 在画布列表/详情互斥统计三项等待态细分计数并同步 OpenAPI；`TaskListCard` 仅在 `open_human_request_count > 0` 时渲染「待人工」角标，避免将平台完成恢复或未归因等待误标为待人工。
+- **对齐仪表盘暂停排空与过期阶段状态口径（#1916 / #1929）**：
+  - 仪表盘任务分类改用 `execution_active_count`（排除 `pending`），并在 `active_count === 0 && Boolean(ended_at)` 时排除过期阶段标签。
+- **修复审计 JSONB 字符串化入库并增加只读异常核查（#1915 / #1927）**：
+  - `recordPlatformApiCallAudit` 与 `recordSkillRuntimeAudit` 改用 `sql.json` / `db.json` 直接绑定对象；新增只读异常检测工具并在存在格式异常时提示「API 证据不完整」。
+- **工作台报告摘要、事实列表与报告面板改为串行非重叠轮询（#1919 / #1933）**。
+- **按冻结会话证据区分流量采集「未接入」与「未启用」状态说明（#1921 / #1932）**。
+- **补结已失联或超时终止任务的残留 `active` 流量采集会话（#1920 / #1930）**。
+- **补齐 `emit_fact` 知识引用摘要 `content_hash` 并修正反馈校验错误路径（#1917 / #1928）**。
+
+### 升级注意事项
+
+- **数据库基线由 `v0.10.8`（Schema `108`）升至 `v0.11.0`（Schema `112`，2026-12-28 核对，常量见 `apps/scheduler/src/schema-version.ts`）**：
+  - `109`（`#1943`）：新增 `deepsonar-chrome-asan` 种子行。
+  - `110`（`#1952`）：画布触发器行锁降级为 `FOR NO KEY UPDATE`。
+  - `111`（`#1953`）：新增 `jobs_guard_terminal_status` 终态保护触发器（拒绝改写 `succeeded`/`cancelled`）。
+  - `112`（`#1958`）：新增 4 张镜像工具观测与需求审议表。
+  - 非空旧库无启动期自动增量迁移。升级前必须先备份并验证可还原，执行 `pnpm db:rebuild -- --plan` 核对计划后，通过受控维护升级路径（`deploy.sh` / `deploy.ps1` `upgrade check` 与 `upgrade apply`）重建候选库。
+- **内置角色提示词复审**：`#1956`（`goal_dispatcher` 术语统一）与 `#1959`（7 个可调用 `request_human` 角色补充 `openui_form` 引导）已同步更新 `apps/scheduler/src/domains/role-config/builtin-instructions.ts` 并保留 `v103`–`v106` 历史摘要不变；`#1962` 等其余改动经核对无提示词冲突，无需额外修改提示词或递增 `SCHEMA_VERSION`。
+- **工程验证范围、未实测边界与开放 Issue 声明**：上述 PR（含 `#1962` 最终头提交 `8f7016b95` 与合入提交 `d0484950c`）均已通过各自 PR 在 GitHub Actions 的隔离工程门禁；`6e48335ac`（`#1914`）为 `v0.10.8` 发布后清单回写提交。**生产宿主机实机部署、真实非空生产库从 `v0.10.8` 或更早版本升至 `v0.11.0` 的受控演练、在线沙箱 Plan v2 证据留存端到端执行、`deepsonar-chrome-asan` 真实任务运行与真实模型质量收益均未实测，保持 `unknown`**。仓库当前开放 Issue：`#1693`（等待上游 OpenSandbox 正式版成组同步升级）。
+- **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
+### 已知问题
+
+- **延续 `v0.10.8` — 群聊表单改作普通消息时可能丢失草稿或恢复已清空备注（#1912）**：本版未修改 `apps/web/src/task-workbench/TaskGroupChat.tsx`，该行为与 `#1912` 复测记录一致：人工请求结束后点击「确认改作普通消息」时，确认回调直接重置表单而发送取自由文本副本，仅填写表单的内容会丢失，且曾切回表单删空的旧备注可能重新出现在自由文本输入框（不会自动发送，仍须手动确认发送）。详见 [#1912 组件复测记录](https://github.com/SummerSec/DeepSonar/pull/1912#issuecomment-8125505774)。
+- **延续 `v0.10.8` — 同机多实例下 Trivy 缓存卷同名且扫描容器清理未按实例隔离（#1907）**：本版未修改 `deploy/docker-compose.prod.yml`、`deploy/docker-compose.opensandbox.prod-isolated.yml` 与 `apps/image-admission/src/index.ts`。`DEEPSONAR_TRIVY_CACHE_VOLUME` 与 `trivy_cache` 卷名仍固定为 `deepsonar_trivy_cache`，扫描子容器清理仍未按所属工作进程标签隔离，多实例部署隔离仍未核实。详见 [#1907 合入后复核](https://github.com/SummerSec/DeepSonar/pull/1907#issuecomment-8120686804)。
+
 ## [0.10.8] - 2026-12-28
 
 ### 新增
@@ -2951,3 +3038,4 @@
 [0.10.6]: https://github.com/SummerSec/DeepSonar/compare/v0.10.5...v0.10.6
 [0.10.7]: https://github.com/SummerSec/DeepSonar/compare/v0.10.6...v0.10.7
 [0.10.8]: https://github.com/SummerSec/DeepSonar/compare/v0.10.7...v0.10.8
+[0.11.0]: https://github.com/SummerSec/DeepSonar/compare/v0.10.8...v0.11.0
