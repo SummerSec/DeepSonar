@@ -338,7 +338,7 @@ if (!testDatabaseUrl) {
         assert.equal(afterJob.status, "succeeded");
         assert.ok(afterJob.started_at);
         assert.ok(afterJob.finished_at);
-        assert.ok(afterJob.lease_expires_at);
+        assert.equal(afterJob.lease_expires_at, null, "succeeded 终态必须清空 lease_expires_at，防止 Reaper 误判");
 
         const [afterAttempt] = await sql`SELECT status, phase FROM job_attempts WHERE id = ${attemptId}::uuid`;
         assert.equal(afterAttempt.status, "succeeded");
