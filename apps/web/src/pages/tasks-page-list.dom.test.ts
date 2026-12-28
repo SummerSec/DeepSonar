@@ -152,7 +152,7 @@ async function mountTasksPage(options: {
   const text = () => container.textContent ?? "";
   const statsGroup = () => container.querySelector('[role="group"][aria-label="任务列表统计"]');
   const counters = () => [...container.querySelectorAll('[role="group"][aria-label="任务列表统计"] strong')].map(node => node.textContent);
-  const cardTitles = () => [...container.querySelectorAll("article")].map(card => card.querySelector("a")?.textContent?.trim() ?? "");
+  const cardTitles = () => [...container.querySelectorAll("article.surface-shell")].map(card => card.querySelector("a")?.textContent?.trim() ?? "");
   const request = () => requests.at(-1)!.result;
   const poll = () => act(async () => {
     assert.equal(polls.size, 1, "only the current list poll remains installed");
@@ -487,7 +487,7 @@ test("#1761 首次失败可重试、合法零值与空项目引导、未知状�
     await env.poll();
     await act(async () => env.request().resolve([]));
     assert.deepEqual(env.counters(), ["0", "0", "0", "0"]);
-    assert.match(env.text(), /下达第一项任务/);
+    assert.match(env.text(), /开启目标驱动或下达单次任务/);
 
     // 3) 数据未知（缺少 has_running_job）：显示占位「—」而非 0，筛选时诚实提示无法确认
     await env.poll();
@@ -640,14 +640,14 @@ test("#1761 HelpTip 区分点击固定与悬停暂显（mouseEnter→pointerDown
   }
 });
 
-test("旧书签 /tasks?view=automation 不渲染手工规则表单或分区标签，渲染项目目标条与自动补位徽标并保留实际运行中筛选", async () => {
+test("旧书签 /tasks?view=automation 不渲染手工规则表单或分区标签，渲染项目目标条与目标驱动徽标并保留实际运行中筛选", async () => {
   const env = await mountTasksPage({
     initialPath: "/projects/A/tasks?view=automation",
     projects: [{ id: "A", name: "测试项目", status: "active" } as Project],
   });
   try {
     await act(async () => env.request().resolve([
-      canvas("自动补位任务 A", 1, {
+      canvas("目标驱动任务 A", 1, {
         trigger_source: "goal_autodispatch",
         job_count: 1, active_count: 1, execution_active_count: 1, has_running_job: true,
       }),
@@ -657,12 +657,12 @@ test("旧书签 /tasks?view=automation 不渲染手工规则表单或分区标�
     ]));
     assert.doesNotMatch(env.text(), /自动触发规则|新建规则/);
     assert.equal(env.container.querySelector('[role="tablist"][aria-label="任务工作台分区"]'), null);
-    assert.ok(env.container.querySelector('[aria-label="项目目标与自动推进"]'));
-    assert.match(env.text(), /自动补位/);
+    assert.ok(env.container.querySelector('[aria-label="项目目标驱动"]'));
+    assert.match(env.text(), /目标驱动/);
     assert.deepEqual(env.counters(), ["2", "2", "1", "1"]);
     const runningBtn = await env.clickButton(/^实际运行中1$/);
     assert.equal(runningBtn.getAttribute("aria-pressed"), "true");
-    assert.deepEqual(env.cardTitles(), ["自动补位任务 A"]);
+    assert.deepEqual(env.cardTitles(), ["目标驱动任务 A"]);
   } finally {
     env.cleanup();
   }
@@ -732,7 +732,7 @@ test("#1747 旧书签 /tasks?view=automation 选定日期后触发项目目标�
     decision_job_error: null,
     outcome: "dispatched" as const,
     reason_code: "slot_free",
-    reason_detail: "自动补位新任务",
+    reason_detail: "目标驱动派发新任务",
     dispatched_canvas_ids: [canvasId],
     dispatched_tasks: [{ canvas_id: canvasId, title: `任务 ${canvasId.slice(0, 8)}` }],
     created_at: "2026-12-23T08:00:00Z",
@@ -793,7 +793,7 @@ test("#1747 旧书签 /tasks?view=automation 选定日期后触发项目目标�
       canvas("区间外旧任务", 0, { has_running_job: false }),
       canvas("今天已有任务", 1, { has_running_job: true }),
     ]));
-    assert.ok(env.container.querySelector('[aria-label="项目目标与自动推进"]'));
+    assert.ok(env.container.querySelector('[aria-label="项目目标驱动"]'));
 
     // 选定「今天」日期范围
     await env.clickButton("今天");
@@ -815,7 +815,7 @@ test("#1747 旧书签 /tasks?view=automation 选定日期后触发项目目标�
     ]));
     assert.deepEqual(env.cardTitles(), ["今天新派发任务", "今天已有任务"]);
     assert.doesNotMatch(env.text(), /区间外旧任务/);
-    assert.ok(env.container.querySelector('[aria-label="项目目标与自动推进"]'), "项目目标条仍保持可见");
+    assert.ok(env.container.querySelector('[aria-label="项目目标驱动"]'), "项目目标条仍保持可见");
   } finally {
     env.cleanup();
   }
@@ -1118,6 +1118,76 @@ test("#1918 任务卡仅在 open_human_request_count > 0 时显示「待人工�
     }
     assert.match(cardByTitle("未归因等待").textContent ?? "", /待核对/);
   } finally {
+    env.cleanup();
+  }
+});
+
+test("空态点击开启目标驱动后提交 saveGoal 并触发 ProjectGoalBar 刷新", async () => {
+  const { goalAutopilotApi } = await import("../components/goal-autopilot/goal-autopilot-api.js");
+  const saved: Array<{ projectId: string; body: { goal_text: string; max_dispatch_per_wake?: number } }> = [];
+  let getCalls = 0;
+  const saveMock = mock.method(goalAutopilotApi, "saveGoal", async (projectId: string, body: { goal_text: string; max_dispatch_per_wake?: number }) => {
+    saved.push({ projectId, body });
+    return {
+      view_omitted: true as const,
+      project_id: projectId,
+      goal_round_id: "round-1",
+      round_number: 1,
+      revision: 1,
+      status: "active" as const,
+      autopilot_enabled: true,
+    };
+  });
+  const env = await mountTasksPage({
+    initialPath: "/projects/A/tasks",
+    projects: [{ id: "A", name: "测试项目", status: "active" } as Project],
+    goalAutopilotGet: async (projectId: string) => {
+      getCalls += 1;
+      return {
+        project_id: projectId,
+        ui_mode: "unset" as const,
+        current_round: null,
+        slots: { project_limit: 2, occupied_slots: 0, free_slots: 2, running_count: 0, waiting_human_count: 0, idle_count: 0, completed_count: 0, failed_count: 0, paused_count: 0, scheduled_count: 0 },
+        in_flight_decision_job: null,
+        latest_decision_job: null,
+        platform_blocker: { active: false, cause_code: null, cause_label: null, detail: null },
+        waiting_human_tasks: [],
+        latest_decision: null,
+        decisions: [],
+        messages: [],
+        past_rounds: [],
+      };
+    },
+  });
+  try {
+    await act(async () => env.request().resolve([]));
+    const beforeGets = getCalls;
+    const emptyCreateBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((b) => b.textContent?.trim() === "开启目标驱动");
+    assert.ok(emptyCreateBtn, "空态应渲染开启目标驱动主按钮");
+    await act(async () => { emptyCreateBtn.click(); });
+
+    const goalTextarea = env.container.querySelector<HTMLTextAreaElement>("#task-goal-text");
+    assert.ok(goalTextarea, "目标驱动表单应包含多行 textarea");
+    const DomEvent = goalTextarea.ownerDocument.defaultView!.Event;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(goalTextarea), "value")?.set;
+      setter?.call(goalTextarea, "完成登录与支付链路高危审计");
+      goalTextarea.dispatchEvent(new DomEvent("input", { bubbles: true }));
+      goalTextarea.dispatchEvent(new DomEvent("change", { bubbles: true }));
+    });
+    const taskForm = goalTextarea.closest("form");
+    const submitBtn = taskForm?.querySelector<HTMLButtonElement>('button[type="submit"]');
+    assert.ok(submitBtn);
+    assert.match(submitBtn.textContent ?? "", /开启目标驱动/);
+    await act(async () => { submitBtn.click(); });
+
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0]?.projectId, "A");
+    assert.equal(saved[0]?.body.goal_text, "完成登录与支付链路高危审计");
+    assert.ok(getCalls > beforeGets, "提交后应触发 ProjectGoalBar 刷新");
+  } finally {
+    saveMock.mock.restore();
     env.cleanup();
   }
 });

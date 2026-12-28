@@ -258,11 +258,33 @@ export type ProjectGoalUiMode =
   | "waiting_human"
   | "platform_blocked";
 
+export interface GoalAutopilotFindingSummaryCounts {
+  confirmed_distinct_clusters: number;
+  confirmed_raw_count: number;
+  pending_or_verifying_count: number;
+  needs_human_count: number;
+  refuted_or_false_positive_count: number;
+  inconclusive_count: number;
+  truncated: boolean;
+}
+
+export interface GoalAutopilotConfirmedFindingItem {
+  id: string;
+  title: string;
+  severity: string | null;
+  verify_status: "confirmed";
+  canvas_id: string | null;
+  dedupe_cluster_id: string | null;
+  cluster_confirmed_count: number;
+}
+
 export interface ProjectGoalAutopilotResponse {
   project_id: string;
   ui_mode: ProjectGoalUiMode;
   current_round: ProjectGoalRoundItem | null;
   slots: ProjectSlotBreakdown;
+  findings_summary?: GoalAutopilotFindingSummaryCounts | null;
+  recent_confirmed_findings?: GoalAutopilotConfirmedFindingItem[];
   in_flight_decision_job: ProjectGoalInFlightDecisionJob | null;
   latest_decision_job: ProjectGoalRecentDecisionJob | null;
   platform_blocker: {

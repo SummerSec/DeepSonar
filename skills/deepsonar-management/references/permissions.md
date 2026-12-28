@@ -43,6 +43,9 @@ findings:write
 
 - `jobs:control` 覆盖 cancel / resume（旧冻结快照）/ rerun-current（当前配置重冻）/ priority / 任务 pause/start/重试 / 报告重试 / Fact 人工验证。
 - 画布广播与人工消息账本读取使用 `tasks:read`；发送人工消息使用 `tasks:write`，引用附件时还需要 `assets:read`。
+- **项目目标驱动（`goal-autopilot`）**：`GET /projects/:id/goal-autopilot` 需要 `tasks:read`；当调用方额外具备 `findings:read` 时返回 `findings_summary` 与 `recent_confirmed_findings`（缺失时为 `null` / 空数组）。四个写接口（`PUT .../goal`、`POST .../rounds`、`PATCH .../state`、`POST .../messages`）需要 `tasks:write`；若缺少 `tasks:read`，写操作仅返回 `view_omitted: true` 的最小回执（`ProjectGoalWriteReceipt`），不泄露任务视图。
+- **只读交付摘要（`delivery-summary`）**：路由级要求 `tasks:read`，并按源逐项核对 `projects:read`、`assets:read`、`findings:read`、平台级 `tasks:read` 与平台级 `admin`，在响应 `source_access` 中明示可见性；缺权限跳过读取且不泄露跨项目数据。
+- **报告导出（`reports/:id/markdown`、`openui`、`html`）**：路由级要求 `report:read`，实际鉴权按报告归属复查（任务报告要求 `tasks:read`，单项 Finding 报告要求 `findings:read`）。
 
 ## 按需追加
 

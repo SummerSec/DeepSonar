@@ -325,6 +325,48 @@ export async function createProjectSpace(
   return { kind: "success", project };
 }
 
+export interface GoalQuickStartInput {
+  goalText: string;
+  maxDispatchPerWake?: number;
+  project: Project | null;
+  newProject?: {
+    name: string;
+    description?: string;
+    trafficAudit?: CreateProjectTrafficAuditPayload;
+  } | null;
+}
+
+export type GoalQuickStartResult =
+  | { kind: "invalid"; message: string }
+  | { kind: "success"; project: Project };
+
+export async function runGoalQuickStart(
+  input: GoalQuickStartInput,
+  client: {
+    createProject: QuickStartApi["createProject"];
+    saveGoal: (projectId: string, body: { goal_text: string; max_dispatch_per_wake?: number }) => Promise<unknown>;
+  },
+): Promise<GoalQuickStartResult> {
+  const goalText = input.goalText.trim();
+  if (!goalText) return { kind: "invalid", message: "请填写项目目标与达成标准。" };
+
+  let project = input.project;
+  if (!project && input.newProject?.name.trim()) {
+    project = await client.createProject({
+      name: input.newProject.name.trim(),
+      ...(input.newProject.description?.trim() ? { description: input.newProject.description.trim() } : {}),
+      ...(input.newProject.trafficAudit ? { traffic_audit: input.newProject.trafficAudit } : {}),
+    });
+  }
+  if (!project) return { kind: "invalid", message: "请选择一个项目，或填写新项目名称。" };
+
+  await client.saveGoal(project.id, {
+    goal_text: goalText,
+    ...(input.maxDispatchPerWake !== undefined ? { max_dispatch_per_wake: input.maxDispatchPerWake } : {}),
+  });
+  return { kind: "success", project };
+}
+
 /**
  * The Scheduler task endpoint is atomic. Project creation is intentionally kept
  * ahead of readiness and task creation, so a failed preflight never creates a

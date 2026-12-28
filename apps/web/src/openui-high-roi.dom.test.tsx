@@ -28,6 +28,8 @@ import {
 import {
   buildGoalAutopilotMarkdown,
   buildGoalAutopilotOpenUI,
+  buildGoalEvaluationMarkdown,
+  buildGoalEvaluationOpenUI,
 } from "./components/openui-report/goal-autopilot-openui";
 import { FindingDetailPanel } from "./FindingDetailPanel";
 
@@ -261,7 +263,7 @@ function makeGoalAutopilotData(overrides?: Partial<ProjectGoalAutopilotResponse>
         decision_job_error: null,
         outcome: "dispatched",
         reason_code: "dispatched",
-        reason_detail: "补位支付回调验签审计任务",
+        reason_detail: "派发支付回调验签审计任务",
         dispatched_canvas_ids: [CANVAS_ID],
         dispatched_tasks: [{ canvas_id: CANVAS_ID, title: "支付回调验签复核" }],
         created_at: "2026-12-27T10:15:00.000Z",
@@ -838,4 +840,75 @@ test("ProjectDeliverySummaryPanel 筛选变更挂起或刷新失败时禁用离�
   const html = await blob.text();
   assert.match(html, /任务 BETA/);
   assert.doesNotMatch(html, /任务 ALPHA/);
+});
+
+test("buildGoalEvaluationOpenUI 与 Markdown 输出合法 OpenUI、折叠长评估说明并安全降级空 findings_summary", () => {
+  const longDetail = `第一句核心评估结论。\n${"补充核查细节与覆盖说明。".repeat(25)}`;
+  const findingId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const decision = {
+    id: "dec-eval-1",
+    project_id: PROJECT_ID,
+    goal_round_id: "round-1",
+    goal_revision: 2,
+    trigger_signal: "task_completed" as const,
+    trigger_canvas_id: null,
+    decision_job_id: DECISION_JOB_ID,
+    decision_job_status: "succeeded",
+    decision_job_started_at: "2026-12-28T10:00:00.000Z",
+    decision_job_finished_at: "2026-12-28T10:00:12.000Z",
+    decision_job_error: null,
+    outcome: "slept" as const,
+    reason_code: "goal_achieved",
+    reason_detail: longDetail,
+    dispatched_canvas_ids: [],
+    dispatched_tasks: [],
+    created_at: "2026-12-28T10:00:12.000Z",
+  };
+  const data = makeGoalAutopilotData({
+    ui_mode: "achieved",
+    findings_summary: {
+      confirmed_distinct_clusters: 4,
+      confirmed_raw_count: 6,
+      pending_or_verifying_count: 2,
+      needs_human_count: 1,
+      refuted_or_false_positive_count: 0,
+      inconclusive_count: 0,
+      truncated: false,
+    },
+    recent_confirmed_findings: [
+      {
+        id: findingId,
+        title: "JWT 签名未校验算法",
+        severity: "high",
+        verify_status: "confirmed",
+        canvas_id: CANVAS_ID,
+        dedupe_cluster_id: null,
+        cluster_confirmed_count: 2,
+      },
+    ],
+    latest_decision: decision,
+    decisions: [decision],
+  });
+
+  const openui = buildGoalEvaluationOpenUI(data, decision);
+  const validation = validateOpenUIReportSource(openui);
+  assert.equal(validation.ok, true, JSON.stringify(validation));
+  assert.ok(Buffer.byteLength(openui, "utf8") <= OPENUI_REPORT_MAX_BYTES);
+  assert.match(openui, /已确认发现簇/);
+  assert.match(openui, new RegExp(findingId));
+  assert.match(openui, /完整评估说明/);
+
+  const md = buildGoalEvaluationMarkdown(data, decision);
+  assert.match(md, /已确认发现簇 4/);
+  assert.match(md, /JWT 签名未校验算法/);
+
+  const degradedData = makeGoalAutopilotData({
+    findings_summary: null,
+    recent_confirmed_findings: [],
+    latest_decision: decision,
+    decisions: [decision],
+  });
+  const degradedOpenui = buildGoalEvaluationOpenUI(degradedData, decision);
+  assert.equal(validateOpenUIReportSource(degradedOpenui).ok, true);
+  assert.match(degradedOpenui, /槽位占用/);
 });

@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_DISPATCH_PER_WAKE } from "@deepsonar/shared-types";
 import { TaskContractEditor, TaskContractFeedbackView } from "./TaskContractEditor";
 import { EMPTY_TASK_DEVICE, parseTaskDevice, TaskDeviceEditor } from "./TaskDeviceEditor";
 import { TaskEnvironmentFields } from "../pages/TaskEnvironmentFields.js";
@@ -33,15 +34,19 @@ import {
   QUICK_START_PRESETS,
   readinessFailures,
   resolveReadinessFix,
+  runGoalQuickStart,
   runQuickStart,
   type NetworkOverride,
 } from "../dashboard-quick-start";
+import { goalAutopilotApi } from "./goal-autopilot/goal-autopilot-api";
+import { TaskCountStepper } from "./goal-autopilot/ProjectGoalBarPanels";
 import { PrimaryButton } from "../ui";
 
 interface IntentLaunchRailProps {
   projects: Project[];
   /** Keep the new-project choice explicit when opened from ProjectsPage. */
   forcedNewProject?: boolean;
+  initialMode?: "goal" | "task";
   onProjectCreated?: (project: Project) => void;
   onCancel?: () => void;
   /** Cold-start has no existing project to return to. */
@@ -86,13 +91,16 @@ function StepRail({ stage }: { stage: LaunchStage }) {
   );
 }
 
-export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectCreated, onCancel, canCancel = false }: IntentLaunchRailProps) {
+export function IntentLaunchRail({ projects, forcedNewProject = true, initialMode = "task", onProjectCreated, onCancel, canCancel = false }: IntentLaunchRailProps) {
   const navigate = useNavigate();
   const { status, me } = useAuth();
   const instanceId = useId().replace(/:/g, "");
   const titleInputRef = useRef<HTMLInputElement>(null);
+  const goalInputRef = useRef<HTMLTextAreaElement>(null);
   const selectionTouchedRef = useRef(false);
   const previousForcedRef = useRef(forcedNewProject);
+  const [launchMode, setLaunchMode] = useState<"goal" | "task">(initialMode);
+  const [goalTaskCount, setGoalTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
   const activeProjects = useMemo(() => projects.filter((project) => project.status === "active"), [projects]);
   const [selectedProjectId, setSelectedProjectId] = useState(forcedNewProject ? NEW_PROJECT : "");
   const [createdProjectId, setCreatedProjectId] = useState<string | null>(null);
@@ -168,7 +176,7 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
     const selected = QUICK_START_PRESETS.find((item) => item.id === id);
     if (!selected) return;
     setPreset(id);
-    setTitle(selected.title);
+    if (launchMode === "task") setTitle(selected.title);
     setGoal(selected.goal);
     setOperationError(null);
     setTechnicalError(null);
@@ -177,6 +185,74 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (busy || createdTaskHref) return;
+    if (launchMode === "goal") {
+      setContractFeedback({});
+      setFailedProjectId(null);
+      if (!canStart) {
+        setPermissionDenied(true);
+        return;
+      }
+      setBusy(true);
+      setReadiness(null);
+      setOperationError(null);
+      setTechnicalError(null);
+      setPermissionDenied(false);
+      const creatingProject = isCreatingProject && !createdProjectId;
+      let createdProject: Project | null = null;
+      try {
+        const result = await runGoalQuickStart(
+          {
+            goalText: goal,
+            maxDispatchPerWake: goalTaskCount !== DEFAULT_MAX_DISPATCH_PER_WAKE ? goalTaskCount : undefined,
+            project: creatingProject ? null : selectedProject,
+            newProject: creatingProject
+              ? {
+                  name: newProjectName,
+                  description: newProjectDescription,
+                  trafficAudit: buildNewProjectTrafficAuditPayload({
+                    enabled: newProjectTrafficAudit,
+                    allowTlsDecryption: newProjectTrafficTlsDecrypt,
+                  }),
+                }
+              : null,
+          },
+          {
+            createProject: async (input) => {
+              const project = await api.createProject(input);
+              createdProject = project;
+              setCreatedProjectId(project.id);
+              onProjectCreated?.(project);
+              selectionTouchedRef.current = true;
+              setSelectedProjectId(project.id);
+              return project;
+            },
+            saveGoal: (projectId, body) => goalAutopilotApi.saveGoal(projectId, body),
+          },
+        );
+        if (result.kind === "invalid") {
+          setOperationError(result.message);
+          return;
+        }
+        rememberProject(result.project.id);
+        navigate(`/projects/${result.project.id}/tasks`);
+      } catch (error) {
+        if (isPermissionError(error)) {
+          setPermissionDenied(true);
+        } else {
+          setOperationError(
+            createdProject || createdProjectId
+              ? "项目已创建，但目标驱动未开启，可修复后重试。"
+              : creatingProject
+                ? "项目尚未创建，目标驱动也未开启，请修复后重试。"
+                : "开启目标驱动失败，请稍后重试。",
+          );
+          setTechnicalError(errorMessage(error));
+        }
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     if (parsedContract.error) return setOperationError(parsedContract.error);
     if (parsedDevice.error) return setOperationError(parsedDevice.error);
     setContractFeedback({});
@@ -278,7 +354,35 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
       <div className="intent-launch-core surface-core">
         <div className="intent-launch-header">
           <div>
-            <h2 id={`intent-launch-title-${instanceId}`}>快速下达任务</h2>
+            <h2 id={`intent-launch-title-${instanceId}`}>{launchMode === "goal" ? "开启目标驱动" : "快速下达任务"}</h2>
+          </div>
+          <div className="ds-segmented" role="radiogroup" aria-label="发起模式">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={launchMode === "goal"}
+              className="ds-segmented-btn"
+              onClick={() => {
+                setLaunchMode("goal");
+                setOperationError(null);
+                setTechnicalError(null);
+              }}
+            >
+              目标驱动
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={launchMode === "task"}
+              className="ds-segmented-btn"
+              onClick={() => {
+                setLaunchMode("task");
+                setOperationError(null);
+                setTechnicalError(null);
+              }}
+            >
+              单次任务
+            </button>
           </div>
         </div>
 
@@ -286,7 +390,7 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
           取消快捷启动
         </button>}
 
-        <StepRail stage={stage} />
+        {launchMode === "task" && <StepRail stage={stage} />}
 
         {permissionLoading ? (
           <div className="intent-launch-permission" role="status"><CircleNotch size={17} className="animate-spin" /><span>正在确认当前账号的任务权限…</span></div>
@@ -298,13 +402,15 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
         ) : (
           <form className="intent-launch-form" onSubmit={submit}>
             <div className="intent-launch-form-grid">
+              {launchMode === "task" && (
+                <div className="intent-launch-field intent-launch-field-wide">
+                  <label htmlFor={`quick-start-title-${instanceId}`}>任务标题 <span>必填</span></label>
+                  <input ref={titleInputRef} id={`quick-start-title-${instanceId}`} value={title} onChange={(event) => { setTitle(event.target.value); setPreset("custom"); }} maxLength={200} placeholder="例如：确认登录边界是否存在越权路径" required autoComplete="off" />
+                </div>
+              )}
               <div className="intent-launch-field intent-launch-field-wide">
-                <label htmlFor={`quick-start-title-${instanceId}`}>任务标题 <span>必填</span></label>
-                <input ref={titleInputRef} id={`quick-start-title-${instanceId}`} value={title} onChange={(event) => { setTitle(event.target.value); setPreset("custom"); }} maxLength={200} placeholder="例如：确认登录边界是否存在越权路径" required autoComplete="off" />
-              </div>
-              <div className="intent-launch-field intent-launch-field-wide">
-                <label htmlFor={`quick-start-goal-${instanceId}`}>任务描述 <span>必填</span></label>
-                <textarea id={`quick-start-goal-${instanceId}`} value={goal} onChange={(event) => { setGoal(event.target.value); setPreset("custom"); }} maxLength={20_000} rows={4} placeholder="填写目标范围、已知边界与期望证据" required />
+                <label htmlFor={`quick-start-goal-${instanceId}`}>{launchMode === "goal" ? "项目目标与达成标准" : "任务描述"} <span>必填</span></label>
+                <textarea ref={goalInputRef} id={`quick-start-goal-${instanceId}`} value={goal} onChange={(event) => { setGoal(event.target.value); setPreset("custom"); }} maxLength={launchMode === "goal" ? 4_000 : 20_000} rows={4} placeholder={launchMode === "goal" ? "输入项目目标、范围边界与达成标准，系统将持续评估并自动推进任务…" : "填写目标范围、已知边界与期望证据"} required />
               </div>
             </div>
 
@@ -373,6 +479,15 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
               </div>}
             </div>
 
+            {launchMode === "goal" ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <TaskCountStepper
+                  value={goalTaskCount}
+                  disabled={busy}
+                  onChange={setGoalTaskCount}
+                />
+              </div>
+            ) : (
             <details className="intent-launch-advanced" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
               <summary><span><Target size={15} weight="light" />执行选项</span><strong>网络 · {networkOverrideLabel(networkOverride)}</strong></summary>
               <div className="intent-launch-advanced-body">
@@ -399,6 +514,7 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
                 {isCreatingProject && <p>设备任务需先选择已有项目并在项目设置中启用设备接入。</p>}
               </div>
             </details>
+            )}
             <TaskContractFeedbackView feedback={contractFeedback} />
 
             {currentReadiness && !currentReadiness.ready && <div className="intent-launch-readiness" role="alert">
@@ -454,8 +570,18 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
             <SnapshotConfigurationNotice feedback={failedProjectId === configurationProjectId ? contractFeedback : {}}
               projectId={configurationProjectId} readiness={currentReadiness} />
             <div className="intent-launch-submit-row">
-              <div><span className="intent-launch-submit-note">{networkOverrideLabel(networkOverride)}</span></div>
-              {createdTaskHref ? <PrimaryButton type="button" onClick={() => navigate(createdTaskHref)}>进入已创建任务</PrimaryButton> : <PrimaryButton type="submit" busy={busy} disabled={!canStart || permissionLoading || Boolean(parsedContract.error || parsedDevice.error)}>{busy ? "检查并进入画布" : <><span>开始任务</span><ArrowRight size={15} weight="light" /></>}</PrimaryButton>}
+              <div><span className="intent-launch-submit-note">{launchMode === "goal" ? `目标驱动 · 每次最多派发 ${goalTaskCount} 项` : networkOverrideLabel(networkOverride)}</span></div>
+              {launchMode === "goal" ? (
+                <PrimaryButton type="submit" busy={busy} disabled={!canStart || permissionLoading}>
+                  {busy ? "正在开启目标驱动" : <><span>开启目标驱动</span><ArrowRight size={15} weight="light" /></>}
+                </PrimaryButton>
+              ) : createdTaskHref ? (
+                <PrimaryButton type="button" onClick={() => navigate(createdTaskHref)}>进入已创建任务</PrimaryButton>
+              ) : (
+                <PrimaryButton type="submit" busy={busy} disabled={!canStart || permissionLoading || Boolean(parsedContract.error || parsedDevice.error)}>
+                  {busy ? "检查并进入画布" : <><span>开始任务</span><ArrowRight size={15} weight="light" /></>}
+                </PrimaryButton>
+              )}
             </div>
           </form>
         )}

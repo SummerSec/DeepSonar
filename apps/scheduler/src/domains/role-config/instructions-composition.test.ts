@@ -32,11 +32,24 @@ test("builtin instructions cover all 10 roles with required contract markers and
       sha256InstructionText(body),
       `${roleName} sha256 mismatch`,
     );
-    assert.equal(
-      HISTORICAL_BUILTIN_INSTRUCTION_SHA256_BY_SCHEMA_VERSION[106]?.[roleName],
-      BUILTIN_ROLE_INSTRUCTION_SHA256[roleName],
-      `${roleName} v106 hash must match current builtin baseline`,
-    );
+    if (roleName === "goal_dispatcher") {
+      // v106 历史基线保持不可变；v109 将「目标自动补位/补位」统一为「目标驱动/派发」。
+      assert.equal(
+        HISTORICAL_BUILTIN_INSTRUCTION_SHA256_BY_SCHEMA_VERSION[106]?.goal_dispatcher,
+        "c36343fb2d83e11914a2c06b5d6a9a5ad0f8825ccce3320f742ab2e1631daf0e",
+      );
+      assert.notEqual(
+        HISTORICAL_BUILTIN_INSTRUCTION_SHA256_BY_SCHEMA_VERSION[106]?.goal_dispatcher,
+        BUILTIN_ROLE_INSTRUCTION_SHA256.goal_dispatcher,
+      );
+      assert.doesNotMatch(body, /补位/u);
+    } else {
+      assert.equal(
+        HISTORICAL_BUILTIN_INSTRUCTION_SHA256_BY_SCHEMA_VERSION[106]?.[roleName],
+        BUILTIN_ROLE_INSTRUCTION_SHA256[roleName],
+        `${roleName} v106 hash must match current builtin baseline`,
+      );
+    }
   }
   for (const version of [103, 104, 105, 106] as const) {
     const table = HISTORICAL_BUILTIN_INSTRUCTION_SHA256_BY_SCHEMA_VERSION[version];

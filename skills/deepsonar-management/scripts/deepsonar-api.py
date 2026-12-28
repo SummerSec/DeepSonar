@@ -8,9 +8,9 @@ DeepSonar Management API CLI（Management Skill 的脚本入口）
 
 用法：python deepsonar-api.py <资源> <动作> [位置参数] [--flag value...]
 输出：stdout 单行/多行 JSON（结构化，便于其他 Agent 消费）；错误走 stderr + 非零退出码。
-      reports.markdown / reports.sarif 例外：直接输出原文（text/markdown、sarif+json）。
+      reports.markdown / reports.sarif / reports.openui 例外：直接输出原文（text/markdown、sarif+json、OpenUI DSL）；reports.html 用 --out 下载离线 HTML。
 
-复杂 JSON 参数（--data / --rules / --payload）支持 "@path/to/file.json" 从文件读取。
+复杂 JSON 参数（--data / --rules / --payload）支持 "@path/to/file.json" 从文件读取；长文本参数（--goal / --body / --content）支持 "@path/to/file.md" 从 UTF-8 文件读取。
 
 仅依赖 Python 标准库（3.8+），无需 pip install。
 """
@@ -171,6 +171,35 @@ def read_file_bytes(value, name: str) -> bytes:
         raise ApiError(f"{name} 文件读取失败: {error}")
 
 
+def _read_text_arg(value, name: str) -> str:
+    raw = str(need(value, name))
+    if raw.startswith("@"):
+        path = Path(raw[1:])
+        if not path.is_file():
+            raise ApiError(f"{name} 文件不存在: {path}")
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except OSError as error:
+            raise ApiError(f"{name} 文件读取失败: {error}")
+    else:
+        text = raw
+    cleaned = text.strip()
+    if not cleaned:
+        raise ApiError(f"{name} 不能为空")
+    return cleaned
+
+
+def _parse_int_range(value, name: str, lo: int, hi: int) -> int:
+    raw = str(need(value, name))
+    try:
+        parsed = int(raw)
+    except ValueError:
+        raise ApiError(f"{name} 必须是 {lo}-{hi} 的整数")
+    if parsed < lo or parsed > hi:
+        raise ApiError(f"{name} 必须是 {lo}-{hi} 的整数")
+    return parsed
+
+
 def download_to(path: str, f: dict, default_name: str) -> dict:
     """Download a non-JSON endpoint to an explicit local path."""
     output = Path(str(f.get("out") or default_name)).expanduser()
@@ -231,7 +260,11 @@ def _projects_create(_pos, f):
 
 def _tasks_create(pos, f):
     title = need(f.get("title"), "--title")
-    content = f.get("content") or title
+    raw_content = f.get("content")
+    if raw_content is not None and str(raw_content).startswith("@"):
+        content = _read_text_arg(raw_content, "--content")
+    else:
+        content = raw_content or title
     kind = str(f.get("kind") or "standard")
     if kind not in ("standard", "compose"):
         raise ApiError("--kind 必须是 standard 或 compose")
@@ -263,6 +296,52 @@ def _tasks_update(pos, f):
     if not body:
         raise ApiError("至少提供 --title 或 --content")
     return call("PATCH", f"/tasks/{_p0(pos, 'canvasId')}", body)
+
+
+def _goal_payload(f) -> dict:
+    body: dict = {"goal_text": _read_text_arg(f.get("goal"), "--goal")}
+    if f.get("max-dispatch") is not None:
+        body["max_dispatch_per_wake"] = _parse_int_range(f["max-dispatch"], "--max-dispatch", 1, 5)
+    return body
+
+
+def _goal_set(pos, f):
+    return call("PUT", f"/projects/{_p0(pos, 'projectId')}/goal-autopilot/goal", _goal_payload(f))
+
+
+def _goal_new_round(pos, f):
+    return call("POST", f"/projects/{_p0(pos, 'projectId')}/goal-autopilot/rounds", _goal_payload(f))
+
+
+def _goal_state(pos, f):
+    action = str(need(f.get("action"), "--action pause|resume|recheck"))
+    if action not in ("pause", "resume", "recheck"):
+        raise ApiError("--action 必须是 pause、resume 或 recheck")
+    return call("PATCH", f"/projects/{_p0(pos, 'projectId')}/goal-autopilot/state", {"action": action})
+
+
+def _goal_message(pos, f):
+    body: dict = {"body": _read_text_arg(f.get("body"), "--body")}
+    if f.get("message-id"):
+        body["message_id"] = str(f["message-id"])
+    if f.get("round-id"):
+        body["goal_round_id"] = str(f["round-id"])
+    return call("POST", f"/projects/{_p0(pos, 'projectId')}/goal-autopilot/messages", body)
+
+
+def _delivery_summary(pos, f):
+    project_id = pos[0] if pos else f.get("project")
+    query = {
+        "delivery_batch": f.get("batch"),
+        "baseline_status": f.get("baseline-status"),
+        "delivery_verdict": f.get("verdict"),
+        "search": f.get("search"),
+    }
+    if f.get("limit") is not None:
+        query["limit"] = _parse_int_range(f["limit"], "--limit", 1, 200)
+    if project_id:
+        return call("GET", query_path(f"/projects/{project_id}/delivery-summary", query))
+    return call("GET", query_path("/delivery-summary", query))
 
 
 def _events_push(pos, f):
@@ -798,6 +877,14 @@ COMMANDS = {
     # ---------- 任务（一次任务 = 一个画布） ----------
     "tasks.create": _tasks_create,
     "tasks.update": _tasks_update,
+
+    # ---------- 项目目标驱动（goal_dispatcher） ----------
+    "goal.get": lambda pos, f: call("GET", f"/projects/{_p0(pos, 'projectId')}/goal-autopilot"),
+    "goal.set": _goal_set,
+    "goal.new-round": _goal_new_round,
+    "goal.state": _goal_state,
+    "goal.message": _goal_message,
+    "delivery.summary": _delivery_summary,
     "tasks.pause": lambda pos, f: call("POST", f"/tasks/{_p0(pos, 'canvasId')}/pause"),
     "tasks.start": lambda pos, f: call("POST", f"/tasks/{_p0(pos, 'canvasId')}/start"),
     "tasks.resume-session": lambda pos, f: call("POST", f"/tasks/{_p0(pos, 'canvasId')}/resume-session"),
@@ -869,6 +956,8 @@ COMMANDS = {
     "reports.finding-create": lambda pos, f: call("POST", f"/findings/{_p0(pos, 'findingId')}/report"),
     "reports.markdown": lambda pos, f: call_text("GET", f"/reports/{_p0(pos, 'reportId')}/markdown"),
     "reports.sarif": lambda pos, f: call_text("GET", f"/reports/{_p0(pos, 'reportId')}/sarif"),
+    "reports.openui": lambda pos, f: call_text("GET", f"/reports/{_p0(pos, 'reportId')}/openui"),
+    "reports.html": lambda pos, f: download_to(f"/reports/{_p0(pos, 'reportId')}/html", f, "report.html"),
     "reports.retry": lambda pos, f: call("POST", f"/canvases/{_p0(pos, 'canvasId')}/report/retry"),
 
     # ---------- 项目/平台数据包 transfer ----------

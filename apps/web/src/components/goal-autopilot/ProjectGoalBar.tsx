@@ -18,13 +18,14 @@ import {
   RotateCw,
   ShieldAlert,
   Sparkles,
-  Target,
   TriangleAlert,
 } from "kubai-icons-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import type { ProjectGoalAutopilotResponse, ProjectGoalWriteResponse } from "@deepsonar/shared-types";
 import { DEFAULT_MAX_DISPATCH_PER_WAKE, isProjectGoalWriteReceipt } from "@deepsonar/shared-types";
 import { createClientUuid } from "../../client-uuid";
+import { MarkdownView } from "../../MarkdownView";
 import { goalAutopilotApi } from "./goal-autopilot-api";
 import {
   errorMessage,
@@ -35,11 +36,11 @@ import {
   MODE_BADGE,
   SIGNAL_LABELS,
 } from "./goal-autopilot-view-model";
+import { GoalEditorForm, GoalUnsetForm } from "./GoalEditorForms";
 import {
   GoalDecisionHistoryPanel,
   GoalReplyComposer,
   GoalStatusStrips,
-  TaskCountStepper,
 } from "./ProjectGoalBarPanels";
 
 const JobDetailPanel = lazy(() =>
@@ -49,6 +50,7 @@ const JobDetailPanel = lazy(() =>
 export interface ProjectGoalBarProps {
   projectId: string;
   projectActive: boolean;
+  refreshKey?: number;
   onTaskDispatched?: () => void;
 }
 
@@ -57,16 +59,20 @@ type EditorMode = "closed" | "edit" | "new_round";
 const POLL_INTERVAL_MS = 6000;
 const EVAL_POLL_INTERVAL_MS = 2500;
 const CLOCK_TICK_INTERVAL_MS = 1000;
+const LONG_GOAL_TEXT_THRESHOLD = 140;
 
 export function ProjectGoalBar({
   projectId,
   projectActive,
+  refreshKey = 0,
   onTaskDispatched,
 }: ProjectGoalBarProps) {
+  const navigate = useNavigate();
   const [data, setData] = useState<ProjectGoalAutopilotResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [accessDenied, setAccessDenied] = useState(false);
+  const [goalExpanded, setGoalExpanded] = useState(false);
 
   // Unset quick-create form draft (isolated from background polling)
   const [unsetDraft, setUnsetDraft] = useState("");
@@ -211,6 +217,7 @@ export function ProjectGoalBar({
     setInspectJobId(null);
     setUnsetDraft("");
     setUnsetTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
+    setGoalExpanded(false);
     setActionError(null);
     setFeedback(null);
     accessDeniedRef.current = false;
@@ -226,6 +233,14 @@ export function ProjectGoalBar({
       inFlightLoadRef.current = false;
     };
   }, [clearPollTimer, load, projectId]);
+
+  const prevRefreshKeyRef = useRef(refreshKey);
+  useEffect(() => {
+    if (prevRefreshKeyRef.current !== refreshKey) {
+      prevRefreshKeyRef.current = refreshKey;
+      void load(false);
+    }
+  }, [load, refreshKey]);
 
   const inFlightJob = data?.in_flight_decision_job ?? null;
   const isEvaluating = Boolean(inFlightJob);
@@ -334,7 +349,7 @@ export function ProjectGoalBar({
     try {
       const updated = await goalAutopilotApi.updateState(projectId, action);
       applyUpdatedResponse(updated);
-      if (!isProjectGoalWriteReceipt(updated)) setFeedback(action === "pause" ? "已暂停自动补位，在途任务继续运行。" : action === "resume" ? "已恢复自动推进。" : "已触发重新评估。");
+      if (!isProjectGoalWriteReceipt(updated)) setFeedback(action === "pause" ? "已暂停目标驱动，在途任务继续运行。" : action === "resume" ? "已恢复自动推进。" : "已触发重新评估。");
     } catch (err) {
       if (isAccessDeniedError(err)) handleAccessDenied("无权操作当前项目的目标推进状态，已停止展示历史数据。");
       else setActionError(errorMessage(err, "更新自动推进状态失败"));
@@ -412,7 +427,7 @@ export function ProjectGoalBar({
   const mode = data.ui_mode;
   const round = data.current_round;
   const badge = MODE_BADGE[mode];
-  const badgeLabel = mode === "active" && isEvaluating ? "评估补位中" : badge.label;
+  const badgeLabel = mode === "active" && isEvaluating ? "目标评估中" : badge.label;
   const historyCount = data.decisions.length + data.past_rounds.length + (data.messages?.length ?? 0);
   const showInlineWaitingReply = Boolean(
     mode === "waiting_human"
@@ -462,47 +477,32 @@ export function ProjectGoalBar({
     && data.slots.free_slots > 0,
   );
 
+  const handleOpenFinding = (findingId: string) => {
+    navigate(`/projects/${projectId}/findings/${findingId}`);
+  };
+
+  const isLongGoalText = Boolean(
+    round && (round.goal_text.length > LONG_GOAL_TEXT_THRESHOLD || round.goal_text.includes("\n")),
+  );
+
   return (
     <>
     <section
       className="ds-goal-surface"
       data-goal-mode={mode}
-      aria-label="项目目标与自动推进"
+      aria-label="项目目标驱动"
     >
       <div className="ds-goal-main">
         {mode === "unset" ? (
-          <form className="ds-goal-empty-row" onSubmit={(e) => void handleSubmitUnset(e)}>
-            <span className="ds-goal-empty-icon" aria-hidden="true">
-              <Target size={16} trigger="none" />
-            </span>
-            <input
-              type="text"
-              className="ds-goal-inline-input"
-              aria-label="项目目标"
-              placeholder={projectActive ? "设定本项目目标，系统将自动推进并补位…" : "项目已归档，无法设定新目标"}
-              value={unsetDraft}
-              disabled={!projectActive || submitting}
-              maxLength={4000}
-              onChange={(e) => setUnsetDraft(e.target.value)}
-            />
-            {projectActive && (
-              <>
-                <TaskCountStepper
-                  value={unsetTaskCount}
-                  disabled={submitting}
-                  onChange={setUnsetTaskCount}
-                />
-                <button
-                  type="submit"
-                  className="ds-goal-btn ds-goal-btn-primary"
-                  disabled={!unsetDraft.trim() || submitting}
-                >
-                  <Sparkles size={14} trigger="auto" />
-                  设定目标并开启
-                </button>
-              </>
-            )}
-          </form>
+          <GoalUnsetForm
+            projectActive={projectActive}
+            submitting={submitting}
+            draft={unsetDraft}
+            taskCount={unsetTaskCount}
+            onDraftChange={setUnsetDraft}
+            onTaskCountChange={setUnsetTaskCount}
+            onSubmit={(e) => void handleSubmitUnset(e)}
+          />
         ) : (
           <>
             <div className="ds-goal-header">
@@ -617,62 +617,43 @@ export function ProjectGoalBar({
             </div>
 
             {round && editorMode === "closed" && (
-              <p className="ds-goal-text">{round.goal_text}</p>
+              <div className="ds-goal-text-wrap">
+                {isLongGoalText && goalExpanded ? (
+                  <div className="ds-goal-text-expanded">
+                    <MarkdownView markdown={round.goal_text} controls={false} scrollable={false} />
+                  </div>
+                ) : (
+                  <p className={`ds-goal-text${isLongGoalText ? " is-clamped" : ""}`}>
+                    {round.goal_text}
+                  </p>
+                )}
+                {isLongGoalText && (
+                  <button
+                    type="button"
+                    className="ds-goal-inline-action"
+                    aria-expanded={goalExpanded}
+                    onClick={() => setGoalExpanded((open) => !open)}
+                  >
+                    {goalExpanded ? "收起目标" : "展开完整目标"}
+                  </button>
+                )}
+              </div>
             )}
 
             {editorMode !== "closed" && (
-              <form
-                className="ds-goal-editor"
-                onSubmit={(e) => void handleSubmitEditor(e)}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setEditorMode("closed");
-                    setActionError(null);
-                  } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                    e.preventDefault();
-                    void handleSubmitEditor();
-                  }
+              <GoalEditorForm
+                editorMode={editorMode}
+                text={editorText}
+                taskCount={editorTaskCount}
+                submitting={submitting}
+                onTextChange={setEditorText}
+                onTaskCountChange={setEditorTaskCount}
+                onCancel={() => {
+                  setEditorMode("closed");
+                  setActionError(null);
                 }}
-              >
-                <textarea
-                  className="ds-goal-textarea"
-                  aria-label={editorMode === "new_round" ? "新一轮项目目标" : "编辑项目目标"}
-                  placeholder={editorMode === "new_round" ? "输入下一轮项目目标…" : "更新当前项目目标…"}
-                  rows={3}
-                  maxLength={4000}
-                  value={editorText}
-                  disabled={submitting}
-                  onChange={(e) => setEditorText(e.target.value)}
-                />
-                <div className="ds-goal-editor-footer">
-                  <TaskCountStepper
-                    value={editorTaskCount}
-                    disabled={submitting}
-                    onChange={setEditorTaskCount}
-                  />
-                  <div className="ds-goal-editor-actions">
-                    <button
-                      type="button"
-                      className="ds-goal-btn ds-goal-btn-ghost"
-                      disabled={submitting}
-                      onClick={() => {
-                        setEditorMode("closed");
-                        setActionError(null);
-                      }}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="submit"
-                      className="ds-goal-btn ds-goal-btn-primary"
-                      disabled={!editorText.trim() || submitting}
-                    >
-                      {editorMode === "new_round" ? "开启并推进" : "保存并推进"}
-                    </button>
-                  </div>
-                </div>
-              </form>
+                onSubmit={(e) => void handleSubmitEditor(e)}
+              />
             )}
 
             {replyOpen && !showInlineWaitingReply && editorMode === "closed" && projectActive && mode !== "achieved" && (
@@ -712,7 +693,7 @@ export function ProjectGoalBar({
               {mode === "active" && !isEvaluating && data.slots.free_slots === 0 && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span>并发槽位已满，任务空出后自动评估补位</span>
+                  <span>并发槽位已满，任务空出后自动评估</span>
                 </>
               )}
             </div>
@@ -736,6 +717,7 @@ export function ProjectGoalBar({
               canRecheckNow={canRecheckNow}
               submitting={submitting}
               onInspectJob={setInspectJobId}
+              onOpenFinding={handleOpenFinding}
               onRecheck={() => void handleStateAction("recheck")}
               onOpenReply={() => {
                 setEditorMode("closed");
@@ -775,6 +757,7 @@ export function ProjectGoalBar({
           projectId={projectId}
           data={data}
           onInspectJob={setInspectJobId}
+          onOpenFinding={handleOpenFinding}
         />
       )}
     </section>
