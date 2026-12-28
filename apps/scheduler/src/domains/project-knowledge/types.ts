@@ -14,6 +14,7 @@ const STOP_ACTIONS: Readonly<Record<string, string>> = {
   KNOWLEDGE_SUGGESTION_CATALOG_LIMIT: "Stop and report the authorized catalog size blocker to Scheduler; do not bypass the bounded read budget.",
   KNOWLEDGE_IDEMPOTENCY_CONFLICT: "Stop this conflicting operation and report the conflict to Scheduler; do not assume this request has a receipt or change keys to replay an accepted or unknown effect.",
   KNOWLEDGE_SUGGESTION_ALREADY_ACCEPTED: "Stop duplicate task knowledge suggestions; this Attempt already has an accepted suggestion receipt. Preserve the original receipt and continue normal task completion without retrying with a new Idempotency-Key.",
+  KNOWLEDGE_STORAGE_CORRUPTED: "Stop using this source; stored asset bytes failed integrity verification. Report the storage corruption blocker to Scheduler without retrying the same request or guessing another content_hash.",
 };
 const CORRECTABLE_ACTIONS: Readonly<Record<string, string>> = {
   KNOWLEDGE_IDEMPOTENCY_REQUIRED: "Provide a UUID Idempotency-Key, correct the request, and submit with a new Idempotency-Key while this Job and Attempt remain active.",

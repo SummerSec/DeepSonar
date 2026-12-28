@@ -44,7 +44,7 @@ import { toHubStartupImage } from "./hub-runtime-image-capability.js";
 import { listHubAgentCliCatalog, listHubProviderCatalog } from "./domains/project-agent-allowlist/index.js";
 import { listHubSkillSourceCatalog } from "./domains/project-skill-allowlist/index.js";
 import { JobSkillCatalogError } from "./job-skill-catalog.js";
-import { createKnowledgeRuntime, readTaskSuggestionFactRefs } from "./domains/project-knowledge/runtime.js";
+import { createKnowledgeRuntime, readTaskSuggestionFactRefs, shouldEmitKnowledgeSourceRefs } from "./domains/project-knowledge/runtime.js";
 import { PROJECT_KNOWLEDGE_GOVERNANCE_HASH, injectKnowledgePlatformSkills, projectKnowledgeReuseHint } from "./domains/project-knowledge/platform-skills.js";
 import { resolveJobSkillRouterIndex } from "./domains/project-knowledge/skill-router.js";
 import {
@@ -1415,7 +1415,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
         },
       );
       factCount++;
-      if (canvasId && controlToolNames.includes(TASK_KNOWLEDGE_SUGGESTION_OPERATION)) {
+      if (canvasId && shouldEmitKnowledgeSourceRefs(controlToolNames)) {
         return readTaskSuggestionFactRefs(sql, { jobId, projectId: job.project_id as string, canvasId, attemptId, eventId });
       }
       return;

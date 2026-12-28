@@ -7,13 +7,16 @@ import {
 } from "@deepsonar/shared-types";
 import { hashJobSnapshot } from "../platform-api/tokens.js";
 import { KnowledgeOperationError, reject, type KnowledgeDb } from "./types.js";
-import { createKnowledgeRuntime } from "./runtime.js";
+import { createKnowledgeRuntime, readTaskSuggestionFactRefs, shouldEmitKnowledgeSourceRefs } from "./runtime.js";
+import { computeEvidenceSourceHash, computeFactSourceHash, recheckKnowledgeSources, resolveKnowledgeSource } from "./inputs.js";
+import { buildKnowledgeFeedbackHint } from "./feedback-hint.js";
+import { buildAgentOperationNote } from "../platform-api/agent-note.js";
 import { PlatformRuntimeHandlerError, type PlatformRuntimeHandlerContext } from "../platform-api/registry.js";
 import { controlRuntimeRejection } from "../platform-api/repair.js";
 
 const permanent = ["KNOWLEDGE_JOB_INACTIVE", "KNOWLEDGE_SCOPE_DENIED", "KNOWLEDGE_REVOKED", "KNOWLEDGE_SNAPSHOT_INVALID",
   "KNOWLEDGE_BUDGET_EXHAUSTED", "KNOWLEDGE_CATALOG_LIMIT", "KNOWLEDGE_SUGGESTION_CATALOG_LIMIT",
-  "KNOWLEDGE_IDEMPOTENCY_CONFLICT", "KNOWLEDGE_SUGGESTION_ALREADY_ACCEPTED"];
+  "KNOWLEDGE_IDEMPOTENCY_CONFLICT", "KNOWLEDGE_SUGGESTION_ALREADY_ACCEPTED", "KNOWLEDGE_STORAGE_CORRUPTED"];
 test("Knowledge constructor and reject share fail-closed classification without making input errors permanent", () => {
   for (const code of [...permanent, "KNOWLEDGE_INPUT_INVALID", "KNOWLEDGE_HASH_MISMATCH", "KNOWLEDGE_INPUT_TOO_LARGE",
     "KNOWLEDGE_IDEMPOTENCY_REQUIRED", "KNOWLEDGE_SUGGESTION_EVIDENCE_UNAVAILABLE", "KNOWLEDGE_SUGGESTION_SECRET"]) {
@@ -527,4 +530,204 @@ test("#1754 submit_task_knowledge_suggestion 按真实归因拆分生命周期/�
   } finally {
     setSharedAssetBlobStoreForTests(null);
   }
+});
+
+test("#1917 shouldEmitKnowledgeSourceRefs, hash helpers, error paths, storage corruption, and no-leak denials", async () => {
+  const { setSharedAssetBlobStoreForTests } = await import("../../blob-store/index.js");
+
+  // 1. shouldEmitKnowledgeSourceRefs gates emit_fact knowledge_source_refs on all three consumers.
+  assert.equal(shouldEmitKnowledgeSourceRefs(["emit_fact", "mark_job_done"]), false);
+  assert.equal(shouldEmitKnowledgeSourceRefs(["emit_fact", "submit_task_knowledge_suggestion"]), true);
+  assert.equal(shouldEmitKnowledgeSourceRefs(["emit_fact", "record_knowledge_feedback"]), true);
+  assert.equal(shouldEmitKnowledgeSourceRefs(["emit_fact", "request_project_knowledge"]), true);
+
+  // 2. readTaskSuggestionFactRefs emits exact content_hash matching computeFactSourceHash / computeEvidenceSourceHash.
+  const jobId = randomUUID();
+  const projectId = randomUUID();
+  const canvasId = randomUUID();
+  const attemptId = randomUUID();
+  const eventId = randomUUID();
+  const artifactId = randomUUID();
+  const factId = randomUUID();
+  const evidenceId = randomUUID();
+  const factRow = {
+    artifact_id: artifactId,
+    node_id: factId,
+    body_json: { observation: "verified check" },
+    verification_status: "unverified",
+  };
+  const evidenceRow = {
+    id: evidenceId,
+    statement: "Command output confirmed behavior",
+    payload_json: { exit_code: 0 },
+    sha256: "b".repeat(64),
+  };
+  const expectedFactHash = computeFactSourceHash({ id: factRow.node_id, body_json: factRow.body_json, verification_status: factRow.verification_status });
+  const expectedEvidenceHash = computeEvidenceSourceHash(evidenceRow);
+
+  const refsDb = (async (parts: TemplateStringsArray) => {
+    const query = parts.join("?");
+    if (query.includes("FROM artifacts a")) return [factRow];
+    if (query.includes("FROM artifact_evidence ae")) return [evidenceRow];
+    return [];
+  }) as unknown as KnowledgeDb;
+  const emitted = await readTaskSuggestionFactRefs(refsDb, { jobId, projectId, canvasId, attemptId, eventId });
+  assert.deepEqual(emitted, {
+    knowledge_source_refs: [
+      { kind: "fact", ref: factId, content_hash: expectedFactHash },
+      { kind: "evidence", ref: evidenceId, content_hash: expectedEvidenceHash },
+    ],
+  });
+  const missingDb = (async () => []) as unknown as KnowledgeDb;
+  assert.equal(await readTaskSuggestionFactRefs(missingDb, { jobId, projectId, canvasId, attemptId, eventId }), undefined);
+
+  // 3. resolveKnowledgeSource & recheckKnowledgeSources error paths and zero-leak boundaries.
+  const actor = { jobId, projectId, attemptId, canvasId, snapshot: {} };
+  const blobs = new Map<string, Buffer>();
+  setSharedAssetBlobStoreForTests({
+    kind: "fs",
+    put: async (uri, bytes) => { blobs.set(uri, Buffer.from(bytes)); },
+    exists: async (uri) => blobs.has(uri),
+    get: async (uri) => blobs.get(uri)!,
+    materializeLocal: async () => { throw new Error("unused"); },
+  });
+  try {
+    const resolveDb = (async (parts: TemplateStringsArray, ...values: unknown[]) => {
+      const query = parts.join("?");
+      if (query.includes("FROM canvas_nodes")) {
+        return values[0] === factId
+          ? [{ id: factId, body_json: factRow.body_json, verification_status: factRow.verification_status }]
+          : [];
+      }
+      if (query.includes("FROM artifact_evidence")) {
+        return values[0] === evidenceId ? [evidenceRow] : [];
+      }
+      if (query.includes("FROM shared_asset_versions")) {
+        return values.includes("corrupted-asset")
+          ? [{ content_sha256: "c".repeat(64), bytes: 4, blob_uri: "asset://corrupted" }]
+          : [];
+      }
+      return [];
+    }) as unknown as KnowledgeDb;
+
+    // 2nd ref hash mismatch in record_knowledge_feedback -> evidence_refs[1].content_hash (never leaks expected hash)
+    const staleHash = "0".repeat(64);
+    await assert.rejects(
+      resolveKnowledgeSource(resolveDb, actor, { kind: "fact", ref: factId, content_hash: staleHash }, { fieldName: "evidence_refs", index: 1 }),
+      (err: unknown) => {
+        assert.ok(err instanceof KnowledgeOperationError);
+        assert.equal(err.error_code, "KNOWLEDGE_HASH_MISMATCH");
+        assert.equal(err.category, "model_correctable");
+        assert.equal(err.path, "evidence_refs[1].content_hash");
+        assert.equal(err.message.includes(expectedFactHash), false);
+        return true;
+      },
+    );
+
+    // request_project_knowledge ref mismatch -> source_refs[2].content_hash
+    await assert.rejects(
+      resolveKnowledgeSource(resolveDb, actor, { kind: "evidence", ref: evidenceId, content_hash: staleHash }, { fieldName: "source_refs", index: 2 }),
+      (err: unknown) => {
+        assert.ok(err instanceof KnowledgeOperationError);
+        assert.equal(err.error_code, "KNOWLEDGE_HASH_MISMATCH");
+        assert.equal(err.category, "model_correctable");
+        assert.equal(err.path, "source_refs[2].content_hash");
+        assert.equal(err.message.includes(expectedEvidenceHash), false);
+        return true;
+      },
+    );
+
+    // Valid ref from emit_fact.knowledge_source_refs succeeds verbatim
+    const resolvedFact = await resolveKnowledgeSource(
+      resolveDb,
+      actor,
+      emitted!.knowledge_source_refs[0]!,
+      { fieldName: "evidence_refs", index: 0 },
+    );
+    assert.equal(resolvedFact.content_hash, expectedFactHash);
+
+    // Foreign scope denial -> KNOWLEDGE_SCOPE_DENIED at itemPath, zero leak
+    const foreignFactId = randomUUID();
+    await assert.rejects(
+      resolveKnowledgeSource(resolveDb, actor, { kind: "fact", ref: foreignFactId, content_hash: staleHash }, { fieldName: "evidence_refs", index: 1 }),
+      (err: unknown) => {
+        assert.ok(err instanceof KnowledgeOperationError);
+        assert.equal(err.error_code, "KNOWLEDGE_SCOPE_DENIED");
+        assert.equal(err.category, "permanent_failure");
+        assert.equal(err.path, "evidence_refs[1]");
+        assert.equal(err.message.includes(foreignFactId), false);
+        assert.equal(err.message.includes(expectedFactHash), false);
+        return true;
+      },
+    );
+
+    // Storage corruption -> KNOWLEDGE_STORAGE_CORRUPTED, permanent_failure at itemPath
+    blobs.set("asset://corrupted", Buffer.from("bad!"));
+    await assert.rejects(
+      resolveKnowledgeSource(resolveDb, actor, { kind: "asset", ref: "corrupted-asset", content_hash: "c".repeat(64) }, { fieldName: "evidence_refs", index: 0 }),
+      (err: unknown) => {
+        assert.ok(err instanceof KnowledgeOperationError);
+        assert.equal(err.error_code, "KNOWLEDGE_STORAGE_CORRUPTED");
+        assert.equal(err.category, "permanent_failure");
+        assert.equal(err.path, "evidence_refs[0]");
+        return true;
+      },
+    );
+
+    // recheckKnowledgeSources distinguishes scope denial vs hash mismatch with exact index
+    await assert.rejects(
+      recheckKnowledgeSources(
+        resolveDb,
+        actor,
+        [
+          { kind: "fact", ref: factId, content_hash: expectedFactHash },
+          { kind: "evidence", ref: evidenceId, content_hash: staleHash },
+        ],
+        { fieldName: "evidence_refs" },
+      ),
+      (err: unknown) => {
+        assert.ok(err instanceof KnowledgeOperationError);
+        assert.equal(err.error_code, "KNOWLEDGE_HASH_MISMATCH");
+        assert.equal(err.path, "evidence_refs[1].content_hash");
+        return true;
+      },
+    );
+    await assert.rejects(
+      recheckKnowledgeSources(
+        resolveDb,
+        actor,
+        [
+          { kind: "fact", ref: factId, content_hash: expectedFactHash },
+          { kind: "fact", ref: foreignFactId, content_hash: staleHash },
+        ],
+        { fieldName: "source_refs" },
+      ),
+      (err: unknown) => {
+        assert.ok(err instanceof KnowledgeOperationError);
+        assert.equal(err.error_code, "KNOWLEDGE_SCOPE_DENIED");
+        assert.equal(err.path, "source_refs[1]");
+        return true;
+      },
+    );
+  } finally {
+    setSharedAssetBlobStoreForTests(null);
+  }
+
+  // 4. feedback-hint and emit_fact agent-note guide exact ref reuse and no-evidence skip
+  const hint = buildKnowledgeFeedbackHint(randomUUID(), ["record_knowledge_feedback"]);
+  assert.ok(hint);
+  assert.match(hint.note, /emit_fact\.knowledge_source_refs/);
+  assert.match(hint.note, /\{kind, ref, content_hash\}/);
+  assert.match(hint.note, /no verifiable evidence exists.*skip/i);
+
+  const note = buildAgentOperationNote({
+    operationId: "emit_fact",
+    statusCode: 200,
+    body: { accepted: true, knowledge_source_refs: emitted!.knowledge_source_refs },
+    allowedOperationIds: ["emit_fact", "record_knowledge_feedback", "request_project_knowledge", "submit_task_knowledge_suggestion", "mark_job_done"],
+  });
+  assert.match(note, /record_knowledge_feedback.*\{kind,ref,content_hash\}.*evidence_refs/);
+  assert.match(note, /无证据或效果不明则跳过/);
+  assert.match(note, /request_project_knowledge.*\{kind,ref,content_hash\}.*source_refs/);
+  assert.match(note, /submit_task_knowledge_suggestion.*不要附带 content_hash/);
 });

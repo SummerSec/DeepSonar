@@ -106,6 +106,8 @@ test("#1774 feedback_hint 仅在授权 record_knowledge_feedback 时返回，且
   assert.equal(hint.evidence_ref_example.kind, "fact");
   assert.ok(hint.evidence_ref_example.content_hash.length > 0);
   assert.match(hint.note, /adopted=true/u);
+  assert.match(hint.note, /emit_fact\.knowledge_source_refs/u);
+  assert.match(hint.note, /no verifiable evidence exists/u);
   assert.match(hint.note, /inapplicable/u);
   assert.match(hint.note, /never block task completion/u);
   assert.doesNotMatch(hint.note, /submit (an )?unknown|outcome unknown/u);

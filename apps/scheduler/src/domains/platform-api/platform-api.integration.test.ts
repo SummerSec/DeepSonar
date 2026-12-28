@@ -247,7 +247,11 @@ if (!testDatabaseUrl) {
       assert.equal(submittedFact.statusCode, 200, submittedFact.payload);
       assert.equal(typeof submittedFact.json().note, "string");
       assert.match(submittedFact.json().note, /knowledge_source_refs|mark_job_done/);
-      assert.deepEqual(submittedFact.json().knowledge_source_refs, [{ kind: "fact", ref: factId }, { kind: "evidence", ref: evidenceId }]);
+      const { computeEvidenceSourceHash, computeFactSourceHash } = await import("../project-knowledge/inputs.js");
+      assert.deepEqual(submittedFact.json().knowledge_source_refs, [
+        { kind: "fact", ref: factId, content_hash: computeFactSourceHash({ id: factId, body_json: {}, verification_status: "unverified" }) },
+        { kind: "evidence", ref: evidenceId, content_hash: computeEvidenceSourceHash({ id: evidenceId, statement: "Published evidence", payload_json: {}, sha256: null }) },
+      ]);
       const replayedFact = await invoke("emit_fact", factKey, fact);
       assert.equal(replayedFact.statusCode, 200, replayedFact.payload);
       assert.deepEqual(replayedFact.json().knowledge_source_refs, submittedFact.json().knowledge_source_refs);
