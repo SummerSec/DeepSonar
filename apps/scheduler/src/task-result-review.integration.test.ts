@@ -384,7 +384,8 @@ if (!databaseUrl) {
         await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json,payload_json) VALUES(${extraJobId},${candidate.projectId},${candidate.canvasId},'audit','pending',${sql.json(snapshot as never)},'{}'::jsonb)`;
         await sql`INSERT INTO canvas_nodes(canvas_id,job_id,node_type,title,status) VALUES(${candidate.canvasId},${extraJobId},'intent','fixture','pending')`;
         const extra = await start(extraJobId, candidate.projectId, candidate.canvasId);
-        for (let index = 0; index < 100; index++) await emit(extra, { task_result: { ...candidate.proposal, observed: `Additional scoped observation ${index}` } });
+        const extraProof = await proof(extra);
+        for (let index = 0; index < 100; index++) await emit(extra, { task_result: { ...candidate.proposal, evidence_refs: [extraProof.factId], observed: `Additional scoped observation ${index}` } });
         await finish(extra);
         const report = await loadTaskOutcomeReport(sql, candidate.canvasId, candidate.projectId);
         assert.equal(report.truncated, true); assert.equal(report.task_results?.length, 100);
