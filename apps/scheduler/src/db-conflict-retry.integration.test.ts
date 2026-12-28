@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { after } from "node:test";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -106,7 +106,6 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM canvases WHERE id=${canvasId}`;
       const { deleteProjectsLeavingAuditShells } = await import("./test-project-teardown.js");
       await deleteProjectsLeavingAuditShells(sql, [projectId]);
-      await sql.end({ timeout: 5 });
     }
   });
 
@@ -209,7 +208,12 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
       const { deleteProjectsLeavingAuditShells } = await import("./test-project-teardown.js");
       await deleteProjectsLeavingAuditShells(sql, [projectId]);
-      await sql.end({ timeout: 5 });
     }
+  });
+
+  after(async () => {
+    if (!process.env.DATABASE_URL) return;
+    const { sql } = await import("./db.js");
+    await sql.end({ timeout: 5 }).catch(() => {});
   });
 }
