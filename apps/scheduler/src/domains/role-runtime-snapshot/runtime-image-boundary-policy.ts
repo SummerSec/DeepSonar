@@ -49,6 +49,15 @@ This Job uses deepsonar-chrome-fuzz. Dynamic evidence must come from the pinned 
 - Do not rename toy harnesses to d8. Do not install a second V8, full Chromium browser, or substitute fuzz binaries.
 - Build/smoke failure or missing d8 → report the blocker using the role-scoped runtime evidence policy below. Never invent crash repros from source comments.`;
 
+export const CHROME_ASAN_RUNTIME_POLICY = `### Chrome ASAN runtime (Scheduler policy)
+
+This Job uses deepsonar-chrome-asan (linux/amd64). Dynamic memory-safety evidence must come from the pinned prebuilt Chromium ASAN binary (/opt/chromium-asan/chrome) with /usr/bin/llvm-symbolizer.
+
+- Read /opt/deepsonar/manuals/INDEX.md for tool usage manuals (when/how/failure/evidence), then /opt/deepsonar/tool-manifest.json and confirm browser.binary, browser.symbolizer, and browser.pinnedPosition. Launch via /opt/deepsonar/bin/chromium-asan.sh (required flags include --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage).
+- Recommended ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:symbolize=1 with ASAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer. Sandbox memory should be at least 4096 MiB (4096-8192 MiB recommended).
+- Do not download latest/floating Chromium ASAN builds at runtime. Do not substitute non-ASAN Chromium output as a symbolized ASAN report.
+- Missing binary, symbolizer failure, or OOM under insufficient memory → report the blocker using the role-scoped runtime evidence policy below. Never invent symbolized ASAN stacks.`;
+
 export const OPENHARMONY_AUDIT_RUNTIME_POLICY = `### OpenHarmony host audit toolchain (Scheduler policy)
 
 This Job uses deepsonar-openharmony-audit. Evidence is host-side static analysis (Clang/clang-tidy/cppcheck/sparse + ASan/UBSan build support), not the hdc device protocol.
@@ -86,6 +95,7 @@ export const SPECIALTY_RUNTIME_IMAGE_POLICIES: ReadonlyArray<SpecialtyRuntimeIma
   { image_key: "deepsonar-chrome-test", marker: "### Chrome CDP runtime (Scheduler policy)", body: CHROME_TEST_RUNTIME_POLICY },
   { image_key: "deepsonar-chrome-audit", marker: "### Chrome/C++ audit toolchain (Scheduler policy)", body: CHROME_AUDIT_RUNTIME_POLICY },
   { image_key: "deepsonar-chrome-fuzz", marker: "### Chrome/V8 fuzz runtime (Scheduler policy)", body: CHROME_FUZZ_RUNTIME_POLICY },
+  { image_key: "deepsonar-chrome-asan", marker: "### Chrome ASAN runtime (Scheduler policy)", body: CHROME_ASAN_RUNTIME_POLICY },
   { image_key: "deepsonar-openharmony-test", marker: "### OpenHarmony hdc device protocol (Scheduler policy)", body: OPENHARMONY_HDC_POLICY },
   { image_key: "deepsonar-openharmony-audit", marker: "### OpenHarmony host audit toolchain (Scheduler policy)", body: OPENHARMONY_AUDIT_RUNTIME_POLICY },
   { image_key: "deepsonar-openharmony-fuzz", marker: "### OpenHarmony host fuzz toolchain (Scheduler policy)", body: OPENHARMONY_FUZZ_RUNTIME_POLICY },

@@ -19,11 +19,15 @@ import {
 import { assertCatalogMatchesRuntimeSources, compareCatalogVersionLabels } from "./check-runtime-catalog-platforms.mjs";
 
 const platforms = ["linux/amd64", "linux/arm64"];
-const imageKeys = [
-  ...["chrome"].flatMap((family) =>
-    ["audit", "test", "fuzz"].map((role) => `deepsonar-${family}-${role}`)),
-  "deepsonar-reverse",
-];
+const imagePlatforms = new Map([
+  ["deepsonar-chrome-audit", platforms],
+  ["deepsonar-chrome-test", platforms],
+  ["deepsonar-chrome-fuzz", platforms],
+  ["deepsonar-chrome-asan", ["linux/amd64"]],
+  ["deepsonar-reverse", platforms],
+]);
+const imageKeys = [...imagePlatforms.keys()];
+const expectedBuildCount = [...imagePlatforms.values()].reduce((sum, list) => sum + list.length, 0);
 const repositoryPrefix = "ghcr.io/summersec";
 const imageMediaType = "application/vnd.oci.image.manifest.v1+json";
 const indexMediaType = "application/vnd.oci.image.index.v1+json";
@@ -71,7 +75,7 @@ function inspector(manifests) {
   return { calls, inspectManifest };
 }
 
-function version(imageKey, rootDigest, optionalChannels = false) {
+function version(imageKey, rootDigest, optionalChannels = false, versionPlatforms = platforms) {
   const github = ref(imageKey, rootDigest);
   const channels = { github };
   if (optionalChannels) {
@@ -81,7 +85,7 @@ function version(imageKey, rootDigest, optionalChannels = false) {
   return {
     version: "0.4.17",
     digest: rootDigest,
-    platforms: [...platforms],
+    platforms: [...versionPlatforms],
     size_bytes: 12345,
     image_ref: github,
     registry_refs: channels,
@@ -268,10 +272,11 @@ function finalCatalogFixture() {
   const builds = [];
   const manifests = new Map();
   imageKeys.forEach((imageKey, offset) => {
-    const children = { "linux/amd64": digest(100 + offset * 2), "linux/arm64": digest(101 + offset * 2) };
-    const catalogVersion = version(imageKey, digest(200 + offset), true);
+    const productPlatforms = imagePlatforms.get(imageKey);
+    const children = Object.fromEntries(productPlatforms.map((platform, idx) => [platform, digest(100 + offset * 2 + idx)]));
+    const catalogVersion = version(imageKey, digest(200 + offset), true, productPlatforms);
     catalog.images.push({ image_key: imageKey, versions: [catalogVersion] });
-    for (const [platformOffset, platform] of platforms.entries()) {
+    for (const [platformOffset, platform] of productPlatforms.entries()) {
       const sourceDigest = digest(300 + offset * 2 + platformOffset);
       builds.push({ image_key: imageKey, platform, digest: sourceDigest, unchanged: true });
       manifests.set(ref(imageKey, sourceDigest), index({ [platform]: children[platform] }));
@@ -288,7 +293,7 @@ function checkFinal(fixture, inspectManifest = inspector(fixture.manifests).insp
 test("final catalog proves every retained product and its tested platform children", () => {
   const fixture = finalCatalogFixture();
   const mock = inspector(fixture.manifests);
-  assert.equal(fixture.builds.length, imageKeys.length * platforms.length);
+  assert.equal(fixture.builds.length, expectedBuildCount);
   assert.equal(checkFinal(fixture, mock.inspectManifest), imageKeys.length);
   assert.deepEqual(new Set(mock.calls), new Set(fixture.manifests.keys()), "every source and every available channel must be inspected");
 });
@@ -409,9 +414,10 @@ for (const channel of ["github", "dockerhub", "aliyun-acr"]) {
       assert.ok(product, `retained product ${imageKey} must exist in the fixture`);
       const row = product.versions[0];
       const manifest = clone(fixture.manifests.get(row.registry_refs[channel]));
-      const arm64 = manifest.manifests.find((child) => child.platform?.architecture === "arm64");
-      assert.ok(arm64, "fixture must contain the tested arm64 child");
-      arm64.digest = digest(999);
+      const targetArch = imagePlatforms.get(imageKey).includes("linux/arm64") ? "arm64" : "amd64";
+      const child = manifest.manifests.find((item) => item.platform?.architecture === targetArch);
+      assert.ok(child, `fixture must contain the tested ${targetArch} child`);
+      child.digest = digest(999);
       fixture.manifests.set(row.registry_refs[channel], manifest);
       assertFailClosed(() => checkFinal(fixture), /does not match tested platform manifests/);
     });
@@ -422,6 +428,14 @@ for (const channel of ["github", "dockerhub", "aliyun-acr"]) {
     assertFailClosed(() => checkFinal(fixture), /registry inspection failed/);
   });
 }
+
+test("final catalog rejects linux/arm64 build artifact for amd64-only deepsonar-chrome-asan", () => {
+  const fixture = finalCatalogFixture();
+  const asanBuild = fixture.builds.find((build) => build.image_key === "deepsonar-chrome-asan");
+  assert.ok(asanBuild);
+  asanBuild.platform = "linux/arm64";
+  assertFailClosed(() => checkFinal(fixture), /invalid native-smoke build artifact/);
+});
 
 test("final catalog rejects failed source inspection", () => {
   const fixture = finalCatalogFixture();
@@ -540,6 +554,7 @@ for (const family of ["Chrome"]) {
         }
         const result = spawnSync("bash", ["-c", script], { cwd: mock.directory, encoding: "utf8", timeout: 15_000,
           env: { ...mock.env, IMAGE_NAME: `${repositoryPrefix}/${fixture.imageKey}`, GHCR_TAGS: `${repositoryPrefix}/${fixture.imageKey}:0.4.18`,
+            PLATFORMS: "linux/amd64,linux/arm64",
             GITHUB_STEP_SUMMARY: path.join(mock.directory, "summary"), GITHUB_OUTPUT: path.join(mock.directory, "output") } });
         assert.equal(result.status, outcome.endsWith("failure") ? 1 : 0, result.stderr);
         const creates = mock.calls().filter((args) => args[2] === "create");
@@ -552,4 +567,50 @@ for (const family of ["Chrome"]) {
       });
     });
   }
+}
+
+for (const outcome of ["match", "stale", "source failure", "catalog failure"]) {
+  test(`Chrome ASAN amd64-only cache-hit workflow ${outcome} reaches only its authorized assembly branch`, posixMockOptions, () => {
+    const name = "chrome-asan";
+    const imageKey = `deepsonar-${name}`;
+    const platformDigests = { "linux/amd64": digest(1) };
+    const platformSources = { "linux/amd64": ref(imageKey, digest(11)) };
+    const catalogVersion = version(imageKey, digest(20), false, ["linux/amd64"]);
+    const catalog = { schema: "deepsonar.registry/v2", schema_version: 2, images: [{ image_key: imageKey, versions: [catalogVersion] }] };
+    const manifests = new Map([
+      [platformSources["linux/amd64"], index({ "linux/amd64": platformDigests["linux/amd64"] })],
+      [catalogVersion.image_ref, index(platformDigests)],
+    ]);
+    if (outcome === "stale") manifests.set(catalogVersion.image_ref, index({ "linux/amd64": digest(51) }));
+    if (outcome === "source failure") manifests.set(platformSources["linux/amd64"], new Error("source inspection failed"));
+    if (outcome === "catalog failure") manifests.set(catalogVersion.image_ref, new Error("catalog inspection failed"));
+    withMockDocker({ imageKey, platformDigests, platformSources, catalogVersion, catalog, manifests }, (mock) => {
+      const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+      const step = workflow.slice(workflow.indexOf("name: Assemble and publish Chrome multi-arch index"));
+      const match = step.match(/run: \|\n([\s\S]*?)\n          primary=/);
+      assert.ok(match, "Chrome runnable assembly prefix must be present");
+      const script = match[1].replace(/^          /gm, "").replaceAll("${{ matrix.name }}", name)
+        .replaceAll("${{ matrix.title }}", "DeepSonar Chrome ASAN").replaceAll("${{ matrix.description }}", "ASAN fixture");
+      assert.ok(!script.includes("${{"), "executed fixture prefix must contain no unresolved workflow expressions");
+      for (const directory of ["agent-harness", "deploy", "chrome-arch"]) mkdirSync(path.join(mock.directory, directory));
+      for (const file of ["reuse-catalog-descriptor.mjs", "runtime-platform-manifests.mjs"]) {
+        writeFileSync(path.join(mock.directory, "agent-harness", file), readFileSync(new URL(`./${file}`, import.meta.url)));
+      }
+      writeFileSync(path.join(mock.directory, "deploy/runtime-image-registry.json"), JSON.stringify(catalog));
+      writeFileSync(path.join(mock.directory, "chrome-arch", `${name}-amd64.json`),
+        JSON.stringify({ digest: platformSources["linux/amd64"].split("@")[1], unchanged: true }));
+      const result = spawnSync("bash", ["-c", script], { cwd: mock.directory, encoding: "utf8", timeout: 15_000,
+        env: { ...mock.env, IMAGE_NAME: `${repositoryPrefix}/${imageKey}`, GHCR_TAGS: `${repositoryPrefix}/${imageKey}:0.4.18`,
+          PLATFORMS: "linux/amd64",
+          GITHUB_STEP_SUMMARY: path.join(mock.directory, "summary"), GITHUB_OUTPUT: path.join(mock.directory, "output") } });
+      assert.equal(result.status, outcome.endsWith("failure") ? 1 : 0, result.stderr);
+      const creates = mock.calls().filter((args) => args[2] === "create");
+      assert.equal(creates.length, outcome === "stale" ? 1 : 0, "only a proven stale reuse miss may assemble an index");
+      if (outcome === "stale") {
+        assert.deepEqual(creates[0].slice(-1), [ref(imageKey, platformDigests["linux/amd64"])]);
+        assert.match(readFileSync(path.join(mock.directory, "summary"), "utf8"), /assembling tested platform manifests/);
+      }
+      if (outcome === "match") assert.match(readFileSync(path.join(mock.directory, "output"), "utf8"), /unchanged=true/);
+    });
+  });
 }

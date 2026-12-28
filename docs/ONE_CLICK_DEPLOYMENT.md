@@ -252,7 +252,7 @@ rootless Podman 下容器每多挂一张启用 DNS 的网络，`/etc/resolv.conf
 | `deepsonar-base` / `deepsonar-audit` | 默认角色底座 / 审计 |
 | `deepsonar-kali-minimal` | Test 默认（无 metapackage / GUI） |
 | `deepsonar-openharmony-*` | OpenHarmony 源码 test / audit / fuzz（`project_opt_in`） |
-| `deepsonar-chrome-*` | Chrome audit / test / fuzz（`project_opt_in`） |
+| `deepsonar-chrome-*` | Chrome audit / test / fuzz（双架构）与 `deepsonar-chrome-asan`（仅 `linux/amd64`，预编译 Chromium ASAN `1739884` + `llvm-symbolizer`，建议内存 `>=4096 MiB`，推荐 `4096–8192 MiB`，容器内使用 `--headless=new --no-sandbox` 与 `ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:symbolize=1`；`project_opt_in`） |
 | `deepsonar-mobile` | 移动端 Android / iOS / OpenHarmony（含 JADX、apktool、bundletool、apkeep、androguard、rust-asc（droidasc 兼容；droidasc-python 显式回退）、ApkCheckPack、ADB、Frida、binutils、radare2、LIEF、libimobiledevice、HAP / hdc；`project_opt_in`） |
 
 Verify 系统角色默认使用 Base，不默认 Kali。完整工具链矩阵见 [`RUNTIME_TEST_TOOLCHAINS.md`](./RUNTIME_TEST_TOOLCHAINS.md)。

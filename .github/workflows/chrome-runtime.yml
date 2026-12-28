@@ -102,6 +102,9 @@ jobs:
           - toolset: chrome-fuzz
             dockerfile: deploy/Dockerfile.agent-chrome-fuzz
             config: agent-harness/chrome-fuzz-runtime.json
+          - toolset: chrome-asan
+            dockerfile: deploy/Dockerfile.agent-chrome-asan
+            config: agent-harness/chrome-asan-runtime.json
     steps:
       - uses: actions/checkout@v4
       - id: ns

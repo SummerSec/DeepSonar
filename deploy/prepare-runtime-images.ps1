@@ -170,6 +170,7 @@ function Get-ImageMap {
       "deepsonar-chrome-audit" = "deepsonar-chrome-audit:local";
       "deepsonar-chrome-test" = "deepsonar-chrome-test:local";
       "deepsonar-chrome-fuzz" = "deepsonar-chrome-fuzz:local";
+      "deepsonar-chrome-asan" = "deepsonar-chrome-asan:local";
       "deepsonar-clickhouse-audit" = "deepsonar-clickhouse-audit:local";
       "deepsonar-clickhouse-test" = "deepsonar-clickhouse-test:local";
       "deepsonar-clickhouse-fuzz" = "deepsonar-clickhouse-fuzz:local";
@@ -219,6 +220,7 @@ function Build-LocalImages {
     "deepsonar-chrome-audit" = "deploy/Dockerfile.agent-chrome-audit";
     "deepsonar-chrome-test" = "deploy/Dockerfile.agent-chrome-test";
     "deepsonar-chrome-fuzz" = "deploy/Dockerfile.agent-chrome-fuzz";
+    "deepsonar-chrome-asan" = "deploy/Dockerfile.agent-chrome-asan";
     "deepsonar-clickhouse-audit" = "deploy/Dockerfile.agent-clickhouse-audit";
     "deepsonar-clickhouse-test" = "deploy/Dockerfile.agent-clickhouse-test";
     "deepsonar-clickhouse-fuzz" = "deploy/Dockerfile.agent-clickhouse-fuzz";
@@ -233,6 +235,7 @@ function Build-LocalImages {
     "deepsonar-chrome-audit",
     "deepsonar-chrome-test",
     "deepsonar-chrome-fuzz",
+    "deepsonar-chrome-asan",
     "deepsonar-clickhouse-audit",
     "deepsonar-clickhouse-test",
     "deepsonar-clickhouse-fuzz"

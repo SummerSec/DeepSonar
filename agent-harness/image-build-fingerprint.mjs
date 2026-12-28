@@ -238,6 +238,19 @@ export const PRESETS = {
     ],
     platforms: "linux/amd64,linux/arm64",
   },
+  "deepsonar-chrome-asan": {
+    dockerfile: "deploy/Dockerfile.agent-chrome-asan",
+    paths: [
+      "agent-harness/chrome-asan-runtime.json",
+      "deploy/chrome-runtime-sources.json",
+      "deploy/chrome-asan.sh",
+      "deploy/chrome-asan-env.sh",
+      "deploy/chrome-asan-smoke.sh",
+      "agent-harness/runtime-manuals",
+      "agent-harness/materialize-runtime-manuals.mjs",
+    ],
+    platforms: "linux/amd64",
+  },
   "deepsonar-mobile": {
     dockerfile: "deploy/Dockerfile.agent-mobile",
     paths: [

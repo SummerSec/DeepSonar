@@ -60,7 +60,7 @@ def main() -> None:
     market = req("GET", "/runtime-images")
     by_key = {image["image_key"]: image for image in market}
     official_keys = ("deepsonar-base", "deepsonar-audit", "deepsonar-kali-minimal")
-    chrome_keys = ("deepsonar-chrome-audit", "deepsonar-chrome-test", "deepsonar-chrome-fuzz")
+    chrome_keys = ("deepsonar-chrome-audit", "deepsonar-chrome-test", "deepsonar-chrome-fuzz", "deepsonar-chrome-asan")
     assert set(official_keys).issubset(by_key), by_key.keys()
     assert set(chrome_keys).issubset(by_key), by_key.keys()
     assert by_key["deepsonar-base"]["description"] == "Explore、Analyze、Code、Hub 与 Verify 的官方最小运行时"

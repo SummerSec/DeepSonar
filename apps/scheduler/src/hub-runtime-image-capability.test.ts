@@ -16,6 +16,7 @@ test("Hub catalog capability fields cover official specialty keys Hub must match
     "deepsonar-chrome-test",
     "deepsonar-chrome-audit",
     "deepsonar-chrome-fuzz",
+    "deepsonar-chrome-asan",
     "deepsonar-openharmony-test",
     "deepsonar-mobile",
     "deepsonar-reverse",

@@ -26,7 +26,7 @@ const toolCallSource = readFileSync(new URL("./domains/job-lifecycle/tool-call-a
 const rerunSource = readFileSync(new URL("./domains/job-control/rerun.ts", import.meta.url), "utf8");
 
 test("Chrome runtime policy accepts egress, rejects false, and leaves non-Chrome unchanged", () => {
-  for (const imageKey of ["deepsonar-chrome-audit", "deepsonar-chrome-test", "deepsonar-chrome-fuzz"]) {
+  for (const imageKey of ["deepsonar-chrome-audit", "deepsonar-chrome-test", "deepsonar-chrome-fuzz", "deepsonar-chrome-asan"]) {
     assert.doesNotThrow(() => assertChromeRuntimeEgressAllowed(imageKey, true));
     assert.throws(() => assertChromeRuntimeEgressAllowed(imageKey, false), /allow_egress=true/);
   }

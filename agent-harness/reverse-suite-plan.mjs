@@ -78,6 +78,7 @@ export const REVERSE_ROUTING_INPUTS = Object.freeze([
 export const REVERSE_UNRELATED_IMAGE_INPUTS = Object.freeze([
   "deploy/Dockerfile.agent-chrome-audit",
   "deploy/Dockerfile.agent-chrome-fuzz",
+  "deploy/Dockerfile.agent-chrome-asan",
   "deploy/Dockerfile.agent-chrome-test",
   "deploy/Dockerfile.agent-kali-minimal",
   "deploy/Dockerfile.agent-mobile",

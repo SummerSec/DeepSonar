@@ -152,6 +152,7 @@ const builtinKeys = new Set([
   "deepsonar-chrome-audit",
   "deepsonar-chrome-test",
   "deepsonar-chrome-fuzz",
+  "deepsonar-chrome-asan",
   "deepsonar-mobile",
   "deepsonar-reverse",
 ]);
@@ -355,6 +356,7 @@ prepare_builtin "openharmony-fuzz" "deepsonar-openharmony-fuzz" "deepsonar-openh
 prepare_builtin "chrome-audit" "deepsonar-chrome-audit" "deepsonar-chrome-audit:local" "$ROOT/deploy/Dockerfile.agent-chrome-audit" "" "deepsonar-base:local"
 prepare_builtin "chrome-test" "deepsonar-chrome-test" "deepsonar-chrome-test:local" "$ROOT/deploy/Dockerfile.agent-chrome-test" "" "deepsonar-base:local"
 prepare_builtin "chrome-fuzz" "deepsonar-chrome-fuzz" "deepsonar-chrome-fuzz:local" "$ROOT/deploy/Dockerfile.agent-chrome-fuzz" "" "deepsonar-base:local"
+prepare_builtin "chrome-asan" "deepsonar-chrome-asan" "deepsonar-chrome-asan:local" "$ROOT/deploy/Dockerfile.agent-chrome-asan" "" "deepsonar-base:local"
 prepare_builtin "mobile" "deepsonar-mobile" "deepsonar-mobile:local" "$ROOT/deploy/Dockerfile.agent-mobile" "" "deepsonar-base:local"
 prepare_builtin "reverse" "deepsonar-reverse" "deepsonar-reverse:local" "$ROOT/deploy/Dockerfile.agent-reverse" "" "deepsonar-base:local"
 

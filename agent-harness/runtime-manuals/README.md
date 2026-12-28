@@ -1,6 +1,6 @@
 # Runtime manual catalog
 
-`catalog.json` is the canonical, machine-readable source for the offline tool manuals required by the 11 official runtime images (after #952 retirement). It is deliberately expanded: every image contains its own complete `entries` array, including tools inherited from `deepsonar-base`. Consumers must not resolve an image entry through a base-image reference.
+`catalog.json` is the canonical, machine-readable source for the offline tool manuals required by the 12 official runtime images (after #952 retirement and #1937 `deepsonar-chrome-asan` addition). It is deliberately expanded: every image contains its own complete `entries` array, including tools inherited from `deepsonar-base`. Consumers must not resolve an image entry through a base-image reference.
 
 ## Delivery contract
 
@@ -34,7 +34,7 @@ The generator reads the checked-in runtime contracts and wrapper inventory liste
 
 ```bash
 node agent-harness/runtime-manuals/generate-catalog.mjs
-node -e "const fs=require('node:fs'); const c=JSON.parse(fs.readFileSync('agent-harness/runtime-manuals/catalog.json','utf8')); if(c.images.length!==13||c.images.some(i=>!i.self_contained||i.entries.some(e=>e.image_key!==i.image_key))) process.exit(1); console.log(c.totals)"
+node -e "const fs=require('node:fs'); const c=JSON.parse(fs.readFileSync('agent-harness/runtime-manuals/catalog.json','utf8')); if(c.images.length!==12||c.images.some(i=>!i.self_contained||i.entries.some(e=>e.image_key!==i.image_key))) process.exit(1); console.log(c.totals)"
 ```
 
 When a Dockerfile adds or removes a command, wrapper, package, version, or capability entrypoint, update the generator and regenerate the catalog in the same change. A source entry whose package version is only `snapshot` or `dpkg` is intentionally marked as unresolved in the entry text; the image acceptance check should reject that state once an exact runtime version is available.

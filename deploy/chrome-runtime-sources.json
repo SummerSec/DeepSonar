@@ -45,5 +45,23 @@
     "target": "d8",
     "build": "source",
     "note": "d8 is built from the pinned V8 source; no toy harness or renamed Node binary is accepted."
+  },
+  "chromium_asan": {
+    "url": "https://storage.googleapis.com/chromium-browser-asan/linux-release/asan-brp-v2-linux-release-1739884.zip",
+    "archive": "asan-brp-v2-linux-release-1739884.zip",
+    "platform": "linux/amd64",
+    "position": "1739884",
+    "commit_position": "refs/heads/main@{#1739884}",
+    "git_commit": "8e89dff635983241aa63b9522f95245e85f3164",
+    "generation": "1794273021936579",
+    "size_bytes": 3240291455,
+    "md5_base64": "wTdzQ1i/s0Zm2W89UCfryw==",
+    "crc32c": "lzSlCA==",
+    "time_created": "2026-11-10T01:10:22.034Z",
+    "binary": "/opt/chromium-asan/chrome",
+    "symbolizer": "/usr/bin/llvm-symbolizer",
+    "recommended_asan_options": "detect_leaks=0:abort_on_error=1:symbolize=1",
+    "min_memory_mib": 4096,
+    "note": "Pinned prebuilt Linux amd64 ASAN Chromium near M159 baseline (320e043c / position 1739869); no runtime download or floating latest tag."
   }
 }

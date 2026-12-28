@@ -112,6 +112,19 @@ const OFFICIAL_HUB_IMAGE_CAPABILITIES: Readonly<Record<string, HubRuntimeImageCa
     selection_hints: ["需要 V8 d8/libFuzzer → chrome-fuzz"],
     capabilities: ["v8", "d8", "libfuzzer", "afl", "sanitizer"],
   },
+  "deepsonar-chrome-asan": {
+    purpose: "Chromium 内存安全动态验证：钉死预编译 ASAN Chromium（linux/amd64）+ llvm-symbolizer",
+    tool_summary: "预编译 Chromium ASAN (position 1739884) + /opt/deepsonar/bin/chromium-asan.sh + llvm-symbolizer + clang",
+    not_included: "arm64、运行时下载浮动版本、V8 d8 fuzz 矩阵、第二套浏览器、桌面 GUI",
+    suited_roles: ["test", "verify"],
+    suited_evidence: ["fully symbolized ASAN 栈", "UAF/OOB/类型混淆动态复现"],
+    selection_hints: [
+      "需要 Chromium ASAN 崩溃栈（UAF/OOB/类型混淆）→ chrome-asan（仅 linux/amd64）",
+      "建议项目/沙箱内存至少 4096 MiB（推荐 4096-8192 MiB），默认 ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:symbolize=1",
+      "普通 CDP/DOM 测试用 chrome-test；V8 d8 fuzz 用 chrome-fuzz",
+    ],
+    capabilities: ["chromium-asan", "headless-browser", "asan-symbolizer", "llvm-symbolizer"],
+  },
   "deepsonar-openharmony-test": {
     purpose: "OpenHarmony 构建 + 官方 hdc 设备协议",
     tool_summary: "源码同步/构建工具 + 钉死官方 hdc（list targets/shell/file/install/hilog/fport/tconn）",

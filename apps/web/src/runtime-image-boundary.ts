@@ -22,6 +22,10 @@ const OFFICIAL_RUNTIME_IMAGE_BOUNDARIES: Readonly<Record<string, RuntimeImageBou
     toolset: "钉死 V8 d8 + libFuzzer/AFL++",
     not_included: "toy d8、完整 Chrome 浏览器",
   },
+  "deepsonar-chrome-asan": {
+    toolset: "钉死预编译 Chromium ASAN（linux/amd64）+ llvm-symbolizer（建议 ≥4096 MiB 内存）",
+    not_included: "arm64、运行时下载浮动版本、V8 d8 fuzz 矩阵、桌面 GUI",
+  },
   "deepsonar-openharmony-test": {
     toolset: "源码同步/构建 + 官方 hdc",
     not_included: "DevEco/完整 SDK；勿把 gdb 当设备协议",
@@ -74,6 +78,7 @@ export const WEB_SPECIALTY_IMAGE_KEYS = Object.freeze([
   "deepsonar-chrome-test",
   "deepsonar-chrome-audit",
   "deepsonar-chrome-fuzz",
+  "deepsonar-chrome-asan",
   "deepsonar-openharmony-test",
   "deepsonar-openharmony-audit",
   "deepsonar-openharmony-fuzz",

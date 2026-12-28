@@ -35,6 +35,7 @@ export const CHROME_RUNTIME_IMAGE_KEYS = new Set([
   "deepsonar-chrome-audit",
   "deepsonar-chrome-test",
   "deepsonar-chrome-fuzz",
+  "deepsonar-chrome-asan",
 ]);
 
 /**

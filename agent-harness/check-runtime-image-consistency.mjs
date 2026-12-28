@@ -48,10 +48,12 @@ const openHarmonyFuzzDockerfile = readFileSync(new URL("../deploy/Dockerfile.age
 const chromeAuditConfig = readJson(new URL("./chrome-audit-runtime.json", import.meta.url));
 const chromeTestConfig = readJson(new URL("./chrome-test-runtime.json", import.meta.url));
 const chromeFuzzConfig = readJson(new URL("./chrome-fuzz-runtime.json", import.meta.url));
+const chromeAsanConfig = readJson(new URL("./chrome-asan-runtime.json", import.meta.url));
 const chromeSources = readJson(new URL("../deploy/chrome-runtime-sources.json", import.meta.url));
 const chromeAuditDockerfile = readFileSync(new URL("../deploy/Dockerfile.agent-chrome-audit", import.meta.url), "utf8");
 const chromeTestDockerfile = readFileSync(new URL("../deploy/Dockerfile.agent-chrome-test", import.meta.url), "utf8");
 const chromeFuzzDockerfile = readFileSync(new URL("../deploy/Dockerfile.agent-chrome-fuzz", import.meta.url), "utf8");
+const chromeAsanDockerfile = readFileSync(new URL("../deploy/Dockerfile.agent-chrome-asan", import.meta.url), "utf8");
 const chromeAuditEnv = readFileSync(new URL("../deploy/chrome-audit-env.sh", import.meta.url), "utf8");
 const chromeHeadless = readFileSync(new URL("../deploy/chrome-headless.sh", import.meta.url), "utf8");
 const chromeTestEnv = readFileSync(new URL("../deploy/chrome-test-env.sh", import.meta.url), "utf8");
@@ -59,6 +61,9 @@ const chromeTestSmoke = readFileSync(new URL("./chrome-test-smoke.mjs", import.m
 const chromeFuzzEnv = readFileSync(new URL("../deploy/chrome-fuzz-env.sh", import.meta.url), "utf8");
 const chromeFuzzSmoke = readFileSync(new URL("../deploy/chrome-fuzz-smoke.sh", import.meta.url), "utf8");
 const chromeFuzzPreflight = readFileSync(new URL("../deploy/chrome-fuzz-toolchain-preflight.sh", import.meta.url), "utf8");
+const chromeAsanSh = readFileSync(new URL("../deploy/chrome-asan.sh", import.meta.url), "utf8");
+const chromeAsanEnv = readFileSync(new URL("../deploy/chrome-asan-env.sh", import.meta.url), "utf8");
+const chromeAsanSmoke = readFileSync(new URL("../deploy/chrome-asan-smoke.sh", import.meta.url), "utf8");
 const openHarmonyRepo = readFileSync(new URL("../deploy/vendor/gitcode-repo-py3", import.meta.url));
 const normalizedOpenHarmonyRepo = Buffer.from(openHarmonyRepo.toString("utf8").replace(/\r\n/g, "\n"));
 const openHarmonyEnv = readFileSync(new URL("../deploy/openharmony-env.sh", import.meta.url), "utf8");
@@ -186,6 +191,7 @@ for (const [imageKey, source] of [
   ["deepsonar-base", dockerfile], ["deepsonar-audit", dockerfile], ["deepsonar-kali-minimal", kaliDockerfile],
   ["deepsonar-openharmony-test", openHarmonyDockerfile], ["deepsonar-openharmony-audit", openHarmonyAuditDockerfile], ["deepsonar-openharmony-fuzz", openHarmonyFuzzDockerfile],
   ["deepsonar-chrome-audit", chromeAuditDockerfile], ["deepsonar-chrome-test", chromeTestDockerfile], ["deepsonar-chrome-fuzz", chromeFuzzDockerfile],
+  ["deepsonar-chrome-asan", chromeAsanDockerfile],
   ["deepsonar-mobile", mobileDockerfile],
   ["deepsonar-reverse", reverseDockerfile],
 ]) {
@@ -194,7 +200,7 @@ for (const [imageKey, source] of [
 }
 for (const imageKey of [
   "deepsonar-base", "deepsonar-audit", "deepsonar-kali-minimal", "deepsonar-openharmony-test", "deepsonar-openharmony-audit", "deepsonar-openharmony-fuzz",
-  "deepsonar-chrome-audit", "deepsonar-chrome-test", "deepsonar-chrome-fuzz", "deepsonar-mobile", "deepsonar-reverse",
+  "deepsonar-chrome-audit", "deepsonar-chrome-test", "deepsonar-chrome-fuzz", "deepsonar-chrome-asan", "deepsonar-mobile", "deepsonar-reverse",
 ]) {
   expect(PRESETS[imageKey]?.paths?.includes("agent-harness/runtime-manuals"), `${imageKey} fingerprint must include canonical manual sources`);
   expect(PRESETS[imageKey]?.paths?.includes("agent-harness/materialize-runtime-manuals.mjs"), `${imageKey} fingerprint must include materializer`);
@@ -620,6 +626,37 @@ for (const item of chromeImages) {
   expect(item.dockerfile.includes("/opt/deepsonar/tool-manifest.json"), `${item.key} must generate tool-manifest.json`);
   expect(item.dockerfile.includes("io.deepsonar.contract") && item.dockerfile.includes("org.opencontainers.image.description"), `${item.key} OCI metadata missing`);
 }
+const chromeAsanImage = openHarmonyRegistry.images?.find((entry) => entry.image_key === "deepsonar-chrome-asan");
+expect(chromeAsanImage, "registry 缺少 deepsonar-chrome-asan");
+if (chromeAsanImage) {
+  expect(chromeAsanImage.source_kind === "official", "deepsonar-chrome-asan 必须是 official");
+  expect(chromeAsanImage.project_opt_in === true, "deepsonar-chrome-asan 必须启用 project_opt_in");
+  expect(chromeAsanImage.default_role === "test", "deepsonar-chrome-asan default_role 必须是 test");
+  expect(Array.isArray(chromeAsanImage.versions), "deepsonar-chrome-asan registry versions 必须是数组");
+}
+expect(chromeAsanConfig.contract === "deepsonar.runtime.contract/v1", "deepsonar-chrome-asan runtime contract drift");
+expect(chromeAsanConfig.project_opt_in === true, "deepsonar-chrome-asan config must remain project_opt_in");
+expect(chromeAsanConfig.platforms?.join(",") === "linux/amd64", "deepsonar-chrome-asan must declare linux/amd64 only");
+expect(chromeAsanConfig.toolsets?.["chrome-asan"]?.maxSizeMiB === 7500, "deepsonar-chrome-asan maxSizeMiB must be 7500");
+expect(chromeAsanConfig.toolsets?.["chrome-asan"]?.job_resource_recommendation?.memory_mib === 4096, "deepsonar-chrome-asan memory recommendation must be 4096 MiB");
+expect(chromeSources.chromium_asan?.position === "1739884", "Chrome ASAN pinned position drift");
+expect(chromeSources.chromium_asan?.generation === "1794273021936579", "Chrome ASAN generation drift");
+expect(chromeSources.chromium_asan?.size_bytes === 3240291455, "Chrome ASAN archive size drift");
+expect(chromeSources.chromium_asan?.md5_base64 === "wTdzQ1i/s0Zm2W89UCfryw==", "Chrome ASAN archive MD5 drift");
+expectDockerfileParse(chromeAsanDockerfile, "Dockerfile.agent-chrome-asan");
+expect(chromeAsanDockerfile.includes('"$TARGETARCH" != "amd64"'), "Dockerfile.agent-chrome-asan must fail closed on non-amd64 builds");
+expect(chromeAsanDockerfile.includes("llvm-symbolizer"), "Dockerfile.agent-chrome-asan must bundle llvm-symbolizer");
+expect(chromeAsanDockerfile.includes("1739884") && chromeAsanDockerfile.includes("1794273021936579") && chromeAsanDockerfile.includes("3240291455") && chromeAsanDockerfile.includes("wTdzQ1i/s0Zm2W89UCfryw=="), "Dockerfile.agent-chrome-asan must match pinned chrome-runtime-sources.json metadata");
+expect(chromeAsanDockerfile.includes("USER deepsonar"), "Dockerfile.agent-chrome-asan must run as non-root");
+expect(chromeAsanDockerfile.includes("/opt/deepsonar/tool-manifest.json"), "Dockerfile.agent-chrome-asan must generate tool-manifest.json");
+expect(chromeAsanDockerfile.includes("io.deepsonar.contract") && chromeAsanDockerfile.includes("org.opencontainers.image.description"), "Dockerfile.agent-chrome-asan OCI metadata missing");
+expect(chromeAsanDockerfile.includes("/opt/deepsonar/bin/chromium-asan"), "Dockerfile.agent-chrome-asan must install /opt/deepsonar/bin/chromium-asan");
+expect(chromeAsanSh.includes("--no-sandbox") && chromeAsanSh.includes("--headless=new") && chromeAsanSh.includes("ASAN_SYMBOLIZER_PATH"), "chrome-asan.sh must enforce headless no-sandbox and symbolizer defaults");
+expect(chromeAsanEnv.includes("deepsonar-chrome-asan") && chromeAsanEnv.includes("llvm-symbolizer") && chromeAsanEnv.includes("1739884"), "chrome-asan-env.sh must validate ASAN manifest invariants");
+expect(chromeAsanSmoke.includes("heap-use-after-free") && chromeAsanSmoke.includes("/opt/deepsonar/bin/chromium-asan"), "chrome-asan-smoke.sh must verify headless launch and symbolized ASAN trace");
+expect(PRESETS["deepsonar-chrome-asan"]?.platforms === "linux/amd64" && PRESETS["deepsonar-chrome-asan"]?.paths?.includes("deploy/chrome-asan.sh"), "deepsonar-chrome-asan fingerprint preset must target linux/amd64 and include deploy/chrome-asan.sh");
+expect(chromeWorkflow.includes("chrome-asan") && chromeWorkflow.includes("Dockerfile.agent-chrome-asan"), "chrome-runtime.yml must include deepsonar-chrome-asan");
+expect(releaseWorkflow.includes("name: chrome-asan") && releaseWorkflow.includes("Dockerfile.agent-chrome-asan") && /name:\s*chrome-asan[\s\S]*?platforms:\s*linux\/amd64/.test(releaseWorkflow), "release.yml must include amd64-only chrome-asan");
 const mobileImage = openHarmonyRegistry.images?.find((entry) => entry.image_key === "deepsonar-mobile");
 expect(mobileImage, "registry 缺少 deepsonar-mobile");
 if (mobileImage) {
@@ -855,12 +892,14 @@ for (const [file, content] of [
   ["chrome-headless.sh", chromeHeadless], ["chrome-test-env.sh", chromeTestEnv],
   ["chrome-fuzz-env.sh", chromeFuzzEnv], ["chrome-fuzz-smoke.sh", chromeFuzzSmoke],
   ["chrome-fuzz-toolchain-preflight.sh", chromeFuzzPreflight],
+  ["chrome-asan.sh", chromeAsanSh], ["chrome-asan-env.sh", chromeAsanEnv],
+  ["chrome-asan-smoke.sh", chromeAsanSmoke],
 ]) {
   const mode = statSync(new URL(`../deploy/${file}`, import.meta.url)).mode;
   expect((mode & 0o111) !== 0, `${file} 必须可执行`);
   expect(content.includes("set -euo pipefail"), `${file} 必须启用严格 shell 模式`);
 }
-expect(prepareScript.includes("deepsonar-chrome-audit") && prepareScript.includes("deepsonar-chrome-test") && prepareScript.includes("deepsonar-chrome-fuzz"), "prepare 脚本必须接入 Chrome 三项镜像");
+expect(prepareScript.includes("deepsonar-chrome-audit") && prepareScript.includes("deepsonar-chrome-test") && prepareScript.includes("deepsonar-chrome-fuzz") && prepareScript.includes("deepsonar-chrome-asan") && prepareScript.includes("Dockerfile.agent-chrome-asan"), "prepare 脚本必须接入 Chrome 四项镜像（含 chrome-asan）");
 expect(prepareScript.includes("deepsonar-mobile") && prepareScript.includes("Dockerfile.agent-mobile"), "prepare 脚本必须接入 Mobile 镜像");
 expect(chromeWorkflow.includes("chrome-runtime-images") && chromeWorkflow.includes("test-chrome-runtime.mjs"), "Chrome CI must build and smoke Chrome runtime images");
 expect(chromeRuntimeSmoke.includes('const targetPlatform = process.argv[5] ?? "linux/amd64"') && chromeRuntimeSmoke.includes('"--platform", targetPlatform') && chromeRuntimeSmoke.includes("linux/amd64") && chromeRuntimeSmoke.includes("linux/arm64"), "Chrome runtime smoke must validate a target platform and pass it to every Docker run");
@@ -879,6 +918,7 @@ for (const [label, chromeDf, chromeCfg] of [
   ["Chrome Audit", chromeAuditDockerfile, chromeAuditConfig],
   ["Chrome Test", chromeTestDockerfile, chromeTestConfig],
   ["Chrome Fuzz", chromeFuzzDockerfile, chromeFuzzConfig],
+  ["Chrome ASAN", chromeAsanDockerfile, chromeAsanConfig],
 ]) {
   const runtimeStage = extractStage(chromeDf, "FROM ${BASE_IMAGE} AS runtime-rootfs");
   expect(runtimeStage.length > 0, `${label} must define FROM \${BASE_IMAGE} AS runtime-rootfs`);
@@ -1025,6 +1065,7 @@ const officialRuntimeSources = [
   ["chrome-audit-runtime.json", JSON.stringify(chromeAuditConfig)],
   ["chrome-test-runtime.json", JSON.stringify(chromeTestConfig)],
   ["chrome-fuzz-runtime.json", JSON.stringify(chromeFuzzConfig)],
+  ["chrome-asan-runtime.json", JSON.stringify(chromeAsanConfig)],
   ["openharmony-test-runtime.json", JSON.stringify(openHarmonyTestConfig)],
   ["mobile-runtime.json", JSON.stringify(mobileConfig)],
   ["reverse-runtime.json", JSON.stringify(reverseConfig)],
@@ -1033,6 +1074,7 @@ const officialRuntimeSources = [
   ["Dockerfile.agent-chrome-audit", chromeAuditDockerfile],
   ["Dockerfile.agent-chrome-test", chromeTestDockerfile],
   ["Dockerfile.agent-chrome-fuzz", chromeFuzzDockerfile],
+  ["Dockerfile.agent-chrome-asan", chromeAsanDockerfile],
   ["Dockerfile.agent-openharmony", openHarmonyDockerfile],
   ["Dockerfile.agent-openharmony-audit", openHarmonyAuditDockerfile],
   ["Dockerfile.agent-openharmony-fuzz", openHarmonyFuzzDockerfile],
@@ -1284,7 +1326,7 @@ expect(schedulerRegistryContract.includes("min_runtime_image") && schedulerRegis
 expect(schedulerRuntimeImages.includes("RUNTIME_IMAGE_BELOW_PLATFORM_MIN"), "Scheduler must fail closed with RUNTIME_IMAGE_BELOW_PLATFORM_MIN");
 expect(!/DEEPSONAR_IMAGE_TAG=|\$\{IMAGE_TAG\}/.test(deploySh) && deploySh.includes("ds_check_platform_image_contract"), "deploy.sh must not resolve or write DEEPSONAR_IMAGE_TAG; platform images use digest refs (#740)");
 expect(!deploySh.includes('/"version"[[:space:]]*:/'), "deploy.sh must not take the first catalog version as the platform tag");
-expect(openHarmonyRegistry.images.every((image) => image.versions.every((version) => Array.isArray(version.platforms) && version.platforms.length >= 2 || image.versions.length === 0)), "bundled v2 catalog must consolidate platforms");
+expect(openHarmonyRegistry.images.every((image) => image.versions.every((version) => Array.isArray(version.platforms) && (version.platforms.length >= 2 || (image.image_key === "deepsonar-chrome-asan" && version.platforms.length === 1 && version.platforms[0] === "linux/amd64")) || image.versions.length === 0)), "bundled v2 catalog must consolidate platforms");
 expect(registryScript.includes("registry_records") && registryScript.includes("inspect_digest"), "v2 generator must require destination inspect evidence");
 expect(registryScript.includes("registry_records must include ${channel} evidence"), "every release descriptor must carry all three channel outcomes");
 expect(registryScript.includes("registry_evidence must contain exactly all three channels"), "v2 generator must require exactly three channel evidence entries");
@@ -1322,4 +1364,4 @@ if (failures.length) {
   expect(actual === pinned,
     `PI_MEMORY_CONTEXT_POLICY_SHA256 必须等于运行时模板的实际哈希（实际 ${actual}，固定 ${pinned}）`);
 }
-console.log(`运行时镜像定义一致（${[...Object.keys(config.toolsets), ...Object.keys(kaliConfig.toolsets), "openharmony-test", "openharmony-audit", "openharmony-fuzz", "chrome-audit", "chrome-test", "chrome-fuzz", "mobile", "reverse"].join("、")}）`);
+console.log(`运行时镜像定义一致（${[...Object.keys(config.toolsets), ...Object.keys(kaliConfig.toolsets), "openharmony-test", "openharmony-audit", "openharmony-fuzz", "chrome-audit", "chrome-test", "chrome-fuzz", "chrome-asan", "mobile", "reverse"].join("、")}）`);

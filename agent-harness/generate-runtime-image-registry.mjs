@@ -37,6 +37,7 @@ const EXPECTED_KEYS = [
   "deepsonar-chrome-audit",
   "deepsonar-chrome-test",
   "deepsonar-chrome-fuzz",
+  "deepsonar-chrome-asan",
   "deepsonar-mobile",
   "deepsonar-reverse",
 ];

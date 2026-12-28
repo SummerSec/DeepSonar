@@ -3,6 +3,7 @@ export const CHROME_JOB_STALL_SEC = Object.freeze({
   "deepsonar-chrome-audit": 5_400,
   "deepsonar-chrome-test": 5_400,
   "deepsonar-chrome-fuzz": 10_800,
+  "deepsonar-chrome-asan": 5_400,
 });
 
 /** Hub 读大图时常 15 分钟内发不出 tool.call；心跳不算进度。 */

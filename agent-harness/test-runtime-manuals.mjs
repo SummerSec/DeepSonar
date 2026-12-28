@@ -11,6 +11,7 @@ export const OFFICIAL_RUNTIME_IMAGES = Object.freeze([
   "deepsonar-chrome-test",
   "deepsonar-chrome-audit",
   "deepsonar-chrome-fuzz",
+  "deepsonar-chrome-asan",
   "deepsonar-openharmony-test",
   "deepsonar-openharmony-audit",
   "deepsonar-openharmony-fuzz",
@@ -153,6 +154,7 @@ function dockerfileFor(imageKey) {
     "chrome-test": "Dockerfile.agent-chrome-test",
     "chrome-audit": "Dockerfile.agent-chrome-audit",
     "chrome-fuzz": "Dockerfile.agent-chrome-fuzz",
+    "chrome-asan": "Dockerfile.agent-chrome-asan",
   };
   return join(root, "deploy", aliases[suffix] ?? `Dockerfile.agent-${suffix}`);
 }

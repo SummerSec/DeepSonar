@@ -72,6 +72,7 @@ const TOOLSET_TO_RUNTIME_IMAGE_KEY: Record<string, string> = {
   "chrome-audit": "deepsonar-chrome-audit",
   "chrome-test": "deepsonar-chrome-test",
   "chrome-fuzz": "deepsonar-chrome-fuzz",
+  "chrome-asan": "deepsonar-chrome-asan",
   mobile: "deepsonar-mobile",
   reverse: "deepsonar-reverse",
 };
