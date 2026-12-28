@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 110);
+INSERT INTO schema_meta (id, version) VALUES ('global', 111);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2166,6 +2166,122 @@ CREATE TABLE project_runtime_images (
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (project_id, runtime_image_id)
 );
+
+-- #1957: 镜像工具使用观测运行账本。记录哪些 Job Attempt 已接入顶层 Shell 白名单观测，
+-- 用于严格区分「已覆盖运行但未观测到直接调用」与「未采集的历史运行」。不存原始命令或参数。
+CREATE TABLE runtime_image_tool_usage_runs (
+  job_id uuid NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  attempt_id uuid NOT NULL REFERENCES job_attempts(id) ON DELETE CASCADE,
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  runtime_image_id uuid NOT NULL REFERENCES runtime_images(id) ON DELETE CASCADE,
+  runtime_image_version_id uuid NOT NULL REFERENCES runtime_image_versions(id) ON DELETE CASCADE,
+  image_key text NOT NULL,
+  tools_manifest_sha256 text,
+  shell_commands_seen int NOT NULL DEFAULT 0 CHECK (shell_commands_seen >= 0),
+  matched_tool_invocations int NOT NULL DEFAULT 0 CHECK (matched_tool_invocations >= 0),
+  first_observed_at timestamptz NOT NULL DEFAULT now(),
+  last_observed_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (job_id, attempt_id)
+);
+CREATE INDEX runtime_image_tool_usage_runs_version_idx
+  ON runtime_image_tool_usage_runs (runtime_image_version_id, last_observed_at DESC);
+CREATE INDEX runtime_image_tool_usage_runs_project_idx
+  ON runtime_image_tool_usage_runs (project_id, last_observed_at DESC);
+
+-- #1957: 镜像单工具直接调用计数。仅保存命中当前 Job 冻结 tools_json 白名单的规范工具名与计数，
+-- 严禁保存原始命令、参数或输出。
+CREATE TABLE runtime_image_tool_usages (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  job_id uuid NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  attempt_id uuid NOT NULL REFERENCES job_attempts(id) ON DELETE CASCADE,
+  runtime_image_id uuid NOT NULL REFERENCES runtime_images(id) ON DELETE CASCADE,
+  runtime_image_version_id uuid NOT NULL REFERENCES runtime_image_versions(id) ON DELETE CASCADE,
+  image_key text NOT NULL,
+  tool_name text NOT NULL,
+  invocation_count int NOT NULL DEFAULT 1 CHECK (invocation_count >= 1),
+  source_kind text NOT NULL DEFAULT 'shell_command_whitelist'
+    CHECK (source_kind IN ('shell_command_whitelist', 'cli_capability')),
+  first_observed_at timestamptz NOT NULL DEFAULT now(),
+  last_observed_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (job_id, attempt_id, runtime_image_version_id, tool_name)
+);
+CREATE INDEX runtime_image_tool_usages_version_tool_idx
+  ON runtime_image_tool_usages (runtime_image_version_id, tool_name);
+CREATE INDEX runtime_image_tool_usages_image_idx
+  ON runtime_image_tool_usages (runtime_image_id, last_observed_at DESC);
+CREATE INDEX runtime_image_tool_usages_project_idx
+  ON runtime_image_tool_usages (project_id, last_observed_at DESC);
+
+-- #1957: 平台镜像工具需求规范表（不含私有目标原文）。
+-- 任何认同数量或审议状态都不会自动安装、删除或修改镜像、授权或运行中任务。
+CREATE TABLE runtime_image_tool_requests (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  target_image_key text NOT NULL REFERENCES runtime_images(image_key) ON DELETE CASCADE,
+  tool_name text NOT NULL,
+  normalized_tool_key text NOT NULL,
+  tool_kind text NOT NULL DEFAULT 'cli'
+    CHECK (tool_kind IN ('cli', 'python_package', 'script', 'security_tool', 'other')),
+  suggested_source text,
+  status text NOT NULL DEFAULT 'open'
+    CHECK (status IN ('open', 'under_review', 'planned', 'implemented', 'rejected', 'merged')),
+  decision_reason text,
+  resolved_in_version text,
+  merged_into_id uuid REFERENCES runtime_image_tool_requests(id) ON DELETE SET NULL,
+  reviewed_by text,
+  reviewed_at timestamptz,
+  created_by_kind text NOT NULL CHECK (created_by_kind IN ('agent', 'human')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT runtime_image_tool_requests_merged_check CHECK (
+    (status = 'merged' AND merged_into_id IS NOT NULL AND merged_into_id <> id)
+    OR (status <> 'merged' AND merged_into_id IS NULL)
+  )
+);
+CREATE UNIQUE INDEX runtime_image_tool_requests_active_uniq
+  ON runtime_image_tool_requests (target_image_key, normalized_tool_key)
+  WHERE status <> 'merged';
+CREATE INDEX runtime_image_tool_requests_status_idx
+  ON runtime_image_tool_requests (status, updated_at DESC);
+CREATE INDEX runtime_image_tool_requests_image_status_idx
+  ON runtime_image_tool_requests (target_image_key, status);
+CREATE INDEX runtime_image_tool_requests_merged_into_idx
+  ON runtime_image_tool_requests (merged_into_id)
+  WHERE merged_into_id IS NOT NULL;
+
+-- #1957: 镜像工具需求认同（点赞）独立账本。Agent 按 (request_id, job_id) 去重防刷票，
+-- 人类按 (request_id, actor_id) 去重。reason 按项目权限严格隔离。
+CREATE TABLE runtime_image_tool_request_votes (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  request_id uuid NOT NULL REFERENCES runtime_image_tool_requests(id) ON DELETE CASCADE,
+  voter_kind text NOT NULL CHECK (voter_kind IN ('agent', 'human')),
+  project_id uuid REFERENCES projects(id) ON DELETE CASCADE,
+  job_id uuid REFERENCES jobs(id) ON DELETE CASCADE,
+  attempt_id uuid REFERENCES job_attempts(id) ON DELETE SET NULL,
+  runtime_image_version_id uuid REFERENCES runtime_image_versions(id) ON DELETE SET NULL,
+  actor_id text,
+  reason text NOT NULL,
+  suggested_source text,
+  idempotency_key text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT runtime_image_tool_request_votes_agent_check CHECK (
+    voter_kind <> 'agent' OR (project_id IS NOT NULL AND job_id IS NOT NULL)
+  ),
+  CONSTRAINT runtime_image_tool_request_votes_human_check CHECK (
+    voter_kind <> 'human' OR actor_id IS NOT NULL
+  )
+);
+CREATE UNIQUE INDEX runtime_image_tool_request_votes_agent_job_uniq
+  ON runtime_image_tool_request_votes (request_id, job_id)
+  WHERE voter_kind = 'agent' AND job_id IS NOT NULL;
+CREATE UNIQUE INDEX runtime_image_tool_request_votes_human_actor_uniq
+  ON runtime_image_tool_request_votes (request_id, actor_id)
+  WHERE voter_kind = 'human' AND actor_id IS NOT NULL;
+CREATE INDEX runtime_image_tool_request_votes_request_idx
+  ON runtime_image_tool_request_votes (request_id, created_at DESC);
+CREATE INDEX runtime_image_tool_request_votes_project_idx
+  ON runtime_image_tool_request_votes (project_id, created_at DESC)
+  WHERE project_id IS NOT NULL;
 
 
 CREATE TABLE project_skill_sources (
