@@ -115,6 +115,11 @@ export async function invokeDurableCompletion(input: {
         details: { ...error.metadata }, idempotencyKey: key,
       }) }, receipt: undefined };
     }
+    warnSwallowedError("platform-api-completion", "completion_receipt_uncertain", error, {
+      jobId: principal.jobId,
+      projectId: principal.projectId,
+      confirmedMissing,
+    });
     // Commit acknowledgement can be lost: never claim no effect or recommend a new key.
     return { statusCode: 503, body: { accepted: false, error_code: "COMPLETION_RECEIPT_UNCERTAIN",
       error: "Receipt persistence outcome is unknown; query receipt_key before retrying the unchanged key/revision/payload",

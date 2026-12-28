@@ -1365,3 +1365,61 @@ test("#1938 registry.ts remains free of eager config/db/metrics imports", () => 
   );
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
 });
+
+test("invokeDurableCompletion logs redacted warning before returning 503 COMPLETION_RECEIPT_UNCERTAIN", async () => {
+  const jobId = randomUUID();
+  const projectId = randomUUID();
+  const canvasId = randomUUID();
+  const tokenId = randomUUID();
+  const key = randomUUID();
+  const secretMarker = "sk-secret-value-1234567890";
+  const mockDb = Object.assign(
+    async () => [],
+    {
+      begin: async () => {
+        throw new Error(`boom authorization: Bearer ${secretMarker}`);
+      },
+    },
+  ) as unknown as typeof sql;
+
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map((arg) => (typeof arg === "string" ? arg : JSON.stringify(arg))).join(" "));
+  };
+  try {
+    const result = await invokeDurableCompletion({
+      principal: {
+        tokenId,
+        tokenPrefix: "deepsonarcap_test",
+        jobId,
+        jobType: "report",
+        projectId,
+        canvasId,
+        roleName: "report",
+        roleConfigId: null,
+        roleConfigVersion: null,
+        snapshotSha256: "a".repeat(64),
+        operationIds: ["mark_job_done"],
+        issuedAt: "2026-12-28T00:00:00.000Z",
+        expiresAt: "2030-01-01T00:00:00.000Z",
+      },
+      key,
+      revision: 1,
+      payload: { summary: "done" },
+    }, mockDb);
+
+    assert.equal(result.statusCode, 503);
+    assert.equal(result.body.error_code, "COMPLETION_RECEIPT_UNCERTAIN");
+    assert.equal(result.body.retryable, false);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /platform-api-completion/);
+    assert.match(warnings[0]!, /completion_receipt_uncertain/);
+    assert.match(warnings[0]!, new RegExp(jobId));
+    assert.match(warnings[0]!, new RegExp(projectId));
+    assert.equal(warnings[0]!.includes(secretMarker), false);
+    assert.equal(JSON.stringify(result.body).includes(secretMarker), false);
+  } finally {
+    console.warn = origWarn;
+  }
+});

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -39,7 +40,7 @@ import {
   verifyLiveSharedAssetDeliveryAccess,
   type SharedAssetDeliveryRuntime,
 } from "./on-demand-delivery.js";
-import { alignReportSnapshotInitialDelivery, freezeReportSources } from "../../report-citations.js";
+import { alignReportSnapshotInitialDelivery, freezeReportSources, resolveReportCitations } from "../../report-citations.js";
 import type { SharedAssetSelection } from "./application.js";
 import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
 
@@ -1367,4 +1368,135 @@ test("极小字符预算无法容纳必需来源缺失标记时 fail closed，�
   );
   const fallback = freezeReportSources(input, [doc], { maxChars: tinyMaxChars });
   assert.equal(fallback, JSON.stringify(input));
+});
+
+test("resolveReportCitations 按报告类型区分 finding 资产授权范围（task_report 按同项目同画布归属，finding_report 仅限自身 finding_id）", async () => {
+  const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+  const projectId = randomUUID();
+  const canvasId = randomUUID();
+  const findingId = randomUUID();
+  const jobId = randomUUID();
+  const attemptId = randomUUID();
+  const assetId = randomUUID();
+  const versionId = randomUUID();
+  const contentSha = "b".repeat(64);
+  const mountPath = `${SHARED_ASSETS_READONLY_ROOT}/finding/${findingId}/proof.json`;
+
+  const runCheck = async (kind: "task_report" | "finding_report", jobFindingId: string | null, allowAssetRow: boolean) => {
+    const uri = kind === "finding_report"
+      ? `finding-reports/${jobFindingId}/v1/report-input.json`
+      : `reports/${canvasId}/v1/report-input.json`;
+    const frozenInput = kind === "finding_report"
+      ? {
+          scope: "finding",
+          report_version: 1,
+          project: { id: projectId },
+          task: { canvas_id: canvasId },
+          finding: { id: jobFindingId },
+          shared_asset_sources: [{ version_id: versionId, content_sha256: contentSha, mount_path: mountPath }],
+        }
+      : {
+          task: { canvas_id: canvasId, project_id: projectId },
+          shared_asset_sources: [{ version_id: versionId, content_sha256: contentSha, mount_path: mountPath }],
+        };
+    const reportInputJson = JSON.stringify(frozenInput);
+    const reportInputSha = sha(reportInputJson);
+    const capturedAuthSql: string[] = [];
+
+    const mockDb = ((parts: TemplateStringsArray, ...values: unknown[]) => {
+      const q = parts.join("?");
+      if (q.includes("FROM jobs WHERE id=")) {
+        return Promise.resolve([{
+          id: jobId,
+          type: "report",
+          canvas_id: canvasId,
+          project_id: projectId,
+          finding_id: jobFindingId,
+          payload_json: {
+            kind,
+            report_version: 1,
+            finding_report_id: kind === "finding_report" ? randomUUID() : null,
+            finding_id: jobFindingId,
+            report_input_json: reportInputJson,
+            report_input_sha256: reportInputSha,
+            report_input_uri: uri,
+          },
+          agent_snapshot_json: {
+            shared_assets: [sampleCandidate({
+              asset_id: assetId,
+              version_id: versionId,
+              scope: "finding",
+              project_id: projectId,
+              finding_id: findingId,
+              key: "proof.json",
+              version: 1,
+              sha256: contentSha,
+              bytes: 128,
+              mount_path: mountPath,
+              initial_delivery: true,
+              delivery_mode: "delivered",
+            })],
+          },
+        }]);
+      }
+      if (q.includes("FROM finding_reports") || q.includes("FROM task_reports")) {
+        return Promise.resolve([{ input_uri: uri, input_sha256: reportInputSha, version: 1 }]);
+      }
+      if (q.includes("FROM job_attempt_effects")) {
+        return Promise.resolve([{ version_id: versionId, content_sha256: contentSha, read_path: mountPath }]);
+      }
+      if (q.includes("FROM job_shared_asset_versions")) {
+        const rendered = parts.map((part, idx) => {
+          const val = values[idx];
+          if (val && typeof val === "object" && "__sqlFragment" in val) {
+            return part + String((val as { __sqlFragment: string }).__sqlFragment);
+          }
+          return part + (idx < values.length ? "?" : "");
+        }).join("");
+        capturedAuthSql.push(rendered);
+        return Promise.resolve(allowAssetRow ? [{
+          id: versionId,
+          asset_id: assetId,
+          version: 1,
+          content_sha256: contentSha,
+          bytes: 128,
+          mount_path: mountPath,
+          scope_type: "finding",
+        }] : []);
+      }
+      if (q.includes("a.finding_id=")) {
+        return { __sqlFragment: "a.finding_id=?" };
+      }
+      if (q.includes("FROM findings f")) {
+        return { __sqlFragment: q };
+      }
+      return Promise.resolve([]);
+    }) as unknown as Parameters<typeof resolveReportCitations>[0];
+
+    const result = await resolveReportCitations(mockDb, jobId, {
+      report_version: 1,
+      assets: [{ section: "technical_context", version_id: versionId, content_sha256: contentSha }],
+    }, attemptId);
+    return { result, capturedAuthSql };
+  };
+
+  // task_report（finding_id 为 null）必须按同项目同画布 Finding 归属校验并允许引用
+  const taskOk = await runCheck("task_report", null, true);
+  assert.equal(taskOk.result.length, 1);
+  assert.equal(taskOk.result[0]!.scope_type, "finding");
+  assert.equal(taskOk.result[0]!.version_id, versionId);
+  assert.match(taskOk.capturedAuthSql[0] ?? "", /EXISTS\s*\(\s*SELECT 1\s+FROM findings f\s+JOIN jobs fj ON fj\.id = f\.job_id/i);
+  assert.match(taskOk.capturedAuthSql[0] ?? "", /fj\.canvas_id = \?/i);
+
+  // task_report 遇到跨画布 / 未匹配 Finding 资产时依然 fail closed
+  await assert.rejects(
+    () => runCheck("task_report", null, false),
+    /报告冻结来源与作业清单不一致/,
+  );
+
+  // finding_report 严格只按自身 job.finding_id 校验
+  const findingOk = await runCheck("finding_report", findingId, true);
+  assert.equal(findingOk.result.length, 1);
+  assert.match(findingOk.capturedAuthSql[0] ?? "", /a\.finding_id=\?/);
+  assert.doesNotMatch(findingOk.capturedAuthSql[0] ?? "", /FROM findings f/i);
 });
