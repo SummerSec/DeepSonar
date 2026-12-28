@@ -368,7 +368,7 @@ export function createSqlJobLifecycleApplication(
             SELECT id, status AS prev_status, project_id
               FROM jobs
              WHERE id = ${jobId} AND status = ANY(${allowedFrom})
-             FOR UPDATE
+             FOR NO KEY UPDATE
           )
           UPDATE jobs SET ${tx(sets)}
             FROM prev
@@ -417,7 +417,7 @@ export function createSqlJobLifecycleApplication(
             SELECT id, status AS prev_status, project_id
               FROM jobs
              WHERE id = ${jobId} AND status IN ('claimed','provisioning') AND started_at IS NULL
-             FOR UPDATE
+             FOR NO KEY UPDATE
           )
           UPDATE jobs
           SET status = 'pending', claimed_at = NULL, started_at = NULL,
@@ -458,7 +458,7 @@ export function createSqlJobLifecycleApplication(
             SELECT id, status AS prev_status, project_id
               FROM jobs
              WHERE id = ${jobId} AND status = 'running' AND started_at IS NOT NULL
-             FOR UPDATE
+             FOR NO KEY UPDATE
           )
           UPDATE jobs
           SET status = 'pending', claimed_at = NULL, started_at = NULL,
@@ -500,7 +500,7 @@ export function createSqlJobLifecycleApplication(
             SELECT id, status AS prev_status, project_id
               FROM jobs
              WHERE id = ${jobId} AND status = 'running' AND started_at IS NOT NULL
-             FOR UPDATE
+             FOR NO KEY UPDATE
           )
           UPDATE jobs
           SET status = 'pending', claimed_at = NULL, started_at = NULL,
@@ -538,7 +538,7 @@ export function createSqlJobLifecycleApplication(
         if (!await lockActiveExecution(tx, jobId, attemptId, options)) return null;
         const [row] = await tx`
           WITH prev AS (
-            SELECT id, status AS prev_status, project_id FROM jobs WHERE id = ${jobId} FOR UPDATE
+            SELECT id, status AS prev_status, project_id FROM jobs WHERE id = ${jobId} FOR NO KEY UPDATE
           )
           UPDATE jobs SET status='failed', finished_at=now(), error=${persistedError},
             lease_expires_at=NULL, heartbeat_at=NULL
@@ -754,7 +754,7 @@ export function createSqlJobLifecycleApplication(
             SELECT id, status AS prev_status, project_id
               FROM jobs
              WHERE id = ANY(${dueIds}::uuid[]) AND status IN ('claimed','provisioning')
-             FOR UPDATE
+             FOR NO KEY UPDATE
           )
           UPDATE jobs SET status = 'failed', finished_at = now(),
                           lease_expires_at = NULL, heartbeat_at = NULL,
@@ -1357,14 +1357,14 @@ export function createSqlJobLifecycleApplication(
     /** 单 Job 取消：只处理活动状态，并清理 lease/heartbeat 元数据。 */
     async cancelJob(jobId, error) {
       const row = await atomically(async (tx) => {
-        await tx`SELECT id FROM jobs WHERE id = ${jobId} FOR UPDATE`;
+        await tx`SELECT id FROM jobs WHERE id = ${jobId} FOR NO KEY UPDATE`;
         await requestAttemptCancel(tx, jobId, error);
         const [row] = await tx`
           WITH prev AS (
             SELECT id, status AS prev_status, project_id
               FROM jobs
              WHERE id = ${jobId} AND status IN ('pending','claimed','provisioning','running','waiting_human')
-             FOR UPDATE
+             FOR NO KEY UPDATE
           )
           UPDATE jobs SET status = 'cancelled', finished_at = now(),
             error = ${error}, lease_expires_at = NULL, heartbeat_at = NULL
@@ -1401,7 +1401,7 @@ export function createSqlJobLifecycleApplication(
                 SELECT id, status AS prev_status FROM jobs
                 WHERE canvas_id = ${canvasId}
                   AND status IN ('pending','claimed','provisioning','running','waiting_human')
-                FOR UPDATE
+                FOR NO KEY UPDATE
               )
               UPDATE jobs SET status = 'cancelled', finished_at = now(),
                 error = COALESCE(error, 'task archived/deleted'),
@@ -1415,7 +1415,7 @@ export function createSqlJobLifecycleApplication(
                 SELECT id, status AS prev_status FROM jobs
                 WHERE canvas_id = ${canvasId}
                   AND status IN ('pending','claimed','provisioning','running','waiting_human')
-                FOR UPDATE
+                FOR NO KEY UPDATE
               )
               UPDATE jobs SET status = 'cancelled', finished_at = now(),
                 error = COALESCE(error, 'task archived/deleted')
@@ -1429,7 +1429,7 @@ export function createSqlJobLifecycleApplication(
                 SELECT id, status AS prev_status FROM jobs
                 WHERE canvas_id = ${canvasId}
                   AND status IN ('pending','claimed','provisioning','running','waiting_human')
-                FOR UPDATE
+                FOR NO KEY UPDATE
               )
               UPDATE jobs SET status = 'cancelled', finished_at = now(),
                 error = ${error}, lease_expires_at = NULL, heartbeat_at = NULL
@@ -1442,7 +1442,7 @@ export function createSqlJobLifecycleApplication(
                 SELECT id, status AS prev_status FROM jobs
                 WHERE canvas_id = ${canvasId}
                   AND status IN ('pending','claimed','provisioning','running','waiting_human')
-                FOR UPDATE
+                FOR NO KEY UPDATE
               )
               UPDATE jobs SET status = 'cancelled', finished_at = now(), error = ${error}
               FROM prev
@@ -1480,7 +1480,7 @@ export function createSqlJobLifecycleApplication(
             SELECT id, status AS prev_status, project_id FROM jobs
             WHERE agent_snapshot_json #>> '{runtime_image,runtime_image_version_id}' = ${versionId}
               AND status IN ('pending','claimed','provisioning','running','waiting_human')
-            FOR UPDATE
+            FOR NO KEY UPDATE
           )
           UPDATE jobs SET status = 'cancelled', finished_at = now(),
             lease_expires_at = NULL, heartbeat_at = NULL, error = ${error}
