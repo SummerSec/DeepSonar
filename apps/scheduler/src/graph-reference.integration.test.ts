@@ -272,10 +272,10 @@ if (!testDatabaseUrl) {
     } finally {
       await sql`DELETE FROM canvas_edges WHERE canvas_id IN (${canvasId}, ${otherCanvasId})`;
       await sql`DELETE FROM canvas_nodes WHERE canvas_id IN (${canvasId}, ${otherCanvasId})`;
-      await sql`DELETE FROM event_dedup WHERE job_id = ${jobId}`;
-      await sql`DELETE FROM events WHERE job_id = ${jobId}`;
-      await sql`DELETE FROM jobs WHERE parent_job_id = ${jobId}`;
-      await sql`DELETE FROM jobs WHERE id = ${jobId}`;
+      await sql`DELETE FROM event_dedup WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id IN (${canvasId}, ${otherCanvasId}))`;
+      await sql`DELETE FROM events WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id IN (${canvasId}, ${otherCanvasId}))`;
+      await sql`UPDATE jobs SET parent_job_id = NULL WHERE canvas_id IN (${canvasId}, ${otherCanvasId})`;
+      await sql`DELETE FROM jobs WHERE canvas_id IN (${canvasId}, ${otherCanvasId})`;
       await sql`DELETE FROM canvases WHERE id IN (${canvasId}, ${otherCanvasId})`;
       await deleteProjectsLeavingAuditShells(sql, [projectId]);
       await sql.end({ timeout: 5 });
