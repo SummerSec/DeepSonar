@@ -46,7 +46,7 @@ if (!databaseUrl) {
       globalThis.fetch = async () => new Response(JSON.stringify(raw), { status: 200 });
       runtime.resetRemoteRuntimeImageRegistryCacheForTests();
       const loaded = await runtime.loadRuntimeImageRegistry({ refreshRemote: true });
-      assert.equal(loaded.images.length, 11);
+      assert.equal(loaded.images.length, 12);
       // Exercise apply independently with an old already-validated catalog, not only the loader projection.
       const old = runtime.parseRegistry(raw);
       const applied = await runtime.applyOfficialRuntimeCatalog({ ...old, source: "bundled", fallback: true }, { applyEnvOverrides: false });
@@ -83,7 +83,7 @@ if (!databaseUrl) {
       const market = (await app.inject({ method: "GET", url: "/runtime-images" })).json();
       assert.equal(market.some((row: { image_key: string }) => RETIRED_RUNTIME_IMAGE_KEYS.includes(row.image_key as typeof RETIRED_RUNTIME_IMAGE_KEYS[number])), false);
       const overrides = await runtime.runtimeImageRegistryWithOverrides();
-      assert.equal(overrides.images.length, 11, "trusted old official DB rows cannot refill the catalog");
+      assert.equal(overrides.images.length, 12, "trusted old official DB rows cannot refill the catalog");
       assert.equal((await runtime.listHubRuntimeImageCatalog(sql, projectId)).some((row) => row.image_key === ids[0]!.imageKey), false);
       for (const { imageKey, imageId, versionId } of ids) {
         const payload = { image_key: imageKey, name: imageKey, publisher: "fixture", image_ref: imageRef };

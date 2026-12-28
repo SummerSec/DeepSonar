@@ -241,7 +241,7 @@ test("v1 single image_ref is normalized to a known channel without changing the 
 });
 
 test("official runtime versions require strict offline manual metadata", () => {
-  assert.equal(OFFICIAL_RUNTIME_IMAGE_KEYS.length, 11);
+  assert.equal(OFFICIAL_RUNTIME_IMAGE_KEYS.length, 12);
   for (const role of ["audit", "test", "fuzz"]) {
     assert.equal(isOfficialRuntimeImageKey(`deepsonar-clickhouse-${role}`), false);
   }

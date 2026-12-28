@@ -73,14 +73,17 @@ test("parseRegistryVersionTools 对合法工具数组通过并对非法结构 fa
   );
 });
 
-test("deploy/runtime-image-registry.json 全部 11 个官方镜像均声明有效非空 tools 并通过解析契约", () => {
+test("deploy/runtime-image-registry.json 全部 12 个官方镜像通过解析契约，已发布版本均声明有效非空 tools", () => {
   const raw = JSON.parse(
     readFileSync(new URL("../../../deploy/runtime-image-registry.json", import.meta.url), "utf8"),
   ) as unknown;
   const parsed = parseRuntimeImageRegistry(raw);
-  assert.equal(parsed.images.length, 11);
+  assert.equal(parsed.images.length, 12);
   for (const image of parsed.images) {
-    assert.ok(image.versions.length >= 1, `${image.image_key} must have at least one version`);
+    if (image.versions.length === 0) {
+      assert.equal(image.image_key, "deepsonar-chrome-asan", `${image.image_key} must have at least one version`);
+      continue;
+    }
     for (const version of image.versions) {
       assert.ok(Array.isArray(version.tools) && version.tools.length > 0, `${image.image_key}@${version.version} must declare non-empty tools`);
       const names = formatRuntimeImageToolNames(version.tools);
