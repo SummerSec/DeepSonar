@@ -161,7 +161,7 @@ if (!testDatabaseUrl) {
           description: "complete the batched graph reference review",
         },
       };
-      await sql`UPDATE jobs SET status = 'succeeded' WHERE parent_job_id = ${jobId}`;
+      await sql`UPDATE jobs SET status = 'succeeded' WHERE parent_job_id = ${jobId} OR id = ${jobId}`;
       // Direct core application is still an authoritative semantic ingress;
       // use a fresh running Hub Job for batched side-effect checks without
       // mutating the previously succeeded jobId.
