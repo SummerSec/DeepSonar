@@ -27,6 +27,40 @@ export interface UnfinishedTaskDiagnosticInput {
   answered_human_resume_count?: number | null;
   platform_recovery_wait_count?: number | null;
   has_unsettled_effect?: boolean | null;
+  target_json?: unknown;
+}
+
+const PLAN_STOP_REASON_ZH: Record<string, string> = {
+  missing_output: "前置子任务缺少留存输出，后续阶段已停止",
+  budget_exhausted: "执行预算已耗尽，后续阶段已停止",
+  dependency_failed: "前置依赖未成功，后续阶段已停止",
+  upstream_failed: "前置依赖未成功，后续阶段已停止",
+  attestation_failed: "结果核验未通过，后续阶段已停止",
+  no_progress: "连续无新进展，后续阶段已停止",
+  unknown_effect: "存在未确认外部操作，后续阶段已停止",
+  cancelled: "子任务已取消，后续阶段已停止",
+  timeout: "子任务超时，后续阶段已停止",
+  failed: "子任务执行失败，后续阶段已停止",
+};
+
+function readStoppedPlanMessage(targetJson: unknown): string | null {
+  if (!targetJson || typeof targetJson !== "object" || Array.isArray(targetJson)) return null;
+  const target = targetJson as Record<string, unknown>;
+  const execution = target.plan_execution && typeof target.plan_execution === "object" && !Array.isArray(target.plan_execution)
+    ? target.plan_execution as Record<string, unknown>
+    : null;
+  const objective = target.plan_objective && typeof target.plan_objective === "object" && !Array.isArray(target.plan_objective)
+    ? target.plan_objective as Record<string, unknown>
+    : null;
+  const stopReason = typeof execution?.stop_reason === "string" ? execution.stop_reason.trim().toLowerCase() : "";
+  const objectiveStatus = typeof objective?.status === "string" ? objective.status.trim().toLowerCase() : "";
+  if (stopReason && stopReason !== "complete") {
+    return PLAN_STOP_REASON_ZH[stopReason] ?? "执行计划已停止，后续阶段未继续派发";
+  }
+  if (objectiveStatus === "stopped") {
+    return "执行计划已停止，后续阶段未继续派发";
+  }
+  return null;
 }
 
 const JOB_STATUS_ZH: Record<string, string> = {
@@ -271,6 +305,7 @@ export function deriveUnfinishedTaskDiagnostic(
     rootStatus === "reporting" || isReportPhase(reportStatus) || rootStatus === "analysis_complete"
       ? `历史标签「${rootStatus === "reporting" || rootStatus === "analysis_complete" ? rootStatus : reportStatus}」，当前无活动运行。`
       : null;
+  const planStopMessage = readStoppedPlanMessage(input.target_json);
 
   if (jobCount > 0 && hasEnded && !hasStarted) {
     return {
@@ -291,7 +326,7 @@ export function deriveUnfinishedTaskDiagnostic(
     return {
       ...base,
       kind: "interrupted",
-      stop_reason: `最后结束的运行${label}，当前无后续运行`,
+      stop_reason: planStopMessage ?? `最后结束的运行${label}，当前无后续运行`,
       blocker:
         lastTerminalJobStatus === "orphan"
           ? "EXECUTION_ORPHANED"
@@ -301,8 +336,8 @@ export function deriveUnfinishedTaskDiagnostic(
       available_actions: ["查看中断运行详情", "核对执行回执、权限与预算后再决定是否人工恢复"],
       owner: lastTerminalJobStatus === "orphan" ? "平台管理员" : "操作员",
       missing_evidence: stalePhaseNote
-        ? `${stalePhaseNote}待核对运行回执与权限预算`
-        : "待核对运行回执与权限预算",
+        ? `${stalePhaseNote}${planStopMessage ?? "待核对运行回执与权限预算"}`
+        : (planStopMessage ?? "待核对运行回执与权限预算"),
     };
   }
 
@@ -310,13 +345,13 @@ export function deriveUnfinishedTaskDiagnostic(
     return {
       ...base,
       kind: "cancelled_unreported",
-      stop_reason: "最后结束的运行已取消，暂无有效报告",
+      stop_reason: planStopMessage ?? "最后结束的运行已取消，暂无有效报告",
       blocker: "EXECUTION_CANCELLED",
       available_actions: ["查看运行详情与取消事件"],
       owner: "任务负责人",
       missing_evidence: stalePhaseNote
-        ? `${stalePhaseNote}缺少取消后处置决定或有效报告`
-        : "缺少取消后处置决定或有效报告",
+        ? `${stalePhaseNote}${planStopMessage ?? "缺少取消后处置决定或有效报告"}`
+        : (planStopMessage ?? "缺少取消后处置决定或有效报告"),
     };
   }
 
@@ -324,25 +359,27 @@ export function deriveUnfinishedTaskDiagnostic(
     return {
       ...base,
       kind: "succeeded_unreported",
-      stop_reason: "最后结束的运行成功，暂无完成记录或报告",
+      stop_reason: planStopMessage ?? "最后结束的运行成功，暂无完成记录或报告",
       blocker: "MISSING_COMPLETION_OR_REPORT",
       available_actions: ["查看最后结束的运行详情", "核对任务总览与既有结果"],
       owner: "任务负责人",
       missing_evidence: stalePhaseNote
-        ? `${stalePhaseNote}缺少完成记录或有效报告`
-        : "缺少完成记录或有效报告",
+        ? `${stalePhaseNote}${planStopMessage ?? "缺少完成记录或有效报告"}`
+        : (planStopMessage ?? "缺少完成记录或有效报告"),
     };
   }
 
-  if (stalePhaseNote) {
+  if (stalePhaseNote || planStopMessage) {
     return {
       ...base,
       kind: "none",
-      stop_reason: "历史记录停留在报告/分析阶段，但当前无活动运行，无法确认报告是否仍在生成。",
+      stop_reason: planStopMessage ?? "历史记录停留在报告/分析阶段，但当前无活动运行，无法确认报告是否仍在生成。",
       blocker: "MISSING_COMPLETION_OR_REPORT",
       available_actions: ["查看任务总览与历史运行记录"],
       owner: "任务负责人",
-      missing_evidence: `${stalePhaseNote}缺少有效报告或任务完成记录。`,
+      missing_evidence: stalePhaseNote
+        ? `${stalePhaseNote}${planStopMessage ?? "缺少有效报告或任务完成记录。"}`
+        : planStopMessage,
     };
   }
 
