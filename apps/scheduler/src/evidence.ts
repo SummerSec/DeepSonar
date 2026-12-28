@@ -96,10 +96,20 @@ export function sanitizeNormalizedEvidenceEvent(
   ) as Record<string, unknown>;
 }
 
+export const PLAN_OUTPUT_FILE_MAX_BYTES = 2 * 1024 * 1024;
+export const PLAN_OUTPUT_ATTEMPT_MAX_BYTES = 8 * 1024 * 1024;
+export const PLAN_OUTPUT_ATTEMPT_MAX_FILES = 32;
+
+export interface RetainedPlanOutputArtifact {
+  path: string;
+  bytes: number;
+  sha256: string;
+}
+
 export interface EvidenceFileMeta {
   name: string;
   path: string;
-  kind: "main" | "subagent" | "vendor_export" | "stream" | "otlp";
+  kind: "main" | "subagent" | "vendor_export" | "plan_output" | "stream" | "otlp";
   bytes: number;
   sha256: string | null;
   inflight?: boolean;
@@ -295,6 +305,102 @@ export class JobEvidenceWriter {
     this.queue = operation.catch(() => { /* best-effort: isolate queue chain from single capture failure; caller awaits operation directly */ });
     await operation;
     return meta.path;
+  }
+
+  /** 将 Plan v2 子任务从 /workspace 读取的输出文件原子留存到当前 Attempt 的 outputs 目录与 manifest。 */
+  async retainPlanOutputArtifact(artifact: { name: string; content: Buffer }): Promise<RetainedPlanOutputArtifact> {
+    if (artifact.content.byteLength < 1 || artifact.content.byteLength > PLAN_OUTPUT_FILE_MAX_BYTES) {
+      const error = new Error("Plan output artifact size out of range") as NodeJS.ErrnoException;
+      error.code = "PLAN_OUTPUT_INVALID_SIZE";
+      throw error;
+    }
+    const secrets = exactSecrets(this.jobId);
+    for (const secret of secrets) {
+      if (secret && artifact.content.indexOf(Buffer.from(secret, "utf8")) >= 0) {
+        const error = new Error("Plan output artifact contains protected secret") as NodeJS.ErrnoException;
+        error.code = "PLAN_OUTPUT_SECRET_DETECTED";
+        throw error;
+      }
+    }
+    const base = path.posix.basename(String(artifact.name || "").replace(/\\/g, "/"))
+      .replace(/[^a-zA-Z0-9._-]/g, "_")
+      .replace(/^\.+/, "")
+      .slice(0, 80);
+    const safeName = base || "artifact.bin";
+    const digest = sha256(artifact.content);
+    const relPath = path.posix.join("attempts", this.safeAttemptId, "outputs", `${digest}-${safeName}`);
+    const target = resolvePathUnder(this.root, relPath);
+    const meta: EvidenceFileMeta = {
+      name: safeName,
+      path: relPath,
+      kind: "plan_output",
+      bytes: artifact.content.byteLength,
+      sha256: digest,
+    };
+
+    this.pending += 1;
+    const operation = this.queue.then(async (): Promise<RetainedPlanOutputArtifact> => {
+      let clientError = false;
+      try {
+        const previous = await readEvidenceManifest(this.jobId);
+        const existing = previous?.files.find((file) => file.path === relPath);
+        if (existing && existing.kind === "plan_output" && existing.sha256 === digest && existing.bytes === meta.bytes && existsSync(target)) {
+          return { path: relPath, bytes: meta.bytes, sha256: digest };
+        }
+        const prefix = `attempts/${this.safeAttemptId}/outputs/`;
+        const retained = previous?.files.filter((file) => file.path.startsWith(prefix)) ?? [];
+        const usage = new Map(retained.map((file) => [path.basename(file.path), file.bytes]));
+        const outputsDir = path.dirname(target);
+        const directory = await opendir(outputsDir).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return undefined;
+          throw error;
+        });
+        if (directory) {
+          for await (const entry of directory) {
+            const info = await lstat(path.join(outputsDir, entry.name));
+            if (!info.isFile()) {
+              clientError = true;
+              const err = new Error("Plan output budget unavailable") as NodeJS.ErrnoException;
+              err.code = "PLAN_OUTPUT_BUDGET_EXCEEDED";
+              throw err;
+            }
+            usage.set(entry.name, Math.max(usage.get(entry.name) ?? 0, info.size));
+          }
+        }
+        const targetBase = path.basename(target);
+        const nextCount = usage.has(targetBase) ? usage.size : usage.size + 1;
+        const nextBytes = [...usage.entries()]
+          .filter(([name]) => name !== targetBase)
+          .reduce((sum, [, bytes]) => sum + bytes, 0) + meta.bytes;
+        if (nextCount > PLAN_OUTPUT_ATTEMPT_MAX_FILES || nextBytes > PLAN_OUTPUT_ATTEMPT_MAX_BYTES) {
+          clientError = true;
+          const err = new Error("Plan output budget exceeded") as NodeJS.ErrnoException;
+          err.code = "PLAN_OUTPUT_BUDGET_EXCEEDED";
+          throw err;
+        }
+        await atomicWrite(target, artifact.content, true);
+        const mergedFiles = [...new Map([...(previous?.files ?? []), meta].map((file) => [file.path, file])).values()];
+        const manifest: JobEvidenceManifest = {
+          v: 1,
+          job_id: this.jobId,
+          cli: this.cli,
+          session_id: previous?.session_id ?? null,
+          created_at: previous?.created_at ?? new Date().toISOString(),
+          finalized_at: null,
+          files: mergedFiles,
+          ...(previous?.capture_error ? { capture_error: previous.capture_error } : {}),
+        };
+        await atomicWrite(path.join(this.root, "manifest.json"), JSON.stringify(manifest, null, 2), true);
+        return { path: relPath, bytes: meta.bytes, sha256: digest };
+      } catch (error) {
+        if (!clientError) this.runtimeCaptureError = "Plan output artifact capture failed";
+        throw error;
+      } finally {
+        this.pending -= 1;
+      }
+    });
+    this.queue = operation.then(() => undefined, () => undefined);
+    return operation;
   }
 
   setSession(session: SessionBundle | undefined): void {
