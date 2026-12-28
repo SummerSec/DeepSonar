@@ -30,7 +30,7 @@ export const KnowledgeSkillBundle = z.record(z.string(), z.string()).superRefine
     ctx.addIssue({ code: "custom", message: "Skill exceeds 131072 UTF-8 bytes" });
   }
 });
-export const KnowledgeSourceRef = z.object({ kind: z.enum(["evidence", "fact", "asset"]), ref: text(240), content_hash: hash }).strict();
+export const KnowledgeSourceRef = z.object({ kind: z.enum(["evidence", "fact", "asset"]), ref: uuid, content_hash: hash }).strict();
 export type KnowledgeSourceRef = z.infer<typeof KnowledgeSourceRef>;
 export const KnowledgeBaseRef = z.object({ item_ref: uuid, version_ref: uuid, generation: z.number().int().nonnegative(), content_hash: hash }).strict();
 export type KnowledgeBaseRef = z.infer<typeof KnowledgeBaseRef>;
