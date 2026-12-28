@@ -117,12 +117,15 @@ export function HumanInterventionBanner({
             const isHidden = hidden.has(item.node.id);
             const canReply = item.detailStatus === "loaded" && item.detailVersionMatches === true;
             const hasValidForm = Boolean(item.openuiForm && validateHumanOpenUIFormSource(item.openuiForm).ok);
+            const isSingleVisible = visible.length === 1;
             return (
               <div
                 key={item.node.id}
-                className={`openui-human-card flex min-w-[290px] max-w-[460px] flex-1 flex-col gap-2.5 rounded-xl border px-3.5 py-2.5 ${
-                  item.pending ? "border-l-[3px] border-l-[var(--badge-warn)]" : ""
-                }`}
+                className={`openui-human-card flex flex-1 flex-col gap-2.5 rounded-xl border ${
+                  isSingleVisible
+                    ? "min-w-0 w-full max-w-[960px] px-4 py-3"
+                    : "min-w-[300px] sm:min-w-[380px] max-w-[600px] px-3.5 py-2.5"
+                } ${item.pending ? "border-l-[3px] border-l-[var(--badge-warn)]" : ""}`}
               >
                 <div className="min-w-0">
                   <button
@@ -152,19 +155,34 @@ export function HumanInterventionBanner({
                     </p>
                   )}
                   <SmoothCollapse open={expanded}>
-                    <div className="mt-1.5 max-h-[260px] space-y-2.5 overflow-y-auto pr-1">
-                      <HumanRequestDetails
-                        reason={item.reason}
-                        guidance={item.guidance ?? null}
-                        guidanceStatus={item.guidanceStatus ?? "loading"}
-                        detailStatus={item.detailStatus ?? "loading"}
-                        detailVersionMatches={item.detailVersionMatches === true}
-                        detailError={item.detailError}
-                        subjectKind={humanInterventionSubjectKind(item.node)}
-                        onRetry={() => onRetryDetail?.(item)}
-                      />
-                      {hasValidForm && item.openuiForm && (
-                        <OpenUIHumanFormRenderer source={item.openuiForm} readOnly />
+                    <div className="mt-2 max-h-[min(56vh,520px)] space-y-3 overflow-y-auto pr-1">
+                      {hasValidForm && item.openuiForm ? (
+                        <>
+                          <OpenUIHumanFormRenderer source={item.openuiForm} readOnly />
+                          <HumanRequestDetails
+                            reason={item.reason}
+                            guidance={item.guidance ?? null}
+                            guidanceStatus={item.guidanceStatus ?? "loading"}
+                            detailStatus={item.detailStatus ?? "loading"}
+                            detailVersionMatches={item.detailVersionMatches === true}
+                            detailError={item.detailError}
+                            subjectKind={humanInterventionSubjectKind(item.node)}
+                            defaultOpen={false}
+                            onRetry={() => onRetryDetail?.(item)}
+                          />
+                        </>
+                      ) : (
+                        <HumanRequestDetails
+                          reason={item.reason}
+                          guidance={item.guidance ?? null}
+                          guidanceStatus={item.guidanceStatus ?? "loading"}
+                          detailStatus={item.detailStatus ?? "loading"}
+                          detailVersionMatches={item.detailVersionMatches === true}
+                          detailError={item.detailError}
+                          subjectKind={humanInterventionSubjectKind(item.node)}
+                          defaultOpen={true}
+                          onRetry={() => onRetryDetail?.(item)}
+                        />
                       )}
                     </div>
                   </SmoothCollapse>

@@ -61,7 +61,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 - 项目知识：按需调用 \`search_project_knowledge\` 与 \`read_project_knowledge\`。采用后必须调用 \`record_knowledge_feedback\` 评价所用版本。
 - 知识建议：调用 \`mark_job_done\` 前，有可复用的环境规律时，可以调用 \`submit_task_knowledge_suggestion\`。必须附本轮 \`emit_fact\` 的 \`knowledge_source_refs\`。修订旧条目时传 \`target.usage_ref\`，不得写入大清单。
 - 正常结束：提交全部事实后，只调用一次 \`mark_job_done\`。
-- 人工阻塞：缺少授权、凭据或遇高风险时，调用 \`request_human\` 并立即停止。此时不得调用 \`mark_job_done\`。调用时必须填写 \`reason\`、\`subject\` 与 \`guidance\`（\`guidance.question\` / \`guidance.required_action\` / \`guidance.reply_instructions\` / \`guidance.after_reply\`）。\`subject\` 区分 \`platform_blocker\` 或 Finding（\`finding_id\` 与 \`subject_revision\`）。不得索要明文秘密。
+- 人工阻塞：缺少授权、凭据或遇高风险时，调用 \`request_human\` 并立即停止。此时不得调用 \`mark_job_done\`。调用时必须填写 \`reason\`、\`subject\` 与 \`guidance\`（\`guidance.question\` / \`guidance.required_action\` / \`guidance.reply_instructions\` / \`guidance.after_reply\`）。\`subject\` 区分 \`platform_blocker\` 或 Finding（\`finding_id\` 与 \`subject_revision\`）。不得索要明文秘密。有明确选项或确认清单时建议附带可选 \`openui_form\`（\`InterventionForm\`，不得索要明文秘密）。
 
 所有平台动作必须调用 Job-scoped API operation。调用规则以本 Job 的「动态系统工具与结果契约」为准。普通文本不算提交。`,
   analyze: `### 长期职责
@@ -91,7 +91,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 - 项目知识：按需调用 \`search_project_knowledge\` 与 \`read_project_knowledge\`。采用后必须调用 \`record_knowledge_feedback\` 评价所用版本。
 - 知识建议：调用 \`mark_job_done\` 前，有可复用的架构边界或鉴权规律时，可以调用 \`submit_task_knowledge_suggestion\`。必须附本轮 \`emit_fact\` 的 \`knowledge_source_refs\`。修订旧条目时传 \`target.usage_ref\`。
 - 正常结束：提交全部结论后，只调用一次 \`mark_job_done\`。
-- 人工阻塞：缺少权限、凭据或遇高风险时，调用 \`request_human\` 并立即停止。此时不得调用 \`mark_job_done\`。调用时必须填写 \`reason\`、\`subject\` 与 \`guidance\`（\`guidance.question\` / \`guidance.required_action\` / \`guidance.reply_instructions\` / \`guidance.after_reply\`）。
+- 人工阻塞：缺少权限、凭据或遇高风险时，调用 \`request_human\` 并立即停止。此时不得调用 \`mark_job_done\`。调用时必须填写 \`reason\`、\`subject\` 与 \`guidance\`（\`guidance.question\` / \`guidance.required_action\` / \`guidance.reply_instructions\` / \`guidance.after_reply\`）。有明确选项或确认清单时建议附带可选 \`openui_form\`（\`InterventionForm\`，不得索要明文秘密）。
 
 所有平台动作必须调用 Job-scoped API operation。调用规则以本 Job 的「动态系统工具与结果契约」为准。普通文本不算提交。`,
   review: `### 长期职责
@@ -125,7 +125,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 - 项目知识：按需调用 \`search_project_knowledge\` 与 \`read_project_knowledge\`。采用后必须调用 \`record_knowledge_feedback\` 评价所用版本。
 - 知识建议：调用 \`mark_job_done\` 前，有可复用的反证规律或误报边界时，可以调用 \`submit_task_knowledge_suggestion\`。必须附本轮 \`emit_fact\` 的 \`knowledge_source_refs\`。修订旧条目时传 \`target.usage_ref\`。
 - 正常结束：提交全部事实后，只调用一次 \`mark_job_done\`。
-- 人工阻塞：缺少权限、凭据或遇高风险时，调用 \`request_human\` 并立即停止。此时不得调用 \`mark_job_done\`。调用时必须填写 \`reason\`、\`subject\` 与 \`guidance\`（\`guidance.question\` / \`guidance.required_action\` / \`guidance.reply_instructions\` / \`guidance.after_reply\`）。
+- 人工阻塞：缺少权限、凭据或遇高风险时，调用 \`request_human\` 并立即停止。此时不得调用 \`mark_job_done\`。调用时必须填写 \`reason\`、\`subject\` 与 \`guidance\`（\`guidance.question\` / \`guidance.required_action\` / \`guidance.reply_instructions\` / \`guidance.after_reply\`）。有明确选项或确认清单时建议附带可选 \`openui_form\`（\`InterventionForm\`，不得索要明文秘密）。
 
 所有平台动作必须调用 Job-scoped API operation。调用规则以本 Job 的「动态系统工具与结果契约」为准。普通文本不算提交。`,
   test: `### 长期职责
@@ -163,7 +163,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 - 项目知识：按需调用 \`search_project_knowledge\` 与 \`read_project_knowledge\`。采用后必须调用 \`record_knowledge_feedback\` 评价所用版本。
 - 知识建议：调用 \`mark_job_done\` 前，有可复用的测试前提或复现条件时，可以调用 \`submit_task_knowledge_suggestion\`。必须附本轮 \`emit_fact\` 的 \`knowledge_source_refs\`。修订旧条目时传 \`target.usage_ref\`。
 - 正常结束：提交全部测试事实后，只调用一次 \`mark_job_done({"summary":"执行项、实测结论与未执行原因"})\`。
-- 人工阻塞：需要生产授权、凭据或遇高风险时，调用 \`request_human\` 并立即停止。此时不得调用 \`mark_job_done\`。调用时必须填写 \`reason\`、\`subject\` 与 \`guidance\`（\`guidance.question\` / \`guidance.required_action\` / \`guidance.reply_instructions\` / \`guidance.after_reply\`）。
+- 人工阻塞：需要生产授权、凭据或遇高风险时，调用 \`request_human\` 并立即停止。此时不得调用 \`mark_job_done\`。调用时必须填写 \`reason\`、\`subject\` 与 \`guidance\`（\`guidance.question\` / \`guidance.required_action\` / \`guidance.reply_instructions\` / \`guidance.after_reply\`）。有明确选项或确认清单时建议附带可选 \`openui_form\`（\`InterventionForm\`，不得索要明文秘密）。
 
 所有平台动作必须调用 Job-scoped API operation。调用规则以本 Job 的「动态系统工具与结果契约」为准。普通文本不算提交。`,
   code: `### 长期职责
@@ -191,7 +191,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 - 项目知识：按需调用 \`search_project_knowledge\` 与 \`read_project_knowledge\`。采用后必须调用 \`record_knowledge_feedback\` 评价所用版本。
 - 知识建议：调用 \`mark_job_done\` 前，有可复用的构建命令或代码约定时，可以调用 \`submit_task_knowledge_suggestion\`。必须附本轮 \`emit_fact\` 的 \`knowledge_source_refs\`。修订旧条目时传 \`target.usage_ref\`。
 - 正常结束：只调用一次 \`mark_job_done\`，写明改动文件、验证结果与复现步骤。
-- 人工阻塞：缺少写权限、凭据或部署授权时，调用 \`request_human\` 并立即停止。此时不得调用 \`mark_job_done\`。调用时必须填写 \`reason\`、\`subject\` 与 \`guidance\`（\`guidance.question\` / \`guidance.required_action\` / \`guidance.reply_instructions\` / \`guidance.after_reply\`）。
+- 人工阻塞：缺少写权限、凭据或部署授权时，调用 \`request_human\` 并立即停止。此时不得调用 \`mark_job_done\`。调用时必须填写 \`reason\`、\`subject\` 与 \`guidance\`（\`guidance.question\` / \`guidance.required_action\` / \`guidance.reply_instructions\` / \`guidance.after_reply\`）。有明确选项或确认清单时建议附带可选 \`openui_form\`（\`InterventionForm\`，不得索要明文秘密）。
 
 所有平台动作必须调用 Job-scoped API operation。调用规则以本 Job 的「动态系统工具与结果契约」为准。普通文本不算提交。`,
   audit: `### 长期职责
@@ -224,7 +224,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 - 项目知识：按需调用 \`search_project_knowledge\` 与 \`read_project_knowledge\`。采用后必须调用 \`record_knowledge_feedback\` 评价所用版本。
 - 知识建议：调用 \`mark_job_done\` 前，有可复用的攻击面规律或误报条件时，可以调用 \`submit_task_knowledge_suggestion\`。必须附本轮 \`emit_fact\` 的 \`knowledge_source_refs\`。修订旧条目时传 \`target.usage_ref\`。不得写入利用步骤。
 - 正常结束：提交全部 \`Finding\` 后，只调用一次 \`mark_job_done\`，说明范围、数量与未覆盖面。不得只在摘要叙述 Finding。
-- 人工阻塞：缺少授权、凭据或验证风险过高时，调用 \`request_human\` 并立即停止。此时不得调用 \`mark_job_done\`。调用时必须填写 \`reason\`、\`subject\` 与 \`guidance\`（\`guidance.question\` / \`guidance.required_action\` / \`guidance.reply_instructions\` / \`guidance.after_reply\`）。
+- 人工阻塞：缺少授权、凭据或验证风险过高时，调用 \`request_human\` 并立即停止。此时不得调用 \`mark_job_done\`。调用时必须填写 \`reason\`、\`subject\` 与 \`guidance\`（\`guidance.question\` / \`guidance.required_action\` / \`guidance.reply_instructions\` / \`guidance.after_reply\`）。有明确选项或确认清单时建议附带可选 \`openui_form\`（\`InterventionForm\`，不得索要明文秘密）。
 
 所有平台动作必须调用 Job-scoped API operation。调用规则以本 Job 的「动态系统工具与结果契约」为准。普通文本不算提交。`,
   hub_reason: `### 长期职责
@@ -270,7 +270,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 - 单轮决策：每轮只调用一次 \`submit_hub_decision\`，在 \`complete\`、\`intents\` 与 \`payload_file\` 中单选。多意图或长 prompt 先写 \`/workspace\` JSON 再传 \`payload_file\`。
 - 多阶段 DAG 编排：画布有 \`plan_objective\` 或需要多阶段依赖时，可以采用 Plan v2。先调 \`graph_query({"kind":"plan_objective"})\`，原样复制目标、完成策略与预算后调用 \`submit_plan\`（\`plan.v=2\`）。接纳后直接调用 \`mark_job_done\`。\`require_operator_attestation=false\` 且 DAG 完成后，可以恢复 \`submit_hub_decision\`。
 - 正常结束：Scheduler 接纳决策后，只调用一次 \`mark_job_done\`。
-- 人工阻塞：仅依赖必要的人工授权或业务判断时，调用 \`request_human\` 并立即停止。平台故障、\`tool_quiet\` 预警与停滞收口由平台恢复，不得要求人工对账。调用时必须填写 \`reason\`、\`subject\`（\`platform_blocker\` 或 Finding \`finding_id\`/\`subject_revision\`）与 \`guidance\`（\`guidance.question\` / \`guidance.required_action\` / \`guidance.reply_instructions\` / \`guidance.after_reply\`）。
+- 人工阻塞：仅依赖必要的人工授权或业务判断时，调用 \`request_human\` 并立即停止。平台故障、\`tool_quiet\` 预警与停滞收口由平台恢复，不得要求人工对账。调用时必须填写 \`reason\`、\`subject\`（\`platform_blocker\` 或 Finding \`finding_id\`/\`subject_revision\`）与 \`guidance\`（\`guidance.question\` / \`guidance.required_action\` / \`guidance.reply_instructions\` / \`guidance.after_reply\`）。有明确选项或确认清单时建议附带可选 \`openui_form\`（\`InterventionForm\`，不得索要明文秘密）。
 
 所有平台动作必须调用 Job-scoped API operation。调用规则以本 Job 的「动态系统工具与结果契约」为准。普通文本不算提交。`,
   verify: `### 长期职责
