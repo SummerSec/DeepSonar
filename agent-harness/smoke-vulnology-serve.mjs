@@ -256,6 +256,180 @@ async function main() {
       assert.equal(oracleSpoofed.status, "rejected", `expected oracle spoofed rejected, got ${JSON.stringify(oracleSpoofed)}`);
       assert.equal(oracleSpoofed.formal_verified, false);
 
+      // Auto-assembled finding.gate contract (#1934): unattested Facts must parse claim cleanly and reject semantically;
+      // attested Facts with structured claim/domain_gate/sources reach deduction_only / proved.
+      const autoUnattested = await evaluateVulnologyGate(
+        {
+          id: "smoke-auto-gate",
+          job_id: "smoke-origin-auto",
+          profile: "security.vulnerability",
+          severity: "high",
+          summary: "Confirmed impact via independent review and test",
+        },
+        [
+          {
+            node_id: "smoke-fact-auto-1",
+            finding_id: "smoke-auto-gate",
+            source_job_id: "smoke-review-auto-1",
+            job_type: "review",
+            job_status: "succeeded",
+            outcome: "supports",
+            subject_revision: "smoke-rev-auto",
+          },
+          {
+            node_id: "smoke-fact-auto-2",
+            finding_id: "smoke-auto-gate",
+            source_job_id: "smoke-test-auto-1",
+            job_type: "test",
+            job_status: "succeeded",
+            outcome: "supports",
+            subject_revision: "smoke-rev-auto",
+          },
+        ],
+        {
+          enabled: true,
+          autoRequest: true,
+          enforce: false,
+          baseDir: process.cwd(),
+          subjectRevision: "smoke-rev-auto",
+          originJobId: "smoke-origin-auto",
+          qualifiedFactIds: ["smoke-fact-auto-1", "smoke-fact-auto-2"],
+          timeoutMs: 15_000,
+        },
+      );
+      assert.equal(autoUnattested.request_source, "host_auto_policy");
+      assert.equal(autoUnattested.rule, "finding.gate");
+      assert.equal(
+        autoUnattested.status,
+        "rejected",
+        `expected unattested auto finding.gate rejected semantically, got ${JSON.stringify(autoUnattested)}`,
+      );
+      assert.ok(
+        !String(autoUnattested.error ?? "").includes("claim"),
+        `auto finding.gate must not fail missing claim: ${autoUnattested.error}`,
+      );
+      assert.ok(
+        autoUnattested.failed_gates.includes("G1.attacker_not_in_threat_model"),
+        `expected semantic gate failures, got ${JSON.stringify(autoUnattested.failed_gates)}`,
+      );
+
+      const smokeFullClaim = {
+        g1: {
+          attacker_in_threat_model: true,
+          no_extra_high_privilege: true,
+          no_non_default_switch: true,
+          no_unproven_second_bug: true,
+          present_in_shipping_channel: true,
+        },
+        g2: { attacker_controlled_input: true, every_hop_reachable: true },
+        g3: {
+          callee_check_ruled_out: true,
+          platform_mechanism_ruled_out: true,
+          caller_whitelist_ruled_out: true,
+          victim_secondary_check_ruled_out: true,
+          upstream_fix_ruled_out: true,
+        },
+        g4: {
+          concrete_victim: true,
+          default_config_hit: true,
+          real_observed_outcome: true,
+          weak_signal_only: false,
+          self_harm_only: false,
+        },
+        g5: {
+          revision_pinned: true,
+          source_binding_verified: true,
+          target_branch_verified: true,
+        },
+      };
+      const smokeWebGate = {
+        valid_threat_role: true,
+        impact_exceeds_existing_capability: true,
+        not_self_harm: true,
+        not_third_party_owned: true,
+        scope: "in_scope",
+        unlisted_justified: false,
+        environment: "prod",
+        has_observable_security_impact: true,
+        not_excluded_category: true,
+      };
+      const attestedFact = {
+        node_id: "smoke-fact-auto-3",
+        finding_id: "smoke-auto-gate",
+        source_job_id: "smoke-review-auto-2",
+        job_type: "review",
+        job_status: "succeeded",
+        outcome: "supports",
+        subject_revision: "smoke-rev-auto",
+        body_json: {
+          verification: {
+            claim: smokeFullClaim,
+            domain_gate: smokeWebGate,
+            sources: [{ path: ANCHOR_REL_PATH, sha256: ANCHOR_SHA256 }],
+          },
+        },
+      };
+
+      const autoUnanchored = await evaluateVulnologyGate(
+        {
+          id: "smoke-auto-gate",
+          job_id: "smoke-origin-auto",
+          profile: "security.vulnerability",
+          severity: "high",
+          summary: "Confirmed impact via independent review and test",
+        },
+        [attestedFact],
+        {
+          enabled: true,
+          autoRequest: true,
+          enforce: false,
+          baseDir: process.cwd(),
+          subjectRevision: "smoke-rev-auto",
+          originJobId: "smoke-origin-auto",
+          qualifiedFactIds: ["smoke-fact-auto-3"],
+          timeoutMs: 15_000,
+        },
+      );
+      assert.equal(autoUnanchored.request_source, "host_auto_policy");
+      assert.equal(autoUnanchored.rule, "finding.gate");
+      assert.equal(
+        autoUnanchored.status,
+        "deduction_only",
+        `expected attested unanchored auto finding.gate deduction_only, got ${JSON.stringify(autoUnanchored)}`,
+      );
+      assert.equal(autoUnanchored.deduction_proved, true);
+      assert.equal(autoUnanchored.formal_verified, false);
+
+      const autoAnchored = await evaluateVulnologyGate(
+        {
+          id: "smoke-auto-gate",
+          job_id: "smoke-origin-auto",
+          profile: "security.vulnerability",
+          severity: "high",
+          summary: "Confirmed impact via independent review and test",
+        },
+        [attestedFact],
+        {
+          enabled: true,
+          autoRequest: true,
+          enforce: false,
+          baseDir: process.cwd(),
+          subjectRevision: "smoke-rev-auto",
+          originJobId: "smoke-origin-auto",
+          qualifiedFactIds: ["smoke-fact-auto-3"],
+          authoritativeFrozenDigests: [ANCHOR_SHA256],
+          timeoutMs: 15_000,
+        },
+      );
+      assert.equal(autoAnchored.request_source, "host_auto_policy");
+      assert.equal(autoAnchored.rule, "finding.gate");
+      assert.equal(
+        autoAnchored.status,
+        "proved",
+        `expected attested anchored auto finding.gate proved, got ${JSON.stringify(autoAnchored)}`,
+      );
+      assert.equal(autoAnchored.formal_verified, true);
+
       console.log(
         JSON.stringify({
           smoke: "vulnology-serve",
@@ -282,6 +456,12 @@ async function main() {
             rule: rejected.rule,
             failed_gates: rejected.failed_gates,
             elapsed_ms: rejected.elapsed_ms,
+          },
+          auto_finding_gate: {
+            unattested_status: autoUnattested.status,
+            unanchored_status: autoUnanchored.status,
+            anchored_status: autoAnchored.status,
+            elapsed_ms: autoAnchored.elapsed_ms,
           },
           platform_oracle_cas: {
             status: oracleProved.status,
