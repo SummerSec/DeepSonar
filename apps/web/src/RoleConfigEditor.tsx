@@ -28,6 +28,7 @@ import {
   type SkillSource,
   type SkillSourceDetail,
 } from "./api";
+import { ApiRequestError } from "./login-error";
 import { RoleInstructionsSection } from "./components/RoleInstructionsSection";
 import { CliIcon } from "./components/CliBadge";
 import { SearchableSelect } from "./SearchableSelect";
@@ -208,6 +209,9 @@ export function RoleConfigEditor({
   const [baselineBusy, setBaselineBusy] = useState(false);
   const [baselineError, setBaselineError] = useState<string | null>(null);
   const [syncedView, setSyncedView] = useState<RoleConfigView | null>(null);
+  useEffect(() => {
+    if (!initial) setSyncedView(null);
+  }, [initial]);
   const activeView = syncedView ?? initial ?? null;
 
   const section = controlledSection ?? internalSection;
@@ -365,6 +369,10 @@ export function RoleConfigEditor({
       setSyncedView(updated);
       onInstructionsSynced?.();
     } catch (e) {
+      if (e instanceof ApiRequestError && (e.status === 401 || e.status === 403)) {
+        setSyncedView(null);
+        onInstructionsSynced?.();
+      }
       setBaselineError(e instanceof Error ? e.message : String(e));
     } finally {
       setBaselineBusy(false);
@@ -387,6 +395,10 @@ export function RoleConfigEditor({
       setForm((current) => ({ ...current, instructions_mode: "append", instructions_markdown: "" }));
       onInstructionsSynced?.();
     } catch (e) {
+      if (e instanceof ApiRequestError && (e.status === 401 || e.status === 403)) {
+        setSyncedView(null);
+        onInstructionsSynced?.();
+      }
       setBaselineError(e instanceof Error ? e.message : String(e));
     } finally {
       setBaselineBusy(false);

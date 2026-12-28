@@ -5,32 +5,11 @@ import {
   composePreviewInstructions,
   computeLineDiff,
   normalizeLineEndings,
-  type RoleInstructionDiffLine,
 } from "../role-instructions-diff";
 import { HelpTip } from "../ui";
+import { RoleInstructionsDiffView } from "./RoleInstructionsDiffView";
 
-function DiffView({ lines, truncated }: { lines: RoleInstructionDiffLine[]; truncated: boolean }) {
-  if (lines.length === 0) {
-    return <p className="role-diff-empty">无文本差异。</p>;
-  }
-  return (
-    <div className="role-diff-panel" role="region" aria-label="文本差异对比">
-      {truncated && (
-        <div className="role-diff-notice">文本较长，已切换为分段对比视图。</div>
-      )}
-      <pre className="role-diff-pre">
-        {lines.map((line, index) => (
-          <div key={`${index}-${line.beforeLine ?? "x"}-${line.afterLine ?? "y"}`} className={`role-diff-line is-${line.kind}`}>
-            <span className="role-diff-gutter">
-              {line.kind === "add" ? "+" : line.kind === "remove" ? "-" : " "}
-            </span>
-            <span className="role-diff-text">{line.text || " "}</span>
-          </div>
-        ))}
-      </pre>
-    </div>
-  );
-}
+const EMPTY_DIFF_SUMMARY = { added: 0, removed: 0, unchanged: 0, truncated: false };
 
 export interface RoleInstructionsSectionProps {
   isBuiltin: boolean;
@@ -89,10 +68,14 @@ export function RoleInstructionsSection({
     () => composePreviewInstructions(effectiveBase, mode, markdown),
     [effectiveBase, mode, markdown],
   );
+  const baselineMissing = showBuiltinUi
+    && effectiveStatus === "updated"
+    && typeof acknowledgedBuiltinMarkdown !== "string";
   const baselineChanged = showBuiltinUi
     && effectiveStatus !== "unacknowledged"
     && typeof acknowledgedBuiltinMarkdown === "string"
     && normalizeLineEndings(acknowledgedBuiltinMarkdown).trim() !== normalizeLineEndings(builtinMarkdown).trim();
+  const canOpenBaselineDiff = baselineChanged || baselineMissing;
   const baselineDiff = useMemo(
     () => (baselineDiffOpen && baselineChanged
       ? computeLineDiff(acknowledgedBuiltinMarkdown, builtinMarkdown)
@@ -117,10 +100,11 @@ export function RoleInstructionsSection({
               {!isUnacknowledged && <p>平台内置提示词已更新，当前自定义内容保持不变。</p>}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {!isUnacknowledged && baselineChanged && (
+              {!isUnacknowledged && canOpenBaselineDiff && (
                 <button
                   type="button"
                   className="role-inline-btn"
+                  aria-expanded={baselineDiffOpen}
                   onClick={() => setBaselineDiffOpen((open) => !open)}
                 >
                   {baselineDiffOpen ? "收起基线差异" : "查看基线差异"}
@@ -140,13 +124,17 @@ export function RoleInstructionsSection({
           </div>
         )}
 
-        {showBuiltinUi && baselineChanged && baselineDiffOpen && baselineDiff && (
-          <div className="space-y-1.5">
-            <div className="role-diff-caption">
-              内置基线变化（新增 {baselineDiff.summary.added} 行，移除 {baselineDiff.summary.removed} 行）
-            </div>
-            <DiffView lines={baselineDiff.lines} truncated={baselineDiff.summary.truncated} />
-          </div>
+        {showBuiltinUi && canOpenBaselineDiff && baselineDiffOpen && (
+          <RoleInstructionsDiffView
+            title="内置基线差异"
+            beforeLabel="上次已确认基线"
+            afterLabel="当前内置基线"
+            lines={baselineDiff?.lines ?? []}
+            summary={baselineDiff?.summary ?? EMPTY_DIFF_SUMMARY}
+            unavailableReason={baselineMissing
+              ? "历史已确认基线原文不可用，无法生成版本差异；平台不会以当前基线替代历史版本。"
+              : null}
+          />
         )}
 
         {showBuiltinUi && (
@@ -238,10 +226,11 @@ export function RoleInstructionsSection({
                 {effectiveDiffOpen ? "收起生效差异" : "对比基准与当前生效"}
               </button>
             )}
-            {baselineChanged && !hasBuiltinUpdate && (
+            {canOpenBaselineDiff && !hasBuiltinUpdate && (
               <button
                 type="button"
                 className="role-inline-btn"
+                aria-expanded={baselineDiffOpen}
                 onClick={() => setBaselineDiffOpen((open) => !open)}
               >
                 {baselineDiffOpen ? "收起基线差异" : "查看基线差异"}
@@ -288,12 +277,13 @@ export function RoleInstructionsSection({
         )}
 
         {showBuiltinUi && hasCustomContent && effectiveDiffOpen && effectiveDiff && (
-          <div className="space-y-1.5">
-            <div className="role-diff-caption">
-              当前基准 vs 生效指令（新增 {effectiveDiff.summary.added} 行，移除 {effectiveDiff.summary.removed} 行）
-            </div>
-            <DiffView lines={effectiveDiff.lines} truncated={effectiveDiff.summary.truncated} />
-          </div>
+          <RoleInstructionsDiffView
+            title="当前基准 vs 生效指令"
+            beforeLabel={isProjectOverride ? "继承基准（内置 + 全局）" : "当前内置基线"}
+            afterLabel={mode === "replace" ? "当前生效预览（替换模式）" : "当前生效预览（追加模式）"}
+            lines={effectiveDiff.lines}
+            summary={effectiveDiff.summary}
+          />
         )}
 
         {showBuiltinUi && effectivePreviewOpen && (

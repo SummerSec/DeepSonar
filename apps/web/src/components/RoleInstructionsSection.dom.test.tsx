@@ -137,3 +137,94 @@ test("RoleInstructionsSection distinguishes unacknowledged legacy baseline from 
     cleanup();
   }
 });
+
+test("RoleInstructionsSection GitHub diff supports Unified/Split toggle, hunk folding, missing baseline honesty, zero diff, draft safety, and revocation cleanup", async () => {
+  const { rootEl, cleanup } = setupDom();
+  const root = createRoot(rootEl);
+  let modeChanges = 0;
+  let markdownChanges = 0;
+  const baseLines = Array.from({ length: 18 }, (_, i) => `common-${i + 1}`);
+  const nextLines = [...baseLines];
+  nextLines[1] = "common-2-new";
+  nextLines[16] = "common-17-new";
+  const baseText = baseLines.join("\n");
+  const nextText = nextLines.join("\n");
+
+  const renderProps = (overrides: Partial<React.ComponentProps<typeof RoleInstructionsSection>> = {}) =>
+    React.createElement(RoleInstructionsSection, {
+      isBuiltin: true,
+      isProjectOverride: false,
+      mode: "append",
+      markdown: "unsaved draft line",
+      builtinMarkdown: nextText,
+      acknowledgedBuiltinMarkdown: baseText,
+      baseLayerMarkdown: nextText,
+      hasBuiltinUpdate: true,
+      canManageBaselineActions: true,
+      onModeChange: () => { modeChanges += 1; },
+      onMarkdownChange: () => { markdownChanges += 1; },
+      ...overrides,
+    });
+
+  try {
+    await act(async () => { root.render(renderProps()); });
+    await act(async () => { findButton(rootEl, "查看基线差异")?.click(); });
+
+    // 显式版本头 + 统计 + +/− 符号 + 折叠未改动行
+    assert.ok(rootEl.textContent?.includes("上次已确认基线"));
+    assert.ok(rootEl.textContent?.includes("当前内置基线"));
+    assert.ok(rootEl.textContent?.includes("+2"));
+    assert.ok(rootEl.textContent?.includes("−2"));
+    assert.ok(rootEl.textContent?.includes("展开隐藏的 8 行未改动内容"));
+    assert.ok(rootEl.textContent?.includes("common-2-new"));
+    assert.equal(rootEl.querySelector("select"), null);
+
+    // 切换到分栏视图，折叠状态保持同步
+    await act(async () => { findButton(rootEl, "分栏视图")?.click(); });
+    assert.ok(rootEl.querySelector(".role-diff-split"));
+    assert.ok(rootEl.textContent?.includes("展开隐藏的 8 行未改动内容"));
+
+    // 展开折叠块
+    await act(async () => { findButton(rootEl, "展开隐藏的 8 行未改动内容")?.click(); });
+    assert.equal(rootEl.textContent?.includes("展开隐藏的 8 行未改动内容"), false);
+    assert.ok(rootEl.textContent?.includes("折叠未改动行"));
+    assert.ok(rootEl.textContent?.includes("common-10"));
+
+    // 切回统一视图且未触发草稿改动
+    await act(async () => { findButton(rootEl, "统一视图")?.click(); });
+    assert.ok(rootEl.querySelector(".role-diff-unified"));
+    assert.equal(modeChanges, 0);
+    assert.equal(markdownChanges, 0);
+
+    // 历史基线原文缺失时诚实提示，不伪造 diff
+    await act(async () => {
+      root.render(renderProps({ acknowledgedBuiltinMarkdown: null }));
+    });
+    assert.ok(rootEl.textContent?.includes("历史已确认基线原文不可用"));
+    assert.equal(rootEl.querySelector(".role-diff-unified"), null);
+    assert.equal(rootEl.querySelector(".role-diff-split"), null);
+
+    // 零差异态（replace 模式输入与基线完全相同）
+    await act(async () => {
+      root.render(renderProps({
+        acknowledgedBuiltinMarkdown: nextText,
+        hasBuiltinUpdate: false,
+        baselineStatus: "current",
+        mode: "replace",
+        markdown: nextText,
+      }));
+    });
+    await act(async () => { findButton(rootEl, "对比基准与当前生效")?.click(); });
+    assert.ok(rootEl.textContent?.includes("两个版本内容完全一致，无文本差异。"));
+
+    // 权限撤销导致 builtinMarkdown 清空时立即卸载 diff 内容
+    await act(async () => {
+      root.render(renderProps({ builtinMarkdown: null, acknowledgedBuiltinMarkdown: null, baseLayerMarkdown: null }));
+    });
+    assert.equal(rootEl.querySelector(".role-diff-panel"), null);
+    assert.equal(rootEl.textContent?.includes("common-2-new"), false);
+  } finally {
+    await act(async () => { root.unmount(); });
+    cleanup();
+  }
+});

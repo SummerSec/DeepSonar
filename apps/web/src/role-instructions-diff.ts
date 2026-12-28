@@ -147,3 +147,158 @@ export function composePreviewInstructions(
   if (!customText) return baseText;
   return `${baseText}\n\n${customText}`;
 }
+
+export const DEFAULT_DIFF_CONTEXT_LINES = 3;
+
+export type DiffHunkBlock =
+  | { type: "line"; index: number; line: RoleInstructionDiffLine }
+  | {
+    type: "collapsed";
+    id: string;
+    startIndex: number;
+    endIndex: number;
+    hiddenCount: number;
+    lines: RoleInstructionDiffLine[];
+  };
+
+export interface SplitDiffRow {
+  left: RoleInstructionDiffLine | null;
+  right: RoleInstructionDiffLine | null;
+}
+
+export type SplitDiffBlock =
+  | { type: "row"; index: number; row: SplitDiffRow }
+  | {
+    type: "collapsed";
+    id: string;
+    startIndex: number;
+    endIndex: number;
+    hiddenCount: number;
+    lines: RoleInstructionDiffLine[];
+  };
+
+/**
+ * 将行级 diff 切分为带上下文折叠的 hunk 块（GitHub 式只读视图）。
+ * 全部为 equal 行（无任何增删）时返回空数组，由调用方渲染零差异状态。
+ * 连续未改动且远离变更点的行数仅 1 行时不折叠，避免为单行浪费折叠条。
+ */
+export function buildCollapsedDiffBlocks(
+  lines: RoleInstructionDiffLine[],
+  options?: { contextLines?: number; expandedBlockIds?: ReadonlySet<string> },
+): DiffHunkBlock[] {
+  if (lines.length === 0) return [];
+  const hasChange = lines.some((line) => line.kind !== "equal");
+  if (!hasChange) return [];
+
+  const contextLines = Math.max(0, options?.contextLines ?? DEFAULT_DIFF_CONTEXT_LINES);
+  const expanded = options?.expandedBlockIds;
+  const visible = new Array<boolean>(lines.length).fill(false);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i]!.kind !== "equal") {
+      const start = Math.max(0, i - contextLines);
+      const end = Math.min(lines.length - 1, i + contextLines);
+      for (let j = start; j <= end; j += 1) visible[j] = true;
+    }
+  }
+
+  const blocks: DiffHunkBlock[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (visible[i]) {
+      blocks.push({ type: "line", index: i, line: lines[i]! });
+      i += 1;
+      continue;
+    }
+    const startIndex = i;
+    while (i < lines.length && !visible[i]) i += 1;
+    const endIndex = i - 1;
+    const hiddenCount = endIndex - startIndex + 1;
+    const id = `fold-${startIndex}-${endIndex}`;
+    if (hiddenCount < 2 || expanded?.has(id)) {
+      for (let j = startIndex; j <= endIndex; j += 1) {
+        blocks.push({ type: "line", index: j, line: lines[j]! });
+      }
+    } else {
+      blocks.push({
+        type: "collapsed",
+        id,
+        startIndex,
+        endIndex,
+        hiddenCount,
+        lines: lines.slice(startIndex, endIndex + 1),
+      });
+    }
+  }
+  return blocks;
+}
+
+/**
+ * 将一段连续 diff 行转换为分栏（Split）对齐行：
+ * equal 双侧对齐；连续 remove + 连续 add 按序配对并排，较短侧补 null。
+ */
+export function buildSplitDiffRows(lines: RoleInstructionDiffLine[]): SplitDiffRow[] {
+  const rows: SplitDiffRow[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const current = lines[i]!;
+    if (current.kind === "equal") {
+      rows.push({ left: current, right: current });
+      i += 1;
+      continue;
+    }
+    const removed: RoleInstructionDiffLine[] = [];
+    const added: RoleInstructionDiffLine[] = [];
+    while (i < lines.length && lines[i]!.kind === "remove") {
+      removed.push(lines[i]!);
+      i += 1;
+    }
+    while (i < lines.length && lines[i]!.kind === "add") {
+      added.push(lines[i]!);
+      i += 1;
+    }
+    const pairCount = Math.max(removed.length, added.length);
+    for (let j = 0; j < pairCount; j += 1) {
+      rows.push({
+        left: removed[j] ?? null,
+        right: added[j] ?? null,
+      });
+    }
+  }
+  return rows;
+}
+
+/**
+ * 复用 Unified 的折叠块切分逻辑，保证统一/分栏切换时折叠块 ID 与展开状态完全一致。
+ */
+export function buildSplitDiffBlocks(
+  lines: RoleInstructionDiffLine[],
+  options?: { contextLines?: number; expandedBlockIds?: ReadonlySet<string> },
+): SplitDiffBlock[] {
+  const unified = buildCollapsedDiffBlocks(lines, options);
+  if (unified.length === 0) return [];
+
+  const blocks: SplitDiffBlock[] = [];
+  let segment: RoleInstructionDiffLine[] = [];
+  let rowIndex = 0;
+
+  const flushSegment = () => {
+    if (segment.length === 0) return;
+    for (const row of buildSplitDiffRows(segment)) {
+      blocks.push({ type: "row", index: rowIndex, row });
+      rowIndex += 1;
+    }
+    segment = [];
+  };
+
+  for (const block of unified) {
+    if (block.type === "line") {
+      segment.push(block.line);
+    } else {
+      flushSegment();
+      blocks.push(block);
+    }
+  }
+  flushSegment();
+  return blocks;
+}

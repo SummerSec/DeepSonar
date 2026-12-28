@@ -17,6 +17,7 @@ import {
   type SkillSourceDetail,
 } from "./api";
 import { useAuth } from "./auth";
+import { ApiRequestError } from "./login-error";
 import { canAccessAnyScope } from "./permissions";
 
 import { TokensPanel } from "./TokensPanel";
@@ -64,6 +65,9 @@ export function nextEnabledRoleNames(roles: ProjectRole[], targetName: string): 
 
 const inputCls = "theme-input-surface ds-input ds-input-mono";
 const labelCls = "ds-field-label";
+
+const isAuthRevokedError = (error: unknown): boolean =>
+  error instanceof ApiRequestError && (error.status === 401 || error.status === 403);
 
 export function SettingsPanel({
   projectId,
@@ -118,6 +122,9 @@ export function SettingsPanel({
     if (!projectId && visibleGlobalTabs.length === 0) {
       setCredentials([]);
       setCredentialLoad(null);
+      setRoles([]);
+      setGlobalConfigs([]);
+      setProjConfigs([]);
       clearLoadError();
       return;
     }
@@ -132,13 +139,40 @@ export function SettingsPanel({
     const dataNeeds = settingsSectionDataNeeds(projectId, globalSection);
     const canLoadTab = (key: Tab) => Boolean(projectId || visibleGlobalTabs.includes(key));
     if (dataNeeds.agent && canLoadTab("roles")) {
-      requests.push(api.globalRoleConfigs().then(setGlobalConfigs).catch((error) => showAgentLoadError("全局 Agent 配置", error)));
+      requests.push(api.globalRoleConfigs()
+        .then((list) => {
+          if (credentialRequest !== credentialRequestId.current) return;
+          setGlobalConfigs(list);
+        })
+        .catch((error) => {
+          if (credentialRequest !== credentialRequestId.current) return;
+          if (isAuthRevokedError(error)) setGlobalConfigs([]);
+          showAgentLoadError("全局 Agent 配置", error);
+        }));
     }
     if (projectId) {
       setProjectSettingsLoad({ projectId, status: "loading" });
       // 项目模式：角色带启用态 + 角色配置来源（项目覆盖/全局缺省/未配置）
-      requests.push(api.projectRoles(projectId).then(setRoles).catch((error) => showAgentLoadError("项目角色", error)));
-      requests.push(api.projectRoleConfigs(projectId).then(setProjConfigs).catch((error) => showAgentLoadError("项目 Agent 配置", error)));
+      requests.push(api.projectRoles(projectId)
+        .then((list) => {
+          if (credentialRequest !== credentialRequestId.current) return;
+          setRoles(list);
+        })
+        .catch((error) => {
+          if (credentialRequest !== credentialRequestId.current) return;
+          if (isAuthRevokedError(error)) setRoles([]);
+          showAgentLoadError("项目角色", error);
+        }));
+      requests.push(api.projectRoleConfigs(projectId)
+        .then((list) => {
+          if (credentialRequest !== credentialRequestId.current) return;
+          setProjConfigs(list);
+        })
+        .catch((error) => {
+          if (credentialRequest !== credentialRequestId.current) return;
+          if (isAuthRevokedError(error)) setProjConfigs([]);
+          showAgentLoadError("项目 Agent 配置", error);
+        }));
       requests.push(api
         .settings(projectId)
         .then((s) => {
@@ -158,12 +192,17 @@ export function SettingsPanel({
       // 全局模式：纯角色注册表（无启用态/绑定）+ 全局规则默认值
       requests.push(api
         .agentRoles()
-        .then((list) =>
+        .then((list) => {
+          if (credentialRequest !== credentialRequestId.current) return;
           setRoles(
             list.map((r) => ({ ...r, enabled: false, default_enabled: false })),
-          ),
-        )
-        .catch((error) => showAgentLoadError("内置 Agent", error)));
+          );
+        })
+        .catch((error) => {
+          if (credentialRequest !== credentialRequestId.current) return;
+          if (isAuthRevokedError(error)) setRoles([]);
+          showAgentLoadError("内置 Agent", error);
+        }));
     } else if (globalSection === "platform" && canLoadTab("rules")) {
       requests.push(api.globalSettings().then((g) => {
         if (credentialRequest !== credentialRequestId.current) return;
