@@ -20,6 +20,12 @@ import {
   type ObservabilityUsageInput,
 } from "./skill-observability.js";
 import {
+  formatMalformedAuditDataNote,
+  isMalformedAuditAfterJson,
+  readAuditRequestCount,
+  summarizeMalformedAuditRows,
+} from "./skill-observability-audit.js";
+import {
   BUILTIN_SKILL_SOURCE_NAME,
   computeGlobalSkillObservability,
   extractCatalogEntriesFromSourceRow,
@@ -1129,4 +1135,130 @@ test("全局 unpulled_authorized_jobs 复用逐任务口径，不受非授权拉
   const sumUnpulled = parsed.project_summaries.reduce((acc, p) => acc + p.unpulled_authorized_jobs, 0);
   assert.equal(sumUnpulled, parsed.stage_breakdown.authorized_without_usage_jobs);
   assert.equal(parsed.stage_breakdown.authorized_without_usage_jobs, 3);
+});
+
+test("#1915：字符串化 after_json 历史审计不静默改写或反序列化，只读标明证据不完整", () => {
+  assert.equal(isMalformedAuditAfterJson(null), false);
+  assert.equal(isMalformedAuditAfterJson(undefined), false);
+  assert.equal(isMalformedAuditAfterJson({ operation: "emit_progress" }), false);
+  assert.equal(isMalformedAuditAfterJson('{"operation":"emit_progress"}'), true);
+  assert.equal(isMalformedAuditAfterJson(["unexpected"]), true);
+  assert.equal(isMalformedAuditAfterJson(123), true);
+  assert.equal(readAuditRequestCount('{"request_count":3}'), undefined);
+  assert.equal(readAuditRequestCount({ request_count: 3 }), 3);
+
+  const skillActions = new Set([
+    "project_knowledge.skill_query_matched",
+    "project_knowledge.skill_pull_requested",
+  ]);
+  const summary = summarizeMalformedAuditRows(
+    [
+      {
+        job_id: "job-1",
+        action: "platform_api.operation_called",
+        after_json: '{"operation":"emit_progress","status_code":200}',
+        at: "2026-12-28T01:00:00.000Z",
+      },
+      {
+        job_id: "job-1",
+        action: "project_knowledge.skill_query_matched",
+        after_json: '{"returned_selectors":["official:sqli"]}',
+        at: "2026-12-28T02:00:00.000Z",
+      },
+      {
+        job_id: "job-2",
+        action: "platform_api.operation_called",
+        after_json: { operation: "emit_fact", status_code: 200 },
+        at: "2026-12-28T03:00:00.000Z",
+      },
+    ],
+    "platform_api.operation_called",
+    skillActions,
+  );
+  assert.deepEqual(summary, {
+    total_malformed_rows: 2,
+    platform_api_malformed_rows: 1,
+    skill_audit_malformed_rows: 1,
+    affected_job_count: 1,
+    earliest_at: "2026-12-28T01:00:00.000Z",
+    latest_at: "2026-12-28T02:00:00.000Z",
+  });
+  const note = formatMalformedAuditDataNote(summary);
+  assert.ok(note && note.includes("平台调用审计 1 条") && note.includes("Skill 审计 1 条"));
+  assert.ok(note.includes("原始历史记录未改写") && note.includes("无法确认实际调用次数"));
+
+  const projId = "00000000-0000-4000-8000-0000000000c1";
+  const job1 = {
+    id: "job-1",
+    type: "explore",
+    transcript_uri: "evidence://job-1",
+    agent_snapshot_json: makeSnapshot({ externalSources: [{ module_count: 1 }] }),
+  };
+  const malformedAudit = [
+    {
+      job_id: job1.id,
+      action: "platform_api.operation_called",
+      result: "ok",
+      after_json: '{"operation":"emit_progress","status_code":200}',
+      at: "2026-12-28T01:00:00.000Z",
+    },
+    {
+      job_id: job1.id,
+      action: "project_knowledge.skill_query_matched",
+      result: "ok",
+      after_json: '{"returned_selectors":["official:sqli"]}',
+      at: "2026-12-28T02:00:00.000Z",
+    },
+  ];
+  const jobObs = computeJobSkillObservability({
+    job: job1,
+    liveReadable: true,
+    usages: [],
+    auditEvidence: malformedAudit,
+  });
+  assert.equal(jobObs.platform_api_calls.length, 0);
+  assert.equal(jobObs.platform_api_summary.length, 0);
+  assert.equal(jobObs.evidence_label, "证据不完整");
+  assert.ok(jobObs.data_notes?.some((line) => line.includes("平台调用审计 1 条")));
+
+  const projectObs = computeProjectSkillObservability({
+    projectId: projId,
+    samplingSnapshotAt: SNAPSHOT_AT,
+    filters: {},
+    projectSkillCount: 0,
+    projectMemoryCount: 0,
+    externalSourceCount: 1,
+    externalModuleCount: 1,
+    liveReadable: true,
+    jobs: [job1],
+    usages: [],
+    auditEvidence: malformedAudit,
+  });
+  assert.equal(projectObs.platform_api_summary.length, 0);
+  assert.ok(projectObs.data_notes.some((line) => line.includes("证据不完整")));
+
+  const globalObs = computeGlobalSkillObservability({
+    samplingSnapshotAt: SNAPSHOT_AT,
+    filters: {},
+    liveReadable: true,
+    globalExternalSourceCount: 1,
+    globalExternalModuleCount: 1,
+    globalExternalEntries: [],
+    projects: [
+      {
+        id: projId,
+        name: "Project-C",
+        projectSkillCount: 0,
+        projectMemoryCount: 0,
+        externalSourceCount: 1,
+        externalModuleCount: 1,
+        catalogEntries: [],
+        jobs: [job1],
+        usages: [],
+        auditEvidence: malformedAudit,
+      },
+    ],
+  });
+  assert.equal(globalObs.platform_api_summary.length, 0);
+  assert.ok(globalObs.data_notes.some((line) => line.includes("证据不完整")));
 });

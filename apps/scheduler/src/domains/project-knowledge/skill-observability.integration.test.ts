@@ -3,7 +3,17 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import Fastify from "fastify";
 import type { Actor } from "../../auth.js";
-import { readAuthorizedJobSkillObservability, readJobSkillObservability, registerSkillObservabilityRoutes } from "./skill-observability.js";
+import {
+  readAuthorizedJobSkillObservability,
+  readJobSkillObservability,
+  readMalformedSkillAndPlatformAuditSummary,
+  readProjectSkillObservability,
+  registerSkillObservabilityRoutes,
+} from "./skill-observability.js";
+import { readGlobalSkillObservability } from "./skill-observability-global.js";
+import { createKnowledgeRuntime } from "./runtime.js";
+import { freezeProjectKnowledgeCatalog } from "./catalog-snapshot.js";
+import { freezeJobSkillCatalog } from "../../job-skill-catalog.js";
 import { seedKnowledgeJob, withKnowledgeDatabase } from "./test-support.js";
 
 if (!process.env.TEST_DATABASE_URL) {
@@ -202,5 +212,92 @@ test("GET /projects/:id/skill-observability separates catalog scopes, denominato
     } finally {
       await app.close();
     }
+  });
+});
+
+test("#1915：真实 JSONB 写入可读且历史字符串化审计保持原样并触发只读异常核查", async () => {
+  await withKnowledgeDatabase(async (db) => {
+    const tools = ["search_skills", "list_available_skills", "pull_skill"];
+    const seeded = await seedKnowledgeJob(db, undefined, tools);
+    const other = await seedKnowledgeJob(db, undefined, tools);
+    const frozenCatalog = await freezeJobSkillCatalog(db as never, seeded.projectId);
+    const frozenKnowledgeCatalog = await freezeProjectKnowledgeCatalog(db, seeded.projectId);
+    const snapshot = { platform_tools: tools, job_skill_catalog: frozenCatalog, project_knowledge_catalog: frozenKnowledgeCatalog };
+    await db`UPDATE jobs SET agent_snapshot_json = ${db.json(snapshot as never)} WHERE id IN (${seeded.jobId}, ${other.jobId})`;
+
+    // 1) 通过真实知识运行时触发审计写入，验证 PostgreSQL jsonb_typeof(after_json) === 'object'。
+    const runtimeHandler = createKnowledgeRuntime({ db: db as never, governanceHash: "test-governance-1915" });
+    await runtimeHandler({
+      projectId: seeded.projectId,
+      jobId: seeded.jobId,
+      jobType: "explore",
+      canvasId: seeded.canvasId,
+      eventId: randomUUID(),
+      tokenId: randomUUID(),
+      operationId: "search_skills",
+      idempotencyKey: randomUUID(),
+      input: { query: "nonexistent-skill-token-1915" },
+    } as never);
+    const runtimeAuditRows = await db<Array<{ typeof_after: string | null }>>`
+      SELECT jsonb_typeof(after_json) AS typeof_after
+      FROM audit_logs
+      WHERE project_id = ${seeded.projectId}
+        AND resource_id = ${seeded.jobId}
+        AND action LIKE 'project_knowledge.%'`;
+    assert.ok(runtimeAuditRows.length >= 1);
+    for (const row of runtimeAuditRows) {
+      if (row.typeof_after !== null) {
+        assert.equal(row.typeof_after, "object");
+      }
+    }
+
+    // 2) 写入合法对象型平台调用审计与历史字符串化审计（模拟 #1915 现场数据，严禁改写）。
+    await db`INSERT INTO audit_logs(actor_type, actor_id, action, project_id, resource_type, resource_id, result, error_code, after_json)
+      VALUES
+        ('system', 'scheduler', 'platform_api.operation_called', ${seeded.projectId}, 'job', ${seeded.jobId}, 'ok', NULL,
+          ${db.json({ operation: "emit_progress", status_code: 200, read_only: false, duration_ms: 42 } as never)}),
+        ('system', 'scheduler', 'platform_api.operation_called', ${seeded.projectId}, 'job', ${seeded.jobId}, 'error', 'INVALID_PAYLOAD',
+          ${db.json({ operation: "record_knowledge_feedback", status_code: 400, read_only: false, duration_ms: 15 } as never)}),
+        ('system', 'scheduler', 'platform_api.operation_called', ${seeded.projectId}, 'job', ${seeded.jobId}, 'ok', NULL,
+          to_jsonb('{"operation":"emit_fact","status_code":200}'::text)),
+        ('system', 'scheduler', 'platform_api.operation_called', ${other.projectId}, 'job', ${other.jobId}, 'ok', NULL,
+          to_jsonb('{"operation":"emit_finding","status_code":200}'::text))`;
+
+    const jobObs = await readJobSkillObservability(
+      db as never,
+      { id: seeded.jobId, type: "explore", transcript_uri: null, agent_snapshot_json: snapshot },
+      seeded.projectId,
+    );
+    assert.equal(jobObs.platform_api_calls.length, 2);
+    assert.deepEqual(
+      jobObs.platform_api_summary.map((item) => [item.operation, item.ok_calls, item.error_calls]).sort(),
+      [
+        ["emit_progress", 1, 0],
+        ["record_knowledge_feedback", 0, 1],
+      ],
+    );
+    assert.ok(jobObs.data_notes?.some((line) => line.includes("平台调用审计 1 条")));
+
+    const projectObs = await readProjectSkillObservability(db as never, seeded.projectId);
+    assert.equal(projectObs.platform_api_summary.length, 2);
+    assert.ok(projectObs.data_notes.some((line) => line.includes("平台调用审计 1 条")));
+
+    const globalObs = await readGlobalSkillObservability(db as never, seeded.projectId);
+    assert.equal(globalObs.platform_api_summary.length, 2);
+    assert.ok(globalObs.data_notes.some((line) => line.includes("平台调用审计 1 条")));
+
+    // 3) 只读异常核查严格按 projectId 隔离，且原始历史字符串保持未改写。
+    const malformedProject = await readMalformedSkillAndPlatformAuditSummary(db as never, { projectId: seeded.projectId });
+    assert.equal(malformedProject.total_malformed_rows, 1);
+    assert.equal(malformedProject.platform_api_malformed_rows, 1);
+    assert.equal(malformedProject.affected_job_count, 1);
+
+    const rawStrings = await db<Array<{ typeof_after: string }>>`
+      SELECT jsonb_typeof(after_json) AS typeof_after
+      FROM audit_logs
+      WHERE project_id = ${seeded.projectId}
+        AND action = 'platform_api.operation_called'
+        AND jsonb_typeof(after_json) = 'string'`;
+    assert.equal(rawStrings.length, 1);
   });
 });

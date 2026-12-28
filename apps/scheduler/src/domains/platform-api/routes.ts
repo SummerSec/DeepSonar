@@ -369,19 +369,19 @@ async function recordPlatformApiCallAudit(entry: {
       : entry.statusCode === 403
         ? "denied"
         : "error";
-    const afterJson = JSON.stringify({
+    const afterPayload = {
       operation: entry.operation,
       status_code: entry.statusCode,
       read_only: entry.readOnly,
       duration_ms: Math.max(0, Math.round(entry.durationMs)),
-    });
+    };
     await sql`
       INSERT INTO audit_logs (
         actor_type, actor_id, action, project_id,
         resource_type, resource_id, after_json, result, error_code
       ) VALUES (
         'system', 'scheduler', ${PLATFORM_API_CALLED_ACTION}, ${entry.projectId},
-        'job', ${entry.jobId}, ${afterJson}::jsonb, ${result}, ${entry.errorCode ?? null}
+        'job', ${entry.jobId}, ${sql.json(afterPayload as never)}, ${result}, ${entry.errorCode ?? null}
       )`;
   } catch {
     // 审计写入失败不影响主 API 响应，也不破坏无 DB 的单元测试。

@@ -657,6 +657,50 @@ if (!testDatabaseUrl) {
       assert.equal(typeof denied.json().note, "string");
       assert.ok(denied.json().note.length > 0);
 
+      // #1915：经真实路由完成成功与受控拒绝后，验证 platform_api.operation_called 以 JSONB object 入库且可被单 Job 查询统计。
+      let auditRows: Array<{
+        result: string;
+        error_code: string | null;
+        typeof_after: string;
+        operation: string | null;
+        status_code: string | null;
+      }> = [];
+      for (let attempt = 0; attempt < 25; attempt += 1) {
+        auditRows = await sql<typeof auditRows>`
+          SELECT
+            result,
+            error_code,
+            jsonb_typeof(after_json) AS typeof_after,
+            after_json->>'operation' AS operation,
+            after_json->>'status_code' AS status_code
+          FROM audit_logs
+          WHERE project_id = ${projectId}
+            AND resource_type = 'job'
+            AND resource_id = ${jobId}
+            AND action = 'platform_api.operation_called'`;
+        if (auditRows.some((r) => r.result === "ok") && auditRows.some((r) => r.error_code === "OPERATION_NOT_ALLOWED")) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      assert.ok(auditRows.some((r) => r.result === "ok"), `expected ok platform_api audit row, got ${JSON.stringify(auditRows)}`);
+      assert.ok(
+        auditRows.some((r) => r.error_code === "OPERATION_NOT_ALLOWED" && r.status_code === "403"),
+        `expected 403 OPERATION_NOT_ALLOWED platform_api audit row, got ${JSON.stringify(auditRows)}`,
+      );
+      for (const row of auditRows) {
+        assert.equal(row.typeof_after, "object");
+        assert.ok(row.operation && row.operation.length > 0);
+      }
+      const { readJobSkillObservability } = await import("../project-knowledge/skill-observability.js");
+      const jobObs = await readJobSkillObservability(
+        sql,
+        { id: jobId, type: "audit", transcript_uri: null, agent_snapshot_json: snapshot },
+        projectId,
+      );
+      assert.ok(jobObs.platform_api_calls.length >= 2);
+      assert.ok(jobObs.platform_api_summary.some((item) => item.operation === "emit_finding" && item.denied_calls >= 1));
+
       await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${jobId}`;
       const terminal = await app.inject({ method: "GET", url: `${base}/capabilities`, headers: auth });
       assert.equal(terminal.statusCode, 409, terminal.payload);

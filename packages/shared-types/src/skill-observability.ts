@@ -258,5 +258,6 @@ export const JobSkillObservabilitySummarySchema = z.object({
   skill_records: z.array(JobSkillRecordSchema).default([]),
   platform_api_calls: z.array(JobPlatformApiCallSchema).default([]),
   platform_api_summary: z.array(PlatformApiOperationSummarySchema).default([]),
+  data_notes: z.array(z.string()).optional(),
 });
 export type JobSkillObservabilitySummary = z.infer<typeof JobSkillObservabilitySummarySchema>;

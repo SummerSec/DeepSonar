@@ -65,6 +65,7 @@ export function JobSkillObservabilitySection({
   const skillRecords: JobSkillRecord[] = summary.skill_records ?? [];
   const apiCalls: JobPlatformApiCall[] = summary.platform_api_calls ?? [];
   const apiSummary: PlatformApiOperationSummary[] = summary.platform_api_summary ?? [];
+  const dataNotes: string[] = summary.data_notes ?? [];
 
   const usedCount = skillRecords.length > 0
     ? skillRecords.filter((r) => r.pulled).length
@@ -76,6 +77,7 @@ export function JobSkillObservabilitySection({
     skillRecords.length === 0 &&
     apiCalls.length === 0 &&
     apiSummary.length === 0 &&
+    dataNotes.length === 0 &&
     summary.business_skill_dedup_records === 0 &&
     summary.pull_status !== "denied" &&
     summary.pull_status !== "failed";
@@ -94,11 +96,26 @@ export function JobSkillObservabilitySection({
           {searchedOnlyCount > 0 && (
             <span className="so-count-pill is-warn">搜中未用 {searchedOnlyCount} 个</span>
           )}
-          <span className="so-count-pill">
-            {totalApiCalls > 0 ? `已记录 API ${totalApiCalls} 次` : "暂无 API 记录"}
+          <span className={`so-count-pill${totalApiCalls === 0 && dataNotes.length > 0 ? " is-warn" : ""}`}>
+            {totalApiCalls > 0
+              ? `已记录 API ${totalApiCalls} 次`
+              : dataNotes.length > 0
+                ? "API 证据不完整"
+                : "暂无 API 记录"}
           </span>
         </div>
       </div>
+
+      {dataNotes.length > 0 && (
+        <div
+          className="mb-3 rounded-xl px-3 py-2 text-[11px] leading-relaxed"
+          style={{ color: "var(--warn, var(--text))", backgroundColor: "color-mix(in srgb, var(--warn, #d97706) 10%, transparent)" }}
+        >
+          {dataNotes.map((note) => (
+            <p key={note}>{note}</p>
+          ))}
+        </div>
+      )}
 
       {nothingHappened ? (
         <p className="text-[12px]" style={{ color: "var(--muted)" }}>
@@ -165,7 +182,9 @@ export function JobSkillObservabilitySection({
             </div>
             {apiSummary.length === 0 && apiCalls.length === 0 ? (
               <p className="text-[12px]" style={{ color: "var(--muted)" }}>
-                本次运行暂无平台 API 调用审计记录。
+                {dataNotes.length > 0
+                  ? "部分历史审计详情格式异常，当前证据不完整；未显示调用时无法确认实际调用情况。"
+                  : "本次运行暂无平台 API 调用审计记录。"}
               </p>
             ) : (
               <div className="space-y-2.5">
