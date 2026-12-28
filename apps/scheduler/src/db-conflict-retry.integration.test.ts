@@ -161,7 +161,7 @@ if (!testDatabaseUrl) {
         tasks.push(forwardCanvasEvent(rawNotice));
         tasks.push(ingestion.ingestEvent(sourceJobId, {
           v: 1,
-          event_id: `prog-${randomUUID()}`,
+          event_id: randomUUID(),
           type: "progress",
           payload: { message: `step-${i}` },
         }));
@@ -178,7 +178,7 @@ if (!testDatabaseUrl) {
         lifecycle.reapLeaseOrphans(),
         ingestion.ingestEvent(sourceJobId, {
           v: 1,
-          event_id: `prog-race-${randomUUID()}`,
+          event_id: randomUUID(),
           type: "progress",
           payload: { message: "late" },
         }),
