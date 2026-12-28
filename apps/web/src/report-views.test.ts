@@ -122,7 +122,7 @@ test("project reports page and task report tab consume the aggregation API", () 
   assert.match(list, /findingItemDeliverableStatus/);
   assert.match(list, /DELIVERABLE_STATUS_LABEL/);
   assert.doesNotMatch(list, /暂无 confirmed Finding 独立报告/);
-  assert.match(panel, /api\.projectReports\(projectId, \{ canvas_id: canvasId \}\)/);
+  assert.match(panel, /api\.projectReports\(projectId, \{ canvas_id: canvasId \}(?:, [^)]+)?\)/);
   assert.match(panel, /onOpenFinding/);
   assert.match(api, /\/projects\/\$\{projectId\}\/reports/);
 });

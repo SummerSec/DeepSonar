@@ -1,7 +1,21 @@
 import { FileText, RotateCw } from "kubai-icons-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, TaskReportUnavailableError, type ProjectFindingReportItem, type TaskReport, type TaskReportAvailability } from "./api";
+import { useOptionalAuth } from "./auth";
+import { getAuthGeneration } from "./auth-session";
+import { humanInterventionUiPrefUserKey } from "./human-messages";
 import { canAccessAnyScope } from "./permissions";
+import { startSequentialPolling } from "./polling";
+import {
+  WORKBENCH_POLL_INTERVAL_MS,
+  accessDeniedMessage,
+  fetchSharedProjectReports,
+  isAbortError,
+  isAccessDeniedError,
+  notifyProjectReportAccessDenied,
+  registerProjectReportConsumer,
+  reportPollScopeKey,
+} from "./workbench-report-polling";
 import { FindingReportList } from "./FindingReportList";
 import { TaskKnowledgeSection } from "./components/TaskKnowledgeSection";
 import { MarkdownView } from "./MarkdownView";
@@ -42,13 +56,16 @@ export function ReportPanel({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const selectedVersionIdRef = useRef<string | null>(null);
   selectedVersionIdRef.current = selectedVersionId;
+  const auth = useOptionalAuth();
+  const authScopeKey = `${humanInterventionUiPrefUserKey(auth?.me)}:${getAuthGeneration()}`;
+  const scopeKey = reportPollScopeKey(projectId, canvasId, authScopeKey);
   const guardRef = useRef<ReportPanelAsyncGuard | null>(null);
-  if (guardRef.current === null) guardRef.current = new ReportPanelAsyncGuard(canvasId);
+  if (guardRef.current === null) guardRef.current = new ReportPanelAsyncGuard(scopeKey);
   const guard = guardRef.current;
-  guard.update(canvasId, report?.id ?? null, report?.status ?? null);
+  guard.update(scopeKey, report?.id ?? null, report?.status ?? null);
 
   useLayoutEffect(() => {
-    guard.reactivate(canvasId, report?.id ?? null, report?.status ?? null);
+    guard.reactivate(scopeKey, report?.id ?? null, report?.status ?? null);
     return () => guard.dispose();
   }, [guard]);
 
@@ -62,8 +79,9 @@ export function ReportPanel({
     setRefreshing(false);
     setVersions([]);
     setSelectedVersionId(null);
+    selectedVersionIdRef.current = null;
     setFindingReports([]);
-  }, [canvasId]);
+  }, [projectId, canvasId, authScopeKey]);
 
   useEffect(() => {
     let alive = true;
@@ -81,44 +99,106 @@ export function ReportPanel({
 
   useEffect(() => {
     let stop = false;
-    const tick = async () => {
+    let denied = false;
+    let activeController: AbortController | null = null;
+    let stopPolling = () => {};
+
+    const stopAll = () => {
+      if (stop) return;
+      stop = true;
+      stopPolling();
+      activeController?.abort();
+      activeController = null;
+    };
+
+    const clearForAccessDenied = () => {
+      if (denied) return;
+      denied = true;
+      stopAll();
+      selectedVersionIdRef.current = null;
+      setReport(null);
+      setVersions([]);
+      setSelectedVersionId(null);
+      setFindingReports([]);
+      setMissing(null);
+      setLoading(false);
+      setError(accessDeniedMessage("report"));
+    };
+
+    const releaseScope = registerProjectReportConsumer(scopeKey, clearForAccessDenied);
+
+    stopPolling = startSequentialPolling(async () => {
+      if (stop) return;
+      const controller = new AbortController();
+      activeController = controller;
       const token = guard.beginPoll();
       try {
-        const aggregation = await api.projectReports(projectId, { canvas_id: canvasId });
-        if (stop || !guard.isCurrentPoll(token)) return;
+        const aggregation = await fetchSharedProjectReports({
+          projectId,
+          canvasId,
+          authScopeKey,
+          signal: controller.signal,
+          fetcher: (sharedSignal) => api.projectReports(projectId, { canvas_id: canvasId }, sharedSignal),
+        });
+        if (stop || controller.signal.aborted || !guard.isCurrentPoll(token)) return;
         const task = aggregation.tasks[0];
         const nextVersions = task?.task_reports ?? [];
-        setVersions(nextVersions);
-        setFindingReports(task?.finding_reports ?? []);
+        const nextFindingReports = task?.finding_reports ?? [];
         const selected = resolveSelectedTaskReport(nextVersions, selectedVersionIdRef.current);
-        setReport(selected);
         if (selected) {
+          setVersions(nextVersions);
+          setFindingReports(nextFindingReports);
+          setReport(selected);
           setMissing(null);
           setSelectedVersionId(selected.id);
+          setError(null);
+          setLoading(false);
         } else {
+          let nextMissing: TaskReportAvailability | null | "keep" = null;
+          let nextError: string | null = null;
           try {
-            await api.canvasReport(canvasId);
+            await api.canvasReport(canvasId, controller.signal);
+            if (stop || controller.signal.aborted) return;
           } catch (e) {
-            if (stop || !guard.isCurrentPoll(token)) return;
-            if (e instanceof TaskReportUnavailableError) setMissing(e.availability);
-            else setMissing(null);
+            if (stop || controller.signal.aborted || isAbortError(e)) return;
+            if (isAccessDeniedError(e)) {
+              notifyProjectReportAccessDenied(scopeKey, e);
+              clearForAccessDenied();
+              return;
+            }
+            if (e instanceof TaskReportUnavailableError) {
+              nextMissing = e.availability;
+            } else {
+              nextMissing = "keep";
+              nextError = e instanceof Error ? e.message : String(e);
+            }
           }
+          if (!guard.isCurrentPoll(token)) return;
+          setVersions(nextVersions);
+          setFindingReports(nextFindingReports);
+          setReport(null);
+          if (nextMissing !== "keep") setMissing(nextMissing);
+          setError(nextError);
+          setLoading(false);
+        }
+      } catch (e) {
+        if (stop || controller.signal.aborted || isAbortError(e) || !guard.isCurrentPoll(token)) return;
+        if (isAccessDeniedError(e)) {
+          clearForAccessDenied();
+          return;
         }
         setLoading(false);
-        setError(null);
-      } catch (e) {
-        if (stop || !guard.isCurrentPoll(token)) return;
-        setLoading(false);
-        setError(String(e));
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (activeController === controller) activeController = null;
       }
-    };
-    tick();
-    const t = setInterval(tick, 5000);
+    }, WORKBENCH_POLL_INTERVAL_MS);
+
     return () => {
-      stop = true;
-      clearInterval(t);
+      stopAll();
+      releaseScope();
     };
-  }, [canvasId, projectId, guard, reloadNonce]);
+  }, [canvasId, projectId, authScopeKey, scopeKey, guard, reloadNonce]);
 
   useEffect(() => {
     setReport(resolveSelectedTaskReport(versions, selectedVersionId));
@@ -375,7 +455,7 @@ export function ReportPanel({
             <h2 className="text-[15px] font-semibold" style={{ color: "var(--text)" }}>任务总报告</h2>
             {versionSwitcher}
           </div>
-          {error && report && (
+          {error && (report || findingReports.length > 0) && (
             <div className="rpt-alert is-danger mb-3">
               {error}
             </div>

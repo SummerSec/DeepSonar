@@ -107,6 +107,7 @@ export function TaskOverview({
   actions,
   trace,
   confirmedFindings,
+  reportError,
   onOpenFinding,
   onOpenAction,
   onOpenView,
@@ -116,6 +117,7 @@ export function TaskOverview({
   actions: readonly TaskAction[];
   trace: readonly TaskTraceEntry[];
   confirmedFindings: readonly FindingSummary[];
+  reportError?: string | null;
   onOpenFinding?: (findingId: string) => void;
   onOpenAction?: (action: TaskAction) => void;
   onOpenView?: (view: TaskWorkbenchView) => void;
@@ -414,6 +416,11 @@ export function TaskOverview({
                 </span>
               </div>
               <p className="text-[12px] leading-5 text-[var(--text-muted)]">{reportCopy.detail}</p>
+              {reportError && (
+                <p role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] leading-4 text-[var(--badge-failed)]">
+                  报告状态刷新失败：{reportError}
+                </p>
+              )}
             </div>
           </OverviewBlock>
         </div>
