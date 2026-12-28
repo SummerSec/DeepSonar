@@ -53,6 +53,8 @@ function normalizeInitialStatus(
   return "all";
 }
 
+const SKILL_BATCH_SIZE = 25;
+
 export function SkillObservabilityPanel({
   projectId,
   projectName,
@@ -86,6 +88,7 @@ export function SkillObservabilityPanel({
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>(() => normalizeInitialStatus(initialSignalFilter));
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
+  const [visibleSkillCount, setVisibleSkillCount] = useState(SKILL_BATCH_SIZE);
   const [expandedSelector, setExpandedSelector] = useState<string | null>(null);
   const seqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -94,6 +97,15 @@ export function SkillObservabilityPanel({
     setStatusFilter(normalizeInitialStatus(initialSignalFilter));
   }, [initialSignalFilter]);
 
+  useEffect(() => {
+    setVisibleSkillCount(SKILL_BATCH_SIZE);
+    setExpandedSelector(null);
+  }, [projectId, timeWindow, statusFilter, sourceFilter, query]);
+
+  const resetDetails = useCallback(() => {
+    setDetailsOpen(false);
+  }, []);
+
   const load = useCallback(async () => {
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -101,6 +113,7 @@ export function SkillObservabilityPanel({
     const seq = ++seqRef.current;
     // 同帧清空旧范围数据，杜绝切换项目或刷新时闪现旧值。
     setData(null);
+    resetDetails();
     setLoading(true);
     setForbidden(false);
     setUnavailable(false);
@@ -138,7 +151,7 @@ export function SkillObservabilityPanel({
         setLoading(false);
       }
     }
-  }, [projectId, timeWindow, loadFn, loadGlobalFn]);
+  }, [projectId, timeWindow, loadFn, loadGlobalFn, resetDetails]);
 
   useEffect(() => {
     void load();
@@ -257,8 +270,35 @@ export function SkillObservabilityPanel({
       )}
 
       {!forbidden && !unavailable && loading && !data && (
-        <div className="so-state" role="status">
-          正在加载技能观测统计…
+        <div className="so-body">
+          <div className="so-state" role="status">
+            正在加载技能观测统计…
+          </div>
+          <div className="so-funnel" role="region" aria-label="任务口径生效漏斗" aria-busy="true">
+            {["可调用任务", "目录发现", "已拉取任务", "反馈落地"].map((label) => (
+              <div key={label} className="so-funnel-step">
+                <span className="so-funnel-label">{label}</span>
+                <span className="so-funnel-value tabular-nums">—</span>
+                <span className="so-funnel-sub">加载中</span>
+              </div>
+            ))}
+          </div>
+          <div className="so-details-disclosure">
+            <button
+              type="button"
+              className="so-details-toggle"
+              aria-expanded={detailsOpen}
+              onClick={() => setDetailsOpen((prev) => !prev)}
+            >
+              <span>平台接口与统计明细</span>
+              <ChevronDown size={13} trigger="none" className={detailsOpen ? "rotate-180" : undefined} />
+            </button>
+            {detailsOpen && (
+              <div className="so-details-body">
+                <div className="so-state" role="status">核心统计就绪后自动展示明细</div>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -391,8 +431,11 @@ export function SkillObservabilityPanel({
             </div>
 
             {filteredSkills.length === 0 ? (
-              <div className="so-empty">当前筛选下无匹配 Skill</div>
+              <div className="so-empty">
+                {skillItems.length === 0 ? "当前范围暂无 Skill 记录" : "当前筛选下无匹配 Skill"}
+              </div>
             ) : (
+              <>
               <div className="so-table-wrap">
                 <table className="so-table">
                   <thead>
@@ -406,7 +449,7 @@ export function SkillObservabilityPanel({
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredSkills.map((item) => {
+                    {filteredSkills.slice(0, visibleSkillCount).map((item) => {
                       const sig = SIGNAL_META[item.optimization_signal];
                       const src = SOURCE_KIND_META[item.source_kind];
                       const expanded = expandedSelector === item.selector;
@@ -487,6 +530,25 @@ export function SkillObservabilityPanel({
                   </tbody>
                 </table>
               </div>
+              {filteredSkills.length > visibleSkillCount && (
+                <div className="flex flex-wrap items-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    className="so-refresh-btn"
+                    onClick={() => setVisibleSkillCount((prev) => prev + SKILL_BATCH_SIZE)}
+                  >
+                    显示更多（已显示 {Math.min(visibleSkillCount, filteredSkills.length)} / {filteredSkills.length} 项）
+                  </button>
+                  <button
+                    type="button"
+                    className="so-refresh-btn"
+                    onClick={() => setVisibleSkillCount(filteredSkills.length)}
+                  >
+                    展开全部
+                  </button>
+                </div>
+              )}
+              </>
             )}
           </section>
 

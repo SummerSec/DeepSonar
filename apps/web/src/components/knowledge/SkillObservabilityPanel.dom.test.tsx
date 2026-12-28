@@ -706,3 +706,95 @@ test("JobSkillObservabilitySection 区分不可用、无记录与已使用/搜�
   assert.match(emptyText, /暂无 Skill 或平台 API 审计记录。/u);
   assert.doesNotMatch(emptyText, /未调用 Skill 或平台 API/u);
 });
+
+test("#1944 SkillObservabilityPanel 支持首屏 4 步骨架、25 项分批展开与空目录区分", async (context) => {
+  const { dom, root, flush } = await withDom(context);
+  const { SkillObservabilityPanel } = await import("./SkillObservabilityPanel");
+
+  let resolveInitial!: (v: SkillObservabilitySummary) => void;
+  const manySkills = Array.from({ length: 32 }, (_, idx) => ({
+    selector: `official:skill-${idx + 1}`,
+    display_name: `技能项 ${idx + 1}`,
+    source_name: "Official",
+    source_kind: "external" as const,
+    search_hit_count: 1,
+    browse_hit_count: 1,
+    pull_count: idx < 5 ? 1 : 0,
+    dedup_pull_count: idx < 5 ? 1 : 0,
+    pull_count_source: "exact" as const,
+    pulled_jobs: idx < 5 ? 1 : 0,
+    searched_not_pulled_count: 0,
+    pull_denied_count: 0,
+    pull_failed_count: 0,
+    adopted_count: 0,
+    feedback_recorded_count: 0,
+    feedback_unhelpful_count: 0,
+    feedback_unrated_count: idx < 5 ? 1 : 0,
+    last_used_at: null,
+    optimization_signal: idx < 5 ? "healthy" as const : "unused_in_catalog" as const,
+  }));
+
+  await act(async () => {
+    root.render(
+      createElement(SkillObservabilityPanel, {
+        projectId: BASE_SUMMARY.project_id,
+        loadFn: () => new Promise<SkillObservabilitySummary>((resolve) => { resolveInitial = resolve; }),
+      }),
+    );
+  });
+
+  // 首屏加载中保留 4 步漏斗骨架与提示，不得展示假零
+  const loadingText = dom.window.document.body.textContent ?? "";
+  assert.match(loadingText, /正在加载技能观测统计…/u);
+  assert.equal(dom.window.document.querySelectorAll(".so-funnel-step").length, 4);
+  assert.match(loadingText, /—/u);
+
+  await act(async () => {
+    resolveInitial({ ...BASE_SUMMARY, skill_items: manySkills, data_notes: ["口径说明示例"] });
+  });
+  await flush();
+
+  // 默认只显示 25 条，支持加载更多/展开全部
+  assert.equal(dom.window.document.querySelectorAll("tr.so-skill-row").length, 25);
+  const showMoreBtn = [...dom.window.document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+    (b.textContent ?? "").includes("显示更多（已显示 25 / 32 项）"),
+  );
+  assert.ok(showMoreBtn);
+  await act(async () => { showMoreBtn.click(); });
+  assert.equal(dom.window.document.querySelectorAll("tr.so-skill-row").length, 32);
+
+  // 折叠明细默认收起，展开后可见统计口径
+  assert.doesNotMatch(dom.window.document.body.textContent ?? "", /口径说明示例/u);
+  const toggleBtn = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleBtn);
+  await act(async () => { toggleBtn.click(); });
+  assert.match(dom.window.document.body.textContent ?? "", /口径说明示例/u);
+
+  // 空目录文案区分于空筛选，刷新时 403 清空旧内容
+  await act(async () => {
+    root.render(
+      createElement(SkillObservabilityPanel, {
+        projectId: BASE_SUMMARY.project_id,
+        refreshKey: 1,
+        loadFn: async () => ({ ...BASE_SUMMARY, skill_items: [] }),
+      }),
+    );
+  });
+  await flush();
+  assert.match(dom.window.document.body.textContent ?? "", /当前范围暂无 Skill 记录/u);
+
+  await act(async () => {
+    root.render(
+      createElement(SkillObservabilityPanel, {
+        projectId: BASE_SUMMARY.project_id,
+        refreshKey: 2,
+        loadFn: async () => {
+          throw new SkillObservabilityHttpError(403, "DENIED", "forbidden");
+        },
+      }),
+    );
+  });
+  await flush();
+  assert.match(dom.window.document.body.textContent ?? "", /无权查看项目技能统计/u);
+  assert.doesNotMatch(dom.window.document.body.textContent ?? "", /当前范围暂无 Skill 记录/u);
+});

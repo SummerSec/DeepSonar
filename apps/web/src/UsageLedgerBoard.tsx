@@ -1,9 +1,10 @@
 import { CaretDown } from "@phosphor-icons/react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, type DashboardUsage, type JobUsageSummary, type UsagePeriod } from "./api";
 import { useAuth } from "./auth";
 import { getAuthGeneration } from "./auth-session";
+import { ApiRequestError } from "./login-error";
 import { canAccessAnyScope } from "./permissions";
 import { formatTrendDay } from "./dashboard-overview";
 import { humanInterventionUiPrefUserKey } from "./human-messages";
@@ -148,6 +149,15 @@ export function UsageLedgerBoard(props: UsageBoardProps) {
   return <UsageBoardContent key={key} {...props} userKey={userKey} canReadTasks={canReadTasks} />;
 }
 
+function isUsageAccessDenied(cause: unknown): boolean {
+  if (cause instanceof ApiRequestError) return cause.status === 401 || cause.status === 403;
+  if (typeof cause === "object" && cause !== null && "status" in cause) {
+    const status = (cause as { status?: unknown }).status;
+    return status === 401 || status === 403;
+  }
+  return false;
+}
+
 function UsageBoardContent({ scope = "global", projectId, canvasId, userKey, canReadTasks }:
   UsageBoardProps & { userKey: string; canReadTasks: boolean }) {
   const pageKey = usageLedgerPageKey(scope, projectId, canvasId);
@@ -157,7 +167,11 @@ function UsageBoardContent({ scope = "global", projectId, canvasId, userKey, can
   const [customTo, setCustomTo] = useState(initialCustom.to);
   const [usage, setUsage] = useState<DashboardUsage | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [accessDenied, setAccessDenied] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const fetchedSignatureRef = useRef<string | null>(null);
   const [collapsed, setCollapsed] = useState(() => readUsageLedgerCollapsed(userKey, pageKey));
   const [breakdownTab, setBreakdownTab] = useState<"projects" | "tasks" | "models" | "unconfirmed">(
     scope === "global" ? "projects" : scope === "project" ? "tasks" : "models",
@@ -169,10 +183,35 @@ function UsageBoardContent({ scope = "global", projectId, canvasId, userKey, can
     writeUsageLedgerCollapsed(userKey, pageKey, next);
   }
 
+  const invalidCustom = period === "custom" && (!customFrom || !customTo || customFrom > customTo);
+  const queryKey = JSON.stringify([period, period === "custom" ? customFrom : "", period === "custom" ? customTo : "", projectId ?? "", canvasId ?? ""]);
+  const requestSignature = `${queryKey}#${retryNonce}`;
+
   useEffect(() => {
-    if (period === "custom" && (!customFrom || !customTo || customFrom > customTo)) {
+    if (invalidCustom) {
+      fetchedSignatureRef.current = null;
       setUsage(null);
+      setLoadedQueryKey(null);
+      setAccessDenied(false);
       setError(customFrom && customTo ? "开始日期不能晚于结束日期" : "请选择开始与结束日期");
+      setLoading(false);
+      return;
+    }
+    if (fetchedSignatureRef.current !== requestSignature) {
+      setUsage(null);
+      setLoadedQueryKey(null);
+      setError(null);
+      setAccessDenied(false);
+    }
+    // 折叠态不提前发出账本汇总请求，展开后再按当前查询范围读取。
+    if (collapsed) {
+      if (fetchedSignatureRef.current && !fetchedSignatureRef.current.startsWith(`${queryKey}#`)) {
+        fetchedSignatureRef.current = null;
+      }
+      setLoading(false);
+      return;
+    }
+    if (fetchedSignatureRef.current === requestSignature) {
       setLoading(false);
       return;
     }
@@ -181,28 +220,46 @@ function UsageBoardContent({ scope = "global", projectId, canvasId, userKey, can
       ? { period, from: customFrom, to: customTo, project_id: projectId, canvas_id: canvasId }
       : { period, project_id: projectId, canvas_id: canvasId };
     setUsage(null);
+    setLoadedQueryKey(null);
     setError(null);
+    setAccessDenied(false);
     setLoading(true);
     api.dashboardUsage(query)
       .then((board) => {
         if (stop) return;
+        fetchedSignatureRef.current = requestSignature;
         setUsage(board);
+        setLoadedQueryKey(queryKey);
         setError(null);
+        setAccessDenied(false);
         setLoading(false);
       })
       .catch((cause) => {
         if (stop) return;
-        setError(cause instanceof Error ? cause.message : String(cause));
+        fetchedSignatureRef.current = null;
+        setUsage(null);
+        setLoadedQueryKey(null);
+        if (isUsageAccessDenied(cause)) {
+          setAccessDenied(true);
+          setError("无权查看该范围的用量账本。");
+        } else {
+          setAccessDenied(false);
+          setError(cause instanceof Error ? cause.message : String(cause));
+        }
         setLoading(false);
       });
     return () => { stop = true; };
-  }, [period, customFrom, customTo, projectId, canvasId]);
+  }, [collapsed, invalidCustom, queryKey, requestSignature, period, customFrom, customTo, projectId, canvasId]);
 
   const peak = Math.max(1, ...(usage?.series.map((day) => day.total_tokens) ?? [0]));
   const taskDetailsVisible = canReadTasks && usage?.task_details_visible === true;
   const mainWorkload = usage?.workloads.main;
   const memoryWorkload = usage?.workloads.observational_memory;
   const title = scope === "task" ? "本任务用量账本" : scope === "project" ? "项目账本" : "用量账本";
+
+  if (accessDenied) {
+    return <p className="usage-ledger__note">无权查看该范围的用量账本。</p>;
+  }
 
   return (
     <section className={`usage-ledger surface-shell${collapsed ? " is-collapsed" : ""}`}>
@@ -243,9 +300,9 @@ function UsageBoardContent({ scope = "global", projectId, canvasId, userKey, can
 
         {collapsed ? (
           <p className="usage-ledger__note">
-            {usage
+            {usage && loadedQueryKey === queryKey
               ? `${usage.totals.requests} 请求 · 本期未确认 ${usage.totals.unknown + usage.totals.not_reported} 笔 · 已记录 ${formatTokenCount(usage.totals.total_tokens)} tokens · 主任务 ${formatTokenCount(usage.workloads.main.total_tokens)} · 记忆后台 ${formatTokenCount(usage.workloads.observational_memory.total_tokens)}`
-              : loading ? "正在汇总账本…" : error ?? "账本已收起"}
+              : loading ? "正在汇总账本…" : error ?? "账本已收起 · 展开后加载用量明细"}
           </p>
         ) : (
           <>
@@ -263,7 +320,20 @@ function UsageBoardContent({ scope = "global", projectId, canvasId, userKey, can
               </div>
             )}
 
-            {error && <p className="usage-ledger__error">{error}</p>}
+            {error && (
+              <div className="usage-ledger__error flex flex-wrap items-center gap-3" role="alert">
+                <span>{error}</span>
+                {!invalidCustom && (
+                  <button
+                    type="button"
+                    className="usage-ledger__toggle"
+                    onClick={() => setRetryNonce((prev) => prev + 1)}
+                  >
+                    重试
+                  </button>
+                )}
+              </div>
+            )}
             {loading && !usage && <p className="usage-ledger__note">正在汇总账本…</p>}
 
             {usage && (

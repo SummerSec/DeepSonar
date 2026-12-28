@@ -72,7 +72,20 @@ export function DashboardSkillSummaryCard({
     );
   }
 
-  if (!data) return null;
+  if (!data) {
+    return (
+      <section className="theme-surface ds-skill-card" aria-label="全局 Skill 态势" aria-busy="true">
+        <div className="ds-skill-card-head">
+          <h2 className="ds-skill-card-title">全局 Skill 态势</h2>
+          <Link to="/agents?tab=observability" className="ds-sb-inline-link group">
+            <span>查看明细</span>
+            <ArrowRight size={13} trigger="auto" className="transition-transform group-hover:translate-x-0.5" />
+          </Link>
+        </div>
+        <p className="ds-skill-card-empty" role="status">正在加载全局 Skill 态势…</p>
+      </section>
+    );
+  }
 
   const { project_scope_summary: scope, job_counts: jobs, project_summaries: projects, skill_items: skills } = data;
   const obsJobs = jobs.observed_group_jobs;

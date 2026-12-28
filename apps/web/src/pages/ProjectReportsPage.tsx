@@ -1,7 +1,9 @@
 import { ChevronRight, Download, Eye, FileText, Layers, RotateCw, Search } from "kubai-icons-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { api, type ProjectReportAggregation, type ListTimeRange } from "../api";
+import { ApiRequestError } from "../login-error";
+import { startSequentialPolling } from "../polling";
 import { ProjectDateFilter } from "../components/ProjectDateFilter";
 import { ReportAttentionToolbar, ReportFoldedBuckets } from "../components/ReportAttentionSummaryBar";
 import { ReportContent } from "../components/ReportContent";
@@ -113,17 +115,33 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
   return embedded ? body : <div className="page-scroll">{body}</div>;
 }
 
+const REPORTS_PAGE_SIZE = 20;
+
+function isReportsAccessDenied(err: unknown): boolean {
+  if (err instanceof ApiRequestError) return err.status === 401 || err.status === 403;
+  if (typeof err === "object" && err !== null && "status" in err) {
+    const status = (err as { status?: unknown }).status;
+    return status === 401 || status === 403;
+  }
+  return false;
+}
+
 function ReportResults({ projectId, range }: { projectId: string; range?: ListTimeRange }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const urlState = useMemo(() => readReportUrlState(searchParams), [searchParams]);
   const [readingId, setReadingId] = useState<string | null>(null);
   const [data, setData] = useState<ProjectReportAggregation | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [accessDenied, setAccessDenied] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [keyword, setKeyword] = useState("");
   const { viewMode: attentionView, statusFilter, kindFilter, layoutMode: viewMode, expandedBuckets } = urlState;
+  const [visibleLimit, setVisibleLimit] = useState(REPORTS_PAGE_SIZE);
+  const seqRef = useRef(0);
+  const controllerRef = useRef<AbortController | null>(null);
+  const stopPollingRef = useRef<(() => void) | null>(null);
   const expandedTaskIds = defaultExpandedTaskIds(data?.tasks ?? []);
 
   const updateUrl = (patch: Parameters<typeof applyReportUrlState>[1]) => {
@@ -141,34 +159,52 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
   };
 
   useEffect(() => {
-    let stop = false;
-    let inFlight = false;
-    const tick = () => {
-      if (inFlight) return;
-      inFlight = true;
-      api.projectReports(projectId, { range })
-        .then((next) => {
-          if (stop) return;
-          setData(next);
-          setError(null);
-          setLoading(false);
-        })
-        .catch((e) => {
-          if (stop) return;
-          setError(String(e));
+    setVisibleLimit(REPORTS_PAGE_SIZE);
+  }, [projectId, range, statusFilter, kindFilter, keyword, attentionView]);
+
+  const loadReports = useCallback(() => {
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    const seq = ++seqRef.current;
+    return api.projectReports(projectId, { range }, controller.signal)
+      .then((next) => {
+        if (controller.signal.aborted || seq !== seqRef.current) return;
+        setAccessDenied(false);
+        setData(next);
+        setError(null);
+        setLoading(false);
+      })
+      .catch((e) => {
+        if (controller.signal.aborted || seq !== seqRef.current) return;
+        if (isReportsAccessDenied(e)) {
+          stopPollingRef.current?.();
+          stopPollingRef.current = null;
+          seqRef.current += 1;
           setData(null);
           setReadingId(null);
+          setAccessDenied(true);
+          setError("无权查看项目报告");
           setLoading(false);
-        })
-        .finally(() => { inFlight = false; });
-    };
-    tick();
-    const timer = window.setInterval(tick, 8000);
-    return () => {
-      stop = true;
-      window.clearInterval(timer);
-    };
+          return;
+        }
+        setAccessDenied(false);
+        setError(String(e));
+        setData(null);
+        setLoading(false);
+      });
   }, [projectId, range]);
+
+  useEffect(() => {
+    const stopPolling = startSequentialPolling(loadReports, 8000);
+    stopPollingRef.current = stopPolling;
+    return () => {
+      stopPollingRef.current?.();
+      stopPollingRef.current = null;
+      seqRef.current += 1;
+      controllerRef.current?.abort();
+    };
+  }, [loadReports]);
 
   const deliverables = useMemo(
     () => {
@@ -268,58 +304,78 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
     setStatusFilter(statusFilter === key ? "all" : key);
   };
   const renderDeliverableList = (rows: readonly ReportDeliverable[]) => (
-    <ul className="rpt-list">
-      {rows.map((row) => {
-        const isReading = Boolean(readingId && readingId === row.reportId);
-        const metaParts = [
-          row.kind === "task_report" && row.title === row.task.title ? null : row.task.title,
-          row.summary,
-          row.version != null ? `v${row.version}` : null,
-          range && row.generatedAt ? `生成 ${formatTime(row.generatedAt)}` : null,
-          !range && row.evidenceSnapshotAt ? `更新 ${formatTime(row.evidenceSnapshotAt)}` : null,
-        ].filter(Boolean);
-        return (
-          <li key={row.id} className={`rpt-row ${isReading ? "is-expanded" : ""}`}>
-            <div className="rpt-row-main">
-              <div className="rpt-row-leading">
-                <span className={`rpt-kind-pill ${row.kind === "finding_report" ? "is-finding" : ""}`}>
-                  <FileText size={13} trigger="none" />
-                  {DELIVERABLE_KIND_LABEL[row.kind]}
-                </span>
-                {row.severity && <SeverityBadge severity={row.severity} />}
+    <>
+      <ul className="rpt-list">
+        {rows.slice(0, visibleLimit).map((row) => {
+          const isReading = Boolean(readingId && readingId === row.reportId);
+          const metaParts = [
+            row.kind === "task_report" && row.title === row.task.title ? null : row.task.title,
+            row.summary,
+            row.version != null ? `v${row.version}` : null,
+            range && row.generatedAt ? `生成 ${formatTime(row.generatedAt)}` : null,
+            !range && row.evidenceSnapshotAt ? `更新 ${formatTime(row.evidenceSnapshotAt)}` : null,
+          ].filter(Boolean);
+          return (
+            <li key={row.id} className={`rpt-row ${isReading ? "is-expanded" : ""}`}>
+              <div className="rpt-row-main">
+                <div className="rpt-row-leading">
+                  <span className={`rpt-kind-pill ${row.kind === "finding_report" ? "is-finding" : ""}`}>
+                    <FileText size={13} trigger="none" />
+                    {DELIVERABLE_KIND_LABEL[row.kind]}
+                  </span>
+                  {row.severity && <SeverityBadge severity={row.severity} />}
+                </div>
+                <div className="rpt-row-body">
+                  <div className="rpt-row-title">{row.title}</div>
+                  {metaParts.length > 0 && (
+                    <div className="rpt-row-meta">{metaParts.join(" · ")}</div>
+                  )}
+                </div>
+                <div className="rpt-row-trailing">
+                  {!range && <StatusBadge status={row.status} />}
+                  <DeliverableActions
+                    row={row}
+                    busy={busyId === row.id}
+                    reading={isReading}
+                    isHistory={Boolean(range)}
+                    onRead={row.reportId ? () => setReadingId(isReading ? null : row.reportId) : undefined}
+                    onAction={(item, action) => void runAction(item, action)}
+                  />
+                </div>
               </div>
-              <div className="rpt-row-body">
-                <div className="rpt-row-title">{row.title}</div>
-                {metaParts.length > 0 && (
-                  <div className="rpt-row-meta">{metaParts.join(" · ")}</div>
-                )}
-              </div>
-              <div className="rpt-row-trailing">
-                {!range && <StatusBadge status={row.status} />}
-                <DeliverableActions
-                  row={row}
-                  busy={busyId === row.id}
-                  reading={isReading}
-                  isHistory={Boolean(range)}
-                  onRead={row.reportId ? () => setReadingId(isReading ? null : row.reportId) : undefined}
-                  onAction={(item, action) => void runAction(item, action)}
-                />
-              </div>
-            </div>
-            {isReading && readingId && (
-              <div className="rpt-reader">
-                <ReportContent
-                  reportId={readingId}
-                  reportKind={row.kind}
-                  snapshotAt={row.generatedAt ?? row.evidenceSnapshotAt}
-                  findingDispositions={row.kind === "task_report" ? taskDispositionsByCanvas.get(row.task.canvasId) : undefined}
-                />
-              </div>
-            )}
-          </li>
-        );
-      })}
-    </ul>
+              {isReading && readingId && (
+                <div className="rpt-reader">
+                  <ReportContent
+                    reportId={readingId}
+                    reportKind={row.kind}
+                    snapshotAt={row.generatedAt ?? row.evidenceSnapshotAt}
+                    findingDispositions={row.kind === "task_report" ? taskDispositionsByCanvas.get(row.task.canvasId) : undefined}
+                  />
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {rows.length > visibleLimit && (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="rpt-action-btn"
+            onClick={() => setVisibleLimit((prev) => prev + REPORTS_PAGE_SIZE)}
+          >
+            加载更多（已显示 {Math.min(visibleLimit, rows.length)} / {rows.length} 份）
+          </button>
+          <button
+            type="button"
+            className="rpt-action-btn"
+            onClick={() => setVisibleLimit(rows.length)}
+          >
+            显示全部 {rows.length} 份
+          </button>
+        </div>
+      )}
+    </>
   );
 
   return (
@@ -414,6 +470,8 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
 
       {workbench === "loading" ? (
         <EmptyState title={PROJECT_REPORTS_EMPTY.loading.title} />
+      ) : accessDenied ? (
+        <EmptyState title="无权查看项目报告" />
       ) : range && !error && !deliverables.length ? (
         <EmptyState title="当前时间范围内没有生成的报告" hint="选择「全部时间」可查看所有生成状态。" />
       ) : workbench === "no_tasks" ? (
