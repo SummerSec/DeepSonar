@@ -19,6 +19,9 @@ if (!testDatabaseUrl) {
       skip: "未指定 TEST_DATABASE_URL，拒绝使用默认数据库",
     }, () => {});
   }
+  test("#1916 dashboard/list/detail parity for paused, pausing, and stale phases (set TEST_DATABASE_URL to run)", {
+    skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
+  }, () => {});
 } else {
   test("GET /dashboard/overview returns P0 totals from the live tables", async (t) => {
     process.env.DATABASE_URL = testDatabaseUrl;
@@ -317,6 +320,205 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM jobs WHERE project_id=ANY(${projects}::uuid[])`;
       await sql`DELETE FROM canvases WHERE project_id=ANY(${projects}::uuid[])`;
       await deleteProjectsLeavingAuditShells(sql, projects);
+      await app.close();
+    }
+  });
+
+  test("#1916 dashboard/list/detail parity for paused, pausing, and stale phases", async () => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    const [{ default: Fastify }, { default: websocket }, { migrate, sql }, { registerRoutes }, { generateToken }] = await Promise.all([
+      import("fastify"),
+      import("@fastify/websocket"),
+      import("../../db.js"),
+      import("../../routes.js"),
+      import("../../auth.js"),
+    ]);
+    await migrate();
+    const app = Fastify({ logger: false });
+    await app.register(websocket);
+    registerRoutes(app);
+    await app.ready();
+
+    const projectId = randomUUID();
+    const token = generateToken();
+    const createdCanvasIds: string[] = [];
+    const read = async (url: string) => {
+      const response = await app.inject({
+        method: "GET",
+        url,
+        headers: { authorization: `Bearer ${token.plaintext}` },
+      });
+      assert.equal(response.statusCode, 200, `${url}: ${response.payload}`);
+      return response.json();
+    };
+
+    try {
+      await sql`INSERT INTO projects (id, name, status) VALUES (${projectId}, 'parity-1916', 'active')`;
+      await sql`INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+        VALUES ('只读对账-1916', ${projectId}, ${token.prefix}, ${token.hash}, ${["projects:read", "tasks:read"]})`;
+
+      const fixtures: Array<{
+        key: string;
+        target: { execution_control?: { paused: boolean }; schedule?: { start_at: string } };
+        rootStatus: string | null;
+        reportStatus: string | null;
+        jobs: Array<{ status: string; started: boolean; finished: boolean }>;
+        expectedExecutionState: "paused" | "pausing" | "running";
+        expectedExecutionActive: number;
+        expectedPending: number;
+      }> = [
+        {
+          key: "paused-pending",
+          target: { execution_control: { paused: true } },
+          rootStatus: "active",
+          reportStatus: null,
+          jobs: [{ status: "pending", started: false, finished: false }],
+          expectedExecutionState: "paused",
+          expectedExecutionActive: 0,
+          expectedPending: 1,
+        },
+        {
+          key: "paused-empty",
+          target: { execution_control: { paused: true } },
+          rootStatus: null,
+          reportStatus: null,
+          jobs: [],
+          expectedExecutionState: "paused",
+          expectedExecutionActive: 0,
+          expectedPending: 0,
+        },
+        {
+          key: "pausing-waiting-human",
+          target: { execution_control: { paused: true } },
+          rootStatus: "active",
+          reportStatus: null,
+          jobs: [{ status: "waiting_human", started: true, finished: false }],
+          expectedExecutionState: "pausing",
+          expectedExecutionActive: 1,
+          expectedPending: 0,
+        },
+        {
+          key: "pausing-parallel-drain",
+          target: { execution_control: { paused: true } },
+          rootStatus: "active",
+          reportStatus: null,
+          jobs: [
+            { status: "running", started: true, finished: false },
+            { status: "pending", started: false, finished: false },
+          ],
+          expectedExecutionState: "pausing",
+          expectedExecutionActive: 1,
+          expectedPending: 1,
+        },
+        {
+          key: "failed-stale-generating",
+          target: {},
+          rootStatus: "active",
+          reportStatus: "generating",
+          jobs: [{ status: "failed", started: true, finished: true }],
+          expectedExecutionState: "running",
+          expectedExecutionActive: 0,
+          expectedPending: 0,
+        },
+        {
+          key: "succeeded-stale-analysis-complete",
+          target: {},
+          rootStatus: "analysis_complete",
+          reportStatus: null,
+          jobs: [{ status: "succeeded", started: true, finished: true }],
+          expectedExecutionState: "running",
+          expectedExecutionActive: 0,
+          expectedPending: 0,
+        },
+        {
+          key: "completed-report",
+          target: {},
+          rootStatus: "active",
+          reportStatus: "succeeded",
+          jobs: [{ status: "succeeded", started: true, finished: true }],
+          expectedExecutionState: "running",
+          expectedExecutionActive: 0,
+          expectedPending: 0,
+        },
+        {
+          key: "scheduled-waiting",
+          target: { schedule: { start_at: "2099-01-01T00:00:00.000Z" } },
+          rootStatus: "pending",
+          reportStatus: null,
+          jobs: [{ status: "pending", started: false, finished: false }],
+          expectedExecutionState: "running",
+          expectedExecutionActive: 0,
+          expectedPending: 1,
+        },
+        {
+          key: "cancelled-started",
+          target: {},
+          rootStatus: "active",
+          reportStatus: null,
+          jobs: [{ status: "cancelled", started: true, finished: true }],
+          expectedExecutionState: "running",
+          expectedExecutionActive: 0,
+          expectedPending: 0,
+        },
+      ];
+
+      const canvasByKey = new Map<string, string>();
+      for (const fixture of fixtures) {
+        const canvasId = randomUUID();
+        createdCanvasIds.push(canvasId);
+        canvasByKey.set(fixture.key, canvasId);
+        await sql`INSERT INTO canvases (id, project_id, title, target_json)
+          VALUES (${canvasId}, ${projectId}, ${fixture.key}, ${sql.json(fixture.target)})`;
+        if (fixture.rootStatus) {
+          await sql`INSERT INTO canvas_nodes (canvas_id, node_type, title, status)
+            VALUES (${canvasId}, 'root', ${fixture.key}, ${fixture.rootStatus})`;
+        }
+        if (fixture.reportStatus) {
+          await sql`INSERT INTO canvas_nodes (canvas_id, node_type, title, status)
+            VALUES (${canvasId}, 'report', ${fixture.key}, ${fixture.reportStatus})`;
+        }
+        for (const job of fixture.jobs) {
+          await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, created_at, started_at, finished_at)
+            VALUES (${randomUUID()}, ${projectId}, ${canvasId}, 'analyze', ${job.status}, ${sql.json({})},
+              '2026-12-20T10:00:00Z', ${job.started ? "2026-12-20T10:01:00Z" : null},
+              ${job.finished ? "2026-12-20T10:05:00Z" : null})`;
+        }
+      }
+
+      const list = await read(`/projects/${projectId}/canvases`) as Array<Record<string, unknown>>;
+      for (const fixture of fixtures) {
+        const canvasId = canvasByKey.get(fixture.key)!;
+        const listItem = list.find((row) => row.id === canvasId);
+        assert.ok(listItem, `${fixture.key} missing from list`);
+        const detail = (await read(`/canvases/${canvasId}`)).canvas as Record<string, unknown>;
+        for (const row of [listItem, detail]) {
+          assert.equal(row.execution_state, fixture.expectedExecutionState, `${fixture.key} execution_state`);
+          assert.equal(row.execution_active_count, fixture.expectedExecutionActive, `${fixture.key} execution_active_count`);
+          assert.equal(row.pending_count, fixture.expectedPending, `${fixture.key} pending_count`);
+          assert.equal(row.active_count, fixture.expectedExecutionActive + fixture.expectedPending, `${fixture.key} active_count`);
+        }
+      }
+
+      const overview = await read("/dashboard/overview") as import("./overview.js").DashboardOverview;
+      assert.equal(overview.totals.tasks, fixtures.length);
+      const taskBuckets = Object.fromEntries(
+        overview.distributions.tasks.filter((bucket) => bucket.count > 0).map((bucket) => [bucket.key, bucket.count]),
+      );
+      assert.deepEqual(taskBuckets, {
+        paused: 2,
+        pausing: 2,
+        running: 1,
+        failed: 1,
+        unfinished: 1,
+        completed: 1,
+        idle: 1,
+      });
+    } finally {
+      await sql`DELETE FROM api_tokens WHERE project_id = ${projectId}`;
+      await sql`DELETE FROM canvas_nodes WHERE canvas_id = ANY(${createdCanvasIds}::text[])`;
+      await sql`DELETE FROM jobs WHERE project_id = ${projectId}`;
+      await sql`DELETE FROM canvases WHERE project_id = ${projectId}`;
+      await deleteProjectsLeavingAuditShells(sql, [projectId]);
       await app.close();
     }
   });

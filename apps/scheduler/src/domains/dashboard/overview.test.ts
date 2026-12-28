@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { projectTaskExecution } from "../../task-execution-control.js";
 import {
   buildDashboardOverview,
   classifyDashboardTask,
@@ -25,6 +26,7 @@ function task(overrides: Partial<DashboardTaskRow> = {}): DashboardTaskRow {
     ended_at: null,
     job_count: 1,
     active_count: 1,
+    execution_active_count: 1,
     root_status: "running",
     report_status: null,
     last_terminal_job_status: null,
@@ -101,6 +103,7 @@ test("task classification follows active_count and does not treat last job succe
   }), NOW), "idle");
   assert.equal(classifyDashboardTask(task({
     active_count: 0,
+    execution_active_count: 0,
     target_json: { execution_control: { paused: true } },
   }), NOW), "paused");
 });
@@ -171,6 +174,7 @@ test("overview aggregates totals, 7-day trend, top projects, and recent activity
 test("#1821 dashboard task classification matches web lifecycle for started abnormal terminal jobs and negative cases", () => {
   const startedTerminal = {
     active_count: 0,
+    execution_active_count: 0,
     job_count: 1,
     started_at: "2026-08-19T02:10:00.000Z",
     ended_at: "2026-08-19T03:00:00.000Z",
@@ -188,4 +192,208 @@ test("#1821 dashboard task classification matches web lifecycle for started abno
   assert.equal(classifyDashboardTask(task({ ...startedTerminal, root_status: "succeeded", last_terminal_job_status: "orphan" }), NOW), "completed");
   assert.equal(classifyDashboardTask(task({ ...startedTerminal, target_json: { execution_control: { paused: true } }, last_terminal_job_status: "failed" }), NOW), "paused");
   assert.equal(classifyDashboardTask(task({ ...startedTerminal, active_count: 1, ended_at: null, last_terminal_job_status: "failed" }), NOW), "running");
+});
+
+test("#1916 dashboard task classification aligns pause drain and stale phase precedence with task list/detail", () => {
+  const pausedTarget = { execution_control: { paused: true } };
+  const endedBase = {
+    active_count: 0,
+    execution_active_count: 0,
+    job_count: 1,
+    started_at: "2026-08-19T02:10:00.000Z",
+    ended_at: "2026-08-19T03:00:00.000Z",
+    root_status: "active",
+    report_status: null,
+    last_terminal_job_status: null,
+  };
+
+  const cases: Array<{
+    name: string;
+    row: Partial<DashboardTaskRow>;
+    expectedDashboard: string;
+    expectedExecutionState: "running" | "pausing" | "paused";
+  }> = [
+    {
+      name: "paused + pending=1, execution_active_count=0",
+      row: {
+        active_count: 1,
+        execution_active_count: 0,
+        started_at: null,
+        ended_at: null,
+        target_json: pausedTarget,
+      },
+      expectedDashboard: "paused",
+      expectedExecutionState: "paused",
+    },
+    {
+      name: "paused + pending=0, execution_active_count=0",
+      row: {
+        active_count: 0,
+        execution_active_count: 0,
+        job_count: 0,
+        started_at: null,
+        ended_at: null,
+        root_status: null,
+        target_json: pausedTarget,
+      },
+      expectedDashboard: "paused",
+      expectedExecutionState: "paused",
+    },
+    {
+      name: "paused + waiting_human=1 (execution_active_count=1)",
+      row: {
+        active_count: 1,
+        execution_active_count: 1,
+        ended_at: null,
+        target_json: pausedTarget,
+      },
+      expectedDashboard: "pausing",
+      expectedExecutionState: "pausing",
+    },
+    {
+      name: "parallel drain: paused + pending=2, execution_active_count=1",
+      row: {
+        job_count: 3,
+        active_count: 3,
+        execution_active_count: 1,
+        ended_at: null,
+        target_json: pausedTarget,
+      },
+      expectedDashboard: "pausing",
+      expectedExecutionState: "pausing",
+    },
+    {
+      name: "failed + stale report_status=generating",
+      row: {
+        ...endedBase,
+        report_status: "generating",
+        last_terminal_job_status: "failed",
+      },
+      expectedDashboard: "failed",
+      expectedExecutionState: "running",
+    },
+    {
+      name: "failed + stale report_status=pending",
+      row: {
+        ...endedBase,
+        report_status: "pending",
+        last_terminal_job_status: "failed",
+      },
+      expectedDashboard: "failed",
+      expectedExecutionState: "running",
+    },
+    {
+      name: "failed + stale root_status=reporting",
+      row: {
+        ...endedBase,
+        root_status: "reporting",
+        last_terminal_job_status: "failed",
+      },
+      expectedDashboard: "failed",
+      expectedExecutionState: "running",
+    },
+    {
+      name: "succeeded + stale root_status=analysis_complete + no report",
+      row: {
+        ...endedBase,
+        root_status: "analysis_complete",
+        report_status: null,
+        last_terminal_job_status: "succeeded",
+      },
+      expectedDashboard: "unfinished",
+      expectedExecutionState: "running",
+    },
+    {
+      name: "succeeded + stale root_status=reporting + no report",
+      row: {
+        ...endedBase,
+        root_status: "reporting",
+        report_status: null,
+        last_terminal_job_status: "succeeded",
+      },
+      expectedDashboard: "unfinished",
+      expectedExecutionState: "running",
+    },
+    {
+      name: "succeeded + root_status=succeeded + stale report_status=pending",
+      row: {
+        ...endedBase,
+        root_status: "succeeded",
+        report_status: "pending",
+        last_terminal_job_status: "succeeded",
+      },
+      expectedDashboard: "completed",
+      expectedExecutionState: "running",
+    },
+    {
+      name: "active report generation without ended_at stays reporting",
+      row: {
+        ...endedBase,
+        ended_at: null,
+        report_status: "generating",
+        last_terminal_job_status: "succeeded",
+      },
+      expectedDashboard: "reporting",
+      expectedExecutionState: "running",
+    },
+    {
+      name: "analysis_complete without ended_at stays analysis_complete",
+      row: {
+        ...endedBase,
+        ended_at: null,
+        root_status: "analysis_complete",
+        last_terminal_job_status: "succeeded",
+      },
+      expectedDashboard: "analysis_complete",
+      expectedExecutionState: "running",
+    },
+    {
+      name: "completed report",
+      row: {
+        ...endedBase,
+        report_status: "succeeded",
+        last_terminal_job_status: "succeeded",
+      },
+      expectedDashboard: "completed",
+      expectedExecutionState: "running",
+    },
+    {
+      name: "scheduled waiting counts as running on dashboard even when paused gate is set",
+      row: {
+        active_count: 1,
+        execution_active_count: 0,
+        started_at: null,
+        ended_at: null,
+        target_json: {
+          schedule: { start_at: "2026-08-20T00:00:00.000Z" },
+          execution_control: { paused: true },
+        },
+      },
+      expectedDashboard: "running",
+      expectedExecutionState: "paused",
+    },
+    {
+      name: "cancelled started job stays idle",
+      row: {
+        ...endedBase,
+        last_terminal_job_status: "cancelled",
+      },
+      expectedDashboard: "idle",
+      expectedExecutionState: "running",
+    },
+  ];
+
+  for (const item of cases) {
+    const row = task(item.row);
+    assert.equal(classifyDashboardTask(row, NOW), item.expectedDashboard, item.name);
+    assert.equal(
+      projectTaskExecution({
+        target_json: row.target_json,
+        execution_active_count: row.execution_active_count,
+        pending_count: Math.max(0, row.active_count - row.execution_active_count),
+      }).execution_state,
+      item.expectedExecutionState,
+      `${item.name} execution_state`,
+    );
+  }
 });

@@ -123,6 +123,7 @@ export interface DashboardTaskRow {
   ended_at: string | null;
   job_count: number;
   active_count: number;
+  execution_active_count: number;
   root_status: string | null;
   report_status: string | null;
   last_terminal_job_status: string | null;
@@ -188,7 +189,9 @@ export function dayKey(iso: string | null | undefined): string | null {
 }
 
 /**
- * 与任务页一致，归档、暂停、活动工作及已有收尾结果优先于最近结束的异常。
+ * 与任务页一致，归档、定时等待、暂停、活动工作及已有收尾结果优先于最近结束的异常。
+ * 暂停门禁只按 execution_active_count 判断排空，pending 排队不计入暂停中。
+ * 当 active_count 为 0 且已落账 ended_at 时，历史 reporting/pending/generating/analysis_complete 标签不得掩盖真实终态。
  * 定时等待仍有排队工作，计入进行中。仅有结束时间时沿用未启动即失败的判定。
  */
 export function classifyDashboardTask(row: DashboardTaskRow, now: Date = new Date()): DashboardTaskStatus {
@@ -197,7 +200,8 @@ export function classifyDashboardTask(row: DashboardTaskRow, now: Date = new Dat
   const reportStatus = normalized(row.report_status);
   const jobCount = Math.max(0, Math.floor(row.job_count || 0));
   const activeCount = Math.max(0, Math.floor(row.active_count || 0));
-  const executionState = taskExecutionState(row.target_json, activeCount);
+  const executionActiveCount = Math.max(0, Math.floor(row.execution_active_count || 0));
+  const executionState = taskExecutionState(row.target_json, executionActiveCount);
   const schedule = asJsonRecord(asJsonRecord(row.target_json).schedule).start_at;
   const scheduledMs = typeof schedule === "string" ? Date.parse(schedule) : Number.NaN;
   const waitingOnSchedule =
@@ -207,7 +211,12 @@ export function classifyDashboardTask(row: DashboardTaskRow, now: Date = new Dat
     && activeCount > 0;
 
   const hasStarted = Boolean(row.started_at);
-  const neverStartedTerminal = jobCount > 0 && Boolean(row.ended_at) && !hasStarted;
+  const hasEnded = Boolean(row.ended_at);
+  const neverStartedTerminal = jobCount > 0 && hasEnded && !hasStarted;
+  const stalePhaseWithoutActiveWork = activeCount === 0 && hasEnded;
+  const hasReportPhase = !stalePhaseWithoutActiveWork && (rootStatus === "reporting" || isReportGeneration(reportStatus));
+  const hasAnalysisComplete = !stalePhaseWithoutActiveWork && rootStatus === "analysis_complete";
+  const lastTerminalJobStatus = normalized(row.last_terminal_job_status);
 
   if (archived) return "archived";
   if (waitingOnSchedule) return "running";
@@ -215,12 +224,12 @@ export function classifyDashboardTask(row: DashboardTaskRow, now: Date = new Dat
   if (executionState === "paused") return "paused";
   if (activeCount > 0) return "running";
   if (isFailure(rootStatus) || isFailure(reportStatus) || neverStartedTerminal) return "failed";
-  if (rootStatus === "reporting" || isReportGeneration(reportStatus)) return "reporting";
-  if (rootStatus === "analysis_complete") return "analysis_complete";
-  if (jobCount > 0 && hasStarted && row.ended_at) {
+  if (hasReportPhase) return "reporting";
+  if (hasAnalysisComplete) return "analysis_complete";
+  if (jobCount > 0 && hasStarted && hasEnded) {
     if (isSuccess(rootStatus) || isSuccess(reportStatus)) return "completed";
-    if (["failed", "timeout", "orphan"].includes(normalized(row.last_terminal_job_status))) return "failed";
-    if (row.last_terminal_job_status === "succeeded") return "unfinished";
+    if (["failed", "timeout", "orphan"].includes(lastTerminalJobStatus)) return "failed";
+    if (lastTerminalJobStatus === "succeeded") return "unfinished";
   }
   return "idle";
 }
@@ -376,6 +385,8 @@ export async function loadDashboardOverview(
         (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id) AS job_count,
         (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
            AND j.status IN ('pending','claimed','provisioning','running','waiting_human')) AS active_count,
+        (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
+           AND j.status IN ('claimed','provisioning','running','waiting_human')) AS execution_active_count,
         (SELECT MIN(j.started_at) FROM jobs j WHERE j.canvas_id = c.id) AS started_at,
         (SELECT CASE
            WHEN COUNT(*) FILTER (WHERE j.status IN ('pending','claimed','provisioning','running','waiting_human')) = 0
@@ -450,6 +461,7 @@ export async function loadDashboardOverview(
     ended_at: asIso(row.ended_at),
     job_count: asCount(row.job_count),
     active_count: asCount(row.active_count),
+    execution_active_count: asCount(row.execution_active_count),
     root_status: typeof row.root_status === "string" ? row.root_status : null,
     report_status: typeof row.report_status === "string" ? row.report_status : null,
     last_terminal_job_status: typeof row.last_terminal_job_status === "string" ? row.last_terminal_job_status : null,
