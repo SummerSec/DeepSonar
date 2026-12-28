@@ -15,6 +15,16 @@ test("normalizeRuntimeToolRequestKey folds whitespace, underscores and case", ()
   assert.equal(normalizeRuntimeToolRequestKey("\u0000\u0007"), "");
 });
 
+test("normalizeRuntimeToolRequestKey runs linearly on long hyphen inputs and boundary lengths", () => {
+  const start = Date.now();
+  assert.equal(normalizeRuntimeToolRequestKey("-".repeat(50_000) + "ffuf" + "-".repeat(50_000)), "ffuf");
+  assert.ok(Date.now() - start < 100, "normalization should remain linear");
+  assert.equal(normalizeRuntimeToolRequestKey("a".repeat(127) + "-b"), "a".repeat(127));
+  assert.equal(normalizeRuntimeToolRequestKey("a".repeat(128) + "-b"), "a".repeat(128));
+  assert.equal(normalizeRuntimeToolRequestKey("foo\u00A0bar\u0001baz\u007f"), "foo-bar-baz");
+  assert.equal(normalizeRuntimeToolRequestKey(" - _ - "), "");
+});
+
 test("sanitizeToolRequestText redacts secret tokens before persistence", () => {
   const result = sanitizeToolRequestText("need tool with api_key=sk-1234567890abcdef", 500);
   assert.ok(result);

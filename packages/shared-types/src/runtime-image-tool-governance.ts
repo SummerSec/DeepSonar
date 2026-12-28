@@ -37,20 +37,52 @@ export type RuntimeToolObservationStatus = z.infer<typeof RuntimeToolObservation
 
 export const RUNTIME_IMAGE_KEY_PATTERN = /^[a-z][a-z0-9-]{1,62}$/;
 
+function trimHyphens(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 45) start += 1;
+  while (end > start && value.charCodeAt(end - 1) === 45) end -= 1;
+  return value.slice(start, end);
+}
+
 /**
  * 规范化工具需求键：去首尾空白、转小写、去掉控制字符，并将空白/下划线折叠为连字符。
+ * 使用单趟线性扫描避免结尾锚定重复量词引起多项式正则回溯。
  * 若结果为空串，调用方必须拒绝该请求（fail closed）。
  */
 export function normalizeRuntimeToolRequestKey(raw: string): string {
   if (typeof raw !== "string") return "";
-  const cleaned = raw
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return cleaned.length <= 128 ? cleaned : cleaned.slice(0, 128).replace(/-+$/g, "");
+  const lower = raw.toLowerCase();
+  let out = "";
+  let pendingHyphen = false;
+  for (let i = 0; i < lower.length; i += 1) {
+    const ch = lower[i]!;
+    const code = lower.charCodeAt(i);
+    const isSeparator =
+      code <= 0x1f ||
+      code === 0x7f ||
+      code === 0x2d ||
+      code === 0x5f ||
+      code === 0x20 ||
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0b ||
+      code === 0x0c ||
+      code === 0x0d ||
+      (code > 0x7f && /\s/.test(ch));
+    if (isSeparator) {
+      if (out.length > 0) pendingHyphen = true;
+      continue;
+    }
+    if (pendingHyphen) {
+      if (out.length >= 128) break;
+      out += "-";
+      pendingHyphen = false;
+    }
+    if (out.length >= 128) break;
+    out += ch;
+  }
+  return trimHyphens(out);
 }
 
 /** Agent 经 Control API 提交的非阻塞镜像工具需求载荷。 */
