@@ -775,6 +775,10 @@ export type CanvasSummary = CanvasLifecycleRollup & {
   report_status: string | null;
   finding_count: number;
   confirmed_count: number;
+  /** 注意力收敛只读统计（#1940）；缺省时前端按安全兼容口径回退。 */
+  confirmed_open_count?: number;
+  needs_human_finding_count?: number;
+  succeeded_report_count?: number;
   last_job_id: string | null;
   last_job_status: string | null;
   last_job_priority: number | null;
@@ -2322,6 +2326,7 @@ export interface ProjectFindingReportItem {
   title: string;
   severity: string | null;
   verify_status: string;
+  disposition?: string | null;
   report: FindingReport | null;
 }
 

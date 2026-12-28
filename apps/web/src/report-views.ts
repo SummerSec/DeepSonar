@@ -22,6 +22,7 @@ export type ReportDeliverable = {
   task: ReportDeliverableTaskContext;
   findingId: string | null;
   verifyStatus: string | null;
+  disposition?: string | null;
   reportId: string | null;
   version: number | null;
   evidenceSnapshotAt: string | null;
@@ -239,6 +240,7 @@ export function projectTaskReportDeliverable(
     task: taskContextOf(task),
     findingId: null,
     verifyStatus: null,
+    disposition: null,
     reportId,
     version: latest?.version ?? null,
     evidenceSnapshotAt: latest ? reportEvidenceSnapshotAt(latest) : null,
@@ -266,6 +268,7 @@ export function projectFindingReportDeliverable(
     task: taskContextOf(task),
     findingId: item.finding_id,
     verifyStatus: item.verify_status,
+    disposition: item.disposition ?? null,
     reportId,
     version: item.report?.version ?? null,
     evidenceSnapshotAt: item.report ? reportEvidenceSnapshotAt(item.report) : null,

@@ -36,6 +36,14 @@ import { DISPOSITION_OPTIONS, EmptyState, FilterSelect, PageHeader, PageSkeleton
 import { TaskEnvironmentFields } from "./TaskEnvironmentFields.js";
 import { TaskListCard } from "./TaskListCard";
 import { TaskListStatsBar } from "./TaskListStatsBar";
+import { TaskAttentionSection } from "../components/TaskAttentionSection";
+import {
+  applyTaskAttentionUrlState,
+  partitionTasksByAttention,
+  readTaskAttentionUrlState,
+  shouldAutoBypassTaskFocus,
+  type TaskFoldBucketId,
+} from "../task-attention-view";
 import {
   filterActualRunningCanvases,
   summarizeRunningCanvases,
@@ -552,6 +560,14 @@ export function TasksPage() {
   const listStatus: TaskListStatus = filter === "archived" || filter === "knowledge_history" ? filter : "active";
   const dateValue = searchParams.get("task_date");
   const range = useMemo(() => timeQuery(readDates(dateValue)), [dateValue]);
+  const attentionUrl = useMemo(() => readTaskAttentionUrlState(searchParams), [searchParams]);
+  const focusBypassed = shouldAutoBypassTaskFocus({ listStatus, filter, hasDateRange: Boolean(range) });
+  const updateAttentionUrl = (patch: Parameters<typeof applyTaskAttentionUrlState>[1]) => setSearchParams((prev) => applyTaskAttentionUrlState(prev, patch), { replace: true });
+  const toggleTaskBucket = (bucketId: TaskFoldBucketId) => {
+    const next = new Set(attentionUrl.expandedBuckets);
+    if (next.has(bucketId)) next.delete(bucketId); else next.add(bucketId);
+    updateAttentionUrl({ task_expanded: next });
+  };
   const listLabel = listStatus === "knowledge_history" ? "知识整理历史" : listStatus === "archived" ? "已归档" : "全部任务";
   const { canvases, setCanvases, error, accessDenied, lastSuccessAt, loading, hasData, reload } = useTaskCanvasList(projectId, listStatus, range);
 
@@ -581,6 +597,7 @@ export function TasksPage() {
     if (filter === "findings") return canvases.filter((c) => c.finding_count > 0);
     return canvases;
   }, [canvases, filter, clock]);
+  const attentionPartition = useMemo(() => partitionTasksByAttention(filtered, clock), [filtered, clock]);
   if (!projectId) return null;
   const activeCount = canvases.filter(c => deriveCanvasLifecycle(c, clock).isActive).length;
   const findingCount = canvases.reduce((total, canvas) => total + canvas.finding_count, 0);
@@ -848,25 +865,36 @@ export function TasksPage() {
                   部分画布缺少实际执行状态（{runningSummary.unknownCount} 个未确认），当前仅展示已确认实际运行中的画布，总数暂未确认。
                 </div>
               )}
-              <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
-                {filtered.map((canvas, index) => (
-                  <TaskListCard
-                    key={canvas.id}
-                    projectId={projectId}
-                    canvas={canvas}
-                    index={index}
-                    clock={clock}
-                    onToggleExecution={(item, paused) => void handleToggleExecution(item, paused)}
-                    onCancelLastJob={(jobId) => void handleCancelLastJob(jobId)}
-                    onStartNow={(id) => void handleStartNow(id)}
-                    onResume={(id) => void handleResume(id)}
-                    onRetry={(item, isCompose) => void handleRetry(item, isCompose)}
-                    onArchive={(id) => void handleArchive(id)}
-                    onUnarchive={(id) => void handleUnarchive(id)}
-                    onDelete={(item) => void handleDelete(item)}
-                  />
-                ))}
-              </div>
+              <TaskAttentionSection
+                viewMode={attentionUrl.viewMode}
+                bypassed={focusBypassed}
+                partition={attentionPartition}
+                expandedBuckets={attentionUrl.expandedBuckets}
+                onViewModeChange={(next) => updateAttentionUrl({ task_view: next })}
+                onToggleBucket={toggleTaskBucket}
+                onExpandAll={() => updateAttentionUrl({ task_view: "all" })}
+                renderGrid={(items, offset = 0) => (
+                  <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
+                    {items.map((canvas, index) => (
+                      <TaskListCard
+                        key={canvas.id}
+                        projectId={projectId}
+                        canvas={canvas}
+                        index={offset + index}
+                        clock={clock}
+                        onToggleExecution={(item, paused) => void handleToggleExecution(item, paused)}
+                        onCancelLastJob={(jobId) => void handleCancelLastJob(jobId)}
+                        onStartNow={(id) => void handleStartNow(id)}
+                        onResume={(id) => void handleResume(id)}
+                        onRetry={(item, isCompose) => void handleRetry(item, isCompose)}
+                        onArchive={(id) => void handleArchive(id)}
+                        onUnarchive={(id) => void handleUnarchive(id)}
+                        onDelete={(item) => void handleDelete(item)}
+                      />
+                    ))}
+                  </div>
+                )}
+              />
             </>
           )}
     </div>

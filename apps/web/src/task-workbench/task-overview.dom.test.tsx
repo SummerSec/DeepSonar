@@ -554,9 +554,10 @@ test("#1824 web-orders 1.0.0 的列表、工作台和报告按项目呈现同一
     platform_blocker: { active: false, cause_code: null, cause_label: null, detail: null },
   }));
   const list = (projectId: string) => `/projects/${projectId}/tasks`;
+  const listAll = (projectId: string) => `${list(projectId)}?task_view=all`;
   const reads: string[] = [];
   const env = await mountTaskCanvasPage(context, {
-    initialUrl: list(stock), findings: [], facts: [], canvasById: id => byId(id).canvas,
+    initialUrl: listAll(stock), findings: [], facts: [], canvasById: id => byId(id).canvas,
     responses: {
       projects: async () => projects.map(p => ({ ...p, description: "本地只读样本", status: "active" })),
       dashboardUsage: async () => null,
@@ -599,7 +600,7 @@ test("#1824 web-orders 1.0.0 的列表、工作台和报告按项目呈现同一
   const check = async (index: number, execution: string | null, recent: string, delivered: boolean) => {
     const { canvas } = rows[index];
     const url = `${list(orders)}/${canvas.id}`;
-    await visit(list(orders));
+    await visit(listAll(orders));
     const card = doc.querySelector(`article a[href="${url}"]`)?.closest("article");
     assert.ok(card, canvas.title);
     assert.ok(card.textContent.includes(canvas.title), canvas.title);
@@ -653,7 +654,7 @@ test("#1824 web-orders 1.0.0 的列表、工作台和报告按项目呈现同一
       assert.match(doc.body.textContent ?? "", /web-stock/);
       await visit(`${list(stock)}/${rows[6].canvas.id}?tab=report`);
       assert.match(doc.body.textContent ?? "", /库存 18 件/);
-      await visit(list(orders));
+      await visit(listAll(orders));
       assert.deepEqual(stats(), ["6", "1", "0", "0"]);
       assert.doesNotMatch(doc.body.textContent ?? "", /web-stock|库存 18 件/);
       stockPassed++;
@@ -681,9 +682,9 @@ test("#1824 web-orders 1.0.0 的列表、工作台和报告按项目呈现同一
         passed++;
       });
     }
-    await visit(list(orders));
+    await visit(listAll(orders));
     assert.deepEqual(stats(), ["6", "2", "0", "0"], "继续排队后仍没有实际运行，重读报告不增加任务");
-    await visit(list(stock));
+    await visit(listAll(stock));
     assert.deepEqual(stats(), ["1", "0", "0", "0"]);
     assert.doesNotMatch(doc.body.textContent ?? "", /web-orders|待发货 2 单/);
     assert.equal(network.mock.callCount(), 0, "不应向外部或未预置接口发送请求");

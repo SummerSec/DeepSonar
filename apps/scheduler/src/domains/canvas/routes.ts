@@ -219,6 +219,14 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
          ORDER BY n.updated_at DESC LIMIT 1) AS report_status,
         (SELECT COUNT(*)::int FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'finding') AS finding_count,
         (SELECT COUNT(*)::int FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'finding' AND n.status = 'confirmed') AS confirmed_count,
+        (SELECT COUNT(*)::int FROM findings f JOIN jobs j ON j.id = f.job_id
+         WHERE f.project_id = c.project_id AND j.canvas_id = c.id
+           AND f.verify_status = 'confirmed' AND COALESCE(f.disposition, 'open') = 'open') AS confirmed_open_count,
+        (SELECT COUNT(*)::int FROM findings f JOIN jobs j ON j.id = f.job_id
+         WHERE f.project_id = c.project_id AND j.canvas_id = c.id
+           AND f.verify_status = 'needs_human' AND f.disposition NOT IN ('archived', 'rejected_fp')) AS needs_human_finding_count,
+        (SELECT COUNT(*)::int FROM task_reports tr
+         WHERE tr.project_id = c.project_id AND tr.canvas_id = c.id AND tr.status = 'succeeded') AS succeeded_report_count,
         wait_counts.waiting_human_count,
         wait_counts.open_human_request_count,
         wait_counts.answered_human_resume_count,
