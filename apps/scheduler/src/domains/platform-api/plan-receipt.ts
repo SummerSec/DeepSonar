@@ -143,12 +143,20 @@ export async function invokeDurablePlanDecision(input: {
     }) as unknown as Result;
   } catch(error) {
     // Resolve an uncertain commit before releasing the local reservation. No effect replay is authorized here.
+    let abortConfirmed = !preparedAttempt;
     try {
       const saved=await db.begin(async raw=>{
         const tx=raw as unknown as typeof sql;
         await tx`SELECT id FROM jobs WHERE id=${principal.jobId} FOR UPDATE`;
         const prior=await readPlanReceipt(tx,principal.jobId,key);
-        if(!prior && preparedAttempt) await invokeRuntimeHandler({...context,planPhase:'abort',planAttemptId:preparedAttempt}).catch((err)=>warnSwallowedError('platform-api-plan-receipt','abort_runtime_handler_after_rollback',err,{jobId:principal.jobId}));
+        if(!prior && preparedAttempt) {
+          try {
+            await invokeRuntimeHandler({...context,planPhase:'abort',planAttemptId:preparedAttempt});
+            abortConfirmed = true;
+          } catch (err) {
+            warnSwallowedError('platform-api-plan-receipt','abort_runtime_handler_after_rollback',err,{jobId:principal.jobId});
+          }
+        }
         return prior;
       });
       if(saved) return matches(saved) ? saved.result : reject('IDEMPOTENCY_KEY_CONFLICT','Stored receipt does not match this request');
@@ -158,6 +166,26 @@ export async function invokeDurablePlanDecision(input: {
     if(error instanceof EventRateLimitError) return {statusCode:429,body:{...controlRuntimeRejection({operation,code:error.code,message:error.message,retryable:true,statusCode:429,details:{...error.metadata},idempotencyKey:key})}};
     if (error instanceof PlatformRuntimeHandlerError && error.code !== 'HANDLER_FAILED') {
       throw error;
+    }
+    if (!abortConfirmed) {
+      logPlatformHandlerFailure({
+        jobId: principal.jobId,
+        attemptId: preparedAttempt ?? null,
+        operation,
+        eventId: key,
+        idempotencyKey: key,
+        error,
+        phase: 'plan_prepare_abort_unconfirmed',
+      });
+      return {
+        statusCode: 503,
+        body: {
+          accepted: false,
+          error_code: 'PLAN_RECEIPT_UNCERTAIN',
+          error: 'Plan rollback abort could not be verified; query receipt_key before retrying unchanged input',
+          retryable: false,
+        },
+      };
     }
     logPlatformHandlerFailure({
       jobId: principal.jobId,
