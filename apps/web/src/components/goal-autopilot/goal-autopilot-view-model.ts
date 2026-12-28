@@ -57,22 +57,22 @@ export const IN_FLIGHT_PHASE_META: Record<
   { label: string; elapsedPrefix: string; hint: string }
 > = {
   pending: {
-    label: "评估补位 · 排队等待调度",
+    label: "目标评估 · 排队等待调度",
     elapsedPrefix: "已等待",
     hint: "调度任务已入队，等待 Worker 认领执行。",
   },
   claimed: {
-    label: "评估补位 · 已认领，准备启动",
+    label: "目标评估 · 已认领，准备启动",
     elapsedPrefix: "已运行",
     hint: "Worker 已认领调度任务，正在准备运行环境。",
   },
   provisioning: {
-    label: "评估补位 · 正在启动沙箱",
+    label: "目标评估 · 正在启动沙箱",
     elapsedPrefix: "已运行",
     hint: "正在拉起隔离沙箱并注入项目只读状态摘要。",
   },
   running: {
-    label: "评估补位 · 正在评估并规划任务",
+    label: "目标评估 · 正在评估并规划任务",
     elapsedPrefix: "已运行",
     hint: "正在分析项目目标与当前任务状态，尚未提交最终决策。",
   },

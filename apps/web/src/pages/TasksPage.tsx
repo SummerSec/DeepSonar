@@ -6,10 +6,10 @@ import { SnapshotConfigurationNotice } from "../components/SnapshotConfiguration
 import { parseTaskContractDraft, taskFeedbackItems, type TaskContractFeedback } from "../task-contract-editor";
 import { ApiRequestError } from "../login-error";
 import { CaretRight, Plus, WarningCircle, X } from "@phosphor-icons/react";
-import { GitMerge } from "kubai-icons-react";
+import { GitMerge, Target } from "kubai-icons-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import type { SharedAssetInputErrorDetail } from "@deepsonar/shared-types";
+import { DEFAULT_MAX_DISPATCH_PER_WAKE, type SharedAssetInputErrorDetail } from "@deepsonar/shared-types";
 import { TaskSharedAssetInputsEditor } from "../components/TaskSharedAssetInputsEditor";
 import {
   applySupersededVersionUpdate,
@@ -27,15 +27,15 @@ import { FeedbackNotice } from "../FeedbackNotice";
 import { DatetimeLocalPicker } from "../DatetimeLocalPicker";
 import { FindingProtocolEditor } from "../FindingProtocolEditor";
 import { SearchableMultiSelect } from "../SearchableSelect";
-import { useConfirmDialog } from "../components/ConfirmDialog";
 import { deriveCanvasLifecycle } from "../task-lifecycle";
 import { formatBeijingTime, nextBeijing8amLocalValue, parseDatetimeLocalToIso, scheduleTimeIssue } from "../task-schedule";
-import { SEED_SEVERITY_OPTIONS, composeRetryErrorMessage, COMPOSE_SEED_VERIFY_OPTIONS, defaultComposeTaskTemplate, filterComposeSeedCandidates, isComposeChainMode, MAX_COMPOSE_SEEDS, parseComposeSeedQuery } from "../composeTaskModel";
-import { useTaskRetry } from "../use-task-retry";
-import { DISPOSITION_OPTIONS, EmptyState, FilterSelect, PageHeader, PageSkeleton, PrimaryButton, SecondaryButton, SeverityBadge, formatTime } from "../ui";
+import { SEED_SEVERITY_OPTIONS, COMPOSE_SEED_VERIFY_OPTIONS, defaultComposeTaskTemplate, filterComposeSeedCandidates, isComposeChainMode, MAX_COMPOSE_SEEDS, parseComposeSeedQuery } from "../composeTaskModel";
+import { DISPOSITION_OPTIONS, FilterSelect, PageHeader, PageSkeleton, PrimaryButton, SecondaryButton, SeverityBadge, formatTime } from "../ui";
 import { TaskEnvironmentFields } from "./TaskEnvironmentFields.js";
 import { TaskListCard } from "./TaskListCard";
+import { TaskListEmptyState } from "./TaskListEmptyState";
 import { TaskListStatsBar } from "./TaskListStatsBar";
+import { useTaskListActions } from "./useTaskListActions";
 import { TaskAttentionSection } from "../components/TaskAttentionSection";
 import {
   applyTaskAttentionUrlState,
@@ -52,23 +52,51 @@ import {
 } from "../task-running-summary";
 import { useProjectDefault } from "./use-project-default.js";
 import { ProjectGoalBar } from "../components/goal-autopilot/ProjectGoalBar";
+import { goalAutopilotApi } from "../components/goal-autopilot/goal-autopilot-api";
+import { TaskCountStepper } from "../components/goal-autopilot/ProjectGoalBarPanels";
 
 /** 立即开始，或指定墙钟时间（按浏览器本地时区选择，提交为 ISO UTC）。 */
 type ScheduleMode = "immediate" | "at";
+type CreateTaskKind = "goal" | "standard" | "compose";
 
-function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false, initialAssetInputs = [], onDone, onCancel, flash }: { projectId: string; initialSeedIds?: string[]; initialChainMode?: boolean; initialAssetInputs?: TaskSharedAssetInputDraft[]; onDone: (canvasId: string) => void; onCancel: () => void; flash: ReturnType<typeof useOperationFeedback>["flash"] }) {
+function NewTaskForm({
+  projectId,
+  initialKind,
+  initialSeedIds = [],
+  initialChainMode = false,
+  initialAssetInputs = [],
+  onDone,
+  onGoalStarted,
+  onCancel,
+  flash,
+}: {
+  projectId: string;
+  initialKind?: CreateTaskKind;
+  initialSeedIds?: string[];
+  initialChainMode?: boolean;
+  initialAssetInputs?: TaskSharedAssetInputDraft[];
+  onDone: (canvasId: string) => void;
+  onGoalStarted: () => void;
+  onCancel: () => void;
+  flash: ReturnType<typeof useOperationFeedback>["flash"];
+}) {
   const projectDefault = useProjectDefault(projectId);
   const initialTemplate = defaultComposeTaskTemplate(initialSeedIds.length, initialChainMode);
-  const [form, setForm] = useState<{ title: string; content: string; kind: "standard" | "compose"; network: "project" | "allow" | "deny"; schedule: ScheduleMode; startAtLocal: string; targetSoftware: string; targetVersion: string }>({
+  const resolvedInitialKind: CreateTaskKind = initialSeedIds.length
+    ? "compose"
+    : (initialKind ?? "standard");
+  const [form, setForm] = useState<{ title: string; content: string; kind: CreateTaskKind; network: "project" | "allow" | "deny"; schedule: ScheduleMode; startAtLocal: string; targetSoftware: string; targetVersion: string }>({
     title: initialTemplate.title,
     content: initialTemplate.content,
-    kind: initialSeedIds.length ? "compose" : "standard",
+    kind: resolvedInitialKind,
     network: "project",
     schedule: "immediate",
     startAtLocal: nextBeijing8amLocalValue(),
     targetSoftware: "",
     targetVersion: "",
   });
+  const [goalText, setGoalText] = useState("");
+  const [goalTaskCount, setGoalTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [contractDraft, setContractDraft] = useState("");
   const [deviceDraft, setDeviceDraft] = useState(EMPTY_TASK_DEVICE);
@@ -165,7 +193,7 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
     ...(findingProtocol !== null ? ["自定义协议"] : []),
     ...(contractDraft.trim() ? ["含契约"] : []),
   ];
-  const blockingError = scheduleIssue ?? parsedDevice.error ?? parsedContract.error ?? null;
+  const blockingError = form.kind === "goal" ? null : (scheduleIssue ?? parsedDevice.error ?? parsedContract.error ?? null);
 
   return (
     <div className="ds-composer-shell deepsonar-reveal">
@@ -174,6 +202,24 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
         onSubmit={async (e) => {
           e.preventDefault();
           if (submitting || createdCanvasId) return;
+          if (form.kind === "goal") {
+            const trimmedGoal = goalText.trim();
+            if (!trimmedGoal) return flash("请填写项目目标与达成标准", "error");
+            setSubmitting(true);
+            try {
+              await goalAutopilotApi.saveGoal(projectId, {
+                goal_text: trimmedGoal,
+                ...(goalTaskCount !== DEFAULT_MAX_DISPATCH_PER_WAKE ? { max_dispatch_per_wake: goalTaskCount } : {}),
+              });
+              flash("已开启项目目标驱动", "ok");
+              onGoalStarted();
+            } catch (error) {
+              flash(`开启目标驱动失败：${error instanceof Error ? error.message : error}`, "error");
+            } finally {
+              setSubmitting(false);
+            }
+            return;
+          }
           if (parsedContract.error) { setOptionsOpen(true); return flash(parsedContract.error, "error"); }
           if (parsedDevice.error) { setOptionsOpen(true); return flash(parsedDevice.error, "error"); }
           setContractFeedback({});
@@ -241,6 +287,19 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
               <button
                 type="button"
                 role="radio"
+                aria-checked={form.kind === "goal"}
+                onClick={() => {
+                  setForm({ ...form, kind: "goal" });
+                  setSelectedSeedIds(new Set());
+                }}
+                className="ds-segmented-btn"
+              >
+                <Target size={14} trigger="auto" />
+                目标驱动
+              </button>
+              <button
+                type="button"
+                role="radio"
                 aria-checked={form.kind === "standard"}
                 onClick={() => {
                   setForm({ ...form, kind: "standard" });
@@ -267,6 +326,30 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
           </div>
         </div>
 
+        {form.kind === "goal" ? (
+          <div className="ds-surface-body">
+            <label className="ds-field">
+              <span className="ds-field-label">项目目标与达成标准 <span className="ds-field-required">*</span></span>
+              <textarea
+                id="task-goal-text"
+                autoFocus
+                value={goalText}
+                onChange={(e) => setGoalText(e.target.value)}
+                className="theme-input-surface ds-input ds-textarea"
+                placeholder="输入项目目标、范围边界与达成标准，系统将持续评估并自动推进任务…"
+                maxLength={4_000}
+                rows={5}
+              />
+            </label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <TaskCountStepper
+                value={goalTaskCount}
+                disabled={submitting}
+                onChange={setGoalTaskCount}
+              />
+            </div>
+          </div>
+        ) : (
         <div className="ds-surface-body">
           <label className="ds-field">
             <span className="ds-field-label">任务标题 <span className="ds-field-required">*</span></span>
@@ -390,7 +473,9 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
           <TaskContractFeedbackView feedback={contractFeedback} />
           <SnapshotConfigurationNotice feedback={contractFeedback} projectId={projectId} />
         </div>
+        )}
 
+        {form.kind !== "goal" && (
         <details
           className="ds-disclosure"
           open={optionsOpen}
@@ -498,6 +583,7 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
             <TaskContractEditor value={contractDraft} onChange={setContractDraft} disabled={submitting || Boolean(createdCanvasId)} />
           </div>
         </details>
+        )}
 
         <div className="ds-surface-footer">
           <div className="min-w-0 flex-1">
@@ -506,7 +592,7 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
                 <WarningCircle size={14} className="shrink-0" weight="fill" />
                 {blockingError}
               </span>
-            ) : form.schedule === "at" && scheduledPreview ? (
+            ) : form.kind !== "goal" && form.schedule === "at" && scheduledPreview ? (
               <span className="ds-surface-meta">将于 {scheduledPreview} 自动开始</span>
             ) : null}
           </div>
@@ -515,8 +601,8 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
             {createdCanvasId ? (
               <PrimaryButton type="button" onClick={() => onDone(createdCanvasId)}>进入已创建任务</PrimaryButton>
             ) : (
-              <PrimaryButton type="submit" busy={submitting} disabled={Boolean(blockingError)}>
-                创建任务
+              <PrimaryButton type="submit" busy={submitting} disabled={form.kind === "goal" ? !goalText.trim() : Boolean(blockingError)}>
+                {form.kind === "goal" ? "开启目标驱动" : "创建任务"}
               </PrimaryButton>
             )}
           </div>
@@ -527,9 +613,7 @@ function NewTaskForm({ projectId, initialSeedIds = [], initialChainMode = false,
 }
 
 export function TasksPage() {
-  const confirm = useConfirmDialog();
   const { projectId } = useParams<{ projectId: string }>();
-  const retryAction = useTaskRetry(projectId, confirm);
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -545,6 +629,12 @@ export function TasksPage() {
     () => parseInitialTaskSharedAssetInputs(searchParams, location.state),
     [searchParams, location.state],
   );
+  const initialModeParam = searchParams.get("mode");
+  const initialCreateKind: CreateTaskKind = initialSeedIds.length > 0
+    ? "compose"
+    : initialModeParam === "goal"
+      ? "goal"
+      : "standard";
   const [project, setProject] = useState<Project | undefined>();
   const [filter, setFilter] = useState<TaskListFilter>("");
   const filterControl = useRef<HTMLDivElement>(null);
@@ -554,7 +644,11 @@ export function TasksPage() {
     focusFilter();
   };
   const { message, kind, flash, clear } = useOperationFeedback(projectId);
-  const [creating, setCreating] = useState(initialSeedIds.length > 0 || initialAssetInputs.length > 0);
+  const [createKind, setCreateKind] = useState<CreateTaskKind>(initialCreateKind);
+  const [creating, setCreating] = useState(
+    initialSeedIds.length > 0 || initialAssetInputs.length > 0 || initialModeParam === "goal",
+  );
+  const [goalRefreshKey, setGoalRefreshKey] = useState(0);
   const [clock, setClock] = useState(() => Date.now());
 
   const listStatus: TaskListStatus = filter === "archived" || filter === "knowledge_history" ? filter : "active";
@@ -598,135 +692,20 @@ export function TasksPage() {
     return canvases;
   }, [canvases, filter, clock]);
   const attentionPartition = useMemo(() => partitionTasksByAttention(filtered, clock), [filtered, clock]);
+  const {
+    handleToggleExecution,
+    handleCancelLastJob,
+    handleStartNow,
+    handleResume,
+    handleRetry,
+    handleArchive,
+    handleUnarchive,
+    handleDelete,
+  } = useTaskListActions({ projectId, filter, setCanvases, flash });
   if (!projectId) return null;
   const activeCount = canvases.filter(c => deriveCanvasLifecycle(c, clock).isActive).length;
   const findingCount = canvases.reduce((total, canvas) => total + canvas.finding_count, 0);
   const visibleCount = canvases.length;
-
-  const handleToggleExecution = async (canvas: CanvasSummary, executionPaused: boolean) => {
-    try {
-      const result = executionPaused
-        ? await api.startTask(canvas.id)
-        : await api.pauseTask(canvas.id);
-      setCanvases((list) => list.map((item) => item.id === canvas.id ? {
-        ...item,
-        execution_state: result.execution_state,
-        execution_active_count: result.active_count,
-        pending_count: result.pending_count,
-        ...(result.active_count === 0 && typeof item.has_running_job === "boolean"
-          ? { has_running_job: false }
-          : {}),
-      } : item));
-      if (result.execution_state === "pausing") {
-        flash(`暂停中，尚有 ${result.active_count} 个 Job 安全收尾`, "warn");
-      } else {
-        flash(result.execution_state === "paused" ? "任务已暂停" : "任务已开始");
-      }
-    } catch (e) {
-      flash(`任务控制失败：${e instanceof Error ? e.message : e}`, "error");
-    }
-  };
-
-  const handleCancelLastJob = async (jobId: string) => {
-    try {
-      await api.cancelJob(jobId);
-      flash("已提交取消请求");
-    } catch (e) {
-      flash(`取消失败：${e instanceof Error ? e.message : e}`, "error");
-    }
-  };
-
-  const handleStartNow = async (canvasId: string) => {
-    try {
-      const r = await api.resumeTaskSession(canvasId);
-      if (r.action === "start_now") flash(r.message ?? "已立即开始");
-      else if (r.action === "already_running") flash(r.message ?? "任务已在执行");
-      else flash("已提交启动请求");
-    } catch (e) {
-      flash(`立即开始失败：${e instanceof Error ? e.message : e}`, "error");
-    }
-  };
-
-  const handleResume = async (canvasId: string) => {
-    try {
-      const r = await api.resumeTaskSession(canvasId);
-      if (r.action === "already_running") flash(r.message ?? "任务已在执行");
-      else if (r.action === "rerun_interrupted_jobs") {
-        flash(r.message ?? `已重新入队 ${r.jobs?.length ?? 0} 个中断 Worker（同 Job ID、新 Attempt）`);
-      }
-      else if (r.action === "resume_job") flash("已恢复单个可恢复 Job");
-      else if (r.action === "start_now") flash(r.message ?? "已立即开始");
-      else flash("没有中断 Worker；已唤醒 Hub 继续决策");
-    } catch (e) {
-      flash(`继续执行失败：${e instanceof Error ? e.message : e}`, "error");
-    }
-  };
-
-  const handleRetry = async (canvas: CanvasSummary, isCompose: boolean) => {
-    try {
-      if (!await retryAction.run(canvas.id, {
-        title: `清空「${canvas.title}」的历史并重新执行？`,
-        description: isCompose
-          ? "将清空本画布的运行数据，并按冻结种子重新投影后执行。项目历史 Finding 库存不会删除；若种子已失效，系统会拒绝重试。"
-          : "将删除本任务的全部运行历史和本轮 Finding，并按原意图从零重跑。此操作不可撤销。",
-        confirmLabel: "清空并重试",
-        tone: "danger",
-      })) return;
-      flash("已清空历史并重新开始执行");
-    } catch (e) {
-      flash(composeRetryErrorMessage(e), "error");
-    }
-  };
-
-  const handleArchive = async (canvasId: string) => {
-    if (!await confirm({
-      title: "归档该任务？",
-      description: "任务将停止调度并从默认列表隐藏，历史数据会保留。",
-      confirmLabel: "归档任务",
-      tone: "danger",
-    })) return;
-    try {
-      const r = await api.archiveTask(canvasId);
-      flash(r.cancelled_jobs > 0 ? `已归档（取消 ${r.cancelled_jobs} 个活动 Job）` : "已归档");
-      setCanvases((list) =>
-        filter === "archived"
-          ? list
-          : list.filter((c) => c.id !== canvasId),
-      );
-    } catch (e) {
-      flash(`归档失败：${e instanceof Error ? e.message : e}`, "error");
-    }
-  };
-
-  const handleUnarchive = async (canvasId: string) => {
-    try {
-      await api.unarchiveTask(canvasId);
-      flash("已取消归档");
-      setCanvases((list) =>
-        filter === "archived"
-          ? list.filter((c) => c.id !== canvasId)
-          : list.map((c) => (c.id === canvasId ? { ...c, status: "active" as const, archived_at: null } : c)),
-      );
-    } catch (e) {
-      flash(`取消归档失败：${e instanceof Error ? e.message : e}`, "error");
-    }
-  };
-
-  const handleDelete = async (canvas: CanvasSummary) => {
-    if (!await confirm({
-      title: `永久删除任务「${canvas.title}」？`,
-      description: "该任务及其全部 Job、Finding、画布与报告都会被永久删除，无法恢复。",
-      confirmLabel: "永久删除",
-      tone: "danger",
-    })) return;
-    try {
-      await api.deleteTask(canvas.id);
-      flash("任务已永久删除");
-      setCanvases((list) => list.filter((c) => c.id !== canvas.id));
-    } catch (e) {
-      flash(`删除失败：${e instanceof Error ? e.message : e}`, "error");
-    }
-  };
 
   return (
     <div className="page-scroll">
@@ -754,7 +733,7 @@ export function TasksPage() {
                 清除筛选
               </SecondaryButton>
             )}
-            {project?.status === "active" && <PrimaryButton onClick={() => setCreating(true)}><Plus size={15} weight="bold" />下达任务</PrimaryButton>}
+            {project?.status === "active" && <PrimaryButton onClick={() => { setCreateKind("standard"); setCreating(true); }}><Plus size={15} weight="bold" />下达任务</PrimaryButton>}
           </>
         }
       />
@@ -763,6 +742,7 @@ export function TasksPage() {
         <ProjectGoalBar
           projectId={projectId}
           projectActive={project?.status === "active"}
+          refreshKey={goalRefreshKey}
           onTaskDispatched={reload}
         />
       )}
@@ -804,60 +784,41 @@ export function TasksPage() {
         </div>
       )}
           <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
-          {creating && <NewTaskForm projectId={projectId} initialSeedIds={initialSeedIds} initialChainMode={initialChainMode} initialAssetInputs={initialAssetInputs} flash={flash} onCancel={() => { setCreating(false); setSearchParams(dateValue ? { task_date: dateValue } : {}, { replace: true }); }} onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)} />}
+          {creating && (
+            <NewTaskForm
+              projectId={projectId}
+              initialKind={createKind}
+              initialSeedIds={initialSeedIds}
+              initialChainMode={initialChainMode}
+              initialAssetInputs={initialAssetInputs}
+              flash={flash}
+              onCancel={() => {
+                setCreating(false);
+                setSearchParams(dateValue ? { task_date: dateValue } : {}, { replace: true });
+              }}
+              onGoalStarted={() => {
+                setCreating(false);
+                setGoalRefreshKey((key) => key + 1);
+                setSearchParams(dateValue ? { task_date: dateValue } : {}, { replace: true });
+              }}
+              onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)}
+            />
+          )}
 
           {loading ? (
             <div role="status" aria-label="正在加载任务列表"><PageSkeleton rows={3} /></div>
           ) : !hasData ? null : filtered.length === 0 ? (
-            canvases.length === 0 && range ? (
-              <EmptyState
-                title="当前时间范围内没有匹配的任务"
-                hint="选择「全部时间」可取消日期限制。"
-              />
-            ) : filter === "unfinished" ? (
-              <EmptyState
-                title="当前没有未收尾的任务"
-                action={<SecondaryButton type="button" onClick={clearFilter}>查看全部任务</SecondaryButton>}
-              />
-            ) : filter === "running" ? (
-              runningSummary.status === "unknown" ? (
-                <EmptyState
-                  title="当前无法确认实际运行中的画布"
-                  hint="列表数据缺少实际执行状态，暂不能确认是否为 0；请刷新重试或查看全部任务。"
-                  action={<SecondaryButton type="button" onClick={clearFilter}>查看全部任务</SecondaryButton>}
-                />
-              ) : (
-                <EmptyState
-                  title="当前没有实际运行中的画布"
-                  hint="正在排队、等待人工回复或准备环境的画布不计入实际运行中。"
-                  action={<SecondaryButton type="button" onClick={clearFilter}>查看全部任务</SecondaryButton>}
-                />
-              )
-            ) : listStatus === "knowledge_history" ? (
-              <EmptyState
-                title="暂无知识整理历史"
-                hint="切换筛选条件查看其它任务。"
-                action={<SecondaryButton type="button" onClick={clearFilter}>查看全部任务</SecondaryButton>}
-              />
-            ) : listStatus === "archived" ? (
-              <EmptyState
-                title="暂无已归档任务"
-                hint="切换筛选条件查看其它任务。"
-                action={<SecondaryButton type="button" onClick={clearFilter}>查看全部任务</SecondaryButton>}
-              />
-            ) : canvases.length > 0 ? (
-              <EmptyState
-                title="没有匹配当前筛选的任务"
-                hint="切换筛选条件查看其它任务。"
-                action={<SecondaryButton type="button" onClick={clearFilter}>查看全部任务</SecondaryButton>}
-              />
-            ) : (
-              <EmptyState
-                title="下达第一项任务"
-                hint="新建任务后将在这里展示进度与发现。"
-                action={project?.status === "active" && <PrimaryButton onClick={() => setCreating(true)}>下达任务</PrimaryButton>}
-              />
-            )
+            <TaskListEmptyState
+              canvasesCount={canvases.length}
+              hasRange={Boolean(range)}
+              filter={filter}
+              listStatus={listStatus}
+              runningSummaryStatus={runningSummary.status}
+              projectActive={project?.status === "active"}
+              onClearFilter={clearFilter}
+              onStartGoal={() => { setCreateKind("goal"); setCreating(true); }}
+              onCreateStandardTask={() => { setCreateKind("standard"); setCreating(true); }}
+            />
           ) : (
             <>
               {filter === "running" && runningSummary.status === "unknown" && (

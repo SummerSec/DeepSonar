@@ -24,15 +24,36 @@ export type SkillObservabilityFeedbackStatus = z.infer<typeof SkillObservability
 export const SkillSourceKindSchema = z.enum(["project", "external", "builtin"]);
 export type SkillSourceKind = z.infer<typeof SkillSourceKindSchema>;
 
+export const SkillObservabilitySectionSchema = z.enum(["full", "summary", "core", "details"]);
+export type SkillObservabilitySection = z.infer<typeof SkillObservabilitySectionSchema>;
+
 export const SkillObservabilityFiltersSchema = z
   .object({
     since: z.string().datetime({ offset: true }).optional(),
     until: z.string().datetime({ offset: true }).optional(),
     version: z.string().trim().min(1).max(128).optional(),
     job_type: z.string().trim().min(1).max(64).optional(),
+    section: SkillObservabilitySectionSchema.optional(),
   })
   .strict();
 export type SkillObservabilityFilters = z.infer<typeof SkillObservabilityFiltersSchema>;
+
+export const SkillObservabilitySkillCountsSchema = z.object({
+  total_count: z.number().int().min(0),
+  attention_count: z.number().int().min(0),
+  unused_count: z.number().int().min(0),
+  pull_errors_count: z.number().int().min(0),
+  unhelpful_feedback_count: z.number().int().min(0),
+  high_drop_off_count: z.number().int().min(0),
+});
+export type SkillObservabilitySkillCounts = z.infer<typeof SkillObservabilitySkillCountsSchema>;
+
+export const SkillObservabilityLoadedSectionsSchema = z.object({
+  core: z.boolean(),
+  skill_items: z.boolean(),
+  platform_api: z.boolean(),
+});
+export type SkillObservabilityLoadedSections = z.infer<typeof SkillObservabilityLoadedSectionsSchema>;
 
 export const SkillObservabilityCatalogScopeSchema = z.object({
   project_skill_count: z.number().int().min(0),
@@ -180,6 +201,8 @@ export const SkillObservabilitySummarySchema = z.object({
   usage_counts: SkillObservabilityUsageCountsSchema,
   stage_breakdown: SkillObservabilityStageBreakdownSchema,
   funnel: SkillObservabilityFunnelSchema,
+  skill_counts: SkillObservabilitySkillCountsSchema.optional(),
+  loaded_sections: SkillObservabilityLoadedSectionsSchema.optional(),
   skill_items: z.array(SkillObservabilitySkillItemSchema).default([]),
   platform_api_summary: z.array(PlatformApiOperationSummarySchema).default([]),
   data_notes: z.array(z.string()),
@@ -220,6 +243,8 @@ export const GlobalSkillObservabilitySummarySchema = z.object({
   usage_counts: SkillObservabilityUsageCountsSchema,
   stage_breakdown: SkillObservabilityStageBreakdownSchema,
   funnel: SkillObservabilityFunnelSchema,
+  skill_counts: SkillObservabilitySkillCountsSchema.optional(),
+  loaded_sections: SkillObservabilityLoadedSectionsSchema.optional(),
   project_scope_summary: z.object({
     total_projects: z.number().int().min(0),
     active_projects: z.number().int().min(0),
@@ -232,6 +257,17 @@ export const GlobalSkillObservabilitySummarySchema = z.object({
   data_notes: z.array(z.string()),
 });
 export type GlobalSkillObservabilitySummary = z.infer<typeof GlobalSkillObservabilitySummarySchema>;
+
+export const SkillObservabilityDetailsSummarySchema = z.object({
+  scope: z.enum(["global", "project"]),
+  project_id: z.string().uuid().optional(),
+  sampling_snapshot_at: z.string(),
+  filters: SkillObservabilityFilterStateSchema,
+  loaded_sections: SkillObservabilityLoadedSectionsSchema,
+  platform_api_summary: z.array(PlatformApiOperationSummarySchema).default([]),
+  data_notes: z.array(z.string()).default([]),
+});
+export type SkillObservabilityDetailsSummary = z.infer<typeof SkillObservabilityDetailsSummarySchema>;
 
 export const JobSkillObservabilitySummarySchema = z.object({
   authorized: z.boolean(),

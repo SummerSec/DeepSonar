@@ -26,6 +26,7 @@ python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" projects archive <projectI
 
 ```bash
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" tasks create <projectId> --title "审计 auth 模块" --content "目标是 https://github.com/org/repo 的 src/auth，自行决定如何获取材料" --kind standard --allow-egress true
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" tasks create <projectId> --title "长说明任务" --content @task.md --kind standard
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" tasks create <projectId> --title "组合验证" --kind compose --seed-finding-ids '<findingId1>,<findingId2>'
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" tasks create <projectId> --title "明早执行" --kind standard --schedule-beijing-8am true
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" tasks create <projectId> --title "定时执行" --kind standard --scheduled-start-at 2026-08-20T01:00:00.000Z
@@ -33,6 +34,19 @@ python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" tasks update <canvasId> --
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" tasks pause <canvasId>   # drain pause；不强杀已运行 Job
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" tasks start <canvasId>   # 不清 schedule、不重试失败 Job
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" tasks retry <canvasId>
+```
+
+## 项目目标驱动（`goal_dispatcher`）
+
+长目标与长补充指引支持传 `@path/to/file.md` 从 UTF-8 文件读取：
+
+```bash
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal get <projectId>
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal set <projectId> --goal @goal.md --max-dispatch 2
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal new-round <projectId> --goal "第二轮目标" --max-dispatch 2
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal state <projectId> --action pause|resume|recheck
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal message <projectId> --body @reply.md [--message-id <id>] [--round-id <id>]
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" delivery summary [<projectId>] [--batch <id>] [--baseline-status <status>] [--verdict <verdict>] [--search <kw>] [--limit 50]
 ```
 
 ## Job 与证据
@@ -75,6 +89,8 @@ python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" reports finding <findingId
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" reports finding-create <findingId>
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" reports markdown <reportId>     # Markdown 原文
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" reports sarif <reportId>        # SARIF 原文
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" reports openui <reportId>       # OpenUI DSL 原文
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" reports html <reportId> --out report.html   # 离线 HTML 报告
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" reports retry <canvasId>
 ```
 

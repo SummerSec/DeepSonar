@@ -284,6 +284,127 @@ class DeepSonarApiCliTest(unittest.TestCase):
             ],
         )
 
+    def test_goal_commands_support_file_and_validate_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            goal_path = Path(directory) / "goal.md"
+            goal_path.write_text("# 审计目标\n至少 5 条高危漏洞。\n", encoding="utf-8-sig")
+            self.run_command("goal.get", ["project-id"])
+            self.run_command("goal.set", ["project-id"], {"goal": "@" + str(goal_path), "max-dispatch": "2"})
+            self.run_command("goal.new-round", ["project-id"], {"goal": "第二轮聚焦鉴权绕过", "max-dispatch": "5"})
+            self.run_command("goal.state", ["project-id"], {"action": "pause"})
+            self.run_command(
+                "goal.message",
+                ["project-id"],
+                {"body": "优先验证登录链路", "message-id": "msg-1", "round-id": "round-1"},
+            )
+
+        self.assertEqual(
+            self.calls,
+            [
+                ("GET", "/projects/project-id/goal-autopilot", None),
+                (
+                    "PUT",
+                    "/projects/project-id/goal-autopilot/goal",
+                    {"goal_text": "# 审计目标\n至少 5 条高危漏洞。", "max_dispatch_per_wake": 2},
+                ),
+                (
+                    "POST",
+                    "/projects/project-id/goal-autopilot/rounds",
+                    {"goal_text": "第二轮聚焦鉴权绕过", "max_dispatch_per_wake": 5},
+                ),
+                ("PATCH", "/projects/project-id/goal-autopilot/state", {"action": "pause"}),
+                (
+                    "POST",
+                    "/projects/project-id/goal-autopilot/messages",
+                    {"body": "优先验证登录链路", "message_id": "msg-1", "goal_round_id": "round-1"},
+                ),
+            ],
+        )
+
+        with self.assertRaisesRegex(self.module["ApiError"], "--goal"):
+            self.run_command("goal.set", ["project-id"], {})
+        with self.assertRaisesRegex(self.module["ApiError"], "--goal 不能为空"):
+            self.run_command("goal.set", ["project-id"], {"goal": "   "})
+        with self.assertRaisesRegex(self.module["ApiError"], "1-5"):
+            self.run_command("goal.set", ["project-id"], {"goal": "valid", "max-dispatch": "6"})
+        with self.assertRaisesRegex(self.module["ApiError"], "1-5"):
+            self.run_command("goal.new-round", ["project-id"], {"goal": "valid", "max-dispatch": "0"})
+        with self.assertRaisesRegex(self.module["ApiError"], "pause、resume 或 recheck"):
+            self.run_command("goal.state", ["project-id"], {"action": "stop"})
+        with self.assertRaisesRegex(self.module["ApiError"], "--body"):
+            self.run_command("goal.message", ["project-id"], {})
+
+    def test_delivery_summary_reports_exports_and_task_content_file(self):
+        text_calls = []
+        byte_calls = []
+
+        def fake_call_text(method, path):
+            text_calls.append((method, path))
+            return "ReportDocument(title='demo')"
+
+        def fake_call_bytes(method, path, data=None, content_type=None, extra_headers=None):
+            byte_calls.append((method, path))
+            return b"<!doctype html><title>demo</title>", {"content-type": "text/html; charset=utf-8"}
+
+        for command in self.module["COMMANDS"].values():
+            if hasattr(command, "__globals__"):
+                command.__globals__["call_text"] = fake_call_text
+                command.__globals__["call_bytes"] = fake_call_bytes
+
+        self.run_command(
+            "delivery.summary",
+            [],
+            {"batch": "b1", "baseline-status": "verified", "verdict": "pass", "search": "auth", "limit": "50"},
+        )
+        self.run_command(
+            "delivery.summary",
+            ["project-id"],
+            {"limit": "10"},
+        )
+        self.assertEqual(
+            self.calls,
+            [
+                (
+                    "GET",
+                    "/delivery-summary?delivery_batch=b1&baseline_status=verified&delivery_verdict=pass&search=auth&limit=50",
+                    None,
+                ),
+                ("GET", "/projects/project-id/delivery-summary?limit=10", None),
+            ],
+        )
+
+        with self.assertRaisesRegex(self.module["ApiError"], "1-200"):
+            self.run_command("delivery.summary", [], {"limit": "201"})
+
+        self.assertEqual(
+            self.run_command("reports.openui", ["report-1"], {}),
+            "ReportDocument(title='demo')",
+        )
+        self.assertEqual(text_calls, [("GET", "/reports/report-1/openui")])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "out.html"
+            res = self.run_command("reports.html", ["report-1"], {"out": str(out_path)})
+            self.assertEqual(byte_calls, [("GET", "/reports/report-1/html")])
+            self.assertTrue(out_path.is_file())
+            self.assertIn("<title>demo</title>", out_path.read_text(encoding="utf-8"))
+            self.assertEqual(res["ok"], True)
+
+            task_file = Path(tmp) / "task.md"
+            task_file.write_text("# 长任务说明\n保留边界与验收。", encoding="utf-8")
+            self.calls.clear()
+            self.run_command("tasks.create", ["project-id"], {"title": "长任务", "content": f"@{task_file}"})
+            self.assertEqual(
+                self.calls,
+                [
+                    (
+                        "POST",
+                        "/projects/project-id/tasks",
+                        {"title": "长任务", "content": "# 长任务说明\n保留边界与验收。", "kind": "standard"},
+                    )
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

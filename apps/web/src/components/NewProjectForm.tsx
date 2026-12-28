@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_DISPATCH_PER_WAKE } from "@deepsonar/shared-types";
 import { LockKey, WarningCircle } from "@phosphor-icons/react";
 import { useEffect, useId, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
@@ -9,8 +10,11 @@ import {
   DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT,
   errorMessage,
   hasProjectWritePermission,
+  hasTaskWritePermission,
   isPermissionError,
 } from "../dashboard-quick-start";
+import { goalAutopilotApi } from "./goal-autopilot/goal-autopilot-api";
+import { TaskCountStepper } from "./goal-autopilot/ProjectGoalBarPanels";
 import { PrimaryButton } from "../ui";
 
 interface NewProjectFormProps {
@@ -26,6 +30,9 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
   const nameInputRef = useRef<HTMLInputElement>(null);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
+  const [initialGoal, setInitialGoal] = useState("");
+  const [goalTaskCount, setGoalTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
+  const [createdProjectId, setCreatedProjectId] = useState<string | null>(null);
   const [trafficAuditEnabled, setTrafficAuditEnabled] = useState<boolean>(DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT.enabled);
   const [trafficAuditTlsDecrypt, setTrafficAuditTlsDecrypt] = useState<boolean>(DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT.allowTlsDecryption);
   const [busy, setBusy] = useState(false);
@@ -34,6 +41,7 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
   const [permissionDenied, setPermissionDenied] = useState(false);
 
   const canCreate = hasProjectWritePermission(status, me);
+  const canWriteTasks = hasTaskWritePermission(status, me);
   const permissionLoading = status === null && me === null;
 
   useEffect(() => {
@@ -47,30 +55,50 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
       setPermissionDenied(true);
       return;
     }
+    const trimmedGoal = initialGoal.trim();
+    if (trimmedGoal && !canWriteTasks) {
+      setOperationError("设定初始目标需要任务写入权限；清空目标后仍可仅创建项目。");
+      setTechnicalError(null);
+      return;
+    }
     setBusy(true);
     setOperationError(null);
     setTechnicalError(null);
     setPermissionDenied(false);
+    let projectId = createdProjectId;
     try {
-      const result = await createProjectSpace(
-        {
-          name,
-          description,
-          trafficAudit: buildNewProjectTrafficAuditPayload({
-            enabled: trafficAuditEnabled,
-            allowTlsDecryption: trafficAuditTlsDecrypt,
-          }),
-        },
-        { createProject: api.createProject },
-      );
-      if (result.kind === "invalid") {
-        setOperationError(result.message);
-        return;
+      if (!projectId) {
+        const result = await createProjectSpace(
+          {
+            name,
+            description,
+            trafficAudit: buildNewProjectTrafficAuditPayload({
+              enabled: trafficAuditEnabled,
+              allowTlsDecryption: trafficAuditTlsDecrypt,
+            }),
+          },
+          { createProject: api.createProject },
+        );
+        if (result.kind === "invalid") {
+          setOperationError(result.message);
+          return;
+        }
+        projectId = result.project.id;
+        setCreatedProjectId(projectId);
+        onProjectCreated?.(result.project);
       }
-      onProjectCreated?.(result.project);
-      navigate(`/projects/${result.project.id}/tasks`);
+      if (trimmedGoal) {
+        await goalAutopilotApi.saveGoal(projectId, {
+          goal_text: trimmedGoal,
+          ...(goalTaskCount !== DEFAULT_MAX_DISPATCH_PER_WAKE ? { max_dispatch_per_wake: goalTaskCount } : {}),
+        });
+      }
+      navigate(`/projects/${projectId}/tasks`);
     } catch (error) {
-      if (isPermissionError(error)) {
+      if (projectId) {
+        setOperationError("项目已创建，但目标驱动未开启，可进入项目后重试。");
+        setTechnicalError(errorMessage(error));
+      } else if (isPermissionError(error)) {
         setPermissionDenied(true);
       } else {
         setOperationError("项目尚未创建，请修复后重试。");
@@ -135,6 +163,27 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
                 />
               </div>
               <div className="intent-launch-field intent-launch-field-wide">
+                <label htmlFor={`new-project-goal-${instanceId}`}>初始项目目标 <span>可选，填写后自动开启目标驱动</span></label>
+                <textarea
+                  id={`new-project-goal-${instanceId}`}
+                  value={initialGoal}
+                  onChange={(event) => setInitialGoal(event.target.value)}
+                  maxLength={4_000}
+                  rows={3}
+                  disabled={busy}
+                  placeholder="填写项目目标、范围边界与达成标准，创建后自动开启目标驱动（可选）"
+                />
+                {initialGoal.trim() && (
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                    <TaskCountStepper
+                      value={goalTaskCount}
+                      disabled={busy}
+                      onChange={setGoalTaskCount}
+                    />
+                  </div>
+                )}
+              </div>
+              <div className="intent-launch-field intent-launch-field-wide">
                 <div className="intent-launch-checkbox-group">
                   <label className="intent-launch-checkbox">
                     <input
@@ -177,6 +226,13 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
                 <WarningCircle size={16} weight="light" />
                 <div>
                   <span>{operationError}</span>
+                  {createdProjectId && (
+                    <div className="mt-1">
+                      <Link to={`/projects/${createdProjectId}/tasks`} className="intent-launch-inline-link">
+                        进入已创建项目
+                      </Link>
+                    </div>
+                  )}
                   {technicalError && <details><summary>技术详情</summary><code>{technicalError}</code></details>}
                 </div>
               </div>
@@ -185,7 +241,7 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
             <div className="intent-launch-submit-row">
               <div />
               <PrimaryButton type="submit" busy={busy} disabled={!canCreate || permissionLoading}>
-                {busy ? "正在创建项目" : "创建项目"}
+                {busy ? (createdProjectId ? "正在开启目标驱动" : "正在创建项目") : (createdProjectId ? "重试开启目标驱动" : "创建项目")}
               </PrimaryButton>
             </div>
           </form>

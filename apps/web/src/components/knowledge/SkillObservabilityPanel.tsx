@@ -4,6 +4,7 @@ import {
   projectKnowledgeApi,
   SkillObservabilityHttpError,
   type GlobalSkillObservabilitySummary,
+  type SkillObservabilityDetailsSummary,
   type SkillObservabilityQuery,
   type SkillObservabilitySkillItem,
   type SkillObservabilitySummary,
@@ -63,6 +64,7 @@ export function SkillObservabilityPanel({
   refreshKey,
   loadFn,
   loadGlobalFn,
+  loadDetailsFn,
 }: {
   projectId: string | null;
   projectName?: string | null;
@@ -78,6 +80,11 @@ export function SkillObservabilityPanel({
     query: SkillObservabilityQuery,
     signal: AbortSignal,
   ) => Promise<GlobalSkillObservabilitySummary>;
+  loadDetailsFn?: (
+    projectId: string | null,
+    query: SkillObservabilityQuery,
+    signal: AbortSignal,
+  ) => Promise<SkillObservabilityDetailsSummary>;
 }) {
   const [timeWindow, setTimeWindow] = useState<TimeWindowKey>("30d");
   const [data, setData] = useState<PanelSummary | null>(null);
@@ -85,6 +92,9 @@ export function SkillObservabilityPanel({
   const [forbidden, setForbidden] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [detailsData, setDetailsData] = useState<SkillObservabilityDetailsSummary | null>(null);
+  const [detailsLoading, setDetailsLoading] = useState(false);
+  const [detailsError, setDetailsError] = useState(false);
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>(() => normalizeInitialStatus(initialSignalFilter));
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
@@ -92,6 +102,9 @@ export function SkillObservabilityPanel({
   const [expandedSelector, setExpandedSelector] = useState<string | null>(null);
   const seqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const detailsSeqRef = useRef(0);
+  const detailsAbortRef = useRef<AbortController | null>(null);
+  const activeQueryRef = useRef<SkillObservabilityQuery>({});
 
   useEffect(() => {
     setStatusFilter(normalizeInitialStatus(initialSignalFilter));
@@ -103,7 +116,12 @@ export function SkillObservabilityPanel({
   }, [projectId, timeWindow, statusFilter, sourceFilter, query]);
 
   const resetDetails = useCallback(() => {
+    detailsAbortRef.current?.abort();
+    detailsSeqRef.current += 1;
     setDetailsOpen(false);
+    setDetailsData(null);
+    setDetailsLoading(false);
+    setDetailsError(false);
   }, []);
 
   const load = useCallback(async () => {
@@ -117,9 +135,10 @@ export function SkillObservabilityPanel({
     setLoading(true);
     setForbidden(false);
     setUnavailable(false);
-    const params: SkillObservabilityQuery = {};
+    const params: SkillObservabilityQuery = { section: "core" };
     const since = sinceIsoForWindow(timeWindow);
     if (since) params.since = since;
+    activeQueryRef.current = since ? { since } : {};
     try {
       const next = projectId
         ? await (loadFn ?? projectKnowledgeApi.skillObservability)(projectId, params, controller.signal)
@@ -138,8 +157,8 @@ export function SkillObservabilityPanel({
       setData(next);
     } catch (error) {
       if (seq !== seqRef.current || controller.signal.aborted) return;
-      // 403 立即清空旧统计状态；503 展示未知且绝不回填 0。
-      if (error instanceof SkillObservabilityHttpError && error.status === 403) {
+      // 401/403 立即清空旧统计状态；503 展示未知且绝不回填 0。
+      if (error instanceof SkillObservabilityHttpError && (error.status === 401 || error.status === 403)) {
         setData(null);
         setForbidden(true);
       } else {
@@ -153,15 +172,78 @@ export function SkillObservabilityPanel({
     }
   }, [projectId, timeWindow, loadFn, loadGlobalFn, resetDetails]);
 
+  const loadDetails = useCallback(async () => {
+    detailsAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailsAbortRef.current = controller;
+    const seq = ++detailsSeqRef.current;
+    setDetailsLoading(true);
+    setDetailsError(false);
+    const params: SkillObservabilityQuery = { ...activeQueryRef.current, section: "details" };
+    try {
+      const fetcher = loadDetailsFn
+        ? (pid: string | null, q: SkillObservabilityQuery, sig: AbortSignal) => loadDetailsFn(pid, q, sig)
+        : (pid: string | null, q: SkillObservabilityQuery, sig: AbortSignal) =>
+          pid
+            ? projectKnowledgeApi.skillObservabilityDetails(pid, q, sig)
+            : projectKnowledgeApi.globalSkillObservabilityDetails(q, sig);
+      const next = await fetcher(projectId, params, controller.signal);
+      if (seq !== detailsSeqRef.current || controller.signal.aborted) return;
+      if (projectId && next.project_id && next.project_id !== projectId) {
+        setDetailsError(true);
+        return;
+      }
+      setDetailsData(next);
+    } catch (error) {
+      if (seq !== detailsSeqRef.current || controller.signal.aborted) return;
+      if (error instanceof SkillObservabilityHttpError && (error.status === 401 || error.status === 403)) {
+        setData(null);
+        setDetailsData(null);
+        setDetailsOpen(false);
+        setForbidden(true);
+        return;
+      }
+      setDetailsError(true);
+    } finally {
+      if (seq === detailsSeqRef.current && !controller.signal.aborted) {
+        setDetailsLoading(false);
+      }
+    }
+  }, [projectId, loadDetailsFn]);
+
   useEffect(() => {
     void load();
     return () => {
       abortRef.current?.abort();
+      detailsAbortRef.current?.abort();
     };
   }, [load, refreshKey]);
 
+  const detailsAlreadyLoaded = Boolean(
+    data && (data.loaded_sections?.platform_api === true || data.loaded_sections === undefined),
+  );
+  const detailsReady = detailsAlreadyLoaded || detailsData !== null;
+
+  const handleToggleDetails = useCallback(() => {
+    setDetailsOpen((prev) => {
+      const next = !prev;
+      if (next && data && !detailsAlreadyLoaded && !detailsData && !detailsLoading) {
+        void loadDetails();
+      }
+      return next;
+    });
+  }, [data, detailsAlreadyLoaded, detailsData, detailsLoading, loadDetails]);
+
   const skillItems = useMemo<SkillObservabilitySkillItem[]>(() => data?.skill_items ?? [], [data]);
-  const apiSummary = useMemo(() => data?.platform_api_summary ?? [], [data]);
+  const apiSummary = useMemo(
+    () => detailsData?.platform_api_summary ?? data?.platform_api_summary ?? [],
+    [detailsData, data],
+  );
+  const mergedNotes = useMemo(() => {
+    const base = data?.data_notes ?? [];
+    const extra = detailsData?.data_notes ?? [];
+    return extra.length > 0 ? Array.from(new Set([...base, ...extra])) : base;
+  }, [data, detailsData]);
   const isGlobal = Boolean(data && isGlobalSummary(data));
 
   const filteredSkills = useMemo(() => {
@@ -552,13 +634,13 @@ export function SkillObservabilityPanel({
             )}
           </section>
 
-          {/* 4. 底层平台接口、目录范围、归档覆盖与口径说明（默认折叠） */}
+          {/* 4. 底层平台接口、目录范围、归档覆盖与口径说明（默认折叠，展开按需加载 section=details） */}
           <div className="so-details-disclosure">
             <button
               type="button"
               className="so-details-toggle"
               aria-expanded={detailsOpen}
-              onClick={() => setDetailsOpen((prev) => !prev)}
+              onClick={handleToggleDetails}
             >
               <span>平台接口与统计明细</span>
               <ChevronDown size={13} trigger="none" className={detailsOpen ? "rotate-180" : undefined} />
@@ -598,6 +680,23 @@ export function SkillObservabilityPanel({
                   </div>
                 </div>
 
+                {!detailsAlreadyLoaded && detailsLoading && (
+                  <div className="so-state" role="status">正在加载平台接口明细…</div>
+                )}
+
+                {!detailsAlreadyLoaded && !detailsLoading && detailsError && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 so-state" role="status">
+                    <span>平台接口明细暂不可用（未知）</span>
+                    <button type="button" className="so-refresh-btn" onClick={() => void loadDetails()}>
+                      重试明细
+                    </button>
+                  </div>
+                )}
+
+                {detailsReady && !detailsLoading && !detailsError && apiSummary.length === 0 && (
+                  <div className="so-empty">当前范围暂无平台接口调用记录</div>
+                )}
+
                 {apiSummary.length > 0 && (
                   <div className="so-table-wrap">
                     <table className="so-table">
@@ -629,11 +728,11 @@ export function SkillObservabilityPanel({
                   </div>
                 )}
 
-                {data.data_notes.length > 0 && (
+                {mergedNotes.length > 0 && (
                   <details className="so-notes-details">
                     <summary>统计口径</summary>
                     <ul>
-                      {data.data_notes.map((note, idx) => (
+                      {mergedNotes.map((note, idx) => (
                         <li key={idx}>{note}</li>
                       ))}
                     </ul>

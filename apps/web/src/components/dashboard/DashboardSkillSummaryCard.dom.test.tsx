@@ -213,3 +213,173 @@ test("DashboardSkillSummaryCard 在 403 时静默隐藏，503 时显示暂不可
   assert.match(text, /全局 Skill 态势/u);
   assert.match(text, /暂不可用/u);
 });
+
+test("#1944 DashboardSkillSummaryCard 使用 section=summary、展示 KPI 骨架、读 skill_counts、支持重试与 401 隐藏", async (context) => {
+  const { dom, root, flush } = await withDom(context);
+  const { DashboardSkillSummaryCard } = await import("./DashboardSkillSummaryCard");
+
+  const queries: Array<{ section?: string }> = [];
+  let resolveFirst!: (v: GlobalSkillObservabilitySummary) => void;
+  await act(async () => {
+    root.render(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(DashboardSkillSummaryCard, {
+          loadGlobalFn: (q) => {
+            queries.push(q);
+            return new Promise((resolve) => {
+              resolveFirst = resolve;
+            });
+          },
+        }),
+      ),
+    );
+  });
+
+  // 首屏发起 section=summary 且展示 4 项 KPI 骨架（绝无假零）
+  assert.equal(queries[0]?.section, "summary");
+  assert.equal(dom.window.document.querySelectorAll(".ds-skill-kpi").length, 4);
+  assert.match(dom.window.document.body.textContent ?? "", /加载中/u);
+
+  // 返回精简 summary（skill_items 为空但含 skill_counts）
+  await act(async () => {
+    resolveFirst({
+      ...GLOBAL_SUMMARY,
+      loaded_sections: { core: true, skill_items: false, platform_api: false },
+      skill_items: [],
+      skill_counts: {
+        total_count: 10,
+        attention_count: 3,
+        unused_count: 4,
+        pull_errors_count: 1,
+        unhelpful_feedback_count: 1,
+        high_drop_off_count: 1,
+      },
+    });
+  });
+  await flush();
+  assert.match(dom.window.document.body.textContent ?? "", /需关注 Skill3 项/u);
+
+  // 缺 skill_counts 且 skill_items 未加载时必须显示未知，严禁回退 0
+  await act(async () => {
+    root.render(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(DashboardSkillSummaryCard, {
+          key: "unknown-counts",
+          loadGlobalFn: async () => ({
+            ...GLOBAL_SUMMARY,
+            loaded_sections: { core: true, skill_items: false, platform_api: false },
+            skill_items: [],
+            skill_counts: undefined,
+          }),
+        }),
+      ),
+    );
+  });
+  await flush();
+  assert.match(dom.window.document.body.textContent ?? "", /需关注 Skill未知/u);
+  assert.doesNotMatch(dom.window.document.body.textContent ?? "", /需关注 Skill0/u);
+
+  // 零记录显式文案
+  await act(async () => {
+    root.render(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(DashboardSkillSummaryCard, {
+          key: "empty-scope",
+          loadGlobalFn: async () => ({
+            ...GLOBAL_SUMMARY,
+            project_scope_summary: {
+              total_projects: 1,
+              active_projects: 0,
+              pulled_projects: 0,
+              pull_rate_buckets: { high: 0, medium: 0, low: 0, zero: 0 },
+            },
+            job_counts: {
+              ...GLOBAL_SUMMARY.job_counts,
+              observed_group_jobs: 0,
+              observed_group_pulled_jobs: 0,
+              observed_group_pull_rate: null,
+            },
+            project_summaries: [],
+            skill_items: [],
+            skill_counts: {
+              total_count: 0,
+              attention_count: 0,
+              unused_count: 0,
+              pull_errors_count: 0,
+              unhelpful_feedback_count: 0,
+              high_drop_off_count: 0,
+            },
+          }),
+        }),
+      ),
+    );
+  });
+  await flush();
+  assert.match(dom.window.document.body.textContent ?? "", /近 30 天暂无可调用任务记录/u);
+
+  // 503 后点击重试可恢复
+  let attempt = 0;
+  await act(async () => {
+    root.render(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(DashboardSkillSummaryCard, {
+          key: "retry-card",
+          loadGlobalFn: async () => {
+            attempt += 1;
+            if (attempt === 1) throw new SkillObservabilityHttpError(503, "DOWN", "down");
+            return {
+              ...GLOBAL_SUMMARY,
+              loaded_sections: { core: true, skill_items: false, platform_api: false },
+              skill_items: [],
+              skill_counts: {
+                total_count: 5,
+                attention_count: 2,
+                unused_count: 1,
+                pull_errors_count: 1,
+                unhelpful_feedback_count: 0,
+                high_drop_off_count: 1,
+              },
+            };
+          },
+        }),
+      ),
+    );
+  });
+  await flush();
+  const retryBtn = [...dom.window.document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+    b.textContent === "重试",
+  );
+  assert.ok(retryBtn);
+  await act(async () => {
+    retryBtn.click();
+  });
+  await flush();
+  assert.equal(attempt, 2);
+  assert.match(dom.window.document.body.textContent ?? "", /需关注 Skill2 项/u);
+
+  // 401 静默隐藏
+  await act(async () => {
+    root.render(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(DashboardSkillSummaryCard, {
+          key: "unauth-401",
+          loadGlobalFn: async () => {
+            throw new SkillObservabilityHttpError(401, "UNAUTHORIZED", "unauthorized");
+          },
+        }),
+      ),
+    );
+  });
+  await flush();
+  assert.equal(dom.window.document.body.textContent ?? "", "");
+});

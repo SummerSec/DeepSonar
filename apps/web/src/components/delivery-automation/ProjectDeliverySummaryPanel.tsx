@@ -602,7 +602,7 @@ function DeliverySummaryRow({
             {item.check_item_key && <span className="da-mono">核对项 {item.check_item_key}</span>}
             {item.automation_origin && (
               <span>
-                {item.automation_origin.trigger_kind === "goal_autodispatch" ? "由目标自动补位派发" : "由自动规则派发"}
+                {item.automation_origin.trigger_kind === "goal_autodispatch" ? "由目标驱动派发" : "由自动规则派发"}
               </span>
             )}
           </div>

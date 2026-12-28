@@ -33,6 +33,7 @@ import { openSandboxServerStatus } from "../../opensandbox-health.js";
 import { openSandboxUploadCircuitStatus } from "../../opensandbox-upload-circuit.js";
 import { readTaskExecutionControl } from "../../task-execution-control.js";
 import { readPlatformClaimsControl } from "../platform-claims/store.js";
+import { queryProjectFindingsSummary } from "./findings-summary.js";
 import {
   clampMaxDispatchPerWake,
   computeProjectSlotBreakdown,
@@ -321,8 +322,8 @@ export async function readPlatformBlockerStatus(db: typeof sql): Promise<Platfor
       cause_code: claims.missing ? "platform_state_missing" : "platform_claims_paused",
       cause_label: "平台认领已暂停",
       detail: claims.reason
-        ? `平台全局认领已暂停（${claims.reason}），自动补位已挂起，恢复后自动继续。`
-        : "平台全局认领已暂停，自动补位已挂起，恢复后自动继续。",
+        ? `平台全局认领已暂停（${claims.reason}），目标驱动已挂起，恢复后自动继续。`
+        : "平台全局认领已暂停，目标驱动已挂起，恢复后自动继续。",
     };
   }
 
@@ -332,7 +333,7 @@ export async function readPlatformBlockerStatus(db: typeof sql): Promise<Platfor
       active: true,
       cause_code: "host_disk_pressure",
       cause_label: "宿主机磁盘告警",
-      detail: "宿主机磁盘空间不足，自动补位已挂起。",
+      detail: "宿主机磁盘空间不足，目标驱动已挂起。",
     };
   }
 
@@ -342,7 +343,7 @@ export async function readPlatformBlockerStatus(db: typeof sql): Promise<Platfor
       active: true,
       cause_code: "opensandbox_unhealthy",
       cause_label: "沙箱服务不可用",
-      detail: osHealth.error ? `沙箱服务异常：${osHealth.error}` : "沙箱服务当前不可用，自动补位已挂起。",
+      detail: osHealth.error ? `沙箱服务异常：${osHealth.error}` : "沙箱服务当前不可用，目标驱动已挂起。",
     };
   }
 
@@ -353,8 +354,8 @@ export async function readPlatformBlockerStatus(db: typeof sql): Promise<Platfor
       cause_code: "opensandbox_create_circuit_open",
       cause_label: "沙箱创建熔断",
       detail: createCircuit.lastTripReason
-        ? `沙箱创建触发熔断（${createCircuit.lastTripReason}），自动补位已挂起。`
-        : "沙箱创建触发熔断，自动补位已挂起。",
+        ? `沙箱创建触发熔断（${createCircuit.lastTripReason}），目标驱动已挂起。`
+        : "沙箱创建触发熔断，目标驱动已挂起。",
     };
   }
 
@@ -365,8 +366,8 @@ export async function readPlatformBlockerStatus(db: typeof sql): Promise<Platfor
       cause_code: "opensandbox_upload_circuit_open",
       cause_label: "沙箱上传熔断",
       detail: uploadCircuit.lastTripReason
-        ? `沙箱上传触发熔断（${uploadCircuit.lastTripReason}），自动补位已挂起。`
-        : "沙箱上传触发熔断，自动补位已挂起。",
+        ? `沙箱上传触发熔断（${uploadCircuit.lastTripReason}），目标驱动已挂起。`
+        : "沙箱上传触发熔断，目标驱动已挂起。",
     };
   }
 
@@ -682,8 +683,13 @@ export async function readProjectAutopilotSnapshot(
 export async function readProjectGoalAutopilotView(
   db: typeof sql,
   projectId: string,
+  options?: { includeFindings?: boolean },
 ): Promise<ProjectGoalAutopilotResponse | null> {
-  const snapshot = await readProjectAutopilotSnapshot(db, projectId);
+  const includeFindings = options?.includeFindings !== false;
+  const [snapshot, findingsSection] = await Promise.all([
+    readProjectAutopilotSnapshot(db, projectId),
+    includeFindings ? queryProjectFindingsSummary(db, projectId) : Promise.resolve(null),
+  ]);
   if (!snapshot) return null;
 
   const currentRound = snapshot.currentRound ? serializeGoalRound(snapshot.currentRound) : null;
@@ -701,6 +707,8 @@ export async function readProjectGoalAutopilotView(
     ui_mode: uiMode,
     current_round: currentRound,
     slots: snapshot.slots,
+    findings_summary: findingsSection ? findingsSection.findings_summary : null,
+    recent_confirmed_findings: findingsSection ? findingsSection.recent_confirmed_findings : [],
     in_flight_decision_job: snapshot.inFlightDecisionJob,
     latest_decision_job: snapshot.latestDecisionJob,
     platform_blocker: snapshot.platformBlocker,

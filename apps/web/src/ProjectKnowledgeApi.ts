@@ -270,12 +270,29 @@ const base = (projectId: string) => `/projects/${encodeURIComponent(projectId)}/
 
 export type SkillObservabilityReadability = boolean | "unknown";
 export type SkillObservabilityCountOrUnknown = number | "unknown";
+export type SkillObservabilitySection = "full" | "summary" | "core" | "details";
+
+export interface SkillObservabilitySkillCounts {
+  total_count: number;
+  attention_count: number;
+  unused_count: number;
+  pull_errors_count: number;
+  unhelpful_feedback_count: number;
+  high_drop_off_count: number;
+}
+
+export interface SkillObservabilityLoadedSections {
+  core: boolean;
+  skill_items: boolean;
+  platform_api: boolean;
+}
 
 export interface SkillObservabilityQuery {
   since?: string;
   until?: string;
   version?: string;
   job_type?: string;
+  section?: SkillObservabilitySection;
 }
 
 export type SkillSourceKind = "project" | "external" | "builtin";
@@ -428,9 +445,21 @@ export interface SkillObservabilitySummary {
     client_read_unknown_jobs: number;
   };
   funnel?: SkillObservabilityFunnel;
+  skill_counts?: SkillObservabilitySkillCounts;
+  loaded_sections?: SkillObservabilityLoadedSections;
   skill_items?: SkillObservabilitySkillItem[];
   platform_api_summary?: PlatformApiOperationSummary[];
   data_notes: string[];
+}
+
+export interface SkillObservabilityDetailsSummary {
+  scope: "global" | "project";
+  project_id?: string;
+  sampling_snapshot_at: string;
+  filters: SkillObservabilitySummary["filters"];
+  loaded_sections: SkillObservabilityLoadedSections;
+  platform_api_summary: PlatformApiOperationSummary[];
+  data_notes?: string[];
 }
 
 export interface GlobalSkillObservabilitySummary extends Omit<SkillObservabilitySummary, "project_id"> {
@@ -484,51 +513,60 @@ export class SkillObservabilityHttpError extends Error {
   }
 }
 
+function buildSkillObservabilitySearch(query: SkillObservabilityQuery): string {
+  const params = new URLSearchParams();
+  if (query.since) params.set("since", query.since);
+  if (query.until) params.set("until", query.until);
+  if (query.version) params.set("version", query.version);
+  if (query.job_type) params.set("job_type", query.job_type);
+  if (query.section) params.set("section", query.section);
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
+}
+
+async function fetchSkillObservability<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const response = await authFetch(path, { method: "GET", cache: "no-store", signal });
+  if (!response.ok) {
+    const { errorCode, message } = extractJsonErrorDetail(await readOptionalJsonRecord(response));
+    throw new SkillObservabilityHttpError(
+      response.status,
+      errorCode,
+      message ?? errorCode ?? `HTTP ${response.status}`,
+    );
+  }
+  return parseValidatedJson<T>(response, path);
+}
+
 export const projectKnowledgeApi = {
-  skillObservability: async (
+  skillObservability: (
     projectId: string,
     query: SkillObservabilityQuery = {},
     signal?: AbortSignal,
   ): Promise<SkillObservabilitySummary> => {
-    const params = new URLSearchParams();
-    if (query.since) params.set("since", query.since);
-    if (query.until) params.set("until", query.until);
-    if (query.version) params.set("version", query.version);
-    if (query.job_type) params.set("job_type", query.job_type);
-    const qs = params.toString();
-    const path = `/projects/${encodeURIComponent(projectId)}/skill-observability${qs ? `?${qs}` : ""}`;
-    const response = await authFetch(path, { method: "GET", cache: "no-store", signal });
-    if (!response.ok) {
-      const { errorCode, message } = extractJsonErrorDetail(await readOptionalJsonRecord(response));
-      throw new SkillObservabilityHttpError(
-        response.status,
-        errorCode,
-        message ?? errorCode ?? `HTTP ${response.status}`,
-      );
-    }
-    return parseValidatedJson<SkillObservabilitySummary>(response, path);
+    const path = `/projects/${encodeURIComponent(projectId)}/skill-observability${buildSkillObservabilitySearch(query)}`;
+    return fetchSkillObservability<SkillObservabilitySummary>(path, signal);
   },
-  globalSkillObservability: async (
+  globalSkillObservability: (
     query: SkillObservabilityQuery = {},
     signal?: AbortSignal,
   ): Promise<GlobalSkillObservabilitySummary> => {
-    const params = new URLSearchParams();
-    if (query.since) params.set("since", query.since);
-    if (query.until) params.set("until", query.until);
-    if (query.version) params.set("version", query.version);
-    if (query.job_type) params.set("job_type", query.job_type);
-    const qs = params.toString();
-    const path = `/skill-observability${qs ? `?${qs}` : ""}`;
-    const response = await authFetch(path, { method: "GET", cache: "no-store", signal });
-    if (!response.ok) {
-      const { errorCode, message } = extractJsonErrorDetail(await readOptionalJsonRecord(response));
-      throw new SkillObservabilityHttpError(
-        response.status,
-        errorCode,
-        message ?? errorCode ?? `HTTP ${response.status}`,
-      );
-    }
-    return parseValidatedJson<GlobalSkillObservabilitySummary>(response, path);
+    const path = `/skill-observability${buildSkillObservabilitySearch(query)}`;
+    return fetchSkillObservability<GlobalSkillObservabilitySummary>(path, signal);
+  },
+  skillObservabilityDetails: (
+    projectId: string,
+    query: SkillObservabilityQuery = {},
+    signal?: AbortSignal,
+  ): Promise<SkillObservabilityDetailsSummary> => {
+    const path = `/projects/${encodeURIComponent(projectId)}/skill-observability${buildSkillObservabilitySearch({ ...query, section: "details" })}`;
+    return fetchSkillObservability<SkillObservabilityDetailsSummary>(path, signal);
+  },
+  globalSkillObservabilityDetails: (
+    query: SkillObservabilityQuery = {},
+    signal?: AbortSignal,
+  ): Promise<SkillObservabilityDetailsSummary> => {
+    const path = `/skill-observability${buildSkillObservabilitySearch({ ...query, section: "details" })}`;
+    return fetchSkillObservability<SkillObservabilityDetailsSummary>(path, signal);
   },
   evaluateCloseout: (projectId: string, rootId: string, candidateRef: string) =>
     request<{ work_ref: string }>(`${base(projectId)}/closeout/${encodeURIComponent(rootId)}/evaluate`,

@@ -108,7 +108,7 @@ export function extractDispatchPrompt(
       ? `最多可派发任务数量：${payload.allowed_dispatch_count}`
       : "";
     return [
-      header ? `项目目标自动补位（${header}）` : "项目目标自动补位",
+      header ? `项目目标驱动（${header}）` : "项目目标驱动",
       goalText ? `项目目标：\n${goalText}` : "",
       signal ? `触发信号：${signal}` : "",
       allowed,

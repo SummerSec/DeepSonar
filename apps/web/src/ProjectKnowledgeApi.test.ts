@@ -288,3 +288,52 @@ test("全局 Skill 观测 API 路径编码与 403/503 错误类型保留", async
     globalThis.fetch = originalFetch;
   }
 });
+
+test("#1944 Skill 观测 section 查询参数序列化与按需明细请求契约", async () => {
+  const { SkillObservabilityHttpError } = await import("./ProjectKnowledgeApi");
+  const originalFetch = globalThis.fetch;
+  const paths: string[] = [];
+  let mode: "ok" | "403" | "503" = "ok";
+  globalThis.fetch = (async (input) => {
+    paths.push(String(input));
+    if (mode === "403") return new Response(JSON.stringify({ error: "forbidden" }), { status: 403 });
+    if (mode === "503") return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
+    return new Response(
+      JSON.stringify({
+        scope: "project",
+        project_id: "00000000-0000-4000-8000-000000000001",
+        sampling_snapshot_at: "2026-12-28T08:00:00.000Z",
+        filters: { since: null, until: null, version: null, job_type: null },
+        loaded_sections: { core: false, skill_items: false, platform_api: true },
+        platform_api_summary: [],
+        data_notes: [],
+      }),
+      { status: 200 },
+    );
+  }) as typeof fetch;
+  try {
+    await projectKnowledgeApi.globalSkillObservability({ since: "2026-12-01T00:00:00.000Z", section: "summary" });
+    await projectKnowledgeApi.skillObservability("proj/1", { section: "core" });
+    await projectKnowledgeApi.skillObservabilityDetails("proj/1", { since: "2026-12-01T00:00:00.000Z" });
+    await projectKnowledgeApi.globalSkillObservabilityDetails({ job_type: "explore" });
+    assert.deepEqual(paths, [
+      "/api/skill-observability?since=2026-12-01T00%3A00%3A00.000Z&section=summary",
+      "/api/projects/proj%2F1/skill-observability?section=core",
+      "/api/projects/proj%2F1/skill-observability?since=2026-12-01T00%3A00%3A00.000Z&section=details",
+      "/api/skill-observability?job_type=explore&section=details",
+    ]);
+
+    mode = "403";
+    await assert.rejects(
+      projectKnowledgeApi.skillObservabilityDetails("proj-1"),
+      (err: unknown) => err instanceof SkillObservabilityHttpError && err.status === 403,
+    );
+    mode = "503";
+    await assert.rejects(
+      projectKnowledgeApi.globalSkillObservabilityDetails(),
+      (err: unknown) => err instanceof SkillObservabilityHttpError && err.status === 503,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

@@ -1,13 +1,24 @@
 import {
   OPENUI_REPORT_MAX_BYTES,
+  type GoalAutopilotConfirmedFindingItem,
   type OpenUIReportVerdict,
+  type ProjectAutodispatchDecisionItem,
   type ProjectGoalAutopilotResponse,
 } from "@deepsonar/shared-types";
-import { MODE_BADGE, OUTCOME_META, resolveDispatchedTasks, SIGNAL_LABELS } from "../goal-autopilot/goal-autopilot-view-model";
+import {
+  formatDecisionResultLabel,
+  MODE_BADGE,
+  OUTCOME_META,
+  resolveDispatchedTasks,
+  SIGNAL_LABELS,
+} from "../goal-autopilot/goal-autopilot-view-model";
 import { openuiQuote, serializeOpenUIObject, truncateOpenUIText, utf8ByteLength } from "./openui-lang-encode";
 
 const MAX_DECISION_STEPS = 12;
 const MAX_ACTION_ITEMS = 30;
+const MAX_FINDING_ROWS = 20;
+const LONG_GOAL_EXPAND_THRESHOLD = 240;
+const LONG_EVAL_DETAIL_THRESHOLD = 180;
 
 function resolveVerdict(data: ProjectGoalAutopilotResponse): OpenUIReportVerdict {
   if (data.ui_mode === "platform_blocked") return "high";
@@ -16,9 +27,75 @@ function resolveVerdict(data: ProjectGoalAutopilotResponse): OpenUIReportVerdict
   return "low";
 }
 
+function resolveDecisionVerdict(
+  data: ProjectGoalAutopilotResponse,
+  decision: ProjectAutodispatchDecisionItem,
+): OpenUIReportVerdict {
+  if (decision.outcome === "failed" || decision.outcome === "suspended_platform") return "high";
+  if (decision.outcome === "rejected_preflight") return "needs_review";
+  if (decision.outcome === "slept" && decision.reason_code === "goal_achieved") return "clean";
+  if (data.ui_mode === "waiting_human") return "needs_review";
+  return "low";
+}
+
+function serializeMetric(label: string, value: string, tone: "neutral" | "info" | "success" | "warn" | "danger"): string {
+  return serializeOpenUIObject([
+    ["label", openuiQuote(label)],
+    ["value", openuiQuote(value)],
+    ["tone", openuiQuote(tone)],
+  ]);
+}
+
+function buildMetricsList(data: ProjectGoalAutopilotResponse): string[] {
+  const fs = data.findings_summary;
+  if (fs) {
+    return [
+      serializeMetric("已确认发现簇", String(fs.confirmed_distinct_clusters), fs.confirmed_distinct_clusters > 0 ? "success" : "neutral"),
+      serializeMetric("已确认原始数", String(fs.confirmed_raw_count), fs.confirmed_raw_count > 0 ? "info" : "neutral"),
+      serializeMetric("待验证", String(fs.pending_or_verifying_count), fs.pending_or_verifying_count > 0 ? "warn" : "neutral"),
+      serializeMetric("待人工", String(fs.needs_human_count + data.slots.waiting_human_count), fs.needs_human_count + data.slots.waiting_human_count > 0 ? "warn" : "neutral"),
+      serializeMetric("槽位占用", `${data.slots.occupied_slots}/${data.slots.project_limit}`, data.slots.occupied_slots >= data.slots.project_limit ? "warn" : "info"),
+      serializeMetric("运行中", String(data.slots.running_count), data.slots.running_count > 0 ? "info" : "neutral"),
+    ];
+  }
+  return [
+    serializeMetric("槽位占用", `${data.slots.occupied_slots}/${data.slots.project_limit}`, data.slots.occupied_slots >= data.slots.project_limit ? "warn" : "info"),
+    serializeMetric("空闲槽位", String(data.slots.free_slots), data.slots.free_slots > 0 ? "success" : "neutral"),
+    serializeMetric("运行中", String(data.slots.running_count), data.slots.running_count > 0 ? "info" : "neutral"),
+    serializeMetric("待人工", String(data.slots.waiting_human_count), data.slots.waiting_human_count > 0 ? "warn" : "neutral"),
+    serializeMetric("已完成", String(data.slots.completed_count), data.slots.completed_count > 0 ? "success" : "neutral"),
+    serializeMetric("失败", String(data.slots.failed_count), data.slots.failed_count > 0 ? "danger" : "neutral"),
+  ];
+}
+
+function serializeFindingRows(findings: readonly GoalAutopilotConfirmedFindingItem[]): string[] {
+  return findings.slice(0, MAX_FINDING_ROWS).map((item) =>
+    serializeOpenUIObject([
+      ["id", openuiQuote(item.id)],
+      ["title", openuiQuote(truncateOpenUIText(item.title, 120))],
+      ["severity", openuiQuote(item.severity || "info")],
+      ["verifyStatus", openuiQuote("confirmed")],
+      ["location", item.canvas_id ? openuiQuote(`任务 ${item.canvas_id.slice(0, 8)}`) : undefined],
+      ["summary", item.cluster_confirmed_count > 1 ? openuiQuote(`同簇确认 ${item.cluster_confirmed_count} 条`) : undefined],
+    ]),
+  );
+}
+
+function extractCompactSummary(detail: string | null | undefined, fallback: string): string {
+  const normalized = (detail ?? "").replace(/\s+/g, " ").trim();
+  if (!normalized) return fallback;
+  if (normalized.length <= LONG_EVAL_DETAIL_THRESHOLD) return normalized;
+  const sentenceEnd = normalized.search(/[。；！？]/);
+  if (sentenceEnd >= 12 && sentenceEnd < LONG_EVAL_DETAIL_THRESHOLD) {
+    return normalized.slice(0, sentenceEnd + 1);
+  }
+  return truncateOpenUIText(normalized, LONG_EVAL_DETAIL_THRESHOLD);
+}
+
 export function buildGoalAutopilotMarkdown(data: ProjectGoalAutopilotResponse): string {
   const round = data.current_round;
   const modeLabel = MODE_BADGE[data.ui_mode]?.label ?? data.ui_mode;
+  const fs = data.findings_summary;
   const lines: string[] = [
     `# ${round ? `第 ${round.round_number} 轮项目目标推进简报` : "项目目标推进简报"}`,
     "",
@@ -26,8 +103,20 @@ export function buildGoalAutopilotMarkdown(data: ProjectGoalAutopilotResponse): 
     `- **并发槽位**：${data.slots.occupied_slots} / ${data.slots.project_limit}（空闲 ${data.slots.free_slots}）`,
     `- **任务计数**：运行中 ${data.slots.running_count} · 待人工 ${data.slots.waiting_human_count} · 已完成 ${data.slots.completed_count} · 失败 ${data.slots.failed_count}`,
   ];
+  if (fs) {
+    lines.push(
+      `- **发现统计**：已确认发现簇 ${fs.confirmed_distinct_clusters} · 已确认原始数 ${fs.confirmed_raw_count} · 待验证 ${fs.pending_or_verifying_count} · 待人工 ${fs.needs_human_count}`,
+    );
+  }
   if (round) {
-    lines.push(`- **目标内容**：${round.goal_text}`);
+    lines.push("", "## 当前目标", "", round.goal_text);
+  }
+  const findings = data.recent_confirmed_findings ?? [];
+  if (findings.length > 0) {
+    lines.push("", "## 近期已确认发现", "");
+    for (const item of findings.slice(0, MAX_FINDING_ROWS)) {
+      lines.push(`- [${item.severity || "info"}] ${item.title}（${item.id.slice(0, 8)}）`);
+    }
   }
   if (data.decisions.length > 0) {
     lines.push("", "## 近期调度决策轨迹", "");
@@ -49,6 +138,7 @@ export function buildGoalAutopilotMarkdown(data: ProjectGoalAutopilotResponse): 
 function buildSourceWithLimits(
   data: ProjectGoalAutopilotResponse,
   decisionLimit: number,
+  findingLimit: number,
 ): string {
   const round = data.current_round;
   const modeLabel = MODE_BADGE[data.ui_mode]?.label ?? data.ui_mode;
@@ -57,38 +147,7 @@ function buildSourceWithLimits(
   const lines: string[] = [];
   const sectionRefs: string[] = ["metrics"];
 
-  const metrics = [
-    serializeOpenUIObject([
-      ["label", openuiQuote("槽位占用")],
-      ["value", openuiQuote(`${data.slots.occupied_slots}/${data.slots.project_limit}`)],
-      ["tone", openuiQuote(data.slots.occupied_slots >= data.slots.project_limit ? "warn" : "info")],
-    ]),
-    serializeOpenUIObject([
-      ["label", openuiQuote("空闲槽位")],
-      ["value", openuiQuote(String(data.slots.free_slots))],
-      ["tone", openuiQuote(data.slots.free_slots > 0 ? "success" : "neutral")],
-    ]),
-    serializeOpenUIObject([
-      ["label", openuiQuote("运行中")],
-      ["value", openuiQuote(String(data.slots.running_count))],
-      ["tone", openuiQuote(data.slots.running_count > 0 ? "info" : "neutral")],
-    ]),
-    serializeOpenUIObject([
-      ["label", openuiQuote("待人工")],
-      ["value", openuiQuote(String(data.slots.waiting_human_count))],
-      ["tone", openuiQuote(data.slots.waiting_human_count > 0 ? "warn" : "neutral")],
-    ]),
-    serializeOpenUIObject([
-      ["label", openuiQuote("已完成")],
-      ["value", openuiQuote(String(data.slots.completed_count))],
-      ["tone", openuiQuote(data.slots.completed_count > 0 ? "success" : "neutral")],
-    ]),
-    serializeOpenUIObject([
-      ["label", openuiQuote("失败")],
-      ["value", openuiQuote(String(data.slots.failed_count))],
-      ["tone", openuiQuote(data.slots.failed_count > 0 ? "danger" : "neutral")],
-    ]),
-  ];
+  const metrics = buildMetricsList(data);
   lines.push(`metrics = MetricGrid([${metrics.join(", ")}])`);
 
   if (data.platform_blocker.active) {
@@ -107,6 +166,25 @@ function buildSourceWithLimits(
       `stateNotice = Callout(${openuiQuote(tone)}, ${openuiQuote(modeLabel)}, ${openuiQuote(truncateOpenUIText(round.sleep_reason_detail, 260))})`,
     );
     sectionRefs.push("stateNotice");
+  }
+
+  if (round) {
+    const goalDefaultOpen = round.goal_text.length <= LONG_GOAL_EXPAND_THRESHOLD && !round.goal_text.includes("\n");
+    lines.push(`goalBlock = MarkdownBlock(${openuiQuote(round.goal_text)})`);
+    lines.push(
+      `goalSec = Section(${openuiQuote("当前目标")}, ${openuiQuote(`第 ${round.round_number} 轮 · v${round.revision}`)}, ${goalDefaultOpen ? "true" : "false"}, [goalBlock])`,
+    );
+    sectionRefs.push("goalSec");
+  }
+
+  const findings = (data.recent_confirmed_findings ?? []).slice(0, findingLimit);
+  if (findings.length > 0) {
+    const rows = serializeFindingRows(findings);
+    lines.push(`findingTable = FindingTable(${openuiQuote("近期已确认发现")}, [${rows.join(", ")}])`);
+    lines.push(
+      `findingSec = Section(${openuiQuote("近期已确认发现")}, ${openuiQuote(`${findings.length} 条`)}, false, [findingTable])`,
+    );
+    sectionRefs.push("findingSec");
   }
 
   const orderedDecisions = data.decisions.slice(0, decisionLimit).reverse();
@@ -151,7 +229,7 @@ function buildSourceWithLimits(
           ["priority", openuiQuote("p0")],
           ["title", openuiQuote("排查平台阻塞原因")],
           ["target", openuiQuote(data.platform_blocker.cause_label || "平台状态")],
-          ["action", openuiQuote(truncateOpenUIText(data.platform_blocker.detail || "等待平台恢复后复核自动推进状态。", 180))],
+          ["action", openuiQuote(truncateOpenUIText(data.platform_blocker.detail || "等待平台恢复后复核目标驱动状态。", 180))],
         ]),
       );
     }
@@ -183,18 +261,122 @@ function buildSourceWithLimits(
     : modeLabel;
   const execSummary = round
     ? truncateOpenUIText(round.goal_text, 240)
-    : "当前项目尚未设定自动推进目标。";
+    : "当前项目尚未设定目标驱动目标。";
 
   const rootLine = `root = ReportDocument(${openuiQuote(title)}, ${openuiQuote(subtitle)}, ${openuiQuote(verdict)}, ${openuiQuote(execSummary)}, [${sectionRefs.join(", ")}], ${openuiQuote(modeLabel)})`;
   return [rootLine, ...lines].join("\n");
 }
 
 export function buildGoalAutopilotOpenUI(data: ProjectGoalAutopilotResponse): string {
-  const full = buildSourceWithLimits(data, MAX_DECISION_STEPS);
+  const full = buildSourceWithLimits(data, MAX_DECISION_STEPS, MAX_FINDING_ROWS);
   if (utf8ByteLength(full) <= OPENUI_REPORT_MAX_BYTES) return full;
-  for (const limit of [6, 3, 0]) {
-    const candidate = buildSourceWithLimits(data, limit);
+  for (const [dLimit, fLimit] of [[6, 10], [3, 5], [0, 5], [0, 0]] as const) {
+    const candidate = buildSourceWithLimits(data, dLimit, fLimit);
     if (utf8ByteLength(candidate) <= OPENUI_REPORT_MAX_BYTES) return candidate;
   }
-  return buildSourceWithLimits(data, 0);
+  return buildSourceWithLimits(data, 0, 0);
+}
+
+export function buildGoalEvaluationMarkdown(
+  data: ProjectGoalAutopilotResponse,
+  decision: ProjectAutodispatchDecisionItem,
+): string {
+  const round = data.current_round;
+  const signal = SIGNAL_LABELS[decision.trigger_signal] ?? decision.trigger_signal;
+  const detailText = (decision.reason_detail || decision.decision_job_error || "").trim();
+  const fs = data.findings_summary;
+  const lines: string[] = [
+    `### ${formatDecisionResultLabel(decision)}`,
+    "",
+    `- **触发**：${signal} · 第 ${round?.round_number ?? 1} 轮 v${decision.goal_revision}`,
+  ];
+  if (fs) {
+    lines.push(
+      `- **发现统计**：已确认发现簇 ${fs.confirmed_distinct_clusters} · 已确认原始数 ${fs.confirmed_raw_count} · 待验证 ${fs.pending_or_verifying_count} · 待人工 ${fs.needs_human_count}`,
+    );
+  } else {
+    lines.push(
+      `- **槽位**：${data.slots.occupied_slots}/${data.slots.project_limit} · 运行中 ${data.slots.running_count} · 已完成 ${data.slots.completed_count}`,
+    );
+  }
+  if (detailText) {
+    lines.push("", detailText);
+  }
+  const findings = data.recent_confirmed_findings ?? [];
+  if (findings.length > 0) {
+    lines.push("", "## 近期已确认发现", "");
+    for (const item of findings.slice(0, MAX_FINDING_ROWS)) {
+      lines.push(`- [${item.severity || "info"}] ${item.title}（${item.id.slice(0, 8)}）`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function buildEvaluationSourceWithLimits(
+  data: ProjectGoalAutopilotResponse,
+  decision: ProjectAutodispatchDecisionItem,
+  findingLimit: number,
+): string {
+  const round = data.current_round;
+  const signal = SIGNAL_LABELS[decision.trigger_signal] ?? decision.trigger_signal;
+  const verdict = resolveDecisionVerdict(data, decision);
+  const outcomeMeta = OUTCOME_META[decision.outcome] ?? { label: decision.outcome, tone: "muted" };
+  const verdictLabel = decision.outcome === "slept" && decision.reason_code === "goal_achieved"
+    ? "本轮已达成"
+    : outcomeMeta.label;
+  const detailText = (decision.reason_detail || decision.decision_job_error || "").trim();
+  const isLongDetail = detailText.length > LONG_EVAL_DETAIL_THRESHOLD || detailText.includes("\n");
+  const title = formatDecisionResultLabel(decision);
+  const subtitle = `触发：${signal} · 第 ${round?.round_number ?? 1} 轮 v${decision.goal_revision}`;
+  const execSummary = extractCompactSummary(detailText, "本次评估已记录决策结果。");
+
+  const lines: string[] = [];
+  const sectionRefs: string[] = ["metrics"];
+
+  const metrics = buildMetricsList(data);
+  lines.push(`metrics = MetricGrid([${metrics.join(", ")}])`);
+
+  if (detailText && isLongDetail) {
+    lines.push(`evalDetail = MarkdownBlock(${openuiQuote(detailText)})`);
+    lines.push(
+      `evalDetailSec = Section(${openuiQuote("完整评估说明")}, ${openuiQuote(`${detailText.length} 字`)}, false, [evalDetail])`,
+    );
+    sectionRefs.push("evalDetailSec");
+  } else if (detailText) {
+    const tone = decision.outcome === "failed" || decision.outcome === "suspended_platform"
+      ? "danger"
+      : decision.outcome === "rejected_preflight"
+        ? "warn"
+        : decision.outcome === "dispatched" || (decision.outcome === "slept" && decision.reason_code === "goal_achieved")
+          ? "success"
+          : "info";
+    lines.push(`evalNote = Callout(${openuiQuote(tone)}, ${openuiQuote("评估结论")}, ${openuiQuote(detailText)})`);
+    sectionRefs.push("evalNote");
+  }
+
+  const findings = (data.recent_confirmed_findings ?? []).slice(0, findingLimit);
+  if (findings.length > 0) {
+    const rows = serializeFindingRows(findings);
+    lines.push(`findingTable = FindingTable(${openuiQuote("近期已确认发现")}, [${rows.join(", ")}])`);
+    lines.push(
+      `findingSec = Section(${openuiQuote("近期已确认发现")}, ${openuiQuote(`${findings.length} 条`)}, false, [findingTable])`,
+    );
+    sectionRefs.push("findingSec");
+  }
+
+  const rootLine = `root = ReportDocument(${openuiQuote(title)}, ${openuiQuote(subtitle)}, ${openuiQuote(verdict)}, ${openuiQuote(execSummary)}, [${sectionRefs.join(", ")}], ${openuiQuote(verdictLabel)})`;
+  return [rootLine, ...lines].join("\n");
+}
+
+export function buildGoalEvaluationOpenUI(
+  data: ProjectGoalAutopilotResponse,
+  decision: ProjectAutodispatchDecisionItem,
+): string {
+  const full = buildEvaluationSourceWithLimits(data, decision, MAX_FINDING_ROWS);
+  if (utf8ByteLength(full) <= OPENUI_REPORT_MAX_BYTES) return full;
+  for (const fLimit of [10, 5, 0] as const) {
+    const candidate = buildEvaluationSourceWithLimits(data, decision, fLimit);
+    if (utf8ByteLength(candidate) <= OPENUI_REPORT_MAX_BYTES) return candidate;
+  }
+  return buildEvaluationSourceWithLimits(data, decision, 0);
 }

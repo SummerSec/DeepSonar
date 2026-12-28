@@ -305,7 +305,7 @@ for (const transport of ["", "hdc", "adb"] as const) {
       });
     };
     await fill("#task-title", "设备选择回归");
-    await fill("textarea", "在已授权的模拟器上检查连通性");
+    await fill("#task-content", "在已授权的模拟器上检查连通性");
     if (transport) {
       await act(async () => env.container.querySelector<HTMLButtonElement>('[aria-label="设备连接方式"]')!.click());
       const option = [...env.dom.window.document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(node => node.textContent?.includes(transport));

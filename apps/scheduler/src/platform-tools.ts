@@ -256,7 +256,7 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
     "### `propose_next_tasks` — 提案下一批推进项目目标的独立任务",
     "- 仅 `goal_dispatcher` 系统角色可用。参数：`tasks`（1..allowed_dispatch_count 项，每项必填 `title`、`content`、`dedupe_rationale`，可选 `allow_egress`、`task_contract`、`environment`、`shared_asset_inputs`）与 `summary`。",
     "- 边界：不得重复已有活跃/等待人工/暂停/定时的任务标题，也不得重启用户暂停、定时或归档的任务；所有任务在 Scheduler 单事务内复核目标修订、空闲槽位与契约预检，可修正错误返回 RepairFeedback。",
-    '- 示例：`{"tasks":[{"title":"审计支付回调签名校验","content":"核查支付回调接口验签与重放保护，提交可复现事实或安全发现。","dedupe_rationale":"既有任务仅覆盖登录认证，尚未覆盖支付回调模块"}],"summary":"补位 1 项支付回调验签审计任务"}`',
+    '- 示例：`{"tasks":[{"title":"审计支付回调签名校验","content":"核查支付回调接口验签与重放保护，提交可复现事实或安全发现。","dedupe_rationale":"既有任务仅覆盖登录认证，尚未覆盖支付回调模块"}],"summary":"目标驱动派发 1 项支付回调验签审计任务"}`',
   ].join("\n"),
   enter_idle_sleep: [
     "### `enter_idle_sleep` — 标记项目目标已达成或进入事件驱动休眠",
