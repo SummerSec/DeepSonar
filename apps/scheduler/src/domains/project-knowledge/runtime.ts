@@ -32,14 +32,18 @@ async function recordSkillRuntimeAudit(
   },
 ): Promise<void> {
   try {
-    const afterJson = entry.after === undefined ? null : JSON.stringify(entry.after);
+    const afterParam = entry.after === undefined
+      ? null
+      : typeof db.json === "function"
+        ? db.json(entry.after as never)
+        : (entry.after as never);
     await db`
       INSERT INTO audit_logs (
         actor_type, actor_id, action, project_id,
         resource_type, resource_id, after_json, result, error_code
       ) VALUES (
         'system', 'scheduler', ${entry.action}, ${entry.projectId},
-        'job', ${entry.jobId}, ${afterJson}::jsonb, ${entry.result}, ${entry.errorCode ?? null}
+        'job', ${entry.jobId}, ${afterParam}, ${entry.result}, ${entry.errorCode ?? null}
       )`;
   } catch (error) {
     warnSwallowedError("project-knowledge", `skill_runtime_audit_${entry.action}`, error, {

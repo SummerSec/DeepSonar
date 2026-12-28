@@ -470,6 +470,7 @@ export interface JobSkillObservabilitySummary {
   skill_records?: JobSkillRecord[];
   platform_api_calls?: JobPlatformApiCall[];
   platform_api_summary?: PlatformApiOperationSummary[];
+  data_notes?: string[];
 }
 
 export class SkillObservabilityHttpError extends Error {

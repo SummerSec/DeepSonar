@@ -21,12 +21,12 @@ import type { KnowledgeDb } from "./types.js";
 import {
   PLATFORM_API_CALLED_ACTION,
   SKILL_AUDIT_ACTIONS,
-  SKILL_OBSERVABILITY_DATA_NOTES,
   computeProjectSkillObservability,
   type ObservabilityAuditInput,
   type ObservabilityJobInput,
   type ObservabilityUsageInput,
 } from "./skill-observability.js";
+import { readAuditRequestCount } from "./skill-observability-audit.js";
 
 export const BUILTIN_SKILL_SOURCE_NAME = "DeepSonar-Builtin";
 
@@ -393,7 +393,7 @@ export function computeGlobalSkillObservability(
     project_summaries: projectSummaries,
     skill_items: skillItems,
     platform_api_summary: aggregate.platform_api_summary,
-    data_notes: [...SKILL_OBSERVABILITY_DATA_NOTES],
+    data_notes: aggregate.data_notes,
   };
 }
 
@@ -509,7 +509,7 @@ export async function readGlobalSkillObservability(
       project_id: string;
       resource_id: string | null;
       action: string;
-      after_json: Record<string, unknown> | null;
+      after_json: unknown;
       result: string | null;
       error_code: string | null;
       at: string | Date | null;
@@ -599,10 +599,7 @@ export async function readGlobalSkillObservability(
     list.push({
       job_id: row.resource_id,
       action: row.action,
-      request_count:
-        row.after_json && typeof row.after_json.request_count === "number"
-          ? row.after_json.request_count
-          : undefined,
+      request_count: readAuditRequestCount(row.after_json),
       after_json: row.after_json,
       result: row.result,
       error_code: row.error_code,

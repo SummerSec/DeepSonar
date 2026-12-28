@@ -41,6 +41,16 @@ import {
   resolveSkillDisplayMeta,
   type ObservabilityCatalogEntry,
 } from "./skill-observability-global.js";
+import {
+  formatMalformedAuditDataNote,
+  isPlainAuditObject,
+  readAuditRequestCount,
+  readMalformedSkillAndPlatformAuditSummaryWithActions,
+  summarizeMalformedAuditRows,
+  type MalformedAuditSummary,
+} from "./skill-observability-audit.js";
+
+export { type MalformedAuditSummary } from "./skill-observability-audit.js";
 
 const ProjectIdSchema = z.string().uuid();
 const PROJECT_MEMORY_PREFIX = "project-memory:";
@@ -94,8 +104,20 @@ function readFeedbackOutcome(feedback: Record<string, unknown> | null): string |
   return null;
 }
 
-function readReturnedSelectors(after: Record<string, unknown> | null | undefined): string[] | null {
-  if (!after || typeof after !== "object") return null;
+const SKILL_AUDIT_ACTION_SET: ReadonlySet<string> = new Set(Object.values(SKILL_AUDIT_ACTIONS));
+
+export function readMalformedSkillAndPlatformAuditSummary(
+  db: KnowledgeDb,
+  scope: { projectId?: string | null; jobId?: string | null } = {},
+): Promise<MalformedAuditSummary> {
+  return readMalformedSkillAndPlatformAuditSummaryWithActions(db, scope, {
+    platformApiAction: PLATFORM_API_CALLED_ACTION,
+    skillActions: Object.values(SKILL_AUDIT_ACTIONS),
+  });
+}
+
+function readReturnedSelectors(after: unknown): string[] | null {
+  if (!isPlainAuditObject(after)) return null;
   const raw = after.returned_selectors;
   if (!Array.isArray(raw)) return null;
   return raw
@@ -104,10 +126,10 @@ function readReturnedSelectors(after: Record<string, unknown> | null | undefined
 }
 
 function readAuthorizedAuditSelector(
-  after: Record<string, unknown> | null | undefined,
+  after: unknown,
   knownAuthorizedSelectors: ReadonlySet<string>,
 ): string | null {
-  if (!after || typeof after !== "object") return null;
+  if (!isPlainAuditObject(after)) return null;
   const raw = after.selector;
   if (typeof raw !== "string" || !raw.trim()) return null;
   const selector = raw.trim();
@@ -136,7 +158,7 @@ function aggregatePlatformApiCalls(
 
   for (const row of auditRows) {
     if (row.action !== PLATFORM_API_CALLED_ACTION) continue;
-    const after = row.after_json;
+    const after = isPlainAuditObject(row.after_json) ? row.after_json : null;
     const operation = after && typeof after.operation === "string" && after.operation.trim()
       ? after.operation.trim()
       : null;
@@ -297,7 +319,7 @@ export interface ObservabilityAuditInput {
   job_id: string | null;
   action: string;
   request_count?: number | null;
-  after_json?: Record<string, unknown> | null;
+  after_json?: unknown;
   result?: string | null;
   error_code?: string | null;
   at?: string | Date | null;
@@ -543,7 +565,7 @@ export function computeProjectSkillObservability(
     if (row.action !== SKILL_AUDIT_ACTIONS.queryMatched) continue;
     const returned = readReturnedSelectors(row.after_json);
     if (returned === null) continue;
-    const isBrowse = isBrowseQueryAudit(row.after_json);
+    const isBrowse = isBrowseQueryAudit(isPlainAuditObject(row.after_json) ? row.after_json : null);
     if (isBrowse) {
       anyBrowseSelectorEvidence = true;
       if (row.job_id) {
@@ -730,7 +752,14 @@ export function computeProjectSkillObservability(
     },
     skill_items: skillItems,
     platform_api_summary: platformApiSummary,
-    data_notes: [...SKILL_OBSERVABILITY_DATA_NOTES],
+    data_notes: (() => {
+      const malformedNote = formatMalformedAuditDataNote(
+        summarizeMalformedAuditRows(auditRows, PLATFORM_API_CALLED_ACTION, SKILL_AUDIT_ACTION_SET),
+      );
+      return malformedNote
+        ? [...SKILL_OBSERVABILITY_DATA_NOTES, malformedNote]
+        : [...SKILL_OBSERVABILITY_DATA_NOTES];
+    })(),
   };
 }
 
@@ -901,6 +930,12 @@ export function computeJobSkillObservability(input: {
     .sort((a, b) => jobStatusOrder[a.status] - jobStatusOrder[b.status] || a.selector.localeCompare(b.selector));
 
   const { calls: platformApiCalls, summary: platformApiSummary } = aggregatePlatformApiCalls(jobAuditRows);
+  const malformedSummary = summarizeMalformedAuditRows(
+    jobAuditRows,
+    PLATFORM_API_CALLED_ACTION,
+    SKILL_AUDIT_ACTION_SET,
+  );
+  const malformedNote = formatMalformedAuditDataNote(malformedSummary);
 
   const queryStatus: SkillObservabilityQueryStatus =
     seenBusiness.size > 0 || actions.has(SKILL_AUDIT_ACTIONS.queryMatched)
@@ -923,7 +958,7 @@ export function computeJobSkillObservability(input: {
 
   const feedbackStatus: SkillObservabilityFeedbackStatus = hasFeedback ? "recorded" : "unknown";
 
-  let evidenceLabel = "证据不足";
+  let evidenceLabel = malformedSummary.total_malformed_rows > 0 ? "证据不完整" : "证据不足";
   if (!authorized) evidenceLabel = "未获授权";
   else if (pullStatus === "server_returned") evidenceLabel = "服务端有记录";
   else if (pullStatus === "denied") evidenceLabel = "请求被拒";
@@ -951,6 +986,7 @@ export function computeJobSkillObservability(input: {
     skill_records: skillRecords,
     platform_api_calls: platformApiCalls,
     platform_api_summary: platformApiSummary,
+    ...(malformedNote ? { data_notes: [malformedNote] } : {}),
   };
 }
 
@@ -1030,10 +1066,7 @@ export async function readProjectSkillObservability(
   const auditEvidence: ObservabilityAuditInput[] = auditRows.map((row) => ({
     job_id: row.resource_id,
     action: row.action,
-    request_count:
-      row.after_json && typeof row.after_json.request_count === "number"
-        ? row.after_json.request_count
-        : undefined,
+    request_count: readAuditRequestCount(row.after_json),
     after_json: row.after_json,
     result: row.result,
     error_code: row.error_code,
@@ -1104,10 +1137,7 @@ export async function readJobSkillObservability(
     auditEvidence: auditRows.map((row) => ({
       job_id: row.resource_id,
       action: row.action,
-      request_count:
-        row.after_json && typeof row.after_json.request_count === "number"
-          ? row.after_json.request_count
-          : undefined,
+      request_count: readAuditRequestCount(row.after_json),
       after_json: row.after_json,
       result: row.result,
       error_code: row.error_code,

@@ -403,7 +403,7 @@ test("#1873 / #1850 runtime 过程审计写入无敏感词、返回明确 note�
   const manifestHash = createHash("sha256").update(manifestBytes).digest("hex");
   blobs.set(sharedAssetBlobUri(manifestHash), manifestBytes);
 
-  const audits: Array<{ action: string; result: string; errorCode: string | null; afterJson: string | null }> = [];
+  const audits: Array<{ action: string; result: string; errorCode: string | null; after: unknown; usedDbJson: boolean; afterJson: string | null }> = [];
   let failAudit = false;
   let sourceRevoked = false;
   const usageId = randomUUID();
@@ -411,18 +411,26 @@ test("#1873 / #1850 runtime 过程审计写入无敏感词、返回明确 note�
   const attemptId = randomUUID();
 
   let frozenSnapshot: Record<string, unknown> = {};
-  const mockDb = (async (strings: TemplateStringsArray, ...values: unknown[]) => {
-    const query = strings.join("?").replace(/\s+/gu, " ").trim();
-    if (query.startsWith("INSERT INTO audit_logs")) {
-      if (failAudit) throw new Error("audit table unavailable");
-      audits.push({
-        action: String(values[0]),
-        afterJson: values[3] === null ? null : String(values[3]),
-        result: String(values[4]),
-        errorCode: values[5] === null ? null : String(values[5]),
-      });
-      return [];
-    }
+  const mockDb = Object.assign(
+    async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const query = strings.join("?").replace(/\s+/gu, " ").trim();
+      if (query.startsWith("INSERT INTO audit_logs")) {
+        if (failAudit) throw new Error("audit table unavailable");
+        const rawAfter = values[3];
+        const wrapped = rawAfter && typeof rawAfter === "object" && "__jsonb" in (rawAfter as Record<string, unknown>)
+          ? (rawAfter as { __jsonb: true; value: unknown })
+          : null;
+        const afterValue = wrapped ? wrapped.value : rawAfter;
+        audits.push({
+          action: String(values[0]),
+          after: afterValue,
+          usedDbJson: Boolean(wrapped),
+          afterJson: afterValue === null || afterValue === undefined ? null : JSON.stringify(afterValue),
+          result: String(values[4]),
+          errorCode: values[5] === null ? null : String(values[5]),
+        });
+        return [];
+      }
     if (query.includes("FROM skill_sources ss") && query.includes("ORDER BY")) {
       return [{
         id: SOURCE_A,
@@ -460,8 +468,10 @@ test("#1873 / #1850 runtime 过程审计写入无敏感词、返回明确 note�
     if (query.startsWith("INSERT INTO project_knowledge_usages")) {
       return [{ id: usageId }];
     }
-    throw new Error(`unexpected query: ${query}`);
-  }) as unknown as KnowledgeDb;
+      throw new Error(`unexpected query: ${query}`);
+    },
+    { json: (value: unknown) => ({ __jsonb: true, value }) },
+  ) as unknown as KnowledgeDb;
 
   try {
     const frozenCatalog = await freezeJobSkillCatalog(mockDb as never, PROJECT_ID);
@@ -506,7 +516,8 @@ test("#1873 / #1850 runtime 过程审计写入无敏感词、返回明确 note�
     });
     assert.equal(pulled!.accepted, true);
     assert.equal(audits.at(-1)?.action, SKILL_AUDIT_ACTIONS.pullRequested);
-    assert.equal(JSON.parse(audits.at(-1)!.afterJson!).request_count, 1);
+    assert.equal(audits.at(-1)?.usedDbJson, true);
+    assert.equal((audits.at(-1)?.after as Record<string, unknown>).request_count, 1);
 
     // 4. pull_skill 哈希不匹配 → 记录 pull_failed，且保留已通过授权校验的规范 selector
     await assert.rejects(
@@ -519,7 +530,8 @@ test("#1873 / #1850 runtime 过程审计写入无敏感词、返回明确 note�
     );
     assert.equal(audits.at(-1)?.action, SKILL_AUDIT_ACTIONS.pullFailed);
     assert.equal(audits.at(-1)?.errorCode, "SKILL_HASH_MISMATCH");
-    const hashMismatchAfter = JSON.parse(audits.at(-1)!.afterJson!) as Record<string, unknown>;
+    assert.equal(audits.at(-1)?.usedDbJson, true);
+    const hashMismatchAfter = audits.at(-1)!.after as Record<string, unknown>;
     assert.equal(hashMismatchAfter.selector, entry.selector);
     assert.equal(hashMismatchAfter.selector_verified, true);
 
