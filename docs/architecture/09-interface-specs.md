@@ -532,10 +532,10 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
 - **Control API**：`list_coverage_frontier`（只读，支持默认 `canvas` 作用域与非盲审 `scope: "project"` 项目级只读去重提示；当 `isBlindCoverageScope` 命中独立盲审作用域——`jobType` 为 `verify_finding`/`verify`、`graphScope` 为 `verify`、`roleName` 为 `verify`/`review` 或 `isolationMode` 为 `independent_review`——直接拒绝 `scope: "project"` 并返回 `422 OPERATION_REJECTED` / `invalid_payload`，不泄露跨画布信息或对象存在性）与 `upsert_coverage_items`（仅限当前绑定 Canvas，事务内行锁迁移、跨画布 `evidence_fact_id` 校验并写 `coverage` 语义事件；均禁止携带 `canvas_id` / `project_id`，`verify`/`report` 系统角色不含写入权限）；`emit_fact` 支持可选严格字段 `preconditions`（身份、角色、环境、请求上下文、阻塞原因、未测维度），非法/空对象返回可修正 `RepairFeedback`，并在 Artifact 与图投影透传。
 - **Plan v2 与完成门**：`CompletionPolicy.convergence_mode` 支持 `reachability`（默认）与 `coverage`（随用户 CAS 锁定）；`coverage` 模式下未清零且预算未耗尽时，Hub `complete` 返回 `coverage_frontier_incomplete` 与固定结构五态汇总（不泄露自由文本，不绕过 `goal_review` 与 `Verify`）。暴露面树视图（前端「研究地图」页签内 `?map=surface`）严格保持只读分层，细粒度权限分裂（仅有 `tasks:read` 无 `findings:read`）时隐藏 Finding 节点与数量，遇撤权或 401/403 立即清空已加载数据并丢弃晚到响应。
 
-### 项目目标自动补位与只读交付摘要接口（ADR-0034 / #1689 Phase 2）
+### 项目目标驱动与只读交付摘要接口（ADR-0034 / #1689 Phase 2）
 
-- **项目目标自动补位管理 API（单项目隔离）**：
-  - `GET /projects/{id}/goal-autopilot`（`tasks:read`）：返回当前目标轮次、10 态槽位统计（`waiting_human` 与无开放 `human_requests` 的单任务恢复等待均不占并发槽位；仅真实开放 `human_requests` 进入 `waiting_human_tasks`）、在途 `goal_dispatcher` 运行态与最新进度事件（`in_flight_decision_job`）、最近调度运行摘要（`latest_decision_job`）、平台阻塞摘要、带真实任务标题与 Job 执行结果的调度决策流水、本轮人工补充回复（`messages`）及往期目标轮次。
+- **项目目标驱动管理 API（单项目隔离）**：
+  - `GET /projects/{id}/goal-autopilot`（`tasks:read`）：返回当前目标轮次、10 态槽位统计（`waiting_human` 与无开放 `human_requests` 的单任务恢复等待均不占并发槽位；仅真实开放 `human_requests` 进入 `waiting_human_tasks`）、在途 `goal_dispatcher` 运行态与最新进度事件（`in_flight_decision_job`）、最近调度运行摘要（`latest_decision_job`）、平台阻塞摘要、带真实任务标题与 Job 执行结果的调度决策流水、本轮人工补充回复（`messages`）及往期目标轮次；当调用方另具备 `findings:read` 时额外返回 `findings_summary` 与 `recent_confirmed_findings`（缺失时为 `null` / `[]`）。
   - `PUT /projects/{id}/goal-autopilot/goal`（`tasks:write`）：首次设定目标默认开启自动推进与默认任务数量（常量见 [`project-goal-autopilot.ts`](../../packages/shared-types/src/project-goal-autopilot.ts)）；修改当前轮次目标递增 `revision`、刷新状态指纹、保留在途任务且不覆写未修改的任务数量。调用方不具备 `tasks:read` 时仅返回最小回执（`view_omitted: true`），不返回消息、目标正文、历史轮次、决策或槽位视图。
   - `POST /projects/{id}/goal-autopilot/rounds`（`tasks:write`）：开启第 `N+1` 轮目标，将上一轮保留为只读历史并默认开启新一轮推进；调用方不具备 `tasks:read` 时仅返回最小回执（`view_omitted: true`）。
   - `PATCH /projects/{id}/goal-autopilot/state`（`tasks:write`）：执行 `pause`、`resume` 或 `recheck`，不影响已在途任务；当 `goal_dispatcher` 在同一 `(goal_round_id, goal_revision)` 下因同一不可自动恢复错误连续失败达到阈值（常量见 [`GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_THRESHOLD`](../../apps/scheduler/src/domains/project-goal-autopilot/circuit-breaker.ts)）时，内核在终态落库与评估门禁两层确定性触发同错连续熔断并自动暂停本轮 autopilot（写入清晰可行动的 `sleep_reason_detail` 禁止无限空转），人工执行 `resume` / `recheck` 或修订目标递增 `revision` 后写入 `circuit_breaker_reset` 边界重置连续计数；调用方不具备 `tasks:read` 时仅返回最小回执（`view_omitted: true`）。
@@ -545,7 +545,7 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
   - `enter_idle_sleep`：记录 `goal_achieved`、`waiting_human` 或 `insufficient_inputs` 休眠与状态指纹；旧修订或暂停后的迟到休眠不得覆写当前目标状态。
 - **只读交付摘要与权限隔离（#1689 Phase 2）**：
   - `GET /projects/{id}/delivery-summary` 与 `GET /delivery-summary`（`tasks:read`）严格零写操作、无跨身份共享缓存，并经 `projectScopeHook` 与 `resolveActorProjectId` 强制项目边界：单项目 `api_token` 请求 `/delivery-summary` 仅返回所属项目，跨项目请求返回 `403 PROJECT_MISMATCH`，吊销凭据返回 `401`。
-  - 响应将 `baseline_status`（`matched` / `version_mismatch` / `object_mismatch` / `unverified_missing_version` / `unverified_missing_baseline`）与 `delivery_verdict`（`accepted` / `insufficient_evidence` / `not_satisfied` / `needs_human` / `in_progress`）正交返回，并聚合 `shared_blockers`（显式区分 `platform_status=active|recovered` 与各任务的 `still_blocked_tasks` / `resumed_tasks`）。详见[项目目标自动补位与只读交付摘要专题](../DELIVERY_AUTOMATION.md)。
+  - 响应将 `baseline_status`（`matched` / `version_mismatch` / `object_mismatch` / `unverified_missing_version` / `unverified_missing_baseline`）与 `delivery_verdict`（`accepted` / `insufficient_evidence` / `not_satisfied` / `needs_human` / `in_progress`）正交返回，并聚合 `shared_blockers`（显式区分 `platform_status=active|recovered` 与各任务的 `still_blocked_tasks` / `resumed_tasks`）。详见[项目目标驱动与只读交付摘要专题](../DELIVERY_AUTOMATION.md)。
 
 ### 流量审计异步分面、流式下载与两级保留天数接口
 
