@@ -18,10 +18,8 @@ import type { sql as DbClient } from "../../db.js";
 import { normalizeRuntimeImageTools } from "../../runtime-image-tools.js";
 
 export const RUNTIME_IMAGE_TOOLS_OBSERVABILITY_DATA_NOTES: readonly string[] = Object.freeze([
-  "观测仅覆盖宿主接入后的顶层 Shell 命令白名单匹配结果，不包含脚本内部间接调用或子进程。",
-  "数据表仅保存规范工具名、调用次数与运行覆盖记录，不留存原始命令文本、参数或敏感输出。",
-  "未采集（uncollected）与暂无运行（no_runs）的数值显示为未知（null / —），不用 0 代替。",
-  "调用次数仅反映观测频次，不证明工具安全、有效或无用；工具增减须由维护者独立审议。",
+  "仅统计顶层 Shell 白名单工具的直接调用次数与运行覆盖，不保存原始命令、参数或环境变量。",
+  "「未采集」与「无运行」的统计值返回空（—），与「未见直接调用」的 0 次区分。",
 ]);
 
 export interface ToolObservabilityFilters {

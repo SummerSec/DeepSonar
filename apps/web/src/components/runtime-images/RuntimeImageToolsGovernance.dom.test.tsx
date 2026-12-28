@@ -128,7 +128,7 @@ const OBS_FIXTURE: RuntimeImageToolsObservabilityResponse = {
       last_observed_at: null,
     },
   ],
-  data_notes: ["未采集（uncollected）显示为 —，不填 0。"],
+  data_notes: ["「未采集」与「无运行」的统计值返回空（—），与「未见直接调用」的 0 次区分。"],
 };
 
 const REQ_FIXTURE: RuntimeImageToolRequestsResponse = {
@@ -181,7 +181,7 @@ const REQ_FIXTURE: RuntimeImageToolRequestsResponse = {
       reasons_truncated: false,
     },
   ],
-  data_notes: ["反馈数量仅供维护者参考，不会自动安装或修改镜像。"],
+  data_notes: ["同镜像同名需求自动归并；Agent 按任务去重，维护者按账号去重。"],
 };
 
 test("observability panel renders 5-state metrics with dashes instead of zero for uncollected tools", async () => {
@@ -195,6 +195,13 @@ test("observability panel renders 5-state metrics with dashes instead of zero fo
     assert.match(text, /已观测使用/);
     assert.match(text, /未采集/);
     assert.match(text, /当前最新可信/);
+    assert.equal(text.includes("不使用 0 代替未知"), false);
+    assert.equal(text.includes("尚缺采集证据"), false);
+    assert.equal(text.includes("统计值显示为 —"), false);
+    const notesDetails = mounted.container.querySelector("details");
+    assert.ok(notesDetails);
+    assert.equal(notesDetails.open, false);
+    assert.match(notesDetails.querySelector("summary")?.textContent ?? "", /统计口径/);
     const rows = [...mounted.container.querySelectorAll("tbody tr")];
     assert.equal(rows.length, 2);
     assert.match(rows[0]!.textContent ?? "", /jq/);
@@ -234,7 +241,8 @@ test("observability panel distinguishes 403 and 503 without filling zero", async
   try {
     const text = unavailable.container.textContent ?? "";
     assert.match(text, /HTTP 503/);
-    assert.match(text, /不会将失败结果显示为 0/);
+    assert.match(text, /重试/);
+    assert.equal(text.includes("不会将失败结果显示为 0"), false);
     assert.equal(unavailable.container.querySelector("table"), null);
   } finally {
     await unavailable.unmount();
@@ -260,7 +268,12 @@ test("requests panel shows independent support counts, expands reasons, and guar
     assert.match(text, /任务认同/);
     assert.match(text, /项目认同/);
     assert.match(text, /人工认同/);
-    assert.match(text, /不会自动安装、删除或修改任何镜像/);
+    assert.equal(text.includes("不会自动安装、删除或修改任何镜像"), false);
+    assert.equal(text.includes("仅更新审议记录，不改动镜像。"), false);
+    const notesDetails = mounted.container.querySelector("details");
+    assert.ok(notesDetails);
+    assert.equal(notesDetails.open, false);
+    assert.match(notesDetails.querySelector("summary")?.textContent ?? "", /治理口径/);
 
     const expandBtn = [...mounted.container.querySelectorAll("button")].find((b) =>
       b.textContent?.includes("查看理由"),
@@ -288,7 +301,7 @@ test("requests panel shows independent support counts, expands reasons, and guar
     await act(async () => {
       reviewBtn.click();
     });
-    assert.match(mounted.container.textContent ?? "", /人工审议仅更新该需求的治理结论/);
+    assert.match(mounted.container.textContent ?? "", /仅更新审议记录，不改动镜像。/);
   } finally {
     await mounted.unmount();
   }

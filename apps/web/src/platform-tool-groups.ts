@@ -213,7 +213,7 @@ export const PLATFORM_TOOL_META: Record<PlatformToolName, PlatformToolMetaEntry>
     group: "skills",
     title: "提报镜像工具需求",
     summary: "非阻塞反馈希望镜像新增的工具",
-    description: "允许业务与协调角色向平台反馈希望某镜像补充的工具（按规范工具名去重归并并累计认同），仅用于人工审议，不会自动安装或修改镜像。",
+    description: "向平台提报镜像缺少的工具，同名需求自动归并并累计认同，供维护者审议。",
   },
   list_available_agent_clis: {
     group: "skills",

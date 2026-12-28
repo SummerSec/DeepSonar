@@ -30,9 +30,8 @@ const MAX_REASONS_PER_REQUEST = 10;
 const MAX_MERGE_HOPS = 5;
 
 export const RUNTIME_IMAGE_TOOL_REQUESTS_DATA_NOTES: readonly string[] = Object.freeze([
-  "同一镜像下的重复工具需求自动归并；Agent 认同按 (request_id, job_id) 去重，维护者认同按 (request_id, actor_id) 去重。",
-  "反馈数量仅供维护者参考，不代表工具安全性、有效性或授权，也不会自动安装、删除或修改任何镜像。",
-  "已合并子需求的认同票汇总至规范记录展示；理由文本按项目权限严格隔离。",
+  "同镜像同名需求自动归并；Agent 按任务去重，维护者按账号去重。",
+  "已合并子需求的认同票汇总至规范记录；理由按项目权限隔离。",
 ]);
 
 function toIso(value: string | Date | null | undefined): string {

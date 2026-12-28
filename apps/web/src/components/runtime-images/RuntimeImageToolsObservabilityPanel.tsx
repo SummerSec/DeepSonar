@@ -13,6 +13,7 @@ import type {
   RuntimeImageToolsObservabilityResponse,
   RuntimeToolObservationStatus,
 } from "@deepsonar/shared-types";
+import { SearchableSelect } from "../../SearchableSelect";
 import { EmptyState, formatTime } from "../../ui";
 import {
   fetchRuntimeImageToolsObservability,
@@ -23,27 +24,27 @@ const STATUS_META: Record<RuntimeToolObservationStatus, { label: string; badgeCl
   observed_used: {
     label: "已观测使用",
     badgeClass: "border-emerald-400/25 bg-emerald-400/[.09] text-emerald-500",
-    hint: "已采集运行中出现白名单工具直接调用。",
+    hint: "已采集运行中出现白名单工具直接调用",
   },
   no_direct_usage_observed: {
     label: "未见直接调用",
     badgeClass: "border-[var(--line)] bg-[var(--panel-subtle)] text-[var(--muted)]",
-    hint: "该版本全部运行已完成采集，但未观测到直接命令调用。",
+    hint: "该版本全部运行均已采集，未见直接命令调用",
   },
   partial_no_usage_observed: {
     label: "部分未采集",
     badgeClass: "border-amber-400/25 bg-amber-400/[.09] text-amber-500",
-    hint: "已采集运行中未见调用，但存在未完成采集的历史运行，不能据此判定未使用。",
+    hint: "已采集运行中未见调用，另有未采集的历史运行",
   },
   uncollected: {
     label: "未采集",
     badgeClass: "border-sky-400/25 bg-sky-400/[.09] text-sky-500",
-    hint: "已有运行记录，但尚无观测数据；数值显示为 —，不填 0。",
+    hint: "已有运行，尚无观测数据",
   },
   no_runs: {
     label: "无运行",
     badgeClass: "border-[var(--line)] bg-[var(--panel-subtle)] text-[var(--muted)]",
-    hint: "该镜像版本暂无任务运行；数值显示为 —，不填 0。",
+    hint: "该镜像版本暂无任务运行",
   },
 };
 
@@ -181,9 +182,6 @@ export function RuntimeImageToolsObservabilityPanel({
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0">
               <h2 className="text-[15px] font-medium text-[var(--text)]">镜像工具直接调用观测</h2>
-              <p className="theme-muted mt-1 text-[12px] leading-5">
-                仅记录镜像白名单工具的直接命令名与计数；不保存原始命令、参数或环境变量。未采集与无运行均显示为 —，不使用 0 代替未知。
-              </p>
             </div>
             <button
               type="button"
@@ -206,47 +204,52 @@ export function RuntimeImageToolsObservabilityPanel({
                 aria-label="搜索镜像工具"
               />
             </label>
-            <select
-              className="field-input min-w-0"
+            <SearchableSelect
               value={imageKey}
-              aria-label="筛选镜像"
-              onChange={(event) => {
-                setImageKey(event.target.value);
+              onChange={(next) => {
+                setImageKey(next);
                 setVersionId("");
               }}
-            >
-              <option value="">全部镜像</option>
-              {availableImages.map((option) => (
-                <option key={option.image_key} value={option.image_key}>
-                  {option.name}（{option.image_key}）
-                </option>
-              ))}
-            </select>
-            <select
-              className="field-input min-w-0"
+              placeholder="全部镜像"
+              ariaLabel="筛选镜像"
+              className="w-full [&>button]:w-full"
+              options={[
+                { value: "", label: "全部镜像" },
+                ...availableImages.map((option) => ({
+                  value: option.image_key,
+                  label: option.name,
+                  hint: option.image_key,
+                })),
+              ]}
+            />
+            <SearchableSelect
               value={versionId}
-              aria-label="筛选镜像版本"
-              onChange={(event) => setVersionId(event.target.value)}
-            >
-              <option value="">全部版本</option>
-              {availableVersions.map((version) => (
-                <option key={version.runtime_image_version_id} value={version.runtime_image_version_id}>
-                  {version.image_key} · {version.version}{version.is_current_latest_trusted ? "（当前）" : "（历史）"}
-                </option>
-              ))}
-            </select>
-            <select
-              className="field-input min-w-0"
+              onChange={setVersionId}
+              placeholder="全部版本"
+              ariaLabel="筛选镜像版本"
+              className="w-full [&>button]:w-full"
+              options={[
+                { value: "", label: "全部版本" },
+                ...availableVersions.map((version) => ({
+                  value: version.runtime_image_version_id,
+                  label: `${version.image_key} · ${version.version}`,
+                  hint: version.is_current_latest_trusted ? "当前" : "历史",
+                })),
+              ]}
+            />
+            <SearchableSelect
               value={statusFilter}
-              aria-label="筛选观测状态"
-              onChange={(event) => setStatusFilter(event.target.value as "" | RuntimeToolObservationStatus)}
-            >
-              {STATUS_OPTIONS.map((option) => (
-                <option key={option.value || "all"} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
+              onChange={(next) => setStatusFilter(next as "" | RuntimeToolObservationStatus)}
+              placeholder="全部观测状态"
+              ariaLabel="筛选观测状态"
+              searchable={false}
+              clearable={false}
+              className="w-full [&>button]:w-full"
+              options={STATUS_OPTIONS.map((option) => ({
+                value: option.value,
+                label: option.label,
+              }))}
+            />
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
@@ -289,9 +292,6 @@ export function RuntimeImageToolsObservabilityPanel({
               </button>
             )}
           </div>
-          {error.status !== 403 && (
-            <p className="mt-1 text-[12px] opacity-80">观测数据暂不可用；页面不会将失败结果显示为 0。</p>
-          )}
         </div>
       )}
 
@@ -312,12 +312,10 @@ export function RuntimeImageToolsObservabilityPanel({
             <div className="mt-1 font-mono text-xl text-sky-500">
               {summary.uncollected_count} / {summary.partial_no_usage_observed_count}
             </div>
-            <div className="theme-muted mt-0.5 text-[11px]">尚缺采集证据</div>
           </div>
           <div className="theme-surface rounded-xl border p-3">
             <div className="theme-muted text-[11px]">无运行条目</div>
             <div className="mt-1 font-mono text-xl text-[var(--text)]">{summary.no_runs_count}</div>
-            <div className="theme-muted mt-0.5 text-[11px]">统计值显示为 —</div>
           </div>
           <div className="theme-surface rounded-xl border p-3 col-span-2 lg:col-span-1">
             <div className="theme-muted text-[11px]">运行采集覆盖率</div>
@@ -415,17 +413,17 @@ export function RuntimeImageToolsObservabilityPanel({
       )}
 
       {!error && data && data.data_notes.length > 0 && (
-        <div className="theme-surface rounded-xl border p-3 text-[12px] text-[var(--muted)]">
-          <div className="flex items-center gap-1.5 font-medium text-[var(--text)]">
+        <details className="theme-surface rounded-xl border p-3 text-[12px] text-[var(--muted)]">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 font-medium text-[var(--text)]">
             <Info size={14} trigger="none" />
-            <span>口径与边界说明</span>
-          </div>
+            <span>统计口径</span>
+          </summary>
           <ul className="mt-1.5 space-y-1 leading-5">
             {data.data_notes.map((note, idx) => (
               <li key={idx}>· {note}</li>
             ))}
           </ul>
-        </div>
+        </details>
       )}
     </div>
   );

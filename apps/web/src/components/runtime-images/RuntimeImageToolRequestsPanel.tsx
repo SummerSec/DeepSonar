@@ -20,6 +20,7 @@ import type {
   RuntimeToolKind,
   RuntimeToolRequestStatus,
 } from "@deepsonar/shared-types";
+import { SearchableSelect } from "../../SearchableSelect";
 import { EmptyState, formatTime } from "../../ui";
 import {
   createRuntimeImageToolRequest,
@@ -283,7 +284,7 @@ export function RuntimeImageToolRequestsPanel({
           ? { merged_into_id: reviewForm.merged_into_id.trim() }
           : {}),
       });
-      setNotice(`已更新「${item.tool_name}」审议状态为「${STATUS_META[reviewForm.status].label}」；此操作不会自动修改镜像。`);
+      setNotice(`已更新「${item.tool_name}」状态为「${STATUS_META[reviewForm.status].label}」。`);
       setReviewingId(null);
       setRefreshTick((tick) => tick + 1);
     } catch (cause) {
@@ -300,9 +301,6 @@ export function RuntimeImageToolRequestsPanel({
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0">
               <h2 className="text-[15px] font-medium text-[var(--text)]">镜像工具需求与人工审议</h2>
-              <p className="theme-muted mt-1 text-[12px] leading-5">
-                汇总 Agent 与维护者提交的工具补充需求。认同数仅供决策参考，不会自动安装、删除或修改任何镜像、授权、角色或运行中任务。
-              </p>
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
               {canMutatePlatform && (
@@ -337,44 +335,52 @@ export function RuntimeImageToolRequestsPanel({
                 aria-label="搜索工具需求"
               />
             </label>
-            <select
-              className="field-input min-w-0"
+            <SearchableSelect
               value={targetImageKey}
-              aria-label="筛选目标镜像"
-              onChange={(event) => setTargetImageKey(event.target.value)}
-            >
-              <option value="">全部目标镜像</option>
-              {availableImages.map((option) => (
-                <option key={option.image_key} value={option.image_key}>
-                  {option.name}（{option.image_key}）
-                </option>
-              ))}
-            </select>
-            <select
-              className="field-input min-w-0"
+              onChange={setTargetImageKey}
+              placeholder="全部目标镜像"
+              ariaLabel="筛选目标镜像"
+              className="w-full [&>button]:w-full"
+              options={[
+                { value: "", label: "全部目标镜像" },
+                ...availableImages.map((option) => ({
+                  value: option.image_key,
+                  label: option.name,
+                  hint: option.image_key,
+                })),
+              ]}
+            />
+            <SearchableSelect
               value={statusFilter}
-              aria-label="筛选需求状态"
-              onChange={(event) => setStatusFilter(event.target.value as "" | RuntimeToolRequestStatus)}
-            >
-              <option value="">全部状态</option>
-              <option value="open">待审议</option>
-              <option value="under_review">审议中</option>
-              <option value="planned">已规划</option>
-              <option value="implemented">已上线</option>
-              <option value="rejected">已拒绝</option>
-              <option value="merged">已合并</option>
-            </select>
-            <select
-              className="field-input min-w-0"
+              onChange={(next) => setStatusFilter(next as "" | RuntimeToolRequestStatus)}
+              placeholder="全部状态"
+              ariaLabel="筛选需求状态"
+              searchable={false}
+              clearable={false}
+              className="w-full [&>button]:w-full"
+              options={[
+                { value: "", label: "全部状态" },
+                { value: "open", label: "待审议" },
+                { value: "under_review", label: "审议中" },
+                { value: "planned", label: "已规划" },
+                { value: "implemented", label: "已上线" },
+                { value: "rejected", label: "已拒绝" },
+                { value: "merged", label: "已合并" },
+              ]}
+            />
+            <SearchableSelect
               value={kindFilter}
-              aria-label="筛选工具类型"
-              onChange={(event) => setKindFilter(event.target.value as "" | RuntimeToolKind)}
-            >
-              <option value="">全部类型</option>
-              {Object.entries(KIND_LABELS).map(([value, label]) => (
-                <option key={value} value={value}>{label}</option>
-              ))}
-            </select>
+              onChange={(next) => setKindFilter(next as "" | RuntimeToolKind)}
+              placeholder="全部类型"
+              ariaLabel="筛选工具类型"
+              searchable={false}
+              clearable={false}
+              className="w-full [&>button]:w-full"
+              options={[
+                { value: "", label: "全部类型" },
+                ...Object.entries(KIND_LABELS).map(([value, label]) => ({ value, label })),
+              ]}
+            />
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
@@ -409,9 +415,6 @@ export function RuntimeImageToolRequestsPanel({
           <div className="surface-core grid gap-3 p-4 md:grid-cols-2">
             <div className="md:col-span-2">
               <h3 className="text-sm font-medium text-[var(--text)]">提交新的镜像工具需求</h3>
-              <p className="theme-muted mt-0.5 text-[12px]">
-                若同一镜像下已有同名需求，系统将自动归并并记录一次人工认同。
-              </p>
             </div>
             <label>
               <span className="theme-muted mb-1 block text-[11px]">目标镜像 key</span>
@@ -437,18 +440,19 @@ export function RuntimeImageToolRequestsPanel({
                 placeholder="例如 jq、python-docx、nuclei"
               />
             </label>
-            <label>
-              <span className="theme-muted mb-1 block text-[11px]">工具类型</span>
-              <select
-                className="field-input w-full"
+            <div>
+              <SearchableSelect
+                label="工具类型"
+                ariaLabel="工具类型"
                 value={createForm.tool_kind}
-                onChange={(event) => setCreateForm({ ...createForm, tool_kind: event.target.value as RuntimeToolKind })}
-              >
-                {Object.entries(KIND_LABELS).map(([value, label]) => (
-                  <option key={value} value={value}>{label}</option>
-                ))}
-              </select>
-            </label>
+                onChange={(next) => setCreateForm({ ...createForm, tool_kind: next as RuntimeToolKind })}
+                placeholder="选择工具类型"
+                searchable={false}
+                clearable={false}
+                className="w-full [&>button]:w-full"
+                options={Object.entries(KIND_LABELS).map(([value, label]) => ({ value, label }))}
+              />
+            </div>
             <label>
               <span className="theme-muted mb-1 block text-[11px]">建议来源（可选）</span>
               <input
@@ -677,26 +681,27 @@ export function RuntimeImageToolRequestsPanel({
                   {isReviewing && canReviewPlatform && (
                     <div className="theme-surface mt-3 rounded-xl border p-3">
                       <p className="theme-muted mb-2 text-[11px] leading-5">
-                        人工审议仅更新该需求的治理结论，不会自动安装、删除或修改任何镜像、授权、角色或运行中任务。
+                        仅更新审议记录，不改动镜像。
                       </p>
                       <div className="grid gap-2 md:grid-cols-2">
-                        <label>
-                          <span className="theme-muted mb-1 block text-[11px]">审议状态</span>
-                          <select
-                            className="field-input w-full"
+                        <div>
+                          <SearchableSelect
+                            label="审议状态"
+                            ariaLabel="审议状态"
                             value={reviewForm.status}
-                            onChange={(event) =>
+                            onChange={(next) =>
                               setReviewForm((current) => ({
                                 ...current,
-                                status: event.target.value as ReviewToolRequestBody["status"],
+                                status: next as ReviewToolRequestBody["status"],
                               }))
                             }
-                          >
-                            {REVIEW_STATUS_OPTIONS.map((option) => (
-                              <option key={option.value} value={option.value}>{option.label}</option>
-                            ))}
-                          </select>
-                        </label>
+                            placeholder="选择审议状态"
+                            searchable={false}
+                            clearable={false}
+                            className="w-full [&>button]:w-full"
+                            options={REVIEW_STATUS_OPTIONS.map((option) => ({ value: option.value, label: option.label }))}
+                          />
+                        </div>
                         {reviewForm.status === "merged" ? (
                           <label>
                             <span className="theme-muted mb-1 block text-[11px]">合并至目标需求 ID</span>
@@ -760,17 +765,17 @@ export function RuntimeImageToolRequestsPanel({
       )}
 
       {!error && data && data.data_notes.length > 0 && (
-        <div className="theme-surface rounded-xl border p-3 text-[12px] text-[var(--muted)]">
-          <div className="flex items-center gap-1.5 font-medium text-[var(--text)]">
+        <details className="theme-surface rounded-xl border p-3 text-[12px] text-[var(--muted)]">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 font-medium text-[var(--text)]">
             <Info size={14} trigger="none" />
-            <span>治理规则说明</span>
-          </div>
+            <span>治理口径</span>
+          </summary>
           <ul className="mt-1.5 space-y-1 leading-5">
             {data.data_notes.map((note, idx) => (
               <li key={idx}>· {note}</li>
             ))}
           </ul>
-        </div>
+        </details>
       )}
     </div>
   );
