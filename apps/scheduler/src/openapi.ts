@@ -2664,7 +2664,9 @@ const OPS: Op[] = [
     tags: ["Reports"],
     responses: { "200": { type: "array", items: { type: "object", required: ["id", "version", "status", "summary_json", "created_at"],
       properties: { id: { type: "string", format: "uuid" }, version: { type: "integer" }, status: { type: "string" },
-        summary_json: { type: "object" }, error: { type: "string", nullable: true }, created_at: { type: "string", format: "date-time" } } } } },
+        summary_json: { type: "object" }, openui_uri: { type: "string", nullable: true },
+        openui_sha256: { type: "string", nullable: true }, error: { type: "string", nullable: true },
+        created_at: { type: "string", format: "date-time" } } } } },
   },
   {
     method: "get",

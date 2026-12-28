@@ -69,11 +69,14 @@ if (!testDatabaseUrl) {
       await mkdir(path.join(blobDir, "finding-reports", findingId, "v1"), { recursive: true });
       const markdown = "# own report\n\nbytes must remain markdown\n";
       const findingMarkdown = "# finding report\n\nrequires findings read scope\n";
+      const findingOpenUI = "root = ReportDocument(\"Finding report\", \"v1\", \"high\", \"summary\")\n";
+      const findingOpenUISha256 = "1".repeat(64);
       const sarif = '{"version":"2.1.0","runs":[]}\n';
       await writeFile(path.join(blobDir, "reports", ownCanvasId, "report.md"), markdown, "utf8");
       await writeFile(path.join(blobDir, "reports", ownCanvasId, "report.sarif.json"), sarif, "utf8");
       await writeFile(path.join(blobDir, "reports", otherCanvasId, "report.md"), "# other\n", "utf8");
       await writeFile(path.join(blobDir, "finding-reports", findingId, "v1", "report.md"), findingMarkdown, "utf8");
+      await writeFile(path.join(blobDir, "finding-reports", findingId, "v1", "report.openui"), findingOpenUI, "utf8");
 
       const app = Fastify({ logger: false });
       await app.register(websocket);
@@ -113,11 +116,14 @@ if (!testDatabaseUrl) {
       await sql`
         INSERT INTO finding_reports (
           id, finding_id, canvas_id, project_id, version, status,
-          input_uri, input_sha256, summary_json, markdown_uri, markdown_sha256
+          input_uri, input_sha256, summary_json, markdown_uri, markdown_sha256,
+          openui_uri, openui_sha256
         ) VALUES (
           ${findingReportId}, ${findingId}, ${ownCanvasId}, ${ownProjectId}, 1, 'succeeded',
           ${path.posix.join("finding-reports", findingId, "v1", "report-input.json")}, ${"0".repeat(64)},
-          ${sql.json({})}, ${path.posix.join("finding-reports", findingId, "v1", "report.md")}, ${"0".repeat(64)}
+          ${sql.json({ openui_source: "deterministic" })},
+          ${path.posix.join("finding-reports", findingId, "v1", "report.md")}, ${"0".repeat(64)},
+          ${path.posix.join("finding-reports", findingId, "v1", "report.openui")}, ${findingOpenUISha256}
         )`;
 
       const insertToken = async (name: string, scopes: string[], projectId?: string) => {
@@ -152,6 +158,29 @@ if (!testDatabaseUrl) {
       const findingMarkdownResponse = await inject("GET", `/reports/${findingReportId}/markdown`, ownFindingRead);
       assert.equal(findingMarkdownResponse.statusCode, 200, findingMarkdownResponse.payload);
       assert.equal(findingMarkdownResponse.payload, findingMarkdown);
+      const findingReportsListResponse = await inject("GET", `/findings/${findingId}/reports`, ownFindingRead);
+      assert.equal(findingReportsListResponse.statusCode, 200, findingReportsListResponse.payload);
+      const findingReportsList = JSON.parse(findingReportsListResponse.payload) as Array<{
+        id: string;
+        openui_uri?: string | null;
+        openui_sha256?: string | null;
+        summary_json?: { openui_source?: string };
+      }>;
+      assert.equal(findingReportsList[0]?.id, findingReportId);
+      assert.equal(
+        findingReportsList[0]?.openui_uri,
+        path.posix.join("finding-reports", findingId, "v1", "report.openui"),
+      );
+      assert.equal(findingReportsList[0]?.openui_sha256, findingOpenUISha256);
+      assert.equal(findingReportsList[0]?.summary_json?.openui_source, "deterministic");
+      assert.equal(
+        (await inject("GET", `/reports/${findingReportId}/openui`, ownRead)).statusCode,
+        403,
+        "tasks:read must not download a Finding report OpenUI",
+      );
+      const findingOpenUIResponse = await inject("GET", `/reports/${findingReportId}/openui`, ownFindingRead);
+      assert.equal(findingOpenUIResponse.statusCode, 200, findingOpenUIResponse.payload);
+      assert.equal(findingOpenUIResponse.payload, findingOpenUI);
       assert.equal(
         (await inject("GET", `/reports/${ownReportId}/markdown`, ownFindingRead)).statusCode,
         403,

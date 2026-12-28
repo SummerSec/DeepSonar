@@ -197,3 +197,11 @@ test("#1624 report availability and dispatch distinguish active_attempt and unse
   assert.match(source, /gate\.blockers\.includes\("unsettled_effect"\)/);
   assert.match(source, /gate\.blockers\.includes\("active_attempt"\)/);
 });
+
+test("GET /findings/:id/reports selects openui_uri and openui_sha256 for interactive Finding reports", () => {
+  const source = readFileSync(new URL("./routes.ts", import.meta.url), "utf8");
+  assert.match(
+    source,
+    /app\.get\("\/findings\/:id\/reports"[\s\S]{0,400}SELECT id, version, status, summary_json, openui_uri, openui_sha256, error, created_at FROM finding_reports/,
+  );
+});
