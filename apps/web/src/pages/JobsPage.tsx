@@ -2,6 +2,7 @@ import { useJobRerun, CredentialRepairNotice } from "../useJobRerun";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, type JobSummary, type Project } from "../api";
+import { ApiRequestError } from "../login-error";
 import { startSequentialPolling } from "../polling";
 import { JobDetailPanel } from "../JobDetailPanel";
 import { FilterBar } from "../components/FilterBar";
@@ -14,7 +15,6 @@ import {
   DataTable,
   EmptyState,
   PageHeader,
-  PageSkeleton,
   StatusBadge,
   formatTime,
   relativeTime,
@@ -45,6 +45,17 @@ const CANCELLABLE = new Set([
 ]);
 const RESUMABLE = new Set(["waiting_human", "orphan", "failed", "timeout"]);
 
+const JOBS_PAGE_SIZE = 30;
+
+function isJobsAccessDenied(err: unknown): boolean {
+  if (err instanceof ApiRequestError) return err.status === 401 || err.status === 403;
+  if (typeof err === "object" && err !== null && "status" in err) {
+    const status = (err as { status?: unknown }).status;
+    return status === 401 || status === 403;
+  }
+  return false;
+}
+
 export function JobsPage() {
   const confirm = useConfirmDialog();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -58,11 +69,19 @@ export function JobsPage() {
   const [rows, setRows] = useState<JobSummary[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [accessDenied, setAccessDenied] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
+  const [visibleLimit, setVisibleLimit] = useState(JOBS_PAGE_SIZE);
   const rerunAction = useJobRerun(searchParams.toString());
   const [loading, setLoading] = useState(true);
   const jobsRequestSeqRef = useRef(0);
   const jobsControllerRef = useRef<AbortController | null>(null);
+  const stopPollingRef = useRef<(() => void) | null>(null);
+
+  const filterKey = JSON.stringify([statusFilter, typeFilter, projectFilter, canvasFilter, cliFilter, modelFilter]);
+  useEffect(() => {
+    setVisibleLimit(JOBS_PAGE_SIZE);
+  }, [filterKey]);
 
   // 拉全量队列，筛选在前端做，才能同时展示「筛选后 / 全量」；单调序号 + AbortController 防止慢轮询回写旧状态
   const reload = useCallback(() => {
@@ -74,12 +93,24 @@ export function JobsPage() {
       .jobs({}, controller.signal)
       .then((list) => {
         if (controller.signal.aborted || seq !== jobsRequestSeqRef.current) return;
+        setAccessDenied(false);
         setRows(list);
         setError(null);
         setLoading(false);
       })
       .catch((e) => {
         if (controller.signal.aborted || seq !== jobsRequestSeqRef.current) return;
+        if (isJobsAccessDenied(e)) {
+          stopPollingRef.current?.();
+          stopPollingRef.current = null;
+          jobsRequestSeqRef.current += 1;
+          setRows([]);
+          setAccessDenied(true);
+          setError("无权查看调度队列");
+          setLoading(false);
+          return;
+        }
+        setAccessDenied(false);
         setError(String(e));
         setLoading(false);
       });
@@ -98,8 +129,10 @@ export function JobsPage() {
 
   useEffect(() => {
     const stopPolling = startSequentialPolling(reload, 5000);
+    stopPollingRef.current = stopPolling;
     return () => {
-      stopPolling();
+      stopPollingRef.current?.();
+      stopPollingRef.current = null;
       jobsRequestSeqRef.current += 1;
       jobsControllerRef.current?.abort();
     };
@@ -177,6 +210,8 @@ export function JobsPage() {
   );
   const totalCount = rows.length;
   const filteredCount = visible.length;
+  const displayedJobs = useMemo(() => visible.slice(0, visibleLimit), [visible, visibleLimit]);
+  const hasMoreJobs = filteredCount > visibleLimit;
 
   const clearFilters = () => {
     const next = new URLSearchParams(searchParams);
@@ -257,8 +292,6 @@ export function JobsPage() {
     setSearchParams(next, { replace: true });
   };
 
-  if (loading) return <PageSkeleton rows={6} />;
-
   return (
     <div className="page-scroll">
       <PageHeader
@@ -267,7 +300,17 @@ export function JobsPage() {
 
       <FilterBar
         label="调度队列筛选"
-        summary={!error && (filterActive ? `显示 ${filteredCount} / ${totalCount} 条运行` : `共 ${totalCount} 条运行`)}
+        summary={
+          accessDenied
+            ? "无权查看调度队列"
+            : loading && rows.length === 0
+              ? "正在加载运行记录…"
+              : error
+                ? "读取失败"
+                : filterActive
+                  ? `显示 ${filteredCount} / ${totalCount} 条运行`
+                  : `共 ${totalCount} 条运行`
+        }
         onClear={filterActive ? clearFilters : undefined}
       >
         <SearchableMultiSelect
@@ -350,13 +393,19 @@ export function JobsPage() {
               {visible.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="px-4 py-12 text-center text-[13px] text-zinc-600">
-                    {rows.length
-                      ? `没有匹配当前筛选的运行（0 / 全量 ${totalCount}），可调整或清空上方条件`
-                      : "队列为空 · 没有匹配的 Job"}
+                    {accessDenied
+                      ? "无权查看调度队列"
+                      : loading && rows.length === 0
+                        ? "正在加载运行记录…"
+                        : error && rows.length === 0
+                          ? "运行记录读取失败"
+                          : rows.length
+                            ? `没有匹配当前筛选的运行（0 / 全量 ${totalCount}），可调整或清空上方条件`
+                            : "队列为空 · 没有匹配的 Job"}
                   </td>
                 </tr>
               ) : (
-                visible.map((j) => (
+                displayedJobs.map((j) => (
                   <tr
                     key={j.id}
                     className={tableRowClass(selectedJob === j.id)}
@@ -456,13 +505,21 @@ export function JobsPage() {
       {/* 移动端：单列卡片，避免 grid auto-column 撑宽视口 */}
       <div className="md:hidden">
         {visible.length === 0 ? (
-          <EmptyState
-            title={rows.length ? `没有匹配当前筛选的运行（0 / 全量 ${totalCount}）` : "队列为空"}
-            hint={rows.length ? "调整上方筛选条件，或清除筛选查看全量" : "没有 Job"}
-          />
+          accessDenied ? (
+            <EmptyState title="无权查看调度队列" />
+          ) : loading && rows.length === 0 ? (
+            <EmptyState title="正在加载运行记录…" />
+          ) : error && rows.length === 0 ? (
+            <EmptyState title="运行记录读取失败" />
+          ) : (
+            <EmptyState
+              title={rows.length ? `没有匹配当前筛选的运行（0 / 全量 ${totalCount}）` : "队列为空"}
+              hint={rows.length ? "调整上方筛选条件，或清除筛选查看全量" : "没有 Job"}
+            />
+          )
         ) : (
           <div className="grid grid-cols-1 gap-3">
-            {visible.map((j) => (
+            {displayedJobs.map((j) => (
               <article key={j.id} className={`surface-shell min-w-0${selectedJob === j.id ? " is-selected" : ""}`}>
                 <div className="surface-core p-4">
                   <div className="flex items-start justify-between gap-3">
@@ -513,6 +570,25 @@ export function JobsPage() {
           </div>
         )}
       </div>
+
+      {hasMoreJobs && (
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="secondary-button px-3 py-1.5 text-[12px]"
+            onClick={() => setVisibleLimit((prev) => prev + JOBS_PAGE_SIZE)}
+          >
+            加载更多（已显示 {displayedJobs.length} / {filteredCount} 条）
+          </button>
+          <button
+            type="button"
+            className="secondary-button px-3 py-1.5 text-[12px]"
+            onClick={() => setVisibleLimit(filteredCount)}
+          >
+            显示全部 {filteredCount} 条
+          </button>
+        </div>
+      )}
 
       {selectedJob && <JobDetailPanel jobId={selectedJob} onClose={() => openJob(null)} />}
     </div>

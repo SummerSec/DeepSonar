@@ -166,20 +166,19 @@ function useStableHoverOrder<T extends { id: string }>(items: readonly T[]) {
   };
 }
 
+function QueueNotice({ label, error, onRetry }: { label: string; error?: string | null; onRetry?: () => void }) {
+  return error ? (
+    <div className="ds-sb-alert-bar is-error" role="alert">
+      <span>{label}读取失败：{error}</span>
+      {onRetry && <button type="button" className="ds-sb-inline-link" onClick={onRetry}>重试</button>}
+    </div>
+  ) : <div className="ds-sb-calm-bar" role="status">正在加载{label}…</div>;
+}
+
 export function DashboardKeySignals({
-  activeTab,
-  onSelectTab,
-  sliceFilter,
-  onClearSliceFilter,
-  ops,
-  windowSummary,
-  findings,
-  jobs,
-  focusItems,
-  projects,
-  recentActivity,
-  inspected,
-  onInspect,
+  activeTab, onSelectTab, sliceFilter, onClearSliceFilter, ops, windowSummary,
+  findings, jobs, focusItems, projects, recentActivity, inspected, onInspect,
+  queuesLoading, queuesError, onRetry,
 }: {
   activeTab: DashboardSignalTab;
   onSelectTab: (tab: DashboardSignalTab) => void;
@@ -194,6 +193,9 @@ export function DashboardKeySignals({
   recentActivity: readonly DashboardActivityItem[];
   inspected: DashboardInspectedItem | null;
   onInspect: (item: DashboardInspectedItem) => void;
+  queuesLoading?: { jobs?: boolean; findings?: boolean; projects?: boolean };
+  queuesError?: { jobs?: string | null; findings?: string | null; projects?: string | null };
+  onRetry?: () => void;
 }) {
   const [showAllFocus, setShowAllFocus] = useState(false);
 
@@ -260,41 +262,39 @@ export function DashboardKeySignals({
   const humanFocusCount = focusItems.filter((item) => item.kind === "human_decision").length;
   const blockerFocusCount = focusItems.filter((item) => item.kind === "platform_blocker" || item.kind === "unknown_effect").length;
 
+  const attLoading = Boolean(queuesLoading?.jobs || queuesLoading?.findings);
+  const attErr = queuesError?.jobs || queuesError?.findings || null;
   const tabs: Array<{ key: DashboardSignalTab; label: string; short: string; count: string | number; alert?: "down" | "warn" }> = [
     {
       key: "attention",
       label: "待人工与阻塞",
       short: "待办",
-      count: windowSummary.attentionDisplayValue,
-      alert: blockerFocusCount > 0 || windowSummary.outsideWindowFailedJobs > 0
+      count: attLoading || attErr ? "—" : windowSummary.attentionDisplayValue,
+      alert: attLoading || attErr ? undefined : blockerFocusCount > 0 || windowSummary.outsideWindowFailedJobs > 0
         ? "down"
-        : humanFocusCount > 0 || windowSummary.hasOutsideWindowAttention
-          ? "warn"
-          : undefined,
+        : humanFocusCount > 0 || windowSummary.hasOutsideWindowAttention ? "warn" : undefined,
     },
     {
       key: "high_risk",
       label: "高危未闭环",
       short: "高危",
-      count: sliceFilter?.group === "severity" || sliceFilter?.group === "findings"
+      count: queuesLoading?.findings || queuesError?.findings ? "—" : sliceFilter?.group === "severity" || sliceFilter?.group === "findings"
         ? visibleFindings.length
-        : windowSummary.openHighRisk.exact
-          ? highRiskCount || rankedFindings.length
-          : windowSummary.openHighRisk.displayValue,
-      alert: highRiskCount > 0 || windowSummary.openHighRisk.windowPartial ? "down" : undefined,
+        : windowSummary.openHighRisk.exact ? highRiskCount || rankedFindings.length : windowSummary.openHighRisk.displayValue,
+      alert: queuesLoading?.findings || queuesError?.findings ? undefined : highRiskCount > 0 || windowSummary.openHighRisk.windowPartial ? "down" : undefined,
     },
     {
       key: "jobs",
       label: "异常与活跃运行",
       short: "运行",
-      count: windowSummary.jobsTruncated ? `${notableJobs.length}/${windowSummary.jobsLoaded}` : notableJobs.length,
-      alert: jobs.some((j) => FAILURE_STATUSES.has(j.status)) || windowSummary.outsideWindowFailedJobs > 0 ? "down" : undefined,
+      count: queuesLoading?.jobs || queuesError?.jobs ? "—" : windowSummary.jobsTruncated ? `${notableJobs.length}/${windowSummary.jobsLoaded}` : notableJobs.length,
+      alert: queuesLoading?.jobs || queuesError?.jobs ? undefined : jobs.some((j) => FAILURE_STATUSES.has(j.status)) || windowSummary.outsideWindowFailedJobs > 0 ? "down" : undefined,
     },
     {
       key: "projects",
       label: "项目与活动",
       short: "项目",
-      count: projects.length,
+      count: queuesLoading?.projects || queuesError?.projects ? "—" : projects.length,
     },
   ];
 
@@ -400,7 +400,7 @@ export function DashboardKeySignals({
       </div>
 
       <SignalTabPanel active={activeTab === "attention"} id={panelId("attention")} labelledBy={tabId("attention")} className="space-y-2.5">
-          {windowSummary.hasOutsideWindowAttention && (
+          {!attLoading && !attErr && windowSummary.hasOutsideWindowAttention && (
             <div className="ds-sb-alert-bar is-warn" role="status">
               <span className="ds-sb-alert-l">
                 <TriangleAlert size={15} trigger="none" className="shrink-0 text-[var(--badge-warn)]" />
@@ -492,6 +492,8 @@ export function DashboardKeySignals({
                 </div>
               )}
             </>
+          ) : attErr || attLoading ? (
+            <QueueNotice label="待处理队列" error={attErr} onRetry={onRetry} />
           ) : !windowSummary.hasOutsideWindowAttention ? (
             <div className="ds-sb-calm-bar" role="status">
               <span className="inline-flex items-center gap-2">
@@ -581,6 +583,8 @@ export function DashboardKeySignals({
                 );
               })}
             </ul>
+          ) : queuesError?.findings || queuesLoading?.findings ? (
+            <QueueNotice label="高危发现" error={queuesError?.findings} onRetry={onRetry} />
           ) : (
             <EmptyState
               title={
@@ -675,6 +679,8 @@ export function DashboardKeySignals({
                 );
               })}
             </ul>
+          ) : queuesError?.jobs || queuesLoading?.jobs ? (
+            <QueueNotice label="运行记录" error={queuesError?.jobs} onRetry={onRetry} />
           ) : (
             <EmptyState
               title="当前筛选下 0 条运行"
@@ -718,6 +724,8 @@ export function DashboardKeySignals({
                   </li>
                 ))}
               </ul>
+            ) : queuesError?.projects || queuesLoading?.projects ? (
+              <QueueNotice label="项目工作区" error={queuesError?.projects} onRetry={onRetry} />
             ) : (
               <EmptyState title="暂无项目" hint="创建项目后即可发起审计任务。" />
             )}

@@ -706,3 +706,111 @@ test("JobSkillObservabilitySection 区分不可用、无记录与已使用/搜�
   assert.match(emptyText, /暂无 Skill 或平台 API 审计记录。/u);
   assert.doesNotMatch(emptyText, /未调用 Skill 或平台 API/u);
 });
+
+test("#1944 SkillObservabilityPanel 支持首屏骨架、按需明细加载失败重试/403 与 25 项分批展开", async (context) => {
+  const { dom, root, flush } = await withDom(context);
+  const { SkillObservabilityPanel } = await import("./SkillObservabilityPanel");
+
+  let detailCalls = 0;
+  let detailMode: "fail" | "ok" | "forbidden" = "fail";
+  let resolveInitial!: (v: SkillObservabilitySummary) => void;
+  const manySkills = Array.from({ length: 32 }, (_, idx) => ({
+    selector: `official:skill-${idx + 1}`,
+    display_name: `技能项 ${idx + 1}`,
+    source_name: "Official",
+    source_kind: "external" as const,
+    search_hit_count: 1,
+    browse_hit_count: 1,
+    pull_count: idx < 5 ? 1 : 0,
+    dedup_pull_count: idx < 5 ? 1 : 0,
+    pull_count_source: "exact" as const,
+    pulled_jobs: idx < 5 ? 1 : 0,
+    searched_not_pulled_count: 0,
+    pull_denied_count: 0,
+    pull_failed_count: 0,
+    adopted_count: 0,
+    feedback_recorded_count: 0,
+    feedback_unhelpful_count: 0,
+    feedback_unrated_count: idx < 5 ? 1 : 0,
+    last_used_at: null,
+    optimization_signal: idx < 5 ? "healthy" as const : "unused_in_catalog" as const,
+  }));
+
+  await act(async () => {
+    root.render(
+      createElement(SkillObservabilityPanel, {
+        projectId: BASE_SUMMARY.project_id,
+        loadFn: () => new Promise<SkillObservabilitySummary>((resolve) => { resolveInitial = resolve; }),
+        loadDetailsFn: async () => {
+          detailCalls += 1;
+          if (detailMode === "fail") throw new Error("明细超时");
+          if (detailMode === "forbidden") throw new SkillObservabilityHttpError(403, "DENIED", "forbidden");
+          return { data_notes: ["按需加载的明细口径"] };
+        },
+      }),
+    );
+  });
+
+  // 首屏加载中保留 4 步漏斗骨架与提示，不得展示 0
+  const loadingText = dom.window.document.body.textContent ?? "";
+  assert.match(loadingText, /正在加载技能观测统计…/u);
+  assert.equal(dom.window.document.querySelectorAll(".so-funnel-step").length, 4);
+  assert.equal(detailCalls, 0);
+
+  await act(async () => {
+    resolveInitial({ ...BASE_SUMMARY, skill_items: manySkills });
+  });
+  await flush();
+
+  // 默认只显示 25 条，支持加载更多/展开全部
+  assert.equal(dom.window.document.querySelectorAll("tr.so-skill-row").length, 25);
+  assert.equal(detailCalls, 0, "折叠态不得触发 loadDetailsFn");
+
+  const showMoreBtn = [...dom.window.document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+    (b.textContent ?? "").includes("显示更多（已显示 25 / 32 项）"),
+  );
+  assert.ok(showMoreBtn);
+  await act(async () => { showMoreBtn.click(); });
+  assert.equal(dom.window.document.querySelectorAll("tr.so-skill-row").length, 32);
+
+  // 展开明细触发 loadDetailsFn -> 失败可重试 -> 成功显示新口径
+  const toggleBtn = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleBtn);
+  await act(async () => { toggleBtn.click(); });
+  await flush();
+  assert.equal(detailCalls, 1);
+  assert.match(dom.window.document.body.textContent ?? "", /明细加载失败：明细超时/u);
+
+  detailMode = "ok";
+  const retryBtn = [...dom.window.document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+    (b.textContent ?? "").includes("重试加载明细"),
+  );
+  assert.ok(retryBtn);
+  await act(async () => { retryBtn.click(); });
+  await flush();
+  assert.equal(detailCalls, 2);
+  assert.match(dom.window.document.body.textContent ?? "", /按需加载的明细口径/u);
+
+  // 明细 403 fail-closes 整张面板
+  detailMode = "forbidden";
+  await act(async () => { toggleBtn.click(); });
+  await act(async () => {
+    root.render(
+      createElement(SkillObservabilityPanel, {
+        projectId: BASE_SUMMARY.project_id,
+        refreshKey: 1,
+        loadFn: async () => ({ ...BASE_SUMMARY, skill_items: [] }),
+        loadDetailsFn: async () => {
+          throw new SkillObservabilityHttpError(403, "DENIED", "forbidden");
+        },
+      }),
+    );
+  });
+  await flush();
+  assert.match(dom.window.document.body.textContent ?? "", /当前范围暂无 Skill 记录/u);
+  const toggleBtn2 = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleBtn2);
+  await act(async () => { toggleBtn2.click(); });
+  await flush();
+  assert.match(dom.window.document.body.textContent ?? "", /无权查看项目技能统计/u);
+});

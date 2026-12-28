@@ -43,6 +43,11 @@ export function DashboardKpiGrid({
   loadedFocusCount,
   selectedKpi,
   onSelectKpi,
+  jobsLoading = false,
+  findingsLoading = false,
+  opsLoading = false,
+  jobsError = null,
+  findingsError = null,
 }: {
   overview: DashboardOverview;
   ops: DashboardOps | null;
@@ -52,7 +57,16 @@ export function DashboardKpiGrid({
   loadedFocusCount: number;
   selectedKpi: DashboardKpiSelection;
   onSelectKpi: (selection: DashboardKpiSelection, options?: { focusQueue?: boolean }) => void;
+  jobsLoading?: boolean;
+  findingsLoading?: boolean;
+  opsLoading?: boolean;
+  jobsError?: string | null;
+  findingsError?: string | null;
 }) {
+  const hrPending = !ops && (findingsLoading || Boolean(findingsError));
+  const attentionPending = jobsLoading || findingsLoading || Boolean(jobsError) || Boolean(findingsError);
+  const concPending = jobsLoading || Boolean(jobsError);
+  const tpPending = !ops && (jobsLoading || Boolean(jobsError));
   const hr = metrics.openHighRisk;
   const hrAlert = hr.count > 0 || hr.windowPartial;
   const hrTicksFill = hr.count > 0
@@ -127,31 +141,33 @@ export function DashboardKpiGrid({
             <span className="ds-sb-kpi-ico" aria-hidden="true"><ShieldAlert size={13} trigger="none" /></span>
             <span>高危未闭环</span>
           </span>
-          <span className="ds-sb-kpi-scope">{hr.windowPartial ? `近 ${metrics.findingsLoaded} 条` : "全量发现"}</span>
+          <span className="ds-sb-kpi-scope">{hrPending ? "发现列表" : hr.windowPartial ? `近 ${metrics.findingsLoaded} 条` : "全量发现"}</span>
         </div>
         <div className="ds-sb-kpi-inner">
           <div className="ds-sb-kpi-num-row">
             <div className="ds-sb-kpi-num">
-              <strong className={hr.count > 0 ? "is-down" : hr.windowPartial ? "is-warn" : undefined}>
-                {hr.displayValue}
+              <strong className={hrPending ? undefined : hr.count > 0 ? "is-down" : hr.windowPartial ? "is-warn" : undefined}>
+                {hrPending ? "—" : hr.displayValue}
               </strong>
-              {hr.exact && <small>/ {overview.totals.findings} 发现</small>}
+              {!hrPending && hr.exact && <small>/ {overview.totals.findings} 发现</small>}
             </div>
-            <span className={`ds-sb-badge${hrAlert ? (hr.count > 0 ? " is-down" : " is-warn") : ""}`}>
-              {hr.count > 0 ? "▲ 需处置" : hr.windowPartial ? "◆ 未全量" : "清零"}
+            <span className={`ds-sb-badge${hrPending ? (findingsError ? " is-down" : "") : hrAlert ? (hr.count > 0 ? " is-down" : " is-warn") : ""}`}>
+              {hrPending ? (findingsError ? "读取失败" : "加载中") : hr.count > 0 ? "▲ 需处置" : hr.windowPartial ? "◆ 未全量" : "清零"}
             </span>
           </div>
           <TickBar
             count={28}
-            fillCount={hrTicksFill}
+            fillCount={hrPending ? 0 : hrTicksFill}
             toneAt={(idx) => (idx < critTicks ? "down" : "high")}
           />
           <div className="ds-sb-kpi-foot">
-            <span>严重 {hr.criticalCount} · 高危 {hr.highCount}</span>
+            <span>{hrPending ? (findingsError ? "发现列表读取失败" : "正在加载发现…") : `严重 ${hr.criticalCount} · 高危 ${hr.highCount}`}</span>
             <b>
-              {vulnologySummary && (vulnologySummary.blocking > 0 || vulnologySummary.would_block > 0)
-                ? `已确认 ${metrics.confirmedFindingCount} · ${vulnologySummary.badgeText}`
-                : `已确认 ${metrics.confirmedFindingCount}`}
+              {hrPending
+                ? "—"
+                : vulnologySummary && (vulnologySummary.blocking > 0 || vulnologySummary.would_block > 0)
+                  ? `已确认 ${metrics.confirmedFindingCount} · ${vulnologySummary.badgeText}`
+                  : `已确认 ${metrics.confirmedFindingCount}`}
             </b>
           </div>
         </div>
@@ -169,35 +185,37 @@ export function DashboardKpiGrid({
             <span className="ds-sb-kpi-ico" aria-hidden="true"><TriangleAlert size={13} trigger="none" /></span>
             <span>待人工与阻塞</span>
           </span>
-          <span className="ds-sb-kpi-scope">{metrics.attentionWindowPartial ? `近 ${metrics.jobsLoaded} 条` : "实时队列"}</span>
+          <span className="ds-sb-kpi-scope">{attentionPending ? "实时队列" : metrics.attentionWindowPartial ? `近 ${metrics.jobsLoaded} 条` : "实时队列"}</span>
         </div>
         <div className="ds-sb-kpi-inner">
           <div className="ds-sb-kpi-num-row">
             <div className="ds-sb-kpi-num">
               <strong
-                className={`${attentionTone === "down" ? "is-down" : attentionTone === "warn" ? "is-warn" : ""}${loadedFocusCount === 0 && metrics.hasOutsideWindowAttention ? " is-compact-val" : ""}`}
+                className={attentionPending ? undefined : `${attentionTone === "down" ? "is-down" : attentionTone === "warn" ? "is-warn" : ""}${loadedFocusCount === 0 && metrics.hasOutsideWindowAttention ? " is-compact-val" : ""}`}
               >
-                {metrics.attentionDisplayValue}
+                {attentionPending ? "—" : metrics.attentionDisplayValue}
               </strong>
-              {loadedFocusCount > 0 && <small>项待处理</small>}
+              {!attentionPending && loadedFocusCount > 0 && <small>项待处理</small>}
             </div>
-            <span className={`ds-sb-badge${attentionTone !== "neutral" ? ` is-${attentionTone}` : ""}`}>
-              {attentionTone === "down" ? "▲ 阻塞" : attentionTone === "warn" ? "◆ 待人工" : "畅通"}
+            <span className={`ds-sb-badge${attentionPending ? (jobsError || findingsError ? " is-down" : "") : attentionTone !== "neutral" ? ` is-${attentionTone}` : ""}`}>
+              {attentionPending ? (jobsError || findingsError ? "读取失败" : "加载中") : attentionTone === "down" ? "▲ 阻塞" : attentionTone === "warn" ? "◆ 待人工" : "畅通"}
             </span>
           </div>
           <TickBar
             count={28}
-            fillCount={attentionTicksFill}
+            fillCount={attentionPending ? 0 : attentionTicksFill}
             toneAt={(idx) => (idx < blockerTickEnd ? "down" : "warn")}
           />
           <div className="ds-sb-kpi-foot">
             <span>
-              {metrics.hasOutsideWindowAttention
-                ? `窗口外更早 ${metrics.outsideWindowAttentionCount} 项`
-                : `待人工 ${humanFocusCount} · 阻塞 ${blockerFocusCount}${otherFocusCount > 0 ? ` · 恢复 ${otherFocusCount}` : ""}`}
+              {attentionPending
+                ? (jobsError || findingsError ? "队列数据读取失败" : "正在加载队列…")
+                : metrics.hasOutsideWindowAttention
+                  ? `窗口外更早 ${metrics.outsideWindowAttentionCount} 项`
+                  : `待人工 ${humanFocusCount} · 阻塞 ${blockerFocusCount}${otherFocusCount > 0 ? ` · 恢复 ${otherFocusCount}` : ""}`}
             </span>
-            <b className={attentionTone === "down" ? "is-down" : attentionTone === "warn" ? "is-warn" : undefined}>
-              {metrics.hasOutsideWindowAttention ? "查看全量" : loadedFocusCount > 0 ? "优先处理" : "正常"}
+            <b className={attentionPending ? undefined : attentionTone === "down" ? "is-down" : attentionTone === "warn" ? "is-warn" : undefined}>
+              {attentionPending ? "—" : metrics.hasOutsideWindowAttention ? "查看全量" : loadedFocusCount > 0 ? "优先处理" : "正常"}
             </b>
           </div>
         </div>
@@ -220,27 +238,29 @@ export function DashboardKpiGrid({
         <div className="ds-sb-kpi-inner">
           <div className="ds-sb-kpi-num-row">
             <div className="ds-sb-kpi-num">
-              <strong className={nearCap ? "is-warn" : undefined}>{metrics.activeJobCount}</strong>
-              <small>{cap ? `/ ${cap} 配额` : "运行中"}</small>
+              <strong className={concPending ? undefined : nearCap ? "is-warn" : undefined}>{concPending ? "—" : metrics.activeJobCount}</strong>
+              <small>{concPending ? (opsLoading ? "配额读取中" : "运行记录") : cap ? `/ ${cap} 配额` : "运行中"}</small>
             </div>
-            <span className={`ds-sb-badge${nearCap ? " is-warn" : metrics.activeJobCount > 0 ? " is-accent" : ""}`}>
-              {utilPct != null ? `${utilPct}%` : metrics.activeJobCount > 0 ? "活跃" : "空闲"}
+            <span className={`ds-sb-badge${concPending ? (jobsError ? " is-down" : "") : nearCap ? " is-warn" : metrics.activeJobCount > 0 ? " is-accent" : ""}`}>
+              {concPending ? (jobsError ? "读取失败" : "加载中") : utilPct != null ? `${utilPct}%` : metrics.activeJobCount > 0 ? "活跃" : "空闲"}
             </span>
           </div>
           <TickBar
             count={32}
-            fillCount={concTicksFill}
+            fillCount={concPending ? 0 : concTicksFill}
             markerIndex={cap ? Math.round(CONCURRENCY_WARN_RATIO * 32) : -1}
             toneAt={(idx, total) => (cap && idx / total >= CONCURRENCY_WARN_RATIO ? "warn" : "accent")}
           />
           <div className="ds-sb-kpi-foot">
-            <span>执行 {metrics.runningJobCount} · 排队 {metrics.pendingJobCount}</span>
-            <b className={nearCap ? "is-warn" : undefined}>
-              {cap
-                ? nearCap
-                  ? "接近上限"
-                  : `余 ${Math.max(0, cap - metrics.activeJobCount)} 槽`
-                : `待人工 ${metrics.waitingHumanCount}`}
+            <span>{concPending ? (jobsError ? "运行状态读取失败" : "正在加载运行…") : `执行 ${metrics.runningJobCount} · 排队 ${metrics.pendingJobCount}`}</span>
+            <b className={concPending ? undefined : nearCap ? "is-warn" : undefined}>
+              {concPending
+                ? "—"
+                : cap
+                  ? nearCap
+                    ? "接近上限"
+                    : `余 ${Math.max(0, cap - metrics.activeJobCount)} 槽`
+                  : `待人工 ${metrics.waitingHumanCount}`}
             </b>
           </div>
         </div>
@@ -263,22 +283,22 @@ export function DashboardKpiGrid({
         <div className="ds-sb-kpi-inner">
           <div className="ds-sb-kpi-num-row">
             <div className="ds-sb-kpi-num">
-              <strong className={tp.belowTarget ? "is-warn" : undefined}>{tp.rateText}</strong>
-              {tp.p50Text && <small>P50 {tp.p50Text}</small>}
+              <strong className={tpPending ? undefined : tp.belowTarget ? "is-warn" : undefined}>{tpPending ? "—" : tp.rateText}</strong>
+              {!tpPending && tp.p50Text && <small>P50 {tp.p50Text}</small>}
             </div>
-            <span className={`ds-sb-badge${tp.belowTarget ? " is-warn" : ""}`}>
-              {tp.finished === 0 ? "无终态" : tp.tinyBase ? "小样本" : tp.belowTarget && tp.gapPp != null ? `▼ 差 ${tp.gapPp}pp` : "达标"}
+            <span className={`ds-sb-badge${tpPending ? (jobsError ? " is-down" : "") : tp.belowTarget ? " is-warn" : ""}`}>
+              {tpPending ? (jobsError ? "读取失败" : "加载中") : tp.finished === 0 ? "无终态" : tp.tinyBase ? "小样本" : tp.belowTarget && tp.gapPp != null ? `▼ 差 ${tp.gapPp}pp` : "达标"}
             </span>
           </div>
           <TickBar
             count={32}
-            fillCount={tpTicksFill}
+            fillCount={tpPending ? 0 : tpTicksFill}
             markerIndex={Math.round(THROUGHPUT_TARGET_RATIO * 32)}
             toneAt={() => (tp.belowTarget ? "warn" : "ok")}
           />
           <div className="ds-sb-kpi-foot">
-            <span>成 {tp.succeeded} · 败 {tp.failed}</span>
-            <b>{tp.p95Text ? `P95 ${tp.p95Text}` : `任务 ${overview.totals.tasks}`}</b>
+            <span>{tpPending ? (jobsError ? "吞吐数据读取失败" : "正在加载吞吐…") : `成 ${tp.succeeded} · 败 ${tp.failed}`}</span>
+            <b>{tpPending ? "—" : tp.p95Text ? `P95 ${tp.p95Text}` : `任务 ${overview.totals.tasks}`}</b>
           </div>
         </div>
       </button>

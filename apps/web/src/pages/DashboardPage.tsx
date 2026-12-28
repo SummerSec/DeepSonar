@@ -72,12 +72,19 @@ function SectionLink({ to, children }: { to: string; children: React.ReactNode }
  * 3. 下方承接 7 日趋势、分段占比结构、角色执行排行与可收起用量账本；
  * 4. 沿用 DeepSonar 既有深浅主题令牌与蓝鲸标识，不修改后端接口。
  */
+type SliceStatus = { loaded: boolean; error: string | null };
+const INITIAL_SLICE: SliceStatus = { loaded: false, error: null };
+
 export function DashboardPage() {
   const [overview, setOverview] = useState<DashboardOverview | null>(null);
   const [ops, setOps] = useState<DashboardOps | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [findings, setFindings] = useState<FindingSummary[]>([]);
+  const [opsStatus, setOpsStatus] = useState<SliceStatus>(INITIAL_SLICE);
+  const [projectsStatus, setProjectsStatus] = useState<SliceStatus>(INITIAL_SLICE);
+  const [jobsStatus, setJobsStatus] = useState<SliceStatus>(INITIAL_SLICE);
+  const [findingsStatus, setFindingsStatus] = useState<SliceStatus>(INITIAL_SLICE);
   const [error, setError] = useState<string | null>(null);
   const [accessDenied, setAccessDenied] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -98,6 +105,10 @@ export function DashboardPage() {
     setProjects([]);
     setJobs([]);
     setFindings([]);
+    setOpsStatus(INITIAL_SLICE);
+    setProjectsStatus(INITIAL_SLICE);
+    setJobsStatus(INITIAL_SLICE);
+    setFindingsStatus(INITIAL_SLICE);
     setInspected(null);
     setSliceFilter(null);
     setAccessDenied(true);
@@ -107,50 +118,71 @@ export function DashboardPage() {
 
   const loadSnapshot = useCallback(() => {
     const seq = ++seqRef.current;
-    const guardAccessDenied = <T,>(promise: Promise<T>): Promise<T> =>
-      promise.catch((reason: unknown) => {
-        if (seq === seqRef.current && isAccessDeniedError(reason)) {
-          handleAccessDenied();
-        }
-        throw reason;
-      });
-    return Promise.allSettled([
-      guardAccessDenied(api.dashboardOverview()),
-      api.dashboardOps().catch(() => null),
-      guardAccessDenied(api.projects()),
-      guardAccessDenied(api.jobs()),
-      guardAccessDenied(api.findings()),
-    ]).then(([boardResult, opsResult, projectsResult, jobsResult, findingsResult]) => {
-      if (seq !== seqRef.current) return;
-      const firstRejection = [boardResult, projectsResult, jobsResult, findingsResult].find(
-        (result): result is PromiseRejectedResult => result.status === "rejected",
+    const isCurrent = () => seq === seqRef.current;
+    let denied = false;
+    let roundError: string | null = null;
+    const track = <T,>(
+      promise: Promise<T>,
+      onValue: (value: T) => void,
+      onStatus: React.Dispatch<React.SetStateAction<SliceStatus>>,
+      optional = false,
+    ): Promise<void> =>
+      promise.then(
+        (value) => {
+          if (!isCurrent() || denied) return;
+          setAccessDenied(false);
+          onValue(value);
+          onStatus({ loaded: true, error: null });
+        },
+        (reason: unknown) => {
+          if (!isCurrent() || denied) return;
+          if (isAccessDeniedError(reason)) {
+            denied = true;
+            handleAccessDenied();
+            return;
+          }
+          const message = reason instanceof Error ? reason.message : String(reason);
+          onStatus((prev) => ({ loaded: prev.loaded, error: message }));
+          if (!optional) {
+            roundError ??= message;
+            setError(message);
+          }
+        },
       );
-      if (firstRejection) {
-        if (isAccessDeniedError(firstRejection.reason)) {
+
+    const overviewTask = api.dashboardOverview().then(
+      (value) => {
+        if (!isCurrent() || denied) return;
+        setAccessDenied(false);
+        setOverview(value);
+        setLoading(false);
+      },
+      (reason: unknown) => {
+        if (!isCurrent() || denied) return;
+        if (isAccessDeniedError(reason)) {
+          denied = true;
           handleAccessDenied();
           return;
         }
+        const message = reason instanceof Error ? reason.message : String(reason);
+        roundError ??= message;
         setAccessDenied(false);
-        setError(String(firstRejection.reason));
+        setError(message);
         setLoading(false);
-        return;
-      }
-      if (
-        boardResult.status !== "fulfilled"
-        || projectsResult.status !== "fulfilled"
-        || jobsResult.status !== "fulfilled"
-        || findingsResult.status !== "fulfilled"
-      ) {
-        return;
-      }
-      setAccessDenied(false);
-      setOverview(boardResult.value);
-      setOps(opsResult.status === "fulfilled" ? opsResult.value : null);
-      setProjects(projectsResult.value);
-      setJobs(jobsResult.value);
-      setFindings(findingsResult.value);
-      setError(null);
-      setLoading(false);
+      },
+    );
+
+    // 5 个接口并发推进，各自独立就绪与报错；首屏只等 overview，避免非必要慢请求阻塞整页。
+    // 任一必选请求失败时保留告警，直到整轮必选请求全部成功后再清除。
+    return Promise.allSettled([
+      overviewTask,
+      track(api.dashboardOps(), setOps, setOpsStatus, true),
+      track(api.projects(), setProjects, setProjectsStatus),
+      track(api.jobs(), setJobs, setJobsStatus),
+      track(api.findings(), setFindings, setFindingsStatus),
+    ]).then((results) => {
+      if (isCurrent() && !denied && !roundError) setError(null);
+      return results;
     });
   }, [handleAccessDenied]);
 
@@ -379,12 +411,20 @@ export function DashboardPage() {
                   loadedFocusCount={allFocusItems.length}
                   selectedKpi={effectiveSelectedKpi}
                   onSelectKpi={handleSelectKpi}
+                  jobsLoading={!jobsStatus.loaded && !jobsStatus.error}
+                  findingsLoading={!findingsStatus.loaded && !findingsStatus.error}
+                  opsLoading={!opsStatus.loaded && !opsStatus.error}
+                  jobsError={jobsStatus.loaded ? null : jobsStatus.error}
+                  findingsError={findingsStatus.loaded ? null : findingsStatus.error}
                 />
                 <DashboardUptimeStrip
                   jobs={jobs}
                   freshClock={freshClock}
                   selectedJobId={inspected?.kind === "job" ? inspected.item.id : null}
                   onSelectJob={(job) => setInspected({ kind: "job", item: job })}
+                  loading={!jobsStatus.loaded && !jobsStatus.error}
+                  error={jobsStatus.loaded ? null : jobsStatus.error}
+                  onRetry={() => void loadSnapshot()}
                 />
               </section>
             )}
@@ -410,6 +450,17 @@ export function DashboardPage() {
                   recentActivity={overview.recent_activity}
                   inspected={inspected}
                   onInspect={setInspected}
+                  queuesLoading={{
+                    jobs: !jobsStatus.loaded && !jobsStatus.error,
+                    findings: !findingsStatus.loaded && !findingsStatus.error,
+                    projects: !projectsStatus.loaded && !projectsStatus.error,
+                  }}
+                  queuesError={{
+                    jobs: jobsStatus.loaded ? null : jobsStatus.error,
+                    findings: findingsStatus.loaded ? null : findingsStatus.error,
+                    projects: projectsStatus.loaded ? null : projectsStatus.error,
+                  }}
+                  onRetry={() => void loadSnapshot()}
                 />
               </div>
             )}

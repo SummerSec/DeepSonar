@@ -28,11 +28,17 @@ export function DashboardUptimeStrip({
   freshClock,
   selectedJobId,
   onSelectJob,
+  loading = false,
+  error = null,
+  onRetry,
 }: {
   jobs: readonly JobSummary[];
   freshClock: string;
   selectedJobId?: string | null;
   onSelectJob: (job: JobSummary) => void;
+  loading?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
 }) {
   const [scrubJobId, setScrubJobId] = useState<string | null>(null);
   const [handoffNotice, setHandoffNotice] = useState<string | null>(null);
@@ -134,7 +140,14 @@ export function DashboardUptimeStrip({
         <div className="ds-sb-card-title">
           <h2>近 24 次运行状态</h2>
           <span className="ds-sb-uptime-scrub" aria-live="polite">
-            {handoffNotice ? (
+            {error && jobs.length === 0 ? (
+              <span>
+                近期运行读取失败{" "}
+                {onRetry && <button type="button" className="ds-sb-inline-link" onClick={onRetry}>重试</button>}
+              </span>
+            ) : loading && jobs.length === 0 ? (
+              <span>正在加载近期运行…</span>
+            ) : handoffNotice ? (
               <span>{handoffNotice}</span>
             ) : scrubbed ? (
               <>
@@ -148,12 +161,14 @@ export function DashboardUptimeStrip({
             )}
           </span>
         </div>
-        <div className="ds-sb-legend" aria-hidden="true">
-          <span className="ds-sb-legend-item"><i className="is-ok" />正常 {counts.ok}</span>
-          <span className="ds-sb-legend-item"><i className="is-running" />运行 {counts.running + counts.pending}</span>
-          <span className="ds-sb-legend-item"><i className="is-warn" />待人工 {counts.warn}</span>
-          <span className="ds-sb-legend-item"><i className="is-failed" />异常 {counts.failed}</span>
-        </div>
+        {!(loading && jobs.length === 0) && !(error && jobs.length === 0) && (
+          <div className="ds-sb-legend" aria-hidden="true">
+            <span className="ds-sb-legend-item"><i className="is-ok" />正常 {counts.ok}</span>
+            <span className="ds-sb-legend-item"><i className="is-running" />运行 {counts.running + counts.pending}</span>
+            <span className="ds-sb-legend-item"><i className="is-warn" />待人工 {counts.warn}</span>
+            <span className="ds-sb-legend-item"><i className="is-failed" />异常 {counts.failed}</span>
+          </div>
+        )}
       </div>
 
       <div

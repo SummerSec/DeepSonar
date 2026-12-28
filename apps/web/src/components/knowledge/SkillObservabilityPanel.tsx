@@ -53,6 +53,8 @@ function normalizeInitialStatus(
   return "all";
 }
 
+const SKILL_BATCH_SIZE = 25;
+
 export function SkillObservabilityPanel({
   projectId,
   projectName,
@@ -61,6 +63,7 @@ export function SkillObservabilityPanel({
   refreshKey,
   loadFn,
   loadGlobalFn,
+  loadDetailsFn,
 }: {
   projectId: string | null;
   projectName?: string | null;
@@ -76,6 +79,11 @@ export function SkillObservabilityPanel({
     query: SkillObservabilityQuery,
     signal: AbortSignal,
   ) => Promise<GlobalSkillObservabilitySummary>;
+  loadDetailsFn?: (
+    projectId: string | null,
+    query: SkillObservabilityQuery,
+    signal: AbortSignal,
+  ) => Promise<Partial<PanelSummary>>;
 }) {
   const [timeWindow, setTimeWindow] = useState<TimeWindowKey>("30d");
   const [data, setData] = useState<PanelSummary | null>(null);
@@ -83,16 +91,39 @@ export function SkillObservabilityPanel({
   const [forbidden, setForbidden] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [detailsData, setDetailsData] = useState<Partial<PanelSummary> | null>(null);
+  const [detailsLoading, setDetailsLoading] = useState(false);
+  const [detailsError, setDetailsError] = useState<string | null>(null);
+  const [detailsRetryNonce, setDetailsRetryNonce] = useState(0);
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>(() => normalizeInitialStatus(initialSignalFilter));
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
+  const [visibleSkillCount, setVisibleSkillCount] = useState(SKILL_BATCH_SIZE);
   const [expandedSelector, setExpandedSelector] = useState<string | null>(null);
   const seqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const detailsSeqRef = useRef(0);
+  const detailsAbortRef = useRef<AbortController | null>(null);
+  const detailsLoadedSigRef = useRef<string | null>(null);
 
   useEffect(() => {
     setStatusFilter(normalizeInitialStatus(initialSignalFilter));
   }, [initialSignalFilter]);
+
+  useEffect(() => {
+    setVisibleSkillCount(SKILL_BATCH_SIZE);
+    setExpandedSelector(null);
+  }, [projectId, timeWindow, statusFilter, sourceFilter, query]);
+
+  const resetDetails = useCallback(() => {
+    detailsAbortRef.current?.abort();
+    detailsSeqRef.current += 1;
+    detailsLoadedSigRef.current = null;
+    setDetailsOpen(false);
+    setDetailsData(null);
+    setDetailsLoading(false);
+    setDetailsError(null);
+  }, []);
 
   const load = useCallback(async () => {
     abortRef.current?.abort();
@@ -101,6 +132,7 @@ export function SkillObservabilityPanel({
     const seq = ++seqRef.current;
     // 同帧清空旧范围数据，杜绝切换项目或刷新时闪现旧值。
     setData(null);
+    resetDetails();
     setLoading(true);
     setForbidden(false);
     setUnavailable(false);
@@ -138,17 +170,68 @@ export function SkillObservabilityPanel({
         setLoading(false);
       }
     }
-  }, [projectId, timeWindow, loadFn, loadGlobalFn]);
+  }, [projectId, timeWindow, loadFn, loadGlobalFn, resetDetails]);
 
   useEffect(() => {
     void load();
     return () => {
       abortRef.current?.abort();
+      detailsAbortRef.current?.abort();
     };
   }, [load, refreshKey]);
 
+  const detailsSig = `${projectId ?? ""}|${timeWindow}|${refreshKey ?? ""}|${detailsRetryNonce}`;
+
+  useEffect(() => {
+    if (!detailsOpen || !loadDetailsFn || forbidden || unavailable) return;
+    if (detailsLoadedSigRef.current === detailsSig) return;
+    detailsAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailsAbortRef.current = controller;
+    const seq = ++detailsSeqRef.current;
+    const params: SkillObservabilityQuery = {};
+    const since = sinceIsoForWindow(timeWindow);
+    if (since) params.since = since;
+    setDetailsLoading(true);
+    setDetailsError(null);
+    loadDetailsFn(projectId, params, controller.signal)
+      .then((next) => {
+        if (seq !== detailsSeqRef.current || controller.signal.aborted) return;
+        detailsLoadedSigRef.current = detailsSig;
+        setDetailsData(next);
+        setDetailsLoading(false);
+      })
+      .catch((error) => {
+        if (seq !== detailsSeqRef.current || controller.signal.aborted) return;
+        detailsLoadedSigRef.current = null;
+        if (error instanceof SkillObservabilityHttpError && error.status === 403) {
+          abortRef.current?.abort();
+          seqRef.current += 1;
+          setData(null);
+          setDetailsData(null);
+          setDetailsOpen(false);
+          setDetailsLoading(false);
+          setForbidden(true);
+          return;
+        }
+        setDetailsError(error instanceof Error ? error.message : "明细暂不可用");
+        setDetailsLoading(false);
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [detailsOpen, loadDetailsFn, detailsSig, projectId, timeWindow, forbidden, unavailable]);
+
   const skillItems = useMemo<SkillObservabilitySkillItem[]>(() => data?.skill_items ?? [], [data]);
-  const apiSummary = useMemo(() => data?.platform_api_summary ?? [], [data]);
+  const apiSummary = useMemo(
+    () => detailsData?.platform_api_summary ?? data?.platform_api_summary ?? [],
+    [detailsData, data],
+  );
+  const effectiveCatalogScope = detailsData?.catalog_scope ?? data?.catalog_scope;
+  const effectiveJobCounts = detailsData?.job_counts ?? data?.job_counts;
+  const effectiveStageBreakdown = detailsData?.stage_breakdown ?? data?.stage_breakdown;
+  const effectiveUsageCounts = detailsData?.usage_counts ?? data?.usage_counts;
+  const effectiveNotes = detailsData?.data_notes ?? data?.data_notes ?? [];
   const isGlobal = Boolean(data && isGlobalSummary(data));
 
   const filteredSkills = useMemo(() => {
@@ -257,8 +340,50 @@ export function SkillObservabilityPanel({
       )}
 
       {!forbidden && !unavailable && loading && !data && (
-        <div className="so-state" role="status">
-          正在加载技能观测统计…
+        <div className="so-body">
+          <div className="so-state" role="status">
+            正在加载技能观测统计…
+          </div>
+          <div className="so-funnel" role="region" aria-label="任务口径生效漏斗" aria-busy="true">
+            {["可调用任务", "目录发现", "已拉取任务", "反馈落地"].map((label) => (
+              <div key={label} className="so-funnel-step">
+                <span className="so-funnel-label">{label}</span>
+                <span className="so-funnel-value tabular-nums">—</span>
+                <span className="so-funnel-sub">加载中</span>
+              </div>
+            ))}
+          </div>
+          <div className="so-details-disclosure">
+            <button
+              type="button"
+              className="so-details-toggle"
+              aria-expanded={detailsOpen}
+              onClick={() => setDetailsOpen((prev) => !prev)}
+            >
+              <span>平台接口与统计明细</span>
+              <ChevronDown size={13} trigger="none" className={detailsOpen ? "rotate-180" : undefined} />
+            </button>
+            {detailsOpen && (
+              <div className="so-details-body">
+                {detailsLoading && <div className="so-state" role="status">正在加载统计明细…</div>}
+                {detailsError && (
+                  <div className="so-state is-error" role="alert">
+                    <span>明细加载失败：{detailsError}</span>{" "}
+                    <button
+                      type="button"
+                      className="so-refresh-btn"
+                      onClick={() => setDetailsRetryNonce((n) => n + 1)}
+                    >
+                      重试加载明细
+                    </button>
+                  </div>
+                )}
+                {!detailsLoading && !detailsError && !detailsData && (
+                  <div className="so-state" role="status">核心统计就绪后自动展示明细</div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -391,8 +516,11 @@ export function SkillObservabilityPanel({
             </div>
 
             {filteredSkills.length === 0 ? (
-              <div className="so-empty">当前筛选下无匹配 Skill</div>
+              <div className="so-empty">
+                {skillItems.length === 0 ? "当前范围暂无 Skill 记录" : "当前筛选下无匹配 Skill"}
+              </div>
             ) : (
+              <>
               <div className="so-table-wrap">
                 <table className="so-table">
                   <thead>
@@ -406,7 +534,7 @@ export function SkillObservabilityPanel({
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredSkills.map((item) => {
+                    {filteredSkills.slice(0, visibleSkillCount).map((item) => {
                       const sig = SIGNAL_META[item.optimization_signal];
                       const src = SOURCE_KIND_META[item.source_kind];
                       const expanded = expandedSelector === item.selector;
@@ -487,10 +615,29 @@ export function SkillObservabilityPanel({
                   </tbody>
                 </table>
               </div>
+              {filteredSkills.length > visibleSkillCount && (
+                <div className="flex flex-wrap items-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    className="so-refresh-btn"
+                    onClick={() => setVisibleSkillCount((prev) => prev + SKILL_BATCH_SIZE)}
+                  >
+                    显示更多（已显示 {Math.min(visibleSkillCount, filteredSkills.length)} / {filteredSkills.length} 项）
+                  </button>
+                  <button
+                    type="button"
+                    className="so-refresh-btn"
+                    onClick={() => setVisibleSkillCount(filteredSkills.length)}
+                  >
+                    展开全部
+                  </button>
+                </div>
+              )}
+              </>
             )}
           </section>
 
-          {/* 4. 底层平台接口、目录范围、归档覆盖与口径说明（默认折叠） */}
+          {/* 4. 底层平台接口、目录范围、归档覆盖与口径说明（默认折叠，可选按需拉取） */}
           <div className="so-details-disclosure">
             <button
               type="button"
@@ -503,35 +650,50 @@ export function SkillObservabilityPanel({
             </button>
             {detailsOpen && (
               <div className="so-details-body">
+                {detailsLoading && <div className="so-state" role="status">正在加载统计明细…</div>}
+                {detailsError && (
+                  <div className="so-state is-error" role="alert">
+                    <span>明细加载失败：{detailsError}</span>{" "}
+                    <button
+                      type="button"
+                      className="so-refresh-btn"
+                      onClick={() => setDetailsRetryNonce((n) => n + 1)}
+                    >
+                      重试加载明细
+                    </button>
+                  </div>
+                )}
+                {!detailsLoading && effectiveCatalogScope && effectiveJobCounts && effectiveStageBreakdown && effectiveUsageCounts && (
+                <>
                 <div className="so-meta-grid tabular-nums">
                   <div>
                     <span className="so-metric-label">目录范围</span>
                     <div className="so-meta-val">
-                      项目 {data.catalog_scope.project_skill_count} · {formatReadability(data.catalog_scope.live_readable)}
+                      项目 {effectiveCatalogScope.project_skill_count} · {formatReadability(effectiveCatalogScope.live_readable)}
                     </div>
                   </div>
                   <div>
                     <span className="so-metric-label">归档覆盖率</span>
                     <div className="so-meta-val">
-                      {data.job_counts.archive_covered_jobs} / {data.job_counts.total_jobs}（
-                      {formatPct(data.job_counts.archive_coverage_rate)}）· 缺归档{" "}
-                      {data.job_counts.archive_missing_jobs}
+                      {effectiveJobCounts.archive_covered_jobs} / {effectiveJobCounts.total_jobs}（
+                      {formatPct(effectiveJobCounts.archive_coverage_rate)}）· 缺归档{" "}
+                      {effectiveJobCounts.archive_missing_jobs}
                     </div>
                   </div>
                   <div>
                     <span className="so-metric-label">异常与证据</span>
                     <div className="so-meta-val">
-                      无匹配 {formatCountOrUnknown(data.stage_breakdown.query_no_match_jobs)} · 拒读{" "}
-                      {formatCountOrUnknown(data.stage_breakdown.pull_denied_jobs)} · 失败{" "}
-                      {formatCountOrUnknown(data.stage_breakdown.pull_failed_jobs)} · 证据不足{" "}
-                      {data.stage_breakdown.evidence_insufficient_jobs}
+                      无匹配 {formatCountOrUnknown(effectiveStageBreakdown.query_no_match_jobs)} · 拒读{" "}
+                      {formatCountOrUnknown(effectiveStageBreakdown.pull_denied_jobs)} · 失败{" "}
+                      {formatCountOrUnknown(effectiveStageBreakdown.pull_failed_jobs)} · 证据不足{" "}
+                      {effectiveStageBreakdown.evidence_insufficient_jobs}
                     </div>
                   </div>
                   <div>
                     <span className="so-metric-label">记忆 / 内置说明</span>
                     <div className="so-meta-val">
-                      {data.usage_counts.project_memory_records} /{" "}
-                      {formatCountOrUnknown(data.usage_counts.builtin_instruction_reads)}
+                      {effectiveUsageCounts.project_memory_records} /{" "}
+                      {formatCountOrUnknown(effectiveUsageCounts.builtin_instruction_reads)}
                     </div>
                   </div>
                 </div>
@@ -567,15 +729,17 @@ export function SkillObservabilityPanel({
                   </div>
                 )}
 
-                {data.data_notes.length > 0 && (
+                {effectiveNotes.length > 0 && (
                   <details className="so-notes-details">
                     <summary>统计口径</summary>
                     <ul>
-                      {data.data_notes.map((note, idx) => (
+                      {effectiveNotes.map((note, idx) => (
                         <li key={idx}>{note}</li>
                       ))}
                     </ul>
                   </details>
+                )}
+                </>
                 )}
               </div>
             )}
