@@ -104,7 +104,7 @@ export function buildGoalDispatcherPromptParts(payload: Record<string, unknown>)
   );
   return {
     staticPrefix: [
-      "你是当前项目的只读目标自动补位调度角色（goal_dispatcher）。",
+      "你是当前项目的只读目标驱动调度角色（goal_dispatcher）。",
       `## 决策纪律
 1. 只能从「当前项目目标」和下方只读状态摘要（含本轮 \`goal_messages\` 人工补充回复与指引）出发做判断；禁止重启 \`paused\`、\`pausing\`、\`scheduled\` 或 \`archived\` 的画布，也禁止重复已有 \`running\` / \`reporting\` / \`waiting_human\` / \`paused\` / \`scheduled\` 任务的工作。
 2. 若存在明确未覆盖且可独立推进的新任务：调用一次 \`propose_next_tasks\`，任务数量不得超过本轮 \`allowed_dispatch_count\`，每项提供清晰的 \`title\`、自包含的 \`content\` 和非重复依据 \`dedupe_rationale\`。

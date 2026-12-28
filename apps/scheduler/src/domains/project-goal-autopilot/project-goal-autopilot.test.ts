@@ -26,6 +26,7 @@ import { onGoalDispatcherJobTerminal } from "./terminal.js";
 import {
   createProjectGoalMessage,
   GoalAutopilotConflictError,
+  readProjectGoalAutopilotView,
   serializeGoalMessage,
   updateProjectGoalState,
 } from "./store.js";
@@ -90,7 +91,7 @@ test("ADR-0034 10 态槽位映射：waiting_human 与 #1759 恢复等待均不�
   const reporting = classifyCanvasAutopilotSlot(makeCanvas("c-rep", { root_status: "reporting", active_report_jobs: 1 }), nowMs);
   assert.deepEqual(reporting, { lifecycle: "reporting", occupies_slot: true, triggers_wake: false, never_auto_restart: false });
 
-  // 2. waiting_human（存在 open human_requests）：不占槽、可唤醒补位
+  // 2. waiting_human（存在 open human_requests）：不占槽、可唤醒目标驱动
   const waitingHuman = classifyCanvasAutopilotSlot(makeCanvas("c-wh", { waiting_human_jobs: 1 }), nowMs);
   assert.deepEqual(waitingHuman, { lifecycle: "waiting_human", occupies_slot: false, triggers_wake: true, never_auto_restart: false });
 
@@ -98,7 +99,7 @@ test("ADR-0034 10 态槽位映射：waiting_human 与 #1759 恢复等待均不�
   const recoveryWait = classifyCanvasAutopilotSlot(makeCanvas("c-rec", { recovery_waiting_jobs: 1 }), nowMs);
   assert.deepEqual(recoveryWait, { lifecycle: "recovery_waiting", occupies_slot: false, triggers_wake: true, never_auto_restart: false });
 
-  // 4. completed / analysis_complete / failed / idle：不占槽、可唤醒补位
+  // 4. completed / analysis_complete / failed / idle：不占槽、可唤醒目标驱动
   assert.equal(classifyCanvasAutopilotSlot(makeCanvas("c-done", { root_status: "succeeded" }), nowMs).lifecycle, "completed");
   assert.equal(classifyCanvasAutopilotSlot(makeCanvas("c-ac", { root_status: "analysis_complete" }), nowMs).lifecycle, "analysis_complete");
   assert.equal(classifyCanvasAutopilotSlot(makeCanvas("c-fail", { last_job_status: "failed" }), nowMs).lifecycle, "failed");
@@ -444,7 +445,7 @@ test("ADR-0034 无画布 goal_dispatcher 网络策略 fail-closed 冻结为禁�
   );
 });
 
-test("ADR-0034 评估补位在途运行态、最近运行结果与已派发任务标题序列化", () => {
+test("ADR-0034 目标评估在途运行态、最近运行结果与已派发任务标题序列化", () => {
   const inFlight = serializeInFlightDecisionJob({
     id: "55555555-5555-4555-8555-555555555555",
     status: "running",
@@ -521,7 +522,7 @@ test("ADR-0034 评估补位在途运行态、最近运行结果与已派发任�
     decision_job_error: null,
     outcome: "dispatched",
     reason_code: "dispatched",
-    reason_detail: "补位支付回调审计任务",
+    reason_detail: "派发支付回调审计任务",
     state_fingerprint: "fp",
     dispatched_canvas_ids: [
       "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -1315,4 +1316,90 @@ test("P0-3a buildBoundedProjectSummary 仅查询已确认且按簇去重的发�
   assert.match(staticText, /findings_summary\.confirmed_distinct_clusters/);
   assert.match(staticText, /recent_confirmed_findings/);
   assert.match(staticText, /pending_or_verifying_count/);
+});
+
+test("formatGoalAutopilotFindingsSection 与 readProjectGoalAutopilotView includeFindings 权限裁剪", async () => {
+  const sampleItems = [
+    {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      title: "支付回调绕过验签",
+      severity: "high",
+      canvas_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      dedupe_cluster_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      cluster_confirmed_count: 2,
+    },
+  ];
+  const parsed = formatGoalAutopilotFindingsSection({
+    counts: {
+      confirmed_distinct_clusters: 21,
+      confirmed_raw_count: 25,
+      pending_or_verifying_count: 4,
+      needs_human_count: 1,
+      refuted_or_false_positive_count: 3,
+      inconclusive_count: 2,
+    },
+    items: sampleItems,
+  });
+  assert.deepEqual(parsed.findings_summary, {
+    confirmed_distinct_clusters: 21,
+    confirmed_raw_count: 25,
+    pending_or_verifying_count: 4,
+    needs_human_count: 1,
+    refuted_or_false_positive_count: 3,
+    inconclusive_count: 2,
+    truncated: true,
+  });
+  assert.deepEqual(parsed.recent_confirmed_findings, [
+    {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      title: "支付回调绕过验签",
+      severity: "high",
+      verify_status: "confirmed",
+      canvas_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      dedupe_cluster_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      cluster_confirmed_count: 2,
+    },
+  ]);
+
+  const empty = formatGoalAutopilotFindingsSection(null);
+  assert.equal(empty.findings_summary.confirmed_distinct_clusters, 0);
+  assert.equal(empty.findings_summary.truncated, false);
+  assert.deepEqual(empty.recent_confirmed_findings, []);
+
+  let findingsQueryCount = 0;
+  const mockDb = (async (parts: TemplateStringsArray) => {
+    const q = parts.join("?").replace(/\s+/gu, " ").trim();
+    if (q.includes("FROM projects WHERE id =")) {
+      return [{ id: "11111111-1111-4111-8111-111111111111", name: "测试项目", status: "active" }];
+    }
+    if (q.includes("FROM findings f")) {
+      findingsQueryCount += 1;
+      return [{
+        counts: { confirmed_distinct_clusters: 1, confirmed_raw_count: 2, pending_or_verifying_count: 0, needs_human_count: 0, refuted_or_false_positive_count: 0, inconclusive_count: 0 },
+        items: sampleItems,
+      }];
+    }
+    return [];
+  }) as unknown as typeof import("../../db.js").sql;
+
+  const withoutFindings = await readProjectGoalAutopilotView(
+    mockDb,
+    "11111111-1111-4111-8111-111111111111",
+    { includeFindings: false },
+  );
+  assert.ok(withoutFindings);
+  assert.equal(withoutFindings.findings_summary, null);
+  assert.deepEqual(withoutFindings.recent_confirmed_findings, []);
+  assert.equal(findingsQueryCount, 0);
+
+  const withFindings = await readProjectGoalAutopilotView(
+    mockDb,
+    "11111111-1111-4111-8111-111111111111",
+    { includeFindings: true },
+  );
+  assert.ok(withFindings);
+  assert.equal(findingsQueryCount, 1);
+  assert.equal(withFindings.findings_summary?.confirmed_distinct_clusters, 1);
+  assert.equal(withFindings.findings_summary?.confirmed_raw_count, 2);
+  assert.equal(withFindings.recent_confirmed_findings?.length, 1);
 });

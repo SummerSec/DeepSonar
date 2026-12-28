@@ -380,7 +380,7 @@ export function evaluateAutopilotGate(input: {
     return {
       action: "suspend_platform",
       cause_code: input.platformBlocker.cause_code ?? "platform_blocked",
-      detail: input.platformBlocker.detail ?? "平台处于阻塞或维护状态，已熔断自动补位。",
+      detail: input.platformBlocker.detail ?? "平台处于阻塞或维护状态，已熔断目标驱动。",
     };
   }
 

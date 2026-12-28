@@ -31,6 +31,10 @@ function canReadGoalView(req: { actor?: Actor }): boolean {
   return Boolean(req.actor && actorHasScope(req.actor, "tasks:read"));
 }
 
+function canReadFindings(req: { actor?: Actor }): boolean {
+  return Boolean(req.actor && actorHasScope(req.actor, "findings:read"));
+}
+
 function writeReceipt(
   projectId: string,
   round: {
@@ -60,7 +64,7 @@ export function registerProjectGoalAutopilotRoutes(app: FastifyInstance): void {
     if (!isUuid(id)) {
       return reply.code(400).send({ error: "invalid project_id", error_code: "INVALID_ID" });
     }
-    const view = await readProjectGoalAutopilotView(sql, id);
+    const view = await readProjectGoalAutopilotView(sql, id, { includeFindings: canReadFindings(req) });
     if (!view) return reply.code(404).send({ error: "project not found" });
     return view;
   });
@@ -89,7 +93,7 @@ export function registerProjectGoalAutopilotRoutes(app: FastifyInstance): void {
       if (!canReadGoalView(req)) {
         return reply.code(created ? 201 : 200).send(writeReceipt(id, round, { created }));
       }
-      const view = await readProjectGoalAutopilotView(sql, id);
+      const view = await readProjectGoalAutopilotView(sql, id, { includeFindings: canReadFindings(req) });
       return reply.code(created ? 201 : 200).send(view);
     } catch (error) {
       if (error instanceof GoalAutopilotConflictError) {
@@ -123,7 +127,7 @@ export function registerProjectGoalAutopilotRoutes(app: FastifyInstance): void {
       if (!canReadGoalView(req)) {
         return reply.code(201).send(writeReceipt(id, round, { created: true }));
       }
-      const view = await readProjectGoalAutopilotView(sql, id);
+      const view = await readProjectGoalAutopilotView(sql, id, { includeFindings: canReadFindings(req) });
       return reply.code(201).send(view);
     } catch (error) {
       if (error instanceof GoalAutopilotConflictError) {
@@ -156,7 +160,7 @@ export function registerProjectGoalAutopilotRoutes(app: FastifyInstance): void {
       if (!canReadGoalView(req)) {
         return reply.code(200).send(writeReceipt(id, round, { action: body.action }));
       }
-      const view = await readProjectGoalAutopilotView(sql, id);
+      const view = await readProjectGoalAutopilotView(sql, id, { includeFindings: canReadFindings(req) });
       return reply.code(200).send(view);
     } catch (error) {
       if (error instanceof GoalAutopilotConflictError) {
@@ -200,7 +204,7 @@ export function registerProjectGoalAutopilotRoutes(app: FastifyInstance): void {
           woke,
         }));
       }
-      const view = await readProjectGoalAutopilotView(sql, id);
+      const view = await readProjectGoalAutopilotView(sql, id, { includeFindings: canReadFindings(req) });
       return reply.code(created ? 201 : 200).send(view);
     } catch (error) {
       if (error instanceof GoalAutopilotConflictError) {
