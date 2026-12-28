@@ -278,9 +278,9 @@ export function RoleInstructionsSection({
 
         {showBuiltinUi && hasCustomContent && effectiveDiffOpen && effectiveDiff && (
           <RoleInstructionsDiffView
-            title="当前基准 vs 生效指令"
+            title="基准与当前编辑预览差异"
             beforeLabel={isProjectOverride ? "继承基准（内置 + 全局）" : "当前内置基线"}
-            afterLabel={mode === "replace" ? "当前生效预览（替换模式）" : "当前生效预览（追加模式）"}
+            afterLabel={mode === "replace" ? "当前编辑预览（含未保存草稿 · 替换模式）" : "当前编辑预览（含未保存草稿 · 追加模式）"}
             lines={effectiveDiff.lines}
             summary={effectiveDiff.summary}
           />

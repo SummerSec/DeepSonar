@@ -209,10 +209,12 @@ export function RoleConfigEditor({
   const [baselineBusy, setBaselineBusy] = useState(false);
   const [baselineError, setBaselineError] = useState<string | null>(null);
   const [syncedView, setSyncedView] = useState<RoleConfigView | null>(null);
+  const [authRevoked, setAuthRevoked] = useState(false);
   useEffect(() => {
     if (!initial) setSyncedView(null);
-  }, [initial]);
-  const activeView = syncedView ?? initial ?? null;
+    setAuthRevoked(false);
+  }, [initial, roleName, projectId]);
+  const activeView = authRevoked ? null : (syncedView ?? initial ?? null);
 
   const section = controlledSection ?? internalSection;
   const setSection = (next: RoleEditorSection) => {
@@ -371,6 +373,7 @@ export function RoleConfigEditor({
     } catch (e) {
       if (e instanceof ApiRequestError && (e.status === 401 || e.status === 403)) {
         setSyncedView(null);
+        setAuthRevoked(true);
         onInstructionsSynced?.();
       }
       setBaselineError(e instanceof Error ? e.message : String(e));
@@ -397,6 +400,7 @@ export function RoleConfigEditor({
     } catch (e) {
       if (e instanceof ApiRequestError && (e.status === 401 || e.status === 403)) {
         setSyncedView(null);
+        setAuthRevoked(true);
         onInstructionsSynced?.();
       }
       setBaselineError(e instanceof Error ? e.message : String(e));

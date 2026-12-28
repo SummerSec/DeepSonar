@@ -83,7 +83,7 @@ test("RoleInstructionsSection handles update notice, diff toggle, blank replace 
     assert.ok(rootEl.textContent?.includes("line2-new"));
 
     await act(async () => { findButton(rootEl, "对比基准与当前生效")?.click(); });
-    assert.ok(rootEl.textContent?.includes("当前基准 vs 生效指令"));
+    assert.ok(rootEl.textContent?.includes("基准与当前编辑预览差异"));
 
     await act(async () => { findButton(rootEl, "载入当前内置基线作为起点")?.click(); });
     assert.equal(loadedText, "line1\nline2-new");
@@ -215,6 +215,8 @@ test("RoleInstructionsSection GitHub diff supports Unified/Split toggle, hunk fo
       }));
     });
     await act(async () => { findButton(rootEl, "对比基准与当前生效")?.click(); });
+    assert.ok(rootEl.textContent?.includes("基准与当前编辑预览差异"));
+    assert.ok(rootEl.textContent?.includes("当前编辑预览（含未保存草稿 · 替换模式）"));
     assert.ok(rootEl.textContent?.includes("两个版本内容完全一致，无文本差异。"));
 
     // 权限撤销导致 builtinMarkdown 清空时立即卸载 diff 内容
@@ -224,6 +226,71 @@ test("RoleInstructionsSection GitHub diff supports Unified/Split toggle, hunk fo
     assert.equal(rootEl.querySelector(".role-diff-panel"), null);
     assert.equal(rootEl.textContent?.includes("common-2-new"), false);
   } finally {
+    await act(async () => { root.unmount(); });
+    cleanup();
+  }
+});
+
+test("RoleConfigEditor hides baseline text and diff immediately when acknowledge returns 403", async () => {
+  const { rootEl, cleanup } = setupDom();
+  const root = createRoot(rootEl);
+  const { api } = await import("../api");
+  const { ApiRequestError } = await import("../login-error");
+  const { RoleConfigEditor } = await import("../RoleConfigEditor");
+  const origAck = api.acknowledgeRoleConfigBuiltin;
+  let syncedCalls = 0;
+  api.acknowledgeRoleConfigBuiltin = async () => {
+    throw new ApiRequestError({ method: "POST", path: "/role-configs/rc-1/acknowledge-builtin", status: 403, errorCode: "FORBIDDEN" });
+  };
+  try {
+    await act(async () => {
+      root.render(React.createElement(RoleConfigEditor, {
+        title: "Hunter 配置",
+        roleName: "hunter",
+        roleKind: "role",
+        isBuiltin: true,
+        sources: [],
+        sourceDetails: {},
+        credentials: [],
+        busy: false,
+        defaultSection: "instructions",
+        initial: {
+          id: "rc-1",
+          role_name: "hunter",
+          project_id: null,
+          version: 2,
+          instructions_mode: "append",
+          instructions_markdown: "",
+          builtin_instructions_markdown: "SECRET_BUILTIN_LINE_2026",
+          acknowledged_builtin_markdown: "OLD_BASELINE_LINE_2025",
+          builtin_instructions_sha256: "abc123",
+          builtin_baseline_status: "updated",
+          has_builtin_update: true,
+          enabled_modules: [],
+          skill_source_ids: [],
+          model: null,
+          provider: null,
+          timeout_seconds: null,
+          max_steps: null,
+          enabled_tools: [],
+          sandbox_env: {},
+          created_at: "2026-12-01T00:00:00Z",
+          updated_at: "2026-12-01T00:00:00Z",
+        } as unknown as Parameters<typeof RoleConfigEditor>[0]["initial"],
+        onSave: () => {},
+        onCancel: () => {},
+        onInstructionsSynced: () => { syncedCalls += 1; },
+      }));
+    });
+    assert.ok(rootEl.textContent?.includes("标记已知悉"));
+    await act(async () => { findButton(rootEl, "标记已知悉")?.click(); });
+    assert.equal(syncedCalls, 1);
+    assert.equal(rootEl.querySelector(".role-diff-panel"), null);
+    assert.equal(rootEl.textContent?.includes("SECRET_BUILTIN_LINE_2026"), false);
+    assert.equal(rootEl.textContent?.includes("OLD_BASELINE_LINE_2025"), false);
+    assert.equal(findButton(rootEl, "查看基线差异"), undefined);
+  } finally {
+    api.acknowledgeRoleConfigBuiltin = origAck;
     await act(async () => { root.unmount(); });
     cleanup();
   }
