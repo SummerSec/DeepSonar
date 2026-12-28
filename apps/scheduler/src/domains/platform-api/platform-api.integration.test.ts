@@ -561,6 +561,7 @@ if (!testDatabaseUrl) {
       assert.equal(okFileRes.json().accepted, true);
 
       // Security assertion (2): unknown execution failure returns 500 without raw error echo,
+      // logs redacted server-side evidence, persists failure_detail in audit_logs,
       // and subsequent 404 receipt lookup stays unknown_external_effect with no replay inducement or budget reset.
       const unknownKey = randomUUID();
       nextExecutionMode = "unknown_crash";
@@ -569,7 +570,20 @@ if (!testDatabaseUrl) {
         complete: { from: [], description: "All scoped checks completed cleanly." },
       };
       const beforeCrash = decisionExecutions;
-      const crashRes = await hubPost(unknownKey, unknownInput);
+      const capturedHandlerLogs: string[] = [];
+      const originalConsoleError = console.error;
+      console.error = (...args: unknown[]) => {
+        if (args[0] === "[platform-api] HANDLER_FAILED" && typeof args[1] === "string") {
+          capturedHandlerLogs.push(args[1]);
+        }
+        originalConsoleError(...args);
+      };
+      let crashRes: InjectResponse;
+      try {
+        crashRes = await hubPost(unknownKey, unknownInput);
+      } finally {
+        console.error = originalConsoleError;
+      }
       assert.equal(decisionExecutions, beforeCrash + 1);
       assert.equal(crashRes.statusCode, 500, crashRes.payload);
       const crashBody = crashRes.json();
@@ -579,6 +593,34 @@ if (!testDatabaseUrl) {
       assert.equal(crashBody.repair.category, "unknown_external_effect");
       assert.equal(crashBody.note, crashBody.repair.next_action);
       assert.equal(crashRes.payload.includes("downstream-internal-secret-marker"), false);
+      assert.equal(capturedHandlerLogs.length, 1, "500 HANDLER_FAILED must emit structured server-side log");
+      const crashLog = JSON.parse(capturedHandlerLogs[0]!) as Record<string, unknown>;
+      assert.equal(crashLog.operation, "submit_hub_decision");
+      assert.equal(crashLog.job_id, hubJobId);
+      assert.equal(crashLog.error_name, "Error");
+      assert.ok(Array.isArray(crashLog.stack_frames));
+      assert.equal(crashLog.consecutive_count, 1);
+
+      let hubAuditRows: Array<{
+        error_code: string | null;
+        failure_detail: { error_name?: string; stack_top?: string | null; consecutive_count?: number } | null;
+      }> = [];
+      for (let attempt = 0; attempt < 25; attempt += 1) {
+        hubAuditRows = await sql<typeof hubAuditRows>`
+          SELECT error_code, after_json->'failure_detail' AS failure_detail
+          FROM audit_logs
+          WHERE project_id = ${projectId}
+            AND resource_type = 'job'
+            AND resource_id = ${hubJobId}
+            AND action = 'platform_api.operation_called'
+            AND error_code = 'HANDLER_FAILED'`;
+        if (hubAuditRows.length >= 1) break;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      assert.ok(hubAuditRows.length >= 1, `expected HANDLER_FAILED audit row for hub job, got ${JSON.stringify(hubAuditRows)}`);
+      assert.equal(hubAuditRows[0]!.failure_detail?.error_name, "Error");
+      assert.equal(typeof hubAuditRows[0]!.failure_detail?.consecutive_count, "number");
+      assert.ok((hubAuditRows[0]!.failure_detail?.consecutive_count ?? 0) >= 1);
 
       const receiptRes = await app.inject({
         method: "GET",
@@ -643,6 +685,54 @@ if (!testDatabaseUrl) {
       assert.deepEqual(afterUnknown.json(), initial.json());
       assert.equal(fileReads, readsBefore + 1);
       assert.equal(decisionExecutions, executionsBefore + 1);
+      unregisterRuntimeHandler(hubJobId);
+
+      // #1938: plan_basis validate-phase unhandled crash returns 503 HANDLER_UNAVAILABLE (transient_retryable), not 500 unknown_external_effect.
+      registerRuntimeHandler(hubJobId, async (context) => {
+        if (context.planPhase === "validate" && context.operationId === "submit_hub_decision") {
+          throw new Error("downstream-validate-secret-marker: transient validate crash");
+        }
+        return { accepted: true, event_id: context.eventId };
+      }, ["submit_hub_decision", "mark_job_done"]);
+      const validateCrashLogs: string[] = [];
+      const origValidateError = console.error;
+      console.error = (...args: unknown[]) => {
+        if (args[0] === "[platform-api] HANDLER_FAILED" && typeof args[1] === "string") {
+          validateCrashLogs.push(args[1]);
+        }
+        origValidateError(...args);
+      };
+      let validateCrashRes: InjectResponse;
+      try {
+        validateCrashRes = await hubPost(randomUUID(), {
+          plan_basis: {
+            v: 1,
+            plan_job_id: hubJobId,
+            plan_sha256: "a".repeat(64),
+            criterion_id: "completion",
+            expected_revision: "1",
+            expected_task_input_sha256: "a".repeat(64),
+            expected_projection_sha256: "a".repeat(64),
+            source_refs: [],
+            outcome: "complete",
+            rationale: "Validate-phase transient handler crash regression test.",
+          },
+          complete: { from: [], description: "All scoped checks completed cleanly." },
+        });
+      } finally {
+        console.error = origValidateError;
+      }
+      assert.equal(validateCrashRes.statusCode, 503, validateCrashRes.payload);
+      const validateCrashBody = validateCrashRes.json();
+      assert.equal(validateCrashBody.accepted, false);
+      assert.equal(validateCrashBody.error_code, "HANDLER_UNAVAILABLE");
+      assert.equal(validateCrashBody.retryable, true);
+      assert.equal(validateCrashBody.repair.category, "transient_retryable");
+      assert.equal(validateCrashRes.payload.includes("downstream-validate-secret-marker"), false);
+      assert.ok(validateCrashLogs.some((line) => {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        return parsed.operation === "submit_hub_decision" && parsed.phase === "plan_validate";
+      }));
       unregisterRuntimeHandler(hubJobId);
 
       const narrowGrant = await mintJobCapabilityToken(jobId, { operationIds: ["emit_fact"] });

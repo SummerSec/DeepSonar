@@ -279,6 +279,8 @@ const HELP: Record<string, string> = {
   deepsonar_vulnology_override_total: "Audited admin review notes recorded for Vulnology formal-gate findings without bypassing automated gates (#1809)",
   deepsonar_vulnology_auto_request_total: "Host auto-assembled Vulnology verification requests by rule family (#1809)",
   deepsonar_completion_commit_deferred_total: "Durable mark_job_done commit deliveries deferred by gate or runtime handler failure, by low-cardinality reason (#1753)",
+  deepsonar_platform_api_handler_failed_total: "Platform Control API unhandled runtime handler failures (HTTP 500 HANDLER_FAILED), by operation and error_name (#1938)",
+  deepsonar_platform_api_handler_repeated_failed_total: "Repeated consecutive HANDLER_FAILED occurrences for the same Job and operation (#1938)",
 };
 
 const OBSERVE_HELP: Record<string, string> = {

@@ -103,6 +103,15 @@ export function classifyDispatcherFailure(error: unknown): { reason: string; mes
   if (error instanceof DeviceNotAvailableError) {
     return { reason: "device_not_available", message: `device_not_available: ${error.message}` };
   }
+  const errorCode = error && typeof error === "object" && "code" in error
+    ? (error as { code?: unknown }).code
+    : null;
+  if (errorCode === "PLATFORM_HANDLER_FAILED") {
+    return { reason: "platform_handler_failed", message: formatDispatcherFailureMessage(error) };
+  }
+  if (errorCode === "PLATFORM_COMPLETION_BLOCKED") {
+    return { reason: "platform_completion_blocked", message: formatDispatcherFailureMessage(error) };
+  }
   const message = formatDispatcherFailureMessage(error);
   if (isContextWindowExceededMessage(message)) {
     return { reason: CONTEXT_WINDOW_EXCEEDED_REASON, message };
@@ -1314,6 +1323,23 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
           }
         }
       }
+    }
+    if (failureReason === "platform_handler_failed") {
+      const [snapRow] = await sql<{ project_id: string | null; canvas_id: string | null }[]>`
+        SELECT project_id, canvas_id FROM jobs WHERE id = ${jobId}`;
+      void recordSystemAudit({
+        action: "job.platform_handler_failed",
+        projectId: snapRow?.project_id ?? undefined,
+        resourceType: "job",
+        resourceId: jobId,
+        result: "error",
+        errorCode: "PLATFORM_HANDLER_FAILED",
+        after: {
+          reason: "platform_handler_failed",
+          canvas_id: snapRow?.canvas_id ?? null,
+          error: msg.slice(0, 500),
+        },
+      });
     }
     if (failureReason === CONTEXT_WINDOW_EXCEEDED_REASON) {
       const [snapRow] = await sql<{

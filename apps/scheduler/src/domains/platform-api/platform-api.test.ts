@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { ControlToolInputSchemasJson, ReadProjectKnowledgePayload } from "@deepsonar/shared-types";
 import type { sql } from "../../db.js";
 import { isActiveInflightPendingEffect } from "../job-attempt/active-inflight-effect.js";
@@ -1141,4 +1144,224 @@ test("#1790 buildKnowledgeSearchNote 字段指引与 ReadProjectKnowledgePayload
   });
   assert.match(emptyWithUnclassified, /未分类历史资产/);
   assert.match(emptyWithUnclassified, /list_shared_assets\(\{\}\)/);
+});
+
+test("#1938 logPlatformHandlerFailure 脱敏记录根因、栈帧与连续失败告警，且 invokeRuntimeHandler 保留 cause", async () => {
+  const {
+    extractSanitizedStackFrames,
+    logPlatformHandlerFailure,
+    resetConsecutiveHandlerFailure,
+  } = await import("./handler-failure-log.js");
+  const jobId = `job-1938-${randomUUID()}`;
+  const attemptId = randomUUID();
+  registerRuntimeHandler(jobId, async () => {
+    const boom = new TypeError("boom with sk-live-secret-1234567890 and Bearer abcdefghijklmnop");
+    Object.assign(boom, { code: "ERR_BAD_STATE" });
+    throw boom;
+  }, ["submit_hub_decision"]);
+
+  let wrappedError: unknown = null;
+  try {
+    await invokeRuntimeHandler({
+      jobId,
+      projectId: "proj-1938",
+      canvasId: "canvas-1938",
+      operationId: "submit_hub_decision",
+      input: {},
+      eventId: randomUUID(),
+      tokenId: randomUUID(),
+      idempotencyKey: randomUUID(),
+    });
+  } catch (err) {
+    wrappedError = err;
+  }
+  assert.ok(wrappedError instanceof PlatformRuntimeHandlerError);
+  assert.equal(wrappedError.code, "HANDLER_FAILED");
+  assert.ok(wrappedError.cause instanceof TypeError);
+  assert.ok(extractSanitizedStackFrames(wrappedError).length >= 1);
+  assert.equal(
+    extractSanitizedStackFrames(wrappedError).some((line) => line.includes("sk-live-secret-1234567890")),
+    false,
+  );
+
+  const logs: string[] = [];
+  const origError = console.error;
+  console.error = (...args: unknown[]) => {
+    logs.push(args.map((item) => String(item)).join(" "));
+  };
+  try {
+    const first = logPlatformHandlerFailure({
+      jobId,
+      attemptId,
+      operation: "submit_hub_decision",
+      eventId: randomUUID(),
+      idempotencyKey: randomUUID(),
+      error: wrappedError,
+    });
+    const second = logPlatformHandlerFailure({
+      jobId,
+      attemptId,
+      operation: "submit_hub_decision",
+      eventId: randomUUID(),
+      idempotencyKey: randomUUID(),
+      error: wrappedError,
+    });
+    assert.equal(first.error_name, "TypeError");
+    assert.equal(first.cause_code, "ERR_BAD_STATE");
+    assert.equal(first.consecutive_count, 1);
+    assert.equal(second.consecutive_count, 2);
+  } finally {
+    console.error = origError;
+  }
+  assert.equal(logs.length, 2);
+  assert.match(logs[0]!, /^\[platform-api\] HANDLER_FAILED /);
+  const firstJson = JSON.parse(logs[0]!.replace(/^\[platform-api\] HANDLER_FAILED /, ""));
+  const secondJson = JSON.parse(logs[1]!.replace(/^\[platform-api\] HANDLER_FAILED /, ""));
+  assert.equal(firstJson.job_id, jobId);
+  assert.equal(firstJson.attempt_id, attemptId);
+  assert.equal(firstJson.operation, "submit_hub_decision");
+  assert.equal(firstJson.error_name, "TypeError");
+  assert.equal(firstJson.error_code, "ERR_BAD_STATE");
+  assert.equal(firstJson.alert, undefined);
+  assert.equal(secondJson.consecutive_count, 2);
+  assert.equal(secondJson.alert, "repeated_handler_failed");
+  assert.equal(logs.join("\n").includes("sk-live-secret-1234567890"), false);
+  assert.equal(logs.join("\n").includes("abcdefghijklmnop"), false);
+
+  // unregisterRuntimeHandler 清理连续失败计数
+  assert.equal(unregisterRuntimeHandler(jobId), true);
+  resetConsecutiveHandlerFailure(jobId);
+});
+
+test("#1938 invokeDurablePlanDecision 在 prepare 失败时仅当 abort 确认成功才返回 retryable HANDLER_UNAVAILABLE，否则 fail-closed 为 PLAN_RECEIPT_UNCERTAIN", async () => {
+  const { invokeDurablePlanDecision } = await import("./plan-receipt.js");
+  const { resetConsecutiveHandlerFailure } = await import("./handler-failure-log.js");
+  const runScenario = async (abortShouldFail: boolean) => {
+    const jobId = `job-1938-plan-${randomUUID()}`;
+    const projectId = `proj-1938-${randomUUID()}`;
+    const canvasId = `canvas-1938-${randomUUID()}`;
+    const attemptId = `attempt-1938-${randomUUID()}`;
+    const tokenId = `token-1938-${randomUUID()}`;
+    const key = `idem-1938-${randomUUID()}`;
+    const payload = { complete: { from: [], description: "All scoped checks completed." } };
+    const jobRow = {
+      id: jobId,
+      project_id: projectId,
+      canvas_id: canvasId,
+      agent_snapshot_json: { name: "hub_reason", role_kind: "hub" },
+    };
+    const snapshotSha256 = completionInputDigest(jobRow.agent_snapshot_json);
+
+    const mockQuery = async (strings: TemplateStringsArray) => {
+      const q = strings.join("?").replace(/\s+/g, " ");
+      if (q.includes("FROM events") && q.includes("control_receipt") && q.includes("idempotency_key")) return [];
+      if (q.includes("FROM job_attempts") && q.includes("status='active'") && q.includes("FOR UPDATE")) return [{ id: attemptId }];
+      if (q.includes("FROM job_attempts") && q.includes("status='active'")) return [{ id: attemptId }];
+      if (q.includes("SELECT id FROM canvases")) return [{ id: canvasId }];
+      if (q.includes("SELECT * FROM jobs WHERE id=")) return [jobRow];
+      if (q.includes("SELECT id FROM jobs WHERE id=")) return [{ id: jobId }];
+      if (q.includes("FROM project_knowledge_receipts")) return [];
+      if (q.includes("FROM event_dedup")) return [];
+      if (q.includes("FROM events") && q.includes("persisted_deferred")) return [];
+      if (q.includes("SELECT a.id FROM job_attempts a JOIN jobs j")) return [{ id: attemptId }];
+      return [];
+    };
+    const mockDb = Object.assign(mockQuery, {
+      begin: async (fn: (tx: typeof mockQuery) => Promise<unknown>) => fn(mockQuery),
+      json: (value: unknown) => value,
+    }) as unknown as typeof sql;
+
+    const phases: string[] = [];
+    registerRuntimeHandler(jobId, async (context) => {
+      if (context.planPhase) phases.push(context.planPhase);
+      if (context.planPhase === "validate") return {};
+      if (context.planPhase === "prepare") {
+        throw new Error("prepare boom with secret-token-abcdef1234567890");
+      }
+      if (context.planPhase === "abort" && abortShouldFail) {
+        throw new Error("abort failed with secret-token-abcdef1234567890");
+      }
+      return {};
+    }, ["submit_hub_decision"]);
+
+    const handlerLogs: string[] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => {
+      if (args[0] === "[platform-api] HANDLER_FAILED" && typeof args[1] === "string") {
+        handlerLogs.push(args[1]);
+      }
+    };
+    try {
+      const result = await invokeDurablePlanDecision({
+        principal: {
+          tokenId,
+          tokenPrefix: "deepsonarcap_1938test",
+          jobId,
+          jobType: "hub_reason",
+          projectId,
+          canvasId,
+          roleName: "hub_reason",
+          roleConfigId: null,
+          roleConfigVersion: null,
+          snapshotSha256,
+          operationIds: ["submit_hub_decision"],
+          issuedAt: "2026-12-28T00:00:00.000Z",
+          expiresAt: "2030-01-01T00:00:00.000Z",
+        },
+        operation: "submit_hub_decision",
+        key,
+        payload,
+      }, mockDb);
+      return { result, phases, handlerLogs };
+    } finally {
+      console.error = origError;
+      unregisterRuntimeHandler(jobId);
+      resetConsecutiveHandlerFailure(jobId);
+    }
+  };
+
+  const aborted = await runScenario(false);
+  assert.deepEqual(aborted.phases, ["validate", "prepare", "abort"]);
+  assert.equal(aborted.result.statusCode, 503);
+  assert.equal(aborted.result.body.error_code, "HANDLER_UNAVAILABLE");
+  assert.equal(aborted.result.body.retryable, true);
+  assert.equal((aborted.result.body.repair as { category?: string })?.category, "transient_retryable");
+  assert.equal(JSON.stringify(aborted.result.body).includes("secret-token-abcdef1234567890"), false);
+  assert.ok(aborted.handlerLogs.some((line) => JSON.parse(line).phase === "plan_prepare_aborted"));
+
+  const abortFailed = await runScenario(true);
+  assert.deepEqual(abortFailed.phases, ["validate", "prepare", "abort"]);
+  assert.equal(abortFailed.result.statusCode, 503);
+  assert.equal(abortFailed.result.body.error_code, "PLAN_RECEIPT_UNCERTAIN");
+  assert.equal(abortFailed.result.body.retryable, false);
+  assert.equal(JSON.stringify(abortFailed.result.body).includes("secret-token-abcdef1234567890"), false);
+  assert.ok(abortFailed.handlerLogs.some((line) => JSON.parse(line).phase === "plan_prepare_abort_unconfirmed"));
+});
+
+test("#1938 registry.ts remains free of eager config/db/metrics imports", () => {
+  const schedulerRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      "-e",
+      [
+        "process.env.BLOB_DIR = '/sentinel-before';",
+        "await import('./src/domains/platform-api/registry.ts');",
+        "process.env.BLOB_DIR = '/sentinel-after';",
+        "const { config } = await import('./src/config.ts');",
+        "if (config.storage.blobDir !== '/sentinel-after') {",
+        "  throw new Error('config.storage.blobDir locked early: ' + config.storage.blobDir);",
+        "}",
+      ].join("\n"),
+    ],
+    {
+      cwd: schedulerRoot,
+      env: { ...process.env, BLOB_DIR: "/sentinel-before" },
+      encoding: "utf8",
+      timeout: 15_000,
+    },
+  );
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
 });

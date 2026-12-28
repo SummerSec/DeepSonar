@@ -1115,8 +1115,8 @@ test("executeReal: completion is rejected while the Hub decision preflight is st
 });
 
 test("executeReal: failed Hub decision preflight blocks completion without an accepted receipt", { timeout: 5000 }, async () => {
-  // 预检失败 → 决策未被接受 → 完成提案被拒 → 运行结束没有任何完成回执，
-  // 执行器因此以 AGENT_COMPLETION_UNOBSERVED 收尾（这正是「不能冒充已完成」）。
+  // 预检失败（HANDLER_FAILED）→ 决策未被接受 → 完成提案被拒 → 运行结束没有任何完成回执；
+  // #1938 起执行器归因为 PLATFORM_HANDLER_FAILED（而非误报 AGENT_COMPLETION_UNOBSERVED），仍严禁冒充已完成。
   await assert.rejects(runExecutor(async () => {
     setPreflight(async () => { throw new Error("hub decision preflight offline"); });
     await assert.rejects(call("submit_hub_decision", hub));
@@ -1128,7 +1128,7 @@ test("executeReal: failed Hub decision preflight blocks completion without an ac
       return true;
     });
     assert.equal(completionReady(), false, "校验失败后不得留下完成回执");
-  }, "hub"), /AGENT_COMPLETION_UNOBSERVED/u);
+  }, "hub"), /^Error: PLATFORM_HANDLER_FAILED:|PLATFORM_HANDLER_FAILED:/u);
 });
 
 test("executeReal: runner failure unregisters a prepared handler and rejects late input", { timeout: 5000 }, async () => {
@@ -1522,3 +1522,39 @@ for (const agentCli of ["pi", "dsh"] as const) {
     });
   }
 }
+
+test("#1938 executeReal: submit_hub_decision 连续 HANDLER_FAILED 后退出时抛出 PLATFORM_HANDLER_FAILED 而非 AGENT_COMPLETION_UNOBSERVED", async () => {
+  await assert.rejects(
+    runExecutor(async () => {
+      setPreflight(async (type) => {
+        if (type === "hub_decision") throw new Error("synthetic hub preflight failure");
+      });
+      await assert.rejects(
+        call("submit_hub_decision", hub),
+        (error: unknown) => error instanceof PlatformRuntimeHandlerError && error.code === "HANDLER_FAILED",
+      );
+      await assert.rejects(
+        call("submit_hub_decision", hub),
+        (error: unknown) => error instanceof PlatformRuntimeHandlerError && error.code === "HANDLER_FAILED",
+      );
+    }, "hub"),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal((error as { code?: unknown }).code, "PLATFORM_HANDLER_FAILED");
+      assert.match(error.message, /^PLATFORM_HANDLER_FAILED:/u);
+      assert.match(error.message, /submit_hub_decision/u);
+      assert.match(error.message, /HANDLER_FAILED/u);
+      assert.doesNotMatch(error.message, /AGENT_COMPLETION_UNOBSERVED/u);
+      return true;
+    },
+  );
+  const [diagnostic] = completionDiagnosticEvidence();
+  assert.ok(diagnostic);
+  assert.equal(diagnostic.failure_classification, "platform_handler_failed");
+  const primary = diagnostic.platform_handler_failure as Record<string, unknown>;
+  assert.equal(primary.operation, "submit_hub_decision");
+  assert.equal(primary.code, "HANDLER_FAILED");
+  assert.equal(primary.count, 2);
+  assert.equal(terminalBundleCalls(), 0);
+  assert.deepEqual(terminalEvents(), []);
+});
