@@ -95,6 +95,24 @@ function readRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+const PLAN_STOP_REASON_LABELS: Record<string, string> = {
+  missing_output: "前置子任务缺少留存输出",
+  budget_exhausted: "执行预算已耗尽",
+  dependency_failed: "前置依赖未成功",
+  upstream_failed: "前置依赖未成功",
+  attestation_failed: "结果核验未通过",
+  no_progress: "连续无新进展",
+  unknown_effect: "存在未确认外部操作",
+  cancelled: "子任务已取消",
+  timeout: "子任务超时",
+  failed: "子任务执行失败",
+};
+
+export function formatPlanStopReasonLabel(stopReason: string): string {
+  const key = stopReason.trim().toLowerCase();
+  return PLAN_STOP_REASON_LABELS[key] ?? "执行计划已停止";
+}
+
 function projectPlanTraceEntry(
   targetJson: Record<string, unknown> | null | undefined,
   hub: TraceJob | undefined,
@@ -128,7 +146,7 @@ function projectPlanTraceEntry(
           ? "running"
           : hub?.status ?? "pending";
     const reason = stopReason && stopReason !== "complete"
-      ? `停止原因：${stopReason}`
+      ? `停止原因：${formatPlanStopReasonLabel(stopReason)}`
       : rawStatus === "completed"
         ? objective?.require_operator_attestation === true
           ? "DAG 留存输出已完成，等待操作员判据签收"
