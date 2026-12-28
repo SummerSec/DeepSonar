@@ -37,6 +37,7 @@ import {
   type PlanTaskMaterializationInput,
 } from "../plan-protocol/execution.js";
 import { readPersistedPlanObjective } from "../plan-protocol/objective.js";
+import { buildPlanTaskWorkerPrompt } from "../plan-protocol/runtime-output.js";
 import { extractCanvasExplicitSharedAssetInputs, SharedAssetInputValidationError, type SharedAssetSelection } from "../shared-assets/index.js";
 import { recordJobWorkspaceSnapshots, resolveAndFreezeWorkspaceSnapshotsForJob, workspaceSnapshotControlError, WorkspaceSnapshotError } from "../workspace-snapshots/index.js";
 import {
@@ -1172,13 +1173,7 @@ export function createEventIngestionSideEffectApplication(
     } = prepared;
     const planContext = extras.planContext ?? extras.legacyPlanContext;
     const planPrompt = extras.planTask
-      ? `${workerPrompt}\n\nScheduler PlanTask output contract (association only; never completion authority):\n${JSON.stringify({
-          extension: "plan.output", v: 2,
-          objective_id: extras.planTask.taskContext.objective_id,
-          objective_revision: extras.planTask.taskContext.objective_revision,
-          task_id: extras.planTask.taskId, task_sha256: extras.planTask.taskContext.task_sha256,
-          expected_outputs: extras.planTask.expectedOutputs,
-        })}\nRetain actual execution bytes in this Attempt. Emit each named output through emit_fact or emit_finding with artifact.extensions["plan.output"] containing v, objective_id, objective_revision, task_id, task_sha256 and the exact covered expected_outputs. Attach artifact.evidence URI and SHA256 for those retained bytes. A done summary, missing bytes, or a different output label cannot fulfill a dependency.\nDependency output references:\n${JSON.stringify(extras.planTask.taskContext.dependency_outputs ?? [])}`
+      ? buildPlanTaskWorkerPrompt(workerPrompt, extras.planTask)
       : workerPrompt;
     const intentPayload: Record<string, unknown> = {
       description: it.description,

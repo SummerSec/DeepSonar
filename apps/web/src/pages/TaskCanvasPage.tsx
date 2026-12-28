@@ -1270,6 +1270,7 @@ export function TaskCanvasPage() {
               actions={pendingActions}
               trace={trace}
               confirmedFindings={findingsForProjection.filter((finding) => finding.verify_status === "confirmed")}
+              unfinishedDiagnostic={meta?.unfinished_diagnostic}
               reportError={taskReportError}
               onOpenFinding={(findingId) => setQuery("finding", findingId)}
               onOpenAction={openAction}

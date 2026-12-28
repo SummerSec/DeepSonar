@@ -342,3 +342,113 @@ test("#1918 只读诊断：区分开放人工请求、已回复待自动续接�
   });
   assert.equal(staleLastStatus.kind, "none");
 });
+
+test("Plan v2 stopped state preserves terminal state and missing_evidence alongside Chinese stop_reason", () => {
+  const missingOutput = deriveUnfinishedTaskDiagnostic({
+    status: "active",
+    execution_state: "running",
+    active_count: 0,
+    job_count: 2,
+    started_at: "2026-12-28T01:00:00Z",
+    ended_at: "2026-12-28T01:10:00Z",
+    root_status: "active",
+    report_status: null,
+    last_terminal_job_id: JOB_A,
+    last_terminal_job_status: "succeeded",
+    last_job_id: JOB_A,
+    last_job_status: "succeeded",
+    target_json: {
+      plan_objective: { status: "stopped" },
+      plan_execution: { stop_reason: "missing_output" },
+    },
+  });
+  UnfinishedTaskDiagnostic.parse(missingOutput);
+  assert.equal(missingOutput.kind, "succeeded_unreported");
+  assert.equal(missingOutput.blocker, "MISSING_COMPLETION_OR_REPORT");
+  assert.equal(
+    missingOutput.stop_reason,
+    "最后结束的运行成功，暂无完成记录或报告；历史计划状态：前置子任务缺少留存输出，后续阶段已停止",
+  );
+  assert.equal(missingOutput.missing_evidence, "缺少完成记录或有效报告");
+  assert.doesNotMatch(missingOutput.stop_reason, /missing_output/);
+
+  const cancelledWithEarlierPlanStop = deriveUnfinishedTaskDiagnostic({
+    status: "active",
+    execution_state: "running",
+    active_count: 0,
+    job_count: 2,
+    started_at: "2026-12-28T01:00:00Z",
+    ended_at: "2026-12-28T01:10:00Z",
+    root_status: "active",
+    report_status: null,
+    last_terminal_job_id: JOB_B,
+    last_terminal_job_status: "cancelled",
+    last_job_id: JOB_B,
+    last_job_status: "cancelled",
+    target_json: {
+      plan_objective: { status: "stopped" },
+      plan_execution: { stop_reason: "missing_output" },
+    },
+  });
+  UnfinishedTaskDiagnostic.parse(cancelledWithEarlierPlanStop);
+  assert.equal(cancelledWithEarlierPlanStop.kind, "cancelled_unreported");
+  assert.equal(cancelledWithEarlierPlanStop.blocker, "EXECUTION_CANCELLED");
+  assert.equal(
+    cancelledWithEarlierPlanStop.stop_reason,
+    "最后结束的运行已取消，暂无有效报告；历史计划状态：前置子任务缺少留存输出，后续阶段已停止",
+  );
+  assert.equal(cancelledWithEarlierPlanStop.missing_evidence, "缺少取消后处置决定或有效报告");
+
+  const failedWithPlanStop = deriveUnfinishedTaskDiagnostic({
+    status: "active",
+    execution_state: "running",
+    active_count: 0,
+    job_count: 2,
+    started_at: "2026-12-28T01:00:00Z",
+    ended_at: "2026-12-28T01:10:00Z",
+    root_status: "active",
+    report_status: null,
+    last_terminal_job_id: JOB_B,
+    last_terminal_job_status: "failed",
+    last_job_id: JOB_B,
+    last_job_status: "failed",
+    target_json: {
+      plan_objective: { status: "stopped" },
+      plan_execution: { stop_reason: "budget_exhausted" },
+    },
+  });
+  UnfinishedTaskDiagnostic.parse(failedWithPlanStop);
+  assert.equal(failedWithPlanStop.kind, "interrupted");
+  assert.equal(failedWithPlanStop.blocker, "EXECUTION_FAILED");
+  assert.equal(
+    failedWithPlanStop.stop_reason,
+    "最后结束的运行失败，当前无后续运行；历史计划状态：执行预算已耗尽，后续阶段已停止",
+  );
+  assert.equal(failedWithPlanStop.missing_evidence, "待核对运行回执与权限预算");
+
+  const unknownReasonNoTerminal = deriveUnfinishedTaskDiagnostic({
+    status: "active",
+    execution_state: "running",
+    active_count: 0,
+    job_count: 0,
+    started_at: null,
+    ended_at: null,
+    root_status: "active",
+    report_status: null,
+    last_terminal_job_id: null,
+    last_terminal_job_status: null,
+    last_job_id: null,
+    last_job_status: null,
+    target_json: {
+      plan_objective: { status: "stopped" },
+      plan_execution: { stop_reason: "custom_internal_code" },
+    },
+  });
+  UnfinishedTaskDiagnostic.parse(unknownReasonNoTerminal);
+  assert.equal(
+    unknownReasonNoTerminal.stop_reason,
+    "当前无活动运行；历史计划状态：执行计划已停止，后续阶段未继续派发",
+  );
+  assert.equal(unknownReasonNoTerminal.missing_evidence, "缺少有效报告或任务完成记录。");
+  assert.doesNotMatch(unknownReasonNoTerminal.stop_reason, /custom_internal_code/);
+});

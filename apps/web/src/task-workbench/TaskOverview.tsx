@@ -1,5 +1,6 @@
 import { ArrowRight, CaretDown, CheckCircle, WarningCircle } from "@phosphor-icons/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { UnfinishedTaskDiagnostic } from "@deepsonar/shared-types";
 import type { FindingSummary } from "../api";
 import { ActionButton, SemanticChip, type SemanticTone } from "../components/interactions/ActionPrimitives";
 import { SeverityBadge, relativeTime } from "../ui";
@@ -107,6 +108,7 @@ export function TaskOverview({
   actions,
   trace,
   confirmedFindings,
+  unfinishedDiagnostic,
   reportError,
   onOpenFinding,
   onOpenAction,
@@ -117,6 +119,7 @@ export function TaskOverview({
   actions: readonly TaskAction[];
   trace: readonly TaskTraceEntry[];
   confirmedFindings: readonly FindingSummary[];
+  unfinishedDiagnostic?: UnfinishedTaskDiagnostic | null;
   reportError?: string | null;
   onOpenFinding?: (findingId: string) => void;
   onOpenAction?: (action: TaskAction) => void;
@@ -160,6 +163,11 @@ export function TaskOverview({
   const reportBadge = reportStatusBadge(outcome);
   const humanActionCount = actions.filter((item) => item.kind === "human_decision").length;
   const blockerActionCount = actions.filter((item) => item.kind === "platform_blocker" || item.kind === "unknown_effect").length;
+  const heroSubtitle = outcome.lifecycle === "unfinished" && unfinishedDiagnostic?.stop_reason
+    ? unfinishedDiagnostic.stop_reason
+    : outcome.lifecycle_reason;
+  const showUnfinishedDiagnostic = !["running", "scheduled", "pausing", "completed"].includes(outcome.lifecycle)
+    && Boolean(unfinishedDiagnostic && (unfinishedDiagnostic.kind !== "none" || unfinishedDiagnostic.blocker));
   const gapItems: string[] = [...outcome.uncovered_scope.slice(0, 8)];
   if (outcome.uncovered_scope.length === 0 && outcome.pending_verification_count > 0) {
     gapItems.push(`${outcome.pending_verification_count} 条发现仍在等待验证证据`);
@@ -193,7 +201,7 @@ export function TaskOverview({
               <CaretDown size={11} className={`transition-transform${goalExpanded ? " rotate-180" : ""}`} />
             </button>
           )}
-          <p className="task-overview-subtitle mt-2 text-[13px] leading-6">{outcome.lifecycle_reason}</p>
+          <p className="task-overview-subtitle mt-2 text-[13px] leading-6">{heroSubtitle}</p>
         </header>
 
         <OverviewBlock
@@ -220,13 +228,31 @@ export function TaskOverview({
           frameless={actions.length > 0}
         >
           {actions.length === 0 ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] leading-5">
-              <span className="inline-flex items-center gap-2 text-[var(--text-muted)]">
-                <CheckCircle size={15} className="shrink-0 text-[var(--live)]" />
-                当前没有待处理事项。
-              </span>
-              {onOpenView && <ViewLink onClick={() => onOpenView("jobs")}>查看任务运行</ViewLink>}
-            </div>
+            showUnfinishedDiagnostic ? (
+              <div
+                aria-label="只读未收尾诊断"
+                className="flex flex-wrap items-center justify-between gap-2 text-[12px] leading-5"
+              >
+                <span className="inline-flex min-w-0 flex-1 items-center gap-2 text-[var(--text)]">
+                  <WarningCircle size={15} className="shrink-0 text-[var(--badge-warn)]" />
+                  <span className="min-w-0 break-words">
+                    {unfinishedDiagnostic!.stop_reason}
+                    {unfinishedDiagnostic!.owner && unfinishedDiagnostic!.owner !== "无需处理"
+                      ? ` · ${unfinishedDiagnostic!.owner}`
+                      : ""}
+                  </span>
+                </span>
+                {onOpenView && <ViewLink onClick={() => onOpenView("jobs")}>查看任务运行</ViewLink>}
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] leading-5">
+                <span className="inline-flex items-center gap-2 text-[var(--text-muted)]">
+                  <CheckCircle size={15} className="shrink-0 text-[var(--live)]" />
+                  当前没有待处理事项。
+                </span>
+                {onOpenView && <ViewLink onClick={() => onOpenView("jobs")}>查看任务运行</ViewLink>}
+              </div>
+            )
           ) : (
             <>
               <div
@@ -395,6 +421,9 @@ export function TaskOverview({
                       </span>
                     </div>
                     <div className="mt-1.5 break-words text-[12px] leading-5 text-[var(--text)]">{item.title}</div>
+                    {["failed", "waiting_human", "cancelled", "timeout"].includes(item.status.toLowerCase()) && item.reason && (
+                      <div className="mt-1 break-words text-[11px] leading-4 text-[var(--text-muted)]">{item.reason}</div>
+                    )}
                   </li>
                 );
               })}

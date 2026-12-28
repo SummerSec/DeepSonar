@@ -293,6 +293,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           answered_human_resume_count: answeredHumanResumeCount,
           platform_recovery_wait_count: platformRecoveryWaitCount,
           has_unsettled_effect: has_unsettled_effect === true,
+          target_json: publicRow.target_json,
         }),
       };
     });
@@ -399,6 +400,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           answered_human_resume_count: answeredHumanResumeCount,
           platform_recovery_wait_count: platformRecoveryWaitCount,
           has_unsettled_effect: has_unsettled_effect === true,
+          target_json: publicCanvas.target_json,
         }),
       },
       canvas_id: id,

@@ -11,10 +11,12 @@ import { createPiRuntimeRecoveryGuard } from "./pi-runtime-recovery-guard.js";
 import { createSharedAssetPublisher } from "./shared-asset-publish-control.js";
 import { createSharedAssetRequester, createVolumeManagerDeliveryRuntime } from "./shared-asset-request-control.js";
 import { normalizeArchivedReaFact } from "./domains/cli-capability/rea-cli-fact.js";
+import { expandWorkspacePayloadFile } from "./workspace-payload-file.js";
+export { expandWorkspacePayloadFile };
 import { assertFrozenCliCapabilities } from "./domains/cli-capability/frozen.js";
 import { createHash, randomUUID } from "node:crypto";
 import { MODEL_REQUEST_POLICY_BASE_URL, contextIdentity, matchesProcessInnerCompletionRefusal, matchesStructuredCompletionRefusal, normalizeRuntimeErrorDetails, requireAgentCliRuntimeAdapter, runRealAgent, type ContextState, type RealAgentResult } from "@deepsonar/runtime-sandbox";
-import { ControlEventEnvelope, EmitFactDirectPayload, EventEnvelope, type EventEnvelopeInput, FindingPayload, HumanPayload, ProgressPayload, AckHumanMessagePayload, allowedPlatformTools, CAPABILITY_DISCOVERY_TOOLS_LIST, type PlatformToolName, type VerifyVerdict, type ReportCitations, isSafeWorkspacePayloadFile, WORKSPACE_PAYLOAD_FILE_MAX_BYTES, TASK_KNOWLEDGE_SUGGESTION_OPERATION, rejectNonCurrentAgentCli } from "@deepsonar/shared-types";
+import { ControlEventEnvelope, EmitFactDirectPayload, EventEnvelope, type EventEnvelopeInput, FindingPayload, HumanPayload, ProgressPayload, AckHumanMessagePayload, allowedPlatformTools, CAPABILITY_DISCOVERY_TOOLS_LIST, type PlatformToolName, type VerifyVerdict, type ReportCitations, TASK_KNOWLEDGE_SUGGESTION_OPERATION, rejectNonCurrentAgentCli } from "@deepsonar/shared-types";
 import { config } from "./config.js";
 import { resolveSandboxModelRetryMaxAttempts } from "./runtime-knobs.js";
 import { compactPromptForContextWindowRetry, readContextWindowCompactRetryMarker } from "./context-window-exceeded.js";
@@ -38,6 +40,11 @@ import { executeGraphQuery, seedGraphQueryProjectedIds } from "./graph-query.js"
 import { executeAgentListCoverageFrontier, executeAgentUpsertCoverageItems } from "./domains/coverage-frontier/runtime-bridge.js";
 import { buildGoalDispatcherPromptParts, executeAgentGoalAutopilotOp, GOAL_DISPATCHER_RESULT_CONTRACT } from "./domains/project-goal-autopilot/runtime-bridge.js";
 import { readPersistedPlanObjective } from "./domains/plan-protocol/objective.js";
+import {
+  assertEmitFindingHasNoPlanOutput,
+  assertRuntimePlanTaskOutputsBeforeDone,
+  prepareRuntimePlanOutputFact,
+} from "./domains/plan-protocol/runtime-output.js";
 import { canOmitFrozenFindingProtocol, formatFindingProtocolGuide, parseFrozenFindingProtocol } from "./finding-protocol.js";
 import { listHubRuntimeImageCatalog } from "./runtime-images.js";
 import { toHubStartupImage } from "./hub-runtime-image-capability.js";
@@ -138,37 +145,6 @@ function invalidToolPayload(
 ): ControlInputError {
   const code = controlInputCodeForOperation(tool);
   return new ControlInputError(code, message, path);
-}
-export async function expandWorkspacePayloadFile(
-  tool: "emit_fact" | "emit_finding" | "submit_hub_decision",
-  value: unknown,
-  runtimeControl: { readWorkspaceFile(filePath: string, maxBytes: number): Promise<Buffer> },
-): Promise<unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-  const payload = value as Record<string, unknown>;
-  if (!Object.prototype.hasOwnProperty.call(payload, "payload_file")) return value;
-  if (Object.keys(payload).length !== 1 || !isSafeWorkspacePayloadFile(payload.payload_file)) {
-    throw invalidToolPayload(tool, "payload_file 必须是唯一字段，并且是 /workspace 下的安全相对路径", "payload_file");
-  }
-  let bytes: Buffer;
-  try {
-    bytes = await runtimeControl.readWorkspaceFile(`/workspace/${payload.payload_file}`, WORKSPACE_PAYLOAD_FILE_MAX_BYTES);
-  } catch {
-    throw invalidToolPayload(tool, "无法读取 payload_file，文件必须存在于 /workspace 且不超过 256KiB", "payload_file");
-  }
-  let expanded: unknown;
-  try {
-    expanded = JSON.parse(bytes.toString("utf8"));
-  } catch {
-    throw invalidToolPayload(tool, "payload_file 不是合法 JSON", "payload_file");
-  }
-  if (!expanded || typeof expanded !== "object" || Array.isArray(expanded)) {
-    throw invalidToolPayload(tool, "payload_file 根必须是对象", "payload_file");
-  }
-  if (Object.prototype.hasOwnProperty.call(expanded, "payload_file")) {
-    throw invalidToolPayload(tool, "payload_file 内容不得再嵌套 payload_file", "payload_file");
-  }
-  return expanded;
 }
 const SHARED_ASSET_RETRYABLE_ERROR_CODES = new Set([
   "asset_file_too_large",
@@ -298,6 +274,16 @@ export function isFinalAgentRunnerError(result: {
   terminalOutcome?: "success" | "failure";
 }): boolean {
   return Boolean(result.error) && !isSemanticAgentRunError(result) && result.terminalOutcome !== "success";
+}
+
+export function evidenceFinalizeCaptureError(
+  result: Pick<RealAgentResult, "error" | "errorKind" | "terminalOutcome" | "runnerErrorSource" | "runnerErrorCode">,
+  hasAcceptedTerminal: boolean,
+): string | undefined {
+  return isSemanticAgentRunError(result)
+    || (isFinalAgentRunnerError(result) && !acceptedCompletionSupersedesRunnerFailure(result, hasAcceptedTerminal))
+    ? result.error
+    : undefined;
 }
 
 export function assertSemanticTerminalExclusivity(
@@ -1355,6 +1341,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
         );
       }
       if (raw.type === "fact") payload = await normalizeArchivedReaFact(jobId, payload);
+      if (raw.type === "finding") assertEmitFindingHasNoPlanOutput(payload);
       if (raw.type === "hub_decision") payload = parseHubDecisionPayload(payload, graph ? hubProjectedIds : undefined);
       event = ControlEventEnvelope.parse({ ...raw, payload });
       assertSemanticEventPayloadSize(event.type, event.payload);
@@ -1402,8 +1389,14 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
     }
     if (event.type === "fact") {
       if (factCount >= 100) throw toolBoundaryError("toolLimit", "单 Job fact 超过 100 条上限");
+      const preparedFact = await prepareRuntimePlanOutputFact({
+        jobId, attemptId: evidenceAttemptId, jobPayloadJson: job.payload_json, factPayload: event.payload,
+        readWorkspaceFile: runtimeControl.readWorkspaceFile,
+        retainArtifact: (artifact) => evidenceWriter.retainPlanOutputArtifact(artifact),
+      });
+      assertSemanticEventPayloadSize("fact", preparedFact);
       await ingestFactSemanticEvent(
-        event,
+        { ...event, payload: preparedFact },
         (payload.intent_node_id as string) ?? null,
         async (normalized) => {
           await ingestSemanticEventObserved(jobId, normalized);
@@ -1472,6 +1465,12 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
         const deferCheck = await evaluateHumanMessageHubDoneWithoutDecision(sql, { jobId, canvasId, payloadJson: job.payload_json, acknowledgedInSession: acknowledgedHumanMessages });
         if (!deferCheck.allowed) throw invalidToolPayload("mark_job_done", deferCheck.reason ?? "Hub 需要先通过 submit_hub_decision 提交合法决策，再提交 mark_job_done。", "payload");
         allowHubDoneWithoutDecision = true;
+      }
+      if (!isHub && !isVerify && type !== "report" && runtimeControl.completionPhase !== "commit") {
+        await assertRuntimePlanTaskOutputsBeforeDone({
+          db: sql, jobId, attemptId: evidenceAttemptId, projectId: job.project_id as string,
+          canvasId, jobPayloadJson: job.payload_json, controlToolNames,
+        });
       }
       if (runtimeControl.completionPhase === "prepare") { completionReservation = eventId; return; }
       recordFirstSemanticDone(semanticState, {
@@ -1921,7 +1920,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
       host_done_observed: Boolean(semanticState.done), error_kind: result.errorKind, runner_error_source: result.runnerErrorSource });
   }
   const evidence = await evidenceWriter.finalize(
-    isSemanticAgentRunError(result) || isFinalAgentRunnerError(result) ? result.error : undefined,
+    evidenceFinalizeCaptureError(result, Boolean(semanticState.done)),
   );
   await sql`UPDATE jobs SET transcript_uri = ${evidence.uri} WHERE id = ${jobId}`;
 
