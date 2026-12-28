@@ -193,6 +193,8 @@ GET /runtime-images/:id([0-9a-fA-F-]{36})
 GET /runtime-images/contract-selftest
 GET /runtime-images/registry
 GET /runtime-images/registry/pull-status
+GET /runtime-images/tool-requests
+GET /runtime-images/tools/observability
 GET /runtime-image-versions/:id/usage
 GET /schema
 GET /schema.md
@@ -311,6 +313,9 @@ POST /runtime-images/registry/apply
 POST /runtime-images/registry/pull
 POST /runtime-images/registry/reconcile
 POST /runtime-images/registry/sync
+POST /runtime-images/tool-requests
+POST /runtime-images/tool-requests/:id([0-9a-fA-F-]{36})/review
+POST /runtime-images/tool-requests/:id([0-9a-fA-F-]{36})/support
 POST /runtime-image-versions/:id/rescan
 POST /runtime-image-versions/:id/status
 POST /shared-assets/:id/archive
@@ -520,6 +525,8 @@ GET /runtime-images
 GET /runtime-images/contract-selftest
 GET /runtime-images/registry
 GET /runtime-images/registry/pull-status
+GET /runtime-images/tool-requests
+GET /runtime-images/tools/observability
 GET /runtime-images/{id}
 GET /schema
 GET /schema.md
@@ -630,6 +637,9 @@ POST /runtime-images/registry/apply
 POST /runtime-images/registry/pull
 POST /runtime-images/registry/reconcile
 POST /runtime-images/registry/sync
+POST /runtime-images/tool-requests
+POST /runtime-images/tool-requests/{id}/review
+POST /runtime-images/tool-requests/{id}/support
 POST /runtime-images/{id}/adopt-local
 POST /runtime-images/{id}/detect-local
 POST /runtime-images/{id}/official-digest

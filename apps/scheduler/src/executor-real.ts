@@ -110,6 +110,8 @@ import { buildSharedAssetsRuntimeArtifacts, executeListSharedAssetsForJob, SHARE
 import { buildWorkspaceSnapshotSandboxExtras, executeAgentListWorkspaceSnapshots, executeAgentPublishWorkspaceSnapshot } from "./domains/workspace-snapshots/index.js";
 import { assertChromeRuntimeEgressAllowed, requireFrozenSnapshotAllowEgress } from "./domains/role-runtime-snapshot/index.js";
 import { createToolCallActivityRecorder } from "./domains/job-lifecycle/tool-call-activity.js";
+import { createRuntimeImageToolUsageObserver } from "./domains/runtime-image/tool-usage-observer.js";
+import { executeAgentSubmitRuntimeToolRequest } from "./domains/runtime-image/tool-requests.js";
 import { resolveJobShellCommandTimeoutSec } from "./domains/job-lifecycle/stall-policy.js";
 import {
   CONTROL_INPUT_ERROR_CODES,
@@ -1514,6 +1516,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
   // #1304：started/completed 成对投递；节流只压同 callId 的重复事件。
   const recordToolCallActivity = createToolCallActivityRecorder({
     db: sql, jobId, emit: (type, payload) => emit(type, payload), scrub: scrubCliText });
+  const runtimeToolObserver = createRuntimeImageToolUsageObserver({ db: sql, projectId: String(job.project_id), jobId, attemptId: attemptId ?? undefined, runtimeImageId: snapshot.runtime_image?.runtime_image_id, runtimeImageVersionId: snapshot.runtime_image?.runtime_image_version_id, imageKey: snapshot.runtime_image?.image_key, toolsManifestSha256: snapshot.runtime_image?.tools_manifest_sha256 ?? null });
   const evidenceWriter = new JobEvidenceWriter(jobId, provider, String(attemptId ?? job.sandbox_id ?? job.id ?? "unknown"));
   const evidenceAttemptId = evidenceWriter.attemptId;
   const completionDiagnostics = createCompletionFailureDiagnostics({ jobId, attemptId: evidenceAttemptId, snapshot: job.agent_snapshot_json, writer: evidenceWriter, database: sql });
@@ -1580,6 +1583,10 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
     if (operation === "list_available_runtime_images") {
       const images = await listHubRuntimeImageCatalog(sql, job.project_id as string);
       return { accepted: true, operation, images };
+    }
+    if (operation === "submit_runtime_tool_request") {
+      try { return await executeAgentSubmitRuntimeToolRequest(sql, { projectId: String(job.project_id), jobId, attemptId: attemptId ?? null, frozenImageKey: snapshot.runtime_image?.image_key ?? null, frozenImageVersionId: snapshot.runtime_image?.runtime_image_version_id ?? null, idempotencyKey: context.idempotencyKey, rawInput: context.input }); }
+      catch (error) { if (error instanceof ControlInputError) throw controlInputRuntimeRejection(error); throw error; }
     }
     if (operation === "list_available_agent_clis") {
       const agent_clis = await listHubAgentCliCatalog(sql as never, job.project_id as string);
@@ -1738,6 +1745,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
         const type = projected.type;
         if (type === "tool.call.started") {
           const toolName = projected.toolName ?? "tool";
+          runtimeToolObserver.observeStreamEvent(toolName, safeEvent.input);
           recordToolCallActivity("started", toolName, typeof safeEvent.callId === "string" ? safeEvent.callId : null);
           const now = Date.now();
           const action = projected.action ?? toolName;
@@ -1973,6 +1981,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
       platformRuntimeRegistered = false;
     }
     platformToken = null;
+    await runtimeToolObserver.flush();
     clearJobEvidenceSecrets(jobId);
   }
 }

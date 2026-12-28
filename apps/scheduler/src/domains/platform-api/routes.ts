@@ -9,7 +9,7 @@ import { readCompletionReceipt } from "../event-ingestion/completion-receipt.js"
 import { createHash, randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import rateLimit from "@fastify/rate-limit";
-import { ControlToolPayloadSchemas, KNOWLEDGE_OPERATION_IDS, REQUEST_SHARED_ASSET_OPERATION, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
+import { ControlToolPayloadSchemas, KNOWLEDGE_OPERATION_IDS, REQUEST_SHARED_ASSET_OPERATION, SUBMIT_RUNTIME_TOOL_REQUEST_OPERATION, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
 import { readSharedAssetDeliveryReceipt, type SharedAssetDeliveryRuntime } from "../shared-assets/on-demand-delivery.js";
 import {
   authenticateJobCapabilityToken,
@@ -524,6 +524,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     definition.readOnly
     || (KNOWLEDGE_OPERATION_IDS as readonly string[]).includes(definition.operationId)
     || definition.operationId === REQUEST_SHARED_ASSET_OPERATION
+    || definition.operationId === SUBMIT_RUNTIME_TOOL_REQUEST_OPERATION
   ) {
     const result = await executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
     return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input), result.auditFailure);

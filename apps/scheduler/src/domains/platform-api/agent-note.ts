@@ -143,6 +143,12 @@ export const AGENT_OPERATION_NEXT_ACTION_NOTES: Readonly<Record<string, Operatio
     "已读取知识操作持久回执；依据回执状态核对结果，未确认或未知结果不得换新 Idempotency-Key 重放，按当前阶段继续任务。",
   list_available_roles: (ctx) => buildHubCatalogNextStep(ctx, "受治理角色目录"),
   list_available_runtime_images: (ctx) => buildHubCatalogNextStep(ctx, "受信任运行镜像目录（派发时原样复制 image_key）"),
+  submit_runtime_tool_request: (ctx) =>
+    ctx.body.action === "already_supported"
+      ? "本 Job 已认同过该镜像工具需求（幂等去重，不会重复计票）；该反馈不会自动安装工具，请继续当前任务。"
+      : ctx.body.action === "supported"
+        ? "已为现有镜像工具需求计入认同（点赞 +1）；反馈仅供维护者审议，不会自动安装工具，请继续当前任务。"
+        : "已记录镜像工具需求；反馈仅供维护者审议，不会自动安装工具，请继续当前任务。",
   list_available_agent_clis: (ctx) => buildHubCatalogNextStep(ctx, "可用 Agent CLI 目录"),
   list_available_providers: (ctx) => buildHubCatalogNextStep(ctx, "可用模型 Provider 摘要（仅指定 provider 与模型需求）"),
   list_available_skill_sources: (ctx) =>
