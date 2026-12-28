@@ -82,6 +82,11 @@
 - **工程验证范围、未实测边界与开放 Issue 声明**：上述 PR（含 `#1962` 最终头提交 `8f7016b95` 与合入提交 `d0484950c`）均已通过各自 PR 在 GitHub Actions 的隔离工程门禁；`6e48335ac`（`#1914`）为 `v0.10.8` 发布后清单回写提交。**生产宿主机实机部署、真实非空生产库从 `v0.10.8` 或更早版本升至 `v0.11.0` 的受控演练、在线沙箱 Plan v2 证据留存端到端执行、`deepsonar-chrome-asan` 真实任务运行与真实模型质量收益均未实测，保持 `unknown`**。仓库当前开放 Issue：`#1693`（等待上游 OpenSandbox 正式版成组同步升级）。
 - **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
 
+### 已知问题
+
+- **延续 `v0.10.8` — 群聊表单改作普通消息时可能丢失草稿或恢复已清空备注（#1912）**：本版未修改 `apps/web/src/task-workbench/TaskGroupChat.tsx`，该行为与 `#1912` 复测记录一致：人工请求结束后点击「确认改作普通消息」时，确认回调直接重置表单而发送取自由文本副本，仅填写表单的内容会丢失，且曾切回表单删空的旧备注可能重新出现在自由文本输入框（不会自动发送，仍须手动确认发送）。详见 [#1912 组件复测记录](https://github.com/SummerSec/DeepSonar/pull/1912#issuecomment-8125505774)。
+- **延续 `v0.10.8` — 同机多实例下 Trivy 缓存卷同名且扫描容器清理未按实例隔离（#1907）**：本版未修改 `deploy/docker-compose.prod.yml`、`deploy/docker-compose.opensandbox.prod-isolated.yml` 与 `apps/image-admission/src/index.ts`。`DEEPSONAR_TRIVY_CACHE_VOLUME` 与 `trivy_cache` 卷名仍固定为 `deepsonar_trivy_cache`，扫描子容器清理仍未按所属工作进程标签隔离，多实例部署隔离仍未核实。详见 [#1907 合入后复核](https://github.com/SummerSec/DeepSonar/pull/1907#issuecomment-8120686804)。
+
 ## [0.10.8] - 2026-12-28
 
 ### 新增
