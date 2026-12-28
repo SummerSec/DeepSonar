@@ -54,15 +54,39 @@ export const UnfinishedTaskDiagnosticSchema = {
   },
 };
 
+export const CanvasWaitAttributionSchema = {
+  type: "object",
+  required: [
+    "open_human_request_count",
+    "answered_human_resume_count",
+    "platform_recovery_wait_count",
+  ],
+  properties: {
+    open_human_request_count: {
+      type: "integer", minimum: 0, readOnly: true,
+      description: "处于 waiting_human 且存在可回复开放人工请求的工作数（与 readJobHumanRequest 口径一致）。",
+    },
+    answered_human_resume_count: {
+      type: "integer", minimum: 0, readOnly: true,
+      description: "处于 waiting_human 且最新人工请求已回复、正在等待自动续接的工作数。",
+    },
+    platform_recovery_wait_count: {
+      type: "integer", minimum: 0, readOnly: true,
+      description: "处于 waiting_human、无开放/待续接人工请求且存在权威完成恢复移交回执的工作数。",
+    },
+  },
+};
+
 export const CanvasDetailResponseSchema = {
   type: "object",
   required: ["canvas"],
   properties: {
     canvas: {
       type: "object",
-      required: [...LatestFinishedJobSchema.required],
+      required: [...LatestFinishedJobSchema.required, ...CanvasWaitAttributionSchema.required],
       properties: {
         ...LatestFinishedJobSchema.properties,
+        ...CanvasWaitAttributionSchema.properties,
         unfinished_diagnostic: UnfinishedTaskDiagnosticSchema,
       },
     },

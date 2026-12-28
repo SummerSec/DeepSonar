@@ -113,6 +113,7 @@ test("#1822 只读诊断：覆盖失败/失联/超时/取消/从未开始失败/
     active_count: 1,
     ended_at: null,
     waiting_human_count: 1,
+    open_human_request_count: 1,
     last_terminal_job_status: "failed",
     last_job_status: "waiting_human",
   });
@@ -201,4 +202,143 @@ test("#1822 只读诊断：覆盖失败/失联/超时/取消/从未开始失败/
   assert.notEqual(stalePhaseNoTerminal.owner, "无需处理");
   assert.equal(stalePhaseNoTerminal.blocker, "MISSING_COMPLETION_OR_REPORT");
   assert.doesNotMatch(stalePhaseNoTerminal.stop_reason, /正在生成报告/);
+});
+
+test("#1918 只读诊断：区分开放人工请求、已回复待自动续接、平台完成恢复移交与未归因等待", () => {
+  const base = {
+    status: "active",
+    execution_state: "running",
+    active_count: 1,
+    job_count: 2,
+    started_at: "2026-12-28T01:00:00Z",
+    ended_at: null,
+    root_status: "active",
+    report_status: null,
+    last_terminal_job_id: JOB_A,
+    last_terminal_job_status: "succeeded",
+    last_job_id: JOB_B,
+    last_job_status: "running",
+  };
+
+  // 1) 真实开放人工请求（正例）
+  const openHuman = deriveUnfinishedTaskDiagnostic({
+    ...base,
+    waiting_human_count: 1,
+    open_human_request_count: 1,
+    answered_human_resume_count: 0,
+    platform_recovery_wait_count: 0,
+  });
+  UnfinishedTaskDiagnostic.parse(openHuman);
+  assert.equal(openHuman.kind, "waiting_human");
+  assert.equal(openHuman.blocker, "WAITING_HUMAN_RESPONSE");
+  assert.equal(openHuman.owner, "任务负责人");
+  assert.equal(openHuman.authorizes_retry, false);
+
+  // 1b) 开放人工请求叠加真实未结清外部操作：不隐藏未结清事实，也不丢失待人工入口
+  const openHumanWithUnsettled = deriveUnfinishedTaskDiagnostic({
+    ...base,
+    waiting_human_count: 1,
+    open_human_request_count: 1,
+    has_unsettled_effect: true,
+  });
+  UnfinishedTaskDiagnostic.parse(openHumanWithUnsettled);
+  assert.equal(openHumanWithUnsettled.kind, "waiting_human");
+  assert.equal(openHumanWithUnsettled.owner, "任务负责人");
+  assert.match(openHumanWithUnsettled.stop_reason, /未结清外部操作/);
+  assert.match(openHumanWithUnsettled.missing_evidence ?? "", /外部操作结算回执/);
+
+  // 2) 已回复等待自动续接
+  const answered = deriveUnfinishedTaskDiagnostic({
+    ...base,
+    waiting_human_count: 1,
+    open_human_request_count: 0,
+    answered_human_resume_count: 1,
+    platform_recovery_wait_count: 0,
+    last_job_status: "waiting_human",
+  });
+  UnfinishedTaskDiagnostic.parse(answered);
+  assert.equal(answered.kind, "answered_human_resuming");
+  assert.equal(answered.blocker, "HUMAN_RESPONSE_PENDING_RESUME");
+  assert.equal(answered.owner, "平台自动恢复");
+  assert.match(answered.stop_reason, /已回复.*自动续接/);
+
+  // 3) 平台完成恢复移交（无人工请求，含未结清外部效果时仍归平台自动恢复并明确严禁重放）
+  const recovery = deriveUnfinishedTaskDiagnostic({
+    ...base,
+    waiting_human_count: 1,
+    open_human_request_count: 0,
+    answered_human_resume_count: 0,
+    platform_recovery_wait_count: 1,
+    has_unsettled_effect: true,
+    last_job_status: "waiting_human",
+  });
+  UnfinishedTaskDiagnostic.parse(recovery);
+  assert.equal(recovery.kind, "platform_recovery_wait");
+  assert.equal(recovery.blocker, "PLATFORM_COMPLETION_RECOVERY");
+  assert.equal(recovery.owner, "平台自动恢复");
+  assert.match(recovery.missing_evidence ?? "", /严禁自动重放/);
+
+  // 4) 暂停叠加开放人工请求：仍突出待人工，避免漏掉可回复问题
+  const pausedOpen = deriveUnfinishedTaskDiagnostic({
+    ...base,
+    execution_state: "pausing",
+    execution_active_count: 1,
+    waiting_human_count: 1,
+    open_human_request_count: 1,
+  });
+  UnfinishedTaskDiagnostic.parse(pausedOpen);
+  assert.equal(pausedOpen.kind, "waiting_human");
+  assert.equal(pausedOpen.owner, "任务负责人");
+
+  // 5) 并发较早 Job 等待人工、最新 Job 运行中或已结束
+  const concurrentEarlierWaiting = deriveUnfinishedTaskDiagnostic({
+    ...base,
+    waiting_human_count: 1,
+    open_human_request_count: 1,
+    last_job_status: "running",
+  });
+  UnfinishedTaskDiagnostic.parse(concurrentEarlierWaiting);
+  assert.equal(concurrentEarlierWaiting.kind, "waiting_human");
+  assert.equal(concurrentEarlierWaiting.owner, "任务负责人");
+
+  // 6a) 纯网关用量待核实（has_unsettled_effect=false）+ 未归因 waiting_human：不得误报自动恢复或待人工
+  const unattributed = deriveUnfinishedTaskDiagnostic({
+    ...base,
+    waiting_human_count: 1,
+    open_human_request_count: 0,
+    answered_human_resume_count: 0,
+    platform_recovery_wait_count: 0,
+    has_unsettled_effect: false,
+    last_job_status: "waiting_human",
+  });
+  UnfinishedTaskDiagnostic.parse(unattributed);
+  assert.equal(unattributed.kind, "waiting_state_unattributed");
+  assert.equal(unattributed.blocker, "WAITING_STATE_UNATTRIBUTED");
+  assert.equal(unattributed.owner, "平台管理员");
+  assert.match(unattributed.stop_reason, /待核对/);
+  assert.doesNotMatch(unattributed.stop_reason, /自动恢复/);
+
+  // 6b) Issue #1918 回放：无开放问题 + 无恢复移交回执 + 存在未结清外部操作 -> 平台管理员核对回执
+  const replay = deriveUnfinishedTaskDiagnostic({
+    ...base,
+    waiting_human_count: 1,
+    open_human_request_count: 0,
+    answered_human_resume_count: 0,
+    platform_recovery_wait_count: 0,
+    has_unsettled_effect: true,
+    last_job_status: "waiting_human",
+  });
+  UnfinishedTaskDiagnostic.parse(replay);
+  assert.equal(replay.kind, "unsettled_effect");
+  assert.equal(replay.blocker, "EXTERNAL_EFFECT_UNSETTLED");
+  assert.equal(replay.owner, "平台管理员");
+
+  // 6c) 仅 last_job_status='waiting_human' 但等待计数均为 0 -> 不得伪造待人工
+  const staleLastStatus = deriveUnfinishedTaskDiagnostic({
+    ...base,
+    waiting_human_count: 0,
+    open_human_request_count: 0,
+    last_job_status: "waiting_human",
+  });
+  assert.equal(staleLastStatus.kind, "none");
 });

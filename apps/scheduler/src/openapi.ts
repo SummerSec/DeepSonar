@@ -14,7 +14,7 @@ import { ALL_SCOPES } from "./auth.js";
 import { config } from "./config.js";
 import { FINDING_DISPOSITIONS } from "./finding-disposition.js";
 import { RUNTIME_IMAGE_REGISTRY_CHANNELS } from "./runtime-image-registry-contract.js";
-import { CanvasDetailResponseSchema, LatestFinishedJobSchema, UnfinishedTaskDiagnosticSchema } from "./domains/canvas/openapi.js";
+import { CanvasDetailResponseSchema, CanvasWaitAttributionSchema, LatestFinishedJobSchema, UnfinishedTaskDiagnosticSchema } from "./domains/canvas/openapi.js";
 import { KNOWLEDGE_MANAGEMENT_OPERATIONS } from "./domains/project-knowledge/openapi.js";
 import { PROGRAM_ELIGIBILITY_OPERATIONS, PROGRAM_ELIGIBILITY_OPENAPI_SCHEMAS } from "./domains/program-eligibility/openapi.js";
 import { FINDING_RELATION_OPERATIONS, FINDING_RELATION_SCHEMAS } from "./domains/project-finding-research/relation-openapi.js";
@@ -1489,7 +1489,7 @@ const OPS: Op[] = [
         type: "array",
         items: {
           type: "object",
-          required: ["id", "title", "status", "job_count", "active_count", "execution_active_count", "pending_count", "has_running_job", "execution_state", ...LatestFinishedJobSchema.required],
+          required: ["id", "title", "status", "job_count", "active_count", "execution_active_count", "pending_count", "has_running_job", "execution_state", ...LatestFinishedJobSchema.required, ...CanvasWaitAttributionSchema.required],
           properties: {
             id: { type: "string" },
             title: { type: "string" },
@@ -1513,6 +1513,7 @@ const OPS: Op[] = [
             finding_count: { type: "integer", minimum: 0 },
             confirmed_count: { type: "integer", minimum: 0 },
             ...LatestFinishedJobSchema.properties,
+            ...CanvasWaitAttributionSchema.properties,
             last_job_id: { type: "string", format: "uuid", nullable: true, description: "最近创建的工作编号，按 created_at、id 依次降序选取。" },
             last_job_status: { type: "string", nullable: true },
             last_job_priority: { type: "integer", nullable: true },
