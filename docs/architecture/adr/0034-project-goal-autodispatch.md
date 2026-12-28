@@ -3,6 +3,7 @@
 > 状态：**已采纳**（2026-12-22；Slice 1–3 工程实现落地，schema v99，工程验收以最终提交 Actions 全绿为准；真实模型收益保持 `unknown`）
 > 决策日期：2026-12-22
 > 同步日期：2026-12-22
+> 术语更新（2026-12-28）：本功能对外与系统角色名称已统一为「目标驱动」，原「自动补位 / 目标补位」表述仅作历史决策上下文保留。
 > 来源：#1688 / #1689 / #1713 / #1760（已关闭） / #1762（已关闭） / #1764 / [`task-lifecycle.ts`](../../../apps/web/src/task-lifecycle.ts) / [`schema.sql`](../../../database/schema.sql)
 > 关联需求：FR-TASK-001、FR-TASK-002、FR-TASK-004、FR-TASK-006、FR-TASK-008、FR-TASK-009、FR-CTRL-001、FR-CTRL-007、FR-CTRL-008、FR-CTRL-009、NFR-UX-001、NFR-SEC-001、NFR-REL-001、NFR-REL-009、CON-001、CON-002、CON-003、CON-004、CON-005、CON-009
 
