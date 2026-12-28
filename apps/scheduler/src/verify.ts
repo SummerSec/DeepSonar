@@ -57,7 +57,7 @@ import {
   type VerifySettleTerminal,
 } from "./verify-terminal.js";
 import { hubVulnologySummary } from "./vulnology-gate.js";
-import { applyVulnologyInVerifyTx, deferFindingReportUntilVulnologyObservation, precomputeVulnologyAuditOutsideTx, withPrecomputedVulnologyScope, type PrecomputedVulnologySnapshot } from "./verify-vulnology-orchestration.js";
+import { applyVulnologyInVerifyTx, deferFindingReportInTx, precomputeVulnologyAuditOutsideTx, withPrecomputedVulnologyScope, type PrecomputedVulnologySnapshot } from "./verify-vulnology-orchestration.js";
 import {
   evidenceSignature,
   verificationState,
@@ -379,7 +379,7 @@ export function evaluateFindingFactGate(
 }
 
 async function dispatchOrDeferFindingReport(tx: Tx, findingId: string): Promise<void> {
-  if (deferFindingReportUntilVulnologyObservation(findingId)) return;
+  if (await deferFindingReportInTx(tx, findingId)) return;
   try {
     await (tx as SavepointTx).savepoint((reportTx) => maybeDispatchFindingReport(reportTx, findingId));
   } catch (error) {

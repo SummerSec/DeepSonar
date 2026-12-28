@@ -43,6 +43,10 @@ import { dispatcherRuntimeStatus, markDispatcherEnabled } from "./startup-status
 import { normalizePendingJobPriorities, scrubLeftoverStoredRules, scrubRedundantConfigSurface } from "./core.js";
 import { scrubIgnoredProjectRoleConfigIdentity } from "./domains/role-runtime-snapshot/index.js";
 import { normalizePendingVerificationRounds } from "./verify.js";
+import {
+  drainPostCommitVulnologyObservations,
+  reconcileDeferredFindingReportsOnBoot,
+} from "./verify-vulnology-orchestration.js";
 import { ensureBootstrapAdmin } from "./users.js";
 import { refreshHostDiskPressure, startHostDiskMonitor } from "./host-disk.js";
 import { startRuntimeImageGc } from "./runtime-image-gc.js";
@@ -208,6 +212,13 @@ async function main() {
         `stale=${normalizedRounds.staleJobRepaired}/${normalizedRounds.staleJobExamined}`,
     );
   }
+  const deferredReports = await reconcileDeferredFindingReportsOnBoot();
+  if (deferredReports.examined > 0) {
+    console.warn(
+      `[boot] reconciled deferred vulnology finding reports: examined=${deferredReports.examined}, ` +
+        `observationWritten=${deferredReports.observationWritten}, reportsDispatched=${deferredReports.reportsDispatched}`,
+    );
+  }
   const normalizedPriorities = await normalizePendingJobPriorities();
   if (normalizedPriorities.updated > 0) {
     console.warn(`[boot] normalized ${normalizedPriorities.updated}/${normalizedPriorities.examined} pending Job priorities`);
@@ -230,6 +241,9 @@ async function main() {
     });
     await app.close();
     await Promise.all(qualityDrains);
+    await drainPostCommitVulnologyObservations(15_000).catch((err) =>
+      warnSwallowedError("shutdown", "drain_post_commit_vulnology", err),
+    );
     await sql.end();
     process.exit(0);
   };

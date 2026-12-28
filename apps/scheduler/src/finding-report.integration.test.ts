@@ -333,7 +333,7 @@ if (!testDatabaseUrl) {
       // #1934: advisory mode defers automatic Finding report dispatch until post-commit
       // Vulnology observation writes verification_state.vulnology, and still dispatches
       // the report if observation throws.
-      const [{ withPrecomputedVulnologyScope, runPostCommitVulnologyObservation }, { attachVulnologyToFindingMarkdown }] = await Promise.all([
+      const [{ withPrecomputedVulnologyScope, runPostCommitVulnologyObservation, reconcileDeferredFindingReportsOnBoot }, { attachVulnologyToFindingMarkdown }] = await Promise.all([
         import("./verify-vulnology-orchestration.js"),
         import("./vulnology-report-projection.js"),
       ]);
@@ -505,6 +505,85 @@ if (!testDatabaseUrl) {
           SELECT count(*)::int AS count FROM finding_reports WHERE finding_id = ${adv2.fId}`)[0].count, 1);
         const [adv2Row] = await sql`SELECT verify_status FROM findings WHERE id = ${adv2.fId}`;
         assert.equal(adv2Row.verify_status, "confirmed");
+        const [adv2Flag] = await sql`
+          SELECT raw_json->'verification_state'->>'vulnology_report_deferred' AS deferred
+            FROM findings WHERE id = ${adv2.fId}`;
+        assert.equal(adv2Flag?.deferred ?? null, null);
+
+        // Case 3: simulated crash/restart after confirm commit loses in-memory callback;
+        // reconcileDeferredFindingReportsOnBoot replays observation + report dispatch and clears the marker.
+        const adv3 = await createAdvisoryFinding("finding-report-1934-boot-reconcile");
+        await withPrecomputedVulnologyScope(
+          null,
+          () => sql.begin((tx) => verifyModule.closeVerifyRound(
+            tx as unknown as typeof sql,
+            adv3.vJobId,
+            { jobStatus: "succeeded", proposedVerdict: "confirmed", summary: "crash before obs" },
+          )),
+          () => { /* drop in-memory callback to simulate process restart */ },
+        );
+        const [adv3Before] = await sql`
+          SELECT raw_json->'verification_state'->>'vulnology_report_deferred' AS deferred
+            FROM findings WHERE id = ${adv3.fId}`;
+        assert.equal(adv3Before?.deferred, "true");
+        assert.equal((await sql`
+          SELECT count(*)::int AS count FROM finding_reports WHERE finding_id = ${adv3.fId}`)[0].count, 0);
+
+        const reconciled3 = await reconcileDeferredFindingReportsOnBoot(sql, {
+          precompute: async (_db, fId) => {
+            assert.equal(fId, adv3.fId);
+            const [row] = await sql`SELECT job_id FROM findings WHERE id = ${fId}`;
+            const { collectEvidenceSnapshot, evaluateFindingFactGate } = verifyModule;
+            const ev = await collectEvidenceSnapshot(sql as unknown as Parameters<typeof collectEvidenceSnapshot>[0], fId, (row?.job_id as string) ?? null);
+            const { subjectRevision } = evaluateFindingFactGate({ id: fId, job_id: row?.job_id }, ev, (row?.job_id as string) ?? null);
+            const { evidenceSignature } = await import("./verify-evidence-state.js");
+            return {
+              findingId: fId,
+              evidenceSignature: evidenceSignature(ev),
+              subjectRevision,
+              audit: {
+                status: "deduction_only",
+                mode: "advisory",
+                deduction_proved: true,
+                independent_evidence_bound: true,
+                sources_anchored: false,
+                artifact_anchored: false,
+                formal_verified: false,
+                enforced: false,
+                would_block: false,
+                blocking: false,
+                override: null,
+                request_source: "host_auto_policy",
+                source_fact_id: null,
+                subject_revision: subjectRevision,
+                rule: "finding.gate",
+                verdict: "proved",
+                reportable: true,
+                claim_state: "established",
+                lifted_parents: [],
+                failed_gates: ["Vulnology.unanchored_deduction"],
+                axioms: ["propext"],
+                verified_sources: [],
+                elapsed_ms: 8,
+                error: null,
+                reason: "recovered on boot",
+                correction_hint: null,
+              },
+            };
+          },
+        });
+        assert.equal(reconciled3.examined, 1);
+        assert.equal(reconciled3.observationWritten, 1);
+        assert.equal(reconciled3.reportsDispatched, 1);
+        const [adv3After] = await sql`
+          SELECT verify_status, raw_json->'verification_state'->>'vulnology_report_deferred' AS deferred
+            FROM findings WHERE id = ${adv3.fId}`;
+        assert.equal(adv3After?.verify_status, "confirmed");
+        assert.equal(adv3After?.deferred ?? null, null);
+        const adv3Input = await reportModule.buildFindingReportInput(adv3.fId, 1, sql);
+        assert.equal(adv3Input.finding.formal_verification?.status, "deduction_only");
+        assert.equal((await sql`
+          SELECT count(*)::int AS count FROM finding_reports WHERE finding_id = ${adv3.fId}`)[0].count, 1);
       } finally {
         vulnConfig.enabled = prevVulnEnabled;
         vulnConfig.enforce = prevVulnEnforce;
