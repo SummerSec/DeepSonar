@@ -425,3 +425,137 @@ test("#1828 并发运行中一项成功不能证明整个任务已收尾", () =>
   assert.equal(deriveTaskLifecycle({ ...input, reportStatus: "succeeded" }).status, "completed");
   assert.equal(deriveTaskLifecycle({ ...input, activeCount: 1 }).status, "running");
 });
+
+test("#1916 暂停排空与过期阶段判定与仪表盘口径一致", () => {
+  const endedBase = {
+    status: "active",
+    activeCount: 0,
+    executionActiveCount: 0,
+    pendingCount: 0,
+    jobCount: 1,
+    startedAt: "2026-08-19T02:10:00.000Z",
+    endedAt: "2026-08-19T03:00:00.000Z",
+    rootStatus: "active",
+    reportStatus: null,
+    lastTerminalJobStatus: null,
+  };
+
+  assert.equal(
+    deriveTaskLifecycle({
+      activeCount: 1,
+      executionActiveCount: 0,
+      pendingCount: 1,
+      jobCount: 1,
+      startedAt: null,
+      endedAt: null,
+      executionState: "paused",
+    }).status,
+    "paused",
+  );
+  assert.equal(
+    deriveTaskLifecycle({
+      activeCount: 0,
+      executionActiveCount: 0,
+      pendingCount: 0,
+      jobCount: 0,
+      startedAt: null,
+      endedAt: null,
+      executionState: "paused",
+    }).status,
+    "paused",
+  );
+  assert.equal(
+    deriveTaskLifecycle({
+      activeCount: 1,
+      executionActiveCount: 1,
+      pendingCount: 0,
+      jobCount: 1,
+      jobs: [{ status: "waiting_human" }],
+      executionState: "pausing",
+    }).status,
+    "pausing",
+  );
+  assert.equal(
+    deriveTaskLifecycle({
+      activeCount: 3,
+      executionActiveCount: 1,
+      pendingCount: 2,
+      jobCount: 3,
+      executionState: "pausing",
+    }).status,
+    "pausing",
+  );
+  assert.equal(
+    deriveTaskLifecycle({
+      ...endedBase,
+      reportStatus: "generating",
+      lastTerminalJobStatus: "failed",
+    }).status,
+    "failed",
+  );
+  assert.equal(
+    deriveTaskLifecycle({
+      ...endedBase,
+      rootStatus: "analysis_complete",
+      reportStatus: null,
+      lastTerminalJobStatus: "succeeded",
+    }).status,
+    "unfinished",
+  );
+  assert.equal(
+    deriveTaskLifecycle({
+      ...endedBase,
+      rootStatus: "succeeded",
+      reportStatus: "pending",
+      lastTerminalJobStatus: "succeeded",
+    }).status,
+    "completed",
+  );
+  assert.equal(
+    deriveTaskLifecycle({
+      ...endedBase,
+      endedAt: null,
+      reportStatus: "generating",
+      lastTerminalJobStatus: "succeeded",
+    }).status,
+    "reporting",
+  );
+  assert.equal(
+    deriveTaskLifecycle({
+      ...endedBase,
+      endedAt: null,
+      rootStatus: "analysis_complete",
+      lastTerminalJobStatus: "succeeded",
+    }).status,
+    "analysis_complete",
+  );
+  assert.equal(
+    deriveTaskLifecycle({
+      ...endedBase,
+      reportStatus: "succeeded",
+      lastTerminalJobStatus: "succeeded",
+    }).status,
+    "completed",
+  );
+  assert.equal(
+    deriveTaskLifecycle({
+      activeCount: 1,
+      executionActiveCount: 0,
+      pendingCount: 1,
+      jobCount: 1,
+      startedAt: null,
+      endedAt: null,
+      scheduledStartAt: "2026-08-20T00:00:00.000Z",
+      executionState: "paused",
+      nowMs: Date.parse("2026-08-19T10:00:00.000+08:00"),
+    }).status,
+    "scheduled",
+  );
+  assert.equal(
+    deriveTaskLifecycle({
+      ...endedBase,
+      lastTerminalJobStatus: "cancelled",
+    }).status,
+    "idle",
+  );
+});
