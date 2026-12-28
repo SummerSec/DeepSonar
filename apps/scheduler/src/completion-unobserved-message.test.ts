@@ -621,3 +621,171 @@ test("#1938 连续 submit_hub_decision HANDLER_FAILED 不被后续 submit_plan �
   // 通过 dispatcher 分类确认返回稳定 reason（不依赖数据库）
   assert.equal(err.message.startsWith("PLATFORM_HANDLER_FAILED:"), true);
 });
+
+test("#1946 先 mark_job_done 422 invalid_done 后连续 submit_hub_decision HANDLER_FAILED + submit_plan 500 仍归类为 PLATFORM_HANDLER_FAILED", async () => {
+  const jobId = "9c3a2913-210f-411e-a424-8acc49a60147";
+  const attemptId = "7f7f4be7-5cef-4e9b-98e0-54abed27c3df";
+  const rejectedKey = "11111111-1111-4111-8111-111111111946";
+  const snapshot = { name: "hub_reason" };
+  const snapshotDigest = completionInputDigest(snapshot);
+  const receiptEventId = completionReceiptId(jobId, rejectedKey);
+  const persisted: Record<string, unknown>[] = [];
+  const diagnostics = createCompletionFailureDiagnostics({
+    jobId,
+    attemptId,
+    snapshot,
+    writer: {
+      appendNormalized: async (entry) => {
+        persisted.push(entry);
+        return persisted.length;
+      },
+    },
+    database: ((strings: TemplateStringsArray) => {
+      const text = strings.join(" ");
+      if (text.includes("FROM jobs j JOIN job_attempts a")) return Promise.resolve([{ id: jobId }]);
+      if (text.includes("FROM artifacts a JOIN events")) return Promise.resolve([{ artifacts: 0, findings: 0, facts: 1, unattributed_job_artifacts: 0 }]);
+      if (text.includes("type='control_receipt'") && text.includes("mark_job_done")) {
+        return Promise.resolve([{
+          event_id: receiptEventId,
+          created_at: new Date("2026-12-28T07:38:29.000Z"),
+          payload_json: {
+            v: 1,
+            operation: "mark_job_done",
+            idempotency_key: rejectedKey,
+            proposal_revision: 0,
+            attempt_id: attemptId,
+            snapshot_digest: snapshotDigest,
+            status: "rejected",
+            result: { statusCode: 422, body: { accepted: false, error_code: "invalid_done" } },
+          },
+        }]);
+      }
+      return Promise.resolve([]);
+    }) as never,
+  });
+
+  const baseCtx = {
+    jobId,
+    projectId: "33333333-3333-4333-8333-333333331946",
+    canvasId: "f0ffaeac-7b79-44a3-a1c6-391aed6321bc",
+    input: {},
+    eventId: "44444444-4444-4444-8444-444444441946",
+    tokenId: "55555555-5555-4555-8555-555555551946",
+    idempotencyKey: "66666666-6666-4666-8666-666666661946",
+  };
+
+  // 07:37:11 submit_hub_decision 500
+  await assert.rejects(diagnostics.wrapControlHandler(async () => {
+    throw new TypeError("first decision boom");
+  })({ ...baseCtx, operationId: "submit_hub_decision" }));
+
+  // 07:38:29 mark_job_done 422 invalid_done
+  await assert.rejects(diagnostics.wrapControlHandler(async () => {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "done rejected", {
+      statusCode: 422,
+      errorCode: "invalid_done",
+      retryable: true,
+    });
+  })({ ...baseCtx, operationId: "mark_job_done" }));
+
+  // 07:38:39 / 07:39:01 / 07:40:34 submit_hub_decision 500 x3
+  for (let i = 0; i < 3; i += 1) {
+    await assert.rejects(diagnostics.wrapControlHandler(async () => {
+      throw new TypeError("decision boom after invalid_done");
+    })({ ...baseCtx, operationId: "submit_hub_decision" }));
+  }
+
+  // 07:41:44 submit_plan 500
+  await assert.rejects(diagnostics.wrapControlHandler(async () => {
+    throw new RangeError("plan boom");
+  })({ ...baseCtx, operationId: "submit_plan" }));
+
+  await diagnostics.capture({ phase: "completion_missing", host_done_observed: false });
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0]!.failure_classification, "platform_handler_failed");
+  assert.equal(persisted[0]!.next_action, "inspect_platform_handler_failure_and_reconcile");
+  const primary = persisted[0]!.platform_handler_failure as Record<string, unknown>;
+  assert.equal(primary.operation, "submit_hub_decision");
+  assert.equal(primary.count, 4);
+
+  const err = diagnostics.missingCompletionError();
+  assert.equal((err as Error & { code?: string }).code, "PLATFORM_HANDLER_FAILED");
+  assert.match(err.message, /^PLATFORM_HANDLER_FAILED:/);
+  assert.match(err.message, /platform_handler_failure=submit_hub_decision:HANDLER_FAILED category=unknown_external_effect count=4 error_name=TypeError/);
+  assert.match(err.message, /related_handler_failures=submit_plan:HANDLER_FAILED\(1\)/);
+  assert.match(err.message, new RegExp(`prior_completion_receipt=${receiptEventId}`));
+  assert.match(err.message, /prior_completion_rejection=invalid_done/);
+  assert.doesNotMatch(err.message, /AGENT_COMPLETION_UNOBSERVED|submit_plan:UNCLASSIFIED/);
+});
+
+test("#1946 反向守卫：先 HANDLER_FAILED 后 mark_job_done 业务拒绝且无后续关键 500 时保持 AGENT_COMPLETION_UNOBSERVED", async () => {
+  const jobId = "9c3a2913-210f-411e-a424-8acc49a60148";
+  const attemptId = "7f7f4be7-5cef-4e9b-98e0-54abed27c3df";
+  const rejectedKey = "22222222-2222-4222-8222-222222221946";
+  const snapshot = { name: "hub_reason" };
+  const snapshotDigest = completionInputDigest(snapshot);
+  const receiptEventId = completionReceiptId(jobId, rejectedKey);
+  const persisted: Record<string, unknown>[] = [];
+  const diagnostics = createCompletionFailureDiagnostics({
+    jobId,
+    attemptId,
+    snapshot,
+    writer: {
+      appendNormalized: async (entry) => {
+        persisted.push(entry);
+        return persisted.length;
+      },
+    },
+    database: ((strings: TemplateStringsArray) => {
+      const text = strings.join(" ");
+      if (text.includes("FROM jobs j JOIN job_attempts a")) return Promise.resolve([{ id: jobId }]);
+      if (text.includes("FROM artifacts a JOIN events")) return Promise.resolve([{ artifacts: 0, findings: 0, facts: 1, unattributed_job_artifacts: 0 }]);
+      if (text.includes("type='control_receipt'") && text.includes("mark_job_done")) {
+        return Promise.resolve([{
+          event_id: receiptEventId,
+          created_at: new Date("2026-12-28T07:38:29.000Z"),
+          payload_json: {
+            v: 1,
+            operation: "mark_job_done",
+            idempotency_key: rejectedKey,
+            proposal_revision: 0,
+            attempt_id: attemptId,
+            snapshot_digest: snapshotDigest,
+            status: "rejected",
+            result: { statusCode: 422, body: { accepted: false, error_code: "invalid_done" } },
+          },
+        }]);
+      }
+      return Promise.resolve([]);
+    }) as never,
+  });
+
+  const baseCtx = {
+    jobId,
+    projectId: "33333333-3333-4333-8333-333333331946",
+    canvasId: "f0ffaeac-7b79-44a3-a1c6-391aed6321bc",
+    input: {},
+    eventId: "44444444-4444-4444-8444-444444441946",
+    tokenId: "55555555-5555-4555-8555-555555551946",
+    idempotencyKey: "66666666-6666-4666-8666-666666661946",
+  };
+
+  await assert.rejects(diagnostics.wrapControlHandler(async () => {
+    throw new TypeError("earlier boom");
+  })({ ...baseCtx, operationId: "submit_hub_decision" }));
+
+  await assert.rejects(diagnostics.wrapControlHandler(async () => {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "done rejected", {
+      statusCode: 422,
+      errorCode: "invalid_done",
+      retryable: true,
+    });
+  })({ ...baseCtx, operationId: "mark_job_done" }));
+
+  await diagnostics.capture({ phase: "completion_missing", host_done_observed: false });
+  assert.equal(persisted[0]!.failure_classification, undefined);
+  const err = diagnostics.missingCompletionError();
+  assert.equal((err as Error & { code?: string }).code, "AGENT_COMPLETION_UNOBSERVED");
+  assert.match(err.message, /completion_state=rejected/);
+  assert.match(err.message, /rejection_code=invalid_done/);
+});
