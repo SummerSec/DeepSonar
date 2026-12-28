@@ -786,6 +786,11 @@ test("ADR-0033 阶段 C：request_shared_asset 按需交付、幂等、RepairFee
         (${sameFindingId}, ${projectA}, ${findingJobId}, 'fp-same-finding', '同画布漏洞甲', 'high', 'confirmed', 'open'),
         (${siblingFindingId}, ${projectA}, ${findingJobId}, 'fp-sibling-finding', '同画布漏洞乙', 'medium', 'confirmed', 'open'),
         (${otherFindingId}, ${projectA}, ${otherFindingJobId}, 'fp-other-finding', '跨画布漏洞丙', 'high', 'confirmed', 'open')`;
+    await sql`INSERT INTO finding_verification_rounds(finding_id, attempt, status, proposed_verdict, final_outcome, finished_at)
+      VALUES
+        (${sameFindingId}, 1, 'confirmed', 'confirmed', 'confirmed', now()),
+        (${siblingFindingId}, 1, 'confirmed', 'confirmed', 'confirmed', now()),
+        (${otherFindingId}, 1, 'confirmed', 'confirmed', 'confirmed', now())`;
     const sameFindingAsset = await createSharedAsset({
       key: "proof/same-canvas.json",
       bytes: Buffer.from("{\"same\":true}\n"),
