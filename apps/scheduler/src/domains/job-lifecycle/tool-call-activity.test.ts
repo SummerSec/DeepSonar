@@ -64,3 +64,20 @@ test("#1304 238 对密集短调用的 completed 记录器全部发出，不复�
     "现场 238 started / 0 completed 的反例不得复现：completed 不能被节流吞掉（本用例只证明记录器发出）");
   assert.equal(queries.length, total * 2, "两相各写一次 runtime_activity");
 });
+
+test("#1951 persist_runtime_activity retries transient 40P01 conflict", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  let calls = 0;
+  const db = ((_strings: TemplateStringsArray) => {
+    calls += 1;
+    if (calls < 3) return Promise.reject(Object.assign(new Error("deadlock detected"), { code: "40P01" }));
+    return Promise.resolve([]);
+  }) as unknown as Parameters<typeof createToolCallActivityRecorder>[0]["db"];
+  (db as unknown as { json: (value: unknown) => unknown }).json = (value: unknown) => value;
+  const record = createToolCallActivityRecorder({
+    db, jobId: "job-1951", emit: () => Promise.resolve(true), scrub: (name) => name,
+  });
+  record("started", "bash", "call-1951");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(calls, 3, "瞬态 40P01 必须在有界重试后成功落库");
+});

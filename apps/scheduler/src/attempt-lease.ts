@@ -1,3 +1,5 @@
+import { withOperationConflictRetry } from "./db-conflict-retry.js";
+
 export interface AttemptLeaseOwner {
   jobId: string;
   attemptId: string;
@@ -11,21 +13,25 @@ export async function renewCurrentAttemptLease(
   ttlSec: number,
   isCurrent: () => boolean = () => true,
 ): Promise<boolean> {
-  return db.begin(async (raw) => {
-    const tx = raw as unknown as typeof db;
-    const [job] = await tx<{ id: string; status: string; sandbox_id: string | null }[]>`
-      SELECT id, status, sandbox_id FROM jobs WHERE id = ${owner.jobId} FOR NO KEY UPDATE`;
-    if (!isCurrent() || !job || job.status !== "running" || job.sandbox_id !== owner.sandboxId) return false;
-    const [attempt] = await tx<{ id: string; status: string; cancel_requested: boolean; sandbox_id: string | null }[]>`
-      SELECT id, status, cancel_requested, sandbox_id FROM job_attempts WHERE job_id = ${owner.jobId}
-      ORDER BY attempt_no DESC LIMIT 1 FOR NO KEY UPDATE`;
-    if (!isCurrent() || !attempt || attempt.id !== owner.attemptId || attempt.status !== "active"
-      || attempt.cancel_requested || attempt.sandbox_id !== owner.sandboxId) return false;
-    const updated = await tx`UPDATE jobs
-      SET lease_expires_at = clock_timestamp() + (${ttlSec} * interval '1 second'), heartbeat_at = clock_timestamp()
-      WHERE id = ${owner.jobId} AND status = 'running' AND sandbox_id = ${owner.sandboxId} RETURNING id`;
-    return updated.length === 1;
-  });
+  return withOperationConflictRetry(
+    "attempt_lease_renewal",
+    () => db.begin(async (raw) => {
+      const tx = raw as unknown as typeof db;
+      const [job] = await tx<{ id: string; status: string; sandbox_id: string | null }[]>`
+        SELECT id, status, sandbox_id FROM jobs WHERE id = ${owner.jobId} FOR NO KEY UPDATE`;
+      if (!isCurrent() || !job || job.status !== "running" || job.sandbox_id !== owner.sandboxId) return false;
+      const [attempt] = await tx<{ id: string; status: string; cancel_requested: boolean; sandbox_id: string | null }[]>`
+        SELECT id, status, cancel_requested, sandbox_id FROM job_attempts WHERE job_id = ${owner.jobId}
+        ORDER BY attempt_no DESC LIMIT 1 FOR NO KEY UPDATE`;
+      if (!isCurrent() || !attempt || attempt.id !== owner.attemptId || attempt.status !== "active"
+        || attempt.cancel_requested || attempt.sandbox_id !== owner.sandboxId) return false;
+      const updated = await tx`UPDATE jobs
+        SET lease_expires_at = clock_timestamp() + (${ttlSec} * interval '1 second'), heartbeat_at = clock_timestamp()
+        WHERE id = ${owner.jobId} AND status = 'running' AND sandbox_id = ${owner.sandboxId} RETURNING id`;
+      return updated.length === 1;
+    }),
+    { context: { jobId: owner.jobId, attemptId: owner.attemptId } },
+  );
 }
 
 /** Each run owns its stop closure. An older run never removes another registration. */
