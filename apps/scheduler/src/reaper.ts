@@ -30,6 +30,8 @@ import { triggerCompletionRecovery } from "./core.js";
 import { stopPlatformBlockedHubs } from "./domains/job-lifecycle/hub-platform-stop.js";
 import { recoverNativeStatusSummaries } from "./domains/job-lifecycle/native-status-recovery.js";
 import { onGoalDispatcherJobTerminal } from "./domains/project-goal-autopilot/index.js";
+import { revokeTrafficAuditIngestToken } from "./domains/traffic-audit/ingest-auth.js";
+import { reconcileTerminatedTrafficCaptureSessions } from "./domains/traffic-audit/store.js";
 
 /**
  * Reaper（§3.3 兜底）：调度器唯一可信的终局判定者
@@ -57,6 +59,7 @@ export type ReaperStepName =
   | "platform_blocked_hubs"
   | "post_reap_closeout"
   | "orphan_sandbox_leases"
+  | "stale_traffic_sessions"
   | "device_leases"
   | "human_nodes"
   | "native_status_recovery"
@@ -179,6 +182,7 @@ export interface ReaperDependencies {
     reason?: ReaperTerminalReason,
   ) => Promise<void>;
   releaseOrphanSandboxLeases?: typeof releaseOrphanSandboxLeases;
+  reconcileTerminatedTrafficSessions?: (opts: { reason: "reaper"; jobIds?: readonly string[] }) => Promise<number>;
   reapExpiredDeviceLeases?: typeof reapExpiredDeviceLeases;
   reapExpiredHumanNodes?: typeof reapExpiredHumanNodes;
   recoverNativeStatusSummaries?: () => Promise<void>;
@@ -367,11 +371,23 @@ function createStepRunner(now: () => number, failedSteps: ReaperStepFailure[]) {
   };
 }
 
+async function closeTerminatedTrafficSessionsForReaper(jobIds?: readonly string[]): Promise<number> {
+  const closed = await reconcileTerminatedTrafficCaptureSessions(sql, {
+    reason: "reaper",
+    ...(jobIds ? { jobIds } : {}),
+  });
+  for (const session of closed) {
+    revokeTrafficAuditIngestToken(session.attempt_id);
+  }
+  return closed.length;
+}
+
 async function processPostReapItem(
   item: PostReapWorkItem,
   deps: {
     destroySandbox: (sandboxId: string) => Promise<void>;
     cleanupSharedAssets: (jobId: string) => Promise<unknown>;
+    reconcileTrafficSessions?: (opts: { reason: "reaper"; jobIds?: readonly string[] }) => Promise<number>;
     convergeTerminalJob: (
       job: Record<string, unknown>,
       terminalStatus: ReaperTerminalStatus,
@@ -397,6 +413,11 @@ async function processPostReapItem(
     await withReaperTimeout(deps.cleanupSharedAssets(jobId), deps.cleanupTimeoutMs, `shared assets cleanup ${jobId}`).catch((e) => {
       inc("deepsonar_shared_assets_cleanup_failed_total");
       console.error(`[reaper] 共享资产卷回收失败 ${jobId}:`, e);
+    });
+  }
+  if (deps.reconcileTrafficSessions) {
+    await deps.reconcileTrafficSessions({ reason: "reaper", jobIds: [jobId] }).catch((e) => {
+      recordStepFailure(deps.now, "stale_traffic_sessions", e, deps.failedSteps);
     });
   }
   try {
@@ -596,6 +617,8 @@ export async function reapOnce(
     const destroySandbox = deps.destroySandbox ?? ((sandboxId: string) => runner.destroy({ sandboxId }));
     const cleanupSharedAssets = deps.cleanupSharedAssets
       ?? ((jobId: string) => cleanupSharedAssetsForJob({ jobId }, (assertCurrent) => sharedAssetsVolumeManager.removeForJob(jobId, undefined, assertCurrent)));
+    const reconcileTrafficSessions = deps.reconcileTerminatedTrafficSessions
+      ?? ((opts: { reason: "reaper"; jobIds?: readonly string[] }) => closeTerminatedTrafficSessionsForReaper(opts.jobIds));
     const convergeTerminalJob = deps.convergeTerminalJob ?? defaultConvergeTerminalJob;
 
     const postReapDeadline = Number.isFinite(postReapBudgetMs) && postReapBudgetMs > 0
@@ -611,6 +634,7 @@ export async function reapOnce(
       await processPostReapItem(item, {
         destroySandbox,
         cleanupSharedAssets,
+        reconcileTrafficSessions,
         convergeTerminalJob,
         markCloseoutCompleted: deps.markCloseoutCompleted,
         cleanupTimeoutMs: itemTimeoutMs,
@@ -626,6 +650,13 @@ export async function reapOnce(
       0,
     );
     if (releasedLeases > 0) console.warn(`[reaper] 回收 ${releasedLeases} 条终态/缺失 Job 的沙箱租约`);
+
+    const closedTrafficSessions = await runStep(
+      "stale_traffic_sessions",
+      () => reconcileTrafficSessions({ reason: "reaper" }),
+      0,
+    );
+    if (closedTrafficSessions > 0) console.warn(`[reaper] 补结 ${closedTrafficSessions} 个已终止任务的残留流量采集会话`);
 
     const expiredDeviceLeases = await runStep(
       "device_leases",
@@ -707,6 +738,8 @@ export function startReaper(deps: StartReaperDependencies = {}) {
   const destroySandbox = deps.destroySandbox ?? ((sandboxId: string) => runner.destroy({ sandboxId }));
   const cleanupSharedAssets = deps.cleanupSharedAssets
     ?? ((jobId: string) => cleanupSharedAssetsForJob({ jobId }, (assertCurrent) => sharedAssetsVolumeManager.removeForJob(jobId, undefined, assertCurrent)));
+  const reconcileTrafficSessions = deps.reconcileTerminatedTrafficSessions
+    ?? ((opts: { reason: "reaper"; jobIds?: readonly string[] }) => closeTerminatedTrafficSessionsForReaper(opts.jobIds));
   const convergeTerminalJob = deps.convergeTerminalJob ?? defaultConvergeTerminalJob;
   const listCloseouts = deps.listPendingCloseouts ?? (() => listPendingTerminalCloseouts(sql));
   const runRecoveryPump = deps.pumpCompletionRecoveries ?? pumpCompletionRecoveries;
@@ -774,6 +807,7 @@ export function startReaper(deps: StartReaperDependencies = {}) {
           ok = await processPostReapItem(item, {
             destroySandbox,
             cleanupSharedAssets,
+            reconcileTrafficSessions,
             convergeTerminalJob,
             markCloseoutCompleted: deps.markCloseoutCompleted,
             cleanupTimeoutMs: itemTimeoutMs,
@@ -959,6 +993,13 @@ export function startReaper(deps: StartReaperDependencies = {}) {
           0,
         );
         if (releasedLeases > 0) console.warn(`[reaper] 回收 ${releasedLeases} 条终态/缺失 Job 的沙箱租约`);
+
+        const closedTrafficSessions = await runAux(
+          "stale_traffic_sessions",
+          () => reconcileTrafficSessions({ reason: "reaper" }),
+          0,
+        );
+        if (closedTrafficSessions > 0) console.warn(`[reaper] 补结 ${closedTrafficSessions} 个已终止任务的残留流量采集会话`);
 
         const expiredDeviceLeases = await runAux(
           "device_leases",
