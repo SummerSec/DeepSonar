@@ -19,11 +19,15 @@ import {
   type PlatformApiOperationSummary,
   type SkillObservabilityClientReadEvidence,
   type SkillObservabilityCountOrUnknown,
+  type SkillObservabilityDetailsSummary,
   type SkillObservabilityFeedbackStatus,
   type SkillObservabilityFilters,
+  type SkillObservabilityLoadedSections,
   type SkillObservabilityPullStatus,
   type SkillObservabilityQueryStatus,
   type SkillObservabilityReadability,
+  type SkillObservabilitySection,
+  type SkillObservabilitySkillCounts,
   type SkillObservabilitySkillItem,
   type SkillObservabilitySummary,
   type SkillOptimizationSignal,
@@ -37,6 +41,7 @@ import {
   canReadGlobalSkillObservability,
   isBrowseQueryAudit,
   readGlobalSkillObservability,
+  readGlobalSkillObservabilityDetails,
   readLiveCatalogEntries,
   resolveSkillDisplayMeta,
   type ObservabilityCatalogEntry,
@@ -141,7 +146,56 @@ function readAuthorizedAuditSelector(
   return null;
 }
 
-function aggregatePlatformApiCalls(
+export function loadedSectionsFor(section: SkillObservabilitySection): SkillObservabilityLoadedSections {
+  switch (section) {
+    case "summary":
+      return { core: true, skill_items: false, platform_api: false };
+    case "core":
+      return { core: true, skill_items: true, platform_api: false };
+    case "details":
+      return { core: false, skill_items: false, platform_api: true };
+    case "full":
+    default:
+      return { core: true, skill_items: true, platform_api: true };
+  }
+}
+
+export function computeSkillItemCounts(
+  skillItems: readonly SkillObservabilitySkillItem[],
+): SkillObservabilitySkillCounts {
+  let pullErrorsCount = 0;
+  let unhelpfulFeedbackCount = 0;
+  let highDropOffCount = 0;
+  let unusedCount = 0;
+  for (const item of skillItems) {
+    switch (item.optimization_signal) {
+      case "pull_errors":
+        pullErrorsCount += 1;
+        break;
+      case "unhelpful_feedback":
+        unhelpfulFeedbackCount += 1;
+        break;
+      case "high_drop_off":
+        highDropOffCount += 1;
+        break;
+      case "unused_in_catalog":
+        unusedCount += 1;
+        break;
+      default:
+        break;
+    }
+  }
+  return {
+    total_count: skillItems.length,
+    attention_count: pullErrorsCount + unhelpfulFeedbackCount + highDropOffCount,
+    unused_count: unusedCount,
+    pull_errors_count: pullErrorsCount,
+    unhelpful_feedback_count: unhelpfulFeedbackCount,
+    high_drop_off_count: highDropOffCount,
+  };
+}
+
+export function aggregatePlatformApiCalls(
   auditRows: readonly ObservabilityAuditInput[],
 ): { calls: JobPlatformApiCall[]; summary: PlatformApiOperationSummary[] } {
   const calls: JobPlatformApiCall[] = [];
@@ -750,6 +804,8 @@ export function computeProjectSkillObservability(
       adopted_jobs: adoptedJobIds.size,
       unhelpful_jobs: unhelpfulJobIds.size,
     },
+    skill_counts: computeSkillItemCounts(skillItems),
+    loaded_sections: loadedSectionsFor("full"),
     skill_items: skillItems,
     platform_api_summary: platformApiSummary,
     data_notes: (() => {
@@ -990,13 +1046,16 @@ export function computeJobSkillObservability(input: {
   };
 }
 
-/** 只读加载项目级 Skill 观测统计（严格按 project_id 与筛选条件隔离）。 */
+/** 只读加载项目级 Skill 观测统计（严格按 project_id、筛选条件与 section 分节加载）。 */
 export async function readProjectSkillObservability(
   db: KnowledgeDb,
   projectId: string,
   filters: SkillObservabilityFilters = {},
 ): Promise<SkillObservabilitySummary> {
   const samplingSnapshotAt = new Date().toISOString();
+  const section: SkillObservabilitySection = filters.section === "summary" || filters.section === "core"
+    ? filters.section
+    : "full";
   const since = filters.since ?? null;
   const until = filters.until ?? null;
   const jobType = filters.job_type ?? null;
@@ -1014,7 +1073,38 @@ export async function readProjectSkillObservability(
       GROUP BY i.kind`,
     readLiveCatalogEntries(db, projectId),
     db<Array<ObservabilityJobInput>>`
-      SELECT id, type, transcript_uri, agent_snapshot_json
+      SELECT
+        id,
+        type,
+        transcript_uri,
+        jsonb_strip_nulls(jsonb_build_object(
+          'platform_tools', agent_snapshot_json->'platform_tools',
+          'project_knowledge_catalog', CASE
+            WHEN jsonb_typeof(agent_snapshot_json->'project_knowledge_catalog'->'entries') = 'array'
+            THEN jsonb_build_object(
+              'entries', COALESCE((
+                SELECT jsonb_agg(jsonb_build_object('kind', entry->'kind'))
+                FROM jsonb_array_elements(agent_snapshot_json->'project_knowledge_catalog'->'entries') AS entry
+                WHERE jsonb_typeof(entry) = 'object'
+              ), '[]'::jsonb)
+            )
+            ELSE NULL
+          END,
+          'job_skill_catalog', CASE
+            WHEN jsonb_typeof(agent_snapshot_json->'job_skill_catalog'->'sources') = 'array'
+            THEN jsonb_build_object(
+              'sources', COALESCE((
+                SELECT jsonb_agg(jsonb_build_object(
+                  'module_count', src->'module_count',
+                  'source_synced_at', src->'source_synced_at'
+                ))
+                FROM jsonb_array_elements(agent_snapshot_json->'job_skill_catalog'->'sources') AS src
+                WHERE jsonb_typeof(src) = 'object'
+              ), '[]'::jsonb)
+            )
+            ELSE NULL
+          END
+        )) AS agent_snapshot_json
       FROM jobs
       WHERE project_id = ${projectId}
         AND (${since}::timestamptz IS NULL OR created_at >= ${since}::timestamptz)
@@ -1036,7 +1126,10 @@ export async function readProjectSkillObservability(
   }
 
   const jobIds = jobs.map((job) => job.id);
-  const auditActions = [...Object.values(SKILL_AUDIT_ACTIONS), PLATFORM_API_CALLED_ACTION];
+  const includePlatformApi = section === "full";
+  const auditActions = includePlatformApi
+    ? [...Object.values(SKILL_AUDIT_ACTIONS), PLATFORM_API_CALLED_ACTION]
+    : [...Object.values(SKILL_AUDIT_ACTIONS)];
   const [usages, auditRows] = jobIds.length > 0
     ? await Promise.all([
       db<Array<ObservabilityUsageInput>>`
@@ -1073,7 +1166,7 @@ export async function readProjectSkillObservability(
     at: row.at,
   }));
 
-  return computeProjectSkillObservability({
+  const result = computeProjectSkillObservability({
     projectId,
     samplingSnapshotAt,
     filters,
@@ -1087,6 +1180,90 @@ export async function readProjectSkillObservability(
     auditEvidence,
     catalogEntries: externalCatalog.entries,
   });
+
+  if (section === "full") return result;
+  return {
+    ...result,
+    loaded_sections: loadedSectionsFor(section),
+    skill_items: section === "summary" ? [] : result.skill_items,
+    platform_api_summary: [],
+  };
+}
+
+/** 只读按需加载单个项目的平台接口调用明细（section=details）。 */
+export async function readProjectSkillObservabilityDetails(
+  db: KnowledgeDb,
+  projectId: string,
+  filters: SkillObservabilityFilters = {},
+): Promise<SkillObservabilityDetailsSummary> {
+  const samplingSnapshotAt = new Date().toISOString();
+  const since = filters.since ?? null;
+  const until = filters.until ?? null;
+  const jobType = filters.job_type ?? null;
+  const version = filters.version ?? null;
+
+  const jobs = await db<Array<{ id: string }>>`
+    SELECT id
+    FROM jobs
+    WHERE project_id = ${projectId}
+      AND (${since}::timestamptz IS NULL OR created_at >= ${since}::timestamptz)
+      AND (${until}::timestamptz IS NULL OR created_at <= ${until}::timestamptz)
+      AND (${jobType}::text IS NULL OR type = ${jobType})
+      AND (
+        ${version}::text IS NULL
+        OR agent_snapshot_json->'job_skill_catalog'->>'catalog_hash' = ${version}
+        OR agent_snapshot_json->>'platform_version' = ${version}
+        OR agent_snapshot_json->>'scheduler_version' = ${version}
+      )`;
+
+  const jobIds = jobs.map((job) => job.id);
+  const auditRows = jobIds.length > 0
+    ? await db<Array<{
+      resource_id: string | null;
+      action: string;
+      after_json: Record<string, unknown> | null;
+      result: string | null;
+      error_code: string | null;
+      at: string | Date | null;
+    }>>`
+      SELECT resource_id, action, after_json, result, error_code, at
+      FROM audit_logs
+      WHERE project_id = ${projectId}
+        AND resource_type = 'job'
+        AND resource_id = ANY(${jobIds}::text[])
+        AND action = ${PLATFORM_API_CALLED_ACTION}
+      ORDER BY at DESC
+      LIMIT 5000`
+    : [];
+
+  const auditEvidence: ObservabilityAuditInput[] = auditRows.map((row) => ({
+    job_id: row.resource_id,
+    action: row.action,
+    request_count: readAuditRequestCount(row.after_json),
+    after_json: row.after_json,
+    result: row.result,
+    error_code: row.error_code,
+    at: row.at,
+  }));
+  const { summary: platformApiSummary } = aggregatePlatformApiCalls(auditEvidence);
+  const malformedNote = formatMalformedAuditDataNote(
+    summarizeMalformedAuditRows(auditEvidence, PLATFORM_API_CALLED_ACTION, SKILL_AUDIT_ACTION_SET),
+  );
+
+  return {
+    scope: "project",
+    project_id: projectId,
+    sampling_snapshot_at: samplingSnapshotAt,
+    filters: {
+      since,
+      until,
+      version,
+      job_type: jobType,
+    },
+    loaded_sections: loadedSectionsFor("details"),
+    platform_api_summary: platformApiSummary,
+    data_notes: malformedNote ? [malformedNote] : [],
+  };
 }
 
 /** 只读加载单个 Job 的 Skill 观测摘要。 */
@@ -1200,6 +1377,9 @@ export function registerSkillObservabilityRoutes(
           });
         }
         const filters = SkillObservabilityFiltersSchema.parse(req.query ?? {});
+        if (filters.section === "details") {
+          return await readGlobalSkillObservabilityDetails(db, req.actor?.projectId ?? null, filters);
+        }
         return await readGlobalSkillObservability(db, req.actor?.projectId ?? null, filters);
       } catch (error) {
         const validation = validationHttpError(error);
@@ -1227,6 +1407,9 @@ export function registerSkillObservabilityRoutes(
             error_code: "SKILL_OBSERVABILITY_PROJECT_NOT_FOUND",
             error: "项目不存在",
           });
+        }
+        if (filters.section === "details") {
+          return await readProjectSkillObservabilityDetails(db, projectId, filters);
         }
         return await readProjectSkillObservability(db, projectId, filters);
       } catch (error) {

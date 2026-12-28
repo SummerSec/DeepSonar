@@ -395,9 +395,11 @@ trial 保留可信的 `deepsonar-control` 与专用执行 Skill，不携带评�
 
 Barry 的全局 Git Skill 源通过既有 trusted + enabled 同步机制接入，仓库公开性和维护由来源所有者管理；同步现有 Skill 不代表业务任务产生了新沉淀，本版也不自动回写 GitHub。
 
-## 业务 Skill 加载只读观测（#1850）
+## 业务 Skill 加载只读观测（#1850 / #1944）
 
-`GET /skill-observability`（全局只读跨项目聚合，需 `projects:read`，严格按 `actor.projectId` 限定可见项目集合）、`GET /projects/:id/skill-observability`（需 `projects:read` 与严格项目 scope，均支持可选 `since`、`until`、`version`、`job_type`）与 `GET /jobs/:id` 附带的只读 `skill_observability` 用于解释业务 Skill 目录范围与加载环节证据，**不改 schema、不新增强制读取或重放**：
+`GET /skill-observability`（全局只读跨项目聚合，需 `projects:read`，严格按 `actor.projectId` 限定可见项目集合）、`GET /projects/:id/skill-observability`（需 `projects:read` 与严格项目 scope，均支持可选 `since`、`until`、`version`、`job_type` 与 `section=full|summary|core|details`）与 `GET /jobs/:id` 附带的只读 `skill_observability` 用于解释业务 Skill 目录范围与加载环节证据，**不改 schema、不新增强制读取或重放**：
+
+- **服务端分节与渐进加载（#1944）**：`jobs` 查询仅投影观测所需的 `agent_snapshot_json` 子字段，全局入口先查匹配任务再按 `jobIds` 过滤 `project_knowledge_usages` 与 `audit_logs`。`section=summary` 跳过平台 API 审计与明细清单，仅返回完整统计、`funnel`、`project_summaries`、`skill_counts` 与 `loaded_sections`（`skill_items: []`、`platform_api_summary: []`）；`section=core` 跳过高频平台 API 审计并返回 `skill_items`；`section=details` 仅返回 `platform_api_summary` 与 `data_notes`（不返回虚构 `job_counts`）。首页 `DashboardSkillSummaryCard` 请求 `section=summary` 并展示 KPI 骨架与重试入口；观测工作台 `SkillObservabilityPanel` 请求 `section=core`，折叠态零明细请求，仅首次展开时按需拉取 `section=details` 并在展开区隔离明细失败与重试（`401/403` 清空整页）。
 
 - **目录范围分列与全目录种子**：分别返回 `project_skill_count`、`project_memory_count`、`external_source_count`、`external_module_count`、`snapshot_at` 与 `live_readable`（`true | false | "unknown"`）。项目 Skill 为 0 且外部来源非空时，`global_catalog_empty` 为 `false`。`DeepSonar-Builtin`（`official_catalog_version != null` 或同名来源）单独归类为 `builtin` 来源；实时目录中零拉取的条目以 `unused_in_catalog` 保留在 `skill_items` 中，避免漏报休眠 Skill。
 - **统一任务口径漏斗与双分母去重**：单项目与全局响应均返回统一 Job 口径 `funnel`（`authorized_jobs → discovered_jobs（searched_jobs / browsed_jobs） → pulled_jobs → feedback_jobs / adopted_jobs`）。观察组占比（`observed_group_pulled_jobs / observed_group_jobs`，分子严格限定在观察组交集内，`business_skill_pulled_jobs` 为全项目有业务 Skill 拉取记录的任务总数，含观察组外记录）表示有业务 Skill 拉取记录的 Job 占比，不代表失败率或采用率；归档覆盖率（`archive_covered_jobs / total_jobs`）独立分母，缺失归档不等于未读。`business_skill_dedup_records` 按 `(job_id, attempt_id, selector, content_sha256)` 去重；无请求级审计证据时 `business_skill_request_count` 为 `null`（`unknown`），绝不等同去重记录数。

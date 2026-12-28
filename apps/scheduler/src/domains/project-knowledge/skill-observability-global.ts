@@ -9,10 +9,12 @@
  */
 import type {
   GlobalSkillObservabilitySummary,
+  SkillObservabilityDetailsSummary,
   SkillObservabilityFilters,
   SkillObservabilityProjectSummary,
   SkillObservabilityPullRateBuckets,
   SkillObservabilityReadability,
+  SkillObservabilitySection,
   SkillObservabilitySkillItem,
   SkillSourceKind,
 } from "@deepsonar/shared-types";
@@ -21,12 +23,19 @@ import type { KnowledgeDb } from "./types.js";
 import {
   PLATFORM_API_CALLED_ACTION,
   SKILL_AUDIT_ACTIONS,
+  aggregatePlatformApiCalls,
   computeProjectSkillObservability,
+  computeSkillItemCounts,
+  loadedSectionsFor,
   type ObservabilityAuditInput,
   type ObservabilityJobInput,
   type ObservabilityUsageInput,
 } from "./skill-observability.js";
-import { readAuditRequestCount } from "./skill-observability-audit.js";
+import {
+  formatMalformedAuditDataNote,
+  readAuditRequestCount,
+  summarizeMalformedAuditRows,
+} from "./skill-observability-audit.js";
 
 export const BUILTIN_SKILL_SOURCE_NAME = "DeepSonar-Builtin";
 
@@ -384,6 +393,8 @@ export function computeGlobalSkillObservability(
     usage_counts: aggregate.usage_counts,
     stage_breakdown: aggregate.stage_breakdown,
     funnel: aggregate.funnel,
+    skill_counts: computeSkillItemCounts(skillItems),
+    loaded_sections: loadedSectionsFor("full"),
     project_scope_summary: {
       total_projects: input.projects.length,
       active_projects: activeProjects,
@@ -397,13 +408,16 @@ export function computeGlobalSkillObservability(
   };
 }
 
-/** 批量只读加载全局跨项目 Skill 观测统计（按 actorProjectId 严格隔离，避免 N+1）。 */
+/** 批量只读加载全局跨项目 Skill 观测统计（按 actorProjectId 严格隔离，按 section 分节查询，避免 N+1）。 */
 export async function readGlobalSkillObservability(
   db: KnowledgeDb,
   actorProjectId: string | null,
   filters: SkillObservabilityFilters = {},
 ): Promise<GlobalSkillObservabilitySummary> {
   const samplingSnapshotAt = new Date().toISOString();
+  const section: SkillObservabilitySection = filters.section === "summary" || filters.section === "core"
+    ? filters.section
+    : "full";
   const since = filters.since ?? null;
   const until = filters.until ?? null;
   const jobType = filters.job_type ?? null;
@@ -416,7 +430,7 @@ export async function readGlobalSkillObservability(
     ORDER BY created_at DESC`;
 
   if (projectRows.length === 0) {
-    return computeGlobalSkillObservability({
+    const empty = computeGlobalSkillObservability({
       samplingSnapshotAt,
       filters,
       liveReadable: true,
@@ -425,10 +439,21 @@ export async function readGlobalSkillObservability(
       globalExternalEntries: [],
       projects: [],
     });
+    return section === "full"
+      ? empty
+      : {
+        ...empty,
+        loaded_sections: loadedSectionsFor(section),
+        skill_items: [],
+        platform_api_summary: [],
+      };
   }
 
   const projectIds = projectRows.map((row) => row.id);
-  const auditActions = [...Object.values(SKILL_AUDIT_ACTIONS), PLATFORM_API_CALLED_ACTION];
+  const includePlatformApi = section === "full";
+  const auditActions = includePlatformApi
+    ? [...Object.values(SKILL_AUDIT_ACTIONS), PLATFORM_API_CALLED_ACTION]
+    : [...Object.values(SKILL_AUDIT_ACTIONS)];
 
   let liveReadable: SkillObservabilityReadability = true;
   let sourceRows: Array<{
@@ -463,7 +488,7 @@ export async function readGlobalSkillObservability(
     liveReadable = "unknown";
   }
 
-  const [knowledgeCountsRows, projectSkillItemRows, jobs, usages, auditRows] = await Promise.all([
+  const [knowledgeCountsRows, projectSkillItemRows, jobs] = await Promise.all([
     db<Array<{ project_id: string; kind: string; count: number | string }>>`
       SELECT i.project_id, i.kind, COUNT(*)::int AS count
       FROM project_knowledge_items i
@@ -489,7 +514,39 @@ export async function readGlobalSkillObservability(
         AND i.status = 'active'
         AND v.revoked_at IS NULL`,
     db<Array<ObservabilityJobInput & { project_id: string }>>`
-      SELECT id, project_id, type, transcript_uri, agent_snapshot_json
+      SELECT
+        id,
+        project_id,
+        type,
+        transcript_uri,
+        jsonb_strip_nulls(jsonb_build_object(
+          'platform_tools', agent_snapshot_json->'platform_tools',
+          'project_knowledge_catalog', CASE
+            WHEN jsonb_typeof(agent_snapshot_json->'project_knowledge_catalog'->'entries') = 'array'
+            THEN jsonb_build_object(
+              'entries', COALESCE((
+                SELECT jsonb_agg(jsonb_build_object('kind', entry->'kind'))
+                FROM jsonb_array_elements(agent_snapshot_json->'project_knowledge_catalog'->'entries') AS entry
+                WHERE jsonb_typeof(entry) = 'object'
+              ), '[]'::jsonb)
+            )
+            ELSE NULL
+          END,
+          'job_skill_catalog', CASE
+            WHEN jsonb_typeof(agent_snapshot_json->'job_skill_catalog'->'sources') = 'array'
+            THEN jsonb_build_object(
+              'sources', COALESCE((
+                SELECT jsonb_agg(jsonb_build_object(
+                  'module_count', src->'module_count',
+                  'source_synced_at', src->'source_synced_at'
+                ))
+                FROM jsonb_array_elements(agent_snapshot_json->'job_skill_catalog'->'sources') AS src
+                WHERE jsonb_typeof(src) = 'object'
+              ), '[]'::jsonb)
+            )
+            ELSE NULL
+          END
+        )) AS agent_snapshot_json
       FROM jobs
       WHERE project_id = ANY(${projectIds}::uuid[])
         AND (${since}::timestamptz IS NULL OR created_at >= ${since}::timestamptz)
@@ -501,27 +558,35 @@ export async function readGlobalSkillObservability(
           OR agent_snapshot_json->>'platform_version' = ${version}
           OR agent_snapshot_json->>'scheduler_version' = ${version}
         )`,
-    db<Array<ObservabilityUsageInput & { project_id: string }>>`
-      SELECT project_id, job_id, attempt_id, selector, content_sha256, feedback_json, created_at
-      FROM project_knowledge_usages
-      WHERE project_id = ANY(${projectIds}::uuid[])`,
-    db<Array<{
-      project_id: string;
-      resource_id: string | null;
-      action: string;
-      after_json: unknown;
-      result: string | null;
-      error_code: string | null;
-      at: string | Date | null;
-    }>>`
-      SELECT project_id, resource_id, action, after_json, result, error_code, at
-      FROM audit_logs
-      WHERE project_id = ANY(${projectIds}::uuid[])
-        AND resource_type = 'job'
-        AND action = ANY(${auditActions}::text[])
-      ORDER BY at DESC
-      LIMIT 10000`,
   ]);
+
+  const jobIds = jobs.map((job) => job.id);
+  const [usages, auditRows] = jobIds.length > 0
+    ? await Promise.all([
+      db<Array<ObservabilityUsageInput & { project_id: string }>>`
+        SELECT project_id, job_id, attempt_id, selector, content_sha256, feedback_json, created_at
+        FROM project_knowledge_usages
+        WHERE project_id = ANY(${projectIds}::uuid[])
+          AND job_id = ANY(${jobIds}::uuid[])`,
+      db<Array<{
+        project_id: string;
+        resource_id: string | null;
+        action: string;
+        after_json: unknown;
+        result: string | null;
+        error_code: string | null;
+        at: string | Date | null;
+      }>>`
+        SELECT project_id, resource_id, action, after_json, result, error_code, at
+        FROM audit_logs
+        WHERE project_id = ANY(${projectIds}::uuid[])
+          AND resource_type = 'job'
+          AND resource_id = ANY(${jobIds}::text[])
+          AND action = ANY(${auditActions}::text[])
+        ORDER BY at DESC
+        LIMIT 10000`,
+    ])
+    : [[], []];
 
   const parsedSources = sourceRows.map((row) => ({
     id: row.id,
@@ -632,7 +697,7 @@ export async function readGlobalSkillObservability(
     };
   });
 
-  return computeGlobalSkillObservability({
+  const result = computeGlobalSkillObservability({
     samplingSnapshotAt,
     filters,
     liveReadable,
@@ -641,4 +706,99 @@ export async function readGlobalSkillObservability(
     globalExternalEntries,
     projects,
   });
+
+  if (section === "full") return result;
+  return {
+    ...result,
+    loaded_sections: loadedSectionsFor(section),
+    skill_items: section === "summary" ? [] : result.skill_items,
+    platform_api_summary: [],
+  };
+}
+
+/** 只读按需加载全局可见项目范围内的平台接口调用明细（section=details）。 */
+export async function readGlobalSkillObservabilityDetails(
+  db: KnowledgeDb,
+  actorProjectId: string | null,
+  filters: SkillObservabilityFilters = {},
+): Promise<SkillObservabilityDetailsSummary> {
+  const samplingSnapshotAt = new Date().toISOString();
+  const since = filters.since ?? null;
+  const until = filters.until ?? null;
+  const jobType = filters.job_type ?? null;
+  const version = filters.version ?? null;
+
+  const projectRows = await db<Array<{ id: string }>>`
+    SELECT id
+    FROM projects
+    WHERE (${actorProjectId}::uuid IS NULL OR id = ${actorProjectId}::uuid)`;
+
+  if (projectRows.length === 0) {
+    return {
+      scope: "global",
+      sampling_snapshot_at: samplingSnapshotAt,
+      filters: { since, until, version, job_type: jobType },
+      loaded_sections: loadedSectionsFor("details"),
+      platform_api_summary: [],
+      data_notes: [],
+    };
+  }
+
+  const projectIds = projectRows.map((row) => row.id);
+  const jobs = await db<Array<{ id: string }>>`
+    SELECT id
+    FROM jobs
+    WHERE project_id = ANY(${projectIds}::uuid[])
+      AND (${since}::timestamptz IS NULL OR created_at >= ${since}::timestamptz)
+      AND (${until}::timestamptz IS NULL OR created_at <= ${until}::timestamptz)
+      AND (${jobType}::text IS NULL OR type = ${jobType})
+      AND (
+        ${version}::text IS NULL
+        OR agent_snapshot_json->'job_skill_catalog'->>'catalog_hash' = ${version}
+        OR agent_snapshot_json->>'platform_version' = ${version}
+        OR agent_snapshot_json->>'scheduler_version' = ${version}
+      )`;
+
+  const jobIds = jobs.map((job) => job.id);
+  const auditRows = jobIds.length > 0
+    ? await db<Array<{
+      resource_id: string | null;
+      action: string;
+      after_json: unknown;
+      result: string | null;
+      error_code: string | null;
+      at: string | Date | null;
+    }>>`
+      SELECT resource_id, action, after_json, result, error_code, at
+      FROM audit_logs
+      WHERE project_id = ANY(${projectIds}::uuid[])
+        AND resource_type = 'job'
+        AND resource_id = ANY(${jobIds}::text[])
+        AND action = ${PLATFORM_API_CALLED_ACTION}
+      ORDER BY at DESC
+      LIMIT 10000`
+    : [];
+
+  const auditEvidence: ObservabilityAuditInput[] = auditRows.map((row) => ({
+    job_id: row.resource_id,
+    action: row.action,
+    request_count: readAuditRequestCount(row.after_json),
+    after_json: row.after_json,
+    result: row.result,
+    error_code: row.error_code,
+    at: row.at,
+  }));
+  const { summary: platformApiSummary } = aggregatePlatformApiCalls(auditEvidence);
+  const malformedNote = formatMalformedAuditDataNote(
+    summarizeMalformedAuditRows(auditEvidence, PLATFORM_API_CALLED_ACTION, new Set(Object.values(SKILL_AUDIT_ACTIONS))),
+  );
+
+  return {
+    scope: "global",
+    sampling_snapshot_at: samplingSnapshotAt,
+    filters: { since, until, version, job_type: jobType },
+    loaded_sections: loadedSectionsFor("details"),
+    platform_api_summary: platformApiSummary,
+    data_notes: malformedNote ? [malformedNote] : [],
+  };
 }
