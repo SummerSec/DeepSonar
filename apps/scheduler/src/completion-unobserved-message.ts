@@ -79,6 +79,8 @@ export interface PlatformHandlerFailureSummary {
   repairCategory: "unknown_external_effect";
   count: number;
   errorName?: string | null;
+  /** 标记关键控制操作 HANDLER_FAILED 发生在先前的 mark_job_done 拒绝回执之后（#1946）。 */
+  occurredAfterCompletionRejection?: boolean;
 }
 
 export interface CompletionUnobservedInput {
@@ -163,6 +165,7 @@ function sanitizeHandlerFailure(
     repairCategory: "unknown_external_effect",
     count,
     ...(errorName ? { errorName } : {}),
+    ...(failure.occurredAfterCompletionRejection === true ? { occurredAfterCompletionRejection: true } : {}),
   };
 }
 
@@ -173,22 +176,26 @@ export function isPlatformCompletionBlocked(input: CompletionUnobservedInput): b
   return isPlatformCompletionBlockerCode(input.rejectionCode) || Boolean(input.completionRecovery);
 }
 
-/** #1938：无已接受完成回执且无业务拒绝，但存在平台 HANDLER_FAILED 时，归类为平台故障而非 Agent 完成缺失。 */
+/** #1938 / #1946：存在平台 HANDLER_FAILED 时优先归类为平台故障；若已有完成拒绝回执，仅当关键操作 HANDLER_FAILED 发生在拒绝之后才归类为平台故障。 */
 export function isPlatformHandlerBlocked(input: CompletionUnobservedInput): boolean {
   if (isPlatformCompletionBlocked(input)) return false;
   if (
     input.completionState === "accepted_awaiting_settlement"
     || input.completionState === "done_event_persisted"
-    || input.completionState === "rejected"
     || Boolean(input.acceptedReceiptEventId)
-    || Boolean(input.rejectedReceiptEventId)
   ) {
     return false;
   }
-  return sanitizeHandlerFailure(input.platformHandlerFailure) !== null;
+  const primary = sanitizeHandlerFailure(input.platformHandlerFailure);
+  if (!primary) return false;
+  if (input.completionState === "rejected" || Boolean(input.rejectedReceiptEventId)) {
+    return COMPLETION_CRITICAL_CONTROL_OPERATIONS.has(primary.operation)
+      && primary.occurredAfterCompletionRejection === true;
+  }
+  return true;
 }
 
-/** #1938：Control API handler 未分类 500 故障阻塞完成时的脱敏诊断文案（非 Agent 完成缺失）。 */
+/** #1938 / #1946：Control API handler 未分类 500 故障阻塞完成时的脱敏诊断文案（非 Agent 完成缺失）。 */
 export function platformHandlerBlockedMessage(input: CompletionUnobservedInput): string {
   const primary = sanitizeHandlerFailure(input.platformHandlerFailure)!;
   const head = `job=${input.jobId} attempt=${input.attemptId} diagnostic=${input.diagnostic}`;
@@ -200,7 +207,10 @@ export function platformHandlerBlockedMessage(input: CompletionUnobservedInput):
     .filter((item): item is PlatformHandlerFailureSummary => item !== null && item.operation !== primary.operation)
     .map((item) => `${item.operation}:HANDLER_FAILED(${item.count})`);
   const relatedSuffix = related.length > 0 ? ` related_handler_failures=${related.join(",")}` : "";
-  return `PLATFORM_HANDLER_FAILED: 平台 Control API handler 发生未分类故障（非 Agent 完成缺失），Agent 已按 unknown_external_effect 契约停止重试。 ${head}${stateSuffix}${primarySuffix}${relatedSuffix}。`
+  const priorReceiptSuffix = input.rejectedReceiptEventId ? ` prior_completion_receipt=${input.rejectedReceiptEventId}` : "";
+  const priorRejectionCode = safeToken(input.rejectionCode);
+  const priorRejectionSuffix = priorRejectionCode ? ` prior_completion_rejection=${priorRejectionCode}` : "";
+  return `PLATFORM_HANDLER_FAILED: 平台 Control API handler 发生未分类故障（非 Agent 完成缺失），Agent 已按 unknown_external_effect 契约停止重试。 ${head}${stateSuffix}${primarySuffix}${relatedSuffix}${priorReceiptSuffix}${priorRejectionSuffix}。`
     + "平台已保留 Agent 只读分析结果与证据；请先排查服务端 [platform-api] HANDLER_FAILED 结构化日志与原回执对账，严禁自动更换 Idempotency-Key 重放未知效果。";
 }
 

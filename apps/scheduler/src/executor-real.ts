@@ -115,6 +115,7 @@ import {
   CONTROL_INPUT_ERROR_CODES,
   ControlInputError,
   controlInputCodeForOperation,
+  controlInputRejectionFields,
   invalidControlPayload,
   invalidRole,
 } from "./control-input.js";
@@ -217,15 +218,7 @@ export function sharedAssetPublishControlError(error: unknown): ControlInputErro
 }
 
 export function controlInputRuntimeRejection(error: ControlInputError): PlatformRuntimeHandlerError {
-  return new PlatformRuntimeHandlerError("OPERATION_REJECTED", error.message, {
-    statusCode: error.retryable ? 422 : 409,
-    errorCode: error.code,
-    retryable: error.details?.accepted_terminal ? false : error.retryable,
-    ...(error.details?.accepted_terminal ? { category: "permanent_failure" as const,
-      next_action: "终态提案已接受；停止提交冲突终态，等待原提案结算并读取当前状态。" } : {}),
-    ...(error.path ? { path: error.path } : {}),
-    ...(error.details ? { details: error.details } : {}),
-  });
+  return new PlatformRuntimeHandlerError("OPERATION_REJECTED", error.message, controlInputRejectionFields(error));
 }
 
 export function buildInstructionWorkspaceFiles(instructions: string): Record<string, string> {
