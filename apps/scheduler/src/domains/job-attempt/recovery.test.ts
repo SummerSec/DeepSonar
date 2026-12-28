@@ -202,9 +202,13 @@ test("#1749 handoffJobToCompletionRecoveryWait 仅在绑定画布且存在有效
           writes.push(q);
           return [];
         }
-        if (q.startsWith("UPDATE jobs SET")) {
+        if (q.includes("UPDATE jobs SET")) {
           writes.push(q);
-          return [{ id: job, status: "waiting_human" }];
+          return [{ id: job, status: "waiting_human", prev_status: "running", project_id: project }];
+        }
+        if (q.startsWith("INSERT INTO audit_logs")) {
+          writes.push(q);
+          return [];
         }
         if (q.startsWith("UPDATE canvas_nodes")) {
           writes.push(q);
@@ -243,7 +247,8 @@ test("#1749 handoffJobToCompletionRecoveryWait 仅在绑定画布且存在有效
   });
   assert.equal(res.handedOff, true);
   assert.ok(ok.writes.some((w) => w.includes("INSERT INTO events") && w.includes("'control_receipt'")));
-  assert.ok(ok.writes.some((w) => w.startsWith("UPDATE jobs SET")));
+  assert.ok(ok.writes.some((w) => w.includes("UPDATE jobs SET")));
+  assert.ok(ok.writes.some((w) => w.includes("INSERT INTO audit_logs") && w.includes("job.status_transition")));
   assert.ok(!ok.writes.some((w) => w.includes("human_requests") || w.includes("'human'")));
 });
 

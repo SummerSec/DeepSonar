@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 110);
+INSERT INTO schema_meta (id, version) VALUES ('global', 111);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -276,6 +276,22 @@ END $$;
 CREATE TRIGGER jobs_close_human_requests AFTER UPDATE OF status ON jobs FOR EACH ROW
   WHEN (NEW.status IN ('succeeded','failed','timeout','cancelled','orphan') AND OLD.status IS DISTINCT FROM NEW.status)
   EXECUTE FUNCTION close_job_human_requests();
+
+-- Terminal job statuses (succeeded/cancelled) are immutable at the database level.
+-- Any SQL path attempting to overwrite a terminal status fails closed with 23514.
+CREATE OR REPLACE FUNCTION deepsonar_guard_job_terminal_status() RETURNS trigger AS $$
+BEGIN
+  IF OLD.status IN ('succeeded', 'cancelled') AND NEW.status IS DISTINCT FROM OLD.status THEN
+    RAISE EXCEPTION 'terminal job status % cannot transition to %', OLD.status, NEW.status
+      USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER jobs_guard_terminal_status
+  BEFORE UPDATE OF status ON jobs
+  FOR EACH ROW EXECUTE FUNCTION deepsonar_guard_job_terminal_status();
 
 -- Durable per-Job fixed-window semantic-event budgets.  Scheduler ingestion
 -- locks one row instead of scanning events; progress and terminal/control

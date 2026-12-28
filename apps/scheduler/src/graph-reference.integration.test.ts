@@ -161,15 +161,17 @@ if (!testDatabaseUrl) {
           description: "complete the batched graph reference review",
         },
       };
-      await sql`UPDATE jobs SET status = 'succeeded' WHERE parent_job_id = ${jobId}`;
+      await sql`UPDATE jobs SET status = 'succeeded' WHERE parent_job_id = ${jobId} OR id = ${jobId}`;
       // Direct core application is still an authoritative semantic ingress;
-      // keep the Hub Job running for each legal decision. Non-running late
-      // events are covered by the event-authorization integration instead of
-      // bypassing the production status guard here.
-      await sql`UPDATE jobs SET status = 'running' WHERE id = ${jobId}`;
+      // use a fresh running Hub Job for batched side-effect checks without
+      // mutating the previously succeeded jobId.
+      const batchJobId = randomUUID();
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json)
+        VALUES (${batchJobId}, ${projectId}, ${canvasId}, 'hub_reason', 'running', ${sql.json(validSnapshot)}, ${sql.json({})})`;
       await sql`
         INSERT INTO jobs (id, project_id, canvas_id, parent_job_id, type, status, agent_snapshot_json, payload_json)
-        VALUES (${randomUUID()}, ${projectId}, ${canvasId}, ${jobId}, 'review', 'succeeded', ${sql.json(validSnapshot)}, ${sql.json({})})`;
+        VALUES (${randomUUID()}, ${projectId}, ${canvasId}, ${batchJobId}, 'review', 'succeeded', ${sql.json(validSnapshot)}, ${sql.json({})})`;
       let lookupCalls = 0;
       let lookedUpIds: string[] = [];
       let batchInsertCalls = 0;
@@ -190,7 +192,7 @@ if (!testDatabaseUrl) {
         },
       };
       await sql.begin(async (rawTx) => {
-        await applySideEffects(rawTx as unknown as typeof sql, jobId, "hub_decision", completePayload, services);
+        await applySideEffects(rawTx as unknown as typeof sql, batchJobId, "hub_decision", completePayload, services);
       });
       assert.equal(lookupCalls, 1, "core should perform one batched reference lookup");
       assert.deepEqual(lookedUpIds, [factOne.id, factTwo.id], "duplicate references should be queried once");
@@ -205,7 +207,7 @@ if (!testDatabaseUrl) {
       assert.deepEqual(batchEdgeSizes, [2]);
 
       await sql.begin(async (rawTx) => {
-        await applySideEffects(rawTx as unknown as typeof sql, jobId, "hub_decision", completePayload, services);
+        await applySideEffects(rawTx as unknown as typeof sql, batchJobId, "hub_decision", completePayload, services);
       });
       assert.equal(lookupCalls, 2, "each core event should still use one batch lookup");
       assert.equal(batchInsertCalls, 2, "replay should use one batch insert");
@@ -234,7 +236,7 @@ if (!testDatabaseUrl) {
         ],
       };
       await sql.begin(async (rawTx) => {
-        await applySideEffects(rawTx as unknown as typeof sql, jobId, "hub_decision", intentsPayload, services);
+        await applySideEffects(rawTx as unknown as typeof sql, batchJobId, "hub_decision", intentsPayload, services);
       });
       assert.equal(lookupCalls, 3, "multiple intents should share one reference snapshot");
       assert.equal(batchInsertCalls, 3);
@@ -250,16 +252,16 @@ if (!testDatabaseUrl) {
       assert.equal(intentEdges, 2, "multiple intents should create one edge per unique source");
 
       await sql.begin(async (rawTx) => {
-        await applySideEffects(rawTx as unknown as typeof sql, jobId, "hub_decision", intentsPayload, services);
+        await applySideEffects(rawTx as unknown as typeof sql, batchJobId, "hub_decision", intentsPayload, services);
       });
       assert.equal(lookupCalls, 4, "duplicate intents still use one batch lookup");
       assert.equal(batchInsertCalls, 3, "duplicate intents with no new edges are a batch no-op");
 
-      await sql`UPDATE jobs SET status = 'succeeded' WHERE parent_job_id = ${jobId}`;
+      await sql`UPDATE jobs SET status = 'succeeded' WHERE parent_job_id = ${batchJobId}`;
       await sql.begin(async (rawTx) => {
         await applySideEffects(
           rawTx as unknown as typeof sql,
-          jobId,
+          batchJobId,
           "hub_decision",
           { complete: { from: [], description: "complete with an empty reference list" } },
           services,
@@ -270,10 +272,10 @@ if (!testDatabaseUrl) {
     } finally {
       await sql`DELETE FROM canvas_edges WHERE canvas_id IN (${canvasId}, ${otherCanvasId})`;
       await sql`DELETE FROM canvas_nodes WHERE canvas_id IN (${canvasId}, ${otherCanvasId})`;
-      await sql`DELETE FROM event_dedup WHERE job_id = ${jobId}`;
-      await sql`DELETE FROM events WHERE job_id = ${jobId}`;
-      await sql`DELETE FROM jobs WHERE parent_job_id = ${jobId}`;
-      await sql`DELETE FROM jobs WHERE id = ${jobId}`;
+      await sql`DELETE FROM event_dedup WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id IN (${canvasId}, ${otherCanvasId}))`;
+      await sql`DELETE FROM events WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id IN (${canvasId}, ${otherCanvasId}))`;
+      await sql`UPDATE jobs SET parent_job_id = NULL WHERE canvas_id IN (${canvasId}, ${otherCanvasId})`;
+      await sql`DELETE FROM jobs WHERE canvas_id IN (${canvasId}, ${otherCanvasId})`;
       await sql`DELETE FROM canvases WHERE id IN (${canvasId}, ${otherCanvasId})`;
       await deleteProjectsLeavingAuditShells(sql, [projectId]);
       await sql.end({ timeout: 5 });

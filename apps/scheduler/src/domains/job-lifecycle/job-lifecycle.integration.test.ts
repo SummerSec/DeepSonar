@@ -904,6 +904,125 @@ if (!testDatabaseUrl) {
         "reapExecutionTimeout must not preempt an open completion_recovery execution");
       const [guardedJobRow] = await sql`SELECT status FROM jobs WHERE id = ${guardedRecoveryJobId}`;
       assert.equal(guardedJobRow?.status, "running");
+
+      // #1950 用例 1：已完成 finalize 的 hub_reason Job 不会被任何 Reaper 误判为 orphan/timeout/stalled。
+      const { finalizeJob } = await import("../../core.js");
+      const insertHubRunningJob = async (expiredLease: boolean) => {
+        const id = randomUUID();
+        jobIds.push(id);
+        await sql`
+          INSERT INTO jobs (
+            id, project_id, canvas_id, type, status,
+            started_at, timeout_sec, lease_expires_at, heartbeat_at, agent_snapshot_json
+          ) VALUES (
+            ${id}, ${projectId}, ${canvasId}, 'hub_reason', 'running',
+            now() - interval '60 seconds', 3600,
+            ${expiredLease ? sql`now() - interval '10 seconds'` : sql`now() + interval '60 seconds'`},
+            ${expiredLease ? sql`now() - interval '20 seconds'` : sql`now()`},
+            ${sql.json(snapshot as never)}
+          )`;
+        const attempt = await createAttempt(sql, id, { agent_cli: "claude-code" });
+        await sql`
+          INSERT INTO canvas_nodes (canvas_id, node_type, job_id, title, status, body_json)
+          VALUES (${canvasId}, 'job', ${id}, 'hub-1950-fixture', 'running', ${sql.json({})})`;
+        return { id, attemptId: String(attempt.id) };
+      };
+
+      const hubDone = await insertHubRunningJob(false);
+      await sql`
+        INSERT INTO events (job_id, attempt_id, event_id, job_seq, type, payload_json)
+        VALUES
+          (${hubDone.id}, ${hubDone.attemptId}, ${randomUUID()}, 1, 'done', ${sql.json({ summary: "hub done" } as never)}),
+          (${hubDone.id}, ${hubDone.attemptId}, ${randomUUID()}, 2, 'hub_decision', ${sql.json({ decision: "continue" } as never)})`;
+      const finalizedHub = await sql.begin(async (txRaw) =>
+        finalizeJob(txRaw as unknown as Parameters<typeof finalizeJob>[0], hubDone.id, "succeeded", { summary: "hub done" }),
+      );
+      assert.equal(finalizedHub, true, "hub_reason job must finalize to succeeded");
+
+      const [hubJobAfterFinalize] = await sql`
+        SELECT status, lease_expires_at, heartbeat_at FROM jobs WHERE id = ${hubDone.id}`;
+      assert.equal(hubJobAfterFinalize?.status, "succeeded");
+      assert.equal(hubJobAfterFinalize?.lease_expires_at, null, "finalizeJob must clear lease_expires_at");
+      assert.equal(hubJobAfterFinalize?.heartbeat_at, null, "finalizeJob must clear heartbeat_at");
+      const [hubAttemptAfterFinalize] = await sql`SELECT status FROM job_attempts WHERE id = ${hubDone.attemptId}`;
+      assert.equal(hubAttemptAfterFinalize?.status, "succeeded");
+      const [hubNodeAfterFinalize] = await sql`SELECT status FROM canvas_nodes WHERE canvas_id = ${canvasId} AND job_id = ${hubDone.id}`;
+      assert.equal(hubNodeAfterFinalize?.status, "succeeded");
+      const hubAudits = await sql`
+        SELECT before_json, after_json FROM audit_logs
+        WHERE action = 'job.status_transition' AND resource_id = ${hubDone.id}
+        ORDER BY id DESC LIMIT 1`;
+      assert.equal(hubAudits.length, 1, "finalizeJob must record job.status_transition audit");
+      assert.equal((hubAudits[0]?.before_json as Record<string, unknown>).status, "running");
+      assert.equal((hubAudits[0]?.after_json as Record<string, unknown>).from_status, "running");
+      assert.equal((hubAudits[0]?.after_json as Record<string, unknown>).to_status, "succeeded");
+      assert.equal((hubAudits[0]?.after_json as Record<string, unknown>).trigger, "finalize");
+
+      // 注入已过期租约与超时时间，确认所有 Reaper 均不会改写已终态化的 Job / Attempt / 画布节点。
+      await sql`
+        UPDATE jobs
+           SET lease_expires_at = now() - interval '10 seconds',
+               started_at = now() - interval '2 hours',
+               timeout_sec = 60
+         WHERE id = ${hubDone.id}`;
+      assert.equal((await app.reapLeaseOrphans()).some((row) => String(row.id) === hubDone.id), false);
+      assert.equal((await app.reapExecutionTimeout()).some((row) => String(row.id) === hubDone.id), false);
+      assert.equal((await app.reapStalledExecution(900)).some((row) => String(row.id) === hubDone.id), false);
+      const [hubJobAfterReap] = await sql`SELECT status FROM jobs WHERE id = ${hubDone.id}`;
+      const [hubAttemptAfterReap] = await sql`SELECT status FROM job_attempts WHERE id = ${hubDone.attemptId}`;
+      const [hubNodeAfterReap] = await sql`SELECT status FROM canvas_nodes WHERE canvas_id = ${canvasId} AND job_id = ${hubDone.id}`;
+      assert.equal(hubJobAfterReap?.status, "succeeded");
+      assert.equal(hubAttemptAfterReap?.status, "succeeded");
+      assert.equal(hubNodeAfterReap?.status, "succeeded");
+
+      // #1950 用例 2：finalizeJob 与 reapLeaseOrphans 并发竞争过期 running Job 时终态必须一致。
+      const raceJob = await insertHubRunningJob(true);
+      await Promise.all([
+        sql.begin(async (txRaw) =>
+          finalizeJob(txRaw as unknown as Parameters<typeof finalizeJob>[0], raceJob.id, "succeeded", { summary: "race done" }),
+        ),
+        app.reapLeaseOrphans(),
+      ]);
+      const [raceJobRow] = await sql`SELECT status FROM jobs WHERE id = ${raceJob.id}`;
+      const [raceAttemptRow] = await sql`SELECT status FROM job_attempts WHERE id = ${raceJob.attemptId}`;
+      const [raceNodeRow] = await sql`SELECT status FROM canvas_nodes WHERE canvas_id = ${canvasId} AND job_id = ${raceJob.id}`;
+      assert.ok(
+        !(raceAttemptRow?.status === "succeeded" && raceJobRow?.status === "orphan"),
+        "concurrent finalize/reap must never produce succeeded Attempt with orphan Job",
+      );
+      if (raceJobRow?.status === "succeeded") {
+        assert.equal(raceAttemptRow?.status, "succeeded");
+        assert.equal(raceNodeRow?.status, "succeeded");
+      } else {
+        assert.equal(raceJobRow?.status, "orphan");
+        assert.equal(raceAttemptRow?.status, "orphan");
+      }
+
+      // #1950 用例 3：succeeded 终态不可通过应用层或直连 SQL 迁出（触发器拒绝 23514）。
+      assert.equal(await app.transitionJob(hubDone.id, "running"), null);
+      await assert.rejects(
+        () => sql`UPDATE jobs SET status = 'running' WHERE id = ${hubDone.id}`,
+        (err: unknown) => (err as { code?: string })?.code === "23514",
+        "jobs_guard_terminal_status trigger must reject transitions away from succeeded with 23514",
+      );
+
+      // #1950 用例 4：无 done 事件且无 succeeded Attempt 的真实过期 Job 仍会被收口为 orphan 并写入审计。
+      const genuineOrphan = await insertHubRunningJob(true);
+      const genuineReaped = await app.reapLeaseOrphans();
+      assert.equal(genuineReaped.some((row) => String(row.id) === genuineOrphan.id), true);
+      const [genuineJobRow] = await sql`SELECT status, lease_expires_at, heartbeat_at FROM jobs WHERE id = ${genuineOrphan.id}`;
+      assert.equal(genuineJobRow?.status, "orphan");
+      assert.equal(genuineJobRow?.lease_expires_at, null);
+      assert.equal(genuineJobRow?.heartbeat_at, null);
+      const orphanAudits = await sql`
+        SELECT before_json, after_json FROM audit_logs
+        WHERE action = 'job.status_transition' AND resource_id = ${genuineOrphan.id}
+        ORDER BY id DESC LIMIT 1`;
+      assert.equal(orphanAudits.length, 1, "reapLeaseOrphans must record job.status_transition audit");
+      assert.equal((orphanAudits[0]?.before_json as Record<string, unknown>).status, "running");
+      assert.equal((orphanAudits[0]?.after_json as Record<string, unknown>).to_status, "orphan");
+      assert.equal((orphanAudits[0]?.after_json as Record<string, unknown>).trigger, "reaper");
+      assert.equal((orphanAudits[0]?.after_json as Record<string, unknown>).reason, "lease_expired");
     } finally {
       await sql`DELETE FROM canvas_edges WHERE canvas_id = ${canvasId}`;
       await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;

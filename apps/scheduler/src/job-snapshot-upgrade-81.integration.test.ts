@@ -79,11 +79,13 @@ test("#1260 非空 schema 80 库升级到最新基线后保留 Job 快照，并�
       import("./domains/job-lifecycle/index.js"),
       import("./domains/platform-api/tokens.js"),
     ]);
-    // 重建要求没有活跃 Job；升级后再起一次执行，验证新表能在升级后的库上归档。
-    await legacy`UPDATE jobs SET status = 'running' WHERE id = ${jobId}`;
+    // 重建要求没有活跃 Job；升级后再新建一条运行中任务，验证新表能在升级后的库上归档。
+    const postUpgradeJobId = randomUUID();
+    await legacy`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+      VALUES (${postUpgradeJobId}, ${projectId}, ${canvasId}, 'audit', 'running', ${legacy.json(snapshot as never)})`;
     const app = createSqlJobLifecycleApplication(legacy as never);
-    await app.transitionJob(jobId, "failed");
-    const [archived] = await legacy<{ sha256: string }[]>`SELECT sha256 FROM job_snapshots WHERE job_id = ${jobId}`;
+    await app.transitionJob(postUpgradeJobId, "failed");
+    const [archived] = await legacy<{ sha256: string }[]>`SELECT sha256 FROM job_snapshots WHERE job_id = ${postUpgradeJobId}`;
     assert.equal(archived?.sha256, hashJobSnapshot(snapshot), "升级后的库必须能归档，且哈希与冻结快照一致");
   } finally {
     await legacy.end();

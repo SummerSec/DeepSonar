@@ -1627,7 +1627,9 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       assert.equal((await pump(f3)).woken, 1, "directed recovery Hub wakes once real waiting_human sibling finishes");
       const pendingDirected3 = await hubFor(f3);
       assert.equal(await recovery.pendingCompletionRecoveryClaimTarget(sql, pendingDirected3), f3.jobId);
-      await sql`UPDATE jobs SET status='waiting_human' WHERE id=${humanSiblingId}`;
+      const humanSibling2Id = randomUUID();
+      await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
+        VALUES(${humanSibling2Id},${f3.projectId},${f3.canvasId},'audit','waiting_human','{}')`;
       assert.equal(
         await recovery.pendingCompletionRecoveryClaimTarget(sql, pendingDirected3),
         null,

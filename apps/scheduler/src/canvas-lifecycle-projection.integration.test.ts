@@ -145,14 +145,17 @@ if (!testDatabaseUrl) {
         assert.equal((await listOne()).unfinished_diagnostic.kind, "unsettled_effect");
         await sql`DELETE FROM job_attempt_effects WHERE attempt_id = ${attempt.id}`;
 
-        // 失败 / 失联 / 超时 / 取消
+        // 失败 / 失联 / 超时 / 取消（保持 jobA 终态不变，另插探针行按合法状态顺序验证）
+        const jobStatusProbe = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, created_at, started_at, finished_at)
+          VALUES (${jobStatusProbe}, ${projectId}, ${canvasId}, 'audit', 'failed', '{}', '2026-08-06 01:03Z', '2026-08-06 01:03Z', '2026-08-06 01:11Z')`;
         for (const [st, expectedKind] of [
           ["failed", "interrupted"],
           ["orphan", "interrupted"],
           ["timeout", "interrupted"],
           ["cancelled", "cancelled_unreported"],
         ] as const) {
-          await sql`UPDATE jobs SET status = ${st} WHERE id = ${jobA}`;
+          await sql`UPDATE jobs SET status = ${st} WHERE id = ${jobStatusProbe}`;
           const d = (await listOne()).unfinished_diagnostic;
           assert.equal(d.kind, expectedKind);
           assert.equal(d.authorizes_retry, false);
@@ -196,9 +199,12 @@ if (!testDatabaseUrl) {
         await sql`DELETE FROM jobs WHERE id = ${jobC}`;
 
         // active_count=0 + 最后运行终止 + 报告标签仍 generating：列表与详情均不得声称仍在执行或无需处理
+        await sql`DELETE FROM jobs WHERE id = ${jobStatusProbe}`;
+        const jobFailedProbe = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, created_at, started_at, finished_at)
+          VALUES (${jobFailedProbe}, ${projectId}, ${canvasId}, 'audit', 'failed', '{}', '2026-08-06 01:03Z', '2026-08-06 01:03Z', '2026-08-06 01:11Z')`;
         await sql`INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json)
           VALUES (${canvasId}, 'report', '陈旧生成中标签', 'generating', '{}')`;
-        await sql`UPDATE jobs SET status = 'failed' WHERE id = ${jobA}`;
         for (const row of [await listOne(), await detailOne()]) {
           const d = row.unfinished_diagnostic;
           assert.equal(d.kind, "interrupted");
@@ -207,8 +213,8 @@ if (!testDatabaseUrl) {
           assert.match(d.missing_evidence ?? "", /历史标签「generating」，当前无活动运行/);
         }
 
-        // 恢复为成功并补入有效报告 -> 收口为 none
-        await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${jobA}`;
+        // 恢复为成功并补入有效报告 -> 收口为 none（移除失败探针，由原 succeeded jobA 作为最近终态）
+        await sql`DELETE FROM jobs WHERE id = ${jobFailedProbe}`;
         await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId} AND node_type = 'report'`;
         assert.equal((await listOne()).unfinished_diagnostic.kind, "succeeded_unreported");
         // 仅含待核实网关用量时：列表与详情一致剔除内部字段，不宣称账目已结清
