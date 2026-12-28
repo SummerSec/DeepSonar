@@ -231,7 +231,7 @@ test("RoleInstructionsSection GitHub diff supports Unified/Split toggle, hunk fo
   }
 });
 
-test("RoleConfigEditor hides baseline text and diff immediately when acknowledge returns 403", async () => {
+test("RoleConfigEditor hides private custom text, inherited project text, baseline, and open diff immediately when acknowledge returns 403", async () => {
   const { rootEl, cleanup } = setupDom();
   const root = createRoot(rootEl);
   const { api } = await import("../api");
@@ -249,6 +249,8 @@ test("RoleConfigEditor hides baseline text and diff immediately when acknowledge
         roleName: "hunter",
         roleKind: "role",
         isBuiltin: true,
+        projectId: "proj-1",
+        globalEffectiveInstructions: "SECRET_PROJECT_INHERITED_TEXT",
         sources: [],
         sourceDetails: {},
         credentials: [],
@@ -257,10 +259,10 @@ test("RoleConfigEditor hides baseline text and diff immediately when acknowledge
         initial: {
           id: "rc-1",
           role_name: "hunter",
-          project_id: null,
+          project_id: "proj-1",
           version: 2,
           instructions_mode: "append",
-          instructions_markdown: "",
+          instructions_markdown: "SECRET_PRIVATE_CUSTOM_DRAFT",
           builtin_instructions_markdown: "SECRET_BUILTIN_LINE_2026",
           acknowledged_builtin_markdown: "OLD_BASELINE_LINE_2025",
           builtin_instructions_sha256: "abc123",
@@ -282,15 +284,101 @@ test("RoleConfigEditor hides baseline text and diff immediately when acknowledge
         onInstructionsSynced: () => { syncedCalls += 1; },
       }));
     });
+    // 权限有效时打开差异并切换视图，草稿必须保持不丢失
+    await act(async () => { findButton(rootEl, "查看基线差异")?.click(); });
+    assert.ok(rootEl.querySelector(".role-diff-panel"));
+    await act(async () => { findButton(rootEl, "分栏视图")?.click(); });
+    assert.ok(rootEl.querySelector(".role-diff-split"));
+    await act(async () => { findButton(rootEl, "统一视图")?.click(); });
+    assert.ok(rootEl.querySelector(".role-diff-unified"));
+    const draftTextarea = rootEl.querySelector("textarea");
+    assert.equal(draftTextarea?.value, "SECRET_PRIVATE_CUSTOM_DRAFT");
+
     assert.ok(rootEl.textContent?.includes("标记已知悉"));
     await act(async () => { findButton(rootEl, "标记已知悉")?.click(); });
     assert.equal(syncedCalls, 1);
     assert.equal(rootEl.querySelector(".role-diff-panel"), null);
+    assert.equal(rootEl.querySelector("textarea"), null);
+    assert.equal(rootEl.textContent?.includes("SECRET_PRIVATE_CUSTOM_DRAFT"), false);
+    assert.equal(rootEl.textContent?.includes("SECRET_PROJECT_INHERITED_TEXT"), false);
     assert.equal(rootEl.textContent?.includes("SECRET_BUILTIN_LINE_2026"), false);
     assert.equal(rootEl.textContent?.includes("OLD_BASELINE_LINE_2025"), false);
     assert.equal(findButton(rootEl, "查看基线差异"), undefined);
+    assert.ok(rootEl.querySelector("[role='alert']"));
   } finally {
     api.acknowledgeRoleConfigBuiltin = origAck;
+    await act(async () => { root.unmount(); });
+    cleanup();
+  }
+});
+
+test("RoleConfigEditor hides private custom text, inherited project text, baseline, and open diff immediately when reset returns 401", async () => {
+  const { rootEl, cleanup } = setupDom();
+  const root = createRoot(rootEl);
+  const { api } = await import("../api");
+  const { ApiRequestError } = await import("../login-error");
+  const { RoleConfigEditor } = await import("../RoleConfigEditor");
+  const origReset = api.resetRoleConfigInstructions;
+  let syncedCalls = 0;
+  api.resetRoleConfigInstructions = async () => {
+    throw new ApiRequestError({ method: "POST", path: "/role-configs/rc-2/reset-instructions", status: 401, errorCode: "UNAUTHORIZED" });
+  };
+  try {
+    await act(async () => {
+      root.render(React.createElement(RoleConfigEditor, {
+        title: "Hunter 配置",
+        roleName: "hunter",
+        roleKind: "role",
+        isBuiltin: true,
+        projectId: "proj-1",
+        globalEffectiveInstructions: "SECRET_PROJECT_INHERITED_TEXT_401",
+        sources: [],
+        sourceDetails: {},
+        credentials: [],
+        busy: false,
+        defaultSection: "instructions",
+        initial: {
+          id: "rc-2",
+          role_name: "hunter",
+          project_id: "proj-1",
+          version: 3,
+          instructions_mode: "replace",
+          instructions_markdown: "SECRET_PRIVATE_CUSTOM_DRAFT_401",
+          builtin_instructions_markdown: "SECRET_BUILTIN_LINE_401",
+          acknowledged_builtin_markdown: "OLD_BASELINE_LINE_401",
+          builtin_instructions_sha256: "abc401",
+          builtin_baseline_status: "updated",
+          has_builtin_update: true,
+          enabled_modules: [],
+          skill_source_ids: [],
+          model: null,
+          provider: null,
+          timeout_seconds: null,
+          max_steps: null,
+          enabled_tools: [],
+          sandbox_env: {},
+          created_at: "2026-12-01T00:00:00Z",
+          updated_at: "2026-12-01T00:00:00Z",
+        } as unknown as Parameters<typeof RoleConfigEditor>[0]["initial"],
+        onSave: () => {},
+        onCancel: () => {},
+        onInstructionsSynced: () => { syncedCalls += 1; },
+      }));
+    });
+    await act(async () => { findButton(rootEl, "查看基线差异")?.click(); });
+    assert.ok(rootEl.querySelector(".role-diff-panel"));
+    await act(async () => { findButton(rootEl, "重置为内置默认")?.click(); });
+    await act(async () => { findButton(rootEl, "确认重置")?.click(); });
+    assert.equal(syncedCalls, 1);
+    assert.equal(rootEl.querySelector(".role-diff-panel"), null);
+    assert.equal(rootEl.querySelector("textarea"), null);
+    assert.equal(rootEl.textContent?.includes("SECRET_PRIVATE_CUSTOM_DRAFT_401"), false);
+    assert.equal(rootEl.textContent?.includes("SECRET_PROJECT_INHERITED_TEXT_401"), false);
+    assert.equal(rootEl.textContent?.includes("SECRET_BUILTIN_LINE_401"), false);
+    assert.equal(rootEl.textContent?.includes("OLD_BASELINE_LINE_401"), false);
+    assert.ok(rootEl.querySelector("[role='alert']"));
+  } finally {
+    api.resetRoleConfigInstructions = origReset;
     await act(async () => { root.unmount(); });
     cleanup();
   }
