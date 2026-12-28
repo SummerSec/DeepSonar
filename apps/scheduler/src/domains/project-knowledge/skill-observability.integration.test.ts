@@ -299,5 +299,49 @@ test("#1915：真实 JSONB 写入可读且历史字符串化审计保持原样�
         AND action = 'platform_api.operation_called'
         AND jsonb_typeof(after_json) = 'string'`;
     assert.equal(rawStrings.length, 1);
+
+    // 4) #1944：验证真实 PostgreSQL JSONB 投影下 section=summary|core|details 与 full 口径一致。
+    const app = Fastify();
+    app.addHook("onRequest", async (req) => {
+      req.actor = {
+        type: "api_token",
+        id: "reader-1944",
+        name: "reader-1944",
+        projectId: seeded.projectId,
+        scopes: ["projects:read"],
+      };
+    });
+    registerSkillObservabilityRoutes(app, { db: db as never });
+    try {
+      const fullRes = await app.inject({ method: "GET", url: `/projects/${seeded.projectId}/skill-observability` });
+      const summaryRes = await app.inject({ method: "GET", url: `/projects/${seeded.projectId}/skill-observability?section=summary` });
+      const coreRes = await app.inject({ method: "GET", url: `/projects/${seeded.projectId}/skill-observability?section=core` });
+      const detailsRes = await app.inject({ method: "GET", url: `/projects/${seeded.projectId}/skill-observability?section=details` });
+      assert.equal(fullRes.statusCode, 200);
+      assert.equal(summaryRes.statusCode, 200);
+      assert.equal(coreRes.statusCode, 200);
+      assert.equal(detailsRes.statusCode, 200);
+      const full = fullRes.json();
+      const summary = summaryRes.json();
+      const core = coreRes.json();
+      const details = detailsRes.json();
+      assert.deepEqual(summary.job_counts, full.job_counts);
+      assert.deepEqual(summary.skill_counts, full.skill_counts);
+      assert.deepEqual(summary.loaded_sections, { core: true, skill_items: false, platform_api: false });
+      assert.equal(summary.skill_items.length, 0);
+      assert.equal(summary.platform_api_summary.length, 0);
+      assert.deepEqual(core.loaded_sections, { core: true, skill_items: true, platform_api: false });
+      assert.deepEqual(core.skill_items, full.skill_items);
+      assert.equal(core.platform_api_summary.length, 0);
+      assert.deepEqual(details.loaded_sections, { core: false, skill_items: false, platform_api: true });
+      assert.deepEqual(details.platform_api_summary, full.platform_api_summary);
+      assert.equal("job_counts" in details, false);
+
+      const globalDetailsRes = await app.inject({ method: "GET", url: "/skill-observability?section=details" });
+      assert.equal(globalDetailsRes.statusCode, 200);
+      assert.deepEqual(globalDetailsRes.json().platform_api_summary, globalObs.platform_api_summary);
+    } finally {
+      await app.close();
+    }
   });
 });
