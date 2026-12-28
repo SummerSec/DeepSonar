@@ -256,6 +256,101 @@ async function main() {
       assert.equal(oracleSpoofed.status, "rejected", `expected oracle spoofed rejected, got ${JSON.stringify(oracleSpoofed)}`);
       assert.equal(oracleSpoofed.formal_verified, false);
 
+      // Auto-assembled finding.gate contract (#1934): must include claim/domain/domain_gate and never fail missing claim
+      const autoUnanchored = await evaluateVulnologyGate(
+        {
+          id: "smoke-auto-gate",
+          job_id: "smoke-origin-auto",
+          profile: "security.vulnerability",
+          severity: "high",
+          summary: "Confirmed impact via independent review and test",
+        },
+        [
+          {
+            node_id: "smoke-fact-auto-1",
+            finding_id: "smoke-auto-gate",
+            source_job_id: "smoke-review-auto-1",
+            job_type: "review",
+            job_status: "succeeded",
+            outcome: "supports",
+            subject_revision: "smoke-rev-auto",
+          },
+          {
+            node_id: "smoke-fact-auto-2",
+            finding_id: "smoke-auto-gate",
+            source_job_id: "smoke-test-auto-1",
+            job_type: "test",
+            job_status: "succeeded",
+            outcome: "supports",
+            subject_revision: "smoke-rev-auto",
+          },
+        ],
+        {
+          enabled: true,
+          autoRequest: true,
+          enforce: false,
+          baseDir: process.cwd(),
+          subjectRevision: "smoke-rev-auto",
+          originJobId: "smoke-origin-auto",
+          qualifiedFactIds: ["smoke-fact-auto-1", "smoke-fact-auto-2"],
+          timeoutMs: 15_000,
+        },
+      );
+      assert.equal(autoUnanchored.request_source, "host_auto_policy");
+      assert.equal(autoUnanchored.rule, "finding.gate");
+      assert.equal(
+        autoUnanchored.status,
+        "deduction_only",
+        `expected auto finding.gate deduction_only, got ${JSON.stringify(autoUnanchored)}`,
+      );
+      assert.equal(autoUnanchored.deduction_proved, true);
+      assert.equal(autoUnanchored.formal_verified, false);
+
+      const autoAnchored = await evaluateVulnologyGate(
+        {
+          id: "smoke-auto-gate",
+          job_id: "smoke-origin-auto",
+          profile: "security.vulnerability",
+          severity: "high",
+          summary: "Confirmed impact via independent review and test",
+        },
+        [
+          {
+            node_id: "smoke-fact-auto-3",
+            finding_id: "smoke-auto-gate",
+            source_job_id: "smoke-review-auto-2",
+            job_type: "review",
+            job_status: "succeeded",
+            outcome: "supports",
+            subject_revision: "smoke-rev-auto",
+            body_json: {
+              verification: {
+                sources: [{ path: ANCHOR_REL_PATH, sha256: ANCHOR_SHA256 }],
+              },
+            },
+          },
+        ],
+        {
+          enabled: true,
+          autoRequest: true,
+          enforce: false,
+          baseDir: process.cwd(),
+          subjectRevision: "smoke-rev-auto",
+          originJobId: "smoke-origin-auto",
+          qualifiedFactIds: ["smoke-fact-auto-3"],
+          authoritativeFrozenDigests: [ANCHOR_SHA256],
+          timeoutMs: 15_000,
+        },
+      );
+      assert.equal(autoAnchored.request_source, "host_auto_policy");
+      assert.equal(autoAnchored.rule, "finding.gate");
+      assert.equal(
+        autoAnchored.status,
+        "proved",
+        `expected auto finding.gate proved, got ${JSON.stringify(autoAnchored)}`,
+      );
+      assert.equal(autoAnchored.formal_verified, true);
+
       console.log(
         JSON.stringify({
           smoke: "vulnology-serve",
@@ -282,6 +377,11 @@ async function main() {
             rule: rejected.rule,
             failed_gates: rejected.failed_gates,
             elapsed_ms: rejected.elapsed_ms,
+          },
+          auto_finding_gate: {
+            unanchored_status: autoUnanchored.status,
+            anchored_status: autoAnchored.status,
+            elapsed_ms: autoAnchored.elapsed_ms,
           },
           platform_oracle_cas: {
             status: oracleProved.status,

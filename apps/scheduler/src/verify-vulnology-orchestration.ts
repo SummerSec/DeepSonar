@@ -8,6 +8,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { config } from "./config.js";
 import { sql } from "./db.js";
+import { maybeDispatchFindingReport } from "./report.js";
 import { collectEvidenceSnapshot, evaluateFindingFactGate } from "./verify.js";
 import { evidenceSignature, type EvidenceSnapshot } from "./verify-evidence-state.js";
 import type { FactFirstGateResult, VerificationStrategyDecision } from "./verify-fact-gate.js";
@@ -33,6 +34,7 @@ export type PendingObservationTarget = {
   findingId: string;
   evidenceSignature: string;
   subjectRevision: string | null;
+  dispatchFindingReport?: boolean;
 };
 
 type VulnologyTxScope = {
@@ -69,8 +71,26 @@ export async function withPrecomputedVulnologyScope<T>(
 export function enqueuePostCommitVulnologyObservation(target: PendingObservationTarget): boolean {
   const scope = precomputedVulnologyScope.getStore();
   if (!scope || !target.findingId) return false;
-  if (scope.deferredObservations.some((item) => item.findingId === target.findingId)) return true;
-  scope.deferredObservations.push(target);
+  const existing = scope.deferredObservations.find((item) => item.findingId === target.findingId);
+  if (existing) {
+    if (target.dispatchFindingReport) existing.dispatchFindingReport = true;
+    return true;
+  }
+  scope.deferredObservations.push({ ...target });
+  return true;
+}
+
+/**
+ * 若当前确认事务已登记提交后 Vulnology 观察，则将自动 Finding 报告分发延后到观察回写完成后执行，
+ * 避免 advisory 异步回写晚于报告输入冻结导致 formal_verification 为 null（#1934）。
+ */
+export function deferFindingReportUntilVulnologyObservation(findingId: string): boolean {
+  if (!findingId) return false;
+  const scope = precomputedVulnologyScope.getStore();
+  if (!scope) return false;
+  const existing = scope.deferredObservations.find((item) => item.findingId === findingId);
+  if (!existing) return false;
+  existing.dispatchFindingReport = true;
   return true;
 }
 
@@ -148,68 +168,106 @@ export async function precomputeVulnologyAuditOutsideTx(
   };
 }
 
-const pendingPostCommitVulnology = new Set<string>();
+const pendingPostCommitVulnology = new Map<string, PendingObservationTarget>();
+
+/**
+ * 执行提交后观察模式 Vulnology 审计回写，并在独立后续事务中补发被延后的自动 Finding 报告（#1934）。
+ * - 回写事务与报告分发事务严格拆分，避免持 `findings` 行锁再锁 `canvases` 造成锁序反转；
+ * - 观察失败、跳过或修订版漂移都不会回滚 Finding 确认，也不会吞掉被延后的 Finding 报告分发。
+ */
+export async function runPostCommitVulnologyObservation(
+  target: PendingObservationTarget,
+  deps: {
+    db?: typeof sql;
+    precompute?: typeof precomputeVulnologyAuditOutsideTx;
+    dispatchFindingReport?: (tx: Tx, findingId: string) => Promise<unknown>;
+  } = {},
+): Promise<{ written: boolean; reportDispatched: boolean }> {
+  const db = deps.db ?? sql;
+  const precompute = deps.precompute ?? precomputeVulnologyAuditOutsideTx;
+  const dispatchReport = deps.dispatchFindingReport ?? maybeDispatchFindingReport;
+  const { findingId } = target;
+  let written = false;
+  let reportDispatched = false;
+  try {
+    const snapshot = await precompute(db, findingId);
+    if (
+      snapshot &&
+      snapshot.audit.status !== "disabled" &&
+      snapshot.subjectRevision === target.subjectRevision &&
+      snapshot.evidenceSignature === target.evidenceSignature
+    ) {
+      await db.begin(async (txRaw) => {
+        const tx = txRaw as unknown as Tx;
+        const [finding] = await tx`SELECT * FROM findings WHERE id = ${findingId} FOR UPDATE`;
+        if (!finding) return;
+        const originJobId = (finding.job_id as string) ?? null;
+        const liveEvidence = await collectEvidenceSnapshot(tx, findingId, originJobId);
+        const { subjectRevision: liveRevision } = evaluateFindingFactGate(
+          finding as Record<string, unknown>,
+          liveEvidence,
+          originJobId,
+        );
+        const liveSignature = evidenceSignature(liveEvidence);
+        if (liveRevision !== snapshot.subjectRevision || liveSignature !== snapshot.evidenceSignature) {
+          return;
+        }
+        const rawJson = (finding.raw_json && typeof finding.raw_json === "object" && !Array.isArray(finding.raw_json)
+          ? finding.raw_json
+          : {}) as Record<string, unknown>;
+        const prevState = (rawJson.verification_state && typeof rawJson.verification_state === "object" && !Array.isArray(rawJson.verification_state)
+          ? rawJson.verification_state
+          : {}) as Record<string, unknown>;
+        const prevVuln = (prevState.vulnology && typeof prevState.vulnology === "object"
+          ? prevState.vulnology
+          : null) as Record<string, unknown> | null;
+        const existingOverride = prevState.vulnology_override ?? prevVuln?.override ?? null;
+        const mergedAudit = mergeObservationOverrideForSameRevision(
+          snapshot.audit,
+          existingOverride,
+          snapshot.subjectRevision,
+        );
+        const nextState = { ...prevState, vulnology: mergedAudit };
+        await tx`
+          UPDATE findings
+             SET raw_json = raw_json || ${tx.json({ verification_state: nextState } as never)},
+                 updated_at = now()
+           WHERE id = ${findingId}`;
+        written = true;
+      });
+    }
+  } catch (err) {
+    console.warn("[vulnology] 事务外异步补跑观察审计失败:", err instanceof Error ? err.message : String(err));
+  } finally {
+    if (target.dispatchFindingReport) {
+      try {
+        await db.begin(async (txRaw) => {
+          await dispatchReport(txRaw as unknown as Tx, findingId);
+          reportDispatched = true;
+        });
+      } catch (err) {
+        console.error(`[verify] finding ${findingId} deferred report dispatch failed:`, err);
+      }
+    }
+  }
+  return { written, reportDispatched };
+}
 
 /** 提交后异步补齐观察模式 Vulnology 审计，回写前在行锁内严格校验 subjectRevision 与 evidenceSignature。 */
 export function schedulePostCommitVulnologyObservation(target: PendingObservationTarget): void {
   const { findingId } = target;
   if (!config.vulnology.enabled || !findingId) return;
-  if (pendingPostCommitVulnology.has(findingId)) return;
-  pendingPostCommitVulnology.add(findingId);
+  const existing = pendingPostCommitVulnology.get(findingId);
+  if (existing) {
+    if (target.dispatchFindingReport) existing.dispatchFindingReport = true;
+    return;
+  }
+  const activeTarget: PendingObservationTarget = { ...target };
+  pendingPostCommitVulnology.set(findingId, activeTarget);
   const timer = setTimeout(() => {
-    void (async () => {
-      try {
-        const snapshot = await precomputeVulnologyAuditOutsideTx(sql, findingId);
-        if (!snapshot || snapshot.audit.status === "disabled") return;
-        if (
-          snapshot.subjectRevision !== target.subjectRevision ||
-          snapshot.evidenceSignature !== target.evidenceSignature
-        ) {
-          return;
-        }
-        await sql.begin(async (txRaw) => {
-          const tx = txRaw as unknown as Tx;
-          const [finding] = await tx`SELECT * FROM findings WHERE id = ${findingId} FOR UPDATE`;
-          if (!finding) return;
-          const originJobId = (finding.job_id as string) ?? null;
-          const liveEvidence = await collectEvidenceSnapshot(tx, findingId, originJobId);
-          const { subjectRevision: liveRevision } = evaluateFindingFactGate(
-            finding as Record<string, unknown>,
-            liveEvidence,
-            originJobId,
-          );
-          const liveSignature = evidenceSignature(liveEvidence);
-          if (liveRevision !== snapshot.subjectRevision || liveSignature !== snapshot.evidenceSignature) {
-            return;
-          }
-          const rawJson = (finding.raw_json && typeof finding.raw_json === "object" && !Array.isArray(finding.raw_json)
-            ? finding.raw_json
-            : {}) as Record<string, unknown>;
-          const prevState = (rawJson.verification_state && typeof rawJson.verification_state === "object" && !Array.isArray(rawJson.verification_state)
-            ? rawJson.verification_state
-            : {}) as Record<string, unknown>;
-          const prevVuln = (prevState.vulnology && typeof prevState.vulnology === "object"
-            ? prevState.vulnology
-            : null) as Record<string, unknown> | null;
-          const existingOverride = prevState.vulnology_override ?? prevVuln?.override ?? null;
-          const mergedAudit = mergeObservationOverrideForSameRevision(
-            snapshot.audit,
-            existingOverride,
-            snapshot.subjectRevision,
-          );
-          const nextState = { ...prevState, vulnology: mergedAudit };
-          await tx`
-            UPDATE findings
-               SET raw_json = raw_json || ${tx.json({ verification_state: nextState } as never)},
-                   updated_at = now()
-             WHERE id = ${findingId}`;
-        });
-      } catch (err) {
-        console.warn("[vulnology] 事务外异步补跑观察审计失败:", err instanceof Error ? err.message : String(err));
-      } finally {
-        pendingPostCommitVulnology.delete(findingId);
-      }
-    })();
+    void runPostCommitVulnologyObservation(activeTarget).finally(() => {
+      pendingPostCommitVulnology.delete(findingId);
+    });
   }, 0);
   timer.unref();
 }

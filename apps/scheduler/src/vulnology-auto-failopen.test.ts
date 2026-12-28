@@ -23,11 +23,14 @@ import {
   buildHostAutoVulnologyCandidate,
   disposeSharedVulnologyClient,
   evaluateVulnologyGate,
+  formatVulnologyCorrectionHint,
+  parseVulnologyRequest,
   preEvaluateVulnologyOutsideTx,
   resolveVulnologyEnforceMode,
   shouldVulnologyStatusBlock,
 } from "./vulnology-gate.js";
 import {
+  deferFindingReportUntilVulnologyObservation,
   enqueuePostCommitVulnologyObservation,
   mergeObservationOverrideForSameRevision,
   withPrecomputedVulnologyScope,
@@ -123,6 +126,40 @@ test("#1809 host auto-request: defaults on, assembles finding.gate or complete C
     assert.equal(audit.formal_verified, false);
     assert.equal(audit.blocking, false);
     assert.equal(strategy.ok, true);
+
+    const builtGate = buildHostAutoVulnologyCandidate(
+      { id: findingId, job_id: "job-maker", profile: "security.vulnerability", severity: "high", summary: "Impact confirmed" },
+      [
+        {
+          node_id: "fact-1",
+          finding_id: findingId,
+          source_job_id: "job-review",
+          job_type: "review",
+          job_status: "succeeded",
+          outcome: "supports",
+          subject_revision: "rev-1",
+        },
+      ],
+      { subjectRevision: "rev-1", originJobId: "job-maker" },
+    );
+    const ev = builtGate.candidate?.request?.evidence as Record<string, any>;
+    assert.equal(ev?.domain, "web");
+    assert.equal(ev?.severity, "high");
+    assert.equal(ev?.confidence, "medium");
+    assert.equal(ev?.report_policy, "program_table");
+    assert.equal(ev?.claim?.g1?.attacker_in_threat_model, true);
+    assert.equal(ev?.claim?.g2?.every_hop_reachable, true);
+    assert.equal(ev?.claim?.g3?.callee_check_ruled_out, true);
+    assert.equal(ev?.claim?.g4?.concrete_victim, true);
+    assert.equal(ev?.claim?.g5?.revision_pinned, true);
+    assert.equal(ev?.domain_gate?.scope, "in_scope");
+
+    const gateHint = formatVulnologyCorrectionHint("rejected", ["Claim.G4.no_concrete_victim"], "finding.gate", null);
+    assert.ok(gateHint && gateHint.includes('"claim"') && gateHint.includes('"domain_gate"'));
+    const exampleMatch = /参考请求格式：(\{.*\})$/u.exec(gateHint ?? "");
+    assert.ok(exampleMatch, `expected copyable finding.gate example in hint: ${gateHint}`);
+    const parsedExample = parseVulnologyRequest(JSON.parse(exampleMatch[1].replace("<64位小写hex>", "0".repeat(64))));
+    assert.ok(parsedExample, "finding.gate correction_hint example must satisfy VulnologyEvidenceRequest");
   }
 
   // 2. Independent qualified Fact with complete CWE-125 mechanism_evidence + frozen source -> host_auto_mechanism -> proved
@@ -732,12 +769,15 @@ test("#1809 audited admin review note (non-bypassing), report/prompt privacy, ou
           evidenceSignature: "sig-2",
           subjectRevision: "rev-2",
         });
+        assert.equal(deferFindingReportUntilVulnologyObservation(findingId), true);
+        assert.equal(deferFindingReportUntilVulnologyObservation("other-finding"), false);
         return "committed";
       },
       (target) => flushed.push(target),
     );
+    assert.equal(deferFindingReportUntilVulnologyObservation(findingId), false);
     assert.deepEqual(flushed, [
-      { findingId, evidenceSignature: "sig-2", subjectRevision: "rev-2" },
+      { findingId, evidenceSignature: "sig-2", subjectRevision: "rev-2", dispatchFindingReport: true },
     ]);
   }
 
@@ -1108,6 +1148,101 @@ test(
       );
       assert.equal(combined.status, "proved");
       assert.equal(combined.formal_verified, true);
+    } finally {
+      disposeSharedVulnologyClient();
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "#1934 vulnology live serve: auto-assembled finding.gate passes Lean claim contract and rejects missing impact semantically",
+  { skip: !LIVE_VULNOLOGY_CANDIDATE },
+  async () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "vulnology-auto-1934-"));
+    try {
+      const srcRel = "src/example.ts";
+      const srcPath = path.join(tmpRoot, srcRel);
+      mkdirSync(path.dirname(srcPath), { recursive: true });
+      const srcBytes = Buffer.from("export const ok = true;\n", "utf8");
+      writeFileSync(srcPath, srcBytes);
+      const srcSha = createHash("sha256").update(srcBytes).digest("hex");
+
+      const baseOpts = {
+        enabled: true,
+        autoRequest: true,
+        enforce: false,
+        bin: LIVE_VULNOLOGY_CANDIDATE!.bin,
+        oleanDir: LIVE_VULNOLOGY_CANDIDATE!.oleanDir,
+        baseDir: tmpRoot,
+        subjectRevision: "rev-1934",
+        originJobId: "job-maker-1934",
+        timeoutMs: 15_000,
+      };
+      const reviewFact = {
+        node_id: "fact-r-1934",
+        finding_id: "f-1934",
+        source_job_id: "job-review-1934",
+        job_type: "review",
+        job_status: "succeeded",
+        outcome: "supports",
+        subject_revision: "rev-1934",
+      };
+      const testFact = {
+        node_id: "fact-t-1934",
+        finding_id: "f-1934",
+        source_job_id: "job-test-1934",
+        job_type: "test",
+        job_status: "succeeded",
+        outcome: "supports",
+        subject_revision: "rev-1934",
+      };
+
+      // 1. Unanchored auto finding.gate -> deduction_only (NOT rejected for missing claim)
+      const unanchored = await evaluateVulnologyGate(
+        { id: "f-1934", job_id: "job-maker-1934", profile: "security.vulnerability", severity: "high", summary: "Impact demonstrated" },
+        [reviewFact, testFact],
+        { ...baseOpts, qualifiedFactIds: ["fact-r-1934", "fact-t-1934"] },
+      );
+      assert.equal(unanchored.request_source, "host_auto_policy");
+      assert.equal(unanchored.rule, "finding.gate");
+      assert.equal(unanchored.status, "deduction_only", `unexpected unanchored result: ${JSON.stringify(unanchored)}`);
+      assert.equal(unanchored.deduction_proved, true);
+      assert.equal(unanchored.formal_verified, false);
+
+      // 2. Anchored auto finding.gate -> proved (formal_verified=true)
+      const anchored = await evaluateVulnologyGate(
+        { id: "f-1934", job_id: "job-maker-1934", profile: "security.vulnerability", severity: "high", summary: "Impact demonstrated" },
+        [
+          {
+            ...reviewFact,
+            body_json: { verification: { sources: [{ path: srcRel, sha256: srcSha }] } },
+          },
+          testFact,
+        ],
+        { ...baseOpts, qualifiedFactIds: ["fact-r-1934", "fact-t-1934"], authoritativeFrozenDigests: [srcSha] },
+      );
+      assert.equal(anchored.status, "proved", `unexpected anchored result: ${JSON.stringify(anchored)}`);
+      assert.equal(anchored.formal_verified, true);
+
+      // 3. Missing impact -> semantic rejection (NOT missing claim) -> fixed impact -> deduction_only
+      const missingImpact = await evaluateVulnologyGate(
+        { id: "f-1934", job_id: "job-maker-1934", profile: "security.vulnerability", severity: "high", summary: "" },
+        [reviewFact, testFact],
+        { ...baseOpts, qualifiedFactIds: ["fact-r-1934", "fact-t-1934"] },
+      );
+      assert.equal(missingImpact.status, "rejected");
+      assert.ok(!String(missingImpact.error ?? "").includes("claim"), `must not fail missing claim: ${missingImpact.error}`);
+      assert.ok(missingImpact.failed_gates.length > 0, `expected semantic failed_gates: ${JSON.stringify(missingImpact)}`);
+      assert.ok(missingImpact.correction_hint?.includes('"claim"'), `expected claim example in hint: ${missingImpact.correction_hint}`);
+
+      const fixedImpact = await evaluateVulnologyGate(
+        { id: "f-1934", job_id: "job-maker-1934", profile: "security.vulnerability", severity: "high", summary: "Confirmed unauthorized read" },
+        [reviewFact, testFact],
+        { ...baseOpts, qualifiedFactIds: ["fact-r-1934", "fact-t-1934"] },
+      );
+      assert.equal(fixedImpact.status, "deduction_only");
+      assert.equal(fixedImpact.deduction_proved, true);
     } finally {
       disposeSharedVulnologyClient();
       rmSync(tmpRoot, { recursive: true, force: true });

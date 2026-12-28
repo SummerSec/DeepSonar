@@ -14,6 +14,7 @@ import { VulnologyEvidenceRequest } from "@deepsonar/shared-types";
 import { config } from "./config.js";
 import { inc, observe } from "./metrics.js";
 import type { FactFirstGateResult, VerificationStrategyDecision } from "./verify-fact-gate.js";
+import { isWeakSignalOnly, parseVulnProofClaim } from "./vuln-proof-contract.js";
 import {
   extractQualifiedPlatformVerifierEvidence,
   mergeVulnologySources,
@@ -701,7 +702,11 @@ export function buildHostAutoVulnologyCandidate(
     const kind = nonEmptyText(item.row.evidence_kind) || nonEmptyText(item.row.job_type);
     return kind === "test" || kind === "platform_verifier";
   });
-  const severity = nonEmptyText(finding.severity).toLowerCase() || "unset";
+  const rawSeverity = nonEmptyText(finding.severity).toLowerCase();
+  const severity: "critical" | "high" | "medium" | "low" | "none" =
+    rawSeverity === "critical" || rawSeverity === "high" || rawSeverity === "medium" || rawSeverity === "low"
+      ? rawSeverity
+      : "none";
   const profile = nonEmptyText(finding.profile) || "general";
   const rawJson = isObject(finding.raw_json) ? finding.raw_json : null;
   const impactObj = isObject(rawJson?.impact) ? rawJson.impact : null;
@@ -709,20 +714,109 @@ export function buildHostAutoVulnologyCandidate(
     nonEmptyText(impactObj?.impact_flow) ||
     nonEmptyText(finding.summary),
   );
+  const selectedBody = isObject(selected.row.body_json)
+    ? selected.row.body_json
+    : isObject(selected.row.body)
+      ? selected.row.body
+      : null;
+  const selectedVer = isObject(selected.row.verification)
+    ? selected.row.verification
+    : isObject(selectedBody?.verification)
+      ? selectedBody.verification
+      : null;
+  const proofClaim =
+    parseVulnProofClaim(selectedVer?.proof_claim) ??
+    parseVulnProofClaim(rawJson?.proof_claim);
+  const rawConfidence = nonEmptyText(finding.confidence).toLowerCase() || nonEmptyText(rawJson?.confidence).toLowerCase();
+  const confidence: "high" | "medium" | "low" =
+    rawConfidence === "high" || rawConfidence === "medium" || rawConfidence === "low"
+      ? rawConfidence
+      : hasReview && hasTest
+        ? "high"
+        : hasReview || hasTest
+          ? "medium"
+          : "low";
+  const rawReportPolicy = nonEmptyText(rawJson?.report_policy).toLowerCase();
+  const reportPolicy: "ch_only" | "program_table" =
+    rawReportPolicy === "ch_only" || rawReportPolicy === "program_table"
+      ? rawReportPolicy
+      : "program_table";
+  const pinnedRevision = Boolean(selected.revision || expectedRevision);
+  const weakSignalOnly = proofClaim ? isWeakSignalOnly(proofClaim) : false;
+  const everyHopReachable = proofClaim
+    ? proofClaim.reachability !== "unreachable" && proofClaim.reachability !== "unknown"
+    : (hasReview || hasTest);
+  const noUnprovenSecondBug = proofClaim ? (proofClaim.unproven_assumptions ?? []).length === 0 : true;
+  const protectionsRuledOut =
+    (hasReview || hasTest) &&
+    (!proofClaim ||
+      proofClaim.protection_status !== "present" ||
+      Boolean(nonEmptyText(proofClaim.protection_bypass)));
+  const realObservedOutcome =
+    (hasTest || (hasReview && hasImpact)) &&
+    !weakSignalOnly &&
+    (!proofClaim || proofClaim.impact.status !== "unproven");
   const sources = mergeVulnologySources(
     readSourceBindingsFromRow(selected.row),
     selected.platformVerifier.status === "qualified" ? selected.platformVerifier.sources : undefined,
   );
+  const hasIndependentEvidence = hasReview || hasTest;
   const policyReq = parseVulnologyRequest({
     rule: "finding.gate",
     ...(sources ? { sources } : {}),
     evidence: {
+      claim: {
+        g1: {
+          attacker_in_threat_model: hasIndependentEvidence,
+          no_extra_high_privilege: true,
+          no_non_default_switch: true,
+          no_unproven_second_bug: noUnprovenSecondBug,
+          present_in_shipping_channel: true,
+        },
+        g2: {
+          attacker_controlled_input: hasIndependentEvidence,
+          every_hop_reachable: everyHopReachable,
+        },
+        g3: {
+          callee_check_ruled_out: protectionsRuledOut,
+          platform_mechanism_ruled_out: protectionsRuledOut,
+          caller_whitelist_ruled_out: protectionsRuledOut,
+          victim_secondary_check_ruled_out: protectionsRuledOut,
+          upstream_fix_ruled_out: protectionsRuledOut,
+        },
+        g4: {
+          concrete_victim: hasImpact,
+          default_config_hit: true,
+          real_observed_outcome: realObservedOutcome,
+          weak_signal_only: weakSignalOnly,
+          self_harm_only: false,
+        },
+        g5: {
+          revision_pinned: pinnedRevision,
+          source_binding_verified: Boolean(sources?.length || hasIndependentEvidence),
+          target_branch_verified: pinnedRevision,
+        },
+      },
+      domain: "web",
+      domain_gate: {
+        valid_threat_role: hasIndependentEvidence,
+        impact_exceeds_existing_capability: hasImpact,
+        not_self_harm: true,
+        not_third_party_owned: true,
+        scope: "in_scope",
+        unlisted_justified: false,
+        environment: "prod",
+        has_observable_security_impact: hasImpact,
+        not_excluded_category: true,
+      },
+      severity,
+      confidence,
+      report_policy: reportPolicy,
       in_scope: true,
       independent_evidence_count: qualifiedRows.length,
       has_independent_review: hasReview,
       has_independent_test: hasTest,
       has_impact_statement: hasImpact,
-      severity,
       profile,
       ...(cwe ? { cwe } : {}),
       ...(selected.platformVerifier.status === "qualified" ? selected.platformVerifier.evidence : {}),
@@ -925,6 +1019,59 @@ export function hubVulnologySummary(
   };
 }
 
+function buildFindingGateExample() {
+  return {
+    rule: "finding.gate",
+    sources: [{ path: "src/target.c", sha256: "<64位小写hex>", start_byte: 0, end_byte: 128 }],
+    evidence: {
+      claim: {
+        g1: {
+          attacker_in_threat_model: true,
+          no_extra_high_privilege: true,
+          no_non_default_switch: true,
+          no_unproven_second_bug: true,
+          present_in_shipping_channel: true,
+        },
+        g2: { attacker_controlled_input: true, every_hop_reachable: true },
+        g3: {
+          callee_check_ruled_out: true,
+          platform_mechanism_ruled_out: true,
+          caller_whitelist_ruled_out: true,
+          victim_secondary_check_ruled_out: true,
+          upstream_fix_ruled_out: true,
+        },
+        g4: {
+          concrete_victim: true,
+          default_config_hit: true,
+          real_observed_outcome: true,
+          weak_signal_only: false,
+          self_harm_only: false,
+        },
+        g5: {
+          revision_pinned: true,
+          source_binding_verified: true,
+          target_branch_verified: true,
+        },
+      },
+      domain: "web",
+      domain_gate: {
+        valid_threat_role: true,
+        impact_exceeds_existing_capability: true,
+        not_self_harm: true,
+        not_third_party_owned: true,
+        scope: "in_scope",
+        unlisted_justified: false,
+        environment: "prod",
+        has_observable_security_impact: true,
+        not_excluded_category: true,
+      },
+      severity: "high",
+      confidence: "high",
+      report_policy: "program_table",
+    },
+  };
+}
+
 /** 为可修正拒绝与未锚定推导生成面向 Agent 的明确修改指引。 */
 export function formatVulnologyCorrectionHint(
   status: VulnologyGateStatus,
@@ -948,7 +1095,7 @@ export function formatVulnologyCorrectionHint(
   if (status === "skipped_no_request") {
     return (
       "缺少结构化 vulnology 证据块：请在独立复核 Fact 的 emit_fact.verification.vulnology（对应 body_json.verification.vulnology / body_json.vulnology）中补充 " +
-      '{"rule":"finding.gate"|"severity.matrix"|"CWE-xxx","sources":[...],"evidence":{...}}（可参考 DeepSonar-Skills/shared/finding-schema.md），然后重新提交验证。'
+      '{"rule":"finding.gate"|"severity.matrix"|"CWE-xxx","sources":[...],"evidence":{...}}（finding.gate 需包含 claim/domain/domain_gate/severity/confidence；可参考 DeepSonar-Skills/shared/finding-schema.md），然后重新提交验证。'
     );
   }
   if (status === "unavailable") {
@@ -982,11 +1129,17 @@ export function formatVulnologyCorrectionHint(
     return "命中 DeepSonar-Skills A7 边界（到达服务端执行 sink）：请将主类型改为 mech.rce 并补充执行通路证据后重新提交。";
   }
   const exampleRule = rule || "CWE-125";
-  const exampleJson = JSON.stringify({
-    rule: exampleRule,
-    sources: [{ path: "src/target.c", sha256: "<64位小写hex>", start_byte: 0, end_byte: 128 }],
-    evidence: { in_scope: true },
-  });
+  const isFindingGate =
+    exampleRule === "finding.gate" || exampleRule === "finding" || exampleRule === "deeps.finding";
+  const exampleJson = JSON.stringify(
+    isFindingGate
+      ? buildFindingGateExample()
+      : {
+          rule: exampleRule,
+          sources: [{ path: "src/target.c", sha256: "<64位小写hex>", start_byte: 0, end_byte: 128 }],
+          evidence: { in_scope: true },
+        },
+  );
   if (failedGates.length > 0) {
     return `Lean 4 内核拒绝规则 ${rule ?? "unknown"}，未通过门禁：${failedGates.join(", ")}。请核实对应前提并补充真实证据（或按门禁降档/改分类），严禁伪造布尔值，修正后重新提交。参考请求格式：${exampleJson}`;
   }

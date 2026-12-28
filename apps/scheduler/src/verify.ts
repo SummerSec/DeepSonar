@@ -57,7 +57,7 @@ import {
   type VerifySettleTerminal,
 } from "./verify-terminal.js";
 import { hubVulnologySummary } from "./vulnology-gate.js";
-import { applyVulnologyInVerifyTx, precomputeVulnologyAuditOutsideTx, withPrecomputedVulnologyScope, type PrecomputedVulnologySnapshot } from "./verify-vulnology-orchestration.js";
+import { applyVulnologyInVerifyTx, deferFindingReportUntilVulnologyObservation, precomputeVulnologyAuditOutsideTx, withPrecomputedVulnologyScope, type PrecomputedVulnologySnapshot } from "./verify-vulnology-orchestration.js";
 import {
   evidenceSignature,
   verificationState,
@@ -378,6 +378,15 @@ export function evaluateFindingFactGate(
   return { gate, subjectRevision, strategy };
 }
 
+async function dispatchOrDeferFindingReport(tx: Tx, findingId: string): Promise<void> {
+  if (deferFindingReportUntilVulnologyObservation(findingId)) return;
+  try {
+    await (tx as SavepointTx).savepoint((reportTx) => maybeDispatchFindingReport(reportTx, findingId));
+  } catch (error) {
+    console.error(`[verify] finding ${findingId} report dispatch failed:`, error);
+  }
+}
+
 async function confirmFindingFromFacts(
   tx: Tx,
   opts: {
@@ -464,11 +473,7 @@ async function confirmFindingFromFacts(
       UPDATE canvas_nodes SET status = 'confirmed', updated_at = now()
       WHERE id = ${opts.finding.node_id as string}`;
   }
-  try {
-    await (tx as SavepointTx).savepoint((reportTx) => maybeDispatchFindingReport(reportTx, findingId));
-  } catch (error) {
-    console.error(`[verify] finding ${findingId} report dispatch failed:`, error);
-  }
+  await dispatchOrDeferFindingReport(tx, findingId);
 }
 
 /** 创建下一轮 verify_finding（幂等：已有活跃 verify 则跳过）。 */
@@ -1182,13 +1187,7 @@ export async function closeVerifyRound(
     await setFindingStatus(tx, findingId, "confirmed", finding.node_id as string | null, "confirmed");
     // A report is a read-only derivative. Dispatch failures must never roll
     // back the technical confirmation or block the Verify state machine.
-    try {
-      await (tx as SavepointTx).savepoint((reportTx) =>
-        maybeDispatchFindingReport(reportTx, findingId)
-      );
-    } catch (error) {
-      console.error(`[verify] finding ${findingId} report dispatch failed:`, error);
-    }
+    await dispatchOrDeferFindingReport(tx, findingId);
     return {
       outcome: "confirmed",
       forceHub: true,
