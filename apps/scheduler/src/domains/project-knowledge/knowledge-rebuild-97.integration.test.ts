@@ -297,6 +297,10 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
     ]);
     assert.deepEqual(preview.plan.newTables, [
       "shared_asset_usages",
+      "runtime_image_tool_usage_runs",
+      "runtime_image_tool_usages",
+      "runtime_image_tool_requests",
+      "runtime_image_tool_request_votes",
       "project_knowledge_human_reviews",
       "project_goal_rounds",
       "project_goal_revisions",

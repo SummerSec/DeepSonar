@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { ControlInputError } from "../../control-input.js";
+import { deleteProjectsLeavingAuditShells } from "../../test-project-teardown.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -199,7 +200,7 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM jobs WHERE id IN (${jobA1}, ${jobA2}, ${jobB1})`;
       await sql`DELETE FROM canvases WHERE id IN (${canvasA}, ${canvasB})`;
       await sql`DELETE FROM runtime_images WHERE id = ${imageId}`;
-      await sql`DELETE FROM projects WHERE id IN (${projectA}, ${projectB})`;
+      await deleteProjectsLeavingAuditShells(sql, [projectA, projectB]);
     }
   });
 }
