@@ -223,6 +223,7 @@ export function HumanMessageComposer({
                 detailError={canvasDetailFailed ? matchingIntervention.detailError : showCurrentRequest ? request.error : matchingIntervention?.detailError}
                 subjectKind={currentPayload ? (currentPayload.subject?.type === "platform_blocker" ? currentPayload.subject.kind : null)
                   : matchingIntervention ? humanInterventionSubjectKind(matchingIntervention.node) : null}
+                defaultOpen={!hasValidOpenUIForm}
                 onRetry={showCurrentRequest ? retryRequest : onRetryIntervention}
               />
             </section>

@@ -865,3 +865,163 @@ test("TaskGroupChat 仅填写结构化表单时遇到请求版本变更会触发
     expected_revision: 4,
   });
 });
+
+test("parseStructuredOptions 与 buildHumanRequestBriefOpenUI 支持字母/数字选项识别、普通句不误切与无 guidance 降级", async () => {
+  const {
+    buildHumanRequestBriefOpenUI,
+    parseStructuredOptions,
+    validateHumanRequestBriefOpenUISource,
+  } = await import("./components/openui-human/human-request-brief-openui.js");
+
+  const screenshotGuidance = {
+    question: "人工已拒绝提供测试账号会话凭据；是否接受无会话下的有界受阻结果作为最终交付，或改由人工手工执行三传统面测试并回传证据？",
+    required_action: "二选一： A) 回复接受有界受阻结果，Hub 将以已实测的匿名反射点阳性结果与 CSRF/IDOR 受阻记录收口； B) 用两个自建 @bugcrowdninja.com 账号在允许列表主机上手工执行 XSS（canary 回显+无害执行标记）、CSRF（双账号交叉+可回滚）、IDOR（A id 在 B 会话读写）测试，按每条含主机/参数/完整请求/响应命中片段/阴性对照/影响/复现步骤回传证据，Hub 再派发补证。",
+    reply_instructions: "按“结果：接受有界受阻 / 提供手工证据；证据：见附件或引用编号”回复；选择提供证据时按上述七要素格式回传，不要发送 cookie、令牌或密码明文。",
+    after_reply: "选 A 将以有界受阻记录收口；选 B 收到证据后复核并派发补证。",
+  };
+
+  const parsedLetters = parseStructuredOptions(screenshotGuidance.required_action);
+  assert.ok(parsedLetters);
+  assert.equal(parsedLetters.lead, "二选一");
+  assert.equal(parsedLetters.options.length, 2);
+  assert.equal(parsedLetters.options[0]!.key, "A");
+  assert.equal(parsedLetters.options[1]!.key, "B");
+  assert.match(parsedLetters.options[0]!.text, /回复接受有界受阻结果/);
+  assert.match(parsedLetters.options[1]!.text, /Hub 再派发补证/);
+
+  const briefSource = buildHumanRequestBriefOpenUI({
+    reason: "人工已拒绝提供测试账号会话凭据。",
+    guidance: screenshotGuidance,
+    subjectKind: "business_decision",
+  });
+  assert.equal(validateHumanRequestBriefOpenUISource(briefSource).ok, true);
+  assert.match(briefSource, /BriefOptions\(/);
+  assert.match(briefSource, /业务决定 · 未经核验/);
+
+  const parsedDigits = parseStructuredOptions("请按顺序确认：1) 核对授权范围并确认目标主机；2) 准备受管引用名称供测试环境调用。");
+  assert.ok(parsedDigits);
+  assert.equal(parsedDigits.options.length, 2);
+  assert.equal(parsedDigits.options[0]!.key, "1");
+  assert.equal(parsedDigits.options[1]!.key, "2");
+
+  assert.equal(parseStructuredOptions("请核对测试资产与本次验证范围是否一致（参考 v1.2 文档）。"), null);
+
+  const fallbackBrief = buildHumanRequestBriefOpenUI({
+    reason: "缺少授权确认。",
+    guidance: null,
+    subjectKind: null,
+  });
+  assert.equal(validateHumanRequestBriefOpenUISource(fallbackBrief).ok, true);
+  assert.match(fallbackBrief, /缺少授权确认/);
+});
+
+test("OpenUIHumanRequestBriefRenderer 严格零交互标签且纯文本渲染不可信 URL", async (t) => {
+  const { container, root } = await renderRoot(t);
+  const { OpenUIHumanRequestBriefRenderer } = await import(
+    "./components/openui-human/OpenUIHumanRequestBriefRenderer.js"
+  );
+  const untrustedUrl = "https://example.invalid/config";
+  await act(async () => {
+    root.render(createElement(OpenUIHumanRequestBriefRenderer, {
+      reason: `来源文本含 [伪链接](${untrustedUrl}) 与 <script>alert(1)</script>`,
+      guidance: {
+        question: `请核实 ${untrustedUrl} 是否属于授权范围？`,
+        required_action: `A) 确认不在范围内；B) 参考 ${untrustedUrl} 提交受管引用。`,
+        reply_instructions: "不要发送密码、令牌或 Cookie 明文。",
+        after_reply: "收到回复后按原权限继续。",
+      },
+      subjectKind: "business_decision",
+    }));
+  });
+  assert.equal(container.querySelectorAll("a, button, input, textarea, form").length, 0);
+  assert.ok(container.textContent?.includes(untrustedUrl));
+  assert.ok(container.textContent?.includes("伪链接"));
+  assert.ok(container.textContent?.includes("建议回复方式"));
+  assert.ok(container.textContent?.includes("回复后计划"));
+  assert.equal(container.querySelectorAll("script").length, 0);
+});
+
+test("HumanInterventionBanner 单条扩宽且无表单时一次展开即可阅读 OpenUI 简报，有表单时表单优先且原文默认折叠", async (t) => {
+  const { container, root } = await renderRoot(t);
+  const { HumanInterventionBanner } = await import("./HumanInterventionBanner.js");
+  const { useState } = await import("react");
+
+  const businessGuidance = {
+    question: "是否接受无会话条件下的有界受阻结果作为交付？",
+    required_action: "二选一： A) 接受有界受阻结果并按已实测范围收口； B) 人工补充脱敏验证证据引用。",
+    reply_instructions: "按“结果：接受 / 提供证据”回复，不要发送明文凭据。",
+    after_reply: "选 A 直接收口；选 B 收到引用后复核。",
+  };
+
+  function makeItem(id: string, openuiForm?: string | null) {
+    return {
+      node: {
+        id,
+        title: "业务决定",
+        status: "waiting_human",
+        node_type: "human",
+        job_id: "job-1",
+        body_json: { subject: { type: "platform_blocker", kind: "business_decision" } },
+      },
+      reason: "人工未提供测试会话。",
+      guidance: businessGuidance,
+      guidanceStatus: "available" as const,
+      detailStatus: "loaded" as const,
+      detailVersionMatches: true,
+      pending: true,
+      jobId: "job-1",
+      openuiForm: openuiForm ?? null,
+    } as never;
+  }
+
+  function Harness({ items }: { items: readonly never[] }) {
+    const [prefs, setPrefs] = useState({
+      hideProcessed: true,
+      bannerCollapsed: false,
+      expandedIds: [] as string[],
+      repliedIds: [] as string[],
+      hiddenIds: [] as string[],
+      messagesCollapsed: false,
+    });
+    return createElement(HumanInterventionBanner, {
+      items,
+      prefs,
+      onPrefsChange: setPrefs,
+      onReply: () => {},
+      onIgnore: () => {},
+      onOpenFinding: () => {},
+      onOpenJob: () => {},
+    });
+  }
+
+  await act(async () => {
+    root.render(createElement(Harness, { items: [makeItem("h-no-form", null)] }));
+  });
+  const card = container.querySelector(".openui-human-card") as HTMLElement;
+  assert.ok(card.className.includes("max-w-[960px]"));
+  assert.doesNotMatch(card.className, /max-w-\[460px\]/);
+
+  const toggleBtn = [...container.querySelectorAll<HTMLButtonElement>("button")]
+    .find((b) => b.textContent?.includes("查看请求"))!;
+  await act(async () => { toggleBtn.click(); });
+
+  const scrollBox = container.querySelector(".overflow-y-auto") as HTMLElement;
+  assert.ok(scrollBox.className.includes("max-h-[min(56vh,520px)]"));
+  const openDetails = container.querySelector("details") as HTMLDetailsElement;
+  assert.equal(openDetails.hasAttribute("open"), true);
+  assert.match(container.textContent ?? "", /建议回复方式/);
+  assert.match(container.textContent ?? "", /回复后计划/);
+  assert.match(container.textContent ?? "", /接受有界受阻结果/);
+
+  await act(async () => {
+    root.render(createElement(Harness, { items: [makeItem("h-with-form", VALID_OPENUI_FORM)] }));
+  });
+  const toggleBtn2 = [...container.querySelectorAll<HTMLButtonElement>("button")]
+    .find((b) => b.textContent?.includes("查看请求"))!;
+  await act(async () => { toggleBtn2.click(); });
+
+  const detailsWithForm = container.querySelector("details") as HTMLDetailsElement;
+  assert.equal(detailsWithForm.hasAttribute("open"), false);
+  const textOrder = container.textContent ?? "";
+  assert.ok(textOrder.indexOf("确认出站 SSRF 验证范围") < textOrder.indexOf("查看请求原文（未经核验）"));
+});
