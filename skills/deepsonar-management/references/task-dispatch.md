@@ -9,6 +9,21 @@
 一次任务 = 一个画布（`tasks create <projectId> --title ... --content ...`）。`content` 是任务说明，不是执行凭据：
 写全说明不等于具备执行条件，口头授权也不等于平台已授权（权限上限见 [`permissions.md`](permissions.md)）。
 
+## 目标驱动（`goal set` / `goal new-round`）与单次任务（`tasks create`）选型
+
+| 场景 | 选用入口 | 说明 |
+| --- | --- | --- |
+| 已有明确单次范围、单条状态链或单点复测 | `tasks create <projectId>` | 一次创建一张画布；长说明可用 `--content @task.md` |
+| 需要持续围绕一个可验收的项目目标多轮推进 | `goal set` / `goal new-round` | 由 `goal_dispatcher` 按目标与槽位确定性评估提案新任务，调度器内核行锁核验建单 |
+
+编写项目目标时遵守以下要求：
+
+- 支持多行 Markdown/纯文本（1–4000 字符），长目标推荐通过 `--goal @goal.md` 提交，不要在命令行拼接超长转义字符串。
+- 必须写明可判定的验收口径、资产范围与排除项；严禁写入明文密码、Token 或 Cookie。
+- `--max-dispatch` 范围 `1–5`（首次默认 `1`），仅控制单次唤醒最大提案数，不得替代项目并发上限。
+- 生命周期操作：用 `goal get <projectId>` 查看当前轮次、评估结果与（具备 `findings:read` 时的）`findings_summary` / `recent_confirmed_findings`；用 `goal state <projectId> --action pause|resume|recheck` 暂停/恢复/重评（暂停不影响在途任务）；用 `goal message <projectId> --body @reply.md` 补充人工指引（开启态下会触发 `human_replied` 唤醒重评）。
+- 上一轮已达成或需要切换目标方向时，使用 `goal new-round <projectId>` 开启新一轮并保留历史轮次只读。
+
 ## 0. 请求到可提交说明：按顺序执行
 
 本节是管理 Skill 必须执行的语义复核，不替代平台鉴权、冻结快照或 Verify；第 3、4 节另说明已接入 API 的可选结构化契约门禁。

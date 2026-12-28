@@ -1,6 +1,6 @@
 ---
 name: deepsonar-management
-description: 通过 DeepSonar API 管理调度平台：先拉 OpenAPI/schema 再操作；项目、standard/compose/定时任务、Job 生命周期，画布 Fact/广播/人工消息、Finding/报告，RoleConfig、Provider、Skill 模块源、凭据、运行时镜像市场与平台导入导出。创建、拆分或重新下发平台任务前必须使用；普通仓库代码工作不套业务模板。当需要以程序化方式操作 DeepSonar 时使用。
+description: 通过 DeepSonar API 管理调度平台：先拉 OpenAPI/schema 再操作；项目、standard/compose/定时任务、项目目标驱动（goal_dispatcher）、只读交付摘要、Job 生命周期，画布 Fact/广播/人工消息、Finding/OpenUI 与离线 HTML 报告，RoleConfig、Provider、Skill 模块源、凭据、运行时镜像市场与平台导入导出。创建、拆分或重新下发平台任务前必须使用；普通仓库代码工作不套业务模板。当需要以程序化方式操作 DeepSonar 时使用。
 ---
 
 # DeepSonar Management
@@ -33,8 +33,9 @@ python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" schema markdown   # GET /s
 | 命令组 | 主要用途 |
 | --- | --- |
 | `health` / `schema` / `readiness` | 健康检查、拉取运行时契约、核对全局与项目就绪状态 |
-| `projects` / `tasks` / `canvases` | 项目与任务画布创建、定时、暂停、启动、重试 |
-| `jobs` / `facts` / `messages` / `findings` / `reports` | Job 观测与控制、Fact 复核、人工消息、Finding 处置与报告导出 |
+| `projects` / `tasks` / `goal` / `canvases` | 项目与任务画布创建、定时、暂停、启动、重试，以及项目目标驱动配置 |
+| `delivery` | 只读交付基线核对摘要（全局或单项目，零写操作） |
+| `jobs` / `facts` / `messages` / `findings` / `reports` | Job 观测与控制、Fact 复核、人工消息、Finding 处置与报告导出（含 `markdown` / `sarif` / `openui` / `html`） |
 | `settings` / `project-settings` / `events` | 全局与项目并发/规则配置、幂等事件注入 |
 | `roles` / `role-configs` / `credentials` / `skills` | 角色与指令偏好、Credential 账号与模型目录、Skill 源管理 |
 | `runtime-images` / `assets` / `exports` / `imports` | 镜像准入与官方目录同步、共享资产、`.deepsonarpack` 迁移 |
@@ -89,9 +90,13 @@ python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" runtime-images list
 # 4) 核对全局 RoleConfig（不绑定 Credential）
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" role-configs global
 
-# 5) 建项目、启用 Hub/出网并下发任务（先执行 references/task-dispatch.md）
+# 5) 建项目、启用 Hub/出网，按需开启目标驱动或下发单次任务（先执行 references/task-dispatch.md）
+# - 持续围绕项目目标自动评估推进：用 goal set / goal new-round / goal state / goal message / goal get
+# - 单次明确边界任务：用 tasks create（长说明支持 --content @task.md）
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" projects create --name "target-audit" --description "https://github.com/org/repo"
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" project-settings update <projectId> --rules '{"hubEnabled":true,"allowEgress":true}'
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal set <projectId> --goal @goal.md --max-dispatch 2
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal get <projectId>
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" tasks create <projectId> --title "全量审计" --content "目标仓库与边界说明" --allow-egress true
 
 # 6) 观测与恢复：快照未漂移用 resume，配置已变更用 rerun-current

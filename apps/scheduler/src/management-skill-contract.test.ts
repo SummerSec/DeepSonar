@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
-import { FindingProtocolConfig } from "@deepsonar/shared-types";
+import {
+  CreateProjectGoalMessageBodySchema,
+  CreateProjectGoalRoundBodySchema,
+  FindingProtocolConfig,
+  PatchProjectGoalStateBodySchema,
+  PutProjectGoalBodySchema,
+} from "@deepsonar/shared-types";
 import { RoleConfigPutBody } from "./role-config-schema.js";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -29,6 +38,21 @@ async function mockApi(t: TestContext) {
       } else if (req.method === "PATCH" && req.url === "/projects/project-id/settings") {
         if (body.finding_protocol) FindingProtocolConfig.parse(body.finding_protocol);
         res.end(JSON.stringify(body));
+      } else if (req.method === "GET" && req.url === "/projects/project-id/goal-autopilot") {
+        res.end(JSON.stringify({ ok: true }));
+      } else if (req.method === "PUT" && req.url === "/projects/project-id/goal-autopilot/goal") {
+        res.end(JSON.stringify(PutProjectGoalBodySchema.parse(body)));
+      } else if (req.method === "POST" && req.url === "/projects/project-id/goal-autopilot/rounds") {
+        res.end(JSON.stringify(CreateProjectGoalRoundBodySchema.parse(body)));
+      } else if (req.method === "PATCH" && req.url === "/projects/project-id/goal-autopilot/state") {
+        res.end(JSON.stringify(PatchProjectGoalStateBodySchema.parse(body)));
+      } else if (req.method === "POST" && req.url === "/projects/project-id/goal-autopilot/messages") {
+        res.end(JSON.stringify(CreateProjectGoalMessageBodySchema.parse(body)));
+      } else if (req.method === "GET" && (req.url ?? "").startsWith("/delivery-summary")) {
+        res.end(JSON.stringify({ ok: true, path: req.url }));
+      } else if (req.method === "GET" && req.url === "/reports/report-1/openui") {
+        res.setHeader("content-type", "text/plain; charset=utf-8");
+        res.end("root = ReportDocument(\"demo\", \"sub\", \"low\", \"sum\", [], \"low\")\n");
       } else {
         res.statusCode = 404;
         res.end(JSON.stringify({ error: "unexpected fixture request" }));
@@ -105,4 +129,34 @@ test("role-configs global-put validates instructions_mode through strict RoleCon
 
   const removed = await api.run(["role-configs", "sync-builtin-prompts"]);
   assert.notEqual(removed.code, 0, "legacy sync-builtin-prompts command must be removed");
+});
+
+test("goal, delivery summary, and reports openui CLI commands satisfy shared-types schemas", async (t) => {
+  const api = await mockApi(t);
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ds-cli-contract-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const goalFile = path.join(tmpDir, "goal.md");
+  writeFileSync(goalFile, "# 审计目标\n至少 3 条高危已确认发现。", "utf8");
+  const replyFile = path.join(tmpDir, "reply.md");
+  writeFileSync(replyFile, "请优先核查登录与回调签名。", "utf8");
+  const msgId = "11111111-1111-4111-8111-111111111111";
+  const roundId = "22222222-2222-4222-8222-222222222222";
+
+  assert.equal((await api.run(["goal", "get", "project-id"])).code, 0);
+  const setRes = await api.run(["goal", "set", "project-id", "--goal", `@${goalFile}`, "--max-dispatch", "2"]);
+  assert.equal(setRes.code, 0, setRes.stderr);
+  const roundRes = await api.run(["goal", "new-round", "project-id", "--goal", "第二轮目标", "--max-dispatch", "3"]);
+  assert.equal(roundRes.code, 0, roundRes.stderr);
+  const stateRes = await api.run(["goal", "state", "project-id", "--action", "recheck"]);
+  assert.equal(stateRes.code, 0, stateRes.stderr);
+  const msgRes = await api.run(["goal", "message", "project-id", "--body", `@${replyFile}`, "--message-id", msgId, "--round-id", roundId]);
+  assert.equal(msgRes.code, 0, msgRes.stderr);
+  const deliveryRes = await api.run(["delivery", "summary", "--batch", "b1", "--limit", "20"]);
+  assert.equal(deliveryRes.code, 0, deliveryRes.stderr);
+  const openuiRes = await api.run(["reports", "openui", "report-1"]);
+  assert.equal(openuiRes.code, 0, openuiRes.stderr);
+  assert.match(openuiRes.stdout, /ReportDocument/);
+
+  assert.equal(api.requests.length, 7);
 });

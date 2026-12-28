@@ -1,7 +1,7 @@
 # DeepSonar Management API 契约
 
 > 状态：当前集成分支 API 参考；字段与授权以运行时 schema 和宿主实现为准，未验收范围明确保留。
-> 同步日期：2026-12-27
+> 同步日期：2026-12-28
 
 > **权威机器可读 schema（运行时）**：调度器提供以下豁免鉴权端点，优先以此为准。
 > - `GET /openapi.json` — OpenAPI 3.0.3 完整 JSON
@@ -120,17 +120,19 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | POST | /canvases/:id/convergence/run-hub-now | jobs:control | 立即唤醒一轮 Hub，无 body；已有活动 Hub 时不重复入队 |
 | POST | /canvases/:id/jobs/cancel-active | jobs:control | 取消画布上全部活动 Job `{reason?}`；逐 Job 回收沙箱、吊销 Job Token 并把节点标记为 cancelled |
 
-### 项目目标自动补位与只读交付摘要（ADR-0034 / #1689 Phase 2）
+### 项目目标驱动与只读交付摘要（ADR-0034 / #1689 Phase 2）
 
-零手工规则的单项目目标驱动自动补位与严格只读交付摘要。设定目标后自动开启推进；系统仅经 `goal_dispatcher` 系统角色和受治理 Control API 提案新任务，所有行锁复核与原子建单归 Scheduler 内核；摘要接口仅执行只读 `SELECT`，严格复用 `project-scope.ts` 权限隔离。完整边界见 [项目目标自动补位与交付摘要专题](../../../docs/DELIVERY_AUTOMATION.md)。
+零手工规则的单项目目标驱动与严格只读交付摘要。设定目标后自动开启推进；系统仅经 `goal_dispatcher` 系统角色和受治理 Control API 提案新任务，所有行锁复核与原子建单归 Scheduler 内核；摘要接口仅执行只读 `SELECT`，严格复用 `project-scope.ts` 权限隔离。完整边界见 [项目目标驱动与交付摘要专题](../../../docs/DELIVERY_AUTOMATION.md)。
+
+CLI 快捷命令：`goal get <projectId>`、`goal set <projectId> --goal <文本或@file> [--max-dispatch 1-5]`、`goal new-round <projectId> --goal <文本或@file> [--max-dispatch 1-5]`、`goal state <projectId> --action pause|resume|recheck`、`goal message <projectId> --body <文本或@file> [--message-id <id>] [--round-id <id>]`、`delivery summary [<projectId>] [--batch ...] [--baseline-status ...] [--verdict ...] [--search ...] [--limit 1-200]`、`reports openui <reportId>`、`reports html <reportId> [--out report.html]`。
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET | /projects/:id/goal-autopilot | tasks:read | 查询项目目标自动补位状态：当前目标轮次、10 态槽位统计、在途评估运行态与最新动态、最近评估执行结果、平台阻塞摘要、真实待人工任务列表、调度决策流水、本轮人工补充回复与往期目标轮次 |
-| PUT | /projects/:id/goal-autopilot/goal | tasks:write | 首次设定目标（默认开启自动推进与默认任务数量 1）或修改当前轮次目标 `{goal_text, max_dispatch_per_wake?}`（递增修订、刷新指纹、保留在途任务；未传 `max_dispatch_per_wake` 时保持当前值；缺 `tasks:read` 仅返回 `view_omitted: true` 最小回执） |
-| POST | /projects/:id/goal-autopilot/rounds | tasks:write | 开启下一轮目标 `{goal_text, max_dispatch_per_wake?}`；保留上一轮为只读历史并默认开启新一轮自动推进（缺 `tasks:read` 仅返回 `view_omitted: true` 最小回执） |
+| GET | /projects/:id/goal-autopilot | tasks:read | 查询项目目标驱动状态：当前目标轮次、10 态槽位统计、在途评估运行态与最新动态、最近评估执行结果、平台阻塞摘要、真实待人工任务列表、调度决策流水、本轮人工补充回复、往期目标轮次；当调用方具备 `findings:read` 时额外返回 `findings_summary` 与 `recent_confirmed_findings`（缺失时为 `null` / `[]`） |
+| PUT | /projects/:id/goal-autopilot/goal | tasks:write | 首次设定目标（默认开启目标驱动与默认任务数量 1）或修改当前轮次目标 `{goal_text, max_dispatch_per_wake?}`（递增修订、刷新指纹、保留在途任务；未传 `max_dispatch_per_wake` 时保持当前值；缺 `tasks:read` 仅返回 `view_omitted: true` 最小回执） |
+| POST | /projects/:id/goal-autopilot/rounds | tasks:write | 开启下一轮目标 `{goal_text, max_dispatch_per_wake?}`；保留上一轮为只读历史并默认开启新一轮目标驱动（缺 `tasks:read` 仅返回 `view_omitted: true` 最小回执） |
 | PATCH | /projects/:id/goal-autopilot/state | tasks:write | 控制当前轮次状态 `{action: "pause" | "resume" | "recheck"}`；暂停不影响在途任务继续运行（缺 `tasks:read` 仅返回 `view_omitted: true` 最小回执） |
-| POST | /projects/:id/goal-autopilot/messages | tasks:write | 向当前目标轮次发送人工补充回复或指引 `{body, message_id?, goal_round_id?}`；自动推进开启时刷新状态指纹并经 `human_replied` 立即唤醒新 `goal_dispatcher` 评估，暂停态下仅持久保存不自动恢复（缺 `tasks:read` 仅返回 `view_omitted: true` 最小回执） |
+| POST | /projects/:id/goal-autopilot/messages | tasks:write | 向当前目标轮次发送人工补充回复或指引 `{body, message_id?, goal_round_id?}`；目标驱动开启时刷新状态指纹并经 `human_replied` 立即唤醒新 `goal_dispatcher` 评估，暂停态下仅持久保存不自动恢复（缺 `tasks:read` 仅返回 `view_omitted: true` 最小回执） |
 | GET | /projects/:id/delivery-summary | tasks:read | 项目级严格只读交付基线核对摘要；按源前置校验 `projects:read`/`assets:read`/`findings:read`/平台运维权限并回传 `source_access`（缺权限跳过读取且不暗示不存在），仅凭同时绑定冻结契约摘要（`task_contract_sha256`）与本次交付/验收结果身份（含 `finding_id`/`fingerprint` 与来源作业冻结契约）的成功报告引用（`report_asset_citations` 且 `asset_citations_recorded=true`）判定基线；缺/错契约摘要报告、全部 `job_shared_asset_versions` 挂载与任务自述均隔离在 `context_asset_bindings`/`declared_baseline` 仅作背景展示；支持 `delivery_batch`/`baseline_status`/`delivery_verdict`/`search`/`limit` |
 | GET | /delivery-summary | tasks:read | 全局/当前授权范围只读交付摘要；沿用按源权限核对与 `project-scope.ts` 隔离，项目级 token 自动收窄到所属项目且不读取平台运维来源，传跨项目 `project_id` 返回 `403 PROJECT_MISMATCH` |
 
