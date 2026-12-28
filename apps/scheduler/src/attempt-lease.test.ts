@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import { createAttemptLeaseRenewals, type AttemptLeaseOwner } from "./attempt-lease.js";
+import { createAttemptLeaseRenewals, renewCurrentAttemptLease, type AttemptLeaseOwner } from "./attempt-lease.js";
+import { DatabaseConflictExhaustedError } from "./db-conflict-retry.js";
 
 const owner: AttemptLeaseOwner = { jobId: "job", attemptId: "attempt-1", sandboxId: "sandbox-1" };
 function gate<T>() {
@@ -96,4 +97,39 @@ test("one pending probe cannot overlap itself and renewal rejection is observed"
     t.mock.timers.tick(100); await flush();
     assert.equal(probe.mock.callCount(), 1);
   } finally { stop(); }
+});
+
+test("#1951 renewCurrentAttemptLease retries transient 40P01/55P03 and exhausts with stable error", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  let calls = 0;
+  const makeDb = (failures: number, code: string) => ({
+    async begin<T>(run: (tx: unknown) => Promise<T>): Promise<T> {
+      calls += 1;
+      if (calls <= failures) throw Object.assign(new Error("lock conflict"), { code });
+      const tx = (strings: TemplateStringsArray) => {
+        const q = strings.join("?");
+        if (q.includes("FROM jobs")) return Promise.resolve([{ id: owner.jobId, status: "running", sandbox_id: owner.sandboxId }]);
+        if (q.includes("FROM job_attempts")) {
+          return Promise.resolve([{ id: owner.attemptId, status: "active", cancel_requested: false, sandbox_id: owner.sandboxId }]);
+        }
+        return Promise.resolve([{ id: owner.jobId }]);
+      };
+      return run(tx);
+    },
+  }) as unknown as Parameters<typeof renewCurrentAttemptLease>[0];
+
+  calls = 0;
+  assert.equal(await renewCurrentAttemptLease(makeDb(2, "40P01"), owner, 60), true);
+  assert.equal(calls, 3);
+
+  calls = 0;
+  assert.equal(await renewCurrentAttemptLease(makeDb(1, "55P03"), owner, 60), true);
+  assert.equal(calls, 2);
+
+  calls = 0;
+  await assert.rejects(
+    () => renewCurrentAttemptLease(makeDb(5, "40P01"), owner, 60),
+    (error: unknown) => error instanceof DatabaseConflictExhaustedError && error.code === "DATABASE_CONFLICT_EXHAUSTED",
+  );
+  assert.equal(calls, 3);
 });

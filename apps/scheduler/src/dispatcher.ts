@@ -3,7 +3,7 @@ import { adoptUnknownProvisionSandbox } from "./provision-adoption.js";
 import { runPendingWorkerHealthChecks, startWorkerHealthCheckLoop } from "./domains/worker-nodes/health.js";
 import { countAvailableWorkerPlaneSlots } from "./domains/worker-nodes/index.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
-import { sanitizeTerminalMessage } from "./db-conflict-retry.js";
+import { databaseConflictSummary, sanitizeTerminalMessage } from "./db-conflict-retry.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
 import { destroyObservedRuntimeBeforeFail, finishObservedRuntimeCleanupInTx } from "./runtime-process-cleanup.js";
 import { humanExecutionStartedAt } from "./domains/job-control/human-continuation-clock.js";
@@ -243,7 +243,10 @@ const leaseRenewals = createAttemptLeaseRenewals({
   intervalMs: Math.max(5, config.timeouts.leaseTtlSec / 3) * 1000,
   isAlive: (owner) => runner.isAlive({ sandboxId: owner.sandboxId }),
   renew: (owner, isCurrent) => renewCurrentAttemptLease(sql, owner, config.timeouts.leaseTtlSec, isCurrent),
-  onError: (error, owner) => console.error(`[dispatcher] Attempt lease renewal failed ${owner.jobId}/${owner.attemptId}:`, error),
+  onError: (error, owner) => console.error(
+    `[dispatcher] Attempt lease renewal failed ${owner.jobId}/${owner.attemptId}:`,
+    databaseConflictSummary(error) ?? (error instanceof Error ? error.message : String(error)),
+  ),
 });
 
 /** Kept as a dispatcher export for existing diagnostics/tests. */

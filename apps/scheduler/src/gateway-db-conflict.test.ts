@@ -24,6 +24,7 @@ let settlementAttempts = 0;
 let failuresRemaining = 0;
 let databaseError: Error;
 let settlementError: Error | undefined;
+let settlementFailuresRemaining = 0;
 let rollbacks: Store[] = [];
 const jobId = randomUUID(), projectId = randomUUID(), tokenId = randomUUID(), credentialId = randomUUID(), attemptId = randomUUID();
 const token = `deepsonarjob_abcd1234_${randomBytes(24).toString("base64url")}`;
@@ -171,7 +172,13 @@ const fakeSql = Object.assign(makeSql(() => store), {
     try {
       const result = await run(tx);
       if (admission && failuresRemaining > 0) { failuresRemaining -= 1; throw databaseError; }
-      if (!admission) { settlementAttempts += 1; if (settlementError) throw settlementError; }
+      if (!admission) {
+        settlementAttempts += 1;
+        if (settlementError && settlementFailuresRemaining > 0) {
+          settlementFailuresRemaining -= 1;
+          throw settlementError;
+        }
+      }
       store = pending;
       return result;
     } catch (error) {
@@ -207,7 +214,7 @@ const snapshot = { agent_cli: "pi", model, upstream_model: model, pi_provider: "
 function setup(t: TestContext, selected: GatewayWorkload, code: string, failures: number, upstreamStatus = 200,
   upstreamBody?: unknown, upstreamError?: Error) {
   store = emptyStore(); workload = selected; admissionAttempts = 0; settlementAttempts = 0; rollbacks = [];
-  failuresRemaining = failures; settlementError = undefined;
+  failuresRemaining = failures; settlementError = undefined; settlementFailuresRemaining = 0;
   databaseError = Object.assign(new Error("offline database conflict"), { code });
   const errors: unknown[] = [];
   const app = Fastify({ logger: false });
@@ -433,17 +440,19 @@ test("OM native pre-request failure emits the real RPC carrier only after durabl
 
 test("OM pre-request failure remains hard when zero-usage settlement cannot commit", async (t) => {
   t.mock.method(console, "error", () => {});
+  t.mock.method(console, "warn", () => {});
   const refused = Object.assign(new Error("offline connection refused"), { code: "ECONNREFUSED", syscall: "connect" });
   const fixture = setup(t, "observational_memory", "40P01", 0, 200, undefined,
     new TypeError("fetch failed", { cause: refused }));
   settlementError = Object.assign(new Error("offline no-effect settlement conflict"), { code: "40001" });
+  settlementFailuresRemaining = 3;
   const response = await fixture.request();
   assert.equal(response.statusCode, 409, response.body);
   assert.equal(response.json().error.type, "workload_usage_unknown");
   assert.doesNotMatch(response.body, /gateway_transient|not_started/u);
   assert.deepEqual(fixture.errors, []);
   assert.equal(admissionAttempts, 1);
-  assert.equal(settlementAttempts, 1);
+  assert.equal(settlementAttempts, 3);
   assert.equal(fixture.upstream.mock.callCount(), 1);
   assert.equal(store.usedRequests, 1);
   assert.equal(store.effects[0]?.status, "effect_pending");
@@ -451,15 +460,34 @@ test("OM pre-request failure remains hard when zero-usage settlement cannot comm
   await assertConsumer(response, false);
 });
 
-test("OM settlement conflict is not retried or relabeled not_started after upstream ran", async (t) => {
+test("OM settlement retries transient 40P01 DB conflict without replaying upstream", async (t) => {
+  t.mock.method(console, "warn", () => {});
   const fixture = setup(t, "observational_memory", "40P01", 0);
   settlementError = databaseError;
+  settlementFailuresRemaining = 2;
+  const before = await counterValue("deepsonar_database_conflict_retries_total", '{operation="gateway_usage_settlement",code="40P01"}');
+  const response = await fixture.request();
+  assert.equal(response.statusCode, 200, response.body);
+  assert.equal(admissionAttempts, 1);
+  assert.equal(settlementAttempts, 3);
+  assert.equal(fixture.upstream.mock.callCount(), 1);
+  assert.equal(store.effects[0]?.status, "settled");
+  assert.equal(store.ledger.length, 1);
+  const after = await counterValue("deepsonar_database_conflict_retries_total", '{operation="gateway_usage_settlement",code="40P01"}');
+  assert.equal(after, before + 2);
+});
+
+test("OM settlement conflict stays fail-closed after bounded DB retries exhaust", async (t) => {
+  const fixture = setup(t, "observational_memory", "40P01", 0);
+  settlementError = databaseError;
+  settlementFailuresRemaining = 3;
   t.mock.method(console, "error", () => {});
+  t.mock.method(console, "warn", () => {});
   const response = await fixture.request();
   assert.equal(response.statusCode, 200, response.body);
   assert.equal((await fixture.receipt()).status, "pending");
   assert.equal(admissionAttempts, 1);
-  assert.equal(settlementAttempts, 1);
+  assert.equal(settlementAttempts, 3);
   assert.equal(fixture.upstream.mock.callCount(), 1);
   assert.equal(store.effects[0]?.status, "effect_pending");
   assert.equal(store.ledger.length, 0);

@@ -109,4 +109,107 @@ if (!testDatabaseUrl) {
       await sql.end({ timeout: 5 });
     }
   });
+
+  test("#1951 concurrent forwardCanvasEvent and progress canvas_nodes updates produce no 40P01", async () => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    process.env.AGENT_MODE = "fake";
+    const { sql, migrate } = await import("./db.js");
+    const { forwardCanvasEvent, subscribeCanvasUpdates } = await import("./canvas-updates.js");
+    const { createEventIngestionApplication } = await import("./domains/event-ingestion/application.js");
+    const { createAttempt } = await import("./domains/job-attempt/index.js");
+    const { finalizeJob } = await import("./core.js");
+    const { createSqlJobLifecycleApplication } = await import("./domains/job-lifecycle/application.js");
+    await migrate();
+
+    const projectId = randomUUID();
+    const canvasId = randomUUID();
+    const sourceJobId = randomUUID();
+    const targetJobId = randomUUID();
+    const sourceNodeId = randomUUID();
+    let unsubscribe = () => {};
+    try {
+      await sql`INSERT INTO projects(id,name,config_json) VALUES(${projectId},'canvas deadlock fixture',${sql.json({})})`;
+      await sql`INSERT INTO canvases(id,project_id,title,target_json) VALUES(${canvasId},${projectId},'canvas deadlock fixture',${sql.json({})})`;
+      await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,lease_expires_at,heartbeat_at,payload_json,agent_snapshot_json)
+        VALUES(${sourceJobId},${projectId},${canvasId},'audit','running',now() + interval '5 minutes',now(),${sql.json({})},${sql.json({ name: "audit", role_kind: "role" })})`;
+      await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,lease_expires_at,heartbeat_at,payload_json,agent_snapshot_json)
+        VALUES(${targetJobId},${projectId},${canvasId},'test','running',now() + interval '5 minutes',now(),${sql.json({})},${sql.json({ name: "test", role_kind: "role" })})`;
+      await createAttempt(sql, sourceJobId, { agent_cli: "pi" });
+      const targetAttempt = await createAttempt(sql, targetJobId, { agent_cli: "pi" });
+      await sql`INSERT INTO canvas_nodes(id,canvas_id,job_id,node_type,title,status,body_json)
+        VALUES(${sourceNodeId},${canvasId},${sourceJobId},'finding','fixture finding','open',${sql.json({ summary: "s" })})`;
+      await sql`INSERT INTO canvas_nodes(canvas_id,job_id,node_type,title,status,body_json)
+        VALUES(${canvasId},${sourceJobId},'job','source job','running',${sql.json({})})`;
+
+      unsubscribe = await subscribeCanvasUpdates(canvasId, targetJobId, String(targetAttempt.id), async () => {});
+      const [beforeCanvas] = await sql<{ rev: string }[]>`SELECT change_revision::text AS rev FROM canvases WHERE id = ${canvasId}`;
+      const ingestion = createEventIngestionApplication(sql, async (tx, jobId, envelope) => {
+        if (envelope.type === "progress") {
+          await tx`UPDATE canvas_nodes SET body_json = body_json || ${tx.json({ last_progress: envelope.payload } as never)}, updated_at = now()
+            WHERE canvas_id = ${canvasId} AND job_id = ${jobId} AND node_type = ANY(${["job", "intent"]})`;
+        }
+      });
+
+      const rawNotice = JSON.stringify({
+        canvas_id: canvasId,
+        node_id: sourceNodeId,
+        job_id: sourceJobId,
+        node_type: "finding",
+      });
+
+      const tasks: Promise<unknown>[] = [];
+      for (let i = 0; i < 10; i += 1) {
+        tasks.push(forwardCanvasEvent(rawNotice));
+        tasks.push(ingestion.ingestEvent(sourceJobId, {
+          v: 1,
+          event_id: `prog-${randomUUID()}`,
+          type: "progress",
+          payload: { message: `step-${i}` },
+        }));
+      }
+      await Promise.all(tasks);
+
+      const [afterCanvas] = await sql<{ rev: string }[]>`SELECT change_revision::text AS rev FROM canvases WHERE id = ${canvasId}`;
+      assert.ok(BigInt(afterCanvas!.rev) >= BigInt(beforeCanvas!.rev) + 10n, "change_revision must advance monotonically");
+
+      // Concurrent finalize + reaper + progress must stay consistent with zero 40P01.
+      const lifecycle = createSqlJobLifecycleApplication(sql);
+      const raceResults = await Promise.allSettled([
+        sql.begin((tx) => finalizeJob(tx as unknown as typeof sql, sourceJobId, "succeeded", { summary: "done" })),
+        lifecycle.reapLeaseOrphans(),
+        ingestion.ingestEvent(sourceJobId, {
+          v: 1,
+          event_id: `prog-race-${randomUUID()}`,
+          type: "progress",
+          payload: { message: "late" },
+        }),
+      ]);
+      for (const result of raceResults) {
+        if (result.status === "rejected") {
+          const code = (result.reason as { code?: string; cause?: { code?: string } } | null)?.code
+            ?? (result.reason as { cause?: { code?: string } } | null)?.cause?.code;
+          assert.notEqual(code, "40P01", `unexpected 40P01 deadlock: ${String(result.reason)}`);
+        }
+      }
+      const [finalJob] = await sql<{ status: string }[]>`SELECT status FROM jobs WHERE id = ${sourceJobId}`;
+      const [finalAttempt] = await sql<{ status: string }[]>`SELECT status FROM job_attempts WHERE job_id = ${sourceJobId} ORDER BY attempt_no DESC LIMIT 1`;
+      if (finalJob?.status === "succeeded") {
+        assert.equal(finalAttempt?.status, "succeeded");
+      }
+    } finally {
+      unsubscribe();
+      await sql`DELETE FROM canvas_broadcasts WHERE canvas_id = ${canvasId}`;
+      await sql`DELETE FROM canvas_changes WHERE canvas_id = ${canvasId}`;
+      await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;
+      await sql`DELETE FROM events WHERE job_id = ANY(${[sourceJobId, targetJobId]})`;
+      await sql`DELETE FROM event_dedup WHERE job_id = ANY(${[sourceJobId, targetJobId]})`;
+      await sql`DELETE FROM job_attempt_effects WHERE job_id = ANY(${[sourceJobId, targetJobId]})`;
+      await sql`DELETE FROM job_attempts WHERE job_id = ANY(${[sourceJobId, targetJobId]})`;
+      await sql`DELETE FROM jobs WHERE id = ANY(${[sourceJobId, targetJobId]})`;
+      await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
+      const { deleteProjectsLeavingAuditShells } = await import("./test-project-teardown.js");
+      await deleteProjectsLeavingAuditShells(sql, [projectId]);
+      await sql.end({ timeout: 5 });
+    }
+  });
 }
