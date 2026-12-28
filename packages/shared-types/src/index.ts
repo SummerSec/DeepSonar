@@ -33,6 +33,11 @@ export * from "./deterministic-poc.js";
 import { DeterministicPocSpec } from "./deterministic-poc.js";
 import { CandidateOutcomeClaim } from "./task-outcome.js";
 export * from "./task-outcome.js";
+import {
+  SUBMIT_RUNTIME_TOOL_REQUEST_OPERATION,
+  SubmitRuntimeToolRequestPayload,
+} from "./runtime-image-tool-governance.js";
+export * from "./runtime-image-tool-governance.js";
 import { ACTIVE_KNOWLEDGE_OPERATION_IDS, KnowledgeControlPayloadSchemas, KNOWLEDGE_OPERATION_IDS, KnowledgeMutationPayload, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "./project-knowledge.js";
 export * from "./project-knowledge.js";
 import { RepairFeedback as ReadinessRepairFeedback } from "./repair-feedback.js";
@@ -1637,6 +1642,7 @@ export const ControlToolPayloadSchemas = {
   ...KnowledgeControlPayloadSchemas,
   list_available_roles: ListAvailableRolesPayload,
   list_available_runtime_images: ListAvailableRuntimeImagesPayload,
+  [SUBMIT_RUNTIME_TOOL_REQUEST_OPERATION]: SubmitRuntimeToolRequestPayload,
   list_available_agent_clis: ListAvailableAgentClisPayload,
   list_available_providers: ListAvailableProvidersPayload,
   list_available_skill_sources: ListAvailableSkillSourcesPayload,
@@ -1762,6 +1768,7 @@ export const PlatformToolName = z.enum([
   ...KNOWLEDGE_OPERATION_IDS,
   "list_available_roles",
   "list_available_runtime_images",
+  SUBMIT_RUNTIME_TOOL_REQUEST_OPERATION,
   "list_available_agent_clis",
   "list_available_providers",
   "list_available_skill_sources",
@@ -1913,6 +1920,7 @@ export const ALL_PLATFORM_TOOLS: PlatformToolName[] = [
   ...ACTIVE_KNOWLEDGE_OPERATION_IDS,
   "list_available_roles",
   "list_available_runtime_images",
+  SUBMIT_RUNTIME_TOOL_REQUEST_OPERATION,
   "list_available_agent_clis",
   "list_available_providers",
   "list_available_skill_sources",

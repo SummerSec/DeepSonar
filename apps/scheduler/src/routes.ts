@@ -18,6 +18,7 @@ import { registerProjectTaskRoutes } from "./domains/project-task/routes.js";
 import { registerReportRoutes } from "./domains/report-convergence/routes.js";
 import { registerRoleConfigRoutes } from "./domains/role-config/routes.js";
 import { registerRuntimeImageRoutes } from "./domains/runtime-image/routes.js";
+import { registerRuntimeImageToolGovernanceRoutes } from "./domains/runtime-image/tool-governance-routes.js";
 import { registerSettingsRoutes } from "./domains/settings/routes.js";
 import { registerSharedAssetRoutes } from "./domains/shared-assets/routes.js";
 import { registerWorkspaceSnapshotRoutes } from "./domains/workspace-snapshots/routes.js";
@@ -75,6 +76,7 @@ export function registerRoutes(app: FastifyInstance) {
   registerDashboardRoutes(app);
   registerSkillSourceRoutes(app);
   registerRuntimeImageRoutes(app);
+  registerRuntimeImageToolGovernanceRoutes(app);
 
   registerRoleConfigRoutes(app);
 

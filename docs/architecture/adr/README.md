@@ -1,7 +1,7 @@
 # 架构决策记录（ADR）
 
 > 状态：**现行决策与历史记录索引**。采纳一项决策，不代表已经通过工程验收或部署。0001–0006 为历史回填，0009、0031 仍是提议。查阅原始决定前，先核对下表中的取代关系。
-> 同步日期：2026-12-22
+> 同步日期：2026-12-28
 
 **项目知识**：0020、0021、0023、0024 记录从自动整理到项目批次的演变。#1219 已退役自动来源登记与批量整理。现行入口及历史记录的读取限制见[项目知识专题](../../PROJECT_KNOWLEDGE.md)。
 
@@ -85,6 +85,7 @@ ADR 记录**已定案**的架构决策及其理由，让「为什么这样建」
 | [0032](0032-shared-asset-version-references.md) | 消息与报告各自固定共享资产版本，跨实例保留来源 | 已采纳，工程验收以最终提交为准 | #1649 / FR-ASSET-001 / FR-RPT-001 / FR-RPT-002 / FR-XFER-001 |
 | [0033](0033-shared-asset-on-demand-delivery.md) | 共享资产按 Job 冻结候选上限与按 Attempt 受控按需只读交付 | 已采纳（2026-12-22）；阶段 A–D 工程实现与隔离 CI 实证（PostgreSQL、Docker 26+、单节点 kind Kubernetes）已落地，自动分类保持建议层；独立人工标注留出集、生产 S3、多节点生产 Kubernetes 与真实模型收益未实测 | [#1668](https://github.com/SummerSec/DeepSonar/pull/1668) / #1723 / #1727–#1734 / #1736–#1739 / FR-ASSET-003 / FR-ASSET-004 / FR-JOB-004 / FR-JOB-005 / FR-JOB-009 / FR-CTRL-001 / FR-CTRL-007 / FR-CTRL-009 / FR-RPT-001 / FR-RPT-002 / NFR-SEC-001 / NFR-UX-001 |
 | [0034](0034-project-goal-autodispatch.md) | 项目目标驱动的单项目自动补位与旧手工规则后端退役 | 已采纳（2026-12-22；Slice 1–3 工程实现落地，schema v99，工程验收以最终提交 Actions 全绿为准；真实模型收益保持 `unknown`） | #1688 / #1689 / #1764 / #1766 / FR-TASK-001 / FR-TASK-002 / FR-TASK-004 / FR-TASK-006 / FR-TASK-008 / FR-TASK-009 / FR-CTRL-001 / FR-CTRL-007 / FR-CTRL-008 / FR-CTRL-009 / NFR-UX-001 / NFR-SEC-001 / NFR-REL-001 / NFR-REL-009 / CON-001 / CON-002 / CON-003 / CON-004 / CON-005 / CON-009 |
+| [0035](0035-runtime-image-tool-aspect-observability.md) | 镜像工具使用观测统一采用宿主机侧横切切面 | 已采纳（2026-12-28；工程实现已随 #1957 落地，工程验收以最终提交 Actions 全绿为准） | #1957 / FR-IMG-005 / FR-IMG-001 / NFR-SEC-001 / NFR-REL-009 |
 
 ---
 

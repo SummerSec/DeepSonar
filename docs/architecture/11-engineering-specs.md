@@ -104,6 +104,13 @@ APT 快照预检遇到连接或请求超时时，在[同一固定地址](../../a
 
 新增或升级任何第三方依赖库、镜像内工具或容器镜像前，必须先实时查询上游最新稳定版本（本地可执行 `pnpm deps:check-freshness` 或直接查询官方 registry / Release），按精确版本与内容哈希或不可变 digest 锁定，不得凭记忆手写过期版本；补充传递依赖哈希时须对齐基础镜像既有版本，禁止静默降级基础镜像中预装的更新系统包（例如 `certifi` 根证书包）。若因上游兼容边界锁死旧版本，必须在同一锁文件或配置旁标注原因与解除条件，并同步更新 [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md)。
 
+**镜像工具切面观测清单（#1957）**：权威决策与不变量见 [ADR-0035](adr/0035-runtime-image-tool-aspect-observability.md)。后续接入新镜像或新增工具时按以下四步执行：
+
+1. 在镜像 `/opt/deepsonar/tool-manifest.json`（及 `versions[].tools`）如实声明工具，并尽量让 `tools_json[].name` 与主命令名对齐；
+2. 包名与可执行命令名不一致时，在 [`tool-usage-observer.ts`](../../apps/scheduler/src/domains/runtime-image/tool-usage-observer.ts) 的 `SAFE_COMMAND_ALIASES` 登记安全别名；
+3. 严禁在容器镜像内埋点、注入 PATH wrapper 或另建旁路统计表；
+4. 若新增非 Shell 的受治理工具调用通道，统一在 `tool-usage-observer.ts` 扩展事件抽取，仍受冻结 `tools_json` 白名单约束。
+
 ### 3.4 Pi 观测内存的条件准入（#815）
 
 当前根代码已实现 Pi 扩展注册、Job snapshot 冻结、镜像预装 stub、OM wrapper、Gateway workload、RPC 白名单和 session/archive 边界；新 Job 默认不启用，必须由 Hub 能力组合显式 opt-in。以下区分已接入实现、不变边界和仍未闭合的启用验收；任何尚未执行的真实 RPC、Docker 或模型证据都不能写成通过：

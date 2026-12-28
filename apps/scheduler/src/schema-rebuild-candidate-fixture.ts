@@ -42,6 +42,10 @@ const NEW_TABLES = [
   "project_goal_revisions",
   "project_autodispatch_decisions",
   "project_goal_messages",
+  "runtime_image_tool_usage_runs",
+  "runtime_image_tool_usages",
+  "runtime_image_tool_requests",
+  "runtime_image_tool_request_votes",
 ];
 const CANDIDATE_INDEXES = ["project_finding_candidate_work_due", "project_finding_candidate_edges_right"];
 

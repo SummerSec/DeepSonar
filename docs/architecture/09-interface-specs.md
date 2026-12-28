@@ -42,6 +42,17 @@ Fact 列表、详情与人工动作响应的只读 `usage` 投影分别描述用
 
 运行镜像市场不返回[精确退休 key](../../packages/shared-types/src/runtime-image-retirement.ts) 的旧 DB 行；registry API 返回原目录完整校验后的当前产品投影，明确携带 `excluded_retired_image_keys`，不冒充原发布签名原文。对退休产品的 manual/import、官方登记/本地采用、启用/批准/复扫与定向拉取请求一律返回 `410` 与稳定 `error_code: RUNTIME_IMAGE_RETIRED`，直接版本 ID 解析亦不可绕过。历史 usage/Job、Evidence 与审计读取保留，不赋予新执行许可。排队 pull/scan 副作用前拒绝与运营边界见[下线专题](../DEPRECATIONS.md#软件拒绝边界9642026-11-07-核对)；HTTP/PG 回归接入 promotions CI。
 
+### 镜像工具使用观测与需求审议接口（#1957）
+
+- **Control API（非阻塞）**：`submit_runtime_tool_request` 允许业务与协调角色提交镜像工具需求（`tool_name`、`tool_kind`、可选 `target_image_key`、`reason`、可选 `suggested_source`）。参数可修正错误返回 `ControlInputError` / `RepairFeedback`，单次拒绝不中断主任务；按 `(target_image_key, normalized_tool_key)` 自动归并，按 `(request_id, job_id)` 去重认同。
+- **管理端查询（`images:read`，项目级 token 强制隔离本项目）**：
+  - `GET /runtime-images/tools/observability`：支持 `project_id`、`image_key`、`version_id`、`status`、`search`、`include_historical`；返回五态观测状态，`uncollected` 与 `no_runs` 的统计值为 `null`。
+  - `GET /runtime-images/tool-requests`：支持 `project_id`、`target_image_key`、`status`、`tool_kind`、`search`、`sort`（`jobs` / `projects` / `newest`）；跨项目私有理由、`job_id` 与 `project_id` 对项目级主体不可见。
+- **管理端写入（拒绝项目级 token）**：
+  - `POST /runtime-images/tool-requests`（`images:manage`）：维护者提报或自动归并工具需求。
+  - `POST /runtime-images/tool-requests/:id/support`（`images:manage`）：维护者认同（按 `(request_id, actor_id)` 去重）。
+  - `POST /runtime-images/tool-requests/:id/review`（`images:approve`）：维护者更新审议状态（`open` / `under_review` / `planned` / `implemented` / `rejected` / `merged`）并写 `audit_logs`；绝不自动安装、删除或修改镜像、授权、角色或运行中任务。
+
 ### 管理 Skill 的当前契约（#996）
 
 [Management Skill](../../skills/deepsonar-management/SKILL.md) 及 Python CLI 遵循现行 credential-first 契约：RoleConfig 不再写账号绑定或 `reasoning`，项目角色由 Hub/Job 在可见目录内选择且不设角色启用开关。旧 `project-settings update --roles` 在发请求前明确拒绝；项目 CLI/Provider 白名单仍是授权边界，不因删角色开关而放宽。

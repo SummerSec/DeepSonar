@@ -1,0 +1,214 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+import { ControlInputError } from "../../control-input.js";
+import { deleteProjectsLeavingAuditShells } from "../../test-project-teardown.js";
+
+const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
+
+if (!testDatabaseUrl) {
+  test("runtime image tool observability and requests integration (set TEST_DATABASE_URL to run)", {
+    skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
+  }, () => {});
+} else {
+  test("observability 5 states, RepairFeedback loop, upvote dedup, privacy isolation and non-mutating review", async () => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    process.env.AGENT_MODE = "fake";
+    const { migrate, sql } = await import("../../db.js");
+    const { createRuntimeImageToolUsageObserver } = await import("./tool-usage-observer.js");
+    const { queryRuntimeImageToolsObservability } = await import("./tool-observability.js");
+    const {
+      executeAgentSubmitRuntimeToolRequest,
+      listRuntimeImageToolRequests,
+      reviewRuntimeImageToolRequest,
+    } = await import("./tool-requests.js");
+    await migrate();
+
+    const suffix = randomUUID().slice(0, 8);
+    const projectA = randomUUID();
+    const projectB = randomUUID();
+    const canvasA = randomUUID();
+    const canvasB = randomUUID();
+    const jobA1 = randomUUID();
+    const jobA2 = randomUUID();
+    const jobB1 = randomUUID();
+    const attemptA1 = randomUUID();
+    const attemptA2 = randomUUID();
+    const imageId = randomUUID();
+    const imageKey = `deepsonar-toolgov-${suffix}`;
+    const versionId = randomUUID();
+    const digest = `sha256:${"c".repeat(64)}`;
+    let reqIdA = "";
+
+    try {
+      await sql`
+        INSERT INTO projects (id, name, description)
+        VALUES
+          (${projectA}, ${`ToolGov A ${suffix}`}, 'fixture'),
+          (${projectB}, ${`ToolGov B ${suffix}`}, 'fixture')
+      `;
+      await sql`
+        INSERT INTO canvases (id, project_id, title)
+        VALUES
+          (${canvasA}, ${projectA}, 'Canvas A'),
+          (${canvasB}, ${projectB}, 'Canvas B')
+      `;
+      await sql`
+        INSERT INTO runtime_images (id, image_key, name, description, publisher, source_kind, official, enabled)
+        VALUES (${imageId}, ${imageKey}, 'ToolGov Fixture', 'fixture', 'SummerSec', 'official', true, true)
+      `;
+      await sql`
+        INSERT INTO runtime_image_versions (
+          id, runtime_image_id, version, image_ref, resolved_ref, digest,
+          platforms_json, trust_status, tools_json, promoted_at
+        ) VALUES (
+          ${versionId}, ${imageId}, '1.0.0',
+          ${`ghcr.io/summersec/${imageKey}@${digest}`},
+          ${`ghcr.io/summersec/${imageKey}@${digest}`},
+          ${digest},
+          ${sql.json(["linux/amd64"] as never)},
+          'trusted',
+          ${sql.json([{ name: "jq", version: "1.7" }, { name: "ripgrep", version: "14.1.0" }] as never)},
+          now()
+        )
+      `;
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+        VALUES
+          (${jobA1}, ${projectA}, ${canvasA}, 'explore', 'succeeded', ${sql.json({ runtime_image: { runtime_image_id: imageId, runtime_image_version_id: versionId, image_key: imageKey } } as never)}),
+          (${jobA2}, ${projectA}, ${canvasA}, 'explore', 'succeeded', ${sql.json({ runtime_image: { runtime_image_id: imageId, runtime_image_version_id: versionId, image_key: imageKey } } as never)}),
+          (${jobB1}, ${projectB}, ${canvasB}, 'explore', 'succeeded', ${sql.json({ runtime_image: { runtime_image_id: imageId, runtime_image_version_id: versionId, image_key: imageKey } } as never)})
+      `;
+      await sql`
+        INSERT INTO job_attempts (id, job_id, attempt_no, status)
+        VALUES
+          (${attemptA1}, ${jobA1}, 1, 'succeeded'),
+          (${attemptA2}, ${jobA2}, 1, 'succeeded')
+      `;
+
+      // 1. uncollected before any observer flush
+      const beforeObs = await queryRuntimeImageToolsObservability(sql, {}, { imageKey });
+      const jqBefore = beforeObs.items.find((i) => i.tool_name === "jq");
+      assert.ok(jqBefore);
+      assert.equal(jqBefore.observation_status, "uncollected");
+      assert.equal(jqBefore.invocation_count, null);
+      assert.equal(jqBefore.used_jobs, null);
+
+      // 2. flush observer on attemptA1 (uses jq only)
+      const observerA1 = createRuntimeImageToolUsageObserver({
+        db: sql,
+        projectId: projectA,
+        jobId: jobA1,
+        attemptId: attemptA1,
+        runtimeImageId: imageId,
+        runtimeImageVersionId: versionId,
+        imageKey,
+        toolsManifestSha256: null,
+        flushIntervalMs: 60_000,
+      });
+      observerA1.observeStreamEvent("bash", { command: "jq '.a' file.json" });
+      await observerA1.flush();
+
+      const partialObs = await queryRuntimeImageToolsObservability(sql, {}, { imageKey });
+      assert.equal(partialObs.items.find((i) => i.tool_name === "jq")?.observation_status, "observed_used");
+      assert.equal(partialObs.items.find((i) => i.tool_name === "jq")?.invocation_count, 1);
+      assert.equal(partialObs.items.find((i) => i.tool_name === "ripgrep")?.observation_status, "partial_no_usage_observed");
+
+      // 3. Control API RepairFeedback reject -> fix -> accept loop
+      await assert.rejects(
+        () =>
+          executeAgentSubmitRuntimeToolRequest(sql, {
+            projectId: projectA,
+            jobId: jobA1,
+            attemptId: attemptA1,
+            frozenImageKey: imageKey,
+            frozenImageVersionId: versionId,
+            idempotencyKey: "bad-key",
+            rawInput: { tool_name: "python-docx", reason: "短" },
+          }),
+        (err: unknown) => err instanceof ControlInputError && err.retryable === true,
+      );
+
+      const first = await executeAgentSubmitRuntimeToolRequest(sql, {
+        projectId: projectA,
+        jobId: jobA1,
+        attemptId: attemptA1,
+        frozenImageKey: imageKey,
+        frozenImageVersionId: versionId,
+        idempotencyKey: "ok-1",
+        rawInput: { tool_name: "Python_Docx", tool_kind: "python_package", reason: "项目A私有理由：解析 docx 报告" },
+      });
+      reqIdA = first.request_id;
+      assert.equal(first.action, "created");
+      assert.equal(first.support_job_count, 1);
+
+      // Same job dedup
+      const dup = await executeAgentSubmitRuntimeToolRequest(sql, {
+        projectId: projectA,
+        jobId: jobA1,
+        attemptId: attemptA1,
+        frozenImageKey: imageKey,
+        frozenImageVersionId: versionId,
+        idempotencyKey: "ok-2",
+        rawInput: { tool_name: "python-docx", tool_kind: "python_package", reason: "重复提报" },
+      });
+      assert.equal(dup.action, "already_supported");
+      assert.equal(dup.support_job_count, 1);
+
+      // Cross-project upvote merges and stays isolated
+      const second = await executeAgentSubmitRuntimeToolRequest(sql, {
+        projectId: projectB,
+        jobId: jobB1,
+        attemptId: null,
+        frozenImageKey: imageKey,
+        frozenImageVersionId: versionId,
+        idempotencyKey: "ok-3",
+        rawInput: { tool_name: "python docx", tool_kind: "python_package", reason: "项目B私有理由：生成证据摘要" },
+      });
+      assert.equal(second.action, "supported");
+      assert.equal(second.request_id, reqIdA);
+      assert.equal(second.support_job_count, 2);
+      assert.equal(second.support_project_count, 2);
+
+      // Project A scoped list only sees Project A's own counts and reasons (no cross-project leakage)
+      const scopedListA = await listRuntimeImageToolRequests(sql, { projectId: projectA }, { targetImageKey: imageKey });
+      assert.equal(scopedListA.items.length, 1);
+      const itemA = scopedListA.items[0]!;
+      assert.equal(itemA.support_job_count, 1);
+      assert.equal(itemA.support_project_count, 1);
+      assert.equal(itemA.recent_reasons.some((r) => r.reason.includes("项目B私有理由")), false);
+      assert.equal(itemA.recent_reasons.some((r) => r.job_id === jobB1), false);
+
+      // Platform-level global list aggregates deduplicated votes across both projects
+      const globalList = await listRuntimeImageToolRequests(sql, {}, { targetImageKey: imageKey });
+      assert.equal(globalList.items.length, 1);
+      assert.equal(globalList.items[0]?.support_job_count, 2);
+      assert.equal(globalList.items[0]?.support_project_count, 2);
+
+      // Review decision never mutates runtime_images or runtime_image_versions
+      const [imgBefore] = await sql`SELECT updated_at, enabled FROM runtime_images WHERE id = ${imageId}`;
+      const [verBefore] = await sql`SELECT trust_status, tools_json FROM runtime_image_versions WHERE id = ${versionId}`;
+
+      const reviewed = await reviewRuntimeImageToolRequest(
+        sql,
+        { actor: { type: "user", name: "admin-test" }, ip: "127.0.0.1", headers: {} } as never,
+        reqIdA,
+        { status: "planned", decision_reason: "纳入下个迭代评审" },
+      );
+      assert.equal(reviewed.status, "planned");
+      assert.equal(reviewed.reviewed_by, "admin-test");
+
+      const [imgAfter] = await sql`SELECT updated_at, enabled FROM runtime_images WHERE id = ${imageId}`;
+      const [verAfter] = await sql`SELECT trust_status, tools_json FROM runtime_image_versions WHERE id = ${versionId}`;
+      assert.equal(imgAfter?.enabled, imgBefore?.enabled);
+      assert.equal(verAfter?.trust_status, verBefore?.trust_status);
+      assert.deepEqual(verAfter?.tools_json, verBefore?.tools_json);
+    } finally {
+      await sql`DELETE FROM runtime_image_tool_requests WHERE target_image_key = ${imageKey}`;
+      await sql`DELETE FROM jobs WHERE id IN (${jobA1}, ${jobA2}, ${jobB1})`;
+      await sql`DELETE FROM canvases WHERE id IN (${canvasA}, ${canvasB})`;
+      await sql`DELETE FROM runtime_images WHERE id = ${imageId}`;
+      await deleteProjectsLeavingAuditShells(sql, [projectA, projectB]);
+    }
+  });
+}

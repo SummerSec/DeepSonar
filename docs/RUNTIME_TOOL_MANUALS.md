@@ -21,7 +21,7 @@ Scheduler 为使用官方镜像的所有角色注入短提示：先读取索引�
 
 ## 维护和验收
 
-权威来源为 `agent-harness/runtime-manuals/catalog.json`。工具、版本、包装入口或镜像继承变化时必须同步更新目录；手册变更计入镜像 build fingerprint，使对应镜像重新构建。
+权威来源为 `agent-harness/runtime-manuals/catalog.json`。工具、版本、包装入口或镜像继承变化时必须同步更新目录；手册变更计入镜像 build fingerprint，使对应镜像重新构建。工具清单同步对齐主命令名后即自动接入宿主机观测切面，见 [ADR-0035](architecture/adr/0035-runtime-image-tool-aspect-observability.md)。
 
 ```bash
 pnpm ci:unit:runtime-manuals

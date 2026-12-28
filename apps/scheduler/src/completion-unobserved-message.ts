@@ -26,6 +26,7 @@ export const OPTIONAL_AUXILIARY_CONTROL_OPERATIONS: ReadonlySet<string> = new Se
   "suggest_project_skills",
   "record_skill_choice",
   "request_project_knowledge",
+  "submit_runtime_tool_request",
 ]);
 
 /** 属于平台未决外部效果或平台修正账本阻塞的完成拒绝码。 */

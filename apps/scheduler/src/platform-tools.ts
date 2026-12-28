@@ -79,6 +79,12 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
     "- 选择纪律：按本轮任务证据需求匹配 `purpose` / `capabilities` / `selection_hints`（例：APK→mobile，Chromium/CDP→chrome-test，hdc 设备→openharmony-test，Java/Python/Go/Rust PoC→kali-minimal）；再核对角色 CLI ∈ `compatible_agent_clis` 且 `readiness=ready`。intent.`runtime_image_key` 只能原样复制返回的 image_key；省略则按角色缺省镜像。不得填写 OCI/digest/目录外 key（`invalid_runtime_image`）；非 ready 整单拒绝（`runtime_image_not_ready`）。",
     "- 示例：`{}`",
   ].join("\n"),
+  submit_runtime_tool_request: [
+    "### `submit_runtime_tool_request` — 提报镜像缺少的工具需求（非阻塞）",
+    "- 参数：`tool_name`（必填，1..128 字符）、`tool_kind`（`cli|python_package|script|security_tool|other`，默认 `cli`）、`reason`（必填，4..500 字符）；可选 `target_image_key`（省略时默认绑定当前运行镜像）、`suggested_source`（包名/源地址建议）。",
+    "- 边界：重复需求按 `(target_image_key, normalized_tool_key)` 自动归并认同（点赞）；同一 Job 重复提交自动去重。本操作仅记录诉求供维护者审议，不会自动安装工具，失败不阻塞主任务。",
+    '- 示例：`{"tool_name":"ffuf","tool_kind":"security_tool","reason":"需要并发路径枚举以验证路由鉴权边界"}`',
+  ].join("\n"),
   list_capabilities: [
     "### `list_capabilities` — 查询本 Job 可见的 Capability Pack 摘要",
     "- 参数（均可选）：`scope`（builtin|global|project|task|session）、`limit`、`offset`。",

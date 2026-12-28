@@ -40,6 +40,12 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
     readOnly: true,
     eventType: null,
   },
+  submit_runtime_tool_request: {
+    summary: "Submit a non-blocking runtime image tool request",
+    description: "Record a request for a missing CLI tool, Python package, script, or security tool on a runtime image. Duplicate requests for the same (target_image_key, normalized_tool_key) automatically merge and upvote; repeated calls from the same Job are deduplicated. Requests never auto-install tools and failures never block the Job.",
+    readOnly: false,
+    eventType: null,
+  },
   list_available_agent_clis: {
     summary: "List Agent CLIs available to the current Hub Job",
     description: "Return the project-enabled Agent CLI allowlist (pi / dsh) with soft-default markers. Hub may propose agent_cli from this catalog; omitting lets authorized provider/model candidates determine the CLI, with explicit project/global preferences used only to resolve cross-CLI ambiguity.",
