@@ -209,6 +209,12 @@ export const PLATFORM_TOOL_META: Record<PlatformToolName, PlatformToolMetaEntry>
     summary: "获取项目已启用的可信镜像目录",
     description: "让 Hub 按需获取本项目已启用且可信的镜像目录（含 purpose/tool_summary/not_included/capabilities/selection_hints），按任务匹配后原样复制 image_key，禁止猜测。",
   },
+  submit_runtime_tool_request: {
+    group: "skills",
+    title: "提报镜像工具需求",
+    summary: "非阻塞反馈希望镜像新增的工具",
+    description: "允许业务与协调角色向平台反馈希望某镜像补充的工具（按规范工具名去重归并并累计认同），仅用于人工审议，不会自动安装或修改镜像。",
+  },
   list_available_agent_clis: {
     group: "skills",
     title: "查询可用 Agent CLI",

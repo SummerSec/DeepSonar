@@ -1,9 +1,12 @@
 import { ImageLayers } from "../components/BusinessIcons";
 import { ArrowsClockwise, DownloadSimple, MagnifyingGlass, Plus, SealCheck, ShieldWarning } from "@phosphor-icons/react";
+import { Layers, MessageSquarePlus, Wrench } from "kubai-icons-react";
 import { useEffect, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { useAuth } from "../auth";
 import { useConfirmDialog } from "../components/ConfirmDialog";
+import { RuntimeImageToolsObservabilityPanel } from "../components/runtime-images/RuntimeImageToolsObservabilityPanel";
+import { RuntimeImageToolRequestsPanel } from "../components/runtime-images/RuntimeImageToolRequestsPanel";
 import {
   api,
   isSupportedRuntimeImageRegistryEnvelope,
@@ -42,15 +45,29 @@ import {
   shortImageRef,
 } from "../runtime-image-pull";
 import { EmptyState, HelpTip, PageHeader, PageSkeleton, formatTime } from "../ui";
-
-const TRUST_STYLE: Record<RuntimeImageTrustStatus, string> = {
-  trusted: "border-emerald-400/20 bg-emerald-400/[.08] text-emerald-300",
-  quarantined: "border-amber-400/20 bg-amber-400/[.08] text-amber-300",
-  scanning: "border-sky-400/20 bg-sky-400/[.08] text-sky-300",
-  disabled: "border-zinc-400/20 bg-zinc-400/[.08] text-zinc-400",
-  rejected: "border-red-400/20 bg-red-400/[.08] text-red-300",
-  revoked: "border-red-400/30 bg-red-400/[.12] text-red-200",
-};
+import {
+  canApproveVersion,
+  imageDescriptionLabel,
+  imageMatchesPlatform,
+  isOfficialSpecialty,
+  isSystemBaseRuntime,
+  isThirdPartyImage,
+  localCheckLabel,
+  localCheckStyle,
+  parseRuntimeImagesPageTab,
+  PLATFORM_FILTERS,
+  platformLabel,
+  REGISTRY_CHANNEL_OPTIONS,
+  registryChannelLabel,
+  registryChannelMutationError,
+  registrySourceLabel,
+  shortDigest,
+  signatureLabel,
+  sizeLabel,
+  TRUST_STYLE,
+  versionMatchesPlatform,
+  type RuntimeImagesPageTab,
+} from "./runtime-images-helpers";
 
 function TrustBadge({ status }: { status: RuntimeImageTrustStatus | null }) {
   const value = status ?? "quarantined";
@@ -59,132 +76,6 @@ function TrustBadge({ status }: { status: RuntimeImageTrustStatus | null }) {
       {value}
     </span>
   );
-}
-
-function shortDigest(value: string | null) {
-  return value ? `${value.slice(0, 19)}…${value.slice(-8)}` : "digest pending";
-}
-
-function sizeLabel(bytes: number | null) {
-  return bytes ? `${Math.round(bytes / 1024 / 1024)} MiB` : "—";
-}
-
-function signatureLabel(version: RuntimeImageVersion): string {
-  const status = version.scan_summary_json.signature;
-  if (status === "skipped" || version.signature_json?.skipped) return "跳过";
-  if (status === "verified" || version.signature_json) return "已验证";
-  return "—";
-}
-
-/** 系统默认运行环境（RoleConfig.runtime_image_key=null 时调度器使用的最小 Base） */
-function isSystemBaseRuntime(image: RuntimeImageSummary): boolean {
-  return image.image_key === "deepsonar-base";
-}
-
-function isOfficialSpecialty(image: RuntimeImageSummary): boolean {
-  return image.official && !isSystemBaseRuntime(image);
-}
-
-function isThirdPartyImage(image: RuntimeImageSummary): boolean {
-  return !image.official;
-}
-
-function canApproveVersion(version: RuntimeImageVersion): { ok: boolean; reason: string } {
-  const latestSucceeded = version.scans.some((scan) => scan.status === "succeeded");
-  if (version.trust_status === "trusted") return { ok: false, reason: "已是可信版本" };
-  if (version.trust_status === "revoked") return { ok: false, reason: "已撤销，不能再批准" };
-  if (!latestSucceeded) return { ok: false, reason: "需先完成准入扫描（状态 succeeded）" };
-  if (!version.digest || !version.resolved_ref) return { ok: false, reason: "尚未固定不可变 digest" };
-  return { ok: true, reason: "" };
-}
-
-function localCheckLabel(value: boolean | null | undefined): string {
-  return value === true ? "通过" : value === false ? "未通过" : "未知";
-}
-
-function localCheckStyle(value: boolean | null | undefined): string {
-  return value === true
-    ? "text-emerald-300 bg-emerald-400/[.08] ring-emerald-400/20"
-    : value === false
-      ? "text-red-300 bg-red-400/[.08] ring-red-400/20"
-      : "theme-chip ring-1 ring-[var(--line)]";
-}
-
-const OFFICIAL_DESCRIPTION_ZH: Record<string, string> = {
-  "deepsonar-chrome-audit": "Chrome / C++ 静态分析专项运行时（含 Semgrep C++、Clang/LLVM 与 binutils）",
-  "deepsonar-chrome-fuzz": "V8 d8 模糊测试专项运行时（含 Clang/LLVM、libFuzzer 与 AFL++）",
-  "deepsonar-chrome-test": "Chromium 无头浏览器与 CDP 动态验证专项运行时",
-};
-
-function imageDescriptionLabel(image: RuntimeImageSummary): string {
-  const raw = image.description?.trim() ?? "";
-  if (raw && /[\u4e00-\u9fff]/u.test(raw)) return raw;
-  return OFFICIAL_DESCRIPTION_ZH[image.image_key] ?? (raw || "暂无描述");
-}
-
-function registrySourceLabel(registry: RuntimeImageRegistry): string {
-  const source = registry.source;
-  if (typeof source === "string") {
-    if (source === "remote") return "remote（GitHub Release）";
-    if (source === "bundled") return "bundled（内置回退）";
-    if (source === "upload") return "手动更新市场";
-    return source;
-  }
-  if (source && typeof source === "object") {
-    return source.kind ?? source.url ?? "未说明";
-  }
-  const metadataSource = registry.metadata?.source;
-  return typeof metadataSource === "string" ? metadataSource : "未说明";
-}
-
-function platformLabel(platforms: string[] | null | undefined): string {
-  if (!platforms?.length) return "—";
-  return platforms.join(" · ");
-}
-
-function versionMatchesPlatform(version: RuntimeImageVersion, platform: string | null): boolean {
-  if (!platform) return true;
-  const platforms = version.platforms_json ?? [];
-  if (platforms.length === 0) return true;
-  return platforms.includes(platform);
-}
-
-function imageMatchesPlatform(image: RuntimeImageSummary, platform: string | null): boolean {
-  if (!platform) return true;
-  const platforms = image.platforms_json ?? [];
-  if (platforms.length === 0) return true;
-  return platforms.includes(platform);
-}
-
-const PLATFORM_FILTERS = [
-  { id: null as string | null, label: "全部平台" },
-  { id: "linux/amd64", label: "linux/amd64" },
-  { id: "linux/arm64", label: "linux/arm64" },
-];
-
-const REGISTRY_CHANNEL_OPTIONS: ReadonlyArray<{
-  id: RuntimeImageRegistryChannel;
-  label: string;
-  host: string;
-}> = [
-  { id: "github", label: "GitHub Container Registry", host: "ghcr.io" },
-  { id: "dockerhub", label: "Docker Hub", host: "docker.io" },
-  { id: "aliyun-acr", label: "阿里云 ACR", host: "cr.aliyuncs.com" },
-];
-
-function registryChannelLabel(channel: RuntimeImageRegistryChannel): string {
-  return REGISTRY_CHANNEL_OPTIONS.find((option) => option.id === channel)?.label ?? channel;
-}
-
-function registryChannelMutationError(cause: unknown): string {
-  const message = cause instanceof Error ? cause.message : String(cause);
-  if (/\b403\b|PROJECT_SCOPE_FORBIDDEN|AUTH_SCOPE_REQUIRED|images:manage|权限|forbidden/i.test(message)) {
-    return "当前账号无权切换官方仓库通道（需要 images:manage 权限）";
-  }
-  if (/\b401\b|unauthori[sz]ed|登录已失效|鉴权/i.test(message)) {
-    return "登录已失效或未登录，请重新登录后再切换官方仓库通道";
-  }
-  return message ? `切换官方仓库通道失败：${message}` : "切换官方仓库通道失败，请稍后重试";
 }
 
 function LocalCandidatePanel({
@@ -258,8 +149,15 @@ function LocalCandidatePanel({
 export function RuntimeImagesPage() {
   const confirm = useConfirmDialog();
   const { projectId: routeProjectId } = useParams<{ projectId: string }>();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const projectId = routeProjectId || searchParams.get("project_id") || undefined;
+  const activeTab = parseRuntimeImagesPageTab(searchParams.get("tab"));
+  const setActiveTab = (next: RuntimeImagesPageTab) => {
+    const params = new URLSearchParams(searchParams);
+    if (next === "catalog") params.delete("tab");
+    else params.set("tab", next);
+    setSearchParams(params, { replace: true });
+  };
   const { me } = useAuth();
   const [rows, setRows] = useState<RuntimeImageSummary[]>([]);
   const [selected, setSelected] = useState<RuntimeImageDetail | null>(null);
@@ -865,7 +763,7 @@ export function RuntimeImagesPage() {
         title={projectId ? "镜像 · 项目视图" : "镜像市场"}
         subtitle={undefined}
         actions={
-          !projectId ? (
+          !projectId && activeTab === "catalog" ? (
             <div className="flex flex-wrap items-center gap-2">
               <button className="secondary-button" disabled={busy !== null} onClick={syncRegistry} title="刷新官方镜像目录">
                 <ArrowsClockwise size={14} /> 同步市场
@@ -901,6 +799,49 @@ export function RuntimeImagesPage() {
         }
       />
 
+      <div role="tablist" aria-label="镜像治理视图" className="theme-divider mb-4 flex flex-wrap items-center gap-1 border-b pb-2">
+        {([
+          { id: "catalog" as const, label: "镜像目录", Icon: Layers },
+          { id: "tools" as const, label: "工具观测", Icon: Wrench },
+          { id: "requests" as const, label: "工具需求", Icon: MessageSquarePlus },
+        ]).map(({ id, label, Icon }) => {
+          const isActive = activeTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              id={`runtime-images-tab-${id}`}
+              aria-selected={isActive}
+              aria-controls={`runtime-images-panel-${id}`}
+              className={isActive ? "primary-button !py-1.5 !text-[12px]" : "secondary-button !py-1.5 !text-[12px]"}
+              onClick={() => setActiveTab(id)}
+            >
+              <Icon size={14} trigger="auto" />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {activeTab === "tools" ? (
+        <div role="tabpanel" id="runtime-images-panel-tools" aria-labelledby="runtime-images-tab-tools">
+          <RuntimeImageToolsObservabilityPanel
+            projectId={projectId}
+            imageOptions={rows.map((item) => ({ image_key: item.image_key, name: item.name }))}
+          />
+        </div>
+      ) : activeTab === "requests" ? (
+        <div role="tabpanel" id="runtime-images-panel-requests" aria-labelledby="runtime-images-tab-requests">
+          <RuntimeImageToolRequestsPanel
+            projectId={projectId}
+            canManage={canManageRegistryChannel}
+            canApprove={canAdoptLocal}
+            imageOptions={rows.map((item) => ({ image_key: item.image_key, name: item.name }))}
+          />
+        </div>
+      ) : (
+        <div role="tabpanel" id="runtime-images-panel-catalog" aria-labelledby="runtime-images-tab-catalog">
       <div className="mb-4 flex flex-wrap items-center gap-2.5">
         <label className="selector-search min-w-[220px] flex-1 sm:max-w-[320px]">
           <MagnifyingGlass size={14} />
@@ -1441,6 +1382,8 @@ export function RuntimeImagesPage() {
           </div>
         );
       })()}
+        </div>
+      )}
 
       {selected && (
         <div
