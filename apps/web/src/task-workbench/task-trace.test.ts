@@ -107,5 +107,6 @@ test("trace projects Plan v2 autonomous DAG, user attestation gate, and stopped 
     },
   });
   assert.equal(stopped[1]?.status, "failed");
-  assert.equal(stopped[1]?.reason, "停止原因：missing_output");
+  assert.equal(stopped[1]?.reason, "停止原因：前置子任务缺少留存输出");
+  assert.doesNotMatch(stopped[1]?.reason ?? "", /missing_output/);
 });

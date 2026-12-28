@@ -342,3 +342,50 @@ test("#1918 只读诊断：区分开放人工请求、已回复待自动续接�
   });
   assert.equal(staleLastStatus.kind, "none");
 });
+
+test("Plan v2 stopped state surfaces Chinese stop_reason in unfinished_diagnostic without raw snake_case", () => {
+  const missingOutput = deriveUnfinishedTaskDiagnostic({
+    status: "active",
+    execution_state: "running",
+    active_count: 0,
+    job_count: 2,
+    started_at: "2026-12-28T01:00:00Z",
+    ended_at: "2026-12-28T01:10:00Z",
+    root_status: "active",
+    report_status: null,
+    last_terminal_job_id: JOB_A,
+    last_terminal_job_status: "succeeded",
+    last_job_id: JOB_A,
+    last_job_status: "succeeded",
+    target_json: {
+      plan_objective: { status: "stopped" },
+      plan_execution: { stop_reason: "missing_output" },
+    },
+  });
+  UnfinishedTaskDiagnostic.parse(missingOutput);
+  assert.equal(missingOutput.kind, "succeeded_unreported");
+  assert.equal(missingOutput.blocker, "MISSING_COMPLETION_OR_REPORT");
+  assert.equal(missingOutput.stop_reason, "前置子任务缺少留存输出，后续阶段已停止");
+  assert.doesNotMatch(missingOutput.stop_reason, /missing_output/);
+
+  const unknownReason = deriveUnfinishedTaskDiagnostic({
+    status: "active",
+    execution_state: "running",
+    active_count: 0,
+    job_count: 1,
+    started_at: "2026-12-28T01:00:00Z",
+    ended_at: "2026-12-28T01:10:00Z",
+    root_status: "active",
+    report_status: null,
+    last_terminal_job_id: JOB_A,
+    last_terminal_job_status: "succeeded",
+    last_job_id: JOB_A,
+    last_job_status: "succeeded",
+    target_json: {
+      plan_objective: { status: "stopped" },
+      plan_execution: { stop_reason: "custom_internal_code" },
+    },
+  });
+  assert.equal(unknownReason.stop_reason, "执行计划已停止，后续阶段未继续派发");
+  assert.doesNotMatch(unknownReason.stop_reason, /custom_internal_code/);
+});

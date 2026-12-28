@@ -52,7 +52,7 @@ assert.equal(DEEPSONAR_CONTROL_SKILL_NAME, "deepsonar-control");
 // including #903 stale-grant exit, actionable human-request guidance, the #1032 P2-5
 // env-dump guard, #1094 HTTP-operation bootstrap, #1774 unified control-API next-action note,
 // and governed sandbox control CLI (deepsonar-ctl) wrapper guidance.
-const expectedSkillSha256 = "8b39deebab367691d07c83748fa7dc76b6268d8a042e0351065f4ad8d0fcbaa7";
+const expectedSkillSha256 = "52e9c17a13144803dcfe23392456c6befffd21ae98c3c85af5cc8de64fd9bf66";
 const canonicalSkillBytes = Buffer.from(
   `{"name":"deepsonar-control","files":{"SKILL.md":${JSON.stringify(skillContent)}}}`,
   "utf8",

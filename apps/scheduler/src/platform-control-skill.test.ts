@@ -93,9 +93,11 @@ test("平台 Skill 记录 Job 级 API 的发现和调用路径", () => {
   assert.match(content, /deepsonar-ctl op <operationId>/);
   assert.match(content, /deepsonar-ctl receipt <operationId> <uuid>/);
   assert.match(content, /不构成第二通道/);
+  assert.match(content, /通过 emit_fact 的 artifact\.extensions\["plan\.output"\]/);
+  assert.match(content, /不要误传给 emit_finding/);
   assert.equal(
     DEEPSONAR_CONTROL_SKILL_SHA256,
-    "8b39deebab367691d07c83748fa7dc76b6268d8a042e0351065f4ad8d0fcbaa7",
+    "52e9c17a13144803dcfe23392456c6befffd21ae98c3c85af5cc8de64fd9bf66",
   );
 });
 

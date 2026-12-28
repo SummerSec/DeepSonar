@@ -1,7 +1,7 @@
 # Plan 缺口投影与操作员证据绑定（#775 A）
 
 > 状态：**as-built（A 审计可见性与操作员判据绑定、#767 可选目标评审关联、C/v2 执行型闭环、#1589 自主默认预算 DAG 与独立人工签收门开关）**；B/v1 仅保留只读历史，新写入与执行仅允许 C/v2。真实模型效果与非模型语义质量未验证。
-> 同步日期：2026-12-13
+> 同步日期：2026-12-28
 
 ## 读取与报告
 
@@ -90,6 +90,7 @@ expected_review_sha256: <当前评审依据摘要>
 
 - **统一物化路径**：接纳 v2 Plan 后，Scheduler 在同一事件事务内计算 ready tasks，并调用 `event-ingestion` 的共享 Hub Intent materializer，复用现有 Canvas 引用、角色、运行时镜像、CLI、Provider / model、Finding / Verify、快照、网络策略、共享资产、Intent 节点与边的准入及落库逻辑，不建立第二套 worker queue 或执行器。Plan task 的 scheduler-owned context 冻结目标 / 路线 / task SHA、分发事件及依赖输出引用。
 - **依赖释放门禁**：`depends_on` 仅在前置 task 的 Job 与最新 Attempt 成功、当前目标 revision 与 task SHA 匹配、Fact / Finding 当前未拒绝、Artifact 为 `submitted` 且未 `superseded` 时释放。Artifact 与该 Attempt 的 fact / finding 事件必须携带一致的严格 `plan.output` extension，精确覆盖该 task 全部 `expected_outputs`；关联的每条留存 Evidence 须通过路径、finalized manifest、长度与实际 SHA 校验。单纯 Evidence 行、done-only、`PlanResult`、旧目标 / Attempt、未知效果或不完整来源均不能释放；该校验仅证明输出来源与留存，不替代操作员语义完成授权。
+- **沙箱留存闭环与前置 `RepairFeedback`**：真实沙箱 Worker 的命名输出通过 `emit_fact`（`emit_finding` 不接受 `artifact` 字段，误传时立即返回可修正 `RepairFeedback` 指向 `emit_fact`）提交 `artifact.extensions["plan.output"]` 与 `/workspace/...` 证据文件。Scheduler 在落库前自动校验身份与预期输出名、读取工作区普通文件（单文件 1B..2MiB、单次 Attempt 最多 32 个文件合计 8MiB）、拒绝凭据原值与占位 SHA，并以 `kind: "plan_output"`（不进入 Session Viewer）原子留存到 `attempts/<attemptId>/outputs/<sha256>-<name>` 与 `manifest.json` 后改写 `evidence.uri` 与 `sha256`。`mark_job_done` 进入 `prepare` 预留前校验当前 Attempt 全部 `expected_outputs` 均已有效留存，缺失时同会话返回可修正反馈；当 `acceptedCompletionSupersedesRunnerFailure` 成立时，`evidenceWriter.finalize` 不将已被接纳完成覆盖的运行报错写入 `manifest.capture_error`。
 
 ### Job-scoped objective 读取与首个 Hub submit
 
