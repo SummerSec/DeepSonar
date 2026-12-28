@@ -1365,3 +1365,215 @@ test("#1938 registry.ts remains free of eager config/db/metrics imports", () => 
   );
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
 });
+
+test("#1946 Fastify Control API 路由将白名单快照拒绝映射为 422/503/409 并保持未知 40P01 为脱敏 500 HANDLER_FAILED", () => {
+  const schedulerRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const script = `
+    import assert from "node:assert/strict";
+    import { randomUUID } from "node:crypto";
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+    import { mock } from "node:test";
+    import { buildRepairFeedback } from "@deepsonar/shared-types";
+    import Fastify from "fastify";
+    import { classifyHubSnapshotControlError } from "./src/control-input.ts";
+    import { ModelCatalogMismatchError } from "./src/provider-effective-model.ts";
+    import { ProviderCredentialResolveError } from "./src/domains/provider-adapter/resolve-credential.ts";
+    import { SnapshotUnresolvableError } from "./src/domains/role-runtime-snapshot/index.ts";
+
+    const jobId = randomUUID();
+    const projectId = randomUUID();
+    const canvasId = randomUUID();
+    const attemptId = randomUUID();
+    const tokenId = randomUUID();
+    const principal = {
+      tokenId,
+      tokenPrefix: "deepsonarcap_1946test",
+      jobId,
+      jobType: "hub_reason",
+      projectId,
+      canvasId,
+      roleName: "hub_reason",
+      roleConfigId: null,
+      roleConfigVersion: null,
+      snapshotSha256: "a".repeat(64),
+      operationIds: ["submit_hub_decision"],
+      issuedAt: "2026-12-28T00:00:00.000Z",
+      expiresAt: "2030-01-01T00:00:00.000Z",
+    };
+
+    const fakeSql = Object.assign(async () => [], {
+      begin: async (fn) => fn(fakeSql),
+      json: (v) => v,
+    });
+    const dbUrl = pathToFileURL(path.resolve(process.cwd(), "src/db.js")).href;
+    const dbMod = await import("./src/db.ts");
+    mock.module(dbUrl, { namedExports: { ...dbMod, sql: fakeSql } });
+    const tokensUrl = pathToFileURL(path.resolve(process.cwd(), "src/domains/platform-api/tokens.js")).href;
+    const tokensMod = await import("./src/domains/platform-api/tokens.ts");
+    mock.module(tokensUrl, {
+      namedExports: {
+        ...tokensMod,
+        authenticateJobCapabilityToken: async () => principal,
+      },
+    });
+
+    const { registerPlatformControlRoutes, clearPlatformApiIdempotencyCache } = await import("./src/domains/platform-api/routes.ts");
+    const { registerRuntimeHandler, registerRuntimeTerminalState, unregisterRuntimeHandler } = await import("./src/domains/platform-api/registry.ts");
+    const { resetConsecutiveHandlerFailure } = await import("./src/domains/platform-api/handler-failure-log.ts");
+    const { controlInputRuntimeRejection } = await import("./src/executor-real.ts");
+
+    clearPlatformApiIdempotencyCache();
+    registerRuntimeTerminalState(jobId, attemptId, () => null);
+    const app = Fastify();
+    registerPlatformControlRoutes(app);
+    await app.ready();
+
+    const makeBody = () => ({ complete: { from: [], description: "test decision" } });
+    const invoke = async (errorToThrow, key) => {
+      registerRuntimeTerminalState(jobId, attemptId, () => null);
+      registerRuntimeHandler(jobId, async () => {
+        const classified = classifyHubSnapshotControlError(errorToThrow, {
+          intentPathPrefix: "intents.0",
+          allowedProviders: ["openai"],
+        });
+        if (classified) throw controlInputRuntimeRejection(classified);
+        throw errorToThrow;
+      }, ["submit_hub_decision"]);
+      const res = await app.inject({
+        method: "POST",
+        url: \`/control/v1/jobs/\${jobId}/operations/submit_hub_decision\`,
+        headers: {
+          authorization: "Bearer deepsonarcap_1946test_abcdefghijklmnopqrstuvwxyz012345",
+          "idempotency-key": key,
+          "content-type": "application/json",
+        },
+        payload: makeBody(),
+      });
+      unregisterRuntimeHandler(jobId);
+      return { status: res.statusCode, body: res.json(), raw: res.body };
+    };
+
+    const handlerLogs = [];
+    const origError = console.error;
+    console.error = (...args) => {
+      if (args[0] === "[platform-api] HANDLER_FAILED" && typeof args[1] === "string") {
+        handlerLogs.push(JSON.parse(args[1]));
+      }
+    };
+    try {
+      // 1) ModelCatalogMismatchError -> 422 invalid_model
+      const modelErr = new SnapshotUnresolvableError(new ModelCatalogMismatchError(
+        "model missing sk-live-secret-1234567890",
+        "bad-model",
+        ["gpt-5"],
+        buildRepairFeedback({
+          category: "model_correctable",
+          code: "model_not_in_catalog",
+          operation: "resolve_model",
+          path: "model_ref",
+          message: "model missing sk-live-secret-1234567890",
+          next_action: "pick_catalog_model",
+        }),
+        "model_not_in_catalog",
+      ));
+      const rModel = await invoke(modelErr, randomUUID());
+      assert.equal(rModel.status, 422);
+      assert.equal(rModel.body.error_code, "invalid_model");
+      assert.equal(rModel.body.repair.category, "model_correctable");
+      assert.equal(rModel.raw.includes("sk-live-secret-1234567890"), false);
+
+      // 2) ProviderCredentialResolveError(model_correctable / transient_retryable / permanent_failure)
+      const credCorrectable = new SnapshotUnresolvableError(new ProviderCredentialResolveError(
+        "provider_credential_no_match",
+        buildRepairFeedback({
+          category: "model_correctable",
+          code: "provider_credential_no_match",
+          operation: "resolve_provider_credential",
+          path: "provider",
+          message: "no match sk-live-secret-1234567890",
+          next_action: "choose_other_provider",
+        }),
+      ));
+      const rCred1 = await invoke(credCorrectable, randomUUID());
+      assert.equal(rCred1.status, 422);
+      assert.equal(rCred1.body.error_code, "invalid_credential");
+      assert.equal(rCred1.body.repair.category, "model_correctable");
+      assert.equal(rCred1.body.retryable, true);
+      assert.equal(rCred1.raw.includes("sk-live-secret-1234567890"), false);
+
+      const credTransient = new SnapshotUnresolvableError(new ProviderCredentialResolveError(
+        "provider_credential_health_unavailable",
+        buildRepairFeedback({
+          category: "transient_retryable",
+          code: "provider_credential_health_unavailable",
+          operation: "resolve_provider_credential",
+          path: "credential",
+          message: "unhealthy Bearer secret-token-9999999999",
+          next_action: "check_provider_health_and_retry",
+        }),
+      ));
+      const rCred2 = await invoke(credTransient, randomUUID());
+      assert.equal(rCred2.status, 503);
+      assert.equal(rCred2.body.error_code, "invalid_credential");
+      assert.equal(rCred2.body.repair.category, "transient_retryable");
+      assert.equal(rCred2.body.retryable, true);
+      assert.equal(rCred2.raw.includes("secret-token-9999999999"), false);
+
+      const credPermanent = new SnapshotUnresolvableError(new ProviderCredentialResolveError(
+        "provider_credential_cli_mismatch",
+        buildRepairFeedback({
+          category: "permanent_failure",
+          code: "provider_credential_cli_mismatch",
+          operation: "resolve_provider_credential",
+          path: "agent_cli",
+          message: "cli mismatch",
+          next_action: "enable_compatible_credential",
+        }),
+      ));
+      const rCred3 = await invoke(credPermanent, randomUUID());
+      assert.equal(rCred3.status, 409);
+      assert.equal(rCred3.body.error_code, "invalid_agent_cli");
+      assert.equal(rCred3.body.repair.category, "permanent_failure");
+      assert.equal(rCred3.body.retryable, false);
+
+      assert.equal(handlerLogs.length, 0, "受控拒绝不得记为 HANDLER_FAILED");
+
+      // 3) Unexpected Postgres 40P01 wrapped in SnapshotUnresolvableError -> 500 HANDLER_FAILED + sanitized diagnostic log
+      const deadlockKey = randomUUID();
+      const pgDeadlock = Object.assign(new Error("deadlock detected with Bearer deadlock-secret-123456"), { code: "40P01" });
+      const { status: res500, body: body500, raw: raw500 } = await invoke(new SnapshotUnresolvableError(pgDeadlock), deadlockKey);
+      assert.equal(res500, 500);
+      assert.equal(body500.error_code, "HANDLER_FAILED");
+      assert.equal(body500.repair.category, "unknown_external_effect");
+      assert.equal(raw500.includes("deadlock detected"), false);
+      assert.equal(raw500.includes("deadlock-secret-123456"), false);
+      assert.equal(handlerLogs.length, 1);
+      const log = handlerLogs[0];
+      assert.equal(log.job_id, jobId);
+      assert.equal(log.attempt_id, attemptId);
+      assert.equal(log.operation, "submit_hub_decision");
+      assert.equal(log.idempotency_key, deadlockKey);
+      assert.ok(typeof log.event_id === "string" && log.event_id.length > 0);
+      assert.ok(Array.isArray(log.stack_frames) && log.stack_frames.length >= 1);
+      assert.equal(log.error_code, "40P01");
+      assert.equal(JSON.stringify(log).includes("deadlock-secret-123456"), false);
+    } finally {
+      console.error = origError;
+      unregisterRuntimeHandler(jobId);
+      resetConsecutiveHandlerFailure(jobId);
+      await app.close();
+    }
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--experimental-test-module-mocks", "--input-type=module", "--import", "tsx", "-e", script],
+    {
+      cwd: schedulerRoot,
+      env: { ...process.env },
+      encoding: "utf8",
+      timeout: 30_000,
+    },
+  );
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+});

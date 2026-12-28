@@ -1,3 +1,6 @@
+import type { RepairFeedbackCategory } from "@deepsonar/shared-types";
+import { redactErrorMessageForLog } from "./safe-error-log.js";
+
 /** Stable business errors for inputs crossing the Agent/Scheduler boundary. */
 export const CONTROL_INPUT_ERROR_CODES = {
   invalidPayload: "invalid_payload",
@@ -126,6 +129,8 @@ export class ControlInputError extends Error {
   readonly code: ControlInputErrorCode;
   readonly path?: string;
   readonly details?: Record<string, unknown>;
+  readonly repairCategory?: RepairFeedbackCategory;
+  readonly nextAction?: string;
   /**
    * When true, the real-agent driver must surface the message to the Worker and
    * continue the run (do not convert into fatal "语义事件处理失败").
@@ -139,13 +144,20 @@ export class ControlInputError extends Error {
     message: string,
     path?: string,
     details?: Record<string, unknown>,
+    options?: {
+      repairCategory?: RepairFeedbackCategory;
+      nextAction?: string;
+      retryable?: boolean;
+    },
   ) {
     super(`[${code}] ${message}`);
     this.name = "ControlInputError";
     this.code = code;
     this.path = path;
     this.details = details;
-    this.retryable = AGENT_CORRECTABLE_CONTROL_CODES.has(code);
+    this.repairCategory = options?.repairCategory;
+    this.nextAction = options?.nextAction;
+    this.retryable = options?.retryable ?? AGENT_CORRECTABLE_CONTROL_CODES.has(code);
   }
 }
 
@@ -272,6 +284,276 @@ export function isHubRuntimeImageResolutionError(error: unknown): boolean {
     if (HUB_RUNTIME_IMAGE_RESOLUTION_RE.test(message)) return true;
   }
   return false;
+}
+
+const SNAPSHOT_REPAIR_CATEGORIES: ReadonlySet<RepairFeedbackCategory> = new Set([
+  "model_correctable",
+  "permanent_failure",
+  "transient_retryable",
+]);
+
+const MODEL_CATALOG_MISMATCH_CODES: ReadonlySet<string> = new Set([
+  "model_not_in_catalog",
+  "model_allowlist_unconfigured",
+  "MODEL_CATALOG_MISMATCH",
+]);
+
+const SNAPSHOT_MESSAGE_MAX = 300;
+const SNAPSHOT_CAUSE_MAX_DEPTH = 8;
+
+type StructuredRepairLike = {
+  category?: unknown;
+  next_action?: unknown;
+  path?: unknown;
+  message?: unknown;
+  code?: unknown;
+};
+
+function safeSnapshotMessage(raw: unknown, fallback = "快照配置校验失败"): string {
+  const text = typeof raw === "string" ? raw : raw instanceof Error ? raw.message : String(raw ?? "");
+  const redacted = redactErrorMessageForLog(text).replace(/[\u0000-\u001f\u007f]/gu, " ").trim();
+  if (!redacted) return fallback;
+  return redacted.length <= SNAPSHOT_MESSAGE_MAX ? redacted : `${redacted.slice(0, SNAPSHOT_MESSAGE_MAX - 1)}…`;
+}
+
+function safeRepairCategory(value: unknown): RepairFeedbackCategory {
+  return typeof value === "string" && SNAPSHOT_REPAIR_CATEGORIES.has(value as RepairFeedbackCategory)
+    ? (value as RepairFeedbackCategory)
+    : "model_correctable";
+}
+
+function safeNextAction(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = redactErrorMessageForLog(value).replace(/[\u0000-\u001f\u007f]/gu, " ").trim();
+  return cleaned.length > 0 ? cleaned.slice(0, 240) : undefined;
+}
+
+function asStructuredRepair(value: unknown): StructuredRepairLike | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const rec = value as StructuredRepairLike;
+  if (typeof rec.category !== "string" || typeof rec.code !== "string" || typeof rec.message !== "string") {
+    return null;
+  }
+  return rec;
+}
+
+/**
+ * 严格白名单将 Hub 快照解析里的已知可定位配置/目录/约束错误转换为受控 ControlInputError。
+ * 未知异常（如 DB 死锁 40P01、TypeError、网络故障等）一律返回 null，绝不伪装为 4xx 输入错误。
+ */
+export function classifyHubSnapshotControlError(
+  error: unknown,
+  options: {
+    intentPathPrefix: string;
+    allowedImageKeys?: readonly string[];
+    allowedAgentClis?: readonly string[];
+    allowedProviders?: readonly string[];
+    roleName?: string;
+  },
+): ControlInputError | null {
+  if (error instanceof ControlInputError) return error;
+  const prefix = options.intentPathPrefix;
+  if (isHubRuntimeImageResolutionError(error)) {
+    return invalidRuntimeImage(`${prefix}.runtime_image_key`, options.allowedImageKeys);
+  }
+
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; current && depth < SNAPSHOT_CAUSE_MAX_DEPTH && !seen.has(current); depth += 1) {
+    seen.add(current);
+    if (typeof current === "object") {
+      const rec = current as {
+        name?: unknown;
+        code?: unknown;
+        message?: unknown;
+        catalog?: unknown;
+        repair?: unknown;
+        cause?: unknown;
+      };
+      const name = typeof rec.name === "string" ? rec.name : "";
+      // SnapshotUnresolvableError 仅是外层信封（会拷贝 cause 的 repair/code 但不含 catalog 等域字段），必须下钻至真实 cause。
+      if (name === "SnapshotUnresolvableError") {
+        current = rec.cause;
+        continue;
+      }
+      const errCode = typeof rec.code === "string" ? rec.code : "";
+      const repair = asStructuredRepair(rec.repair);
+
+      if (
+        repair
+        && (name === "ModelCatalogMismatchError" || MODEL_CATALOG_MISMATCH_CODES.has(errCode))
+      ) {
+        const category = safeRepairCategory(repair.category);
+        const catalog = Array.isArray(rec.catalog)
+          ? rec.catalog.filter((item): item is string => typeof item === "string" && item.trim().length > 0).slice(0, 30)
+          : [];
+        const causeCode = MODEL_CATALOG_MISMATCH_CODES.has(errCode) ? errCode : String(repair.code);
+        return new ControlInputError(
+          CONTROL_INPUT_ERROR_CODES.invalidModel,
+          safeSnapshotMessage(repair.message, "所选模型不在 Provider 可用目录中。"),
+          `${prefix}.model_ref`,
+          {
+            expected: {
+              kind: "model_catalog",
+              cause_code: causeCode,
+              ...(catalog.length > 0 ? { allowed: catalog } : {}),
+            },
+          },
+          {
+            repairCategory: category,
+            nextAction: safeNextAction(repair.next_action),
+            retryable: category !== "permanent_failure",
+          },
+        );
+      }
+
+      if (name === "ProviderCredentialResolveError" && errCode && repair) {
+        const category = safeRepairCategory(repair.category);
+        const repairPath = typeof repair.path === "string" ? repair.path : "";
+        const target = repairPath === "model_ref"
+          ? { code: CONTROL_INPUT_ERROR_CODES.invalidModel, path: `${prefix}.model_ref` }
+          : repairPath === "agent_cli"
+            ? { code: CONTROL_INPUT_ERROR_CODES.invalidAgentCli, path: `${prefix}.agent_cli` }
+            : { code: CONTROL_INPUT_ERROR_CODES.invalidCredential, path: `${prefix}.provider` };
+        return new ControlInputError(
+          target.code,
+          safeSnapshotMessage(repair.message, "当前项目没有可用的 Provider 凭据。"),
+          target.path,
+          {
+            expected: {
+              kind: "provider_credential_resolution",
+              cause_code: errCode,
+              ...(options.allowedProviders && options.allowedProviders.length > 0
+                ? { allowed_providers: options.allowedProviders.slice(0, 20) }
+                : {}),
+            },
+          },
+          {
+            repairCategory: category,
+            nextAction: safeNextAction(repair.next_action),
+            retryable: category !== "permanent_failure",
+          },
+        );
+      }
+
+      if (name === "UnsupportedAgentRuntimeProfileError" || errCode === "unsupported_config") {
+        return new ControlInputError(
+          CONTROL_INPUT_ERROR_CODES.invalidPayload,
+          safeSnapshotMessage(rec.message, "当前 Agent 运行配置不受支持。"),
+          prefix,
+          {
+            expected: {
+              kind: "supported_agent_runtime_profile",
+              cause_code: "unsupported_config",
+            },
+          },
+          {
+            repairCategory: "model_correctable",
+            retryable: true,
+          },
+        );
+      }
+
+      const rawMessage = typeof rec.message === "string" ? rec.message : "";
+      if (rawMessage) {
+        const safeMsg = safeSnapshotMessage(rawMessage);
+        if (/未注册的 Agent 角色:/u.test(rawMessage)) {
+          return invalidRole(options.roleName ?? "unknown", `${prefix}.role`);
+        }
+        if (/未知 agent_cli|不在本项目已启用白名单内|仅支持 pi \/ dsh|已移除的 Agent CLI/u.test(rawMessage)) {
+          return invalidAgentCli(`${prefix}.agent_cli`, options.allowedAgentClis);
+        }
+        if (/不在本项目已启用 Provider 白名单内|需要可用的 LLM Provider|属于其他项目，不能用于本项目|Credential .+ 不可用|不兼容.*Provider|独占绑定|不支持的 Provider/u.test(rawMessage)) {
+          return invalidCredential(`${prefix}.provider`, options.allowedProviders);
+        }
+        if (/language-server capability (?:is not registered|.+ is incompatible with image)/u.test(rawMessage)) {
+          return new ControlInputError(
+            CONTROL_INPUT_ERROR_CODES.invalidPayload,
+            safeMsg,
+            `${prefix}.language_server_capability_id`,
+          );
+        }
+        if (/^cli capability unavailable \(/u.test(rawMessage)) {
+          return new ControlInputError(
+            CONTROL_INPUT_ERROR_CODES.invalidPayload,
+            safeMsg,
+            `${prefix}.cli_capability_ids`,
+          );
+        }
+        if (/^component_materialization_failed \(|^PI_EXTENSION_|^PI_OM_SOURCE_|未注册的 Pi 扩展|Pi 扩展 .+ 与镜像 .+ 不兼容/u.test(rawMessage)) {
+          return new ControlInputError(
+            CONTROL_INPUT_ERROR_CODES.invalidPayload,
+            safeMsg,
+            `${prefix}.pi_extension_ids`,
+          );
+        }
+        if (/^taskPromptOverride exceeds |^role_definition and role_prompt are mutually exclusive$/u.test(rawMessage)) {
+          return new ControlInputError(
+            CONTROL_INPUT_ERROR_CODES.invalidPayload,
+            safeMsg,
+            `${prefix}.role_prompt`,
+          );
+        }
+        if (/不在本项目可用 Skill 源集合内|RoleConfig\.modules_json 必须是字符串数组/u.test(rawMessage)) {
+          return new ControlInputError(
+            CONTROL_INPUT_ERROR_CODES.invalidPayload,
+            safeMsg,
+            `${prefix}.role`,
+          );
+        }
+      }
+
+      current = rec.cause;
+      continue;
+    }
+    break;
+  }
+
+  return null;
+}
+
+export function controlInputRejectionFields(error: ControlInputError): {
+  statusCode: 409 | 422 | 503;
+  errorCode: ControlInputErrorCode;
+  retryable: boolean;
+  category?: RepairFeedbackCategory;
+  next_action?: string;
+  path?: string;
+  details?: Record<string, unknown>;
+} {
+  if (error.details?.accepted_terminal) {
+    return {
+      statusCode: error.retryable ? 422 : 409,
+      errorCode: error.code,
+      retryable: false,
+      category: "permanent_failure",
+      next_action: "终态提案已接受；停止提交冲突终态，等待原提案结算并读取当前状态。",
+      ...(error.path ? { path: error.path } : {}),
+      ...(error.details ? { details: error.details } : {}),
+    };
+  }
+  const category = error.repairCategory;
+  const statusCode = category === "transient_retryable"
+    ? 503
+    : category === "permanent_failure"
+      ? 409
+      : error.retryable
+        ? 422
+        : 409;
+  const retryable = category === "transient_retryable"
+    ? true
+    : category === "permanent_failure"
+      ? false
+      : error.retryable;
+  return {
+    statusCode,
+    errorCode: error.code,
+    retryable,
+    ...(category ? { category } : {}),
+    ...(error.nextAction ? { next_action: error.nextAction } : {}),
+    ...(error.path ? { path: error.path } : {}),
+    ...(error.details ? { details: error.details } : {}),
+  };
 }
 
 export function invalidVerification(message: string, path = "verification"): ControlInputError {
