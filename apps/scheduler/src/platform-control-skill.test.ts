@@ -97,7 +97,7 @@ test("平台 Skill 记录 Job 级 API 的发现和调用路径", () => {
   assert.match(content, /不要误传给 emit_finding/);
   assert.equal(
     DEEPSONAR_CONTROL_SKILL_SHA256,
-    "52e9c17a13144803dcfe23392456c6befffd21ae98c3c85af5cc8de64fd9bf66",
+    "9491305f5d86c546d47b880459ddc7a97e0d56ecc1160733a8e7456c0893f042",
   );
 });
 
@@ -139,9 +139,19 @@ test("Hub guidance and built-in role examples use the actionable human contract"
     assert.match(instructions, /guidance\.question.*guidance\.required_action.*guidance\.reply_instructions.*guidance\.after_reply/, name);
   }
   const guide = platformToolGuide(["request_human"]);
+  assert.match(guide, /openui_form/);
+  assert.match(guide, /InterventionForm/);
+  assert.match(DEEPSONAR_CONTROL_SKILL.files["SKILL.md"], /openui_form/);
+  assert.match(DEEPSONAR_CONTROL_SKILL.files["SKILL.md"], /InterventionForm/);
   const examples = [...guide.matchAll(/示例：`([^`]+)`/g)];
   assert.ok(examples.length > 0);
-  for (const example of examples) assert.equal(HumanPayload.safeParse(JSON.parse(example[1]!)).success, true, example[1]);
+  let openuiFormExampleCount = 0;
+  for (const example of examples) {
+    const parsed = JSON.parse(example[1]!);
+    assert.equal(HumanPayload.safeParse(parsed).success, true, example[1]);
+    if (typeof parsed.openui_form === "string" && parsed.openui_form.trim()) openuiFormExampleCount += 1;
+  }
+  assert.ok(openuiFormExampleCount >= 1, "request_human guide 必须至少包含 1 个带 openui_form 的合法示例");
 });
 
 test("平台 API 基地址必须可从沙箱访问并指向当前 Job", () => {

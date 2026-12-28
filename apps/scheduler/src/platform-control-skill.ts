@@ -42,7 +42,7 @@ ${HUMAN_RESOURCE_PREFLIGHT_GUIDANCE}
 
 request_human 的 reason 说明真实阻塞与已有证据，subject 绑定明确目标；还必须提供严格 guidance：question、required_action、reply_instructions、after_reply 四个字段，不能只提交一段工作汇报。question 先说明问题、影响和需要用户作出的具体决定；required_action 逐项列出用户需要准备的输入、执行的操作和已核实的位置；reply_instructions 写清回复格式、必要的非秘密引用，以及可以拒绝或暂不提供的选择；after_reply 说明收到不同回复后的业务计划。
 凭据只能经已确认且受治理的安全配置方式提供，回复和附件不得包含密码、令牌等秘密；配置入口未知时明确说明未知，不捏造菜单、接口或凭据能力。回复不扩权，不等于 Agent ACK 或任务完成，也不保证恢复：Scheduler 仍核对原权限、预算、期限和未决效果。平台可对账故障不得伪装成人的业务决策。
-只有确需当前用户提供输入或决定时才请求人工；已能在当前授权内核实的事项自行完成。reason 最多 2000 字符；guidance 各字段必须 trim 后非空并满足能力目录返回的长度约束。请求被拒绝时按 RepairFeedback 修正；接纳后停止，不再提交冲突终态。
+只有确需当前用户提供输入或决定时才请求人工；已能在当前授权内核实的事项自行完成。reason 最多 2000 字符；guidance 各字段必须 trim 后非空并满足能力目录返回的长度约束。存在多选项业务决定或结构化确认清单时，可同时填写可选 openui_form（root = InterventionForm(...)，仅用白名单组件，不得要求明文凭据）。请求被拒绝时按 RepairFeedback 修正；接纳后停止，不再提交冲突终态。
 
 ## 有界 Plan 决策
 
