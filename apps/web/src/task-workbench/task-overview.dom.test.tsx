@@ -895,7 +895,7 @@ test("TaskOverview surfaces read-only unfinished diagnostic and failed stage rea
   const root = createRoot(dom.window.document.getElementById("root")!);
   const diagnostic = {
     kind: "succeeded_unreported" as const,
-    stop_reason: "前置子任务缺少留存输出，后续阶段已停止",
+    stop_reason: "最后结束的运行成功，暂无完成记录或报告；历史计划状态：前置子任务缺少留存输出，后续阶段已停止",
     blocker: "MISSING_COMPLETION_OR_REPORT",
     last_progress_source: "最后结束的运行成功",
     created_vs_finished_diverged: false,
@@ -905,7 +905,7 @@ test("TaskOverview surfaces read-only unfinished diagnostic and failed stage rea
     last_created_job_status: "succeeded",
     available_actions: ["查看最后结束的运行详情"],
     owner: "任务负责人",
-    missing_evidence: "前置子任务缺少留存输出，后续阶段已停止",
+    missing_evidence: "缺少完成记录或有效报告",
     read_only: true as const,
     authorizes_retry: false as const,
   };
