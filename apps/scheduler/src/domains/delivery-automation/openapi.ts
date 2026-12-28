@@ -2,7 +2,18 @@
  * OpenAPI operation definitions for strictly read-only delivery baseline summaries (#1689 Phase 2).
  */
 
-import type { Op } from "../../openapi.js";
+export interface DeliveryAutomationOpenApiOp {
+  method: "get" | "post" | "put" | "patch" | "delete";
+  path: string;
+  summary: string;
+  description?: string;
+  scope?: string | null;
+  tags: string[];
+  body?: Record<string, unknown>;
+  query?: Record<string, unknown>;
+  responses?: Record<string, unknown>;
+  successStatus?: "200" | "201" | "202";
+}
 
 const COMMON_DELIVERY_SUMMARY_QUERY: Record<string, unknown> = {
   delivery_batch: {
@@ -29,7 +40,7 @@ const COMMON_DELIVERY_SUMMARY_QUERY: Record<string, unknown> = {
   },
 };
 
-export const DELIVERY_AUTOMATION_OPERATIONS: Op[] = [
+export const DELIVERY_AUTOMATION_OPERATIONS: DeliveryAutomationOpenApiOp[] = [
   {
     method: "get",
     path: "/projects/{id}/delivery-summary",

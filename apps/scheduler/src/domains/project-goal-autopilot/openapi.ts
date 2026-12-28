@@ -11,7 +11,18 @@ import {
   MAX_MAX_DISPATCH_PER_WAKE,
   MIN_MAX_DISPATCH_PER_WAKE,
 } from "@deepsonar/shared-types";
-import type { Op } from "../../openapi.js";
+export interface ProjectGoalAutopilotOpenApiOp {
+  method: "get" | "post" | "put" | "patch" | "delete";
+  path: string;
+  summary: string;
+  description?: string;
+  scope?: string | null;
+  tags: string[];
+  body?: Record<string, unknown>;
+  query?: Record<string, unknown>;
+  responses?: Record<string, unknown>;
+  successStatus?: "200" | "201" | "202";
+}
 
 const UuidSchema = { type: "string", format: "uuid" };
 const DateTimeSchema = { type: "string", format: "date-time" };
@@ -440,7 +451,7 @@ export const PROJECT_GOAL_AUTOPILOT_OPENAPI_SCHEMAS: Record<string, unknown> = {
   },
 };
 
-export const PROJECT_GOAL_AUTOPILOT_OPERATIONS: Op[] = [
+export const PROJECT_GOAL_AUTOPILOT_OPERATIONS: ProjectGoalAutopilotOpenApiOp[] = [
   {
     method: "get",
     path: "/projects/{id}/goal-autopilot",
