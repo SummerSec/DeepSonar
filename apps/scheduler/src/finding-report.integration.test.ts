@@ -421,7 +421,7 @@ if (!testDatabaseUrl) {
           () => sql.begin((tx) => verifyModule.closeVerifyRound(
             tx as unknown as typeof sql,
             adv1.vJobId,
-            { jobStatus: "succeeded", proposedVerdict: "confirmed", summary: "advisory confirm" },
+            { jobStatus: "succeeded", proposedVerdict: "confirmed", summary: "advisory confirm", scheduleObservationOnMiss: true },
           )),
           (target) => flushed1.push(target),
         );
@@ -490,7 +490,7 @@ if (!testDatabaseUrl) {
           () => sql.begin((tx) => verifyModule.closeVerifyRound(
             tx as unknown as typeof sql,
             adv2.vJobId,
-            { jobStatus: "succeeded", proposedVerdict: "confirmed", summary: "advisory confirm with failing obs" },
+            { jobStatus: "succeeded", proposedVerdict: "confirmed", summary: "advisory confirm with failing obs", scheduleObservationOnMiss: true },
           )),
           (target) => flushed2.push(target),
         );
@@ -525,7 +525,7 @@ if (!testDatabaseUrl) {
           () => sql.begin((tx) => verifyModule.closeVerifyRound(
             tx as unknown as typeof sql,
             adv3.vJobId,
-            { jobStatus: "succeeded", proposedVerdict: "confirmed", summary: "crash before obs" },
+            { jobStatus: "succeeded", proposedVerdict: "confirmed", summary: "crash before obs", scheduleObservationOnMiss: true },
           )),
           () => { /* drop in-memory callback to simulate process restart */ },
         );
