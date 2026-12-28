@@ -6757,3 +6757,62 @@ html[data-color-scheme="light"] .role-diff-notice {
     transition: none;
   }
 }
+
+/* #1940 任务总报告正文注意力聚焦与快照边界提示 */
+.rpt-body-attn-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.rpt-body-attn-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+}
+.rpt-body-attn-muted {
+  color: var(--muted);
+}
+.rpt-body-attn-buckets {
+  margin-top: 4px;
+}
+.rpt-body-attn-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rpt-body-attn-item {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.rpt-body-attn-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.rpt-body-attn-item-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+@media (max-width: 640px) {
+  .rpt-body-attn-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+}

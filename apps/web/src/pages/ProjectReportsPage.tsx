@@ -157,6 +157,7 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
           if (stop) return;
           setError(String(e));
           setData(null);
+          setReadingId(null);
           setLoading(false);
         })
         .finally(() => { inFlight = false; });
@@ -176,6 +177,18 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
     },
     [data, projectId, range],
   );
+  const taskDispositionsByCanvas = useMemo(() => {
+    const byCanvas = new Map<string, Map<string, string | null | undefined>>();
+    for (const task of data?.tasks ?? []) {
+      const map = new Map<string, string | null | undefined>();
+      for (const item of task.finding_reports) {
+        map.set(item.finding_id, item.disposition ?? null);
+      }
+      byCanvas.set(task.canvas_id, map);
+    }
+    return byCanvas;
+  }, [data]);
+
   const counts = useMemo(() => countReportDeliverables(deliverables), [deliverables]);
   const taskContexts = useMemo(
     () => projectTaskContexts(projectId, data?.tasks ?? [], deliverables),
@@ -295,7 +308,12 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
             </div>
             {isReading && readingId && (
               <div className="rpt-reader">
-                <ReportContent reportId={readingId} />
+                <ReportContent
+                  reportId={readingId}
+                  reportKind={row.kind}
+                  snapshotAt={row.generatedAt ?? row.evidenceSnapshotAt}
+                  findingDispositions={row.kind === "task_report" ? taskDispositionsByCanvas.get(row.task.canvasId) : undefined}
+                />
               </div>
             )}
           </li>
