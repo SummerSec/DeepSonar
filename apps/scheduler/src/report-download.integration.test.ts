@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
 import postgres from "postgres";
 
@@ -70,7 +70,7 @@ if (!testDatabaseUrl) {
       const markdown = "# own report\n\nbytes must remain markdown\n";
       const findingMarkdown = "# finding report\n\nrequires findings read scope\n";
       const findingOpenUI = "root = ReportDocument(\"Finding report\", \"v1\", \"high\", \"summary\")\n";
-      const findingOpenUISha256 = "1".repeat(64);
+      const findingOpenUISha256 = createHash("sha256").update(findingOpenUI, "utf8").digest("hex");
       const sarif = '{"version":"2.1.0","runs":[]}\n';
       await writeFile(path.join(blobDir, "reports", ownCanvasId, "report.md"), markdown, "utf8");
       await writeFile(path.join(blobDir, "reports", ownCanvasId, "report.sarif.json"), sarif, "utf8");
@@ -126,16 +126,20 @@ if (!testDatabaseUrl) {
           ${path.posix.join("finding-reports", findingId, "v1", "report.openui")}, ${findingOpenUISha256}
         )`;
 
-      const insertToken = async (name: string, scopes: string[], projectId?: string) => {
+      const insertTokenWithMeta = async (name: string, scopes: string[], projectId?: string) => {
         const token = generateToken();
         await sql`
           INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
           VALUES (${name}, ${projectId ?? null}, ${token.prefix}, ${token.hash}, ${scopes})`;
-        return { authorization: `Bearer ${token.plaintext}` };
+        return { prefix: token.prefix, headers: { authorization: `Bearer ${token.plaintext}` } };
       };
+      const insertToken = async (name: string, scopes: string[], projectId?: string) =>
+        (await insertTokenWithMeta(name, scopes, projectId)).headers;
       const ownRead = await insertToken("report-own-read", ["tasks:read"], ownProjectId);
       const ownControl = await insertToken("report-own-control", ["tasks:read", "jobs:control"], ownProjectId);
       const ownFindingRead = await insertToken("report-own-finding-read", ["findings:read"], ownProjectId);
+      const otherFindingRead = await insertToken("report-other-finding-read", ["findings:read"], otherProjectId);
+      const revocableFindingRead = await insertTokenWithMeta("report-revocable-finding-read", ["findings:read"], ownProjectId);
       const ownWrongScope = await insertToken("report-own-wrong-scope", ["projects:read"], ownProjectId);
 
       const inject = (method: "GET" | "POST", url: string, headers?: Record<string, string>) =>
@@ -158,6 +162,29 @@ if (!testDatabaseUrl) {
       const findingMarkdownResponse = await inject("GET", `/reports/${findingReportId}/markdown`, ownFindingRead);
       assert.equal(findingMarkdownResponse.statusCode, 200, findingMarkdownResponse.payload);
       assert.equal(findingMarkdownResponse.payload, findingMarkdown);
+      const expectedFindingOpenUIUri = path.posix.join("finding-reports", findingId, "v1", "report.openui");
+      for (const [label, headers, expectedStatus] of [
+        ["no token", undefined, 401],
+        ["tasks:read without findings:read", ownRead, 403],
+        ["wrong scope projects:read", ownWrongScope, 403],
+        ["cross-project findings:read", otherFindingRead, 403],
+      ] as const) {
+        const denied = await inject("GET", `/findings/${findingId}/reports`, headers);
+        assert.equal(denied.statusCode, expectedStatus, `GET /findings/:id/reports (${label}) must be ${expectedStatus}`);
+        assert.equal(denied.payload.includes(expectedFindingOpenUIUri), false, `${label} must not leak openui_uri`);
+        assert.equal(denied.payload.includes(findingOpenUISha256), false, `${label} must not leak openui_sha256`);
+      }
+      assert.equal(
+        (await inject("GET", `/findings/${findingId}/reports`, revocableFindingRead.headers)).statusCode,
+        200,
+        "active findings:read token must access Finding reports list",
+      );
+      await sql`UPDATE api_tokens SET revoked_at = now() WHERE token_prefix = ${revocableFindingRead.prefix}`;
+      const revokedList = await inject("GET", `/findings/${findingId}/reports`, revocableFindingRead.headers);
+      assert.equal(revokedList.statusCode, 401, "revoked token must be rejected on GET /findings/:id/reports");
+      assert.equal(revokedList.payload.includes(expectedFindingOpenUIUri), false, "revoked token must not leak openui_uri");
+      assert.equal(revokedList.payload.includes(findingOpenUISha256), false, "revoked token must not leak openui_sha256");
+
       const findingReportsListResponse = await inject("GET", `/findings/${findingId}/reports`, ownFindingRead);
       assert.equal(findingReportsListResponse.statusCode, 200, findingReportsListResponse.payload);
       const findingReportsList = JSON.parse(findingReportsListResponse.payload) as Array<{
@@ -167,10 +194,7 @@ if (!testDatabaseUrl) {
         summary_json?: { openui_source?: string };
       }>;
       assert.equal(findingReportsList[0]?.id, findingReportId);
-      assert.equal(
-        findingReportsList[0]?.openui_uri,
-        path.posix.join("finding-reports", findingId, "v1", "report.openui"),
-      );
+      assert.equal(findingReportsList[0]?.openui_uri, expectedFindingOpenUIUri);
       assert.equal(findingReportsList[0]?.openui_sha256, findingOpenUISha256);
       assert.equal(findingReportsList[0]?.summary_json?.openui_source, "deterministic");
       assert.equal(
@@ -181,6 +205,11 @@ if (!testDatabaseUrl) {
       const findingOpenUIResponse = await inject("GET", `/reports/${findingReportId}/openui`, ownFindingRead);
       assert.equal(findingOpenUIResponse.statusCode, 200, findingOpenUIResponse.payload);
       assert.equal(findingOpenUIResponse.payload, findingOpenUI);
+      assert.equal(
+        createHash("sha256").update(findingOpenUIResponse.payload, "utf8").digest("hex"),
+        findingReportsList[0]?.openui_sha256,
+        "openui_sha256 in list must match actual downloaded report bytes",
+      );
       assert.equal(
         (await inject("GET", `/reports/${ownReportId}/markdown`, ownFindingRead)).statusCode,
         403,
