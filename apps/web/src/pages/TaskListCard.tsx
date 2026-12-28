@@ -57,7 +57,7 @@ export function TaskListCard({
   const executionPaused = executionState === "paused";
   const isCompose = canvas.target_json?.kind === "compose";
   const isGoalAutodispatch = canvas.trigger_source === "goal_autodispatch";
-  const waitingHuman = canvas.last_job_status === "waiting_human";
+  const waitingHuman = (canvas.open_human_request_count ?? 0) > 0;
   const hasCancellableJob = Boolean(
     !isArchived && canvas.last_job_id && canvas.last_job_status && ACTIVE_TASK_JOB_STATUSES.has(canvas.last_job_status),
   );
@@ -91,6 +91,16 @@ export function TaskListCard({
   const showDiagnosticSummary = Boolean(
     diagnostic && (diagnostic.kind !== "none" || Boolean(diagnostic.blocker)),
   );
+  // 无开放人工请求时，最近运行文案不得再沿用「待人工」，避免与恢复等待或待核对归因冲突（#1918）。
+  const lastJobStatusLabel = canvas.last_job_status === "waiting_human" && !waitingHuman
+    ? (diagnostic?.kind === "platform_recovery_wait"
+      ? "平台恢复等待"
+      : diagnostic?.kind === "answered_human_resuming"
+        ? "已回复 · 待续接"
+        : "等待核对")
+    : canvas.last_job_status
+      ? (STATUS_LABEL[canvas.last_job_status] ?? canvas.last_job_status)
+      : null;
 
   return (
     <article
@@ -180,15 +190,15 @@ export function TaskListCard({
                     查看运行详情
                   </Link>
                 )}
-                {showLastCreatedRun && canvas.last_job_status && (
+                {showLastCreatedRun && lastJobStatusLabel && (
                   <span className="font-mono text-[9px] text-zinc-500">
-                    最后创建的运行 · {STATUS_LABEL[canvas.last_job_status] ?? canvas.last_job_status}
+                    最后创建的运行 · {lastJobStatusLabel}
                   </span>
                 )}
               </>
-            ) : canvas.last_job_status && (
+            ) : lastJobStatusLabel && (
               <span className="font-mono text-[9px] text-zinc-500">
-                最近运行 · {STATUS_LABEL[canvas.last_job_status] ?? canvas.last_job_status}
+                最近运行 · {lastJobStatusLabel}
               </span>
             )}
           </div>

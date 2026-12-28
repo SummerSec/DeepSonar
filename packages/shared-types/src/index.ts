@@ -448,6 +448,14 @@ export const CanvasLifecycleRollup = z.object({
 });
 export type CanvasLifecycleRollup = z.infer<typeof CanvasLifecycleRollup>;
 
+/** 画布等待态细分计数（#1918）：按可回复人工请求、已回复待自动续接与平台完成恢复移交严格区分。 */
+export const CanvasWaitAttributionCounts = z.object({
+  open_human_request_count: z.number().int().nonnegative(),
+  answered_human_resume_count: z.number().int().nonnegative(),
+  platform_recovery_wait_count: z.number().int().nonnegative(),
+});
+export type CanvasWaitAttributionCounts = z.infer<typeof CanvasWaitAttributionCounts>;
+
 /**
  * 任务级只读未收尾/中断诊断（#1822）。
  * 严禁把错误字符串或历史成功记录当作自动重试/重放授权。
@@ -458,6 +466,9 @@ export const UnfinishedTaskDiagnosticKind = z.enum([
   "cancelled_unreported",
   "paused",
   "waiting_human",
+  "answered_human_resuming",
+  "platform_recovery_wait",
+  "waiting_state_unattributed",
   "unsettled_effect",
   "never_started_failed",
   "none",

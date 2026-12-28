@@ -411,3 +411,17 @@ test("#1821 四个画布只读接口声明同一对可空的最近结束字段",
     assert.deepEqual(item.properties.last_terminal_job_status.enum, ["succeeded", "failed", "timeout", "cancelled", "orphan", null]);
   }
 });
+
+test("#1918 画布列表与详情 OpenAPI 声明等待态细分计数", () => {
+  const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
+  const listItem = paths["/projects/{id}/canvases"]?.get?.responses?.["200"]?.content?.["application/json"]?.schema?.items;
+  const detailCanvas = paths["/canvases/{id}"]?.get?.responses?.["200"]?.content?.["application/json"]?.schema?.properties?.canvas;
+  for (const schema of [listItem, detailCanvas]) {
+    for (const key of ["open_human_request_count", "answered_human_resume_count", "platform_recovery_wait_count"]) {
+      assert.ok(schema.required.includes(key), `missing required ${key}`);
+      assert.equal(schema.properties[key].type, "integer");
+      assert.equal(schema.properties[key].minimum, 0);
+      assert.equal(schema.properties[key].readOnly, true);
+    }
+  }
+});

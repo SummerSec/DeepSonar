@@ -975,3 +975,141 @@ test("#1822 未收尾任务卡片在目标非空且创建与结束顺序相反�
     env.cleanup();
   }
 });
+
+test("#1918 任务卡仅在 open_human_request_count > 0 时显示「待人工」角标，并区分恢复移交/已回复/暂停叠加/并发等待/未归因", async () => {
+  const env = await mountTasksPage();
+  const baseDiag = {
+    last_progress_source: "尚无已结束运行",
+    available_actions: ["查看运行详情"],
+    missing_evidence: null,
+    created_vs_finished_diverged: false,
+    last_terminal_job_id: null,
+    last_terminal_job_status: null,
+    last_created_job_id: "00000000-0000-4000-8000-00000000000b",
+    last_created_job_status: "waiting_human",
+    read_only: true as const,
+    authorizes_retry: false as const,
+  };
+  const samples: CanvasSummary[] = [
+    // 1) 真实开放人工请求（正例）
+    canvas("真实开放人工", 0, {
+      job_count: 1, active_count: 1, execution_active_count: 1,
+      last_job_status: "waiting_human",
+      open_human_request_count: 1,
+      answered_human_resume_count: 0,
+      platform_recovery_wait_count: 0,
+      unfinished_diagnostic: {
+        ...baseDiag,
+        kind: "waiting_human",
+        stop_reason: "存在运行正在等待人工回复，任务尚未结束。",
+        blocker: "WAITING_HUMAN_RESPONSE",
+        owner: "任务负责人",
+      },
+    }),
+    // 2) 已回复待自动续接（无开放问题 -> 不显示「待人工」）
+    canvas("已回复待续接", 0, {
+      job_count: 1, active_count: 1, execution_active_count: 1,
+      last_job_status: "waiting_human",
+      open_human_request_count: 0,
+      answered_human_resume_count: 1,
+      platform_recovery_wait_count: 0,
+      unfinished_diagnostic: {
+        ...baseDiag,
+        kind: "answered_human_resuming",
+        stop_reason: "人工请求已回复，正在等待平台自动续接执行。",
+        blocker: "HUMAN_RESPONSE_PENDING_RESUME",
+        owner: "平台自动恢复",
+      },
+    }),
+    // 3) 平台完成恢复移交（无开放问题 -> 不显示「待人工」）
+    canvas("平台恢复移交", 0, {
+      job_count: 1, active_count: 1, execution_active_count: 1,
+      last_job_status: "waiting_human",
+      open_human_request_count: 0,
+      answered_human_resume_count: 0,
+      platform_recovery_wait_count: 1,
+      unfinished_diagnostic: {
+        ...baseDiag,
+        kind: "platform_recovery_wait",
+        stop_reason: "平台正在核对未结清外部操作并等待自动恢复，无需人工回复。",
+        blocker: "PLATFORM_COMPLETION_RECOVERY",
+        owner: "平台自动恢复",
+      },
+    }),
+    // 4) 暂停叠加开放人工请求（保留「待人工」）
+    canvas("暂停叠加待人工", 0, {
+      job_count: 1, active_count: 1, execution_active_count: 1,
+      execution_state: "pausing",
+      last_job_status: "waiting_human",
+      open_human_request_count: 1,
+      unfinished_diagnostic: {
+        ...baseDiag,
+        kind: "waiting_human",
+        stop_reason: "存在运行正在等待人工回复，任务尚未结束。",
+        blocker: "WAITING_HUMAN_RESPONSE",
+        owner: "任务负责人",
+      },
+    }),
+    // 5) 并发较早 Job 等待人工、最新 Job 正在运行（保留「待人工」）
+    canvas("并发较早待人工", 0, {
+      job_count: 2, active_count: 2, execution_active_count: 2,
+      has_running_job: true,
+      last_job_status: "running",
+      open_human_request_count: 1,
+      unfinished_diagnostic: {
+        ...baseDiag,
+        kind: "waiting_human",
+        stop_reason: "存在运行正在等待人工回复，任务尚未结束。",
+        blocker: "WAITING_HUMAN_RESPONSE",
+        owner: "任务负责人",
+      },
+    }),
+    // 6) 纯网关用量待核实 + 未归因 waiting_human（无开放问题 -> 不显示「待人工」，责任方为平台管理员）
+    canvas("未归因等待", 0, {
+      job_count: 1, active_count: 1, execution_active_count: 1,
+      last_job_status: "waiting_human",
+      open_human_request_count: 0,
+      answered_human_resume_count: 0,
+      platform_recovery_wait_count: 0,
+      unfinished_diagnostic: {
+        ...baseDiag,
+        kind: "waiting_state_unattributed",
+        stop_reason: "运行处于等待状态，但缺少可回复问题或恢复移交依据，待核对。",
+        blocker: "WAITING_STATE_UNATTRIBUTED",
+        owner: "平台管理员",
+      },
+    }),
+  ];
+  try {
+    await act(async () => env.request().resolve(samples));
+    const cardByTitle = (title: string) => {
+      const card = [...env.container.querySelectorAll("article")].find((el) => el.textContent?.includes(title));
+      assert.ok(card, `missing card ${title}`);
+      return card;
+    };
+
+    for (const title of ["真实开放人工", "暂停叠加待人工", "并发较早待人工"]) {
+      const text = cardByTitle(title).textContent ?? "";
+      assert.match(text, /待人工/, `${title} 应展示待人工角标`);
+      assert.match(text, /任务负责人/, `${title} 责任方应为任务负责人`);
+    }
+    for (const [title, owner] of [
+      ["已回复待续接", "平台自动恢复"],
+      ["平台恢复移交", "平台自动恢复"],
+      ["未归因等待", "平台管理员"],
+    ] as const) {
+      const card = cardByTitle(title);
+      const text = card.textContent ?? "";
+      assert.doesNotMatch(text, /待人工/, `${title} 无开放人工请求，不得展示待人工角标`);
+      for (const control of card.querySelectorAll("button, a")) {
+        const label = control.textContent?.trim() ?? "";
+        if (label === title) continue;
+        assert.doesNotMatch(label, /回复|待人工/, `${title} 无开放人工请求，不得展示回复按钮或待人工入口`);
+      }
+      assert.match(text, new RegExp(owner), `${title} 责任方应为 ${owner}`);
+    }
+    assert.match(cardByTitle("未归因等待").textContent ?? "", /待核对/);
+  } finally {
+    env.cleanup();
+  }
+});

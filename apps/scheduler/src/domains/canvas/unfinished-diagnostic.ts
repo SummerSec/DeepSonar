@@ -23,6 +23,9 @@ export interface UnfinishedTaskDiagnosticInput {
   last_job_id?: string | null;
   last_job_status?: string | null;
   waiting_human_count?: number | null;
+  open_human_request_count?: number | null;
+  answered_human_resume_count?: number | null;
+  platform_recovery_wait_count?: number | null;
   has_unsettled_effect?: boolean | null;
 }
 
@@ -90,6 +93,14 @@ export function deriveUnfinishedTaskDiagnostic(
   const executionActiveCount = count(input.execution_active_count);
   const jobCount = count(input.job_count);
   const waitingHumanCount = count(input.waiting_human_count);
+  const openHumanRequestCount = count(input.open_human_request_count);
+  const answeredHumanResumeCount = count(input.answered_human_resume_count);
+  const platformRecoveryWaitCount = count(input.platform_recovery_wait_count);
+  const unattributedWaitingCount = Math.max(
+    0,
+    waitingHumanCount - openHumanRequestCount - answeredHumanResumeCount - platformRecoveryWaitCount,
+  );
+  const hasUnsettledEffect = input.has_unsettled_effect === true;
   const hasStarted = Boolean(input.started_at);
   const hasEnded = Boolean(input.ended_at);
   const rootStatus = norm(input.root_status);
@@ -118,23 +129,19 @@ export function deriveUnfinishedTaskDiagnostic(
     authorizes_retry: false as const,
   };
 
-  // 外部效果未知/待结算始终优先于归档与终态标签；归档后仍须保留未结清提醒，严禁自动重放。
-  if (input.has_unsettled_effect === true) {
-    return {
-      ...base,
-      kind: "unsettled_effect",
-      stop_reason:
-        canvasStatus === "archived"
-          ? "已归档，仍有未结清外部操作"
-          : "存在未结清外部操作，请核对回执",
-      blocker: "EXTERNAL_EFFECT_UNSETTLED",
-      available_actions: ["核对外部操作执行回执", "查看运行详情"],
-      owner: "平台管理员",
-      missing_evidence: "缺少外部操作结算回执",
-    };
-  }
-
+  // 归档任务仅在存在未结清外部操作时保留风险提醒；严禁自动重放。
   if (canvasStatus === "archived") {
+    if (hasUnsettledEffect) {
+      return {
+        ...base,
+        kind: "unsettled_effect",
+        stop_reason: "已归档，仍有未结清外部操作",
+        blocker: "EXTERNAL_EFFECT_UNSETTLED",
+        available_actions: ["核对外部操作执行回执", "查看运行详情"],
+        owner: "平台管理员",
+        missing_evidence: "缺少外部操作结算回执",
+      };
+    }
     return {
       ...base,
       kind: "none",
@@ -146,15 +153,76 @@ export function deriveUnfinishedTaskDiagnostic(
     };
   }
 
-  if (waitingHumanCount > 0 || (activeCount > 0 && lastCreatedJobStatus === "waiting_human")) {
+  // 真实开放人工请求优先于平台恢复、暂停与普通进行中标签，确保用户不漏掉可回复问题。
+  if (openHumanRequestCount > 0) {
     return {
       ...base,
       kind: "waiting_human",
-      stop_reason: "存在运行正在等待人工回复，任务尚未结束。",
+      stop_reason: hasUnsettledEffect
+        ? "存在待回复的人工请求，且有未结清外部操作待核对回执"
+        : "存在运行正在等待人工回复，任务尚未结束。",
       blocker: "WAITING_HUMAN_RESPONSE",
-      available_actions: ["查看并回复人工请求", "查看运行详情"],
+      available_actions: hasUnsettledEffect
+        ? ["查看并回复人工请求", "核对外部操作执行回执", "查看运行详情"]
+        : ["查看并回复人工请求", "查看运行详情"],
       owner: "任务负责人",
-      missing_evidence: "缺少待处理人工问题的正式回复记录。",
+      missing_evidence: hasUnsettledEffect
+        ? "缺少待处理人工问题的正式回复记录；同时缺少外部操作结算回执。"
+        : "缺少待处理人工问题的正式回复记录。",
+    };
+  }
+
+  // 仅存在权威 completion_recovery handoff 回执时才报告平台自动恢复，不得凭缺失人工请求推断。
+  if (platformRecoveryWaitCount > 0) {
+    return {
+      ...base,
+      kind: "platform_recovery_wait",
+      stop_reason: hasUnsettledEffect
+        ? "平台正在核对未结清外部操作并等待自动恢复，无需人工回复。"
+        : "已移交平台完成恢复等待，正在按计划自动核对，无需人工回复。",
+      blocker: "PLATFORM_COMPLETION_RECOVERY",
+      available_actions: ["查看运行详情", "等待平台自动恢复"],
+      owner: "平台自动恢复",
+      missing_evidence: hasUnsettledEffect
+        ? "缺少外部操作结算回执，严禁自动重放。"
+        : "等待平台完成恢复核对回执。",
+    };
+  }
+
+  // 非平台自动恢复场景下，外部效果未知/待结算始终要求平台管理员核对回执，严禁自动重放。
+  if (hasUnsettledEffect) {
+    return {
+      ...base,
+      kind: "unsettled_effect",
+      stop_reason: "存在未结清外部操作，请核对回执",
+      blocker: "EXTERNAL_EFFECT_UNSETTLED",
+      available_actions: ["核对外部操作执行回执", "查看运行详情"],
+      owner: "平台管理员",
+      missing_evidence: "缺少外部操作结算回执",
+    };
+  }
+
+  if (answeredHumanResumeCount > 0) {
+    return {
+      ...base,
+      kind: "answered_human_resuming",
+      stop_reason: "人工请求已回复，正在等待平台自动续接执行。",
+      blocker: "HUMAN_RESPONSE_PENDING_RESUME",
+      available_actions: ["查看运行详情", "等待平台自动续接"],
+      owner: "平台自动恢复",
+      missing_evidence: "尚未记录自动续接执行回执。",
+    };
+  }
+
+  if (unattributedWaitingCount > 0) {
+    return {
+      ...base,
+      kind: "waiting_state_unattributed",
+      stop_reason: "运行处于等待状态，但缺少可回复问题或恢复移交依据，待核对。",
+      blocker: "WAITING_STATE_UNATTRIBUTED",
+      available_actions: ["核对运行状态与事件记录", "查看运行详情"],
+      owner: "平台管理员",
+      missing_evidence: "缺少开放人工请求、待续接回复或平台完成恢复移交回执。",
     };
   }
 

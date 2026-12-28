@@ -27,6 +27,122 @@ import { deriveUnfinishedTaskDiagnostic } from "./unfinished-diagnostic.js";
 
 const ACTIVE_JOB_STATUSES = new Set(["pending", "claimed", "provisioning", "running", "waiting_human"]);
 
+/**
+ * 画布等待态归因统计（#1918）：跨画布全部 `waiting_human` Job 互斥分类为
+ * 开放人工请求（与 readJobHumanRequest 一致）、已回复待自动续接、平台完成恢复移交
+ * （须同时存在权威 state + handoff 回执与 event_dedup），其余留作未归因等待供核对。
+ */
+function canvasWaitingCountsJoin(db: typeof sql) {
+  return db`LEFT JOIN LATERAL (
+    SELECT
+      COUNT(*)::int AS waiting_human_count,
+      COUNT(*) FILTER (WHERE classified.wait_bucket = 'open_human')::int AS open_human_request_count,
+      COUNT(*) FILTER (WHERE classified.wait_bucket = 'answered_resume')::int AS answered_human_resume_count,
+      COUNT(*) FILTER (WHERE classified.wait_bucket = 'platform_recovery')::int AS platform_recovery_wait_count
+    FROM (
+      SELECT
+        CASE
+          WHEN (
+            human.event_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM human_requests r
+              WHERE r.source_event_id = human.event_id AND r.job_id = j.id
+                AND r.attempt_id = latest.id
+                AND latest.status IN ('active', 'interrupted')
+                AND NOT latest.cancel_requested
+                AND r.status = 'open'
+                AND r.resumed_at IS NULL
+            )
+          ) OR (
+            human.event_id IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM human_requests r
+              WHERE r.source_event_id = human.event_id AND r.job_id = j.id
+            )
+            AND latest.status = 'active'
+            AND NOT latest.cancel_requested
+            AND human.attempt_id IS NOT NULL
+            AND human.attempt_id = latest.id
+          ) THEN 'open_human'
+          WHEN (
+            human.event_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM human_requests r
+              WHERE r.source_event_id = human.event_id AND r.job_id = j.id
+                AND r.attempt_id = latest.id
+                AND latest.status IN ('active', 'interrupted')
+                AND NOT latest.cancel_requested
+                AND r.status = 'answered'
+                AND r.resumed_at IS NULL
+            )
+          ) THEN 'answered_resume'
+          WHEN (
+            latest.id IS NOT NULL
+            AND latest.status = 'active'
+            AND NOT latest.cancel_requested
+            AND EXISTS (
+              SELECT 1 FROM events e
+              JOIN event_dedup d ON d.event_id = e.event_id AND d.job_id = e.job_id
+              WHERE e.job_id = j.id
+                AND e.attempt_id = latest.id
+                AND e.type = 'control_receipt'
+                AND e.payload_json->>'authority' = 'scheduler'
+                AND e.payload_json->>'subtype' = 'completion_recovery'
+                AND e.payload_json->>'kind' = 'handoff'
+                AND e.payload_json->>'target_job_id' = j.id::text
+                AND e.payload_json->>'target_attempt_id' = latest.id::text
+                AND e.payload_json->>'project_id' = j.project_id::text
+                AND e.payload_json->>'canvas_id' IS NOT DISTINCT FROM j.canvas_id
+                AND EXISTS (
+                  SELECT 1 FROM (
+                    SELECT s.payload_json
+                    FROM events s
+                    WHERE s.job_id = j.id
+                      AND s.attempt_id = latest.id
+                      AND s.type = 'control_receipt'
+                      AND s.payload_json->>'authority' = 'scheduler'
+                      AND s.payload_json->>'subtype' = 'completion_recovery'
+                      AND s.payload_json->>'kind' = 'state'
+                    ORDER BY s.job_seq DESC
+                    LIMIT 1
+                  ) latest_state
+                  WHERE COALESCE(latest_state.payload_json->>'status', '') NOT IN ('closed', 'completion_accepted')
+                    AND e.payload_json->>'recovery_ref' = latest_state.payload_json->>'recovery_ref'
+                    AND e.payload_json->>'snapshot_sha256' = latest_state.payload_json->>'snapshot_sha256'
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM events h
+                  WHERE h.job_id = j.id AND h.attempt_id = latest.id
+                    AND h.type = 'human' AND h.job_seq > e.job_seq
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM human_requests r
+                  WHERE r.job_id = j.id
+                    AND r.status IN ('open', 'answered')
+                    AND r.resumed_at IS NULL
+                )
+            )
+          ) THEN 'platform_recovery'
+          ELSE 'unattributed'
+        END AS wait_bucket
+      FROM jobs j
+      LEFT JOIN LATERAL (
+        SELECT a.id, a.status, a.cancel_requested
+        FROM job_attempts a
+        WHERE a.job_id = j.id
+        ORDER BY a.attempt_no DESC
+        LIMIT 1
+      ) latest ON true
+      LEFT JOIN LATERAL (
+        SELECT e.event_id, e.attempt_id, e.job_seq
+        FROM events e
+        WHERE e.job_id = j.id AND e.type = 'human'
+        ORDER BY e.job_seq DESC
+        LIMIT 1
+      ) human ON true
+      WHERE j.canvas_id = c.id AND j.status = 'waiting_human'
+    ) classified
+  ) wait_counts ON true`;
+}
+
 export function registerCanvasRoutes(app: FastifyInstance): void {
   registerCanvasFactRoutes(app);
   registerCanvasCoverageRoutes(app);
@@ -103,8 +219,10 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
          ORDER BY n.updated_at DESC LIMIT 1) AS report_status,
         (SELECT COUNT(*)::int FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'finding') AS finding_count,
         (SELECT COUNT(*)::int FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'finding' AND n.status = 'confirmed') AS confirmed_count,
-        (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
-           AND j.status = 'waiting_human') AS waiting_human_count,
+        wait_counts.waiting_human_count,
+        wait_counts.open_human_request_count,
+        wait_counts.answered_human_resume_count,
+        wait_counts.platform_recovery_wait_count,
         -- 仅检测已离开活跃执行或结果未知（非「待核实网关用量」）的外部操作。
         EXISTS (
           SELECT 1 FROM jobs j
@@ -127,6 +245,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         finished.last_terminal_job_id, finished.last_terminal_job_status
       FROM canvases c
       ${latestFinishedJobJoin(sql)}
+      ${canvasWaitingCountsJoin(sql)}
       LEFT JOIN LATERAL (
         SELECT j.id AS last_job_id, j.status AS last_job_status,
                j.priority AS last_job_priority, j.created_at AS last_job_at
@@ -139,8 +258,14 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
       ORDER BY c.created_at DESC, c.id DESC`;
     return rows.map((row) => {
       const { waiting_human_count, has_unsettled_effect, ...publicRow } = projectTaskExecution(row as Record<string, unknown>);
+      const openHumanRequestCount = Number(publicRow.open_human_request_count ?? 0);
+      const answeredHumanResumeCount = Number(publicRow.answered_human_resume_count ?? 0);
+      const platformRecoveryWaitCount = Number(publicRow.platform_recovery_wait_count ?? 0);
       return {
         ...publicRow,
+        open_human_request_count: openHumanRequestCount,
+        answered_human_resume_count: answeredHumanResumeCount,
+        platform_recovery_wait_count: platformRecoveryWaitCount,
         unfinished_diagnostic: deriveUnfinishedTaskDiagnostic({
           status: publicRow.status as string | null,
           execution_state: publicRow.execution_state,
@@ -156,6 +281,9 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           last_job_id: publicRow.last_job_id as string | null,
           last_job_status: publicRow.last_job_status as string | null,
           waiting_human_count: Number(waiting_human_count ?? 0),
+          open_human_request_count: openHumanRequestCount,
+          answered_human_resume_count: answeredHumanResumeCount,
+          platform_recovery_wait_count: platformRecoveryWaitCount,
           has_unsettled_effect: has_unsettled_effect === true,
         }),
       };
@@ -192,8 +320,10 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         (SELECT n.status FROM canvas_nodes n
          WHERE n.canvas_id = c.id AND n.node_type = 'root'
          ORDER BY n.updated_at DESC LIMIT 1) AS root_status,
-        (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
-           AND j.status = 'waiting_human') AS waiting_human_count,
+        wait_counts.waiting_human_count,
+        wait_counts.open_human_request_count,
+        wait_counts.answered_human_resume_count,
+        wait_counts.platform_recovery_wait_count,
         -- 仅检测已离开活跃执行或结果未知（非「待核实网关用量」）的外部操作。
         EXISTS (
           SELECT 1 FROM jobs j
@@ -217,6 +347,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
          WHERE n.canvas_id = c.id AND n.node_type = 'report'
          ORDER BY n.updated_at DESC LIMIT 1) AS report_status
       FROM canvases c ${latestFinishedJobJoin(sql)}
+      ${canvasWaitingCountsJoin(sql)}
       LEFT JOIN LATERAL (
         SELECT j.id AS last_job_id, j.status AS last_job_status
         FROM jobs j WHERE j.canvas_id = c.id ORDER BY j.created_at DESC, j.id DESC LIMIT 1
@@ -232,9 +363,15 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         FROM canvas_edges WHERE canvas_id = ${id} ORDER BY created_at, id`,
     ]);
     const { waiting_human_count, has_unsettled_effect, ...publicCanvas } = projectTaskExecution(canvas as Record<string, unknown>);
+    const openHumanRequestCount = Number(publicCanvas.open_human_request_count ?? 0);
+    const answeredHumanResumeCount = Number(publicCanvas.answered_human_resume_count ?? 0);
+    const platformRecoveryWaitCount = Number(publicCanvas.platform_recovery_wait_count ?? 0);
     return {
       canvas: {
         ...publicCanvas,
+        open_human_request_count: openHumanRequestCount,
+        answered_human_resume_count: answeredHumanResumeCount,
+        platform_recovery_wait_count: platformRecoveryWaitCount,
         unfinished_diagnostic: deriveUnfinishedTaskDiagnostic({
           status: publicCanvas.status as string | null,
           execution_state: publicCanvas.execution_state,
@@ -250,6 +387,9 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           last_job_id: publicCanvas.last_job_id as string | null,
           last_job_status: publicCanvas.last_job_status as string | null,
           waiting_human_count: Number(waiting_human_count ?? 0),
+          open_human_request_count: openHumanRequestCount,
+          answered_human_resume_count: answeredHumanResumeCount,
+          platform_recovery_wait_count: platformRecoveryWaitCount,
           has_unsettled_effect: has_unsettled_effect === true,
         }),
       },

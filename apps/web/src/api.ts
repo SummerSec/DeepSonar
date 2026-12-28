@@ -496,6 +496,10 @@ export interface CanvasData {
     project_id?: string | null;
     change_revision?: string;
     change_floor_revision?: string;
+    /** 等待态细分计数（#1918）：仅在列表与详情响应返回。 */
+    open_human_request_count?: number;
+    answered_human_resume_count?: number;
+    platform_recovery_wait_count?: number;
     /** 任务级只读未收尾/中断诊断（#1822）；严禁视作重试授权。 */
     unfinished_diagnostic?: UnfinishedTaskDiagnostic | null;
   };
@@ -775,6 +779,10 @@ export type CanvasSummary = CanvasLifecycleRollup & {
   last_job_status: string | null;
   last_job_priority: number | null;
   last_job_at: string | null;
+  /** 等待态细分计数（#1918）：严禁回退到 last_job_status 推断待人工。 */
+  open_human_request_count?: number;
+  answered_human_resume_count?: number;
+  platform_recovery_wait_count?: number;
   /** 任务级只读未收尾/中断诊断（#1822）；严禁视作重试授权。 */
   unfinished_diagnostic?: UnfinishedTaskDiagnostic | null;
 };

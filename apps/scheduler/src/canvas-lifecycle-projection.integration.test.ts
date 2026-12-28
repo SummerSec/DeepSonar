@@ -163,11 +163,36 @@ if (!testDatabaseUrl) {
         assert.equal((await listOne()).unfinished_diagnostic.kind, "paused");
         await sql`UPDATE canvases SET target_json = ${sql.json({})} WHERE id = ${canvasId}`;
 
-        // 等待人工
+        // 等待人工：裸 waiting_human（无开放人工请求或恢复移交回执）归为待核对
         const jobC = randomUUID();
         await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, created_at, started_at)
           VALUES (${jobC}, ${projectId}, ${canvasId}, 'audit', 'waiting_human', '{}', '2026-08-06 01:12Z', '2026-08-06 01:12Z')`;
-        assert.equal((await listOne()).unfinished_diagnostic.kind, "waiting_human");
+        const unattributedRow = await listOne();
+        assert.equal(unattributedRow.open_human_request_count, 0);
+        assert.equal(unattributedRow.answered_human_resume_count, 0);
+        assert.equal(unattributedRow.platform_recovery_wait_count, 0);
+        assert.equal(unattributedRow.unfinished_diagnostic.kind, "waiting_state_unattributed");
+        assert.equal(unattributedRow.unfinished_diagnostic.owner, "平台管理员");
+
+        // 补入真实开放 human_requests 后：开放计数为 1，诊断转为 waiting_human
+        const [jobCAttempt] = await sql`INSERT INTO job_attempts (job_id, attempt_no, status)
+          VALUES (${jobC}, 1, 'active') RETURNING id`;
+        const humanEventId = `evt-human-${randomUUID()}`;
+        await sql`INSERT INTO events (job_id, event_id, job_seq, attempt_id, type, payload_json)
+          VALUES (${jobC}, ${humanEventId}, 1, ${jobCAttempt.id}, 'human', ${sql.json({ reason: "需要测试环境确认" })})`;
+        await sql`INSERT INTO human_requests (id, source_event_id, project_id, canvas_id, job_id, attempt_id, payload_json, status)
+          VALUES (${randomUUID()}, ${humanEventId}, ${projectId}, ${canvasId}, ${jobC}, ${jobCAttempt.id}, ${sql.json({ reason: "需要测试环境确认" })}, 'open')`;
+        for (const row of [await listOne(), await detailOne()]) {
+          assertNoInternalFields(row);
+          assert.equal(row.open_human_request_count, 1);
+          assert.equal(row.answered_human_resume_count, 0);
+          assert.equal(row.platform_recovery_wait_count, 0);
+          assert.equal(row.unfinished_diagnostic.kind, "waiting_human");
+          assert.equal(row.unfinished_diagnostic.owner, "任务负责人");
+        }
+        await sql`DELETE FROM human_requests WHERE job_id = ${jobC}`;
+        await sql`DELETE FROM events WHERE job_id = ${jobC}`;
+        await sql`DELETE FROM job_attempts WHERE job_id = ${jobC}`;
         await sql`DELETE FROM jobs WHERE id = ${jobC}`;
 
         // active_count=0 + 最后运行终止 + 报告标签仍 generating：列表与详情均不得声称仍在执行或无需处理

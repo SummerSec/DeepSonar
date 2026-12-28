@@ -525,6 +525,7 @@ test("#1824 web-orders 1.0.0 的列表、工作台和报告按项目呈现同一
       pending_count: Number(status === "pending"), has_running_job: false,
       root_status: done ? "succeeded" : "active", report_status: done ? "succeeded" : null,
       last_job_id: jobId, last_job_status: status, last_job_priority: 1, last_job_at: recovered ? "2026-12-20T10:06:00Z" : created,
+      open_human_request_count: Number(status === "waiting_human"),
       finding_count: 0, confirmed_count: 0,
     };
     const report: TaskReport | null = done ? {
