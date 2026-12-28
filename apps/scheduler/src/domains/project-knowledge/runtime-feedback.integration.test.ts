@@ -258,16 +258,24 @@ test("Knowledge feedback survives domain, runtime registry and real Control HTTP
 
     // Outer admission wins: these are not domain-to-runtime reachability claims.
     const before = calls;
-    await sql`UPDATE jobs SET status='cancelled' WHERE id=${consumer.jobId}`;
-    const terminal = await post("pull_skill", input);
-    assert.equal(terminal.statusCode, 409, terminal.body);
-    assert.equal(terminal.json().error_code, "CAPABILITY_JOB_NOT_ACTIVE");
-    assert.equal(calls, before);
-    await sql`UPDATE jobs SET status='running' WHERE id=${consumer.jobId}`;
     await api.revokeJobCapabilityTokens(consumer.jobId);
     const tokenRevoked = await post("pull_skill", input);
     assert.equal(tokenRevoked.statusCode, 401, tokenRevoked.body);
     assert.equal(tokenRevoked.json().error_code, "CAPABILITY_TOKEN_REVOKED");
+    assert.equal(calls, before);
+
+    const cancelledConsumer = await support.seedKnowledgeJob(sql, undefined, ["pull_skill"]);
+    const cancelledToken = await api.mintJobCapabilityToken(cancelledConsumer.jobId);
+    api.registerRuntimeHandler(cancelledConsumer.jobId, context => { calls++; return runtime(context); }, ["pull_skill"]);
+    registered.push(cancelledConsumer.jobId);
+    await sql`UPDATE jobs SET status='cancelled' WHERE id=${cancelledConsumer.jobId}`;
+    const terminal = await app.inject({ method: "POST",
+      url: `/control/v1/jobs/${cancelledConsumer.jobId}/operations/pull_skill`,
+      headers: { authorization: `Bearer ${cancelledToken.token}`, "idempotency-key": randomUUID(), "content-type": "application/json" },
+      payload: JSON.stringify(input),
+    });
+    assert.equal(terminal.statusCode, 409, terminal.body);
+    assert.equal(terminal.json().error_code, "CAPABILITY_JOB_NOT_ACTIVE");
     assert.equal(calls, before);
   } finally {
     for (const id of registered) api.unregisterRuntimeHandler(id);

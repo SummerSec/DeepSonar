@@ -229,7 +229,7 @@ if (!testDatabaseUrl) {
           VALUES (${occupyingJob}, ${otherProjectId}, ${otherCanvas}, 'audit', 'running',
             ${sql.json({ credential_id: defaultFull } as never)})`;
         assert.equal((await snapshot()).credential_id, frozenPeer, "another project's running Job fills the global credential");
-        for (const status of ["pending", "waiting_human", "succeeded"]) {
+        for (const status of ["pending", "waiting_human"]) {
           await sql`UPDATE jobs SET status=${status} WHERE id=${occupyingJob}`;
           assert.equal((await snapshot({ existingCredentialId: defaultFull })).credential_selection?.candidates
             .find(row => row.credential_id === defaultFull)?.capacity?.credential.in_use, 0, `${status} does not occupy a dispatch slot`);
@@ -251,6 +251,8 @@ if (!testDatabaseUrl) {
         const { resolveCurrentSnapshotForExistingJob } = await import("./domains/job-control/rerun.js");
         const frozenDefault = await snapshot({ existingCredentialId: defaultFull, existingJobId: occupyingJob });
         await sql`UPDATE jobs SET status='succeeded' WHERE id=${occupyingJob}`;
+        assert.equal((await snapshot({ existingCredentialId: defaultFull })).credential_selection?.candidates
+          .find(row => row.credential_id === defaultFull)?.capacity?.credential.in_use, 0, "succeeded does not occupy a dispatch slot");
         const ownJobId = randomUUID();
         await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
           VALUES (${ownJobId}, ${projectId}, ${canvasId}, 'audit', 'claimed', ${sql.json(frozenDefault as never)})`;

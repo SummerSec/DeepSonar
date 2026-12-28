@@ -96,25 +96,31 @@ test("Job human detail uses durable history, latest Attempt and existing HTTP au
       assert.deepEqual(body.human_request, { event_id: eventId, attempt_id: attemptId,
         created_at: body.human_request.created_at, current: true, payload });
       assert.ok(Number.isFinite(Date.parse(body.human_request.created_at)));
-      for (const status of ["running", "waiting_human", "failed", "timeout", "cancelled", "orphan", "succeeded"]) {
-        await sql`UPDATE jobs SET status=${status} WHERE id=${jobId}`;
-        const terminal = await detail(jobId);
+      const assertHumanRequestStatus = async (targetJobId: string, expectedEventId: string, status: string) => {
+        await sql`UPDATE jobs SET status=${status} WHERE id=${targetJobId}`;
+        const terminal = await detail(targetJobId);
         assert.equal(terminal.statusCode, 200, terminal.body);
         const request = terminal.json().human_request;
-        assert.equal(request.event_id, eventId);
+        assert.equal(request.event_id, expectedEventId);
         assert.deepEqual(request.payload, payload);
         const live = status === "waiting_human";
         assert.equal(request.current, live);
         if (!["running", "waiting_human"].includes(status)) {
           const state = terminal.json().job.execution_state;
           assert.equal(state.blocker, "human_request_closed");
-          assert.equal(state.accepted_history_ref, eventId);
+          assert.equal(state.accepted_history_ref, expectedEventId);
           assert.equal(state.active_attempt_id, null);
           assert.equal(state.human_wait_kind, null);
           assert.equal(state.wait_owner, null);
           assert.deepEqual(state.allowed_actions, ["inspect_state", "read_receipt"]);
         }
+      };
+      for (const status of ["running", "waiting_human", "failed", "timeout", "orphan", "succeeded"]) {
+        await assertHumanRequestStatus(jobId, eventId, status);
       }
+      const cancelled = await setup();
+      const cancelledEventId = await acceptHuman(cancelled.jobId);
+      await assertHumanRequestStatus(cancelled.jobId, cancelledEventId, "cancelled");
       const deniedMissing = await app.inject({ method: "GET", url: `/jobs/${jobId}` });
       assert.equal(deniedMissing.statusCode, 401, deniedMissing.body);
       for (const deniedHeaders of [wrongProject, wrongScope]) {
@@ -171,24 +177,45 @@ test("Job human detail uses durable history, latest Attempt and existing HTTP au
             VALUES(${jobId},${owner === "older_attempt" ? attemptId : null},${doneId},2,${type},${sql.json(donePayload)})`;
           await sql`INSERT INTO events(job_id,attempt_id,event_id,job_seq,type,payload_json)
             VALUES(${jobId},${String(latest.id)},${latestHumanId},3,'human',${sql.json(payload)})`;
-          for (const status of ["failed", "timeout", "cancelled", "orphan", "succeeded"]) {
-            await sql`UPDATE jobs SET status=${status},finished_at=now() WHERE id=${jobId}`;
-            const response = await detail(jobId);
+          const assertDoneOutranksHuman = async (
+            targetJobId: string,
+            expectedDoneId: string,
+            expectedLatestHumanId: string,
+            status: string,
+          ) => {
+            await sql`UPDATE jobs SET status=${status},finished_at=now() WHERE id=${targetJobId}`;
+            const response = await detail(targetJobId);
             assert.equal(response.statusCode, 200, response.body);
             const body = response.json();
             assert.equal(body.job.execution_state.accepted_terminal, "done");
-            assert.equal(body.job.execution_state.accepted_history_ref, doneId);
+            assert.equal(body.job.execution_state.accepted_history_ref, expectedDoneId);
             assert.equal(body.job.execution_state.blocker, "completion_already_accepted");
             assert.deepEqual(body.job.execution_state.allowed_actions, ["read_receipt", "wait_for_settlement"]);
             assert.equal(body.job.execution_state.active_attempt_id, null);
             assert.equal(body.job.execution_state.wait_owner, null);
-            assert.equal(body.human_request.event_id, latestHumanId);
+            assert.equal(body.human_request.event_id, expectedLatestHumanId);
             assert.equal(body.human_request.current, false);
             assert.deepEqual(body.human_request.payload, payload);
             assert.ok(body.events.some((event: { type: string; payload_json: unknown }) => event.type === "human"));
+          };
+          for (const status of ["failed", "timeout", "orphan", "succeeded"]) {
+            await assertDoneOutranksHuman(jobId, doneId, latestHumanId, status);
           }
           const [original] = await sql`SELECT event_id FROM events WHERE job_id=${jobId} AND event_id=${oldHumanId}`;
           assert.equal(original.event_id, oldHumanId);
+
+          const cancelledFixture = await setup();
+          const cancelledOldHumanId = await acceptHuman(cancelledFixture.jobId);
+          await sql`UPDATE job_attempts SET status='interrupted' WHERE id=${cancelledFixture.attemptId}`;
+          const cancelledLatest = await sql.begin(tx => createAttempt(tx as unknown as typeof sql, cancelledFixture.jobId));
+          const cancelledDoneId = randomUUID(), cancelledLatestHumanId = randomUUID();
+          await sql`INSERT INTO events(job_id,attempt_id,event_id,job_seq,type,payload_json)
+            VALUES(${cancelledFixture.jobId},${owner === "older_attempt" ? cancelledFixture.attemptId : null},${cancelledDoneId},2,${type},${sql.json(donePayload)})`;
+          await sql`INSERT INTO events(job_id,attempt_id,event_id,job_seq,type,payload_json)
+            VALUES(${cancelledFixture.jobId},${String(cancelledLatest.id)},${cancelledLatestHumanId},3,'human',${sql.json(payload)})`;
+          await assertDoneOutranksHuman(cancelledFixture.jobId, cancelledDoneId, cancelledLatestHumanId, "cancelled");
+          const [cancelledOriginal] = await sql`SELECT event_id FROM events WHERE job_id=${cancelledFixture.jobId} AND event_id=${cancelledOldHumanId}`;
+          assert.equal(cancelledOriginal.event_id, cancelledOldHumanId);
         }
       }
     });
