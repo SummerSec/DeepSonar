@@ -27,8 +27,14 @@ import {
   getSharedAssetDeliveryRuntime,
   invokeRuntimeHandler,
   PlatformRuntimeHandlerError,
+  readRuntimeAttemptId,
   type PlatformRuntimeHandlerContext,
 } from "./registry.js";
+import {
+  logPlatformHandlerFailure,
+  resetConsecutiveHandlerFailure,
+  type PlatformHandlerFailureAuditDetail,
+} from "./handler-failure-log.js";
 import { controlInputCodeForOperation } from "../../control-input.js";
 import { controlPlatformFailure, controlRuntimeRejection, controlSchemaRejection, withScopedReferenceRefresh } from "./repair.js";
 import {
@@ -48,6 +54,7 @@ interface StoredInvocationResult {
   statusCode: number;
   body: unknown;
   cacheable: boolean;
+  auditFailure?: PlatformHandlerFailureAuditDetail;
 }
 
 interface StoredInvocation {
@@ -297,6 +304,7 @@ async function executeInvocation(
         body:{accepted:false,error_code:"PLAN_SETTLEMENT_UNAVAILABLE",error:"No committed revision found; reconcile the same key",retryable:true}};
     }
     const result = await invokeRuntimeHandler({...context,input});
+    resetConsecutiveHandlerFailure(jobId, operationId);
     return { statusCode: 200, body: result === undefined ? null : result, cacheable: true };
   } catch (error) {
     if (error instanceof PlatformRuntimeHandlerError) {
@@ -337,6 +345,14 @@ async function executeInvocation(
     }
     // Do not return handler messages: they may contain input, credentials, or
     // a capability token accidentally included by a downstream adapter.
+    const auditFailure = logPlatformHandlerFailure({
+      jobId,
+      attemptId: readRuntimeAttemptId(jobId),
+      operation: operationId,
+      eventId,
+      idempotencyKey: key,
+      error,
+    });
     return {
       statusCode: 500,
       body: controlPlatformFailure({
@@ -347,6 +363,7 @@ async function executeInvocation(
       }),
       // A missing durable receipt or a later input error cannot authorize another execution.
       cacheable: operationId === "submit_hub_decision",
+      auditFailure,
     };
   }
 }
@@ -362,6 +379,7 @@ async function recordPlatformApiCallAudit(entry: {
   statusCode: number;
   errorCode?: string | null;
   durationMs: number;
+  failureDetail?: PlatformHandlerFailureAuditDetail;
 }): Promise<void> {
   try {
     const result = entry.statusCode >= 200 && entry.statusCode < 300
@@ -374,6 +392,7 @@ async function recordPlatformApiCallAudit(entry: {
       status_code: entry.statusCode,
       read_only: entry.readOnly,
       duration_ms: Math.max(0, Math.round(entry.durationMs)),
+      ...(entry.failureDetail ? { failure_detail: entry.failureDetail } : {}),
     };
     await sql`
       INSERT INTO audit_logs (
@@ -397,7 +416,7 @@ function extractErrorCode(body: unknown): string | null {
 async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, principal: CapabilityPrincipal, definition: PlatformOperationDefinition) {
   const jobId = req.params.jobId;
   const startedAt = Date.now();
-  const auditAndSend = (statusCode: number, body: unknown) => {
+  const auditAndSend = (statusCode: number, body: unknown, failureDetail?: PlatformHandlerFailureAuditDetail) => {
     void recordPlatformApiCallAudit({
       projectId: principal.projectId,
       jobId,
@@ -406,6 +425,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
       statusCode,
       errorCode: extractErrorCode(body),
       durationMs: Date.now() - startedAt,
+      ...(failureDetail ? { failureDetail } : {}),
     });
     return reply.code(statusCode).send(body);
   };
@@ -486,7 +506,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
       return sendInputError(409,"IDEMPOTENCY_KEY_CONFLICT","Key belongs to another input or operation");
     }
     const result=await executeInvocation(principal,jobId,definition.operationId,parsed.input,parsed.eventId,key);
-    return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
+    return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input), result.auditFailure);
   }
   if (planRequest) {
     if (parsed.eventId !== key) return sendInputError(400,"PLAN_EVENT_ID_CONFLICT","Plan event id must equal Idempotency-Key");
@@ -494,7 +514,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     // below, before a duplicate can resolve a workspace file or execute a decision.
     if (owned) {
       const result = await executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
-      return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
+      return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input), result.auditFailure);
     }
   }
 
@@ -506,7 +526,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     || definition.operationId === REQUEST_SHARED_ASSET_OPERATION
   ) {
     const result = await executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
-    return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
+    return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input), result.auditFailure);
   }
   const cacheKey = idempotencyCacheKey(jobId, key);
   const requestHash = inputHash(parsed.input);
@@ -519,14 +539,14 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
       return sendInputError(409, "IDEMPOTENCY_KEY_CONFLICT", "Idempotency-Key was already used with different input");
     }
     const result = await previous.result;
-    return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
+    return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input), result.auditFailure);
   }
   const resultPromise = executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
   const stored: StoredInvocation = { operationId: definition.operationId, inputHash: requestHash, result: resultPromise };
   idempotencyCache.set(cacheKey, stored);
   const result = await resultPromise;
   if (!result.cacheable && idempotencyCache.get(cacheKey) === stored) idempotencyCache.delete(cacheKey);
-  return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input));
+  return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input), result.auditFailure);
 }
 
 export function registerPlatformControlRoutes(

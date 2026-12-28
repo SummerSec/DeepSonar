@@ -537,3 +537,87 @@ test("#1749 / #1751 COMPLETION_EFFECT_UNKNOWN + 先前知识建议/收口门拒�
   assert.match(usageBlocked, /^PLATFORM_COMPLETION_BLOCKED:/);
   assert.doesNotMatch(usageBlocked, /AGENT_COMPLETION_UNOBSERVED|KNOWLEDGE_SCOPE_DENIED/);
 });
+
+test("#1938 连续 submit_hub_decision HANDLER_FAILED 不被后续 submit_plan 覆盖，且不再误报 AGENT_COMPLETION_UNOBSERVED", async () => {
+  const jobId = "b6b71698-c8a6-45e7-b468-b8cfcafde03e";
+  const attemptId = "7f7f4be7-5cef-4e9b-98e0-54abed27c3df";
+  const persisted: Record<string, unknown>[] = [];
+  const diagnostics = createCompletionFailureDiagnostics({
+    jobId,
+    attemptId,
+    snapshot: { name: "hub_reason" },
+    writer: {
+      appendNormalized: async (entry) => {
+        persisted.push(entry);
+        return persisted.length;
+      },
+    },
+    database: ((strings: TemplateStringsArray) => {
+      const text = strings.join(" ");
+      if (text.includes("FROM jobs j JOIN job_attempts a")) return Promise.resolve([{ id: jobId }]);
+      if (text.includes("FROM artifacts a JOIN events")) return Promise.resolve([{ artifacts: 0, findings: 1, facts: 2, unattributed_job_artifacts: 0 }]);
+      return Promise.resolve([]);
+    }) as never,
+  });
+
+  const baseCtx = {
+    jobId,
+    projectId: "33333333-3333-4333-8333-333333331938",
+    canvasId: "f0ffaeac-7b79-44a3-a1c6-391aed6321bc",
+    input: {},
+    eventId: "44444444-4444-4444-8444-444444441938",
+    tokenId: "55555555-5555-4555-8555-555555551938",
+    idempotencyKey: "66666666-6666-4666-8666-666666661938",
+  };
+
+  // 4 次 submit_hub_decision 未分类异常
+  for (let i = 0; i < 4; i += 1) {
+    await assert.rejects(diagnostics.wrapControlHandler(async () => {
+      throw new TypeError("Cannot read properties of undefined (reading 'id')");
+    })({ ...baseCtx, operationId: "submit_hub_decision" }));
+  }
+  // 后续 1 次 submit_plan 异常不得覆盖 submit_hub_decision 主因
+  await assert.rejects(diagnostics.wrapControlHandler(async () => {
+    throw new RangeError("plan validation boom");
+  })({ ...baseCtx, operationId: "submit_plan" }));
+
+  await diagnostics.capture({ phase: "completion_missing", host_done_observed: false });
+  assert.equal(persisted.length, 1);
+  const saved = persisted[0]!;
+  assert.equal(saved.failure_classification, "platform_handler_failed");
+  assert.equal(saved.next_action, "inspect_platform_handler_failure_and_reconcile");
+  assert.equal((saved.last_host_rejection as Record<string, unknown>).operation, "submit_hub_decision");
+  assert.equal((saved.last_host_rejection as Record<string, unknown>).code, "HANDLER_FAILED");
+  const primary = saved.platform_handler_failure as Record<string, unknown>;
+  assert.equal(primary.operation, "submit_hub_decision");
+  assert.equal(primary.code, "HANDLER_FAILED");
+  assert.equal(primary.repair_category, "unknown_external_effect");
+  assert.equal(primary.count, 4);
+  assert.equal(primary.error_name, "TypeError");
+
+  const err = diagnostics.missingCompletionError();
+  assert.equal((err as Error & { code?: string }).code, "PLATFORM_HANDLER_FAILED");
+  assert.match(err.message, /^PLATFORM_HANDLER_FAILED:/);
+  assert.match(err.message, /platform_handler_failure=submit_hub_decision:HANDLER_FAILED category=unknown_external_effect count=4 error_name=TypeError/);
+  assert.match(err.message, /related_handler_failures=submit_plan:HANDLER_FAILED\(1\)/);
+  assert.doesNotMatch(err.message, /AGENT_COMPLETION_UNOBSERVED|UNCLASSIFIED/);
+
+  // 通过 pure function 检查存在已接受回执时不会错误覆盖为 PLATFORM_HANDLER_FAILED
+  const acceptedMsg = completionUnobservedMessage({
+    jobId,
+    attemptId,
+    diagnostic: "persisted",
+    completionState: "accepted_awaiting_settlement",
+    acceptedReceiptEventId: "88888888-8888-4888-8888-888888881938",
+    platformHandlerFailure: {
+      operation: "submit_hub_decision",
+      code: "HANDLER_FAILED",
+      repairCategory: "unknown_external_effect",
+      count: 2,
+    },
+  });
+  assert.match(acceptedMsg, /^AGENT_COMPLETION_UNOBSERVED: Scheduler 已接受完成回执/);
+
+  // 通过 dispatcher 分类确认返回稳定 reason（不依赖数据库）
+  assert.equal(err.message.startsWith("PLATFORM_HANDLER_FAILED:"), true);
+});

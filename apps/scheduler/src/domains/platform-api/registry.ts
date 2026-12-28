@@ -1,4 +1,5 @@
 import type { RepairFeedbackCategory, HumanPayload } from "@deepsonar/shared-types";
+import { resetConsecutiveHandlerFailure } from "./handler-failure-log.js";
 
 /**
  * Process-local bridge between a running Agent Job and the Platform Tool API.
@@ -53,8 +54,9 @@ export class PlatformRuntimeHandlerError extends Error {
     code: PlatformRuntimeHandlerError["code"],
     message: string,
     readonly rejection?: PlatformOperationRejection,
+    options?: { cause?: unknown },
   ) {
-    super(message);
+    super(message, options);
     this.name = "PlatformRuntimeHandlerError";
     this.code = code;
   }
@@ -159,7 +161,7 @@ class InMemoryRuntimeHandlerRegistry implements RuntimeHandlerRegistry {
       return await handler(context);
     } catch (error) {
       if (error instanceof PlatformRuntimeHandlerError) throw error;
-      throw new PlatformRuntimeHandlerError("HANDLER_FAILED", "runtime handler failed");
+      throw new PlatformRuntimeHandlerError("HANDLER_FAILED", "runtime handler failed", undefined, { cause: error });
     }
   }
 
@@ -195,6 +197,10 @@ export function readRuntimeTerminalState(jobId: string, attemptId: string): Runt
   return reader?.attemptId === attemptId ? reader.read() : null;
 }
 
+export function readRuntimeAttemptId(jobId: string): string | null {
+  return terminalStateReaders.get(jobId)?.attemptId ?? null;
+}
+
 export function readRuntimeHumanSubject(jobId: string, attemptId: string): HumanPayload["subject"] | null {
   const reader = terminalStateReaders.get(jobId);
   return reader?.attemptId === attemptId && reader.read() === "human" ? reader.humanSubject?.() ?? null : null;
@@ -218,7 +224,10 @@ export function registerRuntimeHandler(
 }
 
 export function unregisterRuntimeHandler(jobId: string, operationId?: string): boolean {
-  if (operationId === undefined) terminalStateReaders.delete(jobId);
+  if (operationId === undefined) {
+    terminalStateReaders.delete(jobId);
+    resetConsecutiveHandlerFailure(jobId);
+  }
   return platformRuntimeHandlerRegistry.unregister(jobId, operationId);
 }
 

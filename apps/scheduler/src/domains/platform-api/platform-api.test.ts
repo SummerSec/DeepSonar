@@ -1142,3 +1142,90 @@ test("#1790 buildKnowledgeSearchNote 字段指引与 ReadProjectKnowledgePayload
   assert.match(emptyWithUnclassified, /未分类历史资产/);
   assert.match(emptyWithUnclassified, /list_shared_assets\(\{\}\)/);
 });
+
+test("#1938 logPlatformHandlerFailure 脱敏记录根因、栈帧与连续失败告警，且 invokeRuntimeHandler 保留 cause", async () => {
+  const {
+    extractSanitizedStackFrames,
+    logPlatformHandlerFailure,
+    resetConsecutiveHandlerFailure,
+  } = await import("./handler-failure-log.js");
+  const jobId = `job-1938-${randomUUID()}`;
+  const attemptId = randomUUID();
+  registerRuntimeHandler(jobId, async () => {
+    const boom = new TypeError("boom with sk-live-secret-1234567890 and Bearer abcdefghijklmnop");
+    Object.assign(boom, { code: "ERR_BAD_STATE" });
+    throw boom;
+  }, ["submit_hub_decision"]);
+
+  let wrappedError: unknown = null;
+  try {
+    await invokeRuntimeHandler({
+      jobId,
+      projectId: "proj-1938",
+      canvasId: "canvas-1938",
+      operationId: "submit_hub_decision",
+      input: {},
+      eventId: randomUUID(),
+      tokenId: randomUUID(),
+      idempotencyKey: randomUUID(),
+    });
+  } catch (err) {
+    wrappedError = err;
+  }
+  assert.ok(wrappedError instanceof PlatformRuntimeHandlerError);
+  assert.equal(wrappedError.code, "HANDLER_FAILED");
+  assert.ok(wrappedError.cause instanceof TypeError);
+  assert.ok(extractSanitizedStackFrames(wrappedError).length >= 1);
+  assert.equal(
+    extractSanitizedStackFrames(wrappedError).some((line) => line.includes("sk-live-secret-1234567890")),
+    false,
+  );
+
+  const logs: string[] = [];
+  const origError = console.error;
+  console.error = (...args: unknown[]) => {
+    logs.push(args.map((item) => String(item)).join(" "));
+  };
+  try {
+    const first = logPlatformHandlerFailure({
+      jobId,
+      attemptId,
+      operation: "submit_hub_decision",
+      eventId: randomUUID(),
+      idempotencyKey: randomUUID(),
+      error: wrappedError,
+    });
+    const second = logPlatformHandlerFailure({
+      jobId,
+      attemptId,
+      operation: "submit_hub_decision",
+      eventId: randomUUID(),
+      idempotencyKey: randomUUID(),
+      error: wrappedError,
+    });
+    assert.equal(first.error_name, "TypeError");
+    assert.equal(first.cause_code, "ERR_BAD_STATE");
+    assert.equal(first.consecutive_count, 1);
+    assert.equal(second.consecutive_count, 2);
+  } finally {
+    console.error = origError;
+  }
+  assert.equal(logs.length, 2);
+  assert.match(logs[0]!, /^\[platform-api\] HANDLER_FAILED /);
+  const firstJson = JSON.parse(logs[0]!.replace(/^\[platform-api\] HANDLER_FAILED /, ""));
+  const secondJson = JSON.parse(logs[1]!.replace(/^\[platform-api\] HANDLER_FAILED /, ""));
+  assert.equal(firstJson.job_id, jobId);
+  assert.equal(firstJson.attempt_id, attemptId);
+  assert.equal(firstJson.operation, "submit_hub_decision");
+  assert.equal(firstJson.error_name, "TypeError");
+  assert.equal(firstJson.error_code, "ERR_BAD_STATE");
+  assert.equal(firstJson.alert, undefined);
+  assert.equal(secondJson.consecutive_count, 2);
+  assert.equal(secondJson.alert, "repeated_handler_failed");
+  assert.equal(logs.join("\n").includes("sk-live-secret-1234567890"), false);
+  assert.equal(logs.join("\n").includes("abcdefghijklmnop"), false);
+
+  // unregisterRuntimeHandler 清理连续失败计数
+  assert.equal(unregisterRuntimeHandler(jobId), true);
+  resetConsecutiveHandlerFailure(jobId);
+});

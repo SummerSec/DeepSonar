@@ -5,8 +5,9 @@ import { warnSwallowedError } from '../../safe-error-log.js';
 import { completionInputDigest } from '../event-ingestion/completion-receipt.js';
 import { readControlReceiptByKey, planSettlementDigest } from '../event-ingestion/control-receipt.js';
 import { controlRuntimeRejection } from './repair.js';
+import { logPlatformHandlerFailure } from './handler-failure-log.js';
 import { consumeEventRateLimit, EventRateLimitError } from '../event-ingestion/rate-limit.js';
-import { invokeRuntimeHandler, type PlatformRuntimeHandlerContext } from './registry.js';
+import { invokeRuntimeHandler, PlatformRuntimeHandlerError, type PlatformRuntimeHandlerContext } from './registry.js';
 import type { CapabilityPrincipal } from './tokens.js';
 import { validateCompletionRecoveryDecision, recoveryGrantForHub } from '../job-attempt/recovery.js';
 import { gatewayUsageAwaitingVerification } from '../job-attempt/gateway-usage-evidence.js';
@@ -68,7 +69,37 @@ export async function invokeDurablePlanDecision(input: {
   if(!await readControlReceiptByKey(db,principal.jobId,key)) {
     const [attempt]=await db`SELECT id FROM job_attempts WHERE job_id=${principal.jobId} AND status='active' AND NOT cancel_requested`;
     if(!attempt) return reject('PLAN_RECEIPT_INACTIVE','Plan receipt requires an active Attempt');
-    await invokeRuntimeHandler({...context,planPhase:'validate',planAttemptId:String(attempt.id)});
+    try {
+      await invokeRuntimeHandler({...context,planPhase:'validate',planAttemptId:String(attempt.id)});
+    } catch (error) {
+      if (error instanceof PlatformRuntimeHandlerError && error.code !== 'HANDLER_FAILED') {
+        throw error;
+      }
+      logPlatformHandlerFailure({
+        jobId: principal.jobId,
+        attemptId: String(attempt.id),
+        operation,
+        eventId: key,
+        idempotencyKey: key,
+        error,
+        phase: 'plan_validate',
+      });
+      return {
+        statusCode: 503,
+        body: {
+          ...controlRuntimeRejection({
+            operation,
+            code: 'HANDLER_UNAVAILABLE',
+            message: 'Plan validation failed before durable receipt; no plan effect accepted',
+            retryable: true,
+            category: 'transient_retryable',
+            statusCode: 503,
+            idempotencyKey: key,
+            next_action: '事务前校验阶段失败，未持久化回执且未产生外部效果；可保留原 Idempotency-Key 与 payload 稍后重试，不得随意更换 key。',
+          }),
+        },
+      };
+    }
   }
   let receipt:PlanReceipt|undefined;
   let result:Result;
@@ -125,7 +156,33 @@ export async function invokeDurablePlanDecision(input: {
     if(error instanceof ControlInputError) return {statusCode:409,body:{...controlRuntimeRejection({operation,code:error.code,message:error.message,
       retryable:false,statusCode:409,path:error.path,details:error.details,idempotencyKey:key})}};
     if(error instanceof EventRateLimitError) return {statusCode:429,body:{...controlRuntimeRejection({operation,code:error.code,message:error.message,retryable:true,statusCode:429,details:{...error.metadata},idempotencyKey:key})}};
-    throw error;
+    if (error instanceof PlatformRuntimeHandlerError && error.code !== 'HANDLER_FAILED') {
+      throw error;
+    }
+    logPlatformHandlerFailure({
+      jobId: principal.jobId,
+      attemptId: preparedAttempt ?? null,
+      operation,
+      eventId: key,
+      idempotencyKey: key,
+      error,
+      phase: 'plan_prepare_aborted',
+    });
+    return {
+      statusCode: 503,
+      body: {
+        ...controlRuntimeRejection({
+          operation,
+          code: 'HANDLER_UNAVAILABLE',
+          message: 'Plan preparation failed and was verified aborted without durable receipt',
+          retryable: true,
+          category: 'transient_retryable',
+          statusCode: 503,
+          idempotencyKey: key,
+          next_action: '已加锁核对无持久回执并释放本地预留；可保留原 Idempotency-Key 与 payload 稍后重试，不得随意更换 key。',
+        }),
+      },
+    };
   }
   let restore = Boolean(receipt && result.statusCode===200);
   if (restore && recovery && receipt) {
