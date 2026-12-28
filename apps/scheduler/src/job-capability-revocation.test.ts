@@ -119,6 +119,7 @@ async function ownerFor(fixture:ReturnType<typeof terminalTransaction>) {
   return terminalOwner({console:{warn:()=>{}},
     // #1260：终态归档由端口注入，源码 AST 执行体不再依赖外部符号。
     archiveTerminalSnapshot:async()=>{},
+    recordJobStatusTransitionAudit:async()=>{},
     lockCanvasForConvergence:async(tx:unknown)=>{assert.equal(tx,fixture.tx);return true;},
     settleAttemptTerminal:async(tx:unknown)=>{assert.equal(tx,fixture.tx);},
     advancePlanTaskAfterTerminal:async(tx:unknown)=>{assert.equal(tx,fixture.tx);},
