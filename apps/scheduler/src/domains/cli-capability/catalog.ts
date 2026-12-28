@@ -22,6 +22,7 @@ export const BASE_CLI_COMPATIBLE_IMAGES = [
   "deepsonar-chrome-test",
   "deepsonar-chrome-audit",
   "deepsonar-chrome-fuzz",
+  "deepsonar-chrome-asan",
   "deepsonar-openharmony-test",
   "deepsonar-openharmony-audit",
   "deepsonar-openharmony-fuzz",

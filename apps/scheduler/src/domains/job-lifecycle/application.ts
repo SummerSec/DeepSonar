@@ -733,6 +733,7 @@ export function createSqlJobLifecycleApplication(
       const chromeAuditStall = CHROME_JOB_STALL_SEC["deepsonar-chrome-audit"];
       const chromeTestStall = CHROME_JOB_STALL_SEC["deepsonar-chrome-test"];
       const chromeFuzzStall = CHROME_JOB_STALL_SEC["deepsonar-chrome-fuzz"];
+      const chromeAsanStall = CHROME_JOB_STALL_SEC["deepsonar-chrome-asan"];
       const hubStall = HUB_JOB_STALL_SEC;
       const inflightMin = INFLIGHT_TOOL_BUDGET_MIN_SEC;
       const inflightMultiplier = INFLIGHT_TOOL_BUDGET_MULTIPLIER;
@@ -754,6 +755,7 @@ export function createSqlJobLifecycleApplication(
                 WHEN 'deepsonar-chrome-fuzz' THEN ${chromeFuzzStall}::int
                 WHEN 'deepsonar-chrome-audit' THEN ${chromeAuditStall}::int
                 WHEN 'deepsonar-chrome-test' THEN ${chromeTestStall}::int
+                WHEN 'deepsonar-chrome-asan' THEN ${chromeAsanStall}::int
                 ELSE COALESCE(
                   (agent_snapshot_json #>> '{runtime_knobs,stall_sec}')::int,
                   ${platformStall}::int

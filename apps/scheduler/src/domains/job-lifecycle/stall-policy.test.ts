@@ -28,6 +28,7 @@ test("chrome image keys get a stall floor; others keep the global 900s window", 
   assert.equal(resolveJobStallSec("deepsonar-chrome-audit", 900), CHROME_JOB_STALL_SEC["deepsonar-chrome-audit"]);
   assert.equal(resolveJobStallSec("deepsonar-chrome-test", 900), CHROME_JOB_STALL_SEC["deepsonar-chrome-test"]);
   assert.equal(resolveJobStallSec("deepsonar-chrome-fuzz", 900), CHROME_JOB_STALL_SEC["deepsonar-chrome-fuzz"]);
+  assert.equal(resolveJobStallSec("deepsonar-chrome-asan", 900), CHROME_JOB_STALL_SEC["deepsonar-chrome-asan"]);
   assert.equal(resolveJobStallSec("deepsonar-chrome-audit", 0), 0);
   assert.equal(resolveJobStallSec("deepsonar-base", 900), 900);
   assert.equal(resolveJobStallSec("deepsonar-base", 900, "hub_reason"), HUB_JOB_STALL_SEC);

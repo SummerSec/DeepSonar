@@ -7,12 +7,14 @@ import {
   samePlatformDigests,
 } from "./runtime-platform-manifests.mjs";
 
-const IMAGE_KEYS = [
-  ...["chrome"].flatMap((family) =>
-    ["audit", "test", "fuzz"].map((role) => `deepsonar-${family}-${role}`)),
-  "deepsonar-reverse",
-];
-const PLATFORMS = ["linux/amd64", "linux/arm64"];
+const IMAGE_PLATFORMS = new Map([
+  ["deepsonar-chrome-audit", ["linux/amd64", "linux/arm64"]],
+  ["deepsonar-chrome-test", ["linux/amd64", "linux/arm64"]],
+  ["deepsonar-chrome-fuzz", ["linux/amd64", "linux/arm64"]],
+  ["deepsonar-chrome-asan", ["linux/amd64"]],
+  ["deepsonar-reverse", ["linux/amd64", "linux/arm64"]],
+]);
+const EXPECTED_BUILD_COUNT = [...IMAGE_PLATFORMS.values()].reduce((sum, list) => sum + list.length, 0);
 const CHANNELS = ["github", "dockerhub", "aliyun-acr"];
 
 function fail(message) {
@@ -53,20 +55,22 @@ function selectedVersion(versions, channel, platform) {
 // a catalog version label, or descriptor-provided platform_digests.
 export function assertCatalogMatchesRuntimeSources({ catalog, builds, repositoryPrefix, inspectManifest }) {
   if (!repositoryPrefix || /[\s@]/.test(repositoryPrefix)) fail("repository prefix is required");
-  if (!Array.isArray(builds) || builds.length !== IMAGE_KEYS.length * PLATFORMS.length) {
-    fail("expected all fourteen native-smoke build artifacts");
+  if (!Array.isArray(builds) || builds.length !== EXPECTED_BUILD_COUNT) {
+    fail(`expected all ${EXPECTED_BUILD_COUNT} native-smoke build artifacts`);
   }
-  const sourcesByImage = new Map(IMAGE_KEYS.map((key) => [key, {}]));
+  const sourcesByImage = new Map([...IMAGE_PLATFORMS.keys()].map((key) => [key, {}]));
   for (const build of builds) {
+    const expectedPlatforms = IMAGE_PLATFORMS.get(build.image_key);
     const sources = sourcesByImage.get(build.image_key);
-    if (!sources || !PLATFORMS.includes(build.platform) || !/^sha256:[0-9a-f]{64}$/.test(build.digest)) {
+    if (!sources || !expectedPlatforms?.includes(build.platform) || !/^sha256:[0-9a-f]{64}$/.test(build.digest)) {
       fail("invalid native-smoke build artifact");
     }
     if (Object.hasOwn(sources, build.platform)) fail(`duplicate ${build.image_key} ${build.platform} artifact`);
     sources[build.platform] = `${repositoryPrefix}/${build.image_key}@${build.digest}`;
   }
   for (const [imageKey, sources] of sourcesByImage) {
-    if (Object.keys(sources).length !== PLATFORMS.length) fail(`missing ${imageKey} native-smoke platform`);
+    const expectedPlatforms = IMAGE_PLATFORMS.get(imageKey);
+    if (Object.keys(sources).length !== expectedPlatforms.length) fail(`missing ${imageKey} native-smoke platform`);
     const images = catalog?.images?.filter((image) => image.image_key === imageKey) ?? [];
     if (images.length !== 1 || !Array.isArray(images[0].versions) || images[0].versions.length === 0) {
       fail(`missing or ambiguous ${imageKey} catalog versions`);
@@ -76,11 +80,13 @@ export function assertCatalogMatchesRuntimeSources({ catalog, builds, repository
     const expected = resolveRuntimePlatformSources(sources, inspectManifest).platformDigests;
     for (const channel of CHANNELS) {
       if (channel !== "github" && !versions.some((version) => version.registry_refs?.[channel])) continue;
-      const version = selectedVersion(versions, channel, PLATFORMS[0]);
-      if (!version || version !== selectedVersion(versions, channel, PLATFORMS[1])) {
+      const version = selectedVersion(versions, channel, expectedPlatforms[0]);
+      if (!version || expectedPlatforms.some((platform) => version !== selectedVersion(versions, channel, platform))) {
         fail(`${imageKey} ${channel} must select one canonical version for both tested platforms`);
       }
-      if (version.platforms.length !== PLATFORMS.length || new Set(version.platforms).size !== PLATFORMS.length) {
+      if (version.platforms.length !== expectedPlatforms.length ||
+          new Set(version.platforms).size !== expectedPlatforms.length ||
+          expectedPlatforms.some((platform) => !version.platforms.includes(platform))) {
         fail(`${imageKey} catalog platform mismatch`);
       }
       if (version.registry_evidence?.github?.available !== true ||
@@ -91,11 +97,11 @@ export function assertCatalogMatchesRuntimeSources({ catalog, builds, repository
           !ref?.endsWith(`@${version.digest}`) || evidence.inspect_digest !== version.digest) {
         fail(`${imageKey} ${channel} canonical digest/evidence mismatch`);
       }
-      const actual = inspectRuntimePlatformDigests(ref, PLATFORMS, inspectManifest);
+      const actual = inspectRuntimePlatformDigests(ref, expectedPlatforms, inspectManifest);
       if (!samePlatformDigests(actual, expected)) fail(`${imageKey} ${channel} catalog does not match tested platform manifests`);
     }
   }
-  return IMAGE_KEYS.length;
+  return IMAGE_PLATFORMS.size;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
@@ -115,5 +121,5 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     builds,
     repositoryPrefix: option("--repository-prefix"),
   });
-  console.log(`Verified ${count} catalog products against all fourteen native-smoke platform manifests`);
+  console.log(`Verified ${count} catalog products against all ${EXPECTED_BUILD_COUNT} native-smoke platform manifests`);
 }

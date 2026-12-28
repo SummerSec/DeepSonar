@@ -43,7 +43,7 @@ test("validate original old catalog before current-product projection; preserve 
   const tagged = { ...original, source: "upload" as const, fallback: false, stale: true, error: "fixture", checked_at: "2026-11-07T00:00:00Z" };
   const before = structuredClone(tagged);
   const projected = currentRuntimeImageRegistry(tagged);
-  assert.equal(supported.length, 11, "retirement branch keeps all eleven current products");
+  assert.equal(supported.length, 12, "retirement branch keeps all twelve current products");
   assert.deepEqual(projected.images, parseRegistry({ ...raw, images: supported }).images);
   for (const image of projected.images) assert.doesNotThrow(() => assertCurrentRuntimeImageKey(image.image_key));
   assert.deepEqual(projected.excluded_retired_image_keys, [...RETIRED_RUNTIME_IMAGE_KEYS]);
@@ -65,7 +65,7 @@ test("old remote-only products cannot be merged back into the current catalog", 
     const catalog = await loadRuntimeImageRegistry({ refreshRemote: true });
     assert.equal(catalog.source, "remote");
     assert.equal(catalog.fallback, false);
-    assert.equal(catalog.images.length, 11);
+    assert.equal(catalog.images.length, 12);
     assert.deepEqual(catalog.excluded_retired_image_keys, [...RETIRED_RUNTIME_IMAGE_KEYS]);
     assert.deepEqual((await loadRuntimeImageRegistry()).images, catalog.images);
   } finally {

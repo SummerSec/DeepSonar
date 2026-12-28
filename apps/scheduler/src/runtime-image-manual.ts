@@ -8,6 +8,7 @@ export const OFFICIAL_RUNTIME_IMAGE_KEYS = Object.freeze([
   "deepsonar-chrome-test",
   "deepsonar-chrome-audit",
   "deepsonar-chrome-fuzz",
+  "deepsonar-chrome-asan",
   "deepsonar-openharmony-test",
   "deepsonar-openharmony-audit",
   "deepsonar-openharmony-fuzz",

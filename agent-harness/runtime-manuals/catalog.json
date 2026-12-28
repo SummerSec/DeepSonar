@@ -12288,6 +12288,2356 @@
       "implementation_only_entry_count": 43
     },
     {
+      "image_key": "deepsonar-chrome-asan",
+      "manual_path": "/opt/deepsonar/manuals/images/deepsonar-chrome-asan/index.md",
+      "self_contained": true,
+      "inherited_from": [
+        "deepsonar-base"
+      ],
+      "source_files": [
+        "agent-harness/chrome-asan-runtime.json",
+        "deploy/Dockerfile.agent-chrome-asan",
+        "deploy/chrome-asan.sh",
+        "deploy/chrome-asan-env.sh",
+        "deploy/chrome-asan-smoke.sh"
+      ],
+      "sections": [
+        "inherited base tools",
+        "Chromium ASAN",
+        "llvm-symbolizer",
+        "ASAN wrappers"
+      ],
+      "entries": [
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "git",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "1:2.39.5-0+deb12u3",
+          "version_source": "agent-harness/runtime-images.json#apt.git",
+          "commands": [
+            "git"
+          ],
+          "usage_scenario": "Inspect or update a checked-out source tree and preserve commit provenance.",
+          "selection_basis": "Use git for repository state and history; use rg for content search and a language tool for semantic analysis.",
+          "prerequisites": [
+            "Use a frozen job workspace.",
+            "Check the command version before relying on output."
+          ],
+          "minimal_invocation": "git status --short",
+          "common_parameters": [
+            "--status",
+            "--diff",
+            "--show-toplevel"
+          ],
+          "output_interpretation": "Commit, branch, and diff output establish source provenance; status alone does not prove source contents are safe.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "python3",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "3.11.2-1+b1",
+          "version_source": "agent-harness/runtime-images.json#apt.python3",
+          "commands": [
+            "python3"
+          ],
+          "usage_scenario": "Run small deterministic transforms or inspect structured artifacts when no specialized tool is needed.",
+          "selection_basis": "Use an image-provided Python runtime for glue logic; use uv or managed Python versions in Kali when a project dependency requires them.",
+          "prerequisites": [
+            "Use a frozen job workspace.",
+            "Check the command version before relying on output."
+          ],
+          "minimal_invocation": "python3 -c 'print(40 + 2)'",
+          "common_parameters": [
+            "-c",
+            "script path",
+            "input/output paths"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "curl",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "7.88.1-10+deb12u15",
+          "version_source": "agent-harness/runtime-images.json#apt.curl",
+          "commands": [
+            "curl"
+          ],
+          "usage_scenario": "Fetch an explicitly permitted HTTP/HTTPS resource or probe a local service. Permitted egress sandboxes enable Egress transparent TLS fingerprint impersonation (default chrome via curl_cffi; metadata deepsonar.tls_intercept=true) unless opted out by DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE=off or a metadata_only project audit policy (allow_tls_decryption=false). When transparent TLS impersonation is active, control per-request upstream TLS/HTTP2 fingerprints with internal headers X-DeepSonar-TLS-Impersonate (chrome, firefox, safari, safari_ios, edge, chrome_android, tor, exact versions such as chrome154/firefox160/safari270, or off), X-DeepSonar-TLS-JA3 (5-field TLS 1.2 JA3 string starting with 771), X-DeepSonar-TLS-Akamai (4-field '|'-separated HTTP/2 fingerprint), and X-DeepSonar-TLS-Extra-FP (JSON object of curl_cffi ExtraFpDict keys). All X-DeepSonar-TLS-* headers are stripped before reaching the target; malformed custom headers return HTTP 400 JSON repair feedback without contacting the target.",
+          "selection_basis": "Use only when the job network policy permits egress; use a protocol-specific client when one exists. Prefer X-DeepSonar-TLS-* headers on curl/HTTP requests instead of bypassing the Egress proxy.",
+          "prerequisites": [
+            "Use a frozen job workspace.",
+            "Check the command version before relying on output."
+          ],
+          "minimal_invocation": "curl --fail --silent --show-error -H 'X-DeepSonar-TLS-Impersonate: firefox160' https://127.0.0.1:8443/health",
+          "common_parameters": [
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--output",
+            "-H 'X-DeepSonar-TLS-Impersonate: <profile|off>'",
+            "-H 'X-DeepSonar-TLS-JA3: 771,...'",
+            "-H 'X-DeepSonar-TLS-Akamai: ...|...|...|...'",
+            "-H 'X-DeepSonar-TLS-Extra-FP: {...}'"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "ripgrep",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "13.0.0-4+b2",
+          "version_source": "agent-harness/runtime-images.json#apt.ripgrep",
+          "commands": [
+            "rg"
+          ],
+          "usage_scenario": "Find source symbols, strings, configuration keys, or references in a bounded workspace.",
+          "selection_basis": "Prefer rg for text search; use a parser or compiler database for syntax and semantic relationships.",
+          "prerequisites": [
+            "Use a frozen job workspace.",
+            "Check the command version before relying on output."
+          ],
+          "minimal_invocation": "rg --line-number --glob '!node_modules' 'TODO' /workspace",
+          "common_parameters": [
+            "--line-number",
+            "--glob",
+            "--type",
+            "--hidden"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "jq",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "1.6-2.1+deb12u3",
+          "version_source": "agent-harness/runtime-images.json#apt.jq",
+          "commands": [
+            "jq"
+          ],
+          "usage_scenario": "Inspect and transform JSON manifests, receipts, and machine-readable tool output.",
+          "selection_basis": "Use jq for JSON only; preserve the original file because a transformed view is not evidence of the source.",
+          "prerequisites": [
+            "Use a frozen job workspace.",
+            "Check the command version before relying on output."
+          ],
+          "minimal_invocation": "jq -e '.status' result.json",
+          "common_parameters": [
+            "-e",
+            "-r",
+            "--arg",
+            "filter"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "file",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "1:5.44-3",
+          "version_source": "agent-harness/runtime-images.json#apt.file",
+          "commands": [
+            "file"
+          ],
+          "usage_scenario": "Identify an unknown artifact before selecting an analyzer.",
+          "selection_basis": "Use file as a fast type hint; confirm with format-specific parsers or ELF metadata before drawing conclusions.",
+          "prerequisites": [
+            "Use a frozen job workspace.",
+            "Check the command version before relying on output."
+          ],
+          "minimal_invocation": "file --brief artifact.bin",
+          "common_parameters": [
+            "--brief",
+            "--mime-type",
+            "--dereference"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Use the type hint to select unzip, binutils, or a format-specific parser.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "unzip",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "6.0-28",
+          "version_source": "agent-harness/runtime-images.json#apt.unzip",
+          "commands": [
+            "unzip"
+          ],
+          "usage_scenario": "List or extract ZIP based APK, HAP, bundles, and ordinary archives.",
+          "selection_basis": "Use unzip for archive structure and extraction; use apktool/JADX/bundletool for format-aware Android analysis.",
+          "prerequisites": [
+            "Use a frozen job workspace.",
+            "Check the command version before relying on output."
+          ],
+          "minimal_invocation": "unzip -l sample.apk",
+          "common_parameters": [
+            "-l",
+            "-q",
+            "-o",
+            "-d"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "xz-utils",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "5.4.1-1+deb12u2",
+          "version_source": "agent-harness/runtime-images.json#apt.xz-utils",
+          "commands": [
+            "xz",
+            "unxz"
+          ],
+          "usage_scenario": "Decompress source and tool archives supplied as xz files.",
+          "selection_basis": "Use it only for decompression; retain the original archive and verify its hash first.",
+          "prerequisites": [
+            "Use a frozen job workspace.",
+            "Check the command version before relying on output."
+          ],
+          "minimal_invocation": "xz --decompress --keep archive.tar.xz",
+          "common_parameters": [
+            "--decompress",
+            "--keep",
+            "--stdout"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "node",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "24.24.0 (base image digest pinned)",
+          "version_source": "agent-harness/runtime-images.json#baseImage",
+          "commands": [
+            "node"
+          ],
+          "usage_scenario": "Run JavaScript smoke checks, local parsers, or an installed Agent CLI.",
+          "selection_basis": "Use Node for JavaScript and package entrypoints; use Python or a format-specific tool for other data models.",
+          "prerequisites": [
+            "Use a frozen job workspace.",
+            "Check the command version before relying on output."
+          ],
+          "minimal_invocation": "node --version",
+          "common_parameters": [
+            "--version",
+            "-e",
+            "script path"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "npm",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "bundled with Node 24 base image",
+          "version_source": "agent-harness/runtime-images.json#baseImage",
+          "commands": [
+            "npm"
+          ],
+          "usage_scenario": "Inspect or run an already-installed package entrypoint in the image.",
+          "selection_basis": "Do not install packages during a job; the image snapshot is the authority.",
+          "prerequisites": [
+            "Use a frozen job workspace.",
+            "Check the command version before relying on output."
+          ],
+          "minimal_invocation": "npm --version",
+          "common_parameters": [
+            "--version",
+            "exec",
+            "prefix"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "npx",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "bundled with Node 24 base image",
+          "version_source": "agent-harness/runtime-images.json#baseImage",
+          "commands": [
+            "npx"
+          ],
+          "usage_scenario": "Invoke a package binary only when it is already present in the frozen image.",
+          "selection_basis": "Do not let npx download from the network; use a declared image package.",
+          "prerequisites": [
+            "Use a frozen job workspace.",
+            "Check the command version before relying on output."
+          ],
+          "minimal_invocation": "npx --no-install --help",
+          "common_parameters": [
+            "--no-install",
+            "--package"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "pi-coding-agent",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "1.12.0",
+          "version_source": "agent-harness/runtime-images.json#npm.@earendil-works/pi-coding-agent",
+          "commands": [
+            "pi"
+          ],
+          "usage_scenario": "Run the declared Pi Agent runtime for an image-compatible job.",
+          "selection_basis": "Use Pi when the frozen snapshot selects it; its web extension is available only in the audit variant.",
+          "prerequisites": [
+            "Use a frozen job workspace.",
+            "Check the command version before relying on output."
+          ],
+          "minimal_invocation": "pi --version",
+          "common_parameters": [
+            "--version",
+            "working directory",
+            "session options"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
+          "covers": [
+            "@earendil-works/pi-coding-agent"
+          ]
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "dsh",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "0.2.2-rc.1",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh",
+          "commands": [
+            "dsh"
+          ],
+          "usage_scenario": "Run the official DSH Agent runtime and its governed control surface.",
+          "selection_basis": "Use DSH only through the Scheduler-provided job token and control API; ordinary text or shell output is not a control event.",
+          "prerequisites": [
+            "Use a frozen job workspace.",
+            "Check the command version before relying on output."
+          ],
+          "minimal_invocation": "dsh --help",
+          "common_parameters": [
+            "--help",
+            "workspace",
+            "session"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
+          "covers": [
+            "@deepseek-ai/dsh"
+          ]
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "ca-certificates",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "20230311+deb12u1",
+          "version_source": "agent-harness/runtime-images.json#apt.ca-certificates",
+          "commands": [],
+          "usage_scenario": "Provide TLS trust for permitted HTTPS operations.",
+          "selection_basis": "This is a runtime dependency; it is not a substitute for the Scheduler network policy.",
+          "prerequisites": [
+            "Use the corresponding Agent runtime; package internals are not a direct command surface."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Not a direct Agent tool. Version is pinned for the corresponding runtime; do not mutate or replace package files in a job.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "dsh-runtime-modules",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.2-rc.1",
+          "version_source": "agent-harness/runtime-images.json#npm.supporting_modules",
+          "commands": [],
+          "usage_scenario": "Support the DSH CLI's protocol, skill, sandbox, subprocess, filesystem, session, PTC, and compaction modules.",
+          "selection_basis": "These packages are implementation dependencies; Agents use the dsh entrypoint and governed operations.",
+          "prerequisites": [
+            "Use the corresponding Agent runtime; package internals are not a direct command surface."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Not a direct Agent tool. Version is pinned for the corresponding runtime; do not mutate or replace package files in a job.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-sdk-jsonrpc-server",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-sdk-jsonrpc-server",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-sdk-protocol",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-sdk-protocol",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-sdk-app",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-sdk-app",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-llm",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-llm",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-session",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-session",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-agent",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-agent",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-llm-retry",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-llm-retry",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-mcp-resources",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-mcp-resources",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-system-prompt",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-system-prompt",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-tools",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-tools",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-agent-loop",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-agent-loop",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-skill",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-skill",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-skill-filesystem",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-skill-filesystem",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-tool-skill",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-tool-skill",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-llm-pi-ai",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-llm-pi-ai",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-sandbox-local",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-sandbox-local",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-sandbox-policy",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-sandbox-policy",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-subprocess-local",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-subprocess-local",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-shell-env",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-shell-env",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-bash-local",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-bash-local",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-fs-local",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-fs-local",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-fs-observation-policy",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-fs-observation-policy",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-tool-fs",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-tool-fs",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-tool-fs-search",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-tool-fs-search",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-jobs-local",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-jobs-local",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-scope",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-scope",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-tool-bash",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-tool-bash",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-tool-str-replace-editor",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-tool-str-replace-editor",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-session-persistence-jsonl",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-session-persistence-jsonl",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-session-projection",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-session-projection",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-session-checkpoint-policy",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-session-checkpoint-policy",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-token-meter",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-token-meter",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-subagent",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-subagent",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-subagent-spawn-in-process",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-subagent-spawn-in-process",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-subagent-fork-in-process",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-subagent-fork-in-process",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-tool-subagent",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-tool-subagent",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-tool-subagent-control",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-tool-subagent-control",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-ptc-runtime",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-ptc-runtime",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-ptc-runtime-node",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-ptc-runtime-node",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-workflow-ptc",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-workflow-ptc",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "@deepseek-ai/dsh-compaction-basic",
+          "kind": "implementation_dependency",
+          "agent_visible": false,
+          "implementation_only": true,
+          "version": "0.2.1-rc.2",
+          "version_source": "agent-harness/runtime-images.json#npm.@deepseek-ai/dsh-compaction-basic",
+          "commands": [],
+          "usage_scenario": "Internal dependency loaded by the dsh Agent runtime.",
+          "selection_basis": "Agents select dsh; they do not invoke this package as a second execution channel.",
+          "prerequisites": [
+            "The dsh CLI and Scheduler-controlled runtime are present."
+          ],
+          "minimal_invocation": "not directly callable",
+          "common_parameters": [],
+          "output_interpretation": "No direct output contract; surfaced behavior must be attributed to the governed dsh operation and receipt.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "dsh -> Scheduler control API -> durable receipt/evidence.",
+          "evidence_retention": [
+            "dsh command",
+            "job and attempt identifiers",
+            "Scheduler receipt"
+          ],
+          "version_limits_side_effects_cleanup": "Do not import or replace this package from a job. The package is shipped only to support the pinned dsh runtime.",
+          "verification_status": "source_reviewed_not_shipped_as_command",
+          "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "chromium-asan",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "1739884 (refs/heads/main@{#1739884}, commit 8e89dff635983241aa63b9522f95245e85f3164)",
+          "version_source": "agent-harness/chrome-asan-runtime.json#/chromiumAsan",
+          "commands": [
+            "/opt/chromium-asan/chrome"
+          ],
+          "usage_scenario": "Run the pinned prebuilt Linux amd64 ASAN Chromium binary to dynamically reproduce UAF/OOB/type-confusion issues with fully symbolized ASAN stacks.",
+          "selection_basis": "Use deepsonar-chrome-asan when a memory safety report requires a symbolized ASAN stack; use deepsonar-chrome-test for ordinary CDP testing and deepsonar-chrome-fuzz for V8 d8 fuzzing.",
+          "prerequisites": [
+            "Frozen job image deepsonar-chrome-asan (linux/amd64)",
+            "At least 4096 MiB sandbox memory (4096-8192 MiB recommended)",
+            "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:symbolize=1",
+            "ASAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer"
+          ],
+          "minimal_invocation": "/opt/deepsonar/bin/chromium-asan --dump-dom about:blank",
+          "common_parameters": [
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--dump-dom"
+          ],
+          "output_interpretation": "Preserve full stderr including AddressSanitizer report, allocation/free stacks, and symbolized function+file:line frames. Exit code 0 with no crash does not disprove a bug if the trigger path was not reached.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If sandbox memory is below 4096 MiB or the host is non-amd64, report inconclusive/needs_human with the exact missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "chrome-asan-env.sh --check -> chromium-asan <PoC flags/URL> -> retain raw stderr ASAN trace and PoC hash -> verify symbolized frames.",
+          "evidence_retention": [
+            "Exact command and ASAN_OPTIONS",
+            "Pinned position 1739884 and image digest",
+            "PoC SHA-256",
+            "Full stderr ASAN stack",
+            "Exit code"
+          ],
+          "version_limits_side_effects_cleanup": "Pinned prebuilt archive (no runtime downloads or floating latest). Linux amd64 only; --no-sandbox is required inside restricted containers. Upgrades require rebuilding a new immutable digest.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
+          "covers": [
+            "chromium-asan",
+            "headless-browser"
+          ]
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "llvm-symbolizer",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "Debian snapshot (exact version not pinned)",
+          "version_source": "agent-harness/chrome-asan-runtime.json#/apt.llvm",
+          "commands": [
+            "llvm-symbolizer"
+          ],
+          "usage_scenario": "Symbolize AddressSanitizer crash stack addresses into function names, source files, and line numbers.",
+          "selection_basis": "Keep ASAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer so Chromium ASAN stacks emit fully symbolized frames.",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "llvm-symbolizer --version",
+          "common_parameters": [
+            "--obj",
+            "--inlining",
+            "--demangle"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
+          "covers": [
+            "asan-symbolizer"
+          ]
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "clang",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "Debian snapshot (exact version not pinned)",
+          "version_source": "agent-harness/chrome-asan-runtime.json#/apt.clang",
+          "commands": [
+            "clang",
+            "clang++"
+          ],
+          "usage_scenario": "Compile minimal ASAN self-test or reproducer helpers inside the image.",
+          "selection_basis": "Used by chrome-asan-smoke.sh and small native checks; do not attempt full Chromium source builds inside the sandbox.",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "clang --version",
+          "common_parameters": [
+            "-fsanitize=address",
+            "-g",
+            "-O1",
+            "-fno-omit-frame-pointer",
+            "-o"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "chrome-asan.sh",
+          "kind": "wrapper",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "image wrapper",
+          "version_source": "deploy/chrome-asan.sh",
+          "commands": [
+            "/opt/deepsonar/bin/chromium-asan"
+          ],
+          "usage_scenario": "Launch the pinned ASAN Chromium binary with required headless/container flags and default symbolized ASAN_OPTIONS.",
+          "selection_basis": "Prefer this wrapper over invoking /opt/chromium-asan/chrome directly so required flags and ASAN symbolizer defaults stay set.",
+          "prerequisites": [
+            "The corresponding runtime image",
+            "A job workspace and explicit input/output paths"
+          ],
+          "minimal_invocation": "/opt/deepsonar/bin/chromium-asan --dump-dom about:blank",
+          "common_parameters": [
+            "--dump-dom",
+            "--virtual-time-budget",
+            "URL"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_reviewed_unexecuted",
+          "verification_note": "Wrapper source was reviewed; no Docker image was built or executed by this catalog generation."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "chrome-asan-env.sh",
+          "kind": "wrapper",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "image wrapper",
+          "version_source": "deploy/chrome-asan-env.sh",
+          "commands": [
+            "/opt/deepsonar/bin/chrome-asan-env.sh --check"
+          ],
+          "usage_scenario": "Verify /opt/chromium-asan/chrome, llvm-symbolizer, clang, and tool-manifest metadata before running dynamic reproductions.",
+          "selection_basis": "Run as a preflight check before executing PoCs.",
+          "prerequisites": [
+            "The corresponding runtime image",
+            "A job workspace and explicit input/output paths"
+          ],
+          "minimal_invocation": "/opt/deepsonar/bin/chrome-asan-env.sh --check",
+          "common_parameters": [
+            "--check"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_reviewed_unexecuted",
+          "verification_note": "Wrapper source was reviewed; no Docker image was built or executed by this catalog generation."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "chrome-asan-smoke.sh",
+          "kind": "capability",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "image wrapper",
+          "version_source": "deploy/chrome-asan-smoke.sh",
+          "commands": [
+            "/opt/deepsonar/bin/chrome-asan-smoke.sh"
+          ],
+          "usage_scenario": "Run the image smoke test: version check, headless dump-dom about:blank, llvm-symbolizer check, and minimal C heap-use-after-free symbolized trace verification.",
+          "selection_basis": "Use to verify the image runtime and symbolization pipeline.",
+          "prerequisites": [
+            "The corresponding runtime image",
+            "A job workspace and explicit input/output paths"
+          ],
+          "minimal_invocation": "/opt/deepsonar/bin/chrome-asan-smoke.sh",
+          "common_parameters": [],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_reviewed_unexecuted",
+          "verification_note": "Wrapper source was reviewed; no Docker image was built or executed by this catalog generation."
+        }
+      ],
+      "entry_count": 62,
+      "agent_visible_entry_count": 19,
+      "implementation_only_entry_count": 43
+    },
+    {
       "image_key": "deepsonar-chrome-fuzz",
       "manual_path": "/opt/deepsonar/manuals/images/deepsonar-chrome-fuzz/index.md",
       "self_contained": true,
@@ -29819,9 +32169,9 @@
     }
   ],
   "totals": {
-    "image_count": 11,
-    "entry_count": 769,
-    "agent_visible_entry_count": 292,
-    "implementation_only_entry_count": 477
+    "image_count": 12,
+    "entry_count": 831,
+    "agent_visible_entry_count": 311,
+    "implementation_only_entry_count": 520
   }
 }

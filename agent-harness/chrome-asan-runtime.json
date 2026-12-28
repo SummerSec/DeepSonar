@@ -1,0 +1,43 @@
+{
+  "contract": "deepsonar.runtime.contract/v1",
+  "baseImage": "deepsonar-base:local",
+  "platforms": ["linux/amd64"],
+  "project_opt_in": true,
+  "toolset": "chrome-asan",
+  "sources": "deploy/chrome-runtime-sources.json",
+  "aptSource": "inherited-base-apt-snapshot",
+  "chromiumAsan": {
+    "url": "https://storage.googleapis.com/chromium-browser-asan/linux-release/asan-brp-v2-linux-release-1739884.zip",
+    "position": "1739884",
+    "commit_position": "refs/heads/main@{#1739884}",
+    "git_commit": "8e89dff635983241aa63b9522f95245e85f3164",
+    "generation": "1794273021936579",
+    "size_bytes": 3240291455,
+    "md5_base64": "wTdzQ1i/s0Zm2W89UCfryw==",
+    "binary": "/opt/chromium-asan/chrome",
+    "symbolizer": "/usr/bin/llvm-symbolizer",
+    "recommended_asan_options": "detect_leaks=0:abort_on_error=1:symbolize=1",
+    "min_memory_mib": 4096
+  },
+  "apt": {
+    "clang": { "version": "snapshot", "capabilities": ["cpp-compiler", "asan-self-test"] },
+    "llvm": { "version": "snapshot", "capabilities": ["asan-symbolizer"] },
+    "lld": { "version": "snapshot", "capabilities": ["linker"] },
+    "libclang-rt-dev": { "version": "snapshot", "capabilities": ["sanitizer-runtime"] },
+    "libc6-dev": { "version": "snapshot", "capabilities": ["libc-headers"] },
+    "libatomic1": { "version": "snapshot", "capabilities": ["runtime-lib"] },
+    "unzip": { "version": "snapshot", "capabilities": ["archive"] },
+    "openssl": { "version": "snapshot", "capabilities": ["digest-verification"] }
+  },
+  "toolsets": {
+    "chrome-asan": {
+      "imageKey": "deepsonar-chrome-asan",
+      "description": "Project-opt-in pinned Chromium ASAN (linux/amd64) runtime with llvm-symbolizer",
+      "maxSizeMiB": 7500,
+      "job_resource_recommendation": {
+        "memory_mib": 4096,
+        "note": "Running ASAN Chromium requires at least 4096 MiB sandbox memory (4096-8192 MiB recommended)."
+      }
+    }
+  }
+}

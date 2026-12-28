@@ -1,0 +1,131 @@
+# DeepSonar pinned Chromium ASAN runtime (linux/amd64, project opt-in only).
+# Packs the prebuilt Chromium ASAN archive pinned in deploy/chrome-runtime-sources.json
+# together with runtime shared libraries and llvm-symbolizer for fully symbolized ASAN stacks.
+ARG BASE_IMAGE=deepsonar-base:local
+FROM ${BASE_IMAGE} AS runtime-rootfs
+
+ARG TARGETARCH
+ARG CHROMIUM_ASAN_URL=https://storage.googleapis.com/chromium-browser-asan/linux-release/asan-brp-v2-linux-release-1739884.zip
+ARG CHROMIUM_ASAN_POSITION=1739884
+ARG CHROMIUM_ASAN_COMMIT_POSITION=refs/heads/main@{#1739884}
+ARG CHROMIUM_ASAN_GIT_COMMIT=8e89dff635983241aa63b9522f95245e85f3164
+ARG CHROMIUM_ASAN_GENERATION=1794273021936579
+ARG CHROMIUM_ASAN_SIZE_BYTES=3240291455
+ARG CHROMIUM_ASAN_MD5_BASE64=wTdzQ1i/s0Zm2W89UCfryw==
+
+USER root
+RUN set -eux; \
+  if [ "$TARGETARCH" != "amd64" ]; then \
+    echo "deepsonar-chrome-asan only supports linux/amd64 (got: $TARGETARCH)" >&2; \
+    exit 1; \
+  fi; \
+  test -s /etc/apt/sources.list.d/debian.sources; \
+  test ! -e /etc/apt/sources.list; \
+  printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/80-retries; \
+  for attempt in 1 2 3; do \
+    if apt-get update; then \
+      node /opt/deepsonar/base-apt-inputs.mjs /opt/deepsonar/base-apt-runtime.json verify-lists; \
+      if apt-get install -y --no-install-recommends \
+        ca-certificates curl file jq openssl unzip \
+        clang llvm lld libclang-rt-dev libc6-dev libatomic1 \
+        fonts-liberation \
+        libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 \
+        libcairo2 libcups2 libdbus-1-3 libdrm2 libexpat1 \
+        libfontconfig1 libfreetype6 libgbm1 libglib2.0-0 \
+        libgtk-3-0 libnspr4 libnss3 libpango-1.0-0 libpci3 \
+        libvulkan1 libx11-6 libx11-xcb1 libxcb-dri3-0 libxcb-shm0 libxcb1 \
+        libxcomposite1 libxcursor1 libxdamage1 libxext6 libxfixes3 \
+        libxi6 libxkbcommon0 libxrandr2 libxrender1 libxshmfence1 libxss1 libxtst6; then break; fi; \
+    fi; \
+    if [ "$attempt" = 3 ]; then exit 1; fi; \
+    rm -rf /var/lib/apt/lists/*; sleep 2; \
+  done; \
+  command -v llvm-symbolizer >/dev/null 2>&1 || { \
+    symbolizer="$(find /usr/lib/llvm-* -type f -name llvm-symbolizer 2>/dev/null | head -n1 || true)"; \
+    test -n "$symbolizer"; \
+    ln -sf "$symbolizer" /usr/bin/llvm-symbolizer; \
+  }; \
+  rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* \
+    /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/*; \
+  install -d -m 0755 /opt/deepsonar/bin /opt/chromium-asan /workspace
+
+RUN set -eux; \
+  mkdir -p /tmp/chromium-asan-extract; \
+  curl -fsSL --retry 8 --retry-all-errors --retry-delay 5 --connect-timeout 20 \
+    "${CHROMIUM_ASAN_URL}" -o /tmp/chromium-asan.zip; \
+  actual_size="$(wc -c < /tmp/chromium-asan.zip | tr -d '[:space:]')"; \
+  test "$actual_size" = "${CHROMIUM_ASAN_SIZE_BYTES}"; \
+  actual_md5="$(openssl dgst -md5 -binary /tmp/chromium-asan.zip | openssl base64 -A)"; \
+  test "$actual_md5" = "${CHROMIUM_ASAN_MD5_BASE64}"; \
+  unzip -q /tmp/chromium-asan.zip -d /tmp/chromium-asan-extract; \
+  rm -f /tmp/chromium-asan.zip; \
+  chrome_bin="$(find /tmp/chromium-asan-extract -maxdepth 3 -type f -name chrome | head -n1 || true)"; \
+  test -n "$chrome_bin"; \
+  chrome_dir="$(dirname "$chrome_bin")"; \
+  mv "$chrome_dir"/* /opt/chromium-asan/; \
+  chmod 0755 /opt/chromium-asan/chrome; \
+  rm -rf /tmp/chromium-asan-extract; \
+  missing_libs="$(ldd /opt/chromium-asan/chrome | grep 'not found' || true)"; \
+  if [ -n "$missing_libs" ]; then \
+    echo "missing shared libraries for /opt/chromium-asan/chrome:" >&2; \
+    echo "$missing_libs" >&2; \
+    exit 1; \
+  fi; \
+  ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:symbolize=1" \
+  ASAN_SYMBOLIZER_PATH="/usr/bin/llvm-symbolizer" \
+    /opt/chromium-asan/chrome --version > /opt/deepsonar/chromium-asan-version.txt; \
+  test -s /opt/deepsonar/chromium-asan-version.txt; \
+  cat /opt/deepsonar/chromium-asan-version.txt
+
+COPY deploy/chrome-asan.sh /tmp/chrome-asan.sh
+COPY deploy/chrome-asan-env.sh /tmp/chrome-asan-env.sh
+COPY deploy/chrome-asan-smoke.sh /tmp/chrome-asan-smoke.sh
+RUN set -eux; \
+  install -m 0755 /tmp/chrome-asan.sh /opt/deepsonar/bin/chromium-asan; \
+  ln -sf /opt/deepsonar/bin/chromium-asan /opt/deepsonar/bin/chromium-asan.sh; \
+  install -m 0755 /tmp/chrome-asan-env.sh /opt/deepsonar/bin/chrome-asan-env.sh; \
+  install -m 0755 /tmp/chrome-asan-smoke.sh /opt/deepsonar/bin/chrome-asan-smoke.sh; \
+  rm -f /tmp/chrome-asan.sh /tmp/chrome-asan-env.sh /tmp/chrome-asan-smoke.sh; \
+  if ! getent group deepsonar >/dev/null; then groupadd --gid 1001 deepsonar; fi; \
+  if ! id deepsonar >/dev/null 2>&1; then useradd --uid 1001 --gid deepsonar --create-home --shell /bin/bash deepsonar; fi; \
+  node -e 'const fs=require("node:fs"); const version=fs.readFileSync("/opt/deepsonar/chromium-asan-version.txt","utf8").trim(); const m={contract:"deepsonar.runtime.contract/v1",toolset:"chrome-asan",imageKey:"deepsonar-chrome-asan",project_opt_in:true,tools:["chromium-asan@1739884","headless-browser","asan-symbolizer","llvm-symbolizer","clang","node","pi"],browser:{binary:"/opt/chromium-asan/chrome",version,protocol:"headless",wrapper:"/opt/deepsonar/bin/chromium-asan",requiredFlags:["--no-sandbox","--headless=new","--disable-gpu","--disable-dev-shm-usage"],symbolizer:"/usr/bin/llvm-symbolizer",recommendedAsanOptions:"detect_leaks=0:abort_on_error=1:symbolize=1",minMemoryMiB:4096,pinnedPosition:"1739884",pinnedCommitPosition:"refs/heads/main@{#1739884}",pinnedGitCommit:"8e89dff635983241aa63b9522f95245e85f3164",archiveGeneration:"1794273021936579",archiveSizeBytes:3240291455,archiveMd5Base64:"wTdzQ1i/s0Zm2W89UCfryw=="},entrypoints:{check:"/opt/deepsonar/bin/chrome-asan-env.sh",launch:"/opt/deepsonar/bin/chromium-asan",smoke:"/opt/deepsonar/bin/chrome-asan-smoke.sh"}}; fs.writeFileSync("/opt/deepsonar/tool-manifest.json",JSON.stringify(m,null,2)+"\n")'; \
+  chown -R deepsonar:deepsonar /opt/deepsonar /workspace
+
+COPY agent-harness/runtime-manuals /opt/deepsonar/runtime-manuals
+COPY agent-harness/materialize-runtime-manuals.mjs /opt/deepsonar/materialize-runtime-manuals.mjs
+RUN node /opt/deepsonar/materialize-runtime-manuals.mjs \
+  --catalog /opt/deepsonar/runtime-manuals/catalog.json \
+  --source-root /opt/deepsonar/runtime-manuals \
+  --tool-manifest /opt/deepsonar/tool-manifest.json \
+  --output /opt/deepsonar/manuals \
+  --image-key deepsonar-chrome-asan \
+  && rm -rf /opt/deepsonar/runtime-manuals /opt/deepsonar/materialize-runtime-manuals.mjs
+
+ENV IS_SANDBOX=1 \
+    CHROME_ASAN_BIN=/opt/chromium-asan/chrome \
+    ASAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer \
+    ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:symbolize=1 \
+    PATH=/opt/deepsonar/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WORKDIR /workspace
+RUN /opt/deepsonar/bin/chrome-asan-env.sh --check
+
+FROM scratch
+LABEL io.deepsonar.contract="deepsonar.runtime.contract/v1" \
+      io.deepsonar.toolset="chrome-asan" \
+      io.deepsonar.image-key="deepsonar-chrome-asan" \
+      io.deepsonar.tools-manifest="/opt/deepsonar/tool-manifest.json" \
+      io.deepsonar.manuals="/opt/deepsonar/manuals/index.json" \
+      org.opencontainers.image.title="DeepSonar Chrome ASAN" \
+      org.opencontainers.image.description="Project-opt-in pinned Chromium ASAN (linux/amd64) runtime with llvm-symbolizer for symbolized memory safety reproduction." \
+      org.opencontainers.image.source="https://github.com/SummerSec/DeepSonar" \
+      org.opencontainers.image.documentation="https://github.com/SummerSec/DeepSonar/blob/main/docs/RELEASE_RUNTIME_IMAGES.md" \
+      org.opencontainers.image.licenses="LicenseRef-DeepSonar-Proprietary"
+ENV IS_SANDBOX=1 \
+    CHROME_ASAN_BIN=/opt/chromium-asan/chrome \
+    ASAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer \
+    ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:symbolize=1 \
+    PATH=/opt/deepsonar/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+COPY --from=runtime-rootfs / /
+WORKDIR /workspace
+USER deepsonar
+CMD ["sleep", "infinity"]

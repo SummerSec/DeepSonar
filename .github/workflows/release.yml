@@ -649,6 +649,15 @@ jobs:
             runner: ubuntu-latest
             title: DeepSonar Chrome Fuzz
             description: Project-opt-in V8 fuzz runtime built from pinned source with real d8, compiler-rt, libFuzzer and AFL++.
+          - name: chrome-asan
+            toolset: chrome-asan
+            config: agent-harness/chrome-asan-runtime.json
+            dockerfile: deploy/Dockerfile.agent-chrome-asan
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+            title: DeepSonar Chrome ASAN
+            description: Project-opt-in pinned Chromium ASAN (linux/amd64) runtime with llvm-symbolizer for symbolized memory safety reproduction.
     env:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -894,6 +903,10 @@ jobs:
             platforms: linux/amd64,linux/arm64
             title: DeepSonar Chrome Fuzz
             description: Project-opt-in V8 fuzz runtime built from pinned source with real d8, compiler-rt, libFuzzer and AFL++.
+          - name: chrome-asan
+            platforms: linux/amd64
+            title: DeepSonar Chrome ASAN
+            description: Project-opt-in pinned Chromium ASAN (linux/amd64) runtime with llvm-symbolizer for symbolized memory safety reproduction.
     env:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -996,24 +1009,37 @@ jobs:
           ACR_TAGS: ${{ steps.acr-meta.outputs.tags }}
           DOCKERHUB_TAGS: ${{ steps.dockerhub-meta.outputs.tags }}
           ACR_CONFIGURED: ${{ steps.acr-config.outputs.configured }}
+          PLATFORMS: ${{ matrix.platforms }}
         shell: bash
         run: |
           set -euo pipefail
           amd64_digest="$(jq -r '.digest' "chrome-arch/${{ matrix.name }}-amd64.json")"
-          arm64_digest="$(jq -r '.digest' "chrome-arch/${{ matrix.name }}-arm64.json")"
           [[ "$amd64_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          [[ "$arm64_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          platform_args=(
-            --source "linux/amd64=${IMAGE_NAME}@${amd64_digest}"
-            --source "linux/arm64=${IMAGE_NAME}@${arm64_digest}"
-          )
+          amd64_unchanged="$(jq -r '.unchanged // false' "chrome-arch/${{ matrix.name }}-amd64.json")"
+          if [[ "${PLATFORMS:-linux/amd64,linux/arm64}" == "linux/amd64" ]]; then
+            platform_args=(--source "linux/amd64=${IMAGE_NAME}@${amd64_digest}")
+            expected_sources=1
+            all_unchanged="$amd64_unchanged"
+          else
+            arm64_digest="$(jq -r '.digest' "chrome-arch/${{ matrix.name }}-arm64.json")"
+            [[ "$arm64_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            platform_args=(
+              --source "linux/amd64=${IMAGE_NAME}@${amd64_digest}"
+              --source "linux/arm64=${IMAGE_NAME}@${arm64_digest}"
+            )
+            expected_sources=2
+            arm64_unchanged="$(jq -r '.unchanged // false' "chrome-arch/${{ matrix.name }}-arm64.json")"
+            if [[ "$amd64_unchanged" == "true" && "$arm64_unchanged" == "true" ]]; then
+              all_unchanged="true"
+            else
+              all_unchanged="false"
+            fi
+          fi
           # Resolve before reuse; command substitution preserves inspect failures.
           selected_sources_text="$(node agent-harness/runtime-platform-manifests.mjs "${platform_args[@]}")"
           mapfile -t source_refs <<< "$selected_sources_text"
-          [[ ${#source_refs[@]} -eq 2 ]]
-          amd64_unchanged="$(jq -r '.unchanged // false' "chrome-arch/${{ matrix.name }}-amd64.json")"
-          arm64_unchanged="$(jq -r '.unchanged // false' "chrome-arch/${{ matrix.name }}-arm64.json")"
-          if [[ "$amd64_unchanged" == "true" && "$arm64_unchanged" == "true" ]]; then
+          [[ ${#source_refs[@]} -eq "$expected_sources" ]]
+          if [[ "$all_unchanged" == "true" ]]; then
             if node agent-harness/reuse-catalog-descriptor.mjs \
               --image-key "deepsonar-${{ matrix.name }}" \
               "${platform_args[@]}" \
@@ -3059,7 +3085,7 @@ jobs:
               process.stdout.write(`${value.image_key} ${value.ghcr_ref}\n`);
             ' "$descriptor")
             case "$image_key" in
-              deepsonar-base|deepsonar-audit|deepsonar-kali-minimal|deepsonar-chrome-test|deepsonar-chrome-audit|deepsonar-chrome-fuzz|deepsonar-openharmony-test|deepsonar-openharmony-audit|deepsonar-openharmony-fuzz|deepsonar-mobile|deepsonar-reverse) ;;
+              deepsonar-base|deepsonar-audit|deepsonar-kali-minimal|deepsonar-chrome-test|deepsonar-chrome-audit|deepsonar-chrome-fuzz|deepsonar-chrome-asan|deepsonar-openharmony-test|deepsonar-openharmony-audit|deepsonar-openharmony-fuzz|deepsonar-mobile|deepsonar-reverse) ;;
               *) continue ;;
             esac
             docker pull --platform linux/amd64 "$image_ref"

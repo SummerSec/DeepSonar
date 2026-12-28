@@ -10,7 +10,7 @@
 
 | 条件 | 注入内容 |
 | --- | --- |
-| **任意角色**，且冻结镜像属于 11 个官方 key | `### Runtime tool manuals (Scheduler policy)`：先读 `/opt/deepsonar/manuals/index.json`，再按任务读取具体章节；手册不授予权限 |
+| **任意角色**，且冻结镜像属于 12 个官方 key | `### Runtime tool manuals (Scheduler policy)`：先读 `/opt/deepsonar/manuals/index.json`，再按任务读取具体章节；手册不授予权限 |
 | 角色 `test`，或 `verify` 且镜像 ≠ `deepsonar-base` | `### Runtime test toolchain (Scheduler policy)`（禁止 Job 内 bootstrap JDK/Maven/…；缺工具按角色证据边界报告） |
 | **任意角色**，且冻结镜像属于官方专项 key（见下表「Scheduler 边界」列） | 对应 chrome / openharmony / mobile / reverse 专项能力边界 |
 | 角色走 `deepsonar-base` / `deepsonar-audit` / `deepsonar-kali-minimal` 且非上表 test/verify 动态路径 | 仍注入短索引提示，不注入整本手册或专项能力百科 |
@@ -48,6 +48,7 @@
 | `deepsonar-chrome-test` | 项目覆盖 test/verify/… | 钉死 Chromium + CDP（playwright-core connectOverCDP） | 第二套 Chromium、完整 Playwright browsers、Selenium Grid、桌面 GUI | CDP/浏览器不可用 → 按角色证据边界报告；禁止源码叙述冒充 DOM | **任意角色**注入 Chrome CDP |
 | `deepsonar-chrome-audit` | 项目覆盖 audit/… | git + Clang/LLVM + binutils；Agent 自选检查 | 固定扫描脚本/规则包、Chromium 浏览器本体、决策扫描器 | 缺工具 → 按角色证据边界报告；禁止把静态 C++ 当浏览器结果 | **任意角色**注入 Chrome/C++ audit |
 | `deepsonar-chrome-fuzz` | 项目覆盖 test/… | 钉死 V8 `d8` + libFuzzer/AFL++/sanitizer | toy d8、第二套 V8、完整 Chrome 浏览器 | 缺 d8/构建失败 → 按角色证据边界报告 | **任意角色**注入 Chrome/V8 fuzz |
+| `deepsonar-chrome-asan` | 项目覆盖 test/verify/…（仅 `linux/amd64`） | 钉死预编译 Chromium ASAN（position `1739884`，`/opt/chromium-asan/chrome`）+ `llvm-symbolizer` + `clang`/`lld` + 包装脚本 `/opt/deepsonar/bin/chromium-asan`；默认 `ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:symbolize=1`；容器内需 `--headless=new --no-sandbox`；建议沙箱内存 `>=4096 MiB`（推荐 `4096–8192 MiB`） | `linux/arm64` 构建、第二套 Chromium、V8 `d8` fuzzing、运行时下载或浮动 `latest` | 内存不足 4096 MiB 或非 amd64 宿主 → 按角色证据边界报告 `inconclusive` / `needs_human`；禁止静态叙述冒充 ASAN 栈 | **任意角色**注入 Chrome ASAN |
 | `deepsonar-openharmony-test` | 项目覆盖 test/… | 源码同步/构建 + 官方 `hdc` 设备协议 | DevEco/完整 SDK、把 gdb/strace 当设备协议 | `hdc list targets` 空 → 按角色证据边界报告 | **任意角色**注入 OH hdc |
 | `deepsonar-openharmony-audit` | 项目覆盖 audit/… | 主机 Clang/tidy/cppcheck/sparse + ASan/UBSan | 设备协议 hdc、密钥扫描器、DevEco | 缺主机工具 → 按角色证据边界报告；禁止把构建日志写成设备结果 | **任意角色**注入 OH host audit |
 | `deepsonar-openharmony-fuzz` | 项目覆盖 test/… | 主机 libFuzzer/AFL++ + sanitizer | DevEco、toy harness | 缺工具链 → 按角色证据边界报告 | **任意角色**注入 OH host fuzz |
@@ -68,7 +69,7 @@ Harness 出处：`agent-harness/chrome-*-runtime.json`、`mobile-runtime.json`�
 
 - 仓库源：`agent-harness/runtime-manuals/catalog.json`；每个镜像的继承工具在目录中完整展开。
 - 构建：`materialize-runtime-manuals.mjs` 按最终 `tool-manifest.json` 生成 `index.json`、`INDEX.md` 与逐工具章节；标签固定为 `/opt/deepsonar/manuals/index.json`。
-- 验收门禁：`test-runtime-manuals.mjs` 校验 14 镜像、字段、覆盖、Dockerfile 与 fingerprint；`test-runtime-manuals-runtime.mjs` 在断网降权容器中重算摘要并核对实际文件。
+- 验收门禁：`test-runtime-manuals.mjs` 校验 12 个官方镜像、字段、覆盖、Dockerfile 与 fingerprint；`test-runtime-manuals-runtime.mjs` 在断网降权容器中重算摘要并核对实际文件。
 - Worker 发现：`withRuntimeTestToolchainPolicy` 对任意已解析官方镜像注入 manuals 阅读要求；专项边界策略亦指向 `INDEX.md`。
 - 说明书须覆盖 Agent 面向工具/包装入口（含继承工具），区分内部依赖；失败分类不得一律 `needs_human`。
 

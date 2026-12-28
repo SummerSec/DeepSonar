@@ -293,6 +293,7 @@ const ALL_IMAGE_KEYS = Object.freeze([
   "deepsonar-chrome-audit",
   "deepsonar-chrome-test",
   "deepsonar-chrome-fuzz",
+  "deepsonar-chrome-asan",
   "deepsonar-mobile",
   "deepsonar-reverse",
 ] as const);
