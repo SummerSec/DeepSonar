@@ -12,9 +12,11 @@ import {
   buildTrafficFacetsEndpoint,
   buildTrafficListEndpoint,
   decodeBase64Payload,
+  describeTrafficCaptureState,
   formatBytesCompact,
   mergeTrafficQueryPage,
   trafficAuditApi,
+  type TrafficCaptureSessionItem,
   type TrafficEvidenceRecord,
   type TrafficQueryResponse,
 } from "./traffic-audit-api";
@@ -59,11 +61,256 @@ test("task, project, and global views route to scoped endpoints and link back to
   );
 });
 
-test("capture state copy distinguishes zero traffic from not attached, incomplete, and failed", () => {
+test("capture state copy distinguishes zero traffic from not attached, incomplete, and failed without speculative wording", () => {
   assert.notEqual(CAPTURE_STATE_COPY.no_traffic_observed.label, CAPTURE_STATE_COPY.not_attached.label);
-  assert.match(CAPTURE_STATE_COPY.not_attached.hint, /未开启流量审计/);
+  assert.doesNotMatch(CAPTURE_STATE_COPY.not_attached.hint, /未开启流量审计|关闭了出网/);
+  assert.match(CAPTURE_STATE_COPY.not_attached.hint, /缺少采集端接入证据/);
+  assert.match(CAPTURE_STATE_COPY.not_attached.hint, /零留存记录无法证明未发生流量/);
   assert.equal(CAPTURE_STATE_COPY.failed.tone, "danger");
   assert.equal(CAPTURE_STATE_COPY.incomplete.tone, "warn");
+});
+
+function makeCaptureSession(
+  overrides: Partial<TrafficCaptureSessionItem> = {},
+): TrafficCaptureSessionItem {
+  return {
+    id: overrides.id ?? "sess-1",
+    project_id: "proj-1",
+    canvas_id: "canvas-1",
+    job_id: "job-1",
+    attempt_id: "att-1",
+    agent_instance_id: "auditor-1",
+    agent_role: "auditor",
+    capture_mode: "metadata_only",
+    status: "not_attached",
+    decryption_authorized: false,
+    records_captured: 0,
+    records_dropped: 0,
+    bytes_captured: 0,
+    alert_code: null,
+    alert_message: null,
+    started_at: "2026-12-28T01:00:00.000Z",
+    ended_at: "2026-12-28T01:05:00.000Z",
+    ...overrides,
+  };
+}
+
+test("#1921 describeTrafficCaptureState distinguishes all 6 session evidence scenarios accurately", () => {
+  // 1. No sessions
+  const noSessions = describeTrafficCaptureState("not_attached", []);
+  assert.equal(noSessions?.kind, "no_sessions");
+  assert.match(noSessions?.hint ?? "", /无历史采集会话记录/);
+  assert.doesNotMatch(noSessions?.hint ?? "", /未开启流量审计|关闭了出网/);
+  assert.equal(describeTrafficCaptureState(null, []), null);
+  assert.equal(describeTrafficCaptureState("observed", [])?.kind, "observed");
+  assert.equal(describeTrafficCaptureState("incomplete", [])?.kind, "incomplete");
+  assert.equal(describeTrafficCaptureState("failed", [])?.kind, "failed");
+
+  // 2. All disabled / unavailable
+  const allDisabled = describeTrafficCaptureState("not_attached", [
+    makeCaptureSession({ id: "s-dis", capture_mode: "disabled", status: "not_attached" }),
+  ]);
+  assert.equal(allDisabled?.kind, "disabled");
+  assert.equal(allDisabled?.label, "当时未启用流量审计");
+  assert.match(allDisabled?.hint ?? "", /冻结策略均为禁用/);
+  assert.match(allDisabled?.hint ?? "", /不使用当前项目配置倒推历史/);
+
+  const allUnavailable = describeTrafficCaptureState("not_attached", [
+    makeCaptureSession({ id: "s-unav", capture_mode: "unavailable", status: "not_attached" }),
+  ]);
+  assert.equal(allUnavailable?.kind, "disabled");
+  assert.equal(allUnavailable?.label, "采集能力不可用");
+  assert.equal(allUnavailable?.tone, "warn");
+
+  const disAndUnav = describeTrafficCaptureState("not_attached", [
+    makeCaptureSession({ id: "s-dis", capture_mode: "disabled", status: "not_attached" }),
+    makeCaptureSession({ id: "s-unav", capture_mode: "unavailable", status: "not_attached" }),
+  ]);
+  assert.equal(disAndUnav?.kind, "disabled");
+  assert.match(disAndUnav?.hint ?? "", /1 个冻结策略为禁用、1 个采集不可用/);
+
+  // 3. Enabled (metadata_only / mitmproxy_transparent) but not_attached
+  const metaNotAttached = describeTrafficCaptureState("not_attached", [
+    makeCaptureSession({ id: "s-meta", capture_mode: "metadata_only", status: "not_attached" }),
+  ]);
+  assert.equal(metaNotAttached?.kind, "enabled_not_attached");
+  assert.equal(metaNotAttached?.label, "已启用但缺少接入证据");
+  assert.match(metaNotAttached?.hint ?? "", /元数据模式/);
+  assert.match(metaNotAttached?.hint ?? "", /缺少采集端接入证据/);
+  assert.match(metaNotAttached?.hint ?? "", /零留存记录无法证明未发生流量/);
+  assert.equal(metaNotAttached?.tone, "warn");
+
+  const mitmNotAttached = describeTrafficCaptureState("not_attached", [
+    makeCaptureSession({ id: "s-mitm", capture_mode: "mitmproxy_transparent", status: "not_attached" }),
+    makeCaptureSession({ id: "s-meta", capture_mode: "metadata_only", status: "not_attached" }),
+  ]);
+  assert.equal(mitmNotAttached?.kind, "enabled_not_attached");
+  assert.match(mitmNotAttached?.hint ?? "", /元数据 \/ 透明代理模式/);
+
+  // 4. Mixed coverage
+  const mixedDisabledAndMissing = describeTrafficCaptureState("not_attached", [
+    makeCaptureSession({ id: "s-dis", capture_mode: "disabled", status: "not_attached" }),
+    makeCaptureSession({ id: "s-meta", capture_mode: "metadata_only", status: "not_attached" }),
+  ]);
+  assert.equal(mixedDisabledAndMissing?.kind, "mixed");
+  assert.match(mixedDisabledAndMissing?.label ?? "", /部分未启用/);
+  assert.match(mixedDisabledAndMissing?.hint ?? "", /1 个已启用但缺少接入证据/);
+  assert.match(mixedDisabledAndMissing?.hint ?? "", /1 个冻结策略为禁用/);
+  assert.match(mixedDisabledAndMissing?.hint ?? "", /不使用当前项目配置倒推历史/);
+
+  const partialAttachedZero = describeTrafficCaptureState("no_traffic_observed", [
+    makeCaptureSession({ id: "s-ok", capture_mode: "metadata_only", status: "complete", records_captured: 0 }),
+    makeCaptureSession({ id: "s-miss", capture_mode: "metadata_only", status: "not_attached", records_captured: 0 }),
+  ]);
+  assert.equal(partialAttachedZero?.kind, "mixed");
+  assert.equal(partialAttachedZero?.label, "部分已接入，存在未覆盖范围");
+  assert.match(partialAttachedZero?.hint ?? "", /1 个已启用且有接入状态/);
+  assert.match(partialAttachedZero?.hint ?? "", /1 个已启用但缺少接入证据/);
+
+  const partialAttachedObserved = describeTrafficCaptureState("observed", [
+    makeCaptureSession({ id: "s-ok", capture_mode: "mitmproxy_transparent", status: "complete", records_captured: 12 }),
+    makeCaptureSession({ id: "s-dis", capture_mode: "disabled", status: "not_attached", records_captured: 0 }),
+  ]);
+  assert.equal(partialAttachedObserved?.kind, "mixed");
+  assert.equal(partialAttachedObserved?.label, "已采集部分证据（覆盖不完整）");
+  assert.match(partialAttachedObserved?.hint ?? "", /1 个冻结策略为禁用/);
+
+  // 5. Confirmed attached with 0 records
+  const attachedComplete = describeTrafficCaptureState("no_traffic_observed", [
+    makeCaptureSession({ id: "s-ok", capture_mode: "metadata_only", status: "complete", records_captured: 0 }),
+  ]);
+  assert.equal(attachedComplete?.kind, "attached_no_records");
+  assert.equal(attachedComplete?.label, "已确认接入，未观察到记录");
+  assert.match(attachedComplete?.hint ?? "", /无法证明未发生流量或已覆盖全部范围/);
+
+  const attachedActive = describeTrafficCaptureState("no_traffic_observed", [
+    makeCaptureSession({ id: "s-act", capture_mode: "metadata_only", status: "active", records_captured: 0 }),
+  ]);
+  assert.equal(attachedActive?.kind, "attached_no_records");
+  assert.equal(attachedActive?.label, "运行中，暂未观察到留存记录");
+  assert.match(attachedActive?.hint ?? "", /active/);
+
+  const attachedMixedActiveComplete = describeTrafficCaptureState("no_traffic_observed", [
+    makeCaptureSession({ id: "s-ok", capture_mode: "metadata_only", status: "complete", records_captured: 0 }),
+    makeCaptureSession({ id: "s-act", capture_mode: "metadata_only", status: "active", records_captured: 0 }),
+  ]);
+  assert.equal(attachedMixedActiveComplete?.kind, "attached_no_records");
+  assert.match(attachedMixedActiveComplete?.hint ?? "", /1 个已确认完成接入、1 个处于 active 状态/);
+
+  // 6. Incomplete / failed / storage_full / restarted
+  const incomplete = describeTrafficCaptureState("incomplete", [
+    makeCaptureSession({ id: "s-inc", capture_mode: "metadata_only", status: "incomplete", records_dropped: 2 }),
+    makeCaptureSession({ id: "s-miss", capture_mode: "metadata_only", status: "not_attached" }),
+  ]);
+  assert.equal(incomplete?.kind, "incomplete");
+  assert.match(incomplete?.hint ?? "", /会话不完整/);
+  assert.match(incomplete?.hint ?? "", /存在丢弃记录/);
+  assert.match(incomplete?.hint ?? "", /1 个已启用但缺少接入证据/);
+
+  const storageFull = describeTrafficCaptureState("incomplete", [
+    makeCaptureSession({ id: "s-full", capture_mode: "mitmproxy_transparent", status: "storage_full" }),
+  ]);
+  assert.equal(storageFull?.kind, "incomplete");
+  assert.match(storageFull?.hint ?? "", /存储已满/);
+
+  const restarted = describeTrafficCaptureState("incomplete", [
+    makeCaptureSession({ id: "s-rst", capture_mode: "mitmproxy_transparent", status: "restarted" }),
+  ]);
+  assert.equal(restarted?.kind, "incomplete");
+  assert.match(restarted?.hint ?? "", /采集重启/);
+
+  const failed = describeTrafficCaptureState("failed", [
+    makeCaptureSession({ id: "s-fail", capture_mode: "metadata_only", status: "failed" }),
+    makeCaptureSession({ id: "s-dis", capture_mode: "disabled", status: "not_attached" }),
+  ]);
+  assert.equal(failed?.kind, "failed");
+  assert.equal(failed?.tone, "danger");
+  assert.match(failed?.hint ?? "", /1 个采集失败/);
+  assert.match(failed?.hint ?? "", /1 个冻结策略为禁用/);
+});
+
+test("#1921 TrafficAuditExplorer distinguishes disabled/not_attached from metadata_only/not_attached in empty state", async () => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1/traffic-audit" });
+  const globals = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    HTMLInputElement: dom.window.HTMLInputElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
+  }
+  const origList = trafficAuditApi.list;
+  const origFacets = trafficAuditApi.facets;
+
+  let activeSessions: TrafficCaptureSessionItem[] = [
+    makeCaptureSession({ id: "s-dis", capture_mode: "disabled", status: "not_attached" }),
+  ];
+  trafficAuditApi.list = async () => ({
+    items: [],
+    total: 0,
+    has_more: false,
+    capture_state: "not_attached",
+    sessions: activeSessions,
+    search_window: {
+      truncated: false,
+      scanned_records: 0,
+      total_candidates: 0,
+      scan_limit: 5000,
+      window_order: "newest_first",
+    },
+  });
+  trafficAuditApi.facets = async () => ({
+    total: 0,
+    capture_state: "not_attached",
+    sessions: activeSessions,
+    facets: {
+      target_ips: [], egress_ips: [], proxy_entries: [], target_hosts: [],
+      agent_instance_ids: [], job_ids: [], attempt_ids: [],
+    },
+  });
+
+  const { createRoot } = await import("react-dom/client");
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(createElement(MemoryRouter, { initialEntries: ["/traffic-audit"] }, createElement(TrafficAuditExplorer, { scope: "global" })));
+    });
+    const emptyDisabled = container.querySelector(".traffic-empty")?.textContent ?? "";
+    assert.match(emptyDisabled, /当时未启用流量审计/);
+    assert.match(emptyDisabled, /冻结策略均为禁用/);
+
+    // Switch fixture to metadata_only / not_attached and refresh
+    activeSessions = [
+      makeCaptureSession({ id: "s-meta", capture_mode: "metadata_only", status: "not_attached" }),
+    ];
+    const refreshBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.includes("刷新"));
+    assert.ok(refreshBtn);
+    await act(async () => {
+      refreshBtn.click();
+    });
+    const emptyMeta = container.querySelector(".traffic-empty")?.textContent ?? "";
+    assert.match(emptyMeta, /已启用但缺少接入证据/);
+    assert.match(emptyMeta, /元数据模式/);
+    assert.match(emptyMeta, /零留存记录无法证明未发生流量/);
+    assert.doesNotMatch(emptyMeta, /该项目未开启流量审计/);
+  } finally {
+    await act(async () => root.unmount());
+    trafficAuditApi.list = origList;
+    trafficAuditApi.facets = origFacets;
+    dom.window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
 });
 
 test("base64 decoder formats JSON UTF-8 and binary hex safely", () => {

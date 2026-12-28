@@ -2,9 +2,9 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { useSearchParams } from "react-router-dom";
 import { useInfiniteScrollTrigger } from "../hooks/useInfiniteScrollTrigger";
 import {
-  CAPTURE_STATE_COPY,
   TRAFFIC_PAGE_SIZE,
   buildTrafficQueryParams,
+  describeTrafficCaptureState,
   detectTrafficPreset,
   formatBytesCompact,
   mergeTrafficQueryPage,
@@ -464,7 +464,10 @@ export function TrafficAuditExplorer({
   const showCol = (key: string) => !hiddenCols.has(key);
   const visibleColCount = columns.filter((col) => showCol(col.key)).length;
 
-  const stateMeta = effectiveCaptureState ? CAPTURE_STATE_COPY[effectiveCaptureState] : null;
+  const stateMeta = useMemo(
+    () => (data || facetsData ? describeTrafficCaptureState(effectiveCaptureState, effectiveSessions) : null),
+    [data, facetsData, effectiveCaptureState, effectiveSessions],
+  );
   const incompleteCount = data ? data.items.filter((i) => i.capture_status !== "complete").length : 0;
   const unknownAttributionCount = data ? data.items.filter((i) => i.attribution_status === "unknown").length : 0;
   const totalBytesCaptured = effectiveSessions.reduce((sum, s) => sum + s.bytes_captured, 0);
