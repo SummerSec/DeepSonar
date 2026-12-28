@@ -3,10 +3,16 @@ import { isDisposedFindingDisposition } from "./report-attention-view";
 export type HistoricalAppendixId = "refuted" | "inconclusive" | "excluded";
 
 export type DisposedFindingBlock = {
+  blockKey: string;
   findingId: string;
   title: string;
   disposition: string;
   markdown: string;
+};
+
+export type AppendixFindingDisposition = {
+  findingId: string;
+  disposition: string | null;
 };
 
 export type HistoricalAppendixSection = {
@@ -14,12 +20,14 @@ export type HistoricalAppendixSection = {
   heading: string;
   label: string;
   markdown: string;
+  currentDispositions: AppendixFindingDisposition[];
 };
 
 export type TaskReportBodyProjection = {
   rawMarkdown: string;
   primaryMarkdown: string;
   disposedFindings: DisposedFindingBlock[];
+  disposedUniqueCount: number;
   historicalAppendix: HistoricalAppendixSection[];
   hasFoldedContent: boolean;
 };
@@ -36,6 +44,15 @@ export function disposedFindingLabel(disposition: string): string {
   if (disposition === "archived") return "已归档";
   if (disposition === "rejected_fp") return "确认误报";
   return disposition;
+}
+
+export function formatCurrentDispositionLabel(disposition: string | null | undefined): string {
+  if (disposition === "open") return "待处理";
+  if (disposition === "archived") return "已归档";
+  if (disposition === "rejected_fp") return "确认误报";
+  if (disposition === "fixed") return "已修复";
+  if (disposition === "accepted_risk") return "已接受风险";
+  return "未知";
 }
 
 function splitByHeading(text: string, level: 2 | 3 | 4): {
@@ -98,12 +115,40 @@ function extractFindingId(blockBody: string): string | null {
   return null;
 }
 
+function extractAllFindingIds(blockBody: string): string[] {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const line of blockBody.split("\n")) {
+    const match = FINDING_ID_RE.exec(line.trim());
+    const id = match?.[1];
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+function formatAllDisposedHint(disposedFindings: readonly DisposedFindingBlock[]): string {
+  const uniqueCount = new Set(disposedFindings.map((item) => item.findingId)).size;
+  const countText = uniqueCount !== disposedFindings.length
+    ? `${uniqueCount} 个唯一漏洞（${disposedFindings.length} 条记录）`
+    : `${uniqueCount} 条已确认漏洞`;
+  return `_报告生成时的 ${countText}当前均已人工处置（历史快照中仍记录为已确认），已默认折叠在下方，可一键展开或切换「完整原文」。_`;
+}
+
 function partitionConfirmedSection(
   rawHeadingLine: string,
   body: string,
   findingDispositions: ReadonlyMap<string, string | null | undefined>,
 ): { primarySection: string; disposedFindings: DisposedFindingBlock[] } {
   const disposedFindings: DisposedFindingBlock[] = [];
+  const occurrenceById = new Map<string, number>();
+  const pushDisposed = (id: string, title: string, disposition: string, markdown: string) => {
+    const occurrence = (occurrenceById.get(id) ?? 0) + 1;
+    occurrenceById.set(id, occurrence);
+    disposedFindings.push({ blockKey: `${id}#${occurrence}`, findingId: id, title, disposition, markdown });
+  };
   const profileSplit = splitByHeading(body, 3);
   const keptProfileParts: string[] = [];
 
@@ -119,7 +164,7 @@ function partitionConfirmedSection(
       const id = extractFindingId(f.body);
       const disp = id ? findingDispositions.get(id) : undefined;
       if (id && isDisposedFindingDisposition(disp)) {
-        disposedFindings.push({ findingId: id, title: f.heading, disposition: disp as string, markdown: f.full.trim() });
+        pushDisposed(id, f.heading, disp as string, f.full.trim());
       } else {
         keptFindings.push(f.full.trimEnd());
       }
@@ -132,11 +177,7 @@ function partitionConfirmedSection(
     }
     if (disposedFindings.length > 0) {
       return {
-        primarySection: [
-          rawHeadingLine,
-          "",
-          `_报告生成时的 ${disposedFindings.length} 条已确认漏洞当前均已人工处置（历史快照中仍记录为已确认），已默认折叠在下方，可一键展开或切换「完整原文」。_`,
-        ].join("\n"),
+        primarySection: [rawHeadingLine, "", formatAllDisposedHint(disposedFindings)].join("\n"),
         disposedFindings,
       };
     }
@@ -155,7 +196,7 @@ function partitionConfirmedSection(
       const id = extractFindingId(f.body);
       const disp = id ? findingDispositions.get(id) : undefined;
       if (id && isDisposedFindingDisposition(disp)) {
-        disposedFindings.push({ findingId: id, title: f.heading, disposition: disp as string, markdown: f.full.trim() });
+        pushDisposed(id, f.heading, disp as string, f.full.trim());
       } else {
         keptFindings.push(f.full.trimEnd());
         keptFindingCount += 1;
@@ -171,11 +212,7 @@ function partitionConfirmedSection(
 
   if (keptFindingCount === 0 && disposedFindings.length > 0 && keptProfileParts.length === 0) {
     return {
-      primarySection: [
-        rawHeadingLine,
-        "",
-        `_报告生成时的 ${disposedFindings.length} 条已确认漏洞当前均已人工处置（历史快照中仍记录为已确认），已默认折叠在下方，可一键展开或切换「完整原文」。_`,
-      ].join("\n"),
+      primarySection: [rawHeadingLine, "", formatAllDisposedHint(disposedFindings)].join("\n"),
       disposedFindings,
     };
   }
@@ -200,6 +237,7 @@ export function projectTaskReportBody(
       rawMarkdown: markdown,
       primaryMarkdown: markdown,
       disposedFindings: [],
+      disposedUniqueCount: 0,
       historicalAppendix: [],
       hasFoldedContent: false,
     };
@@ -214,11 +252,16 @@ export function projectTaskReportBody(
   for (const sec of sections) {
     const appendixMeta = HISTORICAL_APPENDIX_HEADINGS[sec.heading];
     if (appendixMeta) {
+      const appendixIds = extractAllFindingIds(sec.body);
       historicalAppendix.push({
         id: appendixMeta.id,
         heading: sec.heading,
         label: appendixMeta.label,
         markdown: sec.full.trim(),
+        currentDispositions: appendixIds.map((findingId) => ({
+          findingId,
+          disposition: findingDispositions?.get(findingId) ?? null,
+        })),
       });
       continue;
     }
@@ -233,11 +276,13 @@ export function projectTaskReportBody(
     primaryParts.push(sec.full.trimEnd());
   }
 
+  const disposedUniqueCount = new Set(disposedFindings.map((item) => item.findingId)).size;
   const hasFoldedContent = disposedFindings.length > 0 || historicalAppendix.length > 0;
   return {
     rawMarkdown: markdown,
     primaryMarkdown: hasFoldedContent ? primaryParts.join("\n\n") : markdown,
     disposedFindings,
+    disposedUniqueCount,
     historicalAppendix,
     hasFoldedContent,
   };

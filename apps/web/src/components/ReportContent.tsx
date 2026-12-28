@@ -2,7 +2,11 @@ import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Code, Download, FileCode, FileDown, Globe, Sparkles } from "kubai-icons-react";
 import { api, AssetReadError } from "../api";
 import { MarkdownView } from "../MarkdownView";
-import { disposedFindingLabel, projectTaskReportBody } from "../report-body-attention";
+import {
+  disposedFindingLabel,
+  formatCurrentDispositionLabel,
+  projectTaskReportBody,
+} from "../report-body-attention";
 import { formatTime } from "../ui";
 import { CopyMorphButton } from "./interactions/CopyMorphButton";
 import { SlidingTabPill } from "./interactions/ActionPrimitives";
@@ -197,7 +201,11 @@ function ReportBody({
     if (!canFocusMarkdown || !projection) return null;
     const foldedParts: string[] = [];
     if (projection.disposedFindings.length > 0) {
-      foldedParts.push(`当前已人工处置 ${projection.disposedFindings.length} 条`);
+      foldedParts.push(
+        projection.disposedFindings.length !== projection.disposedUniqueCount
+          ? `当前已人工处置 ${projection.disposedUniqueCount} 个唯一漏洞（${projection.disposedFindings.length} 条记录）`
+          : `当前已人工处置 ${projection.disposedUniqueCount} 条`,
+      );
     }
     if (projection.historicalAppendix.length > 0) {
       foldedParts.push(`历史附注 ${projection.historicalAppendix.length} 节`);
@@ -250,13 +258,17 @@ function ReportBody({
             >
               {disposedBucketOpen ? <ChevronDown size={14} trigger="none" /> : <ChevronRight size={14} trigger="none" />}
               <span className="attn-bucket-title">当前已人工处置</span>
-              <span className="rpt-section-count tabular-nums">{projection.disposedFindings.length}</span>
-              <span className="attn-bucket-hint">历史报告快照中仍记录为已确认，当前已归档或确认误报</span>
+              <span className="rpt-section-count tabular-nums">{projection.disposedUniqueCount}</span>
+              <span className="attn-bucket-hint">
+                {projection.disposedFindings.length !== projection.disposedUniqueCount
+                  ? `历史报告快照中仍记录为已确认，当前已归档或确认误报（${projection.disposedFindings.length} 条记录）`
+                  : "历史报告快照中仍记录为已确认，当前已归档或确认误报"}
+              </span>
             </button>
             {disposedBucketOpen && (
               <div className="attn-bucket-body rpt-body-attn-list">
                 {projection.disposedFindings.map((item) => (
-                  <article key={item.findingId} className="rpt-body-attn-item">
+                  <article key={item.blockKey} className="rpt-body-attn-item">
                     <div className="rpt-body-attn-item-head">
                       <span className="rpt-mini-badge">{disposedFindingLabel(item.disposition)}</span>
                       <span className="rpt-body-attn-item-meta">当前状态 · 快照内仍为已确认</span>
@@ -279,7 +291,7 @@ function ReportBody({
               {appendixBucketOpen ? <ChevronDown size={14} trigger="none" /> : <ChevronRight size={14} trigger="none" />}
               <span className="attn-bucket-title">报告历史附注</span>
               <span className="rpt-section-count tabular-nums">{projection.historicalAppendix.length}</span>
-              <span className="attn-bucket-hint">已排除 / 未证实 / 未自动验证（报告生成时快照，与当前人工处置分开记录）</span>
+              <span className="attn-bucket-hint">报告生成时快照（已排除 / 未证实 / 未自动验证）；当前人工状态单独展示，未知项保持未知，不视为已处理</span>
             </button>
             {appendixBucketOpen && (
               <div className="attn-bucket-body rpt-body-attn-list">
@@ -287,6 +299,15 @@ function ReportBody({
                   <article key={sec.id} className="rpt-body-attn-item">
                     <div className="rpt-body-attn-item-head">
                       <span className="rpt-mini-badge">{sec.label}</span>
+                      {sec.currentDispositions.length === 0 ? (
+                        <span className="rpt-body-attn-item-meta">当前人工处置：未知</span>
+                      ) : (
+                        sec.currentDispositions.map((entry) => (
+                          <span key={entry.findingId} className="rpt-body-attn-item-meta">
+                            {entry.findingId} · 当前人工处置：{formatCurrentDispositionLabel(entry.disposition)}
+                          </span>
+                        ))
+                      )}
                     </div>
                     <MarkdownView markdown={sec.markdown} scrollable={false} />
                   </article>
@@ -374,31 +395,49 @@ function ReportBody({
       </div>
 
       {mode === "interactive" && (
-        openuiError ? (
-          <div className="flex min-w-0 flex-col gap-3">
-            <div className="ds-attachment-alert flex flex-wrap items-center gap-2" role="alert">
-              <span>{openuiError.message} 已可切换或查看 Markdown 原文。</span>
-              {openuiError.action === "retry" && (
-                <button type="button" className="ds-chip-btn" onClick={() => setOpenuiRetry((n) => n + 1)}>
-                  重试加载交互视图
+        <div className="flex min-w-0 flex-col gap-3">
+          {reportKind === "task_report" && (
+            <div className="rpt-body-attn-bar" role="note" aria-label="交互式报告视图范围">
+              <div className="rpt-body-attn-summary">
+                <span>交互式报告保持完整快照视图；按当前人工处置折叠仅作用于 Markdown 正文视图。</span>
+              </div>
+              {canFocusMarkdown && (
+                <button
+                  type="button"
+                  className="ds-chip-btn"
+                  onClick={() => setMode("markdown")}
+                >
+                  切换到 Markdown 聚焦视图
                 </button>
               )}
-              <button type="button" className="ds-chip-btn" onClick={() => setMode("markdown")}>
-                查看 Markdown 原文
-              </button>
             </div>
-            {markdown !== null && <MarkdownView markdown={markdown} scrollable={false} />}
-          </div>
-        ) : openui === null ? (
-          <p className="ds-field-hint" role="status">正在加载交互报告…</p>
-        ) : (
-          <OpenUIReportRenderer
-            source={openui}
-            fallbackMarkdown={markdown}
-            onOpenFinding={onOpenFinding}
-            onOpenFact={onOpenFact}
-          />
-        )
+          )}
+          {openuiError ? (
+            <div className="flex min-w-0 flex-col gap-3">
+              <div className="ds-attachment-alert flex flex-wrap items-center gap-2" role="alert">
+                <span>{openuiError.message} 已可切换或查看 Markdown 原文。</span>
+                {openuiError.action === "retry" && (
+                  <button type="button" className="ds-chip-btn" onClick={() => setOpenuiRetry((n) => n + 1)}>
+                    重试加载交互视图
+                  </button>
+                )}
+                <button type="button" className="ds-chip-btn" onClick={() => setMode("markdown")}>
+                  查看 Markdown 原文
+                </button>
+              </div>
+              {markdown !== null && <MarkdownView markdown={markdown} scrollable={false} />}
+            </div>
+          ) : openui === null ? (
+            <p className="ds-field-hint" role="status">正在加载交互报告…</p>
+          ) : (
+            <OpenUIReportRenderer
+              source={openui}
+              fallbackMarkdown={markdown}
+              onOpenFinding={onOpenFinding}
+              onOpenFact={onOpenFact}
+            />
+          )}
+        </div>
       )}
 
       {mode === "markdown" && renderMarkdownPane()}
