@@ -43,12 +43,21 @@ test("builtin instructions cover all 10 roles with required contract markers and
         BUILTIN_ROLE_INSTRUCTION_SHA256.goal_dispatcher,
       );
       assert.doesNotMatch(body, /补位/u);
-    } else {
+    } else if (roleName === "verify" || roleName === "report") {
       assert.equal(
         HISTORICAL_BUILTIN_INSTRUCTION_SHA256_BY_SCHEMA_VERSION[106]?.[roleName],
         BUILTIN_ROLE_INSTRUCTION_SHA256[roleName],
         `${roleName} v106 hash must match current builtin baseline`,
       );
+    } else {
+      // 7 个允许调用 request_human 的内置角色补充了可选 openui_form 引导；v106 历史哈希保持不可变。
+      assert.notEqual(
+        HISTORICAL_BUILTIN_INSTRUCTION_SHA256_BY_SCHEMA_VERSION[106]?.[roleName],
+        BUILTIN_ROLE_INSTRUCTION_SHA256[roleName],
+        `${roleName} should diverge from v106 after adding openui_form guidance`,
+      );
+      assert.match(body, /openui_form/);
+      assert.match(body, /InterventionForm/);
     }
   }
   for (const version of [103, 104, 105, 106] as const) {

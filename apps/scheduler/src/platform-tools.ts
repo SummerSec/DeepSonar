@@ -186,7 +186,9 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
     "- 先写清问题、缺少的输入、它对当前任务的影响和需要人作出的具体决定；`required_action` 逐项说明可执行操作和已核实的位置，未知时说明未知；`reply_instructions` 给出回复格式及拒绝或暂不提供的选择；`after_reply` 说明收到不同回复后的业务计划。",
     "- 凭据只请求使用当前已知治理配置中的非秘密引用；不得回显、索取或让人粘贴秘密，也不得捏造配置入口。回复不扩权、不能代替 ACK 或表示任务完成，恢复仍需原权限、预算、期限及效果准入；平台可对账故障不得伪装成用户业务决策。",
     "- 接纳后停止业务执行，不再提交完成或冲突终态；契约支持的原样传输恢复不授权继续业务，明确拒绝时按 repair 处理。",
+    "- 可选 `openui_form`（OpenUI Lang，`root = InterventionForm(title, summary, riskLevel, items)`，≤16000 字符）：存在二选一/多选业务决定、授权确认或核对清单时建议同时填写。允许组件：`ContextBrief`、`DecisionChoice`、`ChecklistConfirm`、`TextInput`、`RiskNotice`，且至少含 1 个交互字段；不得要求明文密钥、密码或令牌，凭据引用字段名必须以 `_ref`/`_id`/`_name` 结尾。",
     '- 平台阻塞示例：`{"reason":"缺少当前 Job 已授权的隔离测试凭据引用，无法安全连接测试环境。","subject":{"type":"platform_blocker","kind":"credential"},"guidance":{"question":"能否通过已知的治理配置提供经授权的只读凭据引用？","required_action":"在组织已知的凭据治理配置中核对并准备最小只读引用；若没有已知配置入口或引用，请明确说明无法配置，不要猜测入口或粘贴秘密。","reply_instructions":"按“结果：已配置/未配置；凭据引用：非秘密引用或无；用途：隔离测试”回复，不要发送密钥、令牌或密码。","after_reply":"收到后按原 Job 权限复核该引用与任务范围；符合才继续验证，否则保留阻塞。回复不扩权、不构成 ACK 或任务完成。"}}`',
+    '- 业务决定表单示例：`{"reason":"人工未提供测试账号凭据；需要决定以有界受阻结果收口，或由人工补充脱敏验证证据。","subject":{"type":"platform_blocker","kind":"business_decision"},"guidance":{"question":"是否接受无会话条件下的有界受阻结果作为交付？","required_action":"二选一：A) 接受当前有界受阻结果并按已实测范围收口；B) 在隔离环境完成验证后回传不含明文凭据的证据引用。","reply_instructions":"通过下方结构化表单选择方案，或在自由文本写明方案与引用编号；不要发送密码、令牌或 Cookie 明文。","after_reply":"选 A 按已实测范围收口；选 B 收到引用后按原权限复核并继续。回复不扩权、不构成 ACK 或任务完成。"},"openui_form":"root = InterventionForm(\\"选择收口方式\\", \\"当前缺少隔离测试账号会话，请决定下一步交付口径。\\", \\"medium\\", [choice, note, notice])\\nchoice = DecisionChoice(\\"decision\\", \\"处理方案\\", true, \\"仅用于确认交付口径，不会自动扩权\\", [{value: \\"accept_bounded\\", label: \\"接受有界受阻结果\\", description: \\"按已实测范围与受阻记录收口\\", recommended: true}, {value: \\"provide_evidence\\", label: \\"人工补充脱敏证据\\", description: \\"回传不含敏感值的证据引用或编号\\"}])\\nnote = TextInput(\\"evidence_ref\\", \\"补充说明或证据引用（可选）\\", false, \\"如引用编号；仅填非敏感标识\\", true, 500)\\nnotice = RiskNotice(\\"warn\\", \\"安全边界\\", \\"不要提交密码、令牌或 Cookie 原文；回复不构成任务完成。\\")"}`',
   ].join("\n"),
   graph_query: [
     "### `graph_query` — 按需读取本 Job 画布（有界只读）",
@@ -291,7 +293,7 @@ const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
   submit_plan: "注意：v1 只读历史审计；新执行使用 v2 objective/route identity。先调用 graph_query(kind=plan_objective) 读取用户目标或平台按项目规则派生的默认目标并原样复制 goal/completion/budget；Scheduler 会在 Hub owner 事务内复用既有 Intent 准入、Job/Attempt 和 Evidence 路径。拒绝后按 RepairFeedback 修正；不要用新 key 重置预算。",
   submit_plan_result: "注意：v2 结果必须匹配当前 objective、route 和 Plan SHA；模型 execution 不能代替成功 Job 输出。blocked/needs_human 走既有停止路径，complete 仍受 Verify/报告门禁。",
   mark_job_done: "注意：仅主协调 Agent 在所有子代理结束后调用，子代理不得调用；完成提案按持久回执处理；响应丢失先用原 key 查询，persisted_deferred 仅在原 Job/执行器仍活动时按 Skill 用原 key、revision、payload 恢复本地门；明确可修正拒绝才用新 key/下一 revision。",
-  request_human: "注意：这是终态人工阻塞请求；reason、subject 和四字段 guidance 均必填。先说明缺失输入、影响和具体决定，再写逐项操作、回复格式/可选决定与回复后的业务计划。凭据只引用已知治理配置，不回显秘密或捏造入口；回复不扩权、不代表 ACK 或完成，平台问题不能伪装为业务决定。接纳后停止；拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
+  request_human: "注意：这是终态人工阻塞请求；reason、subject 和四字段 guidance 均必填。先说明缺失输入、影响和具体决定，再写逐项操作、回复格式/可选决定与回复后的业务计划。凭据只引用已知治理配置，不回显秘密或捏造入口；回复不扩权、不代表 ACK 或完成，平台问题不能伪装为业务决定。接纳后停止；拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。有明确选项或确认清单时建议附带可选 openui_form（root = InterventionForm(...)，禁收明文秘密）。",
   graph_query: "注意：先 overview 再收窄；不要用多次查询拼回全图。from 只能引用返回的 referable_ids。超限后收窄查询或改用 overview，不要换 canvas。",
   list_coverage_frontier: "注意：默认按画布分页读取覆盖前沿；可选 scope=project 获取项目级汇总与跨画布去重提示（盲审任务禁止）；只作规划与去重视图，不替代 Verify 与 goal_review。",
   upsert_coverage_items: "注意：仅在当前画布登记与推进暴露面状态；tested/ruled_out 回开须先迁入 in_progress，evidence_fact_id 必须属于当前画布 Fact。",
