@@ -248,16 +248,248 @@ export interface TrafficQueryParams {
   include_total?: boolean;
 }
 
+export interface TrafficCaptureStateCopy {
+  label: string;
+  hint: string;
+  tone: "neutral" | "warn" | "danger" | "ok";
+}
+
+export interface TrafficCaptureStateSummary extends TrafficCaptureStateCopy {
+  kind:
+    | "no_sessions"
+    | "disabled"
+    | "enabled_not_attached"
+    | "mixed"
+    | "attached_no_records"
+    | "incomplete"
+    | "failed"
+    | "observed";
+}
+
 export const CAPTURE_STATE_COPY: Record<
   TrafficQueryResponse["capture_state"],
-  { label: string; hint: string; tone: "neutral" | "warn" | "danger" | "ok" }
+  TrafficCaptureStateCopy
 > = {
   observed: { label: "已采集流量证据", hint: "以下展示当前权限范围内已留存的网络记录。", tone: "ok" },
-  no_traffic_observed: { label: "未观察到流量", hint: "审计已接入，当前范围内没有记录到出站连接。", tone: "neutral" },
-  not_attached: { label: "未接入流量采集", hint: "该项目未开启流量审计，或该运行关闭了出网。", tone: "warn" },
-  incomplete: { label: "采集不完整", hint: "部分原文缺失", tone: "warn" },
+  no_traffic_observed: { label: "未观察到流量", hint: "当前范围存在已启用采集会话，暂未留存记录；仅凭零记录无法证明未发生流量或已覆盖全部范围。", tone: "neutral" },
+  not_attached: { label: "缺少采集接入证据", hint: "当前范围缺少采集端接入证据；零留存记录无法证明未发生流量，也不能据此推断历史配置为关闭。", tone: "warn" },
+  incomplete: { label: "采集不完整", hint: "采集会话存在异常、丢弃或部分原文缺失，当前记录不可视为完整流量证据。", tone: "warn" },
   failed: { label: "采集失败", hint: "采集会话出现失败，当前记录不可视为完整流量账。", tone: "danger" },
 };
+
+type CaptureSessionSlice = Pick<
+  TrafficCaptureSessionItem,
+  "capture_mode" | "status" | "records_captured" | "records_dropped"
+>;
+
+function isEnabledCaptureMode(mode: TrafficCaptureSessionItem["capture_mode"]): boolean {
+  return mode === "metadata_only" || mode === "mitmproxy_transparent";
+}
+
+function isIncompleteSession(session: CaptureSessionSlice): boolean {
+  return (
+    session.status === "incomplete"
+    || session.status === "storage_full"
+    || session.status === "restarted"
+    || session.records_dropped > 0
+  );
+}
+
+function formatEnabledModeLabel(sessions: readonly CaptureSessionSlice[]): string {
+  const hasMetadata = sessions.some((s) => s.capture_mode === "metadata_only");
+  const hasTransparent = sessions.some((s) => s.capture_mode === "mitmproxy_transparent");
+  if (hasMetadata && hasTransparent) return "元数据 / 透明代理模式";
+  if (hasMetadata) return "元数据模式";
+  return "透明代理模式";
+}
+
+function formatIncompleteReasons(sessions: readonly CaptureSessionSlice[]): string {
+  const reasons: string[] = [];
+  if (sessions.some((s) => s.status === "storage_full")) reasons.push("存储已满");
+  if (sessions.some((s) => s.status === "restarted")) reasons.push("采集重启");
+  if (sessions.some((s) => s.status === "incomplete")) reasons.push("会话不完整");
+  if (sessions.some((s) => s.records_dropped > 0)) reasons.push("存在丢弃记录");
+  return reasons.length > 0 ? reasons.join("、") : "会话异常";
+}
+
+function formatCoverageParts(counts: {
+  disabledCount: number;
+  unavailableCount: number;
+  enabledNotAttachedCount: number;
+  attachedEnabledCount: number;
+}): string[] {
+  const parts: string[] = [];
+  if (counts.attachedEnabledCount > 0) parts.push(`${counts.attachedEnabledCount} 个已启用且有接入状态`);
+  if (counts.enabledNotAttachedCount > 0) parts.push(`${counts.enabledNotAttachedCount} 个已启用但缺少接入证据`);
+  if (counts.disabledCount > 0) parts.push(`${counts.disabledCount} 个冻结策略为禁用`);
+  if (counts.unavailableCount > 0) parts.push(`${counts.unavailableCount} 个采集不可用`);
+  return parts;
+}
+
+/**
+ * 基于聚合 capture_state 与可见冻结会话元数据生成非推断性的只读状态说明。
+ * 严格区分：无会话、冻结禁用、已启用但缺少接入证据、混合覆盖、已接入零记录、采集不完整/失败。
+ */
+export function describeTrafficCaptureState(
+  captureState: TrafficQueryResponse["capture_state"] | null,
+  sessions: readonly CaptureSessionSlice[],
+): TrafficCaptureStateSummary | null {
+  if (sessions.length === 0) {
+    if (!captureState) return null;
+    if (captureState === "observed") return { kind: "observed", ...CAPTURE_STATE_COPY.observed };
+    if (captureState === "failed") return { kind: "failed", ...CAPTURE_STATE_COPY.failed };
+    if (captureState === "incomplete") return { kind: "incomplete", ...CAPTURE_STATE_COPY.incomplete };
+    return {
+      kind: "no_sessions",
+      label: "无历史采集会话",
+      hint: "无历史采集会话记录，无法据此推断历史策略或是否发生过流量。",
+      tone: "warn",
+    };
+  }
+
+  const total = sessions.length;
+  const failedCount = sessions.filter((s) => s.status === "failed").length;
+  const incompleteSessions = sessions.filter(isIncompleteSession);
+  const disabledCount = sessions.filter((s) => s.capture_mode === "disabled").length;
+  const unavailableCount = sessions.filter((s) => s.capture_mode === "unavailable").length;
+  const disabledOrUnavailableCount = disabledCount + unavailableCount;
+  const enabledNotAttachedSessions = sessions.filter(
+    (s) => isEnabledCaptureMode(s.capture_mode) && s.status === "not_attached",
+  );
+  const enabledNotAttachedCount = enabledNotAttachedSessions.length;
+  const attachedEnabledSessions = sessions.filter(
+    (s) => isEnabledCaptureMode(s.capture_mode) && (s.status === "active" || s.status === "complete"),
+  );
+  const attachedEnabledCount = attachedEnabledSessions.length;
+  const confirmedCompleteCount = attachedEnabledSessions.filter((s) => s.status === "complete").length;
+  const activeEnabledCount = attachedEnabledSessions.filter((s) => s.status === "active").length;
+  const totalRecordsCaptured = sessions.reduce((sum, s) => sum + Math.max(0, Number(s.records_captured) || 0), 0);
+  const hasObservedRecords = captureState === "observed" || totalRecordsCaptured > 0;
+
+  const extraUncoveredParts = formatCoverageParts({
+    disabledCount,
+    unavailableCount,
+    enabledNotAttachedCount,
+    attachedEnabledCount: 0,
+  });
+  const uncoveredSuffix = extraUncoveredParts.length > 0 ? `；另有 ${extraUncoveredParts.join("，")}` : "";
+
+  if (captureState === "failed" || failedCount > 0) {
+    const extras = [
+      incompleteSessions.length > 0 ? `${incompleteSessions.length} 个采集不完整` : null,
+      ...extraUncoveredParts,
+    ].filter(Boolean);
+    const extraSuffix = extras.length > 0 ? `；另有 ${extras.join("，")}` : "";
+    return {
+      kind: "failed",
+      label: "采集证据不完整（存在失败）",
+      hint: failedCount > 0
+        ? `可见会话中有 ${failedCount} 个采集失败${extraSuffix}，当前记录不可视为完整流量证据。`
+        : `${CAPTURE_STATE_COPY.failed.hint}${extraSuffix ? `（${extraSuffix.slice(1)}）` : ""}`,
+      tone: "danger",
+    };
+  }
+
+  if (captureState === "incomplete" || incompleteSessions.length > 0) {
+    const reasons = formatIncompleteReasons(incompleteSessions);
+    return {
+      kind: "incomplete",
+      label: "采集证据不完整",
+      hint: incompleteSessions.length > 0
+        ? `可见会话中有 ${incompleteSessions.length} 个存在采集缺口或异常（${reasons}）${uncoveredSuffix}，当前记录不可视为完整流量证据。`
+        : `${CAPTURE_STATE_COPY.incomplete.hint}${uncoveredSuffix ? `（${uncoveredSuffix.slice(1)}）` : ""}`,
+      tone: "warn",
+    };
+  }
+
+  if (disabledOrUnavailableCount === total) {
+    if (unavailableCount === 0) {
+      return {
+        kind: "disabled",
+        label: "当时未启用流量审计",
+        hint: "可见会话的冻结策略均为禁用（disabled）；零留存记录无法证明未发生流量，且不使用当前项目配置倒推历史。",
+        tone: "neutral",
+      };
+    }
+    if (disabledCount === 0) {
+      return {
+        kind: "disabled",
+        label: "采集能力不可用",
+        hint: "可见会话的冻结模式均为不可用（unavailable）；零留存记录无法证明未发生流量。",
+        tone: "warn",
+      };
+    }
+    return {
+      kind: "disabled",
+      label: "当时未启用或采集不可用",
+      hint: `可见会话中 ${disabledCount} 个冻结策略为禁用、${unavailableCount} 个采集不可用；零留存记录无法证明未发生流量，且不使用当前项目配置倒推历史。`,
+      tone: "warn",
+    };
+  }
+
+  if (enabledNotAttachedCount === total) {
+    const modeLabel = formatEnabledModeLabel(enabledNotAttachedSessions);
+    return {
+      kind: "enabled_not_attached",
+      label: "已启用但缺少接入证据",
+      hint: `可见 ${total} 个会话已按策略启用（${modeLabel}），但缺少采集端接入证据；零留存记录无法证明未发生流量，请勿误判为未开启流量审计。`,
+      tone: "warn",
+    };
+  }
+
+  if (disabledOrUnavailableCount > 0 || enabledNotAttachedCount > 0) {
+    const parts = formatCoverageParts({
+      disabledCount,
+      unavailableCount,
+      enabledNotAttachedCount,
+      attachedEnabledCount,
+    });
+    if (attachedEnabledCount === 0) {
+      const label = disabledCount > 0 ? "部分未启用，部分缺少接入证据" : "部分采集不可用，部分缺少接入证据";
+      return {
+        kind: "mixed",
+        label,
+        hint: `可见 ${total} 个会话中：${parts.join("，")}。未覆盖范围状态未知，零留存记录无法证明未发生流量，且不使用当前项目配置倒推历史。`,
+        tone: "warn",
+      };
+    }
+    return {
+      kind: "mixed",
+      label: hasObservedRecords ? "已采集部分证据（覆盖不完整）" : "部分已接入，存在未覆盖范围",
+      hint: `可见 ${total} 个会话中：${parts.join("，")}。${hasObservedRecords ? "当前仅展示已接入范围的留存记录；" : "当前已接入范围未观察到留存记录，无法证明未发生流量；"}未覆盖范围状态未知，且不使用当前项目配置倒推历史。`,
+      tone: "warn",
+    };
+  }
+
+  if (hasObservedRecords) {
+    return { kind: "observed", ...CAPTURE_STATE_COPY.observed };
+  }
+
+  if (activeEnabledCount > 0 && confirmedCompleteCount === 0) {
+    return {
+      kind: "attached_no_records",
+      label: "运行中，暂未观察到留存记录",
+      hint: `可见 ${activeEnabledCount} 个已启用会话处于 active 状态，当前范围尚未观察到留存记录（无法证明未发生流量或已确认完整接入）。`,
+      tone: "neutral",
+    };
+  }
+
+  if (activeEnabledCount > 0) {
+    return {
+      kind: "attached_no_records",
+      label: "未观察到留存记录",
+      hint: `可见会话中 ${confirmedCompleteCount} 个已确认完成接入、${activeEnabledCount} 个处于 active 状态，当前范围未观察到留存记录（无法证明未发生流量或已覆盖全部范围）。`,
+      tone: "neutral",
+    };
+  }
+
+  return {
+    kind: "attached_no_records",
+    label: "已确认接入，未观察到记录",
+    hint: `可见 ${confirmedCompleteCount} 个已启用会话已确认采集端接入，当前范围未观察到留存记录（无法证明未发生流量或已覆盖全部范围）。`,
+    tone: "neutral",
+  };
+}
 
 export const TRAFFIC_MATCH_LOCATION_LABEL: Record<string, string> = {
   url: "URL",

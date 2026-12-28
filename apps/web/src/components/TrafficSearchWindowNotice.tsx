@@ -14,7 +14,7 @@ export function formatTrafficEmptyStateMessage(
     const unscanned = Math.max(0, win.total_candidates - win.scanned_records);
     return `在最新的 ${win.scanned_records} / ${win.total_candidates} 条记录中未命中（尚有 ${unscanned} 条更早记录未扫描），请缩小时间、主机或任务范围后重试。`;
   }
-  if (win) {
+  if (win && win.scanned_records > 0) {
     return `在当前范围全部 ${win.scanned_records} 条候选记录中未找到匹配该筛选条件的流量。`;
   }
   return stateMeta ? `${stateMeta.label}：${stateMeta.hint}` : "当前筛选下没有流量记录";

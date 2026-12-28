@@ -100,8 +100,8 @@ export function formatSurfaceTrafficMethods(rawMethods: readonly string[] | null
 
 export const TRAFFIC_CAPTURE_STATE_LABELS: Readonly<Record<TaskTrafficCaptureState, string>> = {
   observed: "已观测到目标流量",
-  no_traffic_observed: "已接入采集，未观测到目标流量",
-  not_attached: "未接入流量采集",
+  no_traffic_observed: "未观测到目标流量",
+  not_attached: "缺少采集接入证据",
   incomplete: "流量采集不完整",
   failed: "流量采集失败",
 };
