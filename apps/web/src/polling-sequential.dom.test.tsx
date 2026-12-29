@@ -192,11 +192,15 @@ test("startSequentialPolling enforces single-flight, aborts on stop, stops on fa
     // 首轮在途期间 后台 → 前台 后立即 preempt，替代请求结束后不得再消费旧的可见性补刷
     const preemptCalls: Array<{ signal: AbortSignal; d: ReturnType<typeof deferred<void>> }> = [];
     hidden = false;
-    const stop3 = startSequentialPolling(async (signal) => {
-      const d = deferred<void>();
-      preemptCalls.push({ signal, d });
-      await d.promise;
-    }, 60_000);
+    const stop3 = startSequentialPolling(
+      async (signal) => {
+        const d = deferred<void>();
+        preemptCalls.push({ signal, d });
+        await d.promise;
+      },
+      60_000,
+      { pauseWhenHidden: true },
+    );
     await Promise.resolve();
     assert.equal(preemptCalls.length, 1);
     hidden = true;
