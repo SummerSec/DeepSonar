@@ -1442,7 +1442,13 @@ export function registerGateway(app: FastifyInstance): void {
             attemptId: String(jt.attempt_id), tokenId: String(jt.id), workload: gatewayWorkload(jt.workload), requestId: receiptPath[1]! });
           if (noEffect) {
             const resolved = noEffect.status === "not_started" && noEffect.reason === "gateway_transient"
-              ? await resolveGatewayTransientSettlement(sql, String(jt.job_id), gatewayWorkload(jt.workload), jt.agent_snapshot_json as Record<string, unknown>)
+              ? await resolveGatewayTransientSettlement(
+                sql,
+                String(jt.job_id),
+                gatewayWorkload(jt.workload),
+                jt.agent_snapshot_json as Record<string, unknown>,
+                String(jt.attempt_id),
+              )
               : noEffect;
             inc("deepsonar_gateway_settlement_total", { result: "not_started" });
             return resolved;
@@ -1459,7 +1465,13 @@ export function registerGateway(app: FastifyInstance): void {
           const ownActiveAttempt = jt.attempt_id !== null && String(receipt.attempt_id) === String(jt.attempt_id);
           if (receipt.source === "gateway_error" && receipt.settlement_json?.external_effect === false && ownActiveAttempt) {
             inc("deepsonar_gateway_settlement_total", { result: "not_started" });
-            return resolveGatewayTransientSettlement(sql, String(jt.job_id), gatewayWorkload(jt.workload), jt.agent_snapshot_json as Record<string, unknown>);
+            return resolveGatewayTransientSettlement(
+              sql,
+              String(jt.job_id),
+              gatewayWorkload(jt.workload),
+              jt.agent_snapshot_json as Record<string, unknown>,
+              String(jt.attempt_id),
+            );
           }
           inc("deepsonar_gateway_settlement_total", { result: "settled" });
           return { status: "settled" };

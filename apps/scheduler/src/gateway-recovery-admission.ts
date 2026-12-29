@@ -42,17 +42,43 @@ export function gatewayRecoveryDenialMessage(
   }
 }
 
+export type GatewayTransientSettlementReason =
+  | "gateway_transient"
+  | "recovery_budget_exhausted"
+  | "unresolved_effect";
+
+/**
+ * 判断任务是否存在未结清的外部效果（与恢复准入门共用唯一判定口径）：
+ * - 存在 `status='unknown'`；
+ * - 存在 `status='effect_pending'`，且当传入当前活动 `attemptId` 时排除本 Attempt 自身的 `agent_run`；
+ *   未传入 `attemptId` 时 fail closed，将任意 `effect_pending` 均视为未结清。
+ */
+async function hasUnresolvedJobEffects(
+  db: Database,
+  jobId: string,
+  attemptId?: string | null,
+): Promise<boolean> {
+  const [unresolved] = attemptId
+    ? await db`SELECT effect_id FROM job_attempt_effects WHERE job_id=${jobId}
+      AND (status='unknown' OR (status='effect_pending' AND NOT (effect_kind='agent_run' AND attempt_id=${attemptId}))) LIMIT 1`
+    : await db`SELECT effect_id FROM job_attempt_effects WHERE job_id=${jobId}
+      AND status IN ('unknown', 'effect_pending') LIMIT 1`;
+  return Boolean(unresolved);
+}
+
 /**
  * `/gateway/_settlement/:id` 对 `main` workload 的瞬时失败回执判定（覆盖已结算与 noEffect 两条路径）：
- * 若冻结预算缺失、存在 unversioned 历史或已达 `spent >= limit`，返回 `recovery_budget_exhausted`
- * 以通知客户端停止重试并保留原始上游 503；`observational_memory` 不受 `main` 恢复预算影响。
+ * - 若冻结预算缺失、存在 unversioned 历史或已达 `spent >= limit`，返回 `recovery_budget_exhausted`；
+ * - 若同任务存在未结清 `unknown` 或非当前 Attempt `agent_run` 的 `effect_pending`，返回 `unresolved_effect`；
+ * 以上两种情况均通知客户端停止重试并保留原始上游 503。`observational_memory` 不受 `main` 恢复限制影响。
  */
 export async function resolveGatewayTransientSettlement(
   db: Database,
   jobId: string,
   workload: GatewayWorkload,
   snapshot: Record<string, unknown> | null | undefined,
-): Promise<{ status: "not_started"; reason: "gateway_transient" | "recovery_budget_exhausted" }> {
+  attemptId: string | null = null,
+): Promise<{ status: "not_started"; reason: GatewayTransientSettlementReason }> {
   if (workload !== "main") return { status: "not_started", reason: "gateway_transient" };
   const knobs = snapshot?.runtime_knobs as Record<string, unknown> | undefined;
   const limit = knobs?.gateway_model_retries;
@@ -66,6 +92,9 @@ export async function resolveGatewayTransientSettlement(
   const spent = Number(history?.spent);
   if (Number(history?.unversioned) !== 0 || !Number.isSafeInteger(spent) || spent < 0 || spent >= limit) {
     return { status: "not_started", reason: "recovery_budget_exhausted" };
+  }
+  if (await hasUnresolvedJobEffects(db, jobId, attemptId)) {
+    return { status: "not_started", reason: "unresolved_effect" };
   }
   return { status: "not_started", reason: "gateway_transient" };
 }
@@ -115,9 +144,7 @@ export async function assertGatewayRecoveryAllowed(db: Database, input: {
   const [used] = await db`SELECT effect_id FROM job_attempt_effects WHERE job_id=${input.jobId}
     AND intent_json->>'gateway_retry_of'=${input.retryOf}`;
   if (used || input.requestId === input.retryOf) reject("gateway_recovery_already_consumed");
-  const [unresolved] = await db`SELECT effect_id FROM job_attempt_effects WHERE job_id=${input.jobId}
-    AND (status='unknown' OR (status='effect_pending' AND NOT (effect_kind='agent_run' AND attempt_id=${input.attemptId}))) LIMIT 1`;
-  if (unresolved) reject("gateway_recovery_effect_unresolved");
+  if (await hasUnresolvedJobEffects(db, input.jobId, input.attemptId)) reject("gateway_recovery_effect_unresolved");
   const rows = await db`SELECT e.*, l.settlement_status AS ledger_status, l.source AS ledger_source,
     l.total_tokens,l.input_tokens,l.output_tokens,l.cache_read_input_tokens,l.cache_creation_input_tokens,l.adjustment_tokens,
     l.job_id AS ledger_job,l.project_id AS ledger_project,l.job_token_id AS ledger_token,l.workload AS ledger_workload

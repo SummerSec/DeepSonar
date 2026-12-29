@@ -283,6 +283,64 @@ test("Job-scoped model recovery uses durable no-start proof without replaying th
     assert.equal(unresolvedHistory.length, 2);
     assert.equal(unresolvedHistory.some(e => e.status === "unknown"), true);
 
+    // #1987: /gateway/_settlement/:id must share the exact same unresolved-effect check as
+    // assertGatewayRecoveryAllowed so the Pi client stops on the original 503 instead of issuing
+    // a doomed retry that turns into a 403 gateway_recovery_effect_unresolved.
+    await stop(upstream);
+    spoof = false;
+    const afterUnknown = await run(isolatedToken.plaintext, false, "3");
+    assert.equal(afterUnknown.ids.length, 1, "unresolved unknown effect stops retry before sending x-deepsonar-retry-of");
+    const afterUnknownErr = afterUnknown.events.find(e => e.type === "error")?.error?.errorMessage ?? "";
+    assert.match(afterUnknownErr, /model request failed \(503\)/);
+    assert.doesNotMatch(afterUnknownErr, /403|gateway_recovery_effect_unresolved/);
+    const afterUnknownProbe = await app.inject({ method: "GET", url: `/gateway/_settlement/${afterUnknown.ids[0]}`,
+      headers: { authorization: `Bearer ${isolatedToken.plaintext}` } });
+    assert.equal(afterUnknownProbe.statusCode, 200);
+    assert.deepEqual(afterUnknownProbe.json(), { status: "not_started", reason: "unresolved_effect" });
+    // noEffect path also checks unresolved effects.
+    const unknownNoEffectId = randomUUID();
+    await persistNoEffectReceipt(sql, { jobId: isolatedJob.id, attemptId: isolatedJob.attemptId,
+      tokenId: String(isolatedToken.id), workload: "main", requestId: unknownNoEffectId, reason: "gateway_transient" });
+    const unknownNoEffectProbe = await app.inject({ method: "GET", url: `/gateway/_settlement/${unknownNoEffectId}`,
+      headers: { authorization: `Bearer ${isolatedToken.plaintext}` } });
+    assert.equal(unknownNoEffectProbe.statusCode, 200);
+    assert.deepEqual(unknownNoEffectProbe.json(), { status: "not_started", reason: "unresolved_effect" });
+    assert.equal((await readEffects(isolatedJob.id)).length, 3, "no doomed retry effect is created after unknown");
+
+    // Non-current-attempt agent_run or non-agent_run effect_pending also returns unresolved_effect,
+    // while the active Attempt's own agent_run effect_pending remains retryable.
+    const pendingJob = await createJob(), pendingToken = await issue(pendingJob.id);
+    const pendingOtherId = `gateway_model_request:${randomUUID()}`;
+    await sql`INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, step, status,
+        resource_identity_json, intent_json, replay_policy)
+      VALUES (${pendingJob.attemptId}, ${pendingJob.id}, ${pendingOtherId}, 'gateway_model_request', 1, 'effect_pending',
+        ${sql.json({ job_token_id: String(pendingToken.id) })},
+        ${sql.json({ workload: "main", recovery_policy_version: "1" })}, 'never')`;
+    const blockedByPending = await run(pendingToken.plaintext, false, "3");
+    assert.equal(blockedByPending.ids.length, 1, "non-agent_run effect_pending stops automatic retry");
+    const blockedByPendingErr = blockedByPending.events.find(e => e.type === "error")?.error?.errorMessage ?? "";
+    assert.match(blockedByPendingErr, /model request failed \(503\)/);
+    assert.doesNotMatch(blockedByPendingErr, /403|gateway_recovery_effect_unresolved/);
+    const blockedPendingProbe = await app.inject({ method: "GET", url: `/gateway/_settlement/${blockedByPending.ids[0]}`,
+      headers: { authorization: `Bearer ${pendingToken.plaintext}` } });
+    assert.equal(blockedPendingProbe.statusCode, 200);
+    assert.deepEqual(blockedPendingProbe.json(), { status: "not_started", reason: "unresolved_effect" });
+
+    await sql`DELETE FROM job_attempt_effects WHERE job_id=${pendingJob.id} AND effect_id=${pendingOtherId}`;
+    await sql`INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, step, status,
+        resource_identity_json, intent_json, replay_policy)
+      VALUES (${pendingJob.attemptId}, ${pendingJob.id}, ${`agent_run:${pendingJob.attemptId}`}, 'agent_run', 1, 'effect_pending',
+        ${sql.json({})}, ${sql.json({})}, 'never')`;
+    const ownAgentRunProbe = await app.inject({ method: "GET", url: `/gateway/_settlement/${blockedByPending.ids[0]}`,
+      headers: { authorization: `Bearer ${pendingToken.plaintext}` } });
+    assert.equal(ownAgentRunProbe.statusCode, 200);
+    assert.deepEqual(ownAgentRunProbe.json(), { status: "not_started", reason: "gateway_transient" },
+      "active Attempt's own agent_run effect_pending does not block recovery");
+    const recoveredWithOwnRun = await run(pendingToken.plaintext, true, "3", 1);
+    assert.equal(recoveredWithOwnRun.ids.length, 2, "active Attempt's own agent_run effect_pending allows recovery");
+    assert.equal(recoveredWithOwnRun.events.at(-1)?.type, "done");
+    await stop(upstream);
+
     // #1230: the settlement probe must stay answerable while the owning Attempt is terminal,
     // because the Job can still be running (and the client is inside the same request).
     spoof = false;
