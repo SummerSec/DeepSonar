@@ -116,6 +116,7 @@ GET /dashboard/ops
 GET /dashboard/overview
 GET /dashboard/quality
 GET /dashboard/quality/replay
+GET /dashboard/summary-audit
 GET /dashboard/usage
 GET /device-leases
 GET /devices
@@ -452,6 +453,7 @@ GET /dashboard/ops
 GET /dashboard/overview
 GET /dashboard/quality
 GET /dashboard/quality/replay
+GET /dashboard/summary-audit
 GET /dashboard/usage
 GET /device-leases
 GET /devices

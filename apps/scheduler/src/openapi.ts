@@ -1114,6 +1114,26 @@ const OPS: Op[] = [
   },
   {
     method: "get",
+    path: "/dashboard/summary-audit",
+    summary: "项目状态摘要审计",
+    description:
+      "只读核对 goal_dispatcher 历史记录中的持久化提示词字节/字符（dispatched_prompt，不证明模型提供方收到完整上下文）、持久化 project_summary 的重序列化 JSON 字节/字符（basis=reserialized_persisted_project_summary，非原始请求字节或 token 数）、模型提供方输入用量与不可取得数据（未知不显示为零），以及截断、遗漏、陈旧与失败标识；提供方费用未记录时恒为 unavailable。本端点为只读查询（read_only=true），不改写历史记录，不返回原始摘要正文、提示词或凭据。响应字段 integrity_scope 显式标明聚合完整性计数口径：持有 findings:read 时为 all_sections，否则为 visible_sections_only（仅统计当前可见分段，不计发现截断）。权限矩阵：仅 projects:read 时返回聚合 totals/series/projects（不含发现截断计数），run_details_visible=false 且 runs 为空；另有 tasks:read 时返回单次运行元数据与非发现分段字节；另有 findings:read 时才返回 findings_summary/recent_confirmed_findings 分段及 summary_findings_truncated 标记与计数。period=day|week|month 按北京时间，自定义 from/to 最长 366 天。可选 project_id，项目级 token 仅看到本项目。",
+    scope: "projects:read",
+    tags: ["Dashboard"],
+    query: {
+      period: { type: "string", enum: ["day", "week", "month", "custom"] },
+      from: { type: "string", description: "自定义起点：YYYY-MM-DD（上海日历日）或 ISO 时刻" },
+      to: { type: "string", description: "自定义终点：YYYY-MM-DD（含当日）或 ISO 时刻" },
+      project_id: { type: "string", format: "uuid" },
+    },
+    responses: {
+      "200": { description: "状态摘要审计聚合" },
+      "400": { description: "period 或自定义时间范围非法" },
+      "403": { description: "项目范围不匹配或缺少 projects:read" },
+    },
+  },
+  {
+    method: "get",
     path: "/dashboard/quality",
     summary: "质量指标（#445 Phase 1）",
     description:

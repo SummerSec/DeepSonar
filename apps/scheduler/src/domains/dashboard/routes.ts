@@ -6,6 +6,7 @@ import { loadDashboardOps } from "./ops.js";
 import { loadDashboardOverview } from "./overview.js";
 import { buildQualityReport, loadQualityContext, type QualityScope } from "./quality.js";
 import { buildReplayBaseline, parseReplayLimit } from "./replay.js";
+import { loadDashboardSummaryAudit } from "./summary-audit.js";
 import { loadDashboardUsage, resolveUsageWindow } from "./usage.js";
 
 function projectMismatch(reply: FastifyReply, actorProjectId: string) {
@@ -75,6 +76,38 @@ export function registerDashboardRoutes(app: FastifyInstance): void {
       canReadTasks: !!req.actor && actorHasScope(req.actor, "tasks:read"),
       projectId: actorProjectId ?? query.project_id ?? null,
       canvasId: query.canvas_id ?? null,
+    });
+  });
+
+  app.get("/dashboard/summary-audit", {
+    preValidation: async (req, reply) => {
+      if (!req.actor || !actorHasScope(req.actor, "projects:read")) {
+        return reply.code(403).send({
+          error: "无权查看该范围的状态摘要审计",
+          error_code: "SUMMARY_AUDIT_SCOPE_DENIED",
+        });
+      }
+    },
+  }, async (req, reply) => {
+    const query = (req.query ?? {}) as {
+      period?: string;
+      from?: string;
+      to?: string;
+      project_id?: string;
+    };
+    const actorProjectId = req.actor?.projectId ?? null;
+    if (actorProjectId && query.project_id && !projectScopeAllows(actorProjectId, query.project_id)) {
+      return projectMismatch(reply, actorProjectId);
+    }
+    const window = resolveUsageWindow({ period: query.period, from: query.from, to: query.to });
+    if ("error_code" in window) {
+      return reply.code(400).send({ error: window.error, error_code: window.error_code });
+    }
+    return loadDashboardSummaryAudit({
+      window,
+      projectId: actorProjectId ?? query.project_id ?? null,
+      canReadTasks: !!req.actor && actorHasScope(req.actor, "tasks:read"),
+      canReadFindings: !!req.actor && actorHasScope(req.actor, "findings:read"),
     });
   });
 
