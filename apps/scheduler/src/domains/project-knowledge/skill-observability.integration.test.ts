@@ -251,17 +251,36 @@ test("#1915：真实 JSONB 写入可读且历史字符串化审计保持原样�
       }
     }
 
-    // 2) 写入合法对象型平台调用审计与历史字符串化审计（模拟 #1915 现场数据，严禁改写）。
+    // 2) #1976 正向断言：默认 origin 模式下向 audit_logs 写入非 object JSONB（after_json / before_json）必被触发器拒绝（23514）。
+    await assert.rejects(
+      () => db`INSERT INTO audit_logs(actor_type, actor_id, action, project_id, resource_type, resource_id, result, after_json)
+        VALUES ('system', 'scheduler', 'platform_api.operation_called', ${seeded.projectId}, 'job', ${seeded.jobId}, 'ok',
+          to_jsonb('{"operation":"emit_fact","status_code":200}'::text))`,
+      (err: unknown) => (err as { code?: string } | null)?.code === "23514",
+    );
+    await assert.rejects(
+      () => db`INSERT INTO audit_logs(actor_type, actor_id, action, project_id, resource_type, resource_id, result, before_json)
+        VALUES ('system', 'scheduler', 'platform_api.operation_called', ${seeded.projectId}, 'job', ${seeded.jobId}, 'ok',
+          to_jsonb('["not","object"]'::text))`,
+      (err: unknown) => (err as { code?: string } | null)?.code === "23514",
+    );
+
+    // 3) 写入合法对象型平台调用审计，并在事务内切 replica 角色构造历史字符串化审计（模拟 #1915 现场不可变数据）。
     await db`INSERT INTO audit_logs(actor_type, actor_id, action, project_id, resource_type, resource_id, result, error_code, after_json)
       VALUES
         ('system', 'scheduler', 'platform_api.operation_called', ${seeded.projectId}, 'job', ${seeded.jobId}, 'ok', NULL,
           ${db.json({ operation: "emit_progress", status_code: 200, read_only: false, duration_ms: 42 } as never)}),
         ('system', 'scheduler', 'platform_api.operation_called', ${seeded.projectId}, 'job', ${seeded.jobId}, 'error', 'INVALID_PAYLOAD',
-          ${db.json({ operation: "record_knowledge_feedback", status_code: 400, read_only: false, duration_ms: 15 } as never)}),
-        ('system', 'scheduler', 'platform_api.operation_called', ${seeded.projectId}, 'job', ${seeded.jobId}, 'ok', NULL,
-          to_jsonb('{"operation":"emit_fact","status_code":200}'::text)),
-        ('system', 'scheduler', 'platform_api.operation_called', ${other.projectId}, 'job', ${other.jobId}, 'ok', NULL,
-          to_jsonb('{"operation":"emit_finding","status_code":200}'::text))`;
+          ${db.json({ operation: "record_knowledge_feedback", status_code: 400, read_only: false, duration_ms: 15 } as never)})`;
+    await db.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL session_replication_role = replica");
+      await tx`INSERT INTO audit_logs(actor_type, actor_id, action, project_id, resource_type, resource_id, result, error_code, after_json)
+        VALUES
+          ('system', 'scheduler', 'platform_api.operation_called', ${seeded.projectId}, 'job', ${seeded.jobId}, 'ok', NULL,
+            to_jsonb('{"operation":"emit_fact","status_code":200}'::text)),
+          ('system', 'scheduler', 'platform_api.operation_called', ${other.projectId}, 'job', ${other.jobId}, 'ok', NULL,
+            to_jsonb('{"operation":"emit_finding","status_code":200}'::text))`;
+    });
 
     const jobObs = await readJobSkillObservability(
       db as never,

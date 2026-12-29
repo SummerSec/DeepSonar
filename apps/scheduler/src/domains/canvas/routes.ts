@@ -843,7 +843,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
       resourceType: "canvas",
       resourceId: id,
       projectId: canvas.project_id as string,
-      after: convergence,
+      after: { ...convergence },
     });
     return { canvas_id: id, convergence };
   });

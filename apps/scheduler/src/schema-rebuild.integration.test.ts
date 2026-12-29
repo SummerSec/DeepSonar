@@ -754,4 +754,104 @@ if (testDatabaseUrl) {
       await admin.end();
     }
   });
+
+  test("#1976 schema-rebuild preserves legacy stringified audit_logs rows in replica mode and enforces origin object-only JSONB trigger after rebuild", async () => {
+    const admin = postgres(testDatabaseUrl!, { max: 2 });
+    const target = await createDatabase(admin);
+    const db = postgres(target.url, { max: 2 });
+    try {
+      await withReserved(db, (conn) => runMigrations(conn));
+      // 模拟升级前的历史旧库（schema 113 无 audit_logs_enforce_json_object 触发器），写入 #1927 历史字符串化异常行。
+      await db.unsafe("DROP TRIGGER audit_logs_enforce_json_object ON public.audit_logs");
+      await db`UPDATE schema_meta SET version = 113 WHERE id = 'global'`;
+      await db`
+        INSERT INTO audit_logs (actor_type, actor_id, action, resource_type, resource_id, before_json, after_json, result)
+        VALUES
+          ('system', 'scheduler', 'platform_api.operation_called', 'job', 'legacy-after-job', NULL,
+            to_jsonb('{"operation":"emit_fact","status_code":200}'::text), 'ok'),
+          ('system', 'scheduler', 'legacy.before_string', 'job', 'legacy-before-job',
+            to_jsonb('["legacy-before"]'::text), NULL, 'ok'),
+          ('system', 'scheduler', 'legacy.valid_object', 'job', 'legacy-ok-job',
+            ${db.json({ prev: 1 } as never)}, ${db.json({ ok: true } as never)}, 'ok')`;
+
+      await rebuildSchemaOnReservedSession(
+        () => db.reserve() as unknown as Promise<MigrationConnection & { release: () => void | Promise<void> }>,
+        { mode: "apply", force: true, dump: false, keepStaging: false, terminateScheduler: false },
+      );
+
+      const [meta] = await db`SELECT version FROM schema_meta WHERE id = 'global'`;
+      assert.equal(Number(meta.version), SCHEMA_VERSION);
+
+      // 重建后：触发器必须存在且为默认 origin 模式（tgenabled = 'O'，严禁 ENABLE ALWAYS 'A'）
+      const [trig] = await db`
+        SELECT tgenabled FROM pg_trigger
+        WHERE tgrelid = 'public.audit_logs'::regclass
+          AND tgname = 'audit_logs_enforce_json_object'
+          AND NOT tgisinternal`;
+      assert.equal(trig?.tgenabled, "O");
+
+      // 重建后：历史字符串化异常行必须原样保留（不可变历史事实）
+      const rows = await db`
+        SELECT action, resource_id,
+               jsonb_typeof(before_json) AS before_type, before_json,
+               jsonb_typeof(after_json) AS after_type, after_json
+        FROM audit_logs
+        WHERE resource_id IN ('legacy-after-job', 'legacy-before-job', 'legacy-ok-job')
+        ORDER BY resource_id`;
+      assert.equal(rows.length, 3);
+      const byResource = new Map(rows.map((r) => [String(r.resource_id), r]));
+      assert.equal(byResource.get("legacy-after-job")?.after_type, "string");
+      assert.equal(byResource.get("legacy-after-job")?.after_json, '{"operation":"emit_fact","status_code":200}');
+      assert.equal(byResource.get("legacy-before-job")?.before_type, "string");
+      assert.equal(byResource.get("legacy-before-job")?.before_json, '["legacy-before"]');
+      assert.equal(byResource.get("legacy-ok-job")?.before_type, "object");
+      assert.equal(byResource.get("legacy-ok-job")?.after_type, "object");
+
+      // 重建后：默认 origin 会话下写入非 object JSONB（before_json / after_json）均被 23514 拦截
+      for (const badExpr of [
+        `to_jsonb('{"double":"encoded"}'::text)`,
+        `'[1,2,3]'::jsonb`,
+        `'42'::jsonb`,
+        `'true'::jsonb`,
+      ]) {
+        await assert.rejects(
+          () => db.unsafe(`INSERT INTO audit_logs (actor_type, actor_id, action, after_json, result) VALUES ('system', 'scheduler', 'test.bad_after', ${badExpr}, 'ok')`),
+          (err: unknown) => (err as { code?: string } | null)?.code === "23514",
+        );
+        await assert.rejects(
+          () => db.unsafe(`INSERT INTO audit_logs (actor_type, actor_id, action, before_json, result) VALUES ('system', 'scheduler', 'test.bad_before', ${badExpr}, 'ok')`),
+          (err: unknown) => (err as { code?: string } | null)?.code === "23514",
+        );
+      }
+
+      // NULL 与 JSON object 正常放行（含通过 insertAuditLog 传入显式 before: null, after: null）
+      const { insertAuditLog } = await import("./audit.js");
+      const nullWrite = await insertAuditLog(db, {
+        action: "test.explicit_nulls",
+        before: null,
+        after: null,
+      });
+      assert.ok(nullWrite.id);
+      const [nullRow] = await db`
+        SELECT before_json IS NULL AS before_is_null, after_json IS NULL AS after_is_null
+        FROM audit_logs WHERE id = ${nullWrite.id}::bigint`;
+      assert.equal(nullRow?.before_is_null, true);
+      assert.equal(nullRow?.after_is_null, true);
+
+      const objWrite = await insertAuditLog(db, {
+        action: "test.good_object",
+        before: null,
+        after: { status: "ok" },
+      });
+      assert.ok(objWrite.id);
+      const [inserted] = await db`
+        SELECT jsonb_typeof(after_json) AS after_type
+        FROM audit_logs WHERE id = ${objWrite.id}::bigint`;
+      assert.equal(inserted?.after_type, "object");
+    } finally {
+      await db.end();
+      await admin.unsafe(`DROP DATABASE IF EXISTS "${target.name}"`);
+      await admin.end();
+    }
+  });
 }

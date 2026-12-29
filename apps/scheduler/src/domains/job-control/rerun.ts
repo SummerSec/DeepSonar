@@ -1,3 +1,4 @@
+import { insertAuditLog } from "../../audit.js";
 import { lockContinuationBudget } from "./continuation-budget.js";
 import { readRecoveryFacts, recoveryAdmission, RECOVERY_RESUMED_ACTION } from "../job-lifecycle/auto-recovery.js";
 import { revokePtyContinuationConsent } from "../job-lifecycle/pty-continuation-consent.js";
@@ -738,10 +739,22 @@ async function requeueJobInternal(
         FROM jobs j JOIN job_attempts a ON a.job_id=j.id AND a.id=${recoveryAttemptId}
         WHERE j.id=${jobId} AND j.execution_deadline_at>clock_timestamp()`;
       if (!boundary) throw new RecoveryTransitionError(jobId, status, provenance);
-      await tx`INSERT INTO audit_logs (actor_type, actor_id, action, project_id, resource_type, resource_id, result, after_json)
-        VALUES ('system', 'scheduler', ${RECOVERY_RESUMED_ACTION}, ${String(job.project_id)}, 'job', ${jobId}, 'ok',
-          ${tx.json({ schema: "deepsonar.pty-recovery/v1", job_id: jobId, attempt_id: recoveryAttemptId,
-            target_attempt_no: Number(boundary.attempt_no) + 1, deadline: new Date(boundary.execution_deadline_at).toISOString() })})`;
+      await insertAuditLog(tx, {
+        actorType: "system",
+        actorId: "scheduler",
+        action: RECOVERY_RESUMED_ACTION,
+        projectId: String(job.project_id),
+        resourceType: "job",
+        resourceId: jobId,
+        result: "ok",
+        after: {
+          schema: "deepsonar.pty-recovery/v1",
+          job_id: jobId,
+          attempt_id: recoveryAttemptId,
+          target_attempt_no: Number(boundary.attempt_no) + 1,
+          deadline: new Date(boundary.execution_deadline_at).toISOString(),
+        },
+      });
     }
     await tx`SELECT pg_notify('deepsonar_jobs', ${mode})`;
 

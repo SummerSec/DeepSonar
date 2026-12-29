@@ -23,7 +23,7 @@ import { assertGatewayOutputBudget, assertGatewayUnambiguousPolicyJson, gatewayO
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import rateLimit from "@fastify/rate-limit";
-import { audit, recordSystemAudit } from "./audit.js";
+import { audit, insertAuditLog, recordSystemAudit } from "./audit.js";
 import { config } from "./config.js";
 import { jobTokenQuotaExhausted } from "./runtime-knobs.js";
 import {
@@ -448,29 +448,28 @@ export async function mintJobToken(input: {
       expires_at: new Date(Date.now() + ttl * 1000),
     })}
     RETURNING id`;
-  // 铸造记录（无 HTTP 上下文，直接写行；actor = system）
-  await tx`
-    INSERT INTO audit_logs ${sql({
-      actor_type: "system",
-      actor_id: "executor",
-      action: "job_token.mint",
-      project_id: input.projectId,
-      resource_type: "job_token",
-      resource_id: row.id as string,
-      after_json: sql.json({
-        job_id: input.jobId,
-        credential_id: input.credentialId,
-        allowed_models: allowedModels,
-        max_requests: maxRequests,
-        workload,
-        request_total_limit: requestTotalLimit,
-        workload_max_tokens: workloadMaxTokens,
-        expected_provider: expectedProvider,
-        expected_model: expectedModel,
-        expected_route: expectedRoute,
-      } as never),
-      result: "ok",
-    })}`;
+  // 铸造记录（无 HTTP 上下文，直接写行；actor = system，严格复用当前事务 tx）
+  await insertAuditLog(tx, {
+    actorType: "system",
+    actorId: "executor",
+    action: "job_token.mint",
+    projectId: input.projectId,
+    resourceType: "job_token",
+    resourceId: row.id as string,
+    after: {
+      job_id: input.jobId,
+      credential_id: input.credentialId,
+      allowed_models: allowedModels,
+      max_requests: maxRequests,
+      workload,
+      request_total_limit: requestTotalLimit,
+      workload_max_tokens: workloadMaxTokens,
+      expected_provider: expectedProvider,
+      expected_model: expectedModel,
+      expected_route: expectedRoute,
+    },
+    result: "ok",
+  });
   return { plaintext, id: row.id as string };
   });
 }
@@ -1968,7 +1967,7 @@ async function auditGateway(
     resourceId?: string | null;
     result?: "ok" | "denied" | "error";
     errorCode?: string | null;
-    after?: unknown;
+    after?: Record<string, unknown> | null;
   },
 ): Promise<void> {
   await audit(req, {

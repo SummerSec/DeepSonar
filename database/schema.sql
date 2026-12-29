@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 113);
+INSERT INTO schema_meta (id, version) VALUES ('global', 114);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2009,6 +2009,26 @@ $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER audit_logs_no_update BEFORE UPDATE OR DELETE ON audit_logs
   FOR EACH ROW EXECUTE FUNCTION audit_logs_append_only();
+
+-- #1976 运行时（origin 模式）强制 before_json / after_json 仅接受 NULL 或 JSON 对象，
+-- 防止双编码字符串落库；保持默认 origin 触发器（严禁 ENABLE ALWAYS），以便 schema-rebuild
+-- 在 session_replication_role = replica 下原样保留不可变历史畸形行（#1927）。
+CREATE OR REPLACE FUNCTION audit_logs_enforce_json_object() RETURNS trigger AS $$
+BEGIN
+  IF NEW.before_json IS NOT NULL AND jsonb_typeof(NEW.before_json) <> 'object' THEN
+    RAISE EXCEPTION 'audit_logs.before_json must be a JSON object or NULL, got %', jsonb_typeof(NEW.before_json)
+      USING ERRCODE = '23514';
+  END IF;
+  IF NEW.after_json IS NOT NULL AND jsonb_typeof(NEW.after_json) <> 'object' THEN
+    RAISE EXCEPTION 'audit_logs.after_json must be a JSON object or NULL, got %', jsonb_typeof(NEW.after_json)
+      USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER audit_logs_enforce_json_object BEFORE INSERT ON audit_logs
+  FOR EACH ROW EXECUTE FUNCTION audit_logs_enforce_json_object();
 
 -- 可信运行时镜像目录。产品身份与不可变版本分离；第三方版本先隔离后准入。
 CREATE TABLE runtime_images (

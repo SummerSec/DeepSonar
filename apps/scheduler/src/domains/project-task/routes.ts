@@ -424,7 +424,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       resourceType: "project",
       resourceId: id,
       projectId: id,
-      after: body as unknown,
+      after: body,
     });
     return project;
   });
