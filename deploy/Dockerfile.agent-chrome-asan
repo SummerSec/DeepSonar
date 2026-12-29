@@ -63,6 +63,38 @@ RUN set -eux; \
   test -n "$chrome_bin"; \
   chrome_dir="$(dirname "$chrome_bin")"; \
   mv "$chrome_dir"/* /opt/chromium-asan/; \
+  rm -rf \
+    /opt/chromium-asan/content_shell \
+    /opt/chromium-asan/content_shell.pak \
+    /opt/chromium-asan/code_cache_generator \
+    /opt/chromium-asan/pdfium_test \
+    /opt/chromium-asan/d8 \
+    /opt/chromium-asan/filter_fuzz_stub \
+    /opt/chromium-asan/libVkLayer_khronos_validation.so \
+    /opt/chromium-asan/libtest_trace_processor.so \
+    /opt/chromium-asan/generate_colors_info \
+    /opt/chromium-asan/make_top_domain_list_variables \
+    /opt/chromium-asan/top_domain_generator \
+    /opt/chromium-asan/country_native_names_generator \
+    /opt/chromium-asan/character_data_generator \
+    /opt/chromium-asan/transport_security_state_generator \
+    /opt/chromium-asan/generate_fontconfig_caches \
+    /opt/chromium-asan/signer_set_tool \
+    /opt/chromium-asan/root_store_tool \
+    /opt/chromium-asan/protoc \
+    /opt/chromium-asan/protoc-gen-js \
+    /opt/chromium-asan/protozero_plugin \
+    /opt/chromium-asan/cppgen_plugin \
+    /opt/chromium-asan/ipc_plugin \
+    /opt/chromium-asan/proto_extras_plugin \
+    /opt/chromium-asan/protozero_descriptor_diff \
+    /opt/chromium-asan/flatc \
+    /opt/chromium-asan/brotli \
+    /opt/chromium-asan/cxxbridge \
+    /opt/chromium-asan/ui_test.pak \
+    /opt/chromium-asan/local_rustc_sysroot \
+    /opt/chromium-asan/prebuilt_rustc_sysroot \
+    /opt/chromium-asan/test_fonts; \
   chmod 0755 /opt/chromium-asan/chrome; \
   rm -rf /tmp/chromium-asan-extract; \
   missing_libs="$(ldd /opt/chromium-asan/chrome | grep 'not found' || true)"; \
@@ -109,7 +141,6 @@ ENV IS_SANDBOX=1 \
 WORKDIR /workspace
 RUN /opt/deepsonar/bin/chrome-asan-env.sh --check
 
-FROM scratch
 LABEL io.deepsonar.contract="deepsonar.runtime.contract/v1" \
       io.deepsonar.toolset="chrome-asan" \
       io.deepsonar.image-key="deepsonar-chrome-asan" \
@@ -120,12 +151,7 @@ LABEL io.deepsonar.contract="deepsonar.runtime.contract/v1" \
       org.opencontainers.image.source="https://github.com/SummerSec/DeepSonar" \
       org.opencontainers.image.documentation="https://github.com/SummerSec/DeepSonar/blob/main/docs/RELEASE_RUNTIME_IMAGES.md" \
       org.opencontainers.image.licenses="LicenseRef-DeepSonar-Proprietary"
-ENV IS_SANDBOX=1 \
-    CHROME_ASAN_BIN=/opt/chromium-asan/chrome \
-    ASAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer \
-    ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:symbolize=1 \
-    PATH=/opt/deepsonar/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-COPY --from=runtime-rootfs / /
+ENTRYPOINT []
 WORKDIR /workspace
 USER deepsonar
 CMD ["sleep", "infinity"]

@@ -886,7 +886,7 @@ jobs:
   chrome-images:
     needs: [base-image, chrome-image-builds, chrome-fuzz-arm64-smoke]
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

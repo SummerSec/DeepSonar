@@ -280,6 +280,7 @@ the consistency gate:
   - 容器运行限制：沙箱内存至少 `4096 MiB`（推荐 `4096–8192 MiB`），通过包装脚本 `/opt/deepsonar/bin/chromium-asan` 启动时默认附加 `--headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage`。
   - 平台限制：当前上游预编译归档与 Dockerfile 仅支持 `linux/amd64`；`arm64` 构建会 fail closed。
   - 压缩包预算常量定义见 `agent-harness/chrome-asan-runtime.json`。
+  - 构建期裁剪仅用于编译或独立测试的超大产物（`content_shell`、`code_cache_generator`、`pdfium_test`、`d8`、`*_generator`、`protoc*`、`local_rustc_sysroot`、`prebuilt_rustc_sysroot`、`test_fonts` 等）并保留 `deepsonar-base` 共享分层（不再用 `FROM scratch` 压扁为单层），避免跨仓复制超时。
 
 - Chromium `151.0.7922.71-1~deb12u1` is installed from Debian bookworm-security
   snapshot packages. The amd64 and arm64 package URLs, sizes, and SHA-256
