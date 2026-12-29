@@ -845,7 +845,31 @@ if (!testDatabaseUrl) {
             ${sql.json({ kind: "verification_blocker", finding_id: opFindingId } as never)}
           )`;
 
-        const snapshot = await readFindingVerificationSnapshot(opFindingId);
+        let markLocked!: () => void;
+        let releaseLock!: () => void;
+        const lockedReady = new Promise<void>((resolve) => { markLocked = resolve; });
+        const lockReleased = new Promise<void>((resolve) => { releaseLock = resolve; });
+        const lockHolder = sql.begin(async (tx) => {
+          await tx`SELECT id FROM canvases WHERE id = ${opCanvasId} FOR UPDATE`;
+          await tx`SELECT id FROM findings WHERE id = ${opFindingId}::uuid FOR UPDATE`;
+          markLocked();
+          await lockReleased;
+        });
+        let snapshot: Awaited<ReturnType<typeof readFindingVerificationSnapshot>>;
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await lockedReady;
+          snapshot = await Promise.race([
+            readFindingVerificationSnapshot(opFindingId),
+            new Promise<never>((_, reject) => {
+              timeoutId = setTimeout(() => reject(new Error("readFindingVerificationSnapshot blocked by FOR UPDATE locks")), 2000);
+            }),
+          ]);
+        } finally {
+          if (timeoutId !== undefined) clearTimeout(timeoutId);
+          releaseLock();
+          await lockHolder;
+        }
         assert.ok(snapshot?.control);
         assert.equal(snapshot.control.verify_status, "needs_human");
 

@@ -227,7 +227,7 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | --- | --- | --- | --- |
 | GET | /findings | findings:read | Finding 列表；`?project_id=` / `?canvas_id=`；未分页窗口 500 条 |
 | GET | /projects/:id/findings/summary | findings:read | 项目风险聚合（严重度 / verify_status / disposition / 来源任务）；可选 `?canvas_id=` |
-| GET | /findings/:id | findings:read | Finding 详情、验证 Jobs、来源事件、评论、链接、验证轮次和 trace |
+| GET | /findings/:id | findings:read | Finding 详情、验证 Jobs、来源事件、评论、链接、验证轮次和 trace；可选 `?view=full\|trace`（缺省或 `full` 返回完整详情；`trace` 仅返回 `{ trace }` 且不加载其余详情字段；非法值返回 400 `INVALID_FINDING_VIEW`） |
 | GET | /findings/:id/duplicates | findings:read | 同项目跨 canvas 重复候选（fingerprint 精确 / location 双向前缀 / 同 canvas cluster），逐条 `match_reason`；`limit` 1–200；显式跨项目 `project_id` 返回 403 `CROSS_PROJECT_DUPLICATE_QUERY` |
 | POST | /findings/:id/verify | jobs:control | 人工强制创建下一轮 Scheduler Verify；可选 `{reason?}`，仍受活动任务、轮次和深度护栏约束 |
 | POST | /findings/:id/vulnology/override | admin | 平台管理员记录 Finding 的 Vulnology 形式化验证复核备注（普通 `findings:write` 返 403）；必填 `{reason, subject_revision}`（修订版缺失或不匹配返 409）。仅同事务写内部复核备注与 `finding.vulnology.override` 审计，绝不清除 `blocking` 或绕过自动形式化/完整性门禁，不伪造 `formal_verified=true`，不改写历史轮次或 `verify_status`，且导出报告不披露内部操作人标识或备注正文 |

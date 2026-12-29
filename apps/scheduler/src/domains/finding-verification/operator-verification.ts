@@ -12,12 +12,19 @@ import type { VulnologyGateStatus, VulnologyOverrideRecord } from "../../vulnolo
 import { redactJobHumanRequestText } from "../job-control/job-human-request.js";
 import { strictUnsettledEffectConditionSql } from "../job-attempt/effect-status-predicates.js";
 
-/** 调用方已持有同 scope Canvas/Finding 锁，状态和轮次必须一起读取。 */
-async function readVerificationControl(db: typeof sql, finding: Record<string, unknown>): Promise<FindingVerificationControl> {
+/** 在同一只读快照事务（REPEATABLE READ READ ONLY）或已持锁写事务中一致读取状态与轮次。 */
+async function readVerificationControl(
+  db: typeof sql,
+  finding: Record<string, unknown>,
+  canvasId?: string | null,
+): Promise<FindingVerificationControl> {
   const [latest] = await db`
     SELECT id FROM finding_verification_rounds WHERE finding_id = ${String(finding.id)}
     ORDER BY attempt DESC LIMIT 1`;
-  const evidence = await collectEvidenceSnapshot(db, String(finding.id), String(finding.job_id));
+  const resolvedCanvasId = canvasId !== undefined
+    ? canvasId
+    : (finding.canvas_id ? String(finding.canvas_id) : null);
+  const evidence = await collectEvidenceSnapshot(db, String(finding.id), String(finding.job_id), resolvedCanvasId);
   return {
     verify_status: String(finding.verify_status),
     subject_revision: resolveFindingSubjectRevision(finding, factFirstRecordsFromSnapshot(evidence)),
@@ -26,14 +33,8 @@ async function readVerificationControl(db: typeof sql, finding: Record<string, u
 }
 
 export async function readFindingVerificationSnapshot(id: string) {
-  return sql.begin(async (transaction) => {
+  return sql.begin("ISOLATION LEVEL REPEATABLE READ READ ONLY", async (transaction) => {
     const tx = asSqlExecutor(transaction);
-    const [origin] = await tx`
-      SELECT j.canvas_id FROM findings f JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
-      WHERE f.id = ${id}`;
-    if (!origin) return null;
-    const canvasId = origin.canvas_id ? String(origin.canvas_id) : null;
-    if (canvasId && !(await lockCanvasForConvergence(tx, canvasId))) return null;
     const [finding] = await tx`
       SELECT f.*, p.name AS project_name, j.canvas_id, j.type AS source_job_type,
         j.status AS source_job_status, c.title AS canvas_title,
@@ -42,9 +43,10 @@ export async function readFindingVerificationSnapshot(id: string) {
       FROM findings f JOIN projects p ON p.id = f.project_id
       JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
       LEFT JOIN canvases c ON c.id = j.canvas_id AND c.project_id = f.project_id
-      WHERE f.id = ${id} AND j.canvas_id IS NOT DISTINCT FROM ${canvasId}::text FOR UPDATE OF f`;
+      WHERE f.id = ${id}`;
     if (!finding) return null;
-    return { finding, control: canvasId ? await readVerificationControl(tx, finding) : null };
+    const canvasId = finding.canvas_id ? String(finding.canvas_id) : null;
+    return { finding, control: canvasId ? await readVerificationControl(tx, finding, canvasId) : null };
   });
 }
 

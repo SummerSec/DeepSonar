@@ -106,8 +106,8 @@ export async function loadProjectFindingsSummary(
   // One statement/snapshot for all buckets, including during concurrent writes.
   const rows = await sql`
     WITH matching AS MATERIALIZED (
-      SELECT f.*, j.canvas_id, c.title AS canvas_title,
-             r.dedupe_cluster_id
+      SELECT f.severity, f.verify_status, f.disposition, f.profile, f.fingerprint,
+             j.canvas_id, c.title AS canvas_title, r.dedupe_cluster_id
       FROM findings f
       JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
       JOIN canvases c ON c.id = j.canvas_id AND c.project_id = f.project_id

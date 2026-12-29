@@ -188,7 +188,7 @@ test("#1761 canvas list/detail/summary/delta SQL projections compute has_running
     "utf8",
   );
   const matches = routesSource.match(
-    /EXISTS\s*\(\s*SELECT 1 FROM jobs j\s+WHERE j\.canvas_id = (?:c|canvases)\.id AND j\.status = 'running'\s*\)\s+AS has_running_job/gu,
+    /(?:EXISTS\s*\(\s*SELECT 1 FROM jobs j\s+WHERE j\.canvas_id = (?:c|canvases)\.id AND j\.status = 'running'\s*\)|COALESCE\s*\(\s*BOOL_OR\s*\(\s*j\.status = 'running'\s*\)\s*,\s*false\s*\))\s+AS has_running_job/gu,
   );
   assert.equal(matches?.length, 4, "list/detail/summary/delta 四处画布只读查询均须严格按 status='running' 投影 has_running_job");
 });

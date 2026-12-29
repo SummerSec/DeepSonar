@@ -292,16 +292,17 @@ export function buildEvidenceSnapshot(
 export async function collectEvidenceSnapshot(
   tx: Tx, findingId: string, originJobId: string | null, canvasId?: string | null,
 ): Promise<EvidenceSnapshot> {
+  const rawCanvasId = canvasId !== undefined ? canvasId : originJobId ? (await tx`SELECT canvas_id FROM jobs WHERE id = ${originJobId}`)[0]?.canvas_id : null;
+  const resolvedCanvasId = typeof rawCanvasId === "string" && rawCanvasId.trim() ? rawCanvasId.trim() : null;
   const nodes = await tx`
     SELECT n.id, n.job_id, n.body_json, n.title, j.type AS job_type, j.status AS job_status
     FROM canvas_nodes n
     JOIN jobs j ON j.id = n.job_id
     WHERE n.node_type = 'fact'
-      ${canvasId ? tx`AND n.canvas_id = ${canvasId}` : tx``}
       AND n.body_json ? 'verification'
       AND n.body_json->'verification'->>'finding_id' = ${findingId}
-      AND j.status = ANY(${["succeeded", "failed", "timeout", "orphan", "cancelled"] as unknown as string[]})`;
-
+      AND j.status = ANY(${["succeeded", "failed", "timeout", "orphan", "cancelled"] as unknown as string[]})
+      ${resolvedCanvasId !== null ? tx`AND n.canvas_id = ${resolvedCanvasId}` : tx``}`;
   const snapshot = buildEvidenceSnapshot(nodes as unknown as EvidenceNodeRow[], originJobId);
   snapshot.facts = factFirstRecordsFromNodes(nodes as unknown as EvidenceNodeRow[]);
   return snapshot;
@@ -520,7 +521,7 @@ export async function createVerifyRound(
     LIMIT 1`;
   if (active.length > 0) return null;
 
-  const evidence = await collectEvidenceSnapshot(tx, findingId, (opts.finding.job_id as string) ?? null);
+  const evidence = await collectEvidenceSnapshot(tx, findingId, (opts.finding.job_id as string) ?? null, opts.canvasId);
   const signature = evidenceSignature(evidence);
   const existingRequirements = (openRound?.requirements_json ?? {}) as Record<string, unknown>;
   // Any open round without a runnable Job is scheduler-owned state that must
@@ -1038,7 +1039,7 @@ export async function closeVerifyRound(
   }
 
   const originJobId = (finding.job_id as string) ?? null;
-  const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId);
+  const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId, (job.canvas_id as string | null) ?? null);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (opts.jobStatus === "succeeded" && strategy.ok && String(opts.proposedVerdict ?? "").toLowerCase() === "confirmed") {
     await applyVulnologyInVerifyTx(tx, {
@@ -1284,7 +1285,7 @@ export async function maybeReverifyAfterFollowup(
   if (activeVerify.length > 0) return;
 
   const originJobId = (finding.job_id as string) ?? null;
-  const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId);
+  const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId, (job.canvas_id as string | null) ?? null);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (strategy.ok) {
     await applyVulnologyInVerifyTx(tx, {

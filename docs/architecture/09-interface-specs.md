@@ -236,6 +236,7 @@ Web 将选中的首日零点和末日次日零点分别按浏览器本地时区�
 - 请求体可带 `evidence_refs`（≤10 个 UUID），须指向当前项目已存在的 `artifact_evidence`，否则返 400 `EVIDENCE_REF_NOT_FOUND`；合并去重在同条 `UPDATE` 内基于最新行完成，并发追加均保留，审计与处置同事务提交（审计失败整体回滚）。
 - 审计 `finding.disposition` 的 `before` 取自事务内 `FOR UPDATE` 行，`after` 显式写 `disposition_source: "human"`、备注与证据引用。
 - `GET /findings/:id` 新增可选 `disposition_history[]`（仅在调用方具备 `tasks:read` 时返回并解析证据）：取自 append-only 的最近 10 次 `finding.disposition` 审计，含 `disposition`/`by`/`at`/`note` 及该次追加的证据目标（`evidence_id`/`artifact_id`/`job_id`/`canvas_id`/`statement`/`kind`，不下发原始 `uri`）。无 `tasks:read` 时整段省略 `disposition_history`，并从旧字段 `evidence_refs_json` 摘除人工追加的证据引用（其余引用按兼容口径保留）。前端详情「状态」区消费该历史实现逐次展示与来源画布跳转。
+- `GET /findings/:id` 支持可选 `?view=full|trace`（#1974，见 [finding-trace.integration.test.ts](../../apps/scheduler/src/finding-trace.integration.test.ts)）：缺省或 `full` 返回完整详情；`trace` 仅返回 `{ trace }`，非法值返回 `400 INVALID_FINDING_VIEW`。两种视图在进入处理器前均执行相同的 `findings:read` 与项目隔离校验。
 
 ### 人工结束技术验证（#1133）
 
