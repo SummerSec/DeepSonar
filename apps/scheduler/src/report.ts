@@ -1450,7 +1450,7 @@ export async function maybeDispatchReport(
 import { finalizeFindingReportOpenUI, finalizeTaskReportOpenUI } from "./report-openui.js";
 type ReportResult = { summary?: string | null; markdown?: string | null; openui?: string | null; error?: string | null; failed?: boolean; reportCitations?: ReportAssetCitation[] };
 
-async function finalizeFindingReportJob(
+export async function finalizeFindingReportJob(
   tx: Tx,
   job: Record<string, unknown>,
   opts: ReportResult,
@@ -1512,6 +1512,7 @@ async function finalizeFindingReportJob(
       profile: input.finding.profile,
       category: input.finding.category,
       scoring: input.finding.scoring,
+      formal_verification: input.finding.formal_verification ?? null,
       verification_attempts: input.verification_rounds.length,
       report_version: input.report_version,
       frozen_at: input.frozen_at,
