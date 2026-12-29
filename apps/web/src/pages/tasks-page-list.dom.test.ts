@@ -766,7 +766,7 @@ test("#1747 旧书签 /tasks?view=automation 选定日期后触发项目目标�
           round_number: 1,
           revision: 1,
           goal_text: "持续巡检登录链路",
-          max_dispatch_per_wake: 1,
+          max_concurrent_tasks: 1,
           status: "active" as const,
           autopilot_enabled: true,
           sleep_reason_code: null,
@@ -1136,9 +1136,9 @@ test("#1918 任务卡仅在 open_human_request_count > 0 时显示「待人工�
 
 test("空态点击开启目标驱动后提交 saveGoal 并触发 ProjectGoalBar 刷新", async () => {
   const { goalAutopilotApi } = await import("../components/goal-autopilot/goal-autopilot-api.js");
-  const saved: Array<{ projectId: string; body: { goal_text: string; max_dispatch_per_wake?: number } }> = [];
+  const saved: Array<{ projectId: string; body: { goal_text: string; max_concurrent_tasks?: number } }> = [];
   let getCalls = 0;
-  const saveMock = mock.method(goalAutopilotApi, "saveGoal", async (projectId: string, body: { goal_text: string; max_dispatch_per_wake?: number }) => {
+  const saveMock = mock.method(goalAutopilotApi, "saveGoal", async (projectId: string, body: { goal_text: string; max_concurrent_tasks?: number }) => {
     saved.push({ projectId, body });
     return {
       view_omitted: true as const,

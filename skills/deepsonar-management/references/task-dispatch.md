@@ -20,7 +20,7 @@
 
 - 支持多行 Markdown/纯文本（1–4000 字符），长目标推荐通过 `--goal @goal.md` 提交，不要在命令行拼接超长转义字符串。
 - 必须写明可判定的验收口径、资产范围与排除项；严禁写入明文密码、Token 或 Cookie。
-- `--max-dispatch` 范围 `1–5`（首次默认 `1`），仅控制单次唤醒最大提案数，不得替代项目并发上限。
+- `--max-concurrent-tasks` 范围 `1–5`（首次默认 `1`），控制目标驱动同时运行的任务（画布）上限，与项目/全局 Agent 并发上限 `maxConcurrentJobs` / `maxJobsPerProject` 解耦。
 - 生命周期操作：用 `goal get <projectId>` 查看当前轮次、评估结果与（具备 `findings:read` 时的）`findings_summary` / `recent_confirmed_findings`；用 `goal state <projectId> --action pause|resume|recheck` 暂停/恢复/重评（暂停不影响在途任务）；用 `goal message <projectId> --body @reply.md` 补充人工指引（开启态下会触发 `human_replied` 唤醒重评）。
 - 上一轮已达成或需要切换目标方向时，使用 `goal new-round <projectId>` 开启新一轮并保留历史轮次只读。
 

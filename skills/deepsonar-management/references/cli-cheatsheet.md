@@ -42,8 +42,8 @@ python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" tasks retry <canvasId>
 
 ```bash
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal get <projectId>
-python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal set <projectId> --goal @goal.md --max-dispatch 2
-python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal new-round <projectId> --goal "第二轮目标" --max-dispatch 2
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal set <projectId> --goal @goal.md --max-concurrent-tasks 2
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal new-round <projectId> --goal "第二轮目标" --max-concurrent-tasks 2
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal state <projectId> --action pause|resume|recheck
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal message <projectId> --body @reply.md [--message-id <id>] [--round-id <id>]
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" delivery summary [<projectId>] [--batch <id>] [--baseline-status <status>] [--verdict <verdict>] [--search <kw>] [--limit 50]

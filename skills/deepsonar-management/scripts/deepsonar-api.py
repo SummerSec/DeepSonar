@@ -300,8 +300,8 @@ def _tasks_update(pos, f):
 
 def _goal_payload(f) -> dict:
     body: dict = {"goal_text": _read_text_arg(f.get("goal"), "--goal")}
-    if f.get("max-dispatch") is not None:
-        body["max_dispatch_per_wake"] = _parse_int_range(f["max-dispatch"], "--max-dispatch", 1, 5)
+    if f.get("max-concurrent-tasks") is not None:
+        body["max_concurrent_tasks"] = _parse_int_range(f["max-concurrent-tasks"], "--max-concurrent-tasks", 1, 5)
     return body
 
 

@@ -1080,8 +1080,25 @@ async function maintenanceWorkerRollback(t, scenario) {
   assert.equal(workerCalls.some(args => args.includes("stop")), false);
   await assert.rejects(stat(join(directory, ".upgrade", `identity-${GEN}.json`)), { code: "ENOENT" });
   preflightUnavailable = false;
-  await io.prepareIdentity(state);
+  if (failedPull) {
+    // #1977: remote worker image pull failures must block in prepareIdentity BEFORE pause/fence!
+    await assert.rejects(io.prepareIdentity(state), /remote target pull failed/);
+    assert.equal(claimsPaused, false);
+    assert.ok(workerRows.every(row => row.State.Running));
+    assert.equal(workerCalls.some(args => args.includes("stop")), false);
+    // Now allow pre-stop prepareIdentity to succeed, then simulate cache eviction before startPreparing to keep #1695 mid-prepare rollback coverage.
+    const deferredFailedPull = failedPull;
+    failedPull = null;
+    await io.prepareIdentity(state);
+    workerCached.delete(deferredFailedPull);
+    failedPull = deferredFailedPull;
+  } else {
+    await io.prepareIdentity(state);
+  }
   assert.deepEqual(inspectedTargets, [TARGET_OS]);
+  assert.ok(workerCalls.some(args => args[0] === "pull" && args[1] === TARGET_OS), "prepareIdentity must pre-pull opensandbox/server on worker before fence");
+  assert.ok(workerCalls.some(args => args[0] === "pull" && args[1] === TARGET_EXECD), "prepareIdentity must pre-pull opensandbox/execd on worker before fence");
+  assert.ok(workerCalls.some(args => args[0] === "pull" && args[1] === TARGET_EGRESS), "prepareIdentity must pre-pull opensandbox/egress on worker before fence");
   const saved = JSON.parse(await readFile(join(directory, ".upgrade", `identity-${GEN}.json`), "utf8"));
   rollbackRole = saved.rollbackRuntime.role;
   assert.equal(saved.opensandbox.workerSourceExecdImages["worker-1"], WORKER_ACTUAL_EXECD);
@@ -1162,3 +1179,23 @@ async function maintenanceWorkerRollback(t, scenario) {
   assert.equal(workerRows.find(row => row.Config.Labels["com.docker.compose.service"] === "opensandbox").Config.Image, workerSourceOS);
   if (volume) assert.deepEqual(await readFile(volume.db), volume.original);
 }
+
+test("#1977 prepullWorkerImages pulls server, execd, and egress before stopping containers", async () => {
+  const f = await fixture("worker");
+  try {
+    const serverRef = `docker.io/opensandbox/server@sha256:${"a".repeat(64)}`;
+    const execdRef = `docker.io/opensandbox/execd@sha256:${"b".repeat(64)}`;
+    const egressRef = `ghcr.io/summersec/deepsonar-egress@sha256:${"c".repeat(64)}`;
+    const res = await f.runner.prepullWorkerImages({
+      id: "fixture",
+      generation,
+      opensandboxImage: serverRef,
+      opensandboxExecdImage: execdRef,
+      opensandboxEgressImage: egressRef,
+    });
+    assert.deepEqual(res.images, [serverRef, execdRef, egressRef]);
+    assert.equal(f.calls.some(args => args.includes("stop")), false);
+  } finally {
+    await f.cleanup();
+  }
+});

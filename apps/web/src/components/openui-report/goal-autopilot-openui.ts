@@ -54,13 +54,13 @@ function buildMetricsList(data: ProjectGoalAutopilotResponse): string[] {
       serializeMetric("已确认原始数", String(fs.confirmed_raw_count), fs.confirmed_raw_count > 0 ? "info" : "neutral"),
       serializeMetric("待验证", String(fs.pending_or_verifying_count), fs.pending_or_verifying_count > 0 ? "warn" : "neutral"),
       serializeMetric("待人工", String(fs.needs_human_count + data.slots.waiting_human_count), fs.needs_human_count + data.slots.waiting_human_count > 0 ? "warn" : "neutral"),
-      serializeMetric("槽位占用", `${data.slots.occupied_slots}/${data.slots.project_limit}`, data.slots.occupied_slots >= data.slots.project_limit ? "warn" : "info"),
+      serializeMetric("在途任务", `${data.slots.occupied_slots}/${data.slots.project_limit}`, data.slots.occupied_slots >= data.slots.project_limit ? "warn" : "info"),
       serializeMetric("运行中", String(data.slots.running_count), data.slots.running_count > 0 ? "info" : "neutral"),
     ];
   }
   return [
-    serializeMetric("槽位占用", `${data.slots.occupied_slots}/${data.slots.project_limit}`, data.slots.occupied_slots >= data.slots.project_limit ? "warn" : "info"),
-    serializeMetric("空闲槽位", String(data.slots.free_slots), data.slots.free_slots > 0 ? "success" : "neutral"),
+    serializeMetric("在途任务", `${data.slots.occupied_slots}/${data.slots.project_limit}`, data.slots.occupied_slots >= data.slots.project_limit ? "warn" : "info"),
+    serializeMetric("可补位", String(data.slots.free_slots), data.slots.free_slots > 0 ? "success" : "neutral"),
     serializeMetric("运行中", String(data.slots.running_count), data.slots.running_count > 0 ? "info" : "neutral"),
     serializeMetric("待人工", String(data.slots.waiting_human_count), data.slots.waiting_human_count > 0 ? "warn" : "neutral"),
     serializeMetric("已完成", String(data.slots.completed_count), data.slots.completed_count > 0 ? "success" : "neutral"),
@@ -100,7 +100,7 @@ export function buildGoalAutopilotMarkdown(data: ProjectGoalAutopilotResponse): 
     `# ${round ? `第 ${round.round_number} 轮项目目标推进简报` : "项目目标推进简报"}`,
     "",
     `- **当前状态**：${modeLabel}`,
-    `- **并发槽位**：${data.slots.occupied_slots} / ${data.slots.project_limit}（空闲 ${data.slots.free_slots}）`,
+    `- **在途任务**：${data.slots.occupied_slots} / ${data.slots.project_limit}（可补位 ${data.slots.free_slots}）`,
     `- **任务计数**：运行中 ${data.slots.running_count} · 待人工 ${data.slots.waiting_human_count} · 已完成 ${data.slots.completed_count} · 失败 ${data.slots.failed_count}`,
   ];
   if (fs) {
@@ -257,7 +257,7 @@ function buildSourceWithLimits(
 
   const title = round ? `第 ${round.round_number} 轮项目目标推进简报` : "项目目标推进简报";
   const subtitle = round
-    ? `修订 v${round.revision} · ${modeLabel} · 每次最多派发 ${round.max_dispatch_per_wake} 项`
+    ? `修订 v${round.revision} · ${modeLabel} · 并发任务上限 ${round.max_concurrent_tasks} 项`
     : modeLabel;
   const execSummary = round
     ? truncateOpenUIText(round.goal_text, 240)
@@ -296,7 +296,7 @@ export function buildGoalEvaluationMarkdown(
     );
   } else {
     lines.push(
-      `- **槽位**：${data.slots.occupied_slots}/${data.slots.project_limit} · 运行中 ${data.slots.running_count} · 已完成 ${data.slots.completed_count}`,
+      `- **在途任务**：${data.slots.occupied_slots}/${data.slots.project_limit} · 运行中 ${data.slots.running_count} · 已完成 ${data.slots.completed_count}`,
     );
   }
   if (detailText) {

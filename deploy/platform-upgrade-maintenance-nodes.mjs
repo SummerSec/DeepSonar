@@ -26,6 +26,21 @@ export function maintenanceNodes({inventory, registeredWorkerIds, transport, run
       }
       return results;
     },
+    async prepullWorkerImages({generation, opensandboxImage, opensandboxExecdImage, opensandboxEgressImage}) {
+      const results = {};
+      for (const node of runner.nodes) {
+        if (node.kind === 'worker') {
+          results[node.id] = await runner.prepullWorkerImages({
+            id: node.id,
+            generation,
+            ...(opensandboxImage ? {opensandboxImage} : {}),
+            ...(opensandboxExecdImage ? {opensandboxExecdImage} : {}),
+            ...(opensandboxEgressImage ? {opensandboxEgressImage} : {}),
+          });
+        }
+      }
+      return results;
+    },
     async prepare({
       generation, target, values, saved,
       opensandboxImage, opensandboxImagesByNode,
