@@ -33,10 +33,12 @@ export const CLASSIFIER_STATUSES = Object.freeze({
 //  - `docs/DEPRECATIONS.md` is intentionally EXCLUDED because
 //    `agent-harness/retired-runtime-cleanup.test.mjs` extracts its SQL cleanup
 //    snippet and executes it against PostgreSQL in `gate-db-domain`.
-//  - `.agents/skills/architecture-doc-sync/SKILL.md` is a repo-dev-only
-//    documentation skill checked by `docs-freshness` with zero build/runtime
-//    consumers and is explicitly allowlisted; other `.agents/skills/**` stay
-//    excluded so new agent skills fail closed until reviewed.
+//  - `.agents/skills/architecture-doc-sync/SKILL.md` and
+//    `.agents/skills/typescript-best-practices/{SKILL.md,references/patterns.md}`
+//    are repo-dev-only skills checked by `docs-freshness` with zero
+//    build/runtime consumers and are explicitly allowlisted; other
+//    `.agents/skills/**` stay excluded so new agent skills fail closed until
+//    reviewed.
 //  - `skills/**`, other `.agents/skills/**`, `docs/brand/**`, `docs/evidence/**`,
 //    `agent-harness/**`, `database/README.md`, and `deploy/*.md` stay excluded.
 //  - Three reviewed single-level directories (`docs/superpowers/plans/`,
@@ -51,6 +53,8 @@ export const CLASSIFIER_STATUSES = Object.freeze({
 //    non-100644 blob mode still fail closed before any allowlist entry is consulted.
 export const DOCS_ONLY_PATHS = Object.freeze([
   ".agents/skills/architecture-doc-sync/SKILL.md",
+  ".agents/skills/typescript-best-practices/SKILL.md",
+  ".agents/skills/typescript-best-practices/references/patterns.md",
   "AGENTS.md",
   "CHANGELOG.md",
   "DESIGN.md",
