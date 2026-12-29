@@ -2,6 +2,7 @@ import { evaluateGoalReviewBinding, loadGoalReviewBindingContext, planGoalReview
 import { criterionEvidenceBudget } from "./criterion-evidence.js";
 import { randomUUID } from "node:crypto";
 import type { FastifyRequest } from "fastify";
+import { insertAuditLog } from "../../audit.js";
 import type { sql } from "../../db.js";
 import { readPlanAudit } from "./application.js";
 import { contentSha256, planCriteria, PLAN_BINDING_ACTION, StoredPlanCriterionBinding, PlanCriterionBindingRequest } from "./criterion-model.js";
@@ -64,11 +65,16 @@ export async function attestPlanCriterion(
     source: { ...source.source, attempt_id: source.source.attempt_id, event_id: source.source.event_id },
   });
   // Mandatory append-only audit and Fact trust update commit together; failure rolls back both.
-  await db`INSERT INTO audit_logs ${db({
-    actor_type: req.actor?.type ?? "anonymous", actor_id: req.actor?.name ?? "anonymous",
-    action: PLAN_BINDING_ACTION, project_id: projectId, resource_type: "canvas_fact", resource_id: factId,
-    request_id: req.id, result: "ok",
-    before_json: previous.success ? db.json({ binding_id: previous.data.binding_id }) : null,
-    after_json: db.json(binding as never),
-  })}`;
+  await insertAuditLog(db, {
+    actorType: req.actor?.type ?? "anonymous",
+    actorId: req.actor?.name ?? "anonymous",
+    action: PLAN_BINDING_ACTION,
+    projectId,
+    resourceType: "canvas_fact",
+    resourceId: factId,
+    requestId: req.id,
+    result: "ok",
+    before: previous.success ? { binding_id: previous.data.binding_id } : null,
+    after: binding,
+  });
 }

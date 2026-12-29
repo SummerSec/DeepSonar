@@ -666,3 +666,99 @@ test("依赖新鲜度 CLI --strict 对缺文件/解析失败/空报告必须失�
     rmSync(temp, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// 6. #1976 audit_logs 统一写入封装、禁止双编码 JSONB SQL 强转与 origin 触发器守卫
+// ---------------------------------------------------------------------------
+const AUDIT_LOGS_DIRECT_INSERT_RE = /\bINSERT\s+INTO\s+(?:public\.)?audit_logs\b/gi;
+const AUDIT_LOGS_DIRECT_INSERT_SELECT_RE = /\bINSERT\s+INTO\s+(?:public\.)?audit_logs\b[^;`]*\bSELECT\b/is;
+const AUDIT_LOGS_DIRECT_WRITE_WHITELIST = new Map([
+  ["apps/scheduler/src/audit-write.ts", { maxCount: 1, requireSelect: false }],
+  ["apps/scheduler/src/domains/job-lifecycle/pty-continuation-consent.ts", { maxCount: 1, requireSelect: true }],
+  ["apps/scheduler/src/domains/workspace-snapshots/lifecycle.ts", { maxCount: 1, requireSelect: true }],
+  ["apps/scheduler/src/shared-asset-lifecycle.ts", { maxCount: 1, requireSelect: true }],
+]);
+const DOUBLE_ENCODED_JSONB_SQL_RE = /\$\{[^}]*\bJSON\.stringify\s*\([^}]*\}\s*::\s*(?:text\s*::\s*)?jsonb\b|::\s*text\s*::\s*jsonb\b/g;
+
+export function findUnauthorizedAuditLogInserts(entries) {
+  const violations = [];
+  for (const { relPath, content } of entries) {
+    if (relPath.endsWith(".test.ts") || /-fixture\.ts$/.test(relPath)) continue;
+    const matches = [...content.matchAll(AUDIT_LOGS_DIRECT_INSERT_RE)];
+    if (matches.length === 0) continue;
+    const rule = AUDIT_LOGS_DIRECT_WRITE_WHITELIST.get(relPath);
+    if (!rule) {
+      violations.push(`${relPath}: unauthorized direct INSERT INTO audit_logs (${matches.length} occurrence(s)); use insertAuditLog() from audit.ts`);
+      continue;
+    }
+    if (matches.length > rule.maxCount) {
+      violations.push(`${relPath}: expected at most ${rule.maxCount} direct INSERT INTO audit_logs, found ${matches.length}`);
+    }
+    if (rule.requireSelect && !AUDIT_LOGS_DIRECT_INSERT_SELECT_RE.test(content)) {
+      violations.push(`${relPath}: whitelisted direct INSERT INTO audit_logs must be an atomic INSERT ... SELECT statement`);
+    }
+  }
+  return violations;
+}
+
+export function findDoubleEncodedJsonbSql(entries) {
+  const violations = [];
+  for (const { relPath, content } of entries) {
+    if (relPath.endsWith(".test.ts")) continue;
+    const lines = content.replace(/\r\n/g, "\n").split("\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (/\bdb\.unsafe\s*\(/.test(line) || /\bpsql\b/.test(line)) continue;
+      if (DOUBLE_ENCODED_JSONB_SQL_RE.test(line)) {
+        violations.push(`${relPath}:${i + 1}: forbidden JSON.stringify(...)::jsonb or ::text::jsonb SQL cast`);
+      }
+      DOUBLE_ENCODED_JSONB_SQL_RE.lastIndex = 0;
+    }
+  }
+  return violations;
+}
+
+test("#1976 static guards reject unauthorized audit_logs direct inserts and double-encoded JSONB SQL casts", () => {
+  assert.deepEqual(
+    findUnauthorizedAuditLogInserts([
+      { relPath: "apps/scheduler/src/audit-write.ts", content: "await query`INSERT INTO audit_logs (action) VALUES ('x')`;" },
+      { relPath: "apps/scheduler/src/shared-asset-lifecycle.ts", content: "await query`INSERT INTO audit_logs (action) SELECT 'x' FROM jobs`;" },
+      { relPath: "apps/scheduler/src/some.test.ts", content: "await db`INSERT INTO audit_logs (action) VALUES ('x')`;" },
+      { relPath: "apps/scheduler/src/schema-rebuild-foo-fixture.ts", content: "await db`INSERT INTO audit_logs (action) VALUES ('x')`;" },
+    ]),
+    [],
+  );
+  const badDirect = findUnauthorizedAuditLogInserts([
+    { relPath: "apps/scheduler/src/domains/foo/bar.ts", content: "await db`INSERT INTO audit_logs (action) VALUES ('x')`;" },
+    { relPath: "apps/scheduler/src/shared-asset-lifecycle.ts", content: "await query`INSERT INTO audit_logs (action) VALUES ('x')`;" },
+  ]);
+  assert.equal(badDirect.length, 2);
+  assert.match(badDirect[0], /unauthorized direct INSERT INTO audit_logs/);
+  assert.match(badDirect[1], /atomic INSERT \.\.\. SELECT/);
+
+  assert.deepEqual(
+    findDoubleEncodedJsonbSql([
+      { relPath: "apps/scheduler/src/good.ts", content: "await db`INSERT INTO t (j) VALUES (${db.json(obj)})`;" },
+      { relPath: "apps/scheduler/src/ok.test.ts", content: "await db`SELECT ${JSON.stringify(x)}::text::jsonb`;" },
+    ]),
+    [],
+  );
+  const badJsonb = findDoubleEncodedJsonbSql([
+    { relPath: "apps/scheduler/src/bad1.ts", content: "await db`VALUES (${JSON.stringify(record)}::text::jsonb)`;" },
+    { relPath: "apps/scheduler/src/bad2.ts", content: "await db`VALUES (${JSON.stringify(record)}::jsonb)`;" },
+  ]);
+  assert.equal(badJsonb.length, 2);
+
+  // 全仓实扫
+  const schedulerTsFiles = walkFiles("apps/scheduler/src")
+    .filter((relPath) => relPath.endsWith(".ts"))
+    .map((relPath) => ({ relPath, content: readFileSync(path.join(ROOT, relPath), "utf8") }));
+  assert.deepEqual(findUnauthorizedAuditLogInserts(schedulerTsFiles), []);
+  assert.deepEqual(findDoubleEncodedJsonbSql(schedulerTsFiles), []);
+
+  // database/schema.sql 必须包含默认 origin 模式的 audit_logs_enforce_json_object 触发器且严禁 ENABLE ALWAYS
+  const schemaSql = stripSqlComments(readFileSync(path.join(ROOT, "database/schema.sql"), "utf8"));
+  assert.match(schemaSql, /CREATE\s+TRIGGER\s+audit_logs_enforce_json_object\s+BEFORE\s+INSERT\s+ON\s+audit_logs\b/i);
+  assert.doesNotMatch(schemaSql, /ENABLE\s+ALWAYS\s+TRIGGER\s+audit_logs_enforce_json_object\b/i);
+  assert.doesNotMatch(schemaSql, /CHECK\s*\([^)]*jsonb_typeof\s*\(\s*(?:after_json|before_json)\s*\)/i);
+});

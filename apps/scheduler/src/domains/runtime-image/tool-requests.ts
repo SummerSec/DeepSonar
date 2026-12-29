@@ -20,7 +20,7 @@ import {
   type RuntimeToolRequestStatus,
   type SupportToolRequestBody,
 } from "@deepsonar/shared-types";
-import { audit } from "../../audit.js";
+import { audit, insertAuditLog } from "../../audit.js";
 import { CONTROL_INPUT_ERROR_CODES, ControlInputError } from "../../control-input.js";
 import type { sql as DbClient } from "../../db.js";
 import { redactErrorMessageForLog, warnSwallowedError } from "../../safe-error-log.js";
@@ -370,32 +370,30 @@ export async function executeAgentSubmitRuntimeToolRequest(
     : "already_supported";
 
   // 轻量审计（不含私有 reason 原文与目标内容）
-  try {
-    await db`
-      INSERT INTO audit_logs ${db({
-        actor_type: "agent",
-        actor_id: ctx.jobId,
-        action: "runtime_image.tool_request_submitted",
-        project_id: ctx.projectId,
-        resource_type: "runtime_image_tool_request",
-        resource_id: txResult.canonical.id,
-        after_json: db.json({
-          action,
-          target_image_key: txResult.canonical.target_image_key,
-          normalized_tool_key: txResult.canonical.normalized_tool_key,
-          tool_kind: input.tool_kind,
-          support_job_count: txResult.counts.supportJobCount,
-          support_project_count: txResult.counts.supportProjectCount,
-        } as never),
-        result: "ok",
-      })}
-    `;
-  } catch (err) {
-    warnSwallowedError("runtime-image-tool-requests", "audit_agent_submit", err, {
-      jobId: ctx.jobId,
-      requestId: txResult.canonical.id,
-    });
-  }
+  await insertAuditLog(db, {
+    actorType: "agent",
+    actorId: ctx.jobId,
+    action: "runtime_image.tool_request_submitted",
+    projectId: ctx.projectId,
+    resourceType: "runtime_image_tool_request",
+    resourceId: txResult.canonical.id,
+    after: {
+      action,
+      target_image_key: txResult.canonical.target_image_key,
+      normalized_tool_key: txResult.canonical.normalized_tool_key,
+      tool_kind: input.tool_kind,
+      support_job_count: txResult.counts.supportJobCount,
+      support_project_count: txResult.counts.supportProjectCount,
+    },
+    result: "ok",
+    bestEffort: true,
+    onError: (err) => {
+      warnSwallowedError("runtime-image-tool-requests", "audit_agent_submit", err, {
+        jobId: ctx.jobId,
+        requestId: txResult.canonical.id,
+      });
+    },
+  });
 
   return {
     accepted: true,

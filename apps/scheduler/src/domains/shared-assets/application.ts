@@ -5,6 +5,7 @@ import {
 } from "../../blob-store/index.js";
 import { lockQuota, registerPreparedBlob, withPreparedBlob, type QuotaScope } from "./upload-storage.js";
 import { config } from "../../config.js";
+import { insertAuditLog } from "../../audit.js";
 import { sql } from "../../db.js";
 import { notifyProjectGoalAutopilotInTx } from "../project-goal-autopilot/store.js";
 import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
@@ -296,12 +297,34 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
     const output = result as Record<string, unknown>;
     if (deferred) requestAssetClassificationBackfill();
     if (input.origin === "agent" && input.jobId) {
-      await sql`INSERT INTO audit_logs (actor_type,actor_id,action,project_id,resource_type,resource_id,after_json,result) VALUES ('internal',${`job:${input.jobId}`},'shared_asset.publish',${input.projectId ?? null},'shared_asset',${String(output.id)},${sql.json({ scope: input.scope, key, sha256, bytes: input.bytes.byteLength } as never)},'ok')`.catch((error) => console.error("[shared-assets] publish audit failed", error));
+      await insertAuditLog(sql, {
+        actorType: "internal",
+        actorId: `job:${input.jobId}`,
+        action: "shared_asset.publish",
+        projectId: input.projectId ?? null,
+        resourceType: "shared_asset",
+        resourceId: String(output.id),
+        after: { scope: input.scope, key, sha256, bytes: input.bytes.byteLength },
+        result: "ok",
+        bestEffort: true,
+        onError: (error) => console.error("[shared-assets] publish audit failed", error),
+      });
     }
     return output;
   } catch (error) {
     if (input.origin === "agent" && input.jobId) {
-      await sql`INSERT INTO audit_logs (actor_type,actor_id,action,project_id,resource_type,after_json,result,error_code) VALUES ('internal',${`job:${input.jobId}`},'shared_asset.publish',${input.projectId ?? null},'shared_asset',${sql.json({ scope: input.scope, key } as never)},'denied',${error instanceof Error ? error.message.slice(0, 120) : "shared_asset_error"})`.catch(() => undefined);
+      await insertAuditLog(sql, {
+        actorType: "internal",
+        actorId: `job:${input.jobId}`,
+        action: "shared_asset.publish",
+        projectId: input.projectId ?? null,
+        resourceType: "shared_asset",
+        after: { scope: input.scope, key },
+        result: "denied",
+        errorCode: error instanceof Error ? error.message.slice(0, 120) : "shared_asset_error",
+        bestEffort: true,
+        onError: () => {},
+      });
     }
     throw error;
   }

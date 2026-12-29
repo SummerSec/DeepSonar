@@ -3,6 +3,7 @@ import type { PlatformRuntimeHandlerContext } from "../platform-api/registry.js"
 import { PlatformRuntimeHandlerError } from "../platform-api/registry.js";
 import { availableSkillEntries, filterAndRankAvailableSkills, type AvailableSkill } from "../../skill-sources.js";
 import { loadJobSkillCatalog, pullFrozenJobSkill, JobSkillCatalogError, type FrozenJobSkillCatalog } from "../../job-skill-catalog.js";
+import { insertAuditLog } from "../../audit.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 import { createProjectKnowledgeApplication, recordKnowledgeUsage, KnowledgeOperationError } from "./application.js";
 import { computeEvidenceSourceHash, computeFactSourceHash } from "./inputs.js";
@@ -32,26 +33,24 @@ async function recordSkillRuntimeAudit(
     readonly after?: Record<string, unknown>;
   },
 ): Promise<void> {
-  try {
-    const afterParam = entry.after === undefined
-      ? null
-      : typeof db.json === "function"
-        ? db.json(entry.after as never)
-        : (entry.after as never);
-    await db`
-      INSERT INTO audit_logs (
-        actor_type, actor_id, action, project_id,
-        resource_type, resource_id, after_json, result, error_code
-      ) VALUES (
-        'system', 'scheduler', ${entry.action}, ${entry.projectId},
-        'job', ${entry.jobId}, ${afterParam}, ${entry.result}, ${entry.errorCode ?? null}
-      )`;
-  } catch (error) {
-    warnSwallowedError("project-knowledge", `skill_runtime_audit_${entry.action}`, error, {
-      jobId: entry.jobId,
-      projectId: entry.projectId,
-    });
-  }
+  await insertAuditLog(db, {
+    actorType: "system",
+    actorId: "scheduler",
+    action: entry.action,
+    projectId: entry.projectId,
+    resourceType: "job",
+    resourceId: entry.jobId,
+    after: entry.after,
+    result: entry.result,
+    errorCode: entry.errorCode ?? null,
+    bestEffort: true,
+    onError: (error) => {
+      warnSwallowedError("project-knowledge", `skill_runtime_audit_${entry.action}`, error, {
+        jobId: entry.jobId,
+        projectId: entry.projectId,
+      });
+    },
+  });
 }
 
 export const KNOWLEDGE_SOURCE_REF_OPERATIONS = [

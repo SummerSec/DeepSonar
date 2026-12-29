@@ -9,6 +9,7 @@
  * 4. 隔离/无权/跨项目请求一律 fail closed 且不披露资产是否存在、是否隔离或归属。
  */
 import { createHash } from "node:crypto";
+import { insertAuditLog } from "../../audit.js";
 import type {
   OnDemandPublishErrorCode,
   PrePublishCheckResult,
@@ -1703,25 +1704,23 @@ export async function executeRequestSharedAsset(deps: {
           VALUES (${deps.jobId}, ${publishResult.versionId}, ${publishResult.guestReadPath}, ${publishResult.sha256})
           ON CONFLICT DO NOTHING`;
       }
-      await tx`
-        INSERT INTO audit_logs (actor_type, actor_id, action, project_id, resource_type, resource_id, after_json)
-        VALUES (
-          'internal',
-          'scheduler',
-          'shared_asset.deliver',
-          ${deps.projectId},
-          'job',
-          ${deps.jobId},
-          ${tx.json({
-            attempt_id: deps.attemptId,
-            effect_id: effectRow.effect_id,
-            version_id: publishResult.versionId,
-            content_sha256: publishResult.sha256,
-            volume_generation: publishResult.volumeGeneration,
-            counted_bytes: publishResult.countedBytes,
-            newly_published: publishResult.newlyPublished,
-          } as never)}
-        )`;
+      await insertAuditLog(tx, {
+        actorType: "internal",
+        actorId: "scheduler",
+        action: "shared_asset.deliver",
+        projectId: deps.projectId,
+        resourceType: "job",
+        resourceId: deps.jobId,
+        after: {
+          attempt_id: deps.attemptId,
+          effect_id: effectRow.effect_id,
+          version_id: publishResult.versionId,
+          content_sha256: publishResult.sha256,
+          volume_generation: publishResult.volumeGeneration,
+          counted_bytes: publishResult.countedBytes,
+          newly_published: publishResult.newlyPublished,
+        },
+      });
       await recordSharedAssetUsage(tx, {
         assetId: candidate.asset_id,
         versionId: publishResult.versionId,

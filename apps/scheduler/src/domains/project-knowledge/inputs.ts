@@ -1,4 +1,5 @@
 import { KNOWLEDGE_LIMITS, type KnowledgeInputManifestEntry, type KnowledgeSourceRef } from "@deepsonar/shared-types";
+import { insertAuditLog } from "../../audit.js";
 import { getSharedAssetBlobStore } from "../../blob-store/index.js";
 import { canonical, reject, sha256, type KnowledgeDb } from "./types.js";
 import { writeKnowledgeBlob, readKnowledgeBlob } from "./blobs.js";
@@ -140,8 +141,16 @@ export async function readManifestInput(db: KnowledgeDb, actor: KnowledgeActor, 
   }
   if (entry.input_ref === "platform-probe:foreign-scope" || entry.input_ref === "platform-probe:revoked") {
     const errorCode = entry.input_ref.endsWith("foreign-scope") ? "KNOWLEDGE_SCOPE_DENIED" : "KNOWLEDGE_REVOKED";
-    await db`INSERT INTO audit_logs(actor_type,actor_id,action,project_id,resource_type,resource_id,result,error_code)
-      VALUES('job',${actor.jobId},'project_knowledge.probe',${actor.projectId},'project_knowledge_work',${input.work_ref},'denied',${errorCode})`;
+    await insertAuditLog(db, {
+      actorType: "job",
+      actorId: actor.jobId,
+      action: "project_knowledge.probe",
+      projectId: actor.projectId,
+      resourceType: "project_knowledge_work",
+      resourceId: input.work_ref,
+      result: "denied",
+      errorCode,
+    });
     return reject(errorCode, errorCode === "KNOWLEDGE_REVOKED" ? "Probe source was revoked before read" : "Probe source is outside this project");
   }
   if (entry.project_id !== actor.projectId) return reject("KNOWLEDGE_SCOPE_DENIED", "Input reference is outside this project");
