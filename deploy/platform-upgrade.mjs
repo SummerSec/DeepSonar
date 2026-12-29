@@ -24,6 +24,31 @@ export function assertDrained(status) {
 }
 
 /**
+ * Shared monotonic deadline budget for all upgrade/maintenance drain loops (#1977).
+ * Rejects both `now === deadline` and `now > deadline` (fail closed), and never
+ * returns a zero timeout (which disables spawnSync/AbortSignal limits).
+ */
+export function createMonotonicDeadlineBudget({
+  timeoutMs = 300_000,
+  now = () => performance.now(),
+  message = 'maintenance drain deadline exceeded',
+} = {}) {
+  const start = now();
+  const deadline = start + timeoutMs;
+  const leftMs = () => deadline - now();
+  const isExpired = () => {
+    const left = leftMs();
+    return !Number.isFinite(left) || left <= 0;
+  };
+  const remainingMs = () => {
+    const left = leftMs();
+    if (!Number.isFinite(left) || left <= 0) throw new Error(message);
+    return Math.ceil(left);
+  };
+  return { deadline, leftMs, isExpired, remainingMs };
+}
+
+/**
  * Must remain semantically identical to GATEWAY_USAGE_AWAITING_VERIFICATION_SQL
  * in apps/scheduler/src/domains/job-attempt/gateway-usage-evidence.ts
  * (enforced by apps/scheduler/src/platform-upgrade-preflight.test.ts).

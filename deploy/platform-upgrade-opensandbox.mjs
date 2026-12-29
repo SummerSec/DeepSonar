@@ -1,8 +1,14 @@
 import {createHash, randomBytes} from 'node:crypto';
-import {lstatSync, readFileSync} from 'node:fs';
+import {createReadStream, lstatSync, readFileSync} from 'node:fs';
 import {chmod, lstat, open, readFile, rename, unlink} from 'node:fs/promises';
 import {dirname, resolve, win32} from 'node:path';
+import {Transform} from 'node:stream';
+import {pipeline} from 'node:stream/promises';
 import {resolveComposeEnvironment} from './platform-upgrade-preflight.mjs';
+import {withPrivateWriteStream} from './platform-upgrade-filesystem.mjs';
+import {isRunFailure, runFailureMessage, spawnStreamingDocker} from './platform-upgrade-maintenance-transport.mjs';
+import {verifyOpenSandboxReleaseImagesAsync} from '../agent-harness/check-platform-release.mjs';
+import {inspectRuntimeManifestAsync} from '../agent-harness/runtime-platform-manifests.mjs';
 
 export const OPENSANDBOX_ENV_KEY = 'OPENSANDBOX_SERVER_IMAGE';
 export const OFFICIAL_OPENSANDBOX_SERVER_RE = /^docker\.io\/opensandbox\/server@sha256:[a-f0-9]{64}$/;
@@ -811,6 +817,43 @@ export const ensureOpenSandboxExecdImagePulled = ({run, commandEnv, targetExecdI
 export const ensureOpenSandboxEgressImagePulled = ({run, commandEnv, targetEgressImage}) =>
   ensureDigestImagePulled({run, commandEnv, image: targetEgressImage, valid: isOfficialOpenSandboxEgressImage, errorMessage: 'unsupported OpenSandbox egress target image reference'});
 
+/**
+ * Pre-downtime reachability check for the 3 pinned OpenSandbox images
+ * (Server, Execd, Egress) (#1977). Checks local cache first when `isLocallyCached`
+ * is provided, otherwise verifies the remote OCI/Docker manifest exists.
+ */
+export async function verifyOpenSandboxImagesReachable({
+  serverImage,
+  execdImage,
+  egressImage,
+  inspectManifest = inspectRuntimeManifestAsync,
+  isLocallyCached,
+}) {
+  const entries = [
+    ['server', serverImage, isOfficialOpenSandboxServerImage, 'unsupported OpenSandbox target image reference'],
+    ['execd', execdImage, isOfficialOpenSandboxExecdImage, 'unsupported OpenSandbox execd target image reference'],
+    ['egress', egressImage, isOfficialOpenSandboxEgressImage, 'unsupported OpenSandbox egress target image reference'],
+  ].filter(([, ref]) => ref !== undefined && ref !== null);
+  const checked = [];
+  for (const [component, ref, valid, errorMessage] of entries) {
+    if (!valid(ref)) throw new Error(errorMessage);
+    if (isLocallyCached && await isLocallyCached(ref)) {
+      checked.push({component, image: ref, source: 'local_cache'});
+      continue;
+    }
+    try {
+      await verifyOpenSandboxReleaseImagesAsync([ref], inspectManifest);
+    } catch (error) {
+      throw Object.assign(
+        new Error(`OpenSandbox ${component} image manifest unreachable (${ref}): ${error instanceof Error ? error.message : String(error)}`),
+        {code: 'OPENSANDBOX_DEPENDENCY_IMAGE_UNREACHABLE', component, image: ref},
+      );
+    }
+    checked.push({component, image: ref, source: 'remote_manifest'});
+  }
+  return {ok: true, checked};
+}
+
 export function opensandboxConfigBackupFilename(generation) {
   if (typeof generation !== 'string' || !UUID_RE.test(generation)) {
     throw new Error('invalid maintenance generation for OpenSandbox config backup');
@@ -1111,8 +1154,60 @@ function verifyOpenSandboxArchiveBytes({run, commandEnv, schedulerImage, bytes, 
   return {sha256: actualSha256};
 }
 
+const OPENSANDBOX_STREAM_TIMEOUT_MS = 3_600_000;
+const OPENSANDBOX_STDOUT_LIMIT = 64 * 1024 * 1024;
+
+async function streamFileIntoDocker({spawn, dockerBinary = 'docker', args, commandEnv, filePath, expectedSha256, timeoutMs = OPENSANDBOX_STREAM_TIMEOUT_MS}) {
+  const proc = spawnStreamingDocker(spawn, dockerBinary, args, {
+    env: commandEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    timeoutMs,
+  });
+  const stdoutChunks = [];
+  let stdoutBytes = 0;
+  let stdoutOverflow = false;
+  proc.child.stdout?.on('data', chunk => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    stdoutBytes += buf.length;
+    if (stdoutBytes <= OPENSANDBOX_STDOUT_LIMIT) stdoutChunks.push(buf);
+    else stdoutOverflow = true;
+  });
+  const hash = createHash('sha256');
+  let bytes = 0;
+  const hasher = new Transform({
+    transform(chunk, _encoding, callback) {
+      bytes += chunk.length;
+      hash.update(chunk);
+      callback(null, chunk);
+    },
+  });
+  let streamError = null;
+  let stoppedByStream = false;
+  try {
+    await pipeline(createReadStream(filePath), hasher, proc.child.stdin);
+  } catch (error) {
+    streamError = error;
+    if (!proc.isClosed()) {
+      stoppedByStream = true;
+      proc.stop();
+    }
+  }
+  const exitResult = await proc.exitPromise;
+  if (!stoppedByStream && isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
+  if (streamError && isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
+  if (streamError && !['EPIPE', 'EOF', 'ERR_STREAM_DESTROYED', 'ECONNRESET'].includes(streamError?.code)) throw streamError;
+  if (isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
+  if (stdoutOverflow) throw new Error('OpenSandbox archive output exceeded limit');
+  if (bytes === 0) throw new Error('OpenSandbox backup archive is empty');
+  const actualSha256 = hash.digest('hex');
+  if (expectedSha256 !== undefined && actualSha256 !== expectedSha256) {
+    throw new Error('OpenSandbox backup sha256 mismatch');
+  }
+  return {stdout: Buffer.concat(stdoutChunks).toString('utf8'), sha256: actualSha256, bytes};
+}
+
 export async function backupOpenSandboxData({
-  dc, run, commandEnv, schedulerImage, recovery, generation, storageMount, durablePrivateWrite,
+  dc, run, spawn, dockerBinary = 'docker', commandEnv, schedulerImage, recovery, generation, storageMount, durablePrivateWrite,
 }) {
   const container = inspectOpenSandboxContainer({dc, run});
   if (!container || container.running || container.restarting) {
@@ -1120,12 +1215,54 @@ export async function backupOpenSandboxData({
   }
   const validMount = validateOpenSandboxStorageMount(storageMount);
   const file = opensandboxBackupFilename(generation);
-  const bytes = run([
+  const args = [
     'run', '--rm', '--network=none', '--read-only', '--cap-drop=ALL',
     '--security-opt=no-new-privileges', '--pids-limit=64', '--memory=256m',
     '--mount', mountArgument(validMount, {readonly: true}),
     '--entrypoint=tar', schedulerImage, '-czf', '-', '-C', '/opensandbox-data', '.',
-  ], undefined, commandEnv);
+  ];
+  if (spawn) {
+    const filePath = resolve(recovery, file);
+    const captured = await withPrivateWriteStream(filePath, async privateSink => {
+      const proc = spawnStreamingDocker(spawn, dockerBinary, args, {
+        env: commandEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeoutMs: OPENSANDBOX_STREAM_TIMEOUT_MS,
+      });
+      const hash = createHash('sha256');
+      let totalBytes = 0;
+      const hasher = new Transform({
+        transform(chunk, _encoding, callback) {
+          totalBytes += chunk.length;
+          hash.update(chunk);
+          callback(null, chunk);
+        },
+      });
+      let streamError = null;
+      let stoppedByStream = false;
+      try {
+        await pipeline(proc.child.stdout, hasher, privateSink);
+      } catch (error) {
+        streamError = error;
+        if (!proc.isClosed()) {
+          stoppedByStream = true;
+          proc.stop();
+        }
+      }
+      const exitResult = await proc.exitPromise;
+      if (!stoppedByStream && isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
+      if (streamError) throw streamError;
+      if (isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
+      if (totalBytes === 0) throw new Error('OpenSandbox backup archive is empty');
+      return {sha256: hash.digest('hex'), bytes: totalBytes};
+    });
+    await verifyOpenSandboxBackup({
+      run, spawn, dockerBinary, commandEnv, schedulerImage, recovery, generation,
+      backup: {file, sha256: captured.sha256, bytes: captured.bytes, storage_mount: validMount},
+    });
+    return {file, sha256: captured.sha256, bytes: captured.bytes, storage_mount: validMount};
+  }
+  const bytes = run(args, undefined, commandEnv);
   const buffer = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
   const {sha256: digest} = verifyOpenSandboxArchiveBytes({run, commandEnv, schedulerImage, bytes: buffer});
   await durablePrivateWrite(resolve(recovery, file), buffer);
@@ -1147,13 +1284,38 @@ async function readVerifiedOpenSandboxBackup({run, commandEnv, schedulerImage, r
   return {receipt: {...backup, ok: true}, bytes};
 }
 
-export async function verifyOpenSandboxBackup({run, commandEnv, schedulerImage, recovery, generation, backup}) {
+export async function verifyOpenSandboxBackup({run, spawn, dockerBinary = 'docker', commandEnv, schedulerImage, recovery, generation, backup}) {
+  if (spawn) {
+    const expectedFile = opensandboxBackupFilename(generation);
+    if (!backup || backup.file !== expectedFile || !SHA256_RE.test(backup.sha256 ?? '')) {
+      throw new Error('OpenSandbox backup binding mismatch');
+    }
+    const filePath = resolve(recovery, backup.file);
+    const info = await lstat(filePath);
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw new Error('OpenSandbox backup must be a regular file');
+    }
+    const {stdout: listing} = await streamFileIntoDocker({
+      spawn,
+      dockerBinary,
+      args: [
+        'run', '--rm', '-i', '--network=none', '--read-only', '--cap-drop=ALL',
+        '--security-opt=no-new-privileges', '--pids-limit=64', '--memory=256m',
+        '--entrypoint=tar', schedulerImage, '-tzf', '-',
+      ],
+      commandEnv,
+      filePath,
+      expectedSha256: backup.sha256,
+    });
+    assertSafeArchiveListing(listing);
+    return {...backup, ok: true};
+  }
   const {receipt} = await readVerifiedOpenSandboxBackup({run, commandEnv, schedulerImage, recovery, generation, backup});
   return receipt;
 }
 
 export async function restoreOpenSandboxData({
-  dc, run, commandEnv, schedulerImage, restoreImage, recovery, generation, storageMount, backup,
+  dc, run, spawn, dockerBinary = 'docker', commandEnv, schedulerImage, restoreImage, recovery, generation, storageMount, backup,
 }) {
   const container = inspectOpenSandboxContainer({dc, run});
   if (!container || container.running || container.restarting) {
@@ -1163,13 +1325,29 @@ export async function restoreOpenSandboxData({
     throw new Error('unsupported OpenSandbox rollback image reference');
   }
   const validMount = validateOpenSandboxStorageMount(storageMount);
-  const {bytes} = await readVerifiedOpenSandboxBackup({run, commandEnv, schedulerImage, recovery, generation, backup});
-  const output = run([
+  const restoreArgs = [
     'run', '--rm', '-i', '--network=none', '--read-only', '--cap-drop=ALL',
     '--security-opt=no-new-privileges', '--pids-limit=64', '--memory=256m',
     '--mount', mountArgument(validMount, {readonly: false}),
     `--entrypoint=${OPENSANDBOX_PYTHON}`, restoreImage, '-c', STAGED_RESTORE_PY,
-  ], bytes, commandEnv).toString().trim();
+  ];
+  let output;
+  if (spawn) {
+    await verifyOpenSandboxBackup({run, spawn, dockerBinary, commandEnv, schedulerImage, recovery, generation, backup});
+    const filePath = resolve(recovery, backup.file);
+    ({stdout: output} = await streamFileIntoDocker({
+      spawn,
+      dockerBinary,
+      args: restoreArgs,
+      commandEnv,
+      filePath,
+      expectedSha256: backup.sha256,
+    }));
+    output = output.trim();
+  } else {
+    const {bytes} = await readVerifiedOpenSandboxBackup({run, commandEnv, schedulerImage, recovery, generation, backup});
+    output = run(restoreArgs, bytes, commandEnv).toString().trim();
+  }
   let parsed;
   try {
     parsed = JSON.parse(output);
