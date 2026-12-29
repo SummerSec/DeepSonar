@@ -69,9 +69,23 @@ export function effectStatusLabel(status: string): string {
   }
 }
 
-/** 直接采用后端 `GET /jobs/:id` 权威分列投影（运行态正常在途 `effect_pending` 已由后端过滤）。 */
-export function splitJobUnsettledEffects(detail: JobDetail): JobEffectReconciliationSummary {
-  return detail.effect_reconciliation ?? { blocking_effects: [], usage_awaiting_verification: [] };
+export interface JobUnsettledEffectsResult extends JobEffectReconciliationSummary {
+  projection_available: boolean;
+}
+
+/** 直接采用后端 `GET /jobs/:id` 权威分列投影；缺省时显式标记 `projection_available: false`，不与零未决效果混淆。 */
+export function splitJobUnsettledEffects(detail: JobDetail): JobUnsettledEffectsResult {
+  if (!detail.effect_reconciliation) {
+    return {
+      blocking_effects: [],
+      usage_awaiting_verification: [],
+      projection_available: false,
+    };
+  }
+  return {
+    ...detail.effect_reconciliation,
+    projection_available: true,
+  };
 }
 
 const ALLOWED_OUTCOMES = new Set<OperatorEffectSettlementOutcome>([

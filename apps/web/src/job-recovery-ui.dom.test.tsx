@@ -29,7 +29,9 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
     job: { id: "ended", project_id: "project", canvas_id: "canvas", type: "audit", status: "timeout", error: "超时（Reaper 判定）",
       started_at: null, finished_at: null, payload_json: {}, agent_snapshot_json: {},
       execution_state: { authority: "scheduler", status: "timeout", allowed_actions: ["inspect_state"], blocker: "execution_inactive" } },
-    events: [], findings: [], attempts: [], effects: [], broadcasts: [], usage: [], missing_modules: [],
+    events: [], findings: [], attempts: [], effects: [],
+    effect_reconciliation: { blocking_effects: [], usage_awaiting_verification: [] },
+    broadcasts: [], usage: [], missing_modules: [],
     dispatched_prompt: null, context_diagnostics: null, human_request: null,
   };
   Object.assign(api, {
@@ -248,7 +250,19 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
         ...detail,
         effect_reconciliation: undefined,
       });
-      assert.deepEqual(emptySplit, { blocking_effects: [], usage_awaiting_verification: [] });
+      assert.deepEqual(emptySplit, {
+        blocking_effects: [],
+        usage_awaiting_verification: [],
+        projection_available: false,
+      });
+      jobError = false;
+      detail.effect_reconciliation = undefined;
+      detail.job.status = "timeout";
+      detail.job.execution_state = { authority: "scheduler", status: "timeout", allowed_actions: ["request_recovery"], blocker: "execution_inactive" };
+      await mount();
+      assert.match(recoverySummary(), /尚未取得外部效果对账投影/);
+      assert.doesNotMatch(recoverySummary(), /可申请恢复/);
+      detail.effect_reconciliation = { blocking_effects: [], usage_awaiting_verification: [] };
       const authoritativeSplit = splitJobUnsettledEffects({
         ...detail,
         effect_reconciliation: {
@@ -290,6 +304,7 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
           ],
         },
       });
+      assert.equal(authoritativeSplit.projection_available, true);
       assert.equal(authoritativeSplit.blocking_effects.length, 1);
       assert.equal(authoritativeSplit.usage_awaiting_verification.length, 1);
       assert.equal(authoritativeSplit.usage_awaiting_verification[0]?.settlement_path, null);

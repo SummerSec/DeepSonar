@@ -131,7 +131,7 @@ function ExecutionLedgerView({ detail, canAdminSettle = false, onSettled }: {
   detail: JobDetail; canAdminSettle?: boolean; onSettled?: () => void;
 }) {
   const latestAttempt = detail.attempts[0] ?? null;
-  const { blocking_effects, usage_awaiting_verification } = splitJobUnsettledEffects(detail);
+  const { blocking_effects, usage_awaiting_verification, projection_available } = splitJobUnsettledEffects(detail);
   const deliveryCounts = detail.broadcasts.reduce<Record<string, number>>((counts, delivery) => {
     counts[delivery.delivery_status] = (counts[delivery.delivery_status] ?? 0) + 1;
     return counts;
@@ -139,9 +139,11 @@ function ExecutionLedgerView({ detail, canAdminSettle = false, onSettled }: {
   if (!latestAttempt && detail.effects.length === 0 && detail.broadcasts.length === 0 && detail.usage.length === 0) {
     return <p className="font-mono text-[12px] text-zinc-600">该运行尚未记录执行账本。</p>;
   }
-  const effectSummary = usage_awaiting_verification.length > 0
-    ? `${detail.effects.length} · 阻塞 ${blocking_effects.length} · 待核实用量 ${usage_awaiting_verification.length}`
-    : `${detail.effects.length} · 未决 ${blocking_effects.length}`;
+  const effectSummary = !projection_available
+    ? `${detail.effects.length} · 待取得对账投影`
+    : usage_awaiting_verification.length > 0
+      ? `${detail.effects.length} · 阻塞 ${blocking_effects.length} · 待核实用量 ${usage_awaiting_verification.length}`
+      : `${detail.effects.length} · 未决 ${blocking_effects.length}`;
   return (
     <div className="space-y-3">
       <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
