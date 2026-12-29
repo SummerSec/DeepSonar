@@ -11,7 +11,7 @@ import {
   type ProjectGoalAutopilotResponse,
 } from "@deepsonar/shared-types";
 import { taskContractDigest } from "../../task-outcome-snapshot.js";
-import { runGoalSelfHealIntegrationScenarios } from "./goal-self-heal.fixture.js";
+import { runGoalSelfHealIntegrationScenarios } from "./goal-self-heal.fixture.test.js";
 
 function makeReadOnlyContract(delivery?: {
   delivery_batch?: string;
