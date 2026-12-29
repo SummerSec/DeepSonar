@@ -8,8 +8,8 @@ import {
   GOAL_ROUND_STATUSES,
   GOAL_SLEEP_REASON_CODES,
   IN_FLIGHT_DECISION_JOB_STATUSES,
-  MAX_MAX_DISPATCH_PER_WAKE,
-  MIN_MAX_DISPATCH_PER_WAKE,
+  MAX_MAX_CONCURRENT_TASKS,
+  MIN_MAX_CONCURRENT_TASKS,
 } from "@deepsonar/shared-types";
 export interface ProjectGoalAutopilotOpenApiOp {
   method: "get" | "post" | "put" | "patch" | "delete";
@@ -43,7 +43,7 @@ const ProjectGoalRoundItemSchema = {
     "round_number",
     "revision",
     "goal_text",
-    "max_dispatch_per_wake",
+    "max_concurrent_tasks",
     "status",
     "autopilot_enabled",
     "sleep_reason_code",
@@ -60,10 +60,10 @@ const ProjectGoalRoundItemSchema = {
     round_number: { type: "integer", minimum: 1 },
     revision: { type: "integer", minimum: 1 },
     goal_text: { type: "string", minLength: 1, maxLength: 4000 },
-    max_dispatch_per_wake: {
+    max_concurrent_tasks: {
       type: "integer",
-      minimum: MIN_MAX_DISPATCH_PER_WAKE,
-      maximum: MAX_MAX_DISPATCH_PER_WAKE,
+      minimum: MIN_MAX_CONCURRENT_TASKS,
+      maximum: MAX_MAX_CONCURRENT_TASKS,
     },
     status: { type: "string", enum: [...GOAL_ROUND_STATUSES] },
     autopilot_enabled: { type: "boolean" },
@@ -233,11 +233,11 @@ export const PROJECT_GOAL_AUTOPILOT_OPENAPI_SCHEMAS: Record<string, unknown> = {
         maxLength: 4000,
         description: "项目目标正文，支持多行 Markdown/纯文本（1–4000 字符，禁止控制字符）。",
       },
-      max_dispatch_per_wake: {
+      max_concurrent_tasks: {
         type: "integer",
-        minimum: MIN_MAX_DISPATCH_PER_WAKE,
-        maximum: MAX_MAX_DISPATCH_PER_WAKE,
-        description: "单次唤醒最大提案任务数（1–5）；首次创建默认 1，更新省略时保持当前值。",
+        minimum: MIN_MAX_CONCURRENT_TASKS,
+        maximum: MAX_MAX_CONCURRENT_TASKS,
+        description: "同时在途任务（画布）上限（1–5）；首次创建默认 1，更新省略时保持当前值。与项目/全局 Agent 并发上限 maxConcurrentJobs / maxJobsPerProject 解耦。",
       },
     },
   },
@@ -252,11 +252,11 @@ export const PROJECT_GOAL_AUTOPILOT_OPENAPI_SCHEMAS: Record<string, unknown> = {
         maxLength: 4000,
         description: "新一轮项目目标正文，支持多行文本（1–4000 字符）。",
       },
-      max_dispatch_per_wake: {
+      max_concurrent_tasks: {
         type: "integer",
-        minimum: MIN_MAX_DISPATCH_PER_WAKE,
-        maximum: MAX_MAX_DISPATCH_PER_WAKE,
-        description: "单次唤醒最大提案任务数（1–5）；省略时沿用默认或上一轮配置。",
+        minimum: MIN_MAX_CONCURRENT_TASKS,
+        maximum: MAX_MAX_CONCURRENT_TASKS,
+        description: "新一轮同时在途任务（画布）上限（1–5）；省略时默认 1。与项目/全局 Agent 并发上限 maxConcurrentJobs / maxJobsPerProject 解耦。",
       },
     },
   },
@@ -470,7 +470,7 @@ export const PROJECT_GOAL_AUTOPILOT_OPERATIONS: ProjectGoalAutopilotOpenApiOp[] 
     path: "/projects/{id}/goal-autopilot/goal",
     summary: "设定或修改当前轮次项目目标",
     description:
-      "首次设定默认开启目标驱动与默认任务数量 1；修改递增修订并保留在途任务。" +
+      "首次设定默认开启目标驱动与默认并发任务上限 1；修改递增修订并保留在途任务。并发任务上限仅限制同时运行的画布数，与 maxConcurrentJobs 解耦。" +
       "具备 tasks:read 时返回完整 ProjectGoalAutopilotResponse（findings_summary 与 recent_confirmed_findings 另需 findings:read）；" +
       "仅具备 tasks:write 时返回 ProjectGoalWriteReceipt（view_omitted=true）。" +
       "冲突码：409 PROJECT_ARCHIVED、409 GOAL_ROUND_ACHIEVED。",

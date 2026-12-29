@@ -1,4 +1,4 @@
-import { DEFAULT_MAX_DISPATCH_PER_WAKE } from "@deepsonar/shared-types";
+import { DEFAULT_MAX_CONCURRENT_TASKS } from "@deepsonar/shared-types";
 import { LockKey, WarningCircle } from "@phosphor-icons/react";
 import { useEffect, useId, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
@@ -31,7 +31,7 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [initialGoal, setInitialGoal] = useState("");
-  const [goalTaskCount, setGoalTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
+  const [goalTaskCount, setGoalTaskCount] = useState<number>(DEFAULT_MAX_CONCURRENT_TASKS);
   const [createdProjectId, setCreatedProjectId] = useState<string | null>(null);
   const [trafficAuditEnabled, setTrafficAuditEnabled] = useState<boolean>(DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT.enabled);
   const [trafficAuditTlsDecrypt, setTrafficAuditTlsDecrypt] = useState<boolean>(DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT.allowTlsDecryption);
@@ -90,7 +90,7 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
       if (trimmedGoal) {
         await goalAutopilotApi.saveGoal(projectId, {
           goal_text: trimmedGoal,
-          ...(goalTaskCount !== DEFAULT_MAX_DISPATCH_PER_WAKE ? { max_dispatch_per_wake: goalTaskCount } : {}),
+          ...(goalTaskCount !== DEFAULT_MAX_CONCURRENT_TASKS ? { max_concurrent_tasks: goalTaskCount } : {}),
         });
       }
       navigate(`/projects/${projectId}/tasks`);

@@ -548,8 +548,8 @@ test("runGoalQuickStart 校验空目标、支持复用已有项目与新建项�
       calls.push(`create:${input.name}`);
       return project;
     },
-    saveGoal: async (projectId: string, body: { goal_text: string; max_dispatch_per_wake?: number }) => {
-      calls.push(`goal:${projectId}:${body.goal_text}:${body.max_dispatch_per_wake ?? ""}`);
+    saveGoal: async (projectId: string, body: { goal_text: string; max_concurrent_tasks?: number }) => {
+      calls.push(`goal:${projectId}:${body.goal_text}:${body.max_concurrent_tasks ?? ""}`);
       return {};
     },
   };
@@ -564,7 +564,7 @@ test("runGoalQuickStart 校验空目标、支持复用已有项目与新建项�
   );
   assert.deepEqual(calls, []);
 
-  const reused = await runGoalQuickStart({ goalText: "完成鉴权审计", maxDispatchPerWake: 2, project }, client);
+  const reused = await runGoalQuickStart({ goalText: "完成鉴权审计", maxConcurrentTasks: 2, project }, client);
   assert.equal(reused.kind, "success");
   const created = await runGoalQuickStart(
     { goalText: "首轮目标", project: null, newProject: { name: "新项目" } },

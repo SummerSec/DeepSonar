@@ -17,7 +17,7 @@ import type {
   ProjectGoalInFlightDecisionJob,
   ProjectGoalRecentDecisionJob,
 } from "@deepsonar/shared-types";
-import { MAX_MAX_DISPATCH_PER_WAKE, MIN_MAX_DISPATCH_PER_WAKE } from "@deepsonar/shared-types";
+import { MAX_MAX_CONCURRENT_TASKS, MIN_MAX_CONCURRENT_TASKS } from "@deepsonar/shared-types";
 import { formatTime } from "../../ui";
 import {
   buildGoalEvaluationMarkdown,
@@ -47,14 +47,14 @@ export function TaskCountStepper({
   onChange: (next: number) => void;
 }) {
   return (
-    <div className="ds-goal-stepper" role="group" aria-label="任务数量">
-      <span className="ds-goal-stepper-label">任务数量</span>
+    <div className="ds-goal-stepper" role="group" aria-label="并发任务">
+      <span className="ds-goal-stepper-label">并发任务</span>
       <div className="ds-goal-stepper-controls">
         <button
           type="button"
           className="ds-goal-step-btn"
-          aria-label="减少任务数量"
-          disabled={disabled || value <= MIN_MAX_DISPATCH_PER_WAKE}
+          aria-label="减少并发任务"
+          disabled={disabled || value <= MIN_MAX_CONCURRENT_TASKS}
           onClick={() => onChange(clampTaskCount(value - 1))}
         >
           −
@@ -63,8 +63,8 @@ export function TaskCountStepper({
         <button
           type="button"
           className="ds-goal-step-btn"
-          aria-label="增加任务数量"
-          disabled={disabled || value >= MAX_MAX_DISPATCH_PER_WAKE}
+          aria-label="增加并发任务"
+          disabled={disabled || value >= MAX_MAX_CONCURRENT_TASKS}
           onClick={() => onChange(clampTaskCount(value + 1))}
         >
           +
@@ -486,7 +486,7 @@ export function GoalStatusStrips({
         <div className="ds-goal-strip is-neutral" role="status">
           <div className="ds-goal-strip-top">
             <div className="ds-goal-strip-head">
-              <span>当前空余 {data.slots.free_slots} 个并发槽位，尚未产生目标评估结果。</span>
+              <span>当前可补位 {data.slots.free_slots} 个并发任务，尚未产生目标评估结果。</span>
             </div>
             {projectActive && (
               <div className="ds-goal-strip-actions">

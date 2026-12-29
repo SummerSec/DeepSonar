@@ -148,10 +148,10 @@ if (!testDatabaseUrl) {
       const initialView = initialRes.json() as ProjectGoalAutopilotResponse;
       assert.equal(initialView.ui_mode, "unset");
       assert.equal(initialView.current_round, null);
-      assert.equal(initialView.slots.project_limit, 2);
-      assert.equal(initialView.slots.free_slots, 2);
+      assert.equal(initialView.slots.project_limit, 1);
+      assert.equal(initialView.slots.free_slots, 1);
 
-      // 2. 首次填写目标：默认开启自动推进，默认任务数量为 1
+      // 2. 首次填写目标：默认开启自动推进，默认并发任务上限为 1
       const createRes = await app.inject({
         method: "PUT",
         url: `/projects/${projectA}/goal-autopilot/goal`,
@@ -164,9 +164,17 @@ if (!testDatabaseUrl) {
       assert.equal(createdView.current_round?.round_number, 1);
       assert.equal(createdView.current_round?.revision, 1);
       assert.equal(createdView.current_round?.autopilot_enabled, true);
-      assert.equal(createdView.current_round?.max_dispatch_per_wake, 1);
+      assert.equal(createdView.current_round?.max_concurrent_tasks, 1);
 
-      // 3. 修改目标时不传 max_dispatch_per_wake 保持原值；显式传 2 时更新并递增 revision
+      // 3. 修改目标时不传 max_concurrent_tasks 保持原值；显式传 2 时更新并递增 revision；传旧字段被严格拒绝
+      const legacyFieldRes = await app.inject({
+        method: "PUT",
+        url: `/projects/${projectA}/goal-autopilot/goal`,
+        headers: globalHeaders,
+        payload: { goal_text: "拒绝旧字段", max_dispatch_per_wake: 2 },
+      });
+      assert.equal(legacyFieldRes.statusCode, 400);
+
       const editKeepRes = await app.inject({
         method: "PUT",
         url: `/projects/${projectA}/goal-autopilot/goal`,
@@ -175,18 +183,18 @@ if (!testDatabaseUrl) {
       });
       assert.equal(editKeepRes.statusCode, 200);
       assert.equal((editKeepRes.json() as ProjectGoalAutopilotResponse).current_round?.revision, 2);
-      assert.equal((editKeepRes.json() as ProjectGoalAutopilotResponse).current_round?.max_dispatch_per_wake, 1);
+      assert.equal((editKeepRes.json() as ProjectGoalAutopilotResponse).current_round?.max_concurrent_tasks, 1);
 
       const editCapRes = await app.inject({
         method: "PUT",
         url: `/projects/${projectA}/goal-autopilot/goal`,
         headers: globalHeaders,
-        payload: { goal_text: "完成认证、支付与订单模块安全审计（可并行 2 项）", max_dispatch_per_wake: 2 },
+        payload: { goal_text: "完成认证、支付与订单模块安全审计（可并行 2 项）", max_concurrent_tasks: 2 },
       });
       assert.equal(editCapRes.statusCode, 200);
       const rev3View = editCapRes.json() as ProjectGoalAutopilotResponse;
       assert.equal(rev3View.current_round?.revision, 3);
-      assert.equal(rev3View.current_round?.max_dispatch_per_wake, 2);
+      assert.equal(rev3View.current_round?.max_concurrent_tasks, 2);
 
       // 4. 平台阻塞零 LLM 熔断：暂停平台认领后评估器记录 suspended_platform 且不建 goal_dispatcher Job
       await pausePlatformClaims(sql, { reason: "maintenance", note: "ci test", actor: "admin" });
@@ -703,13 +711,13 @@ if (!testDatabaseUrl) {
         method: "POST",
         url: `/projects/${projectA}/goal-autopilot/rounds`,
         headers: globalHeaders,
-        payload: { goal_text: "第二轮：深入审计供应链依赖与导出接口权限", max_dispatch_per_wake: 2 },
+        payload: { goal_text: "第二轮：深入审计供应链依赖与导出接口权限", max_concurrent_tasks: 2 },
       });
       assert.equal(round2Res.statusCode, 201);
       const round2View = round2Res.json() as ProjectGoalAutopilotResponse;
       assert.equal(round2View.current_round?.round_number, 2);
       assert.equal(round2View.current_round?.autopilot_enabled, true);
-      assert.equal(round2View.current_round?.max_dispatch_per_wake, 2);
+      assert.equal(round2View.current_round?.max_concurrent_tasks, 2);
       assert.equal(round2View.past_rounds.length, 1);
       assert.equal(round2View.past_rounds[0]?.status, "achieved");
 
@@ -728,7 +736,7 @@ if (!testDatabaseUrl) {
         method: "PUT",
         url: `/projects/${projectB}/goal-autopilot/goal`,
         headers: globalHeaders,
-        payload: { goal_text: "后排项目待评估目标", max_dispatch_per_wake: 1 },
+        payload: { goal_text: "后排项目待评估目标", max_concurrent_tasks: 1 },
       });
       assert.equal(setGoalB.statusCode, 201, setGoalB.payload);
       const page1 = await goalAutopilot.sweepActiveProjectGoalAutopilot(sql, { pageSize: 1 });
@@ -827,13 +835,13 @@ if (!testDatabaseUrl) {
       // 8c. 同轮修改目标递增 revision 后，旧版在途 goal_dispatcher 超时不得污染新版 consecutive_no_progress，且重复回调幂等
       await goalAutopilot.upsertProjectGoal(sql, projectB, {
         goal_text: "修订目标 v2：验证旧版调度任务超时不计入新版无进展次数",
-        max_dispatch_per_wake: 1,
+        max_concurrent_tasks: 1,
       }, "operator");
       const evalBRev2 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectB, "goal_updated", null);
       assert.equal(evalBRev2.action, "spawned");
       await goalAutopilot.upsertProjectGoal(sql, projectB, {
         goal_text: "修订目标 v3：旧版任务仍在途时再次修改同轮目标",
-        max_dispatch_per_wake: 1,
+        max_concurrent_tasks: 1,
       }, "operator");
       await sql.begin(async (txRaw) => {
         const tx = txRaw as unknown as typeof sql;
@@ -951,7 +959,7 @@ if (!testDatabaseUrl) {
 
         await goalAutopilot.upsertProjectGoal(sql, projectFindings, {
           goal_text: "验证 P0-3a 已确认与去重发现摘要",
-          max_dispatch_per_wake: 1,
+          max_concurrent_tasks: 1,
         }, "operator");
         const evalC = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectFindings, "manual_recheck", null);
         assert.equal(evalC.action, "spawned");
@@ -1701,6 +1709,62 @@ if (!testDatabaseUrl) {
       await sql`UPDATE api_tokens SET revoked_at = now() WHERE id = ${projBTokenRow.id}::uuid`;
       assert.equal((await app.inject({ method: "GET", url: "/delivery-summary", headers: projBHeaders })).statusCode, 401);
       assert.equal((await app.inject({ method: "GET", url: `/projects/${projectB}/delivery-summary`, headers: projBHeaders })).statusCode, 401);
+
+      // #1970: 解耦画布并发上限与 Agent 并发上限（maxConcurrentJobs=8, max_concurrent_tasks=2）
+      const projectConc = randomUUID();
+      await sql`
+        INSERT INTO projects (id, name, config_json)
+        VALUES (${projectConc}::uuid, 'Project Concurrency Decoupled', ${sql.json({ rules: { maxConcurrentJobs: 8 } } as never)})`;
+      await goalAutopilot.upsertProjectGoal(sql, projectConc, {
+        goal_text: "验证同时最多 2 个画布且与 Agent 并发 8 解耦",
+        max_concurrent_tasks: 2,
+      }, "operator");
+      const concViewInit = await goalAutopilot.readProjectGoalAutopilotView(sql, projectConc);
+      assert.equal(concViewInit?.slots.project_limit, 2, "画布并发上限必须取 max_concurrent_tasks=2，不得取 maxConcurrentJobs=8");
+      assert.equal(concViewInit?.slots.free_slots, 2);
+
+      const concEval1 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectConc, "goal_updated", null);
+      assert.equal(concEval1.action, "spawned");
+      assert.equal(concEval1.allowedDispatchCount, 2);
+
+      const cConc1 = `canvas-conc-1-${randomUUID().slice(0, 8)}`;
+      const cConc2 = `canvas-conc-2-${randomUUID().slice(0, 8)}`;
+      const jConc1 = randomUUID();
+      const jConc2 = randomUUID();
+      await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${concEval1.jobId!}::uuid`;
+      await sql`
+        INSERT INTO canvases (id, project_id, title, target_json)
+        VALUES
+          (${cConc1}, ${projectConc}::uuid, 'Concurrent Task 1', ${sql.json({} as never)}),
+          (${cConc2}, ${projectConc}::uuid, 'Concurrent Task 2', ${sql.json({} as never)})`;
+      await sql`
+        INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json)
+        VALUES
+          (${cConc1}, 'root', 'Concurrent Task 1', 'active', ${sql.json({} as never)}),
+          (${cConc2}, 'root', 'Concurrent Task 2', 'active', ${sql.json({} as never)})`;
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+        VALUES
+          (${jConc1}::uuid, ${projectConc}::uuid, ${cConc1}, 'audit', 'running', ${sql.json({} as never)}),
+          (${jConc2}::uuid, ${projectConc}::uuid, ${cConc2}, 'audit', 'running', ${sql.json({} as never)})`;
+
+      const concIdleSkip = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectConc, "project_idle", null);
+      assert.deepEqual(concIdleSkip, { action: "skipped", reason: "no_free_slots" }, "在途 2/2 时 project_idle 巡检不得继续派发");
+
+      // 完成 1 个画布后仅允许补派 1 个
+      await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${jConc1}::uuid`;
+      await sql`UPDATE canvas_nodes SET status = 'succeeded' WHERE canvas_id = ${cConc1} AND node_type = 'root'`;
+      const concEvalAfterOne = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectConc, "task_completed", cConc1);
+      assert.equal(concEvalAfterOne.action, "spawned");
+      assert.equal(concEvalAfterOne.allowedDispatchCount, 1, "释放 1 个画布后仅可补派 1 个");
+
+      // 完成第 2 个画布后允许补派 2 个
+      await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${concEvalAfterOne.jobId!}::uuid`;
+      await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${jConc2}::uuid`;
+      await sql`UPDATE canvas_nodes SET status = 'succeeded' WHERE canvas_id = ${cConc2} AND node_type = 'root'`;
+      const concEvalAfterTwo = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectConc, "task_completed", cConc2);
+      assert.equal(concEvalAfterTwo.action, "spawned");
+      assert.equal(concEvalAfterTwo.allowedDispatchCount, 2, "释放全部 2 个画布后最多补派 2 个");
     } finally {
       if (closeApp) await closeApp().catch(() => {});
       if (endSql) await endSql().catch(() => {});
