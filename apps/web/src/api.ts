@@ -2842,24 +2842,25 @@ export const api = {
     ),
   setJobPriority: (jobId: string, priority: number) =>
     send<{ id: string; status: string; priority: number }>("PATCH", `/jobs/${jobId}/priority`, { priority }),
-  canvases: (projectId: string, opts?: { status?: "active" | "archived" | "all" | "knowledge_history"; range?: ListTimeRange }) =>
+  canvases: (projectId: string, opts?: { status?: "active" | "archived" | "all" | "knowledge_history"; range?: ListTimeRange }, signal?: AbortSignal) =>
     get<CanvasSummary[]>(
       `/projects/${projectId}/canvases${qs({ status: opts?.status, ...opts?.range })}`,
+      signal,
     ),
   canvas: (canvasId: string) => get<CanvasData>(`/canvases/${canvasId}`),
   /** L0 graph projection; node body_json is a bounded summary. */
-  canvasSummary: (canvasId: string) => get<CanvasData & { projection?: "L0"; watermark?: string; live?: boolean }>(`/canvases/${canvasId}/summary`),
-  canvasDelta: (canvasId: string, since: string) =>
-    get<CanvasDelta>(`/canvases/${canvasId}/delta?since=${encodeURIComponent(since)}`),
-  canvasBroadcasts: (canvasId: string, limit = 500) =>
+  canvasSummary: (canvasId: string, signal?: AbortSignal) => get<CanvasData & { projection?: "L0"; watermark?: string; live?: boolean }>(`/canvases/${canvasId}/summary`, signal),
+  canvasDelta: (canvasId: string, since: string, signal?: AbortSignal) =>
+    get<CanvasDelta>(`/canvases/${canvasId}/delta?since=${encodeURIComponent(since)}`, signal),
+  canvasBroadcasts: (canvasId: string, limit = 500, signal?: AbortSignal) =>
     get<CanvasBroadcastPage>(
       `/canvases/${canvasId}/broadcasts${qs({ limit: String(Math.min(1_000, Math.max(1, Math.trunc(limit)))) })}`,
-      { cache: "no-store" },
+      { cache: "no-store", signal },
     ),
-  canvasMessages: async (canvasId: string, limit = 100) => {
+  canvasMessages: async (canvasId: string, limit = 100, signal?: AbortSignal) => {
     const page = await get<Omit<CanvasHumanMessagePage, "items"> & { items: CanvasHumanMessageWire[] }>(
       `/canvases/${canvasId}/messages${qs({ limit: String(Math.min(500, Math.max(1, Math.trunc(limit)))) })}`,
-      { cache: "no-store" },
+      { cache: "no-store", signal },
     );
     return {
       ...page,
@@ -2925,8 +2926,8 @@ export const api = {
     })}`,
     signal,
   ),
-  factsSummary: (canvasId: string) =>
-    get<CanvasFactsSummary>(`/canvases/${canvasId}/facts/summary`),
+  factsSummary: (canvasId: string, signal?: AbortSignal) =>
+    get<CanvasFactsSummary>(`/canvases/${canvasId}/facts/summary`, signal),
   fact: (canvasId: string, nodeId: string, signal?: AbortSignal) =>
     get<FactDetail>(`/canvases/${canvasId}/facts/${nodeId}`, signal),
   setFactVerification: (
@@ -2975,10 +2976,10 @@ export const api = {
     ),
   job: (jobId: string, signal?: AbortSignal) => get<JobDetail>(`/jobs/${jobId}`, signal),
   jobEvidence: (jobId: string) => get<JobEvidence>(`/jobs/${jobId}/evidence`),
-  jobStreamPage: (jobId: string, opts?: { after?: string | null; limit?: number; tail?: boolean }) =>
-    get<StreamPage>(`/jobs/${jobId}/evidence/stream${qs({ after: opts?.after, limit: opts?.limit ? String(opts.limit) : undefined, tail: opts?.tail ? "1" : undefined })}`),
-  jobEventsPage: (jobId: string, opts?: { after?: string | null; limit?: number }) =>
-    get<PageEnvelope<JobEvent>>(`/jobs/${jobId}/events${qs({ after: opts?.after, limit: opts?.limit ? String(opts.limit) : undefined })}`),
+  jobStreamPage: (jobId: string, opts?: { after?: string | null; limit?: number; tail?: boolean }, signal?: AbortSignal) =>
+    get<StreamPage>(`/jobs/${jobId}/evidence/stream${qs({ after: opts?.after, limit: opts?.limit ? String(opts.limit) : undefined, tail: opts?.tail ? "1" : undefined })}`, signal),
+  jobEventsPage: (jobId: string, opts?: { after?: string | null; limit?: number }, signal?: AbortSignal) =>
+    get<PageEnvelope<JobEvent>>(`/jobs/${jobId}/events${qs({ after: opts?.after, limit: opts?.limit ? String(opts.limit) : undefined })}`, signal),
   jobSession: (jobId: string, opts?: { path?: string }) =>
     get<JobSession>(`/jobs/${jobId}/evidence/session${qs({ path: opts?.path })}`),
   downloadJobSession: async (jobId: string, opts?: { path?: string; filename?: string }): Promise<void> => {
@@ -2987,8 +2988,8 @@ export const api = {
       safeDownloadFilename(opts?.filename ?? `${jobId}.jsonl`, "session.jsonl"),
     );
   },
-  jobsPage: (opts?: { project_id?: string; canvas_id?: string; status?: string; after?: string | null; limit?: number }) =>
-    get<PageEnvelope<JobSummary>>(`/jobs${qs({ project_id: opts?.project_id, canvas_id: opts?.canvas_id, status: opts?.status, after: opts?.after, limit: opts?.limit ? String(opts.limit) : undefined })}`),
+  jobsPage: (opts?: { project_id?: string; canvas_id?: string; status?: string; after?: string | null; limit?: number }, signal?: AbortSignal) =>
+    get<PageEnvelope<JobSummary>>(`/jobs${qs({ project_id: opts?.project_id, canvas_id: opts?.canvas_id, status: opts?.status, after: opts?.after, limit: opts?.limit ? String(opts.limit) : undefined })}`, signal),
   jobs: async (opts?: { project_id?: string; canvas_id?: string; status?: string }, signal?: AbortSignal) =>
     unwrapPage(await get<JobSummary[] | PageEnvelope<JobSummary>>(`/jobs${qs({ project_id: opts?.project_id, canvas_id: opts?.canvas_id, status: opts?.status })}`, signal), "/jobs"),
   findingsPage: (opts?: FindingQueryFilters & {
@@ -3017,9 +3018,10 @@ export const api = {
     disposition: opts?.disposition,
     canvas_id: opts?.canvas_id,
   })}`)),
-  projectFindingsSummary: (projectId: string, opts?: Omit<FindingQueryFilters, "project_id">) =>
-    get<ProjectFindingsSummary>(`/projects/${projectId}/findings/summary${qs({ ...opts })}`),
-  finding: (id: string) => get<FindingDetail>(`/findings/${id}`),
+  projectFindingsSummary: (projectId: string, opts?: Omit<FindingQueryFilters, "project_id">, signal?: AbortSignal) =>
+    get<ProjectFindingsSummary>(`/projects/${projectId}/findings/summary${qs({ ...opts })}`, signal),
+  finding: (id: string, signal?: AbortSignal) => get<FindingDetail>(`/findings/${id}`, signal),
+  findingTrace: (id: string, signal?: AbortSignal) => get<{ trace: FindingTrace }>(`/findings/${id}?view=trace`, signal),
   findingCandidates: async (id: string, cursor?: string | null, signal?: AbortSignal): Promise<FindingCandidatePage> => {
     const path = `/findings/${encodeURIComponent(id)}/candidates${qs({ cursor })}`;
     const response = await authFetch(path, { signal });
@@ -3108,8 +3110,8 @@ export const api = {
     }
     await saveFileResponse(res, safeDownloadFilename(asset.logical_key.split("/").at(-1), "asset"), signal);
   },
-  findingReports: (id: string) =>
-    get<Pick<FindingReport, "id" | "version" | "status" | "summary_json" | "created_at" | "error" | "openui_uri" | "openui_sha256">[]>(`/findings/${encodeURIComponent(id)}/reports`),
+  findingReports: (id: string, signal?: AbortSignal) =>
+    get<Pick<FindingReport, "id" | "version" | "status" | "summary_json" | "created_at" | "error" | "openui_uri" | "openui_sha256">[]>(`/findings/${encodeURIComponent(id)}/reports`, signal),
   createFindingReport: (id: string) =>
     send<{ dispatched: boolean; reason?: string; report_id?: string; job_id?: string; version?: number }>(
       "POST",
@@ -3285,14 +3287,14 @@ export const api = {
     send<{ modules: string[]; asset_history: AssetHistorySummary | null }>("POST", `/projects/${projectId}/exports/preview`, body, signal),
   createExport: (projectId: string, body: ProjectExportBody) =>
     send<DataExportRow>("POST", `/projects/${projectId}/exports`, body),
-  listExports: (projectId: string) => get<DataExportRow[]>(`/projects/${projectId}/exports`),
+  listExports: (projectId: string, signal?: AbortSignal) => get<DataExportRow[]>(`/projects/${projectId}/exports`, signal),
   /** 平台配置导出（全局规则 / 角色 / Skill 源等） */
   createPlatformExport: (body?: {
     preset?: "platform_full" | "custom";
     modules?: string[];
     credentials?: { mode?: "excluded" | "metadata" };
   }) => send<DataExportRow>("POST", `/platform/exports`, body ?? { preset: "platform_full" }),
-  listPlatformExports: () => get<DataExportRow[]>(`/platform/exports`),
+  listPlatformExports: (signal?: AbortSignal) => get<DataExportRow[]>(`/platform/exports`, signal),
   getExport: (id: string) => get<DataExportRow>(`/exports/${id}`),
   downloadExport: async (id: string): Promise<void> => {
     const res = await authFetch(`/exports/${id}/download`, { cache: "no-store" });
@@ -3350,8 +3352,8 @@ export const api = {
   cancelImport: (id: string) => send<DataImportRow>("POST", `/imports/${id}/cancel`),
   deleteImport: (id: string) => send<{ ok: boolean }>("DELETE", `/imports/${id}`),
   globalSettings: () => get<GlobalSettings>("/global-settings"),
-  platformClaims: () => get<PlatformClaimsStatus>("/platform/claims"),
-  platformUpdates: () => get<PlatformUpdateStatus>("/platform/updates"),
+  platformClaims: (signal?: AbortSignal) => get<PlatformClaimsStatus>("/platform/claims", signal),
+  platformUpdates: (signal?: AbortSignal) => get<PlatformUpdateStatus>("/platform/updates", signal),
   patchGlobalSettings: (body: { rules?: Record<string, unknown>; finding_protocol?: FindingProtocolConfig | null }) =>
     send<GlobalSettings>("PATCH", "/global-settings", body),
   projectSkillSources: (projectId: string) =>
@@ -3417,8 +3419,8 @@ export const api = {
   ) => send<PublicUser>("PATCH", `/users/${id}`, body),
   resetUserPassword: (id: string, password: string) =>
     send<{ ok: boolean }>("POST", `/users/${id}/password`, { password }),
-  runtimeImages: (projectId?: string, search?: string) =>
-    get<RuntimeImageSummary[]>(`/runtime-images${qs({ project_id: projectId, search })}`),
+  runtimeImages: (projectId?: string, search?: string, signal?: AbortSignal) =>
+    get<RuntimeImageSummary[]>(`/runtime-images${qs({ project_id: projectId, search })}`, signal),
   runtimeImagesRegistry: () => get<RuntimeImageRegistry>("/runtime-images/registry"),
   setRuntimeImagesRegistryChannel: (channel: RuntimeImageRegistryChannel) =>
     send<RuntimeImageRegistryChannelUpdate | RuntimeImagePreparingResponse>("PATCH", "/runtime-images/registry/channel", { channel }),
@@ -3443,7 +3445,7 @@ export const api = {
       }>;
       repair_task: RuntimeImagePullTask | null;
     }>("POST", "/runtime-images/registry/reconcile", body ?? {}),
-  runtimeImage: (id: string) => get<RuntimeImageDetail>(`/runtime-images/${id}`),
+  runtimeImage: (id: string, signal?: AbortSignal) => get<RuntimeImageDetail>(`/runtime-images/${id}`, signal),
   detectLocalRuntimeImage: (imageId: string, image_ref: string) =>
     send<RuntimeImageLocalCandidate>("POST", `/runtime-images/${imageId}/detect-local`, { image_ref }),
   adoptLocalRuntimeImage: (imageId: string, body: { image_ref: string; expected_image_id: string }) =>
@@ -3588,7 +3590,7 @@ export const api = {
       error: string | null;
     }>(`/credentials/${id}/compatibility?${query.toString()}`);
   },
-  health: (withStartup = false) => get<{
+  health: (withStartup = false, signal?: AbortSignal) => get<{
     ok: boolean;
     ready: boolean;
     version: string;
@@ -3598,7 +3600,7 @@ export const api = {
     concurrency_limits?: Pick<EffectiveRules, "maxGlobalJobs" | "maxJobsPerProject" | "maxConcurrentProvisioning"> | null;
     opensandbox: { level: "ok" | "error" | "unconfigured" | "skipped"; domain: string; ready: boolean };
     ts: number;
-  }>(withStartup ? "/health/startup" : "/health", { cache: "no-store" }),
+  }>(withStartup ? "/health/startup" : "/health", { cache: "no-store", signal }),
   /** API schema 文档（OpenAPI 3 JSON；调度器豁免鉴权） */
   openApi: () => get<Record<string, unknown>>("/openapi.json"),
   /** schema 入口：format=openapi|summary|markdown */
