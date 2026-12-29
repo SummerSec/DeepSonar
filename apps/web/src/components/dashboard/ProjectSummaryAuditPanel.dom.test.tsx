@@ -78,7 +78,7 @@ function makeSummaryAudit(overrides: Partial<DashboardSummaryAudit> = {}): Dashb
     calendar_timezone: "Asia/Shanghai",
     period: "week",
     range: { start: "2026-12-23T00:00:00+08:00", end: "2026-12-29T10:00:00+08:00", days: ["2026-12-28", "2026-12-29"] },
-    raw_history_retained: true,
+    read_only: true,
     totals: {
       runs: 2,
       request_input: { recorded_runs: 1, unavailable_runs: 1, total_bytes: 2048, max_bytes: 2048 },
@@ -174,7 +174,7 @@ function makeSummaryAudit(overrides: Partial<DashboardSummaryAudit> = {}): Dashb
           status: "recorded",
           bytes: 1024,
           chars: 900,
-          basis: "persisted_payload_project_summary",
+          basis: "reserialized_persisted_project_summary",
           sections: [{ key: "findings_summary", count: 2, bytes: 256 }],
         },
         provider_usage: {
@@ -277,6 +277,11 @@ test("#1967 账本切换状态摘要审计按需拉取，区分不可取得/未�
   await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
   const text = document.body.textContent ?? "";
   assert.equal(auditCalls, 2);
+  assert.match(text, /持久化提示词最大/);
+  assert.match(text, /摘要序列化最大/);
+  assert.match(text, /只读查询，不改写历史记录/);
+  assert.doesNotMatch(text, /原始审计历史完整保留/);
+  assert.doesNotMatch(text, /摘要实际最大/);
   assert.match(text, /2\.0 KiB/);
   assert.match(text, /1\.0 KiB/);
   assert.match(text, /部分已确认/);

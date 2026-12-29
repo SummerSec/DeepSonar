@@ -237,14 +237,14 @@ export function ProjectSummaryAuditPanel({
       <dl className="usage-ledger__totals" aria-label="状态摘要审计汇总">
         <AuditStat label="评估记录" value={String(totals.runs)} />
         <AuditStat
-          label="请求输入最大"
+          label="持久化提示词最大"
           value={formatBytesOrUnavailable(totals.request_input.max_bytes)}
-          title={totals.request_input.total_bytes === null ? "未记录请求输入" : `合计 ${formatBytesOrUnavailable(totals.request_input.total_bytes)}`}
+          title={totals.request_input.total_bytes === null ? "未记录持久化提示词" : `持久化提示词合计 ${formatBytesOrUnavailable(totals.request_input.total_bytes)}`}
         />
         <AuditStat
-          label="摘要实际最大"
+          label="摘要序列化最大"
           value={formatBytesOrUnavailable(totals.summary_size.max_bytes)}
-          title={totals.summary_size.total_bytes === null ? "未记录摘要内容" : `合计 ${formatBytesOrUnavailable(totals.summary_size.total_bytes)}`}
+          title={totals.summary_size.total_bytes === null ? "未记录持久化摘要" : `持久化摘要重序列化合计 ${formatBytesOrUnavailable(totals.summary_size.total_bytes)}`}
         />
         <AuditStat
           label="提供方输入用量"
@@ -268,7 +268,7 @@ export function ProjectSummaryAuditPanel({
       </dl>
 
       <p className="usage-ledger__note">
-        {audit.range.days[0]} → {audit.range.days.at(-1)} · 北京时间 · 原始审计历史完整保留
+        {audit.range.days[0]} → {audit.range.days.at(-1)} · 北京时间 · 只读查询，不改写历史记录
       </p>
 
       {totals.runs === 0 ? (
@@ -277,7 +277,7 @@ export function ProjectSummaryAuditPanel({
         <>
           <div className="usage-ledger__series-box">
             <div className="usage-ledger__series-head">
-              <span>按日最大摘要规模与趋势</span>
+              <span>按日摘要序列化峰值</span>
               <small>峰值 {formatBytesOrUnavailable(maxSummaryBytesInSeries > 0 ? maxSummaryBytesInSeries : null)}</small>
             </div>
             <div
@@ -298,7 +298,7 @@ export function ProjectSummaryAuditPanel({
                   <div
                     key={day.date}
                     className="usage-ledger__col"
-                    title={`${day.date} · 记录 ${day.runs} · 请求最大 ${formatBytesOrUnavailable(day.request_input.max_bytes)} · 摘要最大 ${formatBytesOrUnavailable(day.summary_size.max_bytes)} · 提供方输入 ${formatProviderInputUsage(day.provider_usage)} · 异常 ${dayAnomalies}`}
+                    title={`${day.date} · 记录 ${day.runs} · 持久化提示词最大 ${formatBytesOrUnavailable(day.request_input.max_bytes)} · 摘要序列化最大 ${formatBytesOrUnavailable(day.summary_size.max_bytes)} · 提供方输入 ${formatProviderInputUsage(day.provider_usage)} · 异常 ${dayAnomalies}`}
                   >
                     {audit.series.length <= 14 && (
                       <span className="usage-ledger__val">
@@ -324,8 +324,8 @@ export function ProjectSummaryAuditPanel({
                   <tr>
                     <th>日期</th>
                     <th>记录</th>
-                    <th>请求输入最大</th>
-                    <th>摘要实际最大</th>
+                    <th>持久化提示词最大</th>
+                    <th>摘要序列化最大</th>
                     <th>提供方输入用量</th>
                     <th>提供方费用</th>
                     <th>完整性状态</th>
@@ -365,8 +365,8 @@ export function ProjectSummaryAuditPanel({
                     <tr>
                       <th>项目</th>
                       <th>记录</th>
-                      <th>请求输入最大</th>
-                      <th>摘要实际最大</th>
+                      <th>持久化提示词最大</th>
+                      <th>摘要序列化最大</th>
                       <th>提供方输入用量</th>
                       <th>提供方费用</th>
                       <th>异常计数</th>
@@ -410,8 +410,8 @@ export function ProjectSummaryAuditPanel({
                     <tr>
                       <th>时间 / 轮次</th>
                       {scope === "global" && <th>项目</th>}
-                      <th>请求输入规模</th>
-                      <th className="is-audit-details">摘要实际大小</th>
+                      <th>持久化提示词字节</th>
+                      <th className="is-audit-details">摘要序列化字节</th>
                       <th>提供方输入用量</th>
                       <th>提供方费用</th>
                       <th className="is-audit-details">状态与完整性</th>
@@ -442,7 +442,7 @@ export function ProjectSummaryAuditPanel({
                             <span>{formatBytesOrUnavailable(run.summary_size.bytes)}</span>
                             {run.summary_size.sections.length > 0 && (
                               <details className="mt-1">
-                                <summary className="cursor-pointer text-[11px] text-zinc-400">分段字节</summary>
+                                <summary className="cursor-pointer text-[11px] text-zinc-400">分段序列化字节</summary>
                                 <ul className="mt-1 space-y-0.5 text-[11px] font-mono text-zinc-400">
                                   {run.summary_size.sections.map((section) => (
                                     <li key={section.key}>

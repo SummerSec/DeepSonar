@@ -299,7 +299,7 @@ export interface SummaryAuditSizeMeasurement {
   status: "recorded" | "unavailable";
   bytes: number | null;
   chars: number | null;
-  basis: "persisted_dispatched_prompt" | "persisted_payload_project_summary" | "not_recorded";
+  basis: "persisted_dispatched_prompt" | "reserialized_persisted_project_summary" | "not_recorded";
 }
 
 export interface SummaryAuditSectionMetric {
@@ -395,7 +395,7 @@ export interface DashboardSummaryAudit {
   calendar_timezone: string;
   period: UsagePeriod;
   range: { start: string; end: string; days: string[] };
-  raw_history_retained: true;
+  read_only: true;
   totals: SummaryAuditAggregateMetrics;
   series: Array<SummaryAuditAggregateMetrics & { date: string }>;
   projects: Array<SummaryAuditAggregateMetrics & {
