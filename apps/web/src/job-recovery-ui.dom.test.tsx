@@ -190,7 +190,24 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
     });
     await context.test("unknown effects and missing or mismatched state do not grant retry", async () => {
       scopes = ["jobs:control"];
+      const blockingItem = {
+        effect_row_id: "effect-1",
+        effect_id: "run",
+        job_id: detail.job.id,
+        job_type: detail.job.type,
+        job_status: detail.job.status,
+        attempt_id: "att-1",
+        effect_kind: "agent_run",
+        status: "unknown" as const,
+        replay_policy: "never",
+        ledger_settlement_status: null,
+        missing_evidence: "exact_host_destroy_receipt",
+        owner_role: "admin" as const,
+        diagnostics_path: `/jobs/${detail.job.id}/recovery-diagnostics`,
+        settlement_path: `/jobs/${detail.job.id}/effects/effect-1/settlement`,
+      };
       detail.effects = [{ id: "effect-1", effect_id: "run", effect_kind: "agent_run", status: "unknown" }] as JobDetail["effects"];
+      detail.effect_reconciliation = { blocking_effects: [blockingItem], usage_awaiting_verification: [] };
       detail.job.execution_state!.allowed_actions = ["reconcile_effects"];
       detail.job.execution_state!.blocker = "effects_require_reconciliation";
       await mount(); assert.equal(recoveryButtons().length, 0);
@@ -198,10 +215,22 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       assert.match(dom.window.document.querySelector('[aria-label="修复反馈"]')!.firstElementChild!.textContent!, /未核实/);
       const unresolved = detail.effects;
       detail.effects = [{ ...unresolved[0], effect_kind: "gateway_model_request", usage_awaiting_verification: true }];
+      detail.effect_reconciliation = {
+        blocking_effects: [],
+        usage_awaiting_verification: [{
+          ...blockingItem,
+          effect_kind: "gateway_model_request",
+          ledger_settlement_status: "unknown",
+          missing_evidence: "job_usage_ledger_settled",
+          owner_role: "platform_administrator",
+          settlement_path: null,
+        }],
+      };
       await mount();
       assert.match(recoverySummary(), /模型用量待核实/);
       assert.doesNotMatch(recoverySummary(), /外部操作/);
       detail.effects = unresolved;
+      detail.effect_reconciliation = { blocking_effects: [blockingItem], usage_awaiting_verification: [] };
       detail.job.execution_state!.status = "running";
       detail.job.execution_state!.allowed_actions = ["request_recovery"];
       await mount(); assert.equal(recoveryButtons().length, 0);
@@ -211,42 +240,60 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       jobError = true; await mount(); assert.equal(recoveryButtons().length, 0);
       assert.match(dom.window.document.body.textContent!, /读取失败/);
     });
-    await context.test("#1624 EffectReconciliationView separates blocking effects and awaiting usage and gates operator settlement by admin", async () => {
-      const { EffectReconciliationView, splitJobUnsettledEffects } = await import("./components/EffectReconciliationView");
-      const fallbackSplit = splitJobUnsettledEffects({
+    await context.test("#1624 / #1975 EffectReconciliationView uses authoritative effect_reconciliation, labels provision/shared_asset_deliver, and gates operator settlement by admin", async () => {
+      const { EffectReconciliationView, effectKindLabel, splitJobUnsettledEffects } = await import("./components/EffectReconciliationView");
+      assert.equal(effectKindLabel("provision"), "沙箱准备");
+      assert.equal(effectKindLabel("shared_asset_deliver"), "共享资产投递");
+      const emptySplit = splitJobUnsettledEffects({
         ...detail,
         effect_reconciliation: undefined,
-        effects: [
-          {
-            id: "eff-row-usage",
-            attempt_id: "att-1",
-            effect_id: "gateway_model_request:tok:103",
-            effect_kind: "gateway_model_request",
-            replay_policy: "never",
-            status: "unknown",
-            error: "模型请求完整用量无法确认",
-            effect_started_at: null,
-            settled_at: null,
-            ledger_settlement_status: "unknown",
-            usage_awaiting_verification: true,
-          },
-          {
-            id: "eff-row-block",
-            attempt_id: "att-1",
-            effect_id: "agent_run:1",
-            effect_kind: "agent_run",
-            replay_policy: "never",
-            status: "unknown",
-            error: null,
-            effect_started_at: null,
-            settled_at: null,
-          },
-        ],
       });
-      assert.equal(fallbackSplit.blocking_effects.length, 1);
-      assert.equal(fallbackSplit.usage_awaiting_verification.length, 1);
-      assert.equal(fallbackSplit.usage_awaiting_verification[0]?.settlement_path, null);
-      assert.equal(fallbackSplit.blocking_effects[0]?.settlement_path, "/jobs/ended/effects/eff-row-block/settlement");
+      assert.deepEqual(emptySplit, { blocking_effects: [], usage_awaiting_verification: [] });
+      const authoritativeSplit = splitJobUnsettledEffects({
+        ...detail,
+        effect_reconciliation: {
+          blocking_effects: [
+            {
+              effect_row_id: "eff-row-block",
+              effect_id: "agent_run:1",
+              job_id: detail.job.id,
+              job_type: detail.job.type,
+              job_status: detail.job.status,
+              attempt_id: "att-1",
+              effect_kind: "provision",
+              status: "unknown",
+              replay_policy: "never",
+              ledger_settlement_status: null,
+              missing_evidence: "sandbox_identity_evidence",
+              owner_role: "admin",
+              diagnostics_path: `/jobs/${detail.job.id}/recovery-diagnostics`,
+              settlement_path: `/jobs/${detail.job.id}/effects/eff-row-block/settlement`,
+            },
+          ],
+          usage_awaiting_verification: [
+            {
+              effect_row_id: "eff-row-usage",
+              effect_id: "gateway_model_request:tok:103",
+              job_id: detail.job.id,
+              job_type: detail.job.type,
+              job_status: detail.job.status,
+              attempt_id: "att-1",
+              effect_kind: "gateway_model_request",
+              status: "unknown",
+              replay_policy: "never",
+              ledger_settlement_status: "unknown",
+              missing_evidence: "job_usage_ledger_settled",
+              owner_role: "platform_administrator",
+              diagnostics_path: `/jobs/${detail.job.id}/recovery-diagnostics`,
+              settlement_path: null,
+            },
+          ],
+        },
+      });
+      assert.equal(authoritativeSplit.blocking_effects.length, 1);
+      assert.equal(authoritativeSplit.usage_awaiting_verification.length, 1);
+      assert.equal(authoritativeSplit.usage_awaiting_verification[0]?.settlement_path, null);
+      assert.equal(authoritativeSplit.blocking_effects[0]?.settlement_path, "/jobs/ended/effects/eff-row-block/settlement");
 
       const settleCalls: Array<{ jobId: string; effectRowId: string; body: Record<string, unknown> }> = [];
       let refreshed = 0;
@@ -269,8 +316,8 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       await act(async () => {
         root.render(
           <EffectReconciliationView
-            blockingEffects={fallbackSplit.blocking_effects}
-            usageAwaitingVerification={fallbackSplit.usage_awaiting_verification}
+            blockingEffects={authoritativeSplit.blocking_effects}
+            usageAwaitingVerification={authoritativeSplit.usage_awaiting_verification}
             canAdminSettle={false}
           />,
         );
@@ -287,9 +334,9 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       await act(async () => {
         root.render(
           <EffectReconciliationView
-            blockingEffects={fallbackSplit.blocking_effects}
+            blockingEffects={authoritativeSplit.blocking_effects}
             blockingEffectsTruncated
-            usageAwaitingVerification={fallbackSplit.usage_awaiting_verification}
+            usageAwaitingVerification={authoritativeSplit.usage_awaiting_verification}
             usageAwaitingVerificationTruncated
             canAdminSettle
             onSettled={() => { refreshed += 1; }}
@@ -365,7 +412,7 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       await act(async () => {
         root.render(
           <EffectReconciliationView
-            blockingEffects={fallbackSplit.blocking_effects}
+            blockingEffects={authoritativeSplit.blocking_effects}
             usageAwaitingVerification={[]}
             canAdminSettle
             onSettled={() => { refreshed += 1; }}

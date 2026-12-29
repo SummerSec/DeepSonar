@@ -4,6 +4,7 @@
  */
 import type { ControlCheckDiagnosis } from "@deepsonar/shared-types";
 import { sql } from "./db.js";
+import { strictUnsettledEffectConditionSql } from "./domains/job-attempt/effect-status-predicates.js";
 import { inspectFactRetainedEvidence } from "./fact-evidence-retained.js";
 import { criterionEvidenceBudget, type EvidenceReadBudget } from "./domains/plan-protocol/criterion-evidence.js";
 import {
@@ -153,7 +154,7 @@ export async function loadFactEvidenceTrace(
            art.id AS artifact_id,art.project_id AS artifact_project_id,art.canvas_id AS artifact_canvas_id,
            art.job_id AS artifact_job_id,art.status AS artifact_status,art.superseded_at,
            art.source_operation,
-           EXISTS(SELECT 1 FROM job_attempt_effects x WHERE x.job_id=j.id AND x.status IN ('unknown','effect_pending')) AS unsafe_effect
+           EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND ${strictUnsettledEffectConditionSql(tx)}) AS unsafe_effect
     FROM canvas_nodes n
     JOIN jobs j ON j.id = n.job_id
     LEFT JOIN artifacts art ON art.id::text=n.body_json->>'artifact_id' AND art.node_id=n.id

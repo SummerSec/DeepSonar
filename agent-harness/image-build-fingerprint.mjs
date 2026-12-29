@@ -118,6 +118,8 @@ export const PRESETS = {
       "deploy/runtime-image-registry.json",
       "deploy/worker-register.mjs",
       "deploy/worker-register-contract.mjs",
+      "deploy/effect-usage-sql-contract.mjs",
+      "deploy/effect-usage-sql-contract.d.mts",
     ],
     platforms: "linux/amd64,linux/arm64",
   },

@@ -51,6 +51,7 @@ import { projectJobProviderFields, projectJobSnapshot } from "../credential/proj
 import { projectContextDiagnostics } from "../context/index.js";
 import { readProvisionFailureEvidence } from "../../provision-failure-evidence.js";
 import { describeMissingEffectEvidence, gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
+import { isActiveInflightEffect } from "../job-attempt/effect-status-predicates.js";
 import { readRuntimeProcessEvidence } from "../../runtime-process-evidence.js";
 import {
   JOB_NOT_CANCELLABLE,
@@ -684,11 +685,26 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     // 没有任何按次证据能把 rerun 审计绑到某一次失败（audit 只记 Job 级状态），
     // 所以不做时间窗猜测：之后还有 Attempt 但无按次证据时如实留 unknown。
     const failedAttemptStatuses = new Set(["failed", "timeout", "cancelled", "orphan", "interrupted", "unknown"]);
+    const attemptById = new Map(attempts.map((attempt) => [String(attempt.id), attempt]));
     const blockingEffects: Array<Record<string, unknown>> = [];
     const usageAwaitingVerification: Array<Record<string, unknown>> = [];
     for (const effect of effects) {
       const effectStatus = String(effect.status);
       if (effectStatus !== "unknown" && effectStatus !== "effect_pending") continue;
+      const attempt = attemptById.get(String(effect.attempt_id));
+      if (
+        isActiveInflightEffect({
+          jobStatus: job.status,
+          attemptStatus: attempt?.status,
+          attemptCancelRequested: attempt?.cancel_requested,
+          effectStatus,
+          effectKind: effect.effect_kind,
+          effectAttemptId: String(effect.attempt_id),
+          attemptId: attempt ? String(attempt.id) : null,
+        })
+      ) {
+        continue;
+      }
       const awaitingUsage = effect.usage_awaiting_verification === true;
       const effectRowId = String(effect.id);
       const item = {

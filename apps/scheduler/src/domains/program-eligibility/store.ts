@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Actor } from "../../auth.js";
 import { sql } from "../../db.js";
+import { strictUnsettledEffectConditionSql } from "../job-attempt/effect-status-predicates.js";
 import {
   ProgramEligibilityReviewRecord,
   ProgramMaterialRevokeRequest,
@@ -506,8 +507,8 @@ export async function loadCurrentFindingBinding(db: Db, findingId: string): Prom
            vr.status AS verification_round_status, vr.final_outcome AS verification_round_outcome,
            verify_job.status AS verify_job_status, verify_attempt.id AS verify_attempt_id,
            verify_attempt.status AS verify_attempt_status, verify_latest.id AS verify_latest_attempt_id,
-           EXISTS(SELECT 1 FROM job_attempt_effects fx WHERE fx.job_id=source_job.id AND fx.status IN ('unknown','effect_pending')) AS source_unsafe_effect,
-           EXISTS(SELECT 1 FROM job_attempt_effects fx WHERE fx.job_id=verify_job.id AND fx.status IN ('unknown','effect_pending')) AS verify_unsafe_effect,
+           EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=source_job.id AND ${strictUnsettledEffectConditionSql(db)}) AS source_unsafe_effect,
+           EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=verify_job.id AND ${strictUnsettledEffectConditionSql(db)}) AS verify_unsafe_effect,
            vr.requirements_json, vr.evidence_snapshot_json,
            ARRAY(SELECT DISTINCT al.actor_id FROM audit_logs al
                  WHERE al.resource_type='job' AND al.resource_id=source_job.id::text
@@ -578,7 +579,7 @@ async function loadEvidenceBindings(db: Db, finding: CurrentFindingBinding, refs
              a.status AS artifact_status, a.superseded_at AS artifact_superseded_at, a.source_operation,
              j.id::text AS job_id, j.status AS job_status, ev.attempt_id::text AS attempt_id,
              attempt.status AS attempt_status, latest.id::text AS latest_attempt_id,
-             EXISTS(SELECT 1 FROM job_attempt_effects fx WHERE fx.job_id=j.id AND fx.status IN ('unknown','effect_pending')) AS unsafe_effect,
+             EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND ${strictUnsettledEffectConditionSql(db)}) AS unsafe_effect,
              n.verification_status AS node_verification_status, NULL::text AS evidence_sha256,
              'fact'::text AS evidence_kind, NULL::text AS evidence_polarity,
              NULL::text AS evidence_statement, n.body_json AS evidence_payload
@@ -595,7 +596,7 @@ async function loadEvidenceBindings(db: Db, finding: CurrentFindingBinding, refs
              a.status AS artifact_status, a.superseded_at AS artifact_superseded_at, a.source_operation,
              j.id::text AS job_id, j.status AS job_status, ev.attempt_id::text AS attempt_id,
              attempt.status AS attempt_status, latest.id::text AS latest_attempt_id,
-             EXISTS(SELECT 1 FROM job_attempt_effects fx WHERE fx.job_id=j.id AND fx.status IN ('unknown','effect_pending')) AS unsafe_effect,
+             EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND ${strictUnsettledEffectConditionSql(db)}) AS unsafe_effect,
              NULL::text AS node_verification_status, e.sha256 AS evidence_sha256,
              e.kind AS evidence_kind, e.polarity AS evidence_polarity, e.statement AS evidence_statement, e.payload_json AS evidence_payload
       FROM artifact_evidence e

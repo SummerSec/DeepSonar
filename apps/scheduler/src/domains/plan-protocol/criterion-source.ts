@@ -1,5 +1,5 @@
 import type { sql } from "../../db.js";
-import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
+import { drainBlockingEffectConditionSql } from "../job-attempt/effect-status-predicates.js";
 import { taskInputSha256 } from "./task-input.js";
 import { contentSha256 } from "./criterion-model.js";
 import { criterionEvidenceBudget, inspectCriterionEvidence, type EvidenceReadBudget } from "./criterion-evidence.js";
@@ -19,7 +19,7 @@ export async function loadCriterionSource(
         LEFT JOIN job_usage_ledger l
           ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
         WHERE e.attempt_id = ja.id
-          AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(db)}))) AS unknown_effect
+          AND ${drainBlockingEffectConditionSql(db)}) AS unknown_effect
     FROM canvas_nodes n
     JOIN canvases c ON c.id = n.canvas_id AND c.project_id = ${projectId}
     JOIN artifacts a ON a.id = CASE

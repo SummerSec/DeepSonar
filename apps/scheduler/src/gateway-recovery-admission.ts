@@ -1,4 +1,5 @@
 import type { sql } from "./db.js";
+import { gatewayRecoveryUnresolvedEffectConditionSql } from "./domains/job-attempt/effect-status-predicates.js";
 import { readNoEffectReceipt } from "./gateway-admission-receipt.js";
 import { GatewayWorkloadPolicyError, type GatewayWorkload } from "./gateway-om-budget.js";
 import { GATEWAY_MODEL_RECOVERY_LIMIT } from "./runtime-knobs.js";
@@ -115,8 +116,8 @@ export async function assertGatewayRecoveryAllowed(db: Database, input: {
   const [used] = await db`SELECT effect_id FROM job_attempt_effects WHERE job_id=${input.jobId}
     AND intent_json->>'gateway_retry_of'=${input.retryOf}`;
   if (used || input.requestId === input.retryOf) reject("gateway_recovery_already_consumed");
-  const [unresolved] = await db`SELECT effect_id FROM job_attempt_effects WHERE job_id=${input.jobId}
-    AND (status='unknown' OR (status='effect_pending' AND NOT (effect_kind='agent_run' AND attempt_id=${input.attemptId}))) LIMIT 1`;
+  const [unresolved] = await db`SELECT e.effect_id FROM job_attempt_effects e WHERE e.job_id=${input.jobId}
+    AND ${gatewayRecoveryUnresolvedEffectConditionSql(db, input.attemptId)} LIMIT 1`;
   if (unresolved) reject("gateway_recovery_effect_unresolved");
   const rows = await db`SELECT e.*, l.settlement_status AS ledger_status, l.source AS ledger_source,
     l.total_tokens,l.input_tokens,l.output_tokens,l.cache_read_input_tokens,l.cache_creation_input_tokens,l.adjustment_tokens,

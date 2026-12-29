@@ -584,12 +584,10 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     assert.equal((await ingestion.ingestEvent(disconnected.jobId, done)).deduped, true);
     const { settleAttemptTerminal } = await import("./domains/job-attempt/application.js");
     await sql.begin(tx => settleAttemptTerminal(tx as unknown as typeof sql, disconnected.jobId, "succeeded", {}, "完成回归"));
-    const { reconcileJobEffects, runEffectReconcile } = await import("./domains/job-attempt/reconcile-effects-runner.js");
+    const { runEffectReconcile } = await import("./domains/job-attempt/reconcile-effects-runner.js");
     const migration = sql as unknown as MigrationConnection;
-    const reconcile = await reconcileJobEffects(migration, disconnected.jobId, "fixture:job");
+    const reconcile = await runEffectReconcile(migration, { action: "apply", operation_id: "fixture:global" });
     assert.equal(reconcile.applied, 0);
-    assert.deepEqual(reconcile.remainingKinds, ["gateway_model_request"]);
-    await runEffectReconcile(migration, { action: "apply", operation_id: "fixture:global" });
     assert.deepEqual(await readCost(), cost, "完成和后台对账均保留缺少证据的账目");
     assert.equal(calls, beforeDisconnect + 2, "完成提交不会重发模型请求");
 

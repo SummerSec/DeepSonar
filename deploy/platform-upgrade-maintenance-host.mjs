@@ -5,7 +5,14 @@ import {resolve, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHash, randomBytes} from 'node:crypto';
 import {hostAdapter, platformValues} from './platform-upgrade-host.mjs';
-import {assertDrained, createMonotonicDeadlineBudget, forwardVersion, PLATFORM_CLAIMS_SNAPSHOT_SQL as claimsSql} from './platform-upgrade.mjs';
+import {
+  assertDrained,
+  buildPlatformClaimsSnapshotSql,
+  createMonotonicDeadlineBudget,
+  forwardVersion,
+  GATEWAY_USAGE_AWAITING_CAPABILITY_PROBE_SQL as awaitingUsageProbeSql,
+  supportsAwaitingUsageProbeResult,
+} from './platform-upgrade.mjs';
 import {createDatabaseFence, databaseIdentity} from './platform-upgrade-database.mjs';
 import {createCandidateManager} from './platform-upgrade-candidate.mjs';
 import {runMaintenanceUpgrade} from './platform-upgrade-maintenance.mjs';
@@ -219,9 +226,18 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
   };
   const openSandboxSpawn = options.run ? options.spawn : spawn;
   const inspectOpenSandboxManifest = options.inspectOpenSandboxManifest ?? (options.run ? null : inspectRuntimeManifestAsync);
+  const awaitingUsageSupportCache = new Map();
+  const readClaimsSnapshot = async (cacheKey, queryScalar) => {
+    let supportsAwaitingUsage = awaitingUsageSupportCache.get(cacheKey);
+    if (supportsAwaitingUsage === undefined) {
+      supportsAwaitingUsage = supportsAwaitingUsageProbeResult(await queryScalar(awaitingUsageProbeSql));
+      awaitingUsageSupportCache.set(cacheKey, supportsAwaitingUsage);
+    }
+    return queryScalar(buildPlatformClaimsSnapshotSql({supportsAwaitingUsage}));
+  };
   const checkClaims = async (state, remainingMs, {failFastOnUnpaused = false} = {}) => {
     const saved = await secrets(state);
-    const result = await adminScalar(state, {database: saved.source.database, sql: claimsSql, remainingMs});
+    const result = await readClaimsSnapshot(saved.source.database, sql => adminScalar(state, {database: saved.source.database, sql, remainingMs}));
     if (failFastOnUnpaused && (result?.claims_paused !== true || result?.reason !== 'platform_upgrade')) {
       throw Object.assign(
         new Error(
@@ -419,7 +435,7 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
       const preflight = await configurationPreflight({target, identity: prior, resetProjection: resetRoleIdentity});
       const registeredWorkerIds = await transport.scalar({image: values.DEEPSONAR_SCHEDULER_IMAGE, ...prior, sql: "SELECT coalesce(json_agg(id ORDER BY id),'[]'::json) FROM worker_nodes WHERE kind='remote'"});
       const inventory = await loadManagedInventory(options.nodes);
-      const sourceClaims = await transport.scalar({image: values.DEEPSONAR_SCHEDULER_IMAGE, ...prior, sql: claimsSql});
+      const sourceClaims = await readClaimsSnapshot(prior.database, sql => transport.scalar({image: values.DEEPSONAR_SCHEDULER_IMAGE, ...prior, sql}));
       const blocking_errors = [...cli.plan.blocking_errors, ...preflight.blocking_errors.filter(error => error.code !== 'DATABASE_SCHEMA_MISMATCH')];
       let managedNodes = null;
       try {managedNodes = maintenanceNodes({inventory, registeredWorkerIds, transport: options.nodeTransport, sshOptions: options.sshOptions, run, commandEnv});} catch {blocking_errors.push({code: 'MANAGED_NODE_INVENTORY_MISMATCH'});}
@@ -506,7 +522,7 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
             if (actual.source_volume_identity) workerSourceVolumes[node.id] = actual.source_volume_identity;
           }
         }
-        saved = {generation: state.generation, bindingHash: hash(JSON.stringify(state.binding)), source: prior, sourceClaims: await transport.scalar({image: image(state), ...prior, sql: claimsSql}),
+        saved = {generation: state.generation, bindingHash: hash(JSON.stringify(state.binding)), source: prior, sourceClaims: await readClaimsSnapshot(prior.database, sql => transport.scalar({image: image(state), ...prior, sql})),
           admin: cluster?.admin ?? databaseIdentity('ds_maintenance'), adminOperationId: cluster?.operationId ?? state.generation, clusterId: cluster?.clusterId,
           candidateDatabase: `ds_upgrade_${state.generation.replaceAll('-', '')}`, runtime: databaseIdentity('ds_runtime'), rollbackRuntime: databaseIdentity('ds_rollback'),
           workerToken: randomBytes(32).toString('hex'), inventory,
@@ -891,10 +907,10 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
       const databaseFence = await fenceFor(state);
       let sourceClaims, sourceRoleLogin;
       try {
-        sourceClaims = await adminScalar(state, {database: saved.source.database, sql: claimsSql});
+        sourceClaims = await readClaimsSnapshot(saved.source.database, sql => adminScalar(state, {database: saved.source.database, sql}));
         sourceRoleLogin = await adminScalar(state, {database: 'postgres', sql: `SELECT rolcanlogin FROM pg_roles WHERE rolname=${literal(saved.source.role)}`});
       } catch {
-        sourceClaims = await transport.scalar({image: image(state), ...saved.source, sql: claimsSql});
+        sourceClaims = await readClaimsSnapshot(saved.source.database, sql => transport.scalar({image: image(state), ...saved.source, sql}));
         sourceRoleLogin = true; // Successful authentication by the original role proves it remains usable.
       }
       if (sourceRoleLogin && (!sourceClaims.claims_paused || sourceClaims.reason !== 'platform_upgrade')) {

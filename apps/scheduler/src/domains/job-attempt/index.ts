@@ -55,3 +55,14 @@ export {
   registerProvisionCancellation,
   type ProvisionCancellation,
 } from "./provision-cancellation.js";
+export {
+  drainBlockingEffectConditionSql,
+  gatewayRecoveryUnresolvedEffectConditionSql,
+  isActiveInflightEffect,
+  projectionBlockingEffectConditionSql,
+  projectionBlockingEffectForOwnerConditionSql,
+  projectionVisibleUnsettledEffectConditionSql,
+  strictAttemptEffectConditionSql,
+  strictUnknownEffectConditionSql,
+  strictUnsettledEffectConditionSql,
+} from "./effect-status-predicates.js";

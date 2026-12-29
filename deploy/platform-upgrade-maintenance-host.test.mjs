@@ -93,6 +93,7 @@ async function probe(t, {row, runtimeExists = true, exists = true, table = true,
     calls.push({args, input});
     if (args.includes('ps')) return Buffer.from('a'.repeat(64));
     const {sql} = JSON.parse(input);
+    if (sql.includes('information_schema.columns')) return Buffer.from(JSON.stringify([{supports_awaiting_usage: true}]));
     if (sql.includes("'claims_paused'")) return Buffer.from(JSON.stringify([{value: claims}]));
     if (sql.includes('FROM runtime_image_scans')) return Buffer.from(JSON.stringify([{value: JSON.stringify({active: scans?.active ?? 0, stale: scans?.stale ?? 0})}]));
     if (sql.includes('SELECT rolcanlogin')) return Buffer.from('[{"value":true}]');
@@ -485,9 +486,10 @@ test('in-flight apply and resume-rollback still reject modified Compose files', 
   );
 });
 
-test('maintenance host reuses shared PLATFORM_CLAIMS_SNAPSHOT_SQL excluding awaiting-usage gateway rows', () => {
+test('maintenance host reuses shared buildPlatformClaimsSnapshotSql with Schema 61-75 column probe', () => {
   const source = readFileSync(`${fileURLToPath(new URL('..', import.meta.url))}deploy/platform-upgrade-maintenance-host.mjs`, 'utf8');
-  assert.match(source, /PLATFORM_CLAIMS_SNAPSHOT_SQL as claimsSql/);
+  assert.match(source, /buildPlatformClaimsSnapshotSql/);
+  assert.match(source, /GATEWAY_USAGE_AWAITING_CAPABILITY_PROBE_SQL as awaitingUsageProbeSql/);
   assert.doesNotMatch(source, /SELECT count\(\*\) FROM job_attempt_effects WHERE status\s*=\s*'unknown'/);
   assert.doesNotMatch(source, /legacy\.drain\(/);
 });
@@ -499,6 +501,7 @@ async function pauseAndDrainFixture(t, {
   legacyAfter = {claims_paused: true, reason: 'platform_upgrade', drained: false, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 92},
   claimsForSql,
   scansForSql = () => ({active: 0, stale: 0}),
+  supportsAwaitingUsage = true,
   drainTimeoutMs = 500,
   drainIntervalMs = 10,
   onTimedCommand,
@@ -569,10 +572,13 @@ async function pauseAndDrainFixture(t, {
     if (sql.includes('pg_roles')) {
       return Buffer.from(JSON.stringify([{value: [{oid: 10, name: 'deepsonar', login: true, superuser: true}]}]));
     }
+    if (sql.includes('information_schema.columns')) {
+      return Buffer.from(JSON.stringify([{supports_awaiting_usage: supportsAwaitingUsage}]));
+    }
     if (sql.includes("'claims_paused'")) {
       sqlClaimsPolls += 1;
       const result = claimsForSql
-        ? claimsForSql({poll: sqlClaimsPolls, paused, advance})
+        ? claimsForSql({poll: sqlClaimsPolls, paused, advance, sql})
         : {claims_paused: paused, reason: paused ? 'platform_upgrade' : null, drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0};
       return Buffer.from(JSON.stringify([{value: result}]));
     }
@@ -704,11 +710,25 @@ test('pauseAndDrain rejects a successful scan exactly at the deadline', async t 
 test('pauseAndDrain shares one shrinking timeout across Compose lookups and SQL containers', async t => {
   const timeouts = [];
   const {io, state} = await pauseAndDrainFixture(t, {
-    drainTimeoutMs: 40,
+    drainTimeoutMs: 50,
     onTimedCommand: ({timeoutMs, advance}) => { timeouts.push(timeoutMs); advance(7); },
   });
   assert.deepEqual(await io.pauseAndDrain(state), {paused: true});
-  assert.deepEqual(timeouts, [40, 33, 26, 19]);
+  assert.deepEqual(timeouts, [50, 43, 36, 29, 22, 15]);
+});
+
+test('#1975 pauseAndDrain falls back fail-closed on Schema 61-75 source without job_token_id/workload', async t => {
+  let seenClaimsSql = '';
+  const {io, state} = await pauseAndDrainFixture(t, {
+    supportsAwaitingUsage: false,
+    claimsForSql: ({sql}) => {
+      seenClaimsSql = sql;
+      return {claims_paused: true, reason: 'platform_upgrade', drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0};
+    },
+  });
+  assert.deepEqual(await io.pauseAndDrain(state), {paused: true});
+  assert.match(seenClaimsSql, /'unknown_effect_attempts', \(SELECT count\(\*\) FROM job_attempt_effects WHERE status='unknown'\)/);
+  assert.doesNotMatch(seenClaimsSql, /job_token_id|workload|job_usage_ledger/i);
 });
 
 test('pauseAndDrain skips SQL if Compose lookup uses the entire remaining time', async t => {

@@ -11,7 +11,15 @@ import { createGzip, gzipSync } from 'node:zlib';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getDefaultResultOrder, setDefaultResultOrder } from 'node:dns';
-import { assertDrained, createMonotonicDeadlineBudget, PLATFORM_CLAIMS_SNAPSHOT_SQL, streamVerifiedBackupFile, verifyBackup } from './platform-upgrade.mjs';
+import {
+  assertDrained,
+  buildPlatformClaimsSnapshotSql,
+  createMonotonicDeadlineBudget,
+  GATEWAY_USAGE_AWAITING_CAPABILITY_PROBE_SQL,
+  streamVerifiedBackupFile,
+  supportsAwaitingUsageProbeResult,
+  verifyBackup,
+} from './platform-upgrade.mjs';
 import { assertPrivateFile, withPrivateWriteStream } from './platform-upgrade-filesystem.mjs';
 import { isRunFailure, runFailureMessage, spawnStreamingDocker } from './platform-upgrade-maintenance-transport.mjs';
 import { CONFIG_SNAPSHOT_SQL, preflightBlock, targetConfigurationPreflight } from './platform-upgrade-preflight.mjs';
@@ -323,9 +331,9 @@ export function hostAdapter(options = {}) {
       const sleep = options.drainSleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
       const intervalMs = options.drainIntervalMs ?? 2000;
       while (true) {
-        const timeoutMs = budget.remainingMs();
+        budget.remainingMs();
         try {
-          const snapshot = await adapter.recoveryClaims(timeoutMs);
+          const snapshot = await adapter.recoveryClaims(() => budget.remainingMs());
           assertDrained(snapshot);
           budget.remainingMs();
           return;
@@ -464,8 +472,16 @@ export function hostAdapter(options = {}) {
       assertDrained(await adapter.recoveryClaims());
       dc(['stop', 'scheduler', 'image-admission', 'web']);
     },
-    async recoveryClaims(timeoutMs) {
-      const value = timeoutMs === undefined ? sql(PLATFORM_CLAIMS_SNAPSHOT_SQL) : sql(PLATFORM_CLAIMS_SNAPSHOT_SQL, timeoutMs);
+    async recoveryClaims(timeoutMsOrBudget) {
+      const nextTimeout = () => (typeof timeoutMsOrBudget === 'function' ? timeoutMsOrBudget() : timeoutMsOrBudget);
+      const probeTimeout = nextTimeout();
+      const probeRaw = probeTimeout === undefined
+        ? sql(GATEWAY_USAGE_AWAITING_CAPABILITY_PROBE_SQL)
+        : sql(GATEWAY_USAGE_AWAITING_CAPABILITY_PROBE_SQL, probeTimeout);
+      const supportsAwaitingUsage = supportsAwaitingUsageProbeResult(probeRaw);
+      const snapshotSql = buildPlatformClaimsSnapshotSql({ supportsAwaitingUsage });
+      const snapshotTimeout = nextTimeout();
+      const value = snapshotTimeout === undefined ? sql(snapshotSql) : sql(snapshotSql, snapshotTimeout);
       return JSON.parse(value);
     },
     async forcePaused() {

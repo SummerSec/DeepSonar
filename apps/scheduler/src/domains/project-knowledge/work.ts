@@ -13,6 +13,7 @@ import { COEXISTENCE_INPUT_REF, prepareTrialSupport } from "./trial-support.js";
 import { closeoutEvaluationSelection, isCloseoutEvaluation } from "./closeout-evaluation-key.js";
 import { findTaskKnowledgeCandidate } from "./closeout-preview.js";
 import { prepareKnowledgeRevisionFeedback } from "./revision-feedback.js";
+import { drainBlockingEffectConditionSql } from "../job-attempt/effect-status-predicates.js";
 
 type Db = typeof sql;
 type Row = Record<string, unknown>;
@@ -347,8 +348,11 @@ export function createKnowledgeWorkScheduler(input: KnowledgeWorkSchedulerInput)
         }
         const selected = await findTaskKnowledgeCandidate(tx, String(work.project_id), closeout.rootId, closeout.fingerprint);
         const [admissible] = await tx`SELECT 1 FROM projects p WHERE p.id=${String(work.project_id)} AND p.status='active'
-          AND NOT EXISTS (SELECT 1 FROM job_attempt_effects e WHERE e.job_id=${String(work.origin_job_id)}
-            AND e.status IN ('effect_pending','unknown'))`;
+          AND NOT EXISTS (SELECT 1 FROM job_attempt_effects e
+            LEFT JOIN job_usage_ledger l
+              ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = p.id
+            WHERE e.job_id = ${String(work.origin_job_id)}
+              AND ${drainBlockingEffectConditionSql(tx)})`;
         if (!admissible || !selected || selected.owner.jobId !== work.origin_job_id) {
           await block(tx, workId, "closeout_source_unavailable");
           return true;
