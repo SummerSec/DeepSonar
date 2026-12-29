@@ -116,7 +116,7 @@ test("#1967 精确区分请求输入规模、摘要实际大小、提供方用�
     ],
   });
 
-  assert.equal(audit.raw_history_retained, true);
+  assert.equal(audit.read_only, true);
   assert.equal(audit.run_details_visible, true);
   assert.equal(audit.runs.length, 4);
 
@@ -126,6 +126,7 @@ test("#1967 精确区分请求输入规模、摘要实际大小、提供方用�
   assert.equal(complete.request_input.bytes, Buffer.byteLength(dispatchedPrompt, "utf8"));
   assert.equal(complete.request_input.chars, dispatchedPrompt.length);
   assert.equal(complete.summary_size.status, "recorded");
+  assert.equal(complete.summary_size.basis, "reserialized_persisted_project_summary");
   assert.equal(complete.summary_size.bytes, Buffer.byteLength(expectedSummaryText, "utf8"));
   assert.equal(complete.provider_usage.status, "complete");
   assert.equal(complete.provider_usage.input_tokens, 4200);
@@ -170,7 +171,7 @@ test("#1967 覆盖全部截断、遗漏、陈旧与失败完整性标识，并�
   const audit = buildDashboardSummaryAudit({
     window,
     canReadTasks: true,
-    canReadFindings: false,
+    canReadFindings: true,
     rows: [
       makeRow({
         job_id: "22222222-2222-4222-8222-222222222201",
@@ -242,11 +243,13 @@ test("#1967 覆盖全部截断、遗漏、陈旧与失败完整性标识，并�
   }
   assert.equal(first.integrity.status, "failed");
 
-  // 缺少 findings:read 时，发现分段 count 必须为 null。
+  // 具备 findings:read 时，发现分段 count 与字节均可返回。
   const findingsSection = first.summary_size.sections.find((s) => s.key === "findings_summary");
   const recentFindingsSection = first.summary_size.sections.find((s) => s.key === "recent_confirmed_findings");
-  assert.equal(findingsSection?.count, null);
-  assert.equal(recentFindingsSection?.count, null);
+  assert.equal(findingsSection?.count, 1);
+  assert.ok((findingsSection?.bytes ?? 0) > 0);
+  assert.equal(recentFindingsSection?.count, 1);
+  assert.ok((recentFindingsSection?.bytes ?? 0) > 0);
 
   // 北京时间跨日切分验证。
   const day27 = audit.series.find((d) => d.date === "2026-12-27")!;
@@ -271,4 +274,91 @@ test("#1967 缺少 tasks:read 时仅返回聚合统计，不返回单次 job_id 
   assert.deepEqual(audit.runs, []);
   assert.equal(audit.totals.runs, 1);
   assert.equal(JSON.stringify(audit).includes("33333333-3333-4333-8333-333333333399"), false);
+});
+
+test("#1967 撤销 findings:read 后隐藏发现分段字节与 summary_findings_truncated，且仅保留明确允许的聚合指标", () => {
+  const window = resolveUsageWindow({ period: "week", now: NOW }) as UsageWindow;
+  const row = makeRow({
+    job_id: "44444444-4444-4444-8444-444444444401",
+    ledger_requests: 1,
+    ledger_settled: 1,
+    ledger_settled_input_tokens: 1200,
+    ledger_settled_output_tokens: 200,
+    ledger_settled_total_tokens: 1400,
+    ledger_first_observed_at: "2026-12-28T10:01:05.000Z",
+    payload_json: {
+      dispatched_prompt: "persisted prompt text",
+      project_summary: {
+        slots: {
+          running_count: 1,
+          waiting_human_count: 0,
+          idle_count: 0,
+          completed_count: 0,
+          failed_count: 0,
+          paused_count: 0,
+          scheduled_count: 0,
+        },
+        canvases: [{ canvas_id: "c1" }],
+        findings_summary: { confirmed_distinct_clusters: 25, truncated: true },
+        recent_confirmed_findings: [{ id: "f1" }],
+      },
+    },
+  });
+
+  // 1) 具有 findings:read 时，可见发现分段与 summary_findings_truncated。
+  const withFindings = buildDashboardSummaryAudit({
+    window,
+    canReadTasks: true,
+    canReadFindings: true,
+    rows: [row],
+  });
+  const authRun = withFindings.runs[0]!;
+  assert.ok(authRun.summary_size.sections.some((s) => s.key === "findings_summary" && s.bytes > 0));
+  assert.ok(authRun.summary_size.sections.some((s) => s.key === "recent_confirmed_findings" && s.bytes > 0));
+  assert.ok(authRun.integrity.flags.some((f) => f.code === "summary_findings_truncated"));
+  assert.equal(withFindings.totals.integrity_counts.truncated_runs, 1);
+
+  // 2) 撤销 findings:read（保留 tasks:read）：完全移除发现分段与截断标记，聚合截断计数也为 0。
+  const withoutFindings = buildDashboardSummaryAudit({
+    window,
+    canReadTasks: true,
+    canReadFindings: false,
+    rows: [row],
+  });
+  const restrictedRun = withoutFindings.runs[0]!;
+  assert.deepEqual(
+    restrictedRun.summary_size.sections.map((s) => s.key),
+    ["canvases"],
+  );
+  assert.equal(restrictedRun.integrity.flags.some((f) => f.code === "summary_findings_truncated"), false);
+  assert.equal(restrictedRun.integrity.status, "complete");
+  assert.equal(withoutFindings.totals.integrity_counts.truncated_runs, 0);
+  assert.equal(withoutFindings.projects[0]?.integrity_counts.truncated_runs, 0);
+  const restrictedDay = withoutFindings.series.find((d) => d.date === "2026-12-28")!;
+  assert.equal(restrictedDay.integrity_counts.truncated_runs, 0);
+  // 明确允许的聚合指标保持不变。
+  assert.equal(withoutFindings.totals.runs, 1);
+  assert.equal(withoutFindings.totals.request_input.max_bytes, Buffer.byteLength("persisted prompt text", "utf8"));
+  assert.equal(withoutFindings.totals.summary_size.max_bytes, authRun.summary_size.bytes);
+  assert.equal(withoutFindings.totals.provider_usage.input_tokens, 1200);
+  assert.equal(withoutFindings.totals.provider_cost.status, "unavailable");
+  const restrictedJson = JSON.stringify(withoutFindings);
+  for (const forbidden of ["findings_summary", "recent_confirmed_findings", "summary_findings_truncated"]) {
+    assert.equal(restrictedJson.includes(forbidden), false, `revoked findings:read leaked ${forbidden}`);
+  }
+
+  // 3) 同时缺少 tasks:read 与 findings:read：仅返回允许的聚合指标，不泄露任何发现信息或 job_id。
+  const aggregateOnly = buildDashboardSummaryAudit({
+    window,
+    canReadTasks: false,
+    canReadFindings: false,
+    rows: [row],
+  });
+  assert.equal(aggregateOnly.run_details_visible, false);
+  assert.deepEqual(aggregateOnly.runs, []);
+  assert.equal(aggregateOnly.totals.integrity_counts.truncated_runs, 0);
+  const aggregateJson = JSON.stringify(aggregateOnly);
+  for (const forbidden of ["findings_summary", "recent_confirmed_findings", "summary_findings_truncated", row.job_id]) {
+    assert.equal(aggregateJson.includes(forbidden), false, `aggregate-only leaked ${forbidden}`);
+  }
 });

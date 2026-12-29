@@ -31,7 +31,7 @@ export interface SizeMeasurement {
   status: "recorded" | "unavailable";
   bytes: number | null;
   chars: number | null;
-  basis: "persisted_dispatched_prompt" | "persisted_payload_project_summary" | "not_recorded";
+  basis: "persisted_dispatched_prompt" | "reserialized_persisted_project_summary" | "not_recorded";
 }
 
 export interface SummarySectionMetric {
@@ -156,7 +156,7 @@ export interface DashboardSummaryAudit {
   calendar_timezone: string;
   period: UsagePeriod;
   range: { start: string; end: string; days: string[] };
-  raw_history_retained: true;
+  read_only: true;
   totals: SummaryAuditAggregateMetrics;
   series: SummaryAuditSeriesDay[];
   projects: SummaryAuditProjectRow[];
@@ -308,6 +308,8 @@ function measureSummarySize(
   const sections: SummarySectionMetric[] = [];
   for (const key of SUMMARY_SECTION_KEYS) {
     if (!(key in summaryObject)) continue;
+    const isFindingsSection = key === "findings_summary" || key === "recent_confirmed_findings";
+    if (isFindingsSection && !canReadFindings) continue;
     const sectionValue = summaryObject[key];
     let sectionSerialized = "null";
     try {
@@ -315,11 +317,8 @@ function measureSummarySize(
     } catch {
       continue;
     }
-    const isFindingsSection = key === "findings_summary" || key === "recent_confirmed_findings";
     let count: number | null;
-    if (isFindingsSection && !canReadFindings) {
-      count = null;
-    } else if (Array.isArray(sectionValue)) {
+    if (Array.isArray(sectionValue)) {
       count = sectionValue.length;
     } else if (isPlainRecord(sectionValue)) {
       count = Object.keys(sectionValue).length;
@@ -338,7 +337,7 @@ function measureSummarySize(
       status: "recorded",
       bytes: Buffer.byteLength(serialized, "utf8"),
       chars: serialized.length,
-      basis: "persisted_payload_project_summary",
+      basis: "reserialized_persisted_project_summary",
       sections,
     },
     summaryObject,
@@ -428,6 +427,7 @@ function hasRuntimeContextTruncation(runtimeEvidence: unknown): boolean {
 function evaluateIntegrityFlags(input: {
   payload: Record<string, unknown> | null;
   summaryObject: Record<string, unknown> | null;
+  canReadFindings: boolean;
   requestInput: SizeMeasurement;
   summarySize: SummarySizeMeasurement;
   providerUsage: ProviderUsageMeasurement;
@@ -447,7 +447,7 @@ function evaluateIntegrityFlags(input: {
   const { summaryObject, payload } = input;
   if (summaryObject) {
     const findingsSummary = isPlainRecord(summaryObject.findings_summary) ? summaryObject.findings_summary : null;
-    if (findingsSummary?.truncated === true) {
+    if (input.canReadFindings && findingsSummary?.truncated === true) {
       add("truncated", "summary_findings_truncated");
     }
 
@@ -722,6 +722,7 @@ export function buildDashboardSummaryAudit(input: {
     const flags = evaluateIntegrityFlags({
       payload,
       summaryObject,
+      canReadFindings,
       requestInput,
       summarySize,
       providerUsage,
@@ -803,7 +804,7 @@ export function buildDashboardSummaryAudit(input: {
       end: window.endExclusive.toISOString(),
       days: window.days,
     },
-    raw_history_retained: true,
+    read_only: true,
     totals: finalizeAccumulator(totalsAcc),
     series: window.days.map((date) => ({
       date,

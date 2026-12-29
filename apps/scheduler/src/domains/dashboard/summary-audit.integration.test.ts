@@ -104,7 +104,7 @@ if (!testDatabaseUrl) {
     assert.equal(body.totals.runs, 2);
     assert.equal(body.projects.length, 1);
     assert.equal(body.projects[0]?.id, projectA);
-    assert.equal(body.raw_history_retained, true);
+    assert.equal(body.read_only, true);
     assert.equal(body.totals.provider_cost.status, "unavailable");
     assert.equal(body.totals.provider_cost.amount_usd, null);
     assert.equal(okRes.payload.includes(secretPromptText), false);
@@ -147,7 +147,30 @@ if (!testDatabaseUrl) {
       400,
     );
 
-    // 仅 projects:read 时不返回单次运行明细与 job_id。
+    // 撤销 findings:read（保留 tasks:read）时隐藏发现分段与发现截断标记/计数。
+    scopes = ["projects:read", "tasks:read"];
+    const noFindingsRes = await app.inject({
+      method: "GET",
+      url: "/dashboard/summary-audit?period=custom&from=2026-12-28&to=2026-12-28",
+    });
+    assert.equal(noFindingsRes.statusCode, 200);
+    const noFindings = noFindingsRes.json<import("./summary-audit.js").DashboardSummaryAudit>();
+    assert.equal(noFindings.run_details_visible, true);
+    const noFindingsRunComplete = noFindings.runs.find((r) => r.job_id === jobComplete)!;
+    assert.equal(
+      noFindingsRunComplete.summary_size.sections.some((s) => s.key === "findings_summary" || s.key === "recent_confirmed_findings"),
+      false,
+    );
+    assert.equal(
+      noFindingsRunComplete.integrity.flags.some((f) => f.code === "summary_findings_truncated"),
+      false,
+    );
+    assert.equal(noFindings.totals.integrity_counts.truncated_runs, 0);
+    for (const forbidden of ["findings_summary", "recent_confirmed_findings", "summary_findings_truncated"]) {
+      assert.equal(noFindingsRes.payload.includes(forbidden), false, `revoked findings:read leaked ${forbidden}`);
+    }
+
+    // 仅 projects:read 时不返回单次运行明细、job_id 与发现截断计数。
     scopes = ["projects:read"];
     const summaryOnlyRes = await app.inject({
       method: "GET",
@@ -157,6 +180,7 @@ if (!testDatabaseUrl) {
     const summaryOnly = summaryOnlyRes.json<import("./summary-audit.js").DashboardSummaryAudit>();
     assert.equal(summaryOnly.run_details_visible, false);
     assert.deepEqual(summaryOnly.runs, []);
+    assert.equal(summaryOnly.totals.integrity_counts.truncated_runs, 0);
     assert.equal(summaryOnlyRes.payload.includes(jobComplete), false);
     assert.equal(summaryOnlyRes.payload.includes(jobUnknown), false);
 
