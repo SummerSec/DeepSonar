@@ -617,10 +617,42 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
 
   app.get("/findings/:id", async (req, reply) => {
     const { id } = req.params as { id: string };
+    const view = (req.query as { view?: string } | undefined)?.view;
+    if (view !== undefined && view !== "full" && view !== "trace") {
+      return reply.code(400).send({ error: "invalid view parameter", error_code: "INVALID_FINDING_VIEW" });
+    }
+    if (view === "trace") {
+      const traceResult = await sql.begin("ISOLATION LEVEL REPEATABLE READ READ ONLY", async (transaction) => {
+        const tx = asSqlExecutor(transaction);
+        const [finding] = await tx`
+          SELECT f.id, f.job_id, f.node_id, f.created_at,
+                 j.canvas_id, j.type AS source_job_type, j.status AS source_job_status
+          FROM findings f
+          JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
+          WHERE f.id = ${id}`;
+        if (!finding) return null;
+        const verification_rounds = await tx`
+          SELECT id, attempt, verify_job_id, status, proposed_verdict, final_outcome,
+                 requirements_json, evidence_snapshot_json, summary, created_at, finished_at
+          FROM finding_verification_rounds WHERE finding_id = ${id} ORDER BY attempt LIMIT 1001`;
+        return { trace: await loadFindingTrace(tx, finding, verification_rounds) };
+      });
+      if (!traceResult) return reply.code(404).send({ error: "finding not found" });
+      return traceResult;
+    }
     const snapshot = await readFindingVerificationSnapshot(id);
     if (!snapshot) return reply.code(404).send({ error: "finding not found" });
     const { finding, control } = snapshot;
-    const [verification_jobs, source_events, comments, links, verification_rounds, researchRow] = await Promise.all([
+    const [
+      verification_jobs,
+      source_events,
+      comments,
+      links,
+      verification_rounds,
+      researchRow,
+      derived_from_findings,
+      project_research_features,
+    ] = await Promise.all([
       sql`SELECT id, type, status, error, started_at, finished_at, created_at, payload_json
           FROM jobs WHERE finding_id = ${id} ORDER BY created_at`,
       sql`SELECT id, job_seq, type, payload_json, created_at
@@ -636,38 +668,42 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
         SELECT dedupe_cluster_id, canonical_finding_id, is_canonical, dedupe_reason,
                priority_score, priority_reason, priority_model, priority_prompt_revision, last_run_id
         FROM finding_research WHERE finding_id = ${id}`,
+      loadDerivedFromFindings(sql, {
+        findingId: id,
+        projectId: String(finding.project_id),
+        artifactId: finding.artifact_id == null ? null : String(finding.artifact_id),
+        rawJson: finding.raw_json,
+        actor: req.actor,
+      }),
+      readFeatureStatus(id, String(finding.project_id)),
     ]);
     const research = projectFindingResearch((researchRow[0] ?? {}) as Record<string, unknown>);
-    const clusterMembers = research?.dedupe_cluster_id
-      ? await sql`
-          SELECT r.finding_id, r.is_canonical, r.canonical_finding_id, r.dedupe_reason,
-                 r.priority_score, f.title, f.verify_status, f.severity, f.job_id
-          FROM finding_research r
-          JOIN findings f ON f.id = r.finding_id
-          WHERE r.dedupe_cluster_id = ${research.dedupe_cluster_id}
-          ORDER BY r.is_canonical DESC, f.created_at`
-      : [];
-    const [lastRun] = research?.last_run_id
-      ? await sql`
-          SELECT id, kind, status, model, prompt_revision, error, created_at, finished_at
-          FROM finding_research_runs WHERE id = ${research.last_run_id}`
-      : [];
-    const trace = await loadFindingTrace(sql, finding, verification_rounds);
-    const fact_evidence_trace = await loadFactEvidenceTrace(sql, finding, verification_rounds);
-    const derived_from_findings = await loadDerivedFromFindings(sql, {
-      findingId: id,
-      projectId: String(finding.project_id),
-      artifactId: finding.artifact_id == null ? null : String(finding.artifact_id),
-      rawJson: finding.raw_json,
-      actor: req.actor,
-    });
-    // #1264：人工确认的证据按「单次处置」从审计记录取，而不是整列累计值；
-    // 只有具备 tasks:read 才解析成可点击目标，并把人工追加的引用从旧字段里摘掉。
-    const humanEvidence = await readHumanDispositionHistory(req.actor, { ...finding, ...research });
+    const [clusterMembers, lastRunRows, trace, fact_evidence_trace, humanEvidence] = await Promise.all([
+      research?.dedupe_cluster_id
+        ? sql`
+            SELECT r.finding_id, r.is_canonical, r.canonical_finding_id, r.dedupe_reason,
+                   r.priority_score, f.title, f.verify_status, f.severity, f.job_id
+            FROM finding_research r
+            JOIN findings f ON f.id = r.finding_id
+            WHERE r.dedupe_cluster_id = ${research.dedupe_cluster_id}
+            ORDER BY r.is_canonical DESC, f.created_at`
+        : Promise.resolve([]),
+      research?.last_run_id
+        ? sql`
+            SELECT id, kind, status, model, prompt_revision, error, created_at, finished_at
+            FROM finding_research_runs WHERE id = ${research.last_run_id}`
+        : Promise.resolve([]),
+      loadFindingTrace(sql, finding, verification_rounds),
+      loadFactEvidenceTrace(sql, finding, verification_rounds),
+      // #1264：人工确认的证据按「单次处置」从审计记录取，而不是整列累计值；
+      // 只有具备 tasks:read 才解析成可点击目标，并把人工追加的引用从旧字段里摘掉。
+      readHumanDispositionHistory(req.actor, { ...finding, ...research }),
+    ]);
+    const [lastRun] = lastRunRows;
     return {
       finding: humanEvidence.finding,
       verification_control: control,
-      project_research_features: await readFeatureStatus(id, String(finding.project_id)),
+      project_research_features,
       research,
       cluster_members: clusterMembers,
       last_research_run: lastRun ?? null,
