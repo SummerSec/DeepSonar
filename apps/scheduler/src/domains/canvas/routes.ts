@@ -191,40 +191,26 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         c.trigger_source,
         c.created_at,
         c.status, c.archived_at,
-        (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id) AS job_count,
-        (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
-           AND j.status IN ('pending','claimed','provisioning','running','waiting_human')) AS active_count,
-        (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
-           AND j.status IN ('claimed','provisioning','running','waiting_human')) AS execution_active_count,
-        (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = c.id
-           AND j.status = 'pending') AS pending_count,
-        EXISTS (
-          SELECT 1 FROM jobs j
-          WHERE j.canvas_id = c.id AND j.status = 'running'
-        ) AS has_running_job,
+        job_stats.job_count,
+        job_stats.active_count,
+        job_stats.execution_active_count,
+        job_stats.pending_count,
+        job_stats.has_running_job,
         -- Lifecycle rollups are derived from Job execution timestamps. Pending work and
         -- waiting_human are both active work: pending has no started_at yet, while a
         -- human gate keeps the running interval open until the Job reaches a terminal state.
-        (SELECT MIN(j.started_at) FROM jobs j WHERE j.canvas_id = c.id) AS started_at,
-        (SELECT CASE
-           WHEN COUNT(*) FILTER (WHERE j.status IN ('pending','claimed','provisioning','running','waiting_human')) = 0
-           THEN MAX(j.finished_at)
-           ELSE NULL
-         END FROM jobs j WHERE j.canvas_id = c.id) AS ended_at,
+        job_stats.started_at,
+        job_stats.ended_at,
         (SELECT n.status FROM canvas_nodes n
          WHERE n.canvas_id = c.id AND n.node_type = 'root'
          ORDER BY n.updated_at DESC LIMIT 1) AS root_status,
         (SELECT n.status FROM canvas_nodes n
          WHERE n.canvas_id = c.id AND n.node_type = 'report'
          ORDER BY n.updated_at DESC LIMIT 1) AS report_status,
-        (SELECT COUNT(*)::int FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'finding') AS finding_count,
-        (SELECT COUNT(*)::int FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'finding' AND n.status = 'confirmed') AS confirmed_count,
-        (SELECT COUNT(*)::int FROM findings f JOIN jobs j ON j.id = f.job_id
-         WHERE f.project_id = c.project_id AND j.canvas_id = c.id
-           AND f.verify_status = 'confirmed' AND COALESCE(f.disposition, 'open') = 'open') AS confirmed_open_count,
-        (SELECT COUNT(*)::int FROM findings f JOIN jobs j ON j.id = f.job_id
-         WHERE f.project_id = c.project_id AND j.canvas_id = c.id
-           AND f.verify_status = 'needs_human' AND f.disposition NOT IN ('archived', 'rejected_fp')) AS needs_human_finding_count,
+        finding_node_stats.finding_count,
+        finding_node_stats.confirmed_count,
+        finding_stats.confirmed_open_count,
+        finding_stats.needs_human_finding_count,
         (SELECT COUNT(*)::int FROM task_reports tr
          WHERE tr.project_id = c.project_id AND tr.canvas_id = c.id AND tr.status = 'succeeded') AS succeeded_report_count,
         wait_counts.waiting_human_count,
@@ -252,6 +238,34 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         lj.last_job_id, lj.last_job_status, lj.last_job_priority, lj.last_job_at,
         finished.last_terminal_job_id, finished.last_terminal_job_status
       FROM canvases c
+      LEFT JOIN LATERAL (
+        SELECT
+          COUNT(*)::int AS job_count,
+          COUNT(*) FILTER (WHERE j.status IN ('pending','claimed','provisioning','running','waiting_human'))::int AS active_count,
+          COUNT(*) FILTER (WHERE j.status IN ('claimed','provisioning','running','waiting_human'))::int AS execution_active_count,
+          COUNT(*) FILTER (WHERE j.status = 'pending')::int AS pending_count,
+          COALESCE(BOOL_OR(j.status = 'running'), false) AS has_running_job,
+          MIN(j.started_at) AS started_at,
+          CASE
+            WHEN COUNT(*) FILTER (WHERE j.status IN ('pending','claimed','provisioning','running','waiting_human')) = 0
+            THEN MAX(j.finished_at)
+            ELSE NULL
+          END AS ended_at
+        FROM jobs j WHERE j.canvas_id = c.id
+      ) job_stats ON true
+      LEFT JOIN LATERAL (
+        SELECT
+          COUNT(*)::int AS finding_count,
+          COUNT(*) FILTER (WHERE n.status = 'confirmed')::int AS confirmed_count
+        FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'finding'
+      ) finding_node_stats ON true
+      LEFT JOIN LATERAL (
+        SELECT
+          COUNT(*) FILTER (WHERE f.verify_status = 'confirmed' AND COALESCE(f.disposition, 'open') = 'open')::int AS confirmed_open_count,
+          COUNT(*) FILTER (WHERE f.verify_status = 'needs_human' AND f.disposition NOT IN ('archived', 'rejected_fp'))::int AS needs_human_finding_count
+        FROM findings f JOIN jobs j ON j.id = f.job_id
+        WHERE f.project_id = c.project_id AND j.canvas_id = c.id
+      ) finding_stats ON true
       ${latestFinishedJobJoin(sql)}
       ${canvasWaitingCountsJoin(sql)}
       LEFT JOIN LATERAL (

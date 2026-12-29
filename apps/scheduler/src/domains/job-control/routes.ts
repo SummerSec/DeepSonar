@@ -642,20 +642,11 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         ? sql`SELECT title, target_json FROM canvases WHERE id = ${job.canvas_id as string}`
         : Promise.resolve([] as Array<{ title?: unknown; target_json?: unknown }>),
     ]);
-    const provisionDiagnostics = await readProvisionFailureEvidence(sql, String(job.id), String(job.project_id), attempts);
     const snapshot = job.agent_snapshot_json;
     const missingModules =
       snapshot && typeof snapshot === "object" && !Array.isArray(snapshot) && Array.isArray((snapshot as Record<string, unknown>).missing_modules)
         ? (snapshot as Record<string, unknown>).missing_modules
         : [];
-    const safeJob = {
-      ...job,
-      execution_state: await readCompletionExecutionState(sql, String(job.id)),
-      error: projectCredentialProviderError(job.error),
-      payload_json: projectJobPayload(job.payload_json),
-      plan_gaps: projectPlanGaps(String(job.id), job.payload_json),
-      agent_snapshot_json: projectJobSnapshot(snapshot),
-    };
     const payloadRecord = job.payload_json && typeof job.payload_json === "object" && !Array.isArray(job.payload_json)
       ? job.payload_json as Record<string, unknown>
       : {};
@@ -712,35 +703,34 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       if (awaitingUsage) usageAwaitingVerification.push(item);
       else blockingEffects.push(item);
     }
-    // #1850：与 GET /projects/:id/skill-observability 权限保持一致；无 projects:read 时省略字段且不查询项目目录。
-    const skillObservability = await readAuthorizedJobSkillObservability(
-      sql,
-      req.actor,
-      {
-        id: String(job.id),
-        type: String(job.type ?? ""),
-        transcript_uri: typeof job.transcript_uri === "string" ? job.transcript_uri : null,
-        agent_snapshot_json: snapshot,
-      },
-      String(job.project_id),
-    );
-    return {
-      query_plane: "current",
-      provenance: jobProvenance(String(job.status), job.payload_json),
-      job: safeJob,
-      human_request: await readJobHumanRequest(sql, String(job.id)),
-      human_continuation:await readHumanContinuation(sql,String(job.id)),
-      dispatched_prompt: dispatchedPrompt || null,
-      events: events.map((event) => ({
-        ...event,
-        payload_json: event.type === "human" ? redactJobHumanRequestText(projectJobEventPayload(event.payload_json))
-          : projectJobEventPayload(event.payload_json),
-      })),
-      findings,
-      attempts,
-      provision_diagnostics: provisionDiagnostics,
-      process_diagnostics: await readRuntimeProcessEvidence(sql, String(job.id), String(job.project_id)),
-      gateway_stream_diagnostic: await readGatewayStreamFailureDiagnostic(sql, {
+    const [
+      provisionDiagnostics,
+      executionState,
+      skillObservability,
+      humanRequest,
+      humanContinuation,
+      processDiagnostics,
+      gatewayStreamDiagnostic,
+      deviceBinding,
+    ] = await Promise.all([
+      readProvisionFailureEvidence(sql, String(job.id), String(job.project_id), attempts),
+      readCompletionExecutionState(sql, String(job.id)),
+      // #1850：与 GET /projects/:id/skill-observability 权限保持一致；无 projects:read 时省略字段且不查询项目目录。
+      readAuthorizedJobSkillObservability(
+        sql,
+        req.actor,
+        {
+          id: String(job.id),
+          type: String(job.type ?? ""),
+          transcript_uri: typeof job.transcript_uri === "string" ? job.transcript_uri : null,
+          agent_snapshot_json: snapshot,
+        },
+        String(job.project_id),
+      ),
+      readJobHumanRequest(sql, String(job.id)),
+      readHumanContinuation(sql, String(job.id)),
+      readRuntimeProcessEvidence(sql, String(job.id), String(job.project_id)),
+      readGatewayStreamFailureDiagnostic(sql, {
         jobId: String(job.id),
         projectId: String(job.project_id),
         since: job.created_at as Date | string,
@@ -748,17 +738,8 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         attempts,
         effects,
       }),
-      effects,
-      effect_reconciliation: {
-        blocking_effects: blockingEffects,
-        usage_awaiting_verification: usageAwaitingVerification,
-      },
-      broadcasts,
-      usage,
-      missing_modules: missingModules,
-      context_diagnostics: contextDiagnostics,
       // #1211：设备绑定诊断。
-      device_binding: await readDeviceBindingDiagnostics(sql, {
+      readDeviceBindingDiagnostics(sql, {
         jobId: String(job.id),
         snapshot,
         canvasTarget: canvas?.target_json,
@@ -775,6 +756,42 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
             : null,
         })),
       }),
+    ]);
+    const safeJob = {
+      ...job,
+      execution_state: executionState,
+      error: projectCredentialProviderError(job.error),
+      payload_json: projectJobPayload(job.payload_json),
+      plan_gaps: projectPlanGaps(String(job.id), job.payload_json),
+      agent_snapshot_json: projectJobSnapshot(snapshot),
+    };
+    return {
+      query_plane: "current",
+      provenance: jobProvenance(String(job.status), job.payload_json),
+      job: safeJob,
+      human_request: humanRequest,
+      human_continuation: humanContinuation,
+      dispatched_prompt: dispatchedPrompt || null,
+      events: events.map((event) => ({
+        ...event,
+        payload_json: event.type === "human" ? redactJobHumanRequestText(projectJobEventPayload(event.payload_json))
+          : projectJobEventPayload(event.payload_json),
+      })),
+      findings,
+      attempts,
+      provision_diagnostics: provisionDiagnostics,
+      process_diagnostics: processDiagnostics,
+      gateway_stream_diagnostic: gatewayStreamDiagnostic,
+      effects,
+      effect_reconciliation: {
+        blocking_effects: blockingEffects,
+        usage_awaiting_verification: usageAwaitingVerification,
+      },
+      broadcasts,
+      usage,
+      missing_modules: missingModules,
+      context_diagnostics: contextDiagnostics,
+      device_binding: deviceBinding,
       ...(skillObservability !== undefined ? { skill_observability: skillObservability } : {}),
     };
     });
