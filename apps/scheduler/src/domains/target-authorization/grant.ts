@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { insertAuditLog } from "../../audit.js";
+import { insertAuditLog } from "../../audit-write.js";
 import {
   TargetAuthorizationSnapshot,
   TARGET_AUTHORIZATION_PROTOCOL,

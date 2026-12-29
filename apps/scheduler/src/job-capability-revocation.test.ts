@@ -70,7 +70,7 @@ test("dispatcher finally revokes gateway and platform capability tokens together
 async function terminalOwner(ports: Record<string, unknown>) {
   const core=await source("./core.ts");
   const files=[[core,["sameTerminalCanvasNodes","finalizeJob"]],
-    [await source("./audit.ts"),["assertAuditJsonObject","encodeAuditJson","insertAuditLog"]],
+    [await source("./audit-write.ts"),["assertAuditJsonObject","encodeAuditJson","insertAuditLog"]],
     [await source("./gateway-token-revocation.ts"),["revokeJobTokensInTransaction"]],
     [await source("./domains/platform-api/tokens.ts"),["revokeJobCapabilityTokens"]]] as const;
   const declarations: string[]=[];

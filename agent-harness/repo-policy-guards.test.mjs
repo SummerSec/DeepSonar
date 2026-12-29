@@ -673,7 +673,7 @@ test("依赖新鲜度 CLI --strict 对缺文件/解析失败/空报告必须失�
 const AUDIT_LOGS_DIRECT_INSERT_RE = /\bINSERT\s+INTO\s+(?:public\.)?audit_logs\b/gi;
 const AUDIT_LOGS_DIRECT_INSERT_SELECT_RE = /\bINSERT\s+INTO\s+(?:public\.)?audit_logs\b[^;`]*\bSELECT\b/is;
 const AUDIT_LOGS_DIRECT_WRITE_WHITELIST = new Map([
-  ["apps/scheduler/src/audit.ts", { maxCount: 1, requireSelect: false }],
+  ["apps/scheduler/src/audit-write.ts", { maxCount: 1, requireSelect: false }],
   ["apps/scheduler/src/domains/job-lifecycle/pty-continuation-consent.ts", { maxCount: 1, requireSelect: true }],
   ["apps/scheduler/src/domains/workspace-snapshots/lifecycle.ts", { maxCount: 1, requireSelect: true }],
   ["apps/scheduler/src/shared-asset-lifecycle.ts", { maxCount: 1, requireSelect: true }],
@@ -721,7 +721,7 @@ export function findDoubleEncodedJsonbSql(entries) {
 test("#1976 static guards reject unauthorized audit_logs direct inserts and double-encoded JSONB SQL casts", () => {
   assert.deepEqual(
     findUnauthorizedAuditLogInserts([
-      { relPath: "apps/scheduler/src/audit.ts", content: "await query`INSERT INTO audit_logs (action) VALUES ('x')`;" },
+      { relPath: "apps/scheduler/src/audit-write.ts", content: "await query`INSERT INTO audit_logs (action) VALUES ('x')`;" },
       { relPath: "apps/scheduler/src/shared-asset-lifecycle.ts", content: "await query`INSERT INTO audit_logs (action) SELECT 'x' FROM jobs`;" },
       { relPath: "apps/scheduler/src/some.test.ts", content: "await db`INSERT INTO audit_logs (action) VALUES ('x')`;" },
       { relPath: "apps/scheduler/src/schema-rebuild-foo-fixture.ts", content: "await db`INSERT INTO audit_logs (action) VALUES ('x')`;" },
