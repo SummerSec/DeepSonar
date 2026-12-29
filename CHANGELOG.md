@@ -1,5 +1,62 @@
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-29
+
+### 新增
+
+- **长期项目状态摘要完整性与消耗审计只读视图（#1967 / #1968）**：
+  - 新增 `GET /dashboard/summary-audit` 只读视图（`read_only: true`），区分持久化提示词字节、持久化 `project_summary` 重序列化字节（`reserialized_persisted_project_summary`）、提供方输入用量与不可取得费用（绝不伪造 `$0`），标记截断、遗漏、陈旧与失败并显式标注 `integrity_scope`。
+  - 按 `projects:read` / `tasks:read` / `findings:read` 三档权限裁剪发现分段与截断计数，防止通过标记或聚合计数侧信道推断发现记录。
+  - Web 用量账本新增按需切换的「状态摘要审计」标签视图（`?view=summary-audit`），默认维持「用量明细」避免首屏额外请求，支持失败重试、未知与不可取得展示及 `403` 清屏。
+- **目标驱动开放配置危害披露与授权内自愈替换 `supersede_blocked_task`（#1972 / #1973）**：
+  - 向 `goal_dispatcher` 透传 `project_runtime_policy`（项目 `allow_egress`、默认镜像、需出网镜像与可用镜像目录），显式披露 `allow_egress` / `task_contract` / `environment` / `shared_asset_inputs` 创建后永久冻结与误配锁死危害，并拒绝项目禁出网时的 `allow_egress=true` 越权扩网。
+  - 新增仅限 `goal_dispatcher` 调用的 `supersede_blocked_task`（单血缘硬熔断上限 1 次，2026-12-29 核对）：在行锁修订核验、无活跃作业、无未决外部效果且符合既有授权边界时，在 `SAVEPOINT` 内归档误配自锁画布、经 PostgreSQL 触发器 `jobs_close_human_requests` 自动关闭原人工请求并重建修正任务。
+  - 摘要显示 `waiting_human` 且 `self_heal_eligible=true` 时允许绕过冷却立即唤醒；Web 端补齐中文元数据「替换自锁任务」。
+
+### 变更
+
+- 同步 `v0.11.1` 发布后的 `deploy/runtime-image-registry.json` 与平台镜像摘要（#1966，`a8a92c7f1`）。
+- **引入 `typescript-best-practices` 仓库开发 Skill 并纳入 CI `docs-only` 白名单（#1991）**：新增 `.agents/skills/typescript-best-practices/SKILL.md` 与 `references/patterns.md`（仅用于仓库 `.ts`/`.tsx` 开发与评审，不注入生产 Job），登记至 `AGENTS.md` 并在 `agent-harness/classify-ci-changes.mjs` 精确加白（其余 `.agents/skills/**` 维持 fail closed）。
+
+### 修复
+
+- **解耦目标驱动画布并发上限与 Agent 并发配置并更名 `max_concurrent_tasks`（#1970 / #1971，Schema 113）**：
+  - `project_goal_rounds` 与 `project_goal_revisions` 字段及检查约束由 `max_dispatch_per_wake` 更名为 `max_concurrent_tasks`（范围 1..5，2026-12-29 核对，旧请求字段 `.strict()` 返回 `400`）。
+  - 目标驱动补派严格按本轮 `max_concurrent_tasks - occupiedSlots` 独立计算空槽，与 `maxConcurrentJobs` / `maxJobsPerProject` 彻底解耦，满槽时在绕过冷却信号之前拦截 `no_free_slots`。
+  - 同步更新 Web 入口表单与指标条文案、OpenUI 摘要、`deepsonar-management` CLI（`--max-concurrent-tasks`）及架构文档。
+- **收口 `audit_logs` 写入原语并新增 `origin` 模式对象 JSONB 触发器（#1976 / #1986，Schema 114）**：
+  - 抽离零 DB 依赖的 `apps/scheduler/src/audit-write.ts`（`insertAuditLog`），收口全仓 `audit_logs` 写入并补充静态策略守卫。
+  - 新增默认 `origin` 模式 `BEFORE INSERT` 触发器 `audit_logs_enforce_json_object`（拒绝非对象 JSONB 防止双编码字符串落库，`ERRCODE = 23514`）；严禁 `ENABLE ALWAYS`，以便 `schema-rebuild` 在 `session_replication_role = replica` 下原样保留不可变历史畸形行。
+- **收口 `job_attempt_effects` 状态语义与共享 SQL 契约并修复 6 项实证口径漂移（#1975 / #1985）**：
+  - 抽取共享契约 `deploy/effect-usage-sql-contract.mjs` 与 `apps/scheduler/src/domains/job-attempt/effect-status-predicates.ts`，并新增 `apps/scheduler/src/effect-status-sql-gate.test.ts` 守卫全仓状态查询。
+  - 前端 `EffectReconciliationView` / `JobRecoverySummary` / `JobDetailPanel` 显式区分缺失对账投影（`projection_available=false`）与已确认零未决效果，缺省对账投影时禁用重跑入口并提示先核对执行回执。
+- **拆除 `GET /findings/:id` 只读写锁、优化高频慢查询并将全站轮询收口至串行原语（#1974 / #1980 / #1982）**：
+  - 后端（`#1980`）：`readFindingVerificationSnapshot` 改为 `ISOLATION LEVEL REPEATABLE READ READ ONLY` 并移除排他写锁；新增 `GET /findings/:id?view=trace` 轻量只读投影（非法值返回 `400 INVALID_FINDING_VIEW`）与并行读取；`collectEvidenceSnapshot` 补齐 `canvas_id` 过滤；裁剪 `project-findings-summary` CTE 投影、并行化 `GET /jobs/:id` 8 项只读诊断查询，并将 `GET /projects/:id/canvases` 分散相关子查询合并为 3 个 `LEFT JOIN LATERAL` 聚合块。
+  - 前端（`#1982`）：全站 17 处异步 `setInterval` 轮询收口至 `startSequentialPolling`（单飞、中止、终态自停、后台暂停与写后 `trigger({ preempt: true })` 抢占刷新），7 处纯 UI 时钟收口至 `startUiClock`；新增 `apps/web/src/polling-policy.test.ts` AST 守卫禁止非测试代码在 `startUiClock` 以外直接调用 `setInterval`。
+- **将升级维护 6 项安全不变量落实为前置代码断言与 CI 集成门禁（#1977 / #1981）**：把维护升级安全不变量前移至停机前断言与真 PostgreSQL 16 集成校验，并在 `activate` 与 `resumeRollback` 中通过 PL/pgSQL `EXECUTE` 保护可选 `audit_logs` 写入。
+- **补齐 Vulnology `emit_fact` 单一权威契约、枚举 `RepairFeedback` 与分层角色提示词（#1979 / #1984）**：
+  - 收紧 `VulnologyEvidenceRequest` 的 62 条规则与 43 条 CWE 枚举校验（2026-12-29 核对，对齐 `packages/shared-types/src/vulnology.ts`），`RepairFeedback` 透传枚举引导且不回显不可信原始输入。
+  - 移除不可达 `host_auto_mechanism` 死代码，`finalizeFindingReportJob` 在 `finding_reports.summary_json` 落盘 `formal_verification`（无则写 `null`）。
+  - 同步更新 `review` / `test` / `audit` / `verify` 内置角色提示词与 `platform-control-skill.ts`（同步 SHA-256 校验值）。
+- **`/gateway/_settlement/:id` 校验同任务未结清外部效果（#1987 / #1989）**：抽取共享判定 `hasUnresolvedJobEffects`，在 `noEffect` 与已结算 `gateway_error` 路径存在 `unknown` 或非当前 Attempt `agent_run` 的 `effect_pending` 时返回 `reason: "unresolved_effect"`，阻断客户端自动重试并保留原始 `503`（未传 `attemptId` 时 fail closed）。
+- **修正态势并发占用与利用率口径仅统计执行槽位状态（#1988 / #1990）**：`/dashboard/ops` 与前端 `DashboardKpiGrid` 仅按 `claimed` / `provisioning` / `running` 统计并发占用与利用率，排除 `pending` 与 `waiting_human`（存在全局上限时作为辅助计数展示，不触发 80% 警戒误报）。
+- **发现交接摘要复制文案以消毒后的标题开头（#1978 / #1983）**。
+
+### 升级注意事项
+
+- **数据库基线由 `v0.11.1`（Schema `112`）升至 `v0.11.2`（Schema `114`，2026-12-29 核对，常量见 `apps/scheduler/src/schema-version.ts`）**：
+  - `113`（`#1971`）：`project_goal_rounds` 与 `project_goal_revisions` 的 `max_dispatch_per_wake` 更名为 `max_concurrent_tasks`（含检查约束同步更名；旧 API 字段返回 `400`）。
+  - `114`（`#1986`）：新增默认 `origin` 模式 `BEFORE INSERT` 触发器 `audit_logs_enforce_json_object`（拒绝非对象 JSONB，重建 `replica` 模式原样保留不可变历史畸形行）。
+  - 非空旧库无启动期自动增量迁移，升级前必须先备份并验证可还原，执行 `pnpm db:rebuild -- --plan` 核对计划后，通过受控维护升级路径（`deploy.sh` / `deploy.ps1` `upgrade check` 与 `upgrade apply`）重建候选库。
+- **内置角色提示词复审**：`#1984` 精炼更新 `review`、`test`、`audit`、`verify` 4 个内置角色提示词（对齐 `emit_fact.verification.vulnology` 单一通道、枚举与 `cas_blob` 锚定），`#1973` 更新 `goal_dispatcher` 内置角色提示词（开放配置不可逆边界与 `supersede_blocked_task` 自愈）；其余 5 个内置角色与其余 PR 经逐项核对无控制面工具或硬门变化，无需额外改动。
+- **工程验证范围、未实测边界与开放 Issue 声明**：上述 `v0.11.1..HEAD` 期间合入的 PR（含 `#1966`、`#1968`、`#1971`、`#1973`、`#1980`–`#1986`、`#1989`–`#1991`，最终代码合入提交 `cce56e422`）均已通过各自 PR 在 GitHub Actions 的隔离工程门禁。**生产宿主机实机部署、真实非空生产库从 `v0.11.1` 或更早版本升至 `v0.11.2` 的受控演练、目标驱动 `supersede_blocked_task` 真实模型闭环、Vulnology 真实任务误报拦截收益及生产环境长连接/高并发压测均未实测，保持 `unknown`**。仓库当前开放 Issue：`#1693`（等待上游 OpenSandbox 正式版成组同步升级）、`#1969`（`draft` / `needs-human` 复盘讨论）。
+- **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
+### 已知问题
+
+- **延续 `v0.10.8` / `v0.11.1` — 群聊表单改作普通消息时可能丢失草稿或恢复已清空备注（#1912）**：本版 `#1982` 仅将 `apps/web/src/task-workbench/TaskGroupChat.tsx` 的消息与广播轮询迁移至 `startSequentialPolling`，未修改表单改作普通消息的草稿与重置逻辑，该行为仍与 `#1912` 复测记录一致。详见 [#1912 组件复测记录](https://github.com/SummerSec/DeepSonar/pull/1912#issuecomment-8125505774)。
+- **延续 `v0.10.8` / `v0.11.1` — 同机多实例下 Trivy 缓存卷同名且扫描容器清理未按实例隔离（#1907）**：本版未修改 `deploy/docker-compose.prod.yml`、`deploy/docker-compose.opensandbox.prod-isolated.yml` 与 `apps/image-admission/src/index.ts`，现状不变。详见 [#1907 合入后复核](https://github.com/SummerSec/DeepSonar/pull/1907#issuecomment-8120686804)。
+
 ## [0.11.1] - 2026-12-29
 
 ### 修复
@@ -3073,3 +3130,4 @@
 [0.10.8]: https://github.com/SummerSec/DeepSonar/compare/v0.10.7...v0.10.8
 [0.11.0]: https://github.com/SummerSec/DeepSonar/compare/v0.10.8...v0.11.0
 [0.11.1]: https://github.com/SummerSec/DeepSonar/compare/v0.11.0...v0.11.1
+[0.11.2]: https://github.com/SummerSec/DeepSonar/compare/v0.11.1...v0.11.2
