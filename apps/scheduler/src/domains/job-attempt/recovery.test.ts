@@ -154,7 +154,7 @@ test("#1749 handoffJobToCompletionRecoveryWait 仅在绑定画布且存在有效
   const makeDb = (opts: { canvasId?: string | null; status?: string; blockingUnknown?: number; deadline?: string } = {}) => {
     const writes: string[] = [];
     const tx = Object.assign(
-      (strings: TemplateStringsArray | Record<string, unknown>, ..._values: unknown[]) => {
+      (strings: TemplateStringsArray | Record<string, unknown>, ...values: unknown[]) => {
         if (!Array.isArray(strings)) return strings;
         return (async () => {
         const q = strings.join("?").replace(/\s+/g, " ").trim();
@@ -207,7 +207,7 @@ test("#1749 handoffJobToCompletionRecoveryWait 仅在绑定画布且存在有效
           return [{ id: job, status: "waiting_human", prev_status: "running", project_id: project }];
         }
         if (q.startsWith("INSERT INTO audit_logs")) {
-          writes.push(q);
+          writes.push(`${q} action=${String(values[2] ?? "")}`);
           return [];
         }
         if (q.startsWith("UPDATE canvas_nodes")) {
