@@ -327,7 +327,7 @@ export async function createProjectSpace(
 
 export interface GoalQuickStartInput {
   goalText: string;
-  maxDispatchPerWake?: number;
+  maxConcurrentTasks?: number;
   project: Project | null;
   newProject?: {
     name: string;
@@ -344,7 +344,7 @@ export async function runGoalQuickStart(
   input: GoalQuickStartInput,
   client: {
     createProject: QuickStartApi["createProject"];
-    saveGoal: (projectId: string, body: { goal_text: string; max_dispatch_per_wake?: number }) => Promise<unknown>;
+    saveGoal: (projectId: string, body: { goal_text: string; max_concurrent_tasks?: number }) => Promise<unknown>;
   },
 ): Promise<GoalQuickStartResult> {
   const goalText = input.goalText.trim();
@@ -362,7 +362,7 @@ export async function runGoalQuickStart(
 
   await client.saveGoal(project.id, {
     goal_text: goalText,
-    ...(input.maxDispatchPerWake !== undefined ? { max_dispatch_per_wake: input.maxDispatchPerWake } : {}),
+    ...(input.maxConcurrentTasks !== undefined ? { max_concurrent_tasks: input.maxConcurrentTasks } : {}),
   });
   return { kind: "success", project };
 }
