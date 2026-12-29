@@ -14,9 +14,9 @@ const safeMultiLineText = (min: number, max: number) =>
     { message: "Text field must not contain disallowed control characters" },
   );
 
-export const DEFAULT_MAX_DISPATCH_PER_WAKE = 1;
-export const MIN_MAX_DISPATCH_PER_WAKE = 1;
-export const MAX_MAX_DISPATCH_PER_WAKE = 5;
+export const DEFAULT_MAX_CONCURRENT_TASKS = 1;
+export const MIN_MAX_CONCURRENT_TASKS = 1;
+export const MAX_MAX_CONCURRENT_TASKS = 5;
 
 export const GOAL_ROUND_STATUSES = [
   "active",
@@ -78,22 +78,22 @@ export type SelfHealConflictKind = typeof SELF_HEAL_CONFLICT_KINDS[number];
 
 export const PutProjectGoalBodySchema = z.object({
   goal_text: safeMultiLineText(1, 4_000),
-  max_dispatch_per_wake: z
+  max_concurrent_tasks: z
     .number()
     .int()
-    .min(MIN_MAX_DISPATCH_PER_WAKE)
-    .max(MAX_MAX_DISPATCH_PER_WAKE)
+    .min(MIN_MAX_CONCURRENT_TASKS)
+    .max(MAX_MAX_CONCURRENT_TASKS)
     .optional(),
 }).strict();
 export type PutProjectGoalBody = z.infer<typeof PutProjectGoalBodySchema>;
 
 export const CreateProjectGoalRoundBodySchema = z.object({
   goal_text: safeMultiLineText(1, 4_000),
-  max_dispatch_per_wake: z
+  max_concurrent_tasks: z
     .number()
     .int()
-    .min(MIN_MAX_DISPATCH_PER_WAKE)
-    .max(MAX_MAX_DISPATCH_PER_WAKE)
+    .min(MIN_MAX_CONCURRENT_TASKS)
+    .max(MAX_MAX_CONCURRENT_TASKS)
     .optional(),
 }).strict();
 export type CreateProjectGoalRoundBody = z.infer<typeof CreateProjectGoalRoundBodySchema>;
@@ -150,7 +150,7 @@ export const ProposedNextTaskItemSchema = z.object({
 export type ProposedNextTaskItem = z.infer<typeof ProposedNextTaskItemSchema>;
 
 export const ProposeNextTasksPayload = z.object({
-  tasks: z.array(ProposedNextTaskItemSchema).min(1).max(MAX_MAX_DISPATCH_PER_WAKE),
+  tasks: z.array(ProposedNextTaskItemSchema).min(1).max(MAX_MAX_CONCURRENT_TASKS),
   summary: safeSingleLineText(1, 500),
 }).strict();
 export type ProposeNextTasksInput = z.infer<typeof ProposeNextTasksPayload>;
@@ -198,7 +198,7 @@ export interface ProjectGoalRoundItem {
   round_number: number;
   revision: number;
   goal_text: string;
-  max_dispatch_per_wake: number;
+  max_concurrent_tasks: number;
   status: GoalRoundStatus;
   autopilot_enabled: boolean;
   sleep_reason_code: GoalSleepReasonCode | null;
@@ -215,7 +215,7 @@ export interface ProjectGoalRevisionItem {
   goal_round_id: string;
   revision: number;
   goal_text: string;
-  max_dispatch_per_wake: number;
+  max_concurrent_tasks: number;
   changed_by: string | null;
   created_at: string;
 }

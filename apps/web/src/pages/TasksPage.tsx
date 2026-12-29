@@ -9,7 +9,7 @@ import { CaretRight, Plus, WarningCircle, X } from "@phosphor-icons/react";
 import { GitMerge, Target } from "kubai-icons-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { DEFAULT_MAX_DISPATCH_PER_WAKE, type SharedAssetInputErrorDetail } from "@deepsonar/shared-types";
+import { DEFAULT_MAX_CONCURRENT_TASKS, type SharedAssetInputErrorDetail } from "@deepsonar/shared-types";
 import { TaskSharedAssetInputsEditor } from "../components/TaskSharedAssetInputsEditor";
 import {
   applySupersededVersionUpdate,
@@ -96,7 +96,7 @@ function NewTaskForm({
     targetVersion: "",
   });
   const [goalText, setGoalText] = useState("");
-  const [goalTaskCount, setGoalTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
+  const [goalTaskCount, setGoalTaskCount] = useState<number>(DEFAULT_MAX_CONCURRENT_TASKS);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [contractDraft, setContractDraft] = useState("");
   const [deviceDraft, setDeviceDraft] = useState(EMPTY_TASK_DEVICE);
@@ -209,7 +209,7 @@ function NewTaskForm({
             try {
               await goalAutopilotApi.saveGoal(projectId, {
                 goal_text: trimmedGoal,
-                ...(goalTaskCount !== DEFAULT_MAX_DISPATCH_PER_WAKE ? { max_dispatch_per_wake: goalTaskCount } : {}),
+                ...(goalTaskCount !== DEFAULT_MAX_CONCURRENT_TASKS ? { max_concurrent_tasks: goalTaskCount } : {}),
               });
               flash("已开启项目目标驱动", "ok");
               onGoalStarted();

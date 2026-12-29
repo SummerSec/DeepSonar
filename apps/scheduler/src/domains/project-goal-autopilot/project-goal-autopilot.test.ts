@@ -8,7 +8,7 @@ import {
   ControlToolInputSchemasJson,
   CreateProjectGoalMessageBodySchema,
   CreateProjectGoalRoundBodySchema,
-  DEFAULT_MAX_DISPATCH_PER_WAKE,
+  DEFAULT_MAX_CONCURRENT_TASKS,
   EnterIdleSleepPayload,
   GOAL_DISPATCHER_PLATFORM_TOOLS,
   MAX_SELF_HEAL_SUPERSEDES_PER_LINEAGE,
@@ -47,7 +47,7 @@ import {
 } from "./circuit-breaker.js";
 import {
   MAX_CONSECUTIVE_NO_PROGRESS,
-  clampMaxDispatchPerWake,
+  clampMaxConcurrentTasks,
   classifyCanvasAutopilotSlot,
   computeAllowedDispatchCount,
   computeProjectSlotBreakdown,
@@ -143,24 +143,31 @@ test("ADR-0034 10 态槽位映射：waiting_human 与 #1759 恢复等待均不�
   assert.equal(slots.completed_count, 1);
 });
 
-test("ADR-0034 任务数量默认 1、范围 1..5，且始终被剩余空闲槽位封顶", () => {
-  assert.equal(DEFAULT_MAX_DISPATCH_PER_WAKE, 1);
-  assert.equal(clampMaxDispatchPerWake(undefined), 1);
-  assert.equal(clampMaxDispatchPerWake(0), 1);
-  assert.equal(clampMaxDispatchPerWake(3), 3);
-  assert.equal(clampMaxDispatchPerWake(99), 5);
+test("ADR-0034 并发任务上限默认 1、范围 1..5，按同时在途差额补派且与 maxConcurrentJobs 解耦 (#1970)", () => {
+  assert.equal(DEFAULT_MAX_CONCURRENT_TASKS, 1);
+  assert.equal(clampMaxConcurrentTasks(undefined), 1);
+  assert.equal(clampMaxConcurrentTasks(0), 1);
+  assert.equal(clampMaxConcurrentTasks(3), 3);
+  assert.equal(clampMaxConcurrentTasks(99), 5);
 
-  assert.equal(computeAllowedDispatchCount({ freeSlots: 4, maxDispatchPerWake: undefined }), 1);
-  assert.equal(computeAllowedDispatchCount({ freeSlots: 4, maxDispatchPerWake: 3 }), 3);
-  assert.equal(computeAllowedDispatchCount({ freeSlots: 1, maxDispatchPerWake: 5 }), 1);
-  assert.equal(computeAllowedDispatchCount({ freeSlots: 0, maxDispatchPerWake: 3 }), 0);
+  assert.equal(computeAllowedDispatchCount({ occupiedSlots: 0, maxConcurrentTasks: undefined }), 1);
+  assert.equal(computeAllowedDispatchCount({ occupiedSlots: 0, maxConcurrentTasks: 2 }), 2);
+  assert.equal(computeAllowedDispatchCount({ occupiedSlots: 1, maxConcurrentTasks: 2 }), 1);
+  assert.equal(computeAllowedDispatchCount({ occupiedSlots: 2, maxConcurrentTasks: 2 }), 0);
+  assert.equal(computeAllowedDispatchCount({ occupiedSlots: 3, maxConcurrentTasks: 2 }), 0);
+  assert.equal(computeAllowedDispatchCount({ occupiedSlots: 0, maxConcurrentTasks: 5 }), 5);
+
+  // 静态防线：store.ts 不得再引入 rulesForProject 将 Agent 并发上限误用为画布并发上限
+  const storeSrc = readFileSync(path.join(HERE, "store.ts"), "utf8");
+  assert.equal(storeSrc.includes("rulesForProject"), false, "store.ts 不得再复用 maxConcurrentJobs 作为画布槽位上限");
+  assert.equal(storeSrc.includes("rules.maxConcurrentJobs"), false, "store.ts 不得读取 rules.maxConcurrentJobs");
 });
 
 test("ADR-0034 状态指纹确定性、平台阻塞零 LLM 熔断、休眠去重与连续无进展停机", () => {
   const fp1 = computeProjectStateFingerprint({
     goalRoundId: "r-1",
     goalRevision: 1,
-    maxDispatchPerWake: 1,
+    maxConcurrentTasks: 1,
     canvases: [
       { id: "b", lifecycle: "completed", root_status: "succeeded", updated_at: "2026-12-22T12:00:00Z" },
       { id: "a", lifecycle: "running", root_status: "active", updated_at: "2026-12-22T12:01:00Z" },
@@ -173,7 +180,7 @@ test("ADR-0034 状态指纹确定性、平台阻塞零 LLM 熔断、休眠去重
   const fp2 = computeProjectStateFingerprint({
     goalRoundId: "r-1",
     goalRevision: 1,
-    maxDispatchPerWake: 1,
+    maxConcurrentTasks: 1,
     canvases: [
       { id: "a", lifecycle: "running", root_status: "active", updated_at: "2026-12-22T12:01:00Z" },
       { id: "b", lifecycle: "completed", root_status: "succeeded", updated_at: "2026-12-22T12:00:00Z" },
@@ -188,7 +195,7 @@ test("ADR-0034 状态指纹确定性、平台阻塞零 LLM 熔断、休眠去重
   const fpRev2 = computeProjectStateFingerprint({
     goalRoundId: "r-1",
     goalRevision: 2,
-    maxDispatchPerWake: 1,
+    maxConcurrentTasks: 1,
     canvases: [
       { id: "a", lifecycle: "running", root_status: "active", updated_at: "2026-12-22T12:01:00Z" },
       { id: "b", lifecycle: "completed", root_status: "succeeded", updated_at: "2026-12-22T12:00:00Z" },
@@ -203,7 +210,7 @@ test("ADR-0034 状态指纹确定性、平台阻塞零 LLM 熔断、休眠去重
   const baseRound = {
     status: "active" as const,
     autopilot_enabled: true,
-    max_dispatch_per_wake: 2,
+    max_concurrent_tasks: 2,
     sleep_state_fingerprint: null as string | null,
     consecutive_no_progress: 0,
   };
@@ -214,7 +221,7 @@ test("ADR-0034 状态指纹确定性、平台阻塞零 LLM 熔断、休眠去重
     round: baseRound,
     platformBlocker: { active: true, cause_code: "platform_claims_paused", detail: "维护暂停" },
     inFlightDecisionJobId: null,
-    freeSlots: 3,
+    occupiedSlots: 0,
     stateFingerprint: fp1,
     triggerSignal: "task_completed",
     lastDecisionAtMs: null,
@@ -227,7 +234,7 @@ test("ADR-0034 状态指纹确定性、平台阻塞零 LLM 熔断、休眠去重
     round: { ...baseRound, consecutive_no_progress: MAX_CONSECUTIVE_NO_PROGRESS },
     platformBlocker: { active: false, cause_code: null, detail: null },
     inFlightDecisionJobId: null,
-    freeSlots: 3,
+    occupiedSlots: 0,
     stateFingerprint: fp1,
     triggerSignal: "project_idle",
     lastDecisionAtMs: null,
@@ -240,12 +247,27 @@ test("ADR-0034 状态指纹确定性、平台阻塞零 LLM 熔断、休眠去重
     round: baseRound,
     platformBlocker: { active: false, cause_code: null, detail: null },
     inFlightDecisionJobId: "job-1",
-    freeSlots: 3,
+    occupiedSlots: 0,
     stateFingerprint: fp1,
     triggerSignal: "task_completed",
     lastDecisionAtMs: null,
   });
   assert.deepEqual(inFlightGate, { action: "skip", reason: "in_flight_decision" });
+
+  // 在途画布达到并发任务上限 2 时，巡检与强制信号（manual_recheck / goal_updated）均直接跳过 (#1970)
+  for (const sig of ["project_idle", "manual_recheck", "goal_updated"] as const) {
+    const fullGate = evaluateAutopilotGate({
+      projectActive: true,
+      round: baseRound,
+      platformBlocker: { active: false, cause_code: null, detail: null },
+      inFlightDecisionJobId: null,
+      occupiedSlots: 2,
+      stateFingerprint: fp1,
+      triggerSignal: sig,
+      lastDecisionAtMs: null,
+    });
+    assert.deepEqual(fullGate, { action: "skip", reason: "no_free_slots" });
+  }
 
   // 休眠指纹一致直接零 LLM 跳过；但 manual_recheck / goal_updated 可绕过
   const sleepSkip = evaluateAutopilotGate({
@@ -253,7 +275,7 @@ test("ADR-0034 状态指纹确定性、平台阻塞零 LLM 熔断、休眠去重
     round: { ...baseRound, sleep_state_fingerprint: fp1 },
     platformBlocker: { active: false, cause_code: null, detail: null },
     inFlightDecisionJobId: null,
-    freeSlots: 3,
+    occupiedSlots: 0,
     stateFingerprint: fp1,
     triggerSignal: "project_idle",
     lastDecisionAtMs: null,
@@ -265,7 +287,7 @@ test("ADR-0034 状态指纹确定性、平台阻塞零 LLM 熔断、休眠去重
     round: { ...baseRound, sleep_state_fingerprint: fp1 },
     platformBlocker: { active: false, cause_code: null, detail: null },
     inFlightDecisionJobId: null,
-    freeSlots: 1,
+    occupiedSlots: 1,
     stateFingerprint: fp1,
     triggerSignal: "manual_recheck",
     lastDecisionAtMs: Date.now(),
@@ -321,12 +343,14 @@ test("ADR-0034 角色工具隔离与严格契约：仅 goal_dispatcher 拥有两
     assert.equal(tools.includes("enter_idle_sleep"), false, `${role} 不得拥有 enter_idle_sleep`);
   }
 
-  // Zod 校验：max_dispatch_per_wake 仅允许 1..5，拒绝未知字段
-  assert.equal(PutProjectGoalBodySchema.parse({ goal_text: "完成认证模块审计" }).max_dispatch_per_wake, undefined);
-  assert.equal(PutProjectGoalBodySchema.parse({ goal_text: "完成认证模块审计", max_dispatch_per_wake: 3 }).max_dispatch_per_wake, 3);
-  assert.throws(() => PutProjectGoalBodySchema.parse({ goal_text: "完成认证模块审计", max_dispatch_per_wake: 0 }));
-  assert.throws(() => PutProjectGoalBodySchema.parse({ goal_text: "完成认证模块审计", max_dispatch_per_wake: 6 }));
-  assert.throws(() => CreateProjectGoalRoundBodySchema.parse({ goal_text: "", max_dispatch_per_wake: 1 }));
+  // Zod 校验：max_concurrent_tasks 仅允许 1..5，拒绝旧字段与未知字段
+  assert.equal(PutProjectGoalBodySchema.parse({ goal_text: "完成认证模块审计" }).max_concurrent_tasks, undefined);
+  assert.equal(PutProjectGoalBodySchema.parse({ goal_text: "完成认证模块审计", max_concurrent_tasks: 3 }).max_concurrent_tasks, 3);
+  assert.throws(() => PutProjectGoalBodySchema.parse({ goal_text: "完成认证模块审计", max_concurrent_tasks: 0 }));
+  assert.throws(() => PutProjectGoalBodySchema.parse({ goal_text: "完成认证模块审计", max_concurrent_tasks: 6 }));
+  assert.throws(() => PutProjectGoalBodySchema.parse({ goal_text: "完成认证模块审计", max_dispatch_per_wake: 2 }));
+  assert.throws(() => CreateProjectGoalRoundBodySchema.parse({ goal_text: "", max_concurrent_tasks: 1 }));
+  assert.throws(() => CreateProjectGoalRoundBodySchema.parse({ goal_text: "新一轮", max_dispatch_per_wake: 1 }));
   assert.throws(() => PatchProjectGoalStateBodySchema.parse({ action: "delete" }));
   assert.throws(() => ProposeNextTasksPayload.parse({ tasks: [], summary: "empty" }));
   assert.throws(() => EnterIdleSleepPayload.parse({ reason_code: "platform_blocked", reason_detail: "forbidden" }));
@@ -349,7 +373,7 @@ test("ADR-0034 过期休眠指纹防误写与 101+ 活跃项目定时补扫分�
   const fpA = computeProjectStateFingerprint({
     goalRoundId: "r-1",
     goalRevision: 1,
-    maxDispatchPerWake: 1,
+    maxConcurrentTasks: 1,
     canvases: [],
     waitingHumanJobIds: [],
     latestHumanReplyAt: null,
@@ -359,7 +383,7 @@ test("ADR-0034 过期休眠指纹防误写与 101+ 活跃项目定时补扫分�
   const fpB = computeProjectStateFingerprint({
     goalRoundId: "r-1",
     goalRevision: 1,
-    maxDispatchPerWake: 1,
+    maxConcurrentTasks: 1,
     canvases: [],
     waitingHumanJobIds: [],
     latestHumanReplyAt: null,
@@ -379,13 +403,13 @@ test("ADR-0034 过期休眠指纹防误写与 101+ 活跃项目定时补扫分�
     round: {
       status: "active",
       autopilot_enabled: true,
-      max_dispatch_per_wake: 1,
+      max_concurrent_tasks: 1,
       sleep_state_fingerprint: null,
       consecutive_no_progress: 0,
     },
     platformBlocker: { active: false, cause_code: null, detail: null },
     inFlightDecisionJobId: null,
-    freeSlots: 1,
+    occupiedSlots: 0,
     stateFingerprint: fpB,
     triggerSignal: "project_idle",
     lastDecisionAtMs: null,
@@ -738,7 +762,7 @@ test("goal_dispatcher 连续同错熔断：同错 3 次自动暂停本轮 autopi
     goal_text: "持续审计项目暴露面",
     status: "active" as "active" | "paused",
     autopilot_enabled: true,
-    max_dispatch_per_wake: 2,
+    max_concurrent_tasks: 2,
     sleep_reason_code: null as string | null,
     sleep_reason_detail: null as string | null,
     sleep_state_fingerprint: null as string | null,
@@ -883,7 +907,7 @@ test("goal_dispatcher 连续同错熔断：同错 3 次自动暂停本轮 autopi
     round: roundState,
     platformBlocker: { active: false, cause_code: null, detail: null },
     inFlightDecisionJobId: null,
-    freeSlots: 2,
+    occupiedSlots: 0,
     stateFingerprint: "fp-new",
     triggerSignal: "project_idle",
     lastDecisionAtMs: null,
@@ -897,7 +921,7 @@ test("goal_dispatcher 连续同错熔断：同错 3 次自动暂停本轮 autopi
     round: { ...roundState, status: "active", autopilot_enabled: true, consecutive_no_progress: 0 },
     platformBlocker: { active: false, cause_code: null, detail: null },
     inFlightDecisionJobId: null,
-    freeSlots: 2,
+    occupiedSlots: 0,
     stateFingerprint: "fp-new",
     triggerSignal: "project_idle",
     lastDecisionAtMs: null,
@@ -921,7 +945,7 @@ test("goal_dispatcher 连续同错熔断：同错 3 次自动暂停本轮 autopi
     round: roundState,
     platformBlocker: { active: false, cause_code: null, detail: null },
     inFlightDecisionJobId: null,
-    freeSlots: 2,
+    occupiedSlots: 0,
     stateFingerprint: "fp-after-fix",
     triggerSignal: "manual_recheck",
     lastDecisionAtMs: null,
@@ -951,7 +975,7 @@ test("项目目标补充回复：契约校验、状态指纹刷新、绕过冷�
   const fpBase = computeProjectStateFingerprint({
     goalRoundId: roundId,
     goalRevision: 1,
-    maxDispatchPerWake: 1,
+    maxConcurrentTasks: 1,
     canvases: [],
     waitingHumanJobIds: [],
     latestHumanReplyAt: null,
@@ -963,7 +987,7 @@ test("项目目标补充回复：契约校验、状态指纹刷新、绕过冷�
   const fpAfterReply = computeProjectStateFingerprint({
     goalRoundId: roundId,
     goalRevision: 1,
-    maxDispatchPerWake: 1,
+    maxConcurrentTasks: 1,
     canvases: [],
     waitingHumanJobIds: [],
     latestHumanReplyAt: null,
@@ -982,13 +1006,13 @@ test("项目目标补充回复：契约校验、状态指纹刷新、绕过冷�
       revision: 1,
       status: "active",
       autopilot_enabled: true,
-      max_dispatch_per_wake: 1,
+      max_concurrent_tasks: 1,
       sleep_state_fingerprint: fpBase,
       consecutive_no_progress: 0,
     },
     platformBlocker: { active: false, cause_code: null, detail: null },
     inFlightDecisionJobId: null,
-    freeSlots: 1,
+    occupiedSlots: 0,
     stateFingerprint: fpAfterReply,
     triggerSignal: "human_replied",
     lastDecisionAtMs: nowMs - 2_000,
@@ -1004,7 +1028,7 @@ test("项目目标补充回复：契约校验、状态指纹刷新、绕过冷�
     round_number: 1,
     revision: 2,
     goal_text: "完成全模块安全审计",
-    max_dispatch_per_wake: 1,
+    max_concurrent_tasks: 1,
     status: "active" as "active" | "paused" | "achieved" | "superseded",
     autopilot_enabled: true,
     sleep_reason_code: "insufficient_inputs" as "insufficient_inputs" | "waiting_human" | "no_progress_halted" | "user_paused" | null,
@@ -1603,7 +1627,7 @@ test("#1972 开放配置字段默认值/不可逆危害披露、SupersedeBlocked
     revision: 1,
     status: "active" as const,
     autopilot_enabled: true,
-    max_dispatch_per_wake: 2,
+    max_concurrent_tasks: 2,
     sleep_state_fingerprint: "fp-same",
     consecutive_no_progress: 0,
   };
@@ -1612,7 +1636,7 @@ test("#1972 开放配置字段默认值/不可逆危害披露、SupersedeBlocked
     round,
     platformBlocker: { active: false, cause_code: null, detail: null },
     inFlightDecisionJobId: null,
-    freeSlots: 2,
+    occupiedSlots: 0,
     stateFingerprint: "fp-same",
     triggerSignal: "task_blocked",
     hasSelfHealCandidate: true,
@@ -1627,7 +1651,7 @@ test("#1972 开放配置字段默认值/不可逆危害披露、SupersedeBlocked
     round,
     platformBlocker: { active: false, cause_code: null, detail: null },
     inFlightDecisionJobId: null,
-    freeSlots: 2,
+    occupiedSlots: 0,
     stateFingerprint: "fp-same",
     triggerSignal: "task_blocked",
     hasSelfHealCandidate: false,
@@ -1642,7 +1666,7 @@ test("#1972 开放配置字段默认值/不可逆危害披露、SupersedeBlocked
     round: { ...round, sleep_state_fingerprint: null },
     platformBlocker: { active: false, cause_code: null, detail: null },
     inFlightDecisionJobId: null,
-    freeSlots: 2,
+    occupiedSlots: 0,
     stateFingerprint: "fp-new",
     triggerSignal: "task_blocked",
     hasSelfHealCandidate: false,

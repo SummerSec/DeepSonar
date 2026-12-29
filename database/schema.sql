@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 112);
+INSERT INTO schema_meta (id, version) VALUES ('global', 113);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -3444,7 +3444,7 @@ CREATE TABLE project_goal_rounds (
   round_number integer NOT NULL,
   revision integer NOT NULL DEFAULT 1,
   goal_text text NOT NULL,
-  max_dispatch_per_wake integer NOT NULL DEFAULT 1,
+  max_concurrent_tasks integer NOT NULL DEFAULT 1,
   status text NOT NULL DEFAULT 'active',
   autopilot_enabled boolean NOT NULL DEFAULT true,
   sleep_reason_code text,
@@ -3458,7 +3458,7 @@ CREATE TABLE project_goal_rounds (
   CONSTRAINT project_goal_rounds_round_num_check CHECK (round_number >= 1),
   CONSTRAINT project_goal_rounds_revision_check CHECK (revision >= 1),
   CONSTRAINT project_goal_rounds_goal_text_check CHECK (char_length(btrim(goal_text)) BETWEEN 1 AND 4000),
-  CONSTRAINT project_goal_rounds_max_dispatch_check CHECK (max_dispatch_per_wake BETWEEN 1 AND 5),
+  CONSTRAINT project_goal_rounds_max_concurrent_tasks_check CHECK (max_concurrent_tasks BETWEEN 1 AND 5),
   CONSTRAINT project_goal_rounds_status_check CHECK (
     status IN ('active', 'paused', 'achieved', 'superseded')
   ),
@@ -3487,12 +3487,12 @@ CREATE TABLE project_goal_revisions (
   goal_round_id uuid NOT NULL,
   revision integer NOT NULL,
   goal_text text NOT NULL,
-  max_dispatch_per_wake integer NOT NULL DEFAULT 1,
+  max_concurrent_tasks integer NOT NULL DEFAULT 1,
   changed_by text,
   created_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT project_goal_revisions_revision_check CHECK (revision >= 1),
   CONSTRAINT project_goal_revisions_goal_text_check CHECK (char_length(btrim(goal_text)) BETWEEN 1 AND 4000),
-  CONSTRAINT project_goal_revisions_max_dispatch_check CHECK (max_dispatch_per_wake BETWEEN 1 AND 5),
+  CONSTRAINT project_goal_revisions_max_concurrent_tasks_check CHECK (max_concurrent_tasks BETWEEN 1 AND 5),
   FOREIGN KEY (project_id, goal_round_id)
     REFERENCES project_goal_rounds (project_id, id) ON DELETE CASCADE,
   UNIQUE (goal_round_id, revision)

@@ -95,7 +95,7 @@ python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" role-configs global
 # - 单次明确边界任务：用 tasks create（长说明支持 --content @task.md）
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" projects create --name "target-audit" --description "https://github.com/org/repo"
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" project-settings update <projectId> --rules '{"hubEnabled":true,"allowEgress":true}'
-python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal set <projectId> --goal @goal.md --max-dispatch 2
+python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal set <projectId> --goal @goal.md --max-concurrent-tasks 2
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" goal get <projectId>
 python "${CLAUDE_SKILL_DIR}/scripts/deepsonar-api.py" tasks create <projectId> --title "全量审计" --content "目标仓库与边界说明" --allow-egress true
 

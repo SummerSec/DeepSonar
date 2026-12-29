@@ -168,7 +168,10 @@ test("#1775 FindingDetailPanel 一键复制交接摘要、保留原复制 ID，�
     // 2) 一键复制交接摘要成功，且与纯函数生成结果完全一致（不含 token=ephemeral-auth）
     const expectedMarkdown = formatFindingHandoffSummary(detailA, { origin: "http://127.0.0.1:5173" });
     await act(async () => handoffButton.click());
-    assert.deepEqual(writes.splice(0), [expectedMarkdown]);
+    const copiedTexts = writes.splice(0);
+    assert.deepEqual(copiedTexts, [expectedMarkdown]);
+    assert.equal(copiedTexts[0].split("\n")[0], detailA.finding.title);
+    assert.doesNotMatch(copiedTexts[0].split("\n")[0], /^(\s|#|Finding 交接摘要|标题：)/);
     assert.doesNotMatch(expectedMarkdown, /ephemeral-auth/);
     assert.match(dom.window.document.querySelector('[role="status"]')!.textContent ?? "", /已复制交接摘要/);
     assert.equal(dom.window.document.querySelector('[data-testid="finding-handoff-fallback"]'), null);

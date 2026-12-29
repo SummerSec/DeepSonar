@@ -107,6 +107,7 @@ export function buildGoalDispatcherPromptParts(payload: Record<string, unknown>)
   dynamicSuffix: string[];
 } {
   const goalText = typeof payload.goal_text === "string" ? payload.goal_text : "（未提供项目目标）";
+  const maxConcurrentTasks = Math.max(1, Math.trunc(Number(payload.max_concurrent_tasks ?? payload.allowed_dispatch_count ?? 1)));
   const allowedDispatchCount = Math.max(1, Math.trunc(Number(payload.allowed_dispatch_count ?? 1)));
   const summaryJson = JSON.stringify(
     JSON.parse(stableJsonStringify(payload.project_summary ?? {})),
@@ -127,7 +128,7 @@ export function buildGoalDispatcherPromptParts(payload: Record<string, unknown>)
       `## 当前项目目标（第 ${payload.goal_round_number ?? 1} 轮 · 修订 v${payload.goal_revision ?? 1}）\n${goalText}`,
     ],
     dynamicSuffix: [
-      `## 本次唤醒上下文\n- 触发信号：${String(payload.trigger_signal ?? "project_idle")}\n- 本次最多可派发任务数量（allowed_dispatch_count）：${allowedDispatchCount}`,
+      `## 本次唤醒上下文\n- 触发信号：${String(payload.trigger_signal ?? "project_idle")}\n- 并发任务上限（max_concurrent_tasks）：${maxConcurrentTasks}\n- 本次最多可补派任务数量（allowed_dispatch_count）：${allowedDispatchCount}`,
       `## 确定性项目只读状态摘要\n以下 JSON 由 Scheduler 从数据库实时组装，是项目现状的唯一权威输入：\n\`\`\`json\n${summaryJson}\n\`\`\``,
     ],
   };
@@ -302,8 +303,8 @@ export async function executeAgentProposeNextTasks(input: {
     }
 
     const liveAllowed = computeAllowedDispatchCount({
-      freeSlots: snapshot.slots.free_slots,
-      maxDispatchPerWake: Number(lockedRound.max_dispatch_per_wake),
+      occupiedSlots: snapshot.slots.occupied_slots,
+      maxConcurrentTasks: Number(lockedRound.max_concurrent_tasks),
     });
     if (liveAllowed <= 0) {
       throw new ControlInputError(
@@ -791,8 +792,8 @@ export async function executeAgentSupersedeBlockedTask(input: {
     }
 
     const liveAllowed = computeAllowedDispatchCount({
-      freeSlots: snapshot.slots.free_slots,
-      maxDispatchPerWake: Number(lockedRound.max_dispatch_per_wake),
+      occupiedSlots: snapshot.slots.occupied_slots,
+      maxConcurrentTasks: Number(lockedRound.max_concurrent_tasks),
     });
     if (liveAllowed < 1) {
       throw new ControlInputError(

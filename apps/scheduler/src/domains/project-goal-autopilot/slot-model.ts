@@ -8,9 +8,9 @@
 
 import { createHash } from "node:crypto";
 import {
-  DEFAULT_MAX_DISPATCH_PER_WAKE,
-  MAX_MAX_DISPATCH_PER_WAKE,
-  MIN_MAX_DISPATCH_PER_WAKE,
+  DEFAULT_MAX_CONCURRENT_TASKS,
+  MAX_MAX_CONCURRENT_TASKS,
+  MIN_MAX_CONCURRENT_TASKS,
   type AutodispatchTriggerSignal,
   type GoalRoundStatus,
   type GoalSleepReasonCode,
@@ -20,7 +20,6 @@ import {
 
 export const MAX_CONSECUTIVE_NO_PROGRESS = 3;
 export const DEFAULT_WAKE_COOLDOWN_MS = 15_000;
-export const DEFAULT_UNBOUNDED_PROJECT_SLOTS = MAX_MAX_DISPATCH_PER_WAKE;
 
 export type CanvasAutopilotLifecycle =
   | "running"
@@ -199,25 +198,23 @@ export function classifyCanvasAutopilotSlot(
   };
 }
 
-export function clampMaxDispatchPerWake(value: number | null | undefined): number {
+export function clampMaxConcurrentTasks(value: number | null | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    return DEFAULT_MAX_DISPATCH_PER_WAKE;
+    return DEFAULT_MAX_CONCURRENT_TASKS;
   }
   const intVal = Math.trunc(value);
-  return Math.max(MIN_MAX_DISPATCH_PER_WAKE, Math.min(MAX_MAX_DISPATCH_PER_WAKE, intVal));
+  return Math.max(MIN_MAX_CONCURRENT_TASKS, Math.min(MAX_MAX_CONCURRENT_TASKS, intVal));
 }
 
 export function computeProjectSlotBreakdown(
-  projectLimit: number | null | undefined,
+  maxConcurrentTasks: number | null | undefined,
   canvases: readonly CanvasSlotInput[],
   nowMs = Date.now(),
 ): {
   slots: ProjectSlotBreakdown;
   classified: Array<{ canvas: CanvasSlotInput; classification: CanvasAutopilotClassification }>;
 } {
-  const effectiveLimit = typeof projectLimit === "number" && Number.isFinite(projectLimit) && projectLimit > 0
-    ? Math.trunc(projectLimit)
-    : DEFAULT_UNBOUNDED_PROJECT_SLOTS;
+  const effectiveLimit = clampMaxConcurrentTasks(maxConcurrentTasks);
 
   let occupiedSlots = 0;
   let runningCount = 0;
@@ -285,20 +282,20 @@ export function computeProjectSlotBreakdown(
 }
 
 export function computeAllowedDispatchCount(input: {
-  freeSlots: number;
-  maxDispatchPerWake: number | null | undefined;
+  occupiedSlots: number;
+  maxConcurrentTasks: number | null | undefined;
   kernelHardCap?: number;
 }): number {
-  const free = Math.max(0, Math.trunc(input.freeSlots));
-  const perWake = clampMaxDispatchPerWake(input.maxDispatchPerWake);
-  const hardCap = Math.max(1, Math.trunc(input.kernelHardCap ?? MAX_MAX_DISPATCH_PER_WAKE));
-  return Math.max(0, Math.min(free, perWake, hardCap));
+  const occupied = Math.max(0, Math.trunc(input.occupiedSlots));
+  const limit = clampMaxConcurrentTasks(input.maxConcurrentTasks);
+  const hardCap = Math.max(1, Math.trunc(input.kernelHardCap ?? MAX_MAX_CONCURRENT_TASKS));
+  return Math.max(0, Math.min(limit - occupied, hardCap));
 }
 
 export interface ProjectStateFingerprintInput {
   goalRoundId: string;
   goalRevision: number;
-  maxDispatchPerWake: number;
+  maxConcurrentTasks: number;
   canvases: ReadonlyArray<{
     id: string;
     lifecycle: CanvasAutopilotLifecycle;
@@ -317,7 +314,7 @@ export function computeProjectStateFingerprint(input: ProjectStateFingerprintInp
   const canonical = {
     goal_round_id: input.goalRoundId,
     goal_revision: input.goalRevision,
-    max_dispatch_per_wake: clampMaxDispatchPerWake(input.maxDispatchPerWake),
+    max_concurrent_tasks: clampMaxConcurrentTasks(input.maxConcurrentTasks),
     canvases: [...input.canvases]
       .sort((a, b) => a.id.localeCompare(b.id))
       .map((c) => `${c.id}:${c.lifecycle}:${c.root_status ?? ""}:${c.updated_at}`),
@@ -357,13 +354,13 @@ export function evaluateAutopilotGate(input: {
     revision?: number;
     status: GoalRoundStatus;
     autopilot_enabled: boolean;
-    max_dispatch_per_wake: number;
+    max_concurrent_tasks: number;
     sleep_state_fingerprint: string | null;
     consecutive_no_progress: number;
   } | null;
   platformBlocker: { active: boolean; cause_code: string | null; detail: string | null };
   inFlightDecisionJobId: string | null;
-  freeSlots: number;
+  occupiedSlots: number;
   stateFingerprint: string;
   triggerSignal: AutodispatchTriggerSignal;
   hasSelfHealCandidate?: boolean;
@@ -412,8 +409,8 @@ export function evaluateAutopilotGate(input: {
   }
 
   const allowedDispatchCount = computeAllowedDispatchCount({
-    freeSlots: input.freeSlots,
-    maxDispatchPerWake: input.round.max_dispatch_per_wake,
+    occupiedSlots: input.occupiedSlots,
+    maxConcurrentTasks: input.round.max_concurrent_tasks,
   });
   if (allowedDispatchCount <= 0) {
     return { action: "skip", reason: "no_free_slots" };

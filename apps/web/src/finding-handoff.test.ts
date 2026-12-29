@@ -525,3 +525,30 @@ test("#1823 定位中的连续空格属于文件名，短路径和长路径都�
   assert.match(md, /May  Sales\/report\.ts:44 注释 \?ticket=\[已脱敏\]/);
   assert.doesNotMatch(md, /sample-private-value|## 注释/);
 });
+
+test("#1978 复制摘要首行直接为处理后的漏洞标题，无前缀且保留后续结构与空标题兜底", () => {
+  const detail = makeBaseDetail();
+  detail.finding.title = "附件预览权限校验缺失";
+  const md = formatFindingHandoffSummary(detail, { origin: "http://127.0.0.1:5173" });
+  const lines = md.split("\n");
+  assert.equal(lines[0], "附件预览权限校验缺失");
+  assert.equal(lines[1], "");
+  assert.equal(lines[2], "## 基本信息");
+  assert.deepEqual(md.match(/^## .+$/gm), [
+    "## 基本信息", "## 已确认事实", "## 待确认结论", "## 证据与定位", "## 交接说明",
+  ]);
+  assert.doesNotMatch(lines[0], /^(\s|#|Finding 交接摘要|标题：)/);
+
+  for (const emptyTitle of ["", "   \r\n\t  "]) {
+    detail.finding.title = emptyTitle;
+    const emptyMd = formatFindingHandoffSummary(detail);
+    assert.equal(emptyMd.split("\n")[0], "未命名 Finding");
+  }
+
+  detail.finding.title = "\n# 附件预览权限校验缺失\r\n  含   Bearer secretToken12345678  ";
+  const sanitizedMd = formatFindingHandoffSummary(detail);
+  const expectedTitle = sanitizeHandoffText(detail.finding.title);
+  assert.equal(expectedTitle, "附件预览权限校验缺失 含 Bearer [已脱敏]");
+  assert.equal(sanitizedMd.split("\n")[0], expectedTitle);
+  assert.doesNotMatch(sanitizedMd.split("\n")[0], /^(\s|#|Finding 交接摘要|标题：)|secretToken12345678/);
+});

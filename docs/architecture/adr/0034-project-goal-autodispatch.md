@@ -47,8 +47,7 @@
 
 **空闲槽位计算公式**：
 
-- 设项目有效并发上限为 `project_concurrency_limit`（沿用现有项目/全局并发配置），当前真正占槽的任务数为 `occupied_slots`（仅统计存在 `pending` / `claimed` / `provisioning` / `running` 活动 Job 或处于 `reporting` 阶段的非归档活跃画布），则 `free_slots = max(0, project_concurrency_limit - occupied_slots)`。
-- 每次补位允许新建任务数上限为 `min(free_slots, configured_max_dispatch_per_wake, kernel_hard_cap)`，其中 `configured_max_dispatch_per_wake` 按 2026-12-22 提议默认值为 `1`。
+- **并发任务上限计算公式（#1970 修订）**：设目标轮次配置的同时在途任务（画布）上限为 `max_concurrent_tasks`（默认 `1`，区间 `1..5`），当前真正占槽的任务数为 `occupied_slots`（仅统计存在 `pending` / `claimed` / `provisioning` / `running` 活动 Job 或处于 `reporting` 阶段的非归档活跃画布），则 `free_slots = max(0, max_concurrent_tasks - occupied_slots)`；本次允许补派任务数上限为 `min(free_slots, kernel_hard_cap)`。当 `occupied_slots >= max_concurrent_tasks` 时，巡检与事件不再唤醒 `goal_dispatcher`；`maxConcurrentJobs` / `maxJobsPerProject` 仅限制 Agent（Job）并发数。
 
 ### 3. 内核触发、状态指纹与确定性护栏
 
@@ -68,10 +67,10 @@
 落地时直接更新 [`database/schema.sql`](../../../database/schema.sql) 并递增 `SCHEMA_VERSION`（[ADR 0002](0002-schema-baseline.md)），不写增量 migration：
 
 1. **`project_goal_rounds`（项目目标轮次与当前修订）**：
-   - 定列：`id`（UUID）、`project_id`（外键 `projects(id) ON DELETE CASCADE`）、`round_number`（正整数，`UNIQUE (project_id, round_number)`）、`revision`（正整数，每次编辑目标递增）、`goal_text`（非空目标文本）、`max_dispatch_per_wake`（整数，2026-12-22 提议默认值 `1`，区间 `1..5`，随目标设定/修改一并保存且运行时始终钳位至 `free_slots`）、`status`（`active` / `paused` / `achieved` / `superseded`）、`autopilot_enabled`（布尔，新建目标默认 `true`）、`sleep_reason_code`（可空：`goal_achieved` / `waiting_human` / `platform_blocked` / `no_progress_halted` / `user_paused`）、`sleep_reason_detail`（可空中文说明）、`sleep_state_fingerprint`（可空，记录进入休眠时的指纹）、`consecutive_no_progress`（整数，切轮或改目标时重置为 `0`）、`created_by`、`updated_by`、`created_at`、`updated_at`。
+   - 定列：`id`（UUID）、`project_id`（外键 `projects(id) ON DELETE CASCADE`）、`round_number`（正整数，`UNIQUE (project_id, round_number)`）、`revision`（正整数，每次编辑目标递增）、`goal_text`（非空目标文本）、`max_concurrent_tasks`（整数，默认值 `1`，区间 `1..5`，控制同时在途任务（画布）上限，与 `maxConcurrentJobs` 解耦；#1970 由原 `max_dispatch_per_wake` 更名）、`status`（`active` / `paused` / `achieved` / `superseded`）、`autopilot_enabled`（布尔，新建目标默认 `true`）、`sleep_reason_code`（可空：`goal_achieved` / `waiting_human` / `platform_blocked` / `no_progress_halted` / `user_paused`）、`sleep_reason_detail`（可空中文说明）、`sleep_state_fingerprint`（可空，记录进入休眠时的指纹）、`consecutive_no_progress`（整数，切轮或改目标时重置为 `0`）、`created_by`、`updated_by`、`created_at`、`updated_at`。
    - 约束：部分唯一索引保证每个项目最多存在 `1` 条 `status IN ('active', 'paused')` 的当前轮次。
 2. **`project_goal_revisions`（不可变目标修订历史）**：
-   - 定列：`id`、`project_id`、`goal_round_id`、`revision`、`goal_text`、`max_dispatch_per_wake`、`changed_by`、`created_at`，保留每次中途修改记录（CON-009），不覆盖历史快照。
+   - 定列：`id`、`project_id`、`goal_round_id`、`revision`、`goal_text`、`max_concurrent_tasks`、`changed_by`、`created_at`，保留每次中途修改记录（CON-009），不覆盖历史快照。
 3. **`project_autodispatch_decisions`（不可变补位决策与触发审计）**：
    - 定列：`id`、`project_id`、`goal_round_id`、`goal_revision`、`trigger_signal`（`task_completed` / `task_failed` / `task_idle` / `task_blocked` / `project_idle` / `goal_updated` / `human_replied` / `asset_published` / `platform_recovered`）、`trigger_canvas_id`（可空）、`state_fingerprint`、`decision_job_id`（关联系统补位 Job，可空：内核熔断或休眠跳过不建 Job）、`outcome`（`dispatched` / `slept` / `suspended_platform` / `skipped_no_change` / `rejected_preflight` / `failed`）、`reason_code`、`reason_detail`、`dispatched_canvas_ids`（`text[]`）、`created_at`。
    - 同时保留在 `canvases` 上记录 `trigger_source = 'goal_autodispatch'` 与决策外键溯源，方便任务卡片展示轻量「自动补位」标识与跳转。
@@ -82,13 +81,13 @@
 1. **受治理 Control API（仅授予系统补位角色，FR-CTRL-007 / FR-CTRL-008）**：
    - 只读输入由宿主在 Job 创建期冻结摘要注入（项目当前目标与修订、项目运行规则 `project_runtime_policy` 含 `allow_egress` / 默认镜像 / 需出网镜像列表与可用镜像目录、近期活跃/终态/阻塞/空闲任务摘要、已确认发现摘要、共享资产目录摘要与项目知识目录摘要），不得泄露长期凭据或跨项目数据（NFR-SEC-001）。
    - 仅开放 3 个受治理写操作（带 `idempotency_key` 与 `RepairFeedback` 闭环，FR-CTRL-001 / FR-CTRL-009）：
-     - `propose_next_tasks`：提交 `1..N` 条新任务提案（每条含标题、任务意图、可选 `allow_egress`、可选标准 `task_contract`、可选绑定精确 `shared_asset_inputs`、触发依据与「避免与现有任务重复」说明）。开放字段在 schema、工具描述与提示词中显式披露默认继承语义、创建期永久冻结与误配危害（省略 `allow_egress` 继承项目规则，显式设 `false` 会禁用需出网镜像并在无本地源码/共享资产/快照时锁死画布）。超出 `min(free_slots, configured_max_dispatch_per_wake)`、重复标题/目标、越权扩网（项目 `allow_egress=false` 时请求 `true`）或授权检查失败时返回可修正 `RepairFeedback`；内核在 `project_goal_rounds` 行锁事务内复核当前轮次、活跃开关、精确 `goal_revision` 与实时空闲槽位，若决策返回前用户已暂停或修改为新修订，则仅记录跳过原因且新增画布为 `0`；通过后复用既有建单逻辑原子创建画布、入口 `hub_reason` Job 与 `project_autodispatch_decisions` 记录。
+     - `propose_next_tasks`：提交 `1..N` 条新任务提案（每条含标题、任务意图、可选 `allow_egress`、可选标准 `task_contract`、可选绑定精确 `shared_asset_inputs`、触发依据与「避免与现有任务重复」说明）。开放字段在 schema、工具描述与提示词中显式披露默认继承语义、创建期永久冻结与误配危害（省略 `allow_egress` 继承项目规则，显式设 `false` 会禁用需出网镜像并在无本地源码/共享资产/快照时锁死画布）。超出 `max(0, max_concurrent_tasks - occupied_slots)`、重复标题/目标、越权扩网（项目 `allow_egress=false` 时请求 `true`）或授权检查失败时返回可修正 `RepairFeedback`；内核在 `project_goal_rounds` 行锁事务内复核当前轮次、活跃开关、精确 `goal_revision` 与实时可补位数量，若决策返回前用户已暂停或修改为新修订，则仅记录跳过原因且新增画布为 `0`；通过后复用既有建单逻辑原子创建画布、入口 `hub_reason` Job 与 `project_autodispatch_decisions` 记录。
      - `supersede_blocked_task`（#1972）：仅在项目既有授权内，原子归档由 `goal_dispatcher` 自身派发、无活跃执行/报告作业、无未决外部效果且含开放 `human_requests` 的不可逆误配 `waiting_human` 画布，经 `JobLifecycle.cancelJobsOnCanvas` 取消作业并由 PG 触发器 `jobs_close_human_requests` 自动关闭原人工请求，再按修正配置重建画布并写入 `reason_code='superseded_blocked_task'`。硬熔断上限为单条任务血缘最多替换 `1` 次（`MAX_SELF_HEAL_SUPERSEDES_PER_LINEAGE`），严禁越权扩网（项目 `allow_egress=false` 时拒绝 `egress_disabled_conflict`），达到上限或需人工扩权/输入时转回 `enter_idle_sleep(reason_code="waiting_human")`。
      - `enter_idle_sleep`：提交结构化休眠分类（`goal_achieved` / `waiting_human` / `insufficient_inputs`）与可核实依据；内核在行锁事务内复核当前轮次、开关与精确 `goal_revision`（旧修订或已暂停的迟到休眠不得覆写新目标状态），通过后写入当前 `state_fingerprint` 与休眠原因，后续指纹不变时零模型调用。
 2. **项目管理 HTTP API（沿用既有 `project-scope.ts` 鉴权）**：
    - `GET /projects/:id/goal-autopilot`（`tasks:read`）：返回当前目标轮次、实时槽位与三态计数（运行中 / 阻塞等待人工 / 空闲）、最新一条补位动态及最近决策记录（分页）。
-   - `PUT /projects/:id/goal-autopilot/goal`（`tasks:write`）：首次设定目标（默认开启自动推进）或修改当前轮次目标（递增 `revision` 并立即唤醒补位）；接受可选 `max_dispatch_per_wake`（新建省略默认 `1`，修改省略沿用原值）。
-   - `POST /projects/:id/goal-autopilot/rounds`（`tasks:write`）：在当前轮次达成或结束后开启新一轮目标（`round + 1`，默认开启自动推进，清零本轮无进展计数）；接受可选 `max_dispatch_per_wake`（省略默认 `1`）。
+   - `PUT /projects/:id/goal-autopilot/goal`（`tasks:write`）：首次设定目标（默认开启自动推进）或修改当前轮次目标（递增 `revision` 并立即唤醒补位）；接受可选 `max_concurrent_tasks`（新建省略默认 `1`，修改省略沿用原值）。
+   - `POST /projects/:id/goal-autopilot/rounds`（`tasks:write`）：在当前轮次达成或结束后开启新一轮目标（`round + 1`，默认开启自动推进，清零本轮无进展计数）；接受可选 `max_concurrent_tasks`（省略默认 `1`）。
    - `PATCH /projects/:id/goal-autopilot/state`（`tasks:write`）：人工暂停（`paused`）或继续（`active`）；支持显式「立即重新检查一次」（人工唤醒，不受同指纹休眠阻挡，仍受平台熔断与并发配额约束）。
    - 同步移除原 `GET/POST/PATCH/DELETE /projects/:id/automation-rules`、`/trigger` 与 `/automation-receipts` 路由及 OpenAPI 定义；`GET /projects/:id/delivery-summary` 与 `GET /delivery-summary` 保留。
 

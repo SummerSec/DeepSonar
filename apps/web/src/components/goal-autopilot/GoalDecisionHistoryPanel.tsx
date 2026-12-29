@@ -215,7 +215,7 @@ export function GoalDecisionHistoryPanel({
                   >
                     {past.status === "achieved" ? "已达成" : "已切换"}
                   </span>
-                  <span className="ds-goal-history-meta">任务数量 {past.max_dispatch_per_wake}</span>
+                  <span className="ds-goal-history-meta">并发任务 {past.max_concurrent_tasks}</span>
                 </div>
                 <p className="ds-goal-history-detail">{past.goal_text}</p>
               </li>

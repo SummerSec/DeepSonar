@@ -1,4 +1,4 @@
-import { DEFAULT_MAX_DISPATCH_PER_WAKE } from "@deepsonar/shared-types";
+import { DEFAULT_MAX_CONCURRENT_TASKS } from "@deepsonar/shared-types";
 import { TaskContractEditor, TaskContractFeedbackView } from "./TaskContractEditor";
 import { EMPTY_TASK_DEVICE, parseTaskDevice, TaskDeviceEditor } from "./TaskDeviceEditor";
 import { TaskEnvironmentFields } from "../pages/TaskEnvironmentFields.js";
@@ -100,7 +100,7 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, initialMod
   const selectionTouchedRef = useRef(false);
   const previousForcedRef = useRef(forcedNewProject);
   const [launchMode, setLaunchMode] = useState<"goal" | "task">(initialMode);
-  const [goalTaskCount, setGoalTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
+  const [goalTaskCount, setGoalTaskCount] = useState<number>(DEFAULT_MAX_CONCURRENT_TASKS);
   const activeProjects = useMemo(() => projects.filter((project) => project.status === "active"), [projects]);
   const [selectedProjectId, setSelectedProjectId] = useState(forcedNewProject ? NEW_PROJECT : "");
   const [createdProjectId, setCreatedProjectId] = useState<string | null>(null);
@@ -203,7 +203,7 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, initialMod
         const result = await runGoalQuickStart(
           {
             goalText: goal,
-            maxDispatchPerWake: goalTaskCount !== DEFAULT_MAX_DISPATCH_PER_WAKE ? goalTaskCount : undefined,
+            maxConcurrentTasks: goalTaskCount !== DEFAULT_MAX_CONCURRENT_TASKS ? goalTaskCount : undefined,
             project: creatingProject ? null : selectedProject,
             newProject: creatingProject
               ? {
@@ -570,7 +570,7 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, initialMod
             <SnapshotConfigurationNotice feedback={failedProjectId === configurationProjectId ? contractFeedback : {}}
               projectId={configurationProjectId} readiness={currentReadiness} />
             <div className="intent-launch-submit-row">
-              <div><span className="intent-launch-submit-note">{launchMode === "goal" ? `目标驱动 · 每次最多派发 ${goalTaskCount} 项` : networkOverrideLabel(networkOverride)}</span></div>
+              <div><span className="intent-launch-submit-note">{launchMode === "goal" ? `目标驱动 · 并发任务上限 ${goalTaskCount} 项` : networkOverrideLabel(networkOverride)}</span></div>
               {launchMode === "goal" ? (
                 <PrimaryButton type="submit" busy={busy} disabled={!canStart || permissionLoading}>
                   {busy ? "正在开启目标驱动" : <><span>开启目标驱动</span><ArrowRight size={15} weight="light" /></>}

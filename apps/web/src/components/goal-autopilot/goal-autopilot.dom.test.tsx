@@ -76,7 +76,7 @@ function makeRound(overrides: Partial<NonNullable<ProjectGoalAutopilotResponse["
     round_number: 1,
     revision: 1,
     goal_text: "完成认证与支付模块静态和动态安全审计",
-    max_dispatch_per_wake: 1,
+    max_concurrent_tasks: 1,
     status: "active" as const,
     autopilot_enabled: true,
     sleep_reason_code: null,
@@ -199,7 +199,7 @@ async function setupDom() {
   return { dom, container, root, polls, pollDelays, setInputValue, cleanup };
 }
 
-test("项目目标条：未设目标填目标默认开启、任务数量默认 1、修改不改数量不覆写、后台轮询不打断编辑", async () => {
+test("项目目标条：未设目标填目标默认开启、并发任务默认 1、修改不改数量不覆写、后台轮询不打断编辑", async () => {
   const env = await setupDom();
   const savedPayloads: Array<Record<string, unknown>> = [];
   let currentData = makeResponse({ ui_mode: "unset", current_round: null });
@@ -211,9 +211,9 @@ test("项目目标条：未设目标填目标默认开启、任务数量默认 1
       const nextRound = makeRound({
         revision: savedPayloads.length,
         goal_text: String(body.goal_text),
-        max_dispatch_per_wake: typeof body.max_dispatch_per_wake === "number"
-          ? body.max_dispatch_per_wake
-          : (currentData.current_round?.max_dispatch_per_wake ?? 1),
+        max_concurrent_tasks: typeof body.max_concurrent_tasks === "number"
+          ? body.max_concurrent_tasks
+          : (currentData.current_round?.max_concurrent_tasks ?? 1),
       });
       currentData = makeResponse({ ui_mode: "active", current_round: nextRound });
       return currentData;
@@ -276,11 +276,11 @@ test("项目目标条：未设目标填目标默认开启、任务数量默认 1
     assert.equal(savedPayloads.length, 2);
     assert.deepEqual(savedPayloads[1], { goal_text: "审计认证、支付与订单模块" }, "未改任务数量时不传覆盖值");
 
-    // 3. 再次编辑并将任务数量 +1 -> 传 max_dispatch_per_wake: 2
+    // 3. 再次编辑并将并发任务 +1 -> 传 max_concurrent_tasks: 2
     const editBtn2 = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
       .find((b) => b.textContent?.includes("修改目标"));
     await act(async () => { editBtn2!.click(); });
-    const incBtn = env.container.querySelector<HTMLButtonElement>('button[aria-label="增加任务数量"]');
+    const incBtn = env.container.querySelector<HTMLButtonElement>('button[aria-label="增加并发任务"]');
     assert.ok(incBtn);
     await act(async () => { incBtn.click(); });
     const saveBtn2 = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
@@ -290,7 +290,7 @@ test("项目目标条：未设目标填目标默认开启、任务数量默认 1
     assert.equal(savedPayloads.length, 3);
     assert.deepEqual(savedPayloads[2], {
       goal_text: "审计认证、支付与订单模块",
-      max_dispatch_per_wake: 2,
+      max_concurrent_tasks: 2,
     });
   } finally {
     for (const m of mocks.reverse()) m.mock.restore();
@@ -302,7 +302,7 @@ test("项目目标条：暂停/恢复、已达成开启下一轮、等待人工�
   const env = await setupDom();
   let currentData = makeResponse({
     ui_mode: "waiting_human",
-    current_round: makeRound({ max_dispatch_per_wake: 2 }),
+    current_round: makeRound({ max_concurrent_tasks: 2 }),
     waiting_human_tasks: [
       { canvas_id: "33333333-3333-4333-8333-333333333333", title: "支付回调验签", reason: "缺少沙箱测试凭据" },
     ],

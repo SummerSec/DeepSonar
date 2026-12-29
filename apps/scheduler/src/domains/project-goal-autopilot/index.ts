@@ -53,7 +53,7 @@ export {
   MAX_CONSECUTIVE_NO_PROGRESS,
   DEFAULT_WAKE_COOLDOWN_MS,
   classifyCanvasAutopilotSlot,
-  clampMaxDispatchPerWake,
+  clampMaxConcurrentTasks,
   computeProjectSlotBreakdown,
   computeAllowedDispatchCount,
   computeProjectStateFingerprint,
