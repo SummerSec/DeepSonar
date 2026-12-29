@@ -40,13 +40,7 @@ SELECT id FROM global_settings WHERE id='global' FOR UPDATE;
 DO $$BEGIN IF NOT EXISTS(SELECT 1 FROM global_settings WHERE id='global' AND claims_paused AND claims_pause_reason='platform_upgrade') THEN RAISE EXCEPTION 'source pause changed'; END IF; END$$;
 ${phase}
 UPDATE global_settings SET claims_paused=false,claims_pause_reason=NULL,claims_pause_note=NULL,claims_paused_by=NULL,claims_paused_at=NULL WHERE id='global';
-INSERT INTO audit_logs (actor_type,actor_id,action,resource_type,resource_id,before_json,after_json,result)
-SELECT 'system','platform_upgrade_host','platform.upgrade.resume_rollback','platform_upgrade',${literal(saved.rollbackGeneration)},
-  jsonb_build_object('paused',true,'pause_reason','platform_upgrade'),
-  jsonb_build_object('paused',false,'operation_generation',${literal(state.generation)},'rollback_generation',${literal(saved.rollbackGeneration)},'version',${literal(receipt.version)},'runtime_role',${literal(saved.rollbackRuntime.role)}),
-  'ok'
-WHERE to_regclass('public.audit_logs') IS NOT NULL
-  AND NOT EXISTS (SELECT 1 FROM audit_logs WHERE action='platform.upgrade.resume_rollback' AND resource_type='platform_upgrade' AND resource_id=${literal(saved.rollbackGeneration)});
+DO $aud$BEGIN IF to_regclass('public.audit_logs') IS NOT NULL THEN EXECUTE 'INSERT INTO audit_logs (actor_type,actor_id,action,resource_type,resource_id,before_json,after_json,result) SELECT ''system'',''platform_upgrade_host'',''platform.upgrade.resume_rollback'',''platform_upgrade'',$1,jsonb_build_object(''paused'',true,''pause_reason'',''platform_upgrade''),jsonb_build_object(''paused'',false,''operation_generation'',$2,''rollback_generation'',$1,''version'',$3,''runtime_role'',$4),''ok'' WHERE NOT EXISTS (SELECT 1 FROM audit_logs WHERE action=''platform.upgrade.resume_rollback'' AND resource_type=''platform_upgrade'' AND resource_id=$1)' USING ${literal(saved.rollbackGeneration)},${literal(state.generation)},${literal(receipt.version)},${literal(saved.rollbackRuntime.role)}; END IF; END$aud$;
 COMMENT ON DATABASE ${identifier(saved.source.database)} IS ${literal(JSON.stringify(receipt))}; COMMIT;`});
   await saveJournal({...state, status: 'rollback_resuming', source_activation: receipt, intent: 'startSource'});
   await start(); await verify(); await startBackup();
