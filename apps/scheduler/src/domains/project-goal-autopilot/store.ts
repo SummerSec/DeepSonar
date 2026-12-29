@@ -7,6 +7,7 @@ import {
   AUTODISPATCH_TRIGGER_SIGNALS,
   DEFAULT_MAX_DISPATCH_PER_WAKE,
   GOAL_DISPATCHER_ROLE_NAME,
+  GOAL_DISPATCHER_TRIGGER_SOURCE,
   IN_FLIGHT_DECISION_JOB_STATUSES,
   type AutodispatchDecisionOutcome,
   type AutodispatchTriggerSignal,
@@ -32,6 +33,7 @@ import { openSandboxCreateCircuitStatus } from "../../opensandbox-create-circuit
 import { openSandboxServerStatus } from "../../opensandbox-health.js";
 import { openSandboxUploadCircuitStatus } from "../../opensandbox-upload-circuit.js";
 import { readTaskExecutionControl } from "../../task-execution-control.js";
+import { frozenCanvasAllowEgress } from "../role-runtime-snapshot/sandbox-limits.js";
 import { readPlatformClaimsControl } from "../platform-claims/store.js";
 import { queryProjectFindingsSummary } from "./findings-summary.js";
 import {
@@ -140,10 +142,25 @@ export interface PlatformBlockerStatus {
   detail: string | null;
 }
 
+export interface WaitingHumanTaskDetail {
+  canvas_id: string;
+  title: string;
+  reason: string;
+  subject: string | null;
+  trigger_source: string | null;
+  dispatched_by_goal_autopilot: boolean;
+  frozen_allow_egress: boolean | null;
+  supersede_count: number;
+  supersede_root_canvas_id: string;
+  bound_shared_asset_version_ids: string[];
+  has_unsettled_effects: boolean;
+}
+
 export interface ProjectAutopilotSnapshot {
   projectId: string;
   projectName: string;
   projectActive: boolean;
+  projectAllowEgress?: boolean;
   currentRound: GoalRoundRow | null;
   pastRounds: GoalRoundRow[];
   decisions: AutodispatchDecisionRow[];
@@ -156,6 +173,7 @@ export interface ProjectAutopilotSnapshot {
   latestDecisionJob: ProjectGoalRecentDecisionJob | null;
   platformBlocker: PlatformBlockerStatus;
   waitingHumanTasks: ProjectGoalAutopilotBlockerRef[];
+  waitingHumanDetails?: WaitingHumanTaskDetail[];
   waitingHumanJobIds: string[];
   latestHumanReplyAt: string | null;
   latestAssetVersionAt: string | null;
@@ -535,12 +553,41 @@ export async function readProjectAutopilotSnapshot(
       ORDER BY j.created_at DESC
       LIMIT 1`,
     readPlatformBlockerStatus(db),
-    db<Array<{ job_id: string; canvas_id: string | null; canvas_title: string | null; reason: string | null }>>`
+    db<Array<{
+      job_id: string;
+      canvas_id: string | null;
+      canvas_title: string | null;
+      reason: string | null;
+      subject: string | null;
+      trigger_source: string | null;
+      target_json: Record<string, unknown> | null;
+      has_unsettled_effects: boolean;
+      bound_shared_asset_version_ids: string[] | null;
+    }>>`
       SELECT
         j.id::text AS job_id,
         j.canvas_id::text AS canvas_id,
         c.title AS canvas_title,
-        hr.payload_json->>'reason' AS reason
+        hr.payload_json->>'reason' AS reason,
+        NULLIF(hr.payload_json->>'subject', '') AS subject,
+        c.trigger_source,
+        c.target_json,
+        EXISTS (
+          SELECT 1
+          FROM job_attempt_effects e
+          JOIN jobs j2 ON j2.id = e.job_id
+          WHERE j2.canvas_id = c.id
+            AND e.status IN ('effect_pending', 'unknown')
+        ) AS has_unsettled_effects,
+        COALESCE(
+          (
+            SELECT ARRAY_AGG(DISTINCT jsav.version_id::text)
+            FROM job_shared_asset_versions jsav
+            JOIN jobs j3 ON j3.id = jsav.job_id
+            WHERE j3.canvas_id = c.id
+          ),
+          ARRAY[]::text[]
+        ) AS bound_shared_asset_version_ids
       FROM jobs j
       JOIN LATERAL (
         SELECT payload_json
@@ -597,15 +644,64 @@ export async function readProjectAutopilotSnapshot(
 
   const { slots, classified } = computeProjectSlotBreakdown(rules.maxConcurrentJobs, slotInputs);
   const waitingHumanJobIds = waitingHumanRows.map((r) => r.job_id);
+  const lineageReplacementCounts = new Map<string, number>();
+  for (const row of canvasRows) {
+    const target = row.target_json && typeof row.target_json === "object" && !Array.isArray(row.target_json)
+      ? row.target_json
+      : null;
+    const origin = target && typeof target.goal_autopilot_origin === "object" && target.goal_autopilot_origin && !Array.isArray(target.goal_autopilot_origin)
+      ? (target.goal_autopilot_origin as Record<string, unknown>)
+      : null;
+    const rootId = typeof origin?.supersede_root_canvas_id === "string" && origin.supersede_root_canvas_id.trim()
+      ? origin.supersede_root_canvas_id.trim()
+      : null;
+    if (rootId && rootId !== row.id) {
+      lineageReplacementCounts.set(rootId, (lineageReplacementCounts.get(rootId) ?? 0) + 1);
+    }
+  }
   const waitingHumanTasks: ProjectGoalAutopilotBlockerRef[] = [];
+  const waitingHumanDetails: WaitingHumanTaskDetail[] = [];
   const seenWaitingCanvas = new Set<string>();
   for (const row of waitingHumanRows) {
     if (!row.canvas_id || seenWaitingCanvas.has(row.canvas_id)) continue;
     seenWaitingCanvas.add(row.canvas_id);
+    const title = row.canvas_title ?? "等待人工任务";
+    const reason = (row.reason ?? "等待人工提供输入或确认").slice(0, 240);
     waitingHumanTasks.push({
       canvas_id: row.canvas_id,
-      title: row.canvas_title ?? "等待人工任务",
-      reason: (row.reason ?? "等待人工提供输入或确认").slice(0, 240),
+      title,
+      reason,
+    });
+    const target = row.target_json && typeof row.target_json === "object" && !Array.isArray(row.target_json)
+      ? row.target_json
+      : null;
+    const origin = target && typeof target.goal_autopilot_origin === "object" && target.goal_autopilot_origin && !Array.isArray(target.goal_autopilot_origin)
+      ? (target.goal_autopilot_origin as Record<string, unknown>)
+      : null;
+    const rootCanvasId = typeof origin?.supersede_root_canvas_id === "string" && origin.supersede_root_canvas_id.trim()
+      ? origin.supersede_root_canvas_id.trim()
+      : row.canvas_id;
+    const recordedSupersedeCount = typeof origin?.supersede_count === "number" && Number.isFinite(origin.supersede_count)
+      ? Math.max(0, Math.trunc(origin.supersede_count))
+      : 0;
+    const lineageCount = lineageReplacementCounts.get(rootCanvasId) ?? 0;
+    const frozenAllowEgress = frozenCanvasAllowEgress(row.target_json);
+    waitingHumanDetails.push({
+      canvas_id: row.canvas_id,
+      title,
+      reason,
+      subject: typeof row.subject === "string" && row.subject.trim() ? row.subject.trim().slice(0, 240) : null,
+      trigger_source: row.trigger_source ?? null,
+      dispatched_by_goal_autopilot:
+        row.trigger_source === GOAL_DISPATCHER_TRIGGER_SOURCE
+        && origin?.kind === GOAL_DISPATCHER_TRIGGER_SOURCE,
+      frozen_allow_egress: typeof frozenAllowEgress === "boolean" ? frozenAllowEgress : null,
+      supersede_count: Math.max(recordedSupersedeCount, lineageCount),
+      supersede_root_canvas_id: rootCanvasId,
+      bound_shared_asset_version_ids: Array.isArray(row.bound_shared_asset_version_ids)
+        ? row.bound_shared_asset_version_ids.filter((id): id is string => typeof id === "string" && id.length > 0)
+        : [],
+      has_unsettled_effects: Boolean(row.has_unsettled_effects),
     });
   }
 
@@ -660,6 +756,7 @@ export async function readProjectAutopilotSnapshot(
     projectId: project.id,
     projectName: project.name,
     projectActive: project.status === "active",
+    projectAllowEgress: Boolean(rules.allowEgress),
     currentRound,
     pastRounds,
     decisions,
@@ -672,6 +769,7 @@ export async function readProjectAutopilotSnapshot(
     latestDecisionJob,
     platformBlocker,
     waitingHumanTasks,
+    waitingHumanDetails,
     waitingHumanJobIds,
     latestHumanReplyAt,
     latestAssetVersionAt,

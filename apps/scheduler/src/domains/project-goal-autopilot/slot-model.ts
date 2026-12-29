@@ -366,6 +366,7 @@ export function evaluateAutopilotGate(input: {
   freeSlots: number;
   stateFingerprint: string;
   triggerSignal: AutodispatchTriggerSignal;
+  hasSelfHealCandidate?: boolean;
   lastDecisionAtMs: number | null;
   recentDecisions?: readonly GoalDispatcherCircuitDecisionSample[];
   nowMs?: number;
@@ -418,7 +419,8 @@ export function evaluateAutopilotGate(input: {
     return { action: "skip", reason: "no_free_slots" };
   }
 
-  const forceWake = BYPASS_COOLDOWN_AND_SLEEP_SIGNALS.has(input.triggerSignal);
+  const forceWake = BYPASS_COOLDOWN_AND_SLEEP_SIGNALS.has(input.triggerSignal)
+    || (input.triggerSignal === "task_blocked" && input.hasSelfHealCandidate === true);
   if (!forceWake && input.round.sleep_state_fingerprint && input.round.sleep_state_fingerprint === input.stateFingerprint) {
     return { action: "skip", reason: "sleep_fingerprint_unchanged" };
   }

@@ -5,23 +5,30 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   ALL_PLATFORM_TOOLS,
+  ControlToolInputSchemasJson,
   CreateProjectGoalMessageBodySchema,
   CreateProjectGoalRoundBodySchema,
   DEFAULT_MAX_DISPATCH_PER_WAKE,
   EnterIdleSleepPayload,
   GOAL_DISPATCHER_PLATFORM_TOOLS,
+  MAX_SELF_HEAL_SUPERSEDES_PER_LINEAGE,
   PatchProjectGoalStateBodySchema,
   PlatformToolName,
   ProposeNextTasksPayload,
   PutProjectGoalBodySchema,
+  SupersedeBlockedTaskPayload,
   allowedPlatformTools,
 } from "@deepsonar/shared-types";
 import {
   buildBoundedProjectSummary,
+  evaluateWaitingHumanSelfHealEligibility,
   formatGoalAutopilotFindingsSection,
   RECENT_CONFIRMED_FINDINGS_LIMIT,
 } from "./evaluator.js";
-import { buildGoalDispatcherPromptParts } from "./runtime-bridge.js";
+import {
+  buildGoalDispatcherPromptParts,
+  GOAL_DISPATCHER_RESULT_CONTRACT,
+} from "./runtime-bridge.js";
 import { onGoalDispatcherJobTerminal } from "./terminal.js";
 import {
   createProjectGoalMessage,
@@ -296,6 +303,7 @@ test("ADR-0034 角色工具隔离与严格契约：仅 goal_dispatcher 拥有两
   const dispatcherTools = allowedPlatformTools("goal_dispatcher", "system");
   assert.deepEqual(dispatcherTools, [...GOAL_DISPATCHER_PLATFORM_TOOLS]);
   assert.ok(dispatcherTools.includes("propose_next_tasks"));
+  assert.ok(dispatcherTools.includes("supersede_blocked_task"));
   assert.ok(dispatcherTools.includes("enter_idle_sleep"));
   assert.ok(dispatcherTools.includes("mark_job_done"));
   assert.equal(dispatcherTools.includes("submit_hub_decision"), false);
@@ -309,6 +317,7 @@ test("ADR-0034 角色工具隔离与严格契约：仅 goal_dispatcher 拥有两
   ] as const) {
     const tools = allowedPlatformTools(role, kind);
     assert.equal(tools.includes("propose_next_tasks"), false, `${role} 不得拥有 propose_next_tasks`);
+    assert.equal(tools.includes("supersede_blocked_task"), false, `${role} 不得拥有 supersede_blocked_task`);
     assert.equal(tools.includes("enter_idle_sleep"), false, `${role} 不得拥有 enter_idle_sleep`);
   }
 
@@ -325,7 +334,7 @@ test("ADR-0034 角色工具隔离与严格契约：仅 goal_dispatcher 拥有两
   // 静态防线：runtime-bridge 必须在行锁事务内同时校验 status/autopilot_enabled 与 goalRevision
   const bridgeSrc = readFileSync(path.join(HERE, "runtime-bridge.ts"), "utf8");
   const revisionChecks = bridgeSrc.match(/Number\(lockedRound\.revision\) !== ctx\.goalRevision/gu) ?? [];
-  assert.equal(revisionChecks.length, 2, "propose_next_tasks 与 enter_idle_sleep 均须在行锁内复核修订号");
+  assert.equal(revisionChecks.length, 3, "propose_next_tasks、supersede_blocked_task 与 enter_idle_sleep 均须在行锁内复核修订号");
 
   // 静态防线：evaluator 不得在加锁前预构建摘要再与锁内指纹混用
   const evaluatorSrc = readFileSync(path.join(HERE, "evaluator.ts"), "utf8");
@@ -1402,4 +1411,244 @@ test("formatGoalAutopilotFindingsSection 与 readProjectGoalAutopilotView includ
   assert.equal(withFindings.findings_summary?.confirmed_distinct_clusters, 1);
   assert.equal(withFindings.findings_summary?.confirmed_raw_count, 2);
   assert.equal(withFindings.recent_confirmed_findings?.length, 1);
+});
+
+test("#1972 开放配置字段默认值/不可逆危害披露、SupersedeBlockedTaskPayload 校验与自愈资格判定", async () => {
+  // 1. JSON Schema 显式披露 propose_next_tasks / supersede_blocked_task 可选字段默认值、冻结不可变与误配危害
+  const proposeSchema = ControlToolInputSchemasJson.propose_next_tasks as {
+    properties?: {
+      tasks?: {
+        items?: {
+          properties?: Record<string, { description?: string }>;
+        };
+      };
+    };
+  };
+  const taskProps = proposeSchema.properties?.tasks?.items?.properties ?? {};
+  assert.match(String(taskProps.allow_egress?.description ?? ""), /project_runtime_policy\.allow_egress/);
+  assert.match(String(taskProps.allow_egress?.description ?? ""), /永久冻结/);
+  assert.match(String(taskProps.allow_egress?.description ?? ""), /waiting_human/);
+  assert.match(String(taskProps.task_contract?.description ?? ""), /冻结不可变/);
+  assert.match(String(taskProps.environment?.description ?? ""), /继承项目默认环境/);
+  assert.match(String(taskProps.shared_asset_inputs?.description ?? ""), /创建后不可自动补挂/);
+
+  const supersedeSchema = ControlToolInputSchemasJson.supersede_blocked_task as {
+    properties?: Record<string, { description?: string; properties?: Record<string, { description?: string }> }>;
+  };
+  assert.match(String(supersedeSchema.properties?.blocked_canvas_id?.description ?? ""), /goal_dispatcher/);
+  assert.match(String(supersedeSchema.properties?.conflict_kind?.description ?? ""), /egress_disabled_conflict/);
+  assert.match(String(supersedeSchema.properties?.reason?.description ?? ""), /审计说明/);
+  assert.match(String(supersedeSchema.properties?.replacement_task?.description ?? ""), /继承项目默认规则/);
+  assert.match(GOAL_DISPATCHER_RESULT_CONTRACT, /supersede_blocked_task/);
+  assert.match(GOAL_DISPATCHER_RESULT_CONTRACT, /三选一/);
+
+  // 2. SupersedeBlockedTaskPayload 严格校验
+  const validSupersede = SupersedeBlockedTaskPayload.safeParse({
+    blocked_canvas_id: "canvas-blocked-1",
+    conflict_kind: "egress_disabled_conflict",
+    reason: "误冻结 allow_egress=false 导致无法拉取目标源码，项目允许出网，省略该字段重建。",
+    replacement_task: {
+      title: "审计目标仓库登录模块（继承项目出网）",
+      content: "在继承项目出网规则后完成目标仓库登录模块安全审计。",
+      dedupe_rationale: "替换因误冻结不出网而阻塞的自身派发画布",
+    },
+  });
+  assert.equal(validSupersede.success, true);
+  assert.equal(
+    SupersedeBlockedTaskPayload.safeParse({
+      blocked_canvas_id: "canvas-blocked-1",
+      conflict_kind: "expand_project_auth",
+      reason: "非法冲突类别",
+      replacement_task: { title: "t", content: "c", dedupe_rationale: "d" },
+    }).success,
+    false,
+  );
+  assert.equal(
+    SupersedeBlockedTaskPayload.safeParse({
+      blocked_canvas_id: "canvas-blocked-1",
+      conflict_kind: "egress_disabled_conflict",
+      reason: "不允许未知字段",
+      extra: true,
+      replacement_task: { title: "t", content: "c", dedupe_rationale: "d" },
+    }).success,
+    false,
+  );
+
+  // 3. evaluateWaitingHumanSelfHealEligibility 全边界
+  const baseDetail = {
+    canvas_id: "canvas-a",
+    title: "误冻结不出网任务",
+    reason: "无本地源码且禁用出网",
+    subject: "需要源码或出网",
+    trigger_source: "goal_autodispatch",
+    dispatched_by_goal_autopilot: true,
+    frozen_allow_egress: false as boolean | null,
+    supersede_count: 0,
+    supersede_root_canvas_id: "canvas-a",
+    bound_shared_asset_version_ids: [] as string[],
+    has_unsettled_effects: false,
+  };
+  const egressEligible = evaluateWaitingHumanSelfHealEligibility({
+    detail: baseDetail,
+    projectAllowEgress: true,
+    activeSharedAssetVersionIds: [],
+  });
+  assert.equal(egressEligible.self_heal_eligible, true);
+  assert.equal(egressEligible.can_self_heal_egress_conflict, true);
+  assert.equal(egressEligible.has_unbound_project_assets, false);
+  assert.equal(egressEligible.self_heal_ineligible_reason, null);
+
+  const projectForbidsEgress = evaluateWaitingHumanSelfHealEligibility({
+    detail: baseDetail,
+    projectAllowEgress: false,
+    activeSharedAssetVersionIds: [],
+  });
+  assert.equal(projectForbidsEgress.self_heal_eligible, false);
+  assert.equal(projectForbidsEgress.can_self_heal_egress_conflict, false);
+  assert.equal(projectForbidsEgress.self_heal_ineligible_reason, "no_in_scope_immutable_config_conflict");
+
+  const assetEligible = evaluateWaitingHumanSelfHealEligibility({
+    detail: { ...baseDetail, frozen_allow_egress: true },
+    projectAllowEgress: false,
+    activeSharedAssetVersionIds: ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
+  });
+  assert.equal(assetEligible.self_heal_eligible, true);
+  assert.equal(assetEligible.can_self_heal_egress_conflict, false);
+  assert.equal(assetEligible.has_unbound_project_assets, true);
+
+  const manualCanvas = evaluateWaitingHumanSelfHealEligibility({
+    detail: { ...baseDetail, dispatched_by_goal_autopilot: false, trigger_source: "web_ui" },
+    projectAllowEgress: true,
+    activeSharedAssetVersionIds: [],
+  });
+  assert.equal(manualCanvas.self_heal_eligible, false);
+  assert.equal(manualCanvas.self_heal_ineligible_reason, "not_goal_autopilot_canvas");
+
+  const overLimit = evaluateWaitingHumanSelfHealEligibility({
+    detail: { ...baseDetail, supersede_count: MAX_SELF_HEAL_SUPERSEDES_PER_LINEAGE },
+    projectAllowEgress: true,
+    activeSharedAssetVersionIds: [],
+  });
+  assert.equal(overLimit.self_heal_eligible, false);
+  assert.equal(overLimit.self_heal_ineligible_reason, "reached_supersede_limit");
+
+  const unsettled = evaluateWaitingHumanSelfHealEligibility({
+    detail: { ...baseDetail, has_unsettled_effects: true },
+    projectAllowEgress: true,
+    activeSharedAssetVersionIds: [],
+  });
+  assert.equal(unsettled.self_heal_eligible, false);
+  assert.equal(unsettled.self_heal_ineligible_reason, "unsettled_external_effects");
+
+  // 4. buildBoundedProjectSummary 输出 project_runtime_policy 与 waiting_human_tasks 自愈资格
+  const fakeDb = (async () => []) as unknown as typeof import("../../db.js").sql;
+  const summary = await buildBoundedProjectSummary(fakeDb, {
+    projectId: "11111111-1111-4111-8111-111111111111",
+    projectName: "测试自愈项目",
+    projectActive: true,
+    projectAllowEgress: true,
+    currentRound: null,
+    pastRounds: [],
+    decisions: [],
+    currentRoundMessages: [],
+    canvasTitleById: new Map(),
+    slots: {
+      project_limit: 2,
+      occupied_slots: 0,
+      free_slots: 2,
+      running_count: 0,
+      waiting_human_count: 1,
+      idle_count: 0,
+      completed_count: 0,
+      failed_count: 0,
+      paused_count: 0,
+      scheduled_count: 0,
+    },
+    classifiedCanvases: [],
+    inFlightDecisionJobId: null,
+    inFlightDecisionJob: null,
+    latestDecisionJob: null,
+    platformBlocker: { active: false, cause_code: null, cause_label: null, detail: null },
+    waitingHumanTasks: [{ canvas_id: "canvas-a", title: "误冻结不出网任务", reason: "无本地源码且禁用出网" }],
+    waitingHumanDetails: [baseDetail],
+    waitingHumanJobIds: ["job-a"],
+    latestHumanReplyAt: null,
+    latestAssetVersionAt: null,
+    stateFingerprint: "fp-1",
+    lastDecisionAtMs: null,
+  });
+  const policy = summary.project_runtime_policy as {
+    allow_egress: boolean;
+    default_runtime_image_key: string;
+    runtime_images_preinstall_target_source: boolean;
+    egress_required_image_keys: string[];
+    available_runtime_images: unknown[];
+    allow_egress_guidance: string;
+  };
+  assert.equal(policy.allow_egress, true);
+  assert.equal(policy.default_runtime_image_key, "deepsonar-base");
+  assert.equal(policy.runtime_images_preinstall_target_source, false);
+  assert.ok(policy.egress_required_image_keys.includes("deepsonar-chrome-audit"));
+  assert.ok(Array.isArray(policy.available_runtime_images));
+  assert.match(policy.allow_egress_guidance, /allow_egress=true/);
+  const waiting = summary.waiting_human_tasks as Array<Record<string, unknown>>;
+  assert.equal(waiting.length, 1);
+  assert.equal(waiting[0]?.self_heal_eligible, true);
+  assert.equal(waiting[0]?.can_self_heal_egress_conflict, true);
+  assert.equal(waiting[0]?.supersede_limit, MAX_SELF_HEAL_SUPERSEDES_PER_LINEAGE);
+
+  // 5. evaluateAutopilotGate：task_blocked + hasSelfHealCandidate=true 绕过冷却与旧休眠指纹，无候选时保持冷却/休眠
+  const round = {
+    id: "r-1",
+    revision: 1,
+    status: "active" as const,
+    autopilot_enabled: true,
+    max_dispatch_per_wake: 2,
+    sleep_state_fingerprint: "fp-same",
+    consecutive_no_progress: 0,
+  };
+  const bypassGate = evaluateAutopilotGate({
+    projectActive: true,
+    round,
+    platformBlocker: { active: false, cause_code: null, detail: null },
+    inFlightDecisionJobId: null,
+    freeSlots: 2,
+    stateFingerprint: "fp-same",
+    triggerSignal: "task_blocked",
+    hasSelfHealCandidate: true,
+    lastDecisionAtMs: 1_000,
+    nowMs: 2_000,
+    cooldownMs: 15_000,
+  });
+  assert.deepEqual(bypassGate, { action: "spawn_dispatcher", allowed_dispatch_count: 2 });
+
+  const normalSleepGate = evaluateAutopilotGate({
+    projectActive: true,
+    round,
+    platformBlocker: { active: false, cause_code: null, detail: null },
+    inFlightDecisionJobId: null,
+    freeSlots: 2,
+    stateFingerprint: "fp-same",
+    triggerSignal: "task_blocked",
+    hasSelfHealCandidate: false,
+    lastDecisionAtMs: 1_000,
+    nowMs: 2_000,
+    cooldownMs: 15_000,
+  });
+  assert.deepEqual(normalSleepGate, { action: "skip", reason: "sleep_fingerprint_unchanged" });
+
+  const normalCooldownGate = evaluateAutopilotGate({
+    projectActive: true,
+    round: { ...round, sleep_state_fingerprint: null },
+    platformBlocker: { active: false, cause_code: null, detail: null },
+    inFlightDecisionJobId: null,
+    freeSlots: 2,
+    stateFingerprint: "fp-new",
+    triggerSignal: "task_blocked",
+    hasSelfHealCandidate: false,
+    lastDecisionAtMs: 1_000,
+    nowMs: 2_000,
+    cooldownMs: 15_000,
+  });
+  assert.deepEqual(normalCooldownGate, { action: "skip", reason: "cooldown" });
 });
