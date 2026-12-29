@@ -11,6 +11,7 @@ import { humanInterventionUiPrefUserKey } from "./human-messages";
 import { formatTokenCount } from "./session-viewer/parseAgentSession";
 import { SegmentedBar } from "./components/interactions/SegmentedBar";
 import { SlidingTabPill } from "./components/interactions/ActionPrimitives";
+import { ProjectSummaryAuditPanel } from "./components/dashboard/ProjectSummaryAuditPanel";
 import {
   USAGE_PERIOD_OPTIONS,
   defaultCustomRange,
@@ -132,6 +133,7 @@ type UsageBoardProps = {
   scope?: Scope;
   projectId?: string;
   canvasId?: string;
+  defaultView?: "usage" | "summary-audit";
 };
 
 export function UsageLedgerBoard(props: UsageBoardProps) {
@@ -158,13 +160,16 @@ function isUsageAccessDenied(cause: unknown): boolean {
   return false;
 }
 
-function UsageBoardContent({ scope = "global", projectId, canvasId, userKey, canReadTasks }:
+function UsageBoardContent({ scope = "global", projectId, canvasId, defaultView = "usage", userKey, canReadTasks }:
   UsageBoardProps & { userKey: string; canReadTasks: boolean }) {
   const pageKey = usageLedgerPageKey(scope, projectId, canvasId);
   const initialCustom = useMemo(() => defaultCustomRange(), []);
   const [period, setPeriod] = useState<UsagePeriod>("week");
   const [customFrom, setCustomFrom] = useState(initialCustom.from);
   const [customTo, setCustomTo] = useState(initialCustom.to);
+  const [activeView, setActiveView] = useState<"usage" | "summary-audit">(
+    scope === "task" ? "usage" : defaultView,
+  );
   const [usage, setUsage] = useState<DashboardUsage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [accessDenied, setAccessDenied] = useState(false);
@@ -172,7 +177,9 @@ function UsageBoardContent({ scope = "global", projectId, canvasId, userKey, can
   const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const fetchedSignatureRef = useRef<string | null>(null);
-  const [collapsed, setCollapsed] = useState(() => readUsageLedgerCollapsed(userKey, pageKey));
+  const [collapsed, setCollapsed] = useState(() =>
+    defaultView === "summary-audit" && scope !== "task" ? false : readUsageLedgerCollapsed(userKey, pageKey),
+  );
   const [breakdownTab, setBreakdownTab] = useState<"projects" | "tasks" | "models" | "unconfirmed">(
     scope === "global" ? "projects" : scope === "project" ? "tasks" : "models",
   );
@@ -203,8 +210,8 @@ function UsageBoardContent({ scope = "global", projectId, canvasId, userKey, can
       setError(null);
       setAccessDenied(false);
     }
-    // 折叠态不提前发出账本汇总请求，展开后再按当前查询范围读取。
-    if (collapsed) {
+    // 折叠态或处于状态摘要审计视图时不提前发出账本汇总请求。
+    if (collapsed || activeView !== "usage") {
       if (fetchedSignatureRef.current && !fetchedSignatureRef.current.startsWith(`${queryKey}#`)) {
         fetchedSignatureRef.current = null;
       }
@@ -249,7 +256,7 @@ function UsageBoardContent({ scope = "global", projectId, canvasId, userKey, can
         setLoading(false);
       });
     return () => { stop = true; };
-  }, [collapsed, invalidCustom, queryKey, requestSignature, period, customFrom, customTo, projectId, canvasId]);
+  }, [collapsed, activeView, invalidCustom, queryKey, requestSignature, period, customFrom, customTo, projectId, canvasId]);
 
   const peak = Math.max(1, ...(usage?.series.map((day) => day.total_tokens) ?? [0]));
   const taskDetailsVisible = canReadTasks && usage?.task_details_visible === true;
@@ -306,6 +313,30 @@ function UsageBoardContent({ scope = "global", projectId, canvasId, userKey, can
           </p>
         ) : (
           <>
+            {scope !== "task" && (
+              <div className="usage-ledger__subtabs mb-3" role="tablist" aria-label="账本视图">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeView === "usage"}
+                  className={`usage-ledger__subtab${activeView === "usage" ? " is-active" : ""}`}
+                  onClick={() => setActiveView("usage")}
+                >
+                  {activeView === "usage" && <SlidingTabPill layoutId={`usage-view-${pageKey}`} className="usage-ledger__subtab-pill" />}
+                  <span className="relative z-10">用量明细</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeView === "summary-audit"}
+                  className={`usage-ledger__subtab${activeView === "summary-audit" ? " is-active" : ""}`}
+                  onClick={() => setActiveView("summary-audit")}
+                >
+                  {activeView === "summary-audit" && <SlidingTabPill layoutId={`usage-view-${pageKey}`} className="usage-ledger__subtab-pill" />}
+                  <span className="relative z-10">状态摘要审计</span>
+                </button>
+              </div>
+            )}
             {period === "custom" && (
               <div className="usage-ledger__custom">
                 <label>
@@ -320,6 +351,18 @@ function UsageBoardContent({ scope = "global", projectId, canvasId, userKey, can
               </div>
             )}
 
+            {activeView === "summary-audit" && scope !== "task" ? (
+              <ProjectSummaryAuditPanel
+                scope={scope}
+                projectId={projectId}
+                period={period}
+                customFrom={customFrom}
+                customTo={customTo}
+                invalidCustom={invalidCustom}
+                canReadTasks={canReadTasks}
+              />
+            ) : (
+              <>
             {error && (
               <div className="usage-ledger__error flex flex-wrap items-center gap-3" role="alert">
                 <span>{error}</span>
@@ -503,6 +546,8 @@ function UsageBoardContent({ scope = "global", projectId, canvasId, userKey, can
                     })()}
                   </>
                 )}
+              </>
+            )}
               </>
             )}
           </>

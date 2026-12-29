@@ -267,11 +267,11 @@ export function summarizeDashboardMetrics(input: {
   const verifyBuckets = ops?.findings.verify_status ?? overview.distributions.findings;
 
   const activeJobCount = ops?.jobs.concurrency.active
-    ?? bucketCount(overview.distributions.jobs, ["pending", "claimed", "provisioning", "running", "waiting_human"]);
+    ?? bucketCount(overview.distributions.jobs, ["claimed", "provisioning", "running"]);
   const waitingHumanCount = ops?.jobs.concurrency.waiting_human
     ?? bucketCount(overview.distributions.jobs, ["waiting_human"]);
-  const pendingJobCount = bucketCount(overview.distributions.jobs, ["pending"]);
-  const runningJobCount = Math.max(0, activeJobCount - waitingHumanCount - pendingJobCount);
+  const pendingJobCount = bucketCount(ops?.jobs.statuses ?? overview.distributions.jobs, ["pending"]);
+  const runningJobCount = activeJobCount;
   const confirmedFindingCount = bucketCount(verifyBuckets, ["confirmed"]);
 
   const serverWaitingHumanJobs = bucketCount(overview.distributions.jobs, ["waiting_human"]);

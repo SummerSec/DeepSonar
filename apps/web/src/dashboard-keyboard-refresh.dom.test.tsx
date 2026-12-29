@@ -1259,3 +1259,146 @@ test("DashboardPage clears cached read-only view, stops polling, and ignores lat
     env.restore();
   }
 });
+
+test("#1988 DashboardKpiGrid counts only execution slots in concurrency quota and avoids false cap warnings", async () => {
+  const env = installDom();
+  const { createRoot } = await import("react-dom/client");
+  const { DashboardKpiGrid } = await import("./components/dashboard/DashboardKpiGrid");
+  const { summarizeDashboardMetrics } = await import("./dashboard-overview");
+
+  const doc = env.dom.window.document;
+  const rootEl = doc.getElementById("root")!;
+  const root = createRoot(rootEl);
+
+  const renderGrid = async (params: {
+    running: number;
+    waitingHuman: number;
+    pending: number;
+    globalCap: number | null;
+    withOps: boolean;
+  }) => {
+    const overview: DashboardOverview = {
+      generated_at: "2026-12-29T11:00:00.000Z",
+      calendar_timezone: "Asia/Shanghai",
+      totals: {
+        projects: 1,
+        tasks: 1,
+        jobs: params.running + params.waitingHuman + params.pending,
+        findings: 0,
+      },
+      distributions: {
+        projects: [{ key: "active", count: 1 }],
+        tasks: [{ key: "running", count: 1 }],
+        jobs: [
+          { key: "running", count: params.running },
+          { key: "waiting_human", count: params.waitingHuman },
+          { key: "pending", count: params.pending },
+        ],
+        findings: [],
+      },
+      periods: {
+        today: { new_tasks: 0, completed_tasks: 0, new_findings: 0 },
+        last_7d: { new_tasks: 0, completed_tasks: 0, new_findings: 0 },
+      },
+      trend_7d: [],
+      active_projects: [],
+      recent_activity: [],
+    };
+    const ops: DashboardOps | null = params.withOps
+      ? {
+        generated_at: overview.generated_at,
+        calendar_timezone: "Asia/Shanghai",
+        query_planes: { snapshot: "current", throughput: "history" },
+        totals: overview.totals,
+        findings: {
+          severity: [],
+          disposition: [],
+          verify_status: [],
+          open_high_risk: { total: 0, truncated: false, limit: 20, items: [] },
+          coverage: { projects_with_findings: 0, projects: 1, tasks_with_findings: 0, tasks: 1 },
+        },
+        jobs: {
+          statuses: overview.distributions.jobs,
+          throughput: {
+            window: "last_7d",
+            timezone: "Asia/Shanghai",
+            finished: 0,
+            succeeded: 0,
+            failed: 0,
+            cancelled: 0,
+            success_rate: null,
+          },
+          duration: { count: 0, avg_ms: null, p50_ms: null, p95_ms: null },
+          by_role: [],
+          concurrency: {
+            active: params.running,
+            waiting_human: params.waitingHuman,
+            global_cap: params.globalCap,
+            utilization: params.globalCap ? Number((params.running / params.globalCap).toFixed(4)) : null,
+          },
+          failure_reasons: [],
+        },
+      }
+      : null;
+    const metrics = summarizeDashboardMetrics({
+      overview,
+      ops,
+      jobs: [],
+      findings: [],
+      loadedFocusCount: 0,
+    });
+    await act(async () => {
+      root.render(
+        createElement(DashboardKpiGrid, {
+          overview,
+          ops,
+          metrics,
+          loadedFocusCount: 0,
+          humanFocusCount: params.waitingHuman,
+          blockerFocusCount: 0,
+          selectedKpi: "jobs",
+          jobsLoading: false,
+          jobsError: null,
+          findingsLoading: false,
+          findingsError: null,
+          opsLoading: false,
+          onSelectKpi: () => {},
+        }),
+      );
+    });
+    const tiles = [...doc.querySelectorAll<HTMLButtonElement>("button.ds-sb-kpi-tile")];
+    const concTile = tiles.find((tile) => tile.textContent?.includes("当前执行并发"));
+    assert.ok(concTile, "concurrency KPI tile must render");
+    return concTile;
+  };
+
+  try {
+    // 1. running=4, waiting_human=8, pending=4, global_cap=12 -> 4 / 12 (33%), no warning.
+    const normalTile = await renderGrid({ running: 4, waitingHuman: 8, pending: 4, globalCap: 12, withOps: true });
+    assert.equal(normalTile.querySelector(".ds-sb-kpi-num strong")?.textContent, "4");
+    assert.match(normalTile.textContent ?? "", /\/ 12 配额/);
+    assert.match(normalTile.textContent ?? "", /33%/);
+    assert.match(normalTile.textContent ?? "", /排队 4 · 待人工 8/);
+    assert.match(normalTile.textContent ?? "", /余 8 槽/);
+    assert.doesNotMatch(normalTile.textContent ?? "", /接近上限/);
+    assert.equal(normalTile.querySelector(".ds-sb-kpi-num strong.is-warn"), null);
+    assert.equal(normalTile.querySelector(".ds-sb-badge.is-warn"), null);
+
+    // 2. running=10, global_cap=12 -> 83%, triggers near-cap warning.
+    const warnTile = await renderGrid({ running: 10, waitingHuman: 0, pending: 0, globalCap: 12, withOps: true });
+    assert.equal(warnTile.querySelector(".ds-sb-kpi-num strong")?.textContent, "10");
+    assert.match(warnTile.textContent ?? "", /83%/);
+    assert.match(warnTile.textContent ?? "", /接近上限/);
+    assert.ok(warnTile.querySelector(".ds-sb-kpi-num strong.is-warn"));
+    assert.ok(warnTile.querySelector(".ds-sb-badge.is-warn"));
+
+    // 3. ops=null fallback also excludes pending and waiting_human from occupancy.
+    const fallbackTile = await renderGrid({ running: 4, waitingHuman: 8, pending: 4, globalCap: null, withOps: false });
+    assert.equal(fallbackTile.querySelector(".ds-sb-kpi-num strong")?.textContent, "4");
+    assert.match(fallbackTile.textContent ?? "", /执行 4 · 排队 4/);
+    assert.match(fallbackTile.textContent ?? "", /待人工 8/);
+  } finally {
+    await act(async () => root.unmount());
+    env.restore();
+  }
+});

@@ -36,7 +36,7 @@ Fact 列表、详情与人工动作响应的只读 `usage` 投影分别描述用
 
 `PATCH /global-settings` 的三个并发键接受 `null` 或 `1–1000` 整数；`0`、负数、小数、字符串和越界数返回 400 并指出字段。`rules` 表示已存声明，`effective_rules` 表示含环境变量与有限全局上限约束的生效投影：其中 `maxGlobalJobs` 与 `maxJobsPerProject` 未持久化且未配环境变量时为 `null`（不限），`maxConcurrentProvisioning` 未持久化且未配环境变量时默认 `2`（未落库覆盖的旧部署升级后同样按 `2` 生效；显式写入 `null` 或 `PROVISION_CONCURRENCY=unlimited` 维持不限）；未修改字段不回写生效值，显式 `null` 持久化并覆盖环境变量限制。全局/项目/角色/Job 运行时护栏同时支持 `shellCommandTimeoutSec` / `shell_command_timeout_sec`（`10–10800` 秒整数，默认 `300`，仅作用于受治理 CLI 的 bash/shell 命令，不覆盖文件读写、MCP 或子代理调用，非法值返回 400）。
 
-项目设置 `maxConcurrentJobs=null` 清除项目覆盖并继承全局，`0` 暂停新 claim；全局不限时仍允许显式有限项目值。项目列表 `max_concurrent_jobs` 与 Dashboard `global_cap` 均可为 `null`（无有限分母时 `utilization` 为 `null`）。`GET /health` 的 `concurrency_limits` 暴露三项当前全局生效值（字段 `null` 为不限，整对象 `null` 表示读数不可用），权限与就绪条件不变。
+项目设置 `maxConcurrentJobs=null` 清除项目覆盖并继承全局，`0` 暂停新 claim；全局不限时仍允许显式有限项目值。项目列表 `max_concurrent_jobs` 与 Dashboard `global_cap` 均可为 `null`（无有限分母时 `utilization` 为 `null`）；`/dashboard/ops` 的 `jobs.concurrency.active` 与 `utilization` 仅统计实际占用执行槽位的 `claimed`、`provisioning`、`running`，排除 `pending` 与 `waiting_human`。`GET /health` 的 `concurrency_limits` 暴露三项当前全局生效值（字段 `null` 为不限，整对象 `null` 表示读数不可用），权限与就绪条件不变。
 
 ### 退休运行镜像（#964）
 
@@ -160,6 +160,14 @@ FR-CRED-003 / NFR-OBS-001 复用 `GET /dashboard/usage` 的项目权限、画布
 #1825 的 `series` 按观测日返回三种结算状态的笔数。`reconciliation` 包含本期已结算零用量笔数、未确认涉及的去重 Job 和任务数、按项目与任务归组的 `affected_tasks` 及期前仍未确认的 `prior`。两组使用同一项目和画布范围，取同一只读快照。期前数量不计入本期占比。
 
 仅有 `projects:read` 时，`task_details_visible=false`，`tasks` 和 `reconciliation.affected_tasks` 均为空数组。另有 `tasks:read` 才提供本期任务明细，并允许传 `canvas_id` 查询单个任务及其 `task_context_trend`。期前只返回笔数，调整时间窗后可按同一授权查询对应账期。
+
+#### 项目状态摘要审计只读接口（#1967）
+
+`GET /dashboard/summary-audit` 复用 `GET /dashboard/usage` 的 `projects:read` 鉴权、项目归属隔离、维护期历史只读白名单与北京时间窗口（`period=day|week|month|custom`、`from`/`to`、`project_id`），仅在只读一致性快照中查询既有 `jobs`（`type='goal_dispatcher'`）、`project_autodispatch_decisions`、`job_usage_ledger` 与 `job_attempt_effects`。响应以 `read_only: true` 标明本端点为只读查询且不改写历史记录（不做超出查询范围的留存断言），不改动自动任务决策、执行 prompt 或模型取数工具。
+
+- **四类计量分离**：分别返回持久化提示词字节/字符（`dispatched_prompt`，不证明模型提供方收到完整上下文）、持久化 `project_summary` 的确定性重序列化 JSON 字节/字符（`basis: "reserialized_persisted_project_summary"`，非原始请求字节或 token 数）及按权限裁剪的分段序列化字节、模型提供方报告的输入用量（`complete`/`partial`/`unknown`/`unavailable`）以及提供方费用（当前账本未记录时恒为 `status: "unavailable"`、`amount_usd: null`）。不可取得或未知状态一律返回 `null`，不显示为零。
+- **完整性标识**：按记录显式标记截断（获 `findings:read` 授权时的发现上限、以及画布/等待人工/消息/决策说明上限或运行时上下文截断）、遗漏（缺失摘要/请求输入/未上报/未知/缺少账本行）、陈旧（状态指纹或目标修订陈旧、状态变更）及获取或执行失败。按项目和北京时间日历日提供历史聚合视图。
+- **权限矩阵与内容脱敏**：响应不包含 `goal_text`、`dispatched_prompt`、消息正文、画布标题、Finding 标题或任何凭据。响应以 `integrity_scope`（`all_sections` / `visible_sections_only`）显式标明聚合截断与完整性计数的统计范围，仅由 `findings:read` 决定，不泄露受限分段状态。仅 `projects:read` 时返回聚合 `totals`/`series`/`projects`（不含发现截断计数），`run_details_visible=false` 且 `runs` 为空；另有 `tasks:read` 时返回单次运行元数据与非发现分段字节；另有 `findings:read` 时才返回 `findings_summary`/`recent_confirmed_findings` 分段（含字节与计数）及 `summary_findings_truncated` 标记与聚合截断计数。
 
 ### 人工等待恢复、效果结清与运维接口
 

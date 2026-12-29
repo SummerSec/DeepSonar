@@ -86,7 +86,7 @@ export type PlatformMaintenanceGate = ReturnType<typeof createPlatformMaintenanc
 // checks still run. Some GETs perform operations, so reads are opt-in too.
 const historyReads = new Set([
   "/health", "/health/startup", "/auth/status", "/auth/me", "/platform/claims", "/platform/updates",
-  "/dashboard/overview", "/dashboard/ops", "/dashboard/usage", "/projects", "/projects/:id",
+  "/dashboard/overview", "/dashboard/ops", "/dashboard/usage", "/dashboard/summary-audit", "/projects", "/projects/:id",
   "/projects/:id/canvases", "/projects/:id/findings/summary", "/projects/:id/reports",
   "/projects/:id/roles", "/projects/:id/settings", "/projects/:id/shared-assets",
   "/projects/:id/goal-autopilot", "/projects/:id/delivery-summary", "/tasks/:canvasId/retry-availability",

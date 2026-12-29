@@ -221,6 +221,8 @@ test("expanded docs allowlist covers AGENTS.md, audited docs/, numbered ADRs and
     "docs/architecture/adr/0027-future-decision.md",
     "docs/superpowers/specs/2026-11-21-task-knowledge-closeout-design.md",
     "docs/superpowers/specs/new-spec.md",
+    ".agents/skills/typescript-best-practices/SKILL.md",
+    ".agents/skills/typescript-best-practices/references/patterns.md",
   ]) {
     assert.equal(isDocsOnlyPath(path), true, path);
   }
@@ -244,6 +246,7 @@ test("expanded docs allowlist covers AGENTS.md, audited docs/, numbered ADRs and
     "docs/evidence/report.md",
     "skills/deepsonar-management/SKILL.md",
     ".agents/skills/other-skill/SKILL.md",
+    ".agents/skills/typescript-best-practices/other.md",
     "database/README.md",
     "deploy/README.md",
   ]) {
@@ -272,6 +275,33 @@ test("expanded docs allowlist covers AGENTS.md, audited docs/, numbered ADRs and
     [record("R100", "AGENTS.md", "docs/README.md")],
     [{ status: "M", paths: ["AGENTS.md"], oldMode: "100644", newMode: "120000" }],
     [{ status: "M", paths: ["AGENTS.md"], oldMode: "100644", newMode: "100755" }],
+  ]) {
+    assert.equal(classifyRecords(badRecords, pr).mode, CLASSIFIER_MODES.FULL, JSON.stringify(badRecords));
+  }
+});
+
+test("typescript-best-practices skill files hit docs-only alone and fail closed on mix, delete, rename or symlink", () => {
+  assert.deepEqual(classifyRecords([
+    record("A", ".agents/skills/typescript-best-practices/SKILL.md"),
+    record("A", ".agents/skills/typescript-best-practices/references/patterns.md"),
+  ], pr), {
+    mode: CLASSIFIER_MODES.DOCS_ONLY,
+    status: CLASSIFIER_STATUSES.OK,
+    reason: "all_paths_allowlisted",
+    changedCount: 2,
+  });
+  for (const records of [
+    [record("M", ".agents/skills/typescript-best-practices/SKILL.md")],
+    [record("M", ".agents/skills/typescript-best-practices/references/patterns.md")],
+  ]) {
+    assert.equal(classifyRecords(records, pr).mode, CLASSIFIER_MODES.DOCS_ONLY, JSON.stringify(records));
+  }
+  for (const badRecords of [
+    [record("M", ".agents/skills/typescript-best-practices/SKILL.md"), record("M", "apps/web/src/App.tsx")],
+    [record("D", ".agents/skills/typescript-best-practices/SKILL.md")],
+    [record("R100", ".agents/skills/typescript-best-practices/SKILL.md", ".agents/skills/typescript-best-practices/OLD.md")],
+    [{ status: "M", paths: [".agents/skills/typescript-best-practices/SKILL.md"], oldMode: "100644", newMode: "120000" }],
+    [{ status: "M", paths: [".agents/skills/typescript-best-practices/references/patterns.md"], oldMode: "100644", newMode: "120000" }],
   ]) {
     assert.equal(classifyRecords(badRecords, pr).mode, CLASSIFIER_MODES.FULL, JSON.stringify(badRecords));
   }
