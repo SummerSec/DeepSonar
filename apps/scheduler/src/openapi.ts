@@ -1047,7 +1047,7 @@ const OPS: Op[] = [
     path: "/dashboard/ops",
     summary: "态势运营指标（P1/P2 服务端契约）",
     description:
-      "只读运营聚合，不替代 GET /dashboard/overview。snapshot 走 current 平面（Finding severity/disposition/verify 分布、高风险未闭环、项目/任务覆盖、并发水位）；throughput 走 history 平面（近 7 日 Asia/Shanghai 终态成功率、耗时、角色对比、失败原因）。成功率分母为 succeeded|failed|timeout|orphan|cancelled；waiting_human 不算失败。confirmed_vuln 不是高风险未闭环。项目级 token 只看到本项目。",
+      "只读运营聚合，不替代 GET /dashboard/overview。snapshot 走 current 平面（Finding severity/disposition/verify 分布、高风险未闭环、项目/任务覆盖、并发水位）；throughput 走 history 平面（近 7 日 Asia/Shanghai 终态成功率、耗时、角色对比、失败原因）。成功率分母为 succeeded|failed|timeout|orphan|cancelled；waiting_human 不算失败。jobs.concurrency.active 与 utilization 仅统计实际占用执行槽位的 claimed|provisioning|running，不包含 pending 与 waiting_human。confirmed_vuln 不是高风险未闭环。项目级 token 只看到本项目。",
     scope: "projects:read",
     tags: ["Dashboard"],
     responses: {
