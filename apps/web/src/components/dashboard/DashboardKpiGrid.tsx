@@ -239,7 +239,7 @@ export function DashboardKpiGrid({
           <div className="ds-sb-kpi-num-row">
             <div className="ds-sb-kpi-num">
               <strong className={concPending ? undefined : nearCap ? "is-warn" : undefined}>{concPending ? "—" : metrics.activeJobCount}</strong>
-              <small>{concPending ? (opsLoading ? "配额读取中" : "运行记录") : cap ? `/ ${cap} 配额` : "运行中"}</small>
+              <small>{concPending ? (opsLoading ? "配额读取中" : "运行记录") : cap ? `/ ${cap} 配额` : "槽位占用"}</small>
             </div>
             <span className={`ds-sb-badge${concPending ? (jobsError ? " is-down" : "") : nearCap ? " is-warn" : metrics.activeJobCount > 0 ? " is-accent" : ""}`}>
               {concPending ? (jobsError ? "读取失败" : "加载中") : utilPct != null ? `${utilPct}%` : metrics.activeJobCount > 0 ? "活跃" : "空闲"}

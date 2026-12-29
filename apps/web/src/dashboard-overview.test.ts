@@ -334,4 +334,51 @@ test("#1988 summarizeDashboardMetrics keeps execution slots separate from pendin
   assert.equal(fallbackSummary.runningJobCount, 4);
   assert.equal(fallbackSummary.waitingHumanCount, 8);
   assert.equal(fallbackSummary.pendingJobCount, 4);
+
+  const emptySlotFallback = summarizeDashboardMetrics({
+    overview: {
+      ...overview,
+      totals: { projects: 1, tasks: 1, jobs: 12, findings: 0 },
+      distributions: {
+        ...overview.distributions,
+        jobs: [
+          { key: "pending", count: 4 },
+          { key: "waiting_human", count: 8 },
+        ],
+      },
+    },
+    ops: null,
+    jobs: [],
+    findings: [],
+    loadedFocusCount: 0,
+  });
+  assert.equal(emptySlotFallback.activeJobCount, 0);
+  assert.equal(emptySlotFallback.runningJobCount, 0);
+  assert.equal(emptySlotFallback.waitingHumanCount, 8);
+  assert.equal(emptySlotFallback.pendingJobCount, 4);
+
+  const mixedSlotFallback = summarizeDashboardMetrics({
+    overview: {
+      ...overview,
+      totals: { projects: 1, tasks: 1, jobs: 16, findings: 0 },
+      distributions: {
+        ...overview.distributions,
+        jobs: [
+          { key: "claimed", count: 1 },
+          { key: "provisioning", count: 1 },
+          { key: "running", count: 2 },
+          { key: "pending", count: 4 },
+          { key: "waiting_human", count: 8 },
+        ],
+      },
+    },
+    ops: null,
+    jobs: [],
+    findings: [],
+    loadedFocusCount: 0,
+  });
+  assert.equal(mixedSlotFallback.activeJobCount, 4);
+  assert.equal(mixedSlotFallback.runningJobCount, 4);
+  assert.equal(mixedSlotFallback.waitingHumanCount, 8);
+  assert.equal(mixedSlotFallback.pendingJobCount, 4);
 });
