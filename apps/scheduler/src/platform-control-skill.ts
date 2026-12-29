@@ -134,6 +134,21 @@ Job 终态后 Control token 不再可用，由管理面按项目权限查看既�
 - 若请求参数错误或版本/摘要不符，按 \`RepairFeedback\`（\`model_correctable\`）重查 \`list_shared_assets\` 并修正后换新 \`Idempotency-Key\` 重提，单次拒绝不终止主任务。
 - 若响应丢失或返回 \`effect_pending\` / \`unknown\`，调用 \`GET $DEEPSONAR_API_BASE_URL/operations/request_shared_asset?receipt_key=<原UUID>\` 做只读回执/对账查询；**严禁对未确认或未知效果换新 key 自动重放**。
 
+## 形式化验证证据（emit_fact.verification.vulnology）
+
+形式化验证的唯一权威入口是独立 \`review\` / \`test\` Job 提交的 \`emit_fact.verification.vulnology\`。\`emit_finding.vulnology\` 仅作可选只读候选，同 \`originJobId\` 或创建方自报证据不授予 \`formal_verified=true\`。
+
+- **受支持规则枚举**：\`rule\` 与 \`cwe\` 严格受限于 \`emit_fact\` 参数 schema 枚举，严禁自造规则名（如自定义英文连字符标识）。
+  - 策略规则：\`finding.gate\`、\`platform.oracle\`、\`claim.gates\`、\`severity.matrix\`。
+  - 机理规则：\`mech.injection\`、\`mech.rce\`、\`mech.ssrf\`、\`mech.authz\`、\`mech.deserialization\`、\`mech.file-access\`、\`mech.xxe\`、\`mech.secrets\`、\`mech.client-side\`、\`mech.logic-flaw\`、\`mech.logic-replay\`、\`mech.ai-agent\`、\`mech.component\`、\`mech.cloud-native\`、\`mech.crypto\`。
+  - 受支持 CWE（43 项）：\`CWE-22\`/\`23\`/\`36\`/\`77\`/\`78\`/\`79\`/\`89\`/\`94\`/\`119\`/\`125\`/\`190\`/\`191\`/\`285\`/\`287\`/\`295\`/\`306\`/\`345\`/\`346\`/\`347\`/\`352\`/\`353\`/\`362\`/\`367\`/\`415\`/\`416\`/\`434\`/\`502\`/\`601\`/\`611\`/\`653\`/\`681\`/\`732\`/\`787\`/\`798\`/\`840\`/\`862\`/\`863\`/\`918\`/\`942\`/\`1021\`/\`1188\`/\`1395\`/\`1427\`。完整枚举以 \`GET $DEEPSONAR_API_BASE_URL/agent/capabilities_list\` 返回的 \`emit_fact\` schema 为准。
+- **最小结构示例（机理规则）**：
+  \`{"rule":"CWE-125","sources":[{"kind":"cas_blob","blob_uri":"shared-assets/sha256/<2位分片>/<64位小写hex>","sha256":"<64位小写hex>"}],"evidence":{"in_scope":true,"extent":16,"offset":16,"op":"read"}}\`
+- **最小结构示例（策略规则）**：
+  \`{"rule":"finding.gate","sources":[{"kind":"cas_blob","blob_uri":"shared-assets/sha256/<2位分片>/<64位小写hex>","sha256":"<64位小写hex>"}],"evidence":{"claim":{"g1":{...},"g2":{...},"g3":{...},"g4":{...},"g5":{...}},"domain":"web","domain_gate":{...},"severity":"high","confidence":"high","report_policy":"program_table"}}\`
+- **锚定与 \`proved\` 条件**：仅填已核实证据，严禁伪造布尔前提。不传 \`sources\` 或缺少平台权威冻结附件清单时，最多返回 \`status="deduction_only"\`（\`formal_verified=false\`）。要达成 \`status="proved"\`（\`formal_verified=true\`），先通过 \`publish_shared_asset\` 发布证据文件并引用返回的受管不可变 \`cas_blob\` URI（\`shared-assets/sha256/<shard>/<sha256>\`、\`workspace-snapshots/sha256/<shard>/<sha256>\` 或 \`traffic-evidence/<projectId>/<assetId>/<shard>/<sha256>\`）及一致 \`sha256\`，或锚定冻结工作区文件相对路径与 SHA-256。指定 \`start_byte\`/\`end_byte\` 切片的 \`cas_blob\` 必须同步提供 \`slice_sha256\`。
+- **入站可修正拒绝**：提交未注册 \`rule\`/\`cwe\` 或空 \`evidence\` 时，Control API 直接返回 \`model_correctable\` \`RepairFeedback\`（含 \`expected.values\` 合法枚举与最小必填字段）。单次拒绝不终止当前 Job，按反馈修正后使用新 \`Idempotency-Key\` 重提即可。
+
 ## 操作与完成
 
 只能调用能力发现和本 Job 冻结的 \`platform_tools\` 操作，遵守返回的参数 Schema、相对

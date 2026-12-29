@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  EmitFactPayload,
   parseManagedCasBlobUri,
   VulnologyEvidenceRequest,
   VulnologyOverrideBody,
@@ -70,16 +71,16 @@ function makePassingGate(): {
   return { gate, strategy };
 }
 
-test("#1809 host auto-request: defaults on, assembles finding.gate or complete CWE mechanism from independent Fact, never promotes maker text", async () => {
+test("#1979 single authoritative channel: ordinary review/test Fact without verification.vulnology returns skipped_no_request; explicit EmitFactPayload succeeds", async () => {
   assert.equal(config.vulnology.autoRequest, true);
   assert.ok(config.vulnology.maxPending >= 1);
 
   const findingId = "00000000-0000-4000-8000-000000001809";
   const sha = "a".repeat(64);
 
-  // 1. Independent qualified Fact with no explicit vulnology -> auto-assembles finding.gate (host_auto_policy)
+  // 1. Ordinary independent review Fact without explicit verification.vulnology -> skipped_no_request (never fabricates all-false finding.gate)
   {
-    let seenRule: string | undefined;
+    let clientCalled = false;
     const { gate, strategy } = makePassingGate();
     const audit = await applyVulnologyGateToConfirm(
       { id: findingId, job_id: "job-maker", profile: "security.vulnerability", severity: "high", summary: "Impact confirmed" },
@@ -106,58 +107,23 @@ test("#1809 host auto-request: defaults on, assembles finding.gate or complete C
         subjectRevision: "rev-1",
         originJobId: "job-maker",
         client: {
-          async verify(req) {
-            seenRule = req.rule;
-            return {
-              verdict: "proved",
-              rule: "finding.gate",
-              reportable: true,
-              lifted_parents: [],
-              failed_gates: [],
-              axioms: ["propext"],
-              verified_sources: [],
-              elapsed_ms: 0.8,
-            };
+          async verify() {
+            clientCalled = true;
+            throw new Error("should not invoke Lean 4 for ordinary Fact without explicit verification.vulnology");
           },
         },
       },
     );
-    assert.equal(seenRule, "finding.gate");
-    assert.equal(audit.request_source, "host_auto_policy");
-    assert.equal(audit.status, "deduction_only");
+    assert.equal(clientCalled, false);
+    assert.equal(audit.request_source, "none");
+    assert.equal(audit.status, "skipped_no_request");
     assert.equal(audit.formal_verified, false);
     assert.equal(audit.blocking, false);
+    assert.ok(audit.correction_hint?.includes("emit_fact.verification.vulnology"));
     assert.equal(strategy.ok, true);
 
-    const builtGate = buildHostAutoVulnologyCandidate(
-      {
-        id: findingId,
-        job_id: "job-maker",
-        profile: "security.vulnerability",
-        severity: "high",
-        summary: "Impact confirmed",
-        // maker 自报 claim / domain_gate 严禁被自动拼装采信
-        raw_json: {
-          claim: {
-            g1: { attacker_in_threat_model: true, no_extra_high_privilege: true, no_non_default_switch: true, no_unproven_second_bug: true, present_in_shipping_channel: true },
-            g2: { attacker_controlled_input: true, every_hop_reachable: true },
-            g3: { callee_check_ruled_out: true, platform_mechanism_ruled_out: true, caller_whitelist_ruled_out: true, victim_secondary_check_ruled_out: true, upstream_fix_ruled_out: true },
-            g4: { concrete_victim: true, default_config_hit: true, real_observed_outcome: true, weak_signal_only: false, self_harm_only: false },
-            g5: { revision_pinned: true, source_binding_verified: true, target_branch_verified: true },
-          },
-          domain_gate: {
-            valid_threat_role: true,
-            impact_exceeds_existing_capability: true,
-            not_self_harm: true,
-            not_third_party_owned: true,
-            scope: "in_scope",
-            unlisted_justified: false,
-            environment: "prod",
-            has_observable_security_impact: true,
-            not_excluded_category: true,
-          },
-        },
-      },
+    const builtOrdinary = buildHostAutoVulnologyCandidate(
+      { id: findingId, job_id: "job-maker", profile: "security.vulnerability", severity: "high", summary: "Impact confirmed" },
       [
         {
           node_id: "fact-1",
@@ -171,96 +137,8 @@ test("#1809 host auto-request: defaults on, assembles finding.gate or complete C
       ],
       { subjectRevision: "rev-1", originJobId: "job-maker" },
     );
-    const ev = builtGate.candidate?.request?.evidence as Record<string, any>;
-    assert.equal(ev?.domain, "web");
-    assert.equal(ev?.severity, "high");
-    assert.equal(ev?.confidence, "medium");
-    assert.equal(ev?.report_policy, "program_table");
-    assert.equal(ev?.in_scope, undefined, "must not hardcode top-level in_scope");
-    // 未佐证前提一律置 false（绝不伪造布尔值，也不采信 maker raw_json）
-    assert.equal(ev?.claim?.g1?.attacker_in_threat_model, false);
-    assert.equal(ev?.claim?.g1?.no_extra_high_privilege, false);
-    assert.equal(ev?.claim?.g1?.no_non_default_switch, false);
-    assert.equal(ev?.claim?.g1?.no_unproven_second_bug, false);
-    assert.equal(ev?.claim?.g1?.present_in_shipping_channel, false);
-    assert.equal(ev?.claim?.g2?.attacker_controlled_input, false);
-    assert.equal(ev?.claim?.g2?.every_hop_reachable, false);
-    assert.equal(ev?.claim?.g3?.callee_check_ruled_out, false);
-    assert.equal(ev?.claim?.g3?.platform_mechanism_ruled_out, false);
-    assert.equal(ev?.claim?.g3?.caller_whitelist_ruled_out, false);
-    assert.equal(ev?.claim?.g3?.victim_secondary_check_ruled_out, false);
-    assert.equal(ev?.claim?.g3?.upstream_fix_ruled_out, false);
-    assert.equal(ev?.claim?.g4?.concrete_victim, false);
-    assert.equal(ev?.claim?.g4?.default_config_hit, false);
-    assert.equal(ev?.claim?.g4?.real_observed_outcome, false);
-    assert.equal(ev?.claim?.g5?.revision_pinned, true);
-    assert.equal(ev?.claim?.g5?.source_binding_verified, false, "source_binding_verified must require sources");
-    assert.equal(ev?.claim?.g5?.target_branch_verified, false);
-    assert.equal(ev?.domain_gate?.valid_threat_role, false);
-    assert.equal(ev?.domain_gate?.not_self_harm, false);
-    assert.equal(ev?.domain_gate?.not_third_party_owned, false);
-    assert.equal(ev?.domain_gate?.not_excluded_category, false);
-    assert.equal(ev?.domain_gate?.scope, "unlisted");
-    assert.equal(ev?.domain_gate?.environment, "local_dev_only");
-
-    // 非 Web 域按独立 Fact / Finding 元数据映射到对应 domain 与保守 domain_gate（默认 false）
-    const builtOh = buildHostAutoVulnologyCandidate(
-      { id: findingId, job_id: "job-maker", profile: "openharmony.vulnerability", severity: "high", summary: "OH issue" },
-      [
-        {
-          node_id: "fact-oh",
-          finding_id: findingId,
-          source_job_id: "job-review",
-          job_type: "review",
-          job_status: "succeeded",
-          outcome: "supports",
-          subject_revision: "rev-1",
-        },
-      ],
-      { subjectRevision: "rev-1", originJobId: "job-maker" },
-    );
-    const evOh = builtOh.candidate?.request?.evidence as Record<string, any>;
-    assert.equal(evOh?.domain, "openharmony");
-    assert.equal(evOh?.domain_gate?.repo_kind, "not_in_list");
-    assert.equal(evOh?.domain_gate?.active_public_release, false);
-    assert.equal(evOh?.domain_gate?.chain_closed_with_repro, false);
-
-    // 独立 Fact 提供完整 domain_gate / claim / sources 时原样透传
-    const builtAttested = buildHostAutoVulnologyCandidate(
-      { id: findingId, job_id: "job-maker", profile: "security.vulnerability", severity: "high", summary: "Attested" },
-      [
-        {
-          node_id: "fact-att",
-          finding_id: findingId,
-          source_job_id: "job-review",
-          job_type: "review",
-          job_status: "succeeded",
-          outcome: "supports",
-          subject_revision: "rev-1",
-          body_json: {
-            verification: {
-              sources: [{ path: "src/app.ts", sha256: sha }],
-              domain: "database",
-              domain_gate: { in_db_scope: true, vrt: "p2" },
-              claim: {
-                g1: { attacker_in_threat_model: true },
-                g5: { target_branch_verified: true },
-              },
-            },
-          },
-        },
-      ],
-      { subjectRevision: "rev-1", originJobId: "job-maker" },
-    );
-    const evAtt = builtAttested.candidate?.request?.evidence as Record<string, any>;
-    assert.equal(evAtt?.domain, "database");
-    assert.equal(evAtt?.domain_gate?.in_db_scope, true);
-    assert.equal(evAtt?.domain_gate?.not_self_harm, false);
-    assert.equal(evAtt?.domain_gate?.vrt, "p2");
-    assert.equal(evAtt?.claim?.g1?.attacker_in_threat_model, true);
-    assert.equal(evAtt?.claim?.g1?.no_extra_high_privilege, false);
-    assert.equal(evAtt?.claim?.g5?.source_binding_verified, true);
-    assert.equal(evAtt?.claim?.g5?.target_branch_verified, true);
+    assert.equal(builtOrdinary.candidate, null);
+    assert.equal(builtOrdinary.notApplicableReason, null);
 
     const gateHint = formatVulnologyCorrectionHint("rejected", ["Claim.G4.no_concrete_victim"], "finding.gate", null);
     assert.ok(gateHint && gateHint.includes('"claim"') && gateHint.includes('"domain_gate"'));
@@ -270,9 +148,25 @@ test("#1809 host auto-request: defaults on, assembles finding.gate or complete C
     assert.ok(parsedExample, "finding.gate correction_hint example must satisfy VulnologyEvidenceRequest");
   }
 
-  // 2. Independent qualified Fact with complete CWE-125 mechanism_evidence + frozen source -> host_auto_mechanism -> proved
+  // 2. Explicit EmitFactPayload-validated CWE-125 verification.vulnology + frozen source -> independent_fact -> proved
   {
     let seenCwe: string | undefined;
+    const validEmitFact = EmitFactPayload.parse({
+      title: "Independent CWE-125 verification",
+      description: "Verified out-of-bounds read premise against frozen source snapshot.",
+      verification: {
+        finding_id: findingId,
+        evidence_kind: "review",
+        outcome: "supports",
+        subject_revision: "rev-1",
+        attempted_refutation: ["checked bounds guard and confirmed offset exceeds buffer length"],
+        vulnology: {
+          cwe: "CWE-125",
+          sources: [{ path: "src/buf.c", sha256: sha, start_byte: 0, end_byte: 32 }],
+          evidence: { in_scope: true, extent: 16, offset: 16, op: "read" },
+        },
+      },
+    });
     const { gate, strategy } = makePassingGate();
     const audit = await applyVulnologyGateToConfirm(
       { id: findingId, job_id: "job-maker", title: "CWE-125 OOB read", profile: "security.vulnerability" },
@@ -286,12 +180,7 @@ test("#1809 host auto-request: defaults on, assembles finding.gate or complete C
             job_status: "succeeded",
             outcome: "supports",
             subject_revision: "rev-1",
-            body_json: {
-              verification: {
-                sources: [{ path: "src/buf.c", sha256: sha, start_byte: 0, end_byte: 32 }],
-                mechanism_evidence: { in_scope: true, extent: 16, offset: 16, op: "read" },
-              },
-            },
+            body_json: validEmitFact,
           },
         ],
         test: [],
@@ -323,63 +212,14 @@ test("#1809 host auto-request: defaults on, assembles finding.gate or complete C
       },
     );
     assert.equal(seenCwe, "CWE-125");
-    assert.equal(audit.request_source, "host_auto_mechanism");
+    assert.equal(audit.request_source, "independent_fact");
     assert.equal(audit.status, "proved");
     assert.equal(audit.formal_verified, true);
     assert.equal(audit.blocking, false);
     assert.equal(strategy.ok, true);
   }
 
-  // 3. Unsupported CWE or incomplete mechanism_evidence -> not_applicable (non-blocking under enforce=true)
-  {
-    const { gate, strategy } = makePassingGate();
-    const audit = await applyVulnologyGateToConfirm(
-      { id: findingId, job_id: "job-maker", title: "CWE-999 custom weakness" },
-      {
-        review: [
-          {
-            node_id: "fact-1",
-            finding_id: findingId,
-            source_job_id: "job-review",
-            job_status: "succeeded",
-            outcome: "supports",
-            subject_revision: "rev-1",
-            body_json: { verification: { mechanism_evidence: { in_scope: true } } },
-          },
-        ],
-        test: [],
-      },
-      gate,
-      strategy,
-      { enabled: true, enforce: true, autoRequest: true, subjectRevision: "rev-1", originJobId: "job-maker" },
-    );
-    assert.equal(audit.status, "not_applicable");
-    assert.equal(audit.formal_verified, false);
-    assert.equal(audit.would_block, false);
-    assert.equal(audit.blocking, false);
-    assert.equal(strategy.ok, true);
-  }
-  {
-    const incomplete = buildHostAutoVulnologyCandidate(
-      { id: findingId, job_id: "job-maker", title: "CWE-125 incomplete fields" },
-      [
-        {
-          node_id: "fact-1",
-          finding_id: findingId,
-          source_job_id: "job-review",
-          job_status: "succeeded",
-          outcome: "supports",
-          subject_revision: "rev-1",
-          body_json: { verification: { mechanism_evidence: { in_scope: true, extent: 16 } } },
-        },
-      ],
-      { subjectRevision: "rev-1", originJobId: "job-maker" },
-    );
-    assert.equal(incomplete.candidate, null);
-    assert.ok(incomplete.notApplicableReason && incomplete.notApplicableReason.includes("CWE-125"));
-  }
-
-  // 4. Maker-only Fact MUST NOT be auto-assembled into host_auto_*
+  // 3. Maker-only Fact MUST NOT be auto-assembled into host_auto_*
   {
     const makerOnly = buildHostAutoVulnologyCandidate(
       { id: findingId, job_id: "job-maker", title: "CWE-125 maker only" },
@@ -391,7 +231,6 @@ test("#1809 host auto-request: defaults on, assembles finding.gate or complete C
           job_status: "succeeded",
           outcome: "supports",
           subject_revision: "rev-1",
-          body_json: { verification: { mechanism_evidence: { in_scope: true, extent: 16, offset: 16, op: "read" } } },
         },
       ],
       { subjectRevision: "rev-1", originJobId: "job-maker" },
@@ -997,6 +836,74 @@ test("#1809 audited admin review note (non-bypassing), report/prompt privacy, ou
     assert.equal((evidence.vulnology as { status?: string })?.status, "proved");
   }
 
+  const attackSha = "d".repeat(64);
+  const controlSha = "e".repeat(64);
+  const autoMetricAudit = await evaluateVulnologyGate(
+    { id: findingId, job_id: "job-maker", profile: "security.vulnerability" },
+    [
+      {
+        node_id: "fact-platform-auto-metric",
+        finding_id: findingId,
+        job_id: "job-platform-verifier",
+        source_job_id: "job-platform-verifier",
+        job_type: "platform_verifier",
+        source_role: "platform_verifier",
+        evidence_kind: "test",
+        job_status: "succeeded",
+        outcome: "supports",
+        subject_revision: "rev-1",
+        expected: "attack triggers differential response; control does not",
+        actual: "attack_status=200, control_status=403, digest_diff=true",
+        content_readable: true,
+        artifact_refs: [
+          { uri: `cas://sha256/${attackSha}`, sha256: attackSha },
+          { uri: `cas://sha256/${controlSha}`, sha256: controlSha },
+        ],
+        observed_content_digests: {
+          [`cas://sha256/${attackSha}`]: attackSha,
+          [`cas://sha256/${controlSha}`]: controlSha,
+        },
+        deterministic_verification: {
+          v: 1,
+          verifier: "platform_verifier",
+          oracle_kind: "differential_response",
+          runtime_image_key: "deepsonar-kali-minimal",
+          spec_sha256: "f".repeat(64),
+          attack_exit_code: 0,
+          control_exit_code: 0,
+          attack_sha256: attackSha,
+          control_sha256: controlSha,
+          differential_digest: "0123456789abcdef0123456789abcdef",
+          control_baseline_verified: true,
+          authorization_verified: true,
+          passed: true,
+          error_codes: [],
+        },
+      },
+    ],
+    {
+      enabled: true,
+      enforce: false,
+      subjectRevision: "rev-1",
+      originJobId: "job-maker",
+      client: {
+        async verify() {
+          return {
+            verdict: "proved",
+            rule: "finding.gate",
+            reportable: true,
+            lifted_parents: [],
+            failed_gates: [],
+            axioms: ["propext"],
+            verified_sources: [],
+            elapsed_ms: 1.0,
+          };
+        },
+      },
+    },
+  );
+  assert.equal(autoMetricAudit.request_source, "host_auto_policy");
+
   const metricsText = await renderMetrics();
   assert.match(metricsText, /deepsonar_vulnology_would_block_total\{/);
   assert.match(metricsText, /deepsonar_vulnology_auto_request_total\{/);
@@ -1366,72 +1273,61 @@ test(
         not_excluded_category: true,
       };
 
-      // 1. Unattested auto finding.gate -> MUST parse claim cleanly and reject on real semantic gates (never fake proved/deduction_only)
+      // 1. Ordinary review/test Facts without explicit verification.vulnology -> skipped_no_request (never fabricates all-false finding.gate)
       const unattested = await evaluateVulnologyGate(
         { id: "f-1934", job_id: "job-maker-1934", profile: "security.vulnerability", severity: "high", summary: "Impact demonstrated" },
         [reviewFact, testFact],
         { ...baseOpts, qualifiedFactIds: ["fact-r-1934", "fact-t-1934"] },
       );
-      assert.equal(unattested.request_source, "host_auto_policy");
-      assert.equal(unattested.rule, "finding.gate");
-      assert.equal(unattested.status, "rejected", `unattested auto finding.gate must be rejected semantically: ${JSON.stringify(unattested)}`);
-      assert.ok(!String(unattested.error ?? "").includes("claim"), `must not fail missing claim: ${unattested.error}`);
-      assert.ok(unattested.failed_gates.includes("G1.attacker_not_in_threat_model"), `expected G1 failure: ${JSON.stringify(unattested.failed_gates)}`);
-      assert.ok(unattested.failed_gates.includes("G3.callee_check_not_ruled_out"), `expected G3 failure: ${JSON.stringify(unattested.failed_gates)}`);
-      assert.ok(unattested.failed_gates.includes("G5.source_binding_unverified"), `expected G5 failure: ${JSON.stringify(unattested.failed_gates)}`);
-      assert.ok(unattested.failed_gates.includes("Web.GateS.out_of_scope_or_unjustified"), `expected Web.GateS failure: ${JSON.stringify(unattested.failed_gates)}`);
-      assert.ok(unattested.correction_hint?.includes('"claim"'), `expected claim example in hint: ${unattested.correction_hint}`);
+      assert.equal(unattested.request_source, "none");
+      assert.equal(unattested.status, "skipped_no_request", `ordinary Facts without verification.vulnology must return skipped_no_request: ${JSON.stringify(unattested)}`);
+      assert.equal(unattested.formal_verified, false);
+      assert.ok(unattested.correction_hint?.includes("emit_fact.verification.vulnology"));
 
-      // 2. Unattested non-web domain (openharmony) -> rejects on OH.* semantic gates instead of Web.*
-      const ohUnattested = await evaluateVulnologyGate(
-        { id: "f-1934", job_id: "job-maker-1934", profile: "openharmony.vulnerability", severity: "high", summary: "OH finding" },
-        [reviewFact],
-        { ...baseOpts, qualifiedFactIds: ["fact-r-1934"] },
-      );
-      assert.equal(ohUnattested.status, "rejected");
-      assert.ok(ohUnattested.failed_gates.some((g) => g.startsWith("OH.")), `expected OH.* gate failures: ${JSON.stringify(ohUnattested.failed_gates)}`);
-      assert.ok(!ohUnattested.failed_gates.some((g) => g.startsWith("Web.")), `must not misroute openharmony to Web.*: ${JSON.stringify(ohUnattested.failed_gates)}`);
-
-      // 3. Attested auto finding.gate without frozen digests -> deduction_only (formal_verified=false)
-      const attestedUnanchored = await evaluateVulnologyGate(
-        { id: "f-1934", job_id: "job-maker-1934", profile: "security.vulnerability", severity: "high", summary: "Confirmed unauthorized read" },
-        [
-          {
-            ...reviewFact,
-            body_json: {
-              verification: {
-                claim: fullClaim,
-                domain_gate: fullWebGate,
-                sources: [{ path: srcRel, sha256: srcSha }],
-              },
+      const f1979Id = "00000000-0000-4000-8000-000000001979";
+      const attestedEmitFact = EmitFactPayload.parse({
+        title: "Independent finding.gate proof",
+        description: "Verified finding.gate premises against frozen source snapshot.",
+        verification: {
+          finding_id: f1979Id,
+          evidence_kind: "review",
+          outcome: "supports",
+          subject_revision: "rev-1934",
+          attempted_refutation: ["verified upstream auth check does not block this code path"],
+          vulnology: {
+            rule: "finding.gate",
+            sources: [{ path: srcRel, sha256: srcSha }],
+            evidence: {
+              claim: fullClaim,
+              domain: "web",
+              domain_gate: fullWebGate,
+              severity: "high",
+              confidence: "high",
+              report_policy: "program_table",
             },
           },
-          testFact,
-        ],
+        },
+      });
+      const attestedReviewFact = { ...reviewFact, finding_id: f1979Id, body_json: attestedEmitFact };
+
+      // 2. Explicit EmitFactPayload-validated finding.gate without frozen digests -> deduction_only (formal_verified=false)
+      const attestedUnanchored = await evaluateVulnologyGate(
+        { id: f1979Id, job_id: "job-maker-1934", profile: "security.vulnerability", severity: "high", summary: "Confirmed unauthorized read" },
+        [attestedReviewFact, { ...testFact, finding_id: f1979Id }],
         { ...baseOpts, qualifiedFactIds: ["fact-r-1934", "fact-t-1934"] },
       );
+      assert.equal(attestedUnanchored.request_source, "independent_fact");
       assert.equal(attestedUnanchored.status, "deduction_only", `unexpected attested unanchored result: ${JSON.stringify(attestedUnanchored)}`);
       assert.equal(attestedUnanchored.deduction_proved, true);
       assert.equal(attestedUnanchored.formal_verified, false);
 
-      // 4. Attested auto finding.gate with matching authoritative frozen digest -> proved (formal_verified=true)
+      // 3. Explicit EmitFactPayload-validated finding.gate with matching authoritative frozen digest -> proved (formal_verified=true)
       const attestedAnchored = await evaluateVulnologyGate(
-        { id: "f-1934", job_id: "job-maker-1934", profile: "security.vulnerability", severity: "high", summary: "Confirmed unauthorized read" },
-        [
-          {
-            ...reviewFact,
-            body_json: {
-              verification: {
-                claim: fullClaim,
-                domain_gate: fullWebGate,
-                sources: [{ path: srcRel, sha256: srcSha }],
-              },
-            },
-          },
-          testFact,
-        ],
+        { id: f1979Id, job_id: "job-maker-1934", profile: "security.vulnerability", severity: "high", summary: "Confirmed unauthorized read" },
+        [attestedReviewFact, { ...testFact, finding_id: f1979Id }],
         { ...baseOpts, qualifiedFactIds: ["fact-r-1934", "fact-t-1934"], authoritativeFrozenDigests: [srcSha] },
       );
+      assert.equal(attestedAnchored.request_source, "independent_fact");
       assert.equal(attestedAnchored.status, "proved", `unexpected attested anchored result: ${JSON.stringify(attestedAnchored)}`);
       assert.equal(attestedAnchored.formal_verified, true);
     } finally {

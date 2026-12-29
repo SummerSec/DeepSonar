@@ -14,10 +14,8 @@ import { VulnologyEvidenceRequest } from "@deepsonar/shared-types";
 import { config } from "./config.js";
 import { inc, observe } from "./metrics.js";
 import type { FactFirstGateResult, VerificationStrategyDecision } from "./verify-fact-gate.js";
-import { extractVulnProofClaimFromRows, isWeakSignalOnly, parseVulnProofClaim, type VulnProofClaim } from "./vuln-proof-contract.js";
 import {
   extractQualifiedPlatformVerifierEvidence,
-  mergeVulnologySources,
   splitVulnologySources,
   validateCasBlobBindingsForProject,
   verifyCasBlobSourcesAgainstAuthoritative,
@@ -41,7 +39,6 @@ export type VulnologyGateStatus =
 export type VulnologyRequestSource =
   | "independent_fact"
   | "host_auto_policy"
-  | "host_auto_mechanism"
   | "maker_finding_candidate"
   | "none";
 
@@ -464,15 +461,6 @@ function extractFindingOverride(
   };
 }
 
-const SUPPORTED_AUTO_MECHANISM_CWES = new Set([
-  "CWE-78",
-  "CWE-89",
-  "CWE-125",
-  "CWE-362",
-  "CWE-416",
-  "CWE-787",
-]);
-
 function normalizeCweId(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const m = /\bCWE-(\d+)\b/i.exec(raw.trim());
@@ -499,79 +487,6 @@ function extractCweFromFinding(finding: Record<string, unknown>): string | null 
   return null;
 }
 
-function readStructuredMechanismFields(row: Record<string, unknown>): Record<string, unknown> | null {
-  const body = isObject(row.body_json) ? row.body_json : isObject(row.body) ? row.body : null;
-  const ver = isObject(row.verification)
-    ? row.verification
-    : isObject(body?.verification)
-      ? body.verification
-      : null;
-  const direct = isObject(ver?.mechanism_evidence)
-    ? ver.mechanism_evidence
-    : isObject(body?.mechanism_evidence)
-      ? body.mechanism_evidence
-      : isObject(row.mechanism_evidence)
-        ? row.mechanism_evidence
-        : null;
-  return direct && Object.keys(direct).length > 0 ? direct : null;
-}
-
-function readSourceBindingsFromRow(row: Record<string, unknown>): VulnologyRequest["sources"] | undefined {
-  const body = isObject(row.body_json) ? row.body_json : isObject(row.body) ? row.body : null;
-  const ver = isObject(row.verification)
-    ? row.verification
-    : isObject(body?.verification)
-      ? body.verification
-      : null;
-  const rawSources = ver?.sources ?? body?.sources ?? row.sources;
-  if (!Array.isArray(rawSources) || rawSources.length === 0) return undefined;
-  const parsed = VulnologyEvidenceRequest.safeParse({
-    rule: "CWE-125",
-    sources: rawSources,
-    evidence: { in_scope: true },
-  });
-  return parsed.success ? parsed.data.sources : undefined;
-}
-
-function hasCompleteMechanismEvidence(cwe: string, evidence: Record<string, unknown>): boolean {
-  if (evidence.in_scope !== true) return false;
-  if (cwe === "CWE-125" || cwe === "CWE-787") {
-    return (
-      typeof evidence.extent === "number" &&
-      Number.isFinite(evidence.extent) &&
-      typeof evidence.offset === "number" &&
-      Number.isFinite(evidence.offset) &&
-      typeof evidence.op === "string" &&
-      evidence.op.trim().length > 0
-    );
-  }
-  if (cwe === "CWE-416") {
-    return Array.isArray(evidence.events) && evidence.events.length >= 2;
-  }
-  if (cwe === "CWE-362") {
-    return (
-      typeof evidence.shared_resource === "boolean" &&
-      typeof evidence.requires_exclusive_window === "boolean" &&
-      Array.isArray(evidence.events)
-    );
-  }
-  if (cwe === "CWE-78") {
-    return (
-      typeof evidence.attacker_controlled === "boolean" &&
-      typeof evidence.is_os_shell_command === "boolean" &&
-      typeof evidence.reaches_command_sink === "boolean"
-    );
-  }
-  if (cwe === "CWE-89") {
-    return (
-      typeof evidence.attacker_controlled === "boolean" &&
-      typeof evidence.reaches_sql_sink === "boolean" &&
-      typeof evidence.breaks_query_structure === "boolean"
-    );
-  }
-  return false;
-}
-
 function isQualifiedIndependentRow(
   row: Record<string, unknown>,
   findingId: string,
@@ -596,43 +511,6 @@ function isQualifiedIndependentRow(
 
 type AutoFindingGateDomain = "web" | "openharmony" | "chrome" | "database" | "mobile";
 
-const WEB_SCOPES = new Set(["in_scope", "in_scope_with_conditions", "out_of_scope", "unlisted"]);
-const ENV_TIERS = new Set(["prod", "preprod_isomorphic", "preprod_mocked", "local_dev_only"]);
-const OH_REPO_KINDS = new Set(["first_party_listed", "third_party", "vendor_or_board", "test_or_build", "not_in_list"]);
-const CHROME_PROCESSES = new Set(["browser", "renderer", "gpu", "network", "utility", "kernel", "other"]);
-const DB_VRTS = new Set(["p1", "p2", "p3", "p4", "p5"]);
-
-function rowContainers(row: Record<string, unknown>): Record<string, unknown>[] {
-  const body = isObject(row.body_json) ? row.body_json : isObject(row.body) ? row.body : null;
-  const ver = isObject(row.verification)
-    ? row.verification
-    : isObject(body?.verification)
-      ? body.verification
-      : null;
-  return [ver, body, row].filter((item): item is Record<string, unknown> => item !== null);
-}
-
-function readRowFieldObject(rows: readonly Record<string, unknown>[], key: string): Record<string, unknown> | null {
-  for (const row of rows) {
-    for (const box of rowContainers(row)) {
-      if (isObject(box[key])) return box[key];
-    }
-  }
-  return null;
-}
-
-function readRowProofClaim(rows: readonly Record<string, unknown>[]): VulnProofClaim | null {
-  const fromVulnProof = extractVulnProofClaimFromRows(rows);
-  if (fromVulnProof) return fromVulnProof;
-  for (const row of rows) {
-    for (const box of rowContainers(row)) {
-      const parsed = parseVulnProofClaim(box.proof_claim);
-      if (parsed) return parsed;
-    }
-  }
-  return null;
-}
-
 function normalizeAutoFindingGateDomain(raw: unknown): AutoFindingGateDomain | null {
   const text = nonEmptyText(raw).toLowerCase();
   if (!text) return null;
@@ -653,16 +531,7 @@ function inferDomainFromText(raw: string): AutoFindingGateDomain | null {
   return null;
 }
 
-function resolveAutoFindingGateDomain(
-  finding: Record<string, unknown>,
-  rows: readonly Record<string, unknown>[],
-): AutoFindingGateDomain {
-  for (const row of rows) {
-    for (const box of rowContainers(row)) {
-      const dom = normalizeAutoFindingGateDomain(box.domain);
-      if (dom) return dom;
-    }
-  }
+function resolveAutoFindingGateDomain(finding: Record<string, unknown>): AutoFindingGateDomain {
   const rawJson = isObject(finding.raw_json) ? finding.raw_json : null;
   const fromFinding =
     normalizeAutoFindingGateDomain(rawJson?.domain) ??
@@ -678,98 +547,84 @@ function resolveAutoFindingGateDomain(
   return "web";
 }
 
-function pickEnum(value: unknown, allowed: ReadonlySet<string>, fallback: string): string {
-  const norm = nonEmptyText(value).toLowerCase();
-  return allowed.has(norm) ? norm : fallback;
-}
-
 function buildAutoDomainGate(
   domain: AutoFindingGateDomain,
-  g: Record<string, unknown> | null,
-  ctx: { platformVerifierPassed: boolean; vulnProof: VulnProofClaim | null; weakSignalOnly: boolean },
+  platformVerifierPassed: boolean,
 ): Record<string, unknown> {
-  const impactDemonstrated =
-    ctx.platformVerifierPassed ||
-    Boolean(ctx.vulnProof && ctx.vulnProof.impact.status === "demonstrated" && !ctx.weakSignalOnly);
-  const exceedsCapability =
-    g?.impact_exceeds_existing_capability === true ||
-    Boolean(ctx.vulnProof && ctx.vulnProof.impact.status === "demonstrated" && nonEmptyText(ctx.vulnProof.impact.privilege_boundary));
   // Lean 侧部分否定字段有 optBoolDef(..., true) 默认值，必须全部显式传布尔，未佐证一律置 false。
   if (domain === "openharmony") {
     return {
-      repo_kind: pickEnum(g?.repo_kind, OH_REPO_KINDS, "not_in_list"),
-      third_party_default_e2e: g?.third_party_default_e2e === true,
-      active_public_release: g?.active_public_release === true,
-      remote_or_third_party_hap: g?.remote_or_third_party_hap === true,
-      no_system_or_root_prereq: g?.no_system_or_root_prereq === true,
-      no_dev_mode_or_unlocked_bl: g?.no_dev_mode_or_unlocked_bl === true,
-      standard_system_default_path: g?.standard_system_default_path === true,
-      selinux_seccomp_reachable: g?.selinux_seccomp_reachable === true,
-      impact_exceeds_existing_capability: exceedsCapability,
-      chain_closed_with_repro: g?.chain_closed_with_repro === true,
+      repo_kind: "not_in_list",
+      third_party_default_e2e: false,
+      active_public_release: false,
+      remote_or_third_party_hap: false,
+      no_system_or_root_prereq: false,
+      no_dev_mode_or_unlocked_bl: false,
+      standard_system_default_path: false,
+      selinux_seccomp_reachable: false,
+      impact_exceeds_existing_capability: false,
+      chain_closed_with_repro: false,
     };
   }
   if (domain === "chrome") {
     return {
-      in_chrome_scope: g?.in_chrome_scope === true,
-      not_pure_ai_jailbreak: g?.not_pure_ai_jailbreak === true,
-      target_process: pickEnum(g?.target_process, CHROME_PROCESSES, "other"),
-      sandbox_classified_by_weakest_platform: g?.sandbox_classified_by_weakest_platform === true,
-      not_misclassified_site_isolation: g?.not_misclassified_site_isolation === true,
-      shipping_channel_reachable: g?.shipping_channel_reachable === true,
-      no_unsafe_or_single_process_flag: g?.no_unsafe_or_single_process_flag === true,
-      not_miracle_ptr_protected: g?.not_miracle_ptr_protected === true,
-      not_crash_only: g?.not_crash_only === true,
-      impact_exceeds_existing_capability: exceedsCapability,
-      repro_meets_official_harness: g?.repro_meets_official_harness === true,
+      in_chrome_scope: false,
+      not_pure_ai_jailbreak: false,
+      target_process: "other",
+      sandbox_classified_by_weakest_platform: false,
+      not_misclassified_site_isolation: false,
+      shipping_channel_reachable: false,
+      no_unsafe_or_single_process_flag: false,
+      not_miracle_ptr_protected: false,
+      not_crash_only: false,
+      impact_exceeds_existing_capability: false,
+      repro_meets_official_harness: false,
     };
   }
   if (domain === "database") {
     return {
-      in_db_scope: g?.in_db_scope === true,
-      server_component_or_cross_tenant_cloud: g?.server_component_or_cross_tenant_cloud === true,
-      not_self_harm: g?.not_self_harm === true,
-      latest_release_unpatched: g?.latest_release_unpatched === true,
-      ci_release_build_not_debug: g?.ci_release_build_not_debug === true,
-      no_experimental_flags: g?.no_experimental_flags === true,
-      not_crash_only: g?.not_crash_only === true,
-      impact_exceeds_existing_capability: exceedsCapability,
-      vrt: pickEnum(g?.vrt, DB_VRTS, "p5"),
-      minimal_repro_ready: g?.minimal_repro_ready === true,
+      in_db_scope: false,
+      server_component_or_cross_tenant_cloud: false,
+      not_self_harm: false,
+      latest_release_unpatched: false,
+      ci_release_build_not_debug: false,
+      no_experimental_flags: false,
+      not_crash_only: false,
+      impact_exceeds_existing_capability: false,
+      vrt: "p5",
+      minimal_repro_ready: false,
     };
   }
   if (domain === "mobile") {
     return {
-      in_mobile_app_scope: g?.in_mobile_app_scope === true,
-      not_self_harm: g?.not_self_harm === true,
-      latest_official_release_build: g?.latest_official_release_build === true,
-      no_root_or_jailbreak_required: g?.no_root_or_jailbreak_required === true,
-      no_user_disabled_protection: g?.no_user_disabled_protection === true,
-      not_local_crash_or_dos_only: g?.not_local_crash_or_dos_only === true,
-      not_exported_surface_only: g?.not_exported_surface_only === true,
-      impact_exceeds_existing_capability: exceedsCapability,
-      minimal_repro_ready: g?.minimal_repro_ready === true,
+      in_mobile_app_scope: false,
+      not_self_harm: false,
+      latest_official_release_build: false,
+      no_root_or_jailbreak_required: false,
+      no_user_disabled_protection: false,
+      not_local_crash_or_dos_only: false,
+      not_exported_surface_only: false,
+      impact_exceeds_existing_capability: false,
+      minimal_repro_ready: false,
     };
   }
   return {
-    valid_threat_role: g?.valid_threat_role === true,
-    impact_exceeds_existing_capability: exceedsCapability,
-    not_self_harm: g?.not_self_harm === true,
-    not_third_party_owned: g?.not_third_party_owned === true,
-    scope: pickEnum(g?.scope, WEB_SCOPES, "unlisted"),
-    unlisted_justified: g?.unlisted_justified === true,
-    environment: pickEnum(g?.environment, ENV_TIERS, "local_dev_only"),
-    has_observable_security_impact: g?.has_observable_security_impact === true || impactDemonstrated,
-    not_excluded_category: g?.not_excluded_category === true,
+    valid_threat_role: false,
+    impact_exceeds_existing_capability: false,
+    not_self_harm: false,
+    not_third_party_owned: false,
+    scope: "unlisted",
+    unlisted_justified: false,
+    environment: "local_dev_only",
+    has_observable_security_impact: platformVerifierPassed,
+    not_excluded_category: false,
   };
 }
 
 /**
- * 平台自动组装 Vulnology 请求（#1809 / #1934）：
- * - 机理规则（CWE-*）：仅当独立已采纳 Fact 附带完整结构化 `mechanism_evidence` 字段且属于受支持 CWE 时组装；
- *   绝不从 maker 自由文本猜测字段，不支持的 CWE 或字段不全返回 `not_applicable`。
- * - 纯策略规则（`finding.gate`）：仅采信独立 Fact / `vuln_proof` / `proof_claim` / `platform_verifier`
- *   真实佐证的前提，绝不读取 maker `finding.raw_json` 伪造 `claim`/`domain_gate` 布尔值；未佐证前提一律置 `false`。
+ * 仅针对 Scheduler 自研 `platform_verifier` 确定性验证 Fact 派生 `host_auto_policy` 请求（#1979 单权威通道收口）。
+ * 普通 `review`/`test` Fact 未显式提交 `emit_fact.verification.vulnology` 时直接返回 null，
+ * 交由 `evaluateVulnologyGate` 记为 `skipped_no_request` 并附可操作指引，绝不拼装全 false 占位请求送入 Lean 4。
  */
 export function buildHostAutoVulnologyCandidate(
   finding: Record<string, unknown>,
@@ -803,67 +658,13 @@ export function buildHostAutoVulnologyCandidate(
     qualifiedRows.push({ row, ...check, platformVerifier });
   }
 
-  const cwe = extractCweFromFinding(finding);
-  // 1. 优先尝试基于独立 Fact 完整结构化字段的机理规则自动组装
-  if (cwe) {
-    if (!SUPPORTED_AUTO_MECHANISM_CWES.has(cwe)) {
-      // 未覆盖的机理 CWE：若无独立 Fact 支撑策略组装，直接记 not_applicable；若有完整结构化字段也不强行套用不支持规则
-      for (const item of qualifiedRows) {
-        if (readStructuredMechanismFields(item.row)) {
-          return {
-            candidate: null,
-            notApplicableReason: `当前自动机理组装未覆盖 ${cwe}，按 not_applicable 跳过（不阻断确认）`,
-          };
-        }
-      }
-    } else {
-      for (const item of qualifiedRows) {
-        const mechEvidence = readStructuredMechanismFields(item.row);
-        if (!mechEvidence) continue;
-        if (!hasCompleteMechanismEvidence(cwe, mechEvidence)) {
-          return {
-            candidate: null,
-            notApplicableReason: `${cwe} 独立 Fact 缺少完整结构化机理前提字段，按 not_applicable 跳过（不猜测补全）`,
-          };
-        }
-        const sources = mergeVulnologySources(
-          readSourceBindingsFromRow(item.row),
-          item.platformVerifier.status === "qualified" ? item.platformVerifier.sources : undefined,
-        );
-        const parsed = parseVulnologyRequest({
-          cwe,
-          ...(sources ? { sources } : {}),
-          evidence: mechEvidence,
-        });
-        if (parsed) {
-          return {
-            candidate: {
-              request: parsed,
-              request_source: "host_auto_mechanism",
-              independent_evidence_bound: true,
-              source_fact_id: item.factId,
-              source_job_id: item.sourceJobId || null,
-              subject_revision: item.revision || expectedRevision || null,
-              provenance_rejection: null,
-            },
-            notApplicableReason: null,
-          };
-        }
-      }
-    }
+  // 仅选用已通过校验的 platform_verifier 独立 Fact；普通 review/test 缺显式 vulnology 时返回 null。
+  const selected = qualifiedRows.find((item) => item.platformVerifier.status === "qualified");
+  if (!selected || selected.platformVerifier.status !== "qualified") {
+    return { candidate: null, notApplicableReason: null };
   }
 
-  // 2. 纯策略规则（finding.gate）：优先选用已通过校验的 platform_verifier 独立 Fact，其次回退其他独立 Fact
-  const selected =
-    qualifiedRows.find((item) => item.platformVerifier.status === "qualified") ?? qualifiedRows[0];
-  if (!selected) {
-    return {
-      candidate: null,
-      notApplicableReason: cwe && !SUPPORTED_AUTO_MECHANISM_CWES.has(cwe)
-        ? `规则未覆盖 ${cwe} 且缺少可自动组装的独立验证 Fact，按 not_applicable 跳过`
-        : null,
-    };
-  }
+  const cwe = extractCweFromFinding(finding);
   const hasReview = qualifiedRows.some((item) => {
     const kind = nonEmptyText(item.row.evidence_kind) || nonEmptyText(item.row.job_type);
     return kind === "review";
@@ -884,22 +685,7 @@ export function buildHostAutoVulnologyCandidate(
     nonEmptyText(impactObj?.impact_flow) ||
     nonEmptyText(finding.summary),
   );
-  // 只从独立支持行提取佐证，严禁读取 maker finding.raw_json 中的 claim / domain_gate / proof_claim。
-  const orderedIndependentRows = [
-    selected.row,
-    ...qualifiedRows.filter((item) => item !== selected).map((item) => item.row),
-  ];
-  const attestedClaim = readRowFieldObject(orderedIndependentRows, "claim");
-  const attestedG1 = isObject(attestedClaim?.g1) ? attestedClaim.g1 : null;
-  const attestedG2 = isObject(attestedClaim?.g2) ? attestedClaim.g2 : null;
-  const attestedG3 = isObject(attestedClaim?.g3) ? attestedClaim.g3 : null;
-  const attestedG4 = isObject(attestedClaim?.g4) ? attestedClaim.g4 : null;
-  const attestedG5 = isObject(attestedClaim?.g5) ? attestedClaim.g5 : null;
-  const attestedDomainGate = readRowFieldObject(orderedIndependentRows, "domain_gate");
-  const vulnProof = readRowProofClaim(orderedIndependentRows);
-  const platformVerifierPassed =
-    selected.platformVerifier.status === "qualified" &&
-    selected.platformVerifier.evidence.platform_verifier_passed === true;
+  const platformVerifierPassed = selected.platformVerifier.evidence.platform_verifier_passed === true;
 
   const rawConfidence = nonEmptyText(finding.confidence).toLowerCase() || nonEmptyText(rawJson?.confidence).toLowerCase();
   const confidence: "high" | "medium" | "low" =
@@ -916,73 +702,46 @@ export function buildHostAutoVulnologyCandidate(
       ? rawReportPolicy
       : "program_table";
   const pinnedRevision = Boolean(selected.revision || expectedRevision);
-  const weakSignalOnly = vulnProof ? isWeakSignalOnly(vulnProof) : false;
-  const sources = mergeVulnologySources(
-    readSourceBindingsFromRow(selected.row),
-    selected.platformVerifier.status === "qualified" ? selected.platformVerifier.sources : undefined,
-  );
-  const domain = resolveAutoFindingGateDomain(finding, orderedIndependentRows);
-  const g2Extras: Record<string, unknown> = {};
-  if (isObject(attestedG2?.arithmetic_trigger)) g2Extras.arithmetic_trigger = attestedG2.arithmetic_trigger;
-  if (isObject(attestedG2?.arithmetic_impl_bound)) g2Extras.arithmetic_impl_bound = attestedG2.arithmetic_impl_bound;
-  if (typeof attestedG2?.transform_direction === "string" && attestedG2.transform_direction.trim()) {
-    g2Extras.transform_direction = attestedG2.transform_direction.trim();
-  }
+  const sources = selected.platformVerifier.sources;
+  const domain = resolveAutoFindingGateDomain(finding);
   const policyReq = parseVulnologyRequest({
     rule: "finding.gate",
-    ...(sources ? { sources } : {}),
+    ...(sources && sources.length > 0 ? { sources } : {}),
     evidence: {
       claim: {
         g1: {
-          attacker_in_threat_model: attestedG1?.attacker_in_threat_model === true,
-          no_extra_high_privilege: attestedG1?.no_extra_high_privilege === true,
-          no_non_default_switch: attestedG1?.no_non_default_switch === true,
-          no_unproven_second_bug:
-            attestedG1?.no_unproven_second_bug === true ||
-            (Array.isArray(vulnProof?.unproven_assumptions) && vulnProof.unproven_assumptions.length === 0),
-          present_in_shipping_channel: attestedG1?.present_in_shipping_channel === true,
+          attacker_in_threat_model: false,
+          no_extra_high_privilege: false,
+          no_non_default_switch: false,
+          no_unproven_second_bug: false,
+          present_in_shipping_channel: false,
         },
         g2: {
-          attacker_controlled_input:
-            attestedG2?.attacker_controlled_input === true ||
-            Boolean(vulnProof && vulnProof.attacker_control_points.length > 0),
-          every_hop_reachable:
-            attestedG2?.every_hop_reachable === true ||
-            Boolean(vulnProof && vulnProof.reachability === "reachable" && vulnProof.reachability_path.length > 0),
-          ...g2Extras,
+          attacker_controlled_input: false,
+          every_hop_reachable: false,
         },
         g3: {
-          callee_check_ruled_out: attestedG3?.callee_check_ruled_out === true,
-          platform_mechanism_ruled_out: attestedG3?.platform_mechanism_ruled_out === true,
-          caller_whitelist_ruled_out: attestedG3?.caller_whitelist_ruled_out === true,
-          victim_secondary_check_ruled_out: attestedG3?.victim_secondary_check_ruled_out === true,
-          upstream_fix_ruled_out: attestedG3?.upstream_fix_ruled_out === true,
+          callee_check_ruled_out: false,
+          platform_mechanism_ruled_out: false,
+          caller_whitelist_ruled_out: false,
+          victim_secondary_check_ruled_out: false,
+          upstream_fix_ruled_out: false,
         },
         g4: {
-          concrete_victim: attestedG4?.concrete_victim === true,
-          default_config_hit: attestedG4?.default_config_hit === true,
-          real_observed_outcome:
-            attestedG4?.real_observed_outcome === true ||
-            platformVerifierPassed ||
-            Boolean(vulnProof && vulnProof.impact.status === "demonstrated" && !weakSignalOnly),
-          weak_signal_only: attestedG4?.weak_signal_only === true || weakSignalOnly,
-          self_harm_only: attestedG4?.self_harm_only === true,
+          concrete_victim: false,
+          default_config_hit: false,
+          real_observed_outcome: platformVerifierPassed,
+          weak_signal_only: false,
+          self_harm_only: false,
         },
         g5: {
           revision_pinned: pinnedRevision,
           source_binding_verified: Boolean(sources && sources.length > 0),
-          target_branch_verified: attestedG5?.target_branch_verified === true,
+          target_branch_verified: false,
         },
-        ...(attestedClaim?.confirmed_read_only === true ? { confirmed_read_only: true } : {}),
-        ...(attestedClaim?.confirmed_public_content === true ? { confirmed_public_content: true } : {}),
-        ...(attestedClaim?.confirmed_no_security_impact === true ? { confirmed_no_security_impact: true } : {}),
       },
       domain,
-      domain_gate: buildAutoDomainGate(domain, attestedDomainGate, {
-        platformVerifierPassed,
-        vulnProof,
-        weakSignalOnly,
-      }),
+      domain_gate: buildAutoDomainGate(domain, platformVerifierPassed),
       severity,
       confidence,
       report_policy: reportPolicy,
@@ -992,7 +751,7 @@ export function buildHostAutoVulnologyCandidate(
       has_impact_statement: hasImpact,
       profile,
       ...(cwe ? { cwe } : {}),
-      ...(selected.platformVerifier.status === "qualified" ? selected.platformVerifier.evidence : {}),
+      ...selected.platformVerifier.evidence,
     },
   });
   if (!policyReq) {
@@ -1267,8 +1026,8 @@ export function formatVulnologyCorrectionHint(
   }
   if (status === "skipped_no_request") {
     return (
-      "缺少结构化 vulnology 证据块：请在独立复核 Fact 的 emit_fact.verification.vulnology（对应 body_json.verification.vulnology / body_json.vulnology）中补充 " +
-      '{"rule":"finding.gate"|"severity.matrix"|"CWE-xxx","sources":[...],"evidence":{...}}（finding.gate 需包含 claim/domain/domain_gate/severity/confidence；可参考 DeepSonar-Skills/shared/finding-schema.md），然后重新提交验证。'
+      "缺少结构化 vulnology 证据块：请在独立 review/test Fact 的 emit_fact.verification.vulnology 中提交 " +
+      '{"rule":"finding.gate"|"severity.matrix"|"mech.*"|"CWE-xxx","sources":[...],"evidence":{...}}（rule/cwe 仅限参数 schema 枚举；要达成 proved 须在 sources 中附受管 cas_blob 或已冻结工作区源码 SHA-256），然后重新提交验证。'
     );
   }
   if (status === "unavailable") {
@@ -1342,7 +1101,7 @@ function recordVulnologyMetric(audit: VulnologyGateAudit): VulnologyGateAudit {
       status: audit.status,
     });
   }
-  if (audit.request_source === "host_auto_policy" || audit.request_source === "host_auto_mechanism") {
+  if (audit.request_source === "host_auto_policy") {
     inc("deepsonar_vulnology_auto_request_total", {
       source: audit.request_source,
       status: audit.status,
@@ -1616,7 +1375,7 @@ export async function evaluateVulnologyGate(
       errMsg = "核验源码 SHA-256 与平台权威冻结附件清单不一致";
     } else if (
       resp.verdict === "rejected" &&
-      (candidate.request_source === "host_auto_policy" || candidate.request_source === "host_auto_mechanism") &&
+      candidate.request_source === "host_auto_policy" &&
       (rawFailedGates.some((g) => /unknown_rule|unsupported|not_found/i.test(g)) ||
         /unknown rule|unsupported rule|not found/i.test(errMsg ?? ""))
     ) {
