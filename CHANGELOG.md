@@ -1,6 +1,39 @@
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-29
+
+### 修复
+
+- **裁剪 `deepsonar-chrome-asan` 构建期产物、保留共享分层并放宽 `chrome-images` 超时（#1964）**：
+  - `deploy/Dockerfile.agent-chrome-asan`：移除末尾 `FROM scratch` 与 `COPY --from=runtime-rootfs / /` 压扁阶段，保留 `FROM ${BASE_IMAGE} AS runtime-rootfs` 的 `deepsonar-base` 共享分层并补回 `ENTRYPOINT []` 与全部 OCI 标签。
+  - `deploy/Dockerfile.agent-chrome-asan`：解压后、`ldd` 与 `--version` 校验前裁剪仅用于构建或独立测试的超大产物（`content_shell`、`content_shell.pak`、`code_cache_generator`、`pdfium_test`、`d8`、`filter_fuzz_stub`、`libVkLayer_khronos_validation.so`、`libtest_trace_processor.so`、各类 `*_generator`、`signer_set_tool`、`root_store_tool`、`protoc*`、`protozero_descriptor_diff`、`flatc`、`brotli`、`cxxbridge`、`ui_test.pak`、`local_rustc_sysroot`、`prebuilt_rustc_sysroot`、`test_fonts`），保留原有 pinned 元数据与 zip 大小/MD5 校验。经 `#1964` CI 实测（2026-12-29 核对），镜像总压缩体积由 3.43 GiB 降至 1.70 GiB（1740.6 MiB），最大单层由 3678.6 MiB 降至 1102.7 MiB，`chrome-asan-smoke.sh` 通过。
+  - `.github/workflows/release.yml`：将 `chrome-images` 作业 `timeout-minutes` 由 `45` 放宽至 `90`，确保重试与双通道复制预算充足（保留 `20m` 单次 `imagetools create` 超时门禁不变）。
+  - `docs/RELEASE_RUNTIME_IMAGES.md`：在 `deepsonar-chrome-asan` 小节补充构建期裁剪与保留共享分层说明。
+
+### 变更
+
+- **正式承接 `v0.11.0` 发布内容（#1937–#1962，Schema 108 → 112）**：`v0.11.0` 标签发布运行 `#52326761236` 因 GHCR 上旧残留不可变镜像 `deepsonar-reverse:0.11.0` 摘要冲突与 `chrome-images (chrome-asan)` 推送阿里云 ACR 超时未能完成 GitHub Release。本版本作为 `v0.10.8` 之后的首个正式 GitHub Release，完整包含下方 `[0.11.0]` 小节列出的全部新增、变更与修复内容，同时避开已冲突的不可变标签。
+
+### 升级注意事项
+
+- **数据库基线由 `v0.10.8`（Schema `108`）升至 `v0.11.1`（Schema `112`，2026-12-29 核对，常量见 `apps/scheduler/src/schema-version.ts`）**：
+  - `109`（`#1943`）：新增 `deepsonar-chrome-asan` 种子行。
+  - `110`（`#1952`）：画布触发器行锁降级为 `FOR NO KEY UPDATE`。
+  - `111`（`#1953`）：新增 `jobs_guard_terminal_status` 终态保护触发器（拒绝改写 `succeeded`/`cancelled`）。
+  - `112`（`#1958`）：新增 4 张镜像工具观测与需求审议表。
+  - 本版 `#1964` 未修改 `database/schema.sql` 或 `SCHEMA_VERSION`。非空旧库无启动期自动增量迁移，升级前必须先备份并验证可还原，执行 `pnpm db:rebuild -- --plan` 核对计划后，通过受控维护升级路径（`deploy.sh` / `deploy.ps1` `upgrade check` 与 `upgrade apply`）重建候选库。
+- **内置角色提示词复审**：`#1964` 仅涉及运行时镜像 Dockerfile、发布工作流超时与文档，经核对无控制面工具或硬门变化，10 个内置角色提示词无需修改；`v0.10.8..v0.11.0` 期间的 `#1956` 与 `#1959` 提示词更新已包含在下方 `[0.11.0]` 小节。
+- **工程验证范围、未实测边界与开放 Issue 声明**：PR `#1964`（头提交 `6bb39962f`，合入提交 `51836bb6a`）已通过 GitHub Actions 全量 CI（含 `ci-summary`、`CodeQL` 与 `chrome-runtime-images (chrome-asan)` 真实容器冒烟）；下方 `[0.11.0]` 涉及的 `#1914`–`#1962` 均已通过各自 PR 隔离工程门禁。**`deepsonar-chrome-asan` 跨阿里云 ACR 推送的真实耗时、生产宿主机实机部署、真实非空生产库从 `v0.10.8` 或更早版本升至 `v0.11.1` 的受控演练、在线沙箱 Plan v2 证据留存端到端执行、`deepsonar-chrome-asan` 真实任务运行与真实模型质量收益均未实测，保持 `unknown`**。仓库当前开放 Issue：`#1693`（等待上游 OpenSandbox 正式版成组同步升级）。
+- **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
+### 已知问题
+
+- **延续 `v0.10.8` — 群聊表单改作普通消息时可能丢失草稿或恢复已清空备注（#1912）**：本版未修改 `apps/web/src/task-workbench/TaskGroupChat.tsx`，该行为与 `#1912` 复测记录一致：人工请求结束后点击「确认改作普通消息」时，确认回调直接重置表单而发送取自由文本副本，仅填写表单的内容会丢失，且曾切回表单删空的旧备注可能重新出现在自由文本输入框（不会自动发送，仍须手动确认发送）。详见 [#1912 组件复测记录](https://github.com/SummerSec/DeepSonar/pull/1912#issuecomment-8125505774)。
+- **延续 `v0.10.8` — 同机多实例下 Trivy 缓存卷同名且扫描容器清理未按实例隔离（#1907）**：本版未修改 `deploy/docker-compose.prod.yml`、`deploy/docker-compose.opensandbox.prod-isolated.yml` 与 `apps/image-admission/src/index.ts`。`DEEPSONAR_TRIVY_CACHE_VOLUME` 与 `trivy_cache` 卷名仍固定为 `deepsonar_trivy_cache`，扫描子容器清理仍未按所属工作进程标签隔离，多实例部署隔离仍未核实。详见 [#1907 合入后复核](https://github.com/SummerSec/DeepSonar/pull/1907#issuecomment-8120686804)。
+
 ## [0.11.0] - 2026-12-28
+
+> 注：标签 `v0.11.0` 发布运行 `#52326761236` 因旧残留不可变镜像 `deepsonar-reverse:0.11.0` 摘要冲突与 `chrome-images (chrome-asan)` 推送阿里云 ACR 超时未完成 GitHub Release 发布；本节全部变更已由 `v0.11.1` 正式承接。
 
 ### 新增
 
@@ -3039,3 +3072,4 @@
 [0.10.7]: https://github.com/SummerSec/DeepSonar/compare/v0.10.6...v0.10.7
 [0.10.8]: https://github.com/SummerSec/DeepSonar/compare/v0.10.7...v0.10.8
 [0.11.0]: https://github.com/SummerSec/DeepSonar/compare/v0.10.8...v0.11.0
+[0.11.1]: https://github.com/SummerSec/DeepSonar/compare/v0.11.0...v0.11.1
