@@ -1,10 +1,11 @@
 import {readFile, mkdir, chmod} from 'node:fs/promises';
+import {spawn} from 'node:child_process';
 import {durableRename} from './platform-upgrade-filesystem.mjs';
 import {resolve, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHash, randomBytes} from 'node:crypto';
 import {hostAdapter, platformValues} from './platform-upgrade-host.mjs';
-import {assertDrained, forwardVersion, PLATFORM_CLAIMS_SNAPSHOT_SQL as claimsSql} from './platform-upgrade.mjs';
+import {assertDrained, createMonotonicDeadlineBudget, forwardVersion, PLATFORM_CLAIMS_SNAPSHOT_SQL as claimsSql} from './platform-upgrade.mjs';
 import {createDatabaseFence, databaseIdentity} from './platform-upgrade-database.mjs';
 import {createCandidateManager} from './platform-upgrade-candidate.mjs';
 import {runMaintenanceUpgrade} from './platform-upgrade-maintenance.mjs';
@@ -14,6 +15,7 @@ import {readSourceActivation, resumeRollback} from './platform-upgrade-maintenan
 import {loadManagedInventory, maintenanceNodes} from './platform-upgrade-maintenance-nodes.mjs';
 import {createMaintenanceTransport, durablePrivateWrite, readPrivateJson, assertDirectoryDurability} from './platform-upgrade-maintenance-transport.mjs';
 import {PLATFORM_IMAGE_KEYS, platformImageKey, resolvePlatformImageValues} from './platform-release-catalog.mjs';
+import {inspectRuntimeManifestAsync} from '../agent-harness/runtime-platform-manifests.mjs';
 import {
   OPENSANDBOX_ENV_KEY,
   applyOpenSandboxConfig,
@@ -36,6 +38,7 @@ import {
   verifyOpenSandboxBackup,
   verifyOpenSandboxConfigBackup,
   verifyOpenSandboxContainer,
+  verifyOpenSandboxImagesReachable,
 } from './platform-upgrade-opensandbox.mjs';
 
 const hasOpenSandboxConfigChange = os => Boolean(os?.execdChanged || os?.egressChanged);
@@ -92,6 +95,36 @@ export function sameCompletedDeploymentBinding(prior, current) {
   return COMPLETED_DEPLOYMENT_BINDING_KEYS.every(
     key => typeof prior[key] === 'string' && prior[key].length > 0 && prior[key] === current[key],
   );
+}
+
+/**
+ * Pre-downtime and activation validation for the Compose periodic `backup`
+ * service (#1977). Ensures `--exclude-schema` and PG credentials wiring are
+ * checked in `plan()` before `pauseAndDrain`/`fence`, as well as at startup.
+ */
+export function validatePeriodicBackupServiceConfig(composeConfig, expectedIdentity = null) {
+  const backup = composeConfig?.services?.backup;
+  if (!backup) return {configured: false, blocking_errors: []};
+  const blocking_errors = [];
+  if (expectedIdentity) {
+    const env = resolveComposeEnvironment(backup.environment);
+    if (env.PGUSER !== expectedIdentity.role || env.PGPASSWORD !== expectedIdentity.password || env.PGDATABASE !== expectedIdentity.database) {
+      blocking_errors.push({
+        code: 'PERIODIC_BACKUP_IDENTITY_MISMATCH',
+        message: 'periodic backup database identity mismatch',
+      });
+    }
+  }
+  if (backup.command !== undefined && backup.command !== null) {
+    const commandText = Array.isArray(backup.command) ? backup.command.join('\n') : String(backup.command);
+    if (commandText.includes('pg_dump') && !commandText.includes('--exclude-schema')) {
+      blocking_errors.push({
+        code: 'PERIODIC_BACKUP_CONFIG_INVALID',
+        message: 'periodic backup command missing --exclude-schema guard',
+      });
+    }
+  }
+  return {configured: true, blocking_errors};
 }
 
 export function maintenanceHostAdapter(options = {}) {
@@ -170,9 +203,21 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
     const parsed = JSON.parse(value);
     return {active: Number(parsed?.active ?? 0), stale: Number(parsed?.stale ?? 0)};
   };
-  const checkClaims = async (state, remainingMs) => {
+  const openSandboxSpawn = options.run ? options.spawn : spawn;
+  const inspectOpenSandboxManifest = options.inspectOpenSandboxManifest ?? (options.run ? null : inspectRuntimeManifestAsync);
+  const checkClaims = async (state, remainingMs, {failFastOnUnpaused = false} = {}) => {
     const saved = await secrets(state);
     const result = await adminScalar(state, {database: saved.source.database, sql: claimsSql, remainingMs});
+    if (failFastOnUnpaused && (result?.claims_paused !== true || result?.reason !== 'platform_upgrade')) {
+      throw Object.assign(
+        new Error(
+          `target database "${saved.source.database}" global_settings mismatch after pause `
+          + `(observed claims_paused=${String(result?.claims_paused)}, reason=${String(result?.reason ?? 'null')}): `
+          + `--api may point to a different instance; platform is not safely paused and drained (including unresolved effects)`,
+        ),
+        {code: 'PAUSE_TARGET_DB_MISMATCH', nonRetryable: true},
+      );
+    }
     assertDrained(result);
     remainingMs?.();
     const scans = await unsettledScans(state, remainingMs);
@@ -180,45 +225,34 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
     if (blocked) throw new Error(blocked);
     return result;
   };
-  const drainClaims = async state => {
-    const now = options.drainNow ?? (() => performance.now());
+  const drainClaims = async (state, sharedBudget = null, {failFastOnUnpaused = false} = {}) => {
     const sleep = options.drainSleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
-    const deadline = now() + (options.drainTimeoutMs ?? 300_000);
+    const budget = sharedBudget ?? createMonotonicDeadlineBudget({
+      timeoutMs: options.drainTimeoutMs ?? 300_000,
+      now: options.drainNow,
+      message: 'maintenance drain deadline exceeded',
+    });
     const intervalMs = options.drainIntervalMs ?? 2000;
-    // A zero spawnSync timeout disables the limit. Never dispatch at expiry.
-    const remainingMs = () => {
-      const left = deadline - now();
-      if (!Number.isFinite(left) || left <= 0) throw new Error('maintenance drain deadline exceeded');
-      return Math.ceil(left);
-    };
     while (true) {
-      remainingMs();
+      budget.remainingMs();
       try {
-        const result = await checkClaims(state, remainingMs);
-        remainingMs();
+        const result = await checkClaims(state, budget.remainingMs, {failFastOnUnpaused});
+        budget.remainingMs();
         return result;
       } catch (error) {
-        const left = deadline - now();
-        if (left <= 0) throw error;
+        if (error?.nonRetryable) throw error;
+        const left = budget.leftMs();
+        if (!Number.isFinite(left) || left <= 0) throw error;
         await sleep(Math.min(intervalMs, Math.ceil(left)));
-        if (now() >= deadline) throw error;
+        if (budget.isExpired()) throw error;
       }
     }
   };
   const stop = () => dc(['stop', ...services, ...(rendered({}).services.backup ? ['backup'] : [])]);
   const startPeriodicBackup = (identity, database) => {
-    const backup = rendered({}).services.backup;
-    if (!backup) return {configured: false};
-    const env = resolveComposeEnvironment(backup.environment);
-    if (env.PGUSER !== identity.role || env.PGPASSWORD !== identity.password || env.PGDATABASE !== database) {
-      throw new Error('periodic backup database identity mismatch');
-    }
-    if (backup.command !== undefined && backup.command !== null) {
-      const commandText = Array.isArray(backup.command) ? backup.command.join('\n') : String(backup.command);
-      if (commandText.includes('pg_dump') && !commandText.includes('--exclude-schema')) {
-        throw new Error('periodic backup command missing --exclude-schema guard');
-      }
-    }
+    const check = validatePeriodicBackupServiceConfig(rendered({}), {role: identity.role, password: identity.password, database});
+    if (!check.configured) return {configured: false};
+    if (check.blocking_errors.length) throw new Error(check.blocking_errors[0].message);
     dc(['up', '-d', '--no-deps', 'backup']);
     return {configured: true};
   };
@@ -375,11 +409,17 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
       const blocking_errors = [...cli.plan.blocking_errors, ...preflight.blocking_errors.filter(error => error.code !== 'DATABASE_SCHEMA_MISMATCH')];
       let managedNodes = null;
       try {managedNodes = maintenanceNodes({inventory, registeredWorkerIds, transport: options.nodeTransport, sshOptions: options.sshOptions, run, commandEnv});} catch {blocking_errors.push({code: 'MANAGED_NODE_INVENTORY_MISMATCH'});}
-      const opensandbox = planLocalOpenSandbox({dc, run, commandEnv, composeConfig: rendered(prior.values), rendered, targetValues: values, targetSchedulerImage: values.DEEPSONAR_SCHEDULER_IMAGE, envContents: prior.env, recovering});
+      const priorCompose = rendered(prior.values);
+      const backupValidation = validatePeriodicBackupServiceConfig(priorCompose, {role: prior.role, password: prior.password, database: prior.database});
+      blocking_errors.push(...backupValidation.blocking_errors);
+      const opensandbox = planLocalOpenSandbox({dc, run, commandEnv, composeConfig: priorCompose, rendered, targetValues: values, targetSchedulerImage: values.DEEPSONAR_SCHEDULER_IMAGE, envContents: prior.env, recovering});
       blocking_errors.push(...opensandbox.blocking_errors);
+      let plannedOpenSandboxPins = opensandbox.managed && opensandbox.targetImage && opensandbox.targetExecdImage && opensandbox.targetEgressImage
+        ? {serverImage: opensandbox.targetImage, execdImage: opensandbox.targetExecdImage, egressImage: opensandbox.targetEgressImage}
+        : null;
       if (inventory.nodes.some(node => node.kind === 'worker')) {
-        if (!opensandbox.managed) {
-          try {readTargetOpenSandboxPins({run, commandEnv, schedulerImage: values.DEEPSONAR_SCHEDULER_IMAGE});} catch {
+        if (!plannedOpenSandboxPins) {
+          try {plannedOpenSandboxPins = readTargetOpenSandboxPins({run, commandEnv, schedulerImage: values.DEEPSONAR_SCHEDULER_IMAGE});} catch {
             blocking_errors.push({code: 'OPENSANDBOX_TARGET_IMAGE_UNAVAILABLE', message: 'Target scheduler image does not declare official immutable OpenSandbox Server, Execd, and Egress digests.'});
           }
         }
@@ -392,6 +432,20 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
               message: 'One or more remote workers have an unsupported or drifted OpenSandbox Server/Execd/Egress configuration.',
             });
           }
+        }
+      }
+      if (plannedOpenSandboxPins && inspectOpenSandboxManifest) {
+        try {
+          await verifyOpenSandboxImagesReachable({
+            ...plannedOpenSandboxPins,
+            inspectManifest: inspectOpenSandboxManifest,
+            isLocallyCached: ref => (run(['image', 'inspect', ref], undefined, commandEnv, [0, 1])?.status ?? 0) === 0,
+          });
+        } catch (error) {
+          blocking_errors.push({
+            code: 'OPENSANDBOX_DEPENDENCY_IMAGE_UNREACHABLE',
+            message: error instanceof Error ? error.message : 'Target OpenSandbox dependency image manifest is unreachable.',
+          });
         }
       }
       if (!forwardVersion(prior.values.DEEPSONAR_VERSION, target.version)) blocking_errors.push({code: 'TARGET_NOT_NEWER'});
@@ -464,6 +518,15 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
           ensureOpenSandboxEgressImagePulled({run, commandEnv, targetEgressImage: saved.opensandbox.targetEgressImage});
         }
       }
+      // 停机前也在所有远端 Worker 节点预拉 OpenSandbox 三镜像（Server/Execd/Egress），避免 fence 停机后再因冷拉失败中断线上任务（#1977）。
+      if (saved.inventory?.nodes?.some(node => node.kind === 'worker') && saved.opensandbox?.workerTargetImage) {
+        await (await nodesFor(state)).prepullWorkerImages({
+          generation: state.generation,
+          opensandboxImage: saved.opensandbox.workerTargetImage,
+          opensandboxExecdImage: saved.opensandbox.workerTargetExecdImage,
+          opensandboxEgressImage: saved.opensandbox.workerTargetEgressImage,
+        });
+      }
       const receipt = await (await fenceFor(state)).bootstrap();
       const clusterId = await adminScalar(state, {database: 'postgres', sql: 'SELECT system_identifier::text FROM pg_control_system()'});
       const cluster = await readPrivateJson(resolve(recovery, 'cluster-admin.json'));
@@ -476,10 +539,24 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
       try {await (await fenceFor(state)).verify(); await checkClaims(state); return {paused: true};} catch { /* An unfenced source still drains through its live API. */ }
       const saved = await secrets(state);
       if (state.previousGeneration && saved.sourceClaims.claims_paused && saved.sourceClaims.reason === 'platform_upgrade') {await checkClaims(state); return {paused: true};}
-      const claims = await legacy.claims();
+      const budget = createMonotonicDeadlineBudget({
+        timeoutMs: options.drainTimeoutMs ?? 300_000,
+        now: options.drainNow,
+        message: 'maintenance drain deadline exceeded',
+      });
+      const httpTimeoutMs = () => {
+        const left = budget.remainingMs();
+        return options.drainNow ? undefined : Math.min(15_000, left);
+      };
+      const claims = await legacy.claims(httpTimeoutMs());
+      budget.remainingMs();
       if (claims.claims_paused && claims.reason !== 'platform_upgrade') throw new Error('operator pause must be preserved');
-      if (!claims.claims_paused) await legacy.pause();
-      await drainClaims(state); return {paused: true};
+      if (!claims.claims_paused) {
+        await legacy.pause(httpTimeoutMs());
+        budget.remainingMs();
+      }
+      await drainClaims(state, budget, {failFastOnUnpaused: true});
+      return {paused: true};
     },
     async fence(state) {
       await checkClaims(state);
@@ -512,7 +589,7 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
       const {sha256} = await transport.dumpArchiveToFile({...saved.admin, port: saved.source.port, database: saved.source.database, filePath: path});
       const receipt = {file, sha256, operation_id: state.generation.replaceAll('-', ''), source_database: saved.source.database, fence_epoch: state.generation};
       if (saved.opensandbox?.serverChanged) {
-        receipt.opensandbox_backup = await backupOpenSandboxData({dc, run, commandEnv, schedulerImage: image(state), recovery, generation: state.generation, storageMount: saved.opensandbox.storageMount, durablePrivateWrite});
+        receipt.opensandbox_backup = await backupOpenSandboxData({dc, run, spawn: openSandboxSpawn, commandEnv, schedulerImage: image(state), recovery, generation: state.generation, storageMount: saved.opensandbox.storageMount, durablePrivateWrite});
       }
       if (hasOpenSandboxConfigChange(saved.opensandbox)) {
         receipt.opensandbox_config_backup = await backupOpenSandboxConfig({
@@ -536,7 +613,7 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
       if (!list.includes('TABLE DATA public global_settings') || !list.includes('TABLE DATA public schema_meta')) throw new Error('backup required tables missing');
       const saved = await readPrivateJson(secretPath(state));
       if (saved?.opensandbox?.serverChanged || backup.opensandbox_backup) {
-        await verifyOpenSandboxBackup({run, commandEnv, schedulerImage: image(state), recovery, generation: state.generation, backup: backup.opensandbox_backup});
+        await verifyOpenSandboxBackup({run, spawn: openSandboxSpawn, commandEnv, schedulerImage: image(state), recovery, generation: state.generation, backup: backup.opensandbox_backup});
       }
       if (hasOpenSandboxConfigChange(saved?.opensandbox) || backup.opensandbox_config_backup) {
         await verifyOpenSandboxConfigBackup({
@@ -680,7 +757,15 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
       const activated = await adminScalar(state, {database: saved.candidateDatabase, sql: `BEGIN; SELECT id FROM platform_upgrade_state WHERE id='global' FOR UPDATE;
 DO $$BEGIN IF NOT EXISTS(SELECT 1 FROM platform_upgrade_state WHERE id='global' AND phase='preparing' AND generation=${literal(state.generation)} AND runtime_role=${literal(saved.runtime.role)} AND target_version=${literal(state.target.version)}) THEN RAISE EXCEPTION 'generation mismatch'; END IF; END$$;
 UPDATE global_settings SET claims_paused=false,claims_pause_reason=NULL,claims_pause_note=NULL,claims_paused_by=NULL,claims_paused_at=NULL WHERE id='global';
-UPDATE platform_upgrade_state SET phase='active' WHERE id='global'; COMMIT; SELECT true;`});
+UPDATE platform_upgrade_state SET phase='active' WHERE id='global';
+INSERT INTO audit_logs (actor_type,actor_id,action,resource_type,resource_id,before_json,after_json,result)
+SELECT 'system','platform_upgrade_host','platform.upgrade.activate','platform_upgrade',${literal(state.generation)},
+  jsonb_build_object('phase','preparing','paused',true),
+  jsonb_build_object('phase','active','paused',false,'generation',${literal(state.generation)},'target_version',${literal(state.target.version)},'runtime_role',${literal(saved.runtime.role)}),
+  'ok'
+WHERE to_regclass('public.audit_logs') IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM audit_logs WHERE action='platform.upgrade.activate' AND resource_type='platform_upgrade' AND resource_id=${literal(state.generation)});
+COMMIT; SELECT true;`});
       if (activated !== true) throw new Error('activation response invalid');
       return {active: true, generation: state.generation, receipt_id: state.generation};
     },
@@ -824,7 +909,7 @@ UPDATE platform_upgrade_state SET phase='active' WHERE id='global'; COMMIT; SELE
           const targetMayHaveRun = Boolean(state.receipts.configurePreparing || state.receipts.startPreparing || state.intent === 'startPreparing'
             || (beforeStop && beforeStop.image !== saved.opensandbox.sourceImage));
           if (opensandboxBackup) {
-            await restoreOpenSandboxData({dc, run, commandEnv, schedulerImage: image(state), restoreImage: saved.opensandbox.sourceImage, recovery, generation: state.generation, storageMount: saved.opensandbox.storageMount, backup: opensandboxBackup});
+            await restoreOpenSandboxData({dc, run, spawn: openSandboxSpawn, commandEnv, schedulerImage: image(state), restoreImage: saved.opensandbox.sourceImage, recovery, generation: state.generation, storageMount: saved.opensandbox.storageMount, backup: opensandboxBackup});
           } else if (targetMayHaveRun) {
             throw new Error('missing verified OpenSandbox backup for rollback');
           }

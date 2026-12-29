@@ -3,13 +3,17 @@
 // Maintenance upgrade CLI; programmatic hostAdapter retains isolated legacy test seams.
 import { readFile, writeFile, rename, mkdir, rm, open, chmod } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { gzipSync } from 'node:zlib';
+import { Transform, Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createGzip, gzipSync } from 'node:zlib';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getDefaultResultOrder, setDefaultResultOrder } from 'node:dns';
-import { assertDrained, PLATFORM_CLAIMS_SNAPSHOT_SQL, verifyBackup } from './platform-upgrade.mjs';
+import { assertDrained, createMonotonicDeadlineBudget, PLATFORM_CLAIMS_SNAPSHOT_SQL, streamVerifiedBackupFile, verifyBackup } from './platform-upgrade.mjs';
+import { assertPrivateFile, withPrivateWriteStream } from './platform-upgrade-filesystem.mjs';
+import { isRunFailure, runFailureMessage, spawnStreamingDocker } from './platform-upgrade-maintenance-transport.mjs';
 import { CONFIG_SNAPSHOT_SQL, preflightBlock, targetConfigurationPreflight } from './platform-upgrade-preflight.mjs';
 import { verifyPlatformReleaseAsync } from '../agent-harness/check-platform-release.mjs';
 import { PLATFORM_IMAGE_KEYS, PLATFORM_IMAGE_CHANNEL_NAMES, platformImageKey, platformImageRefPattern, resolvePlatformImageValues } from './platform-release-catalog.mjs';
@@ -191,8 +195,11 @@ export function hostAdapter(options = {}) {
   const composeFiles = (options.composeFiles ?? ['docker-compose.prod.yml', 'docker-compose.real.yml', 'docker-compose.opensandbox.prod.yml']).map(file => resolve(root, file));
   const compose = ['compose', '-p', projectName, '--env-file', envPath];
   for (const file of composeFiles) compose.push('-f', file);
-  const run = options.run ?? ((args, input, env = commandEnv, allowedStatuses = [0]) => {
-    const output = spawnSync('docker', args, { env, input, maxBuffer, timeout: 600_000 });
+  const spawnImpl = options.spawn ?? spawn;
+  const dockerBinary = options.dockerBinary ?? 'docker';
+  const archiveTimeoutMs = options.archiveTimeoutMs ?? 3_600_000;
+  const run = options.run ?? ((args, input, env = commandEnv, allowedStatuses = [0], timeoutMs = 600_000) => {
+    const output = spawnSync(dockerBinary, args, { env, input, maxBuffer, timeout: Math.min(timeoutMs, 600_000) });
     if (output.error || !allowedStatuses.includes(output.status)) throw new Error(`docker ${args[0]} failed (status ${output.status ?? 'unknown'}); inspect local Docker logs`);
     return allowedStatuses.length > 1 ? {stdout: output.stdout, status: output.status} : output.stdout;
   });
@@ -213,8 +220,8 @@ export function hostAdapter(options = {}) {
     boundTarget = current;
     return current;
   };
-  const dc = (args, input, env) => run([...compose, ...args], input, env);
-  const sql = query => dc(['exec', '-T', 'postgres', 'psql', '-U', 'deepsonar', '-d', 'deepsonar', '-v', 'ON_ERROR_STOP=1', '-Atc', query]).toString().trim();
+  const dc = (args, input, env = commandEnv, timeoutMs) => run([...compose, ...args], input, env, [0], timeoutMs);
+  const sql = (query, timeoutMs) => dc(['exec', '-T', 'postgres', 'psql', '-U', 'deepsonar', '-d', 'deepsonar', '-v', 'ON_ERROR_STOP=1', '-Atc', query], undefined, commandEnv, timeoutMs).toString().trim();
   const base = new URL(options.api ?? 'http://127.0.0.1:8080/api/');
   // Treat --api as a directory so the production Web proxy's /api prefix survives.
   if (!base.pathname.endsWith('/')) base.pathname += '/';
@@ -304,29 +311,152 @@ export function hostAdapter(options = {}) {
       return targetConfigurationPreflight({target, values: targetValues(target), commandEnv, dc, run, snapshotSql: CONFIG_SNAPSHOT_SQL});
     },
     async schemaPlan() { throw new Error('schema differs: review target schema-rebuild-cli --plan with a read-only database role; automatic rebuild is not supported'); },
-    claims: () => request('/platform/claims'),
-    pause: () => request('/platform/claims/pause', { reason: 'platform_upgrade' }),
-    resume: () => request('/platform/claims/resume', { reason: 'platform_upgrade' }),
+    claims: timeoutMs => request('/platform/claims', undefined, timeoutMs),
+    pause: timeoutMs => request('/platform/claims/pause', { reason: 'platform_upgrade' }, timeoutMs),
+    resume: timeoutMs => request('/platform/claims/resume', { reason: 'platform_upgrade' }, timeoutMs),
     async drain() {
-      const deadline = Date.now() + (options.drainTimeoutMs ?? 300_000);
+      const budget = createMonotonicDeadlineBudget({
+        timeoutMs: options.drainTimeoutMs ?? 300_000,
+        now: options.drainNow,
+        message: 'upgrade drain deadline exceeded',
+      });
+      const sleep = options.drainSleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+      const intervalMs = options.drainIntervalMs ?? 2000;
       while (true) {
-        try { assertDrained(await adapter.claims()); return; } catch (error) { if (Date.now() >= deadline) throw error; }
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        const timeoutMs = budget.remainingMs();
+        try {
+          const snapshot = await adapter.recoveryClaims(timeoutMs);
+          assertDrained(snapshot);
+          budget.remainingMs();
+          return;
+        } catch (error) {
+          const left = budget.leftMs();
+          if (!Number.isFinite(left) || left <= 0) throw error;
+          await sleep(Math.min(intervalMs, Math.ceil(left)));
+          if (budget.isExpired()) throw error;
+        }
       }
     },
     async backup() {
-      const dump = dc(['exec', '-T', 'postgres', 'pg_dump', '-U', 'deepsonar', '-d', 'deepsonar', '-Fc']);
-      const bytes = gzipSync(dump), { hash } = verifyBackup(bytes);
       const file = `database-${Date.now()}.dump.gz`;
-      await atomic(resolve(recovery, file), bytes);
-      return { file, hash };
+      const filePath = resolve(recovery, file);
+      const args = [...compose, 'exec', '-T', 'postgres', 'pg_dump', '-U', 'deepsonar', '-d', 'deepsonar', '-Fc'];
+      if (options.run && !options.spawn) {
+        const dump = run(args, undefined, commandEnv);
+        const bytes = gzipSync(dump), { hash } = verifyBackup(bytes);
+        await atomic(filePath, bytes);
+        return { file, hash };
+      }
+      const result = await withPrivateWriteStream(filePath, async privateSink => {
+        const proc = spawnStreamingDocker(spawnImpl, dockerBinary, args, {env: commandEnv, stdio: ['ignore', 'pipe', 'pipe'], timeoutMs: archiveTimeoutMs});
+        const magic = [];
+        let uncompressedBytes = 0;
+        let compressedBytes = 0;
+        const hash = createHash('sha256');
+        const pgdmpInspector = new Transform({
+          transform(chunk, _encoding, callback) {
+            uncompressedBytes += chunk.length;
+            if (magic.length < 5) {
+              const needed = 5 - magic.length;
+              for (let i = 0; i < Math.min(needed, chunk.length); i++) magic.push(chunk[i]);
+              if (magic.length === 5 && Buffer.from(magic).toString('ascii') !== 'PGDMP') {
+                callback(new Error('backup is not a nonempty PostgreSQL custom archive'));
+                return;
+              }
+            }
+            callback(null, chunk);
+          },
+        });
+        const compressedHasher = new Transform({
+          transform(chunk, _encoding, callback) {
+            compressedBytes += chunk.length;
+            hash.update(chunk);
+            callback(null, chunk);
+          },
+        });
+        let streamError = null;
+        let stoppedByStream = false;
+        try {
+          await pipeline(proc.child.stdout, pgdmpInspector, createGzip(), compressedHasher, privateSink);
+        } catch (error) {
+          streamError = error;
+          if (!proc.isClosed()) {
+            stoppedByStream = true;
+            proc.stop();
+          }
+        }
+        const exitResult = await proc.exitPromise;
+        if (!stoppedByStream && isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
+        if (streamError) throw streamError;
+        if (isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
+        if (uncompressedBytes <= 5 || Buffer.from(magic).toString('ascii') !== 'PGDMP') {
+          throw new Error('backup is not a nonempty PostgreSQL custom archive');
+        }
+        if (compressedBytes === 0) throw new Error('empty backup');
+        return { file, hash: hash.digest('hex') };
+      });
+      return result;
     },
     async verifyBackup(backup) {
       if (!/^[a-f0-9]{64}$/.test(backup.hash) || !/^database-\d+\.dump\.gz$/.test(backup.file)) throw new Error('invalid backup path');
-      const { dump } = verifyBackup(await readFile(resolve(recovery, backup.file)), backup.hash);
-      const list = dc(['exec', '-T', 'postgres', 'pg_restore', '--list'], dump).toString();
+      const filePath = resolve(recovery, backup.file);
+      const args = [...compose, 'exec', '-T', 'postgres', 'pg_restore', '--list'];
+      if (options.run && !options.spawn) {
+        const chunks = [];
+        const collector = new Writable({
+          write(chunk, _encoding, callback) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            callback();
+          },
+        });
+        await streamVerifiedBackupFile(filePath, { expectedHash: backup.hash, sink: collector });
+        const dump = Buffer.concat(chunks);
+        const list = run(args, dump, commandEnv).toString();
+        if (!/TABLE DATA public global_settings/.test(list) || !/TABLE DATA public schema_meta/.test(list)) throw new Error('backup lacks required control/schema data');
+        return dump;
+      }
+      await assertPrivateFile(filePath);
+      const proc = spawnStreamingDocker(spawnImpl, dockerBinary, args, {env: commandEnv, stdio: ['pipe', 'pipe', 'pipe'], timeoutMs: archiveTimeoutMs});
+      const stdoutChunks = [];
+      let stdoutBytes = 0;
+      let stdoutOverflow = false;
+      proc.child.stdout?.on('data', chunk => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        stdoutBytes += buf.length;
+        if (stdoutBytes <= 64 * 1024 * 1024) stdoutChunks.push(buf);
+        else stdoutOverflow = true;
+      });
+      const abortController = new AbortController();
+      let streamFailedFirst = false;
+      let childFailedFirst = false;
+      const exitWatch = proc.exitPromise.then(exitResult => {
+        if (isRunFailure(exitResult, [0]) && !streamFailedFirst) {
+          childFailedFirst = true;
+          abortController.abort(new Error(runFailureMessage(args, exitResult)));
+        }
+        return exitResult;
+      });
+      const streamWatch = streamVerifiedBackupFile(filePath, {
+        expectedHash: backup.hash,
+        sink: proc.child.stdin,
+        allowSinkEarlyClose: true,
+        signal: abortController.signal,
+      }).catch(error => {
+        if (!childFailedFirst) {
+          streamFailedFirst = true;
+          proc.stop();
+        }
+        throw error;
+      });
+      const [streamResult, exitResult] = await Promise.allSettled([streamWatch, exitWatch]);
+      const exit = exitResult.status === 'fulfilled' ? exitResult.value : {status: null, error: exitResult.reason};
+      if (streamResult.status === 'rejected' && !childFailedFirst) throw streamResult.reason;
+      if (isRunFailure(exit, [0])) throw new Error(runFailureMessage(args, exit));
+      if (streamResult.status === 'rejected') throw streamResult.reason;
+      if (stdoutOverflow) throw new Error('backup archive listing exceeded limit');
+      const list = Buffer.concat(stdoutChunks).toString('utf8');
       if (!/TABLE DATA public global_settings/.test(list) || !/TABLE DATA public schema_meta/.test(list)) throw new Error('backup lacks required control/schema data');
-      return dump;
+      return { ok: true, file: backup.file, hash: streamResult.value.hash, bytes: streamResult.value.bytes, uncompressedBytes: streamResult.value.uncompressedBytes };
     },
     async stop() {
       // --api can point at the wrong deployment. Never trust its pause/drain
@@ -334,8 +464,8 @@ export function hostAdapter(options = {}) {
       assertDrained(await adapter.recoveryClaims());
       dc(['stop', 'scheduler', 'image-admission', 'web']);
     },
-    async recoveryClaims() {
-      const value = sql(PLATFORM_CLAIMS_SNAPSHOT_SQL);
+    async recoveryClaims(timeoutMs) {
+      const value = timeoutMs === undefined ? sql(PLATFORM_CLAIMS_SNAPSHOT_SQL) : sql(PLATFORM_CLAIMS_SNAPSHOT_SQL, timeoutMs);
       return JSON.parse(value);
     },
     async forcePaused() {

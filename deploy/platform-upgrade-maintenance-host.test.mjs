@@ -4,7 +4,10 @@ import {access, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
-import {maintenanceHostAdapter, runHostMaintenance, sameCompletedDeploymentBinding} from './platform-upgrade-maintenance-host.mjs';
+import {maintenanceHostAdapter, runHostMaintenance, sameCompletedDeploymentBinding, validatePeriodicBackupServiceConfig} from './platform-upgrade-maintenance-host.mjs';
+import {hostAdapter} from './platform-upgrade-host.mjs';
+import {createMonotonicDeadlineBudget} from './platform-upgrade.mjs';
+import {verifyOpenSandboxImagesReachable} from './platform-upgrade-opensandbox.mjs';
 import {durablePrivateWrite} from './platform-upgrade-maintenance-transport.mjs';
 
 test('exported database overrides are rejected before any deployment operation', () => {
@@ -715,4 +718,130 @@ test('pauseAndDrain skips SQL if Compose lookup uses the entire remaining time',
   });
   await assert.rejects(io.pauseAndDrain(state), /drain deadline/);
   assert.deepEqual(stats(), {sqlClaimsPolls: 0, sqlScanPolls: 0});
+});
+
+test('#1977 pauseAndDrain fast-fails immediately on first SQL poll when target DB global_settings is still unpaused (wrong --api)', async t => {
+  const {io, state, stats} = await pauseAndDrainFixture(t, {
+    drainTimeoutMs: 300_000,
+    drainIntervalMs: 2_000,
+    claimsForSql: () => ({
+      claims_paused: false,
+      reason: null,
+      drained: true,
+      in_flight: {total: 0},
+      effect_pending_attempts: 0,
+      unknown_effect_attempts: 0,
+    }),
+  });
+  await assert.rejects(
+    io.pauseAndDrain(state),
+    error => error?.code === 'PAUSE_TARGET_DB_MISMATCH'
+      && /target database "source" global_settings mismatch/.test(error.message)
+      && /claims_paused=false/.test(error.message),
+  );
+  assert.equal(stats().sqlClaimsPolls, 1, 'must fail fast on first SQL reconciliation instead of retrying for 300s');
+  assert.equal(stats().sqlScanPolls, 0);
+});
+
+test('#1977 createMonotonicDeadlineBudget and hostAdapter.drain reject both now === deadline and now > deadline', async () => {
+  let clock = 1000;
+  const budget = createMonotonicDeadlineBudget({timeoutMs: 50, now: () => clock, message: 'budget expired'});
+  assert.equal(budget.remainingMs(), 50);
+  clock = 1049.2;
+  assert.equal(budget.remainingMs(), 1);
+  clock = 1050;
+  assert.equal(budget.isExpired(), true);
+  assert.throws(() => budget.remainingMs(), /budget expired/);
+  clock = 1051;
+  assert.throws(() => budget.remainingMs(), /budget expired/);
+
+  for (const delta of [40, 45]) {
+    let nowMs = 0;
+    const timeoutsSeen = [];
+    const host = hostAdapter({
+      drainTimeoutMs: 40,
+      drainIntervalMs: 10,
+      drainNow: () => nowMs,
+      drainSleep: async ms => { nowMs += ms; },
+      run: (args, _input, _env, _allowed, timeoutMs) => {
+        timeoutsSeen.push(timeoutMs);
+        nowMs += delta;
+        return Buffer.from(JSON.stringify({
+          claims_paused: true,
+          reason: 'platform_upgrade',
+          drained: true,
+          in_flight: {total: 0},
+          effect_pending_attempts: 0,
+          unknown_effect_attempts: 0,
+        }));
+      },
+    });
+    await assert.rejects(host.drain(), /upgrade drain deadline exceeded/);
+    assert.deepEqual(timeoutsSeen, [40]);
+  }
+});
+
+test('#1977 validatePeriodicBackupServiceConfig catches missing --exclude-schema and credential mismatch before downtime', () => {
+  const identity = {role: 'deepsonar', password: 'secret', database: 'deepsonar'};
+  const ok = validatePeriodicBackupServiceConfig({
+    services: {
+      backup: {
+        environment: {PGUSER: 'deepsonar', PGPASSWORD: 'secret', PGDATABASE: 'deepsonar'},
+        command: ['pg_dump -h postgres --exclude-schema=deepsonar_rebuild_src > /backups/out.sql'],
+      },
+    },
+  }, identity);
+  assert.equal(ok.configured, true);
+  assert.deepEqual(ok.blocking_errors, []);
+
+  const missingExclude = validatePeriodicBackupServiceConfig({
+    services: {
+      backup: {
+        environment: {PGUSER: 'deepsonar', PGPASSWORD: 'secret', PGDATABASE: 'deepsonar'},
+        command: ['pg_dump -h postgres --format=plain > /backups/broken.sql'],
+      },
+    },
+  }, identity);
+  assert.equal(missingExclude.blocking_errors.length, 1);
+  assert.equal(missingExclude.blocking_errors[0].code, 'PERIODIC_BACKUP_CONFIG_INVALID');
+
+  const badIdentity = validatePeriodicBackupServiceConfig({
+    services: {
+      backup: {
+        environment: {PGUSER: 'wrong_user', PGPASSWORD: 'secret', PGDATABASE: 'deepsonar'},
+        command: ['pg_dump -h postgres --exclude-schema=foo > /backups/ok.sql'],
+      },
+    },
+  }, identity);
+  assert.equal(badIdentity.blocking_errors.length, 1);
+  assert.equal(badIdentity.blocking_errors[0].code, 'PERIODIC_BACKUP_IDENTITY_MISMATCH');
+});
+
+test('#1977 verifyOpenSandboxImagesReachable verifies all 3 digests and fails closed on missing manifest', async () => {
+  const pins = {
+    serverImage: `docker.io/opensandbox/server@sha256:${'1'.repeat(64)}`,
+    execdImage: `docker.io/opensandbox/execd@sha256:${'2'.repeat(64)}`,
+    egressImage: `ghcr.io/summersec/deepsonar-egress@sha256:${'3'.repeat(64)}`,
+  };
+  const inspected = [];
+  const res = await verifyOpenSandboxImagesReachable({
+    ...pins,
+    inspectManifest: async ref => {
+      inspected.push(ref);
+      return {manifests: [{digest: `sha256:${'f'.repeat(64)}`}]};
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(inspected, [pins.serverImage, pins.execdImage, pins.egressImage]);
+
+  await assert.rejects(
+    verifyOpenSandboxImagesReachable({
+      ...pins,
+      inspectManifest: async ref => {
+        if (ref === pins.egressImage) throw new Error('404 manifest unknown');
+        return {manifests: [{digest: `sha256:${'f'.repeat(64)}`}]};
+      },
+    }),
+    error => error?.code === 'OPENSANDBOX_DEPENDENCY_IMAGE_UNREACHABLE' && error?.component === 'egress',
+  );
 });
