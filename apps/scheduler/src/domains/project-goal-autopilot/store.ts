@@ -5,7 +5,7 @@
 
 import {
   AUTODISPATCH_TRIGGER_SIGNALS,
-  DEFAULT_MAX_DISPATCH_PER_WAKE,
+  DEFAULT_MAX_CONCURRENT_TASKS,
   GOAL_DISPATCHER_ROLE_NAME,
   IN_FLIGHT_DECISION_JOB_STATUSES,
   type AutodispatchDecisionOutcome,
@@ -26,7 +26,6 @@ import {
   type PutProjectGoalBody,
 } from "@deepsonar/shared-types";
 import { sql } from "../../db.js";
-import { rulesForProject } from "../../core.js";
 import { hostDiskPressureStatus } from "../../host-disk.js";
 import { openSandboxCreateCircuitStatus } from "../../opensandbox-create-circuit.js";
 import { openSandboxServerStatus } from "../../opensandbox-health.js";
@@ -35,7 +34,7 @@ import { readTaskExecutionControl } from "../../task-execution-control.js";
 import { readPlatformClaimsControl } from "../platform-claims/store.js";
 import { queryProjectFindingsSummary } from "./findings-summary.js";
 import {
-  clampMaxDispatchPerWake,
+  clampMaxConcurrentTasks,
   computeProjectSlotBreakdown,
   computeProjectStateFingerprint,
   deriveProjectGoalUiMode,
@@ -61,7 +60,7 @@ export interface GoalRoundRow {
   round_number: number;
   revision: number;
   goal_text: string;
-  max_dispatch_per_wake: number;
+  max_concurrent_tasks: number;
   status: GoalRoundStatus;
   autopilot_enabled: boolean;
   sleep_reason_code: GoalSleepReasonCode | null;
@@ -181,7 +180,7 @@ export function serializeGoalRound(row: GoalRoundRow): ProjectGoalRoundItem {
     round_number: Number(row.round_number),
     revision: Number(row.revision),
     goal_text: row.goal_text,
-    max_dispatch_per_wake: clampMaxDispatchPerWake(Number(row.max_dispatch_per_wake)),
+    max_concurrent_tasks: clampMaxConcurrentTasks(Number(row.max_concurrent_tasks)),
     status: row.status,
     autopilot_enabled: Boolean(row.autopilot_enabled),
     sleep_reason_code: row.sleep_reason_code ?? null,
@@ -385,7 +384,6 @@ export async function readProjectAutopilotSnapshot(
   if (!project) return null;
 
   const [
-    rules,
     rounds,
     decisions,
     currentRoundMessages,
@@ -397,7 +395,6 @@ export async function readProjectAutopilotSnapshot(
     latestReplyRow,
     latestAssetRow,
   ] = await Promise.all([
-    rulesForProject(db, projectId),
     db<GoalRoundRow[]>`
       SELECT * FROM project_goal_rounds
       WHERE project_id = ${projectId}::uuid
@@ -595,7 +592,10 @@ export async function readProjectAutopilotSnapshot(
     };
   });
 
-  const { slots, classified } = computeProjectSlotBreakdown(rules.maxConcurrentJobs, slotInputs);
+  const effectiveTaskLimit = currentRound
+    ? clampMaxConcurrentTasks(Number(currentRound.max_concurrent_tasks))
+    : DEFAULT_MAX_CONCURRENT_TASKS;
+  const { slots, classified } = computeProjectSlotBreakdown(effectiveTaskLimit, slotInputs);
   const waitingHumanJobIds = waitingHumanRows.map((r) => r.job_id);
   const waitingHumanTasks: ProjectGoalAutopilotBlockerRef[] = [];
   const seenWaitingCanvas = new Set<string>();
@@ -625,7 +625,7 @@ export async function readProjectAutopilotSnapshot(
     ? computeProjectStateFingerprint({
         goalRoundId: currentRound.id,
         goalRevision: Number(currentRound.revision),
-        maxDispatchPerWake: clampMaxDispatchPerWake(Number(currentRound.max_dispatch_per_wake)),
+        maxConcurrentTasks: effectiveTaskLimit,
         canvases: classified.map(({ canvas, classification }) => ({
           id: canvas.id,
           lifecycle: classification.lifecycle,
@@ -754,24 +754,24 @@ export async function upsertProjectGoal(
 
     if (!latest || latest.status === "superseded") {
       const nextRoundNumber = latest ? Number(latest.round_number) + 1 : 1;
-      const maxDispatch = body.max_dispatch_per_wake === undefined
-        ? DEFAULT_MAX_DISPATCH_PER_WAKE
-        : clampMaxDispatchPerWake(body.max_dispatch_per_wake);
+      const maxConcurrentTasks = body.max_concurrent_tasks === undefined
+        ? DEFAULT_MAX_CONCURRENT_TASKS
+        : clampMaxConcurrentTasks(body.max_concurrent_tasks);
 
       const [created] = await tx<GoalRoundRow[]>`
         INSERT INTO project_goal_rounds (
-          project_id, round_number, revision, goal_text, max_dispatch_per_wake,
+          project_id, round_number, revision, goal_text, max_concurrent_tasks,
           status, autopilot_enabled, created_by, updated_by
         ) VALUES (
-          ${projectId}::uuid, ${nextRoundNumber}, 1, ${body.goal_text}, ${maxDispatch},
+          ${projectId}::uuid, ${nextRoundNumber}, 1, ${body.goal_text}, ${maxConcurrentTasks},
           'active', true, ${actor}, ${actor}
         )
         RETURNING *`;
       await tx`
         INSERT INTO project_goal_revisions (
-          project_id, goal_round_id, revision, goal_text, max_dispatch_per_wake, changed_by
+          project_id, goal_round_id, revision, goal_text, max_concurrent_tasks, changed_by
         ) VALUES (
-          ${projectId}::uuid, ${created.id}::uuid, 1, ${created.goal_text}, ${maxDispatch}, ${actor}
+          ${projectId}::uuid, ${created.id}::uuid, 1, ${created.goal_text}, ${maxConcurrentTasks}, ${actor}
         )`;
       await notifyProjectGoalAutopilotInTx(tx, {
         projectId,
@@ -781,15 +781,15 @@ export async function upsertProjectGoal(
     }
 
     const nextRevision = Number(latest.revision) + 1;
-    const nextMaxDispatch = body.max_dispatch_per_wake === undefined
-      ? clampMaxDispatchPerWake(Number(latest.max_dispatch_per_wake))
-      : clampMaxDispatchPerWake(body.max_dispatch_per_wake);
+    const nextMaxConcurrentTasks = body.max_concurrent_tasks === undefined
+      ? clampMaxConcurrentTasks(Number(latest.max_concurrent_tasks))
+      : clampMaxConcurrentTasks(body.max_concurrent_tasks);
 
     const [updated] = await tx<GoalRoundRow[]>`
       UPDATE project_goal_rounds
       SET revision = ${nextRevision},
           goal_text = ${body.goal_text},
-          max_dispatch_per_wake = ${nextMaxDispatch},
+          max_concurrent_tasks = ${nextMaxConcurrentTasks},
           sleep_reason_code = CASE WHEN status = 'paused' THEN sleep_reason_code ELSE NULL END,
           sleep_reason_detail = CASE WHEN status = 'paused' THEN sleep_reason_detail ELSE NULL END,
           sleep_state_fingerprint = NULL,
@@ -801,9 +801,9 @@ export async function upsertProjectGoal(
 
     await tx`
       INSERT INTO project_goal_revisions (
-        project_id, goal_round_id, revision, goal_text, max_dispatch_per_wake, changed_by
+        project_id, goal_round_id, revision, goal_text, max_concurrent_tasks, changed_by
       ) VALUES (
-        ${projectId}::uuid, ${updated.id}::uuid, ${nextRevision}, ${updated.goal_text}, ${nextMaxDispatch}, ${actor}
+        ${projectId}::uuid, ${updated.id}::uuid, ${nextRevision}, ${updated.goal_text}, ${nextMaxConcurrentTasks}, ${actor}
       )`;
 
     if (updated.status === "active" && updated.autopilot_enabled) {
@@ -850,25 +850,25 @@ export async function startNextGoalRound(
       WHERE project_id = ${projectId}::uuid
         AND status IN ('active', 'paused')`;
 
-    const maxDispatch = body.max_dispatch_per_wake === undefined
-      ? DEFAULT_MAX_DISPATCH_PER_WAKE
-      : clampMaxDispatchPerWake(body.max_dispatch_per_wake);
+    const maxConcurrentTasks = body.max_concurrent_tasks === undefined
+      ? DEFAULT_MAX_CONCURRENT_TASKS
+      : clampMaxConcurrentTasks(body.max_concurrent_tasks);
 
     const [created] = await tx<GoalRoundRow[]>`
       INSERT INTO project_goal_rounds (
-        project_id, round_number, revision, goal_text, max_dispatch_per_wake,
+        project_id, round_number, revision, goal_text, max_concurrent_tasks,
         status, autopilot_enabled, created_by, updated_by
       ) VALUES (
-        ${projectId}::uuid, ${maxRound + 1}, 1, ${body.goal_text}, ${maxDispatch},
+        ${projectId}::uuid, ${maxRound + 1}, 1, ${body.goal_text}, ${maxConcurrentTasks},
         'active', true, ${actor}, ${actor}
       )
       RETURNING *`;
 
     await tx`
       INSERT INTO project_goal_revisions (
-        project_id, goal_round_id, revision, goal_text, max_dispatch_per_wake, changed_by
+        project_id, goal_round_id, revision, goal_text, max_concurrent_tasks, changed_by
       ) VALUES (
-        ${projectId}::uuid, ${created.id}::uuid, 1, ${created.goal_text}, ${maxDispatch}, ${actor}
+        ${projectId}::uuid, ${created.id}::uuid, 1, ${created.goal_text}, ${maxConcurrentTasks}, ${actor}
       )`;
 
     await notifyProjectGoalAutopilotInTx(tx, {

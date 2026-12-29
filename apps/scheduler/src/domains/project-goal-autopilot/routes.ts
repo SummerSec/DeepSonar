@@ -85,7 +85,7 @@ export function registerProjectGoalAutopilotRoutes(app: FastifyInstance): void {
         after: {
           round_number: round.round_number,
           revision: round.revision,
-          max_dispatch_per_wake: round.max_dispatch_per_wake,
+          max_concurrent_tasks: round.max_concurrent_tasks,
           status: round.status,
           autopilot_enabled: round.autopilot_enabled,
         },
@@ -119,7 +119,7 @@ export function registerProjectGoalAutopilotRoutes(app: FastifyInstance): void {
         after: {
           round_number: round.round_number,
           revision: round.revision,
-          max_dispatch_per_wake: round.max_dispatch_per_wake,
+          max_concurrent_tasks: round.max_concurrent_tasks,
           status: round.status,
           autopilot_enabled: round.autopilot_enabled,
         },
