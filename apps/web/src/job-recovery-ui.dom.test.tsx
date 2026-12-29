@@ -262,6 +262,8 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       await mount();
       assert.match(recoverySummary(), /尚未取得外部效果对账投影/);
       assert.doesNotMatch(recoverySummary(), /可申请恢复/);
+      assert.equal(recoveryButtons().length, 0);
+      assert.doesNotMatch(dom.window.document.body.textContent!, /旧快照重跑|当前配置重跑|使用原配置重新执行|使用当前配置重新执行/);
       detail.effect_reconciliation = { blocking_effects: [], usage_awaiting_verification: [] };
       const authoritativeSplit = splitJobUnsettledEffects({
         ...detail,

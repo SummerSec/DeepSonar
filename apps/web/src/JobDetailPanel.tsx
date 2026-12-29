@@ -378,7 +378,8 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
     : { actions: [], repair: null };
   const allowJobRetry = terminalAllowed && detail?.job.execution_state?.authority === "scheduler"
     && detail.job.execution_state.status === detail.job.status
-    && detail.job.execution_state.allowed_actions.includes("request_recovery") === true;
+    && detail.job.execution_state.allowed_actions.includes("request_recovery") === true
+    && splitJobUnsettledEffects(detail).projection_available;
   const archivedBlocks = useMemo(() => recordsToStreamBlocks(stream), [stream]);
 
   const loadMoreStream = async () => {
