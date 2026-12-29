@@ -165,6 +165,7 @@ export function startSequentialPolling(
     if (stopped) return;
     if (inFlight && triggerOptions?.preempt) {
       pendingTrigger = false;
+      pendingVisibilityRefresh = false;
       clearTimer();
       runToken += 1;
       const staleController = activeController;

@@ -188,6 +188,31 @@ test("startSequentialPolling enforces single-flight, aborts on stop, stops on fa
     assert.equal(capturedSignal.aborted, true, "stop() 必须中止在途 AbortSignal");
     assert.equal(isAbortError(new env.dom.window.DOMException("aborted", "AbortError")), true);
     assert.equal(isAbortError(new Error("normal error"), capturedSignal), true);
+
+    // 首轮在途期间 后台 → 前台 后立即 preempt，替代请求结束后不得再消费旧的可见性补刷
+    const preemptCalls: Array<{ signal: AbortSignal; d: ReturnType<typeof deferred<void>> }> = [];
+    hidden = false;
+    const stop3 = startSequentialPolling(async (signal) => {
+      const d = deferred<void>();
+      preemptCalls.push({ signal, d });
+      await d.promise;
+    }, 60_000);
+    await Promise.resolve();
+    assert.equal(preemptCalls.length, 1);
+    hidden = true;
+    env.dom.window.document.dispatchEvent(new env.dom.window.Event("visibilitychange"));
+    hidden = false;
+    env.dom.window.document.dispatchEvent(new env.dom.window.Event("visibilitychange"));
+    stop3.trigger({ preempt: true });
+    await Promise.resolve();
+    assert.equal(preemptCalls.length, 2);
+    assert.equal(preemptCalls[0]!.signal.aborted, true);
+    preemptCalls[1]!.d.resolve(undefined);
+    await new Promise((r) => setTimeout(r, 0));
+    preemptCalls[0]!.d.resolve(undefined);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(preemptCalls.length, 2, "preempt 抢占后不得再消费旧的可见性补刷");
+    stop3();
   } finally {
     timers.restore();
     env.restore();
