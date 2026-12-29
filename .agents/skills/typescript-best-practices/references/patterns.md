@@ -305,23 +305,13 @@ function renderChecks(s: Pick<ChecksMessage, "totalCount" | "checks">) {
 ## 对象参数（Object args）
 
 ```ts
-// 避免：两个参数对调后仍可通过编译。
-openFile(uri, {
-  startLineNumber: 10,
-  startColumn: 1,
-  endLineNumber: 10,
-  endColumn: 1,
-});
+// 避免：两个 number 位置参数对调后仍可通过编译。
+setCursorPosition(10, 1);
 
 // 推荐：与参数顺序无关，含义自解释。
-openFile({
-  uri,
-  selection: {
-    startLineNumber: 10,
-    startColumn: 1,
-    endLineNumber: 10,
-    endColumn: 1,
-  },
+setCursorPosition({
+  line: 10,
+  column: 1,
 });
 ```
 
