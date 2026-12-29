@@ -10,11 +10,15 @@ export {
 } from "./worker.js";
 export {
   evaluateProjectGoalAutopilot,
+  evaluateWaitingHumanSelfHealEligibility,
   onGoalDispatcherJobTerminal,
   type EvaluateAutopilotResult,
+  type WaitingHumanSelfHealEligibility,
+  type WaitingHumanSelfHealIneligibleReason,
 } from "./evaluator.js";
 export {
   executeAgentProposeNextTasks,
+  executeAgentSupersedeBlockedTask,
   executeAgentEnterIdleSleep,
 } from "./runtime-bridge.js";
 export {
@@ -33,6 +37,7 @@ export {
   startNextGoalRound,
   updateProjectGoalState,
   createProjectGoalMessage,
+  type WaitingHumanTaskDetail,
 } from "./store.js";
 export {
   GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_THRESHOLD,

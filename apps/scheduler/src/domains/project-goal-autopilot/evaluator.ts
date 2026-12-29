@@ -13,16 +13,23 @@
 
 import {
   GOAL_DISPATCHER_ROLE_NAME,
+  MAX_SELF_HEAL_SUPERSEDES_PER_LINEAGE,
   type AutodispatchTriggerSignal,
 } from "@deepsonar/shared-types";
-import { createJobInTransaction } from "../../core.js";
+import { createJobInTransaction, rulesForProject } from "../../core.js";
 import { sql } from "../../db.js";
 import { inc } from "../../metrics.js";
+import { CHROME_RUNTIME_IMAGE_KEYS } from "../role-runtime-snapshot/sandbox-limits.js";
+import {
+  listHubRuntimeImageCatalog,
+  PLATFORM_BASE_RUNTIME_IMAGE_KEY,
+} from "../../runtime-images.js";
 import { GOAL_DISPATCHER_SAME_ERROR_CIRCUIT_REASON_CODE } from "./circuit-breaker.js";
 import { evaluateAutopilotGate } from "./slot-model.js";
 import {
   readProjectAutopilotSnapshot,
   type ProjectAutopilotSnapshot,
+  type WaitingHumanTaskDetail,
 } from "./store.js";
 export { onGoalDispatcherJobTerminal } from "./terminal.js";
 
@@ -48,6 +55,126 @@ export {
   type GoalAutopilotConfirmedFindingItem,
   type GoalAutopilotFindingSummaryCounts,
 };
+
+export type WaitingHumanSelfHealIneligibleReason =
+  | "not_goal_autopilot_canvas"
+  | "reached_supersede_limit"
+  | "unsettled_external_effects"
+  | "no_in_scope_immutable_config_conflict";
+
+export interface WaitingHumanSelfHealEligibility {
+  self_heal_eligible: boolean;
+  can_self_heal_egress_conflict: boolean;
+  has_unbound_project_assets: boolean;
+  self_heal_hints: string[];
+  self_heal_ineligible_reason: WaitingHumanSelfHealIneligibleReason | null;
+}
+
+export function evaluateWaitingHumanSelfHealEligibility(input: {
+  detail: WaitingHumanTaskDetail;
+  projectAllowEgress: boolean;
+  activeSharedAssetVersionIds: readonly string[];
+}): WaitingHumanSelfHealEligibility {
+  const { detail, projectAllowEgress, activeSharedAssetVersionIds } = input;
+  const boundSet = new Set(detail.bound_shared_asset_version_ids);
+  const canSelfHealEgressConflict = projectAllowEgress && detail.frozen_allow_egress === false;
+  const hasUnboundProjectAssets = activeSharedAssetVersionIds.some((id) => !boundSet.has(id));
+  const hints: string[] = [];
+
+  if (!detail.dispatched_by_goal_autopilot) {
+    return {
+      self_heal_eligible: false,
+      can_self_heal_egress_conflict: false,
+      has_unbound_project_assets: hasUnboundProjectAssets,
+      self_heal_hints: hints,
+      self_heal_ineligible_reason: "not_goal_autopilot_canvas",
+    };
+  }
+  if (detail.supersede_count >= MAX_SELF_HEAL_SUPERSEDES_PER_LINEAGE) {
+    return {
+      self_heal_eligible: false,
+      can_self_heal_egress_conflict: canSelfHealEgressConflict,
+      has_unbound_project_assets: hasUnboundProjectAssets,
+      self_heal_hints: ["已达到单条任务自愈替换上限，必须交由人工处理。"],
+      self_heal_ineligible_reason: "reached_supersede_limit",
+    };
+  }
+  if (detail.has_unsettled_effects) {
+    return {
+      self_heal_eligible: false,
+      can_self_heal_egress_conflict: canSelfHealEgressConflict,
+      has_unbound_project_assets: hasUnboundProjectAssets,
+      self_heal_hints: ["画布存在未决外部效果（effect_pending/unknown），严禁自动替换或重放。"],
+      self_heal_ineligible_reason: "unsettled_external_effects",
+    };
+  }
+
+  if (canSelfHealEgressConflict) {
+    hints.push("项目规则允许出网，但该画布创建时被冻结为 allow_egress=false；若因禁用出网锁死，可调用 supersede_blocked_task(conflict_kind=\"egress_disabled_conflict\") 替换。");
+  }
+  if (hasUnboundProjectAssets) {
+    hints.push("项目中存在未挂载到该画布入口 Job 的活跃共享资产；若因漏挂材料阻塞，可调用 supersede_blocked_task(conflict_kind=\"missing_shared_asset_binding\") 替换。");
+  }
+
+  if (!canSelfHealEgressConflict && !hasUnboundProjectAssets) {
+    return {
+      self_heal_eligible: false,
+      can_self_heal_egress_conflict: false,
+      has_unbound_project_assets: false,
+      self_heal_hints: hints,
+      self_heal_ineligible_reason: "no_in_scope_immutable_config_conflict",
+    };
+  }
+
+  return {
+    self_heal_eligible: true,
+    can_self_heal_egress_conflict: canSelfHealEgressConflict,
+    has_unbound_project_assets: hasUnboundProjectAssets,
+    self_heal_hints: hints,
+    self_heal_ineligible_reason: null,
+  };
+}
+
+async function listActiveProjectSharedAssetVersionIds(
+  db: typeof sql,
+  projectId: string,
+): Promise<string[]> {
+  try {
+    const rows = await db<Array<{ version_id: string }>>`
+      SELECT v.id::text AS version_id
+      FROM shared_assets a
+      JOIN shared_asset_versions v ON v.asset_id = a.id AND v.version = a.current_version
+      WHERE a.project_id = ${projectId}::uuid
+        AND a.scope_type = 'project'
+        AND a.status = 'active'
+      ORDER BY v.created_at DESC
+      LIMIT 20`;
+    return rows.map((r) => r.version_id).filter((id): id is string => typeof id === "string" && id.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+async function snapshotHasSelfHealCandidate(
+  db: typeof sql,
+  snapshot: ProjectAutopilotSnapshot,
+  triggerSignal: AutodispatchTriggerSignal,
+): Promise<boolean> {
+  if (triggerSignal !== "task_blocked") return false;
+  const details = snapshot.waitingHumanDetails;
+  if (!details || details.length === 0) return false;
+  if (!details.some((d) => d.dispatched_by_goal_autopilot)) return false;
+  const projectAllowEgress = typeof snapshot.projectAllowEgress === "boolean"
+    ? snapshot.projectAllowEgress
+    : await rulesForProject(db, snapshot.projectId).then((r) => Boolean(r.allowEgress)).catch(() => false);
+  const activeAssetVersionIds = await listActiveProjectSharedAssetVersionIds(db, snapshot.projectId);
+  return details.some((detail) =>
+    evaluateWaitingHumanSelfHealEligibility({
+      detail,
+      projectAllowEgress,
+      activeSharedAssetVersionIds: activeAssetVersionIds,
+    }).self_heal_eligible);
+}
 
 export async function buildBoundedProjectSummary(
   db: typeof sql,
@@ -76,6 +203,46 @@ export async function buildBoundedProjectSummary(
     ORDER BY v.created_at DESC
     LIMIT 20`;
 
+  const projectAllowEgress = typeof snapshot.projectAllowEgress === "boolean"
+    ? snapshot.projectAllowEgress
+    : await rulesForProject(db, snapshot.projectId).then((r) => Boolean(r.allowEgress)).catch(() => false);
+
+  const availableRuntimeImages = await listHubRuntimeImageCatalog(db, snapshot.projectId)
+    .then((entries) => entries.slice(0, 20).map((img) => ({
+      image_key: img.image_key,
+      name: img.name,
+      readiness: img.readiness,
+      requires_egress: CHROME_RUNTIME_IMAGE_KEYS.has(img.image_key),
+    })))
+    .catch(() => []);
+
+  const activeAssetVersionIds = recentAssets
+    .map((a) => a.version_id)
+    .filter((id): id is string => typeof id === "string" && id.length > 0);
+
+  const waitingHumanTasks = snapshot.waitingHumanDetails
+    ? snapshot.waitingHumanDetails.slice(0, 10).map((detail) => {
+        const eligibility = evaluateWaitingHumanSelfHealEligibility({
+          detail,
+          projectAllowEgress,
+          activeSharedAssetVersionIds: activeAssetVersionIds,
+        });
+        return {
+          canvas_id: detail.canvas_id,
+          title: detail.title,
+          reason: detail.reason,
+          subject: detail.subject,
+          dispatched_by_goal_autopilot: detail.dispatched_by_goal_autopilot,
+          frozen_allow_egress: detail.frozen_allow_egress,
+          supersede_count: detail.supersede_count,
+          supersede_limit: MAX_SELF_HEAL_SUPERSEDES_PER_LINEAGE,
+          bound_shared_asset_version_ids: detail.bound_shared_asset_version_ids,
+          has_unsettled_effects: detail.has_unsettled_effects,
+          ...eligibility,
+        };
+      })
+    : snapshot.waitingHumanTasks.slice(0, 10);
+
   const canvases = snapshot.classifiedCanvases.slice(0, 30).map(({ canvas, classification }) => ({
     canvas_id: canvas.id,
     title: canvas.title,
@@ -90,9 +257,17 @@ export async function buildBoundedProjectSummary(
   return {
     project_id: snapshot.projectId,
     project_name: snapshot.projectName,
+    project_runtime_policy: {
+      allow_egress: projectAllowEgress,
+      default_runtime_image_key: PLATFORM_BASE_RUNTIME_IMAGE_KEY,
+      runtime_images_preinstall_target_source: false,
+      egress_required_image_keys: Array.from(CHROME_RUNTIME_IMAGE_KEYS),
+      available_runtime_images: availableRuntimeImages,
+      allow_egress_guidance: `省略 allow_egress 时继承项目规则（allow_egress=${projectAllowEgress}）；该属性在画布创建时永久冻结不可中途补开。显式设为 false 会禁用 requires_egress=true 的专用镜像，且在无本地源码/共享资产/工作区快照时锁死画布。`,
+    },
     slots: snapshot.slots,
     canvases,
-    waiting_human_tasks: snapshot.waitingHumanTasks.slice(0, 10),
+    waiting_human_tasks: waitingHumanTasks,
     goal_messages: snapshot.currentRoundMessages
       .slice(0, 10)
       .reverse()
@@ -134,6 +309,7 @@ export async function evaluateProjectGoalAutopilot(
     return { action: "skipped", reason: "no_round" };
   }
 
+  const preHasSelfHealCandidate = await snapshotHasSelfHealCandidate(db, preSnapshot, triggerSignal);
   const preGate = evaluateAutopilotGate({
     projectActive: preSnapshot.projectActive,
     round: preSnapshot.currentRound,
@@ -142,6 +318,7 @@ export async function evaluateProjectGoalAutopilot(
     occupiedSlots: preSnapshot.slots.occupied_slots,
     stateFingerprint: preSnapshot.stateFingerprint,
     triggerSignal,
+    hasSelfHealCandidate: preHasSelfHealCandidate,
     lastDecisionAtMs: preSnapshot.lastDecisionAtMs,
     recentDecisions: preSnapshot.decisions,
   });
@@ -160,6 +337,7 @@ export async function evaluateProjectGoalAutopilot(
     }
 
     const round = snapshot.currentRound;
+    const hasSelfHealCandidate = await snapshotHasSelfHealCandidate(tx, snapshot, triggerSignal);
     const gate = evaluateAutopilotGate({
       projectActive: snapshot.projectActive,
       round,
@@ -168,6 +346,7 @@ export async function evaluateProjectGoalAutopilot(
       occupiedSlots: snapshot.slots.occupied_slots,
       stateFingerprint: snapshot.stateFingerprint,
       triggerSignal,
+      hasSelfHealCandidate,
       lastDecisionAtMs: snapshot.lastDecisionAtMs,
       recentDecisions: snapshot.decisions,
     });
