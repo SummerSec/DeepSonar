@@ -1721,11 +1721,9 @@ if (!testDatabaseUrl) {
         }): Promise<{ id: string }> => {
           const reqId = randomUUID();
           const reqEventId = `evt-${randomUUID()}`;
-          const attemptId = randomUUID();
           const payload = { reason: opts.reason, subject: opts.subject };
-          await sql`
-            INSERT INTO job_attempts (id, job_id, attempt_no, status)
-            VALUES (${attemptId}::uuid, ${opts.jobId}::uuid, 1, 'active')`;
+          const attempt = await jobAttempts.createAttempt(sql, opts.jobId);
+          const attemptId = String(attempt.id);
           await sql`
             INSERT INTO events (job_id, event_id, job_seq, attempt_id, type, payload_json)
             VALUES (
