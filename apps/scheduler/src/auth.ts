@@ -114,6 +114,7 @@ const ROUTE_SCOPES: Record<string, string> = {
   "POST /device-leases/:id/release": "admin",
   "GET /dashboard/ops": "projects:read",
   "GET /dashboard/usage": "projects:read",
+  "GET /dashboard/summary-audit": "projects:read",
   "GET /dashboard/quality": "projects:read",
   "GET /dashboard/quality/replay": "projects:read",
   "GET /projects/:id/quality": "projects:read",

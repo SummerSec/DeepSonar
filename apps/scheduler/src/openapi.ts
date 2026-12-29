@@ -1114,6 +1114,26 @@ const OPS: Op[] = [
   },
   {
     method: "get",
+    path: "/dashboard/summary-audit",
+    summary: "项目状态摘要审计",
+    description:
+      "只读核对 goal_dispatcher 历史记录中的请求输入规模（dispatched_prompt）、摘要实际大小（project_summary）、模型提供方输入用量与不可取得数据（未知不显示为零），以及截断、遗漏、陈旧与失败标识；提供方费用未记录时恒为 unavailable。原始审计历史保持不变，不返回原始摘要正文、提示词或凭据。仅 projects:read 时 run_details_visible=false 且 runs 为空；另有 tasks:read 才返回单次运行元数据。period=day|week|month 按北京时间，自定义 from/to 最长 366 天。可选 project_id，项目级 token 仅看到本项目。",
+    scope: "projects:read",
+    tags: ["Dashboard"],
+    query: {
+      period: { type: "string", enum: ["day", "week", "month", "custom"] },
+      from: { type: "string", description: "自定义起点：YYYY-MM-DD（上海日历日）或 ISO 时刻" },
+      to: { type: "string", description: "自定义终点：YYYY-MM-DD（含当日）或 ISO 时刻" },
+      project_id: { type: "string", format: "uuid" },
+    },
+    responses: {
+      "200": { description: "状态摘要审计聚合" },
+      "400": { description: "period 或自定义时间范围非法" },
+      "403": { description: "项目范围不匹配或缺少 projects:read" },
+    },
+  },
+  {
+    method: "get",
     path: "/dashboard/quality",
     summary: "质量指标（#445 Phase 1）",
     description:
