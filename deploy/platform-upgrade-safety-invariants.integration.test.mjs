@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {createRequire} from 'node:module';
 import {fileURLToPath, pathToFileURL} from 'node:url';
-import {maintenanceHostAdapter, validatePeriodicBackupServiceConfig} from './platform-upgrade-maintenance-host.mjs';
+import {buildActivateGenerationSql, maintenanceHostAdapter, validatePeriodicBackupServiceConfig} from './platform-upgrade-maintenance-host.mjs';
 import {durablePrivateWrite} from './platform-upgrade-maintenance-transport.mjs';
 import {runMaintenanceUpgrade} from './platform-upgrade-maintenance.mjs';
 import {readSourceActivation, resumeRollback} from './platform-upgrade-maintenance-recovery.mjs';
@@ -361,18 +361,11 @@ test('#1977 critical-step crash injection (configurePreparing, activate, verifyA
           return {status: 'inactive', generation: state.generation};
         },
         activate: async state => {
-          await db.unsafe(`BEGIN;
-SELECT id FROM platform_upgrade_state WHERE id='global' FOR UPDATE;
-UPDATE global_settings SET claims_paused=false,claims_pause_reason=NULL,claims_pause_note=NULL,claims_paused_by=NULL,claims_paused_at=NULL WHERE id='global';
-UPDATE platform_upgrade_state SET phase='active' WHERE id='global';
-INSERT INTO audit_logs (actor_type,actor_id,action,resource_type,resource_id,before_json,after_json,result)
-SELECT 'system','platform_upgrade_host','platform.upgrade.activate','platform_upgrade','${state.generation}',
-  jsonb_build_object('phase','preparing','paused',true),
-  jsonb_build_object('phase','active','paused',false,'generation','${state.generation}','target_version','${targetVersion}','runtime_role','${runtimeRole}'),
-  'ok'
-WHERE to_regclass('public.audit_logs') IS NOT NULL
-  AND NOT EXISTS (SELECT 1 FROM audit_logs WHERE action='platform.upgrade.activate' AND resource_type='platform_upgrade' AND resource_id='${state.generation}');
-COMMIT;`).simple();
+          await db.unsafe(buildActivateGenerationSql({
+            generation: state.generation,
+            runtimeRole,
+            targetVersion,
+          })).simple();
           currentVersion = targetVersion;
           currentReady = true;
           if (crashStep === 'activate' && !crashedOnce) {
@@ -549,4 +542,69 @@ COMMIT;`).simple();
       });
     });
   }
+});
+
+test('#1977 real activate SQL (buildActivateGenerationSql) is idempotent with audit_logs present and succeeds when audit_logs is absent on PG16', {
+  skip: !TEST_DB_URL,
+  timeout: 60_000,
+}, async t => {
+  // (a) With public.audit_logs present: same-generation activation + retry writes exactly 1 JSONB object row.
+  await t.test('with public.audit_logs present', async sub => {
+    const {db} = await createIsolatedSchemaDatabase(sub);
+    const generation = randomUUID();
+    const runtimeRole = 'ds_runtime_aud_present';
+    const targetVersion = '2.0.0';
+    await db`UPDATE global_settings SET claims_paused = true, claims_pause_reason = 'platform_upgrade', claims_paused_by = 'inv1977', claims_paused_at = now() WHERE id = 'global'`;
+    await db`
+      UPDATE platform_upgrade_state
+      SET phase = 'preparing', generation = ${generation}, runtime_role = ${runtimeRole},
+          target_version = ${targetVersion}, worker_generation_token_hash = ${'c'.repeat(64)}
+      WHERE id = 'global'
+    `;
+    const sqlText = buildActivateGenerationSql({generation, runtimeRole, targetVersion});
+    await db.unsafe(sqlText).simple();
+
+    // Simulate same-generation re-entry after resetting phase back to preparing to verify NOT EXISTS idempotency.
+    await db`UPDATE platform_upgrade_state SET phase = 'preparing' WHERE id = 'global'`;
+    await db.unsafe(sqlText).simple();
+
+    const rows = await db`
+      SELECT action, resource_type, resource_id, result,
+             jsonb_typeof(before_json) AS before_type, jsonb_typeof(after_json) AS after_type
+      FROM audit_logs
+      WHERE action = 'platform.upgrade.activate'
+        AND resource_type = 'platform_upgrade'
+        AND resource_id = ${generation}
+    `;
+    assert.equal(rows.length, 1, 'same-generation retry must keep exactly 1 idempotent audit_logs row');
+    assert.equal(rows[0].before_type, 'object');
+    assert.equal(rows[0].after_type, 'object');
+    assert.equal(rows[0].result, 'ok');
+    const [gs] = await db`SELECT claims_paused FROM global_settings WHERE id = 'global'`;
+    assert.equal(gs.claims_paused, false);
+  });
+
+  // (b) Without public.audit_logs: completes cleanly without parse-time relation error.
+  await t.test('without public.audit_logs', async sub => {
+    const {db} = await createIsolatedSchemaDatabase(sub);
+    await db.unsafe('DROP TABLE audit_logs');
+    const generation = randomUUID();
+    const runtimeRole = 'ds_runtime_aud_absent';
+    const targetVersion = '2.0.0';
+    await db`UPDATE global_settings SET claims_paused = true, claims_pause_reason = 'platform_upgrade', claims_paused_by = 'inv1977', claims_paused_at = now() WHERE id = 'global'`;
+    await db`
+      UPDATE platform_upgrade_state
+      SET phase = 'preparing', generation = ${generation}, runtime_role = ${runtimeRole},
+          target_version = ${targetVersion}, worker_generation_token_hash = ${'d'.repeat(64)}
+      WHERE id = 'global'
+    `;
+    const sqlText = buildActivateGenerationSql({generation, runtimeRole, targetVersion});
+    await db.unsafe(sqlText).simple();
+
+    const [gs] = await db`SELECT claims_paused FROM global_settings WHERE id = 'global'`;
+    assert.equal(gs.claims_paused, false);
+    const [upg] = await db`SELECT phase, generation FROM platform_upgrade_state WHERE id = 'global'`;
+    assert.equal(upg.phase, 'active');
+    assert.equal(upg.generation, generation);
+  });
 });

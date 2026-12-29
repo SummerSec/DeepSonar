@@ -127,6 +127,20 @@ export function validatePeriodicBackupServiceConfig(composeConfig, expectedIdent
   return {configured: true, blocking_errors};
 }
 
+/**
+ * Atomic candidate activation SQL shared by `maintenanceHostAdapter.activate()`
+ * and PG16 integration tests (#1977). Guards `audit_logs` via PL/pgSQL `EXECUTE`
+ * so minimal DBs without `public.audit_logs` never fail at parse time.
+ */
+export function buildActivateGenerationSql({generation, runtimeRole, targetVersion}) {
+  return `BEGIN; SELECT id FROM platform_upgrade_state WHERE id='global' FOR UPDATE;
+DO $$BEGIN IF NOT EXISTS(SELECT 1 FROM platform_upgrade_state WHERE id='global' AND phase='preparing' AND generation=${literal(generation)} AND runtime_role=${literal(runtimeRole)} AND target_version=${literal(targetVersion)}) THEN RAISE EXCEPTION 'generation mismatch'; END IF; END$$;
+UPDATE global_settings SET claims_paused=false,claims_pause_reason=NULL,claims_pause_note=NULL,claims_paused_by=NULL,claims_paused_at=NULL WHERE id='global';
+UPDATE platform_upgrade_state SET phase='active' WHERE id='global';
+DO $aud$BEGIN IF to_regclass('public.audit_logs') IS NOT NULL THEN EXECUTE 'INSERT INTO audit_logs (actor_type,actor_id,action,resource_type,resource_id,before_json,after_json,result) SELECT ''system'',''platform_upgrade_host'',''platform.upgrade.activate'',''platform_upgrade'',$1,jsonb_build_object(''phase'',''preparing'',''paused'',true),jsonb_build_object(''phase'',''active'',''paused'',false,''generation'',$1,''target_version'',$2,''runtime_role'',$3),''ok'' WHERE NOT EXISTS (SELECT 1 FROM audit_logs WHERE action=''platform.upgrade.activate'' AND resource_type=''platform_upgrade'' AND resource_id=$1)' USING ${literal(generation)},${literal(targetVersion)},${literal(runtimeRole)}; END IF; END$aud$;
+COMMIT; SELECT true;`;
+}
+
 export function maintenanceHostAdapter(options = {}) {
   const root = resolve(options.directory ?? dirname(fileURLToPath(import.meta.url)));
   const recovery = resolve(root, '.upgrade'), envPath = resolve(root, '.env');
@@ -754,12 +768,14 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
     },
     async activate(state) {
       const saved = await secrets(state); await adapter.verifyPreparing(state);
-      const activated = await adminScalar(state, {database: saved.candidateDatabase, sql: `BEGIN; SELECT id FROM platform_upgrade_state WHERE id='global' FOR UPDATE;
-DO $$BEGIN IF NOT EXISTS(SELECT 1 FROM platform_upgrade_state WHERE id='global' AND phase='preparing' AND generation=${literal(state.generation)} AND runtime_role=${literal(saved.runtime.role)} AND target_version=${literal(state.target.version)}) THEN RAISE EXCEPTION 'generation mismatch'; END IF; END$$;
-UPDATE global_settings SET claims_paused=false,claims_pause_reason=NULL,claims_pause_note=NULL,claims_paused_by=NULL,claims_paused_at=NULL WHERE id='global';
-UPDATE platform_upgrade_state SET phase='active' WHERE id='global';
-DO $aud$BEGIN IF to_regclass('public.audit_logs') IS NOT NULL THEN EXECUTE 'INSERT INTO audit_logs (actor_type,actor_id,action,resource_type,resource_id,before_json,after_json,result) SELECT ''system'',''platform_upgrade_host'',''platform.upgrade.activate'',''platform_upgrade'',$1,jsonb_build_object(''phase'',''preparing'',''paused'',true),jsonb_build_object(''phase'',''active'',''paused'',false,''generation'',$1,''target_version'',$2,''runtime_role'',$3),''ok'' WHERE NOT EXISTS (SELECT 1 FROM audit_logs WHERE action=''platform.upgrade.activate'' AND resource_type=''platform_upgrade'' AND resource_id=$1)' USING ${literal(state.generation)},${literal(state.target.version)},${literal(saved.runtime.role)}; END IF; END$aud$;
-COMMIT; SELECT true;`});
+      const activated = await adminScalar(state, {
+        database: saved.candidateDatabase,
+        sql: buildActivateGenerationSql({
+          generation: state.generation,
+          runtimeRole: saved.runtime.role,
+          targetVersion: state.target.version,
+        }),
+      });
       if (activated !== true) throw new Error('activation response invalid');
       return {active: true, generation: state.generation, receipt_id: state.generation};
     },
