@@ -15,7 +15,10 @@ import {
 import { sql } from "../../db.js";
 import { asSqlExecutor } from "../../db-types.js";
 import { parseListTimeRange } from "../../list-time-range.js";
-import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
+import {
+  drainBlockingEffectConditionSql,
+  projectionBlockingEffectConditionSql,
+} from "../job-attempt/effect-status-predicates.js";
 import { page, pageLimit, parseBoundedLimit } from "../../pagination.js";
 import { buildCanvasDelta, cursorGap, parseCanvasRevision } from "../../canvas-delta.js";
 import { parseCanvasBroadcastLimit } from "./broadcast-contract.js";
@@ -182,7 +185,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
               OR EXISTS (SELECT 1 FROM job_attempts a JOIN job_attempt_effects e ON e.attempt_id = a.id
                 LEFT JOIN job_usage_ledger l
                   ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
-                WHERE a.job_id = j.id AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(sql)})))
+                WHERE a.job_id = j.id AND ${drainBlockingEffectConditionSql(sql)})
             )
           )
       )`;
@@ -231,7 +234,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         wait_counts.open_human_request_count,
         wait_counts.answered_human_resume_count,
         wait_counts.platform_recovery_wait_count,
-        -- 仅检测已离开活跃执行或结果未知（非「待核实网关用量」）的外部操作。
+        -- 仅检测非活跃在途或结果未知（非「待核实网关用量」）的外部操作。
         EXISTS (
           SELECT 1 FROM jobs j
           JOIN job_attempts a ON a.job_id = j.id
@@ -239,15 +242,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           LEFT JOIN job_usage_ledger l
             ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
           WHERE j.canvas_id = c.id
-            AND (
-              (e.status = 'effect_pending'
-                AND (
-                  j.status NOT IN ('pending','claimed','provisioning','running','waiting_human')
-                  OR a.status <> 'active'
-                  OR a.finished_at IS NOT NULL
-                ))
-              OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(sql)})
-            )
+            AND ${projectionBlockingEffectConditionSql(sql)}
         ) AS has_unsettled_effect,
         lj.last_job_id, lj.last_job_status, lj.last_job_priority, lj.last_job_at,
         finished.last_terminal_job_id, finished.last_terminal_job_status
@@ -333,7 +328,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         wait_counts.open_human_request_count,
         wait_counts.answered_human_resume_count,
         wait_counts.platform_recovery_wait_count,
-        -- 仅检测已离开活跃执行或结果未知（非「待核实网关用量」）的外部操作。
+        -- 仅检测非活跃在途或结果未知（非「待核实网关用量」）的外部操作。
         EXISTS (
           SELECT 1 FROM jobs j
           JOIN job_attempts a ON a.job_id = j.id
@@ -341,15 +336,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           LEFT JOIN job_usage_ledger l
             ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
           WHERE j.canvas_id = c.id
-            AND (
-              (e.status = 'effect_pending'
-                AND (
-                  j.status NOT IN ('pending','claimed','provisioning','running','waiting_human')
-                  OR a.status <> 'active'
-                  OR a.finished_at IS NOT NULL
-                ))
-              OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(sql)})
-            )
+            AND ${projectionBlockingEffectConditionSql(sql)}
         ) AS has_unsettled_effect,
         lj.last_job_id, lj.last_job_status,
         (SELECT n.status FROM canvas_nodes n

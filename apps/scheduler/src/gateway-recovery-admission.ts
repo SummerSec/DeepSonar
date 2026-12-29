@@ -1,4 +1,8 @@
 import type { sql } from "./db.js";
+import {
+  gatewayRecoveryUnresolvedEffectConditionSql,
+  strictUnsettledEffectConditionSql,
+} from "./domains/job-attempt/effect-status-predicates.js";
 import { readNoEffectReceipt } from "./gateway-admission-receipt.js";
 import { GatewayWorkloadPolicyError, type GatewayWorkload } from "./gateway-om-budget.js";
 import { GATEWAY_MODEL_RECOVERY_LIMIT } from "./runtime-knobs.js";
@@ -59,10 +63,10 @@ async function hasUnresolvedJobEffects(
   attemptId?: string | null,
 ): Promise<boolean> {
   const [unresolved] = attemptId
-    ? await db`SELECT effect_id FROM job_attempt_effects WHERE job_id=${jobId}
-      AND (status='unknown' OR (status='effect_pending' AND NOT (effect_kind IN ('agent_run', 'agent_resume') AND attempt_id=${attemptId}))) LIMIT 1`
-    : await db`SELECT effect_id FROM job_attempt_effects WHERE job_id=${jobId}
-      AND status IN ('unknown', 'effect_pending') LIMIT 1`;
+    ? await db`SELECT e.effect_id FROM job_attempt_effects e WHERE e.job_id=${jobId}
+      AND ${gatewayRecoveryUnresolvedEffectConditionSql(db, attemptId)} LIMIT 1`
+    : await db`SELECT e.effect_id FROM job_attempt_effects e WHERE e.job_id=${jobId}
+      AND ${strictUnsettledEffectConditionSql(db)} LIMIT 1`;
   return Boolean(unresolved);
 }
 

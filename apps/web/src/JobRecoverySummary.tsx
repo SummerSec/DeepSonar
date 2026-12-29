@@ -29,12 +29,15 @@ function nextStep(detail: JobDetail, allowJobRetry: boolean) {
   const { job } = detail;
   const state = job.execution_state?.authority === "scheduler" && job.execution_state.status === job.status
     ? job.execution_state : null;
-  const { blocking_effects, usage_awaiting_verification } = splitJobUnsettledEffects(detail);
+  const { blocking_effects, usage_awaiting_verification, projection_available } = splitJobUnsettledEffects(detail);
+  if (job.status === "cancelled") return "本次执行不能继续。任务负责人可在事件中核对取消记录。";
+  if (!state) return "缺少与本次运行状态一致的调度器记录，请管理员核对后再判断能否恢复。";
+  if (!projection_available) {
+    return "尚未取得外部效果对账投影，请管理员核对执行回执后再判断能否恢复。";
+  }
   if (blocking_effects.length) {
     return "外部操作结果尚未确认。请管理员先核对执行回执，避免重复操作。";
   }
-  if (job.status === "cancelled") return "本次执行不能继续。任务负责人可在事件中核对取消记录。";
-  if (!state) return "缺少与本次运行状态一致的调度器记录，请管理员核对后再判断能否恢复。";
   if (state.accepted_terminal === "done" || state.allowed_actions.includes("wait_for_settlement")) {
     return "平台已收到完成回执，请等待结算。任务进度以任务总览为准。";
   }

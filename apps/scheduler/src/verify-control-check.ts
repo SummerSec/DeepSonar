@@ -18,6 +18,7 @@ import {
   type VerificationControlCheckOutcome,
 } from "@deepsonar/shared-types";
 import type { sql } from "./db.js";
+import { strictUnsettledEffectConditionSql } from "./domains/job-attempt/effect-status-predicates.js";
 import type { EvidenceReadBudget } from "./domains/plan-protocol/criterion-evidence.js";
 import { inspectFactRetainedEvidence, type FactRetainedEvidenceInspection } from "./fact-evidence-retained.js";
 import { evaluateDeclaredDigest } from "./verify-evidence-chain.js";
@@ -855,7 +856,7 @@ export async function loadFactDetailControlCheckDiagnosis(
            art.source_operation,
            f.job_id AS finding_origin_job_id,
            f.raw_json->'verification_state'->>'subject_revision' AS frozen_subject_revision,
-           EXISTS(SELECT 1 FROM job_attempt_effects x WHERE x.job_id = j.id AND x.status IN ('unknown','effect_pending')) AS unsafe_effect
+           EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id = j.id AND ${strictUnsettledEffectConditionSql(db)}) AS unsafe_effect
     FROM canvas_nodes n
     JOIN jobs j ON j.id = n.job_id
     LEFT JOIN artifacts art ON art.id::text = n.body_json->>'artifact_id' AND art.node_id = n.id

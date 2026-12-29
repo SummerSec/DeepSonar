@@ -119,14 +119,24 @@ const toEvidence = (row: EvidenceRow): EffectEvidence => ({
   canvasDeliveryDelivered: row.canvas_delivery_delivered === null || row.canvas_delivery_delivered === undefined ? null : row.canvas_delivery_delivered === true,
 });
 
+export type ReconcileSettlementState = "all_settled" | "unblocked_awaiting_usage" | "blocked_undecided";
+
 export interface ReconcileResult {
   readonly ok: boolean;
   readonly action: ReconcileAction;
   readonly applied: number;
   readonly remaining_unknown: number;
-  readonly usage_awaiting_verification_count?: number;
-  readonly blocking_undecided_count?: number;
+  readonly usage_awaiting_verification_count: number;
+  readonly blocking_undecided_count: number;
+  readonly backlog_clear: boolean;
+  readonly settlement_state: ReconcileSettlementState;
   readonly summary: ReconcileSummary;
+}
+
+export interface UnsettledEffectCounts {
+  readonly total: number;
+  readonly blocking: number;
+  readonly usage_awaiting_verification: number;
 }
 
 const AWAITING_USAGE_SQL_COUNT = `
@@ -148,6 +158,11 @@ async function countAwaitingUsageNonActive(db: MigrationConnection): Promise<num
   }
 }
 
+function resolveSettlementState(blockingUndecided: number, awaitingUsage: number): ReconcileSettlementState {
+  if (blockingUndecided > 0) return "blocked_undecided";
+  return awaitingUsage > 0 ? "unblocked_awaiting_usage" : "all_settled";
+}
+
 /**
  * Classify the current unknown/effect_pending backlog.
  *
@@ -161,106 +176,6 @@ export async function scanUnknownEffects(db: MigrationConnection, limit = DEFAUL
   const effects = rows.map(toEvidence);
   return { effects, summary: summarizeEvidence(effects) };
 }
-
-/**
- * Settle the provable effects and report the residue.
- *
- * Idempotency and safety:
- *   - one UPDATE per classification group, each restricted to rows still in
- *     `unknown`/`effect_pending` — a concurrent kernel settlement always wins and the
- *     statement simply matches zero rows on a re-run;
- *   - every written row records `reconciled_by` and `reconcile_operation_id`;
- *   - undecided effects are never touched, so their `unknown` status keeps blocking
- *     the upgrade until a human supplies the missing evidence.
- */
-/**
- * Job-scoped reconciliation (#874 P1-4).
- *
- * The Reaper used to fail a `waiting_human` Job for "human timeout" even when the
- * reason it never completed was an unreconciled platform effect. Before that verdict
- * the caller reconciles this Job's effects: whatever the evidence proves is settled
- * here, and the caller reports the residue explicitly instead of treating it as a
- * human problem.
- *
- * Semantics match the global runner: only `auto` classifications are settled, the
- * status guard keeps a concurrent kernel settlement authoritative, and nothing is
- * replayed.
- */
-export async function reconcileJobEffects(
-  db: MigrationConnection,
-  jobId: string,
-  operationId: string,
-): Promise<{ applied: number; remaining: number; remainingKinds: string[] }> {
-  if (typeof operationId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(operationId)) throw new Error("INVALID_RECONCILE_OPERATION_ID");
-  const rows = (await db.unsafe(JOB_EVIDENCE_QUERY(quoteLiteral(jobId)))) as EvidenceRow[];
-  const effects = rows.map(toEvidence);
-  const groups = new Map<string, { ids: string[]; classification: Extract<EffectClassification, { decision: "auto" }> }>();
-  const undecided: EffectEvidence[] = [];
-  for (const effect of effects) {
-    const classification = classifyEffect(effect);
-    if (classification.decision !== "auto") {
-      undecided.push(effect);
-      continue;
-    }
-    const key = JSON.stringify(classification.settlement);
-    const existing = groups.get(key);
-    if (existing) existing.ids.push(effect.id);
-    else groups.set(key, { ids: [effect.id], classification });
-  }
-  let applied = 0;
-  for (const { ids, classification } of groups.values()) {
-    const payload = JSON.stringify({ ...classification.settlement, reconciled_by: "reaper-pre-timeout", reconcile_operation_id: operationId });
-    const settled = (await db.unsafe(
-      `UPDATE job_attempt_effects
-          SET status = 'settled',
-              settlement_json = settlement_json || ${quoteLiteral(payload)}::jsonb,
-              settled_at = now(),
-              updated_at = now()
-        WHERE id = ANY(${quoteUuidArray(ids)}::uuid[])
-          AND status IN ('unknown', 'effect_pending')
-        RETURNING id`,
-    )) as { id: string }[];
-    applied += settled.length;
-  }
-  return {
-    applied,
-    remaining: undecided.length,
-    remainingKinds: [...new Set(undecided.map((effect) => effect.effectKind))].sort(),
-  };
-}
-
-const JOB_EVIDENCE_QUERY = (quotedJobId: string) => `
-SELECT e.id::text AS id,
-       e.effect_kind,
-       a.status AS attempt_status,
-       coalesce(j.sandbox_id, a.sandbox_id) AS sandbox_id,
-       ${SETTLED_GATEWAY_USAGE_COUNT_SQL} AS usage_rows,
-       coalesce(
-         (SELECT b.source_node_id::text FROM canvas_broadcasts b
-           WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id
-             AND b.attempt_id = e.attempt_id LIMIT 1),
-         (SELECT coalesce(m.target_node_id, m.human_node_id)::text FROM human_messages m
-           WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id
-             AND m.attempt_id = e.attempt_id LIMIT 1)
-       ) AS canvas_node_id,
-       (EXISTS (SELECT 1 FROM canvas_broadcasts b
-          WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id AND b.attempt_id = e.attempt_id)
-        OR EXISTS (SELECT 1 FROM human_messages m
-          WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id
-            AND m.attempt_id = e.attempt_id)) AS canvas_receipt_present,
-       (EXISTS (SELECT 1 FROM canvas_broadcasts b
-          WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id AND b.attempt_id = e.attempt_id
-            AND b.delivery_status = 'injected' AND b.delivered_at IS NOT NULL)
-        OR EXISTS (SELECT 1 FROM human_messages m
-          WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id
-            AND m.delivery_status IN ('injected','acknowledged') AND m.delivered_at IS NOT NULL
-            AND m.attempt_id = e.attempt_id)) AS canvas_delivery_delivered
-FROM job_attempt_effects e
-JOIN job_attempts a ON a.id = e.attempt_id
-JOIN jobs j ON j.id = e.job_id
-WHERE e.job_id = ${quotedJobId}::uuid AND e.status IN ('unknown', 'effect_pending')
-  AND a.status <> 'active'
-ORDER BY e.created_at, e.id`;
 
 /**
  * Canvas-scoped evidence-only reconciliation (#1624).
@@ -402,16 +317,37 @@ export async function settleEffectByOperator(
   return { settled: rows.length > 0, effect_id: input.effect_id, outcome: input.outcome };
 }
 
-/** Count of effects the kernel still considers unreconciled. */
-export async function countUnsettledEffects(db: MigrationConnection): Promise<number> {
+/** Count of effects the kernel still considers unreconciled, split into blocking vs awaiting-usage (#1975). */
+export async function countUnsettledEffects(db: MigrationConnection): Promise<UnsettledEffectCounts> {
   const rows = (await db.unsafe(
-    `SELECT count(*)::int AS count FROM job_attempt_effects WHERE status IN ('unknown', 'effect_pending')`,
-  )) as { count: number }[];
-  const count = Number(rows[0]?.count);
-  if (rows.length !== 1 || !Number.isSafeInteger(count) || count < 0 || rows[0]?.count == null) {
+    `SELECT count(*)::int AS total,
+            count(*) FILTER (
+              WHERE e.status = 'effect_pending'
+                 OR (e.status = 'unknown' AND NOT ${GATEWAY_USAGE_AWAITING_EXISTS_SQL})
+            )::int AS blocking
+       FROM job_attempt_effects e
+       LEFT JOIN jobs j ON j.id = e.job_id
+      WHERE e.status IN ('unknown', 'effect_pending')`,
+  )) as { total?: number | string | null; blocking?: number | string | null }[];
+  const total = Number(rows[0]?.total);
+  const blocking = Number(rows[0]?.blocking);
+  if (
+    rows.length !== 1
+    || rows[0]?.total == null
+    || rows[0]?.blocking == null
+    || !Number.isSafeInteger(total)
+    || !Number.isSafeInteger(blocking)
+    || total < 0
+    || blocking < 0
+    || blocking > total
+  ) {
     throw new Error("INVALID_UNSETTLED_EFFECT_COUNT");
   }
-  return count;
+  return {
+    total,
+    blocking,
+    usage_awaiting_verification: total - blocking,
+  };
 }
 
 export async function runEffectReconcile(db: MigrationConnection, input: ReconcileRequest): Promise<ReconcileResult> {
@@ -425,12 +361,14 @@ export async function runEffectReconcile(db: MigrationConnection, input: Reconci
     const awaitingUsage = summary.undecided_count > 0 ? await countAwaitingUsageNonActive(db) : 0;
     const blockingUndecided = Math.max(0, summary.undecided_count - awaitingUsage);
     return {
-      ok: summary.undecided_count === 0,
+      ok: blockingUndecided === 0,
       action: "scan",
       applied: 0,
       remaining_unknown: summary.unknown_total,
       usage_awaiting_verification_count: awaitingUsage,
       blocking_undecided_count: blockingUndecided,
+      backlog_clear: summary.undecided_count === 0,
+      settlement_state: resolveSettlementState(blockingUndecided, awaitingUsage),
       summary,
     };
   }
@@ -467,12 +405,14 @@ export async function runEffectReconcile(db: MigrationConnection, input: Reconci
   const awaitingUsage = remaining.summary.undecided_count > 0 ? await countAwaitingUsageNonActive(db) : 0;
   const blockingUndecided = Math.max(0, remaining.summary.undecided_count - awaitingUsage);
   return {
-    ok: remaining.summary.undecided_count === 0,
+    ok: blockingUndecided === 0,
     action: "apply",
     applied,
     remaining_unknown: remaining.summary.unknown_total,
     usage_awaiting_verification_count: awaitingUsage,
     blocking_undecided_count: blockingUndecided,
+    backlog_clear: remaining.summary.undecided_count === 0,
+    settlement_state: resolveSettlementState(blockingUndecided, awaitingUsage),
     summary: remaining.summary,
   };
 }

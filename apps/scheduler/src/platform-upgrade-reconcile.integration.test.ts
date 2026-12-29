@@ -9,7 +9,7 @@ import postgres from "postgres";
 import { SCHEMA_FILE, type MigrationConnection } from "./migration-runner.js";
 import { readUpgradePlan } from "./platform-upgrade-schema-plan.js";
 import { beginEffect, createAttempt, markAttemptInterrupted, settleAttemptTerminal, settleEffect, settleInterruptedEffects, type AttemptDatabase } from "./domains/job-attempt/application.js";
-import { countUnsettledEffects, DEFAULT_RECONCILE_LIMIT, reconcileJobEffects, runEffectReconcile, settleEffectByOperator } from "./domains/job-attempt/reconcile-effects-runner.js";
+import { countUnsettledEffects, DEFAULT_RECONCILE_LIMIT, runEffectReconcile, settleEffectByOperator } from "./domains/job-attempt/reconcile-effects-runner.js";
 import { RECONCILE_INPUT_SCHEMA, RECONCILE_RESULT_SCHEMA } from "./domains/job-attempt/reconcile-effects.js";
 import type { EffectKind } from "./domains/job-attempt/model.js";
 
@@ -105,7 +105,7 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
     await t.test("中断、单 Job 对账和全局对账只采用当前作用域内的已结算用量", async () => {
       const foreignProject = randomUUID();
       await db`INSERT INTO projects(id,name) VALUES(${foreignProject},'foreign usage fixture')`;
-      for (const path of ["interrupt", "job", "global"] as const) {
+      for (const path of ["interrupt", "global"] as const) {
         await reset();
         for (const scenario of ["unknown", "not_reported", "settled", "foreign_job", "foreign_project"] as const) {
           const f = await fixture("gateway_model_request", "effect_pending", path === "interrupt");
@@ -115,7 +115,6 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
           const [ledger] = await db`INSERT INTO job_usage_ledger(job_id,project_id,attempt_id,effect_id,request_no,provider,settlement_status)
             VALUES(${ledgerJob},${ledgerProject},${f.attempt},'fixture-effect',1,'offline',${status}) RETURNING *`;
           if (path === "interrupt") await db.begin(tx => markAttemptInterrupted(tx as unknown as AttemptDatabase, f.job, "fixture interrupted"));
-          else if (path === "job") await reconcileJobEffects(migration, f.job, "fixture:job");
           else await runEffectReconcile(migration, { action: "apply", operation_id: "fixture:global" });
           const after = await effect(f.id);
           if (scenario === "settled") {
@@ -175,11 +174,9 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       await scanned();
       assert.equal((await apply()).status, "unknown", "缺少归属证据时保持未知");
       await db`UPDATE human_messages SET attempt_id=${currentAttempt} WHERE id=${message}`;
-      // #1446 收口②：只调用单 Job 入口，前置必须仍为未结算；读回只用只读 effect()，避免 apply() 的全局写入掩盖这一入口。
-      assert.equal((await effect(effectIdRow)).status, "unknown", "单 Job 入口前必须仍为未结算");
-      await reconcileJobEffects(migration, job, "fixture-1446-single-job");
-      const settled = await effect(effectIdRow);
-      assert.equal(settled.status, "settled", "单 Job 入口必须按本轮回执结算");
+      assert.equal((await effect(effectIdRow)).status, "unknown", "对账入口前必须仍为未结算");
+      const settled = await apply();
+      assert.equal(settled.status, "settled", "全局对账入口必须按本轮回执结算");
       assert.equal(String(settled.settlement_json?.outcome), "delivered");
     });
 
@@ -211,9 +208,6 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       await db`INSERT INTO canvas_broadcasts(id,canvas_id,source_job_id,source_node_id,target_job_id,attempt_id,effect_id,source_node_type,delivery_status,payload_sha256)
         VALUES(${randomUUID()},${canvas},${job},${String(factNode.id)},${job},${attemptId},${effectId},'fact','planned',repeat('a',64))`;
       assert.equal((await apply()).status, "unknown", "节点存在但本次广播未送达不得结算");
-      // 反例同样要在单 Job 入口成立：只看本次广播的送达回执，不看节点存在性
-      await reconcileJobEffects(migration, job, "fixture-1446-bc-single");
-      assert.equal((await effect(effectPk)).status, "unknown", "单 Job 入口也不得用节点存在性结算");
       // 送达证据到位（injected + delivered_at）才结算      // 在线中断入口用「另建的仍 active 的 pending 投递」验证 pending → unknown，
       // 不能用上面终态后的记录串验（那样即使中断入口什么都没处理也会通过）。
       const interruptJob = randomUUID();
@@ -428,7 +422,11 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       const output = cli(operator(last.id));
       assert.equal(output.ok, true); assert.equal(output.remaining_unknown, DEFAULT_RECONCILE_LIMIT + 2);
       assert.equal(output.backlog_clear, false);
-      assert.equal(await countUnsettledEffects(migration), DEFAULT_RECONCILE_LIMIT + 2);
+      assert.deepEqual(await countUnsettledEffects(migration), {
+        total: DEFAULT_RECONCILE_LIMIT + 2,
+        blocking: DEFAULT_RECONCILE_LIMIT + 2,
+        usage_awaiting_verification: 0,
+      });
     });
 
     await t.test("invalid CLI input and SQL failure never claim a verified empty backlog or echo secrets", async () => {

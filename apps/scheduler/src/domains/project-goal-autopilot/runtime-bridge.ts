@@ -37,6 +37,7 @@ import { asSqlExecutor } from "../../db-types.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 import { readTaskExecutionControl } from "../../task-execution-control.js";
 import { interruptProvision } from "../job-attempt/provision-cancellation.js";
+import { strictUnsettledEffectConditionSql } from "../job-attempt/effect-status-predicates.js";
 import { createSqlJobLifecycleApplication } from "../job-lifecycle/index.js";
 import type { JobLifecycleRow } from "../job-lifecycle/index.js";
 import { readProjectEnvironment } from "../project-task/project-environment.js";
@@ -654,7 +655,7 @@ export async function executeAgentSupersedeBlockedTask(input: {
           FROM job_attempt_effects e
           JOIN jobs j2 ON j2.id = e.job_id
           WHERE j2.canvas_id = ${blockedCanvas.id}
-            AND e.status IN ('effect_pending', 'unknown')
+            AND ${strictUnsettledEffectConditionSql(tx as unknown as typeof sql)}
         ) AS has_unsettled_effects`;
 
     if (Number.isFinite(scheduledStartAt) && scheduledStartAt > Date.now() && Number(jobCounts?.total_jobs ?? 0) === 0) {

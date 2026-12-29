@@ -5,6 +5,7 @@ import {
   type NativeHumanSession,
 } from "@deepsonar/runtime-sandbox";
 import type { sql } from "../../db.js";
+import { strictUnsettledEffectConditionSql } from "../job-attempt/effect-status-predicates.js";
 import {
   readEvidenceManifest,
   readNormalizedStream,
@@ -598,7 +599,7 @@ export async function previewHubResumeForTarget(
            a.id AS attempt_id, a.session_id,
            EXISTS (
              SELECT 1 FROM job_attempt_effects e
-             WHERE e.job_id = j.id AND e.status IN ('effect_pending', 'unknown')
+             WHERE e.job_id = j.id AND ${strictUnsettledEffectConditionSql(db)}
            ) AS has_unsettled_effects,
            EXISTS (
              SELECT 1 FROM job_attempts a_stop
@@ -734,7 +735,7 @@ export async function prepareHubResumeContext(
                a.id AS attempt_id, a.session_id,
                EXISTS (
                  SELECT 1 FROM job_attempt_effects e
-                 WHERE e.job_id = j.id AND e.status IN ('effect_pending', 'unknown')
+                 WHERE e.job_id = j.id AND ${strictUnsettledEffectConditionSql(db)}
                ) AS has_unsettled_effects,
                EXISTS (
                  SELECT 1 FROM job_attempts a_stop
@@ -783,7 +784,7 @@ export async function prepareHubResumeContext(
                a.id AS attempt_id, a.session_id,
                EXISTS (
                  SELECT 1 FROM job_attempt_effects e
-                 WHERE e.job_id = j.id AND e.status IN ('effect_pending', 'unknown')
+                 WHERE e.job_id = j.id AND ${strictUnsettledEffectConditionSql(db)}
                ) AS has_unsettled_effects,
                EXISTS (
                  SELECT 1 FROM job_attempts a_stop

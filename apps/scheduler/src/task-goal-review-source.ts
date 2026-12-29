@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { normalizeTaskGoalReviewRequest, TaskGoalReviewAssignment, normalizeTaskContract, normalizeCandidateOutcomeClaim,
   deriveTaskGoalCriteria, deriveTaskProgramRuleCriteria, evaluateTaskOutcomeAdmission, type TaskContract } from "@deepsonar/shared-types";
 import type { sql } from "./db.js";
+import { strictUnsettledEffectConditionSql } from "./domains/job-attempt/effect-status-predicates.js";
 import { ControlInputError } from "./control-input.js";
 import { taskContractDigest } from "./task-outcome-snapshot.js";
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -38,7 +39,7 @@ export async function loadGoalReviewSource(db: typeof sql, projectId: string, ca
     WHERE f.id=${request.finding_id} AND f.project_id=${projectId} AND j.project_id=${projectId} AND j.canvas_id=${canvasId}
       AND a.id=${request.candidate_artifact_id} AND a.project_id=${projectId} AND a.canvas_id=${canvasId} AND a.job_id=j.id
       AND a.node_id=f.node_id AND a.source_operation='emit_finding' AND a.status='submitted' AND a.superseded_at IS NULL
-      AND j.status='succeeded' AND NOT EXISTS (SELECT 1 FROM job_attempt_effects x WHERE x.job_id=j.id AND x.status IN ('unknown','effect_pending'))`;
+      AND j.status='succeeded' AND NOT EXISTS (SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND ${strictUnsettledEffectConditionSql(db)})`;
   if (!candidate || candidate.attempt_status !== "succeeded" || candidate.attempt_id !== candidate.latest_attempt_id) denied("goal_review_candidate_source_unavailable");
   let contract: TaskContract;
   try { contract = normalizeTaskContract(object(candidate.agent_snapshot_json).task_contract); }
@@ -70,7 +71,7 @@ export async function loadGoalReviewSource(db: typeof sql, projectId: string, ca
       AND a.node_id=n.id AND a.job_id=j.id AND a.project_id=${projectId} AND a.canvas_id=${canvasId}
       AND a.source_operation='emit_fact' AND a.status='submitted' AND a.superseded_at IS NULL
       AND j.project_id=${projectId} AND j.canvas_id=${canvasId} AND j.status='succeeded'
-      AND NOT EXISTS (SELECT 1 FROM job_attempt_effects x WHERE x.job_id=j.id AND x.status IN ('unknown','effect_pending'))
+      AND NOT EXISTS (SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND ${strictUnsettledEffectConditionSql(db)})
     ORDER BY n.id LIMIT 501`;
   if (facts.length !== refs.length || facts.some((row) => row.attempt_status !== "succeeded" || row.attempt_id !== row.latest_attempt_id)) denied("goal_review_evidence_source_unavailable");
   if (evaluateTaskOutcomeAdmission(contract, claim, { taskContractSha256: request.task_contract_sha256,

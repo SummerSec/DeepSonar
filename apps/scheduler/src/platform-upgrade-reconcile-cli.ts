@@ -79,10 +79,26 @@ try {
         operation_id: input.operation_id ?? "",
       });
       applied = settlement.settled ? 1 : 0;
-      // #908 review P2: report the effects that are actually still unsettled; a single
-      // operator settlement cannot claim the backlog is empty.
+      // #908 review P2 / #1975: report total, blocking, and awaiting-usage counts separately
+      // so operators can distinguish fully settled vs unblocked-with-awaiting-usage.
       const remaining = await countUnsettledEffects(reserved as unknown as MigrationConnection);
-      process.stdout.write(`${JSON.stringify({ schema: RECONCILE_RESULT_SCHEMA, ok: settlement.settled, action: "settle", applied, remaining_unknown: remaining, backlog_clear: remaining === 0, ...settlement })}\n`);
+      const settlementState = remaining.blocking > 0
+        ? "blocked_undecided"
+        : remaining.usage_awaiting_verification > 0
+          ? "unblocked_awaiting_usage"
+          : "all_settled";
+      process.stdout.write(`${JSON.stringify({
+        schema: RECONCILE_RESULT_SCHEMA,
+        ok: settlement.settled,
+        action: "settle",
+        applied,
+        remaining_unknown: remaining.total,
+        blocking_undecided_count: remaining.blocking,
+        usage_awaiting_verification_count: remaining.usage_awaiting_verification,
+        backlog_clear: remaining.total === 0,
+        settlement_state: settlementState,
+        ...settlement,
+      })}\n`);
       if (!settlement.settled) process.exitCode = 1;
     } else {
     // SAFETY: a reserved postgres connection exposes the same tagged-template and

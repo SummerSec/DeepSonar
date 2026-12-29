@@ -10,6 +10,7 @@ import { inc } from "../../metrics.js";
 import { collectEvidenceSnapshot, factFirstRecordsFromSnapshot, resolveFindingSubjectRevision } from "../../verify.js";
 import type { VulnologyGateStatus, VulnologyOverrideRecord } from "../../vulnology-gate.js";
 import { redactJobHumanRequestText } from "../job-control/job-human-request.js";
+import { strictUnsettledEffectConditionSql } from "../job-attempt/effect-status-predicates.js";
 
 /** 调用方已持有同 scope Canvas/Finding 锁，状态和轮次必须一起读取。 */
 async function readVerificationControl(db: typeof sql, finding: Record<string, unknown>): Promise<FindingVerificationControl> {
@@ -105,7 +106,7 @@ export async function closeFindingInconclusive(req: FastifyRequest, id: string, 
     const unresolved = await tx`
       SELECT e.id FROM job_attempt_effects e JOIN jobs j ON j.id = e.job_id
       WHERE (j.finding_id = ${id} OR j.id = ${String(finding.job_id)})
-        AND e.status IN ('effect_pending','unknown') FOR UPDATE OF e`;
+        AND ${strictUnsettledEffectConditionSql(tx)} FOR UPDATE OF e`;
     if (unresolved.length) return conflict("FINDING_EFFECT_UNRESOLVED", "执行效果尚未对账，当前不能人工结束验证");
     const activeAttempts = await tx`
       SELECT a.id FROM job_attempts a JOIN jobs j ON j.id = a.job_id

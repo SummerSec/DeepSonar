@@ -6,6 +6,8 @@ import { CLOSEOUT_EVALUATION_PREFIX, closeoutDraftRef, closeoutEvaluationKey } f
 import { SOURCE_COLLECTED_ACTION, SOURCE_SKIPPED_ACTION } from "./knowledge-actions.js";
 import { findTaskKnowledgeCandidate } from "./closeout-preview.js";
 import { resolveKnowledgeSource, recheckKnowledgeSources } from "./inputs.js";
+import type { sql } from "../../db.js";
+import { drainBlockingEffectConditionSql } from "../job-attempt/effect-status-predicates.js";
 import { PROJECT_KNOWLEDGE_GOVERNANCE_HASH } from "./platform-skills.js";
 import { canonical, reject, type KnowledgeDb } from "./types.js";
 
@@ -55,8 +57,12 @@ export async function requestCloseoutEvaluation(db: KnowledgeDb, req: FastifyReq
       await auditRequest(tx, workRef, true);
       return { work_ref: workRef };
     }
-    const [unsettled] = await tx`SELECT 1 FROM job_attempt_effects WHERE job_id=${owner.jobId}
-      AND status IN ('effect_pending','unknown') LIMIT 1`;
+    const [unsettled] = await tx`SELECT 1 FROM job_attempt_effects e
+      LEFT JOIN job_usage_ledger l
+        ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = ${projectId}
+      WHERE e.job_id = ${owner.jobId}
+        AND ${drainBlockingEffectConditionSql(tx as unknown as typeof sql)}
+      LIMIT 1`;
     if (unsettled) return reject("KNOWLEDGE_CLOSEOUT_UNAVAILABLE", "Source Job effects have not settled");
     const sourceRefs = manifest.map(entry => entry.input_ref);
     const [claimed] = await tx`SELECT 1 FROM project_knowledge_work w WHERE w.project_id=${projectId}

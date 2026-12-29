@@ -263,12 +263,15 @@ test('host recovery guard is read-only and does not overwrite operator pause', a
   const queries = [];
   const io = hostAdapter({run: args => {
     queries.push(args.at(-1));
+    if (args.at(-1).includes('information_schema.columns')) return Buffer.from('t');
     return Buffer.from(JSON.stringify({claims_paused: false, reason: null, drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0}));
   }});
   await assert.rejects(io.forcePaused(), /not safely paused/);
-  assert.equal(queries.length, 1);
-  assert.match(queries[0], /^SELECT /);
-  assert.doesNotMatch(queries[0], /UPDATE|DELETE/);
+  assert.equal(queries.length, 2);
+  for (const query of queries) {
+    assert.match(query, /^SELECT /);
+    assert.doesNotMatch(query, /UPDATE|DELETE/);
+  }
 });
 
 import { createServer } from 'node:http';
@@ -369,8 +372,9 @@ test('a paused API on the wrong deployment cannot authorize stopping the local r
     await assert.rejects(io.stop(), /not safely paused/);
   });
   assert.deepEqual(requests, ['/api/platform/claims/pause', '/api/platform/claims']);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   assert.ok(calls[0].includes('psql'));
+  assert.ok(calls[1].includes('psql'));
   assert.equal(calls.some(args => args.includes('stop')), false);
 });
 
@@ -393,9 +397,10 @@ test('Compose stop runs only after the local database confirms pause and drain',
     return Buffer.from(JSON.stringify(pausedResponse));
   }});
   await io.stop();
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
   assert.ok(calls[0].includes('psql'));
-  assert.deepEqual(calls[1].slice(-4), ['stop', 'scheduler', 'image-admission', 'web']);
+  assert.ok(calls[1].includes('psql'));
+  assert.deepEqual(calls[2].slice(-4), ['stop', 'scheduler', 'image-admission', 'web']);
 });
 
 test('isolated programmatic project and release seams do not weaken default registry policy', async () => {
@@ -772,14 +777,33 @@ test('an engine with no identity at all fails closed instead of inventing one', 
   assert.throws(() => resolveEngineIdentity({commandEnv: {}, run: broken}), /cannot identify the Docker deployment target/u);
 });
 
-import {PLATFORM_CLAIMS_SNAPSHOT_SQL, GATEWAY_USAGE_AWAITING_VERIFICATION_SQL} from './platform-upgrade.mjs';
+import {
+  buildPlatformClaimsSnapshotSql,
+  GATEWAY_USAGE_AWAITING_CAPABILITY_PROBE_SQL,
+  GATEWAY_USAGE_AWAITING_VERIFICATION_SQL,
+  PLATFORM_CLAIMS_SNAPSHOT_SQL,
+  supportsAwaitingUsageProbeResult,
+} from './platform-upgrade.mjs';
 
-test('shared PLATFORM_CLAIMS_SNAPSHOT_SQL excludes awaiting-usage rows and keeps effect_pending fail-closed', () => {
+test('shared PLATFORM_CLAIMS_SNAPSHOT_SQL excludes awaiting-usage rows and supports Schema 61-75 fail-closed fallback', () => {
   assert.match(PLATFORM_CLAIMS_SNAPSHOT_SQL, /'effect_pending_attempts', \(SELECT count\(\*\) FROM job_attempt_effects WHERE status='effect_pending'\)/);
   assert.match(PLATFORM_CLAIMS_SNAPSHOT_SQL, /LEFT JOIN jobs j ON j\.id = e\.job_id/);
   assert.match(PLATFORM_CLAIMS_SNAPSHOT_SQL, /NOT EXISTS \(\s*SELECT 1 FROM job_usage_ledger l/i);
   assert.ok(PLATFORM_CLAIMS_SNAPSHOT_SQL.includes(GATEWAY_USAGE_AWAITING_VERIFICATION_SQL));
+
+  const legacyFallbackSql = buildPlatformClaimsSnapshotSql({ supportsAwaitingUsage: false });
+  assert.match(legacyFallbackSql, /'effect_pending_attempts', \(SELECT count\(\*\) FROM job_attempt_effects WHERE status='effect_pending'\)/);
+  assert.match(legacyFallbackSql, /'unknown_effect_attempts', \(SELECT count\(\*\) FROM job_attempt_effects WHERE status='unknown'\)/);
+  assert.doesNotMatch(legacyFallbackSql, /job_token_id|workload|job_usage_ledger/i);
+  assert.match(GATEWAY_USAGE_AWAITING_CAPABILITY_PROBE_SQL, /information_schema\.columns/i);
+  assert.equal(supportsAwaitingUsageProbeResult(true), true);
+  assert.equal(supportsAwaitingUsageProbeResult('t'), true);
+  assert.equal(supportsAwaitingUsageProbeResult(false), false);
+  assert.equal(supportsAwaitingUsageProbeResult('f'), false);
+  assert.equal(supportsAwaitingUsageProbeResult(null), false);
+
   const hostSource = readFileSync(new URL('./platform-upgrade-host.mjs', import.meta.url), 'utf8');
-  assert.match(hostSource, /sql\(PLATFORM_CLAIMS_SNAPSHOT_SQL\)/);
+  assert.match(hostSource, /GATEWAY_USAGE_AWAITING_CAPABILITY_PROBE_SQL/);
+  assert.match(hostSource, /buildPlatformClaimsSnapshotSql\(\{\s*supportsAwaitingUsage\s*\}\)/);
   assert.doesNotMatch(hostSource, /SELECT count\(\*\) FROM job_attempt_effects WHERE status='unknown'/);
 });

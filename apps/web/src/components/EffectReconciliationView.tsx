@@ -47,8 +47,10 @@ export function effectKindLabel(kind: string): string {
       return "Agent 续跑";
     case "gateway_model_request":
       return "模型网关请求";
-    case "sandbox_provision":
+    case "provision":
       return "沙箱准备";
+    case "shared_asset_deliver":
+      return "共享资产投递";
     case "canvas_delivery":
       return "画布投递";
     default:
@@ -67,53 +69,23 @@ export function effectStatusLabel(status: string): string {
   }
 }
 
-/**
- * 优先采用后端权威分列投影；老响应缺字段时按 fail-closed 仅在显式标记
- * `usage_awaiting_verification === true` 时归入待核实用量，其余均归为阻塞外部效果；
- * 活跃 Job 下仍在活跃 Attempt 中执行的 `effect_pending` 属于正常在途执行，不得误报为阻塞异常。
- */
-export function splitJobUnsettledEffects(detail: JobDetail): JobEffectReconciliationSummary {
-  if (detail.effect_reconciliation) {
-    return detail.effect_reconciliation;
-  }
-  const jobIsActive = ACTIVE_JOB_STATUSES.has(detail.job.status);
-  const activeAttemptIds = new Set(
-    detail.attempts.filter((attempt) => attempt.status === "active").map((attempt) => attempt.id),
-  );
-  const blocking_effects: EffectReconciliationItem[] = [];
-  const usage_awaiting_verification: EffectReconciliationItem[] = [];
-  for (const effect of detail.effects) {
-    if (effect.status !== "unknown" && effect.status !== "effect_pending") continue;
-    if (jobIsActive && effect.status === "effect_pending" && activeAttemptIds.has(effect.attempt_id)) continue;
-    const awaiting = effect.usage_awaiting_verification === true;
-    const item: EffectReconciliationItem = {
-      effect_row_id: effect.id,
-      effect_id: effect.effect_id,
-      job_id: detail.job.id,
-      job_type: detail.job.type,
-      job_status: detail.job.status,
-      attempt_id: effect.attempt_id,
-      effect_kind: effect.effect_kind,
-      status: effect.status,
-      replay_policy: effect.replay_policy ?? "never",
-      ledger_settlement_status: effect.ledger_settlement_status ?? null,
-      missing_evidence: awaiting
-        ? "job_usage_ledger_settled"
-        : effect.status === "effect_pending"
-          ? "effect_settlement_receipt"
-          : effect.effect_kind === "agent_run" || effect.effect_kind === "agent_resume"
-            ? "exact_host_destroy_receipt"
-            : effect.effect_kind === "gateway_model_request"
-              ? "job_usage_ledger_row"
-              : `evidence_rule_for:${effect.effect_kind}`,
-      owner_role: awaiting ? "platform_administrator" : "admin",
-      diagnostics_path: `/jobs/${detail.job.id}/recovery-diagnostics`,
-      settlement_path: awaiting ? null : `/jobs/${detail.job.id}/effects/${effect.id}/settlement`,
+export interface JobUnsettledEffectsResult extends JobEffectReconciliationSummary {
+  projection_available: boolean;
+}
+
+/** 直接采用后端 `GET /jobs/:id` 权威分列投影；缺省时显式标记 `projection_available: false`，不与零未决效果混淆。 */
+export function splitJobUnsettledEffects(detail: JobDetail): JobUnsettledEffectsResult {
+  if (!detail.effect_reconciliation) {
+    return {
+      blocking_effects: [],
+      usage_awaiting_verification: [],
+      projection_available: false,
     };
-    if (awaiting) usage_awaiting_verification.push(item);
-    else blocking_effects.push(item);
   }
-  return { blocking_effects, usage_awaiting_verification };
+  return {
+    ...detail.effect_reconciliation,
+    projection_available: true,
+  };
 }
 
 const ALLOWED_OUTCOMES = new Set<OperatorEffectSettlementOutcome>([

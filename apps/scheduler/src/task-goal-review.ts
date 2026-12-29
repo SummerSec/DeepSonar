@@ -1,5 +1,6 @@
 import { TaskGoalReviewAssignment, TaskGoalReviewResult, normalizeTaskGoalReviewResult } from "@deepsonar/shared-types";
 import type { sql } from "./db.js";
+import { strictAttemptEffectConditionSql } from "./domains/job-attempt/effect-status-predicates.js";
 import { ControlInputError } from "./control-input.js";
 import { isRetryableDatabaseConflict } from "./db-conflict-retry.js";
 import { goalReviewDigest, loadGoalReviewSource } from "./task-goal-review-source.js";
@@ -52,8 +53,8 @@ async function currentSource(db: typeof sql, assignment: TaskGoalReviewAssignmen
 }
 async function currentAttempt(db: typeof sql, jobId: string, attemptId: string, completed: boolean) {
   const [row] = await db`SELECT a.status,latest.id AS latest_id,
-    EXISTS(SELECT 1 FROM job_attempt_effects x WHERE x.job_id=${jobId}
-      AND (x.status='unknown' OR (${completed} AND x.status='effect_pending'))) AS unsafe_effect
+    EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=${jobId}
+      AND ${strictAttemptEffectConditionSql(db, completed)}) AS unsafe_effect
     FROM job_attempts a JOIN LATERAL (SELECT id FROM job_attempts WHERE job_id=${jobId} ORDER BY attempt_no DESC LIMIT 1) latest ON true
     WHERE a.id=${attemptId} AND a.job_id=${jobId}`;
   if (!row || row.latest_id !== attemptId || row.status !== (completed ? "succeeded" : "active") || row.unsafe_effect) denied("goal_review_attempt_not_current_or_unsafe");

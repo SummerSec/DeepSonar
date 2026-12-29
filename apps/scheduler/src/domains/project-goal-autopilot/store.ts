@@ -27,6 +27,7 @@ import {
   type PutProjectGoalBody,
 } from "@deepsonar/shared-types";
 import { sql } from "../../db.js";
+import { strictUnsettledEffectConditionSql } from "../job-attempt/effect-status-predicates.js";
 import { hostDiskPressureStatus } from "../../host-disk.js";
 import { openSandboxCreateCircuitStatus } from "../../opensandbox-create-circuit.js";
 import { openSandboxServerStatus } from "../../opensandbox-health.js";
@@ -574,7 +575,7 @@ export async function readProjectAutopilotSnapshot(
           FROM job_attempt_effects e
           JOIN jobs j2 ON j2.id = e.job_id
           WHERE j2.canvas_id = c.id
-            AND e.status IN ('effect_pending', 'unknown')
+            AND ${strictUnsettledEffectConditionSql(db)}
         ) AS has_unsettled_effects,
         COALESCE(
           (

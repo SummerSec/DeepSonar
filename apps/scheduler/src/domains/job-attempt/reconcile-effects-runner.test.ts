@@ -255,8 +255,51 @@ test("#1624 reconcileCanvasEffects 只结算可证据证明的非活跃兄弟效
 });
 
 test("global count refuses missing or invalid query results rather than reporting zero", async () => {
-  for (const rows of [[], [{ count: null }], [{ count: -1 }], [{ count: "NaN" }], [{ count: 0.5 }]]) {
+  for (const rows of [
+    [],
+    [{ total: null, blocking: 0 }],
+    [{ total: 1, blocking: null }],
+    [{ total: -1, blocking: 0 }],
+    [{ total: 1, blocking: 2 }],
+    [{ total: "NaN", blocking: 0 }],
+    [{ total: 0.5, blocking: 0 }],
+  ]) {
     const db = Object.assign(async () => [], { unsafe: async () => rows }) as unknown as MigrationConnection;
     await assert.rejects(countUnsettledEffects(db), /INVALID_UNSETTLED_EFFECT_COUNT/);
   }
+});
+
+test("#1975 runEffectReconcile returns ok=true with settlement_state=unblocked_awaiting_usage when only awaiting-usage remains", async () => {
+  const row = {
+    id: "00000000-0000-4000-8000-000000000777",
+    effect_kind: "gateway_model_request",
+    attempt_status: "succeeded",
+    sandbox_id: null,
+    usage_rows: 0,
+    canvas_node_id: null,
+    canvas_receipt_present: false,
+    canvas_delivery_delivered: null,
+  };
+  const db = Object.assign(async () => [], {
+    unsafe: async (query: string) => {
+      if (query.includes("FROM job_attempt_effects e") && query.includes("SELECT count(*)::int AS count")) {
+        return [{ count: 1 }];
+      }
+      return [row];
+    },
+  }) as unknown as MigrationConnection;
+  const scanned = await runEffectReconcile(db, { action: "scan", operation_id: "op-awaiting-scan" });
+  assert.equal(scanned.ok, true);
+  assert.equal(scanned.blocking_undecided_count, 0);
+  assert.equal(scanned.usage_awaiting_verification_count, 1);
+  assert.equal(scanned.backlog_clear, false);
+  assert.equal(scanned.settlement_state, "unblocked_awaiting_usage");
+
+  const applied = await runEffectReconcile(db, { action: "apply", operation_id: "op-awaiting-apply" });
+  assert.equal(applied.ok, true);
+  assert.equal(applied.applied, 0);
+  assert.equal(applied.blocking_undecided_count, 0);
+  assert.equal(applied.usage_awaiting_verification_count, 1);
+  assert.equal(applied.backlog_clear, false);
+  assert.equal(applied.settlement_state, "unblocked_awaiting_usage");
 });

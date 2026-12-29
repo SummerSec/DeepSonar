@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { normalizeTaskContract, normalizeTaskResultProposal, normalizeTaskGoalReviewRequest, taskResultContractIssues } from "@deepsonar/shared-types";
 import type { sql } from "./db.js";
+import { strictUnsettledEffectConditionSql } from "./domains/job-attempt/effect-status-predicates.js";
 import { ControlInputError } from "./control-input.js";
 import { goalReviewDigest, type GoalReviewSource } from "./task-goal-review-source.js";
 import { taskContractDigest } from "./task-outcome-snapshot.js";
@@ -18,7 +19,7 @@ export async function loadTaskResultDeclaration(db: typeof sql, projectId: strin
   const [row] = await db`SELECT n.id,n.body_json,n.verification_status,a.id AS artifact_id,a.revision,a.body_json AS artifact_body,
     a.extensions_json,a.artifact_key,j.id AS job_id,j.agent_snapshot_json,e.attempt_id,e.payload_json,e.event_id,
     j.status AS job_status,attempt.status AS attempt_status,latest.id AS latest_attempt_id,
-    EXISTS(SELECT 1 FROM job_attempt_effects x WHERE x.job_id=j.id AND x.status IN ('unknown','effect_pending')) AS unsafe_effect
+    EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND ${strictUnsettledEffectConditionSql(db)}) AS unsafe_effect
     FROM canvas_nodes n JOIN artifacts a ON a.id::text=n.body_json->>'artifact_id'
     JOIN jobs j ON j.id=n.job_id
     JOIN events e ON e.job_id=j.id AND e.event_id=a.source_event_id AND e.type='fact'

@@ -1,7 +1,7 @@
 import type { Sql, TransactionSql } from "postgres";
 import type { sql } from "../../db.js";
 import { TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
-import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
+import { drainBlockingEffectConditionSql } from "../job-attempt/effect-status-predicates.js";
 
 const nodeType = "knowledge_closeout";
 const scanSize = 64;
@@ -34,8 +34,7 @@ function unprojectedCloseout(db: Sql | TransactionSql) {
       LEFT JOIN job_usage_ledger l
         ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = job.project_id
       WHERE job.canvas_id = canvas.id AND (
-        e.status = 'effect_pending'
-        OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(db as unknown as typeof sql)})
+        ${drainBlockingEffectConditionSql(db as unknown as typeof sql)}
         OR (e.status = 'planned' AND e.effect_kind = 'agent_run'))
     )
     AND NOT EXISTS (

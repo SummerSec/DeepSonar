@@ -8,7 +8,7 @@ import {
 } from "@deepsonar/shared-types";
 import { ControlInputError } from "../../control-input.js";
 import type { sql } from "../../db.js";
-import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
+import { projectionBlockingEffectConditionSql } from "../job-attempt/effect-status-predicates.js";
 import type { EventIngestionTransaction } from "../event-ingestion/application.js";
 import {
   deriveDefaultPlanObjective,
@@ -97,16 +97,14 @@ async function assertNoUnknownPlanEffects(tx: EventIngestionTransaction, canvasI
   const [unknown] = await tx`
     SELECT 1
     FROM job_attempt_effects e
-    JOIN job_attempts attempt ON attempt.id=e.attempt_id
-    JOIN jobs job ON job.id=e.job_id OR job.id=attempt.job_id
+    JOIN job_attempts a ON a.id=e.attempt_id
+    JOIN jobs j ON j.id=e.job_id OR j.id=a.job_id
     LEFT JOIN job_usage_ledger l
-      ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id AND l.job_id=e.job_id AND l.project_id=job.project_id
-    WHERE job.canvas_id=${canvasId} AND job.project_id=${projectId}
+      ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id AND l.job_id=e.job_id AND l.project_id=j.project_id
+    WHERE j.canvas_id=${canvasId} AND j.project_id=${projectId}
       AND (
-        e.job_id<>attempt.job_id
-        OR (e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(db)})
-        OR (e.status='effect_pending' AND (attempt.status<>'active'
-          OR job.status NOT IN ('pending','claimed','provisioning','running','waiting_human')))
+        e.job_id<>a.job_id
+        OR ${projectionBlockingEffectConditionSql(db)}
       )
     LIMIT 1`;
   if (unknown) throw new ControlInputError("plan_unknown_effect", "存在未对账外部效果，Plan v2 拒绝继续派发", "plan");

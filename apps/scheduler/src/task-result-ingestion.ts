@@ -6,6 +6,7 @@ import {
   taskResultContractIssues,
 } from "@deepsonar/shared-types";
 import type { sql } from "./db.js";
+import { strictUnknownEffectConditionSql } from "./domains/job-attempt/effect-status-predicates.js";
 import { CONTROL_INPUT_ERROR_CODES, ControlInputError } from "./control-input.js";
 import { goalReviewDigest } from "./task-goal-review-source.js";
 import { taskContractDigest } from "./task-outcome-snapshot.js";
@@ -115,7 +116,7 @@ export async function prepareTaskResult(db: typeof sql, job: Record<string, unkn
   if (contractIssues.length) rejectContractIssue(contractIssues[0], contract, proposal);
   const jobId = String(job.id);
   const [attempt] = await db`SELECT a.status,latest.id AS latest_id,
-    EXISTS(SELECT 1 FROM job_attempt_effects x WHERE x.job_id=${jobId} AND x.status='unknown') AS unsafe_effect
+    EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=${jobId} AND ${strictUnknownEffectConditionSql(db)}) AS unsafe_effect
     FROM job_attempts a JOIN LATERAL (SELECT id FROM job_attempts WHERE job_id=${jobId} ORDER BY attempt_no DESC LIMIT 1) latest ON true
     WHERE a.id=${attemptId} AND a.job_id=${jobId}`;
   if (!attempt || attempt.status !== "active" || attempt.latest_id !== attemptId ||

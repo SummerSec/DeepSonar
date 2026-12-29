@@ -578,6 +578,7 @@ test('rollbackPreparing fails closed when OpenSandbox changed and target may hav
     if (args[0] === 'inspect') return inspectPayload({image: TARGET_OS_IMAGE, running});
     if (input) {
       const {sql} = JSON.parse(input);
+      if (sql.includes('information_schema.columns')) return Buffer.from(JSON.stringify([{supports_awaiting_usage: true}]));
       if (sql.includes("'claims_paused'")) return Buffer.from(JSON.stringify([{value: {claims_paused: true, reason: 'platform_upgrade', drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0}}]));
       if (sql.includes('FROM runtime_image_scans')) return Buffer.from(JSON.stringify([{value: JSON.stringify({active: 0, stale: 0})}]));
       if (sql.includes('SELECT rolcanlogin')) return Buffer.from('[{"value":false}]');
@@ -1141,6 +1142,7 @@ test('rollbackPreparing leaves original volume untouched and services stopped wh
     if (args[0] === 'run' && args.at(-1) === STAGED_RESTORE_PY) throw new Error('simulated ENOSPC in staged restore');
     if (input) {
       const {sql} = JSON.parse(input);
+      if (sql.includes('information_schema.columns')) return Buffer.from(JSON.stringify([{supports_awaiting_usage: true}]));
       if (sql.includes("'claims_paused'")) return Buffer.from(JSON.stringify([{value: {claims_paused: true, reason: 'platform_upgrade', drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0}}]));
       if (sql.includes('FROM runtime_image_scans')) return Buffer.from(JSON.stringify([{value: JSON.stringify({active: 0, stale: 0})}]));
       if (sql.includes('SELECT rolcanlogin')) return Buffer.from('[{"value":false}]');
