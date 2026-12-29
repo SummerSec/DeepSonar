@@ -141,6 +141,8 @@ export interface SummaryAuditAggregateMetrics {
   integrity_counts: SummaryIntegrityCounts;
 }
 
+export type SummaryIntegrityScope = "all_sections" | "visible_sections_only";
+
 export interface SummaryAuditSeriesDay extends SummaryAuditAggregateMetrics {
   date: string;
 }
@@ -157,6 +159,7 @@ export interface DashboardSummaryAudit {
   period: UsagePeriod;
   range: { start: string; end: string; days: string[] };
   read_only: true;
+  integrity_scope: SummaryIntegrityScope;
   totals: SummaryAuditAggregateMetrics;
   series: SummaryAuditSeriesDay[];
   projects: SummaryAuditProjectRow[];
@@ -805,6 +808,7 @@ export function buildDashboardSummaryAudit(input: {
       days: window.days,
     },
     read_only: true,
+    integrity_scope: canReadFindings ? "all_sections" : "visible_sections_only",
     totals: finalizeAccumulator(totalsAcc),
     series: window.days.map((date) => ({
       date,

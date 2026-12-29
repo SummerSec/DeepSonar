@@ -79,6 +79,7 @@ function makeSummaryAudit(overrides: Partial<DashboardSummaryAudit> = {}): Dashb
     period: "week",
     range: { start: "2026-12-23T00:00:00+08:00", end: "2026-12-29T10:00:00+08:00", days: ["2026-12-28", "2026-12-29"] },
     read_only: true,
+    integrity_scope: "all_sections",
     totals: {
       runs: 2,
       request_input: { recorded_runs: 1, unavailable_runs: 1, total_bytes: 2048, max_bytes: 2048 },
@@ -237,7 +238,11 @@ test("#1967 账本切换状态摘要审计按需拉取，区分不可取得/未�
       throw new ApiRequestError({ method: "GET", path: "/dashboard/summary-audit", status: 403, serverMessage: "forbidden" });
     }
     if (auditMode === "summary_only") {
-      return makeSummaryAudit({ run_details_visible: false, runs: [] });
+      return makeSummaryAudit({
+        integrity_scope: "visible_sections_only",
+        run_details_visible: false,
+        runs: [],
+      });
     }
     return makeSummaryAudit();
   });
@@ -298,6 +303,8 @@ test("#1967 账本切换状态摘要审计按需拉取，区分不可取得/未�
   await act(async () => { monthTab.click(); });
   await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
   assert.match(document.body.textContent ?? "", /仅展示项目与按日汇总/);
+  assert.match(document.body.textContent ?? "", /按可见分段/);
+  assert.match(document.body.textContent ?? "", /按当前可见分段统计/);
   assert.doesNotMatch(document.body.textContent ?? "", /评估记录明细/);
 
   // 切换周期返回 403：清空旧数据并显示无权提示。

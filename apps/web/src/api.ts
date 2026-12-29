@@ -396,6 +396,7 @@ export interface DashboardSummaryAudit {
   period: UsagePeriod;
   range: { start: string; end: string; days: string[] };
   read_only: true;
+  integrity_scope: "all_sections" | "visible_sections_only";
   totals: SummaryAuditAggregateMetrics;
   series: Array<SummaryAuditAggregateMetrics & { date: string }>;
   projects: Array<SummaryAuditAggregateMetrics & {

@@ -156,6 +156,7 @@ if (!testDatabaseUrl) {
     assert.equal(noFindingsRes.statusCode, 200);
     const noFindings = noFindingsRes.json<import("./summary-audit.js").DashboardSummaryAudit>();
     assert.equal(noFindings.run_details_visible, true);
+    assert.equal(noFindings.integrity_scope, "visible_sections_only");
     const noFindingsRunComplete = noFindings.runs.find((r) => r.job_id === jobComplete)!;
     assert.equal(
       noFindingsRunComplete.summary_size.sections.some((s) => s.key === "findings_summary" || s.key === "recent_confirmed_findings"),
@@ -179,6 +180,7 @@ if (!testDatabaseUrl) {
     assert.equal(summaryOnlyRes.statusCode, 200);
     const summaryOnly = summaryOnlyRes.json<import("./summary-audit.js").DashboardSummaryAudit>();
     assert.equal(summaryOnly.run_details_visible, false);
+    assert.equal(summaryOnly.integrity_scope, "visible_sections_only");
     assert.deepEqual(summaryOnly.runs, []);
     assert.equal(summaryOnly.totals.integrity_counts.truncated_runs, 0);
     assert.equal(summaryOnlyRes.payload.includes(jobComplete), false);
@@ -198,6 +200,8 @@ if (!testDatabaseUrl) {
       url: "/dashboard/summary-audit?period=custom&from=2026-12-28&to=2026-12-28",
     });
     assert.equal(globalRes.statusCode, 200);
-    assert.equal(globalRes.json().totals.runs, 3);
+    const globalBody = globalRes.json<import("./summary-audit.js").DashboardSummaryAudit>();
+    assert.equal(globalBody.integrity_scope, "all_sections");
+    assert.equal(globalBody.totals.runs, 3);
   });
 }

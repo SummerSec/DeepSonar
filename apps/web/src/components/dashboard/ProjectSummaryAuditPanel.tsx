@@ -261,7 +261,11 @@ export function ProjectSummaryAuditPanel({
           }
         />
         <AuditStat label="提供方费用" value={UNAVAILABLE_LABEL} title="模型提供方费用未记录" />
-        <AuditStat label="存在截断" value={String(totals.integrity_counts.truncated_runs)} />
+        <AuditStat
+          label="存在截断"
+          value={String(totals.integrity_counts.truncated_runs)}
+          sub={audit.integrity_scope === "visible_sections_only" ? "按可见分段" : undefined}
+        />
         <AuditStat label="存在遗漏" value={String(totals.integrity_counts.omitted_runs)} />
         <AuditStat label="数据陈旧" value={String(totals.integrity_counts.stale_runs)} />
         <AuditStat label="获取或执行失败" value={String(totals.integrity_counts.failed_runs)} />
@@ -269,6 +273,7 @@ export function ProjectSummaryAuditPanel({
 
       <p className="usage-ledger__note">
         {audit.range.days[0]} → {audit.range.days.at(-1)} · 北京时间 · 只读查询，不改写历史记录
+        {audit.integrity_scope === "visible_sections_only" ? " · 按当前可见分段统计" : ""}
       </p>
 
       {totals.runs === 0 ? (
