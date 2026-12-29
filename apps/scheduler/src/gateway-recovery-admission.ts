@@ -50,7 +50,7 @@ export type GatewayTransientSettlementReason =
 /**
  * 判断任务是否存在未结清的外部效果（与恢复准入门共用唯一判定口径）：
  * - 存在 `status='unknown'`；
- * - 存在 `status='effect_pending'`，且当传入当前活动 `attemptId` 时排除本 Attempt 自身的 `agent_run`；
+ * - 存在 `status='effect_pending'`，且当传入当前活动 `attemptId` 时排除本 Attempt 自身的 `agent_run` / `agent_resume`；
  *   未传入 `attemptId` 时 fail closed，将任意 `effect_pending` 均视为未结清。
  */
 async function hasUnresolvedJobEffects(
@@ -60,7 +60,7 @@ async function hasUnresolvedJobEffects(
 ): Promise<boolean> {
   const [unresolved] = attemptId
     ? await db`SELECT effect_id FROM job_attempt_effects WHERE job_id=${jobId}
-      AND (status='unknown' OR (status='effect_pending' AND NOT (effect_kind='agent_run' AND attempt_id=${attemptId}))) LIMIT 1`
+      AND (status='unknown' OR (status='effect_pending' AND NOT (effect_kind IN ('agent_run', 'agent_resume') AND attempt_id=${attemptId}))) LIMIT 1`
     : await db`SELECT effect_id FROM job_attempt_effects WHERE job_id=${jobId}
       AND status IN ('unknown', 'effect_pending') LIMIT 1`;
   return Boolean(unresolved);
@@ -69,7 +69,7 @@ async function hasUnresolvedJobEffects(
 /**
  * `/gateway/_settlement/:id` 对 `main` workload 的瞬时失败回执判定（覆盖已结算与 noEffect 两条路径）：
  * - 若冻结预算缺失、存在 unversioned 历史或已达 `spent >= limit`，返回 `recovery_budget_exhausted`；
- * - 若同任务存在未结清 `unknown` 或非当前 Attempt `agent_run` 的 `effect_pending`，返回 `unresolved_effect`；
+ * - 若同任务存在未结清 `unknown` 或非当前 Attempt `agent_run` / `agent_resume` 的 `effect_pending`，返回 `unresolved_effect`；
  * 以上两种情况均通知客户端停止重试并保留原始上游 503。`observational_memory` 不受 `main` 恢复限制影响。
  */
 export async function resolveGatewayTransientSettlement(

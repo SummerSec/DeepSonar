@@ -339,7 +339,21 @@ test("Job-scoped model recovery uses durable no-start proof without replaying th
     const recoveredWithOwnRun = await run(pendingToken.plaintext, true, "3", 1);
     assert.equal(recoveredWithOwnRun.ids.length, 2, "active Attempt's own agent_run effect_pending allows recovery");
     assert.equal(recoveredWithOwnRun.events.at(-1)?.type, "done");
-    await stop(upstream);
+
+    // Current Attempt's own agent_resume effect_pending also remains retryable (#1975/#1987 alignment).
+    const resumeJob = await createJob(), resumeToken = await issue(resumeJob.id);
+    await sql`INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, step, status,
+        resource_identity_json, intent_json, replay_policy)
+      VALUES (${resumeJob.attemptId}, ${resumeJob.id}, ${`agent_resume:${resumeJob.attemptId}`}, 'agent_resume', 1, 'effect_pending',
+        ${sql.json({})}, ${sql.json({})}, 'never')`;
+    const ownAgentResumeRun = await run(resumeToken.plaintext, true, "3", 1);
+    assert.equal(ownAgentResumeRun.ids.length, 2, "active Attempt's own agent_resume effect_pending allows recovery");
+    assert.equal(ownAgentResumeRun.events.at(-1)?.type, "done");
+    const ownAgentResumeProbe = await app.inject({ method: "GET", url: `/gateway/_settlement/${ownAgentResumeRun.ids[0]}`,
+      headers: { authorization: `Bearer ${resumeToken.plaintext}` } });
+    assert.equal(ownAgentResumeProbe.statusCode, 200);
+    assert.deepEqual(ownAgentResumeProbe.json(), { status: "not_started", reason: "gateway_transient" },
+      "active Attempt's own agent_resume effect_pending does not block settlement probe");
 
     // #1230: the settlement probe must stay answerable while the owning Attempt is terminal,
     // because the Job can still be running (and the client is inside the same request).
@@ -347,6 +361,7 @@ test("Job-scoped model recovery uses durable no-start proof without replaying th
     const terminalJob = await createJob(), terminalToken = await issue(terminalJob.id);
     const settledId = randomUUID();
     assert.equal((await send(terminalToken.plaintext, settledId)).statusCode, 200);
+    await stop(upstream);
     for (const terminalStatus of ["failed", "succeeded"]) {
       await sql`UPDATE job_attempts SET status=${terminalStatus}, phase='terminal', finished_at=now() WHERE id=${terminalJob.attemptId}`;
       const settledProbe = await app.inject({ method: "GET", url: `/gateway/_settlement/${settledId}`,
