@@ -341,6 +341,7 @@ test("Job-scoped model recovery uses durable no-start proof without replaying th
     assert.equal(recoveredWithOwnRun.events.at(-1)?.type, "done");
 
     // Current Attempt's own agent_resume effect_pending also remains retryable (#1975/#1987 alignment).
+    await stop(upstream);
     const resumeJob = await createJob(), resumeToken = await issue(resumeJob.id);
     await sql`INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, step, status,
         resource_identity_json, intent_json, replay_policy)
