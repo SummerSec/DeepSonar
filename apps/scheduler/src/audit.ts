@@ -8,16 +8,37 @@ import { createHash } from "node:crypto";
 import type { FastifyRequest } from "fastify";
 import { sql } from "./db.js";
 import { projectCredentialProvider } from "./credentials.js";
+import {
+  assertAuditJsonObject,
+  insertAuditLog,
+  type AuditActorType,
+  type AuditEntry,
+  type AuditJsonObject,
+  type AuditSqlClient,
+  type InsertAuditLogEntry,
+  type InsertAuditLogResult,
+} from "./audit-write.js";
 
-export interface AuditEntry {
-  action: string;
-  projectId?: string | null;
-  resourceType?: string | null;
-  resourceId?: string | null;
-  before?: unknown;
-  after?: unknown;
-  result?: "ok" | "denied" | "error";
-  errorCode?: string | null;
+export {
+  assertAuditJsonObject,
+  insertAuditLog,
+  type AuditActorType,
+  type AuditEntry,
+  type AuditJsonObject,
+  type AuditSqlClient,
+  type InsertAuditLogEntry,
+  type InsertAuditLogResult,
+};
+
+function requestAuditContext(req: FastifyRequest) {
+  const actor = req.actor;
+  return {
+    actorType: actor?.type ?? "anonymous",
+    actorId: actor?.name ?? "anonymous",
+    requestId: (req.id as string) ?? null,
+    ip: req.ip ?? null,
+    userAgent: (req.headers["user-agent"] as string)?.slice(0, 300) ?? null,
+  };
 }
 
 function canonicalizeMetadata(input: unknown): unknown {
@@ -96,71 +117,50 @@ export function credentialAuditState(input: {
 
 /** 从请求上下文写审计（actor 由 authHook 放置；无 actor 记 anonymous，如认证失败） */
 export async function audit(req: FastifyRequest, entry: AuditEntry): Promise<void> {
-  try {
-    await recordDurableAudit(req, entry, sql);
-  } catch (e) {
-    // 审计失败不阻断业务，但必须留痕（否则静默丢审计）
-    console.error("[audit] 写入失败 %s:", entry.action, e instanceof Error ? e.message : e);
-  }
+  await insertAuditLog(sql, {
+    ...requestAuditContext(req),
+    ...entry,
+    bestEffort: true,
+  });
 }
 
 /** 人工决策与审计使用同一事务，写入失败必须回滚决策。 */
-export async function recordDurableAudit(req: FastifyRequest, entry: AuditEntry, db: typeof sql): Promise<void> {
-  const actor = req.actor;
-  await db`
-      INSERT INTO audit_logs ${db({
-        actor_type: actor?.type ?? "anonymous",
-        actor_id: actor?.name ?? "anonymous",
-        action: entry.action,
-        project_id: entry.projectId ?? null,
-        resource_type: entry.resourceType ?? null,
-        resource_id: entry.resourceId ?? null,
-        request_id: (req.id as string) ?? null,
-        ip: req.ip ?? null,
-        user_agent: (req.headers["user-agent"] as string)?.slice(0, 300) ?? null,
-        before_json: entry.before === undefined ? null : db.json(entry.before as never),
-        after_json: entry.after === undefined ? null : db.json(entry.after as never),
-        result: entry.result ?? "ok",
-        error_code: entry.errorCode ?? null,
-      })}`;
+export async function recordDurableAudit(req: FastifyRequest, entry: AuditEntry, db: AuditSqlClient): Promise<void> {
+  await insertAuditLog(db, {
+    ...requestAuditContext(req),
+    ...entry,
+  });
 }
 
 type SystemAuditEntry = AuditEntry & { actorId?: string };
 
-async function writeSystemAudit(entry: SystemAuditEntry, db: typeof sql): Promise<string> {
-  const [written] = await db`
-    INSERT INTO audit_logs ${db({
-      actor_type: "system",
-      actor_id: entry.actorId ?? "scheduler",
-      action: entry.action,
-      project_id: entry.projectId ?? null,
-      resource_type: entry.resourceType ?? null,
-      resource_id: entry.resourceId ?? null,
-      request_id: null,
-      ip: null,
-      user_agent: null,
-      before_json: entry.before === undefined ? null : db.json(entry.before as never),
-      after_json: entry.after === undefined ? null : db.json(entry.after as never),
-      result: entry.result ?? "ok",
-      error_code: entry.errorCode ?? null,
-    })} RETURNING id`;
-  return String(written.id);
-}
-
 /** A scoped reference into the existing append-only audit, not a second evidence ledger. */
-export async function recordDurableSystemAudit(entry: SystemAuditEntry, db: typeof sql): Promise<string> {
-  return writeSystemAudit(entry, db);
+export async function recordDurableSystemAudit(entry: SystemAuditEntry, db: AuditSqlClient): Promise<string> {
+  const written = await insertAuditLog(db, {
+    ...entry,
+    actorType: "system",
+    actorId: entry.actorId ?? "scheduler",
+  });
+  return written.id;
 }
 
 /** Explicit DB/transaction callers require a durable audit; background callers remain best-effort. */
-export async function recordSystemAudit(entry: SystemAuditEntry, db?: typeof sql): Promise<void> {
+export async function recordSystemAudit(entry: SystemAuditEntry, db?: AuditSqlClient): Promise<void> {
   if (db) {
-    await writeSystemAudit(entry, db);
+    await insertAuditLog(db, {
+      ...entry,
+      actorType: "system",
+      actorId: entry.actorId ?? "scheduler",
+    });
     return;
   }
-  try {
-    await writeSystemAudit(entry, sql);
-  } catch (e) {
-    console.error(`[audit] 系统审计写入失败 ${entry.action}:`, e instanceof Error ? e.message : e);
-  }
+  await insertAuditLog(sql, {
+    ...entry,
+    actorType: "system",
+    actorId: entry.actorId ?? "scheduler",
+    bestEffort: true,
+    onError: (e) => {
+      console.error(`[audit] 系统审计写入失败 ${entry.action}:`, e instanceof Error ? e.message : e);
+    },
+  });
 }

@@ -264,8 +264,8 @@ export async function upsertProjectTrafficAuditPolicyInTx(
       projectId,
       resourceType: "project_traffic_audit_policy",
       resourceId: projectId,
-      before,
-      after: auditAfter,
+      before: { ...before },
+      after: { ...auditAfter },
     }, tx);
   } else {
     await recordDurableSystemAudit({
@@ -274,8 +274,8 @@ export async function upsertProjectTrafficAuditPolicyInTx(
       projectId,
       resourceType: "project_traffic_audit_policy",
       resourceId: projectId,
-      before,
-      after: auditAfter,
+      before: { ...before },
+      after: { ...auditAfter },
     }, tx);
   }
   return after;

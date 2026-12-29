@@ -3,7 +3,7 @@
  *
  * Covers all 6 goal autopilot states (unset / active / paused / achieved /
  * waiting_human / platform_blocked), inline goal editing & new-round creation
- * with inline "任务数量" stepper (1..5, default 1), collapsible decision/round
+ * with inline "并发任务" stepper (1..5, default 1), collapsible decision/round
  * history, and background polling that never disrupts active typing or focus.
  */
 
@@ -21,9 +21,10 @@ import {
   TriangleAlert,
 } from "kubai-icons-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { startUiClock } from "../../polling";
 import { useNavigate } from "react-router-dom";
 import type { ProjectGoalAutopilotResponse, ProjectGoalWriteResponse } from "@deepsonar/shared-types";
-import { DEFAULT_MAX_DISPATCH_PER_WAKE, isProjectGoalWriteReceipt } from "@deepsonar/shared-types";
+import { DEFAULT_MAX_CONCURRENT_TASKS, isProjectGoalWriteReceipt } from "@deepsonar/shared-types";
 import { createClientUuid } from "../../client-uuid";
 import { MarkdownView } from "../../MarkdownView";
 import { goalAutopilotApi } from "./goal-autopilot-api";
@@ -76,13 +77,13 @@ export function ProjectGoalBar({
 
   // Unset quick-create form draft (isolated from background polling)
   const [unsetDraft, setUnsetDraft] = useState("");
-  const [unsetTaskCount, setUnsetTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
+  const [unsetTaskCount, setUnsetTaskCount] = useState<number>(DEFAULT_MAX_CONCURRENT_TASKS);
 
   // Inline edit / new-round editor state (isolated from background polling)
   const [editorMode, setEditorMode] = useState<EditorMode>("closed");
   const [editorText, setEditorText] = useState("");
-  const [editorTaskCount, setEditorTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
-  const [editorInitialTaskCount, setEditorInitialTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
+  const [editorTaskCount, setEditorTaskCount] = useState<number>(DEFAULT_MAX_CONCURRENT_TASKS);
+  const [editorInitialTaskCount, setEditorInitialTaskCount] = useState<number>(DEFAULT_MAX_CONCURRENT_TASKS);
 
   // Inline reply state for goal_dispatcher (isolated from background polling)
   const [replyOpen, setReplyOpen] = useState(false);
@@ -216,7 +217,7 @@ export function ProjectGoalBar({
     setHistoryOpen(false);
     setInspectJobId(null);
     setUnsetDraft("");
-    setUnsetTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
+    setUnsetTaskCount(DEFAULT_MAX_CONCURRENT_TASKS);
     setGoalExpanded(false);
     setActionError(null);
     setFeedback(null);
@@ -248,12 +249,9 @@ export function ProjectGoalBar({
   useEffect(() => {
     if (!isEvaluating) return;
     setNowMs(Date.now());
-    const tick = globalThis.setInterval(() => {
+    return startUiClock(() => {
       setNowMs(Date.now());
     }, CLOCK_TICK_INTERVAL_MS);
-    return () => {
-      globalThis.clearInterval(tick);
-    };
   }, [isEvaluating]);
 
   const openEditGoal = () => {
@@ -261,8 +259,8 @@ export function ProjectGoalBar({
     setEditorMode("edit");
     setReplyOpen(false);
     setEditorText(data.current_round.goal_text);
-    setEditorTaskCount(data.current_round.max_dispatch_per_wake);
-    setEditorInitialTaskCount(data.current_round.max_dispatch_per_wake);
+    setEditorTaskCount(data.current_round.max_concurrent_tasks);
+    setEditorInitialTaskCount(data.current_round.max_concurrent_tasks);
     setActionError(null);
     setFeedback(null);
   };
@@ -271,8 +269,8 @@ export function ProjectGoalBar({
     setEditorMode("new_round");
     setReplyOpen(false);
     setEditorText("");
-    setEditorTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
-    setEditorInitialTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
+    setEditorTaskCount(DEFAULT_MAX_CONCURRENT_TASKS);
+    setEditorInitialTaskCount(DEFAULT_MAX_CONCURRENT_TASKS);
     setActionError(null);
     setFeedback(null);
   };
@@ -293,11 +291,11 @@ export function ProjectGoalBar({
     try {
       const updated = await goalAutopilotApi.saveGoal(projectId, {
         goal_text: goalText,
-        ...(unsetTaskCount !== DEFAULT_MAX_DISPATCH_PER_WAKE ? { max_dispatch_per_wake: unsetTaskCount } : {}),
+        ...(unsetTaskCount !== DEFAULT_MAX_CONCURRENT_TASKS ? { max_concurrent_tasks: unsetTaskCount } : {}),
       });
       applyUpdatedResponse(updated);
       setUnsetDraft("");
-      setUnsetTaskCount(DEFAULT_MAX_DISPATCH_PER_WAKE);
+      setUnsetTaskCount(DEFAULT_MAX_CONCURRENT_TASKS);
       if (!isProjectGoalWriteReceipt(updated)) setFeedback("已设定项目目标并开启自动推进。");
     } catch (err) {
       if (isAccessDeniedError(err)) handleAccessDenied("无权修改当前项目的目标推进状态，已停止展示历史数据。");
@@ -320,14 +318,14 @@ export function ProjectGoalBar({
       if (editorMode === "new_round") {
         updated = await goalAutopilotApi.startRound(projectId, {
           goal_text: goalText,
-          ...(editorTaskCount !== DEFAULT_MAX_DISPATCH_PER_WAKE ? { max_dispatch_per_wake: editorTaskCount } : {}),
+          ...(editorTaskCount !== DEFAULT_MAX_CONCURRENT_TASKS ? { max_concurrent_tasks: editorTaskCount } : {}),
         });
         nextFeedback = `已开启第 ${isProjectGoalWriteReceipt(updated) ? updated.round_number : (updated.current_round?.round_number ?? "")} 轮目标并自动推进。`;
       } else {
         const capChanged = editorTaskCount !== editorInitialTaskCount;
         updated = await goalAutopilotApi.saveGoal(projectId, {
           goal_text: goalText,
-          ...(capChanged ? { max_dispatch_per_wake: editorTaskCount } : {}),
+          ...(capChanged ? { max_concurrent_tasks: editorTaskCount } : {}),
         });
         nextFeedback = "目标已更新并按最新内容继续推进。";
       }
@@ -673,7 +671,7 @@ export function ProjectGoalBar({
             )}
 
             <div className="ds-goal-meta-row">
-              <span>槽位 {data.slots.occupied_slots}/{data.slots.project_limit}</span>
+              <span>在途 {data.slots.occupied_slots}/{data.slots.project_limit}</span>
               <span aria-hidden="true">·</span>
               <span>运行中 {data.slots.running_count}</span>
               <span aria-hidden="true">·</span>
@@ -681,7 +679,7 @@ export function ProjectGoalBar({
               {round && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span>任务数量 {round.max_dispatch_per_wake}</span>
+                  <span>并发任务 {round.max_concurrent_tasks}</span>
                 </>
               )}
               {mode === "paused" && (
@@ -693,7 +691,7 @@ export function ProjectGoalBar({
               {mode === "active" && !isEvaluating && data.slots.free_slots === 0 && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span>并发槽位已满，任务空出后自动评估</span>
+                  <span>并发任务已满，任务空出后自动评估</span>
                 </>
               )}
             </div>

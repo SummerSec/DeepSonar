@@ -1,7 +1,7 @@
 # 项目目标驱动与只读交付摘要（ADR-0034 / #1689 Phase 2）
 
 > 状态：**as-built（单项目目标驱动 + Phase 2 只读交付基线核对摘要）**。旧 `#1689` Phase 1 人工触发规则（Cron / 事件过滤器 / 模板变量）已按 [ADR-0034](architecture/adr/0034-project-goal-autodispatch.md) 整套退役并删除；Phase 4 独立 RBAC 跨项目撤权未纳入本切片。
-> 同步日期：2026-12-28
+> 同步日期：2026-12-29
 
 本专题记录项目级目标驱动与只读交付核对的已落地边界：零手工规则配置的单项目目标驱动、10 态任务槽位映射、可信内核 `goal_dispatcher` 受治理控制面、基于 OpenUI 的结构化评估卡片与长目标入口，以及分离材料版本与交付判据的只读交付基线摘要和共同平台阻塞归并。
 
@@ -9,7 +9,7 @@
 
 - **已落地（ADR-0034 目标驱动）**：
   - 用户可在新建项目表单（可选初始目标）、任务工作台顶部「项目目标条」、下达任务表单（`目标驱动` 模式）与首页 `IntentLaunchRail`（`目标驱动` 模式）填写多行长目标，保存后自动开启推进；`skills/deepsonar-management` CLI 提供 `goal.get/set/new-round/state/message` 并支持 `@file` 读取长文本；
-  - 每次唤醒派发的任务数量（`max_dispatch_per_wake`，常量定义见 [`project-goal-autopilot.ts`](../packages/shared-types/src/project-goal-autopilot.ts)）在目标编辑交互内联配置，不进入项目设置页，运行时始终受项目剩余空闲并发槽位封顶；
+  - 并发任务上限（`max_concurrent_tasks`，常量定义见 [`project-goal-autopilot.ts`](../packages/shared-types/src/project-goal-autopilot.ts)）在目标编辑交互内联配置，不进入项目设置页；仅限制同时在途的任务（画布）数（`allowed_dispatch_count = max(0, max_concurrent_tasks - occupied_slots)`），与 Agent 并发上限 `maxConcurrentJobs` / `maxJobsPerProject` 解耦；
   - 复用 PostgreSQL 持久状态表（`project_goal_rounds`、`project_goal_revisions`、`project_autodispatch_decisions`、`project_goal_messages`）+ `pg_notify('deepsonar_goal_autopilot')` 唤醒门铃 + 低频补扫兜底，不引入外部消息队列；
   - 10 态任务槽位映射：`waiting_human`（含 `#1759` 无开放 `human_requests` 的单任务平台恢复等待）不占项目并发槽位；`paused`、`pausing`、`scheduled`、`archived` 绝不被自动重启；
   - 平台阻塞零 LLM 熔断、状态指纹休眠零 LLM 去重、连续无进展停机、同错连续熔断自动暂停（当 `goal_dispatcher` 在同一 `(goal_round_id, goal_revision)` 下因同一不可自动恢复错误连续失败达到阈值时确定性暂停本轮 autopilot，人工 `resume`/`recheck` 或修订目标后写入 `circuit_breaker_reset` 重置计数，阈值常量与错误归一化见 [`circuit-breaker.ts`](../apps/scheduler/src/domains/project-goal-autopilot/circuit-breaker.ts)，#1819）与串行在途锁全部由 Scheduler 内核确定性执行；需要规划下一步任务时派生只读受治理系统 Job（`goal_dispatcher`，`canvas_id = NULL`），通过短期 Job Token 调用 `propose_next_tasks` 或 `enter_idle_sleep`；
@@ -27,8 +27,9 @@
 
 ## 2. 受治理控制面与单事务原子建单
 
-1. **事务外预检（零数据库行锁）**：`propose_next_tasks` 先校验 `goal_dispatcher` 身份、负载结构、任务数量不超过 `allowed_dispatch_count`，并在 PostgreSQL 事务外执行 `taskContractPreflight` 与项目默认目标环境读取；任何可修正问题抛出 `ControlInputError` 返回结构化 `RepairFeedback`，允许同会话修正重提。
-2. **单事务行锁复核与原子提交**：进入单一 PostgreSQL 事务后锁 `project_goal_rounds`（`FOR UPDATE`），复核轮次活跃态、自动推进开关、目标修订号 `revision`、实时平台阻塞、实时空闲槽位与防重标题集合；随后在 `SAVEPOINT` 内依次执行画布创建（`ensureCanvasForTaskInTransaction`，`triggerSource = 'goal_autodispatch'`）、入口 `hub_reason` Job 创建（`createJobInTransaction`，支持 `contract_required` 共享资产绑定）与 `project_autodispatch_decisions` 决策写入。任一步抛错时全事务回滚，不留孤立画布或决策记录。
+1. **事务外预检（零数据库行锁）**：`propose_next_tasks` 与 `supersede_blocked_task` 先校验 `goal_dispatcher` 身份、负载结构、任务数量不超过 `allowed_dispatch_count` 与越权扩网禁令（项目 `allow_egress=false` 时拒绝 `allow_egress=true`），并在 PostgreSQL 事务外执行 `taskContractPreflight` 与项目默认目标环境读取；任何可修正问题抛出 `ControlInputError` 返回结构化 `RepairFeedback`，允许同会话修正重提。
+2. **配置披露与误配自愈边界（#1972）**：`project_summary` 实时透传 `project_runtime_policy`（项目 `allow_egress`、默认镜像键、需出网镜像列表与可用镜像目录）与 `waiting_human_tasks` 自愈资格判定；发现自身派发且 `self_heal_eligible=true` 的阻塞画布时，`task_blocked` 触发信号绕过冷却立即唤醒 `goal_dispatcher`。`supersede_blocked_task` 按与画布取消一致的锁序在单事务 `SAVEPOINT` 内取消原作业（PG 触发器 `jobs_close_human_requests` 自动关闭开放人工请求）、归档原画布并重建修正画布；单条任务血缘最多替换 `1` 次，存在未决外部效果或需要扩权/人工输入时必须升级人工。
+3. **单事务行锁复核与原子提交**：进入单一 PostgreSQL 事务后锁 `project_goal_rounds`（`FOR UPDATE`），复核轮次活跃态、自动推进开关、目标修订号 `revision`、实时平台阻塞、实时空闲槽位与防重标题集合；随后在 `SAVEPOINT` 内依次执行画布创建（`ensureCanvasForTaskInTransaction`，`triggerSource = 'goal_autodispatch'`）、入口 `hub_reason` Job 创建（`createJobInTransaction`，支持 `contract_required` 共享资产绑定）与 `project_autodispatch_decisions` 决策写入。任一步抛错时全事务回滚，不留孤立画布或决策记录。
 
 ## 3. 只读基线核对、正交判据、按源鉴权与共同阻塞
 

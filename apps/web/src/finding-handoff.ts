@@ -490,7 +490,7 @@ export function formatFindingHandoffSummary(detail: FindingDetail, options?: Fin
   const verification = FINDING_VERIFY_LABELS[f.verify_status] ?? "未记录";
   const disposition = FINDING_DISPOSITION_LABELS[f.disposition || "open"] ?? "未记录";
   const lines = [
-    `# Finding 交接摘要：${sanitizeHandoffText(f.title) || "未命名 Finding"}`,
+    sanitizeHandoffText(f.title) || "未命名 Finding",
     "",
     "## 基本信息",
     `- Finding ID：\`${f.id}\`（${severity}）`,

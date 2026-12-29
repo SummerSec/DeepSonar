@@ -1,7 +1,7 @@
 # DeepSonar 系统架构设计
 
 > 状态：**as-built 与规范索引**。实现、规范和验证证据分别记录。
-> 同步日期：2026-12-28
+> 同步日期：2026-12-29
 
 先读 [DESIGN 摘要](../../DESIGN.md)了解系统如何执行任务。要定位具体规则，按下表选择视图；要判断由谁维护，查[权威归属与迁移表](#2-权威归属与迁移表)。
 
@@ -43,7 +43,7 @@
 | --- | --- | --- |
 | 系统范围、角色与构件 | 02 / 03 / 05；[Scheduler 领域与锁序](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md) | 领域拥有规则，Scheduler 内核拥有调度与外部效果。 |
 | 注意力与界面反馈 | NFR-UX-001；04；[工程评审](11-engineering-specs.md#11-注意力成本评审830) | 统一使用 [DESIGN 的注意力原则](../../DESIGN.md#核心理念优化人的注意力)。 |
-| 数据真相、重建与保留 | CON-003；08；[schema](../../database/schema.sql)、[数据库操作](../../database/README.md)、[审计与证据留存](../AUDIT_EVIDENCE_RETENTION.md) | 基线、证据、事件与流分责；流量审计保留期内无大小上限流式落盘与两级保留期（#1768，schema 100）、Finding 数据面 6 项高频索引（#1795，schema 101）、共享资产按版本使用账本（#1807，schema 102）、项目目标驱动人工补充回复表 `project_goal_messages`（#1839，schema 103）、项目共享资产保留策略默认开启 90 天可恢复归档（schema 104）、10 个内置角色提示词按简化技术中文精炼（schema 105）、6 个内置业务角色补充 `### 底线原则`（含 `audit` 在目录存在 `vuln-definitions` / `vuln-definitions-*` 时核验与空目录兜底）及 `audit` / `hub_reason` 补充 Skill 阶段指引与 `required_skills` 提示（schema 106）、分离内置角色提示词只读代码基线与用户自定义覆盖层并按精确源版本 SHA-256 保全首跳升级（#1888，schema 107）、`task_reports` 与 `finding_reports` 新增可空 `openui_uri` / `openui_sha256` 保存已校验 OpenUI 交互式报告引用（#1909，schema 108）；历史事实不因当前契约变化而改写。 |
+| 数据真相、重建与保留 | CON-003；08；[schema](../../database/schema.sql)、[数据库操作](../../database/README.md)、[审计与证据留存](../AUDIT_EVIDENCE_RETENTION.md) | 基线、证据、事件与流分责；流量审计保留期内无大小上限流式落盘与两级保留期（#1768，schema 100）、Finding 数据面 6 项高频索引（#1795，schema 101）、共享资产按版本使用账本（#1807，schema 102）、项目目标驱动人工补充回复表 `project_goal_messages`（#1839，schema 103）、项目共享资产保留策略默认开启 90 天可恢复归档（schema 104）、10 个内置角色提示词按简化技术中文精炼（schema 105）、6 个内置业务角色补充 `### 底线原则`（含 `audit` 在目录存在 `vuln-definitions` / `vuln-definitions-*` 时核验与空目录兜底）及 `audit` / `hub_reason` 补充 Skill 阶段指引与 `required_skills` 提示（schema 106）、分离内置角色提示词只读代码基线与用户自定义覆盖层并按精确源版本 SHA-256 保全首跳升级（#1888，schema 107）、`task_reports` 与 `finding_reports` 新增可空 `openui_uri` / `openui_sha256` 保存已校验 OpenUI 交互式报告引用（#1909，schema 108）、`audit_logs` 写入收口至统一 `insertAuditLog` 原语并新增默认 `origin` 模式 `BEFORE INSERT` 对象 JSONB 触发器 `audit_logs_enforce_json_object`（#1976，schema 114，重建 `replica` 模式原样保留不可变历史畸形行）；历史事实不因当前契约变化而改写。 |
 | 生命周期与效果结清 | FR-JOB-005 / FR-JOB-006；06 / 08 / 10；[生命周期](../AGENT_REPAIR_LIFECYCLE.md)、[单条效果结清](../../deploy/README.md#管理-api-的单条效果结清1002-p1-9) | Job/Attempt、精确清理、恢复与见证分离；未知效果不得自动重放。 |
 | 调度与任务队列退役 | FR-TASK-008 / NFR-REL-001；06；[删除专题](../PROJECT_TASK_QUEUE.md)、[ADR 0026](adr/0026-remove-project-task-queue.md) | 持久公平领取，有界唤醒；普通调度和任务执行门替代项目等待队列。 |
 | 任务环境与终态快照 | FR-TASK-001 / FR-JOB-009；[环境读取](../../apps/scheduler/src/domains/project-task/project-environment.ts)、[快照归档](../../apps/scheduler/src/domains/job-lifecycle/terminal-snapshot.ts) | 显式软件环境优先，未声明时读项目默认并冻结（#1320）；终态快照第一阶段双写，不切读、不补全历史（#1313）。 |
@@ -66,7 +66,7 @@
 | 技术验证、形式化门禁与人工处置 | FR-VERIFY-002 / FR-VERIFY-005 / FR-VERIFY-007 / FR-WEB-003 / FR-FACT-003；[人工确认漏洞](09-interface-specs.md#人工确认漏洞存在1264)、[Vulnology 运行基线](07-deployment-view.md#scheduler-内置-vulnology-运行基线1581)、[证据追踪](../EVIDENCE_TRACE.md) | 人工 `confirmed_vuln` 不改 Verify；Vulnology 默认启用平台自动组装与分级 fail-open（全局维持观察模式，管理员复核备注不绕过门禁，#1809 / #1816）；支持 `platform_verifier` 真证据派生与 CAS Blob 摘要权威锚定（#1863）、内嵌 Lean `4.37.1` 与 `cas_blob` / `--blob-dir` 隔离补强（#1865 / #1870），发现详情常显形式化验证未执行/关闭状态（#1858）；安全候选实施三类安全 profile 准入门禁与 `observed_impact` 门禁（停止 CVSS 覆盖显式定级，#1857），落地独立验证触发三分法与硬依赖三层状态边界（#1860），并将确定性 PoC 验证器接入 `dispatcher.ts` 执行主循环（非重放/越权/未授权错误返回 `blocked` 不回退 LLM，真实沙箱/模型收益仍为 `unknown`，#1818 / #1862）；按权限读取逐次处置和对应证据。 |
 | 项目列表日期筛选 | FR-WEB-005，[时间口径](09-interface-specs.md#项目列表日期筛选1747) | 任务按创建、报告按生成、风险按首次发现时间查询。 |
 | 任务报告 | FR-RPT-001；08 / 09；[报告读者口径](09-interface-specs.md#任务总报告的读者口径125012512026-11-24) | 报告基于冻结输入（单项 `finding_report` 默认走免 LLM 沙箱确定性直出快速路径，#1796）；支持可选 OpenUI 交互式报告与零外链离线交互 HTML 导出（#1909 / #1911，schema 108；`GET /findings/:id/reports` 已返回 `openui_uri`/`openui_sha256`，#1960；失败或历史报告回退 Markdown）；可信结果与审计投影全部在不可信正文之前。 |
-| 项目目标驱动与交付摘要 | FR-TASK-009；08 / 09；[ADR 0034](adr/0034-project-goal-autodispatch.md)、[专题文档](../DELIVERY_AUTOMATION.md) | 零手工规则的单项目目标驱动（10 态槽位、`goal_dispatcher` 受治理控制面、同错连续熔断自动暂停与人工恢复重置 #1819、目标轮次人工补充回复与立即重评（#1839，schema 103）、首屏确定性 OpenUI 评估卡片与 `findings:read` 门控发现摘要、多入口长目标创建及无画布运行详情目标回复框与内联任务数量）及 Phase 2 只读基线核对摘要；旧手工规则整套退役。 |
+| 项目目标驱动与交付摘要 | FR-TASK-009；08 / 09；[ADR 0034](adr/0034-project-goal-autodispatch.md)、[专题文档](../DELIVERY_AUTOMATION.md) | 零手工规则的单项目目标驱动（10 态槽位与解耦于 `maxConcurrentJobs` 的同时在途任务上限 `max_concurrent_tasks` #1970、`goal_dispatcher` 受治理控制面含开放配置危害披露与 `supersede_blocked_task` 授权内自愈 #1972、同错连续熔断自动暂停与人工恢复重置 #1819、目标轮次人工补充回复与立即重评（#1839，schema 103）、首屏确定性 OpenUI 评估卡片与 `findings:read` 门控发现摘要、多入口长目标创建及无画布运行详情目标回复框与内联并发任务上限）及 Phase 2 只读基线核对摘要；旧手工规则整套退役。另提供 `GET /dashboard/summary-audit` 人类可读只读状态摘要审计视图（#1967，`read_only: true`），区分持久化提示词字节、持久化 `project_summary` 重序列化字节、提供方输入用量与不可取得费用，标记截断/遗漏/陈旧/失败并按 `projects:read` / `tasks:read` / `findings:read` 裁剪发现分段与截断计数，不返回原始内容或改动调度决策/提示词。 |
 | 工程验收、风险与发布 | 11 / 12；[仓库规则](../../AGENTS.md)、[发布证据](../RELEASE_RUNTIME_IMAGES.md)、[CI 成本](../CI_COST_ACCEPTANCE_992.md) | 最终 SHA 的工程检查（含双层全仓 SQL 门禁、生产空 `catch` 守卫、前端响应校验与清零后的 `ci-test-hook` 棘轮，#1801–#1804）、独立质量、实机和发行分别留证。 |
 
 ## 3. 状态与编号

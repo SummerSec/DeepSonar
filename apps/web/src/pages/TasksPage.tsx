@@ -9,7 +9,7 @@ import { CaretRight, Plus, WarningCircle, X } from "@phosphor-icons/react";
 import { GitMerge, Target } from "kubai-icons-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { DEFAULT_MAX_DISPATCH_PER_WAKE, type SharedAssetInputErrorDetail } from "@deepsonar/shared-types";
+import { DEFAULT_MAX_CONCURRENT_TASKS, type SharedAssetInputErrorDetail } from "@deepsonar/shared-types";
 import { TaskSharedAssetInputsEditor } from "../components/TaskSharedAssetInputsEditor";
 import {
   applySupersededVersionUpdate,
@@ -23,6 +23,7 @@ import { ProjectDateFilter } from "../components/ProjectDateFilter";
 import { readDates, timeQuery } from "../project-dates";
 import { useTaskCanvasList } from "./useTaskCanvasList";
 import { useOperationFeedback } from "../use-operation-feedback";
+import { startUiClock } from "../polling";
 import { FeedbackNotice } from "../FeedbackNotice";
 import { DatetimeLocalPicker } from "../DatetimeLocalPicker";
 import { FindingProtocolEditor } from "../FindingProtocolEditor";
@@ -96,7 +97,7 @@ function NewTaskForm({
     targetVersion: "",
   });
   const [goalText, setGoalText] = useState("");
-  const [goalTaskCount, setGoalTaskCount] = useState<number>(DEFAULT_MAX_DISPATCH_PER_WAKE);
+  const [goalTaskCount, setGoalTaskCount] = useState<number>(DEFAULT_MAX_CONCURRENT_TASKS);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [contractDraft, setContractDraft] = useState("");
   const [deviceDraft, setDeviceDraft] = useState(EMPTY_TASK_DEVICE);
@@ -146,8 +147,7 @@ function NewTaskForm({
   }, [form.kind, projectId]);
   useEffect(() => {
     if (form.schedule !== "at") return;
-    const timer = window.setInterval(() => setClock(Date.now()), 15_000);
-    return () => window.clearInterval(timer);
+    return startUiClock(() => setClock(Date.now()), 15_000);
   }, [form.schedule]);
 
   const scheduleIssue = form.schedule === "at" ? scheduleTimeIssue(form.startAtLocal, clock) : null;
@@ -209,7 +209,7 @@ function NewTaskForm({
             try {
               await goalAutopilotApi.saveGoal(projectId, {
                 goal_text: trimmedGoal,
-                ...(goalTaskCount !== DEFAULT_MAX_DISPATCH_PER_WAKE ? { max_dispatch_per_wake: goalTaskCount } : {}),
+                ...(goalTaskCount !== DEFAULT_MAX_CONCURRENT_TASKS ? { max_concurrent_tasks: goalTaskCount } : {}),
               });
               flash("已开启项目目标驱动", "ok");
               onGoalStarted();
@@ -666,10 +666,7 @@ export function TasksPage() {
   const { canvases, setCanvases, error, accessDenied, lastSuccessAt, loading, hasData, reload } = useTaskCanvasList(projectId, listStatus, range);
 
   // Keep active and total lifecycle counters moving between the five-second API polls.
-  useEffect(() => {
-    const timer = window.setInterval(() => setClock(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+  useEffect(() => startUiClock(() => setClock(Date.now()), 1000), []);
 
   useEffect(() => {
     if (!projectId) return;

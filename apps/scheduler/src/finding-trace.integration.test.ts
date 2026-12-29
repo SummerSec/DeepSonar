@@ -41,9 +41,9 @@ if (!testDatabaseUrl) {
       const { default: websocket } = websocketModule;
       const { sql, migrate } = dbModule;
       endSql = () => sql.end({ timeout: 5 });
-      await migrate();
       const [{ current_database }] = await sql`SELECT current_database()`;
       assert.equal(current_database, databaseName, "finding-trace integration test must run against its isolated temp database");
+      await migrate();
 
       const projectId = randomUUID();
       const canvasId = randomUUID();

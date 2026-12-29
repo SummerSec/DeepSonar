@@ -6,6 +6,7 @@
  * The static imports make this dependency visible to the bounded-context map.
  */
 import { VerificationEvidence, type VerificationEvidence as VerificationEvidenceType } from "@deepsonar/shared-types";
+import { insertAuditLog } from "./audit.js";
 import { sql } from "./db.js";
 import { freezeJobRuntimeConfiguration } from "./job-runtime-freeze.js";
 import { planCompletionBlockers } from "./domains/plan-protocol/decision.js";
@@ -288,7 +289,9 @@ export function buildEvidenceSnapshot(
  * - **仅计来源 Job status=succeeded**（失败/timeout 半成品不计）
  * - outcome 必须是 supports|refutes|inconclusive
  */
-export async function collectEvidenceSnapshot(tx: Tx, findingId: string, originJobId: string | null, canvasId?: string | null): Promise<EvidenceSnapshot> {
+export async function collectEvidenceSnapshot(
+  tx: Tx, findingId: string, originJobId: string | null, canvasId?: string | null,
+): Promise<EvidenceSnapshot> {
   const rawCanvasId = canvasId !== undefined ? canvasId : originJobId ? (await tx`SELECT canvas_id FROM jobs WHERE id = ${originJobId}`)[0]?.canvas_id : null;
   const resolvedCanvasId = typeof rawCanvasId === "string" && rawCanvasId.trim() ? rawCanvasId.trim() : null;
   const nodes = await tx`
@@ -314,30 +317,25 @@ async function recordVerifyGateAudit(
     subjectRevision: string | null;
   },
 ): Promise<void> {
-  try {
-    await tx`
-      INSERT INTO audit_logs ${tx({
-        actor_type: "system",
-        actor_id: "scheduler",
-        action: "finding.verify_gate",
-        project_id: opts.projectId,
-        resource_type: "finding",
-        resource_id: opts.findingId,
-        request_id: null,
-        ip: null,
-        user_agent: null,
-        before_json: null,
-        after_json: tx.json({
-          ...factFirstAuditAfter(opts.gate),
-          subject_revision: opts.subjectRevision,
-          gate_fingerprint: gateFingerprint(opts.gate),
-        } as never),
-        result: opts.gate.ok ? "ok" : "denied",
-        error_code: opts.gate.ok ? null : opts.gate.result,
-      })}`;
-  } catch (error) {
-    console.error("[audit] 系统写入失败 finding.verify_gate:", error instanceof Error ? error.message : error);
-  }
+  await insertAuditLog(tx, {
+    actorType: "system",
+    actorId: "scheduler",
+    action: "finding.verify_gate",
+    projectId: opts.projectId,
+    resourceType: "finding",
+    resourceId: opts.findingId,
+    after: {
+      ...factFirstAuditAfter(opts.gate),
+      subject_revision: opts.subjectRevision,
+      gate_fingerprint: gateFingerprint(opts.gate),
+    },
+    result: opts.gate.ok ? "ok" : "denied",
+    errorCode: opts.gate.ok ? null : opts.gate.result,
+    bestEffort: true,
+    onError: (error) => {
+      console.error("[audit] 系统写入失败 finding.verify_gate:", error instanceof Error ? error.message : error);
+    },
+  });
 }
 
 export function evaluateFindingFactGate(

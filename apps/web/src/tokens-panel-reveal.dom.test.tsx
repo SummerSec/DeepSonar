@@ -52,6 +52,9 @@ test("#1609 consecutive token create and rotate reset reveal state and 30s auto-
   const origApi = { ...api };
   const origWinSetInterval = env.dom.window.setInterval;
   const origWinClearInterval = env.dom.window.clearInterval;
+  const origDateNow = Date.now;
+  let fakeNow = origDateNow();
+  Date.now = () => fakeNow;
   const activeTimers = new Map<number, { fn: () => void; ms: number }>();
   let nextTimerId = 1;
   env.dom.window.setInterval = ((fn: () => void, ms?: number) => {
@@ -134,6 +137,7 @@ test("#1609 consecutive token create and rotate reset reveal state and 30s auto-
   const flush = async () => { await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); };
   const tickSeconds = async (count: number) => {
     for (let i = 0; i < count; i += 1) {
+      fakeNow += 1000;
       await act(async () => {
         for (const timer of [...activeTimers.values()]) {
           if (timer.ms === 1000) timer.fn();
@@ -212,6 +216,7 @@ test("#1609 consecutive token create and rotate reset reveal state and 30s auto-
     assert.equal(secretCode().textContent, maskTokenForDisplay(synth3), "rotated token 3 must auto-remask after 30s");
     assert.equal(secretMeta(), null);
   } finally {
+    Date.now = origDateNow;
     env.dom.window.setInterval = origWinSetInterval;
     env.dom.window.clearInterval = origWinClearInterval;
     Object.assign(api, origApi);

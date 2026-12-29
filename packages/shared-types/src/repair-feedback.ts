@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  VULNOLOGY_SUPPORTED_CWES,
+  VULNOLOGY_SUPPORTED_MECHANISM_RULES,
+  VULNOLOGY_SUPPORTED_POLICY_RULES,
+} from "./vulnology.js";
 
 /** Keep these numeric twins of the control-payload constants to avoid an index cycle. */
 const DONE_SUMMARY_MAX_BYTES = 8 * 1024;
@@ -178,6 +183,7 @@ type ZodIssueLike = {
   maximum?: number | bigint;
   minimum?: number | bigint;
   expected?: unknown;
+  values?: readonly unknown[];
   params?: Record<string, unknown>;
 };
 
@@ -188,6 +194,29 @@ function isPayloadFileExclusiveIssue(issue: ZodIssueLike): boolean {
 function isDuplicateDerivedFromIssue(issue: ZodIssueLike): boolean {
   return issue.code === "custom" && issue.params?.kind === "duplicate_derived_from_finding_id";
 }
+
+function isVulnologyRuleRequiredIssue(issue: ZodIssueLike): boolean {
+  return issue.code === "custom" && issue.params?.kind === "vulnology_rule_required";
+}
+
+function isVulnologyEvidenceEmptyIssue(issue: ZodIssueLike): boolean {
+  return issue.code === "custom" && issue.params?.kind === "vulnology_evidence_empty";
+}
+
+function isVulnologyEnumPath(path: string | undefined): boolean {
+  return (
+    path === "vulnology.rule"
+    || path === "verification.vulnology.rule"
+    || path === "vulnology.cwe"
+    || path === "verification.vulnology.cwe"
+  );
+}
+
+const VULNOLOGY_MINIMAL_REQUIRED_FIELDS = [
+  "rule 或 cwe（仅限受支持枚举）",
+  "evidence（非空已核实前提对象）",
+  "sources（可选；附受管 cas_blob URI+sha256 或冻结工作区文件可达成 proved）",
+] as const;
 
 function expectedFromZodIssue(issue: ZodIssueLike, operation: string, path: string | undefined): unknown {
   if (isPayloadFileExclusiveIssue(issue)) {
@@ -202,6 +231,29 @@ function expectedFromZodIssue(issue: ZodIssueLike, operation: string, path: stri
       kind: "unique_uuids",
       min: Number(issue.params?.min ?? 1),
       max: Number(issue.params?.max ?? 8),
+    };
+  }
+  if (isVulnologyRuleRequiredIssue(issue)) {
+    return {
+      kind: "vulnology_rule_required",
+      required_one_of: ["rule", "cwe"],
+      minimal_required_fields: [...VULNOLOGY_MINIMAL_REQUIRED_FIELDS],
+      policy_rules: [...VULNOLOGY_SUPPORTED_POLICY_RULES],
+      mechanism_rules: [...VULNOLOGY_SUPPORTED_MECHANISM_RULES],
+      supported_cwes: [...VULNOLOGY_SUPPORTED_CWES],
+    };
+  }
+  if (isVulnologyEvidenceEmptyIssue(issue)) {
+    return {
+      kind: "vulnology_evidence_empty",
+      minimal_required_fields: [...VULNOLOGY_MINIMAL_REQUIRED_FIELDS],
+    };
+  }
+  if (issue.code === "invalid_value" && Array.isArray(issue.values)) {
+    return {
+      kind: "enum",
+      values: [...issue.values],
+      ...(isVulnologyEnumPath(path) ? { minimal_required_fields: [...VULNOLOGY_MINIMAL_REQUIRED_FIELDS] } : {}),
     };
   }
   if (isUtf8ByteLimitIssue(issue, operation, path)) {
@@ -232,6 +284,18 @@ function sanitizedZodMessage(issue: ZodIssueLike, operation: string, path: strin
   }
   if (isDuplicateDerivedFromIssue(issue)) {
     return `derived_from_finding_ids 存在重复 UUID（${path ?? "derived_from_finding_ids"}）；请去重后仅提交 1-8 条有效来源 Finding UUID 并重试。`;
+  }
+  if (isVulnologyRuleRequiredIssue(issue)) {
+    return "vulnology 至少须提供 rule 或 cwe 之一（仅限 expected 列出的受支持枚举），并附非空 evidence 对象。本次拒绝不终止当前 Job。";
+  }
+  if (isVulnologyEvidenceEmptyIssue(issue)) {
+    return "vulnology.evidence 不能为空对象；请按规则填写已核实的证据前提（可选附受管 cas_blob 或冻结源码 SHA-256 的 sources）。本次拒绝不终止当前 Job。";
+  }
+  if (issue.code === "invalid_value" && Array.isArray(issue.values)) {
+    if (isVulnologyEnumPath(path)) {
+      return `字段 ${path} 不在受支持的 Lean 4 枚举范围内（严禁自造规则名或不支持的 CWE）。请仅从 expected.values 选择受支持值，并保留非空 evidence 后重试；本次拒绝不终止当前 Job。`;
+    }
+    return `${INVALID_CONTROL_CONTRACT} 字段 ${path ?? "input"} 取值不在允许枚举范围内。`;
   }
   if (isUtf8ByteLimitIssue(issue, operation, path)) {
     const max = expected && typeof expected === "object" && "max" in expected
@@ -303,6 +367,21 @@ function nextActionFor(input: {
   }
   if (input.code === "finding_evidence_insufficient" || input.code === "finding_impact_ungrounded") {
     return "按 expected 补齐可定位的实证证据引用（evidence_refs / artifact 句柄）或实证 observed_impact，勿将潜在假设冒充已发生结果；本次拒绝不终止当前 Job，修正后使用新的 Idempotency-Key 重新调用 emit_finding。";
+  }
+  if (input.expected && typeof input.expected === "object" && input.expected !== null && "kind" in input.expected) {
+    const kind = (input.expected as { kind?: string }).kind;
+    if (kind === "vulnology_rule_required") {
+      return "从 expected.policy_rules、expected.mechanism_rules 或 expected.supported_cwes 选择受支持 rule/cwe，并保留非空 evidence 对象（正式证成另需受管 cas_blob 或冻结源码 SHA-256 的 sources），再用新的 Idempotency-Key 重新提交。本次拒绝不终止 Job。";
+    }
+    if (kind === "vulnology_evidence_empty") {
+      return "补齐 vulnology.evidence 中已核实的结构化前提（不可为空对象或伪造布尔值），再用新的 Idempotency-Key 重新提交。本次拒绝不终止 Job。";
+    }
+    if (kind === "enum") {
+      if (isVulnologyEnumPath(input.path)) {
+        return `从 expected.values 选择受支持的 rule/cwe（若无对应机理规则可改用 finding.gate），确认 evidence 非空后用新的 Idempotency-Key 重新提交；本次拒绝不终止 Job。`;
+      }
+      return `将 ${input.path ?? "字段"} 改为 expected.values 中的允许值后，使用新的 Idempotency-Key 重新提交。`;
+    }
   }
   if (input.expected && typeof input.expected === "object" && input.expected !== null && "kind" in input.expected
     && (input.expected as { kind?: string }).kind === "payload_file_exclusive") {

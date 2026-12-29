@@ -307,3 +307,153 @@ test('streaming dumpArchiveToFile, listArchiveFile, and restoreArchiveFile pipe 
     );
   }
 });
+
+test('#1977 bounded-heap (--max-old-space-size=256) > 512 MiB same sample streams dump -> list -> restore with matching content hash', {timeout: 240_000}, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'maintenance-stream-520m-'));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+
+  const transportUrl = new URL('./platform-upgrade-maintenance-transport.mjs', import.meta.url).href;
+  const fakeDockerScript = join(directory, 'fake-docker-520m.mjs');
+  const dumpMetaFile = join(directory, 'dump-meta.json');
+  const restoreMetaFile = join(directory, 'restore-meta.json');
+  const runnerScript = join(directory, 'runner.mjs');
+  const totalPayloadMiB = 520;
+
+  await writeFile(fakeDockerScript, `
+    import fs from 'node:fs';
+    import crypto from 'node:crypto';
+    const args = process.argv.slice(2);
+    const TOTAL_MIB = ${totalPayloadMiB};
+    (async () => {
+      if (args.includes('ps') && args.includes('-q')) {
+        process.stdout.write('b'.repeat(64) + '\\n');
+        process.exit(0);
+      }
+      if (args[0] === 'exec' && args.includes('pg_dump')) {
+        const hash = crypto.createHash('sha256');
+        const header = Buffer.from('PGDMP-520M-HEADER-');
+        hash.update(header);
+        process.stdout.write(header);
+        const chunk = Buffer.alloc(1024 * 1024, 0x5a);
+        for (let i = 0; i < TOTAL_MIB; i++) {
+          hash.update(chunk);
+          if (!process.stdout.write(chunk)) {
+            await new Promise(resolve => process.stdout.once('drain', resolve));
+          }
+        }
+        const trailer = Buffer.from('-520M-TRAILER');
+        hash.update(trailer);
+        process.stdout.write(trailer);
+        await new Promise(resolve => process.stdout.end(resolve));
+        fs.writeFileSync(${JSON.stringify(dumpMetaFile)}, JSON.stringify({
+          uncompressedBytes: header.length + TOTAL_MIB * 1024 * 1024 + trailer.length,
+          sha256: hash.digest('hex'),
+        }));
+        process.exitCode = 0;
+        return;
+      }
+      if (args[0] === 'exec' && args.includes('pg_restore') && args.includes('--list')) {
+        process.stdin.once('data', () => {
+          process.stdout.write('TABLE DATA public global_settings\\nTABLE DATA public schema_meta\\n');
+          process.exit(0);
+        });
+        process.stdin.resume();
+        return;
+      }
+      if (args[0] === 'exec' && args.includes('pg_restore')) {
+        const hash = crypto.createHash('sha256');
+        let total = 0;
+        for await (const chunk of process.stdin) {
+          hash.update(chunk);
+          total += chunk.length;
+        }
+        fs.writeFileSync(${JSON.stringify(restoreMetaFile)}, JSON.stringify({
+          total,
+          sha256: hash.digest('hex'),
+        }));
+        process.exit(0);
+      }
+      process.exit(2);
+    })().catch(error => {
+      process.stderr.write(String(error?.stack || error));
+      process.exit(3);
+    });
+  `);
+
+  const dockerShim = join(directory, 'docker-shim');
+  if (process.platform !== 'win32') {
+    await writeFile(dockerShim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeDockerScript)} "$@"\n`, {mode: 0o755});
+  }
+
+  await writeFile(runnerScript, `
+    import assert from 'node:assert/strict';
+    import {readFileSync} from 'node:fs';
+    import {spawn, spawnSync} from 'node:child_process';
+    import {createMaintenanceTransport, isRunFailure, runFailureMessage} from ${JSON.stringify(transportUrl)};
+    const isWin = process.platform === 'win32';
+    const transport = isWin
+      ? createMaintenanceTransport({
+          compose: ['compose', '-p', 'fixture-520m'],
+          commandEnv: process.env,
+          run: (args, input, env = process.env, allowed = [0]) => {
+            const result = spawnSync(process.execPath, [${JSON.stringify(fakeDockerScript)}, ...args], {input, env});
+            if (isRunFailure(result, allowed)) throw new Error(runFailureMessage(args, result));
+            return result.stdout;
+          },
+          spawn: (_binary, args, options) => spawn(process.execPath, [${JSON.stringify(fakeDockerScript)}, ...args], options),
+        })
+      : createMaintenanceTransport({
+          compose: ['compose', '-p', 'fixture-520m'],
+          commandEnv: process.env,
+          dockerBinary: ${JSON.stringify(dockerShim)},
+        });
+    let peakHeapBytes = 0;
+    const sampleMem = () => {
+      const {heapUsed} = process.memoryUsage();
+      if (heapUsed > peakHeapBytes) peakHeapBytes = heapUsed;
+    };
+    const timer = setInterval(sampleMem, 50);
+    timer.unref();
+    const backupPath = ${JSON.stringify(join(directory, 'maintenance-520m.dump.gz'))};
+    const dumped = await transport.dumpArchiveToFile({
+      role: 'ds_maint',
+      password: 'pw',
+      database: 'deepsonar',
+      filePath: backupPath,
+    });
+    sampleMem();
+    const listed = await transport.listArchiveFile({
+      filePath: backupPath,
+      expectedHash: dumped.sha256,
+    });
+    sampleMem();
+    assert.match(listed.stdout, /TABLE DATA public global_settings/);
+    assert.match(listed.stdout, /TABLE DATA public schema_meta/);
+    await transport.restoreArchiveFile({
+      role: 'ds_maint',
+      password: 'pw',
+      database: 'ds_upgrade_candidate',
+      filePath: backupPath,
+      expectedHash: dumped.sha256,
+    });
+    sampleMem();
+    clearInterval(timer);
+    const dumpMeta = JSON.parse(readFileSync(${JSON.stringify(dumpMetaFile)}, 'utf8'));
+    const restoreMeta = JSON.parse(readFileSync(${JSON.stringify(restoreMetaFile)}, 'utf8'));
+    assert.equal(dumped.uncompressedBytes, dumpMeta.uncompressedBytes);
+    assert.ok(dumped.uncompressedBytes > 512 * 1024 * 1024, 'sample must exceed 512 MiB');
+    assert.equal(restoreMeta.total, dumpMeta.uncompressedBytes);
+    assert.equal(restoreMeta.sha256, dumpMeta.sha256);
+    assert.ok(peakHeapBytes < 200 * 1024 * 1024, \`peak heap exceeded bound: \${peakHeapBytes}\`);
+    process.stdout.write(JSON.stringify({ok: true, uncompressedBytes: dumped.uncompressedBytes, peakHeapBytes}));
+  `);
+
+  const result = spawnSync(process.execPath, ['--max-old-space-size=256', runnerScript], {
+    encoding: 'utf8',
+    timeout: 220_000,
+  });
+  assert.equal(result.status, 0, `bounded-heap child failed: ${result.stderr}`);
+  const summary = JSON.parse(result.stdout);
+  assert.equal(summary.ok, true);
+  assert.equal(summary.uncompressedBytes, Buffer.from('PGDMP-520M-HEADER-').length + totalPayloadMiB * 1024 * 1024 + Buffer.from('-520M-TRAILER').length);
+});

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { insertAuditLog } from "../../audit-write.js";
 import {
   TargetAuthorizationSnapshot,
   TARGET_AUTHORIZATION_PROTOCOL,
@@ -67,14 +68,17 @@ export async function recordTargetAuthorizationGrant(
 ): Promise<TargetAuthorizationGrant> {
   const parsedSnapshot = TargetAuthorizationSnapshot.parse(snapshot);
   const record = grantRecord(projectId, canvasId, parsedSnapshot);
-  await db`
-    INSERT INTO audit_logs (
-      actor_type, actor_id, action, project_id, resource_type, resource_id,
-      request_id, ip, user_agent, before_json, after_json, result, error_code
-    ) VALUES (
-      'system', 'target-authorization', 'task.target_authorization', ${projectId},
-      'canvas', ${canvasId}, NULL, NULL, NULL, NULL, ${JSON.stringify(record)}::text::jsonb, 'ok', NULL
-    )`;
+  await insertAuditLog(db, {
+    actorType: "system",
+    actorId: "target-authorization",
+    action: "task.target_authorization",
+    projectId,
+    resourceType: "canvas",
+    resourceId: canvasId,
+    after: record,
+    result: "ok",
+    errorCode: null,
+  });
   return record;
 }
 

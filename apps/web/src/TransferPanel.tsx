@@ -11,6 +11,7 @@ import { formatBytes } from "./shared-asset-display";
 import { formatTime, HelpTip } from "./ui";
 import { FeedbackNotice } from "./FeedbackNotice";
 import { useOperationFeedback } from "./use-operation-feedback";
+import { isAbortError, startSequentialPolling } from "./polling";
 import {
   PROJECT_EXPORT_MODULES,
   PROJECT_PRESETS,
@@ -175,7 +176,7 @@ function TransferForm({ projectId, scope }: { projectId: string | null; scope: S
   const scopeKey = `${isPlatform ? "platform" : "project"}:${projectId ?? ""}`;
   const { message, kind, flash, clear } = useOperationFeedback(scopeKey);
   const { message: loadError, kind: loadKind, flash: flashLoadError, clear: clearLoadError } = useOperationFeedback(scopeKey);
-  const loadRequestId = useRef(0);
+  const [exportPollEpoch, setExportPollEpoch] = useState(0);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [importId, setImportId] = useState<string | null>(null);
   const [importName, setImportName] = useState("");
@@ -206,22 +207,32 @@ function TransferForm({ projectId, scope }: { projectId: string | null; scope: S
   }, [hasHistory, projectId, options, refreshRange]);
 
   const reload = useCallback(() => {
-    const requestId = ++loadRequestId.current;
-    const p = isPlatform ? api.listPlatformExports() : api.listExports(projectId!);
-    p.then((rows) => {
-      if (requestId !== loadRequestId.current) return;
-      setExports(rows);
-      clearLoadError();
-    }).catch((error) => {
-      if (requestId === loadRequestId.current) flashLoadError(`导出记录加载失败：${error instanceof Error ? error.message : String(error)}`, "error");
-    });
-  }, [isPlatform, projectId, clearLoadError, flashLoadError]);
+    setExportPollEpoch((n) => n + 1);
+  }, []);
 
   useEffect(() => {
-    reload();
-    const t = setInterval(reload, 3000);
-    return () => { clearInterval(t); loadRequestId.current += 1; };
-  }, [reload]);
+    let alive = true;
+    const isActiveExportStatus = (status: string) =>
+      status === "pending" || status === "collecting" || status === "packaging" || status === "running";
+    const stopPolling = startSequentialPolling(async (signal) => {
+      try {
+        const rows = isPlatform
+          ? await api.listPlatformExports(signal)
+          : await api.listExports(projectId!, signal);
+        if (!alive || signal.aborted) return;
+        setExports(rows);
+        clearLoadError();
+        if (!rows.some((row) => isActiveExportStatus(row.status))) return false;
+      } catch (error) {
+        if (!alive || isAbortError(error, signal)) return;
+        flashLoadError(`导出记录加载失败：${error instanceof Error ? error.message : String(error)}`, "error");
+      }
+    }, 3_000, { pauseWhenHidden: true });
+    return () => {
+      alive = false;
+      stopPolling();
+    };
+  }, [isPlatform, projectId, clearLoadError, flashLoadError, exportPollEpoch]);
 
   const toggleSet = <T,>(current: Set<T>, id: T): Set<T> => {
     const next = new Set(current);

@@ -70,6 +70,7 @@ test("dispatcher finally revokes gateway and platform capability tokens together
 async function terminalOwner(ports: Record<string, unknown>) {
   const core=await source("./core.ts");
   const files=[[core,["sameTerminalCanvasNodes","finalizeJob"]],
+    [await source("./audit-write.ts"),["assertAuditJsonObject","encodeAuditJson","insertAuditLog"]],
     [await source("./gateway-token-revocation.ts"),["revokeJobTokensInTransaction"]],
     [await source("./domains/platform-api/tokens.ts"),["revokeJobCapabilityTokens"]]] as const;
   const declarations: string[]=[];
@@ -107,8 +108,8 @@ function terminalTransaction(failTable?:"job_tokens"|"job_capability_tokens") {
       writes.push({table:"job_capability_tokens",reason:values[0]});return [{id:"capability-fixture"}];
     }
     if(query.startsWith("INSERT INTO audit_logs")) {
-      const body=values[2] as Record<string,unknown>;assert.equal(body.job_id,"job-fixture");
-      assert.equal(body.reason,writes[0]!.reason);audits++;return [];
+      const body=values[10] as Record<string,unknown>;assert.equal(body.job_id,"job-fixture");
+      assert.equal(body.reason,writes[0]!.reason);audits++;return [{id:"1",at:"2026-12-29T00:00:00.000Z"}];
     }
     if(query.startsWith("SELECT * FROM jobs")) return [{id:"job-fixture"}];
     throw new Error(`unexpected terminal query: ${query}`);

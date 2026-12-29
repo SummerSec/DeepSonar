@@ -93,8 +93,40 @@ test("throughput treats cancelled as finished and waiting_human as neither succe
   assert.equal(body.jobs.throughput.cancelled, 1);
   assert.equal(body.jobs.throughput.success_rate, 0.25);
   assert.equal(body.jobs.concurrency.waiting_human, 1);
-  assert.equal(body.jobs.concurrency.active, 2);
-  assert.equal(body.jobs.concurrency.utilization, 0.5);
+  assert.equal(body.jobs.concurrency.active, 1);
+  assert.equal(body.jobs.concurrency.utilization, 0.25);
+});
+
+test("#1988 concurrency active and utilization count only execution-slot statuses", () => {
+  const prodCase = ops({
+    jobs: [
+      { key: "running", count: 4 },
+      { key: "waiting_human", count: 8 },
+      { key: "pending", count: 4 },
+      { key: "succeeded", count: 10 },
+    ],
+    waitingHuman: 8,
+    globalCap: 12,
+  });
+  assert.equal(prodCase.jobs.concurrency.active, 4);
+  assert.equal(prodCase.jobs.concurrency.waiting_human, 8);
+  assert.equal(prodCase.jobs.concurrency.global_cap, 12);
+  assert.equal(prodCase.jobs.concurrency.utilization, 0.3333);
+
+  const mixedSlots = ops({
+    jobs: [
+      { key: "claimed", count: 1 },
+      { key: "provisioning", count: 2 },
+      { key: "running", count: 4 },
+      { key: "pending", count: 5 },
+      { key: "waiting_human", count: 6 },
+    ],
+    waitingHuman: 6,
+    globalCap: 10,
+  });
+  assert.equal(mixedSlots.jobs.concurrency.active, 7);
+  assert.equal(mixedSlots.jobs.concurrency.waiting_human, 6);
+  assert.equal(mixedSlots.jobs.concurrency.utilization, 0.7);
 });
 
 test("duration ignores Jobs that never started, and confirmed_vuln is not open high-risk", () => {

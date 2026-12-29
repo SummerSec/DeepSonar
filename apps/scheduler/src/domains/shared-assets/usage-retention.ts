@@ -11,6 +11,7 @@ import type {
   SharedAssetVersionUsageSummary,
 } from "@deepsonar/shared-types";
 import { config } from "../../config.js";
+import { insertAuditLog } from "../../audit.js";
 import { sql } from "../../db.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 
@@ -669,25 +670,22 @@ export async function sweepProjectSharedAssetRetention(input: {
           UPDATE shared_assets
              SET status = 'archived', archived_at = COALESCE(archived_at, now())
            WHERE id = ${candidate.asset_id}`;
-        await tx`
-          INSERT INTO audit_logs (
-            actor_type, actor_id, action, project_id, resource_type, resource_id, before_json, after_json, result
-          ) VALUES (
-            ${input.actorType ?? "internal"},
-            ${input.actorId ?? "retention_sweeper"},
-            'shared_asset.retention.archive',
-            ${input.projectId},
-            'shared_asset',
-            ${candidate.asset_id},
-            ${tx.json({ status: "active", current_version: Number(locked.current_version) } as never)},
-            ${tx.json({
-              status: "archived",
-              logical_key: String(locked.logical_key),
-              retention_days: freshPolicy.retention_days,
-              expires_at: freshSummary.retention.expires_at,
-            } as never)},
-            'ok'
-          )`;
+        await insertAuditLog(tx, {
+          actorType: input.actorType ?? "internal",
+          actorId: input.actorId ?? "retention_sweeper",
+          action: "shared_asset.retention.archive",
+          projectId: input.projectId,
+          resourceType: "shared_asset",
+          resourceId: candidate.asset_id,
+          before: { status: "active", current_version: Number(locked.current_version) },
+          after: {
+            status: "archived",
+            logical_key: String(locked.logical_key),
+            retention_days: freshPolicy.retention_days,
+            expires_at: freshSummary.retention.expires_at,
+          },
+          result: "ok",
+        });
         return true;
       });
       if (archived) archivedCount += 1;

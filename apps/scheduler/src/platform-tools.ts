@@ -128,7 +128,7 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
     "- 独立目标评审使用冻结 task_goal_review 指派，通过 artifact.goal_review 提交整个指定判据的 expected/actual/rationale、限制和本 Job Fact 引用；先保存含本 Attempt 保留文件 URI/hash 的独立证据。没有指派不能自评，satisfied 不等于整体完成或赏金资格。",
     "- 直接参数：`title`（至少 2 个非空白字符）；`description`（至少 16 个非空白字符）；`quantities`（可选，最多 20 条 `{value, unit, basis, ref?}` 数值口径，承重数字必须声明）；`artifact`（可选，通用 Artifact：kind/schema_version/claims/evidence/relations/extensions）；`verification`（可选，仅 Hub 回弹补证 Job 接受）。Plan v2 子任务的 `artifact.extensions[\"plan.output\"]` 必须通过 `emit_fact` 提交，附 `/workspace/...` 普通文件 `uri` 与真实 64 位小写 hex `sha256`（单文件 1B..2MiB、单次 Attempt 合计 <= 8MiB），由平台在接纳前自动留存到当前 Attempt 并返回校验反馈。也可只传 `payload_file`，值为 /workspace 下的安全相对路径。",
     "- 长内容先 Write 完整 JSON 到 /workspace，再只传 `payload_file`；明确大小/截断拒绝按 repair 修正，结果未知按该 operation 契约查询回执或状态；禁止用故意缩短的语义内容重试。",
-    "- `verification` 字段：`finding_id`、`evidence_kind`（review|test）、`outcome`（supports|refutes|inconclusive）、`subject_revision` 必填；test 还应含 `steps`、`expected`、`actual`（或 artifact_refs）。review/test 用 `attempted_refutation` 字符串数组记录实际尝试的反例或阴性对照；不得从 limitations 推断反证尝试。可选 `vulnology` 提交 Lean 4 形式化验证请求（`rule`/`cwe` 至少一项、非空 `evidence`，可选 `expect` 与相对路径+64位 SHA-256 `sources`），严禁伪造布尔前提。没有目标 Finding 的普通测试提交普通 Fact，不传 verification、不编造 finding_id。",
+    "- `verification` 字段：`finding_id`、`evidence_kind`（review|test）、`outcome`（supports|refutes|inconclusive）、`subject_revision` 必填；test 还应含 `steps`、`expected`、`actual`（或 artifact_refs）。review/test 用 `attempted_refutation` 字符串数组记录实际尝试的反例或阴性对照；不得从 limitations 推断反证尝试。`verification.vulnology` 是提交 Lean 4 形式化验证的唯一权威入口：`rule`/`cwe` 仅限参数 schema 枚举（策略规则 `finding.gate`/`platform.oracle`/`claim.gates`/`severity.matrix`、`mech.*` 或 43 项受支持 CWE），配非空已核实 `evidence`；要达成 `proved`（`formal_verified=true`）须在 `sources` 附受管 `cas_blob`（`blob_uri`+`sha256`）或冻结工作区文件 SHA-256。严禁自造规则名或伪造布尔前提。没有目标 Finding 的普通测试提交普通 Fact，不传 verification、不编造 finding_id。",
     "- 时机：每得到一个不在画布中的原子事实立即调用；单 Job 最多 100 条。description 写明证据、来源、推理边界和仍未知内容。",
     '- 普通示例：`{"title":"登录接口使用独立限流键","description":"证据：apps/api/login.ts:42 以 IP 生成键；来源：本地源码；未知：反向代理是否覆盖客户端 IP。"}`',
     '- 补证示例：`{"title":"实测复现未授权读取","description":"步骤与响应见 verification","verification":{"finding_id":"<uuid>","evidence_kind":"test","outcome":"supports","subject_revision":"app@abc123","steps":["构造请求","观察响应"],"expected":"拒绝","actual":"返回其他租户数据","attempted_refutation":["同一身份访问自己的记录作为阴性对照，跨租户仍可读取"]}}`',
@@ -263,8 +263,15 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   propose_next_tasks: [
     "### `propose_next_tasks` — 提案下一批推进项目目标的独立任务",
     "- 仅 `goal_dispatcher` 系统角色可用。参数：`tasks`（1..allowed_dispatch_count 项，每项必填 `title`、`content`、`dedupe_rationale`，可选 `allow_egress`、`task_contract`、`environment`、`shared_asset_inputs`）与 `summary`。",
+    "- 配置默认值与不可逆危害：`allow_egress` 省略时自动继承项目规则 `project_runtime_policy.allow_egress`（通常应省略），创建后永久冻结不可中途补开；显式设为 `false` 会禁用要求出网的专用运行时镜像，且在无本地源码/共享资产/工作区快照时锁死画布；项目 `allow_egress=false` 时严禁设为 `true`。`task_contract`、`environment` 与入口 `shared_asset_inputs` 同样创建后冻结。",
     "- 边界：不得重复已有活跃/等待人工/暂停/定时的任务标题，也不得重启用户暂停、定时或归档的任务；所有任务在 Scheduler 单事务内复核目标修订、空闲槽位与契约预检，可修正错误返回 RepairFeedback。",
     '- 示例：`{"tasks":[{"title":"审计支付回调签名校验","content":"核查支付回调接口验签与重放保护，提交可复现事实或安全发现。","dedupe_rationale":"既有任务仅覆盖登录认证，尚未覆盖支付回调模块"}],"summary":"目标驱动派发 1 项支付回调验签审计任务"}`',
+  ].join("\n"),
+  supersede_blocked_task: [
+    "### `supersede_blocked_task` — 在项目既有授权内替换自身派发的不可逆误配阻塞任务",
+    "- 仅 `goal_dispatcher` 系统角色可用。参数：`blocked_canvas_id`、`conflict_kind`（`egress_disabled_conflict` / `missing_shared_asset_binding` / `immutable_task_contract_or_env_conflict`）、`reason`（可核查审计说明）与 `replacement_task`。",
+    "- 边界：仅允许替换自身派发、无活跃执行/报告作业、无未决外部效果、含 open 人工请求的 `waiting_human` 画布；单条任务血缘最多替换 1 次；严禁越权扩网（项目 `allow_egress=false` 时不得设为 `true`）。原子归档原画布并触发关闭原 `human_requests`，随后重建修正画布。",
+    '- 示例：`{"blocked_canvas_id":"<canvas_id>","conflict_kind":"egress_disabled_conflict","reason":"原画布误冻结 allow_egress=false 导致无法拉取目标源码；项目允许出网，省略该字段重建以继承项目规则。","replacement_task":{"title":"审计支付回调签名校验（继承项目出网）","content":"按项目规则继承出网权限后完成支付回调验签审计。","dedupe_rationale":"替换因误冻结不出网而阻塞的自身派发画布"}}`',
   ].join("\n"),
   enter_idle_sleep: [
     "### `enter_idle_sleep` — 标记项目目标已达成或进入事件驱动休眠",
@@ -309,8 +316,9 @@ const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
   list_workspace_snapshots: "注意：按需只读查询当前画布活跃工作区快照摘要；Hub 可将返回的 snapshot_id/content_sha256 显式冻结到后续 intent，独立复核角色自动隔离 maker 主观笔记与缓存。",
   publish_workspace_snapshot: "注意：仅发布 /workspace 下不含符号链接、硬链接与凭据文件的普通目录为只读 source_baseline；快照仅作输入基线，不构成 Fact/Finding。",
   ack_human_message: "注意：只有显式 ACK 才算已确认；message_id 必须来自注入文本，不得用自然语言替代；拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
-  propose_next_tasks: "注意：tasks 长度不得超过本轮 allowed_dispatch_count，不得与已有活跃/等待/暂停/定时任务重复；收到可修正拒绝按 RepairFeedback 调整后重提，随后调用 mark_job_done 结束。",
-  enter_idle_sleep: "注意：确认无需派发新任务时调用一次 enter_idle_sleep，随后调用 mark_job_done 结束；不要同时调用 propose_next_tasks 与 enter_idle_sleep。",
+  propose_next_tasks: "注意：tasks 长度不得超过本轮 allowed_dispatch_count，不得与已有活跃/等待/暂停/定时任务重复；allow_egress 省略继承项目默认规则且创建后永久冻结，显式设 false 会禁用要求出网的镜像并可能锁死画布；收到可修正拒绝按 RepairFeedback 调整后重提，随后调用 mark_job_done 结束。",
+  supersede_blocked_task: "注意：仅限替换自身派发且 self_heal_eligible=true 的 waiting_human 阻塞画布；单血缘硬上限 1 次，严禁越权扩网；成功归档并重建后调用 mark_job_done 结束，不要同时调用 propose_next_tasks 或 enter_idle_sleep。",
+  enter_idle_sleep: "注意：确认无需派发新任务且无可自愈阻塞时调用一次 enter_idle_sleep，随后调用 mark_job_done 结束；不要同时调用 propose_next_tasks、supersede_blocked_task 与 enter_idle_sleep。",
 };
 
 /**

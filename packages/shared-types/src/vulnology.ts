@@ -233,26 +233,130 @@ export const VulnologySourceBinding = z.union([
 ]);
 export type VulnologySourceBinding = z.infer<typeof VulnologySourceBinding>;
 
+/** DeepSonar-Vulnology 受支持规则枚举（严格对齐 `DeepSonarVulnology/Runner/Registry.lean`）。 */
+export const VULNOLOGY_SUPPORTED_POLICY_RULES = [
+  "finding.gate",
+  "platform.oracle",
+  "claim.gates",
+  "severity.matrix",
+] as const;
+
+export const VULNOLOGY_SUPPORTED_MECHANISM_RULES = [
+  "mech.injection",
+  "mech.rce",
+  "mech.ssrf",
+  "mech.authz",
+  "mech.deserialization",
+  "mech.file-access",
+  "mech.xxe",
+  "mech.secrets",
+  "mech.client-side",
+  "mech.logic-flaw",
+  "mech.logic-replay",
+  "mech.ai-agent",
+  "mech.component",
+  "mech.cloud-native",
+  "mech.crypto",
+] as const;
+
+export const VULNOLOGY_SUPPORTED_CWES = [
+  "CWE-22",
+  "CWE-23",
+  "CWE-36",
+  "CWE-77",
+  "CWE-78",
+  "CWE-79",
+  "CWE-89",
+  "CWE-94",
+  "CWE-119",
+  "CWE-125",
+  "CWE-190",
+  "CWE-191",
+  "CWE-285",
+  "CWE-287",
+  "CWE-295",
+  "CWE-306",
+  "CWE-345",
+  "CWE-346",
+  "CWE-347",
+  "CWE-352",
+  "CWE-353",
+  "CWE-362",
+  "CWE-367",
+  "CWE-415",
+  "CWE-416",
+  "CWE-434",
+  "CWE-502",
+  "CWE-601",
+  "CWE-611",
+  "CWE-653",
+  "CWE-681",
+  "CWE-732",
+  "CWE-787",
+  "CWE-798",
+  "CWE-840",
+  "CWE-862",
+  "CWE-863",
+  "CWE-918",
+  "CWE-942",
+  "CWE-1021",
+  "CWE-1188",
+  "CWE-1395",
+  "CWE-1427",
+] as const;
+
+export const VULNOLOGY_SUPPORTED_RULES = [
+  ...VULNOLOGY_SUPPORTED_POLICY_RULES,
+  ...VULNOLOGY_SUPPORTED_MECHANISM_RULES,
+  ...VULNOLOGY_SUPPORTED_CWES,
+] as const;
+
+export type VulnologySupportedRule = (typeof VULNOLOGY_SUPPORTED_RULES)[number];
+export type VulnologySupportedCwe = (typeof VULNOLOGY_SUPPORTED_CWES)[number];
+
 /**
  * Control API 显式提交的 DeepSonar-Vulnology Lean 4 形式化验证请求块。
  * 供 `emit_fact.verification.vulnology` 与 `emit_finding.vulnology` 共用；
- * 仅接受有界结构化证据，绝不由调度器伪造布尔前提。
+ * 仅接受受支持规则枚举与有界结构化证据，绝不由调度器伪造布尔前提。
  */
 export const VulnologyEvidenceRequest = z
   .object({
-    rule: nonEmptyText(200).optional(),
-    cwe: nonEmptyText(64).optional(),
-    expect: z.enum(["vulnerable", "safe"]).optional(),
-    sources: z.array(VulnologySourceBinding).max(32).optional(),
-    evidence: z.record(z.string().min(1).max(128), z.unknown()),
+    rule: z
+      .enum(VULNOLOGY_SUPPORTED_RULES)
+      .optional()
+      .describe(
+        "受支持的 Lean 4 规则名（策略规则：finding.gate/platform.oracle/claim.gates/severity.matrix；机理规则：mech.*；或受支持 CWE ID）。严禁自造规则名。至少提供 rule 或 cwe 之一。",
+      ),
+    cwe: z
+      .enum(VULNOLOGY_SUPPORTED_CWES)
+      .optional()
+      .describe("受支持的 CWE ID（须属于 Lean 4 注册表 43 项 CWE 枚举）。至少提供 rule 或 cwe 之一。"),
+    expect: z
+      .enum(["vulnerable", "safe"])
+      .optional()
+      .describe("预期判定结论，默认为 vulnerable；safe 表示预期为非漏洞/安全反证。"),
+    sources: z
+      .array(VulnologySourceBinding)
+      .max(32)
+      .optional()
+      .describe(
+        "可选源码/制品锚定列表。要达成 formal_verified=true（status=proved），须绑定受管不可变 cas_blob（blob_uri+sha256）或已冻结工作区文件（path+sha256）；省略时仅返回 deduction_only。",
+      ),
+    evidence: z
+      .record(z.string().min(1).max(128), z.unknown())
+      .describe("非空有界结构化证据对象（最多 64 顶层键、深度 <= 4、序列化 <= 16 KiB），仅填写已核实前提，严禁伪造布尔值。"),
   })
   .strict()
+  .describe(
+    "DeepSonar-Vulnology Lean 4 形式化验证请求。最小必填：rule 或 cwe（仅限受支持枚举）+ 非空 evidence；附受管 cas_blob 或冻结源码 SHA-256 的 sources 可达成 proved。",
+  )
   .superRefine((value, ctx) => {
     if (!value.rule && !value.cwe) {
       ctx.addIssue({
         code: "custom",
         path: ["rule"],
-        message: "vulnology 至少须提供 rule 或 cwe 之一",
+        params: { kind: "vulnology_rule_required" },
+        message: "vulnology 至少须提供受支持枚举中的 rule 或 cwe 之一",
       });
     }
     const entries = Object.entries(value.evidence);
@@ -260,6 +364,7 @@ export const VulnologyEvidenceRequest = z
       ctx.addIssue({
         code: "custom",
         path: ["evidence"],
+        params: { kind: "vulnology_evidence_empty" },
         message: "vulnology.evidence 不能为空对象，须填写已核实证据前提",
       });
       return;

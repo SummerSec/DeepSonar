@@ -94,7 +94,7 @@ export function registerReportRoutes(app: FastifyInstance): void {
       resourceType: "finding",
       resourceId: id,
       projectId: finding.project_id as string,
-      after: result,
+      after: { ...result },
     });
     if (!result.dispatched && !["report_in_flight", "already_succeeded"].includes(result.reason ?? "")) {
       return reply.code(409).send(result);

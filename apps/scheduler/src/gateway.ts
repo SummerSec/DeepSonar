@@ -23,7 +23,7 @@ import { assertGatewayOutputBudget, assertGatewayUnambiguousPolicyJson, gatewayO
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import rateLimit from "@fastify/rate-limit";
-import { audit, recordSystemAudit } from "./audit.js";
+import { audit, insertAuditLog, recordSystemAudit } from "./audit.js";
 import { config } from "./config.js";
 import { jobTokenQuotaExhausted } from "./runtime-knobs.js";
 import {
@@ -448,29 +448,28 @@ export async function mintJobToken(input: {
       expires_at: new Date(Date.now() + ttl * 1000),
     })}
     RETURNING id`;
-  // 铸造记录（无 HTTP 上下文，直接写行；actor = system）
-  await tx`
-    INSERT INTO audit_logs ${sql({
-      actor_type: "system",
-      actor_id: "executor",
-      action: "job_token.mint",
-      project_id: input.projectId,
-      resource_type: "job_token",
-      resource_id: row.id as string,
-      after_json: sql.json({
-        job_id: input.jobId,
-        credential_id: input.credentialId,
-        allowed_models: allowedModels,
-        max_requests: maxRequests,
-        workload,
-        request_total_limit: requestTotalLimit,
-        workload_max_tokens: workloadMaxTokens,
-        expected_provider: expectedProvider,
-        expected_model: expectedModel,
-        expected_route: expectedRoute,
-      } as never),
-      result: "ok",
-    })}`;
+  // 铸造记录（无 HTTP 上下文，直接写行；actor = system，严格复用当前事务 tx）
+  await insertAuditLog(tx, {
+    actorType: "system",
+    actorId: "executor",
+    action: "job_token.mint",
+    projectId: input.projectId,
+    resourceType: "job_token",
+    resourceId: row.id as string,
+    after: {
+      job_id: input.jobId,
+      credential_id: input.credentialId,
+      allowed_models: allowedModels,
+      max_requests: maxRequests,
+      workload,
+      request_total_limit: requestTotalLimit,
+      workload_max_tokens: workloadMaxTokens,
+      expected_provider: expectedProvider,
+      expected_model: expectedModel,
+      expected_route: expectedRoute,
+    },
+    result: "ok",
+  });
   return { plaintext, id: row.id as string };
   });
 }
@@ -1442,7 +1441,13 @@ export function registerGateway(app: FastifyInstance): void {
             attemptId: String(jt.attempt_id), tokenId: String(jt.id), workload: gatewayWorkload(jt.workload), requestId: receiptPath[1]! });
           if (noEffect) {
             const resolved = noEffect.status === "not_started" && noEffect.reason === "gateway_transient"
-              ? await resolveGatewayTransientSettlement(sql, String(jt.job_id), gatewayWorkload(jt.workload), jt.agent_snapshot_json as Record<string, unknown>)
+              ? await resolveGatewayTransientSettlement(
+                sql,
+                String(jt.job_id),
+                gatewayWorkload(jt.workload),
+                jt.agent_snapshot_json as Record<string, unknown>,
+                String(jt.attempt_id),
+              )
               : noEffect;
             inc("deepsonar_gateway_settlement_total", { result: "not_started" });
             return resolved;
@@ -1459,7 +1464,13 @@ export function registerGateway(app: FastifyInstance): void {
           const ownActiveAttempt = jt.attempt_id !== null && String(receipt.attempt_id) === String(jt.attempt_id);
           if (receipt.source === "gateway_error" && receipt.settlement_json?.external_effect === false && ownActiveAttempt) {
             inc("deepsonar_gateway_settlement_total", { result: "not_started" });
-            return resolveGatewayTransientSettlement(sql, String(jt.job_id), gatewayWorkload(jt.workload), jt.agent_snapshot_json as Record<string, unknown>);
+            return resolveGatewayTransientSettlement(
+              sql,
+              String(jt.job_id),
+              gatewayWorkload(jt.workload),
+              jt.agent_snapshot_json as Record<string, unknown>,
+              String(jt.attempt_id),
+            );
           }
           inc("deepsonar_gateway_settlement_total", { result: "settled" });
           return { status: "settled" };
@@ -1968,7 +1979,7 @@ async function auditGateway(
     resourceId?: string | null;
     result?: "ok" | "denied" | "error";
     errorCode?: string | null;
-    after?: unknown;
+    after?: Record<string, unknown> | null;
   },
 ): Promise<void> {
   await audit(req, {

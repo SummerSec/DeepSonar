@@ -47,9 +47,12 @@ export function validateNodeInventory(inventory, registeredWorkerIds) {
 /** Self-contained actor shipped over stdin. Only Node stdlib and Docker Compose are required remotely. */
 export async function remoteNodeAction(request, testDependencies = {}) {
   const fs = await import("node:fs/promises");
+  const { createWriteStream } = await import("node:fs");
   const path = await import("node:path");
   const { randomUUID } = await import("node:crypto");
-  const { execFile: exec, spawnSync } = await import("node:child_process");
+  const { execFile: exec, spawn, spawnSync } = await import("node:child_process");
+  const { Transform, Writable } = await import("node:stream");
+  const { pipeline } = await import("node:stream/promises");
   const { promisify } = await import("node:util");
   const execute = promisify(exec);
   const run = testDependencies.run ?? (async (args) => {
@@ -58,6 +61,8 @@ export async function remoteNodeAction(request, testDependencies = {}) {
   });
   const archiveMaxBytes = 64 * 1024 * 1024;
   const archiveLimitError = () => Object.assign(new Error("worker opensandbox backup exceeds 64 MiB"), {code: "ARCHIVE_TOO_LARGE"});
+  const useStreamingBinary = Boolean(testDependencies.spawn) || (!testDependencies.runBinary && !testDependencies.spawnSync);
+  const spawnDocker = testDependencies.spawn ?? spawn;
   const runBinary = testDependencies.runBinary ?? ((args, input) => {
     // spawnSync counts stderr against maxBuffer too. A Docker warning must
     // not truncate a valid archive or hide the first byte over the limit.
@@ -69,6 +74,58 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     if (result.error || result.status !== 0) throw new Error("managed node Docker operation failed; target remains fenced");
     return result.stdout;
   });
+  const streamDockerInputFromFile = async (args, filePath, expectedSha) => {
+    const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+    const handle = await fs.open(filePath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.size === 0 || info.size > archiveMaxBytes) throw new Error("invalid worker opensandbox backup file or size");
+      const child = spawnDocker("docker", args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+      const stdoutChunks = [];
+      let stdoutBytes = 0;
+      child.stdout?.on("data", chunk => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        stdoutBytes += buf.length;
+        if (stdoutBytes <= 16 * 1024 * 1024) stdoutChunks.push(buf);
+      });
+      child.stderr?.resume();
+      let closed = false;
+      const timer = setTimeout(() => { if (!closed) try { child.kill("SIGKILL"); } catch {} }, 180_000);
+      timer.unref?.();
+      const exitPromise = new Promise(resolve => {
+        let spawnErr = null;
+        child.once("error", err => { spawnErr = err; });
+        child.once("close", (status, signal) => { closed = true; clearTimeout(timer); resolve({ status, signal, error: spawnErr }); });
+      });
+      const digestHash = createHash("sha256");
+      let totalBytes = 0;
+      const limiter = new Transform({
+        transform(chunk, _encoding, callback) {
+          totalBytes += chunk.length;
+          if (totalBytes > archiveMaxBytes) { callback(archiveLimitError()); return; }
+          digestHash.update(chunk);
+          callback(null, chunk);
+        },
+      });
+      let streamError = null;
+      try {
+        await pipeline(handle.createReadStream({ autoClose: false }), limiter, child.stdin);
+      } catch (error) {
+        streamError = error;
+        if (!closed) try { child.kill("SIGTERM"); } catch {}
+      }
+      const exit = await exitPromise;
+      if (streamError?.code === "ARCHIVE_TOO_LARGE") throw streamError;
+      if (exit.error || exit.status !== 0) throw new Error("managed node Docker operation failed; target remains fenced");
+      if (streamError && !["EPIPE", "EOF", "ERR_STREAM_DESTROYED", "ECONNRESET"].includes(streamError?.code)) throw streamError;
+      if ((await handle.stat()).size !== info.size || totalBytes !== info.size) throw new Error("worker opensandbox backup size changed");
+      const digest = digestHash.digest("hex");
+      if (expectedSha !== undefined && digest !== expectedSha) throw new Error("worker opensandbox backup sha256 mismatch");
+      return { stdout: Buffer.concat(stdoutChunks).toString("utf8"), digest };
+    } finally {
+      await handle.close();
+    }
+  };
   // The compressed volume backup shares the capture limit, not the TOML/receipt limit.
   const readArchive = async file => {
     const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
@@ -92,7 +149,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
   const { node, generation, action, inventoryBindingHash } = request;
   validateNodeInventory({ nodes: [node] });
   if (!/^[a-f0-9-]{36}$/.test(generation) || !/^[a-f0-9]{64}$/.test(inventoryBindingHash)) throw new Error("invalid upgrade generation or inventory binding");
-  if (!["prepare", "inspect", "fence", "inspect-source"].includes(action)) throw new Error("invalid managed node action");
+  if (!["prepare", "inspect", "fence", "inspect-source", "prepull-images"].includes(action)) throw new Error("invalid managed node action");
   const sha = value => createHash("sha256").update(value).digest("hex");
   const binding = sha(JSON.stringify(node));
   const root = await fs.realpath(node.directory);
@@ -102,7 +159,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
   }
   const upgradeRoot = path.join(root, ".upgrade");
   const directory = path.join(upgradeRoot, generation);
-  if (action !== "inspect-source" && action !== "fence") {
+  if (action !== "inspect-source" && action !== "fence" && action !== "prepull-images") {
     await fs.mkdir(upgradeRoot, { recursive: true, mode: 0o700 });
     if (await fs.realpath(upgradeRoot) !== upgradeRoot) throw new Error("upgrade directory must not be a symlink");
     await fs.mkdir(directory, { mode: 0o700 }).catch(error => { if (error.code !== "EEXIST") throw error; });
@@ -117,7 +174,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
   if (existing.name !== node.project || services.some(service => !existing.services?.[service])) throw new Error("inventory compose project/service mismatch");
   if (node.kind === "worker" && existing.services["worker-agent"].environment?.DEEPSONAR_WORKER_NODE_ID !== node.id) throw new Error("worker inventory ID must match the configured installation identity");
   let metadata;
-  if (action !== "inspect-source") {
+  if (action !== "inspect-source" && action !== "prepull-images") {
     try { metadata = JSON.parse(await fs.readFile(metadataPath, "utf8")); } catch (error) { if (error.code !== "ENOENT") throw new Error("invalid managed node state"); }
   }
   if (metadata) {
@@ -158,6 +215,13 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     }
     throw new Error("worker opensandbox storage mount unsupported");
   };
+  const assertSafeWorkerListing = listing => {
+    const entries = listing.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    if (!entries.length || entries.some(entry => {
+      const normalized = entry.replaceAll("\\", "/");
+      return normalized.startsWith("/") || normalized.split("/").includes("..");
+    })) throw new Error("worker opensandbox backup archive contains unsafe entry");
+  };
   const verifyWorkerArchive = (helperImage, bytes, expectedSha, preflight = false) => {
     if (!Buffer.isBuffer(bytes) || !bytes.length) throw new Error("worker opensandbox backup archive is empty");
     if (bytes.length > archiveMaxBytes) throw archiveLimitError();
@@ -168,25 +232,97 @@ export async function remoteNodeAction(request, testDependencies = {}) {
       "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
       "--entrypoint=tar", helperImage, "-tzf", "-",
     ], bytes).toString();
-    const entries = listing.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-    if (!entries.length || entries.some(entry => {
-      const normalized = entry.replaceAll("\\", "/");
-      return normalized.startsWith("/") || normalized.split("/").includes("..");
-    })) throw new Error("worker opensandbox backup archive contains unsafe entry");
+    assertSafeWorkerListing(listing);
+    return digest;
+  };
+  const verifyWorkerArchiveFile = async (helperImage, filePath, expectedSha, preflight = false) => {
+    if (!useStreamingBinary) {
+      return verifyWorkerArchive(helperImage, await readArchive(filePath), expectedSha, preflight);
+    }
+    const { stdout: listing, digest } = await streamDockerInputFromFile([
+      "run", "--rm", ...(preflight ? ["--pull=never"] : []), "-i", "--network=none", "--read-only", "--cap-drop=ALL",
+      "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
+      "--entrypoint=tar", helperImage, "-tzf", "-",
+    ], filePath, expectedSha);
+    assertSafeWorkerListing(listing);
     return digest;
   };
   const helperImage = existing.services["worker-agent"]?.image;
-  const captureWorkerArchive = (preflight = false) => {
+  const captureWorkerArchive = async (preflight = false, targetFilePath = null) => {
     if (typeof helperImage !== "string" || !helperImage) throw new Error("worker helper image unavailable");
-    const raw = runBinary([
+    const tarArgs = [
       "run", "--rm", ...(preflight ? ["--pull=never"] : []), "--network=none", "--read-only", "--cap-drop=ALL",
       "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
       "--mount", workerMountSpec(osMounts[0], true),
       "--entrypoint=tar", helperImage, "-czf", "-", "-C", "/opensandbox-data", ".",
-    ]);
-    const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-    const backupSha = verifyWorkerArchive(helperImage, bytes, undefined, preflight);
-    return { bytes, backupSha };
+    ];
+    if (!useStreamingBinary) {
+      const raw = runBinary(tarArgs);
+      const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      const backupSha = verifyWorkerArchive(helperImage, bytes, undefined, preflight);
+      return { bytes, backupSha, streamedToFile: false };
+    }
+    const child = spawnDocker("docker", tarArgs, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    let closed = false;
+    const timer = setTimeout(() => { if (!closed) try { child.kill("SIGKILL"); } catch {} }, 180_000);
+    timer.unref?.();
+    const exitPromise = new Promise(resolve => {
+      let spawnErr = null;
+      child.once("error", err => { spawnErr = err; });
+      child.once("close", (status, signal) => { closed = true; clearTimeout(timer); resolve({ status, signal, error: spawnErr }); });
+    });
+    const digestHash = createHash("sha256");
+    let totalBytes = 0;
+    const limiter = new Transform({
+      transform(chunk, _encoding, callback) {
+        totalBytes += chunk.length;
+        if (totalBytes > archiveMaxBytes) { callback(archiveLimitError()); return; }
+        digestHash.update(chunk);
+        callback(null, chunk);
+      },
+    });
+    let tempPath = null;
+    let fileHandle = null;
+    let sink;
+    if (targetFilePath) {
+      const current = await fs.lstat(targetFilePath).catch(error => { if (error.code !== "ENOENT") throw error; return null; });
+      if (current?.isSymbolicLink()) throw new Error("refusing managed file symlink");
+      tempPath = `${targetFilePath}.tmp-${randomUUID()}`;
+      fileHandle = await fs.open(tempPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+      sink = createWriteStream(tempPath, { fd: fileHandle.fd, autoClose: false });
+    } else {
+      sink = new Writable({ write(_chunk, _encoding, callback) { callback(); } });
+    }
+    let streamError = null;
+    try {
+      await pipeline(child.stdout, limiter, sink);
+    } catch (error) {
+      streamError = error;
+      if (!closed) try { child.kill("SIGTERM"); } catch {}
+    }
+    const exit = await exitPromise;
+    try {
+      if (streamError?.code === "ARCHIVE_TOO_LARGE") throw streamError;
+      if (exit.error || exit.status !== 0) throw new Error("managed node Docker operation failed; target remains fenced");
+      if (streamError) throw streamError;
+      if (totalBytes === 0) throw new Error("worker opensandbox backup archive is empty");
+      const backupSha = digestHash.digest("hex");
+      if (targetFilePath && fileHandle && tempPath) {
+        await fileHandle.sync();
+        await fileHandle.close();
+        fileHandle = null;
+        await fs.rename(tempPath, targetFilePath);
+        tempPath = null;
+        const parent = await fs.open(path.dirname(targetFilePath), "r");
+        try { await parent.sync(); } finally { await parent.close(); }
+        await verifyWorkerArchiveFile(helperImage, targetFilePath, backupSha, preflight);
+        return { bytes: null, backupSha, streamedToFile: true };
+      }
+      return { bytes: null, backupSha, streamedToFile: false };
+    } finally {
+      if (fileHandle) await fileHandle.close().catch(() => {});
+      if (tempPath) await fs.unlink(tempPath).catch(() => {});
+    }
   };
   // A stopped, never-replaced source instance can be resumed only with a
   // matching pre-drain identity and a newly verified, unchanged volume.
@@ -272,6 +408,44 @@ export async function remoteNodeAction(request, testDependencies = {}) {
       containerImage: typeof beforeOpenSandbox?.Config?.Image === "string" ? beforeOpenSandbox.Config.Image.trim() : null,
     };
   };
+  const pullImageRefs = async refs => {
+    const pulled = [];
+    for (const digestRef of refs.filter(Boolean)) {
+      let cached = true;
+      try { await run(["image", "inspect", digestRef]); } catch { cached = false; }
+      if (!cached) {
+        await run(["pull", digestRef]);
+        await run(["image", "inspect", digestRef]);
+      }
+      pulled.push(digestRef);
+    }
+    return pulled;
+  };
+  if (action === "prepull-images") {
+    if (node.kind !== "worker") throw new Error("prepull-images only supports worker nodes");
+    if (request.opensandboxImage !== undefined && !isOfficialOpenSandboxServerImage(request.opensandboxImage)) {
+      throw new Error("candidate opensandbox digest reference is required");
+    }
+    if (request.opensandboxExecdImage !== undefined && !isOfficialOpenSandboxExecdImage(request.opensandboxExecdImage)) {
+      throw new Error("candidate opensandbox execd digest reference is required");
+    }
+    if (request.opensandboxEgressImage !== undefined && !isOfficialOpenSandboxEgressImage(request.opensandboxEgressImage)) {
+      throw new Error("candidate opensandbox egress digest reference is required");
+    }
+    const images = await pullImageRefs([
+      request.opensandboxImage,
+      request.opensandboxExecdImage,
+      request.opensandboxEgressImage,
+    ]);
+    return {
+      node_id: node.id,
+      kind: node.kind,
+      generation,
+      binding_hash: binding,
+      inventory_binding_hash: inventoryBindingHash,
+      images,
+    };
+  }
   if (action === "inspect-source") {
     if (node.kind !== "worker") throw new Error("inspect-source only supports worker nodes");
     const actual = await resolveWorkerActualConfigSource();
@@ -282,7 +456,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
       if (!isOfficialOpenSandboxServerImage(request.opensandboxImage)) throw new Error("invalid target Server image");
       if (actual.containerImage && actual.containerImage !== request.opensandboxImage) {
         // Discard the live sample. Only the stopped capture can become a rollback backup.
-        if (osMounts.length === 1) captureWorkerArchive(true);
+        if (osMounts.length === 1) await captureWorkerArchive(true);
         else if (declaresDataVolume || osMounts.length) throw new Error("worker opensandbox durable storage mount unavailable");
       }
     }
@@ -599,14 +773,11 @@ export async function remoteNodeAction(request, testDependencies = {}) {
     const requestHash = sha(JSON.stringify(evidence));
     if (metadata && metadata.request_hash !== requestHash) throw new Error("generation already bound to a different candidate");
     const ensureWorkerImages = async () => {
-      for (const digestRef of [evidence.opensandbox_execd_image, evidence.opensandbox_egress_image].filter(Boolean)) {
-        let cached = true;
-        try { await run(["image", "inspect", digestRef]); } catch { cached = false; }
-        if (!cached) {
-          await run(["pull", digestRef]);
-          await run(["image", "inspect", digestRef]);
-        }
-      }
+      await pullImageRefs([
+        evidence.opensandbox_image,
+        evidence.opensandbox_execd_image,
+        evidence.opensandbox_egress_image,
+      ]);
     };
     const restoringWorker = node.kind === "worker"
       && Boolean(request.restoreOpensandboxBackupFromGeneration || request.restoreOpensandboxConfigFromGeneration);
@@ -676,14 +847,23 @@ export async function remoteNodeAction(request, testDependencies = {}) {
               throw new Error("worker opensandbox rollback backup binding mismatch");
             }
             if (osMounts.length !== 1 || typeof helperImage !== "string" || !helperImage) throw new Error("worker opensandbox durable storage mount unavailable");
-            const bytes = await readArchive(path.join(sourceDir, "opensandbox-data.tar.gz"));
-            verifyWorkerArchive(helperImage, bytes, origMeta.backup_sha256);
-            const restoreOutput = runBinary([
+            const sourceArchivePath = path.join(sourceDir, "opensandbox-data.tar.gz");
+            const restoreArgs = [
               "run", "--rm", "-i", "--network=none", "--read-only", "--cap-drop=ALL",
               "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
               "--mount", workerMountSpec(osMounts[0], false),
               "--entrypoint=/app/.venv/bin/python3", request.opensandboxImage, "-c", STAGED_RESTORE_PY,
-            ], bytes).toString().trim();
+            ];
+            let restoreOutput;
+            if (useStreamingBinary) {
+              await verifyWorkerArchiveFile(helperImage, sourceArchivePath, origMeta.backup_sha256);
+              ({ stdout: restoreOutput } = await streamDockerInputFromFile(restoreArgs, sourceArchivePath, origMeta.backup_sha256));
+              restoreOutput = restoreOutput.trim();
+            } else {
+              const bytes = await readArchive(sourceArchivePath);
+              verifyWorkerArchive(helperImage, bytes, origMeta.backup_sha256);
+              restoreOutput = runBinary(restoreArgs, bytes).toString().trim();
+            }
             let restoreReceipt;
             try { restoreReceipt = JSON.parse(restoreOutput); } catch { throw new Error("worker opensandbox staged restore returned invalid receipt"); }
             if (restoreReceipt?.restored !== true || !Number.isSafeInteger(restoreReceipt.sqlite_verified) || restoreReceipt.sqlite_verified < 0) {
@@ -716,14 +896,14 @@ export async function remoteNodeAction(request, testDependencies = {}) {
               throw new Error("worker opensandbox backup binding mismatch");
             }
             if (typeof helperImage !== "string" || !helperImage) throw new Error("worker helper image unavailable");
-            verifyWorkerArchive(helperImage, await readArchive(backupFilePath), existingBackup.backup_sha256);
+            await verifyWorkerArchiveFile(helperImage, backupFilePath, existingBackup.backup_sha256);
           }
         } else if (metadata) {
           throw new Error("worker opensandbox backup receipt missing after preparation");
         } else if (beforeOpenSandbox && beforeOpenSandbox.Config?.Image && beforeOpenSandbox.Config.Image !== request.opensandboxImage) {
           if (osMounts.length === 1) {
             let captured;
-            try { captured = captureWorkerArchive(); } catch (error) {
+            try { captured = await captureWorkerArchive(false, backupFilePath); } catch (error) {
               // Only a first, read-only capture can issue this receipt. It can
               // never authorize a candidate start, even on a same-generation retry.
               if (!metadata && stoppedSourceMatches() && workerConfigSourceBackup
@@ -740,8 +920,8 @@ export async function remoteNodeAction(request, testDependencies = {}) {
               }
               throw error;
             }
-            const { bytes, backupSha } = captured;
-            await privateWrite(backupFilePath, bytes);
+            const { bytes, backupSha, streamedToFile } = captured;
+            if (!streamedToFile) await privateWrite(backupFilePath, bytes);
             await privateWrite(backupMetaPath, JSON.stringify({
               kind: "backup",
               generation, binding_hash: binding,
@@ -919,6 +1099,7 @@ export function createManagedNodeRunner({ inventory, registeredWorkerIds, transp
     prepareWorker: input => invoke("prepare", input, "worker"),
     prepareControl: input => invoke("prepare", input, "control"),
     inspectSource: input => invoke("inspect-source", input, "worker"),
+    prepullWorkerImages: input => invoke("prepull-images", input, "worker"),
     inspect: input => invoke("inspect", input),
     fence: input => invoke("fence", input),
   };

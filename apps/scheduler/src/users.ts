@@ -8,6 +8,7 @@ import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypt
 import { constants as fsConstants } from "node:fs";
 import { open } from "node:fs/promises";
 import { config } from "./config.js";
+import { insertAuditLog } from "./audit.js";
 import { sql } from "./db.js";
 import { consumeLoginAttempt, LoginRateLimitError } from "./login-rate-limit.js";
 import { warnSwallowedError } from "./safe-error-log.js";
@@ -178,13 +179,14 @@ export async function ensureBootstrapAdmin(secretFile = process.env.DEEPSONAR_BO
 
     // Startup has no Fastify request context. Keep the audit append-only and
     // include only safe identity metadata (never the seed password/hash).
-    await tx`
-      INSERT INTO audit_logs (
-        actor_type, actor_id, action, resource_type, resource_id, after_json
-      ) VALUES (
-        'system', 'scheduler', 'auth.bootstrap_admin_seed', 'user', ${user.id},
-        ${tx.json({ username: user.username, role: user.role } as never)}
-      )`;
+    await insertAuditLog(tx, {
+      actorType: "system",
+      actorId: "scheduler",
+      action: "auth.bootstrap_admin_seed",
+      resourceType: "user",
+      resourceId: user.id,
+      after: { username: user.username, role: user.role },
+    });
   });
   return { created, user };
 }

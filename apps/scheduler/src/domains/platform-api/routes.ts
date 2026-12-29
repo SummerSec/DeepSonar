@@ -2,6 +2,7 @@ import { planRevisionReceipt, isPlanRevisionKey } from "./plan-revision-receipt.
 import { invokeDurablePlanDecision, readPlanReceipt, PLAN_RECEIPT_OPERATIONS, type PlanReceiptOperation } from "./plan-receipt.js";
 import { readCompletionRecoveryProjection } from "../job-attempt/recovery.js";
 import { readControlReceiptByKey, controlInputDigest } from "../event-ingestion/control-receipt.js";
+import { insertAuditLog } from "../../audit.js";
 import { sql } from "../../db.js";
 import { invokeDurableCompletion } from "./completion.js";
 import { readCompletionExecutionState } from "./completion-state.js";
@@ -394,14 +395,19 @@ async function recordPlatformApiCallAudit(entry: {
       duration_ms: Math.max(0, Math.round(entry.durationMs)),
       ...(entry.failureDetail ? { failure_detail: entry.failureDetail } : {}),
     };
-    await sql`
-      INSERT INTO audit_logs (
-        actor_type, actor_id, action, project_id,
-        resource_type, resource_id, after_json, result, error_code
-      ) VALUES (
-        'system', 'scheduler', ${PLATFORM_API_CALLED_ACTION}, ${entry.projectId},
-        'job', ${entry.jobId}, ${sql.json(afterPayload as never)}, ${result}, ${entry.errorCode ?? null}
-      )`;
+    await insertAuditLog(sql, {
+      actorType: "system",
+      actorId: "scheduler",
+      action: PLATFORM_API_CALLED_ACTION,
+      projectId: entry.projectId,
+      resourceType: "job",
+      resourceId: entry.jobId,
+      after: afterPayload,
+      result,
+      errorCode: entry.errorCode ?? null,
+      bestEffort: true,
+      onError: () => {},
+    });
   } catch {
     // 审计写入失败不影响主 API 响应，也不破坏无 DB 的单元测试。
   }

@@ -93,7 +93,13 @@ export const PLATFORM_TOOL_META: Record<PlatformToolName, PlatformToolMetaEntry>
     group: "workflow",
     title: "提案目标驱动任务",
     summary: "仅目标驱动角色按空槽提案新任务",
-    description: "仅目标驱动系统角色可用，按空闲槽位与任务数量提案下一批独立任务。",
+    description: "仅目标驱动系统角色可用，按并发任务上限空位提案下一批独立任务。",
+  },
+  supersede_blocked_task: {
+    group: "workflow",
+    title: "替换自锁任务",
+    summary: "仅目标驱动角色在既有授权内替换误配阻塞任务",
+    description: "仅目标驱动系统角色可用，归档自身派发的不可逆误配阻塞画布并按修正配置重建（单血缘上限 1 次）。",
   },
   enter_idle_sleep: {
     group: "workflow",

@@ -168,7 +168,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   emit_fact: {
     summary: "Emit a fact proposal",
-    description: "Submit a fact proposal to the current Job canvas. Jobs authorized for submit_task_knowledge_suggestion, record_knowledge_feedback, or request_project_knowledge may receive knowledge_source_refs containing current-Attempt Fact and Evidence {kind, ref, content_hash} references from the accepted submission.",
+    description: "Submit a fact proposal to the current Job canvas. Independent review/test jobs submit formal verification exclusively via verification.vulnology using supported rule/cwe enums from this schema, non-empty verified evidence, and managed cas_blob or frozen workspace sources for formal_verified=true. Jobs authorized for submit_task_knowledge_suggestion, record_knowledge_feedback, or request_project_knowledge may receive knowledge_source_refs containing current-Attempt Fact and Evidence {kind, ref, content_hash} references from the accepted submission.",
     readOnly: false,
     eventType: "fact",
   },
@@ -216,7 +216,13 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   propose_next_tasks: {
     summary: "Propose independent next tasks for a project goal round",
-    description: "Goal dispatcher system role only. Submit up to allowed_dispatch_count non-duplicate tasks to advance the active project goal round. Scheduler re-validates round revision, autopilot switch, live free slots, TaskContract preflight, and shared asset inputs inside one transaction; correctable errors return RepairFeedback.",
+    description: "Goal dispatcher system role only. Submit up to allowed_dispatch_count non-duplicate tasks to advance the active project goal round. Optional fields (allow_egress, task_contract, environment, shared_asset_inputs) are frozen at canvas creation and cannot be patched retroactively; omit allow_egress to inherit project_runtime_policy.allow_egress. Explicitly setting allow_egress=false disables egress-requiring runtime images and blocks canvases lacking local source/shared assets/snapshots; requesting allow_egress=true when project policy forbids egress is rejected. Scheduler re-validates round revision, autopilot switch, live free slots, TaskContract preflight, and shared asset inputs inside one transaction; correctable errors return RepairFeedback.",
+    readOnly: false,
+    eventType: null,
+  },
+  supersede_blocked_task: {
+    summary: "Archive and recreate a self-dispatched waiting_human task blocked by immutable misconfiguration",
+    description: "Goal dispatcher system role only. Within existing project authorization, atomically cancel and archive a self-dispatched waiting_human canvas (with open human_requests, zero active jobs, and zero unsettled external effects), let the DB trigger close its open human_requests, and dispatch a corrected replacement canvas. Enforces a hard lineage cap (max 1 supersede per root canvas) and forbids authorization expansion (e.g. allow_egress=true when project allow_egress=false). Correctable errors return RepairFeedback.",
     readOnly: false,
     eventType: null,
   },

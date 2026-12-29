@@ -24,6 +24,8 @@ import {
   GOAL_DISPATCHER_ROLE_NAME,
   PROPOSE_NEXT_TASKS_OPERATION,
   ProposeNextTasksPayload,
+  SUPERSEDE_BLOCKED_TASK_OPERATION,
+  SupersedeBlockedTaskPayload,
 } from "./project-goal-autopilot.js";
 export * from "./vulnology.js";
 import { VulnologyEvidenceRequest } from "./vulnology.js";
@@ -412,7 +414,7 @@ export const VerificationEvidence = z
   attempted_refutation: z.array(nonEmptyText(2000)).max(20).optional(),
   limitations: z.array(z.string().max(1000).regex(/\S/)).max(20).optional(),
   /** 显式提交的 DeepSonar-Vulnology Lean 4 形式化验证请求块。 */
-  vulnology: VulnologyEvidenceRequest.optional(),
+  vulnology: VulnologyEvidenceRequest.optional().describe("独立复核/测试提交形式化验证的唯一权威入口；须用受支持 rule/cwe 枚举与非空已核实 evidence，附受管 cas_blob/冻结源码 sources 可达成 proved。"),
   /** 可选独立对照检查证据（观察模式，#1697）。 */
   control_check: VerificationControlCheck.optional(),
   })
@@ -600,7 +602,7 @@ export const FindingPayload = z
     impact: FindingImpact.optional(),
     deterministic_poc: DeterministicPocSpec.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
-    vulnology: VulnologyEvidenceRequest.optional(),
+    vulnology: VulnologyEvidenceRequest.optional().describe("仅作可选只读候选，不授予独立 formal_verified=true；须符合受支持 rule/cwe 枚举。"),
     derived_from_finding_ids: DerivedFromFindingIds.optional(),
     raw: z.record(z.string(), z.unknown()).optional(), // SARIF result 原文
   })
@@ -630,7 +632,7 @@ export const EmitFindingDirectPayload = z
     impact: FindingImpact.optional(),
     deterministic_poc: DeterministicPocSpec.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
-    vulnology: VulnologyEvidenceRequest.optional(),
+    vulnology: VulnologyEvidenceRequest.optional().describe("仅作可选只读候选，不授予独立 formal_verified=true；须符合受支持 rule/cwe 枚举。"),
     derived_from_finding_ids: DerivedFromFindingIds.optional(),
   })
   .strict();
@@ -652,7 +654,7 @@ export const EmitFindingPayload = z
     impact: FindingImpact.optional(),
     deterministic_poc: DeterministicPocSpec.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
-    vulnology: VulnologyEvidenceRequest.optional(),
+    vulnology: VulnologyEvidenceRequest.optional().describe("仅作可选只读候选，不授予独立 formal_verified=true；须符合受支持 rule/cwe 枚举。"),
     derived_from_finding_ids: DerivedFromFindingIds.optional(),
     payload_file: z.string().min(1).max(200).regex(/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._/-]+$/).optional(),
   })
@@ -1669,6 +1671,7 @@ export const ControlToolPayloadSchemas = {
   submit_plan: SubmitPlanPayload,
   submit_plan_result: SubmitPlanResultPayload,
   propose_next_tasks: ProposeNextTasksPayload,
+  supersede_blocked_task: SupersedeBlockedTaskPayload,
   enter_idle_sleep: EnterIdleSleepPayload,
   mark_job_done: DonePayload,
   request_human: HumanPayload,
@@ -1787,6 +1790,7 @@ export const PlatformToolName = z.enum([
   "submit_plan",
   "submit_plan_result",
   "propose_next_tasks",
+  "supersede_blocked_task",
   "enter_idle_sleep",
   "mark_job_done",
   "request_human",
@@ -1947,6 +1951,7 @@ export const ALL_PLATFORM_TOOLS: PlatformToolName[] = [
   "submit_plan",
   "submit_plan_result",
   "propose_next_tasks",
+  "supersede_blocked_task",
   "enter_idle_sleep",
   "mark_job_done",
   "request_human",
@@ -1972,6 +1977,7 @@ export const VERIFY_REPORT_PLATFORM_TOOLS: PlatformToolName[] = [
  */
 export const GOAL_DISPATCHER_PLATFORM_TOOLS: PlatformToolName[] = [
   PROPOSE_NEXT_TASKS_OPERATION,
+  SUPERSEDE_BLOCKED_TASK_OPERATION,
   ENTER_IDLE_SLEEP_OPERATION,
   "emit_progress",
   "mark_job_done",
@@ -1998,6 +2004,7 @@ export function allowedPlatformTools(
     (name !== TASK_KNOWLEDGE_SUGGESTION_OPERATION || roleKind === "role")
     && (name !== REQUEST_SHARED_ASSET_OPERATION || roleKind === "role")
     && name !== PROPOSE_NEXT_TASKS_OPERATION
+    && name !== SUPERSEDE_BLOCKED_TASK_OPERATION
     && name !== ENTER_IDLE_SLEEP_OPERATION,
   );
 }

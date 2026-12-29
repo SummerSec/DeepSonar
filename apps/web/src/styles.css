@@ -2632,6 +2632,7 @@ input[type="password"]::-webkit-textfield-decoration-container {
 }
 .usage-ledger__totals dt { color: var(--muted); font: 500 9px var(--font-mono); letter-spacing: .08em; }
 .usage-ledger__totals dd { margin: 4px 0 0; color: var(--text); font: 600 18px var(--font-mono); }
+.usage-ledger__totals dd small { display: block; margin-top: 2px; color: var(--muted); font: 500 10.5px var(--font-mono); white-space: nowrap; }
 .usage-ledger__note,
 .usage-ledger__empty,
 .usage-ledger__error {
@@ -2685,6 +2686,7 @@ input[type="password"]::-webkit-textfield-decoration-container {
   padding-bottom: 2px;
 }
 .usage-ledger__series.is-dense { gap: 4px; }
+.usage-ledger__series.is-audit .usage-ledger__col { min-width: 52px; }
 .usage-ledger__col { display: flex; min-width: 28px; flex: 1; flex-direction: column; align-items: center; gap: 5px; }
 .usage-ledger__series.is-dense .usage-ledger__col { min-width: 14px; }
 .usage-ledger__val {
@@ -2785,6 +2787,11 @@ input[type="password"]::-webkit-textfield-decoration-container {
 .usage-ledger__tables td small { display: block; margin-top: 2px; color: var(--muted); font: 400 10.5px var(--font-mono); }
 .usage-ledger__tables a { color: var(--text); text-decoration: none; }
 .usage-ledger__tables a:hover { color: var(--accent); text-decoration: underline; }
+.usage-ledger__tables.is-audit td { vertical-align: top; }
+.usage-ledger__tables.is-audit th.is-audit-details,
+.usage-ledger__tables.is-audit td.is-audit-details { text-align: left; white-space: normal; }
+.usage-ledger__tables.is-audit td.is-audit-details details { min-width: 156px; }
+.usage-ledger__tables.is-audit td.is-audit-details li { line-height: 1.45; }
 
 /* Dashboard quick-start: a compact intent rail, not a generic form card. */
 .intent-launch-rail { margin-bottom: 14px; }

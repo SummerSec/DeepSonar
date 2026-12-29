@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { insertAuditLog } from "../../audit.js";
 import type { Actor } from "../../auth.js";
 import { sql } from "../../db.js";
 import {
@@ -266,16 +267,16 @@ async function insertAudit(tx: Db, input: {
   after: unknown;
 }) {
   const actorValue = auditActor(input.actor, input.action === PROGRAM_ELIGIBILITY_ACTIONS.review ? "findings:write" : "projects:write");
-  const [row] = await tx`
-    INSERT INTO audit_logs (
-      actor_type, actor_id, action, project_id, resource_type, resource_id,
-      after_json, result
-    ) VALUES (
-      ${actorValue.actor_type}, ${actorValue.actor_id}, ${input.action}, ${input.projectId},
-      ${input.resourceType}, ${input.resourceId}, ${tx.json(input.after as never)}, 'ok'
-    )
-    RETURNING id, at`;
-  return { id: String(row.id), at: new Date(String(row.at)).toISOString() };
+  return insertAuditLog(tx, {
+    actorType: actorValue.actor_type,
+    actorId: actorValue.actor_id,
+    action: input.action,
+    projectId: input.projectId,
+    resourceType: input.resourceType,
+    resourceId: input.resourceId,
+    after: input.after as Record<string, unknown>,
+    result: "ok",
+  });
 }
 
 function scopeProjectId(request: ProgramMaterialRegistrationRequest): string | null {

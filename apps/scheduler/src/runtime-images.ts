@@ -17,6 +17,7 @@ import {
 import { config } from "./config.js";
 import { runtimeImageRegistryNextSyncDelayMs } from "./runtime-image-registry-timing.js";
 export { runtimeImageRegistryNextSyncDelayMs };
+import { insertAuditLog } from "./audit.js";
 import { sql } from "./db.js";
 import { invalidateWarmPoolImageRef } from "./domains/worker-nodes/index.js";
 import {
@@ -1420,23 +1421,20 @@ export async function applyOfficialRuntimeCatalog(
     WHERE ri.official = true AND v.trust_status = 'trusted'`;
   if (Number(trust?.n ?? 0) === 0) {
     console.error("[runtime-images] official trust empty after catalog sync; dispatcher warmup will fail closed");
-    await sql`
-      INSERT INTO audit_logs ${sql({
-        actor_type: "system",
-        actor_id: "scheduler",
-        action: "runtime_image.official_trust_empty",
-        project_id: null,
-        resource_type: "runtime_image_catalog",
-        resource_id: null,
-        request_id: null,
-        ip: null,
-        user_agent: null,
-        before_json: null,
-        after_json: sql.json({ fallback: insertOnly, source: registry.source ?? null } as never),
-        result: "error",
-        error_code: "OFFICIAL_TRUST_EMPTY",
-      })}`.catch((error) => {
-      console.error("[audit] 系统写入失败 runtime_image.official_trust_empty:", error instanceof Error ? error.message : error);
+    await insertAuditLog(sql, {
+      actorType: "system",
+      actorId: "scheduler",
+      action: "runtime_image.official_trust_empty",
+      projectId: null,
+      resourceType: "runtime_image_catalog",
+      resourceId: null,
+      after: { fallback: insertOnly, source: registry.source ?? null },
+      result: "error",
+      errorCode: "OFFICIAL_TRUST_EMPTY",
+      bestEffort: true,
+      onError: (error) => {
+        console.error("[audit] 系统写入失败 runtime_image.official_trust_empty:", error instanceof Error ? error.message : error);
+      },
     });
   }
   const pin_rolls = insertOnly

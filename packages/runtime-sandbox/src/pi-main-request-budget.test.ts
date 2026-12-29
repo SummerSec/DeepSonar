@@ -344,13 +344,13 @@ test("nonadaptive Anthropic thinking validates the exact pinned SDK minimum and 
 });
 
 test("main recovery buffers only an empty failed generation and requires the authenticated no-start receipt", async () => {
-  for (const mode of ["safe", "unknown", "quota", "partial", "embedded_content"]) {
+  for (const mode of ["safe", "unknown", "quota", "unresolved_effect", "partial", "embedded_content"]) {
     const module = await load();
     const server = http.createServer((req, res) => {
       assert.equal(req.headers.authorization, "Bearer synthetic-main-token");
       const value = req.url === "/gateway/_allowance" ? { remaining_tokens: 100, policy_required: true }
         : mode === "unknown" ? { status: "unknown" }
-        : { status: "not_started", reason: mode === "quota" ? "quota_exhausted" : "gateway_transient" };
+        : { status: "not_started", reason: mode === "quota" ? "quota_exhausted" : mode === "unresolved_effect" ? "unresolved_effect" : "gateway_transient" };
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(value));
     });
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -360,6 +360,9 @@ test("main recovery buffers only an empty failed generation and requires the aut
       const headers = { "X-Deepsonar-Request-Id": "cannot-override", "x-custom": "preserved" };
       const calls: any[] = []; const context = { messages: [] };
       const before = retryWaits.length;
+      const originalErrorMessage = mode === "unresolved_effect"
+        ? "model request failed (503): upstream temporarily unavailable"
+        : "provider-controlled gateway_transient";
       let start: any, stream: any, sdkContext: unknown;
       module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3", ...privateAuth.environment },
         async function* (_model: any, ctx: any, options: any) {
@@ -370,7 +373,7 @@ test("main recovery buffers only an empty failed generation and requires the aut
           yield { type: "start", partial: { content: [] } };
           if (calls.length === 1) {
             if (mode === "partial") yield { type: "text_delta", delta: "already-visible" };
-            yield { type: "error", reason: "error", error: { errorMessage: "provider-controlled gateway_transient",
+            yield { type: "error", reason: "error", error: { errorMessage: originalErrorMessage,
               content: mode === "embedded_content" ? [{ type: "text", text: "already-visible" }] : [] } };
           } else yield { type: "done", message: { stopReason: "stop" } };
         })({ on: (_event: string, callback: any) => { start = callback; }, registerProvider: (_provider: string, config: any) => { stream = config.streamSimple; } });
@@ -378,7 +381,11 @@ test("main recovery buffers only an empty failed generation and requires the aut
       const events: any[] = [];
       for await (const event of stream(model, context, { headers })) events.push(event);
       assert.equal(calls.length, mode === "safe" ? 2 : 1);
-      assert.equal(events.filter(e => e.type === "error").length, mode === "safe" ? 0 : 1);
+      const errorEvents = events.filter(e => e.type === "error");
+      assert.equal(errorEvents.length, mode === "safe" ? 0 : 1);
+      if (mode === "unresolved_effect") {
+        assert.equal(errorEvents[0].error.errorMessage, originalErrorMessage, "unresolved_effect 停止重试时必须保留原始 503 错误及诊断内容");
+      }
       assert.equal(events.filter(e => e.type === "start").length, 1, "no ghost assistant message from a failed unstarted generation");
       assert.equal(calls[0].maxRetries, 0);
       assert.equal(calls[0].headers["x-custom"], "preserved");

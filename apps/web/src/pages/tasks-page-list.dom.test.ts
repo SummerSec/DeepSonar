@@ -104,6 +104,14 @@ async function mountTasksPage(options: {
       goalPolls.delete(id);
     }),
     mock.method(globalThis, "setTimeout", (callback: () => void, delay?: number, ...args: unknown[]) => {
+      if (delay === 5000) {
+        const id = ++nextTimer;
+        polls.set(id, () => {
+          polls.delete(id);
+          callback();
+        });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      }
       if (delay === 6000 || delay === 2500) {
         const id = ++nextTimer;
         goalPolls.set(id, () => {
@@ -115,6 +123,10 @@ async function mountTasksPage(options: {
       return realSetTimeout(callback, delay, ...args);
     }),
     mock.method(globalThis, "clearTimeout", (id: ReturnType<typeof setTimeout>) => {
+      if (typeof id === "number" && polls.has(id)) {
+        polls.delete(id);
+        return;
+      }
       if (typeof id === "number" && goalPolls.has(id)) {
         goalPolls.delete(id);
         return;
@@ -244,7 +256,7 @@ test("task lists and counters belong to the selected project and status through 
     await env.poll();
     assert.match(env.text(), /知识历史 A/, "a refresh of the same filter keeps its last successful result");
     const pendingRefresh = env.request();
-    await env.poll();
+    assert.equal(env.polls.size, 0, "a slow refresh does not schedule another poll while in flight");
     assert.equal(env.request(), pendingRefresh, "a slow refresh must not overlap another poll that could finish out of order");
     assert.match(env.text(), /知识历史 A/);
     await act(async () => env.request().reject(new Error("刷新暂不可用")));
@@ -754,7 +766,7 @@ test("#1747 旧书签 /tasks?view=automation 选定日期后触发项目目标�
           round_number: 1,
           revision: 1,
           goal_text: "持续巡检登录链路",
-          max_dispatch_per_wake: 1,
+          max_concurrent_tasks: 1,
           status: "active" as const,
           autopilot_enabled: true,
           sleep_reason_code: null,
@@ -1124,9 +1136,9 @@ test("#1918 任务卡仅在 open_human_request_count > 0 时显示「待人工�
 
 test("空态点击开启目标驱动后提交 saveGoal 并触发 ProjectGoalBar 刷新", async () => {
   const { goalAutopilotApi } = await import("../components/goal-autopilot/goal-autopilot-api.js");
-  const saved: Array<{ projectId: string; body: { goal_text: string; max_dispatch_per_wake?: number } }> = [];
+  const saved: Array<{ projectId: string; body: { goal_text: string; max_concurrent_tasks?: number } }> = [];
   let getCalls = 0;
-  const saveMock = mock.method(goalAutopilotApi, "saveGoal", async (projectId: string, body: { goal_text: string; max_dispatch_per_wake?: number }) => {
+  const saveMock = mock.method(goalAutopilotApi, "saveGoal", async (projectId: string, body: { goal_text: string; max_concurrent_tasks?: number }) => {
     saved.push({ projectId, body });
     return {
       view_omitted: true as const,

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {createHash, randomBytes, randomUUID} from 'node:crypto';
 import {copyFile, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -12,6 +12,8 @@ import {
   assertNoActiveOpenSandboxSandboxes,
   backupOpenSandboxConfig,
   backupOpenSandboxData,
+  ensureOpenSandboxEgressImagePulled,
+  ensureOpenSandboxExecdImagePulled,
   ensureOpenSandboxImagePulled,
   inspectOpenSandboxContainer,
   opensandboxBackupFilename,
@@ -27,6 +29,7 @@ import {
   verifyOpenSandboxBackup,
   verifyOpenSandboxConfigBackup,
   verifyOpenSandboxContainer,
+  verifyOpenSandboxImagesReachable,
 } from './platform-upgrade-opensandbox.mjs';
 import {createMaintenanceTransport, durablePrivateWrite} from './platform-upgrade-maintenance-transport.mjs';
 
@@ -35,18 +38,27 @@ const REPO_ROOT = resolve(DEPLOY_DIR, '..');
 const SOURCE_1_3_0 = 'docker.io/opensandbox/server@sha256:7b7b314cc7e5e9c04f315d7b159ea2fd23cf473b09e9a50079991062a422c160';
 const HELPER_TAR_IMAGE = 'node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e';
 
-async function readPinned131Image() {
+async function readPinnedOpenSandboxImages() {
   const source = await readFile(resolve(REPO_ROOT, 'packages/runtime-sandbox/src/opensandbox-version.ts'), 'utf8');
-  const match = source.match(/OPENSANDBOX_SERVER_IMAGE\s*=\s*\n?\s*"(docker\.io\/opensandbox\/server@sha256:[a-f0-9]{64})"/);
-  assert.ok(match?.[1], 'failed to locate pinned OPENSANDBOX_SERVER_IMAGE');
-  return match[1];
+  const serverMatch = source.match(/OPENSANDBOX_SERVER_IMAGE\s*=\s*\n?\s*"(docker\.io\/opensandbox\/server@sha256:[a-f0-9]{64})"/);
+  const execdMatch = source.match(/OPENSANDBOX_EXECD_IMAGE\s*=\s*\n?\s*"(docker\.io\/opensandbox\/execd@sha256:[a-f0-9]{64})"/);
+  const egressMatch = source.match(/OPENSANDBOX_EGRESS_IMAGE\s*=\s*\n?\s*"((?:docker\.io\/opensandbox\/egress|ghcr\.io\/summersec\/deepsonar-egress)@sha256:[a-f0-9]{64})"/);
+  assert.ok(serverMatch?.[1], 'failed to locate pinned OPENSANDBOX_SERVER_IMAGE');
+  assert.ok(execdMatch?.[1], 'failed to locate pinned OPENSANDBOX_EXECD_IMAGE');
+  assert.ok(egressMatch?.[1], 'failed to locate pinned OPENSANDBOX_EGRESS_IMAGE');
+  return {
+    serverImage: serverMatch[1],
+    execdImage: execdMatch[1],
+    egressImage: egressMatch[1],
+  };
 }
 
 test('real Docker isolated non-empty SQLite volume: 1.3.0 -> backup -> 1.3.1 upgrade -> failed restore preservation -> staged rollback to 1.3.0', {
   skip: process.env.DEEPSONAR_FENCE_PG_TEST !== '1',
   timeout: 300_000,
 }, async t => {
-  const target131 = await readPinned131Image();
+  const pinned = await readPinnedOpenSandboxImages();
+  const target131 = pinned.serverImage;
   assert.notEqual(SOURCE_1_3_0, target131);
 
   const directory = await mkdtemp(join(tmpdir(), 'ds-os-upgrade-int-'));
@@ -171,10 +183,10 @@ print(json.dumps({"tables": tables, "schema": schema_sql, "sha": sha}))
 
   const generation = randomUUID();
   const backupReceipt = await backupOpenSandboxData({
-    dc, run, commandEnv, schedulerImage: HELPER_TAR_IMAGE, recovery, generation, storageMount, durablePrivateWrite,
+    dc, run, spawn, commandEnv, schedulerImage: HELPER_TAR_IMAGE, recovery, generation, storageMount, durablePrivateWrite,
   });
   await verifyOpenSandboxBackup({
-    run, commandEnv, schedulerImage: HELPER_TAR_IMAGE, recovery, generation, backup: backupReceipt,
+    run, spawn, commandEnv, schedulerImage: HELPER_TAR_IMAGE, recovery, generation, backup: backupReceipt,
   });
   const configBackupReceipt = await backupOpenSandboxConfig({
     configMount, recovery, generation, expectedExecdImage: sourceExecdImage, expectedEgressImage: sourceEgressImage, durablePrivateWrite,
@@ -244,7 +256,7 @@ print(hashlib.sha256(open("/opensandbox-data/opensandbox.db", "rb").read()).hexd
 
   // 6. Real staged rollback restore using verified 1.3.0 backup, recreate stopped container, and restart 1.3.0.
   const restored = await restoreOpenSandboxData({
-    dc, run, commandEnv, schedulerImage: HELPER_TAR_IMAGE, restoreImage: SOURCE_1_3_0,
+    dc, run, spawn, commandEnv, schedulerImage: HELPER_TAR_IMAGE, restoreImage: SOURCE_1_3_0,
     recovery, generation, storageMount, backup: backupReceipt,
   });
   assert.equal(restored.restored, true);
@@ -279,4 +291,19 @@ print(json.dumps({"phase": phase, "schema": schema_sql}))
 `));
   assert.equal(afterRollback.phase, 'pre-1.3.1');
   assert.deepEqual(afterRollback.schema, beforeMeta.schema);
+});
+
+test('#1977 real pinned OpenSandbox Server, Execd, and Egress digests are remotely reachable and pullable', {
+  skip: process.env.DEEPSONAR_FENCE_PG_TEST !== '1',
+  timeout: 300_000,
+}, async () => {
+  const pinned = await readPinnedOpenSandboxImages();
+  const manifestResult = await verifyOpenSandboxImagesReachable(pinned);
+  assert.equal(manifestResult.ok, true);
+  assert.equal(manifestResult.checked.length, 3);
+  const commandEnv = {...process.env};
+  const {run} = createMaintenanceTransport({compose: ['compose', '-p', 'os-pins-check'], commandEnv});
+  ensureOpenSandboxImagePulled({run, commandEnv, targetImage: pinned.serverImage});
+  ensureOpenSandboxExecdImagePulled({run, commandEnv, targetExecdImage: pinned.execdImage});
+  ensureOpenSandboxEgressImagePulled({run, commandEnv, targetEgressImage: pinned.egressImage});
 });

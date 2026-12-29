@@ -14,9 +14,9 @@ const safeMultiLineText = (min: number, max: number) =>
     { message: "Text field must not contain disallowed control characters" },
   );
 
-export const DEFAULT_MAX_DISPATCH_PER_WAKE = 1;
-export const MIN_MAX_DISPATCH_PER_WAKE = 1;
-export const MAX_MAX_DISPATCH_PER_WAKE = 5;
+export const DEFAULT_MAX_CONCURRENT_TASKS = 1;
+export const MIN_MAX_CONCURRENT_TASKS = 1;
+export const MAX_MAX_CONCURRENT_TASKS = 5;
 
 export const GOAL_ROUND_STATUSES = [
   "active",
@@ -64,26 +64,36 @@ export type AutodispatchDecisionOutcome = typeof AUTODISPATCH_DECISION_OUTCOMES[
 export const GOAL_DISPATCHER_ROLE_NAME = "goal_dispatcher" as const;
 export const GOAL_DISPATCHER_TRIGGER_SOURCE = "goal_autodispatch" as const;
 export const PROPOSE_NEXT_TASKS_OPERATION = "propose_next_tasks" as const;
+export const SUPERSEDE_BLOCKED_TASK_OPERATION = "supersede_blocked_task" as const;
 export const ENTER_IDLE_SLEEP_OPERATION = "enter_idle_sleep" as const;
+
+export const MAX_SELF_HEAL_SUPERSEDES_PER_LINEAGE = 1;
+
+export const SELF_HEAL_CONFLICT_KINDS = [
+  "egress_disabled_conflict",
+  "missing_shared_asset_binding",
+  "immutable_task_contract_or_env_conflict",
+] as const;
+export type SelfHealConflictKind = typeof SELF_HEAL_CONFLICT_KINDS[number];
 
 export const PutProjectGoalBodySchema = z.object({
   goal_text: safeMultiLineText(1, 4_000),
-  max_dispatch_per_wake: z
+  max_concurrent_tasks: z
     .number()
     .int()
-    .min(MIN_MAX_DISPATCH_PER_WAKE)
-    .max(MAX_MAX_DISPATCH_PER_WAKE)
+    .min(MIN_MAX_CONCURRENT_TASKS)
+    .max(MAX_MAX_CONCURRENT_TASKS)
     .optional(),
 }).strict();
 export type PutProjectGoalBody = z.infer<typeof PutProjectGoalBodySchema>;
 
 export const CreateProjectGoalRoundBodySchema = z.object({
   goal_text: safeMultiLineText(1, 4_000),
-  max_dispatch_per_wake: z
+  max_concurrent_tasks: z
     .number()
     .int()
-    .min(MIN_MAX_DISPATCH_PER_WAKE)
-    .max(MAX_MAX_DISPATCH_PER_WAKE)
+    .min(MIN_MAX_CONCURRENT_TASKS)
+    .max(MAX_MAX_CONCURRENT_TASKS)
     .optional(),
 }).strict();
 export type CreateProjectGoalRoundBody = z.infer<typeof CreateProjectGoalRoundBodySchema>;
@@ -106,24 +116,62 @@ export const ProposedTaskAssetInputSchema = z.object({
 }).strict();
 
 export const ProposedNextTaskItemSchema = z.object({
-  title: safeSingleLineText(1, 200),
-  content: safeMultiLineText(1, 16_000),
-  dedupe_rationale: safeSingleLineText(1, 500),
-  allow_egress: z.boolean().optional(),
-  task_contract: TaskContract.optional(),
+  title: safeSingleLineText(1, 200).describe(
+    "任务标题（必填，单行 1..200 字符）。不得与当前活跃、等待人工、暂停或定时任务标题重复。",
+  ),
+  content: safeMultiLineText(1, 16_000).describe(
+    "自包含的任务目标与执行说明（必填，1..16000 字符）。应写清范围、预期产出与证据要求。",
+  ),
+  dedupe_rationale: safeSingleLineText(1, 500).describe(
+    "非重复依据（必填，单行 1..500 字符）。说明本任务与已有画布相比覆盖了哪一新切面。",
+  ),
+  allow_egress: z.boolean().optional().describe(
+    "可选：是否允许新画布子作业出网。默认继承项目规则 project_runtime_policy.allow_egress——通常应省略。"
+    + "画布创建时该属性会永久冻结写入画布与全部子作业快照，创建后不可中途补开或为单个 Worker 单独放行。"
+    + "显式设为 false 会禁止全部子作业出网，并禁用 requires_egress=true 的专用运行时镜像（如 Chrome 审计/测试/模糊测试/ASAN 镜像）；"
+    + "当运行镜像未预装目标源码且无本地源码、共享资产或工作区快照时，会导致整条画布锁死在 waiting_human。"
+    + "若项目规则 allow_egress=false，严禁设为 true 越权扩网（内核会直接拒绝）。",
+  ),
+  task_contract: TaskContract.optional().describe(
+    "可选：任务级结构化契约。省略时不附加契约；一旦传入会在创建时预检并永久冻结不可变。"
+    + "误配与项目环境或出网规则不兼容的契约会导致预检拒绝或后续执行阻塞。",
+  ),
   environment: z.object({
-    software: safeSingleLineText(1, 80).optional(),
-    version: safeSingleLineText(1, 80).optional(),
-  }).strict().optional(),
-  shared_asset_inputs: z.array(ProposedTaskAssetInputSchema).max(20).optional(),
+    software: safeSingleLineText(1, 80).optional().describe("目标软件名（可选，1..80 字符）。"),
+    version: safeSingleLineText(1, 80).optional().describe("目标软件版本（可选，1..80 字符）。"),
+  }).strict().optional().describe(
+    "可选：目标软件与版本信息。省略时自动继承项目默认环境；传入后随画布冻结不可变，错填会误导分析与复现环境。",
+  ),
+  shared_asset_inputs: z.array(ProposedTaskAssetInputSchema).max(20).optional().describe(
+    "可选：创建入口 Job 时预挂的项目活跃共享资产列表（最多 20 项，须从 active_shared_assets 成对复制 version_id 与 content_sha256）。"
+    + "省略时不预挂，且创建后不可自动补挂到已有入口 Job；目标依赖共享源码包或材料且不出网时漏传会导致阻塞。",
+  ),
 }).strict();
 export type ProposedNextTaskItem = z.infer<typeof ProposedNextTaskItemSchema>;
 
 export const ProposeNextTasksPayload = z.object({
-  tasks: z.array(ProposedNextTaskItemSchema).min(1).max(MAX_MAX_DISPATCH_PER_WAKE),
+  tasks: z.array(ProposedNextTaskItemSchema).min(1).max(MAX_MAX_CONCURRENT_TASKS),
   summary: safeSingleLineText(1, 500),
 }).strict();
 export type ProposeNextTasksInput = z.infer<typeof ProposeNextTasksPayload>;
+
+export const SupersedeBlockedTaskPayload = z.object({
+  blocked_canvas_id: safeSingleLineText(1, 128).describe(
+    "待替换的阻塞画布 ID（必须为当前项目由 goal_dispatcher 创建、处于 waiting_human 且含 open 人工请求、无活跃执行作业与未决外部效果的画布）。",
+  ),
+  conflict_kind: z.enum(SELF_HEAL_CONFLICT_KINDS).describe(
+    "结构化不可逆配置冲突类别：egress_disabled_conflict（项目允许出网但画布被误冻结为 allow_egress=false）、"
+    + "missing_shared_asset_binding（漏挂项目活跃共享资产）、"
+    + "immutable_task_contract_or_env_conflict（task_contract 或 environment 初始化误配）。",
+  ),
+  reason: safeMultiLineText(1, 1_000).describe(
+    "可核查审计说明（1..1000 字符）：说明为何属不可逆初始化误配、本次修正了哪项配置、且修正完全在项目既有授权内。",
+  ),
+  replacement_task: ProposedNextTaskItemSchema.describe(
+    "修正后的重建任务定义。请省略 allow_egress 以继承项目默认规则，或仅在项目允许出网时显式设为 true。",
+  ),
+}).strict();
+export type SupersedeBlockedTaskInput = z.infer<typeof SupersedeBlockedTaskPayload>;
 
 export const EnterIdleSleepPayload = z.object({
   reason_code: z.enum(["goal_achieved", "waiting_human", "insufficient_inputs"]),
@@ -150,7 +198,7 @@ export interface ProjectGoalRoundItem {
   round_number: number;
   revision: number;
   goal_text: string;
-  max_dispatch_per_wake: number;
+  max_concurrent_tasks: number;
   status: GoalRoundStatus;
   autopilot_enabled: boolean;
   sleep_reason_code: GoalSleepReasonCode | null;
@@ -167,7 +215,7 @@ export interface ProjectGoalRevisionItem {
   goal_round_id: string;
   revision: number;
   goal_text: string;
-  max_dispatch_per_wake: number;
+  max_concurrent_tasks: number;
   changed_by: string | null;
   created_at: string;
 }

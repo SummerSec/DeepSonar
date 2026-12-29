@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { getAgentCliRuntimeAdapter } from "@deepsonar/runtime-sandbox";
+import { insertAuditLog } from "../../audit.js";
 import type { Actor } from "../../auth.js";
 import type { sql } from "../../db.js";
 import { controlInputDigest } from "../event-ingestion/control-receipt.js";
@@ -126,8 +127,16 @@ export async function recordPtyContinuationConsent(tx: typeof sql, job: Job, act
     schema: "deepsonar.pty-continuation-consent/v1", ...binding(job),
     actor_user_id: actorUserId, mode: PTY_CONSENT_MODE, max_continuations: 1, source_attempt_no: 1,
   });
-  await tx`INSERT INTO audit_logs(actor_type,actor_id,action,project_id,resource_type,resource_id,result,after_json)
-    VALUES('system','scheduler',${PTY_CONSENT_ACTION},${consent.project_id},'job',${consent.job_id},'ok',${tx.json(consent)})`;
+  await insertAuditLog(tx, {
+    actorType: "system",
+    actorId: "scheduler",
+    action: PTY_CONSENT_ACTION,
+    projectId: consent.project_id,
+    resourceType: "job",
+    resourceId: consent.job_id,
+    result: "ok",
+    after: consent,
+  });
   return consent;
 }
 

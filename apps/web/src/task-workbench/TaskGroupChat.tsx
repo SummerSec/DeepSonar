@@ -28,6 +28,7 @@ import {
   humanMessageAssetKey,
 } from "../human-messages";
 import { STATUS_LABEL } from "../ui";
+import { isAbortError, startSequentialPolling, type SequentialPollingHandle } from "../polling";
 import {
   buildGroupChatMembers,
   buildGroupChatRounds,
@@ -140,32 +141,39 @@ export function TaskGroupChat({
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
-  const feedReqSeqRef = useRef(0);
-  const appliedFeedSeqRef = useRef(0);
+  const feedPollerRef = useRef<SequentialPollingHandle | null>(null);
+  const feedGenerationRef = useRef(0);
 
-  const refreshFeed = useCallback(async () => {
-    const seq = ++feedReqSeqRef.current;
-    try {
-      const [msgPage, bcastPage] = await Promise.all([
-        api.canvasMessages(canvasId, 200),
-        api.canvasBroadcasts(canvasId, 500),
-      ]);
-      if (seq < appliedFeedSeqRef.current) return;
-      appliedFeedSeqRef.current = seq;
-      setMessages(msgPage.items);
-      setBroadcasts(bcastPage.items);
-      setLoadError(null);
-    } catch (err) {
-      if (seq < appliedFeedSeqRef.current) return;
-      setLoadError(err instanceof Error ? err.message : String(err));
-    }
-  }, [canvasId]);
+  const refreshFeed = useCallback(() => {
+    feedPollerRef.current?.trigger({ preempt: true });
+  }, []);
 
   useEffect(() => {
-    void refreshFeed();
-    const timer = window.setInterval(() => void refreshFeed(), 4000);
-    return () => window.clearInterval(timer);
-  }, [refreshFeed]);
+    let alive = true;
+    const poller = startSequentialPolling(async (signal) => {
+      const gen = feedGenerationRef.current;
+      try {
+        const [msgPage, bcastPage] = await Promise.all([
+          api.canvasMessages(canvasId, 200, signal),
+          api.canvasBroadcasts(canvasId, 500, signal),
+        ]);
+        if (!alive || signal.aborted || gen !== feedGenerationRef.current) return;
+        setMessages(msgPage.items);
+        setBroadcasts(bcastPage.items);
+        setLoadError(null);
+      } catch (err) {
+        if (!alive || isAbortError(err, signal) || gen !== feedGenerationRef.current) return;
+        setLoadError(err instanceof Error ? err.message : String(err));
+      }
+    }, 4_000, { pauseWhenHidden: true });
+    feedPollerRef.current = poller;
+    return () => {
+      alive = false;
+      feedGenerationRef.current += 1;
+      feedPollerRef.current = null;
+      poller.stop();
+    };
+  }, [canvasId]);
 
   useEffect(() => {
     const known = new Set(jobs.map((job) => job.id));
@@ -217,7 +225,7 @@ export function TaskGroupChat({
 
   const handleMemberMessageSent = useCallback((msg: CanvasHumanMessage) => {
     // 推进局部代际序号，防止早于本次发送发出的在途轮询响应覆盖新写入消息。
-    appliedFeedSeqRef.current = ++feedReqSeqRef.current;
+    feedGenerationRef.current += 1;
     setMessages((prev) => (prev.some((item) => item.id === msg.id) ? prev : [...prev, msg]));
     registerAwakenedHub(msg);
     const nextChannel = resolveNextChannelAfterHubSend({
@@ -410,7 +418,7 @@ export function TaskGroupChat({
         status: normalizedStatus,
         attachments: created.attachments ?? [],
       };
-      appliedFeedSeqRef.current = ++feedReqSeqRef.current;
+      feedGenerationRef.current += 1;
       setMessages((prev) => (prev.some((item) => item.id === normalized.id) ? prev : [...prev, normalized]));
       registerAwakenedHub(normalized);
       setDraft("");

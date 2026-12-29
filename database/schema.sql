@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 112);
+INSERT INTO schema_meta (id, version) VALUES ('global', 114);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2010,6 +2010,26 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER audit_logs_no_update BEFORE UPDATE OR DELETE ON audit_logs
   FOR EACH ROW EXECUTE FUNCTION audit_logs_append_only();
 
+-- #1976 运行时（origin 模式）强制 before_json / after_json 仅接受 NULL 或 JSON 对象，
+-- 防止双编码字符串落库；保持默认 origin 触发器（严禁 ENABLE ALWAYS），以便 schema-rebuild
+-- 在 session_replication_role = replica 下原样保留不可变历史畸形行（#1927）。
+CREATE OR REPLACE FUNCTION audit_logs_enforce_json_object() RETURNS trigger AS $$
+BEGIN
+  IF NEW.before_json IS NOT NULL AND jsonb_typeof(NEW.before_json) <> 'object' THEN
+    RAISE EXCEPTION 'audit_logs.before_json must be a JSON object or NULL, got %', jsonb_typeof(NEW.before_json)
+      USING ERRCODE = '23514';
+  END IF;
+  IF NEW.after_json IS NOT NULL AND jsonb_typeof(NEW.after_json) <> 'object' THEN
+    RAISE EXCEPTION 'audit_logs.after_json must be a JSON object or NULL, got %', jsonb_typeof(NEW.after_json)
+      USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER audit_logs_enforce_json_object BEFORE INSERT ON audit_logs
+  FOR EACH ROW EXECUTE FUNCTION audit_logs_enforce_json_object();
+
 -- 可信运行时镜像目录。产品身份与不可变版本分离；第三方版本先隔离后准入。
 CREATE TABLE runtime_images (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -3444,7 +3464,7 @@ CREATE TABLE project_goal_rounds (
   round_number integer NOT NULL,
   revision integer NOT NULL DEFAULT 1,
   goal_text text NOT NULL,
-  max_dispatch_per_wake integer NOT NULL DEFAULT 1,
+  max_concurrent_tasks integer NOT NULL DEFAULT 1,
   status text NOT NULL DEFAULT 'active',
   autopilot_enabled boolean NOT NULL DEFAULT true,
   sleep_reason_code text,
@@ -3458,7 +3478,7 @@ CREATE TABLE project_goal_rounds (
   CONSTRAINT project_goal_rounds_round_num_check CHECK (round_number >= 1),
   CONSTRAINT project_goal_rounds_revision_check CHECK (revision >= 1),
   CONSTRAINT project_goal_rounds_goal_text_check CHECK (char_length(btrim(goal_text)) BETWEEN 1 AND 4000),
-  CONSTRAINT project_goal_rounds_max_dispatch_check CHECK (max_dispatch_per_wake BETWEEN 1 AND 5),
+  CONSTRAINT project_goal_rounds_max_concurrent_tasks_check CHECK (max_concurrent_tasks BETWEEN 1 AND 5),
   CONSTRAINT project_goal_rounds_status_check CHECK (
     status IN ('active', 'paused', 'achieved', 'superseded')
   ),
@@ -3487,12 +3507,12 @@ CREATE TABLE project_goal_revisions (
   goal_round_id uuid NOT NULL,
   revision integer NOT NULL,
   goal_text text NOT NULL,
-  max_dispatch_per_wake integer NOT NULL DEFAULT 1,
+  max_concurrent_tasks integer NOT NULL DEFAULT 1,
   changed_by text,
   created_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT project_goal_revisions_revision_check CHECK (revision >= 1),
   CONSTRAINT project_goal_revisions_goal_text_check CHECK (char_length(btrim(goal_text)) BETWEEN 1 AND 4000),
-  CONSTRAINT project_goal_revisions_max_dispatch_check CHECK (max_dispatch_per_wake BETWEEN 1 AND 5),
+  CONSTRAINT project_goal_revisions_max_concurrent_tasks_check CHECK (max_concurrent_tasks BETWEEN 1 AND 5),
   FOREIGN KEY (project_id, goal_round_id)
     REFERENCES project_goal_rounds (project_id, id) ON DELETE CASCADE,
   UNIQUE (goal_round_id, revision)
