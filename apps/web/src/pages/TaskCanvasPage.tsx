@@ -26,6 +26,7 @@ import {
 } from "../api";
 import { useAuth } from "../auth";
 import { getAuthGeneration } from "../auth-session";
+import { isAbortError, startSequentialPolling, startUiClock } from "../polling";
 import {
   accessDeniedMessage,
   isAccessDeniedError,
@@ -266,10 +267,7 @@ export function TaskCanvasPage() {
   );
 
   // Lifecycle counters remain live while the task is open, independent of API polling.
-  useEffect(() => {
-    const timer = window.setInterval(() => setClock(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+  useEffect(() => startUiClock(() => setClock(Date.now()), 1000), []);
 
   useEffect(() => {
     if (!canvasId || !projectId) return;
@@ -298,11 +296,10 @@ export function TaskCanvasPage() {
     loadFindingIndex(canvasId)
       .then((rows) => { if (!stop) setFindingIndex((before) => mergeRefreshedPage(before, rows)); })
       .catch((e) => { if (!stop) setFindingIndexError(String(e)); });
-    let jobsReqSeq = 0, latestAppliedJobsSeq = 0;
-    const tick = () => {
-      api.jobsPage({ canvas_id: canvasId, limit: 50 }).then(((seq) => (js) => {
-        if (stop || seq < latestAppliedJobsSeq) return;
-        latestAppliedJobsSeq = seq;
+    const jobsPoller = startSequentialPolling(async (signal) => {
+      try {
+        const js = await api.jobsPage({ canvas_id: canvasId, limit: 50 }, signal);
+        if (stop || signal.aborted) return;
         setJobs((before) => mergeRefreshedPage(js.items, before));
         if (!paginationRef.current.jobs) {
           paginationRef.current.jobs = initializePageProgress(null, js);
@@ -310,12 +307,12 @@ export function TaskCanvasPage() {
           setJobsHasMore(paginationRef.current.jobs.hasMore);
         }
         setJobsError(null);
-      })(++jobsReqSeq), ((seq) => (e) => { if (!stop && seq >= latestAppliedJobsSeq) setJobsError(String(e)); })(jobsReqSeq));
-    };
-    refreshJobsRef.current = tick;
-    tick();
-    const t = setInterval(tick, 5000);
-    return () => { stop = true; refreshJobsRef.current = () => {}; clearInterval(t); };
+      } catch (e) {
+        if (!stop && !isAbortError(e, signal)) setJobsError(String(e));
+      }
+    }, 5_000, { pauseWhenHidden: true });
+    refreshJobsRef.current = () => jobsPoller.trigger({ preempt: true });
+    return () => { stop = true; refreshJobsRef.current = () => {}; jobsPoller.stop(); };
   }, [canvasId, projectId, prefUserKey]);
 
   useEffect(() => {
@@ -394,29 +391,24 @@ export function TaskCanvasPage() {
       return;
     }
     let alive = true;
-    let requestSequence = 0;
     setFindingTrace(null);
-    const loadTrace = () => {
-      const request = ++requestSequence;
-      api.finding(traceFinding)
-        .then((detail) => {
-          if (!alive || request !== requestSequence) return;
-          if (detail.trace.source.canvas_id !== canvasId) {
-            setError("Finding 不属于当前任务画布");
-            return;
-          }
-          setFindingTrace(detail.trace);
-          setError(null);
-        })
-        .catch((e) => {
-          if (alive && request === requestSequence) setError(String(e));
-        });
-    };
-    loadTrace();
-    const timer = window.setInterval(loadTrace, 5000);
+    const stopTrace = startSequentialPolling(async (signal) => {
+      try {
+        const detail = await api.findingTrace(traceFinding, signal);
+        if (!alive || signal.aborted) return;
+        if (detail.trace.source.canvas_id !== canvasId) {
+          setError("Finding 不属于当前任务画布");
+          return false;
+        }
+        setFindingTrace(detail.trace);
+        setError(null);
+      } catch (e) {
+        if (alive && !isAbortError(e, signal)) setError(String(e));
+      }
+    }, 5_000, { pauseWhenHidden: true });
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      stopTrace();
     };
   }, [canvasId, traceFinding]);
 

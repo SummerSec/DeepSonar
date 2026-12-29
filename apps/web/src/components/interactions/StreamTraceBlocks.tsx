@@ -8,6 +8,7 @@ import type { StreamBlock, StreamKindFilter } from "../../LiveStream";
 import { MarkdownView } from "../../MarkdownView";
 import { SmoothCollapse, ThinkingPill } from "./ActionPrimitives";
 import { CopyMorphButton } from "./CopyMorphButton";
+import { startUiClock } from "../../polling";
 
 export type ToolStreamBlock = Extract<StreamBlock, { kind: "tool" }>;
 export type TextStreamBlock = Extract<StreamBlock, { kind: "text" }>;
@@ -358,8 +359,7 @@ export function ToolTraceGroupCard({
   useEffect(() => {
     if (!hasLiveTimer) return;
     setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), 500);
-    return () => window.clearInterval(timer);
+    return startUiClock(() => setNowMs(Date.now()), 500);
   }, [hasLiveTimer]);
 
   const stepDurations = steps.map((step, idx) => computeToolStepDurationMs(step, statuses[idx]!, nowMs));

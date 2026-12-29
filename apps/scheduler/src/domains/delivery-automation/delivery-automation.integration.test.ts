@@ -11,6 +11,7 @@ import {
   type ProjectGoalAutopilotResponse,
 } from "@deepsonar/shared-types";
 import { taskContractDigest } from "../../task-outcome-snapshot.js";
+import { runGoalSelfHealIntegrationScenarios } from "./goal-self-heal.fixture.test.js";
 
 function makeReadOnlyContract(delivery?: {
   delivery_batch?: string;
@@ -1709,6 +1710,8 @@ if (!testDatabaseUrl) {
       await sql`UPDATE api_tokens SET revoked_at = now() WHERE id = ${projBTokenRow.id}::uuid`;
       assert.equal((await app.inject({ method: "GET", url: "/delivery-summary", headers: projBHeaders })).statusCode, 401);
       assert.equal((await app.inject({ method: "GET", url: `/projects/${projectB}/delivery-summary`, headers: projBHeaders })).statusCode, 401);
+
+      await runGoalSelfHealIntegrationScenarios({ sql, goalAutopilot, jobAttempts });
 
       // #1970: 解耦画布并发上限与 Agent 并发上限（maxConcurrentJobs=8, max_concurrent_tasks=2）
       const projectConc = randomUUID();

@@ -703,7 +703,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
             resourceType: "shared_asset",
             resourceId: id,
             before,
-            after: outcome,
+            after: { ...outcome },
           }, tx);
         },
       });

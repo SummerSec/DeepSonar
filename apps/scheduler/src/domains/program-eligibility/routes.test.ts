@@ -71,7 +71,7 @@ test("reviewer identity and permission cannot be supplied in the request body", 
 test("the SQL store is append-only and does not create a second execution channel", () => {
   const source = readFileSync(new URL("./store.ts", import.meta.url), "utf8");
   assert.match(source, /FROM audit_logs/);
-  assert.match(source, /INSERT INTO audit_logs/);
+  assert.match(source, /insertAuditLog\(/);
   assert.match(source, /pg_advisory_xact_lock\(hashtext/);
   assert.doesNotMatch(source, /INSERT INTO (?:jobs|artifacts|events|job_attempts)/i);
   assert.doesNotMatch(source, /fetch\(|axios|child_process/);

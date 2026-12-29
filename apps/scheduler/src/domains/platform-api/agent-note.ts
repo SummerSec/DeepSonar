@@ -277,6 +277,8 @@ export const AGENT_OPERATION_NEXT_ACTION_NOTES: Readonly<Record<string, Operatio
     `PlanResult 提案已接纳（仍须通过既有 Verify、证据与完成门）；核对当前状态，${doneHint(ctx)}`,
   propose_next_tasks: (ctx) =>
     `下一批目标任务提案已接纳并派发；无需重复提交相同任务，${doneHint(ctx)}`,
+  supersede_blocked_task: (ctx) =>
+    `阻塞任务已归档并按修正配置重建；原开放人工请求已由平台自动关闭，无需重复替换，${doneHint(ctx)}`,
   enter_idle_sleep: (ctx) =>
     `项目目标自动调度已登记休眠或达成状态；停止继续派发新任务，${doneHint(ctx)}`,
   mark_job_done: (ctx) => {

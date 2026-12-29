@@ -263,8 +263,15 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   propose_next_tasks: [
     "### `propose_next_tasks` — 提案下一批推进项目目标的独立任务",
     "- 仅 `goal_dispatcher` 系统角色可用。参数：`tasks`（1..allowed_dispatch_count 项，每项必填 `title`、`content`、`dedupe_rationale`，可选 `allow_egress`、`task_contract`、`environment`、`shared_asset_inputs`）与 `summary`。",
+    "- 配置默认值与不可逆危害：`allow_egress` 省略时自动继承项目规则 `project_runtime_policy.allow_egress`（通常应省略），创建后永久冻结不可中途补开；显式设为 `false` 会禁用要求出网的专用运行时镜像，且在无本地源码/共享资产/工作区快照时锁死画布；项目 `allow_egress=false` 时严禁设为 `true`。`task_contract`、`environment` 与入口 `shared_asset_inputs` 同样创建后冻结。",
     "- 边界：不得重复已有活跃/等待人工/暂停/定时的任务标题，也不得重启用户暂停、定时或归档的任务；所有任务在 Scheduler 单事务内复核目标修订、空闲槽位与契约预检，可修正错误返回 RepairFeedback。",
     '- 示例：`{"tasks":[{"title":"审计支付回调签名校验","content":"核查支付回调接口验签与重放保护，提交可复现事实或安全发现。","dedupe_rationale":"既有任务仅覆盖登录认证，尚未覆盖支付回调模块"}],"summary":"目标驱动派发 1 项支付回调验签审计任务"}`',
+  ].join("\n"),
+  supersede_blocked_task: [
+    "### `supersede_blocked_task` — 在项目既有授权内替换自身派发的不可逆误配阻塞任务",
+    "- 仅 `goal_dispatcher` 系统角色可用。参数：`blocked_canvas_id`、`conflict_kind`（`egress_disabled_conflict` / `missing_shared_asset_binding` / `immutable_task_contract_or_env_conflict`）、`reason`（可核查审计说明）与 `replacement_task`。",
+    "- 边界：仅允许替换自身派发、无活跃执行/报告作业、无未决外部效果、含 open 人工请求的 `waiting_human` 画布；单条任务血缘最多替换 1 次；严禁越权扩网（项目 `allow_egress=false` 时不得设为 `true`）。原子归档原画布并触发关闭原 `human_requests`，随后重建修正画布。",
+    '- 示例：`{"blocked_canvas_id":"<canvas_id>","conflict_kind":"egress_disabled_conflict","reason":"原画布误冻结 allow_egress=false 导致无法拉取目标源码；项目允许出网，省略该字段重建以继承项目规则。","replacement_task":{"title":"审计支付回调签名校验（继承项目出网）","content":"按项目规则继承出网权限后完成支付回调验签审计。","dedupe_rationale":"替换因误冻结不出网而阻塞的自身派发画布"}}`',
   ].join("\n"),
   enter_idle_sleep: [
     "### `enter_idle_sleep` — 标记项目目标已达成或进入事件驱动休眠",
@@ -309,8 +316,9 @@ const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
   list_workspace_snapshots: "注意：按需只读查询当前画布活跃工作区快照摘要；Hub 可将返回的 snapshot_id/content_sha256 显式冻结到后续 intent，独立复核角色自动隔离 maker 主观笔记与缓存。",
   publish_workspace_snapshot: "注意：仅发布 /workspace 下不含符号链接、硬链接与凭据文件的普通目录为只读 source_baseline；快照仅作输入基线，不构成 Fact/Finding。",
   ack_human_message: "注意：只有显式 ACK 才算已确认；message_id 必须来自注入文本，不得用自然语言替代；拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
-  propose_next_tasks: "注意：tasks 长度不得超过本轮 allowed_dispatch_count，不得与已有活跃/等待/暂停/定时任务重复；收到可修正拒绝按 RepairFeedback 调整后重提，随后调用 mark_job_done 结束。",
-  enter_idle_sleep: "注意：确认无需派发新任务时调用一次 enter_idle_sleep，随后调用 mark_job_done 结束；不要同时调用 propose_next_tasks 与 enter_idle_sleep。",
+  propose_next_tasks: "注意：tasks 长度不得超过本轮 allowed_dispatch_count，不得与已有活跃/等待/暂停/定时任务重复；allow_egress 省略继承项目默认规则且创建后永久冻结，显式设 false 会禁用要求出网的镜像并可能锁死画布；收到可修正拒绝按 RepairFeedback 调整后重提，随后调用 mark_job_done 结束。",
+  supersede_blocked_task: "注意：仅限替换自身派发且 self_heal_eligible=true 的 waiting_human 阻塞画布；单血缘硬上限 1 次，严禁越权扩网；成功归档并重建后调用 mark_job_done 结束，不要同时调用 propose_next_tasks 或 enter_idle_sleep。",
+  enter_idle_sleep: "注意：确认无需派发新任务且无可自愈阻塞时调用一次 enter_idle_sleep，随后调用 mark_job_done 结束；不要同时调用 propose_next_tasks、supersede_blocked_task 与 enter_idle_sleep。",
 };
 
 /**

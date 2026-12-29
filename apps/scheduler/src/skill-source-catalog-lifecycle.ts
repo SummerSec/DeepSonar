@@ -197,7 +197,7 @@ export async function stageOrAutoPublishSkillSourceCandidate(input: {
       const transactionDb = tx as unknown as typeof sql;
       const actorId = input.candidate.synced_by ?? "skill-source-auto-update";
       const recordAudit = async (entry: { action: string; resourceType: string; resourceId: string; projectId?: string | null; after: unknown }) => {
-        await recordSystemAudit({ ...entry, actorId }, transactionDb);
+        await recordSystemAudit({ ...entry, after: entry.after as Record<string, unknown> | null | undefined, actorId }, transactionDb);
       };
       const selectorCleanup = await healRoleConfigSelectorsAfterSync({ sourceId: current.id,
         newCatalogIds: newIds, db: transactionDb, recordAudit });
@@ -294,7 +294,7 @@ export async function approveSkillSourceCandidate(input: {
     // interface used here; no connection-pool method is called through this view.
     const transactionDb = tx as unknown as typeof sql;
     const recordAudit = async (entry: { action: string; resourceType: string; resourceId: string; projectId?: string | null; after: unknown }) => {
-      await recordSystemAudit({ ...entry, actorId: input.actorId }, transactionDb);
+      await recordSystemAudit({ ...entry, after: entry.after as Record<string, unknown> | null | undefined, actorId: input.actorId }, transactionDb);
     };
     const selectorCleanup = await healRoleConfigSelectorsAfterSync({ sourceId: source.id,
       newCatalogIds: newIds, db: transactionDb, recordAudit });

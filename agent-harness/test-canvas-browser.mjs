@@ -1108,12 +1108,14 @@ async function run() {
       { timeoutMs: 15000, label: "overview tab mounted with hidden CanvasView" },
     );
 
-    // Wait for initial summary & ledger polls to finish while canvas tab is still hidden
+    // Wait for initial summary request while canvas tab is hidden; auxiliary ledger polling stays paused until active
     await waitFor(
-      () => state.summaryRequestCount >= 1 && state.messagePollCount >= 1 && state.broadcastPollCount >= 1,
-      { timeoutMs: 10000, label: "initial canvas API requests while hidden" },
+      () => state.summaryRequestCount >= 1,
+      { timeoutMs: 10000, label: "initial canvas summary request while hidden" },
     );
     await sleep(300);
+    assert.equal(state.messagePollCount, 0, "human message ledger polling must stay paused while Research Map tab is hidden");
+    assert.equal(state.broadcastPollCount, 0, "broadcast ledger polling must stay paused while Research Map tab is hidden");
 
     // Switch to Research Map tab (`研究地图`)
     const switched = await cdp.evaluate(`(() => {
@@ -1124,6 +1126,11 @@ async function run() {
       return true;
     })()`);
     assert.equal(switched, true, "Research Map tab button must be clickable");
+
+    await waitFor(
+      () => state.messagePollCount >= 1 && state.broadcastPollCount >= 1,
+      { timeoutMs: 10000, label: "canvas ledger API requests after switching to Research Map tab" },
+    );
 
     let lastGraph = null;
     try {

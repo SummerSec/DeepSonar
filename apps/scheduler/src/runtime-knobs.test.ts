@@ -265,22 +265,47 @@ test("frozen snapshot knobs round-trip and reject partial blobs", async () => {
   );
 
   // Unresolved effects share the exact same predicate as assertGatewayRecoveryAllowed.
-  const makeSettlementDb = (opts: { hasUnresolved: boolean; onEffectQuery?: (strings: TemplateStringsArray, values: unknown[]) => void }) => {
+  // Provide `.unsafe` and synchronous fragment flattening so predicate helpers take the real PG parameter-binding branch.
+  type SqlFragment = { __sqlFragment: true; sqlText: string; values: unknown[] };
+  const isSqlFragment = (value: unknown): value is SqlFragment =>
+    typeof value === "object" && value !== null && "__sqlFragment" in value && (value as SqlFragment).__sqlFragment === true;
+  const makeSettlementDb = (opts: { hasUnresolved: boolean; onEffectQuery?: (sqlText: string, values: unknown[]) => void }) => {
     let calls = 0;
-    return (async (strings: TemplateStringsArray, ...values: unknown[]) => {
+    const db = ((strings: TemplateStringsArray, ...values: unknown[]) => {
+      let sqlText = "";
+      const flatValues: unknown[] = [];
+      for (let i = 0; i < strings.length; i += 1) {
+        sqlText += strings[i];
+        if (i < values.length) {
+          const val = values[i];
+          if (isSqlFragment(val)) {
+            sqlText += val.sqlText;
+            flatValues.push(...val.values);
+          } else {
+            sqlText += "?";
+            flatValues.push(val);
+          }
+        }
+      }
+      if (!sqlText.trimStart().startsWith("SELECT")) {
+        return { __sqlFragment: true, sqlText, values: flatValues } satisfies SqlFragment;
+      }
       calls += 1;
-      const sqlText = strings.join("?");
-      if (sqlText.includes("COALESCE(budget_owner_job_id,id) AS root")) return [{ root: "job-1" }];
-      if (sqlText.includes("SELECT id FROM jobs WHERE id=")) return [{ id: "job-1" }];
+      if (sqlText.includes("COALESCE(budget_owner_job_id,id) AS root")) return Promise.resolve([{ root: "job-1" }]);
+      if (sqlText.includes("SELECT id FROM jobs WHERE id=")) return Promise.resolve([{ id: "job-1" }]);
       if (sqlText.includes("FROM job_attempt_effects WHERE job_id=ANY")) {
-        return [{ spent: "0", unversioned: "0" }];
+        return Promise.resolve([{ spent: "0", unversioned: "0" }]);
       }
       if (sqlText.includes("FROM job_attempt_effects e WHERE e.job_id=")) {
-        opts.onEffectQuery?.(strings, values);
-        return opts.hasUnresolved ? [{ effect_id: "eff-unresolved" }] : [];
+        opts.onEffectQuery?.(sqlText, flatValues);
+        return Promise.resolve(opts.hasUnresolved ? [{ effect_id: "eff-unresolved" }] : []);
       }
-      throw new Error(`unexpected query #${calls}: ${sqlText}`);
-    }) as never;
+      return Promise.reject(new Error(`unexpected query #${calls}: ${sqlText}`));
+    }) as ((strings: TemplateStringsArray, ...values: unknown[]) => unknown) & { unsafe: () => never };
+    db.unsafe = () => {
+      throw new Error("unexpected unsafe query");
+    };
+    return db as never;
   };
   const withBudget = { runtime_knobs: { gateway_model_retries: 2 } };
   let capturedSql = "";
@@ -289,8 +314,8 @@ test("frozen snapshot knobs round-trip and reject partial blobs", async () => {
     await resolveGatewayTransientSettlement(
       makeSettlementDb({
         hasUnresolved: true,
-        onEffectQuery: (strings, values) => {
-          capturedSql = strings.join("?");
+        onEffectQuery: (sqlText, values) => {
+          capturedSql = sqlText;
           capturedValues = values;
         },
       }),
@@ -301,8 +326,27 @@ test("frozen snapshot knobs round-trip and reject partial blobs", async () => {
     ),
     { status: "not_started", reason: "unresolved_effect" },
   );
-  assert.equal(capturedValues[0], "job-1");
-  assert.match(String(capturedValues[1] ?? capturedSql), /NOT \(e\.effect_kind IN \('agent_run', 'agent_resume'\) AND e\.attempt_id = \$attemptId\)/);
+  assert.match(capturedSql, /NOT \(e\.effect_kind IN \('agent_run', 'agent_resume'\) AND e\.attempt_id = \?\)/);
+  assert.deepEqual(capturedValues, ["job-1", "attempt-current"]);
+
+  // Verify the captured bound parameter actually tracks the passed attemptId (not a literal placeholder).
+  let otherAttemptValues: unknown[] = [];
+  assert.deepEqual(
+    await resolveGatewayTransientSettlement(
+      makeSettlementDb({
+        hasUnresolved: true,
+        onEffectQuery: (_sqlText, values) => {
+          otherAttemptValues = values;
+        },
+      }),
+      "job-1",
+      "main",
+      withBudget,
+      "attempt-other",
+    ),
+    { status: "not_started", reason: "unresolved_effect" },
+  );
+  assert.deepEqual(otherAttemptValues, ["job-1", "attempt-other"]);
 
   assert.deepEqual(
     await resolveGatewayTransientSettlement(
@@ -322,8 +366,8 @@ test("frozen snapshot knobs round-trip and reject partial blobs", async () => {
     await resolveGatewayTransientSettlement(
       makeSettlementDb({
         hasUnresolved: true,
-        onEffectQuery: (strings, values) => {
-          noAttemptSql = strings.join("?");
+        onEffectQuery: (sqlText, values) => {
+          noAttemptSql = sqlText;
           noAttemptValues = values;
         },
       }),
@@ -333,8 +377,8 @@ test("frozen snapshot knobs round-trip and reject partial blobs", async () => {
     ),
     { status: "not_started", reason: "unresolved_effect" },
   );
-  assert.equal(noAttemptValues[0], "job-1");
-  assert.match(String(noAttemptValues[1] ?? noAttemptSql), /e\.status IN \('effect_pending', 'unknown'\)/);
+  assert.match(noAttemptSql, /e\.status IN \('effect_pending', 'unknown'\)/);
+  assert.deepEqual(noAttemptValues, ["job-1"]);
 
   assert.deepEqual(missingFrozenKnobFields({ runtime_knobs: frozen }), []);
   assert.deepEqual(missingFrozenKnobFields({}), ["agent_snapshot_json.runtime_knobs"]);

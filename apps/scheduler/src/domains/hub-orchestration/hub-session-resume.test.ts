@@ -717,8 +717,8 @@ test("Hub 自动续接与显式续接严格阻断未决外部效果、已取消/
   const capturedQueries: string[] = [];
 
   const makeGuardedDb = (overrides: Record<string, unknown>) =>
-    ((strings: TemplateStringsArray) => {
-      const text = strings.join("?");
+    ((strings: TemplateStringsArray, ...values: unknown[]) => {
+      const text = strings.reduce((acc, part, idx) => acc + part + (idx < values.length ? String(values[idx]) : ""), "");
       if (text.includes("FROM jobs j")) {
         capturedQueries.push(text);
         return Promise.resolve([{

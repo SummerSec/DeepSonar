@@ -81,10 +81,12 @@ test("workbench page defaults to overview and does not treat missing tab as canv
 
 test("background polling does not rewrite the view query", () => {
   const page = readFileSync(new URL("../pages/TaskCanvasPage.tsx", import.meta.url), "utf8");
-  const pollStart = page.indexOf("const tick = () => {\n      api.jobsPage(");
+  const pollStart = page.indexOf("const jobsPoller = startSequentialPolling(");
   const pollEnd = page.indexOf("}, [canvasId, projectId, prefUserKey]);");
   assert.ok(pollStart >= 0 && pollEnd > pollStart, "找不到独立 Jobs 轮询");
-  assert.doesNotMatch(page.slice(pollStart, pollEnd), /setSearchParams|writeTaskWorkbenchView|setTab/);
+  const slice = page.slice(pollStart, pollEnd);
+  assert.ok(slice.includes("api.jobsPage("), "Jobs 轮询必须调用 api.jobsPage(");
+  assert.doesNotMatch(slice, /setSearchParams|writeTaskWorkbenchView|setTab/);
 });
 
 test("tab 徽标只描述已加载的一页，不把单页长度当成总数", () => {

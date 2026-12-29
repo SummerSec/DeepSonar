@@ -1,6 +1,7 @@
 import { Check, X } from "@phosphor-icons/react";
 import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { createPortal } from "react-dom";
+import { startUiClock } from "../../polling";
 
 export interface UndoBarProps {
   open: boolean;
@@ -73,7 +74,7 @@ export function UndoBar({
   useEffect(() => {
     if (!open || paused || status !== "idle") return;
     lastTickRef.current = Date.now();
-    const interval = window.setInterval(() => {
+    const stop = startUiClock(() => {
       const now = Date.now();
       const delta = now - lastTickRef.current;
       lastTickRef.current = now;
@@ -81,11 +82,11 @@ export function UndoBar({
       remainingRef.current = next;
       setRemaining(next);
       if (next === 0) {
-        window.clearInterval(interval);
+        stop();
         onDismissRef.current();
       }
     }, 100);
-    return () => window.clearInterval(interval);
+    return stop;
   }, [open, paused, status]);
 
   if (typeof document === "undefined" || !open) return null;

@@ -1,3 +1,4 @@
+import { insertAuditLog } from "../../audit.js";
 import type { sql } from "../../db.js";
 
 export type JobStatusTransitionTrigger =
@@ -22,7 +23,7 @@ export interface JobStatusTransitionAuditInput {
 
 /**
  * 在当前数据库事务内写入不可变的 Job 状态转换审计记录。
- * 复用现有 `audit_logs` 表，不额外建表；使用参数化 VALUES 语句以兼容真实 PostgreSQL 与单测 SQL stub。
+ * 复用现有 `audit_logs` 表，不额外建表；经由统一 `insertAuditLog` 写入以兼容真实 PostgreSQL 与单测 SQL stub。
  */
 export async function recordJobStatusTransitionAudit(
   tx: typeof sql,
@@ -39,28 +40,16 @@ export async function recordJobStatusTransitionAudit(
     attempt_id: input.attemptId ?? null,
     recorded_at: new Date().toISOString(),
   };
-  await tx`
-    INSERT INTO audit_logs (
-      actor_type,
-      actor_id,
-      action,
-      project_id,
-      resource_type,
-      resource_id,
-      before_json,
-      after_json,
-      result,
-      error_code
-    ) VALUES (
-      'system',
-      ${actorId},
-      'job.status_transition',
-      ${input.projectId ?? null},
-      'job',
-      ${input.jobId},
-      ${tx.json(before as never)},
-      ${tx.json(after as never)},
-      'ok',
-      NULL
-    )`;
+  await insertAuditLog(tx, {
+    actorType: "system",
+    actorId,
+    action: "job.status_transition",
+    projectId: input.projectId ?? null,
+    resourceType: "job",
+    resourceId: input.jobId,
+    before,
+    after,
+    result: "ok",
+    errorCode: null,
+  });
 }

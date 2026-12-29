@@ -115,7 +115,7 @@ function auditWorker(
     resourceId: entry.resourceId ?? null,
     result: entry.result ?? "ok",
     errorCode: entry.errorCode ?? null,
-    after: entry.after,
+    after: entry.after as Record<string, unknown> | null | undefined,
   });
 }
 

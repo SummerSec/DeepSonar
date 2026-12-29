@@ -136,20 +136,20 @@ function emitAlert(detail: Record<string, unknown>): void {
 async function writeOpsAudit(detail: Record<string, unknown>): Promise<void> {
   // Unit tests / boot without DATABASE_URL should not attempt Postgres writes.
   if (!process.env.DATABASE_URL && !process.env.DEEPSONAR_DATABASE_URL) return;
-  const { sql } = await import("./db.js");
-  await sql`
-    INSERT INTO audit_logs (
-      actor_type, actor_id, action, resource_type, resource_id, after_json, result, error_code
-    ) VALUES (
-      'internal',
-      'opensandbox-upload-circuit',
-      'opensandbox.upload_circuit.alert',
-      'opensandbox',
-      ${String(detail.scope ?? detail.reason ?? "global")},
-      ${sql.json(detail as never)},
-      'error',
-      ${OPENSANDBOX_UPLOAD_CIRCUIT_OPEN}
-    )`;
+  const [{ sql }, { insertAuditLog }] = await Promise.all([
+    import("./db.js"),
+    import("./audit.js"),
+  ]);
+  await insertAuditLog(sql, {
+    actorType: "internal",
+    actorId: "opensandbox-upload-circuit",
+    action: "opensandbox.upload_circuit.alert",
+    resourceType: "opensandbox",
+    resourceId: String(detail.scope ?? detail.reason ?? "global"),
+    after: detail,
+    result: "error",
+    errorCode: OPENSANDBOX_UPLOAD_CIRCUIT_OPEN,
+  });
 }
 
 function finalizeWave(state: ScopeState): void {

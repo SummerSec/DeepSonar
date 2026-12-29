@@ -1,6 +1,7 @@
 import postgres from "postgres";
 import { assertWorkspaceSnapshotBlobUri, getSharedAssetBlobStore, type BlobStore } from "../../blob-store/index.js";
 import { config } from "../../config.js";
+import { insertAuditLog } from "../../audit.js";
 import { sql } from "../../db.js";
 import { inc } from "../../metrics.js";
 
@@ -360,10 +361,20 @@ export async function reapInactiveWorkspaceSnapshotsAndBlobs(options: {
          RETURNING id, project_id, canvas_id, status, content_sha256`;
       if (deleted) {
         purgedSnapshots += 1;
-        await lock.query`
-          INSERT INTO audit_logs (actor_type, actor_id, action, project_id, resource_type, resource_id, after_json, result)
-          VALUES ('internal', 'reaper', 'workspace_snapshot.purge_metadata', ${String(deleted.project_id)}, 'workspace_snapshot', ${String(deleted.id)},
-            jsonb_build_object('canvas_id', ${String(deleted.canvas_id)}::text, 'prior_status', ${String(deleted.status)}::text, 'content_sha256', ${String(deleted.content_sha256)}::text), 'ok')`;
+        await insertAuditLog(lock.query, {
+          actorType: "internal",
+          actorId: "reaper",
+          action: "workspace_snapshot.purge_metadata",
+          projectId: String(deleted.project_id),
+          resourceType: "workspace_snapshot",
+          resourceId: String(deleted.id),
+          after: {
+            canvas_id: String(deleted.canvas_id),
+            prior_status: String(deleted.status),
+            content_sha256: String(deleted.content_sha256),
+          },
+          result: "ok",
+        });
       }
     } finally {
       await lock.release();

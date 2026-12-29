@@ -15,6 +15,7 @@ import {
   workspaceSnapshotBlobUri,
 } from "../../blob-store/index.js";
 import { config } from "../../config.js";
+import { insertAuditLog } from "../../audit.js";
 import { sql } from "../../db.js";
 import {
   inspectAndNormalizeWorkspaceSnapshotArchive,
@@ -300,16 +301,24 @@ async function persistInspectedWorkspaceSnapshot(
   });
 
   if (input.origin === "agent" && input.jobId) {
-    await sql`
-      INSERT INTO audit_logs (actor_type, actor_id, action, project_id, resource_type, resource_id, after_json, result)
-      VALUES ('internal', ${`job:${input.jobId}`}, 'workspace_snapshot.publish', ${input.projectId}, 'workspace_snapshot', ${saved.id},
-        ${sql.json({
-          canvas_id: input.canvasId,
-          kind,
-          snapshot_version: saved.snapshot_version,
-          content_sha256: saved.content_sha256,
-          archive_bytes: saved.archive_bytes,
-        } as never)}, 'ok')`.catch(() => undefined);
+    await insertAuditLog(sql, {
+      actorType: "internal",
+      actorId: `job:${input.jobId}`,
+      action: "workspace_snapshot.publish",
+      projectId: input.projectId,
+      resourceType: "workspace_snapshot",
+      resourceId: saved.id,
+      after: {
+        canvas_id: input.canvasId,
+        kind,
+        snapshot_version: saved.snapshot_version,
+        content_sha256: saved.content_sha256,
+        archive_bytes: saved.archive_bytes,
+      },
+      result: "ok",
+      bestEffort: true,
+      onError: () => {},
+    });
   }
   return saved;
 }

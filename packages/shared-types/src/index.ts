@@ -24,6 +24,8 @@ import {
   GOAL_DISPATCHER_ROLE_NAME,
   PROPOSE_NEXT_TASKS_OPERATION,
   ProposeNextTasksPayload,
+  SUPERSEDE_BLOCKED_TASK_OPERATION,
+  SupersedeBlockedTaskPayload,
 } from "./project-goal-autopilot.js";
 export * from "./vulnology.js";
 import { VulnologyEvidenceRequest } from "./vulnology.js";
@@ -1669,6 +1671,7 @@ export const ControlToolPayloadSchemas = {
   submit_plan: SubmitPlanPayload,
   submit_plan_result: SubmitPlanResultPayload,
   propose_next_tasks: ProposeNextTasksPayload,
+  supersede_blocked_task: SupersedeBlockedTaskPayload,
   enter_idle_sleep: EnterIdleSleepPayload,
   mark_job_done: DonePayload,
   request_human: HumanPayload,
@@ -1787,6 +1790,7 @@ export const PlatformToolName = z.enum([
   "submit_plan",
   "submit_plan_result",
   "propose_next_tasks",
+  "supersede_blocked_task",
   "enter_idle_sleep",
   "mark_job_done",
   "request_human",
@@ -1947,6 +1951,7 @@ export const ALL_PLATFORM_TOOLS: PlatformToolName[] = [
   "submit_plan",
   "submit_plan_result",
   "propose_next_tasks",
+  "supersede_blocked_task",
   "enter_idle_sleep",
   "mark_job_done",
   "request_human",
@@ -1972,6 +1977,7 @@ export const VERIFY_REPORT_PLATFORM_TOOLS: PlatformToolName[] = [
  */
 export const GOAL_DISPATCHER_PLATFORM_TOOLS: PlatformToolName[] = [
   PROPOSE_NEXT_TASKS_OPERATION,
+  SUPERSEDE_BLOCKED_TASK_OPERATION,
   ENTER_IDLE_SLEEP_OPERATION,
   "emit_progress",
   "mark_job_done",
@@ -1998,6 +2004,7 @@ export function allowedPlatformTools(
     (name !== TASK_KNOWLEDGE_SUGGESTION_OPERATION || roleKind === "role")
     && (name !== REQUEST_SHARED_ASSET_OPERATION || roleKind === "role")
     && name !== PROPOSE_NEXT_TASKS_OPERATION
+    && name !== SUPERSEDE_BLOCKED_TASK_OPERATION
     && name !== ENTER_IDLE_SLEEP_OPERATION,
   );
 }

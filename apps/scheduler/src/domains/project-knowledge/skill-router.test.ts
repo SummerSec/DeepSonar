@@ -416,18 +416,18 @@ test("#1873 / #1850 runtime 过程审计写入无敏感词、返回明确 note�
       const query = strings.join("?").replace(/\s+/gu, " ").trim();
       if (query.startsWith("INSERT INTO audit_logs")) {
         if (failAudit) throw new Error("audit table unavailable");
-        const rawAfter = values[3];
+        const rawAfter = values[10];
         const wrapped = rawAfter && typeof rawAfter === "object" && "__jsonb" in (rawAfter as Record<string, unknown>)
           ? (rawAfter as { __jsonb: true; value: unknown })
           : null;
         const afterValue = wrapped ? wrapped.value : rawAfter;
         audits.push({
-          action: String(values[0]),
+          action: String(values[2]),
           after: afterValue,
           usedDbJson: Boolean(wrapped),
           afterJson: afterValue === null || afterValue === undefined ? null : JSON.stringify(afterValue),
-          result: String(values[4]),
-          errorCode: values[5] === null ? null : String(values[5]),
+          result: String(values[11]),
+          errorCode: values[12] === null ? null : String(values[12]),
         });
         return [];
       }

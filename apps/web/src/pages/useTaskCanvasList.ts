@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import { api, type CanvasSummary, type ListTimeRange } from "../api";
+import { isAbortError, startSequentialPolling } from "../polling";
 import { isTaskListAccessDeniedError, type TaskListStatus } from "../task-running-summary";
 
 type ListResult = {
@@ -33,13 +34,10 @@ export function useTaskCanvasList(projectId: string | undefined, status: TaskLis
       return;
     }
     let stop = false;
-    let inFlight = false;
-    const tick = async () => {
-      if (inFlight) return;
-      inFlight = true;
+    const poller = startSequentialPolling(async (signal) => {
       try {
-        const canvases = await api.canvases(projectId, { status, range });
-        if (!stop) {
+        const canvases = await api.canvases(projectId, { status, range }, signal);
+        if (!stop && !signal.aborted) {
           setResult({
             projectId,
             status,
@@ -51,7 +49,7 @@ export function useTaskCanvasList(projectId: string | undefined, status: TaskLis
           });
         }
       } catch (error) {
-        if (!stop) {
+        if (!stop && !isAbortError(error, signal)) {
           const denied = isTaskListAccessDeniedError(error);
           const errorMessage = error instanceof Error ? error.message : String(error);
           setResult((previous) => {
@@ -71,19 +69,15 @@ export function useTaskCanvasList(projectId: string | undefined, status: TaskLis
             };
           });
         }
-      } finally {
-        inFlight = false;
       }
-    };
+    }, 5_000, { pauseWhenHidden: true });
     reloadRef.current = () => {
-      void tick();
+      poller.trigger();
     };
-    void tick();
-    const timer = setInterval(() => void tick(), 5000);
     return () => {
       stop = true;
       reloadRef.current = () => {};
-      clearInterval(timer);
+      poller.stop();
     };
   }, [projectId, status, range]);
 
