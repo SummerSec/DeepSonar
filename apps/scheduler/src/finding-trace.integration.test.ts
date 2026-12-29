@@ -2,11 +2,6 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import postgres from "postgres";
-import { requiredScopeForRoute } from "./auth.js";
-
-test("GET /findings/:id enforces findings:read before view=full|trace branching", () => {
-  assert.equal(requiredScopeForRoute("GET", "/findings/:id"), "findings:read");
-});
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -47,6 +42,8 @@ if (!testDatabaseUrl) {
       const { sql, migrate } = dbModule;
       endSql = () => sql.end({ timeout: 5 });
       await migrate();
+      const [{ current_database }] = await sql`SELECT current_database()`;
+      assert.equal(current_database, databaseName, "finding-trace integration test must run against its isolated temp database");
 
       const projectId = randomUUID();
       const canvasId = randomUUID();

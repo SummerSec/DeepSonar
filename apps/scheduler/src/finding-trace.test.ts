@@ -2,8 +2,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { requiredScopeForRoute } from "./auth.js";
 import { findingTraceInternals } from "./finding-trace.js";
 import { collectEvidenceSnapshot } from "./verify.js";
+
+test("GET /findings/:id enforces findings:read before view=full|trace branching", () => {
+  assert.equal(requiredScopeForRoute("GET", "/findings/:id"), "findings:read");
+});
 
 test("Hub association accepts only structured finding ids", () => {
   const exact = findingTraceInternals.exactTriggerFindingIds({
