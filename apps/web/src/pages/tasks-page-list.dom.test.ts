@@ -104,6 +104,14 @@ async function mountTasksPage(options: {
       goalPolls.delete(id);
     }),
     mock.method(globalThis, "setTimeout", (callback: () => void, delay?: number, ...args: unknown[]) => {
+      if (delay === 5000) {
+        const id = ++nextTimer;
+        polls.set(id, () => {
+          polls.delete(id);
+          callback();
+        });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      }
       if (delay === 6000 || delay === 2500) {
         const id = ++nextTimer;
         goalPolls.set(id, () => {
@@ -115,6 +123,10 @@ async function mountTasksPage(options: {
       return realSetTimeout(callback, delay, ...args);
     }),
     mock.method(globalThis, "clearTimeout", (id: ReturnType<typeof setTimeout>) => {
+      if (typeof id === "number" && polls.has(id)) {
+        polls.delete(id);
+        return;
+      }
       if (typeof id === "number" && goalPolls.has(id)) {
         goalPolls.delete(id);
         return;
@@ -244,7 +256,7 @@ test("task lists and counters belong to the selected project and status through 
     await env.poll();
     assert.match(env.text(), /知识历史 A/, "a refresh of the same filter keeps its last successful result");
     const pendingRefresh = env.request();
-    await env.poll();
+    assert.equal(env.polls.size, 0, "a slow refresh does not schedule another poll while in flight");
     assert.equal(env.request(), pendingRefresh, "a slow refresh must not overlap another poll that could finish out of order");
     assert.match(env.text(), /知识历史 A/);
     await act(async () => env.request().reject(new Error("刷新暂不可用")));

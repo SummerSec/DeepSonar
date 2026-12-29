@@ -55,6 +55,6 @@ test("drained banner and unknown reason stay explicit", () => {
 test("app shell renders the global platform claims banner", () => {
   const shell = readFileSync(new URL("./layout/AppShell.tsx", import.meta.url), "utf8");
   assert.match(shell, /platformClaimsBanner\(/);
-  assert.match(shell, /api\.platformClaims\(\)/);
+  assert.match(shell, /api\.platformClaims\(signal\)/);
   assert.match(shell, /canAccessAnyScope\(me, \["tasks:read"\]\)/);
 });

@@ -17,6 +17,7 @@ import { FindingVerificationClose } from "./FindingVerificationClose";
 import { FindingDispositionEditor } from "./FindingDispositionEditor";
 import { FINDING_VERIFY_LABELS } from "./finding-verification";
 import { useFlashMessage } from "./use-flash-message";
+import { isAbortError, startSequentialPolling } from "./polling";
 import { FindingCandidates } from "./FindingCandidates";
 import { FindingIdCopy } from "./FindingIdCopy";
 import { FindingHandoffCopy, FindingHandoffFallback, type HandoffFallbackState } from "./FindingHandoffCopy";
@@ -85,7 +86,8 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   const [showLinkForm, setShowLinkForm] = useState(false);
   const [reportVersions, setReportVersions] = useState<Awaited<ReturnType<typeof api.findingReports>> | null>(null);
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
-  const reportRequest = useRef({ serial: 0, busy: false });
+  const reportActionScopeRef = useRef({ busy: false });
+  const [reportPollEpoch, setReportPollEpoch] = useState(0);
   const latestReport = reportVersions?.[0];
   const findingReport = reportVersions?.find(r => r.id === selectedReportId) ?? latestReport;
   const [reportBusy, setReportBusy] = useState(false);
@@ -105,49 +107,53 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   }, [findingId]);
 
   useEffect(() => {
-    let alive = true;
+    const controller = new AbortController();
     setDetail(null);
     setHandoffFallback(null);
     api
-      .finding(findingId)
+      .finding(findingId, controller.signal)
       .then((value) => {
-        if (!alive) return;
+        if (controller.signal.aborted) return;
         setDetail(value);
         setNote(value.finding.disposition_note ?? "");
       })
-      .catch((e) => alive && setError(String(e)));
+      .catch((e) => {
+        if (!isAbortError(e, controller.signal)) setError(String(e));
+      });
     return () => {
-      alive = false;
+      controller.abort();
     };
   }, [findingId]);
 
   const reportEligible = detail?.finding.id === findingId && detail.finding.verify_status === "confirmed";
+  const isActiveFindingReportStatus = (status: string) =>
+    status === "pending" || status === "generating";
   useEffect(() => {
     setReportVersions(null);
     setSelectedReportId(null);
     setReportError(null);
     setReportBusy(false);
-    const context = reportRequest.current;
     if (!reportEligible) return;
-    const poll = async () => {
-      if (context.busy) return;
-      const request = ++context.serial;
+    let alive = true;
+    const stopPolling = startSequentialPolling(async (signal) => {
       try {
-        const versions = await api.findingReports(findingId);
-        if (context !== reportRequest.current || request !== context.serial) return;
+        const versions = await api.findingReports(findingId, signal);
+        if (!alive || signal.aborted) return;
         setReportVersions(versions);
         setReportError(null);
-      } catch {
-        if (context === reportRequest.current && request === context.serial) setReportError("报告版本暂时无法读取，稍后自动重试。");
+        if (versions.length > 0 && !versions.some((v) => isActiveFindingReportStatus(v.status))) {
+          return false;
+        }
+      } catch (err) {
+        if (alive && !isAbortError(err, signal)) setReportError("报告版本暂时无法读取，稍后自动重试。");
       }
-    };
-    void poll();
-    const timer = setInterval(poll, 5000);
+    }, 5_000, { pauseWhenHidden: true });
     return () => {
-      reportRequest.current = { serial: 0, busy: false };
-      clearInterval(timer);
+      alive = false;
+      reportActionScopeRef.current = { busy: false };
+      stopPolling();
     };
-  }, [findingId, reportEligible]);
+  }, [findingId, reportEligible, reportPollEpoch]);
 
   const f = detail?.finding;
   const comments: FindingComment[] = detail?.comments ?? [];
@@ -277,25 +283,27 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   };
 
   const generateFindingReport = async () => {
-    const context = reportRequest.current;
-    if (context.busy) return;
-    context.busy = true;
-    context.serial++;
+    const scope = reportActionScopeRef.current;
+    if (scope.busy) return;
+    scope.busy = true;
     setReportBusy(true);
     setReportError(null);
     try {
       const result = await api.createFindingReport(findingId);
-      if (context !== reportRequest.current) return;
+      if (scope !== reportActionScopeRef.current) return;
       setSelectedReportId(null);
       if (result.dispatched) flash(findingReport ? "已创建新的报告版本" : "报告已开始生成");
       else flash(result.reason === "report_in_flight" ? "已有报告正在生成" : "当前报告已生成");
       const versions = await api.findingReports(findingId);
-      if (context === reportRequest.current) setReportVersions(versions);
+      if (scope === reportActionScopeRef.current) {
+        setReportVersions(versions);
+        setReportPollEpoch((n) => n + 1);
+      }
     } catch (error) {
-      if (context === reportRequest.current) setReportError(error instanceof Error ? error.message : String(error));
+      if (scope === reportActionScopeRef.current) setReportError(error instanceof Error ? error.message : String(error));
     } finally {
-      context.busy = false;
-      if (context === reportRequest.current) setReportBusy(false);
+      scope.busy = false;
+      if (scope === reportActionScopeRef.current) setReportBusy(false);
     }
   };
 

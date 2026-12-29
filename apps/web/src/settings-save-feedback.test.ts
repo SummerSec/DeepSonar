@@ -8,7 +8,7 @@ const toast = readFileSync(new URL("./toast.tsx", import.meta.url), "utf8");
 const feedback = readFileSync(new URL("./use-operation-feedback.ts", import.meta.url), "utf8");
 
 test("AppShell reads the scheduler version and requests startup progress only with task read access", () => {
-  assert.ok(shell.includes('api.health(canAccessAnyScope(me, ["tasks:read"]))'));
+  assert.ok(shell.includes('api.health(canAccessAnyScope(me, ["tasks:read"]), signal)'));
   assert.ok(shell.includes("formatHealthVersion(health.version)"));
   assert.match(shell, /githubReleaseUrlForVersion/);
   assert.match(shell, /rail-version-link/);

@@ -580,6 +580,8 @@ test("RuntimeImagesPage interval cleanup does not abort project-switch pullStatu
   const origWinClearInterval = env.dom.window.clearInterval;
   const origGlobalSetInterval = globalThis.setInterval;
   const origGlobalClearInterval = globalThis.clearInterval;
+  const origGlobalSetTimeout = globalThis.setTimeout.bind(globalThis);
+  const origGlobalClearTimeout = globalThis.clearTimeout.bind(globalThis);
 
   const intervals = new Map<number, { fn: () => void; ms: number }>();
   let nextTimerId = 1;
@@ -596,6 +598,21 @@ test("RuntimeImagesPage interval cleanup does not abort project-switch pullStatu
   env.dom.window.clearInterval = fakeClearInterval as unknown as typeof env.dom.window.clearInterval;
   globalThis.setInterval = fakeSetInterval;
   globalThis.clearInterval = fakeClearInterval;
+  globalThis.setTimeout = ((fn: () => void, ms?: number, ...args: unknown[]) => {
+    if (ms === 2000) {
+      const id = nextTimerId++;
+      intervals.set(id, { fn: () => { intervals.delete(id); fn(); }, ms });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }
+    return origGlobalSetTimeout(fn, ms, ...args);
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    if (typeof id === "number" && intervals.has(id)) {
+      intervals.delete(id);
+      return;
+    }
+    origGlobalClearTimeout(id);
+  }) as typeof clearTimeout;
 
   const pullCalls: Array<{ signal?: AbortSignal; d: ReturnType<typeof deferred<RuntimeImagePullTask>> }> = [];
   const makePullTask = (taskId: string, status: RuntimeImagePullTask["status"], completed: number, total: number): RuntimeImagePullTask => ({
@@ -678,28 +695,29 @@ test("RuntimeImagesPage interval cleanup does not abort project-switch pullStatu
     });
     await flush();
 
-    // 触发第 1 次 2s 轮询（保持在途），再触发第 2 次 2s 轮询
+    // 触发第 1 次 2s 轮询（保持在途）：串行单飞不得再调度第 2 次 2s 定时器，避免自中止活锁
     await fire2sPoll();
     assert.equal(pullCalls.length, 2);
     assert.equal(pullCalls[1]!.signal?.aborted, false);
+    assert.equal(
+      [...intervals.values()].some((entry) => entry.ms === 2000),
+      false,
+      "在途期间不得再调度重叠的 2s 轮询定时器",
+    );
 
-    await fire2sPoll();
-    assert.equal(pullCalls.length, 3);
-    assert.equal(pullCalls[1]!.signal?.aborted, true, "新轮询开始时必须中止旧 2s 轮询请求");
-
-    // 切换到 proj-b：L432 发起 proj-b 新请求，同时中止 proj-a 轮询请求；
+    // 切换到 proj-b：发起 proj-b 新请求，同时中止 proj-a 在途轮询请求；
     // 即使 proj-a 的轮询 effect 随后因状态变化清理，也绝不得误中止 proj-b 的新请求。
     await act(async () => {
       navigateTo("/projects/proj-b/images");
     });
     await flush();
-    assert.equal(pullCalls.length, 4);
-    assert.equal(pullCalls[2]!.signal?.aborted, true, "切换项目时必须中止旧项目的轮询请求");
-    assert.equal(pullCalls[3]!.signal?.aborted, false, "轮询 effect 清理绝不得误中止新项目的首屏 pullStatus 请求");
+    assert.equal(pullCalls.length, 3);
+    assert.equal(pullCalls[1]!.signal?.aborted, true, "切换项目时必须中止旧项目的轮询请求");
+    assert.equal(pullCalls[2]!.signal?.aborted, false, "轮询 effect 清理绝不得误中止新项目的首屏 pullStatus 请求");
 
     // proj-b 请求完成后返回 idle，旧 proj-a 迟到响应绝不能回写 running
     await act(async () => {
-      pullCalls[3]!.d.resolve(makePullTask("task-b", "idle", 0, 0));
+      pullCalls[2]!.d.resolve(makePullTask("task-b", "idle", 0, 0));
       await Promise.resolve();
     });
     await act(async () => {
@@ -720,6 +738,8 @@ test("RuntimeImagesPage interval cleanup does not abort project-switch pullStatu
     env.dom.window.clearInterval = origWinClearInterval;
     globalThis.setInterval = origGlobalSetInterval;
     globalThis.clearInterval = origGlobalClearInterval;
+    globalThis.setTimeout = origGlobalSetTimeout;
+    globalThis.clearTimeout = origGlobalClearTimeout;
     Object.assign(api, origApi);
     env.restore();
   }

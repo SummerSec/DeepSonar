@@ -28,6 +28,7 @@ import {
   type KubaiIconComponent,
 } from "kubai-icons-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { isAbortError, startSequentialPolling } from "../polling";
 import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
 import { api } from "../api";
 import { useAuth } from "../auth";
@@ -198,28 +199,17 @@ function useSchedulerHealth() {
   useEffect(() => {
     let cancelled = false;
     setImages(null);
-    let latest = 0;
-    let applied = 0;
-    const tick = () => {
-      const sequence = ++latest;
-      api.health(canAccessAnyScope(me, ["tasks:read"]))
-        .then((health) => {
-          if (cancelled || sequence <= applied) return;
-          applied = sequence;
-          setImages(health.runtime_images ?? null);
-          setVersion(formatHealthVersion(health.version));
-          setOpenSandbox(health.opensandbox ?? null);
-        })
-        .catch(() => {
-          if (!cancelled && sequence > applied) { applied = sequence; setImages(null); }
-        });
-    };
-    tick();
-    const timer = window.setInterval(tick, 5000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
+    return startSequentialPolling(async (signal) => {
+      try {
+        const health = await api.health(canAccessAnyScope(me, ["tasks:read"]), signal);
+        if (cancelled || signal.aborted) return;
+        setImages(health.runtime_images ?? null);
+        setVersion(formatHealthVersion(health.version));
+        setOpenSandbox(health.opensandbox ?? null);
+      } catch (err) {
+        if (!cancelled && !isAbortError(err, signal)) setImages(null);
+      }
+    }, 5_000, { pauseWhenHidden: true });
   }, [me]);
   return { version, openSandbox, notice: warmupNotice(images) };
 }
@@ -235,16 +225,17 @@ function usePlatformClaims() {
       return;
     }
     let cancelled = false;
-    const tick = () => {
-      api.platformClaims()
-        .then((next) => { if (!cancelled) setStatus(next); })
-        .catch(() => { /* keep the last known state; the banner is advisory */ });
-    };
-    tick();
-    const timer = window.setInterval(tick, 15000);
+    const stop = startSequentialPolling(async (signal) => {
+      try {
+        const next = await api.platformClaims(signal);
+        if (!cancelled && !signal.aborted) setStatus(next);
+      } catch (err) {
+        if (!isAbortError(err, signal)) { /* keep the last known state; the banner is advisory */ }
+      }
+    }, 15_000, { pauseWhenHidden: true });
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      stop();
     };
   }, [canRead]);
   return status;
@@ -262,16 +253,17 @@ function usePlatformUpdates() {
       return;
     }
     let cancelled = false;
-    const tick = () => {
-      api.platformUpdates()
-        .then((next) => { if (!cancelled) setStatus(next); })
-        .catch(() => { /* advisory only */ });
-    };
-    tick();
-    const timer = window.setInterval(tick, 60000);
+    const stop = startSequentialPolling(async (signal) => {
+      try {
+        const next = await api.platformUpdates(signal);
+        if (!cancelled && !signal.aborted) setStatus(next);
+      } catch (err) {
+        if (!isAbortError(err, signal)) { /* advisory only */ }
+      }
+    }, 60_000, { pauseWhenHidden: true });
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      stop();
     };
   }, [canAdmin]);
   return status;

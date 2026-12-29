@@ -478,6 +478,8 @@ test("#1609 rapid tab leave-and-return immediately refreshes broadcasts/messages
   const scheduledPolls: Array<() => void> = [];
   const origSetInterval = globalThis.setInterval;
   const origClearInterval = globalThis.clearInterval;
+  const origSetTimeout = globalThis.setTimeout.bind(globalThis);
+  const origClearTimeout = globalThis.clearTimeout.bind(globalThis);
   const activeTimers = new Map<number, () => void>();
   let nextTimerId = 1;
   globalThis.setInterval = ((fn: () => void) => {
@@ -489,6 +491,23 @@ test("#1609 rapid tab leave-and-return immediately refreshes broadcasts/messages
   globalThis.clearInterval = ((id: ReturnType<typeof setInterval>) => {
     activeTimers.delete(id as unknown as number);
   }) as typeof clearInterval;
+  globalThis.setTimeout = ((fn: () => void, ms?: number, ...args: unknown[]) => {
+    if (typeof ms === "number" && ms >= 1000) {
+      const id = nextTimerId++;
+      const wrapped = () => { activeTimers.delete(id); fn(); };
+      activeTimers.set(id, wrapped);
+      scheduledPolls.push(wrapped);
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }
+    return origSetTimeout(fn, ms, ...args);
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    if (typeof id === "number" && activeTimers.has(id)) {
+      activeTimers.delete(id);
+      return;
+    }
+    origClearTimeout(id);
+  }) as typeof clearTimeout;
 
   function SyncHarness({ canvasId = "c-rapid", active }: { canvasId?: string; active: boolean }) {
     const canvasRootRef = useRef<HTMLDivElement>(null);
@@ -579,6 +598,8 @@ test("#1609 rapid tab leave-and-return immediately refreshes broadcasts/messages
   } finally {
     globalThis.setInterval = origSetInterval;
     globalThis.clearInterval = origClearInterval;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
     await act(async () => root.unmount());
     api.canvasSummary = origSummary;
     api.canvasDelta = origDelta;
