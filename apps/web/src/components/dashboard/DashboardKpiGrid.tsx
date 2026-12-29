@@ -252,7 +252,13 @@ export function DashboardKpiGrid({
             toneAt={(idx, total) => (cap && idx / total >= CONCURRENCY_WARN_RATIO ? "warn" : "accent")}
           />
           <div className="ds-sb-kpi-foot">
-            <span>{concPending ? (jobsError ? "运行状态读取失败" : "正在加载运行…") : `执行 ${metrics.runningJobCount} · 排队 ${metrics.pendingJobCount}`}</span>
+            <span>
+              {concPending
+                ? (jobsError ? "运行状态读取失败" : "正在加载运行…")
+                : cap
+                  ? `排队 ${metrics.pendingJobCount} · 待人工 ${metrics.waitingHumanCount}`
+                  : `执行 ${metrics.runningJobCount} · 排队 ${metrics.pendingJobCount}`}
+            </span>
             <b className={concPending ? undefined : nearCap ? "is-warn" : undefined}>
               {concPending
                 ? "—"

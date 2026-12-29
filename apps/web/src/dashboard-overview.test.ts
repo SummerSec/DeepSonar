@@ -166,7 +166,8 @@ test("older pending/failed items outside the 200-job window are never reported a
 
   assert.equal(summary.jobsTruncated, true);
   assert.equal(summary.findingsTruncated, true);
-  assert.equal(summary.activeJobCount, 7, "降级并发计数必须来自服务端全量分布，而非 200 条窗口");
+  assert.equal(summary.activeJobCount, 5, "降级并发计数必须仅计入执行槽位且来自服务端全量分布，而非 200 条窗口");
+  assert.equal(summary.runningJobCount, 5);
   assert.equal(summary.waitingHumanCount, 2);
   assert.equal(summary.confirmedFindingCount, 9);
   assert.equal(summary.outsideWindowWaitingHuman, 2);
@@ -266,4 +267,71 @@ test("#1805 发现结构对全部 7 种 verify_status、6 种 severity（含 uns
   }]);
   assert.equal(distributionLabel("severity", "future_sev"), "future_sev");
   assert.equal(distributionLabel("disposition", "future_disp"), "future_disp");
+});
+
+test("#1988 summarizeDashboardMetrics keeps execution slots separate from pending and waiting_human", () => {
+  const overview = {
+    totals: { projects: 1, tasks: 1, jobs: 16, findings: 0 },
+    distributions: {
+      projects: [{ key: "active", count: 1 }],
+      tasks: [{ key: "running", count: 1 }],
+      jobs: [
+        { key: "running", count: 4 },
+        { key: "waiting_human", count: 8 },
+        { key: "pending", count: 4 },
+      ],
+      findings: [],
+    },
+  };
+  const opsSummary = summarizeDashboardMetrics({
+    overview,
+    ops: {
+      generated_at: "2026-12-29T11:00:00.000Z",
+      calendar_timezone: "Asia/Shanghai",
+      query_planes: { snapshot: "current", throughput: "history" },
+      totals: overview.totals,
+      findings: {
+        severity: [],
+        disposition: [],
+        verify_status: [],
+        open_high_risk: { total: 0, truncated: false, limit: 20, items: [] },
+        coverage: { projects_with_findings: 0, projects: 1, tasks_with_findings: 0, tasks: 1 },
+      },
+      jobs: {
+        statuses: overview.distributions.jobs,
+        throughput: {
+          window: "last_7d",
+          timezone: "Asia/Shanghai",
+          finished: 0,
+          succeeded: 0,
+          failed: 0,
+          cancelled: 0,
+          success_rate: null,
+        },
+        duration: { count: 0, avg_ms: null, p50_ms: null, p95_ms: null },
+        by_role: [],
+        concurrency: { active: 4, waiting_human: 8, global_cap: 12, utilization: 0.3333 },
+        failure_reasons: [],
+      },
+    },
+    jobs: [],
+    findings: [],
+    loadedFocusCount: 0,
+  });
+  assert.equal(opsSummary.activeJobCount, 4);
+  assert.equal(opsSummary.runningJobCount, 4);
+  assert.equal(opsSummary.waitingHumanCount, 8);
+  assert.equal(opsSummary.pendingJobCount, 4);
+
+  const fallbackSummary = summarizeDashboardMetrics({
+    overview,
+    ops: null,
+    jobs: [],
+    findings: [],
+    loadedFocusCount: 0,
+  });
+  assert.equal(fallbackSummary.activeJobCount, 4);
+  assert.equal(fallbackSummary.runningJobCount, 4);
+  assert.equal(fallbackSummary.waitingHumanCount, 8);
+  assert.equal(fallbackSummary.pendingJobCount, 4);
 });
