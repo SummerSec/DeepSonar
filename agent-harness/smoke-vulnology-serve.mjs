@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { EmitFactPayload } from "../packages/shared-types/dist/index.js";
 import { resolveVulnologyBinary } from "../apps/scheduler/dist/vulnology-client.js";
 import {
   disposeSharedVulnologyClient,
@@ -256,9 +257,10 @@ async function main() {
       assert.equal(oracleSpoofed.status, "rejected", `expected oracle spoofed rejected, got ${JSON.stringify(oracleSpoofed)}`);
       assert.equal(oracleSpoofed.formal_verified, false);
 
-      // Auto-assembled finding.gate contract (#1934): unattested Facts must parse claim cleanly and reject semantically;
-      // attested Facts with structured claim/domain_gate/sources reach deduction_only / proved.
-      const autoUnattested = await evaluateVulnologyGate(
+      // Single authoritative channel (#1979):
+      // ordinary review/test Facts without explicit verification.vulnology skip cleanly instead of fabricating all-false finding.gate;
+      // explicit EmitFactPayload-validated verification.vulnology reaches deduction_only / proved.
+      const autoSkipped = await evaluateVulnologyGate(
         {
           id: "smoke-auto-gate",
           job_id: "smoke-origin-auto",
@@ -297,21 +299,13 @@ async function main() {
           timeoutMs: 15_000,
         },
       );
-      assert.equal(autoUnattested.request_source, "host_auto_policy");
-      assert.equal(autoUnattested.rule, "finding.gate");
+      assert.equal(autoSkipped.request_source, "none");
       assert.equal(
-        autoUnattested.status,
-        "rejected",
-        `expected unattested auto finding.gate rejected semantically, got ${JSON.stringify(autoUnattested)}`,
+        autoSkipped.status,
+        "skipped_no_request",
+        `expected ordinary Facts without verification.vulnology to return skipped_no_request, got ${JSON.stringify(autoSkipped)}`,
       );
-      assert.ok(
-        !String(autoUnattested.error ?? "").includes("claim"),
-        `auto finding.gate must not fail missing claim: ${autoUnattested.error}`,
-      );
-      assert.ok(
-        autoUnattested.failed_gates.includes("G1.attacker_not_in_threat_model"),
-        `expected semantic gate failures, got ${JSON.stringify(autoUnattested.failed_gates)}`,
-      );
+      assert.equal(autoSkipped.formal_verified, false);
 
       const smokeFullClaim = {
         g1: {
@@ -353,26 +347,44 @@ async function main() {
         has_observable_security_impact: true,
         not_excluded_category: true,
       };
+      const smokeFindingUuid = "00000000-0000-4000-8000-000000001979";
+      const validEmitFact = EmitFactPayload.parse({
+        title: "Independent finding.gate verification",
+        description: "Verified all finding.gate premises against frozen source snapshot.",
+        verification: {
+          finding_id: smokeFindingUuid,
+          evidence_kind: "review",
+          outcome: "supports",
+          subject_revision: "smoke-rev-auto",
+          attempted_refutation: ["checked upstream auth middleware and confirmed bypass remains reachable"],
+          vulnology: {
+            rule: "finding.gate",
+            sources: [{ path: ANCHOR_REL_PATH, sha256: ANCHOR_SHA256 }],
+            evidence: {
+              claim: smokeFullClaim,
+              domain: "web",
+              domain_gate: smokeWebGate,
+              severity: "high",
+              confidence: "high",
+              report_policy: "program_table",
+            },
+          },
+        },
+      });
       const attestedFact = {
         node_id: "smoke-fact-auto-3",
-        finding_id: "smoke-auto-gate",
+        finding_id: smokeFindingUuid,
         source_job_id: "smoke-review-auto-2",
         job_type: "review",
         job_status: "succeeded",
         outcome: "supports",
         subject_revision: "smoke-rev-auto",
-        body_json: {
-          verification: {
-            claim: smokeFullClaim,
-            domain_gate: smokeWebGate,
-            sources: [{ path: ANCHOR_REL_PATH, sha256: ANCHOR_SHA256 }],
-          },
-        },
+        body_json: validEmitFact,
       };
 
       const autoUnanchored = await evaluateVulnologyGate(
         {
-          id: "smoke-auto-gate",
+          id: smokeFindingUuid,
           job_id: "smoke-origin-auto",
           profile: "security.vulnerability",
           severity: "high",
@@ -390,19 +402,19 @@ async function main() {
           timeoutMs: 15_000,
         },
       );
-      assert.equal(autoUnanchored.request_source, "host_auto_policy");
+      assert.equal(autoUnanchored.request_source, "independent_fact");
       assert.equal(autoUnanchored.rule, "finding.gate");
       assert.equal(
         autoUnanchored.status,
         "deduction_only",
-        `expected attested unanchored auto finding.gate deduction_only, got ${JSON.stringify(autoUnanchored)}`,
+        `expected attested unanchored finding.gate deduction_only, got ${JSON.stringify(autoUnanchored)}`,
       );
       assert.equal(autoUnanchored.deduction_proved, true);
       assert.equal(autoUnanchored.formal_verified, false);
 
       const autoAnchored = await evaluateVulnologyGate(
         {
-          id: "smoke-auto-gate",
+          id: smokeFindingUuid,
           job_id: "smoke-origin-auto",
           profile: "security.vulnerability",
           severity: "high",
@@ -421,12 +433,12 @@ async function main() {
           timeoutMs: 15_000,
         },
       );
-      assert.equal(autoAnchored.request_source, "host_auto_policy");
+      assert.equal(autoAnchored.request_source, "independent_fact");
       assert.equal(autoAnchored.rule, "finding.gate");
       assert.equal(
         autoAnchored.status,
         "proved",
-        `expected attested anchored auto finding.gate proved, got ${JSON.stringify(autoAnchored)}`,
+        `expected attested anchored finding.gate proved, got ${JSON.stringify(autoAnchored)}`,
       );
       assert.equal(autoAnchored.formal_verified, true);
 
@@ -457,8 +469,8 @@ async function main() {
             failed_gates: rejected.failed_gates,
             elapsed_ms: rejected.elapsed_ms,
           },
-          auto_finding_gate: {
-            unattested_status: autoUnattested.status,
+          finding_gate_contract: {
+            unattested_status: autoSkipped.status,
             unanchored_status: autoUnanchored.status,
             anchored_status: autoAnchored.status,
             elapsed_ms: autoAnchored.elapsed_ms,

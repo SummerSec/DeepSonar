@@ -43,12 +43,20 @@ test("builtin instructions cover all 10 roles with required contract markers and
         BUILTIN_ROLE_INSTRUCTION_SHA256.goal_dispatcher,
       );
       assert.doesNotMatch(body, /补位/u);
-    } else if (roleName === "verify" || roleName === "report") {
+    } else if (roleName === "report") {
       assert.equal(
         HISTORICAL_BUILTIN_INSTRUCTION_SHA256_BY_SCHEMA_VERSION[106]?.[roleName],
         BUILTIN_ROLE_INSTRUCTION_SHA256[roleName],
         `${roleName} v106 hash must match current builtin baseline`,
       );
+    } else if (roleName === "verify") {
+      // #1979 补充 verify 形式化验证状态核对口径；v106 历史哈希保持不可变。
+      assert.notEqual(
+        HISTORICAL_BUILTIN_INSTRUCTION_SHA256_BY_SCHEMA_VERSION[106]?.verify,
+        BUILTIN_ROLE_INSTRUCTION_SHA256.verify,
+        "verify should diverge from v106 after #1979 vulnology guidance",
+      );
+      assert.match(body, /skipped_no_request/);
     } else {
       // 7 个允许调用 request_human 的内置角色补充了可选 openui_form 引导；v106 历史哈希保持不可变。
       assert.notEqual(

@@ -7,8 +7,8 @@ import { globalRules } from "../../core.js";
 import { sql } from "../../db.js";
 import { FINDING_SEVERITY_KEYS, FINDING_VERIFY_KEYS, fillCountBuckets } from "../finding-verification/project-findings-summary.js";
 import {
-  ACTIVE_JOB_STATUSES,
   DASHBOARD_CALENDAR_TIMEZONE,
+  EXECUTION_SLOT_JOB_STATUSES,
   JOB_STATUS_KEYS,
   dashboardWindow,
   fillDistribution,
@@ -179,7 +179,7 @@ export function buildDashboardOps(input: {
   const window = dashboardWindow(input.now ?? new Date());
   const jobDist = fillDistribution(JOB_STATUS_KEYS, input.jobs);
   const active = jobDist
-    .filter((item) => (ACTIVE_JOB_STATUSES as readonly string[]).includes(item.key))
+    .filter((item) => (EXECUTION_SLOT_JOB_STATUSES as readonly string[]).includes(item.key))
     .reduce((sum, item) => sum + item.count, 0);
   const finished = input.finishedJobs.filter((job) =>
     (THROUGHPUT_JOB_STATUSES as readonly string[]).includes(job.status));

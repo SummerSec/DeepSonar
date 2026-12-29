@@ -7,12 +7,11 @@ export const DASHBOARD_TOP_PROJECTS = 5;
 export const DASHBOARD_RECENT_ACTIVITY = 12;
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
 
-export const ACTIVE_JOB_STATUSES = [
-  "pending",
+/** 实际占用 Dispatcher 执行槽位的 Job 状态，排除 pending 与 waiting_human。 */
+export const EXECUTION_SLOT_JOB_STATUSES = [
   "claimed",
   "provisioning",
   "running",
-  "waiting_human",
 ] as const;
 
 export const JOB_STATUS_KEYS = [

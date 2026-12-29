@@ -95,9 +95,13 @@ test("平台 Skill 记录 Job 级 API 的发现和调用路径", () => {
   assert.match(content, /不构成第二通道/);
   assert.match(content, /通过 emit_fact 的 artifact\.extensions\["plan\.output"\]/);
   assert.match(content, /不要误传给 emit_finding/);
+  assert.match(content, /## 形式化验证证据（emit_fact\.verification\.vulnology）/);
+  assert.match(content, /finding\.gate/);
+  assert.match(content, /cas_blob/);
+  assert.match(content, /严禁自造规则名/);
   assert.equal(
     DEEPSONAR_CONTROL_SKILL_SHA256,
-    "9491305f5d86c546d47b880459ddc7a97e0d56ecc1160733a8e7456c0893f042",
+    "2c2465e21ffafca4192e8dd6e0c0451db12543085c7d9254d81eca6031a96655",
   );
 });
 

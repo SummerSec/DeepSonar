@@ -168,7 +168,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   emit_fact: {
     summary: "Emit a fact proposal",
-    description: "Submit a fact proposal to the current Job canvas. Jobs authorized for submit_task_knowledge_suggestion, record_knowledge_feedback, or request_project_knowledge may receive knowledge_source_refs containing current-Attempt Fact and Evidence {kind, ref, content_hash} references from the accepted submission.",
+    description: "Submit a fact proposal to the current Job canvas. Independent review/test jobs submit formal verification exclusively via verification.vulnology using supported rule/cwe enums from this schema, non-empty verified evidence, and managed cas_blob or frozen workspace sources for formal_verified=true. Jobs authorized for submit_task_knowledge_suggestion, record_knowledge_feedback, or request_project_knowledge may receive knowledge_source_refs containing current-Attempt Fact and Evidence {kind, ref, content_hash} references from the accepted submission.",
     readOnly: false,
     eventType: "fact",
   },

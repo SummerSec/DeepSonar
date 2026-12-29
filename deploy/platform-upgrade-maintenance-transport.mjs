@@ -47,7 +47,7 @@ export function runFailureMessage(args, result, {debugStderr = process.env.DEEPS
   return `maintenance Docker operation failed (${details})${stderr ? `: ${stderr}` : ''}`;
 }
 
-function spawnStreamingDocker(spawnImpl, dockerBinary, args, {env, stdio, timeoutMs}) {
+export function spawnStreamingDocker(spawnImpl, dockerBinary, args, {env, stdio, timeoutMs}) {
   const child = spawnImpl(dockerBinary, args, {env, stdio, windowsHide: true});
   let stderrBytes = 0;
   const stderrChunks = [];

@@ -414,7 +414,7 @@ export const VerificationEvidence = z
   attempted_refutation: z.array(nonEmptyText(2000)).max(20).optional(),
   limitations: z.array(z.string().max(1000).regex(/\S/)).max(20).optional(),
   /** 显式提交的 DeepSonar-Vulnology Lean 4 形式化验证请求块。 */
-  vulnology: VulnologyEvidenceRequest.optional(),
+  vulnology: VulnologyEvidenceRequest.optional().describe("独立复核/测试提交形式化验证的唯一权威入口；须用受支持 rule/cwe 枚举与非空已核实 evidence，附受管 cas_blob/冻结源码 sources 可达成 proved。"),
   /** 可选独立对照检查证据（观察模式，#1697）。 */
   control_check: VerificationControlCheck.optional(),
   })
@@ -602,7 +602,7 @@ export const FindingPayload = z
     impact: FindingImpact.optional(),
     deterministic_poc: DeterministicPocSpec.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
-    vulnology: VulnologyEvidenceRequest.optional(),
+    vulnology: VulnologyEvidenceRequest.optional().describe("仅作可选只读候选，不授予独立 formal_verified=true；须符合受支持 rule/cwe 枚举。"),
     derived_from_finding_ids: DerivedFromFindingIds.optional(),
     raw: z.record(z.string(), z.unknown()).optional(), // SARIF result 原文
   })
@@ -632,7 +632,7 @@ export const EmitFindingDirectPayload = z
     impact: FindingImpact.optional(),
     deterministic_poc: DeterministicPocSpec.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
-    vulnology: VulnologyEvidenceRequest.optional(),
+    vulnology: VulnologyEvidenceRequest.optional().describe("仅作可选只读候选，不授予独立 formal_verified=true；须符合受支持 rule/cwe 枚举。"),
     derived_from_finding_ids: DerivedFromFindingIds.optional(),
   })
   .strict();
@@ -654,7 +654,7 @@ export const EmitFindingPayload = z
     impact: FindingImpact.optional(),
     deterministic_poc: DeterministicPocSpec.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
-    vulnology: VulnologyEvidenceRequest.optional(),
+    vulnology: VulnologyEvidenceRequest.optional().describe("仅作可选只读候选，不授予独立 formal_verified=true；须符合受支持 rule/cwe 枚举。"),
     derived_from_finding_ids: DerivedFromFindingIds.optional(),
     payload_file: z.string().min(1).max(200).regex(/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._/-]+$/).optional(),
   })

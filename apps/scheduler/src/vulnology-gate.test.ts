@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -16,6 +18,9 @@ import {
   VULNOLOGY_EVIDENCE_MAX_DEPTH,
   VULNOLOGY_EVIDENCE_MAX_KEYS,
   VULNOLOGY_EVIDENCE_MAX_STRING_CHARS,
+  VULNOLOGY_SUPPORTED_CWES,
+  VULNOLOGY_SUPPORTED_POLICY_RULES,
+  VULNOLOGY_SUPPORTED_RULES,
 } from "@deepsonar/shared-types";
 import { config } from "./config.js";
 import { findingProposalToArtifact, findingSourceDigest } from "./domains/artifacts/model.js";
@@ -102,7 +107,7 @@ test("vulnology gate: missing request records non-blocking status and hint by de
   assert.equal(defaultSkip.mode, "advisory");
   assert.equal(defaultSkip.formal_verified, false);
   assert.equal(defaultSkip.blocking, false);
-  assert.ok(defaultSkip.correction_hint && defaultSkip.correction_hint.includes("body_json.vulnology"));
+  assert.ok(defaultSkip.correction_hint && defaultSkip.correction_hint.includes("emit_fact.verification.vulnology"));
 
   const { gate, strategy } = makePassingGate();
   const evidence = { review: [], test: [] };
@@ -248,7 +253,7 @@ test("vulnology gate: profile governance requires request only for listed profil
   });
   assert.equal(sec.status, "skipped_no_request");
   assert.equal(sec.blocking, true);
-  assert.ok(sec.correction_hint && sec.correction_hint.includes("body_json.vulnology"));
+  assert.ok(sec.correction_hint && sec.correction_hint.includes("emit_fact.verification.vulnology"));
 
   const ctf = await evaluateVulnologyGate({ id: "f-ctf", profile: "general" }, [], {
     enabled: true,
@@ -628,7 +633,7 @@ test("vulnology persistence pipeline: attachVerificationEvidence and Finding art
   const findingId = "00000000-0000-4000-8000-000000000225";
   const sha = "c".repeat(64);
   const vulnology = {
-    cwe: "CWE-125",
+    cwe: "CWE-125" as const,
     sources: [{ path: "src/buf.c", sha256: sha, start_byte: 10, end_byte: 42 }],
     evidence: { in_scope: true, extent: 16, offset: 16, op: "read" },
   };
@@ -758,7 +763,7 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
   const findingId = "00000000-0000-4000-8000-000000000333";
   const sha = "d".repeat(64);
   const syntheticReq = {
-    rule: "synthetic.bounds.check",
+    rule: "CWE-125",
     evidence: { in_scope: true, offset_gt_len: true },
   };
   const syntheticReqWithSource = {
@@ -797,7 +802,7 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
           async verify() {
             return {
               verdict: "proved",
-              rule: "synthetic.bounds.check",
+              rule: "CWE-125",
               reportable: true,
               lifted_parents: [],
               failed_gates: [],
@@ -851,7 +856,7 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
           async verify() {
             return {
               verdict: "proved",
-              rule: "synthetic.bounds.check",
+              rule: "CWE-125",
               reportable: true,
               lifted_parents: [],
               failed_gates: [],
@@ -908,7 +913,7 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
           async verify() {
             return {
               verdict: "proved",
-              rule: "synthetic.bounds.check",
+              rule: "CWE-125",
               reportable: true,
               lifted_parents: [],
               failed_gates: [],
@@ -965,7 +970,7 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
           async verify() {
             return {
               verdict: "proved",
-              rule: "synthetic.bounds.check",
+              rule: "CWE-125",
               reportable: true,
               lifted_parents: [],
               failed_gates: [],
@@ -1037,7 +1042,7 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
           async verify() {
             return {
               verdict: "proved",
-              rule: "synthetic.bounds.check",
+              rule: "CWE-125",
               reportable: true,
               lifted_parents: [],
               failed_gates: [],
@@ -1242,7 +1247,7 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
           async verify() {
             return {
               verdict: "proved",
-              rule: "synthetic.bounds.check",
+              rule: "CWE-125",
               reportable: true,
               lifted_parents: [],
               failed_gates: [],
@@ -1293,7 +1298,7 @@ test("vulnology prompt projection boundary: strips raw evidence values, caps lar
         outcome: "supports",
         subject_revision: "rev-1",
         vulnology: {
-          rule: "synthetic.bounds.check",
+          rule: "CWE-125",
           cwe: "CWE-125",
           expect: "vulnerable",
           sources: manySources,
@@ -1314,7 +1319,7 @@ test("vulnology prompt projection boundary: strips raw evidence values, caps lar
       sources_anchored: true,
       formal_verified: true,
       blocking: false,
-      rule: "synthetic.bounds.check",
+      rule: "CWE-125",
       verdict: "proved",
       request_source: "independent_fact",
       source_fact_id: "fact-prompt-1",
@@ -1332,7 +1337,7 @@ test("vulnology prompt projection boundary: strips raw evidence values, caps lar
   assert.doesNotMatch(serialized, /unexpected_attacker_field/);
 
   const rowVuln = (projected.review as Array<Record<string, unknown>>)[0]?.vulnology as Record<string, unknown>;
-  assert.equal(rowVuln.rule, "synthetic.bounds.check");
+  assert.equal(rowVuln.rule, "CWE-125");
   assert.equal(rowVuln.cwe, "CWE-125");
   assert.equal(rowVuln.source_count, 24);
   assert.equal((rowVuln.sources as unknown[]).length, 16);
@@ -1437,3 +1442,250 @@ test(
     }
   },
 );
+
+test("#1979 emit_fact/emit_finding expose vulnology enums, reject fabricated rule/cwe with RepairFeedback, and accept corrected resubmission", () => {
+  const factSchema = JSON.stringify(ControlToolInputSchemasJson.emit_fact);
+  const findingSchema = JSON.stringify(ControlToolInputSchemasJson.emit_finding);
+  for (const schemaText of [factSchema, findingSchema]) {
+    assert.ok(schemaText.includes("finding.gate"), "schema must expose policy rule enum");
+    assert.ok(schemaText.includes("platform.oracle"), "schema must preserve platform.oracle enum");
+    assert.ok(schemaText.includes("mech.rce"), "schema must expose mechanism rule enum");
+    assert.ok(schemaText.includes("CWE-125"), "schema must expose supported CWE enum");
+    assert.ok(schemaText.includes("cas_blob"), "schema description must explain cas_blob anchoring");
+  }
+
+  const findingId = "00000000-0000-4000-8000-000000001979";
+  const casSha = "a".repeat(64);
+  const casUri = `shared-assets/sha256/${casSha.slice(0, 2)}/${casSha}`;
+  const baseFact = (vulnology: unknown) => ({
+    title: "Independent review vulnology check",
+    description: "Verified finding premises against frozen source snapshot and controlled PoC output.",
+    verification: {
+      finding_id: findingId,
+      evidence_kind: "review",
+      outcome: "supports",
+      subject_revision: "rev-1979",
+      attempted_refutation: ["checked upstream guard and confirmed path stays reachable"],
+      vulnology,
+    },
+  });
+
+  // (c1) Fabricated rule rejected -> model_correctable RepairFeedback with enum list, no raw echo
+  const fabricatedRule = "SERIAL-ASYNC-OPEN-RAW-THIS-UAF";
+  const badRuleRes = EmitFactPayload.safeParse(baseFact({ rule: fabricatedRule, evidence: { in_scope: true } }));
+  assert.equal(badRuleRes.success, false);
+  const badRuleRej = controlSchemaRejection({
+    operation: "emit_fact",
+    code: "INVALID_PAYLOAD",
+    issues: badRuleRes.error.issues,
+    rawInput: baseFact({ rule: fabricatedRule, evidence: { in_scope: true } }),
+  });
+  assert.equal(badRuleRej.accepted, false);
+  assert.equal(badRuleRej.repair.category, "model_correctable");
+  assert.equal(badRuleRej.repair.path, "verification.vulnology.rule");
+  assert.doesNotMatch(badRuleRej.repair.message, /SERIAL-ASYNC-OPEN-RAW-THIS-UAF/);
+  const ruleExpected = badRuleRej.repair.expected as { kind: string; values: string[]; minimal_required_fields: string[] };
+  assert.equal(ruleExpected.kind, "enum");
+  assert.deepEqual(ruleExpected.values, [...VULNOLOGY_SUPPORTED_RULES]);
+  assert.ok(Array.isArray(ruleExpected.minimal_required_fields) && ruleExpected.minimal_required_fields.length >= 2);
+  assert.ok(badRuleRej.repair.next_action?.includes("finding.gate"));
+
+  // (c2) Unsupported CWE rejected on emit_finding too
+  const badFindingRes = EmitFindingDirectPayload.safeParse({
+    title: "Out-of-bounds read in parser",
+    severity: "high",
+    summary: "Untrusted length triggers an out-of-bounds buffer read inside the binary parser loop.",
+    impact: {
+      attacker_entry: "untrusted network payload",
+      victim_resource: "parser heap buffer",
+      impact_flow: "read beyond allocated extent",
+    },
+    vulnology: { cwe: "CWE-999", evidence: { in_scope: true } },
+  });
+  assert.equal(badFindingRes.success, false);
+  const badCweRej = controlSchemaRejection({
+    operation: "emit_finding",
+    code: "INVALID_PAYLOAD",
+    issues: badFindingRes.error.issues,
+  });
+  assert.equal(badCweRej.repair.category, "model_correctable");
+  assert.equal(badCweRej.repair.path, "vulnology.cwe");
+  const cweExpected = badCweRej.repair.expected as { kind: string; values: string[] };
+  assert.equal(cweExpected.kind, "enum");
+  assert.deepEqual(cweExpected.values, [...VULNOLOGY_SUPPORTED_CWES]);
+
+  // (c3) Missing rule & cwe -> vulnology_rule_required RepairFeedback
+  const missingRuleRes = EmitFactPayload.safeParse(baseFact({ evidence: { in_scope: true } }));
+  assert.equal(missingRuleRes.success, false);
+  const missingRuleRej = controlSchemaRejection({
+    operation: "emit_fact",
+    code: "INVALID_PAYLOAD",
+    issues: missingRuleRes.error.issues,
+  });
+  assert.equal(missingRuleRej.repair.category, "model_correctable");
+  const missingRuleExpected = missingRuleRej.repair.expected as { kind: string; policy_rules: string[] };
+  assert.equal(missingRuleExpected.kind, "vulnology_rule_required");
+  assert.deepEqual(missingRuleExpected.policy_rules, [...VULNOLOGY_SUPPORTED_POLICY_RULES]);
+
+  // (c4) Empty evidence -> vulnology_evidence_empty RepairFeedback
+  const emptyEvRes = EmitFactPayload.safeParse(baseFact({ rule: "finding.gate", evidence: {} }));
+  assert.equal(emptyEvRes.success, false);
+  const emptyEvRej = controlSchemaRejection({
+    operation: "emit_fact",
+    code: "INVALID_PAYLOAD",
+    issues: emptyEvRes.error.issues,
+  });
+  assert.equal(emptyEvRej.repair.category, "model_correctable");
+  assert.equal((emptyEvRej.repair.expected as { kind: string }).kind, "vulnology_evidence_empty");
+
+  // (c5) Corrected resubmission with managed cas_blob passes EmitFactPayload
+  const fixedRes = EmitFactPayload.safeParse(
+    baseFact({
+      cwe: "CWE-125",
+      sources: [{ kind: "cas_blob", blob_uri: casUri, sha256: casSha }],
+      evidence: { in_scope: true, extent: 16, offset: 16, op: "read" },
+    }),
+  );
+  assert.equal(fixedRes.success, true);
+});
+
+test("#1979 cas_blob managed anchor: proved with matching authoritative digest, deduction_only without sources", async () => {
+  const findingId = "00000000-0000-4000-8000-000000001980";
+  const casBytes = Buffer.from("int buf[16]; return buf[16];\n", "utf8");
+  const casSha = createHash("sha256").update(casBytes).digest("hex");
+  const casUri = `shared-assets/sha256/${casSha.slice(0, 2)}/${casSha}`;
+  const tmpBlobDir = mkdtempSync(path.join(os.tmpdir(), "ds-vuln-cas-1979-"));
+  try {
+    const casPath = path.join(tmpBlobDir, casUri);
+    mkdirSync(path.dirname(casPath), { recursive: true });
+    writeFileSync(casPath, casBytes);
+
+    const validAnchoredFact = EmitFactPayload.parse({
+      title: "Independent CWE-125 with cas_blob",
+      description: "Verified out-of-bounds read anchored via immutable managed shared-asset CAS blob.",
+      verification: {
+        finding_id: findingId,
+        evidence_kind: "review",
+        outcome: "supports",
+        subject_revision: "rev-cas-1979",
+        attempted_refutation: ["checked bounds guard and confirmed offset exceeds extent"],
+        vulnology: {
+          cwe: "CWE-125",
+          sources: [{ kind: "cas_blob", blob_uri: casUri, sha256: casSha }],
+          evidence: { in_scope: true, extent: 16, offset: 16, op: "read" },
+        },
+      },
+    });
+
+    const proved = await evaluateVulnologyGate(
+      { id: findingId, job_id: "job-maker-1979", profile: "security.vulnerability" },
+      [
+        {
+          node_id: "fact-cas-1979",
+          finding_id: findingId,
+          source_job_id: "job-review-1979",
+          job_type: "review",
+          job_status: "succeeded",
+          outcome: "supports",
+          subject_revision: "rev-cas-1979",
+          body_json: validAnchoredFact,
+        },
+      ],
+      {
+        enabled: true,
+        enforce: false,
+        blobDir: tmpBlobDir,
+        subjectRevision: "rev-cas-1979",
+        originJobId: "job-maker-1979",
+        authoritativeFrozenDigests: [casSha],
+        client: {
+          async verify(req) {
+            assert.ok(
+              req.sources?.some((s) => s.sha256 === casSha),
+              "client.verify must receive the managed cas_blob source digest",
+            );
+            return {
+              verdict: "proved",
+              rule: "CWE-125",
+              reportable: true,
+              lifted_parents: ["CWE-119"],
+              failed_gates: [],
+              axioms: ["propext"],
+              verified_sources: [
+                {
+                  path: casUri,
+                  sha256: casSha,
+                  start_byte: 0,
+                  end_byte: casBytes.length,
+                  byte_count: casBytes.length,
+                },
+              ],
+              elapsed_ms: 1.0,
+            };
+          },
+        },
+      },
+    );
+    assert.equal(proved.status, "proved");
+    assert.equal(proved.formal_verified, true);
+    assert.equal(proved.sources_anchored, true);
+    assert.equal(proved.artifact_anchored, true);
+    assert.equal(proved.request_source, "independent_fact");
+  } finally {
+    rmSync(tmpBlobDir, { recursive: true, force: true });
+  }
+
+  const validUnanchoredFact = EmitFactPayload.parse({
+    title: "Independent CWE-125 without sources",
+    description: "Verified out-of-bounds read premises without attaching any source or CAS blob anchor.",
+    verification: {
+      finding_id: findingId,
+      evidence_kind: "review",
+      outcome: "supports",
+      subject_revision: "rev-cas-1979",
+      attempted_refutation: ["checked bounds guard and confirmed offset exceeds extent"],
+      vulnology: {
+        cwe: "CWE-125",
+        evidence: { in_scope: true, extent: 16, offset: 16, op: "read" },
+      },
+    },
+  });
+  const deductionOnly = await evaluateVulnologyGate(
+    { id: findingId, job_id: "job-maker-1979", profile: "security.vulnerability" },
+    [
+      {
+        node_id: "fact-unanchored-1979",
+        finding_id: findingId,
+        source_job_id: "job-review-1979",
+        job_type: "review",
+        job_status: "succeeded",
+        outcome: "supports",
+        subject_revision: "rev-cas-1979",
+        body_json: validUnanchoredFact,
+      },
+    ],
+    {
+      enabled: true,
+      enforce: false,
+      subjectRevision: "rev-cas-1979",
+      originJobId: "job-maker-1979",
+      client: {
+        async verify() {
+          return {
+            verdict: "proved",
+            rule: "CWE-125",
+            reportable: true,
+            lifted_parents: ["CWE-119"],
+            failed_gates: [],
+            axioms: ["propext"],
+            verified_sources: [],
+            elapsed_ms: 1.0,
+          };
+        },
+      },
+    },
+  );
+  assert.equal(deductionOnly.status, "deduction_only");
+  assert.equal(deductionOnly.formal_verified, false);
+  assert.equal(deductionOnly.sources_anchored, false);
+});

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { config } from "./config.js";
 import {
   compactTaskReportInputForFreeze,
   DETERMINISTIC_FINDING_REPORT_SUMMARY,
@@ -13,6 +16,7 @@ import {
 } from "./deterministic-finding-report.js";
 import {
   buildSarifFromConfirmed,
+  finalizeFindingReportJob,
   finalizeFindingReportMarkdown,
   type FindingReportInput,
   type ReportInput,
@@ -331,4 +335,118 @@ test("A-V1: dispatcher routes deterministic finding_report after materializeRepo
     dispatcherSource,
     /assertFrozenCliCapabilities\(snapshot\);\s*if \(job\.type === "report"\) await materializeReportInput\(job\);\s*if \(deterministicFindingReport\) \{\s*await executeDeterministicFindingReportJob\(job, attemptId\);\s*return;\s*\}/,
   );
+});
+
+test("#1979 finalizeFindingReportJob persists formal_verification in finding_reports.summary_json (proved and null)", async () => {
+  const mutableStorage = config.storage as { blobDir: string };
+  const prevBlobDir = mutableStorage.blobDir;
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ds-report-fv-"));
+  mutableStorage.blobDir = tmpDir;
+  try {
+    const provedFv: NonNullable<FindingReportInput["finding"]["formal_verification"]> = {
+      status: "proved",
+      mode: "advisory",
+      deduction_proved: true,
+      independent_evidence_bound: true,
+      sources_anchored: true,
+      artifact_anchored: true,
+      formal_verified: true,
+      blocking: false,
+      would_block: false,
+      override: null,
+      request_source: "independent_fact",
+      source_fact_id: "fact-1",
+      subject_revision: "rev-1",
+      rule: "CWE-125",
+      verdict: "proved",
+      lifted_parents: ["CWE-119"],
+      failed_gates: [],
+      axioms: ["propext"],
+      verified_sources: [],
+      elapsed_ms: 1.2,
+      reason: null,
+      correction_hint: null,
+    };
+    const cases: Array<[string, FindingReportInput["finding"]["formal_verification"]]> = [
+      ["proved", provedFv],
+      ["null", undefined],
+    ];
+    for (const [label, fv] of cases) {
+      const findingId = label === "proved"
+        ? "33333333-3333-4333-8333-333333333333"
+        : "55555555-5555-4555-8555-555555555555";
+      const input = sampleFindingInput({
+        finding: {
+          ...sampleFindingInput().finding,
+          id: findingId,
+          formal_verification: fv,
+        },
+      });
+      const inputBytes = Buffer.from(JSON.stringify(input), "utf8");
+      const inputSha = createHash("sha256").update(inputBytes).digest("hex");
+      const reportDir = path.join(tmpDir, "finding-reports", findingId, "v1");
+      mkdirSync(reportDir, { recursive: true });
+      writeFileSync(path.join(reportDir, "report-input.json"), inputBytes);
+
+      let capturedSummary: Record<string, unknown> | null = null;
+      let capturedFailedError: string | null = null;
+      const mockTx = Object.assign(
+        async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          const query = strings.join(" ");
+          if (query.includes("SELECT * FROM finding_reports")) {
+            return [{
+              id: `report-${label}`,
+              finding_id: findingId,
+              version: 1,
+              status: "pending",
+              input_uri: `finding-reports/${findingId}/v1/report-input.json`,
+              input_sha256: inputSha,
+            }];
+          }
+          if (query.includes("UPDATE finding_reports SET status = 'failed'")) {
+            capturedFailedError = String(values[0] ?? "");
+          }
+          if (query.includes("UPDATE finding_reports SET status = 'succeeded'")) {
+            capturedSummary = values[0] as Record<string, unknown>;
+          }
+          return [];
+        },
+        { json: (v: unknown) => v },
+      );
+
+      await finalizeFindingReportJob(
+        mockTx as unknown as Parameters<typeof finalizeFindingReportJob>[0],
+        {
+          id: `job-${label}`,
+          type: "report",
+          canvas_id: input.task.canvas_id,
+          project_id: input.project.id,
+          finding_id: findingId,
+          payload_json: {
+            kind: "finding_report",
+            finding_id: findingId,
+            report_version: 1,
+            report_input_json: inputBytes.toString("utf8"),
+            report_input_sha256: inputSha,
+            report_input_uri: `finding-reports/${findingId}/v1/report-input.json`,
+          },
+        },
+        { summary: "deterministic report body" },
+      );
+      assert.equal(capturedFailedError, null, `${label}: finalizeFindingReportJob failed: ${capturedFailedError}`);
+      assert.ok(capturedSummary, `${label}: expected UPDATE finding_reports with summary_json`);
+      if (label === "proved") {
+        assert.deepEqual(
+          (capturedSummary as Record<string, unknown>).formal_verification,
+          fv,
+          "summary_json.formal_verification must match input.finding.formal_verification",
+        );
+      } else {
+        assert.equal((capturedSummary as Record<string, unknown>).formal_verification, null);
+      }
+    }
+  } finally {
+    mutableStorage.blobDir = prevBlobDir;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

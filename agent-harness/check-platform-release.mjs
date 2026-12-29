@@ -13,17 +13,53 @@ export function verifyPlatformRelease(catalog, inspectManifest) {
   }
 }
 
+function assertValidImageManifest(manifest, ref) {
+  if (!manifest || typeof manifest !== "object") {
+    throw new Error(`OpenSandbox manifest unavailable for ${ref}`);
+  }
+  const hasIndex = Array.isArray(manifest.manifests) && manifest.manifests.length > 0;
+  const hasSingle = typeof manifest.config?.digest === "string" && Array.isArray(manifest.layers);
+  if (!hasIndex && !hasSingle) {
+    throw new Error(`OpenSandbox manifest invalid for ${ref}`);
+  }
+}
+
+export async function verifyOpenSandboxReleaseImagesAsync(refs, inspectManifest) {
+  const list = Array.isArray(refs)
+    ? refs
+    : [refs?.serverImage, refs?.execdImage, refs?.egressImage].filter(Boolean);
+  if (list.length === 0) return [];
+  const checked = [];
+  for (const ref of new Set(list)) {
+    if (typeof ref !== "string" || !/^[^@\s]+@sha256:[0-9a-f]{64}$/.test(ref)) {
+      throw new Error(`OpenSandbox image ref must be an immutable digest: ${String(ref)}`);
+    }
+    const manifest = await inspectManifest(ref);
+    assertValidImageManifest(manifest, ref);
+    checked.push(ref);
+  }
+  return checked;
+}
+
 /**
  * Async twin of verifyPlatformRelease for hosts without docker buildx (#845).
  * Same platform/child-digest checks; only the manifest source differs.
+ * Optionally verifies OpenSandbox dependency image manifests when supplied (#1977).
  */
-export async function verifyPlatformReleaseAsync(catalog, inspectManifest) {
+export async function verifyPlatformReleaseAsync(catalog, inspectManifest, options = {}) {
   const platform = assertPlatformManifest(catalog.platform, catalog.platform_version);
   for (const [key, image] of Object.entries(platform.images)) {
     for (const [channel, ref] of Object.entries(image.registry_refs)) {
       const actual = await inspectManifest(ref, image.platforms);
       if (!samePlatformDigests(actual, image.child_digests)) throw new Error(`${key} ${channel} platform payload mismatch`);
     }
+  }
+  const openSandboxRefs = options.openSandboxRefs ?? catalog.opensandbox_images;
+  if (openSandboxRefs) {
+    await verifyOpenSandboxReleaseImagesAsync(
+      openSandboxRefs,
+      options.inspectOpenSandboxManifest ?? inspectManifest,
+    );
   }
 }
 
