@@ -23,6 +23,7 @@ import { ProjectDateFilter } from "../components/ProjectDateFilter";
 import { readDates, timeQuery } from "../project-dates";
 import { useTaskCanvasList } from "./useTaskCanvasList";
 import { useOperationFeedback } from "../use-operation-feedback";
+import { startUiClock } from "../polling";
 import { FeedbackNotice } from "../FeedbackNotice";
 import { DatetimeLocalPicker } from "../DatetimeLocalPicker";
 import { FindingProtocolEditor } from "../FindingProtocolEditor";
@@ -146,8 +147,7 @@ function NewTaskForm({
   }, [form.kind, projectId]);
   useEffect(() => {
     if (form.schedule !== "at") return;
-    const timer = window.setInterval(() => setClock(Date.now()), 15_000);
-    return () => window.clearInterval(timer);
+    return startUiClock(() => setClock(Date.now()), 15_000);
   }, [form.schedule]);
 
   const scheduleIssue = form.schedule === "at" ? scheduleTimeIssue(form.startAtLocal, clock) : null;
@@ -666,10 +666,7 @@ export function TasksPage() {
   const { canvases, setCanvases, error, accessDenied, lastSuccessAt, loading, hasData, reload } = useTaskCanvasList(projectId, listStatus, range);
 
   // Keep active and total lifecycle counters moving between the five-second API polls.
-  useEffect(() => {
-    const timer = window.setInterval(() => setClock(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+  useEffect(() => startUiClock(() => setClock(Date.now()), 1000), []);
 
   useEffect(() => {
     if (!projectId) return;

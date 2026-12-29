@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { api, type CanvasBroadcastPage, type CanvasData, type CanvasHumanMessagePage, type CanvasNode } from "../api";
+import { isAbortError, startSequentialPolling } from "../polling";
 import {
   applyCanvasDelta,
   CANVAS_SKELETON_REFRESH_MS,
@@ -50,13 +51,6 @@ export function useCanvasSync({
   const nodeRequestRef = useRef(0);
   const revisionRef = useRef("0");
   const syncGenerationRef = useRef(0);
-  const deltaInFlightRef = useRef<number | null>(null);
-  const summaryInFlightRef = useRef<number | null>(null);
-  const broadcastInFlightSeqRef = useRef<number | null>(null);
-  const broadcastReqSeqRef = useRef(0);
-  const messageInFlightSeqRef = useRef<number | null>(null);
-  const messageReqSeqRef = useRef(0);
-  const prevActiveStateRef = useRef<{ canvasId: string; active: boolean }>({ canvasId, active });
   const mountedRef = useRef(true);
   const focusedNodeRef = useRef("");
   const activeRef = useRef(active);
@@ -171,14 +165,11 @@ export function useCanvasSync({
   useEffect(() => {
     let alive = true;
     const generation = ++syncGenerationRef.current;
-    summaryInFlightRef.current = null;
-    deltaInFlightRef.current = null;
-    const loadSummary = async () => {
-      if (summaryInFlightRef.current === generation) return;
-      summaryInFlightRef.current = generation;
+    const initController = new AbortController();
+    const loadSummary = async (signal: AbortSignal) => {
       try {
-        const summary = await api.canvasSummary(canvasId);
-        if (!alive || generation !== syncGenerationRef.current) return;
+        const summary = await api.canvasSummary(canvasId, signal);
+        if (!alive || signal.aborted || generation !== syncGenerationRef.current) return;
         const responseRevision = summary.revision ?? summary.watermark ?? "0";
         if (!shouldApplyCanvasSummary(generation, syncGenerationRef.current, responseRevision, revisionRef.current)) return;
         const next = mergeHydratedCanvasData(summary, hydratedNodesRef.current);
@@ -187,18 +178,14 @@ export function useCanvasSync({
         setSelected((previous) => syncSelectedNode(next, previous, hydratedNodesRef.current));
         setError(null);
       } catch (e) {
-        if (alive) setError(String(e));
-      } finally {
-        if (summaryInFlightRef.current === generation) summaryInFlightRef.current = null;
+        if (alive && !isAbortError(e, signal)) setError(String(e));
       }
     };
-    const loadDelta = async () => {
-      if (deltaInFlightRef.current === generation) return;
-      deltaInFlightRef.current = generation;
+    const loadDelta = async (signal: AbortSignal) => {
       const since = revisionRef.current;
       try {
-        const delta = await api.canvasDelta(canvasId, since);
-        if (!alive || !shouldApplyCanvasDelta(
+        const delta = await api.canvasDelta(canvasId, since, signal);
+        if (!alive || signal.aborted || !shouldApplyCanvasDelta(
           generation,
           syncGenerationRef.current,
           since,
@@ -216,14 +203,13 @@ export function useCanvasSync({
         });
         setError(null);
       } catch (e) {
+        if (isAbortError(e, signal)) return;
         const message = String(e);
         if (/CURSOR_GAP|DELTA_CHANGELOG_REQUIRED|-> 410/u.test(message)) {
-          await loadSummary();
+          await loadSummary(signal);
           return;
         }
         if (alive) setError(message);
-      } finally {
-        if (deltaInFlightRef.current === generation) deltaInFlightRef.current = null;
       }
     };
     setData(null);
@@ -232,150 +218,82 @@ export function useCanvasSync({
     onResetCanvasRef.current?.();
     hydratedNodesRef.current.clear();
     revisionRef.current = "0";
-    void loadSummary().then(() => {
-      if (alive) void loadDelta();
+    const deltaPoller = startSequentialPolling((signal) => loadDelta(signal), CANVAS_DELTA_POLL_MS, {
+      immediate: false,
+      pauseWhenHidden: true,
     });
-    const deltaTimer = setInterval(() => {
-      if (!isDocumentHidden()) void loadDelta();
-    }, CANVAS_DELTA_POLL_MS);
-    const summaryTimer = setInterval(() => {
-      if (!isDocumentHidden()) void loadSummary();
-    }, CANVAS_SKELETON_REFRESH_MS);
-    const onVisibility = () => {
-      if (!isDocumentHidden()) void loadDelta();
-    };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibility);
-    }
+    const summaryPoller = startSequentialPolling((signal) => loadSummary(signal), CANVAS_SKELETON_REFRESH_MS, {
+      immediate: false,
+      pauseWhenHidden: true,
+    });
+    void loadSummary(initController.signal).then(() => {
+      if (alive) deltaPoller.trigger();
+    });
     return () => {
       alive = false;
       syncGenerationRef.current += 1;
-      clearInterval(deltaTimer);
-      clearInterval(summaryTimer);
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibility);
-      }
+      initController.abort();
+      deltaPoller.stop();
+      summaryPoller.stop();
     };
   }, [canvasId, clearSelected, onData]);
 
-  const fetchBroadcasts = useCallback(
-    async (force: boolean) => {
-      const generation = syncGenerationRef.current;
-      if (!force && broadcastInFlightSeqRef.current !== null) return;
-      const reqSeq = ++broadcastReqSeqRef.current;
-      broadcastInFlightSeqRef.current = reqSeq;
-      try {
-        const next = await api.canvasBroadcasts(canvasId);
-        if (!mountedRef.current || generation !== syncGenerationRef.current || reqSeq !== broadcastReqSeqRef.current) return;
-        setBroadcastPage((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
-        setBroadcastError(null);
-      } catch (cause) {
-        if (mountedRef.current && generation === syncGenerationRef.current && reqSeq === broadcastReqSeqRef.current) {
-          setBroadcastError(String(cause));
-        }
-      } finally {
-        if (broadcastInFlightSeqRef.current === reqSeq) {
-          broadcastInFlightSeqRef.current = null;
-        }
-      }
-    },
-    [canvasId],
-  );
-
-  const fetchMessages = useCallback(
-    async (force: boolean) => {
-      const generation = syncGenerationRef.current;
-      if (!force && messageInFlightSeqRef.current !== null) return;
-      const reqSeq = ++messageReqSeqRef.current;
-      messageInFlightSeqRef.current = reqSeq;
-      try {
-        const next = await api.canvasMessages(canvasId, 100);
-        if (!mountedRef.current || generation !== syncGenerationRef.current || reqSeq !== messageReqSeqRef.current) return;
-        setMessagePage((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
-        setMessageError(null);
-      } catch (cause) {
-        if (mountedRef.current && generation === syncGenerationRef.current && reqSeq === messageReqSeqRef.current) {
-          setMessageError(String(cause));
-        }
-      } finally {
-        if (messageInFlightSeqRef.current === reqSeq) {
-          messageInFlightSeqRef.current = null;
-        }
-      }
-    },
-    [canvasId],
-  );
+  useEffect(() => {
+    setBroadcastPage(null);
+    setBroadcastError(null);
+    setMessagePage(null);
+    setMessageError(null);
+  }, [canvasId]);
 
   // 广播账本独立于 topology delta 轮询；仅在画布活跃且页面可见时轮询。
   useEffect(() => {
-    broadcastReqSeqRef.current += 1;
-    broadcastInFlightSeqRef.current = null;
-    setBroadcastPage(null);
-    setBroadcastError(null);
-    if (!isDocumentHidden()) {
-      void fetchBroadcasts(true);
-    }
-    const timer = setInterval(() => {
-      if (shouldPollCanvasAuxiliary(activeRef.current, isDocumentHidden())) {
-        void fetchBroadcasts(false);
+    if (!active) return;
+    let alive = true;
+    const generation = syncGenerationRef.current;
+    const stop = startSequentialPolling(async (signal) => {
+      try {
+        const next = await api.canvasBroadcasts(canvasId, 500, signal);
+        if (!alive || !mountedRef.current || signal.aborted || generation !== syncGenerationRef.current) return;
+        setBroadcastPage((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+        setBroadcastError(null);
+      } catch (cause) {
+        if (!alive || !mountedRef.current || isAbortError(cause, signal) || generation !== syncGenerationRef.current) return;
+        setBroadcastError(String(cause));
       }
-    }, CANVAS_BROADCAST_POLL_MS);
-    const onVisibility = () => {
-      if (shouldPollCanvasAuxiliary(activeRef.current, isDocumentHidden())) {
-        void fetchBroadcasts(true);
-      }
-    };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibility);
-    }
+    }, CANVAS_BROADCAST_POLL_MS, {
+      pauseWhenHidden: true,
+      shouldRun: () => shouldPollCanvasAuxiliary(activeRef.current, isDocumentHidden()),
+    });
     return () => {
-      clearInterval(timer);
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibility);
-      }
+      alive = false;
+      stop();
     };
-  }, [canvasId, fetchBroadcasts]);
+  }, [canvasId, active]);
 
   // 人工消息账本与 topology/broadcast 各自轮询；仅在画布活跃且页面可见时轮询。
   useEffect(() => {
-    messageReqSeqRef.current += 1;
-    messageInFlightSeqRef.current = null;
-    setMessagePage(null);
-    setMessageError(null);
-    if (!isDocumentHidden()) {
-      void fetchMessages(true);
-    }
-    const timer = setInterval(() => {
-      if (shouldPollCanvasAuxiliary(activeRef.current, isDocumentHidden())) {
-        void fetchMessages(false);
+    if (!active) return;
+    let alive = true;
+    const generation = syncGenerationRef.current;
+    const stop = startSequentialPolling(async (signal) => {
+      try {
+        const next = await api.canvasMessages(canvasId, 100, signal);
+        if (!alive || !mountedRef.current || signal.aborted || generation !== syncGenerationRef.current) return;
+        setMessagePage((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+        setMessageError(null);
+      } catch (cause) {
+        if (!alive || !mountedRef.current || isAbortError(cause, signal) || generation !== syncGenerationRef.current) return;
+        setMessageError(String(cause));
       }
-    }, CANVAS_MESSAGE_POLL_MS);
-    const onVisibility = () => {
-      if (shouldPollCanvasAuxiliary(activeRef.current, isDocumentHidden())) {
-        void fetchMessages(true);
-      }
-    };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibility);
-    }
+    }, CANVAS_MESSAGE_POLL_MS, {
+      pauseWhenHidden: true,
+      shouldRun: () => shouldPollCanvasAuxiliary(activeRef.current, isDocumentHidden()),
+    });
     return () => {
-      clearInterval(timer);
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibility);
-      }
+      alive = false;
+      stop();
     };
-  }, [canvasId, fetchMessages]);
-
-  // 从非画布 Tab 切回过程画布时，立即按最新序号补刷广播与人工消息账本；
-  // 首次活跃挂载和切换 canvasId 已由主 effect 发首轮请求，不重复触发 (#1609)。
-  useEffect(() => {
-    const prev = prevActiveStateRef.current;
-    prevActiveStateRef.current = { canvasId, active };
-    if (prev.canvasId === canvasId && !prev.active && active && !isDocumentHidden()) {
-      void fetchBroadcasts(true);
-      void fetchMessages(true);
-    }
-  }, [active, canvasId, fetchBroadcasts, fetchMessages]);
+  }, [canvasId, active]);
 
   useEffect(() => {
     if (data) onData?.(data);

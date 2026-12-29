@@ -28,6 +28,7 @@ import { SEVERITY_COLOR, STATUS_COLOR } from "./semantics";
 import { SessionViewer } from "./session-viewer/SessionViewer";
 import { extractDispatchPrompt } from "./job-dispatch-prompt";
 import { RepairFeedbackPanel } from "./task-workbench/RepairFeedbackPanel";
+import { isAbortError, startSequentialPolling } from "./polling";
 import { TaskActionCard } from "./task-workbench/TaskActionCard";
 import { projectJobActions } from "./task-workbench/task-actions";
 import { canAccessAnyScope } from "./permissions";
@@ -315,46 +316,43 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
       loadEvidenceBundle();
     });
 
-    const poll = setInterval(() => {
-      if (!alive) return;
-      api
-        .job(jobId)
-        .then((v) => {
-          if (!alive) return;
-          setDetail(v);
-          setJobEvents((before) => before.length > 0 ? before : v.events);
-          const nowActive = ACTIVE.has(v.job.status);
-          if (nowActive) {
-            wasActive = true;
-            // 运行中：过程流持续刷新（事件随 job 详情一起更新）
-            const after = streamCursorRef.current;
-            api.jobStreamPage(jobId, { after, limit: 50, tail: after === null }).then((s) => {
-              if (!alive) return;
-              appendStreamPage(s);
-            }).catch((e) => alive && setStreamError(String(e)));
-            api.jobEventsPage(jobId, { limit: 50 }).then((s) => alive && setJobEvents((before) => mergeRefreshedPage(s.items, before))).catch(() => {});
-          } else if (wasActive) {
-            wasActive = false;
-            // 刚进入终态时补齐最后几页过程流与事件，避免尾部的工具完成帧丢失。
-            void (async () => {
-              for (let pageNo = 0; pageNo < 10; pageNo += 1) {
-                const after = streamCursorRef.current;
-                const s = await api.jobStreamPage(jobId, { after, limit: 50 });
-                if (!alive) return;
-                appendStreamPage(s);
-                if (!s.has_more || !s.next_cursor || s.next_cursor === after) break;
-              }
-            })().catch((e) => alive && setStreamError(String(e)));
-            api.jobEventsPage(jobId, { limit: 50 }).then((s) => alive && setJobEvents((before) => mergeRefreshedPage(s.items, before))).catch(() => {});
-          }
-        })
-        .catch(() => {});
-    }, 4000);
-
-    return () => {
-      alive = false;
-      clearInterval(poll);
-    };
+    const stopPolling = startSequentialPolling(async (signal) => {
+      try {
+        const v = await api.job(jobId, signal);
+        if (!alive || signal.aborted) return false;
+        setDetail(v);
+        setJobEvents((before) => before.length > 0 ? before : v.events);
+        if (ACTIVE.has(v.job.status)) {
+          wasActive = true;
+          const after = streamCursorRef.current;
+          const [sRes, eRes] = await Promise.allSettled([
+            api.jobStreamPage(jobId, { after, limit: 50, tail: after === null }, signal),
+            api.jobEventsPage(jobId, { limit: 50 }, signal),
+          ]);
+          if (!alive || signal.aborted) return false;
+          if (sRes.status === "fulfilled" && (after === streamCursorRef.current || after === null)) appendStreamPage(sRes.value);
+          else if (sRes.status === "rejected" && !isAbortError(sRes.reason, signal)) setStreamError(String(sRes.reason));
+          if (eRes.status === "fulfilled") setJobEvents((before) => mergeRefreshedPage(eRes.value.items, before));
+          return true;
+        }
+        if (wasActive) {
+          wasActive = false;
+          try {
+            for (let pageNo = 0; pageNo < 10; pageNo += 1) {
+              const after = streamCursorRef.current;
+              const s = await api.jobStreamPage(jobId, { after, limit: 50 }, signal);
+              if (!alive || signal.aborted) return false;
+              if (after === streamCursorRef.current || after === null) appendStreamPage(s);
+              if (!s.has_more || !s.next_cursor || s.next_cursor === after) break;
+            }
+          } catch (e) { if (alive && !isAbortError(e, signal)) setStreamError(String(e)); }
+          const s = await api.jobEventsPage(jobId, { limit: 50 }, signal).catch(() => null);
+          if (s && alive && !signal.aborted) setJobEvents((before) => mergeRefreshedPage(s.items, before));
+        }
+        return false;
+      } catch { return true; }
+    }, 4_000, { immediate: false, pauseWhenHidden: true });
+    return () => { alive = false; stopPolling(); };
   }, [jobId]);
 
   const active = detail ? ACTIVE.has(detail.job.status) : false;

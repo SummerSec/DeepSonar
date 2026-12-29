@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { useAuth } from "../auth";
 import { useConfirmDialog } from "../components/ConfirmDialog";
+import { isAbortError, startSequentialPolling } from "../polling";
 import { RuntimeImageToolsObservabilityPanel } from "../components/runtime-images/RuntimeImageToolsObservabilityPanel";
 import { RuntimeImageToolRequestsPanel } from "../components/runtime-images/RuntimeImageToolRequestsPanel";
 import {
@@ -233,20 +234,20 @@ export function RuntimeImagesPage() {
       : `获取市场清单失败：${message || "请稍后重试"}`;
   };
 
-  const reload = async (keepSelected = true, rethrow = false) => {
+  const reload = async (keepSelected = true, rethrow = false, signal?: AbortSignal) => {
     const generation = ++marketplaceRequestGeneration.current;
     try {
-      const list = await api.runtimeImages(projectId, search || undefined);
-      if (generation !== marketplaceRequestGeneration.current) return;
+      const list = await api.runtimeImages(projectId, search || undefined, signal);
+      if (signal?.aborted || generation !== marketplaceRequestGeneration.current) return;
       setRows(list);
       if (keepSelected && selected) {
-        const detail = await api.runtimeImage(selected.image.id);
-        if (generation !== marketplaceRequestGeneration.current) return;
+        const detail = await api.runtimeImage(selected.image.id, signal);
+        if (signal?.aborted || generation !== marketplaceRequestGeneration.current) return;
         setSelected(detail);
       }
       setError(null);
     } catch (cause) {
-      if (generation !== marketplaceRequestGeneration.current) return;
+      if (isAbortError(cause, signal) || generation !== marketplaceRequestGeneration.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
       if (rethrow) throw cause;
     } finally {
@@ -331,10 +332,19 @@ export function RuntimeImagesPage() {
   useEffect(() => { pollPullStatus(true); return () => { ++pullStatusRequestGeneration.current; pullStatusController.current?.abort(); }; }, [projectId]);
   useEffect(() => {
     if (!shouldKeepPollingPullStatus(pullStatus?.status, pendingProjectBinds.current.size)) return;
-    let intervalController: AbortController | null = null;
-    const timer = window.setInterval(() => { intervalController = pollPullStatus(false); }, 2_000);
-    return () => { window.clearInterval(timer); if (intervalController && pullStatusController.current === intervalController) { ++pullStatusRequestGeneration.current; intervalController.abort(); } };
-  }, [pullStatus?.status, pendingBindEpoch]);
+    return startSequentialPolling(async (signal) => {
+      const gen = pullStatusRequestGeneration.current;
+      try {
+        const next = await api.runtimeImagesPullStatus(signal);
+        if (signal.aborted || gen !== pullStatusRequestGeneration.current) return;
+        setPullStatus(next);
+        return shouldKeepPollingPullStatus(next.status, pendingProjectBinds.current.size);
+      } catch (cause) {
+        if (isAbortError(cause, signal) || gen !== pullStatusRequestGeneration.current) return;
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
+    }, 2_000, { immediate: false });
+  }, [projectId, pullStatus?.status, pendingBindEpoch]);
   useEffect(() => {
     const prev = previousPullRef.current;
     const shouldRefresh = !projectId && shouldRefreshRegistryAfterPullUpdate(prev, pullStatus);
@@ -351,8 +361,7 @@ export function RuntimeImagesPage() {
     void refreshRegistry();
   }, [projectId, pullStatus?.task_id, pullStatus?.status, pullStatus?.completed]);
   useEffect(() => {
-    const timer = setInterval(() => void reload(), 5_000);
-    return () => clearInterval(timer);
+    return startSequentialPolling((signal) => reload(true, false, signal), 5_000, { immediate: false, pauseWhenHidden: true });
   }, [projectId, search, selected?.image.id]);
   useEffect(() => {
     if (!selected) return;

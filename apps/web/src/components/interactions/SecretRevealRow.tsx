@@ -1,6 +1,7 @@
 import { Eye, EyeSlash } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { CopyMorphButton } from "./CopyMorphButton";
+import { startUiClock } from "../../polling";
 
 export interface SecretRevealRowProps {
   value: string;
@@ -34,17 +35,17 @@ export function SecretRevealRow({
   useEffect(() => {
     if (!revealed || autoRemaskSec <= 0) return;
     setLeftSec(autoRemaskSec);
-    const timer = window.setInterval(() => {
+    const stop = startUiClock(() => {
       setLeftSec((current) => {
         if (current <= 1) {
-          window.clearInterval(timer);
+          stop();
           setRevealed(false);
           return autoRemaskSec;
         }
         return current - 1;
       });
     }, 1000);
-    return () => window.clearInterval(timer);
+    return stop;
   }, [revealed, autoRemaskSec, value, resetKey]);
 
   const progress = autoRemaskSec > 0 ? Math.max(0, Math.min(100, (leftSec / autoRemaskSec) * 100)) : 0;

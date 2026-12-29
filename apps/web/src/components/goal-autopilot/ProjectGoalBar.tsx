@@ -21,6 +21,7 @@ import {
   TriangleAlert,
 } from "kubai-icons-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { startUiClock } from "../../polling";
 import { useNavigate } from "react-router-dom";
 import type { ProjectGoalAutopilotResponse, ProjectGoalWriteResponse } from "@deepsonar/shared-types";
 import { DEFAULT_MAX_DISPATCH_PER_WAKE, isProjectGoalWriteReceipt } from "@deepsonar/shared-types";
@@ -248,12 +249,9 @@ export function ProjectGoalBar({
   useEffect(() => {
     if (!isEvaluating) return;
     setNowMs(Date.now());
-    const tick = globalThis.setInterval(() => {
+    return startUiClock(() => {
       setNowMs(Date.now());
     }, CLOCK_TICK_INTERVAL_MS);
-    return () => {
-      globalThis.clearInterval(tick);
-    };
   }, [isEvaluating]);
 
   const openEditGoal = () => {
