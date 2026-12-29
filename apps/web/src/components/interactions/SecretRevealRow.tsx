@@ -34,18 +34,34 @@ export function SecretRevealRow({
 
   useEffect(() => {
     if (!revealed || autoRemaskSec <= 0) return;
+    const expiresAt = Date.now() + autoRemaskSec * 1000;
     setLeftSec(autoRemaskSec);
-    const stop = startUiClock(() => {
-      setLeftSec((current) => {
-        if (current <= 1) {
-          stop();
-          setRevealed(false);
-          return autoRemaskSec;
-        }
-        return current - 1;
-      });
-    }, 1000);
-    return stop;
+    let stop: (() => void) | null = null;
+    const syncRemaining = () => {
+      const remainingMs = expiresAt - Date.now();
+      if (remainingMs <= 0) {
+        stop?.();
+        setRevealed(false);
+        setLeftSec(autoRemaskSec);
+        return;
+      }
+      setLeftSec(Math.ceil(remainingMs / 1000));
+    };
+    stop = startUiClock(syncRemaining, 1000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        syncRemaining();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    return () => {
+      stop?.();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    };
   }, [revealed, autoRemaskSec, value, resetKey]);
 
   const progress = autoRemaskSec > 0 ? Math.max(0, Math.min(100, (leftSec / autoRemaskSec) * 100)) : 0;

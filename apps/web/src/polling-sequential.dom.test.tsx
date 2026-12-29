@@ -154,12 +154,26 @@ test("startSequentialPolling enforces single-flight, aborts on stop, stops on fa
     env.dom.window.document.dispatchEvent(new env.dom.window.Event("visibilitychange"));
     assert.equal(calls.length, 3, "切回前台时若仍在途不得叠发");
 
+    // 在途期间快速切换 后台 → 前台 → 后台，结束后不得在后台额外补刷
+    hidden = true;
+    env.dom.window.document.dispatchEvent(new env.dom.window.Event("visibilitychange"));
+    calls[2]!.d.resolve(undefined);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(calls.length, 3, "在途结束时仍处后台不得多刷新一次");
+    assert.equal(timers.count(), 0, "后台暂停不得调度冷却");
+
+    // 恢复可见时仅单飞补刷一次
+    hidden = false;
+    env.dom.window.document.dispatchEvent(new env.dom.window.Event("visibilitychange"));
+    await Promise.resolve();
+    assert.equal(calls.length, 4, "恢复可见时应仅单飞补刷一次");
+
     // 返回 false 自动停轮，不再调度冷却
-    calls[2]!.d.resolve(false);
+    calls[3]!.d.resolve(false);
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(timers.count(), 0, "返回 false 终态自停后不得再调度");
     handle.trigger();
-    assert.equal(calls.length, 3, "停止后 trigger() 应为空操作");
+    assert.equal(calls.length, 4, "停止后 trigger() 应为空操作");
 
     // stop() 中止在途 signal 且 isAbortError 可识别
     const activeCall = deferred<void>();

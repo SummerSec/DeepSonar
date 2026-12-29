@@ -55,6 +55,7 @@ export function startSequentialPolling(
   let stopped = false;
   let inFlight = false;
   let pendingTrigger = false;
+  let pendingVisibilityRefresh = false;
   let runToken = 0;
   let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
   let activeController: AbortController | null = null;
@@ -70,9 +71,15 @@ export function startSequentialPolling(
     if (stopped) return;
     if (isDocumentHidden()) {
       clearTimer();
+      pendingVisibilityRefresh = false;
       return;
     }
-    trigger();
+    if (inFlight) {
+      pendingVisibilityRefresh = true;
+      return;
+    }
+    clearTimer();
+    run();
   };
 
   const cleanupVisibility = () => {
@@ -85,6 +92,7 @@ export function startSequentialPolling(
     if (stopped) return;
     stopped = true;
     pendingTrigger = false;
+    pendingVisibilityRefresh = false;
     runToken += 1;
     clearTimer();
     cleanupVisibility();
@@ -137,6 +145,15 @@ export function startSequentialPolling(
         if (stopped) return;
         if (pendingTrigger) {
           pendingTrigger = false;
+          pendingVisibilityRefresh = false;
+          run();
+          return;
+        }
+        if (pendingVisibilityRefresh) {
+          pendingVisibilityRefresh = false;
+          if (pauseWhenHidden && isDocumentHidden()) {
+            return;
+          }
           run();
           return;
         }
