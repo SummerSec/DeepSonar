@@ -301,7 +301,7 @@ test("frozen snapshot knobs round-trip and reject partial blobs", async () => {
     ),
     { status: "not_started", reason: "unresolved_effect" },
   );
-  assert.match(capturedSql, /NOT \(effect_kind='agent_run' AND attempt_id=\?\)/);
+  assert.match(capturedSql, /NOT \(effect_kind IN \('agent_run', 'agent_resume'\) AND attempt_id=\?\)/);
   assert.deepEqual(capturedValues, ["job-1", "attempt-current"]);
 
   assert.deepEqual(
