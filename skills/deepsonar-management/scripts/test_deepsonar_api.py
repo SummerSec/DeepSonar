@@ -289,8 +289,8 @@ class DeepSonarApiCliTest(unittest.TestCase):
             goal_path = Path(directory) / "goal.md"
             goal_path.write_text("# 审计目标\n至少 5 条高危漏洞。\n", encoding="utf-8-sig")
             self.run_command("goal.get", ["project-id"])
-            self.run_command("goal.set", ["project-id"], {"goal": "@" + str(goal_path), "max-dispatch": "2"})
-            self.run_command("goal.new-round", ["project-id"], {"goal": "第二轮聚焦鉴权绕过", "max-dispatch": "5"})
+            self.run_command("goal.set", ["project-id"], {"goal": "@" + str(goal_path), "max-concurrent-tasks": "2"})
+            self.run_command("goal.new-round", ["project-id"], {"goal": "第二轮聚焦鉴权绕过", "max-concurrent-tasks": "5"})
             self.run_command("goal.state", ["project-id"], {"action": "pause"})
             self.run_command(
                 "goal.message",
@@ -305,12 +305,12 @@ class DeepSonarApiCliTest(unittest.TestCase):
                 (
                     "PUT",
                     "/projects/project-id/goal-autopilot/goal",
-                    {"goal_text": "# 审计目标\n至少 5 条高危漏洞。", "max_dispatch_per_wake": 2},
+                    {"goal_text": "# 审计目标\n至少 5 条高危漏洞。", "max_concurrent_tasks": 2},
                 ),
                 (
                     "POST",
                     "/projects/project-id/goal-autopilot/rounds",
-                    {"goal_text": "第二轮聚焦鉴权绕过", "max_dispatch_per_wake": 5},
+                    {"goal_text": "第二轮聚焦鉴权绕过", "max_concurrent_tasks": 5},
                 ),
                 ("PATCH", "/projects/project-id/goal-autopilot/state", {"action": "pause"}),
                 (
@@ -326,9 +326,9 @@ class DeepSonarApiCliTest(unittest.TestCase):
         with self.assertRaisesRegex(self.module["ApiError"], "--goal 不能为空"):
             self.run_command("goal.set", ["project-id"], {"goal": "   "})
         with self.assertRaisesRegex(self.module["ApiError"], "1-5"):
-            self.run_command("goal.set", ["project-id"], {"goal": "valid", "max-dispatch": "6"})
+            self.run_command("goal.set", ["project-id"], {"goal": "valid", "max-concurrent-tasks": "6"})
         with self.assertRaisesRegex(self.module["ApiError"], "1-5"):
-            self.run_command("goal.new-round", ["project-id"], {"goal": "valid", "max-dispatch": "0"})
+            self.run_command("goal.new-round", ["project-id"], {"goal": "valid", "max-concurrent-tasks": "0"})
         with self.assertRaisesRegex(self.module["ApiError"], "pause、resume 或 recheck"):
             self.run_command("goal.state", ["project-id"], {"action": "stop"})
         with self.assertRaisesRegex(self.module["ApiError"], "--body"):

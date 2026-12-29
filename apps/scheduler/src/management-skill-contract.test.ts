@@ -144,9 +144,9 @@ test("goal, delivery summary, and reports openui CLI commands satisfy shared-typ
   const roundId = "22222222-2222-4222-8222-222222222222";
 
   assert.equal((await api.run(["goal", "get", "project-id"])).code, 0);
-  const setRes = await api.run(["goal", "set", "project-id", "--goal", `@${goalFile}`, "--max-dispatch", "2"]);
+  const setRes = await api.run(["goal", "set", "project-id", "--goal", `@${goalFile}`, "--max-concurrent-tasks", "2"]);
   assert.equal(setRes.code, 0, setRes.stderr);
-  const roundRes = await api.run(["goal", "new-round", "project-id", "--goal", "第二轮目标", "--max-dispatch", "3"]);
+  const roundRes = await api.run(["goal", "new-round", "project-id", "--goal", "第二轮目标", "--max-concurrent-tasks", "3"]);
   assert.equal(roundRes.code, 0, roundRes.stderr);
   const stateRes = await api.run(["goal", "state", "project-id", "--action", "recheck"]);
   assert.equal(stateRes.code, 0, stateRes.stderr);

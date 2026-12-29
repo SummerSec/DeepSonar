@@ -214,7 +214,7 @@ function makeGoalAutopilotData(overrides?: Partial<ProjectGoalAutopilotResponse>
       round_number: 2,
       revision: 3,
       goal_text: "完成认证与支付模块静态和动态安全审计",
-      max_dispatch_per_wake: 2,
+      max_concurrent_tasks: 2,
       status: "active",
       autopilot_enabled: true,
       sleep_reason_code: "waiting_human",
@@ -910,5 +910,5 @@ test("buildGoalEvaluationOpenUI 与 Markdown 输出合法 OpenUI、折叠长评�
   });
   const degradedOpenui = buildGoalEvaluationOpenUI(degradedData, decision);
   assert.equal(validateOpenUIReportSource(degradedOpenui).ok, true);
-  assert.match(degradedOpenui, /槽位占用/);
+  assert.match(degradedOpenui, /在途任务/);
 });
