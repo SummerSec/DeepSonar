@@ -1712,6 +1712,37 @@ if (!testDatabaseUrl) {
             (${projectSelfHeal}::uuid, 'Project SelfHeal Egress Allowed', ${sql.json({ rules: { maxConcurrentJobs: 2, allowEgress: true } } as never)}),
             (${projectNoEgress}::uuid, 'Project SelfHeal Egress Forbidden', ${sql.json({ rules: { maxConcurrentJobs: 2, allowEgress: false } } as never)})`;
 
+        const insertOpenHumanRequest = async (opts: {
+          projectId: string;
+          canvasId: string;
+          jobId: string;
+          reason: string;
+          subject: string;
+        }): Promise<{ id: string }> => {
+          const reqId = randomUUID();
+          const reqEventId = `evt-${randomUUID()}`;
+          const attemptId = randomUUID();
+          const payload = { reason: opts.reason, subject: opts.subject };
+          await sql`
+            INSERT INTO job_attempts (id, job_id, attempt_no, status)
+            VALUES (${attemptId}::uuid, ${opts.jobId}::uuid, 1, 'active')`;
+          await sql`
+            INSERT INTO events (job_id, event_id, job_seq, attempt_id, type, payload_json)
+            VALUES (
+              ${opts.jobId}::uuid, ${reqEventId}, 1, ${attemptId}::uuid,
+              'human_request', ${sql.json(payload as never)}
+            )`;
+          const [row] = await sql<{ id: string }[]>`
+            INSERT INTO human_requests (
+              id, source_event_id, project_id, canvas_id, job_id, attempt_id, payload_json, status
+            ) VALUES (
+              ${reqId}::uuid, ${reqEventId}, ${opts.projectId}::uuid, ${opts.canvasId}, ${opts.jobId}::uuid,
+              ${attemptId}::uuid, ${sql.json(payload as never)}, 'open'
+            )
+            RETURNING id::text AS id`;
+          return row;
+        };
+
         await goalAutopilot.upsertProjectGoal(sql, projectSelfHeal, {
           goal_text: "验证 #1972 误配 allow_egress=false 阻塞后的授权内自愈替换",
           max_dispatch_per_wake: 2,
@@ -1741,10 +1772,13 @@ if (!testDatabaseUrl) {
 
         // 将画布 A 入口 Job 置为 waiting_human 并插入 open human_requests
         await sql`UPDATE jobs SET status = 'waiting_human' WHERE id = ${jobA}::uuid`;
-        const [hrA] = await sql<{ id: string }[]>`
-          INSERT INTO human_requests (job_id, payload_json, status)
-          VALUES (${jobA}::uuid, ${sql.json({ reason: "镜像无本地源码且禁用出网，无法拉取仓库", subject: "缺少源码或出网" } as never)}, 'open')
-          RETURNING id::text AS id`;
+        const hrA = await insertOpenHumanRequest({
+          projectId: projectSelfHeal,
+          canvasId: canvasA,
+          jobId: jobA,
+          reason: "镜像无本地源码且禁用出网，无法拉取仓库",
+          subject: "缺少源码或出网",
+        });
 
         // 2. task_blocked 立即绕过冷却唤醒新 goal_dispatcher，校验 project_runtime_policy 与 self_heal_eligible
         const shEval2 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectSelfHeal, "task_blocked", canvasA);
@@ -1809,10 +1843,13 @@ if (!testDatabaseUrl) {
 
         // 4. 画布 B 再次进入 waiting_human 时，二次自愈替换被硬熔断上限拒绝，human_requests 保持 open
         await sql`UPDATE jobs SET status = 'waiting_human' WHERE id = ${jobB}::uuid`;
-        const [hrB] = await sql<{ id: string }[]>`
-          INSERT INTO human_requests (job_id, payload_json, status)
-          VALUES (${jobB}::uuid, ${sql.json({ reason: "第二次仍等待人工输入", subject: "需人工介入" } as never)}, 'open')
-          RETURNING id::text AS id`;
+        const hrB = await insertOpenHumanRequest({
+          projectId: projectSelfHeal,
+          canvasId: canvasB,
+          jobId: jobB,
+          reason: "第二次仍等待人工输入",
+          subject: "需人工介入",
+        });
 
         const shEval3 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectSelfHeal, "manual_recheck", canvasB);
         assert.equal(shEval3.action, "spawned");
@@ -1882,9 +1919,13 @@ if (!testDatabaseUrl) {
         await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${neEval.jobId!}::uuid`;
 
         await sql`UPDATE jobs SET status = 'waiting_human' WHERE id = ${neJob}::uuid`;
-        await sql`
-          INSERT INTO human_requests (job_id, payload_json, status)
-          VALUES (${neJob}::uuid, ${sql.json({ reason: "项目禁出网需要人工提供离线源码", subject: "缺少离线源码" } as never)}, 'open')`;
+        await insertOpenHumanRequest({
+          projectId: projectNoEgress,
+          canvasId: neCanvas,
+          jobId: neJob,
+          reason: "项目禁出网需要人工提供离线源码",
+          subject: "缺少离线源码",
+        });
 
         const neEval2 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectNoEgress, "manual_recheck", neCanvas);
         assert.equal(neEval2.action, "spawned");
@@ -1911,8 +1952,11 @@ if (!testDatabaseUrl) {
           SELECT COUNT(*)::int AS cnt FROM canvases WHERE project_id = ${projectNoEgress}::uuid`;
         assert.equal(neCanvasCount.cnt, 1, "项目禁出网时拒绝越权扩网不得创建任何新画布");
       } finally {
-        await sql`DELETE FROM human_requests WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ANY(${[projectSelfHeal, projectNoEgress]}::uuid[]))`;
+        await sql`DELETE FROM human_requests WHERE project_id = ANY(${[projectSelfHeal, projectNoEgress]}::uuid[])`;
+        await sql`DELETE FROM events WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ANY(${[projectSelfHeal, projectNoEgress]}::uuid[]))`;
+        await sql`DELETE FROM job_attempts WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ANY(${[projectSelfHeal, projectNoEgress]}::uuid[]))`;
         await sql`DELETE FROM canvas_nodes WHERE canvas_id IN (SELECT id FROM canvases WHERE project_id = ANY(${[projectSelfHeal, projectNoEgress]}::uuid[]))`;
+        await sql`DELETE FROM project_autodispatch_decisions WHERE project_id = ANY(${[projectSelfHeal, projectNoEgress]}::uuid[])`;
         await sql`DELETE FROM jobs WHERE project_id = ANY(${[projectSelfHeal, projectNoEgress]}::uuid[])`;
         await sql`DELETE FROM canvases WHERE project_id = ANY(${[projectSelfHeal, projectNoEgress]}::uuid[])`;
         const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
