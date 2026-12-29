@@ -157,6 +157,43 @@ if (!testDatabaseUrl) {
       );
       assert.ok(!response.payload.includes(`inspect ${findingId}`), "trace response must not leak Hub prompt text");
 
+      const invalidViewResponse = await app.inject({ method: "GET", url: `/findings/${findingId}?view=invalid` });
+      assert.equal(invalidViewResponse.statusCode, 400, invalidViewResponse.payload);
+      assert.equal(invalidViewResponse.json().error_code, "INVALID_FINDING_VIEW");
+
+      let markLocked!: () => void;
+      let releaseLock!: () => void;
+      const lockedReady = new Promise<void>((resolve) => { markLocked = resolve; });
+      const lockReleased = new Promise<void>((resolve) => { releaseLock = resolve; });
+      const lockHolder = sql.begin(async (tx) => {
+        await tx`SELECT id FROM canvases WHERE id = ${canvasId} FOR UPDATE`;
+        await tx`SELECT id FROM findings WHERE id = ${findingId}::uuid FOR UPDATE`;
+        markLocked();
+        await lockReleased;
+      });
+      let traceViewResponse: Awaited<ReturnType<typeof app.inject>>;
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await lockedReady;
+        traceViewResponse = await Promise.race([
+          app.inject({ method: "GET", url: `/findings/${findingId}?view=trace` }),
+          new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error("GET /findings/:id?view=trace blocked by FOR UPDATE locks")), 2000);
+          }),
+        ]);
+      } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+        releaseLock();
+        await lockHolder;
+      }
+      assert.equal(traceViewResponse.statusCode, 200, traceViewResponse.payload);
+      const traceViewBody = traceViewResponse.json();
+      assert.deepEqual(Object.keys(traceViewBody), ["trace"]);
+      assert.deepEqual(traceViewBody.trace, body.trace);
+      assert.equal(traceViewBody.finding, undefined);
+      assert.equal(traceViewBody.fact_evidence_trace, undefined);
+      assert.equal(traceViewBody.source_events, undefined);
+
       const pendingJobId = randomUUID();
       const pendingFindingId = randomUUID();
       const pendingNodeId = randomUUID();
