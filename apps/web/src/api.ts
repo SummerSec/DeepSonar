@@ -286,6 +286,127 @@ export interface DashboardUsage {
   unconfirmed_models: DashboardUsage["models"];
 }
 
+export type SummarySectionKey =
+  | "canvases"
+  | "waiting_human_tasks"
+  | "goal_messages"
+  | "findings_summary"
+  | "recent_confirmed_findings"
+  | "active_shared_assets"
+  | "recent_decisions";
+
+export interface SummaryAuditSizeMeasurement {
+  status: "recorded" | "unavailable";
+  bytes: number | null;
+  chars: number | null;
+  basis: "persisted_dispatched_prompt" | "persisted_payload_project_summary" | "not_recorded";
+}
+
+export interface SummaryAuditSectionMetric {
+  key: SummarySectionKey;
+  count: number | null;
+  bytes: number;
+}
+
+export interface SummaryAuditSummarySizeMeasurement extends SummaryAuditSizeMeasurement {
+  sections: SummaryAuditSectionMetric[];
+}
+
+export interface SummaryAuditProviderUsage {
+  status: "complete" | "partial" | "unknown" | "unavailable";
+  basis: "provider_usage_ledger" | "gateway_effect_without_ledger" | "not_recorded";
+  requests: number;
+  settled: number;
+  unknown: number;
+  not_reported: number;
+  gateway_error: number;
+  missing_ledger_effects: number;
+  input_tokens: number | null;
+  cache_read_input_tokens: number | null;
+  cache_creation_input_tokens: number | null;
+  output_tokens: number | null;
+  total_tokens: number | null;
+}
+
+export interface SummaryAuditProviderCost {
+  status: "unavailable";
+  amount_usd: null;
+  currency: null;
+  basis: "provider_cost_not_recorded";
+}
+
+export type SummaryAuditIntegrityCategory = "truncated" | "omitted" | "stale" | "failed";
+
+export interface SummaryAuditIntegrityFlag {
+  category: SummaryAuditIntegrityCategory;
+  code: string;
+}
+
+export interface SummaryAuditSizeAggregate {
+  recorded_runs: number;
+  unavailable_runs: number;
+  total_bytes: number | null;
+  max_bytes: number | null;
+}
+
+export interface SummaryAuditIntegrityCounts {
+  complete_runs: number;
+  truncated_runs: number;
+  omitted_runs: number;
+  stale_runs: number;
+  failed_runs: number;
+}
+
+export interface SummaryAuditAggregateMetrics {
+  runs: number;
+  request_input: SummaryAuditSizeAggregate;
+  summary_size: SummaryAuditSizeAggregate;
+  provider_usage: SummaryAuditProviderUsage;
+  provider_cost: SummaryAuditProviderCost;
+  integrity_counts: SummaryAuditIntegrityCounts;
+}
+
+export interface SummaryAuditRun {
+  job_id: string;
+  project_id: string;
+  project_name: string;
+  recorded_at: string;
+  job_created_at: string;
+  job_started_at: string | null;
+  job_finished_at: string | null;
+  goal_round_number: number | null;
+  goal_revision: number | null;
+  trigger_signal: string | null;
+  job_status: string;
+  decision_outcome: string | null;
+  decision_reason_code: string | null;
+  request_input: SummaryAuditSizeMeasurement;
+  summary_size: SummaryAuditSummarySizeMeasurement;
+  provider_usage: SummaryAuditProviderUsage;
+  provider_cost: SummaryAuditProviderCost;
+  integrity: {
+    status: "complete" | "incomplete" | "stale" | "failed";
+    flags: SummaryAuditIntegrityFlag[];
+  };
+}
+
+export interface DashboardSummaryAudit {
+  generated_at: string;
+  calendar_timezone: string;
+  period: UsagePeriod;
+  range: { start: string; end: string; days: string[] };
+  raw_history_retained: true;
+  totals: SummaryAuditAggregateMetrics;
+  series: Array<SummaryAuditAggregateMetrics & { date: string }>;
+  projects: Array<SummaryAuditAggregateMetrics & {
+    id: string;
+    name: string;
+    latest_recorded_at: string;
+  }>;
+  run_details_visible: boolean;
+  runs: SummaryAuditRun[];
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -2733,6 +2854,17 @@ export const api = {
     to: query.to,
     project_id: query.project_id,
     canvas_id: query.canvas_id,
+  })}`),
+  dashboardSummaryAudit: (query: {
+    period?: UsagePeriod;
+    from?: string;
+    to?: string;
+    project_id?: string;
+  } = {}) => get<DashboardSummaryAudit>(`/dashboard/summary-audit${qs({
+    period: query.period,
+    from: query.from,
+    to: query.to,
+    project_id: query.project_id,
   })}`),
   projects: (signal?: AbortSignal) => get<Project[]>("/projects", signal),
   project: (id: string) => get<Project>(`/projects/${id}`),
