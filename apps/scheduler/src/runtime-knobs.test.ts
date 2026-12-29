@@ -264,6 +264,78 @@ test("frozen snapshot knobs round-trip and reject partial blobs", async () => {
     { status: "not_started", reason: "recovery_budget_exhausted" },
   );
 
+  // Unresolved effects share the exact same predicate as assertGatewayRecoveryAllowed.
+  const makeSettlementDb = (opts: { hasUnresolved: boolean; onEffectQuery?: (strings: TemplateStringsArray, values: unknown[]) => void }) => {
+    let calls = 0;
+    return (async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      calls += 1;
+      const sqlText = strings.join("?");
+      if (sqlText.includes("COALESCE(budget_owner_job_id,id) AS root")) return [{ root: "job-1" }];
+      if (sqlText.includes("SELECT id FROM jobs WHERE id=")) return [{ id: "job-1" }];
+      if (sqlText.includes("FROM job_attempt_effects WHERE job_id=ANY")) {
+        return [{ spent: "0", unversioned: "0" }];
+      }
+      if (sqlText.includes("FROM job_attempt_effects e WHERE e.job_id=")) {
+        opts.onEffectQuery?.(strings, values);
+        return opts.hasUnresolved ? [{ effect_id: "eff-unresolved" }] : [];
+      }
+      throw new Error(`unexpected query #${calls}: ${sqlText}`);
+    }) as never;
+  };
+  const withBudget = { runtime_knobs: { gateway_model_retries: 2 } };
+  let capturedSql = "";
+  let capturedValues: unknown[] = [];
+  assert.deepEqual(
+    await resolveGatewayTransientSettlement(
+      makeSettlementDb({
+        hasUnresolved: true,
+        onEffectQuery: (strings, values) => {
+          capturedSql = strings.join("?");
+          capturedValues = values;
+        },
+      }),
+      "job-1",
+      "main",
+      withBudget,
+      "attempt-current",
+    ),
+    { status: "not_started", reason: "unresolved_effect" },
+  );
+  assert.equal(capturedValues[0], "job-1");
+  assert.match(String(capturedValues[1] ?? capturedSql), /NOT \(e\.effect_kind IN \('agent_run', 'agent_resume'\) AND e\.attempt_id = \$attemptId\)/);
+
+  assert.deepEqual(
+    await resolveGatewayTransientSettlement(
+      makeSettlementDb({ hasUnresolved: false }),
+      "job-1",
+      "main",
+      withBudget,
+      "attempt-current",
+    ),
+    { status: "not_started", reason: "gateway_transient" },
+  );
+
+  // Without attemptId, fail closed and treat any effect_pending row as unresolved.
+  let noAttemptSql = "";
+  let noAttemptValues: unknown[] = [];
+  assert.deepEqual(
+    await resolveGatewayTransientSettlement(
+      makeSettlementDb({
+        hasUnresolved: true,
+        onEffectQuery: (strings, values) => {
+          noAttemptSql = strings.join("?");
+          noAttemptValues = values;
+        },
+      }),
+      "job-1",
+      "main",
+      withBudget,
+    ),
+    { status: "not_started", reason: "unresolved_effect" },
+  );
+  assert.equal(noAttemptValues[0], "job-1");
+  assert.match(String(noAttemptValues[1] ?? noAttemptSql), /e\.status IN \('effect_pending', 'unknown'\)/);
+
   assert.deepEqual(missingFrozenKnobFields({ runtime_knobs: frozen }), []);
   assert.deepEqual(missingFrozenKnobFields({}), ["agent_snapshot_json.runtime_knobs"]);
   assert.deepEqual(missingFrozenKnobFields(null), ["agent_snapshot_json"]);
