@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import postgres from "postgres";
+import { requiredScopeForRoute } from "./auth.js";
+
+test("GET /findings/:id enforces findings:read before view=full|trace branching", () => {
+  assert.equal(requiredScopeForRoute("GET", "/findings/:id"), "findings:read");
+});
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
