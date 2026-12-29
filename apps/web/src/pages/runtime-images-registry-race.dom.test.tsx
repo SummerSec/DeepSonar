@@ -89,6 +89,8 @@ test("#1609 stale pull-start and pull-progress registry responses arriving after
   const origWinClearInterval = env.dom.window.clearInterval;
   const origGlobalSetInterval = globalThis.setInterval;
   const origGlobalClearInterval = globalThis.clearInterval;
+  const origGlobalSetTimeout = globalThis.setTimeout.bind(globalThis);
+  const origGlobalClearTimeout = globalThis.clearTimeout.bind(globalThis);
 
   const intervals = new Map<number, { fn: () => void; ms: number }>();
   let nextTimerId = 1;
@@ -105,6 +107,21 @@ test("#1609 stale pull-start and pull-progress registry responses arriving after
   env.dom.window.clearInterval = fakeClearInterval as unknown as typeof env.dom.window.clearInterval;
   globalThis.setInterval = fakeSetInterval;
   globalThis.clearInterval = fakeClearInterval;
+  globalThis.setTimeout = ((fn: () => void, ms?: number, ...args: unknown[]) => {
+    if (ms === 2000) {
+      const id = nextTimerId++;
+      intervals.set(id, { fn: () => { intervals.delete(id); fn(); }, ms });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }
+    return origGlobalSetTimeout(fn, ms, ...args);
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    if (typeof id === "number" && intervals.has(id)) {
+      intervals.delete(id);
+      return;
+    }
+    origGlobalClearTimeout(id);
+  }) as typeof clearTimeout;
 
   const registryQueue: Array<(value: RuntimeImageRegistry) => void> = [];
   let currentPullStatus: RuntimeImagePullTask = makePullTask("idle", 0, 0);
@@ -211,6 +228,8 @@ test("#1609 stale pull-start and pull-progress registry responses arriving after
     env.dom.window.clearInterval = origWinClearInterval;
     globalThis.setInterval = origGlobalSetInterval;
     globalThis.clearInterval = origGlobalClearInterval;
+    globalThis.setTimeout = origGlobalSetTimeout;
+    globalThis.clearTimeout = origGlobalClearTimeout;
     Object.assign(api, origApi);
     await act(async () => root.unmount());
     env.restore();
@@ -231,6 +250,8 @@ test("#1609 first entry preempted by failing pull-triggered refresh settles erro
     const origWinClearInterval = env.dom.window.clearInterval;
     const origGlobalSetInterval = globalThis.setInterval;
     const origGlobalClearInterval = globalThis.clearInterval;
+    const origGlobalSetTimeout = globalThis.setTimeout.bind(globalThis);
+    const origGlobalClearTimeout = globalThis.clearTimeout.bind(globalThis);
 
     const intervals = new Map<number, { fn: () => void; ms: number }>();
     let nextTimerId = 1;
@@ -247,6 +268,21 @@ test("#1609 first entry preempted by failing pull-triggered refresh settles erro
     env.dom.window.clearInterval = fakeClearInterval as unknown as typeof env.dom.window.clearInterval;
     globalThis.setInterval = fakeSetInterval;
     globalThis.clearInterval = fakeClearInterval;
+    globalThis.setTimeout = ((fn: () => void, ms?: number, ...args: unknown[]) => {
+      if (ms === 2000) {
+        const id = nextTimerId++;
+        intervals.set(id, { fn: () => { intervals.delete(id); fn(); }, ms });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      }
+      return origGlobalSetTimeout(fn, ms, ...args);
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+      if (typeof id === "number" && intervals.has(id)) {
+        intervals.delete(id);
+        return;
+      }
+      origGlobalClearTimeout(id);
+    }) as typeof clearTimeout;
 
     const registryQueue: Array<{ resolve: (value: RuntimeImageRegistry) => void; reject: (err: Error) => void }> = [];
     let currentPullStatus: RuntimeImagePullTask = makePullTask("running", 0, 2);
@@ -350,6 +386,8 @@ test("#1609 first entry preempted by failing pull-triggered refresh settles erro
       env.dom.window.clearInterval = origWinClearInterval;
       globalThis.setInterval = origGlobalSetInterval;
       globalThis.clearInterval = origGlobalClearInterval;
+      globalThis.setTimeout = origGlobalSetTimeout;
+      globalThis.clearTimeout = origGlobalClearTimeout;
       Object.assign(api, origApi);
       await act(async () => root.unmount());
       env.restore();
