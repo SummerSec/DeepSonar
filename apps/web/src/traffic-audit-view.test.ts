@@ -1725,3 +1725,41 @@ test("TrafficEvidenceDetailPane shows truncated large-body preview banner and tr
     }
   }
 });
+
+test("#2019 summarizeTrafficSessionAlerts collapses timestamped reaper/boot reconcile alerts into concise Chinese labels", () => {
+  const sessions = [
+    makeCaptureSession({
+      id: "r1",
+      status: "incomplete",
+      alert_code: "reaper_terminated",
+      alert_message: "closed by reaper after job/attempt termination (ended_at=attempt_finished_at; reconciled_at=2026-12-30T01:00:00.000Z)",
+    }),
+    makeCaptureSession({
+      id: "r2",
+      status: "incomplete",
+      alert_code: "reaper_terminated",
+      alert_message: "closed by reaper after job/attempt termination (ended_at=job_finished_at; reconciled_at=2026-12-30T02:00:00.000Z)",
+    }),
+    makeCaptureSession({
+      id: "b1",
+      status: "restarted",
+      alert_code: "boot_reconcile_orphan",
+      alert_message: "closed by boot reconcile after job/attempt termination (ended_at=reconcile_time; reconciled_at=2026-12-30T03:00:00.000Z)",
+    }),
+    makeCaptureSession({
+      id: "s1",
+      status: "incomplete",
+      alert_code: "shipper_dropped",
+      alert_message: null,
+      records_dropped: 3,
+    }),
+  ];
+  const summary = summarizeTrafficSessionAlerts(sessions);
+  assert.equal(summary.sessionCount, 4);
+  assert.equal(summary.totalDropped, 3);
+  assert.deepEqual(summary.reasonGroups, [
+    { reason: "任务终止后由清理器补结", count: 2, dropped: 0 },
+    { reason: "采集传输丢弃记录", count: 1, dropped: 3 },
+    { reason: "调度器重启后补结", count: 1, dropped: 0 },
+  ]);
+});
