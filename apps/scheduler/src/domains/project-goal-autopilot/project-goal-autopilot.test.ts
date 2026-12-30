@@ -390,6 +390,18 @@ test("ADR-0034 过期休眠指纹防误写与 101+ 活跃项目定时补扫分�
     latestAssetVersionAt: "2026-12-22T15:00:00.000Z",
     platformBlockerCode: null,
   });
+  const fpB2 = computeProjectStateFingerprint({
+    goalRoundId: "r-1",
+    goalRevision: 1,
+    maxConcurrentTasks: 1,
+    canvases: [],
+    waitingHumanJobIds: [],
+    latestHumanReplyAt: null,
+    latestAssetVersionAt: "2026-12-22T15:00:00.000Z",
+    reusableAssetVersionDigest: "abc123",
+    platformBlockerCode: null,
+  });
+  assert.notEqual(fpB, fpB2, "reusableAssetVersionDigest 变化时即使 latestAssetVersionAt 不变也必须更新指纹");
 
   // 调度在状态 A 运行期间发布了新共享资产（状态变为 B），旧休眠提案必须被识别为过期
   assert.equal(isSleepProposalStale({ observedFingerprint: fpA, liveFingerprint: fpB }), true);

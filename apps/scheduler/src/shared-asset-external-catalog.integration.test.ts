@@ -1460,5 +1460,242 @@ test(
     assert.equal(uploadAudit.after_json.source_canvas_id, promoteRejCanvasId);
     assert.equal(uploadAudit.after_json.artifact_role, "evidence");
     assert.deepEqual(uploadAudit.after_json.domain_tags, ["upload-meta"]);
+
+    // 15e. P1 回归：project-goal-autopilot 隔离 canvas_artifact、提升补发 asset_published、Agent 省略 tags 保活（含同内容提升审计）
+    const {
+      GOAL_AUTOPILOT_NOTIFY_CHANNEL,
+      readProjectAutopilotSnapshot,
+    } = await import("./domains/project-goal-autopilot/store.js");
+    const { buildBoundedProjectSummary } = await import("./domains/project-goal-autopilot/evaluator.js");
+
+    const isoProjectId = randomUUID();
+    const isoCanvasA = `canvas-iso-a-${randomUUID().slice(0, 8)}`;
+    const isoCanvasB = `canvas-iso-b-${randomUUID().slice(0, 8)}`;
+    await sql`INSERT INTO projects(id, name) VALUES (${isoProjectId}, 'autopilot 隔离回归项目')`;
+    await sql`INSERT INTO canvases(id, project_id, title, target_json)
+      VALUES (${isoCanvasA}, ${isoProjectId}, '画布 A', '{"network_policy":{"allow_egress":true},"target_environment":"linux"}'::jsonb)`;
+    await sql`INSERT INTO canvases(id, project_id, title, trigger_source, target_json)
+      VALUES (${isoCanvasB}, ${isoProjectId}, '画布 B', 'goal_autodispatch', '{"network_policy":{"allow_egress":true},"goal_autopilot_origin":{"kind":"goal_autodispatch"}}'::jsonb)`;
+    await sql`INSERT INTO project_goal_rounds(project_id, round_number, revision, goal_text, max_concurrent_tasks, status, autopilot_enabled)
+      VALUES (${isoProjectId}, 1, 1, '验证共享资产生命周期隔离', 2, 'active', true)`;
+    const isoJobA = randomUUID();
+    const isoAttemptA = randomUUID();
+    const isoSandboxA = `sbx-${randomUUID()}`;
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, sandbox_id, lease_expires_at, agent_snapshot_json)
+      VALUES (${isoJobA}, ${isoProjectId}, ${isoCanvasA}, 'review', 'running', ${isoSandboxA}, now() + interval '10 minutes', ${sql.json({ name: "review", role_kind: "role" } as never)})`;
+    await sql`INSERT INTO job_attempts(id, job_id, attempt_no, status, cancel_requested)
+      VALUES (${isoAttemptA}, ${isoJobA}, 1, 'active', false)`;
+    const isoJobB = randomUUID();
+    const isoAttemptB = randomUUID();
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, agent_snapshot_json)
+      VALUES (${isoJobB}, ${isoProjectId}, ${isoCanvasB}, 'review', 'waiting_human', ${sql.json({ name: "review", role_kind: "role" } as never)})`;
+    await sql`INSERT INTO job_attempts(id, job_id, attempt_no, status, cancel_requested)
+      VALUES (${isoAttemptB}, ${isoJobB}, 1, 'active', false)`;
+    await sql`INSERT INTO human_requests(id, source_event_id, project_id, canvas_id, job_id, attempt_id, status, payload_json)
+      VALUES (${randomUUID()}, ${`evt-${randomUUID()}`}, ${isoProjectId}, ${isoCanvasB}, ${isoJobB}, ${isoAttemptB}, 'open', ${sql.json({ reason: "等待共享资产", subject: "iso-check" } as never)})`;
+    const isoHeaders = await mintToken(isoProjectId, ["assets:read", "assets:write"]);
+
+    const notifyEvents: Array<{ project_id: string; signal: string }> = [];
+    const listener = postgres(url.href, { max: 1 });
+    const sub = await listener.listen(GOAL_AUTOPILOT_NOTIFY_CHANNEL, (payload) => {
+      try {
+        const parsed = JSON.parse(payload) as { project_id: string; signal: string };
+        if (parsed.project_id === isoProjectId) notifyEvents.push(parsed);
+      } catch {
+        // ignore unrelated payloads
+      }
+    });
+    const waitNotify = () => new Promise((resolve) => setTimeout(resolve, 120));
+    try {
+      const isoPublisher = createSharedAssetPublisher({
+        jobId: isoJobA,
+        attemptId: isoAttemptA,
+        projectId: isoProjectId,
+        sandboxId: isoSandboxA,
+        findingId: null,
+        canvasId: isoCanvasA,
+        targetJson: { target_environment: "linux" },
+        runtimeImageKey: "deepsonar-kali-minimal",
+        assertCanPublish: async () => {},
+        sourceReadError: sharedAssetSourceReadControlError,
+        classifyError: sharedAssetPublishControlError,
+      });
+
+      const baseSnap = await readProjectAutopilotSnapshot(sql, isoProjectId);
+      assert.ok(baseSnap?.stateFingerprint);
+
+      // 1) 发布 canvas_artifact 不得进入摘要、不得改动指纹、不得触发 asset_published 唤醒
+      const isoArtifact1 = await isoPublisher(
+        {
+          scope: "project",
+          key: "tmp/iso-same-content.txt",
+          content_type: "text/plain",
+          source_path: "/workspace/iso-1.txt",
+          tags: ["keep-explicit"],
+        },
+        randomUUID(),
+        async () => Buffer.from("iso-same-content-bytes"),
+      );
+      await waitNotify();
+      assert.equal(notifyEvents.filter((e) => e.signal === "asset_published").length, 0, "canvas_artifact 不得发送 asset_published");
+      const snapAfterCanvasArtifact = await readProjectAutopilotSnapshot(sql, isoProjectId);
+      assert.equal(snapAfterCanvasArtifact?.stateFingerprint, baseSnap.stateFingerprint, "canvas_artifact 不得改动 autopilot 指纹");
+      const summaryBeforePromote = await buildBoundedProjectSummary(sql, snapAfterCanvasArtifact!);
+      assert.deepEqual(summaryBeforePromote.active_shared_assets, []);
+      const waitingBefore = (summaryBeforePromote.waiting_human_tasks as Array<Record<string, unknown>>)[0];
+      assert.ok(waitingBefore, "画布 B 的 waiting_human 任务必须进入摘要");
+      assert.equal(waitingBefore.dispatched_by_goal_autopilot, true);
+      assert.equal(waitingBefore.has_unbound_project_assets, false);
+      assert.equal(waitingBefore.self_heal_eligible, false);
+
+      // 2) Agent 省略 tags 更新 v2（新内容）与同内容重试 -> 原有显式 tags（含 PATCH 修改后）必须保留且不漂移 etag
+      const detailBeforePatch = (await app.inject({
+        method: "GET",
+        url: `/shared-assets/${isoArtifact1.asset.id}`,
+        headers: isoHeaders,
+      })).json();
+      const patchTagsRes = await app.inject({
+        method: "PATCH",
+        url: `/shared-assets/${isoArtifact1.asset.id}`,
+        headers: isoHeaders,
+        payload: {
+          expected_version: detailBeforePatch.current_version,
+          expected_metadata_etag: detailBeforePatch.metadata_etag,
+          domain_tags: ["patched-keep", "manual-tag"],
+        },
+      });
+      assert.equal(patchTagsRes.statusCode, 200, patchTagsRes.body);
+      const isoV2 = await isoPublisher(
+        {
+          scope: "project",
+          key: "tmp/iso-same-content.txt",
+          content_type: "text/plain",
+          source_path: "/workspace/iso-1.txt",
+        },
+        randomUUID(),
+        async () => Buffer.from("iso-v2-bytes"),
+      );
+      assert.deepEqual(isoV2.domain_tags, ["patched-keep", "manual-tag"]);
+      const detailAfterV2 = (await app.inject({
+        method: "GET",
+        url: `/shared-assets/${isoArtifact1.asset.id}`,
+        headers: isoHeaders,
+      })).json();
+      assert.equal(detailAfterV2.current_version, 2);
+      assert.deepEqual(detailAfterV2.domain_tags, ["patched-keep", "manual-tag"]);
+      await isoPublisher(
+        {
+          scope: "project",
+          key: "tmp/iso-same-content.txt",
+          content_type: "text/plain",
+          source_path: "/workspace/iso-1.txt",
+        },
+        randomUUID(),
+        async () => Buffer.from("iso-v2-bytes"),
+      );
+      const detailAfterRetry = (await app.inject({
+        method: "GET",
+        url: `/shared-assets/${isoArtifact1.asset.id}`,
+        headers: isoHeaders,
+      })).json();
+      assert.equal(detailAfterRetry.current_version, 2);
+      assert.deepEqual(detailAfterRetry.domain_tags, ["patched-keep", "manual-tag"]);
+      assert.equal(detailAfterRetry.metadata_etag, detailAfterV2.metadata_etag, "同内容且省略 tags 重试不得导致 metadata_etag 漂移");
+
+      // 3) 同内容提升（canvas_artifact -> project_reusable）：版本号不变、保留 before.lifecycle 审计、补发 asset_published 并更新指纹
+      const sameContentPromoted = await isoPublisher(
+        {
+          scope: "project",
+          key: "tmp/iso-same-content.txt",
+          content_type: "text/plain",
+          source_path: "/workspace/iso-1.txt",
+          lifecycle: "project_reusable",
+        },
+        randomUUID(),
+        async () => Buffer.from("iso-v2-bytes"),
+      );
+      assert.equal(sameContentPromoted.lifecycle, "project_reusable");
+      await waitNotify();
+      const [sameContentRow] = await sql<Array<{ current_version: number; lifecycle: string }>>`
+        SELECT current_version, lifecycle FROM shared_assets WHERE id = ${isoArtifact1.asset.id}`;
+      assert.equal(Number(sameContentRow?.current_version), 2, "同内容提升不得递增版本号");
+      assert.equal(sameContentRow?.lifecycle, "project_reusable");
+      const [sameContentAudit] = await sql<Array<{ before_json: Record<string, unknown> | null; after_json: Record<string, unknown> }>>`
+        SELECT before_json, after_json FROM audit_logs
+        WHERE action = 'shared_asset.publish'
+          AND resource_id = ${isoArtifact1.asset.id}
+          AND result = 'ok'
+        ORDER BY id DESC LIMIT 1`;
+      assert.equal(sameContentAudit?.before_json?.lifecycle, "canvas_artifact");
+      assert.equal(sameContentAudit?.after_json.lifecycle, "project_reusable");
+      assert.ok(notifyEvents.filter((e) => e.signal === "asset_published").length >= 1, "同内容提升必须补发 asset_published");
+      const snapAfterSamePromote = await readProjectAutopilotSnapshot(sql, isoProjectId);
+      assert.notEqual(snapAfterSamePromote?.stateFingerprint, snapAfterCanvasArtifact?.stateFingerprint);
+      const summaryAfterPromote = await buildBoundedProjectSummary(sql, snapAfterSamePromote!);
+      assert.equal((summaryAfterPromote.active_shared_assets as Array<unknown>).length, 1);
+      const waitingAfter = (summaryAfterPromote.waiting_human_tasks as Array<Record<string, unknown>>)[0];
+      assert.equal(waitingAfter?.has_unbound_project_assets, true);
+      assert.equal(waitingAfter?.self_heal_eligible, true);
+
+      // 4) PATCH 仅改元数据提升与 POST /promote 提升均须补发 asset_published 并更新指纹
+      const isoArtifact2 = await isoPublisher(
+        {
+          scope: "project",
+          key: "tmp/iso-patch-promote.txt",
+          content_type: "text/plain",
+          source_path: "/workspace/iso-2.txt",
+        },
+        randomUUID(),
+        async () => Buffer.from("iso-patch-promote-bytes"),
+      );
+      await waitNotify();
+      const countBeforePatchPromote = notifyEvents.filter((e) => e.signal === "asset_published").length;
+      const detail2 = (await app.inject({
+        method: "GET",
+        url: `/shared-assets/${isoArtifact2.asset.id}`,
+        headers: isoHeaders,
+      })).json();
+      const patchPromote2 = await app.inject({
+        method: "PATCH",
+        url: `/shared-assets/${isoArtifact2.asset.id}`,
+        headers: isoHeaders,
+        payload: {
+          expected_version: detail2.current_version,
+          expected_metadata_etag: detail2.metadata_etag,
+          lifecycle: "project_reusable",
+        },
+      });
+      assert.equal(patchPromote2.statusCode, 200, patchPromote2.body);
+      await waitNotify();
+      assert.ok(notifyEvents.filter((e) => e.signal === "asset_published").length > countBeforePatchPromote, "PATCH 提升必须补发 asset_published");
+      const snapAfterPatchPromote = await readProjectAutopilotSnapshot(sql, isoProjectId);
+      assert.notEqual(snapAfterPatchPromote?.stateFingerprint, snapAfterSamePromote?.stateFingerprint);
+
+      const isoArtifact3 = await isoPublisher(
+        {
+          scope: "project",
+          key: "tmp/iso-post-promote.txt",
+          content_type: "text/plain",
+          source_path: "/workspace/iso-3.txt",
+        },
+        randomUUID(),
+        async () => Buffer.from("iso-post-promote-bytes"),
+      );
+      await waitNotify();
+      const countBeforePostPromote = notifyEvents.filter((e) => e.signal === "asset_published").length;
+      const postPromote3 = await app.inject({
+        method: "POST",
+        url: `/shared-assets/${isoArtifact3.asset.id}/promote`,
+        headers: isoHeaders,
+      });
+      assert.equal(postPromote3.statusCode, 200, postPromote3.body);
+      await waitNotify();
+      assert.ok(notifyEvents.filter((e) => e.signal === "asset_published").length > countBeforePostPromote, "POST /promote 提升必须补发 asset_published");
+      const snapAfterPostPromote = await readProjectAutopilotSnapshot(sql, isoProjectId);
+      assert.notEqual(snapAfterPostPromote?.stateFingerprint, snapAfterPatchPromote?.stateFingerprint);
+    } finally {
+      await sub.unlisten();
+      await listener.end({ timeout: 2 });
+    }
   },
 );
