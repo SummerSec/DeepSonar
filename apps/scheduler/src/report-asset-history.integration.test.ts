@@ -204,7 +204,7 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
   await t.test("单项报告按自己的读取权限复查原件，旧报告不补猜", async () => {
     const finding = randomUUID();
     await sql`INSERT INTO findings(id,project_id,job_id,fingerprint,title,severity,verify_status)
-      VALUES (${finding},${project},${job},'sample','单项记录','low','confirmed')`;
+      VALUES (${finding},${project},${job},'sample','单项记录','medium','confirmed')`;
     await sql`INSERT INTO finding_verification_rounds(finding_id,attempt,status,proposed_verdict,final_outcome,finished_at)
       VALUES (${finding},1,'confirmed','confirmed','confirmed',now())`;
     await recordCanvasDelivered(aV2VersionId, aV2Sha);
