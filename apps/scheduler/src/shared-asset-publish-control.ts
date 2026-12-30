@@ -148,3 +148,66 @@ export function createSharedAssetPublisher(scope: {
 function canonicalAssetIdentity(kind: "project" | "finding", projectId: string, findingId: string | null, key: string): string {
   return JSON.stringify([kind, projectId.toLowerCase(), kind === "finding" ? findingId?.toLowerCase() : null, key]);
 }
+
+const SHARED_ASSET_RETRYABLE_ERROR_CODES = new Set([
+  "asset_file_too_large",
+  "asset_quota_exceeded",
+  "asset_scope_forbidden",
+  "asset_project_required",
+  "asset_finding_required",
+  "asset_finding_not_in_project",
+  "asset_content_type_not_allowed",
+  "invalid_asset_key",
+  "invalid_asset_content_type",
+  "invalid_asset_lifecycle",
+  "invalid_asset_role",
+  "invalid_asset_domain_tags",
+  "asset_platform_lifecycle_forbidden",
+  "asset_source_canvas_required",
+  "asset_source_canvas_not_in_project",
+  "asset_lifecycle_downgrade_forbidden",
+  "immutable_asset_key_exists",
+  "asset_content_version_exists",
+  "shared_asset_path_conflict",
+]);
+const SHARED_ASSET_UNIQUE_CONSTRAINTS = new Set([
+  "shared_asset_versions_asset_id_content_sha256_key",
+  "shared_asset_versions_asset_id_version_key",
+  "shared_assets_active_platform_key_uniq",
+  "shared_assets_active_project_key_uniq",
+  "shared_assets_active_finding_key_uniq",
+]);
+
+function invalidPublishPayload(message: string, path?: string): ControlInputError {
+  return new ControlInputError(controlInputCodeForOperation("publish_shared_asset"), message, path);
+}
+
+/** source_path 读取失败统一返回固定文案，避免把沙箱路径或底层错误回显给 Agent。 */
+export function sharedAssetSourceReadControlError(_error: unknown): ControlInputError {
+  return invalidPublishPayload(
+    "无法读取 source_path。请确认文件位于 /workspace 下、是普通工作文件且未超过配额，修正后重试。",
+    "source_path",
+  );
+}
+
+/** 将已知共享资产输入冲突转换为可重试控制错误，未知故障保持 fail closed。 */
+export function sharedAssetPublishControlError(error: unknown): ControlInputError | null {
+  const record = error && typeof error === "object" ? (error as { code?: unknown; constraint?: unknown }) : undefined;
+  if (record?.code === "23505" && typeof record.constraint === "string" && SHARED_ASSET_UNIQUE_CONSTRAINTS.has(record.constraint)) {
+    return invalidPublishPayload(
+      "共享资产 key 或内容版本已存在，请修改 key 或提交不同内容后重试。",
+      "key",
+    );
+  }
+  const detail = error instanceof Error ? error.message : String(error);
+  const errorCode = detail.split(":", 1)[0];
+  if (!SHARED_ASSET_RETRYABLE_ERROR_CODES.has(errorCode)) return null;
+  const path = detail.includes("source_canvas") ? "source_canvas_id"
+    : detail.includes("lifecycle") ? "lifecycle"
+      : detail.includes("domain_tags") ? "tags"
+        : detail.includes("invalid_asset_role") ? "role"
+          : detail.includes("content_type") ? "content_type"
+            : detail.includes("key") || detail.includes("exists") || detail.includes("path_conflict") ? "key"
+              : detail.includes("source") ? "source_path" : undefined;
+  return invalidPublishPayload(detail, path);
+}

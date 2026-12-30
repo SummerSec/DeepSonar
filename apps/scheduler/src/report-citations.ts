@@ -2,7 +2,12 @@ import type { ReportCitations } from "@deepsonar/shared-types";
 import { ControlInputError } from "./control-input.js";
 import type { sql } from "./db.js";
 import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
-import { hydrateSnapshotSharedAssets } from "./domains/shared-assets/frozen-catalog-store.js";
+import {
+  buildCompactSnapshotSharedAssets,
+  computeFrozenCatalogRevision,
+  hydrateSnapshotSharedAssets,
+  upsertSharedAssetFrozenCatalog,
+} from "./domains/shared-assets/frozen-catalog-store.js";
 import type { SharedAssetSelection } from "./domains/shared-assets/index.js";
 import { SHARED_ASSET_DELIVER_EFFECT_KIND } from "./domains/shared-assets/on-demand-delivery.js";
 import { readFrozenReportInput } from "./report-input.js";
@@ -234,6 +239,47 @@ export function alignReportSnapshotInitialDelivery(
       ? {
           shared_assets_policy: {
             ...snapshot.shared_assets_policy,
+            initial_delivery_version_ids: alignedVersionIds,
+          },
+        }
+      : {}),
+  };
+}
+
+export async function alignFrozenReportCatalogSnapshot<T extends AgentRuntimeSnapshot>(
+  db: typeof sql,
+  projectId: string,
+  runtimeSnapshot: T,
+  candidateAssets: readonly SharedAssetSelection[],
+  reportInputJson: string,
+): Promise<T> {
+  if (candidateAssets.length === 0) return runtimeSnapshot;
+  const { alignedCandidates, alignedVersionIds } = alignReportCandidatesInitialDelivery(candidateAssets, reportInputJson);
+  const unchanged = alignedCandidates.every((aligned, idx) => {
+    const orig = candidateAssets[idx];
+    return Boolean(orig)
+      && Boolean(aligned.initial_delivery) === Boolean(orig.initial_delivery)
+      && (aligned.delivery_mode ?? "candidate") === (orig.delivery_mode ?? "candidate");
+  });
+  if (unchanged) return runtimeSnapshot;
+  const baseRevision = runtimeSnapshot.shared_assets_revision ?? "";
+  const effectiveRevision = baseRevision
+    ? computeFrozenCatalogRevision(baseRevision, alignedCandidates)
+    : baseRevision;
+  if (effectiveRevision) {
+    await upsertSharedAssetFrozenCatalog(db, projectId, effectiveRevision, alignedCandidates);
+  }
+  const { compactAssets, catalogRef, catalogSummary } = buildCompactSnapshotSharedAssets(alignedCandidates, effectiveRevision);
+  return {
+    ...runtimeSnapshot,
+    shared_assets: compactAssets,
+    shared_assets_revision: effectiveRevision || null,
+    shared_assets_catalog_ref: catalogRef,
+    shared_assets_catalog_summary: catalogSummary,
+    ...(runtimeSnapshot.shared_assets_policy
+      ? {
+          shared_assets_policy: {
+            ...runtimeSnapshot.shared_assets_policy,
             initial_delivery_version_ids: alignedVersionIds,
           },
         }
