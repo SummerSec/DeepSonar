@@ -2,10 +2,35 @@
 
 # OpenSandbox 升级与恢复边界
 
-> 状态：**源码已升级，受管资源声明预检、provision 失败诊断与 CI 日志分类已接入。当前默认 Server 见 [1.3.1 升级与端口冲突验收](#server-131-升级与-linux-宿主端口冲突验收1645)，SDK/execd 见 [1.3.0 兼容性验收](#正式版-130-兼容性验收1485)，后续成组同步升级约束见 [#1693](#后续成组同步升级约束1693)。** 历史验收、逐容器执行、远端、在线服务和原生平台的证据分别记录，不能据此推断现场故障原因。
-> 同步日期：2026-12-25
+> 状态：**源码已升级，受管资源声明预检、provision 失败诊断与 CI 日志分类已接入。当前全部 OpenSandbox 上游组件已成组同步至 `1.3.2`，见 [全组件 1.3.2 成组同步升级与验收](#全组件-132-成组同步升级与验收1693)；历史记录见 [1.3.1 升级与端口冲突验收](#server-131-升级与-linux-宿主端口冲突验收1645) 与 [1.3.0 兼容性验收](#正式版-130-兼容性验收1485)。** 历史验收、逐容器执行、远端、在线服务和原生平台的证据分别记录，不能据此推断现场故障原因。
+> 同步日期：2026-12-30
 
-**验证基线**：2026-11-01 的集成工作树，不代表已发布或已在原生平台验证的部署。升级涉及 [IR-001](architecture/01-system-specification.md#ir-001-scheduler-runtime-adapter-与-model-gateway) 和 [IR-003](architecture/01-system-specification.md#ir-003-opensandbox-与-worker-node)，不改变 Scheduler 的恢复职责或执行权限。参见[运行时视图](architecture/06-runtime-view.md)、[部署视图](architecture/07-deployment-view.md)和[安全视图](architecture/10-security-and-trust-boundaries.md)。
+**验证基线**：2026-11-01 的集成工作树（历史段），`1.3.2` 成组同步升级记录见下文（`2026-12-30`），不代表已发布或已在原生平台验证的部署。升级涉及 [IR-001](architecture/01-system-specification.md#ir-001-scheduler-runtime-adapter-与-model-gateway) 和 [IR-003](architecture/01-system-specification.md#ir-003-opensandbox-与-worker-node)，不改变 Scheduler 的恢复职责或执行权限。参见[运行时视图](architecture/06-runtime-view.md)、[部署视图](architecture/07-deployment-view.md)和[安全视图](architecture/10-security-and-trust-boundaries.md)。
+
+## 全组件 1.3.2 成组同步升级与验收（#1693）
+
+本单依据[官方 release-1.3.2 发布清单](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.3.2/docs/releases/1.3.2.yaml)（发布时间 `2026-12-30T05:53:12Z`，`gitCommit` `5a15f6d21dc4d1444f729fe10cd76146b1ba689f`，已包含纯 IPv4 宿主机修复提交 `0b51b7509e`），将 SDK、Docker Server、外置 Kubernetes Server、`execd` 与自定义 `deepsonar-egress` 基底全部成组同步至 `1.3.2`，并移除 [`opensandbox-version.ts`](../packages/runtime-sandbox/src/opensandbox-version.ts) 中 `#1645` 冻结的过渡分裂基线。
+
+**已验证镜像摘要与依赖**（五项上游组件与定制 Egress 镜像均按不可变 digest 锁定）：
+
+| 组件 | 引用 / 多架构 OCI 索引摘要 | `linux/amd64` manifest 摘要 | `linux/arm64` manifest 摘要 |
+| --- | --- | --- | --- |
+| SDK（npm） | `@alibaba-group/opensandbox@1.3.2`（锁文件新增 `jose@5.10.0`） | — | — |
+| Docker / 外置 K8s Server | `docker.io/opensandbox/server@sha256:cff8e19f0c7ecc9af5e483fc913b311a238b907b5ff567f1a43a59bf84b4f4d9` | `sha256:f51989d52bf55b4546c548986bf0e29d660b5a84fd108d42406a093428e2aa5f` | `sha256:98f64b27d3bfe3c0f2c6b1fc6cd0f419c90023c718e719da6745152e50167520` |
+| `execd` | `docker.io/opensandbox/execd@sha256:4272b5446dc12cf8a8911bc0cd9a412fe2b167bf57f3bfec6bb188f132b50d5e` | `sha256:24e27512cd4967c3f4f4da75497f0f58eba4f19239f1d83747c1c031375c2392` | `sha256:bd5a85e51cc4335ea8b353456ff82632c6cb9dfa623134bae85fbc4053f63aed` |
+| `egress` 官方上游基底（`FROM`） | `docker.io/opensandbox/egress@sha256:7fb5d003d625bf2c6958c27a634ce4a958a3f330d62ff0d40028fec35d64e7dc` | `sha256:2aa390dc6ef791447255bea1c401c65d90a0bf59a9f492a1049df7a40e9aff10` | `sha256:5fc31c26df9bbe4877e02940df98f130de0d3e095836c24849015dde122daa94` |
+| 定制 `deepsonar-egress`（[构建 52698888723](https://github.com/SummerSec/DeepSonar/actions/runs/52698888723)） | `ghcr.io/summersec/deepsonar-egress@sha256:c540e0ee555c60129be9d5ef5c6c905ec64eb931ee207d21cba2ba8724d1a71f` | `sha256:43db4ff90c2900b856cdf647e42d92fdee49553c4e9ce17c6043e254c80ee222` | `sha256:8da5ae3e8e05a9b85414ae06450c532ce655ff1aadd638e7a5f6114d140f7a87` |
+
+**变更要点与兼容垫片保留结论**：
+
+- **Egress 构建层适配**：上游 `opensandbox/egress` `1.3.2` 在镜像构建末尾移除了 `python3-pip`，[Dockerfile.opensandbox-egress](../deploy/Dockerfile.opensandbox-egress) 在 `--require-hashes` wheel 安装 `RUN` 层内临时安装并在同层清理 `python3-pip`。上游 `requirements-mitmproxy.txt` 仍固定 `mitmproxy==11.0.2`、`h2==4.1.0`、`hyperframe==6.0.1`（CPython 3.10/3.11），`requirements-egress-extra.txt` 维持现有版本（未顺带升级 `curl-cffi`）。
+- **#1691 / #1692 垫片保留**：上游 `1.3.2` 的 `networking.py` 已在 `create_container` 与 `sidecar_container.start()` 捕获不支持的 IPv6 sysctl 错误并去掉 `sysctls` 重试；但 [ipv6_support.py](../deploy/opensandbox/ipv6_support.py) 仍承载 `#1833` 的 `put_archive` tar 尾部补零裁剪垫片、`#1994` 的 Podman `kill` 409 兼容垫片与纯 IPv4 内核校验（`ipv6-pinned.test.py` 回归覆盖），[redirect.py](../deploy/opensandbox/egress/redirect.py) 仍保护纯 IPv4 下的 `ip6tables` / `nft` 重定向跳过逻辑，因此本单保留上述两个垫片。
+- **守卫收敛**：[`opensandbox-version.ts`](../packages/runtime-sandbox/src/opensandbox-version.ts) 移除 `FROZEN_ISSUE_1645_SPLIT` 与 `{ aligned: false; frozenBaseline: "issue-1645" }` 返回分支，并新增 `RETIRED_UPSTREAM_DIGESTS` 防止在统一新版本下残留 `1.3.0` / `1.3.1` 历史摘要。
+
+**验证与未验证边界**：
+
+- **已核实范围**：官方 `release-1.3.2` BOM、Docker Hub 多架构摘要、GHCR `deepsonar-egress` 多架构索引及构建 [52698888723](https://github.com/SummerSec/DeepSonar/actions/runs/52698888723) 已核实；三份部署 TOML 与四份测试夹具已同步为新 `execd` 与 `deepsonar-egress` 摘要；四份 Compose 文件共 7 处 Server 引用已统一为 `1.3.2`。[`platform-upgrade-opensandbox.integration.test.mjs`](../deploy/platform-upgrade-opensandbox.integration.test.mjs) 已新增 `main 1.3.1`（旧 `execd` 与 `egress`）→ `1.3.2` 三项真实锁定镜像 → 分阶段回退 `main 1.3.1` 非空 SQLite 卷用例，并在 `gate-db-core`（`linux/amd64`）执行；Linux CI 门禁以 PR `#2005` 最终 head SHA 的 GitHub Actions 结果为准。
+- **未验证范围**：`linux/arm64` 非空 SQLite 卷升级与回退、独立双架构纯 IPv4 宿主对照矩阵、Kubernetes / Kata 实机集群、Windows、Podman 实机、生产部署及真实模型试验均未在本单实测；`#1693` 保持开放跟踪剩余验收，不得据此推断生产或外部平台已通过验证。
 
 ## Server 1.3.1 升级与 Linux 宿主端口冲突验收（#1645）
 
@@ -34,11 +59,11 @@
 
 ### 后续成组同步升级约束（#1693）
 
-`#1645` 造成的「Docker Server `1.3.1` + SDK / 外置 K8s Server / `execd` / `deepsonar-egress` 基底 `1.3.0`」分裂已被冻结为一次性过渡基线，由 [`opensandbox-version.ts`](../packages/runtime-sandbox/src/opensandbox-version.ts) 的 `assertOpenSandboxUpstreamVersionsAligned` 与 [`opensandbox-deploy.test.ts`](../packages/runtime-sandbox/src/opensandbox-deploy.test.ts)（接入 `pnpm ci:unit:runtime-sandbox`）强制守卫：
+`#1693` 已将 SDK、Docker Server、外置 K8s Server、`execd` 与 `deepsonar-egress` 基底全部成组同步至官方 `1.3.2` 并移除 `#1645` 冻结过渡基线。由 [`opensandbox-version.ts`](../packages/runtime-sandbox/src/opensandbox-version.ts) 的 `assertOpenSandboxUpstreamVersionsAligned` 与 [`opensandbox-deploy.test.ts`](../packages/runtime-sandbox/src/opensandbox-deploy.test.ts)（接入 `pnpm ci:unit:runtime-sandbox`）继续强制执行全五项对齐：
 
-- **禁止再次单升单个上游组件**：只要后续改动触及 SDK、Docker Server、外置 K8s Server、`execd` 或 `deploy/Dockerfile.opensandbox-egress` 的 `FROM` 基底（`OPENSANDBOX_EGRESS_BASE_IMAGE`）中的任意一项，CI 门禁即要求全部五项同步升级到同一官方 BOM 版本，并拒绝在统一新版下继续引用 `1.3.0` 旧摘要或让 Docker 与 K8s Server 摘要漂移。仅更新 `deepsonar-egress` 自研审计层而未改 `FROM` 基底的改动不受阻断。
-- **下一轮统一升级触发点**：等待上游 `opensandbox-group/OpenSandbox` 发布包含纯 IPv4 宿主机修复提交 `0b51b7509e` 的正式版与官方 BOM 后，按 `#1693` 一次性成组升级全部组件、重构建并验收集成后的 `deepsonar-egress`，并删除 `opensandbox-version.ts` 中的 `#1645` 冻结过渡基线。
-- **维护升级控制器前置能力**：[`platform-upgrade-opensandbox.mjs`](../deploy/platform-upgrade-opensandbox.mjs)、[`platform-upgrade-maintenance-host.mjs`](../deploy/platform-upgrade-maintenance-host.mjs) 与 [`platform-upgrade-nodes.mjs`](../deploy/platform-upgrade-nodes.mjs) 已同步覆盖 `OPENSANDBOX_SERVER_IMAGE`、`[runtime].execd_image`（`OPENSANDBOX_EXECD_IMAGE`）与 `[egress].image`（`OPENSANDBOX_EGRESS_IMAGE`）的本地及远程 Worker 预拉、配置改写、容器内实时校验与逐字节回滚，后续执行 `#1693` 成组升级不再遗留旧版 `execd` 或触发配置漂移阻断。
+- **禁止再次单升单个上游组件**：只要后续改动触及 SDK、Docker Server、外置 K8s Server、`execd` 或 `deploy/Dockerfile.opensandbox-egress` 的 `FROM` 基底（`OPENSANDBOX_EGRESS_BASE_IMAGE`）中的任意一项，CI 门禁即要求全部五项同步升级到同一官方 BOM 版本，并拒绝在统一新版下继续引用 `1.3.0` / `1.3.1` 历史摘要（`RETIRED_UPSTREAM_DIGESTS`）或让 Docker 与 K8s Server 摘要漂移。仅更新 `deepsonar-egress` 自研审计层而未改 `FROM` 基底的改动不受阻断。
+- **后续升级前置**：后续升级上游 `OpenSandbox` 新正式版时，继续按官方 BOM 一次性成组升级全部组件、重构建并验收集成后的 `deepsonar-egress`，并在必要时扩充 `RETIRED_UPSTREAM_DIGESTS`。
+- **维护升级控制器前置能力**：[`platform-upgrade-opensandbox.mjs`](../deploy/platform-upgrade-opensandbox.mjs)、[`platform-upgrade-maintenance-host.mjs`](../deploy/platform-upgrade-maintenance-host.mjs) 与 [`platform-upgrade-nodes.mjs`](../deploy/platform-upgrade-nodes.mjs) 已同步覆盖 `OPENSANDBOX_SERVER_IMAGE`、`[runtime].execd_image`（`OPENSANDBOX_EXECD_IMAGE`）与 `[egress].image`（`OPENSANDBOX_EGRESS_IMAGE`）的本地及远程 Worker 预拉、配置改写、容器内实时校验与逐字节回滚。
 
 ### 维护升级中的 OpenSandbox Server 自动同步与回滚
 

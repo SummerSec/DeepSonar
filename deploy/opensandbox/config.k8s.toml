@@ -16,7 +16,7 @@ level = "INFO"
 [runtime]
 execd_run_as_init = false
 type = "kubernetes"
-execd_image = "docker.io/opensandbox/execd@sha256:98b148fd299dd1b806692a9fcedc489e6ce1eaf69bf6e55d41b79cf4f6a52167"
+execd_image = "docker.io/opensandbox/execd@sha256:4272b5446dc12cf8a8911bc0cd9a412fe2b167bf57f3bfec6bb188f132b50d5e"
 
 [secure_runtime]
 type = "kata"
@@ -37,7 +37,7 @@ snapshot_create_timeout_seconds = 900
 mode = "direct"
 
 [egress]
-image = "ghcr.io/summersec/deepsonar-egress@sha256:b1a6e327dbafc0ea42679d7fc350e0c1ec95fcb6218d5d6ba410b8889cb8e50b"
+image = "ghcr.io/summersec/deepsonar-egress@sha256:c540e0ee555c60129be9d5ef5c6c905ec64eb931ee207d21cba2ba8724d1a71f"
 mode = "dns"
 disable_ipv6 = true
 readiness_timeout_seconds = 60.0
