@@ -144,7 +144,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   publish_shared_asset: {
     summary: "Publish a shared asset proposal",
-    description: "Submit a shared asset proposal (with optional summary, labels, lifecycle, role, and domain tags) for Scheduler validation and persistence. Agent publishes inside a canvas default to lifecycle=canvas_artifact; set project_reusable only for cross-canvas reusable artifacts.",
+    description: "Submit a shared asset proposal (with optional summary, labels, lifecycle, role, and domain tags) for Scheduler validation and persistence. Only scope=project publishes inside a canvas default to lifecycle=canvas_artifact; scope=finding and scope=platform forbid canvas_artifact and persist as project_reusable.",
     readOnly: false,
     eventType: "shared_asset_publish",
   },

@@ -239,8 +239,17 @@ export const AGENT_OPERATION_NEXT_ACTION_NOTES: Readonly<Record<string, Operatio
       : "已获取覆盖前沿状态；优先推进尚未覆盖的分析范围并收集可核查证据。",
   upsert_coverage_items: (ctx) =>
     `覆盖前沿已更新（不替代独立 Verify 与完成门）；继续推进剩余范围并按需提交 emit_fact / emit_finding，${doneHint(ctx)}`,
-  publish_shared_asset: (ctx) =>
-    `共享资产发布提案已接纳（画布内默认 lifecycle=canvas_artifact；跨画布复用请显式传 lifecycle=project_reusable）；继续执行剩余检查，${doneHint(ctx)}`,
+  publish_shared_asset: (ctx) => {
+    const lifecycle = ctx.body.lifecycle === "project_reusable"
+      ? "project_reusable"
+      : ctx.body.lifecycle === "canvas_artifact"
+        ? "canvas_artifact"
+        : null;
+    const lifecycleNote = lifecycle
+      ? `（lifecycle=${lifecycle}）`
+      : "（仅 scope=project 且画布内发布默认 lifecycle=canvas_artifact；finding 与 platform 恒为 project_reusable）";
+    return `共享资产发布提案已接纳${lifecycleNote}；继续执行剩余检查，${doneHint(ctx)}`;
+  },
   list_workspace_snapshots: (ctx) =>
     `已读取当前画布活跃工作区快照摘要（仅作只读工作上下文，不构成 Fact/Finding）；可将其 snapshot_id / content_sha256 用于 Hub 派发冻结挂载，${doneHint(ctx)}`,
   publish_workspace_snapshot: (ctx) =>

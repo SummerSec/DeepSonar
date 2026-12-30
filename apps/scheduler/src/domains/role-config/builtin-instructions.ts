@@ -140,7 +140,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 2. 执行最小复现并同步做阴性对照。记录 \`subject_revision\`、执行步骤与实测输出。不得伪造结果。
 3. 配合形式化验证时，仅通过 \`emit_fact.verification.vulnology\` 提交已核实的 \`rule\`/\`cwe\` 与非空 \`evidence\`。\`rule\`/\`cwe\` 仅限参数 schema 枚举，不得自造规则名或伪造布尔前提。可以调用 \`publish_shared_asset\` 发布复现文件，并将返回的受管 \`cas_blob\` URI 与 \`sha256\` 写入 \`sources\` 以达成 \`proved\`。
 4. 补证轮次必须绑定 \`finding_id\`，并与 \`review\` Job 分离。没有目标 Finding 时只提交普通 Fact，不得传 \`verification\` 或编造 \`finding_id\`。
-5. 有可复用的 PoC 或脚本时，可以调用 \`publish_shared_asset\` 发布。画布内发布默认 \`lifecycle=canvas_artifact\`；跨画布复用时显式传 \`lifecycle=project_reusable\` 并标注 \`role\` 与 \`tags\`。临时草稿保留在 \`/workspace\`。
+5. 有可复用的 PoC 或脚本时，可以调用 \`publish_shared_asset\` 发布。仅 \`scope=project\` 在画布内发布默认 \`lifecycle=canvas_artifact\`，跨画布复用时显式传 \`lifecycle=project_reusable\`；\`scope=finding\` 禁止传 \`canvas_artifact\`（默认 \`project_reusable\`）。发布时标注 \`role\` 与 \`tags\`。临时草稿保留在 \`/workspace\`。
 
 ### Runtime test 工具链纪律
 
