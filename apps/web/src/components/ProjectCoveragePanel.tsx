@@ -6,7 +6,7 @@ import {
   RotateCw,
   Search,
 } from "kubai-icons-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
 import {
   api,
@@ -45,18 +45,38 @@ const SURFACE_KIND_OPTIONS = (
   Object.entries(SURFACE_KIND_LABELS) as [CoverageSurfaceKind, string][]
 ).map(([value, label]) => ({ value, label }));
 
-function statusBadgeClass(status: CoverageItemStatus): string {
+function statusBadgeStyle(status: CoverageItemStatus): CSSProperties {
   switch (status) {
     case "tested":
-      return "bg-emerald-500/10 text-emerald-700 ring-1 ring-emerald-500/25 dark:text-emerald-300";
+      return {
+        color: "var(--badge-success)",
+        background: "color-mix(in srgb, var(--badge-success) 14%, transparent)",
+        borderColor: "color-mix(in srgb, var(--badge-success) 32%, transparent)",
+      };
     case "in_progress":
-      return "bg-sky-500/10 text-sky-700 ring-1 ring-sky-500/25 dark:text-sky-300";
+      return {
+        color: "var(--badge-running)",
+        background: "color-mix(in srgb, var(--badge-running) 14%, transparent)",
+        borderColor: "color-mix(in srgb, var(--badge-running) 32%, transparent)",
+      };
     case "blocked":
-      return "bg-amber-500/10 text-amber-700 ring-1 ring-amber-500/25 dark:text-amber-300";
+      return {
+        color: "var(--badge-warn)",
+        background: "color-mix(in srgb, var(--badge-warn) 14%, transparent)",
+        borderColor: "color-mix(in srgb, var(--badge-warn) 32%, transparent)",
+      };
     case "ruled_out":
-      return "bg-[var(--surface-hover)] text-[var(--muted)] ring-1 ring-[var(--line)]";
+      return {
+        color: "var(--muted)",
+        background: "var(--surface-hover)",
+        borderColor: "var(--line)",
+      };
     case "untested":
-      return "bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/25 dark:text-rose-300";
+      return {
+        color: "var(--badge-failed)",
+        background: "color-mix(in srgb, var(--badge-failed) 14%, transparent)",
+        borderColor: "color-mix(in srgb, var(--badge-failed) 32%, transparent)",
+      };
     default: {
       const _exhaustive: never = status;
       return _exhaustive;
@@ -70,15 +90,6 @@ function isAccessDeniedError(error: unknown): boolean {
   return status === 401 || status === 403;
 }
 
-const EMPTY_SUMMARY: ProjectCoverageCounts = {
-  untested: 0,
-  in_progress: 0,
-  tested: 0,
-  blocked: 0,
-  ruled_out: 0,
-  total: 0,
-};
-
 export interface ProjectCoveragePanelProps {
   projectId: string;
 }
@@ -91,9 +102,9 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
   const [offset, setOffset] = useState(0);
 
   const [items, setItems] = useState<ProjectCoverageItem[]>([]);
-  const [summary, setSummary] = useState<ProjectCoverageCounts>(EMPTY_SUMMARY);
+  const [summary, setSummary] = useState<ProjectCoverageCounts | null>(null);
   const [dedupeHints, setDedupeHints] = useState<ProjectCoverageDedupeHint[]>([]);
-  const [filteredTotal, setFilteredTotal] = useState(0);
+  const [filteredTotal, setFilteredTotal] = useState<number | null>(null);
   const [hasMore, setHasMore] = useState(false);
 
   const [loading, setLoading] = useState(true);
@@ -131,6 +142,13 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
       )
       .then((res) => {
         if (controller.signal.aborted) return;
+        if (res.filtered_total > 0 && res.items.length === 0 && offset > 0) {
+          const lastOffset = Math.max(0, Math.floor((res.filtered_total - 1) / PAGE_LIMIT) * PAGE_LIMIT);
+          if (lastOffset !== offset) {
+            setOffset(lastOffset);
+            return;
+          }
+        }
         setAccessDenied(false);
         setItems(res.items);
         setSummary(res.summary);
@@ -143,9 +161,9 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
         if (isAccessDeniedError(err)) {
           setAccessDenied(true);
           setItems([]);
-          setSummary(EMPTY_SUMMARY);
+          setSummary(null);
           setDedupeHints([]);
-          setFilteredTotal(0);
+          setFilteredTotal(null);
           setHasMore(false);
           setError(null);
           return;
@@ -168,52 +186,69 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
     );
   }
 
-  const statItems: Array<{ key: CoverageItemStatus; label: string; value: number }> = [
-    { key: "in_progress", label: STATUS_LABELS.in_progress, value: summary.in_progress },
-    { key: "untested", label: STATUS_LABELS.untested, value: summary.untested },
-    { key: "blocked", label: STATUS_LABELS.blocked, value: summary.blocked },
-    { key: "tested", label: STATUS_LABELS.tested, value: summary.tested },
-    { key: "ruled_out", label: STATUS_LABELS.ruled_out, value: summary.ruled_out },
-  ];
+  const statItems: Array<{ key: CoverageItemStatus; label: string; value: number }> = summary
+    ? [
+      { key: "in_progress", label: STATUS_LABELS.in_progress, value: summary.in_progress },
+      { key: "untested", label: STATUS_LABELS.untested, value: summary.untested },
+      { key: "blocked", label: STATUS_LABELS.blocked, value: summary.blocked },
+      { key: "tested", label: STATUS_LABELS.tested, value: summary.tested },
+      { key: "ruled_out", label: STATUS_LABELS.ruled_out, value: summary.ruled_out },
+    ]
+    : [];
+
+  const filterSummary = summary === null
+    ? (error ? "加载失败" : "正在加载…")
+    : `当前筛选 ${filteredTotal ?? 0} / 全项目 ${summary.total}`;
 
   return (
     <div className="space-y-4">
-      <div className="rounded-2xl bg-[var(--surface)] p-4 ring-1 ring-[var(--line)]">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="text-[12px] font-medium text-[var(--text-strong)]">
-            全项目覆盖汇总（共 {summary.total} 项）
-          </div>
-          <div className="text-[12px] text-[var(--muted)]">
-            当前筛选：{filteredTotal} 项
-          </div>
-        </div>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-          {statItems.map((stat) => (
-            <div
-              key={stat.key}
-              className="rounded-xl bg-[var(--bg)] px-3 py-2.5 ring-1 ring-[var(--line)]"
-            >
-              <div className="text-[11px] text-[var(--muted)]">{stat.label}</div>
-              <div className="mt-1 text-[18px] font-semibold tabular-nums text-[var(--text-strong)]">
-                {stat.value}
-              </div>
+      {summary ? (
+        <div className="rounded-2xl bg-[var(--panel)] p-4 ring-1 ring-[var(--line)]">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[12px] font-medium text-[var(--text-strong)]">
+              全项目覆盖汇总（共 {summary.total} 项）
             </div>
-          ))}
+            <div className="text-[12px] text-[var(--muted)]">
+              当前筛选：{filteredTotal ?? 0} 项
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+            {statItems.map((stat) => (
+              <div
+                key={stat.key}
+                className="rounded-xl bg-[var(--bg)] px-3 py-2.5 ring-1 ring-[var(--line)]"
+              >
+                <div className="text-[11px] text-[var(--muted)]">{stat.label}</div>
+                <div className="mt-1 text-[18px] font-semibold tabular-nums text-[var(--text-strong)]">
+                  {stat.value}
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
-      </div>
+      ) : loading ? (
+        <div className="rounded-2xl bg-[var(--panel)] p-4 ring-1 ring-[var(--line)]" aria-busy="true">
+          <div className="mb-3 h-4 w-44 animate-pulse rounded bg-[var(--surface-hover)]" />
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+            {Array.from({ length: 5 }, (_, idx) => (
+              <div
+                key={idx}
+                className="h-16 animate-pulse rounded-xl bg-[var(--bg)] ring-1 ring-[var(--line)]"
+              />
+            ))}
+          </div>
+        </div>
+      ) : null}
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0 flex-1">
           <FilterBar
             label="筛选覆盖条目"
-            summary={
-              <span>
-                当前筛选 {filteredTotal} / 全项目 {summary.total}
-              </span>
-            }
+            summary={<span>{filterSummary}</span>}
             onClear={hasFilters ? clearFilters : undefined}
           >
-            <div className="w-36">
+            <label className="filter-control">
+              <span>覆盖状态</span>
               <SearchableSelect
                 ariaLabel="覆盖状态"
                 placeholder="全部状态"
@@ -226,8 +261,9 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
                 searchable={false}
                 clearable
               />
-            </div>
-            <div className="w-36">
+            </label>
+            <label className="filter-control">
+              <span>暴露面类型</span>
               <SearchableSelect
                 ariaLabel="暴露面类型"
                 placeholder="全部类型"
@@ -240,43 +276,68 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
                 searchable={false}
                 clearable
               />
-            </div>
+            </label>
             <form
-              className="flex items-center gap-1.5"
+              className="filter-control"
               onSubmit={(e) => {
                 e.preventDefault();
                 setAppliedQuery(queryInput);
                 setOffset(0);
               }}
             >
-              <div className="relative">
-                <Search
-                  size={13}
-                  trigger="none"
-                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--muted)]"
-                />
-                <input
-                  type="search"
-                  aria-label="搜索覆盖键或标题"
-                  value={queryInput}
-                  onChange={(e) => setQueryInput(e.target.value)}
-                  placeholder="搜索键名或标题"
-                  className="w-52 rounded-lg bg-[var(--bg)] py-1.5 pl-8 pr-2.5 text-[12px] text-[var(--text)] ring-1 ring-[var(--line)] outline-none focus:ring-[var(--accent)]"
-                />
+              <span>搜索</span>
+              <div className="flex items-center gap-1.5">
+                <div className="relative min-w-0 flex-1">
+                  <Search
+                    size={14}
+                    trigger="none"
+                    className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--muted)]"
+                  />
+                  <input
+                    type="search"
+                    aria-label="搜索覆盖键或标题"
+                    value={queryInput}
+                    onChange={(e) => setQueryInput(e.target.value)}
+                    placeholder="搜索键名或标题"
+                    style={{ paddingLeft: "2.25rem" }}
+                    className="min-h-[44px] w-full rounded-xl bg-[var(--surface-control)] pr-3 text-[13px] text-[var(--text-strong)] outline-none"
+                  />
+                </div>
+                <SecondaryButton type="submit" className="min-h-[44px] shrink-0">
+                  搜索
+                </SecondaryButton>
               </div>
-              <SecondaryButton type="submit">搜索</SecondaryButton>
             </form>
           </FilterBar>
         </div>
-        <SecondaryButton type="button" onClick={reload} disabled={loading}>
-          <RotateCw size={14} trigger="auto" />
-          刷新
-        </SecondaryButton>
+        <div className="mb-4 shrink-0">
+          <SecondaryButton type="button" className="min-h-[44px]" onClick={reload} disabled={loading}>
+            <RotateCw size={14} trigger="auto" />
+            刷新
+          </SecondaryButton>
+        </div>
       </div>
 
-      {loading ? (
+      {summary !== null && error && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[12px]"
+          style={{
+            background: "var(--toast-error-bg)",
+            color: "var(--toast-error-fg)",
+            borderColor: "var(--toast-error-border)",
+          }}
+        >
+          <span>刷新失败：{error}</span>
+          <SecondaryButton type="button" onClick={reload}>
+            重试
+          </SecondaryButton>
+        </div>
+      )}
+
+      {summary === null && loading ? (
         <PageSkeleton rows={4} />
-      ) : error ? (
+      ) : summary === null && error ? (
         <EmptyState
           title="项目覆盖面加载失败"
           hint={error}
@@ -286,9 +347,9 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
             </SecondaryButton>
           }
         />
-      ) : summary.total === 0 ? (
+      ) : summary !== null && summary.total === 0 ? (
         <EmptyState title="项目暂无覆盖记录" />
-      ) : filteredTotal === 0 ? (
+      ) : summary !== null && (filteredTotal ?? 0) === 0 ? (
         <EmptyState
           title="当前筛选无匹配记录"
           hint={`全项目共有 ${summary.total} 项覆盖记录。`}
@@ -299,7 +360,7 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
           }
         />
       ) : (
-        <div className="overflow-x-auto rounded-2xl bg-[var(--surface)] ring-1 ring-[var(--line)]">
+        <div className="overflow-x-auto rounded-2xl bg-[var(--panel)] ring-1 ring-[var(--line)]">
           <table className="w-full min-w-[720px] border-collapse text-left">
             <thead>
               <tr className="border-b border-[var(--line)] text-[11px] font-medium text-[var(--muted)]">
@@ -326,7 +387,8 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
                   </td>
                   <td className="px-4 py-3 align-top">
                     <span
-                      className={`inline-flex rounded-full px-2 py-0.5 text-[11px] ${statusBadgeClass(item.status)}`}
+                      className="inline-flex rounded-full border px-2 py-0.5 text-[11px]"
+                      style={statusBadgeStyle(item.status)}
                     >
                       {STATUS_LABELS[item.status]}
                     </span>
@@ -350,8 +412,8 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
         </div>
       )}
 
-      {!loading && !error && dedupeHints.length > 0 && (
-        <section className="rounded-2xl bg-[var(--surface)] p-4 ring-1 ring-[var(--line)]">
+      {summary !== null && dedupeHints.length > 0 && (
+        <section className="rounded-2xl bg-[var(--panel)] p-4 ring-1 ring-[var(--line)]">
           <h3 className="text-[13px] font-medium text-[var(--text-strong)]">
             跨任务重合提示（{dedupeHints.length}）
           </h3>
@@ -386,10 +448,10 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
         </section>
       )}
 
-      {!loading && !error && filteredTotal > PAGE_LIMIT && (
+      {summary !== null && (filteredTotal ?? 0) > PAGE_LIMIT && (
         <div className="flex items-center justify-between text-[12px] text-[var(--muted)]">
           <span>
-            第 {offset + 1}–{Math.min(offset + items.length, filteredTotal)} 条 / 共 {filteredTotal} 条
+            第 {offset + 1}–{Math.min(offset + items.length, filteredTotal ?? 0)} 条 / 共 {filteredTotal ?? 0} 条
           </span>
           <div className="flex items-center gap-2">
             <SecondaryButton

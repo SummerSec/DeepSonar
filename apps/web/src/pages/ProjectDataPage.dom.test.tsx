@@ -337,8 +337,9 @@ test("ProjectDataPage 快照视图 assets:write 支持归档与内联撤销", as
       revokeBtn.click();
     });
     await flush();
-    const input = container.querySelector<HTMLInputElement>('input[placeholder="撤销原因（可选）"]');
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="撤销原因"]');
     assert.ok(input);
+    assert.match(container.textContent ?? "", /操作不可恢复/);
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")?.set;
       setter?.call(input, "过期快照");
@@ -352,6 +353,311 @@ test("ProjectDataPage 快照视图 assets:write 支持归档与内联撤销", as
     await flush();
     assert.equal(revokeCalled, true);
     assert.deepEqual(revokeBody, { reason: "过期快照" });
+  } finally {
+    globalThis.fetch = originalFetch;
+    await cleanup();
+  }
+});
+
+test("ProjectDataPage 快照末页归档 21→20 后自动回退有效页（Barry04 回归）", async () => {
+  const initialPath = `/projects/${PROJECT_ID}/data?view=snapshots`;
+  const { container, root, cleanup } = await setupDom(initialPath);
+  const originalFetch = globalThis.fetch;
+  const makeItem = (idx: number) => ({
+    ...makeSnapshotResponse().items[0] as Record<string, unknown>,
+    id: `22222222-2222-4222-8222-${String(idx).padStart(12, "0")}`,
+    snapshot_version: idx + 1,
+    canvas_title: `快照任务-${idx + 1}`,
+  });
+  let totalActive = 21;
+  const requestedOffsets: number[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes("/api/auth/status")) {
+      return new Response(JSON.stringify({ auth_required: true, has_users: true, version: "0.11.2" }), { status: 200 });
+    }
+    if (url.includes("/api/auth/me")) {
+      return new Response(JSON.stringify({
+        auth_required: true,
+        authenticated: true,
+        actor: { type: "api_token", name: "snap-editor", role: "editor", scopes: ["assets:read", "assets:write"] },
+        user: null,
+      }), { status: 200 });
+    }
+    if (url.includes("/archive") && init?.method === "POST") {
+      totalActive = 20;
+      return new Response(JSON.stringify({ snapshot: makeItem(20), active_ref_count: 0 }), { status: 200 });
+    }
+    if (url.includes("/workspace-snapshots")) {
+      const parsed = new URL(url, "http://127.0.0.1");
+      const offset = Number(parsed.searchParams.get("offset") ?? "0");
+      requestedOffsets.push(offset);
+      const all = Array.from({ length: totalActive }, (_, i) => makeItem(i));
+      const slice = all.slice(offset, offset + 20);
+      return new Response(
+        JSON.stringify({
+          project_id: PROJECT_ID,
+          items: slice,
+          total: totalActive,
+          limit: 20,
+          offset,
+          has_more: offset + slice.length < totalActive,
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response(JSON.stringify({ items: [], result_revision: "r1" }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    await renderWorkbench(root, initialPath);
+    assert.match(container.textContent ?? "", /共 21 个快照/);
+    const nextBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("下一页"));
+    assert.ok(nextBtn);
+    await act(async () => {
+      nextBtn.click();
+    });
+    await flush();
+    assert.match(container.textContent ?? "", /快照任务-21/);
+
+    const archiveBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "归档");
+    assert.ok(archiveBtn);
+    await act(async () => {
+      archiveBtn.click();
+    });
+    await flush();
+
+    assert.ok(requestedOffsets.includes(20), "归档前须已访问第 2 页 offset=20");
+    assert.equal(requestedOffsets[requestedOffsets.length - 1], 0, "越界后须自动回退 offset=0 重拉");
+    const text = container.textContent ?? "";
+    assert.match(text, /共 20 个快照/);
+    assert.match(text, /快照任务-1/);
+    assert.doesNotMatch(text, /当前筛选无匹配快照/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await cleanup();
+  }
+});
+
+test("ProjectDataPage 撤权收起撤销确认区且切换项目重置筛选与页码", async () => {
+  const projectB = "99999999-9999-4999-8999-999999999999";
+  const initialPath = `/projects/${PROJECT_ID}/data?view=snapshots`;
+  const { container, root, cleanup } = await setupDom(initialPath);
+  const originalFetch = globalThis.fetch;
+  let allowWrite = true;
+  const projectRequests: Array<{ projectId: string; offset: number }> = [];
+
+  const authResponse = () => new Response(JSON.stringify({
+    auth_required: true,
+    authenticated: true,
+    actor: {
+      type: "api_token",
+      name: "dynamic-actor",
+      role: allowWrite ? "editor" : "viewer",
+      scopes: allowWrite ? ["assets:read", "assets:write"] : ["assets:read"],
+    },
+    user: null,
+  }), { status: 200 });
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/api/auth/status")) {
+      return new Response(JSON.stringify({ auth_required: true, has_users: true, version: "0.11.2" }), { status: 200 });
+    }
+    if (url.includes("/api/auth/me")) {
+      return authResponse();
+    }
+    if (url.includes("/workspace-snapshots")) {
+      const parsed = new URL(url, "http://127.0.0.1");
+      const pid = parsed.pathname.split("/projects/")[1]?.split("/")[0] ?? "";
+      const offset = Number(parsed.searchParams.get("offset") ?? "0");
+      projectRequests.push({ projectId: pid, offset });
+      const items = Array.from({ length: 21 }, (_, idx) => ({
+        ...(makeSnapshotResponse().items[0] as Record<string, unknown>),
+        id: `${pid === projectB ? "bbbbbbbb" : "22222222"}-2222-4222-8222-${String(idx).padStart(12, "0")}`,
+        project_id: pid,
+        canvas_title: pid === projectB ? "项目B快照" : `项目A快照-${idx + 1}`,
+      })).slice(offset, offset + 20);
+      return new Response(JSON.stringify({
+        project_id: pid,
+        items,
+        total: 21,
+        limit: 20,
+        offset,
+        has_more: offset + items.length < 21,
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ items: [], result_revision: "r1" }), { status: 200 });
+  }) as typeof fetch;
+
+  const { useNavigate } = await import("react-router-dom");
+  const { useAuth } = await import("../auth");
+  let navigateTo: ((to: string) => void) | null = null;
+  let refreshAuth: (() => Promise<void>) | null = null;
+  function NavGrabber() {
+    navigateTo = useNavigate();
+    refreshAuth = useAuth().refresh;
+    return null;
+  }
+
+  const renderWithNav = async () => {
+    await act(async () => {
+      root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: [initialPath] },
+          createElement(
+            AuthProvider,
+            null,
+            createElement(NavGrabber),
+            createElement(
+              Routes,
+              null,
+              createElement(Route, {
+                path: "/projects/:projectId/data",
+                element: createElement(ProjectDataPage),
+              }),
+            ),
+          ),
+        ),
+      );
+    });
+    await flush();
+  };
+
+  try {
+    await renderWithNav();
+    const revokeBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "撤销");
+    assert.ok(revokeBtn);
+    await act(async () => {
+      revokeBtn.click();
+    });
+    await flush();
+    assert.ok(container.querySelector('input[aria-label="撤销原因"]'));
+
+    // 模拟权限降为只读：刷新 auth/me 后，已打开的撤销表单须立即收起
+    allowWrite = false;
+    await act(async () => {
+      await refreshAuth!();
+    });
+    await flush();
+    assert.equal(container.querySelector('input[aria-label="撤销原因"]'), null);
+
+    // 恢复写权限并翻到第 2 页，再切换到项目 B
+    allowWrite = true;
+    await act(async () => {
+      await refreshAuth!();
+    });
+    await flush();
+    const nextBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("下一页"));
+    assert.ok(nextBtn);
+    await act(async () => {
+      nextBtn.click();
+    });
+    await flush();
+    assert.equal(projectRequests[projectRequests.length - 1]?.offset, 20);
+
+    await act(async () => {
+      navigateTo!(`/projects/${projectB}/data?view=snapshots`);
+    });
+    await flush();
+    const lastReq = projectRequests[projectRequests.length - 1];
+    assert.deepEqual(lastReq, { projectId: projectB, offset: 0 });
+    assert.match(container.textContent ?? "", /项目B快照/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await cleanup();
+  }
+});
+
+test("ProjectDataPage 首屏加载/错误无假零，刷新失败保留旧数据并显示行内重试", async () => {
+  const initialPath = `/projects/${PROJECT_ID}/data?view=coverage`;
+  const { container, root, cleanup } = await setupDom(initialPath);
+  const originalFetch = globalThis.fetch;
+  let mode: "pending" | "error" | "ok" = "pending";
+  let resolvePending: ((res: Response) => void) | null = null;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/api/auth/status")) {
+      return new Response(JSON.stringify({ auth_required: true, has_users: true, version: "0.11.2" }), { status: 200 });
+    }
+    if (url.includes("/api/auth/me")) {
+      return new Response(JSON.stringify({
+        auth_required: true,
+        authenticated: true,
+        actor: { type: "api_token", name: "reader", role: "viewer", scopes: ["assets:read", "tasks:read"] },
+        user: null,
+      }), { status: 200 });
+    }
+    if (url.includes("/coverage")) {
+      if (mode === "pending") {
+        return await new Promise<Response>((resolve) => {
+          resolvePending = resolve;
+        });
+      }
+      if (mode === "error") {
+        return new Response(JSON.stringify({ error: "覆盖服务暂不可用" }), { status: 500 });
+      }
+      return new Response(JSON.stringify(makeCoverageResponse()), { status: 200 });
+    }
+    if (url.includes("/workspace-snapshots")) {
+      return new Response(JSON.stringify({ error: "快照服务错误" }), { status: 500 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    await renderWorkbench(root, initialPath);
+    // 首屏加载中：禁止出现假零
+    assert.match(container.textContent ?? "", /正在加载/);
+    assert.doesNotMatch(container.textContent ?? "", /全项目覆盖汇总（共 0 项）/);
+    assert.doesNotMatch(container.textContent ?? "", /当前筛选 0 \/ 全项目 0/);
+
+    // 首屏失败：同样禁止出现假零
+    await act(async () => {
+      resolvePending?.(new Response(JSON.stringify({ error: "覆盖接口报错" }), { status: 500 }));
+    });
+    await flush();
+    assert.match(container.textContent ?? "", /项目覆盖面加载失败/);
+    assert.doesNotMatch(container.textContent ?? "", /全项目覆盖汇总（共 0 项）/);
+    assert.doesNotMatch(container.textContent ?? "", /当前筛选 0 \/ 全项目 0/);
+
+    // 重试成功
+    mode = "ok";
+    const retryBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "重试");
+    assert.ok(retryBtn);
+    await act(async () => {
+      retryBtn.click();
+    });
+    await flush();
+    assert.match(container.textContent ?? "", /全项目覆盖汇总（共 5 项）/);
+    assert.match(container.textContent ?? "", /用户登录接口/);
+
+    // 刷新失败：保留上一份汇总与列表，并出现行内 alert + 重试按钮
+    mode = "error";
+    const refreshBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "刷新");
+    assert.ok(refreshBtn);
+    await act(async () => {
+      refreshBtn.click();
+    });
+    await flush();
+    assert.match(container.textContent ?? "", /全项目覆盖汇总（共 5 项）/);
+    assert.match(container.textContent ?? "", /用户登录接口/);
+    assert.match(container.querySelector('[role="alert"]')?.textContent ?? "", /刷新失败/);
+
+    // 切到快照视图首屏失败：禁止出现「共 0 个快照」
+    const snapshotsTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) =>
+      b.textContent?.includes("工作区快照"),
+    );
+    assert.ok(snapshotsTab);
+    await act(async () => {
+      snapshotsTab.click();
+    });
+    await flush();
+    assert.match(container.textContent ?? "", /工作区快照加载失败/);
+    assert.doesNotMatch(container.textContent ?? "", /共 0 个快照/);
   } finally {
     globalThis.fetch = originalFetch;
     await cleanup();

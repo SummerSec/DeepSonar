@@ -11,7 +11,7 @@ import {
   ExternalLink,
   RotateCw,
 } from "kubai-icons-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../auth";
 import { canAccessAnyScope } from "../permissions";
@@ -42,10 +42,26 @@ const STATUS_OPTIONS = [
   { value: "revoked", label: WORKSPACE_SNAPSHOT_STATUS_LABEL.revoked },
 ] as const;
 
-function snapshotStatusBadgeClass(status: WorkspaceSnapshotStatus): string {
-  if (status === "active") return "text-emerald-600 dark:text-emerald-300 bg-emerald-500/10 ring-1 ring-emerald-500/25";
-  if (status === "revoked") return "text-red-600 dark:text-red-300 bg-red-500/10 ring-1 ring-red-500/25";
-  return "text-[var(--muted)] bg-[var(--surface-hover)] ring-1 ring-[var(--line)]";
+function snapshotStatusBadgeStyle(status: WorkspaceSnapshotStatus): CSSProperties {
+  if (status === "active") {
+    return {
+      color: "var(--badge-success)",
+      background: "color-mix(in srgb, var(--badge-success) 14%, transparent)",
+      borderColor: "color-mix(in srgb, var(--badge-success) 32%, transparent)",
+    };
+  }
+  if (status === "revoked") {
+    return {
+      color: "var(--badge-failed)",
+      background: "color-mix(in srgb, var(--badge-failed) 14%, transparent)",
+      borderColor: "color-mix(in srgb, var(--badge-failed) 32%, transparent)",
+    };
+  }
+  return {
+    color: "var(--muted)",
+    background: "var(--surface-hover)",
+    borderColor: "var(--line)",
+  };
 }
 
 function isAccessDeniedError(error: unknown): boolean {
@@ -73,6 +89,7 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
   const [items, setItems] = useState<ProjectWorkspaceSnapshotItem[]>([]);
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
+  const [hasLoaded, setHasLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [accessDenied, setAccessDenied] = useState(false);
@@ -93,6 +110,13 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
   }, []);
 
   useEffect(() => {
+    if (!canWrite) {
+      setRevokeTarget(null);
+      setRevokeReason("");
+    }
+  }, [canWrite, projectId]);
+
+  useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
     setError(null);
@@ -109,10 +133,18 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
       )
       .then((res) => {
         if (controller.signal.aborted) return;
+        if (res.total > 0 && res.items.length === 0 && offset > 0) {
+          const lastOffset = Math.max(0, Math.floor((res.total - 1) / PAGE_LIMIT) * PAGE_LIMIT);
+          if (lastOffset !== offset) {
+            setOffset(lastOffset);
+            return;
+          }
+        }
         setAccessDenied(false);
         setItems(res.items);
         setTotal(res.total);
         setHasMore(res.has_more);
+        setHasLoaded(true);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
@@ -121,6 +153,7 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
           setItems([]);
           setTotal(0);
           setHasMore(false);
+          setHasLoaded(false);
           setError(null);
           return;
         }
@@ -161,7 +194,7 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
   }
 
   async function handleConfirmRevoke() {
-    if (!revokeTarget) return;
+    if (!revokeTarget || !canWrite) return;
     setBusyId(revokeTarget.id);
     setFeedback(null);
     try {
@@ -191,16 +224,21 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
     );
   }
 
+  const filterSummary = !hasLoaded
+    ? (error ? "加载失败" : "正在加载…")
+    : `共 ${total} 个快照`;
+
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0 flex-1">
           <FilterBar
             label="筛选工作区快照"
-            summary={<span>共 {total} 个快照</span>}
+            summary={<span>{filterSummary}</span>}
             onClear={hasFilters ? clearFilters : undefined}
           >
-            <div className="w-44">
+            <label className="filter-control">
+              <span>快照类别</span>
               <SearchableSelect
                 ariaLabel="快照类别"
                 placeholder="全部类别"
@@ -213,8 +251,9 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
                 searchable={false}
                 clearable
               />
-            </div>
-            <div className="w-36">
+            </label>
+            <label className="filter-control">
+              <span>快照状态</span>
               <SearchableSelect
                 ariaLabel="快照状态"
                 placeholder="全部状态"
@@ -227,44 +266,82 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
                 searchable={false}
                 clearable
               />
-            </div>
+            </label>
           </FilterBar>
         </div>
-        <SecondaryButton type="button" onClick={reload} disabled={loading}>
-          <RotateCw size={14} trigger="auto" />
-          刷新
-        </SecondaryButton>
+        <div className="mb-4 shrink-0">
+          <SecondaryButton type="button" className="min-h-[44px]" onClick={reload} disabled={loading}>
+            <RotateCw size={14} trigger="auto" />
+            刷新
+          </SecondaryButton>
+        </div>
       </div>
 
       {feedback && (
         <div
           role={feedback.tone === "err" ? "alert" : "status"}
-          className={`rounded-xl px-3 py-2 text-[12px] ring-1 ${
+          className="rounded-xl border px-3 py-2 text-[12px]"
+          style={
             feedback.tone === "err"
-              ? "bg-red-500/10 text-red-600 ring-red-500/25 dark:text-red-300"
-              : "bg-emerald-500/10 text-emerald-700 ring-emerald-500/25 dark:text-emerald-300"
-          }`}
+              ? {
+                background: "var(--toast-error-bg)",
+                color: "var(--toast-error-fg)",
+                borderColor: "var(--toast-error-border)",
+              }
+              : {
+                background: "var(--toast-ok-bg)",
+                color: "var(--toast-ok-fg)",
+                borderColor: "var(--toast-ok-border)",
+              }
+          }
         >
           {feedback.text}
         </div>
       )}
 
-      {revokeTarget && (
-        <div className="rounded-xl bg-[var(--surface)] p-4 ring-1 ring-[var(--line)]">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-[13px] font-medium text-[var(--text-strong)]">
-              撤销快照 v{revokeTarget.snapshot_version}（{WORKSPACE_SNAPSHOT_KIND_LABEL[revokeTarget.kind]}）
+      {hasLoaded && error && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[12px]"
+          style={{
+            background: "var(--toast-error-bg)",
+            color: "var(--toast-error-fg)",
+            borderColor: "var(--toast-error-border)",
+          }}
+        >
+          <span>刷新失败：{error}</span>
+          <SecondaryButton type="button" onClick={reload}>
+            重试
+          </SecondaryButton>
+        </div>
+      )}
+
+      {canWrite && revokeTarget && (
+        <div className="rounded-xl bg-[var(--panel)] p-4 ring-1 ring-[var(--line)]">
+          <div className="space-y-3">
+            <div>
+              <div className="text-[13px] font-medium text-[var(--text-strong)]">
+                撤销快照 v{revokeTarget.snapshot_version}（{WORKSPACE_SNAPSHOT_KIND_LABEL[revokeTarget.kind]}）
+              </div>
+              <p className="mt-1 text-[12px] text-[var(--muted)]">
+                撤销后立即停止新任务挂载与归档下载，操作不可恢复；已在运行中的任务会继续执行直至结束。
+              </p>
             </div>
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={revokeReason}
-                onChange={(e) => setRevokeReason(e.target.value)}
-                placeholder="撤销原因（可选）"
-                className="w-56 rounded-lg bg-[var(--bg)] px-2.5 py-1.5 text-[12px] text-[var(--text)] ring-1 ring-[var(--line)] outline-none focus:ring-[var(--accent)]"
-              />
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="flex min-w-[220px] flex-1 flex-col gap-1 text-[12px] text-[var(--muted)]">
+                <span>撤销原因（可选）</span>
+                <input
+                  type="text"
+                  aria-label="撤销原因"
+                  value={revokeReason}
+                  onChange={(e) => setRevokeReason(e.target.value)}
+                  placeholder="输入撤销原因"
+                  className="min-h-[44px] w-full rounded-lg bg-[var(--surface-control)] px-3 text-[13px] text-[var(--text-strong)] ring-1 ring-[var(--line)] outline-none focus:ring-[var(--accent)]"
+                />
+              </label>
               <SecondaryButton
                 type="button"
+                className="min-h-[44px]"
                 onClick={handleConfirmRevoke}
                 disabled={busyId === revokeTarget.id}
               >
@@ -272,6 +349,7 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
               </SecondaryButton>
               <SecondaryButton
                 type="button"
+                className="min-h-[44px]"
                 onClick={() => {
                   setRevokeTarget(null);
                   setRevokeReason("");
@@ -284,9 +362,9 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
         </div>
       )}
 
-      {loading ? (
+      {!hasLoaded && loading ? (
         <PageSkeleton rows={4} />
-      ) : error ? (
+      ) : !hasLoaded && error ? (
         <EmptyState
           title="工作区快照加载失败"
           hint={error}
@@ -308,7 +386,7 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
           }
         />
       ) : (
-        <div className="overflow-x-auto rounded-2xl bg-[var(--surface)] ring-1 ring-[var(--line)]">
+        <div className="overflow-x-auto rounded-2xl bg-[var(--panel)] ring-1 ring-[var(--line)]">
           <table className="w-full min-w-[760px] border-collapse text-left">
             <thead>
               <tr className="border-b border-[var(--line)] text-[11px] font-medium text-[var(--muted)]">
@@ -348,7 +426,8 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
                     </td>
                     <td className="px-4 py-3 align-top">
                       <span
-                        className={`inline-flex rounded-full px-2 py-0.5 text-[11px] ${snapshotStatusBadgeClass(item.status)}`}
+                        className="inline-flex rounded-full border px-2 py-0.5 text-[11px]"
+                        style={snapshotStatusBadgeStyle(item.status)}
                       >
                         {WORKSPACE_SNAPSHOT_STATUS_LABEL[item.status]}
                       </span>
@@ -395,7 +474,7 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
                                 setRevokeReason("");
                               }}
                               disabled={isBusy}
-                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-red-600 ring-1 ring-red-500/30 transition-colors hover:bg-red-500/10 disabled:opacity-50 dark:text-red-300"
+                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--toast-error-border)] px-2 py-1 text-[12px] text-[var(--badge-failed)] transition-colors hover:bg-[var(--toast-error-bg)] disabled:opacity-50"
                             >
                               <Ban size={13} trigger="auto" />
                               撤销
@@ -412,7 +491,7 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
         </div>
       )}
 
-      {!loading && !error && total > PAGE_LIMIT && (
+      {hasLoaded && total > PAGE_LIMIT && (
         <div className="flex items-center justify-between text-[12px] text-[var(--muted)]">
           <span>
             第 {offset + 1}–{Math.min(offset + items.length, total)} 条 / 共 {total} 条

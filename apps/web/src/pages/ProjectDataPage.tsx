@@ -62,7 +62,7 @@ export function ProjectDataPage() {
         <div
           role="tablist"
           aria-label="项目数据视图"
-          className="mt-3 inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-full bg-[var(--surface)] p-1 ring-1 ring-[var(--line)]"
+          className="mt-3 inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-full bg-[var(--panel)] p-1 ring-1 ring-[var(--line)]"
         >
           {VIEW_TABS.map((tab) => {
             const selected = tab.key === activeView;
@@ -99,9 +99,9 @@ export function ProjectDataPage() {
         ) : activeView === "assets" ? (
           <SharedAssetsPanel projectId={projectId} />
         ) : activeView === "snapshots" ? (
-          <ProjectWorkspaceSnapshotsPanel projectId={projectId} />
+          <ProjectWorkspaceSnapshotsPanel key={projectId} projectId={projectId} />
         ) : (
-          <ProjectCoveragePanel projectId={projectId} />
+          <ProjectCoveragePanel key={projectId} projectId={projectId} />
         )}
       </div>
     </div>
