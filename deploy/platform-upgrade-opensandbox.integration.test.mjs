@@ -53,7 +53,7 @@ async function readPinnedOpenSandboxImages() {
   };
 }
 
-test('real Docker isolated non-empty SQLite volume: 1.3.0 -> backup -> 1.3.1 upgrade -> failed restore preservation -> staged rollback to 1.3.0', {
+test('real Docker isolated non-empty SQLite volume: 1.3.0 -> backup -> target upgrade -> failed restore preservation -> staged rollback to 1.3.0', {
   skip: process.env.DEEPSONAR_FENCE_PG_TEST !== '1',
   timeout: 300_000,
 }, async t => {

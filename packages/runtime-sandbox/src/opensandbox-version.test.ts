@@ -17,7 +17,7 @@ import {
 import { AGENT_CLI_RUNTIME_ADAPTERS } from "./runtime-adapters.js";
 
 test("OpenSandbox upgrades only accept pinned SDK and digest refs", () => {
-  assert.equal(assertOpenSandboxSdkVersion(OPENSANDBOX_SDK_VERSION), "1.3.0");
+  assert.equal(assertOpenSandboxSdkVersion(OPENSANDBOX_SDK_VERSION), "1.3.2");
   assert.throws(() => assertOpenSandboxSdkVersion("latest"), /OPENSANDBOX_SDK_UNPINNED/);
   assert.throws(() => assertOpenSandboxImmutableRef("opensandbox:latest", "server"), /OPENSANDBOX_PIN_UNPINNED/);
   assert.equal(
@@ -27,52 +27,76 @@ test("OpenSandbox upgrades only accept pinned SDK and digest refs", () => {
     ),
     "example.com/opensandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   );
-  const pin = readOpenSandboxPin({ sdk: "1.3.0" });
+  const pin = readOpenSandboxPin({ sdk: "1.3.2" });
   assert.equal(pin.schema, "deepsonar.opensandbox/v1");
   assert.equal(
     pin.serverImage,
-    "docker.io/opensandbox/server@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985",
+    "docker.io/opensandbox/server@sha256:cff8e19f0c7ecc9af5e483fc913b311a238b907b5ff567f1a43a59bf84b4f4d9",
   );
   assert.equal(pin.serverImage, OPENSANDBOX_SERVER_IMAGE);
+  assert.equal(OPENSANDBOX_K8S_SERVER_IMAGE, OPENSANDBOX_SERVER_IMAGE);
   assert.equal(pin.execdImage, OPENSANDBOX_EXECD_IMAGE);
   assert.equal(pin.egressImage, OPENSANDBOX_EGRESS_IMAGE);
 });
 
-test("OpenSandbox upstream components must upgrade together after the frozen #1645 baseline (#1693)", () => {
+test("OpenSandbox upstream components are strictly aligned on one official BOM (#1693)", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
     dependencies?: Record<string, string>;
   };
   assert.equal(pkg.dependencies?.["@alibaba-group/opensandbox"], OPENSANDBOX_SDK_VERSION);
   assert.equal(OPENSANDBOX_UPSTREAM_COMPONENT_VERSIONS.sdk, OPENSANDBOX_SDK_VERSION);
   assert.deepEqual(assertOpenSandboxUpstreamVersionsAligned(), {
-    aligned: false,
-    frozenBaseline: "issue-1645",
+    aligned: true,
+    version: "1.3.2",
   });
 
   const digest = (hex: string) => `sha256:${hex.repeat(64)}`;
-  const unified132 = {
+  const unified133 = {
     versions: {
-      sdk: "1.3.2",
-      server: "1.3.2",
-      k8sServer: "1.3.2",
-      execd: "1.3.2",
-      egressBase: "1.3.2",
+      sdk: "1.3.3",
+      server: "1.3.3",
+      k8sServer: "1.3.3",
+      execd: "1.3.3",
+      egressBase: "1.3.3",
     },
     serverImage: `docker.io/opensandbox/server@${digest("1")}`,
     k8sServerImage: `docker.io/opensandbox/server@${digest("1")}`,
     execdImage: `docker.io/opensandbox/execd@${digest("2")}`,
     egressBaseImage: `docker.io/opensandbox/egress@${digest("3")}`,
   };
-  assert.deepEqual(assertOpenSandboxUpstreamVersionsAligned(unified132), {
+  assert.deepEqual(assertOpenSandboxUpstreamVersionsAligned(unified133), {
     aligned: true,
-    version: "1.3.2",
+    version: "1.3.3",
   });
 
-  // 仅升级 Server（无论是否同步修改声明版本号）均必须阻断。
+  // 原 #1645 过渡分裂基线已移除，任何版本分裂组合均必须阻断。
   assert.throws(
     () =>
       assertOpenSandboxUpstreamVersionsAligned({
-        versions: { ...OPENSANDBOX_UPSTREAM_COMPONENT_VERSIONS, server: "1.3.2" },
+        versions: {
+          sdk: "1.3.0",
+          server: "1.3.1",
+          k8sServer: "1.3.0",
+          execd: "1.3.0",
+          egressBase: "1.3.0",
+        },
+        serverImage:
+          "docker.io/opensandbox/server@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985",
+        k8sServerImage:
+          "docker.io/opensandbox/server@sha256:7b7b314cc7e5e9c04f315d7b159ea2fd23cf473b09e9a50079991062a422c160",
+        execdImage:
+          "docker.io/opensandbox/execd@sha256:98b148fd299dd1b806692a9fcedc489e6ce1eaf69bf6e55d41b79cf4f6a52167",
+        egressBaseImage:
+          "docker.io/opensandbox/egress@sha256:754647d1dd87a177b53e724bfab15ca1d631251489b44283f3296e5423bcb67d",
+      }),
+    /OPENSANDBOX_UPSTREAM_VERSION_SPLIT/,
+  );
+
+  // 仅升级 Server 或 egressBase 而未全组统一均必须阻断。
+  assert.throws(
+    () =>
+      assertOpenSandboxUpstreamVersionsAligned({
+        versions: { ...OPENSANDBOX_UPSTREAM_COMPONENT_VERSIONS, server: "1.3.3" },
         serverImage: `docker.io/opensandbox/server@${digest("4")}`,
         k8sServerImage: OPENSANDBOX_K8S_SERVER_IMAGE,
         execdImage: OPENSANDBOX_EXECD_IMAGE,
@@ -83,20 +107,7 @@ test("OpenSandbox upstream components must upgrade together after the frozen #16
   assert.throws(
     () =>
       assertOpenSandboxUpstreamVersionsAligned({
-        versions: OPENSANDBOX_UPSTREAM_COMPONENT_VERSIONS,
-        serverImage: `docker.io/opensandbox/server@${digest("5")}`,
-        k8sServerImage: OPENSANDBOX_K8S_SERVER_IMAGE,
-        execdImage: OPENSANDBOX_EXECD_IMAGE,
-        egressBaseImage: OPENSANDBOX_EGRESS_BASE_IMAGE,
-      }),
-    /OPENSANDBOX_UPSTREAM_VERSION_SPLIT/,
-  );
-
-  // 仅升级 egressBase 而未全组统一同样必须阻断。
-  assert.throws(
-    () =>
-      assertOpenSandboxUpstreamVersionsAligned({
-        versions: { ...OPENSANDBOX_UPSTREAM_COMPONENT_VERSIONS, egressBase: "1.3.1" },
+        versions: { ...OPENSANDBOX_UPSTREAM_COMPONENT_VERSIONS, egressBase: "1.3.3" },
         serverImage: OPENSANDBOX_SERVER_IMAGE,
         k8sServerImage: OPENSANDBOX_K8S_SERVER_IMAGE,
         execdImage: OPENSANDBOX_EXECD_IMAGE,
@@ -105,11 +116,11 @@ test("OpenSandbox upstream components must upgrade together after the frozen #16
     /OPENSANDBOX_UPSTREAM_VERSION_SPLIT/,
   );
 
-  // 声明统一版本但保留不一致的 K8s Server 摘要、旧版 1.3.0 摘要或非官方上游引用均必须阻断。
+  // 声明统一版本但保留不一致的 K8s Server 摘要、已淘汰的 1.3.0/1.3.1 摘要或非官方上游引用均必须阻断。
   assert.throws(
     () =>
       assertOpenSandboxUpstreamVersionsAligned({
-        ...unified132,
+        ...unified133,
         k8sServerImage: `docker.io/opensandbox/server@${digest("9")}`,
       }),
     /OPENSANDBOX_UPSTREAM_K8S_SERVER_DRIFT/,
@@ -117,15 +128,27 @@ test("OpenSandbox upstream components must upgrade together after the frozen #16
   assert.throws(
     () =>
       assertOpenSandboxUpstreamVersionsAligned({
-        ...unified132,
-        egressBaseImage: OPENSANDBOX_EGRESS_BASE_IMAGE,
+        ...unified133,
+        serverImage:
+          "docker.io/opensandbox/server@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985",
+        k8sServerImage:
+          "docker.io/opensandbox/server@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985",
+      }),
+    /OPENSANDBOX_UPSTREAM_STALE_DIGEST.*server/,
+  );
+  assert.throws(
+    () =>
+      assertOpenSandboxUpstreamVersionsAligned({
+        ...unified133,
+        egressBaseImage:
+          "docker.io/opensandbox/egress@sha256:754647d1dd87a177b53e724bfab15ca1d631251489b44283f3296e5423bcb67d",
       }),
     /OPENSANDBOX_UPSTREAM_STALE_DIGEST.*egressBase/,
   );
   assert.throws(
     () =>
       assertOpenSandboxUpstreamVersionsAligned({
-        ...unified132,
+        ...unified133,
         egressBaseImage: `ghcr.io/summersec/deepsonar-egress@${digest("7")}`,
       }),
     /OPENSANDBOX_UPSTREAM_REF_UNSUPPORTED: egressBase/,

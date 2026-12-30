@@ -10,7 +10,7 @@ level = "INFO"
 
 [runtime]
 type = "docker"
-execd_image = "docker.io/opensandbox/execd@sha256:98b148fd299dd1b806692a9fcedc489e6ce1eaf69bf6e55d41b79cf4f6a52167"
+execd_image = "docker.io/opensandbox/execd@sha256:4272b5446dc12cf8a8911bc0cd9a412fe2b167bf57f3bfec6bb188f132b50d5e"
 
 [docker]
 network_mode = "bridge"

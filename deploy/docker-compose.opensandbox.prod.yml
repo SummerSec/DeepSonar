@@ -4,7 +4,7 @@
 # Images are immutable digest pins from opensandbox-version.ts.
 services:
   opensandbox-resource-preflight:
-    image: ${OPENSANDBOX_SERVER_IMAGE:-docker.io/opensandbox/server@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985}  # yamllint disable-line rule:line-length
+    image: ${OPENSANDBOX_SERVER_IMAGE:-docker.io/opensandbox/server@sha256:cff8e19f0c7ecc9af5e483fc913b311a238b907b5ff567f1a43a59bf84b4f4d9}  # yamllint disable-line rule:line-length
     restart: "no"
     network_mode: none
     read_only: true
@@ -23,7 +23,7 @@ services:
       opensandbox-resource-preflight:
         condition: service_completed_successfully
     entrypoint: ["/app/.venv/bin/python3", "-I", "/etc/opensandbox/ipv6_support.py"]
-    image: ${OPENSANDBOX_SERVER_IMAGE:-docker.io/opensandbox/server@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985}  # yamllint disable-line rule:line-length
+    image: ${OPENSANDBOX_SERVER_IMAGE:-docker.io/opensandbox/server@sha256:cff8e19f0c7ecc9af5e483fc913b311a238b907b5ff567f1a43a59bf84b4f4d9}  # yamllint disable-line rule:line-length
     container_name: ${OPEN_SANDBOX_CONTAINER_NAME:-deepsonar-opensandbox}
     restart: unless-stopped
     extra_hosts:

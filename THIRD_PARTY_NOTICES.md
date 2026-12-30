@@ -1,6 +1,6 @@
 # 第三方开源产品、仓库引用与许可证声明（Third-Party Notices）
 
-> 核对基准日期：2026-12-26
+> 核对基准日期：2026-12-30
 
 DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库的原创源码。DeepSonar 依赖、打包、内嵌（vendored）或调用的所有第三方开源项目、命令行工具、基础容器镜像与其他外部组件，均继续适用各自上游的许可证与版权条款。DeepSonar 的书面授权不授予任何第三方组件的额外权利；分发者与运维方须自行遵守所有适用第三方许可证义务。
 
@@ -33,7 +33,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 | 组件 / 产品 | 上游仓库或来源 | 仓库内版本 / 钉选基线 | 在 DeepSonar 中的用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **OpenSandbox**（Server / Egress / SDK） | https://github.com/opensandbox-group/OpenSandbox | SDK `1.3.0`；Server / Egress 镜像按 digest 钉选（[`deploy/docker-compose.opensandbox.yml`](deploy/docker-compose.opensandbox.yml)、[`deploy/Dockerfile.opensandbox-egress`](deploy/Dockerfile.opensandbox-egress)） | Agent 一次性隔离沙箱调度、容器生命周期管理与 Egress 流量管控 | `Apache-2.0` |
+| **OpenSandbox**（Server / Egress / SDK） | https://github.com/opensandbox-group/OpenSandbox | SDK `1.3.2`；Server / Egress 镜像按 digest 钉选（[`deploy/docker-compose.opensandbox.yml`](deploy/docker-compose.opensandbox.yml)、[`deploy/Dockerfile.opensandbox-egress`](deploy/Dockerfile.opensandbox-egress)） | Agent 一次性隔离沙箱调度、容器生命周期管理与 Egress 流量管控 | `Apache-2.0` |
 | **PostgreSQL** | https://github.com/postgres/postgres | `postgres:16-alpine`（[`deploy/docker-compose.prod.yml`](deploy/docker-compose.prod.yml)） | 平台关系型数据库，承载项目、任务、状态与 append-only 审计账本 | `PostgreSQL` |
 | **PGSTY Silo** | https://github.com/pgsty/silo | `RELEASE.2026-12-16T00-00-00Z`（[`deploy/Dockerfile.silo`](deploy/Dockerfile.silo)） | 共享资产与证据的 S3 兼容对象存储服务（独立容器运行） | `AGPL-3.0-or-later` |
 | **Node.js** | https://github.com/nodejs/node | `>=24`；镜像基础 `node:24-alpine`（`24.24.0`）、`node:24-bookworm-slim`（`24.24.0`）、`24.22.3` | 平台服务（Scheduler / Web / Image Admission / Device Broker）及 Agent 运行时宿主 | `MIT` |
@@ -78,7 +78,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 | 包名 | 上游仓库 | 当前版本 | 使用位置与用途 | 许可证 |
 | --- | --- | --- | --- | --- |
-| **@alibaba-group/opensandbox** | https://github.com/opensandbox-group/OpenSandbox | `1.3.0` | `runtime-sandbox`：OpenSandbox 客户端 SDK | `Apache-2.0` |
+| **@alibaba-group/opensandbox** | https://github.com/opensandbox-group/OpenSandbox | `1.3.2` | `runtime-sandbox`：OpenSandbox 客户端 SDK | `Apache-2.0` |
 | **@aws-sdk/client-s3** | https://github.com/aws/aws-sdk-js-v3 | `3.1194.0` | `scheduler`：S3 兼容对象存储（Silo）读写客户端 | `Apache-2.0` |
 | **fastify** | https://github.com/fastify/fastify | `5.12.10` | `scheduler`、`device-broker`：HTTP API 服务框架 | `MIT` |
 | **@fastify/websocket** | https://github.com/fastify/fastify-websocket | `11.3.8` | `scheduler`：实时事件流与终端 WebSocket 支持 | `MIT` |
