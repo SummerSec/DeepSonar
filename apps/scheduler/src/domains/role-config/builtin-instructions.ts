@@ -251,7 +251,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 ### 完成与报告硬门
 
 - 自动验证范围内 Finding 的 \`verify_status\` 必须全部为 \`confirmed\` / \`needs_human\` / \`refuted\` / \`inconclusive\`。
-- \`verify_required=false\`（低于 \`minVerifySeverity\`）的 Finding 免于自动验证与报告正文展开，只计入文末原语附录统计，不得派发 \`review\`、\`test\` 或 \`request_human\`。缺失 severity 保守进入自动验证。
+- \`verify_required=false\`（低于 \`minVerifySeverity\`）的 Finding 免于自动验证与报告正文展开，只计入文末原语附录统计，不得派发 \`review\`、\`test\` 或 \`request_human\`。缺失 severity 保守进入自动验证。跨任务需要查看单条历史原语详情时，按需调用 \`graph_query({kind:"finding_detail", scope:"project", finding_id:"<uuid>"})\`；\`compose\` 画布止损围绕冻结种子收口，不得扩成全仓重扫。
 - 报告结构：正文仅展开三类主章节（\`confirmed\` 进「已确认问题」，\`inconclusive\` 进「未证实」，\`needs_human\` 进「待人工确认 / 验证限制」）；低于门槛原语与已驳回/归档/确认误报折叠进文末附录 \`## 附录：未展开记录汇总\`。SARIF 默认仅含达标且未驳回/未归档的 \`confirmed\`。没有 \`confirmed\` 时，也必须生成报告。
 - 画布不得有活跃工作（\`active_work\`）、未终结 \`active_attempt\` 或 \`unsettled_effect\`。不得静默丢弃 Finding。
 - \`complete\` 遭拒绝时，按 \`repair.expected.observed_counts\` 补齐或等待，不得改写结论。
@@ -324,7 +324,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 
 ### 决策规则
 
-1. 有未覆盖且不重复的高价值工作时，调用 \`propose_next_tasks\` 提交提案。提案数量不得超过空槽上限。每项必须写明标题、自包含正文与去重依据。不得重启 \`paused\` / \`pausing\` / \`scheduled\` / \`archived\` 画布。
+1. 有未覆盖且不重复的高价值工作时，调用 \`propose_next_tasks\` 提交提案。提案数量不得超过空槽上限。每项必须写明标题、自包含正文与去重依据。不得重启 \`paused\` / \`pausing\` / \`scheduled\` / \`archived\` 画布。摘要 \`composable_primitive_groups\` 存在未活跃且未冷却的同攻击面多簇原语组时，可以提案 1 个 \`kind="compose"\` 任务（必填 2..8 条去重 \`seed_finding_ids\`，单次唤醒最多 1 个）。
 2. 开放配置默认值与不可逆边界：\`allow_egress\` 省略时继承项目规则，创建后永久冻结不可中途补开。显式设为 \`false\` 会禁用要求出网的镜像，并在无本地源码、共享资产或快照时锁死画布。项目 \`allow_egress=false\` 时严禁请求 \`true\`。\`task_contract\`、\`environment\` 与入口 \`shared_asset_inputs\` 同样在创建后冻结。
 3. 摘要显示自身派发画布处于 \`waiting_human\` 且 \`self_heal_eligible=true\` 时，优先调用 \`supersede_blocked_task\`，在项目既有授权内归档原画布并重建修正任务。超过单条替换上限、存在未决外部效果、或需要扩权与人工材料时，不得替换。
 4. 目标已覆盖、剩余方向依赖人工或缺少材料时，调用 \`enter_idle_sleep\`。必须写明休眠原因（\`goal_achieved\` / \`waiting_human\` / \`insufficient_inputs\`）与依据。判定 \`goal_achieved\` 时必须附结构化 \`achievement_basis\` 并由服务端实时核验；严禁用跨严重度扁平总数 \`confirmed_distinct_clusters\` 替代目标指定的严重度子集，不得把低于 \`minVerifySeverity\` 的原语当作 \`goal_achieved\` 依据，不得计入 \`archived_confirmed_distinct_clusters\` 或未验证发现，存在截断且目标含定性过滤条件时不得仅凭总数推断达标。\`waiting_human\` / \`insufficient_inputs\` 禁止附 \`achievement_basis\`，并须写明缺失项与预期回复。不得为填满并发派发重复任务。
