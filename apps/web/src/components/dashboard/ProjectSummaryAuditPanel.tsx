@@ -498,9 +498,7 @@ export function ProjectSummaryAuditPanel({
                 </table>
               </div>
             </section>
-          ) : (
-            <p className="usage-ledger__note">仅展示项目与按日汇总。</p>
-          )}
+          ) : null}
           </div>
         </>
       )}

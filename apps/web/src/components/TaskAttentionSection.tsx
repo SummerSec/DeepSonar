@@ -36,26 +36,23 @@ export function TaskAttentionSection({
   const isFocusActive = !bypassed && viewMode === "focus";
   const showFoldHint = isFocusActive && partition.foldedCount > 0;
 
-  const buckets: Array<{ id: TaskFoldBucketId; items: CanvasSummary[]; hint: string }> = [];
+  const buckets: Array<{ id: TaskFoldBucketId; items: CanvasSummary[] }> = [];
   if (partition.recentNoFindings.length > 0) {
     buckets.push({
       id: "recent_no_findings",
       items: partition.recentNoFindings,
-      hint: "近 7 天已结束、无异常且暂无发现或报告的任务",
     });
   }
   if (partition.recentPendingOnly.length > 0) {
     buckets.push({
       id: "recent_pending_only",
       items: partition.recentPendingOnly,
-      hint: "近 7 天已结束、仅含待验证或未确认发现的任务",
     });
   }
   if (partition.olderHistory.length > 0) {
     buckets.push({
       id: "older_history",
       items: partition.olderHistory,
-      hint: "早于 7 天且已结束、无运行/人工/异常待办的任务",
     });
   }
 
@@ -115,7 +112,7 @@ export function TaskAttentionSection({
           ) : (
             <EmptyState
               title="当前没有需要重点关注的任务"
-              hint={`已折叠 ${partition.foldedCount} 项低优先级或历史任务${details.length > 0 ? `（${details.join(" · ")}）` : ""}。`}
+              hint={`已折叠 ${partition.foldedCount} 项${details.length > 0 ? `（${details.join(" · ")}）` : ""}`}
               action={<SecondaryButton type="button" onClick={onExpandAll}>查看全部任务</SecondaryButton>}
             />
           )}
@@ -134,7 +131,6 @@ export function TaskAttentionSection({
                       {expanded ? <ChevronDown size={14} trigger="none" /> : <ChevronRight size={14} trigger="none" />}
                       <span className="attn-bucket-title">{TASK_FOLD_BUCKET_LABEL[bucket.id]}</span>
                       <span className="rpt-section-count tabular-nums">{bucket.items.length}</span>
-                      <span className="attn-bucket-hint">{bucket.hint}</span>
                     </button>
                     {expanded && <div className="attn-bucket-body">{renderGrid(bucket.items, partition.primary.length)}</div>}
                   </section>

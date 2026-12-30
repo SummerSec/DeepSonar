@@ -120,6 +120,7 @@ jobs:
             agent-harness/image-cache-trust.test.mjs \
             agent-harness/generate-official-skill-catalog.test.mjs \
             agent-harness/schema-version-guard.test.mjs \
+            agent-harness/ui-copy-diff-guard.test.mjs \
             agent-harness/opensandbox/classify-opensandbox-logs.test.mjs
 
       - uses: pnpm/action-setup@v4
@@ -140,6 +141,7 @@ jobs:
           base="${BASE_SHA:-$(git rev-parse HEAD^)}"
           # Preserve this repository's existing mixed LF/CRLF files without allowing trailing spaces.
           git -c core.whitespace=trailing-space,space-before-tab,cr-at-eol diff --check "$base" "$HEAD_SHA"
+          node agent-harness/ui-copy-diff-guard.mjs --base "$base" --head "$HEAD_SHA"
           node agent-harness/runtime-manuals/generate-catalog.mjs
           git diff --exit-code -- agent-harness/runtime-manuals/catalog.json
 
