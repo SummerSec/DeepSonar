@@ -27,6 +27,7 @@ import {
   type SharedAssetIsolationMode,
   type VerificationEvidence,
   type EffectiveFindingProtocol,
+  type FrozenSharedAssetsPolicy,
   type HubRoleDefinitionPayload,
 } from "@deepsonar/shared-types";
 import { validatePlanDecision } from "../plan-protocol/decision.js";
@@ -258,7 +259,7 @@ export interface EventIngestionSideEffectPorts {
       readonly shared_assets?: SharedAssetSelection[];
       readonly shared_assets_catalog_ref?: string | null;
       readonly shared_assets_isolation_mode?: SharedAssetIsolationMode | null;
-      readonly shared_assets_policy?: import("@deepsonar/shared-types").FrozenSharedAssetsPolicy | null;
+      readonly shared_assets_policy?: FrozenSharedAssetsPolicy | null;
     },
     options?: { readonly maxScopeCandidates?: number },
   ) => Promise<void>;

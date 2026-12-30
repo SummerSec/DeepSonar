@@ -355,12 +355,23 @@ test(
     await sql`INSERT INTO data_exports(id, project_id, scope, preset, modules_json, status, options_json)
       VALUES (${reExportId}, ${imported.project_id}, 'project', 'full_project', ${sql.json(["tasks"] as never)}, 'pending', '{}'::jsonb)`;
     await runExport(reExportId);
-    const [reExp] = await sql`SELECT status, error FROM data_exports WHERE id = ${reExportId}`;
+    const [reExp] = await sql`SELECT status, error, artifact_uri FROM data_exports WHERE id = ${reExportId}`;
     assert.equal(reExp.status, "succeeded", String(reExp.error ?? ""));
+    assert.ok(reExp.artifact_uri, "重导出必须生成归档文件 URI");
+
+    const { loadPackFile, openDeepsonarPack, readJsonl, writeDeepsonarPack } = await import("./transfer/pack.js");
+    const origPack = await openDeepsonarPack(await loadPackFile(String(reExp.artifact_uri)));
+    const reExportedJobs = readJsonl(origPack.files, "data/jobs.jsonl");
+    const reExportedMissingJob = reExportedJobs.find((row) => {
+      const snap = row.agent_snapshot_json as Record<string, unknown> | undefined;
+      return snap?.shared_assets_catalog_ref === "rev-does-not-exist";
+    });
+    assert.ok(reExportedMissingJob, "重导出归档必须保留引用缺失目录的作业");
+    const reExportedSnap = reExportedMissingJob.agent_snapshot_json as Record<string, unknown>;
+    assert.equal(reExportedSnap.shared_assets_catalog_resolution, "unavailable");
+    assert.equal((reExportedSnap.shared_assets_catalog_summary as Record<string, unknown>).total_count, 7);
 
     // 9. 导入包中 item_count 不符的冻结目录须被拒绝并标引用作业为 unavailable
-    const { loadPackFile, openDeepsonarPack, writeDeepsonarPack } = await import("./transfer/pack.js");
-    const origPack = await openDeepsonarPack(await loadPackFile(String(reExp.artifact_uri)));
     const badRev = "rev-corrupted-count";
     const badFiles = new Map(origPack.files);
     badFiles.delete("checksums.sha256");
