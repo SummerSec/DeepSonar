@@ -161,6 +161,8 @@ export function testSharedAssetRebuild(version: number, commit: string) {
           ...(history.shared_asset_project_policies as Record<string, unknown>),
           retention_enabled: true,
           retention_days: 90,
+          canvas_artifact_retention_days: 7,
+          archived_purge_days: 30,
           retention_action: "archive",
         },
         task_reports: {
