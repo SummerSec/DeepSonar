@@ -444,8 +444,8 @@ test(
     await sql`INSERT INTO canvases(id, project_id, title, target_json)
       VALUES (${largeCanvasId}, ${largeProjectId}, '大目录画布', '{"network_policy":{"allow_egress":false}}'::jsonb)`;
     const dummySha = "a".repeat(64);
-    await sql`INSERT INTO shared_asset_blobs(content_sha256, blob_uri, bytes)
-      VALUES (${dummySha}, 'blobs/dummy-large', 16)
+    await sql`INSERT INTO shared_asset_blobs(content_sha256, bytes, content_type, blob_uri)
+      VALUES (${dummySha}, 16, 'text/plain', 'blobs/dummy-large')
       ON CONFLICT (content_sha256) DO NOTHING`;
     for (let i = 0; i < 205; i += 1) {
       const aid = randomUUID();
@@ -466,8 +466,12 @@ test(
 
     // 11. 归档后 request_shared_asset 实时拒绝；跨画布 canvas_artifact 拒绝
     const { executeRequestSharedAsset } = await import("./domains/shared-assets/index.js");
+    const { beginEffect } = await import("./domains/job-attempt/application.js");
+    const { CONTROL_INPUT_ERROR_CODES, ControlInputError } = await import("./control-input.js");
+    const { PlatformRuntimeHandlerError } = await import("./domains/platform-api/registry.js");
     const reqJob = randomUUID();
     const reqAttempt = randomUUID();
+    const reqGen = randomUUID();
     const reqCanvas = `canvas-req-${randomUUID().slice(0, 8)}`;
     await sql`INSERT INTO canvases(id, project_id, title, target_json)
       VALUES (${reqCanvas}, ${projectId}, '按需请求画布', '{"network_policy":{"allow_egress":false}}'::jsonb)`;
@@ -475,6 +479,16 @@ test(
       VALUES (${reqJob}, ${projectId}, ${reqCanvas}, 'audit', 'running', ${sql.json(snapCompact as never)})`;
     await sql`INSERT INTO job_attempts(id, job_id, attempt_no, status, cancel_requested)
       VALUES (${reqAttempt}, ${reqJob}, 1, 'active', false)`;
+    await sql.begin((tx) => beginEffect(tx as unknown as typeof sql, reqAttempt, {
+      effectId: "provision:1",
+      kind: "provision",
+      resourceIdentity: {
+        job_id: reqJob,
+        attempt_id: reqAttempt,
+        shared_assets_generation: reqGen,
+      },
+      intent: { image_ref: "test", network: "none" },
+    }));
     const noopRuntime = {
       publish: async () => {
         throw new Error("should_not_publish_denied_asset");
@@ -491,7 +505,7 @@ test(
         attemptId: reqAttempt,
         projectId,
         snapshot: snapCompact as never,
-        volumeGeneration: "gen-1",
+        volumeGeneration: reqGen,
         runtime: noopRuntime,
         materializeBlob: async () => {
           throw new Error("should_not_materialize_denied_asset");
@@ -504,7 +518,8 @@ test(
         },
         idempotencyKey: randomUUID(),
       }),
-      /unavailable|not_found|archived|forbidden|rejected|不再可用|未授权/i,
+      (err: unknown) => err instanceof PlatformRuntimeHandlerError
+        && err.rejection?.errorCode === CONTROL_INPUT_ERROR_CODES.sharedAssetUnavailable,
     );
     const crossCanvasAsset = await createSharedAsset({
       scope: "project",
@@ -530,7 +545,7 @@ test(
         attemptId: reqAttempt,
         projectId,
         snapshot: snapCompact as never,
-        volumeGeneration: "gen-1",
+        volumeGeneration: reqGen,
         runtime: noopRuntime,
         materializeBlob: async () => {
           throw new Error("should_not_materialize_denied_asset");
@@ -543,7 +558,8 @@ test(
         },
         idempotencyKey: randomUUID(),
       }),
-      /unavailable|not_found|forbidden|rejected|不在本|未授权/i,
+      (err: unknown) => err instanceof ControlInputError
+        && err.code === CONTROL_INPUT_ERROR_CODES.invalidSharedAssetRef,
     );
   },
 );
