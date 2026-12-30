@@ -162,6 +162,7 @@ const eventIngestionApplication = createEventIngestionApplication(
       jobStatusAtLock: ingest?.jobStatusAtLock,
       attemptId: ingest?.attemptId,
       eventId: envelope.event_id,
+      ...(ingest?.preflightedPlan ? { preflightedPlan: ingest.preflightedPlan } : {}),
     });
   },
   {
@@ -175,6 +176,9 @@ const eventIngestionApplication = createEventIngestionApplication(
     onRateLimited: (error) => {
       inc("deepsonar_event_rate_limited_total", { bucket: error.bucket });
     },
+    preflightPlan: async (db, jobId, envelope) =>
+      // SAFETY: EventIngestionDatabase shares the same tagged-template interface as Tx.
+      eventIngestionSideEffectApplication.preflightPlanSideEffects(db as unknown as Tx, jobId, envelope.payload, { eventId: envelope.event_id }),
   },
 );
 

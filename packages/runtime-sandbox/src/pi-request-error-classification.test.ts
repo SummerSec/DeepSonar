@@ -402,10 +402,16 @@ test("#1338 allowance 拒绝按状态分级，声明拒绝不被 429/502 拉成�
 
 test("#1260 allowance 客户端 15s 期限到点即中止，诊断停在 allowance 且没有 HTTP 状态",
   { timeout: 45_000 }, async () => {
-    // 精确判据：真实中止机制拿到的期限就是 15s，改成 30s 必须红。
+    // 精确判据：单次请求期限仍是 15s 且按剩余总预算截断，改成 30s 必须红。
     const source = readFileSync(new URL("./pi-main-request-budget.ts", import.meta.url), "utf8");
-    assert.match(source, /AbortSignal\.timeout\(15_000\)/u, "客户端 allowance 期限必须是 15s");
-    const f = await fixture({ allowanceHang: true });
+    assert.match(source, /const ALLOWANCE_REQUEST_TIMEOUT_MS = 15_000;/u, "单次 allowance 期限常量必须是 15s");
+    assert.match(source, /const ALLOWANCE_LOCAL_DEADLINE_MAX_RETRIES = 2;/u, "local_deadline 必须保持有界重试上限");
+    assert.match(source, /const perRequestMs = Math\.min\(ALLOWANCE_REQUEST_TIMEOUT_MS, remainingMs\);/u, "单次请求超时必须取 15s 与剩余总预算的最小值");
+    assert.match(source, /const requestDeadline = AbortSignal\.timeout\(perRequestMs\);/u, "真实中止机制必须使用 perRequestMs");
+    const f = await fixture({
+      allowanceHang: true,
+      env: { DEEPSONAR_JOB_DEADLINE_AT: new Date(Date.now() + 15_050).toISOString() },
+    });
     // 单调计时；上界 20s 留 CI 余量，但足以拒绝「期限被改成 30s」的退化。
     const startedAt = performance.now();
     const events = await f.request();

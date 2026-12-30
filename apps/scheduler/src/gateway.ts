@@ -13,7 +13,7 @@ import { lockContinuationBudget } from "./domains/job-control/continuation-budge
  */
 import { once } from "node:events";
 import { ensureGatewayRequestBudget, inspectGatewayRequestBudget, GatewayRequestBudgetError } from "./gateway-request-policy.js";
-import { finiteRequestCap, readHistoricalRequestBudget, resolveRequestBudget } from "./gateway-request-budget.js";
+import { finiteRequestCap, readHistoricalRequestBudget, readHistoricalRequestBudgetRows, resolveRequestBudget } from "./gateway-request-budget.js";
 import { persistNoEffectReceipt, readNoEffectReceipt, type GatewayNoEffectReason } from "./gateway-admission-receipt.js";
 import { createGatewayResponseGuard } from "./gateway-response-guard.js";
 import { assertGatewayRecoveryAllowed, canAdmitNativeSummaryRequest, resolveGatewayTransientSettlement } from "./gateway-recovery-admission.js";
@@ -35,7 +35,7 @@ import {
 import { sql } from "./db.js";
 import { revokeJobTokensInTransaction } from "./gateway-token-revocation.js";
 import { inc, observe } from "./metrics.js";
-import { allowanceRefusalGroup } from "./gateway-allowance-refusal.js";
+import { allowanceRefusalGroup, warnSlowAllowanceStage } from "./gateway-allowance-refusal.js";
 import { DatabaseConflictExhaustedError, databaseConflictSummary, withDatabaseConflictRetry, withOperationConflictRetry } from "./db-conflict-retry.js";
 import { appendOtlpEnvelope } from "./evidence.js";
 import { extractBaseUrlFromSettings } from "./provider-settings.js";
@@ -1286,27 +1286,29 @@ export function registerGateway(app: FastifyInstance): void {
       // 解码。这里按路径选投影：allowance 取 provider binding 与预算真正用到的三个键，
       // 其它请求仍取完整快照。`jsonb_exists` 保留「键不存在」与「键值为 null」的区别。
       const allowanceRequest = req.url === "/gateway/_allowance";
+      const lookupStartedAt = allowanceRequest ? performance.now() : 0;
       const [jt] = allowanceRequest
         ? await sql`
-        SELECT jt.*, j.status AS job_status, j.started_at, j.timeout_sec,j.execution_deadline_at,
+        SELECT jt.*, j.status AS job_status, j.started_at, j.timeout_sec, j.execution_deadline_at,
                j.agent_snapshot_json->'gateway_provider_binding' AS binding_snapshot,
-               jsonb_exists(j.agent_snapshot_json, 'runtime_knobs') AS has_runtime_knobs,
-               j.agent_snapshot_json->'runtime_knobs' AS runtime_knobs,
-               jsonb_exists(j.agent_snapshot_json, 'agent_cli') AS has_agent_cli,
-               j.agent_snapshot_json->>'agent_cli' AS agent_cli,
-               jsonb_exists(j.agent_snapshot_json, 'pi_extensions') AS has_pi_extensions,
-               j.agent_snapshot_json->'pi_extensions' AS pi_extensions,
-               a.id AS attempt_id, a.attempt_no
+               jsonb_exists(j.agent_snapshot_json, 'runtime_knobs') AS has_runtime_knobs, j.agent_snapshot_json->'runtime_knobs' AS runtime_knobs,
+               jsonb_exists(j.agent_snapshot_json, 'agent_cli') AS has_agent_cli, j.agent_snapshot_json->>'agent_cli' AS agent_cli,
+               jsonb_exists(j.agent_snapshot_json, 'pi_extensions') AS has_pi_extensions, j.agent_snapshot_json->'pi_extensions' AS pi_extensions,
+               a.id AS attempt_id, a.attempt_no, c.id AS cred_id, c.status AS cred_status, c.provider AS cred_provider,
+               c.agent_cli AS cred_agent_cli, c.settings_config_json AS cred_settings_config_json, c.public_metadata_json AS cred_public_metadata_json
         FROM job_tokens jt JOIN jobs j ON j.id = jt.job_id
         LEFT JOIN job_attempts a ON a.job_id = j.id AND a.status = 'active'
+        LEFT JOIN credentials c ON c.id = jt.credential_id
         WHERE jt.token_prefix = ${m[1]}`
         : await sql`
-        SELECT jt.*, j.status AS job_status, j.started_at, j.timeout_sec,j.execution_deadline_at,
-               j.agent_snapshot_json,
-               a.id AS attempt_id, a.attempt_no
-        FROM job_tokens jt JOIN jobs j ON j.id = jt.job_id
-        LEFT JOIN job_attempts a ON a.job_id = j.id AND a.status = 'active'
+        SELECT jt.*, j.status AS job_status, j.started_at, j.timeout_sec, j.execution_deadline_at, j.agent_snapshot_json, a.id AS attempt_id, a.attempt_no
+        FROM job_tokens jt JOIN jobs j ON j.id = jt.job_id LEFT JOIN job_attempts a ON a.job_id = j.id AND a.status = 'active'
         WHERE jt.token_prefix = ${m[1]}`;
+      if (allowanceRequest) {
+        const lookupSeconds = (performance.now() - lookupStartedAt) / 1000;
+        observe("deepsonar_gateway_allowance_stage_duration_seconds", lookupSeconds, { stage: "lookup" });
+        warnSlowAllowanceStage("lookup", lookupSeconds);
+      }
       if (!jt) return deny(reply, 401, "token 不存在", "invalid_token");
       const a = Buffer.from(jt.token_hash as string, "utf8");
       const b = Buffer.from(hashJobToken(token), "utf8");
@@ -1351,12 +1353,12 @@ export function registerGateway(app: FastifyInstance): void {
         return deny(reply, 400, "Invalid request target encoding", "invalid_request_target");
       }
       if (req.url === "/gateway/_allowance") {
-        const [credential] = await sql`SELECT * FROM credentials WHERE id = ${jt.credential_id}`;
-        if (!credential || credential.status !== "active") return deny(reply, 502, "Bound credential is unavailable", "credential_inactive");
+        if (!jt.cred_id || jt.cred_status !== "active") return deny(reply, 502, "Bound credential is unavailable", "credential_inactive");
+        const snap = allowanceSnapshot(jt);
         try {
-          assertGatewayProviderBinding(allowanceSnapshot(jt).gateway_provider_binding, {
-            id: credential.id, provider: credential.provider, agent_cli: credential.agent_cli,
-            settings_config_json: credential.settings_config_json, public_metadata_json: credential.public_metadata_json,
+          assertGatewayProviderBinding(snap.gateway_provider_binding, {
+            id: jt.cred_id, provider: jt.cred_provider, agent_cli: jt.cred_agent_cli,
+            settings_config_json: jt.cred_settings_config_json, public_metadata_json: jt.cred_public_metadata_json,
           });
         } catch (error) {
           if (error instanceof GatewayProviderBindingError) return deny(reply, 409,
@@ -1367,43 +1369,38 @@ export function registerGateway(app: FastifyInstance): void {
           return deny(reply, 403, "Allowance query requires an active workload", "workload_scope_mismatch");
         }
         reply.header("cache-control", "no-store");
-        // #1260：P1 观测。历史现场 23–27s 就是被客户端 15s 掐断，因此记耗时分布，
-        // 成功/被拒/其它错误分开；中断次数由连接关闭事件单独统计（见 metrics 说明）。
+        // #1260 / #1997：无锁只读咨询预算，并行读取独立子项并记录分阶段耗时。
         const allowanceStartedAt = performance.now();
+        const recordBudget = (result: "ok" | "denied" | "error") => {
+          const seconds = (performance.now() - allowanceStartedAt) / 1000;
+          observe("deepsonar_gateway_allowance_duration_seconds", seconds, { result });
+          observe("deepsonar_gateway_allowance_stage_duration_seconds", seconds, { stage: "budget" });
+          warnSlowAllowanceStage("budget", seconds);
+        };
         try {
-          // #1260：allowance 只是「咨询剩余额度」，真正的扣减与重查发生在 admission 的
-          // Job 锁内。旧实现在这里拿了 1–2 个 jobs 行锁（root + 当前 Job）并让
-          // job_tokens/job_attempts 也跟着排队，实测把 P95 推到 23–27s，超过客户端
-          // 15s 超时，导致 30.5% 的 Job 在首个模型请求前就失败。这里改成无锁只读。
-          const [job] = await sql`SELECT status FROM jobs WHERE id=${jt.job_id}`;
-          if (!job || !JOB_ACTIVE.includes(String(job.status))) throw new RepairTokenBudgetError("REPAIR_JOB_INACTIVE", "Job is no longer active");
-          const workload = gatewayWorkload(jt.workload);
-          const requestPolicy = await inspectGatewayRequestBudget(sql, String(jt.job_id), allowanceSnapshot(jt));
-          const requests = await readHistoricalRequestBudget(sql, String(jt.job_id), workload, requestPolicy, { lock: false });
-          if (requests.exhausted) {
-            throw new RepairTokenBudgetError("JOB_REQUEST_EXHAUSTED", "Job request allowance exhausted");
-          }
-          const repair = workload === "main"
-            ? await admitGatewayRepair(sql, String(jt.job_id), String(jt.attempt_id), { lock: false })
-            : null;
-          const total = workload === "observational_memory"
-            ? await readWorkloadTokenAllowance(sql, String(jt.job_id), workload, repair)
-            : await readMainTokenAllowance(sql, String(jt.job_id), allowanceSnapshot(jt), repair);
+          if (!JOB_ACTIVE.includes(String(jt.job_status))) throw new RepairTokenBudgetError("REPAIR_JOB_INACTIVE", "Job is no longer active");
+          const workload = gatewayWorkload(jt.workload), jobId = String(jt.job_id);
+          const [policyRes, rowsRes, repairRes] = await Promise.allSettled([
+            inspectGatewayRequestBudget(sql, jobId, snap),
+            readHistoricalRequestBudgetRows(sql, jobId, { lock: false }),
+            workload === "main" ? admitGatewayRepair(sql, jobId, String(jt.attempt_id), { lock: false }) : Promise.resolve(null),
+          ]);
+          if (policyRes.status === "rejected") throw policyRes.reason;
+          if (rowsRes.status === "rejected") throw rowsRes.reason;
+          if (resolveRequestBudget(rowsRes.value, workload, policyRes.value).exhausted) throw new RepairTokenBudgetError("JOB_REQUEST_EXHAUSTED", "Job request allowance exhausted");
+          if (repairRes.status === "rejected") throw repairRes.reason;
+          const repair = repairRes.value;
+          const total = workload === "observational_memory" ? await readWorkloadTokenAllowance(sql, jobId, workload, repair) : await readMainTokenAllowance(sql, jobId, snap, repair);
           const remaining = total === null ? repair?.remaining_tokens ?? null : Math.min(total, repair?.remaining_tokens ?? total);
-          observe("deepsonar_gateway_allowance_duration_seconds", (performance.now() - allowanceStartedAt) / 1000, { result: "ok" });
+          recordBudget("ok");
           return { remaining_tokens: remaining, policy_required: repair !== null || remaining !== null };
         } catch (error) {
           const refusal = error instanceof GatewayRequestBudgetError || error instanceof RepairTokenBudgetError;
           const result = refusal ? "denied" : "error";
-          observe("deepsonar_gateway_allowance_duration_seconds", (performance.now() - allowanceStartedAt) / 1000, { result });
-          // #1338：拒绝分布只按固定家族聚合，不写具体码之外的任何文本。
-          inc("deepsonar_gateway_allowance_refusal_total", {
-            group: refusal ? allowanceRefusalGroup(error.code) : "other",
-            result,
-          });
+          recordBudget(result);
+          inc("deepsonar_gateway_allowance_refusal_total", { group: refusal ? allowanceRefusalGroup(error.code) : "other", result });
           if (error instanceof GatewayRequestBudgetError) return deny(reply, 409, error.message, error.code);
-          if (error instanceof RepairTokenBudgetError) return deny(reply, error.code.endsWith("EXHAUSTED") ? 429 : 409,
-            error.message, error.code);
+          if (error instanceof RepairTokenBudgetError) return deny(reply, error.code.endsWith("EXHAUSTED") ? 429 : 409, error.message, error.code);
           throw error;
         }
       }

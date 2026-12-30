@@ -5,6 +5,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { PI_MAIN_REQUEST_BUDGET_SOURCE, redactPiContextSecrets } from "./pi-main-request-budget.js";
+import { PRIVATE_CREDENTIAL_READER_SOURCE } from "./private-credential-reader.js";
 import { modelRetryDelayMs, MODEL_RETRY_MAX_DELAY_MS } from "./model-retry-policy.js";
 
 const privateAuth = privateJobFixture();
@@ -522,6 +523,9 @@ test("#1476 固定时钟对照：剩 99/100ms 停手，剩 101ms 退避重试，
   const baseNow = Date.parse("2026-12-09T12:00:00.000Z");
   let now = baseNow;
   t.mock.method(Date, "now", () => now);
+  // #1997 首轮即强制 remainingMs 期限，而固定时钟边界用例 runCase(101, 100) 醒来后仅剩 1ms 会与真实 loopback HTTP 竞态；
+  // remainingMs <= 0 仍由 mock Date.now() 同步拦截。
+  t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
   const runCase = async (remainingMs: number, sleepAdvanceMs: number) => {
     now = baseNow;
     const allowanceCalls: string[] = [];
@@ -936,6 +940,189 @@ test("#1609 Pi clamp 块异常保留专属宿主码与安全投影，保留 thin
       assert.equal(detail.phase, "om-auth");
       assert.equal(detail.name, "RangeError");
       assert.equal(f.delegates.length, 0);
+    } finally { await f.close(); }
+  }
+});
+
+test("#1997 allowance 首次请求遵守剩余总时间、按尝试追踪取消来源并有界重试 local_deadline", async () => {
+  async function loadShortTimeout(timeoutMs: number, cacheKey: string) {
+    const sdkUrl = `data:text/javascript;base64,${Buffer.from(streamDouble).toString("base64")}`;
+    const timersUrl = `data:text/javascript;base64,${Buffer.from(timersDouble).toString("base64")}`;
+    const source = PI_MAIN_REQUEST_BUDGET_SOURCE
+      .replace("'@earendil-works/pi-ai/compat'", JSON.stringify(sdkUrl))
+      .replace("'node:timers/promises'", JSON.stringify(timersUrl))
+      .replace(PRIVATE_CREDENTIAL_READER_SOURCE, "const readPrivateCredential = () => 'synthetic-main-token';")
+      .replace("const ALLOWANCE_REQUEST_TIMEOUT_MS = 15_000;", `const ALLOWANCE_REQUEST_TIMEOUT_MS = ${timeoutMs};`)
+      + `\n// instance:${cacheKey}\n`;
+    (globalThis as any).__deepsonarRetryWaits = retryWaits;
+    return await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+  }
+
+  async function shortFixture(
+    handler: (attempt: number, req: http.IncomingMessage, res: http.ServerResponse) => void,
+    options: { timeoutMs?: number; deadlineOffsetMs?: number; cacheKey: string },
+  ) {
+    const module = await loadShortTimeout(options.timeoutMs ?? 45, options.cacheKey);
+    let attempts = 0;
+    const delegates: number[] = [];
+    const server = http.createServer((req, res) => {
+      attempts += 1;
+      handler(attempts, req, res);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const closeServer = async () => {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    };
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/gateway`;
+      const model = { provider: "synthetic-main-provider", id: "synthetic-model", api: "openai-completions", baseUrl: url,
+        maxTokens: 256, contextWindow: 1000000, compat: {} };
+      const hooks = new Map<string, (...args: any[]) => unknown>();
+      const registrations: Array<{ provider: string; config: any }> = [];
+      const pi = { on: (event: string, handlerFn: (...args: any[]) => unknown) => hooks.set(event, handlerFn),
+        registerProvider: (provider: string, config: any) => registrations.push({ provider, config }) };
+      const ctx = { model, modelRegistry: { getRegisteredProviderConfig: () => registrations.at(-1)?.config,
+        getAll: () => [], getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "synthetic-om-token" }) } };
+      const env: Record<string, string | undefined> = {
+        DEEPSONAR_REQUEST_POLICY_UPSTREAM: url,
+        DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "1",
+        DEEPSONAR_GATEWAY_TOKEN_FILE: "/unused/synthetic",
+      };
+      if (options.deadlineOffsetMs !== undefined) {
+        env.DEEPSONAR_JOB_DEADLINE_AT = new Date(Date.now() + options.deadlineOffsetMs).toISOString();
+      }
+      module.createPiMainRequestBudgetExtension(env, async function* () {
+        delegates.push(1);
+        yield { type: "done", message: { provider: model.provider, model: model.id } };
+      })(pi);
+      hooks.get("session_start")!({}, ctx);
+      return {
+        get attempts() { return attempts; },
+        get delegates() { return delegates; },
+        async request(reqOptions: any = {}) {
+          const events = [];
+          for await (const event of registrations.at(-1)!.config.streamSimple(model, { messages: [] }, reqOptions)) {
+            events.push(event);
+          }
+          return events;
+        },
+        close: closeServer,
+      };
+    } catch (error) {
+      await closeServer();
+      throw error;
+    }
+  }
+
+  const parseDiag = (events: any[]) => {
+    const msg = String(events[0]?.error?.errorMessage ?? "");
+    return { msg, detail: JSON.parse(msg.slice(msg.indexOf("{"))) };
+  };
+
+  // 1. 首次请求即遵守剩余总预算（剩余 80ms < 单次上限 5000ms），立即中止且归为 permanent_failure + local_deadline。
+  {
+    const f = await shortFixture((_n, _req, _res) => { /* intentionally hang */ }, {
+      timeoutMs: 5_000,
+      deadlineOffsetMs: 90,
+      cacheKey: "1997-first-request-remaining-deadline",
+    });
+    try {
+      const start = Date.now();
+      const { detail } = parseDiag(await f.request());
+      const elapsed = Date.now() - start;
+      assert.ok(elapsed < 1_000, `应在剩余总时间内中止，实际耗时 ${elapsed}ms`);
+      assert.equal(f.attempts, 1);
+      assert.equal(f.delegates.length, 0);
+      assert.equal(detail.stage, "allowance");
+      assert.equal(detail.source, "local_deadline");
+      assert.equal(detail.category, "permanent_failure");
+    } finally { await f.close(); }
+  }
+
+  // 2. 第 1 次单次超时后退避重试成功。
+  {
+    const waitsBefore = retryWaits.length;
+    const f = await shortFixture((n, _req, res) => {
+      if (n === 1) return;
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ remaining_tokens: 64, policy_required: true }));
+    }, { timeoutMs: 45, deadlineOffsetMs: 5_000, cacheKey: "1997-local-deadline-retry-ok" });
+    try {
+      const events = await f.request();
+      assert.equal(events[0]?.type, "done");
+      assert.equal(f.attempts, 2);
+      assert.equal(f.delegates.length, 1);
+      assert.equal(retryWaits.length - waitsBefore, 1);
+    } finally { await f.close(); }
+  }
+
+  // 3. 第 1 次 local_deadline 后，退避期间调用方取消：立即停止并归类 caller_abort + permanent_failure。
+  {
+    const controller = new AbortController();
+    (globalThis as any).__deepsonarRetryGate = (done: () => void) => {
+      controller.abort();
+      queueMicrotask(done);
+    };
+    const f = await shortFixture((_n, _req, _res) => { /* hang */ }, {
+      timeoutMs: 45,
+      deadlineOffsetMs: 5_000,
+      cacheKey: "1997-caller-abort-during-backoff",
+    });
+    try {
+      const { detail } = parseDiag(await f.request({ signal: controller.signal }));
+      assert.equal(f.attempts, 1);
+      assert.equal(f.delegates.length, 0);
+      assert.equal(detail.source, "caller_abort");
+      assert.equal(detail.category, "permanent_failure");
+    } finally {
+      delete (globalThis as any).__deepsonarRetryGate;
+      await f.close();
+    }
+  }
+
+  // 4. 第 1 次 local_deadline 后，第 2 次尝试期间调用方取消：归类 caller_abort + permanent_failure。
+  {
+    const controller = new AbortController();
+    const f = await shortFixture((n, _req, _res) => {
+      if (n === 2) controller.abort();
+    }, { timeoutMs: 45, deadlineOffsetMs: 5_000, cacheKey: "1997-caller-abort-second-attempt" });
+    try {
+      const { detail } = parseDiag(await f.request({ signal: controller.signal }));
+      assert.equal(f.attempts, 2);
+      assert.equal(f.delegates.length, 0);
+      assert.equal(detail.source, "caller_abort");
+      assert.equal(detail.category, "permanent_failure");
+    } finally { await f.close(); }
+  }
+
+  // 5. 连续 3 次 local_deadline 且调用方未取消、总预算充足：归类 local_deadline + transient_retryable。
+  {
+    const f = await shortFixture((_n, _req, _res) => { /* hang */ }, {
+      timeoutMs: 45,
+      deadlineOffsetMs: 5_000,
+      cacheKey: "1997-local-deadline-exhausted",
+    });
+    try {
+      const { detail } = parseDiag(await f.request());
+      assert.equal(f.attempts, 3);
+      assert.equal(f.delegates.length, 0);
+      assert.equal(detail.stage, "allowance");
+      assert.equal(detail.source, "local_deadline");
+      assert.equal(detail.category, "transient_retryable");
+    } finally { await f.close(); }
+  }
+
+  // 6. 总预算已过期：0 次请求，permanent_failure + local_deadline。
+  {
+    const f = await shortFixture((_n, _req, res) => {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ remaining_tokens: 64, policy_required: true }));
+    }, { timeoutMs: 45, deadlineOffsetMs: -10, cacheKey: "1997-deadline-pre-expired" });
+    try {
+      const { detail } = parseDiag(await f.request());
+      assert.equal(f.attempts, 0);
+      assert.equal(f.delegates.length, 0);
+      assert.equal(detail.source, "local_deadline");
+      assert.equal(detail.category, "permanent_failure");
     } finally { await f.close(); }
   }
 });

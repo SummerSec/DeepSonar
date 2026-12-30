@@ -64,13 +64,14 @@ export async function* streamDshSdkCall({ model, context, options, frozenIdentit
   const remainingMs = deadlineMs === null ? Infinity : deadlineMs - Date.now();
   if (remainingMs <= 0) fail('DSH_BUDGET_DEADLINE_EXHAUSTED');
   const deadlineSignal = remainingMs <= 2_147_483_647 ? AbortSignal.timeout(remainingMs) : undefined;
-  const signal = deadlineSignal && options.signal ? AbortSignal.any([deadlineSignal, options.signal]) : deadlineSignal ?? options.signal;
+  const signal = deadlineSignal && options?.signal ? AbortSignal.any([deadlineSignal, options.signal]) : deadlineSignal ?? options?.signal;
   const expired = () => deadlineMs !== null && Date.now() >= deadlineMs;
   let retryOf;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     signal?.throwIfAborted();
     if (expired()) fail('DSH_BUDGET_DEADLINE_EXHAUSTED');
-    const prepared = await prepareSdkCall({ model, context, options, signal, frozenIdentity, piAiRoot });
+    // Pass only the caller signal to readMainAllowance; pendingTimeoutMs enforces deadlineMs as local_deadline.
+    const prepared = await prepareSdkCall({ model, context, options, signal: options?.signal, frozenIdentity, piAiRoot });
     const requestId = randomUUID();
     const headers = Object.fromEntries(Object.entries(prepared.options?.headers ?? {})
       .filter(([name]) => !['x-deepsonar-request-id','x-deepsonar-retry-of'].includes(name.toLowerCase())));

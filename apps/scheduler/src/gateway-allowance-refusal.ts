@@ -16,3 +16,14 @@ export function allowanceRefusalGroup(code: unknown): AllowanceRefusalGroup {
   if (code.startsWith("GATEWAY_")) return "gateway";
   return "other";
 }
+
+export const ALLOWANCE_SLOW_STAGE_SECONDS = 2;
+
+export function warnSlowAllowanceStage(stage: "lookup" | "budget", durationSeconds: number): void {
+  if (durationSeconds < ALLOWANCE_SLOW_STAGE_SECONDS) return;
+  console.warn("[gateway] slow allowance stage", {
+    route: "/gateway/_allowance",
+    stage,
+    duration_ms: Math.round(durationSeconds * 1000),
+  });
+}

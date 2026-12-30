@@ -92,6 +92,67 @@ function immutablePlanV2Shape(plan: V2Plan) {
   };
 }
 
+async function dispatchedPlanV2Tasks(
+  tx: EventIngestionTransaction,
+  canvasId: string,
+  projectId: string,
+  ownerId: string,
+  objectiveId: string,
+) {
+  return tx`
+    SELECT payload_json->'plan_context' AS context
+    FROM jobs
+    WHERE project_id=${projectId} AND canvas_id=${canvasId}
+      AND payload_json->'plan_context'->>'protocol'='2'
+      AND (payload_json->'plan_context'->>'plan_job_id'=${ownerId}
+        OR payload_json->'plan_context'->>'objective_id'=${objectiveId})`;
+}
+
+/**
+ * Lock-free guard for event-ingestion preflight (#1997): skip task snapshot preparation
+ * when authoritative Plan v2 validation would reject earlier (shape/budget/unprojected from).
+ */
+export async function isPlanV2PreflightEligible(
+  tx: EventIngestionTransaction,
+  job: Record<string, unknown>,
+  payload: Extract<SubmitPlanPayload, { plan: { v: 2 } }>,
+  canvasId: string,
+  projectId: string,
+  ownerId: string,
+  objective: PersistedPlanObjective,
+): Promise<boolean> {
+  if (payload.plan.objective_id !== objective.objective_id || payload.plan.objective_revision !== objective.revision) {
+    return false;
+  }
+  if (contentSha256(immutablePlanV2Shape(payload.plan)) !== contentSha256({
+    objective_id: objective.objective_id,
+    objective_revision: objective.revision,
+    goal: objective.goal,
+    completion: canonicalCompletion(objective.completion),
+    budget: objective.budget,
+  })) {
+    return false;
+  }
+  if (payload.plan.tasks.length > payload.plan.budget.max_tasks) return false;
+  const dispatched = await dispatchedPlanV2Tasks(tx, canvasId, projectId, ownerId, objective.objective_id);
+  const nextTasks = new Map(payload.plan.tasks.map((task) => [task.id, task]));
+  for (const row of dispatched) {
+    const context = row.context as Record<string, unknown> | null;
+    if (context?.objective_revision !== objective.revision) continue;
+    const taskId = typeof context?.task_id === "string" ? context.task_id : null;
+    const taskSha = typeof context?.task_sha256 === "string" ? context.task_sha256 : null;
+    const task = taskId ? nextTasks.get(taskId) : undefined;
+    if (!taskId || !taskSha || !task || taskSha !== contentSha256(task)) return false;
+  }
+  const newTasks = payload.plan.tasks.filter((task) => !dispatched.some((row) =>
+    row.context?.objective_revision === objective.revision && row.context?.task_id === task.id));
+  const authorPayload = job.payload_json as { graph_query?: { projected_node_ids?: unknown } } | null;
+  const seen = new Set(Array.isArray(authorPayload?.graph_query?.projected_node_ids)
+    ? authorPayload.graph_query.projected_node_ids : []);
+  if (newTasks.some((task) => task.from.some((id) => !seen.has(id)))) return false;
+  return dispatched.length + newTasks.length <= objective.budget.max_tasks;
+}
+
 async function assertNoUnknownPlanEffects(tx: EventIngestionTransaction, canvasId: string, projectId: string): Promise<void> {
   const db = tx as unknown as typeof sql;
   const [unknown] = await tx`
@@ -268,13 +329,7 @@ async function validateAndPreparePlanV2(
     throw new ControlInputError("invalid_payload", "已提交路线不能修改 assumptions；请把方法变化写入任务", "plan.assumptions");
   }
 
-  const dispatched = await tx`
-    SELECT payload_json->'plan_context' AS context
-    FROM jobs
-    WHERE project_id=${projectId} AND canvas_id=${canvasId}
-      AND payload_json->'plan_context'->>'protocol'='2'
-      AND (payload_json->'plan_context'->>'plan_job_id'=${ownerId}
-        OR payload_json->'plan_context'->>'objective_id'=${objective.objective_id})`;
+  const dispatched = await dispatchedPlanV2Tasks(tx, canvasId, projectId, ownerId, objective.objective_id);
   const nextTasks = new Map(payload.plan.tasks.map((task) => [task.id, task]));
   for (const row of dispatched) {
     const context = row.context as Record<string, unknown> | null;

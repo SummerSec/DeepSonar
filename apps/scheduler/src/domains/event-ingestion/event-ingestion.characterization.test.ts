@@ -90,3 +90,99 @@ test("canvas side effects connect fact, human, and fallback intent nodes with ed
     "request_human must link the requesting job/intent node to the created human node",
   );
 });
+
+test("#1997 plan-preflight reuses fresh prepared tasks with 0 tx-local prepares and falls back on drift", async () => {
+  const {
+    capturePlanPreflightStamp,
+    isPreflightedPlanFresh,
+    normalizeRuntimeImageVersionIds,
+    resolvePreparedPlanTasks,
+    runPlanPreflight,
+    sha256CanonicalJson,
+  } = await import("./plan-preflight.js");
+
+  assert.equal(sha256CanonicalJson({ b: 1, a: [2, { d: 4, c: 3 }] }), sha256CanonicalJson({ a: [2, { c: 3, d: 4 }], b: 1 }));
+  assert.deepEqual(
+    normalizeRuntimeImageVersionIds([null, "bad-id", "11111111-1111-4111-8111-111111111111", "11111111-1111-4111-8111-111111111111"]),
+    ["11111111-1111-4111-8111-111111111111"],
+  );
+
+  const imgId = "11111111-1111-4111-8111-111111111111";
+  const state = {
+    project_updated_at: "2026-12-30T00:00:00.000000Z",
+    roles_watermark: "10:aaa/10:bbb",
+    trusted_images_watermark: "1:2026-12-30T00:00:00.000000Z:ccc",
+    credentials_watermark: "1:1:ddd",
+    trusted_selected_count: 1,
+  };
+  const ownerRow = { id: "owner-1", status: "running", agent_snapshot_json: { role_kind: "hub", v: 1 } };
+  const canvasRow = { target_json: { plan_objective: { objective_id: "obj-1", revision: 1 } }, change_revision: "3", status: "active" };
+  const events: string[] = [];
+  const makeDb = (tag: string) => (async (strings: TemplateStringsArray) => {
+    const query = strings.join(" ");
+    if (query.includes("FROM projects WHERE id")) { events.push(`${tag}:watermark`); return [{ ...state }]; }
+    if (query.includes("FROM canvases WHERE id")) { events.push(`${tag}:canvas`); return [{ ...canvasRow }]; }
+    if (query.includes("FROM jobs")) { events.push(`${tag}:owner`); return [{ ...ownerRow }]; }
+    throw new Error(`Unexpected query: ${query}`);
+  }) as never;
+
+  const stamp = await capturePlanPreflightStamp(makeDb("cap"), { canvasId: "c1", projectId: "p1", planJobId: "owner-1" });
+  assert.ok(stamp);
+  assert.deepEqual(events, ["cap:canvas", "cap:owner", "cap:watermark"]);
+
+  events.length = 0;
+  const tasks = [{ id: "t1" }, { id: "t2" }, { id: "t3" }];
+  const preflighted = await runPlanPreflight<{ owner: Record<string, unknown>; idx: number }>(makeDb("pre"), {
+    eventId: "ev-1", jobId: "owner-1", canvasId: "c1", projectId: "p1", planJobId: "owner-1",
+    objectiveId: "obj-1", objectiveRevision: "1", tasks, canvas: canvasRow,
+    prepareTask: async (i) => {
+      events.push(`prepare:${i}`);
+      return { entry: { owner: { stale: true }, idx: i }, runtimeImageVersionId: imgId };
+    },
+  });
+  assert.ok(preflighted);
+  // Stamp must be captured strictly before preparing any task.
+  assert.deepEqual(events, ["pre:owner", "pre:watermark", "prepare:0", "prepare:1", "prepare:2"]);
+
+  // Fresh hit: 0 tx-local prepareTask calls, locked owner replaces preflight owner.
+  const lockedOwner = { ...ownerRow, locked: true };
+  let txPrepares = 0;
+  const txDb = (async (strings: TemplateStringsArray) => {
+    const query = strings.join(" ");
+    if (query.includes("FROM jobs")) return [lockedOwner];
+    if (query.includes("FROM projects WHERE id")) return [{ ...state }];
+    throw new Error(`Unexpected tx query: ${query}`);
+  }) as never;
+  const resolved = await resolvePreparedPlanTasks(txDb, {
+    eventId: "ev-1", jobId: "owner-1", canvasId: "c1", projectId: "p1", planJobId: "owner-1",
+    objectiveId: "obj-1", objectiveRevision: "1", tasks, canvas: canvasRow,
+    preflightedPlan: preflighted,
+    prepareTask: async (i) => { txPrepares += 1; return { owner: lockedOwner, idx: i + 100 }; },
+  });
+  assert.equal(txPrepares, 0);
+  assert.equal(resolved.get("t1")?.owner, lockedOwner);
+  assert.equal(resolved.get("t3")?.idx, 2);
+
+  // Every drift dimension invalidates reuse and falls back to tx-local prepare.
+  assert.equal(await isPreflightedPlanFresh(txDb, preflighted, {
+    eventId: "ev-1", jobId: "owner-1", canvasId: "c1", projectId: "p1", planJobId: "owner-1",
+    objectiveId: "obj-1", objectiveRevision: "1", taskIds: ["t1", "t2", "t3"],
+    canvas: { ...canvasRow, change_revision: "4" }, owner: lockedOwner,
+  }), false);
+  assert.equal(await isPreflightedPlanFresh(txDb, preflighted, {
+    eventId: "ev-1", jobId: "owner-1", canvasId: "c1", projectId: "p1", planJobId: "owner-1",
+    objectiveId: "obj-1", objectiveRevision: "1", taskIds: ["t1", "t2", "t4"],
+    canvas: canvasRow, owner: lockedOwner,
+  }), false);
+
+  state.trusted_selected_count = 0;
+  let fallbackPrepares = 0;
+  const fallback = await resolvePreparedPlanTasks(txDb, {
+    eventId: "ev-1", jobId: "owner-1", canvasId: "c1", projectId: "p1", planJobId: "owner-1",
+    objectiveId: "obj-1", objectiveRevision: "1", tasks, canvas: canvasRow,
+    preflightedPlan: preflighted,
+    prepareTask: async (i) => { fallbackPrepares += 1; return { owner: lockedOwner, idx: i + 100 }; },
+  });
+  assert.equal(fallbackPrepares, 3);
+  assert.equal(fallback.get("t1")?.idx, 100);
+});
