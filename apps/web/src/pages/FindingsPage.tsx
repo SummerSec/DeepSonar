@@ -26,6 +26,7 @@ const FINDING_COLUMNS: readonly TableColumnToggleOption[] = [
   { key: "state", label: "验证与处置" },
   { key: "updated_at", label: "更新时间" },
 ];
+export const DEFAULT_HIDDEN_FINDING_COLUMNS = ["source", "location"] as const;
 import { SearchableMultiSelect } from "../SearchableSelect";
 import { readMultiSearchParam } from "../searchable-select-model";
 import {
@@ -125,7 +126,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
   const [searchDraft, setSearchDraft] = useState(q);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [density, setDensity] = useState<TableDensity>("comfortable");
-  const [hiddenCols, setHiddenCols] = useState<Set<string>>(() => new Set());
+  const [hiddenCols, setHiddenCols] = useState<Set<string>>(() => new Set(DEFAULT_HIDDEN_FINDING_COLUMNS));
   const [undoSearch, setUndoSearch] = useState<string | null>(null);
 
   useEffect(() => {
@@ -418,7 +419,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
       {/* 桌面与平板：表头纯列标题，筛选统一在上方 FilterBar，窄桌面可横向滚动不裁切 */}
       <div className={`hidden min-w-0 md:block${density === "compact" ? " ds-density-compact" : ""}`}>
         <DataTable>
-          <table className="w-full min-w-[780px]">
+          <table className={`w-full ${showCol("source") || showCol("location") ? "min-w-[780px]" : "min-w-[600px]"}`}>
             <thead>
               <tr>
                 {canLaunchCompose && <th className={`${thCls} w-10`}><span className="sr-only">选择</span></th>}
