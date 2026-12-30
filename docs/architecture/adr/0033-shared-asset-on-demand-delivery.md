@@ -174,7 +174,7 @@
 #### 7.5 增补：内容寻址外置冻结目录与工件生命周期（#2013，schema 117）
 
 - **精简快照与外置目录去重**：新建作业的完整冻结候选清单写入 `shared_asset_frozen_catalogs(project_id, selection_revision, item_count, items_json)`，按 `(project_id, selection_revision)` 内容寻址去重；`jobs.agent_snapshot_json.shared_assets` 仅保留显式输入与初始交付条目，同时记录 `shared_assets_catalog_ref` 与 `shared_assets_catalog_summary`。历史旧作业缺少 `shared_assets_catalog_ref` 时继续按内联 `shared_assets` 只读兼容；新作业外置目录缺失时 fail-closed（`503 shared_asset_frozen_catalog_unavailable`），绝不回退实时目录或伪装为空数组。
-- **工件生命周期、角色与开放标签**：`shared_assets` 新增 `lifecycle`（`canvas_artifact` / `project_reusable`）、`source_canvas_id`、`artifact_role` 与 `domain_tags_json`。Agent 在画布上下文发布的项目工件默认归属 `canvas_artifact`（仅来源画布或受控内部冻结/报告路径的显式 UUID 关联可见；普通跨画布 `shared_asset_inputs` 不得访问未提升的 `canvas_artifact`），管理端通过 `POST /shared-assets/:id/promote` 提升为 `project_reusable` 并写入持久审计；平台资产禁止设为 `canvas_artifact`。
+- **工件生命周期、角色与开放标签**：`shared_assets` 新增 `lifecycle`（`canvas_artifact` / `project_reusable`）、`source_canvas_id`、`artifact_role` 与 `domain_tags_json`。Agent 在画布上下文发布的项目工件默认归属 `canvas_artifact`（仅来源画布或受控内部冻结/报告路径的显式 UUID 关联可见；普通跨画布 `shared_asset_inputs` 不得访问未提升的 `canvas_artifact`），管理端通过 `POST /shared-assets/:id/promote` 提升为 `project_reusable` 并写入持久审计；平台资产与 `finding` 作用域资产均禁止设为 `canvas_artifact`（`finding` 恒为 `project_reusable`）。
 - **保留保护与跨实例迁移**：`usage-retention.ts`（`active_frozen`）与 `deleteSharedAsset` 引用检查均同步覆盖 `shared_asset_frozen_catalogs` 与旧内联快照；跨实例 `.deepsonarpack` 导入导出随任务携带被引用的净化目录至 `data/shared_asset_frozen_catalogs.jsonl`（不修改目标实例活跃目录），引用缺失时标记 `shared_assets_catalog_resolution: "unavailable"`。
 
 ### 8. 注意力成本评审（`NFR-UX-001`）与阶段 B–D 验收上线硬门

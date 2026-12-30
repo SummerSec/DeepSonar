@@ -234,7 +234,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 | --- | --- | --- |
 | `list_shared_assets` | 按 `scope`、`prefix`、`query`、`labels`、`lifecycle`、`role`、`tags`、`domains`、`kinds`、`platforms`、`unclassified`、`match`、`prefer`（含中文别名）、`sort`（`relevance` / `key` / `newest`）与绑定修订的 `cursor` 分页查询冻结候选目录与当前 Attempt 交付状态（`delivered`、`candidate_count`、`delivered_count`、`summary`、`updated_at`）；每页实时重验当前权限与项目平台开关，**仅本 Attempt 已确认交付条目返回 `read_path` / `mount_path`** | 透明：元数据来自外置冻结目录表或历史内联快照（剥离 `blob_uri`）与实时数据库授权/交付账本，静态副本仅含初始交付文件 |
 | `request_shared_asset` | 仅普通 Worker 角色（`role_kind=role`）可用；成对提交 `(version_id, content_sha256)` 与 UUID `Idempotency-Key` 申请单文件只读交付；可修正错误走 `RepairFeedback`，`effect_pending`/`unknown` 仅允许 `GET ?receipt_key=<uuid>` 只读对账、严禁自动重放 | Scheduler 事务外从 `shared_asset_blobs` 读取字节到同卷根 `staging/` 校验摘要，短临界区复核权限/租约/代际后硬链接原子曝光至 `published/` |
-| `publish_shared_asset` | 提案工作区文件路径与可选 `summary` / `labels` / `lifecycle` / `role` / `tags`（Agent 画布内发布默认 `canvas_artifact`） | Scheduler `createSharedAsset` → BlobStore `put` |
+| `publish_shared_asset` | 提案工作区文件路径与可选 `summary` / `labels` / `lifecycle` / `role` / `tags`（仅 `scope=project` 在画布内发布默认 `canvas_artifact`，`scope=finding` 禁止 `canvas_artifact` 且默认 `project_reusable`） | Scheduler `createSharedAsset` → BlobStore `put` |
 
 Agent 不会获得任何 S3 凭据，也不得直接访问对象存储。平台有意**不提供**直连对象存储的 `download_shared_asset` 控制工具：受控按需交付（`request_shared_asset`）与双运行时只读 `published/` 发布子树继续保持「Agent 只提案、Scheduler 拥有字节、权限校验与外部访问」的可信内核边界。
 
