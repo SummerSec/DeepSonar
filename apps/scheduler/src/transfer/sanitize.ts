@@ -64,10 +64,21 @@ const FROZEN_CATALOG_ENTRY_STRING_KEYS = [
 
 /** 跨实例迁移的外置冻结目录条目净化：仅保留历史范围证据，剥离 blob_uri、labels、classification 与宿主路径。 */
 export function sanitizeFrozenSharedAssetCatalogItems(items: unknown): Array<Record<string, unknown>> {
-  if (!Array.isArray(items)) return [];
+  return sanitizeFrozenSharedAssetCatalogItemsStrict(items).items;
+}
+
+export function sanitizeFrozenSharedAssetCatalogItemsStrict(
+  items: unknown,
+  declaredCount?: unknown,
+): { items: Array<Record<string, unknown>>; valid: boolean; reason?: string } {
+  if (!Array.isArray(items)) {
+    return { items: [], valid: false, reason: "items_not_array" };
+  }
   const out: Array<Record<string, unknown>> = [];
   for (const raw of items) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { items: out, valid: false, reason: "malformed_item" };
+    }
     const item = raw as Record<string, unknown>;
     const clean: Record<string, unknown> = {};
     for (const key of FROZEN_CATALOG_ENTRY_STRING_KEYS) {
@@ -84,9 +95,18 @@ export function sanitizeFrozenSharedAssetCatalogItems(items: unknown): Array<Rec
     if (Array.isArray(item.selection_basis)) {
       clean.selection_basis = item.selection_basis.filter((basis): basis is string => typeof basis === "string" && basis.length > 0);
     }
+    if (!clean.version_id && !clean.asset_id) {
+      return { items: out, valid: false, reason: "missing_item_identity" };
+    }
     out.push(clean);
   }
-  return out;
+  if (declaredCount !== undefined && declaredCount !== null) {
+    const expected = typeof declaredCount === "number" ? declaredCount : Number(declaredCount);
+    if (!Number.isInteger(expected) || expected < 0 || expected !== out.length) {
+      return { items: out, valid: false, reason: "item_count_mismatch" };
+    }
+  }
+  return { items: out, valid: true };
 }
 
 /** 历史 snapshot 净化：去掉 sandbox / 运行态，credential 改逻辑引用 */

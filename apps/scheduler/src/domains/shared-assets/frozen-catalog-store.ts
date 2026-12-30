@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { FrozenSharedAssetsCatalogSummary } from "@deepsonar/shared-types";
 import type { sql } from "../../db.js";
 import type { SharedAssetSelection } from "./application.js";
@@ -29,6 +30,29 @@ function isUnclassifiedEntry(entry: Record<string, unknown>): boolean {
 function stripHostFields(asset: SharedAssetSelection): SharedAssetSelection {
   const { blob_uri: _blobUri, ...safe } = asset;
   return safe;
+}
+
+/**
+ * 基于基础选择摘要与完整规范化冻结条目元数据（生命周期、来源画布、工件角色、领域标签）
+ * 计算外置冻结目录键，确保工件提升或元数据变更后新作业生成新目录而不复用旧条目。
+ */
+export function computeFrozenCatalogRevision(
+  baseRevision: string,
+  assets: readonly SharedAssetSelection[],
+): string {
+  if (!baseRevision || assets.length === 0) return baseRevision;
+  const meta = assets
+    .map((asset) => ({
+      version_id: asset.version_id,
+      lifecycle: asset.lifecycle ?? "project_reusable",
+      source_canvas_id: asset.source_canvas_id ?? null,
+      artifact_role: asset.artifact_role ?? "other",
+      domain_tags: [...new Set((asset.domain_tags ?? []).map((t) => String(t).trim().toLowerCase()).filter(Boolean))].sort(),
+    }))
+    .sort((a, b) => (a.version_id < b.version_id ? -1 : a.version_id > b.version_id ? 1 : 0));
+  return createHash("sha256")
+    .update(JSON.stringify({ base_revision: baseRevision, meta }))
+    .digest("hex");
 }
 
 export function buildCompactSnapshotSharedAssets(

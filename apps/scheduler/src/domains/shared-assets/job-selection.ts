@@ -28,6 +28,7 @@ import type {
 import { readStoredDomainTags } from "./artifact-metadata.js";
 import {
   buildCompactSnapshotSharedAssets,
+  computeFrozenCatalogRevision,
   hydrateSnapshotSharedAssets,
   SharedAssetFrozenCatalogUnavailableError,
   upsertSharedAssetFrozenCatalog,
@@ -368,9 +369,7 @@ export async function resolvePhaseBSharedAssetSelection(
     ? [...new Set((options.sharedAssetInputs ?? []).map((item) => item.version_id.trim()).filter((id) => uuidRe.test(id)))]
     : [];
   const extraExactVersionUuids = [...new Set([...explicitAssocUuids, ...frozenInputUuids])];
-  const currentCanvasId = options.canvasId && uuidRe.test(options.canvasId.trim())
-    ? options.canvasId.trim()
-    : null;
+  const currentCanvasId = options.canvasId?.trim() || null;
 
   const rawRows = await db<Array<Record<string, unknown>>>`
     SELECT a.id::text AS asset_id,
@@ -407,7 +406,7 @@ export async function resolvePhaseBSharedAssetSelection(
     WHERE a.status = 'active' AND (
       (a.scope_type = 'project' AND a.project_id = ${projectId} AND (
         a.lifecycle = 'project_reusable'
-        OR (${currentCanvasId !== null} AND a.source_canvas_id = ${currentCanvasId}::uuid)
+        OR (${currentCanvasId !== null} AND a.source_canvas_id = ${currentCanvasId})
         OR (${extraExactVersionUuids.length > 0} AND v.id = ANY(${extraExactVersionUuids.length ? extraExactVersionUuids : ["00000000-0000-0000-0000-000000000000"]}::uuid[]))
       ))
       OR (a.scope_type = 'platform' AND ${platformEnabled})
@@ -643,7 +642,7 @@ export async function resolvePhaseBSharedAssetSelection(
   }
 
   const effectiveInitialDeliveryIds = [...frozen.initial_delivery_version_ids];
-  const effectiveRevision = frozen.selection_revision;
+  const baseRevision = frozen.selection_revision;
 
   const initialSet = new Set(effectiveInitialDeliveryIds);
   const explicitAssociatedSet = new Set(frozen.explicitly_associated_version_ids);
@@ -706,6 +705,7 @@ export async function resolvePhaseBSharedAssetSelection(
     };
   });
 
+  const effectiveRevision = computeFrozenCatalogRevision(baseRevision, assets);
   if (assets.length > 0 && options.persistFrozenCatalog !== false) {
     await upsertSharedAssetFrozenCatalog(db, projectId, effectiveRevision, assets);
   }

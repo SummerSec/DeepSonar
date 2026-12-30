@@ -4,7 +4,7 @@
 import { unlink } from "node:fs/promises";
 import { describeHistory, historyError, validateHistory, type AssetHistory, type HistorySummary } from "./history.js";
 import { importHistory } from "./history-import.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { FactVerificationStatus, validateModuleSelectors } from "@deepsonar/shared-types";
 import {
   projectCredentialMetadata,
@@ -38,7 +38,7 @@ import {
   type OpenedPack,
 } from "./pack.js";
 import { CONFIG_MODULES, MODULE_DEPS, isConfigOnly, type ModuleKey } from "./modules.js";
-import { archiveJobStatus, assertProjectRoleIdentityAbsent, parseTransferredDshTaskMode, sanitizeFrozenSharedAssetCatalogItems } from "./sanitize.js";
+import { archiveJobStatus, assertProjectRoleIdentityAbsent, parseTransferredDshTaskMode, sanitizeFrozenSharedAssetCatalogItemsStrict } from "./sanitize.js";
 
 function sanitizeImportedProjectConfig(cfg: Record<string, unknown>): Record<string, unknown> {
   const next = { ...cfg };
@@ -609,17 +609,43 @@ async function importTasks(
   }
 
   // 导入外置共享资产冻结目录（仅作为历史范围证据，绝不写入目标活跃 shared_assets）。
+  // 内容缺损、声明数量不符或同 revision 内容矛盾时，不得登记为可用目录，引用作业须标为 unavailable。
   const frozenCatalogRows = readJsonl(pack.files, "data/shared_asset_frozen_catalogs.jsonl");
   const importedCatalogRefs = new Set<string>();
+  const importedCatalogHashes = new Map<string, string>();
+  const rejectedCatalogRefs = new Set<string>();
   for (const row of frozenCatalogRows) {
     const rev = typeof row.selection_revision === "string" ? row.selection_revision.trim() : "";
     if (!rev) continue;
-    const items = sanitizeFrozenSharedAssetCatalogItems(row.items_json);
+    const checked = sanitizeFrozenSharedAssetCatalogItemsStrict(row.items_json, row.item_count);
+    if (!checked.valid) {
+      if (importedCatalogRefs.has(rev)) {
+        await tx`DELETE FROM shared_asset_frozen_catalogs WHERE project_id = ${projectId} AND selection_revision = ${rev}`;
+        importedCatalogRefs.delete(rev);
+      }
+      rejectedCatalogRefs.add(rev);
+      continue;
+    }
+    if (rejectedCatalogRefs.has(rev)) continue;
+    const contentHash = createHash("sha256").update(JSON.stringify(checked.items)).digest("hex");
+    const prevHash = importedCatalogHashes.get(rev);
+    if (prevHash !== undefined) {
+      if (prevHash !== contentHash) {
+        await tx`DELETE FROM shared_asset_frozen_catalogs WHERE project_id = ${projectId} AND selection_revision = ${rev}`;
+        importedCatalogRefs.delete(rev);
+        rejectedCatalogRefs.add(rev);
+      }
+      continue;
+    }
+    importedCatalogHashes.set(rev, contentHash);
     await tx`
       INSERT INTO shared_asset_frozen_catalogs (project_id, selection_revision, item_count, items_json)
-      VALUES (${projectId}, ${rev}, ${items.length}, ${tx.json(items as never)})
+      VALUES (${projectId}, ${rev}, ${checked.items.length}, ${tx.json(checked.items as never)})
       ON CONFLICT (project_id, selection_revision) DO NOTHING`;
     importedCatalogRefs.add(rev);
+  }
+  if (rejectedCatalogRefs.size > 0) {
+    warnings.push(`${rejectedCatalogRefs.size} 份外置共享资产冻结目录校验失败，已忽略`);
   }
 
   // jobs 阶段 1：无 parent/finding
@@ -801,6 +827,6 @@ async function importTasks(
     }
   }
   if (unavailableCatalogJobs > 0) {
-    warnings.push(`${unavailableCatalogJobs} 个导入作业的外置共享资产冻结目录缺失，已标记为 unavailable，未改写历史数量`);
+    warnings.push(`${unavailableCatalogJobs} 个导入作业的外置共享资产冻结目录不可用，已标记为 unavailable`);
   }
 }

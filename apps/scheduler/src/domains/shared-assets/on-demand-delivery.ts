@@ -34,7 +34,7 @@ import type {
   SharedAssetSelection,
 } from "./application.js";
 import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
-import { buildCompactSnapshotSharedAssets, hydrateSnapshotSharedAssets, SharedAssetFrozenCatalogUnavailableError, upsertSharedAssetFrozenCatalog } from "./frozen-catalog-store.js";
+import { buildCompactSnapshotSharedAssets, computeFrozenCatalogRevision, hydrateSnapshotSharedAssets, SharedAssetFrozenCatalogUnavailableError, upsertSharedAssetFrozenCatalog } from "./frozen-catalog-store.js";
 import { SELECTION_POLICY_VERSION } from "./selection-policy.js";
 import { recordSharedAssetUsage } from "./usage-retention.js";
 
@@ -577,12 +577,16 @@ export async function freezeVerifySharedAssetSnapshot(
     approvedVersionIds,
   });
   const finalAssets = Array.isArray(applied.shared_assets) ? applied.shared_assets : [];
-  if (finalAssets.length > 0 && applied.shared_assets_revision) {
-    await upsertSharedAssetFrozenCatalog(db, input.projectId, applied.shared_assets_revision, finalAssets);
+  const effectiveRevision = applied.shared_assets_revision
+    ? computeFrozenCatalogRevision(applied.shared_assets_revision, finalAssets)
+    : "";
+  if (finalAssets.length > 0 && effectiveRevision) {
+    await upsertSharedAssetFrozenCatalog(db, input.projectId, effectiveRevision, finalAssets);
   }
-  const { compactAssets, catalogRef, catalogSummary } = buildCompactSnapshotSharedAssets(finalAssets, applied.shared_assets_revision ?? "");
+  const { compactAssets, catalogRef, catalogSummary } = buildCompactSnapshotSharedAssets(finalAssets, effectiveRevision);
   return {
     ...applied,
+    ...(effectiveRevision ? { shared_assets_revision: effectiveRevision } : {}),
     shared_assets: compactAssets,
     shared_assets_catalog_ref: catalogRef,
     shared_assets_catalog_summary: catalogSummary,

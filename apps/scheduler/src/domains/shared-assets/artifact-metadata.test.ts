@@ -8,13 +8,14 @@ import {
 } from "./artifact-metadata.js";
 import {
   buildCompactSnapshotSharedAssets,
+  computeFrozenCatalogRevision,
   hydrateSnapshotSharedAssets,
   SharedAssetFrozenCatalogUnavailableError,
 } from "./frozen-catalog-store.js";
 import { shouldExposeSharedAssetPromptHint } from "./on-demand-delivery.js";
 import type { SharedAssetSelection } from "./application.js";
 import { extractFrozenHubReuseCounts } from "../../hub-project-reuse-baseline.js";
-import { sanitizeAgentSnapshot, sanitizeFrozenSharedAssetCatalogItems } from "../../transfer/sanitize.js";
+import { sanitizeAgentSnapshot, sanitizeFrozenSharedAssetCatalogItems, sanitizeFrozenSharedAssetCatalogItemsStrict } from "../../transfer/sanitize.js";
 
 function makeAsset(overrides: Partial<SharedAssetSelection> = {}): SharedAssetSelection {
   return {
@@ -248,4 +249,28 @@ test("transfer sanitize 保留外置引用与摘要并严格剥离 blob_uri/labe
   assert.equal(snap.shared_assets_catalog_ref, "rev-x");
   assert.equal(snap.shared_assets_catalog_resolution, "unavailable");
   assert.equal("extra_field" in (snap.shared_assets_catalog_summary as Record<string, unknown>), false);
+});
+
+test("computeFrozenCatalogRevision 对 lifecycle、source_canvas_id、artifact_role 与 domain_tags 变更生成新键", () => {
+  const base = makeAsset({ lifecycle: "canvas_artifact", source_canvas_id: "canvas-text-a", artifact_role: "evidence", domain_tags: ["web"] });
+  const r1 = computeFrozenCatalogRevision("base-rev", [base]);
+  const rSame = computeFrozenCatalogRevision("base-rev", [{ ...base, domain_tags: ["Web", "web"] }]);
+  const rPromoted = computeFrozenCatalogRevision("base-rev", [{ ...base, lifecycle: "project_reusable" }]);
+  const rRole = computeFrozenCatalogRevision("base-rev", [{ ...base, artifact_role: "harness" }]);
+  const rTag = computeFrozenCatalogRevision("base-rev", [{ ...base, domain_tags: ["api"] }]);
+  assert.equal(r1, rSame);
+  assert.notEqual(r1, rPromoted);
+  assert.notEqual(r1, rRole);
+  assert.notEqual(r1, rTag);
+});
+
+test("sanitizeFrozenSharedAssetCatalogItemsStrict 拒绝非数组、缺损条目、缺标识与数量不符", () => {
+  const ok = sanitizeFrozenSharedAssetCatalogItemsStrict([makeAsset()], 1);
+  assert.equal(ok.valid, true);
+  assert.equal(ok.items.length, 1);
+
+  assert.equal(sanitizeFrozenSharedAssetCatalogItemsStrict("not-array", 1).valid, false);
+  assert.equal(sanitizeFrozenSharedAssetCatalogItemsStrict([makeAsset(), "bad"], 2).valid, false);
+  assert.equal(sanitizeFrozenSharedAssetCatalogItemsStrict([{ key: "no-id" }], 1).valid, false);
+  assert.equal(sanitizeFrozenSharedAssetCatalogItemsStrict([makeAsset()], 2).valid, false);
 });

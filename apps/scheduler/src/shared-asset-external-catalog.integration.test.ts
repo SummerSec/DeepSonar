@@ -60,8 +60,8 @@ test(
     await app.ready();
 
     const projectId = randomUUID();
-    const canvasA = randomUUID();
-    const canvasB = randomUUID();
+    const canvasA = `canvas-a-${randomUUID().slice(0, 8)}`;
+    const canvasB = `canvas-b-${randomUUID().slice(0, 8)}`;
     await sql`INSERT INTO projects(id, name) VALUES (${projectId}, '外置冻结目录验收项目')`;
     await sql`INSERT INTO canvases(id, project_id, title, target_json) VALUES
       (${canvasA}, ${projectId}, '画布A', '{}'::jsonb),
@@ -113,7 +113,30 @@ test(
     assert.equal(canvasArtifact.lifecycle, "canvas_artifact");
     assert.equal(canvasArtifact.source_canvas_id, canvasA);
 
-    // 2. 画布A可见该 canvas_artifact，画布B不可见
+    // 2. 非 UUID 文本画布A可见该 canvas_artifact，画布B不可见；列表筛选与上传请求头接受文本画布 ID
+    const uploadByCanvasRes = await app.inject({
+      method: "POST",
+      url: `/projects/${projectId}/shared-assets`,
+      headers: {
+        ...writeHeaders,
+        "content-type": "text/plain",
+        "x-asset-key": "tmp/header-canvas-text.txt",
+        "x-asset-lifecycle": "canvas_artifact",
+        "x-asset-source-canvas-id": canvasA,
+      },
+      payload: Buffer.from("header-canvas-text"),
+    });
+    assert.equal(uploadByCanvasRes.statusCode, 201, uploadByCanvasRes.body);
+    assert.equal(uploadByCanvasRes.json().source_canvas_id, canvasA);
+
+    const listByCanvasRes = await app.inject({
+      method: "GET",
+      url: `/projects/${projectId}/shared-assets?source_canvas_id=${encodeURIComponent(canvasA)}`,
+      headers: writeHeaders,
+    });
+    assert.equal(listByCanvasRes.statusCode, 200);
+    assert.ok(listByCanvasRes.json().items.some((item: { id: string }) => item.id === canvasArtifact.id));
+
     const selA = await resolveSharedAssetSelection(sql, projectId, [], {
       canvasId: canvasA,
       allowedTools: ["list_shared_assets", "request_shared_asset"],
@@ -128,7 +151,7 @@ test(
     assert.equal(selA.compactAssets.length, 0);
     assert.equal(selA.catalogSummary.total_count, 2);
 
-    // 3. promote 后画布B可见
+    // 3. promote 后画布B可见，且新目录键与旧目录键不同（旧作业保留 canvas_artifact，新作业看到 project_reusable，第三作业复用新目录）
     const promoteRes = await app.inject({
       method: "POST",
       url: `/shared-assets/${canvasArtifact.id}/promote`,
@@ -137,6 +160,48 @@ test(
     assert.equal(promoteRes.statusCode, 200);
     const promotedBody = promoteRes.json();
     assert.equal(promotedBody.lifecycle, "project_reusable");
+
+    const selAAfter = await resolveSharedAssetSelection(sql, projectId, [], {
+      canvasId: canvasA,
+      allowedTools: ["list_shared_assets", "request_shared_asset"],
+    });
+    const selAAfter2 = await resolveSharedAssetSelection(sql, projectId, [], {
+      canvasId: canvasA,
+      allowedTools: ["list_shared_assets", "request_shared_asset"],
+    });
+    assert.notEqual(selAAfter.catalogRef, selA.catalogRef);
+    assert.equal(selAAfter.catalogRef, selAAfter2.catalogRef);
+
+    const oldJobList = await executeListSharedAssetsForJob(sql, {
+      jobId: randomUUID(),
+      attemptId: null,
+      projectId,
+      findingIds: [],
+      snapshot: {
+        shared_assets: selA.compactAssets,
+        shared_assets_revision: selA.revision,
+        shared_assets_catalog_ref: selA.catalogRef,
+        shared_assets_isolation_mode: selA.isolationMode,
+        shared_assets_policy: selA.policy,
+      } as never,
+      rawInput: { lifecycle: "project_reusable" },
+    });
+    const newJobList = await executeListSharedAssetsForJob(sql, {
+      jobId: randomUUID(),
+      attemptId: null,
+      projectId,
+      findingIds: [],
+      snapshot: {
+        shared_assets: selAAfter.compactAssets,
+        shared_assets_revision: selAAfter.revision,
+        shared_assets_catalog_ref: selAAfter.catalogRef,
+        shared_assets_isolation_mode: selAAfter.isolationMode,
+        shared_assets_policy: selAAfter.policy,
+      } as never,
+      rawInput: { lifecycle: "project_reusable" },
+    });
+    assert.equal(oldJobList.assets.some((a) => a.version_id === canvasArtifact.version_id), false);
+    assert.ok(newJobList.assets.some((a) => a.version_id === canvasArtifact.version_id));
 
     const selBAfter = await resolveSharedAssetSelection(sql, projectId, [], {
       canvasId: canvasB,
@@ -284,5 +349,65 @@ test(
       (importedMissingJob.agent_snapshot_json.shared_assets_catalog_summary as Record<string, unknown>).total_count,
       7,
     );
+
+    // 8. 导入项目重新导出后仍保留 unavailable 与历史声明计数
+    const reExportId = randomUUID();
+    await sql`INSERT INTO data_exports(id, project_id, scope, preset, modules_json, status, options_json)
+      VALUES (${reExportId}, ${imported.project_id}, 'project', 'full_project', ${sql.json(["tasks"] as never)}, 'pending', '{}'::jsonb)`;
+    await runExport(reExportId);
+    const [reExp] = await sql`SELECT status, error FROM data_exports WHERE id = ${reExportId}`;
+    assert.equal(reExp.status, "succeeded", String(reExp.error ?? ""));
+
+    // 9. 导入包中 item_count 不符的冻结目录须被拒绝并标引用作业为 unavailable
+    const { loadPackFile, openDeepsonarPack, writeDeepsonarPack } = await import("./transfer/pack.js");
+    const origPack = await openDeepsonarPack(await loadPackFile(String(reExp.artifact_uri)));
+    const badRev = "rev-corrupted-count";
+    const badFiles = new Map(origPack.files);
+    badFiles.delete("checksums.sha256");
+    badFiles.delete("manifest.json");
+    const catKey = "data/shared_asset_frozen_catalogs.jsonl";
+    const prevCats = badFiles.get(catKey)?.toString("utf8") ?? "";
+    badFiles.set(
+      catKey,
+      Buffer.from(`${prevCats}${prevCats && !prevCats.endsWith("\n") ? "\n" : ""}${JSON.stringify({ selection_revision: badRev, item_count: 2, items_json: [{ asset_id: "a1", version_id: "v1" }] })}\n`),
+    );
+    const jobsKey = "data/jobs.jsonl";
+    const prevJobs = badFiles.get(jobsKey)?.toString("utf8") ?? "";
+    badFiles.set(
+      jobsKey,
+      Buffer.from(`${prevJobs}${prevJobs && !prevJobs.endsWith("\n") ? "\n" : ""}${JSON.stringify({
+        id: randomUUID(),
+        canvas_id: canvasB,
+        type: "audit",
+        status: "succeeded",
+        agent_snapshot_json: {
+          name: "audit",
+          shared_assets: [],
+          shared_assets_catalog_ref: badRev,
+          shared_assets_catalog_summary: { total_count: 2, initial_delivery_count: 0, explicit_count: 0, unclassified_count: 0, unclassified_agent_count: 0 },
+        },
+      })}\n`),
+    );
+    const badPackPath = join(transferDir, "bad-catalog.deepsonarpack");
+    const badWritten = await writeDeepsonarPack(
+      [...badFiles.entries()].map(([path, content]) => ({ path, content })),
+      origPack.manifest,
+      badPackPath,
+    );
+    const badImportId = randomUUID();
+    await sql`INSERT INTO data_imports(id, status, source_artifact_uri, source_sha256, selected_modules_json)
+      VALUES (${badImportId}, 'uploaded', ${badPackPath}, ${badWritten.sha256}, ${sql.json(["tasks"] as never)})`;
+    const badApplied = await applyImport(badImportId, { mode: "create_new", project_name: "损坏目录导入-2013" }, true);
+    assert.ok(badApplied.warnings.some((w) => w.includes("校验失败")));
+    const [{ bad_cat_count }] = await sql<[{ bad_cat_count: number }]>`
+      SELECT COUNT(*)::int AS bad_cat_count FROM shared_asset_frozen_catalogs
+      WHERE project_id = ${badApplied.project_id} AND selection_revision = ${badRev}`;
+    assert.equal(bad_cat_count, 0);
+    const [badJob] = await sql<Array<{ agent_snapshot_json: Record<string, unknown> }>>`
+      SELECT agent_snapshot_json FROM jobs
+      WHERE project_id = ${badApplied.project_id}
+        AND agent_snapshot_json->>'shared_assets_catalog_ref' = ${badRev}`;
+    assert.ok(badJob);
+    assert.equal(badJob.agent_snapshot_json.shared_assets_catalog_resolution, "unavailable");
   },
 );
