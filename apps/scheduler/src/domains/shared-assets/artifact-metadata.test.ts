@@ -73,6 +73,14 @@ test("normalizeSharedAssetLifecycle: Agent 画布内默认 canvas_artifact，平
     /asset_platform_lifecycle_forbidden/,
   );
   assert.throws(
+    () => normalizeSharedAssetLifecycle({ scope: "finding", origin: "agent", lifecycle: "canvas_artifact", canvasId: "44444444-4444-4444-8444-444444444444" }),
+    /asset_finding_lifecycle_forbidden/,
+  );
+  assert.deepEqual(
+    normalizeSharedAssetLifecycle({ scope: "finding", origin: "agent", canvasId: "44444444-4444-4444-8444-444444444444" }),
+    { lifecycle: "project_reusable", sourceCanvasId: "44444444-4444-4444-8444-444444444444" },
+  );
+  assert.throws(
     () => normalizeSharedAssetLifecycle({ scope: "project", origin: "agent", lifecycle: "unknown" }),
     /invalid_asset_lifecycle/,
   );
@@ -419,4 +427,20 @@ test("sanitizeFrozenSharedAssetCatalogItemsStrict 拒绝非数组、缺损条目
   assert.equal(sanitizeFrozenSharedAssetCatalogItemsStrict([makeAsset(), "bad"], 2).valid, false);
   assert.equal(sanitizeFrozenSharedAssetCatalogItemsStrict([{ key: "no-id" }], 1).valid, false);
   assert.equal(sanitizeFrozenSharedAssetCatalogItemsStrict([makeAsset()], 2).valid, false);
+});
+
+test("OpenAPI /shared-assets/{id}/promote 声明 assets:read 要求与全部 4xx 错误体 Schema", async () => {
+  const { buildOpenApiDocument } = await import("../../openapi.js");
+  const doc = buildOpenApiDocument() as {
+    paths: Record<string, { post?: { description?: string; responses?: Record<string, { content?: Record<string, { schema?: unknown }> }> } }>;
+  };
+  const promoteOp = doc.paths["/shared-assets/{id}/promote"]?.post;
+  assert.ok(promoteOp);
+  assert.match(promoteOp.description ?? "", /assets:read/);
+  for (const status of ["400", "403", "404", "409"]) {
+    assert.ok(
+      promoteOp.responses?.[status]?.content?.["application/json"]?.schema,
+      `promote ${status} 响应必须声明 application/json ErrorSchema`,
+    );
+  }
 });

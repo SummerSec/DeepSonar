@@ -379,6 +379,7 @@ test("共享资产元数据错误映射携带准确字段路径与中文可行�
     { message: "invalid_asset_role: bad", expectedPath: "role", forbiddenCode: "invalid_asset_role" },
     { message: "invalid_asset_domain_tags: too many", expectedPath: "tags", forbiddenCode: "invalid_asset_domain_tags" },
     { message: "asset_platform_lifecycle_forbidden", expectedPath: "lifecycle", forbiddenCode: "asset_platform_lifecycle_forbidden" },
+    { message: "asset_finding_lifecycle_forbidden", expectedPath: "lifecycle", forbiddenCode: "asset_finding_lifecycle_forbidden" },
     { message: "asset_source_canvas_required", expectedPath: "source_canvas_id", forbiddenCode: "asset_source_canvas_required" },
     { message: "asset_source_canvas_not_in_project", expectedPath: "source_canvas_id", forbiddenCode: "asset_source_canvas_not_in_project" },
     { message: "asset_canvas_artifact_conflict", expectedPath: "key", forbiddenCode: "asset_canvas_artifact_conflict" },

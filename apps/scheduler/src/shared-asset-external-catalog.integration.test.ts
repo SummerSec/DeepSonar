@@ -1244,5 +1244,139 @@ test(
     });
     assert.equal(archivedPromoteRes.statusCode, 409);
     assert.equal(archivedPromoteRes.json().error, "asset_archived");
+
+    // 15b. finding 作用域禁止写入 canvas_artifact（HTTP 上传、Agent 控制面重试闭环、PATCH 拒绝）
+    const findingCanvasUploadRes = await app.inject({
+      method: "POST",
+      url: `/findings/${promFindingId}/shared-assets`,
+      headers: {
+        ...promReadWriteHeaders,
+        "content-type": "application/octet-stream",
+        "x-asset-content-type": "text/plain",
+        "x-asset-key": "finding/canvas-forbidden.txt",
+        "x-asset-lifecycle": "canvas_artifact",
+        "x-asset-source-canvas-id": promoteRejCanvasId,
+      },
+      payload: Buffer.from("finding-cannot-be-canvas-artifact"),
+    });
+    assert.equal(findingCanvasUploadRes.statusCode, 403, findingCanvasUploadRes.body);
+    assert.equal(findingCanvasUploadRes.json().error, "asset_finding_lifecycle_forbidden");
+
+    const promAgentJobId = randomUUID();
+    const promAgentAttemptId = randomUUID();
+    const promAgentSandbox = `sbx-${randomUUID()}`;
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, finding_id, type, status, sandbox_id, lease_expires_at, agent_snapshot_json)
+      VALUES (${promAgentJobId}, ${promoteRejProjectId}, ${promoteRejCanvasId}, ${promFindingId}, 'review', 'running', ${promAgentSandbox}, now() + interval '10 minutes', ${sql.json({ name: "review", role_kind: "role" } as never)})`;
+    await sql`INSERT INTO job_attempts(id, job_id, attempt_no, status, cancel_requested)
+      VALUES (${promAgentAttemptId}, ${promAgentJobId}, 1, 'active', false)`;
+    const promFindingPublisher = createSharedAssetPublisher({
+      jobId: promAgentJobId,
+      attemptId: promAgentAttemptId,
+      projectId: promoteRejProjectId,
+      sandboxId: promAgentSandbox,
+      findingId: promFindingId,
+      canvasId: promoteRejCanvasId,
+      assertCanPublish: async () => {},
+      sourceReadError: sharedAssetSourceReadControlError,
+      classifyError: sharedAssetPublishControlError,
+    });
+    await assert.rejects(
+      () => promFindingPublisher(
+        {
+          scope: "finding",
+          key: "finding/agent-canvas-forbidden.txt",
+          content_type: "text/plain",
+          source_path: "/workspace/finding-note.txt",
+          lifecycle: "canvas_artifact",
+        },
+        randomUUID(),
+        async () => Buffer.from("finding-agent-forbidden"),
+      ),
+      (err: unknown) => err instanceof ControlInputError
+        && err.retryable === true
+        && err.path === "lifecycle"
+        && !err.message.includes("asset_finding_lifecycle_forbidden")
+        && err.message.includes("Idempotency-Key"),
+    );
+    const recoveredFindingPub = await promFindingPublisher(
+      {
+        scope: "finding",
+        key: "finding/agent-canvas-forbidden.txt",
+        content_type: "text/plain",
+        source_path: "/workspace/finding-note.txt",
+        lifecycle: "project_reusable",
+      },
+      randomUUID(),
+      async () => Buffer.from("finding-agent-reusable"),
+    );
+    assert.equal(recoveredFindingPub.lifecycle, "project_reusable");
+
+    const findingDetailRes = await app.inject({
+      method: "GET",
+      url: `/shared-assets/${promFindingAsset.id}`,
+      headers: promReadWriteHeaders,
+    });
+    assert.equal(findingDetailRes.statusCode, 200);
+    const findingDetail = findingDetailRes.json();
+    const patchFindingLifecycleRes = await app.inject({
+      method: "PATCH",
+      url: `/shared-assets/${promFindingAsset.id}`,
+      headers: promReadWriteHeaders,
+      payload: {
+        expected_version: findingDetail.current_version,
+        expected_metadata_etag: findingDetail.metadata_etag,
+        lifecycle: "project_reusable",
+      },
+    });
+    assert.equal(patchFindingLifecycleRes.statusCode, 403, patchFindingLifecycleRes.body);
+    assert.equal(patchFindingLifecycleRes.json().error, "asset_finding_lifecycle_forbidden");
+
+    // 15c. PATCH /shared-assets/:id 提升 lifecycle 与修改角色/标签必须写入 shared_asset.update 持久审计
+    const patchTargetAsset = await createSharedAsset({
+      scope: "project",
+      projectId: promoteRejProjectId,
+      key: "tmp/patch-audit-lifecycle.txt",
+      contentType: "text/plain",
+      bytes: Buffer.from("patch-audit-content"),
+      origin: "human",
+      actor: "tester",
+      lifecycle: "canvas_artifact",
+      sourceCanvasId: promoteRejCanvasId,
+      artifactRole: "evidence",
+      domainTags: ["initial"],
+    });
+    const patchDetailRes = await app.inject({
+      method: "GET",
+      url: `/shared-assets/${patchTargetAsset.id}`,
+      headers: promReadWriteHeaders,
+    });
+    assert.equal(patchDetailRes.statusCode, 200);
+    const patchDetail = patchDetailRes.json();
+    const patchPromoteRes = await app.inject({
+      method: "PATCH",
+      url: `/shared-assets/${patchTargetAsset.id}`,
+      headers: promReadWriteHeaders,
+      payload: {
+        expected_version: patchDetail.current_version,
+        expected_metadata_etag: patchDetail.metadata_etag,
+        lifecycle: "project_reusable",
+        artifact_role: "harness",
+        domain_tags: ["patched"],
+      },
+    });
+    assert.equal(patchPromoteRes.statusCode, 200, patchPromoteRes.body);
+    const [patchAudit] = await sql<Array<{ before_json: Record<string, unknown>; after_json: Record<string, unknown> }>>`
+      SELECT before_json, after_json FROM audit_logs
+      WHERE action = 'shared_asset.update'
+        AND resource_id = ${String(patchTargetAsset.id)}
+        AND result = 'ok'
+      ORDER BY id DESC LIMIT 1`;
+    assert.ok(patchAudit);
+    assert.equal(patchAudit.before_json.lifecycle, "canvas_artifact");
+    assert.equal(patchAudit.before_json.artifact_role, "evidence");
+    assert.deepEqual(patchAudit.before_json.domain_tags, ["initial"]);
+    assert.equal(patchAudit.after_json.lifecycle, "project_reusable");
+    assert.equal(patchAudit.after_json.artifact_role, "harness");
+    assert.deepEqual(patchAudit.after_json.domain_tags, ["patched"]);
   },
 );
