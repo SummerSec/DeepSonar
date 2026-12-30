@@ -1336,10 +1336,16 @@ export const DISPATCH_CLAIM_ADVISORY_KEY = "deepsonar_dispatch_claim";
  * Every path that mutates convergence state takes the canvas row first.  The
  * finding/verification-round locks are always acquired underneath this lock,
  * so terminal/recovery paths cannot deadlock with Hub eligibility.
+ *
+ * `lockCanvasForConvergence` 仅串行化画布收敛与终态写入，不删除画布或修改
+ * `canvases(id/project_id)`。使用 `FOR NO KEY UPDATE` 保持收敛写入互斥
+ * （仍互斥 `FOR NO KEY UPDATE` / `FOR UPDATE` / `FOR SHARE`），同时兼容
+ * `jobs` 等子表在 Reaper 二次更新（`recordPendingTerminalCloseout`）时触发的
+ * 外键 `FOR KEY SHARE` 检查，消除 `canvases ↔ jobs` 双向 `40P01` 死锁。
  */
 export async function lockCanvasForConvergence(tx: Tx, canvasId: string | null | undefined): Promise<boolean> {
   if (!canvasId) return true;
-  const [canvas] = await tx`SELECT id FROM canvases WHERE id = ${canvasId} FOR UPDATE`;
+  const [canvas] = await tx`SELECT id FROM canvases WHERE id = ${canvasId} FOR NO KEY UPDATE`;
   return Boolean(canvas);
 }
 

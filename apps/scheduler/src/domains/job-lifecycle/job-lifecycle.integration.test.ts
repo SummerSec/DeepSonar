@@ -998,6 +998,64 @@ if (!testDatabaseUrl) {
         assert.equal(raceAttemptRow?.status, "orphan");
       }
 
+      // 确定性锁兼容回归：Session A 持有 lockCanvasForConvergence（FOR NO KEY UPDATE）时，
+      // Session B 对同画布过期 running Job 执行 UPDATE jobs + recordPendingTerminalCloseout
+      // （触发 RI_FKey_check_upd 外键 FOR KEY SHARE 检查）不得被阻塞或触发 40P01 死锁。
+      const lockCompatJob = await insertHubRunningJob(true);
+      const { lockCanvasForConvergence } = await import("../../core.js");
+      const { recordPendingTerminalCloseout } = await import("./reaper-closeout.js");
+      const postgresLib = (await import("postgres")).default;
+      const sessionA = postgresLib(testDatabaseUrl, {
+        max: 1, connect_timeout: 5, max_lifetime: 0,
+        connection: { application_name: "convergence-lock-a", statement_timeout: 5_000, lock_timeout: 2_000 },
+      });
+      const sessionB = postgresLib(testDatabaseUrl, {
+        max: 1, connect_timeout: 5, max_lifetime: 0,
+        connection: { application_name: "reaper-closeout-b", statement_timeout: 5_000, lock_timeout: 2_000 },
+      });
+      let canvasLocked!: () => void;
+      const canvasLockedPromise = new Promise<void>((resolve) => { canvasLocked = resolve; });
+      let releaseCanvas!: () => void;
+      const releaseCanvasPromise = new Promise<void>((resolve) => { releaseCanvas = resolve; });
+      try {
+        const txA = sessionA.begin(async (rawA) => {
+          const locked = await lockCanvasForConvergence(rawA as unknown as Parameters<typeof lockCanvasForConvergence>[0], canvasId);
+          assert.equal(locked, true);
+          canvasLocked();
+          await releaseCanvasPromise;
+        });
+        await canvasLockedPromise;
+        await sessionB.begin(async (rawB) => {
+          const txB = rawB as unknown as typeof sql;
+          const [updated] = await txB`
+            UPDATE jobs SET status = 'orphan', finished_at = now(),
+                            lease_expires_at = NULL, heartbeat_at = NULL,
+                            error = 'lock compat regression'
+            WHERE id = ${lockCompatJob.id} AND status = 'running'
+            RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
+          assert.ok(updated);
+          await recordPendingTerminalCloseout(txB, {
+            jobId: String(updated.id),
+            terminalStatus: "orphan",
+            terminalAt: String(updated.terminal_at ?? ""),
+            reason: "orphan",
+            isPlatformStop: false,
+            sandboxId: updated.sandbox_id ? String(updated.sandbox_id) : null,
+          });
+        });
+        releaseCanvas();
+        await txA;
+        const [compatRow] = await sql`SELECT status, payload_json->'reaper_terminal_closeout'->>'status' AS closeout_status FROM jobs WHERE id = ${lockCompatJob.id}`;
+        assert.equal(compatRow?.status, "orphan");
+        assert.equal(compatRow?.closeout_status, "pending");
+      } finally {
+        releaseCanvas();
+        await Promise.allSettled([
+          sessionA.end({ timeout: 2 }),
+          sessionB.end({ timeout: 2 }),
+        ]);
+      }
+
       // #1950 用例 3：succeeded 终态不可通过应用层或直连 SQL 迁出（触发器拒绝 23514）。
       assert.equal(await app.transitionJob(hubDone.id, "running"), null);
       await assert.rejects(
