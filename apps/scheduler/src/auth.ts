@@ -263,6 +263,7 @@ const ROUTE_SCOPES: Record<string, string> = {
   "PATCH /shared-assets/:id/classification": "assets:write",
   "POST /shared-assets/:id/versions": "assets:write",
   "DELETE /shared-assets/:id": "assets:write",
+  "GET /projects/:id/workspace-snapshots": "assets:read",
   "GET /projects/:id/canvases/:canvasId/workspace-snapshots": "assets:read",
   "POST /projects/:id/canvases/:canvasId/workspace-snapshots": "assets:write",
   "GET /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId": "assets:read",

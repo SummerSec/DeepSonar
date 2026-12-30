@@ -1,6 +1,9 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import rateLimit from "@fastify/rate-limit";
-import { WorkspaceSnapshotKindSchema } from "@deepsonar/shared-types";
+import {
+  ProjectWorkspaceSnapshotListQuerySchema,
+  WorkspaceSnapshotKindSchema,
+} from "@deepsonar/shared-types";
 import { z } from "zod";
 import { audit } from "../../audit.js";
 import { config } from "../../config.js";
@@ -12,6 +15,7 @@ import {
   authorizeCanvasWorkspaceSnapshotAccess,
   downloadCanvasWorkspaceSnapshotArchive,
   listCanvasWorkspaceSnapshots,
+  listProjectWorkspaceSnapshots,
   publicWorkspaceSnapshotView,
   publishWorkspaceSnapshot,
   revokeCanvasWorkspaceSnapshot,
@@ -82,6 +86,26 @@ function parseLabels(raw: string | undefined): Record<string, string> {
 }
 
 export function registerWorkspaceSnapshotRoutes(app: FastifyInstance): void {
+  app.get("/projects/:id/workspace-snapshots", async (req, reply) => {
+    try {
+      const { id } = req.params as { id: string };
+      const projectId = UuidParam.parse(id);
+      if (!requireProject(req, reply, projectId)) return;
+      const query = ProjectWorkspaceSnapshotListQuerySchema.parse(req.query ?? {});
+      return await listProjectWorkspaceSnapshots(sql, {
+        projectId,
+        kind: query.kind,
+        status: query.status,
+        canvasId: query.canvas_id,
+        actorProjectScope: req.actor?.projectId ?? null,
+        limit: query.limit,
+        offset: query.offset,
+      });
+    } catch (error) {
+      return errorReply(reply, error);
+    }
+  });
+
   app.get("/projects/:id/canvases/:canvasId/workspace-snapshots", async (req, reply) => {
     try {
       const { id, canvasId } = req.params as { id: string; canvasId: string };

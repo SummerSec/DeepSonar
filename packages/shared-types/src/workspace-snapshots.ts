@@ -24,7 +24,13 @@ export const WORKSPACE_SNAPSHOT_MOUNT_ROOT = "/workspace/.deepsonar/snapshots" a
 export const SOURCE_BASELINE_MOUNT_PATH = "/workspace/.deepsonar/snapshots/source_baseline" as const;
 export const BUILD_AND_INDEX_CACHE_MOUNT_PATH = "/workspace/.deepsonar/snapshots/build_and_index_cache" as const;
 export const ANALYSIS_CONTEXT_MOUNT_PATH = "/workspace/.deepsonar/snapshots/analysis_context" as const;
-export const WORKSPACE_SNAPSHOT_MOUNT_PATHS: Record<WorkspaceSnapshotKind, string> = {
+export const WorkspaceSnapshotMountPathSchema = z.enum([
+  SOURCE_BASELINE_MOUNT_PATH,
+  BUILD_AND_INDEX_CACHE_MOUNT_PATH,
+  ANALYSIS_CONTEXT_MOUNT_PATH,
+]);
+export type WorkspaceSnapshotMountPath = z.infer<typeof WorkspaceSnapshotMountPathSchema>;
+export const WORKSPACE_SNAPSHOT_MOUNT_PATHS: Record<WorkspaceSnapshotKind, WorkspaceSnapshotMountPath> = {
   source_baseline: SOURCE_BASELINE_MOUNT_PATH,
   build_and_index_cache: BUILD_AND_INDEX_CACHE_MOUNT_PATH,
   analysis_context: ANALYSIS_CONTEXT_MOUNT_PATH,
@@ -38,11 +44,6 @@ const SAFE_RELATIVE_DIR_RE = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))(?!.*(?:^|\/)\.(?
 export const WorkspaceSnapshotKindSchema = z.enum(WORKSPACE_SNAPSHOT_KINDS);
 export const WorkspaceSnapshotStatusSchema = z.enum(WORKSPACE_SNAPSHOT_STATUSES);
 export const WorkspaceSnapshotOriginSchema = z.enum(WORKSPACE_SNAPSHOT_ORIGINS);
-export const WorkspaceSnapshotMountPathSchema = z.enum([
-  SOURCE_BASELINE_MOUNT_PATH,
-  BUILD_AND_INDEX_CACHE_MOUNT_PATH,
-  ANALYSIS_CONTEXT_MOUNT_PATH,
-]);
 
 /** 冻结进 Job `agent_snapshot_json` 的只读快照引用（无宿主路径与存储凭据）。 */
 export const WorkspaceSnapshotFrozenRef = z
@@ -103,6 +104,64 @@ export const ListWorkspaceSnapshotsPayload = z
   })
   .strict();
 export type ListWorkspaceSnapshotsPayload = z.infer<typeof ListWorkspaceSnapshotsPayload>;
+
+/** 项目级工作区快照只读查询参数（#2016）。 */
+export const ProjectWorkspaceSnapshotListQuerySchema = z
+  .object({
+    kind: WorkspaceSnapshotKindSchema.optional(),
+    status: WorkspaceSnapshotStatusSchema.optional(),
+    canvas_id: z.string().trim().min(1).max(128).optional(),
+    limit: z.coerce.number().int().min(1).max(100).default(50),
+    offset: z.coerce.number().int().min(0).max(10_000).default(0),
+  })
+  .strict();
+export type ProjectWorkspaceSnapshotListQuery = z.infer<typeof ProjectWorkspaceSnapshotListQuerySchema>;
+
+/** 项目级工作区快照列表条目（剥离存储内部路径 `blob_uri`）。 */
+export const ProjectWorkspaceSnapshotItemSchema = z
+  .object({
+    id: z.string().uuid(),
+    project_id: z.string().uuid(),
+    canvas_id: z.string().min(1).max(128),
+    canvas_title: z.string().nullable(),
+    kind: WorkspaceSnapshotKindSchema,
+    snapshot_version: z.number().int().min(1),
+    content_sha256: z.string().regex(SHA256_RE),
+    manifest_sha256: z.string().regex(SHA256_RE),
+    archive_bytes: z.number().int().min(0),
+    unpacked_bytes: z.number().int().min(0),
+    file_count: z.number().int().min(0),
+    mount_path: WorkspaceSnapshotMountPathSchema,
+    source_meta_json: z.record(z.string(), z.unknown()),
+    labels_json: z.record(z.string(), z.string()),
+    origin: WorkspaceSnapshotOriginSchema,
+    status: WorkspaceSnapshotStatusSchema,
+    revoked_at: z.string().nullable(),
+    revoked_reason: z.string().nullable(),
+    archived_at: z.string().nullable(),
+    created_by: z.string(),
+    created_by_job_id: z.string().nullable(),
+    created_at: z.string(),
+    active_ref_count: z.number().int().min(0),
+    total_ref_count: z.number().int().min(0),
+    authoritative_truth: z.literal(false),
+    is_finding: z.literal(false),
+  })
+  .strict();
+export type ProjectWorkspaceSnapshotItem = z.infer<typeof ProjectWorkspaceSnapshotItemSchema>;
+
+/** 项目级工作区快照分页响应（#2016）。 */
+export const ProjectWorkspaceSnapshotListResponseSchema = z
+  .object({
+    project_id: z.string().uuid(),
+    items: z.array(ProjectWorkspaceSnapshotItemSchema),
+    total: z.number().int().min(0),
+    limit: z.number().int().min(1).max(100),
+    offset: z.number().int().min(0),
+    has_more: z.boolean(),
+  })
+  .strict();
+export type ProjectWorkspaceSnapshotListResponse = z.infer<typeof ProjectWorkspaceSnapshotListResponseSchema>;
 
 /** 受控基准清单（仅记录隔离冷启动量测，不替代真实模型漏洞召回实测）。 */
 export const WorkspaceSnapshotBenchmarkEntry = z

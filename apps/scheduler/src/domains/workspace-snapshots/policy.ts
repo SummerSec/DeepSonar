@@ -2,6 +2,7 @@ import {
   WORKSPACE_SNAPSHOT_KINDS,
   WORKSPACE_SNAPSHOT_MOUNT_PATHS,
   type WorkspaceSnapshotKind,
+  type WorkspaceSnapshotMountPath,
   type WorkspaceSnapshotOrigin,
   type WorkspaceSnapshotStatus,
 } from "@deepsonar/shared-types";
@@ -82,7 +83,7 @@ export function assertWorkspaceSnapshotAllowedForRole(
   return snapshotKind;
 }
 
-export function mountPathForWorkspaceSnapshot(kind: WorkspaceSnapshotKind): string {
+export function mountPathForWorkspaceSnapshot(kind: WorkspaceSnapshotKind): WorkspaceSnapshotMountPath {
   const target = WORKSPACE_SNAPSHOT_MOUNT_PATHS[kind];
   if (!target) {
     throw new WorkspaceSnapshotError("workspace_snapshot_kind_unsupported", `不支持的工作区快照类别：${String(kind)}`, {

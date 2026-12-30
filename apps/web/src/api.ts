@@ -434,6 +434,52 @@ export interface Project {
   target_environment?: { software?: string; version?: string } | null;
 }
 
+export interface ProjectCoverageCounts {
+  untested: number;
+  in_progress: number;
+  tested: number;
+  blocked: number;
+  ruled_out: number;
+  total: number;
+}
+
+export interface ProjectCoverageItem {
+  id: string;
+  project_id: string;
+  canvas_id: string;
+  item_key: string;
+  surface_kind: import("@deepsonar/shared-types").CoverageSurfaceKind;
+  title: string;
+  status: import("@deepsonar/shared-types").CoverageItemStatus;
+  source_job_id: string | null;
+  last_job_id: string | null;
+  evidence_fact_id: string | null;
+  details: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectCoverageDedupeHint {
+  item_key: string;
+  surface_kind: import("@deepsonar/shared-types").CoverageSurfaceKind;
+  canvas_count: number;
+  canvas_ids: string[];
+  status_counts: ProjectCoverageCounts;
+  already_covered: boolean;
+  latest_updated_at: string;
+}
+
+export interface ProjectCoverageResponse {
+  project_id: string;
+  items: ProjectCoverageItem[];
+  summary: ProjectCoverageCounts;
+  dedupe_hints: ProjectCoverageDedupeHint[];
+  filtered_total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
 export interface SharedAsset {
   version_origin: "human" | "agent" | "system";
   classification: AssetClassification;
@@ -2898,6 +2944,31 @@ export const api = {
   })}`),
   projects: (signal?: AbortSignal) => get<Project[]>("/projects", signal),
   project: (id: string) => get<Project>(`/projects/${id}`),
+  projectCoverage: (
+    projectId: string,
+    params: {
+      status?: import("@deepsonar/shared-types").CoverageItemStatus;
+      surface_kind?: import("@deepsonar/shared-types").CoverageSurfaceKind;
+      canvas_id?: string;
+      exclude_canvas_id?: string;
+      q?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+    signal?: AbortSignal,
+  ) =>
+    get<ProjectCoverageResponse>(
+      `/projects/${encodeURIComponent(projectId)}/coverage${qs({
+        status: params.status,
+        surface_kind: params.surface_kind,
+        canvas_id: params.canvas_id,
+        exclude_canvas_id: params.exclude_canvas_id,
+        q: params.q?.trim() || undefined,
+        limit: params.limit != null ? String(params.limit) : undefined,
+        offset: params.offset != null ? String(params.offset) : undefined,
+      })}`,
+      signal,
+    ),
   createProject: (p: {
     name: string;
     description?: string;
