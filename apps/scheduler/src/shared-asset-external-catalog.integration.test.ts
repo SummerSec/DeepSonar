@@ -424,6 +424,9 @@ test(
     const badImportId = randomUUID();
     await sql`INSERT INTO data_imports(id, status, source_artifact_uri, source_sha256, selected_modules_json)
       VALUES (${badImportId}, 'uploaded', ${badPackPath}, ${badWritten.sha256}, ${sql.json(["tasks"] as never)})`;
+    const badPreview = await buildPreview(badImportId);
+    assert.ok(badPreview.warnings.some((w) => w.includes("校验失败")));
+    assert.ok(badPreview.warnings.some((w) => w.includes("unavailable")));
     const badApplied = await applyImport(badImportId, { mode: "create_new", project_name: "损坏目录导入-2013" }, true);
     assert.ok(badApplied.warnings.some((w) => w.includes("校验失败")));
     const [{ bad_cat_count }] = await sql<[{ bad_cat_count: number }]>`
@@ -436,6 +439,60 @@ test(
         AND agent_snapshot_json->>'shared_assets_catalog_ref' = ${badRev}`;
     assert.ok(badJob);
     assert.equal(badJob.agent_snapshot_json.shared_assets_catalog_resolution, "unavailable");
+
+    // 9b. 导入包中同 revision 内容冲突的重复目录须在预览阶段报 conflict/unavailable，并在落库时整组拒收
+    const conflictRev = "rev-conflict-dup";
+    const conflictFiles = new Map(origPack.files);
+    conflictFiles.delete("checksums.sha256");
+    conflictFiles.delete("manifest.json");
+    const prevConflictCats = conflictFiles.get(catKey)?.toString("utf8") ?? "";
+    conflictFiles.set(
+      catKey,
+      Buffer.from(
+        `${prevConflictCats}${prevConflictCats && !prevConflictCats.endsWith("\n") ? "\n" : ""}`
+        + `${JSON.stringify({ selection_revision: conflictRev, item_count: 1, items_json: [{ asset_id: "a1", version_id: "v1" }] })}\n`
+        + `${JSON.stringify({ selection_revision: conflictRev, item_count: 1, items_json: [{ asset_id: "a2", version_id: "v2" }] })}\n`,
+      ),
+    );
+    const prevConflictJobs = conflictFiles.get(jobsKey)?.toString("utf8") ?? "";
+    conflictFiles.set(
+      jobsKey,
+      Buffer.from(`${prevConflictJobs}${prevConflictJobs && !prevConflictJobs.endsWith("\n") ? "\n" : ""}${JSON.stringify({
+        source_id: randomUUID(),
+        source_canvas_id: reExportedCanvasId,
+        type: "audit",
+        status: "succeeded",
+        agent_snapshot_json: {
+          name: "audit",
+          shared_assets: [],
+          shared_assets_catalog_ref: conflictRev,
+          shared_assets_catalog_summary: { total_count: 1, initial_delivery_count: 0, explicit_count: 0, unclassified_count: 0, unclassified_agent_count: 0 },
+        },
+      })}\n`),
+    );
+    const conflictPackPath = join(transferDir, "conflict-catalog.deepsonarpack");
+    const conflictWritten = await writeDeepsonarPack(
+      [...conflictFiles.entries()].map(([path, content]) => ({ path, content })),
+      origPack.manifest,
+      conflictPackPath,
+    );
+    const conflictImportId = randomUUID();
+    await sql`INSERT INTO data_imports(id, status, source_artifact_uri, source_sha256, selected_modules_json)
+      VALUES (${conflictImportId}, 'uploaded', ${conflictPackPath}, ${conflictWritten.sha256}, ${sql.json(["tasks"] as never)})`;
+    const conflictPreview = await buildPreview(conflictImportId);
+    assert.ok(conflictPreview.conflicts.some((c) => c.key === `shared_asset_frozen_catalog:${conflictRev}` && c.message.includes("拒收")));
+    assert.ok(conflictPreview.warnings.some((w) => w.includes("unavailable")));
+    const conflictApplied = await applyImport(conflictImportId, { mode: "create_new", project_name: "冲突目录导入-2013" }, true);
+    const [{ conflict_cat_count }] = await sql<[{ conflict_cat_count: number }]>`
+      SELECT COUNT(*)::int AS conflict_cat_count FROM shared_asset_frozen_catalogs
+      WHERE project_id = ${conflictApplied.project_id} AND selection_revision = ${conflictRev}`;
+    assert.equal(conflict_cat_count, 0);
+    const [conflictJob] = await sql<Array<{ agent_snapshot_json: Record<string, unknown> }>>`
+      SELECT agent_snapshot_json FROM jobs
+      WHERE project_id = ${conflictApplied.project_id}
+        AND agent_snapshot_json->>'shared_assets_catalog_ref' = ${conflictRev}`;
+    assert.ok(conflictJob);
+    assert.equal(conflictJob.agent_snapshot_json.shared_assets_catalog_resolution, "unavailable");
 
     // 10. 大目录（≥200 候选）精简快照保持 KB 级，summary.total_count >= 200
     const largeProjectId = randomUUID();
@@ -464,21 +521,20 @@ test(
     assert.ok(Buffer.byteLength(JSON.stringify(largeSel.compactAssets), "utf8") < 4096);
     assert.ok(largeSel.catalogRef);
 
-    // 11. 归档后 request_shared_asset 实时拒绝；跨画布 canvas_artifact 拒绝
-    const { executeRequestSharedAsset } = await import("./domains/shared-assets/index.js");
-    const { beginEffect } = await import("./domains/job-attempt/application.js");
+    // 11. 归档后 request_shared_asset 实时拒绝；跨画布 canvas_artifact 拒绝；跨画布同名覆盖与人工降级拒绝
+    const { executeRequestSharedAsset, updateSharedAsset } = await import("./domains/shared-assets/index.js");
+    const { beginEffect, createAttempt } = await import("./domains/job-attempt/application.js");
     const { CONTROL_INPUT_ERROR_CODES, ControlInputError } = await import("./control-input.js");
     const { PlatformRuntimeHandlerError } = await import("./domains/platform-api/registry.js");
     const reqJob = randomUUID();
-    const reqAttempt = randomUUID();
     const reqGen = randomUUID();
     const reqCanvas = `canvas-req-${randomUUID().slice(0, 8)}`;
     await sql`INSERT INTO canvases(id, project_id, title, target_json)
       VALUES (${reqCanvas}, ${projectId}, '按需请求画布', '{"network_policy":{"allow_egress":false}}'::jsonb)`;
     await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, agent_snapshot_json)
       VALUES (${reqJob}, ${projectId}, ${reqCanvas}, 'audit', 'running', ${sql.json(snapCompact as never)})`;
-    await sql`INSERT INTO job_attempts(id, job_id, attempt_no, status, cancel_requested)
-      VALUES (${reqAttempt}, ${reqJob}, 1, 'active', false)`;
+    const reqAttemptRow = await sql.begin((tx) => createAttempt(tx as unknown as typeof sql, reqJob));
+    const reqAttempt = String(reqAttemptRow.id);
     await sql.begin((tx) => beginEffect(tx as unknown as typeof sql, reqAttempt, {
       effectId: "provision:1",
       kind: "provision",
@@ -537,15 +593,42 @@ test(
       allowedTools: ["list_shared_assets", "request_shared_asset"],
     });
     assert.equal(reqCanvasSel.assets.some((a) => a.version_id === crossCanvasAsset.version_id), false);
+    const reqCanvasSnap = {
+      name: "audit",
+      role_kind: "role",
+      platform_tools: ["list_shared_assets", "request_shared_asset"],
+      shared_assets: reqCanvasSel.compactAssets,
+      shared_assets_revision: reqCanvasSel.revision,
+      shared_assets_catalog_ref: reqCanvasSel.catalogRef,
+      shared_assets_catalog_summary: reqCanvasSel.catalogSummary,
+      shared_assets_isolation_mode: reqCanvasSel.isolationMode,
+      shared_assets_policy: reqCanvasSel.policy,
+    };
+    const crossReqJob = randomUUID();
+    const crossReqGen = randomUUID();
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, agent_snapshot_json)
+      VALUES (${crossReqJob}, ${projectId}, ${reqCanvas}, 'audit', 'running', ${sql.json(reqCanvasSnap as never)})`;
+    const crossAttemptRow = await sql.begin((tx) => createAttempt(tx as unknown as typeof sql, crossReqJob));
+    const crossAttempt = String(crossAttemptRow.id);
+    await sql.begin((tx) => beginEffect(tx as unknown as typeof sql, crossAttempt, {
+      effectId: "provision:1",
+      kind: "provision",
+      resourceIdentity: {
+        job_id: crossReqJob,
+        attempt_id: crossAttempt,
+        shared_assets_generation: crossReqGen,
+      },
+      intent: { image_ref: "test", network: "none" },
+    }));
     await assert.rejects(
       () => executeRequestSharedAsset({
         db: sql,
-        jobId: reqJob,
+        jobId: crossReqJob,
         jobType: "audit",
-        attemptId: reqAttempt,
+        attemptId: crossAttempt,
         projectId,
-        snapshot: snapCompact as never,
-        volumeGeneration: reqGen,
+        snapshot: reqCanvasSnap as never,
+        volumeGeneration: crossReqGen,
         runtime: noopRuntime,
         materializeBlob: async () => {
           throw new Error("should_not_materialize_denied_asset");
@@ -561,5 +644,108 @@ test(
       (err: unknown) => err instanceof ControlInputError
         && err.code === CONTROL_INPUT_ERROR_CODES.invalidSharedAssetRef,
     );
+
+    // 跨画布 Agent 不得覆写或隐式提升其他画布的专属 canvas_artifact
+    const agentCanvasAJob = randomUUID();
+    const agentCanvasASandbox = `sbx-${randomUUID()}`;
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, sandbox_id, lease_expires_at, agent_snapshot_json)
+      VALUES (${agentCanvasAJob}, ${projectId}, ${canvasA}, 'audit', 'running', ${agentCanvasASandbox}, now() + interval '10 minutes', ${sql.json({ name: "audit", role_kind: "role" } as never)})`;
+    const agentCanvasAAttempt = String((await sql.begin((tx) => createAttempt(tx as unknown as typeof sql, agentCanvasAJob))).id);
+    await createSharedAsset({
+      scope: "project",
+      projectId,
+      key: "tmp/canvas-a-exclusive.txt",
+      contentType: "text/plain",
+      bytes: Buffer.from("canvas-a-private"),
+      origin: "agent",
+      actor: "agent-a",
+      jobId: agentCanvasAJob,
+      attemptId: agentCanvasAAttempt,
+      sandboxId: agentCanvasASandbox,
+      sourceCanvasId: canvasA,
+      lifecycle: "canvas_artifact",
+    });
+    const agentCanvasBJob = randomUUID();
+    const agentCanvasBSandbox = `sbx-${randomUUID()}`;
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, sandbox_id, lease_expires_at, agent_snapshot_json)
+      VALUES (${agentCanvasBJob}, ${projectId}, ${canvasB}, 'audit', 'running', ${agentCanvasBSandbox}, now() + interval '10 minutes', ${sql.json({ name: "audit", role_kind: "role" } as never)})`;
+    const agentCanvasBAttempt = String((await sql.begin((tx) => createAttempt(tx as unknown as typeof sql, agentCanvasBJob))).id);
+    await assert.rejects(
+      () => createSharedAsset({
+        scope: "project",
+        projectId,
+        key: "tmp/canvas-a-exclusive.txt",
+        contentType: "text/plain",
+        bytes: Buffer.from("cross-canvas-overwrite"),
+        origin: "agent",
+        actor: "agent-b",
+        jobId: agentCanvasBJob,
+        attemptId: agentCanvasBAttempt,
+        sandboxId: agentCanvasBSandbox,
+        sourceCanvasId: canvasB,
+        lifecycle: "canvas_artifact",
+      }),
+      /asset_canvas_artifact_conflict/,
+    );
+    // 人工更新不得将已提升的 project_reusable 降级回 canvas_artifact
+    await assert.rejects(
+      () => updateSharedAsset({
+        id: String(canvasArtifact.id),
+        actor: "tester",
+        expectedVersion: Number(promotedBody.current_version),
+        expectedMetadataEtag: String(promotedBody.metadata_etag),
+        lifecycle: "canvas_artifact",
+      }),
+      /asset_lifecycle_downgrade_forbidden/,
+    );
+
+    // 12. 报告超预算裁剪经 alignFrozenReportCatalogSnapshot 落库外置目录后可精确回读
+    const { alignFrozenReportCatalogSnapshot } = await import("./report-citations.js");
+    const { hydrateSnapshotSharedAssets } = await import("./domains/shared-assets/index.js");
+    const reportSel = await resolveSharedAssetSelection(sql, projectId, [], {
+      canvasId: canvasA,
+      allowedTools: ["list_shared_assets", "request_shared_asset"],
+    });
+    assert.ok(reportSel.assets.length >= 2);
+    const keepAsset = reportSel.assets[0]!;
+    const trimmedAsset = reportSel.assets[1]!;
+    const baseReportSnapshot = {
+      name: "report",
+      role_kind: "role" as const,
+      platform_tools: ["list_shared_assets"],
+      shared_assets: reportSel.compactAssets,
+      shared_assets_revision: reportSel.revision,
+      shared_assets_catalog_ref: reportSel.catalogRef,
+      shared_assets_catalog_summary: reportSel.catalogSummary,
+      shared_assets_isolation_mode: reportSel.isolationMode,
+      shared_assets_policy: {
+        ...reportSel.policy,
+        initial_delivery_version_ids: [keepAsset.version_id, trimmedAsset.version_id],
+      },
+    } as unknown as Parameters<typeof alignFrozenReportCatalogSnapshot>[2];
+    const reportCandidates = reportSel.assets.map((asset) => ({
+      ...asset,
+      initial_delivery: asset.version_id === keepAsset.version_id || asset.version_id === trimmedAsset.version_id,
+      delivery_mode: (asset.version_id === keepAsset.version_id || asset.version_id === trimmedAsset.version_id) ? "delivered" as const : "candidate" as const,
+    }));
+    const trimmedInputJson = JSON.stringify({
+      shared_asset_sources: [{ version_id: keepAsset.version_id, content_sha256: keepAsset.sha256 }],
+    });
+    const alignedSnapshot = await alignFrozenReportCatalogSnapshot(
+      sql,
+      projectId,
+      baseReportSnapshot,
+      reportCandidates,
+      trimmedInputJson,
+    );
+    assert.notEqual(alignedSnapshot.shared_assets_catalog_ref, reportSel.catalogRef);
+    assert.deepEqual(alignedSnapshot.shared_assets_policy?.initial_delivery_version_ids, [keepAsset.version_id]);
+    const hydratedAligned = await hydrateSnapshotSharedAssets(sql, projectId, alignedSnapshot);
+    const hydratedKeep = hydratedAligned.find((item) => item.version_id === keepAsset.version_id);
+    const hydratedTrimmed = hydratedAligned.find((item) => item.version_id === trimmedAsset.version_id);
+    assert.equal(hydratedKeep?.initial_delivery, true);
+    assert.equal(hydratedKeep?.delivery_mode, "delivered");
+    assert.equal(hydratedTrimmed?.initial_delivery, false);
+    assert.equal(hydratedTrimmed?.delivery_mode, "candidate");
   },
 );
