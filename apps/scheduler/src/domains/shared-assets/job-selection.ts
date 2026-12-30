@@ -581,7 +581,7 @@ export async function resolvePhaseBSharedAssetSelection(
           AND a.status = 'active'
           AND v.version < a.current_version
           AND (
-            (a.scope_type = 'project' AND a.project_id = ${projectId})
+            (a.scope_type = 'project' AND a.project_id = ${projectId} AND (a.lifecycle = 'project_reusable' OR (${currentCanvasId !== null} AND a.source_canvas_id = ${currentCanvasId})))
             OR (a.scope_type = 'platform' AND ${platformEnabled})
             OR (a.scope_type = 'finding' AND a.project_id = ${projectId}
                 AND a.finding_id = ANY(${ids.length ? ids : ["00000000-0000-0000-0000-000000000000"]}::uuid[]))
@@ -1809,6 +1809,7 @@ const EXPLICIT_RECORD_BASES: ReadonlySet<string> = new Set([
 const NON_CONSUMING_ISOLATION_MODES: ReadonlySet<SharedAssetIsolationMode> = new Set([
   "catalog_readonly",
   "independent_review",
+  "report",
   "system_asset_free",
   "knowledge_isolated",
   "trial_arm_asset_free",
