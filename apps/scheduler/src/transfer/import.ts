@@ -4,7 +4,7 @@
 import { unlink } from "node:fs/promises";
 import { describeHistory, historyError, validateHistory, type AssetHistory, type HistorySummary } from "./history.js";
 import { importHistory } from "./history-import.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { FactVerificationStatus, validateModuleSelectors } from "@deepsonar/shared-types";
 import {
   projectCredentialMetadata,
@@ -38,7 +38,7 @@ import {
   type OpenedPack,
 } from "./pack.js";
 import { CONFIG_MODULES, MODULE_DEPS, isConfigOnly, type ModuleKey } from "./modules.js";
-import { archiveJobStatus, assertProjectRoleIdentityAbsent, parseTransferredDshTaskMode } from "./sanitize.js";
+import { archiveJobStatus, assertProjectRoleIdentityAbsent, parseTransferredDshTaskMode, sanitizeFrozenSharedAssetCatalogItemsStrict } from "./sanitize.js";
 
 function sanitizeImportedProjectConfig(cfg: Record<string, unknown>): Record<string, unknown> {
   const next = { ...cfg };
@@ -56,6 +56,46 @@ function sanitizeImportedTarget(target: unknown): Record<string, unknown> {
   const protocol = rewriteFindingProtocolMode(next.effective_finding_protocol);
   if (protocol.changed) next.effective_finding_protocol = protocol.next;
   return next;
+}
+
+function analyzeFrozenCatalogPackRows(rows: Record<string, unknown>[]) {
+  const validByRev = new Map<string, { items: Array<Record<string, unknown>>; contentHash: string }>();
+  const seenCountByRev = new Map<string, number>();
+  const rejectedRevs = new Set<string>();
+  const conflictingRevs = new Set<string>();
+  let missingRevCount = 0;
+  for (const row of rows) {
+    const rev = typeof row.selection_revision === "string" ? row.selection_revision.trim() : "";
+    if (!rev) {
+      missingRevCount += 1;
+      continue;
+    }
+    const nextCount = (seenCountByRev.get(rev) ?? 0) + 1;
+    seenCountByRev.set(rev, nextCount);
+    if (rejectedRevs.has(rev)) {
+      if (nextCount >= 2) conflictingRevs.add(rev);
+      continue;
+    }
+    const checked = sanitizeFrozenSharedAssetCatalogItemsStrict(row.items_json, row.item_count);
+    if (!checked.valid) {
+      if (validByRev.has(rev)) validByRev.delete(rev);
+      if (nextCount >= 2) conflictingRevs.add(rev);
+      rejectedRevs.add(rev);
+      continue;
+    }
+    const contentHash = createHash("sha256").update(JSON.stringify(checked.items)).digest("hex");
+    const existing = validByRev.get(rev);
+    if (existing) {
+      if (existing.contentHash !== contentHash) {
+        validByRev.delete(rev);
+        rejectedRevs.add(rev);
+        conflictingRevs.add(rev);
+      }
+      continue;
+    }
+    validByRev.set(rev, { items: checked.items, contentHash });
+  }
+  return { validByRev, rejectedRevs, conflictingRevs, missingRevCount };
 }
 
 export function missingFindingJobWarning(sourceId: unknown, sourceJobId: unknown): string {
@@ -137,6 +177,33 @@ export async function buildPreview(importId: string): Promise<PreviewResult> {
   warnings.push("外部集成与凭据需在目标环境重新绑定。");
   if (modules.includes("tasks")) {
     warnings.push("运行中的作业将按已取消状态归档，不会自动继续执行。");
+    const frozenCatalogRows = readJsonl(pack.files, "data/shared_asset_frozen_catalogs.jsonl");
+    const { validByRev, rejectedRevs, conflictingRevs, missingRevCount } = analyzeFrozenCatalogPackRows(frozenCatalogRows);
+    for (const rev of conflictingRevs) {
+      conflicts.push({
+        module: "tasks",
+        key: `shared_asset_frozen_catalog:${rev}`,
+        message: `导入包内冻结目录 revision（${rev}）存在冲突或损坏记录，导入时将拒收该目录并将相关历史作业标记为 unavailable。`,
+      });
+    }
+    const invalidCatalogCount = rejectedRevs.size + missingRevCount;
+    if (invalidCatalogCount > 0) {
+      warnings.push(
+        `导入包中有 ${invalidCatalogCount} 个外置冻结目录校验失败，相关历史作业将标记为 unavailable。`,
+      );
+    }
+    let unavailableCatalogJobs = 0;
+    for (const jobRow of readJsonl(pack.files, "data/jobs.jsonl")) {
+      const snap = jobRow.agent_snapshot_json;
+      if (!snap || typeof snap !== "object" || Array.isArray(snap)) continue;
+      const ref = typeof (snap as Record<string, unknown>).shared_assets_catalog_ref === "string"
+        ? ((snap as Record<string, unknown>).shared_assets_catalog_ref as string).trim()
+        : "";
+      if (ref && !validByRev.has(ref)) unavailableCatalogJobs += 1;
+    }
+    if (unavailableCatalogJobs > 0) {
+      warnings.push(`导入包中有 ${unavailableCatalogJobs} 个历史作业引用的外置冻结目录缺失或被拒收，导入后将标记为 unavailable。`);
+    }
   }
   if (modules.includes("findings")) {
     warnings.push(
@@ -608,8 +675,26 @@ async function importTasks(
       })}`;
   }
 
+  // 导入外置共享资产冻结目录（仅作为历史范围证据，绝不写入目标活跃 shared_assets）。
+  // 与 buildPreview 共用 analyzeFrozenCatalogPackRows：内容缺损、数量不符或同 revision 冲突时整组拒收，引用作业标为 unavailable。
+  const frozenCatalogRows = readJsonl(pack.files, "data/shared_asset_frozen_catalogs.jsonl");
+  const { validByRev, rejectedRevs, missingRevCount } = analyzeFrozenCatalogPackRows(frozenCatalogRows);
+  const importedCatalogRefs = new Set<string>();
+  for (const [rev, entry] of validByRev) {
+    await tx`
+      INSERT INTO shared_asset_frozen_catalogs (project_id, selection_revision, item_count, items_json)
+      VALUES (${projectId}, ${rev}, ${entry.items.length}, ${tx.json(entry.items as never)})
+      ON CONFLICT (project_id, selection_revision) DO NOTHING`;
+    importedCatalogRefs.add(rev);
+  }
+  const rejectedCatalogCount = rejectedRevs.size + missingRevCount;
+  if (rejectedCatalogCount > 0) {
+    warnings.push(`${rejectedCatalogCount} 份外置共享资产冻结目录校验失败，已忽略`);
+  }
+
   // jobs 阶段 1：无 parent/finding
   const jobs = readJsonl(pack.files, "data/jobs.jsonl");
+  let unavailableCatalogJobs = 0;
   for (const j of jobs) {
     const newId = randomUUID();
     id_map.jobs[String(j.source_id)] = newId;
@@ -625,6 +710,13 @@ async function importTasks(
     // Imported historical snapshots are not a Scheduler-owned creation declaration.
     const { job_replay_policy: _importedReplayPolicy, ...importedSnapshot } =
       ((j.agent_snapshot_json as Record<string, unknown>) ?? { name: j.type, agent_cli: "pi" });
+    const importedCatalogRef = typeof importedSnapshot.shared_assets_catalog_ref === "string"
+      ? importedSnapshot.shared_assets_catalog_ref.trim()
+      : null;
+    if (importedCatalogRef && !importedCatalogRefs.has(importedCatalogRef)) {
+      importedSnapshot.shared_assets_catalog_resolution = "unavailable";
+      unavailableCatalogJobs += 1;
+    }
     // agent_snapshot_json 必填
     const snap = await freezeAgentSnapshotNetworkPolicy(
       tx as unknown as typeof sql,
@@ -777,5 +869,8 @@ async function importTasks(
         warnSwallowedError("transfer-import", "insert_imported_event", err, { jobId });
       }
     }
+  }
+  if (unavailableCatalogJobs > 0) {
+    warnings.push(`${unavailableCatalogJobs} 个导入作业的外置共享资产冻结目录不可用，已标记为 unavailable`);
   }
 }

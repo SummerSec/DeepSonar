@@ -1,14 +1,20 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
-  assetDomains, assetFacets, assetKinds, assetPlatforms, type AssetClassificationDetail,
+  assetDomains, assetFacets, assetKinds, assetPlatforms,
+  sharedAssetArtifactRoles, sharedAssetLifecycles,
+  type AssetClassificationDetail,
+  type SharedAssetArtifactRole,
+  type SharedAssetLifecycle,
 } from "@deepsonar/shared-types";
+import { normalizeSharedAssetDomainTags, normalizeSharedAssetRole, readStoredDomainTags } from "./artifact-metadata.js";
 import { lockAssetWriteAccess } from "./write-access.js";
 import { AssetConflict, classificationDetail } from "./classification.js";
 import { audit, recordDurableAudit } from "../../audit.js";
 import { actorHasScope } from "../../auth.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
+import { notifyProjectGoalAutopilotInTx } from "../project-goal-autopilot/store.js";
 import { validationHttpError } from "../../http-validation-error.js";
 import { projectScopeAllows } from "../../project-scope.js";
 import {
@@ -61,6 +67,10 @@ const ListQuery = z.object({
   domains: repeated(assetDomains),
   kinds: repeated(assetKinds),
   platforms: repeated(assetPlatforms),
+  lifecycle: z.enum(sharedAssetLifecycles).optional(),
+  artifact_role: z.enum(sharedAssetArtifactRoles).optional(),
+  domain_tag: z.string().trim().min(1).max(48).optional(),
+  source_canvas_id: z.string().trim().min(1).max(200).optional(),
   label: repeatedLabelPairs,
   unclassified: z.enum(assetFacets).optional(),
   match: z.literal("suggested").optional(),
@@ -92,6 +102,7 @@ function parseUpdate(req: FastifyRequest, kind: Edit) {
   return {
     expectedVersion: body.expected_version, expectedMetadataEtag: body.expected_metadata_etag,
     content: body.content, contentType: body.content_type, summary: body.summary, labels: body.labels,
+    lifecycle: body.lifecycle, artifactRole: body.artifact_role, domainTags: body.domain_tags,
   };
 }
 const UploadHeaders = z.object({
@@ -100,6 +111,10 @@ const UploadHeaders = z.object({
   "content-type": z.string().min(1).max(160),
   "x-asset-content-type": z.string().min(1).max(160).optional(),
   "x-asset-labels": z.string().max(4000).optional(),
+  "x-asset-lifecycle": z.enum(sharedAssetLifecycles).optional(),
+  "x-asset-role": z.enum(sharedAssetArtifactRoles).optional(),
+  "x-asset-tags": z.string().max(2000).optional(),
+  "x-asset-source-canvas-id": z.string().trim().min(1).max(200).optional(),
 }).passthrough();
 
 function errorReply(reply: FastifyReply, error: unknown) {
@@ -114,7 +129,7 @@ function errorReply(reply: FastifyReply, error: unknown) {
   if (code.includes("not_in_project") || code.includes("forbidden")) return reply.code(403).send({ error: code });
   if (code.includes("not_found")) return reply.code(404).send({ error: code });
   if (code.includes("quota") || code.includes("too_large")) return reply.code(413).send({ error: code });
-  if (code === "asset_quarantined" || code === "asset_already_archived" || code.includes("exists") || code.includes("conflict")) return reply.code(409).send({ error: code });
+  if (code === "asset_quarantined" || code === "asset_archived" || code === "asset_already_archived" || code.includes("exists") || code.includes("conflict")) return reply.code(409).send({ error: code });
   if (/^(asset_|invalid_|shared_asset_|related_finding_|immutable_)/.test(code)) {
     return reply.code(400).send({ error: code });
   }
@@ -167,6 +182,13 @@ async function upload(req: FastifyRequest, reply: FastifyReply, input: {
     if (key.length > 240 || key.trim().startsWith("/") || /[\\\x00-\x1f\x7f]/.test(key)) throw new Error("invalid_asset_key");
     if (!Buffer.isBuffer(req.body)) throw new Error("asset_upload_body_required");
     const bytes = req.body;
+    const rawTags = headers["x-asset-tags"];
+    let parsedTags: string[] | undefined;
+    if (rawTags) {
+      let json: unknown;
+      try { json = JSON.parse(rawTags); } catch { throw new Error("invalid_asset_domain_tags"); }
+      parsedTags = normalizeSharedAssetDomainTags(json);
+    }
     const created = await createSharedAsset({
       ...input,
       key,
@@ -175,11 +197,15 @@ async function upload(req: FastifyRequest, reply: FastifyReply, input: {
       origin: "human",
       actor: req.actor?.name ?? "anonymous",
       labels: parseLabels(headers["x-asset-labels"]),
+      lifecycle: headers["x-asset-lifecycle"],
+      sourceCanvasId: headers["x-asset-source-canvas-id"] ?? null,
+      artifactRole: headers["x-asset-role"] ? normalizeSharedAssetRole(headers["x-asset-role"]) : undefined,
+      domainTags: parsedTags,
       checkAccess: tx => lockAssetWriteAccess(tx, req, input.scope, input.projectId ?? null, false),
-      onBeforeCommit: (tx, assetId, sha256) => recordDurableAudit(req, {
+      onBeforeCommit: (tx, assetId, sha256, meta) => recordDurableAudit(req, {
         action: "shared_asset.upload", projectId: input.projectId ?? null,
         resourceType: "shared_asset", resourceId: assetId,
-        after: { scope: input.scope, key, sha256, bytes: bytes.byteLength },
+        after: { scope: input.scope, key, sha256, bytes: bytes.byteLength, ...meta },
       }, tx),
     });
     return reply.code(201).send(created);
@@ -318,7 +344,11 @@ async function serveAsset(
         const preview = "prefix" in body ? buildSharedAssetPreview(source !== "current"
           ? { ...meta, filename: String(asset.filename), version_id: String(asset.version_id) }
           : { ...meta, id: String(asset.id), logical_key: String(asset.logical_key),
-              metadata_etag: sharedAssetMetadataEtag(meta.version, asset.labels_json) }, body.prefix) : null;
+              metadata_etag: sharedAssetMetadataEtag(meta.version, asset.labels_json, {
+                lifecycle: asset.lifecycle,
+                artifactRole: asset.artifact_role,
+                domainTags: asset.domain_tags_json,
+              }) }, body.prefix) : null;
 
         // 以提交响应前的最后一次查询为准。慢读期间不持有数据库锁，复查后不再等待存储或审计。
         const live = await resolve();
@@ -336,7 +366,11 @@ async function serveAsset(
             .send(body.file.createReadStream({ start: 0, autoClose: false, signal: controller.signal }));
         } else {
           reply.send(source === "current" ? { ...preview, version_id: live.version_id,
-            metadata_etag: sharedAssetMetadataEtag(meta.version, live.labels_json) } : preview);
+            metadata_etag: sharedAssetMetadataEtag(meta.version, live.labels_json, {
+              lifecycle: live.lifecycle,
+              artifactRole: live.artifact_role,
+              domainTags: live.domain_tags_json,
+            }) } : preview);
         }
         await Promise.all([
           reply,
@@ -366,8 +400,14 @@ async function serveAsset(
 
 export function registerSharedAssetRoutes(app: FastifyInstance): void {
   const parseListQuery = (raw: unknown) => {
-    const { label, ...rest } = ListQuery.parse(raw);
-    return { ...rest, labels: parseLabelQuery(label) };
+    const { label, artifact_role, domain_tag, source_canvas_id, ...rest } = ListQuery.parse(raw);
+    return {
+      ...rest,
+      labels: parseLabelQuery(label),
+      ...(artifact_role ? { artifactRole: artifact_role } : {}),
+      ...(domain_tag ? { domainTag: domain_tag } : {}),
+      ...(source_canvas_id ? { sourceCanvasId: source_canvas_id } : {}),
+    };
   };
 
   app.get("/projects/:id/shared-assets", async (req, reply) => {
@@ -601,6 +641,84 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
     } catch (error) { return errorReply(reply, error); }
   });
 
+  app.post("/shared-assets/:id/promote", async (req, reply) => {
+    try {
+      if (!req.actor || !actorHasScope(req.actor, "assets:read")) {
+        await audit(req, { action: "auth.denied", resourceType: "route", resourceId: req.routeOptions.url,
+          result: "denied", errorCode: "ASSETS_READ_REQUIRED" });
+        return reply.code(403).send({ error: "ASSETS_READ_REQUIRED" });
+      }
+      const id = Id.parse((req.params as { id: string }).id);
+      const asset = await resolveAsset(req, id);
+      if (asset.scope_type === "platform") throw new Error("asset_platform_lifecycle_forbidden");
+      if (asset.scope_type !== "project") throw new Error("asset_scope_forbidden");
+      if (!requireWriter(req, reply, false)) return;
+      return await sql.begin(async (tx) => {
+        await lockAssetWriteAccess(tx, req, "project", asset.project_id as string, true);
+        const [current] = await tx`
+          SELECT a.*, v.id AS version_id, v.version, v.content_sha256, v.bytes, v.content_type,
+                 v.origin AS version_origin, v.created_at AS version_created_at, v.created_by_job_id AS version_job_id,
+                 to_jsonb(c) AS version_classification
+          FROM shared_assets a
+          JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version
+          LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
+          WHERE a.id=${id}
+          FOR UPDATE OF a`;
+        if (!current) throw new Error("asset_not_found");
+        if (current.status === "quarantined") throw new Error("asset_quarantined");
+        if (current.status === "archived") throw new Error("asset_archived");
+        const [updated] = await tx`
+          UPDATE shared_assets SET lifecycle='project_reusable' WHERE id=${id} RETURNING *`;
+        if (current.lifecycle !== "project_reusable") {
+          await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
+            projectId: asset.project_id as string,
+            signal: "asset_published",
+          });
+        }
+        await recordDurableAudit(req, {
+          action: "shared_asset.promote",
+          projectId: asset.project_id as string,
+          resourceType: "shared_asset",
+          resourceId: id,
+          before: { lifecycle: current.lifecycle },
+          after: { lifecycle: "project_reusable" },
+        }, tx as unknown as typeof sql);
+        const projections = await loadSharedAssetUsageProjections(tx as unknown as typeof sql, [{
+          id: String(updated.id),
+          scope_type: updated.scope_type as SharedAssetScope,
+          project_id: (updated.project_id as string | null) ?? null,
+          status: updated.status as "active" | "archived" | "quarantined",
+          restored_at: (updated.restored_at as Date | string | null) ?? null,
+        }]);
+        const projection = projections.get(String(updated.id));
+        return {
+          id: updated.id, scope_type: updated.scope_type, project_id: updated.project_id, finding_id: updated.finding_id,
+          logical_key: updated.logical_key, origin: updated.origin, immutable: updated.immutable, labels_json: updated.labels_json,
+          lifecycle: updated.lifecycle as SharedAssetLifecycle,
+          source_canvas_id: (updated.source_canvas_id as string | null) ?? null,
+          artifact_role: updated.artifact_role as SharedAssetArtifactRole,
+          domain_tags: readStoredDomainTags(updated.domain_tags_json),
+          status: updated.status, created_at: updated.created_at, current_version: Number(updated.current_version),
+          version_id: current.version_id, version: Number(current.version), version_origin: current.version_origin,
+          updated_at: current.version_created_at, created_by_job_id: current.version_job_id,
+          content_sha256: current.content_sha256, content_type: current.content_type, bytes: Number(current.bytes),
+          metadata_etag: sharedAssetMetadataEtag(Number(current.version), updated.labels_json, {
+            lifecycle: updated.lifecycle,
+            artifactRole: updated.artifact_role,
+            domainTags: updated.domain_tags_json,
+          }),
+          classification: classificationDetail(current.version_classification ?? undefined),
+          usage: projection?.usage ?? emptySharedAssetUsageSummary(),
+          versions_usage: projection?.versions_usage ?? [],
+          retention: projection?.retention ?? {
+            enabled: false, retention_days: null, action: "archive" as const,
+            eligible: false, expires_at: null, hold_reasons: ["retention_disabled"],
+          },
+        };
+      });
+    } catch (error) { return errorReply(reply, error); }
+  });
+
   app.get("/reports/:id/citations/:versionId/content", (req, reply) => serveAsset(req, reply, "citation", "download"));
   app.get("/reports/:id/citations/:versionId/preview", (req, reply) => serveAsset(req, reply, "citation", "preview"));
   app.get("/shared-assets/:id", async (req, reply) => {
@@ -622,11 +740,19 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
       return {
         id: row.id, scope_type: row.scope_type, project_id: row.project_id, finding_id: row.finding_id,
         logical_key: row.logical_key, origin: row.origin, immutable: row.immutable, labels_json: row.labels_json,
+        lifecycle: (row.lifecycle as SharedAssetLifecycle) ?? "project_reusable",
+        source_canvas_id: (row.source_canvas_id as string | null) ?? null,
+        artifact_role: (row.artifact_role as SharedAssetArtifactRole) ?? "other",
+        domain_tags: readStoredDomainTags(row.domain_tags_json),
         status: row.status, created_at: row.created_at, current_version: row.current_version,
         version_id: row.version_id, version: row.version, version_origin: row.version_origin,
         updated_at: row.version_created_at, created_by_job_id: row.version_job_id,
         content_sha256: row.content_sha256, content_type: row.content_type, bytes: Number(row.bytes),
-        metadata_etag: sharedAssetMetadataEtag(Number(row.version), row.labels_json),
+        metadata_etag: sharedAssetMetadataEtag(Number(row.version), row.labels_json, {
+          lifecycle: row.lifecycle,
+          artifactRole: row.artifact_role,
+          domainTags: row.domain_tags_json,
+        }),
         classification: classificationDetail(row.version_classification ?? undefined),
         usage: projection?.usage ?? emptySharedAssetUsageSummary(),
         versions_usage: projection?.versions_usage ?? [],
@@ -670,6 +796,9 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
               sha256: next.content_sha256,
               bytes: next.bytes,
               metadata_etag: next.metadata_etag,
+              lifecycle: String(next.lifecycle),
+              artifact_role: String(next.artifact_role),
+              domain_tags: Array.isArray(next.domain_tags) ? next.domain_tags : [],
               classification_revision: (next.classification as AssetClassificationDetail).revision,
               ...(change.classification ? {
                 version_id: change.classification.version_id, classification_changes: change.classification.classification_changes,

@@ -278,6 +278,16 @@ async function queryAssetVersionsUsage(
         ) AS item
        WHERE j.project_id IN (SELECT project_id FROM target_versions WHERE project_id IS NOT NULL)
          AND j.status = ANY(${activeStatuses}::text[])
+      UNION ALL
+      SELECT j.id AS job_id, j.project_id, item->>'version_id' AS version_id
+        FROM jobs j
+        JOIN shared_asset_frozen_catalogs c
+          ON c.project_id = j.project_id
+         AND c.selection_revision = j.agent_snapshot_json->>'shared_assets_catalog_ref'
+        CROSS JOIN LATERAL jsonb_array_elements(c.items_json) AS item
+       WHERE j.project_id IN (SELECT project_id FROM target_versions WHERE project_id IS NOT NULL)
+         AND j.status = ANY(${activeStatuses}::text[])
+         AND j.agent_snapshot_json->>'shared_assets_catalog_ref' IS NOT NULL
     ),
     candidates AS (
       SELECT jv.version_id, jv.job_id, true AS bound, j.status = ANY(${activeStatuses}::text[]) AS active

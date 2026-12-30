@@ -39,7 +39,7 @@ import {
   freezeAgentSnapshotNetworkPolicy,
   SnapshotUnresolvableError,
 } from "../role-runtime-snapshot/index.js";
-import { emptyIsolatedSharedAssetsSnapshot, recordSnapshotSharedAssets, resolveRerunCurrentSharedAssetOptions } from "../shared-assets/index.js";
+import { emptyIsolatedSharedAssetsSnapshot, recordSnapshotSharedAssets, resolveRerunCurrentSharedAssetOptions, upsertSharedAssetFrozenCatalog, type SharedAssetSelection } from "../shared-assets/index.js";
 import { isolateKnowledgeJob } from "../project-knowledge/job-isolation.js";
 import type { KnowledgeJobAssignment } from "@deepsonar/shared-types";
 import { runtimeImageKeyFromSnapshot } from "../job-lifecycle/stall-policy.js";
@@ -264,6 +264,10 @@ export function inheritSnapshotEnvironment<T extends object>(
 export async function resolveCurrentSnapshotForExistingJob(
   tx: typeof sql,
   job: Record<string, unknown>,
+  options?: {
+    persistFrozenCatalog?: boolean;
+    onFrozenCatalogResolved?: (catalog: { revision: string; assets: readonly SharedAssetSelection[] }) => void;
+  },
 ): Promise<AgentRuntimeSnapshot> {
   const payload = objectValue(job.payload_json);
   const findingIds = [
@@ -291,6 +295,9 @@ export async function resolveCurrentSnapshotForExistingJob(
         explicitlyAssociatedVersionIds: rerunAssetOptions.explicitlyAssociatedVersionIds,
         isolatedMakerJobIds: rerunAssetOptions.isolatedMakerJobIds,
         knowledgeAssignment: (objectValue(job.agent_snapshot_json).knowledge_assignment as KnowledgeJobAssignment | undefined) ?? null,
+        canvasId: job.canvas_id ? String(job.canvas_id) : null,
+        persistFrozenCatalog: options?.persistFrozenCatalog ?? false,
+        onFrozenCatalogResolved: options?.onFrozenCatalogResolved,
       },
     ),
   );
@@ -592,8 +599,14 @@ async function requeueJobInternal(
     };
 
     let currentSnapshot: AgentRuntimeSnapshot;
+    const deferredFrozenCatalog: { value: { revision: string; assets: readonly SharedAssetSelection[] } | null } = { value: null };
     try {
-      currentSnapshot = await resolveCurrentSnapshotForExistingJob(tx, job as Record<string, unknown>);
+      currentSnapshot = await resolveCurrentSnapshotForExistingJob(tx, job as Record<string, unknown>, {
+        persistFrozenCatalog: false,
+        onFrozenCatalogResolved: (catalog) => {
+          deferredFrozenCatalog.value = catalog;
+        },
+      });
     } catch (error) {
       const repair = repairFromUnresolvableError(error);
       return {
@@ -682,6 +695,9 @@ async function requeueJobInternal(
     await revokeOldRuntimeGrants(tx, jobId, mode);
 
     if (mode === "rerun-current") {
+      if (deferredFrozenCatalog.value && deferredFrozenCatalog.value.assets.length > 0 && currentSnapshot.shared_assets_catalog_ref === deferredFrozenCatalog.value.revision) {
+        await upsertSharedAssetFrozenCatalog(tx, String(job.project_id), deferredFrozenCatalog.value.revision, deferredFrozenCatalog.value.assets);
+      }
       await tx`DELETE FROM job_shared_asset_versions WHERE job_id = ${jobId}`;
       await recordSnapshotSharedAssets(tx, jobId, currentSnapshot);
     }

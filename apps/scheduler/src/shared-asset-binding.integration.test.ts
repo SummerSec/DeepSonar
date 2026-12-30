@@ -213,16 +213,31 @@ if (!testDatabaseUrl) {
     assert.equal(boundHumanCount, 10, "裁剪至 32 行时应优先保留全部 10 条 human 来源资产");
 
     // 目录快照仍引用的版本即使没有单独的绑定行，删除时也必须保留原件及版本记录。
-    const [frozen] = await sql<Array<{ asset_id: string; version_id: string }>>`
-      SELECT v.asset_id, v.id AS version_id
-      FROM jobs j
-      CROSS JOIN LATERAL jsonb_array_elements(j.agent_snapshot_json->'shared_assets') AS item
-      JOIN shared_asset_versions v ON v.id = (item->>'version_id')::uuid
-      WHERE j.id IN (${String(hubJob.job.id)}, ${String(workerJob.job.id)})
-        AND NOT EXISTS (SELECT 1 FROM job_shared_asset_versions b WHERE b.version_id = v.id)
-      GROUP BY v.id
-      HAVING COUNT(DISTINCT j.id) = 2
-      ORDER BY v.id LIMIT 1`;
+    const [hubSnapRows, workerSnapRows, boundRows] = await Promise.all([
+      sql<Array<{ agent_snapshot_json: Record<string, unknown> }>>`
+        SELECT agent_snapshot_json FROM jobs WHERE id = ${String(hubJob.job.id)}::uuid`,
+      sql<Array<{ agent_snapshot_json: Record<string, unknown> }>>`
+        SELECT agent_snapshot_json FROM jobs WHERE id = ${String(workerJob.job.id)}::uuid`,
+      sql<Array<{ version_id: string }>>`
+        SELECT DISTINCT version_id::text AS version_id FROM job_shared_asset_versions`,
+    ]);
+    assert.ok(hubSnapRows[0] && workerSnapRows[0]);
+    const [hubFrozenItems, workerFrozenItems] = await Promise.all([
+      sharedAssetsModule.hydrateSnapshotSharedAssets(sql, projectA, hubSnapRows[0].agent_snapshot_json),
+      sharedAssetsModule.hydrateSnapshotSharedAssets(sql, projectA, workerSnapRows[0].agent_snapshot_json),
+    ]);
+    const boundVersionIds = new Set(boundRows.map((row) => row.version_id));
+    const workerVersionIds = new Set(
+      workerFrozenItems.map((item) => String((item as Record<string, unknown>).version_id ?? "")),
+    );
+    const commonUnbound = hubFrozenItems
+      .map((item) => ({
+        asset_id: String((item as Record<string, unknown>).asset_id ?? ""),
+        version_id: String((item as Record<string, unknown>).version_id ?? ""),
+      }))
+      .filter((entry) => entry.asset_id && entry.version_id && workerVersionIds.has(entry.version_id) && !boundVersionIds.has(entry.version_id))
+      .sort((a, b) => a.version_id.localeCompare(b.version_id));
+    const frozen = commonUnbound[0];
     assert.ok(frozen, "Hub 与 Worker 快照应共同保留未写入绑定表的候选版本");
     const result = await sharedAssetsModule.deleteSharedAsset(frozen.asset_id, { expectedVersionId: frozen.version_id });
     assert.equal(result.mode, "archived");

@@ -121,9 +121,12 @@ export interface RoleRuntimeSnapshotResult {
   job_replay_policy?: import("../job-lifecycle/replay-licence.js").FrozenJobReplayPolicy;
   /** Added by the Job creation boundary from the canvas target. */
   network_policy?: FrozenNetworkPolicy;
-  /** Exact immutable shared-asset candidate versions frozen when this Job is created. */
+  /** Exact immutable shared-asset candidate versions frozen when this Job is created (compact subset when catalog_ref is set). */
   shared_assets?: SharedAssetSelection[];
   shared_assets_revision?: string;
+  /** External content-addressed frozen catalog key (`shared_asset_frozen_catalogs.selection_revision`, #2013). */
+  shared_assets_catalog_ref?: string | null;
+  shared_assets_catalog_summary?: import("@deepsonar/shared-types").FrozenSharedAssetsCatalogSummary | null;
   shared_assets_isolation_mode?: import("@deepsonar/shared-types").SharedAssetIsolationMode;
   shared_assets_policy?: import("@deepsonar/shared-types").FrozenSharedAssetsPolicy;
   /** Exact immutable Canvas workspace snapshots frozen at Job creation (#1512; source_baseline only). */

@@ -47,6 +47,7 @@ test(
       createSharedAsset,
       deleteSharedAsset,
       executeListSharedAssetsForJob,
+      hydrateSnapshotSharedAssets,
       resolveInitialMaterializationFiles,
       updateSharedAsset,
     } = await import("./domains/shared-assets/index.js");
@@ -172,7 +173,7 @@ test(
       assert.equal(policy.allow_initial_delivery, false);
       assert.equal(policy.can_request_assets, false);
       assert.equal(policy.can_list_catalog, true);
-      const assets = snap.shared_assets as Array<Record<string, unknown>>;
+      const assets = await hydrateSnapshotSharedAssets(sql, projectId, snap) as unknown as Array<Record<string, unknown>>;
       assert.equal(assets.length, 3);
       assert.ok(assets.every((a) => !("blob_uri" in a)));
       assert.ok(assets.every((a) => a.initial_delivery === false && a.delivery_mode === "candidate" && a.selection_reason === "scope_candidate"));
@@ -225,7 +226,7 @@ test(
       const [row] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${explicitJobId}`;
       const snap = row.agent_snapshot_json as Record<string, unknown>;
       assert.equal(snap.shared_assets_isolation_mode, "catalog_readonly");
-      const assets = snap.shared_assets as Array<Record<string, unknown>>;
+      const assets = await hydrateSnapshotSharedAssets(sql, projectId, snap) as unknown as Array<Record<string, unknown>>;
       assert.ok(assets.every((a) => !("blob_uri" in a)));
       assert.ok(assets.every((a) => a.initial_delivery === false));
       const explicitEntry = assets.find((a) => a.version_id === String(apkV1.version_id));
@@ -255,7 +256,7 @@ test(
       const [workerRow] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${String(workerRes.json().id)}`;
       const workerSnap = workerRow.agent_snapshot_json as Record<string, unknown>;
       assert.equal(workerSnap.shared_assets_isolation_mode, "standard");
-      const workerAssets = workerSnap.shared_assets as Array<Record<string, unknown>>;
+      const workerAssets = await hydrateSnapshotSharedAssets(sql, projectId, workerSnap) as unknown as Array<Record<string, unknown>>;
       assert.ok(workerAssets.every((a) => !("blob_uri" in a)));
       const delivered = workerAssets.filter((a) => a.initial_delivery === true);
       const candidates = workerAssets.filter((a) => a.initial_delivery === false);
@@ -377,7 +378,7 @@ test(
       assert.equal(resumeRes.statusCode, 200, resumeRes.payload);
       const [afterResume] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${explicitJobId}`;
       assert.equal(afterResume.agent_snapshot_json.shared_assets_revision, beforeRevision);
-      const resumedApk = (afterResume.agent_snapshot_json.shared_assets as Array<{ asset_id: string; version_id: string }>)
+      const resumedApk = (await hydrateSnapshotSharedAssets(sql, projectId, afterResume.agent_snapshot_json as Record<string, unknown>))
         .find((a) => a.asset_id === String(apkV1.id));
       assert.equal(resumedApk?.version_id, String(apkV1.version_id));
 
@@ -391,7 +392,7 @@ test(
       assert.equal(rerunRes.statusCode, 200, rerunRes.payload);
       const [afterRerun] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${explicitJobId}`;
       assert.notEqual(afterRerun.agent_snapshot_json.shared_assets_revision, beforeRevision);
-      const rerunApk = (afterRerun.agent_snapshot_json.shared_assets as Array<{ asset_id: string; version_id: string; initial_delivery: boolean; selection_reason: string }>)
+      const rerunApk = (await hydrateSnapshotSharedAssets(sql, projectId, afterRerun.agent_snapshot_json as Record<string, unknown>))
         .find((a) => a.asset_id === String(apkV1.id));
       assert.equal(rerunApk?.version_id, apkV2VersionId);
       assert.equal(rerunApk?.selection_reason, "explicit_user_input");
@@ -414,7 +415,7 @@ test(
       const [evtJob] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${evtRes.json().job.id as string}`;
       assert.equal(evtJob.agent_snapshot_json.shared_assets_isolation_mode, "catalog_readonly");
       assert.equal(evtJob.agent_snapshot_json.shared_assets_policy.can_request_assets, false);
-      const evtAssets = evtJob.agent_snapshot_json.shared_assets as Array<{ version_id: string; initial_delivery: boolean }>;
+      const evtAssets = await hydrateSnapshotSharedAssets(sql, projectId, evtJob.agent_snapshot_json as Record<string, unknown>);
       assert.ok(evtAssets.every((a) => a.initial_delivery === false));
       assert.equal(evtAssets.some((a) => a.version_id === String(foreignAsset.version_id)), false);
 
@@ -455,7 +456,7 @@ test(
       const [makerJobRow] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${makerJobId}`;
       assert.equal(makerJobRow.agent_snapshot_json.shared_assets_isolation_mode, "standard");
       assert.equal(makerJobRow.agent_snapshot_json.shared_assets_policy.can_request_assets, true);
-      const makerDelivered = (makerJobRow.agent_snapshot_json.shared_assets as Array<{ version_id: string; initial_delivery: boolean }>)
+      const makerDelivered = (await hydrateSnapshotSharedAssets(sql, projectId, makerJobRow.agent_snapshot_json as Record<string, unknown>))
         .filter((a) => a.initial_delivery === true);
       assert.deepEqual(makerDelivered.map((a) => a.version_id), [apkV2VersionId]);
 
@@ -494,7 +495,7 @@ test(
       assert.ok(verifyRound);
       const [verifyJob] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${verifyRound.jobId}`;
       assert.equal(verifyJob.agent_snapshot_json.shared_assets_isolation_mode, "independent_review");
-      const verifyAssets = verifyJob.agent_snapshot_json.shared_assets as Array<{ version_id: string; initial_delivery: boolean }>;
+      const verifyAssets = await hydrateSnapshotSharedAssets(sql, projectId, verifyJob.agent_snapshot_json as Record<string, unknown>);
       const verifyVersionIds = verifyAssets.map((a) => a.version_id);
       assert.equal(verifyVersionIds.includes(String(makerArtifact.version_id)), false, "独立复核必须隔离 maker 发布的 Agent 资产");
       assert.equal(verifyVersionIds.includes(apkV2VersionId), true, "独立复核保留人工来源资产候选");

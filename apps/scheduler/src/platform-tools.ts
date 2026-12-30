@@ -220,7 +220,7 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   ].join("\n"),
   list_shared_assets: [
     "### `list_shared_assets` — 查询本 Job 冻结的授权共享资产目录与交付状态",
-    "- 参数（均可选）：`scope`（platform|project|finding）、`prefix`（逻辑 key 前缀）、`query`（匹配路径、summary 与 labels 关键词）、`labels`（精确自定义标签过滤）、`domains` / `kinds` / `platforms`（受控词表结构化筛选）、`unclassified`（按有效集合为空筛选，不得与同维度具体值同传）、`match`（`exact` 或 `suggested`）、`prefer`（`{ domains, kinds, platforms, keywords, prefer_newest }`，支持中文别名，仅影响确定性排序，不扩权）、`sort`（`relevance` / `key` / `newest`）、`limit`、`offset`、`cursor`（绑定当前 `shared_assets_revision` 与查询条件的续页游标）。",
+    "- 参数（均可选）：`scope`（platform|project|finding）、`prefix`（逻辑 key 前缀）、`query`（匹配路径、summary 与 labels 关键词）、`labels`（精确自定义标签过滤）、`lifecycle`（`canvas_artifact`|`project_reusable`）、`role`（工件角色：`target`|`spec`|`harness`|`config`|`evidence`|`other`）、`tags`（开放领域/环境标签）、`domains` / `kinds` / `platforms`（受控词表结构化筛选）、`unclassified`（按有效集合为空筛选，不得与同维度具体值同传）、`match`（`exact` 或 `suggested`）、`prefer`（`{ domains, kinds, platforms, keywords, prefer_newest }`，支持中文别名，仅影响确定性排序，不扩权）、`sort`（`relevance` / `key` / `newest`）、`limit`、`offset`、`cursor`（绑定当前 `shared_assets_revision` 与查询条件的续页游标）。",
     "- **严格区分已交付与未交付候选**：仅对本次 Attempt 已确认交付（`delivered=true`）的条目返回 `read_path` / `mount_path`，未交付候选严禁返回可读路径；已交付文件直接用普通 Read/cat 打开 `read_path`，需要改写时先 `cp` 到 `/workspace`。",
     `- 每次查询实时重验当前权限、项目平台开关与资产活跃状态；若目标条目 \`delivered=false\` 且已获准 \`request_shared_asset\`，按返回配对 \`(version_id, content_sha256)\` 按需补取。Agent 不得用 HTTP/S3/curl 拉取，也没有对象存储凭据；禁止修改 \`${SHARED_ASSETS_READONLY_ROOT}\` 或从共享目录 publish。`,
     '- 示例：`{"kinds":["api"],"prefer":{"platforms":["安卓"],"keywords":["orders"]},"limit":20}`',
@@ -234,8 +234,8 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   ].join("\n"),
   publish_shared_asset: [
     "### `publish_shared_asset` — 发布工作区文件为不可变共享资产",
-    "- 参数：`scope`（project|finding）、`source_path`（必填，必须是 `/workspace/` 下的普通工作文件，不能位于平台运行目录或 CLI 用户/配置目录）、`key`（逻辑路径）、`content_type`、可选 `summary`（≤200 字简述用途，便于后续任务检索）与 `labels`。",
-    "- 时机：产出可被后续 Job 复用的脚本、PoC、基线或工件后调用；Scheduler 读取工作区文件并经 BlobStore 写入（本地或 S3 兼容存储），Agent 不接触存储后端。",
+    "- 参数：`scope`（project|finding）、`source_path`（必填，必须是 `/workspace/` 下的普通工作文件，不能位于平台运行目录或 CLI 用户/配置目录）、`key`（逻辑路径）、`content_type`、可选 `summary`（≤200 字简述用途，便于后续任务检索）、`labels`、`lifecycle`（`canvas_artifact`|`project_reusable`；仅 `scope=project` 在画布内发布时默认 `canvas_artifact`，`scope=finding` 禁止设为 `canvas_artifact` 且默认 `project_reusable`，跨画布复用请显式设为 `project_reusable`）、`role`（工件角色，默认 `other`）与 `tags`（开放领域/环境标签数组，最多 16 个，会自动继承画布环境与镜像标签）。",
+    "- 时机：临时草稿放 `/workspace`；代码基线或大目录用 `publish_workspace_snapshot`；可复用的脚本、PoC、补丁或证据用 `publish_shared_asset`。Scheduler 读取工作区文件并经 BlobStore 写入（本地或 S3 兼容存储），Agent 不接触存储后端。",
     "- 边界：仅 running Job 可发布；不能覆盖 human/platform key；Finding scope 仅当本 Job 绑定 finding_id。",
     "- 文件类型/格式不限制：任意扩展名与 MIME 均可（未知类型用 application/octet-stream）；仍受路径安全与大小配额约束。",
     '- 示例：`{"scope":"project","source_path":"/workspace/dist/repro.sh","key":"scripts/repro.sh","content_type":"text/x-shellscript","summary":"最小复现脚本（含阴性对照）"}`',
@@ -314,7 +314,7 @@ const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
   upsert_coverage_items: "注意：仅在当前画布登记与推进暴露面状态；tested/ruled_out 回开须先迁入 in_progress，evidence_fact_id 必须属于当前画布 Fact。",
   list_shared_assets: "注意：仅对已确认交付条目返回 read_path，未交付候选不含可读路径；筛选或游标冲突按 RepairFeedback 修正，确需原件时由 request_shared_asset 按需交付；不得修改共享挂载，也不得通过 HTTP、curl 或 S3 另行获取。",
   request_shared_asset: "注意：只从本轮 list_shared_assets 成对复制 version_id 与 content_sha256；可修正拒绝按 RepairFeedback 修正后换新 Idempotency-Key 重提，结果未知（effect_pending/unknown）只读查询 GET ?receipt_key=<key> 对账，严禁自动重放。",
-  publish_shared_asset: "注意：只发布普通 /workspace 工作文件；不得发布平台运行目录或 CLI 用户/配置目录中的内容，拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
+  publish_shared_asset: "注意：只发布普通 /workspace 工作文件；不得发布平台运行目录或 CLI 用户/配置目录中的内容。仅 scope=project 在画布内发布时默认 canvas_artifact，scope=finding 禁止 canvas_artifact 且默认 project_reusable；跨画布复用工件传 lifecycle=project_reusable 并标注 role/tags。拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
   list_workspace_snapshots: "注意：按需只读查询当前画布活跃工作区快照摘要；Hub 可将返回的 snapshot_id/content_sha256 显式冻结到后续 intent，独立复核角色自动隔离 maker 主观笔记与缓存。",
   publish_workspace_snapshot: "注意：仅发布 /workspace 下不含符号链接、硬链接与凭据文件的普通目录为只读 source_baseline；快照仅作输入基线，不构成 Fact/Finding。",
   ack_human_message: "注意：只有显式 ACK 才算已确认；message_id 必须来自注入文本，不得用自然语言替代；拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",

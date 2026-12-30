@@ -493,7 +493,7 @@ export function createHubOrchestrationApplication(
     const snapshot = await freezeAgentSnapshotNetworkPolicy(
       tx,
       canvasId,
-      await ports.resolveAgentSnapshotForJob(tx, projectId, "hub_reason", triggerFindingIds) as object,
+      await ports.resolveAgentSnapshotForJob(tx, projectId, "hub_reason", triggerFindingIds, { canvasId }) as object,
     );
     const knobs = frozenRuntimeKnobsFromSnapshot(snapshot);
     if (!knobs) throw new Error("Hub creation requires frozen runtime_knobs");

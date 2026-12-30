@@ -34,7 +34,7 @@ import {
   type ModuleKey,
   type Preset,
 } from "./modules.js";
-import { ACTIVE_JOB_STATUSES, filterEnvVars, sanitizeAgentSnapshot } from "./sanitize.js";
+import { ACTIVE_JOB_STATUSES, filterEnvVars, sanitizeAgentSnapshot, sanitizeFrozenSharedAssetCatalogItemsStrict } from "./sanitize.js";
 
 export interface ExportOptions {
   preset: Preset;
@@ -440,34 +440,89 @@ async function collectTasks(
   counts.canvases = canvases.length;
 
   const jobs = await db`SELECT * FROM jobs WHERE project_id = ${projectId} ORDER BY created_at`;
+  const catalogRefs = [...new Set(
+    jobs
+      .map((j) => (j.agent_snapshot_json as Record<string, unknown> | null)?.shared_assets_catalog_ref)
+      .filter((ref): ref is string => typeof ref === "string" && ref.trim().length > 0)
+      .map((ref) => ref.trim()),
+  )];
+  const catalogRows = catalogRefs.length
+    ? await db<Array<{ selection_revision: string; item_count: number; items_json: unknown }>>`
+        SELECT selection_revision, item_count, items_json
+        FROM shared_asset_frozen_catalogs
+        WHERE project_id = ${projectId}
+          AND selection_revision = ANY(${catalogRefs}::text[])
+        ORDER BY selection_revision`
+    : [];
+  const availableCatalogRefs = new Set<string>();
+  const validCatalogRows: Array<{ selection_revision: string; item_count: number; items_json: Array<Record<string, unknown>> }> = [];
+  let corruptCatalogCount = 0;
+  for (const row of catalogRows) {
+    const checked = sanitizeFrozenSharedAssetCatalogItemsStrict(row.items_json, row.item_count);
+    if (!checked.valid) {
+      corruptCatalogCount += 1;
+      continue;
+    }
+    const rev = String(row.selection_revision);
+    availableCatalogRefs.add(rev);
+    validCatalogRows.push({
+      selection_revision: rev,
+      item_count: checked.items.length,
+      items_json: checked.items,
+    });
+  }
+  let unavailableCatalogJobs = 0;
+  if (validCatalogRows.length) {
+    files.push({
+      path: "data/shared_asset_frozen_catalogs.jsonl",
+      content: toJsonl(validCatalogRows),
+    });
+    counts.shared_asset_frozen_catalogs = validCatalogRows.length;
+  }
+  if (corruptCatalogCount > 0) {
+    warnings.push(`${corruptCatalogCount} 条外置共享资产冻结目录校验失败，已跳过导出，引用作业已标记为 unavailable`);
+  }
   files.push({
     path: "data/jobs.jsonl",
     content: toJsonl(
-      jobs.map((j) => ({
-        source_id: j.id,
-        source_canvas_id: j.canvas_id,
-        source_parent_job_id: j.parent_job_id,
-        source_finding_id: j.finding_id,
-        type: j.type,
-        status: j.status,
-        priority: j.priority,
-        payload_json: projectJobPayload(j.payload_json),
-        agent_snapshot_json: sanitizeAgentSnapshot(j.agent_snapshot_json),
-        timeout_sec: j.timeout_sec,
-        followup_depth: j.followup_depth,
-        transcript_uri: j.transcript_uri,
-        error: projectCredentialProviderError(j.error),
-        started_at: j.started_at,
-        finished_at: j.finished_at,
-        created_at: j.created_at,
-        // 运行态不导出
-        sandbox_id: null,
-        lease_expires_at: null,
-        heartbeat_at: null,
-        claimed_at: null,
-      })),
+      jobs.map((j) => {
+        const sanitizedSnapshot = sanitizeAgentSnapshot(j.agent_snapshot_json);
+        const ref = typeof sanitizedSnapshot.shared_assets_catalog_ref === "string"
+          ? sanitizedSnapshot.shared_assets_catalog_ref
+          : null;
+        if (ref && !availableCatalogRefs.has(ref)) {
+          sanitizedSnapshot.shared_assets_catalog_resolution = "unavailable";
+          unavailableCatalogJobs += 1;
+        }
+        return {
+          source_id: j.id,
+          source_canvas_id: j.canvas_id,
+          source_parent_job_id: j.parent_job_id,
+          source_finding_id: j.finding_id,
+          type: j.type,
+          status: j.status,
+          priority: j.priority,
+          payload_json: projectJobPayload(j.payload_json),
+          agent_snapshot_json: sanitizedSnapshot,
+          timeout_sec: j.timeout_sec,
+          followup_depth: j.followup_depth,
+          transcript_uri: j.transcript_uri,
+          error: projectCredentialProviderError(j.error),
+          started_at: j.started_at,
+          finished_at: j.finished_at,
+          created_at: j.created_at,
+          // 运行态不导出
+          sandbox_id: null,
+          lease_expires_at: null,
+          heartbeat_at: null,
+          claimed_at: null,
+        };
+      }),
     ),
   });
+  if (unavailableCatalogJobs > 0) {
+    warnings.push(`${unavailableCatalogJobs} 个作业的外置共享资产冻结目录缺失，已标记为 unavailable，未改写历史数量`);
+  }
   counts.jobs = jobs.length;
 
   if (canvases.length) {

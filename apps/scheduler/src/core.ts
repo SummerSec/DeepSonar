@@ -87,6 +87,7 @@ import {
   recordJobSharedAssets,
   recordSnapshotSharedAssets,
   resolveSharedAssetSelection,
+  type SharedAssetSelection,
 } from "./domains/shared-assets/index.js";
 import { freezeTaskSeedTarget, frozenTaskSeeds, insertTaskSeedProjections } from "./task-compose.js";
 import { applyPlanObjectivePatch, type PlanObjectivePatch } from "./domains/plan-protocol/objective.js";
@@ -146,6 +147,7 @@ eventIngestionSideEffectApplication = createEventIngestionSideEffectApplication(
   resolveAgentSnapshotForJob: async (tx, projectId, type, findingIds = [], options) =>
     resolveAgentSnapshotForJob(/* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as the target. */ tx as unknown as typeof sql, projectId, type, findingIds, options),
   recordJobSharedAssets: async (tx, jobId, assets, options) => recordJobSharedAssets(/* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql. */ tx as unknown as typeof sql, jobId, assets, options),
+  recordSnapshotSharedAssets: async (tx, jobId, snapshot, options) => recordSnapshotSharedAssets(/* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql. */ tx as unknown as typeof sql, jobId, snapshot, options),
   fixedPriorityForJob,
   insertEdgeIfAbsent: async (tx, canvasId, fromId, toId, edgeType) =>
     insertEdgeIfAbsent(tx as Tx, canvasId, fromId, toId, edgeType),
@@ -1045,6 +1047,7 @@ export async function createJobInTransaction(tx: Tx, input: CreateJobInput, assi
           isGoalReview: Boolean(reviewRequest?.success),
           isolatedMakerJobIds: isolatedMakerJobIds.length > 0 ? isolatedMakerJobIds : undefined,
           knowledgeAssignment: assignment ?? null,
+          canvasId: input.canvasId,
         },
       ),
       {
@@ -1377,8 +1380,8 @@ const hubOrchestrationApplication = createHubOrchestrationApplication(sql, {
   patchCanvasConvergence: async (tx, canvasId, patch) =>
     patchCanvasConvergence(/* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as the target. */ tx as unknown as typeof sql, canvasId, patch),
   careSeverities,
-  resolveAgentSnapshotForJob: async (tx, projectId, type, findingIds = []) => {
-    const resolved = await resolveAgentSnapshotForJob(tx, projectId, type, findingIds);
+  resolveAgentSnapshotForJob: async (tx, projectId, type, findingIds = [], options) => {
+    const resolved = await resolveAgentSnapshotForJob(tx, projectId, type, findingIds, options);
     // The Hub domain inserts in this transaction; freeze through the same creation rule here.
     return (await freezeJobRuntimeConfiguration(tx, { projectId, type }, resolved)).snapshotWithKnobs;
   },
@@ -1896,6 +1899,9 @@ export async function resolveAgentSnapshotForJob(
     isVerificationReview?: boolean;
     isGoalReview?: boolean;
     knowledgeAssignment?: import("@deepsonar/shared-types").KnowledgeJobAssignment | null;
+    canvasId?: string | null;
+    persistFrozenCatalog?: boolean;
+    onFrozenCatalogResolved?: (catalog: { revision: string; assets: readonly SharedAssetSelection[] }) => void;
   },
 ): Promise<AgentRuntimeSnapshot> {
   const snapshot = (await roleRuntimeSnapshotApplication.resolveAgentSnapshotForJob(
@@ -1920,11 +1926,18 @@ export async function resolveAgentSnapshotForJob(
     preserveFrozenInputs: options?.preserveFrozenInputs,
     explicitlyAssociatedVersionIds: options?.explicitlyAssociatedVersionIds,
     isolatedMakerJobIds: options?.isolatedMakerJobIds,
+    canvasId: options?.canvasId ?? null,
+    persistFrozenCatalog: options?.persistFrozenCatalog,
   });
+  if (selection.catalogRef && selection.assets.length > 0) {
+    options?.onFrozenCatalogResolved?.({ revision: selection.catalogRef, assets: selection.assets });
+  }
   return {
     ...snapshot,
     shared_assets_revision: selection.revision,
-    shared_assets: selection.assets,
+    shared_assets: selection.compactAssets,
+    shared_assets_catalog_ref: selection.catalogRef,
+    shared_assets_catalog_summary: selection.catalogSummary,
     shared_assets_isolation_mode: selection.isolationMode,
     shared_assets_policy: selection.policy,
     project_knowledge_catalog: await freezeProjectKnowledgeCatalog(db, projectId),

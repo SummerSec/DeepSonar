@@ -1,6 +1,7 @@
 import {
   assetFacets, type AssetClassification, type AssetClassificationChanges, type AssetClassificationDetail,
   type AssetFacet, type AssetSelections, type FindingAttentionScope, type FindingInconclusiveBody, type FindingVerificationControl,
+  type SharedAssetArtifactRole, type SharedAssetLifecycle,
   type SharedAssetRetentionAction, type SharedAssetRetentionProjection, type SharedAssetRetentionSweepResult,
   type SharedAssetUsageSummary, type SharedAssetVersionUsageSummary,
 } from "@deepsonar/shared-types";
@@ -444,6 +445,10 @@ export interface SharedAsset {
   origin: "human" | "agent" | "system";
   immutable: boolean;
   labels_json: Record<string, string>;
+  lifecycle?: SharedAssetLifecycle;
+  source_canvas_id?: string | null;
+  artifact_role?: SharedAssetArtifactRole;
+  domain_tags?: string[];
   status: "active" | "archived" | "quarantined";
   current_version: number;
   metadata_etag: string;
@@ -548,6 +553,10 @@ export function attachmentPath(owner: AttachmentOwner, versionId: string) {
 export type SharedAssetFilter = Partial<AssetSelections> & {
   query?: string;
   labels?: Record<string, string>;
+  lifecycle?: SharedAssetLifecycle;
+  artifact_role?: SharedAssetArtifactRole;
+  domain_tag?: string;
+  source_canvas_id?: string;
   unclassified?: AssetFacet;
   match?: "suggested";
 };
@@ -567,6 +576,9 @@ export interface SharedAssetUpdateBody {
   content_type?: string;
   summary?: string | null;
   labels?: Record<string, string>;
+  lifecycle?: SharedAssetLifecycle;
+  artifact_role?: SharedAssetArtifactRole;
+  domain_tags?: string[];
 }
 
 export interface SharedAssetDeleteResult {
@@ -2557,7 +2569,7 @@ async function readDirectory(path: string, signal?: AbortSignal) {
 
 function directoryQuery(page: SharedAssetQuery) {
   const params = new URLSearchParams();
-  for (const key of ["query", "unclassified", "match", "offset", "limit"] as const) {
+  for (const key of ["query", "lifecycle", "artifact_role", "domain_tag", "source_canvas_id", "unclassified", "match", "offset", "limit"] as const) {
     if (page[key] != null && page[key] !== "") params.set(key, String(page[key]));
   }
   for (const key of assetFacets) for (const value of page[key] ?? []) params.append(key, value);
@@ -3253,6 +3265,7 @@ export const api = {
     return result;
   },
   archiveSharedAsset: (id: string) => send<SharedAsset>("POST", `/shared-assets/${id}/archive`),
+  promoteSharedAsset: (id: string) => send<SharedAsset>("POST", `/shared-assets/${id}/promote`),
   downloadSharedAsset: async (asset: SharedAsset, signal: AbortSignal) => {
     const res = await readAsset(`/shared-assets/${asset.id}/content`, signal);
     if (res.headers.get("x-shared-asset-version-id") !== asset.version_id) {

@@ -2,6 +2,12 @@ import type { ReportCitations } from "@deepsonar/shared-types";
 import { ControlInputError } from "./control-input.js";
 import type { sql } from "./db.js";
 import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
+import {
+  buildCompactSnapshotSharedAssets,
+  computeFrozenCatalogRevision,
+  hydrateSnapshotSharedAssets,
+  upsertSharedAssetFrozenCatalog,
+} from "./domains/shared-assets/frozen-catalog-store.js";
 import type { SharedAssetSelection } from "./domains/shared-assets/index.js";
 import { SHARED_ASSET_DELIVER_EFFECT_KIND } from "./domains/shared-assets/on-demand-delivery.js";
 import { readFrozenReportInput } from "./report-input.js";
@@ -174,13 +180,18 @@ export function freezeReportSources(
  * 将报告快照的初始交付标记与最终冻结的 `report_input_json.shared_asset_sources` 对齐，
  * 被预算裁剪的补充候选改为 `candidate`，不再冒充初始交付必需原件。
  */
-export function alignReportSnapshotInitialDelivery(
-  snapshot: AgentRuntimeSnapshot,
+export function alignReportCandidatesInitialDelivery<
+  T extends {
+    readonly version_id: string;
+    initial_delivery?: boolean;
+    delivery_mode?: "delivered" | "candidate";
+    selection_basis?: readonly string[];
+    selection_reason?: string;
+  },
+>(
+  candidates: readonly T[],
   reportInputJson: string,
-): AgentRuntimeSnapshot {
-  const candidates = Array.isArray(snapshot.shared_assets) ? snapshot.shared_assets : [];
-  if (candidates.length === 0) return snapshot;
-
+): { alignedCandidates: T[]; alignedVersionIds: string[] } {
   const includedIds = new Set<string>();
   try {
     const parsed = JSON.parse(reportInputJson) as { shared_asset_sources?: Array<{ version_id?: unknown }> };
@@ -192,28 +203,133 @@ export function alignReportSnapshotInitialDelivery(
       }
     }
   } catch {
-    return snapshot;
+    return {
+      alignedCandidates: [...candidates],
+      alignedVersionIds: candidates.filter((a) => a.initial_delivery === true).map((a) => a.version_id),
+    };
   }
 
-  const alignedIds: string[] = [];
-  const alignedAssets = candidates.map((asset) => {
+  const alignedVersionIds: string[] = [];
+  const alignedCandidates = candidates.map((asset) => {
     const included = includedIds.has(asset.version_id);
-    if (included) alignedIds.push(asset.version_id);
+    if (included) {
+      alignedVersionIds.push(asset.version_id);
+      return {
+        ...asset,
+        initial_delivery: true,
+        delivery_mode: "delivered" as const,
+      };
+    }
+    const nextBasis = Array.isArray(asset.selection_basis)
+      ? asset.selection_basis.filter((basis) => basis !== "report_bound_source")
+      : undefined;
+    const normalizedBasis = nextBasis ? (nextBasis.length > 0 ? nextBasis : ["scope_candidate"]) : undefined;
+    const nextReason = asset.selection_reason === "report_bound_source"
+      ? "scope_candidate"
+      : asset.selection_reason;
     return {
       ...asset,
-      initial_delivery: included,
-      delivery_mode: included ? "delivered" as const : "candidate" as const,
+      initial_delivery: false,
+      delivery_mode: "candidate" as const,
+      ...(normalizedBasis !== undefined ? { selection_basis: normalizedBasis } : {}),
+      ...(nextReason !== undefined ? { selection_reason: nextReason } : {}),
     };
   });
+  return { alignedCandidates, alignedVersionIds };
+}
 
+export function alignReportSnapshotInitialDelivery(
+  snapshot: AgentRuntimeSnapshot,
+  reportInputJson: string,
+): AgentRuntimeSnapshot {
+  const candidates = Array.isArray(snapshot.shared_assets) ? snapshot.shared_assets : [];
+  if (candidates.length === 0) return snapshot;
+
+  const { alignedCandidates, alignedVersionIds } = alignReportCandidatesInitialDelivery(candidates, reportInputJson);
   return {
     ...snapshot,
-    shared_assets: alignedAssets,
+    shared_assets: alignedCandidates,
+    ...(snapshot.shared_assets_catalog_summary
+      ? {
+          shared_assets_catalog_summary: {
+            ...snapshot.shared_assets_catalog_summary,
+            initial_delivery_count: alignedVersionIds.length,
+          },
+        }
+      : {}),
     ...(snapshot.shared_assets_policy
       ? {
           shared_assets_policy: {
             ...snapshot.shared_assets_policy,
-            initial_delivery_version_ids: alignedIds,
+            initial_delivery_version_ids: alignedVersionIds,
+          },
+        }
+      : {}),
+  };
+}
+
+export type ResolvedFrozenCatalog = { revision: string; assets: readonly SharedAssetSelection[] };
+
+export async function persistResolvedFrozenCatalog(
+  db: typeof sql,
+  projectId: string,
+  catalog: ResolvedFrozenCatalog | null | undefined,
+): Promise<void> {
+  if (catalog && catalog.revision && catalog.assets.length > 0) {
+    await upsertSharedAssetFrozenCatalog(db, projectId, catalog.revision, catalog.assets);
+  }
+}
+
+export async function alignFrozenReportCatalogSnapshot<T extends AgentRuntimeSnapshot>(
+  db: typeof sql,
+  projectId: string,
+  runtimeSnapshot: T,
+  candidateAssets: readonly SharedAssetSelection[],
+  reportInputJson: string,
+  options?: {
+    persistFrozenCatalog?: boolean;
+    onFrozenCatalogResolved?: (catalog: ResolvedFrozenCatalog) => void;
+  },
+): Promise<T> {
+  if (candidateAssets.length === 0) return runtimeSnapshot;
+  const { alignedCandidates, alignedVersionIds } = alignReportCandidatesInitialDelivery(candidateAssets, reportInputJson);
+  const unchanged = alignedCandidates.every((aligned, idx) => {
+    const orig = candidateAssets[idx];
+    return Boolean(orig)
+      && Boolean(aligned.initial_delivery) === Boolean(orig.initial_delivery)
+      && (aligned.delivery_mode ?? "candidate") === (orig.delivery_mode ?? "candidate")
+      && (aligned.selection_reason ?? "") === (orig.selection_reason ?? "")
+      && JSON.stringify(aligned.selection_basis ?? []) === JSON.stringify(orig.selection_basis ?? []);
+  });
+  if (unchanged) {
+    const currentRevision = runtimeSnapshot.shared_assets_catalog_ref ?? runtimeSnapshot.shared_assets_revision ?? "";
+    if (currentRevision) {
+      options?.onFrozenCatalogResolved?.({ revision: currentRevision, assets: candidateAssets });
+    }
+    return runtimeSnapshot;
+  }
+  const baseRevision = runtimeSnapshot.shared_assets_revision ?? "";
+  const effectiveRevision = baseRevision
+    ? computeFrozenCatalogRevision(baseRevision, alignedCandidates)
+    : baseRevision;
+  if (effectiveRevision) {
+    if (options?.persistFrozenCatalog !== false) {
+      await upsertSharedAssetFrozenCatalog(db, projectId, effectiveRevision, alignedCandidates);
+    }
+    options?.onFrozenCatalogResolved?.({ revision: effectiveRevision, assets: alignedCandidates });
+  }
+  const { compactAssets, catalogRef, catalogSummary } = buildCompactSnapshotSharedAssets(alignedCandidates, effectiveRevision);
+  return {
+    ...runtimeSnapshot,
+    shared_assets: compactAssets,
+    shared_assets_revision: effectiveRevision || null,
+    shared_assets_catalog_ref: catalogRef,
+    shared_assets_catalog_summary: catalogSummary,
+    ...(runtimeSnapshot.shared_assets_policy
+      ? {
+          shared_assets_policy: {
+            ...runtimeSnapshot.shared_assets_policy,
+            initial_delivery_version_ids: alignedVersionIds,
           },
         }
       : {}),
@@ -254,7 +370,11 @@ export async function resolveReportCitations(
       invalid(`assets[${i}] 不在本版冻结来源中或校验值不符。请按 shared_asset_sources 成对填写 version_id 和 content_sha256，无引用时省略 report_citations。`);
     }
   }
-  const selected = (job.agent_snapshot_json as { shared_assets?: SharedAssetSelection[] }).shared_assets ?? [];
+  const selected = await hydrateSnapshotSharedAssets(
+    db,
+    String(job.project_id),
+    job.agent_snapshot_json as { shared_assets?: SharedAssetSelection[]; shared_assets_catalog_ref?: string | null },
+  ) as SharedAssetSelection[];
   const resolvedAttemptId = attemptId
     ?? (await db`SELECT id FROM job_attempts WHERE job_id=${jobId} ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, attempt_no DESC LIMIT 1`)[0]?.id as string | undefined;
   if (!resolvedAttemptId) invalid("当前报告作业缺少活动或历史 Attempt 交付证据，禁止提交 report_citations。");

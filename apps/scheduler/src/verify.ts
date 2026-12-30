@@ -24,7 +24,7 @@ import {
   rulesForProject,
   SEVERITY_RANK,
 } from "./core.js";
-import { freezeVerifySharedAssetSnapshot, recordJobSharedAssets } from "./domains/shared-assets/index.js";
+import { freezeVerifySharedAssetSnapshot, recordSnapshotSharedAssets, type SharedAssetSelection } from "./domains/shared-assets/index.js";
 import { maybeDispatchFindingReport } from "./report.js";
 import { freezeAgentSnapshotNetworkPolicy } from "./domains/role-runtime-snapshot/index.js";
 import { inc } from "./metrics.js";
@@ -627,13 +627,20 @@ export async function createVerifyRound(
   if (openRound && !existingRoundIsWaiting) return null;
 
   const frozenSubject = freezeVerifyFindingSubject(opts.finding);
+  let verifyCandidateAssets: readonly SharedAssetSelection[] = [];
+  const baseVerifySnapshot = await resolveAgentSnapshotForJob(tx as unknown as typeof sql, opts.projectId, "verify_finding", [findingId], {
+    sharedAssetIsolationMode: "independent_review",
+    isolatedMakerJobIds: opts.finding.job_id ? [String(opts.finding.job_id)] : undefined,
+    canvasId: opts.canvasId,
+    persistFrozenCatalog: false,
+    onFrozenCatalogResolved: (catalog) => {
+      verifyCandidateAssets = catalog.assets;
+    },
+  });
   const resolvedVerifySnapshot = await freezeVerifySharedAssetSnapshot(
     tx as unknown as typeof sql,
-    await resolveAgentSnapshotForJob(tx as unknown as typeof sql, opts.projectId, "verify_finding", [findingId], {
-      sharedAssetIsolationMode: "independent_review",
-      isolatedMakerJobIds: opts.finding.job_id ? [String(opts.finding.job_id)] : undefined,
-    }),
-    { findingId, subjectArtifactRefs: frozenSubject.artifact_refs, evidence },
+    baseVerifySnapshot,
+    { projectId: opts.projectId, findingId, subjectArtifactRefs: frozenSubject.artifact_refs, evidence, candidateAssets: verifyCandidateAssets },
   );
   const snapshot = await freezeAgentSnapshotNetworkPolicy(tx as unknown as typeof sql, opts.canvasId, resolvedVerifySnapshot);
   const { snapshotWithKnobs: runtimeSnapshot, knobs } = await freezeJobRuntimeConfiguration(
@@ -667,7 +674,7 @@ export async function createVerifyRound(
       })}
       RETURNING id`;
     verifyJob = row as { id: string };
-    await recordJobSharedAssets(tx as unknown as typeof sql, verifyJob.id, runtimeSnapshot.shared_assets ?? []);
+    await recordSnapshotSharedAssets(tx as unknown as typeof sql, verifyJob.id, runtimeSnapshot);
   } catch (e) {
     // 局部唯一索引：并发下另一活跃 verify 已存在
     const msg = e instanceof Error ? e.message : String(e);

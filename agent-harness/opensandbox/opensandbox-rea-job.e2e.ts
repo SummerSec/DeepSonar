@@ -348,9 +348,15 @@ try {
   assert.match(observed.archive.stdout, /strcpy/);
   const [finding] = await sql`SELECT f.*,j.canvas_id FROM findings f JOIN jobs j ON j.id=f.job_id WHERE f.job_id=${maker.id}`;
   assert.ok(finding && finding.verify_status !== "confirmed");
-  const frozen = await assets.resolveSharedAssetSelection(sql, projectId, []);
+  const otherCanvasFrozen = await assets.resolveSharedAssetSelection(sql, projectId, [], { canvasId: randomUUID() });
+  assert.equal(
+    otherCanvasFrozen.assets.some((asset) => asset.version_id === observed.asset.id),
+    false,
+    "canvas_artifact published on maker canvas must stay hidden from another canvas by default",
+  );
+  const frozen = await assets.resolveSharedAssetSelection(sql, projectId, [], { canvasId: maker.canvasId });
   const archived = frozen.assets.find((asset) => asset.version_id === observed.asset.id);
-  assert.ok(archived);
+  assert.ok(archived, "maker canvas archive must remain selectable on the same canvas");
   const verifier = await newJob(
     "verify",
     { archive_read_path: archived.mount_path, archive_sha256: archived.sha256 },

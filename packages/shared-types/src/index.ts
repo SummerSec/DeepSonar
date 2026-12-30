@@ -1,5 +1,13 @@
 export * from "./asset-classification.js";
-import { assetDomains, assetFacets, assetKinds, assetPlatforms } from "./asset-classification.js";
+import {
+  assetDomains,
+  assetFacets,
+  assetKinds,
+  assetPlatforms,
+  sharedAssetArtifactRoles,
+  SharedAssetDomainTags,
+  sharedAssetLifecycles,
+} from "./asset-classification.js";
 import { TaskGoalReviewRequest, TaskGoalReviewResult } from "./task-goal-review.js";
 export * from "./finding-verification.js";
 import { DerivedFromFindingIds } from "./finding-derivation.js";
@@ -1019,6 +1027,9 @@ export const ListSharedAssetsPayload = z.object({
   domains: z.array(z.enum(assetDomains)).max(assetDomains.length).optional(),
   kinds: z.array(z.enum(assetKinds)).max(assetKinds.length).optional(),
   platforms: z.array(z.enum(assetPlatforms)).max(assetPlatforms.length).optional(),
+  lifecycle: z.enum(sharedAssetLifecycles).optional(),
+  role: z.enum(sharedAssetArtifactRoles).optional(),
+  tags: SharedAssetDomainTags.optional(),
   unclassified: z.array(z.enum(assetFacets)).max(assetFacets.length).optional(),
   match: z.enum(["exact", "suggested"]).optional(),
   prefer: ListSharedAssetsPreferPayload.optional(),
@@ -1223,6 +1234,9 @@ export const PublishSharedAssetPayload = z.object({
   content_type: z.string().trim().min(1).max(160).default("application/octet-stream"),
   summary: z.string().trim().min(1).max(200).optional(),
   labels: z.record(z.string().min(1).max(60), z.string().max(200)).optional(),
+  lifecycle: z.enum(sharedAssetLifecycles).optional(),
+  role: z.enum(sharedAssetArtifactRoles).optional(),
+  tags: SharedAssetDomainTags.optional(),
 }).strict();
 export type PublishSharedAssetPayload = z.infer<typeof PublishSharedAssetPayload>;
 

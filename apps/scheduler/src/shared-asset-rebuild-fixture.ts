@@ -152,6 +152,10 @@ export function testSharedAssetRebuild(version: number, commit: string) {
         shared_assets: {
           ...(history.shared_assets as Record<string, unknown>),
           restored_at: null,
+          lifecycle: "project_reusable",
+          source_canvas_id: null,
+          artifact_role: "other",
+          domain_tags_json: [],
         },
         shared_asset_project_policies: {
           ...(history.shared_asset_project_policies as Record<string, unknown>),

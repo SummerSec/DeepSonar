@@ -9,19 +9,33 @@
  */
 
 import { createHash } from "node:crypto";
-import type {
-  AssetDomain,
-  AssetFacet,
-  AssetKind,
-  AssetPlatform,
-  FrozenSharedAssetClassification,
-  FrozenSharedAssetsPolicy,
-  KnowledgeJobAssignment,
-  SharedAssetDeliveryState,
-  SharedAssetInputErrorDetail,
-  SharedAssetIsolationMode,
-  SharedAssetSelectionBasis,
+import {
+  MAX_SHARED_ASSET_DOMAIN_TAGS,
+  sharedAssetArtifactRoles,
+  sharedAssetLifecycles,
+  type AssetDomain,
+  type AssetFacet,
+  type AssetKind,
+  type AssetPlatform,
+  type FrozenSharedAssetClassification,
+  type FrozenSharedAssetsCatalogSummary,
+  type FrozenSharedAssetsPolicy,
+  type KnowledgeJobAssignment,
+  type SharedAssetArtifactRole,
+  type SharedAssetDeliveryState,
+  type SharedAssetInputErrorDetail,
+  type SharedAssetIsolationMode,
+  type SharedAssetLifecycle,
+  type SharedAssetSelectionBasis,
 } from "@deepsonar/shared-types";
+import { readStoredDomainTags } from "./artifact-metadata.js";
+import {
+  buildCompactSnapshotSharedAssets,
+  computeFrozenCatalogRevision,
+  hydrateSnapshotSharedAssets,
+  SharedAssetFrozenCatalogUnavailableError,
+  upsertSharedAssetFrozenCatalog,
+} from "./frozen-catalog-store.js";
 import type { sql } from "../../db.js";
 import { PlatformRuntimeHandlerError } from "../platform-api/registry.js";
 import type { SharedAssetOrigin, SharedAssetScope, SharedAssetSelection } from "./application.js";
@@ -75,6 +89,10 @@ export interface ResolveSharedAssetSelectionOptions {
    * 资产归档、隔离或越权仍 fail closed。
    */
   readonly preserveFrozenInputs?: boolean;
+  /** 所属画布 ID；用于过滤 `canvas_artifact` 仅对来源画布默认可见（#2013）。 */
+  readonly canvasId?: string | null;
+  /** 默认 true：写入内容寻址外置冻结目录表 `shared_asset_frozen_catalogs`（#2013）。 */
+  readonly persistFrozenCatalog?: boolean;
 }
 
 const CANVAS_INPUT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -105,6 +123,9 @@ export function extractCanvasExplicitSharedAssetInputs(
 export interface ResolvedSharedAssetSelection {
   readonly revision: string;
   readonly assets: SharedAssetSelection[];
+  readonly compactAssets: SharedAssetSelection[];
+  readonly catalogRef: string | null;
+  readonly catalogSummary: FrozenSharedAssetsCatalogSummary;
   readonly isolationMode: SharedAssetIsolationMode;
   readonly policy: FrozenSharedAssetsPolicy;
 }
@@ -221,6 +242,8 @@ export function emptyIsolatedSharedAssetsSnapshot(
 ): {
   shared_assets: SharedAssetSelection[];
   shared_assets_revision: string;
+  shared_assets_catalog_ref: null;
+  shared_assets_catalog_summary: FrozenSharedAssetsCatalogSummary;
   shared_assets_isolation_mode: SharedAssetIsolationMode;
   shared_assets_policy: FrozenSharedAssetsPolicy;
 } {
@@ -232,6 +255,14 @@ export function emptyIsolatedSharedAssetsSnapshot(
       candidates: [],
       initial_delivery_version_ids: [],
     }),
+    shared_assets_catalog_ref: null,
+    shared_assets_catalog_summary: {
+      total_count: 0,
+      initial_delivery_count: 0,
+      explicit_count: 0,
+      unclassified_count: 0,
+      unclassified_agent_count: 0,
+    },
     shared_assets_isolation_mode: mode,
     shared_assets_policy: toFrozenPolicy(isolation, [], []),
   };
@@ -320,6 +351,9 @@ export async function resolvePhaseBSharedAssetSelection(
     return {
       revision: empty.shared_assets_revision,
       assets: empty.shared_assets,
+      compactAssets: empty.shared_assets,
+      catalogRef: null,
+      catalogSummary: empty.shared_assets_catalog_summary,
       isolationMode: empty.shared_assets_isolation_mode,
       policy: empty.shared_assets_policy,
     };
@@ -338,6 +372,7 @@ export async function resolvePhaseBSharedAssetSelection(
     ? [...new Set((options.sharedAssetInputs ?? []).map((item) => item.version_id.trim()).filter((id) => uuidRe.test(id)))]
     : [];
   const extraExactVersionUuids = [...new Set([...explicitAssocUuids, ...frozenInputUuids])];
+  const currentCanvasId = options.canvasId?.trim() || null;
 
   const rawRows = await db<Array<Record<string, unknown>>>`
     SELECT a.id::text AS asset_id,
@@ -347,6 +382,10 @@ export async function resolvePhaseBSharedAssetSelection(
            a.project_id::text AS project_id,
            a.finding_id::text AS finding_id,
            a.logical_key AS key,
+           a.lifecycle,
+           a.source_canvas_id::text AS source_canvas_id,
+           a.artifact_role,
+           a.domain_tags_json,
            v.content_sha256 AS sha256,
            v.bytes,
            v.content_type,
@@ -368,7 +407,11 @@ export async function resolvePhaseBSharedAssetSelection(
      )
     LEFT JOIN shared_asset_version_classifications c ON c.version_id = v.id
     WHERE a.status = 'active' AND (
-      (a.scope_type = 'project' AND a.project_id = ${projectId})
+      (a.scope_type = 'project' AND a.project_id = ${projectId} AND (
+        a.lifecycle = 'project_reusable'
+        OR (${currentCanvasId !== null} AND a.source_canvas_id = ${currentCanvasId})
+        OR (${extraExactVersionUuids.length > 0} AND v.id = ANY(${extraExactVersionUuids.length ? extraExactVersionUuids : ["00000000-0000-0000-0000-000000000000"]}::uuid[]))
+      ))
       OR (a.scope_type = 'platform' AND ${platformEnabled})
       OR (a.scope_type = 'finding' AND a.project_id = ${projectId}
           AND a.finding_id = ANY(${ids.length ? ids : ["00000000-0000-0000-0000-000000000000"]}::uuid[]))
@@ -422,6 +465,10 @@ export async function resolvePhaseBSharedAssetSelection(
     updatedAt?: string;
     mountPath: string;
     classification: FrozenSharedAssetClassification;
+    lifecycle: SharedAssetLifecycle;
+    sourceCanvasId: string | null;
+    artifactRole: SharedAssetArtifactRole;
+    domainTags: string[];
   }>();
 
   const catalogAssets: FrozenCandidateAsset[] = rows.map((row) => {
@@ -472,6 +519,10 @@ export async function resolvePhaseBSharedAssetSelection(
       updatedAt,
       mountPath,
       classification,
+      lifecycle: (row.lifecycle as SharedAssetLifecycle) ?? "project_reusable",
+      sourceCanvasId: row.source_canvas_id ? String(row.source_canvas_id) : null,
+      artifactRole: (row.artifact_role as SharedAssetArtifactRole) ?? "other",
+      domainTags: readStoredDomainTags(row.domain_tags_json),
     });
 
     return {
@@ -530,7 +581,7 @@ export async function resolvePhaseBSharedAssetSelection(
           AND a.status = 'active'
           AND v.version < a.current_version
           AND (
-            (a.scope_type = 'project' AND a.project_id = ${projectId})
+            (a.scope_type = 'project' AND a.project_id = ${projectId} AND (a.lifecycle = 'project_reusable' OR (${currentCanvasId !== null} AND a.source_canvas_id = ${currentCanvasId})))
             OR (a.scope_type = 'platform' AND ${platformEnabled})
             OR (a.scope_type = 'finding' AND a.project_id = ${projectId}
                 AND a.finding_id = ANY(${ids.length ? ids : ["00000000-0000-0000-0000-000000000000"]}::uuid[]))
@@ -594,7 +645,7 @@ export async function resolvePhaseBSharedAssetSelection(
   }
 
   const effectiveInitialDeliveryIds = [...frozen.initial_delivery_version_ids];
-  const effectiveRevision = frozen.selection_revision;
+  const baseRevision = frozen.selection_revision;
 
   const initialSet = new Set(effectiveInitialDeliveryIds);
   const explicitAssociatedSet = new Set(frozen.explicitly_associated_version_ids);
@@ -650,12 +701,25 @@ export async function resolvePhaseBSharedAssetSelection(
       delivery_mode: deliveryMode,
       selection_reason: basis[0]!,
       selection_basis: basis,
+      lifecycle: meta?.lifecycle ?? "project_reusable",
+      source_canvas_id: meta?.sourceCanvasId ?? null,
+      artifact_role: meta?.artifactRole ?? "other",
+      domain_tags: meta?.domainTags ?? [],
     };
   });
+
+  const effectiveRevision = computeFrozenCatalogRevision(baseRevision, assets);
+  if (assets.length > 0 && options.persistFrozenCatalog !== false) {
+    await upsertSharedAssetFrozenCatalog(db, projectId, effectiveRevision, assets);
+  }
+  const { compactAssets, catalogRef, catalogSummary } = buildCompactSnapshotSharedAssets(assets, effectiveRevision);
 
   return {
     revision: effectiveRevision,
     assets,
+    compactAssets,
+    catalogRef,
+    catalogSummary,
     isolationMode: frozen.isolation.mode,
     policy: toFrozenPolicy(
       frozen.isolation,
@@ -865,6 +929,8 @@ export function buildSharedAssetsRuntimeArtifacts(
     readonly knowledge_assignment?: KnowledgeJobAssignment | null;
     readonly shared_assets?: readonly SharedAssetSelection[] | readonly Record<string, unknown>[];
     readonly shared_assets_revision?: string | null;
+    readonly shared_assets_catalog_ref?: string | null;
+    readonly shared_assets_catalog_summary?: FrozenSharedAssetsCatalogSummary | null;
     readonly shared_assets_policy?: FrozenSharedAssetsPolicy | null;
     readonly shared_assets_isolation_mode?: SharedAssetIsolationMode | null;
   },
@@ -918,17 +984,22 @@ export function buildSharedAssetsRuntimeArtifacts(
         shared_assets_isolation_mode: isolationMode,
       });
 
-  const candidateCount = isAssetFree ? 0 : allCandidates.length;
+  const summary = snapshot.shared_assets_catalog_summary;
+  const candidateCount = isAssetFree ? 0 : (summary ? summary.total_count : allCandidates.length);
   const initialDeliveredCount = isAssetFree ? 0 : deliveredAssets.length;
-  const unclassifiedCandidateCount = isAssetFree ? 0 : countUnclassifiedSharedAssetEntries(allCandidates).total;
-  const unclassifiedAgentCandidateCount = isAssetFree ? 0 : countUnclassifiedSharedAssetEntries(allCandidates).agent;
+  const unclassifiedCandidateCount = isAssetFree
+    ? 0
+    : (summary ? summary.unclassified_count : countUnclassifiedSharedAssetEntries(allCandidates).total);
+  const unclassifiedAgentCandidateCount = isAssetFree
+    ? 0
+    : (summary ? summary.unclassified_agent_count : countUnclassifiedSharedAssetEntries(allCandidates).agent);
 
   // 严禁将候选全集灌入初始提示词；隔离/零候选作业不注入任何共享资产提示。
   let promptSuffix: string | null = null;
   if (exposePromptHint && candidateCount > 0) {
     const unclassifiedNote = unclassifiedCandidateCount > 0
       ? `（其中 ${unclassifiedCandidateCount} 个候选暂无结构化分类${unclassifiedAgentCandidateCount > 0 ? `，含 ${unclassifiedAgentCandidateCount} 个历史 Agent 产出资产` : ""}；请优先调用 list_shared_assets({}) 无过滤分页浏览，或传多词 query / prefer.keywords 按关键词检索，切勿先用 domains/kinds/platforms 精确过滤以免筛掉未分类历史资产）`
-      : "（支持无过滤分页浏览，或按多词 query、领域/类型/平台与 prefer 偏好筛选）";
+      : "（支持无过滤分页浏览，或按 query、lifecycle/role/tags、领域/类型/平台与 prefer 筛选）";
     if (canRequestAssets && initialDeliveredCount > 0) {
       promptSuffix =
         `本 Job 初始已交付 ${initialDeliveredCount} 个只读共享资产到 ${SHARED_ASSETS_READONLY_ROOT}`
@@ -1021,6 +1092,9 @@ function queryFingerprint(input: {
   filter: Record<string, unknown>;
   prefer: Record<string, unknown>;
   sort: string;
+  lifecycle?: string;
+  role?: string;
+  tags?: readonly string[];
 }): string {
   return createHash("sha256").update(JSON.stringify(input)).digest("hex").slice(0, 32);
 }
@@ -1180,6 +1254,10 @@ export interface ListSharedAssetsResultItem extends Omit<ProjectedCatalogListIte
   readonly updated_at?: string;
   readonly delivered: boolean;
   readonly initial_delivery: boolean;
+  readonly lifecycle?: SharedAssetLifecycle;
+  readonly source_canvas_id?: string | null;
+  readonly artifact_role?: SharedAssetArtifactRole;
+  readonly domain_tags?: string[];
   /** 仅本 Attempt 已确认交付且允许可读的条目返回；未交付候选严禁携带此字段。 */
   readonly read_path?: string;
   readonly mount_path?: string;
@@ -1367,11 +1445,46 @@ export function queryJobSharedAssetsCatalog(input: {
       ? rawSort
       : "relevance";
 
+  const reqLifecycle = typeof rawInput.lifecycle === "string" ? rawInput.lifecycle.trim() : "";
+  if (reqLifecycle && !(sharedAssetLifecycles as readonly string[]).includes(reqLifecycle)) {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", `lifecycle 参数非法：${reqLifecycle}。`, {
+      statusCode: 422,
+      errorCode: "invalid_asset_lifecycle",
+      retryable: true,
+      category: "model_correctable",
+      path: "lifecycle",
+      next_action: `请将 lifecycle 设为 ${sharedAssetLifecycles.join(" 或 ")}，或省略该参数。`,
+      details: { expected: { allowed_values: [...sharedAssetLifecycles] } },
+    });
+  }
+  const reqRole = typeof rawInput.role === "string" ? rawInput.role.trim().toLowerCase() : "";
+  if (reqRole && !(sharedAssetArtifactRoles as readonly string[]).includes(reqRole)) {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", `role 参数非法：${reqRole}。`, {
+      statusCode: 422,
+      errorCode: "invalid_asset_role",
+      retryable: true,
+      category: "model_correctable",
+      path: "role",
+      next_action: `请将 role 设为 ${sharedAssetArtifactRoles.join("、")} 之一，或省略该参数。`,
+      details: { expected: { allowed_values: [...sharedAssetArtifactRoles] } },
+    });
+  }
+  const reqTags = Array.isArray(rawInput.tags)
+    ? [...new Set(rawInput.tags
+        .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        .map((t) => t.trim().toLowerCase()))]
+        .sort()
+        .slice(0, MAX_SHARED_ASSET_DOMAIN_TAGS)
+    : [];
+
   const revision = snapshot.shared_assets_revision ?? "";
   const fp = queryFingerprint({
     filter: filterCheck.filter as unknown as Record<string, unknown>,
     prefer: preferCheck.preferences as unknown as Record<string, unknown>,
     sort: sortMode,
+    ...(reqLifecycle ? { lifecycle: reqLifecycle } : {}),
+    ...(reqRole ? { role: reqRole } : {}),
+    ...(reqTags.length ? { tags: reqTags } : {}),
   });
 
   let offset = Number.isSafeInteger(rawInput.offset) ? Math.max(0, Number(rawInput.offset)) : 0;
@@ -1410,10 +1523,26 @@ export function queryJobSharedAssetsCatalog(input: {
   const rawEntries = Array.isArray(snapshot.shared_assets)
     ? snapshot.shared_assets.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
     : [];
+  const rawEntryByVersion = new Map<string, Record<string, unknown>>();
+  for (const entry of rawEntries) {
+    if (typeof entry.version_id === "string" && entry.version_id.trim()) {
+      rawEntryByVersion.set(entry.version_id.trim(), entry);
+    }
+  }
   const allCandidates = rawEntries.map((entry, idx) => snapshotEntryToFrozenCandidate(entry, idx));
-  const liveCandidates = input.liveAuthorizedVersionIds
-    ? allCandidates.filter((c) => input.liveAuthorizedVersionIds!.has(c.version_id))
-    : allCandidates;
+  const authorizedLiveCandidates = allCandidates.filter(
+    (c) => !input.liveAuthorizedVersionIds || input.liveAuthorizedVersionIds.has(c.version_id),
+  );
+  const filteredCandidates = authorizedLiveCandidates.filter((c) => {
+    const raw = rawEntryByVersion.get(c.version_id);
+    if (reqLifecycle && (raw?.lifecycle ?? "project_reusable") !== reqLifecycle) return false;
+    if (reqRole && (raw?.artifact_role ?? "other") !== reqRole) return false;
+    if (reqTags.length > 0) {
+      const entryTags = new Set(readStoredDomainTags(raw?.domain_tags));
+      if (!reqTags.every((t) => entryTags.has(t))) return false;
+    }
+    return true;
+  });
 
   const initialDelivered = selectInitialDeliveredAssets(snapshot);
   const initialDeliveredVersionIds = initialDelivered
@@ -1444,10 +1573,10 @@ export function queryJobSharedAssetsCatalog(input: {
     policy_version: SELECTION_POLICY_VERSION,
     selection_revision: revision,
     isolation,
-    candidates: liveCandidates,
+    candidates: filteredCandidates,
     initial_delivery_version_ids: initialDeliveredVersionIds,
     explicitly_associated_version_ids: explicitlyAssociatedVersionIds,
-    suppressed_count: allCandidates.length - liveCandidates.length,
+    suppressed_count: allCandidates.length - authorizedLiveCandidates.length,
     input_validation: {
       ok: true,
       accepted: [],
@@ -1468,7 +1597,7 @@ export function queryJobSharedAssetsCatalog(input: {
     delivered_version_ids: [...deliveredSet],
   });
 
-  const candidateByVersion = new Map(liveCandidates.map((c) => [c.version_id, c]));
+  const candidateByVersion = new Map(filteredCandidates.map((c) => [c.version_id, c]));
   let orderedItems = [...queried.items];
   if (sortMode === "key") {
     orderedItems.sort((a, b) =>
@@ -1496,6 +1625,8 @@ export function queryJobSharedAssetsCatalog(input: {
     const isDelivered = item.availability === "delivered" && Boolean(item.read_path);
     const labels = source?.labels && Object.keys(source.labels).length > 0 ? { ...source.labels } : undefined;
     const updatedAt = source?.version_created_at ?? undefined;
+    const rawMeta = rawEntryByVersion.get(item.version_id);
+    const entryTags = readStoredDomainTags(rawMeta?.domain_tags);
     const base: ListSharedAssetsResultItem = {
       asset_id: item.asset_id,
       version_id: item.version_id,
@@ -1508,6 +1639,10 @@ export function queryJobSharedAssetsCatalog(input: {
       ...(item.summary ? { summary: item.summary } : {}),
       ...(labels ? { labels } : {}),
       ...(updatedAt ? { updated_at: updatedAt } : {}),
+      ...(rawMeta?.lifecycle ? { lifecycle: rawMeta.lifecycle as SharedAssetLifecycle } : {}),
+      ...(rawMeta?.source_canvas_id !== undefined ? { source_canvas_id: (rawMeta.source_canvas_id as string | null) ?? null } : {}),
+      ...(rawMeta?.artifact_role ? { artifact_role: rawMeta.artifact_role as SharedAssetArtifactRole } : {}),
+      ...(entryTags.length > 0 ? { domain_tags: entryTags } : {}),
       classification: item.classification,
       reasons: item.reasons as readonly RankingReasonCode[],
       availability: item.availability,
@@ -1530,7 +1665,7 @@ export function queryJobSharedAssetsCatalog(input: {
 
   const catalogAccessible = queried.can_list_catalog && !isolation.clear_candidates;
   const unclassifiedStats = catalogAccessible
-    ? countUnclassifiedSharedAssetEntries(liveCandidates)
+    ? countUnclassifiedSharedAssetEntries(authorizedLiveCandidates)
     : { total: 0, agent: 0 };
   const usedExactFacetFilter =
     filterCheck.filter.match === "exact"
@@ -1550,7 +1685,7 @@ export function queryJobSharedAssetsCatalog(input: {
     isolation_mode: isolation.mode,
     can_list_catalog: queried.can_list_catalog,
     can_request_assets: queried.can_request_assets,
-    candidate_count: catalogAccessible ? liveCandidates.length : 0,
+    candidate_count: catalogAccessible ? authorizedLiveCandidates.length : 0,
     delivered_count: deliveredCount,
     unclassified_candidate_count: unclassifiedStats.total,
     unclassified_agent_candidate_count: unclassifiedStats.agent,
@@ -1586,6 +1721,7 @@ export async function executeListSharedAssetsForJob(
       readonly knowledge_assignment?: KnowledgeJobAssignment | null;
       readonly shared_assets?: readonly SharedAssetSelection[] | readonly Record<string, unknown>[];
       readonly shared_assets_revision?: string | null;
+      readonly shared_assets_catalog_ref?: string | null;
       readonly shared_assets_policy?: FrozenSharedAssetsPolicy | null;
       readonly shared_assets_isolation_mode?: SharedAssetIsolationMode | null;
       readonly platform_tools?: readonly string[];
@@ -1608,11 +1744,23 @@ export async function executeListSharedAssetsForJob(
       category: "permanent_failure",
     });
   }
-  const rawEntries = Array.isArray(input.snapshot.shared_assets)
-    ? input.snapshot.shared_assets.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
-    : [];
+  let rawEntries: Array<SharedAssetSelection | Record<string, unknown>>;
+  try {
+    rawEntries = await hydrateSnapshotSharedAssets(db, input.projectId, input.snapshot);
+  } catch (err) {
+    if (err instanceof SharedAssetFrozenCatalogUnavailableError) {
+      throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "本作业的冻结共享资产目录暂不可用，禁止回退读取实时目录。", {
+        statusCode: 503,
+        errorCode: "shared_asset_frozen_catalog_unavailable",
+        retryable: true,
+        category: "transient_retryable",
+      });
+    }
+    throw err;
+  }
+  const hydratedSnapshot = { ...input.snapshot, shared_assets: rawEntries as SharedAssetSelection[] };
   const candidateVersionIds = rawEntries
-    .map((entry) => (typeof entry.version_id === "string" ? entry.version_id.trim() : ""))
+    .map((entry) => (typeof (entry as Record<string, unknown>).version_id === "string" ? String((entry as Record<string, unknown>).version_id).trim() : ""))
     .filter(Boolean);
 
   // 若快照条目含标准 UUID version_id，执行数据库实时权限重验与 Attempt 交付状态查询；
@@ -1630,7 +1778,7 @@ export async function executeListSharedAssetsForJob(
     : undefined;
 
   return queryJobSharedAssetsCatalog({
-    snapshot: input.snapshot,
+    snapshot: hydratedSnapshot,
     rawInput: input.rawInput,
     liveAuthorizedVersionIds: live?.authorizedVersionIds,
     runtimeDeliveredVersionIds: live?.settledDeliveredVersionIds,
@@ -1661,6 +1809,7 @@ const EXPLICIT_RECORD_BASES: ReadonlySet<string> = new Set([
 const NON_CONSUMING_ISOLATION_MODES: ReadonlySet<SharedAssetIsolationMode> = new Set([
   "catalog_readonly",
   "independent_review",
+  "report",
   "system_asset_free",
   "knowledge_isolated",
   "trial_arm_asset_free",
@@ -1764,9 +1913,10 @@ export async function resolveRerunCurrentSharedAssetOptions(
   const isVerificationReview = jobType === "review" && Boolean(verificationFollowup || job.finding_id);
 
   // 收集原快照中属于 explicit_user_input / contract_required 的资产 ID，按当前活跃版本重选。
-  const previousAssets = Array.isArray(snapshotBefore.shared_assets)
-    ? snapshotBefore.shared_assets.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
-    : [];
+  const previousAssets = await hydrateSnapshotSharedAssets(db, String(job.project_id), snapshotBefore as {
+    shared_assets?: SharedAssetSelection[];
+    shared_assets_catalog_ref?: string | null;
+  }) as Array<Record<string, unknown>>;
   const explicitAssetSources = new Map<string, "explicit_user_input" | "contract_required">();
   for (const item of previousAssets) {
     const assetId = typeof item.asset_id === "string" ? item.asset_id : "";

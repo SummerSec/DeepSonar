@@ -114,7 +114,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   list_shared_assets: {
     summary: "List shared assets available to the current Job",
-    description: "Return live-authorized entries from this Job's frozen shared asset candidate catalog with optional scope, prefix, tokenized CJK/English keyword query, exact labels, structured classification filters (domains/kinds/platforms/unclassified/match), deterministic ranking preferences (prefer), sort (relevance/key/newest), and revision-bound pagination (limit/offset/cursor). Historical agent-produced assets often lack structured classification; prefer unfiltered pagination or tokenized query / prefer.keywords before applying strict facet filters. Only entries confirmed delivered in this Attempt include read_path/mount_path; undelivered candidates never expose read_path and require request_shared_asset when authorized.",
+    description: "Return live-authorized entries from this Job's frozen shared asset candidate catalog with optional scope, prefix, tokenized CJK/English keyword query, exact labels, lifecycle (canvas_artifact/project_reusable), artifact role, domain tags, structured classification filters (domains/kinds/platforms/unclassified/match), deterministic ranking preferences (prefer), sort (relevance/key/newest), and revision-bound pagination (limit/offset/cursor). Historical agent-produced assets often lack structured classification; prefer unfiltered pagination or tokenized query / prefer.keywords before applying strict facet filters. Only entries confirmed delivered in this Attempt include read_path/mount_path; undelivered candidates never expose read_path and require request_shared_asset when authorized.",
     readOnly: true,
     eventType: null,
   },
@@ -144,7 +144,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   publish_shared_asset: {
     summary: "Publish a shared asset proposal",
-    description: "Submit a shared asset proposal (with optional concise summary and labels) for Scheduler validation and persistence.",
+    description: "Submit a shared asset proposal (with optional summary, labels, lifecycle, role, and domain tags) for Scheduler validation and persistence. Only scope=project publishes inside a canvas default to lifecycle=canvas_artifact; scope=finding and scope=platform forbid canvas_artifact and persist as project_reusable.",
     readOnly: false,
     eventType: "shared_asset_publish",
   },
