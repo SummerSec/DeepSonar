@@ -219,7 +219,7 @@ Task Report / Finding Report / SARIF 导出 / 人工处置
 
 ### 6.1 Verify
 
-- **自动验证阈值与结构化 Fact 门禁**：自动派生独立 `verify_finding` 的默认 `minVerifySeverity` 为 `medium`（覆盖 `critical`/`high`/`medium`，按项目规则 > `global_settings` > `MIN_VERIFY_SEVERITY` 解析，核对日期 2026-12-14）。review/test/worker 复核结果须作为结构化 Fact 提交（含 `finding_id`、`subject_revision`、`ownership`、`expected`、`actual`、`outcome`）；普通文本 verdict 不计入门禁，Verify 不读 maker 文本自述（#399）。
+- **自动验证阈值、人类默认关注口径与结构化 Fact 门禁（#2011 阶段 1）**：自动派生独立 `verify_finding` 的默认 `minVerifySeverity` 为 `medium`（覆盖 `critical`/`high`/`medium`，按项目规则 > `global_settings` > `MIN_VERIFY_SEVERITY` 解析，核对日期 2026-12-30）。人类侧默认统计与展示（任务列表、`/dashboard/overview`、`/dashboard/ops`、默认 `Findings` 列表与汇总、任务总报告正文及默认 SARIF）统一按所属项目有效 `minVerifySeverity` 收敛并排除已驳回（`refuted`/`false_positive`）、归档（`archived`）与确认误报（`rejected_fp`）；低于门槛原语与已排除记录保留在独立次级入口（`view=below_threshold` / `view=excluded`、`attention_scope`、报告文末折叠附录与显式 `include_all=true` 全量导出）。review/test/worker 复核结果须作为结构化 Fact 提交（含 `finding_id`、`subject_revision`、`ownership`、`expected`、`actual`、`outcome`）；普通文本 verdict 不计入门禁，Verify 不读 maker 文本自述（#399）。
 - **版本化 Fact-first 策略（`strategy_id=fact_first`，v1）**：直接确认与 `verify_finding` 共用同一门禁路径；一般/CTF 场景 review+test 配对缺口记为 `advisory`，不写进 `missing_evidence`；冲突、来源失败、错误 `finding_id`/`subject_revision` 为必需阻断；无版本历史记录标 `legacy/unversioned`。
 - **安全 Profile 强制断言（#590 / #576 / #578）**：
   - `used_fact_ids` 须在确认前 EXISTS 解析到合法真实 Fact（归属、ownership、来源 Job ≠ Finding 原 Job）；悬空引用阻断并 rework。

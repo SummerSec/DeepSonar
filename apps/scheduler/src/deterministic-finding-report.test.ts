@@ -234,12 +234,14 @@ test("A-T3: compactTaskReportInputForFreeze removes 2x duplicate findings and hy
   assert.equal("refuted_findings" in compacted, false);
   assert.equal("inconclusive_findings" in compacted, false);
   assert.equal("excluded_findings" in compacted, false);
+  assert.equal("excluded_or_archived_findings" in compacted, false);
   assert.deepEqual(compacted.finding_buckets, {
     confirmed: ["f-confirmed-1", "f-confirmed-2"],
     needs_human: ["f-human-1"],
     refuted: ["f-refuted-1"],
     inconclusive: ["f-inconclusive-1"],
     excluded: ["f-excluded-1"],
+    excluded_or_archived: ["f-refuted-1"],
   });
   assert.ok(
     compactBytes < fullBytes * 0.65,
@@ -248,7 +250,7 @@ test("A-T3: compactTaskReportInputForFreeze removes 2x duplicate findings and hy
 
   // 无损还原后与原输入及 SARIF 输出逐字段等价
   const hydrated = hydrateTaskReportInput(JSON.parse(compactJson) as Record<string, unknown>);
-  assert.deepEqual(hydrated, fullInput);
+  assert.deepEqual(hydrated, { ...fullInput, excluded_or_archived_findings: fullInput.refuted_findings });
   assert.deepEqual(buildSarifFromConfirmed(hydrated), buildSarifFromConfirmed(fullInput));
 
   // 兼容历史已冻结快照（无 finding_buckets，含五个旧数组）

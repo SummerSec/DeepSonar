@@ -945,7 +945,7 @@ const OPS: Op[] = [
     path: "/dashboard/overview",
     summary: "态势运营总览聚合",
     description:
-      "P0 运营看板只读聚合：项目/任务/Job/Finding 总量与状态分布、开放处置的待人工发现数（totals.open_needs_human_findings，distributions.findings 保留原始 verify_status 分布）、今日与近 7 日（Asia/Shanghai）新建/完成任务与新增 Finding、活跃项目 Top N 与最近活动。列表上限不足以做总量时不要前端全量拉取。项目级 token 只看到本项目。",
+      "P0 运营看板只读聚合：项目/任务/Job/默认人类关注口径 Finding 总量与状态分布（按所属项目有效 minVerifySeverity 收敛并排除 refuted/false_positive/archived/rejected_fp）、开放处置的待人工发现数（totals.open_needs_human_findings，distributions.findings 保留原始 verify_status 分布键含 refuted/inconclusive）、次级计数 totals.below_threshold_findings 与 totals.excluded_or_archived_findings、今日与近 7 日（Asia/Shanghai）新建/完成任务与新增 Finding、活跃项目 Top N 与最近活动。列表上限不足以做总量时不要前端全量拉取。项目级 token 只看到本项目。",
     scope: "projects:read",
     tags: ["Dashboard"],
     responses: {
@@ -970,6 +970,8 @@ const OPS: Op[] = [
                     jobs: { type: "integer", minimum: 0 },
                     findings: { type: "integer", minimum: 0 },
                     open_needs_human_findings: { type: "integer", minimum: 0 },
+                    below_threshold_findings: { type: "integer", minimum: 0 },
+                    excluded_or_archived_findings: { type: "integer", minimum: 0 },
                   },
                 },
                 distributions: {
@@ -1048,7 +1050,7 @@ const OPS: Op[] = [
     path: "/dashboard/ops",
     summary: "态势运营指标（P1/P2 服务端契约）",
     description:
-      "只读运营聚合，不替代 GET /dashboard/overview。snapshot 走 current 平面（Finding severity/disposition/verify 分布、高风险未闭环、项目/任务覆盖、并发水位）；throughput 走 history 平面（近 7 日 Asia/Shanghai 终态成功率、耗时、角色对比、失败原因）。成功率分母为 succeeded|failed|timeout|orphan|cancelled；waiting_human 不算失败。jobs.concurrency.active 与 utilization 仅统计实际占用执行槽位的 claimed|provisioning|running，不包含 pending 与 waiting_human。confirmed_vuln 不是高风险未闭环。项目级 token 只看到本项目。",
+      "只读运营聚合，不替代 GET /dashboard/overview。Finding 统计与 overview 对齐，统一按所属项目有效 minVerifySeverity 收敛并排除 refuted/false_positive/archived/rejected_fp；totals 另附可选次级计数 below_threshold_findings 与 excluded_or_archived_findings。snapshot 走 current 平面（Finding severity/disposition/verify 分布、高风险未闭环、项目/任务覆盖、并发水位）；throughput 走 history 平面（近 7 日 Asia/Shanghai 终态成功率、耗时、角色对比、失败原因）。成功率分母为 succeeded|failed|timeout|orphan|cancelled；waiting_human 不算失败。jobs.concurrency.active 与 utilization 仅统计实际占用执行槽位的 claimed|provisioning|running，不包含 pending 与 waiting_human。confirmed_vuln 不是高风险未闭环。项目级 token 只看到本项目。",
     scope: "projects:read",
     tags: ["Dashboard"],
     responses: {
@@ -1081,6 +1083,8 @@ const OPS: Op[] = [
                     tasks: { type: "integer", minimum: 0 },
                     jobs: { type: "integer", minimum: 0 },
                     findings: { type: "integer", minimum: 0 },
+                    below_threshold_findings: { type: "integer", minimum: 0 },
+                    excluded_or_archived_findings: { type: "integer", minimum: 0 },
                   },
                 },
                 findings: { type: "object" },
@@ -1252,7 +1256,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/projects/{id}/findings/summary",
     summary: "项目风险聚合（不受 Finding 列表窗口截断）",
-    description: "与 Finding 列表共用筛选，按严重度、verify_status、disposition、profile 与来源任务计数。total 为记录数；project_total 为项目全量；distinct_by_fingerprint / distinct_by_cluster 为去重口径的独立漏洞数（不合并记录）。聚合在同一数据库快照计算。",
+    description: "与 Finding 列表共用筛选与默认人类关注口径（按项目 minVerifySeverity 收敛并排除 refuted/false_positive/archived/rejected_fp；显式传 attention_scope、fingerprint、severity 或已驳回/归档筛选时按显式口径计算）。total 为当前筛选记录数；project_total 为活跃默认口径全量；project_all_total 为三互斥桶总和；below_threshold_count 为低于门槛原语数；excluded_or_archived_count 为已驳回/归档/确认误报数；min_verify_severity 为项目生效门槛；distinct_by_fingerprint / distinct_by_cluster 为去重口径的独立漏洞数（不合并记录）。聚合在同一数据库快照计算。",
     scope: "findings:read",
     tags: ["Findings"],
     query: {
@@ -1264,6 +1268,11 @@ const OPS: Op[] = [
       verify_status: { type: "string" },
       disposition: { type: "string" },
       fingerprint: { type: "string" },
+      attention_scope: {
+        type: "string",
+        enum: ["default", "below_threshold", "excluded_or_archived", "all"],
+        description: "可选展示范围：default（达标活跃）、below_threshold（低于门槛原语）、excluded_or_archived（已驳回/归档/确认误报）、all（全量）",
+      },
       q: { type: "string", maxLength: 200 },
     },
   },
@@ -1531,10 +1540,12 @@ const OPS: Op[] = [
             ended_at: { type: "string", format: "date-time", nullable: true },
             root_status: { type: "string", nullable: true },
             report_status: { type: "string", nullable: true },
-            finding_count: { type: "integer", minimum: 0 },
-            confirmed_count: { type: "integer", minimum: 0 },
-            confirmed_open_count: { type: "integer", minimum: 0, description: "已确认且处置状态为 open 的漏洞数（#1940 注意力收敛只读统计）。" },
-            needs_human_finding_count: { type: "integer", minimum: 0, description: "待人工确认且未归档/未判误报的漏洞数（#1940 注意力收敛只读统计）。" },
+            finding_count: { type: "integer", minimum: 0, description: "达标且未驳回/归档/判误报的默认关注发现数（#2011）。" },
+            confirmed_count: { type: "integer", minimum: 0, description: "默认关注口径下已确认的漏洞数（#2011）。" },
+            confirmed_open_count: { type: "integer", minimum: 0, description: "默认关注口径下已确认且处置状态为 open 的漏洞数（#1940 / #2011）。" },
+            needs_human_finding_count: { type: "integer", minimum: 0, description: "默认关注口径下待人工确认且未归档/未判误报的漏洞数（#1940 / #2011）。" },
+            below_threshold_finding_count: { type: "integer", minimum: 0, description: "未驳回/归档但低于项目 minVerifySeverity 的原语数（#2011）。" },
+            excluded_or_archived_finding_count: { type: "integer", minimum: 0, description: "已驳回（refuted/false_positive）、归档（archived）或确认误报（rejected_fp）的记录数（#2011）。" },
             succeeded_report_count: { type: "integer", minimum: 0, description: "已成功生成的任务总报告数（#1940 注意力收敛只读统计）。" },
             ...LatestFinishedJobSchema.properties,
             ...CanvasWaitAttributionSchema.properties,
@@ -2485,7 +2496,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/findings",
     summary: "Finding 列表（SARIF 对齐）",
-    description: "筛选字段支持逗号分隔多选；不同维度 AND。带 limit/cursor 返回游标页，按 created_at/id 降序，列表为当前可变视图。技术验证、严重度与语义研究排序分列返回：research / dedupe_cluster_id / canonical_finding_id / priority_score 不改写 verify_status。",
+    description: "筛选字段支持逗号分隔多选；不同维度 AND。默认按所属项目有效 minVerifySeverity 收敛并排除 refuted/false_positive/archived/rejected_fp；显式传 attention_scope、fingerprint、severity 或已驳回/归档状态筛选时尊重显式条件。带 limit/cursor 返回游标页，按 created_at/id 降序，列表为当前可变视图。技术验证、严重度与语义研究排序分列返回：research / dedupe_cluster_id / canonical_finding_id / priority_score 不改写 verify_status。",
     scope: "findings:read",
     tags: ["Findings"],
     query: {
@@ -2498,6 +2509,11 @@ const OPS: Op[] = [
       verify_status: { type: "string" },
       disposition: { type: "string", description: `逗号分隔的处置状态：${FINDING_DISPOSITIONS.join(", ")}` },
       fingerprint: { type: "string", description: "逗号分隔的 fingerprint 精确匹配（跨 Job 身份查询，不合并记录）" },
+      attention_scope: {
+        type: "string",
+        enum: ["default", "below_threshold", "excluded_or_archived", "all"],
+        description: "可选展示范围：default（达标活跃）、below_threshold（低于门槛原语）、excluded_or_archived（已驳回/归档/确认误报）、all（全量）",
+      },
       q: { type: "string", maxLength: 200, description: "标题、位置、摘要、指纹的不区分大小写字面子串；%/_ 不作通配符" },
       limit: { type: "integer", minimum: 1, maximum: 50 },
       cursor: { type: "string" },
@@ -2707,9 +2723,17 @@ const OPS: Op[] = [
     method: "post",
     path: "/findings/{id}/report",
     summary: "为 confirmed Finding 生成或刷新版本化报告",
-    description: "同一 Finding 最多一个活动报告；刷新追加版本，不改写 Finding 技术状态。默认走免 LLM 沙箱的确定性模板直出；显式传 llm_polish=true 时启用模型润色。",
+    description: "同一 Finding 最多一个活动报告；刷新追加版本，不改写 Finding 技术状态。默认走免 LLM 沙箱的确定性模板直出，且默认拒绝低于项目 minVerifySeverity 或已驳回/归档/确认误报的 Finding；显式传 llm_polish=true 时启用模型润色，显式传 include_all=true 时允许绕过门槛/归档过滤生成全量单条报告。",
     scope: "jobs:control",
     tags: ["Reports"],
+    body: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        llm_polish: { type: "boolean", description: "是否启用模型润色" },
+        include_all: { type: "boolean", description: "设为 true 时放行低于门槛或已驳回/归档/确认误报的 Finding" },
+      },
+    },
   },
   {
     method: "get",
@@ -2902,9 +2926,12 @@ const OPS: Op[] = [
     method: "get",
     path: "/reports/{id}/sarif",
     summary: "下载 SARIF 报告",
-    description: "仅返回服务端已生成的 SARIF 2.1.0 文件；响应为 attachment，不是 JSON。",
+    description: "仅返回服务端已生成的 SARIF 2.1.0 文件；响应为 attachment，不是 JSON。默认仅包含达标且未驳回/归档/确认误报的 confirmed Finding；显式传 include_all=true 时按冻结 input_uri 导出全部 confirmed Finding。",
     scope: "tasks:read",
     tags: ["Reports"],
+    query: {
+      include_all: { type: "boolean", description: "设为 true 时包含低于门槛或已驳回/归档/确认误报的 confirmed Finding" },
+    },
     responses: {
       "200": {
         description: "SARIF attachment",

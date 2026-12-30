@@ -69,11 +69,15 @@ export function isUrgentTask(canvas: CanvasSummary, nowMs: number): boolean {
 export function taskHasConfirmedOrReportResults(canvas: CanvasSummary): boolean {
   const confirmedOpenCount = countOrFallback(canvas.confirmed_open_count, canvas.confirmed_count);
   const needsHumanFindingCount = countOrFallback(canvas.needs_human_finding_count, 0);
+  if (confirmedOpenCount > 0 || needsHumanFindingCount > 0) return true;
+  const hiddenCount = countOrFallback(canvas.below_threshold_finding_count, 0)
+    + countOrFallback(canvas.excluded_or_archived_finding_count, 0);
+  if (canvas.finding_count === 0 && hiddenCount > 0) return false;
   const succeededReportCount = countOrFallback(
     canvas.succeeded_report_count,
     canvas.report_status === "succeeded" ? 1 : 0,
   );
-  return confirmedOpenCount > 0 || needsHumanFindingCount > 0 || succeededReportCount > 0;
+  return succeededReportCount > 0;
 }
 
 export function classifyTaskAttention(

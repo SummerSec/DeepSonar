@@ -285,7 +285,15 @@ if (!testDatabaseUrl) {
         });
         const overview: import("./overview.js").DashboardOverview = await read("/dashboard/overview");
         const jobs = projectId === orders ? 7 : 1;
-        assert.deepEqual(overview.totals, { projects: 1, tasks: samples.length, jobs, findings: 0, open_needs_human_findings: 0 });
+        assert.deepEqual(overview.totals, {
+          projects: 1,
+          tasks: samples.length,
+          jobs,
+          findings: 0,
+          open_needs_human_findings: 0,
+          below_threshold_findings: 0,
+          excluded_or_archived_findings: 0,
+        });
         assert.deepEqual(overview.active_projects.map(row => [row.id, row.name, row.task_count]), [[projectId, name, samples.length]]);
         assert.ok(overview.recent_activity.length > 0);
         for (const row of overview.recent_activity) {
@@ -578,14 +586,16 @@ if (!testDatabaseUrl) {
       };
 
       const first = await readOverview();
-      assert.equal(first.totals.findings, 3);
-      assert.equal(first.distributions.findings.find((item) => item.key === "needs_human")?.count, 3);
+      assert.equal(first.totals.findings, 2);
+      assert.equal(first.totals.excluded_or_archived_findings, 1);
+      assert.equal(first.distributions.findings.find((item) => item.key === "needs_human")?.count, 2);
       assert.equal(first.totals.open_needs_human_findings, 1);
 
       await sql`UPDATE findings SET disposition = 'archived' WHERE id = ${openFindingId}`;
       const second = await readOverview();
-      assert.equal(second.totals.findings, 3);
-      assert.equal(second.distributions.findings.find((item) => item.key === "needs_human")?.count, 3);
+      assert.equal(second.totals.findings, 1);
+      assert.equal(second.totals.excluded_or_archived_findings, 2);
+      assert.equal(second.distributions.findings.find((item) => item.key === "needs_human")?.count, 1);
       assert.equal(second.totals.open_needs_human_findings, 0);
     } finally {
       await sql`DELETE FROM findings WHERE project_id = ${projectId}`;

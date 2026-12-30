@@ -5,6 +5,21 @@ import { readMultiSearchParam, writeMultiSearchParam } from "./searchable-select
 export const FINDING_FILTER_PARAMS = ["severity", "profile", "verify", "disposition", "project", "canvas", "q", "risk_date"] as const;
 export const FINDING_PAGE_SIZE = 50;
 
+export type FindingView = "active" | "below_threshold" | "excluded";
+
+export function readFindingView(params: URLSearchParams): FindingView {
+  const raw = params.get("view");
+  if (raw === "below_threshold") return "below_threshold";
+  if (raw === "excluded") return "excluded";
+  return "active";
+}
+
+function viewToAttentionScope(view: FindingView): FindingQueryFilters["attention_scope"] {
+  if (view === "below_threshold") return "below_threshold";
+  if (view === "excluded") return "excluded_or_archived";
+  return undefined;
+}
+
 /** Task scope comes from the route, never from optional project/list URL parameters. */
 export function taskFindingQueryFilters(params: URLSearchParams, canvasId: string | undefined): FindingQueryFilters {
   return {
@@ -18,6 +33,8 @@ export function taskFindingQueryFilters(params: URLSearchParams, canvasId: strin
 /** URL state is shared by list and aggregate; opening a detail never changes the query. */
 export function findingQueryFilters(params: URLSearchParams, scope: "project" | "global", projectId?: string): FindingQueryFilters {
   const csv = (key: string) => readMultiSearchParam(params, key).join(",") || undefined;
+  const view = readFindingView(params);
+  const attentionScope = viewToAttentionScope(view);
   return {
     ...(scope === "project" ? timeQuery(readDates(params.get("risk_date"))) : undefined),
     project_id: scope === "project" ? projectId : csv("project"),
@@ -27,6 +44,7 @@ export function findingQueryFilters(params: URLSearchParams, scope: "project" | 
     disposition: csv("disposition"),
     canvas_id: scope === "project" ? csv("canvas") : undefined,
     q: params.get("q")?.trim() || undefined,
+    ...(attentionScope ? { attention_scope: attentionScope } : undefined),
   };
 }
 
@@ -35,7 +53,7 @@ export function updateFindingQuery(params: URLSearchParams, key: string, value: 
   if (typeof value !== "string" && value !== null) writeMultiSearchParam(next, key, value);
   else if (value) next.set(key, value);
   else next.delete(key);
-  if (FINDING_FILTER_PARAMS.includes(key as typeof FINDING_FILTER_PARAMS[number])) next.delete("cursor");
+  if (key === "view" || FINDING_FILTER_PARAMS.includes(key as typeof FINDING_FILTER_PARAMS[number])) next.delete("cursor");
   return next;
 }
 

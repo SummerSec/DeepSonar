@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   buildOpenUIReportPrompt,
   OPENUI_REPORT_COMPONENT_NAMES,
+  OPENUI_REPORT_MAX_BYTES,
   validateOpenUIReportSource,
 } from "@deepsonar/shared-types";
 import { ControlInputError } from "./control-input.js";
@@ -100,12 +101,13 @@ export function buildDeterministicTaskReportOpenUI(input: ReportInput): string {
   const verdict = highestVerdict(stats.confirmed_by_severity, stats.needs_human_count);
   const title = truncateText(`${input.task.title} 安全审计报告`, 160);
   const subtitle = truncateText(
-    `任务 ${input.task.canvas_id} · 共 ${stats.findings_total} 项发现`,
+    `任务 ${input.task.canvas_id} · 达标活跃 ${stats.findings_total} 项`,
     180,
   );
+  const dismissedCount = stats.excluded_or_archived_count ?? stats.refuted_count;
   const execSummary = stats.confirmed_count > 0
-    ? `本次确认 ${stats.confirmed_count} 项漏洞，${stats.needs_human_count} 项待人工确认，${stats.excluded_count} 项未自动验证（严重度策略）。`
-    : `本次未形成已确认漏洞；${stats.needs_human_count} 项待人工确认，${stats.excluded_count} 项未自动验证（严重度策略）。`;
+    ? `本次确认 ${stats.confirmed_count} 项漏洞，${stats.needs_human_count} 项待人工确认，${stats.inconclusive_count} 项未证实；另收存低于门槛原语 ${stats.excluded_count} 项、已驳回 / 归档 / 误报 ${dismissedCount} 项。`
+    : `本次未形成已确认漏洞；${stats.needs_human_count} 项待人工确认，${stats.inconclusive_count} 项未证实；另收存低于门槛原语 ${stats.excluded_count} 项、已驳回 / 归档 / 误报 ${dismissedCount} 项。`;
 
   const lines: string[] = [];
   const sectionRefs: string[] = ["metrics"];
@@ -122,20 +124,21 @@ export function buildDeterministicTaskReportOpenUI(input: ReportInput): string {
       ["tone", q(stats.needs_human_count > 0 ? "warn" : "neutral")],
     ]),
     serializeObject([
-      ["label", q("已排除")],
-      ["value", q(String(stats.refuted_count))],
-      ["tone", q("neutral")],
-    ]),
-    serializeObject([
       ["label", q("未证实")],
       ["value", q(String(stats.inconclusive_count))],
       ["tone", q("info")],
     ]),
     serializeObject([
-      ["label", q("未自动验证")],
+      ["label", q("低于门槛原语")],
       ["value", q(String(stats.excluded_count))],
       ["tone", q("neutral")],
-      ["hint", q("低于任务自动验证阈值")],
+      ["hint", q("附录收存")],
+    ]),
+    serializeObject([
+      ["label", q("已驳回 / 归档 / 误报")],
+      ["value", q(String(dismissedCount))],
+      ["tone", q("neutral")],
+      ["hint", q("附录收存")],
     ]),
   ];
   lines.push(`metrics = MetricGrid([${metrics.join(", ")}])`);
@@ -143,24 +146,22 @@ export function buildDeterministicTaskReportOpenUI(input: ReportInput): string {
   if (stats.confirmed_count === 0) {
     sectionRefs.push("cleanCallout");
     lines.push(
-      `cleanCallout = Callout("info", ${q("结论边界")}, ${q("本次未形成已确认漏洞。未证实不等于已排除，策略排除项不等于误报。")})`,
+      `cleanCallout = Callout("info", ${q("结论边界")}, ${q("达标活跃范围内未形成已确认漏洞。")})`,
     );
   }
 
-  const allFindings = [
+  const primaryFindings = [
     ...input.confirmed_findings,
     ...input.needs_human_findings,
     ...input.inconclusive_findings,
-    ...input.refuted_findings,
-    ...input.excluded_findings,
   ];
-  if (allFindings.length > 0) {
+  if (primaryFindings.length > 0) {
     sectionRefs.push("findingsSec");
     lines.push(
-      `findingsSec = Section(${q("发现清单与验证状态")}, ${q(`${allFindings.length} 项`)}, true, [findingsTbl])`,
+      `findingsSec = Section(${q("达标活跃发现清单")}, ${q(`${primaryFindings.length} 项`)}, true, [findingsTbl])`,
     );
     lines.push(
-      `findingsTbl = FindingTable(${q("全量发现明细")}, [${allFindings.map(formatFindingEntry).join(", ")}])`,
+      `findingsTbl = FindingTable(${q("活跃发现明细")}, [${primaryFindings.map(formatFindingEntry).join(", ")}])`,
     );
   }
 
@@ -251,16 +252,68 @@ export function buildDeterministicTaskReportOpenUI(input: ReportInput): string {
     lines.push(`fixes = RemediationChecklist(${q("建议修复动作")}, [${fixes.join(", ")}])`);
   }
 
-  if (input.excluded_findings.length > 0) {
-    sectionRefs.push("policyNote");
-    lines.push(
-      `policyNote = Callout("warn", ${q("未自动验证说明")}, ${q(`共 ${input.excluded_findings.length} 项发现低于任务自动验证阈值，未占用验证资源，不等于误报或待人工结论。`)})`,
-    );
+  const excluded = input.excluded_findings ?? [];
+  const dismissed = input.excluded_or_archived_findings ?? input.refuted_findings ?? [];
+  const appendRootLine = (refs: string[]) => `root = ReportDocument(${q(title)}, ${q(subtitle)}, ${q(verdict)}, ${q(execSummary)}, [${refs.join(", ")}])`;
+  if (excluded.length > 0 || dismissed.length > 0) {
+    const MAX_APPENDIX_ROWS_PER_TABLE = 50;
+    const BYTE_RESERVE = 1024;
+    const baseBytes = () => Buffer.byteLength([appendRootLine([...sectionRefs, "appendixSec"]), ...lines].join("\n"), "utf8");
+    const appendixCompactEntry = (f: ReportInputFinding): string => serializeObject([
+      ["id", q(f.id)],
+      ["title", q(truncateText(f.title || f.id, 120))],
+      ["severity", q(f.severity ?? "info")],
+      ["verifyStatus", q(f.verify_status || "unknown")],
+      ["location", f.location ? q(truncateText(f.location, 80)) : undefined],
+    ]);
+    const takeWithinBudget = (
+      items: readonly ReportInputFinding[],
+      usedBytes: number,
+    ): { entries: string[]; usedBytes: number } => {
+      const entries: string[] = [];
+      let total = usedBytes;
+      const limit = Math.min(items.length, MAX_APPENDIX_ROWS_PER_TABLE);
+      for (let i = 0; i < limit; i += 1) {
+        const entry = appendixCompactEntry(items[i]!);
+        const addBytes = Buffer.byteLength(entry, "utf8") + 2;
+        if (total + addBytes + BYTE_RESERVE > OPENUI_REPORT_MAX_BYTES) break;
+        entries.push(entry);
+        total += addBytes;
+      }
+      return { entries, usedBytes: total };
+    };
+    const appendixChildRefs: string[] = [];
+    const appendixLines: string[] = [];
+    let runningBytes = baseBytes() + 260;
+    const below = takeWithinBudget(excluded, runningBytes);
+    runningBytes = below.usedBytes;
+    const dismissedTake = takeWithinBudget(dismissed, runningBytes);
+    if (below.entries.length > 0) {
+      appendixChildRefs.push("belowTbl");
+      appendixLines.push(`belowTbl = FindingTable(${q("低于门槛的原语")}, [${below.entries.join(", ")}])`);
+    }
+    if (dismissedTake.entries.length > 0) {
+      appendixChildRefs.push("dismissedTbl");
+      appendixLines.push(`dismissedTbl = FindingTable(${q("已驳回 / 归档 / 误报记录")}, [${dismissedTake.entries.join(", ")}])`);
+    }
+    const belowTruncated = below.entries.length < excluded.length;
+    const dismissedTruncated = dismissedTake.entries.length < dismissed.length;
+    if (belowTruncated || dismissedTruncated) {
+      appendixChildRefs.push("appendixTruncated");
+      appendixLines.push(
+        `appendixTruncated = Callout("info", ${q("附录清单已按体积截断")}, ${q(`交互视图展示低于门槛原语 ${below.entries.length}/${excluded.length} 条、已驳回 / 归档 / 误报 ${dismissedTake.entries.length}/${dismissed.length} 条，完整清单见同报告 Markdown 附录。`)})`,
+      );
+    }
+    if (appendixChildRefs.length > 0) {
+      sectionRefs.push("appendixSec");
+      lines.push(
+        `appendixSec = Section(${q("附录：未展开记录汇总")}, ${q(`${excluded.length + dismissed.length} 项`)}, false, [${appendixChildRefs.join(", ")}])`,
+      );
+      lines.push(...appendixLines);
+    }
   }
 
-  lines.unshift(
-    `root = ReportDocument(${q(title)}, ${q(subtitle)}, ${q(verdict)}, ${q(execSummary)}, [${sectionRefs.join(", ")}])`,
-  );
+  lines.unshift(appendRootLine(sectionRefs));
   return lines.join("\n");
 }
 

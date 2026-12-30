@@ -149,7 +149,15 @@ test("overview aggregates totals, 7-day trend, top projects, and recent activity
     ],
   });
 
-  assert.deepEqual(overview.totals, { projects: 3, tasks: 3, jobs: 7, findings: 4, open_needs_human_findings: 0 });
+  assert.deepEqual(overview.totals, {
+    projects: 3,
+    tasks: 3,
+    jobs: 7,
+    findings: 4,
+    open_needs_human_findings: 0,
+    below_threshold_findings: 0,
+    excluded_or_archived_findings: 0,
+  });
   assert.equal(overview.distributions.tasks.find((item) => item.key === "running")?.count, 1);
   assert.equal(overview.distributions.tasks.find((item) => item.key === "completed")?.count, 1);
   assert.equal(overview.distributions.tasks.find((item) => item.key === "idle")?.count, 1);

@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 115);
+INSERT INTO schema_meta (id, version) VALUES ('global', 116);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2754,7 +2754,7 @@ INSERT INTO agent_roles (name, title, description, builtin, kind, ui_color) VALU
   ('audit', '审计', '围绕任务目标确定审计范围与检查深度，产出带定位与结构化影响的漏洞 Finding', true, 'role', '#facc15'),
   ('hub_reason', '决策中枢', '读取任务画布并判断完成度；未完成时选择角色并编写自包含 Worker prompt；不可下发 verify/report', true, 'hub', NULL),
   ('verify', '验证', '系统角色：默认在最小基础环境中验证 Finding；提案 confirmed/rework/needs_human/refuted，Scheduler 证据与形式化硬门通过后才可写终态（冲突/预算耗尽可落库 inconclusive）；需要专项工具时可由 RoleConfig 覆盖镜像；Hub 不可下发', true, 'system', NULL),
-  ('report', '报告', '系统角色：整合全部 Finding，分栏已确认/已排除/未证实/待人工确认/未自动验证撰写任务总报告；Hub 不可下发', true, 'system', NULL),
+  ('report', '报告', '系统角色：整合达标活跃 Finding，正文分栏已确认/未证实/待人工确认，低于门槛原语与已驳回/归档/确认误报折叠进文末附录；Hub 不可下发', true, 'system', NULL),
   ('goal_dispatcher', '目标驱动', '系统角色：围绕项目当前目标，在任务完成、阻塞或空闲且存在空槽时，只读审阅项目状态并提案不重复的新任务或进入休眠；Hub 不可下发', true, 'system', NULL)
 ON CONFLICT (name) DO NOTHING;
 
@@ -2764,7 +2764,7 @@ UPDATE agent_roles SET
   updated_at = now()
 WHERE name = 'verify' AND builtin = true;
 UPDATE agent_roles SET
-  description = '系统角色：整合全部 Finding，分栏已确认/已排除/未证实/待人工确认/未自动验证撰写任务总报告；Hub 不可下发',
+  description = '系统角色：整合达标活跃 Finding，正文分栏已确认/未证实/待人工确认，低于门槛原语与已驳回/归档/确认误报折叠进文末附录；Hub 不可下发',
   updated_at = now()
 WHERE name = 'report' AND builtin = true;
 UPDATE agent_roles SET

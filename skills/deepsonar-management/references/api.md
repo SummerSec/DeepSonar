@@ -61,8 +61,8 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET | /dashboard/overview | projects:read | 态势 P0 运营总览聚合：项目/任务/Job/Finding 总量与状态分布、今日与近 7 日（Asia/Shanghai）新建/完成任务与新增 Finding、活跃项目 Top N 与最近活动；项目级 token 只看到本项目 |
-| GET | /dashboard/ops | projects:read | 态势 P1/P2 服务端运营指标：Finding severity/disposition/verify 分布、高风险未闭环、项目/任务覆盖、近 7 日成功率/耗时/角色对比、并发水位（`concurrency.active` 与 `utilization` 仅计 `claimed/provisioning/running`）与失败原因；`query_planes.snapshot=current`、`throughput=history` |
+| GET | /dashboard/overview | projects:read | 态势 P0 运营总览聚合：项目/任务/Job/默认人类关注口径 Finding 总量与状态分布（按项目 `minVerifySeverity` 收敛并排除 `refuted`/`false_positive`/`archived`/`rejected_fp`）、次级计数 `below_threshold_findings`/`excluded_or_archived_findings`、今日与近 7 日（Asia/Shanghai）新建/完成任务与新增 Finding、活跃项目 Top N 与最近活动；项目级 token 只看到本项目 |
+| GET | /dashboard/ops | projects:read | 态势 P1/P2 服务端运营指标：Finding severity/disposition/verify 分布（与 `overview` 同口径收敛并附次级计数）、高风险未闭环、项目/任务覆盖、近 7 日成功率/耗时/角色对比、并发水位（`concurrency.active` 与 `utilization` 仅计 `claimed/provisioning/running`）与失败原因；`query_planes.snapshot=current`、`throughput=history` |
 | GET | /dashboard/usage | projects:read | 按观测时间聚合用量。`period=day\|week\|month` 为北京时间日历窗口，`period=custom` 的 `from` 和 `to` 按日期含首尾，按 ISO 时刻含起点不含终点。跨度上限见[查询实现](../../../apps/scheduler/src/domains/dashboard/usage.ts)。可选 `project_id`，项目级 token 只看到本项目。仅 `projects:read` 时只提供汇总。另有 `tasks:read` 才能查看本期任务排行、受影响任务及按 `canvas_id` 查询。`series` 含每日状态笔数，`reconciliation` 分列已确认零用量、本期未确认和期前仍未确认笔数。期前只计笔数，可调整时间窗查询。不定价。 |
 | GET | /dashboard/summary-audit | projects:read | 只读核对 `goal_dispatcher` 历史记录的持久化提示词字节/字符（`dispatched_prompt`，不证明提供方完整接收）、持久化 `project_summary` 重序列化 JSON 字节/字符（`basis=reserialized_persisted_project_summary`，非原始请求字节或 token 数）、提供方输入用量、不可取得费用（恒为 `unavailable`）及截断/遗漏/陈旧/失败标识；`read_only=true` 表示只读查询且不改写历史记录，未知不显示为零，不返回原始正文、提示词或凭据。仅 `projects:read` 时返回聚合指标（不含发现截断计数），`run_details_visible=false` 且 `runs` 为空；另有 `tasks:read` 时返回单次运行元数据与非发现分段字节；另有 `findings:read` 时才返回 `findings_summary`/`recent_confirmed_findings` 分段及 `summary_findings_truncated` 标记与计数。支持 `period=day\|week\|month\|custom`、`from`/`to`、`project_id`。 |
 | GET | /dashboard/quality | projects:read | 只读质量指标（#445 Phase 1）：确认率、误报率、Verify 分歧率、人工介入率、单 Finding token/时间成本。从 Job / Finding / Verify / Usage Ledger 派生，不改变 Hub 决策。可选 `project_id`/`canvas_id` |
@@ -226,7 +226,7 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
 | GET | /findings | findings:read | Finding 列表；`?project_id=` / `?canvas_id=`；未分页窗口 500 条 |
-| GET | /projects/:id/findings/summary | findings:read | 项目风险聚合（严重度 / verify_status / disposition / 来源任务）；可选 `?canvas_id=` |
+| GET | /projects/:id/findings/summary | findings:read | 项目风险聚合（严重度 / verify_status / disposition / 来源任务），默认按项目 `minVerifySeverity` 收敛并排除驳回/归档/确认误报，另返 `project_all_total`/`min_verify_severity`/`below_threshold_count`/`excluded_or_archived_count`；可选 `?canvas_id=` 与 `?attention_scope=default\|below_threshold\|excluded_or_archived\|all` |
 | GET | /findings/:id | findings:read | Finding 详情、验证 Jobs、来源事件、评论、链接、验证轮次和 trace；可选 `?view=full\|trace`（缺省或 `full` 返回完整详情；`trace` 仅返回 `{ trace }` 且不加载其余详情字段；非法值返回 400 `INVALID_FINDING_VIEW`） |
 | GET | /findings/:id/duplicates | findings:read | 同项目跨 canvas 重复候选（fingerprint 精确 / location 双向前缀 / 同 canvas cluster），逐条 `match_reason`；`limit` 1–200；显式跨项目 `project_id` 返回 403 `CROSS_PROJECT_DUPLICATE_QUERY` |
 | POST | /findings/:id/verify | jobs:control | 人工强制创建下一轮 Scheduler Verify；可选 `{reason?}`，仍受活动任务、轮次和深度护栏约束 |
@@ -247,7 +247,7 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | GET | /reports/:id/citations/:versionId/preview | report:read + assets:read | 校验原引用和完整字节，平台来源还需启用项目平台策略 |
 | GET | /reports/:id/citations/:versionId/content | report:read + assets:read | 重新判权并下载同一版本，隔离或校验失败拒绝交付 |
 | GET | /reports/:id/markdown | report:read | 任务报告检查 `tasks:read`，单项报告检查 `findings:read`。**非 JSON attachment**，`text/markdown; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.md"` |
-| GET | /reports/:id/sarif | tasks:read | **非 JSON attachment**，`application/sarif+json; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.sarif"` |
+| GET | /reports/:id/sarif | tasks:read | **非 JSON attachment**，`application/sarif+json; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.sarif"`；默认仅含达标活跃 `confirmed`，可选 `?include_all=true` 导出全部 `confirmed` |
 | GET | /reports/:id/openui | report:read | 任务报告检查 `tasks:read`，单项报告检查 `findings:read`。**非 JSON attachment**，`text/plain; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.openui"`；历史报告未生成 OpenUI 产物时返回 409 |
 | GET | /reports/:id/html | report:read | 任务报告检查 `tasks:read`，单项报告检查 `findings:read`。**非 JSON attachment**，`text/html; charset=utf-8`（附严格 CSP 与 `nosniff` 头），`Content-Disposition: attachment; filename="report-<id>.html"`，返回自包含零外链离线交互式 HTML 报告 |
 | POST | /canvases/:id/report/retry | jobs:control | 仅 `failed` 可重试，否则 409 |
