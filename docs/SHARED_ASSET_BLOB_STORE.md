@@ -169,7 +169,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 - **使用记录与保留期策略（#1807）**：目录列表与详情接口只读投影每项资产的 `usage`（`observation_state`、`candidate_count`、`delivered_count`、`cited_count`、`preview_ok_count`、`download_ok_count`、`access_failed_count`、`last_used_at`、`last_accessed_at`）与 `retention`（`enabled`、`retention_days`、`action`、`eligible`、`expires_at`、`hold_reasons`），详情另按版本拆分 `versions_usage`。无使用记录如实标示为 `no_recorded_usage`，不得将其等同于无价值或可删除。项目共享资产自动归档默认开启、保留天数默认为 `90` 天（2026-12-26 核对，常量见 [`usage-retention.ts`](../apps/scheduler/src/domains/shared-assets/usage-retention.ts) `DEFAULT_SHARED_ASSET_RETENTION_ENABLED` / `DEFAULT_SHARED_ASSET_RETENTION_DAYS`）；项目可调整天数或显式关闭（`retention_enabled=false`）。[保留巡检](../apps/scheduler/src/domains/shared-assets/usage-retention.ts)对未显式关闭的活跃项目按整项资产全版本评估：任一版本存在交付、报告引用、人工消息附件、任一活跃作业候选（`pending`/`claimed`/`provisioning`/`running`/`waiting_human`）或保留期内服务端访问时均受保护不归档；到期项仅执行可恢复归档（`status='archived'`，支持 `POST /shared-assets/:id/restore` 恢复；恢复会记录 `restored_at` 并按当前 `retention_days` 重新计算保留窗口，避免过期资产恢复后在未预览/未下载时被下次巡检立即再次归档，且不伪造访问统计），不改写冻结报告引用，且保留巡检不执行任何物理 CAS Blob 删除（保护项目知识与技能目录等共享 Blob 引用）。巡检周期见 [config.ts](../apps/scheduler/src/config.ts) `DEEPSONAR_SHARED_ASSET_RETENTION_INTERVAL_SEC`。
 
-活跃作业的候选保护同时检查版本绑定表和同项目的冻结目录 `agent_snapshot_json.shared_assets`。只要任一版本仍在活跃作业的冻结目录中，即使没有绑定行，也保留整项项目资产。两处引用按作业和版本去重。冻结目录只用于判断保留资格，不增加历史候选次数，也不算实际使用。
+活跃作业的候选保护与删除引用检查均同时检查版本绑定表、历史内联 `agent_snapshot_json.shared_assets` 以及外置冻结目录表 `shared_asset_frozen_catalogs`（按 `(project_id, selection_revision)` 关联，#2013）。只要任一版本仍在活跃作业的冻结目录中，即使没有绑定行，也保留整项项目资产。两处引用按作业和版本去重。冻结目录只用于判断保留资格，不增加历史候选次数，也不算实际使用。跨实例 `.deepsonarpack` 导入导出同步携带被引用外置目录至 `data/shared_asset_frozen_catalogs.jsonl`（仅作历史范围证据，绝不写入目标活跃目录）；引用目录缺失时标记 `shared_assets_catalog_resolution: "unavailable"`，绝不伪造 0 项。
 
 ### 按原消息查阅附件（#1649）
 
@@ -232,9 +232,9 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 | 工具 | Agent 视角 | 存储后端（fs / S3） |
 | --- | --- | --- |
-| `list_shared_assets` | 按 `scope`、`prefix`、`query`、`labels`、`domains`、`kinds`、`platforms`、`unclassified`、`match`、`prefer`（含中文别名）、`sort`（`relevance` / `key` / `newest`）与绑定修订的 `cursor` 分页查询冻结候选目录与当前 Attempt 交付状态（`delivered`、`candidate_count`、`delivered_count`、`summary`、`updated_at`）；每页实时重验当前权限与项目平台开关，**仅本 Attempt 已确认交付条目返回 `read_path` / `mount_path`** | 透明：元数据来自冻结快照（剥离 `blob_uri`）与实时数据库授权/交付账本，静态副本仅含初始交付文件 |
+| `list_shared_assets` | 按 `scope`、`prefix`、`query`、`labels`、`lifecycle`、`role`、`tags`、`domains`、`kinds`、`platforms`、`unclassified`、`match`、`prefer`（含中文别名）、`sort`（`relevance` / `key` / `newest`）与绑定修订的 `cursor` 分页查询冻结候选目录与当前 Attempt 交付状态（`delivered`、`candidate_count`、`delivered_count`、`summary`、`updated_at`）；每页实时重验当前权限与项目平台开关，**仅本 Attempt 已确认交付条目返回 `read_path` / `mount_path`** | 透明：元数据来自外置冻结目录表或历史内联快照（剥离 `blob_uri`）与实时数据库授权/交付账本，静态副本仅含初始交付文件 |
 | `request_shared_asset` | 仅普通 Worker 角色（`role_kind=role`）可用；成对提交 `(version_id, content_sha256)` 与 UUID `Idempotency-Key` 申请单文件只读交付；可修正错误走 `RepairFeedback`，`effect_pending`/`unknown` 仅允许 `GET ?receipt_key=<uuid>` 只读对账、严禁自动重放 | Scheduler 事务外从 `shared_asset_blobs` 读取字节到同卷根 `staging/` 校验摘要，短临界区复核权限/租约/代际后硬链接原子曝光至 `published/` |
-| `publish_shared_asset` | 提案工作区文件路径与可选 `summary` / `labels` | Scheduler `createSharedAsset` → BlobStore `put` |
+| `publish_shared_asset` | 提案工作区文件路径与可选 `summary` / `labels` / `lifecycle` / `role` / `tags`（Agent 画布内发布默认 `canvas_artifact`） | Scheduler `createSharedAsset` → BlobStore `put` |
 
 Agent 不会获得任何 S3 凭据，也不得直接访问对象存储。平台有意**不提供**直连对象存储的 `download_shared_asset` 控制工具：受控按需交付（`request_shared_asset`）与双运行时只读 `published/` 发布子树继续保持「Agent 只提案、Scheduler 拥有字节、权限校验与外部访问」的可信内核边界。
 
