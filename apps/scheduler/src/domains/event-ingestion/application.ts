@@ -120,6 +120,8 @@ export interface EventIngestionOptions {
   clock?: () => Date;
   /** Override backoff sleep in deterministic tests. */
   conflictSleep?: (ms: number) => Promise<void>;
+  /** Lock-free read-only preflight for `plan` events run outside the write tx (#1997). */
+  preflightPlan?: (db: EventIngestionDatabase, jobId: string, envelope: EventEnvelope) => Promise<void>;
 }
 
 class RetryCanvasResolution extends Error {
@@ -460,6 +462,14 @@ export function createEventIngestionApplication(
       );
     });
     for (const envelope of envelopes) assertSemanticEventPayloadSize(envelope.type, envelope.payload, maxPayloadBytes);
+
+    if (options.preflightPlan) {
+      for (const envelope of envelopes) {
+        if (envelope.type !== "plan") continue;
+        const [deduped] = await db`SELECT 1 FROM event_dedup WHERE event_id = ${envelope.event_id}`;
+        if (!deduped) await options.preflightPlan(db, jobId, envelope);
+      }
+    }
 
     // A Job's canvas_id is immutable in normal operation. Bounded retries cover
     // a legacy canvas reassignment between the hint read and the transaction,
