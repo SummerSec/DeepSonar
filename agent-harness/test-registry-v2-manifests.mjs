@@ -141,10 +141,17 @@ test("buildx is preferred; the registry fallback only runs when buildx is absent
   const viaRegistry = await inspectRuntimeManifestAsync(ref, { run: buildxMissing, fetchImpl: async () => response({ body }) });
   assert.equal(viaRegistry.manifests.length, 2);
 
-  // A real image problem must not silently downgrade to the registry path.
-  const otherFailure = () => { throw Object.assign(new Error("docker failed"), { stderr: "manifest unknown" }); };
-  await assert.rejects(inspectRuntimeManifestAsync(ref, { run: otherFailure, fetchImpl: async () => response({ body }) }),
-    (error) => /manifest unknown/u.test(`${error.stderr ?? ""}${error.message}`));
+  for (const stderr of ["401 Unauthorized", "404 manifest unknown", "dial tcp: i/o timeout", "credential helper: executable file not found", ""]) {
+    const failure = Object.assign(new Error("Command failed: docker buildx imagetools inspect --raw " + ref + "\n" + stderr), { stderr });
+    await assert.rejects(inspectRuntimeManifestAsync(ref, {
+      run: () => { throw failure; },
+      fetchImpl: async () => { fetched += 1; return response({ body }); },
+    }), error => error === failure);
+  }
+  assert.equal(fetched, 0);
+  for (const stderr of ["docker: 'buildx' is not a docker command.", 'Error: unrecognized command "podman buildx imagetools inspect"', 'unknown command "imagetools" for "docker buildx"']) {
+    assert.equal(isMissingBuildx({stderr}), true, stderr);
+  }
   assert.equal(isMissingBuildx({ stderr: "unknown flag: --raw" }), true);
   assert.equal(isMissingBuildx({ stderr: "manifest unknown" }), false);
 });

@@ -34,8 +34,8 @@ export function inspectRuntimeManifest(ref) {
 
 /** True when the failure means "this engine has no buildx imagetools", not "the image is wrong". */
 export function isMissingBuildx(error) {
-  const text = `${error?.stderr ?? ""} ${error?.stdout ?? ""} ${error?.message ?? ""}`;
-  return /unknown (?:flag|command)|imagetools|not a docker command|unrecognized command|buildx: not found|executable file not found/iu.test(text);
+  const diagnostics = [error?.stderr, error?.stdout].join("\n");
+  return /unknown flag:\s*--raw\b|(?:unknown|unrecognized) command:?\s+["'\x60]?(?:(?:docker|podman)\s+)?(?:buildx|imagetools)\b|(?:buildx|imagetools)["'\x60]?\s+is not a docker command|buildx: not found/iu.test(diagnostics);
 }
 
 /**
