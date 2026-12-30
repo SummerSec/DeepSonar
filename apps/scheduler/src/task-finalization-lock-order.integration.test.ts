@@ -228,7 +228,7 @@ if (!testDatabaseUrl) {
           const holder = captureOutcome(sessionB.begin(async (raw) => {
             const tx = raw as unknown as TestSql;
             assert.equal((await tx`SELECT pg_backend_pid() AS pid`)[0].pid, bPid);
-            await tx`SELECT id FROM canvases WHERE id = ${f.canvasId} FOR UPDATE`;
+            await tx`SELECT id FROM canvases WHERE id = ${f.canvasId} FOR NO KEY UPDATE`;
             canvasHeld.resolve();
             await updateJob.promise;
             const [job] = await tx`UPDATE jobs SET priority = priority + 1,

@@ -998,9 +998,10 @@ if (!testDatabaseUrl) {
         assert.equal(raceAttemptRow?.status, "orphan");
       }
 
-      // 确定性锁兼容回归：Session A 持有 lockCanvasForConvergence（FOR NO KEY UPDATE）时，
+      // 确定性双向锁兼容回归：Session A 持有 lockCanvasForConvergence（FOR NO KEY UPDATE）时，
       // Session B 对同画布过期 running Job 执行 UPDATE jobs + recordPendingTerminalCloseout
-      // （触发 RI_FKey_check_upd 外键 FOR KEY SHARE 检查）不得被阻塞或触发 40P01 死锁。
+      // （触发 RI_FKey_check_upd 外键 FOR KEY SHARE 检查）并提交后，Session A 在同一事务内
+      // 继续执行 jobs FOR UPDATE 读取终态，整个双向并发路径不得被阻塞或触发 40P01 死锁。
       const lockCompatJob = await insertHubRunningJob(true);
       const { lockCanvasForConvergence } = await import("../../core.js");
       const { recordPendingTerminalCloseout } = await import("./reaper-closeout.js");
@@ -1015,16 +1016,36 @@ if (!testDatabaseUrl) {
       });
       let canvasLocked!: () => void;
       const canvasLockedPromise = new Promise<void>((resolve) => { canvasLocked = resolve; });
-      let releaseCanvas!: () => void;
-      const releaseCanvasPromise = new Promise<void>((resolve) => { releaseCanvas = resolve; });
+      let sessionBUpdated!: () => void;
+      const sessionBUpdatedPromise = new Promise<void>((resolve) => { sessionBUpdated = resolve; });
+      const release = () => {
+        canvasLocked();
+        sessionBUpdated();
+      };
+      const txAOutcome = sessionA.begin(async (rawA) => {
+        const txA = rawA as unknown as typeof sql;
+        const locked = await lockCanvasForConvergence(txA as unknown as Parameters<typeof lockCanvasForConvergence>[0], canvasId);
+        assert.equal(locked, true);
+        canvasLocked();
+        await sessionBUpdatedPromise;
+        const [jobAfterB] = await txA`SELECT id, status FROM jobs WHERE id = ${lockCompatJob.id} FOR UPDATE`;
+        assert.equal(jobAfterB?.status, "orphan");
+      }).then(
+        () => ({ status: "fulfilled" as const }),
+        (reason: unknown) => {
+          release();
+          return { status: "rejected" as const, reason };
+        },
+      );
       try {
-        const txA = sessionA.begin(async (rawA) => {
-          const locked = await lockCanvasForConvergence(rawA as unknown as Parameters<typeof lockCanvasForConvergence>[0], canvasId);
-          assert.equal(locked, true);
-          canvasLocked();
-          await releaseCanvasPromise;
-        });
-        await canvasLockedPromise;
+        const firstSignal = await Promise.race([
+          canvasLockedPromise.then(() => ({ kind: "locked" as const })),
+          txAOutcome.then((outcome) => ({ kind: "txA" as const, outcome })),
+        ]);
+        if (firstSignal.kind === "txA") {
+          if (firstSignal.outcome.status === "rejected") throw firstSignal.outcome.reason;
+          assert.fail("txA exited before acquiring Canvas lock");
+        }
         await sessionB.begin(async (rawB) => {
           const txB = rawB as unknown as typeof sql;
           const [updated] = await txB`
@@ -1043,13 +1064,15 @@ if (!testDatabaseUrl) {
             sandboxId: updated.sandbox_id ? String(updated.sandbox_id) : null,
           });
         });
-        releaseCanvas();
-        await txA;
+        sessionBUpdated();
+        const outcome = await txAOutcome;
+        if (outcome.status === "rejected") throw outcome.reason;
         const [compatRow] = await sql`SELECT status, payload_json->'reaper_terminal_closeout'->>'status' AS closeout_status FROM jobs WHERE id = ${lockCompatJob.id}`;
         assert.equal(compatRow?.status, "orphan");
         assert.equal(compatRow?.closeout_status, "pending");
       } finally {
-        releaseCanvas();
+        release();
+        await Promise.allSettled([txAOutcome]);
         await Promise.allSettled([
           sessionA.end({ timeout: 2 }),
           sessionB.end({ timeout: 2 }),
