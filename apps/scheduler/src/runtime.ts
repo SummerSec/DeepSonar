@@ -1,9 +1,11 @@
 import {
   CleanSandboxPool,
+  DockerSharedAssetsCasVolumeManager,
   DockerSharedAssetsVolumeManager,
   DockerWorkspaceSnapshotVolumeManager,
   KubernetesSharedAssetsVolumeManager,
   NoopRunner,
+  NoopSharedAssetsCasVolumeManager,
   NoopSharedAssetsVolumeManager,
   NoopWorkspaceSnapshotVolumeManager,
   OpenSandboxRunner,
@@ -14,6 +16,7 @@ import {
   resolveWarmPoolMaxTotalSize,
   type OpenSandboxClient,
   type SandboxRunner,
+  type SharedAssetsCasVolumeManager,
   type SharedAssetsVolumeManager,
   type WorkspaceSnapshotVolumeManager,
 } from "@deepsonar/runtime-sandbox";
@@ -105,12 +108,24 @@ async function createRealRunner(): Promise<SandboxRunner> {
 export const runner: SandboxRunner =
   config.runtime.agentMode === "real" ? await createRealRunner() : new NoopRunner();
 
+export const sharedAssetsCasVolumeManager: SharedAssetsCasVolumeManager =
+  config.runtime.agentMode === "real" && !config.runtime.openSandbox.kubernetes
+    ? new DockerSharedAssetsCasVolumeManager(config.sharedAssets.helperImage)
+    : new NoopSharedAssetsCasVolumeManager();
+
 export const sharedAssetsVolumeManager: SharedAssetsVolumeManager =
   config.runtime.agentMode !== "real"
     ? new NoopSharedAssetsVolumeManager()
     : config.runtime.openSandbox.kubernetes
       ? kubernetesSharedAssetsManager()
-      : new DockerSharedAssetsVolumeManager(config.sharedAssets.helperImage);
+      : new DockerSharedAssetsVolumeManager(
+          config.sharedAssets.helperImage,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          sharedAssetsCasVolumeManager,
+        );
 
 registerSharedAssetDeliveryRuntime(
   config.runtime.agentMode === "real" ? createVolumeManagerDeliveryRuntime(sharedAssetsVolumeManager) : null,

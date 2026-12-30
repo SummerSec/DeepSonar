@@ -2,6 +2,7 @@ import type { ISql } from "postgres";
 import { getSharedAssetBlobStore, assertSharedAssetBlobUri, sharedAssetUploadUri } from "../../blob-store/index.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
+import { lockSharedAssetBlob } from "./blob-gc.js";
 
 export interface QuotaScope {
   type: "platform" | "project" | "finding";
@@ -79,6 +80,7 @@ export async function withPreparedBlob<T>(
     const uri = await sql.begin(async tx => {
       const [active] = await tx`SELECT id FROM shared_asset_uploads WHERE id=${id} FOR UPDATE`;
       if (!active) throw new Error("asset_upload_expired");
+      await lockSharedAssetBlob(tx, sha);
       const [known] = await tx`SELECT blob_uri,bytes FROM shared_asset_blobs WHERE content_sha256=${sha}`;
       if (known && Number(known.bytes) !== bytes) throw new Error("asset_integrity_mismatch");
       const target = known ? assertSharedAssetBlobUri(known.blob_uri, sha) : ownUri;
@@ -107,6 +109,7 @@ export async function registerPreparedBlob(tx: ISql, scope: QuotaScope, upload: 
     AND content_sha256=${sha} AND bytes=${bytes} AND expires_at>clock_timestamp() FOR UPDATE`;
   if (!held) throw new Error("asset_upload_expired");
   await checkQuota(tx, scope, 0);
+  await lockSharedAssetBlob(tx, sha);
   await tx`INSERT INTO shared_asset_blobs(content_sha256,bytes,content_type,blob_uri)
     VALUES (${sha},${bytes},${contentType},${uri}) ON CONFLICT(content_sha256) DO NOTHING`;
   const [blob] = await tx`SELECT blob_uri,bytes FROM shared_asset_blobs WHERE content_sha256=${sha}`;
