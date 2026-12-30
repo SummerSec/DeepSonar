@@ -85,11 +85,15 @@ export function ProjectRiskSummary({
     : activeView === "excluded"
       ? (summary.excluded_or_archived_count ?? summary.total)
       : summary.project_total;
+  const explicitCrossScopeFilter = activeView === "active"
+    && (severities.length > 0 || verifyStatuses.length > 0 || dispositions.length > 0);
   return (
     <section className="findings-risk-summary mb-4 rounded-2xl border border-[var(--line)] bg-[var(--panel-raised)] px-3.5 py-3 sm:px-5 sm:py-3.5" aria-label="项目风险汇总">
       <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--text-muted)]">
         <span>
-          当前筛选 {summary.total} 条 · {bucketLabel} {bucketTotal} 条
+          {explicitCrossScopeFilter || summary.total > bucketTotal
+            ? `当前匹配 ${summary.total} 条 · 默认活跃 ${bucketTotal} 条`
+            : `当前筛选 ${summary.total} 条 · ${bucketLabel} ${bucketTotal} 条`}
         </span>
         {summary.min_verify_severity && (
           <span className="tabular-nums">· 门槛 {summary.min_verify_severity}+</span>

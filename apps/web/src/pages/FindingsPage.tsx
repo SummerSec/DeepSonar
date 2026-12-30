@@ -219,8 +219,14 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
     : activeView === "excluded"
       ? "已驳回 / 归档 / 误报"
       : "活跃风险";
+  const explicitCrossScopeFilter = activeView === "active"
+    && (severities.length > 0 || verifyStatuses.length > 0 || dispositions.length > 0);
   const filterSummary = scope === "project"
-    ? (filterActive ? `${viewLabel} · 筛选 ${filteredCount} / ${viewBucketTotal} 条` : `${viewLabel} · 共 ${viewBucketTotal} 条`)
+    ? (filterActive
+      ? (explicitCrossScopeFilter || filteredCount > viewBucketTotal
+        ? `匹配 ${filteredCount} 条 · 默认活跃 ${viewBucketTotal} 条`
+        : `${viewLabel} · 筛选 ${filteredCount} / ${viewBucketTotal} 条`)
+      : `${viewLabel} · 共 ${viewBucketTotal} 条`)
     : `${viewLabel} · 当前页 ${rows.length} 条 · 服务端筛选`;
 
   const clearFilters = () => {

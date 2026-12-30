@@ -761,3 +761,72 @@ test("#2011 secondary view tabs preserve canvas/date/q, clear conflicting filter
     await env.cleanup();
   }
 });
+
+test("#2020 review: explicit filters crossing default active scope avoid fractional 3 / 0 copy", async () => {
+  const makeSummary = (total: number, projectTotal: number): ProjectFindingsSummary => ({
+    project_id: "project-a",
+    total,
+    project_total: projectTotal,
+    project_all_total: total + projectTotal,
+    min_verify_severity: "high",
+    below_threshold_count: total,
+    excluded_or_archived_count: 0,
+    list_window: 500,
+    truncated: false,
+    severity: [{ key: "medium", count: total }],
+    verify_status: [{ key: "pending", count: total }],
+    disposition: [{ key: "open", count: total }],
+    canvases: [],
+    profiles: [],
+  });
+
+  // 场景 1：显式 severity=medium，默认活跃 0 条，命中 3 条
+  {
+    const env = setup();
+    let currentSummary = makeSummary(3, 0);
+    api.projectFindingsSummary = async () => currentSummary;
+    const router = createMemoryRouter(
+      [{ path: "/projects/:projectId/findings", element: <FindingsPage scope="project" /> }],
+      { initialEntries: ["/projects/project-a/findings?severity=medium"] },
+    );
+    try {
+      await act(async () => env.root.render(<RouterProvider router={router} />));
+      await act(async () => env.requests[0]!.pending.resolve(page("med-1")));
+      const text = env.container.textContent ?? "";
+      assert.match(text, /匹配 3 条 · 默认活跃 0 条/);
+      assert.match(text, /当前匹配 3 条 · 默认活跃 0 条/);
+      assert.doesNotMatch(text, /3 \/ 0/);
+
+      // 场景 3：点击「清空筛选」恢复为默认活跃计数口径
+      currentSummary = makeSummary(0, 0);
+      const clearBtn = Array.from(env.container.querySelectorAll<HTMLButtonElement>("button")).find((el) => el.textContent?.includes("清空筛选"));
+      assert.ok(clearBtn);
+      await act(async () => clearBtn.click());
+      await act(async () => env.requests[1]!.pending.resolve({ ...page("unused"), items: [] }));
+      assert.match(env.container.textContent ?? "", /活跃风险 · 共 0 条/);
+    } finally {
+      router.dispose();
+      await env.cleanup();
+    }
+  }
+
+  // 场景 2：显式 disposition=archived，默认活跃 0 条，命中 2 条
+  {
+    const env = setup();
+    api.projectFindingsSummary = async () => makeSummary(2, 0);
+    const router = createMemoryRouter(
+      [{ path: "/projects/:projectId/findings", element: <FindingsPage scope="project" /> }],
+      { initialEntries: ["/projects/project-a/findings?disposition=archived"] },
+    );
+    try {
+      await act(async () => env.root.render(<RouterProvider router={router} />));
+      await act(async () => env.requests[0]!.pending.resolve(page("arch-1")));
+      const text = env.container.textContent ?? "";
+      assert.match(text, /匹配 2 条 · 默认活跃 0 条/);
+      assert.doesNotMatch(text, /2 \/ 0/);
+    } finally {
+      router.dispose();
+      await env.cleanup();
+    }
+  }
+});
