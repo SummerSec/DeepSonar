@@ -364,3 +364,78 @@ test("#1915：真实 JSONB 写入可读且历史字符串化审计保持原样�
     }
   });
 });
+
+test("#2008 skill_observability_meta_json 保持行内小体积、安全容错且列表查询不引用 agent_snapshot_json", async () => {
+  await withKnowledgeDatabase(async (db) => {
+    const tools = ["search_skills", "pull_skill"];
+    const valid = await seedKnowledgeJob(db, undefined, tools);
+    const malformed = await seedKnowledgeJob(db, valid.projectId, []);
+    const arraySnap = await seedKnowledgeJob(db, valid.projectId, []);
+
+    const bigPadding = "x".repeat(160 * 1024);
+    await db`UPDATE jobs SET agent_snapshot_json = ${db.json({
+      platform_tools: tools,
+      platform_version: "plat-2008",
+      scheduler_version: "sched-2008",
+      shared_assets: [{ blob: bigPadding }],
+      project_knowledge_catalog: {
+        entries: [{ kind: "skill" }, { kind: "memory" }, "not-an-object", { kind: "skill" }],
+      },
+      job_skill_catalog: {
+        catalog_hash: "hash-2008",
+        sources: [{ module_count: 3 }, { module_count: "4" }, { module_count: "abc" }, { module_count: -1 }, null],
+      },
+    } as never)} WHERE id = ${valid.jobId}`;
+    await db`UPDATE jobs SET agent_snapshot_json = ${db.json({} as never)} WHERE id = ${malformed.jobId}`;
+    await db`UPDATE jobs SET agent_snapshot_json = ${db.json(["bad"] as never)} WHERE id = ${arraySnap.jobId}`;
+
+    const [validMetaRow] = await db<Array<{ meta: Record<string, unknown>; size_bytes: number }>>`
+      SELECT skill_observability_meta_json AS meta,
+             pg_column_size(skill_observability_meta_json)::int AS size_bytes
+      FROM jobs WHERE id = ${valid.jobId}`;
+    assert.ok(validMetaRow);
+    assert.ok(validMetaRow.size_bytes < 512, `expected inline meta < 512B, got ${validMetaRow.size_bytes}`);
+    assert.deepEqual(validMetaRow.meta, {
+      authorized: true,
+      project_skill_count: 2,
+      external_module_count: 7,
+      catalog_hash: "hash-2008",
+      platform_version: "plat-2008",
+      scheduler_version: "sched-2008",
+    });
+
+    const badMetaRows = await db<Array<{ id: string; meta: Record<string, unknown> }>>`
+      SELECT id, skill_observability_meta_json AS meta
+      FROM jobs WHERE id IN (${malformed.jobId}, ${arraySnap.jobId})`;
+    for (const row of badMetaRows) {
+      assert.deepEqual(row.meta, {
+        authorized: false,
+        project_skill_count: 0,
+        external_module_count: 0,
+      });
+    }
+
+    // ?version= 分别命中 catalog_hash / platform_version / scheduler_version
+    for (const ver of ["hash-2008", "plat-2008", "sched-2008"]) {
+      const obs = await readProjectSkillObservability(db as never, valid.projectId, { version: ver });
+      assert.equal(obs.job_counts.total_jobs, 1, ver);
+      assert.equal(obs.job_counts.authorized_jobs, 1, ver);
+      assert.equal(obs.job_counts.observed_group_jobs, 1, ver);
+    }
+
+    // EXPLAIN VERBOSE 确认查询输出与过滤不引用 agent_snapshot_json（零 TOAST 解压）。
+    const explainRows = await db`
+      EXPLAIN (VERBOSE, ANALYZE, BUFFERS, FORMAT JSON)
+      SELECT id, type, transcript_uri, skill_observability_meta_json
+      FROM jobs
+      WHERE project_id = ${valid.projectId}
+        AND (
+          'hash-2008'::text IS NULL
+          OR skill_observability_meta_json->>'catalog_hash' = 'hash-2008'
+          OR skill_observability_meta_json->>'platform_version' = 'hash-2008'
+          OR skill_observability_meta_json->>'scheduler_version' = 'hash-2008'
+        )`;
+    const planText = JSON.stringify(explainRows);
+    assert.equal(planText.includes("agent_snapshot_json"), false);
+  });
+});

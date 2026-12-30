@@ -306,3 +306,99 @@ test("requests panel shows independent support counts, expands reasons, and guar
     await mounted.unmount();
   }
 });
+
+test("#2008 observability panel filters search/status locally and resets historical version when unchecked", async () => {
+  const calls: Array<Record<string, unknown>> = [];
+  const histVersionId = "00000000-0000-4000-8000-000000000009";
+  const mounted = await mount(
+    createElement(RuntimeImageToolsObservabilityPanel, {
+      fetcher: async (params) => {
+        calls.push({ ...params });
+        if (params?.includeHistorical) {
+          return {
+            ...OBS_FIXTURE,
+            versions: [
+              ...OBS_FIXTURE.versions,
+              {
+                ...OBS_FIXTURE.versions[0]!,
+                runtime_image_version_id: histVersionId,
+                version: "0.9.0",
+                is_current_latest_trusted: false,
+              },
+            ],
+          };
+        }
+        return OBS_FIXTURE;
+      },
+    }),
+  );
+  try {
+    assert.equal(calls.length, 1);
+    const searchInput = mounted.container.querySelector<HTMLInputElement>('input[aria-label="搜索镜像工具"]')!;
+    assert.ok(searchInput);
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setValue.call(searchInput, "nmap");
+      searchInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    assert.equal(calls.length, 1, "search typing must filter locally without re-fetching");
+    assert.equal(mounted.container.querySelectorAll("tbody tr").length, 1);
+    assert.match(mounted.container.querySelector("tbody")!.textContent ?? "", /nmap/);
+
+    await act(async () => {
+      setValue.call(searchInput, "");
+      searchInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    assert.equal(mounted.container.querySelectorAll("tbody tr").length, 2);
+
+    // 切换观测状态筛选同样不重复发请求
+    const statusTrigger = mounted.container.querySelector<HTMLButtonElement>('button[aria-label="筛选观测状态"]')!;
+    await act(async () => {
+      statusTrigger.click();
+    });
+    const usedOption = [...mounted.document.querySelectorAll<HTMLButtonElement>('[role="option"], button')].find(
+      (el) => el.textContent?.trim() === "已观测使用",
+    );
+    assert.ok(usedOption);
+    await act(async () => {
+      usedOption.click();
+    });
+    assert.equal(calls.length, 1, "status filter must filter locally without re-fetching");
+    assert.equal(mounted.container.querySelectorAll("tbody tr").length, 1);
+    assert.match(mounted.container.querySelector("tbody")!.textContent ?? "", /jq/);
+
+    // 勾选历史版本 → 选中历史版本 → 取消勾选历史版本 → versionId 重置为 undefined
+    const histCheckbox = [...mounted.container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')][0]!;
+    await act(async () => {
+      histCheckbox.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(calls.at(-1)?.includeHistorical, true);
+
+    const versionTrigger = mounted.container.querySelector<HTMLButtonElement>('button[aria-label="筛选镜像版本"]')!;
+    await act(async () => {
+      versionTrigger.click();
+    });
+    const histOption = [...mounted.document.querySelectorAll<HTMLButtonElement>('[role="option"], button')].find(
+      (el) => el.textContent?.includes("0.9.0"),
+    );
+    assert.ok(histOption);
+    await act(async () => {
+      histOption.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(calls.at(-1)?.versionId, histVersionId);
+
+    await act(async () => {
+      histCheckbox.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(calls.at(-1)?.includeHistorical, false);
+    assert.equal(calls.at(-1)?.versionId, undefined);
+  } finally {
+    await mounted.unmount();
+  }
+});

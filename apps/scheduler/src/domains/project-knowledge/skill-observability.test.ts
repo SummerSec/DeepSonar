@@ -1438,3 +1438,53 @@ test("#1944 技能观测服务端 section=summary|core|details 分节、跳过�
     await app.close();
   }
 });
+
+test("#2008 computeProjectSkillObservability reads inline skill_observability_meta_json without agent_snapshot_json", () => {
+  const projectId = randomUUID();
+  const obs = computeProjectSkillObservability({
+    projectId,
+    samplingSnapshotAt: SNAPSHOT_AT,
+    filters: {},
+    projectSkillCount: 1,
+    projectMemoryCount: 0,
+    externalSourceCount: 1,
+    externalModuleCount: 2,
+    liveReadable: true,
+    jobs: [
+      {
+        id: "j-meta-auth",
+        type: "explore",
+        transcript_uri: "evidence://1",
+        skill_observability_meta_json: {
+          authorized: true,
+          project_skill_count: 1,
+          external_module_count: 2,
+        },
+      },
+      {
+        id: "j-meta-no-catalog",
+        type: "explore",
+        transcript_uri: null,
+        skill_observability_meta_json: {
+          authorized: true,
+          project_skill_count: 0,
+          external_module_count: 0,
+        },
+      },
+      {
+        id: "j-meta-unauth",
+        type: "report",
+        transcript_uri: null,
+        skill_observability_meta_json: {
+          authorized: false,
+          project_skill_count: 2,
+          external_module_count: 3,
+        },
+      },
+    ],
+    usages: [],
+  });
+  assert.equal(obs.job_counts.total_jobs, 3);
+  assert.equal(obs.job_counts.authorized_jobs, 2);
+  assert.equal(obs.job_counts.observed_group_jobs, 1);
+});

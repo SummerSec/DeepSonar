@@ -3673,7 +3673,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/runtime-images/tools/observability",
     summary: "查询镜像各版本工具清单与单工具直接调用观测（#1957）",
-    description: "严格只读；按镜像版本区分当前可信版本与历史版本，区分 observed_used / no_direct_usage_observed / partial_no_usage_observed / uncollected / no_runs 五态，未知数值返回 null 而非 0。项目限定 actor 仅返回自身项目统计。",
+    description: "严格只读；默认仅返回当前最新可信版本，查询历史非当前可信版本需显式传 include_historical=true 或指定 version_id。区分 observed_used / no_direct_usage_observed / partial_no_usage_observed / uncollected / no_runs 五态，未知数值返回 null 而非 0。项目限定 actor 仅返回自身项目统计。",
     scope: "images:read",
     tags: ["Runtime Images"],
   },

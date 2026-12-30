@@ -188,6 +188,31 @@ export function parseTableManifest(sql: string): TableManifest {
   return manifest;
 }
 
+/** Extract stored generated columns (`GENERATED ALWAYS AS (...)`, excluding IDENTITY). */
+export function parseGeneratedColumns(sql: string): TableManifest {
+  const generated: TableManifest = new Map();
+  const tablePattern =
+    /(^|\n)\s*CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+(?:(?:"?public"?)\.)?((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))\s*\(/gim;
+  for (const match of sql.matchAll(tablePattern)) {
+    const tableName = unquoteIdentifier(match[2]);
+    const opening = (match.index ?? 0) + match[0].lastIndexOf("(");
+    const closing = findClosingParen(sql, opening);
+    const columns = new Set<string>();
+    for (const definition of splitTopLevel(sql.slice(opening + 1, closing))) {
+      const trimmed = definition
+        .replace(/^(?:\s*(?:--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/))+/, "")
+        .trim();
+      if (!trimmed || /^(CONSTRAINT|PRIMARY|UNIQUE|FOREIGN|CHECK|EXCLUDE)\b/i.test(trimmed)) continue;
+      const columnMatch = /^("[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s+/u.exec(trimmed);
+      if (columnMatch && /\bGENERATED\s+ALWAYS\s+AS\s*\(/i.test(trimmed)) {
+        columns.add(unquoteIdentifier(columnMatch[1]));
+      }
+    }
+    if (columns.size > 0) generated.set(tableName, columns);
+  }
+  return generated;
+}
+
 function formatManifest(manifest: TableManifest): string {
   return [...manifest.entries()]
     .sort(([left], [right]) => left.localeCompare(right))

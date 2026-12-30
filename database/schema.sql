@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 114);
+INSERT INTO schema_meta (id, version) VALUES ('global', 115);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -64,6 +64,68 @@ CREATE UNIQUE INDEX canvases_trigger_uniq
   WHERE trigger_event_id IS NOT NULL;
 CREATE INDEX canvases_project_idx ON canvases (project_id, status, created_at DESC);
 
+-- #2008: 行内提取技能观测所需的轻量元数据，避免聚合查询解压 TOAST 中的 agent_snapshot_json。
+CREATE OR REPLACE FUNCTION deepsonar_job_skill_observability_meta(p_snapshot jsonb) RETURNS jsonb AS $$
+DECLARE
+  v_authorized boolean := false;
+  v_project_skill_count int := 0;
+  v_external_module_count int := 0;
+  v_catalog_hash text := NULL;
+  v_platform_version text := NULL;
+  v_scheduler_version text := NULL;
+BEGIN
+  IF p_snapshot IS NULL OR jsonb_typeof(p_snapshot) <> 'object' THEN
+    RETURN jsonb_build_object(
+      'authorized', false,
+      'project_skill_count', 0,
+      'external_module_count', 0
+    );
+  END IF;
+
+  IF jsonb_typeof(p_snapshot->'platform_tools') = 'array' THEN
+    v_authorized :=
+      (p_snapshot->'platform_tools' ? 'pull_skill')
+      AND (
+        (p_snapshot->'platform_tools' ? 'search_skills')
+        OR (p_snapshot->'platform_tools' ? 'list_available_skills')
+      );
+  END IF;
+
+  IF jsonb_typeof(p_snapshot->'project_knowledge_catalog') = 'object'
+     AND jsonb_typeof(p_snapshot->'project_knowledge_catalog'->'entries') = 'array' THEN
+    SELECT COALESCE(count(*), 0)::int
+    INTO v_project_skill_count
+    FROM jsonb_array_elements(p_snapshot->'project_knowledge_catalog'->'entries') AS entry
+    WHERE jsonb_typeof(entry) = 'object'
+      AND entry->>'kind' = 'skill';
+  END IF;
+
+  IF jsonb_typeof(p_snapshot->'job_skill_catalog') = 'object' THEN
+    v_catalog_hash := p_snapshot->'job_skill_catalog'->>'catalog_hash';
+    IF jsonb_typeof(p_snapshot->'job_skill_catalog'->'sources') = 'array' THEN
+      SELECT LEAST(COALESCE(sum((src->>'module_count')::bigint), 0), 2147483647)::int
+      INTO v_external_module_count
+      FROM jsonb_array_elements(p_snapshot->'job_skill_catalog'->'sources') AS src
+      WHERE jsonb_typeof(src) = 'object'
+        AND jsonb_typeof(src->'module_count') IN ('number', 'string')
+        AND (src->>'module_count') ~ '^[1-9][0-9]{0,8}$';
+    END IF;
+  END IF;
+
+  v_platform_version := p_snapshot->>'platform_version';
+  v_scheduler_version := p_snapshot->>'scheduler_version';
+
+  RETURN jsonb_strip_nulls(jsonb_build_object(
+    'authorized', v_authorized,
+    'project_skill_count', v_project_skill_count,
+    'external_module_count', v_external_module_count,
+    'catalog_hash', v_catalog_hash,
+    'platform_version', v_platform_version,
+    'scheduler_version', v_scheduler_version
+  ));
+END;
+$$ LANGUAGE plpgsql IMMUTABLE;
+
 CREATE TABLE jobs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   project_id uuid NOT NULL REFERENCES projects(id),
@@ -77,6 +139,10 @@ CREATE TABLE jobs (
   priority int NOT NULL DEFAULT 0,
   payload_json jsonb NOT NULL DEFAULT '{}',
   agent_snapshot_json jsonb NOT NULL,
+  runtime_image_version_id text
+    GENERATED ALWAYS AS (agent_snapshot_json #>> '{runtime_image,runtime_image_version_id}') STORED,
+  skill_observability_meta_json jsonb
+    GENERATED ALWAYS AS (deepsonar_job_skill_observability_meta(agent_snapshot_json)) STORED,
   sandbox_id text,
   lease_expires_at timestamptz,
   heartbeat_at timestamptz,
@@ -120,6 +186,9 @@ CREATE UNIQUE INDEX jobs_one_active_verify_per_finding
     AND finding_id IS NOT NULL
     AND status IN ('pending','claimed','provisioning','running','waiting_human');
 CREATE INDEX jobs_finding_idx ON jobs (finding_id) WHERE finding_id IS NOT NULL;
+CREATE INDEX jobs_runtime_image_version_idx
+  ON jobs (runtime_image_version_id, project_id)
+  WHERE runtime_image_version_id IS NOT NULL;
 
 -- 调度器拥有的单次 Job 执行程序计数器。
 -- Job 仍是宏观生命周期权威；此行只解释当前执行位置，Agent 不能写入。

@@ -121,8 +121,6 @@ export function RuntimeImageToolsObservabilityPanel({
       projectId,
       imageKey: imageKey || undefined,
       versionId: versionId || undefined,
-      status: statusFilter || undefined,
-      search: search.trim() || undefined,
       includeHistorical,
       signal: controller.signal,
     })
@@ -151,7 +149,7 @@ export function RuntimeImageToolsObservabilityPanel({
     return () => {
       controller.abort();
     };
-  }, [fetcher, imageKey, versionId, statusFilter, search, includeHistorical, projectId, refreshTick]);
+  }, [fetcher, imageKey, versionId, includeHistorical, projectId, refreshTick]);
 
   const availableVersions = useMemo(() => {
     const list = data?.versions ?? [];
@@ -173,7 +171,18 @@ export function RuntimeImageToolsObservabilityPanel({
   }, [imageOptions, data?.versions]);
 
   const summary = data?.summary ?? null;
-  const items: RuntimeImageToolObservationEntry[] = data?.items ?? [];
+  const items = useMemo<RuntimeImageToolObservationEntry[]>(() => {
+    const raw = data?.items ?? [];
+    const q = search.trim().toLowerCase();
+    return raw.filter((item) => {
+      if (statusFilter && item.observation_status !== statusFilter) return false;
+      if (q) {
+        const hay = `${item.image_key} ${item.image_name} ${item.version} ${item.tool_name} ${item.source ?? ""} ${(item.capabilities ?? []).join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [data?.items, statusFilter, search]);
 
   return (
     <div className="space-y-4">
@@ -257,7 +266,18 @@ export function RuntimeImageToolsObservabilityPanel({
               <input
                 type="checkbox"
                 checked={includeHistorical}
-                onChange={(event) => setIncludeHistorical(event.target.checked)}
+                onChange={(event) => {
+                  const next = event.target.checked;
+                  setIncludeHistorical(next);
+                  if (!next && versionId) {
+                    const selected = (data?.versions ?? []).find(
+                      (version) => version.runtime_image_version_id === versionId,
+                    );
+                    if (!selected || !selected.is_current_latest_trusted) {
+                      setVersionId("");
+                    }
+                  }
+                }}
               />
               <span>包含历史非当前可信版本</span>
             </label>

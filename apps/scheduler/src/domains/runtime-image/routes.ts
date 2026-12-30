@@ -1014,19 +1014,22 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
       FROM jobs j
       JOIN projects p ON p.id = j.project_id
       LEFT JOIN canvases c ON c.id = j.canvas_id
-      WHERE j.agent_snapshot_json #>> '{runtime_image,runtime_image_version_id}' = ${id}
+      WHERE j.runtime_image_version_id IS NOT NULL
+        AND j.runtime_image_version_id = ${id}
         AND (${actorProjectId}::uuid IS NULL OR j.project_id = ${actorProjectId})
       ORDER BY j.created_at DESC LIMIT 1000`;
     const projects = await sql`
       SELECT DISTINCT p.id, p.name
       FROM jobs j JOIN projects p ON p.id = j.project_id
-      WHERE j.agent_snapshot_json #>> '{runtime_image,runtime_image_version_id}' = ${id}
+      WHERE j.runtime_image_version_id IS NOT NULL
+        AND j.runtime_image_version_id = ${id}
         AND (${actorProjectId}::uuid IS NULL OR j.project_id = ${actorProjectId})
       ORDER BY p.name`;
     const findings = await sql`
       SELECT f.id, f.project_id, j.canvas_id, f.job_id, f.title, f.severity, f.verify_status, f.created_at
       FROM findings f JOIN jobs j ON j.id = f.job_id
-      WHERE j.agent_snapshot_json #>> '{runtime_image,runtime_image_version_id}' = ${id}
+      WHERE j.runtime_image_version_id IS NOT NULL
+        AND j.runtime_image_version_id = ${id}
         AND (${actorProjectId}::uuid IS NULL OR f.project_id = ${actorProjectId})
       ORDER BY f.created_at DESC LIMIT 1000`;
     return { version_id: id, projects, jobs, findings };

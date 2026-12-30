@@ -48,7 +48,7 @@ Dashboard 汇总 `totals` 契约区分（#1995）：`GET /dashboard/overview` �
 
 - **Control API（非阻塞）**：`submit_runtime_tool_request` 允许业务与协调角色提交镜像工具需求（`tool_name`、`tool_kind`、可选 `target_image_key`、`reason`、可选 `suggested_source`）。参数可修正错误返回 `ControlInputError` / `RepairFeedback`，单次拒绝不中断主任务；按 `(target_image_key, normalized_tool_key)` 自动归并，按 `(request_id, job_id)` 去重认同。
 - **管理端查询（`images:read`，项目级 token 强制隔离本项目）**：
-  - `GET /runtime-images/tools/observability`：支持 `project_id`、`image_key`、`version_id`、`status`、`search`、`include_historical`；返回五态观测状态，`uncollected` 与 `no_runs` 的统计值为 `null`。
+  - `GET /runtime-images/tools/observability`：支持 `project_id`、`image_key`、`version_id`、`status`、`search`、`include_historical`；默认严格仅返回当前最新可信版本，查询历史非当前可信版本需显式传 `include_historical=true` 或指定 `version_id`（#2008）；返回五态观测状态，`uncollected` 与 `no_runs` 的统计值为 `null`。
   - `GET /runtime-images/tool-requests`：支持 `project_id`、`target_image_key`、`status`、`tool_kind`、`search`、`sort`（`jobs` / `projects` / `newest`）；跨项目私有理由、`job_id` 与 `project_id` 对项目级主体不可见。
 - **管理端写入（拒绝项目级 token）**：
   - `POST /runtime-images/tool-requests`（`images:manage`）：维护者提报或自动归并工具需求。
