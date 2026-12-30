@@ -81,12 +81,14 @@ class KernelTests(unittest.TestCase):
             support.runtime_config(original + "\n[other]\ndisable_ipv6 = true\n")
         with patch.object(support, "ipv4_only", return_value=False), \
                 patch.object(support, "install_put_archive_shim") as install_shim, \
+                patch.object(support, "install_kill_exited_shim") as install_kill_shim, \
                 patch.object(support.runpy, "run_path") as run_path, \
                 patch.object(support.sys, "argv", ["original"]):
             config = support.prepare_server_config()
             self.assertEqual(config, support.CONFIG)
             support.launch_server(config)
             install_shim.assert_called_once_with()
+            install_kill_shim.assert_called_once_with()
             self.assertEqual(support.sys.argv, [support.SERVER, "--config", str(support.CONFIG)])
             run_path.assert_called_once_with(support.SERVER, run_name="__main__")
 
@@ -405,6 +407,125 @@ class TarTrimShimTests(unittest.TestCase):
         trimmed_4096 = support.trim_tar_padding(two_dir_1536)
         self.assertEqual(len(trimmed_4096), 4096)
         self.assertTrue(write_to_4096_pipe(trimmed_4096))
+
+
+class KillExitedShimTests(unittest.TestCase):
+    class FakeAPIError(Exception):
+        def __init__(self, message, status_code=None):
+            super().__init__(message)
+            self.status_code = status_code
+
+    @classmethod
+    def _fake_docker_modules(cls, mixin_cls):
+        docker_mod = types.ModuleType("docker")
+        api_mod = types.ModuleType("docker.api")
+        container_mod = types.ModuleType("docker.api.container")
+        errors_mod = types.ModuleType("docker.errors")
+        container_mod.ContainerApiMixin = mixin_cls
+        errors_mod.APIError = cls.FakeAPIError
+        api_mod.container = container_mod
+        docker_mod.api = api_mod
+        docker_mod.errors = errors_mod
+        return {
+            "docker": docker_mod,
+            "docker.api": api_mod,
+            "docker.api.container": container_mod,
+            "docker.errors": errors_mod,
+        }
+
+    def test_shim_idempotent_and_missing_import_safe(self):
+        class FakeMixin:
+            def kill(self, container, signal=None):
+                return ("killed", container, signal)
+
+        with patch.dict(sys.modules, self._fake_docker_modules(FakeMixin)):
+            self.assertTrue(support.install_kill_exited_shim())
+            wrapped = FakeMixin.kill
+            self.assertFalse(support.install_kill_exited_shim())
+            self.assertIs(FakeMixin.kill, wrapped)
+            self.assertEqual(FakeMixin().kill("cid", signal="SIGKILL"), ("killed", "cid", "SIGKILL"))
+
+        class NoKillMixin:
+            pass
+
+        with patch.dict(sys.modules, self._fake_docker_modules(NoKillMixin)):
+            self.assertFalse(support.install_kill_exited_shim())
+
+        with patch.dict(sys.modules, {"docker": None, "docker.api": None, "docker.api.container": None, "docker.errors": None}):
+            self.assertFalse(support.install_kill_exited_shim())
+
+    def test_explicit_stopped_states_return_none_and_delete_flow_continues(self):
+        for state in ("exited", "stopped", "created"):
+            msg = (
+                '409 Client Error for http+docker://localhost/v1.41/containers/abc/kill: '
+                f'Conflict ("can only kill running containers. abc is in state {state}: container state improper")'
+            )
+            removed = []
+
+            class FakeMixin:
+                def kill(self, _container):
+                    raise KillExitedShimTests.FakeAPIError(msg, status_code=409)
+
+                def remove_container(self, container, force=False):
+                    removed.append((container, force))
+
+            with patch.dict(sys.modules, self._fake_docker_modules(FakeMixin)):
+                self.assertTrue(support.install_kill_exited_shim())
+                client = FakeMixin()
+                self.assertIsNone(client.kill("abc"))
+                client.remove_container("abc", force=True)
+                self.assertEqual(removed, [("abc", True)])
+
+    def test_case_insensitive_explicit_state_without_suffix_returns_none(self):
+        class FakeMixin:
+            def kill(self, _container):
+                raise KillExitedShimTests.FakeAPIError(
+                    "CAN ONLY KILL RUNNING CONTAINERS. abc IS IN STATE EXITED",
+                    status_code=409,
+                )
+
+        with patch.dict(sys.modules, self._fake_docker_modules(FakeMixin)):
+            self.assertTrue(support.install_kill_exited_shim())
+            self.assertIsNone(FakeMixin().kill("abc"))
+
+    def test_generic_suffix_paused_unknown_409_500_and_non_api_error_reraise(self):
+        cases = [
+            # Generic suffix only (Barry04 review counterexample)
+            (self.FakeAPIError("can only kill running containers: container state improper", status_code=409), "container state improper"),
+            (self.FakeAPIError("container state improper", status_code=409), "container state improper"),
+            # Explicitly disallowed or unknown states
+            (self.FakeAPIError("can only kill running containers. abc is in state paused: container state improper", status_code=409), "paused"),
+            (self.FakeAPIError("can only kill running containers. abc is in state restarting: container state improper", status_code=409), "restarting"),
+            (self.FakeAPIError("can only kill running containers. abc is in state exited_extra: container state improper", status_code=409), "exited_extra"),
+            # Missing required prefix
+            (self.FakeAPIError("abc is in state exited: container state improper", status_code=409), "is in state exited"),
+            # Unrelated 409 / 500
+            (self.FakeAPIError("conflict: volume still attached", status_code=409), "volume still attached"),
+            (self.FakeAPIError("can only kill running containers. abc is in state exited: container state improper", status_code=500), "is in state exited"),
+            # Non-APIError even if attributes resemble 409 conflict
+            (type("OtherError", (RuntimeError,), {"status_code": 409})(
+                "can only kill running containers. abc is in state exited: container state improper"
+            ), "is in state exited"),
+        ]
+
+        for exc, pattern in cases:
+            with self.subTest(exc=repr(exc)):
+                removed = []
+
+                class FakeMixin:
+                    def kill(self, _container):
+                        raise exc
+
+                    def remove_container(self, container, force=False):
+                        removed.append((container, force))
+
+                with patch.dict(sys.modules, self._fake_docker_modules(FakeMixin)):
+                    self.assertTrue(support.install_kill_exited_shim())
+                    client = FakeMixin()
+                    with self.assertRaisesRegex(type(exc), pattern):
+                        client.kill("abc")
+                        client.remove_container("abc", force=True)
+                    self.assertEqual(removed, [])
 
 
 if __name__ == "__main__":
