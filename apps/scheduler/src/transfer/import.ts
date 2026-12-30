@@ -60,6 +60,7 @@ function sanitizeImportedTarget(target: unknown): Record<string, unknown> {
 
 function analyzeFrozenCatalogPackRows(rows: Record<string, unknown>[]) {
   const validByRev = new Map<string, { items: Array<Record<string, unknown>>; contentHash: string }>();
+  const seenCountByRev = new Map<string, number>();
   const rejectedRevs = new Set<string>();
   const conflictingRevs = new Set<string>();
   let missingRevCount = 0;
@@ -69,13 +70,16 @@ function analyzeFrozenCatalogPackRows(rows: Record<string, unknown>[]) {
       missingRevCount += 1;
       continue;
     }
-    if (rejectedRevs.has(rev)) continue;
+    const nextCount = (seenCountByRev.get(rev) ?? 0) + 1;
+    seenCountByRev.set(rev, nextCount);
+    if (rejectedRevs.has(rev)) {
+      if (nextCount >= 2) conflictingRevs.add(rev);
+      continue;
+    }
     const checked = sanitizeFrozenSharedAssetCatalogItemsStrict(row.items_json, row.item_count);
     if (!checked.valid) {
-      if (validByRev.has(rev)) {
-        validByRev.delete(rev);
-        conflictingRevs.add(rev);
-      }
+      if (validByRev.has(rev)) validByRev.delete(rev);
+      if (nextCount >= 2) conflictingRevs.add(rev);
       rejectedRevs.add(rev);
       continue;
     }
