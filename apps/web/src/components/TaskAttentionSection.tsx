@@ -89,7 +89,12 @@ export function TaskAttentionSection({
                   <>
                     {" · "}
                     <span className="attn-summary-muted">
-                      已收敛 <strong>{partition.foldedCount}</strong> 项
+                      已折叠 <strong>{partition.foldedCount}</strong> 项
+                      {partition.recentPendingOnly.length > 0 && (
+                        <>
+                          （含待验证 <strong>{partition.recentPendingOnly.length}</strong> 项）
+                        </>
+                      )}
                     </span>
                   </>
                 )}
@@ -110,7 +115,7 @@ export function TaskAttentionSection({
           ) : (
             <EmptyState
               title="当前没有需要重点关注的任务"
-              hint={`已收敛 ${partition.foldedCount} 项低优先级或历史任务${details.length > 0 ? `（${details.join(" · ")}）` : ""}。`}
+              hint={`已折叠 ${partition.foldedCount} 项低优先级或历史任务${details.length > 0 ? `（${details.join(" · ")}）` : ""}。`}
               action={<SecondaryButton type="button" onClick={onExpandAll}>查看全部任务</SecondaryButton>}
             />
           )}
