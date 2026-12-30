@@ -239,6 +239,7 @@ export interface EventIngestionSideEffectPorts {
       isolatedMakerJobIds?: readonly string[];
       sharedAssetInputs?: ReadonlyArray<{ version_id: string; content_sha256: string; source?: "explicit_user_input" | "contract_required" }>;
       preserveFrozenInputs?: boolean;
+      canvasId?: string | null;
     },
   ) => Promise<AgentRuntimeSnapshot>;
   recordJobSharedAssets: (
@@ -249,6 +250,17 @@ export interface EventIngestionSideEffectPorts {
       readonly isolationMode?: SharedAssetIsolationMode | null;
       readonly maxScopeCandidates?: number;
     },
+  ) => Promise<void>;
+  recordSnapshotSharedAssets?: (
+    tx: EventIngestionTransaction,
+    jobId: string,
+    snapshot: {
+      readonly shared_assets?: SharedAssetSelection[];
+      readonly shared_assets_catalog_ref?: string | null;
+      readonly shared_assets_isolation_mode?: SharedAssetIsolationMode | null;
+      readonly shared_assets_policy?: import("@deepsonar/shared-types").FrozenSharedAssetsPolicy | null;
+    },
+    options?: { readonly maxScopeCandidates?: number },
   ) => Promise<void>;
   fixedPriorityForJob: (input: { type: string; purpose?: SchedulingPurpose }) => number;
   insertEdgeIfAbsent: (
@@ -1056,6 +1068,7 @@ export function createEventIngestionSideEffectApplication(
             piExtensionIds: Array.isArray(intent.pi_extension_ids) ? intent.pi_extension_ids : null,
             isVerificationReview: isVerifyReview,
             isGoalReview: Boolean(intent.goal_review),
+            canvasId,
             ...(intentGoalReviewMakerIds.length > 0 ? { isolatedMakerJobIds: intentGoalReviewMakerIds } : {}),
             ...(workerSharedAssetInputs ? { sharedAssetInputs: workerSharedAssetInputs, preserveFrozenInputs: true } : {}),
           },
@@ -1211,9 +1224,13 @@ export function createEventIngestionSideEffectApplication(
       })}
       RETURNING id`;
     if (!roleJob) throw new Error("Hub Intent materialization did not create a Job");
-    await ports.recordJobSharedAssets(tx, roleJob.id as string, snapshot.shared_assets ?? [], {
-      isolationMode: snapshot.shared_assets_policy?.isolation_mode ?? snapshot.shared_assets_isolation_mode ?? null,
-    });
+    if (ports.recordSnapshotSharedAssets) {
+      await ports.recordSnapshotSharedAssets(tx, roleJob.id as string, snapshot);
+    } else {
+      await ports.recordJobSharedAssets(tx, roleJob.id as string, snapshot.shared_assets ?? [], {
+        isolationMode: snapshot.shared_assets_policy?.isolation_mode ?? snapshot.shared_assets_isolation_mode ?? null,
+      });
+    }
     if (snapshot.workspace_snapshots?.length) {
       await recordJobWorkspaceSnapshots(tx as unknown as typeof sql, roleJob.id as string, snapshot.workspace_snapshots);
     }

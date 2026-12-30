@@ -291,6 +291,7 @@ export async function resolveCurrentSnapshotForExistingJob(
         explicitlyAssociatedVersionIds: rerunAssetOptions.explicitlyAssociatedVersionIds,
         isolatedMakerJobIds: rerunAssetOptions.isolatedMakerJobIds,
         knowledgeAssignment: (objectValue(job.agent_snapshot_json).knowledge_assignment as KnowledgeJobAssignment | undefined) ?? null,
+        canvasId: job.canvas_id ? String(job.canvas_id) : null,
       },
     ),
   );

@@ -1446,6 +1446,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
             {
               runtimeProfile: (retryTarget.runtime_profile ?? null) as RuntimeProfileOverridePayload | null,
               sharedAssetInputs: retrySharedAssetInputs,
+              canvasId,
             },
           ),
         ),

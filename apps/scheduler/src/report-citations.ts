@@ -2,7 +2,7 @@ import type { ReportCitations } from "@deepsonar/shared-types";
 import { ControlInputError } from "./control-input.js";
 import type { sql } from "./db.js";
 import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
-import type { SharedAssetSelection } from "./domains/shared-assets/index.js";
+import { hydrateSnapshotSharedAssets, type SharedAssetSelection } from "./domains/shared-assets/index.js";
 import { SHARED_ASSET_DELIVER_EFFECT_KIND } from "./domains/shared-assets/on-demand-delivery.js";
 import { readFrozenReportInput } from "./report-input.js";
 
@@ -209,6 +209,14 @@ export function alignReportSnapshotInitialDelivery(
   return {
     ...snapshot,
     shared_assets: alignedAssets,
+    ...(snapshot.shared_assets_catalog_summary
+      ? {
+          shared_assets_catalog_summary: {
+            ...snapshot.shared_assets_catalog_summary,
+            initial_delivery_count: alignedIds.length,
+          },
+        }
+      : {}),
     ...(snapshot.shared_assets_policy
       ? {
           shared_assets_policy: {
@@ -254,7 +262,11 @@ export async function resolveReportCitations(
       invalid(`assets[${i}] 不在本版冻结来源中或校验值不符。请按 shared_asset_sources 成对填写 version_id 和 content_sha256，无引用时省略 report_citations。`);
     }
   }
-  const selected = (job.agent_snapshot_json as { shared_assets?: SharedAssetSelection[] }).shared_assets ?? [];
+  const selected = await hydrateSnapshotSharedAssets(
+    db,
+    String(job.project_id),
+    job.agent_snapshot_json as { shared_assets?: SharedAssetSelection[]; shared_assets_catalog_ref?: string | null },
+  ) as SharedAssetSelection[];
   const resolvedAttemptId = attemptId
     ?? (await db`SELECT id FROM job_attempts WHERE job_id=${jobId} ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, attempt_no DESC LIMIT 1`)[0]?.id as string | undefined;
   if (!resolvedAttemptId) invalid("当前报告作业缺少活动或历史 Attempt 交付证据，禁止提交 report_citations。");

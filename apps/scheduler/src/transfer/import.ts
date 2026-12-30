@@ -38,7 +38,7 @@ import {
   type OpenedPack,
 } from "./pack.js";
 import { CONFIG_MODULES, MODULE_DEPS, isConfigOnly, type ModuleKey } from "./modules.js";
-import { archiveJobStatus, assertProjectRoleIdentityAbsent, parseTransferredDshTaskMode } from "./sanitize.js";
+import { archiveJobStatus, assertProjectRoleIdentityAbsent, parseTransferredDshTaskMode, sanitizeFrozenSharedAssetCatalogItems } from "./sanitize.js";
 
 function sanitizeImportedProjectConfig(cfg: Record<string, unknown>): Record<string, unknown> {
   const next = { ...cfg };
@@ -608,8 +608,23 @@ async function importTasks(
       })}`;
   }
 
+  // 导入外置共享资产冻结目录（仅作为历史范围证据，绝不写入目标活跃 shared_assets）。
+  const frozenCatalogRows = readJsonl(pack.files, "data/shared_asset_frozen_catalogs.jsonl");
+  const importedCatalogRefs = new Set<string>();
+  for (const row of frozenCatalogRows) {
+    const rev = typeof row.selection_revision === "string" ? row.selection_revision.trim() : "";
+    if (!rev) continue;
+    const items = sanitizeFrozenSharedAssetCatalogItems(row.items_json);
+    await tx`
+      INSERT INTO shared_asset_frozen_catalogs (project_id, selection_revision, item_count, items_json)
+      VALUES (${projectId}, ${rev}, ${items.length}, ${tx.json(items as never)})
+      ON CONFLICT (project_id, selection_revision) DO NOTHING`;
+    importedCatalogRefs.add(rev);
+  }
+
   // jobs 阶段 1：无 parent/finding
   const jobs = readJsonl(pack.files, "data/jobs.jsonl");
+  let unavailableCatalogJobs = 0;
   for (const j of jobs) {
     const newId = randomUUID();
     id_map.jobs[String(j.source_id)] = newId;
@@ -625,6 +640,13 @@ async function importTasks(
     // Imported historical snapshots are not a Scheduler-owned creation declaration.
     const { job_replay_policy: _importedReplayPolicy, ...importedSnapshot } =
       ((j.agent_snapshot_json as Record<string, unknown>) ?? { name: j.type, agent_cli: "pi" });
+    const importedCatalogRef = typeof importedSnapshot.shared_assets_catalog_ref === "string"
+      ? importedSnapshot.shared_assets_catalog_ref.trim()
+      : null;
+    if (importedCatalogRef && !importedCatalogRefs.has(importedCatalogRef)) {
+      importedSnapshot.shared_assets_catalog_resolution = "unavailable";
+      unavailableCatalogJobs += 1;
+    }
     // agent_snapshot_json 必填
     const snap = await freezeAgentSnapshotNetworkPolicy(
       tx as unknown as typeof sql,
@@ -777,5 +799,8 @@ async function importTasks(
         warnSwallowedError("transfer-import", "insert_imported_event", err, { jobId });
       }
     }
+  }
+  if (unavailableCatalogJobs > 0) {
+    warnings.push(`${unavailableCatalogJobs} 个导入作业的外置共享资产冻结目录缺失，已标记为 unavailable，未改写历史数量`);
   }
 }

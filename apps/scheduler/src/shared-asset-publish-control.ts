@@ -2,11 +2,21 @@ import { PublishSharedAssetPayload } from "@deepsonar/shared-types";
 import { config } from "./config.js";
 import { ControlInputError, controlInputCodeForOperation } from "./control-input.js";
 import { sql } from "./db.js";
-import { createSharedAsset, normalizeAssetKey } from "./domains/shared-assets/index.js";
+import {
+  createSharedAsset,
+  deriveContextDomainTags,
+  normalizeAssetKey,
+} from "./domains/shared-assets/index.js";
 import { controlInputDigest } from "./domains/event-ingestion/control-receipt.js";
 import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
 
-type PublishedIdentity = { asset: { id: string }; version: { id: string; content_sha256: string } };
+type PublishedIdentity = {
+  asset: { id: string };
+  version: { id: string; content_sha256: string };
+  lifecycle?: string;
+  artifact_role?: string;
+  domain_tags?: string[];
+};
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function reject(code: string, message: string) {
@@ -31,6 +41,9 @@ function unknownPublication() {
  */
 export function createSharedAssetPublisher(scope: {
   jobId: string; attemptId: string; projectId: string; sandboxId: string | null; findingId: string | null;
+  canvasId?: string | null;
+  targetJson?: unknown;
+  runtimeImageKey?: string | null;
   assertCanPublish: (jobId: string, sandboxId: string | null) => Promise<void>;
   sourceReadError: (error: unknown) => ControlInputError;
   classifyError: (error: unknown) => ControlInputError | null;
@@ -82,11 +95,20 @@ export function createSharedAssetPublisher(scope: {
         const mergedLabels = proposal.summary
           ? { ...(proposal.labels ?? {}), summary: proposal.summary }
           : proposal.labels;
+        const domainTags = deriveContextDomainTags({
+          explicitTags: proposal.tags,
+          targetJson: scope.targetJson,
+          runtimeImageKey: scope.runtimeImageKey,
+        });
         const created = await createSharedAsset({
           scope: proposal.scope, projectId: scope.projectId,
           findingId: proposal.scope === "finding" ? scope.findingId : null,
           key: assetKey, contentType: proposal.content_type, bytes, origin: "agent",
           actor: `job:${scope.jobId}`, jobId: scope.jobId, labels: mergedLabels,
+          lifecycle: proposal.lifecycle,
+          sourceCanvasId: scope.canvasId ?? null,
+          artifactRole: proposal.role,
+          domainTags,
           attemptId: scope.attemptId, sandboxId,
         });
         // Whitelist actual persistence fields. Neither numeric current_version
@@ -94,7 +116,13 @@ export function createSharedAssetPublisher(scope: {
         const { id, version_id, content_sha256 } = created;
         if (typeof id !== "string" || !UUID.test(id) || typeof version_id !== "string" || !UUID.test(version_id)
           || typeof content_sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(content_sha256)) throw unknownPublication();
-        return { asset: { id }, version: { id: version_id, content_sha256 } };
+        return {
+          asset: { id },
+          version: { id: version_id, content_sha256 },
+          ...(typeof created.lifecycle === "string" ? { lifecycle: created.lifecycle } : {}),
+          ...(typeof created.artifact_role === "string" ? { artifact_role: created.artifact_role } : {}),
+          ...(Array.isArray(created.domain_tags_json) ? { domain_tags: created.domain_tags_json as string[] } : {}),
+        };
       } catch (error) {
         if (error instanceof PlatformRuntimeHandlerError) {
           if (error.rejection?.category === "unknown_external_effect") state.unknown = true;

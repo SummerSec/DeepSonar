@@ -70,6 +70,7 @@ export interface HubOrchestrationPorts {
     projectId: string,
     type: string,
     findingIds?: string[],
+    options?: { canvasId?: string | null },
   ) => Promise<unknown>;
   recordJobSharedAssets: (
     tx: HubOrchestrationTransaction,

@@ -34,6 +34,7 @@ import type {
   SharedAssetSelection,
 } from "./application.js";
 import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
+import { buildCompactSnapshotSharedAssets, hydrateSnapshotSharedAssets, SharedAssetFrozenCatalogUnavailableError, upsertSharedAssetFrozenCatalog } from "./frozen-catalog-store.js";
 import { SELECTION_POLICY_VERSION } from "./selection-policy.js";
 import { recordSharedAssetUsage } from "./usage-retention.js";
 
@@ -235,14 +236,14 @@ export function canSnapshotRequestSharedAssets(
 export function shouldExposeSharedAssetPromptHint(
   snapshot: Pick<
     AgentRuntimeSnapshot,
-    "role_kind" | "name" | "platform_tools" | "knowledge_assignment" | "shared_assets_isolation_mode" | "shared_assets_policy" | "shared_assets"
+    "role_kind" | "name" | "platform_tools" | "knowledge_assignment" | "shared_assets_isolation_mode" | "shared_assets_policy" | "shared_assets" | "shared_assets_catalog_summary"
   >,
   jobType?: string | null,
 ): boolean {
   const mode = resolveSnapshotSharedAssetIsolationMode(snapshot, jobType);
   if (mode === "knowledge_isolated" || mode === "trial_arm_asset_free" || mode === "system_asset_free") return false;
   if (snapshot.shared_assets_policy?.expose_prompt_hint === false) return false;
-  return (snapshot.shared_assets?.length ?? 0) > 0;
+  return (snapshot.shared_assets_catalog_summary?.total_count ?? snapshot.shared_assets?.length ?? 0) > 0;
 }
 
 /** 从固定挂载路径提取并校验发布子树相对路径，拒绝穿越与保留清单冲突。 */
@@ -543,6 +544,7 @@ export async function freezeVerifySharedAssetSnapshot(
   db: typeof sql,
   snapshot: AgentRuntimeSnapshot,
   input: {
+    projectId: string;
     findingId: string;
     subjectArtifactRefs: ReadonlyArray<{ uri: string; sha256?: string }>;
     evidence: { review?: ReadonlyArray<Record<string, unknown>>; test?: ReadonlyArray<Record<string, unknown>> };
@@ -567,12 +569,24 @@ export async function freezeVerifySharedAssetSnapshot(
       }
     }
   }
-  return applyIndependentVerifySharedAssetPolicy(snapshot, {
+  const hydrated = await hydrateSnapshotSharedAssets(db, input.projectId, snapshot) as SharedAssetSelection[];
+  const applied = applyIndependentVerifySharedAssetPolicy({ ...snapshot, shared_assets: hydrated }, {
     findingId: input.findingId,
     artifactRefs,
     observedDigests: approvals.observedDigests,
     approvedVersionIds,
   });
+  const finalAssets = Array.isArray(applied.shared_assets) ? applied.shared_assets : [];
+  if (finalAssets.length > 0 && applied.shared_assets_revision) {
+    await upsertSharedAssetFrozenCatalog(db, input.projectId, applied.shared_assets_revision, finalAssets);
+  }
+  const { compactAssets, catalogRef, catalogSummary } = buildCompactSnapshotSharedAssets(finalAssets, applied.shared_assets_revision ?? "");
+  return {
+    ...applied,
+    shared_assets: compactAssets,
+    shared_assets_catalog_ref: catalogRef,
+    shared_assets_catalog_summary: catalogSummary,
+  };
 }
 
 export function sharedAssetDeliveryEffectId(versionId: string, retrySuffix?: number): string {
@@ -1298,8 +1312,22 @@ export async function executeRequestSharedAsset(deps: {
   }
   const proposal = parsed.data;
 
-  // 第一步：冻结候选清单查找（未命中一律统一脱敏返回，不披露资产是否存在、是否跨项目或是否隔离）。
-  const candidates = Array.isArray(deps.snapshot.shared_assets) ? deps.snapshot.shared_assets : [];
+  // 第一步：冻结候选清单查找（兼容新外置目录与旧内联快照；未命中一律统一脱敏返回）。
+  let candidates: SharedAssetSelection[];
+  try {
+    candidates = await hydrateSnapshotSharedAssets(db, deps.projectId, deps.snapshot) as SharedAssetSelection[];
+  } catch (err) {
+    if (err instanceof SharedAssetFrozenCatalogUnavailableError) {
+      rejectDelivery({
+        statusCode: 503,
+        errorCode: "shared_asset_frozen_catalog_unavailable",
+        message: "本作业的冻结共享资产目录暂不可用，禁止回退读取实时目录。",
+        retryable: true,
+        category: "transient_retryable",
+      });
+    }
+    throw err;
+  }
   const candidate = candidates.find((item) => item.version_id === proposal.version_id);
   if (!candidate) {
     throw new ControlInputError(

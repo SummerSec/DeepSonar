@@ -21,7 +21,7 @@ import {
   patchCanvasConvergence,
   resolveAgentSnapshotForJob,
 } from "./core.js";
-import { defaultSharedAssetDeliveryQuotas, recordSnapshotSharedAssets, resolveExplicitReportSourceContext } from "./domains/shared-assets/index.js";
+import { defaultSharedAssetDeliveryQuotas, hydrateSnapshotSharedAssets, recordSnapshotSharedAssets, resolveExplicitReportSourceContext, type SharedAssetSelection } from "./domains/shared-assets/index.js";
 import { freezeAgentSnapshotNetworkPolicy } from "./domains/role-runtime-snapshot/index.js";
 import { runFindingResearchBestEffort } from "./domains/finding-research/index.js";
 import { careSeverityMeta, evaluateAnalysisCompleteGate, type FindingStatusProblem } from "./verify.js";
@@ -1046,14 +1046,15 @@ export async function maybeDispatchFindingReport(
   const snapshot = await freezeAgentSnapshotNetworkPolicy(
     tx as unknown as typeof sql,
     canvasId,
-    await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report", [findingId], { sharedAssetIsolationMode: "report", explicitlyAssociatedVersionIds: reportSources.explicitlyAssociatedVersionIds }),
+    await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report", [findingId], { sharedAssetIsolationMode: "report", explicitlyAssociatedVersionIds: reportSources.explicitlyAssociatedVersionIds, canvasId }),
   );
   const { snapshotWithKnobs: runtimeSnapshot, knobs } = await freezeJobRuntimeConfiguration(
     // SAFETY: postgres.js transaction handles have the same tagged-template interface.
     tx as unknown as typeof sql, { projectId, type: "report" }, snapshot);
   const input = await buildFindingReportInput(findingId, version, tx as unknown as typeof sql);
   const quotas = defaultSharedAssetDeliveryQuotas();
-  const inputJson = freezeReportSources(input, runtimeSnapshot.shared_assets ?? [], {
+  const reportCandidateAssets = await hydrateSnapshotSharedAssets(tx as unknown as typeof sql, projectId, runtimeSnapshot) as SharedAssetSelection[];
+  const inputJson = freezeReportSources(input, reportCandidateAssets, {
     maxChars: input.input_budget_chars,
     maxFiles: quotas.maxJobDeliveredFiles,
     maxBytes: quotas.maxJobDeliveredBytes,
@@ -1284,7 +1285,7 @@ export async function maybeDispatchReport(
   let reportSources: Awaited<ReturnType<typeof resolveExplicitReportSourceContext>>;
   try {
     reportSources = await resolveExplicitReportSourceContext(tx as unknown as typeof sql, { projectId, canvasId });
-    resolvedSnapshot = await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report", reportSources.findingIds, { sharedAssetIsolationMode: "report", explicitlyAssociatedVersionIds: reportSources.explicitlyAssociatedVersionIds });
+    resolvedSnapshot = await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report", reportSources.findingIds, { sharedAssetIsolationMode: "report", explicitlyAssociatedVersionIds: reportSources.explicitlyAssociatedVersionIds, canvasId });
   } catch (e) {
     if (isRetryableDatabaseConflict(e)) throw e;
     console.warn(`[report] resolve snapshot failed:`, e);
@@ -1300,7 +1301,8 @@ export async function maybeDispatchReport(
     tx as unknown as typeof sql, { projectId, type: "report" }, snapshot);
   const reportInput = await buildReportInput(canvasId, tx as unknown as typeof sql);
   const quotas = defaultSharedAssetDeliveryQuotas();
-  const inputBytes = freezeReportSources(compactTaskReportInputForFreeze(reportInput), runtimeSnapshot.shared_assets ?? [], {
+  const taskReportCandidateAssets = await hydrateSnapshotSharedAssets(tx as unknown as typeof sql, projectId, runtimeSnapshot) as SharedAssetSelection[];
+  const inputBytes = freezeReportSources(compactTaskReportInputForFreeze(reportInput), taskReportCandidateAssets, {
     maxFiles: quotas.maxJobDeliveredFiles,
     maxBytes: quotas.maxJobDeliveredBytes,
     maxFileBytes: quotas.maxFileBytes,

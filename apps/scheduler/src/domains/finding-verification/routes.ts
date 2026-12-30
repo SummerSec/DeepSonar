@@ -449,8 +449,9 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
             ? {
                 sharedAssetIsolationMode: "independent_review",
                 isolatedMakerJobIds: finding.job_id ? [String(finding.job_id)] : undefined,
+                canvasId,
               }
-            : undefined,
+            : { canvasId },
         ),
       );
       try {

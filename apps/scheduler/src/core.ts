@@ -146,6 +146,7 @@ eventIngestionSideEffectApplication = createEventIngestionSideEffectApplication(
   resolveAgentSnapshotForJob: async (tx, projectId, type, findingIds = [], options) =>
     resolveAgentSnapshotForJob(/* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as the target. */ tx as unknown as typeof sql, projectId, type, findingIds, options),
   recordJobSharedAssets: async (tx, jobId, assets, options) => recordJobSharedAssets(/* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql. */ tx as unknown as typeof sql, jobId, assets, options),
+  recordSnapshotSharedAssets: async (tx, jobId, snapshot, options) => recordSnapshotSharedAssets(/* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql. */ tx as unknown as typeof sql, jobId, snapshot, options),
   fixedPriorityForJob,
   insertEdgeIfAbsent: async (tx, canvasId, fromId, toId, edgeType) =>
     insertEdgeIfAbsent(tx as Tx, canvasId, fromId, toId, edgeType),
@@ -1045,6 +1046,7 @@ export async function createJobInTransaction(tx: Tx, input: CreateJobInput, assi
           isGoalReview: Boolean(reviewRequest?.success),
           isolatedMakerJobIds: isolatedMakerJobIds.length > 0 ? isolatedMakerJobIds : undefined,
           knowledgeAssignment: assignment ?? null,
+          canvasId: input.canvasId,
         },
       ),
       {
@@ -1371,8 +1373,8 @@ const hubOrchestrationApplication = createHubOrchestrationApplication(sql, {
   patchCanvasConvergence: async (tx, canvasId, patch) =>
     patchCanvasConvergence(/* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as the target. */ tx as unknown as typeof sql, canvasId, patch),
   careSeverities,
-  resolveAgentSnapshotForJob: async (tx, projectId, type, findingIds = []) => {
-    const resolved = await resolveAgentSnapshotForJob(tx, projectId, type, findingIds);
+  resolveAgentSnapshotForJob: async (tx, projectId, type, findingIds = [], options) => {
+    const resolved = await resolveAgentSnapshotForJob(tx, projectId, type, findingIds, options);
     // The Hub domain inserts in this transaction; freeze through the same creation rule here.
     return (await freezeJobRuntimeConfiguration(tx, { projectId, type }, resolved)).snapshotWithKnobs;
   },
@@ -1890,6 +1892,7 @@ export async function resolveAgentSnapshotForJob(
     isVerificationReview?: boolean;
     isGoalReview?: boolean;
     knowledgeAssignment?: import("@deepsonar/shared-types").KnowledgeJobAssignment | null;
+    canvasId?: string | null;
   },
 ): Promise<AgentRuntimeSnapshot> {
   const snapshot = (await roleRuntimeSnapshotApplication.resolveAgentSnapshotForJob(
@@ -1914,11 +1917,14 @@ export async function resolveAgentSnapshotForJob(
     preserveFrozenInputs: options?.preserveFrozenInputs,
     explicitlyAssociatedVersionIds: options?.explicitlyAssociatedVersionIds,
     isolatedMakerJobIds: options?.isolatedMakerJobIds,
+    canvasId: options?.canvasId ?? null,
   });
   return {
     ...snapshot,
     shared_assets_revision: selection.revision,
-    shared_assets: selection.assets,
+    shared_assets: selection.compactAssets,
+    shared_assets_catalog_ref: selection.catalogRef,
+    shared_assets_catalog_summary: selection.catalogSummary,
     shared_assets_isolation_mode: selection.isolationMode,
     shared_assets_policy: selection.policy,
     project_knowledge_catalog: await freezeProjectKnowledgeCatalog(db, projectId),

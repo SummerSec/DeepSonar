@@ -64,6 +64,7 @@ export function planAttemptSharedAssetsPreparation(
   job?: { type?: string | null; payload_json?: unknown },
 ): AttemptSharedAssetsPreparationPlan {
   const candidates = snapshot.shared_assets ?? [];
+  const totalCandidateCount = snapshot.shared_assets_catalog_summary?.total_count ?? candidates.length;
   const isolationMode = resolveSnapshotSharedAssetIsolationMode(snapshot, job?.type);
   if (
     isolationMode === "knowledge_isolated"
@@ -90,13 +91,13 @@ export function planAttemptSharedAssetsPreparation(
       createVolume: false,
       isolationMode,
       skipReason: "catalog_readonly_no_mount",
-      candidateCount: candidates.length,
+      candidateCount: totalCandidateCount,
       onDemandEnabled: false,
       initialAssets: [],
       catalog: buildJobSharedAssetCatalog({
         revision: snapshot.shared_assets_revision,
         assets: [],
-        candidateCount: candidates.length,
+        candidateCount: totalCandidateCount,
         onDemandEnabled: false,
       }),
     };
@@ -109,39 +110,39 @@ export function planAttemptSharedAssetsPreparation(
       createVolume: false,
       isolationMode,
       skipReason: "report_without_explicit_sources",
-      candidateCount: candidates.length,
+      candidateCount: totalCandidateCount,
       onDemandEnabled: false,
       initialAssets: [],
       catalog: buildJobSharedAssetCatalog({
         revision: snapshot.shared_assets_revision,
         assets: [],
-        candidateCount: candidates.length,
+        candidateCount: totalCandidateCount,
         onDemandEnabled: false,
       }),
     };
   }
 
   const decision = evaluateOnDemandVolumeNeed({
-    candidateCount: candidates.length,
+    candidateCount: totalCandidateCount,
     initialFileCount: initialAssets.length,
     onDemandEnabled,
   });
   const skipReason: SharedAssetVolumeSkipReason = decision.createVolume
     ? "none"
-    : candidates.length === 0 && initialAssets.length === 0
+    : totalCandidateCount === 0 && initialAssets.length === 0
       ? "no_candidates"
       : "no_initial_and_on_demand_disabled";
   return {
     createVolume: decision.createVolume,
     isolationMode,
     skipReason,
-    candidateCount: candidates.length,
+    candidateCount: totalCandidateCount,
     onDemandEnabled,
     initialAssets,
     catalog: buildJobSharedAssetCatalog({
       revision: snapshot.shared_assets_revision,
       assets: initialAssets as unknown as Array<Record<string, unknown>>,
-      candidateCount: candidates.length,
+      candidateCount: totalCandidateCount,
       onDemandEnabled,
     }),
   };

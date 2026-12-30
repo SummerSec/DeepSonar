@@ -14,10 +14,19 @@ import type {
   AssetSelections,
   FrozenSharedAssetClassification,
   FrozenSharedAssetsPolicy,
+  SharedAssetArtifactRole,
   SharedAssetDeliveryState,
   SharedAssetIsolationMode,
+  SharedAssetLifecycle,
   SharedAssetSelectionBasis,
 } from "@deepsonar/shared-types";
+import {
+  normalizeSharedAssetDomainTags,
+  normalizeSharedAssetLifecycle,
+  normalizeSharedAssetRole,
+  readStoredDomainTags,
+} from "./artifact-metadata.js";
+import { hydrateSnapshotSharedAssets } from "./frozen-catalog-store.js";
 import { AssetConflict, classificationDetail, effectiveSelection, readClassification, saveClassification, type ClassificationUpdate } from "./classification.js";
 import { ASSET_RULE_REVISION, inspectAsset, unknownAsset } from "./recognition.js";
 import {
@@ -68,6 +77,11 @@ export interface SharedAssetSelection {
   summary?: string | null;
   updated_at?: string;
   version_created_at?: string;
+  /** 分层生命周期归属、来源画布、通用工件角色与开放领域标签（#2013）。 */
+  lifecycle?: SharedAssetLifecycle;
+  source_canvas_id?: string | null;
+  artifact_role?: SharedAssetArtifactRole;
+  domain_tags?: string[];
   /** 仅历史或过渡快照可能残留；阶段 C 从 shared_asset_blobs 实时解析，不依赖且不向来宾暴露。 */
   blob_uri?: string;
   /** 仅服务端冻结目标只读挂载路径；未确认交付前严禁作为 read_path 返回给来宾。 */
@@ -158,12 +172,24 @@ export type CreateSharedAssetInput = {
   checkAccess?: (tx: import("postgres").ISql) => Promise<void>;
   onBeforeCommit?: (tx: typeof sql, assetId: string, sha: string) => Promise<void>;
   labels?: Record<string, string>;
+  lifecycle?: SharedAssetLifecycle;
+  sourceCanvasId?: string | null;
+  artifactRole?: SharedAssetArtifactRole;
+  domainTags?: string[];
 } & ({ origin: "agent"; jobId: string; attemptId: string; sandboxId: string }
   | { origin: "human" | "system"; jobId?: string | null; attemptId?: never; sandboxId?: never });
 
 export async function createSharedAsset(input: CreateSharedAssetInput): Promise<Record<string, unknown>> {
   const key = normalizeAssetKey(input.key);
   const contentType = validateAssetContentType(input.contentType, key);
+  const { lifecycle, sourceCanvasId } = normalizeSharedAssetLifecycle({
+    lifecycle: input.lifecycle,
+    scope: input.scope,
+    origin: input.origin,
+    canvasId: input.sourceCanvasId,
+  });
+  const artifactRole = normalizeSharedAssetRole(input.artifactRole);
+  const domainTags = normalizeSharedAssetDomainTags(input.domainTags);
   if (input.bytes.byteLength > config.sharedAssets.maxFileBytes) throw new Error("asset_file_too_large");
   const observed = await inspectAsset(input.bytes);
   const sha256 = createHash("sha256").update(input.bytes).digest("hex");
@@ -263,6 +289,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
         [asset] = await tx`INSERT INTO shared_assets ${tx({
           scope_type: input.scope, project_id: input.projectId ?? null, finding_id: input.findingId ?? null,
           logical_key: key, origin: input.origin, immutable: true, labels_json: input.labels ?? {},
+          lifecycle, source_canvas_id: sourceCanvasId, artifact_role: artifactRole, domain_tags_json: domainTags,
           created_by: input.actor, created_by_job_id: input.jobId ?? null, current_version: 1,
         })} RETURNING *`;
       }
@@ -353,7 +380,16 @@ export function sharedAssetMetadataEtag(currentVersion: number, labels: unknown)
 }
 
 export type AssetListQuery = Partial<AssetSelections> & {
-  query?: string; labels?: Record<string, string>; limit?: number; offset?: number; unclassified?: AssetFacet; match?: "suggested";
+  query?: string;
+  labels?: Record<string, string>;
+  limit?: number;
+  offset?: number;
+  unclassified?: AssetFacet;
+  match?: "suggested";
+  lifecycle?: SharedAssetLifecycle;
+  artifactRole?: SharedAssetArtifactRole;
+  domainTag?: string;
+  sourceCanvasId?: string;
 };
 
 export async function listSharedAssets(input: AssetListQuery & {
@@ -392,6 +428,18 @@ export async function listSharedAssets(input: AssetListQuery & {
   const labelCond = labelFilter
     ? sql`AND a.labels_json @> ${sql.json(labelFilter)}::jsonb`
     : sql``;
+  const lifecycleCond = input.lifecycle
+    ? sql`AND a.lifecycle = ${input.lifecycle}`
+    : sql``;
+  const roleCond = input.artifactRole
+    ? sql`AND a.artifact_role = ${input.artifactRole}`
+    : sql``;
+  const tagCond = input.domainTag?.trim()
+    ? sql`AND a.domain_tags_json @> ${sql.json([input.domainTag.trim().toLowerCase()])}::jsonb`
+    : sql``;
+  const canvasCond = input.sourceCanvasId?.trim()
+    ? sql`AND a.source_canvas_id = ${input.sourceCanvasId.trim()}::uuid`
+    : sql``;
   // 一次查询固定授权范围、计数和本页。每份文件只落入一个组，分页为空也返回计数。
   const rows = await sql`
     WITH scoped AS (
@@ -408,6 +456,10 @@ export async function listSharedAssets(input: AssetListQuery & {
       WHERE ${owner} AND a.status='active'
         ${searchCond}
         ${labelCond}
+        ${lifecycleCond}
+        ${roleCond}
+        ${tagCond}
+        ${canvasCond}
         ${unknown}
     ), grouped AS (
       -- 总数与三个维度分别分组。每个维度的相同数组只展开一次，按文件数累加。
@@ -464,6 +516,10 @@ export async function listSharedAssets(input: AssetListQuery & {
       const projection = usageMap.get(String(row.id));
       return {
         ...row,
+        lifecycle: (row.lifecycle as SharedAssetLifecycle) ?? "project_reusable",
+        source_canvas_id: (row.source_canvas_id as string | null) ?? null,
+        artifact_role: (row.artifact_role as SharedAssetArtifactRole) ?? "other",
+        domain_tags: readStoredDomainTags(row.domain_tags_json),
         // 补算前保留人工确认值，列表和筛选均不再提供旧规则的建议。
         classification: { ...(effective_json ?? empty), ...(pending ? { suggestions: empty.suggestions } : {}),
           revision: Number(classification_revision ?? 0), pending, corrected },
@@ -495,6 +551,9 @@ export interface UpdateSharedAssetInput {
   contentType?: string;
   summary?: string | null;
   labels?: Record<string, string>;
+  lifecycle?: SharedAssetLifecycle;
+  artifactRole?: SharedAssetArtifactRole;
+  domainTags?: string[];
   onBeforeCommit?: (tx: typeof sql, outcome: {
     before: { version: number; sha256: string; metadata_etag: string; classification_revision?: number };
     updated: Record<string, unknown>;
@@ -556,6 +615,20 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
         if (trimmed) nextLabels.summary = trimmed;
         else delete nextLabels.summary;
       }
+      const nextLifecycle = input.lifecycle !== undefined
+        ? normalizeSharedAssetLifecycle({
+            lifecycle: input.lifecycle,
+            scope: existing.scope_type as SharedAssetScope,
+            origin: "human",
+            canvasId: (existing.source_canvas_id as string | null) ?? null,
+          }).lifecycle
+        : (existing.lifecycle as SharedAssetLifecycle);
+      const nextRole = input.artifactRole !== undefined
+        ? normalizeSharedAssetRole(input.artifactRole)
+        : (existing.artifact_role as SharedAssetArtifactRole);
+      const nextTags = input.domainTags !== undefined
+        ? normalizeSharedAssetDomainTags(input.domainTags)
+        : readStoredDomainTags(existing.domain_tags_json);
 
       const contentChanged = Boolean(bytes && sha256 && sha256 !== String(existing.content_sha256));
       if (!contentChanged) {
@@ -563,11 +636,16 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
         const classification = input.classification
           ? await saveClassification(tx, existing.version_id, input.classification, current) : current;
         const [updated] = input.classification ? [existing] : await tx`
-          UPDATE shared_assets SET labels_json=${tx.json(nextLabels)}
+          UPDATE shared_assets
+             SET labels_json=${tx.json(nextLabels)},
+                 lifecycle=${nextLifecycle},
+                 artifact_role=${nextRole},
+                 domain_tags_json=${tx.json(nextTags)}
           WHERE id=${existing.id}
           RETURNING *`;
         const payload: Record<string, unknown> = {
           ...updated,
+          domain_tags: readStoredDomainTags(updated.domain_tags_json),
           classification,
           current_version: Number(updated.current_version),
           version_id: existing.version_id,
@@ -605,7 +683,12 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
           created_by_job_id: null,
         })} RETURNING id, created_at`;
       const [updated] = await tx`
-        UPDATE shared_assets SET current_version=${nextVersion}, labels_json=${tx.json(nextLabels)}
+        UPDATE shared_assets
+           SET current_version=${nextVersion},
+               labels_json=${tx.json(nextLabels)},
+               lifecycle=${nextLifecycle},
+               artifact_role=${nextRole},
+               domain_tags_json=${tx.json(nextTags)}
         WHERE id=${existing.id}
         RETURNING *`;
       await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
@@ -616,6 +699,7 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
       deferred = classification.pending;
       const payload: Record<string, unknown> = {
         ...updated,
+        domain_tags: readStoredDomainTags(updated.domain_tags_json),
         version_origin: "human",
         classification,
         current_version: nextVersion,
@@ -689,6 +773,13 @@ export async function deleteSharedAsset(id: string, options: DeleteSharedAssetOp
       SELECT 1 FROM jobs j
       WHERE (${scopeRow.project_id}::uuid IS NULL OR j.project_id = ${scopeRow.project_id}::uuid)
         AND j.agent_snapshot_json->'shared_assets' @> jsonb_build_array(jsonb_build_object('asset_id', ${existing.id}::uuid))
+      UNION ALL
+      SELECT 1 FROM jobs j
+      JOIN shared_asset_frozen_catalogs c
+        ON c.project_id = j.project_id
+       AND c.selection_revision = j.agent_snapshot_json->>'shared_assets_catalog_ref'
+      WHERE (${scopeRow.project_id}::uuid IS NULL OR j.project_id = ${scopeRow.project_id}::uuid)
+        AND c.items_json @> jsonb_build_array(jsonb_build_object('asset_id', ${existing.id}::uuid))
       LIMIT 1`;
     if (ref) {
       await tx`UPDATE shared_assets SET status='archived', archived_at=COALESCE(archived_at, now()) WHERE id=${id}`;
@@ -778,14 +869,22 @@ export async function recordSnapshotSharedAssets(
   jobId: string,
   snapshot: {
     readonly shared_assets?: SharedAssetSelection[];
+    readonly shared_assets_catalog_ref?: string | null;
     readonly shared_assets_isolation_mode?: SharedAssetIsolationMode | null;
     readonly shared_assets_policy?: FrozenSharedAssetsPolicy | null;
   } | null | undefined,
   options?: Omit<RecordJobSharedAssetsOptions, "isolationMode">,
 ): Promise<void> {
-  const assets = Array.isArray(snapshot?.shared_assets) ? snapshot.shared_assets : [];
+  if (!snapshot) return;
+  let assets: SharedAssetSelection[] = Array.isArray(snapshot.shared_assets) ? snapshot.shared_assets : [];
+  if (typeof snapshot.shared_assets_catalog_ref === "string" && snapshot.shared_assets_catalog_ref.trim()) {
+    const [jobRow] = await db<Array<{ project_id: string | null }>>`SELECT project_id::text AS project_id FROM jobs WHERE id=${jobId}`;
+    if (jobRow?.project_id) {
+      assets = await hydrateSnapshotSharedAssets(db, jobRow.project_id, snapshot) as SharedAssetSelection[];
+    }
+  }
   if (assets.length === 0) return;
-  const isolationMode = snapshot?.shared_assets_policy?.isolation_mode ?? snapshot?.shared_assets_isolation_mode ?? null;
+  const isolationMode = snapshot.shared_assets_policy?.isolation_mode ?? snapshot.shared_assets_isolation_mode ?? null;
   await recordJobSharedAssets(db, jobId, assets, { ...options, isolationMode });
 }
 

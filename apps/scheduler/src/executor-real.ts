@@ -1319,6 +1319,9 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
   const publishSharedAsset = createSharedAssetPublisher({
     jobId, attemptId, projectId: job.project_id as string,
     sandboxId: (job.sandbox_id as string | null) ?? null, findingId: (job.finding_id as string | null) ?? null,
+    canvasId,
+    targetJson: taskTarget,
+    runtimeImageKey: snapshot.runtime_image?.image_key ?? null,
     assertCanPublish: assertJobCanPublishSharedAsset,
     sourceReadError: sharedAssetSourceReadControlError, classifyError: sharedAssetPublishControlError,
   });
