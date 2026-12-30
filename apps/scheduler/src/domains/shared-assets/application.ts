@@ -170,7 +170,12 @@ export type CreateSharedAssetInput = {
   bytes: Buffer;
   actor: string;
   checkAccess?: (tx: import("postgres").ISql) => Promise<void>;
-  onBeforeCommit?: (tx: typeof sql, assetId: string, sha: string) => Promise<void>;
+  onBeforeCommit?: (tx: typeof sql, assetId: string, sha: string, meta: {
+    lifecycle: SharedAssetLifecycle;
+    source_canvas_id: string | null;
+    artifact_role: SharedAssetArtifactRole;
+    domain_tags: string[];
+  }) => Promise<void>;
   labels?: Record<string, string>;
   lifecycle?: SharedAssetLifecycle;
   sourceCanvasId?: string | null;
@@ -196,8 +201,9 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
   const scope: QuotaScope = { type: input.scope, projectId: input.projectId, findingId: input.findingId };
   if (input.scope !== "platform" && !input.projectId) throw new Error("asset_project_required");
   if (input.scope === "finding" && !input.findingId) throw new Error("asset_finding_required");
+  let deferred = false;
+  let previousLifecycle: SharedAssetLifecycle | null = null;
   try {
-    let deferred = false;
     const result = await withPreparedBlob(scope, { sha: sha256, content: input.bytes, contentType }, input.checkAccess, upload => sql.begin(async tx => {
       if (!upload) throw new Error("asset_upload_expired");
       if (input.origin === "agent") {
@@ -265,6 +271,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
       const pathConflict = findSharedAssetPathConflict(key, prefixCandidates.map((row) => String(row.logical_key)));
       if (pathConflict) throw new Error(sharedAssetPathConflictMessage(key, pathConflict));
 
+      if (existing) previousLifecycle = existing.lifecycle as SharedAssetLifecycle;
       if (existing && input.origin === "agent" && existing.lifecycle === "project_reusable" && lifecycle === "canvas_artifact") {
         throw new Error("asset_lifecycle_downgrade_forbidden");
       }
@@ -363,7 +370,12 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
                  domain_tags_json=${tx.json(nextExistingTags)}
            WHERE id=${asset.id}`;
       }
-      await input.onBeforeCommit?.(tx as unknown as typeof sql, String(asset.id), sha256);
+      await input.onBeforeCommit?.(tx as unknown as typeof sql, String(asset.id), sha256, {
+        lifecycle: nextExistingLifecycle,
+        source_canvas_id: nextExistingSourceCanvasId,
+        artifact_role: nextExistingRole,
+        domain_tags: nextExistingTags,
+      });
       return {
         ...asset,
         labels_json: finalLabels,
@@ -389,6 +401,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
     const output = result as Record<string, unknown>;
     if (deferred) requestAssetClassificationBackfill();
     if (input.origin === "agent" && input.jobId) {
+      const nextLifecycleValue = String(output.lifecycle);
       await insertAuditLog(sql, {
         actorType: "internal",
         actorId: `job:${input.jobId}`,
@@ -396,7 +409,17 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
         projectId: input.projectId ?? null,
         resourceType: "shared_asset",
         resourceId: String(output.id),
-        after: { scope: input.scope, key, sha256, bytes: input.bytes.byteLength },
+        ...(previousLifecycle && previousLifecycle !== nextLifecycleValue ? { before: { lifecycle: previousLifecycle } } : {}),
+        after: {
+          scope: input.scope,
+          key,
+          sha256,
+          bytes: input.bytes.byteLength,
+          lifecycle: nextLifecycleValue,
+          source_canvas_id: (output.source_canvas_id as string | null) ?? null,
+          artifact_role: String(output.artifact_role),
+          domain_tags: Array.isArray(output.domain_tags) ? output.domain_tags : [],
+        },
         result: "ok",
         bestEffort: true,
         onError: (error) => console.error("[shared-assets] publish audit failed", error),

@@ -201,10 +201,10 @@ async function upload(req: FastifyRequest, reply: FastifyReply, input: {
       artifactRole: headers["x-asset-role"] ? normalizeSharedAssetRole(headers["x-asset-role"]) : undefined,
       domainTags: parsedTags,
       checkAccess: tx => lockAssetWriteAccess(tx, req, input.scope, input.projectId ?? null, false),
-      onBeforeCommit: (tx, assetId, sha256) => recordDurableAudit(req, {
+      onBeforeCommit: (tx, assetId, sha256, meta) => recordDurableAudit(req, {
         action: "shared_asset.upload", projectId: input.projectId ?? null,
         resourceType: "shared_asset", resourceId: assetId,
-        after: { scope: input.scope, key, sha256, bytes: bytes.byteLength },
+        after: { scope: input.scope, key, sha256, bytes: bytes.byteLength, ...meta },
       }, tx),
     });
     return reply.code(201).send(created);
