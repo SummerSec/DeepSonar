@@ -480,7 +480,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                   >
                     {error
                       ? error
-                      : cursor ? "本页暂无发现，可回到首页" : filters.time_from ? "当前时间范围内没有匹配的风险" : filterActive ? "没有匹配当前筛选的发现，可调整或清空上方条件" : activeView === "below_threshold" ? "暂无低于门槛的原语" : activeView === "excluded" ? "暂无已驳回、已归档或已确认误报的发现" : "暂无活跃风险 · 达到项目最低关注级别的发现会汇总到这里"}
+                      : cursor ? "本页暂无发现，可回到首页" : filters.time_from ? "当前时间范围内没有匹配的风险" : filterActive ? "没有匹配当前筛选的发现，可调整或清空上方条件" : activeView === "below_threshold" ? "暂无低于门槛的原语" : activeView === "excluded" ? "暂无已驳回、已归档或已确认误报的发现" : "暂无活跃风险"}
                   </td>
                 </tr>
               ) : (
@@ -593,16 +593,12 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
             }
             hint={
               error
-                ? "请重试；当前不展示缓存结果"
+                ? "请重试"
                 : cursor
                   ? "可回到首页重新查看"
                   : filterActive
-                    ? "调整上方筛选条件，或清除筛选"
-                    : activeView === "below_threshold"
-                      ? "低于项目最低关注级别的原语会汇总到这里"
-                      : activeView === "excluded"
-                        ? "被驳回、归档或确认误报的记录会收存在这里"
-                        : "达到项目最低关注级别的发现会汇总到这里"
+                    ? "调整或清除筛选条件"
+                    : undefined
             }
           />
         ) : (

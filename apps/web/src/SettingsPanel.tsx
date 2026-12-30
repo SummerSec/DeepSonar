@@ -624,7 +624,7 @@ export function SettingsPanel({
                   <span className="ds-field-label">
                     最低关注级别
                     <HelpTip>
-                      控制自动验证与默认风险统计、列表和报告的最低级别。低于该级别的原语保留在「低于门槛的原语」视图，可按需手动组合深挖。
+                      自动验证、默认列表与报告的最低严重度门槛。
                     </HelpTip>
                   </span>
                 </div>
