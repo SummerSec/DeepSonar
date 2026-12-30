@@ -536,13 +536,13 @@ test(
     await sql`INSERT INTO data_exports(id, project_id, scope, preset, modules_json, status, options_json)
       VALUES (${corruptExportId}, ${corruptExportProjectId}, 'project', 'custom', ${sql.json(["tasks"] as never)}, 'pending', '{}'::jsonb)`;
     await runExport(corruptExportId);
-    const [corruptExp] = await sql<Array<{ status: string; artifact_uri: string; artifact_sha256: string; warnings_json: unknown; error: string | null }>>`
-      SELECT status, artifact_uri, artifact_sha256, warnings_json, error FROM data_exports WHERE id = ${corruptExportId}`;
+    const [corruptExp] = await sql<Array<{ status: string; artifact_uri: string; artifact_sha256: string; error: string | null }>>`
+      SELECT status, artifact_uri, artifact_sha256, error FROM data_exports WHERE id = ${corruptExportId}`;
     assert.equal(corruptExp?.status, "succeeded", String(corruptExp?.error ?? ""));
     const corruptExportPack = await openDeepsonarPack(await loadPackFile(String(corruptExp.artifact_uri)));
     const corruptExportCats = corruptExportPack.files.get(catKey)?.toString("utf8") ?? "";
     assert.equal(corruptExportCats.includes(corruptExportRev), false, "损坏的冻结目录不得被洗白导出");
-    const corruptWarnings = Array.isArray(corruptExp.warnings_json) ? corruptExp.warnings_json.map(String) : [];
+    const corruptWarnings = Array.isArray(corruptExportPack.manifest.warnings) ? corruptExportPack.manifest.warnings.map(String) : [];
     assert.ok(corruptWarnings.some((w) => w.includes("校验失败") && w.includes("unavailable")));
     const corruptExportedJob = readJsonl(corruptExportPack.files, jobsKey).find((row) => {
       const snap = row.agent_snapshot_json as Record<string, unknown> | undefined;
@@ -1033,5 +1033,104 @@ test(
     );
     const hydratedPreflight = await hydrateSnapshotSharedAssets(sql, projectId, preflightSnap);
     assert.equal(hydratedPreflight.some((item) => item.version_id === String(ephemeralAsset.version_id)), true);
+
+    // 14. rerun 只读探测、verify 策略改写、report 对齐延后落库均不产生孤儿外置目录
+    const { frozenSnapshotStaleDetail } = await import("./domains/job-control/rerun.js");
+    const { freezeVerifySharedAssetSnapshot } = await import("./domains/shared-assets/index.js");
+    const { persistResolvedFrozenCatalog } = await import("./report-citations.js");
+    const orphanProbeAsset = await createSharedAsset({
+      scope: "project",
+      projectId,
+      key: "preflight/orphan-probe.txt",
+      contentType: "text/plain",
+      bytes: Buffer.from("orphan-probe-content"),
+      origin: "human",
+      actor: "tester",
+      lifecycle: "project_reusable",
+    });
+    const [{ cat_count_before_probe }] = await sql<[{ cat_count_before_probe: number }]>`
+      SELECT COUNT(*)::int AS cat_count_before_probe FROM shared_asset_frozen_catalogs WHERE project_id = ${projectId}`;
+    const probeJobId = randomUUID();
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, agent_snapshot_json)
+      VALUES (${probeJobId}, ${projectId}, ${canvasA}, 'audit', 'failed', ${sql.json(preflightSnap as never)})`;
+    const [probeJobRow] = await sql`SELECT * FROM jobs WHERE id = ${probeJobId}`;
+    assert.ok(probeJobRow);
+    await frozenSnapshotStaleDetail(sql, probeJobRow as Record<string, unknown>);
+    const [{ cat_count_after_stale_detail }] = await sql<[{ cat_count_after_stale_detail: number }]>`
+      SELECT COUNT(*)::int AS cat_count_after_stale_detail FROM shared_asset_frozen_catalogs WHERE project_id = ${projectId}`;
+    assert.equal(cat_count_after_stale_detail, cat_count_before_probe, "frozenSnapshotStaleDetail 只读探测不得写入外置目录");
+
+    // 14b. verify 传入 candidateAssets 时仅落库策略改写后的最终版本，不写改写前预检版本
+    const verifyCaptured: { value: { revision: string; assets: readonly unknown[] } | null } = { value: null };
+    const verifyBaseSnap = await resolveAgentSnapshotForJob(sql, projectId, "verify_finding", [], {
+      sharedAssetIsolationMode: "independent_review",
+      canvasId: canvasA,
+      persistFrozenCatalog: false,
+      onFrozenCatalogResolved: (catalog) => {
+        verifyCaptured.value = catalog;
+      },
+    });
+    const preVerifyRef = verifyCaptured.value?.revision ?? "";
+    const verifyFinalSnap = await freezeVerifySharedAssetSnapshot(sql, verifyBaseSnap, {
+      projectId,
+      findingId: randomUUID(),
+      subjectArtifactRefs: [{ uri: `shared-asset-version:${orphanProbeAsset.version_id}` }],
+      evidence: { review: [], test: [] },
+      candidateAssets: (verifyCaptured.value?.assets ?? []) as Parameters<typeof freezeVerifySharedAssetSnapshot>[2]["candidateAssets"],
+    });
+    const finalVerifyRef = verifyFinalSnap.shared_assets_catalog_ref ?? "";
+    assert.ok(preVerifyRef);
+    assert.ok(finalVerifyRef);
+    assert.notEqual(finalVerifyRef, preVerifyRef);
+    const [{ verify_cat_delta }] = await sql<[{ verify_cat_delta: number }]>`
+      SELECT COUNT(*)::int AS verify_cat_delta FROM shared_asset_frozen_catalogs
+      WHERE project_id = ${projectId} AND selection_revision = ${preVerifyRef}`;
+    assert.equal(verify_cat_delta, 0, "verify 改写后不得残留改写前预检外置目录");
+    const [{ verify_final_cat_count }] = await sql<[{ verify_final_cat_count: number }]>`
+      SELECT COUNT(*)::int AS verify_final_cat_count FROM shared_asset_frozen_catalogs
+      WHERE project_id = ${projectId} AND selection_revision = ${finalVerifyRef}`;
+    assert.equal(verify_final_cat_count, 1);
+
+    // 14c. report alignFrozenReportCatalogSnapshot 在 persistFrozenCatalog=false 时不提前落库，调用 persistResolvedFrozenCatalog 后才落库
+    const reportDeferCaptured: { value: { revision: string; assets: readonly unknown[] } | null } = { value: null };
+    const deferredAligned = await alignFrozenReportCatalogSnapshot(
+      sql,
+      projectId,
+      baseReportSnapshot,
+      reportCandidates,
+      trimmedInputJson,
+      {
+        persistFrozenCatalog: false,
+        onFrozenCatalogResolved: (catalog) => {
+          reportDeferCaptured.value = catalog;
+        },
+      },
+    );
+    const deferredAlignedRef = deferredAligned.shared_assets_catalog_ref ?? "";
+    assert.ok(deferredAlignedRef);
+    assert.equal(reportDeferCaptured.value?.revision, deferredAlignedRef);
+    // 清理 section 12 同 rev 记录以独立验证 section 14c 不提前落库
+    await sql`DELETE FROM shared_asset_frozen_catalogs WHERE project_id = ${projectId} AND selection_revision = ${deferredAlignedRef}`;
+    await alignFrozenReportCatalogSnapshot(
+      sql,
+      projectId,
+      baseReportSnapshot,
+      reportCandidates,
+      trimmedInputJson,
+      { persistFrozenCatalog: false },
+    );
+    const [{ deferred_report_before }] = await sql<[{ deferred_report_before: number }]>`
+      SELECT COUNT(*)::int AS deferred_report_before FROM shared_asset_frozen_catalogs
+      WHERE project_id = ${projectId} AND selection_revision = ${deferredAlignedRef}`;
+    assert.equal(deferred_report_before, 0, "alignFrozenReportCatalogSnapshot persistFrozenCatalog=false 不得提前落库");
+    await persistResolvedFrozenCatalog(
+      sql,
+      projectId,
+      reportDeferCaptured.value as Parameters<typeof persistResolvedFrozenCatalog>[2],
+    );
+    const [{ deferred_report_after }] = await sql<[{ deferred_report_after: number }]>`
+      SELECT COUNT(*)::int AS deferred_report_after FROM shared_asset_frozen_catalogs
+      WHERE project_id = ${projectId} AND selection_revision = ${deferredAlignedRef}`;
+    assert.equal(deferred_report_after, 1);
   },
 );
