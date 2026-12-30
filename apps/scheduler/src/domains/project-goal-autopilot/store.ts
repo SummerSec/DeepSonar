@@ -784,11 +784,19 @@ export async function readProjectGoalAutopilotView(
   options?: { includeFindings?: boolean },
 ): Promise<ProjectGoalAutopilotResponse | null> {
   const includeFindings = options?.includeFindings !== false;
-  const [snapshot, findingsSection] = await Promise.all([
-    readProjectAutopilotSnapshot(db, projectId),
-    includeFindings ? queryProjectFindingsSummary(db, projectId) : Promise.resolve(null),
-  ]);
+  const snapshot = await readProjectAutopilotSnapshot(db, projectId);
   if (!snapshot) return null;
+
+  const roundScope = snapshot.currentRound
+    ? {
+        roundId: snapshot.currentRound.id,
+        roundNumber: Number(snapshot.currentRound.round_number),
+        roundStartedAt: snapshot.currentRound.created_at,
+      }
+    : null;
+  const findingsSection = includeFindings
+    ? await queryProjectFindingsSummary(db, projectId, roundScope)
+    : null;
 
   const currentRound = snapshot.currentRound ? serializeGoalRound(snapshot.currentRound) : null;
   const serializedDecisions = snapshot.decisions.map((row) => serializeDecision(row, snapshot.canvasTitleById));

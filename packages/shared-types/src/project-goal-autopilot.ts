@@ -173,10 +173,96 @@ export const SupersedeBlockedTaskPayload = z.object({
 }).strict();
 export type SupersedeBlockedTaskInput = z.infer<typeof SupersedeBlockedTaskPayload>;
 
+export const GOAL_AUTOPILOT_SEVERITY_BUCKETS = [
+  "critical",
+  "high",
+  "medium",
+  "low",
+  "unset",
+] as const;
+export type GoalAutopilotSeverityBucket = typeof GOAL_AUTOPILOT_SEVERITY_BUCKETS[number];
+
+export interface GoalAutopilotSeverityCounts {
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  unset: number;
+}
+
+export interface GoalAutopilotRoundProgressSummary {
+  round_id: string;
+  round_number: number;
+  round_started_at: string;
+  dispatched_canvas_count: number;
+  completed_canvas_count: number;
+  active_confirmed_distinct_clusters: number;
+  active_confirmed_by_severity: GoalAutopilotSeverityCounts;
+}
+
+export const GoalFindingThresholdBasisSchema = z.object({
+  kind: z.literal("finding_threshold"),
+  scope: z.enum(["project_cumulative", "current_round"]).describe(
+    "计数范围：project_cumulative=全项目累计已确认簇；current_round=仅本轮开启后新增的已确认簇。",
+  ),
+  severities: z
+    .array(z.enum(GOAL_AUTOPILOT_SEVERITY_BUCKETS))
+    .min(1)
+    .max(GOAL_AUTOPILOT_SEVERITY_BUCKETS.length)
+    .refine(
+      (items) => new Set(items).size === items.length,
+      { message: "severities must not contain duplicates" },
+    )
+    .describe("目标要求计入的严重度分桶（非空去重，取自 critical/high/medium/low/unset）。"),
+  include_archived: z.boolean().optional().describe(
+    "可选：是否计入整簇均已归档（archived）的已确认簇，默认 false。",
+  ),
+  claimed_count: z.number().int().positive().describe(
+    "模型依据 findings_summary 核对出的目标严重度去重簇总数（必须与服务端实时 SQL 核验一致）。",
+  ),
+}).strict();
+
+export const GoalDeliverableCompletedBasisSchema = z.object({
+  kind: z.literal("deliverable_completed"),
+  completed_canvas_ids: z
+    .array(safeSingleLineText(1, 128))
+    .min(1)
+    .max(20)
+    .refine(
+      (items) => new Set(items).size === items.length,
+      { message: "completed_canvas_ids must not contain duplicates" },
+    )
+    .describe("支撑非漏洞数量类目标达成的已完成画布 ID 列表（1..20 项去重，须属于本项目且处于 completed/analysis_complete）。"),
+}).strict();
+
+export const GoalAchievementBasisSchema = z.discriminatedUnion("kind", [
+  GoalFindingThresholdBasisSchema,
+  GoalDeliverableCompletedBasisSchema,
+]);
+export type GoalAchievementBasis = z.infer<typeof GoalAchievementBasisSchema>;
+
 export const EnterIdleSleepPayload = z.object({
   reason_code: z.enum(["goal_achieved", "waiting_human", "insufficient_inputs"]),
   reason_detail: safeMultiLineText(1, 1_000),
-}).strict();
+  achievement_basis: GoalAchievementBasisSchema.optional().describe(
+    "仅 reason_code=goal_achieved 时必填且须通过服务端实时校验；waiting_human 与 insufficient_inputs 禁止提供。",
+  ),
+}).strict().superRefine((data, ctx) => {
+  if (data.reason_code === "goal_achieved" && !data.achievement_basis) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["achievement_basis"],
+      message: "reason_code=goal_achieved 时必须提供结构化 achievement_basis。",
+    });
+  }
+  if (data.reason_code !== "goal_achieved" && data.achievement_basis !== undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["achievement_basis"],
+      message: `reason_code=${data.reason_code} 时禁止提供 achievement_basis。`,
+    });
+  }
+});
 export type EnterIdleSleepInput = z.infer<typeof EnterIdleSleepPayload>;
 
 export interface ProjectSlotBreakdown {
@@ -309,6 +395,10 @@ export type ProjectGoalUiMode =
 export interface GoalAutopilotFindingSummaryCounts {
   confirmed_distinct_clusters: number;
   confirmed_raw_count: number;
+  active_confirmed_distinct_clusters: number;
+  archived_confirmed_distinct_clusters: number;
+  active_confirmed_by_severity: GoalAutopilotSeverityCounts;
+  current_round: GoalAutopilotRoundProgressSummary | null;
   pending_or_verifying_count: number;
   needs_human_count: number;
   refuted_or_false_positive_count: number;
@@ -321,6 +411,8 @@ export interface GoalAutopilotConfirmedFindingItem {
   title: string;
   severity: string | null;
   verify_status: "confirmed";
+  disposition: string;
+  in_current_round: boolean;
   canvas_id: string | null;
   dedupe_cluster_id: string | null;
   cluster_confirmed_count: number;

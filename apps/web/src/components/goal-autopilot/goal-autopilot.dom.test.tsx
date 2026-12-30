@@ -1160,6 +1160,30 @@ test("项目目标条：超长目标支持展开/收起，最近评估渲染 Ope
         findings_summary: {
           confirmed_distinct_clusters: 3,
           confirmed_raw_count: 5,
+          active_confirmed_distinct_clusters: 2,
+          archived_confirmed_distinct_clusters: 1,
+          active_confirmed_by_severity: {
+            critical: 0,
+            high: 2,
+            medium: 0,
+            low: 0,
+            unset: 0,
+          },
+          current_round: {
+            round_id: "round-1",
+            round_number: 1,
+            round_started_at: "2026-12-28T09:00:00.000Z",
+            dispatched_canvas_count: 1,
+            completed_canvas_count: 1,
+            active_confirmed_distinct_clusters: 1,
+            active_confirmed_by_severity: {
+              critical: 0,
+              high: 1,
+              medium: 0,
+              low: 0,
+              unset: 0,
+            },
+          },
           pending_or_verifying_count: 2,
           needs_human_count: 0,
           refuted_or_false_positive_count: 1,
@@ -1172,6 +1196,8 @@ test("项目目标条：超长目标支持展开/收起，最近评估渲染 Ope
             title: "支付回调验签绕过",
             severity: "high",
             verify_status: "confirmed",
+            disposition: "open",
+            in_current_round: true,
             canvas_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
             dedupe_cluster_id: null,
             cluster_confirmed_count: 1,
@@ -1215,7 +1241,9 @@ test("项目目标条：超长目标支持展开/收起，最近评估渲染 Ope
       "点击后应切换为收起目标",
     );
 
-    assert.match(env.container.textContent ?? "", /已确认发现簇/);
+    assert.match(env.container.textContent ?? "", /有效高危\/严重/);
+    assert.match(env.container.textContent ?? "", /有效已确认簇/);
+    assert.match(env.container.textContent ?? "", /本轮新增有效簇/);
 
     const findingSectionToggle = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
       .find((b) => b.textContent?.includes("近期已确认发现"));

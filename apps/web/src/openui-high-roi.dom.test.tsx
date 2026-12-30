@@ -874,6 +874,30 @@ test("buildGoalEvaluationOpenUI 与 Markdown 输出合法 OpenUI、折叠长评�
     findings_summary: {
       confirmed_distinct_clusters: 4,
       confirmed_raw_count: 6,
+      active_confirmed_distinct_clusters: 3,
+      archived_confirmed_distinct_clusters: 1,
+      active_confirmed_by_severity: {
+        critical: 1,
+        high: 1,
+        medium: 1,
+        low: 0,
+        unset: 0,
+      },
+      current_round: {
+        round_id: "round-1",
+        round_number: 1,
+        round_started_at: "2026-12-28T09:00:00.000Z",
+        dispatched_canvas_count: 1,
+        completed_canvas_count: 1,
+        active_confirmed_distinct_clusters: 2,
+        active_confirmed_by_severity: {
+          critical: 1,
+          high: 1,
+          medium: 0,
+          low: 0,
+          unset: 0,
+        },
+      },
       pending_or_verifying_count: 2,
       needs_human_count: 1,
       refuted_or_false_positive_count: 0,
@@ -886,6 +910,8 @@ test("buildGoalEvaluationOpenUI 与 Markdown 输出合法 OpenUI、折叠长评�
         title: "JWT 签名未校验算法",
         severity: "high",
         verify_status: "confirmed",
+        disposition: "open",
+        in_current_round: true,
         canvas_id: CANVAS_ID,
         dedupe_cluster_id: null,
         cluster_confirmed_count: 2,
@@ -899,14 +925,18 @@ test("buildGoalEvaluationOpenUI 与 Markdown 输出合法 OpenUI、折叠长评�
   const validation = validateOpenUIReportSource(openui);
   assert.equal(validation.ok, true, JSON.stringify(validation));
   assert.ok(Buffer.byteLength(openui, "utf8") <= OPENUI_REPORT_MAX_BYTES);
-  assert.match(openui, /已确认发现簇/);
+  assert.match(openui, /有效高危\/严重/);
+  assert.match(openui, /有效已确认簇/);
+  assert.match(openui, /本轮新增有效簇/);
   assert.doesNotMatch(openui, /在途任务/);
   assert.doesNotMatch(openui, /"运行中"/);
   assert.match(openui, new RegExp(findingId));
   assert.match(openui, /完整评估说明/);
 
   const md = buildGoalEvaluationMarkdown(data, decision);
-  assert.match(md, /已确认发现簇 4/);
+  assert.match(md, /有效高危\/严重 2/);
+  assert.match(md, /有效已确认簇 3/);
+  assert.match(md, /本轮新增有效簇 2/);
   assert.match(md, /JWT 签名未校验算法/);
 
   const degradedData = makeGoalAutopilotData({
@@ -921,7 +951,7 @@ test("buildGoalEvaluationOpenUI 与 Markdown 输出合法 OpenUI、折叠长评�
   assert.match(degradedOpenui, /可补位/);
   assert.match(degradedOpenui, /已完成/);
 
-  // #2002: 短结论与 execSummary 一致时不重复生成 Callout("评估结论")，且确认簇与原始数相等时合并为单一「已确认发现」
+  // #2002 / #2004: 短结论与 execSummary 一致时不重复生成 Callout("评估结论")，且无当前轮次时不展示本轮新增有效簇
   const shortDecision = {
     ...decision,
     outcome: "skipped_no_change" as const,
@@ -933,6 +963,16 @@ test("buildGoalEvaluationOpenUI 与 Markdown 输出合法 OpenUI、折叠长评�
     findings_summary: {
       confirmed_distinct_clusters: 4,
       confirmed_raw_count: 4,
+      active_confirmed_distinct_clusters: 4,
+      archived_confirmed_distinct_clusters: 0,
+      active_confirmed_by_severity: {
+        critical: 0,
+        high: 1,
+        medium: 3,
+        low: 0,
+        unset: 0,
+      },
+      current_round: null,
       pending_or_verifying_count: 2,
       needs_human_count: 0,
       refuted_or_false_positive_count: 0,
@@ -946,7 +986,9 @@ test("buildGoalEvaluationOpenUI 与 Markdown 输出合法 OpenUI、折叠长评�
   const mergedOpenui = buildGoalEvaluationOpenUI(mergedData, shortDecision);
   assert.equal(validateOpenUIReportSource(mergedOpenui).ok, true);
   assert.doesNotMatch(mergedOpenui, /Callout\([^)]*"评估结论"/);
-  assert.match(mergedOpenui, /"已确认发现"/);
+  assert.match(mergedOpenui, /"有效高危\/严重"/);
+  assert.match(mergedOpenui, /"有效已确认簇"/);
+  assert.doesNotMatch(mergedOpenui, /"本轮新增有效簇"/);
   assert.doesNotMatch(mergedOpenui, /"已确认发现簇"/);
   assert.doesNotMatch(mergedOpenui, /"已确认原始数"/);
   assert.doesNotMatch(mergedOpenui, /"在途任务"/);

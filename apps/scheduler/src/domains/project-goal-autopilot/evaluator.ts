@@ -180,7 +180,14 @@ export async function buildBoundedProjectSummary(
   db: typeof sql,
   snapshot: ProjectAutopilotSnapshot,
 ): Promise<Record<string, unknown>> {
-  const findingsSection = await queryProjectFindingsSummary(db, snapshot.projectId);
+  const roundScope = snapshot.currentRound
+    ? {
+        roundId: snapshot.currentRound.id,
+        roundNumber: Number(snapshot.currentRound.round_number),
+        roundStartedAt: snapshot.currentRound.created_at,
+      }
+    : null;
+  const findingsSection = await queryProjectFindingsSummary(db, snapshot.projectId, roundScope);
 
   const recentAssets = await db<Array<{
     asset_id: string;
