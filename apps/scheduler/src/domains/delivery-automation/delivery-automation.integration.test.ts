@@ -1938,6 +1938,12 @@ if (!testDatabaseUrl) {
         });
         assert.equal(recoveryDispatch.dispatched_count, 1);
       } finally {
+        await sql`DELETE FROM findings WHERE project_id = ${project2004}::uuid`;
+        await sql`DELETE FROM canvas_edges WHERE canvas_id IN (SELECT id FROM canvases WHERE project_id = ${project2004}::uuid)`;
+        await sql`DELETE FROM canvas_nodes WHERE canvas_id IN (SELECT id FROM canvases WHERE project_id = ${project2004}::uuid)`;
+        await sql`DELETE FROM jobs WHERE project_id = ${project2004}::uuid`;
+        await sql`DELETE FROM project_goal_rounds WHERE project_id = ${project2004}::uuid`;
+        await sql`DELETE FROM canvases WHERE project_id = ${project2004}::uuid`;
         const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
         await deleteProjectsLeavingAuditShells(sql, [project2004]);
       }
