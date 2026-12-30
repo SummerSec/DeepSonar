@@ -95,8 +95,7 @@ export function createSharedAssetPublisher(scope: {
         const mergedLabels = proposal.summary
           ? { ...(proposal.labels ?? {}), summary: proposal.summary }
           : proposal.labels;
-        const domainTags = deriveContextDomainTags({
-          explicitTags: proposal.tags,
+        const contextDomainTags = deriveContextDomainTags({
           targetJson: scope.targetJson,
           runtimeImageKey: scope.runtimeImageKey,
         });
@@ -108,7 +107,8 @@ export function createSharedAssetPublisher(scope: {
           lifecycle: proposal.lifecycle,
           sourceCanvasId: scope.canvasId ?? null,
           artifactRole: proposal.role,
-          domainTags,
+          domainTags: proposal.tags,
+          contextDomainTags,
           attemptId: scope.attemptId, sandboxId,
         });
         // Whitelist actual persistence fields. Neither numeric current_version

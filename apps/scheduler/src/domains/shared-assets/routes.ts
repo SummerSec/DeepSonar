@@ -14,6 +14,7 @@ import { audit, recordDurableAudit } from "../../audit.js";
 import { actorHasScope } from "../../auth.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
+import { notifyProjectGoalAutopilotInTx } from "../project-goal-autopilot/store.js";
 import { validationHttpError } from "../../http-validation-error.js";
 import { projectScopeAllows } from "../../project-scope.js";
 import {
@@ -668,6 +669,12 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         if (current.status === "archived") throw new Error("asset_archived");
         const [updated] = await tx`
           UPDATE shared_assets SET lifecycle='project_reusable' WHERE id=${id} RETURNING *`;
+        if (current.lifecycle !== "project_reusable") {
+          await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
+            projectId: asset.project_id as string,
+            signal: "asset_published",
+          });
+        }
         await recordDurableAudit(req, {
           action: "shared_asset.promote",
           projectId: asset.project_id as string,

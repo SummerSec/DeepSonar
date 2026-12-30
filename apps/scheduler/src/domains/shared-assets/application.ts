@@ -9,8 +9,9 @@ import { insertAuditLog } from "../../audit.js";
 import { sql } from "../../db.js";
 import { notifyProjectGoalAutopilotInTx } from "../project-goal-autopilot/store.js";
 import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
-import type {
-  AssetFacet,
+import {
+  MAX_SHARED_ASSET_DOMAIN_TAGS,
+  type AssetFacet,
   AssetSelections,
   FrozenSharedAssetClassification,
   FrozenSharedAssetsPolicy,
@@ -181,6 +182,7 @@ export type CreateSharedAssetInput = {
   sourceCanvasId?: string | null;
   artifactRole?: SharedAssetArtifactRole;
   domainTags?: string[];
+  contextDomainTags?: string[];
 } & ({ origin: "agent"; jobId: string; attemptId: string; sandboxId: string }
   | { origin: "human" | "system"; jobId?: string | null; attemptId?: never; sandboxId?: never });
 
@@ -194,7 +196,10 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
     canvasId: input.sourceCanvasId,
   });
   const artifactRole = normalizeSharedAssetRole(input.artifactRole);
-  const domainTags = normalizeSharedAssetDomainTags(input.domainTags);
+  const explicitDomainTags = input.domainTags !== undefined ? normalizeSharedAssetDomainTags(input.domainTags) : undefined;
+  const contextDomainTags = input.contextDomainTags !== undefined ? normalizeSharedAssetDomainTags(input.contextDomainTags) : [];
+  const createDomainTags = Array.from(new Set([...(explicitDomainTags ?? []), ...contextDomainTags]))
+    .slice(0, MAX_SHARED_ASSET_DOMAIN_TAGS);
   if (input.bytes.byteLength > config.sharedAssets.maxFileBytes) throw new Error("asset_file_too_large");
   const observed = await inspectAsset(input.bytes);
   const sha256 = createHash("sha256").update(input.bytes).digest("hex");
@@ -289,9 +294,10 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
       const nextExistingRole = existing
         ? (input.artifactRole !== undefined ? artifactRole : (existing.artifact_role as SharedAssetArtifactRole))
         : artifactRole;
+      const storedTags = existing ? readStoredDomainTags(existing.domain_tags_json) : [];
       const nextExistingTags = existing
-        ? (input.domainTags !== undefined ? domainTags : readStoredDomainTags(existing.domain_tags_json))
-        : domainTags;
+        ? (explicitDomainTags !== undefined ? explicitDomainTags : storedTags)
+        : createDomainTags;
 
       if (existing) {
         const [sameContentVersion] = await tx`
@@ -305,7 +311,11 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
             throw new Error("asset_content_version_exists");
           }
           const finalLabels = input.labels ?? existing.labels_json ?? {};
-          const [metaUpdated] = (input.lifecycle !== undefined || input.artifactRole !== undefined || input.domainTags !== undefined || input.labels !== undefined)
+          const metadataChanged = JSON.stringify(finalLabels) !== JSON.stringify(existing.labels_json ?? {})
+            || nextExistingLifecycle !== existing.lifecycle
+            || nextExistingRole !== existing.artifact_role
+            || JSON.stringify(nextExistingTags) !== JSON.stringify(storedTags);
+          const [metaUpdated] = metadataChanged
             ? await tx`
                 UPDATE shared_assets
                    SET labels_json=${tx.json(finalLabels)},
@@ -315,6 +325,16 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
                  WHERE id=${existing.id}
                  RETURNING *`
             : [existing];
+          if (
+            input.scope === "project"
+            && existing.lifecycle === "canvas_artifact"
+            && nextExistingLifecycle === "project_reusable"
+          ) {
+            await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
+              projectId: (existing.project_id as string | null) ?? input.projectId ?? null,
+              signal: "asset_published",
+            });
+          }
           return {
             ...metaUpdated,
             domain_tags: readStoredDomainTags(metaUpdated.domain_tags_json),
@@ -342,7 +362,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
         [asset] = await tx`INSERT INTO shared_assets ${tx({
           scope_type: input.scope, project_id: input.projectId ?? null, finding_id: input.findingId ?? null,
           logical_key: key, origin: input.origin, immutable: true, labels_json: input.labels ?? {},
-          lifecycle, source_canvas_id: sourceCanvasId, artifact_role: artifactRole, domain_tags_json: domainTags,
+          lifecycle, source_canvas_id: sourceCanvasId, artifact_role: artifactRole, domain_tags_json: createDomainTags,
           created_by: input.actor, created_by_job_id: input.jobId ?? null, current_version: 1,
         })} RETURNING *`;
       }
@@ -352,10 +372,12 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
         content_type: contentType, origin: input.origin, created_by: input.actor,
         created_by_job_id: input.jobId ?? null,
       })} RETURNING *`;
-      await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
-        projectId: (asset.project_id as string | null) ?? input.projectId ?? null,
-        signal: "asset_published",
-      });
+      if (input.scope === "project" && nextExistingLifecycle === "project_reusable") {
+        await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
+          projectId: (asset.project_id as string | null) ?? input.projectId ?? null,
+          signal: "asset_published",
+        });
+      }
       const classification = await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined));
       deferred = classification.pending;
       const finalLabels = existing ? (input.labels ?? existing.labels_json ?? {}) : (input.labels ?? {});
@@ -773,6 +795,17 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
                  domain_tags_json=${tx.json(nextTags)}
           WHERE id=${existing.id}
           RETURNING *`;
+        if (
+          !input.classification
+          && existing.scope_type === "project"
+          && existing.lifecycle === "canvas_artifact"
+          && nextLifecycle === "project_reusable"
+        ) {
+          await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
+            projectId: (existing.project_id as string | null) ?? null,
+            signal: "asset_published",
+          });
+        }
         const payload: Record<string, unknown> = {
           ...updated,
           domain_tags: readStoredDomainTags(updated.domain_tags_json),
@@ -825,10 +858,12 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
                domain_tags_json=${tx.json(nextTags)}
         WHERE id=${existing.id}
         RETURNING *`;
-      await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
-        projectId: (existing.project_id as string | null) ?? null,
-        signal: "asset_published",
-      });
+      if (existing.scope_type === "project" && nextLifecycle === "project_reusable") {
+        await notifyProjectGoalAutopilotInTx(tx as unknown as typeof sql, {
+          projectId: (existing.project_id as string | null) ?? null,
+          signal: "asset_published",
+        });
+      }
       const classification = await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined));
       deferred = classification.pending;
       const payload: Record<string, unknown> = {
