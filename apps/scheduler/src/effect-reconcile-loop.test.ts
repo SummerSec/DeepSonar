@@ -64,6 +64,10 @@ test("the loop settles provable effects without any operator action", async () =
 
 test("undecided effects are left unknown and never replay anything", async () => {
   const { db, statements } = fakeConnection([
+    ...[null, "sandbox-2050"].map((sandbox_id, i) => ({
+      id: "00000000-0000-4000-8000-00000000205" + i, effect_kind: "provision", attempt_status: "failed",
+      sandbox_id, usage_rows: 0, canvas_node_id: null, canvas_receipt_present: false,
+    })),
     { id: "22222222-2222-2222-2222-222222222222", effect_kind: "gateway_model_request", attempt_status: "failed",
       sandbox_id: null, usage_rows: 0, canvas_node_id: null, canvas_receipt_present: false },
   ]);
@@ -71,7 +75,7 @@ test("undecided effects are left unknown and never replay anything", async () =>
   try {
     const result = await loop.runOnce();
     assert.equal(result?.applied, 0, "no usage row means no settlement");
-    assert.equal(result?.remaining_unknown, 1, "the residue stays visible");
+    assert.equal(result?.remaining_unknown, 3, "未核实的沙箱和用量仍保留");
     assert.ok(!statements.some((text) => text.includes("UPDATE job_attempt_effects")), "nothing is written for undecided rows");
   } finally {
     loop.stop();

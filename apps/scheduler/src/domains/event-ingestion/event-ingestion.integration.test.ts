@@ -954,18 +954,18 @@ if (!testDatabaseUrl) {
 
       // #1624 深化闭环验证：
       // 1) readRecoveryDiagnostics / readCompletionExecutionState 严格分列待核实用量与真实阻塞，不推荐对等待核实用量执行人工结清；
-      // 2) reconcileCanvasEffects 自动结算可证明的 provision，同时保持 undecided agent_run 与 replay_policy='never' 不变；
+      // 2) 对账保留缺少宿主回执的 provision 和 agent_run，人工逐条结清；
       // 3) 经真实 Fastify HTTP 路由验证 GET /jobs/:id、GET /canvases/:id/report（503/409 unavailable 分列与截断）与
       //    POST /jobs/:id/effects/:effectId/settlement 的服务端鉴权（401/403 拒绝、admin 200 结清）→ 收口门放行。
       const [provEffect] = await sql<{ id: string }[]>`
         INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, step, replay_policy, status, created_at)
-        VALUES (${probeAttempt.id}, ${probeAttemptJobId}, 'provision:auto-reconcile-1624', 'provision', 4, 'never', 'unknown', now() + interval '2 minutes')
+        VALUES (${probeAttempt.id}, ${probeAttemptJobId}, 'provision:unverified-1624', 'provision', 4, 'never', 'unknown', now() + interval '2 minutes')
         RETURNING id`;
       const { reconcileCanvasEffects } = await import("../job-attempt/reconcile-effects-runner.js");
       const autoRec = await reconcileCanvasEffects(sql as never, canvasId, jobId, `test-1624-${randomUUID().slice(0, 8)}`);
-      assert.equal(autoRec.applied, 1, "provable provision effect must be settled by reconcileCanvasEffects");
-      assert.equal(autoRec.remaining, 1, "only non-usage undecided effect must count as remaining");
-      assert.deepEqual(autoRec.remainingKinds, ["agent_run"], "undecided agent_run must remain unsettled without counting awaiting-usage rows");
+      assert.equal(autoRec.applied, 0);
+      assert.equal(autoRec.remaining, 2);
+      assert.deepEqual(autoRec.remainingKinds, ["agent_run", "provision"]);
 
       const { readRecoveryDiagnostics } = await import("../job-control/recovery-diagnostics.js");
       const diagBefore = await readRecoveryDiagnostics(sql as never, probeAttemptJobId);
@@ -1014,13 +1014,13 @@ if (!testDatabaseUrl) {
         });
         assert.equal(jobRes.statusCode, 200, jobRes.body);
         const jobJson = jobRes.json();
-        assert.equal(jobJson.effect_reconciliation.blocking_effects.length, 1);
+        assert.equal(jobJson.effect_reconciliation.blocking_effects.length, 2);
         assert.equal(jobJson.effect_reconciliation.blocking_effects[0].effect_row_id, unmatchedUnknown.id);
         assert.equal(jobJson.effect_reconciliation.usage_awaiting_verification.length, 25);
 
         const availBefore = await getTaskReportAvailability(canvasId);
         assert.equal(availBefore.blockers.includes("unsettled_effect"), true);
-        assert.equal(availBefore.blocking_effects?.length, 1);
+        assert.equal(availBefore.blocking_effects?.length, 2);
         assert.equal(availBefore.blocking_effects?.[0]?.effect_row_id, unmatchedUnknown.id);
         assert.equal(availBefore.usage_awaiting_verification?.length, 20);
         assert.equal(availBefore.usage_awaiting_verification_truncated, true);
@@ -1050,7 +1050,17 @@ if (!testDatabaseUrl) {
         });
         assert.equal(settledRes.statusCode, 200, settledRes.body);
 
-        // 结清唯一阻塞外部效果后，尽管仍有 25 条待核实用量，收口门与 execution_state 与 recovery-diagnostics 全部不再判阻塞
+        const stillBlocked = await evaluateAnalysisCompleteGate(sql as never, canvasId, { excludeJobId: jobId });
+        assert.ok(stillBlocked.blockers.includes("unsettled_effect"));
+        const provisionRes = await httpApp.inject({
+          method: "POST",
+          url: `/jobs/${probeAttemptJobId}/effects/${provEffect.id}/settlement`,
+          payload: { outcome: "not_applied", evidence: "宿主确认本次创建没有发生且不存在迟到请求", operation_id: "operator-2050" },
+          headers: { authorization: `Bearer ${adminTok.plaintext}` },
+        });
+        assert.equal(provisionRes.statusCode, 200, provisionRes.body);
+
+        // 结清两条阻塞外部效果后，尽管仍有 25 条待核实用量，收口门与 execution_state 与 recovery-diagnostics 全部不再判阻塞
         const gateAfterAdminSettle = await evaluateAnalysisCompleteGate(sql as never, canvasId, { excludeJobId: jobId });
         assert.equal(gateAfterAdminSettle.blockers.includes("unsettled_effect"), false);
         const { readCompletionExecutionState } = await import("../platform-api/completion-state.js");

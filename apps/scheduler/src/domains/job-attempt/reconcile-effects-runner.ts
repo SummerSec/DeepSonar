@@ -49,6 +49,7 @@ export const DEFAULT_RECONCILE_LIMIT = 5_000;
  */
 const EVIDENCE_QUERY = (limit: number) => `
 SELECT e.id::text AS id,
+       ${GATEWAY_USAGE_AWAITING_EXISTS_SQL} AS awaiting_usage,
        e.effect_kind,
        a.status AS attempt_status,
        coalesce(j.sandbox_id, a.sandbox_id) AS sandbox_id,
@@ -81,7 +82,7 @@ WHERE e.status IN ('unknown', 'effect_pending')
   -- before runner.provision and binds the sandbox afterwards, so settling it here
   -- would fabricate evidence for a resource that is still being created (#874).
   AND a.status <> 'active'
-ORDER BY e.effect_kind, e.created_at, e.id
+ORDER BY awaiting_usage, e.effect_kind, e.created_at, e.id
 LIMIT ${limit}`;
 
 interface EvidenceRow {
@@ -139,25 +140,6 @@ export interface UnsettledEffectCounts {
   readonly usage_awaiting_verification: number;
 }
 
-const AWAITING_USAGE_SQL_COUNT = `
-SELECT count(*)::int AS count
-FROM job_attempt_effects e
-JOIN job_attempts a ON a.id = e.attempt_id
-JOIN jobs j ON j.id = e.job_id
-WHERE e.status = 'unknown'
-  AND a.status <> 'active'
-  AND ${GATEWAY_USAGE_AWAITING_EXISTS_SQL}`;
-
-async function countAwaitingUsageNonActive(db: MigrationConnection): Promise<number> {
-  try {
-    const rows = (await db.unsafe(AWAITING_USAGE_SQL_COUNT)) as { count?: number | string }[];
-    const value = Number(rows?.[0]?.count ?? 0);
-    return Number.isSafeInteger(value) && value >= 0 ? value : 0;
-  } catch {
-    return 0;
-  }
-}
-
 function resolveSettlementState(blockingUndecided: number, awaitingUsage: number): ReconcileSettlementState {
   if (blockingUndecided > 0) return "blocked_undecided";
   return awaitingUsage > 0 ? "unblocked_awaiting_usage" : "all_settled";
@@ -172,9 +154,11 @@ function resolveSettlementState(blockingUndecided: number, awaitingUsage: number
 export async function scanUnknownEffects(db: MigrationConnection, limit = DEFAULT_RECONCILE_LIMIT) {
   // SAFETY: the projection above fixes every column name and type; postgres returns
   // exactly one row object per unknown effect, and toEvidence() re-validates each field.
-  const rows = (await db.unsafe(EVIDENCE_QUERY(limit))) as EvidenceRow[];
+  const rows = (await db.unsafe(EVIDENCE_QUERY(limit))) as (EvidenceRow & { awaiting_usage: boolean })[];
   const effects = rows.map(toEvidence);
-  return { effects, summary: summarizeEvidence(effects) };
+  // 只扣除同批次且仍未决的用量，防止批次外记录抵消未知创建结果。
+  const awaitingUsage = rows.filter(row => row.awaiting_usage && Number(row.usage_rows) === 0).length;
+  return { effects, summary: summarizeEvidence(effects), awaitingUsage };
 }
 
 /**
@@ -356,9 +340,8 @@ export async function runEffectReconcile(db: MigrationConnection, input: Reconci
   const limit = input.limit ?? DEFAULT_RECONCILE_LIMIT;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > DEFAULT_RECONCILE_LIMIT) throw new Error("INVALID_RECONCILE_LIMIT");
 
-  const { effects, summary } = await scanUnknownEffects(db, limit);
+  const { effects, summary, awaitingUsage } = await scanUnknownEffects(db, limit);
   if (input.action === "scan") {
-    const awaitingUsage = summary.undecided_count > 0 ? await countAwaitingUsageNonActive(db) : 0;
     const blockingUndecided = Math.max(0, summary.undecided_count - awaitingUsage);
     return {
       ok: blockingUndecided === 0,
@@ -402,17 +385,16 @@ export async function runEffectReconcile(db: MigrationConnection, input: Reconci
   }
 
   const remaining = await scanUnknownEffects(db, limit);
-  const awaitingUsage = remaining.summary.undecided_count > 0 ? await countAwaitingUsageNonActive(db) : 0;
-  const blockingUndecided = Math.max(0, remaining.summary.undecided_count - awaitingUsage);
+  const blockingUndecided = Math.max(0, remaining.summary.undecided_count - remaining.awaitingUsage);
   return {
     ok: blockingUndecided === 0,
     action: "apply",
     applied,
     remaining_unknown: remaining.summary.unknown_total,
-    usage_awaiting_verification_count: awaitingUsage,
+    usage_awaiting_verification_count: remaining.awaitingUsage,
     blocking_undecided_count: blockingUndecided,
     backlog_clear: remaining.summary.undecided_count === 0,
-    settlement_state: resolveSettlementState(blockingUndecided, awaitingUsage),
+    settlement_state: resolveSettlementState(blockingUndecided, remaining.awaitingUsage),
     summary: remaining.summary,
   };
 }

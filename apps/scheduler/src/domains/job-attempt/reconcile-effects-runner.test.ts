@@ -202,6 +202,7 @@ test("an effect on a still-active attempt is left to the kernel", async () => {
 
 test("#1624 reconcileCanvasEffects 只结算可证据证明的非活跃兄弟效果，绝不改写 undecided 或 replay_policy", async () => {
   const statements: string[] = [];
+  const usageId = uuid(103);
   const provId = "b3f5c1a2-0000-4000-8000-000000000101";
   const agentRunId = "b3f5c1a2-0000-4000-8000-000000000102";
   const db = Object.assign(async () => [], {
@@ -209,6 +210,9 @@ test("#1624 reconcileCanvasEffects 只结算可证据证明的非活跃兄弟效
       statements.push(sql);
       if (sql.includes("FROM job_attempt_effects e")) {
         return [
+          {
+            id: usageId, effect_kind: "gateway_model_request", usage_rows: 1,
+          },
           {
             id: provId,
             effect_kind: "provision",
@@ -232,7 +236,7 @@ test("#1624 reconcileCanvasEffects 只结算可证据证明的非活跃兄弟效
         ];
       }
       if (sql.includes("UPDATE job_attempt_effects")) {
-        return [{ id: provId }];
+        return [{ id: usageId }];
       }
       return [];
     },
@@ -245,10 +249,11 @@ test("#1624 reconcileCanvasEffects 只结算可证据证明的非活跃兄弟效
     "human-continuation:req-1624",
   );
   assert.equal(result.applied, 1);
-  assert.equal(result.remaining, 1);
-  assert.deepEqual(result.remainingKinds, ["agent_run"]);
+  assert.equal(result.remaining, 2);
+  assert.deepEqual(result.remainingKinds, ["agent_run", "provision"]);
   const updateSql = statements.find((stmt) => stmt.includes("UPDATE job_attempt_effects")) ?? "";
-  assert.match(updateSql, new RegExp(provId));
+  assert.match(updateSql, new RegExp(usageId));
+  assert.doesNotMatch(updateSql, new RegExp(provId));
   assert.doesNotMatch(updateSql, new RegExp(agentRunId));
   assert.match(updateSql, /"reconciled_by":"human-continuation-reconcile"/);
   assert.doesNotMatch(updateSql, /replay_policy\s*=/);
@@ -272,6 +277,7 @@ test("global count refuses missing or invalid query results rather than reportin
 test("#1975 runEffectReconcile returns ok=true with settlement_state=unblocked_awaiting_usage when only awaiting-usage remains", async () => {
   const row = {
     id: "00000000-0000-4000-8000-000000000777",
+    awaiting_usage: true,
     effect_kind: "gateway_model_request",
     attempt_status: "succeeded",
     sandbox_id: null,
@@ -281,12 +287,7 @@ test("#1975 runEffectReconcile returns ok=true with settlement_state=unblocked_a
     canvas_delivery_delivered: null,
   };
   const db = Object.assign(async () => [], {
-    unsafe: async (query: string) => {
-      if (query.includes("FROM job_attempt_effects e") && query.includes("SELECT count(*)::int AS count")) {
-        return [{ count: 1 }];
-      }
-      return [row];
-    },
+    unsafe: async () => [row],
   }) as unknown as MigrationConnection;
   const scanned = await runEffectReconcile(db, { action: "scan", operation_id: "op-awaiting-scan" });
   assert.equal(scanned.ok, true);
