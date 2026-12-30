@@ -143,6 +143,28 @@ test(
       assert.equal(outsideCalls.length, 3);
       assert.equal(insideTxCalls.length, 3, "stale stamp must fall back to tx-local prepare");
       assert.equal((await h.children(f2.hub)).length, 1);
+
+      // 4. Unprojected/cross-project node ref: preflight returns null so authoritative validation reports plan_source_unavailable.
+      const f3 = await h.fixture();
+      const base3 = h.proposal(f3);
+      const foreignProposal = {
+        ...base3,
+        plan: { ...base3.plan, tasks: [{ ...base3.plan.tasks[0]!, id: "x1", from: [randomUUID()] }] },
+      };
+      outsideCalls.length = 0;
+      insideTxCalls.length = 0;
+      assert.equal(
+        await sideEffects.preflightPlanSideEffects(sql as never, f3.hub, foreignProposal, { eventId: randomUUID() }),
+        null,
+        "unprojected node ref must skip preflight so validateAndPreparePlanV2 owns rejection order",
+      );
+      await assert.rejects(
+        () => app.ingestEvent(f3.hub, { v: 1, event_id: randomUUID(), type: "plan", payload: foreignProposal } as never),
+        (err: unknown) => err instanceof ControlInputError && err.code === "plan_source_unavailable",
+      );
+      assert.equal(outsideCalls.length, 0);
+      assert.equal(insideTxCalls.length, 0);
+      assert.equal((await h.children(f3.hub)).length, 0);
     } finally {
       await h.close();
     }

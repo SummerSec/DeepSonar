@@ -1,6 +1,7 @@
 export {
   applySubmitPlan,
   applySubmitPlanResult,
+  isPlanV2PreflightEligible,
   readPlanAudit,
 } from "./application.js";
 

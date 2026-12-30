@@ -30,7 +30,7 @@ import {
   type HubRoleDefinitionPayload,
 } from "@deepsonar/shared-types";
 import { validatePlanDecision } from "../plan-protocol/decision.js";
-import { applySubmitPlan, applySubmitPlanResult } from "../plan-protocol/index.js";
+import { applySubmitPlan, applySubmitPlanResult, isPlanV2PreflightEligible } from "../plan-protocol/index.js";
 import {
   drivePlanExecution,
   type PlanExecutionPorts,
@@ -1340,6 +1340,7 @@ export function createEventIngestionSideEffectApplication(
     const objective = readPersistedPlanObjective(canvas?.target_json);
     if (!canvas || !objective || objective.status !== "active" || parsed.data.revision.objective_id !== objective.objective_id
       || parsed.data.revision.expected_objective_revision !== objective.revision) return null;
+    if (!await isPlanV2PreflightEligible(tx, job as Record<string, unknown>, parsed.data as Extract<typeof parsed.data, { plan: { v: 2 } }>, canvasId, projectId, planJobId, objective)) return null;
     const tasks = parsed.data.plan.tasks;
     return runPlanPreflight(tx, {
       eventId: services.eventId, jobId, canvasId, projectId, planJobId,
