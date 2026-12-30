@@ -524,6 +524,79 @@ if (!testDatabaseUrl) {
     }
   });
 
+  test("#1995 GET /dashboard/overview open_needs_human_findings filters by open dispositions while keeping raw verify_status distribution", async () => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    const [
+      { default: Fastify },
+      { default: websocket },
+      { migrate, sql },
+      { registerRoutes },
+      { generateToken },
+    ] = await Promise.all([
+      import("fastify"),
+      import("@fastify/websocket"),
+      import("../../db.js"),
+      import("../../routes.js"),
+      import("../../auth.js"),
+    ]);
+    await migrate();
+    const app = Fastify({ logger: false });
+    await app.register(websocket);
+    registerRoutes(app);
+    await app.ready();
+
+    const projectId = randomUUID();
+    const canvasId = randomUUID();
+    const jobId = randomUUID();
+    const openFindingId = randomUUID();
+    const archivedFindingId = randomUUID();
+    const confirmedVulnFindingId = randomUUID();
+    const token = generateToken();
+
+    try {
+      await sql`INSERT INTO projects (id, name, status) VALUES (${projectId}, 'overview-open-needs-human', 'active')`;
+      await sql`INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+        VALUES ('overview-1995-readonly', ${projectId}, ${token.prefix}, ${token.hash}, ${["projects:read"]})`;
+      await sql`INSERT INTO canvases (id, project_id, title, target_json)
+        VALUES (${canvasId}, ${projectId}, 'overview-1995-task', ${sql.json({})})`;
+      await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+        VALUES (${jobId}, ${projectId}, ${canvasId}, 'audit', 'succeeded', ${sql.json({})})`;
+      await sql`INSERT INTO findings (id, project_id, job_id, fingerprint, title, verify_status, disposition)
+        VALUES
+          (${openFindingId}, ${projectId}, ${jobId}, ${`fp-open-${canvasId}`}, 'open needs_human', 'needs_human', 'open'),
+          (${archivedFindingId}, ${projectId}, ${jobId}, ${`fp-archived-${canvasId}`}, 'archived needs_human', 'needs_human', 'archived'),
+          (${confirmedVulnFindingId}, ${projectId}, ${jobId}, ${`fp-confirmed-vuln-${canvasId}`}, 'confirmed_vuln needs_human', 'needs_human', 'confirmed_vuln')`;
+
+      const readOverview = async () => {
+        const res = await app.inject({
+          method: "GET",
+          url: "/dashboard/overview",
+          headers: { authorization: `Bearer ${token.plaintext}` },
+        });
+        assert.equal(res.statusCode, 200, res.payload);
+        return res.json<import("./overview.js").DashboardOverview>();
+      };
+
+      const first = await readOverview();
+      assert.equal(first.totals.findings, 3);
+      assert.equal(first.distributions.findings.find((item) => item.key === "needs_human")?.count, 3);
+      assert.equal(first.totals.open_needs_human_findings, 1);
+
+      await sql`UPDATE findings SET disposition = 'archived' WHERE id = ${openFindingId}`;
+      const second = await readOverview();
+      assert.equal(second.totals.findings, 3);
+      assert.equal(second.distributions.findings.find((item) => item.key === "needs_human")?.count, 3);
+      assert.equal(second.totals.open_needs_human_findings, 0);
+    } finally {
+      await sql`DELETE FROM findings WHERE project_id = ${projectId}`;
+      await sql`DELETE FROM api_tokens WHERE project_id = ${projectId}`;
+      await sql`DELETE FROM jobs WHERE project_id = ${projectId}`;
+      await sql`DELETE FROM canvases WHERE project_id = ${projectId}`;
+      await deleteProjectsLeavingAuditShells(sql, [projectId]);
+      await app.close();
+    }
+  });
+
   after(async () => {
     const { sql } = await import("../../db.js");
     await sql.end({ timeout: 5 });
