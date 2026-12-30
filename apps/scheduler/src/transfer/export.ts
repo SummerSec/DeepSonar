@@ -34,7 +34,7 @@ import {
   type ModuleKey,
   type Preset,
 } from "./modules.js";
-import { ACTIVE_JOB_STATUSES, filterEnvVars, sanitizeAgentSnapshot, sanitizeFrozenSharedAssetCatalogItems } from "./sanitize.js";
+import { ACTIVE_JOB_STATUSES, filterEnvVars, sanitizeAgentSnapshot, sanitizeFrozenSharedAssetCatalogItemsStrict } from "./sanitize.js";
 
 export interface ExportOptions {
   preset: Preset;
@@ -454,23 +454,33 @@ async function collectTasks(
           AND selection_revision = ANY(${catalogRefs}::text[])
         ORDER BY selection_revision`
     : [];
-  const availableCatalogRefs = new Set(catalogRows.map((row) => String(row.selection_revision)));
+  const availableCatalogRefs = new Set<string>();
+  const validCatalogRows: Array<{ selection_revision: string; item_count: number; items_json: Array<Record<string, unknown>> }> = [];
+  let corruptCatalogCount = 0;
+  for (const row of catalogRows) {
+    const checked = sanitizeFrozenSharedAssetCatalogItemsStrict(row.items_json, row.item_count);
+    if (!checked.valid) {
+      corruptCatalogCount += 1;
+      continue;
+    }
+    const rev = String(row.selection_revision);
+    availableCatalogRefs.add(rev);
+    validCatalogRows.push({
+      selection_revision: rev,
+      item_count: checked.items.length,
+      items_json: checked.items,
+    });
+  }
   let unavailableCatalogJobs = 0;
-  if (catalogRows.length) {
+  if (validCatalogRows.length) {
     files.push({
       path: "data/shared_asset_frozen_catalogs.jsonl",
-      content: toJsonl(
-        catalogRows.map((row) => {
-          const sanitizedItems = sanitizeFrozenSharedAssetCatalogItems(row.items_json);
-          return {
-            selection_revision: String(row.selection_revision),
-            item_count: sanitizedItems.length,
-            items_json: sanitizedItems,
-          };
-        }),
-      ),
+      content: toJsonl(validCatalogRows),
     });
-    counts.shared_asset_frozen_catalogs = catalogRows.length;
+    counts.shared_asset_frozen_catalogs = validCatalogRows.length;
+  }
+  if (corruptCatalogCount > 0) {
+    warnings.push(`${corruptCatalogCount} 条外置共享资产冻结目录校验失败，已跳过导出，引用作业已标记为 unavailable`);
   }
   files.push({
     path: "data/jobs.jsonl",
