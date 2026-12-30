@@ -105,29 +105,11 @@ export async function queryRuntimeImageToolsObservability(
       FROM runtime_images ri
       JOIN runtime_image_versions v ON v.runtime_image_id = ri.id
       WHERE (${imageKey}::text IS NULL OR ri.image_key = ${imageKey})
-        AND (${versionId}::uuid IS NULL OR v.id = ${versionId}::uuid)
         AND (
           ${actorProjectId}::uuid IS NULL
           OR ri.official = true
           OR ${actorProjectId}::uuid = ANY(ri.visible_project_ids)
         )
-    ),
-    job_stats AS (
-      SELECT
-        j.agent_snapshot_json #>> '{runtime_image,runtime_image_version_id}' AS version_id_text,
-        count(*)::int AS total_jobs
-      FROM jobs j
-      WHERE j.agent_snapshot_json #>> '{runtime_image,runtime_image_version_id}' IS NOT NULL
-        AND (${effectiveProjectId}::uuid IS NULL OR j.project_id = ${effectiveProjectId}::uuid)
-      GROUP BY 1
-    ),
-    run_stats AS (
-      SELECT
-        r.runtime_image_version_id,
-        count(DISTINCT r.job_id)::int AS observed_jobs
-      FROM runtime_image_tool_usage_runs r
-      WHERE (${effectiveProjectId}::uuid IS NULL OR r.project_id = ${effectiveProjectId}::uuid)
-      GROUP BY r.runtime_image_version_id
     )
     SELECT
       rv.runtime_image_id,
@@ -139,22 +121,19 @@ export async function queryRuntimeImageToolsObservability(
       rv.trust_status,
       rv.tools_json,
       rv.tools_manifest_sha256,
-      (rv.trust_status = 'trusted' AND rv.trusted_rank = 1) AS is_current_latest_trusted,
-      COALESCE(js.total_jobs, 0)::int AS total_jobs,
-      COALESCE(rs.observed_jobs, 0)::int AS observed_jobs
+      (rv.trust_status = 'trusted' AND rv.trusted_rank = 1) AS is_current_latest_trusted
     FROM ranked_versions rv
-    LEFT JOIN job_stats js ON js.version_id_text = rv.runtime_image_version_id::text
-    LEFT JOIN run_stats rs ON rs.runtime_image_version_id = rv.runtime_image_version_id
-    WHERE (
-      ${includeHistorical}::boolean = true
-      OR (rv.trust_status = 'trusted' AND rv.trusted_rank = 1)
-      OR COALESCE(js.total_jobs, 0) > 0
-      OR COALESCE(rs.observed_jobs, 0) > 0
-    )
+    WHERE (${versionId}::uuid IS NULL OR rv.runtime_image_version_id = ${versionId}::uuid)
+      AND (
+        ${includeHistorical}::boolean = true
+        OR (rv.trust_status = 'trusted' AND rv.trusted_rank = 1)
+      )
     ORDER BY rv.image_key ASC, (rv.trust_status = 'trusted' AND rv.trusted_rank = 1) DESC, rv.created_at DESC
   `;
 
   const versionIds = versionRows.map((row) => String(row.runtime_image_version_id));
+  const jobStatsByVersion = new Map<string, number>();
+  const runStatsByVersion = new Map<string, number>();
   const usageByVersionTool = new Map<string, {
     invocationCount: number;
     usedJobs: number;
@@ -163,19 +142,46 @@ export async function queryRuntimeImageToolsObservability(
   }>();
 
   if (versionIds.length > 0) {
-    const usageRows = await db`
-      SELECT
-        u.runtime_image_version_id,
-        u.tool_name,
-        sum(u.invocation_count)::int AS invocation_count,
-        count(DISTINCT u.job_id)::int AS used_jobs,
-        count(DISTINCT u.project_id)::int AS used_projects,
-        max(u.last_observed_at) AS last_observed_at
-      FROM runtime_image_tool_usages u
-      WHERE u.runtime_image_version_id = ANY(${versionIds}::uuid[])
-        AND (${effectiveProjectId}::uuid IS NULL OR u.project_id = ${effectiveProjectId}::uuid)
-      GROUP BY u.runtime_image_version_id, u.tool_name
-    `;
+    const [jobStatsRows, runStatsRows, usageRows] = await Promise.all([
+      db`
+        SELECT
+          j.runtime_image_version_id AS version_id_text,
+          count(*)::int AS total_jobs
+        FROM jobs j
+        WHERE j.runtime_image_version_id IS NOT NULL
+          AND j.runtime_image_version_id = ANY(${versionIds}::text[])
+          AND (${effectiveProjectId}::uuid IS NULL OR j.project_id = ${effectiveProjectId}::uuid)
+        GROUP BY j.runtime_image_version_id
+      `,
+      db`
+        SELECT
+          r.runtime_image_version_id,
+          count(DISTINCT r.job_id)::int AS observed_jobs
+        FROM runtime_image_tool_usage_runs r
+        WHERE r.runtime_image_version_id = ANY(${versionIds}::uuid[])
+          AND (${effectiveProjectId}::uuid IS NULL OR r.project_id = ${effectiveProjectId}::uuid)
+        GROUP BY r.runtime_image_version_id
+      `,
+      db`
+        SELECT
+          u.runtime_image_version_id,
+          u.tool_name,
+          sum(u.invocation_count)::int AS invocation_count,
+          count(DISTINCT u.job_id)::int AS used_jobs,
+          count(DISTINCT u.project_id)::int AS used_projects,
+          max(u.last_observed_at) AS last_observed_at
+        FROM runtime_image_tool_usages u
+        WHERE u.runtime_image_version_id = ANY(${versionIds}::uuid[])
+          AND (${effectiveProjectId}::uuid IS NULL OR u.project_id = ${effectiveProjectId}::uuid)
+        GROUP BY u.runtime_image_version_id, u.tool_name
+      `,
+    ]);
+    for (const row of jobStatsRows) {
+      jobStatsByVersion.set(String(row.version_id_text), Number(row.total_jobs ?? 0));
+    }
+    for (const row of runStatsRows) {
+      runStatsByVersion.set(String(row.runtime_image_version_id), Number(row.observed_jobs ?? 0));
+    }
     for (const row of usageRows) {
       const key = `${String(row.runtime_image_version_id)}::${String(row.tool_name).toLowerCase()}`;
       usageByVersionTool.set(key, {
@@ -199,8 +205,8 @@ export async function queryRuntimeImageToolsObservability(
 
   for (const row of versionRows) {
     const vId = String(row.runtime_image_version_id);
-    const totalJobs = Number(row.total_jobs ?? 0);
-    const observedJobsRaw = Number(row.observed_jobs ?? 0);
+    const totalJobs = jobStatsByVersion.get(vId) ?? 0;
+    const observedJobsRaw = runStatsByVersion.get(vId) ?? 0;
     // 确保 observed_jobs 不因历史快照字段缺失超过 total_jobs 口径
     const effectiveTotalJobs = Math.max(totalJobs, observedJobsRaw);
     const uncollectedJobs = Math.max(0, effectiveTotalJobs - observedJobsRaw);

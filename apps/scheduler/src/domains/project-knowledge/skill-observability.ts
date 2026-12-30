@@ -1,5 +1,5 @@
 /**
- * #1850 业务 Skill 加载记录与状态展示只读可观测统计（零 Schema 变更）。
+ * #1850 业务 Skill 加载记录与状态展示只读可观测统计（#2008 改读 jobs.skill_observability_meta_json 行内投影列）。
  *
  * 硬边界：
  * - 严格只读，不新增强制读取、自动选择、派发或重放；
@@ -357,7 +357,33 @@ export interface ObservabilityJobInput {
   id: string;
   type: string;
   transcript_uri: string | null;
-  agent_snapshot_json: unknown;
+  agent_snapshot_json?: unknown;
+  skill_observability_meta_json?: unknown;
+}
+
+export function resolveJobSkillObservabilityFlags(job: ObservabilityJobInput): {
+  authorized: boolean;
+  hasCatalogSkills: boolean;
+} {
+  const meta = job.skill_observability_meta_json;
+  if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+    const rec = meta as Record<string, unknown>;
+    if (typeof rec.authorized === "boolean") {
+      const projectSkillCount = Number(rec.project_skill_count ?? 0);
+      const externalModuleCount = Number(rec.external_module_count ?? 0);
+      const hasCatalogSkills =
+        (Number.isFinite(projectSkillCount) && projectSkillCount > 0)
+        || (Number.isFinite(externalModuleCount) && externalModuleCount > 0);
+      return { authorized: rec.authorized, hasCatalogSkills };
+    }
+  }
+  const authorized = isSkillCatalogAuthorized(job.agent_snapshot_json);
+  if (!authorized) return { authorized: false, hasCatalogSkills: false };
+  const scope = countSnapshotCatalogScope(job.agent_snapshot_json);
+  return {
+    authorized: true,
+    hasCatalogSkills: scope.external_module_count > 0 || scope.project_skill_count > 0,
+  };
 }
 
 export interface ObservabilityUsageInput {
@@ -418,11 +444,10 @@ export function computeProjectSkillObservability(
     if (job.transcript_uri && job.transcript_uri.trim().length > 0) {
       archiveCoveredJobIds.add(job.id);
     }
-    const authorized = isSkillCatalogAuthorized(job.agent_snapshot_json);
-    if (!authorized) continue;
+    const flags = resolveJobSkillObservabilityFlags(job);
+    if (!flags.authorized) continue;
     authorizedJobIds.add(job.id);
-    const scope = countSnapshotCatalogScope(job.agent_snapshot_json);
-    if (scope.external_module_count > 0 || scope.project_skill_count > 0) {
+    if (flags.hasCatalogSkills) {
       observedGroupJobIds.add(job.id);
     }
   }
@@ -1077,34 +1102,7 @@ export async function readProjectSkillObservability(
         id,
         type,
         transcript_uri,
-        jsonb_strip_nulls(jsonb_build_object(
-          'platform_tools', agent_snapshot_json->'platform_tools',
-          'project_knowledge_catalog', CASE
-            WHEN jsonb_typeof(agent_snapshot_json->'project_knowledge_catalog'->'entries') = 'array'
-            THEN jsonb_build_object(
-              'entries', COALESCE((
-                SELECT jsonb_agg(jsonb_build_object('kind', entry->'kind'))
-                FROM jsonb_array_elements(agent_snapshot_json->'project_knowledge_catalog'->'entries') AS entry
-                WHERE jsonb_typeof(entry) = 'object'
-              ), '[]'::jsonb)
-            )
-            ELSE NULL
-          END,
-          'job_skill_catalog', CASE
-            WHEN jsonb_typeof(agent_snapshot_json->'job_skill_catalog'->'sources') = 'array'
-            THEN jsonb_build_object(
-              'sources', COALESCE((
-                SELECT jsonb_agg(jsonb_build_object(
-                  'module_count', src->'module_count',
-                  'source_synced_at', src->'source_synced_at'
-                ))
-                FROM jsonb_array_elements(agent_snapshot_json->'job_skill_catalog'->'sources') AS src
-                WHERE jsonb_typeof(src) = 'object'
-              ), '[]'::jsonb)
-            )
-            ELSE NULL
-          END
-        )) AS agent_snapshot_json
+        skill_observability_meta_json
       FROM jobs
       WHERE project_id = ${projectId}
         AND (${since}::timestamptz IS NULL OR created_at >= ${since}::timestamptz)
@@ -1112,9 +1110,9 @@ export async function readProjectSkillObservability(
         AND (${jobType}::text IS NULL OR type = ${jobType})
         AND (
           ${version}::text IS NULL
-          OR agent_snapshot_json->'job_skill_catalog'->>'catalog_hash' = ${version}
-          OR agent_snapshot_json->>'platform_version' = ${version}
-          OR agent_snapshot_json->>'scheduler_version' = ${version}
+          OR skill_observability_meta_json->>'catalog_hash' = ${version}
+          OR skill_observability_meta_json->>'platform_version' = ${version}
+          OR skill_observability_meta_json->>'scheduler_version' = ${version}
         )`,
   ]);
 
@@ -1211,9 +1209,9 @@ export async function readProjectSkillObservabilityDetails(
       AND (${jobType}::text IS NULL OR type = ${jobType})
       AND (
         ${version}::text IS NULL
-        OR agent_snapshot_json->'job_skill_catalog'->>'catalog_hash' = ${version}
-        OR agent_snapshot_json->>'platform_version' = ${version}
-        OR agent_snapshot_json->>'scheduler_version' = ${version}
+        OR skill_observability_meta_json->>'catalog_hash' = ${version}
+        OR skill_observability_meta_json->>'platform_version' = ${version}
+        OR skill_observability_meta_json->>'scheduler_version' = ${version}
       )`;
 
   const jobIds = jobs.map((job) => job.id);

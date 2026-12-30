@@ -28,7 +28,7 @@ import {
   topologicalCopyOrder,
 } from "./schema-rebuild.js";
 import { DEEPSONAR_SKILLS_SOURCE_ID, OFFICIAL_SKILL_SOURCE_ID } from "./domains/skill-source/official-catalog.js";
-import { parseTableManifest, SCHEMA_FILE } from "./migration-runner.js";
+import { parseGeneratedColumns, parseTableManifest, SCHEMA_FILE } from "./migration-runner.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import { LEGACY_PLAN_OBJECTIVE_KEYS, legacyPlanObjectiveBackfillSql } from "./schema-rebuild-plan-objective.js";
 
@@ -101,7 +101,7 @@ test("rebuild plan treats catalog tables as baseline-owned when source is empty"
      CREATE TABLE role_configs (id uuid);`,
   );
   assert.equal(manifest.has("schema_meta"), true);
-  assert.equal(SCHEMA_VERSION, 114);
+  assert.equal(SCHEMA_VERSION, 115);
   const dataLayerBackfill = legacyRuntimeDataLayersBackfillSql();
   assert.match(dataLayerBackfill, /UPDATE runtime_data_layers/);
   assert.match(dataLayerBackfill, /SET enabled = true/);
@@ -400,6 +400,16 @@ test("#1598 legacy credential model_catalog_json backfill strips retired CLIs wi
   assert.match(sql, /'\{\s*compatible_agent_clis\s*\}'/);
   assert.match(sql, /'\[\]'::jsonb/);
   assert.doesNotMatch(sql, /\["pi",\s*"dsh"\]/, "retired-only entries must normalize to [], never all CLIs");
+});
+
+test("parseGeneratedColumns detects stored generated columns and excludes IDENTITY columns", async () => {
+  const body = await readFile(SCHEMA_FILE, "utf8");
+  const generated = parseGeneratedColumns(body);
+  assert.deepEqual(
+    [...(generated.get("jobs") ?? [])].sort(),
+    ["runtime_image_version_id", "skill_observability_meta_json"],
+  );
+  assert.equal(generated.has("audit_logs"), false);
 });
 
 test("waiting_human v2 maintenance gate exempts gatewayUsageAwaitingVerification only when required ledger/effect columns exist", async () => {

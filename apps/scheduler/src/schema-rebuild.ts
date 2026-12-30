@@ -10,7 +10,7 @@ import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { baselineTransactionBody, MIGRATE_LOCK_ID, parseTableManifest, runMigrations, SCHEMA_FILE, type MigrationConnection } from "./migration-runner.js";
+import { baselineTransactionBody, MIGRATE_LOCK_ID, parseGeneratedColumns, parseTableManifest, runMigrations, SCHEMA_FILE, type MigrationConnection } from "./migration-runner.js";
 import { assertOwnedSequencesAligned, preparePublicSearchPath, reconcileOwnedSequences } from "./owned-sequences.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import { capturePublicAcl, restorePublicSchemaAcl, restorePublicObjectAcl } from "./schema-rebuild-acl.js";
@@ -85,7 +85,7 @@ export type RebuildResult = {
 };
 
 type TableNameRow = { table_name: string };
-type ColumnRow = { table_name: string; column_name: string; is_identity: string };
+type ColumnRow = { table_name: string; column_name: string; is_identity: string; is_generated: string };
 type CountRow = { count: number };
 type VersionRow = { version: number };
 type JobRow = { id: string; status: string; type: string };
@@ -184,18 +184,19 @@ async function listBaseTables(db: MigrationConnection, schema: string): Promise<
 async function readColumnMap(
   db: MigrationConnection,
   schema: string,
-): Promise<Map<string, { columns: Set<string>; identity: Set<string> }>> {
+): Promise<Map<string, { columns: Set<string>; identity: Set<string>; generated: Set<string> }>> {
   const rows = await db<ColumnRow>`
-    SELECT table_name, column_name, is_identity
+    SELECT table_name, column_name, is_identity, is_generated
     FROM information_schema.columns
     WHERE table_schema = ${schema}
     ORDER BY table_name, ordinal_position
   `;
-  const map = new Map<string, { columns: Set<string>; identity: Set<string> }>();
+  const map = new Map<string, { columns: Set<string>; identity: Set<string>; generated: Set<string> }>();
   for (const row of rows) {
-    const current = map.get(row.table_name) ?? { columns: new Set<string>(), identity: new Set<string>() };
+    const current = map.get(row.table_name) ?? { columns: new Set<string>(), identity: new Set<string>(), generated: new Set<string>() };
     current.columns.add(row.column_name);
     if (row.is_identity === "YES") current.identity.add(row.column_name);
+    if (row.is_generated === "ALWAYS") current.generated.add(row.column_name);
     map.set(row.table_name, current);
   }
   return map;
@@ -278,7 +279,9 @@ export async function planSchemaRebuild(
 ): Promise<RebuildPlan> {
   const targetVersion = options.targetVersion ?? SCHEMA_VERSION;
   const schemaFile = options.schemaFile ?? SCHEMA_FILE;
-  const expected = parseTableManifest(readFileSync(schemaFile, "utf8"));
+  const schemaSql = readFileSync(schemaFile, "utf8");
+  const expected = parseTableManifest(schemaSql);
+  const targetGenerated = parseGeneratedColumns(schemaSql);
   const sourceTables = await listBaseTables(db, "public");
   const sourceColumns = await readColumnMap(db, "public");
   assertRetiredQueueSource(sourceColumns, expected);
@@ -318,7 +321,10 @@ export async function planSchemaRebuild(
       continue;
     }
     const sourceRows = await countRows(db, "public", table);
-    const copied = intersectColumns(source.columns, targetCols);
+    const generatedCols = targetGenerated.get(table);
+    const copied = intersectColumns(source.columns, targetCols).filter(
+      (column) => !generatedCols?.has(column),
+    );
     const dropped = [...source.columns].filter((column) => !targetCols.has(column)).sort();
     const added = [...targetCols].filter((column) => !source.columns.has(column)).sort();
     const keepBaseline = CATALOG_TABLES.has(table) && sourceRows === 0;
@@ -747,7 +753,9 @@ export async function rebuildSchemaToLatest(
       const target = targetColumns.get(table);
       const source = sourceColumns.get(table);
       if (!target || !source) continue;
-      const columns = intersectColumns(source.columns, target.columns);
+      const columns = intersectColumns(source.columns, target.columns).filter(
+        (column) => !target.generated.has(column),
+      );
       if (columns.length === 0) continue;
       await db.unsafe(`DELETE FROM public.${quoteIdent(table)}`);
       await db.unsafe(

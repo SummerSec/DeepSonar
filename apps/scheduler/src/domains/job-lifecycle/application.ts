@@ -1514,7 +1514,8 @@ export function createSqlJobLifecycleApplication(
         const result = await tx`
           WITH prev AS (
             SELECT id, status AS prev_status, project_id FROM jobs
-            WHERE agent_snapshot_json #>> '{runtime_image,runtime_image_version_id}' = ${versionId}
+            WHERE runtime_image_version_id IS NOT NULL
+              AND runtime_image_version_id = ${versionId}
               AND status IN ('pending','claimed','provisioning','running','waiting_human')
             FOR NO KEY UPDATE
           )

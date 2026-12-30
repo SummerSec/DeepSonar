@@ -211,4 +211,141 @@ if (!testDatabaseUrl) {
       await deleteProjectsLeavingAuditShells(sql, [projectA, projectB]);
     }
   });
+
+  test("#2008 observability defaults strictly to latest trusted version and uses jobs_runtime_image_version_idx", async () => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    process.env.AGENT_MODE = "fake";
+    const { migrate, sql } = await import("../../db.js");
+    const { createRuntimeImageToolUsageObserver } = await import("./tool-usage-observer.js");
+    const { queryRuntimeImageToolsObservability } = await import("./tool-observability.js");
+    await migrate();
+
+    const suffix = randomUUID().slice(0, 8);
+    const projectId = randomUUID();
+    const canvasId = randomUUID();
+    const imageId = randomUUID();
+    const imageKey = `deepsonar-latest-${suffix}`;
+    const oldVersionId = randomUUID();
+    const newVersionId = randomUUID();
+    const oldJobId = randomUUID();
+    const newJobId = randomUUID();
+    const oldAttemptId = randomUUID();
+    const newAttemptId = randomUUID();
+    const digestOld = `sha256:${"1".repeat(64)}`;
+    const digestNew = `sha256:${"2".repeat(64)}`;
+
+    try {
+      await sql`INSERT INTO projects (id, name, description) VALUES (${projectId}, ${`ObsLatest ${suffix}`}, 'fixture')`;
+      await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasId}, ${projectId}, 'Canvas')`;
+      await sql`
+        INSERT INTO runtime_images (id, image_key, name, description, publisher, source_kind, official, enabled)
+        VALUES (${imageId}, ${imageKey}, 'ObsLatest Fixture', 'fixture', 'SummerSec', 'official', true, true)
+      `;
+      await sql`
+        INSERT INTO runtime_image_versions (
+          id, runtime_image_id, version, image_ref, resolved_ref, digest,
+          platforms_json, trust_status, tools_json, promoted_at
+        ) VALUES
+          (
+            ${oldVersionId}, ${imageId}, '1.0.0',
+            ${`ghcr.io/summersec/${imageKey}@${digestOld}`},
+            ${`ghcr.io/summersec/${imageKey}@${digestOld}`},
+            ${digestOld}, ${sql.json(["linux/amd64"] as never)}, 'trusted',
+            ${sql.json([{ name: "curl", version: "8.0" }] as never)},
+            now() - interval '2 days'
+          ),
+          (
+            ${newVersionId}, ${imageId}, '2.0.0',
+            ${`ghcr.io/summersec/${imageKey}@${digestNew}`},
+            ${`ghcr.io/summersec/${imageKey}@${digestNew}`},
+            ${digestNew}, ${sql.json(["linux/amd64"] as never)}, 'trusted',
+            ${sql.json([{ name: "jq", version: "1.7" }] as never)},
+            now()
+          )
+      `;
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+        VALUES
+          (${oldJobId}, ${projectId}, ${canvasId}, 'explore', 'succeeded', ${sql.json({ runtime_image: { runtime_image_id: imageId, runtime_image_version_id: oldVersionId, image_key: imageKey } } as never)}),
+          (${newJobId}, ${projectId}, ${canvasId}, 'explore', 'succeeded', ${sql.json({ runtime_image: { runtime_image_id: imageId, runtime_image_version_id: newVersionId, image_key: imageKey } } as never)})
+      `;
+      await sql`
+        INSERT INTO job_attempts (id, job_id, attempt_no, status)
+        VALUES
+          (${oldAttemptId}, ${oldJobId}, 1, 'succeeded'),
+          (${newAttemptId}, ${newJobId}, 1, 'succeeded')
+      `;
+      const oldObserver = createRuntimeImageToolUsageObserver({
+        db: sql,
+        projectId,
+        jobId: oldJobId,
+        attemptId: oldAttemptId,
+        runtimeImageId: imageId,
+        runtimeImageVersionId: oldVersionId,
+        imageKey,
+        toolsManifestSha256: null,
+        flushIntervalMs: 60_000,
+      });
+      oldObserver.observeStreamEvent("bash", { command: "curl http://127.0.0.1" });
+      await oldObserver.flush();
+
+      const newObserver = createRuntimeImageToolUsageObserver({
+        db: sql,
+        projectId,
+        jobId: newJobId,
+        attemptId: newAttemptId,
+        runtimeImageId: imageId,
+        runtimeImageVersionId: newVersionId,
+        imageKey,
+        toolsManifestSha256: null,
+        flushIntervalMs: 60_000,
+      });
+      newObserver.observeStreamEvent("bash", { command: "jq '.' file.json" });
+      await newObserver.flush();
+
+      // 默认 includeHistorical=false 严格仅返回最新可信版本，不混入旧版本与旧版本 total_jobs。
+      const latestOnly = await queryRuntimeImageToolsObservability(sql, {}, { imageKey });
+      assert.deepEqual(latestOnly.versions.map((v) => v.runtime_image_version_id), [newVersionId]);
+      assert.equal(latestOnly.versions[0]?.is_current_latest_trusted, true);
+      assert.equal(latestOnly.summary.version_count, 1);
+      assert.equal(latestOnly.summary.total_jobs, 1);
+      assert.equal(latestOnly.summary.observed_jobs, 1);
+      assert.equal(latestOnly.items.some((i) => i.runtime_image_version_id === oldVersionId), false);
+      assert.equal(latestOnly.items.find((i) => i.tool_name === "jq")?.runtime_image_version_id, newVersionId);
+
+      // 显式 includeHistorical=true 返回两个版本。
+      const withHistorical = await queryRuntimeImageToolsObservability(sql, {}, { imageKey, includeHistorical: true });
+      assert.deepEqual(
+        withHistorical.versions.map((v) => v.runtime_image_version_id).sort(),
+        [oldVersionId, newVersionId].sort(),
+      );
+      assert.equal(withHistorical.summary.total_jobs, 2);
+
+      // 显式指定旧版本 versionId 时返回旧版本，且 is_current_latest_trusted 仍为 false（先按可见范围排名再按 ID 筛选）。
+      const explicitOld = await queryRuntimeImageToolsObservability(sql, {}, { imageKey, versionId: oldVersionId });
+      assert.deepEqual(explicitOld.versions.map((v) => v.runtime_image_version_id), [oldVersionId]);
+      assert.equal(explicitOld.versions[0]?.is_current_latest_trusted, false);
+      assert.equal(explicitOld.summary.total_jobs, 1);
+
+      // EXPLAIN 验证走 jobs_runtime_image_version_idx 索引扫描。
+      await sql.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL enable_seqscan = off");
+        const explainRows = await tx`
+          EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+          SELECT j.runtime_image_version_id AS version_id_text, count(*)::int AS total_jobs
+          FROM jobs j
+          WHERE j.runtime_image_version_id IS NOT NULL
+            AND j.runtime_image_version_id = ANY(${[newVersionId]}::text[])
+          GROUP BY j.runtime_image_version_id
+        `;
+        const planText = JSON.stringify(explainRows);
+        assert.match(planText, /jobs_runtime_image_version_idx/);
+      });
+    } finally {
+      await sql`DELETE FROM jobs WHERE id IN (${oldJobId}, ${newJobId})`;
+      await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
+      await sql`DELETE FROM runtime_images WHERE id = ${imageId}`;
+      await deleteProjectsLeavingAuditShells(sql, [projectId]);
+    }
+  });
 }
