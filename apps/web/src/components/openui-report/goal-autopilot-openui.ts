@@ -55,13 +55,16 @@ function serializeMetric(
 function buildMetricsList(data: ProjectGoalAutopilotResponse): string[] {
   const fs = data.findings_summary;
   if (fs) {
+    const activeHighCritical = fs.active_confirmed_by_severity.critical + fs.active_confirmed_by_severity.high;
     return [
-      serializeMetric("已确认发现簇", String(fs.confirmed_distinct_clusters), fs.confirmed_distinct_clusters > 0 ? "success" : "neutral"),
-      serializeMetric("已确认原始数", String(fs.confirmed_raw_count), fs.confirmed_raw_count > 0 ? "info" : "neutral"),
+      serializeMetric("有效高危/严重", String(activeHighCritical), activeHighCritical > 0 ? "danger" : "neutral"),
+      serializeMetric("有效已确认簇", String(fs.active_confirmed_distinct_clusters), fs.active_confirmed_distinct_clusters > 0 ? "success" : "neutral"),
+      ...(fs.current_round
+        ? [serializeMetric("本轮新增有效簇", String(fs.current_round.active_confirmed_distinct_clusters), fs.current_round.active_confirmed_distinct_clusters > 0 ? "success" : "neutral")]
+        : []),
       serializeMetric("待验证", String(fs.pending_or_verifying_count), fs.pending_or_verifying_count > 0 ? "warn" : "neutral"),
       serializeMetric("待人工", String(fs.needs_human_count + data.slots.waiting_human_count), fs.needs_human_count + data.slots.waiting_human_count > 0 ? "warn" : "neutral"),
       serializeMetric("在途任务", `${data.slots.occupied_slots}/${data.slots.project_limit}`, data.slots.occupied_slots >= data.slots.project_limit ? "warn" : "info"),
-      serializeMetric("运行中", String(data.slots.running_count), data.slots.running_count > 0 ? "info" : "neutral"),
     ];
   }
   return [
@@ -78,21 +81,17 @@ function buildEvaluationMetricsList(data: ProjectGoalAutopilotResponse): string[
   const fs = data.findings_summary;
   if (fs) {
     const waitingTotal = fs.needs_human_count + data.slots.waiting_human_count;
-    const confirmedMetrics = fs.confirmed_raw_count === fs.confirmed_distinct_clusters
-      ? [
-          serializeMetric(
-            "已确认发现",
-            String(fs.confirmed_distinct_clusters),
-            fs.confirmed_distinct_clusters > 0 ? "success" : "neutral",
-            "去重簇与原始确认数一致",
-          ),
-        ]
-      : [
-          serializeMetric("已确认发现簇", String(fs.confirmed_distinct_clusters), fs.confirmed_distinct_clusters > 0 ? "success" : "neutral"),
-          serializeMetric("已确认原始数", String(fs.confirmed_raw_count), fs.confirmed_raw_count > 0 ? "info" : "neutral"),
-        ];
+    const activeHighCritical = fs.active_confirmed_by_severity.critical + fs.active_confirmed_by_severity.high;
     return [
-      ...confirmedMetrics,
+      serializeMetric("有效高危/严重", String(activeHighCritical), activeHighCritical > 0 ? "danger" : "neutral"),
+      serializeMetric(
+        "有效已确认簇",
+        String(fs.active_confirmed_distinct_clusters),
+        fs.active_confirmed_distinct_clusters > 0 ? "success" : "neutral",
+      ),
+      ...(fs.current_round
+        ? [serializeMetric("本轮新增有效簇", String(fs.current_round.active_confirmed_distinct_clusters), fs.current_round.active_confirmed_distinct_clusters > 0 ? "success" : "neutral")]
+        : []),
       serializeMetric("待验证", String(fs.pending_or_verifying_count), fs.pending_or_verifying_count > 0 ? "warn" : "neutral"),
       serializeMetric("待人工", String(waitingTotal), waitingTotal > 0 ? "warn" : "neutral"),
     ];
@@ -141,8 +140,12 @@ export function buildGoalAutopilotMarkdown(data: ProjectGoalAutopilotResponse): 
     `- **任务计数**：运行中 ${data.slots.running_count} · 待人工 ${data.slots.waiting_human_count} · 已完成 ${data.slots.completed_count} · 失败 ${data.slots.failed_count}`,
   ];
   if (fs) {
+    const activeHighCritical = fs.active_confirmed_by_severity.critical + fs.active_confirmed_by_severity.high;
+    const roundSuffix = fs.current_round
+      ? ` · 本轮新增有效簇 ${fs.current_round.active_confirmed_distinct_clusters}`
+      : "";
     lines.push(
-      `- **发现统计**：已确认发现簇 ${fs.confirmed_distinct_clusters} · 已确认原始数 ${fs.confirmed_raw_count} · 待验证 ${fs.pending_or_verifying_count} · 待人工 ${fs.needs_human_count}`,
+      `- **发现统计**：有效高危/严重 ${activeHighCritical} · 有效已确认簇 ${fs.active_confirmed_distinct_clusters}${roundSuffix} · 已归档确认簇 ${fs.archived_confirmed_distinct_clusters} · 待验证 ${fs.pending_or_verifying_count} · 待人工 ${fs.needs_human_count}`,
     );
   }
   if (round) {
@@ -328,8 +331,12 @@ export function buildGoalEvaluationMarkdown(
     `- **触发**：${signal} · 第 ${round?.round_number ?? 1} 轮 v${decision.goal_revision}`,
   ];
   if (fs) {
+    const activeHighCritical = fs.active_confirmed_by_severity.critical + fs.active_confirmed_by_severity.high;
+    const roundSuffix = fs.current_round
+      ? ` · 本轮新增有效簇 ${fs.current_round.active_confirmed_distinct_clusters}`
+      : "";
     lines.push(
-      `- **发现统计**：已确认发现簇 ${fs.confirmed_distinct_clusters} · 已确认原始数 ${fs.confirmed_raw_count} · 待验证 ${fs.pending_or_verifying_count} · 待人工 ${fs.needs_human_count}`,
+      `- **发现统计**：有效高危/严重 ${activeHighCritical} · 有效已确认簇 ${fs.active_confirmed_distinct_clusters}${roundSuffix} · 已归档确认簇 ${fs.archived_confirmed_distinct_clusters} · 待验证 ${fs.pending_or_verifying_count} · 待人工 ${fs.needs_human_count}`,
     );
   } else {
     lines.push(

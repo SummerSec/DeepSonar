@@ -1196,6 +1196,16 @@ test("P0-3a formatGoalAutopilotFindingsSection 归一化计数、截断与标题
     findings_summary: {
       confirmed_distinct_clusters: 0,
       confirmed_raw_count: 0,
+      active_confirmed_distinct_clusters: 0,
+      archived_confirmed_distinct_clusters: 0,
+      active_confirmed_by_severity: {
+        critical: 0,
+        high: 0,
+        medium: 0,
+        low: 0,
+        unset: 0,
+      },
+      current_round: null,
       pending_or_verifying_count: 0,
       needs_human_count: 0,
       refuted_or_false_positive_count: 0,
@@ -1209,6 +1219,30 @@ test("P0-3a formatGoalAutopilotFindingsSection 归一化计数、截断与标题
     counts: JSON.stringify({
       confirmed_distinct_clusters: RECENT_CONFIRMED_FINDINGS_LIMIT,
       confirmed_raw_count: 25,
+      active_confirmed_distinct_clusters: 18,
+      archived_confirmed_distinct_clusters: 2,
+      active_confirmed_by_severity: {
+        critical: 1,
+        high: 3,
+        medium: 12,
+        low: 1,
+        unset: 1,
+      },
+      current_round: {
+        round_id: "00000000-0000-4000-8000-000000000201",
+        round_number: 2,
+        round_started_at: "2026-12-30T00:00:00.000Z",
+        dispatched_canvas_count: 1,
+        completed_canvas_count: 0,
+        active_confirmed_distinct_clusters: 2,
+        active_confirmed_by_severity: {
+          critical: 0,
+          high: 1,
+          medium: 1,
+          low: 0,
+          unset: 0,
+        },
+      },
       pending_or_verifying_count: -3,
       needs_human_count: "NaN",
       refuted_or_false_positive_count: 4.9,
@@ -1220,6 +1254,8 @@ test("P0-3a formatGoalAutopilotFindingsSection 归一化计数、截断与标题
         title: "x".repeat(200),
         severity: "high",
         verify_status: "pending",
+        disposition: "open",
+        in_current_round: true,
         canvas_id: "c-1",
         dedupe_cluster_id: "",
         cluster_confirmed_count: 0,
@@ -1229,6 +1265,30 @@ test("P0-3a formatGoalAutopilotFindingsSection 归一化计数、截断与标题
   assert.deepEqual(exactLimit.findings_summary, {
     confirmed_distinct_clusters: RECENT_CONFIRMED_FINDINGS_LIMIT,
     confirmed_raw_count: 25,
+    active_confirmed_distinct_clusters: 18,
+    archived_confirmed_distinct_clusters: 2,
+    active_confirmed_by_severity: {
+      critical: 1,
+      high: 3,
+      medium: 12,
+      low: 1,
+      unset: 1,
+    },
+    current_round: {
+      round_id: "00000000-0000-4000-8000-000000000201",
+      round_number: 2,
+      round_started_at: "2026-12-30T00:00:00.000Z",
+      dispatched_canvas_count: 1,
+      completed_canvas_count: 0,
+      active_confirmed_distinct_clusters: 2,
+      active_confirmed_by_severity: {
+        critical: 0,
+        high: 1,
+        medium: 1,
+        low: 0,
+        unset: 0,
+      },
+    },
     pending_or_verifying_count: 0,
     needs_human_count: 0,
     refuted_or_false_positive_count: 4,
@@ -1238,6 +1298,8 @@ test("P0-3a formatGoalAutopilotFindingsSection 归一化计数、截断与标题
   assert.equal(exactLimit.recent_confirmed_findings.length, 1);
   assert.equal(exactLimit.recent_confirmed_findings[0]?.title.length, 140);
   assert.equal(exactLimit.recent_confirmed_findings[0]?.verify_status, "confirmed");
+  assert.equal(exactLimit.recent_confirmed_findings[0]?.disposition, "open");
+  assert.equal(exactLimit.recent_confirmed_findings[0]?.in_current_round, true);
   assert.equal(exactLimit.recent_confirmed_findings[0]?.dedupe_cluster_id, null);
   assert.equal(exactLimit.recent_confirmed_findings[0]?.cluster_confirmed_count, 1);
 
@@ -1321,14 +1383,28 @@ test("P0-3a buildBoundedProjectSummary 仅查询已确认且按簇去重的发�
   assert.match(findingsQuery.sqlText, /COALESCE\(pf\.duplicate_target_disposition, ''\) <> 'rejected_fp'/);
   assert.match(findingsQuery.sqlText, /LEFT JOIN finding_research fr ON fr\.finding_id = f\.id AND fr\.project_id = f\.project_id/);
   assert.match(findingsQuery.sqlText, /LEFT JOIN findings f_dup ON f_dup\.id = f\.duplicate_of AND f_dup\.project_id = f\.project_id/);
+  assert.match(findingsQuery.sqlText, /COALESCE\(pf\.duplicate_target_disposition, ''\) <> 'archived'/);
+  assert.match(findingsQuery.sqlText, /BOOL_OR\(cm\.is_active\) AS has_active_member/);
+  assert.match(findingsQuery.sqlText, /MIN\(cm\.created_at\) AS cluster_first_at/);
   assert.match(findingsQuery.sqlText, /ROW_NUMBER\(\) OVER \(\s*PARTITION BY cm\.dedupe_key/);
   assert.doesNotMatch(findingsQuery.sqlText, /COALESCE\(fr\.is_canonical,\s*true\)\s*=\s*true/);
-  assert.deepEqual(findingsQuery.values, ["00000000-0000-4000-8000-000000000101", RECENT_CONFIRMED_FINDINGS_LIMIT]);
+  assert.equal(findingsQuery.values[0], "00000000-0000-4000-8000-000000000101");
+  assert.equal(findingsQuery.values[findingsQuery.values.length - 1], RECENT_CONFIRMED_FINDINGS_LIMIT);
 
   assert.equal("recent_findings" in summary, false, "不得保留未过滤的旧 recent_findings 键");
   assert.deepEqual(summary.findings_summary, {
     confirmed_distinct_clusters: 0,
     confirmed_raw_count: 0,
+    active_confirmed_distinct_clusters: 0,
+    archived_confirmed_distinct_clusters: 0,
+    active_confirmed_by_severity: {
+      critical: 0,
+      high: 0,
+      medium: 0,
+      low: 0,
+      unset: 0,
+    },
+    current_round: null,
     pending_or_verifying_count: 153,
     needs_human_count: 2,
     refuted_or_false_positive_count: 7,
@@ -1346,8 +1422,9 @@ test("P0-3a buildBoundedProjectSummary 仅查询已确认且按簇去重的发�
     project_summary: summary,
   });
   const staticText = promptParts.staticPrefix.join("\n");
-  assert.match(staticText, /findings_summary\.confirmed_distinct_clusters/);
-  assert.match(staticText, /recent_confirmed_findings/);
+  assert.match(staticText, /findings_summary\.active_confirmed_by_severity/);
+  assert.match(staticText, /archived_confirmed_distinct_clusters/);
+  assert.match(staticText, /achievement_basis/);
   assert.match(staticText, /pending_or_verifying_count/);
 });
 
@@ -1376,6 +1453,16 @@ test("formatGoalAutopilotFindingsSection 与 readProjectGoalAutopilotView includ
   assert.deepEqual(parsed.findings_summary, {
     confirmed_distinct_clusters: 21,
     confirmed_raw_count: 25,
+    active_confirmed_distinct_clusters: 0,
+    archived_confirmed_distinct_clusters: 0,
+    active_confirmed_by_severity: {
+      critical: 0,
+      high: 0,
+      medium: 0,
+      low: 0,
+      unset: 0,
+    },
+    current_round: null,
     pending_or_verifying_count: 4,
     needs_human_count: 1,
     refuted_or_false_positive_count: 3,
@@ -1388,6 +1475,8 @@ test("formatGoalAutopilotFindingsSection 与 readProjectGoalAutopilotView includ
       title: "支付回调绕过验签",
       severity: "high",
       verify_status: "confirmed",
+      disposition: "open",
+      in_current_round: false,
       canvas_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
       dedupe_cluster_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
       cluster_confirmed_count: 2,
@@ -1675,4 +1764,156 @@ test("#1972 开放配置字段默认值/不可逆危害披露、SupersedeBlocked
     cooldownMs: 15_000,
   });
   assert.deepEqual(normalCooldownGate, { action: "skip", reason: "cooldown" });
+});
+
+test("#2004 EnterIdleSleepPayload achievement_basis 校验与多维计数核验", async () => {
+  const { EnterIdleSleepPayload } = await import("@deepsonar/shared-types");
+  const { computeFindingThresholdActualCount, queryProjectFindingsSummaryWithBreakdown } = await import("./findings-summary.js");
+
+  // 1. goal_achieved 缺少 achievement_basis 必须拒绝
+  assert.equal(
+    EnterIdleSleepPayload.safeParse({
+      reason_code: "goal_achieved",
+      reason_detail: "误报已达标",
+    }).success,
+    false,
+  );
+
+  // 2. waiting_human / insufficient_inputs 携带 achievement_basis 必须拒绝
+  for (const reason_code of ["waiting_human", "insufficient_inputs"] as const) {
+    assert.equal(
+      EnterIdleSleepPayload.safeParse({
+        reason_code,
+        reason_detail: "等待人工输入",
+        achievement_basis: {
+          kind: "deliverable_completed",
+          completed_canvas_ids: ["canvas-1"],
+        },
+      }).success,
+      false,
+      `${reason_code} 禁止携带 achievement_basis`,
+    );
+    assert.equal(
+      EnterIdleSleepPayload.safeParse({
+        reason_code,
+        reason_detail: "等待人工输入",
+      }).success,
+      true,
+    );
+  }
+
+  // 3. finding_threshold 重复 severities / 非正 claimed_count 必须拒绝
+  assert.equal(
+    EnterIdleSleepPayload.safeParse({
+      reason_code: "goal_achieved",
+      reason_detail: "重复严重度",
+      achievement_basis: {
+        kind: "finding_threshold",
+        scope: "project_cumulative",
+        severities: ["high", "high"],
+        claimed_count: 3,
+      },
+    }).success,
+    false,
+  );
+  assert.equal(
+    EnterIdleSleepPayload.safeParse({
+      reason_code: "goal_achieved",
+      reason_detail: "非正数量",
+      achievement_basis: {
+        kind: "finding_threshold",
+        scope: "project_cumulative",
+        severities: ["high"],
+        claimed_count: 0,
+      },
+    }).success,
+    false,
+  );
+  assert.equal(
+    EnterIdleSleepPayload.safeParse({
+      reason_code: "goal_achieved",
+      reason_detail: "合法高危门槛依据",
+      achievement_basis: {
+        kind: "finding_threshold",
+        scope: "project_cumulative",
+        severities: ["critical", "high"],
+        include_archived: false,
+        claimed_count: 3,
+      },
+    }).success,
+    true,
+  );
+
+  // 4. deliverable_completed 空列表 / 重复 canvas_id 必须拒绝
+  assert.equal(
+    EnterIdleSleepPayload.safeParse({
+      reason_code: "goal_achieved",
+      reason_detail: "空画布列表",
+      achievement_basis: { kind: "deliverable_completed", completed_canvas_ids: [] },
+    }).success,
+    false,
+  );
+  assert.equal(
+    EnterIdleSleepPayload.safeParse({
+      reason_code: "goal_achieved",
+      reason_detail: "重复画布 ID",
+      achievement_basis: { kind: "deliverable_completed", completed_canvas_ids: ["c-1", "c-1"] },
+    }).success,
+    false,
+  );
+
+  // 5. computeFindingThresholdActualCount：活跃/归档/本轮增量交叉核算
+  const fakeDb = (async () => [{
+    counts: {
+      confirmed_distinct_clusters: 105,
+      confirmed_raw_count: 105,
+      active_confirmed_distinct_clusters: 100,
+      archived_confirmed_distinct_clusters: 5,
+      active_confirmed_by_severity: { critical: 0, high: 3, medium: 97, low: 0, unset: 0 },
+      archived_confirmed_by_severity: { critical: 0, high: 5, medium: 0, low: 0, unset: 0 },
+      current_round: {
+        round_id: "00000000-0000-4000-8000-000000000202",
+        round_number: 2,
+        round_started_at: "2026-12-30T00:00:00.000Z",
+        dispatched_canvas_count: 0,
+        completed_canvas_count: 0,
+        active_confirmed_distinct_clusters: 0,
+        active_confirmed_by_severity: { critical: 0, high: 0, medium: 0, low: 0, unset: 0 },
+      },
+      current_round_archived_by_severity: { critical: 0, high: 1, medium: 0, low: 0, unset: 0 },
+      pending_or_verifying_count: 0,
+      needs_human_count: 0,
+      refuted_or_false_positive_count: 1,
+      inconclusive_count: 0,
+    },
+    items: [],
+  }]) as unknown as typeof import("../../db.js").sql;
+  const breakdown = await queryProjectFindingsSummaryWithBreakdown(
+    fakeDb,
+    "00000000-0000-4000-8000-000000000101",
+    {
+      roundId: "00000000-0000-4000-8000-000000000202",
+      roundNumber: 2,
+      roundStartedAt: "2026-12-30T00:00:00.000Z",
+    },
+  );
+  // 公开摘要不泄露内部归档分桶字段
+  assert.equal("archived_confirmed_by_severity" in breakdown.findings_summary, false);
+  assert.equal("current_round_archived_by_severity" in breakdown.findings_summary, false);
+  assert.equal(
+    computeFindingThresholdActualCount(breakdown, { scope: "project_cumulative", severities: ["critical", "high"], includeArchived: false }),
+    3,
+  );
+  assert.equal(
+    computeFindingThresholdActualCount(breakdown, { scope: "project_cumulative", severities: ["critical", "high"], includeArchived: true }),
+    8,
+  );
+  assert.equal(
+    computeFindingThresholdActualCount(breakdown, { scope: "current_round", severities: ["critical", "high"], includeArchived: false }),
+    0,
+  );
+  assert.equal(
+    computeFindingThresholdActualCount(breakdown, { scope: "current_round", severities: ["critical", "high"], includeArchived: true }),
+    1,
+  );
 });

@@ -48,6 +48,10 @@ import {
 import { taskContractPreflight } from "../../task-contract-preflight.js";
 import { composeStablePrompt, stableJsonStringify } from "../../prompt-prefix-stability.js";
 import {
+  computeFindingThresholdActualCount,
+  queryProjectFindingsSummaryWithBreakdown,
+} from "./findings-summary.js";
+import {
   computeAllowedDispatchCount,
   detectDuplicateProposedTasks,
   isSleepProposalStale,
@@ -101,7 +105,7 @@ function readFrozenDispatcherContext(
 }
 
 export const GOAL_DISPATCHER_RESULT_CONTRACT =
-  "先通读项目目标与确定性项目状态摘要（含 project_runtime_policy 与 waiting_human_tasks），严格三选一：若存在自身派发且 self_heal_eligible=true 的不可逆误配阻塞画布，调用一次 supersede_blocked_task 在项目既有授权内归档并重建；若存在尚未覆盖、互不重复且可独立推进的工作，调用一次 propose_next_tasks（任务数不超过 allowed_dispatch_count；通常省略 allow_egress 以继承项目默认规则）；若本轮目标已达成、全部剩余工作都在等待人工或缺少必要前置输入，调用一次 enter_idle_sleep。决策被接受后再调用 mark_job_done 提交简短摘要。遇到可修正拒绝按 RepairFeedback 修正后重提；只在文本里写建议不等于提交。";
+  "先通读项目目标与确定性项目状态摘要（含 project_runtime_policy、waiting_human_tasks 与多维 findings_summary），严格三选一：若存在自身派发且 self_heal_eligible=true 的不可逆误配阻塞画布，调用一次 supersede_blocked_task 在项目既有授权内归档并重建；若存在尚未覆盖、互不重复且可独立推进的工作，调用一次 propose_next_tasks（任务数不超过 allowed_dispatch_count；通常省略 allow_egress 以继承项目默认规则）；若本轮目标已达成、全部剩余工作都在等待人工或缺少必要前置输入，调用一次 enter_idle_sleep（goal_achieved 必须附结构化 achievement_basis 并按活跃严重度分桶或本轮交付画布核对，严禁拿跨严重度总数 confirmed_distinct_clusters 或已归档项充数）。决策被接受后再调用 mark_job_done 提交简短摘要。遇到可修正拒绝按 RepairFeedback 修正或改派新任务；只在文本里写建议不等于提交。";
 
 export function buildGoalDispatcherPromptParts(payload: Record<string, unknown>): {
   staticPrefix: string[];
@@ -123,8 +127,8 @@ export function buildGoalDispatcherPromptParts(payload: Record<string, unknown>)
 2. 开放配置默认值与不可逆危害：\`allow_egress\` 省略时自动继承项目规则，创建后永久冻结不可中途补开；显式设为 \`false\` 会禁用要求出网的专用运行时镜像，并在镜像未预装目标源码且无本地源码/共享资产/工作区快照时锁死画布。项目 \`allow_egress=false\` 时严禁请求 \`true\` 越权扩网。\`task_contract\`、\`environment\` 与入口 \`shared_asset_inputs\` 同样在创建后冻结，通常应按需准确填写或省略。
 3. 若 \`waiting_human_tasks\` 中存在 \`self_heal_eligible=true\` 的自身派发画布（不可逆初始化误配引发阻塞且修正处于项目既有授权内）：优先调用一次 \`supersede_blocked_task\`，归档原阻塞画布并重建修正后的任务；达到单条任务替换上限、存在未决外部效果、或需要扩权/人工材料时不得强行替换，改走 \`enter_idle_sleep\` 升级人工。
 4. 若存在明确未覆盖且可独立推进的新任务：调用一次 \`propose_next_tasks\`，任务数量不得超过本轮 \`allowed_dispatch_count\`，每项提供清晰的 \`title\`、自包含的 \`content\` 和非重复依据 \`dedupe_rationale\`。
-5. 若本轮目标已被已完成任务与已确认发现（见摘要中 \`findings_summary.confirmed_distinct_clusters\` 与去重后的 \`recent_confirmed_findings\`；未验证的 \`pending_or_verifying_count\` 不计入已确认成果）充分达成：调用 \`enter_idle_sleep\`，\`reason_code="goal_achieved"\`。
-6. 若当前全部剩余推进都依赖未回复的人工请求、需要人工扩权或缺少前置输入：调用 \`enter_idle_sleep\`，\`reason_code="waiting_human"\` 或 \`"insufficient_inputs"\`，并在 \`reason_detail\` 中写清缺失项、具体问题与预期回复内容，便于用户在项目目标条直接补充回复。
+5. **严禁误判达标（硬规则）**：禁止用跨严重度扁平总数 \`findings_summary.confirmed_distinct_clusters\` 替代目标指定的严重度子集；核对数量与严重度门槛时只能引用 \`findings_summary.active_confirmed_by_severity\`（全项目有效活跃累计）或 \`findings_summary.current_round.active_confirmed_by_severity\`（本轮新增活跃簇），不得计入 \`archived_confirmed_distinct_clusters\`、低于目标要求的严重度或未验证的 \`pending_or_verifying_count\`。当目标包含确定性分桶无法直接判定的定性排除条件（如排除特定类型或 n-day）且 \`findings_summary.truncated === true\` 时，不得仅凭总数推断达标；目标严重度对应活跃分桶本身低于门槛时，必须继续调用 \`propose_next_tasks\` 派发未覆盖任务（或按真实阻塞进入 \`waiting_human\` / \`insufficient_inputs\`）。确已达标时调用 \`enter_idle_sleep(reason_code="goal_achieved")\`，在 \`reason_detail\` 逐项写明核对口径与具体计数，并附带结构化 \`achievement_basis\`（\`finding_threshold\` 或 \`deliverable_completed\`），服务端将实时 SQL 交叉核验。
+6. 若当前全部剩余推进都依赖未回复的人工请求、需要人工扩权或缺少前置输入：调用 \`enter_idle_sleep\`，\`reason_code="waiting_human"\` 或 \`"insufficient_inputs"\`（禁止附带 \`achievement_basis\`），并在 \`reason_detail\` 中写清缺失项、具体问题与预期回复内容，便于用户在项目目标条直接补充回复。
 7. 完成上述三选一调用后，再调用 \`mark_job_done\` 结束本轮。`,
       `## 当前项目目标（第 ${payload.goal_round_number ?? 1} 轮 · 修订 v${payload.goal_revision ?? 1}）\n${goalText}`,
     ],
@@ -1025,7 +1029,7 @@ export async function executeAgentEnterIdleSleep(input: {
   }
 
   const ctx = readFrozenDispatcherContext(job);
-  const { reason_code, reason_detail } = parsed.data;
+  const { reason_code, reason_detail, achievement_basis } = parsed.data;
 
   return sql.begin(async (txRaw) => {
     const tx = txRaw as unknown as typeof sql;
@@ -1107,6 +1111,130 @@ export async function executeAgentEnterIdleSleep(input: {
         reason_code: "stale_state_fingerprint",
         reason_detail: staleDetail,
       };
+    }
+
+    if (reason_code === "goal_achieved") {
+      if (!achievement_basis) {
+        throw new ControlInputError(
+          CONTROL_INPUT_ERROR_CODES.invalidPayload,
+          "reason_code=goal_achieved 时必须提供结构化 achievement_basis（finding_threshold 或 deliverable_completed）。",
+          "achievement_basis",
+        );
+      }
+
+      const roundScope = {
+        roundId: lockedRound.id,
+        roundNumber: Number(lockedRound.round_number),
+        roundStartedAt: lockedRound.created_at,
+      };
+      const breakdown = await queryProjectFindingsSummaryWithBreakdown(tx, input.projectId, roundScope);
+      const fs = breakdown.findings_summary;
+
+      switch (achievement_basis.kind) {
+        case "finding_threshold": {
+          const includeArchived = achievement_basis.include_archived === true;
+          const actualCount = computeFindingThresholdActualCount(breakdown, {
+            scope: achievement_basis.scope,
+            severities: achievement_basis.severities,
+            includeArchived,
+          });
+          if (achievement_basis.claimed_count !== actualCount) {
+            const severitiesLabel = achievement_basis.severities.join("/");
+            const scopeLabel = achievement_basis.scope === "current_round" ? "本轮新增" : "全项目累计";
+            const archivedLabel = includeArchived ? "含已归档簇" : "不含已归档簇";
+            const sev = fs.active_confirmed_by_severity;
+            throw new ControlInputError(
+              CONTROL_INPUT_ERROR_CODES.invalidPayload,
+              `goal_achieved 确定性核验未通过：申报 ${scopeLabel} [${severitiesLabel}]（${archivedLabel}）数量为 ${achievement_basis.claimed_count}，但服务端实时 SQL 核验真实数量为 ${actualCount}。当前有效活跃分桶 critical=${sev.critical}、high=${sev.high}、medium=${sev.medium}、low=${sev.low}、unset=${sev.unset}，已归档确认簇=${fs.archived_confirmed_distinct_clusters}，本轮新增有效簇=${fs.current_round?.active_confirmed_distinct_clusters ?? 0}。禁止用跨严重度总数 confirmed_distinct_clusters 充数；若真实数量未达目标门槛，请立即改调 propose_next_tasks 派发新任务（或按真实阻塞进入 waiting_human / insufficient_inputs）。`,
+              "achievement_basis.claimed_count",
+              {
+                scope: achievement_basis.scope,
+                severities: achievement_basis.severities,
+                include_archived: includeArchived,
+                claimed_count: achievement_basis.claimed_count,
+                actual_count: actualCount,
+                active_confirmed_distinct_clusters: fs.active_confirmed_distinct_clusters,
+                archived_confirmed_distinct_clusters: fs.archived_confirmed_distinct_clusters,
+                active_confirmed_by_severity: fs.active_confirmed_by_severity,
+                current_round: fs.current_round,
+              },
+            );
+          }
+          break;
+        }
+        case "deliverable_completed": {
+          if (!snapshot) {
+            throw new ControlInputError(
+              CONTROL_INPUT_ERROR_CODES.invalidPayload,
+              "无法读取项目画布快照以核验 deliverable_completed 依据，请改用 waiting_human 或稍后重试。",
+              "achievement_basis.completed_canvas_ids",
+            );
+          }
+          const canvasById = new Map(
+            snapshot.classifiedCanvases.map((entry) => [entry.canvas.id, entry]),
+          );
+          const invalidCanvases: Array<{ canvas_id: string; status: string }> = [];
+          const completedEntries: Array<(typeof snapshot.classifiedCanvases)[number]> = [];
+          for (const canvasId of achievement_basis.completed_canvas_ids) {
+            const entry = canvasById.get(canvasId);
+            if (!entry) {
+              invalidCanvases.push({ canvas_id: canvasId, status: "not_found_in_project" });
+              continue;
+            }
+            if (
+              entry.classification.lifecycle !== "completed"
+              && entry.classification.lifecycle !== "analysis_complete"
+            ) {
+              invalidCanvases.push({
+                canvas_id: canvasId,
+                status: entry.classification.lifecycle,
+              });
+              continue;
+            }
+            completedEntries.push(entry);
+          }
+          if (invalidCanvases.length > 0) {
+            throw new ControlInputError(
+              CONTROL_INPUT_ERROR_CODES.invalidPayload,
+              `goal_achieved 确定性核验未通过：以下画布不属于当前项目或尚未处于 completed/analysis_complete：${invalidCanvases.map((c) => `${c.canvas_id}(${c.status})`).join("、")}。请核对画布状态后重提，或改调 propose_next_tasks 继续推进。`,
+              "achievement_basis.completed_canvas_ids",
+              { invalid_canvases: invalidCanvases },
+            );
+          }
+
+          const roundNumber = Number(lockedRound.round_number);
+          const roundDispatchedCount = fs.current_round?.dispatched_canvas_count ?? 0;
+          const roundStartedAtMs = new Date(lockedRound.created_at).getTime();
+          if (roundNumber > 1 && roundDispatchedCount === 0) {
+            const hasCurrentRoundCompletion = completedEntries.some((entry) => {
+              const updatedAtMs = Date.parse(entry.canvas.updated_at);
+              return Number.isFinite(updatedAtMs) && updatedAtMs >= roundStartedAtMs;
+            });
+            if (!hasCurrentRoundCompletion) {
+              throw new ControlInputError(
+                CONTROL_INPUT_ERROR_CODES.invalidPayload,
+                `goal_achieved 确定性核验未通过：第 ${roundNumber} 轮本轮尚未派发任何新任务（dispatched_canvas_count=0），且所引用的已完成画布均早于本轮开启时间（${new Date(lockedRound.created_at).toISOString()}），不得仅复用历史轮次成果直接秒结。请立即改调 propose_next_tasks 派发本轮新任务（或按真实阻塞进入 waiting_human / insufficient_inputs）。`,
+                "achievement_basis.completed_canvas_ids",
+                {
+                  round_number: roundNumber,
+                  round_started_at: new Date(lockedRound.created_at).toISOString(),
+                  dispatched_canvas_count: roundDispatchedCount,
+                  cited_canvas_ids: achievement_basis.completed_canvas_ids,
+                },
+              );
+            }
+          }
+          break;
+        }
+        default: {
+          const _exhaustive: never = achievement_basis;
+          throw new ControlInputError(
+            CONTROL_INPUT_ERROR_CODES.invalidPayload,
+            `不支持的 achievement_basis.kind：${String(_exhaustive)}`,
+            "achievement_basis.kind",
+          );
+        }
+      }
     }
 
     const decisionId = randomUUID();

@@ -176,6 +176,42 @@ const ProjectAutodispatchDecisionItemSchema = {
 };
 
 export const PROJECT_GOAL_AUTOPILOT_OPENAPI_SCHEMAS: Record<string, unknown> = {
+  GoalAutopilotSeverityCounts: {
+    type: "object",
+    additionalProperties: false,
+    description: "按 findings.severity 对齐的分桶计数（critical/high/medium/low/unset）。",
+    required: ["critical", "high", "medium", "low", "unset"],
+    properties: {
+      critical: { type: "integer", minimum: 0 },
+      high: { type: "integer", minimum: 0 },
+      medium: { type: "integer", minimum: 0 },
+      low: { type: "integer", minimum: 0 },
+      unset: { type: "integer", minimum: 0 },
+    },
+  },
+  GoalAutopilotRoundProgressSummary: {
+    type: "object",
+    additionalProperties: false,
+    description: "当前目标轮次确定性进度汇总。",
+    required: [
+      "round_id",
+      "round_number",
+      "round_started_at",
+      "dispatched_canvas_count",
+      "completed_canvas_count",
+      "active_confirmed_distinct_clusters",
+      "active_confirmed_by_severity",
+    ],
+    properties: {
+      round_id: UuidSchema,
+      round_number: { type: "integer", minimum: 1 },
+      round_started_at: DateTimeSchema,
+      dispatched_canvas_count: { type: "integer", minimum: 0 },
+      completed_canvas_count: { type: "integer", minimum: 0 },
+      active_confirmed_distinct_clusters: { type: "integer", minimum: 0 },
+      active_confirmed_by_severity: { $ref: "#/components/schemas/GoalAutopilotSeverityCounts" },
+    },
+  },
   GoalAutopilotFindingSummaryCounts: {
     type: "object",
     additionalProperties: false,
@@ -183,6 +219,10 @@ export const PROJECT_GOAL_AUTOPILOT_OPENAPI_SCHEMAS: Record<string, unknown> = {
     required: [
       "confirmed_distinct_clusters",
       "confirmed_raw_count",
+      "active_confirmed_distinct_clusters",
+      "archived_confirmed_distinct_clusters",
+      "active_confirmed_by_severity",
+      "current_round",
       "pending_or_verifying_count",
       "needs_human_count",
       "refuted_or_false_positive_count",
@@ -192,6 +232,13 @@ export const PROJECT_GOAL_AUTOPILOT_OPENAPI_SCHEMAS: Record<string, unknown> = {
     properties: {
       confirmed_distinct_clusters: { type: "integer", minimum: 0 },
       confirmed_raw_count: { type: "integer", minimum: 0 },
+      active_confirmed_distinct_clusters: { type: "integer", minimum: 0 },
+      archived_confirmed_distinct_clusters: { type: "integer", minimum: 0 },
+      active_confirmed_by_severity: { $ref: "#/components/schemas/GoalAutopilotSeverityCounts" },
+      current_round: {
+        $ref: "#/components/schemas/GoalAutopilotRoundProgressSummary",
+        nullable: true,
+      },
       pending_or_verifying_count: { type: "integer", minimum: 0 },
       needs_human_count: { type: "integer", minimum: 0 },
       refuted_or_false_positive_count: { type: "integer", minimum: 0 },
@@ -208,6 +255,8 @@ export const PROJECT_GOAL_AUTOPILOT_OPENAPI_SCHEMAS: Record<string, unknown> = {
       "title",
       "severity",
       "verify_status",
+      "disposition",
+      "in_current_round",
       "canvas_id",
       "dedupe_cluster_id",
       "cluster_confirmed_count",
@@ -217,6 +266,8 @@ export const PROJECT_GOAL_AUTOPILOT_OPENAPI_SCHEMAS: Record<string, unknown> = {
       title: { type: "string" },
       severity: { type: "string", nullable: true },
       verify_status: { type: "string", enum: ["confirmed"] },
+      disposition: { type: "string" },
+      in_current_round: { type: "boolean" },
       canvas_id: { type: "string", nullable: true },
       dedupe_cluster_id: { type: "string", nullable: true },
       cluster_confirmed_count: { type: "integer", minimum: 1 },

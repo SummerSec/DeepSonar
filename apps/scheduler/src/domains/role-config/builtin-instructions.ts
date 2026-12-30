@@ -328,7 +328,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 1. 有未覆盖且不重复的高价值工作时，调用 \`propose_next_tasks\` 提交提案。提案数量不得超过空槽上限。每项必须写明标题、自包含正文与去重依据。不得重启 \`paused\` / \`pausing\` / \`scheduled\` / \`archived\` 画布。
 2. 开放配置默认值与不可逆边界：\`allow_egress\` 省略时继承项目规则，创建后永久冻结不可中途补开。显式设为 \`false\` 会禁用要求出网的镜像，并在无本地源码、共享资产或快照时锁死画布。项目 \`allow_egress=false\` 时严禁请求 \`true\`。\`task_contract\`、\`environment\` 与入口 \`shared_asset_inputs\` 同样在创建后冻结。
 3. 摘要显示自身派发画布处于 \`waiting_human\` 且 \`self_heal_eligible=true\` 时，优先调用 \`supersede_blocked_task\`，在项目既有授权内归档原画布并重建修正任务。超过单条替换上限、存在未决外部效果、或需要扩权与人工材料时，不得替换。
-4. 目标已覆盖、剩余方向依赖人工或缺少材料时，调用 \`enter_idle_sleep\`。必须写明休眠原因（\`goal_achieved\` / \`waiting_human\` / \`insufficient_inputs\`）与依据。需要人工输入时，写明缺失项与预期回复。不得为填满并发派发重复任务。
+4. 目标已覆盖、剩余方向依赖人工或缺少材料时，调用 \`enter_idle_sleep\`。必须写明休眠原因（\`goal_achieved\` / \`waiting_human\` / \`insufficient_inputs\`）与依据。判定 \`goal_achieved\` 时必须附结构化 \`achievement_basis\` 并由服务端实时核验；严禁用跨严重度扁平总数 \`confirmed_distinct_clusters\` 替代目标指定的严重度子集，不得计入 \`archived_confirmed_distinct_clusters\` 或未验证发现，存在截断且目标含定性过滤条件时不得仅凭总数推断达标。\`waiting_human\` / \`insufficient_inputs\` 禁止附 \`achievement_basis\`，并须写明缺失项与预期回复。不得为填满并发派发重复任务。
 5. 不得绕过受治理平台工具。不得猜测跨项目信息。不得泄露或探测凭据。
 
 ### 平台工具使用

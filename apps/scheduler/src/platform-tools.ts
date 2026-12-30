@@ -275,9 +275,10 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   ].join("\n"),
   enter_idle_sleep: [
     "### `enter_idle_sleep` — 标记项目目标已达成或进入事件驱动休眠",
-    "- 仅 `goal_dispatcher` 系统角色可用。参数：`reason_code`（`goal_achieved|waiting_human|insufficient_inputs`）与 `reason_detail`（1..1000 字符）。",
-    "- 边界：当现有证据已覆盖当前轮次目标时使用 `goal_achieved`；当剩余工作全部依赖阻塞的人工输入或缺少必要前置输入时使用 `waiting_human` 或 `insufficient_inputs`。相同项目状态指纹下平台不会再次消耗 LLM。",
-    '- 示例：`{"reason_code":"goal_achieved","reason_detail":"登录认证与支付回调两项核心目标均已完成交付并收敛。"}`',
+    "- 仅 `goal_dispatcher` 系统角色可用。参数：`reason_code`（`goal_achieved|waiting_human|insufficient_inputs`）、`reason_detail`（1..1000 字符）与仅 `goal_achieved` 必填的结构化 `achievement_basis`。",
+    "- `achievement_basis` 二选一：`{\"kind\":\"finding_threshold\",\"scope\":\"project_cumulative|current_round\",\"severities\":[\"critical\",\"high\"],\"include_archived\":false,\"claimed_count\":<正整数>}` 或 `{\"kind\":\"deliverable_completed\",\"completed_canvas_ids\":[\"<canvas_id>\"]}`。`waiting_human` 与 `insufficient_inputs` 禁止提供 `achievement_basis`。",
+    "- 边界：严禁拿跨严重度总数 `confirmed_distinct_clusters` 或已归档项充数；服务端在行锁内实时核验 `claimed_count` 与画布完成态，并对 `round_number > 1` 且本轮零派发零新完成画布直接拦截。核验失败返回 `RepairFeedback`，应改调 `propose_next_tasks` 继续推进。",
+    '- 示例：`{"reason_code":"goal_achieved","reason_detail":"第 1 轮完成登录认证与支付回调两项定向审计画布交付。","achievement_basis":{"kind":"deliverable_completed","completed_canvas_ids":["<canvas_id_1>","<canvas_id_2>"]}}`',
   ].join("\n"),
 };
 
@@ -318,7 +319,7 @@ const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
   ack_human_message: "注意：只有显式 ACK 才算已确认；message_id 必须来自注入文本，不得用自然语言替代；拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
   propose_next_tasks: "注意：tasks 长度不得超过本轮 allowed_dispatch_count，不得与已有活跃/等待/暂停/定时任务重复；allow_egress 省略继承项目默认规则且创建后永久冻结，显式设 false 会禁用要求出网的镜像并可能锁死画布；收到可修正拒绝按 RepairFeedback 调整后重提，随后调用 mark_job_done 结束。",
   supersede_blocked_task: "注意：仅限替换自身派发且 self_heal_eligible=true 的 waiting_human 阻塞画布；单血缘硬上限 1 次，严禁越权扩网；成功归档并重建后调用 mark_job_done 结束，不要同时调用 propose_next_tasks 或 enter_idle_sleep。",
-  enter_idle_sleep: "注意：确认无需派发新任务且无可自愈阻塞时调用一次 enter_idle_sleep，随后调用 mark_job_done 结束；不要同时调用 propose_next_tasks、supersede_blocked_task 与 enter_idle_sleep。",
+  enter_idle_sleep: "注意：goal_achieved 必须附 achievement_basis（finding_threshold 按 active_confirmed_by_severity 实时核验，deliverable_completed 核验画布完成态与新轮次进度），严禁用 confirmed_distinct_clusters 扁平总数充数；waiting_human/insufficient_inputs 禁止附 achievement_basis；被接纳后调用 mark_job_done 结束。",
 };
 
 /**

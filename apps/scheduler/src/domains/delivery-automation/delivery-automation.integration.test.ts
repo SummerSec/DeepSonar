@@ -368,7 +368,14 @@ if (!testDatabaseUrl) {
       const staleSleep = await goalAutopilot.executeAgentEnterIdleSleep({
         jobId: eval3.jobId!,
         projectId: projectA,
-        rawPayload: { reason_code: "goal_achieved", reason_detail: "旧修订以为已完成" },
+        rawPayload: {
+          reason_code: "goal_achieved",
+          reason_detail: "旧修订以为已完成",
+          achievement_basis: {
+            kind: "deliverable_completed",
+            completed_canvas_ids: [dispatchedCanvasId],
+          },
+        },
       });
       assert.equal(staleSleep.stale, true);
       assert.equal(staleSleep.applied, false);
@@ -692,14 +699,31 @@ if (!testDatabaseUrl) {
       );
       await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${wakeAfterReply.jobId!}::uuid`;
 
-      // 8. 正常 goal_achieved + 开启第 2 轮目标保留第 1 轮历史
+      // 8. 正常 goal_achieved（deliverable_completed）+ 开启第 2 轮目标保留第 1 轮历史
+      await sql`
+        INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json)
+        SELECT ${dispatchedCanvasId}, 'root', '审计支付回调签名校验', 'succeeded', ${sql.json({} as never)}
+        WHERE NOT EXISTS (
+          SELECT 1 FROM canvas_nodes WHERE canvas_id = ${dispatchedCanvasId} AND node_type = 'root'
+        )`;
+      await sql`
+        UPDATE canvas_nodes
+        SET status = 'succeeded', updated_at = now()
+        WHERE canvas_id = ${dispatchedCanvasId} AND node_type = 'root'`;
       const eval4 = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectA, "manual_recheck", null);
       assert.equal(eval4.action, "spawned");
       await sql`UPDATE jobs SET status = 'running' WHERE id = ${eval4.jobId!}::uuid`;
       const achieved = await goalAutopilot.executeAgentEnterIdleSleep({
         jobId: eval4.jobId!,
         projectId: projectA,
-        rawPayload: { reason_code: "goal_achieved", reason_detail: "第一轮目标已完整覆盖并验证。" },
+        rawPayload: {
+          reason_code: "goal_achieved",
+          reason_detail: "第一轮目标已完整覆盖并验证。",
+          achievement_basis: {
+            kind: "deliverable_completed",
+            completed_canvas_ids: [dispatchedCanvasId],
+          },
+        },
       });
       assert.equal(achieved.status, "achieved");
       await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${eval4.jobId!}::uuid`;
@@ -971,6 +995,18 @@ if (!testDatabaseUrl) {
               findings_summary?: {
                 confirmed_distinct_clusters: number;
                 confirmed_raw_count: number;
+                active_confirmed_distinct_clusters: number;
+                archived_confirmed_distinct_clusters: number;
+                active_confirmed_by_severity: { critical: number; high: number; medium: number; low: number; unset: number };
+                current_round: {
+                  round_id: string;
+                  round_number: number;
+                  round_started_at: string;
+                  dispatched_canvas_count: number;
+                  completed_canvas_count: number;
+                  active_confirmed_distinct_clusters: number;
+                  active_confirmed_by_severity: { critical: number; high: number; medium: number; low: number; unset: number };
+                } | null;
                 pending_or_verifying_count: number;
                 needs_human_count: number;
                 refuted_or_false_positive_count: number;
@@ -981,6 +1017,8 @@ if (!testDatabaseUrl) {
                 id: string;
                 title: string;
                 verify_status: string;
+                disposition: string;
+                in_current_round: boolean;
                 canvas_id: string | null;
                 dedupe_cluster_id: string | null;
                 cluster_confirmed_count: number;
@@ -992,9 +1030,19 @@ if (!testDatabaseUrl) {
         const summaryC = jobCDispatcher?.payload_json?.project_summary;
         assert.ok(summaryC, "goal_dispatcher 必须携带 project_summary");
         assert.equal("recent_findings" in summaryC, false, "不得保留旧 recent_findings 字段");
+        assert.ok(summaryC.findings_summary?.current_round, "存在当前轮次时必须返回 current_round");
+        assert.equal(summaryC.findings_summary?.current_round?.round_number, 1);
+        assert.equal(summaryC.findings_summary?.current_round?.dispatched_canvas_count, 0);
+        assert.equal(summaryC.findings_summary?.current_round?.completed_canvas_count, 0);
+        assert.equal(summaryC.findings_summary?.current_round?.active_confirmed_distinct_clusters, 3);
+        assert.deepEqual(summaryC.findings_summary?.current_round?.active_confirmed_by_severity, { critical: 1, high: 2, medium: 0, low: 0, unset: 0 });
         assert.deepEqual(summaryC.findings_summary, {
           confirmed_distinct_clusters: 3,
           confirmed_raw_count: 5,
+          active_confirmed_distinct_clusters: 3,
+          archived_confirmed_distinct_clusters: 0,
+          active_confirmed_by_severity: { critical: 1, high: 2, medium: 0, low: 0, unset: 0 },
+          current_round: summaryC.findings_summary?.current_round ?? null,
           pending_or_verifying_count: 3,
           needs_human_count: 1,
           refuted_or_false_positive_count: 4,
@@ -1005,6 +1053,8 @@ if (!testDatabaseUrl) {
         const confirmedItems = summaryC.recent_confirmed_findings ?? [];
         assert.equal(confirmedItems.length, 3);
         assert.ok(confirmedItems.every((item) => item.verify_status === "confirmed"));
+        assert.ok(confirmedItems.every((item) => item.in_current_round === true));
+        assert.ok(confirmedItems.every((item) => item.disposition === "open"));
         assert.ok(confirmedItems.every((item) => !item.title.includes("Cross Project Secret Confirmed")));
 
         const byId = new Map(confirmedItems.map((item) => [item.id, item]));
@@ -1768,6 +1818,135 @@ if (!testDatabaseUrl) {
       const concEvalAfterTwo = await goalAutopilot.evaluateProjectGoalAutopilot(sql, projectConc, "task_completed", cConc2);
       assert.equal(concEvalAfterTwo.action, "spawned");
       assert.equal(concEvalAfterTwo.allowedDispatchCount, 2, "释放全部 2 个画布后最多补派 2 个");
+
+      // 11. #2004 生产事故闭环：97 medium + 8 high（5 archived / 3 active）+ 0 critical，第 2 轮拦截误标 goal_achieved 并同会话改派新任务
+      const project2004 = randomUUID();
+      const canvasHist = `canvas-hist-2004-${randomUUID().slice(0, 8)}`;
+      const jobHist = randomUUID();
+      await sql`INSERT INTO projects (id, name) VALUES (${project2004}::uuid, 'Goal Achieved Guard 2004')`;
+      try {
+        await sql`
+          INSERT INTO canvases (id, project_id, title, target_json, created_at)
+          VALUES (${canvasHist}, ${project2004}::uuid, '历史分析画布', ${sql.json({} as never)}, now() - interval '2 hours')`;
+        await sql`
+          INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json, updated_at)
+          VALUES (${canvasHist}, 'root', '历史分析画布', 'succeeded', ${sql.json({} as never)}, now() - interval '2 hours')`;
+        await sql`
+          INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, created_at, finished_at)
+          VALUES (${jobHist}::uuid, ${project2004}::uuid, ${canvasHist}, 'audit', 'succeeded', ${sql.json({} as never)}, now() - interval '2 hours', now() - interval '2 hours')`;
+
+        // 97 medium active + 5 high archived + 3 high active + 1 high rejected_fp
+        for (let i = 0; i < 97; i += 1) {
+          await sql`
+            INSERT INTO findings (project_id, job_id, fingerprint, title, severity, verify_status, disposition, created_at)
+            VALUES (${project2004}::uuid, ${jobHist}::uuid, ${`fp-m-${i}`}, ${`Medium ${i}`}, 'medium', 'confirmed', 'open', now() - interval '1 hour')`;
+        }
+        for (let i = 0; i < 5; i += 1) {
+          await sql`
+            INSERT INTO findings (project_id, job_id, fingerprint, title, severity, verify_status, disposition, created_at)
+            VALUES (${project2004}::uuid, ${jobHist}::uuid, ${`fp-ha-${i}`}, ${`Archived High ${i}`}, 'high', 'confirmed', 'archived', now() - interval '1 hour')`;
+        }
+        for (let i = 0; i < 3; i += 1) {
+          await sql`
+            INSERT INTO findings (project_id, job_id, fingerprint, title, severity, verify_status, disposition, created_at)
+            VALUES (${project2004}::uuid, ${jobHist}::uuid, ${`fp-h-${i}`}, ${`Active High ${i}`}, 'high', 'confirmed', 'open', now() - interval '1 hour')`;
+        }
+        await sql`
+          INSERT INTO findings (project_id, job_id, fingerprint, title, severity, verify_status, disposition, created_at)
+          VALUES (${project2004}::uuid, ${jobHist}::uuid, 'fp-hr-0', 'Rejected FP High', 'high', 'confirmed', 'rejected_fp', now() - interval '1 hour')`;
+
+        // 第 1 轮通过 deliverable_completed 正常达成
+        await goalAutopilot.upsertProjectGoal(sql, project2004, { goal_text: "第 1 轮完成历史模块分析", max_concurrent_tasks: 1 }, "operator");
+        const r1Eval = await goalAutopilot.evaluateProjectGoalAutopilot(sql, project2004, "goal_updated", null);
+        assert.equal(r1Eval.action, "spawned");
+        await sql`UPDATE jobs SET status = 'running' WHERE id = ${r1Eval.jobId!}::uuid`;
+        const r1Achieved = await goalAutopilot.executeAgentEnterIdleSleep({
+          jobId: r1Eval.jobId!,
+          projectId: project2004,
+          rawPayload: {
+            reason_code: "goal_achieved",
+            reason_detail: "第 1 轮已完成历史分析画布交付。",
+            achievement_basis: { kind: "deliverable_completed", completed_canvas_ids: [canvasHist] },
+          },
+        });
+        assert.equal(r1Achieved.status, "achieved");
+        await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${r1Eval.jobId!}::uuid`;
+
+        // 开启第 2 轮目标：要求 100 条高危/严重
+        await goalAutopilot.startNextGoalRound(sql, project2004, {
+          goal_text: "第 2 轮：发现至少 100 条高危/严重有效漏洞",
+          max_concurrent_tasks: 1,
+        }, "operator");
+
+        const r2View = await goalAutopilot.readProjectGoalAutopilotView(sql, project2004);
+        assert.equal(r2View?.findings_summary?.confirmed_distinct_clusters, 105);
+        assert.equal(r2View?.findings_summary?.active_confirmed_distinct_clusters, 100);
+        assert.equal(r2View?.findings_summary?.archived_confirmed_distinct_clusters, 5);
+        assert.deepEqual(r2View?.findings_summary?.active_confirmed_by_severity, { critical: 0, high: 3, medium: 97, low: 0, unset: 0 });
+        assert.equal(r2View?.findings_summary?.current_round?.round_number, 2);
+        assert.equal(r2View?.findings_summary?.current_round?.active_confirmed_distinct_clusters, 0);
+
+        const r2Eval = await goalAutopilot.evaluateProjectGoalAutopilot(sql, project2004, "goal_round_started", null);
+        assert.equal(r2Eval.action, "spawned");
+        await sql`UPDATE jobs SET status = 'running' WHERE id = ${r2Eval.jobId!}::uuid`;
+
+        // 1) 误申报 finding_threshold claimed_count=105 -> ControlInputError 且包含真实计数 3
+        await assert.rejects(
+          goalAutopilot.executeAgentEnterIdleSleep({
+            jobId: r2Eval.jobId!,
+            projectId: project2004,
+            rawPayload: {
+              reason_code: "goal_achieved",
+              reason_detail: "误将总数 105 当作高危达成",
+              achievement_basis: { kind: "finding_threshold", scope: "project_cumulative", severities: ["critical", "high"], claimed_count: 105 },
+            },
+          }),
+          (err: unknown) => err instanceof Error && /真实数量为 3/.test(err.message),
+        );
+
+        // 2) 第 2 轮零派发零新完成画布，仅引用第 1 轮历史画布 -> ControlInputError 拦截
+        await assert.rejects(
+          goalAutopilot.executeAgentEnterIdleSleep({
+            jobId: r2Eval.jobId!,
+            projectId: project2004,
+            rawPayload: {
+              reason_code: "goal_achieved",
+              reason_detail: "误复用第 1 轮已完成画布秒结第 2 轮",
+              achievement_basis: { kind: "deliverable_completed", completed_canvas_ids: [canvasHist] },
+            },
+          }),
+          (err: unknown) => err instanceof Error && /第 2 轮/.test(err.message) && /dispatched_canvas_count=0/.test(err.message),
+        );
+
+        // 目标轮次仍保持 active 且 autopilot_enabled=true
+        const stillActive = await goalAutopilot.readProjectGoalAutopilotView(sql, project2004);
+        assert.equal(stillActive?.current_round?.status, "active");
+        assert.equal(stillActive?.current_round?.autopilot_enabled, true);
+
+        // 3) 收到 RepairFeedback 后同会话改调 propose_next_tasks 成功派发新任务
+        const recoveryDispatch = await goalAutopilot.executeAgentProposeNextTasks({
+          jobId: r2Eval.jobId!,
+          projectId: project2004,
+          rawPayload: {
+            tasks: [{
+              title: "深挖支付与后台权限高危漏洞",
+              content: "当前有效高危/严重仅 3 条，继续审计核心接口寻找高危/严重漏洞。",
+              dedupe_rationale: "第 2 轮首项增量任务",
+            }],
+            summary: "收到 RepairFeedback 后继续派发新任务",
+          },
+        });
+        assert.equal(recoveryDispatch.dispatched_count, 1);
+      } finally {
+        await sql`DELETE FROM findings WHERE project_id = ${project2004}::uuid`;
+        await sql`DELETE FROM canvas_edges WHERE canvas_id IN (SELECT id FROM canvases WHERE project_id = ${project2004}::uuid)`;
+        await sql`DELETE FROM canvas_nodes WHERE canvas_id IN (SELECT id FROM canvases WHERE project_id = ${project2004}::uuid)`;
+        await sql`DELETE FROM jobs WHERE project_id = ${project2004}::uuid`;
+        await sql`DELETE FROM project_goal_rounds WHERE project_id = ${project2004}::uuid`;
+        await sql`DELETE FROM canvases WHERE project_id = ${project2004}::uuid`;
+        const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
+        await deleteProjectsLeavingAuditShells(sql, [project2004]);
+      }
     } finally {
       if (closeApp) await closeApp().catch(() => {});
       if (endSql) await endSql().catch(() => {});

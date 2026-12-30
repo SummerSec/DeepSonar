@@ -436,6 +436,8 @@ test("goal-autopilot 与 delivery-summary OpenAPI 声明完整请求/响应契�
   assert.ok(tags.includes("Delivery Automation"));
 
   for (const name of [
+    "GoalAutopilotSeverityCounts",
+    "GoalAutopilotRoundProgressSummary",
     "GoalAutopilotFindingSummaryCounts",
     "GoalAutopilotConfirmedFindingItem",
     "PutProjectGoalBody",
@@ -447,6 +449,17 @@ test("goal-autopilot 与 delivery-summary OpenAPI 声明完整请求/响应契�
   ]) {
     assert.ok(schemas[name], `missing OpenAPI schema ${name}`);
   }
+  assert.equal(
+    schemas.GoalAutopilotFindingSummaryCounts.properties.active_confirmed_by_severity.$ref,
+    "#/components/schemas/GoalAutopilotSeverityCounts",
+  );
+  assert.equal(
+    schemas.GoalAutopilotFindingSummaryCounts.properties.current_round.$ref,
+    "#/components/schemas/GoalAutopilotRoundProgressSummary",
+  );
+  assert.equal(schemas.GoalAutopilotFindingSummaryCounts.properties.current_round.nullable, true);
+  assert.ok(schemas.GoalAutopilotConfirmedFindingItem.required.includes("disposition"));
+  assert.ok(schemas.GoalAutopilotConfirmedFindingItem.required.includes("in_current_round"));
 
   const getGoal = paths["/projects/{id}/goal-autopilot"].get;
   assert.equal(getGoal["x-deepsonar-scope"], "tasks:read");
