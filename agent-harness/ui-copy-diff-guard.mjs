@@ -419,6 +419,14 @@ export function runUiCopyDiffGuard({ root = process.cwd(), base, head }) {
   if (!base || !head) {
     throw new Error("必须指定 --base 与 --head");
   }
+  const effectiveBase = execFileSync("git", ["merge-base", base, head], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  }).trim();
+  if (!effectiveBase) {
+    throw new Error(`无法计算 --base (${base}) 与 --head (${head}) 的 merge-base`);
+  }
   const diffText = execFileSync(
     "git",
     [
@@ -429,7 +437,7 @@ export function runUiCopyDiffGuard({ root = process.cwd(), base, head }) {
       "--no-color",
       "-M",
       "--diff-filter=AMR",
-      base,
+      effectiveBase,
       head,
       "--",
       "apps/web/src/",
