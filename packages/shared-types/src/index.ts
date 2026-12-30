@@ -1037,6 +1037,7 @@ export const GRAPH_QUERY_LIMITS = {
   nodeBodyChars: 8_192,
   edges: 200,
   findings: 30,
+  findingDetailChars: 12_000,
   evidenceChars: 8_192,
   intents: 50,
   delta: 50,
@@ -1052,6 +1053,7 @@ export const GraphQueryKind = z.enum([
   "node",
   "edges",
   "findings",
+  "finding_detail",
   "evidence",
   "intents",
 ]);
@@ -1096,8 +1098,11 @@ export const GraphQueryPayload = z
     if (value.kind !== "delta" && value.since_revision !== undefined) {
       add(["since_revision"], `${value.kind} does not accept since_revision`);
     }
+    if (value.kind !== "findings" && value.kind !== "finding_detail") {
+      if (value.scope !== undefined) add(["scope"], `${value.kind} does not accept scope`);
+    }
     if (value.kind !== "findings") {
-      for (const key of ["scope", "query", "location"] as const) {
+      for (const key of ["query", "location"] as const) {
         if (value[key] !== undefined) add([key], `${value.kind} does not accept ${key}`);
       }
     }
@@ -1176,6 +1181,18 @@ export const GraphQueryPayload = z
       }
       for (const key of ["node_type", "status", "since", "ids", "id", "direction", "edge_type", "finding_id"] as const) {
         if (value[key] !== undefined) add([key], `findings does not accept ${key}`);
+      }
+      return;
+    }
+    if (value.kind === "finding_detail") {
+      if (value.scope !== "project") {
+        add(["scope"], "finding_detail requires scope='project'");
+      }
+      if (!value.finding_id) {
+        add(["finding_id"], "finding_detail requires finding_id");
+      }
+      for (const key of ["node_type", "status", "since", "cursor", "limit", "ids", "id", "direction", "edge_type", "verify_status", "unconverged_only", "query", "location"] as const) {
+        if (value[key] !== undefined) add([key], `finding_detail does not accept ${key}`);
       }
       return;
     }

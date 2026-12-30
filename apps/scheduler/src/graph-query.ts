@@ -43,6 +43,7 @@ import {
   extractUpstreamAnchors,
   locationParts,
   matchUpstreamAnchors,
+  queryProjectFindingDetailForAgent,
   queryProjectFindingsForAgent,
 } from "./domains/finding-research/index.js";
 import {
@@ -169,6 +170,13 @@ export interface GraphQueryStore {
   loadPlanGap?(jobId:string,canvasId:string,input:GraphQueryInput):Promise<ReturnType<typeof projectKind> & {plan_read:PlanReadProof}>;
   loadCanvasDelta?(canvasId: string, sinceRevision: string, scope: GraphScope, limit: number, excludeJobId?: string | null): Promise<ScopedGraphDeltaProjection>;
   loadProjectFindings?(jobId: string, canvasId: string, input: GraphQueryInput): Promise<{
+    items: Record<string, unknown>[];
+    truncated: boolean;
+    omitted: Record<string, number>;
+    referable_ids: string[];
+    next_cursor?: string;
+  }>;
+  loadProjectFindingDetail?(jobId: string, canvasId: string, findingId: string): Promise<{
     items: Record<string, unknown>[];
     truncated: boolean;
     omitted: Record<string, number>;
@@ -438,6 +446,12 @@ export const sqlGraphQueryStore: GraphQueryStore = {
       verifyStatus: input.verify_status,
       unconvergedOnly: input.unconverged_only,
       limit: input.limit ?? GRAPH_QUERY_LIMITS.findings,
+    }),
+  loadProjectFindingDetail: (jobId, canvasId, findingId) =>
+    queryProjectFindingDetailForAgent(sql, {
+      jobId,
+      canvasId,
+      findingId,
     }),
   loadHubDecisionRevision: (canvasId, excludeJobId) => computeHubDecisionRevision(sql, canvasId, excludeJobId),
   async loadCanvas(canvasId, excludeJobId, options) {
@@ -932,8 +946,9 @@ export async function executeGraphQuery(input: {
   const planObjective = parsed.data.kind === "plan_objective";
   const isDelta = parsed.data.kind === "delta";
   const isProjectFindings = parsed.data.kind === "findings" && parsed.data.scope === "project";
+  const isProjectFindingDetail = parsed.data.kind === "finding_detail" && parsed.data.scope === "project";
   const scope: GraphScope = input.scope ?? "agent";
-  if (isProjectFindings && scope === "verify") {
+  if ((isProjectFindings || isProjectFindingDetail) && (scope === "verify" || input.roleName === "verify")) {
     throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "verify blind scope does not permit project findings lookup", {
       statusCode: 422, errorCode: "invalid_payload", retryable: false, path: "scope",
     });
@@ -948,11 +963,16 @@ export async function executeGraphQuery(input: {
       statusCode: 422, errorCode: "invalid_payload", retryable: false,
     });
   }
+  if (isProjectFindingDetail && !store.loadProjectFindingDetail) {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "Project finding detail reader is unavailable", {
+      statusCode: 422, errorCode: "invalid_payload", retryable: false,
+    });
+  }
   const roleBoundary: GraphRoleBoundary | undefined =
     input.roleKind || input.roleName
       ? { roleKind: input.roleKind, roleName: input.roleName }
       : undefined;
-  const graph = planObjective || isDelta || isProjectFindings
+  const graph = planObjective || isDelta || isProjectFindings || isProjectFindingDetail
     ? null
     : await store.loadCanvas(input.canvasId, input.jobId, { scope, ...roleBoundary });
   if (parsed.data.kind === "plan_gap" && !store.loadPlanGap) {
@@ -991,15 +1011,22 @@ export async function executeGraphQuery(input: {
           ).catch(mapReaderError)
         : isProjectFindings
           ? await store.loadProjectFindings!(input.jobId, input.canvasId, parsed.data).catch(mapReaderError)
-          : projectKind(graph!, parsed.data, scope, roleBoundary);
+          : isProjectFindingDetail
+            ? await store.loadProjectFindingDetail!(input.jobId, input.canvasId, String(parsed.data.finding_id)).catch(mapReaderError)
+            : projectKind(graph!, parsed.data, scope, roleBoundary);
   const membership = new Set(
     (graph?.nodes ?? [])
       .filter((node) => node.node_type === "root" || node.node_type === "fact" || node.node_type === "finding")
       .map((node) => node.id),
   );
-  const referable = isDelta || isProjectFindings
-    ? unique(projection.referable_ids.filter((id) => UUID_RE.test(id)))
-    : unique(projection.referable_ids.filter((id) => UUID_RE.test(id) && membership.has(id)));
+  const referable = isProjectFindingDetail
+    ? []
+    : isDelta || isProjectFindings
+      ? unique(projection.referable_ids.filter((id) => UUID_RE.test(id)))
+      : unique(projection.referable_ids.filter((id) => UUID_RE.test(id) && membership.has(id)));
+  const projectedItems = isProjectFindingDetail
+    ? projection.items.map((item) => stripSecrets(item))
+    : projection.items;
   const deltaEnvelope =
     isDelta && projection.items.length > 0 && typeof projection.items[0] === "object" && projection.items[0] !== null
       ? (projection.items[0] as Record<string, unknown>)
@@ -1027,7 +1054,7 @@ export async function executeGraphQuery(input: {
     ...(hubDecisionRevision ? { hub_decision_revision: hubDecisionRevision } : {}),
     truncated: projection.truncated,
     omitted: projection.omitted,
-    items: projection.items,
+    items: projectedItems,
     referable_ids: referable,
     budget: {
       calls_left: remaining.calls_left === null ? null : remaining.calls_left - 1,
