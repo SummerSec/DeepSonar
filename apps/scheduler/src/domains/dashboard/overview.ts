@@ -1,3 +1,4 @@
+import { OPEN_DISPOSITIONS } from "../../finding-state-matrix.js";
 import { latestFinishedJobJoin, taskExecutionState } from "../../task-execution-control.js";
 import { sql } from "../../db.js";
 import { asJsonRecord } from "../../json-record.js";
@@ -96,6 +97,7 @@ export interface DashboardOverview {
     tasks: number;
     jobs: number;
     findings: number;
+    open_needs_human_findings: number;
   };
   distributions: {
     projects: DashboardStatusBucket[];
@@ -254,6 +256,7 @@ export function buildDashboardOverview(input: {
   projects: Iterable<{ key: string; count: number }>;
   jobs: Iterable<{ key: string; count: number }>;
   findings: Iterable<{ key: string; count: number }>;
+  openNeedsHumanFindings: number;
   tasks: readonly DashboardTaskRow[];
   findingCreatedAt: readonly string[];
   activeProjects: readonly DashboardActiveProject[];
@@ -307,6 +310,7 @@ export function buildDashboardOverview(input: {
       tasks: taskDist.reduce((sum, item) => sum + item.count, 0),
       jobs: jobDist.reduce((sum, item) => sum + item.count, 0),
       findings: findingDist.reduce((sum, item) => sum + item.count, 0),
+      open_needs_human_findings: Math.max(0, Math.trunc(input.openNeedsHumanFindings || 0)),
     },
     distributions: {
       projects: projectDist,
@@ -373,8 +377,13 @@ export async function loadDashboardOverview(
       FROM jobs
       WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
       GROUP BY status`,
-    sql<{ verify_status: string; count: number }[]>`
-      SELECT verify_status, COUNT(*)::int AS count
+    sql<{ verify_status: string; count: number; open_needs_human_count: number }[]>`
+      SELECT verify_status,
+             COUNT(*)::int AS count,
+             COUNT(*) FILTER (
+               WHERE verify_status = 'needs_human'
+                 AND COALESCE(disposition, 'open') = ANY(${OPEN_DISPOSITIONS as unknown as string[]})
+             )::int AS open_needs_human_count
       FROM findings
       WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
       GROUP BY verify_status`,
@@ -499,11 +508,17 @@ export async function loadDashboardOverview(
     })),
   ];
 
+  const openNeedsHumanFindings = findingRows.reduce(
+    (sum, row) => sum + (row.verify_status === "needs_human" ? asCount(row.open_needs_human_count) : 0),
+    0,
+  );
+
   return buildDashboardOverview({
     now: window.now,
     projects: projectRows.map((row) => ({ key: asText(row.status), count: asCount(row.count) })),
     jobs: jobRows.map((row) => ({ key: asText(row.status), count: asCount(row.count) })),
     findings: findingRows.map((row) => ({ key: asText(row.verify_status), count: asCount(row.count) })),
+    openNeedsHumanFindings,
     tasks,
     findingCreatedAt: findingCreatedRows.map((row) => asIso(row.created_at)).filter((value): value is string => Boolean(value)),
     activeProjects: activeProjectRows.map((row) => ({

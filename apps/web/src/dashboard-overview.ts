@@ -1,3 +1,4 @@
+import { isOpenDisposition, isOpenHighRiskFinding } from "@deepsonar/shared-types";
 import type {
   DashboardActivityItem,
   DashboardOps,
@@ -276,11 +277,14 @@ export function summarizeDashboardMetrics(input: {
 
   const serverWaitingHumanJobs = bucketCount(overview.distributions.jobs, ["waiting_human"]);
   const serverFailedJobs = bucketCount(overview.distributions.jobs, ["failed", "timeout", "orphan"]);
-  const serverNeedsHumanFindings = bucketCount(verifyBuckets, ["needs_human"]);
+  // 与前端待办过滤统一使用开放处置口径，防止窗口外已归档/已关闭的 needs_human 误显示“窗口外 +1”。
+  const serverNeedsHumanFindings = overview.totals.open_needs_human_findings;
 
   const loadedWaitingHumanJobs = jobs.filter((job) => job.status === "waiting_human").length;
   const loadedFailedJobs = jobs.filter((job) => ["failed", "timeout", "orphan"].includes(job.status)).length;
-  const loadedNeedsHumanFindings = findings.filter((finding) => finding.verify_status === "needs_human").length;
+  const loadedNeedsHumanFindings = findings.filter(
+    (finding) => finding.verify_status === "needs_human" && isOpenDisposition(String(finding.disposition ?? "open")),
+  ).length;
 
   const outsideWindowWaitingHuman = Math.max(0, serverWaitingHumanJobs - loadedWaitingHumanJobs);
   const outsideWindowFailedJobs = Math.max(0, serverFailedJobs - loadedFailedJobs);
@@ -309,9 +313,7 @@ export function summarizeDashboardMetrics(input: {
         windowPartial: false,
       };
     }
-    const loadedHighRiskItems = findings.filter(
-      (f) => ["critical", "high"].includes((f.severity ?? "").toLowerCase()) && f.disposition !== "false_positive",
-    );
+    const loadedHighRiskItems = findings.filter((f) => isOpenHighRiskFinding(f));
     const criticalCount = loadedHighRiskItems.filter((f) => (f.severity ?? "").toLowerCase() === "critical").length;
     const highCount = loadedHighRiskItems.filter((f) => (f.severity ?? "").toLowerCase() === "high").length;
     const loadedHighRisk = loadedHighRiskItems.length;

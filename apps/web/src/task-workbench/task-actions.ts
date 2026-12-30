@@ -1,7 +1,9 @@
 import { projectRepairFeedback, type RepairFeedback } from "./repair-feedback";
 import { conflictFindingIds, findingVerifyStatus, type OutcomeFact, type OutcomeFinding } from "./task-outcome";
 import type { TaskAction, TaskActionKind, TaskActionPriority } from "./types";
-import type { HumanRequestGuidance } from "@deepsonar/shared-types";
+import { isOpenDisposition, isOpenHighRiskFinding, type HumanRequestGuidance } from "@deepsonar/shared-types";
+
+const NON_OPEN_RISK_VERIFY_STATUSES = new Set(["confirmed", "refuted", "false_positive"]);
 
 const PRIORITY_RANK: Record<TaskActionPriority, number> = {
   critical: 0,
@@ -243,6 +245,8 @@ export function projectTaskActions(input: TaskActionInput): TaskAction[] {
 
   for (const finding of findings) {
     if (findingVerifyStatus(finding) !== "needs_human") continue;
+    // confirmed_vuln 既不在 CLOSED_DISPOSITIONS 也不在 OPEN_DISPOSITIONS，必须按开放处置白名单过滤。
+    if (!isOpenDisposition(String(finding.disposition ?? "open"))) continue;
     if (humanRequestFindings.has(finding.id)) continue;
     actions.push({
       id: `finding:${finding.id}:needs_human`,
@@ -428,19 +432,20 @@ export function projectDashboardActions(input: {
     findings: input.findings,
   });
   for (const finding of input.findings) {
-    if (!finding.severity || !["critical", "high"].includes(finding.severity)) continue;
-    if (findingVerifyStatus(finding) === "confirmed") continue;
+    if (!isOpenHighRiskFinding(finding)) continue;
+    const verifyStatus = findingVerifyStatus(finding);
+    if (NON_OPEN_RISK_VERIFY_STATUSES.has(verifyStatus)) continue;
     actions.push({
       id: `finding:${finding.id}:risk`,
       kind: "human_decision",
       title: finding.title?.trim() || finding.id,
-      reason: findingVerifyStatus(finding) === "needs_human" ? "高风险发现已标为待人工" : "高风险发现尚未确认",
+      reason: verifyStatus === "needs_human" ? "高风险发现已标为待人工" : "高风险发现尚未确认",
       impact: "不处理则风险台无法闭环，报告不能把该条写成已确认结论",
       evidence_refs: [findingRef(finding.id)],
       recommended_action: "review_evidence",
       reversible: true,
       next_state: "needs_human",
-      priority: finding.severity === "critical" ? "critical" : "high",
+      priority: String(finding.severity ?? "").toLowerCase() === "critical" ? "critical" : "high",
       href: taskHref(finding.project_id, finding.canvas_id, `?finding=${finding.id}`)
         ?? (finding.project_id ? `/projects/${finding.project_id}/findings?finding=${encodeURIComponent(finding.id)}` : undefined),
     });

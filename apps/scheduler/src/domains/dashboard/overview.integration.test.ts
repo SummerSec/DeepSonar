@@ -54,7 +54,7 @@ if (!testDatabaseUrl) {
       const response = await app.inject({ method: "GET", url: "/dashboard/overview" });
       assert.equal(response.statusCode, 200, response.payload);
       const body = JSON.parse(response.payload) as {
-        totals: { projects: number; tasks: number; jobs: number; findings: number };
+        totals: { projects: number; tasks: number; jobs: number; findings: number; open_needs_human_findings: number };
         calendar_timezone: string;
         distributions: { jobs: Array<{ key: string; count: number }> };
         active_projects: Array<{ id: string; active_jobs: number }>;
@@ -64,6 +64,7 @@ if (!testDatabaseUrl) {
       assert.ok(body.totals.tasks >= 1);
       assert.ok(body.totals.jobs >= 1);
       assert.ok(body.totals.findings >= 1);
+      assert.ok(body.totals.open_needs_human_findings >= 0);
       assert.ok((body.distributions.jobs.find((item) => item.key === "running")?.count ?? 0) >= 1);
       assert.ok(body.active_projects.some((project) => project.id === projectId && project.active_jobs >= 1));
       await t.test("#1825 相邻账期按观测时间只计一次，期前未确认遵守项目与任务范围", async (t) => {
@@ -284,7 +285,7 @@ if (!testDatabaseUrl) {
         });
         const overview: import("./overview.js").DashboardOverview = await read("/dashboard/overview");
         const jobs = projectId === orders ? 7 : 1;
-        assert.deepEqual(overview.totals, { projects: 1, tasks: samples.length, jobs, findings: 0 });
+        assert.deepEqual(overview.totals, { projects: 1, tasks: samples.length, jobs, findings: 0, open_needs_human_findings: 0 });
         assert.deepEqual(overview.active_projects.map(row => [row.id, row.name, row.task_count]), [[projectId, name, samples.length]]);
         assert.ok(overview.recent_activity.length > 0);
         for (const row of overview.recent_activity) {
@@ -516,6 +517,79 @@ if (!testDatabaseUrl) {
     } finally {
       await sql`DELETE FROM api_tokens WHERE project_id = ${projectId}`;
       await sql`DELETE FROM canvas_nodes WHERE canvas_id = ANY(${createdCanvasIds}::text[])`;
+      await sql`DELETE FROM jobs WHERE project_id = ${projectId}`;
+      await sql`DELETE FROM canvases WHERE project_id = ${projectId}`;
+      await deleteProjectsLeavingAuditShells(sql, [projectId]);
+      await app.close();
+    }
+  });
+
+  test("#1995 GET /dashboard/overview open_needs_human_findings filters by open dispositions while keeping raw verify_status distribution", async () => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    const [
+      { default: Fastify },
+      { default: websocket },
+      { migrate, sql },
+      { registerRoutes },
+      { generateToken },
+    ] = await Promise.all([
+      import("fastify"),
+      import("@fastify/websocket"),
+      import("../../db.js"),
+      import("../../routes.js"),
+      import("../../auth.js"),
+    ]);
+    await migrate();
+    const app = Fastify({ logger: false });
+    await app.register(websocket);
+    registerRoutes(app);
+    await app.ready();
+
+    const projectId = randomUUID();
+    const canvasId = randomUUID();
+    const jobId = randomUUID();
+    const openFindingId = randomUUID();
+    const archivedFindingId = randomUUID();
+    const confirmedVulnFindingId = randomUUID();
+    const token = generateToken();
+
+    try {
+      await sql`INSERT INTO projects (id, name, status) VALUES (${projectId}, 'overview-open-needs-human', 'active')`;
+      await sql`INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+        VALUES ('overview-1995-readonly', ${projectId}, ${token.prefix}, ${token.hash}, ${["projects:read"]})`;
+      await sql`INSERT INTO canvases (id, project_id, title, target_json)
+        VALUES (${canvasId}, ${projectId}, 'overview-1995-task', ${sql.json({})})`;
+      await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+        VALUES (${jobId}, ${projectId}, ${canvasId}, 'audit', 'succeeded', ${sql.json({})})`;
+      await sql`INSERT INTO findings (id, project_id, job_id, fingerprint, title, verify_status, disposition)
+        VALUES
+          (${openFindingId}, ${projectId}, ${jobId}, ${`fp-open-${canvasId}`}, 'open needs_human', 'needs_human', 'open'),
+          (${archivedFindingId}, ${projectId}, ${jobId}, ${`fp-archived-${canvasId}`}, 'archived needs_human', 'needs_human', 'archived'),
+          (${confirmedVulnFindingId}, ${projectId}, ${jobId}, ${`fp-confirmed-vuln-${canvasId}`}, 'confirmed_vuln needs_human', 'needs_human', 'confirmed_vuln')`;
+
+      const readOverview = async () => {
+        const res = await app.inject({
+          method: "GET",
+          url: "/dashboard/overview",
+          headers: { authorization: `Bearer ${token.plaintext}` },
+        });
+        assert.equal(res.statusCode, 200, res.payload);
+        return res.json<import("./overview.js").DashboardOverview>();
+      };
+
+      const first = await readOverview();
+      assert.equal(first.totals.findings, 3);
+      assert.equal(first.distributions.findings.find((item) => item.key === "needs_human")?.count, 3);
+      assert.equal(first.totals.open_needs_human_findings, 1);
+
+      await sql`UPDATE findings SET disposition = 'archived' WHERE id = ${openFindingId}`;
+      const second = await readOverview();
+      assert.equal(second.totals.findings, 3);
+      assert.equal(second.distributions.findings.find((item) => item.key === "needs_human")?.count, 3);
+      assert.equal(second.totals.open_needs_human_findings, 0);
+    } finally {
+      await sql`DELETE FROM findings WHERE project_id = ${projectId}`;
+      await sql`DELETE FROM api_tokens WHERE project_id = ${projectId}`;
       await sql`DELETE FROM jobs WHERE project_id = ${projectId}`;
       await sql`DELETE FROM canvases WHERE project_id = ${projectId}`;
       await deleteProjectsLeavingAuditShells(sql, [projectId]);

@@ -478,3 +478,143 @@ test("active job with in-flight effect_pending entries never triggers false-posi
   assert.equal(runningUnknown.actions[0]?.kind, "unknown_effect");
   assert.equal(runningUnknown.repair?.category, "unknown_external_effect");
 });
+
+test("#1995 closed and non-open dispositions (including confirmed_vuln) and refuted/false_positive are excluded without suppressing independent human requests", () => {
+  const closedDispositions = ["archived", "rejected_fp", "resolved", "duplicate", "confirmed_vuln"] as const;
+  const findings = [
+    ...closedDispositions.map((disposition) => ({
+      id: `hr-${disposition}`,
+      title: `已处置高危-${disposition}`,
+      severity: "critical",
+      verify_status: "pending",
+      disposition,
+      project_id: "p1",
+      canvas_id: "c1",
+    })),
+    ...closedDispositions.map((disposition) => ({
+      id: `nh-${disposition}`,
+      title: `待人工非开放-${disposition}`,
+      severity: "high",
+      verify_status: "needs_human",
+      disposition,
+      project_id: "p1",
+      canvas_id: "c1",
+    })),
+    {
+      id: "hr-refuted",
+      title: "已反驳高危",
+      severity: "critical",
+      verify_status: "refuted",
+      disposition: "open",
+      project_id: "p1",
+      canvas_id: "c1",
+    },
+    {
+      id: "hr-fp",
+      title: "历史误报高危",
+      severity: "high",
+      verify_status: "false_positive",
+      disposition: "open",
+      project_id: "p1",
+      canvas_id: "c1",
+    },
+    // 仍应保留的开放项（含缺省 disposition 为 null/undefined 与普通严重度开放待人工）
+    {
+      id: "hr-open",
+      title: "开放严重",
+      severity: "critical",
+      verify_status: "pending",
+      disposition: "open",
+      project_id: "p1",
+      canvas_id: "c1",
+    },
+    {
+      id: "hr-accepted",
+      title: "已接受高危",
+      severity: "high",
+      verify_status: "verifying",
+      disposition: "accepted",
+      project_id: "p1",
+      canvas_id: "c1",
+    },
+    {
+      id: "hr-reproducing",
+      title: "复现中高危",
+      severity: "high",
+      verify_status: "needs_human",
+      disposition: "human_reproducing",
+      project_id: "p1",
+      canvas_id: "c1",
+    },
+    {
+      id: "hr-null-disp",
+      title: "缺省处置高危",
+      severity: "HIGH",
+      verify_status: "needs_human",
+      disposition: null,
+      project_id: "p1",
+      canvas_id: "c1",
+    },
+    {
+      id: "hr-null-pending",
+      title: "缺省处置待验证高危",
+      severity: "high",
+      verify_status: "pending",
+      disposition: null,
+      project_id: "p1",
+      canvas_id: "c1",
+    },
+    {
+      id: "med-undef-disp",
+      title: "普通严重度缺省待人工",
+      severity: "medium",
+      verify_status: "needs_human",
+      project_id: "p1",
+      canvas_id: "c1",
+    },
+  ];
+
+  const taskRows = projectTaskActions({
+    findings,
+    jobs: [{ id: "j-wait", status: "waiting_human" }],
+    interventions: [{
+      id: "h-indep",
+      reason: "即使关联发现已是 confirmed_vuln，独立人工请求仍需处理",
+      findingId: "nh-confirmed_vuln",
+      pending: true,
+    }],
+  });
+
+  for (const disposition of closedDispositions) {
+    assert.ok(
+      !taskRows.some((row) => row.id === `finding:nh-${disposition}:needs_human`),
+      `needs_human + ${disposition} 不得生成 finding 待办`,
+    );
+  }
+  assert.ok(taskRows.some((row) => row.id === "finding:hr-reproducing:needs_human"));
+  assert.ok(taskRows.some((row) => row.id === "finding:hr-null-disp:needs_human"));
+  assert.ok(taskRows.some((row) => row.id === "finding:med-undef-disp:needs_human"));
+  assert.ok(taskRows.some((row) => row.id === "human:h-indep"), "独立人工请求不得被关联发现处置状态压制");
+  assert.ok(taskRows.some((row) => row.id === "job:j-wait:waiting_human"), "独立 waiting_human 任务不得被压制");
+
+  const dashboardRows = projectDashboardActions({
+    jobs: [],
+    findings,
+  });
+  for (const disposition of closedDispositions) {
+    assert.ok(!dashboardRows.some((row) => row.id === `finding:hr-${disposition}:risk`), `closed ${disposition} 不得进入高危风险待办`);
+    assert.ok(!dashboardRows.some((row) => row.id === `finding:nh-${disposition}:risk`), `needs_human + ${disposition} 不得进入高危风险待办`);
+    assert.ok(!dashboardRows.some((row) => row.id === `finding:nh-${disposition}:needs_human`), `needs_human + ${disposition} 不得进入待人工待办`);
+  }
+  assert.ok(!dashboardRows.some((row) => row.id === "finding:hr-refuted:risk"));
+  assert.ok(!dashboardRows.some((row) => row.id === "finding:hr-fp:risk"));
+  assert.ok(dashboardRows.some((row) => row.id === "finding:hr-open:risk"));
+  assert.ok(dashboardRows.some((row) => row.id === "finding:hr-accepted:risk"));
+  assert.ok(dashboardRows.some((row) => row.id === "finding:hr-null-pending:risk"));
+  // needs_human 的开放高危发现会先由 projectTaskActions 生成 needs_human 动作并按 evidence_refs 去重为单条。
+  assert.equal(dashboardRows.filter((row) => row.evidence_refs.includes("finding:hr-reproducing")).length, 1);
+  assert.equal(dashboardRows.filter((row) => row.evidence_refs.includes("finding:hr-null-disp")).length, 1);
+  assert.equal(dashboardRows.find((row) => row.id === "finding:hr-open:risk")?.priority, "critical");
+  assert.equal(dashboardRows.find((row) => row.evidence_refs.includes("finding:hr-null-disp"))?.priority, "high");
+  assert.ok(dashboardRows.some((row) => row.id === "finding:med-undef-disp:needs_human"));
+});

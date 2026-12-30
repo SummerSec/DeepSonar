@@ -209,7 +209,7 @@ test("DashboardKeySignals tablist supports roving tabIndex, Arrow/Home/End keys,
   const overview: DashboardOverview = {
     generated_at: "2026-12-18T12:00:00.000Z",
     calendar_timezone: "Asia/Shanghai",
-    totals: { projects: 1, tasks: 2, jobs: 2, findings: 1 },
+    totals: { projects: 1, tasks: 2, jobs: 2, findings: 1, open_needs_human_findings: 0 },
     distributions: {
       projects: [{ key: "active", count: 1 }],
       tasks: [{ key: "running", count: 1 }],
@@ -329,7 +329,7 @@ test("DashboardPage keyboard activation from KPI jumps into queue tablist and sw
   const overview: DashboardOverview = {
     generated_at: "2026-12-18T12:00:00.000Z",
     calendar_timezone: "Asia/Shanghai",
-    totals: { projects: 1, tasks: 1, jobs: 1, findings: 1 },
+    totals: { projects: 1, tasks: 1, jobs: 1, findings: 1, open_needs_human_findings: 0 },
     distributions: {
       projects: [{ key: "active", count: 1 }],
       tasks: [{ key: "running", count: 1 }],
@@ -522,7 +522,7 @@ test("#1805 DashboardPage 发现结构展示 refuted/inconclusive/false_positive
   const overview: DashboardOverview = {
     generated_at: "2026-12-24T06:38:00.000Z",
     calendar_timezone: "Asia/Shanghai",
-    totals: { projects: 1, tasks: 1, jobs: 1, findings: findingsList.length },
+    totals: { projects: 1, tasks: 1, jobs: 1, findings: findingsList.length, open_needs_human_findings: 0 },
     distributions: {
       projects: [{ key: "active", count: 1 }],
       tasks: [{ key: "completed", count: 1 }],
@@ -736,7 +736,7 @@ test("#1805 超过默认 500 条加载窗口时，点击图例显示已加载 0 
   const overview501: DashboardOverview = {
     generated_at: "2026-12-24T06:38:00.000Z",
     calendar_timezone: "Asia/Shanghai",
-    totals: { projects: 1, tasks: 1, jobs: 1, findings: 501 },
+    totals: { projects: 1, tasks: 1, jobs: 1, findings: 501, open_needs_human_findings: 0 },
     distributions: {
       projects: [{ key: "active", count: 1 }],
       tasks: [{ key: "completed", count: 1 }],
@@ -893,7 +893,7 @@ test("#1836 DashboardPage waits for slow /jobs response before scheduling next p
   const overview: DashboardOverview = {
     generated_at: "2026-12-25T12:30:00.000Z",
     calendar_timezone: "Asia/Shanghai",
-    totals: { projects: 1, tasks: 1, jobs: 1, findings: 0 },
+    totals: { projects: 1, tasks: 1, jobs: 1, findings: 0, open_needs_human_findings: 0 },
     distributions: {
       projects: [{ key: "active", count: 1 }],
       tasks: [{ key: "completed", count: 1 }],
@@ -1010,7 +1010,7 @@ test("DashboardPage waits for slow /jobs even when another request fails fast, p
   const makeOverview = (projectsCount: number, generatedAt: string): DashboardOverview => ({
     generated_at: generatedAt,
     calendar_timezone: "Asia/Shanghai",
-    totals: { projects: projectsCount, tasks: 1, jobs: 1, findings: 0 },
+    totals: { projects: projectsCount, tasks: 1, jobs: 1, findings: 0, open_needs_human_findings: 0 },
     distributions: {
       projects: [{ key: "active", count: projectsCount }],
       tasks: [{ key: "completed", count: 1 }],
@@ -1160,7 +1160,7 @@ test("DashboardPage clears cached read-only view, stops polling, and ignores lat
   const makeOverview = (projectName: string, generatedAt: string): DashboardOverview => ({
     generated_at: generatedAt,
     calendar_timezone: "Asia/Shanghai",
-    totals: { projects: 1, tasks: 1, jobs: 1, findings: 0 },
+    totals: { projects: 1, tasks: 1, jobs: 1, findings: 0, open_needs_human_findings: 0 },
     distributions: {
       projects: [{ key: "active", count: 1 }],
       tasks: [{ key: "completed", count: 1 }],
@@ -1285,6 +1285,7 @@ test("#1988 DashboardKpiGrid counts only execution slots in concurrency quota an
         tasks: 1,
         jobs: params.running + params.waitingHuman + params.pending,
         findings: 0,
+        open_needs_human_findings: 0,
       },
       distributions: {
         projects: [{ key: "active", count: 1 }],

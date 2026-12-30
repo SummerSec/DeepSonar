@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-27
+> 同步日期：2026-12-30
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -37,6 +37,8 @@ Fact 列表、详情与人工动作响应的只读 `usage` 投影分别描述用
 `PATCH /global-settings` 的三个并发键接受 `null` 或 `1–1000` 整数；`0`、负数、小数、字符串和越界数返回 400 并指出字段。`rules` 表示已存声明，`effective_rules` 表示含环境变量与有限全局上限约束的生效投影：其中 `maxGlobalJobs` 与 `maxJobsPerProject` 未持久化且未配环境变量时为 `null`（不限），`maxConcurrentProvisioning` 未持久化且未配环境变量时默认 `2`（未落库覆盖的旧部署升级后同样按 `2` 生效；显式写入 `null` 或 `PROVISION_CONCURRENCY=unlimited` 维持不限）；未修改字段不回写生效值，显式 `null` 持久化并覆盖环境变量限制。全局/项目/角色/Job 运行时护栏同时支持 `shellCommandTimeoutSec` / `shell_command_timeout_sec`（`10–10800` 秒整数，默认 `300`，仅作用于受治理 CLI 的 bash/shell 命令，不覆盖文件读写、MCP 或子代理调用，非法值返回 400）。
 
 项目设置 `maxConcurrentJobs=null` 清除项目覆盖并继承全局，`0` 暂停新 claim；全局不限时仍允许显式有限项目值。项目列表 `max_concurrent_jobs` 与 Dashboard `global_cap` 均可为 `null`（无有限分母时 `utilization` 为 `null`）；`/dashboard/ops` 的 `jobs.concurrency.active` 与 `utilization` 仅统计实际占用执行槽位的 `claimed`、`provisioning`、`running`，排除 `pending` 与 `waiting_human`。`GET /health` 的 `concurrency_limits` 暴露三项当前全局生效值（字段 `null` 为不限，整对象 `null` 表示读数不可用），权限与就绪条件不变。
+
+Dashboard 汇总 `totals` 契约区分（#1995）：`GET /dashboard/overview` 的 `totals` 新增必填非负整数 `open_needs_human_findings`，仅统计 `verify_status = 'needs_human'` 且处于开放处置集合（`open` / `accepted` / `human_reproducing`，`COALESCE(disposition, 'open')`）的发现数，同时保持 `distributions.findings` 为原始 `verify_status` 计数；`GET /dashboard/ops` 的 `totals` 仍为原有 4 字段（`projects`、`tasks`、`jobs`、`findings`），不包含 `open_needs_human_findings`，调用方不得将两个端点的 `totals` 共用同一类型。
 
 ### 退休运行镜像（#964）
 
