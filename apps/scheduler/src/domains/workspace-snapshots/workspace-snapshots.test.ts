@@ -9,10 +9,13 @@ import {
   ANALYSIS_CONTEXT_MOUNT_PATH,
   BUILD_AND_INDEX_CACHE_MOUNT_PATH,
   ListWorkspaceSnapshotsPayload,
+  ProjectWorkspaceSnapshotListQuerySchema,
   SOURCE_BASELINE_MOUNT_PATH,
   WorkspaceSnapshotBenchmarkManifest,
   WorkspaceSnapshotFrozenRef,
 } from "@deepsonar/shared-types";
+import { listProjectWorkspaceSnapshots } from "./application.js";
+import { registerWorkspaceSnapshotRoutes } from "./routes.js";
 import {
   collectRoleVisibleWorkspaceSnapshotsPage,
   filterWorkspaceSnapshotsForRole,
@@ -634,4 +637,91 @@ test("A-T2 P1: list_workspace_snapshots bounded batch scan terminates cleanly on
   assert.equal(capped.items.length, 0);
   assert.equal(capped.hasMore, false);
   assert.equal(capped.scanTruncated, true);
+});
+
+test("project workspace snapshots query schema and route authz/validation boundaries (#2016)", async () => {
+  const { default: Fastify } = await import("fastify");
+  const { requiredScopeForRoute } = await import("../../auth.js");
+
+  assert.equal(requiredScopeForRoute("GET", "/projects/:id/workspace-snapshots"), "assets:read");
+
+  const valid = ProjectWorkspaceSnapshotListQuerySchema.parse({
+    kind: "source_baseline",
+    status: "active",
+    canvas_id: "canvas-1",
+    limit: "20",
+    offset: "10",
+  });
+  assert.deepEqual(valid, {
+    kind: "source_baseline",
+    status: "active",
+    canvas_id: "canvas-1",
+    limit: 20,
+    offset: 10,
+  });
+  assert.throws(() => ProjectWorkspaceSnapshotListQuerySchema.parse({ limit: 101 }));
+  assert.throws(() => ProjectWorkspaceSnapshotListQuerySchema.parse({ offset: -1 }));
+  assert.throws(() => ProjectWorkspaceSnapshotListQuerySchema.parse({ kind: "invalid" }));
+  assert.throws(() => ProjectWorkspaceSnapshotListQuerySchema.parse({ unknown_key: "x" }));
+
+  const app = Fastify();
+  app.addHook("preHandler", async (req) => {
+    const scopeProject = req.headers["x-test-project-scope"];
+    req.actor = {
+      type: "api_token",
+      id: null,
+      name: "test-actor",
+      role: "viewer",
+      scopes: ["assets:read"],
+      projectId: typeof scopeProject === "string" ? scopeProject : null,
+    };
+  });
+  registerWorkspaceSnapshotRoutes(app);
+
+  const projectA = randomUUID();
+  const projectB = randomUUID();
+
+  // 非法 UUID 返回 400
+  const badIdRes = await app.inject({ method: "GET", url: "/projects/not-a-uuid/workspace-snapshots" });
+  assert.equal(badIdRes.statusCode, 400);
+
+  // 非法查询参数返回 400
+  const badQueryRes = await app.inject({
+    method: "GET",
+    url: `/projects/${projectA}/workspace-snapshots?limit=999`,
+  });
+  assert.equal(badQueryRes.statusCode, 400);
+
+  const unknownQueryRes = await app.inject({
+    method: "GET",
+    url: `/projects/${projectA}/workspace-snapshots?extra=1`,
+  });
+  assert.equal(unknownQueryRes.statusCode, 400);
+
+  // 跨项目作用域返回 403
+  const crossRes = await app.inject({
+    method: "GET",
+    url: `/projects/${projectA}/workspace-snapshots`,
+    headers: { "x-test-project-scope": projectB },
+  });
+  assert.equal(crossRes.statusCode, 403);
+
+  await app.close();
+
+  // 应用层跨项目与不存在项目边界
+  const emptyDb = (async () => []) as unknown as Parameters<typeof listProjectWorkspaceSnapshots>[0];
+  await assert.rejects(
+    () => listProjectWorkspaceSnapshots(emptyDb, { projectId: projectA, actorProjectScope: projectB }),
+    (err: unknown) =>
+      err instanceof Error
+      && "statusCode" in err
+      && (err as { statusCode?: number }).statusCode === 403,
+  );
+  await assert.rejects(
+    () => listProjectWorkspaceSnapshots(emptyDb, { projectId: projectA }),
+    (err: unknown) =>
+      err instanceof Error
+      && "statusCode" in err
+      && (err as { statusCode?: number }).statusCode === 404,
+  );
 });

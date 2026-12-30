@@ -176,6 +176,7 @@ GET /projects/:id/shared-assets
 GET /projects/:id/shared-assets/policy
 GET /projects/:id/skill-observability
 GET /projects/:id/skill-sources
+GET /projects/:id/workspace-snapshots
 GET /readiness
 GET /reports/:id/citations
 GET /reports/:id/citations/:versionId/content
@@ -512,6 +513,7 @@ GET /projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}
 GET /projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/archive
 GET /projects/{id}/skill-observability
 GET /projects/{id}/skill-sources
+GET /projects/{id}/workspace-snapshots
 GET /readiness
 GET /reports/{id}/citations
 GET /reports/{id}/citations/{versionId}/content
