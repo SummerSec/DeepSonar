@@ -15,8 +15,8 @@ export const PI_MEMORY_GOVERNED_WRAPPER_SHA256 = "4a5451eac7ab4dfbe9c00dc56bc7af
 // #1572: 再次轮换——Pi 1.10.0 升级将 1.10.0 加入 SDK_VERSIONS 改了这个文件的字节。
 // #1609: 再次轮换——clamp 异常宿主码经 hostFailures 写入序列化诊断投影改了这个文件的字节。
 // Pi 1.12.0 升级将 1.12.0 加入 SDK_VERSIONS 改了这个文件的字节。
-// #1997: 再次轮换——首轮 pendingDeadline 约束、按尝试追踪取消来源与有界 local_deadline 重试改了这个文件的字节。
-export const PI_MEMORY_CONTEXT_POLICY_SHA256 = "f55fb30d5b3d06143358399d2e022e2855e6ed1cf33c1ff755c76c8798685c4e";
+// #1997: 再次轮换——首轮 pendingDeadline 约束、按尝试追踪取消来源（不覆盖已记录 local）、有界 local_deadline 重试改了这个文件的字节。
+export const PI_MEMORY_CONTEXT_POLICY_SHA256 = "3a83fe3b32303e2c3c67728a697e8edccd0adbee2d774432aba8685d940537cf";
 
 /** Runs inside the selected image before Pi can receive a prompt. */
 export const PI_MEMORY_IMAGE_GUARD_SOURCE = `

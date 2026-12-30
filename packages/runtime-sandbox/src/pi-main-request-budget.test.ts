@@ -523,6 +523,9 @@ test("#1476 固定时钟对照：剩 99/100ms 停手，剩 101ms 退避重试，
   const baseNow = Date.parse("2026-12-09T12:00:00.000Z");
   let now = baseNow;
   t.mock.method(Date, "now", () => now);
+  // #1997 首轮即强制 remainingMs 期限，而固定时钟边界用例 runCase(101, 100) 醒来后仅剩 1ms 会与真实 loopback HTTP 竞态；
+  // remainingMs <= 0 仍由 mock Date.now() 同步拦截。
+  t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
   const runCase = async (remainingMs: number, sleepAdvanceMs: number) => {
     now = baseNow;
     const allowanceCalls: string[] = [];

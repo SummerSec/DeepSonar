@@ -381,7 +381,7 @@ async function readMainAllowance(baseUrl, token, requestSignal, pendingTimeoutMs
   // #1260: 计数只服务失败诊断，不参与任何判定；计「收到响应」的次数。
   let responses = 0;
   const allowanceFlags = () => ({
-    firstAbort: (callerAborted || requestSignal?.aborted) ? 'caller' : attemptFirstAbort,
+    firstAbort: attemptFirstAbort ?? ((callerAborted || requestSignal?.aborted) ? 'caller' : undefined),
     responses,
     localDeadlineExhausted: !(callerAborted || requestSignal?.aborted) && localDeadlineExhausted,
   });
@@ -479,8 +479,12 @@ async function readMainAllowance(baseUrl, token, requestSignal, pendingTimeoutMs
           return value;
         }
       } catch (error) {
-        if (requestSignal?.aborted || callerAborted) {
+        if (attemptFirstAbort === 'caller' || (!attemptFirstAbort && (requestSignal?.aborted || callerAborted))) {
           attemptFirstAbort = 'caller';
+          localDeadlineExhausted = false;
+          throw error;
+        }
+        if (attemptFirstAbort === 'local' && (requestSignal?.aborted || callerAborted)) {
           localDeadlineExhausted = false;
           throw error;
         }
