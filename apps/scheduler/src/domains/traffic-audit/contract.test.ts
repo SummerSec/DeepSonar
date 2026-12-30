@@ -1788,6 +1788,21 @@ test("#2018 classifyTrafficIngestError maps blob/conflict/PG/storage errors with
   assert.equal(storageErr.status, 503);
   assert.equal(storageErr.code, "TRAFFIC_INGEST_STORAGE_UNAVAILABLE");
 
+  // 5 位大写字母的系统错误码（EPIPE / EBUSY）不得被 extractPgCode 误判为 500 PG 错误
+  for (const ioCode of ["EPIPE", "EBUSY"]) {
+    const directRes = classifyTrafficIngestError(Object.assign(new Error("broken pipe/busy"), { code: ioCode }));
+    assert.equal(directRes.status, 503, `expected 503 for direct ${ioCode}`);
+    assert.equal(directRes.code, "TRAFFIC_INGEST_STORAGE_UNAVAILABLE");
+    assert.equal(directRes.pgCode, null, `expected null pgCode for direct ${ioCode}`);
+
+    const nestedRes = classifyTrafficIngestError(new Error("wrapped io error", {
+      cause: Object.assign(new Error("inner io error"), { code: ioCode }),
+    }));
+    assert.equal(nestedRes.status, 503, `expected 503 for nested ${ioCode}`);
+    assert.equal(nestedRes.code, "TRAFFIC_INGEST_STORAGE_UNAVAILABLE");
+    assert.equal(nestedRes.pgCode, null, `expected null pgCode for nested ${ioCode}`);
+  }
+
   const internalErr = classifyTrafficIngestError(new Error("boom secret token"));
   assert.equal(internalErr.status, 500);
   assert.equal(internalErr.code, "TRAFFIC_INGEST_INTERNAL_ERROR");

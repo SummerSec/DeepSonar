@@ -251,11 +251,15 @@ const TRANSIENT_IO_CODES = new Set([
 function extractPgCode(error: unknown): string | null {
   if (!error || typeof error !== "object") return null;
   const direct = (error as { code?: unknown }).code;
-  if (typeof direct === "string" && /^[0-9A-Z]{5}$/.test(direct)) return direct;
+  if (typeof direct === "string" && /^[0-9A-Z]{5}$/.test(direct)) {
+    return TRANSIENT_IO_CODES.has(direct) ? null : direct;
+  }
   const cause = (error as { cause?: unknown }).cause;
   if (cause && typeof cause === "object") {
     const nested = (cause as { code?: unknown }).code;
-    if (typeof nested === "string" && /^[0-9A-Z]{5}$/.test(nested)) return nested;
+    if (typeof nested === "string" && /^[0-9A-Z]{5}$/.test(nested)) {
+      return TRANSIENT_IO_CODES.has(nested) ? null : nested;
+    }
   }
   return null;
 }
@@ -283,6 +287,7 @@ export interface ClassifiedTrafficIngestError {
 /** 统一归类流量审计写入错误，避免将底层 SQL/存储明细透出，并区分可重试故障与永久坏记录。 */
 export function classifyTrafficIngestError(error: unknown): ClassifiedTrafficIngestError {
   const errName = error instanceof Error ? error.name : typeof error;
+  const ioCode = extractNodeErrorCode(error);
   const pgCode = extractPgCode(error);
   if (error instanceof Error && error.message.startsWith("traffic_body_blob_")) {
     return { status: 400, code: "INVALID_BODY_BLOB_REF", message: error.message, pgCode, errName };
@@ -293,6 +298,20 @@ export function classifyTrafficIngestError(error: unknown): ClassifiedTrafficIng
       code: "TRAFFIC_INGEST_DB_CONFLICT",
       message: "traffic audit ingest temporarily conflicted; retry later",
       pgCode,
+      errName,
+    };
+  }
+  if (
+    (ioCode && (TRANSIENT_IO_CODES.has(ioCode) || ioCode.startsWith("UND_ERR_")))
+    || errName === "TimeoutError"
+    || errName === "AbortError"
+    || errName === "NetworkError"
+  ) {
+    return {
+      status: 503,
+      code: "TRAFFIC_INGEST_STORAGE_UNAVAILABLE",
+      message: "traffic audit blob storage temporarily unavailable; retry later",
+      pgCode: null,
       errName,
     };
   }
@@ -319,21 +338,6 @@ export function classifyTrafficIngestError(error: unknown): ClassifiedTrafficIng
       status: 500,
       code: "TRAFFIC_INGEST_PG_ERROR",
       message: "traffic audit database write failed",
-      pgCode,
-      errName,
-    };
-  }
-  const ioCode = extractNodeErrorCode(error);
-  if (
-    (ioCode && (TRANSIENT_IO_CODES.has(ioCode) || ioCode.startsWith("UND_ERR_")))
-    || errName === "TimeoutError"
-    || errName === "AbortError"
-    || errName === "NetworkError"
-  ) {
-    return {
-      status: 503,
-      code: "TRAFFIC_INGEST_STORAGE_UNAVAILABLE",
-      message: "traffic audit blob storage temporarily unavailable; retry later",
       pgCode,
       errName,
     };
