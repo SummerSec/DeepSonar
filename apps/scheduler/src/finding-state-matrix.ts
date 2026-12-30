@@ -21,12 +21,26 @@ export const VERIFY_VERDICTS = ["confirmed", "rework", "needs_human", "refuted"]
 
 export {
   CLOSED_DISPOSITIONS,
+  DISMISSED_DISPOSITIONS,
+  DISMISSED_VERIFY_STATUSES,
+  FINDING_ATTENTION_SCOPES,
+  FINDING_SEVERITY_RANKS,
   HIGH_RISK_SEVERITIES,
   OPEN_DISPOSITIONS,
+  classifyFindingAttentionBucket,
+  findingSeverityRankIndex,
   isClosedDisposition,
+  isDefaultHumanAttentionFinding,
+  isDismissedOrArchivedFinding,
   isHighRiskSeverity,
   isOpenDisposition,
   isOpenHighRiskFinding,
+  meetsMinVerifySeverity,
+} from "@deepsonar/shared-types";
+export type {
+  FindingAttentionBucket,
+  FindingAttentionScope,
+  FindingSeverityRank,
 } from "@deepsonar/shared-types";
 
 export const HUMAN_JOB_STATUS = "waiting_human" as const;

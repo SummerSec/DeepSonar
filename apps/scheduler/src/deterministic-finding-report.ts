@@ -31,11 +31,12 @@ export interface TaskReportFindingBuckets {
   refuted: string[];
   inconclusive: string[];
   excluded: string[];
+  excluded_or_archived?: string[];
 }
 
 export type CompactFrozenTaskReportInput = Omit<
   ReportInput,
-  "confirmed_findings" | "needs_human_findings" | "refuted_findings" | "inconclusive_findings" | "excluded_findings"
+  "confirmed_findings" | "needs_human_findings" | "refuted_findings" | "inconclusive_findings" | "excluded_findings" | "excluded_or_archived_findings"
 > & {
   finding_buckets: TaskReportFindingBuckets;
 };
@@ -125,6 +126,7 @@ export function compactTaskReportInputForFreeze(input: ReportInput): CompactFroz
     input.refuted_findings,
     input.inconclusive_findings,
     input.excluded_findings,
+    input.excluded_or_archived_findings ?? [],
   ]) {
     for (const item of bucket) register(item);
   }
@@ -134,6 +136,7 @@ export function compactTaskReportInputForFreeze(input: ReportInput): CompactFroz
     refuted_findings,
     inconclusive_findings,
     excluded_findings,
+    excluded_or_archived_findings,
     ...rest
   } = input;
   return {
@@ -145,6 +148,7 @@ export function compactTaskReportInputForFreeze(input: ReportInput): CompactFroz
       refuted: refuted_findings.map((item) => item.id),
       inconclusive: inconclusive_findings.map((item) => item.id),
       excluded: excluded_findings.map((item) => item.id),
+      excluded_or_archived: (excluded_or_archived_findings ?? refuted_findings).map((item) => item.id),
     },
   };
 }
@@ -180,6 +184,9 @@ export function hydrateTaskReportInput(raw: Record<string, unknown>): ReportInpu
     refuted_findings: pick(buckets.refuted),
     inconclusive_findings: pick(buckets.inconclusive),
     excluded_findings: pick(buckets.excluded),
+    excluded_or_archived_findings: buckets.excluded_or_archived
+      ? pick(buckets.excluded_or_archived)
+      : pick(buckets.refuted),
   };
 }
 
