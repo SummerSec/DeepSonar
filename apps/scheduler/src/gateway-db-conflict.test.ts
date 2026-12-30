@@ -98,13 +98,16 @@ function makeSql(current: () => Store, onAdmission = () => {}) {
           return { ...effect, settlement_status: ledger?.settlement_status, source: ledger?.source };
         });
       }
-      // #1260：allowance 入口按路径做快照投影（`jsonb_exists` 还原键的是否存在）。
+      // #1260 / #1997：allowance 入口按路径做快照投影并 LEFT JOIN credentials（`jsonb_exists` 还原键的是否存在）。
       if (query.startsWith("SELECT jt.*") && query.includes("has_runtime_knobs")) {
         const source = snapshot as Row;
         return [{ ...tokenRow(state), binding_snapshot: source.gateway_provider_binding ?? null,
           has_runtime_knobs: "runtime_knobs" in source, runtime_knobs: source.runtime_knobs,
           has_agent_cli: "agent_cli" in source, agent_cli: source.agent_cli,
-          has_pi_extensions: "pi_extensions" in source, pi_extensions: source.pi_extensions }];
+          has_pi_extensions: "pi_extensions" in source, pi_extensions: source.pi_extensions,
+          cred_id: credential.id, cred_status: credential.status, cred_provider: credential.provider,
+          cred_agent_cli: credential.agent_cli, cred_settings_config_json: credential.settings_config_json,
+          cred_public_metadata_json: credential.public_metadata_json }];
       }
       if (query.startsWith("SELECT jt.*")) return [tokenRow(state)];
       if (query.startsWith("SELECT * FROM credentials")) return [credential];
@@ -645,12 +648,23 @@ test("#1260 allowance 咨询记耗时分布", async (t) => {
     return line ? Number(line.slice(prefix.length)) : 0;
   };
   const f = setup(t, "main", "40P01", 0);
+  const queriesBefore = seenQueries.length;
   const before = await metricValue("deepsonar_gateway_allowance_duration_seconds_count", '{result="ok"}');
+  const beforeLookup = await metricValue("deepsonar_gateway_allowance_stage_duration_seconds_count", '{stage="lookup"}');
+  const beforeBudget = await metricValue("deepsonar_gateway_allowance_stage_duration_seconds_count", '{stage="budget"}');
   const response = await f.inject({ method: "GET", url: "/gateway/_allowance",
     headers: { authorization: `Bearer ${token}` } });
   assert.equal(response.statusCode, 200, response.body);
+  const allowanceQueries = seenQueries.slice(queriesBefore);
+  assert.equal(allowanceQueries.some((q) => q.startsWith("SELECT * FROM credentials")), false, "allowance 不得再冗余查询 credentials");
+  assert.equal(allowanceQueries.some((q) => q.startsWith("SELECT status FROM jobs")), false, "allowance 不得再冗余查询 jobs.status");
   const after = await metricValue("deepsonar_gateway_allowance_duration_seconds_count", '{result="ok"}');
+  const afterLookup = await metricValue("deepsonar_gateway_allowance_stage_duration_seconds_count", '{stage="lookup"}');
+  const afterBudget = await metricValue("deepsonar_gateway_allowance_stage_duration_seconds_count", '{stage="budget"}');
   assert.equal(after, before + 1, "成功的 allowance 咨询必须计入耗时分布");
+  assert.equal(afterLookup, beforeLookup + 1, "lookup 阶段必须计入分阶段耗时分布");
+  assert.equal(afterBudget, beforeBudget + 1, "budget 阶段必须计入分阶段耗时分布");
   const metrics = await renderMetrics();
   assert.match(metrics, /# HELP deepsonar_gateway_allowance_duration_seconds /u);
+  assert.match(metrics, /# HELP deepsonar_gateway_allowance_stage_duration_seconds /u);
 });

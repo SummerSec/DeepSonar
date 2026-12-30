@@ -1,7 +1,7 @@
 # 用量额度的默认语义
 
 > 状态：as-built；离线行为验收见对应 PR，不代表生产或真实模型效果验收。
-> 同步日期：2026-11-20
+> 同步日期：2026-12-30
 
 用量预算默认不限，只有显式配置才限制。env 未设置或空白是未配置，0 是不限，正整数是有限额度；非法显式值拒绝启动，离线升级预检返回阻塞字段错误，不静默回落无限。已有数据库规则、Job 快照、回执与使用账本不迁移、不清零。新建数据库的 global_settings seed 同步采用无限 Hub/Verify 轮数；不修改表结构或 schema 版本，不覆盖已有库规则。
 
@@ -18,6 +18,7 @@
 | 内置 Capability Pack token | 不填 `max_tokens`，保留显式声明能力；不是新增的消费计量器 | `domains/capability-pack/catalog.ts` |
 | Plan 用量预算 | 可选字段，无默认额度；本次不宣称未接线字段已实现消费熔断 | `packages/shared-types/src/plan.ts` |
 | 共享资产按需交付额度 | 按 Attempt 强制单作业交付文件数、累计交付字节数与并发交付上限，默认值与上下界以 [`config.ts`](../apps/scheduler/src/config.ts) 常量为准（`DEEPSONAR_SHARED_ASSET_MAX_JOB_FILES`、`DEEPSONAR_SHARED_ASSET_MAX_JOB_BYTES`、`DEEPSONAR_SHARED_ASSET_MAX_CONCURRENT_DELIVERIES`）；重复交付同 `version_id` 幂等不重复计账，超限返回可修正 `RepairFeedback` | `apps/scheduler/src/config.ts`、`apps/scheduler/src/domains/shared-assets/on-demand-delivery.ts` |
+| 数据库连接池上限 | `DEEPSONAR_DB_POOL_MAX` 默认值与超时参数以 [`config.ts`](../apps/scheduler/src/config.ts) 为准；显式配置覆盖默认值，用于平衡网关咨询、写入事务与后台对账的并发连接竞争 | `apps/scheduler/src/config.ts`、`apps/scheduler/src/db.ts` |
 
 无限不是未知：修正 `limit_tokens=0` 且 `remaining_tokens=null` 表示无限，`usage_status` 继续区分 known/pending/unknown；pending 或未知外部效果仍须停止并对账。有限 token 上限是结算后的累计熔断，单次输入/缓存成本可能超额；保留实际账本，不承诺精确的调用前费用上界。
 
