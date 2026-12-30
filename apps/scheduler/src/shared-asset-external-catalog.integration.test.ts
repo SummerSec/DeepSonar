@@ -321,7 +321,7 @@ test(
 
     const exportId = randomUUID();
     await sql`INSERT INTO data_exports(id, project_id, scope, preset, modules_json, status, options_json)
-      VALUES (${exportId}, ${projectId}, 'project', 'full_project', ${sql.json(["tasks"] as never)}, 'pending', '{}'::jsonb)`;
+      VALUES (${exportId}, ${projectId}, 'project', 'custom', ${sql.json(["tasks"] as never)}, 'pending', '{}'::jsonb)`;
     await runExport(exportId);
     const [exp] = await sql`SELECT status, artifact_uri, artifact_sha256, error FROM data_exports WHERE id = ${exportId}`;
     assert.equal(exp.status, "succeeded", String(exp.error ?? ""));
@@ -358,7 +358,7 @@ test(
     // 8. 导入项目重新导出后仍保留 unavailable 与历史声明计数
     const reExportId = randomUUID();
     await sql`INSERT INTO data_exports(id, project_id, scope, preset, modules_json, status, options_json)
-      VALUES (${reExportId}, ${imported.project_id}, 'project', 'full_project', ${sql.json(["tasks"] as never)}, 'pending', '{}'::jsonb)`;
+      VALUES (${reExportId}, ${imported.project_id}, 'project', 'custom', ${sql.json(["tasks"] as never)}, 'pending', '{}'::jsonb)`;
     await runExport(reExportId);
     const [reExp] = await sql`SELECT status, error, artifact_uri FROM data_exports WHERE id = ${reExportId}`;
     assert.equal(reExp.status, "succeeded", String(reExp.error ?? ""));
