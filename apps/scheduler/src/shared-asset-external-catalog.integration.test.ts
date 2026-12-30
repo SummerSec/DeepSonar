@@ -515,6 +515,61 @@ test(
     assert.ok(badFirstJob);
     assert.equal(badFirstJob.agent_snapshot_json.shared_assets_catalog_resolution, "unavailable");
 
+    // 9c. 跨实例导出遇到数据库内损坏的冻结目录时须严格跳过并标 unavailable，不得静默洗白导出
+    const corruptExportProjectId = randomUUID();
+    const corruptExportCanvasId = `canvas-corrupt-${randomUUID().slice(0, 8)}`;
+    const corruptExportRev = "rev-corrupt-export";
+    const corruptSummary = { total_count: 2, initial_delivery_count: 1, explicit_count: 1, unclassified_count: 0, unclassified_agent_count: 0 };
+    await sql`INSERT INTO projects(id, name) VALUES (${corruptExportProjectId}, '损坏目录导出校验项目')`;
+    await sql`INSERT INTO canvases(id, project_id, title, target_json)
+      VALUES (${corruptExportCanvasId}, ${corruptExportProjectId}, '损坏目录画布', '{"network_policy":{"allow_egress":false}}'::jsonb)`;
+    await sql`INSERT INTO shared_asset_frozen_catalogs(project_id, selection_revision, item_count, items_json)
+      VALUES (${corruptExportProjectId}, ${corruptExportRev}, 2, ${sql.json([{ key: "missing-identity.txt" }] as never)})`;
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, finished_at, agent_snapshot_json)
+      VALUES (${randomUUID()}, ${corruptExportProjectId}, ${corruptExportCanvasId}, 'audit', 'succeeded', now(), ${sql.json({
+        name: "audit",
+        shared_assets: [],
+        shared_assets_catalog_ref: corruptExportRev,
+        shared_assets_catalog_summary: corruptSummary,
+      } as never)})`;
+    const corruptExportId = randomUUID();
+    await sql`INSERT INTO data_exports(id, project_id, scope, preset, modules_json, status, options_json)
+      VALUES (${corruptExportId}, ${corruptExportProjectId}, 'project', 'custom', ${sql.json(["tasks"] as never)}, 'pending', '{}'::jsonb)`;
+    await runExport(corruptExportId);
+    const [corruptExp] = await sql<Array<{ status: string; artifact_uri: string; artifact_sha256: string; warnings_json: unknown; error: string | null }>>`
+      SELECT status, artifact_uri, artifact_sha256, warnings_json, error FROM data_exports WHERE id = ${corruptExportId}`;
+    assert.equal(corruptExp?.status, "succeeded", String(corruptExp?.error ?? ""));
+    const corruptExportPack = await openDeepsonarPack(await loadPackFile(String(corruptExp.artifact_uri)));
+    const corruptExportCats = corruptExportPack.files.get(catKey)?.toString("utf8") ?? "";
+    assert.equal(corruptExportCats.includes(corruptExportRev), false, "损坏的冻结目录不得被洗白导出");
+    const corruptWarnings = Array.isArray(corruptExp.warnings_json) ? corruptExp.warnings_json.map(String) : [];
+    assert.ok(corruptWarnings.some((w) => w.includes("校验失败") && w.includes("unavailable")));
+    const corruptExportedJob = readJsonl(corruptExportPack.files, jobsKey).find((row) => {
+      const snap = row.agent_snapshot_json as Record<string, unknown> | undefined;
+      return snap?.shared_assets_catalog_ref === corruptExportRev;
+    });
+    assert.ok(corruptExportedJob);
+    const corruptExportedSnap = corruptExportedJob.agent_snapshot_json as Record<string, unknown>;
+    assert.equal(corruptExportedSnap.shared_assets_catalog_resolution, "unavailable");
+    assert.deepEqual(corruptExportedSnap.shared_assets_catalog_summary, corruptSummary);
+    const corruptReimportId = randomUUID();
+    await sql`INSERT INTO data_imports(id, status, source_artifact_uri, source_sha256, selected_modules_json)
+      VALUES (${corruptReimportId}, 'uploaded', ${corruptExp.artifact_uri}, ${corruptExp.artifact_sha256}, ${sql.json(["tasks"] as never)})`;
+    const corruptReimportPreview = await buildPreview(corruptReimportId);
+    assert.ok(corruptReimportPreview.warnings.some((w) => w.includes("unavailable")));
+    const corruptReimported = await applyImport(corruptReimportId, { mode: "create_new", project_name: "损坏目录回导-2013" }, true);
+    const [{ corrupt_reimport_cat_count }] = await sql<[{ corrupt_reimport_cat_count: number }]>`
+      SELECT COUNT(*)::int AS corrupt_reimport_cat_count FROM shared_asset_frozen_catalogs
+      WHERE project_id = ${corruptReimported.project_id} AND selection_revision = ${corruptExportRev}`;
+    assert.equal(corrupt_reimport_cat_count, 0);
+    const [corruptReimportedJob] = await sql<Array<{ agent_snapshot_json: Record<string, unknown> }>>`
+      SELECT agent_snapshot_json FROM jobs
+      WHERE project_id = ${corruptReimported.project_id}
+        AND agent_snapshot_json->>'shared_assets_catalog_ref' = ${corruptExportRev}`;
+    assert.ok(corruptReimportedJob);
+    assert.equal(corruptReimportedJob.agent_snapshot_json.shared_assets_catalog_resolution, "unavailable");
+    assert.deepEqual(corruptReimportedJob.agent_snapshot_json.shared_assets_catalog_summary, corruptSummary);
+
     // 10. 大目录（≥200 候选）精简快照保持 KB 级，summary.total_count >= 200
     const largeProjectId = randomUUID();
     const largeCanvasId = `canvas-large-${randomUUID().slice(0, 8)}`;
@@ -811,6 +866,45 @@ test(
       }),
       /asset_lifecycle_downgrade_forbidden/,
     );
+    // Agent 省略 lifecycle（默认归一化为 canvas_artifact）撞到已提升的 project_reusable 同名 key 时，必须返回可修正拒绝且不得改写原资产
+    const [beforeOmittedRow] = await sql<Array<{ current_version: number; artifact_role: string; domain_tags_json: unknown }>>`
+      SELECT current_version, artifact_role, domain_tags_json FROM shared_assets WHERE id = ${String(canvasArtifact.id)}`;
+    assert.ok(beforeOmittedRow);
+    await assert.rejects(
+      () => publisher(
+        {
+          scope: "project",
+          key: "tmp/canvas-a-note.txt",
+          content_type: "text/plain",
+          source_path: "/workspace/omitted-lifecycle.txt",
+          role: "other",
+          tags: ["hijack"],
+        },
+        randomUUID(),
+        async () => Buffer.from("should-not-overwrite-promoted"),
+      ),
+      (err: unknown) => err instanceof ControlInputError
+        && err.retryable === true
+        && err.path === "lifecycle"
+        && !err.message.includes("asset_lifecycle_downgrade_forbidden")
+        && err.message.includes("project_reusable")
+        && err.message.includes("Idempotency-Key"),
+    );
+    const [afterOmittedRow] = await sql<Array<{ current_version: number; artifact_role: string; domain_tags_json: unknown }>>`
+      SELECT current_version, artifact_role, domain_tags_json FROM shared_assets WHERE id = ${String(canvasArtifact.id)}`;
+    assert.deepEqual(afterOmittedRow, beforeOmittedRow);
+    const omittedRetryPublish = await publisher(
+      {
+        scope: "project",
+        key: "tmp/canvas-b-after-downgrade-reject.txt",
+        content_type: "text/plain",
+        source_path: "/workspace/omitted-lifecycle.txt",
+      },
+      randomUUID(),
+      async () => Buffer.from("canvas-b-own-artifact"),
+    );
+    assert.equal(omittedRetryPublish.lifecycle, "canvas_artifact");
+    assert.notEqual(omittedRetryPublish.asset.id, String(canvasArtifact.id));
 
     // 12. 报告超预算裁剪经 alignFrozenReportCatalogSnapshot 落库外置目录后可精确回读，且 job_shared_asset_versions 不绑定被裁剪项
     const { alignFrozenReportCatalogSnapshot } = await import("./report-citations.js");
@@ -901,5 +995,43 @@ test(
       WHERE job_id = ${reportJobId}
       ORDER BY version_id`;
     assert.deepEqual(boundReportRows.map((row) => row.version_id), [keepVersionId]);
+
+    // 13. 只读预检传入 persistFrozenCatalog=false 时不产生孤儿外置目录，回调后可在最终事务内补写落库
+    const { resolveAgentSnapshotForJob } = await import("./core.js");
+    const { upsertSharedAssetFrozenCatalog } = await import("./domains/shared-assets/index.js");
+    const ephemeralAsset = await createSharedAsset({
+      scope: "project",
+      projectId,
+      key: "preflight/ephemeral.txt",
+      contentType: "text/plain",
+      bytes: Buffer.from("preflight-zero-orphan"),
+      origin: "human",
+      actor: "tester",
+      lifecycle: "project_reusable",
+    });
+    const captured: { value: { revision: string; assets: readonly unknown[] } | null } = { value: null };
+    const preflightSnap = await resolveAgentSnapshotForJob(sql, projectId, "audit", [], {
+      canvasId: canvasA,
+      persistFrozenCatalog: false,
+      onFrozenCatalogResolved: (catalog) => {
+        captured.value = catalog;
+      },
+    });
+    assert.ok(preflightSnap.shared_assets_catalog_ref);
+    assert.ok(captured.value);
+    const preflightRef = preflightSnap.shared_assets_catalog_ref!;
+    assert.equal(captured.value.revision, preflightRef);
+    const [{ preflight_cat_before }] = await sql<[{ preflight_cat_before: number }]>`
+      SELECT COUNT(*)::int AS preflight_cat_before FROM shared_asset_frozen_catalogs
+      WHERE project_id = ${projectId} AND selection_revision = ${preflightRef}`;
+    assert.equal(preflight_cat_before, 0, "persistFrozenCatalog=false 不得提前写入外置目录");
+    await upsertSharedAssetFrozenCatalog(
+      sql,
+      projectId,
+      preflightRef,
+      captured.value.assets as Parameters<typeof upsertSharedAssetFrozenCatalog>[3],
+    );
+    const hydratedPreflight = await hydrateSnapshotSharedAssets(sql, projectId, preflightSnap);
+    assert.equal(hydratedPreflight.some((item) => item.version_id === String(ephemeralAsset.version_id)), true);
   },
 );
