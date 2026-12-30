@@ -110,7 +110,7 @@ export const ProjectWorkspaceSnapshotListQuerySchema = z
   .object({
     kind: WorkspaceSnapshotKindSchema.optional(),
     status: WorkspaceSnapshotStatusSchema.optional(),
-    canvas_id: z.string().min(1).max(128).optional(),
+    canvas_id: z.string().trim().min(1).max(128).optional(),
     limit: z.coerce.number().int().min(1).max(100).default(50),
     offset: z.coerce.number().int().min(0).max(10_000).default(0),
   })

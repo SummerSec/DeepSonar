@@ -412,7 +412,7 @@ export async function listCanvasWorkspaceSnapshots(
        AND s.canvas_id = ${input.canvasId}
        AND (${kindFilter}::text IS NULL OR s.kind = ${kindFilter})
        AND (${Boolean(input.includeInactive)}::boolean OR s.status = 'active')
-     ORDER BY s.created_at DESC, s.snapshot_version DESC
+     ORDER BY s.created_at DESC, s.snapshot_version DESC, s.id DESC
      LIMIT ${limit} OFFSET ${offset}`;
   return {
     items: rows.map((row) => ({
@@ -488,7 +488,7 @@ export async function listProjectWorkspaceSnapshots(
        AND (${kindFilter}::text IS NULL OR s.kind = ${kindFilter})
        AND (${statusFilter}::text IS NULL OR s.status = ${statusFilter})
        AND (${canvasFilter}::text IS NULL OR s.canvas_id = ${canvasFilter})
-     ORDER BY s.created_at DESC, s.snapshot_version DESC
+     ORDER BY s.created_at DESC, s.snapshot_version DESC, s.id DESC
      LIMIT ${limit} OFFSET ${offset}`;
 
   const total = Number((countRow as Record<string, unknown> | undefined)?.total ?? 0);

@@ -659,6 +659,9 @@ test("project workspace snapshots query schema and route authz/validation bounda
     limit: 20,
     offset: 10,
   });
+  const trimmed = ProjectWorkspaceSnapshotListQuerySchema.parse({ canvas_id: " canvas-1 " });
+  assert.equal(trimmed.canvas_id, "canvas-1");
+  assert.throws(() => ProjectWorkspaceSnapshotListQuerySchema.parse({ canvas_id: "   " }));
   assert.throws(() => ProjectWorkspaceSnapshotListQuerySchema.parse({ limit: 101 }));
   assert.throws(() => ProjectWorkspaceSnapshotListQuerySchema.parse({ offset: -1 }));
   assert.throws(() => ProjectWorkspaceSnapshotListQuerySchema.parse({ kind: "invalid" }));
@@ -697,6 +700,12 @@ test("project workspace snapshots query schema and route authz/validation bounda
     url: `/projects/${projectA}/workspace-snapshots?extra=1`,
   });
   assert.equal(unknownQueryRes.statusCode, 400);
+
+  const blankCanvasQueryRes = await app.inject({
+    method: "GET",
+    url: `/projects/${projectA}/workspace-snapshots?canvas_id=%20`,
+  });
+  assert.equal(blankCanvasQueryRes.statusCode, 400);
 
   // 跨项目作用域返回 403
   const crossRes = await app.inject({

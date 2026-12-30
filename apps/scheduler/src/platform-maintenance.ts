@@ -89,6 +89,7 @@ const historyReads = new Set([
   "/dashboard/overview", "/dashboard/ops", "/dashboard/usage", "/dashboard/summary-audit", "/projects", "/projects/:id",
   "/projects/:id/canvases", "/projects/:id/findings/summary", "/projects/:id/reports",
   "/projects/:id/roles", "/projects/:id/settings", "/projects/:id/shared-assets", "/projects/:id/workspace-snapshots",
+  "/projects/:id/coverage",
   "/projects/:id/goal-autopilot", "/projects/:id/delivery-summary", "/tasks/:canvasId/retry-availability",
   "/canvases/:id", "/canvases/:id/messages/:messageId/attachments/:versionId/content",
   "/canvases/:id/messages/:messageId/attachments/:versionId/preview",
