@@ -62,7 +62,7 @@ function installDom() {
 const OVERVIEW: DashboardOverview = {
   generated_at: "2026-12-28T08:00:00.000Z",
   calendar_timezone: "Asia/Shanghai",
-  totals: { projects: 1, tasks: 2, jobs: 2, findings: 1 },
+  totals: { projects: 1, tasks: 2, jobs: 2, findings: 1, open_needs_human_findings: 0 },
   distributions: {
     projects: [{ key: "active", count: 1 }],
     tasks: [{ key: "running", count: 1 }],

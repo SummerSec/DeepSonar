@@ -19,11 +19,17 @@ export type VerifyStatusValue = (typeof VERIFY_STATUSES)[number];
 
 export const VERIFY_VERDICTS = ["confirmed", "rework", "needs_human", "refuted"] as const;
 
-export const HUMAN_JOB_STATUS = "waiting_human" as const;
+export {
+  CLOSED_DISPOSITIONS,
+  HIGH_RISK_SEVERITIES,
+  OPEN_DISPOSITIONS,
+  isClosedDisposition,
+  isHighRiskSeverity,
+  isOpenDisposition,
+  isOpenHighRiskFinding,
+} from "@deepsonar/shared-types";
 
-export const CLOSED_DISPOSITIONS = ["rejected_fp", "resolved", "duplicate", "archived"] as const;
-export const OPEN_DISPOSITIONS = ["open", "accepted", "human_reproducing"] as const;
-export const HIGH_RISK_SEVERITIES = ["critical", "high"] as const;
+export const HUMAN_JOB_STATUS = "waiting_human" as const;
 
 export type FindingStateDimension =
   | "verify_status"
@@ -207,24 +213,3 @@ export const FINDING_STATE_MATRIX: readonly FindingStateRow[] = [
     terminal: false,
   },
 ] as const;
-
-export function isClosedDisposition(disposition: string): boolean {
-  return (CLOSED_DISPOSITIONS as readonly string[]).includes(disposition);
-}
-
-export function isOpenDisposition(disposition: string): boolean {
-  return (OPEN_DISPOSITIONS as readonly string[]).includes(disposition);
-}
-
-export function isHighRiskSeverity(severity: string | null | undefined): boolean {
-  return (HIGH_RISK_SEVERITIES as readonly string[]).includes(String(severity ?? "").toLowerCase());
-}
-
-/** 高风险未闭环：明确 critical/high，且处置仍需跟进（不含 confirmed_vuln）。 */
-export function isOpenHighRiskFinding(input: {
-  severity?: string | null;
-  disposition?: string | null;
-}): boolean {
-  const disposition = String(input.disposition ?? "open");
-  return isHighRiskSeverity(input.severity) && isOpenDisposition(disposition);
-}

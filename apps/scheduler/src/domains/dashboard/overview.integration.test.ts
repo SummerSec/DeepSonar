@@ -54,7 +54,7 @@ if (!testDatabaseUrl) {
       const response = await app.inject({ method: "GET", url: "/dashboard/overview" });
       assert.equal(response.statusCode, 200, response.payload);
       const body = JSON.parse(response.payload) as {
-        totals: { projects: number; tasks: number; jobs: number; findings: number };
+        totals: { projects: number; tasks: number; jobs: number; findings: number; open_needs_human_findings: number };
         calendar_timezone: string;
         distributions: { jobs: Array<{ key: string; count: number }> };
         active_projects: Array<{ id: string; active_jobs: number }>;
@@ -64,6 +64,7 @@ if (!testDatabaseUrl) {
       assert.ok(body.totals.tasks >= 1);
       assert.ok(body.totals.jobs >= 1);
       assert.ok(body.totals.findings >= 1);
+      assert.ok(body.totals.open_needs_human_findings >= 0);
       assert.ok((body.distributions.jobs.find((item) => item.key === "running")?.count ?? 0) >= 1);
       assert.ok(body.active_projects.some((project) => project.id === projectId && project.active_jobs >= 1));
       await t.test("#1825 相邻账期按观测时间只计一次，期前未确认遵守项目与任务范围", async (t) => {
@@ -284,7 +285,7 @@ if (!testDatabaseUrl) {
         });
         const overview: import("./overview.js").DashboardOverview = await read("/dashboard/overview");
         const jobs = projectId === orders ? 7 : 1;
-        assert.deepEqual(overview.totals, { projects: 1, tasks: samples.length, jobs, findings: 0 });
+        assert.deepEqual(overview.totals, { projects: 1, tasks: samples.length, jobs, findings: 0, open_needs_human_findings: 0 });
         assert.deepEqual(overview.active_projects.map(row => [row.id, row.name, row.task_count]), [[projectId, name, samples.length]]);
         assert.ok(overview.recent_activity.length > 0);
         for (const row of overview.recent_activity) {

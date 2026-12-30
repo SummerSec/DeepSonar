@@ -114,6 +114,7 @@ test("overview aggregates totals, 7-day trend, top projects, and recent activity
     projects: [{ key: "active", count: 2 }, { key: "archived", count: 1 }],
     jobs: [{ key: "running", count: 2 }, { key: "succeeded", count: 5 }],
     findings: [{ key: "pending", count: 3 }, { key: "confirmed", count: 1 }],
+    openNeedsHumanFindings: 0,
     tasks: [
       task({ id: "new-today", created_at: "2026-08-19T01:00:00.000Z", active_count: 1 }),
       task({
@@ -148,7 +149,7 @@ test("overview aggregates totals, 7-day trend, top projects, and recent activity
     ],
   });
 
-  assert.deepEqual(overview.totals, { projects: 3, tasks: 3, jobs: 7, findings: 4 });
+  assert.deepEqual(overview.totals, { projects: 3, tasks: 3, jobs: 7, findings: 4, open_needs_human_findings: 0 });
   assert.equal(overview.distributions.tasks.find((item) => item.key === "running")?.count, 1);
   assert.equal(overview.distributions.tasks.find((item) => item.key === "completed")?.count, 1);
   assert.equal(overview.distributions.tasks.find((item) => item.key === "idle")?.count, 1);
@@ -169,6 +170,30 @@ test("overview aggregates totals, 7-day trend, top projects, and recent activity
   assert.deepEqual(overview.active_projects.map((project) => project.id), ["p-hot", "p-quiet"]);
   assert.deepEqual(overview.recent_activity.map((item) => item.id), ["a2", "a1"]);
   assert.equal(fillDistribution(["a", "b"], [{ key: "b", count: 2 }, { key: "c", count: 9 }]).find((item) => item.key === "a")?.count, 0);
+});
+
+test("#1995 open_needs_human_findings stays separate from raw findings verify_status distribution", () => {
+  const overview = buildDashboardOverview({
+    now: NOW,
+    projects: [{ key: "active", count: 1 }],
+    jobs: [],
+    findings: [
+      { key: "needs_human", count: 3 },
+      { key: "confirmed", count: 1 },
+    ],
+    openNeedsHumanFindings: 1,
+    tasks: [],
+    findingCreatedAt: [],
+    activeProjects: [],
+    recentActivity: [],
+  });
+  assert.equal(overview.totals.findings, 4);
+  assert.equal(overview.totals.open_needs_human_findings, 1);
+  assert.equal(
+    overview.distributions.findings.find((item) => item.key === "needs_human")?.count,
+    3,
+    "原始 verify_status 分布必须保留全部 3 条 needs_human",
+  );
 });
 
 test("#1821 dashboard task classification matches web lifecycle for started abnormal terminal jobs and negative cases", () => {

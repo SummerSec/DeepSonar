@@ -24,3 +24,29 @@ export const FindingVerifyStatusBody = z.discriminatedUnion("verify_status", [
 
 export type FindingVerificationControl = z.infer<typeof FindingVerificationControl>;
 export type FindingInconclusiveBody = z.infer<typeof FindingInconclusiveBody>;
+
+/** Finding 处置与高风险未闭环唯一真相源，前后端共用，禁止各层维护副本。 */
+export const CLOSED_DISPOSITIONS = ["rejected_fp", "resolved", "duplicate", "archived"] as const;
+export const OPEN_DISPOSITIONS = ["open", "accepted", "human_reproducing"] as const;
+export const HIGH_RISK_SEVERITIES = ["critical", "high"] as const;
+
+export function isClosedDisposition(disposition: string): boolean {
+  return (CLOSED_DISPOSITIONS as readonly string[]).includes(disposition);
+}
+
+export function isOpenDisposition(disposition: string): boolean {
+  return (OPEN_DISPOSITIONS as readonly string[]).includes(disposition);
+}
+
+export function isHighRiskSeverity(severity: string | null | undefined): boolean {
+  return (HIGH_RISK_SEVERITIES as readonly string[]).includes(String(severity ?? "").toLowerCase());
+}
+
+/** 高风险未闭环：明确 critical/high，且处置仍需跟进（不含 confirmed_vuln）。 */
+export function isOpenHighRiskFinding(input: {
+  severity?: string | null;
+  disposition?: string | null;
+}): boolean {
+  const disposition = String(input.disposition ?? "open");
+  return isHighRiskSeverity(input.severity) && isOpenDisposition(disposition);
+}

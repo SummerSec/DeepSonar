@@ -17,6 +17,7 @@ export type OutcomeFinding = {
   id: string;
   title?: string | null;
   verify_status?: string | null;
+  disposition?: string | null;
   profile?: string | null;
   category?: string | null;
   location?: string | null;

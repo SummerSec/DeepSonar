@@ -945,7 +945,7 @@ const OPS: Op[] = [
     path: "/dashboard/overview",
     summary: "态势运营总览聚合",
     description:
-      "P0 运营看板只读聚合：项目/任务/Job/Finding 总量与状态分布、今日与近 7 日（Asia/Shanghai）新建/完成任务与新增 Finding、活跃项目 Top N 与最近活动。列表上限不足以做总量时不要前端全量拉取。项目级 token 只看到本项目。",
+      "P0 运营看板只读聚合：项目/任务/Job/Finding 总量与状态分布、开放处置的待人工发现数（totals.open_needs_human_findings，distributions.findings 保留原始 verify_status 分布）、今日与近 7 日（Asia/Shanghai）新建/完成任务与新增 Finding、活跃项目 Top N 与最近活动。列表上限不足以做总量时不要前端全量拉取。项目级 token 只看到本项目。",
     scope: "projects:read",
     tags: ["Dashboard"],
     responses: {
@@ -963,12 +963,13 @@ const OPS: Op[] = [
                 totals: {
                   type: "object",
                   additionalProperties: false,
-                  required: ["projects", "tasks", "jobs", "findings"],
+                  required: ["projects", "tasks", "jobs", "findings", "open_needs_human_findings"],
                   properties: {
                     projects: { type: "integer", minimum: 0 },
                     tasks: { type: "integer", minimum: 0 },
                     jobs: { type: "integer", minimum: 0 },
                     findings: { type: "integer", minimum: 0 },
+                    open_needs_human_findings: { type: "integer", minimum: 0 },
                   },
                 },
                 distributions: {

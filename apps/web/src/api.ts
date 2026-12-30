@@ -134,6 +134,7 @@ export interface DashboardOverview {
     tasks: number;
     jobs: number;
     findings: number;
+    open_needs_human_findings: number;
   };
   distributions: {
     projects: DashboardStatusBucket[];
@@ -167,7 +168,12 @@ export interface DashboardOps {
   generated_at: string;
   calendar_timezone: string;
   query_planes: { snapshot: "current"; throughput: "history" };
-  totals: DashboardOverview["totals"];
+  totals: {
+    projects: number;
+    tasks: number;
+    jobs: number;
+    findings: number;
+  };
   findings: {
     severity: DashboardStatusBucket[];
     disposition: DashboardStatusBucket[];

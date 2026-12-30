@@ -119,7 +119,7 @@ test("dashboard follows Status-board hierarchy: KPIs + 24-run uptime + priority 
 test("low-base throughput hides noisy percentages while larger samples evaluate against 85% target", () => {
   const tiny = summarizeDashboardMetrics({
     overview: {
-      totals: { projects: 1, tasks: 2, jobs: 3, findings: 0 },
+      totals: { projects: 1, tasks: 2, jobs: 3, findings: 0, open_needs_human_findings: 0 },
       distributions: {
         projects: [{ key: "active", count: 1 }],
         tasks: [{ key: "completed", count: 2 }],
@@ -141,7 +141,7 @@ test("older pending/failed items outside the 200-job window are never reported a
   const recent200Succeeded = Array.from({ length: 200 }, () => ({ status: "succeeded" }));
   const summary = summarizeDashboardMetrics({
     overview: {
-      totals: { projects: 2, tasks: 12, jobs: 250, findings: 45 },
+      totals: { projects: 2, tasks: 12, jobs: 250, findings: 45, open_needs_human_findings: 1 },
       distributions: {
         projects: [{ key: "active", count: 2 }],
         tasks: [{ key: "running", count: 2 }, { key: "completed", count: 10 }],
@@ -271,7 +271,7 @@ test("#1805 发现结构对全部 7 种 verify_status、6 种 severity（含 uns
 
 test("#1988 summarizeDashboardMetrics keeps execution slots separate from pending and waiting_human", () => {
   const overview = {
-    totals: { projects: 1, tasks: 1, jobs: 16, findings: 0 },
+    totals: { projects: 1, tasks: 1, jobs: 16, findings: 0, open_needs_human_findings: 0 },
     distributions: {
       projects: [{ key: "active", count: 1 }],
       tasks: [{ key: "running", count: 1 }],
@@ -338,7 +338,7 @@ test("#1988 summarizeDashboardMetrics keeps execution slots separate from pendin
   const emptySlotFallback = summarizeDashboardMetrics({
     overview: {
       ...overview,
-      totals: { projects: 1, tasks: 1, jobs: 12, findings: 0 },
+      totals: { projects: 1, tasks: 1, jobs: 12, findings: 0, open_needs_human_findings: 0 },
       distributions: {
         ...overview.distributions,
         jobs: [
@@ -360,7 +360,7 @@ test("#1988 summarizeDashboardMetrics keeps execution slots separate from pendin
   const mixedSlotFallback = summarizeDashboardMetrics({
     overview: {
       ...overview,
-      totals: { projects: 1, tasks: 1, jobs: 16, findings: 0 },
+      totals: { projects: 1, tasks: 1, jobs: 16, findings: 0, open_needs_human_findings: 0 },
       distributions: {
         ...overview.distributions,
         jobs: [
@@ -381,4 +381,62 @@ test("#1988 summarizeDashboardMetrics keeps execution slots separate from pendin
   assert.equal(mixedSlotFallback.runningJobCount, 4);
   assert.equal(mixedSlotFallback.waitingHumanCount, 8);
   assert.equal(mixedSlotFallback.pendingJobCount, 4);
+});
+
+test("#1995 fallback openHighRisk uses isOpenHighRiskFinding and outsideWindowNeedsHumanFindings excludes archived/closed items", () => {
+  // 场景 1：窗口外唯一一条 needs_human 已归档 -> overview.totals.open_needs_human_findings=0，即使 distributions.findings 仍有 needs_human=1
+  const archivedOutsideWindow = summarizeDashboardMetrics({
+    overview: {
+      totals: { projects: 1, tasks: 1, jobs: 1, findings: 10, open_needs_human_findings: 0 },
+      distributions: {
+        projects: [{ key: "active", count: 1 }],
+        tasks: [{ key: "completed", count: 1 }],
+        jobs: [{ key: "succeeded", count: 1 }],
+        findings: [{ key: "needs_human", count: 1 }, { key: "pending", count: 9 }],
+      },
+    },
+    ops: null,
+    jobs: [{ status: "succeeded" }],
+    findings: [
+      { severity: "critical", verify_status: "pending", disposition: "archived" },
+      { severity: "high", verify_status: "pending", disposition: "rejected_fp" },
+      { severity: "high", verify_status: "pending", disposition: "resolved" },
+      { severity: "high", verify_status: "pending", disposition: "duplicate" },
+      { severity: "critical", verify_status: "pending", disposition: "confirmed_vuln" },
+      { severity: "critical", verify_status: "pending", disposition: "open" },
+      { severity: "high", verify_status: "verifying", disposition: "accepted" },
+      { severity: "high", verify_status: "needs_human", disposition: "archived" },
+      { severity: "medium", verify_status: "pending", disposition: "open" },
+    ],
+    loadedFocusCount: 0,
+  });
+  assert.equal(archivedOutsideWindow.outsideWindowNeedsHumanFindings, 0, "窗口外已归档的 needs_human 不得误报 +1");
+  assert.equal(archivedOutsideWindow.outsideWindowAttentionCount, 0);
+  assert.equal(archivedOutsideWindow.attentionDisplayValue, "0");
+  assert.equal(archivedOutsideWindow.openHighRisk.count, 2, "仅开放处置的 critical/high 计入 openHighRisk");
+  assert.equal(archivedOutsideWindow.openHighRisk.criticalCount, 1);
+  assert.equal(archivedOutsideWindow.openHighRisk.highCount, 1);
+  assert.equal(archivedOutsideWindow.openHighRisk.displayValue, "2+");
+
+  // 场景 2：窗口外确有 1 条开放 needs_human，窗口内已加载 1 条开放 + 1 条已归档 needs_human -> 仍准确计出窗口外 +1
+  const openOutsideWindow = summarizeDashboardMetrics({
+    overview: {
+      totals: { projects: 1, tasks: 1, jobs: 1, findings: 5, open_needs_human_findings: 2 },
+      distributions: {
+        projects: [{ key: "active", count: 1 }],
+        tasks: [{ key: "completed", count: 1 }],
+        jobs: [{ key: "succeeded", count: 1 }],
+        findings: [{ key: "needs_human", count: 3 }, { key: "pending", count: 2 }],
+      },
+    },
+    ops: null,
+    jobs: [{ status: "succeeded" }],
+    findings: [
+      { severity: "medium", verify_status: "needs_human", disposition: "open" },
+      { severity: "high", verify_status: "needs_human", disposition: "archived" },
+    ],
+    loadedFocusCount: 1,
+  });
+  assert.equal(openOutsideWindow.outsideWindowNeedsHumanFindings, 1);
+  assert.equal(openOutsideWindow.attentionDisplayValue, "1+");
 });
