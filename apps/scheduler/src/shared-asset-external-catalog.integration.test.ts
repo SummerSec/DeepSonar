@@ -304,6 +304,14 @@ test(
     assert.equal(listedAfterArchive.assets.some((a) => a.version_id === reusableAsset.version_id), false);
 
     // 7. SummerSec 跨实例导出 -> 导入 -> 核对历史外置目录且不写入目标活跃 shared_assets；缺失目录标 unavailable
+    // 导出前结束生产工件用的 producerJob 与关联 attempt，满足 custom+tasks 静默项目一致性检查。
+    await sql`UPDATE job_attempts SET status = 'succeeded', phase = 'terminal' WHERE id = ${producerAttempt}`;
+    await sql`UPDATE jobs SET status = 'succeeded', finished_at = now(), lease_expires_at = null WHERE id = ${producerJob}`;
+    const [{ active_job_count }] = await sql<[{ active_job_count: number }]>`
+      SELECT COUNT(*)::int AS active_job_count FROM jobs
+      WHERE project_id = ${projectId} AND status IN ('pending', 'claimed', 'provisioning', 'running', 'waiting_human')`;
+    assert.equal(active_job_count, 0, "导出前项目活动作业数必须为 0");
+
     const missingRefJob = randomUUID();
     await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES
       (${missingRefJob}, ${projectId}, ${canvasB}, 'audit', 'succeeded', ${sql.json({
