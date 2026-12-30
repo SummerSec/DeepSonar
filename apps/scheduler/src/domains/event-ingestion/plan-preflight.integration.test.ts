@@ -114,7 +114,7 @@ test(
       }));
       const driftProposal = {
         ...base2,
-        plan: { ...base2.plan, tasks: driftTasks, budget: { ...base2.plan.budget, max_tasks: 6, max_parallel_tasks: 1 } },
+        plan: { ...base2.plan, tasks: driftTasks },
       };
       outsideCalls.length = 0;
       insideTxCalls.length = 0;
