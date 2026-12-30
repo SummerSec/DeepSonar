@@ -20,7 +20,7 @@
    - **禁止防御性免责长文与内部字段泄露**：界面文案绝对禁止出现“不代表……”“不等同于……”“不构成……授权”“非失败率 / 非未读 / 非未采用 / 非概率 / 非证据摘要”“必须保留原状态”“责任方：/ 缺失证据：/ 缺证：”“前端按钮不代表……”或 `root_status=`、`report_status=`、`started_at` 等内部字段。状态不变量由后端与测试强制保证；界面只展示结论、动作和简洁角标，确需说明统计口径时收进折叠详情。
    - **默认仅展示中文能力名**：默认界面仅展示中文能力名，不得把内部英文蛇形操作名或冗长规则说明平铺占行（需要时放入悬停提示或点击展开）。
    - **禁止无异常时显示警告或维护者诊断**：任务或运行处于正常活跃状态（如 `pending` / `claimed` / `provisioning` / `running` 的在途 `effect_pending`）且没有真实故障、阻塞或需人工处理的问题时，绝对禁止渲染警告横幅、异常诊断区或“需要维护者检查”提示。只有确认存在真实异常或待人工决定时，才在界面上出现。
-   - 由 [`apps/web/src/ui-copy-guard.test.ts`](apps/web/src/ui-copy-guard.test.ts) 与运行态回归测试强制守卫。
+   - 由 [`apps/web/src/ui-copy-guard.test.ts`](apps/web/src/ui-copy-guard.test.ts)、[`agent-harness/ui-copy-diff-guard.mjs`](agent-harness/ui-copy-diff-guard.mjs) 与运行态回归测试强制守卫。
 
 ## 协作、Git 与合并边界
 

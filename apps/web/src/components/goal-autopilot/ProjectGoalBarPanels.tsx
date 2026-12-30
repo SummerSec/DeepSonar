@@ -579,7 +579,7 @@ export function GoalStatusStrips({
         <div className="ds-goal-strip is-neutral" role="status">
           <div className="ds-goal-strip-top">
             <div className="ds-goal-strip-head">
-              <span>当前可补位 {data.slots.free_slots} 个并发任务，尚未产生目标评估结果。</span>
+              <span>空闲槽位 {data.slots.free_slots} · 暂无评估</span>
             </div>
             {projectActive && (
               <div className="ds-goal-strip-actions">

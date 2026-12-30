@@ -434,7 +434,7 @@ test("#2002 无重点任务但仍有待验证记录时，空态使用「已折�
 
     const text = container.textContent ?? "";
     assert.match(text, /当前没有需要重点关注的任务/);
-    assert.match(text, /已折叠 1 项低优先级或历史任务（仅待验证 1）/);
+    assert.match(text, /已折叠 1 项（仅待验证 1）/);
     assert.doesNotMatch(text, /已收敛/);
 
     const pendingToggle = [...container.querySelectorAll<HTMLButtonElement>(".attn-bucket-toggle")]

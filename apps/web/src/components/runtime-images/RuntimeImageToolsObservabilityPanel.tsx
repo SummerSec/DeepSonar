@@ -358,7 +358,7 @@ export function RuntimeImageToolsObservabilityPanel({
       {!error && !loading && items.length === 0 && (
         <EmptyState
           title="没有匹配的镜像工具观测记录"
-          hint={includeHistorical ? "可调整搜索词或筛选条件后重试" : "当前仅显示最新可信版本；可勾选「包含历史非当前可信版本」查看更多"}
+          hint={includeHistorical ? "调整筛选条件后重试" : "可勾选「包含历史非当前可信版本」"}
         />
       )}
 
