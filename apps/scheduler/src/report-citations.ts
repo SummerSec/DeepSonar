@@ -181,7 +181,13 @@ export function freezeReportSources(
  * 被预算裁剪的补充候选改为 `candidate`，不再冒充初始交付必需原件。
  */
 export function alignReportCandidatesInitialDelivery<
-  T extends { readonly version_id: string; initial_delivery?: boolean; delivery_mode?: "delivered" | "candidate" },
+  T extends {
+    readonly version_id: string;
+    initial_delivery?: boolean;
+    delivery_mode?: "delivered" | "candidate";
+    selection_basis?: readonly string[];
+    selection_reason?: string;
+  },
 >(
   candidates: readonly T[],
   reportInputJson: string,
@@ -206,11 +212,27 @@ export function alignReportCandidatesInitialDelivery<
   const alignedVersionIds: string[] = [];
   const alignedCandidates = candidates.map((asset) => {
     const included = includedIds.has(asset.version_id);
-    if (included) alignedVersionIds.push(asset.version_id);
+    if (included) {
+      alignedVersionIds.push(asset.version_id);
+      return {
+        ...asset,
+        initial_delivery: true,
+        delivery_mode: "delivered" as const,
+      };
+    }
+    const nextBasis = Array.isArray(asset.selection_basis)
+      ? asset.selection_basis.filter((basis) => basis !== "report_bound_source")
+      : undefined;
+    const normalizedBasis = nextBasis ? (nextBasis.length > 0 ? nextBasis : ["scope_candidate"]) : undefined;
+    const nextReason = asset.selection_reason === "report_bound_source"
+      ? "scope_candidate"
+      : asset.selection_reason;
     return {
       ...asset,
-      initial_delivery: included,
-      delivery_mode: included ? "delivered" as const : "candidate" as const,
+      initial_delivery: false,
+      delivery_mode: "candidate" as const,
+      ...(normalizedBasis !== undefined ? { selection_basis: normalizedBasis } : {}),
+      ...(nextReason !== undefined ? { selection_reason: nextReason } : {}),
     };
   });
   return { alignedCandidates, alignedVersionIds };
@@ -259,7 +281,9 @@ export async function alignFrozenReportCatalogSnapshot<T extends AgentRuntimeSna
     const orig = candidateAssets[idx];
     return Boolean(orig)
       && Boolean(aligned.initial_delivery) === Boolean(orig.initial_delivery)
-      && (aligned.delivery_mode ?? "candidate") === (orig.delivery_mode ?? "candidate");
+      && (aligned.delivery_mode ?? "candidate") === (orig.delivery_mode ?? "candidate")
+      && (aligned.selection_reason ?? "") === (orig.selection_reason ?? "")
+      && JSON.stringify(aligned.selection_basis ?? []) === JSON.stringify(orig.selection_basis ?? []);
   });
   if (unchanged) return runtimeSnapshot;
   const baseRevision = runtimeSnapshot.shared_assets_revision ?? "";
