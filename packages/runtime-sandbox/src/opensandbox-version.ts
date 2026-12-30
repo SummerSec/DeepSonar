@@ -22,7 +22,7 @@ export const OPENSANDBOX_SERVER_IMAGE =
 export const OPENSANDBOX_EXECD_IMAGE =
   "docker.io/opensandbox/execd@sha256:4272b5446dc12cf8a8911bc0cd9a412fe2b167bf57f3bfec6bb188f132b50d5e";
 export const OPENSANDBOX_EGRESS_IMAGE =
-  "ghcr.io/summersec/deepsonar-egress@sha256:b1a6e327dbafc0ea42679d7fc350e0c1ec95fcb6218d5d6ba410b8889cb8e50b";
+  "ghcr.io/summersec/deepsonar-egress@sha256:c540e0ee555c60129be9d5ef5c6c905ec64eb931ee207d21cba2ba8724d1a71f";
 
 /** 外置 Kubernetes Compose 默认 Server 摘要与 deploy/Dockerfile.opensandbox-egress 的官方上游基底（#1693）。 */
 export const OPENSANDBOX_K8S_SERVER_IMAGE =
