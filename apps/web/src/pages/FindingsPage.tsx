@@ -441,7 +441,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                   >
                     {error
                       ? error
-                      : cursor ? "本页暂无发现，可回到首页" : filters.time_from ? "当前时间范围内没有匹配的风险" : filterActive ? "没有匹配当前筛选的发现，可调整或清空上方条件" : "暂无发现 · 审计产出 finding 后会汇总到这里"}
+                      : cursor ? "本页暂无发现，可回到首页" : filters.time_from ? "当前时间范围内没有匹配的风险" : filterActive ? "没有匹配当前筛选的发现，可调整或清空上方条件" : "暂无发现"}
                   </td>
                 </tr>
               ) : (
@@ -538,7 +538,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
         {visible.length === 0 ? (
           <EmptyState
             title={error ? "发现读取失败" : cursor ? "本页暂无发现" : filters.time_from ? "当前时间范围内没有匹配的风险" : filterActive ? "没有匹配当前筛选的发现" : "暂无发现"}
-            hint={error ? "请重试；当前不展示缓存结果" : cursor ? "可回到首页重新查看" : filterActive ? "调整上方筛选条件，或清除筛选" : "审计产出 finding 后会汇总到这里"}
+            hint={error ? "请重试" : cursor ? "可回到首页重新查看" : filterActive ? "调整或清除筛选条件" : undefined}
           />
         ) : (
           <div className="grid grid-cols-1 gap-3">

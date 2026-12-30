@@ -302,7 +302,8 @@ test("#1967 账本切换状态摘要审计按需拉取，区分不可取得/未�
   assert.ok(monthTab);
   await act(async () => { monthTab.click(); });
   await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
-  assert.match(document.body.textContent ?? "", /仅展示项目与按日汇总/);
+  assert.doesNotMatch(document.body.textContent ?? "", /仅展示项目与按日汇总/);
+  assert.match(document.body.textContent ?? "", /按项目汇总/);
   assert.match(document.body.textContent ?? "", /按可见分段/);
   assert.match(document.body.textContent ?? "", /按当前可见分段统计/);
   assert.doesNotMatch(document.body.textContent ?? "", /评估记录明细/);
