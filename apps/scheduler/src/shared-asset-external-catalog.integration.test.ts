@@ -1491,8 +1491,11 @@ test(
       VALUES (${isoJobB}, ${isoProjectId}, ${isoCanvasB}, 'review', 'waiting_human', ${sql.json({ name: "review", role_kind: "role" } as never)})`;
     await sql`INSERT INTO job_attempts(id, job_id, attempt_no, status, cancel_requested)
       VALUES (${isoAttemptB}, ${isoJobB}, 1, 'active', false)`;
+    const isoEventId = `evt-${randomUUID()}`;
+    await sql`INSERT INTO events(job_id, event_id, job_seq, attempt_id, type, payload_json)
+      VALUES (${isoJobB}, ${isoEventId}, 1, ${isoAttemptB}, 'human_request', ${sql.json({ reason: "等待共享资产", subject: "iso-check" } as never)})`;
     await sql`INSERT INTO human_requests(id, source_event_id, project_id, canvas_id, job_id, attempt_id, status, payload_json)
-      VALUES (${randomUUID()}, ${`evt-${randomUUID()}`}, ${isoProjectId}, ${isoCanvasB}, ${isoJobB}, ${isoAttemptB}, 'open', ${sql.json({ reason: "等待共享资产", subject: "iso-check" } as never)})`;
+      VALUES (${randomUUID()}, ${isoEventId}, ${isoProjectId}, ${isoCanvasB}, ${isoJobB}, ${isoAttemptB}, 'open', ${sql.json({ reason: "等待共享资产", subject: "iso-check" } as never)})`;
     const isoHeaders = await mintToken(isoProjectId, ["assets:read", "assets:write"]);
 
     const notifyEvents: Array<{ project_id: string; signal: string }> = [];
@@ -1536,6 +1539,7 @@ test(
         randomUUID(),
         async () => Buffer.from("iso-same-content-bytes"),
       );
+      assert.deepEqual(isoArtifact1.domain_tags, ["keep-explicit", "env:linux", "image:deepsonar-kali-minimal"]);
       await waitNotify();
       assert.equal(notifyEvents.filter((e) => e.signal === "asset_published").length, 0, "canvas_artifact 不得发送 asset_published");
       const snapAfterCanvasArtifact = await readProjectAutopilotSnapshot(sql, isoProjectId);
@@ -1601,6 +1605,8 @@ test(
       assert.equal(detailAfterRetry.current_version, 2);
       assert.deepEqual(detailAfterRetry.domain_tags, ["patched-keep", "manual-tag"]);
       assert.equal(detailAfterRetry.metadata_etag, detailAfterV2.metadata_etag, "同内容且省略 tags 重试不得导致 metadata_etag 漂移");
+      await waitNotify();
+      assert.equal(notifyEvents.filter((e) => e.signal === "asset_published").length, 0, "canvas_artifact 更新、重试与非提升 PATCH 均不得发送 asset_published");
 
       // 3) 同内容提升（canvas_artifact -> project_reusable）：版本号不变、保留 before.lifecycle 审计、补发 asset_published 并更新指纹
       const sameContentPromoted = await isoPublisher(
@@ -1628,7 +1634,7 @@ test(
         ORDER BY id DESC LIMIT 1`;
       assert.equal(sameContentAudit?.before_json?.lifecycle, "canvas_artifact");
       assert.equal(sameContentAudit?.after_json.lifecycle, "project_reusable");
-      assert.ok(notifyEvents.filter((e) => e.signal === "asset_published").length >= 1, "同内容提升必须补发 asset_published");
+      assert.equal(notifyEvents.filter((e) => e.signal === "asset_published").length, 1, "同内容提升必须精确补发 1 条 asset_published");
       const snapAfterSamePromote = await readProjectAutopilotSnapshot(sql, isoProjectId);
       assert.notEqual(snapAfterSamePromote?.stateFingerprint, snapAfterCanvasArtifact?.stateFingerprint);
       const summaryAfterPromote = await buildBoundedProjectSummary(sql, snapAfterSamePromote!);
@@ -1649,7 +1655,7 @@ test(
         async () => Buffer.from("iso-patch-promote-bytes"),
       );
       await waitNotify();
-      const countBeforePatchPromote = notifyEvents.filter((e) => e.signal === "asset_published").length;
+      assert.equal(notifyEvents.filter((e) => e.signal === "asset_published").length, 1, "新建 canvas_artifact 不得发送 asset_published");
       const detail2 = (await app.inject({
         method: "GET",
         url: `/shared-assets/${isoArtifact2.asset.id}`,
@@ -1667,7 +1673,7 @@ test(
       });
       assert.equal(patchPromote2.statusCode, 200, patchPromote2.body);
       await waitNotify();
-      assert.ok(notifyEvents.filter((e) => e.signal === "asset_published").length > countBeforePatchPromote, "PATCH 提升必须补发 asset_published");
+      assert.equal(notifyEvents.filter((e) => e.signal === "asset_published").length, 2, "PATCH 提升必须精确补发 1 条 asset_published");
       const snapAfterPatchPromote = await readProjectAutopilotSnapshot(sql, isoProjectId);
       assert.notEqual(snapAfterPatchPromote?.stateFingerprint, snapAfterSamePromote?.stateFingerprint);
 
@@ -1682,7 +1688,7 @@ test(
         async () => Buffer.from("iso-post-promote-bytes"),
       );
       await waitNotify();
-      const countBeforePostPromote = notifyEvents.filter((e) => e.signal === "asset_published").length;
+      assert.equal(notifyEvents.filter((e) => e.signal === "asset_published").length, 2, "新建 canvas_artifact 不得发送 asset_published");
       const postPromote3 = await app.inject({
         method: "POST",
         url: `/shared-assets/${isoArtifact3.asset.id}/promote`,
@@ -1690,7 +1696,15 @@ test(
       });
       assert.equal(postPromote3.statusCode, 200, postPromote3.body);
       await waitNotify();
-      assert.ok(notifyEvents.filter((e) => e.signal === "asset_published").length > countBeforePostPromote, "POST /promote 提升必须补发 asset_published");
+      assert.equal(notifyEvents.filter((e) => e.signal === "asset_published").length, 3, "POST /promote 提升必须精确补发 1 条 asset_published");
+      const postPromote3Repeat = await app.inject({
+        method: "POST",
+        url: `/shared-assets/${isoArtifact3.asset.id}/promote`,
+        headers: isoHeaders,
+      });
+      assert.equal(postPromote3Repeat.statusCode, 200, postPromote3Repeat.body);
+      await waitNotify();
+      assert.equal(notifyEvents.filter((e) => e.signal === "asset_published").length, 3, "重复 POST /promote 不得重复发送 asset_published");
       const snapAfterPostPromote = await readProjectAutopilotSnapshot(sql, isoProjectId);
       assert.notEqual(snapAfterPostPromote?.stateFingerprint, snapAfterPatchPromote?.stateFingerprint);
     } finally {
