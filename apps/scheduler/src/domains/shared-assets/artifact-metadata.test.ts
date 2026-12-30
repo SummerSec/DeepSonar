@@ -258,10 +258,23 @@ test("computeFrozenCatalogRevision 对 lifecycle、source_canvas_id、artifact_r
   const rPromoted = computeFrozenCatalogRevision("base-rev", [{ ...base, lifecycle: "project_reusable" }]);
   const rRole = computeFrozenCatalogRevision("base-rev", [{ ...base, artifact_role: "harness" }]);
   const rTag = computeFrozenCatalogRevision("base-rev", [{ ...base, domain_tags: ["api"] }]);
+  const rExplicit = computeFrozenCatalogRevision("base-rev", [{
+    ...base,
+    initial_delivery: false,
+    selection_reason: "explicit_user_input",
+    selection_basis: ["explicit_user_input"],
+  }]);
+  const rDeliveryMode = computeFrozenCatalogRevision("base-rev", [{
+    ...base,
+    initial_delivery: false,
+    delivery_mode: "delivered",
+  }]);
   assert.equal(r1, rSame);
   assert.notEqual(r1, rPromoted);
   assert.notEqual(r1, rRole);
   assert.notEqual(r1, rTag);
+  assert.notEqual(r1, rExplicit);
+  assert.notEqual(r1, rDeliveryMode);
 });
 
 test("sanitizeFrozenSharedAssetCatalogItemsStrict 拒绝非数组、缺损条目、缺标识与数量不符", () => {

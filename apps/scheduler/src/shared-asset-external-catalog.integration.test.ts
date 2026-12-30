@@ -129,6 +129,7 @@ test(
     });
     assert.equal(uploadByCanvasRes.statusCode, 201, uploadByCanvasRes.body);
     assert.equal(uploadByCanvasRes.json().source_canvas_id, canvasA);
+    const uploadedCanvasArtifactVersionId = String(uploadByCanvasRes.json().version_id);
 
     const listByCanvasRes = await app.inject({
       method: "GET",
@@ -147,10 +148,13 @@ test(
       allowedTools: ["list_shared_assets", "request_shared_asset"],
     });
     assert.ok(selA.assets.some((a) => a.version_id === canvasArtifact.version_id));
+    assert.ok(selA.assets.some((a) => a.version_id === uploadedCanvasArtifactVersionId));
     assert.equal(selB.assets.some((a) => a.version_id === canvasArtifact.version_id), false);
+    assert.equal(selB.assets.some((a) => a.version_id === uploadedCanvasArtifactVersionId), false);
     assert.ok(selA.catalogRef);
     assert.equal(selA.compactAssets.length, 0);
-    assert.equal(selA.catalogSummary.total_count, 2);
+    assert.equal(selA.catalogSummary.total_count, 3);
+    assert.equal(selB.catalogSummary.total_count, 1);
 
     // 3. promote 后画布B可见，且新目录键与旧目录键不同（旧作业保留 canvas_artifact，新作业看到 project_reusable，第三作业复用新目录）
     const promoteRes = await app.inject({

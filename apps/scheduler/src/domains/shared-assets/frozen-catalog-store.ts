@@ -48,6 +48,10 @@ export function computeFrozenCatalogRevision(
       source_canvas_id: asset.source_canvas_id ?? null,
       artifact_role: asset.artifact_role ?? "other",
       domain_tags: [...new Set((asset.domain_tags ?? []).map((t) => String(t).trim().toLowerCase()).filter(Boolean))].sort(),
+      initial_delivery: Boolean(asset.initial_delivery),
+      delivery_mode: asset.delivery_mode ?? "candidate",
+      selection_reason: asset.selection_reason ?? "scope_candidate",
+      selection_basis: [...new Set((asset.selection_basis ?? []).map((b) => String(b).trim()).filter(Boolean))].sort(),
     }))
     .sort((a, b) => (a.version_id < b.version_id ? -1 : a.version_id > b.version_id ? 1 : 0));
   return createHash("sha256")
