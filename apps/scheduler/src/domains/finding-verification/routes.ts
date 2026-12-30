@@ -32,7 +32,7 @@ import { loadProjectFindingsSummary } from "./project-findings-summary.js";
 import { projectFindingResearch } from "../finding-research/index.js";
 import { createSqlJobLifecycleApplication } from "../job-lifecycle/index.js";
 import { freezeAgentSnapshotNetworkPolicy } from "../role-runtime-snapshot/index.js";
-import { recordSnapshotSharedAssets } from "../shared-assets/index.js";
+import { recordSnapshotSharedAssets, upsertSharedAssetFrozenCatalog, type SharedAssetSelection } from "../shared-assets/index.js";
 
 const ManualVerifyBody = z
   .object({ reason: z.string().trim().min(1).max(2000).optional() })
@@ -439,6 +439,7 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
       if (activeEvidenceJob) {
         return { kind: "active_exists" as const, active_job_id: activeEvidenceJob.id as string };
       }
+      const deferredFrozenCatalog: { value: { revision: string; assets: readonly SharedAssetSelection[] } | null } = { value: null };
       let snapshot = await freezeAgentSnapshotNetworkPolicy(
         tx,
         canvasId,
@@ -451,8 +452,19 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
             ? {
                 sharedAssetIsolationMode: "independent_review",
                 isolatedMakerJobIds: finding.job_id ? [String(finding.job_id)] : undefined,
+                canvasId,
+                persistFrozenCatalog: false,
+                onFrozenCatalogResolved: (catalog) => {
+                  deferredFrozenCatalog.value = catalog;
+                },
               }
-            : undefined,
+            : {
+                canvasId,
+                persistFrozenCatalog: false,
+                onFrozenCatalogResolved: (catalog) => {
+                  deferredFrozenCatalog.value = catalog;
+                },
+              },
         ),
       );
       try {
@@ -460,6 +472,9 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
       } catch (error) {
         if (error instanceof DeviceNotAuthorizedError) return { kind: "device_denied" as const };
         throw error;
+      }
+      if (deferredFrozenCatalog.value && deferredFrozenCatalog.value.assets.length > 0 && snapshot.shared_assets_catalog_ref === deferredFrozenCatalog.value.revision) {
+        await upsertSharedAssetFrozenCatalog(tx, String(finding.project_id), deferredFrozenCatalog.value.revision, deferredFrozenCatalog.value.assets);
       }
       const { snapshotWithKnobs: runtimeSnapshot, knobs } = await freezeJobRuntimeConfiguration(
         tx, { projectId: String(finding.project_id), type: role }, snapshot);

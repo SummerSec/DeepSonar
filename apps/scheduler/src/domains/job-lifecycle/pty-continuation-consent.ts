@@ -94,6 +94,8 @@ function eligibleJob(job: Job): boolean {
     // Asset volumes have an independent generation and cleanup lifecycle.
     // Until that lifecycle has a verified receipt, admit only asset-free Jobs.
     && Array.isArray(snapshot.shared_assets) && snapshot.shared_assets.length === 0
+    && !snapshot.shared_assets_catalog_ref
+    && ((record(snapshot.shared_assets_catalog_summary).total_count as number | undefined) ?? 0) === 0
     && ptyCheckpointAdapter(snapshot) !== null
     && record(snapshot.network_policy).allow_egress === false
     && readFrozenJobReplayPolicy(snapshot, type)?.type_ceiling === "once"

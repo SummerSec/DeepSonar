@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   AssetClassificationChanges, assetDomains, assetEvidenceCodes, assetFacets, assetFormats, assetKinds, assetPlatforms,
+  sharedAssetArtifactRoles, SharedAssetDomainTags, sharedAssetLifecycles,
   sharedAssetRetentionActions, sharedAssetRetentionHoldReasons, sharedAssetUsageObservationStates,
 } from "@deepsonar/shared-types";
 
@@ -18,9 +19,13 @@ export const UpdateAssetBody = VersionGuard.extend({
   content_type: z.string().trim().min(1).max(160).optional(),
   summary: z.string().trim().max(200).nullable().optional(),
   labels: z.record(z.string().min(1).max(60), z.string().max(200)).optional(),
+  lifecycle: z.enum(sharedAssetLifecycles).optional(),
+  artifact_role: z.enum(sharedAssetArtifactRoles).optional(),
+  domain_tags: SharedAssetDomainTags.optional(),
 }).strict().refine(
-  (value) => value.content !== undefined || value.summary !== undefined || value.labels !== undefined,
-  { message: "至少提供 content、summary 或 labels 之一" },
+  (value) => value.content !== undefined || value.summary !== undefined || value.labels !== undefined
+    || value.lifecycle !== undefined || value.artifact_role !== undefined || value.domain_tags !== undefined,
+  { message: "至少提供 content、summary、labels、lifecycle、artifact_role 或 domain_tags 之一" },
 );
 
 const arrayOf = (values: readonly string[]) => ({
@@ -50,6 +55,10 @@ const versionFields = {
 };
 const file = { type: "object", properties: {
   ...versionFields, classification: detail, version_origin: { type: "string", enum: ["human", "agent", "system"] },
+  lifecycle: { type: "string", enum: sharedAssetLifecycles },
+  source_canvas_id: { type: "string", nullable: true },
+  artifact_role: { type: "string", enum: sharedAssetArtifactRoles },
+  domain_tags: { type: "array", items: { type: "string" }, maxItems: 16 },
 } };
 const binary = { type: "string", format: "binary" };
 const fileType = { type: "string", maxLength: 160 };
@@ -160,6 +169,10 @@ export const assetDirectory = {
   description: "同一维度重复参数取并集，跨维度、业务标签（label=键=值，仅匹配已授权作用域内 labels_json，不参与内容分类推断）和关键词取交集。未确定与同维度的具体值互斥。先按授权范围筛选，再分页。counts.exact 与 counts.suggested 分别统计分页前的精确命中和仅凭建议命中，两组互斥。counts.pending 统计授权范围内符合关键词、业务标签和未确定条件的待识别文件，忽略具体分类值，不能与匹配数相加。旧规则的观察只保留作记录，补算前停用其建议。counts.domains、counts.kinds 和 counts.platforms 只计确定值，忽略本维度的具体多选，保留其余条件，未列出的选项为零，分项可重叠。match=suggested 至少指定一个具体分类，只返回需要建议才可匹配的文件。",
   query: {
     ...facets,
+    lifecycle: { type: "string", enum: sharedAssetLifecycles, description: "按工件生命周期筛选（canvas_artifact 或 project_reusable）。" },
+    artifact_role: { type: "string", enum: sharedAssetArtifactRoles, description: "按工件角色筛选。" },
+    domain_tag: { type: "string", maxLength: 48, description: "按单个开放领域/环境标签筛选（自动转小写）。" },
+    source_canvas_id: { type: "string", maxLength: 200, description: "按来源画布 ID 筛选。" },
     label: { type: "array", items: { type: "string", maxLength: 261 }, maxItems: 10, description: "业务标签精确筛选（格式 key=value，如 round=1、outcome=confirmed、evidence_kind=poc），与文件内容分类严格分离。" },
     match: { type: "string", enum: ["suggested"] }, unclassified: { type: "string", enum: assetFacets }, query: { type: "string", maxLength: 120 },
     limit: { type: "integer", minimum: 1, maximum: 100 }, offset: { type: "integer", minimum: 0 },
@@ -173,7 +186,14 @@ export const assetDirectory = {
       exact: { type: "integer", minimum: 0 }, suggested: { type: "integer", minimum: 0 }, pending: { type: "integer", minimum: 0 },
       domains: optionCounts, kinds: optionCounts, platforms: optionCounts,
     } },
-    items: { type: "array", items: { type: "object", properties: { ...versionFields, classification, usage: usageSummarySchema, retention: retentionProjectionSchema } } },
+    items: { type: "array", items: { type: "object", properties: {
+      ...versionFields,
+      lifecycle: { type: "string", enum: sharedAssetLifecycles },
+      source_canvas_id: { type: "string", nullable: true },
+      artifact_role: { type: "string", enum: sharedAssetArtifactRoles },
+      domain_tags: { type: "array", items: { type: "string" }, maxItems: 16 },
+      classification, usage: usageSummarySchema, retention: retentionProjectionSchema,
+    } } },
     limit: { type: "integer" }, offset: { type: "integer" },
   } } },
 };
@@ -184,6 +204,10 @@ export const assetUpload = {
     "X-Asset-Key": { type: "string", minLength: 1, maxLength: 2160, description: "解码后相对路径最长 240 字符，以正斜杠分隔" },
     "X-Asset-Key-Encoding": { type: "string", enum: ["percent"], description: "指定后按 UTF-8 百分号编码解码一次" },
     "X-Asset-Labels": { type: "string", maxLength: 4000 }, "X-Asset-Content-Type": fileType,
+    "X-Asset-Lifecycle": { type: "string", enum: sharedAssetLifecycles, description: "工件生命周期；仅 project 作用域支持 canvas_artifact，平台与 Finding 资产禁止 canvas_artifact。" },
+    "X-Asset-Role": { type: "string", enum: sharedAssetArtifactRoles, description: "工件角色（默认 other）。" },
+    "X-Asset-Tags": { type: "string", maxLength: 2000, description: "开放领域/环境标签 JSON 字符串数组（最多 16 个）。" },
+    "X-Asset-Source-Canvas-Id": { type: "string", maxLength: 200, description: "可选来源画布 ID。" },
   },
   responses: { "201": file, ...conflicts },
 };
@@ -206,7 +230,7 @@ export const assetDetails = {
 const writer = "要求 assets:read 和 assets:write，平台文件另需管理员身份。";
 const saved = { "200": file, ...conflicts };
 export const assetUpdate = {
-  description: writer + "在线编辑正文、摘要或标签，核对当前版本和元数据校验值。",
+  description: writer + "在线编辑正文、摘要、标签、生命周期（仅限 project 资产提升至 project_reusable）、工件角色或领域标签，核对当前版本和元数据校验值。",
   body: z.toJSONSchema(UpdateAssetBody, { target: "openapi-3.0", io: "input" }), responses: saved,
 };
 export const assetCorrection = {

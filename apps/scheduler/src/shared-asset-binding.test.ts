@@ -106,6 +106,31 @@ test("P5: 消除 job_shared_asset_versions 盲挂写放大（非消费角色零�
   );
   assert.deepEqual(verifyApproved.map((item) => item.version_id), [findingAsset.version_id]);
 
+  // report 隔离模式仅写入显式绑定/初始交付来源（report_bound_source / initial_delivery），不写被裁剪为 scope_candidate 的候选
+  const reportBoundAsset = makeAsset(997, {
+    key: "reports/bound.txt",
+    origin: "human",
+    initial_delivery: true,
+    delivery_mode: "delivered",
+    selection_reason: "report_bound_source",
+    selection_basis: ["report_bound_source"],
+  });
+  const reportTrimmedCandidate = makeAsset(996, {
+    key: "reports/trimmed.txt",
+    origin: "human",
+    initial_delivery: false,
+    delivery_mode: "candidate",
+    selection_reason: "scope_candidate",
+    selection_basis: ["scope_candidate"],
+  });
+  assert.deepEqual(
+    selectSharedAssetsForJobVersionBinding(
+      [reportBoundAsset, reportTrimmedCandidate],
+      { isolationMode: "report" },
+    ).map((item) => item.version_id),
+    [reportBoundAsset.version_id],
+  );
+
   // 4. 业务 Worker (standard) 未显式指定时：有界裁剪至 DEFAULT_WORKER_JOB_ASSET_VERSION_BIND_LIMIT (32)，
   // 且人工/系统资产优先于 Agent 产出、最近版本优先；同时显式输入与 Finding 关联不受上限裁剪。
   const workerBound = selectSharedAssetsForJobVersionBinding(

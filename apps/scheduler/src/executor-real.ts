@@ -8,7 +8,12 @@ import { prepareCompletionPayload } from "./completion-payload.js";
 import { createCompletionFailureDiagnostics } from "./completion-failure-diagnostic.js";
 import { createCompletionNudgeDecision } from "./completion-nudge-guard.js";
 import { createPiRuntimeRecoveryGuard } from "./pi-runtime-recovery-guard.js";
-import { createSharedAssetPublisher } from "./shared-asset-publish-control.js";
+import {
+  createSharedAssetPublisher,
+  sharedAssetPublishControlError,
+  sharedAssetSourceReadControlError,
+} from "./shared-asset-publish-control.js";
+export { sharedAssetPublishControlError, sharedAssetSourceReadControlError };
 import { createSharedAssetRequester, createVolumeManagerDeliveryRuntime } from "./shared-asset-request-control.js";
 import { normalizeArchivedReaFact } from "./domains/cli-capability/rea-cli-fact.js";
 import { expandWorkspacePayloadFile } from "./workspace-payload-file.js";
@@ -146,55 +151,6 @@ function invalidToolPayload(
   const code = controlInputCodeForOperation(tool);
   return new ControlInputError(code, message, path);
 }
-const SHARED_ASSET_RETRYABLE_ERROR_CODES = new Set([
-  "asset_file_too_large",
-  "asset_quota_exceeded",
-  "asset_scope_forbidden",
-  "asset_project_required",
-  "asset_finding_required",
-  "asset_finding_not_in_project",
-  "asset_content_type_not_allowed",
-  "invalid_asset_key",
-  "invalid_asset_content_type",
-  "immutable_asset_key_exists",
-  "asset_content_version_exists",
-  "shared_asset_path_conflict",
-]);
-const SHARED_ASSET_UNIQUE_CONSTRAINTS = new Set([
-  "shared_asset_versions_asset_id_content_sha256_key",
-  "shared_asset_versions_asset_id_version_key",
-  "shared_assets_active_platform_key_uniq",
-  "shared_assets_active_project_key_uniq",
-  "shared_assets_active_finding_key_uniq",
-]);
-/** source_path 读取失败统一返回固定文案，避免把沙箱路径或底层错误回显给 Agent。 */
-export function sharedAssetSourceReadControlError(_error: unknown): ControlInputError {
-  return invalidToolPayload(
-    "publish_shared_asset",
-    "无法读取 source_path。请确认文件位于 /workspace 下、是普通工作文件且未超过配额，修正后重试。",
-    "source_path",
-  );
-}
-
-/** 将已知共享资产输入冲突转换为可重试控制错误，未知故障保持 fail closed。 */
-export function sharedAssetPublishControlError(error: unknown): ControlInputError | null {
-  const record = error && typeof error === "object" ? (error as { code?: unknown; constraint?: unknown }) : undefined;
-  if (record?.code === "23505" && typeof record.constraint === "string" && SHARED_ASSET_UNIQUE_CONSTRAINTS.has(record.constraint)) {
-    return invalidToolPayload(
-      "publish_shared_asset",
-      "共享资产 key 或内容版本已存在，请修改 key 或提交不同内容后重试。",
-      "key",
-    );
-  }
-  const detail = error instanceof Error ? error.message : String(error);
-  const errorCode = detail.split(":", 1)[0];
-  if (!SHARED_ASSET_RETRYABLE_ERROR_CODES.has(errorCode)) return null;
-  const path = detail.includes("content_type") ? "content_type"
-    : detail.includes("key") || detail.includes("exists") || detail.includes("path_conflict") ? "key"
-      : detail.includes("source") ? "source_path" : undefined;
-  return invalidToolPayload("publish_shared_asset", detail, path);
-}
-
 export function controlInputRuntimeRejection(error: ControlInputError): PlatformRuntimeHandlerError {
   return new PlatformRuntimeHandlerError("OPERATION_REJECTED", error.message, controlInputRejectionFields(error));
 }
@@ -1319,6 +1275,9 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
   const publishSharedAsset = createSharedAssetPublisher({
     jobId, attemptId, projectId: job.project_id as string,
     sandboxId: (job.sandbox_id as string | null) ?? null, findingId: (job.finding_id as string | null) ?? null,
+    canvasId,
+    targetJson: taskTarget,
+    runtimeImageKey: snapshot.runtime_image?.image_key ?? null,
     assertCanPublish: assertJobCanPublishSharedAsset,
     sourceReadError: sharedAssetSourceReadControlError, classifyError: sharedAssetPublishControlError,
   });

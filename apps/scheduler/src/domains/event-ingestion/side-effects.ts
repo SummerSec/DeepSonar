@@ -27,6 +27,7 @@ import {
   type SharedAssetIsolationMode,
   type VerificationEvidence,
   type EffectiveFindingProtocol,
+  type FrozenSharedAssetsPolicy,
   type HubRoleDefinitionPayload,
 } from "@deepsonar/shared-types";
 import { validatePlanDecision } from "../plan-protocol/decision.js";
@@ -38,7 +39,7 @@ import {
 } from "../plan-protocol/execution.js";
 import { readPersistedPlanObjective } from "../plan-protocol/objective.js";
 import { buildPlanTaskWorkerPrompt } from "../plan-protocol/runtime-output.js";
-import { extractCanvasExplicitSharedAssetInputs, SharedAssetInputValidationError, type SharedAssetSelection } from "../shared-assets/index.js";
+import { extractCanvasExplicitSharedAssetInputs, SharedAssetInputValidationError, upsertSharedAssetFrozenCatalog, type SharedAssetSelection } from "../shared-assets/index.js";
 import { recordJobWorkspaceSnapshots, resolveAndFreezeWorkspaceSnapshotsForJob, workspaceSnapshotControlError, WorkspaceSnapshotError } from "../workspace-snapshots/index.js";
 import {
   freezeAgentSnapshotNetworkPolicy,
@@ -238,7 +239,8 @@ export interface EventIngestionSideEffectPorts {
       isGoalReview?: boolean;
       isolatedMakerJobIds?: readonly string[];
       sharedAssetInputs?: ReadonlyArray<{ version_id: string; content_sha256: string; source?: "explicit_user_input" | "contract_required" }>;
-      preserveFrozenInputs?: boolean;
+      preserveFrozenInputs?: boolean; canvasId?: string | null; persistFrozenCatalog?: boolean;
+      onFrozenCatalogResolved?: (catalog: { revision: string; assets: readonly SharedAssetSelection[] }) => void;
     },
   ) => Promise<AgentRuntimeSnapshot>;
   recordJobSharedAssets: (
@@ -249,6 +251,17 @@ export interface EventIngestionSideEffectPorts {
       readonly isolationMode?: SharedAssetIsolationMode | null;
       readonly maxScopeCandidates?: number;
     },
+  ) => Promise<void>;
+  recordSnapshotSharedAssets?: (
+    tx: EventIngestionTransaction,
+    jobId: string,
+    snapshot: {
+      readonly shared_assets?: SharedAssetSelection[];
+      readonly shared_assets_catalog_ref?: string | null;
+      readonly shared_assets_isolation_mode?: SharedAssetIsolationMode | null;
+      readonly shared_assets_policy?: FrozenSharedAssetsPolicy | null;
+    },
+    options?: { readonly maxScopeCandidates?: number },
   ) => Promise<void>;
   fixedPriorityForJob: (input: { type: string; purpose?: SchedulingPurpose }) => number;
   insertEdgeIfAbsent: (
@@ -794,7 +807,7 @@ export function createEventIngestionSideEffectApplication(
               languageServerCapabilityId: intentLs || null,
               cliCapabilityIds: intentCliCaps.length > 0 ? intentCliCaps : null,
               piExtensionIds: intentPiExt.length > 0 ? intentPiExt : null,
-              isGoalReview: Boolean(intent.goal_review),
+              isGoalReview: Boolean(intent.goal_review), canvasId, persistFrozenCatalog: false,
             },
           );
         } catch (error) {
@@ -932,8 +945,8 @@ export function createEventIngestionSideEffectApplication(
     relatedImportedIds: string[];
     applyHubFollowup: boolean;
     verificationFollowup: ReturnType<EventFindingVerification["buildVerificationFollowupPayload"]>;
-    followupFindingId: string | null;
-    schedulingPurpose: SchedulingPurpose;
+    followupFindingId: string | null; schedulingPurpose: SchedulingPurpose;
+    deferredCatalog: { revision: string; assets: readonly SharedAssetSelection[] } | null;
   };
 
   async function prepareHubIntent(
@@ -943,7 +956,7 @@ export function createEventIngestionSideEffectApplication(
     intent: HubIntent,
     services: EventSideEffectServices,
     duplicateMode: "skip" | "reject" | "allow",
-    options: { intentPathPrefix?: string } = {},
+    options: { intentPathPrefix?: string; persistFrozenCatalog?: boolean } = {},
   ): Promise<PreparedHubIntent | null> {
     const intentPathPrefix = options.intentPathPrefix ?? "intents";
     const {
@@ -1030,8 +1043,8 @@ export function createEventIngestionSideEffectApplication(
     }
     const isVerifyReview = baseRole === "review" && Boolean(verificationFollowup || followupFindingId);
     const workerSharedAssetInputs = !isVerifyReview && !intent.goal_review && canvasSharedAssetInputs.length > 0
-      ? canvasSharedAssetInputs
-      : undefined;
+      ? canvasSharedAssetInputs : undefined;
+    let deferredCatalog: { revision: string; assets: readonly SharedAssetSelection[] } | null = null;
     let snapshot: AgentRuntimeSnapshot;
     try {
       snapshot = await freezeAgentSnapshotNetworkPolicy(
@@ -1054,8 +1067,9 @@ export function createEventIngestionSideEffectApplication(
             languageServerCapabilityId: intent.language_server_capability_id ?? null,
             cliCapabilityIds: Array.isArray(intent.cli_capability_ids) ? intent.cli_capability_ids : null,
             piExtensionIds: Array.isArray(intent.pi_extension_ids) ? intent.pi_extension_ids : null,
-            isVerificationReview: isVerifyReview,
-            isGoalReview: Boolean(intent.goal_review),
+            isVerificationReview: isVerifyReview, isGoalReview: Boolean(intent.goal_review), canvasId,
+            persistFrozenCatalog: options.persistFrozenCatalog,
+            ...(options.persistFrozenCatalog === false ? { onFrozenCatalogResolved: (c) => { deferredCatalog = c; } } : {}),
             ...(intentGoalReviewMakerIds.length > 0 ? { isolatedMakerJobIds: intentGoalReviewMakerIds } : {}),
             ...(workerSharedAssetInputs ? { sharedAssetInputs: workerSharedAssetInputs, preserveFrozenInputs: true } : {}),
           },
@@ -1125,7 +1139,7 @@ export function createEventIngestionSideEffectApplication(
       applyHubFollowup: hubFollowup && !verificationFollowup,
       verificationFollowup,
       followupFindingId,
-      schedulingPurpose: verificationFollowup ? "convergence_evidence" : "discovery",
+      schedulingPurpose: verificationFollowup ? "convergence_evidence" : "discovery", deferredCatalog,
     };
   }
 
@@ -1150,16 +1164,8 @@ export function createEventIngestionSideEffectApplication(
   ): Promise<{ created: { id: string }; intentNodeId: string }> {
     const { canvasId, referenceNodes, rules } = validation;
     const {
-      it,
-      role,
-      title,
-      snapshot,
-      workerPrompt,
-      relatedImportedIds,
-      applyHubFollowup,
-      verificationFollowup,
-      followupFindingId,
-      schedulingPurpose,
+      it, role, title, snapshot, workerPrompt, relatedImportedIds,
+      applyHubFollowup, verificationFollowup, followupFindingId, schedulingPurpose, deferredCatalog,
     } = prepared;
     const planContext = extras.planContext ?? extras.legacyPlanContext;
     const planPrompt = extras.planTask
@@ -1196,6 +1202,9 @@ export function createEventIngestionSideEffectApplication(
     if (extras.planTask) {
       payload.plan_context = extras.planTask.taskContext;
     }
+    if (deferredCatalog) {
+      await upsertSharedAssetFrozenCatalog(tx as unknown as typeof sql, job.project_id as string, deferredCatalog.revision, deferredCatalog.assets);
+    }
     const [roleJob] = await tx`
       INSERT INTO jobs ${tx({
         project_id: job.project_id as string,
@@ -1211,9 +1220,13 @@ export function createEventIngestionSideEffectApplication(
       })}
       RETURNING id`;
     if (!roleJob) throw new Error("Hub Intent materialization did not create a Job");
-    await ports.recordJobSharedAssets(tx, roleJob.id as string, snapshot.shared_assets ?? [], {
-      isolationMode: snapshot.shared_assets_policy?.isolation_mode ?? snapshot.shared_assets_isolation_mode ?? null,
-    });
+    if (ports.recordSnapshotSharedAssets) {
+      await ports.recordSnapshotSharedAssets(tx, roleJob.id as string, snapshot);
+    } else {
+      await ports.recordJobSharedAssets(tx, roleJob.id as string, snapshot.shared_assets ?? [], {
+        isolationMode: snapshot.shared_assets_policy?.isolation_mode ?? snapshot.shared_assets_isolation_mode ?? null,
+      });
+    }
     if (snapshot.workspace_snapshots?.length) {
       await recordJobWorkspaceSnapshots(tx as unknown as typeof sql, roleJob.id as string, snapshot.workspace_snapshots);
     }
@@ -1271,7 +1284,7 @@ export function createEventIngestionSideEffectApplication(
   async function preparePlanTask(
     tx: EventIngestionTransaction,
     input: PlanTaskMaterializationInput,
-    options: { lockOwner?: boolean; intentPathPrefix?: string } = {},
+    options: { lockOwner?: boolean; intentPathPrefix?: string; persistFrozenCatalog?: boolean } = {},
   ) {
     const intentPathPrefix = options.intentPathPrefix ?? "plan.tasks";
     if (PLAN_FORBIDDEN_WORKER_ROLES.has(input.task.role.trim().toLowerCase())) {
@@ -1292,7 +1305,7 @@ export function createEventIngestionSideEffectApplication(
       { eventId: input.dispatchEventId ?? undefined }, "apply", decision, { skipPlanContext: true });
     if (!validation) throw new ControlInputError("invalid_payload", "Plan v2 Intent 缺少 Canvas 准入上下文。", intentPathPrefix);
     const prepared = await prepareHubIntent(tx, owner as Record<string, unknown>, validation, intent,
-      { eventId: input.dispatchEventId ?? undefined }, "allow", { intentPathPrefix });
+      { eventId: input.dispatchEventId ?? undefined }, "allow", { intentPathPrefix, persistFrozenCatalog: options.persistFrozenCatalog });
     if (!prepared) throw new ControlInputError("plan_stale_revision", "Plan v2 Intent 未能进入统一准入路径。", intentPathPrefix);
     if (prepared.snapshot.role_kind !== "role") {
       throw new ControlInputError("tool_not_allowed", "Plan task 的冻结运行时必须是普通 Worker role。", `${intentPathPrefix}.role`);
@@ -1348,7 +1361,7 @@ export function createEventIngestionSideEffectApplication(
       prepareTask: async (i) => {
         const entry = await preparePlanTask(tx, { canvasId, projectId, parentJobId: planJobId, plan: parsed.data.plan,
           objective, task: tasks[i]!, taskContext: {}, dependencyOutputs: [], dispatchEventId: services.eventId! },
-          { lockOwner: false, intentPathPrefix: `plan.tasks.${i}` });
+          { lockOwner: false, intentPathPrefix: `plan.tasks.${i}`, persistFrozenCatalog: false });
         return { entry, runtimeImageVersionId: entry.prepared.snapshot.runtime_image?.runtime_image_version_id };
       },
     });
@@ -1371,7 +1384,7 @@ export function createEventIngestionSideEffectApplication(
     }
     const validation = await validateHubDecision(tx, jobId, job as Record<string, unknown>, payload, services, "preflight");
     if (validation) for (const [index, intent] of validation.submittedIntents.slice(0, validation.rules.maxIntentsPerDecision).entries()) {
-      await prepareHubIntent(tx, job as Record<string, unknown>, validation, intent, services, "skip", { intentPathPrefix: `intents.${index}` });
+      await prepareHubIntent(tx, job as Record<string, unknown>, validation, intent, services, "skip", { intentPathPrefix: `intents.${index}`, persistFrozenCatalog: false });
     }
   }
 

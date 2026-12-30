@@ -998,6 +998,112 @@ if (!testDatabaseUrl) {
         assert.equal(raceAttemptRow?.status, "orphan");
       }
 
+      // 确定性双向锁兼容回归：Session A 持有 lockCanvasForConvergence（FOR NO KEY UPDATE）时，
+      // Session B 对同画布过期 running Job 执行 UPDATE jobs 持锁后，先唤醒 Session A
+      // 发起 jobs FOR UPDATE 并确认其在 pg_stat_activity 上被 Session B 真实阻塞，再执行
+      // recordPendingTerminalCloseout（触发 RI_FKey_check_upd 外键 FOR KEY SHARE 检查）并提交，
+      // 验证双向持锁重叠窗口下不会触发 40P01 死锁或超时。
+      const lockCompatJob = await insertHubRunningJob(true);
+      const { lockCanvasForConvergence } = await import("../../core.js");
+      const { recordPendingTerminalCloseout } = await import("./reaper-closeout.js");
+      const postgresLib = (await import("postgres")).default;
+      const sessionA = postgresLib(testDatabaseUrl, {
+        max: 1, connect_timeout: 5, max_lifetime: 0,
+        connection: { application_name: "convergence-lock-a", statement_timeout: 8_000, lock_timeout: 4_000 },
+      });
+      const sessionB = postgresLib(testDatabaseUrl, {
+        max: 1, connect_timeout: 5, max_lifetime: 0,
+        connection: { application_name: "reaper-closeout-b", statement_timeout: 8_000, lock_timeout: 4_000 },
+      });
+      let aPid = 0;
+      let sessionBAborted = false;
+      let txASettled = false;
+      let canvasLocked!: () => void;
+      const canvasLockedPromise = new Promise<void>((resolve) => { canvasLocked = resolve; });
+      let sessionBUpdated!: () => void;
+      const sessionBUpdatedPromise = new Promise<void>((resolve) => { sessionBUpdated = resolve; });
+      const txAOutcome = sessionA.begin(async (rawA) => {
+        const txA = rawA as unknown as typeof sql;
+        const [pidRow] = await txA<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+        aPid = Number(pidRow?.pid ?? 0);
+        assert.ok(aPid > 0, "expected valid sessionA backend pid");
+        const locked = await lockCanvasForConvergence(txA as unknown as Parameters<typeof lockCanvasForConvergence>[0], canvasId);
+        assert.equal(locked, true);
+        canvasLocked();
+        await sessionBUpdatedPromise;
+        if (sessionBAborted) return;
+        const [jobAfterB] = await txA`SELECT id, status FROM jobs WHERE id = ${lockCompatJob.id} FOR UPDATE`;
+        assert.equal(jobAfterB?.status, "orphan");
+      }).then(
+        () => {
+          txASettled = true;
+          return { status: "fulfilled" as const };
+        },
+        (reason: unknown) => {
+          txASettled = true;
+          return { status: "rejected" as const, reason };
+        },
+      );
+      try {
+        const firstSignal = await Promise.race([
+          canvasLockedPromise.then(() => ({ kind: "locked" as const })),
+          txAOutcome.then((outcome) => ({ kind: "txA" as const, outcome })),
+        ]);
+        if (firstSignal.kind === "txA") {
+          if (firstSignal.outcome.status === "rejected") throw firstSignal.outcome.reason;
+          assert.fail("txA exited before acquiring Canvas lock");
+        }
+        await sessionB.begin(async (rawB) => {
+          const txB = rawB as unknown as typeof sql;
+          const [pidRow] = await txB<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+          const bPid = Number(pidRow?.pid ?? 0);
+          assert.ok(bPid > 0, "expected valid sessionB backend pid");
+          const [updated] = await txB`
+            UPDATE jobs SET status = 'orphan', finished_at = now(),
+                            lease_expires_at = NULL, heartbeat_at = NULL,
+                            error = 'lock compat regression'
+            WHERE id = ${lockCompatJob.id} AND status = 'running'
+            RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
+          assert.ok(updated);
+          sessionBUpdated();
+          const deadline = Date.now() + 2_500;
+          let observedLockWait = false;
+          while (Date.now() < deadline && !txASettled) {
+            const [activity] = await sql<Array<{ wait_event_type: string | null; blockers: number[] | null }>>`
+              SELECT wait_event_type, pg_blocking_pids(pid) AS blockers
+              FROM pg_stat_activity
+              WHERE pid = ${aPid}`;
+            if (activity?.wait_event_type === "Lock" && Array.isArray(activity.blockers) && activity.blockers.map(Number).includes(bPid)) {
+              observedLockWait = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          assert.equal(observedLockWait, true, "expected sessionA FOR UPDATE to block on sessionB jobs lock before closeout");
+          await recordPendingTerminalCloseout(txB, {
+            jobId: String(updated.id),
+            terminalStatus: "orphan",
+            terminalAt: String(updated.terminal_at ?? ""),
+            reason: "orphan",
+            isPlatformStop: false,
+            sandboxId: updated.sandbox_id ? String(updated.sandbox_id) : null,
+          });
+        });
+        const outcome = await txAOutcome;
+        if (outcome.status === "rejected") throw outcome.reason;
+        const [compatRow] = await sql`SELECT status, payload_json->'reaper_terminal_closeout'->>'status' AS closeout_status FROM jobs WHERE id = ${lockCompatJob.id}`;
+        assert.equal(compatRow?.status, "orphan");
+        assert.equal(compatRow?.closeout_status, "pending");
+      } finally {
+        sessionBAborted = true;
+        sessionBUpdated();
+        await Promise.allSettled([txAOutcome]);
+        await Promise.allSettled([
+          sessionA.end({ timeout: 2 }),
+          sessionB.end({ timeout: 2 }),
+        ]);
+      }
+
       // #1950 用例 3：succeeded 终态不可通过应用层或直连 SQL 迁出（触发器拒绝 23514）。
       assert.equal(await app.transitionJob(hubDone.id, "running"), null);
       await assert.rejects(

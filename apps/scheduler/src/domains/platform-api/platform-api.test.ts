@@ -918,6 +918,31 @@ test("#1774 全部 44 个 Agent 控制面 operation 与发现/错误接口都返
     buildAgentOperationNote({ operationId: "mark_job_done", statusCode: 200, body: { receipt_status: "persisted_deferred" }, allowedOperationIds: ["mark_job_done"] }),
     /不等于 Job 已成功/,
   );
+  const publishReusableNote = buildAgentOperationNote({
+    operationId: "publish_shared_asset",
+    statusCode: 200,
+    body: { accepted: true, lifecycle: "project_reusable" },
+    allowedOperationIds: ["publish_shared_asset", "mark_job_done"],
+  });
+  assert.match(publishReusableNote, /lifecycle=project_reusable/);
+  assert.doesNotMatch(publishReusableNote, /canvas_artifact/);
+  assert.match(
+    buildAgentOperationNote({
+      operationId: "publish_shared_asset",
+      statusCode: 200,
+      body: { accepted: true, lifecycle: "canvas_artifact" },
+      allowedOperationIds: ["publish_shared_asset", "mark_job_done"],
+    }),
+    /lifecycle=canvas_artifact/,
+  );
+  const publishDefaultNote = buildAgentOperationNote({
+    operationId: "publish_shared_asset",
+    statusCode: 200,
+    body: { accepted: true },
+    allowedOperationIds: ["publish_shared_asset", "mark_job_done"],
+  });
+  assert.match(publishDefaultNote, /scope=project/);
+  assert.match(publishDefaultNote, /finding/);
 
   // 4xx/5xx 含 repair.next_action 时直接复用，确保单一真相
   const repairText = "先读取当前状态并修正 summary 后用新 Idempotency-Key 重提。";

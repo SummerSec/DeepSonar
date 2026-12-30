@@ -147,6 +147,7 @@ async function listActiveProjectSharedAssetVersionIds(
       JOIN shared_asset_versions v ON v.asset_id = a.id AND v.version = a.current_version
       WHERE a.project_id = ${projectId}::uuid
         AND a.scope_type = 'project'
+        AND a.lifecycle = 'project_reusable'
         AND a.status = 'active'
       ORDER BY v.created_at DESC
       LIMIT 20`;
@@ -211,6 +212,7 @@ export async function buildBoundedProjectSummary(
     JOIN shared_asset_versions v ON v.asset_id = a.id AND v.version = a.current_version
     WHERE a.project_id = ${snapshot.projectId}::uuid
       AND a.scope_type = 'project'
+      AND a.lifecycle = 'project_reusable'
       AND a.status = 'active'
     ORDER BY v.created_at DESC
     LIMIT 20`;

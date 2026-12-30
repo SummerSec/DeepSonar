@@ -254,11 +254,18 @@ test("related Finding declarations are bounded, canonical, and normalized before
   assert.throws(() => parseRelatedFindingIds({ related_finding_ids: [" 123e4567-e89b-12d3-a456-426614174000"] }), /related_finding_ids_invalid/);
 });
 
-test("sharedAssetMetadataEtag canonicalizes label keys and changes on summary, label, or version mutation", () => {
+test("sharedAssetMetadataEtag canonicalizes label keys and changes on summary, label, metadata, or version mutation", () => {
   const base = sharedAssetMetadataEtag(1, { b: "2", a: "1" });
   assert.match(base, /^[0-9a-f]{64}$/);
   assert.equal(base, sharedAssetMetadataEtag(1, { a: "1", b: "2" }));
+  assert.equal(
+    sharedAssetMetadataEtag(1, { a: "1" }, { lifecycle: "canvas_artifact", artifactRole: "evidence", domainTags: ["Web", "api", "web"] }),
+    sharedAssetMetadataEtag(1, { a: "1" }, { lifecycle: "canvas_artifact", artifactRole: "evidence", domainTags: ["api", "web"] }),
+  );
   assert.notEqual(base, sharedAssetMetadataEtag(1, { a: "1", b: "2", summary: "新摘要" }));
   assert.notEqual(base, sharedAssetMetadataEtag(1, { a: "1", b: "3" }));
   assert.notEqual(base, sharedAssetMetadataEtag(2, { a: "1", b: "2" }));
+  assert.notEqual(base, sharedAssetMetadataEtag(1, { b: "2", a: "1" }, { lifecycle: "canvas_artifact" }));
+  assert.notEqual(base, sharedAssetMetadataEtag(1, { b: "2", a: "1" }, { artifactRole: "harness" }));
+  assert.notEqual(base, sharedAssetMetadataEtag(1, { b: "2", a: "1" }, { domainTags: ["harmony"] }));
 });

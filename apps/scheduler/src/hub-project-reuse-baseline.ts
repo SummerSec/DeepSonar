@@ -64,6 +64,11 @@ export interface HubProjectReuseSnapshotLike {
   } | null;
   readonly job_skill_catalog?: FrozenJobSkillCatalog | null;
   readonly shared_assets?: readonly { readonly origin?: unknown; readonly classification?: unknown }[];
+  readonly shared_assets_catalog_summary?: {
+    readonly total_count: number;
+    readonly unclassified_count: number;
+    readonly unclassified_agent_count: number;
+  } | null;
   readonly shared_assets_isolation_mode?: string | null;
   readonly shared_assets_policy?: {
     readonly isolation_mode?: string | null;
@@ -142,15 +147,21 @@ export function extractFrozenHubReuseCounts(
     && !ASSET_FREE_ISOLATION_MODES.has(isoMode)
     && controlToolNames.includes("list_shared_assets")
     && (policy ? (policy.can_list_catalog !== false && policy.expose_prompt_hint !== false) : true);
-  if (canListAssets && Array.isArray(snapshot.shared_assets)) {
-    const validEntries = snapshot.shared_assets.filter(
-      (item): item is { readonly origin?: unknown; readonly classification?: unknown } =>
-        Boolean(item && typeof item === "object" && !Array.isArray(item)),
-    );
-    sharedAssetCandidateCount = validEntries.length;
-    const unclassified = countUnclassifiedSharedAssetEntries(validEntries);
-    unclassifiedSharedAssetCount = unclassified.total;
-    unclassifiedAgentSharedAssetCount = unclassified.agent;
+  if (canListAssets) {
+    if (snapshot.shared_assets_catalog_summary) {
+      sharedAssetCandidateCount = snapshot.shared_assets_catalog_summary.total_count;
+      unclassifiedSharedAssetCount = snapshot.shared_assets_catalog_summary.unclassified_count;
+      unclassifiedAgentSharedAssetCount = snapshot.shared_assets_catalog_summary.unclassified_agent_count;
+    } else if (Array.isArray(snapshot.shared_assets)) {
+      const validEntries = snapshot.shared_assets.filter(
+        (item): item is { readonly origin?: unknown; readonly classification?: unknown } =>
+          Boolean(item && typeof item === "object" && !Array.isArray(item)),
+      );
+      sharedAssetCandidateCount = validEntries.length;
+      const unclassified = countUnclassifiedSharedAssetEntries(validEntries);
+      unclassifiedSharedAssetCount = unclassified.total;
+      unclassifiedAgentSharedAssetCount = unclassified.agent;
+    }
   }
 
   return {

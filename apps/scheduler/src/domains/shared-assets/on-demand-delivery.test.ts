@@ -1084,14 +1084,16 @@ test("#101：freezeVerifySharedAssetSnapshot 仅查 artifacts.extensions_json �
       shared_assets: [reaAsset, uriAsset, shaAsset, unapproved],
     }),
     {
+      projectId: "00000000-0000-4000-8000-000000000001",
       findingId,
       subjectArtifactRefs: [],
       evidence: { review: [{ node_id: nodeId }], test: [] },
     },
   );
 
-  assert.equal(seenQueries.length, 1);
+  assert.equal(seenQueries.length, 2);
   assert.match(seenQueries[0]!, /LEFT JOIN artifact_evidence ae ON ae\.artifact_id = a\.id/u);
+  assert.match(seenQueries[1]!, /INSERT INTO shared_asset_frozen_catalogs/u);
   assert.deepEqual(
     (frozen.shared_assets ?? []).map((item) => item.version_id),
     [reaAsset.version_id, uriAsset.version_id, shaAsset.version_id],

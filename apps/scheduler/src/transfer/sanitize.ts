@@ -40,6 +40,75 @@ function looksLikeSecretValue(s: string): boolean {
   return false;
 }
 
+const CATALOG_SUMMARY_KEYS = [
+  "total_count",
+  "initial_delivery_count",
+  "explicit_count",
+  "unclassified_count",
+  "unclassified_agent_count",
+] as const;
+
+const FROZEN_CATALOG_ENTRY_STRING_KEYS = [
+  "asset_id",
+  "version_id",
+  "sha256",
+  "mount_path",
+  "scope",
+  "key",
+  "origin",
+  "lifecycle",
+  "source_canvas_id",
+  "artifact_role",
+  "selection_reason",
+] as const;
+
+/** 跨实例迁移的外置冻结目录条目净化：仅保留历史范围证据，剥离 blob_uri、labels、classification 与宿主路径。 */
+export function sanitizeFrozenSharedAssetCatalogItems(items: unknown): Array<Record<string, unknown>> {
+  return sanitizeFrozenSharedAssetCatalogItemsStrict(items).items;
+}
+
+export function sanitizeFrozenSharedAssetCatalogItemsStrict(
+  items: unknown,
+  declaredCount?: unknown,
+): { items: Array<Record<string, unknown>>; valid: boolean; reason?: string } {
+  if (!Array.isArray(items)) {
+    return { items: [], valid: false, reason: "items_not_array" };
+  }
+  const out: Array<Record<string, unknown>> = [];
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { items: out, valid: false, reason: "malformed_item" };
+    }
+    const item = raw as Record<string, unknown>;
+    const clean: Record<string, unknown> = {};
+    for (const key of FROZEN_CATALOG_ENTRY_STRING_KEYS) {
+      if (typeof item[key] === "string" && item[key]) clean[key] = item[key];
+      else if (key === "source_canvas_id" && item[key] === null) clean[key] = null;
+    }
+    if (typeof item.version === "number" && Number.isFinite(item.version)) clean.version = item.version;
+    if (typeof item.bytes === "number" && Number.isFinite(item.bytes)) clean.bytes = item.bytes;
+    if (typeof item.initial_delivery === "boolean") clean.initial_delivery = item.initial_delivery;
+    if (item.delivery_mode === "delivered" || item.delivery_mode === "candidate") clean.delivery_mode = item.delivery_mode;
+    if (Array.isArray(item.domain_tags)) {
+      clean.domain_tags = item.domain_tags.filter((tag): tag is string => typeof tag === "string" && tag.length > 0).slice(0, 16);
+    }
+    if (Array.isArray(item.selection_basis)) {
+      clean.selection_basis = item.selection_basis.filter((basis): basis is string => typeof basis === "string" && basis.length > 0);
+    }
+    if (!clean.version_id && !clean.asset_id) {
+      return { items: out, valid: false, reason: "missing_item_identity" };
+    }
+    out.push(clean);
+  }
+  if (declaredCount !== undefined && declaredCount !== null) {
+    const expected = typeof declaredCount === "number" ? declaredCount : Number(declaredCount);
+    if (!Number.isInteger(expected) || expected < 0 || expected !== out.length) {
+      return { items: out, valid: false, reason: "item_count_mismatch" };
+    }
+  }
+  return { items: out, valid: true };
+}
+
 /** 历史 snapshot 净化：去掉 sandbox / 运行态，credential 改逻辑引用 */
 export function sanitizeAgentSnapshot(snap: unknown): Record<string, unknown> {
   if (!snap || typeof snap !== "object") return {};
@@ -62,6 +131,30 @@ export function sanitizeAgentSnapshot(snap: unknown): Record<string, unknown> {
       ...(typeof initial_delivery === "boolean" ? { initial_delivery } : {}),
       ...(delivery_mode === "delivered" || delivery_mode === "candidate" ? { delivery_mode } : {}),
     }));
+  }
+  if (typeof s.shared_assets_catalog_ref === "string" && s.shared_assets_catalog_ref.trim()) {
+    s.shared_assets_catalog_ref = s.shared_assets_catalog_ref.trim();
+  } else if (s.shared_assets_catalog_ref === null) {
+    s.shared_assets_catalog_ref = null;
+  } else {
+    delete s.shared_assets_catalog_ref;
+  }
+  if (s.shared_assets_catalog_summary && typeof s.shared_assets_catalog_summary === "object" && !Array.isArray(s.shared_assets_catalog_summary)) {
+    const rawSummary = s.shared_assets_catalog_summary as Record<string, unknown>;
+    const cleanSummary: Record<string, number> = {};
+    for (const key of CATALOG_SUMMARY_KEYS) {
+      const value = rawSummary[key];
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+        cleanSummary[key] = Math.trunc(value);
+      }
+    }
+    if (Object.keys(cleanSummary).length > 0) s.shared_assets_catalog_summary = cleanSummary;
+    else delete s.shared_assets_catalog_summary;
+  }
+  if (s.shared_assets_catalog_resolution === "unavailable") {
+    s.shared_assets_catalog_resolution = "unavailable";
+  } else {
+    delete s.shared_assets_catalog_resolution;
   }
   if (s.credential_provider !== undefined && s.credential_provider !== null && s.credential_provider !== "") {
     const projection = projectCredentialProvider("llm_provider", s.credential_provider);

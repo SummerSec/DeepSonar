@@ -321,6 +321,7 @@ POST /runtime-images/tool-requests/:id([0-9a-fA-F-]{36})/support
 POST /runtime-image-versions/:id/rescan
 POST /runtime-image-versions/:id/status
 POST /shared-assets/:id/archive
+POST /shared-assets/:id/promote
 POST /shared-assets/:id/restore
 POST /shared-assets/:id/versions
 POST /skill-sources
@@ -648,6 +649,7 @@ POST /runtime-images/{id}/adopt-local
 POST /runtime-images/{id}/detect-local
 POST /runtime-images/{id}/official-digest
 POST /shared-assets/{id}/archive
+POST /shared-assets/{id}/promote
 POST /shared-assets/{id}/restore
 POST /shared-assets/{id}/versions
 POST /skill-sources

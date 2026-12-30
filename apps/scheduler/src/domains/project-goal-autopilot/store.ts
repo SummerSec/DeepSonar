@@ -177,6 +177,7 @@ export interface ProjectAutopilotSnapshot {
   waitingHumanJobIds: string[];
   latestHumanReplyAt: string | null;
   latestAssetVersionAt: string | null;
+  reusableAssetVersionDigest?: string | null;
   stateFingerprint: string | null;
   lastDecisionAtMs: number | null;
 }
@@ -604,11 +605,20 @@ export async function readProjectAutopilotSnapshot(
       FROM human_messages hm
       JOIN canvases c ON c.id = hm.canvas_id
       WHERE c.project_id = ${projectId}::uuid`,
-    db<{ latest_at: string | Date | null }[]>`
-      SELECT MAX(v.created_at) AS latest_at
+    db<{ latest_at: string | Date | null; version_digest: string | null }[]>`
+      SELECT
+        MAX(v.created_at) AS latest_at,
+        CASE
+          WHEN COUNT(*) > 0
+          THEN encode(sha256(convert_to(string_agg(v.id::text, ',' ORDER BY v.id), 'UTF8')), 'hex')
+          ELSE NULL
+        END AS version_digest
       FROM shared_asset_versions v
-      JOIN shared_assets a ON a.id = v.asset_id
-      WHERE a.project_id = ${projectId}::uuid AND a.status = 'active'`,
+      JOIN shared_assets a ON a.id = v.asset_id AND v.version = a.current_version
+      WHERE a.project_id = ${projectId}::uuid
+        AND a.scope_type = 'project'
+        AND a.lifecycle = 'project_reusable'
+        AND a.status = 'active'`,
   ]);
 
   const currentRound = rounds[0] ?? null;
@@ -717,6 +727,7 @@ export async function readProjectAutopilotSnapshot(
   const latestAssetVersionAt = latestAssetRow[0]?.latest_at
     ? new Date(latestAssetRow[0].latest_at).toISOString()
     : null;
+  const reusableAssetVersionDigest = latestAssetRow[0]?.version_digest ?? null;
 
   const stateFingerprint = currentRound
     ? computeProjectStateFingerprint({
@@ -734,6 +745,7 @@ export async function readProjectAutopilotSnapshot(
         latestGoalMessageId,
         latestGoalMessageAt,
         latestAssetVersionAt,
+        reusableAssetVersionDigest,
         platformBlockerCode: platformBlocker.active ? platformBlocker.cause_code : null,
       })
     : null;
@@ -773,6 +785,7 @@ export async function readProjectAutopilotSnapshot(
     waitingHumanJobIds,
     latestHumanReplyAt,
     latestAssetVersionAt,
+    reusableAssetVersionDigest,
     stateFingerprint,
     lastDecisionAtMs,
   };

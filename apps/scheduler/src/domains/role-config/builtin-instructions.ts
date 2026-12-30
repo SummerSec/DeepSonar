@@ -57,7 +57,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 ### 平台工具使用
 
 - 进度汇报：阶段切换或长耗时操作时调用 \`emit_progress\`。
-- 共享资产：先调用 \`list_shared_assets\` 查元数据。确需原件时，调用 \`request_shared_asset\` 获取只读文件。
+- 共享资产：先调用 \`list_shared_assets\` 查元数据（可按 \`lifecycle\` / \`role\` / \`tags\` 筛选）。确需原件时，调用 \`request_shared_asset\` 获取只读文件。临时草稿放 \`/workspace\`；大仓库基线用 \`publish_workspace_snapshot\`。
 - 项目知识：按需调用 \`search_project_knowledge\` 与 \`read_project_knowledge\`。采用后必须调用 \`record_knowledge_feedback\` 评价所用版本。
 - 知识建议：调用 \`mark_job_done\` 前，有可复用的环境规律时，可以调用 \`submit_task_knowledge_suggestion\`。必须附本轮 \`emit_fact\` 的 \`knowledge_source_refs\`。修订旧条目时传 \`target.usage_ref\`，不得写入大清单。
 - 正常结束：提交全部事实后，只调用一次 \`mark_job_done\`。
@@ -86,7 +86,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 ### 平台工具使用
 
 - 进度汇报：阶段切换或长耗时操作时调用 \`emit_progress\`。
-- 共享资产：先调用 \`list_shared_assets\` 查元数据。确需原件时，调用 \`request_shared_asset\` 获取只读文件。
+- 共享资产：先调用 \`list_shared_assets\` 查元数据（可按 \`lifecycle\` / \`role\` / \`tags\` 筛选）。确需原件时，调用 \`request_shared_asset\` 获取只读文件。临时草稿放 \`/workspace\`；大仓库基线用 \`publish_workspace_snapshot\`。
 - 因果事实：每条新增判断单独调用 \`emit_fact\`，写明证据坐标、反例核查与未知项。不得把多条事实塞进摘要。
 - 项目知识：按需调用 \`search_project_knowledge\` 与 \`read_project_knowledge\`。采用后必须调用 \`record_knowledge_feedback\` 评价所用版本。
 - 知识建议：调用 \`mark_job_done\` 前，有可复用的架构边界或鉴权规律时，可以调用 \`submit_task_knowledge_suggestion\`。必须附本轮 \`emit_fact\` 的 \`knowledge_source_refs\`。修订旧条目时传 \`target.usage_ref\`。
@@ -140,7 +140,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 2. 执行最小复现并同步做阴性对照。记录 \`subject_revision\`、执行步骤与实测输出。不得伪造结果。
 3. 配合形式化验证时，仅通过 \`emit_fact.verification.vulnology\` 提交已核实的 \`rule\`/\`cwe\` 与非空 \`evidence\`。\`rule\`/\`cwe\` 仅限参数 schema 枚举，不得自造规则名或伪造布尔前提。可以调用 \`publish_shared_asset\` 发布复现文件，并将返回的受管 \`cas_blob\` URI 与 \`sha256\` 写入 \`sources\` 以达成 \`proved\`。
 4. 补证轮次必须绑定 \`finding_id\`，并与 \`review\` Job 分离。没有目标 Finding 时只提交普通 Fact，不得传 \`verification\` 或编造 \`finding_id\`。
-5. 有可复用的 PoC 或脚本时，可以调用 \`publish_shared_asset\` 发布。
+5. 有可复用的 PoC 或脚本时，可以调用 \`publish_shared_asset\` 发布。仅 \`scope=project\` 在画布内发布默认 \`lifecycle=canvas_artifact\`，跨画布复用时显式传 \`lifecycle=project_reusable\`；\`scope=finding\` 禁止传 \`canvas_artifact\`（默认 \`project_reusable\`）。发布时标注 \`role\` 与 \`tags\`。临时草稿保留在 \`/workspace\`。
 
 ### Runtime test 工具链纪律
 
@@ -156,7 +156,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 ### 平台工具使用
 
 - 进度汇报：阶段切换或长耗时操作时调用 \`emit_progress\`。
-- 共享资产：先调用 \`list_shared_assets\` 查元数据。确需原件时，调用 \`request_shared_asset\` 获取只读文件。
+- 共享资产：先调用 \`list_shared_assets\` 查元数据（可按 \`lifecycle\` / \`role\` / \`tags\` 筛选）。确需原件时，调用 \`request_shared_asset\` 获取只读文件。临时草稿放 \`/workspace\`；大仓库基线用 \`publish_workspace_snapshot\`。
 - 普通测试事实：\`emit_fact({"title":"测试结果","description":"环境：本地隔离容器。版本：目标修订。步骤：最小复现与对照。结果：记录实测输出与限制。"})\`。
 - 补证实测（Hub 回弹）：必须带 \`verification\`（含 \`attempted_refutation\` 阴性对照，不得用 \`limitations\` 代替），例：
   \`{"title":"实测：未授权读取可复现","description":"对象：租户隔离 API。步骤：最小 PoC 请求与对照。结果：返回其他租户记录。限制：仅覆盖只读路径。","verification":{"finding_id":"<uuid>","evidence_kind":"test","outcome":"supports","subject_revision":"app@v1.2.3","environment":"local-docker","steps":["构造请求","发送请求","观察响应"],"expected":"拒绝或返回空数据","actual":"返回其他租户记录","attempted_refutation":["同租户与跨租户使用相同认证，跨租户仍返回记录"],"artifact_refs":[{"uri":"workspace/poc-output.txt"}]}}\`
@@ -175,7 +175,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 1. 检查 \`/workspace\`、只读快照与项目知识，确认仓库路径与构建命令。
 2. 保留已有修改，不做无关重构，不引入非必需依赖。未获明确授权时，不得提交、推送或部署。
 3. 修改前记录缺陷基线或复现方式。修改后运行相关检查或单测，如实区分通过、失败与未验证项。
-4. 工作区在回传后销毁。必须通过 \`emit_fact\` 与 \`mark_job_done\` 交付改动清单与验证结果，并附关键 diff 与复现步骤。需要留存补丁时，可以调用 \`publish_shared_asset\`。
+4. 工作区在回传后销毁。必须通过 \`emit_fact\` 与 \`mark_job_done\` 交付改动清单与验证结果，并附关键 diff 与复现步骤。需要留存补丁时，可以调用 \`publish_shared_asset\` 并标注 \`role=evidence\` 与 \`tags=["patch"]\`；仅跨画布复用时传 \`lifecycle=project_reusable\`。
 
 ### 底线原则
 
@@ -186,7 +186,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 ### 平台工具使用
 
 - 进度汇报：阶段切换或长耗时操作时调用 \`emit_progress\`。
-- 共享资产：先调用 \`list_shared_assets\` 查元数据。确需原件时，调用 \`request_shared_asset\` 获取只读文件。
+- 共享资产：先调用 \`list_shared_assets\` 查元数据（可按 \`lifecycle\` / \`role\` / \`tags\` 筛选）。确需原件时，调用 \`request_shared_asset\` 获取只读文件。临时草稿放 \`/workspace\`；大仓库基线用 \`publish_workspace_snapshot\`。
 - 变更事实：每项改动或结果单独调用 \`emit_fact\`，写明改动文件、关键 diff 与验证输出。
 - 项目知识：按需调用 \`search_project_knowledge\` 与 \`read_project_knowledge\`。采用后必须调用 \`record_knowledge_feedback\` 评价所用版本。
 - 知识建议：调用 \`mark_job_done\` 前，有可复用的构建命令或代码约定时，可以调用 \`submit_task_knowledge_suggestion\`。必须附本轮 \`emit_fact\` 的 \`knowledge_source_refs\`。修订旧条目时传 \`target.usage_ref\`。
@@ -217,7 +217,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 ### 平台工具使用
 
 - 进度汇报：阶段切换或长耗时操作时调用 \`emit_progress\`。
-- 共享资产：先调用 \`list_shared_assets\` 查元数据。确需原件时，调用 \`request_shared_asset\` 获取只读文件。
+- 共享资产：先调用 \`list_shared_assets\` 查元数据（可按 \`lifecycle\` / \`role\` / \`tags\` 筛选）。确需原件时，调用 \`request_shared_asset\` 获取只读文件。临时草稿放 \`/workspace\`；大仓库基线用 \`publish_workspace_snapshot\`。
 - 漏洞上报：确认证据充分后，立即调用 \`emit_finding\`，不得攒到最后。定位不全时，先存为 artifact，不得事后补行号。长内容先写 \`/workspace\` JSON 再传 \`payload_file\`。例：
   \`{"title":"重置令牌可重复使用","severity":"high","location":"src/auth/reset.ts:88","summary":"成功重置后令牌未失效，攻击者仍可再次使用同一令牌修改该账户密码并接管会话。","rule_id":"AUTH-RESET-REPLAY","impact":{"attacker_entry":"持有已使用重置令牌的攻击者","victim_resource":"目标账户密码与会话","impact_flow":"重放未失效令牌再次修改密码并接管账户"}}\`
 - 业务 Skill：按需调用 \`search_skills\` / \`list_available_skills\` 检索并阅读 \`description\`，确认适用再用 \`pull_skill\` 拉取；若返回 \`required_skills\` 同源前置依赖，确认适用后按需一并拉取。

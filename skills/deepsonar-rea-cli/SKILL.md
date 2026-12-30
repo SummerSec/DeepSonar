@@ -55,7 +55,7 @@ rea inspect-analysis-view /workspace/analysis/view.json --json > /workspace/anal
 
 打包与脱敏脚本示例见 [归档与上报脚本示例](references/archive-snippet.md)。生成 `evidence/publish.json` 与 `evidence/fact.json` 后，按强制注入的 `deepsonar-control` Skill，使用当前 Job 的 `DEEPSONAR_API_BASE_URL`、短期 token 与新 `Idempotency-Key`：
 
-1. POST `/operations/publish_shared_asset`，JSON body 为 `evidence/publish.json`；确认 `accepted: true`。
+1. POST `/operations/publish_shared_asset`，JSON body 为 `evidence/publish.json`（推荐传 `role: "evidence"` 与 `tags`，默认 `lifecycle: "canvas_artifact"`，跨画布长期复用时再显式设为 `project_reusable`）；确认 `accepted: true`。
 2. POST `/operations/emit_fact`，JSON body 为 `evidence/fact.json`；确认 `accepted: true`，失败读 `RepairFeedback`，不得换控制通道。
 3. Host 按同一项目、Job 与活动 Attempt 校验已归档 CAS 内容摘要及冻结镜像、能力与预算，生成 claim/evidence 均为 `unknown` 的 Fact/Artifact；这证明归档完整性与归属，不证明 agent-reported 输出真实执行，更不证明漏洞成立。独立 Verify 另行取证。
 

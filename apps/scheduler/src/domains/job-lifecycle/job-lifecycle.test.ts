@@ -591,3 +591,14 @@ test("#1950 schema trigger, finalizeJob lease clearing/audit, and reaper canvas_
     /UPDATE canvas_nodes SET status = 'failed', updated_at = now\(\)\s+WHERE job_id = \$\{jobId\} AND node_type = ANY\(\$\{\["job", "intent", "report"\]\}\)\s+AND status NOT IN \('succeeded', 'cancelled'\)/,
   );
 });
+
+test("lockCanvasForConvergence uses FOR NO KEY UPDATE to avoid 40P01 with jobs FK checks", () => {
+  const coreSrc = readFileSync(new URL("../../core.ts", import.meta.url), "utf8");
+  const fnStart = coreSrc.indexOf("export async function lockCanvasForConvergence(");
+  assert.ok(fnStart >= 0, "lockCanvasForConvergence must exist in core.ts");
+  const fnEnd = coreSrc.indexOf("\n}", fnStart);
+  assert.ok(fnEnd > fnStart);
+  const fnBody = coreSrc.slice(fnStart, fnEnd + 2);
+  assert.match(fnBody, /SELECT id FROM canvases WHERE id = \$\{canvasId\} FOR NO KEY UPDATE/);
+  assert.doesNotMatch(fnBody, /FOR UPDATE\b/);
+});

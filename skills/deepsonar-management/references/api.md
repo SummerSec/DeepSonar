@@ -141,20 +141,21 @@ CLI 快捷命令：`goal get <projectId>`、`goal set <projectId> --goal <文本
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET / POST | /projects/:id/shared-assets | assets:read / assets:write | 项目目录；GET 支持 `query/limit/offset/label`（可重复 `key=value` 业务标签过滤），POST 为原始字节并要求 `x-asset-key` |
+| GET / POST | /projects/:id/shared-assets | assets:read / assets:write | 项目目录；GET 支持 `query/limit/offset/label`（可重复 `key=value` 业务标签过滤）与 `lifecycle/artifact_role/domain_tag/source_canvas_id`，POST 为原始字节并要求 `x-asset-key`，可选 `x-asset-lifecycle/x-asset-role/x-asset-tags/x-asset-source-canvas-id` |
 | GET / PATCH | /projects/:id/shared-assets/policy | assets:read / assets:write | 读取或设置 `{platform_enabled, retention_enabled?, retention_days?}`（默认开启 90 天可恢复归档，项目可显式关闭；响应另含只读 `retention_action: "archive"`），读写结果的 `revision` 均为整数，未设置时为 `0` |
 | POST | /projects/:id/shared-assets/retention/sweep | assets:write | 项目级保留策略扫描（按整项资产全部版本统一判定，新版仍活跃/使用时不归档，且保护引用/附件/5 种活跃状态 Job 资产）；默认 `{dry_run: true}` 只读预演，`dry_run: false` 仅执行可恢复归档并记审计，不执行物理 Blob 删除 |
-| GET / POST | /findings/:id/shared-assets | assets:read / assets:write | Finding 工作包；GET 支持 `query/limit/offset/label`，服务端校验 Finding 归属项目 |
-| GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset/label` |
+| GET / POST | /findings/:id/shared-assets | assets:read / assets:write | Finding 工作包；GET 支持 `query/limit/offset/label/lifecycle/artifact_role/domain_tag/source_canvas_id`，服务端校验 Finding 归属项目；POST 禁止 `X-Asset-Lifecycle: canvas_artifact` |
+| GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset/label/lifecycle/artifact_role/domain_tag/source_canvas_id` |
 | POST | /platform/shared-assets/reclassify | assets:manage + admin actor | 管理员显式预览或唤醒全局共享资产规则补算；请求体支持 `{dry_run?}`（`dry_run: true` 只读返回全局 `pending` 且不触发调度；默认 `false` 唤醒后台全局补算并记入全局范围审计，保留人工更正与历史版本） |
 | GET | /shared-assets/:id/content | assets:read | 只下载活跃资产当前版，先核对长度与 SHA-256。项目限定主体读取平台资产需要启用平台策略。响应头 `X-Shared-Asset-Version-Id` 标明版本 |
 | GET | /shared-assets/:id/preview | assets:read | 同下载资格与完整性校验。按 UTF-8 字符边界截断，二进制或非法文本不作文本预览 |
 | GET | /shared-assets/:id | assets:read | 读取当前版文件信息和分类依据，不加载正文。`classification.pending` 表示待补算，期间保留此前的观察与人工值且建议列表为空；`observations.format` 与 `observations.evidence` 采用共享枚举（含 `yaml`、`macos_app_plist`、`conflict` 等），建议不等于人工确认 |
-| PATCH | /shared-assets/:id | assets:read + assets:write | 编辑正文和说明，更新与审计原子提交。平台文件的各项更新另查管理员身份 |
+| PATCH | /shared-assets/:id | assets:read + assets:write | 编辑正文、摘要、标签、生命周期（仅限 `project` 资产提升至 `project_reusable`）、工件角色与领域标签，更新与审计原子提交。平台文件的各项更新另查管理员身份 |
 | PATCH | /shared-assets/:id/classification | assets:read + assets:write | 只更正当前版本分类 |
 | POST | /shared-assets/:id/versions | assets:read + assets:write | 上传新版本，保留当前路径和提交时的最新说明 |
 | DELETE | /shared-assets/:id | assets:write | 现要求必传 `X-Expected-Version-Id`（已确认的 `version_id`）。旧页面、独立客户端或滚动更新期间缺头及格式错误返回 `400` 且不修改资产、不写删除审计；服务端严禁自动重取最新版代删，调用方须刷新或升级后再带确认的 `version_id` 提交。正文换版后旧确认返回 `409 asset_version_conflict`，须重新核对并确认。隔离时拒绝。无历史引用时删除元数据，有引用时归档。平台资产另需管理员权限 |
 | POST | /shared-assets/:id/archive | assets:write | 保留原引用和版本，拒绝归档隔离资产。平台资产另需管理员权限 |
+| POST | /shared-assets/:id/promote | assets:read + assets:write | 将 `canvas_artifact` 画布工件提升为 `project_reusable` 项目可复用共享资产并写入 `shared_asset.promote` 持久审计；拒绝平台资产、`finding` 作用域资产、已归档资产与隔离资产 |
 | POST | /shared-assets/:id/restore | assets:write | 恢复处于 `archived` 状态的共享资产为 `active`（记录 `restored_at` 并按当前 `retention_days` 重新计算保留窗口，不伪造预览/下载访问记录；核对数据库资产元数据、归档状态与同作用域活动逻辑键冲突，同事务写审计；不读取或哈希对象正文，原件完整性在 preview/content 读取时校验）。平台资产另需管理员权限 |
 
 人用目录中，`domains`、`kinds`、`platforms` 可重复传入[枚举值](../../../packages/shared-types/src/asset-classification.ts)。同一维度任一命中即可，不同维度和关键词同时约束结果。`unclassified` 取一个维度名，不能同时指定该维度值。列表返回 `counts`（含 `exact`、`suggested`、`pending` 与分项）、有效分类、`classification.suggestions` 和修订，当前版详情另给判断依据和更正集合。旧规则待补算期间停用旧建议并保留人工值。默认精确匹配不计建议。指定具体分类后可传 `match=suggested`，只列需要建议才能命中的文件。仅有建议的维度仍属未确定。
@@ -166,9 +167,9 @@ CLI 快捷命令：`goal get <projectId>`、`goal set <projectId> --goal <文本
 - 同一文件上传新版本用 `application/octet-stream`，必传 `X-Expected-Version`，可传 `X-Asset-Content-Type`。不传路径或归属。遇到 `409` 先核对当前版本和修订，禁止自动覆盖。
 
 Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻结的 `list_shared_assets` / `request_shared_asset` / `publish_shared_asset`（通过 Job-scoped Control API `/control/v1/jobs/:jobId/operations/:operationId`）：
-- `list_shared_assets` 支持 `scope/prefix/query/labels/domains/kinds/platforms/unclassified/match/prefer/sort(relevance|key|newest)/limit/offset/cursor`，每页实时重验当前权限与项目平台开关并按确定性五级规则排序，投影 `summary/updated_at/delivered/candidate_count/delivered_count`，严格区分 `delivered` 与未交付候选（**仅本 Attempt 已确认交付条目返回 `read_path` / `mount_path`**，未交付候选不含可读路径，实时过滤已撤权/隔离/归档/禁用平台策略的候选且不披露隔离状态）。
+- `list_shared_assets` 支持 `scope/prefix/query/labels/lifecycle/role/tags/domains/kinds/platforms/unclassified/match/prefer/sort(relevance|key|newest)/limit/offset/cursor`，每页实时重验当前权限与项目平台开关并按确定性五级规则排序，投影 `summary/updated_at/delivered/candidate_count/delivered_count`，严格区分 `delivered` 与未交付候选（**仅本 Attempt 已确认交付条目返回 `read_path` / `mount_path`**，未交付候选不含可读路径，实时过滤已撤权/隔离/归档/禁用平台策略的候选且不披露隔离状态）。
 - `request_shared_asset` 仅普通 Worker 角色（`role_kind=role`）可用（Hub/Verify/Report/隔离作业一律拒绝）；接收严格 `{version_id, content_sha256, reason?}` 与 UUID `Idempotency-Key`，经 `job_attempt_effects`（`effect_kind='shared_asset_deliver'`，`replay_policy='never'`）登记额度并原子硬链接发布到受管卷 `published/` 只读子树；可修正错误走 `RepairFeedback` 同会话闭环，`effect_pending`/`unknown` 仅允许 `GET /control/v1/jobs/:jobId/operations/request_shared_asset?receipt_key=<uuid>` 只读对账、严禁自动重放。
-- `publish_shared_asset` 支持可选 `summary` 且只能发布普通 `/workspace` 正则文件到 project 或当前绑定 Finding，不能写 platform。
+- `publish_shared_asset` 支持可选 `summary`、`labels`、`lifecycle`（`canvas_artifact`/`project_reusable`；仅 `scope=project` 在画布内发布默认 `canvas_artifact`，`scope=finding` 禁止 `canvas_artifact` 且默认 `project_reusable`）、`role`（工件角色，默认 `other`）与 `tags`（开放领域/环境标签，最多 16 个，自动继承画布环境与镜像标签），且只能发布普通 `/workspace` 正则文件到 project 或当前绑定 Finding，不能写 platform。
 - `mark_job_done.report_citations` 仅接受本 Attempt 在 `job_attempt_effects` 中已确认交付（`status='settled'` 且 `outcome='delivered'`）的共享资产版本，未交付候选不得冒充本次已读原件。
 
 ### Canvas 工作区快照（#1512 / #2016）

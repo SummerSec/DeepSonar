@@ -196,8 +196,8 @@ export const AGENT_OPERATION_NEXT_ACTION_NOTES: Readonly<Record<string, Operatio
         : "注意：授权目录含未分类历史资产，建议优先无过滤分页或按多词 query / prefer.keywords 检索，避免精确 domains/kinds/platforms 过滤漏检。")
       : "";
     const base = canRequest
-      ? "已交付条目（delivered=true）可直接读取 read_path；未交付条目如需原件，成对复制 version_id 与 content_sha256 并携带新 UUID Idempotency-Key 调用 request_shared_asset。"
-      : "已获取冻结共享资产目录；仅可读取已交付条目的 read_path，当前未授权按需补取，按现有信息继续任务。";
+      ? "已交付条目（delivered=true）可直接读取 read_path；可按 lifecycle/role/tags 筛选；未交付条目如需原件，成对复制 version_id 与 content_sha256 并携带新 UUID Idempotency-Key 调用 request_shared_asset。"
+      : "已获取冻结共享资产目录；可按 lifecycle/role/tags 筛选，仅可读取已交付条目的 read_path，当前未授权按需补取，按现有信息继续任务。";
     return unclassifiedHint ? `${base}${unclassifiedHint}` : base;
   },
   request_shared_asset: (ctx) => {
@@ -239,8 +239,17 @@ export const AGENT_OPERATION_NEXT_ACTION_NOTES: Readonly<Record<string, Operatio
       : "已获取覆盖前沿状态；优先推进尚未覆盖的分析范围并收集可核查证据。",
   upsert_coverage_items: (ctx) =>
     `覆盖前沿已更新（不替代独立 Verify 与完成门）；继续推进剩余范围并按需提交 emit_fact / emit_finding，${doneHint(ctx)}`,
-  publish_shared_asset: (ctx) =>
-    `共享资产发布提案已接纳；继续执行剩余检查，${doneHint(ctx)}`,
+  publish_shared_asset: (ctx) => {
+    const lifecycle = ctx.body.lifecycle === "project_reusable"
+      ? "project_reusable"
+      : ctx.body.lifecycle === "canvas_artifact"
+        ? "canvas_artifact"
+        : null;
+    const lifecycleNote = lifecycle
+      ? `（lifecycle=${lifecycle}）`
+      : "（仅 scope=project 且画布内发布默认 lifecycle=canvas_artifact；finding 与 platform 恒为 project_reusable）";
+    return `共享资产发布提案已接纳${lifecycleNote}；继续执行剩余检查，${doneHint(ctx)}`;
+  },
   list_workspace_snapshots: (ctx) =>
     `已读取当前画布活跃工作区快照摘要（仅作只读工作上下文，不构成 Fact/Finding）；可将其 snapshot_id / content_sha256 用于 Hub 派发冻结挂载，${doneHint(ctx)}`,
   publish_workspace_snapshot: (ctx) =>

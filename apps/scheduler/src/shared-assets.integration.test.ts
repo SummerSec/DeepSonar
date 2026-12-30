@@ -301,17 +301,30 @@ if (!testDatabaseUrl) {
         assert.equal("content" in detail || "blob_uri" in detail, false);
         assert.equal(detail.classification.observations.evidence, "openapi");
         assert.equal(detail.version_id, file.version_id);
+        type HydratedAssetRow = {
+          version_id: string;
+          classification: { domains: string[]; platforms: string[]; suggestions: { kinds: string[] } };
+          initial_delivery: boolean;
+          delivery_mode: string;
+          selection_reason: string;
+        };
         const snapshot = async () => {
           const result = await coreModule.createJob({ projectId, canvasId, type: "audit", payload: {} });
           assert.ok(result.job);
-          const [row] = await sql`SELECT agent_snapshot_json->'shared_assets' AS files,
+          const [row] = await sql`SELECT agent_snapshot_json,
             agent_snapshot_json->>'shared_assets_revision' AS revision FROM jobs WHERE id=${result.job.id as string}`;
-          assert.ok(row.revision && row.files.some((r: { version_id: string }) => r.version_id === file.version_id));
-          assert.ok(row.files.every((r: object) => !("blob_uri" in r) && "classification" in r && "initial_delivery" in r));
-          return { jobId: result.job.id as string, files: row.files, revision: row.revision };
+          const files = (await sharedModule.hydrateSnapshotSharedAssets(
+            sql,
+            projectId,
+            row.agent_snapshot_json as Record<string, unknown>,
+          )) as unknown as HydratedAssetRow[];
+          assert.ok(row.revision && files.some((r) => r.version_id === file.version_id));
+          assert.ok(files.every((r) => !("blob_uri" in r) && "classification" in r && "initial_delivery" in r));
+          return { jobId: result.job.id as string, files, revision: row.revision };
         };
         const beforeChanges = await snapshot();
-        const beforeFileEntry = beforeChanges.files.find((r: { version_id: string }) => r.version_id === file.version_id);
+        const beforeFileEntry = beforeChanges.files.find((r) => r.version_id === file.version_id);
+        assert.ok(beforeFileEntry);
         assert.deepEqual(beforeFileEntry.classification.domains, []);
         assert.deepEqual(beforeFileEntry.classification.suggestions.kinds, ["api"]);
         // 阶段 C 正式语义：默认未传 shared_asset_inputs 的普通作业采用零初始挂载 + 按需 request_shared_asset 补取。
@@ -340,13 +353,19 @@ if (!testDatabaseUrl) {
         await sql`UPDATE shared_asset_version_classifications SET rule_revision=0 WHERE version_id=${sample.version_id}`;
         await backfill();
         // 阶段 B：历史已创建作业的冻结快照与修订保持不可变；新建作业冻结最新有效分类与新修订。
-        const [reReadOld] = await sql`SELECT agent_snapshot_json->'shared_assets' AS files,
+        const [reReadOld] = await sql`SELECT agent_snapshot_json,
           agent_snapshot_json->>'shared_assets_revision' AS revision FROM jobs WHERE id=${beforeChanges.jobId}`;
-        assert.deepEqual({ files: reReadOld.files, revision: reReadOld.revision },
+        const reReadOldFiles = await sharedModule.hydrateSnapshotSharedAssets(
+          sql,
+          projectId,
+          reReadOld.agent_snapshot_json as Record<string, unknown>,
+        );
+        assert.deepEqual({ files: reReadOldFiles, revision: reReadOld.revision },
           { files: beforeChanges.files, revision: beforeChanges.revision });
         const afterChanges = await snapshot();
         assert.notEqual(afterChanges.revision, beforeChanges.revision);
-        const afterFileEntry = afterChanges.files.find((r: { version_id: string }) => r.version_id === file.version_id);
+        const afterFileEntry = afterChanges.files.find((r) => r.version_id === file.version_id);
+        assert.ok(afterFileEntry);
         assert.deepEqual(afterFileEntry.classification.domains, ["mobile", "web"]);
         assert.deepEqual(afterFileEntry.classification.platforms, ["ios"]);
         assert.equal((await filter("domains=web&kinds=document")).json().items.length, 0);

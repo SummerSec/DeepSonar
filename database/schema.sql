@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 116);
+INSERT INTO schema_meta (id, version) VALUES ('global', 117);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1181,6 +1181,10 @@ CREATE TABLE shared_assets (
   origin text NOT NULL,
   immutable boolean NOT NULL DEFAULT true,
   labels_json jsonb NOT NULL DEFAULT '{}',
+  lifecycle text NOT NULL DEFAULT 'project_reusable',
+  source_canvas_id text REFERENCES canvases(id) ON DELETE SET NULL,
+  artifact_role text NOT NULL DEFAULT 'other',
+  domain_tags_json jsonb NOT NULL DEFAULT '[]',
   status text NOT NULL DEFAULT 'active',
   created_by text,
   created_by_job_id uuid REFERENCES jobs(id) ON DELETE SET NULL,
@@ -1191,6 +1195,13 @@ CREATE TABLE shared_assets (
   CONSTRAINT shared_assets_scope_check CHECK (scope_type IN ('platform','project','finding')),
   CONSTRAINT shared_assets_origin_check CHECK (origin IN ('human','agent','system')),
   CONSTRAINT shared_assets_status_check CHECK (status IN ('active','archived','quarantined')),
+  CONSTRAINT shared_assets_lifecycle_check CHECK (lifecycle IN ('project_reusable','canvas_artifact')),
+  CONSTRAINT shared_assets_artifact_role_check CHECK (artifact_role IN ('target','spec','harness','config','evidence','other')),
+  CONSTRAINT shared_assets_domain_tags_check CHECK (jsonb_typeof(domain_tags_json) = 'array'),
+  CONSTRAINT shared_assets_scope_lifecycle_check CHECK (
+    (scope_type = 'project' OR lifecycle = 'project_reusable')
+    AND (scope_type <> 'platform' OR source_canvas_id IS NULL)
+  ),
   CONSTRAINT shared_assets_key_check CHECK (
     char_length(logical_key) BETWEEN 1 AND 240
     AND logical_key !~ '(^/|\\\\|(^|/)\.\.(/|$)|(^|/)\.(/|$)|[[:cntrl:]])'
@@ -1214,6 +1225,12 @@ CREATE INDEX shared_assets_platform_active_idx
   ON shared_assets (status, created_at DESC, id DESC) WHERE scope_type = 'platform';
 CREATE INDEX shared_assets_project_active_idx
   ON shared_assets (project_id, status, created_at DESC, id DESC) WHERE scope_type = 'project';
+CREATE INDEX shared_assets_project_lifecycle_idx
+  ON shared_assets (project_id, lifecycle, status, created_at DESC) WHERE scope_type = 'project';
+CREATE INDEX shared_assets_source_canvas_idx
+  ON shared_assets (source_canvas_id, status) WHERE source_canvas_id IS NOT NULL;
+CREATE INDEX shared_assets_domain_tags_gin_idx
+  ON shared_assets USING gin (domain_tags_json);
 CREATE INDEX shared_assets_finding_active_idx
   ON shared_assets (project_id, finding_id, status, created_at DESC, id DESC) WHERE scope_type = 'finding';
 CREATE INDEX shared_assets_logical_key_trgm ON shared_assets USING gin (logical_key gin_trgm_ops);
@@ -1377,6 +1394,19 @@ CREATE TABLE job_shared_asset_versions (
   )
 );
 CREATE INDEX job_shared_asset_versions_version_idx ON job_shared_asset_versions (version_id);
+
+-- 内容寻址共享冻结目录表（#2013）：按 (project_id, selection_revision) 外置存储候选目录，
+-- jobs.agent_snapshot_json 仅保留必需交付项、引用键与摘要，消除每作业内联大数组引发的 TOAST 膨胀。
+CREATE TABLE shared_asset_frozen_catalogs (
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  selection_revision text NOT NULL,
+  item_count integer NOT NULL CHECK (item_count >= 0),
+  items_json jsonb NOT NULL CHECK (jsonb_typeof(items_json) = 'array'),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (project_id, selection_revision)
+);
+CREATE INDEX shared_asset_frozen_catalogs_items_gin_idx
+  ON shared_asset_frozen_catalogs USING gin (items_json jsonb_path_ops);
 
 -- Canvas 级不可变工作区快照（#1512 首切片：仅开放只读 source_baseline）。
 -- 与单文件 shared_assets 解耦：按 (project_id, canvas_id, kind, snapshot_version) 唯一绑定，
