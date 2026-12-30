@@ -29,8 +29,8 @@
 
 **验证与未验证边界**：
 
-- **已核实范围**：官方 `release-1.3.2` BOM、Docker Hub 多架构摘要、GHCR `deepsonar-egress` 多架构索引及构建 [52698888723](https://github.com/SummerSec/DeepSonar/actions/runs/52698888723) 已核实；三份部署 TOML 与四份测试夹具已同步为新 `execd` 与 `deepsonar-egress` 摘要；四份 Compose 文件共 7 处 Server 引用已统一为 `1.3.2`。Linux CI 门禁（`gate-runtime`、`gate-db-core` 等）以 PR `#2005` 最终 head SHA 的 GitHub Actions 结果为准。
-- **未验证范围**：Kubernetes / Kata 实机集群、Windows、Podman 实机、独立双架构纯 IPv4 宿主对照矩阵、携带既有持久化 SQLite 状态的升级与备份恢复、生产部署及真实模型试验均未在本单实测；不得据此推断生产或外部平台已通过验证。
+- **已核实范围**：官方 `release-1.3.2` BOM、Docker Hub 多架构摘要、GHCR `deepsonar-egress` 多架构索引及构建 [52698888723](https://github.com/SummerSec/DeepSonar/actions/runs/52698888723) 已核实；三份部署 TOML 与四份测试夹具已同步为新 `execd` 与 `deepsonar-egress` 摘要；四份 Compose 文件共 7 处 Server 引用已统一为 `1.3.2`。[`platform-upgrade-opensandbox.integration.test.mjs`](../deploy/platform-upgrade-opensandbox.integration.test.mjs) 已新增 `main 1.3.1`（旧 `execd` 与 `egress`）→ `1.3.2` 三项真实锁定镜像 → 分阶段回退 `main 1.3.1` 非空 SQLite 卷用例，并在 `gate-db-core`（`linux/amd64`）执行；Linux CI 门禁以 PR `#2005` 最终 head SHA 的 GitHub Actions 结果为准。
+- **未验证范围**：`linux/arm64` 非空 SQLite 卷升级与回退、独立双架构纯 IPv4 宿主对照矩阵、Kubernetes / Kata 实机集群、Windows、Podman 实机、生产部署及真实模型试验均未在本单实测；`#1693` 保持开放跟踪剩余验收，不得据此推断生产或外部平台已通过验证。
 
 ## Server 1.3.1 升级与 Linux 宿主端口冲突验收（#1645）
 
