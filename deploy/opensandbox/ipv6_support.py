@@ -17,6 +17,8 @@ SERVER = "/app/.venv/bin/opensandbox-server"
 _TAR_BLOCK = 512
 _TAR_EOF = _TAR_BLOCK * 2
 _PUT_ARCHIVE_SHIM_ATTR = "_deepsonar_tar_trim_shim"
+_KILL_EXITED_SHIM_ATTR = "_deepsonar_kill_exited_shim"
+_PODMAN_STOPPED_STATES_RE = re.compile(r"\bis in state (?:exited|stopped|created)\b")
 
 
 def ipv4_only():
@@ -142,6 +144,41 @@ def install_put_archive_shim():
     return True
 
 
+def _is_podman_stopped_kill_conflict(exc):
+    """Match only Podman 409 kill conflicts with an explicit stopped state (#1994)."""
+    message = str(exc).lower()
+    return (
+        getattr(exc, "status_code", None) == 409
+        and "can only kill running containers" in message
+        and bool(_PODMAN_STOPPED_STATES_RE.search(message))
+    )
+
+
+def install_kill_exited_shim():
+    """Wrap docker-py kill once in-process so Podman 409 for stopped containers returns None (#1994)."""
+    try:
+        from docker.api.container import ContainerApiMixin
+        from docker.errors import APIError
+    except ImportError:
+        return False
+    original = getattr(ContainerApiMixin, "kill", None)
+    if original is None or getattr(original, _KILL_EXITED_SHIM_ATTR, False):
+        return False
+
+    @functools.wraps(original)
+    def kill(self, *args, **kwargs):
+        try:
+            return original(self, *args, **kwargs)
+        except APIError as exc:
+            if _is_podman_stopped_kill_conflict(exc):
+                return None
+            raise
+
+    setattr(kill, _KILL_EXITED_SHIM_ATTR, True)
+    ContainerApiMixin.kill = kill
+    return True
+
+
 def prepare_server_config():
     config = CONFIG
     if ipv4_only():
@@ -158,8 +195,9 @@ def prepare_server_config():
 
 
 def launch_server(config):
-    # Run in-process instead of os.execv so the put_archive shim stays active.
+    # Run in-process instead of os.execv so the docker-py shims stay active.
     install_put_archive_shim()
+    install_kill_exited_shim()
     sys.argv = [SERVER, "--config", str(config)]
     runpy.run_path(SERVER, run_name="__main__")
 
