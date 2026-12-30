@@ -1529,6 +1529,24 @@ test("#1920 reconcileTerminatedTrafficCaptureSessions, countStaleActiveTrafficCa
   const reaperQuery = queries.find((q) => q.sql.includes("UPDATE traffic_capture_sessions AS s"))!;
   assert.equal(reaperQuery.values[0], "incomplete");
   assert.equal(reaperQuery.values[1], "reaper_terminated");
+  assert.ok(!reaperQuery.sql.includes("interval '1 second'"));
+  assert.ok(!reaperQuery.sql.includes("NOT (s.attempt_id = ANY("));
+
+  // #2019 reaper periodic sweep grace window & draining attempt exclusions
+  queries.length = 0;
+  await reconcileTerminatedTrafficCaptureSessions(makeDb([]), {
+    reason: "reaper",
+    minTerminatedAgeSec: 90,
+    excludeAttemptIds: ["att-draining-1", "att-draining-1"],
+  });
+  const ageFragment = queries.find((q) =>
+    q.sql.includes("COALESCE(a.finished_at, j.finished_at, s.updated_at, s.started_at) <= now() - ("),
+  );
+  assert.ok(ageFragment, "expected minTerminatedAgeSec SQL fragment");
+  assert.equal(ageFragment.values[0], 90);
+  const excludeFragment = queries.find((q) => q.sql.includes("NOT (s.attempt_id = ANY("));
+  assert.ok(excludeFragment, "expected excludeAttemptIds SQL fragment");
+  assert.deepEqual(excludeFragment.values[0], ["att-draining-1"]);
 
   // finalizeTrafficCaptureSession 与 recordTrafficCaptureAlert 均仅作用于未关闭会话（ended_at IS NULL）
   queries.length = 0;

@@ -11,6 +11,38 @@ export interface TrafficAlertReasonGroup {
   dropped: number;
 }
 
+const ALERT_CODE_LABELS: Readonly<Record<string, string>> = {
+  reaper_terminated: "任务终止后由清理器补结",
+  boot_reconcile_orphan: "调度器重启后补结",
+  shipper_dropped: "采集传输丢弃记录",
+};
+
+const RECONCILE_SUFFIX_RE = /\s*\(ended_at=[^)]*\)\s*$/u;
+const SHIPPER_DROPPED_FALLBACK_RE = /^sidecar shipper dropped \d+ record\(s\)$/u;
+
+function resolveAlertGroupLabel(session: TrafficCaptureSessionItem): string {
+  const code = (session.alert_code ?? "").trim();
+  if (code === "reaper_terminated" || code === "boot_reconcile_orphan") {
+    return ALERT_CODE_LABELS[code]!;
+  }
+  const rawMessage = (session.alert_message ?? "").trim();
+  const stripped = rawMessage.replace(RECONCILE_SUFFIX_RE, "").trim();
+  if (stripped) {
+    if (stripped === "closed by reaper after job/attempt termination") {
+      return ALERT_CODE_LABELS.reaper_terminated!;
+    }
+    if (stripped === "closed by boot reconcile after job/attempt termination") {
+      return ALERT_CODE_LABELS.boot_reconcile_orphan!;
+    }
+    if (SHIPPER_DROPPED_FALLBACK_RE.test(stripped)) {
+      return ALERT_CODE_LABELS.shipper_dropped!;
+    }
+    return stripped;
+  }
+  if (code && ALERT_CODE_LABELS[code]) return ALERT_CODE_LABELS[code]!;
+  return code || session.status;
+}
+
 export interface TrafficAlertSummary {
   loadedSessionCount: number;
   sampleLimit: number;
@@ -35,7 +67,7 @@ export function summarizeTrafficSessionAlerts(
   for (const session of alertedSessions) {
     const dropped = Math.max(0, Number(session.records_dropped) || 0);
     totalDropped += dropped;
-    const reason = (session.alert_message ?? session.alert_code ?? session.status).trim() || session.status;
+    const reason = resolveAlertGroupLabel(session);
     const current = byReason.get(reason);
     if (current) {
       current.count += 1;

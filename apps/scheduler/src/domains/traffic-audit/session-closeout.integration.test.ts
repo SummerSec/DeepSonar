@@ -288,6 +288,35 @@ if (!testDatabaseUrl) {
       assert.equal(raceRowAfter.status, raceRow.status);
       assert.equal(new Date(String(raceRowAfter.ended_at)).toISOString(), raceEndedAt);
 
+      // 9) #2019 周期扫掠宽限期与排除列表：刚结束或正在排空的会话不被 Reaper 抢关；无宽限期/未排除后可正常补结
+      const recentGrace = await createJobWithAttempt({
+        jobStatus: "succeeded",
+        attemptStatus: "succeeded",
+        attemptFinishedAt: new Date(Date.now() - 10_000).toISOString(),
+      });
+      const drainingOld = await createJobWithAttempt({
+        jobStatus: "succeeded",
+        attemptStatus: "succeeded",
+        attemptFinishedAt: "2026-12-24T05:00:00.000Z",
+      });
+      const skipped = await reconcileTerminatedTrafficCaptureSessions(sql, {
+        reason: "reaper",
+        minTerminatedAgeSec: 90,
+        excludeAttemptIds: [drainingOld.attemptId],
+      });
+      assert.equal(skipped.length, 0);
+      const afterSkipRows = await sql`
+        SELECT attempt_id, status FROM traffic_capture_sessions
+        WHERE attempt_id = ANY(${[recentGrace.attemptId, drainingOld.attemptId]}::uuid[])`;
+      assert.equal(afterSkipRows.length, 2);
+      for (const r of afterSkipRows) assert.equal(r.status, "active");
+
+      const released = await reconcileTerminatedTrafficCaptureSessions(sql, {
+        reason: "reaper",
+        minTerminatedAgeSec: 90,
+      });
+      assert.deepEqual(released.map((s) => s.attempt_id), [drainingOld.attemptId]);
+
       clearTrafficAuditIngestTokensForTests();
     } finally {
       if (endSql) await endSql();

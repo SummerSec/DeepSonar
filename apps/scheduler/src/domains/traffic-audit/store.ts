@@ -359,6 +359,10 @@ export interface ReconcileTrafficCaptureSessionsOptions {
   reason: ReconcileTrafficSessionReason;
   jobIds?: readonly string[];
   attemptIds?: readonly string[];
+  /** 仅无作用域周期扫掠传入：终态距今未满该秒数时跳过，给排空与尾批上报留出宽限期。 */
+  minTerminatedAgeSec?: number;
+  /** 仅无作用域周期扫掠传入：排除当前仍在排空或有在途请求的 Attempt ID。 */
+  excludeAttemptIds?: readonly string[];
 }
 
 export async function recordTrafficCaptureAlert(
@@ -438,6 +442,20 @@ export async function reconcileTerminatedTrafficCaptureSessions(
   }
   if (attemptIds && attemptIds.length > 0) {
     scopeParts.push(db`AND s.attempt_id = ANY(${attemptIds}::uuid[])`);
+  }
+  const minAgeSec = opts.minTerminatedAgeSec !== undefined && Number.isFinite(opts.minTerminatedAgeSec)
+    ? Math.max(0, Math.floor(opts.minTerminatedAgeSec))
+    : 0;
+  if (minAgeSec > 0) {
+    scopeParts.push(
+      db`AND COALESCE(a.finished_at, j.finished_at, s.updated_at, s.started_at) <= now() - (${minAgeSec}::int * interval '1 second')`,
+    );
+  }
+  const excludeAttemptIds = opts.excludeAttemptIds
+    ? [...new Set(opts.excludeAttemptIds.filter(Boolean))]
+    : [];
+  if (excludeAttemptIds.length > 0) {
+    scopeParts.push(db`AND NOT (s.attempt_id = ANY(${excludeAttemptIds}::uuid[]))`);
   }
   const scopeClause = scopeParts.length > 0
     ? scopeParts.reduce((acc, cur) => db`${acc} ${cur}`)
