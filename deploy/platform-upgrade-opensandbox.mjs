@@ -1182,21 +1182,15 @@ async function streamFileIntoDocker({spawn, dockerBinary = 'docker', args, comma
     },
   });
   let streamError = null;
-  let stoppedByStream = false;
   try {
     await pipeline(createReadStream(filePath), hasher, proc.child.stdin);
   } catch (error) {
     streamError = error;
-    if (!proc.isClosed()) {
-      stoppedByStream = true;
-      proc.stop();
-    }
+    proc.stop();
   }
   const exitResult = await proc.exitPromise;
-  if (!stoppedByStream && isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
-  if (streamError && isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
-  if (streamError && !['EPIPE', 'EOF', 'ERR_STREAM_DESTROYED', 'ECONNRESET'].includes(streamError?.code)) throw streamError;
   if (isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
+  if (streamError) throw streamError;
   if (stdoutOverflow) throw new Error('OpenSandbox archive output exceeded limit');
   if (bytes === 0) throw new Error('OpenSandbox backup archive is empty');
   const actualSha256 = hash.digest('hex');

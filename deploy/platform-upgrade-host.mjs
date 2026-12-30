@@ -208,7 +208,8 @@ export function hostAdapter(options = {}) {
   const archiveTimeoutMs = options.archiveTimeoutMs ?? 3_600_000;
   const run = options.run ?? ((args, input, env = commandEnv, allowedStatuses = [0], timeoutMs = 600_000) => {
     const output = spawnSync(dockerBinary, args, { env, input, maxBuffer, timeout: Math.min(timeoutMs, 600_000) });
-    if (output.error || !allowedStatuses.includes(output.status)) throw new Error(`docker ${args[0]} failed (status ${output.status ?? 'unknown'}); inspect local Docker logs`);
+    const allowStdinEarlyClose = input != null && args.includes('pg_restore') && args.includes('--list');
+    if (isRunFailure(output, allowedStatuses, {allowStdinEarlyClose})) throw new Error(runFailureMessage(args, output));
     return allowedStatuses.length > 1 ? {stdout: output.stdout, status: output.status} : output.stdout;
   });
   let boundTarget;

@@ -24,12 +24,12 @@ function redactDiagnostic(text) {
     .slice(0, STDERR_LIMIT);
 }
 
-/**
- * A Docker operation failed only when the child exit status is not allowed.
- * #845: a successful child can still hand Node an EPIPE (`pg_restore --list` stops
- * reading stdin once the TOC is parsed), so `error` alone must never fail a run.
- */
-export const isRunFailure = (result, allowed = [0]) => !allowed.includes(result?.status);
+// 只有 pg_restore --list 读完目录后可以提前关闭标准输入（#845）。
+export function isRunFailure(result, allowed = [0], {allowStdinEarlyClose = false} = {}) {
+  if (!allowed.includes(result?.status)) return true;
+  if (result.error == null) return false;
+  return !(allowStdinEarlyClose && result.status === 0 && result.error.code === 'EPIPE');
+}
 
 /**
  * Failure detail that is safe to log: exit status, signal and error code were
@@ -107,9 +107,8 @@ export function createMaintenanceTransport({
   const spawnImpl = injectedSpawn ?? spawn;
   const run = injectedRun ?? ((args, input, env = commandEnv, allowed = [0], timeoutMs = 600_000) => {
     const result = spawnSync(dockerBinary, args, {input, env, maxBuffer: STDOUT_LIMIT, timeout: Math.min(timeoutMs, 600_000)});
-    // #845: the exit status decides the outcome; EPIPE after a successful child
-    // (podman) must not be reported as a failed upgrade step.
-    if (isRunFailure(result, allowed)) throw new Error(runFailureMessage(args, result));
+    const allowStdinEarlyClose = input != null && args.includes('pg_restore') && args.includes('--list');
+    if (isRunFailure(result, allowed, {allowStdinEarlyClose})) throw new Error(runFailureMessage(args, result));
     return allowed.length > 1 ? {stdout: result.stdout, status: result.status} : result.stdout;
   });
   const dc = (args, input, env = commandEnv) => run([...compose, ...args], input, env);
@@ -254,10 +253,11 @@ export function createMaintenanceTransport({
     const streamWatch = streamVerifiedBackupFile(filePath, {
       expectedHash,
       sink: proc.child.stdin,
-      allowSinkEarlyClose: true,
+      allowSinkEarlyClose: args.includes('--list'),
       signal: abortController.signal,
     }).catch(error => {
-      if (!childFailedFirst) {
+      // 消费方断开时等退出码，保留 pg_restore 自身的失败原因。
+      if (!childFailedFirst && !['EPIPE', 'ECONNRESET'].includes(error?.code)) {
         streamFailedFirst = true;
         proc.stop();
       }
