@@ -45,6 +45,7 @@ import {
   roleNameForJobType,
   type AgentRuntimeSnapshot,
 } from "../role-runtime-snapshot/index.js";
+import { resolvePreparedPlanTasks, runPlanPreflight, type PreflightedPlan } from "./plan-preflight.js";
 import type { EventIngestionTransaction } from "./application.js";
 import {
   assertHubDecisionCanvasReferences,
@@ -111,28 +112,15 @@ export interface EventSideEffectServices {
   jobStatusAtLock?: string;
   attemptId?: string | null;
   eventId?: string;
+  preflightedPlan?: PreflightedPlan;
 }
 
 export interface EventIngestionSideEffectApplication {
-  preflightDeferredSideEffects(
-    tx: EventIngestionTransaction,
-    jobId: string,
-    type: "hub_decision" | "human" | "plan",
-    payload: unknown,
-    services?: EventSideEffectServices,
-  ): Promise<void>;
-  applySideEffects(
-    tx: EventIngestionTransaction,
-    jobId: string,
-    type: string,
-    payload: unknown,
-    services?: EventSideEffectServices,
-  ): Promise<void>;
+  preflightDeferredSideEffects(tx: EventIngestionTransaction, jobId: string, type: "hub_decision" | "human", payload: unknown, services?: EventSideEffectServices): Promise<void>;
+  preflightPlanSideEffects(tx: EventIngestionTransaction, jobId: string, payload: unknown, services?: EventSideEffectServices): Promise<PreflightedPlan | null>;
+  applySideEffects(tx: EventIngestionTransaction, jobId: string, type: string, payload: unknown, services?: EventSideEffectServices): Promise<void>;
   /** Shared Hub Intent materialization seam used by Plan v2 execution. */
-  materializePlanTask(
-    tx: EventIngestionTransaction,
-    input: PlanTaskMaterializationInput,
-  ): Promise<{ created: { id: string }; intentNodeId: string }>;
+  materializePlanTask(tx: EventIngestionTransaction, input: PlanTaskMaterializationInput): Promise<{ created: { id: string }; intentNodeId: string }>;
 }
 
 export type SchedulingPurpose = "manual" | "discovery" | "convergence_evidence" | "verify" | "report";
@@ -955,7 +943,9 @@ export function createEventIngestionSideEffectApplication(
     intent: HubIntent,
     services: EventSideEffectServices,
     duplicateMode: "skip" | "reject" | "allow",
+    options: { intentPathPrefix?: string } = {},
   ): Promise<PreparedHubIntent | null> {
+    const intentPathPrefix = options.intentPathPrefix ?? "intents";
     const {
       canvasId,
       referenceNodes,
@@ -1074,13 +1064,13 @@ export function createEventIngestionSideEffectApplication(
       snapshot = await freezeSnapshotDeviceRequirement(tx, String(job.project_id), canvasId, snapshot);
     } catch (error) {
       if (error instanceof SharedAssetInputValidationError) {
-        throw new ControlInputError("invalid_payload", error.message, "intents");
+        throw new ControlInputError("invalid_payload", error.message, intentPathPrefix);
       }
       if (error instanceof DeviceNotAuthorizedError) {
-        throw new ControlInputError("tool_not_allowed", "画布设备要求尚未获得平台授权，请由管理员核对设备接入配置。", "intents");
+        throw new ControlInputError("tool_not_allowed", "画布设备要求尚未获得平台授权，请由管理员核对设备接入配置。", intentPathPrefix);
       }
       throw classifyHubSnapshotControlError(error, {
-        intentPathPrefix: "intents", allowedImageKeys, allowedAgentClis, allowedProviders, roleName: baseRole,
+        intentPathPrefix, allowedImageKeys, allowedAgentClis, allowedProviders, roleName: baseRole,
       }) ?? error;
     }
     // Read-only preparation shared by Control preflight and final ingestion.
@@ -1098,7 +1088,7 @@ export function createEventIngestionSideEffectApplication(
         "PI_OM_TOTAL_REQUESTS_INVALID", "PI_OM_QUOTA_NOT_PLATFORM_OWNED"].includes(reason)) throw error;
       throw new ControlInputError("pi_om_configuration_invalid",
         "平台 OM 配额配置无法安全冻结；请由平台管理员修复配置，Agent 不得扩大额度。",
-        "intents.pi_extension_ids", { expected: { kind: "platform_owned_om_quota", owner: "platform_administrator", reason } });
+        `${intentPathPrefix}.pi_extension_ids`, { expected: { kind: "platform_owned_om_quota", owner: "platform_administrator", reason } });
     }
     if (intent.goal_review) {
       snapshot = await freezeGoalReviewAssignment(tx, String(job.project_id), canvasId, snapshot, intent.goal_review);
@@ -1281,51 +1271,36 @@ export function createEventIngestionSideEffectApplication(
   async function preparePlanTask(
     tx: EventIngestionTransaction,
     input: PlanTaskMaterializationInput,
-    options: { lockOwner?: boolean } = {},
+    options: { lockOwner?: boolean; intentPathPrefix?: string } = {},
   ) {
+    const intentPathPrefix = options.intentPathPrefix ?? "plan.tasks";
     if (PLAN_FORBIDDEN_WORKER_ROLES.has(input.task.role.trim().toLowerCase())) {
-      throw new ControlInputError(
-        "tool_not_allowed",
-        "Plan task 只能使用普通 Worker role，不能派发 Hub、Verify、Report 或 system Job。",
-        "plan.tasks.role",
-      );
+      throw new ControlInputError("tool_not_allowed", "Plan task 只能使用普通 Worker role，不能派发 Hub、Verify、Report 或 system Job。", `${intentPathPrefix}.role`);
     }
     const [owner] = options.lockOwner === false
-      ? await tx`
-      SELECT * FROM jobs
-      WHERE id = ${input.parentJobId} AND project_id = ${input.projectId} AND canvas_id = ${input.canvasId}
-        AND type = 'hub_reason' AND agent_snapshot_json->>'role_kind' = 'hub'`
-      : await tx`
-      SELECT * FROM jobs
-      WHERE id = ${input.parentJobId} AND project_id = ${input.projectId} AND canvas_id = ${input.canvasId}
-        AND type = 'hub_reason' AND agent_snapshot_json->>'role_kind' = 'hub'
-      FOR SHARE`;
+      ? await tx`SELECT * FROM jobs WHERE id = ${input.parentJobId} AND project_id = ${input.projectId} AND canvas_id = ${input.canvasId}
+          AND type = 'hub_reason' AND agent_snapshot_json->>'role_kind' = 'hub'`
+      : await tx`SELECT * FROM jobs WHERE id = ${input.parentJobId} AND project_id = ${input.projectId} AND canvas_id = ${input.canvasId}
+          AND type = 'hub_reason' AND agent_snapshot_json->>'role_kind' = 'hub' FOR SHARE`;
     if (!owner) {
-      throw new ControlInputError(
-        "tool_not_allowed",
-        "Plan v2 task 必须通过当前 Canvas 的 Hub owner 进入既有 Intent 路径。",
-        "revision.plan_job_id",
-      );
+      throw new ControlInputError("tool_not_allowed", "Plan v2 task 必须通过当前 Canvas 的 Hub owner 进入既有 Intent 路径。", "revision.plan_job_id");
     }
-    const intent: HubIntent = {
-      from: [...input.task.from],
-      role: input.task.role,
-      description: input.task.description,
-      prompt: input.task.prompt,
-      ...(input.task.runtime_image_key ? { runtime_image_key: input.task.runtime_image_key } : {}),
-    };
+    const intent: HubIntent = { from: [...input.task.from], role: input.task.role, description: input.task.description,
+      prompt: input.task.prompt, ...(input.task.runtime_image_key ? { runtime_image_key: input.task.runtime_image_key } : {}) };
     const decision: HubDecision = { intents: [intent] };
     const validation = await validateHubDecision(tx, input.parentJobId, owner as Record<string, unknown>, decision,
       { eventId: input.dispatchEventId ?? undefined }, "apply", decision, { skipPlanContext: true });
-    if (!validation) throw new ControlInputError("invalid_payload", "Plan v2 Intent 缺少 Canvas 准入上下文。", "plan.tasks");
+    if (!validation) throw new ControlInputError("invalid_payload", "Plan v2 Intent 缺少 Canvas 准入上下文。", intentPathPrefix);
     const prepared = await prepareHubIntent(tx, owner as Record<string, unknown>, validation, intent,
-      { eventId: input.dispatchEventId ?? undefined }, "allow");
-    if (!prepared) throw new ControlInputError("plan_stale_revision", "Plan v2 Intent 未能进入统一准入路径。", "plan.tasks");
+      { eventId: input.dispatchEventId ?? undefined }, "allow", { intentPathPrefix });
+    if (!prepared) throw new ControlInputError("plan_stale_revision", "Plan v2 Intent 未能进入统一准入路径。", intentPathPrefix);
     if (prepared.snapshot.role_kind !== "role") {
-      throw new ControlInputError("tool_not_allowed", "Plan task 的冻结运行时必须是普通 Worker role。", "plan.tasks.role");
+      throw new ControlInputError("tool_not_allowed", "Plan task 的冻结运行时必须是普通 Worker role。", `${intentPathPrefix}.role`);
     }
     return { owner, validation, prepared };
   }
+
+  type PreparedPlanTask = Awaited<ReturnType<typeof preparePlanTask>>;
 
   async function materializePlanTask(
     tx: EventIngestionTransaction,
@@ -1336,7 +1311,7 @@ export function createEventIngestionSideEffectApplication(
 
   async function materializePreparedPlanTask(
     tx: EventIngestionTransaction,
-    entry: Awaited<ReturnType<typeof preparePlanTask>>,
+    entry: PreparedPlanTask,
     input: PlanTaskMaterializationInput,
   ): Promise<{ created: { id: string }; intentNodeId: string }> {
     return materializePreparedHubIntent(tx, entry.owner as Record<string, unknown>, entry.validation, entry.prepared,
@@ -1348,33 +1323,44 @@ export function createEventIngestionSideEffectApplication(
       });
   }
 
+  async function preflightPlanSideEffects(
+    tx: EventIngestionTransaction, jobId: string, payload: unknown, services: EventSideEffectServices = {},
+  ): Promise<PreflightedPlan<PreparedPlanTask> | null> {
+    const [job] = await tx`SELECT * FROM jobs WHERE id = ${jobId}`;
+    if (!job) throw new ControlInputError("job_not_running", "Job 不存在或已不可接受控制输入。", "status");
+    assertSemanticJobRunning(job as Record<string, unknown>, "plan", services);
+    assertSemanticToolAuthority(job as Record<string, unknown>, "plan");
+    await assertTerminalEventHistory(tx, jobId, "plan");
+    const parsed = SubmitPlanPayload.safeParse(payload);
+    if (!parsed.success) throw new ControlInputError("invalid_payload", "submit_plan 参数不符合 Plan 协议。", "plan");
+    if (parsed.data.plan.v !== 2 || typeof job.canvas_id !== "string" || !parsed.data.revision?.plan_job_id || !services.eventId) return null;
+    const canvasId = job.canvas_id, projectId = String(job.project_id), planJobId = parsed.data.revision.plan_job_id;
+    const [canvas] = await tx<{ target_json: unknown; change_revision: unknown; status: unknown }[]>`
+      SELECT target_json, change_revision, status FROM canvases WHERE id = ${canvasId}`;
+    const objective = readPersistedPlanObjective(canvas?.target_json);
+    if (!canvas || !objective || objective.status !== "active" || parsed.data.revision.objective_id !== objective.objective_id
+      || parsed.data.revision.expected_objective_revision !== objective.revision) return null;
+    const tasks = parsed.data.plan.tasks;
+    return runPlanPreflight(tx, {
+      eventId: services.eventId, jobId, canvasId, projectId, planJobId,
+      objectiveId: objective.objective_id, objectiveRevision: objective.revision, tasks, canvas,
+      prepareTask: async (i) => {
+        const entry = await preparePlanTask(tx, { canvasId, projectId, parentJobId: planJobId, plan: parsed.data.plan,
+          objective, task: tasks[i]!, taskContext: {}, dependencyOutputs: [], dispatchEventId: services.eventId! },
+          { lockOwner: false, intentPathPrefix: `plan.tasks.${i}` });
+        return { entry, runtimeImageVersionId: entry.prepared.snapshot.runtime_image?.runtime_image_version_id };
+      },
+    });
+  }
+
   async function preflightDeferredSideEffects(
-    tx: EventIngestionTransaction,
-    jobId: string,
-    type: "hub_decision" | "human" | "plan",
-    payload: unknown,
-    services: EventSideEffectServices = {},
+    tx: EventIngestionTransaction, jobId: string, type: "hub_decision" | "human", payload: unknown, services: EventSideEffectServices = {},
   ): Promise<void> {
     const [job] = await tx`SELECT * FROM jobs WHERE id = ${jobId}`;
     if (!job) throw new ControlInputError("job_not_running", "Job 不存在或已不可接受控制输入。", "status");
     assertSemanticJobRunning(job as Record<string, unknown>, type, services);
     assertSemanticToolAuthority(job as Record<string, unknown>, type);
     await assertTerminalEventHistory(tx, jobId, type);
-    if (type === "plan") {
-      const parsed = SubmitPlanPayload.safeParse(payload);
-      if (!parsed.success) throw new ControlInputError("invalid_payload", "submit_plan 参数不符合 Plan 协议。", "plan");
-      if (parsed.data.plan.v !== 2 || typeof job.canvas_id !== "string" || !parsed.data.revision?.plan_job_id) return;
-      const [canvas] = await tx`SELECT target_json FROM canvases WHERE id=${job.canvas_id}`;
-      const objective = readPersistedPlanObjective(canvas?.target_json);
-      if (!objective || objective.status !== "active" || parsed.data.revision.objective_id !== objective.objective_id
-        || parsed.data.revision.expected_objective_revision !== objective.revision) return;
-      for (const task of parsed.data.plan.tasks) {
-        await preparePlanTask(tx, { canvasId: job.canvas_id, projectId: String(job.project_id),
-          parentJobId: parsed.data.revision.plan_job_id, plan: parsed.data.plan, objective, task, taskContext: {},
-          dependencyOutputs: [], dispatchEventId: services.eventId ?? null }, { lockOwner: false });
-      }
-      return;
-    }
     if (type === "human") {
       const parsed = HumanPayload.safeParse(payload);
       if (!parsed.success) throw new ControlInputError("invalid_human", "request_human 参数不符合严格契约。");
@@ -1458,24 +1444,26 @@ export function createEventIngestionSideEffectApplication(
         if (!planJobId || !canvasId) {
           throw new ControlInputError("invalid_payload", "Plan v2 requires a Canvas-scoped Plan owner", "revision.plan_job_id");
         }
-        const [canvas] = await tx`SELECT target_json FROM canvases WHERE id=${canvasId} FOR SHARE`;
+        const [canvas] = await tx<{ target_json: unknown; change_revision: unknown; status: unknown }[]>`
+          SELECT target_json, change_revision, status FROM canvases WHERE id=${canvasId} FOR SHARE`;
         const objective = readPersistedPlanObjective(canvas?.target_json);
         if (!objective || !audit.raw) {
           throw new ControlInputError("plan_stale_revision", "Plan v2 user objective is unavailable", "plan.objective_id");
         }
-        // Admit the entire proposed route before dispatching its first root, reusing
-        // each task's prepared snapshot for immediate materialization in the same tx.
-        const preparedByTaskId = new Map<string, Awaited<ReturnType<typeof preparePlanTask>>>();
-        for (const task of audit.raw.tasks) {
-          preparedByTaskId.set(task.id, await preparePlanTask(tx, {
-            canvasId, projectId: String(job.project_id), parentJobId: planJobId,
-            plan: audit.raw, objective, task, taskContext: {}, dependencyOutputs: [],
-            dispatchEventId: services.eventId ?? null,
-          }));
-        }
+        const projectId = String(job.project_id);
+        const rawPlan = audit.raw;
+        const preparedByTaskId = await resolvePreparedPlanTasks(tx, {
+          eventId: services.eventId, jobId, canvasId, projectId, planJobId,
+          objectiveId: objective.objective_id, objectiveRevision: objective.revision,
+          tasks: rawPlan.tasks, canvas,
+          preflightedPlan: services.preflightedPlan as PreflightedPlan<PreparedPlanTask> | undefined,
+          prepareTask: (i) => preparePlanTask(tx, {
+            canvasId, projectId, parentJobId: planJobId, plan: rawPlan, objective, task: rawPlan.tasks[i]!,
+            taskContext: {}, dependencyOutputs: [], dispatchEventId: services.eventId ?? null,
+          }, { intentPathPrefix: `plan.tasks.${i}` }),
+        });
         await drivePlanExecution(tx, {
-          canvasId, projectId: String(job.project_id), planJobId, plan: audit.raw, objective,
-          eventId: services.eventId ?? null,
+          canvasId, projectId, planJobId, plan: rawPlan, objective, eventId: services.eventId ?? null,
         }, {
           ...ports.planExecution,
           materializePlanTask: async (nestedTx, input) => {
@@ -1985,5 +1973,5 @@ export function createEventIngestionSideEffectApplication(
     }
   }
 
-  return { preflightDeferredSideEffects, applySideEffects, materializePlanTask };
+  return { preflightDeferredSideEffects, preflightPlanSideEffects, applySideEffects, materializePlanTask };
 }

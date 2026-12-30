@@ -2,6 +2,7 @@ import { lockContinuationBudget } from "../job-control/continuation-budget.js";
 import { readControlReceiptByKey, planSettlementDigest, controlInputDigest } from "./control-receipt.js";
 import { payloadNulPolicy, scrubPostgresJson } from "./pg-text-safety.js";
 import { hasPrepaidCompletion } from "./completion-receipt.js";
+import type { PreflightedPlan } from "./plan-preflight.js";
 import {
   EventEnvelope as EventEnvelopeSchema,
   SEMANTIC_EVENT_PAYLOAD_MAX_BYTES,
@@ -37,6 +38,8 @@ export interface EventIngestContext {
   jobStatusAtLock: string;
   /** Active Attempt at lock time; null when tests/recovery have no Attempt. */
   attemptId: string | null;
+  /** Optional lock-free preflighted Plan v2 tasks captured before the write tx (#1997). */
+  preflightedPlan?: PreflightedPlan;
 }
 
 /**
@@ -121,7 +124,7 @@ export interface EventIngestionOptions {
   /** Override backoff sleep in deterministic tests. */
   conflictSleep?: (ms: number) => Promise<void>;
   /** Lock-free read-only preflight for `plan` events run outside the write tx (#1997). */
-  preflightPlan?: (db: EventIngestionDatabase, jobId: string, envelope: EventEnvelope) => Promise<void>;
+  preflightPlan?: (db: EventIngestionDatabase, jobId: string, envelope: EventEnvelope) => Promise<PreflightedPlan | null>;
 }
 
 class RetryCanvasResolution extends Error {
@@ -291,6 +294,7 @@ async function appendAndApplyBundle(
   sideEffects: EventSideEffects,
   options: EventIngestionOptions,
   expectedAttemptId?: string,
+  preflightedPlans?: ReadonlyMap<string, PreflightedPlan>,
 ): Promise<EventIngestionResult[]> {
   return db.begin(async (rawTx) => {
     const tx = rawTx as unknown as EventIngestionTransaction;
@@ -417,7 +421,8 @@ async function appendAndApplyBundle(
       // The callback runs before this transaction commits.  A thrown side
       // effect rolls back every event_dedup/events row and side effect in the
       // bundle, making retry of the same bundle safe without a new marker.
-      await sideEffects(tx, jobId, envelope, ingest);
+      const preflightedPlan = preflightedPlans?.get(envelope.event_id);
+      await sideEffects(tx, jobId, envelope, preflightedPlan ? { ...ingest, preflightedPlan } : ingest);
       if (envelope.type === "done" || envelope.type === "human") {
         const [current] = await tx<{ status: string }[]>`SELECT status FROM jobs WHERE id = ${jobId}`;
         if (envelope.type === "done") finalizedInThisIngest = current?.status === "succeeded";
@@ -463,11 +468,14 @@ export function createEventIngestionApplication(
     });
     for (const envelope of envelopes) assertSemanticEventPayloadSize(envelope.type, envelope.payload, maxPayloadBytes);
 
+    const preflightedPlans = new Map<string, PreflightedPlan>();
     if (options.preflightPlan) {
       for (const envelope of envelopes) {
         if (envelope.type !== "plan") continue;
         const [deduped] = await db`SELECT 1 FROM event_dedup WHERE event_id = ${envelope.event_id}`;
-        if (!deduped) await options.preflightPlan(db, jobId, envelope);
+        if (deduped) continue;
+        const preflighted = await options.preflightPlan(db, jobId, envelope);
+        if (preflighted) preflightedPlans.set(envelope.event_id, preflighted);
       }
     }
 
@@ -478,7 +486,7 @@ export function createEventIngestionApplication(
     for (let attempt = 0; attempt < MAX_INGEST_LOCK_ATTEMPTS; attempt += 1) {
       const hint = await resolveCanvasHint(db, jobId, envelopes[0]!);
       try {
-        return await appendAndApplyBundle(db, jobId, envelopes, hint, sideEffects, options, expectedAttemptId);
+        return await appendAndApplyBundle(db, jobId, envelopes, hint, sideEffects, options, expectedAttemptId, preflightedPlans);
       } catch (error) {
         const isDbConflict = isRetryableCanvasLockError(error) && !(error instanceof RetryCanvasResolution);
         const exhausted = attempt === MAX_INGEST_LOCK_ATTEMPTS - 1;
