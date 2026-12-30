@@ -264,13 +264,13 @@ if (!testDatabaseUrl) {
           const outcomes = Promise.all([holder, finalization]);
           try {
             await canvasHeld.promise;
-            await waitForBlocked(sql, aPid, bPid, /\bSELECT\b[\s\S]*\bFROM canvases\b[\s\S]*\bFOR UPDATE\b/i);
+            await waitForBlocked(sql, aPid, bPid, /\bSELECT\b[\s\S]*\bFROM canvases\b[\s\S]*\bFOR NO KEY UPDATE\b/i);
             updateJob.resolve();
             await jobUpdated.promise;
             // UPDATE would deadlock if A owned Job before waiting on Canvas;
             // NOWAIT fails if A owned Attempt/effects/nodes/tokens prematurely.
             // B still holds the whole bundle; A must remain at the Canvas query.
-            await waitForBlocked(sql, aPid, bPid, /\bSELECT\b[\s\S]*\bFROM canvases\b[\s\S]*\bFOR UPDATE\b/i);
+            await waitForBlocked(sql, aPid, bPid, /\bSELECT\b[\s\S]*\bFROM canvases\b[\s\S]*\bFOR NO KEY UPDATE\b/i);
             assert.deepEqual(await readBundle(f), before, "no terminal state/token audit may escape before commit");
           } finally {
             release();

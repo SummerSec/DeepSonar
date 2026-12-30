@@ -16,7 +16,7 @@ function database(options: { missingCanvas?: boolean; errors?: string[] } = {}) 
       const query = strings.join("?").replace(/\s+/g, " ").trim();
       trace.push(query);
       if (query.startsWith("SELECT id FROM canvases")) {
-        assert.match(query, /WHERE id = \? FOR UPDATE$/);
+        assert.match(query, /WHERE id = \? FOR NO KEY UPDATE$/);
         assert.deepEqual(values, [input.canvasId]);
         return options.missingCanvas ? [] : [{ id: input.canvasId }];
       }
