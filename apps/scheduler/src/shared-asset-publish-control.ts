@@ -191,6 +191,17 @@ export function sharedAssetSourceReadControlError(_error: unknown): ControlInput
   );
 }
 
+const SHARED_ASSET_RETRYABLE_ERROR_MESSAGES: Readonly<Record<string, string>> = {
+  invalid_asset_lifecycle: "lifecycle 取值无效。请使用 canvas_artifact 或 project_reusable，并更换新的 UUID Idempotency-Key 后重试。",
+  invalid_asset_role: "role 取值无效。请使用系统支持的工件角色枚举值，并更换新的 UUID Idempotency-Key 后重试。",
+  invalid_asset_domain_tags: "tags 参数无效。请提交合法的短标签字符串数组并控制在允许数量内，然后更换新的 UUID Idempotency-Key 重试。",
+  asset_platform_lifecycle_forbidden: "平台级资产禁止设置为 canvas_artifact。请改用 project 作用域或将 lifecycle 设为 project_reusable，然后更换新的 UUID Idempotency-Key 重试。",
+  asset_source_canvas_required: "发布 canvas_artifact 必须绑定有效的来源画布。请确认当前任务处于画布上下文或改用 project_reusable，然后更换新的 UUID Idempotency-Key 重试。",
+  asset_source_canvas_not_in_project: "source_canvas_id 不属于当前项目。请移除跨项目画布引用或确认来源画布归属后，更换新的 UUID Idempotency-Key 重试。",
+  asset_canvas_artifact_conflict: "该 key 已被其他画布的专属工件占用，不能覆写或隐式提升。请更换不同的 key 后，使用新的 UUID Idempotency-Key 重新发布。",
+  asset_lifecycle_downgrade_forbidden: "已提升为 project_reusable 的共享资产禁止降级回 canvas_artifact。请保留 project_reusable 或另用新 key 发布临时工件，然后更换新的 UUID Idempotency-Key 重试。",
+};
+
 /** 将已知共享资产输入冲突转换为可重试控制错误，未知故障保持 fail closed。 */
 export function sharedAssetPublishControlError(error: unknown): ControlInputError | null {
   const record = error && typeof error === "object" ? (error as { code?: unknown; constraint?: unknown }) : undefined;
@@ -210,5 +221,6 @@ export function sharedAssetPublishControlError(error: unknown): ControlInputErro
           : detail.includes("content_type") ? "content_type"
             : detail.includes("canvas_artifact_conflict") || detail.includes("key") || detail.includes("exists") || detail.includes("path_conflict") ? "key"
               : detail.includes("source") ? "source_path" : undefined;
-  return invalidPublishPayload(detail, path);
+  const message = SHARED_ASSET_RETRYABLE_ERROR_MESSAGES[errorCode] ?? detail;
+  return invalidPublishPayload(message, path);
 }

@@ -373,20 +373,25 @@ test("共享资产已知业务与唯一冲突转换为可重试控制错误，�
   }
 });
 
-test("共享资产元数据错误映射携带准确字段路径并支持同会话 RepairFeedback 修正闭环", () => {
-  const cases: Array<{ message: string; expectedPath: string }> = [
-    { message: "invalid_asset_lifecycle: unsupported", expectedPath: "lifecycle" },
-    { message: "asset_source_canvas_required", expectedPath: "source_canvas_id" },
-    { message: "asset_lifecycle_downgrade_forbidden", expectedPath: "lifecycle" },
-    { message: "asset_canvas_artifact_conflict", expectedPath: "key" },
-    { message: "invalid_asset_role: bad", expectedPath: "role" },
-    { message: "invalid_asset_domain_tags: too many", expectedPath: "tags" },
+test("共享资产元数据错误映射携带准确字段路径与中文可行动提示并支持同会话 RepairFeedback 修正闭环", () => {
+  const cases: Array<{ message: string; expectedPath: string; forbiddenCode: string }> = [
+    { message: "invalid_asset_lifecycle: unsupported", expectedPath: "lifecycle", forbiddenCode: "invalid_asset_lifecycle" },
+    { message: "invalid_asset_role: bad", expectedPath: "role", forbiddenCode: "invalid_asset_role" },
+    { message: "invalid_asset_domain_tags: too many", expectedPath: "tags", forbiddenCode: "invalid_asset_domain_tags" },
+    { message: "asset_platform_lifecycle_forbidden", expectedPath: "lifecycle", forbiddenCode: "asset_platform_lifecycle_forbidden" },
+    { message: "asset_source_canvas_required", expectedPath: "source_canvas_id", forbiddenCode: "asset_source_canvas_required" },
+    { message: "asset_source_canvas_not_in_project", expectedPath: "source_canvas_id", forbiddenCode: "asset_source_canvas_not_in_project" },
+    { message: "asset_canvas_artifact_conflict", expectedPath: "key", forbiddenCode: "asset_canvas_artifact_conflict" },
+    { message: "asset_lifecycle_downgrade_forbidden", expectedPath: "lifecycle", forbiddenCode: "asset_lifecycle_downgrade_forbidden" },
   ];
   for (const item of cases) {
     const classified = sharedAssetPublishControlError(new Error(item.message));
     assert.ok(classified instanceof ControlInputError, item.message);
     assert.equal(classified.path, item.expectedPath, item.message);
     assert.equal(classified.retryable, true, item.message);
+    assert.doesNotMatch(classified.message, new RegExp(item.forbiddenCode));
+    assert.match(classified.message, /Idempotency-Key/);
+    assert.match(classified.message, /请/);
     const rejection = controlInputRejectionFields(classified);
     assert.equal(rejection.statusCode, 422);
     assert.equal(rejection.errorCode, "invalid_payload");
