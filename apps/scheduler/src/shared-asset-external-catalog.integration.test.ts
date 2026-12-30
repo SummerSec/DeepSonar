@@ -64,8 +64,8 @@ test(
     const canvasB = `canvas-b-${randomUUID().slice(0, 8)}`;
     await sql`INSERT INTO projects(id, name) VALUES (${projectId}, '外置冻结目录验收项目')`;
     await sql`INSERT INTO canvases(id, project_id, title, target_json) VALUES
-      (${canvasA}, ${projectId}, '画布A', '{}'::jsonb),
-      (${canvasB}, ${projectId}, '画布B', '{}'::jsonb)`;
+      (${canvasA}, ${projectId}, '画布A', '{"network_policy":{"allow_egress":false}}'::jsonb),
+      (${canvasB}, ${projectId}, '画布B', '{"network_policy":{"allow_egress":false}}'::jsonb)`;
 
     const mintToken = async (pid: string | null, scopes: string[]) => {
       const key = generateToken();
@@ -400,8 +400,8 @@ test(
     badFiles.set(
       jobsKey,
       Buffer.from(`${prevJobs}${prevJobs && !prevJobs.endsWith("\n") ? "\n" : ""}${JSON.stringify({
-        id: randomUUID(),
-        canvas_id: canvasB,
+        source_id: randomUUID(),
+        source_canvas_id: canvasB,
         type: "audit",
         status: "succeeded",
         agent_snapshot_json: {
