@@ -20,10 +20,11 @@ RUN apt-get update \
          raise SystemExit(0 if dependency_versions_supported() else f"unsupported H2 runtime: {sys.version!r} {PINS}")'
 
 COPY deploy/opensandbox/mitmproxy/traffic_audit_addon.py /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py
+COPY deploy/opensandbox/mitmproxy/traffic_audit_shipper_errors.py /var/egress/mitmscripts/traffic_audit_shipper_errors.py
 COPY deploy/opensandbox/mitmproxy/deepsonar-egress-entrypoint.sh /usr/local/bin/deepsonar-egress-entrypoint
-RUN chmod 0644 /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
+RUN chmod 0644 /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py /var/egress/mitmscripts/traffic_audit_shipper_errors.py \
     && chmod 0755 /usr/local/bin/deepsonar-egress-entrypoint \
-    && python3 -m py_compile /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
+    && python3 -m py_compile /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py /var/egress/mitmscripts/traffic_audit_shipper_errors.py \
     && MITM_BIN="$(command -v mitmdump)" \
     && test -n "$MITM_BIN" && test -x "$MITM_BIN" \
     && if [ ! -e /usr/local/bin/mitmdump-real ]; then \

@@ -1,4 +1,4 @@
-import { isOpenDisposition, isOpenHighRiskFinding } from "@deepsonar/shared-types";
+import { isDismissedOrArchivedFinding, isOpenDisposition, isOpenHighRiskFinding } from "@deepsonar/shared-types";
 import type {
   DashboardActivityItem,
   DashboardOps,
@@ -283,7 +283,9 @@ export function summarizeDashboardMetrics(input: {
   const loadedWaitingHumanJobs = jobs.filter((job) => job.status === "waiting_human").length;
   const loadedFailedJobs = jobs.filter((job) => ["failed", "timeout", "orphan"].includes(job.status)).length;
   const loadedNeedsHumanFindings = findings.filter(
-    (finding) => finding.verify_status === "needs_human" && isOpenDisposition(String(finding.disposition ?? "open")),
+    (finding) => finding.verify_status === "needs_human"
+      && isOpenDisposition(String(finding.disposition ?? "open"))
+      && !isDismissedOrArchivedFinding(finding),
   ).length;
 
   const outsideWindowWaitingHuman = Math.max(0, serverWaitingHumanJobs - loadedWaitingHumanJobs);

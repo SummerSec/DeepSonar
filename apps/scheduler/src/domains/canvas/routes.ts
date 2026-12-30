@@ -27,6 +27,11 @@ import { registerCanvasFactRoutes } from "./facts.js";
 import { registerCanvasCoverageRoutes } from "../coverage-frontier/routes.js";
 import { latestFinishedJobJoin, projectHasRunningJob, projectTaskExecution } from "../../task-execution-control.js";
 import { deriveUnfinishedTaskDiagnostic } from "./unfinished-diagnostic.js";
+import {
+  belowThresholdForSeveritySql,
+  defaultHumanAttentionForSeveritySql,
+  dismissedOrArchivedFindingSql,
+} from "../finding-verification/attention-scope.js";
 
 const ACTIVE_JOB_STATUSES = new Set(["pending", "claimed", "provisioning", "running", "waiting_human"]);
 
@@ -155,6 +160,11 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
     const { id } = req.params as { id: string };
     const q = req.query as { status?: string };
     const range = parseListTimeRange(q);
+    const projectRules = await rulesForProject(sql, id);
+    const minVerifySeverity = projectRules.minVerifySeverity;
+    const defaultFindingFilter = defaultHumanAttentionForSeveritySql(minVerifySeverity, "f");
+    const belowThresholdFilter = belowThresholdForSeveritySql(minVerifySeverity, "f");
+    const dismissedFindingFilter = dismissedOrArchivedFindingSql("f");
     // Keep history separate from the Canvas lifecycle. In-flight and unproven
     // knowledge work remains visible in the normal task list.
     const statusFilter =
@@ -210,10 +220,12 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         (SELECT n.status FROM canvas_nodes n
          WHERE n.canvas_id = c.id AND n.node_type = 'report'
          ORDER BY n.updated_at DESC LIMIT 1) AS report_status,
-        finding_node_stats.finding_count,
-        finding_node_stats.confirmed_count,
+        finding_stats.finding_count,
+        finding_stats.confirmed_count,
         finding_stats.confirmed_open_count,
         finding_stats.needs_human_finding_count,
+        finding_stats.below_threshold_finding_count,
+        finding_stats.excluded_or_archived_finding_count,
         (SELECT COUNT(*)::int FROM task_reports tr
          WHERE tr.project_id = c.project_id AND tr.canvas_id = c.id AND tr.status = 'succeeded') AS succeeded_report_count,
         wait_counts.waiting_human_count,
@@ -250,15 +262,13 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
       ) job_stats ON true
       LEFT JOIN LATERAL (
         SELECT
-          COUNT(*)::int AS finding_count,
-          COUNT(*) FILTER (WHERE n.status = 'confirmed')::int AS confirmed_count
-        FROM canvas_nodes n WHERE n.canvas_id = c.id AND n.node_type = 'finding'
-      ) finding_node_stats ON true
-      LEFT JOIN LATERAL (
-        SELECT
-          COUNT(*) FILTER (WHERE f.verify_status = 'confirmed' AND COALESCE(f.disposition, 'open') = 'open')::int AS confirmed_open_count,
-          COUNT(*) FILTER (WHERE f.verify_status = 'needs_human' AND f.disposition NOT IN ('archived', 'rejected_fp'))::int AS needs_human_finding_count
-        FROM findings f JOIN jobs j ON j.id = f.job_id
+          COUNT(*) FILTER (WHERE ${defaultFindingFilter})::int AS finding_count,
+          COUNT(*) FILTER (WHERE ${defaultFindingFilter} AND f.verify_status = 'confirmed')::int AS confirmed_count,
+          COUNT(*) FILTER (WHERE ${defaultFindingFilter} AND f.verify_status = 'confirmed' AND COALESCE(f.disposition, 'open') = 'open')::int AS confirmed_open_count,
+          COUNT(*) FILTER (WHERE ${defaultFindingFilter} AND f.verify_status = 'needs_human')::int AS needs_human_finding_count,
+          COUNT(*) FILTER (WHERE ${belowThresholdFilter})::int AS below_threshold_finding_count,
+          COUNT(*) FILTER (WHERE ${dismissedFindingFilter})::int AS excluded_or_archived_finding_count
+        FROM findings f JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
         WHERE f.project_id = c.project_id AND j.canvas_id = c.id
       ) finding_stats ON true
       ${latestFinishedJobJoin(sql)}

@@ -44,11 +44,13 @@ test("builtin instructions cover all 10 roles with required contract markers and
       );
       assert.doesNotMatch(body, /补位/u);
     } else if (roleName === "report") {
-      assert.equal(
-        HISTORICAL_BUILTIN_INSTRUCTION_SHA256_BY_SCHEMA_VERSION[106]?.[roleName],
-        BUILTIN_ROLE_INSTRUCTION_SHA256[roleName],
-        `${roleName} v106 hash must match current builtin baseline`,
+      // #2011 阶段 1 更新 report 内置提示词为三主栏 + 文末附录口径；v106 历史哈希保持不可变。
+      assert.notEqual(
+        HISTORICAL_BUILTIN_INSTRUCTION_SHA256_BY_SCHEMA_VERSION[106]?.report,
+        BUILTIN_ROLE_INSTRUCTION_SHA256.report,
+        "report should diverge from v106 after #2011 3-section + appendix contract",
       );
+      assert.match(body, /## 附录：未展开记录汇总/);
     } else if (roleName === "verify") {
       // #1979 补充 verify 形式化验证状态核对口径；v106 历史哈希保持不可变。
       assert.notEqual(

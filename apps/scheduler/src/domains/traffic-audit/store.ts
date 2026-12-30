@@ -9,6 +9,7 @@ import {
 } from "../../blob-store/index.js";
 import { sql as defaultSql } from "../../db.js";
 import { withOperationConflictRetry } from "../../db-conflict-retry.js";
+import { scrubPostgresText } from "../event-ingestion/pg-text-safety.js";
 import {
   deleteTrafficEvidence,
   getTrafficEvidenceDetail,
@@ -107,6 +108,37 @@ type Db = typeof defaultSql;
 
 const PAYLOAD_SEARCH_CONCURRENCY = 8;
 const BATCH_BLOB_PUT_CONCURRENCY = 8;
+
+function scrubPgOptionalText(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  return scrubPostgresText(value);
+}
+
+/** 深拷贝清洗写入 PostgreSQL JSONB 的键与字符串叶子（仅替换 U+0000），绝不用于 BlobStore 原始字节。 */
+function scrubPgJsonDeep<T>(value: T): T {
+  if (typeof value === "string") return scrubPostgresText(value) as T;
+  if (Array.isArray(value)) return value.map((entry) => scrubPgJsonDeep(entry)) as T;
+  if (value && typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto === Object.prototype || proto === null) {
+      const out: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+        const cleanKey = scrubPostgresText(key);
+        out[cleanKey] = scrubPgJsonDeep(entry);
+      }
+      return out as T;
+    }
+  }
+  return value;
+}
+
+function resolveValidObservedAt(raw: string | null | undefined): Date {
+  if (raw) {
+    const parsed = new Date(raw);
+    if (Number.isFinite(parsed.getTime())) return parsed;
+  }
+  return new Date();
+}
 
 async function runWithConcurrency<T, R>(
   items: readonly T[],
@@ -616,10 +648,15 @@ export async function ingestTrafficRecordIdempotent(
   const retentionDays = options.retentionDays ?? policy?.retention_days ?? DEFAULT_RETENTION_DAYS;
 
   const { agentInstanceId, attributionStatus } = resolveAttribution(input.agentInstanceId, input.attributionStatus);
-  const pathEvidence = normalizePathEvidence(input.pathEvidence, input.targetHost, input.targetPort);
-  const cleanedPathQuery = input.pathQuery ?? null;
-  const scrubbedSummary = { ...(input.summary ?? {}) } as Record<string, unknown>;
-  const scrubbedDns = input.dnsEvidence ?? null;
+  const safeAgentInstanceId = scrubPgOptionalText(agentInstanceId);
+  const safeAgentRole = scrubPostgresText(input.agentRole ?? "unknown");
+  const safeMethod = scrubPgOptionalText(input.method);
+  const safeScheme = scrubPgOptionalText(input.scheme);
+  const safeVisibilityReason = scrubPgOptionalText(input.visibilityReason);
+  const pathEvidence = scrubPgJsonDeep(normalizePathEvidence(input.pathEvidence, input.targetHost, input.targetPort));
+  const cleanedPathQuery = scrubPgOptionalText(input.pathQuery);
+  const scrubbedSummary = scrubPgJsonDeep({ ...(input.summary ?? {}) } as Record<string, unknown>);
+  const scrubbedDns = input.dnsEvidence ? scrubPgJsonDeep(input.dnsEvidence) : null;
   const { payload: scrubbedPayload, auxiliaryBlobKeys, auxiliaryBlobBytes } = await normalizeAndValidateRawPayload(
     input.rawPayload,
     input.projectId,
@@ -638,16 +675,16 @@ export async function ingestTrafficRecordIdempotent(
     ? createHash("sha256").update(serializedPayload).digest("hex")
     : null;
   const incomingFingerprint: IncomingTrafficRecordFingerprint = {
-    agentInstanceId,
-    agentRole: input.agentRole ?? "unknown",
+    agentInstanceId: safeAgentInstanceId,
+    agentRole: safeAgentRole,
     attributionStatus,
     observedAt: input.observedAt ?? null,
     trafficClass: input.trafficClass,
     protocol: input.protocol,
     captureStatus: input.captureStatus,
-    visibilityReason: input.visibilityReason ?? null,
-    method: input.method ?? null,
-    scheme: input.scheme ?? null,
+    visibilityReason: safeVisibilityReason,
+    method: safeMethod,
+    scheme: safeScheme,
     targetHost: pathEvidence.target_host,
     targetPort: pathEvidence.target_port,
     pathQuery: cleanedPathQuery,
@@ -691,7 +728,7 @@ export async function ingestTrafficRecordIdempotent(
     blobBytes += serializedPayload.byteLength;
   }
 
-  const observedAt = input.observedAt ? new Date(input.observedAt) : new Date();
+  const observedAt = resolveValidObservedAt(input.observedAt);
   const expiresAt = new Date(observedAt.getTime() + retentionDays * 86_400_000);
 
   const txResult = await withOperationConflictRetry("traffic_audit_ingest", () => db.begin(async (txRaw) => {
@@ -707,9 +744,9 @@ export async function ingestTrafficRecordIdempotent(
         blob_key, auxiliary_blob_keys, blob_sha256, blob_bytes, expires_at, observed_at
       ) VALUES (
         ${input.projectId}, ${input.canvasId}, ${input.jobId}, ${input.attemptId}, ${input.seq},
-        ${agentInstanceId}, ${input.agentRole ?? "unknown"}, ${attributionStatus},
-        ${input.trafficClass}, ${input.protocol}, ${captureStatus}, ${visibilityReason},
-        ${input.method ?? null}, ${input.scheme ?? null},
+        ${safeAgentInstanceId}, ${safeAgentRole}, ${attributionStatus},
+        ${input.trafficClass}, ${input.protocol}, ${captureStatus}, ${safeVisibilityReason},
+        ${safeMethod}, ${safeScheme},
         ${pathEvidence.target_host}, ${pathEvidence.target_port},
         ${cleanedPathQuery}, ${input.statusCode ?? null},
         ${pathEvidence.observed_proxy_entry},
@@ -749,7 +786,7 @@ export async function ingestTrafficRecordIdempotent(
         alert_code, alert_message
       ) VALUES (
         ${input.projectId}, ${input.canvasId}, ${input.jobId}, ${input.attemptId},
-        ${agentInstanceId}, ${input.agentRole ?? "unknown"},
+        ${safeAgentInstanceId}, ${safeAgentRole},
         ${policy?.allow_tls_decryption ? "mitmproxy_transparent" : "metadata_only"},
         ${captureStatus === "capture_failed" ? "failed" : captureStatus === "truncated" ? "incomplete" : "active"},
         ${Boolean(policy?.allow_tls_decryption)},
@@ -824,10 +861,15 @@ export async function ingestTrafficRecordsBatch(
   const normalizedEntries = prepared.map((entry) => {
     const { item, payload, serialized, sha256, blobKey, auxiliaryBlobKeys, auxiliaryBlobBytes } = entry;
     const { agentInstanceId, attributionStatus } = resolveAttribution(item.agentInstanceId, item.attributionStatus);
-    const pathEvidence = normalizePathEvidence(item.pathEvidence, item.targetHost, item.targetPort);
-    const cleanedPathQuery = item.pathQuery ?? null;
-    const scrubbedSummary = { ...(item.summary ?? {}) } as Record<string, unknown>;
-    const scrubbedDns = item.dnsEvidence ?? null;
+    const safeAgentInstanceId = scrubPgOptionalText(agentInstanceId);
+    const safeAgentRole = scrubPostgresText(item.agentRole ?? "unknown");
+    const safeMethod = scrubPgOptionalText(item.method);
+    const safeScheme = scrubPgOptionalText(item.scheme);
+    const safeVisibilityReason = scrubPgOptionalText(item.visibilityReason);
+    const pathEvidence = scrubPgJsonDeep(normalizePathEvidence(item.pathEvidence, item.targetHost, item.targetPort));
+    const cleanedPathQuery = scrubPgOptionalText(item.pathQuery);
+    const scrubbedSummary = scrubPgJsonDeep({ ...(item.summary ?? {}) } as Record<string, unknown>);
+    const scrubbedDns = item.dnsEvidence ? scrubPgJsonDeep(item.dnsEvidence) : null;
     scrubbedSummary.response_mime = classifyMimeCategory(
       extractResponseContentType(payload),
       item.protocol,
@@ -836,16 +878,16 @@ export async function ingestTrafficRecordsBatch(
     scrubbedSummary.has_params = detectHasParams(cleanedPathQuery, scrubbedSummary, payload);
     const blobBytes = auxiliaryBlobBytes + (serialized?.byteLength ?? 0);
     const incomingFingerprint: IncomingTrafficRecordFingerprint = {
-      agentInstanceId,
-      agentRole: item.agentRole ?? "unknown",
+      agentInstanceId: safeAgentInstanceId,
+      agentRole: safeAgentRole,
       attributionStatus,
       observedAt: item.observedAt ?? null,
       trafficClass: item.trafficClass,
       protocol: item.protocol,
       captureStatus: item.captureStatus,
-      visibilityReason: item.visibilityReason ?? null,
-      method: item.method ?? null,
-      scheme: item.scheme ?? null,
+      visibilityReason: safeVisibilityReason,
+      method: safeMethod,
+      scheme: safeScheme,
       targetHost: pathEvidence.target_host,
       targetPort: pathEvidence.target_port,
       pathQuery: cleanedPathQuery,
@@ -853,11 +895,15 @@ export async function ingestTrafficRecordsBatch(
       dnsEvidence: scrubbedDns as Record<string, unknown> | null,
       blobSha256: sha256,
     };
-    const observedAt = item.observedAt ? new Date(item.observedAt) : new Date();
+    const observedAt = resolveValidObservedAt(item.observedAt);
     const expiresAt = new Date(observedAt.getTime() + retentionDays * 86_400_000);
     return {
       item,
-      agentInstanceId,
+      agentInstanceId: safeAgentInstanceId,
+      agentRole: safeAgentRole,
+      method: safeMethod,
+      scheme: safeScheme,
+      visibilityReason: safeVisibilityReason,
       attributionStatus,
       pathEvidence,
       cleanedPathQuery,
@@ -901,6 +947,10 @@ export async function ingestTrafficRecordsBatch(
       const {
         item,
         agentInstanceId,
+        agentRole,
+        method,
+        scheme,
+        visibilityReason,
         attributionStatus,
         pathEvidence,
         cleanedPathQuery,
@@ -926,9 +976,9 @@ export async function ingestTrafficRecordsBatch(
           blob_key, auxiliary_blob_keys, blob_sha256, blob_bytes, expires_at, observed_at
         ) VALUES (
           ${item.projectId}, ${item.canvasId}, ${item.jobId}, ${item.attemptId}, ${item.seq},
-          ${agentInstanceId}, ${item.agentRole ?? "unknown"}, ${attributionStatus},
-          ${item.trafficClass}, ${item.protocol}, ${item.captureStatus}, ${item.visibilityReason ?? null},
-          ${item.method ?? null}, ${item.scheme ?? null},
+          ${agentInstanceId}, ${agentRole}, ${attributionStatus},
+          ${item.trafficClass}, ${item.protocol}, ${item.captureStatus}, ${visibilityReason},
+          ${method}, ${scheme},
           ${pathEvidence.target_host}, ${pathEvidence.target_port},
           ${cleanedPathQuery}, ${item.statusCode ?? null},
           ${pathEvidence.observed_proxy_entry},
@@ -981,7 +1031,7 @@ export async function ingestTrafficRecordsBatch(
           jobId: item.jobId,
           attemptId: item.attemptId,
           agentInstanceId,
-          agentRole: item.agentRole ?? "unknown",
+          agentRole,
           insertedCount: 1,
           insertedBytes: blobBytes,
           hasCaptureFailed: item.captureStatus === "capture_failed",

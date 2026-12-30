@@ -2,6 +2,12 @@ import { OPEN_DISPOSITIONS } from "../../finding-state-matrix.js";
 import { latestFinishedJobJoin, taskExecutionState } from "../../task-execution-control.js";
 import { sql } from "../../db.js";
 import { asJsonRecord } from "../../json-record.js";
+import {
+  belowThresholdFindingSql,
+  defaultHumanAttentionFindingSql,
+  dismissedOrArchivedFindingSql,
+  effectiveGlobalMinVerifySeverity,
+} from "../finding-verification/attention-scope.js";
 
 export const DASHBOARD_CALENDAR_TIMEZONE = "Asia/Shanghai";
 export const DASHBOARD_TOP_PROJECTS = 5;
@@ -32,8 +38,10 @@ export const FINDING_STATUS_KEYS = [
   "pending",
   "verifying",
   "confirmed",
-  "needs_human",
   "false_positive",
+  "needs_human",
+  "refuted",
+  "inconclusive",
 ] as const;
 
 export const PROJECT_STATUS_KEYS = ["active", "archived"] as const;
@@ -98,6 +106,8 @@ export interface DashboardOverview {
     jobs: number;
     findings: number;
     open_needs_human_findings: number;
+    below_threshold_findings?: number;
+    excluded_or_archived_findings?: number;
   };
   distributions: {
     projects: DashboardStatusBucket[];
@@ -257,6 +267,8 @@ export function buildDashboardOverview(input: {
   jobs: Iterable<{ key: string; count: number }>;
   findings: Iterable<{ key: string; count: number }>;
   openNeedsHumanFindings: number;
+  belowThresholdFindings?: number;
+  excludedOrArchivedFindings?: number;
   tasks: readonly DashboardTaskRow[];
   findingCreatedAt: readonly string[];
   activeProjects: readonly DashboardActiveProject[];
@@ -311,6 +323,8 @@ export function buildDashboardOverview(input: {
       jobs: jobDist.reduce((sum, item) => sum + item.count, 0),
       findings: findingDist.reduce((sum, item) => sum + item.count, 0),
       open_needs_human_findings: Math.max(0, Math.trunc(input.openNeedsHumanFindings || 0)),
+      below_threshold_findings: Math.max(0, Math.trunc(input.belowThresholdFindings ?? 0)),
+      excluded_or_archived_findings: Math.max(0, Math.trunc(input.excludedOrArchivedFindings ?? 0)),
     },
     distributions: {
       projects: projectDist,
@@ -356,10 +370,15 @@ export async function loadDashboardOverview(
   now: Date = new Date(),
 ): Promise<DashboardOverview> {
   const window = dashboardWindow(now);
+  const globalMin = await effectiveGlobalMinVerifySeverity(sql);
+  const defaultFinding = defaultHumanAttentionFindingSql(globalMin, "f", "p");
+  const belowThresholdFinding = belowThresholdFindingSql(globalMin, "f", "p");
+  const dismissedFinding = dismissedOrArchivedFindingSql("f");
   const [
     projectRows,
     jobRows,
     findingRows,
+    secondaryFindingCounts,
     taskRows,
     findingCreatedRows,
     activeProjectRows,
@@ -378,15 +397,24 @@ export async function loadDashboardOverview(
       WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
       GROUP BY status`,
     sql<{ verify_status: string; count: number; open_needs_human_count: number }[]>`
-      SELECT verify_status,
+      SELECT f.verify_status,
              COUNT(*)::int AS count,
              COUNT(*) FILTER (
-               WHERE verify_status = 'needs_human'
-                 AND COALESCE(disposition, 'open') = ANY(${OPEN_DISPOSITIONS as unknown as string[]})
+               WHERE f.verify_status = 'needs_human'
+                 AND COALESCE(f.disposition, 'open') = ANY(${OPEN_DISPOSITIONS as unknown as string[]})
              )::int AS open_needs_human_count
-      FROM findings
-      WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
-      GROUP BY verify_status`,
+      FROM findings f
+      JOIN projects p ON p.id = f.project_id
+      WHERE (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
+        AND ${defaultFinding}
+      GROUP BY f.verify_status`,
+    sql<{ below_threshold_findings: number; excluded_or_archived_findings: number }[]>`
+      SELECT
+        COUNT(*) FILTER (WHERE ${belowThresholdFinding})::int AS below_threshold_findings,
+        COUNT(*) FILTER (WHERE ${dismissedFinding})::int AS excluded_or_archived_findings
+      FROM findings f
+      JOIN projects p ON p.id = f.project_id
+      WHERE (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)`,
     sql<Record<string, unknown>[]>`
       SELECT c.id, c.project_id, c.title, c.status, c.created_at, c.target_json,
         finished.last_terminal_job_status,
@@ -411,23 +439,25 @@ export async function loadDashboardOverview(
       ${latestFinishedJobJoin(sql)}
       WHERE (${projectId}::uuid IS NULL OR c.project_id = ${projectId}::uuid)`,
     sql<{ created_at: Date | string }[]>`
-      SELECT created_at
-      FROM findings
-      WHERE created_at >= ${window.last7Start}
-        AND (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)`,
+      SELECT f.created_at
+      FROM findings f
+      JOIN projects p ON p.id = f.project_id
+      WHERE f.created_at >= ${window.last7Start}
+        AND (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
+        AND ${defaultFinding}`,
     sql<Record<string, unknown>[]>`
       SELECT p.id, p.name, p.status,
         (SELECT COUNT(*)::int FROM jobs j
           WHERE j.project_id = p.id
             AND j.status IN ('pending','claimed','provisioning','running','waiting_human')) AS active_jobs,
         (SELECT COUNT(*)::int FROM canvases c WHERE c.project_id = p.id) AS task_count,
-        (SELECT COUNT(*)::int FROM findings f WHERE f.project_id = p.id) AS finding_count,
+        (SELECT COUNT(*)::int FROM findings f WHERE f.project_id = p.id AND ${defaultFinding}) AS finding_count,
         GREATEST(
           p.updated_at,
           COALESCE((SELECT MAX(c.created_at) FROM canvases c WHERE c.project_id = p.id), p.updated_at),
           COALESCE((SELECT MAX(j.created_at) FROM jobs j WHERE j.project_id = p.id), p.updated_at),
           COALESCE((SELECT MAX(j.finished_at) FROM jobs j WHERE j.project_id = p.id), p.updated_at),
-          COALESCE((SELECT MAX(f.created_at) FROM findings f WHERE f.project_id = p.id), p.updated_at)
+          COALESCE((SELECT MAX(f.created_at) FROM findings f WHERE f.project_id = p.id AND ${defaultFinding}), p.updated_at)
         ) AS last_activity_at
       FROM projects p
       WHERE p.status = 'active'
@@ -455,6 +485,7 @@ export async function loadDashboardOverview(
       JOIN projects p ON p.id = f.project_id
       JOIN jobs j ON j.id = f.job_id
       WHERE (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
+        AND ${defaultFinding}
       ORDER BY f.created_at DESC, f.id DESC
       LIMIT ${DASHBOARD_RECENT_ACTIVITY}`,
   ]);
@@ -519,6 +550,8 @@ export async function loadDashboardOverview(
     jobs: jobRows.map((row) => ({ key: asText(row.status), count: asCount(row.count) })),
     findings: findingRows.map((row) => ({ key: asText(row.verify_status), count: asCount(row.count) })),
     openNeedsHumanFindings,
+    belowThresholdFindings: asCount(secondaryFindingCounts[0]?.below_threshold_findings),
+    excludedOrArchivedFindings: asCount(secondaryFindingCounts[0]?.excluded_or_archived_findings),
     tasks,
     findingCreatedAt: findingCreatedRows.map((row) => asIso(row.created_at)).filter((value): value is string => Boolean(value)),
     activeProjects: activeProjectRows.map((row) => ({

@@ -242,6 +242,115 @@ function isValidCanvasId(value: string): boolean {
   return value.length > 0 && value.length <= 200 && !/[\u0000/\\]/.test(value);
 }
 
+const TRANSIENT_PG_CODES = new Set(["57014", "53300", "53200", "53100", "57P01", "57P02", "57P03"]);
+const TRANSIENT_IO_CODES = new Set([
+  "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ECONNREFUSED", "EPIPE",
+  "EBUSY", "EMFILE", "ENFILE", "ENOSPC", "EIO",
+]);
+
+function extractPgCode(error: unknown): string | null {
+  if (!error || typeof error !== "object") return null;
+  const direct = (error as { code?: unknown }).code;
+  if (typeof direct === "string" && /^[0-9A-Z]{5}$/.test(direct)) {
+    return TRANSIENT_IO_CODES.has(direct) ? null : direct;
+  }
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause && typeof cause === "object") {
+    const nested = (cause as { code?: unknown }).code;
+    if (typeof nested === "string" && /^[0-9A-Z]{5}$/.test(nested)) {
+      return TRANSIENT_IO_CODES.has(nested) ? null : nested;
+    }
+  }
+  return null;
+}
+
+function extractNodeErrorCode(error: unknown): string | null {
+  if (!error || typeof error !== "object") return null;
+  const direct = (error as { code?: unknown }).code;
+  if (typeof direct === "string" && direct.length > 0) return direct;
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause && typeof cause === "object") {
+    const nested = (cause as { code?: unknown }).code;
+    if (typeof nested === "string" && nested.length > 0) return nested;
+  }
+  return null;
+}
+
+export interface ClassifiedTrafficIngestError {
+  status: 400 | 410 | 500 | 503;
+  code: string;
+  message: string;
+  pgCode: string | null;
+  errName: string;
+}
+
+/** 统一归类流量审计写入错误，避免将底层 SQL/存储明细透出，并区分可重试故障与永久坏记录。 */
+export function classifyTrafficIngestError(error: unknown): ClassifiedTrafficIngestError {
+  const errName = error instanceof Error ? error.name : typeof error;
+  const ioCode = extractNodeErrorCode(error);
+  const pgCode = extractPgCode(error);
+  if (error instanceof Error && error.message.startsWith("traffic_body_blob_")) {
+    return { status: 400, code: "INVALID_BODY_BLOB_REF", message: error.message, pgCode, errName };
+  }
+  if (error instanceof DatabaseConflictExhaustedError) {
+    return {
+      status: 503,
+      code: "TRAFFIC_INGEST_DB_CONFLICT",
+      message: "traffic audit ingest temporarily conflicted; retry later",
+      pgCode,
+      errName,
+    };
+  }
+  if (
+    (ioCode && (TRANSIENT_IO_CODES.has(ioCode) || ioCode.startsWith("UND_ERR_")))
+    || errName === "TimeoutError"
+    || errName === "AbortError"
+    || errName === "NetworkError"
+  ) {
+    return {
+      status: 503,
+      code: "TRAFFIC_INGEST_STORAGE_UNAVAILABLE",
+      message: "traffic audit blob storage temporarily unavailable; retry later",
+      pgCode: null,
+      errName,
+    };
+  }
+  if (pgCode) {
+    if (TRANSIENT_PG_CODES.has(pgCode) || pgCode.startsWith("08")) {
+      return {
+        status: 503,
+        code: "TRAFFIC_INGEST_DB_UNAVAILABLE",
+        message: "traffic audit database temporarily unavailable; retry later",
+        pgCode,
+        errName,
+      };
+    }
+    if (pgCode === "23503") {
+      return {
+        status: 410,
+        code: "TRAFFIC_INGEST_ATTEMPT_GONE",
+        message: "traffic audit target attempt no longer exists",
+        pgCode,
+        errName,
+      };
+    }
+    return {
+      status: 500,
+      code: "TRAFFIC_INGEST_PG_ERROR",
+      message: "traffic audit database write failed",
+      pgCode,
+      errName,
+    };
+  }
+  return {
+    status: 500,
+    code: "TRAFFIC_INGEST_INTERNAL_ERROR",
+    message: "traffic audit ingest failed",
+    pgCode,
+    errName,
+  };
+}
+
 export function registerTrafficAuditRoutes(app: FastifyInstance): void {
   app.get("/projects/:id/traffic-audit-policy", async (req, reply) => {
     const { id } = req.params as { id: string };
@@ -605,6 +714,13 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
           bytes: stored.bytes,
           content_type: contentType,
         };
+      } catch (error) {
+        const classified = classifyTrafficIngestError(error);
+        req.log.error(
+          { attemptId, seqRange: null, pgCode: classified.pgCode, errName: classified.errName, errorCode: classified.code },
+          "traffic audit blob upload failed",
+        );
+        return reply.code(classified.status).send({ error: classified.message, error_code: classified.code });
       } finally {
         endInFlight();
       }
@@ -666,16 +782,16 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
       try {
         batchResult = await ingestTrafficRecordsBatch(validRecords);
       } catch (error) {
-        if (error instanceof Error && error.message.startsWith("traffic_body_blob_")) {
-          return reply.code(400).send({ error: error.message, error_code: "INVALID_BODY_BLOB_REF" });
+        const classified = classifyTrafficIngestError(error);
+        if (classified.status !== 400) {
+          const seqs = validRecords.map((r) => r.seq);
+          const seqRange = seqs.length > 0 ? `${Math.min(...seqs)}..${Math.max(...seqs)}` : null;
+          req.log.error(
+            { attemptId, seqRange, pgCode: classified.pgCode, errName: classified.errName, errorCode: classified.code },
+            "traffic audit batch ingest failed",
+          );
         }
-        if (error instanceof DatabaseConflictExhaustedError) {
-          return reply.code(503).send({
-            error: "traffic audit ingest temporarily conflicted; retry later",
-            error_code: "TRAFFIC_INGEST_DB_CONFLICT",
-          });
-        }
-        throw error;
+        return reply.code(classified.status).send({ error: classified.message, error_code: classified.code });
       }
 
       if (batchResult.conflict) {

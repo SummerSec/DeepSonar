@@ -276,6 +276,10 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
       })),
       shared_assets: history.shared_assets.map((row) => ({
         ...(row as Record<string, unknown>),
+        lifecycle: "project_reusable",
+        source_canvas_id: null,
+        artifact_role: "other",
+        domain_tags_json: [],
         restored_at: null,
       })),
       shared_asset_project_policies: history.shared_asset_project_policies.map((row) => ({

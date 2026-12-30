@@ -1,6 +1,6 @@
 import {
   assetFacets, type AssetClassification, type AssetClassificationChanges, type AssetClassificationDetail,
-  type AssetFacet, type AssetSelections, type FindingInconclusiveBody, type FindingVerificationControl,
+  type AssetFacet, type AssetSelections, type FindingAttentionScope, type FindingInconclusiveBody, type FindingVerificationControl,
   type SharedAssetRetentionAction, type SharedAssetRetentionProjection, type SharedAssetRetentionSweepResult,
   type SharedAssetUsageSummary, type SharedAssetVersionUsageSummary,
 } from "@deepsonar/shared-types";
@@ -135,6 +135,8 @@ export interface DashboardOverview {
     jobs: number;
     findings: number;
     open_needs_human_findings: number;
+    below_threshold_findings?: number;
+    excluded_or_archived_findings?: number;
   };
   distributions: {
     projects: DashboardStatusBucket[];
@@ -173,6 +175,8 @@ export interface DashboardOps {
     tasks: number;
     jobs: number;
     findings: number;
+    below_threshold_findings?: number;
+    excluded_or_archived_findings?: number;
   };
   findings: {
     severity: DashboardStatusBucket[];
@@ -917,6 +921,8 @@ export type CanvasSummary = CanvasLifecycleRollup & {
   /** 注意力收敛只读统计（#1940）；缺省时前端按安全兼容口径回退。 */
   confirmed_open_count?: number;
   needs_human_finding_count?: number;
+  below_threshold_finding_count?: number;
+  excluded_or_archived_finding_count?: number;
   succeeded_report_count?: number;
   last_job_id: string | null;
   last_job_status: string | null;
@@ -1195,12 +1201,17 @@ export interface FindingQueryFilters extends Partial<ListTimeRange> {
   disposition?: string;
   canvas_id?: string;
   q?: string;
+  attention_scope?: FindingAttentionScope;
 }
 
 export interface ProjectFindingsSummary {
   project_id: string;
   total: number;
   project_total: number;
+  project_all_total?: number;
+  min_verify_severity?: string;
+  below_threshold_count?: number;
+  excluded_or_archived_count?: number;
   list_window: number;
   truncated: boolean;
   profiles: Array<{ key: string; count: number }>;

@@ -440,3 +440,78 @@ test("#1995 fallback openHighRisk uses isOpenHighRiskFinding and outsideWindowNe
   assert.equal(openOutsideWindow.outsideWindowNeedsHumanFindings, 1);
   assert.equal(openOutsideWindow.attentionDisplayValue, "1+");
 });
+
+test("#2011 summarizeDashboardMetrics excludes refuted/false_positive/archived from fallback counts and preserves ops parity", () => {
+  const baseOverview = {
+    totals: {
+      projects: 1,
+      tasks: 1,
+      jobs: 1,
+      findings: 2,
+      open_needs_human_findings: 1,
+      below_threshold_findings: 3,
+      excluded_or_archived_findings: 4,
+    },
+    distributions: {
+      projects: [{ key: "active", count: 1 }],
+      tasks: [{ key: "completed", count: 1 }],
+      jobs: [{ key: "succeeded", count: 1 }],
+      findings: [
+        { key: "confirmed", count: 1 },
+        { key: "needs_human", count: 1 },
+        { key: "refuted", count: 0 },
+        { key: "inconclusive", count: 0 },
+      ],
+    },
+  };
+  const delayed = summarizeDashboardMetrics({
+    overview: baseOverview,
+    ops: null,
+    jobs: [{ status: "succeeded" }],
+    findings: [
+      { severity: "high", verify_status: "confirmed", disposition: "open" },
+      { severity: "high", verify_status: "refuted", disposition: "open" },
+      { severity: "critical", verify_status: "false_positive", disposition: "open" },
+      { severity: "medium", verify_status: "needs_human", disposition: "open" },
+      { severity: "medium", verify_status: "needs_human", disposition: "rejected_fp" },
+    ],
+    loadedFocusCount: 1,
+  });
+  assert.equal(delayed.confirmedFindingCount, 1);
+  assert.equal(delayed.outsideWindowNeedsHumanFindings, 0);
+  assert.equal(delayed.openHighRisk.count, 1);
+  const normal = summarizeDashboardMetrics({
+    overview: baseOverview,
+    ops: {
+      generated_at: "2026-12-30T00:00:00.000Z",
+      calendar_timezone: "Asia/Shanghai",
+      query_planes: { snapshot: "current", throughput: "history" },
+      totals: { projects: 1, tasks: 1, jobs: 1, findings: 2, below_threshold_findings: 3, excluded_or_archived_findings: 4 },
+      findings: {
+        severity: [{ key: "high", count: 1 }, { key: "medium", count: 1 }],
+        disposition: [{ key: "open", count: 2 }],
+        verify_status: [
+          { key: "confirmed", count: 1 },
+          { key: "needs_human", count: 1 },
+          { key: "refuted", count: 0 },
+          { key: "inconclusive", count: 0 },
+        ],
+        open_high_risk: { total: 1, truncated: false, limit: 20, items: [] },
+        coverage: { projects_with_findings: 1, projects: 1, tasks_with_findings: 1, tasks: 1 },
+      },
+      jobs: {
+        statuses: [{ key: "succeeded", count: 1 }],
+        throughput: { window: "last_7d", timezone: "Asia/Shanghai", finished: 1, succeeded: 1, failed: 0, cancelled: 0, success_rate: 1 },
+        duration: { count: 1, avg_ms: 100, p50_ms: 100, p95_ms: 100 },
+        by_role: [],
+        concurrency: { active: 0, waiting_human: 0, global_cap: null, utilization: null },
+        failure_reasons: [],
+      },
+    },
+    jobs: [{ status: "succeeded" }],
+    findings: [],
+    loadedFocusCount: 1,
+  });
+  assert.equal(normal.confirmedFindingCount, delayed.confirmedFindingCount);
+  assert.equal(normal.openHighRisk.count, delayed.openHighRisk.count);
+});
