@@ -8,7 +8,7 @@ import path from "node:path";
 import type { TransactionSql } from "postgres";
 import { parseDeclaredQuantities, type QuantityAnchor } from "@deepsonar/shared-types";
 import { config } from "./config.js";
-import { alignFrozenReportCatalogSnapshot, deliveredCitations, freezeReportSources, renderRequiredSharedAssetsIncompleteBanner, reportCitationSection, storeReportCitations, type ReportAssetCitation } from "./report-citations.js";
+import { alignFrozenReportCatalogSnapshot, deliveredCitations, freezeReportSources, persistResolvedFrozenCatalog, renderRequiredSharedAssetsIncompleteBanner, reportCitationSection, storeReportCitations, type ReportAssetCitation, type ResolvedFrozenCatalog } from "./report-citations.js";
 import { readFrozenReportInput } from "./report-input.js";
 import { CLOSEOUT_EVALUATION_PREFIX } from "./domains/project-knowledge/closeout-evaluation-key.js";
 import { isRetryableDatabaseConflict } from "./db-conflict-retry.js";
@@ -29,7 +29,7 @@ import {
   stripUntrustedTaskReportAppendix,
 } from "./report-attention-buckets.js";
 import { isDismissedOrArchivedFinding, meetsMinVerifySeverity } from "@deepsonar/shared-types";
-import { defaultSharedAssetDeliveryQuotas, hydrateSnapshotSharedAssets, recordSnapshotSharedAssets, resolveExplicitReportSourceContext, type SharedAssetSelection } from "./domains/shared-assets/index.js";
+import { defaultSharedAssetDeliveryQuotas, recordSnapshotSharedAssets, resolveExplicitReportSourceContext, type SharedAssetSelection } from "./domains/shared-assets/index.js";
 import { freezeAgentSnapshotNetworkPolicy } from "./domains/role-runtime-snapshot/index.js";
 import { runFindingResearchBestEffort } from "./domains/finding-research/index.js";
 import { careSeverityMeta, evaluateAnalysisCompleteGate, type FindingStatusProblem } from "./verify.js";
@@ -1044,18 +1044,18 @@ export async function maybeDispatchFindingReport(
   const canvasId = String(finding.canvas_id);
   const version = Number(latest?.version ?? 0) + 1;
   const reportSources = await resolveExplicitReportSourceContext(tx as unknown as typeof sql, { projectId, canvasId, findingId });
+  let reportCandidateAssets: readonly SharedAssetSelection[] = [], reportFinalCatalog: ResolvedFrozenCatalog | null = null;
   const snapshot = await freezeAgentSnapshotNetworkPolicy(
     tx as unknown as typeof sql,
     canvasId,
-    await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report", [findingId], { sharedAssetIsolationMode: "report", explicitlyAssociatedVersionIds: reportSources.explicitlyAssociatedVersionIds, canvasId }),
+    await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report", [findingId], { sharedAssetIsolationMode: "report", explicitlyAssociatedVersionIds: reportSources.explicitlyAssociatedVersionIds, canvasId, persistFrozenCatalog: false, onFrozenCatalogResolved: (c) => { reportCandidateAssets = c.assets; } }),
   );
   const { snapshotWithKnobs: runtimeSnapshot, knobs } = await freezeJobRuntimeConfiguration(
     // SAFETY: postgres.js transaction handles have the same tagged-template interface.
     tx as unknown as typeof sql, { projectId, type: "report" }, snapshot);
   const input = await buildFindingReportInput(findingId, version, tx as unknown as typeof sql);
   const quotas = defaultSharedAssetDeliveryQuotas();
-  const reportCandidateAssets = await hydrateSnapshotSharedAssets(tx as unknown as typeof sql, projectId, runtimeSnapshot) as SharedAssetSelection[];
-  const inputJson = freezeReportSources(input, reportCandidateAssets, {
+  const inputJson = freezeReportSources(input, [...reportCandidateAssets], {
     maxChars: input.input_budget_chars,
     maxFiles: quotas.maxJobDeliveredFiles,
     maxBytes: quotas.maxJobDeliveredBytes,
@@ -1063,12 +1063,13 @@ export async function maybeDispatchFindingReport(
     requiredVersionIds: new Set(reportSources.requiredVersionIds),
     publishedVersionIds: new Set(reportSources.publishedVersionIds),
   });
-  const finalSnapshot = await alignFrozenReportCatalogSnapshot(tx as unknown as typeof sql, projectId, runtimeSnapshot, reportCandidateAssets, inputJson);
+  const finalSnapshot = await alignFrozenReportCatalogSnapshot(tx as unknown as typeof sql, projectId, runtimeSnapshot, reportCandidateAssets, inputJson, { persistFrozenCatalog: false, onFrozenCatalogResolved: (c) => { reportFinalCatalog = c; } });
   const inputSha = sha256(inputJson);
   // Freeze exact bytes with the Job/Report SQL commit; filesystem projection is post-claim.
   const inputUri = path.posix.join("finding-reports", findingId, `v${version}`, "report-input.json");
   const reportId = randomUUID();
   const ingressKey = `finding-report:${findingId}:v${version}`;
+  await persistResolvedFrozenCatalog(tx as unknown as typeof sql, projectId, reportFinalCatalog);
 
   const [job] = await tx`
     INSERT INTO jobs ${tx({
@@ -1282,11 +1283,12 @@ export async function maybeDispatchReport(
 
   // 先冻结并摘要本轮确定性输入。成功版本只在输入摘要未变化时幂等返回；
   // Finding、验证结论或范围变化后追加新版本，绝不覆盖历史产物。
+  let taskReportCandidateAssets: readonly SharedAssetSelection[] = [], taskReportFinalCatalog: ResolvedFrozenCatalog | null = null;
   let resolvedSnapshot: Awaited<ReturnType<typeof resolveAgentSnapshotForJob>>;
   let reportSources: Awaited<ReturnType<typeof resolveExplicitReportSourceContext>>;
   try {
     reportSources = await resolveExplicitReportSourceContext(tx as unknown as typeof sql, { projectId, canvasId });
-    resolvedSnapshot = await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report", reportSources.findingIds, { sharedAssetIsolationMode: "report", explicitlyAssociatedVersionIds: reportSources.explicitlyAssociatedVersionIds, canvasId });
+    resolvedSnapshot = await resolveAgentSnapshotForJob(tx as unknown as typeof sql, projectId, "report", reportSources.findingIds, { sharedAssetIsolationMode: "report", explicitlyAssociatedVersionIds: reportSources.explicitlyAssociatedVersionIds, canvasId, persistFrozenCatalog: false, onFrozenCatalogResolved: (c) => { taskReportCandidateAssets = c.assets; } });
   } catch (e) {
     if (isRetryableDatabaseConflict(e)) throw e;
     console.warn(`[report] resolve snapshot failed:`, e);
@@ -1302,15 +1304,14 @@ export async function maybeDispatchReport(
     tx as unknown as typeof sql, { projectId, type: "report" }, snapshot);
   const reportInput = await buildReportInput(canvasId, tx as unknown as typeof sql);
   const quotas = defaultSharedAssetDeliveryQuotas();
-  const taskReportCandidateAssets = await hydrateSnapshotSharedAssets(tx as unknown as typeof sql, projectId, runtimeSnapshot) as SharedAssetSelection[];
-  const inputBytes = freezeReportSources(compactTaskReportInputForFreeze(reportInput), taskReportCandidateAssets, {
+  const inputBytes = freezeReportSources(compactTaskReportInputForFreeze(reportInput), [...taskReportCandidateAssets], {
     maxFiles: quotas.maxJobDeliveredFiles,
     maxBytes: quotas.maxJobDeliveredBytes,
     maxFileBytes: quotas.maxFileBytes,
     requiredVersionIds: new Set(reportSources.requiredVersionIds),
     publishedVersionIds: new Set(reportSources.publishedVersionIds),
   });
-  const finalSnapshot = await alignFrozenReportCatalogSnapshot(tx as unknown as typeof sql, projectId, runtimeSnapshot, taskReportCandidateAssets, inputBytes);
+  const finalSnapshot = await alignFrozenReportCatalogSnapshot(tx as unknown as typeof sql, projectId, runtimeSnapshot, taskReportCandidateAssets, inputBytes, { persistFrozenCatalog: false, onFrozenCatalogResolved: (c) => { taskReportFinalCatalog = c; } });
   const inputSha = sha256(inputBytes);
   const versionPlan = planTaskReportVersion(
     existing
@@ -1348,6 +1349,7 @@ export async function maybeDispatchReport(
   // Exact frozen bytes and their digest commit atomically with Job/Report.
   // Dispatcher materializes the file after claim, never inside a SQL retry.
   const inputUri = path.posix.join("reports", canvasId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80) || "unknown", `v${version}`, "report-input.json");
+  await persistResolvedFrozenCatalog(tx as unknown as typeof sql, projectId, taskReportFinalCatalog);
 
   const [job] = await tx`
     INSERT INTO jobs ${tx({

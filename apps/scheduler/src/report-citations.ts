@@ -268,12 +268,28 @@ export function alignReportSnapshotInitialDelivery(
   };
 }
 
+export type ResolvedFrozenCatalog = { revision: string; assets: readonly SharedAssetSelection[] };
+
+export async function persistResolvedFrozenCatalog(
+  db: typeof sql,
+  projectId: string,
+  catalog: ResolvedFrozenCatalog | null | undefined,
+): Promise<void> {
+  if (catalog && catalog.revision && catalog.assets.length > 0) {
+    await upsertSharedAssetFrozenCatalog(db, projectId, catalog.revision, catalog.assets);
+  }
+}
+
 export async function alignFrozenReportCatalogSnapshot<T extends AgentRuntimeSnapshot>(
   db: typeof sql,
   projectId: string,
   runtimeSnapshot: T,
   candidateAssets: readonly SharedAssetSelection[],
   reportInputJson: string,
+  options?: {
+    persistFrozenCatalog?: boolean;
+    onFrozenCatalogResolved?: (catalog: ResolvedFrozenCatalog) => void;
+  },
 ): Promise<T> {
   if (candidateAssets.length === 0) return runtimeSnapshot;
   const { alignedCandidates, alignedVersionIds } = alignReportCandidatesInitialDelivery(candidateAssets, reportInputJson);
@@ -285,13 +301,22 @@ export async function alignFrozenReportCatalogSnapshot<T extends AgentRuntimeSna
       && (aligned.selection_reason ?? "") === (orig.selection_reason ?? "")
       && JSON.stringify(aligned.selection_basis ?? []) === JSON.stringify(orig.selection_basis ?? []);
   });
-  if (unchanged) return runtimeSnapshot;
+  if (unchanged) {
+    const currentRevision = runtimeSnapshot.shared_assets_catalog_ref ?? runtimeSnapshot.shared_assets_revision ?? "";
+    if (currentRevision) {
+      options?.onFrozenCatalogResolved?.({ revision: currentRevision, assets: candidateAssets });
+    }
+    return runtimeSnapshot;
+  }
   const baseRevision = runtimeSnapshot.shared_assets_revision ?? "";
   const effectiveRevision = baseRevision
     ? computeFrozenCatalogRevision(baseRevision, alignedCandidates)
     : baseRevision;
   if (effectiveRevision) {
-    await upsertSharedAssetFrozenCatalog(db, projectId, effectiveRevision, alignedCandidates);
+    if (options?.persistFrozenCatalog !== false) {
+      await upsertSharedAssetFrozenCatalog(db, projectId, effectiveRevision, alignedCandidates);
+    }
+    options?.onFrozenCatalogResolved?.({ revision: effectiveRevision, assets: alignedCandidates });
   }
   const { compactAssets, catalogRef, catalogSummary } = buildCompactSnapshotSharedAssets(alignedCandidates, effectiveRevision);
   return {
