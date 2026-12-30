@@ -104,6 +104,8 @@ if (!testDatabaseUrl) {
           platform_enabled: false,
           retention_enabled: true,
           retention_days: 90,
+          canvas_artifact_retention_days: 7,
+          archived_purge_days: 30,
           retention_action: "archive",
           revision: 0,
         });
@@ -588,18 +590,22 @@ if (!testDatabaseUrl) {
         assert.equal(defaultPreview.json().retention_days, 90);
         assert.equal(defaultPreview.json().dry_run, true);
         assert.equal(defaultPreview.json().archived_count, 0);
-        assert.equal(defaultPreview.json().protected_counts.cited_by_report, 1);
+        assert.equal(defaultPreview.json().protected_counts.recent_usage_observed, 1);
         assert.deepEqual(defaultPreview.json().candidates.map((item: { asset_id: string }) => item.asset_id), [asset.id]);
         await assertStatus("active");
 
         // 无策略行活跃项目由默认开启 90 天后台巡检真实归档；恢复后即使不预览不下载，再跑巡检也不得立刻重新归档。
-        assert.deepEqual(await sharedModule.runSharedAssetRetentionCleanupPass(), { projectsScanned: 2, archivedCount: 1 });
+        const firstPass = await sharedModule.runSharedAssetRetentionCleanupPass();
+        assert.equal(firstPass.projectsScanned, 2);
+        assert.equal(firstPass.archivedCount, 1);
         await assertStatus("archived");
         const defaultRestored = await app.inject({ method: "POST", url: `/shared-assets/${asset.id}/restore`, headers: auth });
         assert.equal(defaultRestored.statusCode, 200, defaultRestored.payload);
         assert.ok(defaultRestored.json().restored_at, "恢复响应须记录 restored_at");
         await assertStatus("active");
-        assert.deepEqual(await sharedModule.runSharedAssetRetentionCleanupPass(), { projectsScanned: 2, archivedCount: 0 });
+        const secondPass = await sharedModule.runSharedAssetRetentionCleanupPass();
+        assert.equal(secondPass.projectsScanned, 2);
+        assert.equal(secondPass.archivedCount, 0);
         await assertStatus("active");
         const restoredDetail = await app.inject({ method: "GET", url: `/shared-assets/${asset.id}`, headers: auth });
         assert.equal(restoredDetail.statusCode, 200, restoredDetail.payload);
@@ -633,7 +639,9 @@ if (!testDatabaseUrl) {
         assert.equal(mergedExisting.json().retention_days, 45);
 
         // 显式关闭保留策略后，后台巡检跳过本项目（只扫描未关闭的 otherProjectId），且非干跑 sweep 返回 409。
-        assert.deepEqual(await sharedModule.runSharedAssetRetentionCleanupPass(), { projectsScanned: 1, archivedCount: 0 });
+        const disabledPass = await sharedModule.runSharedAssetRetentionCleanupPass();
+        assert.equal(disabledPass.projectsScanned, 1);
+        assert.equal(disabledPass.archivedCount, 0);
         await assertStatus("active");
         const disabled = await sweep(false);
         assert.equal(disabled.statusCode, 409);
@@ -726,14 +734,16 @@ if (!testDatabaseUrl) {
         assert.equal(preview.statusCode, 200, preview.payload);
         assert.equal(preview.json().dry_run, true);
         assert.equal(preview.json().archived_count, 0);
-        assert.equal(preview.json().protected_counts.cited_by_report, 1);
+        assert.equal(preview.json().protected_counts.recent_usage_observed, 1);
         assert.deepEqual(preview.json().candidates.map((item: { asset_id: string }) => item.asset_id), [asset.id]);
         await assertStatus("active");
 
         const applied = await sweep(false);
         assert.equal(applied.statusCode, 200, applied.payload);
         assert.equal(applied.json().archived_count, 1);
-        assert.deepEqual(await sharedModule.runSharedAssetRetentionCleanupPass(), { projectsScanned: 2, archivedCount: 0 });
+        const afterAppliedPass = await sharedModule.runSharedAssetRetentionCleanupPass();
+        assert.equal(afterAppliedPass.projectsScanned, 2);
+        assert.equal(afterAppliedPass.archivedCount, 0);
         await assertStatus("archived");
         const restored = await app.inject({ method: "POST", url: `/shared-assets/${asset.id}/restore`, headers: auth });
         assert.equal(restored.statusCode, 200, restored.payload);

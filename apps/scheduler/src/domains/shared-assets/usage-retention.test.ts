@@ -5,8 +5,12 @@ import { buildOpenApiDocument } from "../../openapi.js";
 import {
   ACTIVE_JOB_STATUSES_FOR_RETENTION,
   buildSharedAssetUsageSummary,
+  DEFAULT_ARCHIVED_PURGE_DAYS,
+  DEFAULT_CANVAS_ARTIFACT_RETENTION_DAYS,
   DEFAULT_SHARED_ASSET_RETENTION_DAYS,
   DEFAULT_SHARED_ASSET_RETENTION_ENABLED,
+  evaluateArchivedAssetPurge,
+  evaluateCanvasArtifactPurge,
   evaluateSharedAssetRetention,
   startSharedAssetRetentionCleanup,
 } from "./usage-retention.js";
@@ -59,16 +63,19 @@ test("#1807 使用统计严格区分候选、服务端访问成功、失败/不�
   assert.equal(deliveredAndCited.last_used_at, "2026-12-23T09:30:00.000Z");
 });
 
-test("#1807 保留策略默认开启 90 天且支持显式关闭，双版本保护成立：旧版 v1 未使用不会触发整项资产归档", () => {
+test("#2014 逻辑归档与物理删除解耦：默认 90/30/7 天策略成立，历史交付/引用/附件不再永久阻断逻辑归档", () => {
   assert.equal(DEFAULT_SHARED_ASSET_RETENTION_ENABLED, true);
   assert.equal(DEFAULT_SHARED_ASSET_RETENTION_DAYS, 90);
+  assert.equal(DEFAULT_ARCHIVED_PURGE_DAYS, 30);
+  assert.equal(DEFAULT_CANVAS_ARTIFACT_RETENTION_DAYS, 7);
 
   const emptyFacts = {
     deliveredCount: 0,
     citedCount: 0,
     messageAttachmentCount: 0,
     activeJobCandidateCount: 0,
-    lastOkAccessAt: null,
+    lastUsedAt: null as Date | null,
+    lastOkAccessAt: null as Date | null,
   };
 
   // 默认 90 天策略：89 天未到期受保护，91 天且无使用记录进入可恢复归档
@@ -128,21 +135,43 @@ test("#1807 保留策略默认开启 90 天且支持显式关闭，双版本保�
   assert.deepEqual(freshV2.hold_reasons, ["within_retention_window"]);
   assert.equal(freshV2.expires_at, new Date(NOW.getTime() + 20 * DAY).toISOString());
 
-  // 双版本场景 2：v1 无记录，v2 创建于 60 天前但已交付给作业 → 永久受保护，不得归档
-  const deliveredV2 = evaluateSharedAssetRetention({
+  // 双版本场景 2：历史交付/引用/附件已超过 90 天滑动窗口 → 不再永久锁死活跃目录，可进入可恢复归档
+  const staleHistoricalUsage = evaluateSharedAssetRetention({
+    scopeType: "project",
+    status: "active",
+    policy: { retention_enabled: true, retention_days: 90 },
+    latestVersionCreatedAt: new Date(NOW.getTime() - 120 * DAY),
+    now: NOW,
+    assetFacts: {
+      ...emptyFacts,
+      deliveredCount: 2,
+      citedCount: 1,
+      messageAttachmentCount: 1,
+      lastUsedAt: new Date(NOW.getTime() - 95 * DAY),
+    },
+  });
+  assert.equal(staleHistoricalUsage.eligible, true);
+  assert.deepEqual(staleHistoricalUsage.hold_reasons, []);
+
+  // 近期使用（交付/引用/消息附件）刷新滑动窗口，返回 recent_usage_observed 并推迟预计归档时间
+  const recentUsage = evaluateSharedAssetRetention({
     scopeType: "project",
     status: "active",
     policy: { retention_enabled: true, retention_days: 30 },
     latestVersionCreatedAt: new Date(NOW.getTime() - 60 * DAY),
     now: NOW,
-    assetFacts: { ...emptyFacts, deliveredCount: 1 },
+    assetFacts: {
+      ...emptyFacts,
+      deliveredCount: 1,
+      lastUsedAt: new Date(NOW.getTime() - 10 * DAY),
+    },
   });
-  assert.equal(deliveredV2.eligible, false);
-  assert.equal(deliveredV2.expires_at, null);
-  assert.ok(deliveredV2.hold_reasons.includes("version_delivered"));
+  assert.equal(recentUsage.eligible, false);
+  assert.deepEqual(recentUsage.hold_reasons, ["recent_usage_observed"]);
+  assert.equal(recentUsage.expires_at, new Date(NOW.getTime() + 20 * DAY).toISOString());
 });
 
-test("#1807 报告引用、消息附件、活跃作业候选、隔离与近期访问均阻断自动归档，到期且无保护项进入可恢复归档", () => {
+test("#2014 活跃作业候选、隔离与非项目作用域阻断逻辑归档，近期访问与恢复时间刷新滑动窗口", () => {
   const old = new Date(NOW.getTime() - 60 * DAY);
   const policy = { retention_enabled: true, retention_days: 30 };
   const baseFacts = {
@@ -150,12 +179,11 @@ test("#1807 报告引用、消息附件、活跃作业候选、隔离与近期�
     citedCount: 0,
     messageAttachmentCount: 0,
     activeJobCandidateCount: 0,
+    lastUsedAt: null as Date | null,
     lastOkAccessAt: null as Date | null,
   };
 
   for (const [label, patch, expectedHold] of [
-    ["报告引用", { assetFacts: { ...baseFacts, citedCount: 1 } }, "cited_by_report"],
-    ["人工消息附件", { assetFacts: { ...baseFacts, messageAttachmentCount: 1 } }, "attached_to_message"],
     ["活跃作业候选", { assetFacts: { ...baseFacts, activeJobCandidateCount: 2 } }, "active_job_candidate"],
     ["隔离资产", { status: "quarantined" as const }, "quarantined"],
     ["平台资产", { scopeType: "platform" as const }, "non_project_scope"],
@@ -213,20 +241,121 @@ test("#1807 报告引用、消息附件、活跃作业候选、隔离与近期�
   assert.equal(restoredExpired.eligible, true);
   assert.deepEqual(restoredExpired.hold_reasons, []);
   assert.equal(restoredExpired.expires_at, new Date(NOW.getTime() - 1 * DAY).toISOString());
+});
 
-  // 项目显式开启保留期 + 超过 30 天 + 全版本无交付/引用/附件/活跃作业/近期访问 → 可恢复归档
-  const eligible = evaluateSharedAssetRetention({
+test("#2014 Stage 2 归档物理清理宽限期（默认 30 天）与短周期画布工件清理（默认 7 天）判定正确", () => {
+  const noRefs = { citedCount: 0, messageAttachmentCount: 0, activeJobCandidateCount: 0 };
+  const purgePolicy = { retention_enabled: true, archived_purge_days: 30 };
+
+  const inGrace = evaluateArchivedAssetPurge({
     scopeType: "project",
-    status: "active",
-    policy,
-    latestVersionCreatedAt: old,
+    status: "archived",
+    archivedAt: new Date(NOW.getTime() - 29 * DAY),
+    policy: purgePolicy,
     now: NOW,
-    assetFacts: baseFacts,
+    assetFacts: noRefs,
   });
-  assert.equal(eligible.eligible, true);
-  assert.equal(eligible.action, "archive");
-  assert.deepEqual(eligible.hold_reasons, []);
-  assert.equal(eligible.expires_at, new Date(old.getTime() + 30 * DAY).toISOString());
+  assert.equal(inGrace.eligible, false);
+  assert.deepEqual(inGrace.hold_reasons, ["within_archive_grace_window"]);
+
+  const pastGrace = evaluateArchivedAssetPurge({
+    scopeType: "project",
+    status: "archived",
+    archivedAt: new Date(NOW.getTime() - 31 * DAY),
+    policy: purgePolicy,
+    now: NOW,
+    assetFacts: noRefs,
+  });
+  assert.equal(pastGrace.eligible, true);
+  assert.deepEqual(pastGrace.hold_reasons, []);
+
+  for (const [label, patch, expectedHold] of [
+    ["报告引用", { assetFacts: { ...noRefs, citedCount: 1 } }, "cited_by_report"],
+    ["人工消息附件", { assetFacts: { ...noRefs, messageAttachmentCount: 1 } }, "attached_to_message"],
+    ["活跃作业候选", { assetFacts: { ...noRefs, activeJobCandidateCount: 1 } }, "active_job_candidate"],
+    ["隔离资产", { status: "quarantined" as const }, "quarantined"],
+    ["平台作用域", { scopeType: "platform" as const }, "non_project_scope"],
+    ["策略关闭", { policy: { retention_enabled: false, archived_purge_days: 30 } }, "retention_disabled"],
+  ] as const) {
+    const res = evaluateArchivedAssetPurge({
+      scopeType: "scopeType" in patch ? patch.scopeType : "project",
+      status: "status" in patch ? patch.status : "archived",
+      archivedAt: new Date(NOW.getTime() - 40 * DAY),
+      policy: "policy" in patch ? patch.policy : purgePolicy,
+      now: NOW,
+      assetFacts: "assetFacts" in patch ? patch.assetFacts : noRefs,
+    });
+    assert.equal(res.eligible, false, label);
+    assert.ok(res.hold_reasons.includes(expectedHold), `${label} 应包含 ${expectedHold}`);
+  }
+
+  // canvas_artifact 7 天清理
+  const canvasPolicy = { retention_enabled: true, canvas_artifact_retention_days: 7 };
+  assert.equal(
+    evaluateCanvasArtifactPurge({
+      scopeType: "project",
+      lifecycle: "project_reusable",
+      status: "active",
+      policy: canvasPolicy,
+      latestVersionCreatedAt: new Date(NOW.getTime() - 30 * DAY),
+      canvasHasActiveJob: false,
+      now: NOW,
+      assetFacts: noRefs,
+    }).eligible,
+    false,
+  );
+  assert.equal(
+    evaluateCanvasArtifactPurge({
+      scopeType: "project",
+      lifecycle: "canvas_artifact",
+      status: "active",
+      policy: canvasPolicy,
+      latestVersionCreatedAt: new Date(NOW.getTime() - 8 * DAY),
+      canvasHasActiveJob: true,
+      now: NOW,
+      assetFacts: noRefs,
+    }).eligible,
+    false,
+  );
+  assert.equal(
+    evaluateCanvasArtifactPurge({
+      scopeType: "project",
+      lifecycle: "canvas_artifact",
+      status: "active",
+      policy: canvasPolicy,
+      latestVersionCreatedAt: new Date(NOW.getTime() - 6 * DAY),
+      canvasHasActiveJob: false,
+      now: NOW,
+      assetFacts: noRefs,
+    }).eligible,
+    false,
+  );
+  assert.equal(
+    evaluateCanvasArtifactPurge({
+      scopeType: "project",
+      lifecycle: "canvas_artifact",
+      status: "active",
+      policy: canvasPolicy,
+      latestVersionCreatedAt: new Date(NOW.getTime() - 8 * DAY),
+      canvasHasActiveJob: false,
+      now: NOW,
+      assetFacts: { ...noRefs, citedCount: 1 },
+    }).eligible,
+    false,
+  );
+  assert.equal(
+    evaluateCanvasArtifactPurge({
+      scopeType: "project",
+      lifecycle: "canvas_artifact",
+      status: "active",
+      policy: canvasPolicy,
+      latestVersionCreatedAt: new Date(NOW.getTime() - 8 * DAY),
+      canvasHasActiveJob: false,
+      now: NOW,
+      assetFacts: noRefs,
+    }).eligible,
+    true,
+  );
 });
 
 test("#1807 后台保留巡检支持 intervalSec=0 关闭、仅含可恢复归档且覆盖全部 5 种活跃作业状态", () => {
@@ -252,6 +381,8 @@ test("#1807 后台保留巡检支持 intervalSec=0 关闭、仅含可恢复归�
   const policy = paths["/projects/{id}/shared-assets/policy"];
   assert.equal(policy.get.responses["200"].content["application/json"].schema.properties.retention_enabled.type, "boolean");
   assert.equal(policy.patch.requestBody.content["application/json"].schema.properties.retention_days.type, "integer");
+  assert.equal(policy.patch.requestBody.content["application/json"].schema.properties.canvas_artifact_retention_days.type, "integer");
+  assert.equal(policy.patch.requestBody.content["application/json"].schema.properties.archived_purge_days.type, "integer");
   assert.equal(policy.patch.requestBody.content["application/json"].schema.properties.retention_action, undefined);
   const sweep = paths["/projects/{id}/shared-assets/retention/sweep"].post;
   assert.equal(sweep["x-deepsonar-scope"], "assets:write");

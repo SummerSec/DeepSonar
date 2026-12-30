@@ -1660,3 +1660,19 @@ test("invokeDurableCompletion logs redacted warning before returning 503 COMPLET
     console.warn = origWarn;
   }
 });
+
+test("#2014 request_shared_asset 遇到已归档或已清理资产的拒绝反馈不包含物理路径或 blob_uri", () => {
+  const archivedRepair = "该资产已归档或清理，不在当前活跃目录中。请先调用 list_shared_assets 重新核对可用候选。";
+  const note = buildAgentOperationNote({
+    operationId: "request_shared_asset",
+    statusCode: 409,
+    body: {
+      accepted: false,
+      error_code: "SHARED_ASSET_UNAVAILABLE",
+      repair: { next_action: archivedRepair },
+    },
+    allowedOperationIds: ["list_shared_assets", "request_shared_asset"],
+  });
+  assert.equal(note, archivedRepair);
+  assert.doesNotMatch(note, /blob_uri|shared-assets\/sha256|\/var\/|\/data\/|BLOB_DIR/i);
+});

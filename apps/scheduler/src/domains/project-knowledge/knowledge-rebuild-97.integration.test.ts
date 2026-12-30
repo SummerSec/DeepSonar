@@ -286,6 +286,8 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
         ...(row as Record<string, unknown>),
         retention_enabled: true,
         retention_days: 90,
+        canvas_artifact_retention_days: 7,
+        archived_purge_days: 30,
         retention_action: "archive",
       })),
       task_reports: history.task_reports.map((row) => ({
