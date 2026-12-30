@@ -997,13 +997,7 @@ if (!testDatabaseUrl) {
                 confirmed_raw_count: number;
                 active_confirmed_distinct_clusters: number;
                 archived_confirmed_distinct_clusters: number;
-                active_confirmed_by_severity: {
-                  critical: number;
-                  high: number;
-                  medium: number;
-                  low: number;
-                  unset: number;
-                };
+                active_confirmed_by_severity: { critical: number; high: number; medium: number; low: number; unset: number };
                 current_round: {
                   round_id: string;
                   round_number: number;
@@ -1011,13 +1005,7 @@ if (!testDatabaseUrl) {
                   dispatched_canvas_count: number;
                   completed_canvas_count: number;
                   active_confirmed_distinct_clusters: number;
-                  active_confirmed_by_severity: {
-                    critical: number;
-                    high: number;
-                    medium: number;
-                    low: number;
-                    unset: number;
-                  };
+                  active_confirmed_by_severity: { critical: number; high: number; medium: number; low: number; unset: number };
                 } | null;
                 pending_or_verifying_count: number;
                 needs_human_count: number;
@@ -1047,25 +1035,13 @@ if (!testDatabaseUrl) {
         assert.equal(summaryC.findings_summary?.current_round?.dispatched_canvas_count, 0);
         assert.equal(summaryC.findings_summary?.current_round?.completed_canvas_count, 0);
         assert.equal(summaryC.findings_summary?.current_round?.active_confirmed_distinct_clusters, 3);
-        assert.deepEqual(summaryC.findings_summary?.current_round?.active_confirmed_by_severity, {
-          critical: 1,
-          high: 2,
-          medium: 0,
-          low: 0,
-          unset: 0,
-        });
+        assert.deepEqual(summaryC.findings_summary?.current_round?.active_confirmed_by_severity, { critical: 1, high: 2, medium: 0, low: 0, unset: 0 });
         assert.deepEqual(summaryC.findings_summary, {
           confirmed_distinct_clusters: 3,
           confirmed_raw_count: 5,
           active_confirmed_distinct_clusters: 3,
           archived_confirmed_distinct_clusters: 0,
-          active_confirmed_by_severity: {
-            critical: 1,
-            high: 2,
-            medium: 0,
-            low: 0,
-            unset: 0,
-          },
+          active_confirmed_by_severity: { critical: 1, high: 2, medium: 0, low: 0, unset: 0 },
           current_round: summaryC.findings_summary?.current_round ?? null,
           pending_or_verifying_count: 3,
           needs_human_count: 1,
@@ -1906,13 +1882,7 @@ if (!testDatabaseUrl) {
         assert.equal(r2View?.findings_summary?.confirmed_distinct_clusters, 105);
         assert.equal(r2View?.findings_summary?.active_confirmed_distinct_clusters, 100);
         assert.equal(r2View?.findings_summary?.archived_confirmed_distinct_clusters, 5);
-        assert.deepEqual(r2View?.findings_summary?.active_confirmed_by_severity, {
-          critical: 0,
-          high: 3,
-          medium: 97,
-          low: 0,
-          unset: 0,
-        });
+        assert.deepEqual(r2View?.findings_summary?.active_confirmed_by_severity, { critical: 0, high: 3, medium: 97, low: 0, unset: 0 });
         assert.equal(r2View?.findings_summary?.current_round?.round_number, 2);
         assert.equal(r2View?.findings_summary?.current_round?.active_confirmed_distinct_clusters, 0);
 
@@ -1928,17 +1898,10 @@ if (!testDatabaseUrl) {
             rawPayload: {
               reason_code: "goal_achieved",
               reason_detail: "误将总数 105 当作高危达成",
-              achievement_basis: {
-                kind: "finding_threshold",
-                scope: "project_cumulative",
-                severities: ["critical", "high"],
-                claimed_count: 105,
-              },
+              achievement_basis: { kind: "finding_threshold", scope: "project_cumulative", severities: ["critical", "high"], claimed_count: 105 },
             },
           }),
-          (err: unknown) =>
-            err instanceof Error
-            && /真实数量为 3/.test(err.message),
+          (err: unknown) => err instanceof Error && /真实数量为 3/.test(err.message),
         );
 
         // 2) 第 2 轮零派发零新完成画布，仅引用第 1 轮历史画布 -> ControlInputError 拦截
@@ -1949,16 +1912,10 @@ if (!testDatabaseUrl) {
             rawPayload: {
               reason_code: "goal_achieved",
               reason_detail: "误复用第 1 轮已完成画布秒结第 2 轮",
-              achievement_basis: {
-                kind: "deliverable_completed",
-                completed_canvas_ids: [canvasHist],
-              },
+              achievement_basis: { kind: "deliverable_completed", completed_canvas_ids: [canvasHist] },
             },
           }),
-          (err: unknown) =>
-            err instanceof Error
-            && /第 2 轮/.test(err.message)
-            && /dispatched_canvas_count=0/.test(err.message),
+          (err: unknown) => err instanceof Error && /第 2 轮/.test(err.message) && /dispatched_canvas_count=0/.test(err.message),
         );
 
         // 目标轮次仍保持 active 且 autopilot_enabled=true
