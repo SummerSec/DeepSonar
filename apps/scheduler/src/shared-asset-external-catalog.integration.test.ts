@@ -385,6 +385,9 @@ test(
     assert.equal((reExportedSnap.shared_assets_catalog_summary as Record<string, unknown>).total_count, 7);
 
     // 9. 导入包中 item_count 不符的冻结目录须被拒绝并标引用作业为 unavailable
+    const reExportedCanvases = readJsonl(origPack.files, "data/canvases.jsonl");
+    const reExportedCanvasId = String(reExportedCanvases[0]?.source_id ?? "");
+    assert.ok(reExportedCanvasId, "重导出归档必须包含画布记录");
     const badRev = "rev-corrupted-count";
     const badFiles = new Map(origPack.files);
     badFiles.delete("checksums.sha256");
@@ -401,7 +404,7 @@ test(
       jobsKey,
       Buffer.from(`${prevJobs}${prevJobs && !prevJobs.endsWith("\n") ? "\n" : ""}${JSON.stringify({
         source_id: randomUUID(),
-        source_canvas_id: canvasB,
+        source_canvas_id: reExportedCanvasId,
         type: "audit",
         status: "succeeded",
         agent_snapshot_json: {
