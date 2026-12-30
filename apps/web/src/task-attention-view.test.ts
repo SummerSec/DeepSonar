@@ -115,3 +115,15 @@ test("#1940 任务 URL 状态读写与旁路规则", () => {
   assert.equal(shouldAutoBypassTaskFocus({ listStatus: "active", filter: "unfinished", hasDateRange: false }), true);
   assert.equal(shouldAutoBypassTaskFocus({ listStatus: "active", filter: "", hasDateRange: true }), true);
 });
+
+test("#2011 仅含低于门槛原语或已排除记录且无活跃发现的任务不得冒充近期有结果", () => {
+  const partition = partitionTasksByAttention([
+    makeCanvas("below-only", { finding_count: 0, confirmed_count: 0, below_threshold_finding_count: 2, report_status: "succeeded", succeeded_report_count: 1 }),
+    makeCanvas("excluded-only", { finding_count: 0, confirmed_count: 0, excluded_or_archived_finding_count: 3, report_status: "succeeded", succeeded_report_count: 1 }),
+    makeCanvas("truly-empty-report", { finding_count: 0, confirmed_count: 0, report_status: "succeeded", succeeded_report_count: 1 }),
+    makeCanvas("hidden-plus-needs-human", { finding_count: 0, confirmed_count: 0, below_threshold_finding_count: 1, needs_human_finding_count: 1 }),
+  ], NOW);
+
+  assert.deepEqual(partition.primary.map((c) => c.id), ["truly-empty-report", "hidden-plus-needs-human"]);
+  assert.deepEqual(partition.recentNoFindings.map((c) => c.id), ["below-only", "excluded-only"]);
+});

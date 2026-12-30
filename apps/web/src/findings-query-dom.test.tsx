@@ -718,3 +718,46 @@ test("FindingsPage defaults to 4 core columns, supports toggling source/location
     }
   }
 });
+
+test("#2011 secondary view tabs preserve canvas/date/q, clear conflicting filters, and keep compose enabled on below_threshold", async () => {
+  const env = setup();
+  const router = createMemoryRouter(
+    [{ path: "/projects/:projectId/findings", element: <FindingsPage scope="project" /> }],
+    { initialEntries: ["/projects/project-a/findings?canvas=c1&q=sqli&severity=high&verify=confirmed&disposition=open&cursor=p2"] },
+  );
+  const tab = (label: string) =>
+    Array.from(env.container.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find((el) => el.textContent?.includes(label))!;
+  try {
+    await act(async () => env.root.render(<RouterProvider router={router} />));
+    await act(async () => env.requests[0].pending.resolve(page("active-item")));
+
+    await act(async () => tab("低于门槛的原语").click());
+    const belowReq = env.requests[1]!;
+    assert.equal(belowReq.options?.attention_scope, "below_threshold");
+    assert.equal(belowReq.options?.canvas_id, "c1");
+    assert.equal(belowReq.options?.q, "sqli");
+    assert.equal(belowReq.options?.severity, undefined);
+    assert.equal(belowReq.options?.verify_status, undefined);
+    assert.equal(belowReq.options?.disposition, undefined);
+    assert.equal(belowReq.options?.after, null);
+    await act(async () => belowReq.pending.resolve(page("low-primitive")));
+    const composeCheckbox = env.container.querySelector<HTMLInputElement>('input[aria-label="选择 low-primitive"]')!;
+    assert.equal(composeCheckbox.disabled, false);
+
+    // 清空筛选应保留当前 secondary view
+    const clearBtn = Array.from(env.container.querySelectorAll<HTMLButtonElement>("button")).find((el) => el.textContent?.includes("清空筛选"));
+    assert.ok(clearBtn);
+    await act(async () => clearBtn.click());
+    assert.equal(router.state.location.search.includes("view=below_threshold"), true);
+    assert.equal(env.requests[2]?.options?.attention_scope, "below_threshold");
+    await act(async () => env.requests[2]!.pending.resolve(page("low-after-clear")));
+
+    await act(async () => tab("已驳回 / 归档 / 误报").click());
+    assert.equal(env.requests[3]?.options?.attention_scope, "excluded_or_archived");
+    await act(async () => env.requests[3]!.pending.resolve(page("dismissed-item")));
+    assert.match(env.container.textContent ?? "", /dismissed-item/);
+  } finally {
+    router.dispose();
+    await env.cleanup();
+  }
+});

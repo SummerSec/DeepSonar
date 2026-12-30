@@ -182,3 +182,13 @@ test("vulnology summary passes through read-only counts without altering finding
     blocking: 1,
   });
 });
+
+test("#2011 ops totals expose secondary below-threshold and excluded counts without inflating active findings", () => {
+  const result = ops({
+    belowThresholdFindings: 3,
+    excludedOrArchivedFindings: 2,
+  });
+  assert.equal(result.totals.findings, 2);
+  assert.equal(result.totals.below_threshold_findings, 3);
+  assert.equal(result.totals.excluded_or_archived_findings, 2);
+});

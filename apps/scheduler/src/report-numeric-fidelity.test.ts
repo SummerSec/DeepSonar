@@ -279,15 +279,36 @@ test("task report chapters split refuted/inconclusive and SARIF stays confirmed-
   });
   const resolved = finalizeTaskReportMarkdown(input, "too short");
   assert.equal(resolved.usedDefault, "coverage");
-  assert.match(resolved.markdown, /## 已排除/);
+  assert.match(resolved.markdown, /## 已确认问题/);
   assert.match(resolved.markdown, /## 未证实/);
+  assert.match(resolved.markdown, /## 待人工确认 \/ 验证限制/);
+  assert.doesNotMatch(resolved.markdown, /## 已排除/);
+  assert.match(resolved.markdown, /## 附录：未展开记录汇总/);
+  assert.match(resolved.markdown, /已驳回 \/ 归档 \/ 确认误报（1 条）/);
   assert.match(resolved.markdown, /Not a vuln/);
   assert.match(resolved.markdown, /Budget exhausted/);
-  assert.match(resolved.markdown, /未证实，不是已排除/);
+  const mainBody = resolved.markdown.split("## 附录：未展开记录汇总")[0] ?? "";
+  assert.doesNotMatch(mainBody, /finding-refuted/);
   const sarif = buildSarifFromConfirmed(input) as {
     runs: Array<{ results: Array<{ ruleId: string }> }>;
   };
   assert.deepEqual(sarif.runs[0]?.results.map((row) => row.ruleId), ["finding-1"]);
+  const archivedConfirmed: ReportInputFinding = {
+    ...finding,
+    id: "finding-confirmed-archived",
+    verify_status: "confirmed",
+    disposition: "archived",
+  };
+  const includeAllInput = reportInput({
+    ...input,
+    findings: [finding, archivedConfirmed],
+    confirmed_findings: [finding],
+    excluded_or_archived_findings: [archivedConfirmed],
+  });
+  const defaultSarif = buildSarifFromConfirmed(includeAllInput) as { runs: Array<{ results: Array<{ ruleId: string }> }> };
+  assert.deepEqual(defaultSarif.runs[0]?.results.map((row) => row.ruleId), ["finding-1"]);
+  const fullSarif = buildSarifFromConfirmed(includeAllInput, { includeAll: true }) as { runs: Array<{ results: Array<{ ruleId: string }> }> };
+  assert.deepEqual(fullSarif.runs[0]?.results.map((row) => row.ruleId), ["finding-1", "finding-confirmed-archived"]);
 });
 
 
