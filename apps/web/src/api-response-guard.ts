@@ -179,3 +179,14 @@ export function isDataImportRowShape(record: Record<string, unknown>): boolean {
 export function isWorkspaceSnapshotListShape(record: Record<string, unknown>): boolean {
   return hasArrayField(record, "items");
 }
+
+export function isProjectWorkspaceSnapshotListShape(record: Record<string, unknown>): boolean {
+  return (
+    hasStringField(record, "project_id")
+    && hasArrayField(record, "items")
+    && hasNumberField(record, "total")
+    && hasNumberField(record, "limit")
+    && hasNumberField(record, "offset")
+    && hasBooleanField(record, "has_more")
+  );
+}

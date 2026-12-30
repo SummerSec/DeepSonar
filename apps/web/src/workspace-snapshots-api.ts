@@ -2,10 +2,21 @@ import type { WorkspaceSnapshotKind, WorkspaceSnapshotOrigin, WorkspaceSnapshotS
 import { authFetch } from "./auth-session";
 import {
   extractJsonErrorDetail,
+  isProjectWorkspaceSnapshotListShape,
   isWorkspaceSnapshotListShape,
   parseValidatedJsonRecord,
   readOptionalJsonRecord,
 } from "./api-response-guard";
+
+export class WorkspaceSnapshotHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "WorkspaceSnapshotHttpError";
+    this.status = status;
+  }
+}
 
 export interface WorkspaceSnapshotItem {
   id: string;
@@ -39,6 +50,19 @@ export interface WorkspaceSnapshotListResponse {
   items: WorkspaceSnapshotItem[];
   limit: number;
   offset: number;
+}
+
+export interface ProjectWorkspaceSnapshotItem extends WorkspaceSnapshotItem {
+  canvas_title: string | null;
+}
+
+export interface ProjectWorkspaceSnapshotListResponse {
+  project_id: string;
+  items: ProjectWorkspaceSnapshotItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
 }
 
 export interface WorkspaceSnapshotRevokeResult {
@@ -79,12 +103,43 @@ export function formatSnapshotBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
-async function parseErrorMessage(response: Response, fallback: string): Promise<string> {
+async function throwResponseError(response: Response, fallback: string): Promise<never> {
   const { message } = extractJsonErrorDetail(await readOptionalJsonRecord(response));
-  return message || fallback;
+  throw new WorkspaceSnapshotHttpError(message || fallback, response.status);
 }
 
 export const workspaceSnapshotsApi = {
+  async listByProject(
+    projectId: string,
+    params: {
+      kind?: WorkspaceSnapshotKind;
+      status?: WorkspaceSnapshotStatus;
+      canvasId?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<ProjectWorkspaceSnapshotListResponse> {
+    const query = new URLSearchParams();
+    if (params.kind) query.set("kind", params.kind);
+    if (params.status) query.set("status", params.status);
+    if (params.canvasId) query.set("canvas_id", params.canvasId);
+    if (params.limit != null) query.set("limit", String(params.limit));
+    if (params.offset != null) query.set("offset", String(params.offset));
+    const qs = query.toString();
+    const url = `/api/projects/${encodeURIComponent(projectId)}/workspace-snapshots${qs ? `?${qs}` : ""}`;
+    const response = await authFetch(url, { signal });
+    if (!response.ok) {
+      await throwResponseError(response, "项目工作区快照列表读取失败");
+    }
+    return parseValidatedJsonRecord<ProjectWorkspaceSnapshotListResponse>(
+      response,
+      url,
+      isProjectWorkspaceSnapshotListShape,
+      "项目工作区快照列表",
+    );
+  },
+
   async list(
     projectId: string,
     canvasId: string,
@@ -100,7 +155,7 @@ export const workspaceSnapshotsApi = {
     const url = `/api/projects/${encodeURIComponent(projectId)}/canvases/${encodeURIComponent(canvasId)}/workspace-snapshots${qs ? `?${qs}` : ""}`;
     const response = await authFetch(url, { signal });
     if (!response.ok) {
-      throw new Error(await parseErrorMessage(response, "工作区快照列表读取失败"));
+      await throwResponseError(response, "工作区快照列表读取失败");
     }
     return parseValidatedJsonRecord<WorkspaceSnapshotListResponse>(response, url, isWorkspaceSnapshotListShape, "工作区快照列表");
   },
@@ -109,7 +164,7 @@ export const workspaceSnapshotsApi = {
     const url = `/api/projects/${encodeURIComponent(projectId)}/canvases/${encodeURIComponent(canvasId)}/workspace-snapshots/${encodeURIComponent(snapshotId)}/archive`;
     const response = await authFetch(url, { method: "POST" });
     if (!response.ok) {
-      throw new Error(await parseErrorMessage(response, "工作区快照归档失败"));
+      await throwResponseError(response, "工作区快照归档失败");
     }
     return parseValidatedJsonRecord<WorkspaceSnapshotArchiveResult>(response, url, undefined, "工作区快照归档结果");
   },
@@ -127,16 +182,20 @@ export const workspaceSnapshotsApi = {
       body: JSON.stringify(reason?.trim() ? { reason: reason.trim() } : {}),
     });
     if (!response.ok) {
-      throw new Error(await parseErrorMessage(response, "工作区快照撤销失败"));
+      await throwResponseError(response, "工作区快照撤销失败");
     }
     return parseValidatedJsonRecord<WorkspaceSnapshotRevokeResult>(response, url, undefined, "工作区快照撤销结果");
   },
 
-  async downloadArchive(projectId: string, canvasId: string, item: WorkspaceSnapshotItem): Promise<void> {
+  async downloadArchive(
+    projectId: string,
+    canvasId: string,
+    item: Pick<WorkspaceSnapshotItem, "id" | "kind" | "snapshot_version" | "content_sha256">,
+  ): Promise<void> {
     const url = `/api/projects/${encodeURIComponent(projectId)}/canvases/${encodeURIComponent(canvasId)}/workspace-snapshots/${encodeURIComponent(item.id)}/archive`;
     const response = await authFetch(url);
     if (!response.ok) {
-      throw new Error(await parseErrorMessage(response, "工作区快照归档下载失败"));
+      await throwResponseError(response, "工作区快照归档下载失败");
     }
     const blob = await response.blob();
     const objectUrl = URL.createObjectURL(blob);
