@@ -1,0 +1,251 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  deriveContextDomainTags,
+  normalizeSharedAssetDomainTags,
+  normalizeSharedAssetLifecycle,
+  normalizeSharedAssetRole,
+} from "./artifact-metadata.js";
+import {
+  buildCompactSnapshotSharedAssets,
+  hydrateSnapshotSharedAssets,
+  SharedAssetFrozenCatalogUnavailableError,
+} from "./frozen-catalog-store.js";
+import { shouldExposeSharedAssetPromptHint } from "./on-demand-delivery.js";
+import type { SharedAssetSelection } from "./application.js";
+import { extractFrozenHubReuseCounts } from "../../hub-project-reuse-baseline.js";
+import { sanitizeAgentSnapshot, sanitizeFrozenSharedAssetCatalogItems } from "../../transfer/sanitize.js";
+
+function makeAsset(overrides: Partial<SharedAssetSelection> = {}): SharedAssetSelection {
+  return {
+    asset_id: "11111111-1111-4111-8111-111111111111",
+    version_id: "22222222-2222-4222-8222-222222222222",
+    version: 1,
+    scope: "project",
+    project_id: "33333333-3333-4333-8333-333333333333",
+    finding_id: null,
+    key: "scripts/check.sh",
+    sha256: "a".repeat(64),
+    bytes: 128,
+    content_type: "text/plain",
+    origin: "human",
+    labels: { summary: "检查脚本" },
+    mount_path: "/workspace/.deepsonar/shared/project/scripts/check.sh",
+    initial_delivery: false,
+    delivery_mode: "candidate",
+    selection_reason: "scope_candidate",
+    selection_basis: ["scope_candidate"],
+    lifecycle: "project_reusable",
+    source_canvas_id: null,
+    artifact_role: "harness",
+    domain_tags: ["web"],
+    classification: {
+      domains: [],
+      kinds: [],
+      platforms: [],
+      suggestions: { domains: [], kinds: [], platforms: [] },
+      revision: 0,
+    },
+    classification_revision: 0,
+    ...overrides,
+  };
+}
+
+test("normalizeSharedAssetLifecycle: Agent 画布内默认 canvas_artifact，平台资产禁止 canvas_artifact", () => {
+  assert.deepEqual(
+    normalizeSharedAssetLifecycle({ scope: "project", origin: "agent", canvasId: "44444444-4444-4444-8444-444444444444" }),
+    { lifecycle: "canvas_artifact", sourceCanvasId: "44444444-4444-4444-8444-444444444444" },
+  );
+  assert.deepEqual(
+    normalizeSharedAssetLifecycle({ scope: "project", origin: "agent", canvasId: null }),
+    { lifecycle: "project_reusable", sourceCanvasId: null },
+  );
+  assert.deepEqual(
+    normalizeSharedAssetLifecycle({ scope: "project", origin: "human", canvasId: "44444444-4444-4444-8444-444444444444" }),
+    { lifecycle: "project_reusable", sourceCanvasId: "44444444-4444-4444-8444-444444444444" },
+  );
+  assert.throws(
+    () => normalizeSharedAssetLifecycle({ scope: "platform", origin: "human", lifecycle: "canvas_artifact" }),
+    /asset_platform_lifecycle_forbidden/,
+  );
+  assert.throws(
+    () => normalizeSharedAssetLifecycle({ scope: "project", origin: "agent", lifecycle: "unknown" }),
+    /invalid_asset_lifecycle/,
+  );
+});
+
+test("normalizeSharedAssetRole / DomainTags / deriveContextDomainTags 规范化与去重", () => {
+  assert.equal(normalizeSharedAssetRole(undefined), "other");
+  assert.equal(normalizeSharedAssetRole("HARNESS"), "harness");
+  assert.throws(() => normalizeSharedAssetRole("arbitrary_role"), /invalid_asset_role/);
+
+  assert.deepEqual(normalizeSharedAssetDomainTags(["Web", "web", "android-14"]), ["web", "android-14"]);
+  assert.throws(() => normalizeSharedAssetDomainTags(["bad tag with space"]), /invalid_asset_domain_tags/);
+  assert.throws(
+    () => normalizeSharedAssetDomainTags(Array.from({ length: 17 }, (_, i) => `tag-${i}`)),
+    /invalid_asset_domain_tags/,
+  );
+
+  const derived = deriveContextDomainTags({
+    explicitTags: ["auth", "Auth"],
+    targetJson: {
+      environment: "HarmonyOS",
+      tags: ["payment", "api"],
+    },
+    runtimeImageKey: "deepsonar-reverse",
+  });
+  assert.ok(derived.includes("auth"));
+  assert.equal(derived.filter((t) => t === "auth").length, 1);
+  assert.ok(derived.length <= 16);
+});
+
+test("buildCompactSnapshotSharedAssets 仅保留显式/初始交付项并准确计算摘要", () => {
+  const explicit = makeAsset({
+    version_id: "22222222-2222-4222-8222-222222222201",
+    initial_delivery: true,
+    delivery_mode: "delivered",
+    selection_reason: "explicit_user_input",
+    selection_basis: ["explicit_user_input"],
+    blob_uri: "blobs/should-strip",
+    classification: {
+      domains: ["web"],
+      kinds: ["source"],
+      platforms: [],
+      suggestions: { domains: [], kinds: [], platforms: [] },
+      revision: 1,
+    },
+  });
+  const candidateAgent = makeAsset({
+    version_id: "22222222-2222-4222-8222-222222222202",
+    origin: "agent",
+    initial_delivery: false,
+    delivery_mode: "candidate",
+    selection_reason: "scope_candidate",
+    selection_basis: ["scope_candidate"],
+    classification: {
+      domains: [],
+      kinds: [],
+      platforms: [],
+      suggestions: { domains: [], kinds: [], platforms: [] },
+      revision: 0,
+    },
+  });
+
+  const built = buildCompactSnapshotSharedAssets([explicit, candidateAgent], "rev-abc");
+  assert.equal(built.catalogRef, "rev-abc");
+  assert.equal(built.compactAssets.length, 1);
+  assert.equal(built.compactAssets[0]?.version_id, explicit.version_id);
+  assert.equal("blob_uri" in (built.compactAssets[0] as unknown as Record<string, unknown>), false);
+  assert.deepEqual(built.catalogSummary, {
+    total_count: 2,
+    initial_delivery_count: 1,
+    explicit_count: 1,
+    unclassified_count: 1,
+    unclassified_agent_count: 1,
+  });
+});
+
+test("hydrateSnapshotSharedAssets: 外置缺失 fail-closed，历史内联只读兼容", async () => {
+  const legacyAsset = makeAsset();
+  const legacyDb = async () => {
+    throw new Error("should not query DB for legacy inline snapshot");
+  };
+  const legacyResult = await hydrateSnapshotSharedAssets(
+    legacyDb as never,
+    "33333333-3333-4333-8333-333333333333",
+    { shared_assets: [legacyAsset], shared_assets_catalog_ref: null },
+  );
+  assert.equal(legacyResult.length, 1);
+
+  const missingDb = async () => [];
+  await assert.rejects(
+    () => hydrateSnapshotSharedAssets(
+      missingDb as never,
+      "33333333-3333-4333-8333-333333333333",
+      { shared_assets: [], shared_assets_catalog_ref: "rev-missing" },
+    ),
+    (err: unknown) => err instanceof SharedAssetFrozenCatalogUnavailableError && err.selectionRevision === "rev-missing",
+  );
+});
+
+test("精简快照消费者（prompt hint、hub reuse baseline）从 catalog_summary 读取完整计数", () => {
+  const compactSnapshot = {
+    name: "audit",
+    role_kind: "role" as const,
+    platform_tools: ["list_shared_assets", "request_shared_asset"] as ("list_shared_assets" | "request_shared_asset")[],
+    shared_assets: [],
+    shared_assets_catalog_ref: "rev-123",
+    shared_assets_catalog_summary: {
+      total_count: 5,
+      initial_delivery_count: 0,
+      explicit_count: 0,
+      unclassified_count: 2,
+      unclassified_agent_count: 1,
+    },
+    shared_assets_isolation_mode: "standard" as const,
+    shared_assets_policy: {
+      policy_version: "1",
+      isolation_mode: "standard" as const,
+      can_list_catalog: true,
+      can_request_assets: true,
+      allow_initial_delivery: false,
+      expose_prompt_hint: true,
+      initial_delivery_version_ids: [],
+      explicitly_associated_version_ids: [],
+    },
+  };
+  assert.equal(shouldExposeSharedAssetPromptHint(compactSnapshot, "audit"), true);
+
+  const counts = extractFrozenHubReuseCounts(
+    {
+      ...compactSnapshot,
+      role_kind: "hub",
+      shared_assets_isolation_mode: "catalog_readonly",
+      shared_assets_policy: {
+        isolation_mode: "catalog_readonly",
+        can_list_catalog: true,
+        expose_prompt_hint: true,
+      },
+    },
+    ["list_shared_assets"],
+    "33333333-3333-4333-8333-333333333333",
+  );
+  assert.equal(counts.sharedAssetCandidateCount, 5);
+  assert.equal(counts.unclassifiedSharedAssetCount, 2);
+  assert.equal(counts.unclassifiedAgentSharedAssetCount, 1);
+});
+
+test("transfer sanitize 保留外置引用与摘要并严格剥离 blob_uri/labels/classification", () => {
+  const items = sanitizeFrozenSharedAssetCatalogItems([
+    {
+      ...makeAsset(),
+      blob_uri: "s3://secret-bucket/blob",
+      labels: { internal: "drop-me" },
+      classification: { domains: ["web"] },
+    },
+  ]);
+  assert.equal(items.length, 1);
+  assert.equal(items[0]?.artifact_role, "harness");
+  assert.equal(items[0]?.lifecycle, "project_reusable");
+  assert.deepEqual(items[0]?.domain_tags, ["web"]);
+  assert.equal("blob_uri" in items[0]!, false);
+  assert.equal("labels" in items[0]!, false);
+  assert.equal("classification" in items[0]!, false);
+
+  const snap = sanitizeAgentSnapshot({
+    shared_assets: [],
+    shared_assets_catalog_ref: "rev-x",
+    shared_assets_catalog_summary: {
+      total_count: 3,
+      initial_delivery_count: 1,
+      explicit_count: 1,
+      unclassified_count: 0,
+      unclassified_agent_count: 0,
+      extra_field: 999,
+    },
+    shared_assets_catalog_resolution: "unavailable",
+  });
+  assert.equal(snap.shared_assets_catalog_ref, "rev-x");
+  assert.equal(snap.shared_assets_catalog_resolution, "unavailable");
+  assert.equal("extra_field" in (snap.shared_assets_catalog_summary as Record<string, unknown>), false);
+});

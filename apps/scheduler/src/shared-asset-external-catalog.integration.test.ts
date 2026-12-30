@@ -1,0 +1,288 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import postgres from "postgres";
+
+const base = process.env.TEST_DATABASE_URL;
+
+test(
+  "#2013 外置冻结目录、画布工件隔离/提升、Barry04 保留与删除保护及 SummerSec 跨实例迁移",
+  { skip: !base && "需要 TEST_DATABASE_URL" },
+  async (t) => {
+    const admin = postgres(base!, { max: 1 });
+    const dbName = `shared_asset_ext_cat_${randomUUID().replaceAll("-", "")}`;
+    const blobDir = await mkdtemp(join(tmpdir(), "ext-cat-blob-"));
+    const transferDir = await mkdtemp(join(tmpdir(), "ext-cat-xfer-"));
+    const url = new URL(base!);
+    url.pathname = `/${dbName}`;
+    await admin`CREATE DATABASE ${admin(dbName)}`;
+
+    Object.assign(process.env, {
+      DATABASE_URL: url.href,
+      AGENT_MODE: "fake",
+      BLOB_DIR: blobDir,
+      BLOB_STORE: "fs",
+      TRANSFER_DIR: transferDir,
+      DEEPSONAR_AUTH_REQUIRED: "true",
+    });
+
+    const { sql, migrate } = await import("./db.js");
+    const { default: Fastify } = await import("fastify");
+    const app = Fastify();
+    t.after(async () => {
+      await app.close();
+      await sql.end({ timeout: 5 });
+      await admin`DROP DATABASE ${admin(dbName)}`;
+      await admin.end();
+      await rm(blobDir, { recursive: true, force: true });
+      await rm(transferDir, { recursive: true, force: true });
+    });
+
+    await migrate();
+    const { authHook, generateToken } = await import("./auth.js");
+    const { registerRoutes } = await import("./routes.js");
+    const {
+      createSharedAsset,
+      deleteSharedAsset,
+      executeListSharedAssetsForJob,
+      loadSharedAssetUsageProjections,
+      resolveSharedAssetSelection,
+    } = await import("./domains/shared-assets/index.js");
+    const { runExport } = await import("./transfer/export.js");
+    const { applyImport, buildPreview } = await import("./transfer/import.js");
+
+    app.addHook("onRequest", authHook);
+    await app.register((await import("@fastify/websocket")).default);
+    registerRoutes(app);
+    await app.ready();
+
+    const projectId = randomUUID();
+    const canvasA = randomUUID();
+    const canvasB = randomUUID();
+    await sql`INSERT INTO projects(id, name) VALUES (${projectId}, '外置冻结目录验收项目')`;
+    await sql`INSERT INTO canvases(id, project_id, title, target_json) VALUES
+      (${canvasA}, ${projectId}, '画布A', '{}'::jsonb),
+      (${canvasB}, ${projectId}, '画布B', '{}'::jsonb)`;
+
+    const mintToken = async (pid: string | null, scopes: string[]) => {
+      const key = generateToken();
+      await sql`INSERT INTO api_tokens(name, project_id, token_prefix, token_hash, scopes)
+        VALUES (${randomUUID()}, ${pid}, ${key.prefix}, ${key.hash}, ${scopes})`;
+      return { authorization: `Bearer ${key.plaintext}` };
+    };
+    const writeHeaders = await mintToken(projectId, ["assets:read", "assets:write"]);
+
+    // 1. 创建项目复用资产 + 画布A专属工件 + 一份旧内联引用专属资产
+    const reusableAsset = await createSharedAsset({
+      scope: "project",
+      projectId,
+      key: "docs/reusable.txt",
+      contentType: "text/plain",
+      bytes: Buffer.from("reusable-content"),
+      origin: "human",
+      actor: "tester",
+      lifecycle: "project_reusable",
+      artifactRole: "config",
+      domainTags: ["api", "baseline"],
+    });
+    const producerJob = randomUUID();
+    const producerAttempt = randomUUID();
+    const producerSandbox = `sbx-${randomUUID()}`;
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, sandbox_id, lease_expires_at, agent_snapshot_json)
+      VALUES (${producerJob}, ${projectId}, ${canvasA}, 'audit', 'running', ${producerSandbox}, now() + interval '10 minutes', ${sql.json({ name: "audit", role_kind: "role" } as never)})`;
+    await sql`INSERT INTO job_attempts(id, job_id, attempt_no, status, cancel_requested)
+      VALUES (${producerAttempt}, ${producerJob}, 1, 'active', false)`;
+    const canvasArtifact = await createSharedAsset({
+      scope: "project",
+      projectId,
+      key: "tmp/canvas-a-note.txt",
+      contentType: "text/plain",
+      bytes: Buffer.from("canvas-a-only"),
+      origin: "agent",
+      actor: "agent-a",
+      jobId: producerJob,
+      attemptId: producerAttempt,
+      sandboxId: producerSandbox,
+      sourceCanvasId: canvasA,
+      artifactRole: "evidence",
+      domainTags: ["auth"],
+    });
+    assert.equal(canvasArtifact.lifecycle, "canvas_artifact");
+    assert.equal(canvasArtifact.source_canvas_id, canvasA);
+
+    // 2. 画布A可见该 canvas_artifact，画布B不可见
+    const selA = await resolveSharedAssetSelection(sql, projectId, [], {
+      canvasId: canvasA,
+      allowedTools: ["list_shared_assets", "request_shared_asset"],
+    });
+    const selB = await resolveSharedAssetSelection(sql, projectId, [], {
+      canvasId: canvasB,
+      allowedTools: ["list_shared_assets", "request_shared_asset"],
+    });
+    assert.ok(selA.assets.some((a) => a.version_id === canvasArtifact.version_id));
+    assert.equal(selB.assets.some((a) => a.version_id === canvasArtifact.version_id), false);
+    assert.ok(selA.catalogRef);
+    assert.equal(selA.compactAssets.length, 0);
+    assert.equal(selA.catalogSummary.total_count, 2);
+
+    // 3. promote 后画布B可见
+    const promoteRes = await app.inject({
+      method: "POST",
+      url: `/shared-assets/${canvasArtifact.id}/promote`,
+      headers: writeHeaders,
+    });
+    assert.equal(promoteRes.statusCode, 200);
+    const promotedBody = promoteRes.json();
+    assert.equal(promotedBody.lifecycle, "project_reusable");
+
+    const selBAfter = await resolveSharedAssetSelection(sql, projectId, [], {
+      canvasId: canvasB,
+      allowedTools: ["list_shared_assets", "request_shared_asset"],
+    });
+    assert.ok(selBAfter.assets.some((a) => a.version_id === canvasArtifact.version_id));
+
+    // 4. 两个活跃 Job 共享同一外置冻结目录（去重验证 + Barry04 未绑定到期候选 2 -> 1 -> 0）
+    const selShared1 = await resolveSharedAssetSelection(sql, projectId, [], {
+      canvasId: canvasB,
+      allowedTools: ["list_shared_assets", "request_shared_asset"],
+    });
+    const selShared2 = await resolveSharedAssetSelection(sql, projectId, [], {
+      canvasId: canvasB,
+      allowedTools: ["list_shared_assets", "request_shared_asset"],
+    });
+    assert.equal(selShared1.catalogRef, selShared2.catalogRef);
+    const [{ cat_count }] = await sql<[{ cat_count: number }]>`
+      SELECT COUNT(*)::int AS cat_count FROM shared_asset_frozen_catalogs
+      WHERE project_id = ${projectId} AND selection_revision = ${selShared1.catalogRef!}`;
+    assert.equal(cat_count, 1);
+
+    const job1 = randomUUID();
+    const job2 = randomUUID();
+    const snapCompact = {
+      name: "audit",
+      role_kind: "role",
+      platform_tools: ["list_shared_assets", "request_shared_asset"],
+      shared_assets: selShared1.compactAssets,
+      shared_assets_revision: selShared1.revision,
+      shared_assets_catalog_ref: selShared1.catalogRef,
+      shared_assets_catalog_summary: selShared1.catalogSummary,
+      shared_assets_isolation_mode: selShared1.isolationMode,
+      shared_assets_policy: selShared1.policy,
+    };
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES
+      (${job1}, ${projectId}, ${canvasB}, 'audit', 'running', ${sql.json(snapCompact as never)}),
+      (${job2}, ${projectId}, ${canvasB}, 'audit', 'pending', ${sql.json(snapCompact as never)})`;
+
+    // 把 reusableAsset 版本创建日期设为 120 天前，验证 Barry04 保留计数 2 -> 1 -> 0
+    await sql`UPDATE shared_asset_versions SET created_at = now() - interval '120 days' WHERE id = ${String(reusableAsset.version_id)}`;
+    const checkRetention = async () => {
+      const map = await loadSharedAssetUsageProjections(sql, [{
+        id: String(reusableAsset.id),
+        scope_type: "project",
+        project_id: projectId,
+        status: "active",
+      }]);
+      return map.get(String(reusableAsset.id))!.retention;
+    };
+    let r = await checkRetention();
+    assert.ok(r.hold_reasons.includes("active_job_candidate"));
+    assert.equal(r.eligible, false);
+
+    await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${job1}`;
+    r = await checkRetention();
+    assert.ok(r.hold_reasons.includes("active_job_candidate"));
+    assert.equal(r.eligible, false);
+
+    await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${job2}`;
+    r = await checkRetention();
+    assert.equal(r.hold_reasons.includes("active_job_candidate"), false);
+    assert.equal(r.eligible, true);
+
+    // 5. 混合历史内联快照与外置目录快照：deleteSharedAsset 均应归档保护
+    const legacyOnly = await createSharedAsset({
+      scope: "project",
+      projectId,
+      key: "legacy/inline.txt",
+      contentType: "text/plain",
+      bytes: Buffer.from("legacy-inline"),
+      origin: "human",
+      actor: "tester",
+    });
+    const legacyJob = randomUUID();
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES
+      (${legacyJob}, ${projectId}, ${canvasA}, 'audit', 'succeeded', ${sql.json({
+        name: "audit",
+        shared_assets: [{ asset_id: legacyOnly.id, version_id: legacyOnly.version_id }],
+      } as never)})`;
+    const delLegacy = await deleteSharedAsset(String(legacyOnly.id), { expectedVersionId: String(legacyOnly.version_id) });
+    assert.equal(delLegacy.mode, "archived");
+    const delExternal = await deleteSharedAsset(String(reusableAsset.id), { expectedVersionId: String(reusableAsset.version_id) });
+    assert.equal(delExternal.mode, "archived");
+
+    // 6. 归档后，list_shared_assets 实时隐藏已归档候选（不泄露）
+    const listedAfterArchive = await executeListSharedAssetsForJob(sql, {
+      jobId: job1,
+      attemptId: null,
+      projectId,
+      findingIds: [],
+      snapshot: snapCompact as never,
+      rawInput: {},
+    });
+    assert.equal(listedAfterArchive.assets.some((a) => a.version_id === reusableAsset.version_id), false);
+
+    // 7. SummerSec 跨实例导出 -> 导入 -> 核对历史外置目录且不写入目标活跃 shared_assets；缺失目录标 unavailable
+    const missingRefJob = randomUUID();
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES
+      (${missingRefJob}, ${projectId}, ${canvasB}, 'audit', 'succeeded', ${sql.json({
+        name: "audit",
+        shared_assets: [],
+        shared_assets_catalog_ref: "rev-does-not-exist",
+        shared_assets_catalog_summary: {
+          total_count: 7,
+          initial_delivery_count: 0,
+          explicit_count: 0,
+          unclassified_count: 0,
+          unclassified_agent_count: 0,
+        },
+      } as never)})`;
+
+    const exportId = randomUUID();
+    await sql`INSERT INTO data_exports(id, project_id, scope, preset, modules_json, status, options_json)
+      VALUES (${exportId}, ${projectId}, 'project', 'full_project', ${sql.json(["tasks"] as never)}, 'pending', '{}'::jsonb)`;
+    await runExport(exportId);
+    const [exp] = await sql`SELECT status, artifact_uri, artifact_sha256, error FROM data_exports WHERE id = ${exportId}`;
+    assert.equal(exp.status, "succeeded", String(exp.error ?? ""));
+
+    const importId = randomUUID();
+    await sql`INSERT INTO data_imports(id, status, source_artifact_uri, source_sha256, selected_modules_json)
+      VALUES (${importId}, 'uploaded', ${exp.artifact_uri}, ${exp.artifact_sha256}, ${sql.json(["tasks"] as never)})`;
+    const preview = await buildPreview(importId);
+    assert.ok((preview.counts.shared_asset_frozen_catalogs as number) >= 1);
+    assert.ok(preview.warnings.some((w) => w.includes("unavailable")));
+
+    const imported = await applyImport(importId, { mode: "create_new", project_name: "导入项目-2013" }, true);
+    const [{ live_count }] = await sql<[{ live_count: number }]>`
+      SELECT COUNT(*)::int AS live_count FROM shared_assets
+      WHERE project_id = ${imported.project_id} AND status = 'active'`;
+    assert.equal(live_count, 0);
+
+    const [{ imported_cat_count }] = await sql<[{ imported_cat_count: number }]>`
+      SELECT COUNT(*)::int AS imported_cat_count FROM shared_asset_frozen_catalogs
+      WHERE project_id = ${imported.project_id} AND selection_revision = ${selShared1.catalogRef!}`;
+    assert.equal(imported_cat_count, 1);
+
+    const [importedMissingJob] = await sql<Array<{ agent_snapshot_json: Record<string, unknown> }>>`
+      SELECT agent_snapshot_json FROM jobs
+      WHERE project_id = ${imported.project_id}
+        AND agent_snapshot_json->>'shared_assets_catalog_ref' = 'rev-does-not-exist'`;
+    assert.ok(importedMissingJob);
+    assert.equal(importedMissingJob.agent_snapshot_json.shared_assets_catalog_resolution, "unavailable");
+    assert.equal(
+      (importedMissingJob.agent_snapshot_json.shared_assets_catalog_summary as Record<string, unknown>).total_count,
+      7,
+    );
+  },
+);
