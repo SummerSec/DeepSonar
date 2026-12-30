@@ -1182,7 +1182,7 @@ CREATE TABLE shared_assets (
   immutable boolean NOT NULL DEFAULT true,
   labels_json jsonb NOT NULL DEFAULT '{}',
   lifecycle text NOT NULL DEFAULT 'project_reusable',
-  source_canvas_id uuid REFERENCES canvases(id) ON DELETE SET NULL,
+  source_canvas_id text REFERENCES canvases(id) ON DELETE SET NULL,
   artifact_role text NOT NULL DEFAULT 'other',
   domain_tags_json jsonb NOT NULL DEFAULT '[]',
   status text NOT NULL DEFAULT 'active',

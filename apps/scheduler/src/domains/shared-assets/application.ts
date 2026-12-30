@@ -438,7 +438,7 @@ export async function listSharedAssets(input: AssetListQuery & {
     ? sql`AND a.domain_tags_json @> ${sql.json([input.domainTag.trim().toLowerCase()])}::jsonb`
     : sql``;
   const canvasCond = input.sourceCanvasId?.trim()
-    ? sql`AND a.source_canvas_id = ${input.sourceCanvasId.trim()}::uuid`
+    ? sql`AND a.source_canvas_id = ${input.sourceCanvasId.trim()}`
     : sql``;
   // 一次查询固定授权范围、计数和本页。每份文件只落入一个组，分页为空也返回计数。
   const rows = await sql`

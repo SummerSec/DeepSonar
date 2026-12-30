@@ -56,7 +56,7 @@ const versionFields = {
 const file = { type: "object", properties: {
   ...versionFields, classification: detail, version_origin: { type: "string", enum: ["human", "agent", "system"] },
   lifecycle: { type: "string", enum: sharedAssetLifecycles },
-  source_canvas_id: { type: "string", format: "uuid", nullable: true },
+  source_canvas_id: { type: "string", nullable: true },
   artifact_role: { type: "string", enum: sharedAssetArtifactRoles },
   domain_tags: { type: "array", items: { type: "string" }, maxItems: 16 },
 } };
@@ -172,7 +172,7 @@ export const assetDirectory = {
     lifecycle: { type: "string", enum: sharedAssetLifecycles, description: "按工件生命周期筛选（canvas_artifact 或 project_reusable）。" },
     artifact_role: { type: "string", enum: sharedAssetArtifactRoles, description: "按工件角色筛选。" },
     domain_tag: { type: "string", maxLength: 48, description: "按单个开放领域/环境标签筛选（自动转小写）。" },
-    source_canvas_id: { type: "string", format: "uuid", description: "按来源画布 UUID 筛选。" },
+    source_canvas_id: { type: "string", maxLength: 200, description: "按来源画布 ID 筛选。" },
     label: { type: "array", items: { type: "string", maxLength: 261 }, maxItems: 10, description: "业务标签精确筛选（格式 key=value，如 round=1、outcome=confirmed、evidence_kind=poc），与文件内容分类严格分离。" },
     match: { type: "string", enum: ["suggested"] }, unclassified: { type: "string", enum: assetFacets }, query: { type: "string", maxLength: 120 },
     limit: { type: "integer", minimum: 1, maximum: 100 }, offset: { type: "integer", minimum: 0 },
@@ -189,7 +189,7 @@ export const assetDirectory = {
     items: { type: "array", items: { type: "object", properties: {
       ...versionFields,
       lifecycle: { type: "string", enum: sharedAssetLifecycles },
-      source_canvas_id: { type: "string", format: "uuid", nullable: true },
+      source_canvas_id: { type: "string", nullable: true },
       artifact_role: { type: "string", enum: sharedAssetArtifactRoles },
       domain_tags: { type: "array", items: { type: "string" }, maxItems: 16 },
       classification, usage: usageSummarySchema, retention: retentionProjectionSchema,
@@ -207,7 +207,7 @@ export const assetUpload = {
     "X-Asset-Lifecycle": { type: "string", enum: sharedAssetLifecycles, description: "工件生命周期；平台资产禁止 canvas_artifact。" },
     "X-Asset-Role": { type: "string", enum: sharedAssetArtifactRoles, description: "工件角色（默认 other）。" },
     "X-Asset-Tags": { type: "string", maxLength: 2000, description: "开放领域/环境标签 JSON 字符串数组（最多 16 个）。" },
-    "X-Asset-Source-Canvas-Id": { type: "string", format: "uuid", description: "可选来源画布 UUID。" },
+    "X-Asset-Source-Canvas-Id": { type: "string", maxLength: 200, description: "可选来源画布 ID。" },
   },
   responses: { "201": file, ...conflicts },
 };

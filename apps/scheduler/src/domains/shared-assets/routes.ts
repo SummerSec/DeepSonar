@@ -69,7 +69,7 @@ const ListQuery = z.object({
   lifecycle: z.enum(sharedAssetLifecycles).optional(),
   artifact_role: z.enum(sharedAssetArtifactRoles).optional(),
   domain_tag: z.string().trim().min(1).max(48).optional(),
-  source_canvas_id: z.string().uuid().optional(),
+  source_canvas_id: z.string().trim().min(1).max(200).optional(),
   label: repeatedLabelPairs,
   unclassified: z.enum(assetFacets).optional(),
   match: z.literal("suggested").optional(),
@@ -113,7 +113,7 @@ const UploadHeaders = z.object({
   "x-asset-lifecycle": z.enum(sharedAssetLifecycles).optional(),
   "x-asset-role": z.enum(sharedAssetArtifactRoles).optional(),
   "x-asset-tags": z.string().max(2000).optional(),
-  "x-asset-source-canvas-id": z.string().uuid().optional(),
+  "x-asset-source-canvas-id": z.string().trim().min(1).max(200).optional(),
 }).passthrough();
 
 function errorReply(reply: FastifyReply, error: unknown) {

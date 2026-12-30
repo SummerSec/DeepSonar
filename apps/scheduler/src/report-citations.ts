@@ -2,7 +2,8 @@ import type { ReportCitations } from "@deepsonar/shared-types";
 import { ControlInputError } from "./control-input.js";
 import type { sql } from "./db.js";
 import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
-import { hydrateSnapshotSharedAssets, type SharedAssetSelection } from "./domains/shared-assets/index.js";
+import { hydrateSnapshotSharedAssets } from "./domains/shared-assets/frozen-catalog-store.js";
+import type { SharedAssetSelection } from "./domains/shared-assets/index.js";
 import { SHARED_ASSET_DELIVER_EFFECT_KIND } from "./domains/shared-assets/on-demand-delivery.js";
 import { readFrozenReportInput } from "./report-input.js";
 
