@@ -8,6 +8,7 @@ on:
       - "deploy/opensandbox/ipv6_support.py"
       - "deploy/opensandbox/mitmproxy/requirements-egress-extra.txt"
       - "deploy/opensandbox/mitmproxy/traffic_audit_addon.py"
+      - "deploy/opensandbox/mitmproxy/traffic_audit_shipper_errors.py"
       - "deploy/opensandbox/mitmproxy/deepsonar-egress-entrypoint.sh"
       - ".github/workflows/egress-image.yml"
   push:
@@ -18,6 +19,7 @@ on:
       - "deploy/opensandbox/ipv6_support.py"
       - "deploy/opensandbox/mitmproxy/requirements-egress-extra.txt"
       - "deploy/opensandbox/mitmproxy/traffic_audit_addon.py"
+      - "deploy/opensandbox/mitmproxy/traffic_audit_shipper_errors.py"
       - "deploy/opensandbox/mitmproxy/deepsonar-egress-entrypoint.sh"
       - ".github/workflows/egress-image.yml"
   workflow_dispatch:

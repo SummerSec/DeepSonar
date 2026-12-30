@@ -1323,34 +1323,27 @@ def parse_egress_trace_line(line: str) -> dict[str, Any] | None:
     return None
 
 
-def _is_payload_reset_error(err: str | None) -> bool:
-    if not err:
-        return False
-    if err in ("http_413", "http_502"):
-        return True
-    low = err.lower()
-    return any(
-        token in low
-        for token in (
-            "broken pipe",
-            "brokenpipeerror",
-            "connectionreseterror",
-            "connection reset",
-            "remotedisconnected",
-            "epipe",
-            "econnreset",
+def _load_shipper_errors_module() -> Any:
+    try:
+        import traffic_audit_shipper_errors as mod  # type: ignore[import-not-found]
+        return mod
+    except ImportError:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "traffic_audit_shipper_errors",
+            Path(__file__).resolve().with_name("traffic_audit_shipper_errors.py"),
         )
-    )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
 
 
-def _is_transient_shipper_error(err: str | None) -> bool:
-    if not err:
-        return False
-    if err in ("http_429", "http_500", "http_502", "http_503", "http_504"):
-        return True
-    if err.startswith("http_"):
-        return False
-    return err not in ("missing_config", "invalid_ingest_url")
+_SHIPPER_ERRORS = _load_shipper_errors_module()
+_http_status_from_error = _SHIPPER_ERRORS._http_status_from_error
+_extract_safe_http_error = _SHIPPER_ERRORS._extract_safe_http_error
+_is_payload_reset_error = _SHIPPER_ERRORS._is_payload_reset_error
+_is_transient_shipper_error = _SHIPPER_ERRORS._is_transient_shipper_error
 
 
 class _SchedulerIngestShipper:
@@ -1585,13 +1578,14 @@ class _SchedulerIngestShipper:
                         break
                 resp = early_resp if early_resp is not None else conn.getresponse()
                 status = int(resp.status)
+                err_body = b""
                 try:
-                    resp.read()
+                    err_body = resp.read(4096)
                 except Exception:
                     pass
                 if 200 <= status < 300:
                     return True, False, None
-                last_err = f"http_{status}"
+                last_err = _extract_safe_http_error(status, err_body)
                 if status in (401, 403):
                     return False, True, last_err
                 if 400 <= status < 500:
@@ -1879,13 +1873,15 @@ class _SchedulerIngestShipper:
                     self._last_error = err
                     self._drained.set()
                 return False
-            # Recover from 413 Payload Too Large, 409 single-seq conflict in a multi-record batch,
-            # or large-body 502/Broken pipe/reset by splitting multi-record batches without losing raw_payload.
+            # Recover from 413 Payload Too Large, 409 single-seq conflict, persistent http_500
+            # (isolate a single poison record without dropping the whole batch), or large-body
+            # 502/Broken pipe/reset by splitting multi-record batches without losing raw_payload.
+            err_status = _http_status_from_error(err)
             payload_bytes = self._estimate_item_bytes({"records": batch})
             size_related_reset = _is_payload_reset_error(err) and (
-                err == "http_413" or payload_bytes > self._split_retry_min_bytes
+                err_status == 413 or payload_bytes > self._split_retry_min_bytes
             )
-            if (size_related_reset or err == "http_409") and len(batch) > 1:
+            if (size_related_reset or err_status in (409, 500)) and len(batch) > 1:
                 mid = max(1, len(batch) // 2)
                 overflow = batch[mid:]
                 overflow_bytes = batch_item_bytes[mid:]
@@ -1897,7 +1893,7 @@ class _SchedulerIngestShipper:
                         self._queue_item_bytes.appendleft(item_bytes)
                         self._queue_bytes += item_bytes
                 continue
-            if err == "http_413" and len(batch) == 1 and "raw_payload" in batch[0]:
+            if err_status == 413 and len(batch) == 1 and "raw_payload" in batch[0]:
                 stripped = self._strip_oversized_raw_payload(batch[0])
                 with self._lock:
                     self._item_retries.pop(id(batch[0]), None)
