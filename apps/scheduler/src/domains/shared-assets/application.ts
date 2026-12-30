@@ -265,7 +265,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
       const pathConflict = findSharedAssetPathConflict(key, prefixCandidates.map((row) => String(row.logical_key)));
       if (pathConflict) throw new Error(sharedAssetPathConflictMessage(key, pathConflict));
 
-      if (existing && input.origin === "agent" && existing.lifecycle === "project_reusable" && input.lifecycle === "canvas_artifact") {
+      if (existing && input.origin === "agent" && existing.lifecycle === "project_reusable" && lifecycle === "canvas_artifact") {
         throw new Error("asset_lifecycle_downgrade_forbidden");
       }
       if (existing && input.origin === "agent" && existing.lifecycle === "canvas_artifact" && ((existing.source_canvas_id as string | null) ?? null) !== sourceCanvasId) {
