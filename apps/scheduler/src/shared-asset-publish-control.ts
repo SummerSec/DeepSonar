@@ -165,6 +165,7 @@ const SHARED_ASSET_RETRYABLE_ERROR_CODES = new Set([
   "asset_platform_lifecycle_forbidden",
   "asset_source_canvas_required",
   "asset_source_canvas_not_in_project",
+  "asset_canvas_artifact_conflict",
   "asset_lifecycle_downgrade_forbidden",
   "immutable_asset_key_exists",
   "asset_content_version_exists",
@@ -207,7 +208,7 @@ export function sharedAssetPublishControlError(error: unknown): ControlInputErro
       : detail.includes("domain_tags") ? "tags"
         : detail.includes("invalid_asset_role") ? "role"
           : detail.includes("content_type") ? "content_type"
-            : detail.includes("key") || detail.includes("exists") || detail.includes("path_conflict") ? "key"
+            : detail.includes("canvas_artifact_conflict") || detail.includes("key") || detail.includes("exists") || detail.includes("path_conflict") ? "key"
               : detail.includes("source") ? "source_path" : undefined;
   return invalidPublishPayload(detail, path);
 }

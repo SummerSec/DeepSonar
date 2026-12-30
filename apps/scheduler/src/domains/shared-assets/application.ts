@@ -268,11 +268,16 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
       if (existing && input.origin === "agent" && existing.lifecycle === "project_reusable" && input.lifecycle === "canvas_artifact") {
         throw new Error("asset_lifecycle_downgrade_forbidden");
       }
+      if (existing && input.origin === "agent" && existing.lifecycle === "canvas_artifact" && ((existing.source_canvas_id as string | null) ?? null) !== sourceCanvasId) {
+        throw new Error("asset_canvas_artifact_conflict");
+      }
       const nextExistingLifecycle = existing
         ? (input.lifecycle !== undefined ? lifecycle : (existing.lifecycle as SharedAssetLifecycle))
         : lifecycle;
       const nextExistingSourceCanvasId = existing
-        ? ((existing.source_canvas_id as string | null) ?? sourceCanvasId)
+        ? (existing.lifecycle === "project_reusable"
+            ? ((existing.source_canvas_id as string | null) ?? null)
+            : ((existing.source_canvas_id as string | null) ?? sourceCanvasId))
         : sourceCanvasId;
       const nextExistingRole = existing
         ? (input.artifactRole !== undefined ? artifactRole : (existing.artifact_role as SharedAssetArtifactRole))
@@ -712,6 +717,9 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
             canvasId: (existing.source_canvas_id as string | null) ?? null,
           }).lifecycle
         : (existing.lifecycle as SharedAssetLifecycle);
+      if (existing.lifecycle === "project_reusable" && nextLifecycle === "canvas_artifact") {
+        throw new Error("asset_lifecycle_downgrade_forbidden");
+      }
       const nextRole = input.artifactRole !== undefined
         ? normalizeSharedAssetRole(input.artifactRole)
         : (existing.artifact_role as SharedAssetArtifactRole);
