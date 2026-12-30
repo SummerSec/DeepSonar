@@ -119,7 +119,8 @@ test(
       url: `/projects/${projectId}/shared-assets`,
       headers: {
         ...writeHeaders,
-        "content-type": "text/plain",
+        "content-type": "application/octet-stream",
+        "x-asset-content-type": "text/plain",
         "x-asset-key": "tmp/header-canvas-text.txt",
         "x-asset-lifecycle": "canvas_artifact",
         "x-asset-source-canvas-id": canvasA,
