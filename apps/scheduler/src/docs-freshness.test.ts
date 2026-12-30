@@ -89,6 +89,7 @@ const DEAD_TOKENS = [
   "role_runtime_images",
   "项目镜像策略",
   "language-server.clangd",
+  "research.hypothesis_loop",
 ];
 
 /** `pnpm` 后面不是脚本名的常见写法。 */
