@@ -140,6 +140,15 @@ export function testSharedAssetRebuild(version: number, commit: string) {
       assert.equal(Number(meta?.version), SCHEMA_VERSION);
       const expectedAfterRebuild = {
         ...history,
+        jobs: {
+          ...(history.jobs as Record<string, unknown>),
+          runtime_image_version_id: null,
+          skill_observability_meta_json: {
+            authorized: false,
+            project_skill_count: 0,
+            external_module_count: 0,
+          },
+        },
         shared_assets: {
           ...(history.shared_assets as Record<string, unknown>),
           restored_at: null,
