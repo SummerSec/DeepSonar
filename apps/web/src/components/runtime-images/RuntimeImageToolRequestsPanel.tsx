@@ -403,7 +403,7 @@ export function RuntimeImageToolRequestsPanel({
             </div>
             {projectId && (
               <span className="text-[11px] text-amber-500">
-                当前为项目只读视角；新增、认同与审议需在平台镜像页执行。
+                项目只读 · 平台镜像页可编辑
               </span>
             )}
           </div>
@@ -560,7 +560,7 @@ export function RuntimeImageToolRequestsPanel({
       {!error && !loading && items.length === 0 && (
         <EmptyState
           title="暂无匹配的镜像工具需求"
-          hint={canMutatePlatform ? "可点击右上角「提交工具需求」，或等待 Agent 在任务中非阻塞反馈" : "可调整筛选条件后重试"}
+          hint={canMutatePlatform ? undefined : "调整筛选条件后重试"}
         />
       )}
 
@@ -673,16 +673,14 @@ export function RuntimeImageToolRequestsPanel({
                         </ul>
                       )}
                       {item.reasons_truncated && (
-                        <p className="theme-muted mt-2 text-[11px]">仅展示最近 10 条可见理由。</p>
+                        <p className="theme-muted mt-2 text-[11px]">最近 10 条</p>
                       )}
                     </div>
                   )}
 
                   {isReviewing && canReviewPlatform && (
                     <div className="theme-surface mt-3 rounded-xl border p-3">
-                      <p className="theme-muted mb-2 text-[11px] leading-5">
-                        仅更新审议记录，不改动镜像。
-                      </p>
+                      <p className="theme-muted mb-2 text-[11px] leading-5">仅记录审议决定</p>
                       <div className="grid gap-2 md:grid-cols-2">
                         <div>
                           <SearchableSelect
