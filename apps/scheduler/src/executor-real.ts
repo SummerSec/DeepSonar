@@ -156,6 +156,13 @@ const SHARED_ASSET_RETRYABLE_ERROR_CODES = new Set([
   "asset_content_type_not_allowed",
   "invalid_asset_key",
   "invalid_asset_content_type",
+  "invalid_asset_lifecycle",
+  "invalid_asset_role",
+  "invalid_asset_domain_tags",
+  "asset_platform_lifecycle_forbidden",
+  "asset_source_canvas_required",
+  "asset_source_canvas_not_in_project",
+  "asset_lifecycle_downgrade_forbidden",
   "immutable_asset_key_exists",
   "asset_content_version_exists",
   "shared_asset_path_conflict",
@@ -189,9 +196,13 @@ export function sharedAssetPublishControlError(error: unknown): ControlInputErro
   const detail = error instanceof Error ? error.message : String(error);
   const errorCode = detail.split(":", 1)[0];
   if (!SHARED_ASSET_RETRYABLE_ERROR_CODES.has(errorCode)) return null;
-  const path = detail.includes("content_type") ? "content_type"
-    : detail.includes("key") || detail.includes("exists") || detail.includes("path_conflict") ? "key"
-      : detail.includes("source") ? "source_path" : undefined;
+  const path = detail.includes("source_canvas") ? "source_canvas_id"
+    : detail.includes("lifecycle") ? "lifecycle"
+      : detail.includes("domain_tags") ? "tags"
+        : detail.includes("invalid_asset_role") ? "role"
+          : detail.includes("content_type") ? "content_type"
+            : detail.includes("key") || detail.includes("exists") || detail.includes("path_conflict") ? "key"
+              : detail.includes("source") ? "source_path" : undefined;
   return invalidToolPayload("publish_shared_asset", detail, path);
 }
 

@@ -13,6 +13,9 @@ import {
   SharedAssetFrozenCatalogUnavailableError,
 } from "./frozen-catalog-store.js";
 import { shouldExposeSharedAssetPromptHint } from "./on-demand-delivery.js";
+import { queryJobSharedAssetsCatalog } from "./job-selection.js";
+import { alignReportCandidatesInitialDelivery } from "../../report-citations.js";
+import { PlatformRuntimeHandlerError } from "../platform-api/registry.js";
 import type { SharedAssetSelection } from "./application.js";
 import { extractFrozenHubReuseCounts } from "../../hub-project-reuse-baseline.js";
 import { sanitizeAgentSnapshot, sanitizeFrozenSharedAssetCatalogItems, sanitizeFrozenSharedAssetCatalogItemsStrict } from "../../transfer/sanitize.js";
@@ -90,14 +93,30 @@ test("normalizeSharedAssetRole / DomainTags / deriveContextDomainTags 规范化�
   const derived = deriveContextDomainTags({
     explicitTags: ["auth", "Auth"],
     targetJson: {
-      environment: "HarmonyOS",
+      target_environment: { software: "OpenHarmony", version: "16.0" },
+      domain_tags: ["harmony"],
       tags: ["payment", "api"],
     },
     runtimeImageKey: "deepsonar-reverse",
   });
-  assert.ok(derived.includes("auth"));
-  assert.equal(derived.filter((t) => t === "auth").length, 1);
-  assert.ok(derived.length <= 16);
+  assert.deepEqual(derived, [
+    "auth",
+    "env:openharmony",
+    "env:openharmony-16.0",
+    "harmony",
+    "payment",
+    "api",
+    "image:deepsonar-reverse",
+  ]);
+
+  const derivedStringEnv = deriveContextDomainTags({
+    explicitTags: Array.from({ length: 18 }, (_, i) => `t-${i}`),
+    targetJson: { target_environment: "linux-arm64" },
+    runtimeImageKey: "deepsonar-kali-minimal",
+  });
+  assert.equal(derivedStringEnv.length, 16);
+  assert.equal(derivedStringEnv[0], "t-0");
+  assert.equal(derivedStringEnv[15], "t-15");
 });
 
 test("buildCompactSnapshotSharedAssets 仅保留显式/初始交付项并准确计算摘要", () => {
@@ -275,6 +294,120 @@ test("computeFrozenCatalogRevision 对 lifecycle、source_canvas_id、artifact_r
   assert.notEqual(r1, rTag);
   assert.notEqual(r1, rExplicit);
   assert.notEqual(r1, rDeliveryMode);
+});
+
+test("normalizeSharedAssetLifecycle 拒绝无来源画布的 canvas_artifact", () => {
+  assert.throws(
+    () => normalizeSharedAssetLifecycle({
+      lifecycle: "canvas_artifact",
+      scope: "project",
+      origin: "human",
+      canvasId: null,
+    }),
+    /asset_source_canvas_required/,
+  );
+});
+
+test("alignReportCandidatesInitialDelivery 将预算裁剪项降回 candidate", () => {
+  const kept = makeAsset({
+    version_id: "22222222-2222-4222-8222-222222222211",
+    initial_delivery: true,
+    delivery_mode: "delivered",
+  });
+  const trimmed = makeAsset({
+    version_id: "22222222-2222-4222-8222-222222222212",
+    initial_delivery: true,
+    delivery_mode: "delivered",
+  });
+  const { alignedCandidates, alignedVersionIds } = alignReportCandidatesInitialDelivery(
+    [kept, trimmed],
+    JSON.stringify({ shared_asset_sources: [{ version_id: kept.version_id }] }),
+  );
+  assert.deepEqual(alignedVersionIds, [kept.version_id]);
+  assert.equal(alignedCandidates[0]?.initial_delivery, true);
+  assert.equal(alignedCandidates[0]?.delivery_mode, "delivered");
+  assert.equal(alignedCandidates[1]?.initial_delivery, false);
+  assert.equal(alignedCandidates[1]?.delivery_mode, "candidate");
+});
+
+test("queryJobSharedAssetsCatalog 拒绝非法 lifecycle/role、保持未过滤统计并规范化 tags 游标指纹", () => {
+  const emptyClassification = {
+    domains: [],
+    kinds: [],
+    platforms: [],
+    suggestions: { domains: [], kinds: [], platforms: [] },
+    revision: 0,
+  };
+  const a1 = makeAsset({
+    asset_id: "11111111-1111-4111-8111-111111111101",
+    version_id: "22222222-2222-4222-8222-222222222201",
+    key: "evidence/a1.txt",
+    origin: "agent",
+    lifecycle: "canvas_artifact",
+    artifact_role: "evidence",
+    domain_tags: ["api", "web"],
+    classification: emptyClassification,
+  });
+  const a2 = makeAsset({
+    asset_id: "11111111-1111-4111-8111-111111111102",
+    version_id: "22222222-2222-4222-8222-222222222202",
+    key: "config/a2.json",
+    origin: "human",
+    lifecycle: "project_reusable",
+    artifact_role: "config",
+    domain_tags: ["api", "web"],
+    classification: emptyClassification,
+  });
+  const a3 = makeAsset({
+    asset_id: "11111111-1111-4111-8111-111111111103",
+    version_id: "22222222-2222-4222-8222-222222222203",
+    key: "config/a3.json",
+    origin: "agent",
+    lifecycle: "project_reusable",
+    artifact_role: "config",
+    domain_tags: ["api", "web"],
+    classification: emptyClassification,
+  });
+  const snapshot = {
+    shared_assets: [a1, a2, a3],
+    shared_assets_revision: "rev-filter-test",
+    platform_tools: ["list_shared_assets"],
+  };
+
+  assert.throws(
+    () => queryJobSharedAssetsCatalog({ snapshot, rawInput: { lifecycle: "invalid_lc" } }),
+    (err: unknown) => err instanceof PlatformRuntimeHandlerError
+      && err.rejection?.statusCode === 422
+      && err.rejection?.errorCode === "invalid_asset_lifecycle"
+      && err.rejection?.retryable === true
+      && err.rejection?.category === "model_correctable",
+  );
+  assert.throws(
+    () => queryJobSharedAssetsCatalog({ snapshot, rawInput: { role: "patch" } }),
+    (err: unknown) => err instanceof PlatformRuntimeHandlerError
+      && err.rejection?.statusCode === 422
+      && err.rejection?.errorCode === "invalid_asset_role"
+      && err.rejection?.retryable === true
+      && err.rejection?.category === "model_correctable",
+  );
+
+  const page1 = queryJobSharedAssetsCatalog({
+    snapshot,
+    rawInput: { lifecycle: "project_reusable", role: "config", tags: ["Web", "api", "web"], limit: 1 },
+  });
+  assert.equal(page1.total, 2);
+  assert.equal(page1.candidate_count, 3);
+  assert.equal(page1.unclassified_candidate_count, 3);
+  assert.equal(page1.unclassified_agent_candidate_count, 2);
+  assert.ok(page1.discovery_hint);
+  assert.ok(page1.next_cursor);
+
+  const page2 = queryJobSharedAssetsCatalog({
+    snapshot,
+    rawInput: { lifecycle: "project_reusable", role: "config", tags: ["api", "web"], limit: 1, cursor: page1.next_cursor! },
+  });
+  assert.equal(page2.assets.length, 1);
+  assert.notEqual(page2.assets[0]?.version_id, page1.assets[0]?.version_id);
 });
 
 test("sanitizeFrozenSharedAssetCatalogItemsStrict 拒绝非数组、缺损条目、缺标识与数量不符", () => {

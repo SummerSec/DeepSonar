@@ -8,7 +8,7 @@ import path from "node:path";
 import type { TransactionSql } from "postgres";
 import { parseDeclaredQuantities, type QuantityAnchor } from "@deepsonar/shared-types";
 import { config } from "./config.js";
-import { alignReportSnapshotInitialDelivery, deliveredCitations, freezeReportSources, renderRequiredSharedAssetsIncompleteBanner, reportCitationSection, storeReportCitations, type ReportAssetCitation } from "./report-citations.js";
+import { alignReportCandidatesInitialDelivery, deliveredCitations, freezeReportSources, renderRequiredSharedAssetsIncompleteBanner, reportCitationSection, storeReportCitations, type ReportAssetCitation } from "./report-citations.js";
 import { readFrozenReportInput } from "./report-input.js";
 import { CLOSEOUT_EVALUATION_PREFIX } from "./domains/project-knowledge/closeout-evaluation-key.js";
 import { isRetryableDatabaseConflict } from "./db-conflict-retry.js";
@@ -29,7 +29,7 @@ import {
   stripUntrustedTaskReportAppendix,
 } from "./report-attention-buckets.js";
 import { isDismissedOrArchivedFinding, meetsMinVerifySeverity } from "@deepsonar/shared-types";
-import { defaultSharedAssetDeliveryQuotas, hydrateSnapshotSharedAssets, recordSnapshotSharedAssets, resolveExplicitReportSourceContext, type SharedAssetSelection } from "./domains/shared-assets/index.js";
+import { buildCompactSnapshotSharedAssets, computeFrozenCatalogRevision, defaultSharedAssetDeliveryQuotas, hydrateSnapshotSharedAssets, recordSnapshotSharedAssets, resolveExplicitReportSourceContext, upsertSharedAssetFrozenCatalog, type SharedAssetSelection } from "./domains/shared-assets/index.js";
 import { freezeAgentSnapshotNetworkPolicy } from "./domains/role-runtime-snapshot/index.js";
 import { runFindingResearchBestEffort } from "./domains/finding-research/index.js";
 import { careSeverityMeta, evaluateAnalysisCompleteGate, type FindingStatusProblem } from "./verify.js";
@@ -979,6 +979,47 @@ export interface FindingReportDispatchResult {
   version?: number;
 }
 
+async function alignFrozenReportCatalogSnapshot(
+  db: typeof sql,
+  projectId: string,
+  runtimeSnapshot: Awaited<ReturnType<typeof resolveAgentSnapshotForJob>>,
+  candidateAssets: readonly SharedAssetSelection[],
+  reportInputJson: string,
+) {
+  if (candidateAssets.length === 0) return runtimeSnapshot;
+  const { alignedCandidates, alignedVersionIds } = alignReportCandidatesInitialDelivery(candidateAssets, reportInputJson);
+  const unchanged = alignedCandidates.every((aligned, idx) => {
+    const orig = candidateAssets[idx];
+    return Boolean(orig)
+      && Boolean(aligned.initial_delivery) === Boolean(orig.initial_delivery)
+      && (aligned.delivery_mode ?? "candidate") === (orig.delivery_mode ?? "candidate");
+  });
+  if (unchanged) return runtimeSnapshot;
+  const baseRevision = runtimeSnapshot.shared_assets_revision ?? "";
+  const effectiveRevision = baseRevision
+    ? computeFrozenCatalogRevision(baseRevision, alignedCandidates)
+    : baseRevision;
+  if (effectiveRevision) {
+    await upsertSharedAssetFrozenCatalog(db, projectId, effectiveRevision, alignedCandidates);
+  }
+  const { compactAssets, catalogRef, catalogSummary } = buildCompactSnapshotSharedAssets(alignedCandidates, effectiveRevision);
+  return {
+    ...runtimeSnapshot,
+    shared_assets: compactAssets,
+    shared_assets_revision: effectiveRevision || null,
+    shared_assets_catalog_ref: catalogRef,
+    shared_assets_catalog_summary: catalogSummary,
+    ...(runtimeSnapshot.shared_assets_policy
+      ? {
+          shared_assets_policy: {
+            ...runtimeSnapshot.shared_assets_policy,
+            initial_delivery_version_ids: alignedVersionIds,
+          },
+        }
+      : {}),
+  };
+}
+
 /**
  * 为 confirmed Finding 创建一个版本化报告 Job。
  * Finding 行作为串行锁，自动与手工触发不会创建重叠的活跃版本。
@@ -1063,7 +1104,7 @@ export async function maybeDispatchFindingReport(
     requiredVersionIds: new Set(reportSources.requiredVersionIds),
     publishedVersionIds: new Set(reportSources.publishedVersionIds),
   });
-  const finalSnapshot = alignReportSnapshotInitialDelivery(runtimeSnapshot, inputJson);
+  const finalSnapshot = await alignFrozenReportCatalogSnapshot(tx as unknown as typeof sql, projectId, runtimeSnapshot, reportCandidateAssets, inputJson);
   const inputSha = sha256(inputJson);
   // Freeze exact bytes with the Job/Report SQL commit; filesystem projection is post-claim.
   const inputUri = path.posix.join("finding-reports", findingId, `v${version}`, "report-input.json");
@@ -1310,7 +1351,7 @@ export async function maybeDispatchReport(
     requiredVersionIds: new Set(reportSources.requiredVersionIds),
     publishedVersionIds: new Set(reportSources.publishedVersionIds),
   });
-  const finalSnapshot = alignReportSnapshotInitialDelivery(runtimeSnapshot, inputBytes);
+  const finalSnapshot = await alignFrozenReportCatalogSnapshot(tx as unknown as typeof sql, projectId, runtimeSnapshot, taskReportCandidateAssets, inputBytes);
   const inputSha = sha256(inputBytes);
   const versionPlan = planTaskReportVersion(
     existing

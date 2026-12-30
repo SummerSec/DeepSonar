@@ -128,7 +128,7 @@ function errorReply(reply: FastifyReply, error: unknown) {
   if (code.includes("not_in_project") || code.includes("forbidden")) return reply.code(403).send({ error: code });
   if (code.includes("not_found")) return reply.code(404).send({ error: code });
   if (code.includes("quota") || code.includes("too_large")) return reply.code(413).send({ error: code });
-  if (code === "asset_quarantined" || code === "asset_already_archived" || code.includes("exists") || code.includes("conflict")) return reply.code(409).send({ error: code });
+  if (code === "asset_quarantined" || code === "asset_archived" || code === "asset_already_archived" || code.includes("exists") || code.includes("conflict")) return reply.code(409).send({ error: code });
   if (/^(asset_|invalid_|shared_asset_|related_finding_|immutable_)/.test(code)) {
     return reply.code(400).send({ error: code });
   }
@@ -343,7 +343,11 @@ async function serveAsset(
         const preview = "prefix" in body ? buildSharedAssetPreview(source !== "current"
           ? { ...meta, filename: String(asset.filename), version_id: String(asset.version_id) }
           : { ...meta, id: String(asset.id), logical_key: String(asset.logical_key),
-              metadata_etag: sharedAssetMetadataEtag(meta.version, asset.labels_json) }, body.prefix) : null;
+              metadata_etag: sharedAssetMetadataEtag(meta.version, asset.labels_json, {
+                lifecycle: asset.lifecycle,
+                artifactRole: asset.artifact_role,
+                domainTags: asset.domain_tags_json,
+              }) }, body.prefix) : null;
 
         // 以提交响应前的最后一次查询为准。慢读期间不持有数据库锁，复查后不再等待存储或审计。
         const live = await resolve();
@@ -361,7 +365,11 @@ async function serveAsset(
             .send(body.file.createReadStream({ start: 0, autoClose: false, signal: controller.signal }));
         } else {
           reply.send(source === "current" ? { ...preview, version_id: live.version_id,
-            metadata_etag: sharedAssetMetadataEtag(meta.version, live.labels_json) } : preview);
+            metadata_etag: sharedAssetMetadataEtag(meta.version, live.labels_json, {
+              lifecycle: live.lifecycle,
+              artifactRole: live.artifact_role,
+              domainTags: live.domain_tags_json,
+            }) } : preview);
         }
         await Promise.all([
           reply,
@@ -634,29 +642,67 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
 
   app.post("/shared-assets/:id/promote", async (req, reply) => {
     try {
+      if (!req.actor || !actorHasScope(req.actor, "assets:read")) return reply.code(403).send({ error: "ASSETS_READ_REQUIRED" });
       const id = Id.parse((req.params as { id: string }).id);
       const asset = await resolveAsset(req, id);
-      if (!requireWriter(req, reply, asset.scope_type === "platform")) return;
       if (asset.scope_type === "platform") throw new Error("asset_platform_lifecycle_forbidden");
+      if (asset.scope_type !== "project") throw new Error("asset_scope_forbidden");
+      if (!requireWriter(req, reply, false)) return;
       return await sql.begin(async (tx) => {
-        const [current] = await tx`SELECT id, status, lifecycle FROM shared_assets WHERE id=${id} FOR UPDATE`;
+        await lockAssetWriteAccess(tx, req, "project", asset.project_id as string, false);
+        const [current] = await tx`
+          SELECT a.*, v.id AS version_id, v.version, v.content_sha256, v.bytes, v.content_type,
+                 v.origin AS version_origin, v.created_at AS version_created_at, v.created_by_job_id AS version_job_id,
+                 to_jsonb(c) AS version_classification
+          FROM shared_assets a
+          JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version
+          LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
+          WHERE a.id=${id}
+          FOR UPDATE OF a`;
         if (!current) throw new Error("asset_not_found");
         if (current.status === "quarantined") throw new Error("asset_quarantined");
+        if (current.status === "archived") throw new Error("asset_archived");
         const [updated] = await tx`
           UPDATE shared_assets SET lifecycle='project_reusable' WHERE id=${id} RETURNING *`;
         await recordDurableAudit(req, {
           action: "shared_asset.promote",
-          projectId: asset.project_id as string | null,
+          projectId: asset.project_id as string,
           resourceType: "shared_asset",
           resourceId: id,
           before: { lifecycle: current.lifecycle },
           after: { lifecycle: "project_reusable" },
         }, tx as unknown as typeof sql);
+        const projections = await loadSharedAssetUsageProjections(tx as unknown as typeof sql, [{
+          id: String(updated.id),
+          scope_type: updated.scope_type as SharedAssetScope,
+          project_id: (updated.project_id as string | null) ?? null,
+          status: updated.status as "active" | "archived" | "quarantined",
+          restored_at: (updated.restored_at as Date | string | null) ?? null,
+        }]);
+        const projection = projections.get(String(updated.id));
         return {
-          ...updated,
+          id: updated.id, scope_type: updated.scope_type, project_id: updated.project_id, finding_id: updated.finding_id,
+          logical_key: updated.logical_key, origin: updated.origin, immutable: updated.immutable, labels_json: updated.labels_json,
           lifecycle: updated.lifecycle as SharedAssetLifecycle,
+          source_canvas_id: (updated.source_canvas_id as string | null) ?? null,
           artifact_role: updated.artifact_role as SharedAssetArtifactRole,
           domain_tags: readStoredDomainTags(updated.domain_tags_json),
+          status: updated.status, created_at: updated.created_at, current_version: Number(updated.current_version),
+          version_id: current.version_id, version: Number(current.version), version_origin: current.version_origin,
+          updated_at: current.version_created_at, created_by_job_id: current.version_job_id,
+          content_sha256: current.content_sha256, content_type: current.content_type, bytes: Number(current.bytes),
+          metadata_etag: sharedAssetMetadataEtag(Number(current.version), updated.labels_json, {
+            lifecycle: updated.lifecycle,
+            artifactRole: updated.artifact_role,
+            domainTags: updated.domain_tags_json,
+          }),
+          classification: classificationDetail(current.version_classification ?? undefined),
+          usage: projection?.usage ?? emptySharedAssetUsageSummary(),
+          versions_usage: projection?.versions_usage ?? [],
+          retention: projection?.retention ?? {
+            enabled: false, retention_days: null, action: "archive" as const,
+            eligible: false, expires_at: null, hold_reasons: ["retention_disabled"],
+          },
         };
       });
     } catch (error) { return errorReply(reply, error); }
@@ -691,7 +737,11 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         version_id: row.version_id, version: row.version, version_origin: row.version_origin,
         updated_at: row.version_created_at, created_by_job_id: row.version_job_id,
         content_sha256: row.content_sha256, content_type: row.content_type, bytes: Number(row.bytes),
-        metadata_etag: sharedAssetMetadataEtag(Number(row.version), row.labels_json),
+        metadata_etag: sharedAssetMetadataEtag(Number(row.version), row.labels_json, {
+          lifecycle: row.lifecycle,
+          artifactRole: row.artifact_role,
+          domainTags: row.domain_tags_json,
+        }),
         classification: classificationDetail(row.version_classification ?? undefined),
         usage: projection?.usage ?? emptySharedAssetUsageSummary(),
         versions_usage: projection?.versions_usage ?? [],

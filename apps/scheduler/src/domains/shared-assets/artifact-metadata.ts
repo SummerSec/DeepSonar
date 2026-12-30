@@ -33,6 +33,9 @@ export function normalizeSharedAssetLifecycle(input: {
 
   if (rawLifecycle !== undefined) {
     const lifecycle = rawLifecycle as SharedAssetLifecycle;
+    if (lifecycle === "canvas_artifact" && !rawCanvasId) {
+      throw new Error("asset_source_canvas_required");
+    }
     return { lifecycle, sourceCanvasId: rawCanvasId };
   }
 
@@ -101,8 +104,16 @@ export function deriveContextDomainTags(input: {
 
   if (input.targetJson && typeof input.targetJson === "object" && !Array.isArray(input.targetJson)) {
     const target = input.targetJson as Record<string, unknown>;
-    if (typeof target.target_environment === "string") {
-      push(normalizeTagToken(`env:${target.target_environment}`));
+    const env = target.target_environment;
+    if (typeof env === "string") {
+      push(normalizeTagToken(`env:${env}`));
+    } else if (env && typeof env === "object" && !Array.isArray(env)) {
+      const record = env as Record<string, unknown>;
+      const software = typeof record.software === "string" ? record.software.trim() : "";
+      const version = typeof record.version === "string" ? record.version.trim() : "";
+      if (software) push(normalizeTagToken(`env:${software}`));
+      if (software && version) push(normalizeTagToken(`env:${software}-${version}`));
+      else if (version) push(normalizeTagToken(`env:${version}`));
     }
     for (const key of ["domain_tags", "tags"] as const) {
       const list = target[key];

@@ -137,6 +137,40 @@ export async function buildPreview(importId: string): Promise<PreviewResult> {
   warnings.push("外部集成与凭据需在目标环境重新绑定。");
   if (modules.includes("tasks")) {
     warnings.push("运行中的作业将按已取消状态归档，不会自动继续执行。");
+    const frozenCatalogRows = readJsonl(pack.files, "data/shared_asset_frozen_catalogs.jsonl");
+    const validCatalogRevs = new Set<string>();
+    const invalidCatalogRevs: string[] = [];
+    let duplicateCatalogRevs = 0;
+    for (const catRow of frozenCatalogRows) {
+      const rev = typeof catRow.selection_revision === "string" ? catRow.selection_revision.trim() : "";
+      if (!rev) {
+        invalidCatalogRevs.push("(missing)");
+        continue;
+      }
+      if (validCatalogRevs.has(rev)) {
+        duplicateCatalogRevs += 1;
+        conflicts.push({
+          module: "tasks",
+          key: `shared_asset_frozen_catalog:${rev}`,
+          message: `导入包内存在重复的冻结目录 revision（${rev}），导入时仅保留首个有效条目。`,
+        });
+        continue;
+      }
+      const checked = sanitizeFrozenSharedAssetCatalogItemsStrict(catRow.items_json, catRow.item_count);
+      if (!checked.valid) {
+        invalidCatalogRevs.push(rev);
+        continue;
+      }
+      validCatalogRevs.add(rev);
+    }
+    if (invalidCatalogRevs.length > 0) {
+      warnings.push(
+        `导入包中有 ${invalidCatalogRevs.length} 个外置冻结目录校验失败，相关历史作业将标记为 unavailable。`,
+      );
+    }
+    if (duplicateCatalogRevs > 0) {
+      warnings.push(`导入包中有 ${duplicateCatalogRevs} 条重复的外置冻结目录 revision。`);
+    }
   }
   if (modules.includes("findings")) {
     warnings.push(

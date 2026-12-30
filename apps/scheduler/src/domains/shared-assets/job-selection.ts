@@ -9,21 +9,24 @@
  */
 
 import { createHash } from "node:crypto";
-import type {
-  AssetDomain,
-  AssetFacet,
-  AssetKind,
-  AssetPlatform,
-  FrozenSharedAssetClassification,
-  FrozenSharedAssetsCatalogSummary,
-  FrozenSharedAssetsPolicy,
-  KnowledgeJobAssignment,
-  SharedAssetArtifactRole,
-  SharedAssetDeliveryState,
-  SharedAssetInputErrorDetail,
-  SharedAssetIsolationMode,
-  SharedAssetLifecycle,
-  SharedAssetSelectionBasis,
+import {
+  MAX_SHARED_ASSET_DOMAIN_TAGS,
+  sharedAssetArtifactRoles,
+  sharedAssetLifecycles,
+  type AssetDomain,
+  type AssetFacet,
+  type AssetKind,
+  type AssetPlatform,
+  type FrozenSharedAssetClassification,
+  type FrozenSharedAssetsCatalogSummary,
+  type FrozenSharedAssetsPolicy,
+  type KnowledgeJobAssignment,
+  type SharedAssetArtifactRole,
+  type SharedAssetDeliveryState,
+  type SharedAssetInputErrorDetail,
+  type SharedAssetIsolationMode,
+  type SharedAssetLifecycle,
+  type SharedAssetSelectionBasis,
 } from "@deepsonar/shared-types";
 import { readStoredDomainTags } from "./artifact-metadata.js";
 import {
@@ -1089,6 +1092,9 @@ function queryFingerprint(input: {
   filter: Record<string, unknown>;
   prefer: Record<string, unknown>;
   sort: string;
+  lifecycle?: string;
+  role?: string;
+  tags?: readonly string[];
 }): string {
   return createHash("sha256").update(JSON.stringify(input)).digest("hex").slice(0, 32);
 }
@@ -1439,14 +1445,46 @@ export function queryJobSharedAssetsCatalog(input: {
       ? rawSort
       : "relevance";
 
+  const reqLifecycle = typeof rawInput.lifecycle === "string" ? rawInput.lifecycle.trim() : "";
+  if (reqLifecycle && !(sharedAssetLifecycles as readonly string[]).includes(reqLifecycle)) {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", `lifecycle 参数非法：${reqLifecycle}。`, {
+      statusCode: 422,
+      errorCode: "invalid_asset_lifecycle",
+      retryable: true,
+      category: "model_correctable",
+      path: "lifecycle",
+      next_action: `请将 lifecycle 设为 ${sharedAssetLifecycles.join(" 或 ")}，或省略该参数。`,
+      details: { expected: { allowed_values: [...sharedAssetLifecycles] } },
+    });
+  }
+  const reqRole = typeof rawInput.role === "string" ? rawInput.role.trim().toLowerCase() : "";
+  if (reqRole && !(sharedAssetArtifactRoles as readonly string[]).includes(reqRole)) {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", `role 参数非法：${reqRole}。`, {
+      statusCode: 422,
+      errorCode: "invalid_asset_role",
+      retryable: true,
+      category: "model_correctable",
+      path: "role",
+      next_action: `请将 role 设为 ${sharedAssetArtifactRoles.join("、")} 之一，或省略该参数。`,
+      details: { expected: { allowed_values: [...sharedAssetArtifactRoles] } },
+    });
+  }
+  const reqTags = Array.isArray(rawInput.tags)
+    ? [...new Set(rawInput.tags
+        .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        .map((t) => t.trim().toLowerCase()))]
+        .sort()
+        .slice(0, MAX_SHARED_ASSET_DOMAIN_TAGS)
+    : [];
+
   const revision = snapshot.shared_assets_revision ?? "";
   const fp = queryFingerprint({
     filter: filterCheck.filter as unknown as Record<string, unknown>,
     prefer: preferCheck.preferences as unknown as Record<string, unknown>,
     sort: sortMode,
-    ...(rawInput.lifecycle ? { lifecycle: rawInput.lifecycle } : {}),
-    ...(rawInput.role ? { role: rawInput.role } : {}),
-    ...(Array.isArray(rawInput.tags) && rawInput.tags.length ? { tags: rawInput.tags } : {}),
+    ...(reqLifecycle ? { lifecycle: reqLifecycle } : {}),
+    ...(reqRole ? { role: reqRole } : {}),
+    ...(reqTags.length ? { tags: reqTags } : {}),
   });
 
   let offset = Number.isSafeInteger(rawInput.offset) ? Math.max(0, Number(rawInput.offset)) : 0;
@@ -1491,14 +1529,11 @@ export function queryJobSharedAssetsCatalog(input: {
       rawEntryByVersion.set(entry.version_id.trim(), entry);
     }
   }
-  const reqLifecycle = typeof rawInput.lifecycle === "string" ? rawInput.lifecycle.trim() : "";
-  const reqRole = typeof rawInput.role === "string" ? rawInput.role.trim() : "";
-  const reqTags = Array.isArray(rawInput.tags)
-    ? rawInput.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0).map((t) => t.trim().toLowerCase())
-    : [];
   const allCandidates = rawEntries.map((entry, idx) => snapshotEntryToFrozenCandidate(entry, idx));
-  const liveCandidates = allCandidates.filter((c) => {
-    if (input.liveAuthorizedVersionIds && !input.liveAuthorizedVersionIds.has(c.version_id)) return false;
+  const authorizedLiveCandidates = allCandidates.filter(
+    (c) => !input.liveAuthorizedVersionIds || input.liveAuthorizedVersionIds.has(c.version_id),
+  );
+  const filteredCandidates = authorizedLiveCandidates.filter((c) => {
     const raw = rawEntryByVersion.get(c.version_id);
     if (reqLifecycle && (raw?.lifecycle ?? "project_reusable") !== reqLifecycle) return false;
     if (reqRole && (raw?.artifact_role ?? "other") !== reqRole) return false;
@@ -1538,10 +1573,10 @@ export function queryJobSharedAssetsCatalog(input: {
     policy_version: SELECTION_POLICY_VERSION,
     selection_revision: revision,
     isolation,
-    candidates: liveCandidates,
+    candidates: filteredCandidates,
     initial_delivery_version_ids: initialDeliveredVersionIds,
     explicitly_associated_version_ids: explicitlyAssociatedVersionIds,
-    suppressed_count: allCandidates.length - liveCandidates.length,
+    suppressed_count: allCandidates.length - authorizedLiveCandidates.length,
     input_validation: {
       ok: true,
       accepted: [],
@@ -1562,7 +1597,7 @@ export function queryJobSharedAssetsCatalog(input: {
     delivered_version_ids: [...deliveredSet],
   });
 
-  const candidateByVersion = new Map(liveCandidates.map((c) => [c.version_id, c]));
+  const candidateByVersion = new Map(filteredCandidates.map((c) => [c.version_id, c]));
   let orderedItems = [...queried.items];
   if (sortMode === "key") {
     orderedItems.sort((a, b) =>
@@ -1630,7 +1665,7 @@ export function queryJobSharedAssetsCatalog(input: {
 
   const catalogAccessible = queried.can_list_catalog && !isolation.clear_candidates;
   const unclassifiedStats = catalogAccessible
-    ? countUnclassifiedSharedAssetEntries(liveCandidates)
+    ? countUnclassifiedSharedAssetEntries(authorizedLiveCandidates)
     : { total: 0, agent: 0 };
   const usedExactFacetFilter =
     filterCheck.filter.match === "exact"
@@ -1650,7 +1685,7 @@ export function queryJobSharedAssetsCatalog(input: {
     isolation_mode: isolation.mode,
     can_list_catalog: queried.can_list_catalog,
     can_request_assets: queried.can_request_assets,
-    candidate_count: catalogAccessible ? liveCandidates.length : 0,
+    candidate_count: catalogAccessible ? authorizedLiveCandidates.length : 0,
     delivered_count: deliveredCount,
     unclassified_candidate_count: unclassifiedStats.total,
     unclassified_agent_candidate_count: unclassifiedStats.agent,

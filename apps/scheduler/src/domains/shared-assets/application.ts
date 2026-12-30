@@ -230,6 +230,11 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
         if (!finding) throw new SharedAssetScopeError("asset_finding_not_in_project");
       } else if (input.findingId) throw new Error("asset_scope_forbidden");
 
+      if (sourceCanvasId) {
+        const [canvasRow] = await tx`SELECT id FROM canvases WHERE id = ${sourceCanvasId} AND project_id = ${input.projectId!}`;
+        if (!canvasRow) throw new SharedAssetScopeError("asset_source_canvas_not_in_project");
+      }
+
       await lockQuota(tx, scope);
       await input.checkAccess?.(tx);
 
@@ -241,7 +246,11 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
       if (existing && (input.origin !== "agent" || existing.origin !== "agent")) {
         throw new AssetConflict("immutable_asset_key_exists", {
           asset_id: existing.id, current_version: Number(existing.current_version),
-          metadata_etag: sharedAssetMetadataEtag(Number(existing.current_version), existing.labels_json),
+          metadata_etag: sharedAssetMetadataEtag(Number(existing.current_version), existing.labels_json, {
+            lifecycle: existing.lifecycle,
+            artifactRole: existing.artifact_role,
+            domainTags: existing.domain_tags_json,
+          }),
         });
       }
 
@@ -256,6 +265,22 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
       const pathConflict = findSharedAssetPathConflict(key, prefixCandidates.map((row) => String(row.logical_key)));
       if (pathConflict) throw new Error(sharedAssetPathConflictMessage(key, pathConflict));
 
+      if (existing && input.origin === "agent" && existing.lifecycle === "project_reusable" && input.lifecycle === "canvas_artifact") {
+        throw new Error("asset_lifecycle_downgrade_forbidden");
+      }
+      const nextExistingLifecycle = existing
+        ? (input.lifecycle !== undefined ? lifecycle : (existing.lifecycle as SharedAssetLifecycle))
+        : lifecycle;
+      const nextExistingSourceCanvasId = existing
+        ? ((existing.source_canvas_id as string | null) ?? sourceCanvasId)
+        : sourceCanvasId;
+      const nextExistingRole = existing
+        ? (input.artifactRole !== undefined ? artifactRole : (existing.artifact_role as SharedAssetArtifactRole))
+        : artifactRole;
+      const nextExistingTags = existing
+        ? (input.domainTags !== undefined ? domainTags : readStoredDomainTags(existing.domain_tags_json))
+        : domainTags;
+
       if (existing) {
         const [sameContentVersion] = await tx`
           SELECT *
@@ -267,15 +292,31 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
           if (Number(sameContentVersion.version) !== Number(existing.current_version)) {
             throw new Error("asset_content_version_exists");
           }
+          const finalLabels = input.labels ?? existing.labels_json ?? {};
+          const [metaUpdated] = (input.lifecycle !== undefined || input.artifactRole !== undefined || input.domainTags !== undefined || input.labels !== undefined)
+            ? await tx`
+                UPDATE shared_assets
+                   SET labels_json=${tx.json(finalLabels)},
+                       lifecycle=${nextExistingLifecycle},
+                       artifact_role=${nextExistingRole},
+                       domain_tags_json=${tx.json(nextExistingTags)}
+                 WHERE id=${existing.id}
+                 RETURNING *`
+            : [existing];
           return {
-            ...existing,
-            current_version: Number(existing.current_version),
+            ...metaUpdated,
+            domain_tags: readStoredDomainTags(metaUpdated.domain_tags_json),
+            current_version: Number(metaUpdated.current_version),
             version_id: sameContentVersion.id,
             version: Number(sameContentVersion.version),
             content_sha256: sameContentVersion.content_sha256,
             bytes: Number(sameContentVersion.bytes),
             content_type: sameContentVersion.content_type,
-            metadata_etag: sharedAssetMetadataEtag(Number(existing.current_version), existing.labels_json),
+            metadata_etag: sharedAssetMetadataEtag(Number(metaUpdated.current_version), metaUpdated.labels_json, {
+              lifecycle: metaUpdated.lifecycle,
+              artifactRole: metaUpdated.artifact_role,
+              domainTags: metaUpdated.domain_tags_json,
+            }),
           };
         }
       }
@@ -306,11 +347,26 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
       const classification = await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined));
       deferred = classification.pending;
       const finalLabels = existing ? (input.labels ?? existing.labels_json ?? {}) : (input.labels ?? {});
-      if (existing) await tx`UPDATE shared_assets SET current_version=${version}, labels_json=${tx.json(finalLabels)} WHERE id=${asset.id}`;
+      if (existing) {
+        await tx`
+          UPDATE shared_assets
+             SET current_version=${version},
+                 labels_json=${tx.json(finalLabels)},
+                 lifecycle=${nextExistingLifecycle},
+                 source_canvas_id=${nextExistingSourceCanvasId},
+                 artifact_role=${nextExistingRole},
+                 domain_tags_json=${tx.json(nextExistingTags)}
+           WHERE id=${asset.id}`;
+      }
       await input.onBeforeCommit?.(tx as unknown as typeof sql, String(asset.id), sha256);
       return {
         ...asset,
         labels_json: finalLabels,
+        lifecycle: nextExistingLifecycle,
+        source_canvas_id: nextExistingSourceCanvasId,
+        artifact_role: nextExistingRole,
+        domain_tags_json: nextExistingTags,
+        domain_tags: nextExistingTags,
         current_version: version,
         version_id: createdVersion.id,
         version,
@@ -318,7 +374,11 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
         content_sha256: sha256,
         bytes: input.bytes.byteLength,
         content_type: contentType,
-        metadata_etag: sharedAssetMetadataEtag(version, finalLabels),
+        metadata_etag: sharedAssetMetadataEtag(version, finalLabels, {
+          lifecycle: nextExistingLifecycle,
+          artifactRole: nextExistingRole,
+          domainTags: nextExistingTags,
+        }),
       };
     }));
     const output = result as Record<string, unknown>;
@@ -369,13 +429,30 @@ function canonicalizeSharedAssetLabels(raw: unknown): Record<string, string> {
   return normalized;
 }
 
+export interface SharedAssetMetadataEtagExtras {
+  lifecycle?: unknown;
+  artifactRole?: unknown;
+  domainTags?: unknown;
+}
+
 /**
- * 计算共享资产元数据条件更新 ETag（覆盖内容版本与规范化标签/摘要）。
- * 仅编辑摘要或标签时不推进不可变内容版本号，但仍以独立 ETag 防止并发静默覆盖。
+ * 计算共享资产元数据条件更新 ETag（覆盖内容版本、规范化标签/摘要、生命周期、工件角色与开放领域标签）。
+ * 仅编辑元数据时不推进不可变内容版本号，但仍以独立 ETag 防止并发静默覆盖。
  */
-export function sharedAssetMetadataEtag(currentVersion: number, labels: unknown): string {
+export function sharedAssetMetadataEtag(
+  currentVersion: number,
+  labels: unknown,
+  metadata?: SharedAssetMetadataEtagExtras,
+): string {
+  const normalizedTags = [...new Set(readStoredDomainTags(metadata?.domainTags))].sort();
   return createHash("sha256")
-    .update(JSON.stringify({ version: Number(currentVersion), labels: canonicalizeSharedAssetLabels(labels) }), "utf8")
+    .update(JSON.stringify({
+      version: Number(currentVersion),
+      labels: canonicalizeSharedAssetLabels(labels),
+      lifecycle: typeof metadata?.lifecycle === "string" && metadata.lifecycle ? metadata.lifecycle : "project_reusable",
+      artifact_role: typeof metadata?.artifactRole === "string" && metadata.artifactRole ? metadata.artifactRole : "other",
+      domain_tags: normalizedTags,
+    }), "utf8")
     .digest("hex");
 }
 
@@ -532,7 +609,11 @@ export async function listSharedAssets(input: AssetListQuery & {
           expires_at: null,
           hold_reasons: ["retention_disabled"],
         },
-        metadata_etag: sharedAssetMetadataEtag(Number(row.current_version), row.labels_json),
+        metadata_etag: sharedAssetMetadataEtag(Number(row.current_version), row.labels_json, {
+          lifecycle: row.lifecycle,
+          artifactRole: row.artifact_role,
+          domainTags: row.domain_tags_json,
+        }),
       };
     }),
     limit,
@@ -567,8 +648,12 @@ function assetQuotaScope(row: Record<string, unknown>): QuotaScope {
 /** 人工在线编辑共享资产：内容变化时追加新版本（旧版本不可变），摘要或标签可独立更新并受独立 ETag 并发保护。 */
 export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<Record<string, unknown>> {
   const bytes = typeof input.content === "string" ? Buffer.from(input.content, "utf8") : input.content ?? null;
-  if ((input.classification && (bytes || input.labels || input.summary !== undefined || input.contentType)) ||
-      (Buffer.isBuffer(input.content) && (input.labels || input.summary !== undefined))) {
+  const hasMetadataUpdate = Boolean(
+    input.labels || input.summary !== undefined || input.lifecycle !== undefined
+    || input.artifactRole !== undefined || input.domainTags !== undefined,
+  );
+  if ((input.classification && (bytes || hasMetadataUpdate || input.contentType)) ||
+      (Buffer.isBuffer(input.content) && hasMetadataUpdate)) {
     throw new Error("asset_classification_mixed_update");
   }
   if (bytes && bytes.byteLength > config.sharedAssets.maxFileBytes) throw new Error("asset_file_too_large");
@@ -599,7 +684,11 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
       if (!existing) throw new Error("asset_not_found");
       await input.checkAccess?.(tx, String(existing.scope_type), existing.project_id as string | null);
       const currentVersion = Number(existing.current_version);
-      const currentEtag = sharedAssetMetadataEtag(currentVersion, existing.labels_json);
+      const currentEtag = sharedAssetMetadataEtag(currentVersion, existing.labels_json, {
+        lifecycle: existing.lifecycle,
+        artifactRole: existing.artifact_role,
+        domainTags: existing.domain_tags_json,
+      });
       if (!input.classification && currentVersion !== input.expectedVersion) {
         throw new AssetConflict("asset_version_conflict", { current_version: currentVersion });
       }
@@ -655,7 +744,11 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
           bytes: Number(existing.bytes),
           content_type: existing.content_type,
           updated_at: existing.version_created_at,
-          metadata_etag: sharedAssetMetadataEtag(Number(updated.current_version), updated.labels_json),
+          metadata_etag: sharedAssetMetadataEtag(Number(updated.current_version), updated.labels_json, {
+            lifecycle: updated.lifecycle,
+            artifactRole: updated.artifact_role,
+            domainTags: updated.domain_tags_json,
+          }),
         };
         if (input.onBeforeCommit) await input.onBeforeCommit(tx as unknown as typeof sql, {
           before: { ...before, classification_revision: current.revision }, updated: payload,
@@ -709,7 +802,11 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
         bytes: bytes!.byteLength,
         content_type: contentType,
         updated_at: createdVersion.created_at,
-        metadata_etag: sharedAssetMetadataEtag(nextVersion, updated.labels_json),
+        metadata_etag: sharedAssetMetadataEtag(nextVersion, updated.labels_json, {
+          lifecycle: updated.lifecycle,
+          artifactRole: updated.artifact_role,
+          domainTags: updated.domain_tags_json,
+        }),
       };
       if (input.onBeforeCommit) await input.onBeforeCommit(tx as unknown as typeof sql, { before, updated: payload });
       return payload;

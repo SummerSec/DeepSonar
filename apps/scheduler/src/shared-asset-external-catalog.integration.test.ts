@@ -436,5 +436,114 @@ test(
         AND agent_snapshot_json->>'shared_assets_catalog_ref' = ${badRev}`;
     assert.ok(badJob);
     assert.equal(badJob.agent_snapshot_json.shared_assets_catalog_resolution, "unavailable");
+
+    // 10. 大目录（≥200 候选）精简快照保持 KB 级，summary.total_count >= 200
+    const largeProjectId = randomUUID();
+    const largeCanvasId = `canvas-large-${randomUUID().slice(0, 8)}`;
+    await sql`INSERT INTO projects(id, name) VALUES (${largeProjectId}, '大目录精简快照测试项目')`;
+    await sql`INSERT INTO canvases(id, project_id, title, target_json)
+      VALUES (${largeCanvasId}, ${largeProjectId}, '大目录画布', '{"network_policy":{"allow_egress":false}}'::jsonb)`;
+    const dummySha = "a".repeat(64);
+    await sql`INSERT INTO shared_asset_blobs(content_sha256, blob_uri, bytes)
+      VALUES (${dummySha}, 'blobs/dummy-large', 16)
+      ON CONFLICT (content_sha256) DO NOTHING`;
+    for (let i = 0; i < 205; i += 1) {
+      const aid = randomUUID();
+      const vid = randomUUID();
+      const key = `bulk/item-${String(i).padStart(3, "0")}.txt`;
+      await sql`INSERT INTO shared_assets(id, scope_type, project_id, logical_key, origin, immutable, status, current_version, lifecycle, artifact_role, domain_tags_json, created_by)
+        VALUES (${aid}, 'project', ${largeProjectId}, ${key}, 'human', true, 'active', 1, 'project_reusable', 'evidence', ${sql.json(["bulk"] as never)}, 'tester')`;
+      await sql`INSERT INTO shared_asset_versions(id, asset_id, version, content_sha256, bytes, content_type, origin, created_by)
+        VALUES (${vid}, ${aid}, 1, ${dummySha}, 16, 'text/plain', 'human', 'tester')`;
+    }
+    const largeSel = await resolveSharedAssetSelection(sql, largeProjectId, [], {
+      canvasId: largeCanvasId,
+      allowedTools: ["list_shared_assets", "request_shared_asset"],
+    });
+    assert.ok(largeSel.catalogSummary.total_count >= 200);
+    assert.ok(Buffer.byteLength(JSON.stringify(largeSel.compactAssets), "utf8") < 4096);
+    assert.ok(largeSel.catalogRef);
+
+    // 11. 归档后 request_shared_asset 实时拒绝；跨画布 canvas_artifact 拒绝
+    const { executeRequestSharedAsset } = await import("./domains/shared-assets/index.js");
+    const reqJob = randomUUID();
+    const reqAttempt = randomUUID();
+    const reqCanvas = `canvas-req-${randomUUID().slice(0, 8)}`;
+    await sql`INSERT INTO canvases(id, project_id, title, target_json)
+      VALUES (${reqCanvas}, ${projectId}, '按需请求画布', '{"network_policy":{"allow_egress":false}}'::jsonb)`;
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, agent_snapshot_json)
+      VALUES (${reqJob}, ${projectId}, ${reqCanvas}, 'audit', 'running', ${sql.json(snapCompact as never)})`;
+    await sql`INSERT INTO job_attempts(id, job_id, attempt_no, status, cancel_requested)
+      VALUES (${reqAttempt}, ${reqJob}, 1, 'active', false)`;
+    const noopRuntime = {
+      publish: async () => {
+        throw new Error("should_not_publish_denied_asset");
+      },
+      reconcile: async () => {
+        throw new Error("should_not_reconcile_denied_asset");
+      },
+    };
+    await assert.rejects(
+      () => executeRequestSharedAsset({
+        db: sql,
+        jobId: reqJob,
+        jobType: "audit",
+        attemptId: reqAttempt,
+        projectId,
+        snapshot: snapCompact as never,
+        volumeGeneration: "gen-1",
+        runtime: noopRuntime,
+        materializeBlob: async () => {
+          throw new Error("should_not_materialize_denied_asset");
+        },
+      }, {
+        rawPayload: {
+          version_id: String(reusableAsset.version_id),
+          content_sha256: String(reusableAsset.content_sha256),
+          reason: "已归档资产应拒绝交付",
+        },
+        idempotencyKey: randomUUID(),
+      }),
+      /unavailable|not_found|archived|forbidden|rejected|不再可用|未授权/i,
+    );
+    const crossCanvasAsset = await createSharedAsset({
+      scope: "project",
+      projectId,
+      key: "tmp/cross-canvas-only.txt",
+      contentType: "text/plain",
+      bytes: Buffer.from("cross-canvas-secret"),
+      origin: "human",
+      actor: "tester",
+      lifecycle: "canvas_artifact",
+      sourceCanvasId: canvasA,
+    });
+    const reqCanvasSel = await resolveSharedAssetSelection(sql, projectId, [], {
+      canvasId: reqCanvas,
+      allowedTools: ["list_shared_assets", "request_shared_asset"],
+    });
+    assert.equal(reqCanvasSel.assets.some((a) => a.version_id === crossCanvasAsset.version_id), false);
+    await assert.rejects(
+      () => executeRequestSharedAsset({
+        db: sql,
+        jobId: reqJob,
+        jobType: "audit",
+        attemptId: reqAttempt,
+        projectId,
+        snapshot: snapCompact as never,
+        volumeGeneration: "gen-1",
+        runtime: noopRuntime,
+        materializeBlob: async () => {
+          throw new Error("should_not_materialize_denied_asset");
+        },
+      }, {
+        rawPayload: {
+          version_id: String(crossCanvasAsset.version_id),
+          content_sha256: String(crossCanvasAsset.content_sha256),
+          reason: "跨画布工件应拒绝交付",
+        },
+        idempotencyKey: randomUUID(),
+      }),
+      /unavailable|not_found|forbidden|rejected|不在本|未授权/i,
+    );
   },
 );

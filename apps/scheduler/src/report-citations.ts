@@ -175,13 +175,12 @@ export function freezeReportSources(
  * 将报告快照的初始交付标记与最终冻结的 `report_input_json.shared_asset_sources` 对齐，
  * 被预算裁剪的补充候选改为 `candidate`，不再冒充初始交付必需原件。
  */
-export function alignReportSnapshotInitialDelivery(
-  snapshot: AgentRuntimeSnapshot,
+export function alignReportCandidatesInitialDelivery<
+  T extends { readonly version_id: string; initial_delivery?: boolean; delivery_mode?: "delivered" | "candidate" },
+>(
+  candidates: readonly T[],
   reportInputJson: string,
-): AgentRuntimeSnapshot {
-  const candidates = Array.isArray(snapshot.shared_assets) ? snapshot.shared_assets : [];
-  if (candidates.length === 0) return snapshot;
-
+): { alignedCandidates: T[]; alignedVersionIds: string[] } {
   const includedIds = new Set<string>();
   try {
     const parsed = JSON.parse(reportInputJson) as { shared_asset_sources?: Array<{ version_id?: unknown }> };
@@ -193,28 +192,41 @@ export function alignReportSnapshotInitialDelivery(
       }
     }
   } catch {
-    return snapshot;
+    return {
+      alignedCandidates: [...candidates],
+      alignedVersionIds: candidates.filter((a) => a.initial_delivery === true).map((a) => a.version_id),
+    };
   }
 
-  const alignedIds: string[] = [];
-  const alignedAssets = candidates.map((asset) => {
+  const alignedVersionIds: string[] = [];
+  const alignedCandidates = candidates.map((asset) => {
     const included = includedIds.has(asset.version_id);
-    if (included) alignedIds.push(asset.version_id);
+    if (included) alignedVersionIds.push(asset.version_id);
     return {
       ...asset,
       initial_delivery: included,
       delivery_mode: included ? "delivered" as const : "candidate" as const,
     };
   });
+  return { alignedCandidates, alignedVersionIds };
+}
 
+export function alignReportSnapshotInitialDelivery(
+  snapshot: AgentRuntimeSnapshot,
+  reportInputJson: string,
+): AgentRuntimeSnapshot {
+  const candidates = Array.isArray(snapshot.shared_assets) ? snapshot.shared_assets : [];
+  if (candidates.length === 0) return snapshot;
+
+  const { alignedCandidates, alignedVersionIds } = alignReportCandidatesInitialDelivery(candidates, reportInputJson);
   return {
     ...snapshot,
-    shared_assets: alignedAssets,
+    shared_assets: alignedCandidates,
     ...(snapshot.shared_assets_catalog_summary
       ? {
           shared_assets_catalog_summary: {
             ...snapshot.shared_assets_catalog_summary,
-            initial_delivery_count: alignedIds.length,
+            initial_delivery_count: alignedVersionIds.length,
           },
         }
       : {}),
@@ -222,7 +234,7 @@ export function alignReportSnapshotInitialDelivery(
       ? {
           shared_assets_policy: {
             ...snapshot.shared_assets_policy,
-            initial_delivery_version_ids: alignedIds,
+            initial_delivery_version_ids: alignedVersionIds,
           },
         }
       : {}),
