@@ -259,7 +259,7 @@ export function buildHubProjectReuseBaselinePrompt(
   }
   if (priorFindingsTotal > 0) {
     steps.push(
-      `先查项目历史 Finding：调用 graph_query({kind:"findings", scope:"project"})（可按需传 query/location/limit）掌握既往已确认与已排除问题，避免重复基础测绘或重复上报；跨画布 Finding 不进入当前画布 referable_ids。`,
+      `先查项目历史 Finding：调用 graph_query({kind:"findings", scope:"project"})（可按需传 query/location/limit）掌握既往已确认与已排除问题，避免重复基础测绘或重复上报；需核对单条历史原语细节时按需调用 graph_query({kind:"finding_detail", scope:"project", finding_id:"<uuid>"})；跨画布 Finding 不进入当前画布 referable_ids。`,
     );
   }
   if (sharedAssetCandidateCount > 0) {

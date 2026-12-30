@@ -198,9 +198,9 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   ].join("\n"),
   graph_query: [
     "### `graph_query` — 按需读取本 Job 画布（有界只读）",
-    "- 参数：`kind` 必填，只能是 `overview|index|delta|node|edges|findings|evidence|intents`。先用 `overview` 定位并读取 `canvas_revision`，后续轮次优先用 `delta` 只读增量新息；不要试图一次拉全图。",
+    "- 参数：`kind` 必填，只能是 `overview|index|delta|node|edges|findings|finding_detail|evidence|intents`。先用 `overview` 定位并读取 `canvas_revision`，后续轮次优先用 `delta` 只读增量新息；不要试图一次拉全图。",
     "- `delta`：`since_revision`（必填，非负整数字符串，首次取自 `overview` 的 `canvas_revision`，后续仅按每次返回的 `delivered_revision` / `next_cursor` 推进；当 `has_more=true` 时继续携带 `delivered_revision` 续页，禁止在 `truncated=true` 时跳到 `upper_revision`；未完整交付页 `has_more=true` 或 `resync_required=true` 不返回 `hub_decision_revision`，仅在读完末页后发放同快照 `hub_decision_revision`；遇到 `resync_required=true`、`graph_query_cursor_gap` 或 `graph_query_response_too_large` 时不得推进水位，先调用 `overview`/`index` 重同步）与可选 `limit`（≤50）。",
-    "- `index`：可选 `node_type`、`status`、`since`、`cursor`、`limit`（≤50）。`node`：`ids`（≤20）。`edges`：`id` 与可选 `direction`/`edge_type`/`limit`（≤200）。`findings`：可选 `scope`（`canvas` 默认 | `project` 跨画布查重只读摘要，仍强制绑定当前 Job 所属项目）、`query`（上游 Bug 号/修复提交/关键词）、`location`（文件路径/位置）、`verify_status`、`unconverged_only`、`limit`（≤30）；跨画布条目仅作查重参考，不进入 `referable_ids`。`evidence`：`finding_id`。`intents`：可选 `status`/`limit`（≤50）。",
+    "- `index`：可选 `node_type`、`status`、`since`、`cursor`、`limit`（≤50）。`node`：`ids`（≤20）。`edges`：`id` 与可选 `direction`/`edge_type`/`limit`（≤200）。`findings`：可选 `scope`（`canvas` 默认 | `project` 跨画布查重只读摘要，仍强制绑定当前 Job 所属项目）、`query`（上游 Bug 号/修复提交/关键词）、`location`（文件路径/位置）、`verify_status`、`unconverged_only`、`limit`（≤30）；跨画布条目仅作查重参考，不进入 `referable_ids`。`finding_detail`：`scope` 固定为 `project`、`finding_id`（必填 UUID），返回单条对齐 compose 种子白名单的有界结构化详情（剔除 7 类凭据键，不倾倒 `raw_json`，不进入 `referable_ids`，`verify` 盲审拒绝）。`evidence`：`finding_id`。`intents`：可选 `status`/`limit`（≤50）。",
     "- 画布与项目只能来自当前 Job 快照；不要传 `canvas_id` 或 `project_id`（未知字段会被拒绝）。返回含 `referable_ids`、`truncated`、`omitted`、`budget`。`submit_hub_decision` 的 `from` 只能引用本 Job 已经投影过（注入或本次查询）的 id。",
     "- 单 Job 默认最多 40 次、累计 512 KB；超限返回 RepairFeedback `graph_query_budget_exceeded`。",
     '- 示例：`{"kind":"overview"}` 或 `{"kind":"delta","since_revision":"12","limit":50}` 或 `{"kind":"findings","scope":"project","query":"crbug 40068234","location":"src/foo.cc","limit":10}` 或 `{"kind":"index","node_type":"fact","limit":50}` 或 `{"kind":"node","ids":["<uuid>"]}`',
@@ -262,7 +262,8 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   ].join("\n"),
   propose_next_tasks: [
     "### `propose_next_tasks` — 提案下一批推进项目目标的独立任务",
-    "- 仅 `goal_dispatcher` 系统角色可用。参数：`tasks`（1..allowed_dispatch_count 项，每项必填 `title`、`content`、`dedupe_rationale`，可选 `allow_egress`、`task_contract`、`environment`、`shared_asset_inputs`）与 `summary`。",
+    "- 仅 `goal_dispatcher` 系统角色可用。参数：`tasks`（1..allowed_dispatch_count 项，每项必填 `title`、`content`、`dedupe_rationale`，可选 `kind`（`standard|compose`，默认 `standard`）、`seed_finding_ids`（仅 `compose` 必填 2..8 条去重 UUID）、`allow_egress`、`task_contract`、`environment`、`shared_asset_inputs`）与 `summary`。",
+    "- `compose` 护栏：单次唤醒最多 1 个 `compose` 任务；种子必须来自当前项目未否定、非重复原语（≥ 2 个不同去重簇且同组件/相邻攻击面），相同种子指纹在活跃或冷却期内返回可修正 RepairFeedback。",
     "- 配置默认值与不可逆危害：`allow_egress` 省略时自动继承项目规则 `project_runtime_policy.allow_egress`（通常应省略），创建后永久冻结不可中途补开；显式设为 `false` 会禁用要求出网的专用运行时镜像，且在无本地源码/共享资产/工作区快照时锁死画布；项目 `allow_egress=false` 时严禁设为 `true`。`task_contract`、`environment` 与入口 `shared_asset_inputs` 同样创建后冻结。",
     "- 边界：不得重复已有活跃/等待人工/暂停/定时的任务标题，也不得重启用户暂停、定时或归档的任务；所有任务在 Scheduler 单事务内复核目标修订、空闲槽位与契约预检，可修正错误返回 RepairFeedback。",
     '- 示例：`{"tasks":[{"title":"审计支付回调签名校验","content":"核查支付回调接口验签与重放保护，提交可复现事实或安全发现。","dedupe_rationale":"既有任务仅覆盖登录认证，尚未覆盖支付回调模块"}],"summary":"目标驱动派发 1 项支付回调验签审计任务"}`',

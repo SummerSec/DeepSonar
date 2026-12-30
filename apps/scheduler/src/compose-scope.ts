@@ -73,12 +73,12 @@ export function composeScopeForPrompt(seeds: readonly Pick<FrozenTaskSeedFinding
 }
 
 export function composeHubInstruction(): string {
-  return `组合续挖范围：工作对象仅限 YAML compose_scope.locations 对应的仓库/模块/位置。不得把本画布扩成新一轮资产扫描。imported 种子是只读背景，不是本画布可确认正本，不要为其派 Verify。${COMPOSE_SCOPE_RULE}`;
+  return `组合续挖范围：工作对象仅限 YAML compose_scope.locations 对应的仓库/模块/位置。不得把本画布扩成新一轮资产扫描。imported 种子是只读背景，不是本画布可确认正本，不要为其派 Verify；若组合链无法提升影响或反证成立，直接收口结束。${COMPOSE_SCOPE_RULE}`;
 }
 
 export function composeWorkerInstruction(locations: readonly string[] = []): string {
   const listed = locations.length > 0 ? `允许资产：${locations.join("；")}。` : "允许资产见 YAML compose_scope.locations。";
-  return `组合续挖范围：${listed}禁止浅克隆或拉取种子以外的仓库；emit_finding 必须落在这些资产上或明确属于种子组合链，Scheduler 会拒收越界 Finding。`;
+  return `组合续挖范围：${listed}禁止浅克隆或拉取种子以外的仓库；emit_finding 必须落在这些资产上或明确属于种子组合链（复合 Finding 通过 derived_from_finding_ids 显式引用来源种子，不得改写来源状态），组合前提不成立时按反证提交事实并收口，Scheduler 会拒收越界 Finding。`;
 }
 
 export function composeBoundWorkerPrompt(prompt: string, locations: readonly string[]): string {

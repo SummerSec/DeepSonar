@@ -824,6 +824,141 @@ if (!testDatabaseUrl) {
       assert.equal(fallbackReceipt.canonical_finding_id, fClean1);
       assert.equal(fallbackReceipt.is_canonical, false);
       assert.ok((fallbackReceipt.duplicate_candidates ?? []).some((item) => item.finding_id === fClean1 && item.same_canvas === false));
+
+      // 6) #2017 阶段 2：graph_query(kind="finding_detail", scope="project", finding_id)
+      //    同项目跨画布只读详情（优先最新 succeeded 报告 + 密钥脱敏 + 无 raw_json + 空 referable_ids + 扣预算）
+      //    以及跨项目/verify 盲审作用域硬拒绝
+      const [{ createHash }, { mkdir, writeFile, rm }, nodePath, { config }] = await Promise.all([
+        import("node:crypto"),
+        import("node:fs/promises"),
+        import("node:path"),
+        import("../../config.js"),
+      ]);
+      const detailReportRelUri = `reports/test-2017-${fRound1}.md`;
+      const detailReportAbs = nodePath.resolve(config.storage.blobDir, detailReportRelUri);
+      const detailReportMarkdown = "# 跨画布原语报告\n\n通过对象析构顺序差异可获得受控释放原语。";
+      const detailReportSha = createHash("sha256").update(detailReportMarkdown).digest("hex");
+      await mkdir(nodePath.dirname(detailReportAbs), { recursive: true });
+      await writeFile(detailReportAbs, detailReportMarkdown, "utf8");
+      try {
+        await sql`
+          UPDATE findings
+          SET evidence_refs_json = ${sql.json([
+            {
+              kind: "http_request",
+              path: "/api/dom/free",
+              token: "secret-tok",
+              secret: "secret-val",
+              password: "secret-pw",
+              authorization: "Bearer xyz",
+              credential: "cred-val",
+              api_key: "key-val",
+              cookie: "sid=abc",
+              nested: { safe: "keep", apiKey: "nested-key" },
+            },
+          ] as never)}
+          WHERE id = ${fRound1}`;
+        await sql`
+          INSERT INTO finding_reports (
+            finding_id, canvas_id, project_id, version, status,
+            input_uri, input_sha256, markdown_uri, markdown_sha256
+          ) VALUES (
+            ${fRound1}, ${cRound1}, ${p1725}, 1, 'succeeded',
+            'reports/input-1.json', ${detailReportSha}, ${detailReportRelUri}, ${detailReportSha}
+          )`;
+        const maxCalls = 5;
+        const maxBytes = 65_536;
+        const detailRes = await graphQueryModule.executeGraphQuery({
+          jobId: jRound2,
+          canvasId: cRound2,
+          payload: {
+            kind: "finding_detail",
+            scope: "project",
+            finding_id: fRound1,
+          },
+          scope: "agent",
+          maxCalls,
+          maxBytes,
+        });
+        assert.equal(detailRes.accepted, true);
+        assert.equal(detailRes.kind, "finding_detail");
+        assert.deepEqual(detailRes.referable_ids, [], "跨画布单条详情不得污染 referable_ids");
+        assert.ok(detailRes.budget.calls_left !== null && detailRes.budget.calls_left < maxCalls, "finding_detail 必须扣减 graph_query 调用预算");
+        assert.ok((detailRes.budget.bytes_left ?? 0) < maxBytes, "finding_detail 必须扣减字节预算");
+        const detailItem = detailRes.items[0] as Record<string, unknown>;
+        assert.equal(detailItem.id, fRound1);
+        assert.equal(detailItem.origin_canvas_id, cRound1);
+        assert.equal(detailItem.origin_job_id, jRound1);
+        assert.equal(detailItem.same_canvas, false);
+        assert.equal(detailItem.content_source, "finding_report");
+        assert.equal(detailItem.report_version, 1);
+        assert.equal(detailItem.report_markdown_sha256, detailReportSha);
+        assert.equal(detailItem.summary, detailReportMarkdown);
+        assert.ok(!("raw_json" in detailItem), "不得透出 raw_json");
+        assert.ok(!("node_id" in detailItem), "不得透出原画布 node_id");
+        const evidenceStr = JSON.stringify(detailItem.evidence_refs);
+        for (const forbidden of ["secret-tok", "secret-val", "secret-pw", "Bearer xyz", "cred-val", "key-val", "sid=abc", "nested-key"]) {
+          assert.ok(!evidenceStr.includes(forbidden), `脱敏后不得泄露敏感值 ${forbidden}`);
+        }
+        assert.ok(evidenceStr.includes("/api/dom/free") && evidenceStr.includes("keep"));
+
+        // 最新 succeeded 报告文件不可读时安全回退到 findings.summary 并标记 omitted.report_fallback
+        await sql`
+          INSERT INTO finding_reports (
+            finding_id, canvas_id, project_id, version, status,
+            input_uri, input_sha256, markdown_uri, markdown_sha256
+          ) VALUES (
+            ${fRound1}, ${cRound1}, ${p1725}, 2, 'succeeded',
+            'reports/input-2.json', ${detailReportSha}, ${`reports/missing-2017-${fRound1}.md`}, ${detailReportSha}
+          )`;
+        const fallbackDetail = await graphQueryModule.executeGraphQuery({
+          jobId: jRound2,
+          canvasId: cRound2,
+          payload: {
+            kind: "finding_detail",
+            scope: "project",
+            finding_id: fRound1,
+          },
+          scope: "agent",
+          maxCalls: 5,
+          maxBytes: 65_536,
+        });
+        assert.equal(fallbackDetail.accepted, true);
+        assert.equal((fallbackDetail.items[0] as Record<string, unknown>).content_source, "finding_summary");
+        assert.equal(fallbackDetail.omitted.report_fallback, 1);
+        assert.equal(fallbackDetail.budget.calls_left, (detailRes.budget.calls_left ?? 0) - 1, "连续调用 finding_detail 必须逐次扣减调用预算");
+        assert.ok((fallbackDetail.budget.bytes_left ?? 0) < (detailRes.budget.bytes_left ?? 0), "连续调用 finding_detail 必须逐次扣减字节预算");
+
+        // 跨项目 Finding UUID 硬拒绝（422 invalid_payload）
+        await assert.rejects(
+          () => graphQueryModule.executeGraphQuery({
+            jobId: jRound2,
+            canvasId: cRound2,
+            payload: { kind: "finding_detail", scope: "project", finding_id: fOtherProj },
+            scope: "agent",
+          }),
+          (err: unknown) => {
+            const rejection = (err as { rejection?: { statusCode?: number; errorCode?: string } })?.rejection;
+            return rejection?.statusCode === 422 && rejection?.errorCode === "invalid_payload";
+          },
+        );
+
+        // verify 盲审作用域硬拒绝（422 invalid_payload）
+        await assert.rejects(
+          () => graphQueryModule.executeGraphQuery({
+            jobId: jRound2,
+            canvasId: cRound2,
+            payload: { kind: "finding_detail", scope: "project", finding_id: fRound1 },
+            scope: "verify",
+          }),
+          (err: unknown) => {
+            const rejection = (err as { rejection?: { statusCode?: number; errorCode?: string } })?.rejection;
+            return rejection?.statusCode === 422 && rejection?.errorCode === "invalid_payload";
+          },
+        );
+      } finally {
+        await rm(detailReportAbs, { force: true }).catch(() => {});
+      }
     } finally {
       if (closeApp) await closeApp().catch(() => {});
       if (endSql) await endSql().catch(() => {});

@@ -3,16 +3,24 @@
  * `enter_idle_sleep(goal_achieved)` deterministic verification, and the HTTP view.
  */
 
-import type {
-  GoalAutopilotConfirmedFindingItem,
-  GoalAutopilotFindingSummaryCounts,
-  GoalAutopilotRoundProgressSummary,
-  GoalAutopilotSeverityBucket,
-  GoalAutopilotSeverityCounts,
+import { createHash } from "node:crypto";
+import {
+  meetsMinVerifySeverity,
+  type GoalAutopilotComposablePrimitiveGroup,
+  type GoalAutopilotComposablePrimitiveItem,
+  type GoalAutopilotConfirmedFindingItem,
+  type GoalAutopilotFindingSummaryCounts,
+  type GoalAutopilotRoundProgressSummary,
+  type GoalAutopilotSeverityBucket,
+  type GoalAutopilotSeverityCounts,
 } from "@deepsonar/shared-types";
+import { composeAssetKeys } from "../../compose-scope.js";
 import type { sql } from "../../db.js";
+import { COMPOSE_SEED_DISPOSITIONS } from "../../finding-disposition.js";
 
 export type {
+  GoalAutopilotComposablePrimitiveGroup,
+  GoalAutopilotComposablePrimitiveItem,
   GoalAutopilotConfirmedFindingItem,
   GoalAutopilotFindingSummaryCounts,
   GoalAutopilotRoundProgressSummary,
@@ -20,6 +28,10 @@ export type {
 };
 
 export const RECENT_CONFIRMED_FINDINGS_LIMIT = 20;
+export const MAX_COMPOSABLE_PRIMITIVE_GROUPS = 8;
+export const MAX_COMPOSABLE_PRIMITIVES_PER_GROUP = 8;
+const COMPOSE_DISPOSITION_SET = new Set<string>(COMPOSE_SEED_DISPOSITIONS);
+const NEGATED_VERIFY_STATUSES = new Set(["refuted", "false_positive"]);
 
 export interface GoalAutopilotRoundScope {
   roundId: string;
@@ -504,4 +516,348 @@ export async function queryProjectFindingsSummary(
     roundScope,
   );
   return { findings_summary, recent_confirmed_findings };
+}
+
+export interface ComposablePrimitiveCandidateRow {
+  id: string;
+  title: string;
+  location: string | null;
+  severity: string | null;
+  verify_status: string;
+  disposition: string;
+  duplicate_of: string | null;
+  duplicate_target_disposition: string | null;
+  dedupe_cluster_id: string | null;
+  canonical_finding_id: string | null;
+  is_canonical: boolean;
+  canvas_id: string | null;
+  created_at: string | Date;
+}
+
+export interface ComposableComposeCanvasState {
+  canvas_id: string;
+  seed_finding_ids: string[];
+  created_at: string | Date;
+  active: boolean;
+  succeeded_with_qualified_confirmed: boolean;
+}
+
+function severityRankOf(severity: string | null | undefined): number {
+  switch (String(severity ?? "").toLowerCase()) {
+    case "critical": return 4;
+    case "high": return 3;
+    case "medium": return 2;
+    case "low": return 1;
+    default: return 0;
+  }
+}
+
+export function computeComposeSeedFingerprint(seedIds: readonly string[]): string {
+  const normalized = [...new Set(seedIds.map((id) => String(id).trim().toLowerCase()).filter(Boolean))].sort();
+  return createHash("sha256").update(normalized.join(",")).digest("hex");
+}
+
+export function primitiveDedupeClusterKey(row: Pick<
+  ComposablePrimitiveCandidateRow,
+  "id" | "duplicate_of" | "dedupe_cluster_id" | "canonical_finding_id"
+>): string {
+  if (row.dedupe_cluster_id) return `cluster:${row.dedupe_cluster_id.toLowerCase()}`;
+  if (row.canonical_finding_id) return `canonical:${row.canonical_finding_id.toLowerCase()}`;
+  if (row.duplicate_of) return `finding:${row.duplicate_of.toLowerCase()}`;
+  return `finding:${row.id.toLowerCase()}`;
+}
+
+export function isEligibleComposablePrimitive(
+  row: Pick<
+    ComposablePrimitiveCandidateRow,
+    "severity" | "verify_status" | "disposition" | "duplicate_target_disposition"
+  >,
+  minVerifySeverity: string,
+): boolean {
+  const verifyStatus = String(row.verify_status ?? "pending").trim().toLowerCase();
+  const disposition = String(row.disposition ?? "open").trim().toLowerCase();
+  const dupTargetDisposition = String(row.duplicate_target_disposition ?? "").trim().toLowerCase();
+  if (NEGATED_VERIFY_STATUSES.has(verifyStatus)) return false;
+  if (disposition === "rejected_fp" || dupTargetDisposition === "rejected_fp") return false;
+  if (disposition === "duplicate") return false;
+  if (!COMPOSE_DISPOSITION_SET.has(disposition)) return false;
+  // 仅保留低于 minVerifySeverity 的原语（缺失或未知严重度保守达标，不入原语池）
+  return !meetsMinVerifySeverity(row.severity, minVerifySeverity);
+}
+
+export function checkSurfaceConnectedClusters(
+  rows: readonly Pick<
+    ComposablePrimitiveCandidateRow,
+    "id" | "location" | "duplicate_of" | "dedupe_cluster_id" | "canonical_finding_id"
+  >[],
+): {
+  distinctClusters: number;
+  connected: boolean;
+  sharedKeys: string[];
+} {
+  const clusterKeys = new Set(rows.map((row) => primitiveDedupeClusterKey(row)));
+  const distinctClusters = clusterKeys.size;
+  if (rows.length < 2) {
+    return { distinctClusters, connected: false, sharedKeys: [] };
+  }
+  const keySets = rows.map((row) => new Set(composeAssetKeys(row.location)));
+  const visited = new Set<number>();
+  const queue: number[] = [0];
+  visited.add(0);
+  const sharedKeySet = new Set<string>();
+  while (queue.length > 0) {
+    const idx = queue.shift()!;
+    for (let next = 0; next < rows.length; next += 1) {
+      if (visited.has(next)) continue;
+      let shares = false;
+      for (const key of keySets[idx]) {
+        if (keySets[next].has(key)) {
+          shares = true;
+          sharedKeySet.add(key);
+        }
+      }
+      if (shares) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return {
+    distinctClusters,
+    connected: visited.size === rows.length && sharedKeySet.size > 0,
+    sharedKeys: [...sharedKeySet].sort(),
+  };
+}
+
+export function findComposeSeedCooldownState(input: {
+  seedFingerprint: string;
+  assetKeys: ReadonlySet<string>;
+  composeCanvases: readonly ComposableComposeCanvasState[];
+  primitives: readonly Pick<ComposablePrimitiveCandidateRow, "location" | "created_at">[];
+}): {
+  activeCanvasId: string | null;
+  cooldownCanvasId: string | null;
+} {
+  const matching = input.composeCanvases
+    .filter((canvas) => computeComposeSeedFingerprint(canvas.seed_finding_ids) === input.seedFingerprint)
+    .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  const active = matching.find((canvas) => canvas.active);
+  if (active) {
+    return { activeCanvasId: active.canvas_id, cooldownCanvasId: null };
+  }
+  const latestEnded = matching[0];
+  if (!latestEnded || latestEnded.succeeded_with_qualified_confirmed) {
+    return { activeCanvasId: null, cooldownCanvasId: null };
+  }
+  const endedAtMs = new Date(latestEnded.created_at).getTime();
+  const hasNewerPrimitiveInSurface = input.primitives.some((primitive) => {
+    const createdAtMs = new Date(primitive.created_at).getTime();
+    if (!Number.isFinite(createdAtMs) || !Number.isFinite(endedAtMs) || createdAtMs <= endedAtMs) {
+      return false;
+    }
+    return composeAssetKeys(primitive.location).some((key) => input.assetKeys.has(key));
+  });
+  return {
+    activeCanvasId: null,
+    cooldownCanvasId: hasNewerPrimitiveInSurface ? null : latestEnded.canvas_id,
+  };
+}
+
+export function buildComposablePrimitiveGroups(input: {
+  rows: readonly ComposablePrimitiveCandidateRow[];
+  minVerifySeverity: string;
+  composeCanvases?: readonly ComposableComposeCanvasState[];
+}): GoalAutopilotComposablePrimitiveGroup[] {
+  const eligible = input.rows.filter((row) => isEligibleComposablePrimitive(row, input.minVerifySeverity));
+  const bestByCluster = new Map<string, ComposablePrimitiveCandidateRow>();
+  for (const row of eligible) {
+    const clusterKey = primitiveDedupeClusterKey(row);
+    const existing = bestByCluster.get(clusterKey);
+    if (!existing) {
+      bestByCluster.set(clusterKey, row);
+      continue;
+    }
+    const replace =
+      (row.is_canonical !== existing.is_canonical ? row.is_canonical : null)
+      ?? (severityRankOf(row.severity) !== severityRankOf(existing.severity)
+        ? severityRankOf(row.severity) > severityRankOf(existing.severity)
+        : null)
+      ?? (new Date(row.created_at).getTime() !== new Date(existing.created_at).getTime()
+        ? new Date(row.created_at).getTime() > new Date(existing.created_at).getTime()
+        : row.id.toLowerCase() > existing.id.toLowerCase());
+    if (replace) bestByCluster.set(clusterKey, row);
+  }
+
+  const byAssetKey = new Map<string, ComposablePrimitiveCandidateRow[]>();
+  for (const rep of bestByCluster.values()) {
+    const keys = composeAssetKeys(rep.location);
+    for (const key of keys) {
+      const bucket = byAssetKey.get(key) ?? [];
+      bucket.push(rep);
+      byAssetKey.set(key, bucket);
+    }
+  }
+
+  const composeCanvases = input.composeCanvases ?? [];
+  const groups: Array<{ group: GoalAutopilotComposablePrimitiveGroup; newestMs: number }> = [];
+  for (const [assetKey, members] of byAssetKey.entries()) {
+    if (members.length < 2) continue;
+    const sortedMembers = [...members].sort((a, b) => {
+      const timeDiff = new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+      if (timeDiff !== 0) return timeDiff;
+      return a.id.localeCompare(b.id);
+    });
+    const capped = sortedMembers.slice(0, MAX_COMPOSABLE_PRIMITIVES_PER_GROUP);
+    const suggestedIds = [...new Set(capped.map((item) => item.id.toLowerCase()))].sort();
+    const seedFingerprint = computeComposeSeedFingerprint(suggestedIds);
+    const surfaceKeys = new Set<string>([assetKey]);
+    for (const item of capped) {
+      for (const key of composeAssetKeys(item.location)) surfaceKeys.add(key);
+    }
+    const state = findComposeSeedCooldownState({
+      seedFingerprint,
+      assetKeys: surfaceKeys,
+      composeCanvases,
+      primitives: eligible,
+    });
+    const primitives: GoalAutopilotComposablePrimitiveItem[] = capped.map((item) => ({
+      id: item.id,
+      title: item.title.slice(0, 140),
+      location: item.location ? item.location.slice(0, 180) : null,
+      severity: item.severity,
+      verify_status: String(item.verify_status ?? "pending"),
+      disposition: String(item.disposition ?? "open"),
+      canvas_id: item.canvas_id,
+      dedupe_cluster_key: primitiveDedupeClusterKey(item),
+      created_at: new Date(item.created_at).toISOString(),
+    }));
+    groups.push({
+      group: {
+        asset_key: assetKey,
+        distinct_cluster_count: members.length,
+        suggested_seed_finding_ids: suggestedIds,
+        seed_fingerprint: seedFingerprint,
+        active_canvas_id: state.activeCanvasId,
+        cooldown_canvas_id: state.cooldownCanvasId,
+        primitives,
+      },
+      newestMs: new Date(sortedMembers[0].created_at).getTime() || 0,
+    });
+  }
+
+  groups.sort((a, b) => {
+    const aBlocked = a.group.active_canvas_id || a.group.cooldown_canvas_id ? 1 : 0;
+    const bBlocked = b.group.active_canvas_id || b.group.cooldown_canvas_id ? 1 : 0;
+    if (aBlocked !== bBlocked) return aBlocked - bBlocked;
+    if (b.group.distinct_cluster_count !== a.group.distinct_cluster_count) {
+      return b.group.distinct_cluster_count - a.group.distinct_cluster_count;
+    }
+    if (b.newestMs !== a.newestMs) return b.newestMs - a.newestMs;
+    return a.group.asset_key.localeCompare(b.group.asset_key);
+  });
+
+  return groups.slice(0, MAX_COMPOSABLE_PRIMITIVE_GROUPS).map((entry) => entry.group);
+}
+
+export async function loadComposeCanvasStates(
+  db: typeof sql,
+  projectId: string,
+  minVerifySeverity: string,
+): Promise<ComposableComposeCanvasState[]> {
+  const rows = await db<Array<{
+    canvas_id: string;
+    seed_finding_ids: unknown;
+    created_at: string | Date;
+    canvas_status: string;
+    paused: boolean;
+    active_jobs: number;
+    confirmed_severities: unknown;
+  }>>`
+    SELECT
+      c.id::text AS canvas_id,
+      c.target_json->'seed_finding_ids' AS seed_finding_ids,
+      c.created_at,
+      c.status AS canvas_status,
+      COALESCE((c.target_json->'execution_control'->>'paused')::boolean, false) AS paused,
+      (
+        SELECT COUNT(*)::int
+        FROM jobs j
+        WHERE j.canvas_id = c.id
+          AND j.status IN ('pending', 'claimed', 'provisioning', 'running', 'waiting_human')
+      ) AS active_jobs,
+      COALESCE(
+        (
+          SELECT json_agg(f.severity)
+          FROM findings f
+          JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
+          WHERE j.canvas_id = c.id
+            AND f.project_id = c.project_id
+            AND f.verify_status = 'confirmed'
+            AND f.disposition <> 'rejected_fp'
+        ),
+        '[]'::json
+      ) AS confirmed_severities
+    FROM canvases c
+    WHERE c.project_id = ${projectId}::uuid
+      AND c.target_json->>'kind' = 'compose'
+    ORDER BY c.created_at DESC
+    LIMIT 100`;
+
+  return rows.map((row) => {
+    const rawIds = parseJsonValue(row.seed_finding_ids);
+    const seedIds = Array.isArray(rawIds)
+      ? rawIds.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      : [];
+    const rawSeverities = parseJsonValue(row.confirmed_severities);
+    const severities = Array.isArray(rawSeverities) ? rawSeverities : [];
+    const succeededWithQualifiedConfirmed = severities.some((severity) =>
+      meetsMinVerifySeverity(severity == null ? null : String(severity), minVerifySeverity),
+    );
+    const isArchived = row.canvas_status === "archived";
+    const active = !isArchived && (Number(row.active_jobs) > 0 || row.paused === true);
+    return {
+      canvas_id: row.canvas_id,
+      seed_finding_ids: seedIds,
+      created_at: row.created_at,
+      active,
+      succeeded_with_qualified_confirmed: succeededWithQualifiedConfirmed,
+    };
+  });
+}
+
+export async function queryComposablePrimitiveGroups(
+  db: typeof sql,
+  projectId: string,
+  minVerifySeverity: string,
+): Promise<GoalAutopilotComposablePrimitiveGroup[]> {
+  const [rows, composeCanvases] = await Promise.all([
+    db<ComposablePrimitiveCandidateRow[]>`
+      SELECT
+        f.id::text AS id,
+        f.title,
+        f.location,
+        f.severity,
+        f.verify_status,
+        f.disposition,
+        f.duplicate_of::text AS duplicate_of,
+        f_dup.disposition AS duplicate_target_disposition,
+        COALESCE(fr.dedupe_cluster_id, fr_dup.dedupe_cluster_id)::text AS dedupe_cluster_id,
+        COALESCE(fr.canonical_finding_id, fr_dup.canonical_finding_id)::text AS canonical_finding_id,
+        COALESCE(fr.is_canonical, false) AS is_canonical,
+        j.canvas_id::text AS canvas_id,
+        f.created_at
+      FROM findings f
+      LEFT JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
+      LEFT JOIN finding_research fr ON fr.finding_id = f.id AND fr.project_id = f.project_id
+      LEFT JOIN findings f_dup ON f_dup.id = f.duplicate_of AND f_dup.project_id = f.project_id
+      LEFT JOIN finding_research fr_dup ON fr_dup.finding_id = f.duplicate_of AND fr_dup.project_id = f.project_id
+      WHERE f.project_id = ${projectId}::uuid
+        AND f.verify_status NOT IN ('refuted', 'false_positive')
+        AND f.disposition = ANY(${[...COMPOSE_SEED_DISPOSITIONS]}::text[])
+        AND COALESCE(f_dup.disposition, '') <> 'rejected_fp'
+      ORDER BY f.created_at DESC, f.id DESC
+      LIMIT 500`,
+    loadComposeCanvasStates(db, projectId, minVerifySeverity),
+  ]);
+  return buildComposablePrimitiveGroups({ rows, minVerifySeverity, composeCanvases });
 }

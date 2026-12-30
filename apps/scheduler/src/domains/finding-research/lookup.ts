@@ -7,7 +7,11 @@
  * - 跨画布记录绝不进入 Hub referable_ids。
  * - emit_finding 仅返回结构化重复候选提示，不因启发式命中硬阻断合法提交。
  */
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { GRAPH_QUERY_LIMITS } from "@deepsonar/shared-types";
+import { config } from "../../config.js";
 import type { sql } from "../../db.js";
 import { ControlInputError } from "../../control-input.js";
 import {
@@ -29,6 +33,123 @@ export const PROJECT_FINDING_LOOKUP_SCAN_LIMIT = 1000;
 export const EMIT_FINDING_DUPLICATE_CANDIDATES_LIMIT = 5;
 
 const UNCONVERGED_VERIFY_STATUSES = new Set(["pending", "verifying"]);
+const FINDING_DETAIL_SECRET_KEY = /token|secret|password|authorization|credential|api[_-]?key|cookie/i;
+
+export interface ProjectFindingDetailItem {
+  id: string;
+  origin_canvas_id: string;
+  origin_job_id: string;
+  same_canvas: boolean;
+  title: string;
+  location: string | null;
+  severity: string | null;
+  profile: string;
+  category: string | null;
+  tags: string[];
+  summary: string | null;
+  content_source: "finding_summary" | "finding_report";
+  report_version: number | null;
+  report_markdown_sha256: string | null;
+  evidence_refs: unknown[];
+  verify_status: string;
+  disposition: string;
+}
+
+export function stripFindingDetailSecrets(value: unknown, depth = 0): unknown {
+  if (depth > 4 || value == null) return value;
+  if (Array.isArray(value)) {
+    return value.slice(0, 32).map((item) => stripFindingDetailSecrets(item, depth + 1));
+  }
+  if (typeof value !== "object") return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+    if (FINDING_DETAIL_SECRET_KEY.test(key)) continue;
+    out[key] = stripFindingDetailSecrets(nested, depth + 1);
+  }
+  return out;
+}
+
+interface SqlFindingDetailRow {
+  id: string;
+  title: string;
+  severity: string | null;
+  profile: string;
+  category: string | null;
+  tags_json: unknown;
+  location: string | null;
+  summary: string | null;
+  evidence_refs_json: unknown;
+  verify_status: string;
+  disposition: string;
+  origin_job_id: string;
+  origin_canvas_id: string;
+  report_version: number | null;
+  markdown_uri: string | null;
+  markdown_sha256: string | null;
+}
+
+export function projectProjectFindingDetail(input: {
+  row: SqlFindingDetailRow;
+  currentCanvasId: string;
+  reportMarkdown?: string | null;
+  reportFallbackReason?: "invalid_path" | "unreadable" | "sha256_mismatch" | null;
+  maxChars?: number;
+}): {
+  item: ProjectFindingDetailItem;
+  truncated: boolean;
+  omitted: Record<string, number>;
+} {
+  const maxChars = Math.max(1, Math.trunc(input.maxChars ?? GRAPH_QUERY_LIMITS.findingDetailChars));
+  const useReport = typeof input.reportMarkdown === "string";
+  const rawSummary = useReport
+    ? input.reportMarkdown!
+    : (input.row.summary == null ? null : String(input.row.summary));
+  let summary = rawSummary;
+  const omitted: Record<string, number> = {};
+  let truncated = false;
+  if (rawSummary !== null && rawSummary.length > maxChars) {
+    summary = rawSummary.slice(0, maxChars);
+    omitted.summary_chars = rawSummary.length - maxChars;
+    truncated = true;
+  }
+  if (input.reportFallbackReason) {
+    omitted.report_fallback = 1;
+  }
+  const rawEvidenceRefs = Array.isArray(input.row.evidence_refs_json)
+    ? input.row.evidence_refs_json
+    : [];
+  const evidenceRefs = rawEvidenceRefs
+    .slice(0, 32)
+    .map((entry) => stripFindingDetailSecrets(entry));
+  if (rawEvidenceRefs.length > 32) {
+    omitted.evidence_refs = rawEvidenceRefs.length - 32;
+    truncated = true;
+  }
+  const tags = Array.isArray(input.row.tags_json)
+    ? input.row.tags_json.map(String).slice(0, 32)
+    : [];
+  const originCanvasId = String(input.row.origin_canvas_id);
+  const item = stripFindingDetailSecrets({
+    id: String(input.row.id),
+    origin_canvas_id: originCanvasId,
+    origin_job_id: String(input.row.origin_job_id),
+    same_canvas: originCanvasId === input.currentCanvasId,
+    title: String(input.row.title),
+    location: input.row.location == null ? null : String(input.row.location),
+    severity: input.row.severity == null ? null : String(input.row.severity),
+    profile: String(input.row.profile),
+    category: input.row.category == null ? null : String(input.row.category),
+    tags,
+    summary,
+    content_source: useReport ? "finding_report" : "finding_summary",
+    report_version: useReport && input.row.report_version != null ? Number(input.row.report_version) : null,
+    report_markdown_sha256: useReport && input.row.markdown_sha256 != null ? String(input.row.markdown_sha256) : null,
+    evidence_refs: evidenceRefs,
+    verify_status: String(input.row.verify_status ?? "pending"),
+    disposition: String(input.row.disposition ?? "open"),
+  }) as ProjectFindingDetailItem;
+  return { item, truncated, omitted };
+}
 
 export interface ProjectFindingLookupRecord extends ResearchCandidate {
   nodeId: string | null;
@@ -489,6 +610,95 @@ export async function queryProjectFindingsForAgent(
     truncated: result.truncated,
     omitted: result.omitted,
     referable_ids: result.referable_ids,
+  };
+}
+
+/**
+ * Job-scoped 单条 Finding 有界结构化详情（#2017 阶段 2）：
+ * 严格绑定 jobs.project_id；对齐 task-compose 字段白名单并剔除凭据键；绝不写入 referable_ids。
+ */
+export async function queryProjectFindingDetailForAgent(
+  db: LookupDatabase,
+  input: {
+    jobId: string;
+    canvasId: string;
+    findingId: string;
+  },
+): Promise<{
+  items: Record<string, unknown>[];
+  truncated: boolean;
+  omitted: Record<string, number>;
+  referable_ids: string[];
+}> {
+  const [jobRow] = await db<{ project_id: string; canvas_id: string | null }[]>`
+    SELECT project_id, canvas_id
+    FROM jobs
+    WHERE id = ${input.jobId} AND canvas_id = ${input.canvasId}
+    LIMIT 1`;
+  if (!jobRow) {
+    throw new ControlInputError(
+      "invalid_payload",
+      "project finding detail lookup requires a Job bound to the current canvas",
+      "canvas_id",
+    );
+  }
+  const [row] = await db<SqlFindingDetailRow[]>`
+    SELECT f.id, f.title, f.severity, f.profile, f.category, f.tags_json,
+           f.location, f.summary, f.evidence_refs_json, f.verify_status, f.disposition,
+           f.job_id AS origin_job_id, origin.canvas_id AS origin_canvas_id,
+           report.version AS report_version, report.markdown_uri, report.markdown_sha256
+    FROM findings f
+    JOIN jobs origin ON origin.id = f.job_id AND origin.project_id = f.project_id
+    LEFT JOIN LATERAL (
+      SELECT fr.version, fr.markdown_uri, fr.markdown_sha256
+      FROM finding_reports fr
+      WHERE fr.finding_id = f.id AND fr.status = 'succeeded' AND fr.markdown_uri IS NOT NULL
+      ORDER BY fr.version DESC
+      LIMIT 1
+    ) report ON true
+    WHERE f.project_id = ${jobRow.project_id}
+      AND f.id = ${input.findingId}::uuid
+    LIMIT 1`;
+  if (!row) {
+    throw new ControlInputError(
+      "invalid_payload",
+      "未在当前项目中找到目标 Finding；跨项目 Finding 不允许查询。",
+      "finding_id",
+    );
+  }
+  let reportMarkdown: string | null = null;
+  let reportFallbackReason: "invalid_path" | "unreadable" | "sha256_mismatch" | null = null;
+  if (row.markdown_uri != null) {
+    const blobRoot = path.resolve(config.storage.blobDir);
+    const reportPath = path.resolve(blobRoot, String(row.markdown_uri));
+    if (reportPath !== blobRoot && !reportPath.startsWith(blobRoot + path.sep)) {
+      reportFallbackReason = "invalid_path";
+    } else {
+      try {
+        const content = await readFile(reportPath, "utf8");
+        const expectedSha = row.markdown_sha256 == null ? null : String(row.markdown_sha256);
+        if (expectedSha && createHash("sha256").update(content).digest("hex") !== expectedSha) {
+          reportFallbackReason = "sha256_mismatch";
+        } else {
+          reportMarkdown = content;
+        }
+      } catch {
+        reportFallbackReason = "unreadable";
+      }
+    }
+  }
+  const projected = projectProjectFindingDetail({
+    row,
+    currentCanvasId: input.canvasId,
+    reportMarkdown,
+    reportFallbackReason,
+    maxChars: GRAPH_QUERY_LIMITS.findingDetailChars,
+  });
+  return {
+    items: [projected.item as unknown as Record<string, unknown>],
+    truncated: projected.truncated,
+    omitted: projected.omitted,
+    referable_ids: [],
   };
 }
 

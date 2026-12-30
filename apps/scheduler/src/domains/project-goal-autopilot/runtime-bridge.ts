@@ -45,11 +45,20 @@ import { frozenCanvasAllowEgress } from "../role-runtime-snapshot/sandbox-limits
 import {
   SharedAssetInputValidationError,
 } from "../shared-assets/job-selection.js";
+import { composeAssetKeys } from "../../compose-scope.js";
+import { COMPOSE_SEED_DISPOSITIONS } from "../../finding-disposition.js";
+import { TaskSeedInputError } from "../../task-compose.js";
 import { taskContractPreflight } from "../../task-contract-preflight.js";
 import { composeStablePrompt, stableJsonStringify } from "../../prompt-prefix-stability.js";
 import {
+  checkSurfaceConnectedClusters,
+  computeComposeSeedFingerprint,
   computeFindingThresholdActualCount,
+  findComposeSeedCooldownState,
+  isEligibleComposablePrimitive,
+  loadComposeCanvasStates,
   queryProjectFindingsSummaryWithBreakdown,
+  type ComposablePrimitiveCandidateRow,
 } from "./findings-summary.js";
 import {
   computeAllowedDispatchCount,
@@ -126,7 +135,7 @@ export function buildGoalDispatcherPromptParts(payload: Record<string, unknown>)
 1. 只能从「当前项目目标」和下方只读状态摘要（含 \`project_runtime_policy\` 与本轮 \`goal_messages\` 人工补充回复与指引）出发做判断；禁止重启 \`paused\`、\`pausing\`、\`scheduled\` 或 \`archived\` 的画布，也禁止重复已有 \`running\` / \`reporting\` / \`waiting_human\` / \`paused\` / \`scheduled\` 任务的工作。
 2. 开放配置默认值与不可逆危害：\`allow_egress\` 省略时自动继承项目规则，创建后永久冻结不可中途补开；显式设为 \`false\` 会禁用要求出网的专用运行时镜像，并在镜像未预装目标源码且无本地源码/共享资产/工作区快照时锁死画布。项目 \`allow_egress=false\` 时严禁请求 \`true\` 越权扩网。\`task_contract\`、\`environment\` 与入口 \`shared_asset_inputs\` 同样在创建后冻结，通常应按需准确填写或省略。
 3. 若 \`waiting_human_tasks\` 中存在 \`self_heal_eligible=true\` 的自身派发画布（不可逆初始化误配引发阻塞且修正处于项目既有授权内）：优先调用一次 \`supersede_blocked_task\`，归档原阻塞画布并重建修正后的任务；达到单条任务替换上限、存在未决外部效果、或需要扩权/人工材料时不得强行替换，改走 \`enter_idle_sleep\` 升级人工。
-4. 若存在明确未覆盖且可独立推进的新任务：调用一次 \`propose_next_tasks\`，任务数量不得超过本轮 \`allowed_dispatch_count\`，每项提供清晰的 \`title\`、自包含的 \`content\` 和非重复依据 \`dedupe_rationale\`。
+4. 若存在明确未覆盖且可独立推进的新任务：调用一次 \`propose_next_tasks\`，任务数量不得超过本轮 \`allowed_dispatch_count\`，每项提供清晰的 \`title\`、自包含的 \`content\` 和非重复依据 \`dedupe_rationale\`。当摘要 \`composable_primitive_groups\` 存在未活跃且未冷却（\`active_canvas_id=null\` 且 \`cooldown_canvas_id=null\`）的同攻击面多簇原语组时，可以提案 1 个 \`kind="compose"\` 任务并填入 \`suggested_seed_finding_ids\`（2..8 条去重 UUID）；单次唤醒最多 1 个 \`compose\`，不得包含已否定、误报或重复副本。
 5. **严禁误判达标（硬规则）**：禁止用跨严重度扁平总数 \`findings_summary.confirmed_distinct_clusters\` 替代目标指定的严重度子集；核对数量与严重度门槛时只能引用 \`findings_summary.active_confirmed_by_severity\`（全项目有效活跃累计）或 \`findings_summary.current_round.active_confirmed_by_severity\`（本轮新增活跃簇），不得计入 \`archived_confirmed_distinct_clusters\`、低于目标要求的严重度或未验证的 \`pending_or_verifying_count\`。当目标包含确定性分桶无法直接判定的定性排除条件（如排除特定类型或 n-day）且 \`findings_summary.truncated === true\` 时，不得仅凭总数推断达标；目标严重度对应活跃分桶本身低于门槛时，必须继续调用 \`propose_next_tasks\` 派发未覆盖任务（或按真实阻塞进入 \`waiting_human\` / \`insufficient_inputs\`）。确已达标时调用 \`enter_idle_sleep(reason_code="goal_achieved")\`，在 \`reason_detail\` 逐项写明核对口径与具体计数，并附带结构化 \`achievement_basis\`（\`finding_threshold\` 或 \`deliverable_completed\`），服务端将实时 SQL 交叉核验。
 6. 若当前全部剩余推进都依赖未回复的人工请求、需要人工扩权或缺少前置输入：调用 \`enter_idle_sleep\`，\`reason_code="waiting_human"\` 或 \`"insufficient_inputs"\`（禁止附带 \`achievement_basis\`），并在 \`reason_detail\` 中写清缺失项、具体问题与预期回复内容，便于用户在项目目标条直接补充回复。
 7. 完成上述三选一调用后，再调用 \`mark_job_done\` 结束本轮。`,
@@ -352,6 +361,122 @@ export async function executeAgentProposeNextTasks(input: {
       );
     }
 
+    const composeIndex = tasks.findIndex((t) => t.kind === "compose");
+    if (tasks.filter((t) => t.kind === "compose").length > 1) {
+      throw new ControlInputError(
+        CONTROL_INPUT_ERROR_CODES.invalidReferenceBudget,
+        "单次唤醒最多允许派发 1 个 compose 任务，请保留最有价值的 1 条组合链后重提。",
+        "tasks",
+      );
+    }
+    const composeSeedFingerprintByIndex = new Map<number, string>();
+    if (composeIndex >= 0) {
+      const composeTask = tasks[composeIndex];
+      const seedIds = [...new Set((composeTask.seed_finding_ids ?? []).map((id) => id.toLowerCase()))].sort();
+      const seedRows = await tx<ComposablePrimitiveCandidateRow[]>`
+        SELECT
+          f.id::text AS id,
+          f.title,
+          f.location,
+          f.severity,
+          f.verify_status,
+          f.disposition,
+          f.duplicate_of::text AS duplicate_of,
+          f_dup.disposition AS duplicate_target_disposition,
+          COALESCE(fr.dedupe_cluster_id, fr_dup.dedupe_cluster_id)::text AS dedupe_cluster_id,
+          COALESCE(fr.canonical_finding_id, fr_dup.canonical_finding_id)::text AS canonical_finding_id,
+          COALESCE(fr.is_canonical, false) AS is_canonical,
+          j.canvas_id::text AS canvas_id,
+          f.created_at
+        FROM findings f
+        LEFT JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
+        LEFT JOIN finding_research fr ON fr.finding_id = f.id AND fr.project_id = f.project_id
+        LEFT JOIN findings f_dup ON f_dup.id = f.duplicate_of AND f_dup.project_id = f.project_id
+        LEFT JOIN finding_research fr_dup ON fr_dup.finding_id = f.duplicate_of AND fr_dup.project_id = f.project_id
+        WHERE f.project_id = ${input.projectId}::uuid
+          AND f.id = ANY(${seedIds}::uuid[])`;
+      if (seedRows.length !== seedIds.length) {
+        throw new ControlInputError(
+          CONTROL_INPUT_ERROR_CODES.invalidPayload,
+          "compose 种子必须全部属于当前项目；存在不存在或跨项目的 Finding UUID，请仅从 composable_primitive_groups 选取后重提。",
+          `tasks.${composeIndex}.seed_finding_ids`,
+        );
+      }
+      for (const seed of seedRows) {
+        const verifyStatus = String(seed.verify_status ?? "pending").toLowerCase();
+        const disposition = String(seed.disposition ?? "open").toLowerCase();
+        const dupDisposition = String(seed.duplicate_target_disposition ?? "").toLowerCase();
+        const allowedDisp = new Set<string>(COMPOSE_SEED_DISPOSITIONS);
+        if (
+          verifyStatus === "refuted"
+          || verifyStatus === "false_positive"
+          || disposition === "rejected_fp"
+          || disposition === "duplicate"
+          || dupDisposition === "rejected_fp"
+          || !allowedDisp.has(disposition)
+        ) {
+          throw new ControlInputError(
+            CONTROL_INPUT_ERROR_CODES.invalidPayload,
+            `compose 种子 ${seed.id} 处置态或验证态不可用（verify_status=${verifyStatus}，disposition=${disposition}），不得包含已否定、误报或重复副本。请从 composable_primitive_groups 重选。`,
+            `tasks.${composeIndex}.seed_finding_ids`,
+          );
+        }
+      }
+      const connectivity = checkSurfaceConnectedClusters(seedRows);
+      if (connectivity.distinctClusters < 2 || !connectivity.connected) {
+        throw new ControlInputError(
+          CONTROL_INPUT_ERROR_CODES.invalidPayload,
+          `compose 任务未通过同攻击面多簇准入（distinct_clusters=${connectivity.distinctClusters}，connected=${connectivity.connected}）。必须选择至少 2 个不同去重簇且位于同组件或相邻攻击面的原语后重提。`,
+          `tasks.${composeIndex}.seed_finding_ids`,
+        );
+      }
+      const seedFingerprint = computeComposeSeedFingerprint(seedIds);
+      const [composeCanvases, projectPrimitives] = await Promise.all([
+        loadComposeCanvasStates(tx, input.projectId, projectRules.minVerifySeverity),
+        tx<Array<Pick<ComposablePrimitiveCandidateRow, "location" | "created_at" | "severity" | "verify_status" | "disposition" | "duplicate_target_disposition">>>`
+          SELECT
+            f.location,
+            f.created_at,
+            f.severity,
+            f.verify_status,
+            f.disposition,
+            f_dup.disposition AS duplicate_target_disposition
+          FROM findings f
+          LEFT JOIN findings f_dup ON f_dup.id = f.duplicate_of AND f_dup.project_id = f.project_id
+          WHERE f.project_id = ${input.projectId}::uuid
+            AND f.verify_status NOT IN ('refuted', 'false_positive')
+            AND f.disposition = ANY(${[...COMPOSE_SEED_DISPOSITIONS]}::text[])
+            AND COALESCE(f_dup.disposition, '') <> 'rejected_fp'
+          ORDER BY f.created_at DESC
+          LIMIT 500`,
+      ]);
+      const surfaceKeys = new Set<string>(seedRows.flatMap((row) => composeAssetKeys(row.location)));
+      const eligiblePrimitives = projectPrimitives.filter((row) =>
+        isEligibleComposablePrimitive(row, projectRules.minVerifySeverity),
+      );
+      const cooldown = findComposeSeedCooldownState({
+        seedFingerprint,
+        assetKeys: surfaceKeys,
+        composeCanvases,
+        primitives: eligiblePrimitives,
+      });
+      if (cooldown.activeCanvasId) {
+        throw new ControlInputError(
+          CONTROL_INPUT_ERROR_CODES.invalidPayload,
+          `相同种子组合已存在活跃/等待/暂停的 compose 画布（${cooldown.activeCanvasId}），不得重复派发。请改选其他组合或调用 enter_idle_sleep。`,
+          `tasks.${composeIndex}.seed_finding_ids`,
+        );
+      }
+      if (cooldown.cooldownCanvasId) {
+        throw new ControlInputError(
+          CONTROL_INPUT_ERROR_CODES.invalidPayload,
+          `相同种子组合处于冷却期（上一轮画布 ${cooldown.cooldownCanvasId} 未形成达标 confirmed 结论，且同攻击面暂无新原语）。请改选新组合、派发 standard 任务或调用 enter_idle_sleep。`,
+          `tasks.${composeIndex}.seed_finding_ids`,
+        );
+      }
+      composeSeedFingerprintByIndex.set(composeIndex, seedFingerprint);
+    }
+
     const decisionId = randomUUID();
     const dispatchedCanvasIds: string[] = [];
     const dispatchedJobIds: string[] = [];
@@ -362,6 +487,10 @@ export async function executeAgentProposeNextTasks(input: {
         const spSql = sp;
         for (let i = 0; i < tasks.length; i += 1) {
           const item = tasks[i];
+          const isCompose = item.kind === "compose";
+          const normalizedSeedIds = isCompose
+            ? [...new Set((item.seed_finding_ids ?? []).map((id) => id.toLowerCase()))].sort()
+            : undefined;
           const frozenContract = preflightedContracts[i];
           const provenance = {
             kind: GOAL_DISPATCHER_TRIGGER_SOURCE,
@@ -373,13 +502,15 @@ export async function executeAgentProposeNextTasks(input: {
             trigger_signal: ctx.triggerSignal,
             trigger_canvas_id: ctx.triggerCanvasId,
             dedupe_rationale: item.dedupe_rationale,
+            ...(isCompose ? { compose_seed_fingerprint: composeSeedFingerprintByIndex.get(i) ?? null } : {}),
           };
 
           const target: Record<string, unknown> = {
             title: item.title,
             content: item.content,
             goal: item.content,
-            kind: "standard",
+            kind: isCompose ? "compose" : "standard",
+            ...(isCompose && normalizedSeedIds ? { seed_finding_ids: normalizedSeedIds } : {}),
             ...(frozenContract ? { task_contract: frozenContract } : {}),
             ...(item.allow_egress !== undefined ? { network_policy: { allow_egress: item.allow_egress } } : {}),
             ...(item.environment !== undefined
@@ -397,6 +528,7 @@ export async function executeAgentProposeNextTasks(input: {
             triggerSource: GOAL_DISPATCHER_TRIGGER_SOURCE,
             triggerEventId: `${decisionId}:${i}`,
             triggerPayload: provenance,
+            allowComposeSeeds: isCompose,
           });
 
           const sharedAssetInputs = item.shared_asset_inputs?.map((ref) => ({
@@ -452,6 +584,13 @@ export async function executeAgentProposeNextTasks(input: {
           "tasks.shared_asset_inputs",
         );
       }
+      if (error instanceof TaskSeedInputError) {
+        throw new ControlInputError(
+          CONTROL_INPUT_ERROR_CODES.invalidPayload,
+          `compose 任务种子冻结失败：${error.message}。请从 composable_primitive_groups 重新核对种子后重提。`,
+          "tasks.seed_finding_ids",
+        );
+      }
       if (error instanceof ControlInputError) throw error;
       throw error;
     }
@@ -501,6 +640,13 @@ export async function executeAgentSupersedeBlockedTask(input: {
 
   const ctx = readFrozenDispatcherContext(job);
   const { blocked_canvas_id, conflict_kind, reason, replacement_task } = parsed.data;
+  if (replacement_task.kind === "compose") {
+    throw new ControlInputError(
+      CONTROL_INPUT_ERROR_CODES.invalidPayload,
+      "supersede_blocked_task 不允许直接创建 compose 任务；请重建 standard 任务或通过 propose_next_tasks 走 compose 护栏。",
+      "replacement_task.kind",
+    );
+  }
 
   const [inheritedEnvironment, projectRules] = await Promise.all([
     readProjectEnvironment(sql, input.projectId).catch(() => null),

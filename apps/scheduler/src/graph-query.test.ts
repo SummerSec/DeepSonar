@@ -38,6 +38,10 @@ import { PersistedPlanObjective } from "./domains/plan-protocol/objective.js";
 import { ControlInputError } from "./control-input.js";
 import { projectScopedGraphDelta, type ScopedGraphDeltaSource } from "./graph-query-delta.js";
 import {
+  projectProjectFindingDetail,
+  stripFindingDetailSecrets,
+} from "./domains/finding-research/index.js";
+import {
   composeStablePrompt,
   extractStaticPromptPrefix,
   stableJsonStringify,
@@ -1497,4 +1501,203 @@ test("A-T2 P0: independent review role under agent graph scope filters out maker
   const executorSource = readFileSync(new URL("./executor-real.ts", import.meta.url), "utf8");
   assert.match(executorSource, /buildGraphSnapshot\(canvasId,\s*graphScope,\s*\{[\s\S]*?roleKind:\s*snapshot\.role_kind,\s*roleName:\s*snapshot\.name,/);
   assert.match(executorSource, /executeGraphQuery\(\{[\s\S]*?scope:\s*graphScope \?\? "agent",\s*roleKind:\s*snapshot\.role_kind,\s*roleName:\s*snapshot\.name,/);
+});
+
+test("#2017 finding_detail schema, secret stripping, blind-scope rejection, referable isolation, and budget", async () => {
+  // 1. 严格契约校验
+  assert.equal(
+    GraphQueryPayload.safeParse({ kind: "finding_detail", scope: "project", finding_id: FINDING_ID }).success,
+    true,
+  );
+  assert.equal(GraphQueryPayload.safeParse({ kind: "finding_detail", finding_id: FINDING_ID }).success, false);
+  assert.equal(
+    GraphQueryPayload.safeParse({ kind: "finding_detail", scope: "canvas", finding_id: FINDING_ID }).success,
+    false,
+  );
+  assert.equal(GraphQueryPayload.safeParse({ kind: "finding_detail", scope: "project" }).success, false);
+  assert.equal(
+    GraphQueryPayload.safeParse({
+      kind: "finding_detail",
+      scope: "project",
+      finding_id: FINDING_ID,
+      project_id: id(99),
+    }).success,
+    false,
+  );
+  assert.equal(
+    GraphQueryPayload.safeParse({
+      kind: "finding_detail",
+      scope: "project",
+      finding_id: FINDING_ID,
+      canvas_id: CANVAS,
+    }).success,
+    false,
+  );
+  assert.equal(
+    GraphQueryPayload.safeParse({
+      kind: "finding_detail",
+      scope: "project",
+      finding_id: FINDING_ID,
+      query: "foo",
+    }).success,
+    false,
+  );
+  assert.equal(
+    GraphQueryPayload.safeParse({
+      kind: "finding_detail",
+      scope: "project",
+      finding_id: FINDING_ID,
+      limit: 5,
+    }).success,
+    false,
+  );
+
+  // 2. stripFindingDetailSecrets 过滤全部 7 类凭据键
+  const sanitized = stripFindingDetailSecrets({
+    keep: "ok",
+    token: "t",
+    secret: "s",
+    password: "p",
+    authorization: "Bearer x",
+    credential: "c",
+    api_key: "k1",
+    "api-key": "k2",
+    cookie: "sid=1",
+    nested: { accessToken: "t2", okNested: 1 },
+  }) as Record<string, unknown>;
+  assert.deepEqual(sanitized, { keep: "ok", nested: { okNested: 1 } });
+
+  // 3. projectProjectFindingDetail 字段白名单、报告优先与截断
+  const baseRow = {
+    id: FINDING_ID,
+    title: "低危原语",
+    severity: "low",
+    profile: "security.vulnerability",
+    category: "info_leak",
+    tags_json: ["primitive"],
+    location: "acme/app:src/auth/info.ts:12",
+    summary: "原始摘要",
+    evidence_refs_json: [{ path: "ev/1.log", token: "should-strip", api_key: "strip-me" }],
+    verify_status: "pending",
+    disposition: "open",
+    origin_job_id: id(20),
+    origin_canvas_id: id(21),
+    report_version: 2,
+    markdown_uri: "reports/f1.md",
+    markdown_sha256: "abc",
+    raw_json: { leaked: "must-not-appear" },
+  };
+  const fromReport = projectProjectFindingDetail({
+    row: baseRow,
+    currentCanvasId: CANVAS,
+    reportMarkdown: "R".repeat(GRAPH_QUERY_LIMITS.findingDetailChars + 25),
+  });
+  assert.equal(fromReport.item.content_source, "finding_report");
+  assert.equal(fromReport.item.report_version, 2);
+  assert.equal(fromReport.item.same_canvas, false);
+  assert.equal(fromReport.item.summary?.length, GRAPH_QUERY_LIMITS.findingDetailChars);
+  assert.equal(fromReport.truncated, true);
+  assert.equal(fromReport.omitted.summary_chars, 25);
+  assert.deepEqual(fromReport.item.evidence_refs, [{ path: "ev/1.log" }]);
+  assert.equal("raw_json" in fromReport.item, false);
+  assert.equal("node_id" in fromReport.item, false);
+
+  const fallback = projectProjectFindingDetail({
+    row: baseRow,
+    currentCanvasId: id(21),
+    reportFallbackReason: "sha256_mismatch",
+  });
+  assert.equal(fallback.item.content_source, "finding_summary");
+  assert.equal(fallback.item.same_canvas, true);
+  assert.equal(fallback.item.summary, "原始摘要");
+  assert.equal(fallback.omitted.report_fallback, 1);
+
+  // 4. executeGraphQuery：verify 盲审 422 拒绝、不读 loadCanvas、强制 referable_ids 为空、防御脱敏、预算计数
+  let loadCanvasCalled = false;
+  const store = memoryStore(fixtureGraph());
+  store.loadCanvas = async () => {
+    loadCanvasCalled = true;
+    return fixtureGraph();
+  };
+  store.loadProjectFindingDetail = async () => ({
+    items: [{
+      ...fromReport.item,
+      summary: "short summary",
+      cookie: "leak-cookie",
+      authorization: "Bearer leak",
+    } as unknown as Record<string, unknown>],
+    truncated: false,
+    omitted: {},
+    referable_ids: [FINDING_ID, FACT],
+  });
+
+  await assert.rejects(
+    () => executeGraphQuery({
+      jobId: JOB,
+      canvasId: CANVAS,
+      payload: { kind: "finding_detail", scope: "project", finding_id: FINDING_ID },
+      scope: "verify",
+      store,
+    }),
+    (err: unknown) => err instanceof PlatformRuntimeHandlerError && err.rejection?.statusCode === 422,
+  );
+  await assert.rejects(
+    () => executeGraphQuery({
+      jobId: JOB,
+      canvasId: CANVAS,
+      payload: { kind: "finding_detail", scope: "project", finding_id: FINDING_ID },
+      scope: "agent",
+      roleName: "verify",
+      store,
+    }),
+    (err: unknown) => err instanceof PlatformRuntimeHandlerError && err.rejection?.statusCode === 422,
+  );
+
+  const ok = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "finding_detail", scope: "project", finding_id: FINDING_ID },
+    scope: "hub",
+    store,
+    maxCalls: 2,
+    maxBytes: 10_000,
+  });
+  assert.equal(loadCanvasCalled, false);
+  assert.deepEqual(ok.referable_ids, []);
+  assert.equal(ok.budget.calls_left, 1);
+  assert.equal(typeof ok.budget.bytes_left, "number");
+  const item = ok.items[0] as Record<string, unknown>;
+  assert.equal("cookie" in item, false);
+  assert.equal("authorization" in item, false);
+
+  // 跨项目/不存在错误映射为 422 invalid_payload
+  store.loadProjectFindingDetail = async () => {
+    throw new ControlInputError("invalid_payload", "未在当前项目中找到目标 Finding；跨项目 Finding 不允许查询。", "finding_id");
+  };
+  await assert.rejects(
+    () => executeGraphQuery({
+      jobId: JOB,
+      canvasId: CANVAS,
+      payload: { kind: "finding_detail", scope: "project", finding_id: FINDING_ID },
+      scope: "hub",
+      store,
+      maxCalls: 5,
+      maxBytes: 10_000,
+    }),
+    (err: unknown) => err instanceof PlatformRuntimeHandlerError && err.rejection?.statusCode === 422,
+  );
+
+  // 次数预算耗尽拒绝
+  await assert.rejects(
+    () => executeGraphQuery({
+      jobId: JOB,
+      canvasId: CANVAS,
+      payload: { kind: "finding_detail", scope: "project", finding_id: FINDING_ID },
+      scope: "hub",
+      store,
+      maxCalls: 1,
+      maxBytes: 10_000,
+    }),
+    (err: unknown) => err instanceof PlatformRuntimeHandlerError && err.rejection?.errorCode === "graph_query_budget_exceeded",
+  );
 });
