@@ -57,8 +57,9 @@ export function resolveEngineIdentity({commandEnv = process.env, run}) {
   } catch {
     info = null;
   }
-  const id = typeof info?.ID === 'string' ? info.ID.trim() : '';
-  const name = typeof info?.Name === 'string' ? info.Name.trim() : '';
+  const identifier = value => typeof value === 'string' ? value.trim() : '';
+  const id = identifier(info?.ID) || identifier(info?.host?.id);
+  const name = identifier(info?.Name) || identifier(info?.host?.hostname);
   if (!id && !name) {
     throw new Error('cannot identify the Docker deployment target: no --context/DOCKER_HOST, and `docker info` reported neither an engine id nor a host name');
   }

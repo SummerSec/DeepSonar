@@ -753,7 +753,9 @@ test('a podman-style engine without context support binds to its own identity', 
     return Buffer.alloc(0);
   };
   assert.deepEqual(resolveEngineIdentity({commandEnv: {}, run: podman({ID: 'e1b2', Name: 's66'})}), {context: null, endpoint: 'engine://e1b2'});
-  // Host name alone is still a real identity; a different engine id must differ.
+  assert.deepEqual(resolveEngineIdentity({commandEnv: {}, run: podman({host: {id: ' e1b2 ', hostname: 's66'}})}), {context: null, endpoint: 'engine://e1b2'});
+  assert.deepEqual(resolveEngineIdentity({commandEnv: {}, run: podman({host: {hostname: ' s66 '}})}), {context: null, endpoint: 'engine://name:s66'});
+  assert.throws(() => resolveEngineIdentity({commandEnv: {}, run: podman({host: {id: 123, hostname: '  '}})}), /cannot identify/u);
   assert.deepEqual(resolveEngineIdentity({commandEnv: {}, run: podman({ID: '', Name: 's66'})}), {context: null, endpoint: 'engine://name:s66'});
   assert.notDeepEqual(
     resolveEngineIdentity({commandEnv: {}, run: podman({ID: 'e1b2'})}),

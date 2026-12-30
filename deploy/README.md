@@ -83,12 +83,12 @@ Linux 使用 `flock` 和文件/目录 `fsync`；Windows 原生后端使用本地
 
 | 引擎能力 | 校验路径 |
 | --- | --- |
-| 有 docker buildx | 原路径不变 |
+| 有 docker buildx | 直接校验。鉴权、网络或清单查询失败时保留原错误，不切换到 Registry v2 |
 | 无 buildx（podman/buildah） | Registry v2 `GET /v2/<repo>/manifests/<digest>`，响应体自行 sha256 必须等于请求的 digest；只接受 OCI index / Docker manifest-list / 单 manifest 媒体类型 |
 
 两条路径之后都走同一套平台集合与子 manifest 校验，cosign 签名验证恒用 GHCR 引用、不随之变化。**校验失败不会因回退而放行**：凭据缺失、HTTP 异常、内容类型不符、digest 不符都会 fail closed，并给出该配凭据还是该换宿主的具体说明。
 
-部署目标身份同样不依赖 `docker context`：`DOCKER_CONTEXT` → `DOCKER_HOST` → `docker info` 报出的 engine id / 主机名，取第一个可用的**真实**身份；三者都没有时升级直接拒绝启动，不用占位符。
+部署目标依次取 `DOCKER_CONTEXT`、`DOCKER_HOST` 和当前 Docker 上下文。无上下文时读取 `docker info` 中的引擎 ID 或主机名，支持 Podman 的 `host.id` 和 `host.hostname`。缺少标识时拒绝启动升级。
 
 ### 管理 API 的单条效果结清（#1002 P1-9）
 
