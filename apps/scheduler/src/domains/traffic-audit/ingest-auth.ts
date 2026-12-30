@@ -26,6 +26,7 @@ export interface AttemptIngestLease {
   lastSeenAt: string | null;
   lastActivityMs: number;
   inFlightRequests: number;
+  draining: boolean;
   ingestedCount: number;
   appliedShipperDroppedTotal: number;
   dropChain: Promise<void>;
@@ -76,6 +77,7 @@ export function issueTrafficAuditIngestToken(input: {
     lastSeenAt: null,
     lastActivityMs: 0,
     inFlightRequests: 0,
+    draining: false,
     ingestedCount: 0,
     appliedShipperDroppedTotal: 0,
     dropChain: Promise.resolve(),
@@ -131,6 +133,26 @@ export function beginTrafficAuditIngestRequest(attemptId: string): () => void {
     lease.inFlightRequests = Math.max(0, lease.inFlightRequests - 1);
     lease.lastActivityMs = Date.now();
   };
+}
+
+export function markTrafficAuditAttemptDraining(attemptId: string, draining: boolean): void {
+  const lease = activeLeases.get(attemptId);
+  if (!lease) return;
+  lease.draining = draining;
+  if (draining) lease.lastActivityMs = Date.now();
+}
+
+/** 返回仍在排空或有在途 ingest/blob 请求的 Attempt ID，避免周期 Reaper 抢关会话。 */
+export function listActiveDrainingTrafficAuditAttemptIds(): string[] {
+  const out: string[] = [];
+  const now = Date.now();
+  for (const [attemptId, lease] of activeLeases.entries()) {
+    if (now > lease.expiresAt) continue;
+    if (lease.draining || lease.inFlightRequests > 0) {
+      out.push(attemptId);
+    }
+  }
+  return out;
 }
 
 export function registerTrafficAuditUploadedBlob(

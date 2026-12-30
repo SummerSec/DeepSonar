@@ -3,6 +3,7 @@ import test from "node:test";
 import { createJobLifecycleApplication } from "./domains/job-lifecycle/application.js";
 import { getProcessGauge } from "./metrics.js";
 import {
+  REAPER_TRAFFIC_SESSION_GRACE_SEC,
   classifyReaperError,
   reapOnce,
   reaperRuntimeStatus,
@@ -10,6 +11,11 @@ import {
   startReaper,
   type ReaperDependencies,
 } from "./reaper.js";
+import {
+  clearTrafficAuditIngestTokensForTests,
+  issueTrafficAuditIngestToken,
+  markTrafficAuditAttemptDraining,
+} from "./domains/traffic-audit/ingest-auth.js";
 
 function noopLifecycle(overrides: Partial<Parameters<typeof createJobLifecycleApplication>[0]> = {}) {
   return createJobLifecycleApplication({
@@ -470,44 +476,75 @@ test("#1508 startReaper retries failed terminal closeout transactions and recove
 
 test("#1920 reapOnce closes traffic capture sessions per reaped job and via stale_traffic_sessions sweep without blocking convergence on errors", async () => {
   resetReaperRuntimeStatusForTest();
-  const reconcileCalls: Array<{ reason: string; jobIds?: readonly string[] }> = [];
+  clearTrafficAuditIngestTokensForTests();
+  const drainingAttemptId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  issueTrafficAuditIngestToken({
+    projectId: "11111111-1111-4111-8111-111111111111",
+    canvasId: "canvas-grace",
+    jobId: "22222222-2222-4222-8222-222222222222",
+    attemptId: drainingAttemptId,
+  });
+  markTrafficAuditAttemptDraining(drainingAttemptId, true);
+  const reconcileCalls: Array<{
+    reason: string;
+    jobIds?: readonly string[];
+    minTerminatedAgeSec?: number;
+    excludeAttemptIds?: readonly string[];
+  }> = [];
   const converged: string[] = [];
 
-  const result = await reapOnce(
-    null,
-    null,
-    baseDeps({
-      createLifecycle: () => noopLifecycle({
-        reapExecutionTimeout: async () => [{ id: "job-timeout-ta", sandbox_id: null, terminal_at: "1" }],
+  try {
+    const result = await reapOnce(
+      null,
+      null,
+      baseDeps({
+        createLifecycle: () => noopLifecycle({
+          reapExecutionTimeout: async () => [{ id: "job-timeout-ta", sandbox_id: null, terminal_at: "1" }],
+        }),
+        reconcileTerminatedTrafficSessions: async (opts) => {
+          reconcileCalls.push(opts);
+          if (!opts.jobIds) {
+            throw Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" });
+          }
+          return 1;
+        },
+        convergeTerminalJob: async (job) => {
+          converged.push(String(job.id));
+        },
       }),
-      reconcileTerminatedTrafficSessions: async (opts) => {
-        reconcileCalls.push(opts);
-        if (!opts.jobIds) {
-          throw Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" });
-        }
-        return 1;
-      },
-      convergeTerminalJob: async (job) => {
-        converged.push(String(job.id));
-      },
-    }),
-  );
+    );
 
-  assert.deepEqual(reconcileCalls, [
-    { reason: "reaper", jobIds: ["job-timeout-ta"] },
-    { reason: "reaper" },
-  ]);
-  assert.deepEqual(converged, ["job-timeout-ta"]);
-  assert.deepEqual(result.failedSteps, [{ step: "stale_traffic_sessions", reason: "lock_timeout" }]);
+    assert.deepEqual(reconcileCalls, [
+      { reason: "reaper", jobIds: ["job-timeout-ta"] },
+      {
+        reason: "reaper",
+        minTerminatedAgeSec: REAPER_TRAFFIC_SESSION_GRACE_SEC,
+        excludeAttemptIds: [drainingAttemptId],
+      },
+    ]);
+    assert.deepEqual(converged, ["job-timeout-ta"]);
+    assert.deepEqual(result.failedSteps, [{ step: "stale_traffic_sessions", reason: "lock_timeout" }]);
+  } finally {
+    clearTrafficAuditIngestTokensForTests();
+  }
 });
 
 test("#1920 startReaper runs stale_traffic_sessions sweep in the auxiliary lane", async () => {
   resetReaperRuntimeStatusForTest();
   let sweepCalls = 0;
+  const sweepOpts: Array<{
+    reason: string;
+    jobIds?: readonly string[];
+    minTerminatedAgeSec?: number;
+    excludeAttemptIds?: readonly string[];
+  }> = [];
   const stop = startReaper({
     ...baseDeps({
       reconcileTerminatedTrafficSessions: async (opts) => {
-        if (!opts.jobIds && opts.reason === "reaper") sweepCalls += 1;
+        if (!opts.jobIds && opts.reason === "reaper") {
+          sweepCalls += 1;
+          sweepOpts.push(opts);
+        }
         return 0;
       },
     }),
@@ -521,6 +558,7 @@ test("#1920 startReaper runs stale_traffic_sessions sweep in the auxiliary lane"
       await new Promise((resolve) => setTimeout(resolve, 15));
     }
     assert.ok(sweepCalls >= 1, "startReaper must execute stale_traffic_sessions sweep");
+    assert.equal(sweepOpts[0]?.minTerminatedAgeSec, REAPER_TRAFFIC_SESSION_GRACE_SEC);
   } finally {
     stop();
   }

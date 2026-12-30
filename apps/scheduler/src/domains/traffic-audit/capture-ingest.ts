@@ -6,6 +6,7 @@ import { DnsEvidenceSchema, type CaptureStatus, type IngestTrafficRecordInput, t
 import {
   isTrafficAuditAttemptAttached,
   listUncommittedTrafficAuditUploadedBlobs,
+  markTrafficAuditAttemptDraining,
   revokeTrafficAuditIngestToken,
   waitForTrafficAuditIngestQuiescence,
 } from "./ingest-auth.js";
@@ -168,14 +169,20 @@ function parseDrainGraceMs(): number {
 export async function drainTrafficAuditAttemptBeforeDestroy(attemptId: string): Promise<void> {
   const maxWaitMs = parseDrainGraceMs();
   if (maxWaitMs <= 0) return;
-  await waitForTrafficAuditIngestQuiescence(attemptId, {
-    quietMs: 500,
-    maxWaitMs,
-  });
+  markTrafficAuditAttemptDraining(attemptId, true);
+  try {
+    await waitForTrafficAuditIngestQuiescence(attemptId, {
+      quietMs: 500,
+      maxWaitMs,
+    });
+  } finally {
+    markTrafficAuditAttemptDraining(attemptId, false);
+  }
 }
 
 /** Ingest any shared capture directory, close the Attempt session, and revoke the short-lived sidecar token. */
 export async function closeTrafficAuditAttempt(jobId: string, attemptId: string): Promise<void> {
+  markTrafficAuditAttemptDraining(attemptId, true);
   try {
     // Wait for any already-accepted HTTP request on this Attempt lease to finish before revoking its token.
     await waitForTrafficAuditIngestQuiescence(attemptId, { quietMs: 0, maxWaitMs: 5_000 });
