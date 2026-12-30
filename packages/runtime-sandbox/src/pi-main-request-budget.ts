@@ -113,7 +113,15 @@ function requestDiagnostic(error, stage, signal, phase, flags) {
   }
   const prepared = ['identity','om-auth','prepare','clamp-load','clamp-call','thinking','headers','delegate'];
   const detailWithPhase = stage === 'prepare' && prepared.includes(phase) ? { ...counted, phase } : counted;
-  return { version:1, stage, category:!incomplete && !permanentRequestDiagnostic(detail, signal) && transient
+  // #1997: only an exhausted /gateway/_allowance local_deadline retry (caller not cancelled)
+  // is transient_retryable; caller_abort, job deadline expiry, and other stages stay permanent.
+  const allowanceLocalDeadlineExhausted = stage === 'allowance'
+    && !signal?.aborted
+    && source === 'local_deadline'
+    && flags?.localDeadlineExhausted === true;
+  if (allowanceLocalDeadlineExhausted) transient = true;
+  const isPermanent = !allowanceLocalDeadlineExhausted && permanentRequestDiagnostic(detail, signal);
+  return { version:1, stage, category:!incomplete && !isPermanent && transient
     ? 'transient_retryable' : 'permanent_failure', ...detailWithPhase };
 }
 function requestFailureMessage(error, stage, signal, phase, flags) {
@@ -339,8 +347,10 @@ const PERMANENT_ALLOWANCE_REFUSALS = new Set([
   'REPAIR_DEADLINE_EXHAUSTED',
 ]);
 
-// #1519：单次 /_allowance HTTP 超时（15s，防网关卡死，#1260）与 409 *_USAGE_PENDING
-// 结算等待总上限分离；并发流式/推理模型请求合法耗时常超过 15s。
+// #1519 / #1997：单次 /_allowance HTTP 超时（15s，防网关卡死，#1260）与总等待上限分离；
+// 调用方未取消且剩余总预算足够时，对单次 local_deadline 做有界指数退避+抖动重试（最多 2 次，共 3 次尝试）。
+const ALLOWANCE_REQUEST_TIMEOUT_MS = 15_000;
+const ALLOWANCE_LOCAL_DEADLINE_MAX_RETRIES = 2;
 const ALLOWANCE_PENDING_TIMEOUT_MS = 300_000;
 const ALLOWANCE_PENDING_MIN_DELAY_MS = 100;
 const ALLOWANCE_PENDING_MAX_DELAY_MS = 2_000;
@@ -348,13 +358,20 @@ function allowancePendingDelayMs(attempt) {
   const step = Number.isFinite(attempt) ? Math.max(0, Math.trunc(attempt)) : 0;
   return Math.min(ALLOWANCE_PENDING_MAX_DELAY_MS, ALLOWANCE_PENDING_MIN_DELAY_MS * (2 ** Math.min(step, 5)));
 }
+function allowanceLocalDeadlineDelayMs(attempt) {
+  const base = allowancePendingDelayMs(attempt);
+  const jitter = Math.floor(Math.random() * Math.min(250, Math.max(1, Math.floor(base * 0.5))));
+  return Math.min(ALLOWANCE_PENDING_MAX_DELAY_MS, base + jitter);
+}
 
 async function readMainAllowance(baseUrl, token, requestSignal, pendingTimeoutMs = ALLOWANCE_PENDING_TIMEOUT_MS) {
-  // 本地期限句柄必须在 try 之外，catch 里才能读它是否真的到期。
+  // #1997：从首次请求起就约束总期限；abort 来源按每次尝试独立记录，避免跨轮污染。
   let pendingDeadline;
-  let firstAbort;
-  const onLocalAbort = () => { if (!firstAbort) firstAbort = 'local'; };
-  const onCallerAbort = () => { if (!firstAbort) firstAbort = 'caller'; };
+  let callerAborted = Boolean(requestSignal?.aborted);
+  let attemptFirstAbort;
+  let localDeadlineExhausted = false;
+  const onLocalAbort = () => { if (!attemptFirstAbort) attemptFirstAbort = 'local'; };
+  const onCallerAbort = () => { callerAborted = true; if (!attemptFirstAbort) attemptFirstAbort = 'caller'; };
   if (requestSignal) requestSignal.addEventListener('abort', onCallerAbort, { once: true });
   // 请求方的 signal 可能长期存活：结束时必须摘掉监听器，避免重试/复用累积。
   const releaseAbortListeners = () => {
@@ -363,35 +380,52 @@ async function readMainAllowance(baseUrl, token, requestSignal, pendingTimeoutMs
   };
   // #1260: 计数只服务失败诊断，不参与任何判定；计「收到响应」的次数。
   let responses = 0;
-  const allowanceFlags = () => ({ firstAbort, responses });
+  const allowanceFlags = () => ({
+    firstAbort: (callerAborted || requestSignal?.aborted) ? 'caller' : attemptFirstAbort,
+    responses,
+    localDeadlineExhausted: !(callerAborted || requestSignal?.aborted) && localDeadlineExhausted,
+  });
   const abortLocalDeadline = () => {
-    if (!firstAbort) firstAbort = 'local';
+    attemptFirstAbort = 'local';
+    localDeadlineExhausted = false;
     const expired = new Error('PI_MAIN_BUDGET_ALLOWANCE_DEADLINE_EXHAUSTED');
     expired.name = 'AbortError';
     throw expired;
   };
+  const abortCallerCancelled = () => {
+    callerAborted = true;
+    attemptFirstAbort = 'caller';
+    localDeadlineExhausted = false;
+    const cancelled = new Error('PI_MAIN_BUDGET_ALLOWANCE_ABORTED');
+    cancelled.name = 'AbortError';
+    throw cancelled;
+  };
   try {
     // 预先取消：一个请求都不发，也不把「没发出」写成有响应。
-    if (requestSignal?.aborted) {
-      if (!firstAbort) firstAbort = 'caller';
-      const cancelled = new Error('PI_MAIN_BUDGET_ALLOWANCE_ABORTED');
-      cancelled.name = 'AbortError';
-      throw cancelled;
-    }
+    if (requestSignal?.aborted) abortCallerCancelled();
     // #1519：期限已耗尽时 fail closed，不发出任何 /_allowance 请求。
     if (!Number.isFinite(pendingTimeoutMs) || pendingTimeoutMs <= 0) abortLocalDeadline();
     const waitBudgetMs = Math.min(2_147_483_647, Math.trunc(pendingTimeoutMs));
     const pendingDeadlineAt = Date.now() + waitBudgetMs;
+    pendingDeadline = AbortSignal.timeout(waitBudgetMs);
+    pendingDeadline.addEventListener('abort', onLocalAbort, { once: true });
+    let localDeadlineRetries = 0;
     for (let pendingAttempt = 0; ; ) {
-      if (pendingDeadlineAt - Date.now() <= 0) abortLocalDeadline();
-      const requestDeadline = AbortSignal.timeout(15_000);
+      if (requestSignal?.aborted || callerAborted) abortCallerCancelled();
+      const remainingMs = pendingDeadlineAt - Date.now();
+      if (remainingMs <= 0) abortLocalDeadline();
+      attemptFirstAbort = undefined;
+      localDeadlineExhausted = false;
+      const perRequestMs = Math.min(ALLOWANCE_REQUEST_TIMEOUT_MS, remainingMs);
+      const requestDeadline = AbortSignal.timeout(perRequestMs);
       requestDeadline.addEventListener('abort', onLocalAbort, { once: true });
       const signal = AbortSignal.any([
         ...(requestSignal ? [requestSignal] : []),
-        ...(pendingDeadline ? [pendingDeadline] : []),
+        pendingDeadline,
         requestDeadline,
       ]);
       let retryPending = false;
+      let retryLocalDelayMs = null;
       try {
         const response = await fetch(endpoint(baseUrl) + '/_allowance', {
           headers: { authorization: 'Bearer ' + token }, redirect: 'manual', signal,
@@ -444,19 +478,51 @@ async function readMainAllowance(baseUrl, token, requestSignal, pendingTimeoutMs
             && (!Number.isSafeInteger(value.remaining_tokens) || value.remaining_tokens < 0))) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
           return value;
         }
+      } catch (error) {
+        if (requestSignal?.aborted || callerAborted) {
+          attemptFirstAbort = 'caller';
+          localDeadlineExhausted = false;
+          throw error;
+        }
+        const isLocalDeadline = attemptFirstAbort === 'local'
+          && error && typeof error === 'object'
+          && (error.name === 'AbortError' || error.name === 'TimeoutError');
+        if (!isLocalDeadline) throw error;
+        const remainingWaitMs = pendingDeadlineAt - Date.now();
+        if (remainingWaitMs <= 0) {
+          localDeadlineExhausted = false;
+          throw error;
+        }
+        if (localDeadlineRetries >= ALLOWANCE_LOCAL_DEADLINE_MAX_RETRIES) {
+          localDeadlineExhausted = true;
+          throw error;
+        }
+        const sleepMs = allowanceLocalDeadlineDelayMs(localDeadlineRetries);
+        if (remainingWaitMs <= sleepMs) {
+          localDeadlineExhausted = false;
+          throw error;
+        }
+        retryLocalDelayMs = sleepMs;
       } finally {
         requestDeadline.removeEventListener('abort', onLocalAbort);
+      }
+      if (retryLocalDelayMs !== null) {
+        localDeadlineRetries += 1;
+        attemptFirstAbort = undefined;
+        const waitSignal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), pendingDeadline]);
+        await delay(retryLocalDelayMs, undefined, { signal: waitSignal });
+        if (requestSignal?.aborted || callerAborted) abortCallerCancelled();
+        if (pendingDeadlineAt - Date.now() <= 0) abortLocalDeadline();
+        continue;
       }
       if (retryPending) {
         const sleepMs = allowancePendingDelayMs(pendingAttempt++);
         const remainingWaitMs = pendingDeadlineAt - Date.now();
         if (remainingWaitMs <= 0 || remainingWaitMs <= sleepMs) abortLocalDeadline();
-        if (!pendingDeadline) {
-          pendingDeadline = AbortSignal.timeout(remainingWaitMs);
-          pendingDeadline.addEventListener('abort', onLocalAbort, { once: true });
-        }
+        attemptFirstAbort = undefined;
         const waitSignal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), pendingDeadline]);
         await delay(sleepMs, undefined, { signal: waitSignal });
+        if (requestSignal?.aborted || callerAborted) abortCallerCancelled();
       }
     }
   } catch (error) { failRequest(error, 'allowance', requestSignal, allowanceFlags()); } finally { releaseAbortListeners(); }

@@ -557,3 +557,106 @@ test("DSH pre-generation policy leaves an in-budget call untouched and turns an 
     await upstream.close();
   }
 });
+
+test("#1997 DSH streamDshSdkCall 分离总期限与调用方取消信号，避免将期限到期误判为 caller_abort", async () => {
+  async function loadStreamFixture(timeoutMs: number) {
+    const source = DSH_REQUEST_BUDGET_SOURCE
+      .replace("const ALLOWANCE_REQUEST_TIMEOUT_MS = 15_000;", `const ALLOWANCE_REQUEST_TIMEOUT_MS = ${timeoutMs};`)
+      .replace(DSH_RETRY_DELAY_IMPORT, `
+        export const fixture = { allowances: 0, duringWait: undefined, hang: true };
+        const delay = async (_ms, _value, { signal } = {}) => {
+          await fixture.duringWait?.(signal);
+          signal?.throwIfAborted();
+        };
+      `)
+      .replace(PRIVATE_CREDENTIAL_READER_SOURCE, "const readPrivateCredential = () => 'synthetic-token';")
+      + `\n// fixture ${randomUUID()}`;
+    return await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+  }
+
+  const startHangServer = async (onReq?: (count: number) => void) => {
+    let count = 0;
+    const server = http.createServer((_req, _res) => {
+      count += 1;
+      onReq?.(count);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const root = `http://127.0.0.1:${(server.address() as AddressInfo).port}/gateway`;
+    return {
+      root,
+      get count() { return count; },
+      close: async () => {
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      },
+    };
+  };
+
+  // 1. 未传 options.signal，仅任务总期限到期：归类 local_deadline + permanent_failure。
+  {
+    const server = await startHangServer();
+    try {
+      const policy = await loadStreamFixture(5_000);
+      const model = { provider: "fixture", id: "model", api: "openai-completions", maxTokens: 256, baseUrl: server.root };
+      const frozenIdentity = { ...model, gatewayRoot: server.root, token: "synthetic-token", maxAttempts: 1, deadlineMs: Date.now() + 90 };
+      await assert.rejects(async () => {
+        for await (const _ of policy.streamDshSdkCall({
+          model, context: { messages: [] }, options: { apiKey: "synthetic-token" }, frozenIdentity,
+          delegate: async function* () { yield { type: "done" }; },
+        })) { /* noop */ }
+      }, (error: Error) => {
+        const detail = JSON.parse(error.message.split("; diagnostic=")[1]!);
+        assert.equal(detail.source, "local_deadline");
+        assert.equal(detail.category, "permanent_failure");
+        return true;
+      });
+      assert.equal(server.count, 1);
+    } finally { await server.close(); }
+  }
+
+  // 2. 第 1 次单次超时后退避期间调用方取消：立即中止且归类 caller_abort + permanent_failure。
+  {
+    const controller = new AbortController();
+    const server = await startHangServer();
+    try {
+      const policy = await loadStreamFixture(45);
+      policy.fixture.duringWait = () => { controller.abort(); };
+      const model = { provider: "fixture", id: "model", api: "openai-completions", maxTokens: 256, baseUrl: server.root };
+      const frozenIdentity = { ...model, gatewayRoot: server.root, token: "synthetic-token", maxAttempts: 1, deadlineMs: Date.now() + 5_000 };
+      await assert.rejects(async () => {
+        for await (const _ of policy.streamDshSdkCall({
+          model, context: { messages: [] }, options: { apiKey: "synthetic-token", signal: controller.signal }, frozenIdentity,
+          delegate: async function* () { yield { type: "done" }; },
+        })) { /* noop */ }
+      }, (error: Error) => {
+        const detail = JSON.parse(error.message.split("; diagnostic=")[1]!);
+        assert.equal(detail.source, "caller_abort");
+        assert.equal(detail.category, "permanent_failure");
+        return true;
+      });
+      assert.equal(server.count, 1);
+    } finally { await server.close(); }
+  }
+
+  // 3. 调用方未取消且总期限充足，3 次 local_deadline 耗尽：归类 local_deadline + transient_retryable。
+  {
+    const server = await startHangServer();
+    try {
+      const policy = await loadStreamFixture(45);
+      const model = { provider: "fixture", id: "model", api: "openai-completions", maxTokens: 256, baseUrl: server.root };
+      const frozenIdentity = { ...model, gatewayRoot: server.root, token: "synthetic-token", maxAttempts: 1, deadlineMs: Date.now() + 5_000 };
+      await assert.rejects(async () => {
+        for await (const _ of policy.streamDshSdkCall({
+          model, context: { messages: [] }, options: { apiKey: "synthetic-token", signal: new AbortController().signal }, frozenIdentity,
+          delegate: async function* () { yield { type: "done" }; },
+        })) { /* noop */ }
+      }, (error: Error) => {
+        const detail = JSON.parse(error.message.split("; diagnostic=")[1]!);
+        assert.equal(detail.source, "local_deadline");
+        assert.equal(detail.category, "transient_retryable");
+        return true;
+      });
+      assert.equal(server.count, 3);
+    } finally { await server.close(); }
+  }
+});
