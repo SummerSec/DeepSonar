@@ -548,6 +548,7 @@ export async function freezeVerifySharedAssetSnapshot(
     findingId: string;
     subjectArtifactRefs: ReadonlyArray<{ uri: string; sha256?: string }>;
     evidence: { review?: ReadonlyArray<Record<string, unknown>>; test?: ReadonlyArray<Record<string, unknown>> };
+    candidateAssets?: readonly SharedAssetSelection[];
   },
 ): Promise<AgentRuntimeSnapshot> {
   const approvals = extractVerifyEvidenceAssetApprovals(input.subjectArtifactRefs, input.evidence);
@@ -569,7 +570,9 @@ export async function freezeVerifySharedAssetSnapshot(
       }
     }
   }
-  const hydrated = await hydrateSnapshotSharedAssets(db, input.projectId, snapshot) as SharedAssetSelection[];
+  const hydrated = input.candidateAssets !== undefined
+    ? ([...input.candidateAssets] as SharedAssetSelection[])
+    : (await hydrateSnapshotSharedAssets(db, input.projectId, snapshot) as SharedAssetSelection[]);
   const applied = applyIndependentVerifySharedAssetPolicy({ ...snapshot, shared_assets: hydrated }, {
     findingId: input.findingId,
     artifactRefs,
