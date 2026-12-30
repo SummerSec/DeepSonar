@@ -157,6 +157,30 @@ export type SharedAssetUsageObservationState = typeof sharedAssetUsageObservatio
 export const sharedAssetRetentionActions = ["archive"] as const;
 export type SharedAssetRetentionAction = typeof sharedAssetRetentionActions[number];
 
+// ---------- 项目数据分层生命周期、通用工件角色与开放标签（#2013） ----------
+
+export const sharedAssetLifecycles = ["project_reusable", "canvas_artifact"] as const;
+export type SharedAssetLifecycle = typeof sharedAssetLifecycles[number];
+
+export const sharedAssetArtifactRoles = ["target", "spec", "harness", "config", "evidence", "other"] as const;
+export type SharedAssetArtifactRole = typeof sharedAssetArtifactRoles[number];
+
+export const SHARED_ASSET_DOMAIN_TAG_RE = /^[a-z0-9][a-z0-9._:/-]{0,47}$/;
+export const MAX_SHARED_ASSET_DOMAIN_TAGS = 16;
+
+export const SharedAssetDomainTags = z
+  .array(z.string().trim().toLowerCase().regex(SHARED_ASSET_DOMAIN_TAG_RE, "标签须为 1-48 位小写字母、数字或 . _ : / -"))
+  .max(MAX_SHARED_ASSET_DOMAIN_TAGS);
+export type SharedAssetDomainTags = z.infer<typeof SharedAssetDomainTags>;
+
+export interface FrozenSharedAssetsCatalogSummary {
+  total_count: number;
+  initial_delivery_count: number;
+  explicit_count: number;
+  unclassified_count: number;
+  unclassified_agent_count: number;
+}
+
 export const sharedAssetRetentionHoldReasons = [
   "retention_disabled",
   "policy_not_configured",
