@@ -314,17 +314,30 @@ test("#2008 observability panel filters search/status locally and resets histori
     createElement(RuntimeImageToolsObservabilityPanel, {
       fetcher: async (params) => {
         calls.push({ ...params });
+        const histVersion = {
+          ...OBS_FIXTURE.versions[0]!,
+          runtime_image_version_id: histVersionId,
+          version: "0.9.0",
+          is_current_latest_trusted: false,
+        };
+        if (params?.versionId === histVersionId) {
+          return {
+            ...OBS_FIXTURE,
+            versions: [histVersion],
+            items: OBS_FIXTURE.items.map((item) => ({
+              ...item,
+              runtime_image_version_id: histVersionId,
+              version: "0.9.0",
+              is_current_latest_trusted: false,
+            })),
+          };
+        }
         if (params?.includeHistorical) {
           return {
             ...OBS_FIXTURE,
             versions: [
               ...OBS_FIXTURE.versions,
-              {
-                ...OBS_FIXTURE.versions[0]!,
-                runtime_image_version_id: histVersionId,
-                version: "0.9.0",
-                is_current_latest_trusted: false,
-              },
+              histVersion,
             ],
           };
         }
@@ -390,6 +403,9 @@ test("#2008 observability panel filters search/status locally and resets histori
       await Promise.resolve();
     });
     assert.equal(calls.at(-1)?.versionId, histVersionId);
+    const histBodyText = mounted.container.querySelector("tbody")?.textContent ?? "";
+    assert.match(histBodyText, /0\.9\.0/);
+    assert.doesNotMatch(histBodyText, /1\.0\.0/);
 
     await act(async () => {
       histCheckbox.click();
@@ -398,6 +414,11 @@ test("#2008 observability panel filters search/status locally and resets histori
     });
     assert.equal(calls.at(-1)?.includeHistorical, false);
     assert.equal(calls.at(-1)?.versionId, undefined);
+    assert.match(versionTrigger.textContent ?? "", /全部版本/);
+    const restoredBodyText = mounted.container.querySelector("tbody")?.textContent ?? "";
+    assert.match(restoredBodyText, /1\.0\.0/);
+    assert.doesNotMatch(restoredBodyText, /0\.9\.0/);
+    assert.doesNotMatch(mounted.container.textContent ?? "", /0\.9\.0/);
   } finally {
     await mounted.unmount();
   }

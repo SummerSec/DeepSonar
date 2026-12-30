@@ -306,6 +306,7 @@ if (!testDatabaseUrl) {
       // 默认 includeHistorical=false 严格仅返回最新可信版本，不混入旧版本与旧版本 total_jobs。
       const latestOnly = await queryRuntimeImageToolsObservability(sql, {}, { imageKey });
       assert.deepEqual(latestOnly.versions.map((v) => v.runtime_image_version_id), [newVersionId]);
+      assert.equal(latestOnly.versions[0]?.is_current_latest_trusted, true);
       assert.equal(latestOnly.summary.version_count, 1);
       assert.equal(latestOnly.summary.total_jobs, 1);
       assert.equal(latestOnly.summary.observed_jobs, 1);
@@ -320,9 +321,10 @@ if (!testDatabaseUrl) {
       );
       assert.equal(withHistorical.summary.total_jobs, 2);
 
-      // 显式指定旧版本 versionId 时返回旧版本。
+      // 显式指定旧版本 versionId 时返回旧版本，且 is_current_latest_trusted 仍为 false（先按可见范围排名再按 ID 筛选）。
       const explicitOld = await queryRuntimeImageToolsObservability(sql, {}, { imageKey, versionId: oldVersionId });
       assert.deepEqual(explicitOld.versions.map((v) => v.runtime_image_version_id), [oldVersionId]);
+      assert.equal(explicitOld.versions[0]?.is_current_latest_trusted, false);
       assert.equal(explicitOld.summary.total_jobs, 1);
 
       // EXPLAIN 验证走 jobs_runtime_image_version_idx 索引扫描。

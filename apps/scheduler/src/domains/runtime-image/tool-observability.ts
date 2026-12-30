@@ -105,7 +105,6 @@ export async function queryRuntimeImageToolsObservability(
       FROM runtime_images ri
       JOIN runtime_image_versions v ON v.runtime_image_id = ri.id
       WHERE (${imageKey}::text IS NULL OR ri.image_key = ${imageKey})
-        AND (${versionId}::uuid IS NULL OR v.id = ${versionId}::uuid)
         AND (
           ${actorProjectId}::uuid IS NULL
           OR ri.official = true
@@ -124,10 +123,11 @@ export async function queryRuntimeImageToolsObservability(
       rv.tools_manifest_sha256,
       (rv.trust_status = 'trusted' AND rv.trusted_rank = 1) AS is_current_latest_trusted
     FROM ranked_versions rv
-    WHERE (
-      ${includeHistorical}::boolean = true
-      OR (rv.trust_status = 'trusted' AND rv.trusted_rank = 1)
-    )
+    WHERE (${versionId}::uuid IS NULL OR rv.runtime_image_version_id = ${versionId}::uuid)
+      AND (
+        ${includeHistorical}::boolean = true
+        OR (rv.trust_status = 'trusted' AND rv.trusted_rank = 1)
+      )
     ORDER BY rv.image_key ASC, (rv.trust_status = 'trusted' AND rv.trusted_rank = 1) DESC, rv.created_at DESC
   `;
 

@@ -123,7 +123,18 @@ export async function runFeatureSchemaRebuildFixture(testUrl: string): Promise<v
       for (const table of ["projects", "canvases", "jobs", "findings", "finding_verification_rounds", "artifacts", "artifact_claims", "artifact_evidence", "canvas_nodes", "canvas_edges", "events", "event_dedup"]) {
         const rows = await source.unsafe(`SELECT to_jsonb(t) AS row FROM ${table} t ORDER BY to_jsonb(t)::text`);
         records[table] = rows.map(row => table === 'jobs'
-          ? { execution_deadline_at: null, budget_owner_job_id: null, budget_execution_job_id: null, ...row.row }
+          ? {
+            execution_deadline_at: null,
+            budget_owner_job_id: null,
+            budget_execution_job_id: null,
+            runtime_image_version_id: null,
+            skill_observability_meta_json: {
+              authorized: false,
+              project_skill_count: 0,
+              external_module_count: 0,
+            },
+            ...row.row,
+          }
           : table === 'projects'
             ? { dispatch_last_served: 0, dispatch_scan_priority: null, dispatch_scan_created_at: null, dispatch_scan_job_id: null, ...row.row }
             : table === 'findings'

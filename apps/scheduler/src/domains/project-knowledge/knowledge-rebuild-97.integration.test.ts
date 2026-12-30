@@ -265,6 +265,15 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
     const history = await captureHistory(db);
     const expectedPostRebuildHistory = {
       ...history,
+      jobs: history.jobs.map((row) => ({
+        ...(row as Record<string, unknown>),
+        runtime_image_version_id: null,
+        skill_observability_meta_json: {
+          authorized: false,
+          project_skill_count: 0,
+          external_module_count: 0,
+        },
+      })),
       shared_assets: history.shared_assets.map((row) => ({
         ...(row as Record<string, unknown>),
         restored_at: null,
