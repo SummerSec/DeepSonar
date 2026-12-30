@@ -80,6 +80,11 @@ export function renderTaskReportAppendix(input: Pick<ReportInput, "excluded_find
   return lines;
 }
 
+/** 剥离模型正文中可能自写且不完整的同名附录节，避免与平台权威附录重复。 */
+export function stripUntrustedTaskReportAppendix(markdown: string): string {
+  return markdown.replace(/(?:^|\r?\n)## 附录：未展开记录汇总[ \t]*(?:\r?\n|$)[\s\S]*?(?=\r?\n## |\s*$)/gu, "").trim();
+}
+
 /** 构造执行摘要中的次级计数短句（仅在存在次级项时补充）。 */
 export function formatReportSecondarySummarySuffix(stats: {
   excluded_count?: number;

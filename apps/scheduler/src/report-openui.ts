@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   buildOpenUIReportPrompt,
   OPENUI_REPORT_COMPONENT_NAMES,
+  OPENUI_REPORT_MAX_BYTES,
   validateOpenUIReportSource,
 } from "@deepsonar/shared-types";
 import { ControlInputError } from "./control-input.js";
@@ -251,16 +252,68 @@ export function buildDeterministicTaskReportOpenUI(input: ReportInput): string {
     lines.push(`fixes = RemediationChecklist(${q("建议修复动作")}, [${fixes.join(", ")}])`);
   }
 
-  if (input.excluded_findings.length > 0 || (input.excluded_or_archived_findings?.length ?? 0) > 0) {
-    sectionRefs.push("policyNote");
-    lines.push(
-      `policyNote = Callout("info", ${q("附录收存说明")}, ${q(`低于门槛原语 ${input.excluded_findings.length} 项，已驳回 / 归档 / 误报 ${input.excluded_or_archived_findings?.length ?? input.refuted_findings.length} 项，详见文末附录。`)})`,
-    );
+  const excluded = input.excluded_findings ?? [];
+  const dismissed = input.excluded_or_archived_findings ?? input.refuted_findings ?? [];
+  const appendRootLine = (refs: string[]) => `root = ReportDocument(${q(title)}, ${q(subtitle)}, ${q(verdict)}, ${q(execSummary)}, [${refs.join(", ")}])`;
+  if (excluded.length > 0 || dismissed.length > 0) {
+    const MAX_APPENDIX_ROWS_PER_TABLE = 50;
+    const BYTE_RESERVE = 1024;
+    const baseBytes = () => Buffer.byteLength([appendRootLine([...sectionRefs, "appendixSec"]), ...lines].join("\n"), "utf8");
+    const appendixCompactEntry = (f: ReportInputFinding): string => serializeObject([
+      ["id", q(f.id)],
+      ["title", q(truncateText(f.title || f.id, 120))],
+      ["severity", q(f.severity ?? "info")],
+      ["verifyStatus", q(f.verify_status || "unknown")],
+      ["location", f.location ? q(truncateText(f.location, 80)) : undefined],
+    ]);
+    const takeWithinBudget = (
+      items: readonly ReportInputFinding[],
+      usedBytes: number,
+    ): { entries: string[]; usedBytes: number } => {
+      const entries: string[] = [];
+      let total = usedBytes;
+      const limit = Math.min(items.length, MAX_APPENDIX_ROWS_PER_TABLE);
+      for (let i = 0; i < limit; i += 1) {
+        const entry = appendixCompactEntry(items[i]!);
+        const addBytes = Buffer.byteLength(entry, "utf8") + 2;
+        if (total + addBytes + BYTE_RESERVE > OPENUI_REPORT_MAX_BYTES) break;
+        entries.push(entry);
+        total += addBytes;
+      }
+      return { entries, usedBytes: total };
+    };
+    const appendixChildRefs: string[] = [];
+    const appendixLines: string[] = [];
+    let runningBytes = baseBytes() + 260;
+    const below = takeWithinBudget(excluded, runningBytes);
+    runningBytes = below.usedBytes;
+    const dismissedTake = takeWithinBudget(dismissed, runningBytes);
+    if (below.entries.length > 0) {
+      appendixChildRefs.push("belowTbl");
+      appendixLines.push(`belowTbl = FindingTable(${q("低于门槛的原语")}, [${below.entries.join(", ")}])`);
+    }
+    if (dismissedTake.entries.length > 0) {
+      appendixChildRefs.push("dismissedTbl");
+      appendixLines.push(`dismissedTbl = FindingTable(${q("已驳回 / 归档 / 误报记录")}, [${dismissedTake.entries.join(", ")}])`);
+    }
+    const belowTruncated = below.entries.length < excluded.length;
+    const dismissedTruncated = dismissedTake.entries.length < dismissed.length;
+    if (belowTruncated || dismissedTruncated) {
+      appendixChildRefs.push("appendixTruncated");
+      appendixLines.push(
+        `appendixTruncated = Callout("info", ${q("附录清单已按体积截断")}, ${q(`交互视图展示低于门槛原语 ${below.entries.length}/${excluded.length} 条、已驳回 / 归档 / 误报 ${dismissedTake.entries.length}/${dismissed.length} 条，完整清单见同报告 Markdown 附录。`)})`,
+      );
+    }
+    if (appendixChildRefs.length > 0) {
+      sectionRefs.push("appendixSec");
+      lines.push(
+        `appendixSec = Section(${q("附录：未展开记录汇总")}, ${q(`${excluded.length + dismissed.length} 项`)}, false, [${appendixChildRefs.join(", ")}])`,
+      );
+      lines.push(...appendixLines);
+    }
   }
 
-  lines.unshift(
-    `root = ReportDocument(${q(title)}, ${q(subtitle)}, ${q(verdict)}, ${q(execSummary)}, [${sectionRefs.join(", ")}])`,
-  );
+  lines.unshift(appendRootLine(sectionRefs));
   return lines.join("\n");
 }
 

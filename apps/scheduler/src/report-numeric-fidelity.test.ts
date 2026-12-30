@@ -555,3 +555,65 @@ test("#1256 非目标报告把知识摘要放在结论之后、审计之前", as
   assert.ok(body < knowledge && knowledge < audit, `顺序应为 正文→摘要→审计，实际 ${body}/${knowledge}/${audit}`);
   assert.match(final.markdown, /共读取 1 个知识版本，累计 3 次/u);
 });
+
+test("#2020 review: model-authored task report always carries deterministic appendix without duplicate heading", () => {
+  const lowFinding: ReportInputFinding = {
+    ...finding,
+    id: "finding-low-9",
+    title: "Low primitive banner",
+    severity: "low",
+    verify_status: "pending",
+    quantities: [],
+    verification_policy: { eligibility: "below_min_verify_severity", min_verify_severity: "medium" },
+  };
+  const dismissedFinding: ReportInputFinding = {
+    ...finding,
+    id: "finding-fp-7",
+    title: "Confirmed false positive",
+    severity: "medium",
+    verify_status: "refuted",
+    disposition: "rejected_fp",
+    quantities: [],
+  };
+  const input = reportInput({
+    findings: [finding, lowFinding, dismissedFinding],
+    confirmed_findings: [finding],
+    excluded_findings: [lowFinding],
+    excluded_or_archived_findings: [dismissedFinding],
+    refuted_findings: [dismissedFinding],
+  });
+  const baseAgentText = [
+    "# 任务报告",
+    "",
+    "## 已确认",
+    "",
+    `- finding-1 ${finding.title}：${formatQuantityLine(quantity)}`,
+  ].join("\n");
+
+  const withoutAppendix = finalizeTaskReportMarkdown(input, baseAgentText);
+  assert.equal(withoutAppendix.usedDefault, null);
+  assert.equal((withoutAppendix.markdown.match(/## 附录：未展开记录汇总/gu) ?? []).length, 1);
+  assert.match(withoutAppendix.markdown, /低于门槛的原语（1 条）/);
+  assert.match(withoutAppendix.markdown, /已驳回 \/ 归档 \/ 确认误报（1 条）/);
+  assert.match(withoutAppendix.markdown, /finding-low-9/);
+  assert.match(withoutAppendix.markdown, /finding-fp-7/);
+
+  const withPartialModelAppendix = [
+    baseAgentText,
+    "",
+    "## 附录：未展开记录汇总",
+    "",
+    "- 模型自写不完整附录（缺少 finding-low-9 与 finding-fp-7）",
+    "",
+    "## 补充说明",
+    "",
+    "保留后续说明。",
+  ].join("\n");
+  const replaced = finalizeTaskReportMarkdown(input, withPartialModelAppendix);
+  assert.equal(replaced.usedDefault, null);
+  assert.equal((replaced.markdown.match(/## 附录：未展开记录汇总/gu) ?? []).length, 1);
+  assert.doesNotMatch(replaced.markdown, /模型自写不完整附录/);
+  assert.match(replaced.markdown, /finding-low-9/);
+  assert.match(replaced.markdown, /finding-fp-7/);
+  assert.match(replaced.markdown, /保留后续说明。/);
+});

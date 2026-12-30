@@ -26,6 +26,7 @@ import {
   formatReportSecondarySummarySuffix,
   partitionReportFindings,
   renderTaskReportAppendix,
+  stripUntrustedTaskReportAppendix,
 } from "./report-attention-buckets.js";
 import { isDismissedOrArchivedFinding, meetsMinVerifySeverity } from "@deepsonar/shared-types";
 import { defaultSharedAssetDeliveryQuotas, recordSnapshotSharedAssets, resolveExplicitReportSourceContext } from "./domains/shared-assets/index.js";
@@ -912,8 +913,10 @@ export function finalizeTaskReportMarkdown(
   }
   // 模型正文存活时可信区为空：补一段简短的平台结论与下一步，保证「结论先于依据」。
   if (trusted.length === 0) trusted = platformResultSummary(input);
+  const appendix = usedDefault === null ? renderTaskReportAppendix(input).join("\n").trim() : "";
+  if (appendix.length > 0) untrusted = stripUntrustedTaskReportAppendix(untrusted);
   // #1256：本轮使用的项目知识以精确版本冻结在可信区，随报告一起下载。
-  trusted = [trusted, renderKnowledgeRefsSection(input.knowledge_summary), reportCitationSection(deliveredCitations(citations, usedDefault))].filter((part) => part.length > 0).join("\n\n");
+  trusted = [trusted, appendix, renderKnowledgeRefsSection(input.knowledge_summary), reportCitationSection(deliveredCitations(citations, usedDefault))].filter((part) => part.length > 0).join("\n\n");
   const markdown = withPlanGapReport({ trusted, untrusted }, input.plan_gaps);
   return { markdown, numeric, coverageOk, usedDefault };
 }
