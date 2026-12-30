@@ -1,7 +1,7 @@
 import {
   assetFacets, type AssetClassification, type AssetClassificationChanges, type AssetClassificationDetail,
   type AssetFacet, type AssetSelections, type FindingAttentionScope, type FindingInconclusiveBody, type FindingVerificationControl,
-  type SharedAssetArtifactRole, type SharedAssetLifecycle,
+  type SharedAssetArtifactRole, type SharedAssetLifecycle, type SharedAssetListStatus,
   type SharedAssetRetentionAction, type SharedAssetRetentionProjection, type SharedAssetRetentionSweepResult,
   type SharedAssetUsageSummary, type SharedAssetVersionUsageSummary,
 } from "@deepsonar/shared-types";
@@ -496,6 +496,8 @@ export interface SharedAsset {
   artifact_role?: SharedAssetArtifactRole;
   domain_tags?: string[];
   status: "active" | "archived" | "quarantined";
+  archived_at?: string | null;
+  restored_at?: string | null;
   current_version: number;
   metadata_etag: string;
   version_id: string;
@@ -603,6 +605,7 @@ export type SharedAssetFilter = Partial<AssetSelections> & {
   artifact_role?: SharedAssetArtifactRole;
   domain_tag?: string;
   source_canvas_id?: string;
+  status?: SharedAssetListStatus;
   unclassified?: AssetFacet;
   match?: "suggested";
 };
@@ -640,6 +643,8 @@ export interface SharedAssetPolicy {
   platform_enabled: boolean;
   retention_enabled?: boolean;
   retention_days?: number | null;
+  canvas_artifact_retention_days?: number;
+  archived_purge_days?: number;
   retention_action?: SharedAssetRetentionAction;
   revision: number;
   updated_by?: string | null;
@@ -650,6 +655,8 @@ export type SharedAssetPolicyPatch = {
   platform_enabled?: boolean;
   retention_enabled?: boolean;
   retention_days?: number | null;
+  canvas_artifact_retention_days?: number;
+  archived_purge_days?: number;
 };
 
 export type SharedAssetCounts = Record<AssetFacet, Record<string, number>> & { exact: number; suggested: number; pending: number };
@@ -2615,7 +2622,7 @@ async function readDirectory(path: string, signal?: AbortSignal) {
 
 function directoryQuery(page: SharedAssetQuery) {
   const params = new URLSearchParams();
-  for (const key of ["query", "lifecycle", "artifact_role", "domain_tag", "source_canvas_id", "unclassified", "match", "offset", "limit"] as const) {
+  for (const key of ["query", "lifecycle", "artifact_role", "domain_tag", "source_canvas_id", "status", "unclassified", "match", "offset", "limit"] as const) {
     if (page[key] != null && page[key] !== "") params.set(key, String(page[key]));
   }
   for (const key of assetFacets) for (const value of page[key] ?? []) params.append(key, value);
@@ -3282,7 +3289,7 @@ export const api = {
     ),
   sweepSharedAssetRetention: (projectId: string, body: { dry_run?: boolean; limit?: number } = { dry_run: true }) =>
     send<SharedAssetRetentionSweepResult>("POST", `/projects/${projectId}/shared-assets/retention/sweep`, body),
-  restoreSharedAsset: (id: string) => send<SharedAsset>("POST", `/shared-assets/${id}/restore`),
+  restoreSharedAsset: (id: string) => writeAsset<SharedAsset>(`/shared-assets/${encodeURIComponent(id)}/restore`, "POST", {}),
   reclassifyPlatformSharedAssets: (body?: { dry_run?: boolean }) =>
     send<{ scheduled: boolean; dry_run: boolean; scope: "global"; rule_revision: number; pending: number }>(
       "POST",
