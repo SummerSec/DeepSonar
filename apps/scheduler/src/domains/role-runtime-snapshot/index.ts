@@ -39,6 +39,7 @@ export {
   SANDBOX_LIMITS_EXCEED_PLATFORM,
   SANDBOX_LIMIT_BOUNDS,
   CHROME_RUNTIME_IMAGE_KEYS,
+  ChromeRuntimeEgressRequiredError,
   assertChromeRuntimeEgressAllowed,
   frozenCanvasAllowEgress,
   frozenSnapshotAllowEgress,

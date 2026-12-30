@@ -13,6 +13,7 @@ import {
   wrapCosignVerifyError,
 } from "./cosign-verify.js";
 import { normalizePreferredRegistry, pullAdmissionRuntimeImage, selectAdmissionImageRef } from "./registry-ref.js";
+import { formatBackgroundTaskFailure, parseRemovableScannerContainerIds } from "./probe-cleanup.js";
 import { resolveScannerImages, type ScannerName } from "./scanner-config.js";
 import { SCAN_VOLUME_MOUNT, sweepScanVolume } from "./scan-volume-hygiene.js";
 import {
@@ -140,18 +141,13 @@ async function cleanupAdmissionProbes(): Promise<void> {
   const probeIds = (await docker(["ps", "-aq", "--filter", `label=${ADMISSION_PROBE_LABEL}`], 30_000))
     .split(/\s+/u)
     .filter(Boolean);
-  const scannerIds = new Set<string>();
-  for (const status of ["created", "exited", "dead"] as const) {
-    const ids = (await docker([
-      "ps", "-aq",
-      "--filter", `label=${ADMISSION_SCANNER_LABEL}`,
-      "--filter", `status=${status}`,
-    ], 30_000))
-      .split(/\s+/u)
-      .filter(Boolean);
-    for (const id of ids) scannerIds.add(id);
-  }
-  for (const id of [...probeIds, ...scannerIds]) {
+  const scannerListing = await docker([
+    "ps", "-a",
+    "--filter", `label=${ADMISSION_SCANNER_LABEL}`,
+    "--format", "{{.ID}}\t{{.State}}",
+  ], 30_000);
+  const scannerIds = parseRemovableScannerContainerIds(scannerListing);
+  for (const id of new Set([...probeIds, ...scannerIds])) {
     await removeAdmissionProbe(id).catch((error) => {
       console.error(`[image-admission] probe cleanup failed ${id}:`, error instanceof Error ? error.message : error);
     });
@@ -617,20 +613,27 @@ const maintenance = createAdmissionMaintenanceGate({
     return row ? row as unknown as AdmissionUpgradeState : null;
   },
   start: (registerStop) => {
-    const launch = (task: () => Promise<unknown>) => {
+    const launch = (name: string, task: () => Promise<unknown>) => {
       void (async () => { if (await maintenance.authorized()) await task(); })().catch((error) => {
-        if (!(error instanceof AdmissionMaintenanceBlocked)) console.error("[image-admission] background task failed");
+        if (!(error instanceof AdmissionMaintenanceBlocked)) {
+          console.error(formatBackgroundTaskFailure(name, error));
+        }
       });
     };
-    for (const [task, interval] of [
-      [tick, pollMs], [checkTrackedTags, updateCheckMs],
-      [queueContinuousRescans, continuousRescanMs], [cleanupAdmissionProbes, 5 * 60_000],
-      [sweepScanVolumeTask, scanSweepMs],
+    for (const [name, task, interval] of [
+      ["tick", tick, pollMs],
+      ["checkTrackedTags", checkTrackedTags, updateCheckMs],
+      ["queueContinuousRescans", queueContinuousRescans, continuousRescanMs],
+      ["cleanupAdmissionProbes", cleanupAdmissionProbes, 5 * 60_000],
+      ["sweepScanVolumeTask", sweepScanVolumeTask, scanSweepMs],
     ] as const) {
-      const timer = setInterval(() => launch(task), interval);
+      const timer = setInterval(() => launch(name, task), interval);
       registerStop(() => clearInterval(timer));
     }
-    launch(tick); launch(queueContinuousRescans); launch(cleanupAdmissionProbes); launch(sweepScanVolumeTask);
+    launch("tick", tick);
+    launch("queueContinuousRescans", queueContinuousRescans);
+    launch("cleanupAdmissionProbes", cleanupAdmissionProbes);
+    launch("sweepScanVolumeTask", sweepScanVolumeTask);
   },
 });
 console.log(`[image-admission] worker=${workerId} poll=${pollMs}ms`);

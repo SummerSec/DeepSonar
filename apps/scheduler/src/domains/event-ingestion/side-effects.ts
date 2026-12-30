@@ -1369,8 +1369,8 @@ export function createEventIngestionSideEffectApplication(
       return;
     }
     const validation = await validateHubDecision(tx, jobId, job as Record<string, unknown>, payload, services, "preflight");
-    if (validation) for (const intent of validation.submittedIntents.slice(0, validation.rules.maxIntentsPerDecision)) {
-      await prepareHubIntent(tx, job as Record<string, unknown>, validation, intent, services, "skip");
+    if (validation) for (const [index, intent] of validation.submittedIntents.slice(0, validation.rules.maxIntentsPerDecision).entries()) {
+      await prepareHubIntent(tx, job as Record<string, unknown>, validation, intent, services, "skip", { intentPathPrefix: `intents.${index}` });
     }
   }
 
@@ -1892,8 +1892,8 @@ export function createEventIngestionSideEffectApplication(
       const intents = submittedIntents.slice(0, rules.maxIntentsPerDecision);
       const preparedIntents: PreparedHubIntent[] = [];
 
-      for (const it of intents) {
-        const prepared = await prepareHubIntent(tx, job as Record<string, unknown>, validation, it, services, "skip");
+      for (const [index, it] of intents.entries()) {
+        const prepared = await prepareHubIntent(tx, job as Record<string, unknown>, validation, it, services, "skip", { intentPathPrefix: `intents.${index}` });
         if (prepared) preparedIntents.push(prepared);
       }
 

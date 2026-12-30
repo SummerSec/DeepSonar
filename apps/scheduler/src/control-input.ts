@@ -1,4 +1,5 @@
 import type { RepairFeedbackCategory } from "@deepsonar/shared-types";
+import { CHROME_RUNTIME_IMAGE_KEYS } from "./domains/role-runtime-snapshot/sandbox-limits.js";
 import { redactErrorMessageForLog } from "./safe-error-log.js";
 
 /** Stable business errors for inputs crossing the Agent/Scheduler boundary. */
@@ -377,6 +378,30 @@ export function classifyHubSnapshotControlError(
         continue;
       }
       const errCode = typeof rec.code === "string" ? rec.code : "";
+      if (name === "ChromeRuntimeEgressRequiredError" || errCode === "chrome_runtime_egress_required") {
+        // 先过滤画布策略不允许的 Chrome 镜像，再截断上限；空集合时省略 allowed。
+        const eligibleAllowedImageKeys = (options.allowedImageKeys ?? [])
+          .filter((key) => !CHROME_RUNTIME_IMAGE_KEYS.has(key))
+          .slice(0, 30);
+        return new ControlInputError(
+          CONTROL_INPUT_ERROR_CODES.invalidRuntimeImage,
+          safeSnapshotMessage(rec.message, "所选 Chrome 运行镜像需要画布开启 network_policy.allow_egress=true。"),
+          `${prefix}.runtime_image_key`,
+          {
+            expected: {
+              kind: "runtime_image_network_policy",
+              cause_code: "chrome_runtime_egress_required",
+              required_canvas_policy: "network_policy.allow_egress=true",
+              ...(eligibleAllowedImageKeys.length > 0 ? { allowed: eligibleAllowedImageKeys } : {}),
+            },
+          },
+          {
+            repairCategory: "model_correctable",
+            retryable: true,
+            nextAction: "当前画布未开启 network_policy.allow_egress=true；请改选非 Chrome 运行镜像后重试，或向人工申请开启画布外网权限。",
+          },
+        );
+      }
       const repair = asStructuredRepair(rec.repair);
 
       if (

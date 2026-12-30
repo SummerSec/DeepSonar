@@ -3,6 +3,8 @@ import test from "node:test";
 import { validateRoleConfigValues } from "../../role-config-values.js";
 import { RoleConfigPutBody } from "../../role-config-schema.js";
 import {
+  ChromeRuntimeEgressRequiredError,
+  assertChromeRuntimeEgressAllowed,
   clampSandboxLimitsOverrideToPlatform,
   parsePlatformSandboxLimitsEnv,
   parseSandboxLimitsOverride,
@@ -218,4 +220,29 @@ test("#697/#1534 PUT/import reject or clamp overrides above platform ceiling", (
   assert.deepEqual(raised.clamped, { cpu: 2, memoryMiB: 2_048, pidsLimit: 64 });
   const alreadyTight = clampSandboxLimitsOverrideToPlatform({ cpu: 1 }, platform);
   assert.equal(alreadyTight.changed, false);
+});
+
+test("#1996 assertChromeRuntimeEgressAllowed throws ChromeRuntimeEgressRequiredError when allow_egress is not true", () => {
+  for (const imageKey of [
+    "deepsonar-chrome-audit",
+    "deepsonar-chrome-test",
+    "deepsonar-chrome-fuzz",
+    "deepsonar-chrome-asan",
+  ]) {
+    assert.doesNotThrow(() => assertChromeRuntimeEgressAllowed(imageKey, true));
+    for (const egress of [false, undefined, null, "true"]) {
+      assert.throws(
+        () => assertChromeRuntimeEgressAllowed(imageKey, egress),
+        (error: unknown) => {
+          assert.ok(error instanceof ChromeRuntimeEgressRequiredError);
+          assert.equal(error.name, "ChromeRuntimeEgressRequiredError");
+          assert.equal(error.code, "chrome_runtime_egress_required");
+          assert.equal(error.runtimeImageKey, imageKey);
+          assert.match(error.message, /allow_egress=true/);
+          return true;
+        },
+      );
+    }
+  }
+  assert.doesNotThrow(() => assertChromeRuntimeEgressAllowed("deepsonar-kali-minimal", false));
 });
