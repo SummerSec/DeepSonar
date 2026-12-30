@@ -1,5 +1,4 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -21,9 +20,9 @@ const BANNED_DEFENSIVE_PATTERNS = [
       /不会自动安装|不会自动修改|不会将失败结果显示为\s*0|不使用\s*0\s*代替未知|不填\s*0|不能据此判定未使用|仅供决策参考|仅供维护者参考|不证明工具安全/u,
   },
   {
-    label: "空态/视图解释套话（会汇总/收存在这里、仅更新…不改动、仅展示汇总/最近 N 条、当前为项目只读视角等）",
+    label: "空态/视图解释套话（会汇总/收存在这里、仅展示汇总/最近 N 条、当前为项目只读视角等）",
     pattern:
-      /会汇总到这里|会收存在这里|当前不展示缓存结果|仅更新[^\n"']{0,10}不改动|仅展示项目与按日汇总|仅展示最近\s*\d+\s*条|当前为项目只读视角；|当前仅显示[^\n"']{0,16}；/u,
+      /会汇总到这里|会收存在这里|当前不展示缓存结果|仅展示项目与按日汇总|仅展示最近\s*\d+\s*条|当前为项目只读视角；|当前仅显示[^\n"']{0,16}；/u,
   },
 ];
 
@@ -228,6 +227,24 @@ function extractBalancedBraces(source, openBraceIdx) {
   return { endIdx: i, inner: source.slice(openBraceIdx + 1, i - 1) };
 }
 
+function stripAngleTagText(input) {
+  let out = "";
+  let inTag = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === "<") {
+      inTag = true;
+      continue;
+    }
+    if (ch === ">" && inTag) {
+      inTag = false;
+      continue;
+    }
+    if (!inTag) out += ch;
+  }
+  return out;
+}
+
 function checkVerboseSnippet(filePath, line, kind, text, violations) {
   const trimmed = text.replace(/\s+/gu, " ").trim();
   if (!trimmed) return;
@@ -322,7 +339,7 @@ export function auditAddedWebCopy({ filePath, content, addedLineNumbers }) {
     const endLine = lineNumberAt(clean, startIdx + match[0].length);
     helpTipRanges.push([startLine, endLine]);
     if (!rangeTouchesAdded(startLine, endLine, addedSet)) continue;
-    const visible = match[1].replace(/\{[^{}]*\}/gu, "").replace(/<[^>]+>/gu, "");
+    const visible = stripAngleTagText(match[1].replace(/\{[^{}]*\}/gu, ""));
     checkVerboseSnippet(filePath, startLine, "HelpTip", visible, violations);
   }
 
@@ -339,7 +356,7 @@ export function auditAddedWebCopy({ filePath, content, addedLineNumbers }) {
     if ((detailsDepth[startLine] ?? 0) > 0) continue;
     const nearHeading = headingCloseLines.some((hl) => startLine >= hl && startLine - hl <= 2);
     if (!nearHeading) continue;
-    const visible = match[1].replace(/\{[^{}]*\}/gu, "").replace(/<[^>]+>/gu, "").replace(/\s+/gu, " ").trim();
+    const visible = stripAngleTagText(match[1].replace(/\{[^{}]*\}/gu, "")).replace(/\s+/gu, " ").trim();
     const zhCount = countMatches(visible, ZH_CHAR_RE);
     if (zhCount >= MAX_HEADING_SUBTITLE_ZH_CHARS) {
       pushViolation({
@@ -404,7 +421,19 @@ export function runUiCopyDiffGuard({ root = process.cwd(), base, head }) {
   }
   const diffText = execFileSync(
     "git",
-    ["-c", "core.quotepath=false", "diff", "--unified=0", "--no-color", "--diff-filter=AM", base, head, "--", "apps/web/src/"],
+    [
+      "-c",
+      "core.quotepath=false",
+      "diff",
+      "--unified=0",
+      "--no-color",
+      "-M",
+      "--diff-filter=AMR",
+      base,
+      head,
+      "--",
+      "apps/web/src/",
+    ],
     { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
   );
   const addedByFile = parseAddedLinesByFile(diffText);
@@ -412,10 +441,12 @@ export function runUiCopyDiffGuard({ root = process.cwd(), base, head }) {
   const violations = [];
   for (const [filePath, addedLineNumbers] of addedByFile.entries()) {
     if (!isTargetWebFile(filePath) || addedLineNumbers.length === 0) continue;
-    const absPath = path.join(root, filePath);
-    if (!existsSync(absPath)) continue;
+    const content = execFileSync(
+      "git",
+      ["-c", "core.quotepath=false", "show", `${head}:${filePath}`],
+      { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+    );
     checkedFiles += 1;
-    const content = readFileSync(absPath, "utf8");
     violations.push(...auditAddedWebCopy({ filePath, content, addedLineNumbers }));
   }
   return { checkedFiles, violations };

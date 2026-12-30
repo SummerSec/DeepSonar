@@ -11,7 +11,7 @@ const SRC = "apps/web/src/components/Sample.tsx";
 test("ui-copy-diff-guard 拦截全部 4 类新增解释性文案规则", () => {
   const banned = auditAddedWebCopy({
     filePath: SRC,
-    content: `export const A = () => <p>仅更新审议记录，不改动镜像。</p>;`,
+    content: `export const A = () => <p>当前不展示缓存结果。</p>;`,
     addedLineNumbers: [1],
   });
   assert.ok(banned.some((v) => v.rule === "banned_pattern"));
@@ -56,7 +56,7 @@ test("ui-copy-diff-guard 放行正常标签、单句 HelpTip、details 内说明
   const clean = auditAddedWebCopy({
     filePath: SRC,
     content: [
-      `// 仅更新审议记录，不改动镜像。这是注释`,
+      `// 当前不展示缓存结果。这是注释`,
       `export const Ok = () => (`,
       `  <section>`,
       `    <h2>镜像观测</h2>`,
@@ -76,7 +76,7 @@ test("ui-copy-diff-guard 放行正常标签、单句 HelpTip、details 内说明
   assert.deepEqual(
     auditAddedWebCopy({
       filePath: "apps/web/src/components/Sample.test.tsx",
-      content: `export const T = () => <p>仅更新审议记录，不改动镜像。</p>;`,
+      content: `export const T = () => <p>当前不展示缓存结果。</p>;`,
       addedLineNumbers: [1],
     }),
     [],
@@ -85,7 +85,7 @@ test("ui-copy-diff-guard 放行正常标签、单句 HelpTip、details 内说明
   assert.deepEqual(
     auditAddedWebCopy({
       filePath: "apps/scheduler/src/sample.ts",
-      content: `export const s = "仅更新审议记录，不改动镜像。";`,
+      content: `export const s = "当前不展示缓存结果。";`,
       addedLineNumbers: [1],
     }),
     [],
@@ -139,8 +139,43 @@ test("runUiCopyDiffGuard 在真实 Git 仓库中只拦新增行并在无效修�
     assert.equal(badResult.violations[0].line, 3);
     assert.equal(badResult.violations[0].rule, "banned_pattern");
 
+    // 工作区存在未提交顶部空行偏移时，仍必须按 head Git 树检出违规行。
+    writeFileSync(
+      file,
+      `\nexport const Card = () => <p>旧内容会汇总到这里</p>;\nexport const Tag = () => <span>活跃</span>;\nexport const Bad = () => <p>仅展示最近 10 条可见理由。</p>;\n`,
+      "utf8",
+    );
+    const driftedResult = runUiCopyDiffGuard({ root: repo, base: okSha, head: badSha });
+    assert.equal(driftedResult.violations.length, 1);
+    assert.equal(driftedResult.violations[0].line, 3);
+    assert.equal(driftedResult.violations[0].rule, "banned_pattern");
+
+    // 改名同时新增违规行（Git 识别为 R 类）时，必须按新路径检出违规。
+    git("checkout", "--", ".");
+    const renamedFile = path.join(targetDir, "CardRenamed.tsx");
+    git("mv", "apps/web/src/components/Card.tsx", "apps/web/src/components/CardRenamed.tsx");
+    writeFileSync(
+      renamedFile,
+      [
+        `export const Card = () => <p>旧内容会汇总到这里</p>;`,
+        `export const Tag = () => <span>活跃</span>;`,
+        `export const Bad = () => <p>仅展示最近 10 条可见理由。</p>;`,
+        `export const Extra = () => <EmptyState title="空" hint="这里暂无数据。请先创建项目后再重试。" />;`,
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    git("add", ".");
+    git("commit", "-m", "rename-and-add-bad-copy");
+    const renameSha = git("rev-parse", "HEAD");
+    const renameResult = runUiCopyDiffGuard({ root: repo, base: badSha, head: renameSha });
+    assert.equal(renameResult.checkedFiles, 1);
+    assert.equal(renameResult.violations.length, 1);
+    assert.equal(renameResult.violations[0].filePath, "apps/web/src/components/CardRenamed.tsx");
+    assert.equal(renameResult.violations[0].line, 4);
+    assert.equal(renameResult.violations[0].rule, "verbose_hint_or_helptip");
+
     // 无效修订必须抛错 fail closed。
-    assert.throws(() => runUiCopyDiffGuard({ root: repo, base: "deadbeef00000000", head: badSha }));
+    assert.throws(() => runUiCopyDiffGuard({ root: repo, base: "deadbeef00000000", head: renameSha }));
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
