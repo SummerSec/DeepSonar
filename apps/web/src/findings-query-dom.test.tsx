@@ -11,7 +11,7 @@ import { FindingDispositionEditor } from "./FindingDispositionEditor";
 import { FINDING_VERIFY_OPTIONS } from "./finding-verification";
 import { ConfirmDialogProvider } from "./components/ConfirmDialog";
 import { ProjectReportsPage } from "./pages/ProjectReportsPage";
-import { FindingsPage } from "./pages/FindingsPage";
+import { DEFAULT_HIDDEN_FINDING_COLUMNS, FindingsPage } from "./pages/FindingsPage";
 import { ApiRequestError } from "./login-error";
 import { useFindingsQuery } from "./useFindingsQuery";
 
@@ -548,5 +548,173 @@ test("useFindingsQuery stops 5s polling on INVALID_CURSOR and ignores stale INVA
   } finally {
     globalThis.setTimeout = originalSetTimeout;
     await env.cleanup();
+  }
+});
+
+test("FindingsPage defaults to 4 core columns, supports toggling source/location and reset, and keeps empty colSpan aligned", async () => {
+  assert.deepEqual(DEFAULT_HIDDEN_FINDING_COLUMNS, ["source", "location"]);
+
+  function richPage(items: FindingSummary[]): PageEnvelope<FindingSummary> {
+    return { items, after: null, next_cursor: null, has_more: false, watermark: "now", live: false };
+  }
+  function richFinding(id: string): FindingSummary {
+    return {
+      ...finding(id),
+      project_name: "演示项目Alpha",
+      canvas_id: "canvas-1",
+      canvas_title: "主审计任务Beta",
+      location: "src/auth/login.ts:42",
+    };
+  }
+  const getHeaders = (container: HTMLElement) =>
+    Array.from(container.querySelectorAll("table thead th")).map((th) => th.textContent?.trim() ?? "");
+  const getToggleBtn = (container: HTMLElement) =>
+    Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.includes("列显示"));
+  const getMenuCheckbox = (container: HTMLElement, label: string) => {
+    const labels = Array.from(container.querySelectorAll('[role="menu"] label'));
+    const target = labels.find((el) => el.textContent?.trim() === label);
+    assert.ok(target, `menu checkbox "${label}" exists`);
+    return target.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  };
+  const getResetBtn = (container: HTMLElement) =>
+    Array.from(container.querySelectorAll<HTMLButtonElement>('[role="menu"] button')).find((b) => b.textContent?.trim() === "全部显示");
+
+  for (const scenario of [
+    {
+      name: "project scope with compose column",
+      scope: "project" as const,
+      route: "/projects/:projectId/findings",
+      entry: "/projects/project-a/findings",
+      sourceHeader: "来源任务",
+      sourceCell: "主审计任务Beta",
+      updatedHeader: "更新时间",
+      hasComposeCol: true,
+    },
+    {
+      name: "project scope with risk_date time_from filter",
+      scope: "project" as const,
+      route: "/projects/:projectId/findings",
+      entry: "/projects/project-a/findings?risk_date=2026-01-01..2026-01-07",
+      sourceHeader: "来源任务",
+      sourceCell: "主审计任务Beta",
+      updatedHeader: "首次发现时间",
+      hasComposeCol: true,
+    },
+    {
+      name: "global scope without compose column",
+      scope: "global" as const,
+      route: "/findings",
+      entry: "/findings",
+      sourceHeader: "项目",
+      sourceCell: "演示项目Alpha",
+      updatedHeader: "更新时间",
+      hasComposeCol: false,
+    },
+  ]) {
+    const env = setup();
+    const originalProjects = api.projects;
+    api.projects = async () => [];
+    const router = createMemoryRouter(
+      [{ path: scenario.route, element: <FindingsPage scope={scenario.scope} /> }],
+      { initialEntries: [scenario.entry] },
+    );
+    try {
+      await act(async () => env.root.render(<RouterProvider router={router} />));
+      await act(async () => env.requests[0].pending.resolve(richPage([richFinding("f-1")])));
+
+      const table = env.container.querySelector("table")!;
+      const expectedBaseHeaders = [
+        ...(scenario.hasComposeCol ? ["选择"] : []),
+        "风险等级",
+        "标题",
+        "验证与处置",
+        scenario.updatedHeader,
+      ];
+      assert.deepEqual(getHeaders(env.container), expectedBaseHeaders, scenario.name);
+      const tbodyText = table.querySelector("tbody")?.textContent ?? "";
+      assert.ok(!tbodyText.includes(scenario.sourceCell), `${scenario.name}: source cell hidden initially`);
+      assert.ok(!tbodyText.includes("src/auth/login.ts:42"), `${scenario.name}: location cell hidden initially`);
+      assert.ok(table.classList.contains("min-w-[600px]"), `${scenario.name}: default compact min-width`);
+      assert.ok(!table.classList.contains("min-w-[780px]"), `${scenario.name}: no wide min-width initially`);
+
+      const toggleBtn = getToggleBtn(env.container)!;
+      assert.equal(toggleBtn.textContent?.trim(), "列显示 4/6", scenario.name);
+      await act(async () => toggleBtn.click());
+
+      const sourceBox = getMenuCheckbox(env.container, "来源");
+      const locationBox = getMenuCheckbox(env.container, "位置");
+      const stateBox = getMenuCheckbox(env.container, "验证与处置");
+      const updatedBox = getMenuCheckbox(env.container, scenario.updatedHeader);
+      const severityBox = getMenuCheckbox(env.container, "风险等级");
+      const titleBox = getMenuCheckbox(env.container, "标题");
+      assert.equal(sourceBox.checked, false, scenario.name);
+      assert.equal(locationBox.checked, false, scenario.name);
+      assert.equal(stateBox.checked, true, scenario.name);
+      assert.equal(updatedBox.checked, true, scenario.name);
+      assert.equal(severityBox.checked, true, scenario.name);
+      assert.equal(severityBox.disabled, true, scenario.name);
+      assert.equal(titleBox.checked, true, scenario.name);
+      assert.equal(titleBox.disabled, true, scenario.name);
+
+      // 勾选「来源」→ 显示对应表头/单元格并切换 min-w-[780px]
+      await act(async () => sourceBox.click());
+      assert.equal(toggleBtn.textContent?.trim(), "列显示 5/6", scenario.name);
+      assert.ok(getHeaders(env.container).includes(scenario.sourceHeader), scenario.name);
+      assert.ok(!getHeaders(env.container).includes("位置"), scenario.name);
+      assert.ok((table.querySelector("tbody")?.textContent ?? "").includes(scenario.sourceCell), scenario.name);
+      assert.ok(table.classList.contains("min-w-[780px]"), `${scenario.name}: wide min-width after showing source`);
+
+      // 勾选「位置」→ 显示位置表头/单元格并达到 6/6
+      await act(async () => locationBox.click());
+      assert.equal(toggleBtn.textContent?.trim(), "列显示 6/6", scenario.name);
+      assert.ok(getHeaders(env.container).includes("位置"), scenario.name);
+      assert.ok((table.querySelector("tbody")?.textContent ?? "").includes("src/auth/login.ts:42"), scenario.name);
+
+      // 取消勾选后再点「全部显示」恢复 6/6
+      await act(async () => sourceBox.click());
+      await act(async () => locationBox.click());
+      assert.equal(toggleBtn.textContent?.trim(), "列显示 4/6", scenario.name);
+      assert.ok(table.classList.contains("min-w-[600px]"), scenario.name);
+      const resetBtn = getResetBtn(env.container);
+      assert.ok(resetBtn, `${scenario.name}: reset button visible when columns hidden`);
+      await act(async () => resetBtn.click());
+      assert.equal(toggleBtn.textContent?.trim(), "列显示 6/6", scenario.name);
+      assert.ok(getHeaders(env.container).includes(scenario.sourceHeader), scenario.name);
+      assert.ok(getHeaders(env.container).includes("位置"), scenario.name);
+      assert.ok(table.classList.contains("min-w-[780px]"), scenario.name);
+    } finally {
+      api.projects = originalProjects;
+      router.dispose();
+      await env.cleanup();
+    }
+  }
+
+  for (const emptyCase of [
+    { name: "project empty state", scope: "project" as const, route: "/projects/:projectId/findings", entry: "/projects/project-a/findings", baseCols: 5 },
+    { name: "global empty state", scope: "global" as const, route: "/findings", entry: "/findings", baseCols: 4 },
+  ]) {
+    const env = setup();
+    const originalProjects = api.projects;
+    api.projects = async () => [];
+    const router = createMemoryRouter(
+      [{ path: emptyCase.route, element: <FindingsPage scope={emptyCase.scope} /> }],
+      { initialEntries: [emptyCase.entry] },
+    );
+    try {
+      await act(async () => env.root.render(<RouterProvider router={router} />));
+      await act(async () => env.requests[0].pending.resolve(richPage([])));
+
+      const emptyCell = () => env.container.querySelector<HTMLTableCellElement>("table tbody td")!;
+      assert.equal(emptyCell().colSpan, emptyCase.baseCols, `${emptyCase.name}: default colSpan`);
+      await act(async () => getToggleBtn(env.container)!.click());
+      await act(async () => getMenuCheckbox(env.container, "来源").click());
+      assert.equal(emptyCell().colSpan, emptyCase.baseCols + 1, `${emptyCase.name}: colSpan with source`);
+      await act(async () => getResetBtn(env.container)!.click());
+      assert.equal(emptyCell().colSpan, emptyCase.baseCols + 2, `${emptyCase.name}: colSpan after reset all`);
+    } finally {
+      api.projects = originalProjects;
+      router.dispose();
+      await env.cleanup();
+    }
   }
 });
