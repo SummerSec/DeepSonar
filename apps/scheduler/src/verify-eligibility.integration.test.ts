@@ -344,7 +344,8 @@ if (!testDatabaseUrl) {
       assert.equal((await canvasFindingsConverged(sql, lowCanvasId, { projectId })).ok, true);
       assert.equal((await evaluateAnalysisCompleteGate(sql, lowCanvasId)).ok, true);
       const lowReportInput = await buildReportInput(lowCanvasId, sql);
-      assert.equal(lowReportInput.statistics.findings_total, 4);
+      assert.equal(lowReportInput.statistics.findings_total, 2);
+      assert.equal(lowReportInput.statistics.all_findings_total, 4);
       assert.equal(lowReportInput.statistics.confirmed_count, 2);
       assert.equal(lowReportInput.statistics.excluded_count, 2);
       assert.equal(lowReportInput.statistics.needs_human_count, 0);

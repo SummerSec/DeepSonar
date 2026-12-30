@@ -5,6 +5,7 @@ import { sql } from "../../db.js";
 import { isUuid } from "../../project-scope.js";
 import { listProjectReports } from "../../project-reports.js";
 import {
+  buildSarifFromConfirmed,
   createFindingReport,
   getFindingReport,
   getFindingReportById,
@@ -16,6 +17,7 @@ import {
   refreshTaskReport,
   retryReport,
 } from "../../report.js";
+import { hydrateTaskReportInput } from "../../deterministic-finding-report.js";
 
 import { renderOfflineInteractiveReportHtml } from "../../report-openui.js";
 
@@ -86,9 +88,12 @@ export function registerReportRoutes(app: FastifyInstance): void {
       return reply.code(409).send({ error: "finding_not_confirmed", verify_status: finding.verify_status });
     }
     const body = req.body && typeof req.body === "object" && !Array.isArray(req.body)
-      ? (req.body as { llm_polish?: unknown })
+      ? (req.body as { llm_polish?: unknown; include_all?: unknown })
       : {};
-    const result = await createFindingReport(id, true, { llmPolish: body.llm_polish === true });
+    const result = await createFindingReport(id, true, {
+      llmPolish: body.llm_polish === true,
+      includeAll: body.include_all === true,
+    });
     await audit(req, {
       action: "finding.report.create",
       resourceType: "finding",
@@ -135,12 +140,22 @@ export function registerReportRoutes(app: FastifyInstance): void {
 
   app.get("/reports/:id/sarif", async (req, reply) => {
     const { id } = req.params as { id: string };
+    const includeAll = String((req.query as { include_all?: unknown }).include_all ?? "").trim().toLowerCase() === "true";
     const report = await getTaskReportById(id);
     if (!report) return reply.code(404).send({ error: "report not found" });
     if (report.status !== "succeeded" || !report.sarif_uri) {
       return reply.code(409).send({ error: "report not ready", status: report.status });
     }
     try {
+      if (includeAll && report.input_uri) {
+        const inputBuf = await readReportBlob(report.input_uri as string);
+        const input = hydrateTaskReportInput(JSON.parse(inputBuf.toString("utf8")) as Record<string, unknown>);
+        const sarif = JSON.stringify(buildSarifFromConfirmed(input, { includeAll: true }), null, 2);
+        return reply
+          .type("application/sarif+json; charset=utf-8")
+          .header("content-disposition", `attachment; filename="${reportDownloadFilename(id, "sarif")}"`)
+          .send(sarif);
+      }
       const buf = await readReportBlob(report.sarif_uri as string);
       JSON.parse(buf.toString("utf8"));
       return reply

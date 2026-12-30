@@ -5,6 +5,11 @@ import {
 } from "../../finding-state-matrix.js";
 import { globalRules } from "../../core.js";
 import { sql } from "../../db.js";
+import {
+  belowThresholdFindingSql,
+  defaultHumanAttentionFindingSql,
+  dismissedOrArchivedFindingSql,
+} from "../finding-verification/attention-scope.js";
 import { FINDING_SEVERITY_KEYS, FINDING_VERIFY_KEYS, fillCountBuckets } from "../finding-verification/project-findings-summary.js";
 import {
   DASHBOARD_CALENDAR_TIMEZONE,
@@ -70,7 +75,14 @@ export interface DashboardOps {
   generated_at: string;
   calendar_timezone: string;
   query_planes: { snapshot: "current"; throughput: "history" };
-  totals: { projects: number; tasks: number; jobs: number; findings: number };
+  totals: {
+    projects: number;
+    tasks: number;
+    jobs: number;
+    findings: number;
+    below_threshold_findings?: number;
+    excluded_or_archived_findings?: number;
+  };
   findings: {
     severity: DashboardStatusBucket[];
     disposition: DashboardStatusBucket[];
@@ -162,6 +174,8 @@ export function buildDashboardOps(input: {
   findingsSeverity: Iterable<{ key: string; count: number }>;
   findingsDisposition: Iterable<{ key: string; count: number }>;
   findingsVerify: Iterable<{ key: string; count: number }>;
+  belowThresholdFindings?: number;
+  excludedOrArchivedFindings?: number;
   vulnology?: DashboardOpsVulnologySummary;
   coverage: { projects_with_findings: number; tasks_with_findings: number };
   highRisk: readonly DashboardOpsHighRiskItem[];
@@ -220,6 +234,8 @@ export function buildDashboardOps(input: {
       tasks: input.tasks,
       jobs: jobDist.reduce((sum, item) => sum + item.count, 0),
       findings: [...input.findingsVerify].reduce((sum, item) => sum + Math.max(0, Math.floor(item.count || 0)), 0),
+      below_threshold_findings: Math.max(0, Math.trunc(input.belowThresholdFindings ?? 0)),
+      excluded_or_archived_findings: Math.max(0, Math.trunc(input.excludedOrArchivedFindings ?? 0)),
     },
     findings: {
       severity: fillCountBuckets(FINDING_SEVERITY_KEYS, input.findingsSeverity),
@@ -290,6 +306,10 @@ export async function loadDashboardOps(
   now: Date = new Date(),
 ): Promise<DashboardOps> {
   const window = dashboardWindow(now);
+  const rules = await globalRules(sql);
+  const defaultFinding = defaultHumanAttentionFindingSql(rules.minVerifySeverity, "f", "p");
+  const belowThresholdFinding = belowThresholdFindingSql(rules.minVerifySeverity, "f", "p");
+  const dismissedFinding = dismissedOrArchivedFindingSql("f");
   const [
     projectCount,
     taskCount,
@@ -297,6 +317,7 @@ export async function loadDashboardOps(
     severityRows,
     dispositionRows,
     verifyRows,
+    secondaryFindingCounts,
     coverageProjects,
     coverageTasks,
     highRiskRows,
@@ -304,7 +325,6 @@ export async function loadDashboardOps(
     vulnologyRows,
     finishedRows,
     waitingHuman,
-    rules,
   ] = await Promise.all([
     sql<{ count: number }[]>`
       SELECT COUNT(*)::int AS count FROM projects
@@ -317,28 +337,47 @@ export async function loadDashboardOps(
       WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
       GROUP BY status`,
     sql<{ key: string; count: number }[]>`
-      SELECT COALESCE(NULLIF(severity, ''), 'unset') AS key, COUNT(*)::int AS count
-      FROM findings
-      WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
+      SELECT COALESCE(NULLIF(f.severity, ''), 'unset') AS key, COUNT(*)::int AS count
+      FROM findings f
+      JOIN projects p ON p.id = f.project_id
+      WHERE (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
+        AND ${defaultFinding}
       GROUP BY 1`,
     sql<{ key: string; count: number }[]>`
-      SELECT COALESCE(NULLIF(disposition, ''), 'open') AS key, COUNT(*)::int AS count
-      FROM findings
-      WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
+      SELECT COALESCE(NULLIF(f.disposition, ''), 'open') AS key, COUNT(*)::int AS count
+      FROM findings f
+      JOIN projects p ON p.id = f.project_id
+      WHERE (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
+        AND ${defaultFinding}
       GROUP BY 1`,
     sql<{ key: string; count: number }[]>`
-      SELECT COALESCE(NULLIF(verify_status, ''), 'pending') AS key, COUNT(*)::int AS count
-      FROM findings
-      WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
+      SELECT COALESCE(NULLIF(f.verify_status, ''), 'pending') AS key, COUNT(*)::int AS count
+      FROM findings f
+      JOIN projects p ON p.id = f.project_id
+      WHERE (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
+        AND ${defaultFinding}
       GROUP BY 1`,
+    sql<{ below_threshold_findings: number; excluded_or_archived_findings: number }[]>`
+      SELECT
+        COUNT(*) FILTER (WHERE ${belowThresholdFinding})::int AS below_threshold_findings,
+        COUNT(*) FILTER (WHERE ${dismissedFinding})::int AS excluded_or_archived_findings
+      FROM findings f
+      JOIN projects p ON p.id = f.project_id
+      WHERE (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)`,
     sql<{ count: number }[]>`
-      SELECT COUNT(DISTINCT project_id)::int AS count FROM findings
-      WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)`,
+      SELECT COUNT(DISTINCT f.project_id)::int AS count
+      FROM findings f
+      JOIN projects p ON p.id = f.project_id
+      WHERE (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
+        AND ${defaultFinding}`,
     sql<{ count: number }[]>`
       SELECT COUNT(DISTINCT j.canvas_id)::int AS count
-      FROM findings f JOIN jobs j ON j.id = f.job_id
+      FROM findings f
+      JOIN projects p ON p.id = f.project_id
+      JOIN jobs j ON j.id = f.job_id
       WHERE j.canvas_id IS NOT NULL
-        AND (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)`,
+        AND (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
+        AND ${defaultFinding}`,
     sql<Record<string, unknown>[]>`
       SELECT f.id, f.title, f.severity, f.verify_status, f.disposition, f.created_at,
              f.project_id, p.name AS project_name, j.canvas_id
@@ -348,13 +387,17 @@ export async function loadDashboardOps(
       WHERE f.severity = ANY(${HIGH_RISK_SEVERITIES as unknown as string[]})
         AND COALESCE(f.disposition, 'open') IN ('open', 'accepted', 'human_reproducing')
         AND (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
+        AND ${defaultFinding}
       ORDER BY f.created_at DESC, f.id DESC
       LIMIT ${OPS_HIGH_RISK_LIMIT}`,
     sql<{ count: number }[]>`
-      SELECT COUNT(*)::int AS count FROM findings
-      WHERE severity = ANY(${HIGH_RISK_SEVERITIES as unknown as string[]})
-        AND COALESCE(disposition, 'open') IN ('open', 'accepted', 'human_reproducing')
-        AND (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)`,
+      SELECT COUNT(*)::int AS count
+      FROM findings f
+      JOIN projects p ON p.id = f.project_id
+      WHERE f.severity = ANY(${HIGH_RISK_SEVERITIES as unknown as string[]})
+        AND COALESCE(f.disposition, 'open') IN ('open', 'accepted', 'human_reproducing')
+        AND (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
+        AND ${defaultFinding}`,
     sql<{
       total: number;
       proved: number;
@@ -366,27 +409,29 @@ export async function loadDashboardOps(
     }[]>`
       SELECT
         COUNT(*)::int AS total,
-        COUNT(*) FILTER (WHERE raw_json->'verification_state'->'vulnology'->>'status' = 'proved')::int AS proved,
-        COUNT(*) FILTER (WHERE raw_json->'verification_state'->'vulnology'->>'status' = 'rejected')::int AS rejected,
-        COUNT(*) FILTER (WHERE raw_json->'verification_state'->'vulnology'->>'status' = 'deduction_only')::int AS deduction_only,
-        COUNT(*) FILTER (WHERE raw_json->'verification_state'->'vulnology'->>'status' = 'unavailable')::int AS unavailable,
+        COUNT(*) FILTER (WHERE f.raw_json->'verification_state'->'vulnology'->>'status' = 'proved')::int AS proved,
+        COUNT(*) FILTER (WHERE f.raw_json->'verification_state'->'vulnology'->>'status' = 'rejected')::int AS rejected,
+        COUNT(*) FILTER (WHERE f.raw_json->'verification_state'->'vulnology'->>'status' = 'deduction_only')::int AS deduction_only,
+        COUNT(*) FILTER (WHERE f.raw_json->'verification_state'->'vulnology'->>'status' = 'unavailable')::int AS unavailable,
         COUNT(*) FILTER (
           WHERE CASE
-            WHEN jsonb_typeof(raw_json->'verification_state'->'vulnology'->'would_block') = 'boolean'
-              THEN (raw_json->'verification_state'->'vulnology'->>'would_block')::boolean
+            WHEN jsonb_typeof(f.raw_json->'verification_state'->'vulnology'->'would_block') = 'boolean'
+              THEN (f.raw_json->'verification_state'->'vulnology'->>'would_block')::boolean
             ELSE false
           END
         )::int AS would_block,
         COUNT(*) FILTER (
           WHERE CASE
-            WHEN jsonb_typeof(raw_json->'verification_state'->'vulnology'->'blocking') = 'boolean'
-              THEN (raw_json->'verification_state'->'vulnology'->>'blocking')::boolean
+            WHEN jsonb_typeof(f.raw_json->'verification_state'->'vulnology'->'blocking') = 'boolean'
+              THEN (f.raw_json->'verification_state'->'vulnology'->>'blocking')::boolean
             ELSE false
           END
         )::int AS blocking
-      FROM findings
-      WHERE jsonb_typeof(raw_json->'verification_state'->'vulnology') = 'object'
-        AND (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)`,
+      FROM findings f
+      JOIN projects p ON p.id = f.project_id
+      WHERE jsonb_typeof(f.raw_json->'verification_state'->'vulnology') = 'object'
+        AND (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
+        AND ${defaultFinding}`,
     sql<Record<string, unknown>[]>`
       SELECT type, status, started_at, finished_at, error
       FROM jobs
@@ -399,7 +444,6 @@ export async function loadDashboardOps(
       SELECT COUNT(*)::int AS count FROM jobs
       WHERE status = 'waiting_human'
         AND (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)`,
-    globalRules(sql),
   ]);
 
   return buildDashboardOps({
@@ -410,6 +454,8 @@ export async function loadDashboardOps(
     findingsSeverity: severityRows.map((row) => ({ key: asText(row.key), count: asCount(row.count) })),
     findingsDisposition: dispositionRows.map((row) => ({ key: asText(row.key), count: asCount(row.count) })),
     findingsVerify: verifyRows.map((row) => ({ key: asText(row.key), count: asCount(row.count) })),
+    belowThresholdFindings: asCount(secondaryFindingCounts[0]?.below_threshold_findings),
+    excludedOrArchivedFindings: asCount(secondaryFindingCounts[0]?.excluded_or_archived_findings),
     coverage: {
       projects_with_findings: asCount(coverageProjects[0]?.count),
       tasks_with_findings: asCount(coverageTasks[0]?.count),

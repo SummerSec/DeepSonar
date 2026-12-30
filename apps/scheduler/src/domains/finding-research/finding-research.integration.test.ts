@@ -469,18 +469,22 @@ if (!testDatabaseUrl) {
 
       const summaryAfterNew = await app.inject({
         method: "GET",
-        url: `/projects/${p29ProjectId}/findings/summary`,
+        url: `/projects/${p29ProjectId}/findings/summary?attention_scope=all`,
       });
       assert.equal(summaryAfterNew.statusCode, 200);
       const summaryAfterBody = summaryAfterNew.json() as {
         total: number;
         project_total: number;
+        project_all_total: number;
+        below_threshold_count: number;
         distinct_by_fingerprint: number;
         distinct_by_cluster: number;
         canvases: Array<{ id: string; count: number }>;
       };
-      assert.equal(summaryAfterBody.total, 5, "原始记录数必须保持 5 条");
-      assert.equal(summaryAfterBody.project_total, 5);
+      assert.equal(summaryAfterBody.total, 5, "attention_scope=all 下原始记录数必须保持 5 条");
+      assert.equal(summaryAfterBody.project_total, 4, "默认活跃口径项目总量应排除 low 记录");
+      assert.equal(summaryAfterBody.below_threshold_count, 1, "low 记录应计入 below_threshold_count");
+      assert.equal(summaryAfterBody.project_all_total, 5);
       assert.equal(summaryAfterBody.distinct_by_fingerprint, 5, "5 条不同 fingerprint 保持 5");
       assert.equal(summaryAfterBody.distinct_by_cluster, 4, "5 条合并 1 组后独立聚类口径应为 4");
       const canvasCounts = Object.fromEntries(summaryAfterBody.canvases.map((c) => [c.id, c.count]));
@@ -488,18 +492,38 @@ if (!testDatabaseUrl) {
       assert.equal(canvasCounts[canvasHist2], 1);
       assert.equal(canvasCounts[canvasNew], 3);
 
+      const summaryAfterActive = await app.inject({
+        method: "GET",
+        url: `/projects/${p29ProjectId}/findings/summary`,
+      });
+      assert.equal(summaryAfterActive.statusCode, 200);
+      const summaryActiveBody = summaryAfterActive.json() as {
+        total: number;
+        project_total: number;
+        project_all_total: number;
+        below_threshold_count: number;
+        distinct_by_cluster: number;
+      };
+      assert.equal(summaryActiveBody.total, 4, "默认活跃口径应排除 low 记录");
+      assert.equal(summaryActiveBody.project_total, 4);
+      assert.equal(summaryActiveBody.below_threshold_count, 1);
+      assert.equal(summaryActiveBody.project_all_total, 5);
+      assert.equal(summaryActiveBody.distinct_by_cluster, 3);
+
       const summaryCanvasNew = await app.inject({
         method: "GET",
-        url: `/projects/${p29ProjectId}/findings/summary?canvas_id=${canvasNew}`,
+        url: `/projects/${p29ProjectId}/findings/summary?canvas_id=${canvasNew}&attention_scope=all`,
       });
       assert.equal(summaryCanvasNew.statusCode, 200);
       const summaryCanvasNewBody = summaryCanvasNew.json() as {
         total: number;
         project_total: number;
+        project_all_total: number;
         distinct_by_cluster: number;
       };
       assert.equal(summaryCanvasNewBody.total, 3);
-      assert.equal(summaryCanvasNewBody.project_total, 5);
+      assert.equal(summaryCanvasNewBody.project_total, 4);
+      assert.equal(summaryCanvasNewBody.project_all_total, 5);
       assert.equal(summaryCanvasNewBody.distinct_by_cluster, 3);
 
       // 4) 再次通过常规报告入口重跑新画布：历史与增量成员均保持不变
@@ -743,7 +767,7 @@ if (!testDatabaseUrl) {
       assert.equal(remainingClusters.length, 4, "无冲突合并后孤立旧 cluster 必须清理干净，且冲突对原 cluster 必须保留");
       const summaryAfterRecluster = await app.inject({
         method: "GET",
-        url: `/projects/${p1725}/findings/summary`,
+        url: `/projects/${p1725}/findings/summary?attention_scope=all`,
       });
       assert.equal(summaryAfterRecluster.statusCode, 200);
       assert.equal((summaryAfterRecluster.json() as { distinct_by_cluster: number }).distinct_by_cluster, 4);

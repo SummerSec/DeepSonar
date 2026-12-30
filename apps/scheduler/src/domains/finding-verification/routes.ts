@@ -27,6 +27,7 @@ import { isUuid } from "../../project-scope.js";
 import { decodeCursor, encodeCursor, page, pageLimit, QueryParameterError, CursorError, cursorErrorHttpStatus } from "../../pagination.js";
 import { createVerifyRound, markFindingNeedsHuman } from "../../verify.js";
 import { findingQueryPredicate, parseFindingQuery } from "./finding-query.js";
+import { effectiveGlobalMinVerifySeverity } from "./attention-scope.js";
 import { loadProjectFindingsSummary } from "./project-findings-summary.js";
 import { projectFindingResearch } from "../finding-research/index.js";
 import { createSqlJobLifecycleApplication } from "../job-lifecycle/index.js";
@@ -93,6 +94,7 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
       return reply.code(400).send({ error: "invalid findings cursor", error_code: "INVALID_CURSOR" });
     }
     const limit = paginated ? pageLimit(q.limit) : FINDINGS_LIST_WINDOW;
+    const globalMinSeverity = await effectiveGlobalMinVerifySeverity(sql);
     const rows = await sql`
       SELECT f.id, f.project_id, f.job_id, f.node_id, f.fingerprint, f.title, f.severity,
              f.profile, f.category, f.tags_json, f.evidence_refs_json, f.scoring_json,
@@ -114,7 +116,7 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
       JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
       JOIN canvases c ON c.id = j.canvas_id AND c.project_id = f.project_id
       LEFT JOIN finding_research r ON r.finding_id = f.id
-      WHERE ${findingQueryPredicate(filters)}
+      WHERE ${findingQueryPredicate(filters, { globalMinSeverity })}
         AND (${cursor?.created_at ?? null}::text::timestamptz IS NULL
           OR f.created_at < ${cursor?.created_at ?? null}::text::timestamptz
           OR (f.created_at = ${cursor?.created_at ?? null}::text::timestamptz AND f.id < ${cursor?.id ?? null}::uuid))

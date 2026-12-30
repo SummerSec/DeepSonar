@@ -393,7 +393,7 @@ export function parseAddedLinesByFile(diffText) {
   let currentFile = null;
   for (const line of diffText.split(/\r?\n/u)) {
     if (line.startsWith("+++ b/")) {
-      currentFile = line.slice(6);
+      currentFile = line.slice(6).replace(/\t$/u, "");
       if (!byFile.has(currentFile)) byFile.set(currentFile, []);
       continue;
     }

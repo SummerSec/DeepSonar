@@ -87,18 +87,18 @@ test("#648 verify/report empty platform_tools_json expands to strict allowlist o
   assert.ok(audit.length > VERIFY_REPORT_PLATFORM_TOOLS.length);
 });
 
-test("#648 schema seed documents verify terminals and report five sections", () => {
+test("#648 schema seed documents verify terminals and report three main sections with appendix", () => {
   assert.match(allBuiltinPrompts, /outcome=supports.*confirmed|supports` 且门禁通过/);
   assert.match(allBuiltinPrompts, /outcome=refutes.*refuted|全量 `outcome=refutes`/);
   assert.match(allBuiltinPrompts, /inconclusive/);
   assert.match(allBuiltinPrompts, /可修复的证据不足/);
   assert.doesNotMatch(allBuiltinPrompts, /否定结论走 rework/);
-  assert.match(allBuiltinPrompts, /固定五类章节/);
-  assert.match(allBuiltinPrompts, /已确认/);
-  assert.match(allBuiltinPrompts, /已排除/);
+  assert.match(allBuiltinPrompts, /达标活跃三类主章节/);
+  assert.match(allBuiltinPrompts, /已确认问题/);
   assert.match(allBuiltinPrompts, /未证实/);
-  assert.match(allBuiltinPrompts, /待人工确认/);
-  assert.match(allBuiltinPrompts, /未自动验证/);
+  assert.match(allBuiltinPrompts, /待人工确认 \/ 验证限制/);
+  assert.match(allBuiltinPrompts, /## 附录：未展开记录汇总/);
+  assert.match(allBuiltinPrompts, /minVerifySeverity/);
   assert.match(allBuiltinPrompts, /禁止访问 Scheduler 管理 API/);
   assert.match(allBuiltinPrompts, /结果仅允许通过本 Job 的受治理平台工具提交/);
   assert.doesNotMatch(allBuiltinPrompts, /行号等细节可以后补/);

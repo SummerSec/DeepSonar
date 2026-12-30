@@ -20,7 +20,15 @@ import {
   maybeTriggerHub,
   patchCanvasConvergence,
   resolveAgentSnapshotForJob,
+  rulesForProject,
 } from "./core.js";
+import {
+  formatReportSecondarySummarySuffix,
+  partitionReportFindings,
+  renderTaskReportAppendix,
+  stripUntrustedTaskReportAppendix,
+} from "./report-attention-buckets.js";
+import { isDismissedOrArchivedFinding, meetsMinVerifySeverity } from "@deepsonar/shared-types";
 import { defaultSharedAssetDeliveryQuotas, recordSnapshotSharedAssets, resolveExplicitReportSourceContext } from "./domains/shared-assets/index.js";
 import { freezeAgentSnapshotNetworkPolicy } from "./domains/role-runtime-snapshot/index.js";
 import { runFindingResearchBestEffort } from "./domains/finding-research/index.js";
@@ -121,6 +129,7 @@ export interface ReportInputFinding {
   location: string | null;
   summary: string | null;
   verify_status: string;
+  disposition?: string;
   final_verification_round: Record<string, unknown> | null;
   review_evidence: unknown[];
   test_evidence: unknown[];
@@ -142,6 +151,7 @@ export interface ReportInput {
     goal: string;
     project_id: string;
     kind: "standard" | "compose";
+    min_verify_severity?: string;
     effective_finding_protocol: Record<string, unknown> | null;
   };
   statistics: {
@@ -151,6 +161,8 @@ export interface ReportInput {
     refuted_count: number;
     inconclusive_count: number;
     excluded_count: number;
+    excluded_or_archived_count?: number;
+    all_findings_total?: number;
     confirmed_by_severity: Record<string, number>;
   };
   findings: ReportInputFinding[];
@@ -159,6 +171,7 @@ export interface ReportInput {
   refuted_findings: ReportInputFinding[];
   inconclusive_findings: ReportInputFinding[];
   excluded_findings: ReportInputFinding[];
+  excluded_or_archived_findings?: ReportInputFinding[];
   seed_findings: Array<{
     title: string;
     severity: string | null;
@@ -399,13 +412,14 @@ export async function buildReportInput(canvasId: string, db: typeof sql = sql): 
   const findings = await db`
     SELECT f.id, f.title, f.severity, f.profile, f.category, f.tags_json,
            f.evidence_refs_json, f.scoring_json, f.location, f.summary,
-           f.verify_status, f.raw_json, f.job_id, f.node_id
+           f.verify_status, f.disposition, f.raw_json, f.job_id, f.node_id
     FROM findings f
     JOIN jobs j ON j.id = f.job_id
     WHERE j.canvas_id = ${canvasId}
     ORDER BY
       CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
       f.created_at`;
+  const projectRules = await rulesForProject(db, String(canvas.project_id));
 
   const items: ReportInputFinding[] = [];
   for (const f of findings) {
@@ -446,6 +460,7 @@ export async function buildReportInput(canvasId: string, db: typeof sql = sql): 
       summary: (f.summary as string) ?? null,
       quantities: parseDeclaredQuantities((raw as { quantities?: unknown }).quantities),
       verify_status: f.verify_status as string,
+      disposition: String(f.disposition ?? "open"),
       final_verification_round: round
         ? {
             attempt: round.attempt,
@@ -464,11 +479,8 @@ export async function buildReportInput(canvasId: string, db: typeof sql = sql): 
     });
   }
 
-  const confirmed = items.filter((i) => i.verify_status === "confirmed");
-  const needsHuman = items.filter((i) => i.verify_status === "needs_human");
-  const refuted = items.filter((i) => i.verify_status === "refuted");
-  const inconclusive = items.filter((i) => i.verify_status === "inconclusive");
-  const excluded = items.filter((i) => i.verification_policy?.eligibility === "below_min_verify_severity");
+  const partitioned = partitionReportFindings(items, projectRules.minVerifySeverity);
+  const { confirmed, needsHuman, refuted, inconclusive, excluded, excludedOrArchived } = partitioned;
   const bySev: Record<string, number> = {};
   for (const c of confirmed) {
     const severity = c.severity ?? "unscored";
@@ -483,16 +495,19 @@ export async function buildReportInput(canvasId: string, db: typeof sql = sql): 
       goal: String(target.goal ?? canvas.title ?? ""),
       project_id: canvas.project_id as string,
       kind: target.kind === "compose" ? "compose" : "standard",
+      min_verify_severity: projectRules.minVerifySeverity,
       effective_finding_protocol:
         (target.effective_finding_protocol as Record<string, unknown> | undefined) ?? null,
     },
     statistics: {
-      findings_total: items.length,
+      findings_total: confirmed.length + needsHuman.length + inconclusive.length,
       confirmed_count: confirmed.length,
       needs_human_count: needsHuman.length,
       refuted_count: refuted.length,
       inconclusive_count: inconclusive.length,
       excluded_count: excluded.length,
+      excluded_or_archived_count: excludedOrArchived.length,
+      all_findings_total: items.length,
       confirmed_by_severity: bySev,
     },
     findings: items,
@@ -501,11 +516,13 @@ export async function buildReportInput(canvasId: string, db: typeof sql = sql): 
     refuted_findings: refuted,
     inconclusive_findings: inconclusive,
     excluded_findings: excluded,
+    excluded_or_archived_findings: excludedOrArchived,
     seed_findings: reportSeedFindings,
     plan_gaps: await loadPlanGapReport(db, canvasId, String(canvas.project_id)),
     scope_and_coverage: {
       goal: String(target.goal ?? ""),
       task_kind: target.kind === "compose" ? "compose" : "standard",
+      min_verify_severity: projectRules.minVerifySeverity,
       seed_count: seedFindings.length,
       network_policy: target.network_policy ?? null,
       effective_finding_protocol: target.effective_finding_protocol ?? null,
@@ -646,8 +663,14 @@ export async function buildFindingReportInput(
 }
 
 /** SARIF 2.1.0: unassessed legacy inputs retain technical results; explicit goals require independent outcome review. */
-export function buildSarifFromConfirmed(input: ReportInput): object {
-  const exportable = input.task_outcome && input.task_outcome.mode !== "unassessed" ? [] : input.confirmed_findings;
+export function buildSarifFromConfirmed(
+  input: ReportInput,
+  opts: { includeAll?: boolean } = {},
+): object {
+  const candidates = opts.includeAll
+    ? input.findings.filter((f) => f.verify_status === "confirmed")
+    : input.confirmed_findings;
+  const exportable = input.task_outcome && input.task_outcome.mode !== "unassessed" ? [] : candidates;
   const results = exportable.map((f) => ({
     ruleId: f.id,
     level: f.severity === "critical" || f.severity === "high" ? "error" : "warning",
@@ -715,12 +738,13 @@ export function buildSarifFromConfirmed(input: ReportInput): object {
  */
 function platformResultSummary(input: ReportInput): string {
   const s = input.statistics;
+  const suffix = formatReportSecondarySummarySuffix(s);
   return [
     "## 结论（调度器生成）",
     "",
-    `- 本次共 ${s.findings_total} 条 Finding：已确认 ${s.confirmed_count}，已排除 ${s.refuted_count}，未证实 ${s.inconclusive_count}，待人工 ${s.needs_human_count}，因严重度策略未自动验证 ${s.excluded_count}。`,
+    `- 本次达标活跃 Finding 共 ${s.findings_total} 条：已确认 ${s.confirmed_count}，未证实 ${s.inconclusive_count}，待人工 ${s.needs_human_count}。${suffix}`,
     s.confirmed_count === 0
-      ? "- 本次未形成已确认漏洞：这只表示自动验证范围内没有 confirmed 结论，不代表系统安全。"
+      ? "- 本次未形成已确认漏洞：这只表示达标自动验证范围内没有 confirmed 结论，不代表系统安全。"
       : "- 已确认漏洞的编号、位置与证据链见下文的已确认清单与 Finding 详情。",
     "- 任务是否达标不由模型自述决定：目标达成口径以任务结果投影为准，未生成时记为未知（unknown）。",
     s.needs_human_count > 0
@@ -746,7 +770,7 @@ function defaultMarkdown(input: ReportInput): string {
   lines.push("## 执行摘要");
   lines.push("");
   lines.push(
-    `本次共发现 **${input.statistics.findings_total}** 条 Finding：已确认 **${input.statistics.confirmed_count}**，已排除 **${input.statistics.refuted_count}**，未证实 **${input.statistics.inconclusive_count}**，待人工 **${input.statistics.needs_human_count}**，因严重度策略未自动验证 **${input.statistics.excluded_count}**。`,
+    `本次达标活跃 Finding 共 **${input.statistics.findings_total}** 条：已确认 **${input.statistics.confirmed_count}**，未证实 **${input.statistics.inconclusive_count}**，待人工 **${input.statistics.needs_human_count}**。${formatReportSecondarySummarySuffix(input.statistics)}`,
   );
   if (input.statistics.confirmed_count === 0) {
     lines.push("");
@@ -777,32 +801,11 @@ function defaultMarkdown(input: ReportInput): string {
       }
     }
   }
-  lines.push("## 已排除");
-  lines.push("");
-  if (input.refuted_findings.length === 0) {
-    lines.push("_无_");
-  } else {
-    lines.push("以下 Finding 已被匹配修订的结构化否定证据推翻；这不等于人工误报处置。");
-    lines.push("");
-    for (const f of input.refuted_findings) {
-      lines.push(`### [${f.severity ?? "未评分"}] ${f.title}`);
-      lines.push(`- Finding ID：${f.id}`);
-      lines.push("");
-      lines.push(`- Profile：${f.profile}`);
-      if (f.location) lines.push(`- 位置：\`${f.location}\``);
-      if (f.summary) lines.push(`- 摘要：${f.summary}`);
-      const err = f.final_verification_round?.error ?? f.final_verification_round?.summary;
-      if (err) lines.push(`- 收口：${err}`);
-      lines.push("");
-    }
-  }
   lines.push("## 未证实");
   lines.push("");
   if (input.inconclusive_findings.length === 0) {
     lines.push("_无_");
   } else {
-    lines.push("以下 Finding 证据不足但已终止；语义是未证实，不是已排除，也不等于待人工。");
-    lines.push("");
     for (const f of input.inconclusive_findings) {
       lines.push(`### [${f.severity ?? "未评分"}] ${f.title}`);
       lines.push(`- Finding ID：${f.id}`);
@@ -833,24 +836,8 @@ function defaultMarkdown(input: ReportInput): string {
       lines.push("");
     }
   }
-  lines.push("## 未自动验证（严重度策略）");
   lines.push("");
-  if (input.excluded_findings.length === 0) {
-    lines.push("_无_");
-  } else {
-    lines.push("以下 Finding 明确低于任务的自动验证阈值；它们未占用 Verify 资源，也不等于误报或待人工结论。");
-    lines.push("");
-    for (const f of input.excluded_findings) {
-      lines.push(`### [${f.severity ?? "未评分"}] ${f.title}`);
-      lines.push(`- Finding ID：${f.id}`);
-      lines.push("");
-      lines.push(`- Profile：${f.profile}`);
-      lines.push(`- 自动验证阈值：${f.verification_policy?.min_verify_severity ?? "未知"}`);
-      if (f.location) lines.push(`- 位置：\`${f.location}\``);
-      if (f.summary) lines.push(`- 摘要：${f.summary}`);
-      lines.push("");
-    }
-  }
+  lines.push(...renderTaskReportAppendix(input));
   const factQuantities = (input.facts ?? []).filter(
     (fact) => factQuantityParticipatesInGate(fact.verification_status) && fact.quantities.length > 0,
   );
@@ -926,8 +913,10 @@ export function finalizeTaskReportMarkdown(
   }
   // 模型正文存活时可信区为空：补一段简短的平台结论与下一步，保证「结论先于依据」。
   if (trusted.length === 0) trusted = platformResultSummary(input);
+  const appendix = usedDefault === null ? renderTaskReportAppendix(input).join("\n").trim() : "";
+  if (appendix.length > 0) untrusted = stripUntrustedTaskReportAppendix(untrusted);
   // #1256：本轮使用的项目知识以精确版本冻结在可信区，随报告一起下载。
-  trusted = [trusted, renderKnowledgeRefsSection(input.knowledge_summary), reportCitationSection(deliveredCitations(citations, usedDefault))].filter((part) => part.length > 0).join("\n\n");
+  trusted = [trusted, appendix, renderKnowledgeRefsSection(input.knowledge_summary), reportCitationSection(deliveredCitations(citations, usedDefault))].filter((part) => part.length > 0).join("\n\n");
   const markdown = withPlanGapReport({ trusted, untrusted }, input.plan_gaps);
   return { markdown, numeric, coverageOk, usedDefault };
 }
@@ -997,7 +986,7 @@ export interface FindingReportDispatchResult {
 export async function maybeDispatchFindingReport(
   tx: Tx,
   findingId: string,
-  opts: { force?: boolean; llmPolish?: boolean } = {},
+  opts: { force?: boolean; llmPolish?: boolean; includeAll?: boolean } = {},
 ): Promise<FindingReportDispatchResult> {
   const [candidate] = await tx`
     SELECT j.canvas_id FROM findings f JOIN jobs j ON j.id = f.job_id WHERE f.id = ${findingId}`;
@@ -1006,13 +995,25 @@ export async function maybeDispatchFindingReport(
   const [canvas] = await tx`SELECT id FROM canvases WHERE id = ${candidate.canvas_id as string} FOR UPDATE`;
   if (!canvas) return { dispatched: false, reason: "no_canvas" };
   const [finding] = await tx`
-    SELECT f.id, f.project_id, f.verify_status, j.canvas_id
+    SELECT f.id, f.project_id, f.severity, f.verify_status, f.disposition, j.canvas_id
     FROM findings f
     JOIN jobs j ON j.id = f.job_id
     WHERE f.id = ${findingId}
     FOR UPDATE OF f`;
   if (!finding) return { dispatched: false, reason: "no_finding" };
   if (finding.verify_status !== "confirmed") return { dispatched: false, reason: "not_confirmed" };
+  if (!opts.includeAll) {
+    if (isDismissedOrArchivedFinding({
+      verify_status: String(finding.verify_status),
+      disposition: String(finding.disposition ?? "open"),
+    })) {
+      return { dispatched: false, reason: "finding_excluded_or_archived" };
+    }
+    const rules = await rulesForProject(tx as unknown as typeof sql, String(finding.project_id));
+    if (!meetsMinVerifySeverity(finding.severity as string | null, rules.minVerifySeverity)) {
+      return { dispatched: false, reason: "below_min_verify_severity" };
+    }
+  }
   if (!finding.canvas_id) return { dispatched: false, reason: "no_canvas" };
   if (finding.canvas_id !== candidate.canvas_id) throw new Error("finding Report Canvas changed");
 
@@ -1889,10 +1890,14 @@ export async function getFindingReportById(id: string) {
 export async function createFindingReport(
   findingId: string,
   force = true,
-  opts: { llmPolish?: boolean } = {},
+  opts: { llmPolish?: boolean; includeAll?: boolean } = {},
 ): Promise<FindingReportDispatchResult> {
   return sql.begin(async (txRaw) =>
-    maybeDispatchFindingReport(txRaw as unknown as Tx, findingId, { force, llmPolish: opts.llmPolish })
+    maybeDispatchFindingReport(txRaw as unknown as Tx, findingId, {
+      force,
+      llmPolish: opts.llmPolish,
+      includeAll: opts.includeAll,
+    })
   );
 }
 

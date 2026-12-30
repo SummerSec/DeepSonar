@@ -239,3 +239,72 @@ test("renderOfflineInteractiveReportHtml escapes script tags and uses zero exter
   assert.match(html, /data-tab="md"/);
   assert.match(html, /data-tab="openui"/);
 });
+
+test("task OpenUI renders collapsed appendix tables with secondary IDs and offline HTML reachability", () => {
+  const withDismissed: ReportInput = {
+    ...SAMPLE_TASK_INPUT,
+    excluded_or_archived_findings: [
+      {
+        id: "f-fp-2",
+        title: "已确认误报接口",
+        severity: "medium",
+        profile: "web",
+        category: "auth",
+        tags: [],
+        evidence_refs: [],
+        scoring: null,
+        location: "POST /api/login",
+        summary: "人工确认误报。",
+        verify_status: "refuted",
+        disposition: "rejected_fp",
+        final_verification_round: null,
+        review_evidence: [],
+        test_evidence: [],
+        limitations: [],
+        verification_policy: null,
+      },
+    ],
+    statistics: {
+      ...SAMPLE_TASK_INPUT.statistics,
+      excluded_count: 1,
+      excluded_or_archived_count: 1,
+    },
+  };
+  const src = buildDeterministicTaskReportOpenUI(withDismissed);
+  assert.deepEqual(validateOpenUIReportSource(src), { ok: true, rootName: "ReportDocument" });
+  assert.match(src, /appendixSec = Section\("附录：未展开记录汇总", "2 项", false, \[belowTbl, dismissedTbl\]\)/);
+  assert.match(src, /f-low-1/);
+  assert.match(src, /f-fp-2/);
+  assert.doesNotMatch(src, /详见文末附录/);
+
+  const html = renderOfflineInteractiveReportHtml({
+    reportId: "rep-appendix",
+    title: "附录可达性测试",
+    version: 1,
+    generatedAt: "2026-12-30T10:00:00Z",
+    markdown: "# 报告",
+    openuiSource: src,
+    markdownSha256: "a".repeat(64),
+    openuiSha256: "b".repeat(64),
+  });
+  assert.match(html, /f-low-1/);
+  assert.match(html, /f-fp-2/);
+
+  // 超大次级清单触发字节/条数截断保护并保持校验通过
+  const manyLow = Array.from({ length: 120 }, (_, i) => ({
+    ...SAMPLE_TASK_INPUT.excluded_findings[0]!,
+    id: `f-low-bulk-${i + 1}`,
+    title: `批量低危原语 ${i + 1} ${"说明".repeat(30)}`,
+  }));
+  const bulkSrc = buildDeterministicTaskReportOpenUI({
+    ...withDismissed,
+    excluded_findings: manyLow,
+    statistics: {
+      ...withDismissed.statistics,
+      excluded_count: manyLow.length,
+    },
+  });
+  assert.deepEqual(validateOpenUIReportSource(bulkSrc), { ok: true, rootName: "ReportDocument" });
+  assert.ok(Buffer.byteLength(bulkSrc, "utf8") <= 32_768);
+  assert.match(bulkSrc, /appendixTruncated = Callout\("info", "附录清单已按体积截断"/);
+});

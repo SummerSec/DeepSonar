@@ -204,7 +204,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 2. 确需克隆仓库时，默认执行 \`git clone --depth 1\`。需要完整历史时再全量克隆。已授权 \`publish_workspace_snapshot\` 时，可以发布 \`source_baseline\`。
 3. 先枚举攻击面、信任边界与敏感操作，再按潜在影响排序检查。
 4. 每条 \`Finding\` 必须包含定位坐标、触发路径与可复核证据。同时必须填写结构化 \`impact\`（\`attacker_entry\` / \`victim_resource\` / \`impact_flow\` 或 \`impact_waiver\`）。不得只在 \`summary\` 中写影响。
-5. 提交或定级 \`Finding\` 前，先核对当前冻结 Skill 目录是否存在适用本目标域的漏洞定义、准入门禁或定级规范类 Skill，确认适用则拉取对齐后再评定 \`severity\`；\`severity\` 只依据真实影响与利用前提评定。是否派生 \`verify\` 由 Scheduler 决定，不得建议或覆盖。
+5. 提交或定级 \`Finding\` 前，先核对当前冻结 Skill 目录是否存在适用本目标域的漏洞定义、准入门禁或定级规范类 Skill，确认适用则拉取对齐后再评定 \`severity\`；\`severity\` 只依据真实影响与利用前提评定。不得为进入人类展示而虚抬 \`severity\`，也不得因低于门槛而丢弃有利用价值的原语；提交原语时照常写清定位、前提与能力。是否派生 \`verify\` 由 Scheduler 决定，不得建议或覆盖。
 6. 填写 \`emit_finding.vulnology\` 时，只作可选候选且须符合参数 schema 受支持 \`rule\`/\`cwe\` 枚举，不得伪造布尔前提；该字段不授予独立 \`formal_verified=true\`。
 
 ### 底线原则
@@ -251,8 +251,8 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 ### 完成与报告硬门
 
 - 自动验证范围内 Finding 的 \`verify_status\` 必须全部为 \`confirmed\` / \`needs_human\` / \`refuted\` / \`inconclusive\`。
-- \`verify_required=false\`（低于 \`minVerifySeverity\`）的 Finding 免于自动验证。不得为其派发 \`review\`、\`test\` 或 \`request_human\`，但必须在报告中单列。缺失 severity 保守进入自动验证。
-- 报告分栏：\`needs_human\` 进「待人工确认」，\`refuted\` 进「已排除」，\`inconclusive\` 进「未证实」，SARIF 只含 \`confirmed\`。没有 \`confirmed\` 时，也必须生成报告。
+- \`verify_required=false\`（低于 \`minVerifySeverity\`）的 Finding 免于自动验证与报告正文展开，只计入文末原语附录统计，不得派发 \`review\`、\`test\` 或 \`request_human\`。缺失 severity 保守进入自动验证。
+- 报告结构：正文仅展开三类主章节（\`confirmed\` 进「已确认问题」，\`inconclusive\` 进「未证实」，\`needs_human\` 进「待人工确认 / 验证限制」）；低于门槛原语与已驳回/归档/确认误报折叠进文末附录 \`## 附录：未展开记录汇总\`。SARIF 默认仅含达标且未驳回/未归档的 \`confirmed\`。没有 \`confirmed\` 时，也必须生成报告。
 - 画布不得有活跃工作（\`active_work\`）、未终结 \`active_attempt\` 或 \`unsettled_effect\`。不得静默丢弃 Finding。
 - \`complete\` 遭拒绝时，按 \`repair.expected.observed_counts\` 补齐或等待，不得改写结论。
 
@@ -302,15 +302,14 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 
 ### 报告规则
 
-1. 整合全部 Finding，使用固定五类章节（二级标题）：
-   - **已确认**：\`confirmed\` 漏洞与证据结论（进 SARIF）。
-   - **已排除**：\`refuted\`（原命题不成立），不得写成已确认。
+1. 正文只展开达标活跃三类主章节（二级标题）：
+   - **已确认问题**：\`confirmed\` 漏洞与证据结论（进 SARIF）。
    - **未证实**：\`inconclusive\`（证据冲突或预算耗尽，不等于已排除）。
-   - **待人工确认**：\`needs_human\`（写明证据缺口与影响范围），不得写成已确认。
-   - **未自动验证**：低于 \`minVerifySeverity\` 的保留项，标为「未自动验证（严重度策略）」。不得写成误报或待人工。
+   - **待人工确认 / 验证限制**：\`needs_human\`（写明证据缺口与影响范围），不得写成已确认。
+   低于 \`minVerifySeverity\` 的原语与已驳回（\`refuted\`/\`false_positive\`）、归档（\`archived\`）或确认误报（\`rejected_fp\`）记录，统一折叠进文末附录 \`## 附录：未展开记录汇总\`，不得展开或混入上述三类主章节。
 2. 没有 \`confirmed\` 时，必须生成报告并写明「本次未形成已确认漏洞」。不得宣称系统绝对安全。不得把 \`needs_human\`、\`inconclusive\` 或未验证项写成误报。
 3. 不得联网补充材料、猜测缺失信息或输出环境变量。禁止访问 Scheduler 管理 API、数据库与宿主环境。结果仅允许通过本 Job 的受治理平台工具提交。输入损坏时，不得按画布猜测。
-4. 严格保留精确 Finding ID 与数值口径。完整正文中，每个 Finding ID 必须在对应章节恰好出现一次。
+4. 严格保留精确 Finding ID 与数值口径。达标活跃三类（\`confirmed\` / \`inconclusive\` / \`needs_human\`）的每个 Finding ID 必须在对应主章节恰好出现一次；折叠附录项不计入主章节要求。
 5. 正文超过 8192 UTF-8 字节，不能容纳时提交有界摘要，由 Scheduler 生成完整确定性模板。
 
 ### 平台工具使用
@@ -328,7 +327,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 1. 有未覆盖且不重复的高价值工作时，调用 \`propose_next_tasks\` 提交提案。提案数量不得超过空槽上限。每项必须写明标题、自包含正文与去重依据。不得重启 \`paused\` / \`pausing\` / \`scheduled\` / \`archived\` 画布。
 2. 开放配置默认值与不可逆边界：\`allow_egress\` 省略时继承项目规则，创建后永久冻结不可中途补开。显式设为 \`false\` 会禁用要求出网的镜像，并在无本地源码、共享资产或快照时锁死画布。项目 \`allow_egress=false\` 时严禁请求 \`true\`。\`task_contract\`、\`environment\` 与入口 \`shared_asset_inputs\` 同样在创建后冻结。
 3. 摘要显示自身派发画布处于 \`waiting_human\` 且 \`self_heal_eligible=true\` 时，优先调用 \`supersede_blocked_task\`，在项目既有授权内归档原画布并重建修正任务。超过单条替换上限、存在未决外部效果、或需要扩权与人工材料时，不得替换。
-4. 目标已覆盖、剩余方向依赖人工或缺少材料时，调用 \`enter_idle_sleep\`。必须写明休眠原因（\`goal_achieved\` / \`waiting_human\` / \`insufficient_inputs\`）与依据。判定 \`goal_achieved\` 时必须附结构化 \`achievement_basis\` 并由服务端实时核验；严禁用跨严重度扁平总数 \`confirmed_distinct_clusters\` 替代目标指定的严重度子集，不得计入 \`archived_confirmed_distinct_clusters\` 或未验证发现，存在截断且目标含定性过滤条件时不得仅凭总数推断达标。\`waiting_human\` / \`insufficient_inputs\` 禁止附 \`achievement_basis\`，并须写明缺失项与预期回复。不得为填满并发派发重复任务。
+4. 目标已覆盖、剩余方向依赖人工或缺少材料时，调用 \`enter_idle_sleep\`。必须写明休眠原因（\`goal_achieved\` / \`waiting_human\` / \`insufficient_inputs\`）与依据。判定 \`goal_achieved\` 时必须附结构化 \`achievement_basis\` 并由服务端实时核验；严禁用跨严重度扁平总数 \`confirmed_distinct_clusters\` 替代目标指定的严重度子集，不得把低于 \`minVerifySeverity\` 的原语当作 \`goal_achieved\` 依据，不得计入 \`archived_confirmed_distinct_clusters\` 或未验证发现，存在截断且目标含定性过滤条件时不得仅凭总数推断达标。\`waiting_human\` / \`insufficient_inputs\` 禁止附 \`achievement_basis\`，并须写明缺失项与预期回复。不得为填满并发派发重复任务。
 5. 不得绕过受治理平台工具。不得猜测跨项目信息。不得泄露或探测凭据。
 
 ### 平台工具使用

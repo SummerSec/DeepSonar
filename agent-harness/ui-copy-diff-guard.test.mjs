@@ -174,8 +174,21 @@ test("runUiCopyDiffGuard 在真实 Git 仓库中只拦新增行并在无效修�
     assert.equal(renameResult.violations[0].line, 4);
     assert.equal(renameResult.violations[0].rule, "verbose_hint_or_helptip");
 
+    // 文件名包含空格时（Git diff 在 +++ b/ 行尾附带 \t），必须保留空格并检出违规。
+    const spacedFile = path.join(targetDir, "Single Page.tsx");
+    writeFileSync(spacedFile, `export const Bad = () => <p>仅展示最近 10 条可见理由。</p>;\n`, "utf8");
+    git("add", ".");
+    git("commit", "-m", "add-spaced-file-bad-copy");
+    const spacedSha = git("rev-parse", "HEAD");
+    const spacedResult = runUiCopyDiffGuard({ root: repo, base: renameSha, head: spacedSha });
+    assert.equal(spacedResult.checkedFiles, 1);
+    assert.equal(spacedResult.violations.length, 1);
+    assert.equal(spacedResult.violations[0].filePath, "apps/web/src/components/Single Page.tsx");
+    assert.equal(spacedResult.violations[0].line, 1);
+    assert.equal(spacedResult.violations[0].rule, "banned_pattern");
+
     // 无效修订必须抛错 fail closed。
-    assert.throws(() => runUiCopyDiffGuard({ root: repo, base: "deadbeef00000000", head: renameSha }));
+    assert.throws(() => runUiCopyDiffGuard({ root: repo, base: "deadbeef00000000", head: spacedSha }));
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }

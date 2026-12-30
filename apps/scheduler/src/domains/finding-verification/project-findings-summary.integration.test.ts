@@ -208,16 +208,27 @@ if (!testDatabaseUrl) {
         SELECT ${projectId}::uuid, ${jobA}::uuid, 'paged-' || n, '历史漏洞 ' || n,
           CASE WHEN n % 2 = 0 THEN 'high' ELSE 'low' END, 'pending', 'open', '2020-01-01T00:00:00.123456Z'::timestamptz
         FROM generate_series(1, 620) AS n`;
+      const findingAIsRejected = later.after_json.disposition === "rejected_fp";
+      const expectedActive = findingAIsRejected ? 311 : 312;
       const ids = new Set<string>();
       let cursor = "";
       do {
-        const res = await app.inject({ method: "GET", url: `/findings?project_id=${projectId}&limit=50&cursor=${cursor}` });
+        const res = await app.inject({ method: "GET", url: `/findings?project_id=${projectId}&attention_scope=all&limit=50&cursor=${cursor}` });
         assert.equal(res.statusCode, 200, res.payload);
         const page = res.json();
         for (const row of page.items) { assert.ok(!ids.has(row.id)); ids.add(row.id); }
         cursor = page.next_cursor ?? "";
       } while (cursor);
       assert.equal(ids.size, 622);
+      const activeSummary = await app.inject({ method: "GET", url: `/projects/${projectId}/findings/summary` });
+      assert.equal(activeSummary.statusCode, 200, activeSummary.payload);
+      assert.equal(activeSummary.json().project_total, expectedActive);
+      assert.equal(activeSummary.json().below_threshold_count, 310);
+      assert.equal(activeSummary.json().excluded_or_archived_count, findingAIsRejected ? 1 : 0);
+      assert.equal(activeSummary.json().project_all_total, 622);
+      const belowSummary = await app.inject({ method: "GET", url: `/projects/${projectId}/findings/summary?attention_scope=below_threshold` });
+      assert.equal(belowSummary.statusCode, 200, belowSummary.payload);
+      assert.equal(belowSummary.json().total, 310);
       const query = new URLSearchParams({ canvas_id: `${canvasA},${canvasB}`, severity: "high,low", verify_status: "pending", disposition: "open", q: "历史漏洞 620", limit: "50" });
       const searched = await app.inject({ method: "GET", url: `/findings?project_id=${projectId}&${query}` });
       assert.equal(searched.statusCode, 200, searched.payload);
@@ -225,7 +236,8 @@ if (!testDatabaseUrl) {
       const counted = await app.inject({ method: "GET", url: `/projects/${projectId}/findings/summary?${query}` });
       assert.equal(counted.statusCode, 200, counted.payload);
       assert.equal(counted.json().total, 1);
-      assert.equal(counted.json().project_total, 622);
+      assert.equal(counted.json().project_total, expectedActive);
+      assert.equal(counted.json().project_all_total, 622);
       const wildcard = await app.inject({ method: "GET", url: `/findings?project_id=${projectId}&q=%25&limit=50` });
       assert.equal(wildcard.json().items.length, 0);
       const invalid = await app.inject({ method: "GET", url: `/findings?project_id=${projectId}&canvas_id=${canvasA},bad&limit=50` });
