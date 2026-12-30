@@ -31,6 +31,11 @@ export function normalizeSharedAssetLifecycle(input: {
     return { lifecycle: "project_reusable", sourceCanvasId: null };
   }
 
+  if (input.scope === "finding") {
+    if (rawLifecycle === "canvas_artifact") throw new Error("asset_finding_lifecycle_forbidden");
+    return { lifecycle: "project_reusable", sourceCanvasId: rawCanvasId };
+  }
+
   if (rawLifecycle !== undefined) {
     const lifecycle = rawLifecycle as SharedAssetLifecycle;
     if (lifecycle === "canvas_artifact" && !rawCanvasId) {

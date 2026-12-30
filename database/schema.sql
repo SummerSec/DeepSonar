@@ -1198,8 +1198,9 @@ CREATE TABLE shared_assets (
   CONSTRAINT shared_assets_lifecycle_check CHECK (lifecycle IN ('project_reusable','canvas_artifact')),
   CONSTRAINT shared_assets_artifact_role_check CHECK (artifact_role IN ('target','spec','harness','config','evidence','other')),
   CONSTRAINT shared_assets_domain_tags_check CHECK (jsonb_typeof(domain_tags_json) = 'array'),
-  CONSTRAINT shared_assets_platform_lifecycle_check CHECK (
-    scope_type <> 'platform' OR (lifecycle = 'project_reusable' AND source_canvas_id IS NULL)
+  CONSTRAINT shared_assets_scope_lifecycle_check CHECK (
+    (scope_type = 'project' OR lifecycle = 'project_reusable')
+    AND (scope_type <> 'platform' OR source_canvas_id IS NULL)
   ),
   CONSTRAINT shared_assets_key_check CHECK (
     char_length(logical_key) BETWEEN 1 AND 240
