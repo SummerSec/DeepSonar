@@ -3,10 +3,15 @@ import test from "node:test";
 import { buildRepairFeedback } from "@deepsonar/shared-types";
 import { UnsupportedAgentRuntimeProfileError } from "./agent-runtime-profile.js";
 import { ProviderCredentialResolveError } from "./domains/provider-adapter/resolve-credential.js";
-import { SnapshotUnresolvableError } from "./domains/role-runtime-snapshot/index.js";
+import {
+  CHROME_RUNTIME_IMAGE_KEYS,
+  ChromeRuntimeEgressRequiredError,
+  SnapshotUnresolvableError,
+} from "./domains/role-runtime-snapshot/index.js";
 import { ModelCatalogMismatchError } from "./provider-effective-model.js";
 import {
   classifyHubSnapshotControlError,
+  controlInputRejectionFields,
   invalidRuntimeImage,
   isHubRuntimeImageResolutionError,
 } from "./control-input.js";
@@ -185,6 +190,70 @@ test("#1946 classifyHubSnapshotControlError converts known domain checks and lea
   const netReset = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
   assert.equal(
     classifyHubSnapshotControlError(new SnapshotUnresolvableError(netReset), { intentPathPrefix: "intents" }),
+    null,
+  );
+});
+
+test("#1996 classifyHubSnapshotControlError maps ChromeRuntimeEgressRequiredError to 422 and filters Chrome before slicing", () => {
+  const rawError = new ChromeRuntimeEgressRequiredError("deepsonar-chrome-fuzz");
+  const wrappedError = new SnapshotUnresolvableError(rawError);
+
+  // 超过 30 项且 Chrome 镜像位于前部：必须先过滤掉全部 Chrome 镜像再截断到 30 项。
+  const nonChromeKeys = Array.from({ length: 32 }, (_, idx) => `deepsonar-custom-${String(idx).padStart(2, "0")}`);
+  const mixedKeys = [...CHROME_RUNTIME_IMAGE_KEYS, ...nonChromeKeys];
+
+  for (const [label, err, prefix] of [
+    ["direct", rawError, "intents.1"],
+    ["wrapped", wrappedError, "plan.tasks.0"],
+  ] as const) {
+    const mapped = classifyHubSnapshotControlError(err, {
+      intentPathPrefix: prefix,
+      allowedImageKeys: mixedKeys,
+    });
+    assert.ok(mapped, label);
+    assert.equal(mapped.code, "invalid_runtime_image", label);
+    assert.equal(mapped.path, `${prefix}.runtime_image_key`, label);
+    assert.equal(mapped.repairCategory, "model_correctable", label);
+    assert.equal(mapped.retryable, true, label);
+    assert.ok(mapped.nextAction?.includes("network_policy.allow_egress=true"), label);
+
+    const fields = controlInputRejectionFields(mapped);
+    assert.equal(fields.statusCode, 422, label);
+    assert.equal(fields.errorCode, "invalid_runtime_image", label);
+    assert.equal(fields.category, "model_correctable", label);
+    assert.equal(fields.retryable, true, label);
+    assert.equal(fields.path, `${prefix}.runtime_image_key`, label);
+
+    const expected = mapped.details?.expected as Record<string, unknown>;
+    assert.equal(expected.kind, "runtime_image_network_policy", label);
+    assert.equal(expected.cause_code, "chrome_runtime_egress_required", label);
+    assert.equal(expected.required_canvas_policy, "network_policy.allow_egress=true", label);
+    assert.deepEqual(expected.allowed, nonChromeKeys.slice(0, 30), label);
+    assert.equal(
+      (expected.allowed as string[]).some((key) => CHROME_RUNTIME_IMAGE_KEYS.has(key)),
+      false,
+      label,
+    );
+  }
+
+  // 过滤后无可用非 Chrome 镜像时省略 allowed 字段，禁止推荐刚被拒绝的 Chrome 镜像。
+  for (const onlyChrome of [[...CHROME_RUNTIME_IMAGE_KEYS], [], undefined]) {
+    const mapped = classifyHubSnapshotControlError(wrappedError, {
+      intentPathPrefix: "intents.0",
+      allowedImageKeys: onlyChrome,
+    });
+    assert.ok(mapped);
+    const expected = mapped.details?.expected as Record<string, unknown>;
+    assert.equal("allowed" in expected, false);
+    assert.equal(expected.cause_code, "chrome_runtime_egress_required");
+  }
+
+  // 未知 Error 仍必须返回 null。
+  assert.equal(
+    classifyHubSnapshotControlError(new Error("unexpected runtime failure"), {
+      intentPathPrefix: "intents.0",
+      allowedImageKeys: mixedKeys,
+    }),
     null,
   );
 });

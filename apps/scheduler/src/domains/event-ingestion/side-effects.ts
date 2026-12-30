@@ -955,6 +955,7 @@ export function createEventIngestionSideEffectApplication(
     intent: HubIntent,
     services: EventSideEffectServices,
     duplicateMode: "skip" | "reject" | "allow",
+    intentPathPrefix = "intents",
   ): Promise<PreparedHubIntent | null> {
     const {
       canvasId,
@@ -1080,7 +1081,7 @@ export function createEventIngestionSideEffectApplication(
         throw new ControlInputError("tool_not_allowed", "画布设备要求尚未获得平台授权，请由管理员核对设备接入配置。", "intents");
       }
       throw classifyHubSnapshotControlError(error, {
-        intentPathPrefix: "intents", allowedImageKeys, allowedAgentClis, allowedProviders, roleName: baseRole,
+        intentPathPrefix, allowedImageKeys, allowedAgentClis, allowedProviders, roleName: baseRole,
       }) ?? error;
     }
     // Read-only preparation shared by Control preflight and final ingestion.
@@ -1281,6 +1282,7 @@ export function createEventIngestionSideEffectApplication(
   async function preparePlanTask(
     tx: EventIngestionTransaction,
     input: PlanTaskMaterializationInput,
+    intentPathPrefix = "plan.tasks",
   ) {
     if (PLAN_FORBIDDEN_WORKER_ROLES.has(input.task.role.trim().toLowerCase())) {
       throw new ControlInputError(
@@ -1325,7 +1327,7 @@ export function createEventIngestionSideEffectApplication(
     if (!validation) throw new ControlInputError("invalid_payload", "Plan v2 Intent 缺少 Canvas 准入上下文。", "plan.tasks");
     const prepared = await prepareHubIntent(tx, owner as Record<string, unknown>, validation, intent, {
       eventId: input.dispatchEventId ?? undefined,
-    }, "allow");
+    }, "allow", intentPathPrefix);
     if (!prepared) throw new ControlInputError("plan_stale_revision", "Plan v2 Intent 未能进入统一准入路径。", "plan.tasks");
     if (prepared.snapshot.role_kind !== "role") {
       throw new ControlInputError("tool_not_allowed", "Plan task 的冻结运行时必须是普通 Worker role。", "plan.tasks.role");
@@ -1378,8 +1380,8 @@ export function createEventIngestionSideEffectApplication(
       return;
     }
     const validation = await validateHubDecision(tx, jobId, job as Record<string, unknown>, payload, services, "preflight");
-    if (validation) for (const intent of validation.submittedIntents.slice(0, validation.rules.maxIntentsPerDecision)) {
-      await prepareHubIntent(tx, job as Record<string, unknown>, validation, intent, services, "skip");
+    if (validation) for (const [index, intent] of validation.submittedIntents.slice(0, validation.rules.maxIntentsPerDecision).entries()) {
+      await prepareHubIntent(tx, job as Record<string, unknown>, validation, intent, services, "skip", `intents.${index}`);
     }
   }
 
@@ -1472,12 +1474,12 @@ export function createEventIngestionSideEffectApplication(
         }
         // Admit the entire proposed route before dispatching its first root.
         // A forbidden delayed task must not leave an authorized partial plan.
-        for (const task of audit.raw.tasks) {
+        for (const [index, task] of audit.raw.tasks.entries()) {
           await preparePlanTask(tx, {
             canvasId, projectId: String(job.project_id), parentJobId: planJobId,
             plan: audit.raw, objective, task, taskContext: {}, dependencyOutputs: [],
             dispatchEventId: services.eventId ?? null,
-          });
+          }, `plan.tasks.${index}`);
         }
         await drivePlanExecution(tx, {
           canvasId,
@@ -1908,8 +1910,8 @@ export function createEventIngestionSideEffectApplication(
       const intents = submittedIntents.slice(0, rules.maxIntentsPerDecision);
       const preparedIntents: PreparedHubIntent[] = [];
 
-      for (const it of intents) {
-        const prepared = await prepareHubIntent(tx, job as Record<string, unknown>, validation, it, services, "skip");
+      for (const [index, it] of intents.entries()) {
+        const prepared = await prepareHubIntent(tx, job as Record<string, unknown>, validation, it, services, "skip", `intents.${index}`);
         if (prepared) preparedIntents.push(prepared);
       }
 

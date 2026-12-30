@@ -1077,6 +1077,249 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM job_usage_ledger WHERE attempt_id = ${probeAttempt.id} AND effect_id = ANY(${[awaitingEffectId, ...extraAwaitingEffectIds]})`;
       await sql`DELETE FROM job_attempt_effects WHERE attempt_id = ${probeAttempt.id} AND effect_id = ANY(${[awaitingEffectId, ...extraAwaitingEffectIds]})`;
       await sql`DELETE FROM job_tokens WHERE id = ${gatewayTokenId}`;
+
+      // #1996：画布未开启 allow_egress=true 时，submit_hub_decision 与 submit_plan 选择 Chrome 镜像必须返回
+      // 422 / invalid_runtime_image / RepairFeedback（path 精确定位到具体 intent/task，allowed 排除 Chrome 镜像），
+      // 并在同会话改选非 Chrome 镜像后成功接受并创建 Worker Job。
+      const { controlInputRejectionFields } = await import("../../control-input.js");
+      const { CHROME_RUNTIME_IMAGE_KEYS } = await import("../role-runtime-snapshot/index.js");
+      const { applyPlanObjectivePatch } = await import("../plan-protocol/objective.js");
+      const chromeProjectId = randomUUID();
+      const chromeCanvasId = `chrome-egress-1996-${randomUUID()}`;
+      const chromeRootId = randomUUID();
+      let kaliVersionId1996: string | null = null;
+      let chromeVersionId1996: string | null = null;
+      try {
+        await sql`
+          INSERT INTO projects (id, name, config_json)
+          VALUES (${chromeProjectId}, 'chrome-egress-1996', ${sql.json({ rules: { hubEnabled: false, maxIntentsPerDecision: 6 } })})`;
+        const patchedTarget = applyPlanObjectivePatch({
+          title: "chrome-egress-1996",
+          target: { network_policy: { allow_egress: false } },
+          patch: {
+            expected_revision: null,
+            goal: "Verify Chrome egress rejection returns 422 RepairFeedback without recommending Chrome",
+            completion: { mode: "all_tasks", description: "All tasks finish", required_outputs: [] },
+            budget: { max_tasks: 6, max_rounds: 3, max_no_progress_rounds: 2, max_parallel_tasks: 2 },
+          },
+        });
+        await sql`
+          INSERT INTO canvases (id, project_id, title, target_json)
+          VALUES (${chromeCanvasId}, ${chromeProjectId}, 'chrome-egress-1996', ${sql.json(patchedTarget.target as never)})`;
+        await sql`
+          INSERT INTO canvas_nodes (id, canvas_id, node_type, title, status, body_json)
+          VALUES (${chromeRootId}, ${chromeCanvasId}, 'root', 'root', 'active', ${sql.json({})})`;
+
+        const kaliDigest1996 = `sha256:${createHash("sha256").update(`1996:${chromeCanvasId}:kali`).digest("hex")}`;
+        const kaliRef1996 = `cr.example.invalid/deepsonar-kali-minimal@${kaliDigest1996}`;
+        const [kaliVer] = await sql<{ id: string }[]>`
+          INSERT INTO runtime_image_versions (runtime_image_id, version, image_ref, resolved_ref, digest, platforms_json, trust_status, promoted_at)
+          SELECT id, ${`0.1.0-${randomUUID().slice(0, 8)}`}, ${kaliRef1996}, ${kaliRef1996}, ${kaliDigest1996},
+                 ${sql.json(["linux/amd64", "linux/arm64"] as never)}, 'trusted', now()
+          FROM runtime_images WHERE image_key = 'deepsonar-kali-minimal'
+          RETURNING id`;
+        assert.ok(kaliVer, "baseline deepsonar-kali-minimal must exist");
+        kaliVersionId1996 = kaliVer.id;
+        await sql`
+          INSERT INTO runtime_image_version_refs (version_id, channel, image_ref, resolved_ref, digest)
+          VALUES (${kaliVer.id}, 'aliyun-acr', ${kaliRef1996}, ${kaliRef1996}, ${kaliDigest1996})`;
+
+        const chromeDigest1996 = `sha256:${createHash("sha256").update(`1996:${chromeCanvasId}:chrome`).digest("hex")}`;
+        const chromeRef1996 = `cr.example.invalid/deepsonar-chrome-fuzz@${chromeDigest1996}`;
+        const [chromeVer] = await sql<{ id: string }[]>`
+          INSERT INTO runtime_image_versions (runtime_image_id, version, image_ref, resolved_ref, digest, platforms_json, trust_status, promoted_at)
+          SELECT id, ${`0.1.0-${randomUUID().slice(0, 8)}`}, ${chromeRef1996}, ${chromeRef1996}, ${chromeDigest1996},
+                 ${sql.json(["linux/amd64", "linux/arm64"] as never)}, 'trusted', now()
+          FROM runtime_images WHERE image_key = 'deepsonar-chrome-fuzz'
+          RETURNING id`;
+        assert.ok(chromeVer, "baseline deepsonar-chrome-fuzz must exist");
+        chromeVersionId1996 = chromeVer.id;
+        await sql`
+          INSERT INTO runtime_image_version_refs (version_id, channel, image_ref, resolved_ref, digest)
+          VALUES (${chromeVer.id}, 'aliyun-acr', ${chromeRef1996}, ${chromeRef1996}, ${chromeDigest1996})`;
+
+        const hubSnapshot1996 = {
+          name: "hub_reason",
+          role_kind: "hub",
+          platform_tools: ["list_available_roles", "list_available_runtime_images", "emit_progress", "submit_hub_decision", "submit_plan", "mark_job_done"],
+        };
+        const makeHub1996 = async () => {
+          const id = randomUUID();
+          await sql`
+            INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json)
+            VALUES (${id}, ${chromeProjectId}, ${chromeCanvasId}, 'hub_reason', 'running',
+              ${sql.json(hubSnapshot1996)}, ${sql.json({ graph_query: { projected_node_ids: [chromeRootId] } })})`;
+          return id;
+        };
+        const assertChromeEgress422 = (error: unknown, expectedPath: string) => {
+          assert.ok(error instanceof ControlInputError, `expected ControlInputError, got ${String(error)}`);
+          const fields = controlInputRejectionFields(error);
+          assert.equal(fields.statusCode, 422);
+          assert.equal(fields.errorCode, "invalid_runtime_image");
+          assert.equal(fields.category, "model_correctable");
+          assert.equal(fields.retryable, true);
+          assert.equal(fields.path, expectedPath);
+          const expected = error.details?.expected as {
+            kind?: string;
+            cause_code?: string;
+            required_canvas_policy?: string;
+            allowed?: string[];
+          };
+          assert.equal(expected?.kind, "runtime_image_network_policy");
+          assert.equal(expected?.cause_code, "chrome_runtime_egress_required");
+          assert.equal(expected?.required_canvas_policy, "network_policy.allow_egress=true");
+          assert.ok(Array.isArray(expected?.allowed), "mixed catalog must return non-empty allowed list");
+          assert.ok(expected.allowed.includes("deepsonar-kali-minimal"), "eligible non-Chrome image must stay in allowed");
+          assert.equal(expected.allowed.some((k) => CHROME_RUNTIME_IMAGE_KEYS.has(k)), false, "allowed must exclude Chrome images");
+          return true;
+        };
+
+        // 1) submit_hub_decision：拒绝 -> RepairFeedback（定位 intents.1）-> 改用非 Chrome -> 接受
+        const hubDecisionJob = await makeHub1996();
+        const mkIntent = (desc: string, runtimeImageKey: string) => ({
+          from: [chromeRootId],
+          role: "review",
+          description: desc,
+          prompt: "Review the scoped root target and report concrete durable evidence.",
+          runtime_image_key: runtimeImageKey,
+        });
+        await assert.rejects(
+          preflightDeferredSemanticEvent(hubDecisionJob, "hub_decision", {
+            intents: [
+              mkIntent("valid kali review intent", "deepsonar-kali-minimal"),
+              mkIntent("rejected chrome review intent", "deepsonar-chrome-fuzz"),
+            ],
+          }),
+          (error: unknown) => assertChromeEgress422(error, "intents.1.runtime_image_key"),
+        );
+        await assert.rejects(
+          ingestEvent(hubDecisionJob, {
+            v: 1,
+            event_id: randomUUID(),
+            type: "hub_decision",
+            payload: {
+              intents: [
+                mkIntent("valid kali review intent apply", "deepsonar-kali-minimal"),
+                mkIntent("rejected chrome review intent apply", "deepsonar-chrome-fuzz"),
+              ],
+            },
+          }),
+          (error: unknown) => assertChromeEgress422(error, "intents.1.runtime_image_key"),
+        );
+        const [hubDecisionRejectedCount] = await sql<{ count: number }[]>`
+          SELECT COUNT(*)::int AS count FROM jobs WHERE parent_job_id = ${hubDecisionJob}`;
+        assert.equal(hubDecisionRejectedCount?.count, 0, "422 rejection must not create partial Worker Jobs");
+
+        const hubDecisionAccepted = await ingestEvent(hubDecisionJob, {
+          v: 1,
+          event_id: randomUUID(),
+          type: "hub_decision",
+          payload: {
+            intents: [
+              mkIntent("valid kali review intent fixed 0", "deepsonar-kali-minimal"),
+              mkIntent("valid kali review intent fixed 1", "deepsonar-kali-minimal"),
+            ],
+          },
+        });
+        assert.equal(hubDecisionAccepted.deduped, false);
+        const hubDecisionWorkers = await sql<{ snapshot: { runtime_image?: { image_key?: string } } }[]>`
+          SELECT agent_snapshot_json AS snapshot FROM jobs WHERE parent_job_id = ${hubDecisionJob}`;
+        assert.equal(hubDecisionWorkers.length, 2);
+        assert.ok(hubDecisionWorkers.every((w) => w.snapshot.runtime_image?.image_key === "deepsonar-kali-minimal"));
+
+        // 2) submit_plan：拒绝 -> RepairFeedback（定位 plan.tasks.1）-> 改用非 Chrome -> 接受
+        const planHubJob = await makeHub1996();
+        const mkPlanPayload = (secondImage: string) => ({
+          plan: {
+            v: 2,
+            objective_id: patchedTarget.objective.objective_id,
+            objective_revision: patchedTarget.objective.revision,
+            route_revision: "1",
+            goal: patchedTarget.objective.goal,
+            assumptions: [],
+            tasks: [
+              {
+                id: "collect",
+                title: "Collect with kali runtime",
+                role: "explore",
+                description: "Execute bounded collection using kali runtime",
+                prompt: "Read only the authorized Canvas scope and retain a concrete output for the next task.",
+                from: [chromeRootId],
+                depends_on: [],
+                inputs: [],
+                expected_outputs: ["collect output"],
+                runtime_image_key: "deepsonar-kali-minimal",
+              },
+              {
+                id: "followup",
+                title: "Followup task image check",
+                role: "explore",
+                description: "Execute bounded followup using requested runtime",
+                prompt: "Read only the authorized Canvas scope and retain a concrete output for the next task.",
+                from: [chromeRootId],
+                depends_on: ["collect"],
+                inputs: [],
+                expected_outputs: ["followup output"],
+                runtime_image_key: secondImage,
+              },
+            ],
+            completion: patchedTarget.objective.completion,
+            budget: patchedTarget.objective.budget,
+            open_questions: [],
+          },
+          revision: {
+            v: 2,
+            kind: "execution_route",
+            plan_job_id: planHubJob,
+            objective_id: patchedTarget.objective.objective_id,
+            expected_objective_revision: patchedTarget.objective.revision,
+            expected_route_revision: "0",
+            expected_plan_sha256: null,
+            rationale: "Verify Chrome egress 422 repair loop on submit_plan",
+          },
+        });
+        await assert.rejects(
+          ingestEvent(planHubJob, {
+            v: 1,
+            event_id: randomUUID(),
+            type: "plan",
+            payload: mkPlanPayload("deepsonar-chrome-fuzz"),
+          }),
+          (error: unknown) => assertChromeEgress422(error, "plan.tasks.1.runtime_image_key"),
+        );
+        const [planRejectedCount] = await sql<{ count: number }[]>`
+          SELECT COUNT(*)::int AS count FROM jobs WHERE parent_job_id = ${planHubJob}`;
+        assert.equal(planRejectedCount?.count, 0, "422 submit_plan rejection must not create partial Worker Jobs");
+
+        const planAccepted = await ingestEvent(planHubJob, {
+          v: 1,
+          event_id: randomUUID(),
+          type: "plan",
+          payload: mkPlanPayload("deepsonar-kali-minimal"),
+        });
+        assert.equal(planAccepted.deduped, false);
+        const planWorkers = await sql<{ snapshot: { runtime_image?: { image_key?: string } } }[]>`
+          SELECT agent_snapshot_json AS snapshot FROM jobs WHERE parent_job_id = ${planHubJob}`;
+        assert.equal(planWorkers.length, 1);
+        assert.equal(planWorkers[0]?.snapshot.runtime_image?.image_key, "deepsonar-kali-minimal");
+      } finally {
+        if (kaliVersionId1996) {
+          await sql`DELETE FROM runtime_image_version_refs WHERE version_id = ${kaliVersionId1996}`;
+          await sql`DELETE FROM runtime_image_versions WHERE id = ${kaliVersionId1996}`;
+        }
+        if (chromeVersionId1996) {
+          await sql`DELETE FROM runtime_image_version_refs WHERE version_id = ${chromeVersionId1996}`;
+          await sql`DELETE FROM runtime_image_versions WHERE id = ${chromeVersionId1996}`;
+        }
+        await sql`DELETE FROM event_dedup WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id = ${chromeCanvasId})`;
+        await sql`DELETE FROM events WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id = ${chromeCanvasId})`;
+        await sql`DELETE FROM canvas_edges WHERE canvas_id = ${chromeCanvasId}`;
+        await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${chromeCanvasId}`;
+        await sql`UPDATE jobs SET parent_job_id = NULL WHERE canvas_id = ${chromeCanvasId}`;
+        await sql`DELETE FROM jobs WHERE canvas_id = ${chromeCanvasId}`;
+        await sql`DELETE FROM canvases WHERE id = ${chromeCanvasId}`;
+        await deleteProjectsLeavingAuditShells(sql, [chromeProjectId]);
+      }
     } finally {
       for (const eventId of fixture.eventIds) {
         await sql`DELETE FROM event_dedup WHERE event_id = ${eventId}`;

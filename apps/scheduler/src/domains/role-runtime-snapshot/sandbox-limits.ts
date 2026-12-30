@@ -38,6 +38,20 @@ export const CHROME_RUNTIME_IMAGE_KEYS = new Set([
   "deepsonar-chrome-asan",
 ]);
 
+/** Chrome 运行镜像在画布未开启 allow_egress=true 时抛出的受控策略错误（#1996）。 */
+export class ChromeRuntimeEgressRequiredError extends Error {
+  readonly code = "chrome_runtime_egress_required" as const;
+  readonly runtimeImageKey: string;
+
+  constructor(runtimeImageKey: string) {
+    super(
+      `Chrome runtime ${runtimeImageKey} requires canvas network_policy.allow_egress=true`,
+    );
+    this.name = "ChromeRuntimeEgressRequiredError";
+    this.runtimeImageKey = runtimeImageKey;
+  }
+}
+
 /**
  * Enforce the scheduler-owned network policy for browser runtimes.  Keep this
  * at the snapshot boundary so create/retry/dispatch paths share one rule and
@@ -49,9 +63,7 @@ export function assertChromeRuntimeEgressAllowed(
 ): void {
   const key = typeof runtimeImageKey === "string" ? runtimeImageKey : "";
   if (CHROME_RUNTIME_IMAGE_KEYS.has(key) && allowEgress !== true) {
-    throw new Error(
-      `Chrome runtime ${key} requires canvas network_policy.allow_egress=true`,
-    );
+    throw new ChromeRuntimeEgressRequiredError(key);
   }
 }
 
