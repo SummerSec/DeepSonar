@@ -1085,16 +1085,27 @@ if (!testDatabaseUrl) {
       const { CHROME_RUNTIME_IMAGE_KEYS } = await import("../role-runtime-snapshot/index.js");
       const { applyPlanObjectivePatch } = await import("../plan-protocol/objective.js");
       const chromeProjectId = randomUUID();
-      const chromeCanvasId = `chrome-egress-1996-${randomUUID()}`;
-      const chromeRootId = randomUUID();
+      // submit_hub_decision 使用无 plan_objective 的独立画布，避免被 validatePlanDecision 提前要求 plan_basis；
+      // submit_plan 使用启用了 plan_objective 的独立画布，覆盖 Plan v2 路径。
+      const hubDecisionCanvasId = `chrome-egress-1996-hub-${randomUUID()}`;
+      const hubDecisionRootId = randomUUID();
+      const planCanvasId = `chrome-egress-1996-plan-${randomUUID()}`;
+      const planRootId = randomUUID();
       let kaliVersionId1996: string | null = null;
       let chromeVersionId1996: string | null = null;
       try {
         await sql`
           INSERT INTO projects (id, name, config_json)
           VALUES (${chromeProjectId}, 'chrome-egress-1996', ${sql.json({ rules: { hubEnabled: false, maxIntentsPerDecision: 6 } })})`;
+        await sql`
+          INSERT INTO canvases (id, project_id, title, target_json)
+          VALUES (${hubDecisionCanvasId}, ${chromeProjectId}, 'chrome-egress-1996-hub', ${sql.json({ network_policy: { allow_egress: false } })})`;
+        await sql`
+          INSERT INTO canvas_nodes (id, canvas_id, node_type, title, status, body_json)
+          VALUES (${hubDecisionRootId}, ${hubDecisionCanvasId}, 'root', 'root', 'active', ${sql.json({})})`;
+
         const patchedTarget = applyPlanObjectivePatch({
-          title: "chrome-egress-1996",
+          title: "chrome-egress-1996-plan",
           target: { network_policy: { allow_egress: false } },
           patch: {
             expected_revision: null,
@@ -1105,12 +1116,12 @@ if (!testDatabaseUrl) {
         });
         await sql`
           INSERT INTO canvases (id, project_id, title, target_json)
-          VALUES (${chromeCanvasId}, ${chromeProjectId}, 'chrome-egress-1996', ${sql.json(patchedTarget.target as never)})`;
+          VALUES (${planCanvasId}, ${chromeProjectId}, 'chrome-egress-1996-plan', ${sql.json(patchedTarget.target as never)})`;
         await sql`
           INSERT INTO canvas_nodes (id, canvas_id, node_type, title, status, body_json)
-          VALUES (${chromeRootId}, ${chromeCanvasId}, 'root', 'root', 'active', ${sql.json({})})`;
+          VALUES (${planRootId}, ${planCanvasId}, 'root', 'root', 'active', ${sql.json({})})`;
 
-        const kaliDigest1996 = `sha256:${createHash("sha256").update(`1996:${chromeCanvasId}:kali`).digest("hex")}`;
+        const kaliDigest1996 = `sha256:${createHash("sha256").update(`1996:${chromeProjectId}:kali`).digest("hex")}`;
         const kaliRef1996 = `cr.example.invalid/deepsonar-kali-minimal@${kaliDigest1996}`;
         const [kaliVer] = await sql<{ id: string }[]>`
           INSERT INTO runtime_image_versions (runtime_image_id, version, image_ref, resolved_ref, digest, platforms_json, trust_status, promoted_at)
@@ -1124,7 +1135,7 @@ if (!testDatabaseUrl) {
           INSERT INTO runtime_image_version_refs (version_id, channel, image_ref, resolved_ref, digest)
           VALUES (${kaliVer.id}, 'aliyun-acr', ${kaliRef1996}, ${kaliRef1996}, ${kaliDigest1996})`;
 
-        const chromeDigest1996 = `sha256:${createHash("sha256").update(`1996:${chromeCanvasId}:chrome`).digest("hex")}`;
+        const chromeDigest1996 = `sha256:${createHash("sha256").update(`1996:${chromeProjectId}:chrome`).digest("hex")}`;
         const chromeRef1996 = `cr.example.invalid/deepsonar-chrome-fuzz@${chromeDigest1996}`;
         const [chromeVer] = await sql<{ id: string }[]>`
           INSERT INTO runtime_image_versions (runtime_image_id, version, image_ref, resolved_ref, digest, platforms_json, trust_status, promoted_at)
@@ -1143,12 +1154,12 @@ if (!testDatabaseUrl) {
           role_kind: "hub",
           platform_tools: ["list_available_roles", "list_available_runtime_images", "emit_progress", "submit_hub_decision", "submit_plan", "mark_job_done"],
         };
-        const makeHub1996 = async () => {
+        const makeHub1996 = async (targetCanvasId: string, targetRootId: string) => {
           const id = randomUUID();
           await sql`
             INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json)
-            VALUES (${id}, ${chromeProjectId}, ${chromeCanvasId}, 'hub_reason', 'running',
-              ${sql.json(hubSnapshot1996)}, ${sql.json({ graph_query: { projected_node_ids: [chromeRootId] } })})`;
+            VALUES (${id}, ${chromeProjectId}, ${targetCanvasId}, 'hub_reason', 'running',
+              ${sql.json(hubSnapshot1996)}, ${sql.json({ graph_query: { projected_node_ids: [targetRootId] } })})`;
           return id;
         };
         const assertChromeEgress422 = (error: unknown, expectedPath: string) => {
@@ -1175,9 +1186,9 @@ if (!testDatabaseUrl) {
         };
 
         // 1) submit_hub_decision：拒绝 -> RepairFeedback（定位 intents.1）-> 改用非 Chrome -> 接受
-        const hubDecisionJob = await makeHub1996();
+        const hubDecisionJob = await makeHub1996(hubDecisionCanvasId, hubDecisionRootId);
         const mkIntent = (desc: string, runtimeImageKey: string) => ({
-          from: [chromeRootId],
+          from: [hubDecisionRootId],
           role: "review",
           description: desc,
           prompt: "Review the scoped root target and report concrete durable evidence.",
@@ -1228,7 +1239,7 @@ if (!testDatabaseUrl) {
         assert.ok(hubDecisionWorkers.every((w) => w.snapshot.runtime_image?.image_key === "deepsonar-kali-minimal"));
 
         // 2) submit_plan：拒绝 -> RepairFeedback（定位 plan.tasks.1）-> 改用非 Chrome -> 接受
-        const planHubJob = await makeHub1996();
+        const planHubJob = await makeHub1996(planCanvasId, planRootId);
         const mkPlanPayload = (secondImage: string) => ({
           plan: {
             v: 2,
@@ -1244,7 +1255,7 @@ if (!testDatabaseUrl) {
                 role: "explore",
                 description: "Execute bounded collection using kali runtime",
                 prompt: "Read only the authorized Canvas scope and retain a concrete output for the next task.",
-                from: [chromeRootId],
+                from: [planRootId],
                 depends_on: [],
                 inputs: [],
                 expected_outputs: ["collect output"],
@@ -1256,7 +1267,7 @@ if (!testDatabaseUrl) {
                 role: "explore",
                 description: "Execute bounded followup using requested runtime",
                 prompt: "Read only the authorized Canvas scope and retain a concrete output for the next task.",
-                from: [chromeRootId],
+                from: [planRootId],
                 depends_on: ["collect"],
                 inputs: [],
                 expected_outputs: ["followup output"],
@@ -1303,6 +1314,7 @@ if (!testDatabaseUrl) {
         assert.equal(planWorkers.length, 1);
         assert.equal(planWorkers[0]?.snapshot.runtime_image?.image_key, "deepsonar-kali-minimal");
       } finally {
+        const chromeCanvasIds = [hubDecisionCanvasId, planCanvasId];
         if (kaliVersionId1996) {
           await sql`DELETE FROM runtime_image_version_refs WHERE version_id = ${kaliVersionId1996}`;
           await sql`DELETE FROM runtime_image_versions WHERE id = ${kaliVersionId1996}`;
@@ -1311,13 +1323,13 @@ if (!testDatabaseUrl) {
           await sql`DELETE FROM runtime_image_version_refs WHERE version_id = ${chromeVersionId1996}`;
           await sql`DELETE FROM runtime_image_versions WHERE id = ${chromeVersionId1996}`;
         }
-        await sql`DELETE FROM event_dedup WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id = ${chromeCanvasId})`;
-        await sql`DELETE FROM events WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id = ${chromeCanvasId})`;
-        await sql`DELETE FROM canvas_edges WHERE canvas_id = ${chromeCanvasId}`;
-        await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${chromeCanvasId}`;
-        await sql`UPDATE jobs SET parent_job_id = NULL WHERE canvas_id = ${chromeCanvasId}`;
-        await sql`DELETE FROM jobs WHERE canvas_id = ${chromeCanvasId}`;
-        await sql`DELETE FROM canvases WHERE id = ${chromeCanvasId}`;
+        await sql`DELETE FROM event_dedup WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id = ANY(${chromeCanvasIds}))`;
+        await sql`DELETE FROM events WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id = ANY(${chromeCanvasIds}))`;
+        await sql`DELETE FROM canvas_edges WHERE canvas_id = ANY(${chromeCanvasIds})`;
+        await sql`DELETE FROM canvas_nodes WHERE canvas_id = ANY(${chromeCanvasIds})`;
+        await sql`UPDATE jobs SET parent_job_id = NULL WHERE canvas_id = ANY(${chromeCanvasIds})`;
+        await sql`DELETE FROM jobs WHERE canvas_id = ANY(${chromeCanvasIds})`;
+        await sql`DELETE FROM canvases WHERE id = ANY(${chromeCanvasIds})`;
         await deleteProjectsLeavingAuditShells(sql, [chromeProjectId]);
       }
     } finally {
