@@ -624,7 +624,7 @@ export function SettingsPanel({
                   <span className="ds-field-label">
                     最低关注级别
                     <HelpTip>
-                      达到该级别的 Finding 会自动验证，队列按高危优先。更低级别可在画布手动处理。
+                      控制自动验证与默认风险统计、列表和报告的最低级别。低于该级别的原语保留在「低于门槛的原语」视图，可按需手动组合深挖。
                     </HelpTip>
                   </span>
                 </div>

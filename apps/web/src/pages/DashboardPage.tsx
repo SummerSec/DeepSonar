@@ -417,6 +417,27 @@ export function DashboardPage() {
                   jobsError={jobsStatus.loaded ? null : jobsStatus.error}
                   findingsError={findingsStatus.loaded ? null : findingsStatus.error}
                 />
+                {((overview.totals.below_threshold_findings ?? 0) > 0
+                  || (overview.totals.excluded_or_archived_findings ?? 0) > 0) && (
+                  <div className="flex flex-wrap items-center gap-3 text-[11.5px] text-[var(--text-muted)]" aria-label="次级发现入口">
+                    {(overview.totals.below_threshold_findings ?? 0) > 0 && (
+                      <Link
+                        to="/findings?view=below_threshold"
+                        className="tabular-nums hover:text-[var(--text-strong)] hover:underline"
+                      >
+                        低于门槛的原语 {overview.totals.below_threshold_findings}
+                      </Link>
+                    )}
+                    {(overview.totals.excluded_or_archived_findings ?? 0) > 0 && (
+                      <Link
+                        to="/findings?view=excluded"
+                        className="tabular-nums hover:text-[var(--text-strong)] hover:underline"
+                      >
+                        已驳回 / 归档 / 误报 {overview.totals.excluded_or_archived_findings}
+                      </Link>
+                    )}
+                  </div>
+                )}
                 <DashboardUptimeStrip
                   jobs={jobs}
                   freshClock={freshClock}

@@ -2,7 +2,8 @@ import { X } from "@phosphor-icons/react";
 import { GitMerge, Search } from "kubai-icons-react";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { api, type FindingSummary, type Project, type ProjectFindingsSummary } from "../api";
+import { api, type FindingSummary, type Project } from "../api";
+import { FindingAttentionViewTabs, ProjectRiskSummary } from "../components/findings/FindingAttentionView";
 import { useOptionalAuth } from "../auth";
 import { FindingDetailPanel } from "../FindingDetailPanel";
 import { ComposeChainToolbar } from "../components/ComposeChainToolbar";
@@ -43,7 +44,13 @@ import {
   researchDedupeLabel,
   researchPriorityLabel,
 } from "../findings-risk-desk";
-import { clearFindingQuery, findingQueryFilters, updateFindingQuery } from "../finding-query-state";
+import {
+  clearFindingQuery,
+  findingQueryFilters,
+  readFindingView,
+  updateFindingQuery,
+  type FindingView,
+} from "../finding-query-state";
 import { useFindingsQuery } from "../useFindingsQuery";
 import { FINDING_VERIFY_OPTIONS as VERIFY_OPTIONS, FINDING_VERIFY_LABELS as VERIFY_LABELS } from "../finding-verification";
 import {
@@ -115,6 +122,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
   const canvasFilters = readMultiSearchParam(searchParams, "canvas");
   const q = searchParams.get("q") ?? "";
   const selectedFinding = searchParams.get("finding");
+  const activeView = readFindingView(searchParams);
 
   const cursor = searchParams.get("cursor");
   const filters = findingQueryFilters(searchParams, scope, projectId);
@@ -161,6 +169,15 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
     setSearchParams(updateFindingQuery(searchParams, "cursor", nextCursor));
   };
 
+  const changeView = (nextView: FindingView) => {
+    let next = updateFindingQuery(searchParams, "view", nextView === "active" ? null : nextView);
+    next.delete("severity");
+    next.delete("verify");
+    next.delete("disposition");
+    next.delete("cursor");
+    setSearchParams(next, { replace: true });
+  };
+
   const projectOptions = useMemo(() => {
     if (projects.length) {
       return projects
@@ -190,11 +207,21 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
       || (scope === "global" && projectFilters.length)
       || (scope === "project" && canvasFilters.length),
   );
+  const viewBucketTotal = activeView === "below_threshold"
+    ? (summary?.below_threshold_count ?? rows.length)
+    : activeView === "excluded"
+      ? (summary?.excluded_or_archived_count ?? rows.length)
+      : (summary?.project_total ?? rows.length);
   const totalCount = summary?.project_total ?? rows.length;
   const filteredCount = summary?.total ?? rows.length;
+  const viewLabel = activeView === "below_threshold"
+    ? "低于门槛的原语"
+    : activeView === "excluded"
+      ? "已驳回 / 归档 / 误报"
+      : "活跃风险";
   const filterSummary = scope === "project"
-    ? (filterActive ? `筛选 ${filteredCount} / ${totalCount} 条` : `共 ${totalCount} 条发现`)
-    : `当前页 ${rows.length} 条 · 服务端筛选`;
+    ? (filterActive ? `${viewLabel} · 筛选 ${filteredCount} / ${viewBucketTotal} 条` : `${viewLabel} · 共 ${viewBucketTotal} 条`)
+    : `${viewLabel} · 当前页 ${rows.length} 条 · 服务端筛选`;
 
   const clearFilters = () => {
     if (filterActive) setUndoSearch(searchParams.toString());
@@ -262,9 +289,15 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
       )}
 
       {scope === "project" && <ProjectDateFilter dateKey="risk_date" />}
+      <FindingAttentionViewTabs
+        activeView={activeView}
+        summary={scope === "project" ? summary : null}
+        onChange={changeView}
+      />
       {scope === "project" && summary && (
         <ProjectRiskSummary
           summary={summary}
+          activeView={activeView}
           severities={severities}
           verifyStatuses={verifyStatuses}
           dispositions={dispositions}
@@ -365,7 +398,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
           onSelect={applyPreset}
           ariaLabel="发现视图预设"
           presets={[
-            { id: "all", label: "全部发现", count: filters.time_from ? undefined : totalCount },
+            { id: "all", label: "全部发现", count: filters.time_from ? undefined : viewBucketTotal },
             { id: "high_human", label: "高危待人工" },
             { id: "confirmed", label: "已技术验证" },
             { id: "open", label: "待人工处置" },
@@ -441,7 +474,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                   >
                     {error
                       ? error
-                      : cursor ? "本页暂无发现，可回到首页" : filters.time_from ? "当前时间范围内没有匹配的风险" : filterActive ? "没有匹配当前筛选的发现，可调整或清空上方条件" : "暂无发现 · 审计产出 finding 后会汇总到这里"}
+                      : cursor ? "本页暂无发现，可回到首页" : filters.time_from ? "当前时间范围内没有匹配的风险" : filterActive ? "没有匹配当前筛选的发现，可调整或清空上方条件" : activeView === "below_threshold" ? "暂无低于门槛的原语" : activeView === "excluded" ? "暂无已驳回、已归档或已确认误报的发现" : "暂无活跃风险 · 达到项目最低关注级别的发现会汇总到这里"}
                   </td>
                 </tr>
               ) : (
@@ -537,8 +570,34 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
       <div className="md:hidden">
         {visible.length === 0 ? (
           <EmptyState
-            title={error ? "发现读取失败" : cursor ? "本页暂无发现" : filters.time_from ? "当前时间范围内没有匹配的风险" : filterActive ? "没有匹配当前筛选的发现" : "暂无发现"}
-            hint={error ? "请重试；当前不展示缓存结果" : cursor ? "可回到首页重新查看" : filterActive ? "调整上方筛选条件，或清除筛选" : "审计产出 finding 后会汇总到这里"}
+            title={
+              error
+                ? "发现读取失败"
+                : cursor
+                  ? "本页暂无发现"
+                  : filters.time_from
+                    ? "当前时间范围内没有匹配的风险"
+                    : filterActive
+                      ? "没有匹配当前筛选的发现"
+                      : activeView === "below_threshold"
+                        ? "暂无低于门槛的原语"
+                        : activeView === "excluded"
+                          ? "暂无已驳回、已归档或已确认误报的发现"
+                          : "暂无活跃风险"
+            }
+            hint={
+              error
+                ? "请重试；当前不展示缓存结果"
+                : cursor
+                  ? "可回到首页重新查看"
+                  : filterActive
+                    ? "调整上方筛选条件，或清除筛选"
+                    : activeView === "below_threshold"
+                      ? "低于项目最低关注级别的原语会汇总到这里"
+                      : activeView === "excluded"
+                        ? "被驳回、归档或确认误报的记录会收存在这里"
+                        : "达到项目最低关注级别的发现会汇总到这里"
+            }
           />
         ) : (
           <div className="grid grid-cols-1 gap-3">
@@ -630,99 +689,4 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
 
   if (hidePageChrome) return body;
   return <div className="page-scroll">{body}</div>;
-}
-
-function toggleChip(current: readonly string[], value: string): string[] {
-  return current.includes(value) ? current.filter((item) => item !== value) : [...current, value];
-}
-
-function ProjectRiskSummary({
-  summary,
-  severities,
-  verifyStatuses,
-  dispositions,
-  onSeverity,
-  onVerify,
-  onDisposition,
-}: {
-  summary: ProjectFindingsSummary;
-  severities: readonly string[];
-  verifyStatuses: readonly string[];
-  dispositions: readonly string[];
-  onSeverity: (values: string[]) => void;
-  onVerify: (values: string[]) => void;
-  onDisposition: (values: string[]) => void;
-}) {
-  return (
-    <section className="findings-risk-summary mb-4 rounded-2xl bg-white/[.035] px-3.5 py-3 ring-1 ring-white/[.08] sm:px-5 sm:py-3.5" aria-label="项目风险汇总">
-      <div className="mb-2 font-mono text-[10px] uppercase tracking-[0.16em] text-zinc-500">
-        当前筛选 {summary.total} 条 · 全项目 {summary.project_total} 条
-      </div>
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-        <SummaryChipRow
-          label="严重度"
-          items={summary.severity}
-          labels={Object.fromEntries(SEVERITIES.map((value) => [value, value]))}
-          selected={severities}
-          onToggle={(value) => onSeverity(toggleChip(severities, value))}
-        />
-        <SummaryChipRow
-          label="验证"
-          items={summary.verify_status}
-          labels={VERIFY_LABELS}
-          selected={verifyStatuses}
-          onToggle={(value) => onVerify(toggleChip(verifyStatuses, value))}
-        />
-        <SummaryChipRow
-          label="处置"
-          items={summary.disposition}
-          labels={DISPOSITION_LABELS}
-          selected={dispositions}
-          onToggle={(value) => onDisposition(toggleChip(dispositions, value))}
-        />
-      </div>
-    </section>
-  );
-}
-
-function SummaryChipRow({
-  label,
-  items,
-  labels,
-  selected,
-  onToggle,
-}: {
-  label: string;
-  items: Array<{ key: string; count: number }>;
-  labels: Record<string, string>;
-  selected: readonly string[];
-  onToggle: (value: string) => void;
-}) {
-  return (
-    <div>
-      <div className="mb-1.5 font-mono text-[10px] text-zinc-500">{label}</div>
-      <div className="flex flex-wrap gap-1.5">
-        {items.filter((item) => item.count > 0 || selected.includes(item.key)).map((item) => {
-          const active = selected.includes(item.key);
-          return (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => onToggle(item.key)}
-              className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
-                active
-                  ? "border-acc-400/40 bg-acc-500/[.12] text-acc-200"
-                  : "border-white/[.08] bg-white/[.03] text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              {labels[item.key] ?? (item.key === "unset" ? "未评级" : item.key)} {item.count}
-            </button>
-          );
-        })}
-        {items.every((item) => item.count === 0) && (
-          <span className="font-mono text-[10px] text-zinc-600">无</span>
-        )}
-      </div>
-    </div>
-  );
 }

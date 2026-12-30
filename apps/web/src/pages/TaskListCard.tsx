@@ -136,6 +136,12 @@ export function TaskListCard({
   );
   const showInlinePause = !isArchived && (executionPausing || executionPaused || (!isScheduled && isActive));
   const showSchedulePauseInMenu = !isArchived && isScheduled;
+  const belowThresholdCount = canvas.below_threshold_finding_count ?? 0;
+  const excludedCount = canvas.excluded_or_archived_finding_count ?? 0;
+  const secondaryFindingTitleParts: string[] = [];
+  if (belowThresholdCount > 0) secondaryFindingTitleParts.push(`低于门槛原语 ${belowThresholdCount}`);
+  if (excludedCount > 0) secondaryFindingTitleParts.push(`已驳回/归档/误报 ${excludedCount}`);
+  const secondaryFindingTitle = secondaryFindingTitleParts.join(" · ");
 
   return (
     <article
@@ -275,6 +281,14 @@ export function TaskListCard({
                 {canvas.confirmed_count}
               </strong>
             </span>
+            {secondaryFindingTitle && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[var(--text-muted)]" title={secondaryFindingTitle}>
+                  已折叠 {belowThresholdCount + excludedCount}
+                </span>
+              </>
+            )}
           </div>
           <div className="ds-task-card-time tabular-nums" title={timeTitle}>
             <span>{formatDate(canvas.created_at)}</span>
