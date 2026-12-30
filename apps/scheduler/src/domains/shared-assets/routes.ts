@@ -642,14 +642,18 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
 
   app.post("/shared-assets/:id/promote", async (req, reply) => {
     try {
-      if (!req.actor || !actorHasScope(req.actor, "assets:read")) return reply.code(403).send({ error: "ASSETS_READ_REQUIRED" });
+      if (!req.actor || !actorHasScope(req.actor, "assets:read")) {
+        await audit(req, { action: "auth.denied", resourceType: "route", resourceId: req.routeOptions.url,
+          result: "denied", errorCode: "ASSETS_READ_REQUIRED" });
+        return reply.code(403).send({ error: "ASSETS_READ_REQUIRED" });
+      }
       const id = Id.parse((req.params as { id: string }).id);
       const asset = await resolveAsset(req, id);
       if (asset.scope_type === "platform") throw new Error("asset_platform_lifecycle_forbidden");
       if (asset.scope_type !== "project") throw new Error("asset_scope_forbidden");
       if (!requireWriter(req, reply, false)) return;
       return await sql.begin(async (tx) => {
-        await lockAssetWriteAccess(tx, req, "project", asset.project_id as string, false);
+        await lockAssetWriteAccess(tx, req, "project", asset.project_id as string, true);
         const [current] = await tx`
           SELECT a.*, v.id AS version_id, v.version, v.content_sha256, v.bytes, v.content_type,
                  v.origin AS version_origin, v.created_at AS version_created_at, v.created_by_job_id AS version_job_id,
