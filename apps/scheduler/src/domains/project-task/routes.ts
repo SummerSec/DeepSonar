@@ -491,7 +491,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         id,
         "hub_reason",
         body.kind === "compose" ? body.seed_finding_ids ?? [] : [],
-        { runtimeProfile: body.runtime_profile ?? null, sharedAssetInputs: explicitAssetInputs },
+        { runtimeProfile: body.runtime_profile ?? null, sharedAssetInputs: explicitAssetInputs, persistFrozenCatalog: false },
       );
       const blockers = taskContract ? taskContractRuntimeBlockers(taskContract, initialSnapshot, taskAllowEgress) : [];
       if (blockers.length) return reply.code(409).send({
