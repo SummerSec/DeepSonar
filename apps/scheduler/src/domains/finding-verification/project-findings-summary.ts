@@ -132,11 +132,8 @@ export async function loadProjectFindingsSummary(
   const defaultFilter = defaultHumanAttentionForSeveritySql(projectMinSeverity, "f");
   const belowFilter = belowThresholdForSeveritySql(projectMinSeverity, "f");
   const dismissedFilter = dismissedOrArchivedFindingSql("f");
-  const scopedScopeClause = sql`
-    f.project_id = ${projectId}::uuid
-    AND (${filters.canvas_id}::text[] IS NULL OR j.canvas_id = ANY(${filters.canvas_id}::text[]))
-    ${filters.range ? sql`AND f.created_at >= ${filters.range.from}::timestamptz AND f.created_at < ${filters.range.before}::timestamptz` : sql``}`;
   // One statement/snapshot for all buckets, including during concurrent writes.
+  // project_all keeps whole-project totals independent from canvas/time filters.
   const rows = await sql`
     WITH matching AS MATERIALIZED (
       SELECT f.severity, f.verify_status, f.disposition, f.profile, f.fingerprint,
@@ -148,12 +145,10 @@ export async function loadProjectFindingsSummary(
         ON r.finding_id = f.id AND r.project_id = f.project_id AND r.canvas_id = j.canvas_id
       WHERE ${findingQueryPredicate(filters, { projectMinSeverity })}
     ),
-    scoped_all AS MATERIALIZED (
+    project_all AS MATERIALIZED (
       SELECT f.severity, f.verify_status, f.disposition
       FROM findings f
-      JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
-      JOIN canvases c ON c.id = j.canvas_id AND c.project_id = f.project_id
-      WHERE ${scopedScopeClause}
+      WHERE f.project_id = ${projectId}::uuid
     )
     SELECT 'severity' AS dimension, COALESCE(NULLIF(severity, ''), 'unset') AS key, '' AS title, COUNT(*)::int AS count FROM matching GROUP BY 2
     UNION ALL SELECT 'verify', verify_status, '', COUNT(*)::int FROM matching GROUP BY 2
@@ -164,10 +159,10 @@ export async function loadProjectFindingsSummary(
     UNION ALL SELECT 'distinct_cluster', '', '',
       (COUNT(DISTINCT dedupe_cluster_id) + COUNT(*) FILTER (WHERE dedupe_cluster_id IS NULL))::int
       FROM matching
-    UNION ALL SELECT 'project', '', '', COUNT(*) FILTER (WHERE ${defaultFilter})::int FROM scoped_all f
-    UNION ALL SELECT 'below_threshold', '', '', COUNT(*) FILTER (WHERE ${belowFilter})::int FROM scoped_all f
-    UNION ALL SELECT 'excluded_or_archived', '', '', COUNT(*) FILTER (WHERE ${dismissedFilter})::int FROM scoped_all f
-    UNION ALL SELECT 'project_all', '', '', COUNT(*)::int FROM scoped_all f`;
+    UNION ALL SELECT 'project', '', '', COUNT(*) FILTER (WHERE ${defaultFilter})::int FROM project_all f
+    UNION ALL SELECT 'below_threshold', '', '', COUNT(*) FILTER (WHERE ${belowFilter})::int FROM project_all f
+    UNION ALL SELECT 'excluded_or_archived', '', '', COUNT(*) FILTER (WHERE ${dismissedFilter})::int FROM project_all f
+    UNION ALL SELECT 'project_all', '', '', COUNT(*)::int FROM project_all f`;
   const buckets = (dimension: string) => rows.filter((row) => row.dimension === dimension)
     .map((row) => ({ key: asText(row.key), count: asCount(row.count) }));
   const severity = buckets("severity");
