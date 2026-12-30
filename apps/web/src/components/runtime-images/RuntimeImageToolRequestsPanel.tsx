@@ -680,6 +680,7 @@ export function RuntimeImageToolRequestsPanel({
 
                   {isReviewing && canReviewPlatform && (
                     <div className="theme-surface mt-3 rounded-xl border p-3">
+                      <p className="theme-muted mb-2 text-[11px] leading-5">仅记录审议决定</p>
                       <div className="grid gap-2 md:grid-cols-2">
                         <div>
                           <SearchableSelect

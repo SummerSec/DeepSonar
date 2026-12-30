@@ -269,7 +269,7 @@ test("requests panel shows independent support counts, expands reasons, and guar
     assert.match(text, /项目认同/);
     assert.match(text, /人工认同/);
     assert.equal(text.includes("不会自动安装、删除或修改任何镜像"), false);
-    assert.equal(text.includes("仅更新审议记录"), false);
+    assert.equal(text.includes("仅记录审议决定"), false);
     const notesDetails = mounted.container.querySelector("details");
     assert.ok(notesDetails);
     assert.equal(notesDetails.open, false);
@@ -301,7 +301,7 @@ test("requests panel shows independent support counts, expands reasons, and guar
     await act(async () => {
       reviewBtn.click();
     });
-    assert.equal((mounted.container.textContent ?? "").includes("仅更新审议记录"), false);
+    assert.match(mounted.container.textContent ?? "", /仅记录审议决定/);
     assert.match(mounted.container.textContent ?? "", /审议状态/);
   } finally {
     await mounted.unmount();
