@@ -1378,5 +1378,87 @@ test(
     assert.equal(patchAudit.after_json.lifecycle, "project_reusable");
     assert.equal(patchAudit.after_json.artifact_role, "harness");
     assert.deepEqual(patchAudit.after_json.domain_tags, ["patched"]);
+
+    // 15d. shared_asset.publish 与 shared_asset.upload 审计必须包含元数据字段，同 key 提升记录 before.lifecycle
+    const [findingPublishAudit] = await sql<Array<{ before_json: Record<string, unknown> | null; after_json: Record<string, unknown> }>>`
+      SELECT before_json, after_json FROM audit_logs
+      WHERE action = 'shared_asset.publish'
+        AND resource_id = ${String(recoveredFindingPub.asset.id)}
+        AND result = 'ok'
+      ORDER BY id DESC LIMIT 1`;
+    assert.ok(findingPublishAudit);
+    assert.equal(findingPublishAudit.after_json.lifecycle, "project_reusable");
+    assert.equal(findingPublishAudit.after_json.source_canvas_id, promoteRejCanvasId);
+    assert.equal(findingPublishAudit.after_json.artifact_role, "other");
+    assert.ok(Array.isArray(findingPublishAudit.after_json.domain_tags));
+
+    const firstCanvasPub = await promFindingPublisher(
+      {
+        scope: "project",
+        key: "tmp/agent-promote-audit.txt",
+        content_type: "text/plain",
+        source_path: "/workspace/agent-promote.txt",
+        role: "evidence",
+        tags: ["audit-tag"],
+      },
+      randomUUID(),
+      async () => Buffer.from("agent-promote-v1"),
+    );
+    assert.equal(firstCanvasPub.lifecycle, "canvas_artifact");
+    const promotedCanvasPub = await promFindingPublisher(
+      {
+        scope: "project",
+        key: "tmp/agent-promote-audit.txt",
+        content_type: "text/plain",
+        source_path: "/workspace/agent-promote.txt",
+        lifecycle: "project_reusable",
+        role: "harness",
+        tags: ["audit-tag", "reusable"],
+      },
+      randomUUID(),
+      async () => Buffer.from("agent-promote-v2"),
+    );
+    assert.equal(promotedCanvasPub.lifecycle, "project_reusable");
+    const [promotePublishAudit] = await sql<Array<{ before_json: Record<string, unknown> | null; after_json: Record<string, unknown> }>>`
+      SELECT before_json, after_json FROM audit_logs
+      WHERE action = 'shared_asset.publish'
+        AND resource_id = ${String(promotedCanvasPub.asset.id)}
+        AND result = 'ok'
+      ORDER BY id DESC LIMIT 1`;
+    assert.ok(promotePublishAudit);
+    assert.equal(promotePublishAudit.before_json?.lifecycle, "canvas_artifact");
+    assert.equal(promotePublishAudit.after_json.lifecycle, "project_reusable");
+    assert.equal(promotePublishAudit.after_json.source_canvas_id, promoteRejCanvasId);
+    assert.equal(promotePublishAudit.after_json.artifact_role, "harness");
+    assert.deepEqual(promotePublishAudit.after_json.domain_tags, ["audit-tag", "reusable"]);
+
+    const uploadAuditRes = await app.inject({
+      method: "POST",
+      url: `/projects/${promoteRejProjectId}/shared-assets`,
+      headers: {
+        ...promReadWriteHeaders,
+        "content-type": "application/octet-stream",
+        "x-asset-content-type": "text/plain",
+        "x-asset-key": "tmp/upload-audit-meta.txt",
+        "x-asset-lifecycle": "canvas_artifact",
+        "x-asset-source-canvas-id": promoteRejCanvasId,
+        "x-asset-role": "evidence",
+        "x-asset-tags": JSON.stringify(["upload-meta"]),
+      },
+      payload: Buffer.from("upload-audit-content"),
+    });
+    assert.equal(uploadAuditRes.statusCode, 201, uploadAuditRes.body);
+    const uploadedAuditAssetId = String(uploadAuditRes.json().id);
+    const [uploadAudit] = await sql<Array<{ after_json: Record<string, unknown> }>>`
+      SELECT after_json FROM audit_logs
+      WHERE action = 'shared_asset.upload'
+        AND resource_id = ${uploadedAuditAssetId}
+        AND result = 'ok'
+      ORDER BY id DESC LIMIT 1`;
+    assert.ok(uploadAudit);
+    assert.equal(uploadAudit.after_json.lifecycle, "canvas_artifact");
+    assert.equal(uploadAudit.after_json.source_canvas_id, promoteRejCanvasId);
+    assert.equal(uploadAudit.after_json.artifact_role, "evidence");
+    assert.deepEqual(uploadAudit.after_json.domain_tags, ["upload-meta"]);
   },
 );
