@@ -38,7 +38,7 @@ Fact 列表、详情与人工动作响应的只读 `usage` 投影分别描述用
 
 项目设置 `maxConcurrentJobs=null` 清除项目覆盖并继承全局，`0` 暂停新 claim；全局不限时仍允许显式有限项目值。项目列表 `max_concurrent_jobs` 与 Dashboard `global_cap` 均可为 `null`（无有限分母时 `utilization` 为 `null`）；`/dashboard/ops` 的 `jobs.concurrency.active` 与 `utilization` 仅统计实际占用执行槽位的 `claimed`、`provisioning`、`running`，排除 `pending` 与 `waiting_human`。`GET /health` 的 `concurrency_limits` 暴露三项当前全局生效值（字段 `null` 为不限，整对象 `null` 表示读数不可用），权限与就绪条件不变。
 
-Dashboard 汇总 `totals` 契约区分（#1995）：`GET /dashboard/overview` 的 `totals` 新增必填非负整数 `open_needs_human_findings`，仅统计 `verify_status = 'needs_human'` 且处于开放处置集合（`open` / `accepted` / `human_reproducing`，`COALESCE(disposition, 'open')`）的发现数，同时保持 `distributions.findings` 为原始 `verify_status` 计数；`GET /dashboard/ops` 的 `totals` 仍为原有 4 字段（`projects`、`tasks`、`jobs`、`findings`），不包含 `open_needs_human_findings`，调用方不得将两个端点的 `totals` 共用同一类型。
+Dashboard 汇总 `totals` 契约区分（#1995 / #2011 阶段 1）：`GET /dashboard/overview` 与 `GET /dashboard/ops` 均统一按所属项目有效 `minVerifySeverity` 收敛 Finding 统计并排除已驳回（`refuted`/`false_positive`）、归档（`archived`）与确认误报（`rejected_fp`），同时返回可选次级计数 `below_threshold_findings` 与 `excluded_or_archived_findings`。`GET /dashboard/overview` 的 `totals` 仍保留必填非负整数 `open_needs_human_findings`（开放处置集合 `open` / `accepted` / `human_reproducing`，`COALESCE(disposition, 'open')`），`distributions.findings` 保留原始 `verify_status` 分布键（含 `refuted`/`inconclusive` 以便与 `ops` 键集对称）；`GET /dashboard/ops` 的 `totals` 不包含 `open_needs_human_findings`，调用方不得将两个端点的 `totals` 共用同一类型。
 
 ### 退休运行镜像（#964）
 
@@ -214,7 +214,7 @@ Web 将选中的首日零点和末日次日零点分别按浏览器本地时区�
 | 管理接口 | 时间口径 |
 | --- | --- |
 | `GET /projects/:id/canvases` | 按画布创建时间，与任务状态及知识整理历史条件相交。 |
-| `GET /findings` 和 `GET /projects/:id/findings/summary` | 按首次发现时间 `f.created_at` 筛选后分页、聚合。全项目基数 `project_total` 保持不变。 |
+| `GET /findings` 和 `GET /projects/:id/findings/summary` | 按首次发现时间 `f.created_at` 筛选后分页、聚合；默认按所属项目有效 `minVerifySeverity` 收敛并排除 `refuted`/`false_positive`/`archived`/`rejected_fp`。支持 `attention_scope=default\|below_threshold\|excluded_or_archived\|all`（未显式传时尊重 `fingerprint`/`severity`/已驳回或归档筛选）。`project_total` 为默认活跃口径全量，另返回 `project_all_total`、`min_verify_severity`、`below_threshold_count`、`excluded_or_archived_count`。 |
 | `GET /projects/:id/reports` | 仅匹配成功报告的 `summary_json.generated_at`，先筛时间再按版本归组，省略空组。返回匹配的总报告版本及各已确认发现的区间内最新版本。 |
 
 历史报告列表按每项区间内最新版本展示和计数，正文及下载绑定命中的报告 ID。历史日期视图不判断当前是否过时，按生成时间倒序排列（同时间按报告 ID 稳定排序）。没有生成时间的导入报告和未完成的生成请求保留在「全部时间」。
