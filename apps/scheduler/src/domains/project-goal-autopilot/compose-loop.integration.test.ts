@@ -332,6 +332,7 @@ if (!testDatabaseUrl) {
         assert.equal(sourceById.get(pMedB)?.severity, "medium", "来源中危原语 severity 不得被改写");
         assert.equal(sourceById.get(pMedB)?.verify_status, "pending", "来源中危原语 verify_status 不得被改写");
       } finally {
+        await sql`DELETE FROM events WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ${project2017}::uuid)`;
         await sql`DELETE FROM findings WHERE project_id = ${project2017}::uuid`;
         await sql`DELETE FROM finding_research WHERE project_id = ${project2017}::uuid`;
         await sql`DELETE FROM finding_dedupe_clusters WHERE project_id = ${project2017}::uuid`;
