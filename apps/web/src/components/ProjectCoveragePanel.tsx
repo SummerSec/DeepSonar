@@ -106,6 +106,8 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
   const [dedupeHints, setDedupeHints] = useState<ProjectCoverageDedupeHint[]>([]);
   const [filteredTotal, setFilteredTotal] = useState<number | null>(null);
   const [hasMore, setHasMore] = useState(false);
+  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
+  const [loadedOffset, setLoadedOffset] = useState(0);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -113,6 +115,15 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
   const [refreshTick, setRefreshTick] = useState(0);
 
   const hasFilters = Boolean(statusFilter || surfaceKindFilter || appliedQuery.trim());
+  const currentQueryKey = JSON.stringify({
+    projectId,
+    statusFilter,
+    surfaceKindFilter,
+    appliedQuery: appliedQuery.trim(),
+    offset,
+  });
+  const isStaleQuery = loadedQueryKey !== currentQueryKey;
+  const hasCurrentData = summary !== null && !isStaleQuery;
 
   const reload = useCallback(() => setRefreshTick((v) => v + 1), []);
 
@@ -155,6 +166,8 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
         setDedupeHints(res.dedupe_hints);
         setFilteredTotal(res.filtered_total);
         setHasMore(res.has_more);
+        setLoadedQueryKey(currentQueryKey);
+        setLoadedOffset(offset);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
@@ -165,6 +178,8 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
           setDedupeHints([]);
           setFilteredTotal(null);
           setHasMore(false);
+          setLoadedQueryKey(null);
+          setLoadedOffset(0);
           setError(null);
           return;
         }
@@ -175,7 +190,7 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [projectId, statusFilter, surfaceKindFilter, appliedQuery, offset, refreshTick]);
+  }, [projectId, statusFilter, surfaceKindFilter, appliedQuery, offset, refreshTick, currentQueryKey]);
 
   if (accessDenied) {
     return (
@@ -198,18 +213,20 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
 
   const filterSummary = summary === null
     ? (error ? "加载失败" : "正在加载…")
-    : `当前筛选 ${filteredTotal ?? 0} / 全项目 ${summary.total}`;
+    : isStaleQuery
+      ? (error ? "加载失败" : "正在加载…")
+      : `当前筛选 ${filteredTotal ?? 0} / 全项目 ${summary.total}`;
 
   return (
     <div className="space-y-4">
       {summary ? (
-        <div className="rounded-2xl bg-[var(--panel)] p-4 ring-1 ring-[var(--line)]">
+        <div className="ds-surface p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="text-[12px] font-medium text-[var(--text-strong)]">
               全项目覆盖汇总（共 {summary.total} 项）
             </div>
             <div className="text-[12px] text-[var(--muted)]">
-              当前筛选：{filteredTotal ?? 0} 项
+              {isStaleQuery ? (error ? "当前筛选加载失败" : "正在加载筛选结果…") : `当前筛选：${filteredTotal ?? 0} 项`}
             </div>
           </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
@@ -227,13 +244,13 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
           </div>
         </div>
       ) : loading ? (
-        <div className="rounded-2xl bg-[var(--panel)] p-4 ring-1 ring-[var(--line)]" aria-busy="true">
-          <div className="mb-3 h-4 w-44 animate-pulse rounded bg-[var(--surface-hover)]" />
+        <div className="ds-surface p-4" aria-busy="true">
+          <div className="mb-3 h-4 w-44 motion-safe:animate-pulse rounded bg-[var(--surface-hover)]" />
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
             {Array.from({ length: 5 }, (_, idx) => (
               <div
                 key={idx}
-                className="h-16 animate-pulse rounded-xl bg-[var(--bg)] ring-1 ring-[var(--line)]"
+                className="h-16 motion-safe:animate-pulse rounded-xl bg-[var(--bg)] ring-1 ring-[var(--line)]"
               />
             ))}
           </div>
@@ -318,7 +335,7 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
         </div>
       </div>
 
-      {summary !== null && error && (
+      {hasCurrentData && error && (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[12px]"
@@ -335,9 +352,9 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
         </div>
       )}
 
-      {summary === null && loading ? (
+      {(summary === null && loading) || (isStaleQuery && loading) ? (
         <PageSkeleton rows={4} />
-      ) : summary === null && error ? (
+      ) : !hasCurrentData && error ? (
         <EmptyState
           title="项目覆盖面加载失败"
           hint={error}
@@ -360,8 +377,9 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
           }
         />
       ) : (
-        <div className="overflow-x-auto rounded-2xl bg-[var(--panel)] ring-1 ring-[var(--line)]">
-          <table className="w-full min-w-[720px] border-collapse text-left">
+        <div className="ds-surface">
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[720px] border-collapse text-left">
             <thead>
               <tr className="border-b border-[var(--line)] text-[11px] font-medium text-[var(--muted)]">
                 <th className="px-4 py-3">覆盖项</th>
@@ -409,11 +427,12 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
               ))}
             </tbody>
           </table>
+          </div>
         </div>
       )}
 
-      {summary !== null && dedupeHints.length > 0 && (
-        <section className="rounded-2xl bg-[var(--panel)] p-4 ring-1 ring-[var(--line)]">
+      {hasCurrentData && dedupeHints.length > 0 && (
+        <section className="ds-surface p-4">
           <h3 className="text-[13px] font-medium text-[var(--text-strong)]">
             跨任务重合提示（{dedupeHints.length}）
           </h3>
@@ -448,16 +467,16 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
         </section>
       )}
 
-      {summary !== null && (filteredTotal ?? 0) > PAGE_LIMIT && (
+      {hasCurrentData && (filteredTotal ?? 0) > PAGE_LIMIT && (
         <div className="flex items-center justify-between text-[12px] text-[var(--muted)]">
           <span>
-            第 {offset + 1}–{Math.min(offset + items.length, filteredTotal ?? 0)} 条 / 共 {filteredTotal ?? 0} 条
+            第 {loadedOffset + 1}–{Math.min(loadedOffset + items.length, filteredTotal ?? 0)} 条 / 共 {filteredTotal ?? 0} 条
           </span>
           <div className="flex items-center gap-2">
             <SecondaryButton
               type="button"
               onClick={() => setOffset((v) => Math.max(0, v - PAGE_LIMIT))}
-              disabled={offset === 0}
+              disabled={offset === 0 || loading || isStaleQuery}
             >
               <ChevronLeft size={13} trigger="auto" />
               上一页
@@ -465,7 +484,7 @@ export function ProjectCoveragePanel({ projectId }: ProjectCoveragePanelProps) {
             <SecondaryButton
               type="button"
               onClick={() => setOffset((v) => v + PAGE_LIMIT)}
-              disabled={!hasMore}
+              disabled={!hasMore || loading || isStaleQuery}
             >
               下一页
               <ChevronRight size={13} trigger="auto" />

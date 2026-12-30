@@ -361,6 +361,27 @@ if (!testDatabaseUrl) {
         assert.ok(projectAllPage1.total >= 3);
         assert.equal(projectAllPage1.has_more, true);
         assert.equal("blob_uri" in projectAllPage1.items[0]!, false);
+        const projectAllPage2 = await listProjectWorkspaceSnapshots(sql, {
+          projectId: projectA,
+          limit: 2,
+          offset: 2,
+        });
+        const page1Ids = new Set(projectAllPage1.items.map((item) => item.id));
+        assert.ok(projectAllPage2.items.length >= 1);
+        assert.equal(
+          projectAllPage2.items.some((item) => page1Ids.has(item.id)),
+          false,
+          "second page must not repeat snapshot IDs from first page",
+        );
+        const unionIds = new Set([
+          ...projectAllPage1.items.map((item) => item.id),
+          ...projectAllPage2.items.map((item) => item.id),
+        ]);
+        assert.ok(unionIds.has(canvasBSnap.id), "paginated union must include canvas B snapshot");
+        assert.equal(
+          unionIds.size,
+          projectAllPage1.items.length + projectAllPage2.items.length,
+        );
         const projectCanvasBOnly = await listProjectWorkspaceSnapshots(sql, {
           projectId: projectA,
           canvasId: canvasB,

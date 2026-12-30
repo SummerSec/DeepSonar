@@ -90,6 +90,8 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [hasLoaded, setHasLoaded] = useState(false);
+  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
+  const [loadedOffset, setLoadedOffset] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [accessDenied, setAccessDenied] = useState(false);
@@ -100,6 +102,9 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
   const [refreshTick, setRefreshTick] = useState(0);
 
   const hasFilters = Boolean(kindFilter || statusFilter);
+  const currentQueryKey = JSON.stringify({ projectId, kindFilter, statusFilter, offset });
+  const isStaleQuery = loadedQueryKey !== currentQueryKey;
+  const hasCurrentData = hasLoaded && !isStaleQuery;
 
   const reload = useCallback(() => setRefreshTick((v) => v + 1), []);
 
@@ -145,6 +150,8 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
         setTotal(res.total);
         setHasMore(res.has_more);
         setHasLoaded(true);
+        setLoadedQueryKey(currentQueryKey);
+        setLoadedOffset(offset);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
@@ -154,6 +161,8 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
           setTotal(0);
           setHasMore(false);
           setHasLoaded(false);
+          setLoadedQueryKey(null);
+          setLoadedOffset(0);
           setError(null);
           return;
         }
@@ -164,7 +173,7 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [projectId, kindFilter, statusFilter, offset, refreshTick]);
+  }, [projectId, kindFilter, statusFilter, offset, refreshTick, currentQueryKey]);
 
   async function handleDownload(item: ProjectWorkspaceSnapshotItem) {
     setBusyId(item.id);
@@ -184,6 +193,10 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
     setFeedback(null);
     try {
       await workspaceSnapshotsApi.archive(projectId, item.canvas_id, item.id);
+      if (revokeTarget?.id === item.id) {
+        setRevokeTarget(null);
+        setRevokeReason("");
+      }
       setFeedback({ tone: "ok", text: `已归档 v${item.snapshot_version}` });
       reload();
     } catch (err) {
@@ -224,7 +237,7 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
     );
   }
 
-  const filterSummary = !hasLoaded
+  const filterSummary = !hasCurrentData
     ? (error ? "加载失败" : "正在加载…")
     : `共 ${total} 个快照`;
 
@@ -299,7 +312,7 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
         </div>
       )}
 
-      {hasLoaded && error && (
+      {hasCurrentData && error && (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[12px]"
@@ -317,14 +330,14 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
       )}
 
       {canWrite && revokeTarget && (
-        <div className="rounded-xl bg-[var(--panel)] p-4 ring-1 ring-[var(--line)]">
+        <div className="ds-surface p-4">
           <div className="space-y-3">
             <div>
               <div className="text-[13px] font-medium text-[var(--text-strong)]">
                 撤销快照 v{revokeTarget.snapshot_version}（{WORKSPACE_SNAPSHOT_KIND_LABEL[revokeTarget.kind]}）
               </div>
               <p className="mt-1 text-[12px] text-[var(--muted)]">
-                撤销后立即停止新任务挂载与归档下载，操作不可恢复；已在运行中的任务会继续执行直至结束。
+                撤销操作不可恢复，将立即停止新任务挂载与归档下载，已运行的任务继续至结束。
               </p>
             </div>
             <div className="flex flex-wrap items-end gap-2">
@@ -362,9 +375,9 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
         </div>
       )}
 
-      {!hasLoaded && loading ? (
+      {(!hasLoaded && loading) || (isStaleQuery && loading) ? (
         <PageSkeleton rows={4} />
-      ) : !hasLoaded && error ? (
+      ) : (!hasCurrentData && error) ? (
         <EmptyState
           title="工作区快照加载失败"
           hint={error}
@@ -386,8 +399,9 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
           }
         />
       ) : (
-        <div className="overflow-x-auto rounded-2xl bg-[var(--panel)] ring-1 ring-[var(--line)]">
-          <table className="w-full min-w-[760px] border-collapse text-left">
+        <div className="ds-surface">
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[760px] border-collapse text-left">
             <thead>
               <tr className="border-b border-[var(--line)] text-[11px] font-medium text-[var(--muted)]">
                 <th className="px-4 py-3">快照</th>
@@ -488,19 +502,20 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
               })}
             </tbody>
           </table>
+          </div>
         </div>
       )}
 
-      {hasLoaded && total > PAGE_LIMIT && (
+      {hasCurrentData && total > PAGE_LIMIT && (
         <div className="flex items-center justify-between text-[12px] text-[var(--muted)]">
           <span>
-            第 {offset + 1}–{Math.min(offset + items.length, total)} 条 / 共 {total} 条
+            第 {loadedOffset + 1}–{Math.min(loadedOffset + items.length, total)} 条 / 共 {total} 条
           </span>
           <div className="flex items-center gap-2">
             <SecondaryButton
               type="button"
               onClick={() => setOffset((v) => Math.max(0, v - PAGE_LIMIT))}
-              disabled={offset === 0}
+              disabled={offset === 0 || loading || isStaleQuery}
             >
               <ChevronLeft size={13} trigger="auto" />
               上一页
@@ -508,7 +523,7 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
             <SecondaryButton
               type="button"
               onClick={() => setOffset((v) => v + PAGE_LIMIT)}
-              disabled={!hasMore}
+              disabled={!hasMore || loading || isStaleQuery}
             >
               下一页
               <ChevronRight size={13} trigger="auto" />

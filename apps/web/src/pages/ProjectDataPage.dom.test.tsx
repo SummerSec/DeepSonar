@@ -743,3 +743,180 @@ test("ProjectDataPage 覆盖面区分无记录与筛选无匹配，支持重试�
     await cleanup();
   }
 });
+
+test("ProjectDataPage 快照视图翻页与切筛选失败不保留旧页、不渲染倒挂区间且归档收起撤销表单", async () => {
+  const initialPath = `/projects/${PROJECT_ID}/data?view=snapshots`;
+  const { dom, container, root, cleanup } = await setupDom(initialPath);
+  const originalFetch = globalThis.fetch;
+  const makeItem = (idx: number) => ({
+    ...makeSnapshotResponse().items[0] as Record<string, unknown>,
+    id: `22222222-2222-4222-8222-${String(idx).padStart(12, "0")}`,
+    snapshot_version: idx + 1,
+    canvas_title: `快照页项-${idx + 1}`,
+  });
+  let failNextPage = false;
+  let failFiltered = false;
+  const offsets: number[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes("/api/auth/status")) {
+      return new Response(JSON.stringify({ auth_required: true, has_users: true, version: "0.11.2" }), { status: 200 });
+    }
+    if (url.includes("/api/auth/me")) {
+      return new Response(JSON.stringify({
+        auth_required: true,
+        authenticated: true,
+        actor: { type: "api_token", name: "snap-editor", role: "editor", scopes: ["assets:read", "assets:write"] },
+        user: null,
+      }), { status: 200 });
+    }
+    if (url.includes("/archive") && init?.method === "POST") {
+      return new Response(JSON.stringify({ snapshot: makeItem(0), active_ref_count: 0 }), { status: 200 });
+    }
+    if (url.includes("/workspace-snapshots")) {
+      const parsed = new URL(url, "http://127.0.0.1");
+      const offset = Number(parsed.searchParams.get("offset") ?? "0");
+      offsets.push(offset);
+      if (failNextPage && offset === 20) {
+        return new Response(JSON.stringify({ error: "第二页加载失败" }), { status: 500 });
+      }
+      if (failFiltered && parsed.searchParams.get("status") === "archived") {
+        return new Response(JSON.stringify({ error: "筛选请求失败" }), { status: 500 });
+      }
+      const all = Array.from({ length: 45 }, (_, i) => makeItem(i));
+      const slice = all.slice(offset, offset + 20);
+      return new Response(JSON.stringify({
+        project_id: PROJECT_ID,
+        items: slice,
+        total: 45,
+        limit: 20,
+        offset,
+        has_more: offset + slice.length < 45,
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ items: [], result_revision: "r1" }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    await renderWorkbench(root, initialPath);
+    assert.match(container.textContent ?? "", /第 1–20 条 \/ 共 45 条/);
+
+    // 1. 打开第 1 项撤销表单后点击第 1 项归档：成功后撤销表单必须自动收起
+    const firstRow = container.querySelector("tbody tr");
+    assert.ok(firstRow);
+    const revokeBtn = [...firstRow.querySelectorAll("button")].find((b) => b.textContent?.trim() === "撤销");
+    assert.ok(revokeBtn);
+    await act(async () => {
+      revokeBtn.click();
+    });
+    await flush();
+    assert.ok(container.querySelector('input[aria-label="撤销原因"]'));
+    const archiveBtn = [...firstRow.querySelectorAll("button")].find((b) => b.textContent?.trim() === "归档");
+    assert.ok(archiveBtn);
+    await act(async () => {
+      archiveBtn.click();
+    });
+    await flush();
+    assert.equal(container.querySelector('input[aria-label="撤销原因"]'), null, "归档同快照后必须收起撤销表单");
+
+    // 2. 翻到第 2 页失败：不得出现第 21–20 条倒挂区间，也不得允许继续点下一页跳到 offset=40
+    failNextPage = true;
+    const nextBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("下一页"));
+    assert.ok(nextBtn);
+    await act(async () => {
+      nextBtn.click();
+    });
+    await flush();
+    const afterPageFail = container.textContent ?? "";
+    assert.match(afterPageFail, /工作区快照加载失败/);
+    assert.doesNotMatch(afterPageFail, /第 21–20 条/);
+    assert.doesNotMatch(afterPageFail, /快照页项-1\b/);
+    assert.equal(offsets.includes(40), false);
+    assert.equal(
+      [...container.querySelectorAll("button")].some((b) => b.textContent?.includes("下一页")),
+      false,
+      "翻页失败时不得保留旧分页栏允许继续翻页",
+    );
+
+    // 3. 切筛选失败：不展示旧页数据
+    failNextPage = false;
+    failFiltered = true;
+    const statusTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="快照状态"]');
+    assert.ok(statusTrigger);
+    await act(async () => {
+      statusTrigger.click();
+    });
+    await flush();
+    const archivedOption = [...dom.window.document.querySelectorAll('[role="option"]')].find((el) =>
+      el.textContent?.includes("已归档"),
+    ) as HTMLElement | undefined;
+    assert.ok(archivedOption);
+    await act(async () => {
+      archivedOption.click();
+    });
+    await flush();
+    const afterFilterFail = container.textContent ?? "";
+    assert.match(afterFilterFail, /工作区快照加载失败/);
+    assert.doesNotMatch(afterFilterFail, /共 45 个快照/);
+    assert.doesNotMatch(afterFilterFail, /快照页项-1\b/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await cleanup();
+  }
+});
+
+test("ProjectDataPage 覆盖面切筛选失败时不保留旧筛选列表与旧重合提示", async () => {
+  const initialPath = `/projects/${PROJECT_ID}/data?view=coverage`;
+  const { dom, container, root, cleanup } = await setupDom(initialPath);
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/api/auth/status")) {
+      return new Response(JSON.stringify({ auth_required: true, has_users: true, version: "0.11.2" }), { status: 200 });
+    }
+    if (url.includes("/api/auth/me")) {
+      return new Response(JSON.stringify({
+        auth_required: true,
+        authenticated: true,
+        actor: { type: "api_token", name: "reader", role: "viewer", scopes: ["tasks:read"] },
+        user: null,
+      }), { status: 200 });
+    }
+    if (url.includes("/coverage")) {
+      if (url.includes("q=broken")) {
+        return new Response(JSON.stringify({ error: "覆盖筛选失败" }), { status: 500 });
+      }
+      return new Response(JSON.stringify(makeCoverageResponse()), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    await renderWorkbench(root, initialPath);
+    assert.match(container.textContent ?? "", /用户登录接口/);
+    assert.match(container.textContent ?? "", /跨任务重合提示（1）/);
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="搜索覆盖键或标题"]');
+    assert.ok(searchInput);
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")?.set;
+      setter?.call(searchInput, "broken");
+      searchInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    const searchBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "搜索");
+    assert.ok(searchBtn);
+    await act(async () => {
+      searchBtn.click();
+    });
+    await flush();
+    const text = container.textContent ?? "";
+    assert.match(text, /项目覆盖面加载失败/);
+    assert.doesNotMatch(text, /用户登录接口/);
+    assert.doesNotMatch(text, /跨任务重合提示（1）/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await cleanup();
+  }
+});
