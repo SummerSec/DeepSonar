@@ -18,6 +18,7 @@ const ALERT_CODE_LABELS: Readonly<Record<string, string>> = {
 };
 
 const RECONCILE_SUFFIX_RE = /\s*\(ended_at=[^)]*\)\s*$/u;
+const SHIPPER_DROPPED_FALLBACK_RE = /^sidecar shipper dropped \d+ record\(s\)$/u;
 
 function resolveAlertGroupLabel(session: TrafficCaptureSessionItem): string {
   const code = (session.alert_code ?? "").trim();
@@ -32,6 +33,9 @@ function resolveAlertGroupLabel(session: TrafficCaptureSessionItem): string {
     }
     if (stripped === "closed by boot reconcile after job/attempt termination") {
       return ALERT_CODE_LABELS.boot_reconcile_orphan!;
+    }
+    if (SHIPPER_DROPPED_FALLBACK_RE.test(stripped)) {
+      return ALERT_CODE_LABELS.shipper_dropped!;
     }
     return stripped;
   }

@@ -26,6 +26,7 @@ import { ProjectTrafficPage } from "./pages/ProjectTrafficPage";
 import { api } from "./api";
 import {
   TRAFFIC_SESSION_SAMPLE_LIMIT,
+  TrafficSessionAlertBanner,
   summarizeTrafficSessionAlerts,
 } from "./components/TrafficSessionAlertBanner";
 import {
@@ -1762,4 +1763,76 @@ test("#2019 summarizeTrafficSessionAlerts collapses timestamped reaper/boot reco
     { reason: "采集传输丢弃记录", count: 1, dropped: 3 },
     { reason: "调度器重启后补结", count: 1, dropped: 0 },
   ]);
+});
+
+test("#2019 summarizeTrafficSessionAlerts merges numeric shipper fallback messages while preserving specific errors", async () => {
+  const sessions = [
+    makeCaptureSession({
+      id: "sd1",
+      status: "incomplete",
+      alert_code: "shipper_dropped",
+      alert_message: "sidecar shipper dropped 1 record(s)",
+      records_dropped: 1,
+    }),
+    makeCaptureSession({
+      id: "sd2",
+      status: "incomplete",
+      alert_code: "shipper_dropped",
+      alert_message: "sidecar shipper dropped 3 record(s)",
+      records_dropped: 3,
+    }),
+    makeCaptureSession({
+      id: "sd-http",
+      status: "incomplete",
+      alert_code: "shipper_dropped",
+      alert_message: "http_502",
+      records_dropped: 2,
+    }),
+    makeCaptureSession({
+      id: "r3",
+      status: "incomplete",
+      alert_code: "reaper_terminated",
+      alert_message: "closed by reaper after job/attempt termination (ended_at=attempt_finished_at; reconciled_at=2026-12-30T04:00:00.000Z)",
+    }),
+  ];
+  const summary = summarizeTrafficSessionAlerts(sessions);
+  assert.equal(summary.sessionCount, 4);
+  assert.equal(summary.totalDropped, 6);
+  assert.deepEqual(summary.reasonGroups, [
+    { reason: "采集传输丢弃记录", count: 2, dropped: 4 },
+    { reason: "http_502", count: 1, dropped: 2 },
+    { reason: "任务终止后由清理器补结", count: 1, dropped: 0 },
+  ]);
+
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1/traffic" });
+  const previous = new Map<string, PropertyDescriptor | undefined>();
+  for (const key of ["window", "document", "navigator", "HTMLElement", "Node", "IS_REACT_ACT_ENVIRONMENT"] as const) {
+    previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  }
+  Object.defineProperty(globalThis, "window", { value: dom.window, configurable: true });
+  Object.defineProperty(globalThis, "document", { value: dom.window.document, configurable: true });
+  Object.defineProperty(globalThis, "navigator", { value: dom.window.navigator, configurable: true });
+  Object.defineProperty(globalThis, "HTMLElement", { value: dom.window.HTMLElement, configurable: true });
+  Object.defineProperty(globalThis, "Node", { value: dom.window.Node, configurable: true });
+  Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { value: true, configurable: true });
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(dom.window.document.getElementById("root")!);
+  try {
+    await act(async () => {
+      root.render(createElement(TrafficSessionAlertBanner, { sessions }));
+    });
+    const text = dom.window.document.body.textContent ?? "";
+    assert.match(text, /采集传输丢弃记录/);
+    assert.match(text, /http_502/);
+    assert.match(text, /任务终止后由清理器补结/);
+    assert.doesNotMatch(text, /sidecar shipper dropped/);
+    assert.doesNotMatch(text, /ended_at=/);
+  } finally {
+    await act(async () => root.unmount());
+    dom.window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
 });
