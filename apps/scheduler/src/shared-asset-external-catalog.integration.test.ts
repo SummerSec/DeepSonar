@@ -1055,7 +1055,33 @@ test(
       VALUES (${probeJobId}, ${projectId}, ${canvasA}, 'audit', 'failed', ${sql.json(preflightSnap as never)})`;
     const [probeJobRow] = await sql`SELECT * FROM jobs WHERE id = ${probeJobId}`;
     assert.ok(probeJobRow);
-    await frozenSnapshotStaleDetail(sql, probeJobRow as Record<string, unknown>);
+    const staleDetail = await frozenSnapshotStaleDetail(sql, probeJobRow as Record<string, unknown>);
+    assert.equal(
+      Boolean(staleDetail?.stale_fields.includes("current_snapshot_unresolvable")),
+      false,
+      `frozenSnapshotStaleDetail 不得提前解析失败: ${staleDetail?.resolution_error ?? ""}`,
+    );
+    const { resolveCurrentSnapshotForExistingJob } = await import("./domains/job-control/rerun.js");
+    const probeResolved: { value: { revision: string; assets: readonly { version_id: string }[] } | null } = { value: null };
+    const probeCurrentSnap = await resolveCurrentSnapshotForExistingJob(sql, probeJobRow as Record<string, unknown>, {
+      onFrozenCatalogResolved: (catalog) => {
+        probeResolved.value = catalog;
+      },
+    });
+    assert.ok(probeResolved.value, "resolveCurrentSnapshotForExistingJob 必须触发只读目录回调");
+    const probeNewRev = probeResolved.value.revision;
+    assert.ok(probeNewRev);
+    assert.notEqual(probeNewRev, preflightSnap.shared_assets_catalog_ref);
+    assert.equal(probeCurrentSnap.shared_assets_catalog_ref, probeNewRev);
+    assert.equal(
+      probeResolved.value.assets.some((item) => item.version_id === String(orphanProbeAsset.version_id)),
+      true,
+      "探测快照候选必须包含新增的 orphanProbeAsset",
+    );
+    const [{ probe_new_rev_count }] = await sql<[{ probe_new_rev_count: number }]>`
+      SELECT COUNT(*)::int AS probe_new_rev_count FROM shared_asset_frozen_catalogs
+      WHERE project_id = ${projectId} AND selection_revision = ${probeNewRev}`;
+    assert.equal(probe_new_rev_count, 0, "新增探测 revision 在只读路径下不得落库");
     const [{ cat_count_after_stale_detail }] = await sql<[{ cat_count_after_stale_detail: number }]>`
       SELECT COUNT(*)::int AS cat_count_after_stale_detail FROM shared_asset_frozen_catalogs WHERE project_id = ${projectId}`;
     assert.equal(cat_count_after_stale_detail, cat_count_before_probe, "frozenSnapshotStaleDetail 只读探测不得写入外置目录");
@@ -1132,5 +1158,91 @@ test(
       SELECT COUNT(*)::int AS deferred_report_after FROM shared_asset_frozen_catalogs
       WHERE project_id = ${projectId} AND selection_revision = ${deferredAlignedRef}`;
     assert.equal(deferred_report_after, 1);
+
+    // 15. POST /shared-assets/:id/promote 权限审计与拒绝分支回归（独立项目夹具，不影响前序断言）
+    const promoteRejProjectId = randomUUID();
+    const promoteRejCanvasId = `canvas-prom-${randomUUID().slice(0, 8)}`;
+    await sql`INSERT INTO projects(id, name) VALUES (${promoteRejProjectId}, 'promote 拒绝回归项目')`;
+    await sql`INSERT INTO canvases(id, project_id, title, target_json)
+      VALUES (${promoteRejCanvasId}, ${promoteRejProjectId}, 'promote 拒绝画布', '{"network_policy":{"allow_egress":false}}'::jsonb)`;
+    const promWriteOnlyHeaders = await mintToken(promoteRejProjectId, ["assets:write"]);
+    const promReadWriteHeaders = await mintToken(promoteRejProjectId, ["assets:read", "assets:write"]);
+    const promAdminHeaders = await mintToken(null, ["assets:read", "assets:write", "assets:manage", "admin"]);
+    const promFindingJobId = randomUUID();
+    const promFindingId = randomUUID();
+    await sql`INSERT INTO jobs(id, project_id, canvas_id, type, status, agent_snapshot_json)
+      VALUES (${promFindingJobId}, ${promoteRejProjectId}, ${promoteRejCanvasId}, 'audit', 'succeeded', '{"name":"audit"}'::jsonb)`;
+    await sql`INSERT INTO findings(id, project_id, job_id, fingerprint, title)
+      VALUES (${promFindingId}, ${promoteRejProjectId}, ${promFindingJobId}, 'prom-rej-f1', 'Promote Reject Finding')`;
+
+    const promArchivedAsset = await createSharedAsset({
+      scope: "project",
+      projectId: promoteRejProjectId,
+      key: "tmp/prom-archived.txt",
+      contentType: "text/plain",
+      bytes: Buffer.from("archived-canvas-artifact"),
+      origin: "human",
+      actor: "tester",
+      lifecycle: "canvas_artifact",
+      sourceCanvasId: promoteRejCanvasId,
+    });
+    await sql`UPDATE shared_assets SET status = 'archived' WHERE id = ${String(promArchivedAsset.id)}`;
+
+    const deniedPromoteRes = await app.inject({
+      method: "POST",
+      url: `/shared-assets/${promArchivedAsset.id}/promote`,
+      headers: promWriteOnlyHeaders,
+    });
+    assert.equal(deniedPromoteRes.statusCode, 403);
+    assert.equal(deniedPromoteRes.json().error, "ASSETS_READ_REQUIRED");
+    const deniedPromoteAudits = await sql<Array<{ id: string }>>`
+      SELECT id::text FROM audit_logs
+      WHERE action = 'auth.denied'
+        AND resource_id = '/shared-assets/:id/promote'
+        AND result = 'denied'
+        AND error_code = 'ASSETS_READ_REQUIRED'`;
+    assert.ok(deniedPromoteAudits.length >= 1, "promote 缺少 assets:read 拒绝时必须写入 auth.denied 审计");
+
+    const promPlatformAsset = await createSharedAsset({
+      scope: "platform",
+      key: `platform/prom-rej-${randomUUID().slice(0, 8)}.txt`,
+      contentType: "text/plain",
+      bytes: Buffer.from("platform-promote-forbidden"),
+      origin: "human",
+      actor: "admin",
+    });
+    const platformPromoteRes = await app.inject({
+      method: "POST",
+      url: `/shared-assets/${promPlatformAsset.id}/promote`,
+      headers: promAdminHeaders,
+    });
+    assert.equal(platformPromoteRes.statusCode, 403);
+    assert.equal(platformPromoteRes.json().error, "asset_platform_lifecycle_forbidden");
+
+    const promFindingAsset = await createSharedAsset({
+      scope: "finding",
+      projectId: promoteRejProjectId,
+      findingId: promFindingId,
+      key: "finding/prom-rej.txt",
+      contentType: "text/plain",
+      bytes: Buffer.from("finding-promote-forbidden"),
+      origin: "human",
+      actor: "tester",
+    });
+    const findingPromoteRes = await app.inject({
+      method: "POST",
+      url: `/shared-assets/${promFindingAsset.id}/promote`,
+      headers: promReadWriteHeaders,
+    });
+    assert.equal(findingPromoteRes.statusCode, 403);
+    assert.equal(findingPromoteRes.json().error, "asset_scope_forbidden");
+
+    const archivedPromoteRes = await app.inject({
+      method: "POST",
+      url: `/shared-assets/${promArchivedAsset.id}/promote`,
+      headers: promReadWriteHeaders,
+    });
+    assert.equal(archivedPromoteRes.statusCode, 409);
+    assert.equal(archivedPromoteRes.json().error, "asset_archived");
   },
 );
