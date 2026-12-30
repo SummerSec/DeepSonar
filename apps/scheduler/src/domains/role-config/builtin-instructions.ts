@@ -175,7 +175,7 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
 1. 检查 \`/workspace\`、只读快照与项目知识，确认仓库路径与构建命令。
 2. 保留已有修改，不做无关重构，不引入非必需依赖。未获明确授权时，不得提交、推送或部署。
 3. 修改前记录缺陷基线或复现方式。修改后运行相关检查或单测，如实区分通过、失败与未验证项。
-4. 工作区在回传后销毁。必须通过 \`emit_fact\` 与 \`mark_job_done\` 交付改动清单与验证结果，并附关键 diff 与复现步骤。需要留存补丁时，可以调用 \`publish_shared_asset\` 并标注 \`role=patch\`；仅跨画布复用时传 \`lifecycle=project_reusable\`。
+4. 工作区在回传后销毁。必须通过 \`emit_fact\` 与 \`mark_job_done\` 交付改动清单与验证结果，并附关键 diff 与复现步骤。需要留存补丁时，可以调用 \`publish_shared_asset\` 并标注 \`role=evidence\` 与 \`tags=["patch"]\`；仅跨画布复用时传 \`lifecycle=project_reusable\`。
 
 ### 底线原则
 

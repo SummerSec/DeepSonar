@@ -1,6 +1,7 @@
 import {
   assetFacets, type AssetClassification, type AssetClassificationChanges, type AssetClassificationDetail,
   type AssetFacet, type AssetSelections, type FindingAttentionScope, type FindingInconclusiveBody, type FindingVerificationControl,
+  type SharedAssetArtifactRole, type SharedAssetLifecycle,
   type SharedAssetRetentionAction, type SharedAssetRetentionProjection, type SharedAssetRetentionSweepResult,
   type SharedAssetUsageSummary, type SharedAssetVersionUsageSummary,
 } from "@deepsonar/shared-types";
@@ -444,9 +445,9 @@ export interface SharedAsset {
   origin: "human" | "agent" | "system";
   immutable: boolean;
   labels_json: Record<string, string>;
-  lifecycle?: "canvas_artifact" | "project_reusable";
+  lifecycle?: SharedAssetLifecycle;
   source_canvas_id?: string | null;
-  artifact_role?: "source_package" | "binary" | "firmware" | "config" | "traffic_capture" | "poc" | "script" | "analysis_report" | "evidence" | "patch" | "other";
+  artifact_role?: SharedAssetArtifactRole;
   domain_tags?: string[];
   status: "active" | "archived" | "quarantined";
   current_version: number;
@@ -552,8 +553,8 @@ export function attachmentPath(owner: AttachmentOwner, versionId: string) {
 export type SharedAssetFilter = Partial<AssetSelections> & {
   query?: string;
   labels?: Record<string, string>;
-  lifecycle?: "canvas_artifact" | "project_reusable";
-  artifact_role?: "source_package" | "binary" | "firmware" | "config" | "traffic_capture" | "poc" | "script" | "analysis_report" | "evidence" | "patch" | "other";
+  lifecycle?: SharedAssetLifecycle;
+  artifact_role?: SharedAssetArtifactRole;
   domain_tag?: string;
   source_canvas_id?: string;
   unclassified?: AssetFacet;
@@ -575,8 +576,8 @@ export interface SharedAssetUpdateBody {
   content_type?: string;
   summary?: string | null;
   labels?: Record<string, string>;
-  lifecycle?: "canvas_artifact" | "project_reusable";
-  artifact_role?: "source_package" | "binary" | "firmware" | "config" | "traffic_capture" | "poc" | "script" | "analysis_report" | "evidence" | "patch" | "other";
+  lifecycle?: SharedAssetLifecycle;
+  artifact_role?: SharedAssetArtifactRole;
   domain_tags?: string[];
 }
 
