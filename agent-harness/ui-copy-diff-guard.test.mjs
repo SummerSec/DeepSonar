@@ -189,6 +189,50 @@ test("runUiCopyDiffGuard 在真实 Git 仓库中只拦新增行并在无效修�
 
     // 无效修订必须抛错 fail closed。
     assert.throws(() => runUiCopyDiffGuard({ root: repo, base: "deadbeef00000000", head: spacedSha }));
+
+    // 分叉场景 1：main 删除旧违规文案后，PR 仅改动非 Web 文件时必须按 merge-base 比较并放行。
+    git("checkout", "-b", "feat/non-web-change", okSha);
+    writeFileSync(path.join(repo, "README.md"), "# non web change\n", "utf8");
+    git("add", "README.md");
+    git("commit", "-m", "pr-non-web");
+    const prNonWebSha = git("rev-parse", "HEAD");
+
+    git("checkout", "-B", "main-after-cleanup", okSha);
+    writeFileSync(
+      file,
+      `export const Card = () => <p>旧内容</p>;\nexport const Tag = () => <span>活跃</span>;\n`,
+      "utf8",
+    );
+    git("add", ".");
+    git("commit", "-m", "main-cleanup");
+    const mainAfterCleanupSha = git("rev-parse", "HEAD");
+
+    const forkNonWebResult = runUiCopyDiffGuard({
+      root: repo,
+      base: mainAfterCleanupSha,
+      head: prNonWebSha,
+    });
+    assert.equal(forkNonWebResult.checkedFiles, 0);
+    assert.deepEqual(forkNonWebResult.violations, []);
+
+    // 分叉场景 2：同一分叉上 PR 新增 Web 违规行时，只检出 PR 自身新增行，不误报 main 已删旧行。
+    git("checkout", "-b", "feat/web-change", prNonWebSha);
+    const prWebFile = path.join(targetDir, "PrOnly.tsx");
+    writeFileSync(prWebFile, `export const PrBad = () => <p>仅展示最近 10 条可见理由。</p>;\n`, "utf8");
+    git("add", ".");
+    git("commit", "-m", "pr-web-bad");
+    const prWebBadSha = git("rev-parse", "HEAD");
+
+    const forkWebResult = runUiCopyDiffGuard({
+      root: repo,
+      base: mainAfterCleanupSha,
+      head: prWebBadSha,
+    });
+    assert.equal(forkWebResult.checkedFiles, 1);
+    assert.equal(forkWebResult.violations.length, 1);
+    assert.equal(forkWebResult.violations[0].filePath, "apps/web/src/components/PrOnly.tsx");
+    assert.equal(forkWebResult.violations[0].line, 1);
+    assert.equal(forkWebResult.violations[0].rule, "banned_pattern");
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
