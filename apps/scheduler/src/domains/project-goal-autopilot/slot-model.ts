@@ -307,6 +307,7 @@ export interface ProjectStateFingerprintInput {
   latestGoalMessageId?: string | null;
   latestGoalMessageAt?: string | null;
   latestAssetVersionAt: string | null;
+  reusableAssetVersionDigest?: string | null;
   platformBlockerCode: string | null;
 }
 
@@ -323,6 +324,7 @@ export function computeProjectStateFingerprint(input: ProjectStateFingerprintInp
     latest_goal_message_id: input.latestGoalMessageId ?? null,
     latest_goal_message_at: input.latestGoalMessageAt ?? null,
     latest_asset_version_at: input.latestAssetVersionAt ?? null,
+    reusable_asset_version_digest: input.reusableAssetVersionDigest ?? null,
     platform_blocker_code: input.platformBlockerCode ?? null,
   };
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
