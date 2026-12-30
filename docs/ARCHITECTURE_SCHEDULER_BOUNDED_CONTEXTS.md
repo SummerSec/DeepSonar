@@ -2,7 +2,7 @@
 
 # Scheduler 限界上下文与锁矩阵
 
-> 同步日期：2026-11-04（#871 上下文锁序与分候选页领取）
+> 同步日期：2026-12-30（#871 上下文锁序与分候选页领取；收敛画布锁降级为 FOR NO KEY UPDATE）
 >
 > 状态：**已实现（Issue #37 已关闭）。** 本文记录现行领域边界与锁契约，不是待实施的重设计方案。若文档与实现不一致，以 `apps/scheduler/src/domains/*` 下的现行模块为准。
 
@@ -69,12 +69,12 @@ SQL 适配器还显式检查既有恢复路径和批量取消的前置条件。�
 | Canvas 破坏性重试 | `deepsonar_dispatch_claim` → `canvases` 行（`FOR UPDATE`）→ Job 行、运行时数据行和 Canvas 节点 | 取得前两把锁后，重新检查活跃 Job。不得仅凭预检读取的结果清除运行时数据行。 |
 | 运行时上下文持久化（#871 部分修复） | Job 行（`FOR UPDATE`）→ 活跃 Attempt 行 → Attempt 上下文与 Job 证据 → **提交** | 与 Gateway 准入时先锁 Job、再调用 `beginEffect` 的顺序一致。若 Job 不存在、Attempt 不活跃或 Job 与 Attempt 不匹配，两份投影一并回滚。不重试外部请求。该修复不涵盖 #871 的其他路径。 |
 | 仅涉及 Job 的事件接入（Event ingress (Job-only)） | Job 行（`FOR UPDATE`）→ 向 `event_dedup` 插入唯一记录 → 为 `events` 分配序号并插入记录 → 仅涉及 Job 的副作用（job-only side effects）→ **提交（commit）** | Job 行锁使 `MAX(job_seq)+1` 串行执行。遇到重复的 `event_id` 时，在执行副作用前返回。 |
-| 涉及 Canvas 的事件接入（Canvas-aware target） | Canvas 行（`FOR UPDATE`）→ Job 行（`FOR UPDATE`）→ Job/Intent/Report 目标行（`FOR UPDATE`）→ 向 `event_dedup` 插入唯一记录 → 为 `events` 分配序号并插入记录 → Canvas/Finding/Hub 副作用 → **提交（commit）** | 事件追加与语义副作用必须在同一事务中完成（The append and semantic effects are one atomic transaction）。副作用失败时，追加的事件和去重标记一并回滚。预检所得的 Canvas 线索包含来源、目标和节点快照，按顺序加锁后必须逐项复核。若目标变化或 PostgreSQL 返回 `40P01` / `55P03`，最多尝试三次；仍失败则拒绝继续，不得反向加锁。 |
-| Dispatcher 插入或更新节点、失败收尾 | Canvas 行（`FOR UPDATE`）→ Job CAS（`failExecution` / 资源准备重试 / 执行截断重试）→ `canvas_nodes` / `canvas_edges` → 推进 Hub | 与事件接入和终态处理一样，先锁 Canvas，使变更日志触发器可以重入 `canvases` 锁。严禁先执行 `UPDATE canvas_nodes` 再等待 Canvas 锁。sidecar 自动重试按已消耗的 `provision_retry` 尝试次数设限；Pi 流截断自动重试按已消耗的 `pi_stream_truncated` 尝试次数设限。两者均不按 `attempt_no` 设限。Pi 流截断使用 `retryTruncatedExecution`（状态为 `running` 且 `started_at IS NOT NULL`），不使用 `retryProvisioning`。 |
-| Reaper / reconcile 节点终态处理 | Canvas 行（`FOR UPDATE`）→ `canvas_nodes` → 推进 Hub（同一事务） | 标记节点终态与唤醒空闲 Hub 共用外层 Canvas 锁。不得先写节点，再另开事务处理 Hub。仅当 `lease_expires_at < now()` 且 `heartbeat_at` 和最新的 `events.created_at` 均早于该租约到期时间时，`reapLeaseOrphans` 才将运行中的 Job 标为 `orphan`。`reapWaitingHumanTimeout` 只对 Job 执行 CAS（`waiting_human` → `failed`）；随后处理悬空人工节点过期时，先锁 Canvas，再锁 `canvas_nodes`，不得改写 Finding 的 `verify_status`。 |
+| 涉及 Canvas 的事件接入（Canvas-aware target） | Canvas 行（`FOR NO KEY UPDATE`，与外键 `FOR KEY SHARE` 兼容）→ Job 行（`FOR UPDATE`）→ Job/Intent/Report 目标行（`FOR UPDATE`）→ 向 `event_dedup` 插入唯一记录 → 为 `events` 分配序号并插入记录 → Canvas/Finding/Hub 副作用 → **提交（commit）** | 事件追加与语义副作用必须在同一事务中完成（The append and semantic effects are one atomic transaction）。副作用失败时，追加的事件和去重标记一并回滚。预检所得的 Canvas 线索包含来源、目标和节点快照，按顺序加锁后必须逐项复核。若目标变化或 PostgreSQL 返回 `40P01` / `55P03`，最多尝试三次；仍失败则拒绝继续，不得反向加锁。 |
+| Dispatcher 插入或更新节点、失败收尾 | Canvas 行（`FOR NO KEY UPDATE`，与外键 `FOR KEY SHARE` 兼容）→ Job CAS（`failExecution` / 资源准备重试 / 执行截断重试）→ `canvas_nodes` / `canvas_edges` → 推进 Hub | 与事件接入和终态处理一样，先锁 Canvas，使变更日志触发器可以重入 `canvases` 锁。严禁先执行 `UPDATE canvas_nodes` 再等待 Canvas 锁。sidecar 自动重试按已消耗的 `provision_retry` 尝试次数设限；Pi 流截断自动重试按已消耗的 `pi_stream_truncated` 尝试次数设限。两者均不按 `attempt_no` 设限。Pi 流截断使用 `retryTruncatedExecution`（状态为 `running` 且 `started_at IS NOT NULL`），不使用 `retryProvisioning`。 |
+| Reaper / reconcile 节点终态处理 | Canvas 行（`FOR NO KEY UPDATE`，与外键 `FOR KEY SHARE` 兼容）→ `canvas_nodes` → 推进 Hub（同一事务） | 标记节点终态与唤醒空闲 Hub 共用外层 Canvas 锁。不得先写节点，再另开事务处理 Hub。仅当 `lease_expires_at < now()` 且 `heartbeat_at` 和最新的 `events.created_at` 均早于该租约到期时间时，`reapLeaseOrphans` 才将运行中的 Job 标为 `orphan`。`reapWaitingHumanTimeout` 只对 Job 执行 CAS（`waiting_human` → `failed`）；随后处理悬空人工节点过期时，先锁 Canvas，再锁 `canvas_nodes`，不得改写 Finding 的 `verify_status`。 |
 | Job 取消后标记节点 | Job CAS（`cancelJob` / `cancelJobsOnCanvas`）→ 后续更新节点时先锁 Canvas，再执行 `UPDATE` | 生命周期 CAS 只涉及 Job。写节点时先锁 Canvas，再锁 `canvas_nodes`，避免与事件接入形成死锁。 |
 | 任务归档 / 硬删除（#904 评审） | 领取咨询锁 → Canvas（`FOR UPDATE`）→ 排序后的 Job（`FOR UPDATE`）→ Attempt / 副作用 / 节点 → **提交** → 中止资源准备并清理沙箱 | 保留检查涵盖直接关联 Canvas 的工作、所有 Job/Attempt 知识治理引用和设备租约历史。`deferProvisionInterruption` 将外部取消推迟到提交后执行，回滚不得中止仍在运行的提供方操作。归档必须先锁 Canvas，再执行生命周期 CAS。 |
-| 收敛终态处理与恢复 | `canvases` 行（`FOR UPDATE`）→ `findings` 行（`FOR UPDATE`）→ `finding_verification_rounds` 行（`FOR UPDATE`）→ Job / 节点 | Canvas 是收敛流程的外层锁。Verify 和 Hub 路径都先锁 Canvas。 |
+| 收敛终态处理与恢复 | `canvases` 行（`FOR NO KEY UPDATE`，与外键 `FOR KEY SHARE` 兼容）→ `findings` 行（`FOR UPDATE`）→ `finding_verification_rounds` 行（`FOR UPDATE`）→ Job / 节点 | Canvas 是收敛流程的外层锁。Verify 和 Hub 路径都先锁 Canvas。 |
 | 报告接入与恢复 | `canvases` 行 → `task_reports` 行 → 报告 Job / 节点 | 与 `report.ts` 既有的 `canvas → task_reports → jobs/nodes` 契约一致。 |
 | 凭据或运行时变更 | `deepsonar_dispatch_claim` → Credential 行（`FOR UPDATE`）→ 读取依赖该凭据的 RoleConfig / Job | 防止运行时快照读取到提供方或凭据变更只完成了一部分的中间状态。 |
 

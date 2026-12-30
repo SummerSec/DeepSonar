@@ -228,7 +228,7 @@ if (!testDatabaseUrl) {
           const holder = captureOutcome(sessionB.begin(async (raw) => {
             const tx = raw as unknown as TestSql;
             assert.equal((await tx`SELECT pg_backend_pid() AS pid`)[0].pid, bPid);
-            await tx`SELECT id FROM canvases WHERE id = ${f.canvasId} FOR UPDATE`;
+            await tx`SELECT id FROM canvases WHERE id = ${f.canvasId} FOR NO KEY UPDATE`;
             canvasHeld.resolve();
             await updateJob.promise;
             const [job] = await tx`UPDATE jobs SET priority = priority + 1,
@@ -264,13 +264,13 @@ if (!testDatabaseUrl) {
           const outcomes = Promise.all([holder, finalization]);
           try {
             await canvasHeld.promise;
-            await waitForBlocked(sql, aPid, bPid, /\bSELECT\b[\s\S]*\bFROM canvases\b[\s\S]*\bFOR UPDATE\b/i);
+            await waitForBlocked(sql, aPid, bPid, /\bSELECT\b[\s\S]*\bFROM canvases\b[\s\S]*\bFOR NO KEY UPDATE\b/i);
             updateJob.resolve();
             await jobUpdated.promise;
             // UPDATE would deadlock if A owned Job before waiting on Canvas;
             // NOWAIT fails if A owned Attempt/effects/nodes/tokens prematurely.
             // B still holds the whole bundle; A must remain at the Canvas query.
-            await waitForBlocked(sql, aPid, bPid, /\bSELECT\b[\s\S]*\bFROM canvases\b[\s\S]*\bFOR UPDATE\b/i);
+            await waitForBlocked(sql, aPid, bPid, /\bSELECT\b[\s\S]*\bFROM canvases\b[\s\S]*\bFOR NO KEY UPDATE\b/i);
             assert.deepEqual(await readBundle(f), before, "no terminal state/token audit may escape before commit");
           } finally {
             release();
