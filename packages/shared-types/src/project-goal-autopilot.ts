@@ -125,6 +125,12 @@ export const ProposedNextTaskItemSchema = z.object({
   dedupe_rationale: safeSingleLineText(1, 500).describe(
     "非重复依据（必填，单行 1..500 字符）。说明本任务与已有画布相比覆盖了哪一新切面。",
   ),
+  kind: z.enum(["standard", "compose"]).optional().describe(
+    "可选：任务类型，默认 standard。设为 compose 时必须同时提供 2..8 条去重 seed_finding_ids，仅用于跨中低危原语受控串链。",
+  ),
+  seed_finding_ids: z.array(z.string().uuid()).min(2).max(8).optional().describe(
+    "仅 kind='compose' 必填：2..8 条不同去重簇且位于同组件/相邻攻击面的未否定原语 Finding UUID（来自 composable_primitive_groups）。standard 任务严禁携带。",
+  ),
   allow_egress: z.boolean().optional().describe(
     "可选：是否允许新画布子作业出网。默认继承项目规则 project_runtime_policy.allow_egress——通常应省略。"
     + "画布创建时该属性会永久冻结写入画布与全部子作业快照，创建后不可中途补开或为单个 Worker 单独放行。"
@@ -146,14 +152,72 @@ export const ProposedNextTaskItemSchema = z.object({
     "可选：创建入口 Job 时预挂的项目活跃共享资产列表（最多 20 项，须从 active_shared_assets 成对复制 version_id 与 content_sha256）。"
     + "省略时不预挂，且创建后不可自动补挂到已有入口 Job；目标依赖共享源码包或材料且不出网时漏传会导致阻塞。",
   ),
-}).strict();
+}).strict().superRefine((item, ctx) => {
+  const kind = item.kind ?? "standard";
+  if (kind === "standard" && item.seed_finding_ids !== undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["seed_finding_ids"],
+      message: "standard 任务禁止携带 seed_finding_ids。",
+    });
+  }
+  if (kind === "compose") {
+    if (!item.seed_finding_ids || item.seed_finding_ids.length < 2) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["seed_finding_ids"],
+        message: "compose 任务必须提供 2..8 条去重的 seed_finding_ids。",
+      });
+      return;
+    }
+    const lower = item.seed_finding_ids.map((id) => id.toLowerCase());
+    if (new Set(lower).size !== lower.length) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["seed_finding_ids"],
+        message: "seed_finding_ids 不得包含重复 UUID。",
+      });
+    }
+  }
+});
 export type ProposedNextTaskItem = z.infer<typeof ProposedNextTaskItemSchema>;
 
 export const ProposeNextTasksPayload = z.object({
   tasks: z.array(ProposedNextTaskItemSchema).min(1).max(MAX_MAX_CONCURRENT_TASKS),
   summary: safeSingleLineText(1, 500),
-}).strict();
+}).strict().superRefine((data, ctx) => {
+  const composeCount = data.tasks.filter((task) => task.kind === "compose").length;
+  if (composeCount > 1) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["tasks"],
+      message: "单次唤醒最多允许派发 1 个 compose 任务。",
+    });
+  }
+});
 export type ProposeNextTasksInput = z.infer<typeof ProposeNextTasksPayload>;
+
+export interface GoalAutopilotComposablePrimitiveItem {
+  id: string;
+  title: string;
+  location: string | null;
+  severity: string | null;
+  verify_status: string;
+  disposition: string;
+  canvas_id: string | null;
+  dedupe_cluster_key: string;
+  created_at: string;
+}
+
+export interface GoalAutopilotComposablePrimitiveGroup {
+  asset_key: string;
+  distinct_cluster_count: number;
+  suggested_seed_finding_ids: string[];
+  seed_fingerprint: string;
+  active_canvas_id: string | null;
+  cooldown_canvas_id: string | null;
+  primitives: GoalAutopilotComposablePrimitiveItem[];
+}
 
 export const SupersedeBlockedTaskPayload = z.object({
   blocked_canvas_id: safeSingleLineText(1, 128).describe(

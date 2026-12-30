@@ -44,6 +44,7 @@ const GOAL_AUTOPILOT_LOCK_NAMESPACE = 883401;
 
 import {
   formatGoalAutopilotFindingsSection,
+  queryComposablePrimitiveGroups,
   queryProjectFindingsSummary,
   RECENT_CONFIRMED_FINDINGS_LIMIT,
   type GoalAutopilotConfirmedFindingItem,
@@ -164,9 +165,13 @@ async function snapshotHasSelfHealCandidate(
   const details = snapshot.waitingHumanDetails;
   if (!details || details.length === 0) return false;
   if (!details.some((d) => d.dispatched_by_goal_autopilot)) return false;
+  const projectRules = await rulesForProject(db, snapshot.projectId).catch(() => null);
   const projectAllowEgress = typeof snapshot.projectAllowEgress === "boolean"
     ? snapshot.projectAllowEgress
-    : await rulesForProject(db, snapshot.projectId).then((r) => Boolean(r.allowEgress)).catch(() => false);
+    : Boolean(projectRules?.allowEgress);
+  const minVerifySeverity = projectRules?.minVerifySeverity ?? "medium";
+  const composablePrimitiveGroups = await queryComposablePrimitiveGroups(db, snapshot.projectId, minVerifySeverity)
+    .catch(() => []);
   const activeAssetVersionIds = await listActiveProjectSharedAssetVersionIds(db, snapshot.projectId);
   return details.some((detail) =>
     evaluateWaitingHumanSelfHealEligibility({
@@ -210,9 +215,13 @@ export async function buildBoundedProjectSummary(
     ORDER BY v.created_at DESC
     LIMIT 20`;
 
+  const projectRules = await rulesForProject(db, snapshot.projectId).catch(() => null);
   const projectAllowEgress = typeof snapshot.projectAllowEgress === "boolean"
     ? snapshot.projectAllowEgress
-    : await rulesForProject(db, snapshot.projectId).then((r) => Boolean(r.allowEgress)).catch(() => false);
+    : Boolean(projectRules?.allowEgress);
+  const minVerifySeverity = projectRules?.minVerifySeverity ?? "medium";
+  const composablePrimitiveGroups = await queryComposablePrimitiveGroups(db, snapshot.projectId, minVerifySeverity)
+    .catch(() => []);
 
   const availableRuntimeImages = await listHubRuntimeImageCatalog(db, snapshot.projectId)
     .then((entries) => entries.slice(0, 20).map((img) => ({
@@ -287,6 +296,8 @@ export async function buildBoundedProjectSummary(
       })),
     findings_summary: findingsSection.findings_summary,
     recent_confirmed_findings: findingsSection.recent_confirmed_findings,
+    min_verify_severity: minVerifySeverity,
+    composable_primitive_groups: composablePrimitiveGroups,
     active_shared_assets: recentAssets.map((a) => ({
       logical_key: a.logical_key,
       version: Number(a.current_version),
