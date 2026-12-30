@@ -133,7 +133,7 @@ jobs:
             sleep 2
           done
           curl -fsS http://127.0.0.1:18081/health
-          SANDBOX_IMAGE="$SANDBOX_IMAGE" node --input-type=module <<'EOF'
+          SANDBOX_IMAGE="$SANDBOX_IMAGE" pnpm --filter @deepsonar/runtime-sandbox exec node --input-type=module <<'EOF'
           import assert from "node:assert/strict";
           import { Sandbox } from "@alibaba-group/opensandbox";
           const sandbox = await Sandbox.create({
@@ -190,7 +190,7 @@ jobs:
             sleep 2
           done
           curl -fsS http://127.0.0.1:18081/health
-          SANDBOX_IMAGE="$SANDBOX_IMAGE" node --input-type=module <<'EOF'
+          SANDBOX_IMAGE="$SANDBOX_IMAGE" pnpm --filter @deepsonar/runtime-sandbox exec node --input-type=module <<'EOF'
           import assert from "node:assert/strict";
           import { Sandbox } from "@alibaba-group/opensandbox";
           const sandbox = await Sandbox.create({
