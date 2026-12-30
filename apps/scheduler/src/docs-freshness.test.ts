@@ -83,7 +83,13 @@ const DEAD_TOKEN_DOCS = new Set([
   "docs/RUNTIME_ROLE_IMAGE_MATRIX.md",
 ]);
 
-const DEAD_TOKENS = ["project_managed", "image_strategy", "role_runtime_images", "项目镜像策略"];
+const DEAD_TOKENS = [
+  "project_managed",
+  "image_strategy",
+  "role_runtime_images",
+  "项目镜像策略",
+  "language-server.clangd",
+];
 
 /** `pnpm` 后面不是脚本名的常见写法。 */
 const NON_SCRIPT_TOKENS = new Set(["install", "exec", "dlx", "add", "run", "workspace"]);

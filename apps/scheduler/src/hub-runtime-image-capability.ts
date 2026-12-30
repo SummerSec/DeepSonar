@@ -100,8 +100,8 @@ const OFFICIAL_HUB_IMAGE_CAPABILITIES: Readonly<Record<string, HubRuntimeImageCa
     not_included: "固定扫描规则包、Chromium 浏览器本体、决策扫描器",
     suited_roles: ["audit", "analyze"],
     suited_evidence: ["C++ 静态检查", "Chrome 源码阅读"],
-    selection_hints: ["审计 Chromium/C++ 树选 chrome-audit", "需要跑浏览器选 chrome-test", "需要 C/C++ 符号导航时提案 language-server.clangd（需 compile_commands.json）"],
-    capabilities: ["cpp-toolchain", "clang", "source-inspection", "language-server.clangd"],
+    selection_hints: ["审计 Chromium/C++ 树选 chrome-audit", "需要跑浏览器选 chrome-test"],
+    capabilities: ["cpp-toolchain", "clang", "source-inspection"],
   },
   "deepsonar-chrome-fuzz": {
     purpose: "V8/Chrome 模糊测试：钉死 d8 + sanitizer/libFuzzer",

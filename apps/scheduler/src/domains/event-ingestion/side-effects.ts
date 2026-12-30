@@ -232,7 +232,6 @@ export interface EventIngestionSideEffectPorts {
       taskPromptOverride?: string | null;
       roleDefinition?: HubRoleDefinitionPayload | null;
       baseRoleName?: string | null;
-      languageServerCapabilityId?: string | null;
       cliCapabilityIds?: readonly string[] | null;
       piExtensionIds?: readonly string[] | null;
       isVerificationReview?: boolean;
@@ -779,16 +778,13 @@ export function createEventIngestionSideEffectApplication(
           throw invalidModel(`intents.${index}.model_ref`, provider?.models.map((entry) => entry.model_id));
         }
       }
-      const intentLs = typeof intent.language_server_capability_id === "string"
-        ? intent.language_server_capability_id.trim()
-        : "";
       const intentCliCaps = Array.isArray(intent.cli_capability_ids)
         ? intent.cli_capability_ids.map((id: unknown) => String(id).trim()).filter(Boolean)
         : [];
       const intentPiExt = Array.isArray(intent.pi_extension_ids)
         ? intent.pi_extension_ids.map((id: unknown) => String(id).trim()).filter(Boolean)
         : [];
-      if (phase === "preflight" && (key || intentCli || intentProvider || intent.model_ref || intent.model_requirements || intent.role_prompt || intent.role_definition || intentLs || intentCliCaps.length > 0 || intentPiExt.length > 0)) {
+      if (phase === "preflight" && (key || intentCli || intentProvider || intent.model_ref || intent.model_requirements || intent.role_prompt || intent.role_definition || intentCliCaps.length > 0 || intentPiExt.length > 0)) {
         try {
           await ports.resolveAgentSnapshotForJob(
             tx,
@@ -804,7 +800,6 @@ export function createEventIngestionSideEffectApplication(
               taskPromptOverride: intent.role_prompt ?? null,
               roleDefinition: intent.role_definition ?? null,
               baseRoleName: intent.role_definition ? intent.role : null,
-              languageServerCapabilityId: intentLs || null,
               cliCapabilityIds: intentCliCaps.length > 0 ? intentCliCaps : null,
               piExtensionIds: intentPiExt.length > 0 ? intentPiExt : null,
               isGoalReview: Boolean(intent.goal_review), canvasId, persistFrozenCatalog: false,
@@ -1064,7 +1059,6 @@ export function createEventIngestionSideEffectApplication(
             taskPromptOverride: intent.role_prompt ?? null,
             roleDefinition: intent.role_definition ?? null,
             baseRoleName: intent.role_definition ? baseRole : null,
-            languageServerCapabilityId: intent.language_server_capability_id ?? null,
             cliCapabilityIds: Array.isArray(intent.cli_capability_ids) ? intent.cli_capability_ids : null,
             piExtensionIds: Array.isArray(intent.pi_extension_ids) ? intent.pi_extension_ids : null,
             isVerificationReview: isVerifyReview, isGoalReview: Boolean(intent.goal_review), canvasId,

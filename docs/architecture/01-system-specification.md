@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-27
+> 同步日期：2026-12-31
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -360,11 +360,11 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-CAP-001 发现目录不等于授权
 
-- **规范要求**：能力发现（目录/Manifest）不是授权。Scheduler 必须按项目范围、Job 快照、平台工具 allowlist、镜像兼容性和网络策略决定可执行集合；Pack、Skill、CLI、LSP 不得拥有第二执行通道。
+- **规范要求**：能力发现（目录/Manifest）不是授权。Scheduler 必须按项目范围、Job 快照、平台工具 allowlist、镜像兼容性和网络策略决定可执行集合；Pack、Skill、CLI 不得拥有第二执行通道。
 - **决策来源**：Agent 可以自主选择能力，但实际权限必须由内核在当前 Job 边界内重新准入。
 - **实现状态**：as-built；catalog/discovery 仅提供选择入口，admit 路径重新校验可执行集合。
-- **代码入口**：[Capability Pack](../../apps/scheduler/src/domains/capability-pack/)、[CLI admission](../../apps/scheduler/src/domains/cli-capability/admit.ts)、[LSP admission](../../apps/scheduler/src/domains/language-server-capability/admit.ts)、[Extension admission](../../apps/scheduler/src/domains/extension-materialization/admit.ts)。
-- **验证证据**：`pnpm ci:unit:capability-pack`、`pnpm ci:unit:cli-capability`、`pnpm ci:unit:language-server`；人工尝试扩展工具/镜像/出网/项目范围应被拒绝。
+- **代码入口**：[Capability Pack](../../apps/scheduler/src/domains/capability-pack/)、[CLI admission](../../apps/scheduler/src/domains/cli-capability/admit.ts)、[Extension admission](../../apps/scheduler/src/domains/extension-materialization/admit.ts)。
+- **验证证据**：`pnpm ci:unit:capability-pack`、`pnpm ci:unit:cli-capability`；人工尝试扩展工具/镜像/出网/项目范围应被拒绝。
 
 ### FR-CAP-002 Job 级能力发现
 
@@ -390,13 +390,13 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **代码入口**：[Capability discovery](../../apps/scheduler/src/domains/capability-pack/discovery.ts)、[role snapshot policy](../../apps/scheduler/src/domains/role-runtime-snapshot/application.ts)、[platform tools tighten 测试](../../apps/scheduler/src/domains/role-runtime-snapshot/platform-tools-tighten-697.test.ts)。
 - **验证证据**：`pnpm ci:unit:capability-pack`、`pnpm ci:unit:bounded-contexts`。
 
-### FR-CAP-005 受治理 LSP 与 CLI Capability
+### FR-CAP-005 受治理 CLI Capability
 
-- **规范要求**：语言服务器和通用 CLI 必须以登记的 Capability Module/Pack 进入目录、经镜像兼容性与前置条件校验并冻结；Agent 不得在 Job 内任意安装 LSP/CLI 或以未准入命令静默降级，CLI 输出只能作为 Evidence/Fact 输入。
-- **决策来源**：工具二进制和 JSON-RPC 面是供应链与执行权限边界，不能由任务内容任意改变。
-- **实现状态**：as-built（首期模块/CLI）；其它语言服务器与后续工具保持目录缺失时 fail closed。
-- **代码入口**：[LSP admission](../../apps/scheduler/src/domains/language-server-capability/admit.ts)、[CLI admission](../../apps/scheduler/src/domains/cli-capability/admit.ts)、[能力契约测试](../../apps/scheduler/src/domains/language-server-capability/language-server-capability.test.ts)。
-- **验证证据**：`pnpm ci:unit:language-server`、`pnpm ci:unit:capability-pack`、`pnpm ci:images`。
+- **规范要求**：通用 CLI 必须以登记的 Capability Module/Pack 进入目录、经镜像兼容性与前置条件校验并冻结；Agent 不得在 Job 内任意安装 CLI 或以未准入命令静默降级，CLI 输出只能作为 Evidence/Fact 输入。
+- **决策来源**：工具二进制与调用边界是供应链与执行权限边界，不能由任务内容任意改变。
+- **实现状态**：as-built（首期通用 CLI 与 `binary.rea.cli`）；未登记或未上架工具保持目录缺失时 fail closed。历史未接线的语言服务器能力切片已在 #2065 物理移除，镜像预装工具（如 `deepsonar-chrome-audit` 的 `clangd`）按镜像离线工具手册使用。
+- **代码入口**：[CLI admission](../../apps/scheduler/src/domains/cli-capability/admit.ts)、[CLI catalog](../../apps/scheduler/src/domains/cli-capability/catalog.ts)、[能力契约测试](../../apps/scheduler/src/domains/cli-capability/cli-capability.test.ts)。
+- **验证证据**：`pnpm ci:unit:cli-capability`、`pnpm ci:unit:capability-pack`、`pnpm ci:images`。
 
 ### FR-CAP-008 能力选择证据审计
 

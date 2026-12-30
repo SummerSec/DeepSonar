@@ -1,7 +1,7 @@
 # 用量额度的默认语义
 
 > 状态：as-built；离线行为验收见对应 PR，不代表生产或真实模型效果验收。
-> 同步日期：2026-12-30
+> 同步日期：2026-12-31
 
 用量预算默认不限，只有显式配置才限制。env 未设置或空白是未配置，0 是不限，正整数是有限额度；非法显式值拒绝启动，离线升级预检返回阻塞字段错误，不静默回落无限。已有数据库规则、Job 快照、回执与使用账本不迁移、不清零。新建数据库的 global_settings seed 同步采用无限 Hub/Verify 轮数；不修改表结构或 schema 版本，不覆盖已有库规则。
 
@@ -14,7 +14,7 @@
 | Finding 验证轮数 | `maxVerificationRounds` 默认 0；显式 1–20 限制，非法值拒绝；无进展检测单独保留 | `core.ts`、`verify.ts` |
 | Verify 补证无进展 | 有效项目规则 `maxNoProgressRounds=0` 关闭；正值继续使用独立阈值 `VERIFY_NO_PROGRESS_LIMIT`（2），连续相同决策缺项回弹时收口 `needs_human`（稳定码 `verify_no_progress`）；轮次不重置，真实 SQL 回归结果以对应提交的 CI 记录为准 | `verify.ts`、`verify-no-progress.ts` |
 | 图查询累计调用/字节 | `DEEPSONAR_GRAPH_QUERY_MAX_CALLS` / `DEEPSONAR_GRAPH_QUERY_MAX_BYTES` 默认 0；返回剩余值 null 表示不限，继续记录使用量；已 blocked 的会话不解封；独立单响应 512000 UTF-8 bytes 硬上限包含引用与元数据，超限不写授权状态 | `graph-query.ts` |
-| LSP / CLI 能力调用 | 缺失或 0 不限，正数上限 10000；内置目录不再默认有限；LSP adapter 执行显式调用上限，CLI 字段目前为声明，不冒充已执行计数 | `language-server-adapter.mjs`、能力目录与共享 schema |
+| CLI 能力调用 | 缺失或 0 不限，正数上限 10000；内置目录不再默认有限；CLI 字段目前为声明，不冒充已执行计数 | CLI 能力目录与共享 schema |
 | 内置 Capability Pack token | 不填 `max_tokens`，保留显式声明能力；不是新增的消费计量器 | `domains/capability-pack/catalog.ts` |
 | Plan 用量预算 | 可选字段，无默认额度；本次不宣称未接线字段已实现消费熔断 | `packages/shared-types/src/plan.ts` |
 | 共享资产按需交付额度 | 按 Attempt 强制单作业交付文件数、累计交付字节数与并发交付上限，默认值与上下界以 [`config.ts`](../apps/scheduler/src/config.ts) 常量为准（`DEEPSONAR_SHARED_ASSET_MAX_JOB_FILES`、`DEEPSONAR_SHARED_ASSET_MAX_JOB_BYTES`、`DEEPSONAR_SHARED_ASSET_MAX_CONCURRENT_DELIVERIES`）；重复交付同 `version_id` 幂等不重复计账，超限返回可修正 `RepairFeedback` | `apps/scheduler/src/config.ts`、`apps/scheduler/src/domains/shared-assets/on-demand-delivery.ts` |

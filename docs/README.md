@@ -65,7 +65,7 @@
 | [凭据与模型契约](PROVIDER_ADAPTER_MODEL_DESCRIPTOR.md)、[用量限制](USAGE_LIMITS.md)、[Gateway 透明传输](MODEL_GATEWAY_TRANSPARENCY.md) | 模型及凭据准入、额度与结算。额度查询无锁且不预留；Pi 与 DSH 的结算探针 `404` 不证明请求未开始。 |
 | [Pi 模型预算与截断恢复](PI_MODEL_BUDGET_RECOVERY.md)、[Pi RPC 大载荷](PI_RPC_PAYLOAD_LIMITS.md) | 冻结预算、截断恢复、归档与受权限保护的回读。 |
 | [Pi 观测记忆集成](PI_OBSERVATIONAL_MEMORY_INTEGRATION.md)、[Gateway 结算](PI_OBSERVATIONAL_MEMORY_GATEWAY.md)、[RPC](PI_OBSERVATIONAL_MEMORY_RPC.md) | 独立 workload 的准入、额度、脱敏和镜像验收；会话记忆不是项目知识或完成证据。 |
-| [语言服务器](LANGUAGE_SERVER_CAPABILITIES.md)、[通用 CLI](CLI_CAPABILITIES.md)、[REA CLI](REA_CLI_CAPABILITIES.md)、[扩展物化注册表](EXTENSION_MATERIALIZATION.md) | 能力发现、扩展/工具物化冻结、镜像依赖、准入与失败边界；发现不授予权限。 |
+| [通用 CLI](CLI_CAPABILITIES.md)、[REA CLI](REA_CLI_CAPABILITIES.md)、[扩展物化注册表](EXTENSION_MATERIALIZATION.md) | 能力发现、扩展/工具物化冻结、镜像依赖、准入与失败边界；发现不授予权限。 |
 
 ### 部署、镜像和运维
 

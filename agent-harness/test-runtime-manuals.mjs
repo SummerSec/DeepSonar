@@ -139,6 +139,9 @@ function validateCatalogEntry(entry, imageKey, index) {
   for (const category of FAILURE_CATEGORIES) text(failures[category], `${label}.failure_handling.${category}`);
   const serialized = JSON.stringify(entry);
   if (/^\s*(?:see|refer to|reference|参考|参见|详见|见)\s+base\b/im.test(serialized)) fail(`${label} delegates to base manual`);
+  if (/language-server\.clangd|Scheduler-admitted language-server/i.test(serialized)) {
+    fail(`${label} references removed unwired capability language-server.clangd`);
+  }
   if (!text(entry.minimal_invocation, `${label}.minimal_invocation`)) fail(`${label}.minimal_invocation is missing`);
 }
 

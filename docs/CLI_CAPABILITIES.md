@@ -1,8 +1,8 @@
 # 通用 CLI 基础能力包（#611）
 
-> **状态：as-built（phase 1）**。镜像工具手册见 [`RUNTIME_TOOL_MANUALS.md`](RUNTIME_TOOL_MANUALS.md)；镜像选型见 [`RUNTIME_ROLE_IMAGE_MATRIX.md`](RUNTIME_ROLE_IMAGE_MATRIX.md)；语言服务器能力见 [`LANGUAGE_SERVER_CAPABILITIES.md`](LANGUAGE_SERVER_CAPABILITIES.md)。
+> **状态：as-built（phase 1）**。镜像工具手册见 [`RUNTIME_TOOL_MANUALS.md`](RUNTIME_TOOL_MANUALS.md)；镜像选型见 [`RUNTIME_ROLE_IMAGE_MATRIX.md`](RUNTIME_ROLE_IMAGE_MATRIX.md)。
 
-DeepSonar 将通用命令行工具建模为**受治理、可插拔**的 Agent 能力模块，与 Capability Pack（Skill 契约信封）及语言服务器模块并列登记，但使用独立 schema `deepsonar.cli-capability/v1`。
+DeepSonar 将通用命令行工具建模为**受治理、可插拔**的 Agent 能力模块，与 Capability Pack（Skill 契约信封）并列登记，但使用独立 schema `deepsonar.cli-capability/v1`。
 
 ## Phase 1 能力目录
 

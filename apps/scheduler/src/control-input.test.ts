@@ -156,13 +156,6 @@ test("#1946 classifyHubSnapshotControlError converts known domain checks and lea
   assert.equal(badProvider?.code, "invalid_credential");
   assert.equal(badProvider?.path, "intents.provider");
 
-  const badLs = classifyHubSnapshotControlError(
-    new SnapshotUnresolvableError(new Error("language-server capability gopls is incompatible with image deepsonar-base")),
-    { intentPathPrefix: "intents.0" },
-  );
-  assert.equal(badLs?.code, "invalid_payload");
-  assert.equal(badLs?.path, "intents.0.language_server_capability_id");
-
   const badCliCap = classifyHubSnapshotControlError(
     new SnapshotUnresolvableError(new Error("cli capability unavailable (missing: rea): not found")),
     { intentPathPrefix: "intents.0" },

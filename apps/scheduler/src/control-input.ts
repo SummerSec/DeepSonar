@@ -491,13 +491,6 @@ export function classifyHubSnapshotControlError(
         if (/不在本项目已启用 Provider 白名单内|需要可用的 LLM Provider|属于其他项目，不能用于本项目|Credential .+ 不可用|不兼容.*Provider|独占绑定|不支持的 Provider/u.test(rawMessage)) {
           return invalidCredential(`${prefix}.provider`, options.allowedProviders);
         }
-        if (/language-server capability (?:is not registered|.+ is incompatible with image)/u.test(rawMessage)) {
-          return new ControlInputError(
-            CONTROL_INPUT_ERROR_CODES.invalidPayload,
-            safeMsg,
-            `${prefix}.language_server_capability_id`,
-          );
-        }
         if (/^cli capability unavailable \(/u.test(rawMessage)) {
           return new ControlInputError(
             CONTROL_INPUT_ERROR_CODES.invalidPayload,

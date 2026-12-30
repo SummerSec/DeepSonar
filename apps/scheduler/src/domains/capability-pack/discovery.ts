@@ -39,10 +39,6 @@ import {
   type FrozenCapabilityPack,
 } from "./catalog.js";
 import {
-  findLanguageServerCapability,
-  languageServerCapabilityPackRecords,
-} from "../language-server-capability/index.js";
-import {
   findCliCapability,
   cliCapabilityPackRecords,
 } from "../cli-capability/index.js";
@@ -76,7 +72,6 @@ export function buildCapabilityCatalog(input: {
 }): CapabilityCatalogRecord[] {
   const records: CapabilityCatalogRecord[] = [
     ...BUILTIN_CAPABILITY_PACKS,
-    ...languageServerCapabilityPackRecords(),
     ...cliCapabilityPackRecords(),
   ];
   if (input.job?.frozen) {
@@ -160,7 +155,6 @@ export function searchCapabilities(records: readonly CapabilityCatalogRecord[], 
 
 export function describeCapability(records: readonly CapabilityCatalogRecord[], input: DescribeCapabilityPayload): {
   capability: CapabilityPackManifest | null;
-  language_server?: ReturnType<typeof findLanguageServerCapability>;
   cli_capability?: ReturnType<typeof findCliCapability>;
   repair: RepairFeedback[];
 } {
@@ -171,11 +165,9 @@ export function describeCapability(records: readonly CapabilityCatalogRecord[], 
       repair: [repairCapabilityNotFound(input.id, "id", availableCatalogIds(records))],
     };
   }
-  const language_server = findLanguageServerCapability(record.manifest.id);
   const cli_capability = findCliCapability(record.manifest.id);
   return {
     capability: record.manifest,
-    ...(language_server ? { language_server } : {}),
     ...(cli_capability ? { cli_capability } : {}),
     repair: [],
   };
