@@ -287,12 +287,20 @@ html[data-effect]:not([data-effect="weak"]) :is(
   box-shadow: var(--glass-subcard-shadow);
 }
 /* 抽屉与目标条等外层已模糊容器内嵌 OpenUI 卡片，改用轻内衬层禁止双层模糊。 */
-html[data-effect]:not([data-effect="weak"]) :is(.theme-drawer, .ds-goal-surface) :is(.openui-report-hero, .openui-report-card, .rpt-kpi-card) {
+html[data-effect]:not([data-effect="weak"]) :is(.theme-drawer, .ds-goal-surface) :is(.openui-report-card, .rpt-kpi-card),
+html[data-effect]:not([data-effect="weak"]) .theme-drawer .openui-report-hero {
   background: var(--glass-subcard-bg);
   border-color: var(--glass-subcard-border);
   box-shadow: var(--glass-subcard-shadow);
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+html[data-effect]:not([data-effect="weak"]) .ds-goal-surface .openui-report-hero {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 html[data-effect]:not([data-effect="weak"]) .openui-inline-tabs {
   background: var(--glass-input-bg);
@@ -305,6 +313,7 @@ html[data-effect]:not([data-effect="weak"]) .openui-human-option.is-selected {
 }
 html[data-effect="weak"] :is(
   .project-layout-header,
+  .ds-goal-surface,
   .findings-risk-summary,
   .rw-sidebar,
   .rw-detail,
@@ -360,6 +369,7 @@ html[data-effect="weak"] .command-panel {
     .role-card,
     .metrics-strip,
     .project-layout-header,
+    .ds-goal-surface,
     .findings-risk-summary,
     .rw-sidebar,
     .rw-detail,
@@ -450,10 +460,33 @@ html[data-effect="weak"] :is(.primary-button,.secondary-button,.searchable-selec
 }
 .run-action-item:hover:not(:disabled) { background: var(--surface-hover); }
 .run-action-item:disabled { opacity: .48; cursor: not-allowed; }
+.run-action-trigger.is-compact {
+  min-height: 26px;
+  min-width: 28px;
+  padding: 0 5px;
+  border-radius: 9px !important;
+}
+.run-action-popover button[data-tone="danger"],
 .run-action-item.is-danger { color: var(--badge-failed); }
+.run-action-popover .ds-action-btn {
+  display: flex;
+  width: 100%;
+  min-height: 36px;
+  justify-content: flex-start;
+  padding: 8px 11px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 500;
+}
+.run-action-popover .ds-action-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
 .run-action-item:focus-visible { outline-offset: -2px; }
 @media (pointer: coarse) {
-  .run-action-item, .run-primary-action, .run-action-trigger { min-height: 44px; min-width: 44px; }
+  .run-action-item, .run-primary-action, .run-action-trigger, .run-action-trigger.is-compact { min-height: 44px; min-width: 44px; }
 }
 
 .canvas-ledger-stack:has(.is-open) { width: min(390px, calc(100% - 68px)); }

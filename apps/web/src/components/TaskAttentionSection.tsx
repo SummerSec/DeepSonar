@@ -83,30 +83,28 @@ export function TaskAttentionSection({
           </div>
           <div className="attn-summary tabular-nums">
             {isFocusActive ? (
-              <>
-                <span>
-                  共 <strong>{partition.total}</strong> 项 · 重点 <strong>{partition.primary.length}</strong> 项
-                  {partition.urgentCount > 0 ? `（进行中/待办 ${partition.urgentCount}）` : ""}
-                </span>
+              <span>
+                重点 <strong>{partition.primary.length}</strong>
                 {showFoldHint && (
-                  <span className="attn-summary-muted">
-                    已收敛 <strong>{partition.foldedCount}</strong> 项
-                    {details.length > 0 ? `（${details.join(" · ")}）` : ""}
-                  </span>
+                  <>
+                    {" · "}
+                    <span className="attn-summary-muted">
+                      已折叠 <strong>{partition.foldedCount}</strong> 项
+                      {partition.recentPendingOnly.length > 0 && (
+                        <>
+                          （含待验证 <strong>{partition.recentPendingOnly.length}</strong> 项）
+                        </>
+                      )}
+                    </span>
+                  </>
                 )}
-              </>
+              </span>
             ) : (
               <span>
                 全部任务 <strong>{partition.total}</strong> 项
-                {partition.foldedCount > 0 ? `（含历史与低优 ${partition.foldedCount}）` : ""}
               </span>
             )}
           </div>
-          {showFoldHint && (
-            <button type="button" className="rpt-clear-btn attn-expand-all" onClick={onExpandAll}>
-              查看全部（{partition.total}）
-            </button>
-          )}
         </div>
       )}
 
@@ -117,7 +115,7 @@ export function TaskAttentionSection({
           ) : (
             <EmptyState
               title="当前没有需要重点关注的任务"
-              hint={`已收敛 ${partition.foldedCount} 项低优先级或历史任务${details.length > 0 ? `（${details.join(" · ")}）` : ""}。`}
+              hint={`已折叠 ${partition.foldedCount} 项低优先级或历史任务${details.length > 0 ? `（${details.join(" · ")}）` : ""}。`}
               action={<SecondaryButton type="button" onClick={onExpandAll}>查看全部任务</SecondaryButton>}
             />
           )}

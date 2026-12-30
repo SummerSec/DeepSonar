@@ -604,12 +604,15 @@ test("#1824 web-orders 1.0.0 的列表、工作台和报告按项目呈现同一
     const card = doc.querySelector(`article a[href="${url}"]`)?.closest("article");
     assert.ok(card, canvas.title);
     assert.ok(card.textContent.includes(canvas.title), canvas.title);
-    // 最近一次失败可直接显示在任务主状态，也可由最近运行标识。
+    // 最近一次失败可直接显示在任务主状态，也可由最近运行标识；
+    // 终态已完成与主状态胶囊同义时已去重（#2002），其余仍展示最近运行。
     if (recent === "失败") assert.match(card.textContent, /运行失败|最近运行 · 失败/);
+    else if (recent === "已完成") assert.match(card.textContent, /已完成/);
     else assert.ok(card.textContent.includes(`最近运行 · ${recent}`), card.textContent);
     assert.equal(hasButton(card, "取消"), canvas.active_count > 0);
     const action = canvas.execution_state === "paused" ? "开始" : "暂停";
-    assert.ok(hasButton(card, action));
+    const expectInlineAction = canvas.execution_state === "paused" || canvas.active_count > 0;
+    assert.equal(hasButton(card, action), expectInlineAction);
     await visit(url);
     const header = doc.querySelector(".task-workbench-header");
     assert.ok(header);

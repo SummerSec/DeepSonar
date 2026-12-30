@@ -38,11 +38,17 @@ function resolveDecisionVerdict(
   return "low";
 }
 
-function serializeMetric(label: string, value: string, tone: "neutral" | "info" | "success" | "warn" | "danger"): string {
+function serializeMetric(
+  label: string,
+  value: string,
+  tone: "neutral" | "info" | "success" | "warn" | "danger",
+  hint?: string,
+): string {
   return serializeOpenUIObject([
     ["label", openuiQuote(label)],
     ["value", openuiQuote(value)],
     ["tone", openuiQuote(tone)],
+    ["hint", hint ? openuiQuote(hint) : undefined],
   ]);
 }
 
@@ -68,6 +74,37 @@ function buildMetricsList(data: ProjectGoalAutopilotResponse): string[] {
   ];
 }
 
+function buildEvaluationMetricsList(data: ProjectGoalAutopilotResponse): string[] {
+  const fs = data.findings_summary;
+  if (fs) {
+    const waitingTotal = fs.needs_human_count + data.slots.waiting_human_count;
+    const confirmedMetrics = fs.confirmed_raw_count === fs.confirmed_distinct_clusters
+      ? [
+          serializeMetric(
+            "已确认发现",
+            String(fs.confirmed_distinct_clusters),
+            fs.confirmed_distinct_clusters > 0 ? "success" : "neutral",
+            "去重簇与原始确认数一致",
+          ),
+        ]
+      : [
+          serializeMetric("已确认发现簇", String(fs.confirmed_distinct_clusters), fs.confirmed_distinct_clusters > 0 ? "success" : "neutral"),
+          serializeMetric("已确认原始数", String(fs.confirmed_raw_count), fs.confirmed_raw_count > 0 ? "info" : "neutral"),
+        ];
+    return [
+      ...confirmedMetrics,
+      serializeMetric("待验证", String(fs.pending_or_verifying_count), fs.pending_or_verifying_count > 0 ? "warn" : "neutral"),
+      serializeMetric("待人工", String(waitingTotal), waitingTotal > 0 ? "warn" : "neutral"),
+    ];
+  }
+  return [
+    serializeMetric("可补位", String(data.slots.free_slots), data.slots.free_slots > 0 ? "success" : "neutral"),
+    serializeMetric("待人工", String(data.slots.waiting_human_count), data.slots.waiting_human_count > 0 ? "warn" : "neutral"),
+    serializeMetric("已完成", String(data.slots.completed_count), data.slots.completed_count > 0 ? "success" : "neutral"),
+    serializeMetric("失败", String(data.slots.failed_count), data.slots.failed_count > 0 ? "danger" : "neutral"),
+  ];
+}
+
 function serializeFindingRows(findings: readonly GoalAutopilotConfirmedFindingItem[]): string[] {
   return findings.slice(0, MAX_FINDING_ROWS).map((item) =>
     serializeOpenUIObject([
@@ -81,7 +118,7 @@ function serializeFindingRows(findings: readonly GoalAutopilotConfirmedFindingIt
   );
 }
 
-function extractCompactSummary(detail: string | null | undefined, fallback: string): string {
+export function extractCompactSummary(detail: string | null | undefined, fallback: string): string {
   const normalized = (detail ?? "").replace(/\s+/g, " ").trim();
   if (!normalized) return fallback;
   if (normalized.length <= LONG_EVAL_DETAIL_THRESHOLD) return normalized;
@@ -333,16 +370,17 @@ function buildEvaluationSourceWithLimits(
   const lines: string[] = [];
   const sectionRefs: string[] = ["metrics"];
 
-  const metrics = buildMetricsList(data);
+  const metrics = buildEvaluationMetricsList(data);
   lines.push(`metrics = MetricGrid([${metrics.join(", ")}])`);
 
+  const normalizedDetail = detailText.replace(/\s+/g, " ").trim();
   if (detailText && isLongDetail) {
     lines.push(`evalDetail = MarkdownBlock(${openuiQuote(detailText)})`);
     lines.push(
       `evalDetailSec = Section(${openuiQuote("完整评估说明")}, ${openuiQuote(`${detailText.length} 字`)}, false, [evalDetail])`,
     );
     sectionRefs.push("evalDetailSec");
-  } else if (detailText) {
+  } else if (detailText && normalizedDetail !== execSummary) {
     const tone = decision.outcome === "failed" || decision.outcome === "suspended_platform"
       ? "danger"
       : decision.outcome === "rejected_preflight"

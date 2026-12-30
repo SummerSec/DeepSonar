@@ -312,20 +312,58 @@ html[data-color-scheme="light"] .ds-action-btn[data-variant="danger"]:hover:not(
   border-left: 3px solid var(--line-strong);
 }
 
-/* 5. 任务列表卡片动作分区（主控组 vs 维护/危险组） */
-.ds-task-card-footer {
+/* 5. 任务列表卡片紧凑信息行与单行动作底栏（#2002） */
+.ds-task-card-meta {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 2px;
+  border-top: 1px solid var(--line);
+  padding-top: 7px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+.ds-task-card-stats,
+.ds-task-card-time {
+  display: flex;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ds-task-card-stats strong {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.ds-task-card-time {
+  font-size: 11px;
+  color: var(--muted);
+}
+.ds-task-card-footer {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   border-top: 1px solid var(--line);
-  padding-top: 8px;
+  padding-top: 7px;
+  min-width: 0;
+}
+.ds-task-card-primary {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 .ds-task-card-ops {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
+  flex-shrink: 0;
   margin-left: auto;
 }
 .ds-task-card-sep {
@@ -333,6 +371,20 @@ html[data-color-scheme="light"] .ds-action-btn[data-variant="danger"]:hover:not(
   height: 14px;
   margin-inline: 2px;
   background: var(--line);
+}
+
+/* 任务列表统一紧凑工具栏（#2002） */
+.ds-tasks-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+  min-width: 0;
+}
+.ds-tasks-toolbar .ds-task-stats-bar {
+  margin-bottom: 0;
 }
 
 /* 6. 工作台「更多」菜单危险分组分隔线 */

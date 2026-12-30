@@ -7,16 +7,16 @@
   box-shadow: var(--glass-card-shadow);
   backdrop-filter: blur(20px) saturate(160%);
   -webkit-backdrop-filter: blur(20px) saturate(160%);
-  margin-bottom: 16px;
+  margin-bottom: 12px;
   overflow: hidden;
   font-variant-numeric: tabular-nums;
 }
 
 .ds-goal-main {
-  padding: 14px 18px;
+  padding: 12px 16px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .ds-goal-skeleton {
@@ -480,11 +480,11 @@
 .ds-goal-alert {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 9px 12px;
+  gap: 5px;
+  padding: 8px 12px;
   border-radius: 12px;
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.45;
   border: 1px solid var(--line);
 }
 
@@ -592,9 +592,16 @@
 .ds-goal-strip-detail {
   margin: 0;
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.45;
   color: inherit;
   word-break: break-word;
+}
+
+.ds-goal-strip-detail.is-clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .ds-goal-strip-links,
@@ -639,6 +646,10 @@
 
 .ds-goal-openui-surface {
   min-width: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--glass-subcard-border, var(--line));
+  background: var(--glass-subcard-bg, var(--surface-tint));
   color: var(--text);
 }
 
@@ -646,7 +657,7 @@
   border: 0;
   background: transparent;
   box-shadow: none;
-  padding: 2px 0 0;
+  padding: 0;
   border-radius: 0;
 }
 
@@ -656,18 +667,18 @@
 }
 
 .ds-goal-openui-surface .openui-report-hero p {
-  margin-top: 6px;
+  margin-top: 4px;
   font-size: 12px;
-  line-height: 1.55;
+  line-height: 1.5;
 }
 
 .ds-goal-openui-surface .openui-report-card {
-  border-radius: 14px;
+  border-radius: 12px;
   box-shadow: none;
 }
 
 .ds-goal-openui-surface article {
-  gap: 10px;
+  gap: 8px;
 }
 
 /* Collapsible history */

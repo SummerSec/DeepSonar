@@ -306,7 +306,10 @@ test("#1940 TasksPage 默认聚焦运行/待人工/异常/近期有结果任务�
     assert.doesNotMatch(text, /近期无发现任务/);
     assert.doesNotMatch(text, /仅待验证任务/);
     assert.doesNotMatch(text, /15天前历史任务/);
-    assert.match(text, /已收敛 3 项/);
+    assert.match(text, /已折叠 3 项（含待验证 1 项）/);
+    assert.doesNotMatch(text, /已收敛 3 项/);
+    assert.doesNotMatch(container.querySelector(".attn-bar")?.textContent ?? "", /查看全部（/);
+    assert.doesNotMatch(container.querySelector(".attn-bar")?.textContent ?? "", /无发现 \d+/);
 
     // 展开「近期无发现」写入 URL
     const emptyToggle = [...container.querySelectorAll<HTMLButtonElement>(".attn-bucket-toggle")]
@@ -324,6 +327,121 @@ test("#1940 TasksPage 默认聚焦运行/待人工/异常/近期有结果任务�
     assert.match(container.textContent ?? "", /15天前历史任务/);
     assert.match(lastSearch, /task_view=all/);
 
+    act(() => root.unmount());
+  } finally {
+    api.canvases = origCanvases;
+    api.projects = origProjects;
+    api.authStatus = origAuthStatus;
+    goalAutopilotApi.get = origGoalGet;
+    dom.window.setInterval = origSetInterval;
+    dom.window.clearInterval = origClearInterval;
+    cleanup();
+  }
+});
+
+test("#2002 无重点任务但仍有待验证记录时，空态使用「已折叠」并明确提示待验证记录仍可展开", async () => {
+  const { dom, cleanup } = installDom("http://127.0.0.1/projects/p1/tasks");
+  const { api } = await import("./api");
+  const { goalAutopilotApi } = await import("./components/goal-autopilot/goal-autopilot-api");
+  const { AuthProvider } = await import("./auth");
+  const { ConfirmDialogProvider } = await import("./components/ConfirmDialog");
+  const origCanvases = api.canvases;
+  const origProjects = api.projects;
+  const origAuthStatus = api.authStatus;
+  const origGoalGet = goalAutopilotApi.get;
+  const origSetInterval = dom.window.setInterval;
+  const origClearInterval = dom.window.clearInterval;
+  const nowIso = new Date().toISOString();
+
+  dom.window.setInterval = (() => 1) as unknown as typeof dom.window.setInterval;
+  dom.window.clearInterval = (() => {}) as typeof dom.window.clearInterval;
+  api.authStatus = async () => ({
+    auth_required: false,
+    has_users: false,
+    bootstrap_available: false,
+    default_admin_credentials_active: false,
+    session_ttl_days: 7,
+  });
+  api.projects = async () => [{
+    id: "p1", name: "项目1", description: "", status: "active", created_at: nowIso, updated_at: nowIso,
+  }] as Awaited<ReturnType<typeof api.projects>>;
+  goalAutopilotApi.get = async (projectId: string) => ({
+    project_id: projectId,
+    ui_mode: "unset",
+    current_round: null,
+    slots: {
+      project_limit: 2, occupied_slots: 0, free_slots: 2, running_count: 0,
+      waiting_human_count: 0, idle_count: 0, completed_count: 0, failed_count: 0,
+      paused_count: 0, scheduled_count: 0,
+    },
+    in_flight_decision_job: null,
+    latest_decision_job: null,
+    platform_blocker: { active: false, cause_code: null, cause_label: null, detail: null },
+    waiting_human_tasks: [],
+    latest_decision: null,
+    decisions: [],
+    messages: [],
+    past_rounds: [],
+  });
+  api.canvases = async () => [
+    {
+      id: "t-pending-only",
+      title: "仅有待验证发现的任务",
+      target_json: { kind: "standard", content: "核验接口" },
+      created_at: nowIso,
+      status: "active",
+      archived_at: null,
+      started_at: nowIso,
+      ended_at: nowIso,
+      job_count: 1,
+      active_count: 0,
+      execution_active_count: 0,
+      pending_count: 0,
+      execution_state: "running",
+      root_status: "succeeded",
+      report_status: null,
+      last_terminal_job_id: "j-p1",
+      last_terminal_job_status: "succeeded",
+      finding_count: 2,
+      confirmed_count: 0,
+      confirmed_open_count: 0,
+      last_job_id: "j-p1",
+      last_job_status: "succeeded",
+      last_job_priority: 100,
+      last_job_at: nowIso,
+    },
+  ];
+
+  try {
+    const { TasksPage } = await import("./pages/TasksPage");
+    const container = dom.window.document.getElementById("root")!;
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={["/projects/p1/tasks"]}>
+          <AuthProvider>
+            <ConfirmDialogProvider>
+              <Routes>
+                <Route path="/projects/:projectId/tasks" element={<TasksPage />} />
+              </Routes>
+            </ConfirmDialogProvider>
+          </AuthProvider>
+        </MemoryRouter>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const text = container.textContent ?? "";
+    assert.match(text, /当前没有需要重点关注的任务/);
+    assert.match(text, /已折叠 1 项低优先级或历史任务（仅待验证 1）/);
+    assert.doesNotMatch(text, /已收敛/);
+
+    const pendingToggle = [...container.querySelectorAll<HTMLButtonElement>(".attn-bucket-toggle")]
+      .find((btn) => /待验证/.test(btn.textContent ?? ""));
+    assert.ok(pendingToggle);
+    await act(async () => pendingToggle.click());
+    assert.match(container.textContent ?? "", /仅有待验证发现的任务/);
     act(() => root.unmount());
   } finally {
     api.canvases = origCanvases;

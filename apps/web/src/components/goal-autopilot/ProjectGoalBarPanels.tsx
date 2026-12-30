@@ -1,6 +1,7 @@
 import {
   Activity,
   ArrowRight,
+  ChevronDown,
   CircleCheck,
   MessagesSquare,
   RotateCw,
@@ -8,7 +9,7 @@ import {
   ShieldAlert,
   TriangleAlert,
 } from "kubai-icons-react";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import type React from "react";
 import { Link } from "react-router-dom";
 import type {
@@ -16,12 +17,14 @@ import type {
   ProjectGoalAutopilotResponse,
   ProjectGoalInFlightDecisionJob,
   ProjectGoalRecentDecisionJob,
+  ProjectGoalUiMode,
 } from "@deepsonar/shared-types";
 import { MAX_MAX_CONCURRENT_TASKS, MIN_MAX_CONCURRENT_TASKS } from "@deepsonar/shared-types";
 import { formatTime } from "../../ui";
 import {
   buildGoalEvaluationMarkdown,
   buildGoalEvaluationOpenUI,
+  extractCompactSummary,
 } from "../openui-report/goal-autopilot-openui";
 import { OpenUIReportRenderer } from "../openui-report/OpenUIReportRenderer";
 import {
@@ -161,6 +164,28 @@ export function GoalReplyComposer({
   );
 }
 
+function shouldAutoExpandEval(
+  uiMode: ProjectGoalUiMode,
+  decision: ProjectAutodispatchDecisionItem | null,
+): boolean {
+  if (uiMode === "achieved" || uiMode === "waiting_human") return true;
+  if (!decision) return false;
+  return (
+    decision.outcome === "failed"
+    || decision.outcome === "suspended_platform"
+    || decision.outcome === "rejected_preflight"
+  );
+}
+
+function sanitizeRunningMessage(raw: string): string {
+  return raw
+    .replace(/[（(]\s*role\s*=\s*[a-zA-Z0-9_.-]+\s*[）)]/gi, "")
+    .replace(/\brole\s*=\s*[a-zA-Z0-9_.-]+\s*[·,;，；|/-]?\s*/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/[·,;，；|/]\s*$/g, "")
+    .trim();
+}
+
 export function GoalStatusStrips({
   projectId,
   projectActive,
@@ -235,13 +260,33 @@ export function GoalStatusStrips({
     if (decisionJobIds.has(ref)) onInspectJob(ref);
     else onOpenFinding(ref);
   };
+  const evalDecisionKey = currentRoundLatestDecision
+    ? `${mode}:${currentRoundLatestDecision.id}`
+    : `${mode}:none`;
+  const [evalToggleState, setEvalToggleState] = useState<{ key: string; expanded: boolean } | null>(null);
+  const defaultEvalExpanded = shouldAutoExpandEval(mode, currentRoundLatestDecision);
+  const evalExpanded = evalToggleState?.key === evalDecisionKey
+    ? evalToggleState.expanded
+    : defaultEvalExpanded;
+  const toggleEvalExpanded = () => {
+    setEvalToggleState({ key: evalDecisionKey, expanded: !evalExpanded });
+  };
+  const inFlightEngine = inFlightJob
+    ? [inFlightJob.agent_cli, inFlightJob.model].filter(Boolean).join(" / ")
+    : "";
+  const inFlightEventClean = inFlightJob?.latest_event_message
+    ? sanitizeRunningMessage(inFlightJob.latest_event_message)
+    : "";
 
   return (
     <>
       {inFlightJob && inFlightPhase && (
         <div className="ds-goal-strip is-running" role="status" aria-live="polite">
           <div className="ds-goal-strip-top">
-            <div className="ds-goal-strip-head">
+            <div
+              className="ds-goal-strip-head"
+              title={inFlightEngine ? `执行引擎：${inFlightEngine}` : undefined}
+            >
               <span className="ds-goal-live-dot is-pulsing" aria-hidden="true" />
               <strong>{inFlightPhase.label}</strong>
               {inFlightElapsed && (
@@ -256,14 +301,6 @@ export function GoalStatusStrips({
                   <span className="ds-goal-strip-meta">触发：{inFlightSignalLabel}</span>
                 </>
               )}
-              {(inFlightJob.agent_cli || inFlightJob.model) && (
-                <>
-                  <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
-                  <span className="ds-goal-strip-mono">
-                    {[inFlightJob.agent_cli, inFlightJob.model].filter(Boolean).join(" / ")}
-                  </span>
-                </>
-              )}
             </div>
             <div className="ds-goal-strip-actions">
               <button
@@ -276,9 +313,12 @@ export function GoalStatusStrips({
               </button>
             </div>
           </div>
-          <p className="ds-goal-strip-detail">
-            {inFlightJob.latest_event_message
-              ? `最新动态：${inFlightJob.latest_event_message}`
+          <p
+            className="ds-goal-strip-detail is-clamped"
+            title={inFlightJob.latest_event_message ?? undefined}
+          >
+            {inFlightEventClean
+              ? `最新动态：${inFlightEventClean}`
               : inFlightPhase.hint}
           </p>
         </div>
@@ -343,58 +383,75 @@ export function GoalStatusStrips({
         </div>
       )}
 
-      {showAchievedResultStrip && (
-        <div className="ds-goal-strip is-ok" role="status">
-          <div className="ds-goal-strip-top">
-            <div className="ds-goal-strip-head">
-              <CircleCheck size={14} trigger="none" />
-              <strong>最近评估 · 本轮已达成</strong>
-              {currentRoundLatestDecision && formatRunDuration(
-                currentRoundLatestDecision.decision_job_started_at,
-                currentRoundLatestDecision.decision_job_finished_at,
-              ) && (
-                <span className="ds-goal-strip-mono">
-                  {formatRunDuration(
-                    currentRoundLatestDecision.decision_job_started_at,
-                    currentRoundLatestDecision.decision_job_finished_at,
-                  )}
-                </span>
-              )}
-              {currentRoundLatestDecision && (
-                <time className="ds-goal-strip-mono" dateTime={currentRoundLatestDecision.created_at}>
-                  {formatTime(currentRoundLatestDecision.created_at)}
-                </time>
-              )}
-            </div>
-            {currentRoundLatestDecision?.decision_job_id && (
-              <div className="ds-goal-strip-actions">
-                <button
-                  type="button"
-                  className="ds-goal-btn ds-goal-btn-sm"
-                  onClick={() => onInspectJob(currentRoundLatestDecision.decision_job_id!)}
-                >
-                  <Activity size={13} trigger="auto" />
-                  查看执行详情
-                </button>
+      {showAchievedResultStrip && (() => {
+        const achievedDuration = currentRoundLatestDecision
+          ? formatRunDuration(
+            currentRoundLatestDecision.decision_job_started_at,
+            currentRoundLatestDecision.decision_job_finished_at,
+          )
+          : null;
+        const achievedSummary = round?.sleep_reason_detail ?? currentRoundLatestDecision?.reason_detail;
+        const showingAchievedOpenUI = Boolean(evalOpenUI && evalExpanded);
+        return (
+          <div className="ds-goal-strip is-ok" role="status">
+            <div className="ds-goal-strip-top">
+              <div className="ds-goal-strip-head">
+                <CircleCheck size={14} trigger="none" />
+                <strong>{showingAchievedOpenUI ? "评估详情" : "最近评估 · 本轮已达成"}</strong>
+                {achievedDuration && (
+                  <span className="ds-goal-strip-mono">{achievedDuration}</span>
+                )}
+                {currentRoundLatestDecision && (
+                  <time className="ds-goal-strip-mono" dateTime={currentRoundLatestDecision.created_at}>
+                    {formatTime(currentRoundLatestDecision.created_at)}
+                  </time>
+                )}
               </div>
+              <div className="ds-goal-strip-actions">
+                {evalOpenUI && (
+                  <button
+                    type="button"
+                    className="ds-goal-btn ds-goal-btn-sm"
+                    aria-expanded={evalExpanded}
+                    onClick={toggleEvalExpanded}
+                  >
+                    <ChevronDown
+                      size={13}
+                      trigger="none"
+                      className={`ds-goal-chevron${evalExpanded ? " is-open" : ""}`}
+                    />
+                    {evalExpanded ? "收起评估详情" : "展开评估详情"}
+                  </button>
+                )}
+                {currentRoundLatestDecision?.decision_job_id && (
+                  <button
+                    type="button"
+                    className="ds-goal-btn ds-goal-btn-sm"
+                    onClick={() => onInspectJob(currentRoundLatestDecision.decision_job_id!)}
+                  >
+                    <Activity size={13} trigger="auto" />
+                    查看执行详情
+                  </button>
+                )}
+              </div>
+            </div>
+            {showingAchievedOpenUI && evalOpenUI ? (
+              <div className="ds-goal-openui-surface">
+                <OpenUIReportRenderer
+                  source={evalOpenUI}
+                  fallbackMarkdown={evalMarkdown}
+                  onOpenFinding={handleEvalRef}
+                  onOpenFact={handleEvalRef}
+                />
+              </div>
+            ) : achievedSummary && (
+              <p className="ds-goal-strip-detail is-clamped" title={achievedSummary}>
+                {extractCompactSummary(achievedSummary, achievedSummary)}
+              </p>
             )}
           </div>
-          {evalOpenUI ? (
-            <div className="ds-goal-openui-surface">
-              <OpenUIReportRenderer
-                source={evalOpenUI}
-                fallbackMarkdown={evalMarkdown}
-                onOpenFinding={handleEvalRef}
-                onOpenFact={handleEvalRef}
-              />
-            </div>
-          ) : (round?.sleep_reason_detail || currentRoundLatestDecision?.reason_detail) && (
-            <p className="ds-goal-strip-detail">
-              {round?.sleep_reason_detail ?? currentRoundLatestDecision?.reason_detail}
-            </p>
-          )}
-        </div>
-      )}
+        );
+      })()}
 
       {showLatestDecisionStrip && currentRoundLatestDecision && (() => {
         const latest = currentRoundLatestDecision;
@@ -408,27 +465,61 @@ export function GoalStatusStrips({
           || latest.outcome === "rejected_preflight"
           || latest.outcome === "skipped_no_change"
         );
+        const showingLatestOpenUI = Boolean(evalOpenUI && evalExpanded);
         return (
           <div className={`ds-goal-strip ${decisionStripClass(latest.outcome)}`} role="status">
             <div className="ds-goal-strip-top">
               <div className="ds-goal-strip-head">
                 {latest.outcome === "dispatched" && <CircleCheck size={14} trigger="none" />}
                 {isFailedOutcome && <TriangleAlert size={14} trigger="none" />}
-                <strong>最近评估 · {formatDecisionResultLabel(latest)}</strong>
-                <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
-                <span className="ds-goal-strip-meta">触发：{latestSignal}</span>
-                {latestDuration && (
+                {showingLatestOpenUI ? (
                   <>
+                    <strong>评估详情</strong>
+                    {latestDuration && (
+                      <>
+                        <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
+                        <span className="ds-goal-strip-mono">{latestDuration}</span>
+                      </>
+                    )}
                     <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
-                    <span className="ds-goal-strip-mono">{latestDuration}</span>
+                    <time className="ds-goal-strip-mono" dateTime={latest.created_at}>
+                      {formatTime(latest.created_at)}
+                    </time>
+                  </>
+                ) : (
+                  <>
+                    <strong>最近评估 · {formatDecisionResultLabel(latest)}</strong>
+                    <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
+                    <span className="ds-goal-strip-meta">触发：{latestSignal}</span>
+                    {latestDuration && (
+                      <>
+                        <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
+                        <span className="ds-goal-strip-mono">{latestDuration}</span>
+                      </>
+                    )}
+                    <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
+                    <time className="ds-goal-strip-mono" dateTime={latest.created_at}>
+                      {formatTime(latest.created_at)}
+                    </time>
                   </>
                 )}
-                <span className="ds-goal-strip-sep" aria-hidden="true">·</span>
-                <time className="ds-goal-strip-mono" dateTime={latest.created_at}>
-                  {formatTime(latest.created_at)}
-                </time>
               </div>
               <div className="ds-goal-strip-actions">
+                {evalOpenUI && (
+                  <button
+                    type="button"
+                    className="ds-goal-btn ds-goal-btn-sm"
+                    aria-expanded={evalExpanded}
+                    onClick={toggleEvalExpanded}
+                  >
+                    <ChevronDown
+                      size={13}
+                      trigger="none"
+                      className={`ds-goal-chevron${evalExpanded ? " is-open" : ""}`}
+                    />
+                    {evalExpanded ? "收起评估详情" : "展开评估详情"}
+                  </button>
+                )}
                 {latest.decision_job_id && (
                   <button
                     type="button"
@@ -452,7 +543,7 @@ export function GoalStatusStrips({
                 )}
               </div>
             </div>
-            {evalOpenUI ? (
+            {showingLatestOpenUI && evalOpenUI ? (
               <div className="ds-goal-openui-surface">
                 <OpenUIReportRenderer
                   source={evalOpenUI}
@@ -462,7 +553,9 @@ export function GoalStatusStrips({
                 />
               </div>
             ) : latestDetail && (
-              <p className="ds-goal-strip-detail">{latestDetail}</p>
+              <p className="ds-goal-strip-detail is-clamped" title={latestDetail}>
+                {extractCompactSummary(latestDetail, latestDetail)}
+              </p>
             )}
             {latestTasks.length > 0 && (
               <div className="ds-goal-strip-links">

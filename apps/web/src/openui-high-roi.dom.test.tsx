@@ -590,8 +590,13 @@ test("material.css 禁止嵌套双层模糊并为 .openui-inline-tabs 配置弱�
   const css = fs.readFileSync(cssPath, "utf8");
   assert.match(
     css,
-    /:is\(\.theme-drawer,\s*\.ds-goal-surface\)\s*:is\(\.openui-report-hero,\s*\.openui-report-card,\s*\.rpt-kpi-card\)[\s\S]*?backdrop-filter:\s*none;/,
+    /:is\(\.theme-drawer,\s*\.ds-goal-surface\)\s*:is\(\.openui-report-card,\s*\.rpt-kpi-card\)[\s\S]*?backdrop-filter:\s*none\s*!important;/,
     "抽屉与目标条内嵌 OpenUI 卡片必须禁用第二层 backdrop-filter",
+  );
+  assert.match(
+    css,
+    /\.ds-goal-surface\s+\.openui-report-hero[\s\S]*?backdrop-filter:\s*none\s*!important;/,
+    "目标条内嵌 OpenUI Hero 必须禁用第二层 backdrop-filter",
   );
   const weakMatches = css.match(/\.openui-inline-tabs/g) ?? [];
   assert.ok(weakMatches.length >= 3, ".openui-inline-tabs 必须覆盖常态、弱效果与系统降级块");
@@ -895,6 +900,8 @@ test("buildGoalEvaluationOpenUI 与 Markdown 输出合法 OpenUI、折叠长评�
   assert.equal(validation.ok, true, JSON.stringify(validation));
   assert.ok(Buffer.byteLength(openui, "utf8") <= OPENUI_REPORT_MAX_BYTES);
   assert.match(openui, /已确认发现簇/);
+  assert.doesNotMatch(openui, /在途任务/);
+  assert.doesNotMatch(openui, /"运行中"/);
   assert.match(openui, new RegExp(findingId));
   assert.match(openui, /完整评估说明/);
 
@@ -910,5 +917,38 @@ test("buildGoalEvaluationOpenUI 与 Markdown 输出合法 OpenUI、折叠长评�
   });
   const degradedOpenui = buildGoalEvaluationOpenUI(degradedData, decision);
   assert.equal(validateOpenUIReportSource(degradedOpenui).ok, true);
-  assert.match(degradedOpenui, /在途任务/);
+  assert.doesNotMatch(degradedOpenui, /在途任务/);
+  assert.match(degradedOpenui, /可补位/);
+  assert.match(degradedOpenui, /已完成/);
+
+  // #2002: 短结论与 execSummary 一致时不重复生成 Callout("评估结论")，且确认簇与原始数相等时合并为单一「已确认发现」
+  const shortDecision = {
+    ...decision,
+    outcome: "skipped_no_change" as const,
+    reason_code: "no_new_surface",
+    reason_detail: "当前暂无新增资产变更。",
+  };
+  const mergedData = makeGoalAutopilotData({
+    ui_mode: "active",
+    findings_summary: {
+      confirmed_distinct_clusters: 4,
+      confirmed_raw_count: 4,
+      pending_or_verifying_count: 2,
+      needs_human_count: 0,
+      refuted_or_false_positive_count: 0,
+      inconclusive_count: 0,
+      truncated: false,
+    },
+    recent_confirmed_findings: [],
+    latest_decision: shortDecision,
+    decisions: [shortDecision],
+  });
+  const mergedOpenui = buildGoalEvaluationOpenUI(mergedData, shortDecision);
+  assert.equal(validateOpenUIReportSource(mergedOpenui).ok, true);
+  assert.doesNotMatch(mergedOpenui, /Callout\([^)]*"评估结论"/);
+  assert.match(mergedOpenui, /"已确认发现"/);
+  assert.doesNotMatch(mergedOpenui, /"已确认发现簇"/);
+  assert.doesNotMatch(mergedOpenui, /"已确认原始数"/);
+  assert.doesNotMatch(mergedOpenui, /"在途任务"/);
+  assert.doesNotMatch(mergedOpenui, /"运行中"/);
 });

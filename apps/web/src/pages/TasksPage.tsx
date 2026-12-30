@@ -703,6 +703,7 @@ export function TasksPage() {
   const activeCount = canvases.filter(c => deriveCanvasLifecycle(c, clock).isActive).length;
   const findingCount = canvases.reduce((total, canvas) => total + canvas.finding_count, 0);
   const visibleCount = canvases.length;
+  const isViewScopeFilter = filter === "" || filter === "unfinished" || filter === "knowledge_history" || filter === "archived";
 
   return (
     <div className="page-scroll">
@@ -712,14 +713,11 @@ export function TasksPage() {
           <>
             <div ref={filterControl} className="flex min-h-10 items-center">
               <FilterSelect
-                value={filter}
+                value={isViewScopeFilter ? filter : ""}
                 onChange={(value) => setFilter(value as TaskListFilter)}
-                placeholder="全部任务"
+                placeholder="活跃任务"
                 options={[
-                  { value: "active", label: "正在推进" },
-                  { value: "running", label: "实际运行中" },
                   { value: "unfinished", label: "未收尾" },
-                  { value: "findings", label: "已有发现" },
                   { value: "knowledge_history", label: "知识整理历史" },
                   { value: "archived", label: "已归档" },
                 ]}
@@ -744,19 +742,21 @@ export function TasksPage() {
         />
       )}
 
-      <ProjectDateFilter dateKey="task_date" />
-      <TaskListStatsBar
-        listStatus={listStatus}
-        listLabel={listLabel}
-        filter={filter}
-        loading={loading}
-        hasData={hasData}
-        visibleCount={visibleCount}
-        activeCount={activeCount}
-        runningSummary={runningSummary}
-        findingCount={findingCount}
-        onSelectFilter={setFilter}
-      />
+      <div className="ds-tasks-toolbar">
+        <TaskListStatsBar
+          listStatus={listStatus}
+          listLabel={listLabel}
+          filter={filter}
+          loading={loading}
+          hasData={hasData}
+          visibleCount={visibleCount}
+          activeCount={activeCount}
+          runningSummary={runningSummary}
+          findingCount={findingCount}
+          onSelectFilter={setFilter}
+        />
+        <ProjectDateFilter dateKey="task_date" compact />
+      </div>
       {error && (
         <div
           role="alert"
