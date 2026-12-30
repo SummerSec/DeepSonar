@@ -171,10 +171,11 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 - `publish_shared_asset` 支持可选 `summary` 且只能发布普通 `/workspace` 正则文件到 project 或当前绑定 Finding，不能写 platform。
 - `mark_job_done.report_citations` 仅接受本 Attempt 在 `job_attempt_effects` 中已确认交付（`status='settled'` 且 `outcome='delivered'`）的共享资产版本，未交付候选不得冒充本次已读原件。
 
-### Canvas 工作区快照（#1512）
+### Canvas 工作区快照（#1512 / #2016）
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
+| GET | /projects/:id/workspace-snapshots | assets:read | 项目级只读工作区快照分页清单（#2016，零 Schema 变更）；支持 `kind`/`status`/`canvas_id`/`limit`/`offset`，返回 `project_id`/`items`（含 `canvas_title`、`active_ref_count`、`total_ref_count`，剥离 `blob_uri`）/`total`/`has_more`；跨项目返回 403，项目不存在返回 404 |
 | GET / POST | /projects/:id/canvases/:canvasId/workspace-snapshots | assets:read / assets:write | Canvas 只读工作区快照清单与上传（支持 `source_baseline`/`build_and_index_cache`/`analysis_context`）；GET 支持 `kind/limit/offset/include_inactive` 并返回活跃与累计引用计数，POST 接受 `tar.gz` 字节流并在持久化前硬拒路径穿越、符号链接/硬链接与凭据 |
 | GET | /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId | assets:read | 查看单条快照元数据（强制校验 `project_id + canvas_id` 同源） |
 | GET | /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId/archive | assets:read | 下载活跃快照归档；与清单共用同一授权判定，撤销或归档后拒绝 |

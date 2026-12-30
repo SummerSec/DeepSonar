@@ -1,8 +1,8 @@
 # 0031. 项目级目标对象台账采用对象观测分离、版本固定证据与读时基线比对
 
-> 状态：**提议**（2026-12-15 已按 #1631 与 #1635 评审修订并同步 #1632 前端基线；尚未进入实现与工程验收，不得作为已落地能力引用）
+> 状态：**提议**（2026-12-15 已按 #1631 与 #1635 评审修订并同步 #1632 前端基线；2026-12-30 记录 #2016 项目数据三视图落地进展；尚未进入本 ADR 两表实现与工程验收，不得作为已落地能力引用）
 > 决策日期：2026-12-14（2026-12-15 提议态修订）
-> 同步日期：2026-12-15
+> 同步日期：2026-12-30
 > 来源：#1631 / #1635 / #1632 / #1579 / [`database/schema.sql`](../../../database/schema.sql) / [`coverage.ts`](../../../packages/shared-types/src/coverage.ts) / [`ProjectDataPage.tsx`](../../../apps/web/src/pages/ProjectDataPage.tsx)
 > 关联需求：FR-CANVAS-005、FR-CTRL-001、FR-CTRL-009、FR-ASSET-001、FR-ASSET-003、NFR-UX-001、CON-002、CON-003、CON-009
 
@@ -94,6 +94,7 @@
 
 - 2026-12-14：**提议**。初版草案随 #1635（`923a29c9`）落盘，确立对象与观测分离、证据门槛与读时比对边界。
 - 2026-12-15：**提议（修订）**。在 #1631 采纳 #1635 评审与补充评审的 4 项修正并同步 #1632 前端现状：保留 `canvas_coverage_items.surface_kind` 独立枚举、区分 `baseline_ref` 与 `evidence_digest` 并固定 `shared_asset_versions` 版本、增加 `(project_id, surface_id)` 复合外键并移除首版全局 `latest_observation_id`、在既有「数据」页增加只读台账视图并以 `code_unit` 与 `client_component` 静态双样本作为首版最小验收。尚未进入代码实现，待 Phase 0/1 随共享契约、Schema 基线与行为测试一并评审合入后转为「已采纳」。
+- 2026-12-30：**提议（关联进展 #2016）**。`ProjectDataPage.tsx` 已升级为「复用工件 / 工作区快照 / 项目覆盖面」三视图工作台（`?view=assets|snapshots|coverage`，零 schema 变更，保持 `ProjectLayout.tsx` 8 个一级页签不变）。本 ADR 的两表对象台账尚未落地；后续根据实际跨任务对象台账需求，在「重开 #1631 推进 Phase 0/1」与「将本 ADR 置为已取代」之间显式决策。
 
 ## 后果
 
