@@ -701,13 +701,23 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
         throw new AssetConflict("asset_metadata_conflict", { current_version: currentVersion });
       }
 
-      const before = { version: currentVersion, sha256: String(existing.content_sha256), metadata_etag: currentEtag };
+      const before = {
+        version: currentVersion,
+        sha256: String(existing.content_sha256),
+        metadata_etag: currentEtag,
+        lifecycle: String(existing.lifecycle),
+        artifact_role: String(existing.artifact_role),
+        domain_tags: readStoredDomainTags(existing.domain_tags_json),
+      };
       const currentLabels = canonicalizeSharedAssetLabels(existing.labels_json);
       const nextLabels = input.labels ? { ...input.labels } : currentLabels;
       if (input.summary !== undefined) {
         const trimmed = input.summary?.trim() ?? "";
         if (trimmed) nextLabels.summary = trimmed;
         else delete nextLabels.summary;
+      }
+      if (input.lifecycle !== undefined && existing.scope_type !== "project") {
+        throw new Error(existing.scope_type === "platform" ? "asset_platform_lifecycle_forbidden" : "asset_finding_lifecycle_forbidden");
       }
       const nextLifecycle = input.lifecycle !== undefined
         ? normalizeSharedAssetLifecycle({

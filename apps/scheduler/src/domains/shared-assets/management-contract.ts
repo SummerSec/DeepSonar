@@ -204,7 +204,7 @@ export const assetUpload = {
     "X-Asset-Key": { type: "string", minLength: 1, maxLength: 2160, description: "解码后相对路径最长 240 字符，以正斜杠分隔" },
     "X-Asset-Key-Encoding": { type: "string", enum: ["percent"], description: "指定后按 UTF-8 百分号编码解码一次" },
     "X-Asset-Labels": { type: "string", maxLength: 4000 }, "X-Asset-Content-Type": fileType,
-    "X-Asset-Lifecycle": { type: "string", enum: sharedAssetLifecycles, description: "工件生命周期；平台资产禁止 canvas_artifact。" },
+    "X-Asset-Lifecycle": { type: "string", enum: sharedAssetLifecycles, description: "工件生命周期；仅 project 作用域支持 canvas_artifact，平台与 Finding 资产禁止 canvas_artifact。" },
     "X-Asset-Role": { type: "string", enum: sharedAssetArtifactRoles, description: "工件角色（默认 other）。" },
     "X-Asset-Tags": { type: "string", maxLength: 2000, description: "开放领域/环境标签 JSON 字符串数组（最多 16 个）。" },
     "X-Asset-Source-Canvas-Id": { type: "string", maxLength: 200, description: "可选来源画布 ID。" },
@@ -230,7 +230,7 @@ export const assetDetails = {
 const writer = "要求 assets:read 和 assets:write，平台文件另需管理员身份。";
 const saved = { "200": file, ...conflicts };
 export const assetUpdate = {
-  description: writer + "在线编辑正文、摘要或标签，核对当前版本和元数据校验值。",
+  description: writer + "在线编辑正文、摘要、标签、生命周期（仅限 project 资产提升至 project_reusable）、工件角色或领域标签，核对当前版本和元数据校验值。",
   body: z.toJSONSchema(UpdateAssetBody, { target: "openapi-3.0", io: "input" }), responses: saved,
 };
 export const assetCorrection = {

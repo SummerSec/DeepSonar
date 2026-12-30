@@ -789,6 +789,9 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
               sha256: next.content_sha256,
               bytes: next.bytes,
               metadata_etag: next.metadata_etag,
+              lifecycle: String(next.lifecycle),
+              artifact_role: String(next.artifact_role),
+              domain_tags: Array.isArray(next.domain_tags) ? next.domain_tags : [],
               classification_revision: (next.classification as AssetClassificationDetail).revision,
               ...(change.classification ? {
                 version_id: change.classification.version_id, classification_changes: change.classification.classification_changes,
