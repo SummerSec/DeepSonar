@@ -87,6 +87,7 @@ import {
   recordJobSharedAssets,
   recordSnapshotSharedAssets,
   resolveSharedAssetSelection,
+  type SharedAssetSelection,
 } from "./domains/shared-assets/index.js";
 import { freezeTaskSeedTarget, frozenTaskSeeds, insertTaskSeedProjections } from "./task-compose.js";
 import { applyPlanObjectivePatch, type PlanObjectivePatch } from "./domains/plan-protocol/objective.js";
@@ -1893,6 +1894,8 @@ export async function resolveAgentSnapshotForJob(
     isGoalReview?: boolean;
     knowledgeAssignment?: import("@deepsonar/shared-types").KnowledgeJobAssignment | null;
     canvasId?: string | null;
+    persistFrozenCatalog?: boolean;
+    onFrozenCatalogResolved?: (catalog: { revision: string; assets: readonly SharedAssetSelection[] }) => void;
   },
 ): Promise<AgentRuntimeSnapshot> {
   const snapshot = (await roleRuntimeSnapshotApplication.resolveAgentSnapshotForJob(
@@ -1918,7 +1921,11 @@ export async function resolveAgentSnapshotForJob(
     explicitlyAssociatedVersionIds: options?.explicitlyAssociatedVersionIds,
     isolatedMakerJobIds: options?.isolatedMakerJobIds,
     canvasId: options?.canvasId ?? null,
+    persistFrozenCatalog: options?.persistFrozenCatalog,
   });
+  if (selection.catalogRef && selection.assets.length > 0) {
+    options?.onFrozenCatalogResolved?.({ revision: selection.catalogRef, assets: selection.assets });
+  }
   return {
     ...snapshot,
     shared_assets_revision: selection.revision,
