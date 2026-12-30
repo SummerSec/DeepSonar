@@ -20,6 +20,9 @@ import {
   resolveGlobalTrafficAuditRetentionDays,
 } from "./contract.js";
 import {
+  classifyTrafficIngestError,
+} from "./routes.js";
+import {
   TERMINAL_ATTEMPT_STATUSES,
   TERMINAL_JOB_STATUSES,
   countStaleActiveTrafficCaptureSessions,
@@ -1599,4 +1602,194 @@ test("#1920 ingestTrafficRecordIdempotent guards closed sessions against late ca
   const sessionUpsert = queries.find((q) => q.includes("INSERT INTO traffic_capture_sessions"))!;
   assert.ok(sessionUpsert.includes("traffic_capture_sessions.ended_at IS NULL"));
   assert.equal((sessionUpsert.match(/traffic_capture_sessions\.ended_at IS NULL/g) ?? []).length, 2);
+});
+
+test("#2018 NUL scrubbing protects PG columns/JSONB while preserving raw BlobStore bytes, invalid observed_at falls back, and addonLineToIngest validates fields", async () => {
+  const scope = {
+    projectId: "11111111-1111-4111-8111-111111111111",
+    canvasId: "canvas-2018",
+    jobId: "22222222-2222-4222-8222-222222222222",
+    attemptId: "33333333-3333-4333-8333-333333333333",
+  };
+
+  // addonLineToIngest validates target_port, status_code, observed_at, and path_evidence
+  const sanitized = addonLineToIngest({
+    seq: 5,
+    traffic_class: "target",
+    protocol: "https",
+    capture_status: "complete",
+    target_host: "api.lab.internal",
+    target_port: 99999,
+    status_code: 999999999999,
+    observed_at: "not-a-timestamp",
+    path_evidence: { dns_candidates: [123, "ok"] },
+  }, scope);
+  assert.ok(sanitized);
+  assert.equal(sanitized.targetPort, null);
+  assert.equal(sanitized.statusCode, null);
+  assert.equal(sanitized.observedAt, undefined);
+  assert.equal(sanitized.pathEvidence, undefined);
+
+  const validObserved = "2026-12-30T10:00:00.000Z";
+  const kept = addonLineToIngest({
+    seq: 6,
+    traffic_class: "target",
+    protocol: "https",
+    capture_status: "complete",
+    target_host: "api.lab.internal",
+    target_port: 443,
+    status_code: 200,
+    observed_at: validObserved,
+    path_evidence: {
+      target_host: "api.lab.internal",
+      target_port: 443,
+      dns_candidates: ["127.0.0.1"],
+    },
+  }, scope);
+  assert.ok(kept);
+  assert.equal(kept.targetPort, 443);
+  assert.equal(kept.statusCode, 200);
+  assert.equal(kept.observedAt, validObserved);
+  assert.deepEqual(kept.pathEvidence?.dns_candidates, ["127.0.0.1"]);
+
+  // Single + batch ingest scrub U+0000 in PG values/keys while leaving BlobStore bytes intact
+  const blobDir = await mkdtemp(path.join(os.tmpdir(), "ds-traffic-nul-"));
+  try {
+    const store = new LocalBlobStore(blobDir);
+    const capturedParams: unknown[][] = [];
+    const tx = Object.assign((strings: TemplateStringsArray, ...values: unknown[]) => {
+      const q = strings.join("?");
+      if (q.includes("FROM project_traffic_audit_policies")) {
+        return Promise.resolve([{ project_id: scope.projectId, enabled: true, allow_tls_decryption: true, retention_days: 30 }]);
+      }
+      if (q.includes("FROM traffic_evidence_records") && q.includes("SELECT *")) return Promise.resolve([]);
+      if (q.includes("INSERT INTO traffic_evidence_records")) {
+        capturedParams.push(values);
+        return Promise.resolve([{
+          id: "00000000-0000-4000-8000-000000000002",
+          project_id: scope.projectId, canvas_id: scope.canvasId, job_id: scope.jobId, attempt_id: scope.attemptId,
+          seq: values[4], agent_instance_id: values[5], agent_role: values[6], attribution_status: values[7],
+          traffic_class: values[8], protocol: values[9], capture_status: values[10], visibility_reason: values[11],
+          method: values[12], scheme: values[13], target_host: values[14], target_port: values[15],
+          path_query: values[16], status_code: values[17], observed_proxy_entry: values[18],
+          observed_target_ip: values[19], observed_egress_ip: values[20],
+          path_evidence_json: values[21], dns_evidence_json: values[22], summary_json: values[23],
+          blob_key: values[24], auxiliary_blob_keys: values[25], blob_sha256: values[26], blob_bytes: values[27],
+          expires_at: values[28], deleted_at: null, deleted_by: null, deletion_reason: null,
+          observed_at: values[29], created_at: new Date("2026-12-30T10:00:00.000Z"),
+        }]);
+      }
+      return Promise.resolve([]);
+    }, { json: (v: unknown) => v });
+    const mockDb = Object.assign(tx, {
+      begin: async <T>(fn: (txSql: typeof tx) => Promise<T>) => fn(tx),
+    }) as unknown as NonNullable<Parameters<typeof ingestTrafficRecordIdempotent>[1]>["db"];
+
+    const rawPayload = {
+      kind: "https" as const,
+      request: {
+        method: "GET",
+        url: "https://api.lab.internal/nul\u0000path",
+        headers: [["X-Nul", "a\u0000b"]] as Array<[string, string]>,
+      },
+      response: {
+        status_code: 200,
+        headers: [["Content-Type", "text/plain"]] as Array<[string, string]>,
+      },
+    };
+    const res = await ingestTrafficRecordIdempotent({
+      ...scope,
+      seq: 1,
+      agentInstanceId: "inst\u00001",
+      agentRole: "explore\u0000r",
+      trafficClass: "target",
+      protocol: "https",
+      captureStatus: "complete",
+      visibilityReason: "ok\u0000reason",
+      method: "GET\u0000",
+      scheme: "https\u0000",
+      targetHost: "api.lab.internal",
+      targetPort: 443,
+      pathQuery: "/nul\u0000path",
+      statusCode: 200,
+      observedAt: "invalid-date",
+      summary: { ["bad\u0000key"]: "val\u0000ue" },
+      rawPayload,
+    }, { db: mockDb, blobStore: store });
+
+    assert.equal(res.outcome, "inserted");
+    const rowValues = capturedParams[0]!;
+    assert.equal(rowValues[5], "inst\\01");
+    assert.equal(rowValues[6], "explore\\0r");
+    assert.equal(rowValues[11], "ok\\0reason");
+    assert.equal(rowValues[12], "GET\\0");
+    assert.equal(rowValues[13], "https\\0");
+    assert.equal(rowValues[16], "/nul\\0path");
+    assert.equal((rowValues[23] as Record<string, unknown>)["bad\\0key"], "val\\0ue");
+    assert.ok(Number.isFinite((rowValues[29] as Date).getTime()));
+    const blobKey = String(rowValues[24]);
+    const storedRaw = JSON.parse((await store.get(blobKey))!.toString("utf8"));
+    assert.equal(storedRaw.request.url, "https://api.lab.internal/nul\u0000path");
+    assert.equal(storedRaw.request.headers[0][1], "a\u0000b");
+
+    capturedParams.length = 0;
+    const batchRes = await ingestTrafficRecordsBatch([{
+      ...scope,
+      seq: 2,
+      agentInstanceId: "inst\u00002",
+      agentRole: "verify",
+      trafficClass: "target",
+      protocol: "https",
+      captureStatus: "complete",
+      targetHost: "api.lab.internal",
+      targetPort: 443,
+      pathQuery: "/b\u00002",
+      statusCode: 200,
+      observedAt: "invalid-date",
+      summary: { ["k\u00002"]: "v\u00002" },
+    }], { db: mockDb, blobStore: store });
+    assert.equal(batchRes.ingested, 1);
+    const batchValues = capturedParams[0]!;
+    assert.equal(batchValues[16], "/b\\02");
+    assert.equal((batchValues[23] as Record<string, unknown>)["k\\02"], "v\\02");
+    assert.ok(Number.isFinite((batchValues[29] as Date).getTime()));
+  } finally {
+    await rm(blobDir, { recursive: true, force: true });
+  }
+});
+
+test("#2018 classifyTrafficIngestError maps blob/conflict/PG/storage errors without leaking raw details", () => {
+  const blobErr = classifyTrafficIngestError(new Error("traffic_body_blob_not_found"));
+  assert.equal(blobErr.status, 400);
+  assert.equal(blobErr.code, "INVALID_BODY_BLOB_REF");
+
+  const conflictErr = classifyTrafficIngestError(new DatabaseConflictExhaustedError(3, new Error("40001")));
+  assert.equal(conflictErr.status, 503);
+  assert.equal(conflictErr.code, "TRAFFIC_INGEST_DB_CONFLICT");
+
+  for (const code of ["57014", "53300", "53200", "53100", "57P01", "57P02", "57P03", "08006"]) {
+    const res = classifyTrafficIngestError(Object.assign(new Error("secret SQL detail"), { code }));
+    assert.equal(res.status, 503, `expected 503 for PG ${code}`);
+    assert.equal(res.code, "TRAFFIC_INGEST_DB_UNAVAILABLE");
+    assert.doesNotMatch(res.message, /secret SQL/);
+  }
+
+  const fkErr = classifyTrafficIngestError(Object.assign(new Error("violates fk"), { code: "23503" }));
+  assert.equal(fkErr.status, 410);
+  assert.equal(fkErr.code, "TRAFFIC_INGEST_ATTEMPT_GONE");
+
+  const pgErr = classifyTrafficIngestError(Object.assign(new Error("syntax secret"), { code: "22P05" }));
+  assert.equal(pgErr.status, 500);
+  assert.equal(pgErr.code, "TRAFFIC_INGEST_PG_ERROR");
+  assert.equal(pgErr.pgCode, "22P05");
+  assert.doesNotMatch(pgErr.message, /syntax secret/);
+
+  const storageErr = classifyTrafficIngestError(Object.assign(new Error("bucket down"), { code: "ECONNRESET" }));
+  assert.equal(storageErr.status, 503);
+  assert.equal(storageErr.code, "TRAFFIC_INGEST_STORAGE_UNAVAILABLE");
+
+  const internalErr = classifyTrafficIngestError(new Error("boom secret token"));
+  assert.equal(internalErr.status, 500);
+  assert.equal(internalErr.code, "TRAFFIC_INGEST_INTERNAL_ERROR");
+  assert.doesNotMatch(internalErr.message, /secret token/);
 });

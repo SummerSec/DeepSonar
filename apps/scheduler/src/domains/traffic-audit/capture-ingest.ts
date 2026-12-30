@@ -2,7 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { getTrafficEvidenceBlobStore } from "../../blob-store/index.js";
 import { sql } from "../../db.js";
-import { DnsEvidenceSchema, type CaptureStatus, type IngestTrafficRecordInput, type RawTrafficPayload, type TrafficClass, type TrafficProtocol } from "./contract.js";
+import { DnsEvidenceSchema, PathEvidenceInputSchema, type CaptureStatus, type IngestTrafficRecordInput, type RawTrafficPayload, type TrafficClass, type TrafficProtocol } from "./contract.js";
 import {
   isTrafficAuditAttemptAttached,
   listUncommittedTrafficAuditUploadedBlobs,
@@ -33,6 +33,24 @@ export function addonLineToIngest(
   const parsedDns = row.dns_evidence && typeof row.dns_evidence === "object"
     ? DnsEvidenceSchema.safeParse(row.dns_evidence)
     : null;
+  const parsedPathEvidence = row.path_evidence && typeof row.path_evidence === "object"
+    ? PathEvidenceInputSchema.safeParse(row.path_evidence)
+    : null;
+  const targetPort = typeof row.target_port === "number"
+    && Number.isInteger(row.target_port)
+    && row.target_port >= 0
+    && row.target_port <= 65_535
+    ? row.target_port
+    : null;
+  const statusCode = typeof row.status_code === "number"
+    && Number.isInteger(row.status_code)
+    && row.status_code >= -2_147_483_648
+    && row.status_code <= 2_147_483_647
+    ? row.status_code
+    : null;
+  const observedAt = typeof row.observed_at === "string" && !Number.isNaN(Date.parse(row.observed_at))
+    ? row.observed_at
+    : undefined;
   return {
     projectId: scope.projectId,
     canvasId: scope.canvasId,
@@ -48,15 +66,13 @@ export function addonLineToIngest(
     method: typeof row.method === "string" ? row.method : null,
     scheme: typeof row.scheme === "string" ? row.scheme : null,
     targetHost: typeof row.target_host === "string" ? row.target_host : null,
-    targetPort: typeof row.target_port === "number" ? row.target_port : null,
+    targetPort,
     pathQuery: typeof row.path_query === "string" ? row.path_query : null,
-    statusCode: typeof row.status_code === "number" ? row.status_code : null,
-    pathEvidence: row.path_evidence && typeof row.path_evidence === "object"
-      ? row.path_evidence as IngestTrafficRecordInput["pathEvidence"]
-      : undefined,
+    statusCode,
+    pathEvidence: parsedPathEvidence?.success ? parsedPathEvidence.data : undefined,
     dnsEvidence: parsedDns?.success ? parsedDns.data : null,
     summary: row.summary && typeof row.summary === "object" ? row.summary as Record<string, unknown> : {},
-    observedAt: typeof row.observed_at === "string" ? row.observed_at : undefined,
+    observedAt,
     rawPayload: row.rawPayload && typeof row.rawPayload === "object"
       ? row.rawPayload as RawTrafficPayload
       : row.raw_payload && typeof row.raw_payload === "object"
