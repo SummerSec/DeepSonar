@@ -402,8 +402,18 @@ test("#1761 五画布样例：统计栏顺序、点击与下拉等价筛选、�
     await env.clickButton("清除筛选");
     assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B", "画布 C", "画布 D", "画布 E"]);
 
-    // 下拉框选择「实际运行中」进入完全相同的筛选结果，点「全部任务」可回到全部任务
-    await env.select("实际运行中");
+    // #2002: 顶栏视图范围选择器不再重复出现状态筛选（仅保留未收尾/知识整理历史/已归档）
+    const filterTrigger = env.container.querySelector<HTMLButtonElement>(".searchable-select-trigger");
+    assert.ok(filterTrigger);
+    await act(async () => filterTrigger.click());
+    const optionLabels = [...document.querySelectorAll('[role="option"]')].map((el) => el.textContent?.trim() ?? "");
+    assert.ok(!optionLabels.some((label) => label === "实际运行中" || label === "正在推进" || label === "已有发现"), JSON.stringify(optionLabels));
+    assert.ok(optionLabels.some((label) => label === "未收尾"), JSON.stringify(optionLabels));
+    assert.ok(optionLabels.some((label) => label === "已归档"), JSON.stringify(optionLabels));
+    await act(async () => filterTrigger.click());
+
+    // 再次点击「实际运行中」统计按钮进入筛选，点「全部任务」可回到全部任务
+    await env.clickButton(/^实际运行中2$/);
     assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B"]);
     assert.equal(
       env.container.querySelector<HTMLButtonElement>('button[aria-label^="实际运行中"]')?.getAttribute("aria-pressed"),
@@ -412,11 +422,11 @@ test("#1761 五画布样例：统计栏顺序、点击与下拉等价筛选、�
     await env.clickButton(/^全部任务5$/);
     assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B", "画布 C", "画布 D", "画布 E"]);
 
-    // 既有「正在推进」「已有发现」回归通过且基数不变
-    await env.select("正在推进");
+    // 既有「正在推进」「风险发现」统计栏筛选回归通过且基数不变
+    await env.clickButton(/^正在推进5$/);
     assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B", "画布 C", "画布 D", "画布 E"]);
     assert.deepEqual(env.counters(), ["5", "5", "2", "3"]);
-    await env.select("已有发现");
+    await env.clickButton(/^风险发现3$/);
     assert.deepEqual(env.cardTitles(), ["画布 A", "画布 C"]);
     assert.deepEqual(env.counters(), ["5", "5", "2", "3"]);
 
@@ -1200,6 +1210,55 @@ test("空态点击开启目标驱动后提交 saveGoal 并触发 ProjectGoalBar 
     assert.ok(getCalls > beforeGets, "提交后应触发 ProjectGoalBar 刷新");
   } finally {
     saveMock.mock.restore();
+    env.cleanup();
+  }
+});
+
+test("#2002 任务卡精简：普通卡不写入长 prompt，终态卡隐藏行内暂停/优先级/重复状态，更多操作分组收纳", async () => {
+  const env = await mountTasksPage();
+  const longPrompt = `保密模板前缀：${"检查授权中间件与签名重放漏洞。".repeat(200)}`;
+  try {
+    await act(async () => env.request().resolve([
+      canvas("已完成的支付回调审计任务", 2, {
+        job_count: 15,
+        active_count: 0,
+        execution_active_count: 0,
+        pending_count: 0,
+        root_status: "succeeded",
+        report_status: "succeeded",
+        ended_at: "2026-12-29T12:00:00.000Z",
+        started_at: "2026-12-29T10:00:00.000Z",
+        last_terminal_job_id: "job-term-2002",
+        last_terminal_job_status: "succeeded",
+        last_job_id: "job-term-2002",
+        last_job_status: "succeeded",
+        last_job_priority: 450,
+        confirmed_count: 1,
+        target_json: { kind: "standard", content: longPrompt },
+      }),
+    ]));
+
+    const card = env.container.querySelector("article");
+    assert.ok(card, "应渲染任务卡片");
+    const cardText = card.textContent ?? "";
+    assert.doesNotMatch(cardText, /保密模板前缀/, "普通卡片不得将完整 target_json.content 写入 DOM");
+    assert.doesNotMatch(cardText, /\bP450\b/, "不得常驻内部优先级 P450");
+    assert.doesNotMatch(cardText, /最近运行 · 已完成/, "不得与主状态胶囊重复显示已完成");
+
+    const primaryArea = card.querySelector(".ds-task-card-primary");
+    assert.equal(primaryArea?.querySelectorAll("button").length ?? 0, 0, "终态已完成卡片不得行内平铺暂停按钮");
+
+    const menuTrigger = card.querySelector<HTMLButtonElement>('button[aria-label="更多任务操作"]');
+    assert.ok(menuTrigger, "应渲染更多任务操作菜单触发器");
+    const popover = card.querySelector<HTMLFieldSetElement>('fieldset[aria-label="任务操作"]');
+    assert.ok(popover, "应挂载任务操作 popover 菜单");
+    const menuText = popover.textContent ?? "";
+    assert.match(menuText, /恢复/);
+    assert.match(menuText, /归档/);
+    assert.ok(popover.querySelector(".ds-menu-divider"), "维护与危险操作之间应有分隔线");
+    assert.match(menuText, /重试/);
+    assert.match(menuText, /删除/);
+  } finally {
     env.cleanup();
   }
 });

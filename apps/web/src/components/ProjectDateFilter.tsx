@@ -4,7 +4,7 @@ import { datePresets, presetDates, readDates, writeDates, type DateKey, type Dat
 
 const labels = { task_date: "创建时间", report_date: "生成时间", risk_date: "首次发现时间" };
 
-export function ProjectDateFilter({ dateKey }: { dateKey: DateKey }) {
+export function ProjectDateFilter({ dateKey, compact = false }: { dateKey: DateKey; compact?: boolean }) {
   const [params, setParams] = useSearchParams();
   const range = readDates(params.get(dateKey));
   const [draft, setDraft] = useState<DateRange | null>(null);
@@ -21,19 +21,24 @@ export function ProjectDateFilter({ dateKey }: { dateKey: DateKey }) {
   };
 
   return (
-    <fieldset className="mb-4 min-w-0" aria-label={label}>
-      <legend className="mb-1.5 text-[13px] font-medium text-[var(--text-muted)]">
+    <fieldset className={compact ? "m-0 min-w-0" : "mb-4 min-w-0"} aria-label={label}>
+      <legend className={compact ? "sr-only" : "mb-1.5 text-[13px] font-medium text-[var(--text-muted)]"}>
         {label}
-        {range && <span className="ml-3 tabular-nums text-[var(--accent)]">{range.start} 至 {range.end}</span>}
+        {!compact && range && <span className="ml-3 tabular-nums text-[var(--accent)]">{range.start} 至 {range.end}</span>}
       </legend>
-      <div className="ds-segmented max-sm:rounded-2xl">
-        <button type="button" className="ds-segmented-btn" aria-pressed={!range} onClick={() => apply(null)}>全部时间</button>
-        {presets.map(key => (
-          <button key={key} type="button" className="ds-segmented-btn" aria-pressed={active === key}
-            onClick={() => apply(presetDates(key))}>{datePresets[key]}</button>
-        ))}
-        <button type="button" className="ds-segmented-btn" aria-pressed={Boolean(range && !active)}
-          aria-expanded={Boolean(draft)} onClick={() => setDraft(draft ? null : range ?? presetDates("today"))}>自定义</button>
+      <div className={compact ? "flex flex-wrap items-center gap-2" : undefined}>
+        <div className="ds-segmented max-sm:rounded-2xl">
+          <button type="button" className="ds-segmented-btn" aria-pressed={!range} onClick={() => apply(null)}>全部时间</button>
+          {presets.map(key => (
+            <button key={key} type="button" className="ds-segmented-btn" aria-pressed={active === key}
+              onClick={() => apply(presetDates(key))}>{datePresets[key]}</button>
+          ))}
+          <button type="button" className="ds-segmented-btn" aria-pressed={Boolean(range && !active)}
+            aria-expanded={Boolean(draft)} onClick={() => setDraft(draft ? null : range ?? presetDates("today"))}>自定义</button>
+        </div>
+        {compact && range && (
+          <span className="text-[12px] tabular-nums text-[var(--accent)] whitespace-nowrap">{range.start} 至 {range.end}</span>
+        )}
       </div>
       {draft && (
         <form className="mt-3 flex flex-wrap items-end gap-3" onSubmit={(event) => {

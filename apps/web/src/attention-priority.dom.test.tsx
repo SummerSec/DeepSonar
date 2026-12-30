@@ -307,6 +307,8 @@ test("#1940 TasksPage 默认聚焦运行/待人工/异常/近期有结果任务�
     assert.doesNotMatch(text, /仅待验证任务/);
     assert.doesNotMatch(text, /15天前历史任务/);
     assert.match(text, /已收敛 3 项/);
+    assert.doesNotMatch(container.querySelector(".attn-bar")?.textContent ?? "", /查看全部（/);
+    assert.doesNotMatch(container.querySelector(".attn-bar")?.textContent ?? "", /无发现 \d+/);
 
     // 展开「近期无发现」写入 URL
     const emptyToggle = [...container.querySelectorAll<HTMLButtonElement>(".attn-bucket-toggle")]

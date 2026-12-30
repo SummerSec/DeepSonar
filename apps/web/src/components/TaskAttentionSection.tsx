@@ -83,30 +83,23 @@ export function TaskAttentionSection({
           </div>
           <div className="attn-summary tabular-nums">
             {isFocusActive ? (
-              <>
-                <span>
-                  共 <strong>{partition.total}</strong> 项 · 重点 <strong>{partition.primary.length}</strong> 项
-                  {partition.urgentCount > 0 ? `（进行中/待办 ${partition.urgentCount}）` : ""}
-                </span>
+              <span>
+                重点 <strong>{partition.primary.length}</strong>
                 {showFoldHint && (
-                  <span className="attn-summary-muted">
-                    已收敛 <strong>{partition.foldedCount}</strong> 项
-                    {details.length > 0 ? `（${details.join(" · ")}）` : ""}
-                  </span>
+                  <>
+                    {" · "}
+                    <span className="attn-summary-muted">
+                      已收敛 <strong>{partition.foldedCount}</strong> 项
+                    </span>
+                  </>
                 )}
-              </>
+              </span>
             ) : (
               <span>
                 全部任务 <strong>{partition.total}</strong> 项
-                {partition.foldedCount > 0 ? `（含历史与低优 ${partition.foldedCount}）` : ""}
               </span>
             )}
           </div>
-          {showFoldHint && (
-            <button type="button" className="rpt-clear-btn attn-expand-all" onClick={onExpandAll}>
-              查看全部（{partition.total}）
-            </button>
-          )}
         </div>
       )}
 

@@ -1238,3 +1238,77 @@ test("项目目标条：超长目标支持展开/收起，最近评估渲染 Ope
     await env.cleanup();
   }
 });
+
+test("#2002 项目目标条：普通评估默认收起可展开且无重复条头，运行中条隐藏内部引擎与 role=", async () => {
+  const env = await setupDom();
+  const decision = makeDecision({
+    id: "dec-collapse-1",
+    outcome: "skipped_no_change",
+    reason_code: "no_new_surface",
+    reason_detail: "当前暂无新增高价值攻击面。",
+  });
+  const mocks = [
+    mock.method(goalAutopilotApi, "get", async () =>
+      makeResponse({
+        ui_mode: "active",
+        current_round: makeRound({ status: "active" }),
+        in_flight_decision_job: {
+          id: "job-eval-2002",
+          status: "running",
+          goal_round_id: "22222222-2222-4222-8222-222222222222",
+          goal_revision: 1,
+          trigger_signal: "task_completed",
+          agent_cli: "pi",
+          model: "gpt-5.4",
+          created_at: new Date(Date.now() - 26_000).toISOString(),
+          claimed_at: new Date(Date.now() - 25_000).toISOString(),
+          started_at: new Date(Date.now() - 25_000).toISOString(),
+          heartbeat_at: new Date(Date.now() - 2_000).toISOString(),
+          latest_event_type: "progress",
+          latest_event_message: "正在对比支付回调接口（role=goal_dispatcher）",
+          latest_event_at: new Date(Date.now() - 2_000).toISOString(),
+        },
+        latest_decision: decision,
+        decisions: [decision],
+      }),
+    ),
+  ];
+
+  try {
+    await act(async () => {
+      env.root.render(
+        createElement(
+          MemoryRouter,
+          { initialEntries: [`/projects/${PROJECT_ID}/tasks`] },
+          createElement(ProjectGoalBar, { projectId: PROJECT_ID, projectActive: true }),
+        ),
+      );
+    });
+
+    const runningStrip = env.container.querySelector(".ds-goal-strip.is-running");
+    assert.ok(runningStrip, "应渲染运行中条");
+    assert.doesNotMatch(runningStrip.textContent ?? "", /pi \/ gpt-5\.4/);
+    assert.doesNotMatch(runningStrip.textContent ?? "", /role=/);
+    assert.match(runningStrip.querySelector(".ds-goal-strip-head")?.getAttribute("title") ?? "", /pi \/ gpt-5\.4/);
+
+    assert.equal(env.container.querySelector(".ds-goal-openui-surface"), null, "普通状态默认不得挂载 OpenUI");
+    const expandBtn = [...env.container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((b) => b.textContent?.includes("展开评估详情"));
+    assert.ok(expandBtn, "应提供展开评估详情按钮");
+    assert.equal(expandBtn.getAttribute("aria-expanded"), "false");
+
+    await act(async () => { expandBtn.click(); });
+    assert.ok(env.container.querySelector(".ds-goal-openui-surface"), "点击后应挂载 OpenUI");
+    assert.equal(expandBtn.getAttribute("aria-expanded"), "true");
+    assert.match(expandBtn.textContent ?? "", /收起评估详情/);
+
+    const evalHead = env.container.querySelector(".ds-goal-strip:not(.is-running) .ds-goal-strip-head");
+    assert.doesNotMatch(evalHead?.textContent ?? "", /触发：/);
+
+    await act(async () => { expandBtn.click(); });
+    assert.equal(env.container.querySelector(".ds-goal-openui-surface"), null, "再次点击后应收起 OpenUI");
+  } finally {
+    for (const m of mocks.reverse()) m.mock.restore();
+    await env.cleanup();
+  }
+});

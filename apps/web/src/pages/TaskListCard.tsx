@@ -1,16 +1,18 @@
 import {
-  AirplaneTakeoff,
   Archive,
-  ArrowClockwise,
   ArrowUpRight,
+  Ban,
   GitMerge,
   Pause,
   Play,
+  Rocket,
+  RotateCw,
   Trash,
-} from "@phosphor-icons/react";
+} from "kubai-icons-react";
 import { Link } from "react-router-dom";
 import type { CanvasSummary } from "../api";
 import { ActionButton, SemanticChip } from "../components/interactions/ActionPrimitives";
+import { RunActions } from "../components/RunActions";
 import { targetLine } from "../TaskList";
 import {
   ACTIVE_TASK_JOB_STATUSES,
@@ -19,6 +21,24 @@ import {
 } from "../task-lifecycle";
 import { formatBeijingTime } from "../task-schedule";
 import { STATUS_LABEL, formatDate, formatElapsed, formatTime, relativeTime } from "../ui";
+
+const MAX_TARGET_PREVIEW_LEN = 120;
+const PRESERVED_LAST_JOB_LABELS = new Set([
+  "等待核对",
+  "平台恢复等待",
+  "已回复 · 待续接",
+  "待人工",
+]);
+
+function compactTargetPreview(raw: string, maxLen = MAX_TARGET_PREVIEW_LEN): string {
+  const cleaned = raw
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^(?:任务目标|目标|审计目标|背景)[：:]\s*/, "");
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen - 1).trimEnd()}…`;
+}
 
 export function TaskListCard({
   projectId,
@@ -72,14 +92,19 @@ export function TaskListCard({
       : isActive
         ? "等待启动"
         : "—";
-  const startExecTitle = canvas.started_at
-    ? `实际开始 ${formatTime(canvas.started_at)}`
-    : isScheduled && scheduledStartAt
-      ? `计划开始 ${formatBeijingTime(scheduledStartAt) ?? scheduledStartAt}`
-      : "尚未有 Job 实际开始";
+  const timeTitleParts = [`创建：${formatTime(canvas.created_at)}`];
+  if (canvas.started_at) {
+    timeTitleParts.push(`开始：${formatTime(canvas.started_at)}`);
+  } else if (isScheduled && scheduledStartAt) {
+    timeTitleParts.push(`计划开始：${formatBeijingTime(scheduledStartAt) ?? scheduledStartAt}`);
+  }
+  if (!lifecycle.isActive && lifecycle.endedAt) {
+    timeTitleParts.push(`结束：${formatTime(lifecycle.endedAt)}`);
+  }
+  const timeTitle = timeTitleParts.join(" · ");
   const scheduleLabel = isScheduled ? formatBeijingTime(scheduledStartAt) : null;
-  const targetText = targetLine(canvas.target_json).trim();
   const isUnfinished = lifecycle.status === "unfinished";
+  const targetPreview = isUnfinished ? compactTargetPreview(targetLine(canvas.target_json)) : "";
   const showLastCreatedRun = Boolean(
     canvas.last_job_status && (
       canvas.last_job_id !== canvas.last_terminal_job_id
@@ -101,16 +126,26 @@ export function TaskListCard({
     : canvas.last_job_status
       ? (STATUS_LABEL[canvas.last_job_status] ?? canvas.last_job_status)
       : null;
+  const isRedundantLastJobLabel = Boolean(
+    lastJobStatusLabel
+    && !PRESERVED_LAST_JOB_LABELS.has(lastJobStatusLabel)
+    && (
+      lastJobStatusLabel === lifecycle.label
+      || (lifecycle.status === "running" && canvas.last_job_status === "running")
+    ),
+  );
+  const showInlinePause = !isArchived && (executionPausing || executionPaused || (!isScheduled && isActive));
+  const showSchedulePauseInMenu = !isArchived && isScheduled;
 
   return (
     <article
       className="surface-shell deepsonar-reveal"
       style={{ animationDelay: `${index * 40}ms` }}
     >
-      <div className="surface-core flex flex-col gap-2.5 p-3.5">
-        <div className="flex items-start gap-2.5">
+      <div className="surface-core flex flex-col gap-2 p-3">
+        <div className="flex items-start gap-2">
           <div
-            className={`relative mt-0.5 grid size-6 shrink-0 place-items-center rounded-md ring-1 ${
+            className={`relative mt-0.5 grid size-5 shrink-0 place-items-center rounded-md ring-1 ${
               isArchived
                 ? "bg-zinc-500/[.08] text-zinc-500 ring-white/[.06]"
                 : waitingHuman
@@ -129,11 +164,12 @@ export function TaskListCard({
           <div className="min-w-0 flex-1">
             <Link
               to={`/projects/${projectId}/tasks/${canvas.id}`}
-              className="line-clamp-1 text-[13px] font-semibold leading-5 tracking-[-.01em] text-[var(--text-strong)] hover:text-[var(--accent)]"
+              title={canvas.title}
+              className="line-clamp-2 text-[13px] font-semibold leading-[1.35] tracking-[-.01em] text-[var(--text-strong)] hover:text-[var(--accent)]"
             >
               {canvas.title}
             </Link>
-            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+            <div className="mt-1 flex flex-wrap items-center gap-1">
               <span className="theme-chip rounded border px-1.5 py-0.5 font-mono text-[9px] text-zinc-500" title={`完整任务编号：${canvas.id}`}>
                 编号 · {canvas.id.slice(0, 8)}
               </span>
@@ -149,23 +185,26 @@ export function TaskListCard({
                   compact
                   value={(
                     <span className="inline-flex items-center gap-1">
-                      <GitMerge size={9} aria-hidden="true" />
+                      <GitMerge size={9} trigger="none" aria-hidden="true" />
                       组合续挖
                     </span>
                   )}
                 />
               )}
             </div>
-            {(scheduleLabel || targetText || !isUnfinished) && (
+            {scheduleLabel && (
               <p className="mt-1 line-clamp-1 text-[11px] leading-4 text-zinc-500">
-                {scheduleLabel
-                  ? `计划 ${scheduleLabel} 开始`
-                  : targetText || (canvas.ended_at ? lifecycle.reason : "任务正在等待范围解析")}
+                计划 {scheduleLabel} 开始
               </p>
             )}
             {isUnfinished && (
               <p className="mt-1 text-[11px] leading-4 text-[var(--badge-warn)]">
                 {lifecycle.reason}
+              </p>
+            )}
+            {isUnfinished && targetPreview && (
+              <p className="mt-0.5 line-clamp-1 text-[11px] leading-4 text-zinc-500" title={targetPreview}>
+                {targetPreview}
               </p>
             )}
           </div>
@@ -178,14 +217,14 @@ export function TaskListCard({
               {lifecycle.label}
             </span>
             {lifecycle.interrupted && canvas.last_terminal_job_id ? (
-              <Link className="text-[12px] text-[var(--accent)] hover:underline"
+              <Link className="text-[11px] text-[var(--accent)] hover:underline"
                 to={`/projects/${projectId}/tasks/${canvas.id}?job=${encodeURIComponent(canvas.last_terminal_job_id)}`}>
                 查看中断详情
               </Link>
             ) : isUnfinished ? (
               <>
                 {canvas.last_terminal_job_id && (
-                  <Link className="text-[12px] text-[var(--accent)] hover:underline"
+                  <Link className="text-[11px] text-[var(--accent)] hover:underline"
                     to={`/projects/${projectId}/tasks/${canvas.id}?job=${encodeURIComponent(canvas.last_terminal_job_id)}`}>
                     查看运行详情
                   </Link>
@@ -196,7 +235,7 @@ export function TaskListCard({
                   </span>
                 )}
               </>
-            ) : lastJobStatusLabel && (
+            ) : lastJobStatusLabel && !isRedundantLastJobLabel && (
               <span className="font-mono text-[9px] text-zinc-500">
                 最近运行 · {lastJobStatusLabel}
               </span>
@@ -208,7 +247,7 @@ export function TaskListCard({
           <div
             aria-label="只读未收尾诊断"
             title={diagnostic.missing_evidence ?? undefined}
-            className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2 text-[11px] leading-4 text-[var(--muted)]"
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-1.5 text-[11px] leading-4 text-[var(--muted)]"
           >
             <span className="min-w-0 truncate text-[var(--text)]">{diagnostic.stop_reason}</span>
             <span className="shrink-0 rounded-full border border-[var(--line)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
@@ -217,38 +256,50 @@ export function TaskListCard({
           </div>
         )}
 
-        <div className="grid grid-cols-3 gap-1.5">
-          <Metric label="运行" value={canvas.job_count} />
-          <Metric label="发现" value={canvas.finding_count} tone={canvas.finding_count ? "var(--badge-high)" : undefined} />
-          <Metric label="已确认" value={canvas.confirmed_count} tone={canvas.confirmed_count ? "var(--badge-success)" : undefined} />
-        </div>
-
-        <div className="grid grid-cols-3 gap-x-2 gap-y-1 border-t border-[var(--line)] pt-2">
-          <LifecycleValue label="创建" value={formatDate(canvas.created_at)} title={formatTime(canvas.created_at)} />
-          <LifecycleValue
-            label="开始执行"
-            value={startExecValue}
-            title={startExecTitle}
-            tone={isScheduled ? "#a78bfa" : canvas.started_at && isActive ? "var(--badge-success)" : undefined}
-          />
-          <LifecycleValue
-            label="生命周期"
-            value={executionElapsed}
-            title={
-              canvas.started_at
-                ? (lifecycle.isActive ? "从实际开始执行到现在" : "从实际开始执行到终态结束")
-                : "生命周期从实际开始执行起算；尚未开始"
-            }
-            tone={canvas.started_at && isActive ? "var(--badge-success)" : undefined}
-          />
+        <div className="ds-task-card-meta">
+          <div className="ds-task-card-stats tabular-nums">
+            <span>
+              运行 <strong>{canvas.job_count}</strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              发现{" "}
+              <strong style={canvas.finding_count ? { color: "var(--badge-high)" } : undefined}>
+                {canvas.finding_count}
+              </strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              已确认{" "}
+              <strong style={canvas.confirmed_count ? { color: "var(--badge-success)" } : undefined}>
+                {canvas.confirmed_count}
+              </strong>
+            </span>
+          </div>
+          <div className="ds-task-card-time tabular-nums" title={timeTitle}>
+            <span>{formatDate(canvas.created_at)}</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {isScheduled
+                ? `计划 ${startExecValue}`
+                : `耗时 ${executionElapsed}`}
+            </span>
+          </div>
         </div>
 
         <div className="ds-task-card-footer">
-          <span className="font-mono text-[9px] text-zinc-500">
-            P{canvas.last_job_priority ?? "—"}
-          </span>
-          <div className="ds-task-card-ops">
-            {!isArchived && (
+          <div className="ds-task-card-primary">
+            {!isArchived && isScheduled ? (
+              <ActionButton
+                variant="primary"
+                size="xs"
+                title="清除定时门禁，立即进入调度"
+                onClick={() => onStartNow(canvas.id)}
+                icon={<Rocket size={12} trigger="auto" aria-hidden="true" />}
+              >
+                立即开始
+              </ActionButton>
+            ) : showInlinePause ? (
               <ActionButton
                 variant={executionPaused ? "primary" : "warn"}
                 size="xs"
@@ -259,7 +310,9 @@ export function TaskListCard({
                     ? "解除任务暂停；不会清除定时计划或重试失败 Job"
                     : "阻止领取新 Job；已运行 Job 会安全收尾"}
                 onClick={() => !executionPausing && onToggleExecution(canvas, executionPaused)}
-                icon={executionPaused ? <Play size={11} /> : <Pause size={11} />}
+                icon={executionPaused
+                  ? <Play size={12} trigger="auto" aria-hidden="true" />
+                  : <Pause size={12} trigger="none" aria-hidden="true" />}
               >
                 {executionPausing
                   ? `暂停中 · ${canvas.execution_active_count} 个收尾`
@@ -267,91 +320,100 @@ export function TaskListCard({
                     ? "开始"
                     : "暂停"}
               </ActionButton>
-            )}
-            {!isArchived && isScheduled && (
-              <ActionButton
-                variant="primary"
-                size="xs"
-                title="清除定时门禁，立即进入调度"
-                onClick={() => onStartNow(canvas.id)}
-                icon={<AirplaneTakeoff size={11} />}
-              >
-                立即开始
-              </ActionButton>
-            )}
-            {canRecover && (
-              <ActionButton
-                variant="secondary"
-                size="xs"
-                title="优先重新执行全部启动中断 Worker（同 Job ID、新 Attempt）；否则恢复单个 Job 或唤醒 Hub"
-                onClick={() => onResume(canvas.id)}
-                icon={<ArrowClockwise size={11} />}
-              >
-                恢复
-              </ActionButton>
-            )}
-            {!isArchived ? (
+            ) : null}
+          </div>
+          <div className="ds-task-card-ops">
+            <RunActions label="更多任务操作" menuLabel="任务操作" compact>
+              {showSchedulePauseInMenu && (
+                <ActionButton
+                  variant="ghost"
+                  size="xs"
+                  title="阻止领取新 Job；已运行 Job 会安全收尾"
+                  onClick={() => onToggleExecution(canvas, false)}
+                  icon={<Pause size={12} trigger="none" aria-hidden="true" />}
+                >
+                  暂停
+                </ActionButton>
+              )}
+              {canRecover && (
+                <ActionButton
+                  variant="ghost"
+                  size="xs"
+                  title="优先重新执行全部启动中断 Worker（同 Job ID、新 Attempt）；否则恢复单个 Job 或唤醒 Hub"
+                  onClick={() => onResume(canvas.id)}
+                  icon={<RotateCw size={12} trigger="auto" aria-hidden="true" />}
+                >
+                  恢复
+                </ActionButton>
+              )}
+              {!isArchived ? (
+                <ActionButton
+                  variant="ghost"
+                  size="xs"
+                  title="归档任务：停止调度，历史保留，列表默认隐藏"
+                  onClick={() => onArchive(canvas.id)}
+                  icon={<Archive size={12} trigger="auto" aria-hidden="true" />}
+                >
+                  归档
+                </ActionButton>
+              ) : (
+                <ActionButton
+                  variant="ghost"
+                  size="xs"
+                  title="取消归档，恢复为可调度任务（需手动继续执行）"
+                  onClick={() => onUnarchive(canvas.id)}
+                  icon={<Archive size={12} trigger="auto" aria-hidden="true" />}
+                >
+                  取消归档
+                </ActionButton>
+              )}
+              <div className="ds-menu-divider" role="separator" />
+              {hasCancellableJob && (
+                <ActionButton
+                  variant="ghost"
+                  size="xs"
+                  data-tone="danger"
+                  title="取消当前活动运行"
+                  onClick={() => onCancelLastJob(canvas.last_job_id!)}
+                  icon={<Ban size={12} trigger="auto" aria-hidden="true" />}
+                >
+                  取消
+                </ActionButton>
+              )}
+              {canRecover && (
+                <ActionButton
+                  variant="ghost"
+                  size="xs"
+                  data-tone="danger"
+                  title="清空历史后从意图重新执行"
+                  onClick={() => onRetry(canvas, isCompose)}
+                  icon={<RotateCw size={12} trigger="auto" aria-hidden="true" />}
+                >
+                  重试
+                </ActionButton>
+              )}
               <ActionButton
                 variant="ghost"
                 size="xs"
-                title="归档任务：停止调度，历史保留，列表默认隐藏"
-                onClick={() => onArchive(canvas.id)}
-                icon={<Archive size={11} />}
+                data-tone="danger"
+                title="永久删除任务及全部运行数据（不可恢复）"
+                onClick={() => onDelete(canvas)}
+                icon={<Trash size={12} trigger="auto" aria-hidden="true" />}
               >
-                归档
+                删除
               </ActionButton>
-            ) : (
-              <ActionButton
-                variant="secondary"
-                size="xs"
-                title="取消归档，恢复为可调度任务（需手动继续执行）"
-                onClick={() => onUnarchive(canvas.id)}
-                icon={<Archive size={11} />}
-              >
-                取消归档
-              </ActionButton>
-            )}
-            <span className="ds-task-card-sep" aria-hidden="true" />
-            {hasCancellableJob && (
-              <ActionButton
-                variant="danger"
-                size="xs"
-                title="取消当前活动运行"
-                onClick={() => onCancelLastJob(canvas.last_job_id!)}
-                icon={<Pause size={11} />}
-              >
-                取消
-              </ActionButton>
-            )}
-            {canRecover && (
-              <ActionButton
-                variant="danger"
-                size="xs"
-                title="清空历史后从意图重新执行"
-                onClick={() => onRetry(canvas, isCompose)}
-                icon={<ArrowClockwise size={11} />}
-              >
-                重试
-              </ActionButton>
-            )}
-            <ActionButton
-              variant="danger"
-              size="xs"
-              title="永久删除任务及全部运行数据（不可恢复）"
-              onClick={() => onDelete(canvas)}
-              icon={<Trash size={11} />}
-            >
-              删除
-            </ActionButton>
+            </RunActions>
             <Link
               to={`/projects/${projectId}/tasks/${canvas.id}`}
-              className="ds-action-btn group ml-0.5"
+              className="ds-action-btn group shrink-0 whitespace-nowrap"
               data-variant="secondary"
               data-size="xs"
             >
               打开
               <ArrowUpRight
-                size={11}
+                size={12}
+                trigger="auto"
+                aria-hidden="true"
                 className="transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
               />
             </Link>
@@ -359,23 +421,5 @@ export function TaskListCard({
         </div>
       </div>
     </article>
-  );
-}
-
-function Metric({ label, value, tone }: { label: string; value: number; tone?: string }) {
-  return (
-    <div className="rounded-lg bg-white/[.02] px-2.5 py-1.5 ring-1 ring-[var(--line)]">
-      <span className="block font-mono text-[8px] tracking-[.1em] text-zinc-500">{label}</span>
-      <strong className="mt-0.5 block text-[14px] font-semibold tabular-nums leading-none text-[var(--text-strong)]" style={{ color: tone }}>{value}</strong>
-    </div>
-  );
-}
-
-function LifecycleValue({ label, value, title, tone }: { label: string; value: string; title?: string; tone?: string }) {
-  return (
-    <div className="min-w-0">
-      <span className="block font-mono text-[8px] uppercase tracking-[.08em] text-zinc-500">{label}</span>
-      <strong className="mt-0.5 block truncate text-[10px] font-medium tabular-nums text-zinc-400" style={{ color: tone }} title={title}>{value}</strong>
-    </div>
   );
 }
