@@ -58,6 +58,42 @@ function sanitizeImportedTarget(target: unknown): Record<string, unknown> {
   return next;
 }
 
+function analyzeFrozenCatalogPackRows(rows: Record<string, unknown>[]) {
+  const validByRev = new Map<string, { items: Array<Record<string, unknown>>; contentHash: string }>();
+  const rejectedRevs = new Set<string>();
+  const conflictingRevs = new Set<string>();
+  let missingRevCount = 0;
+  for (const row of rows) {
+    const rev = typeof row.selection_revision === "string" ? row.selection_revision.trim() : "";
+    if (!rev) {
+      missingRevCount += 1;
+      continue;
+    }
+    if (rejectedRevs.has(rev)) continue;
+    const checked = sanitizeFrozenSharedAssetCatalogItemsStrict(row.items_json, row.item_count);
+    if (!checked.valid) {
+      if (validByRev.has(rev)) {
+        validByRev.delete(rev);
+        conflictingRevs.add(rev);
+      }
+      rejectedRevs.add(rev);
+      continue;
+    }
+    const contentHash = createHash("sha256").update(JSON.stringify(checked.items)).digest("hex");
+    const existing = validByRev.get(rev);
+    if (existing) {
+      if (existing.contentHash !== contentHash) {
+        validByRev.delete(rev);
+        rejectedRevs.add(rev);
+        conflictingRevs.add(rev);
+      }
+      continue;
+    }
+    validByRev.set(rev, { items: checked.items, contentHash });
+  }
+  return { validByRev, rejectedRevs, conflictingRevs, missingRevCount };
+}
+
 export function missingFindingJobWarning(sourceId: unknown, sourceJobId: unknown): string {
   return `Finding ${String(sourceId ?? "∅")} 缺少对应 Job（source_job_id=${String(sourceJobId ?? "∅")}），已跳过`;
 }
@@ -138,38 +174,31 @@ export async function buildPreview(importId: string): Promise<PreviewResult> {
   if (modules.includes("tasks")) {
     warnings.push("运行中的作业将按已取消状态归档，不会自动继续执行。");
     const frozenCatalogRows = readJsonl(pack.files, "data/shared_asset_frozen_catalogs.jsonl");
-    const validCatalogRevs = new Set<string>();
-    const invalidCatalogRevs: string[] = [];
-    let duplicateCatalogRevs = 0;
-    for (const catRow of frozenCatalogRows) {
-      const rev = typeof catRow.selection_revision === "string" ? catRow.selection_revision.trim() : "";
-      if (!rev) {
-        invalidCatalogRevs.push("(missing)");
-        continue;
-      }
-      if (validCatalogRevs.has(rev)) {
-        duplicateCatalogRevs += 1;
-        conflicts.push({
-          module: "tasks",
-          key: `shared_asset_frozen_catalog:${rev}`,
-          message: `导入包内存在重复的冻结目录 revision（${rev}），导入时仅保留首个有效条目。`,
-        });
-        continue;
-      }
-      const checked = sanitizeFrozenSharedAssetCatalogItemsStrict(catRow.items_json, catRow.item_count);
-      if (!checked.valid) {
-        invalidCatalogRevs.push(rev);
-        continue;
-      }
-      validCatalogRevs.add(rev);
+    const { validByRev, rejectedRevs, conflictingRevs, missingRevCount } = analyzeFrozenCatalogPackRows(frozenCatalogRows);
+    for (const rev of conflictingRevs) {
+      conflicts.push({
+        module: "tasks",
+        key: `shared_asset_frozen_catalog:${rev}`,
+        message: `导入包内冻结目录 revision（${rev}）存在冲突或损坏记录，导入时将拒收该目录并将相关历史作业标记为 unavailable。`,
+      });
     }
-    if (invalidCatalogRevs.length > 0) {
+    const invalidCatalogCount = rejectedRevs.size + missingRevCount;
+    if (invalidCatalogCount > 0) {
       warnings.push(
-        `导入包中有 ${invalidCatalogRevs.length} 个外置冻结目录校验失败，相关历史作业将标记为 unavailable。`,
+        `导入包中有 ${invalidCatalogCount} 个外置冻结目录校验失败，相关历史作业将标记为 unavailable。`,
       );
     }
-    if (duplicateCatalogRevs > 0) {
-      warnings.push(`导入包中有 ${duplicateCatalogRevs} 条重复的外置冻结目录 revision。`);
+    let unavailableCatalogJobs = 0;
+    for (const jobRow of readJsonl(pack.files, "data/jobs.jsonl")) {
+      const snap = jobRow.agent_snapshot_json;
+      if (!snap || typeof snap !== "object" || Array.isArray(snap)) continue;
+      const ref = typeof (snap as Record<string, unknown>).shared_assets_catalog_ref === "string"
+        ? ((snap as Record<string, unknown>).shared_assets_catalog_ref as string).trim()
+        : "";
+      if (ref && !validByRev.has(ref)) unavailableCatalogJobs += 1;
+    }
+    if (unavailableCatalogJobs > 0) {
+      warnings.push(`导入包中有 ${unavailableCatalogJobs} 个历史作业引用的外置冻结目录缺失或被拒收，导入后将标记为 unavailable。`);
     }
   }
   if (modules.includes("findings")) {
@@ -643,43 +672,20 @@ async function importTasks(
   }
 
   // 导入外置共享资产冻结目录（仅作为历史范围证据，绝不写入目标活跃 shared_assets）。
-  // 内容缺损、声明数量不符或同 revision 内容矛盾时，不得登记为可用目录，引用作业须标为 unavailable。
+  // 与 buildPreview 共用 analyzeFrozenCatalogPackRows：内容缺损、数量不符或同 revision 冲突时整组拒收，引用作业标为 unavailable。
   const frozenCatalogRows = readJsonl(pack.files, "data/shared_asset_frozen_catalogs.jsonl");
+  const { validByRev, rejectedRevs, missingRevCount } = analyzeFrozenCatalogPackRows(frozenCatalogRows);
   const importedCatalogRefs = new Set<string>();
-  const importedCatalogHashes = new Map<string, string>();
-  const rejectedCatalogRefs = new Set<string>();
-  for (const row of frozenCatalogRows) {
-    const rev = typeof row.selection_revision === "string" ? row.selection_revision.trim() : "";
-    if (!rev) continue;
-    const checked = sanitizeFrozenSharedAssetCatalogItemsStrict(row.items_json, row.item_count);
-    if (!checked.valid) {
-      if (importedCatalogRefs.has(rev)) {
-        await tx`DELETE FROM shared_asset_frozen_catalogs WHERE project_id = ${projectId} AND selection_revision = ${rev}`;
-        importedCatalogRefs.delete(rev);
-      }
-      rejectedCatalogRefs.add(rev);
-      continue;
-    }
-    if (rejectedCatalogRefs.has(rev)) continue;
-    const contentHash = createHash("sha256").update(JSON.stringify(checked.items)).digest("hex");
-    const prevHash = importedCatalogHashes.get(rev);
-    if (prevHash !== undefined) {
-      if (prevHash !== contentHash) {
-        await tx`DELETE FROM shared_asset_frozen_catalogs WHERE project_id = ${projectId} AND selection_revision = ${rev}`;
-        importedCatalogRefs.delete(rev);
-        rejectedCatalogRefs.add(rev);
-      }
-      continue;
-    }
-    importedCatalogHashes.set(rev, contentHash);
+  for (const [rev, entry] of validByRev) {
     await tx`
       INSERT INTO shared_asset_frozen_catalogs (project_id, selection_revision, item_count, items_json)
-      VALUES (${projectId}, ${rev}, ${checked.items.length}, ${tx.json(checked.items as never)})
+      VALUES (${projectId}, ${rev}, ${entry.items.length}, ${tx.json(entry.items as never)})
       ON CONFLICT (project_id, selection_revision) DO NOTHING`;
     importedCatalogRefs.add(rev);
   }
-  if (rejectedCatalogRefs.size > 0) {
-    warnings.push(`${rejectedCatalogRefs.size} 份外置共享资产冻结目录校验失败，已忽略`);
+  const rejectedCatalogCount = rejectedRevs.size + missingRevCount;
+  if (rejectedCatalogCount > 0) {
+    warnings.push(`${rejectedCatalogCount} 份外置共享资产冻结目录校验失败，已忽略`);
   }
 
   // jobs 阶段 1：无 parent/finding
