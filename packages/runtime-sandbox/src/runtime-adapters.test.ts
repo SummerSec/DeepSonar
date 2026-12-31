@@ -1016,6 +1016,27 @@ test("preferInnerJsonErrorMessage 跳过前缀非 JSON 花括号继续解析后�
     message: "{not-json: inner error",
     detail: nestedInvalid,
   });
+  const nestedValidNonError = "{ctx: {\"id\": 1}} upstream failed: {\"error\":{\"message\":\"rate limit exceeded\"}}";
+  assert.deepEqual(preferInnerJsonErrorMessage(nestedValidNonError), {
+    message: "{ctx: {\"id\": 1}} upstream failed: rate limit exceeded",
+    detail: nestedValidNonError,
+  });
+  const metadataPrefixWithSecret = "{\"trace_id\":\"req-1\"} OpenAI API error (401): {\"error\":{\"message\":\"bad key\",\"token\":\"tok-secret\"}}";
+  const redacted = preferInnerJsonErrorMessage(metadataPrefixWithSecret);
+  assert.deepEqual(redacted, {
+    message: "{\"trace_id\":\"req-1\"} OpenAI API error (401): bad key",
+  });
+  assert.doesNotMatch(redacted.message, /tok-secret/);
+  const singleNonError = "{\"meta\":{\"message\":\"inner\"}}";
+  assert.deepEqual(preferInnerJsonErrorMessage(singleNonError), {
+    message: singleNonError,
+  });
+  const unclosedBraces = "{".repeat(8192);
+  assert.deepEqual(preferInnerJsonErrorMessage(unclosedBraces), { message: unclosedBraces });
+  const repeatedInvalid = "{a}".repeat(2730);
+  assert.deepEqual(preferInnerJsonErrorMessage(repeatedInvalid), { message: repeatedInvalid });
+  const overlongPrefix = `${"x".repeat(8192)} {\"error\":{\"message\":\"too far\"}}`;
+  assert.deepEqual(preferInnerJsonErrorMessage(overlongPrefix), { message: overlongPrefix });
 });
 
 test("Pi message_update error 非 assistant 兜底同样解包内嵌 JSON 并脱敏敏感字段", () => {
