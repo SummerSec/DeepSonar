@@ -680,9 +680,18 @@ export function TasksPage() {
 
   const filtered = useMemo(() => {
     if (filter === "active") return canvases.filter(c => deriveCanvasLifecycle(c, clock).isActive);
-    if (filter === "unfinished") return canvases.filter(c => {
+    if (filter === "unfinished") return canvases.filter((c) => {
       const state = deriveCanvasLifecycle(c, clock);
-      return state.interrupted || state.status === "unfinished";
+      const diagnostic = c.unfinished_diagnostic;
+      const hasBlockingDiagnostic = Boolean(
+        diagnostic && (diagnostic.kind !== "none" || Boolean(diagnostic.blocker)),
+      );
+      return (
+        state.interrupted
+        || state.status === "unfinished"
+        || state.status === "failed"
+        || hasBlockingDiagnostic
+      );
     });
     if (filter === "running") return filterActualRunningCanvases(canvases);
     if (filter === "findings") return canvases.filter((c) => c.finding_count > 0);

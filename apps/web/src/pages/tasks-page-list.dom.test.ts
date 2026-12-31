@@ -1262,3 +1262,121 @@ test("#2002 任务卡精简：普通卡不写入长 prompt，终态卡隐藏行�
     env.cleanup();
   }
 });
+
+test("#2127 未收尾筛选命中全部 unfinished_diagnostic 阻断类型与失败未收尾任务，排除正常完成与正常运行任务", async () => {
+  const baseDiag = {
+    last_progress_source: "最后结束的运行",
+    stop_reason: "未收尾",
+    available_actions: ["查看运行详情"],
+    owner: "任务负责人",
+    missing_evidence: null,
+    created_vs_finished_diverged: false,
+    last_terminal_job_id: null,
+    last_terminal_job_status: null,
+    last_created_job_id: null,
+    last_created_job_status: null,
+    read_only: true,
+    authorizes_retry: false,
+  };
+  const env = await mountTasksPage();
+  try {
+    await act(async () => env.request().resolve([
+      canvas("启动前失败", 0, {
+        job_count: 1,
+        started_at: null,
+        ended_at: "2026-12-20T01:00:00.000Z",
+        last_terminal_job_status: "failed",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "never_started_failed",
+          stop_reason: "运行在进入执行前已终态结束",
+          blocker: "NEVER_STARTED_TERMINAL",
+        },
+      }),
+      canvas("已取消未报告", 0, {
+        job_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        ended_at: "2026-12-20T01:05:00.000Z",
+        last_terminal_job_status: "cancelled",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "cancelled_unreported",
+          stop_reason: "最后结束的运行已取消，暂无有效报告",
+          blocker: "EXECUTION_CANCELLED",
+        },
+      }),
+      canvas("根节点失败", 0, {
+        job_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        ended_at: "2026-12-20T01:05:00.000Z",
+        root_status: "failed",
+        last_terminal_job_status: "failed",
+      }),
+      canvas("未结清外部操作", 0, {
+        job_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        ended_at: "2026-12-20T01:05:00.000Z",
+        root_status: "succeeded",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "unsettled_effect",
+          stop_reason: "存在未结清外部操作，请核对回执",
+          blocker: "EXTERNAL_EFFECT_UNSETTLED",
+        },
+      }),
+      canvas("过期报告阶段无终态", 0, {
+        job_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        ended_at: null,
+        root_status: "reporting",
+        report_status: "generating",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "none",
+          stop_reason: "历史记录停留在报告/分析阶段，但当前无活动运行，无法确认报告是否仍在生成。",
+          blocker: "MISSING_COMPLETION_OR_REPORT",
+        },
+      }),
+      canvas("正常已完成", 1, {
+        job_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        ended_at: "2026-12-20T01:10:00.000Z",
+        root_status: "succeeded",
+        report_status: "succeeded",
+        last_terminal_job_status: "succeeded",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "none",
+          stop_reason: "已有实际执行且根节点或报告已成功收口。",
+          blocker: null,
+          owner: "无需处理",
+        },
+      }),
+      canvas("正常活跃运行中", 0, {
+        job_count: 1,
+        active_count: 1,
+        execution_active_count: 1,
+        has_running_job: true,
+        started_at: "2026-12-20T01:00:00.000Z",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "none",
+          stop_reason: "当前仍有 1 个活动运行。",
+          blocker: null,
+          owner: "无需处理",
+        },
+      }),
+    ]));
+
+    await env.select("未收尾");
+    const titles = env.cardTitles();
+    assert.deepEqual(
+      new Set(titles),
+      new Set(["启动前失败", "已取消未报告", "根节点失败", "未结清外部操作", "过期报告阶段无终态"]),
+    );
+    assert.ok(!titles.includes("正常已完成"));
+    assert.ok(!titles.includes("正常活跃运行中"));
+  } finally {
+    env.cleanup();
+  }
+});
