@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 123);
+INSERT INTO schema_meta (id, version) VALUES ('global', 124);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1441,6 +1441,8 @@ CREATE TABLE workspace_snapshot_blobs (
   file_count integer NOT NULL,
   archive_format text NOT NULL DEFAULT 'tar.gz',
   blob_uri text NOT NULL UNIQUE,
+  gc_pending boolean NOT NULL DEFAULT false,
+  gc_checked_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT workspace_snapshot_blobs_sha_check CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
   CONSTRAINT workspace_snapshot_blobs_archive_bytes_check CHECK (archive_bytes >= 0),
@@ -2127,6 +2129,10 @@ CREATE TABLE audit_logs (
 CREATE INDEX audit_logs_at_idx ON audit_logs (at DESC);
 CREATE INDEX audit_logs_project_idx ON audit_logs (project_id, at DESC);
 CREATE INDEX audit_logs_project_action_at_idx ON audit_logs (project_id, action, at DESC);
+CREATE INDEX audit_logs_workspace_snapshot_version_idx
+  ON audit_logs (project_id, (after_json->>'canvas_id'), (after_json->>'kind'))
+  WHERE resource_type = 'workspace_snapshot' AND result = 'ok'
+    AND action IN ('workspace_snapshot.publish', 'workspace_snapshot.upload', 'workspace_snapshot.purge_metadata');
 
 -- append-only 兜底：禁止 UPDATE/DELETE（§7.2）
 CREATE OR REPLACE FUNCTION audit_logs_append_only() RETURNS trigger AS $$
