@@ -4,7 +4,7 @@ import { execFile, spawn } from "node:child_process";
 import { chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { PRIVATE_JOB_FILES_SCRIPT, materializePrivateJobFiles, privateCredentialEnvironment, privateFilesDeadlineMs } from "./private-job-files.js";
+import { PRIVATE_JOB_FILES_SCRIPT, materializePrivateJobFiles, privateCredentialEnvironment, privateFilesDeadlineMs, waitForSandboxReady } from "./private-job-files.js";
 import { PRIVATE_CREDENTIAL_READER_SOURCE } from "./private-credential-reader.js";
 import { privateJobFixture } from "./private-job-fixture.js";
 import type { RuntimeHost, RuntimeProcess } from "./runtime-host.js";
@@ -801,4 +801,108 @@ test("probePtyReady 在单次短建连超时后继续重试并在预算内成功
   assert.equal(ptyProbes, 2);
   assert.equal(creates, 1);
   assert.ok(seenConnectTimeouts.length === 2 && seenConnectTimeouts.every((v) => v <= 4_000));
+});
+
+test("#2085 waitForSandboxReady 快速拒绝 ECONNREFUSED 持续 4.5s 后恢复时走完 3200ms 退避并成功物化", async (t) => {
+  let now = 1_000_000;
+  const start = now;
+  const sleeps: number[] = [];
+  const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+  const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setTimeout", ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+    const ms = Math.max(0, Number(delay ?? 0));
+    let cancelled = false;
+    const handle = realSetTimeout(() => {
+      if (cancelled) return;
+      sleeps.push(ms);
+      now += ms;
+      fn(...args);
+    }, 0);
+    return {
+      __cancelled: () => {
+        cancelled = true;
+        realClearTimeout(handle);
+      },
+    } as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout);
+  t.mock.method(globalThis, "clearTimeout", ((handle: ReturnType<typeof setTimeout>) => {
+    const wrapped = handle as unknown as { __cancelled?: () => void };
+    if (typeof wrapped?.__cancelled === "function") wrapped.__cancelled();
+    else realClearTimeout(handle);
+  }) as typeof clearTimeout);
+
+  let probes = 0;
+  let creates = 0;
+  const host = {
+    run: async () => {
+      probes += 1;
+      if (now - start < 4_500) {
+        throw new Error("ECONNREFUSED");
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    runAsync: async (command: string) => {
+      if (command !== "true") creates += 1;
+      return {
+        stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
+        async *[Symbol.asyncIterator]() { yield { type: "stdout", chunk: "ok\n" }; yield { type: "exit", exitCode: 0 }; },
+      };
+    },
+  };
+
+  const attempts = await waitForSandboxReady(host as never, 15_000);
+  assert.equal(attempts, 8);
+  assert.equal(probes, 8);
+  assert.deepEqual(sleeps, [50, 100, 200, 400, 800, 1600, 3200]);
+  assert.equal(now - start, 6_350);
+
+  await materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" });
+  assert.equal(creates, 1);
+});
+
+test("#2085 waitForSandboxReady 持续快速拒绝超过 15s 预算时按上限退避用尽预算后抛出 host_unavailable", async (t) => {
+  let now = 2_000_000;
+  const start = now;
+  const sleeps: number[] = [];
+  const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+  const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setTimeout", ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+    const ms = Math.max(0, Number(delay ?? 0));
+    let cancelled = false;
+    const handle = realSetTimeout(() => {
+      if (cancelled) return;
+      sleeps.push(ms);
+      now += ms;
+      fn(...args);
+    }, 0);
+    return {
+      __cancelled: () => {
+        cancelled = true;
+        realClearTimeout(handle);
+      },
+    } as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout);
+  t.mock.method(globalThis, "clearTimeout", ((handle: ReturnType<typeof setTimeout>) => {
+    const wrapped = handle as unknown as { __cancelled?: () => void };
+    if (typeof wrapped?.__cancelled === "function") wrapped.__cancelled();
+    else realClearTimeout(handle);
+  }) as typeof clearTimeout);
+
+  let probes = 0;
+  const host = {
+    run: async () => {
+      probes += 1;
+      throw new Error("HTTP 502 Bad Gateway");
+    },
+  };
+
+  await assert.rejects(
+    waitForSandboxReady(host as never, 15_000),
+    /^Error: PRIVATE_JOB_FILES_REJECTED reason=host_unavailable operation=create detail=timeout_ms=15000,count=10$/u,
+  );
+  assert.equal(probes, 10);
+  assert.deepEqual(sleeps, [50, 100, 200, 400, 800, 1600, 3200, 3200, 3200, 2250]);
+  assert.equal(now - start, 15_000);
 });

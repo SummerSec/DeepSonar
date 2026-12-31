@@ -402,11 +402,12 @@ export async function waitForSandboxReady(
     privateFilesRejected("host_unavailable", "create", { timeout_ms: deadlineMs, count });
   let attempts = 0;
   let commandReady = false;
-  for (let index = 0; index < READY_PROBE_BACKOFF_MS.length; index += 1) {
+  for (let index = 0; ; index += 1) {
     const budgetMs = deadlineAt - Date.now();
     if (budgetMs <= 0) throw unavailable(attempts);
     if (index > 0) {
-      await new Promise(resolve => setTimeout(resolve, Math.min(READY_PROBE_BACKOFF_MS[index - 1]!, budgetMs)));
+      const backoffMs = READY_PROBE_BACKOFF_MS[Math.min(index - 1, READY_PROBE_BACKOFF_MS.length - 1)]!;
+      await new Promise(resolve => setTimeout(resolve, Math.min(backoffMs, budgetMs)));
       if (Date.now() >= deadlineAt) throw unavailable(attempts);
     }
     attempts += 1;
