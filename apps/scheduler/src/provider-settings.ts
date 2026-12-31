@@ -1013,9 +1013,9 @@ export function resolvePiCliModelSelection(input: {
   const hintedProvider = exactCatalogId ? undefined : split.provider;
   if (declaredAliases.length > 0 && !declaredAliases.includes(cliModel) && !declaredAliases.includes(trimmed)) {
     throw new Error(
-      `PI_MODEL_UNAVAILABLE: path model 不可用。Pi CLI --model 需要目录中的模型 id（${cliModel}），`
-      + `不能使用未登记的 selector ${trimmed}。已声明：${declaredAliases.join(", ")}。`
-      + `请修改 RoleConfig.model 或 Provider models。`,
+      `PI_MODEL_UNAVAILABLE: path model 不可用。请求的模型 selector ${trimmed} 未在已声明的模型目录中登记。`
+      + `已声明：${declaredAliases.join(", ")}。`
+      + `请修改项目默认模型、Provider 模型目录或 Hub 提案 model_ref。`,
     );
   }
   const frozen = input.frozenProvider?.trim() || undefined;
