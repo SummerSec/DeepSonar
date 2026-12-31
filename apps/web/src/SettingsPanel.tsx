@@ -329,17 +329,25 @@ export function SettingsPanel({
     setConfigSaved(false);
     setConfigFailed(false);
     try {
-      if (projectId) await api.putProjectRoleConfig(projectId, roleId, body);
-      else await api.putGlobalRoleConfig(roleId, body);
+      const updated = projectId
+        ? await api.putProjectRoleConfig(projectId, roleId, body)
+        : await api.putGlobalRoleConfig(roleId, body);
       flash(projectId ? "项目覆盖已保存（下一 job 生效）" : "全局缺省已保存（下一 job 生效）");
       setConfigSaved(true);
       window.setTimeout(() => {
         setConfigSaved(false);
       }, 1600);
       reload();
+      return updated;
     } catch (e) {
       setConfigFailed(true);
-      flash(`保存失败：${e instanceof Error ? e.message : e}`, "error");
+      if (e instanceof ApiRequestError && e.errorCode === "ROLE_CONFIG_VERSION_CONFLICT") {
+        flash("保存失败：角色配置已变更。请先复制要保留的草稿，再点「重置」载入最新配置。", "error");
+        reload();
+      } else {
+        flash(`保存失败：${e instanceof Error ? e.message : e}`, "error");
+      }
+      return undefined;
     } finally {
       setConfigBusy(false);
     }
@@ -350,6 +358,7 @@ export function SettingsPanel({
     if (!projectId) return;
     try {
       await api.deleteProjectRoleConfig(projectId, roleId);
+      setConfigFailed(false);
       flash("已移除项目覆盖（回落全局缺省）");
       reload();
     } catch (e) {
@@ -743,7 +752,7 @@ export function SettingsPanel({
             busy={configBusy}
             saved={configSaved}
             failed={configFailed}
-            onSaveConfig={(roleId, body) => void saveRoleConfig(roleId, body)}
+            onSaveConfig={saveRoleConfig}
             onInstructionsSynced={reload}
             onRemoveProjectConfig={projectId ? (roleId) => void removeProjectConfig(roleId) : undefined}
             onCreateRole={!projectId ? async (body) => {

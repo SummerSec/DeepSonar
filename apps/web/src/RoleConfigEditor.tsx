@@ -22,6 +22,7 @@ import {
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import {
   api,
+  roleConfigUpdateFields,
   type ProviderCredential,
   type RoleConfigInput,
   type RoleConfigView,
@@ -155,7 +156,6 @@ export function RoleConfigEditor({
   roleName,
   roleKind,
   isBuiltin = false,
-  isNewProjectOverride = false,
   globalEffectiveInstructions = null,
   projectId,
   initial,
@@ -179,7 +179,6 @@ export function RoleConfigEditor({
   roleName: string;
   roleKind: "role" | "hub" | "system";
   isBuiltin?: boolean;
-  isNewProjectOverride?: boolean;
   globalEffectiveInstructions?: string | null;
   projectId?: string;
   initial: RoleConfigView | null | undefined;
@@ -190,7 +189,7 @@ export function RoleConfigEditor({
   busy: boolean;
   saved?: boolean;
   failed?: boolean;
-  onSave: (body: RoleConfigInput) => void;
+  onSave: (body: RoleConfigInput) => Promise<RoleConfigView | undefined>;
   onInstructionsSynced?: () => void;
   onCancel: () => void;
   onDirtyChange?: (dirty: boolean, changeCount: number) => void;
@@ -199,6 +198,9 @@ export function RoleConfigEditor({
   activeSection?: RoleEditorSection;
   onSectionChange?: (section: RoleEditorSection) => void;
 }) {
+  const [lastInitial, setLastInitial] = useState(initial);
+  const [activeView, setActiveView] = useState(initial);
+  const isNewProjectOverride = Boolean(projectId && activeView?.project_id !== projectId);
   const [form, setForm] = useState<ConfigForm>(() => formOf(initial, isNewProjectOverride));
   const [internalSection, setInternalSection] = useState<RoleEditorSection>(defaultSection);
   const [toolQuery, setToolQuery] = useState("");
@@ -208,13 +210,7 @@ export function RoleConfigEditor({
   const [error, setError] = useState<string | null>(null);
   const [baselineBusy, setBaselineBusy] = useState(false);
   const [baselineError, setBaselineError] = useState<string | null>(null);
-  const [syncedView, setSyncedView] = useState<RoleConfigView | null>(null);
   const [authRevoked, setAuthRevoked] = useState(false);
-  useEffect(() => {
-    if (!initial) setSyncedView(null);
-    setAuthRevoked(false);
-  }, [initial, roleName, projectId]);
-  const activeView = authRevoked ? null : (syncedView ?? initial ?? null);
 
   const section = controlledSection ?? internalSection;
   const setSection = (next: RoleEditorSection) => {
@@ -255,6 +251,22 @@ export function RoleConfigEditor({
   const dirtyCount =
     changedToolCount + (generalDirty ? 1 : 0) + (instructionsDirty ? 1 : 0) + (modulesDirty ? 1 : 0);
   const isDirty = dirtyCount > 0;
+
+  // 切换配置来源时重建表单。原记录有草稿时保留读版本，避免用外部新版本覆盖并发修改。
+  const incoming = initial !== lastInitial && !(failed && isDirty);
+  if (incoming) setLastInitial(initial);
+  // 新建项目覆盖后，全局清单可能先于项目清单返回，旧来源的刷新不能撤销刚创建的覆盖。
+  const sourceChanged = incoming && initial?.id !== activeView?.id
+    && (initial?.id !== lastInitial?.id || authRevoked);
+  const canRefresh = !isDirty && initial && activeView && initial.id === activeView.id
+    && initial !== activeView && initial.version >= activeView.version;
+  if (sourceChanged || canRefresh) {
+    setActiveView(initial);
+    setForm(formOf(initial, Boolean(projectId && initial?.project_id !== projectId)));
+    setAuthRevoked(false);
+    setError(null);
+    setBaselineError(null);
+  }
 
   useEffect(() => {
     onDirtyChange?.(isDirty, dirtyCount);
@@ -321,7 +333,7 @@ export function RoleConfigEditor({
     setError(null);
   };
 
-  const submit = () => {
+  const submit = async () => {
     try {
       if (isBuiltin && form.instructions_mode === "replace" && form.instructions_markdown.trim().length === 0) {
         setError("替换模式下指令正文不能为空；如需恢复默认请切回追加并留空。");
@@ -330,6 +342,7 @@ export function RoleConfigEditor({
       }
       // RoleConfig 只保存职责/指令/工具；运行时凭据由项目授权解析。
       const body: RoleConfigInput = {
+        ...(activeView && !isNewProjectOverride ? roleConfigUpdateFields(activeView) : {}),
         ...(!projectId ? {
           agent_cli: (form.agent_cli || null) as RoleConfigInput["agent_cli"],
           model: form.model.trim() || null,
@@ -349,58 +362,42 @@ export function RoleConfigEditor({
         config_files: form.config_files,
       };
       setError(null);
-      onSave(body);
+      const updated = await onSave(body);
+      if (updated) {
+        setActiveView(updated);
+        setForm((current) => current === form ? formOf(updated) : current);
+        setBaselineError(null);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
   };
 
-  const handleAcknowledgeBuiltin = async () => {
+  const syncInstructions = async (action: "acknowledge" | "reset") => {
     if (!activeView?.id) return;
-    if (!activeView.builtin_instructions_sha256) {
-      setBaselineError("缺少当前内置基线摘要，请刷新页面后重试。");
-      return;
-    }
+    const { id, version: expected_version, builtin_instructions_sha256: expected_builtin_sha256 } = activeView;
     setBaselineBusy(true);
     setBaselineError(null);
     try {
-      const updated = await api.acknowledgeRoleConfigBuiltin(activeView.id, {
-        expected_builtin_sha256: activeView.builtin_instructions_sha256,
-        expected_version: activeView.version,
-      });
-      setSyncedView(updated);
-      onInstructionsSynced?.();
-    } catch (e) {
-      if (e instanceof ApiRequestError && (e.status === 401 || e.status === 403)) {
-        setSyncedView(null);
-        setAuthRevoked(true);
-        setForm((current) => ({ ...current, instructions_mode: "append", instructions_markdown: "" }));
-        onInstructionsSynced?.();
+      if (typeof expected_version !== "number") throw new Error("缺少当前配置版本号，请刷新页面后重试。");
+      let updated: RoleConfigView;
+      if (action === "acknowledge") {
+        if (!expected_builtin_sha256) throw new Error("缺少当前内置基线摘要，请刷新页面后重试。");
+        updated = await api.acknowledgeRoleConfigBuiltin(id, { expected_builtin_sha256, expected_version });
+      } else {
+        updated = await api.resetRoleConfigInstructions(id, { expected_version });
+        setForm((current) => ({
+          ...current,
+          instructions_mode: updated.instructions_mode ?? "append",
+          instructions_markdown: updated.instructions_markdown ?? "",
+        }));
+        setError(null);
       }
-      setBaselineError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBaselineBusy(false);
-    }
-  };
-
-  const handleResetInstructions = async () => {
-    if (!activeView?.id) return;
-    if (typeof activeView.version !== "number") {
-      setBaselineError("缺少当前配置版本号，请刷新页面后重试。");
-      return;
-    }
-    setBaselineBusy(true);
-    setBaselineError(null);
-    try {
-      const updated = await api.resetRoleConfigInstructions(activeView.id, {
-        expected_version: activeView.version,
-      });
-      setSyncedView(updated);
-      setForm((current) => ({ ...current, instructions_mode: "append", instructions_markdown: "" }));
+      setActiveView(updated);
       onInstructionsSynced?.();
     } catch (e) {
       if (e instanceof ApiRequestError && (e.status === 401 || e.status === 403)) {
-        setSyncedView(null);
+        setActiveView(null);
         setAuthRevoked(true);
         setForm((current) => ({ ...current, instructions_mode: "append", instructions_markdown: "" }));
         onInstructionsSynced?.();
@@ -471,7 +468,7 @@ export function RoleConfigEditor({
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="rw-editor-title">{title}</h2>
             <span className="rw-badge">{projectId ? "项目覆盖" : "全局缺省"}</span>
-            {initial?.version ? <span className="rw-meta-mono">v{initial.version}</span> : null}
+            {activeView?.version && !isNewProjectOverride ? <span className="rw-meta-mono">v{activeView.version}</span> : null}
             {isDirty && <span className="rw-dirty-pill">{dirtyCount} 项未保存</span>}
           </div>
         </div>
@@ -479,7 +476,7 @@ export function RoleConfigEditor({
         <div className="rw-editor-actions">
           {headerExtra}
           {isDirty && (
-            <button type="button" onClick={resetChanges} disabled={busy} className="rw-btn-ghost">
+            <button type="button" onClick={resetChanges} disabled={busy || baselineBusy || authRevoked} className="rw-btn-ghost">
               <RotateCw size={13} trigger="auto" />
               <span>重置</span>
             </button>
@@ -487,9 +484,9 @@ export function RoleConfigEditor({
           <button type="button" onClick={onCancel} className="rw-btn-ghost rw-close-btn" aria-label="收起">
             <X size={14} />
           </button>
-          <button type="button" onClick={submit} disabled={busy} className="rw-btn-primary">
+          <button type="button" onClick={submit} disabled={busy || baselineBusy || authRevoked} className="rw-btn-primary">
             <Save size={13} trigger="auto" />
-            <span>{busy ? "保存中…" : saved ? "已保存" : failed ? "保存失败" : "保存配置"}</span>
+            <span>{busy ? "保存中…" : saved ? "已保存" : failed && isDirty ? "保存失败" : "保存配置"}</span>
           </button>
         </div>
       </header>
@@ -769,13 +766,14 @@ export function RoleConfigEditor({
                 baseLayerMarkdown={authRevoked ? null : (projectId ? globalEffectiveInstructions : (activeView?.builtin_instructions_markdown ?? null))}
                 baselineStatus={baselineStatus}
                 hasBuiltinUpdate={hasBuiltinUpdate}
-                actionBusy={baselineBusy}
+                key={activeView?.id}
+                actionBusy={baselineBusy || busy}
                 actionError={baselineError}
                 canManageBaselineActions={Boolean(activeView?.id && !isNewProjectOverride)}
                 onModeChange={(nextMode) => setForm((current) => ({ ...current, instructions_mode: nextMode }))}
                 onMarkdownChange={(value) => setForm((current) => ({ ...current, instructions_markdown: value }))}
-                onAcknowledgeBuiltin={handleAcknowledgeBuiltin}
-                onResetInstructions={handleResetInstructions}
+                onAcknowledgeBuiltin={() => syncInstructions("acknowledge")}
+                onResetInstructions={() => syncInstructions("reset")}
               />
             )}
           </div>

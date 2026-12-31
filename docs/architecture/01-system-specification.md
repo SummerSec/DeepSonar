@@ -1210,6 +1210,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **规范要求**：系统必须以 OpenAPI 描述管理面 HTTP 路由和 scope，以 Job-scoped OpenAPI/HTTP Control API 描述 Agent operation，并以一次性 ticket 建立 WebSocket/terminal 流；接口 surface、scope 和内部例外必须与注册路由一致。
 - **决策来源**：不同调用者需要不同认证、契约和补读语义，不能用一个模糊 API 面覆盖。
 - **实现状态**：as-built；路由注册与 OpenAPI 有 characterization gate。
+- **角色配置（#2041）**：工作台保存已有配置时绑定草稿所读版本。确认内置更新不丢草稿或折叠对比；恢复内置默认只重置提示词层。两项操作均以响应版本继续保存，版本冲突不写入、不清空草稿。
 - **代码入口**：[OpenAPI](../../apps/scheduler/src/openapi.ts)、[route surface manifest](../../apps/scheduler/src/route-surface.manifest.ts)、[platform API routes](../../apps/scheduler/src/domains/platform-api/routes.ts)。
 - **验证证据**：`pnpm ci:unit:authz`、`pnpm ci:unit:scheduler-characterization`、`pnpm ci:smoke:control-api`。
 

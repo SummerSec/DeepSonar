@@ -82,7 +82,7 @@ export interface RoleWorkbenchProps {
   busy: boolean;
   saved: boolean;
   failed: boolean;
-  onSaveConfig: (roleId: string, body: RoleConfigInput) => void;
+  onSaveConfig: (roleId: string, body: RoleConfigInput) => Promise<RoleConfigView | undefined>;
   onInstructionsSynced?: () => void;
   onRemoveProjectConfig?: (roleId: string) => void;
   onCreateRole?: (body: { name: string; title: string; description: string }) => Promise<void>;
@@ -217,7 +217,7 @@ export function RoleWorkbench({
   const globalConfigOf = (roleId: string): RoleConfigView | null =>
     globalConfigs.find((c) => c.role_id === roleId) ?? null;
   const projConfigOf = (roleId: string): ProjectRoleConfigEntry | null =>
-    projConfigs.find((c) => c.role_id === roleId) ?? null;
+    projConfigs.find((c) => c.role_id === roleId && (!c.project_config || c.project_config.project_id === projectId)) ?? null;
   const effectiveConfigOf = (roleId: string): RoleConfigView | null => {
     if (projectId) return projConfigOf(roleId)?.project_config ?? globalConfigOf(roleId);
     return globalConfigOf(roleId);
@@ -531,23 +531,18 @@ export function RoleWorkbench({
             {selectedRole ? (
               <div className="rw-detail-inner">
                 <RoleConfigEditor
-                  key={`${projectId ?? "global"}:${selectedRole.id}:${effectiveConfigOf(selectedRole.id)?.version ?? 0}`}
+                  key={`${projectId ?? "global"}:${selectedRole.id}`}
                   title={`${selectedRole.title || selectedRole.name} · ${selectedRole.name}`}
                   roleName={selectedRole.name}
                   roleKind={selectedRole.kind}
                   isBuiltin={selectedRole.builtin}
-                  isNewProjectOverride={Boolean(projectId && !projConfigOf(selectedRole.id)?.project_config)}
                   globalEffectiveInstructions={
                     globalConfigOf(selectedRole.id)?.effective_instructions_markdown
                     ?? globalConfigOf(selectedRole.id)?.builtin_instructions_markdown
                     ?? null
                   }
                   projectId={projectId ?? undefined}
-                  initial={
-                    projectId
-                      ? projConfigOf(selectedRole.id)?.project_config ?? globalConfigOf(selectedRole.id)
-                      : globalConfigOf(selectedRole.id)
-                  }
+                  initial={effectiveConfigOf(selectedRole.id)}
                   credentials={
                     projectId
                       ? credentials.filter((c) => c.project_id === null || c.project_id === projectId)

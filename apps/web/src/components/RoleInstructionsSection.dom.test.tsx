@@ -279,7 +279,7 @@ test("RoleConfigEditor hides private custom text, inherited project text, baseli
           created_at: "2026-12-01T00:00:00Z",
           updated_at: "2026-12-01T00:00:00Z",
         } as unknown as Parameters<typeof RoleConfigEditor>[0]["initial"],
-        onSave: () => {},
+        onSave: async () => undefined,
         onCancel: () => {},
         onInstructionsSynced: () => { syncedCalls += 1; },
       }));
@@ -360,7 +360,7 @@ test("RoleConfigEditor hides private custom text, inherited project text, baseli
           created_at: "2026-12-01T00:00:00Z",
           updated_at: "2026-12-01T00:00:00Z",
         } as unknown as Parameters<typeof RoleConfigEditor>[0]["initial"],
-        onSave: () => {},
+        onSave: async () => undefined,
         onCancel: () => {},
         onInstructionsSynced: () => { syncedCalls += 1; },
       }));

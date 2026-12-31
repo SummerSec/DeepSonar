@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { act } from "react";
 import { JSDOM } from "jsdom";
-import type { GlobalRoleConfigEntry, ProjectRole } from "../api";
-import { RoleWorkbench } from "./RoleWorkbench";
+import { api, type GlobalRoleConfigEntry, type ProjectRole, type RoleConfigInput, type RoleConfigView } from "../api";
+import { ApiRequestError } from "../login-error";
+import { RoleWorkbench, type RoleWorkbenchProps } from "./RoleWorkbench";
 
 function makeRole(id: string, name: string, title: string, kind: ProjectRole["kind"]): ProjectRole {
   return {
@@ -14,33 +15,36 @@ function makeRole(id: string, name: string, title: string, kind: ProjectRole["ki
     kind,
     builtin: kind !== "role",
     ui_color: kind === "role" ? "#3b82f6" : null,
-  } as ProjectRole;
+    enabled: true,
+    default_enabled: true,
+  };
 }
 
 function makeGlobalConfig(roleId: string, version = 1): GlobalRoleConfigEntry {
   return {
     id: `cfg-${roleId}`,
     role_id: roleId,
+    project_id: null,
+    role_name: roleId,
+    role_title: roleId,
+    role_kind: "role",
     version,
     agent_cli: "pi",
-    credential_id: null,
     model: "model-test",
-    system_prompt: "prompt",
-    modules_json: [],
+    instructions_markdown: null,
+    env_keys: [], env_vars_json: {}, config_files: [],
+    modules_json: [], skills_json: [], commands_json: [], mcps_json: [], subagents_json: [],
     platform_tools_json: {},
-    dsh_task_mode: null,
-    enabled_skill_source_ids: null,
+    dsh_task_mode: "standard",
     runtime_image_key: null,
-    max_output_tokens: null,
     context_window_tokens: null,
-    sandbox_cpu_limit: null,
-    sandbox_memory_mb: null,
-    sandbox_pids_limit: null,
+    sandbox_limits_json: {},
+    created_at: "2026-12-26T10:00:00.000Z",
     updated_at: "2026-12-26T10:00:00.000Z",
-  } as unknown as GlobalRoleConfigEntry;
+  };
 }
 
-test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未保存拦截与矩阵跳转", async (t) => {
+async function setupWorkbench(t: TestContext) {
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://127.0.0.1" });
   const globals: Record<string, unknown> = {
     window: dom.window,
@@ -58,7 +62,8 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
   for (const [key, value] of Object.entries(globals)) {
     Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
   }
-  t.after(() => {
+  t.after(async () => {
+    await act(async () => root.unmount());
     dom.window.close();
     for (const [key, desc] of previous) {
       if (desc) Object.defineProperty(globalThis, key, desc);
@@ -70,6 +75,39 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
   const container = dom.window.document.getElementById("root")!;
   const root = createRoot(container);
 
+  const role = { ...makeRole("role-audit", "audit", "审计", "role"), builtin: true };
+  const config: GlobalRoleConfigEntry = {
+    ...makeGlobalConfig(role.id, 7), instructions_markdown: "已保存指令",
+    builtin_instructions_markdown: "新基线", builtin_instructions_sha256: "a".repeat(64),
+    acknowledged_builtin_markdown: "旧基线", builtin_baseline_status: "updated", has_builtin_update: true,
+    context_window_tokens: 8192, runtime_knobs_json: { timeoutSec: 600 }, sandbox_limits_json: { cpu: 1 },
+    skills_json: [{ name: "示例技能" }],
+  };
+  const props: RoleWorkbenchProps = {
+    projectId: null, roles: [role], globalConfigs: [config], projConfigs: [],
+    credentials: [], sources: [], sourceDetails: {}, busy: false, saved: false, failed: false,
+    onSaveConfig: async () => undefined,
+  };
+  const render = () => act(async () => root.render(<RoleWorkbench {...props} />));
+  const click = async (label: string) => {
+    const button = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim().startsWith(label));
+    assert.ok(button && !button.disabled, `应能点击「${label}」`);
+    await act(async () => button.click());
+  };
+  const fill = async (selector: string, value: string) => {
+    const field = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector);
+    assert.ok(field);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, value);
+      field.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    assert.equal(field.value, value);
+  };
+  return { container, dom, root, props, role, config, render, click, fill };
+}
+
+test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未保存拦截与矩阵跳转", async (t) => {
+  const { container, dom, root } = await setupWorkbench(t);
   const roles: ProjectRole[] = [
     makeRole("role-hub", "hub", "任务中枢", "hub"),
     makeRole("role-audit", "audit", "安全审计", "role"),
@@ -90,7 +128,7 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
         busy={false}
         saved={false}
         failed={false}
-        onSaveConfig={() => {}}
+        onSaveConfig={async () => undefined}
       />,
     );
   });
@@ -175,7 +213,7 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
         busy={false}
         saved={false}
         failed={false}
-        onSaveConfig={() => {}}
+        onSaveConfig={async () => undefined}
         projectsLoader={async () => [
           { id: "00000000-0000-4000-8000-000000000001", name: "示例项目", description: "", status: "active", created_at: "2026-12-26T00:00:00.000Z" } as never,
         ]}
@@ -345,6 +383,180 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   assert.deepEqual(projectCalls, ["00000000-0000-4000-8000-000000000001"]);
+});
 
-  await act(async () => root.unmount());
+for (const action of ["知悉", "重置"]) {
+  test(`RoleWorkbench ${action}后保留参数草稿，刷新前即可按新版本保存，延迟刷新不回退`, async (t) => {
+    const { container, props, config, render, click, fill } = await setupWorkbench(t);
+    const reset = action === "重置";
+    const updated: GlobalRoleConfigEntry = {
+      ...config, version: 8, builtin_baseline_status: "current", has_builtin_update: false,
+      acknowledged_builtin_markdown: "新基线", acknowledged_builtin_sha256: config.builtin_instructions_sha256,
+      instructions_mode: "append", instructions_markdown: reset ? null : config.instructions_markdown,
+    };
+    const post = t.mock.method(api, reset ? "resetRoleConfigInstructions" : "acknowledgeRoleConfigBuiltin", async () => updated);
+    let refreshed = 0;
+    props.onInstructionsSynced = () => { refreshed++; };
+    const saves: RoleConfigInput[] = [];
+    props.onSaveConfig = async (_, body) => {
+      saves.push(body);
+      return { ...updated, version: 9, model: body.model, platform_tools_json: body.platform_tools,
+        instructions_mode: body.instructions_mode, instructions_markdown: body.instructions_markdown ?? null };
+    };
+    await render();
+    const editor = container.querySelector(".rw-editor");
+    const tool = container.querySelector<HTMLButtonElement>('.rw-editor [role="switch"]:not(:disabled)');
+    assert.ok(tool);
+    await act(async () => tool.click());
+    await click("运行偏好");
+    await fill("input.rw-input", "草稿模型");
+    await click("长期指令");
+    await click("替换基准");
+    await fill("textarea", "未保存指令");
+    const section = container.querySelector(".role-config-instructions");
+    await click("查看基线差异");
+    await click("分栏视图");
+    await click("只读内置基线");
+    await click("查看最终生效预览");
+    const diff = container.querySelector(".role-diff-split");
+    assert.ok(diff);
+    if (reset) {
+      await click("重置为内置默认");
+      await click("确认重置");
+    } else {
+      await click("标记已知悉");
+    }
+    assert.equal(refreshed, 1);
+    assert.deepEqual(post.mock.calls[0]?.arguments, [config.id, { expected_version: 7,
+      ...(!reset ? { expected_builtin_sha256: config.builtin_instructions_sha256 } : {}) }]);
+    assert.ok(!container.querySelector(".role-baseline-banner"));
+    assert.equal(container.querySelector("textarea")?.value, reset ? "" : "未保存指令");
+    assert.equal(container.querySelector(".role-mode-btn.is-active")?.textContent, reset ? "追加到基准后" : "替换基准");
+    assert.equal(container.querySelector(".rw-dirty-pill")?.textContent, reset ? "2 项未保存" : "3 项未保存");
+    assert.equal(container.querySelector(".rw-editor-head .rw-meta-mono")?.textContent, "v8");
+    const checkOpen = () => {
+      assert.ok(editor === container.querySelector(".rw-editor") && section === container.querySelector(".role-config-instructions"));
+      assert.equal(container.querySelector(".role-baseline-box pre")?.textContent, "新基线");
+      assert.equal(container.querySelector(".role-preview-panel pre")?.textContent, reset ? "新基线" : "未保存指令");
+      if (!reset) {
+        assert.ok(diff === container.querySelector(".role-diff-split"));
+        assert.match(diff.textContent ?? "", /旧基线/);
+      }
+    };
+    checkOpen();
+    await click("保存配置");
+    assert.equal(saves.length, 1);
+    const body = saves[0]!;
+    assert.equal(body.expected_version, 8);
+    assert.equal(body.model, "草稿模型");
+    assert.equal(body.instructions_markdown, reset ? null : "未保存指令");
+    assert.equal(Object.keys(body.platform_tools).length, 1);
+    assert.equal(body.context_window_tokens, config.context_window_tokens);
+    assert.deepEqual(body.runtime_knobs, config.runtime_knobs_json);
+    assert.deepEqual(body.sandbox_limits, config.sandbox_limits_json);
+    assert.deepEqual(body.skills, config.skills_json);
+    props.globalConfigs = [updated];
+    await render();
+    checkOpen();
+    assert.ok(!container.querySelector(".rw-dirty-pill"));
+    assert.equal(container.querySelector(".rw-editor-head .rw-meta-mono")?.textContent, "v9");
+    if (!reset) {
+      await click("收起基线差异");
+      assert.ok(!container.querySelector(".role-diff-split"));
+      assert.doesNotMatch(container.textContent ?? "", /查看基线差异/);
+    }
+  });
+}
+
+test("RoleWorkbench 知悉前后刷新不丢输入；仅指令改动重置后为干净态，外部更新与 409 不覆盖草稿", async (t) => {
+  const { container, props, config, render, click, fill } = await setupWorkbench(t);
+  const current: GlobalRoleConfigEntry = { ...config, version: 8, builtin_baseline_status: "current",
+    acknowledged_builtin_markdown: "新基线", has_builtin_update: false };
+  t.mock.method(api, "acknowledgeRoleConfigBuiltin", async () => current);
+  const reset = t.mock.method(api, "resetRoleConfigInstructions", async () => ({ ...current, version: 9, instructions_markdown: null }));
+  await render();
+  await click("长期指令");
+  const field = container.querySelector("textarea");
+  await fill("textarea", "指令草稿");
+  await click("查看基线差异");
+  await click("标记已知悉");
+  props.globalConfigs = [current];
+  await render();
+  assert.ok(field === container.querySelector("textarea"));
+  assert.equal(field?.value, "指令草稿");
+  assert.ok(container.querySelector(".role-diff-panel"));
+  await click("重置为内置默认");
+  await click("确认重置");
+  assert.deepEqual(reset.mock.calls[0]?.arguments, [current.id, { expected_version: 8 }]);
+  assert.ok(!container.querySelector(".rw-dirty-pill"));
+  props.globalConfigs = [{ ...current, version: 10, instructions_markdown: "外部更新" }];
+  await render();
+  assert.equal(field?.value, "外部更新");
+  await fill("textarea", "本地新草稿");
+  props.globalConfigs = [{ ...current, version: 11, instructions_markdown: "并发更新" }];
+  await render();
+  assert.equal(field?.value, "本地新草稿");
+  let submittedVersion: number | undefined;
+  props.onSaveConfig = async (_, body) => {
+    submittedVersion = body.expected_version;
+    throw new ApiRequestError({ method: "PUT", path: "/role-configs/global/role-audit", status: 409, errorCode: "ROLE_CONFIG_VERSION_CONFLICT" });
+  };
+  await render();
+  await click("保存配置");
+  assert.equal(submittedVersion, 10);
+  props.failed = true;
+  props.globalConfigs = [{ ...current, version: 11, instructions_markdown: "并发更新" }];
+  await render();
+  assert.equal(field?.value, "本地新草稿");
+  assert.ok(container.querySelector(".rw-dirty-pill"));
+  await click("重置");
+  assert.equal(field?.value, "并发更新");
+});
+
+test("RoleWorkbench 切换角色、项目与移除同版本覆盖时不串草稿，新建不借用全局版本", async (t) => {
+  const { container, props, role, config, render, click, fill } = await setupWorkbench(t);
+  const other = makeRole("role-test", "test", "测试", "role");
+  props.roles.push(other);
+  props.globalConfigs.push({ ...makeGlobalConfig(other.id, 7), instructions_markdown: "另一个角色" });
+  await render();
+  await click("长期指令");
+  await fill("textarea", "不应带走");
+  const options = container.querySelectorAll<HTMLButtonElement>('.rw-role-list [role="option"]');
+  await act(async () => options[1]!.click());
+  await click("放弃并切换");
+  const text = () => container.querySelector("textarea")?.value;
+  assert.equal(text(), "另一个角色");
+  await act(async () => options[0]!.click());
+  await fill("textarea", "全局草稿");
+  const project: RoleConfigView = { ...config, id: "覆盖", project_id: "p1", instructions_markdown: "项目指令" };
+  const saves: RoleConfigInput[] = [];
+  props.onSaveConfig = async (_, body) => { saves.push(body); return project; };
+  props.projectId = "p1";
+  await render();
+  assert.equal(text(), "");
+  await fill("textarea", "项目指令");
+  await click("保存配置");
+  assert.equal(saves[0]?.expected_version, undefined);
+  assert.ok(!container.querySelector(".rw-dirty-pill"));
+  props.globalConfigs = [{ ...config }, makeGlobalConfig(other.id)];
+  await render();
+  assert.equal(text(), "项目指令", "全局清单先返回时仍应编辑刚创建的项目覆盖");
+  await click("保存配置");
+  assert.equal(saves[1]?.expected_version, project.version);
+  props.projConfigs = [{ ...role, role_id: role.id, project_config_id: project.id, project_config_version: project.version,
+    project_config: project, global_config_id: config.id, global_config_version: config.version, config_source: "project" }];
+  props.onRemoveProjectConfig = () => { props.projConfigs = []; };
+  await render();
+  await fill("textarea", "覆盖草稿");
+  await click("移除覆盖");
+  await render();
+  assert.equal(text(), "");
+  assert.ok(!container.querySelector(".rw-dirty-pill"));
+  await fill("textarea", "项目一草稿");
+  props.projectId = "p2";
+  await render();
+  assert.equal(text(), "");
+  props.projectId = null;
+  await render();
+  assert.equal(text(), "已保存指令");
 });
