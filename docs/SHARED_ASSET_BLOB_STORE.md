@@ -112,7 +112,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
    - `project_reusable` 按最新版本创建、恢复、交付、引用、附件与成功访问时间滑动归档，默认 90 天。归档不影响原报告与附件查阅。启用永久删除后，已归档资产满宽限期（默认 30 天）且无报告、消息附件、活跃作业、审核保留或隔离保护才可永久删除。
    - `canvas_artifact` 默认保留 7 天。只有明确归档并有归档时间，或活跃画布最近的作业实际启动并成功结束且有明确成功的根节点或报告，才计算期限。取归档、作业结束、终态更新、版本创建与恢复的最晚时间。暂停（含 `hub_paused`、`convergence.hub_paused` 和人工执行暂停）、在途作业、失败待重试、待调度、终态未知、来源缺失或仍有引用均保留。手动重试和删除任务不等待周期：仅在授权范围内先锁定未提升、无外部引用、无审核保留的工件，重试先清除再冻结，删除先删画布再按锁定清单清除；事务失败全部回滚。
    - `POST /projects/:id/shared-assets/retention/sweep` 默认预览。三类操作共用 `limit`，先归档再删除。仅传 `dry_run:false` 只归档。Web 以 `confirm_archive` 指定本批归档项的 ID 和版号，执行永久删除还须回传本批 `purge_candidates` 为 `confirm_purge`，服务端只处理项目内仍匹配的版本、路径、生命周期和期限；后台巡检按项目显式授权执行。各项目故障隔离，最终独立运行全库回收。
-   - [孤儿 Blob 回收](../apps/scheduler/src/domains/shared-assets/blob-gc.ts)在批量锁定摘要后重新检查全部引用根（包括上传预留）；任一根无法解析则整批停止。先提交 `gc_pending` 阻止复用，再删除对象。存储回执未知或数据库提交失败时保留标记。后续巡检只读核实，确认对象不存在后清除索引；对象仍在则告警并阻止自动重放，需核对存储操作回执。技能清单发布、历史导入和知识登记共用摘要锁。
+   - [孤儿 Blob 回收](../apps/scheduler/src/domains/shared-assets/blob-gc.ts)每轮枚举全部引用根（包括上传预留）；任一根无法解析则整批停止。逐个锁定摘要并按索引复核当前引用和宽限期。仅在即将删除该对象时提交 `gc_pending` 阻止复用，收到中止请求后不再处理下一项。存储回执未知或数据库提交失败时保留标记。后续巡检只读核实，确认对象不存在后清除索引；对象仍在则告警并阻止自动重放，需核对存储操作回执。确认删除前，该摘要的上传返回 `503 asset_blob_gc_pending`，内部锁或数据库故障不得记为官方目录下载失败。技能清单发布、历史导入和知识登记共用摘要锁。
    - 目录接口支持 `status=active|archived`，Web「共享文件」页提供「活跃 / 归档」切换与归档恢复（`POST /shared-assets/:id/restore` 事务内复核写权限、精确键与前缀路径冲突）。
 4. **Job 准备与按需只读交付（ADR-0033 阶段 C）**：取消启动期全量预挂载。Job 仅对必需初始交付项（或显式绑定的报告来源）经 BlobStore `materializeLocal` 写入受管卷 `published/` 子树；无候选且无初始文件的作业不建空卷；有候选且获准按需交付的普通 Worker 仅挂载受管卷 `published/` 只读子树至 `/workspace/.deepsonar/shared`（同卷根兄弟目录 `staging/` 与 `host-meta/` 绝不暴露给来宾），运行中按需经 `request_shared_asset` 实时复核权限/完整性/租约/额度后硬链接原子发布并记入 `job_attempt_effects`（`effect_kind = 'shared_asset_deliver'`，`replay_policy = 'never'`）。`mark_job_done.report_citations` 仅接纳本 Attempt 在 `job_attempt_effects` 中已确认结算为 `delivered` 的共享资产来源。
 
@@ -268,7 +268,7 @@ Agent 不会获得任何 S3 凭据，也不得直接访问对象存储。平台�
 Dispatcher、Reaper、reconcile 与受管资源清理共用同一套 fence 语义：
 
 - **清理返回值与错误语义**：`cleanup` 返回 `false` 表示因旧归属、活跃归属或未登记卷而拒绝删除；回调完成且锁释放成功才返回 `true`。连接、锁、SQL、daemon、ownership/generation 与删除错误继续向上抛出，仅当精确匹配 daemon not-found 时按幂等不存在处理。扫描器调用时传入其观察到的 `generation`。
-- **分配回执与自动回收**：Scheduler 创建 Docker 卷前写入 `shared_assets.allocate_docker_volume` 审计记录，并将回执编号写入卷标签。新分配的带回执卷在 Job 硬删除或重试重置后，启动与周期扫描仍可按本库 `audit_logs` 核对 `jobId` 与 `generation`，并在删除前再次核查 Job 状态及实际卷标签后自动回收。错配或伪造回执会触发 `unknown_owner` 冲突拒绝，计入 `deepsonar_cleanup_skipped_volumes`（与活跃 / 冲突跳过卷同口径）。
+- **分配回执与自动回收**：Scheduler 按需创建每作业 Docker 卷或 Kubernetes PVC 前写入 `shared_assets.allocate_docker_volume` 审计记录，回执编号写入卷标签及准备效果记录，Kubernetes 同时标记 PVC 与播种 Pod。无候选且无初始文件或复用 CAS 卷时不签发。新分配的带回执卷在 Job 硬删除或重试重置后，启动与周期扫描仍可按本库 `audit_logs` 核对 `jobId` 与 `generation`，并在删除前再次核查 Job 状态及实际卷标签后自动回收。错配或伪造回执会触发 `unknown_owner` 冲突拒绝，计入 `deepsonar_cleanup_skipped_volumes`（与活跃 / 冲突跳过卷同口径）。
 - **单 daemon 独占前提**：分配回执仅绑定本库 `audit_logs` 中的 `jobId` 与 `generation`，前提是单个 Docker daemon 由单一数据库谱系独占管理。与原库共享同一 Docker daemon 的克隆 / 恢复库不会被区分为独立安装；未额外绑定安装 / 宿主作用域前，禁止共享同一 daemon 自动回收。
 - **历史卷与异库卷保护**：卷没有分配回执，且本库也没有对应 Job 时，系统按 `untracked` 保留，不自动删除。此类卷可能来自历史部署或其他数据库，须先人工核对归属。最近一次扫描的保留数量见 `deepsonar_cleanup_untracked_volumes`。
 - **孤儿卷三分类告警指标**：启动对账的孤儿卷指标复用同一套本库 `audit_logs` / `jobs` 只读归属校验，避免历史卷或错配 / 换库回执卷顶高已核验回收告警：

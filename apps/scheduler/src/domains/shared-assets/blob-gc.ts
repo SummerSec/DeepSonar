@@ -2,7 +2,6 @@ import type { ISql } from "postgres";
 import { assertSharedAssetBlobUri, getSharedAssetBlobStore, type BlobStore } from "../../blob-store/index.js";
 import { sql } from "../../db.js";
 import { planKnowledgeBlobReachability } from "../project-knowledge/reachability.js";
-import { asSqlExecutor } from "../../db-types.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -45,6 +44,25 @@ async function scanRoots(db: typeof sql) {
     else roots.add(row.content_sha256);
   }
   return { roots, unresolved };
+}
+
+// 全库根只枚举一次；持锁后按摘要精确复核，防止预览后才提交的引用被漏掉。
+async function hasReference(tx: ISql, hash: string): Promise<boolean> {
+  const [hit] = await tx`SELECT 1 AS referenced WHERE
+    EXISTS (SELECT FROM shared_asset_versions WHERE content_sha256 = ${hash})
+    OR EXISTS (SELECT FROM shared_asset_uploads WHERE content_sha256 = ${hash})
+    OR EXISTS (SELECT FROM project_knowledge_versions WHERE content_sha256 = ${hash})
+    OR EXISTS (SELECT FROM skill_sources WHERE catalog_snapshot_hash = ${hash} OR candidate_hash = ${hash})
+    OR EXISTS (SELECT FROM project_knowledge_receipts WHERE operation = 'submit_task_knowledge_suggestion'
+      AND result_json->>'result' = 'suggestions' AND result_json->>'blob_hash' = ${hash})
+    OR EXISTS (SELECT FROM project_knowledge_work WHERE input_manifest_json @>
+      jsonb_build_array(jsonb_build_object('blob_hash', ${hash}::text)))
+    OR EXISTS (SELECT FROM project_knowledge_job_assignments WHERE input_manifest_json @>
+      jsonb_build_array(jsonb_build_object('blob_hash', ${hash}::text)))
+    OR EXISTS (SELECT FROM jobs WHERE
+      agent_snapshot_json #> '{job_skill_catalog,sources}' @> jsonb_build_array(jsonb_build_object('manifest_hash', ${hash}::text))
+      OR agent_snapshot_json #> '{project_knowledge_catalog,entries}' @> jsonb_build_array(jsonb_build_object('hash', ${hash}::text)))`;
+  return Boolean(hit);
 }
 
 /** 先提交删除意图，再删除对象。结果未知时仅核实对象是否缺失，不重放删除。 */
@@ -92,7 +110,7 @@ export async function reclaimOrphanSharedAssetBlobs(options: {
       FROM shared_asset_blobs
      ORDER BY gc_pending, created_at ASC, content_sha256 ASC`;
 
-  const candidates: Array<{ hash: string; createdAt: Date }> = [];
+  const candidates: string[] = [];
   for (const row of indexed) {
     const hash = String(row.content_sha256);
     if (activeRoots.has(hash)) continue;
@@ -101,56 +119,44 @@ export async function reclaimOrphanSharedAssetBlobs(options: {
       result.skippedTooYoung += 1;
       continue;
     }
-    candidates.push({ hash, createdAt });
+    candidates.push(hash);
   }
 
   result.candidates = candidates.length;
-  const batch = candidates.slice(0, limit);
-
-  if (!batch.length || options.signal?.aborted) return result;
-  for (const { hash } of batch) await options.onBeforeVerifyCandidate?.(hash);
-
-  // 按固定顺序获取锁。整批只复核一次全库根，写方在同一把锁下检查删除意图。
-  const claims = await db.begin(async tx => {
-    const exec = asSqlExecutor(tx);
-    const hashes = batch.map(entry => entry.hash).sort();
-    for (const hash of hashes) await lockBlobKey(tx, hash);
-    const fresh = await scanRoots(exec);
-    if (fresh.unresolved) {
-      result.abortedDueToUnresolvedRoots = true;
-      result.unresolvedRoots = fresh.unresolved;
-      return [];
-    }
-    const claimed: Array<{ hash: string; uri: string; pending: boolean }> = [];
-    for (const hash of hashes) {
-      if (fresh.roots.has(hash)) {
-        result.skippedReferenced++;
-        continue;
-      }
-      const [blob] = await exec`SELECT content_sha256, blob_uri, created_at, gc_pending FROM shared_asset_blobs
-        WHERE content_sha256 = ${hash} FOR UPDATE SKIP LOCKED`;
-      if (!blob) continue;
-      const created = new Date(blob.created_at).getTime();
-      if (!Number.isFinite(created) || created > cutoff.getTime()) {
-        result.skippedTooYoung++;
-        continue;
-      }
-      let uri: string;
-      try {
-        uri = assertSharedAssetBlobUri(blob.blob_uri, hash);
-      } catch (error) {
-        warnSwallowedError("shared-assets", "blob_gc_uri", error, { hash });
-        result.skippedUnavailable++;
-        continue;
-      }
-      if (!blob.gc_pending) await exec`UPDATE shared_asset_blobs SET gc_pending = true WHERE content_sha256 = ${hash}`;
-      claimed.push({ hash, uri, pending: blob.gc_pending === true });
-    }
-    return claimed;
-  });
-
-  for (const { hash, uri, pending } of claims) {
+  for (const hash of candidates.slice(0, limit)) {
+    if (options.signal?.aborted) break;
+    await options.onBeforeVerifyCandidate?.(hash);
+    if (options.signal?.aborted) break;
     try {
+      const claim = await db.begin(async tx => {
+        await lockBlobKey(tx, hash);
+        const [blob] = await tx`SELECT content_sha256, blob_uri, created_at, gc_pending FROM shared_asset_blobs
+          WHERE content_sha256 = ${hash} FOR UPDATE SKIP LOCKED`;
+        if (!blob || options.signal?.aborted) return null;
+        if (await hasReference(tx, hash)) {
+          result.skippedReferenced++;
+          return null;
+        }
+        const created = new Date(blob.created_at).getTime();
+        if (!Number.isFinite(created) || created > cutoff.getTime()) {
+          result.skippedTooYoung++;
+          return null;
+        }
+        let uri: string;
+        try {
+          uri = assertSharedAssetBlobUri(blob.blob_uri, hash);
+        } catch (error) {
+          warnSwallowedError("shared-assets", "blob_gc_uri", error, { hash });
+          result.skippedUnavailable++;
+          return null;
+        }
+        if (options.signal?.aborted) return null;
+        // 单对象意图提交后完成本次结算，不再提前标记同批其他对象。
+        if (!blob.gc_pending) await tx`UPDATE shared_asset_blobs SET gc_pending = true WHERE content_sha256 = ${hash}`;
+        return { uri, pending: blob.gc_pending === true };
+      });
+      if (!claim) continue;
+      const { uri, pending } = claim;
       const removed = await db.begin(async tx => {
         await lockBlobKey(tx, hash);
         const [blob] = await tx`SELECT blob_uri FROM shared_asset_blobs

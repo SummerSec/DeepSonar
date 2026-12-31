@@ -124,6 +124,7 @@ function errorReply(reply: FastifyReply, error: unknown) {
   const mapped = validationHttpError(error);
   if (mapped) return reply.code(mapped.statusCode).send(mapped.body);
   const code = error instanceof Error ? error.message : "shared_asset_error";
+  if (code === "asset_blob_gc_pending") return reply.code(503).send({ error: code });
   if (code.includes("not_in_project") || code.includes("forbidden")) return reply.code(403).send({ error: code });
   if (code.includes("not_found")) return reply.code(404).send({ error: code });
   if (code.includes("quota") || code.includes("too_large")) return reply.code(413).send({ error: code });
@@ -774,7 +775,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
           source_canvas_id: (updated.source_canvas_id as string | null) ?? null,
           artifact_role: updated.artifact_role as SharedAssetArtifactRole,
           domain_tags: readStoredDomainTags(updated.domain_tags_json),
-          status: updated.status, created_at: updated.created_at, current_version: Number(updated.current_version),
+          status: updated.status, review_hold: updated.review_hold, created_at: updated.created_at, current_version: Number(updated.current_version),
           version_id: current.version_id, version: Number(current.version), version_origin: current.version_origin,
           updated_at: current.version_created_at, created_by_job_id: current.version_job_id,
           content_sha256: current.content_sha256, content_type: current.content_type, bytes: Number(current.bytes),

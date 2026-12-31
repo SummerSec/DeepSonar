@@ -141,12 +141,14 @@ if (!testDatabaseUrl) {
         "x-asset-lifecycle": "canvas_artifact",
         "x-asset-source-canvas-id": canvasA,
       });
+      await hold(promotedArtifact.id, true);
       const promoteRes = await app.inject({
         method: "POST",
         url: `/shared-assets/${promotedArtifact.id}/promote`,
         headers: auth,
       });
       assert.equal(promoteRes.statusCode, 200, promoteRes.payload);
+      assert.equal(promoteRes.json().review_hold, true);
 
       await deleteCanvas(canvasA);
       assert.equal((await sql`SELECT id FROM shared_assets WHERE id = ${heldArtifact.id} AND review_hold`).length, 1);
@@ -306,6 +308,9 @@ if (!testDatabaseUrl) {
       assert.equal(preview.canvas_artifacts_eligible_count, 2);
       const listed = await app.inject({ method: "GET", url: `${directory}?lifecycle=canvas_artifact&limit=100`, headers: auth });
       assert.equal(listed.statusCode, 200, listed.payload);
+      const detached = listed.json().items.find((item: { id: string }) => item.id === unapproved.id);
+      assert.deepEqual(detached.retention.hold_reasons, ["canvas_unfinished"]);
+      assert.equal(detached.retention.eligible, false);
       for (const [id, eligible] of ids) {
         assert.equal(preview.purge_candidates.some((item: { asset_id: string }) => item.asset_id === id), eligible);
         const projection = listed.json().items.find((item: { id: string }) => item.id === id).retention;
@@ -417,6 +422,7 @@ if (!testDatabaseUrl) {
         const orphan = await knowledgeBlobsModule.writeKnowledgeBlob(sql, { failure });
         await sql.begin(tx => knowledgeBlobsModule.registerKnowledgeBlob(asSqlExecutor(tx), orphan.hash, orphan.bytes));
         const uri = blobStoreModule.sharedAssetBlobUri(orphan.hash);
+        const originalBytes = await store.get(uri);
         await sql`UPDATE shared_asset_blobs SET created_at = now() - interval '2 hours' WHERE content_sha256 = ${orphan.hash}`;
         if (failure === "提交失败") {
           await sql.unsafe(`
@@ -440,6 +446,14 @@ if (!testDatabaseUrl) {
         assert.equal(failed.failedCount, 1);
         assert.equal(await store.exists(uri), false);
         assert.equal((await sql`SELECT gc_pending FROM shared_asset_blobs WHERE content_sha256 = ${orphan.hash}`)[0]?.gc_pending, true);
+        const blocked = await app.inject({
+          method: "POST", url: directory, headers: {
+            ...auth, "content-type": "application/octet-stream", "x-asset-key": "blocked.json",
+            "x-asset-content-type": "application/json",
+          }, payload: originalBytes,
+        });
+        assert.equal(blocked.statusCode, 503, blocked.payload);
+        assert.equal(blocked.json().error, "asset_blob_gc_pending");
         if (failure === "提交失败") await sql.unsafe("DROP TRIGGER reject_gc_commit ON shared_asset_blobs; DROP FUNCTION reject_gc_commit()");
         const recovered = await blobGcModule.reclaimOrphanSharedAssetBlobs({ store: failingStore });
         assert.deepEqual(recovered.deletedHashes, [orphan.hash]);

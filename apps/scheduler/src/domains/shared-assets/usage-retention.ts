@@ -327,18 +327,14 @@ export function evaluateCanvasArtifactPurge(input: {
     holds.push("active_job_candidate");
   }
 
-  const hasHardHold = holds.length > 0;
-
   let purgeAt: string | null = null;
-  if (input.policy.retention_enabled && retentionDays >= 1) {
+  if (holds.length === 0) {
     const anchor = maxDate(input.canvasCompletedAt, input.latestVersionCreatedAt, input.restoredAt) ?? input.latestVersionCreatedAt;
     const deadline = new Date(anchor.getTime() + retentionDays * DAY_MS);
     if (now.getTime() < deadline.getTime()) {
       holds.push("within_retention_window");
     }
-    if (!hasHardHold) {
-      purgeAt = deadline.toISOString();
-    }
+    purgeAt = deadline.toISOString();
   }
 
   return {
@@ -681,7 +677,7 @@ function retentionProjection(
     ? evaluateCanvasArtifactPurge({
         ...common, lifecycle: asset.lifecycle, canvasStatus: canvas?.status,
         canvasPaused: canvas?.paused, canvasCompletedAt: canvas?.completedAt,
-        canvasHasActiveJob: canvas?.hasActiveJob ?? true,
+        canvasHasActiveJob: canvas?.hasActiveJob === true,
       })
     : evaluateArchivedAssetPurge({ ...common, archivedAt: toDate(asset.archived_at) });
   return {
