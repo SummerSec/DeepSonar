@@ -117,6 +117,23 @@ async function setup(context: TestContext, projects: Project[] = [], task: Canva
   };
 }
 
+test("#2051 永久删除被保留记录阻止时，用中文展示原因且不移除任务", async context => {
+  const env = await setup(context, []);
+  context.mock.method(api, "deleteTask", async () => { throw new ApiRequestError({ method: "DELETE",
+    path: `/tasks/${canvas.id}`, status: 409, errorCode: "TASK_DELETE_KNOWLEDGE_RETAINED",
+    serverMessage: "23503: foreign key constraint", retryFeedback: {
+      retained_kinds: ["quality_observation", "external_duplicate", "workspace_snapshot", "external_reference"],
+    } }); });
+  await env.click("删除");
+  const dialog = env.dom.window.document.querySelector('[role="alertdialog"]');
+  assert.ok(dialog);
+  await env.click("永久删除", dialog);
+  const message = env.container.querySelector('[role="alert"]')?.textContent ?? "";
+  assert.match(message, /质量观测记录、其他任务的重复处置记录、工作区快照、其他任务的执行或报告引用.*归档/);
+  assert.doesNotMatch(message, /[a-zA-Z]|23503/);
+  assert.ok(env.container.textContent?.includes(canvas.title));
+});
+
 test("task retry checks retention before opening the destructive confirmation", async context => {
   const env = await setup(context, [], { ...canvas, active_count: 0, execution_active_count: 0, execution_state: "running" });
   context.mock.method(api, "taskRetryAvailability", async () => ({ allowed: false,

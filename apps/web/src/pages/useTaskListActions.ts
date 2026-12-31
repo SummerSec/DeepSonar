@@ -1,7 +1,7 @@
 import type { Dispatch, SetStateAction } from "react";
 import { api, type CanvasSummary } from "../api";
 import { useConfirmDialog } from "../components/ConfirmDialog";
-import { composeRetryErrorMessage } from "../composeTaskModel";
+import { composeDeleteErrorMessage, composeRetryErrorMessage } from "../composeTaskModel";
 import type { TaskListFilter } from "../task-running-summary";
 import type { ToastKind } from "../toast";
 import { useTaskRetry } from "../use-task-retry";
@@ -141,7 +141,7 @@ export function useTaskListActions({
       flash("任务已永久删除");
       setCanvases((list) => list.filter((c) => c.id !== canvas.id));
     } catch (e) {
-      flash(`删除失败：${e instanceof Error ? e.message : e}`, "error");
+      flash(composeDeleteErrorMessage(e), "error");
     }
   };
 
