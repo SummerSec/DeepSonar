@@ -77,22 +77,29 @@ export async function withPreparedBlob<T>(
   if (!id) return commit(null);
   const ownUri = sharedAssetUploadUri(sha, id);
   try {
-    const uri = await sql.begin(async tx => {
+    // 先在短事务内等待早于本次预留的在途 GC 结束并读取已登记指针，不在对象存储 I/O 期间持有咨询锁。
+    // 本次 shared_asset_uploads 已提交，后续发起的 GC 在核验引用时会命中该预留并跳过 target。
+    const prepared = await sql.begin(async tx => {
       const [active] = await tx`SELECT id FROM shared_asset_uploads WHERE id=${id} FOR UPDATE`;
       if (!active) throw new Error("asset_upload_expired");
       await lockSharedAssetBlob(tx, sha);
       const [known] = await tx`SELECT blob_uri,bytes FROM shared_asset_blobs WHERE content_sha256=${sha}`;
       if (known && Number(known.bytes) !== bytes) throw new Error("asset_integrity_mismatch");
       const target = known ? assertSharedAssetBlobUri(known.blob_uri, sha) : ownUri;
+      return { known: Boolean(known), target };
+    });
+    const uri = await sql.begin(async tx => {
+      const [active] = await tx`SELECT id FROM shared_asset_uploads WHERE id=${id} FOR UPDATE`;
+      if (!active) throw new Error("asset_upload_expired");
       const store = getSharedAssetBlobStore();
-      if (!await store.exists(target)) {
-        await store.put(target, content, { contentType, unpublished: !known });
-      } else if (!known) {
+      if (!await store.exists(prepared.target)) {
+        await store.put(prepared.target, content, { contentType, unpublished: !prepared.known });
+      } else if (!prepared.known) {
         // 独占键在本次写入之前已存在，不能采用或删除不明来源的对象。
         await tx`DELETE FROM shared_asset_uploads WHERE id=${id}`;
         return null;
       }
-      return target;
+      return prepared.target;
     });
     if (!uri) throw new Error("asset_upload_conflict");
     return await commit({ id, sha, bytes, uri });
