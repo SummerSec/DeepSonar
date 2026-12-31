@@ -12,6 +12,7 @@ import {
 import { loadCurrentIdentitySnapshot } from "./identity-mapping-store.js";
 import { fail } from "./relation-errors.js";
 import { requestStrongRelationRebuild } from "./relation-work.js";
+import { findingEnvelopeFrom } from "./source-sql.js";
 import { selectStrongRelationCandidates } from "./strong-candidate-selector.js";
 
 export const RELATION_COMPUTATION_MODULE_URL = import.meta.url;
@@ -21,7 +22,7 @@ export const RELATION_BATCH_SIZE = 5;
 export const RELATION_PROJECT_SCAN_SIZE = 25;
 /** #1124：一轮发布后默认休眠 7 天，避免无来源变化时每 30 秒无限换代空转。 */
 export const RELATION_IDLE_REFRESH_SECONDS = 604_800;
-/** 运维批量清理过期 generation 的单批行数硬上限。 */
+/** 批量清理过期 generation 的单批行数硬上限。 */
 export const RELATION_PRUNE_BATCH_LIMIT = 500;
 export { RELATION_PAIR_LIMIT } from "./strong-candidate-selector.js";
 
@@ -42,9 +43,7 @@ export async function loadFindingEnvelope(
       'sha256:' || encode(sha256(convert_to(
         jsonb_build_array(f.source_digest, f.updated_at, f.title, f.location, f.summary,
           f.profile, f.category, f.artifact_id, f.evidence_refs_json)::text, 'UTF8')), 'hex') AS source_fingerprint
-    FROM findings f
-    JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
-    JOIN canvases c ON c.id = j.canvas_id AND c.project_id = f.project_id
+    ${findingEnvelopeFrom(db)}
     WHERE f.id = ${findingId}::uuid
       AND (${projectId ?? null}::uuid IS NULL OR f.project_id = ${projectId ?? null}::uuid)`;
   return row ? {
@@ -69,11 +68,10 @@ export async function scanRelationProjects(tx: TransactionSql): Promise<number> 
         rule_version=EXCLUDED.rule_version, cursor_id=NULL, status='pending', attempts=0,
         error_code=NULL, next_run_at=now(), updated_at=now()
       WHERE project_finding_relation_work.rule_version IS DISTINCT FROM EXCLUDED.rule_version`;
-    // #1124/#1122：仅在 findings 计数与当前活跃 generation 的 relation_sources 计数偏离时
-    // 唤醒已发布项目，取代 succeeded 后每 30 秒无条件全量换代重算。
+    // 身份缺失或历史截断仍写来源检查点，只有来源链缺失时跳过。
     await tx`UPDATE project_finding_relation_work w SET next_run_at = now(), updated_at = now()
       WHERE w.project_id = ${project.id}::uuid AND w.status = 'succeeded'
-        AND (SELECT count(*) FROM findings f WHERE f.project_id = w.project_id)
+        AND (SELECT count(*) ${findingEnvelopeFrom(tx)} WHERE f.project_id = w.project_id)
           IS DISTINCT FROM (SELECT count(*) FROM project_finding_relation_sources s
             WHERE s.project_id = w.project_id AND s.generation = w.active_generation)`;
   }
@@ -243,7 +241,7 @@ export async function processStrongRelationBatch(db: Db = sql, enabled = () => t
 }
 
 /**
- * 运维显式批量清理非活跃 generation 的强关系与来源记录：单批上限 500 行，
+ * 分批清理非活跃 generation 的强关系与来源记录：单批上限 500 行，
  * 绝不触碰当前构建中的 generation 与已发布的 active_generation。
  */
 export async function pruneInactiveRelationBatch(

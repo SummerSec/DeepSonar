@@ -24,7 +24,7 @@ const governedNames = [
   "identity", "identity-source-store", "identity-mapping-store",
   "strong-candidate-selector", "quality-contract", "quality-metrics",
   "quality-assets", "quality-store", "quality-ledger", "quality-state-store",
-  "quality-worker", "quality-api", "relation-read", "relation-computation",
+  "quality-worker", "quality-api", "relation-read", "relation-computation", "source-sql",
   "quality-source-capture",
 ] as const;
 const governedUrls = new Set(governedNames.flatMap((name) =>
