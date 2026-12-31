@@ -2,9 +2,10 @@ import {
   WorkerPlaneNoCapacityError,
   type OpenSandboxClient,
   type OpenSandboxConnection,
-  type OpenSandboxCreateInput,
 } from "@deepsonar/runtime-sandbox";
-import type { DispatchableWorker } from "./model.js";
+import { createPlacement, remoteGatewayIp, workerRank } from "./placement.js";
+import { sql } from "../../db.js";
+import { pickRoundRobinWorker, workerIsDispatchable, type DispatchableWorker } from "./model.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 import {
   claimWorkerForDispatch,
@@ -15,6 +16,8 @@ import {
   recordSandboxLease,
   releaseSandboxLease,
   workerApiKey,
+  workerPlaneCandidates,
+  workerStaleAfterMs,
   type ClaimWorkerOptions,
   type WorkerDispatchClaim,
 } from "./registry.js";
@@ -25,7 +28,7 @@ export type WorkerPlaneDeps = {
   createClient: WorkerClientFactory;
   now?: () => number;
   listWorkers?: () => Promise<DispatchableWorker[]>;
-  claimWorker?: (options?: ClaimWorkerOptions) => Promise<WorkerDispatchClaim | null>;
+  claimWorker?: (options: ClaimWorkerOptions) => Promise<WorkerDispatchClaim | null>;
   finalizeLease?: (input: {
     reservationId: string;
     sandboxId: string;
@@ -52,12 +55,6 @@ function connectionOf(
     protocol: node.protocol,
     useServerProxy: true,
   };
-}
-
-export function createNeedsLocalWorker(input: Pick<OpenSandboxCreateInput, "volumes" | "networkPolicy">): boolean {
-  return input.volumes.length > 0
-    || input.networkPolicy.defaultAction === "allow"
-    || input.networkPolicy.egress.length > 0;
 }
 
 export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): OpenSandboxClient {
@@ -87,10 +84,10 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
   return {
     managesOutboundCreateFence: true,
     async create(input) {
-      const requireLocal = createNeedsLocalWorker(input);
+      const placement = createPlacement(input);
       const jobId = input.metadata["deepsonar.job"];
       const attemptId = input.metadata["deepsonar.attempt"];
-      const claimed = await claimWorker({ requireLocal, now: options.now?.(), jobId, attemptId });
+      const claimed = await claimWorker({ placement, now: options.now?.(), jobId, attemptId });
       if (!claimed) throw new WorkerPlaneNoCapacityError();
       if (jobId && attemptId) {
         if (attemptedCreateWorkers.size >= 1024) {
@@ -101,6 +98,8 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
       }
       let reserved: string | undefined = claimed.reservationId;
       try {
+        const gatewayIp = claimed.kind === "remote" && placement === "gateway" ? remoteGatewayIp(claimed) : undefined;
+        if (claimed.kind === "remote" && placement !== "isolated" && !gatewayIp) throw new WorkerPlaneNoCapacityError();
         const client = clientFor(claimed);
         if (!client) throw new Error(`WORKER_PLANE_API_KEY_MISSING: ${claimed.id}`);
         const { onBeforeOutboundCreate, ...outboundInput } = input;
@@ -121,10 +120,34 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
           await session.close().catch((err) => warnSwallowedError("worker-nodes-multiplex", "rollback_session_close", err, { workerId: claimed.id }));
           throw error;
         }
+        if (gatewayIp) session.remoteGatewayIp = gatewayIp;
         return session;
       } finally {
         if (reserved) await releaseLease(reserved).catch((err) => warnSwallowedError("worker-nodes-multiplex", "release_lease", err, { workerId: claimed.id }));
       }
+    },
+    async preferredEvictions(input, idleIds) {
+      const nodes = await workerPlaneCandidates(sql, "admission");
+      const placement = createPlacement(input);
+      const now = options.now?.() ?? Date.now();
+      const stale = workerStaleAfterMs();
+      const next = pickRoundRobinWorker(nodes, now, stale, placement);
+      if (!next) return new Set<string>();
+      const rank = workerRank(next);
+      return new Set(nodes.flatMap(node => workerRank(node) === rank && workerIsDispatchable(node, now, stale, placement)
+        ? node.idleSandboxIds.filter(id => idleIds.includes(id)) : []));
+    },
+    async canReuse(session, input) {
+      const owner = await lookupLease(session.id);
+      const placement = createPlacement(input);
+      const nodes = await workerPlaneCandidates(sql, { reuse: session.id });
+      const now = options.now?.() ?? Date.now();
+      const stale = workerStaleAfterMs();
+      const node = nodes.find(item => item.id === owner);
+      if (!node || !workerIsDispatchable(node, now, stale, placement)) return false;
+      const next = pickRoundRobinWorker(nodes, now, stale, placement);
+      if (!next || workerRank(next) !== workerRank(node)) return false;
+      return placement !== "gateway" || remoteGatewayIp(node) === session.remoteGatewayIp;
     },
     async connect(id) {
       const workerId = await lookupLease(id);

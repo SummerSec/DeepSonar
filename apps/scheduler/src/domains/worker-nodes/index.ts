@@ -1,9 +1,11 @@
+export { sandboxPlacement, type WorkerPlacement } from "./placement.js";
 export { registerWorkerNodeRoutes } from "./routes.js";
 export { createWorkerPlaneOpenSandboxClient } from "./multiplex-client.js";
 export {
   claimWorkerForDispatch,
   clearWorkerApiKeysForTests,
-  countAvailableWorkerPlaneSlots,
+  workerPlaneCandidates,
+  workerStaleAfterMs,
   finalizeSandboxLease,
   forgetWorkerNode,
   invalidateWarmPoolImageRef,

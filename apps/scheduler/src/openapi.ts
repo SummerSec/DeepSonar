@@ -15,6 +15,7 @@ import { config } from "./config.js";
 import { FINDING_DISPOSITIONS } from "./finding-disposition.js";
 import { RUNTIME_IMAGE_REGISTRY_CHANNELS } from "./runtime-image-registry-contract.js";
 import { CanvasDetailResponseSchema, CanvasWaitAttributionSchema, LatestFinishedJobSchema, UnfinishedTaskDiagnosticSchema } from "./domains/canvas/openapi.js";
+import { retainedKinds } from "./domains/project-task/retry-retention.js";
 import { KNOWLEDGE_MANAGEMENT_OPERATIONS } from "./domains/project-knowledge/openapi.js";
 import { PROGRAM_ELIGIBILITY_OPERATIONS, PROGRAM_ELIGIBILITY_OPENAPI_SCHEMAS } from "./domains/program-eligibility/openapi.js";
 import { FINDING_RELATION_OPERATIONS, FINDING_RELATION_SCHEMAS } from "./domains/project-finding-research/relation-openapi.js";
@@ -81,6 +82,21 @@ const ErrorSchema = {
     error_code: { type: "string", description: "稳定机器可读错误代码（若该错误提供）" },
   },
   required: ["error"],
+};
+
+const TaskRetentionProperties = {
+  ...ErrorSchema.properties,
+  retained: {
+    type: "object", additionalProperties: { type: "integer", minimum: 1 },
+    description: "仅返回非零计数。quality_observations 为质量观测数，external_duplicates 为本次清理范围外的重复处置数，external_jobs 和 external_reports 为外部执行和报告引用数，workspace_snapshots 仅在硬删除时统计。",
+  },
+  retained_kinds: { type: "array", items: { type: "string", enum: retainedKinds } },
+  retained_reason: { type: "string", enum: ["device_history", "governance_records"] },
+  next_action: { type: "string" },
+};
+const TaskConflictResponse = {
+  description: "操作冲突。保留记录阻止清理时返回 TASK_DELETE_KNOWLEDGE_RETAINED、分类、计数与下一步。",
+  content: { "application/json": { schema: { ...ErrorSchema, properties: TaskRetentionProperties } } },
 };
 
 const AssetReadErrors = {
@@ -2032,9 +2048,11 @@ const OPS: Op[] = [
     method: "post",
     path: "/tasks/{canvasId}/retry",
     summary: "重试任务（清空历史后从意图重跑）",
-    description: "清空本画布运行数据后按当前 RoleConfig/Credential 重冻入口 Hub。当前配置无法解析时返回 409 SNAPSHOT_STALE 且不清空现有数据。",
+    description: "保留画布与工作区快照，清空运行数据后按当前配置重新创建入口任务。存在质量观测、外部重复处置等保留引用时返回 409；当前配置无法解析时返回 409 SNAPSHOT_STALE。两种情况均不清空数据。",
     scope: "jobs:control",
     tags: ["Tasks"],
+    successStatus: "201",
+    responses: { "409": TaskConflictResponse },
   },
   {
     method: "get",
@@ -2044,10 +2062,7 @@ const OPS: Op[] = [
     scope: "jobs:control",
     tags: ["Tasks"],
     responses: { "200": { type: "object", required: ["allowed"], properties: {
-      allowed: { type: "boolean" }, error_code: { type: "string" }, error: { type: "string" },
-      retained: { type: "object", additionalProperties: { type: "integer", minimum: 0 } },
-      retained_kinds: { type: "array", items: { type: "string", enum: ["knowledge", "continuation_budget", "device_lease"] } },
-      retained_reason: { type: "string", enum: ["device_history", "governance_records"] }, next_action: { type: "string" },
+      allowed: { type: "boolean" }, ...TaskRetentionProperties,
     } } },
   },
   {
@@ -3975,6 +3990,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/credentials",
     summary: "登记凭据（AES-GCM 加密）",
+    description: "创建模型凭据时，metadata.base_url 缺省则从 settings_config 提取地址并保存。原生路由不能同时声明顶层 headers。非法请求头返回 400，地址冲突返回 400 GATEWAY_PROVIDER_ENDPOINT_MISMATCH。",
     scope: "agents:write",
     tags: ["Credentials"],
     body: {
@@ -3987,13 +4003,13 @@ const OPS: Op[] = [
         secret: { type: "string" },
         project_id: { type: "string", format: "uuid", nullable: true },
         agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "可选；默认为 null（CLI 无关共享凭据，按 Provider 协议兼容全部支持 CLI；gateway 禁止限定单一 CLI，#1554）" },
-        settings_config: { type: "object", additionalProperties: true, description: "可选扩展配置（例如自定义 headers）；未提供方言配置时运行时按目标 CLI 自动合成" },
+        settings_config: { type: "object", additionalProperties: true, description: "扁平配置使用顶层 headers。Pi providers 和 DSH YAML 使用对应路由的 headers。未提供方言配置时运行时按目标 CLI 自动合成。" },
         meta: { type: "object", additionalProperties: true },
         metadata: {
           type: "object",
           additionalProperties: false,
           properties: {
-            base_url: { type: "string", format: "uri", description: "仅 http/https；不得含 userinfo/query/fragment（gateway 必填）" },
+            base_url: { type: "string", format: "uri", description: "仅 http/https；不得含 userinfo/query/fragment。gateway 必须提供地址或可从配置提取地址。" },
             model_selection_mode: { type: "string", enum: ["all_discovered", "allowlist"] },
             enabled_models: { type: "array", maxItems: 200, items: { type: "string", maxLength: 200 } },
             default_model: { type: "string", maxLength: 200, description: "默认模型或 Magpie 路由组 ID（例如 group/daily-coding）" },
@@ -4016,7 +4032,7 @@ const OPS: Op[] = [
     method: "patch",
     path: "/credentials/{id}",
     summary: "更新 Credential 配置（空密钥 / [已保存密钥] 表示不修改已有 API Key）",
-    description: "迁移到 gateway 自动清除旧 CLI 绑定。网关地址优先取 metadata.base_url，缺省时从有效 settings_config 提取。变更协议或 CLI 绑定前必须等关联任务结束。成功时仅返回凭据，不改写已有任务的冻结快照。",
+    description: "迁移到 gateway 自动清除旧 CLI 绑定，可同时提交带 headers 的扁平配置。只有 gateway 在 metadata.base_url 缺省时从有效 settings_config 提取地址并保存。变更协议或 CLI 绑定前必须等关联任务结束。成功时仅返回凭据，不改写已有任务的冻结快照。",
     scope: "agents:write",
     tags: ["Credentials"],
     body: {
@@ -4027,13 +4043,13 @@ const OPS: Op[] = [
         project_id: { type: "string", format: "uuid", nullable: true },
         metadata: { $ref: "#/components/schemas/CredentialMetadata" },
         agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "可选；设为 null 表示 CLI 无关共享凭据（#1554）；gateway 不可绑定单一 CLI" },
-        settings_config: { type: "object", additionalProperties: true, description: "完整 CLI 配置（可含明文 API Key）；空字段或 [已保存密钥] 表示保留原值" },
+        settings_config: { type: "object", additionalProperties: true, description: "完整 CLI 配置（可含明文 API Key）；空密钥或 [已保存密钥] 表示保留原值。Pi providers 与 DSH YAML 的请求头写入对应路由的 headers；修改原生地址时同步更新 metadata.base_url。" },
         meta: { type: "object", additionalProperties: true },
       },
     },
     responses: {
       "400": {
-        description: "参数无效、统一网关缺少有效地址，或显式限定单一 CLI（CREDENTIAL_CLI_INCOMPATIBLE）",
+        description: "参数或请求头无效、原生路由配置含顶层 headers、连接地址与原生地址不一致（GATEWAY_PROVIDER_ENDPOINT_MISMATCH）、统一网关缺少有效地址或显式限定单一 CLI（CREDENTIAL_CLI_INCOMPATIBLE）",
         content: { "application/json": { schema: ErrorSchema } },
       },
       "409": {
@@ -4624,9 +4640,10 @@ const OPS: Op[] = [
     path: "/tasks/{canvasId}",
     summary: "硬删除任务数据",
     description:
-      "先取消活动 Job，再删除画布与 jobs/findings/events/报告/图节点；不可恢复。无 body。",
+      "存在质量观测、外部重复处置、工作区快照等保留引用时返回 409，不取消执行。检查通过才取消活动执行并永久删除画布及运行数据。无请求体。",
     scope: "tasks:write",
     tags: ["Tasks"],
+    responses: { "409": TaskConflictResponse },
   },
   {
     method: "post",

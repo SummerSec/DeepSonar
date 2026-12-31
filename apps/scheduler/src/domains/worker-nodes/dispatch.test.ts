@@ -8,7 +8,8 @@ import {
   type OpenSandboxCreateInput,
   type OpenSandboxSession,
 } from "@deepsonar/runtime-sandbox";
-import { createNeedsLocalWorker, createWorkerPlaneOpenSandboxClient } from "./multiplex-client.js";
+import { createPlacement } from "./placement.js";
+import { createWorkerPlaneOpenSandboxClient } from "./multiplex-client.js";
 import {
   invalidateWarmPoolImageRef,
   isWarmPoolLeaseProtected,
@@ -65,19 +66,18 @@ function emptyCreate(): OpenSandboxCreateInput {
   };
 }
 
-test("restricted or volume-backed creates stay on the local worker", () => {
-  assert.equal(createNeedsLocalWorker({
-    volumes: [],
-    networkPolicy: { defaultAction: "deny", egress: [] },
-  }), false);
-  assert.equal(createNeedsLocalWorker({
-    volumes: [],
-    networkPolicy: { defaultAction: "deny", egress: [{ action: "allow", target: "deepsonar-gateway-proxy" }] },
-  }), true);
-  assert.equal(createNeedsLocalWorker({
-    volumes: [{ name: "vol", mountPath: "/x", readOnly: true, pvc: { claimName: "vol", createIfNotExists: false } }],
-    networkPolicy: { defaultAction: "deny", egress: [] },
-  }), true);
+test("只允许标准策略使用远端网关；卷、宿主审计和自定义网络锁本地", () => {
+  const input = emptyCreate();
+  assert.equal(createPlacement(input), "isolated");
+  input.networkPolicy.egress.push({ action: "allow", target: "deepsonar-gateway-proxy" });
+  assert.equal(createPlacement(input), "gateway");
+  input.networkPolicy.egress.push({ action: "allow", target: "other" });
+  assert.equal(createPlacement(input), "local");
+  input.networkPolicy = { defaultAction: "allow", egress: [] };
+  assert.equal(createPlacement(input), "gateway");
+  assert.equal(createPlacement({ ...input, metadata: { "deepsonar.traffic_audit": "enabled" } }), "local");
+  input.volumes.push({ name: "vol", mountPath: "/x", readOnly: true, pvc: { claimName: "vol", createIfNotExists: false } });
+  assert.equal(createPlacement(input), "local");
 });
 
 test("worker plane round-robins remote nodes and pins sandbox traffic to server-proxy", async () => {
@@ -401,6 +401,7 @@ test("createWorkerPlaneOpenSandboxClient forwards rebindLease for warm-pool hand
 test("warm-pool 租约保护覆盖补池在途 attempt_id 与移交在途 sandbox_id，镜像失效回调可穿透调用", async () => {
   registerWarmPoolLeaseProtectionProvider(() => ({
     sandboxIds: ["sbx-idle-1", "sbx-handoff-1"],
+    idleSandboxIds: ["sbx-idle-1"],
     inflightAttemptIds: ["warm-12345678-1"],
   }));
   try {
@@ -409,7 +410,7 @@ test("warm-pool 租约保护覆盖补池在途 attempt_id 与移交在途 sandbo
     assert.equal(isWarmPoolLeaseProtected({ jobId: "warm-pool", sandboxId: "sbx-orphan-9", attemptId: "warm-dead-1" }), false);
     assert.equal(isWarmPoolLeaseProtected({ jobId: "11111111-1111-4111-8111-111111111111", sandboxId: "sbx-idle-1", attemptId: "warm-12345678-1" }), false);
   } finally {
-    registerWarmPoolLeaseProtectionProvider(() => ({ sandboxIds: [], inflightAttemptIds: [] }));
+    registerWarmPoolLeaseProtectionProvider(() => ({ sandboxIds: [], idleSandboxIds: [], inflightAttemptIds: [] }));
   }
 
   const seen: string[] = [];

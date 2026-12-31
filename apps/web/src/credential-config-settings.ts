@@ -110,8 +110,13 @@ function readOfficialLlmPiAiDocumentClient(settings: Record<string, unknown> | n
   if (typeof settings.config === "string" && settings.config.trim()) {
     const document = parseDocument(settings.config, { customTags: [], prettyErrors: false });
     if (document.errors.length === 0) {
-      const root = asRecord(document.toJS({ maxAliasCount: 0 }));
-      if (looksLikeOfficialLlmPiAiRoot(root)) return root;
+      try {
+        const root = asRecord(document.toJS({ maxAliasCount: 0 }));
+        if (looksLikeOfficialLlmPiAiRoot(root)) return root;
+      } catch {
+        // 与服务端一致，不展开 YAML 别名，也不猜测其路由。
+        return null;
+      }
     }
   }
   const nested = asRecord(settings.config);
@@ -295,10 +300,8 @@ export function extractBaseUrlFromSettingsClient(settings: Record<string, unknow
     const value = options[key];
     if (typeof value === "string" && value.trim()) return value.trim().replace(/\/+$/u, "");
   }
-  const providers = settings.providers && typeof settings.providers === "object" && !Array.isArray(settings.providers)
-    ? settings.providers as Record<string, unknown>
-    : {};
-  const firstProvider = Object.values(providers).find((value) => value && typeof value === "object" && !Array.isArray(value)) as Record<string, unknown> | undefined;
+  const providers = asRecord(settings.providers);
+  const firstProvider = providers && Object.keys(providers).length ? asRecord(Object.values(providers)[0]) : settings;
   for (const key of ["baseUrl", "baseURL", "base_url"]) {
     const value = firstProvider?.[key];
     if (typeof value === "string" && value.trim()) return value.trim().replace(/\/+$/u, "");
@@ -306,10 +309,7 @@ export function extractBaseUrlFromSettingsClient(settings: Record<string, unknow
   return "";
 }
 
-/**
- * Resolve Base URL for the edit form: settings_config first, then public metadata.
- * Base URL is not a secret and must round-trip into the connection field (#677).
- */
+/** 编辑页优先显示公开元数据中的地址，未指定时再从原生配置提取。 */
 export function resolveCredentialBaseUrl(input: {
   settings_config_json?: Record<string, unknown> | null;
   public_metadata_json?: Record<string, unknown> | null;
@@ -318,6 +318,46 @@ export function resolveCredentialBaseUrl(input: {
   return typeof raw === "string" && raw.trim()
     ? raw.trim().replace(/\/+$/u, "")
     : extractBaseUrlFromSettingsClient(input?.settings_config_json);
+}
+
+/** 简单表单没有路由选择器，不能像只读展示那样取首项。 */
+export function credentialConnectionProfile(settings: Record<string, unknown>, cli?: AgentCli | null) {
+  const document = readOfficialLlmPiAiDocumentClient(settings);
+  if (!document && (settings.config !== undefined || settings.env !== undefined || settings.options !== undefined)) return null;
+  if (cli === "dsh" && (!document || typeof settings.config !== "string")) return null;
+  if (document && settings.providers !== undefined) return null;
+  if (!document && settings.providers === undefined) return { profile: settings, document };
+  const providers = asRecord(document ? asRecord(document["llm-pi-ai"])?.providers : settings.providers);
+  if (!providers || Object.keys(providers).length !== 1) return null;
+  const [route] = Object.keys(providers);
+  const selected = asRecord(document?.["agent-default-model"])?.provider;
+  if (!route || (selected !== undefined && selected !== route) || (cli === "dsh" && !selected)) return null;
+  const profile = asRecord(providers[route]);
+  return profile ? { profile, document } : null;
+}
+
+export function patchCredentialConnection(input: {
+  settings: Record<string, unknown>;
+  cli?: AgentCli | null;
+  baseUrl?: string;
+  headers?: Record<string, unknown> | null;
+}): Record<string, unknown> | undefined {
+  const settings = structuredClone(input.settings);
+  const connection = credentialConnectionProfile(settings, input.cli);
+  if (!connection) throw new Error("路由不明确，请在原生配置中修改地址和请求头。");
+  const { profile, document } = connection;
+  const keys = ["baseUrl", "baseURL", "base_url"].filter(key => Object.hasOwn(profile, key));
+  if (input.baseUrl !== undefined && keys.length > 0) {
+    if (!input.baseUrl) throw new Error("原生配置已指定地址。请填写 Base URL。");
+    for (const key of keys) profile[key] = input.baseUrl;
+  } else if (input.headers === undefined) return undefined;
+  if (input.headers !== undefined) {
+    if (input.headers) profile.headers = input.headers;
+    else delete profile.headers;
+  }
+  if (profile !== settings) delete settings.headers;
+  if (document && typeof settings.config === "string") settings.config = stringify(document, { lineWidth: 0 });
+  return settings;
 }
 
 export const CONTEXT_WINDOW_TOKENS_MIN = 1_024;

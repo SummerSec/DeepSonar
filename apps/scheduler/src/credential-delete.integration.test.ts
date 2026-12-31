@@ -464,9 +464,16 @@ if (!testDatabaseUrl) {
           await t.test("import without a registry credential still queues a scan", async () => {
             const response = await request("POST", "/runtime-images/import", importBody(`scan-public-${randomUUID().slice(0, 8)}`));
             assert.equal(response.statusCode, 202, response.payload);
-            const imported = json(response) as { scan: { status: string; result_json: unknown } };
+            const imported = json(response) as { image: { id: string }; scan: { id: string; status: string; result_json: unknown } };
             assert.equal(imported.scan.status, "queued");
             assert.deepEqual(imported.scan.result_json, {});
+            assert.doesNotMatch(response.payload, /lease_token|heartbeat_at|lease_expires_at/);
+            await sql`UPDATE runtime_image_scans SET status = 'running', worker_id = 'fixture', lease_token = gen_random_uuid(),
+              heartbeat_at = now(), lease_expires_at = now() + interval '1 minute' WHERE id = ${imported.scan.id}`;
+            const details = await request("GET", `/runtime-images/${imported.image.id}`);
+            assert.equal(details.statusCode, 200, details.payload);
+            assert.ok(details.payload.includes(imported.scan.id));
+            assert.doesNotMatch(details.payload, /lease_token|heartbeat_at|lease_expires_at/);
           });
         } finally {
           sql.begin = originalBegin;

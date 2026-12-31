@@ -140,7 +140,7 @@ try {
   const localWorker = await workers.seedLocalWorkerNode();
   assert.ok(localWorker, "REA_JOB_RUNTIME_UNAVAILABLE: configured local OpenSandbox worker was not seeded");
   const dispatchable = (await workers.listWorkerNodes()).find((worker) => worker.id === localWorker.id);
-  assert.ok(dispatchable && workers.workerIsDispatchable(dispatchable, Date.now(), 60_000, { requireLocal: true }),
+  assert.ok(dispatchable && workers.workerIsDispatchable(dispatchable, Date.now(), 60_000, "local"),
     "REA_JOB_RUNTIME_UNAVAILABLE: local worker has no dispatchable capacity");
   report.worker = { id: localWorker.id, kind: localWorker.kind, capacity: localWorker.capacity };
   app = Fastify({ logger: false });

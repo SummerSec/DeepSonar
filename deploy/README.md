@@ -58,11 +58,11 @@ Linux 使用 `flock` 和文件/目录 `fsync`；Windows 原生后端使用本地
 
 暂停领取后，维护升级在同一个等待时限内查询目标数据库的任务和镜像扫描状态。每次定位 PostgreSQL 容器、执行查询和等待下一轮都共用剩余时间。到期后不再发起下一次轮询，也不接受迟到的成功结果。超时保留暂停状态，待排空后可对同一目标续做。这里的时限只覆盖排空轮询，不包含前置暂停请求、后续复核或进程清理。
 
-维护流程每一步都先跑 `checkClaims`：claims 必须处于 `platform_upgrade` 暂停、已排空、无 unsettled effect。image-admission 扫描用**租约窗口**判定：
+维护流程每一步都先运行 `checkClaims`：目标库必须已按 `platform_upgrade` 暂停领取、任务已排空、没有未结算的外部效果。镜像扫描按[租约](../apps/image-admission/src/scan-lease.ts)排空（#2049）：
 
-- 只有 `started_at`（无则 `created_at`）在最近 **10 分钟**内的 `claimed`/`running` 扫描才算仍未结算，会阻断升级；
-- 超出窗口的行视为被遗弃的僵尸行（admission worker 崩溃/重启遗弃），不阻断，但会以 `stale` 计数出现在错误信息里；
-- 窗口可用 `scanLeaseMinutes` 覆盖（测试与特殊环境用），不做静默放宽。
+- `active`：`claimed` 或 `running` 的扫描只要租约有效就阻断升级。已暂停领取的实例仍可完成在途扫描。等待超时后先检查心跳，不要按运行时长停止扫描。
+- `stale`：租约已到期，不再阻断。旧实例不能写回。准入进程恢复工作后会把这类扫描标记为 `SCAN_LEASE_EXPIRED`，符合复扫条件的版本可重新排队。
+- 源库未记录租约时无法确认扫描已停止，按活跃处理。先核对原准入实例和扫描容器，确认在途记录已结算，再续做同一升级。
 ### 平台镜像 registry 通道（#842）
 
 `.env` 里三条平台镜像引用各自带完整 registry 前缀。**升级默认沿用当前部署已在用的通道，不静默迁移**：控制器按当前引用在目标 release 清单的 `registry_refs` 里做唯一匹配，命中恰好一个通道才继续；清单没有该通道时 fail closed（`UPGRADE_REGISTRY_CHANNEL_UNRESOLVED`），`.env` 一个字节都不会被改写。

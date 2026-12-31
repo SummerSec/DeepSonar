@@ -58,7 +58,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：系统必须支持任务启动、暂停、继续执行、重试、取消、归档和取消归档，并保留归档任务的 Canvas、Job、Evidence 与 Report 引用；`resume-session` 只能恢复仍可识别的 Job/Attempt 账本或创建受治理的新执行，不得宣称跨进程恢复 CLI/模型会话；归档不得默默物理删除历史真相。
 - **决策来源**：运维操作和审计需要可恢复的历史，取消必须传播到在途执行；跨进程 Session resume 没有当前实现证据，必须与任务级继续执行语义分开。
-- **实现状态**：部分达标；任务归档/取消归档和受限 `resume-session` 入口已实现并保留历史引用，但跨进程 CLI/模型会话恢复不是当前能力；显式硬删除端点仍需按本规范人工区分。#1002 P1-6 只为现有任务 retry 的节点引用与 Finding 候选级联外键增加完整前缀索引，不修改删除事务、外键或项目范围。#1192 的知识整理历史是任务列表的只读筛选，待处理的工作继续显示在常用列表。#1822 的恢复说明仅显示本次执行最近可见的进展时间、调度器记录和当前权限允许的下一步。事件正文留在原视图。记录不足时标明未知，错误文本不能授权重跑。
+- **实现状态**：部分达标；任务归档/取消归档和受限 `resume-session` 入口已实现并保留历史引用，但跨进程 CLI/模型会话恢复不是当前能力；显式硬删除和清空重试受[历史保留检查](09-interface-specs.md#清空重试的确认前检查1236)约束（#2051），不改写其他任务的重复处置。#1002 P1-6 只为现有任务 retry 的节点引用与 Finding 候选级联外键增加完整前缀索引，不修改删除事务、外键或项目范围。#1192 的知识整理历史是任务列表的只读筛选，待处理的工作继续显示在常用列表。#1822 的恢复说明仅显示本次执行最近可见的进展时间、调度器记录和当前权限允许的下一步。事件正文留在原视图。记录不足时标明未知，错误文本不能授权重跑。
 - **代码入口**：[项目任务路由](../../apps/scheduler/src/domains/project-task/routes.ts)、[Job 重跑集成测试](../../apps/scheduler/src/job-rerun.integration.test.ts)、[恢复集成测试](../../apps/scheduler/src/recovery-issue186.integration.test.ts)、[schema](../../database/schema.sql)。
 - **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:job-lifecycle`、`pnpm ci:integration:recovery`；人工分别验证 archive/unarchive 与 `resume-session`，并核对没有把 Session archive 当作跨进程 resume（入口，未在本任务执行）；#1002 P1-6 的节点引用/多 generation 候选级联索引前后计划与 buffer 对照、HTTP retry 回滚/成功/跨项目完整行隔离回归复用 recovery，基线重建复用 `pnpm ci:unit:migrations`，不证明现场延迟。
 
@@ -723,7 +723,7 @@ Plan 可选显式关联目标评审已接线：plan_binding.goal_review 记录�
 
 - **规范要求**：镜像发布/启用必须经扫描、批准、通道 evidence 和平台兼容性检查；启动 warmup 或通道 pull 未就绪时，Job 创建/派发必须返回可重试的 `runtime_image_not_ready`，不得使用未核验镜像。
 - **决策来源**：目录存在不代表当前宿主或通道可执行，readiness 必须区别准备中、不可用和错误。
-- **实现状态**：as-built；同 digest 通道重试最多使用一次额外 pull attempt，失败保持 fail closed。#964 已补[精确退休软件拦截](../DEPRECATIONS.md#软件拒绝边界9642026-11-07-核对)：新登记/启用/批准/复扫/pull 和直接版本 ID 解析拒绝，queued pull/scan 在副作用前重验，tracked-tag/周期复扫不生新任务；历史 Job/Evidence/审计不改写。HTTP/PG 与副作用契约回归接入 `pnpm ci:integration:runtime-image-promotions`、`pnpm ci:unit:runtime-images`、`pnpm ci:unit:image-admission`；运营清理未执行且非本轮工程验收前置。
+- **实现状态**：as-built；[镜像扫描租约](../../apps/image-admission/src/scan-lease.ts)保护在途扫描，拒绝失效实例写回，回收过期记录后允许复扫（#2049）。同 digest 通道重试最多使用一次额外 pull attempt，失败保持 fail closed。#964 已补[精确退休软件拦截](../DEPRECATIONS.md#软件拒绝边界9642026-11-07-核对)：新登记/启用/批准/复扫/pull 和直接版本 ID 解析拒绝，queued pull/scan 在副作用前重验，tracked-tag/周期复扫不生新任务；历史 Job/Evidence/审计不改写。HTTP/PG 与副作用契约回归接入 `pnpm ci:integration:runtime-image-promotions`、`pnpm ci:unit:runtime-images`、`pnpm ci:unit:image-admission`；运营清理未执行且非本轮工程验收前置。
 - **代码入口**：[runtime image readiness](../../apps/scheduler/src/runtime-image-readiness.ts)、[pull/reconcile](../../apps/scheduler/src/runtime-image-reconcile.ts)、[image tests](../../apps/scheduler/src/runtime-image-readiness.test.ts)。
 - **验证证据**：`pnpm ci:unit:runtime-images`、`pnpm ci:integration:runtime-image-channels`、`pnpm ci:unit:runtime-registry`；OpenHarmony Fuzz 的 [原生行为回归](<../../agent-harness/test-openharmony-fuzz-runtime.mjs>)由专项 CI 与 Release 对 fresh/reuse 候选同样执行，覆盖默认工具链、两种 engine、PIE 与 sanitizer 真实报告，见[发布契约](<../RELEASE_RUNTIME_IMAGES.md#openharmony-specialist-ci-contract>)。入口存在不等于通过，按最终 SHA / 镜像 digest 的 Actions 结果验收。
 
@@ -766,7 +766,7 @@ OCI 扫描创建与凭据删除共用凭据行锁；导入事务内重验 active
 
 - **规范要求**：Hub 选择 Provider/model 必须来自当前 Job 可见、active 且 CLI 兼容的 catalog；Provider 健康、模型目录和 alias policy 必须在快照解析时校验，不兼容或未知值必须 fail closed。
 - **决策来源**：凭据、模型、CLI 和镜像是组合约束，不能由 prompt 绕过目录。
-- **凭据编辑（#2059）**：保存时提交选定的作用域。改名、调并发或切换作用域不得解除 CLI 绑定、丢失原生配置或改变未结束任务的网关绑定指纹。草稿预览不得使用已存密钥或改写凭据健康状态和模型目录。
+- **凭据编辑（#2059、#2163）**：保存时提交选定的作用域。改名、调并发或切换作用域不得解除 CLI 绑定、丢失原生配置或改变未结束任务的网关绑定指纹。简单表单只编辑唯一可确定的原生路由，地址和请求头必须属于同一路由。创建和编辑模型凭据时，服务端拒绝写入冲突地址、原生路由的顶层请求头或格式无效的请求头。草稿预览不得使用已存密钥或改写凭据健康状态和模型目录。
 - **凭据迁移（#2058）**：统一网关凭据必须有有效地址，不绑定单一 CLI。变更协议或 CLI 绑定前必须排空引用该凭据的未结束 Job，不得改写已创建 Job 的快照。见[迁移与引用保护](09-interface-specs.md#项目凭据引用保护914-切片)。
 - **实现状态**：as-built；model catalog 默认不允许未知 alias passthrough。#757 的 readiness 与 Job 共用凭据先行解析：Provider/model/项目授权先筛候选，唯一账号决定 CLI，Hub 显式 CLI 保持硬约束；跨 CLI 多候选以项目/全局显式偏好消歧，种子 NULL 不构成偏好。白名单读取不自动种 ID，显式不可用引用要求管理员修复，不扩大授权。#914 的引用保护切片在设置事务内重验所有保留/新增凭据，并与 DELETE 共用凭据行锁；项目 impact 按 actor scope 过滤，删除独立检查全局引用，拒绝时不自动修复白名单。此处为 #925 服务端切片；#929 已交付默认账号显式选择与修复导航，详见[接口规格](09-interface-specs.md#项目凭据引用保护914-切片)。
 - **代码入口**：[Provider adapter](../../apps/scheduler/src/domains/provider-adapter/catalog.ts)、[model admission](../../apps/scheduler/src/domains/provider-adapter/model-catalog-admit.ts)、[resolve credential](../../apps/scheduler/src/domains/provider-adapter/resolve-credential.ts)、[限制发现](../../apps/scheduler/src/domains/provider-adapter/model-discovery.ts)、[预算冻结](../../apps/scheduler/src/domains/provider-adapter/model-budget.ts)。
@@ -1234,6 +1234,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **验证证据**：`pnpm ci:unit:executor-real`、`pnpm ci:unit:credential-compatibility`；真实 Provider 端到端需部署凭据后人工执行。
 
 ### IR-003 OpenSandbox 与 Worker Node
+
+**多节点准入（#415 / #2036）**：领取、预留和预热移交必须使用同一节点能力判定。无挂载、无需宿主侧车注入的标准网络任务可在获准且网关可达的远端执行；本地卷、宿主流量审计或非标准网络策略不得外派。无匹配槽位时保留排队状态、继续扫描后续任务，不得用新 Attempt 轮询容量。
 
 受管远端 Worker 切换 OpenSandbox Server 且已有持久卷时，在暂停领取前只读试打包。试打包失败或压缩后超过 64 MiB 时拒绝继续。试打包不产生可用于回滚的备份，停机后仍须重新捕获并核验。若首次正式捕获失败，只有在原容器、卷、配置和未启动目标的证据齐全时，才允许不覆盖卷而恢复原服务（#1695）。
 

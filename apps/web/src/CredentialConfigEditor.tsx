@@ -126,6 +126,7 @@ export function CredentialConfigEditor({
   actorProjectId,
   secret,
   onSecretChange,
+  connectionLocked = false,
   baseUrl,
   onBaseUrlChange,
   defaultModel,
@@ -167,6 +168,7 @@ export function CredentialConfigEditor({
   providerCatalog?: ProviderAccountCatalogItemView[];
   secret: string;
   onSecretChange: (v: string) => void;
+  connectionLocked?: boolean;
   baseUrl: string;
   onBaseUrlChange: (v: string) => void;
   defaultModel: string;
@@ -225,10 +227,11 @@ export function CredentialConfigEditor({
   }, [maxConcurrent]);
   const headersValidation = useMemo(() => validateJsonObjectText(customHeadersJson), [customHeadersJson]);
 
+  const gatewayBlocked = connectionLocked && !baseUrl.trim();
   const hasBaseUrl = provider !== "gateway" || baseUrl.trim().length > 0;
   const hasSecret = Boolean(effectiveEditorSecret(secret));
   const hasModel = defaultModel.trim().length > 0 || enabledModels.length > 0 || discoveredModels.length > 0;
-  const canProbe = hasBaseUrl && hasSecret && headersValidation.ok;
+  const canProbe = !connectionLocked && hasBaseUrl && hasSecret && headersValidation.ok;
   const canSubmit = Boolean(
     name.trim()
     && hasBaseUrl
@@ -264,6 +267,8 @@ export function CredentialConfigEditor({
               type="button"
               className="provider-segmented-btn"
               aria-pressed={activeMode.value === item.value}
+              disabled={item.value === "gateway" && gatewayBlocked}
+              aria-describedby={item.value === "gateway" && gatewayBlocked ? "provider-route-hint" : undefined}
               onClick={() => onProviderChange(item.value)}
             >
               <span>{item.label}</span>
@@ -288,6 +293,8 @@ export function CredentialConfigEditor({
           </span>
           <input
             value={baseUrl}
+            disabled={connectionLocked}
+            aria-describedby={connectionLocked ? "provider-route-hint" : undefined}
             onChange={(e) => onBaseUrlChange(e.target.value)}
             onBlur={() => {
               const normalized = normalizeProviderBaseUrl(baseUrl);
@@ -298,6 +305,11 @@ export function CredentialConfigEditor({
             aria-label="Provider Base URL"
             spellCheck={false}
           />
+          {connectionLocked && (
+            <span id="provider-route-hint" className="provider-field-hint">
+              {gatewayBlocked ? "请用原生配置编辑地址和请求头，缺少连接地址时无法切换到统一网关。" : "路由不明确，请在原生配置中修改地址和请求头。"}
+            </span>
+          )}
         </label>
 
         <div className="provider-field">
@@ -316,7 +328,7 @@ export function CredentialConfigEditor({
                 autoComplete="off"
                 placeholder={mode === "edit" ? "已加密保存（留空保持不变）" : activeMode.secretPlaceholder}
                 aria-label="Provider API Key"
-                aria-describedby={mode === "edit" && !hasSecret ? "provider-preview-hint" : undefined}
+                aria-describedby={mode === "edit" && !hasSecret && !connectionLocked ? "provider-preview-hint" : undefined}
               />
               <button
                 type="button"
@@ -337,7 +349,7 @@ export function CredentialConfigEditor({
               <span>{probing ? "探测中…" : "连接并拉取模型"}</span>
             </button>
           </div>
-          {mode === "edit" && !hasSecret && (
+          {mode === "edit" && !hasSecret && !connectionLocked && (
             <span id="provider-preview-hint" className="provider-field-hint">预览需重新填写密钥，直接保存可留空。</span>
           )}
         </div>
@@ -631,6 +643,8 @@ export function CredentialConfigEditor({
             <span className="provider-field-label">自定义请求头 JSON（可选）</span>
             <textarea
               value={customHeadersJson}
+              disabled={connectionLocked}
+              aria-describedby={connectionLocked ? "provider-route-hint" : undefined}
               onChange={(e) => onCustomHeadersJsonChange(e.target.value)}
               rows={3}
               className="theme-input-surface provider-input provider-input-mono"

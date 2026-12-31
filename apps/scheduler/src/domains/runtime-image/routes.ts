@@ -45,6 +45,9 @@ import { runRuntimeImageContractSelftest } from "../../runtime-image-contract-se
 import { reconcileRuntimeImagesOnNodes } from "../../runtime-image-reconcile.js";
 import { advancePlanTaskAfterTerminalJob, lockCanvasForConvergence } from "../../core.js";
 
+// 公开扫描记录不包含准入进程的租约令牌和内部时钟。
+const scanColumns = sql`id, runtime_image_version_id, status, worker_id, attempts, result_json, error, created_at, started_at, finished_at`;
+
 const RuntimeImageImportBody = z.object({
   image_key: z.string().regex(/^[a-z][a-z0-9-]{1,62}$/),
   name: z.string().trim().min(1).max(120),
@@ -639,7 +642,7 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
     const versions = await sql`
       SELECT v.*,
              COALESCE((SELECT jsonb_agg(to_jsonb(s) ORDER BY s.created_at DESC)
-                       FROM runtime_image_scans s WHERE s.runtime_image_version_id = v.id), '[]'::jsonb) AS scans
+                       FROM (SELECT ${scanColumns} FROM runtime_image_scans WHERE runtime_image_version_id = v.id) s), '[]'::jsonb) AS scans
       FROM runtime_image_versions v WHERE v.runtime_image_id = ${id}
       ORDER BY v.promoted_at DESC NULLS LAST, v.created_at DESC`;
     return { image, versions };
@@ -885,7 +888,7 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
             result_json: body.registry_credential_id
               ? { registry_credential_id: body.registry_credential_id } as never
               : {} as never,
-          } as never)} RETURNING *`;
+          } as never)} RETURNING ${scanColumns}`;
         return { image, version, scan };
       });
       await audit(req, {
@@ -922,7 +925,7 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
       WHERE id = ${id} AND trust_status <> 'revoked' RETURNING id`;
     if (!version) return reply.code(404).send({ error: "version not found or revoked" });
     const [scan] = await sql`
-      INSERT INTO runtime_image_scans (runtime_image_version_id) VALUES (${id}) RETURNING *`;
+      INSERT INTO runtime_image_scans (runtime_image_version_id) VALUES (${id}) RETURNING ${scanColumns}`;
     await audit(req, { action: "runtime_image.rescan", resourceType: "runtime_image_version", resourceId: id });
     return reply.code(202).send(scan);
   });

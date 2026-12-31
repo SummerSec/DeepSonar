@@ -24,7 +24,7 @@ import {
   resolveAgentSnapshotForJob,
 } from "../../core.js";
 import { sql } from "../../db.js";
-import { asSqlExecutor } from "../../db-types.js";
+import { asSqlExecutor, type SqlExecutor } from "../../db-types.js";
 import { ControlInputError } from "../../control-input.js";
 import { runner } from "../../runtime.js";
 import { recoverCancelledDerivedJob } from "../job-control/recovery.js";
@@ -141,26 +141,38 @@ const TriggerTaskBody = z.object({
   content: z.string().trim().min(1).max(20_000).optional(),
   data: z.record(z.string(), z.unknown()).default({}),
 });
-/** 清空任务画布上的运行数据（jobs / findings / 图节点等），保留 canvas 行本身。 */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-/**
- * #904 review: every knowledge/governance row that references a canvas's jobs decides the
- * delete. `project_knowledge_usages` is deliberately absent — it records which knowledge a
- * run pulled, not evidence about the work performed, so it is cleaned with the task.
- */
-/** Raised inside the delete transaction so the whole attempt rolls back as one unit. */
-class TaskDeleteRefused extends Error {
-  constructor(readonly reason: "canvas_not_found" | "retained", readonly retained: Record<string, number>) {
-    super(`task delete refused: ${reason}`);
-  }
-}
 
-async function canvasKnowledgeRetention(tx: any, canvasId: string): Promise<Record<string, number>> {
-  const [row] = await tx`
-    WITH canvas_jobs AS (SELECT id FROM jobs WHERE canvas_id = ${canvasId})
+/** 只读预检不加锁。两条写路径均已依次锁住调度与画布。 */
+async function canvasKnowledgeRetention(tx: SqlExecutor, canvasId: string, action: "availability" | "retry" | "delete") {
+  if (action !== "availability") {
+    await lockCanvasContinuationBudgets(asSqlExecutor(tx), canvasId);
+    // 预算根先于成员。升级行锁，等已持有外键 KEY SHARE 的写入提交，再用下一条语句的新快照计数。
+    await tx`SELECT id FROM jobs WHERE canvas_id = ${canvasId} ORDER BY id FOR UPDATE`;
+    await tx`SELECT f.id FROM findings f JOIN jobs j ON j.id = f.job_id
+      WHERE j.canvas_id = ${canvasId} ORDER BY f.id FOR UPDATE OF f`;
+  }
+  const [row] = await tx<Record<string, number>[]>`
+    WITH canvas_jobs AS (SELECT id FROM jobs WHERE canvas_id = ${canvasId}),
+         canvas_findings AS (SELECT id FROM findings WHERE job_id IN (SELECT id FROM canvas_jobs))
     SELECT
+      (SELECT count(*)::int FROM project_finding_quality_observations
+        WHERE subject_finding_id IN (SELECT id FROM canvas_findings)) AS quality_observations,
+      (SELECT count(*)::int FROM findings
+        WHERE duplicate_of IN (SELECT id FROM canvas_findings)
+          AND job_id NOT IN (SELECT id FROM canvas_jobs)) AS external_duplicates,
+      (SELECT count(*)::int FROM jobs
+        WHERE canvas_id IS DISTINCT FROM ${canvasId}
+          AND (parent_job_id IN (SELECT id FROM canvas_jobs) OR budget_owner_job_id IN (SELECT id FROM canvas_jobs)
+            OR budget_execution_job_id IN (SELECT id FROM canvas_jobs))) AS external_jobs,
+      (SELECT count(*)::int FROM task_reports WHERE canvas_id <> ${canvasId}
+        AND report_job_id IN (SELECT id FROM canvas_jobs)) AS external_reports,
+      CASE WHEN ${action === "delete"} THEN (SELECT count(*)::int FROM (
+        SELECT id FROM canvas_workspace_snapshots WHERE canvas_id = ${canvasId}
+        UNION SELECT snapshot_id FROM job_workspace_snapshots WHERE canvas_id = ${canvasId}
+      ) snapshots) ELSE 0 END AS workspace_snapshots,
       (SELECT count(*)::int FROM job_continuations WHERE source_job_id IN (SELECT id FROM canvas_jobs)
-        OR target_job_id IN (SELECT id FROM canvas_jobs)) AS continuation_budget_chain,
+        OR target_job_id IN (SELECT id FROM canvas_jobs)
+        OR budget_owner_job_id IN (SELECT id FROM canvas_jobs)) AS continuation_budget_chain,
       (SELECT count(*)::int FROM project_knowledge_work w
         WHERE w.canvas_id = ${canvasId}
            OR w.origin_job_id IN (SELECT id FROM canvas_jobs)
@@ -183,15 +195,17 @@ async function canvasKnowledgeRetention(tx: any, canvasId: string): Promise<Reco
            )) AS receipts,
       (SELECT count(*)::int FROM device_leases l
         WHERE l.job_id IN (SELECT id FROM canvas_jobs)) AS device_leases`;
-  const retained: Record<string, number> = {};
-  for (const [key, value] of Object.entries((row ?? {}) as Record<string, unknown>)) {
-    const count = Number(value ?? 0);
-    if (count > 0) retained[key] = count;
-  }
-  return retained;
+  const retained = Object.fromEntries(Object.entries(row).filter(([, count]) => count > 0));
+  const verdict = classifyRetryRetention(retained);
+  if (!verdict.blocked) return null;
+  return {
+    error_code: verdict.code, retained, retained_kinds: verdict.kinds, retained_reason: verdict.reason,
+    ...retryRetentionGuidance(verdict, action === "delete" ? "delete" : "retry"),
+  };
 }
 
-async function wipeCanvasRuntimeData(tx: any, canvasId: string): Promise<void> {
+/** 清空运行数据，保留画布和仍受工作区生命周期管理的快照。 */
+async function wipeCanvasRuntimeData(tx: SqlExecutor, canvasId: string): Promise<void> {
   // #1579: 覆盖前沿属于当前画布运行态视图；在清除节点与 Job 前同事务清空，避免旧状态失去引用后残留在重跑视图中。
   await tx`DELETE FROM canvas_coverage_items WHERE canvas_id = ${canvasId}`;
   await tx`UPDATE canvas_nodes SET job_id = NULL WHERE canvas_id = ${canvasId}`;
@@ -1337,11 +1351,8 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       const active = await tx`SELECT 1 FROM jobs WHERE canvas_id=${canvasId}
         AND status IN ('pending','claimed','provisioning','running','waiting_human') LIMIT 1`;
       if (active.length) return { allowed: false, error_code: "TASK_HAS_ACTIVE_JOBS", error: "任务仍有活动执行，请先结束活动执行。" };
-      const retained = await canvasKnowledgeRetention(tx, canvasId);
-      const verdict = classifyRetryRetention(retained);
-      if (!verdict.blocked) return { allowed: true };
-      return { allowed: false, error_code: verdict.code, ...retryRetentionGuidance(verdict), retained,
-        retained_kinds: verdict.kinds, retained_reason: verdict.reason };
+      const conflict = await canvasKnowledgeRetention(tx, canvasId, "availability");
+      return conflict ? { allowed: false, ...conflict } : { allowed: true };
     });
     if (!result) return reply.code(404).send({ error: "canvas not found" });
     return result;
@@ -1405,13 +1416,8 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         LIMIT 1`;
       if (activeInside.length > 0) return { job: null, reason: "active" as const };
 
-      // #904 review: retry wipes the same runtime data, so it must honour the same
-      // retention decision — otherwise a task with knowledge evidence fails later on a
-      // foreign key instead of being refused with a stable reason.
-      const retryRetained = await canvasKnowledgeRetention(tx, canvasId);
-      if (Object.keys(retryRetained).length > 0) {
-        return { job: null, reason: "retained" as const, retained: retryRetained };
-      }
+      const conflict = await canvasKnowledgeRetention(tx, canvasId, "retry");
+      if (conflict) return { job: null, reason: "retained" as const, conflict };
 
       // Resolve and validate against the locked canvas target before deleting
       // any retry state or inserting the new Hub Job. A compose retry is a new
@@ -1559,20 +1565,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       if (retryResult.reason === "active") {
         return reply.code(409).send({ error: "该任务仍有活动 Job，请先取消后再重试" });
       }
-      if (retryResult.reason === "retained") {
-        // #1236：设备租约历史与知识/治理记录是两种不同的阻塞，给不同错误码与可行动引导。
-        const verdict = classifyRetryRetention(retryResult.retained ?? {});
-        const guidance = verdict.blocked
-          ? retryRetentionGuidance(verdict)
-          : { error: "task records must be retained", next_action: "请先确认这些记录的去向。" };
-        return reply.code(409).send({
-          error: guidance.error,
-          error_code: "TASK_DELETE_KNOWLEDGE_RETAINED",
-          retained: retryResult.retained ?? {},
-          ...(verdict.blocked ? { retained_kinds: verdict.kinds, retained_reason: verdict.reason } : {}),
-          next_action: guidance.next_action,
-        });
-      }
+      if (retryResult.reason === "retained") return reply.code(409).send(retryResult.conflict);
       return reply.code(404).send({ error: "canvas not found" });
     }
     const job = retryResult.job;
@@ -1664,34 +1657,23 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     // order). The retention decision, the cancellations and the wipe share that boundary,
     // so a concurrent knowledge write can neither slip in between the check and the
     // delete, nor be cancelled before the task is known to be deletable.
-    let cancelled: JobLifecycleRow[] = [];
-    let retained: Record<string, number> = {};
-    try {
-      await sql.begin(async (tx) => {
-        await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
-        const [locked] = await tx`SELECT id FROM canvases WHERE id = ${canvasId} FOR UPDATE`;
-        if (!locked) throw new TaskDeleteRefused("canvas_not_found", {});
-        await lockCanvasContinuationBudgets(asSqlExecutor(tx), canvasId);
-        retained = await canvasKnowledgeRetention(tx, canvasId);
-        if (Object.keys(retained).length > 0) throw new TaskDeleteRefused("retained", retained);
-        cancelled = await cancelCanvasJobsInTransaction(tx, canvasId);
-        // 删除画布会清空来源外键，须在清空前按原引用锁定候选。
-        const oldArtifacts = await lockPurgeableCanvasArtifacts(tx, canvasId);
-        await wipeCanvasRuntimeData(tx, canvasId);
-        await tx`DELETE FROM canvases WHERE id = ${canvasId}`;
-        if (oldArtifacts.length) await tx`DELETE FROM shared_assets WHERE id = ANY(${oldArtifacts}::uuid[])`;
-      });
-    } catch (error) {
-      if (!(error instanceof TaskDeleteRefused)) throw error;
-      if (error.reason === "canvas_not_found") return reply.code(404).send({ error: "canvas not found" });
-      return reply.code(409).send({
-        error: "task records must be retained",
-        error_code: "TASK_DELETE_KNOWLEDGE_RETAINED",
-        retained: error.retained,
-        next_action:
-          "该任务的 Job 留下了不可删除的治理/审计记录（知识工作、版本、提案、评估、回执或设备租约历史），硬删除会销毁证据；本次未取消任何 Job、未删除任何数据。请改用归档，或先确认这些记录的去向。",
-      });
-    }
+    const result = await sql.begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
+      const [locked] = await tx`SELECT id FROM canvases WHERE id = ${canvasId} FOR UPDATE`;
+      if (!locked) return null;
+      const conflict = await canvasKnowledgeRetention(tx, canvasId, "delete");
+      if (conflict) return { conflict };
+      const cancelled = await cancelCanvasJobsInTransaction(tx, canvasId);
+      // 删除画布会清空来源外键，须在清空前按原引用锁定候选。
+      const oldArtifacts = await lockPurgeableCanvasArtifacts(tx, canvasId);
+      await wipeCanvasRuntimeData(tx, canvasId);
+      await tx`DELETE FROM canvases WHERE id = ${canvasId}`;
+      if (oldArtifacts.length) await tx`DELETE FROM shared_assets WHERE id = ANY(${oldArtifacts}::uuid[])`;
+      return { cancelled };
+    });
+    if (!result) return reply.code(404).send({ error: "canvas not found" });
+    if (result.conflict) return reply.code(409).send(result.conflict);
+    const { cancelled } = result;
 
     // Committed: the task is gone, so its runners, tokens and leases must go too. Each step
     // is best effort — the rows are already deleted and a teardown failure must not turn a

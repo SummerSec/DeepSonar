@@ -7,7 +7,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { hostname } from "node:os";
-import { workerReleaseIdentity } from "./worker-register-contract.mjs";
+import { workerLabels, workerReleaseIdentity } from "./worker-register-contract.mjs";
 
 const identity = workerReleaseIdentity(process.env);
 
@@ -85,6 +85,7 @@ async function heartbeat(token) {
     node_id: nodeId,
     opensandbox_api_key: apiKey,
     capacity,
+    labels: await workerLabels(process.env),
   });
   if (result.status !== "online") await register(token);
 }
@@ -96,7 +97,7 @@ async function register(existingNodeToken) {
     protocol,
     opensandbox_api_key: apiKey,
     capacity,
-    labels: { kind: "remote" },
+    labels: await workerLabels(process.env),
   }, existingNodeToken ? { "x-deepsonar-worker-node-token": existingNodeToken } : {});
   const nodeToken = registered.node_token;
   if (!nodeToken) throw new Error("register did not return node_token");

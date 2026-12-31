@@ -154,7 +154,7 @@ export async function refreshOpenSandboxServerStatus(
       try {
         const now = Date.now();
         const staleAfterMs = workerStaleAfterMs();
-        const ready = (await listWorkerNodes()).filter((node) => workerIsDispatchable(node, now, staleAfterMs));
+        const ready = (await listWorkerNodes()).filter((node) => workerIsDispatchable(node, now, staleAfterMs, "isolated"));
         const remotes = ready.filter((node) => node.kind === "remote");
         if (remotes.length > 0) {
           current = {

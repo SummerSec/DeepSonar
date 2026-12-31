@@ -71,6 +71,25 @@ export function HumanMessageComposer({
     if (targetKind === "job" && waitingJob) setReplyPurposes((cur) => (cur.job ? cur : { ...cur, job: true }));
     if (targetKind === "hub" && waitingHub) setReplyPurposes((cur) => (cur.hub ? cur : { ...cur, hub: true }));
   }, [targetKind, waitingHub, waitingJob]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey
+      ) return;
+      if (document.querySelector('[role="alertdialog"]')) return;
+      event.preventDefault();
+      if (!busy) onClose();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [busy, onClose]);
   const activeWaiting = targetKind === "job" ? Boolean(waitingJob) : targetKind === "hub" ? waitingHub : false;
   const activeReplyPurpose = targetKind === "job" ? replyPurposes.job : targetKind === "hub" ? replyPurposes.hub : false;
   const activeRequestJobId = targetKind === "job" && waitingJob ? jobId : targetKind === "hub" && waitingHubJob ? waitingHubJob.id : null;

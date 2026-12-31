@@ -275,6 +275,10 @@ export function MotionDrawerShell({
       ) return;
       // ConfirmDialog is portaled; let it handle Escape before closing this drawer.
       if (document.querySelector('[role="alertdialog"]')) return;
+      const targetDialog = typeof Element !== "undefined" && event.target instanceof Element
+        ? event.target.closest('[role="dialog"][aria-modal="true"]')
+        : null;
+      if (targetDialog && dialogRef.current && targetDialog !== dialogRef.current) return;
       const openDialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
       const topmost = openDialogs[openDialogs.length - 1];
       if (dialogRef.current && topmost && topmost !== dialogRef.current) return;

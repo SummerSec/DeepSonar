@@ -382,6 +382,7 @@ export const config = {
       cpu: int("DEEPSONAR_WORKER_CPU", 8),
       endpointAllowCidrs: csv("DEEPSONAR_WORKER_ENDPOINT_CIDRS"),
       endpointAllowHosts: csv("DEEPSONAR_WORKER_ENDPOINT_HOSTS"),
+      gateways: csv("DEEPSONAR_WORKER_GATEWAYS").values,
       registerLimitPerWindow: boundedInt(
         "DEEPSONAR_WORKER_REGISTER_LIMIT",
         10,

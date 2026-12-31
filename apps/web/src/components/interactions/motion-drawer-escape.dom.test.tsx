@@ -16,9 +16,11 @@ function setupDom() {
   const replacements = {
     window: dom.window,
     document: dom.window.document,
+    Element: dom.window.Element,
     HTMLElement: dom.window.HTMLElement,
     Node: dom.window.Node,
     KeyboardEvent: dom.window.KeyboardEvent,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
     IS_REACT_ACT_ENVIRONMENT: true,
   };
   const saved = new Map(Object.keys(replacements).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -448,4 +450,77 @@ test("SurfaceTreeView Escape listener yields to dialogs, alertdialogs, listboxes
   assert.match(source, /event\.isComposing \|\|\s*event\.keyCode === 229/);
   assert.match(source, /event\.ctrlKey \|\|\s*event\.metaKey \|\|\s*event\.altKey \|\|\s*event\.shiftKey/);
   assert.match(source, /document\.querySelector\('\[role="dialog"\], \[role="alertdialog"\], \[role="listbox"\]'\)/);
+});
+
+test("Escape in HumanMessageComposer textarea closes composer first, then portaled MotionDrawerShell", async () => {
+  const env = setupDom();
+  const { createRoot } = await import("react-dom/client");
+  const { createPortal } = await import("react-dom");
+  const { HumanMessageComposer } = await import("../../HumanMessageComposer");
+  const root = createRoot(env.dom.window.document.getElementById("root")!);
+  let composerClosed = 0;
+  let drawerClosed = 0;
+
+  function StackedHarness() {
+    const [composerOpen, setComposerOpen] = useState(true);
+    const [drawerOpen, setDrawerOpen] = useState(true);
+    return (
+      <>
+        {drawerOpen && createPortal(
+          <MotionDrawerShell
+            aria-label="运行详情"
+            onClose={() => {
+              drawerClosed += 1;
+              setDrawerOpen(false);
+            }}
+          >
+            <div>底层详情</div>
+          </MotionDrawerShell>,
+          env.dom.window.document.body,
+        )}
+        {composerOpen && (
+          <HumanMessageComposer
+            canvasId="canvas-esc"
+            projectId="proj-esc"
+            selectedNode={null}
+            onClose={() => {
+              composerClosed += 1;
+              setComposerOpen(false);
+            }}
+            onSent={() => {}}
+          />
+        )}
+      </>
+    );
+  }
+
+  try {
+    await act(async () => {
+      root.render(
+        <ConfirmDialogProvider>
+          <StackedHarness />
+        </ConfirmDialogProvider>,
+      );
+    });
+    const textarea = env.dom.window.document.querySelector("textarea");
+    assert.ok(textarea, "HumanMessageComposer should render a textarea");
+
+    let firstEvent: KeyboardEvent | null = null;
+    await act(async () => {
+      firstEvent = dispatchEscape(env.dom, textarea);
+    });
+    assert.equal(firstEvent!.defaultPrevented, true);
+    assert.equal(composerClosed, 1, "first Escape must close HumanMessageComposer");
+    assert.equal(drawerClosed, 0, "first Escape must not close underlying portaled drawer");
+
+    let secondEvent: KeyboardEvent | null = null;
+    await act(async () => {
+      secondEvent = dispatchEscape(env.dom);
+    });
+    assert.equal(secondEvent!.defaultPrevented, true);
+    assert.equal(drawerClosed, 1, "second Escape must close underlying MotionDrawerShell");
+  } finally {
+    await act(async () => root.unmount());
+    env.restore();
+  }
 });

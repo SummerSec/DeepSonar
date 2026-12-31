@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { fakeClient, fakeSession } from "./opensandbox-session.fixture.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -32,86 +34,11 @@ import {
   sharedAssetsPublishedSubtreeProbeCommand,
   type GatewayHostsInjectResult,
   type OpenSandboxClient,
-  type OpenSandboxCreateInput,
-  type OpenSandboxRunOptions,
   type OpenSandboxSession,
 } from "./opensandbox.js";
 import { RUNTIME_MANUAL_CONTRACT, RUNTIME_MANUAL_INDEX_PATH, RuntimeImageContractError } from "./runtime-shared.js";
 import { OnDemandVolumeAdmissionError, SHARED_ASSETS_PUBLISHED_SUBDIR } from "./shared-assets-on-demand-volume.js";
 import { isManagedRuntimeResource } from "./opensandbox-version.js";
-
-function fakeSession(id = "sbx-1"): OpenSandboxSession & {
-  commands: string[];
-  runs: Array<{ command: string; options?: OpenSandboxRunOptions }>;
-  files: Array<{ path: string; bytes: number }>;
-} {
-  const commands: string[] = [];
-  const runs: Array<{ command: string; options?: OpenSandboxRunOptions }> = [];
-  const files: Array<{ path: string; bytes: number }> = [];
-  return {
-    id,
-    commands,
-    runs,
-    files,
-    async run(command, options) {
-      commands.push(command);
-      runs.push({ command, options });
-      if (command.includes(">>") && command.includes("/etc/hosts") && !isGatewayHostsRootRun(options)) {
-        return { exitCode: 1, stdout: "", stderr: "Permission denied" };
-      }
-      if (command.includes("tool-manifest.json") && command.includes("cat ")) {
-        return { exitCode: 0, stdout: JSON.stringify({ contract: "deepsonar.runtime/v1" }), stderr: "" };
-      }
-      if (command.includes("sha256sum")) return { exitCode: 0, stdout: "aa".repeat(32), stderr: "" };
-      if (command === "true") return { exitCode: 0, stdout: "", stderr: "" };
-      if (command.includes("getent hosts") || (command.includes("grep -F") && command.includes("/etc/hosts") && !command.includes(">>"))) {
-        return { exitCode: 0, stdout: "172.19.0.9\tdeepsonar-gateway-proxy\n", stderr: "" };
-      }
-      return { exitCode: 0, stdout: "", stderr: "" };
-    },
-    async runAsync(command) {
-      commands.push(command);
-      return {
-        async write() {},
-        async closeStdin() {},
-        async kill() {},
-        async resize() {},
-        async *[Symbol.asyncIterator]() {},
-      };
-    },
-    async writeFile(destPath, content) {
-      files.push({ path: destPath, bytes: typeof content === "string" ? Buffer.byteLength(content) : content.byteLength });
-    },
-    async readFile() {
-      return Buffer.from("ok");
-    },
-    async getState() {
-      return "Running";
-    },
-    async kill() {},
-    async close() {},
-  };
-}
-
-function fakeClient(session = fakeSession()): OpenSandboxClient & { created: OpenSandboxCreateInput[]; listed: number; session: ReturnType<typeof fakeSession> } {
-  const created: OpenSandboxCreateInput[] = [];
-  return {
-    session,
-    created,
-    listed: 0,
-    async create(input) {
-      created.push(input);
-      return session;
-    },
-    async connect(id) {
-      return id === session.id ? session : undefined;
-    },
-    async list() {
-      this.listed += 1;
-      return [{ resourceId: session.id, jobId: "11111111-1111-4111-8111-111111111111", attemptId: "22222222-2222-4222-8222-222222222222", state: "Running" }];
-    },
-  };
-}
 
 const limits = { cpu: 2, memoryMiB: 2048, pidsLimit: 512, capDropAll: true, noNewPrivileges: true };
 
@@ -502,6 +429,51 @@ function assertRootGatewayHostsBind(
   )), false);
   assertGuestGatewayResolve(session, bind.hostname);
 }
+
+test("远端网关只探测 DNS 唯一匹配的固定地址，拒绝错误状态和响应", async t => {
+  const expected = "10.42.0.19";
+  const other = "10.42.0.20";
+  for (const [name, ips, status, body, allowed, requests] of [
+    ["唯一地址匹配", [expected], 200, "ok", true, 1],
+    ["同一地址去重后匹配", [expected, expected], 200, "ok", true, 1],
+    ["多地址", [expected, other], 200, "ok", false, 0],
+    ["错误地址", [other], 200, "ok", false, 0],
+    ["无地址", [], 200, "ok", false, 0],
+    ["健康状态错误", [expected], 503, "ok", false, 1],
+    ["健康响应错误", [expected], 200, "unexpected", false, 1],
+  ] as const) {
+    await t.test(name, async () => {
+      const session = fakeSession();
+      session.remoteGatewayIp = expected;
+      const run = session.run;
+      const urls: string[] = [];
+      session.run = async (command, options) => {
+        if (!command.includes("/_deepsonar_health")) return run(command, options);
+        // 执行生产来宾脚本，只替换子进程中的 DNS 和 HTTP 传输；记录拒绝前发出的每个请求。
+        const preload = `
+          import dns from "node:dns";
+          dns.promises.lookup = async () => ${JSON.stringify(ips.map(address => ({ address })))};
+          globalThis.fetch = async url => {
+            console.error(url);
+            return new Response(${JSON.stringify(body)}, { status: ${status} });
+          };`;
+        const result = spawnSync("sh", ["-c", command], {
+          encoding: "utf8", timeout: 5000,
+          env: { PATH: process.env.PATH, NODE_OPTIONS: `--import=data:text/javascript;base64,${Buffer.from(preload).toString("base64")}` },
+        });
+        assert.ifError(result.error);
+        urls.push(...result.stderr.trim().split("\n").filter(Boolean));
+        return { exitCode: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
+      };
+      const runner = new OpenSandboxRunner(fakeClient(session));
+      const created = runner.provision({ jobId: "job", attemptId: "attempt", image: "fixture", network: "restricted",
+        gatewayUpstreamUrl: "http://scheduler:3100/gateway", limits });
+      if (allowed) await created;
+      else await assert.rejects(created, GatewayHostsBindError);
+      assert.deepEqual(urls, requests ? [`http://${expected}:3100/_deepsonar_health`] : []);
+    });
+  }
+});
 
 test("OpenSandbox restricted provision binds the Gateway hostname via docker exec, not execd", async () => {
   const client = fakeClient();

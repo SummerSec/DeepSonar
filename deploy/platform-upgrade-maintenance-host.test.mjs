@@ -138,23 +138,20 @@ test('unsettled long job or unknown effect preserves old containers and LOGIN id
 // #845 defect 4: image admission can leave rows stuck in claimed/running after its
 // worker dies. Blocking every step on them makes any maintenance upgrade impossible
 // (48 rows were stuck for weeks on a real host).
-import {scanBlockMessage} from './platform-upgrade-maintenance-host.mjs';
+import {scanBlockMessage, unsettledScansSql} from './platform-upgrade-maintenance-host.mjs';
 import {readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 
-test('stale admission scans no longer block an upgrade, active ones still do', () => {
-  assert.equal(scanBlockMessage({active: 0, stale: 48}, 10), null, 'stale rows are not live claim holders');
-  assert.match(scanBlockMessage({active: 1, stale: 48}, 10), /1 active, 48 stale beyond 10m/);
-  assert.match(scanBlockMessage({active: 3, stale: 0}, 10), /3 active, 0 stale/);
+test('#2049 只有已过期租约可放行，有活跃扫描时同时报告两类数量', () => {
+  assert.equal(scanBlockMessage({active: 0, stale: 48}), null);
+  assert.match(scanBlockMessage({active: 1, stale: 48}), /1 active, 48 stale/);
+  assert.match(scanBlockMessage({active: 3, stale: 0}), /3 active, 0 stale/);
 });
 
-test('the scan gate keys on started_at within a lease window and reports both counts', () => {
-  const source = readFileSync(`${fileURLToPath(new URL('..', import.meta.url))}deploy/platform-upgrade-maintenance-host.mjs`, 'utf8');
-  assert.match(source, /coalesce\(started_at, created_at\)/u, 'a never-started scan must still expire via created_at');
-  assert.match(source, /count\(\*\) FILTER \(WHERE/u, 'active and stale counts must come from one query');
-  assert.match(source, /scanLeaseMinutes = Number\.isSafeInteger\(options\.scanLeaseMinutes\)/u, 'the lease window must be configurable for tests');
-  assert.doesNotMatch(source, /SELECT count\(\*\)::int FROM runtime_image_scans WHERE status IN \('claimed','running'\)"/u,
-    'the unfiltered count-only gate must be gone');
+test('#2049 排空查询只按租约区分，缺少租约证明时保持阻断', () => {
+  assert.match(unsettledScansSql, /lease_expires_at IS NULL OR lease_expires_at > now\(\)/);
+  assert.match(unsettledScansSql, /lease_expires_at <= now\(\)/);
+  assert.doesNotMatch(unsettledScansSql, /started_at|created_at|interval/);
 });
 
 // #842 P1 (self-review): a journal written before channel resolution existed has a
