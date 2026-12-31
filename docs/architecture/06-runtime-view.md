@@ -423,7 +423,7 @@ Gateway `503` 仅在内核明确证明请求尚未启动时可降级；`unknown`
 
 ### 自动清理归属与共享资产只读探针（#307 评审补齐）
 
-- **沙箱与 Docker 卷归属核验**：双 canonical UUID 标签仅用于定位资源，不能证明资源属于当前部署。扫描沙箱清理须以本库 Job/Attempt 及已记录 sandbox 绑定核验归属，缺失、冲突或查询失败时不删除。Docker 卷创建前由 Scheduler 记录含 `jobId` 与 `generation` 的分配回执（`shared_assets.allocate_docker_volume`），扫描时按卷标签回执编号查本库 `audit_logs` 主键核对写入方、操作、`jobId` 与 `generation`：
+- **沙箱与独占卷归属核验**：双 canonical UUID 标签仅用于定位资源，不能证明资源属于当前部署。扫描沙箱清理须以本库 Job/Attempt 及已记录 sandbox 绑定核验归属，缺失、冲突或查询失败时不删除。每作业 Docker 卷或 Kubernetes PVC 确认需要分配后、创建前由 Scheduler 记录含 `jobId` 与 `generation` 的分配回执（`shared_assets.allocate_docker_volume`）。Kubernetes 将编号写入 PVC 和播种 Pod，准备结果、按需交付、对账、删除均核对该编号。扫描时按卷标签回执编号查本库 `audit_logs` 主键核对写入方、操作、`jobId` 与 `generation`：
   - 新分配带回执卷在 Job 行已删除时可自动回收精确卷；错配或伪造回执触发 `unknown_owner` 冲突拒绝并计入 `deepsonar_cleanup_skipped_volumes`；
   - 缺少本库回执的历史存量卷（如 #1489 既有旧卷）在 Job 不存在时永久保留、绝不自动删除（需人工核对后手动清理），独立计入 `deepsonar_cleanup_untracked_volumes` 而不刷冲突告警；Job 仍在库中的无回执卷按本库 Job 生命周期核验；
   - 前提为单个 Docker daemon 由单一数据库谱系独占管理；与原库共享 daemon 的克隆/恢复库未额外绑定安装/宿主作用域前，禁止共享 daemon 自动回收。

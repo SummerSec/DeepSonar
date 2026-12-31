@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { parse } from "yaml";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import postgres from "postgres";
@@ -66,7 +68,7 @@ if (!testDatabaseUrl) {
       const { config } = await import("./config.js");
       const recovery = await import("./domains/job-attempt/recovery.js");
       const { renewCurrentAttemptLease } = await import("./attempt-lease.js");
-      const { claimPendingJobs, lockCurrentProvisioningAttempt, retryProvisioningJob } = await import("./dispatcher.js");
+      const { jobVolumeAllocation, claimPendingJobs, lockCurrentProvisioningAttempt, retryProvisioningJob } = await import("./dispatcher.js");
       const { recordProvisionFailureEvidence } = await import("./provision-failure-evidence.js");
       const { acquireSharedAssetPreparation, cleanupSharedAssetsForJob, cleanupSandboxResourceForJob,
         recordDockerVolumeAllocation, cleanupScannedSharedAssetsForJob, SharedAssetLifecycleConflictError } = await import("./shared-asset-lifecycle.js");
@@ -130,6 +132,59 @@ if (!testDatabaseUrl) {
       await migrate();
       await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'shared-asset serialization integration')`;
       await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasId}, ${projectId}, 'shared-asset serialization')`;
+
+      await t.test("#2160 调度器按需分配 PVC，回执贯穿清单、交付核验和孤儿扫描", async () => {
+        const { KubernetesSharedAssetsVolumeManager, DEFAULT_SHARED_ASSETS_HELPER_IMAGE } = await import("@deepsonar/runtime-sandbox");
+        const { verifyRecordedVolumeAllocation } = await import("./shared-asset-lifecycle.js");
+        const { jobId, newAttempt } = await fixture();
+        const lease = await acquireSharedAssetPreparation({ jobId, attemptId: newAttempt, canvasId });
+        const volume = jobVolumeAllocation(jobId, newAttempt, randomUUID());
+        const label = "deepsonar.shared_assets.allocation_receipt";
+        const manifests: { kind: string; metadata: { name: string; labels: Record<string, string> } }[] = [];
+        let deleted = 0;
+        const manager = new KubernetesSharedAssetsVolumeManager({
+          helperImage: DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+          kubectl: async args => {
+            if (args[0] === "apply") manifests.push(parse(await readFile(args[2]!, "utf8")));
+            if (args[0] === "get" && args[1] === "storageclass") return JSON.stringify({ items: [{ metadata: { name: "local" } }] });
+            if (args[0] === "get" && args[1] === "pod") return JSON.stringify({ status: { phase: "Running" } });
+            if (args[0] === "get" && args[1] === "pvc") {
+              const pvc = manifests[0];
+              return JSON.stringify(args.includes("-l") ? { items: [pvc] } : pvc);
+            }
+            if (args[0] === "delete" && args[1] === "pvc") deleted++;
+            return "{}";
+          },
+        });
+        try {
+          const name = await manager.prepare({
+            ...volume, candidateCount: 1, onDemandEnabled: true, assertCurrent: lease.assertCurrent, files: [], catalog: {},
+          });
+          const receipt = volume.allocationReceipt;
+          assert.ok(receipt && name);
+          assert.deepEqual(manifests.map(m => [m.kind, m.metadata.labels[label]]), [["PersistentVolumeClaim", receipt], ["Pod", receipt]]);
+          const [entry] = await manager.listManaged();
+          assert.ok(entry);
+          assert.equal(entry.volumeName, name);
+          assert.equal(entry.allocationReceipt, receipt);
+          assert.equal(await verifyRecordedVolumeAllocation(entry), true);
+          manifests[0]!.metadata.labels[label] = "999999999";
+          const [changed] = await manager.listManaged();
+          assert.ok(changed);
+          assert.equal(await verifyRecordedVolumeAllocation(changed), false);
+          const result = await manager.reconcileOnDemand({
+            jobId, attemptId: newAttempt, generation: volume.generation, allocationReceipt: receipt,
+            versionId: randomUUID(), relativePath: "project/a.txt", expectedSha256: "a".repeat(64), expectedByteLength: 1,
+          });
+          assert.equal(result.status, "unknown");
+          assert.equal(result.reason, "volume_ownership_mismatch");
+          await assert.rejects(manager.removeForJob(jobId, volume.generation, lease.assertCurrent, receipt), /receipt changed/);
+          assert.equal(deleted, 0);
+          manifests[0]!.metadata.labels[label] = receipt;
+          await manager.removeForJob(jobId, volume.generation, lease.assertCurrent, receipt);
+          assert.equal(deleted, 1);
+        } finally { await lease.release(); }
+      });
 
       await t.test("#2147 CAS 准备租约、挂载和删除前复核均重置空闲窗口", async () => {
         const { runSharedAssetsCasVolumeGcPass } = await import("./shared-assets-cas-gc.js");

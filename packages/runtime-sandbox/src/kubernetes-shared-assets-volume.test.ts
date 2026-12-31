@@ -82,11 +82,16 @@ test("Kubernetes shared-assets manager skips empty PVC for candidate-free jobs a
     attemptId,
     generation,
     candidateCount: 0,
+    allocateVolume: async () => assert.fail("无候选时不得签发分配回执"),
     onDemandEnabled: true,
     files: [],
     catalog: { version: 2, assets: [] },
   });
   assert.equal(skipped, null);
+  await assert.rejects(manager.prepare({
+    jobId, attemptId, generation, candidateCount: 1, onDemandEnabled: true, files: [], catalog: {},
+    allocateVolume: async () => "0",
+  }), /invalid shared-assets allocation receipt/);
   assert.equal(calls.length, 0);
 
   const unsupported = new KubernetesSharedAssetsVolumeManager({

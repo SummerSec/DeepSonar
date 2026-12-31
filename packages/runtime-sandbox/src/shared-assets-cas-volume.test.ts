@@ -577,7 +577,7 @@ test("DockerSharedAssetsVolumeManager 可选接入 CAS：仅确定性只读集�
     let receipts = 0;
     const allocation = {
       reserveCasVolume: async (name: string) => { reserved.push(name); },
-      allocateDockerVolume: async () => { receipts++; return "42"; },
+      allocateVolume: async () => { receipts++; return "42"; },
     };
     const vol1 = await volumeManager.prepare({
       ...allocation,

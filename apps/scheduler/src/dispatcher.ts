@@ -755,12 +755,25 @@ async function retryContextWindowExceededJob(
   return Boolean(retried);
 }
 
+/** 只有运行时决定分配独占卷后，才为该作业和代次签发回执。 */
+export function jobVolumeAllocation(jobId: string, attemptId: string, generation: string) {
+  let receipt: string | undefined;
+  return {
+    jobId, attemptId, generation,
+    get allocationReceipt() { return receipt; },
+    async allocateVolume() {
+      receipt = await recordDockerVolumeAllocation(jobId, attemptId, generation);
+      return receipt;
+    },
+  };
+}
+
 async function runJob(jobId: string, attemptId: string, createProbe: CreateCircuitProbe | null = null) {
   let stopLease: (() => void) | null = null;
   let handle: { sandboxId: string } | null = null;
   let sharedAssetsVolumeName: string | null = null;
   let sharedAssetsGeneration: string | undefined;
-  let allocationReceipt: string | undefined;
+  let allocation: ReturnType<typeof jobVolumeAllocation> | undefined;
   let casScopeKey: string | undefined;
   let sharedAssetsPreparation: SharedAssetPreparationLease | null = null;
   let provisionEffectId: string | null = null;
@@ -886,6 +899,8 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       });
       const files = await materializeReservedInitialAssets(reservedInitial);
       sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
+      const volume = jobVolumeAllocation(jobId, attemptId, sharedAssetsGeneration);
+      allocation = volume;
       let casPreparation = false;
       let copyStarted = false;
       casScopeKey = job.finding_id
@@ -895,14 +910,10 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         sharedAssetsVolumeName = await runWithCopyMarkers({
           note: (phase) => noteCopyMarker(phase),
           run: (onProgress) => sharedAssetsVolumeManager.prepare({
-            jobId, attemptId: attemptId!, generation: sharedAssetsGeneration,
+            ...volume,
             reserveCasVolume: async name => {
               casPreparation = true;
               await sharedAssetsPreparation!.reserveCasVolume(name);
-            },
-            allocateDockerVolume: async () => {
-              allocationReceipt = await recordDockerVolumeAllocation(jobId, attemptId!, sharedAssetsGeneration!);
-              return allocationReceipt;
             },
             candidateCount: assetPlan.candidateCount, onDemandEnabled: assetPlan.onDemandEnabled,
             casScopeKey,
@@ -924,7 +935,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         });
         await settleFailedInitialSharedAssetsPreparation({
           db: sql, jobId, attemptId: attemptId!, volumeGeneration: sharedAssetsGeneration,
-          casPreparation, allocationReceipt, items: reservedInitial, copyStarted, prepareError, volumeManager: sharedAssetsVolumeManager,
+          casPreparation, allocationReceipt: volume.allocationReceipt, items: reservedInitial, copyStarted, prepareError, volumeManager: sharedAssetsVolumeManager,
         }).catch((err) => warnSwallowedError("dispatcher", "settle_failed_initial_shared_assets", err, { jobId, attemptId }));
         throw prepareError;
       }
@@ -982,7 +993,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
           attempt_id: attemptId,
           shared_assets_generation: sharedAssetsGeneration ?? null,
           shared_assets_volume_name: sharedAssetsVolumeName ?? null,
-          shared_assets_allocation_receipt: allocationReceipt ?? null,
+          shared_assets_allocation_receipt: allocation?.allocationReceipt ?? null,
         },
         intent: { image_ref: runtimeImage, network: useReal ? (allowEgress ? "egress" : "restricted") : "none" },
       });
@@ -1553,7 +1564,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       await revokeJobTokens(jobId, "dispatcher_cleanup").catch((err) => warnSwallowedError("dispatcher", "revoke_job_tokens", err, { jobId }));
       if (platformCapability) await revokeJobCapabilityTokens(jobId).catch((err) => warnSwallowedError("dispatcher", "revoke_job_capability_tokens", err, { jobId }));
       if (sharedAssetsVolumeName && !isSharedAssetsCasVolumeName(sharedAssetsVolumeName)) {
-        await sharedAssetsVolumeManager.removeForJob(jobId, sharedAssetsGeneration, assertCurrent, allocationReceipt);
+        await sharedAssetsVolumeManager.removeForJob(jobId, sharedAssetsGeneration, assertCurrent, allocation?.allocationReceipt);
       }
     }).catch((e) => {
       inc("deepsonar_shared_assets_cleanup_failed_total");
