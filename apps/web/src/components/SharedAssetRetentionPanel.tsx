@@ -154,7 +154,7 @@ function RetentionEditor({
               }}
               className="theme-input-surface ds-input w-20 py-1 text-[12px]" />
           </label>
-          <label className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text)]">
+          <label className="ds-check-label text-[12px] text-[var(--text)]">
             <input type="checkbox" checked={retention.purge} disabled={!retention.enabled || busy || sweepBusy}
               onChange={event => {
                 setRetentionDraft({ ...retention, purge: event.target.checked });
@@ -208,8 +208,10 @@ function RetentionEditor({
                 setNotice(savedPolicy.purge_enabled ? "已授权自动永久删除。" : "已保存保留策略，未授权永久删除。");
                 onRefresh();
               } catch {
-                setError({ message: "保存保留策略失败，请检查输入后重试。" });
-              } finally { setBusy(false); }
+                if (!lifetime.current.signal.aborted) setError({ message: "保存保留策略失败，请检查输入后重试。" });
+              } finally {
+                if (!lifetime.current.signal.aborted) setBusy(false);
+              }
             }}
           >
             保存保留策略

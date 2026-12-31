@@ -1325,6 +1325,18 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
   assert.match(document.body.textContent!, /按版本查看使用情况（共 2 个版本）/);
   await click("关闭抽屉");
 
+  detailAsset = {
+    ...rowAsset, lifecycle: "canvas_artifact",
+    usage: { ...rowAsset.usage!, candidate_count: 0 },
+    retention: { ...rowAsset.retention!, action: "purge", enabled: false, hold_reasons: ["purge_disabled", "active_job_candidate"] },
+  };
+  await act(async () => { rowBtn.click(); });
+  const purgeText = document.querySelector('[role="dialog"]')!.textContent!;
+  assert.match(purgeText, /保留策略：未授权永久删除/);
+  assert.match(purgeText, /没有绑定记录，也不会永久删除/);
+  assert.doesNotMatch(purgeText, /未开启自动归档|也不会自动归档/);
+  await click("关闭抽屉");
+
   // 活跃任务的候选目录保留旧版本，补写绑定前后整项资产都受保护。
   for (const count of [0, 1]) {
     detailAsset = {
@@ -1531,6 +1543,30 @@ test("只读视角展示保留策略摘要且不渲染空白折叠面板或冗�
   assert.equal(document.querySelector("details"), null);
   assert.doesNotMatch(document.body.textContent!, /仅在显式开启后/);
   assert.doesNotMatch(document.body.textContent!, /已被报告引用或存在已交付新版的资产始终受保护/);
+});
+
+test("#2160 保存失败的旧请求不能覆盖新项目的错误或忙碌状态", async t => {
+  const { root, document, click } = await setup(t);
+  const { SharedAssetRetentionPanel } = await import("./components/SharedAssetRetentionPanel");
+  const updates: unknown[] = [];
+  let rejectSave!: (error: Error) => void;
+  const pending = new Promise<never>((_, reject) => { rejectSave = reject; });
+  t.mock.method(api, "updateSharedAssetPolicy", () => pending);
+  const show = (id: string) => act(async () => root.render(
+    <SharedAssetRetentionPanel projectId={id} policy={{ project_id: id, revision: 1, platform_enabled: false,
+      retention_enabled: true, purge_enabled: false }} writable busy={false}
+      setPolicy={value => updates.push(value)} setBusy={busy => updates.push(busy)}
+      setError={error => updates.push(error)} setNotice={() => {}} onRefresh={() => {}} />
+  ));
+  await show("a");
+  const boxes = document.querySelectorAll<HTMLInputElement>("input[type=checkbox]");
+  assert.ok(boxes[1]?.closest("label.ds-check-label"));
+  await act(async () => boxes[0]!.click());
+  await click("保存保留策略");
+  assert.deepEqual(updates, [true, null]);
+  await show("b");
+  await act(async () => rejectSave(new Error("旧项目保存失败")));
+  assert.deepEqual(updates, [true, null]);
 });
 
 test("#2147 跨项目清空草稿和删除清单，取消不发送，二次确认只发送所见版本", async t => {

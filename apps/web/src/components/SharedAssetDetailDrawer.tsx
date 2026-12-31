@@ -474,14 +474,14 @@ export function SharedAssetDetailDrawer({
                   <p>
                     保留策略：{details.retention.enabled && details.retention.retention_days
                       ? `已开启（${details.retention.retention_days} 天，到期${details.retention.action === "purge" ? "永久删除" : "可恢复归档"}）`
-                      : "未开启自动归档"}
+                      : details.retention.action === "purge" ? "未授权永久删除" : "未开启自动归档"}
                     {details.retention.expires_at ? ` · 预计${details.retention.action === "purge" ? "永久删除" : "归档"} ${formatDate(details.retention.expires_at)}` : ""}
                   </p>
                   {details.retention.hold_reasons.length > 0 && (
                     <div className="flex flex-wrap gap-1.5">
                       {details.retention.hold_reasons.map((reason) =>
                         reason === "active_job_candidate" && details.usage?.candidate_count === 0 ? (
-                          <p key={reason}>进行中的任务仍在候选目录中保留此资产的某个版本。即使没有绑定记录，也不会自动归档。</p>
+                          <p key={reason}>进行中的任务仍在候选目录中保留此资产的某个版本。即使没有绑定记录，也不会{details.retention?.action === "purge" ? "永久删除" : "自动归档"}。</p>
                         ) : (
                           <span key={reason} className="ds-pill">
                             {retentionHoldReasonLabels[reason] ?? reason}
