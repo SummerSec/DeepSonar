@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { requireOpenSandboxLimits, type ProvisionInput, type SandboxLimits, type SandboxRunner } from "@deepsonar/runtime-sandbox";
+import { requireOpenSandboxLimits, type ProvisionInput, type RuntimeHost, type SandboxLimits, type SandboxRunner } from "@deepsonar/runtime-sandbox";
 import type { DeterministicPocSpec } from "@deepsonar/shared-types";
+import { TaskContract } from "@deepsonar/shared-types";
 import {
   createSandboxManagedDeterministicExecutor,
   registerProductionDeterministicVerifyExecutor,
@@ -11,6 +12,7 @@ import {
   REFERENCE_TARGET_ADAPTER,
   TARGET_AUTHORIZATION_PROTOCOL,
 } from "./domains/target-authorization/contract.js";
+import { taskContractDigest } from "./task-outcome-snapshot.js";
 import {
   executeDeterministicVerifyJob,
   getManagedDeterministicExecutor,
@@ -35,6 +37,20 @@ const VALID_LIMITS: SandboxLimits = {
   noNewPrivileges: true,
 };
 
+const DEFAULT_TASK_CONTRACT = TaskContract.parse({
+  schema_version: 1,
+  template_id: "blackbox",
+  template_version: 1,
+  objective: "Verify finding deterministically",
+  targets: ["https://target.example"],
+  scope: ["Authorized test target only"],
+  acceptance: ["Differential oracle satisfied"],
+  evidence: ["Deterministic replay observation"],
+  baseline: "rev-2056",
+  required_actions: ["read"],
+  allowed_actions: ["read"],
+});
+
 function makeTargetAuthSnapshot(overrides?: Record<string, unknown>) {
   return {
     protocol: TARGET_AUTHORIZATION_PROTOCOL,
@@ -50,7 +66,7 @@ function makeTargetAuthSnapshot(overrides?: Record<string, unknown>) {
     requested_actions: ["read"],
     prerequisite_ids: [],
     content_sha256: SHA256_A,
-    task_contract_sha256: SHA256_A,
+    task_contract_sha256: taskContractDigest(DEFAULT_TASK_CONTRACT),
     revision: SHA256_A,
     authority_revision: "rev-1",
     decision_expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
@@ -111,11 +127,7 @@ function makeJob(overrides?: Record<string, unknown>) {
         tools_manifest_sha256: SHA256_A,
       },
       runtime_knobs: { provision_timeout_sec: 45 },
-      task_contract: {
-        targets: ["https://target.example"],
-        required_actions: ["read"],
-        allowed_actions: ["read"],
-      },
+      task_contract: DEFAULT_TASK_CONTRACT,
       target_authorization: makeTargetAuthSnapshot(),
       sandbox_limits: VALID_LIMITS,
     },
@@ -172,6 +184,48 @@ test("执行器不可用时：全部 4 类不可回退错误均返回 blocked，
     assert.equal(authRes.status, "blocked");
     assert.ok(authRes.error_codes.includes("authorization_not_verified"));
 
+    // 畸形 task_contract 必须 fail closed 返回 blocked
+    const badContractJob = makeJob({
+      agent_snapshot_json: {
+        ...(makeJob().agent_snapshot_json as Record<string, unknown>),
+        task_contract: { targets: ["https://target.example"] },
+        target_authorization: undefined,
+      },
+    });
+    const badContractRes = await executeDeterministicVerifyJob(badContractJob, ATTEMPT_ID, {
+      loadFinding: async () => makeFinding(),
+    });
+    assert.equal(badContractRes.status, "blocked");
+    assert.ok(badContractRes.error_codes.includes("authorization_not_verified"));
+
+    // target_authorization.task_contract_sha256 与冻结 task_contract 失配必须返回 blocked
+    const mismatchedAuthJob = makeJob({
+      agent_snapshot_json: {
+        ...(makeJob().agent_snapshot_json as Record<string, unknown>),
+        target_authorization: makeTargetAuthSnapshot({
+          task_contract_sha256: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        }),
+      },
+    });
+    const mismatchedAuthRes = await executeDeterministicVerifyJob(mismatchedAuthJob, ATTEMPT_ID, {
+      loadFinding: async () => makeFinding(),
+    });
+    assert.equal(mismatchedAuthRes.status, "blocked");
+    assert.ok(mismatchedAuthRes.error_codes.includes("authorization_not_verified"));
+
+    // 无 task_contract 且无 target_authorization 的普通任务回落常规 verify_finding，不阻断
+    const noContractJob = makeJob({
+      agent_snapshot_json: {
+        ...(makeJob().agent_snapshot_json as Record<string, unknown>),
+        task_contract: undefined,
+        target_authorization: undefined,
+      },
+    });
+    const noContractRes = await executeDeterministicVerifyJob(noContractJob, ATTEMPT_ID, {
+      loadFinding: async () => makeFinding(),
+    });
+    assert.equal(noContractRes.status, "fallback");
+
     const fallbackRes = await executeDeterministicVerifyJob(makeJob(), ATTEMPT_ID, {
       loadFinding: async () => makeFinding(),
     });
@@ -187,7 +241,25 @@ test("生产注册路径：control 先于 attack、真实 SandboxLimits/归属�
   const provisionedInputs: ProvisionInput[] = [];
   let destroyedCount = 0;
 
-  const fakeRunner = {
+  const host: RuntimeHost = {
+    async run(command: string, options?: { cwd?: string }) {
+      calls.push({ command, ...(options?.cwd ? { cwd: options.cwd } : {}) });
+      // 第 1 次必须是 control，第 2 次才是 attack
+      return calls.length === 1
+        ? { exitCode: 0, stdout: "clean baseline output", stderr: "" }
+        : { exitCode: 0, stdout: "MARKER_PROD_EXECUTOR_HIT", stderr: "" };
+    },
+    async runAsync() {
+      throw new Error("unsupported");
+    },
+    async uploadFile() {},
+    async readWorkspaceFile() {
+      return Buffer.alloc(0);
+    },
+    async writeHumanInboxFile() {},
+  };
+
+  const fakeRunner: SandboxRunner = {
     async provision(input: ProvisionInput) {
       // 直接复用 OpenSandbox 真实限制校验函数，确保缺失 pidsLimit 等会被拦截
       requireOpenSandboxLimits(input.limits);
@@ -208,23 +280,7 @@ test("生产注册路径：control 先于 attack、真实 SandboxLimits/归属�
       return undefined;
     },
     async ensureHost() {
-      return {
-        async run(command: string, options?: { cwd?: string }) {
-          calls.push({ command, ...(options?.cwd ? { cwd: options.cwd } : {}) });
-          // 第 1 次必须是 control，第 2 次才是 attack
-          return calls.length === 1
-            ? { exitCode: 0, stdout: "clean baseline output", stderr: "" }
-            : { exitCode: 0, stdout: "MARKER_PROD_EXECUTOR_HIT", stderr: "" };
-        },
-        async runAsync() {
-          throw new Error("unsupported");
-        },
-        async uploadFile() {},
-        async readWorkspaceFile() {
-          return Buffer.alloc(0);
-        },
-        async writeHumanInboxFile() {},
-      };
+      return host;
     },
     async listResources() {
       return [];
@@ -235,7 +291,7 @@ test("生产注册路径：control 先于 attack、真实 SandboxLimits/归属�
   try {
     const registered = registerProductionDeterministicVerifyExecutor({
       agentMode: "real",
-      runner: fakeRunner as unknown as SandboxRunner,
+      runner: fakeRunner,
     });
     assert.ok(registered !== null);
     assert.equal(getManagedDeterministicExecutor(), registered);
@@ -269,7 +325,7 @@ test("生产注册路径：control 先于 attack、真实 SandboxLimits/归属�
     assert.equal(destroyedCount, 1);
 
     // 缺少 pidsLimit 必须在调用 provision 前 fail closed
-    const exec = createSandboxManagedDeterministicExecutor({ runner: fakeRunner as unknown as SandboxRunner });
+    const exec = createSandboxManagedDeterministicExecutor({ runner: fakeRunner });
     const missingPids = await exec.execute({
       spec: makeSpec(),
       findingId: FINDING_ID,
@@ -321,39 +377,34 @@ test("生产注册路径：control 先于 attack、真实 SandboxLimits/归属�
       }),
     ];
     for (const unsupportedSpec of unsupportedSpecs) {
-      const denied = await exec.execute({
-        spec: unsupportedSpec,
-        findingId: FINDING_ID,
-        verifierJobId: "verifier-unsupported",
-        context: {
-          verifyJobId: VERIFY_JOB_ID,
-          attemptId: ATTEMPT_ID,
-          runtimeImageKey: "deepsonar-base",
-          runtimeImageRef: IMAGE_REF,
-          allowEgress: false,
-          authorizationVerified: true,
-          sandboxLimits: VALID_LIMITS,
+      const denied = await executeDeterministicVerifyJob(
+        makeJob({ payload_json: { deterministic_poc: unsupportedSpec } }),
+        ATTEMPT_ID,
+        {
+          executor: exec,
+          loadFinding: async () => makeFinding(),
         },
-      });
-      assert.equal(denied.attack.exit_code, 126);
-      assert.match(denied.attack.stderr, /EXECUTOR_UNSUPPORTED_SUBCAPABILITY/);
-      assert.equal(denied.attack.artifact_uri, "");
+      );
+      assert.equal(denied.status, "fallback");
+      assert.equal(denied.outcome, "inconclusive");
+      assert.ok(denied.error_codes.includes("executor_unavailable"));
     }
     assert.equal(provisionedInputs.length, 1, "不支持的子能力不得调用 runner.provision");
 
     // 沙箱执行抛错时仍必须 destroy
-    const throwingRunner = {
-      ...fakeRunner,
-      async ensureHost() {
-        return {
-          ...(await fakeRunner.ensureHost()),
-          async run() {
-            throw new Error("boom");
-          },
-        };
+    const throwingHost: RuntimeHost = {
+      ...host,
+      async run() {
+        throw new Error("boom");
       },
     };
-    const throwingExec = createSandboxManagedDeterministicExecutor({ runner: throwingRunner as unknown as SandboxRunner });
+    const throwingRunner: SandboxRunner = {
+      ...fakeRunner,
+      async ensureHost() {
+        return throwingHost;
+      },
+    };
+    const throwingExec = createSandboxManagedDeterministicExecutor({ runner: throwingRunner });
     await assert.rejects(() =>
       throwingExec.execute({
         spec: makeSpec(),

@@ -15,12 +15,23 @@ import { shellQuote, type RuntimeHost, type SandboxLimits, type SandboxRunner } 
 import type { DeterministicReplayCommand, DeterministicRunObservation } from "@deepsonar/shared-types";
 import { deterministicVerifyBlobUri, getSharedAssetBlobStore, type BlobStore } from "./blob-store/index.js";
 import { config } from "./config.js";
+import { withProvisionTimeout } from "./dispatcher-provision-timeout.js";
+import { interruptProvision, registerProvisionCancellation } from "./domains/job-attempt/provision-cancellation.js";
+import { closeTrafficAuditAttempt, drainTrafficAuditAttemptBeforeDestroy } from "./domains/traffic-audit/capture-ingest.js";
 import type {
   ManagedDeterministicExecutionContext,
   ManagedDeterministicExecutor,
 } from "./deterministic-poc-verifier.js";
 import { warnSwallowedError } from "./safe-error-log.js";
 import { setManagedDeterministicExecutor } from "./verify-deterministic.js";
+
+/** 当托管确定性执行器不支持规范要求的子能力时抛出，由调度器转为 fallback（绝非 blocked/refutes）。 */
+export class DeterministicExecutorUnsupportedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DeterministicExecutorUnsupportedError";
+  }
+}
 
 const DEFAULT_COMMAND_TIMEOUT_SEC = 60;
 const WORKSPACE_ROOT = "/workspace";
@@ -265,18 +276,7 @@ export function createSandboxManagedDeterministicExecutor(
       const validContext = checked.context;
       const unsupportedReason = detectUnsupportedDeterministicOracleSubCapability(spec);
       if (unsupportedReason) {
-        return {
-          attack: buildEmptyDeniedObservation({
-            runtimeDigest: validContext.runtimeImageRef,
-            reason: `EXECUTOR_UNSUPPORTED_SUBCAPABILITY: ${unsupportedReason}`,
-          }),
-          control: spec.control_baseline
-            ? buildEmptyDeniedObservation({
-              runtimeDigest: validContext.runtimeImageRef,
-              reason: `EXECUTOR_UNSUPPORTED_SUBCAPABILITY: ${unsupportedReason}`,
-            })
-            : null,
-        };
+        throw new DeterministicExecutorUnsupportedError(unsupportedReason);
       }
       const checkedLimits = validateSandboxLimits(validContext.sandboxLimits);
       if (!checkedLimits.ok) {
@@ -297,35 +297,71 @@ export function createSandboxManagedDeterministicExecutor(
       const sandboxJobId = validContext.verifyJobId?.trim() || verifierJobId;
       const attemptId = validContext.attemptId ?? `det-verify-${verifierJobId}`;
       const blobStore = deps.blobStore ?? getSharedAssetBlobStore();
-
-      const handle = await deps.runner.provision({
-        jobId: sandboxJobId,
+      const abortController = new AbortController();
+      const parentSignal = validContext.signal;
+      const onParentAbort = () => abortController.abort();
+      if (parentSignal) {
+        if (parentSignal.aborted) abortController.abort();
+        else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+      }
+      const cancellableRunner = deps.runner as SandboxRunner & {
+        cancelProvision?: (input: { jobId: string; attemptId: string }) => Promise<void>;
+      };
+      const unregisterProvision = registerProvisionCancellation(sandboxJobId, {
         attemptId,
-        image: validContext.runtimeImageRef,
-        network: validContext.allowEgress ? "egress" : "none",
-        env: {},
-        resourceLabels: {
-          "deepsonar.job": sandboxJobId,
-          "deepsonar.attempt": attemptId,
-        },
-        ...(validContext.provisionTimeoutSec !== undefined
-          ? { provisionTimeoutSec: validContext.provisionTimeoutSec }
-          : {}),
-        expectedRuntimeImageKey: validContext.runtimeImageKey,
-        ...(validContext.expectedContract ? { expectedContract: validContext.expectedContract } : {}),
-        ...(validContext.expectedToolsManifestSha256
-          ? { expectedToolsManifestSha256: validContext.expectedToolsManifestSha256 }
-          : {}),
-        ...(validContext.requireRuntimeManual !== undefined
-          ? { requireRuntimeManual: validContext.requireRuntimeManual }
-          : {}),
-        ...(validContext.expectedRuntimeManual !== undefined
-          ? { expectedRuntimeManual: validContext.expectedRuntimeManual }
-          : {}),
-        ...(validContext.trafficAudit ? { trafficAudit: validContext.trafficAudit } : {}),
-        ...(validContext.signal ? { signal: validContext.signal } : {}),
-        limits: checkedLimits.limits,
+        abortController,
+        cancelProvision: cancellableRunner.cancelProvision
+          ? () => cancellableRunner.cancelProvision!({ jobId: sandboxJobId, attemptId })
+          : undefined,
       });
+
+      const provisionTimeoutMs = Math.max(1, validContext.provisionTimeoutSec ?? 120) * 1000;
+      let handle: Awaited<ReturnType<SandboxRunner["provision"]>>;
+      try {
+        handle = await withProvisionTimeout(
+          deps.runner.provision({
+            jobId: sandboxJobId,
+            attemptId,
+            image: validContext.runtimeImageRef,
+            network: validContext.allowEgress ? "egress" : "none",
+            env: {},
+            resourceLabels: {
+              "deepsonar.job": sandboxJobId,
+              "deepsonar.attempt": attemptId,
+            },
+            ...(validContext.provisionTimeoutSec !== undefined
+              ? { provisionTimeoutSec: validContext.provisionTimeoutSec }
+              : {}),
+            expectedRuntimeImageKey: validContext.runtimeImageKey,
+            ...(validContext.expectedContract ? { expectedContract: validContext.expectedContract } : {}),
+            ...(validContext.expectedToolsManifestSha256
+              ? { expectedToolsManifestSha256: validContext.expectedToolsManifestSha256 }
+              : {}),
+            ...(validContext.requireRuntimeManual !== undefined
+              ? { requireRuntimeManual: validContext.requireRuntimeManual }
+              : {}),
+            ...(validContext.expectedRuntimeManual !== undefined
+              ? { expectedRuntimeManual: validContext.expectedRuntimeManual }
+              : {}),
+            ...(validContext.trafficAudit ? { trafficAudit: validContext.trafficAudit } : {}),
+            signal: abortController.signal,
+            limits: checkedLimits.limits,
+          }),
+          provisionTimeoutMs,
+          `deterministic provision 超时（${Math.round(provisionTimeoutMs / 1000)}s）`,
+          () => interruptProvision(sandboxJobId, attemptId),
+          async (lateHandle) => {
+            try {
+              await deps.runner.destroy(lateHandle);
+            } catch (error) {
+              warnSwallowedError("deterministic-verify-executor", "destroy_late_sandbox", error);
+            }
+          },
+        );
+      } finally {
+        unregisterProvision();
+        if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+      }
 
       let destroyed = false;
       try {
@@ -348,11 +384,21 @@ export function createSandboxManagedDeterministicExecutor(
         });
         return { attack, control };
       } finally {
+        if (validContext.trafficAudit?.enabled) {
+          await drainTrafficAuditAttemptBeforeDestroy(attemptId).catch((error) => {
+            warnSwallowedError("deterministic-verify-executor", "drain_traffic_audit_before_destroy", error);
+          });
+        }
         try {
           await deps.runner.destroy(handle);
           destroyed = true;
         } catch (error) {
           warnSwallowedError("deterministic-verify-executor", "destroy_sandbox", error);
+        }
+        if (validContext.trafficAudit?.enabled) {
+          await closeTrafficAuditAttempt(sandboxJobId, attemptId).catch((error) => {
+            warnSwallowedError("deterministic-verify-executor", "close_traffic_audit_attempt", error);
+          });
         }
         // 仅在 destroy 成功后才清除数据库中的 sandbox_id；失败时保留归属供 Reaper 回收。
         if (destroyed && validContext.onDestroyed) {

@@ -139,7 +139,16 @@ if (!testDatabaseUrl) {
         VALUES (
           ${findingId}, ${projectId}, ${originJobId}, ${findingNode.id},
           ${`fp-${findingId}`}, 'det-verify-finding', 'medium',
-          ${sql.json({ severity: "medium", verification_state: { subject_revision: "rev-int" } })}
+          ${sql.json({
+            severity: "medium",
+            verification_state: { subject_revision: "rev-int" },
+            impact: {
+              attacker_entry: "普通已登录用户",
+              victim_resource: "受保护接口",
+              observed_impact: "受控确定性复现已实测触发目标差异输出与授权边界突破",
+              severity_rationale: "依据本轮受控复现的实测影响定级",
+            },
+          })}
         )`;
 
       const spec = {
@@ -165,7 +174,15 @@ if (!testDatabaseUrl) {
         network_policy: { allow_egress: false },
         runtime_image: { image_key: "deepsonar-base", image_ref: imageRef },
         task_contract: {
+          schema_version: 1,
+          template_id: "blackbox",
+          template_version: 1,
+          objective: "Verify finding deterministically",
           targets: ["https://target.example"],
+          scope: ["Authorized test target only"],
+          acceptance: ["Differential oracle satisfied"],
+          evidence: ["Deterministic replay observation"],
+          baseline: "rev-int",
           required_actions: ["read"],
           allowed_actions: ["read"],
         },
@@ -258,8 +275,21 @@ if (!testDatabaseUrl) {
           AND edge_type = 'tested_by'`;
       assert.equal(edge?.edge_type, "tested_by");
 
-      const [finalVerifyJob] = await sql`SELECT status FROM jobs WHERE id = ${verifyJobId}`;
+      const [finalVerifyJob] = await sql`SELECT status, sandbox_id FROM jobs WHERE id = ${verifyJobId}`;
       assert.equal(finalVerifyJob?.status, "succeeded");
+      assert.equal(finalVerifyJob?.sandbox_id, null);
+
+      const [finalFinding] = await sql`SELECT verify_status FROM findings WHERE id = ${findingId}`;
+      assert.equal(finalFinding?.verify_status, "confirmed");
+
+      const [roundRow] = await sql`
+        SELECT final_outcome FROM finding_verification_rounds
+        WHERE finding_id = ${findingId}
+        ORDER BY round_no DESC
+        LIMIT 1`;
+      if (roundRow) {
+        assert.equal(roundRow.final_outcome, "confirmed");
+      }
     } finally {
       setManagedDeterministicExecutor(null);
       await sql.end({ timeout: 5 });

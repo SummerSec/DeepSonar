@@ -45,9 +45,11 @@ import {
   targetAuthorizationSnapshot,
 } from "./domains/target-authorization/application.js";
 import { prepareAttemptTrafficAudit } from "./domains/traffic-audit/provision-hook.js";
+import { closeTrafficAuditAttempt } from "./domains/traffic-audit/capture-ingest.js";
 import { asJsonRecord, asJsonRecordOrNull } from "./json-record.js";
 import { isOfficialRuntimeImageKey } from "./runtime-images.js";
 import { warnSwallowedError } from "./safe-error-log.js";
+import { taskContractDigest } from "./task-outcome-snapshot.js";
 import { textField } from "./verify-fact-gate.js";
 
 export type DeterministicVerifySpecSource = "job_payload" | "finding_raw_json";
@@ -493,7 +495,11 @@ export async function executeDeterministicVerifyJob(
     const expiresAtMs = Date.parse(parsedTargetAuth.decision_expires_at);
     const notExpired = Number.isFinite(expiresAtMs) && expiresAtMs > Date.now();
     const projectMatches = !projectId || parsedTargetAuth.project_id === projectId;
-    authorizationVerified = notExpired && projectMatches;
+    const contractBindingMatches = !taskContractParsed
+      ? true
+      : taskContractParsed.success
+        && parsedTargetAuth.task_contract_sha256 === taskContractDigest(taskContractParsed.data);
+    authorizationVerified = notExpired && projectMatches && contractBindingMatches;
   } else if (hasTargetAuth) {
     authorizationVerified = false;
   } else if (taskContractParsed?.success) {
@@ -600,57 +606,90 @@ export async function executeDeterministicVerifyJob(
     : undefined;
   const abortController = new AbortController();
 
-  const verified = await runManagedDeterministicVerification({
-    nodeId: randomUUID(),
-    verifierJobId,
-    rawSpec: extracted.rawSpec,
-    policy,
-    executor,
-    context: {
-      verifyJobId: jobId,
-      attemptId,
-      runtimeImageRef,
-      runtimeImageKey,
-      allowEgress,
-      authorizationVerified,
-      ...(sandboxLimitsRaw ? { sandboxLimits: sandboxLimitsRaw as SandboxLimits } : {}),
-      ...(provisionTimeoutSec !== undefined ? { provisionTimeoutSec } : {}),
-      ...(expectedContract ? { expectedContract } : {}),
-      ...(expectedToolsManifestSha256 ? { expectedToolsManifestSha256 } : {}),
-      ...(runtimeImageKey ? { requireRuntimeManual: isOfficialRuntimeImageKey(runtimeImageKey) } : {}),
-      ...(expectedRuntimeManual !== undefined ? { expectedRuntimeManual } : {}),
-      ...(trafficAudit ? { trafficAudit } : {}),
-      signal: abortController.signal,
-      ...(deps?.persistAndFinalize
-        ? {}
-        : {
-          onProvisioned: async (handle) => {
-            await updateAttemptResource(asSqlExecutor(sql), attemptId, {
-              sandboxId: handle.sandboxId,
-            }).catch((error) => {
-              warnSwallowedError("verify-deterministic", "record_attempt_sandbox", error);
-            });
-            await sql`
-              UPDATE jobs SET sandbox_id = ${handle.sandboxId} WHERE id = ${jobId}
-            `.catch((error) => {
-              warnSwallowedError("verify-deterministic", "record_job_sandbox", error);
-            });
-          },
-          onDestroyed: async () => {
-            await updateAttemptResource(asSqlExecutor(sql), attemptId, {
-              sandboxId: null,
-            }).catch((error) => {
-              warnSwallowedError("verify-deterministic", "clear_attempt_sandbox", error);
-            });
-            await sql`
-              UPDATE jobs SET sandbox_id = NULL WHERE id = ${jobId}
-            `.catch((error) => {
-              warnSwallowedError("verify-deterministic", "clear_job_sandbox", error);
-            });
-          },
-        }),
-    },
-  });
+  let verified: Awaited<ReturnType<typeof runManagedDeterministicVerification>>;
+  try {
+    verified = await runManagedDeterministicVerification({
+      nodeId: randomUUID(),
+      verifierJobId,
+      rawSpec: extracted.rawSpec,
+      policy,
+      executor,
+      context: {
+        verifyJobId: jobId,
+        attemptId,
+        runtimeImageRef,
+        runtimeImageKey,
+        allowEgress,
+        authorizationVerified,
+        ...(sandboxLimitsRaw ? { sandboxLimits: sandboxLimitsRaw as SandboxLimits } : {}),
+        ...(provisionTimeoutSec !== undefined ? { provisionTimeoutSec } : {}),
+        ...(expectedContract ? { expectedContract } : {}),
+        ...(expectedToolsManifestSha256 ? { expectedToolsManifestSha256 } : {}),
+        ...(runtimeImageKey ? { requireRuntimeManual: isOfficialRuntimeImageKey(runtimeImageKey) } : {}),
+        ...(expectedRuntimeManual !== undefined ? { expectedRuntimeManual } : {}),
+        ...(trafficAudit ? { trafficAudit } : {}),
+        signal: abortController.signal,
+        ...(deps?.persistAndFinalize
+          ? {}
+          : {
+            onProvisioned: async (handle) => {
+              await sql.begin(async (txRaw) => {
+                const tx = asSqlExecutor(txRaw);
+                await updateAttemptResource(tx, attemptId, {
+                  sandboxId: handle.sandboxId,
+                });
+                await tx`UPDATE jobs SET sandbox_id = ${handle.sandboxId} WHERE id = ${jobId}`;
+              });
+            },
+            onDestroyed: async () => {
+              await updateAttemptResource(asSqlExecutor(sql), attemptId, {
+                sandboxId: null,
+              }).catch((error) => {
+                warnSwallowedError("verify-deterministic", "clear_attempt_sandbox", error);
+              });
+              await sql`
+                UPDATE jobs SET sandbox_id = NULL WHERE id = ${jobId}
+              `.catch((error) => {
+                warnSwallowedError("verify-deterministic", "clear_job_sandbox", error);
+              });
+            },
+          }),
+      },
+    });
+  } catch (error) {
+    if (trafficAudit?.enabled) {
+      await closeTrafficAuditAttempt(jobId, attemptId).catch((closeErr) => {
+        warnSwallowedError("verify-deterministic", "close_traffic_audit_on_error", closeErr);
+      });
+    }
+    if (error instanceof Error && error.name === "DeterministicExecutorUnsupportedError") {
+      return {
+        settled: false,
+        status: "fallback",
+        outcome: "inconclusive",
+        findingId,
+        verifierJobId: null,
+        factNodeId: null,
+        error_codes: ["executor_unavailable"],
+        reasons: [error.message],
+        evaluation: {
+          ok: false,
+          outcome: "inconclusive",
+          oracle_kind: validated.spec.expected_oracle.kind,
+          verified_attack_sha256: null,
+          verified_control_sha256: null,
+          differential_digest: null,
+          error_codes: ["executor_unavailable"],
+          reasons: [error.message],
+          expected_summary: `oracle=${validated.spec.expected_oracle.kind}`,
+          actual_summary: "executor_unavailable",
+          attempted_refutation: [],
+        },
+        fact: null,
+      };
+    }
+    throw error;
+  }
 
   if (
     !verified.ok
