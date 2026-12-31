@@ -244,6 +244,8 @@ test("RoleConfigInput 支持按版本更新，不接受凭据或扩展绑定（#
   const document = buildOpenApiDocument();
   const schemas = (document.components as Record<string, unknown>).schemas as Record<string, Record<string, any>>;
   const props = schemas.RoleConfigInput?.properties ?? {};
+  assert.equal(props.expected_config_id.type, "string");
+  assert.equal(props.expected_config_id.format, "uuid");
   assert.equal(props.expected_version.type, "integer");
   assert.equal(props.expected_version.minimum, 1);
   assert.match(props.expected_version.description, /409 ROLE_CONFIG_VERSION_CONFLICT/);

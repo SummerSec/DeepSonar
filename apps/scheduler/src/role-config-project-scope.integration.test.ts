@@ -238,6 +238,29 @@ if (!testDatabaseUrl) {
       assert.equal(JSON.parse(staleProjectPut.payload).error_code, "ROLE_CONFIG_VERSION_CONFLICT");
       const [ownAfterDelete] = await sql`SELECT id FROM role_configs WHERE id = ${ownRoleConfigId}`;
       assert.equal(ownAfterDelete, undefined);
+
+      // 同一个角色的两次新建都是 v1，旧编辑器不能凭碰巧相同的版本覆盖新记录。
+      const projectPath = `/projects/${ownProjectId}/role-configs/${roleId}`;
+      const first = await inject("PUT", projectPath, { instructions_markdown: "覆盖甲" });
+      assert.equal(first.statusCode, 200, first.payload);
+      const a = JSON.parse(first.payload);
+      assert.equal(a.version, 1);
+      assert.equal((await inject("DELETE", projectPath)).statusCode, 200);
+      const second = await inject("PUT", projectPath, { instructions_markdown: "覆盖乙" });
+      assert.equal(second.statusCode, 200, second.payload);
+      const b = JSON.parse(second.payload);
+      assert.notEqual(a.id, b.id);
+      assert.equal(b.version, a.version);
+      for (const guard of [{ expected_config_id: a.id, expected_version: a.version }, { expected_config_id: a.id }]) {
+        const response = await inject("PUT", projectPath, { ...guard, instructions_markdown: "过期草稿" });
+        assert.equal(response.statusCode, 409, response.payload);
+        assert.equal(JSON.parse(response.payload).error_code, "ROLE_CONFIG_VERSION_CONFLICT");
+      }
+      const [intact] = await sql`SELECT version, instructions_markdown FROM role_configs WHERE id = ${b.id}`;
+      assert.equal(intact.version, 1);
+      assert.equal(intact.instructions_markdown, "覆盖乙");
+      assert.equal((await inject("PUT", projectPath, { expected_config_id: "非法标识" })).statusCode, 400);
+      assert.equal((await inject("PUT", projectPath, { expected_config_id: b.id })).statusCode, 200);
       const ownCredentialStillThere = await sql`SELECT id FROM credentials WHERE id IN (${ownCredentialId}, ${otherCredentialId})`;
       assert.equal(ownCredentialStillThere.length, 2);
 
@@ -376,6 +399,57 @@ if (!testDatabaseUrl) {
       assert.equal(persisted.model, "model-test");
       assert.equal(persisted.context_window_tokens, 8192);
       assert.equal(persisted.instructions_markdown, null);
+
+      // 阻塞审计，不阻塞配置提交。每个请求到达屏障后再发下一个，不靠固定延迟猜测顺序。
+      const globalPath = `/role-configs/global/${builtinRoleId}`;
+      await sql`UPDATE role_configs SET version = 7, instructions_markdown = '甲的正文' WHERE id = ${builtinGlobalConfigId}`;
+      const writeBeforeAudit = async (...writes: Array<() => Promise<InjectResponse>>) => {
+        const pending: Promise<InjectResponse>[] = [];
+        await sql.begin(async (tx) => {
+          await tx`LOCK TABLE audit_logs IN SHARE MODE`;
+          for (const write of writes) {
+            pending.push(write());
+            const deadline = Date.now() + 5000;
+            for (;;) {
+              const [locks] = await tx`SELECT count(*)::int AS waiting FROM pg_locks
+                WHERE relation = 'audit_logs'::regclass AND mode = 'RowExclusiveLock' AND NOT granted
+                  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`;
+              if (locks.waiting === pending.length) break;
+              assert.ok(Date.now() < deadline, `第 ${pending.length} 个写请求未到达审计屏障`);
+            }
+          }
+        });
+        return (await Promise.all(pending)).map((response) => {
+          assert.equal(response.statusCode, 200, response.payload);
+          return JSON.parse(response.payload);
+        });
+      };
+      const [snapshot, edit] = await writeBeforeAudit(
+        () => inject("POST", `/role-configs/${builtinGlobalConfigId}/acknowledge-builtin`, {
+          expected_builtin_sha256: staleView.builtin_instructions_sha256, expected_version: 7,
+        }, adminHeaders),
+        () => inject("PUT", globalPath, { expected_version: 8, instructions_markdown: "乙的正文" }, adminHeaders),
+      );
+      assert.equal(snapshot.version, 8);
+      assert.equal(snapshot.instructions_markdown, "甲的正文");
+      assert.equal(edit.version, 9);
+      const afterRace = await inject("PUT", globalPath, {
+        expected_config_id: snapshot.id, expected_version: snapshot.version, instructions_markdown: "甲的草稿",
+      }, adminHeaders);
+      assert.equal(afterRace.statusCode, 409, afterRace.payload);
+      assert.equal(JSON.parse(afterRace.payload).error_code, "ROLE_CONFIG_VERSION_CONFLICT");
+      const [latest] = await sql`SELECT version, instructions_markdown FROM role_configs WHERE id = ${builtinGlobalConfigId}`;
+      assert.equal(latest.version, 9);
+      assert.equal(latest.instructions_markdown, "乙的正文");
+
+      const [putSnapshot, resetSnapshot, lastWrite] = await writeBeforeAudit(
+        () => inject("PUT", globalPath, { expected_version: 9, instructions_markdown: "重置前" }, adminHeaders),
+        () => inject("POST", `/role-configs/${builtinGlobalConfigId}/reset-instructions`, { expected_version: 10 }, adminHeaders),
+        () => inject("PUT", globalPath, { expected_version: 11, instructions_markdown: "重置后" }, adminHeaders),
+      );
+      assert.deepEqual([putSnapshot.version, putSnapshot.instructions_markdown], [10, "重置前"]);
+      assert.deepEqual([resetSnapshot.version, resetSnapshot.instructions_markdown], [11, null]);
+      assert.deepEqual([lastWrite.version, lastWrite.instructions_markdown], [12, "重置后"]);
 
       const createdRole = await inject("POST", "/agent-roles", {
         name: `unscoped_${roleId.replaceAll("-", "").slice(0, 20)}`,

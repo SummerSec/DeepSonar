@@ -102,13 +102,15 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
     role: { name: string; builtin: boolean },
   ): Promise<{
     configId: string;
+    view: Record<string, unknown>;
     dropped_fields: Array<{ field: string; reason: string }>;
     before_allow_model_catalog_passthrough: boolean;
   } | { statusCode: 409; error: string; error_code: "ROLE_CONFIG_VERSION_CONFLICT" }> {
     const [existing] = projectId
       ? await tx`SELECT id, version, allow_model_catalog_passthrough, instructions_mode, instructions_markdown, acknowledged_builtin_sha256, acknowledged_builtin_markdown FROM role_configs WHERE role_id = ${roleId} AND project_id = ${projectId} FOR UPDATE`
       : await tx`SELECT id, version, allow_model_catalog_passthrough, instructions_mode, instructions_markdown, acknowledged_builtin_sha256, acknowledged_builtin_markdown FROM role_configs WHERE role_id = ${roleId} AND project_id IS NULL FOR UPDATE`;
-    if (body.expected_version !== undefined && existing?.version !== body.expected_version) {
+    if ((body.expected_config_id !== undefined && existing?.id !== body.expected_config_id)
+      || (body.expected_version !== undefined && existing?.version !== body.expected_version)) {
       return {
         statusCode: 409,
         error: "角色配置已变更，请核对最新配置后再保存。",
@@ -194,8 +196,11 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
         ON CONFLICT (role_config_id, path) DO UPDATE SET
           content = EXCLUDED.content, content_sha256 = EXCLUDED.content_sha256, updated_at = now()`;
     }
+    const view = await roleConfigView(configId, tx);
+    if (!view) throw new Error("事务内无法读取刚写入的角色配置");
     return {
       configId,
+      view,
       dropped_fields,
       before_allow_model_catalog_passthrough: existing?.allow_model_catalog_passthrough === true,
     };
@@ -214,6 +219,7 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
   ): Promise<
     | {
       configId: string;
+      view: Record<string, unknown>;
       dropped_fields: Array<{ field: string; reason: string }>;
       before_allow_model_catalog_passthrough: boolean;
     }
@@ -243,18 +249,18 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
     });
   }
 
-  /** Return a RoleConfig view. #690: no credential bindings / pi_extensions on RoleConfig. */
+  // 写操作必须使用同一事务投影本次结果，避免等待审计期间读到另一位编辑者的版本。
   async function roleConfigView(
     configId: string,
-    _actorProjectId: string | null = null,
+    db: typeof sql = sql,
   ): Promise<Record<string, unknown> | null> {
-    const [cfg] = await sql`
+    const [cfg] = await db`
       SELECT rc.*, r.name AS _role_name, r.builtin AS _role_builtin
       FROM role_configs rc
       JOIN agent_roles r ON r.id = rc.role_id
       WHERE rc.id = ${configId}`;
     if (!cfg) return null;
-    const files = await sql`
+    const files = await db`
       SELECT path, content, content_sha256 FROM role_config_files
       WHERE role_config_id = ${configId} ORDER BY path`;
     const roleName = String(cfg._role_name);
@@ -278,7 +284,7 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
     const hasBuiltinUpdate = baselineStatus === "updated";
     let effectiveInstructions: string | null;
     if (cfg.project_id) {
-      const [globalCfg] = await sql`
+      const [globalCfg] = await db`
         SELECT instructions_mode, instructions_markdown
         FROM role_configs
         WHERE role_id = ${cfg.role_id} AND project_id IS NULL`;
@@ -364,15 +370,14 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
     });
   }
 
-  app.get("/role-configs/global", async (req) => {
-    const actorProjectId = req.actor?.projectId ?? null;
+  app.get("/role-configs/global", async () => {
     const rows = await sql`
       SELECT rc.id, r.name AS role_name, r.title AS role_title, r.kind AS role_kind
       FROM role_configs rc JOIN agent_roles r ON r.id = rc.role_id
       WHERE rc.project_id IS NULL ORDER BY r.name`;
     const out: Record<string, unknown>[] = [];
     for (const row of rows) {
-      const view = await roleConfigView(row.id as string, actorProjectId);
+      const view = await roleConfigView(row.id as string);
       if (!view) continue;
       out.push({
         ...view,
@@ -598,7 +603,7 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
       before: mutation.before_allow_model_catalog_passthrough,
       after: false,
     });
-    const view = await roleConfigView(configId, req.actor?.projectId ?? null);
+    const { view } = mutation;
     const upsert_warnings = buildRoleConfigUpsertWarnings({
       dropped_fields: mutation.dropped_fields,
     });
@@ -635,7 +640,7 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
     return Promise.all(rows.map(async (row) => ({
       ...row,
       project_config: row.project_config_id
-        ? await roleConfigView(row.project_config_id as string, actorProjectId)
+        ? await roleConfigView(row.project_config_id as string)
         : null,
     })));
   });
@@ -688,7 +693,7 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
       before: mutation.before_allow_model_catalog_passthrough,
       after: false,
     });
-    const view = await roleConfigView(configId, actorProjectId);
+    const { view } = mutation;
     const upsert_warnings = buildRoleConfigUpsertWarnings({
       dropped_fields: mutation.dropped_fields,
     });
@@ -731,7 +736,7 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
         error_code: "BUILTIN_BASELINE_NOT_FOUND",
       });
     }
-    const conflict = await sql.begin(async (txRaw) => {
+    const result = await sql.begin(async (txRaw) => {
       const tx = txRaw as unknown as typeof sql;
       await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
       if (body.expected_builtin_sha256 !== builtin.sha256) {
@@ -775,11 +780,11 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
               updated_at = now()
           WHERE id = ${id}`;
       }
-      return null;
+      const view = await roleConfigView(id, tx);
+      if (!view) return { statusCode: 404 as const, payload: { error: "角色配置不存在" } };
+      return { statusCode: 200 as const, payload: view };
     });
-    if (conflict) {
-      return reply.code(conflict.statusCode).send(conflict.payload);
-    }
+    if (result.statusCode !== 200) return reply.code(result.statusCode).send(result.payload);
     await audit(req, {
       action: "role_config.acknowledge_builtin",
       resourceType: "role_config",
@@ -790,7 +795,7 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
         acknowledged_builtin_sha256: builtin.sha256,
       },
     });
-    return await roleConfigView(id, actorProjectId);
+    return result.payload;
   });
 
   app.post("/role-configs/:id/reset-instructions", async (req, reply) => {
@@ -825,7 +830,7 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
         error_code: "BUILTIN_BASELINE_NOT_FOUND",
       });
     }
-    const conflict = await sql.begin(async (txRaw) => {
+    const result = await sql.begin(async (txRaw) => {
       const tx = txRaw as unknown as typeof sql;
       await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
       const updated = await tx`
@@ -850,11 +855,9 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
           },
         };
       }
-      return null;
+      return { statusCode: 200 as const, payload: await roleConfigView(id, tx) };
     });
-    if (conflict) {
-      return reply.code(conflict.statusCode).send(conflict.payload);
-    }
+    if (result.statusCode !== 200) return reply.code(result.statusCode).send(result.payload);
     await audit(req, {
       action: "role_config.reset_instructions",
       resourceType: "role_config",
@@ -866,7 +869,7 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
         acknowledged_builtin_sha256: builtin.sha256,
       },
     });
-    return await roleConfigView(id, actorProjectId);
+    return result.payload;
   });
 
   app.delete("/projects/:id/role-configs/:roleId", async (req, reply) => {
