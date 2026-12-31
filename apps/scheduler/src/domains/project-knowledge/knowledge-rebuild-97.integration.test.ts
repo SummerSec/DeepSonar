@@ -276,7 +276,9 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
           external_module_count: 0,
         },
       })),
+      shared_asset_blobs: history.shared_asset_blobs.map(row => ({ ...(row as Record<string, unknown>), gc_pending: false })),
       shared_assets: history.shared_assets.map((row) => ({
+        review_hold: false,
         ...(row as Record<string, unknown>),
         lifecycle: "project_reusable",
         source_canvas_id: null,
@@ -285,6 +287,7 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
         restored_at: null,
       })),
       shared_asset_project_policies: history.shared_asset_project_policies.map((row) => ({
+        purge_enabled: false,
         ...(row as Record<string, unknown>),
         retention_enabled: true,
         retention_days: 90,
@@ -317,6 +320,7 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
       "project_automation_rules",
     ]);
     assert.deepEqual(preview.plan.newTables, [
+      "shared_asset_cas_idle",
       "shared_asset_usages",
       "shared_asset_frozen_catalogs",
       "runtime_image_tool_usage_runs",

@@ -111,6 +111,7 @@ export function testSharedAssetRebuild(version: number, commit: string) {
       const store = new blobStoreModule.LocalBlobStore(blobDir);
       await store.put(blobUri, bytes);
       const history = await captureHistory(db);
+      // SAFETY: 测试使用的保留会话实现重建所需的查询与释放接口。
       const reserve = () => db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>;
       const preview = await rebuildSchemaOnReservedSession(reserve, { mode: "plan", terminateScheduler: false });
       assert.equal(preview.applied, false);
@@ -118,14 +119,19 @@ export function testSharedAssetRebuild(version: number, commit: string) {
       assert.equal(preview.plan.targetVersion, SCHEMA_VERSION);
       assert.equal(preview.plan.alreadyCurrent, false);
       // ADR-0034 (v99) 退役旧手工交付自动化三表，仅允许移除该三张已退役表（原库完整备份由 pg_dump 保留）。
-      assert.deepEqual(preview.plan.droppedTables, [
-        "project_automation_events",
-        "project_automation_receipts",
-        "project_automation_rules",
-      ]);
-      assert.ok(preview.plan.newTables.includes("shared_asset_uploads"));
-      assert.ok(preview.plan.newTables.includes("shared_asset_version_classifications"));
-      assert.ok(preview.plan.newTables.includes("shared_asset_usages"));
+      if (version < 99) {
+        assert.deepEqual(preview.plan.droppedTables, [
+          "project_automation_events",
+          "project_automation_receipts",
+          "project_automation_rules",
+        ]);
+        assert.ok(preview.plan.newTables.includes("shared_asset_uploads"));
+        assert.ok(preview.plan.newTables.includes("shared_asset_version_classifications"));
+        assert.ok(preview.plan.newTables.includes("shared_asset_usages"));
+      } else {
+        assert.deepEqual(preview.plan.droppedTables, []);
+      }
+      assert.ok(preview.plan.newTables.includes("shared_asset_cas_idle"));
       assert.deepEqual(await captureHistory(db), history, "预览不得改写历史");
       const result = await rebuildSchemaOnReservedSession(reserve, {
         mode: "apply", dumpDir: blobDir, keepStaging: true, terminateScheduler: false,
@@ -149,7 +155,9 @@ export function testSharedAssetRebuild(version: number, commit: string) {
             external_module_count: 0,
           },
         },
+        shared_asset_blobs: { ...(history.shared_asset_blobs as Record<string, unknown>), gc_pending: false },
         shared_assets: {
+          review_hold: false,
           ...(history.shared_assets as Record<string, unknown>),
           restored_at: null,
           lifecycle: "project_reusable",
@@ -159,6 +167,7 @@ export function testSharedAssetRebuild(version: number, commit: string) {
         },
         shared_asset_project_policies: {
           ...(history.shared_asset_project_policies as Record<string, unknown>),
+          purge_enabled: false,
           retention_enabled: true,
           retention_days: 90,
           canvas_artifact_retention_days: 7,

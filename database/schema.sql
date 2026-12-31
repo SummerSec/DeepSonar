@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 120);
+INSERT INTO schema_meta (id, version) VALUES ('global', 121);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1152,12 +1152,19 @@ CREATE INDEX finding_research_cluster_idx
 CREATE INDEX finding_research_project_canonical_idx
   ON finding_research (project_id, is_canonical);
 
+-- 首次确认无挂载的时间；新准备租约和挂载观测会清空该记录。
+CREATE TABLE shared_asset_cas_idle (
+  volume_name text PRIMARY KEY,
+  idle_since timestamptz NOT NULL
+);
+
 CREATE TABLE shared_asset_blobs (
   content_sha256 text PRIMARY KEY,
   bytes bigint NOT NULL,
   content_type text NOT NULL,
   blob_uri text NOT NULL UNIQUE,
   created_at timestamptz NOT NULL DEFAULT now(),
+  gc_pending boolean NOT NULL DEFAULT false,
   CONSTRAINT shared_asset_blobs_sha_check CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
   CONSTRAINT shared_asset_blobs_bytes_check CHECK (bytes >= 0)
 );
@@ -1184,6 +1191,7 @@ CREATE TABLE shared_assets (
   labels_json jsonb NOT NULL DEFAULT '{}',
   lifecycle text NOT NULL DEFAULT 'project_reusable',
   source_canvas_id text REFERENCES canvases(id) ON DELETE SET NULL,
+  review_hold boolean NOT NULL DEFAULT false,
   artifact_role text NOT NULL DEFAULT 'other',
   domain_tags_json jsonb NOT NULL DEFAULT '[]',
   status text NOT NULL DEFAULT 'active',
@@ -1348,6 +1356,7 @@ CREATE TABLE shared_asset_project_policies (
   platform_enabled boolean NOT NULL DEFAULT false,
   -- 共享资产保留与两段式自动清理策略（#1807 / #2014）：默认开启 90 天不活跃归档、30 天归档宽限后物理删除、7 天任务交接产物清理。
   retention_enabled boolean NOT NULL DEFAULT true,
+  purge_enabled boolean NOT NULL DEFAULT false CHECK (NOT purge_enabled OR retention_enabled),
   retention_days integer DEFAULT 90 CHECK (retention_days IS NULL OR (retention_days >= 1 AND retention_days <= 3650)),
   canvas_artifact_retention_days integer NOT NULL DEFAULT 7 CHECK (canvas_artifact_retention_days >= 1 AND canvas_artifact_retention_days <= 365),
   archived_purge_days integer NOT NULL DEFAULT 30 CHECK (archived_purge_days >= 1 AND archived_purge_days <= 3650),
