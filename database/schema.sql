@@ -1276,13 +1276,14 @@ CREATE INDEX shared_asset_versions_blob_idx ON shared_asset_versions (content_sh
 CREATE INDEX shared_asset_versions_asset_ver_created_idx
   ON shared_asset_versions (asset_id, version, created_at DESC);
 
--- 每版独立的目录投影。检索值仅由观察与更正计算，不参与权限、内容摘要或作业冻结。
+-- 每版独立的单轨目录投影（#2015）。自动识别直接生效，人工覆盖优先，不参与权限、内容摘要或作业冻结。
 CREATE TABLE shared_asset_version_classifications (
   version_id uuid PRIMARY KEY REFERENCES shared_asset_versions(id) ON DELETE CASCADE,
   rule_revision integer NOT NULL CHECK (rule_revision >= 0),
   revision integer NOT NULL CHECK (revision > 0),
+  source text NOT NULL DEFAULT 'auto' CHECK (source IN ('auto', 'manual')),
   observations_json jsonb NOT NULL CHECK (jsonb_typeof(observations_json) = 'object'),
-  corrections_json jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(corrections_json) = 'object'),
+  manual_override_json jsonb CHECK (manual_override_json IS NULL OR jsonb_typeof(manual_override_json) = 'object'),
   effective_json jsonb NOT NULL CHECK (jsonb_typeof(effective_json) = 'object'),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
