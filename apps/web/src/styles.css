@@ -1033,6 +1033,7 @@ html[data-color-scheme="light"] .kind-badge-system { background: rgba(217, 119, 
 .react-flow__edge.broadcast-overlay-edge .react-flow__edge-text {
   font: 600 9px var(--font-mono);
   letter-spacing: .08em;
+  stroke: none;
 }
 @keyframes deepsonar-broadcast-flow {
   to { stroke-dashoffset: calc(-28px * var(--deepsonar-edge-zoom-boost, 1)); }
