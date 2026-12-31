@@ -33,6 +33,7 @@ flowchart LR
 | 跨界 | 校验和隔离 | 失败处理 |
 | --- | --- | --- |
 | 用户/Web → Management | token hash/prefix、scope、项目 path、请求 schema、审计；Web 不挂载 DB/Blob | 认证/授权拒绝，不产生领域副作用 |
+| Prometheus → `GET /metrics`（#2061） | 指标跨项目汇总。输出前同时核验 `admin` 和 `projectId === null`，不按项目过滤或授权 | 启用认证时未认证返回 `401`。项目 Token（含 `admin`）、零权限 Token 和普通用户返回 `403`。拒绝写审计，不生成指标正文 |
 | 人工处置 → Finding、Verify 与单项报告 | 按同一 Finding 的全部处置审计识别人工引用，含原有证据再次引用。独立验证和单项报告不引入这些引用 | 无 `tasks:read` 时过滤历史 Job 投影；含人工引用或无法核实输入的受限报告拒绝下载。见[接口规则](09-interface-specs.md#人工确认漏洞存在1264) |
 | 用量账本 → Web | 按项目限制汇总，任务排行、受影响任务与画布筛选另验 `tasks:read` | 仅有 `projects:read` 时只返回汇总。指定画布时先验权限，不披露画布是否存在。切换项目或撤权后清除旧结果 |
 | Agent/模型 → Control | capability token、Job/Canvas/project 绑定、snapshot hash、operation allowlist、严格 shared schema、引用可见性、预算、幂等 | 401/403/409/422/429 或 RepairFeedback；不接受普通文本伪造事件 |
