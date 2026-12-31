@@ -482,11 +482,23 @@ test("Pi unavailable model fails at snapshot freeze with provider/model feedback
       settingsConfig: settings,
       defaultModel: null,
     }),
-    /PI_MODEL_UNAVAILABLE: path model.*not-a-model.*grok-4\.6/,
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /PI_MODEL_UNAVAILABLE: path model.*deepsonar\/not-a-model.*未在已声明的模型目录中登记.*grok-4\.6/);
+      assert.doesNotMatch(err.message, /需要目录中的模型 id/);
+      assert.doesNotMatch(err.message, /RoleConfig\.model/);
+      return true;
+    },
   );
   assert.throws(
     () => resolvePiCliModelSelection({ model: "missing-model", settingsConfig: settings }),
-    /PI_MODEL_UNAVAILABLE: path model/,
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /PI_MODEL_UNAVAILABLE: path model.*missing-model.*未在已声明的模型目录中登记.*grok-4\.6/);
+      assert.doesNotMatch(err.message, /需要目录中的模型 id/);
+      assert.doesNotMatch(err.message, /RoleConfig\.model/);
+      return true;
+    },
   );
 });
 
