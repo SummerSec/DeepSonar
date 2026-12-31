@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { act, useState } from "react";
+import { act, useRef, useState } from "react";
 import { JSDOM } from "jsdom";
-import { api } from "../../api";
+import { MemoryRouter } from "react-router-dom";
+import { api, type AuthMe, type FindingDetail } from "../../api";
+import { useCanvasSync } from "../../canvas/useCanvasSync";
 import { FindingDetailPanel } from "../../FindingDetailPanel";
 import { ConfirmDialogProvider, useConfirmDialog } from "../ConfirmDialog";
+import { DashboardSignalDrawer } from "../dashboard/DashboardSignalDrawer";
 import { MotionDrawerShell } from "./ActionPrimitives";
 
 function setupDom() {
@@ -33,17 +37,96 @@ function setupDom() {
   };
 }
 
-function dispatchEscape(dom: JSDOM, opts: { cancelable?: boolean } = {}) {
+function dispatchEscape(
+  dom: JSDOM,
+  target: EventTarget = dom.window.window,
+  opts: {
+    cancelable?: boolean;
+    ctrlKey?: boolean;
+    metaKey?: boolean;
+    altKey?: boolean;
+    shiftKey?: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
+  } = {},
+) {
   const event = new dom.window.KeyboardEvent("keydown", {
     key: "Escape",
     bubbles: true,
     cancelable: opts.cancelable ?? true,
+    ctrlKey: opts.ctrlKey,
+    metaKey: opts.metaKey,
+    altKey: opts.altKey,
+    shiftKey: opts.shiftKey,
   });
-  dom.window.window.dispatchEvent(event);
+  if (opts.isComposing) {
+    Object.defineProperty(event, "isComposing", { value: true });
+  }
+  if (opts.keyCode !== undefined) {
+    Object.defineProperty(event, "keyCode", { value: opts.keyCode });
+  }
+  target.dispatchEvent(event);
   return event;
 }
 
-test("MotionDrawerShell closes on Escape with preventDefault and yields to ConfirmDialog alertdialog", async () => {
+function buildFindingDetail(id: string): FindingDetail {
+  return {
+    verification_control: {
+      verify_status: "pending",
+      subject_revision: "git:abc12345",
+      latest_round_id: null,
+    },
+    finding: {
+      id,
+      project_id: "proj-esc",
+      job_id: "job-analyze-1",
+      node_id: "node-finding-1",
+      fingerprint: `fp-${id}`,
+      title: `租户隔离缺陷 (${id})`,
+      severity: "high",
+      profile: "web-authz",
+      category: "idor",
+      tags_json: [],
+      evidence_refs_json: [],
+      scoring_json: {},
+      location: "src/export.ts:42",
+      summary: "导出路径缺少租户校验。",
+      verify_status: "pending",
+      disposition: "open",
+      disposition_note: null,
+      disposition_by: null,
+      disposition_at: null,
+      created_at: "2026-12-23T08:00:00.000Z",
+      raw_json: {},
+      source_job_type: "analyze",
+      source_job_status: "succeeded",
+    },
+    verification_jobs: [],
+    source_events: [],
+    verification_rounds: [],
+    trace: {
+      source: {
+        job_id: "job-analyze-1",
+        job_type: "analyze",
+        job_status: "succeeded",
+        node_id: "node-finding-1",
+        job_node_id: "node-job-1",
+        canvas_id: "canvas-1",
+        at: "2026-12-23T08:00:00.000Z",
+      },
+      evidence: { review: [], test: [] },
+      rounds: [],
+      intents: [],
+      hubs: [],
+      flow: { nodes: [], edges: [] },
+      gaps: [],
+      node_ids: ["node-finding-1"],
+      edge_ids: [],
+    },
+  };
+}
+
+test("MotionDrawerShell Escape respects IME, modifiers, topmost modal, and ConfirmDialog priority", async () => {
   const env = setupDom();
   const { createRoot } = await import("react-dom/client");
   const root = createRoot(env.dom.window.document.getElementById("root")!);
@@ -83,6 +166,28 @@ test("MotionDrawerShell closes on Escape with preventDefault and yields to Confi
     });
     assert.ok(env.dom.window.document.querySelector('[role="dialog"][aria-label="测试抽屉"]'));
 
+    // IME composition and modified Escape must not close the drawer.
+    await act(async () => {
+      dispatchEscape(env.dom, env.dom.window.window, { isComposing: true });
+      dispatchEscape(env.dom, env.dom.window.window, { keyCode: 229 });
+      dispatchEscape(env.dom, env.dom.window.window, { ctrlKey: true });
+      dispatchEscape(env.dom, env.dom.window.window, { metaKey: true });
+      dispatchEscape(env.dom, env.dom.window.window, { altKey: true });
+      dispatchEscape(env.dom, env.dom.window.window, { shiftKey: true });
+    });
+    assert.equal(closeCalls, 0);
+
+    // Stacked topmost modal dialog prevents lower drawer from closing.
+    const topModal = env.dom.window.document.createElement("div");
+    topModal.setAttribute("role", "dialog");
+    topModal.setAttribute("aria-modal", "true");
+    env.dom.window.document.body.appendChild(topModal);
+    await act(async () => {
+      dispatchEscape(env.dom);
+    });
+    assert.equal(closeCalls, 0);
+    topModal.remove();
+
     // Open ConfirmDialog inside the drawer.
     const trigger = env.dom.window.document.querySelector("button")!;
     await act(async () => {
@@ -112,50 +217,53 @@ test("MotionDrawerShell closes on Escape with preventDefault and yields to Confi
   }
 });
 
-test("FindingDetailPanel closes on Escape and yields while alertdialog is present", async () => {
+test("FindingDetailPanel real ConfirmDialog closes first on Escape, then closes drawer", async () => {
   const env = setupDom();
   const { createRoot } = await import("react-dom/client");
   const root = createRoot(env.dom.window.document.getElementById("root")!);
   const originalFinding = api.finding;
   const originalReports = api.findingReports;
+  const originalAuth = api.authMe;
   let closeCalls = 0;
 
-  api.finding = () => new Promise(() => {});
-  api.findingReports = () => new Promise(() => {});
+  api.finding = async (id) => buildFindingDetail(id);
+  api.findingReports = async () => [];
+  api.authMe = async () => ({
+    authenticated: true,
+    auth_required: true,
+    actor: { type: "api_token", name: "viewer", project_id: "proj-esc", scopes: ["tasks:read"] },
+  }) as AuthMe;
 
   try {
     await act(async () => {
       root.render(
-        <ConfirmDialogProvider>
-          <FindingDetailPanel findingId="finding-esc-test" onClose={() => { closeCalls += 1; }} />
-        </ConfirmDialogProvider>,
+        <MemoryRouter>
+          <ConfirmDialogProvider>
+            <FindingDetailPanel findingId="finding-esc-test" onClose={() => { closeCalls += 1; }} />
+          </ConfirmDialogProvider>
+        </MemoryRouter>,
       );
     });
     assert.ok(env.dom.window.document.querySelector('[role="dialog"][aria-label="Finding 详情"]'));
 
-    // When an alertdialog is present, Escape does not close FindingDetailPanel.
-    const alertDialog = env.dom.window.document.createElement("div");
-    alertDialog.setAttribute("role", "alertdialog");
-    env.dom.window.document.body.appendChild(alertDialog);
+    // Click the real "强制验证" action button to open ConfirmDialog.
+    const forceVerifyBtn = [...env.dom.window.document.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.includes("强制验证"),
+    );
+    assert.ok(forceVerifyBtn, "loaded FindingDetailPanel should render 强制验证 button");
+    await act(async () => {
+      forceVerifyBtn.click();
+    });
+    assert.ok(env.dom.window.document.querySelector('[role="alertdialog"]'));
+
+    // First Escape closes only the real ConfirmDialog.
     await act(async () => {
       dispatchEscape(env.dom);
     });
-    assert.equal(closeCalls, 0);
-    alertDialog.remove();
-
-    // When an earlier listener already prevented default, Escape does not close FindingDetailPanel.
-    await act(async () => {
-      const event = new env.dom.window.KeyboardEvent("keydown", {
-        key: "Escape",
-        bubbles: true,
-        cancelable: true,
-      });
-      event.preventDefault();
-      env.dom.window.window.dispatchEvent(event);
-    });
+    assert.equal(env.dom.window.document.querySelector('[role="alertdialog"]'), null);
     assert.equal(closeCalls, 0);
 
-    // Without alertdialog, Escape closes FindingDetailPanel and prevents default.
+    // Second Escape closes FindingDetailPanel and prevents default.
     let escapeEvent: KeyboardEvent | null = null;
     await act(async () => {
       escapeEvent = dispatchEscape(env.dom);
@@ -166,6 +274,178 @@ test("FindingDetailPanel closes on Escape and yields while alertdialog is presen
     await act(async () => root.unmount());
     api.finding = originalFinding;
     api.findingReports = originalReports;
+    api.authMe = originalAuth;
     env.restore();
   }
+});
+
+test("DashboardSignalDrawer calls onClose once on Escape and yields to alertdialog", async () => {
+  const env = setupDom();
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(env.dom.window.document.getElementById("root")!);
+  let closeCalls = 0;
+
+  try {
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <DashboardSignalDrawer
+            inspected={{
+              kind: "finding",
+              item: {
+                id: "f-1",
+                title: "示例风险发现",
+                severity: "high",
+                verify_status: "pending",
+                disposition: "open",
+                project_id: "proj-1",
+                project_name: "演示项目",
+                created_at: "2026-12-23T08:00:00.000Z",
+              },
+            }}
+            onClose={() => { closeCalls += 1; }}
+          />
+        </MemoryRouter>,
+      );
+    });
+    assert.ok(env.dom.window.document.querySelector('[role="dialog"][aria-label="风险发现速览"]'));
+
+    const alertDialog = env.dom.window.document.createElement("div");
+    alertDialog.setAttribute("role", "alertdialog");
+    env.dom.window.document.body.appendChild(alertDialog);
+    await act(async () => {
+      dispatchEscape(env.dom);
+    });
+    assert.equal(closeCalls, 0);
+    alertDialog.remove();
+
+    await act(async () => {
+      dispatchEscape(env.dom);
+    });
+    assert.equal(closeCalls, 1, "single Escape must invoke onClose exactly once");
+  } finally {
+    await act(async () => root.unmount());
+    env.restore();
+  }
+});
+
+test("closing FindingDetailPanel via Escape keeps underlying useCanvasSync selection even when focus is in sidebar aside", async () => {
+  const env = setupDom();
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(env.dom.window.document.getElementById("root")!);
+  const originalFinding = api.finding;
+  const originalReports = api.findingReports;
+  const originalAuth = api.authMe;
+  const originalCanvasSummary = api.canvasSummary;
+  const originalCanvasNode = api.canvasNode;
+  const originalCanvasDelta = api.canvasDelta;
+  const originalCanvasBroadcasts = api.canvasBroadcasts;
+  const originalCanvasMessages = api.canvasMessages;
+  let drawerClosed = 0;
+
+  const targetNode = {
+    id: "node-1",
+    canvas_id: "canvas-esc",
+    node_type: "target",
+    title: "目标节点",
+    status: "running",
+    body_json: {},
+    created_at: "2026-12-23T08:00:00.000Z",
+    updated_at: "2026-12-23T08:00:00.000Z",
+  };
+  api.finding = async (id) => buildFindingDetail(id);
+  api.findingReports = async () => [];
+  api.authMe = async () => ({
+    authenticated: true,
+    auth_required: true,
+    actor: { type: "api_token", name: "viewer", project_id: "proj-esc", scopes: ["tasks:read"] },
+  }) as AuthMe;
+  api.canvasSummary = async () => ({
+    revision: "1",
+    watermark: "1",
+    canvas: {
+      id: "canvas-esc",
+      project_id: "proj-esc",
+      title: "Esc Canvas",
+      status: "running",
+      created_at: "2026-12-23T08:00:00.000Z",
+    },
+    nodes: [targetNode],
+    edges: [],
+    jobs: [],
+    findings: [],
+  }) as never;
+  api.canvasNode = async () => ({ node: targetNode }) as never;
+  api.canvasDelta = () => new Promise(() => {});
+  api.canvasBroadcasts = () => new Promise(() => {});
+  api.canvasMessages = () => new Promise(() => {});
+
+  function CanvasWithFindingDrawer() {
+    const rootRef = useRef<HTMLDivElement>(null);
+    const { selected } = useCanvasSync({
+      canvasId: "canvas-esc",
+      active: true,
+      canvasRootRef: rootRef,
+      focusNodeId: "node-1",
+    });
+    const [findingOpen, setFindingOpen] = useState(true);
+    return (
+      <div ref={rootRef}>
+        <aside>
+          <button id="sidebar-focus" type="button">
+            {selected ? `selected:${selected.id}` : "selected:none"}
+          </button>
+        </aside>
+        {findingOpen && (
+          <FindingDetailPanel
+            findingId="finding-esc-canvas"
+            onClose={() => {
+              drawerClosed += 1;
+              setFindingOpen(false);
+            }}
+          />
+        )}
+      </div>
+    );
+  }
+
+  try {
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ConfirmDialogProvider>
+            <CanvasWithFindingDrawer />
+          </ConfirmDialogProvider>
+        </MemoryRouter>,
+      );
+    });
+    const sidebarButton = env.dom.window.document.getElementById("sidebar-focus")!;
+    assert.equal(sidebarButton.textContent, "selected:node-1");
+
+    // Simulate Escape originating from the underlying sidebar aside while FindingDetailPanel is open.
+    await act(async () => {
+      dispatchEscape(env.dom, sidebarButton);
+    });
+    assert.equal(drawerClosed, 1);
+    assert.equal(sidebarButton.textContent, "selected:node-1", "Escape must not clear underlying canvas selection");
+  } finally {
+    await act(async () => root.unmount());
+    api.finding = originalFinding;
+    api.findingReports = originalReports;
+    api.authMe = originalAuth;
+    api.canvasSummary = originalCanvasSummary;
+    api.canvasNode = originalCanvasNode;
+    api.canvasDelta = originalCanvasDelta;
+    api.canvasBroadcasts = originalCanvasBroadcasts;
+    api.canvasMessages = originalCanvasMessages;
+    env.restore();
+  }
+});
+
+test("SurfaceTreeView Escape listener yields to dialogs, alertdialogs, listboxes, IME, modifiers, and defaultPrevented", () => {
+  const source = readFileSync(new URL("../../canvas/SurfaceTreeView.tsx", import.meta.url), "utf8");
+  assert.match(source, /event\.defaultPrevented/);
+  assert.match(source, /event\.isComposing \|\|\s*event\.keyCode === 229/);
+  assert.match(source, /event\.ctrlKey \|\|\s*event\.metaKey \|\|\s*event\.altKey \|\|\s*event\.shiftKey/);
+  assert.match(source, /document\.querySelector\('\[role="dialog"\], \[role="alertdialog"\], \[role="listbox"\]'\)/);
 });

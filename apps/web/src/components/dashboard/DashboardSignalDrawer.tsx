@@ -1,6 +1,5 @@
 import { X } from "@phosphor-icons/react";
 import { ArrowUpRight, TriangleAlert } from "kubai-icons-react";
-import { useEffect } from "react";
 import { Link } from "react-router-dom";
 import type { DashboardOpsHighRiskItem, FindingSummary, JobSummary } from "../../api";
 import { formatDurationMs } from "../../dashboard-overview";
@@ -91,15 +90,6 @@ export function DashboardSignalDrawer({
   inspected: DashboardInspectedItem | null;
   onClose: () => void;
 }) {
-  useEffect(() => {
-    if (!inspected) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [inspected, onClose]);
-
   if (!inspected) return null;
 
   if (inspected.kind === "finding") {

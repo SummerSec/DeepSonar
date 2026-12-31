@@ -501,11 +501,11 @@ if (!testDatabaseUrl) {
     } finally {
       await sql`UPDATE global_settings SET rules_json = ${sql.json(originalRules as never)}, updated_at = now() WHERE id = 'global'`;
       await sql`DELETE FROM finding_verification_rounds WHERE finding_id = ANY(${findingIds}::uuid[])`;
+      await sql`UPDATE jobs SET parent_job_id = NULL, finding_id = NULL WHERE canvas_id = ANY(${[canvasId, secondCanvasId]})`;
       await sql`DELETE FROM findings WHERE id = ANY(${findingIds}::uuid[])`;
       await sql`DELETE FROM canvas_edges WHERE canvas_id = ANY(${[canvasId, secondCanvasId]})`;
       await sql`DELETE FROM canvas_nodes WHERE canvas_id = ANY(${[canvasId, secondCanvasId]})`;
       await sql`DELETE FROM task_reports WHERE canvas_id = ANY(${[canvasId, secondCanvasId]})`;
-      await sql`UPDATE jobs SET parent_job_id = NULL WHERE canvas_id = ANY(${[canvasId, secondCanvasId]})`;
       await sql`DELETE FROM jobs WHERE canvas_id = ANY(${[canvasId, secondCanvasId]})`;
       await sql`DELETE FROM canvases WHERE id = ANY(${[canvasId, secondCanvasId]})`;
       await deleteProjectsLeavingAuditShells(sql, [projectId, secondProjectId]);

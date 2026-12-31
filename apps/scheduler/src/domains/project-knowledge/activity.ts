@@ -14,6 +14,7 @@ const safeReasons = new Set([
   "unknown_external_effect", "job_failed", "job_timeout", "evaluator_missing_record", "reviewer_missing_record",
   "project_sources_collected",
   "scheduler_admission_failed",
+  "legacy_batch_retired",
 ]);
 const safeSkipReasons = new Set([
   "project_archived", "excluded_job_type", "knowledge_governance_job", "job_not_succeeded",

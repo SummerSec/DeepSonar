@@ -110,7 +110,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 3. **归档、永久删除与孤儿 Blob 回收（#2014 / #2147，schema 121；默认值核对 2026-12-31）**：
    - `retention_enabled` 只默认授权可恢复归档。新项目、无策略行和升级的旧项目均未授权永久删除（`purge_enabled=false`）。项目写入者可单独授权，关闭归档时一并撤销。重启归档不会恢复删除授权。人工审核前可在项目资产行选择「审核保留」，解除前所有版本都禁止永久删除。
    - `project_reusable` 按最新版本创建、恢复、交付、引用、附件与成功访问时间滑动归档，默认 90 天。归档不影响原报告与附件查阅。启用永久删除后，已归档资产满宽限期（默认 30 天）且无报告、消息附件、活跃作业、审核保留或隔离保护才可永久删除。
-   - `canvas_artifact` 默认保留 7 天。只有明确归档并有归档时间，或活跃画布最近的作业实际启动并成功结束且有明确成功的根节点或报告，才计算期限。取归档、作业结束、终态更新、版本创建与恢复的最晚时间。暂停（含 `hub_paused`、`convergence.hub_paused` 和人工执行暂停）、在途作业、失败待重试、待调度、终态未知、来源缺失或仍有引用均保留。手动重试和删除任务不等待周期：仅在授权范围内先锁定未提升、无外部引用、无审核保留的工件，重试先清除再冻结，删除先删画布再按锁定清单清除；事务失败全部回滚。
+   - `canvas_artifact` 默认保留 7 天。只有明确归档并有归档时间，或活跃画布最近的作业实际启动并成功结束且有明确成功的根节点或报告，才计算期限。取归档、作业结束、终态更新、版本创建与恢复的最晚时间。归档会暂停调度，该暂停不阻止归档工件计算期限。取消归档后按活跃画布判断，暂停、失败待重试、待调度或终态未知均保留。无论是否归档，有在途作业、审核保留、报告引用、消息附件或缺少来源时均保留。手动重试和删除任务不等待周期：仅在授权范围内先锁定未提升、无外部引用、无审核保留的工件，重试先清除再冻结，删除先删画布再按锁定清单清除；事务失败全部回滚。
    - `POST /projects/:id/shared-assets/retention/sweep` 默认预览。三类操作共用 `limit`，先归档再删除。仅传 `dry_run:false` 只归档。Web 以 `confirm_archive` 指定本批归档项的 ID 和版号，执行永久删除还须回传本批 `purge_candidates` 为 `confirm_purge`，服务端只处理项目内仍匹配的版本、路径、生命周期和期限；后台巡检按项目显式授权执行。各项目故障隔离，最终独立运行全库回收。
    - [孤儿 Blob 回收](../apps/scheduler/src/domains/shared-assets/blob-gc.ts)每轮枚举全部引用根（包括上传预留）；任一根无法解析则整批停止。逐个锁定摘要并按索引复核当前引用和宽限期。仅在即将删除该对象时提交 `gc_pending` 阻止复用，收到中止请求后不再处理下一项。存储回执未知或数据库提交失败时保留标记。后续巡检只读核实，确认对象不存在后清除索引；对象仍在则告警并阻止自动重放，需核对存储操作回执。确认删除前，该摘要的上传返回 `503 asset_blob_gc_pending`，内部锁或数据库故障不得记为官方目录下载失败。技能清单发布、历史导入和知识登记共用摘要锁。
    - 目录接口支持 `status=active|archived`，Web「共享文件」页提供「活跃 / 归档」切换与归档恢复（`POST /shared-assets/:id/restore` 事务内复核写权限、精确键与前缀路径冲突）。
@@ -231,7 +231,9 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 共享资产在容器内挂载为普通目录树。若 `a/b.json` 与 `a/b.json/c.csv` 并存，`cp` 先写出文件后，再为子路径执行 `mkdir` 会触发 `EEXIST`；单条路径冲突即可导致整个 Job 在 provision 前失败（现场曾因单条冲突导致 2898 条资产整体挂载失败）。
 
-- **发布期校验**：`createSharedAsset` 在 scope 级 advisory lock / transaction 内执行前缀检查。命名空间与挂载命名空间一致（`platform`、单个 `project` 或单个 `finding`），不同 Finding 下的同名前缀不构成冲突。命中冲突时返回 `shared_asset_path_conflict` 并给出**两个冲突键**：Agent 发布侧转为可重试的 `invalid_payload`（`path` 为 `key`），HTTP 上传返回 `409`。
+- **创建与恢复共用[事务守卫](../apps/scheduler/src/domains/shared-assets/activation.ts)（#2043）**：平台、单个项目和单个 Finding 各自拥有独立的活跃目录。按作用域获取事务锁（UUID 大小写归一），复核写权限和归属后检查同名键和父子路径，持锁到提交。恢复还须锁定并复查归档行。并发写入冲突路径时，后到者只能在前一笔提交后看到新键。
+- **按目录段匹配**：将 `/` 分隔的祖先键交给 `= ANY(...)`，子路径用 PostgreSQL `starts_with(logical_key, key || '/')`。不把 JavaScript 的 UTF-16 长度当作数据库字符数。`a/🔥` 与 `a/🔥/b.txt` 冲突，与 `a/🔥2/b.txt` 可以共存。
+- **冲突反馈**：同名创建沿用不可变键与 Agent 追加版本规则。父子路径冲突时，Agent 仍收到含两个键的可修正提示（`path=key`）；HTTP 上传返回 `409 shared_asset_path_conflict`，恢复返回 `409 asset_restore_key_conflict`。同时具有 `assets:read` 才返回冲突键和方向。失败的恢复保留归档状态。
 - **物化侧纵深防御**：`assertSharedAssetManifestPaths` 在 staging 前检查同一挂载根下的清单前缀冲突及保留名 `catalog.json`，命中时抛出 `shared_assets_manifest_conflict`（附两个冲突键），避免原始 `EEXIST` 与随机 staging 路径暴露到 Job 终态。存量冲突数据需人工改名或归档后再重派。
 
 ### Agent 工具与存储后端边界

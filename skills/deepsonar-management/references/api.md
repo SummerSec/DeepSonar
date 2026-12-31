@@ -354,6 +354,8 @@ CLI 的 `project-settings update` 只封装 `--rules` 和 `--finding-protocol`�
 
 ### RoleConfig（角色 → agent 配置；声明式全量替换）
 
+全局和项目 PUT：仅创建时传 `expected_config_id: null`，不传版本。新建项目覆盖不能借用全局 ID 或版本。更新时建议同时传 `expected_config_id`（所读配置的 UUID）和 `expected_version`（所读正整数版本）。仅传一项时只校验该项；两项均省略时无条件创建或覆盖。条件不符（含他人抢先创建）返回 `409 ROLE_CONFIG_VERSION_CONFLICT`，请重新读取并核对改动后再提交。PUT、知悉和重置返回本次写入的完整配置。
+
 全局 PUT 示例（字段以严格的 [RoleConfigPutBody](../../../apps/scheduler/src/role-config-schema.ts) 为准；不是重置现有配置的建议）：
 
 ```json
@@ -514,12 +516,12 @@ LLM `provider` 表示 Gateway wire protocol：`anthropic` = Anthropic Messages�
 | PATCH | /projects/:id/settings | agents:write | `device_access_enabled: true\|false\|null` 项目级 opt-in（默认关；null 清除）。设备租约的发放前置就是它 |
 | GET | /projects/:id/settings | agents:read | 返回 `device_access_enabled` |
 | GET | /devices | tasks:read | 设备注册表：`?status=&project_id=&limit=`（默认 200，上限 500）；项目级 token 只看到本项目设备；同一响应回报每个 rig 的 `broker_configured` / `admission`，一个 rig 不可达不影响其它 rig 的结论 |
-| POST | /devices | admin | 登记设备 `{key, project_id?, rig_id, model, transport, capabilities?, spec?}`；`rig_id` 必须已在 `DEEPSONAR_DEVICE_RIGS` 配好，否则 `400 INVALID_RIG`；登记后立即推送 broker 期望集合 |
+| POST | /devices | admin | 登记设备 `{key, project_id?, rig_id, model, transport, capabilities?, spec?}`；`rig_id` 必须已在 `DEEPSONAR_DEVICE_RIGS` 配好，否则 `400 INVALID_RIG`；登记后立即推送 broker 期望集合，返回 `{device, rig_pushes}` |
 | PATCH | /devices/:id | admin | `{action}` 改设备状态（如上下线）；返回 `{device, rig_pushes}` |
-| DELETE | /devices/:id | admin | 显式 forget 设备；存在活跃租约时 `409`，不删除执行证据 |
+| DELETE | /devices/:id | admin | 删除登记，返回 `{deleted, device_key, rig_pushes}`；存在活跃租约或租约历史时返回 `409` |
 | GET | /devices/:id/events | tasks:read | 该设备的 append-only 事件（不含凭据） |
 | GET | /device-leases | tasks:read | 租约列表：`?state=&job_id=&device_id=&project_id=&limit=`（默认 200，上限 500）；项目级 token 只看到本项目租约 |
-| POST | /device-leases/:id/release | admin | 手工释放该设备全部租约（复用 Job 终态释放路径：置 `released`、设备回 `idle`、通知 broker） |
+| POST | /device-leases/:id/release | admin | 强制释放该租约所属 Job 的在途租约。返回 `{released, rig_pushes}`：`released` 为平台释放数，`rig_pushes` 为逐 rig 准入推送数组。按 `ok` 判断，失败时查看 `reason`。已结束的租约返回 `409`。 |
 
 设备经 **device broker** 暴露为可租借端点，沙箱不直连物理设备：
 

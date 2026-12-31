@@ -298,6 +298,26 @@ test("#2014 Stage 2 归档物理清理宽限期（默认 30 天）与短周期�
   const completed = { ...artifact, canvasStatus: "completed", canvasPaused: false, canvasCompletedAt: finished } as const;
   assert.equal(evaluateCanvasArtifactPurge(completed).eligible, true);
   assert.equal(evaluateCanvasArtifactPurge({ ...completed, canvasStatus: "archived" }).eligible, true);
+  const archived = { ...completed, canvasStatus: "archived", canvasPaused: true } as const;
+  assert.equal(evaluateCanvasArtifactPurge(archived).eligible, true);
+  for (const [changes, reason] of [
+    [{ canvasCompletedAt: null }, "canvas_unfinished"],
+    [{ canvasCompletedAt: new Date(NOW.getTime() - 6 * DAY) }, "within_retention_window"],
+    [{ canvasHasActiveJob: true }, "active_job_candidate"],
+    [{ reviewHold: true }, "review_hold"],
+    [{ assetFacts: { ...noRefs, citedCount: 1 } }, "cited_by_report"],
+    [{ assetFacts: { ...noRefs, messageAttachmentCount: 1 } }, "attached_to_message"],
+    [{ policy: { ...artifact.policy, purge_enabled: false } }, "purge_disabled"],
+  ] as const) {
+    const protectedArtifact = evaluateCanvasArtifactPurge({ ...archived, ...changes });
+    assert.equal(protectedArtifact.eligible, false);
+    assert.deepEqual(protectedArtifact.hold_reasons, [reason]);
+  }
+  for (const canvasStatus of ["active", "completed"] as const) {
+    const restored = evaluateCanvasArtifactPurge({ ...archived, canvasStatus });
+    assert.equal(restored.eligible, false);
+    assert.deepEqual(restored.hold_reasons, ["canvas_unfinished"]);
+  }
   for (const blocked of [
     { lifecycle: "project_reusable" }, { canvasHasActiveJob: true }, { canvasStatus: "unfinished" },
     { canvasStatus: undefined }, { canvasPaused: true }, { canvasPaused: undefined }, { canvasCompletedAt: null },

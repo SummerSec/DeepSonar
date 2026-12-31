@@ -1262,3 +1262,247 @@ test("#2002 任务卡精简：普通卡不写入长 prompt，终态卡隐藏行�
     env.cleanup();
   }
 });
+
+test("#2127 未收尾筛选命中阻断诊断与失败未收尾任务，排除正常完成、正常运行、暂停与主动等待/自动恢复态", async () => {
+  const baseDiag = {
+    last_progress_source: "最后结束的运行",
+    stop_reason: "未收尾",
+    available_actions: ["查看运行详情"],
+    owner: "任务负责人",
+    missing_evidence: null,
+    created_vs_finished_diverged: false,
+    last_terminal_job_id: null,
+    last_terminal_job_status: null,
+    last_created_job_id: null,
+    last_created_job_status: null,
+    read_only: true as const,
+    authorizes_retry: false as const,
+  };
+  const env = await mountTasksPage();
+  try {
+    await act(async () => env.request().resolve([
+      canvas("启动前失败", 0, {
+        job_count: 1,
+        started_at: null,
+        ended_at: "2026-12-20T01:00:00.000Z",
+        last_terminal_job_status: "failed",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "never_started_failed",
+          stop_reason: "运行在进入执行前已终态结束",
+          blocker: "NEVER_STARTED_TERMINAL",
+        },
+      }),
+      canvas("已取消未报告", 0, {
+        job_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        ended_at: "2026-12-20T01:05:00.000Z",
+        last_terminal_job_status: "cancelled",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "cancelled_unreported",
+          stop_reason: "最后结束的运行已取消，暂无有效报告",
+          blocker: "EXECUTION_CANCELLED",
+        },
+      }),
+      canvas("根节点失败", 0, {
+        job_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        ended_at: "2026-12-20T01:05:00.000Z",
+        root_status: "failed",
+        last_terminal_job_status: "failed",
+      }),
+      canvas("报告失败", 0, {
+        job_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        ended_at: "2026-12-20T01:05:00.000Z",
+        root_status: "active",
+        report_status: "failed",
+        last_terminal_job_status: "failed",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "interrupted",
+          stop_reason: "最后结束的运行失败，当前无后续运行",
+          blocker: "EXECUTION_FAILED",
+          owner: "操作员",
+        },
+      }),
+      canvas("根成功但报告失败", 0, {
+        job_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        ended_at: "2026-12-20T01:05:00.000Z",
+        root_status: "succeeded",
+        report_status: "failed",
+        last_terminal_job_status: "succeeded",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "none",
+          stop_reason: "已有实际执行且根节点或报告已成功收口。",
+          blocker: null,
+          owner: "无需处理",
+        },
+      }),
+      canvas("未结清外部操作", 0, {
+        job_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        ended_at: "2026-12-20T01:05:00.000Z",
+        root_status: "succeeded",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "unsettled_effect",
+          stop_reason: "存在未结清外部操作，请核对回执",
+          blocker: "EXTERNAL_EFFECT_UNSETTLED",
+        },
+      }),
+      canvas("过期报告阶段无终态", 0, {
+        job_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        ended_at: null,
+        root_status: "reporting",
+        report_status: "generating",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "none",
+          stop_reason: "历史记录停留在报告/分析阶段，但当前无活动运行，无法确认报告是否仍在生成。",
+          blocker: "MISSING_COMPLETION_OR_REPORT",
+        },
+      }),
+      canvas("未归因等待", 0, {
+        job_count: 1,
+        active_count: 1,
+        execution_active_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        last_job_status: "waiting_human",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "waiting_state_unattributed",
+          stop_reason: "运行处于等待状态，但缺少可回复问题或恢复移交依据，待核对。",
+          blocker: "WAITING_STATE_UNATTRIBUTED",
+          owner: "平台管理员",
+        },
+      }),
+      canvas("主动暂停", 0, {
+        job_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        ended_at: "2026-12-20T01:05:00.000Z",
+        execution_state: "paused",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "paused",
+          stop_reason: "任务执行门禁已暂停，不会领取新的运行。",
+          blocker: "TASK_EXECUTION_PAUSED",
+          owner: "操作员",
+        },
+      }),
+      canvas("暂停排空中", 0, {
+        job_count: 1,
+        active_count: 1,
+        execution_active_count: 1,
+        has_running_job: true,
+        started_at: "2026-12-20T01:00:00.000Z",
+        execution_state: "pausing",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "paused",
+          stop_reason: "已请求暂停，仍有 1 个运行在安全收尾。",
+          blocker: "TASK_EXECUTION_PAUSED",
+          owner: "操作员",
+        },
+      }),
+      canvas("等待人工回复", 0, {
+        job_count: 1,
+        active_count: 1,
+        execution_active_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        last_job_status: "waiting_human",
+        open_human_request_count: 1,
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "waiting_human",
+          stop_reason: "存在运行正在等待人工回复，任务尚未结束。",
+          blocker: "WAITING_HUMAN_RESPONSE",
+        },
+      }),
+      canvas("已回复待续接", 0, {
+        job_count: 1,
+        active_count: 1,
+        execution_active_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        last_job_status: "waiting_human",
+        answered_human_resume_count: 1,
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "answered_human_resuming",
+          stop_reason: "人工请求已回复，正在等待平台自动续接执行。",
+          blocker: "HUMAN_RESPONSE_PENDING_RESUME",
+          owner: "平台自动恢复",
+        },
+      }),
+      canvas("平台恢复等待", 0, {
+        job_count: 1,
+        active_count: 1,
+        execution_active_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        last_job_status: "waiting_human",
+        platform_recovery_wait_count: 1,
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "platform_recovery_wait",
+          stop_reason: "已移交平台完成恢复等待，正在按计划自动核对，无需人工回复。",
+          blocker: "PLATFORM_COMPLETION_RECOVERY",
+          owner: "平台自动恢复",
+        },
+      }),
+      canvas("正常已完成", 1, {
+        job_count: 1,
+        started_at: "2026-12-20T01:00:00.000Z",
+        ended_at: "2026-12-20T01:10:00.000Z",
+        root_status: "succeeded",
+        report_status: "succeeded",
+        last_terminal_job_status: "succeeded",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "none",
+          stop_reason: "已有实际执行且根节点或报告已成功收口。",
+          blocker: null,
+          owner: "无需处理",
+        },
+      }),
+      canvas("正常活跃运行中", 0, {
+        job_count: 1,
+        active_count: 1,
+        execution_active_count: 1,
+        has_running_job: true,
+        started_at: "2026-12-20T01:00:00.000Z",
+        unfinished_diagnostic: {
+          ...baseDiag,
+          kind: "none",
+          stop_reason: "当前仍有 1 个活动运行。",
+          blocker: null,
+          owner: "无需处理",
+        },
+      }),
+    ]));
+
+    await env.select("未收尾");
+    const titles = env.cardTitles();
+    assert.deepEqual(
+      new Set(titles),
+      new Set([
+        "启动前失败",
+        "已取消未报告",
+        "根节点失败",
+        "报告失败",
+        "根成功但报告失败",
+        "未结清外部操作",
+        "过期报告阶段无终态",
+        "未归因等待",
+      ]),
+    );
+    for (const excluded of ["主动暂停", "暂停排空中", "等待人工回复", "已回复待续接", "平台恢复等待", "正常已完成", "正常活跃运行中"]) {
+      assert.ok(!titles.includes(excluded), `should exclude ${excluded}`);
+    }
+  } finally {
+    env.cleanup();
+  }
+});

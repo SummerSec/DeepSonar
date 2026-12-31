@@ -181,11 +181,13 @@ test("网关流失败诊断在详情页区分上游报错、流截断、非法 J
   assert.doesNotMatch(missingFlagsHtml, /扫描至流结束|终态用量未观测|观测 0 字节|扫描 0 帧/);
 });
 
-test("job detail Escape closes the drawer but defers to a nested confirmation", () => {
-  assert.match(panel, /event\.key !== "Escape" \|\| event\.defaultPrevented/);
-  assert.match(panel, /document\.querySelector\('\[role="alertdialog"\]'\)/);
-  assert.match(panel, /window\.addEventListener\("keydown", onKeyDown\)/);
-  assert.match(panel, /onClose\(\);/);
+test("job detail Escape closes the drawer via MotionDrawerShell and defers to a nested confirmation", () => {
+  const primitives = readFileSync(new URL("./components/interactions/ActionPrimitives.tsx", import.meta.url), "utf8");
+  assert.match(panel, /<MotionDrawerShell[\s\S]*onClose=\{onClose\}/);
+  assert.doesNotMatch(panel, /window\.addEventListener\("keydown", onKeyDown\)/);
+  assert.match(primitives, /event\.key !== "Escape" \|\|[\s\S]*event\.defaultPrevented/);
+  assert.match(primitives, /document\.querySelector\('\[role="alertdialog"\]'\)/);
+  assert.match(primitives, /window\.addEventListener\("keydown", onKeyDown\)/);
 });
 
 test("live terminal is an explicit, permission-gated mount", () => {

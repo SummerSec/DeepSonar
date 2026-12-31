@@ -228,8 +228,9 @@ test("Fact 详情覆盖三段内容、关闭状态与待人工裁决", () => {
   const panel = source("FactDetailPanel.tsx");
   const primitives = source("components/interactions/ActionPrimitives.tsx");
   assert.match(panel, /aria-label="Fact 详情"/);
-  assert.match(panel, /event\.key !== "Escape"/);
+  assert.doesNotMatch(panel, /window\.addEventListener\("keydown", onKeyDown\)/);
   assert.match(panel, /<MotionDrawerShell[\s\S]*onClose=\{onClose\}/);
+  assert.match(primitives, /event\.key !== "Escape"/);
   assert.match(primitives, /event\.target === event\.currentTarget && onClose\(\)/);
   assert.match(panel, /Fact 不存在或已从当前画布删除/);
   assert.match(panel, />详情</);

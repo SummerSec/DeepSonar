@@ -193,18 +193,6 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
   const [terminalAllowed, setTerminalAllowed] = useState(false);
   const [adminAllowed, setAdminAllowed] = useState(false);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      // ConfirmDialog is portaled; let it handle Escape before closing this drawer.
-      if (document.querySelector('[role="alertdialog"]')) return;
-      event.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
-
   // 初次加载 + 运行中轮询：与调度器账本保持同步
   useEffect(() => {
     let alive = true;

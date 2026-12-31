@@ -1,5 +1,5 @@
 import {
-  assetFacets, type AssetClassification, type AssetClassificationDetail, type AssetClassificationOverride,
+  assetFacets, DeviceLeaseReleaseResponse, type AssetClassification, type AssetClassificationDetail, type AssetClassificationOverride,
   type AssetSelections, type FindingAttentionScope, type FindingInconclusiveBody, type FindingVerificationControl,
   type SharedAssetArtifactRole, type SharedAssetDirectorySort, type SharedAssetLifecycle, type SharedAssetListStatus,
   type SharedAssetRetentionAction, type SharedAssetRetentionProjection, type SharedAssetRetentionSweepResult,
@@ -2295,6 +2295,8 @@ export interface RuntimeKnobOverride {
 }
 
 export type RoleConfigInput = {
+  expected_config_id?: string | null;
+  expected_version?: number;
   agent_cli?: "pi" | "dsh" | null;
   dsh_task_mode?: "standard" | "ptc";
   model?: string | null;
@@ -2358,6 +2360,17 @@ export interface RoleConfigView {
   created_at: string;
   updated_at: string;
   config_files: { path: string; content: string; content_sha256: string }[];
+}
+
+/** 全量 PUT 更新已有配置时，按读取版本原样带回由配置中心管理的字段。 */
+export function roleConfigUpdateFields(view: RoleConfigView) {
+  return {
+    expected_config_id: view.id,
+    expected_version: view.version,
+    context_window_tokens: view.context_window_tokens,
+    sandbox_limits: view.sandbox_limits_json,
+    runtime_knobs: view.runtime_knobs_json,
+  };
 }
 
 /** 全局缺省配置清单项（GET /role-configs/global 附带角色名/标题/kind） */
@@ -2897,14 +2910,7 @@ export interface DeviceRegistry {
 }
 
 /** 一次写操作向每个已配置 rig 的推送结果。 */
-export interface DeviceRigPush {
-  rig: string;
-  devices: number;
-  ok: boolean;
-  revision?: number;
-  mode?: string;
-  reason?: string;
-}
+export type DeviceRigPush = DeviceLeaseReleaseResponse["rig_pushes"][number];
 
 export interface DeviceRegistrationBody {
   key: string;
@@ -2936,11 +2942,14 @@ export const api = {
       "DELETE",
       `/devices/${id}`,
     ),
-  releaseDeviceLease: (id: string) =>
-    send<{ released: number; rig_pushes: DeviceRigPush[] }>(
-      "POST",
-      `/device-leases/${id}/release`,
-    ),
+  releaseDeviceLease: async (id: string) => {
+    const path = `/device-leases/${id}/release`;
+    const receipt = DeviceLeaseReleaseResponse.safeParse(await send<unknown>("POST", path));
+    if (!receipt.success) throw new ApiResponseFormatError({
+      path, status: 200, reason: "invalid_shape", message: "租约释放结果不完整，请刷新列表核对。",
+    });
+    return receipt.data;
+  },
 
   dashboardOverview: () => get<DashboardOverview>("/dashboard/overview"),
   dashboardOps: () => get<DashboardOps>("/dashboard/ops"),

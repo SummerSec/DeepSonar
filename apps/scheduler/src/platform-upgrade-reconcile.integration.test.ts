@@ -243,8 +243,8 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
     await t.test("#1446 广播回执要求本次 Attempt 绑定与送达证据", async () => {
       const job = randomUUID();
       const canvas = `bc-${job.slice(0, 8)}`;
-      await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${job},${project},'explore','failed','{}')`;
       await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'fixture broadcast canvas')`;
+      await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json) VALUES(${job},${project},${canvas},'explore','failed','{}')`;
       const [factNode] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,verification_status) VALUES(${randomUUID()},${canvas},'fact','事实','unverified') RETURNING id`;
       const effectId = `n${String(factNode.id)}:${job}:1`;
       const attemptId = await db.begin(async (tx) => {
@@ -272,8 +272,8 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       // 不能用上面终态后的记录串验（那样即使中断入口什么都没处理也会通过）。
       const interruptJob = randomUUID();
       const interruptCanvas = `ic-${interruptJob.slice(0, 8)}`;
-      await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${interruptJob},${project},'explore','running','{}')`;
       await db`INSERT INTO canvases(id,project_id,title) VALUES(${interruptCanvas},${project},'interrupt canvas')`;
+      await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json) VALUES(${interruptJob},${project},${interruptCanvas},'explore','running','{}')`;
       const [interruptNode] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,verification_status,job_id)
         VALUES(${randomUUID()},${interruptCanvas},'fact','事实','unverified',${interruptJob}) RETURNING id`;
       const interruptEffectId = `n${String(interruptNode.id)}:${interruptJob}:1`;
@@ -301,8 +301,8 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       // 对照：同一条中断入口，在有本轮送达回执时必须结算为 delivered。
       const deliveredJob = randomUUID();
       const deliveredCanvas = `dc-${deliveredJob.slice(0, 8)}`;
-      await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${deliveredJob},${project},'explore','running','{}')`;
       await db`INSERT INTO canvases(id,project_id,title) VALUES(${deliveredCanvas},${project},'delivered canvas')`;
+      await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json) VALUES(${deliveredJob},${project},${deliveredCanvas},'explore','running','{}')`;
       const [deliveredNode] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,verification_status,job_id)
         VALUES(${randomUUID()},${deliveredCanvas},'fact','事实','unverified',${deliveredJob}) RETURNING id`;
       const deliveredEffectId = `n${String(deliveredNode.id)}:${deliveredJob}:1`;
@@ -342,8 +342,8 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       const seedMessage = async (status: string, bindOtherAttempt: string | null) => {
         const job = randomUUID();
         const canvas = `hm-${job.slice(0, 8)}`;
-        await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${job},${project},'explore','running','{}')`;
         await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'human message canvas')`;
+        await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json) VALUES(${job},${project},${canvas},'explore','running','{}')`;
         const [node] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,job_id)
           VALUES(${randomUUID()},${canvas},'human','人工消息',${job}) RETURNING id`;
         // 跨轮用例需要一个真实存在的旧 Attempt（attempt_id 有外键）

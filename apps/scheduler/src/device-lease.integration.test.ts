@@ -7,7 +7,7 @@ import postgres from "postgres";
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
 if (testDatabaseUrl) {
-  test("device lease lifecycle is authorized, exclusive, audited and reaped", async () => {
+  test("device lease lifecycle is authorized, exclusive, audited and reaped", async (t) => {
     const adminUrl = new URL(testDatabaseUrl);
     adminUrl.pathname = "/postgres";
     const admin = postgres(adminUrl.toString(), { max: 1 });
@@ -23,18 +23,25 @@ if (testDatabaseUrl) {
     const leaseTtlSec = 600;
     let beforeGrant: (() => Promise<void>) | undefined;
     let brokerLeaseId = "";
+    let invalidId: string | undefined;
+    let wrongTransport = false;
+    const active = new Map<string, string>();
+    const assertReturned = (reason: string) => {
+      const last = brokerCalls.filter((call) => call.path === "/lease/release").at(-1);
+      assert.equal(last?.body.reason, reason);
+      assert.equal(last?.body.lease_id, brokerLeaseId);
+      assert.equal(active.size, 0, "Broker 仍占用设备");
+    };
 
-    // 假 broker：只验证 Scheduler 侧的授权/独占/回收语义，不依赖真机或 adb。
+    // 独占账本只按签发的原始 ID 归还。错配时设备仍忙，不能靠下一次申请覆盖旧租约。
     server = http.createServer((request, response) => {
       let raw = "";
       request.on("data", (chunk) => {
         raw += String(chunk);
       });
       request.on("end", async () => {
-        brokerCalls.push({
-          path: String(request.url ?? ""),
-          body: raw ? (JSON.parse(raw) as Record<string, unknown>) : {},
-        });
+        const body: Record<string, unknown> = raw ? JSON.parse(raw) : {};
+        brokerCalls.push({ path: request.url ?? "", body });
         response.setHeader("content-type", "application/json");
         if (request.url === "/rig/devices") {
           response.writeHead(200).end(JSON.stringify({ revision: 1, mode: "platform" }));
@@ -42,17 +49,18 @@ if (testDatabaseUrl) {
         }
         if (request.url === "/lease/acquire") {
           await beforeGrant?.();
-          brokerLeaseId = randomUUID();
-          const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
-          // 按请求的 transport 回话：broker 是设备真相，调度器只按契约解析（#504）。
-          const transport = body.transport === "hdc" ? "hdc" : "adb";
+          const transport = wrongTransport || body.transport === "hdc" ? "hdc" : "adb";
+          const key = String(body.device_key ?? (transport === "hdc" ? "target-oh-1" : "rig-1"));
+          if ([...active.values()].includes(key)) {
+            response.writeHead(409).end();
+            return;
+          }
+          brokerLeaseId = invalidId ?? randomUUID();
+          active.set(brokerLeaseId, key);
           response.writeHead(201).end(
             JSON.stringify({
               lease_id: brokerLeaseId,
-              device_key: String(
-                body.device_key ??
-                  (transport === "hdc" ? "target-oh-1" : "rig-1"),
-              ),
+              device_key: key,
               model: transport === "hdc" ? null : "Pixel-7",
               transport,
               endpoint: {
@@ -69,9 +77,12 @@ if (testDatabaseUrl) {
           );
           return;
         }
-        response
-          .writeHead(200)
-          .end(JSON.stringify({ ok: true, released: true }));
+        if (request.url === "/lease/release") {
+          const released = typeof body.lease_id === "string" && active.delete(body.lease_id);
+          response.writeHead(200).end(JSON.stringify({ ok: true, released }));
+          return;
+        }
+        response.writeHead(404).end();
       });
     });
     await new Promise<void>((resolve) =>
@@ -164,7 +175,10 @@ if (testDatabaseUrl) {
         1,
       );
       const [leaseRow] = await sql`
-        SELECT state, endpoint_json, attempt_id FROM device_leases WHERE job_id = ${first.jobId}`;
+        SELECT id, state, endpoint_json, attempt_id FROM device_leases WHERE job_id = ${first.jobId}`;
+      assert.equal(leaseRow.id, brokerLeaseId);
+      assert.equal(lease.leaseId, brokerLeaseId);
+      assert.equal(lease.env.DEEPSONAR_DEVICE_LEASE_ID, brokerLeaseId);
       assert.equal(leaseRow.state, "active");
       assert.equal(String(leaseRow.attempt_id), first.attemptId);
       assert.equal(
@@ -237,6 +251,23 @@ if (testDatabaseUrl) {
         1,
       );
 
+      // 即使 HTTP 200，错误 ID 也不能释放原租约，且必须能定位这次未命中。
+      const { config } = await import("./config.js");
+      const rig = config.device.rigs[0];
+      assert.ok(rig);
+      const missingId = randomUUID();
+      const warnings: string[] = [];
+      const warn = t.mock.method(console, "warn", (message: string) => warnings.push(message));
+      assert.equal(await deviceModule.releaseDeviceOnBroker({
+        leaseId: missingId, deviceKey: "rig-1", reason: "manual_release", rig,
+      }), false);
+      warn.mock.restore();
+      assert.deepEqual(warnings.map((line) => JSON.parse(line)), [{
+        scope: "device", operation: "release_broker_lease_missing", leaseId: missingId,
+        rigId: rig.id, reason: "manual_release", released: false,
+      }]);
+      assert.equal(active.get(lease.leaseId), "rig-1");
+
       // 5) 终态释放：租约 released、设备回 idle，broker 收到释放。
       assert.equal(
         await deviceModule.releaseDeviceLeasesForJob(
@@ -254,7 +285,8 @@ if (testDatabaseUrl) {
       const [idleDevice] =
         await sql`SELECT status FROM devices WHERE key = 'rig-1'`;
       assert.equal(idleDevice.status, "idle");
-      assert.equal(brokerCalls.find((call) => call.path === "/lease/release")?.body.lease_id, brokerLeaseId);
+      assertReturned("attempt_terminal");
+      const afterTerminal = brokerCalls.length;
       // 幂等：重复释放不再改动任何行。
       assert.equal(
         await deviceModule.releaseDeviceLeasesForJob(
@@ -263,6 +295,8 @@ if (testDatabaseUrl) {
         ),
         0,
       );
+
+      assert.equal(brokerCalls.length, afterTerminal);
 
       // 6) Reaper 兜底：过期租约 → expired + 设备 idle，并留下 device_events 审计。
       const reapTarget = await insertJob(projectId, canvasId, "test");
@@ -276,6 +310,7 @@ if (testDatabaseUrl) {
       assert.ok(reaped);
       await sql`UPDATE device_leases SET expires_at = now() - interval '1 minute' WHERE id = ${reaped.leaseId}`;
       assert.equal(await deviceModule.reapExpiredDeviceLeases(), 1);
+      assertReturned("expired");
       const [expired] =
         await sql`SELECT state, release_reason FROM device_leases WHERE id = ${reaped.leaseId}`;
       assert.deepEqual(expired, {
@@ -317,6 +352,48 @@ if (testDatabaseUrl) {
       const [noEgressLease] =
         await sql`SELECT count(*)::int AS count FROM device_leases WHERE job_id = ${noEgress.jobId}`;
       assert.equal(noEgressLease.count, 0);
+
+      // 回收后立即让新 Job 借用；人工释放走实际管理路由。
+      const borrow = async () => {
+        const job = await insertJob(projectId, canvasId, "test");
+        const handle = await deviceModule.acquireDeviceLeaseForJob({
+          ...job, projectId, roleName: "test", snapshot: snapshotFor("test"),
+        });
+        assert.ok(handle);
+        assert.equal(active.get(handle.leaseId), "rig-1");
+        return { ...job, leaseId: handle.leaseId };
+      };
+      const manual = await borrow();
+      const { default: Fastify } = await import("fastify");
+      const { registerDeviceRoutes } = await import("./domains/device/routes.js");
+      const app = Fastify();
+      try {
+        registerDeviceRoutes(app);
+        const result = await app.inject({ method: "POST", url: `/device-leases/${manual.leaseId}/release` });
+        assert.equal(result.statusCode, 200, result.payload);
+        assertReturned("manual_release");
+      } finally {
+        await app.close();
+      }
+      const reuse = async () => {
+        const next = await borrow();
+        assert.equal(await deviceModule.releaseDeviceLeasesForJob(next.jobId, "attempt_terminal"), 1);
+        assertReturned("attempt_terminal");
+      };
+      await reuse();
+
+      // 传输不匹配与非规范 UUID 都在落库前拒绝，按原始 ID 归还。
+      wrongTransport = true;
+      await assert.rejects(borrow, /transport/);
+      assertReturned("transport_mismatch");
+      wrongTransport = false;
+      await reuse();
+      for (invalidId of ["not-a-uuid", "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", ` ${randomUUID()} `]) {
+        await assert.rejects(borrow, /设备租约与准入记录不符/);
+        assertReturned("db_rollback");
+      }
+      invalidId = undefined;
+      await reuse();
 
       // 8) 冻结前置（#506）：画布声明设备需求但未允许出网 → 建 Job 阶段就拒；允许出网才附加进快照。
       const freezeNoEgressCanvas = `device-freeze-${randomUUID()}`;
@@ -446,25 +523,33 @@ if (testDatabaseUrl) {
         };
         await assert.rejects(acquire(), { code: "device_not_available" });
         assert.deepEqual(brokerCalls.at(-2)?.body.eligible_keys, ["rig-1"]);
-        assert.equal(brokerCalls.at(-1)?.path, "/lease/release");
-        assert.equal(brokerCalls.at(-1)?.body.lease_id, brokerLeaseId);
+        assertReturned("db_rollback");
         const [row] = await sql`SELECT project_id, status FROM devices WHERE key = 'rig-1'`;
         assert.deepEqual(row, { project_id: owner, status });
         await sql`UPDATE devices SET project_id = ${projectId}, status = 'idle' WHERE key = 'rig-1'`;
       }
       // 预检后才出现的在途租约由部分唯一索引拦截，状态更新也必须回滚。
+      const orphanId = randomUUID();
       beforeGrant = async () => {
-        await sql`INSERT INTO device_leases (device_id, job_id, attempt_id, project_id, state, granted_by)
-          SELECT id, ${second.jobId}, ${second.attemptId}, ${projectId}, 'pending', 'dispatcher'
+        await sql`INSERT INTO device_leases (id, device_id, job_id, attempt_id, project_id, state, granted_by)
+          SELECT ${orphanId}, id, ${second.jobId}, ${second.attemptId}, ${projectId}, 'pending', 'dispatcher'
           FROM devices WHERE key = 'rig-1'`;
       };
       await assert.rejects(acquire(), { code: "device_not_available" });
-      assert.equal(brokerCalls.at(-1)?.body.lease_id, brokerLeaseId);
+      assertReturned("db_rollback");
       const [rolledBack] = await sql`SELECT status FROM devices WHERE key = 'rig-1'`;
       assert.equal(rolledBack.status, "idle");
       beforeGrant = undefined;
+      // 平台有在途记录而 Broker 无此租约时，保留平台释放与准入推送，并报告未命中。
+      const orphanWarning = t.mock.method(console, "warn", (message: string) => warnings.push(message));
       await deviceModule.releaseDeviceLeasesForJobQuietly(second.jobId, "attempt_terminal");
+      orphanWarning.mock.restore();
+      assert.equal(orphanWarning.mock.callCount(), 1);
+      assert.partialDeepStrictEqual(JSON.parse(warnings[1]), {
+        leaseId: orphanId, reason: "attempt_terminal", released: false,
+      });
       assert.equal(brokerCalls.at(-1)?.path, "/rig/devices");
+      await reuse();
       const [none] = await sql`SELECT count(*)::int AS count FROM device_leases WHERE job_id = ${denied.jobId}`;
       assert.equal(none.count, 0);
       const { verifyDeviceEvidenceEntrypoints, verifyTaskDeviceCreation } = await import("./device-verification.fixture.js");

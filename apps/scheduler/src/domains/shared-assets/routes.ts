@@ -7,27 +7,26 @@ import {
   type SharedAssetArtifactRole,
   type SharedAssetLifecycle,
 } from "@deepsonar/shared-types";
-import { normalizeSharedAssetDomainTags, normalizeSharedAssetRole, readStoredDomainTags } from "./artifact-metadata.js";
+import { readStoredDomainTags } from "./artifact-metadata.js";
 import { lockAssetWriteAccess } from "./write-access.js";
-import { AssetConflict, classificationDetail } from "./classification.js";
+import { classificationDetail } from "./classification.js";
 import { audit, recordDurableAudit } from "../../audit.js";
 import { actorHasScope } from "../../auth.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
 import { asSqlExecutor } from "../../db-types.js";
 import { notifyProjectGoalAutopilotInTx } from "../project-goal-autopilot/store.js";
-import { validationHttpError } from "../../http-validation-error.js";
+import { errorReply, parseUpdate, upload, type Edit } from "./write-requests.js";
 import { projectScopeAllows } from "../../project-scope.js";
 import {
-  createSharedAsset,
+  assetQuotaScope,
   deleteSharedAsset,
-  findSharedAssetPathConflict,
+  restoreSharedAsset,
   listSharedAssets,
   sharedAssetMetadataEtag,
   updateSharedAsset,
   type SharedAssetScope,
 } from "./application.js";
-import { CorrectAssetBody, UpdateAssetBody } from "./management-contract.js";
 import { buildSharedAssetPreview } from "./preview.js";
 import {
   DEFAULT_ARCHIVED_PURGE_DAYS,
@@ -81,60 +80,6 @@ const ListQuery = z.object({
   offset: z.coerce.number().int().min(0).default(0),
 }).strict();
 
-type Edit = "file" | "classification" | "text";
-function parseUpdate(req: FastifyRequest, kind: Edit) {
-  if (kind === "classification") return { classification: CorrectAssetBody.parse(req.body) };
-  if (kind === "file") {
-    const headers = req.headers;
-    if (!Buffer.isBuffer(req.body) || headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/octet-stream" ||
-        Object.keys(headers).some((key) => key.startsWith("x-asset-") && key !== "x-asset-content-type")) {
-      throw new Error("asset_update_headers_invalid");
-    }
-    return {
-      expectedVersion: z.coerce.number().int().positive().parse(headers["x-expected-version"]),
-      content: req.body,
-      contentType: z.string().trim().min(1).max(160).optional().parse(headers["x-asset-content-type"]),
-    };
-  }
-  const body = UpdateAssetBody.parse(req.body);
-  return {
-    expectedVersion: body.expected_version, expectedMetadataEtag: body.expected_metadata_etag,
-    content: body.content, contentType: body.content_type, summary: body.summary, labels: body.labels,
-    lifecycle: body.lifecycle, artifactRole: body.artifact_role, domainTags: body.domain_tags,
-  };
-}
-const UploadHeaders = z.object({
-  "x-asset-key": z.string().min(1).max(2160),
-  "x-asset-key-encoding": z.literal("percent").optional(),
-  "content-type": z.string().min(1).max(160),
-  "x-asset-content-type": z.string().min(1).max(160).optional(),
-  "x-asset-labels": z.string().max(4000).optional(),
-  "x-asset-lifecycle": z.enum(sharedAssetLifecycles).optional(),
-  "x-asset-role": z.enum(sharedAssetArtifactRoles).optional(),
-  "x-asset-tags": z.string().max(2000).optional(),
-  "x-asset-source-canvas-id": z.string().trim().min(1).max(200).optional(),
-}).passthrough();
-
-function errorReply(reply: FastifyReply, error: unknown) {
-  if (error instanceof AssetConflict && reply.request.actor && actorHasScope(reply.request.actor, "assets:read")) {
-    return reply.code(409).send({ error: error.message, ...error.details });
-  }
-  // #490: a Zod/validation failure must use the shared envelope, not echo the
-  // raw Zod issue array (which leaks `origin`/`format` and drops error_code).
-  const mapped = validationHttpError(error);
-  if (mapped) return reply.code(mapped.statusCode).send(mapped.body);
-  const code = error instanceof Error ? error.message : "shared_asset_error";
-  if (code === "asset_blob_gc_pending") return reply.code(503).send({ error: code });
-  if (code.includes("not_in_project") || code.includes("forbidden")) return reply.code(403).send({ error: code });
-  if (code.includes("not_found")) return reply.code(404).send({ error: code });
-  if (code.includes("quota") || code.includes("too_large")) return reply.code(413).send({ error: code });
-  if (code === "asset_quarantined" || code === "asset_archived" || code === "asset_already_archived" || code.includes("exists") || code.includes("conflict")) return reply.code(409).send({ error: code });
-  if (/^(asset_|invalid_|shared_asset_|related_finding_|immutable_)/.test(code)) {
-    return reply.code(400).send({ error: code });
-  }
-  return reply.code(500).send({ error: "shared_asset_persistence_failed" });
-}
-
 function requireProject(req: FastifyRequest, reply: FastifyReply, projectId: string): boolean {
   if (!projectScopeAllows(req.actor?.projectId ?? null, projectId)) {
     reply.code(403).send({ error: "project_scope_forbidden" });
@@ -153,65 +98,6 @@ function requireWriter(req: FastifyRequest, reply: FastifyReply, platform = fals
     return false;
   }
   return true;
-}
-
-function parseLabels(raw: string | undefined): Record<string, string> {
-  if (!raw) return {};
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw) as unknown;
-  } catch {
-    // Malformed x-asset-labels JSON is a client error, not a raw parse message.
-    throw new Error("asset_labels_invalid");
-  }
-  return z.record(z.string().min(1).max(60), z.string().max(200)).parse(parsed);
-}
-
-async function upload(req: FastifyRequest, reply: FastifyReply, input: {
-  scope: SharedAssetScope;
-  projectId?: string;
-  findingId?: string;
-}) {
-  let key: string | undefined;
-  try {
-    const headers = UploadHeaders.parse(req.headers);
-    try {
-      key = headers["x-asset-key-encoding"] ? decodeURIComponent(headers["x-asset-key"]) : headers["x-asset-key"];
-    } catch { throw new Error("invalid_asset_key"); }
-    if (key.length > 240 || key.trim().startsWith("/") || /[\\\x00-\x1f\x7f]/.test(key)) throw new Error("invalid_asset_key");
-    if (!Buffer.isBuffer(req.body)) throw new Error("asset_upload_body_required");
-    const bytes = req.body;
-    const rawTags = headers["x-asset-tags"];
-    let parsedTags: string[] | undefined;
-    if (rawTags) {
-      let json: unknown;
-      try { json = JSON.parse(rawTags); } catch { throw new Error("invalid_asset_domain_tags"); }
-      parsedTags = normalizeSharedAssetDomainTags(json);
-    }
-    const created = await createSharedAsset({
-      ...input,
-      key,
-      contentType: headers["x-asset-content-type"] ?? headers["content-type"],
-      bytes,
-      origin: "human",
-      actor: req.actor?.name ?? "anonymous",
-      labels: parseLabels(headers["x-asset-labels"]),
-      lifecycle: headers["x-asset-lifecycle"],
-      sourceCanvasId: headers["x-asset-source-canvas-id"] ?? null,
-      artifactRole: headers["x-asset-role"] ? normalizeSharedAssetRole(headers["x-asset-role"]) : undefined,
-      domainTags: parsedTags,
-      checkAccess: tx => lockAssetWriteAccess(tx, req, input.scope, input.projectId ?? null, false),
-      onBeforeCommit: (tx, assetId, sha256, meta) => recordDurableAudit(req, {
-        action: "shared_asset.upload", projectId: input.projectId ?? null,
-        resourceType: "shared_asset", resourceId: assetId,
-        after: { scope: input.scope, key, sha256, bytes: bytes.byteLength, ...meta },
-      }, tx),
-    });
-    return reply.code(201).send(created);
-  } catch (error) {
-    await audit(req, { action: "shared_asset.upload", projectId: input.projectId ?? null, resourceType: "shared_asset", result: "denied", errorCode: error instanceof Error ? error.message : "shared_asset_error", after: { scope: input.scope, key: key ?? null } });
-    return errorReply(reply, error);
-  }
 }
 
 async function resolveAsset(req: FastifyRequest, assetId: string) {
@@ -670,47 +556,18 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
       const asset = await resolveAsset(req, id);
       if (!requireWriter(req, reply, asset.scope_type === "platform")) return;
       return await sql.begin(async (tx) => {
-        await lockAssetWriteAccess(tx, req, String(asset.scope_type), (asset.project_id as string | null) ?? null, false);
-        const [current] = await tx`
-          SELECT id, status, scope_type, project_id, finding_id, logical_key
-            FROM shared_assets
-           WHERE id = ${id}
-           FOR UPDATE`;
-        if (!current) throw new Error("asset_not_found");
-        if (current.status === "quarantined") throw new Error("asset_quarantined");
-        if (current.status !== "archived") throw new Error("asset_not_archived_conflict");
-        const key = String(current.logical_key);
-        const [collision] = current.scope_type === "platform"
-          ? await tx`SELECT id FROM shared_assets WHERE scope_type='platform' AND logical_key=${key} AND status='active' AND id<>${id} LIMIT 1`
-          : current.scope_type === "finding"
-            ? await tx`SELECT id FROM shared_assets WHERE scope_type='finding' AND finding_id=${String(current.finding_id)} AND logical_key=${key} AND status='active' AND id<>${id} LIMIT 1`
-            : await tx`SELECT id FROM shared_assets WHERE scope_type='project' AND project_id=${String(current.project_id)} AND logical_key=${key} AND status='active' AND id<>${id} LIMIT 1`;
-        if (collision) throw new Error("asset_restore_key_conflict");
-        const prefixCandidates = current.scope_type === "platform"
-          ? await tx`SELECT logical_key FROM shared_assets WHERE status='active' AND scope_type='platform' AND id<>${id} AND logical_key<>${key} AND (left(logical_key, ${key.length + 1})=${`${key}/`} OR left(${key}, char_length(logical_key)+1)=logical_key||'/')`
-          : current.scope_type === "finding"
-            ? await tx`SELECT logical_key FROM shared_assets WHERE status='active' AND scope_type='finding' AND finding_id=${String(current.finding_id)} AND id<>${id} AND logical_key<>${key} AND (left(logical_key, ${key.length + 1})=${`${key}/`} OR left(${key}, char_length(logical_key)+1)=logical_key||'/')`
-            : await tx`SELECT logical_key FROM shared_assets WHERE status='active' AND scope_type='project' AND project_id=${String(current.project_id)} AND id<>${id} AND logical_key<>${key} AND (left(logical_key, ${key.length + 1})=${`${key}/`} OR left(${key}, char_length(logical_key)+1)=logical_key||'/')`;
-        const pathConflict = findSharedAssetPathConflict(key, prefixCandidates.map((row) => String(row.logical_key)));
-        if (pathConflict) {
-          throw new AssetConflict("asset_restore_key_conflict", {
-            conflict_key: pathConflict.key,
-            conflict_direction: pathConflict.direction,
-          });
-        }
-        const [restored] = await tx`
-          UPDATE shared_assets
-             SET status = 'active', archived_at = NULL, restored_at = now()
-           WHERE id = ${id}
-           RETURNING *`;
+        const scope = assetQuotaScope(asset);
+        const restored = await restoreSharedAsset(tx, scope, {
+          id, checkAccess: tx => lockAssetWriteAccess(tx, req, scope.type, scope.projectId ?? null, false),
+        });
         await recordDurableAudit(req, {
           action: "shared_asset.restore",
-          projectId: asset.project_id as string | null,
+          projectId: scope.projectId ?? null,
           resourceType: "shared_asset",
           resourceId: id,
           before: { status: "archived" },
-          after: { status: "active", logical_key: key },
-        }, tx as unknown as typeof sql);
+          after: { status: "active", logical_key: restored.logical_key },
+        }, asSqlExecutor(tx));
         return restored;
       });
     } catch (error) { return errorReply(reply, error); }

@@ -411,8 +411,8 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM event_dedup WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ${projectId})`;
       await sql`DELETE FROM job_event_rate_limits WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ${projectId})`;
       await sql`DELETE FROM finding_verification_rounds WHERE finding_id IN (SELECT id FROM findings WHERE project_id = ${projectId})`;
+      await sql`UPDATE jobs SET parent_job_id = NULL, finding_id = NULL WHERE project_id = ${projectId}`;
       await sql`DELETE FROM findings WHERE project_id = ${projectId}`;
-      await sql`UPDATE jobs SET parent_job_id = NULL WHERE project_id = ${projectId}`;
       await sql`DELETE FROM jobs WHERE project_id = ${projectId}`;
       await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
       await deleteProjectsLeavingAuditShells(sql, [projectId]);

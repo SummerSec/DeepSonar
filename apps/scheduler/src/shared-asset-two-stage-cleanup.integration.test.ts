@@ -200,10 +200,10 @@ if (!testDatabaseUrl) {
         headers: auth,
       });
       assert.equal(archivedList.statusCode, 200, archivedList.payload);
-      const archivedIds = archivedList.json().items.map((item: { id: string }) => item.id);
-      assert.ok(archivedIds.includes(citedOld.id));
-      assert.ok(archivedIds.includes(msgOld.id));
-      assert.ok(archivedIds.includes(orphanReusable.id));
+      const archivedAssetIds = archivedList.json().items.map((item: { id: string }) => item.id);
+      assert.ok(archivedAssetIds.includes(citedOld.id));
+      assert.ok(archivedAssetIds.includes(msgOld.id));
+      assert.ok(archivedAssetIds.includes(orphanReusable.id));
 
       // ADR-0032：归档后普通下载返回 409，但报告引用与消息附件端点仍可读。
       const directDownload = await app.inject({ method: "GET", url: `/shared-assets/${citedOld.id}/content`, headers: auth });
@@ -271,7 +271,12 @@ if (!testDatabaseUrl) {
       // 同一批数据库事实在目录、预览、执行和后台巡检下保持一致。
       const cases = [
         ["完成", {}, "succeeded", "completed", true],
-        ["归档", {}, null, null, true],
+        ["归档手动", {}, null, null, true],
+        ["归档巡检", {}, null, null, true],
+        ["归档未到期", {}, null, null, false],
+        ["归档审核", {}, null, null, false],
+        ["归档在途", {}, null, null, false],
+        ["归档后恢复", {}, "succeeded", "completed", false],
         ["缺少终态", {}, "succeeded", null, false],
         ["未知", {}, "succeeded", "unknown", false],
         ["待调度", {}, "succeeded", "analysis_complete", false],
@@ -284,12 +289,11 @@ if (!testDatabaseUrl) {
         ["等待确认", { convergence: { pending_confirmed_ids: [randomUUID()] } }, "succeeded", "completed", false],
       ] as const;
       const ids = new Map<string, boolean>();
+      const archivedIds = new Map<string, string>();
       for (const [title, target, job, root, eligible] of cases) {
         const id = randomUUID();
-        const archived = title === "归档";
-        await sql`INSERT INTO canvases(id, project_id, title, target_json, status, archived_at)
-          VALUES (${id}, ${projectId}, ${title}, ${sql.json(target)}, ${archived ? "archived" : "active"},
-          CASE WHEN ${archived} THEN now() - interval '8 days' END)`;
+        await sql`INSERT INTO canvases(id, project_id, title, target_json)
+          VALUES (${id}, ${projectId}, ${title}, ${sql.json(target)})`;
         if (job) await sql`INSERT INTO jobs(project_id, canvas_id, type, status, agent_snapshot_json, started_at, finished_at)
           VALUES (${projectId}, ${id}, 'audit', ${job}, '{}', now() - interval '9 days', now() - interval '8 days')`;
         if (root) await sql`INSERT INTO canvas_nodes(canvas_id, node_type, title, status, updated_at)
@@ -298,6 +302,24 @@ if (!testDatabaseUrl) {
           "x-asset-lifecycle": "canvas_artifact", "x-asset-source-canvas-id": id,
         });
         await sql`UPDATE shared_asset_versions SET created_at = now() - interval '8 days' WHERE asset_id = ${item.id}`;
+        if (title.startsWith("归档")) {
+          archivedIds.set(title, item.id);
+          const archive = await app.inject({ method: "POST", url: `/tasks/${id}/archive`, headers: auth });
+          assert.equal(archive.statusCode, 200, archive.payload);
+          if (title === "归档后恢复") {
+            const restore = await app.inject({ method: "POST", url: `/tasks/${id}/unarchive`, headers: auth });
+            assert.equal(restore.statusCode, 200, restore.payload);
+          } else if (title !== "归档未到期") {
+            await sql`UPDATE canvases SET archived_at = now() - interval '8 days' WHERE id = ${id}`;
+          }
+          const [canvas] = await sql`SELECT status, archived_at, target_json FROM canvases WHERE id = ${id}`;
+          assert.equal(canvas.status, title === "归档后恢复" ? "active" : "archived");
+          assert.equal(canvas.archived_at === null, title === "归档后恢复");
+          assert.equal(canvas.target_json.convergence.hub_paused, true);
+          if (title === "归档审核") await hold(item.id, true);
+          if (title === "归档在途") await sql`INSERT INTO jobs(project_id, canvas_id, type, status, agent_snapshot_json)
+            VALUES (${projectId}, ${id}, 'audit', 'pending', '{}')`;
+        }
         ids.set(item.id, eligible);
       }
       await policy({ purge_enabled: false });
@@ -305,12 +327,19 @@ if (!testDatabaseUrl) {
       assert.equal((await retentionModule.runSharedAssetRetentionCleanupPass({ runBlobGc: false })).canvasArtifactsPurgedCount, 0);
       await policy({ purge_enabled: true });
       const preview = await sweep({ dry_run: true });
-      assert.equal(preview.canvas_artifacts_eligible_count, 2);
+      assert.equal(preview.canvas_artifacts_eligible_count, 3);
       const listed = await app.inject({ method: "GET", url: `${directory}?lifecycle=canvas_artifact&limit=100`, headers: auth });
       assert.equal(listed.statusCode, 200, listed.payload);
       const detached = listed.json().items.find((item: { id: string }) => item.id === unapproved.id);
       assert.deepEqual(detached.retention.hold_reasons, ["canvas_unfinished"]);
       assert.equal(detached.retention.eligible, false);
+      for (const [title, reason] of [
+        ["归档未到期", "within_retention_window"], ["归档审核", "review_hold"],
+        ["归档在途", "active_job_candidate"], ["归档后恢复", "canvas_unfinished"],
+      ]) {
+        const asset = listed.json().items.find((item: { id: string }) => item.id === archivedIds.get(title));
+        assert.deepEqual(asset.retention.hold_reasons, [reason], title);
+      }
       for (const [id, eligible] of ids) {
         assert.equal(preview.purge_candidates.some((item: { asset_id: string }) => item.asset_id === id), eligible);
         const projection = listed.json().items.find((item: { id: string }) => item.id === id).retention;
@@ -322,11 +351,16 @@ if (!testDatabaseUrl) {
       assert.equal((await sweep({ dry_run: false })).canvas_artifacts_purged_count, 0);
       const later = await upload("docs/newly-expired.txt", "预览后才到期");
       await sql`UPDATE shared_asset_versions SET created_at = now() - interval '120 days' WHERE asset_id = ${later.id}`;
-      const confirmed = await sweep({ dry_run: false, limit: 1, confirm_archive: [], confirm_purge: first.purge_candidates });
+      const manual = preview.purge_candidates.filter((item: { asset_id: string }) => item.asset_id === archivedIds.get("归档手动"));
+      assert.equal(manual.length, 1);
+      const confirmed = await sweep({ dry_run: false, limit: 1, confirm_archive: [], confirm_purge: manual });
       assert.equal(confirmed.canvas_artifacts_purged_count, 1);
       assert.equal(confirmed.archived_count, 0);
       assert.equal((await sql`SELECT status FROM shared_assets WHERE id = ${later.id}`)[0]?.status, "active");
-      assert.equal((await retentionModule.runSharedAssetRetentionCleanupPass({ runBlobGc: false })).canvasArtifactsPurgedCount, 1);
+      const remaining = await sql`SELECT id FROM shared_assets WHERE id = ANY(${[...archivedIds.values()]}::uuid[])`;
+      assert.equal(remaining.some(row => row.id === archivedIds.get("归档手动")), false);
+      assert.equal(remaining.some(row => row.id === archivedIds.get("归档巡检")), true);
+      assert.equal((await retentionModule.runSharedAssetRetentionCleanupPass({ runBlobGc: false })).canvasArtifactsPurgedCount, 2);
       for (const [id, eligible] of ids) {
         assert.equal((await sql`SELECT id FROM shared_assets WHERE id = ${id}`).length, eligible ? 0 : 1);
       }

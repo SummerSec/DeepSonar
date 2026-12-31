@@ -13,6 +13,7 @@ import { readSharedAssetBlob } from "../shared-assets/index.js";
 import { pumpHumanContinuations } from "../job-control/human-continuation-pump.js";
 import { notifyProjectGoalAutopilotInTx } from "../project-goal-autopilot/store.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
+import { fitPostgresText } from "../event-ingestion/pg-text-safety.js";
 
 const HUB_WAKE_FINISHED_ROOT_STATUSES = new Set(["analysis_complete", "reporting", "succeeded"]);
 
@@ -616,16 +617,17 @@ export async function acknowledgeHumanMessage(jobId: string, messageId: string, 
       const [attempt] = await tx`SELECT id FROM job_attempts WHERE job_id=${jobId} AND status='active' FOR NO KEY UPDATE`;
       if (!attempt) throw Object.assign(new Error("目标 Job 没有活动 Attempt"), { code: "HUMAN_MESSAGE_ATTEMPT_NOT_ACTIVE" });
       if (message.delivery_status !== "injected") throw Object.assign(new Error("消息尚未注入，不能确认"), { code: "HUMAN_MESSAGE_NOT_INJECTED" });
+      const storedSummary = summary === undefined ? null : fitPostgresText(summary, 500);
       const [eventSeq] = await tx`SELECT COALESCE(MAX(job_seq),0)+1 AS next FROM events WHERE job_id=${jobId}`;
       await tx`INSERT INTO events ${tx({
         job_id: jobId,
         event_id: randomUUID(),
         job_seq: Number(eventSeq.next),
         type: "human_message_acknowledged",
-        payload_json: { message_id: messageId, summary: summary ?? null } as never,
+        payload_json: { message_id: messageId, summary: storedSummary } as never,
       })}`;
       const [updated] = await tx`
-        UPDATE human_messages SET delivery_status='acknowledged', acknowledged_at=now(), ack_summary=${summary ?? null}, updated_at=now()
+        UPDATE human_messages SET delivery_status='acknowledged', acknowledged_at=now(), ack_summary=${storedSummary}, updated_at=now()
         WHERE id=${messageId} RETURNING *`;
       await tx`UPDATE canvas_nodes SET status='acknowledged', updated_at=now() WHERE id=${message.human_node_id}`;
       return updated;

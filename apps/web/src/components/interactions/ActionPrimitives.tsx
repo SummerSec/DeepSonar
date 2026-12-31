@@ -260,11 +260,24 @@ export function MotionDrawerShell({
   children: ReactNode;
 }) {
   const reduceMotion = useReducedMotion();
+  const dialogRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey
+      ) return;
       // ConfirmDialog is portaled; let it handle Escape before closing this drawer.
       if (document.querySelector('[role="alertdialog"]')) return;
+      const openDialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      const topmost = openDialogs[openDialogs.length - 1];
+      if (dialogRef.current && topmost && topmost !== dialogRef.current) return;
       event.preventDefault();
       onClose();
     };
@@ -274,6 +287,7 @@ export function MotionDrawerShell({
   if (!canAnimateInDom()) {
     return (
       <div
+        ref={dialogRef}
         className="theme-overlay fixed inset-0 z-50 flex justify-end backdrop-blur-[2px]"
         role="dialog"
         aria-modal="true"
@@ -288,6 +302,7 @@ export function MotionDrawerShell({
   }
   return (
     <motion.div
+      ref={dialogRef}
       initial={reduceMotion ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.16, ease: [0.2, 0.8, 0.2, 1] }}

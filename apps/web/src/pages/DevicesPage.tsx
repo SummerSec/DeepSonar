@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { DeviceEvent, DeviceLease, DeviceRegistry, DeviceRigPush, DeviceSummary } from "../api";
 import { useAuth } from "../auth";
+import { FeedbackNotice } from "../FeedbackNotice";
+import { ApiRequestError } from "../login-error";
+import { useOperationFeedback } from "../use-operation-feedback";
 import { canAccessAnyScope } from "../permissions";
 import { SearchableSelect } from "../SearchableSelect";
 import {
@@ -61,7 +64,7 @@ export function DevicesPage() {
   const [leases, setLeases] = useState<DeviceLease[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { message, kind, flash, clear } = useOperationFeedback();
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState<string | null>(null);
   const [eventsFor, setEventsFor] = useState<string | null>(null);
@@ -109,27 +112,31 @@ export function DevicesPage() {
     };
   }, [canRead, load]);
 
+  const showPushes = useCallback((result: string, pushes: DeviceRigPush[]) => {
+    flash(`${result} · 设备清单推送：${formatRigPushes(pushes)}`, pushes.some((push) => !push.ok) ? "warn" : "ok");
+  }, [flash]);
+
   const runAction = useCallback(
-    async (id: string, action: () => Promise<unknown>, successNotice: string) => {
+    async (id: string, action: () => Promise<{ rig_pushes: DeviceRigPush[] }>, successNotice: string) => {
       setBusy(id);
       setError(null);
-      setNotice(null);
+      clear();
       try {
         const result = await action();
-        setNotice(
-          result && typeof result === "object" && "rig_pushes" in result
-            ? `${successNotice} · ${formatRigPushes((result as { rig_pushes: DeviceRigPush[] }).rig_pushes)}`
-            : successNotice,
-        );
+        const summary = "released" in result && result.released === 0 ? "当前没有可释放的租约" : successNotice;
+        showPushes(summary, result.rig_pushes);
         setConfirmingDelete(null);
         await load();
       } catch (cause) {
-        setError(cause instanceof Error ? cause.message : String(cause));
+        const detail = cause instanceof ApiRequestError
+          ? deviceRemedyHint(cause.errorCode) ?? cause.serverMessage
+          : cause instanceof Error ? cause.message : null;
+        flash(detail || "设备操作结果未知，请刷新列表核对。", "error");
       } finally {
         setBusy(null);
       }
     },
-    [load],
+    [clear, flash, load, showPushes],
   );
 
   const devices = registry?.devices ?? [];
@@ -145,7 +152,7 @@ export function DevicesPage() {
     }
     setBusy("register");
     setError(null);
-    setNotice(null);
+    clear();
     try {
       const result = await api.registerDevice({
         key,
@@ -153,7 +160,7 @@ export function DevicesPage() {
         model: form.model.trim() ? form.model.trim() : null,
         rig_id: form.rig_id,
       });
-      setNotice(`已登记 ${key}（rig ${form.rig_id}）· ${formatRigPushes(result.rig_pushes)}`);
+      showPushes(`已登记 ${key}（rig ${form.rig_id}）`, result.rig_pushes);
       setForm({ key: "", transport: form.transport, model: "", rig_id: form.rig_id });
       await load();
     } catch (cause) {
@@ -291,9 +298,7 @@ export function DevicesPage() {
         </div>
       )}
 
-      {notice ? (
-        <div role="status" className="ds-inline-success">{notice}</div>
-      ) : null}
+      <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
       {error ? (
         <div role="alert" className="ds-inline-alert flex-col">
           <p className="m-0 font-mono text-[12px]">{error}</p>
@@ -302,7 +307,7 @@ export function DevicesPage() {
       ) : null}
 
       <section className="flex flex-col gap-3">
-        <SectionHeading title="登记项" meta={`${devices.length} 台`} action={<SecondaryButton onClick={() => void load()}>刷新</SecondaryButton>} />
+        <SectionHeading title="登记项" meta={`${devices.length} 台`} action={<SecondaryButton onClick={() => { clear(); void load(); }}>刷新</SecondaryButton>} />
         {loading ? (
           <p className="text-[13px] text-[var(--muted)]">加载中…</p>
         ) : devices.length === 0 ? (
@@ -311,7 +316,7 @@ export function DevicesPage() {
             hint={canManage ? "可在上方登记新设备。" : "当前没有已登记设备。"}
           />
         ) : (
-          <DataTable>
+          <DataTable><table className="w-full min-w-[960px]">
             <thead>
               <tr>
                 <th className={thCls}>设备标识</th>
@@ -422,7 +427,7 @@ export function DevicesPage() {
                 </tr>
               ))}
             </tbody>
-          </DataTable>
+          </table></DataTable>
         )}
       </section>
 
@@ -431,7 +436,7 @@ export function DevicesPage() {
         {leases.length === 0 ? (
           <EmptyState title="暂无设备租约" hint="任务使用真机时会在此显示租约记录。" />
         ) : (
-          <DataTable>
+          <DataTable><table className="w-full min-w-[720px]">
             <thead>
               <tr>
                 <th className={thCls}>设备</th>
@@ -465,7 +470,7 @@ export function DevicesPage() {
                           void runAction(
                             lease.id,
                             () => api.releaseDeviceLease(lease.id),
-                            `已强制释放 ${lease.device_key} 的租约，设备回到空闲`,
+                            `已强制释放 ${lease.device_key} 的租约`,
                           )
                         }
                       >
@@ -478,7 +483,7 @@ export function DevicesPage() {
                 </tr>
               ))}
             </tbody>
-          </DataTable>
+          </table></DataTable>
         )}
       </section>
 

@@ -211,8 +211,9 @@ export async function runHubPlatformStopFixtures(t: TestContext, input: {
       const f = await hub(); await stopObjective(f);
       if (gate === "peer") {
         const peer = await setup();
+        const [node] = await db`UPDATE canvas_nodes SET job_id=NULL,canvas_id=${f.canvasId} WHERE job_id=${peer.jobId} RETURNING id`;
         await db`UPDATE jobs SET project_id=${f.projectId},canvas_id=${f.canvasId} WHERE id=${peer.jobId}`;
-        await db`UPDATE canvas_nodes SET canvas_id=${f.canvasId} WHERE job_id=${peer.jobId}`;
+        await db`UPDATE canvas_nodes SET job_id=${peer.jobId} WHERE id=${node.id}`;
       } else await db`UPDATE canvas_nodes SET status=${gate} WHERE canvas_id=${f.canvasId} AND node_type='root'`;
       const before = await state(f), [highWater] = await db`SELECT COALESCE(max(id),0)::text AS cursor FROM events`;
       await reapOnce(String(highWater.cursor));
@@ -241,7 +242,11 @@ export async function runHubPlatformStopFixtures(t: TestContext, input: {
       });
       else if (gate === "terminal") await input.setJobStatus(f.jobId, "timeout");
       else if (gate === "foreign_project") {
-        const other = await setup(); await db`UPDATE jobs SET project_id=${other.projectId} WHERE id=${f.jobId}`;
+        const other = await setup(), before = await state(f);
+        await assert.rejects(db`UPDATE jobs SET project_id=${other.projectId} WHERE id=${f.jobId}`,
+          { code: "23503", constraint_name: "jobs_project_canvas_fk" });
+        assert.deepEqual(await state(f), before);
+        continue;
       } else if (gate === "malformed_objective") await db`UPDATE canvases SET target_json=jsonb_set(target_json,'{plan_objective}','{"status":"stopped"}') WHERE id=${f.canvasId}`;
       else await db`UPDATE jobs SET sandbox_id='foreign-sandbox' WHERE id=${f.jobId}`;
       const before = await state(f); await stopPlatformBlockedHubs({ db }); assert.deepEqual(await state(f), before, gate);

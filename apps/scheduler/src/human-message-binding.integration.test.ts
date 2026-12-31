@@ -38,8 +38,8 @@ test(
       const job = randomUUID();
       const canvas = `hm-${job.slice(0, 8)}`;
       await sql`INSERT INTO projects(id,name) VALUES(${project},'binding project') ON CONFLICT (id) DO NOTHING`;
-      await sql`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${job},${project},'explore','running','{}')`;
       await sql`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'binding canvas')`;
+      await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json) VALUES(${job},${project},${canvas},'explore','running','{}')`;
       const [node] = await sql`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,job_id)
         VALUES(${randomUUID()},${canvas},'job','投递目标节点',${job}) RETURNING id`;
       const message = randomUUID();
