@@ -3,6 +3,7 @@ import test from "node:test";
 import type { ProvisionInput } from "./index.js";
 import {
   OpenSandboxRunner,
+  mapOpenSandboxCreateInput,
   type OpenSandboxClient,
   type OpenSandboxCreateInput,
   type OpenSandboxSession,
@@ -67,6 +68,7 @@ function createFakePoolClient(options?: {
       const session: OpenSandboxSession = {
         id,
         async run(command) {
+          if (command.includes("tool-manifest.json")) return { exitCode: 0, stdout: '{"contract":"deepsonar.runtime/v1"}', stderr: "" };
           if (command === "true") {
             const healthy = options?.healthyOf ? options.healthyOf(id) : true;
             return { exitCode: healthy ? 0 : 1, stdout: "", stderr: "" };
@@ -411,6 +413,104 @@ test("缺陷 1/2：cancelProvision 覆盖预热移交在途，warmPoolSize=0 仍
   assert.equal(fallbackKilled, 1);
   assert.ok(listed.some((item) => item.resourceId === "waiting-human-sbx"), "waiting_human 沙箱绝不可被误杀");
 });
+
+for (const [reason, ids] of [["空集", []], ["候选已移交", ["gone"]]] as const) {
+  test(`定向驱逐${reason}时不删其它节点，冷创建只尝试一次`, async () => {
+    const client = createFakePoolClient();
+    const pool = new CleanSandboxPool(client, { maxSizePerBucket: 2, maxTotalSize: 2, sweepIntervalMs: 0 });
+    const next = baseInput({ image: DIGEST_B });
+    let attempts = 0;
+    try {
+      await pool.warm(baseInput(), 2);
+      const original = pool.listIdleSandboxIds();
+      client.preferredEvictions = async () => new Set(ids);
+      client.create = async () => { attempts++; throw new WorkerPlaneNoCapacityError(); };
+      const runner = new OpenSandboxRunner(client, undefined, { warmPool: pool });
+      await assert.rejects(runner.provision(next), WorkerPlaneNoCapacityError);
+      assert.equal(attempts, 1);
+      assert.equal(await pool.evictOldestIdle(mapOpenSandboxCreateInput(next)), false);
+      assert.deepEqual(client.destroyed, []);
+      assert.deepEqual(pool.listIdleSandboxIds(), original);
+    } finally {
+      await pool.close();
+    }
+  });
+
+  test(`满池补池遇到${reason}时不跨档换桶`, async () => {
+    const client = createFakePoolClient();
+    client.preferredEvictions = async () => new Set(ids);
+    const pool = new CleanSandboxPool(client, { maxSizePerBucket: 2, maxTotalSize: 2, sweepIntervalMs: 0 });
+    try {
+      assert.equal(await pool.warm(baseInput(), 2), 2);
+      assert.equal(await pool.warm(baseInput({ image: DIGEST_B })), 0);
+      assert.deepEqual(client.destroyed, []);
+      assert.equal(pool.stats().idleCount, 2);
+    } finally {
+      await pool.close();
+    }
+  });
+}
+
+test("等待定向候选期间发生镜像失效，不再驱逐旧桶或回填失效镜像", async () => {
+  const client = createFakePoolClient();
+  const pool = new CleanSandboxPool(client, { maxSizePerBucket: 1, maxTotalSize: 1, sweepIntervalMs: 0 });
+  let release!: (ids: ReadonlySet<string>) => void;
+  const candidates = new Promise<ReadonlySet<string>>(resolve => { release = resolve; });
+  client.preferredEvictions = () => candidates;
+  try {
+    await pool.warm(baseInput());
+    const idle = pool.listIdleSandboxIds();
+    const pending = pool.warm(baseInput({ image: DIGEST_B }));
+    await pool.invalidateImage(DIGEST_B);
+    release(new Set(idle));
+    assert.equal(await pending, 0);
+    assert.deepEqual(client.destroyed, []);
+    assert.deepEqual(pool.listIdleSandboxIds(), idle);
+  } finally {
+    release(new Set());
+    await pool.close();
+  }
+});
+
+for (const path of ["直接取用", "业务冷创建"] as const) {
+  test(`${path}：满池时按同档 LRU 换桶，下一次取用命中新镜像`, async t => {
+    const order: string[] = [];
+    const client = createFakePoolClient({
+      onCreate: (_id, input) => {
+        if (input.image === DIGEST_B) order.push(input.metadata["deepsonar.job"] === WARM_POOL_JOB_META ? "补池" : "冷创建");
+      },
+    });
+    const pool = new CleanSandboxPool(client, { maxSizePerBucket: 2, maxTotalSize: 2, sweepIntervalMs: 0 });
+    const next = baseInput({ image: DIGEST_B });
+    try {
+      await pool.warm(baseInput(), 2);
+      const [unrelated, target] = pool.listIdleSandboxIds();
+      client.preferredEvictions = async (_input, idleIds) => {
+        order.push("选择");
+        assert.deepEqual(idleIds, [unrelated, target]);
+        return new Set([target!]);
+      };
+      if (path === "直接取用") {
+        assert.equal(await pool.acquire(next), undefined);
+      } else {
+        const runner = new OpenSandboxRunner(client, undefined, { warmPool: pool });
+        const handle = await runner.provision(next);
+        await runner.destroy(handle);
+      }
+      await t.waitFor(() => assert.equal(pool.stats().inflightRefills, 0));
+      assert.deepEqual(order, path === "直接取用" ? ["选择", "补池"] : ["冷创建", "选择", "补池"]);
+      assert.ok(client.destroyed.includes(target!));
+      assert.ok(pool.listIdleSandboxIds().includes(unrelated!));
+      const warmed = await pool.acquire(next);
+      assert.ok(warmed);
+      assert.equal(client.created.find(row => row.id === warmed.id)?.input.image, DIGEST_B);
+      pool.completeHandoff(warmed.id);
+      await client.destroy!(warmed.id);
+    } finally {
+      await pool.close();
+    }
+  });
+}
 
 test("缺陷 3：按 workerMaxSandboxes 限顶预热池总容量，满容 LRU 驱逐旧桶，冷创建缺槽主动驱逐空闲预热容器重试", async () => {
   assert.equal(resolveWarmPoolMaxTotalSize({ requestedPerBucket: 4, workerMaxSandboxes: 8 }), 4);

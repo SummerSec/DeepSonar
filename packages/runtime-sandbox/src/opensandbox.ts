@@ -182,7 +182,8 @@ export interface OpenSandboxClient {
   readonly managesOutboundCreateFence?: boolean;
   create(input: OpenSandboxCreateInput): Promise<OpenSandboxSession>;
   canReuse?(session: OpenSandboxSession, input: OpenSandboxCreateInput): Promise<boolean>;
-  preferredEvictions?(input: OpenSandboxCreateInput): Promise<ReadonlySet<string>>;
+  /** 提供后只能驱逐返回的空闲 ID；空集表示无匹配槽位。 */
+  preferredEvictions?(input: OpenSandboxCreateInput, idleIds: readonly string[]): Promise<ReadonlySet<string>>;
   connect(id: string): Promise<OpenSandboxSession | undefined>;
   list(filter?: { jobId?: string; attemptId?: string }): Promise<RuntimeResource[]>;
   destroy?(id: string): Promise<void>;
@@ -1039,7 +1040,7 @@ export class OpenSandboxRunner implements SandboxRunner {
     try {
       let warmSession: OpenSandboxSession | undefined;
       if (this.options.warmPool) {
-        const warmAcquire = this.options.warmPool.acquire(resolvedInput);
+        const warmAcquire = this.options.warmPool.acquire(resolvedInput, { refillOnMiss: false });
         this.provisioning.set(key, warmAcquire);
         warmSession = await warmAcquire;
       }
@@ -1097,6 +1098,8 @@ export class OpenSandboxRunner implements SandboxRunner {
         }
       }
       if (input.signal?.aborted) throw new Error("provision 已取消");
+      // 冷创建拿到业务槽位后才补池，避免异步换桶与本次创建争用同一租约。
+      if (!warmSession) void this.options.warmPool?.warm(resolvedInput);
       const live = session;
       this.sessions.set(live.id, live);
       const host = createOpenSandboxRuntimeHost(live);

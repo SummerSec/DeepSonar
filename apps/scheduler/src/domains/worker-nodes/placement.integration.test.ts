@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import type { WorkerJob } from "../../dispatch-worker-capacity.js";
-import { CleanSandboxPool, OpenSandboxRunner, type OpenSandboxClient, type OpenSandboxCreateInput, type ProvisionInput } from "@deepsonar/runtime-sandbox";
+import { CleanSandboxPool, OpenSandboxRunner, WorkerPlaneNoCapacityError, type OpenSandboxClient, type OpenSandboxCreateInput, type ProvisionInput } from "@deepsonar/runtime-sandbox";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 const gatewayIp = "10.42.0.19";
@@ -11,13 +11,13 @@ const gatewayWorker = `gateway-${randomUUID()}`;
 
 // 只替代外部 OpenSandbox 传输；选点、预留、网关校验、移交与销毁均走生产实现。
 function sandboxTransport(domain: string, creates: OpenSandboxCreateInput[], commands: string[], resolvedIp = gatewayIp): OpenSandboxClient {
-  const live = new Set<string>();
+  const live = new Map<string, { jobId: string; attemptId: string }>();
   return {
     async create(input) {
       if (input.metadata["deepsonar.job"] !== "warm-pool") assert.equal(domain, endpoint);
       creates.push(input);
       const id = randomUUID();
-      live.add(id);
+      live.set(id, { jobId: input.metadata["deepsonar.job"]!, attemptId: input.metadata["deepsonar.attempt"]! });
       return {
         id,
         async run(command) {
@@ -38,7 +38,11 @@ function sandboxTransport(domain: string, creates: OpenSandboxCreateInput[], com
     },
     async connect() { return undefined; },
     async destroy(id) { live.delete(id); },
-    async list() { return [...live].map(resourceId => ({ resourceId, jobId: "", attemptId: "", state: "running" })); },
+    async list(filter) {
+      return [...live].filter(([, owner]) => (!filter?.jobId || owner.jobId === filter.jobId)
+        && (!filter?.attemptId || owner.attemptId === filter.attemptId))
+        .map(([resourceId, owner]) => ({ resourceId, ...owner, state: "running" }));
+    },
   };
 }
 
@@ -217,6 +221,72 @@ if (testDatabaseUrl) test("#2036 真实领单与 Worker 租约按同一网络和
         clearPool();
         await sql`DELETE FROM events WHERE job_id=${target}`;
         await sql`DELETE FROM jobs WHERE id=${target}`;
+      }
+    });
+    await t.test("本机无余量时，本地卷冷创建不驱逐远端预热", async () => {
+      const pool = new CleanSandboxPool(client, { maxSizePerBucket: 1, maxTotalSize: 1, sweepIntervalMs: 0 });
+      protectPool(pool);
+      const input = provision(randomUUID(), randomUUID(), "restricted");
+      try {
+        assert.equal(await pool.warm(input), 1);
+        const [remoteId] = pool.listIdleSandboxIds();
+        assert.equal(await registry.lookupSandboxLease(remoteId!), gatewayWorker);
+        const warmRunner = new OpenSandboxRunner(client, gateway, { warmPool: pool });
+        await assert.rejects(warmRunner.provision({ ...input, workspaceSnapshotMounts: [{
+          volumeName: "deepsonar-ws-snap-g1", snapshotId: randomUUID(), kind: "source_baseline",
+          contentSha256: "a".repeat(64), mountPath: "/workspace/.deepsonar/snapshots/source_baseline",
+        }] }), WorkerPlaneNoCapacityError);
+        assert.deepEqual(pool.listIdleSandboxIds(), [remoteId]);
+        assert.equal(await registry.lookupSandboxLease(remoteId!), gatewayWorker);
+      } finally {
+        await pool.close();
+        clearPool();
+      }
+    });
+    await t.test("网关有空槽但满池仅有断网节点预热时，跳过换桶", async t => {
+      const pool = new CleanSandboxPool(client, { maxSizePerBucket: 1, maxTotalSize: 1, sweepIntervalMs: 0 });
+      protectPool(pool);
+      try {
+        assert.equal(await pool.warm(provision(randomUUID(), randomUUID(), "none")), 1);
+        const [unrelated] = pool.listIdleSandboxIds();
+        assert.equal(await registry.lookupSandboxLease(unrelated!), plain);
+        const next = provision(randomUUID(), randomUUID(), "restricted");
+        assert.equal(await pool.acquire(next), undefined);
+        await t.waitFor(() => assert.equal(pool.stats().inflightRefills, 0));
+        assert.equal(await pool.warm(next), 0);
+        assert.deepEqual(pool.listIdleSandboxIds(), [unrelated]);
+        assert.equal(await registry.lookupSandboxLease(unrelated!), plain);
+      } finally {
+        await pool.close();
+        clearPool();
+      }
+    });
+    await t.test("网关有物理余量时满池冷创建后定向换桶，再次创建命中新预热", async t => {
+      const pool = new CleanSandboxPool(client, { maxSizePerBucket: 2, maxTotalSize: 2, sweepIntervalMs: 0 });
+      protectPool(pool);
+      const old = provision(randomUUID(), randomUUID(), "restricted");
+      const next = { ...old, image: `fixture@sha256:${"b".repeat(64)}` };
+      const warmRunner = new OpenSandboxRunner(client, gateway, { warmPool: pool });
+      try {
+        await registry.heartbeatWorker({ ...identity, nodeId: gatewayWorker, token: remote.nodeToken,
+          labels: { gateway_ipv4: gatewayIp }, capacity: { ...capacity, maxSandboxes: 8 } });
+        assert.equal(await pool.warm(old, 2), 2);
+        const [oldest, kept] = pool.listIdleSandboxIds();
+        const cold = await warmRunner.provision(next);
+        await t.waitFor(() => assert.equal(pool.stats().inflightRefills, 0));
+        await warmRunner.destroy(cold);
+        assert.equal(await registry.lookupSandboxLease(oldest!), null);
+        assert.equal(await registry.lookupSandboxLease(kept!), gatewayWorker);
+        const warmed = pool.listIdleSandboxIds().find(id => id !== kept);
+        assert.ok(warmed);
+        const hit = await warmRunner.provision({ ...next, jobId: randomUUID(), attemptId: randomUUID() });
+        assert.equal(hit.sandboxId, warmed);
+        await warmRunner.destroy(hit);
+      } finally {
+        await pool.close();
+        clearPool();
+        await registry.heartbeatWorker({ ...identity, nodeId: gatewayWorker, token: remote.nodeToken,
+          labels: { gateway_ipv4: gatewayIp }, capacity });
       }
     });
     await t.test("网关冷创建只驱逐同档预热，保留更早的本机预热", async () => {
