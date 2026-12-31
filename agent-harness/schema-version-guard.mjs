@@ -104,6 +104,23 @@ export function evaluateSchemaVersionGuard({
   };
 }
 
+/**
+ * 早期历史发布 tag（v0.1.0–v0.1.9）尚未引入 apps/scheduler/src/schema-version.ts；
+ * 仅这些显式登记的 tag 允许跳过缺失的 schema-version.ts，其余任何 tag 读取失败一律 fail closed。
+ */
+export const LEGACY_TAGS_WITHOUT_SCHEMA_VERSION_FILE = Object.freeze({
+  "v0.1.0": "apps/scheduler/src/schema-version.ts 尚未引入（早期历史发布格式）",
+  "v0.1.1": "apps/scheduler/src/schema-version.ts 尚未引入（早期历史发布格式）",
+  "v0.1.2": "apps/scheduler/src/schema-version.ts 尚未引入（早期历史发布格式）",
+  "v0.1.3": "apps/scheduler/src/schema-version.ts 尚未引入（早期历史发布格式）",
+  "v0.1.4": "apps/scheduler/src/schema-version.ts 尚未引入（早期历史发布格式）",
+  "v0.1.5": "apps/scheduler/src/schema-version.ts 尚未引入（早期历史发布格式）",
+  "v0.1.6": "apps/scheduler/src/schema-version.ts 尚未引入（早期历史发布格式）",
+  "v0.1.7": "apps/scheduler/src/schema-version.ts 尚未引入（早期历史发布格式）",
+  "v0.1.8": "apps/scheduler/src/schema-version.ts 尚未引入（早期历史发布格式）",
+  "v0.1.9": "apps/scheduler/src/schema-version.ts 尚未引入（早期历史发布格式）",
+});
+
 function readGitBlob(root, ref, relativePath) {
   try {
     return execFileSync("git", ["show", `${ref}:${relativePath}`], {
@@ -111,8 +128,15 @@ function readGitBlob(root, ref, relativePath) {
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: 32 * 1024 * 1024,
     });
-  } catch {
-    return null;
+  } catch (error) {
+    const stderr = error && typeof error === "object" && "stderr" in error && error.stderr
+      ? String(error.stderr).trim()
+      : error instanceof Error
+        ? error.message
+        : String(error);
+    throw new Error(`读取发布 tag ${ref} 的 ${relativePath} 失败: ${stderr || "git show failed"}`, {
+      cause: error,
+    });
   }
 }
 
@@ -129,17 +153,17 @@ export function listStableReleaseTags(root, { excludeTags = [] } = {}) {
     .filter((tag) => STABLE_RELEASE_TAG.test(tag) && !excluded.has(tag));
 }
 
-export function readReleaseSchemaSnapshots(root, currentVersion, { excludeTags = [] } = {}) {
+export function readReleaseSchemaSnapshots(root, { excludeTags = [] } = {}) {
   const tags = listStableReleaseTags(root, { excludeTags });
   const snapshots = [];
   for (const tag of tags) {
+    if (Object.hasOwn(LEGACY_TAGS_WITHOUT_SCHEMA_VERSION_FILE, tag)) {
+      continue;
+    }
     const versionBlob = readGitBlob(root, tag, SCHEMA_VERSION_PATH);
     const sqlBlob = readGitBlob(root, tag, SCHEMA_SQL_PATH);
-    if (!versionBlob || !sqlBlob) continue;
     const version = parseSchemaVersionSource(versionBlob.toString("utf8"));
     snapshots.push({ tag, version, schemaSha256: sha256Hex(sqlBlob) });
-    // 标签按版本号降序；检查完最新稳定版及所有 version >= currentVersion 的发布后即可停止。
-    if (version < currentVersion) break;
   }
   return snapshots;
 }
@@ -150,7 +174,7 @@ export function checkRepositorySchemaVersion(root, { excludeTags = [] } = {}) {
   const currentVersion = parseSchemaVersionSource(versionSource);
   const currentSqlVersion = parseSchemaSqlVersion(sqlBytes.toString("utf8"));
   const currentSchemaSha256 = sha256Hex(sqlBytes);
-  const releases = readReleaseSchemaSnapshots(root, currentVersion, { excludeTags });
+  const releases = readReleaseSchemaSnapshots(root, { excludeTags });
   return evaluateSchemaVersionGuard({
     currentVersion,
     currentSqlVersion,
