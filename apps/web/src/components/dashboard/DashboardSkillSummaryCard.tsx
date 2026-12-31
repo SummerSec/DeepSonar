@@ -11,6 +11,7 @@ import {
   ATTENTION_SIGNALS,
   formatPct,
   isLowSample,
+  resolveCohortStats,
   sinceIsoForWindow,
 } from "../knowledge/skill-observability-format";
 
@@ -121,8 +122,7 @@ export function DashboardSkillSummaryCard({
   }
 
   const { project_scope_summary: scope, job_counts: jobs, project_summaries: projects, skill_items: skills } = data;
-  const obsJobs = jobs.observed_group_jobs;
-  const obsPulled = jobs.observed_group_pulled_jobs;
+  const cohort = resolveCohortStats(jobs);
   const attentionCount: number | null = typeof data.skill_counts?.attention_count === "number"
     ? data.skill_counts.attention_count
     : data.loaded_sections?.skill_items === false
@@ -131,7 +131,7 @@ export function DashboardSkillSummaryCard({
   const topDragProject = projects.find((p) => p.unpulled_authorized_jobs > 0) ?? null;
   const buckets = scope.pull_rate_buckets;
   const bucketTotal = Math.max(1, buckets.high + buckets.medium + buckets.low + buckets.zero);
-  const lowSample = isLowSample(obsJobs);
+  const lowSample = isLowSample(cohort?.total);
 
   return (
     <section className="theme-surface ds-skill-card" aria-label="全局 Skill 态势">
@@ -149,14 +149,14 @@ export function DashboardSkillSummaryCard({
       <div className="ds-skill-kpis tabular-nums">
         <div className="ds-skill-kpi">
           <span className="ds-skill-kpi-label">可调用任务</span>
-          <span className="ds-skill-kpi-val">{obsJobs}</span>
+          <span className="ds-skill-kpi-val">{cohort?.total ?? "未知"}</span>
         </div>
         <div className="ds-skill-kpi">
           <span className="ds-skill-kpi-label">已拉取任务</span>
           <div className="ds-skill-kpi-row">
-            <span className="ds-skill-kpi-val">{obsPulled}</span>
+            <span className="ds-skill-kpi-val">{cohort?.pulled ?? "未知"}</span>
             <span className={`ds-skill-kpi-pct${lowSample ? " is-muted" : ""}`}>
-              {formatPct(jobs.observed_group_pull_rate)}
+              {formatPct(cohort?.rate)}
             </span>
           </div>
         </div>
@@ -174,7 +174,7 @@ export function DashboardSkillSummaryCard({
         </div>
       </div>
 
-      {scope.active_projects === 0 && obsJobs === 0 && (
+      {scope.active_projects === 0 && cohort?.total === 0 && (
         <p className="ds-skill-card-empty">近 30 天暂无可调用任务记录</p>
       )}
 

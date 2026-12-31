@@ -4,10 +4,12 @@ import test from "node:test";
 import Fastify from "fastify";
 import {
   GlobalSkillObservabilitySummarySchema,
+  RecordKnowledgeFeedbackPayload,
   SkillObservabilityDetailsSummarySchema,
   SkillObservabilitySummarySchema,
 } from "@deepsonar/shared-types";
 import type { Actor } from "../../auth.js";
+import { feedbackValue } from "./feedback.js";
 import {
   canReadProjectSkillObservability,
   computeJobSkillObservability,
@@ -37,6 +39,17 @@ import {
 const HASH_A = "a".repeat(64);
 const HASH_B = "b".repeat(64);
 const SNAPSHOT_AT = "2026-12-26T08:00:00.000Z";
+
+function makeFeedback(outcome: RecordKnowledgeFeedbackPayload["outcome"], adopted?: boolean) {
+  return feedbackValue(RecordKnowledgeFeedbackPayload.parse({
+    usage_ref: randomUUID(),
+    outcome,
+    adopted,
+    evidence_refs: [{ kind: "fact", ref: randomUUID(), content_hash: HASH_A }],
+    next_action: outcome === "success" ? "reuse" : "reevaluate",
+    reason: "按本次使用结果评价该版本",
+  }));
+}
 
 function makeSnapshot(options: {
   tools?: string[];
@@ -266,7 +279,7 @@ test("场景4：服务端有记录但缺归档或缺反馈时保留未知语义�
         attempt_id: "att-1",
         selector: "ext:sqli",
         content_sha256: HASH_A,
-        feedback_json: { outcome: "success" },
+        feedback_json: makeFeedback("success"),
       },
     ],
     auditEvidence: [
@@ -286,7 +299,7 @@ test("场景4：服务端有记录但缺归档或缺反馈时保留未知语义�
         attempt_id: "att-1",
         selector: "ext:sqli",
         content_sha256: HASH_A,
-        feedback_json: { outcome: "success", adopted: true },
+        feedback_json: makeFeedback("success", true),
       },
     ],
   });
@@ -638,7 +651,7 @@ test("逐 Skill 优化信号、历史无 returned_selectors 诚实为 null 与�
         attempt_id: "att-1",
         selector: "project:auth-bypass",
         content_sha256: HASH_A,
-        feedback_json: { adopted: true, outcome: "helpful" },
+        feedback_json: makeFeedback("success", true),
         created_at: "2026-12-26T09:00:00.000Z",
       },
       {
@@ -646,8 +659,22 @@ test("逐 Skill 优化信号、历史无 returned_selectors 诚实为 null 与�
         attempt_id: "att-1",
         selector: "official:ssrf-guide",
         content_sha256: HASH_A,
-        feedback_json: { adopted: false, outcome: "unhelpful" },
+        feedback_json: makeFeedback("failure", false),
         created_at: "2026-12-26T09:05:00.000Z",
+      },
+      {
+        job_id: job2.id,
+        attempt_id: "att-2",
+        selector: "official:ssrf-guide",
+        content_sha256: HASH_A,
+        feedback_json: makeFeedback("failure", true),
+      },
+      {
+        job_id: job3.id,
+        attempt_id: "att-1",
+        selector: "project:auth-bypass",
+        content_sha256: HASH_A,
+        feedback_json: makeFeedback("inapplicable", false),
       },
     ],
     auditEvidence: [
@@ -730,13 +757,15 @@ test("逐 Skill 优化信号、历史无 returned_selectors 诚实为 null 与�
     false,
     "被拒或未授权的原始 selector 不得投影进逐条 Skill 列表",
   );
+  assert.equal(parsed.funnel.unhelpful_jobs, 1, "同一任务两次负评只计一个任务");
+  assert.equal(parsed.skill_counts?.unhelpful_feedback_count, 1);
   assert.deepEqual(
-    parsed.skill_items.map((item) => [item.selector, item.optimization_signal]),
+    parsed.skill_items.map((item) => [item.selector, item.optimization_signal, item.feedback_unhelpful_count]),
     [
-      ["official:broken-skill", "pull_errors"],
-      ["official:ssrf-guide", "unhelpful_feedback"],
-      ["official:idor-check", "high_drop_off"],
-      ["project:auth-bypass", "healthy"],
+      ["official:broken-skill", "pull_errors", 0],
+      ["official:ssrf-guide", "unhelpful_feedback", 2],
+      ["official:idor-check", "high_drop_off", 0],
+      ["project:auth-bypass", "healthy", 0],
     ],
   );
   const idor = parsed.skill_items.find((item) => item.selector === "official:idor-check")!;
@@ -757,7 +786,7 @@ test("逐 Skill 优化信号、历史无 returned_selectors 诚实为 null 与�
         attempt_id: "att-1",
         selector: "project:auth-bypass",
         content_sha256: HASH_A,
-        feedback_json: { adopted: true, outcome: "helpful" },
+        feedback_json: makeFeedback("success", true),
         created_at: "2026-12-26T09:00:00.000Z",
       },
     ],
@@ -809,6 +838,7 @@ test("逐 Skill 优化信号、历史无 returned_selectors 诚实为 null 与�
       ["official:idor-check", "searched_only"],
     ],
   );
+  assert.equal(jobSummary.skill_records.find((r) => r.selector === "project:auth-bypass")?.feedback_outcome, "success");
   assert.equal(jobSummary.platform_api_calls.length, 2);
   assert.equal(jobSummary.platform_api_calls[0]!.operation, "emit_finding");
   assert.equal(jobSummary.platform_api_calls[0]!.status, "denied");
@@ -949,12 +979,12 @@ test("全局跨项目聚合：4 档拉取率分桶、按未拉取拖累排序、
   const pZeroId = randomUUID();
   const pInactiveId = randomUUID();
 
-  const useJob = (job: ObservabilityJobInput, adopted = false): ObservabilityUsageInput => ({
+  const useJob = (job: ObservabilityJobInput, feedback: ObservabilityUsageInput["feedback_json"]): ObservabilityUsageInput => ({
     job_id: job.id,
     attempt_id: "att-1",
     selector: builtinEntry.selector,
     content_sha256: HASH_A,
-    feedback_json: adopted ? { adopted: true, outcome: "helpful" } : null,
+    feedback_json: feedback,
   });
 
   const global = computeGlobalSkillObservability({
@@ -968,17 +998,17 @@ test("全局跨项目聚合：4 档拉取率分桶、按未拉取拖累排序、
       {
         id: pHighId, name: "P-High", projectSkillCount: 0, projectMemoryCount: 0,
         externalSourceCount: 1, externalModuleCount: 1, catalogEntries: [builtinEntry],
-        jobs: pHighJobs, usages: [useJob(pHighJobs[0]!, true)], auditEvidence: [],
+        jobs: pHighJobs, usages: [useJob(pHighJobs[0]!, makeFeedback("success", true))], auditEvidence: [],
       },
       {
         id: pMedId, name: "P-Med", projectSkillCount: 0, projectMemoryCount: 0,
         externalSourceCount: 1, externalModuleCount: 1, catalogEntries: [builtinEntry],
-        jobs: pMedJobs, usages: [useJob(pMedJobs[0]!)], auditEvidence: [],
+        jobs: pMedJobs, usages: [useJob(pMedJobs[0]!, makeFeedback("failure"))], auditEvidence: [],
       },
       {
         id: pLowId, name: "P-Low", projectSkillCount: 0, projectMemoryCount: 0,
         externalSourceCount: 1, externalModuleCount: 1, catalogEntries: [builtinEntry],
-        jobs: pLowJobs, usages: [useJob(pLowJobs[0]!)], auditEvidence: [],
+        jobs: pLowJobs, usages: [useJob(pLowJobs[0]!, makeFeedback("inapplicable"))], auditEvidence: [],
       },
       {
         id: pZeroId, name: "P-Zero", projectSkillCount: 0, projectMemoryCount: 0,
@@ -1009,6 +1039,10 @@ test("全局跨项目聚合：4 档拉取率分桶、按未拉取拖累排序、
     ["P-Low", "P-Zero", "P-Med", "P-High", "P-Inactive"],
   );
   assert.equal(parsed.skill_items[0]!.project_coverage_count, 3);
+  assert.equal(parsed.funnel.unhelpful_jobs, 1);
+  assert.equal(parsed.skill_items[0]!.feedback_unhelpful_count, 1);
+  assert.equal(parsed.skill_items[0]!.optimization_signal, "unhelpful_feedback");
+  assert.deepEqual(parsed.project_summaries.map((p) => p.unhelpful_count), [0, 0, 1, 0, 0]);
 
   // 验证 GET /skill-observability 鉴权、项目 token 隔离与 503 不可用
   let actor: Actor | undefined = {
@@ -1315,7 +1349,7 @@ test("#1944 技能观测服务端 section=summary|core|details 分节、跳过�
           attempt_id: "att-1",
           selector: "src-1:sqli-check",
           content_sha256: HASH_A,
-          feedback_json: { adopted: false, outcome: "unhelpful" },
+          feedback_json: makeFeedback("failure"),
           created_at: "2026-12-28T08:00:00.000Z",
         },
       ];
@@ -1369,6 +1403,8 @@ test("#1944 技能观测服务端 section=summary|core|details 分节、跳过�
     assert.deepEqual(gSummary.loaded_sections, { core: true, skill_items: false, platform_api: false });
     assert.equal(gSummary.skill_items.length, 0);
     assert.equal(gSummary.platform_api_summary.length, 0);
+    assert.equal(gSummary.funnel.unhelpful_jobs, 1);
+    assert.equal(gSummary.project_summaries[0]!.unhelpful_count, 1);
     assert.deepEqual(gSummary.skill_counts, {
       total_count: 2,
       attention_count: 1,
@@ -1389,7 +1425,10 @@ test("#1944 技能观测服务端 section=summary|core|details 分节、跳过�
     assert.equal(gCoreRes.statusCode, 200, gCoreRes.body);
     const gCore = GlobalSkillObservabilitySummarySchema.parse(gCoreRes.json());
     assert.deepEqual(gCore.loaded_sections, { core: true, skill_items: true, platform_api: false });
-    assert.equal(gCore.skill_items.length, 2);
+    assert.deepEqual(
+      gCore.skill_items.map((item) => [item.optimization_signal, item.feedback_unhelpful_count]),
+      [["unhelpful_feedback", 1], ["unused_in_catalog", 0]],
+    );
     assert.equal(gCore.platform_api_summary.length, 0);
     assert.equal(
       executedAuditParams.some((vals) => vals.flat().includes("platform_api.operation_called")),

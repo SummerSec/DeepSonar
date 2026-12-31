@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { act, createElement } from "react";
+import { MemoryRouter } from "react-router-dom";
 import { JSDOM } from "jsdom";
 import {
   SkillObservabilityHttpError,
@@ -471,37 +472,64 @@ test("SkillObservabilityPanel 展示内置源、全目录未启用 Skill、行�
   assert.doesNotMatch(unusedText, /越权检测/u);
 });
 
-test("SkillObservabilityPanel 在 observed_group_pulled_jobs 缺失时 fail-closed 显示未知", async (context) => {
+test("SkillObservabilityPanel 与 DashboardSkillSummaryCard 仅展示完整且一致的观察组统计", async (context) => {
   const { dom, root, flush } = await withDom(context);
   const { SkillObservabilityPanel } = await import("./SkillObservabilityPanel");
+  const { DashboardSkillSummaryCard } = await import("../dashboard/DashboardSkillSummaryCard");
 
-  const legacyJobCounts = {
-    ...BASE_SUMMARY.job_counts,
-    observed_group_jobs: 1,
-    business_skill_pulled_jobs: 1,
-    observed_group_pull_rate: 1,
-  } as Record<string, unknown>;
-  delete legacyJobCounts.observed_group_pulled_jobs;
+  async function render(overrides: Partial<SkillObservabilitySummary["job_counts"]>) {
+    const job_counts = {
+      ...BASE_SUMMARY.job_counts,
+      observed_group_jobs: 8,
+      observed_group_pulled_jobs: 2,
+      business_skill_pulled_jobs: 5,
+      observed_group_pull_rate: 0.25,
+      ...overrides,
+    };
+    await act(async () => {
+      root.render(createElement(MemoryRouter, null,
+        createElement(SkillObservabilityPanel, {
+          projectId: BASE_SUMMARY.project_id,
+          loadFn: async () => ({ ...BASE_SUMMARY, job_counts }),
+        }),
+        createElement(DashboardSkillSummaryCard, {
+          loadGlobalFn: async () => ({ ...GLOBAL_SUMMARY, job_counts }),
+        }),
+      ));
+    });
+    await flush();
+    const doc = dom.window.document;
+    const values = (selector: string) => [...doc.querySelectorAll(selector)].map((el) => el.textContent);
+    return {
+      panel: values(".so-funnel-step:first-child .so-funnel-value, .so-funnel-step:nth-child(3) :is(.so-funnel-value, .so-funnel-pct)"),
+      card: values(".ds-skill-kpi:nth-child(-n+2) :is(.ds-skill-kpi-val, .ds-skill-kpi-pct)"),
+      split: doc.querySelector(".so-funnel-step:nth-child(3) .so-funnel-sub")?.textContent?.match(/组外.*/u)?.[0],
+    };
+  }
 
-  const legacySummary = {
-    ...BASE_SUMMARY,
-    job_counts: legacyJobCounts as SkillObservabilitySummary["job_counts"],
-    stage_breakdown: { ...BASE_SUMMARY.stage_breakdown, server_recorded_jobs: 1 },
-  };
-
-  await act(async () => {
-    root.render(
-      createElement(SkillObservabilityPanel, {
-        projectId: BASE_SUMMARY.project_id,
-        loadFn: async () => legacySummary,
-      }),
-    );
+  assert.deepEqual(await render({}), {
+    panel: ["8", "2 / 8", "25%"], card: ["8", "2", "25%"], split: "组外 3 个任务",
   });
-  await flush();
+  assert.deepEqual(await render({ observed_group_pulled_jobs: 0, business_skill_pulled_jobs: 0, observed_group_pull_rate: 0 }), {
+    panel: ["8", "0 / 8", "0%"], card: ["8", "0", "0%"], split: undefined,
+  });
+  const empty = { observed_group_jobs: 0, observed_group_pulled_jobs: 0, business_skill_pulled_jobs: 0 };
+  assert.deepEqual(await render({ ...empty, observed_group_pull_rate: null }), {
+    panel: ["0", "0 / 0", "—"], card: ["0", "0", "—"], split: undefined,
+  });
 
-  const text = dom.window.document.body.textContent ?? "";
-  assert.match(text, /未知/u);
-  assert.doesNotMatch(text, /100\.0%|100%|undefined|NaN/u);
+  const unknown = { panel: ["未知", "未知", "—"], card: ["未知", "未知", "—"], split: undefined };
+  for (const key of ["observed_group_jobs", "observed_group_pulled_jobs", "business_skill_pulled_jobs"]) {
+    for (const value of [undefined, null, "2", -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.deepEqual(await render({ [key]: value }), unknown, `${key}=${value}`);
+    }
+  }
+  assert.deepEqual(await render({ observed_group_jobs: 1 }), unknown);
+  assert.deepEqual(await render({ business_skill_pulled_jobs: 1 }), unknown);
+  assert.deepEqual(await render({ ...empty, observed_group_pull_rate: 0 }), unknown);
+  for (const rate of [undefined, null, NaN, Infinity, -0.01, 1.01, 0.5]) {
+    assert.deepEqual(await render({ observed_group_pull_rate: rate }), unknown, `拉取率=${rate}`);
+  }
 });
 
 test("SkillObservabilityPanel 切换项目同帧清空旧数据并忽略迟到与失配 project_id 响应", async (context) => {

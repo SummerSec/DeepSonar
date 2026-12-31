@@ -12,6 +12,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import rateLimit from "@fastify/rate-limit";
 import {
+  RecordKnowledgeFeedbackPayload,
   SkillObservabilityFiltersSchema,
   type JobPlatformApiCall,
   type JobSkillObservabilitySummary,
@@ -36,6 +37,7 @@ import { actorHasScope, type Actor } from "../../auth.js";
 import { sql } from "../../db.js";
 import { validationHttpError } from "../../http-validation-error.js";
 import { projectScopeAllows } from "../../project-scope.js";
+import type { feedbackValue } from "./feedback.js";
 import type { KnowledgeDb } from "./types.js";
 import {
   canReadGlobalSkillObservability,
@@ -92,21 +94,8 @@ function maxIso(a: string | null, b: string | null): string | null {
   return b > a ? b : a;
 }
 
-function isUnhelpfulFeedback(feedback: Record<string, unknown> | null): boolean {
-  if (!feedback || typeof feedback !== "object") return false;
-  const outcome = typeof feedback.outcome === "string" ? feedback.outcome.toLowerCase() : "";
-  if (outcome === "unhelpful" || outcome === "harmful" || outcome === "ineffective") return true;
-  if (feedback.helpful === false || feedback.useful === false) return true;
-  return false;
-}
-
-function readFeedbackOutcome(feedback: Record<string, unknown> | null): string | null {
-  if (!feedback || typeof feedback !== "object") return null;
-  if (typeof feedback.outcome === "string" && feedback.outcome.trim()) return feedback.outcome.trim();
-  if (feedback.adopted === true) return "已采用";
-  if (feedback.helpful === true || feedback.useful === true) return "有帮助";
-  if (feedback.helpful === false || feedback.useful === false) return "无帮助";
-  return null;
+function isUnhelpfulFeedback(feedback: ObservabilityUsageInput["feedback_json"]): boolean {
+  return feedback?.outcome === "failure";
 }
 
 const SKILL_AUDIT_ACTION_SET: ReadonlySet<string> = new Set(Object.values(SKILL_AUDIT_ACTIONS));
@@ -391,7 +380,7 @@ export interface ObservabilityUsageInput {
   attempt_id: string;
   selector: string;
   content_sha256: string;
-  feedback_json: Record<string, unknown> | null;
+  feedback_json: ReturnType<typeof feedbackValue> | null;
   created_at?: string | Date | null;
 }
 
@@ -941,8 +930,8 @@ export function computeJobSkillObservability(input: {
     if (usage.feedback_json && typeof usage.feedback_json === "object") {
       if (usage.feedback_json.adopted === true) rec.adopted = true;
       else if (usage.feedback_json.adopted === false && rec.adopted !== true) rec.adopted = false;
-      const outcome = readFeedbackOutcome(usage.feedback_json);
-      if (outcome) rec.feedbackOutcome = outcome;
+      const outcome = RecordKnowledgeFeedbackPayload.shape.outcome.safeParse(usage.feedback_json.outcome);
+      if (outcome.success) rec.feedbackOutcome = outcome.data;
     }
     rec.lastAt = maxIso(rec.lastAt, toIsoStringOrNull(usage.created_at));
   }
