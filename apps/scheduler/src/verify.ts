@@ -8,6 +8,7 @@
 import { VerificationEvidence, type VerificationEvidence as VerificationEvidenceType } from "@deepsonar/shared-types";
 import { insertAuditLog } from "./audit.js";
 import { sql } from "./db.js";
+import { withoutHumanEvidence } from "./finding-evidence.js";
 import { freezeJobRuntimeConfiguration } from "./job-runtime-freeze.js";
 import { planCompletionBlockers } from "./domains/plan-protocol/decision.js";
 import { evaluateAttemptAndEffectCloseBlockers, evaluateCoverageFrontierCloseBlockers } from "./domains/hub-orchestration/close-gate.js";
@@ -120,10 +121,9 @@ export function freezeVerifyFindingSubject(finding: Record<string, unknown>): {
   location: string | null;
   artifact_refs: VerifyArtifactRef[];
 } {
-  const location = String(finding.location ?? "").trim();
   return {
     id: String(finding.id ?? ""),
-    location: location || null,
+    location: String(finding.location ?? "").trim() || null,
     artifact_refs: normalizeFindingArtifactRefs(finding),
   };
 }
@@ -625,8 +625,8 @@ export async function createVerifyRound(
   }
 
   if (openRound && !existingRoundIsWaiting) return null;
-
-  const frozenSubject = freezeVerifyFindingSubject(opts.finding);
+  const { findings: [subject] } = await withoutHumanEvidence(tx, [{ ...opts.finding, project_id: opts.projectId }]);
+  const frozenSubject = freezeVerifyFindingSubject(subject);
   let verifyCandidateAssets: readonly SharedAssetSelection[] = [];
   const baseVerifySnapshot = await resolveAgentSnapshotForJob(tx as unknown as typeof sql, opts.projectId, "verify_finding", [findingId], {
     sharedAssetIsolationMode: "independent_review",

@@ -238,7 +238,8 @@ Web 将选中的首日零点和末日次日零点分别按浏览器本地时区�
 - 请求体可带 `evidence_refs`（≤10 个 UUID），须指向当前项目已存在的 `artifact_evidence`，否则返 400 `EVIDENCE_REF_NOT_FOUND`；合并去重在同条 `UPDATE` 内基于最新行完成，并发追加均保留，审计与处置同事务提交（审计失败整体回滚）。
 - 审计 `finding.disposition` 的 `before` 取自事务内 `FOR UPDATE` 行，`after` 显式写 `disposition_source: "human"`、备注与证据引用。
 - `GET /findings/:id` 仅向有 `tasks:read` 的调用方返回 `disposition_history[]`。时间轴展示最近 10 次 `finding.disposition` 审计（核对日期 2026-12-31）。每条记录的 `by`、`at` 分别取自该行 `actor_id` 和 `at`（UTC 时间），`disposition`、`note` 和该次追加的引用取自 `after_json`。证据目标含 `evidence_id`、`artifact_id`、`job_id`、`canvas_id`、`statement` 和 `kind`，不下发原始 `uri`。详情「状态」区按次展示并链接到来源画布。
-- `GET /findings`（含分页）、`GET /findings/:id` 和 `PATCH /findings/:id/disposition` 共用[证据权限过滤](../../apps/scheduler/src/finding-evidence.ts)（#2057）。无 `tasks:read` 时，响应的 `evidence_refs_json` 按项目和 Finding 排除历次人工追加的引用，保留其他引用。过滤不受时间轴条数限制，保存回包也包含本次审计的过滤结果。
+- `GET /findings`（含分页）、`GET /findings/:id` 和 `PATCH /findings/:id/disposition` 共用[证据权限过滤](../../apps/scheduler/src/finding-evidence.ts)（#2057）。无 `tasks:read` 时，`evidence_refs_json` 与 `verification_jobs[].payload_json.finding.artifact_refs` 都按项目和 Finding 隐藏历次人工引用的证据；详情省略原始 `report_input_json`。同一 Finding 上原有证据被人工再次引用时也隐藏，其他 Finding 独立判断。撤权后下一次读取即生效。过滤不受时间轴条数限制，不删除证据、不改写历史 Job。
+- 处置写入用数据库返回的规范 ID 同步审计及画布变更。历史审计按 UUID 忽略大小写匹配；`evidence_refs` 为空或非数组时不展开，缺失的 `disposition` 返回空字符串。独立 Verify 冻结主体、构建启动图与按需查询图时均排除人工处置引用。
 - `GET /findings/:id` 支持可选 `?view=full|trace`（#1974，见 [finding-trace.integration.test.ts](../../apps/scheduler/src/finding-trace.integration.test.ts)）：缺省或 `full` 返回完整详情；`trace` 仅返回 `{ trace }`，非法值返回 `400 INVALID_FINDING_VIEW`。两种视图在进入处理器前均执行相同的 `findings:read` 与项目隔离校验。
 
 ### 人工结束技术验证（#1133）
@@ -325,6 +326,7 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 报告作业的 `mark_job_done` 可带 `report_citations`。其中 `report_version` 必须等于本版，`assets` 为非空列表，每项只含 `version_id`、`content_sha256` 和 `section`。版本和摘要必须来自本作业的 `shared_asset_sources`。技术资料区使用 `technical_context`，仅作业正文使用 `summary`。同版文件只能列一次。没有引用时省略整个字段。可修正错误经原通道反馈，不从正文、链接或挂载清单推断引用。
 
+- 单项报告的确定性生成和模型润色（`llm_polish=true`）在冻结输入前排除人工处置引用。下载 Markdown、OpenUI 或 HTML 时，若该 Finding 有人工引用，且该版冻结输入包含这些引用或无法核实，则在 `findings:read` 之外还要求 `tasks:read`，否则返回 403。其他版本按各自输入判断，原附件与摘要不变（#2057）。
 - `GET /findings/:id/reports` 按版本倒序列出单项报告。`GET /reports/:id/citations` 按报告种类要求 `tasks:read` 或 `findings:read`，只返回已定稿报告的 `recorded` 和 `items`。`recorded=false` 表示旧报告没有记录。`reference_only=true` 时没有本地原件。
 - `GET /reports/:id/citations/:versionId/preview` 和同路径的 `/content` 还要求 `assets:read`。平台来源另查本项目开关。只允许该报告实际列出的版本，读时约束与原消息相同。见[端点契约](../../apps/scheduler/src/openapi.ts)。
 

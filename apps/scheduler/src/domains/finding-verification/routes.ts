@@ -18,7 +18,7 @@ import {
 import { projectCredentialProviderError, projectJobEventPayload, projectJobPayload } from "../../credentials.js";
 import { sql } from "../../db.js";
 import { asSqlExecutor } from "../../db-types.js";
-import { projectFindingEvidence } from "../../finding-evidence.js";
+import { projectFindingEvidence, restrictedFindingJobPayload } from "../../finding-evidence.js";
 import { loadFindingTrace } from "../../finding-trace.js";
 import { loadFactEvidenceTrace } from "../../fact-evidence-trace.js";
 import { loadDerivedFromFindings } from "../../finding-derivation.js";
@@ -670,7 +670,7 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
       researchRow,
       derived_from_findings,
       project_research_features,
-      { findings: [visibleFinding], canReadHistory },
+      evidence,
     ] = await Promise.all([
       sql`SELECT id, type, status, error, started_at, finished_at, created_at, payload_json
           FROM jobs WHERE finding_id = ${id} ORDER BY created_at`,
@@ -715,11 +715,11 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
         : Promise.resolve([]),
       loadFindingTrace(sql, finding, verification_rounds),
       loadFactEvidenceTrace(sql, finding, verification_rounds),
-      canReadHistory ? readHumanDispositionHistory(finding) : null,
+      evidence.canReadHistory ? readHumanDispositionHistory(finding) : null,
     ]);
     const [lastRun] = lastRunRows;
     return {
-      finding: { ...visibleFinding, ...research },
+      finding: { ...evidence.findings[0], ...research },
       verification_control: control,
       project_research_features,
       research,
@@ -729,7 +729,9 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
       verification_jobs: verification_jobs.map((verificationJob) => ({
         ...verificationJob,
         error: projectCredentialProviderError(verificationJob.error),
-        payload_json: projectJobPayload(verificationJob.payload_json),
+        payload_json: projectJobPayload(evidence.canReadHistory
+          ? verificationJob.payload_json
+          : restrictedFindingJobPayload(verificationJob.payload_json, evidence.hiddenByFinding.get(String(finding.id)))),
       })),
       source_events: source_events.map((event) => ({
         ...event,
@@ -875,7 +877,7 @@ async function readHumanDispositionHistory(
   const decisions = await sql<{
     actor_id: string;
     at: Date;
-    disposition: string;
+    disposition: string | null;
     note: string | null;
     evidence_refs: unknown;
   }[]>`
@@ -908,7 +910,7 @@ async function readHumanDispositionHistory(
     }
   }
   return decisions.map((decision) => ({
-    disposition: decision.disposition,
+    disposition: String(decision.disposition ?? ""),
     by: decision.actor_id,
     at: decision.at.toISOString(),
     note: decision.note,

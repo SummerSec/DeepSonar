@@ -6,6 +6,7 @@ import {
   type GraphQueryPayload as GraphQueryInput,
 } from "@deepsonar/shared-types";
 import { sql } from "./db.js";
+import { withoutHumanEvidence } from "./finding-evidence.js";
 import { ControlInputError } from "./control-input.js";
 import { queryPlanGap, mergePlanRead, type PlanReadProof } from "./domains/plan-protocol/gap-query.js";
 import { config } from "./config.js";
@@ -272,11 +273,13 @@ export async function loadCanvasGraph(
     const edges = (await tx`
       SELECT from_node_id, to_node_id, edge_type
       FROM canvas_edges WHERE canvas_id = ${canvasId}`) as CanvasEdge[];
-    const findingRows = await tx`
-      SELECT f.id, f.node_id, f.title, f.severity, f.location, f.summary, f.verify_status, f.evidence_refs_json
+    const rawFindings = await tx`
+      SELECT f.id, f.project_id, f.node_id, f.title, f.severity, f.location, f.summary, f.verify_status, f.evidence_refs_json
       FROM findings f
       JOIN jobs j ON j.id = f.job_id
       WHERE j.canvas_id = ${canvasId}`;
+    const findingRows = options?.scope === "verify" || options?.roleName === "verify"
+      ? (await withoutHumanEvidence(tx, rawFindings)).findings : rawFindings;
     const imported: VisibleFinding[] = nodes
       .filter((node) => {
         const body = asRecord(node.body_json);
