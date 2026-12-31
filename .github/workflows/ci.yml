@@ -718,6 +718,12 @@ jobs:
         env:
           TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
         run: pnpm ci:integration:compose-tasks
+      - name: 画布与作业归属外键回归
+        env:
+          TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
+        run: |
+          test -n "$TEST_DATABASE_URL"
+          pnpm ci:integration:canvas-ownership
       - name: Canvas lifecycle projection Postgres integration
         env:
           TEST_DATABASE_URL: ${{ env.DATABASE_URL }}

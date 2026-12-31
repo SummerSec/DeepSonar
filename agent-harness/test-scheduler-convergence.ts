@@ -226,6 +226,7 @@ async function cleanup(): Promise<void> {
     await sql`DELETE FROM canvas_edges WHERE canvas_id IN (SELECT id FROM canvases WHERE project_id = ${projectId})`;
     await sql`DELETE FROM canvas_nodes WHERE canvas_id IN (SELECT id FROM canvases WHERE project_id = ${projectId})`;
     await sql`DELETE FROM finding_verification_rounds WHERE finding_id IN (SELECT id FROM findings WHERE project_id = ${projectId})`;
+    await sql`UPDATE jobs SET finding_id = NULL WHERE project_id = ${projectId}`;
     await sql`DELETE FROM findings WHERE project_id = ${projectId}`;
     await sql`DELETE FROM jobs WHERE project_id = ${projectId}`;
     await sql`DELETE FROM canvases WHERE project_id = ${projectId}`;

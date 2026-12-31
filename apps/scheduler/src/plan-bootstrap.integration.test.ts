@@ -626,21 +626,7 @@ async function runNegativeBootstrapMatrix(h: PlanFixture): Promise<void> {
     },
   );
 
-  // A matching Canvas id is not sufficient: the Job and Canvas must remain
-  // in the same project for the authoritative SQL read.
-  await h.sql`UPDATE jobs SET project_id=${other.project} WHERE id=${fixture.hub}`;
-  await assert.rejects(
-    () => directExecute({
-      jobId: fixture.hub,
-      canvasId: fixture.canvas,
-      payload: { kind: "plan_objective" },
-      maxCalls: 0,
-      maxBytes: GRAPH_QUERY_RESPONSE_LIMIT,
-    }),
-    (error: unknown) => {
-      assert.ok(error instanceof PlatformRuntimeHandlerError);
-      assert.equal(error.rejection?.errorCode, "invalid_payload");
-      return true;
-    },
-  );
+  // 画布不变时，数据库在写入阶段就拒绝跨项目改绑。
+  await assert.rejects(h.sql`UPDATE jobs SET project_id=${other.project} WHERE id=${fixture.hub}`,
+    { code: "23503", constraint_name: "jobs_project_canvas_fk" });
 }

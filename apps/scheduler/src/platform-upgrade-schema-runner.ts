@@ -28,17 +28,6 @@ export async function runUpgradeSchema(db: MigrationConnection, input: UpgradeSc
     if (!plan.claims_paused) plan.blocking_errors.push({code: "SOURCE_CLAIMS_NOT_PAUSED"});
     if (plan.blocking_errors.length) return {ok: false, plan, applied: false};
     const result = await rebuildSchemaToLatest(db, {mode: "apply", dump: false, terminateScheduler: false, keepStaging: true, resetRoleIdentity: input.reset_role_identity === true});
-    // Re-enable triggers explicitly: rebuild suppresses them while copying.
-    // NOT VALID + VALIDATE forces a check even for catalog-marked-valid FKs.
-    const foreignKeys = await db<{ table_name: string; constraint_name: string; definition: string }>`
-      SELECT c.relname AS table_name,k.conname AS constraint_name,pg_get_constraintdef(k.oid) AS definition
-      FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
-      WHERE n.nspname='public' AND k.contype='f' ORDER BY c.relname,k.conname`;
-    const ident = (value: string) => '"' + value.replaceAll('"', '""') + '"';
-    for (const key of foreignKeys) {
-      await db.unsafe(`ALTER TABLE public.${ident(key.table_name)} DROP CONSTRAINT ${ident(key.constraint_name)}, ADD CONSTRAINT ${ident(key.constraint_name)} ${key.definition.replace(/ NOT VALID$/, "")} NOT VALID`);
-      await db.unsafe(`ALTER TABLE public.${ident(key.table_name)} VALIDATE CONSTRAINT ${ident(key.constraint_name)}`);
-    }
     const paused = await db<{ paused: boolean }>`SELECT claims_paused AS paused FROM global_settings WHERE id='global'`;
     if (paused[0]?.paused !== true) throw new Error("CANDIDATE_PAUSE_LOST");
     return {ok: true, plan, applied: result.applied, copied_tables: result.copiedTables};

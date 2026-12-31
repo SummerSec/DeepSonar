@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 121);
+INSERT INTO schema_meta (id, version) VALUES ('global', 122);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -129,7 +129,7 @@ $$ LANGUAGE plpgsql IMMUTABLE;
 CREATE TABLE jobs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   project_id uuid NOT NULL REFERENCES projects(id),
-  canvas_id text REFERENCES canvases(id),
+  canvas_id text,
   parent_job_id uuid REFERENCES jobs(id),
   budget_owner_job_id uuid REFERENCES jobs(id),
   budget_execution_job_id uuid,
@@ -156,6 +156,8 @@ CREATE TABLE jobs (
   execution_deadline_at timestamptz,
   finished_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT jobs_canvas_id_id_uniq UNIQUE (canvas_id, id),
+  CONSTRAINT jobs_project_canvas_fk FOREIGN KEY (project_id, canvas_id) REFERENCES canvases(project_id, id),
   CONSTRAINT jobs_status_check CHECK (
     status IN (
       'pending', 'claimed', 'provisioning', 'running', 'waiting_human',
@@ -562,6 +564,8 @@ CREATE TABLE project_finding_features (
 );
 CREATE INDEX project_finding_features_project ON project_finding_features(project_id, generation, finding_id);
 CREATE UNIQUE INDEX findings_project_scan_idx ON findings(project_id, id);
+ALTER TABLE jobs ADD CONSTRAINT jobs_project_finding_fk
+  FOREIGN KEY (project_id, finding_id) REFERENCES findings(project_id, id);
 -- 重复处置目标同 project 由复合外键保证，避免只在路由层校验（#1206 R4）
 ALTER TABLE findings ADD CONSTRAINT findings_duplicate_of_same_project_fk
   FOREIGN KEY (project_id, duplicate_of) REFERENCES findings(project_id, id);
@@ -1551,8 +1555,8 @@ CREATE INDEX job_workspace_snapshots_snapshot_idx
 
 CREATE TABLE canvas_nodes (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  canvas_id text NOT NULL,
-  job_id uuid REFERENCES jobs(id),
+  canvas_id text NOT NULL REFERENCES canvases(id),
+  job_id uuid,
   node_type text NOT NULL,
   title text NOT NULL,
   body_json jsonb NOT NULL DEFAULT '{}',
@@ -1564,6 +1568,8 @@ CREATE TABLE canvas_nodes (
   verification_status text,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT canvas_nodes_canvas_id_id_uniq UNIQUE (canvas_id, id),
+  CONSTRAINT canvas_nodes_canvas_job_fk FOREIGN KEY (canvas_id, job_id) REFERENCES jobs(canvas_id, id),
   CONSTRAINT canvas_nodes_verification_status_check CHECK (
     verification_status IS NULL
     OR verification_status IN ('unverified','verifying','verified','rejected','needs_human')
@@ -1668,11 +1674,13 @@ CREATE INDEX job_continuations_root_idx ON job_continuations(budget_owner_job_id
 
 CREATE TABLE canvas_edges (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  canvas_id text NOT NULL,
-  from_node_id uuid NOT NULL REFERENCES canvas_nodes(id),
-  to_node_id uuid NOT NULL REFERENCES canvas_nodes(id),
+  canvas_id text NOT NULL REFERENCES canvases(id),
+  from_node_id uuid NOT NULL,
+  to_node_id uuid NOT NULL,
   edge_type text NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now()
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT canvas_edges_canvas_from_node_fk FOREIGN KEY (canvas_id, from_node_id) REFERENCES canvas_nodes(canvas_id, id),
+  CONSTRAINT canvas_edges_canvas_to_node_fk FOREIGN KEY (canvas_id, to_node_id) REFERENCES canvas_nodes(canvas_id, id)
 );
 CREATE INDEX canvas_edges_canvas_idx ON canvas_edges (canvas_id);
 CREATE INDEX canvas_edges_from_node_idx ON canvas_edges (from_node_id);
@@ -2717,21 +2725,6 @@ BEGIN
   END;
 
   IF TG_OP = 'UPDATE' AND old_canvas_id IS DISTINCT FROM new_canvas_id THEN
-    -- A caller may already hold either canvas lock before this trigger runs.
-    -- Lexical ordering alone cannot prevent a cycle in that case, so acquire
-    -- the second lock with NOWAIT and let the caller retry on 55P03 instead of
-    -- waiting for PostgreSQL's deadlock detector (40P01).
-    -- deepsonar_canvas_append_change only updates non-key columns
-    -- (change_revision/change_floor_revision), so FOR NO KEY UPDATE preserves
-    -- strict writer serialization while staying compatible with FOR KEY SHARE
-    -- readers/FK locks (e.g. forwardCanvasEvent).
-    IF old_canvas_id < new_canvas_id THEN
-      PERFORM 1 FROM canvases WHERE id = old_canvas_id FOR NO KEY UPDATE NOWAIT;
-      PERFORM 1 FROM canvases WHERE id = new_canvas_id FOR NO KEY UPDATE NOWAIT;
-    ELSE
-      PERFORM 1 FROM canvases WHERE id = new_canvas_id FOR NO KEY UPDATE NOWAIT;
-      PERFORM 1 FROM canvases WHERE id = old_canvas_id FOR NO KEY UPDATE NOWAIT;
-    END IF;
     PERFORM deepsonar_canvas_append_change(old_canvas_id, entity_type, old_entity_id, 'delete', old_projection);
     PERFORM deepsonar_canvas_append_change(new_canvas_id, entity_type, new_entity_id, 'upsert', new_projection);
     RETURN NEW;
@@ -2758,6 +2751,20 @@ BEGIN
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
+
+-- 跨画布移动必须先于外键的 KEY SHARE 检查拿锁，否则两个已各锁一张画布的事务会互等。
+CREATE OR REPLACE FUNCTION deepsonar_lock_canvas_move() RETURNS trigger AS $$
+BEGIN
+  PERFORM 1 FROM canvases WHERE id IN (OLD.canvas_id, NEW.canvas_id)
+    ORDER BY id FOR NO KEY UPDATE NOWAIT;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER canvas_nodes_lock_move BEFORE UPDATE OF canvas_id ON canvas_nodes
+  FOR EACH ROW WHEN (OLD.canvas_id IS DISTINCT FROM NEW.canvas_id) EXECUTE FUNCTION deepsonar_lock_canvas_move();
+CREATE TRIGGER canvas_edges_lock_move BEFORE UPDATE OF canvas_id ON canvas_edges
+  FOR EACH ROW WHEN (OLD.canvas_id IS DISTINCT FROM NEW.canvas_id) EXECUTE FUNCTION deepsonar_lock_canvas_move();
 
 CREATE TRIGGER canvas_nodes_revision_change
   AFTER INSERT OR UPDATE OR DELETE ON canvas_nodes

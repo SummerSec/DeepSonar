@@ -473,11 +473,11 @@ if (!testDatabaseUrl) {
         }
         await tx`DELETE FROM finding_verification_rounds WHERE finding_id = ${findingId}`;
         await tx`DELETE FROM finding_verification_rounds WHERE finding_id = ANY(${noProgressFindingIds}::uuid[])`;
+        await tx`UPDATE jobs SET parent_job_id = NULL, finding_id = NULL WHERE canvas_id = ${canvasId}`;
         await tx`DELETE FROM findings WHERE id = ANY(${noProgressFindingIds}::uuid[])`;
         await tx`DELETE FROM findings WHERE id = ${findingId}`;
         await tx`DELETE FROM canvas_edges WHERE canvas_id = ${canvasId}`;
         await tx`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;
-        await tx`UPDATE jobs SET parent_job_id = NULL WHERE canvas_id = ${canvasId}`;
         await tx`DELETE FROM jobs WHERE canvas_id = ${canvasId}`;
         await tx`DELETE FROM canvases WHERE id = ${canvasId}`;
         // createVerifyRound 写 append-only finding.verify_gate 审计，项目壳必须保留。

@@ -209,6 +209,11 @@ async function wipeCanvasRuntimeData(tx: any, canvasId: string): Promise<void> {
   await tx`DELETE FROM finding_dedupe_clusters WHERE canvas_id = ${canvasId}`;
   await tx`DELETE FROM finding_research_runs WHERE canvas_id = ${canvasId}`;
   await tx`DELETE FROM task_reports WHERE canvas_id = ${canvasId}`;
+  // 同项目的其他画布也能引用这些 Finding，只解除指向待删记录的引用。
+  await tx`
+    UPDATE jobs SET finding_id = NULL
+    FROM findings f JOIN jobs origin ON origin.id = f.job_id
+    WHERE jobs.finding_id = f.id AND origin.canvas_id = ${canvasId}`;
   await tx`
     DELETE FROM findings WHERE job_id IN (
       SELECT id FROM jobs WHERE canvas_id = ${canvasId}
@@ -232,9 +237,7 @@ async function wipeCanvasRuntimeData(tx: any, canvasId: string): Promise<void> {
   await tx`
     DELETE FROM project_knowledge_usages
     WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id = ${canvasId})`;
-  await tx`
-    UPDATE jobs SET parent_job_id = NULL, finding_id = NULL
-    WHERE canvas_id = ${canvasId}`;
+  await tx`UPDATE jobs SET parent_job_id = NULL WHERE canvas_id = ${canvasId}`;
   await tx`DELETE FROM jobs WHERE canvas_id = ${canvasId}`;
 }
 

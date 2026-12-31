@@ -23,19 +23,19 @@ if (!databaseUrl) {
       close = () => sql.end({ timeout: 5 }); await migrate();
       const app = Fastify({ logger: false }); await app.register(websocket); registerRoutes(app); await app.ready(); appClose = () => app.close();
       const project = randomUUID(), other = randomUUID(), canvas = randomUUID(), otherCanvas = randomUUID();
-      const subjectJob = randomUUID(), candidateJob = randomUUID(), otherJob = randomUUID(), badCanvasJob = randomUUID();
+      const subjectJob = randomUUID(), candidateJob = randomUUID(), otherJob = randomUUID(), unboundJob = randomUUID();
       const findingId = (n: number) => `77000000-0000-0000-0000-${String(n).padStart(12, '0')}`;
       const subject = findingId(0);
       await sql`INSERT INTO projects (id,name) VALUES (${project},'lexical fixture'),(${other},'other lexical fixture')`;
       await sql`INSERT INTO canvases (id,project_id,title) VALUES (${canvas},${project},'source task'),(${otherCanvas},${other},'other task')`;
       await sql`INSERT INTO jobs (id,project_id,canvas_id,type,status,agent_snapshot_json) VALUES
         (${subjectJob},${project},${canvas},'audit','succeeded','{}'),(${candidateJob},${project},${canvas},'audit','succeeded','{}'),
-        (${otherJob},${other},${otherCanvas},'audit','succeeded','{}'),(${badCanvasJob},${project},${otherCanvas},'audit','succeeded','{}')`;
+        (${otherJob},${other},${otherCanvas},'audit','succeeded','{}'),(${unboundJob},${project},NULL,'audit','succeeded','{}')`;
       await sql`INSERT INTO findings(id,project_id,job_id,fingerprint,title,summary,profile,verify_status,disposition)
         VALUES (${subject},${project},${subjectJob},'subject','搜索 参数 注入','声明文本仅供检索','security.vulnerability','confirmed','resolved')`;
       const expected = new Set<string>();
       for (let n = 1; n <= 650; n += 1) {
-        const job = n < 128 ? subjectJob : n % 50 === 0 ? otherJob : n % 51 === 0 ? badCanvasJob : n % 6 === 0 ? candidateJob : subjectJob;
+        const job = n < 128 ? subjectJob : n % 50 === 0 ? otherJob : n % 51 === 0 ? unboundJob : n % 6 === 0 ? candidateJob : subjectJob;
         if (job === candidateJob) expected.add(findingId(n));
         await sql`INSERT INTO findings(id,project_id,job_id,fingerprint,title,summary,profile,verify_status,disposition)
           VALUES (${findingId(n)},${project},${job},${`row-${n}`},${`搜索 参数 注入 ${n}`},'声明文本仅供检索','security.vulnerability','pending','open')`;

@@ -153,7 +153,7 @@ test('durable candidate generations, bounded pages, invalidation, recovery and m
     assert.ok(!(await readCandidatePage(subject,undefined))!.items.some(x=>x.finding_id===deleted));
     const prune=JSON.parse((await invokeCLI(['--prune-inactive'])).stdout).pruned_count;assert.ok(prune>0&&prune<=500);
     assert.ok((await readCandidatePage(subject,undefined))!.items.length>0);
-    await sql`UPDATE jobs SET canvas_id=${otherCanvas} WHERE id=${jobs[3]}`;
+    await sql`UPDATE jobs SET project_id=${other},canvas_id=${otherCanvas} WHERE id=${jobs[3]}`;
     assert.ok(!(await readCandidatePage(subject,undefined))!.items.some(x=>x.finding_id===ids[3]));
     const shortTokens=Array.from({length:2100},(_,n)=>`t${n}`).join(' ');assert.ok(shortTokens.length<16000);
     await sql`UPDATE findings SET summary=${shortTokens} WHERE id=${ids[35]}`;

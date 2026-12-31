@@ -20,6 +20,8 @@ Scheduler 启动路径不会自动升级旧库。
 
 ## Canvas 节点引用索引（#1002 P1-6）
 
+[画布归属约束](../docs/architecture/08-data-architecture.md#核心实体和关系)用 `(canvas_id, from_node_id)` 和 `(canvas_id, to_node_id)` 同时校验画布与端点（#2063）。
+
 `canvas_edges.from_node_id/to_node_id` 与 `human_messages.human_node_id/target_node_id` 均有对应的前导列索引。任务 retry 即使先删除本 Canvas 的边，随后删除节点的外键检查仍会查询全表的剩余引用；只有 `canvas_id` 索引不能避免对其它 Canvas 引用的扫描。索引不改变外键、删除顺序、事务原子性或项目范围，不提高 statement timeout，也不分批提交任务重置。
 
 聚合审查另核对现场指出的 `project_finding_candidate_edges` 删除路径：其左右端及 `project_finding_candidate_sources.finding_id` 都以 `(project_id, finding_id)` 形式级联引用 Finding，但旧索引的 `generation` 位于这两个外键列之间。候选基线为三条引用分别增加完整外键前缀索引；多 generation 的合成回归对照真实无匹配 CASCADE DELETE 形状的执行计划与命中/读取 buffer，不强制优化器、不设墙钟阈值，并在实际 HTTP retry 中比较 Finding/候选行的失败回滚、成功清理与无关项目完整行不变。
@@ -34,6 +36,8 @@ PUT 拒绝 `SANDBOX_LIMITS_EXCEED_PLATFORM`，导入同样 clamp。无需改列�
 `role_configs.sandbox_limits_json` 做 JSONB 各维 `LEAST` 更新（本仓库不提供增量 ALTER）。
 
 ## 升级与恢复
+
+本地重建和候选库升级共用外键复核。复制历史行时暂时关闭触发器以处理循环引用，回填后按新基线重新检查全部外键。若旧行违反归属约束，重建失败，`schema_meta` 不发布新版本，源表保留在 `deepsonar_rebuild_src`。先核对备份和报错中的约束，再从已修正的源库重建，不得直接覆盖暂存表。
 
 把已有业务数据迁到当前基线，用仓库提供的 **rebuild** 工具（备份 → 套最新
 `schema.sql` → 按列名交集回填）：
