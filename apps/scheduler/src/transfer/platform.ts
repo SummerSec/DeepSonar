@@ -3,7 +3,8 @@
  * 与项目 .deepsonarpack 共用 ZIP 容器，format 区分。
  */
 import { createHash } from "node:crypto";
-import path from "node:path";
+import { publishExport } from "./export.js";
+import { badStatus, ownsLease, readImport, withExportLease, withImportLease, type TransferRow } from "./lease.js";
 import { validateModuleSelectors, MODULE_SELECTOR_SOURCE_ID_RE } from "@deepsonar/shared-types";
 import {
   projectCredentialMetadata,
@@ -28,14 +29,11 @@ import { rewriteFindingProtocolMode } from "../finding-protocol.js";
 import { parseRuntimeKnobOverride } from "../runtime-knobs.js";
 import {
   buildManifestSource,
-  ensureTransferDirs,
   openDeepsonarPack,
   readJson,
   readJsonl,
   loadPackFile,
   toJsonl,
-  transferRoot,
-  writeDeepsonarPack,
   type Manifest,
   type PackFile,
 } from "./pack.js";
@@ -107,31 +105,18 @@ function instanceFingerprint(): string {
 }
 
 export async function runPlatformExport(exportId: string): Promise<void> {
-  const [row] = await sql`SELECT * FROM data_exports WHERE id = ${exportId}`;
-  if (!row || row.status === "cancelled") return;
-  if ((row.scope as string) !== "platform") return;
-
-  const claim = await sql`
-    UPDATE data_exports SET status = 'collecting', started_at = coalesce(started_at, now()),
-      claimed_at = now(), heartbeat_at = now(), attempts = attempts + 1
-    WHERE id = ${exportId} AND status IN ('pending','collecting')
-    RETURNING *`;
-  if (!claim[0]) return;
-
-  const options = (claim[0].options_json ?? {}) as {
-    preset?: PlatformPreset;
-    modules?: string[];
-    credentials?: { mode?: "excluded" | "metadata" };
-  };
-  const preset = (claim[0].preset as PlatformPreset) || options.preset || "platform_full";
-  const modules = resolvePlatformModules(
-    preset === "custom" ? "custom" : "platform_full",
-    (claim[0].modules_json as string[]) ?? options.modules,
-  );
-  const credMode = options.credentials?.mode ?? "metadata";
-
-  try {
-    await sql`UPDATE data_exports SET status = 'packaging', heartbeat_at = now() WHERE id = ${exportId}`;
+  return withExportLease(exportId, "platform", async row => {
+    const options = (row.options_json ?? {}) as {
+      preset?: PlatformPreset;
+      modules?: string[];
+      credentials?: { mode?: "excluded" | "metadata" };
+    };
+    const preset = (row.preset as PlatformPreset) || options.preset || "platform_full";
+    const modules = resolvePlatformModules(
+      preset === "custom" ? "custom" : "platform_full",
+      (row.modules_json as string[]) ?? options.modules,
+    );
+    const credMode = options.credentials?.mode ?? "metadata";
 
     const files: PackFile[] = [];
     const counts: Record<string, number> = {};
@@ -274,30 +259,8 @@ export async function runPlatformExport(exportId: string): Promise<void> {
       instanceId: instanceFingerprint(),
     });
 
-    await ensureTransferDirs();
-    const outPath = path.join(transferRoot(), "exports", `${exportId}.deepsonarpack`);
-    const { sha256, size } = await writeDeepsonarPack(files, manifest, outPath);
-    const expires = new Date(Date.now() + 7 * 24 * 3600 * 1000);
-    await sql`
-      UPDATE data_exports SET
-        status = 'succeeded',
-        artifact_uri = ${outPath},
-        artifact_sha256 = ${sha256},
-        artifact_size = ${size},
-        expires_at = ${expires},
-        finished_at = now(),
-        heartbeat_at = now(),
-        error = null,
-        error_code = null
-      WHERE id = ${exportId}`;
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    const code = e && typeof e === "object" && "code" in e ? String((e as { code: string }).code) : "EXPORT_FAILED";
-    await sql`
-      UPDATE data_exports SET status = 'failed', error = ${msg}, error_code = ${code},
-        finished_at = now(), heartbeat_at = now()
-      WHERE id = ${exportId}`;
-  }
+    await publishExport(row, files, manifest);
+  });
 }
 
 export interface PlatformPreview {
@@ -312,10 +275,10 @@ export interface PlatformPreview {
 }
 
 export async function buildPlatformPreview(importId: string): Promise<PlatformPreview> {
-  const [row] = await sql`SELECT * FROM data_imports WHERE id = ${importId}`;
-  if (!row) throw Object.assign(new Error("import not found"), { code: "NOT_FOUND" });
+  return withImportLease(await readImport(importId, "platform"), null, previewPlatform);
+}
 
-  await sql`UPDATE data_imports SET status = 'validating', scope = 'platform' WHERE id = ${importId}`;
+async function previewPlatform(row: TransferRow): Promise<PlatformPreview> {
   const buf = await loadPackFile(row.source_artifact_uri as string);
   const pack = await openDeepsonarPack(buf);
 
@@ -387,16 +350,16 @@ export async function buildPlatformPreview(importId: string): Promise<PlatformPr
     }),
   };
 
-  await sql`
+  const [ready] = await sql`
     UPDATE data_imports SET
       status = 'preview_ready',
-      scope = 'platform',
+      lease_expires_at = null,
       source_manifest_json = ${sql.json(pack.manifest as never)},
       preview_json = ${sql.json(preview as never)},
       selected_modules_json = ${sql.json(modules as never)},
       heartbeat_at = now()
-    WHERE id = ${importId}`;
-
+    WHERE ${ownsLease(row)} AND status = 'validating' RETURNING id`;
+  if (!ready) throw badStatus();
   return preview;
 }
 
@@ -411,16 +374,7 @@ export async function applyPlatformImport(
   importId: string,
   body: PlatformApplyBody = {},
 ): Promise<{ ok: true; summary: Record<string, number> }> {
-  const [row] = await sql`SELECT * FROM data_imports WHERE id = ${importId}`;
-  if (!row) throw Object.assign(new Error("import not found"), { code: "NOT_FOUND" });
-  if (row.status === "succeeded") return { ok: true, summary: {} };
-
-  await sql`
-    UPDATE data_imports SET status = 'applying', mode = 'merge_platform',
-      claimed_at = now(), started_at = coalesce(started_at, now()), attempts = attempts + 1
-    WHERE id = ${importId}`;
-
-  try {
+  return withImportLease(await readImport(importId, "platform"), "merge_platform", async row => {
     const buf = await loadPackFile(row.source_artifact_uri as string);
     const pack = await openDeepsonarPack(buf);
     if (pack.manifest.format !== PLATFORM_FORMAT) {
@@ -658,21 +612,14 @@ export async function applyPlatformImport(
         cfgN++;
       }
       summary.global_role_configs = cfgN;
+      const [applied] = await txRaw`
+        UPDATE data_imports SET status = 'succeeded', finished_at = clock_timestamp(), lease_expires_at = null,
+          id_map_json = ${txRaw.json({ summary })}
+        WHERE ${ownsLease(row)} AND status = 'applying' RETURNING id`;
+      if (!applied) throw badStatus();
     });
-
-    await sql`
-      UPDATE data_imports SET status = 'succeeded', finished_at = now(),
-        id_map_json = ${sql.json({ summary } as never)}, error = null
-      WHERE id = ${importId}`;
     return { ok: true, summary };
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    const code = e && typeof e === "object" && "code" in e ? String((e as { code: string }).code) : "APPLY_FAILED";
-    await sql`
-      UPDATE data_imports SET status = 'failed', error = ${msg}, error_code = ${code}, finished_at = now()
-      WHERE id = ${importId}`;
-    throw e;
-  }
+  });
 }
 
 /** 根据包 manifest 判断是否平台包 */

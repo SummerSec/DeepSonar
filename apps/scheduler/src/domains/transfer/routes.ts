@@ -219,7 +219,7 @@ export function registerTransferRoutes(app: FastifyInstance): void {
     app.post("/exports/:id/cancel", async (req, reply) => {
       const { id } = req.params as { id: string };
       const [row] = await sql`
-        UPDATE data_exports SET status = 'cancelled', finished_at = now()
+        UPDATE data_exports SET status = 'cancelled', finished_at = now(), lease_expires_at = null
         WHERE id = ${id} AND status IN ('pending','collecting','packaging')
         RETURNING *`;
       if (!row) return reply.code(409).send({ error: "cannot cancel" });
@@ -307,8 +307,6 @@ export function registerTransferRoutes(app: FastifyInstance): void {
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         const code = e && typeof e === "object" && "code" in e ? String((e as { code: string }).code) : "PREVIEW_FAILED";
-        if (code !== "BAD_STATUS") await sql`UPDATE data_imports SET status = 'failed', error = ${msg}, error_code = ${code}
-          WHERE id = ${id} AND status = 'validating'`;
         return reply.code(400).send({ error: msg, error_code: code });
       }
     });
@@ -388,8 +386,8 @@ export function registerTransferRoutes(app: FastifyInstance): void {
     app.post("/imports/:id/cancel", async (req, reply) => {
       const { id } = req.params as { id: string };
       const [row] = await sql`
-        UPDATE data_imports SET status = 'cancelled', finished_at = now()
-        WHERE id = ${id} AND status IN ('uploaded','validating','preview_ready')
+        UPDATE data_imports SET status = 'cancelled', finished_at = now(), lease_expires_at = null
+        WHERE id = ${id} AND status IN ('uploaded','validating','preview_ready','applying')
         RETURNING *`;
       if (!row) return reply.code(409).send({ error: "cannot cancel" });
       return row;

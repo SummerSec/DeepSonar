@@ -6,6 +6,7 @@ import { checkOriginalAccess, collectHistory, exportInstanceId } from "./history
 import type { HistorySummary } from "./history.js";
 import { validateModuleSelectors } from "@deepsonar/shared-types";
 import { sql } from "../db.js";
+import { ownsLease, withExportLease, type TransferRow } from "./lease.js";
 import {
   projectCredentialMetadata,
   projectCredentialProvider,
@@ -111,29 +112,13 @@ export function buildProjectManifest(options: ProjectManifestOptions): Manifest 
 }
 
 export async function runExport(exportId: string): Promise<void> {
-  const [row] = await sql`SELECT * FROM data_exports WHERE id = ${exportId}`;
-  if (!row || row.status === "cancelled") return;
-  if ((row.scope as string) === "platform") return; // 由 platform.ts 处理
-
-  const claim = await sql`
-    UPDATE data_exports SET status = 'collecting', started_at = coalesce(started_at, now()),
-      claimed_at = now(), heartbeat_at = now(), attempts = attempts + 1
-    WHERE id = ${exportId} AND status='pending'
-    RETURNING *`;
-  if (!claim[0]) return;
-
-  const projectId = claim[0].project_id as string;
-  const options = (claim[0].options_json ?? {}) as ExportOptions;
-  const preset = (claim[0].preset as Preset) || options.preset || "configuration";
-  const { modules } = resolveModules(preset, (claim[0].modules_json as string[]) ?? options.modules);
-  const allowActiveJobs = options.allow_active_jobs === true;
-
-  try {
+  return withExportLease(exportId, "project", async row => {
+    const projectId = row.project_id as string;
+    const options = (row.options_json ?? {}) as ExportOptions;
+    const preset = (row.preset as Preset) || options.preset || "configuration";
+    const { modules } = resolveModules(preset, (row.modules_json as string[]) ?? options.modules);
+    const allowActiveJobs = options.allow_active_jobs === true;
     assertExportActiveJobsOption(preset, modules, allowActiveJobs);
-
-    const [packaging] = await sql`UPDATE data_exports SET status = 'packaging', heartbeat_at = now()
-      WHERE id = ${exportId} AND status='collecting' RETURNING id`;
-    if (!packaging) return;
 
     const files: PackFile[] = [];
     const counts: Record<string, number | boolean> = {};
@@ -148,7 +133,7 @@ export async function runExport(exportId: string): Promise<void> {
       if (exportRequiresQuietProject(preset, modules, allowActiveJobs)) {
         const active = await tx`
           SELECT COUNT(*)::int AS n FROM jobs
-          WHERE project_id = ${projectId} AND status = ANY(${ACTIVE_JOB_STATUSES as unknown as string[]})`;
+          WHERE project_id = ${projectId} AND status = ANY(${[...ACTIVE_JOB_STATUSES]})`;
         if ((active[0]?.n as number) > 0) {
           throw Object.assign(new Error(activeJobsErrorMessage((active[0] as { n: number }).n)), {
             code: "ACTIVE_JOBS",
@@ -211,34 +196,26 @@ export async function runExport(exportId: string): Promise<void> {
       warnings,
     });
 
-    await ensureTransferDirs();
-    const outPath = path.join(transferRoot(), "exports", `${exportId}.deepsonarpack`);
     if (history) await checkOriginalAccess(sql, projectId, history.bindings);
-    const { sha256, size } = await writeDeepsonarPack(files, manifest, outPath);
-    const expires = new Date(Date.now() + 7 * 24 * 3600 * 1000);
+    await publishExport(row, files, manifest, { ...options, history: history?.summary, original_bindings: history?.bindings ?? [] });
+  });
+}
 
-    const [published] = await sql`
-      UPDATE data_exports SET
-        status = 'succeeded',
-        options_json = ${sql.json({ ...options, history: history?.summary, original_bindings: history?.bindings ?? [] } as never)},
-        artifact_uri = ${outPath},
-        artifact_sha256 = ${sha256},
-        artifact_size = ${size},
-        expires_at = ${expires},
-        finished_at = now(),
-        heartbeat_at = now(),
-        error = null,
-        error_code = null
-      WHERE id = ${exportId} AND status='packaging' RETURNING id`;
-    if (!published) await removeFileSafe(outPath);
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    const code = e && typeof e === "object" && "code" in e ? String((e as { code: string }).code) : "EXPORT_FAILED";
-    await sql`
-      UPDATE data_exports SET status = 'failed', error = ${msg}, error_code = ${code},
-        finished_at = now(), heartbeat_at = now()
-      WHERE id = ${exportId} AND status IN ('collecting','packaging')`;
-  }
+export async function publishExport(row: TransferRow, files: PackFile[], manifest: Manifest, options: Record<string, unknown> = row.options_json) {
+  const [packaging] = await sql`UPDATE data_exports SET status = 'packaging', heartbeat_at = clock_timestamp()
+    WHERE ${ownsLease(row)} AND status = 'collecting' RETURNING id`;
+  if (!packaging) return;
+
+  await ensureTransferDirs();
+  const outPath = path.join(transferRoot(), "exports", `${row.id}.deepsonarpack`);
+  const { sha256, size } = await writeDeepsonarPack(files, manifest, outPath);
+  const [published] = await sql`
+    UPDATE data_exports SET status = 'succeeded', options_json = ${sql.json(options as never)},
+      artifact_uri = ${outPath}, artifact_sha256 = ${sha256}, artifact_size = ${size},
+      expires_at = clock_timestamp() + interval '7 days', finished_at = clock_timestamp(),
+      heartbeat_at = clock_timestamp(), lease_expires_at = null, error = null, error_code = null
+    WHERE ${ownsLease(row)} AND status = 'packaging' RETURNING id`;
+  if (!published) await removeFileSafe(outPath);
 }
 
 function stripConfigSecrets(configJson: unknown): Record<string, unknown> {
