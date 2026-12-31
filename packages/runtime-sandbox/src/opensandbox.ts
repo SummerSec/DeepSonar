@@ -743,11 +743,13 @@ async function verifyRemoteGateway(session: OpenSandboxSession, expectedIp: stri
     const host = "${DEEPSONAR_GATEWAY_PROXY_HOST}";
     (async () => {
       const ips = await require("node:dns").promises.lookup(host, { all: true });
-      const response = await fetch("http://" + host + ":3100/_deepsonar_health", {
+      const addresses = [...new Set(ips.map(entry => entry.address))];
+      if (addresses.length !== 1 || addresses[0] !== ${JSON.stringify(expectedIp)}) process.exit(1);
+      const response = await fetch("http://" + addresses[0] + ":3100/_deepsonar_health", {
         redirect: "error", signal: AbortSignal.timeout(3000)
       });
       if (response.status !== 200 || await response.text() !== "ok") process.exit(1);
-      process.stdout.write([...new Set(ips.map(entry => entry.address))].join(","));
+      process.stdout.write(addresses[0]);
     })().catch(() => process.exit(1));`;
   const result = await session.run(`node -e ${shellQuote(script)}`, { timeoutMs: 5_000, idempotent: true });
   if (result.exitCode !== 0 || result.stdout.trim() !== expectedIp) {
