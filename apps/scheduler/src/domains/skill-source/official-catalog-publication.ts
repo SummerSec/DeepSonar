@@ -27,13 +27,12 @@ async function publish(input: {
   const shouldPersistManifest =
     capturedVersion < catalog.version
     || (capturedVersion === catalog.version && captured.catalog_snapshot_hash === hash);
-  if (shouldPersistManifest) {
-    assertSkillSourceSyncActive(signal);
-    // SAFETY: 清单索引只使用数据库的标签查询接口。
-    await persistSkillSourceManifest(db as never, manifest);
-    await readSkillSourceManifest({ hash, sourceId: captured.id, commitSha: null, moduleCount: modules.length, contentHash });
-  }
   return await db.begin(async tx => {
+    if (shouldPersistManifest) {
+      assertSkillSourceSyncActive(signal);
+      await persistSkillSourceManifest(tx, manifest);
+      await readSkillSourceManifest({ hash, sourceId: captured.id, commitSha: null, moduleCount: modules.length, contentHash });
+    }
     const [current] = await tx`SELECT * FROM skill_sources WHERE id=${captured.id} FOR UPDATE` as SkillSourceState[];
     if (!current || !sameSkillSourceIdentity(current, captured)) throw new SkillSourceCandidateError("SKILL_SOURCE_CANDIDATE_CONFLICT");
     if (!canPublish(current)) throw new SkillSourceCandidateError("SKILL_SOURCE_DISABLED");

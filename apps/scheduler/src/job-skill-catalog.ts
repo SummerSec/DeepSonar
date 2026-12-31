@@ -106,33 +106,24 @@ export function encodeSkillSourceManifest(input: {
 
 /** Called during source sync, before publishing the new live catalog pointer. */
 export async function persistSkillSourceManifest(
-  db: CatalogDb,
+  db: import("postgres").ISql,
   input: { sourceId: string; commitSha: string | null; catalog: readonly SourceModule[] },
 ): Promise<string> {
   const bytes = encodeSkillSourceManifest(input);
   const hash = sha256(bytes);
   const uri = sharedAssetBlobUri(hash);
   const store = getSharedAssetBlobStore();
-  // Existence is not integrity. Repair only with the exact original CAS bytes;
-  // never rebind an old Job to a newly encoded/different manifest.
-  let healthy = false;
-  try { healthy = sha256(await store.get(uri)) === hash; } catch { /* missing cache */ }
-  if (!healthy) await store.put(uri, bytes, { contentType: "application/json" });
+  await lockSharedAssetBlob(db, hash);
+  if (!await store.exists(uri) || sha256(await store.get(uri)) !== hash) {
+    await store.put(uri, bytes, { contentType: "application/json" });
+  }
   if (sha256(await store.get(uri)) !== hash) {
     throw new JobSkillCatalogError("JOB_SKILL_CATALOG_INTEGRITY", "Skill source manifest persistence failed");
   }
-  const register = async (exec: CatalogDb) => {
-    await lockSharedAssetBlob(exec as unknown as import("postgres").ISql, hash);
-    // Re-check object presence inside the blob lock in case a concurrent GC ran between put and insert.
-    if (!await store.exists(uri)) await store.put(uri, bytes, { contentType: "application/json" });
-    await exec`
-      INSERT INTO shared_asset_blobs (content_sha256, bytes, content_type, blob_uri)
-      VALUES (${hash}, ${bytes.byteLength}, ${"application/json"}, ${uri})
-      ON CONFLICT (content_sha256) DO NOTHING`;
-  };
-  const maybeTx = db as CatalogDb & { begin?: <T>(fn: (tx: CatalogDb) => Promise<T>) => Promise<T> };
-  if (typeof maybeTx.begin === "function") await maybeTx.begin(register);
-  else await register(db);
+  await db`
+    INSERT INTO shared_asset_blobs (content_sha256, bytes, content_type, blob_uri)
+    VALUES (${hash}, ${bytes.byteLength}, ${"application/json"}, ${uri})
+    ON CONFLICT (content_sha256) DO UPDATE SET created_at = clock_timestamp()`;
   return hash;
 }
 

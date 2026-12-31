@@ -32,27 +32,7 @@ function createFakeBlobDb(options: {
   const assignmentManifests = options.assignmentManifests ?? [];
   const jobSnapshots = options.jobSnapshots ?? [];
 
-  const SHA_RE = /^[a-f0-9]{64}$/;
-  const isReferenced = (hash: string): boolean => {
-    if (sharedAssetVersions.includes(hash)) return true;
-    if (sharedAssetUploads.includes(hash)) return true;
-    if (knowledgeVersions.includes(hash)) return true;
-    if (skillSources.some((s) => s.catalog_snapshot_hash === hash || s.candidate_hash === hash)) return true;
-    if (knowledgeReceipts.some((r) => r.blob_hash === hash)) return true;
-    if (workManifests.some((w) => !Array.isArray(w.input_manifest_json) || w.input_manifest_json.some((e: { blob_hash?: unknown }) => e?.blob_hash === hash))) return true;
-    if (assignmentManifests.some((a) => !Array.isArray(a.input_manifest_json) || a.input_manifest_json.some((e: { blob_hash?: unknown }) => e?.blob_hash === hash))) return true;
-    return jobSnapshots.some((j) => {
-      const snap = j.agent_snapshot_json as {
-        job_skill_catalog?: { sources?: Array<{ manifest_hash?: string | null }> };
-        project_knowledge_catalog?: { entries?: Array<{ hash?: string }> };
-      } | null;
-      return Boolean(
-        snap?.job_skill_catalog?.sources?.some((s) => s.manifest_hash === hash)
-        || snap?.project_knowledge_catalog?.entries?.some((e) => e.hash === hash),
-      );
-    });
-  };
-
+  const pending = new Set<string>();
   const makeExecutor = (workingBlobs: typeof blobs) => {
     const exec = async (strings: TemplateStringsArray, ...values: unknown[]): Promise<Array<Record<string, unknown>>> => {
       const text = strings.join("?").replace(/\s+/g, " ").trim();
@@ -77,12 +57,6 @@ function createFakeBlobDb(options: {
       }
       if (text === "SELECT input_manifest_json FROM project_knowledge_work") return workManifests;
       if (text === "SELECT input_manifest_json FROM project_knowledge_job_assignments") return assignmentManifests;
-      if (text.includes("FROM project_knowledge_work WHERE jsonb_typeof")) {
-        return workManifests.filter((w) => !Array.isArray(w.input_manifest_json));
-      }
-      if (text.includes("FROM project_knowledge_job_assignments WHERE jsonb_typeof")) {
-        return assignmentManifests.filter((a) => !Array.isArray(a.input_manifest_json));
-      }
       if (text.startsWith("SELECT agent_snapshot_json FROM jobs")) return jobSnapshots;
       if (text.startsWith("SELECT content_sha256 FROM shared_asset_blobs")) {
         return workingBlobs.map((b) => ({ content_sha256: b.content_sha256 }));
@@ -90,17 +64,15 @@ function createFakeBlobDb(options: {
       if (text.startsWith("SELECT content_sha256, created_at FROM shared_asset_blobs")) {
         return workingBlobs.map((b) => ({ content_sha256: b.content_sha256, created_at: b.created_at }));
       }
-      if (text.startsWith("SELECT content_sha256, blob_uri, created_at FROM shared_asset_blobs")) {
+      if (text.startsWith("SELECT content_sha256, blob_uri, created_at, gc_pending FROM shared_asset_blobs")
+        || text.startsWith("SELECT blob_uri FROM shared_asset_blobs")) {
         const target = String(values[0]);
-        const found = workingBlobs.find((b) => b.content_sha256 === target);
-        return found ? [{ ...found }] : [];
+        const found = workingBlobs.find(b => b.content_sha256 === target);
+        return found ? [{ ...found, gc_pending: pending.has(target) }] : [];
       }
-      if (text.startsWith("SELECT 1 AS hit WHERE EXISTS")) {
-        const target = String(values[0]);
-        return isReferenced(target) ? [{ hit: 1 }] : [];
-      }
-      if (text.startsWith("SELECT 1 AS hit FROM project_knowledge_receipts")) {
-        return knowledgeReceipts.some((r) => !r.blob_hash || !SHA_RE.test(r.blob_hash)) ? [{ hit: 1 }] : [];
+      if (text.startsWith("UPDATE shared_asset_blobs SET gc_pending")) {
+        pending.add(String(values[0]));
+        return [];
       }
       if (text.startsWith("DELETE FROM shared_asset_blobs")) {
         const target = String(values[0]);
