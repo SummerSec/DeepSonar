@@ -117,7 +117,6 @@ jobs:
             agent-harness/ci-run-cost.test.mjs \
             agent-harness/reverse-base-identity.test.mjs \
             agent-harness/reverse-suite-plan.test.mjs \
-            agent-harness/image-cache-trust.test.mjs \
             agent-harness/generate-official-skill-catalog.test.mjs \
             agent-harness/schema-version-guard.test.mjs \
             agent-harness/ui-copy-diff-guard.test.mjs \
@@ -155,7 +154,7 @@ jobs:
         run: pnpm ci:unit:ci-routing
 
       - name: Repository static policy guards
-        run: node --test agent-harness/repo-policy-guards.test.mjs
+        run: node --test agent-harness/repo-policy-guards.test.mjs agent-harness/image-cache-trust.test.mjs
 
       - name: OM fixture completion receipt regression
         run: python3 agent-harness/opensandbox/om-provider-headers-completion.test.py
@@ -1285,13 +1284,15 @@ jobs:
           build-args: BASE_IMAGE=${{ steps.base-image.outputs.ref }}
           provenance: mode=max
           sbom: true
+          # CI 复用自己的缓存，发布标签 buildcache-arm64 只读。
           cache-from: |
+            type=registry,ref=ghcr.io/${{ steps.ns.outputs.owner }}/deepsonar-chrome-fuzz:buildcache-ci-arm64
             type=registry,ref=ghcr.io/${{ steps.ns.outputs.owner }}/deepsonar-chrome-fuzz:buildcache-arm64
             type=registry,ref=ghcr.io/${{ steps.ns.outputs.owner }}/deepsonar-chrome-fuzz:${{ steps.fingerprint.outputs.ci_src_tag }}
-            type=gha,scope=chrome-fuzz-arm64
+            type=gha,scope=runtime-chrome-fuzz-arm64
           cache-to: |
-            type=registry,ref=ghcr.io/${{ steps.ns.outputs.owner }}/deepsonar-chrome-fuzz:buildcache-arm64,mode=max,ignore-error=true
-            type=gha,mode=max,scope=chrome-fuzz-arm64
+            type=registry,ref=ghcr.io/${{ steps.ns.outputs.owner }}/deepsonar-chrome-fuzz:buildcache-ci-arm64,mode=max,ignore-error=true
+            type=gha,mode=max,scope=runtime-chrome-fuzz-arm64
       - id: image
         name: Resolve immutable Chrome Fuzz digest and pin src cache
         shell: bash

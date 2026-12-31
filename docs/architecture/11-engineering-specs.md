@@ -1,7 +1,7 @@
 # 11. 工程规范
 
 > 状态：**as-built（#741 PR 5 回填）**。本文记录当前仓库开发、验证和文档治理必须遵守的工程规则；实现冲突时以代码、schema、OpenAPI 和测试为准。
-> 同步日期：2026-12-29
+> 同步日期：2026-12-31
 
 本文是 DeepSonar 的开发规范视图。它把可重复的工程约束、测试分层、文档保鲜和发布前核查集中在一个位置；新架构事实以 [`docs/architecture/README.md`](README.md)、相关架构视图、追溯矩阵和 ADR 为准，`DESIGN.md`、`docs/README.md` 与其他专题文档提供摘要或专题证据。
 
@@ -214,6 +214,8 @@ APT 快照预检遇到连接或请求超时时，在[同一固定地址](../../a
 `kali-minimal` 默认只保留 registry `mode=max,ignore-error=true`，去掉重复的 GHA `mode=max` 大层导出，可用仓库变量 `RUNTIME_CACHE_KALI_GHA` 切回 `min`/`max`，非法值 fail closed。
 
 #961 P3 起内容指纹同时给出 `ci_src_tag`（`src-ci-<fp>`，CI 读写）与 `release_src_tag`（`src-release-<fp>`，仅发布读写）；四个 CI workflow 只用前者，`release.yml` 只用后者，历史 `src-<fp>` 已无消费方——否则 PR 产物可以让发布跳过真实构建。
+
+#2093 要求构建层缓存也按来源隔离。`chrome-fuzz-arm64-build` 只写 GHCR 标签 `buildcache-ci-arm64` 和 GHA scope `runtime-chrome-fuzz-arm64`，可从发布标签 `buildcache-arm64` 只读复用。`docs-freshness` 的[缓存信任回归](../../agent-harness/image-cache-trust.test.mjs)展开工作流矩阵和缓存策略，拒绝任何非发布工作流的 `cache-to` 与 `release.yml` 共用注册表标签或 GHA scope。
 
 #992 的[缓存加载修复](../CI_COST_ACCEPTANCE_992.md#7-ci-缓存解析与加载身份992)要求实际 pull/tag 使用 resolver 已解析的不可变 digest，不能重新按可变 tag 取另一对象；缺失/非法 digest 或拉取失败均拒绝，不以命中缓存代替本次既有 smoke 与汇总。
 
