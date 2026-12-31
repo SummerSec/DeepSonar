@@ -683,8 +683,14 @@ export function TasksPage() {
     if (filter === "unfinished") return canvases.filter((c) => {
       const state = deriveCanvasLifecycle(c, clock);
       const diagnostic = c.unfinished_diagnostic;
+      const excludedDiagnostic = diagnostic != null && (
+        diagnostic.kind === "paused"
+        || diagnostic.kind === "waiting_human"
+        || diagnostic.kind === "answered_human_resuming"
+        || diagnostic.kind === "platform_recovery_wait"
+      );
       const hasBlockingDiagnostic = Boolean(
-        diagnostic && (diagnostic.kind !== "none" || Boolean(diagnostic.blocker)),
+        diagnostic && !excludedDiagnostic && (diagnostic.kind !== "none" || Boolean(diagnostic.blocker)),
       );
       return (
         state.interrupted

@@ -392,7 +392,7 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 与上述四接口共有的最近结束记录不同，只读诊断对象 `unfinished_diagnostic`（#1822，`read_only: true`、`authorizes_retry: false`）**仅**由 `GET /projects/:id/canvases` 与 `GET /canvases/:id` 返回，不加入 `/canvases/:id/summary` 或 `/canvases/:id/delta`。内部用于派生诊断的 `waiting_human_count` 与 `has_unsettled_effect`（按 `gatewayUsageAwaitingVerification` 排除待核实网关用量）在对外响应前剔除，不暴露为未声明字段，也不会据此宣称所有账目或用量已结清。
 
-对已启动、当前无活动工作且没有有效收尾的任务，若原状态为空闲，最近结束的运行是 `failed`、`timeout` 或 `orphan`，列表和工作台分别显示运行失败、超时或失联，仪表盘归入失败。中断详情链接指向对应的运行。最近运行成功但任务缺少根节点或报告成功记录、又无后续工作时，仪表盘和卡片单列为「未收尾」（`unfinished`）。列表的「未收尾」筛选同时包含这两组任务。暂停、归档、取消、定时等待、从未启动的失败和已有报告均保留各自判据。状态展示不触发调度。
+对已启动、当前无活动工作且没有有效收尾的任务，若原状态为空闲，最近结束的运行是 `failed`、`timeout` 或 `orphan`，列表和工作台分别显示运行失败、超时或失联，仪表盘归入失败。中断详情链接指向对应的运行。最近运行成功但任务缺少根节点或报告成功记录、又无后续工作时，仪表盘和卡片单列为「未收尾」（`unfinished`）。列表的「未收尾」筛选（#2127）包含 `interrupted`、`unfinished`、`failed` 生命周期状态（含根节点/报告失败与 `root_status="succeeded" + report_status="failed"` 混合终态）以及阻断型 `unfinished_diagnostic`（`unsettled_effect`、`never_started_failed`、`cancelled_unreported`、`waiting_state_unattributed` 与 `kind="none"` 但 `blocker` 非空的过期阶段兜底），同时显式排除 `paused`（含 `pausing` 排空）、`waiting_human`、`answered_human_resuming`、`platform_recovery_wait` 及正常已完成/正常活跃运行（`kind="none"` 且 `blocker=null`）。归档、定时等待和已有正常报告均保留各自判据。状态展示不触发调度。
 
 任务工作台按项目与列表状态绑定结果、计数、上次成功时间与错误：切换项目或视图后立即清除旧数据并丢弃迟到响应，首次加载显示占位、首次失败提供重试且不显示 `0`，成功取得完整数据且确认为零时才显示 `0`；同列表后续普通刷新失败保留上次成功结果并提示「刷新失败，显示上次结果」与上次成功时间，恢复后移除提示；遇到 `401`/`403` 鉴权失效或权限撤回时立即清空曾经可见的统计与明细。
 
