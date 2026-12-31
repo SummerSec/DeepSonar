@@ -60,19 +60,22 @@ test("broker acquire maps untrusted responses into the two stable device errors"
       });
       return respond(201, grant);
     }) as typeof fetch;
-    const acquired = await acquireDeviceOnBroker({
+    const request = {
       rig: testRig,
       jobId: "job-1",
       attemptId: "attempt-1",
       projectId: "project-1",
+      eligibleKeys: [requirement.key],
       requirement,
-    });
+    };
+    const acquired = await acquireDeviceOnBroker(request);
     assert.equal(acquired.device_key, "rig-1");
     assert.equal(calls[0]!.url, "http://127.0.0.1:8799/lease/acquire");
     // 请求体不得携带任何长期凭据；授权由 broker 的入站 token 承担。
     assert.deepEqual(Object.keys(calls[0]!.body).sort(), [
       "attempt_id",
       "device_key",
+      "eligible_keys",
       "exclusive",
       "job_id",
       "model",
@@ -84,28 +87,14 @@ test("broker acquire maps untrusted responses into the two stable device errors"
     globalThis.fetch = (async () =>
       respond(403, { error_code: "device_not_authorized" })) as typeof fetch;
     await assert.rejects(
-      () =>
-        acquireDeviceOnBroker({
-          rig: testRig,
-          jobId: "j",
-          attemptId: "a",
-          projectId: "p",
-          requirement,
-        }),
+      () => acquireDeviceOnBroker(request),
       (error: unknown) => error instanceof DeviceNotAuthorizedError,
     );
 
     globalThis.fetch = (async () =>
       respond(409, { error_code: "device_not_available" })) as typeof fetch;
     await assert.rejects(
-      () =>
-        acquireDeviceOnBroker({
-          rig: testRig,
-          jobId: "j",
-          attemptId: "a",
-          projectId: "p",
-          requirement,
-        }),
+      () => acquireDeviceOnBroker(request),
       (error: unknown) => error instanceof DeviceNotAvailableError,
     );
 
@@ -113,14 +102,7 @@ test("broker acquire maps untrusted responses into the two stable device errors"
     globalThis.fetch = (async () =>
       respond(201, { lease_id: "x" })) as typeof fetch;
     await assert.rejects(
-      () =>
-        acquireDeviceOnBroker({
-          rig: testRig,
-          jobId: "j",
-          attemptId: "a",
-          projectId: "p",
-          requirement,
-        }),
+      () => acquireDeviceOnBroker(request),
       (error: unknown) =>
         error instanceof DeviceNotAvailableError &&
         !error.message.includes("lease_id"),
@@ -130,14 +112,7 @@ test("broker acquire maps untrusted responses into the two stable device errors"
       throw new Error("ECONNREFUSED");
     }) as typeof fetch;
     await assert.rejects(
-      () =>
-        acquireDeviceOnBroker({
-          rig: testRig,
-          jobId: "j",
-          attemptId: "a",
-          projectId: "p",
-          requirement,
-        }),
+      () => acquireDeviceOnBroker(request),
       (error: unknown) => error instanceof DeviceNotAvailableError,
     );
   } finally {

@@ -660,7 +660,7 @@ const OPS: Op[] = [
   ...PROJECT_GOAL_AUTOPILOT_OPERATIONS,
   // 设备准入与管理面（#505 阶段 1）：平台是权威，写操作后把期望集合整集推给 rig broker。
   { method: "get", path: "/devices", summary: "设备登记列表（含在途租约与 rig 准入状态；不返回租约 token）", scope: "tasks:read", tags: ["Devices"] },
-  { method: "post", path: "/devices", summary: "登记/更新一台真实设备（key = broker 侧设备句柄；登记后下发给 rig）", scope: "admin", tags: ["Devices"] },
+  { method: "post", path: "/devices", summary: "登记或更新设备（无权管理原归属或目标归属返回 403，已出租或有在途租约返回 409）", scope: "admin", tags: ["Devices"] },
   { method: "patch", path: "/devices/{id}", summary: "设备管理动作（enable / maintenance / revoke）；有在途租约时 revoke 返回 409", scope: "admin", tags: ["Devices"] },
   { method: "delete", path: "/devices/{id}", summary: "删除设备登记（有在途租约时 409，需先强制释放）", scope: "admin", tags: ["Devices"] },
   { method: "get", path: "/device-leases", summary: "设备租约列表（按 job / project / device / state 过滤）", scope: "tasks:read", tags: ["Devices"] },

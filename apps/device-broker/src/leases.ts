@@ -107,7 +107,7 @@ export class LeaseStore {
     );
     if (candidates.length === 0) return { ok: false, reason: "no_device" };
     const { registry } = this.deps;
-    const usable = candidates.filter((device) => registry.isUsable(device));
+    const usable = candidates.filter((device) => registry.isUsable(device, input.projectId));
     if (usable.length === 0) return { ok: false, reason: "not_whitelisted" };
 
     const busy = new Set(this.issuing);
@@ -142,7 +142,7 @@ export class LeaseStore {
     } finally {
       this.issuing.delete(device.key);
     }
-    if (!registry.isUsable(device))
+    if (!registry.isUsable(device, input.projectId))
       return { ok: false, reason: "not_whitelisted" };
     const lease: BrokerLease = {
       leaseId,

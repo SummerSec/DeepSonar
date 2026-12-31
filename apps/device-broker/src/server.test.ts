@@ -51,6 +51,59 @@ async function broker(
 
 const auth = { authorization: `Bearer ${TOKEN}` };
 
+test("项目只能申请自己的设备或共享设备，缺失归属不能变成共享", async () => {
+  const { app, config, dir } = await broker({ allowedKeys: ["rig-1", "rig-2"] });
+  try {
+    const privateRig = { key: "rig-1", transport: "adb" };
+    const push = (revision: number, rows: unknown[]) => app.inject({
+      method: "PUT", url: "/rig/devices", headers: auth, payload: { revision, devices: rows },
+    });
+    assert.equal((await push(1, [privateRig])).statusCode, 400);
+    const pushed = await push(2, [
+      { ...privateRig, project_id: "project-a" },
+      { key: "rig-2", transport: "adb", project_id: null },
+    ]);
+    assert.equal(pushed.statusCode, 200, pushed.payload);
+    assert.equal((await acquire(app, "j1", "rig-1", "project-b")).statusCode, 409);
+    // 快照中仍有共享设备，但本次实时范围只有他项目的设备，交集必须为空。
+    const stale = await app.inject({
+      method: "POST",
+      url: "/lease/acquire",
+      headers: auth,
+      payload: {
+        job_id: "stale", attempt_id: "attempt-stale", project_id: "project-b",
+        transport: "adb", eligible_keys: ["rig-1"],
+      },
+    });
+    assert.equal(stale.statusCode, 409, stale.payload);
+    const shared = await acquire(app, "j2", undefined, "project-b");
+    assert.equal(shared.statusCode, 201, shared.payload);
+    assert.equal(shared.json().device_key, "rig-2");
+    const own = await acquire(app, "j3", undefined, "project-a");
+    assert.equal(own.statusCode, 201, own.payload);
+    assert.equal(own.json().device_key, "rig-1");
+
+    const restored = new DeviceRegistry({
+      ceilingKeys: config.allowedKeys,
+      trustPlatform: true,
+      statePath: config.statePath,
+    });
+    restored.load();
+    const device = { key: "rig-1", transport: "adb" } as const;
+    assert.equal(restored.isUsable(device, "project-a"), true);
+    assert.equal(restored.isUsable(device, "project-b"), false);
+    assert.ok(config.statePath);
+    await fs.writeFile(config.statePath, JSON.stringify({
+      revision: 3, pushedAt: new Date().toISOString(), devices: [privateRig],
+    }));
+    restored.load();
+    assert.equal(restored.isUsable(device, "project-a"), false);
+  } finally {
+    await app.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("acquire returns a grant with the adb endpoint and audits the decision", async () => {
   const { app, config, dir } = await broker();
   try {
@@ -206,6 +259,7 @@ function acquire(
   app: ReturnType<typeof buildBrokerServer>,
   jobId: string,
   deviceKey?: string,
+  projectId = "p",
 ) {
   return app.inject({
     method: "POST",
@@ -214,7 +268,7 @@ function acquire(
     payload: {
       job_id: jobId,
       attempt_id: `attempt-${jobId}`,
-      project_id: "p",
+      project_id: projectId,
       transport: "adb",
       device_key: deviceKey,
     },
@@ -245,7 +299,7 @@ for (const allowedKeys of [[], ["rig-1", "rig-2"]]) {
         headers: auth,
         payload: {
           revision,
-          devices: keys.map((key) => ({ key, transport: "adb" })),
+          devices: keys.map((key) => ({ key, transport: "adb", project_id: null })),
         },
       });
       assert.equal(response.statusCode, 200, response.payload);
@@ -319,7 +373,7 @@ for (const mode of ["env-legacy", "platform", "platform-and-ceiling"]) {
         headers: auth,
         payload: {
           revision: 1,
-          devices: devices.map(({ key, transport }) => ({ key, transport })),
+          devices: devices.map(({ key, transport }) => ({ key, transport, project_id: null })),
         },
       });
       assert.equal(pushed.statusCode, 200);
@@ -350,7 +404,7 @@ test("reconcile is idempotent per revision and refuses regression", async () => 
       method: "PUT",
       url: "/rig/devices",
       headers: auth,
-      payload: { revision: 3, devices: [{ key: "rig-1", transport: "adb" }] },
+      payload: { revision: 3, devices: [{ key: "rig-1", transport: "adb", project_id: null }] },
     });
     assert.equal(first.statusCode, 200, first.payload);
     // 同 revision 重放：幂等成功，不改动集合。
@@ -376,7 +430,7 @@ test("reconcile is idempotent per revision and refuses regression", async () => 
       method: "PUT",
       url: "/rig/devices",
       headers: auth,
-      payload: { revision: 4, devices: [{ key: "x", transport: "serial" }] },
+      payload: { revision: 4, devices: [{ key: "x", transport: "serial", project_id: null }] },
     });
     assert.equal(bad.statusCode, 400);
   } finally {

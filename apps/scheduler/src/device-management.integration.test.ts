@@ -118,6 +118,7 @@ if (testDatabaseUrl) {
       };
       const adminAuth = await insertToken("device-admin", ["admin", "tasks:read"], null);
       const readAuth = await insertToken("device-reader", ["tasks:read"], null);
+      const projectAuth = await insertToken("device-project-a", ["admin"], projectA);
       const otherProjectAuth = await insertToken("device-project-b", ["admin", "tasks:read"], projectB);
 
       const request = (
@@ -159,7 +160,7 @@ if (testDatabaseUrl) {
       assert.equal(deviceRow.broker_ref, "rig-9");
 
       // 2) 重复登记同一 key 是更新而不是新增（key 是设备身份）。
-      const reRegistered = await request("POST", "/devices", adminAuth, {
+      const reRegistered = await request("POST", "/devices", projectAuth, {
         key: "rig-9",
         transport: "adb",
         project_id: projectA,
@@ -191,6 +192,15 @@ if (testDatabaseUrl) {
         project_id: projectA,
       });
       assert.equal(crossProject.statusCode, 403, crossProject.payload);
+      const claim = (key: string) => request("POST", "/devices", otherProjectAuth, {
+        key, transport: "adb", project_id: projectB,
+      });
+      const forbiddenClaim = await claim("rig-9");
+      assert.equal(forbiddenClaim.statusCode, 403, forbiddenClaim.payload);
+      assert.equal(forbiddenClaim.json().error_code, "PROJECT_MISMATCH");
+      assert.deepEqual(rigPushes.at(-1)?.devices, [
+        { key: "rig-9", transport: "adb", model: "Pixel-9", project_id: projectA },
+      ]);
       const otherList = await request("GET", "/devices", otherProjectAuth);
       assert.equal(otherList.statusCode, 200, otherList.payload);
       assert.deepEqual(otherList.json().devices, []);
@@ -213,10 +223,30 @@ if (testDatabaseUrl) {
         VALUES (${jobId}, ${projectA}, ${canvasId}, 'test', 'running',
                 ${sql.json({} as never)}, ${sql.json({ name: "test" } as never)})`;
       const leaseId = randomUUID();
+      const pushesBeforeConflict = rigPushes.length;
+      const assertRegistrationBlocked = async () => {
+        const blocked = await request("POST", "/devices", adminAuth, {
+          key: "rig-9", transport: "hdc", project_id: projectB, enabled: false,
+        });
+        assert.equal(blocked.statusCode, 409, blocked.payload);
+        assert.equal(blocked.json().error_code, "DEVICE_HAS_ACTIVE_LEASE");
+        assert.equal(rigPushes.length, pushesBeforeConflict);
+      };
+      // 设备状态和租约记录独立拦截；无原归属权限时不暴露租用状态。
+      await sql`UPDATE devices SET status = 'leased' WHERE id = ${device.id}`;
+      assert.equal((await claim("rig-9")).statusCode, 403);
+      await assertRegistrationBlocked();
+      await sql`UPDATE devices SET status = 'idle' WHERE id = ${device.id}`;
       await sql`
         INSERT INTO device_leases (id, device_id, job_id, project_id, state, granted_by, granted_at, expires_at)
-        VALUES (${leaseId}, ${device.id}, ${jobId}, ${projectA}, 'active', 'dispatcher', now(), now() + interval '10 minutes')`;
+        VALUES (${leaseId}, ${device.id}, ${jobId}, ${projectA}, 'pending', 'dispatcher', now(), now() + interval '10 minutes')`;
+      await assertRegistrationBlocked();
+      await sql`UPDATE device_leases SET state = 'active' WHERE id = ${leaseId}`;
+      await assertRegistrationBlocked();
       await sql`UPDATE devices SET status = 'leased' WHERE id = ${device.id}`;
+      await assertRegistrationBlocked();
+      const [unchanged] = await sql`SELECT project_id, status, transport FROM devices WHERE id = ${device.id}`;
+      assert.deepEqual(unchanged, { project_id: projectA, status: "leased", transport: "adb" });
 
       const revokeBlocked = await request(
         "PATCH",
@@ -352,6 +382,20 @@ if (testDatabaseUrl) {
       assert.equal(remaining, 0);
       const gone = await request("GET", `/devices/${scratchId}/events`, readAuth);
       assert.equal(gone.statusCode, 404, gone.payload);
+
+      // 共享池只能由平台管理；两个项目同时首次登记时只有一方能取得归属。
+      const shared = await request("POST", "/devices", adminAuth, { key: "shared", transport: "adb" });
+      assert.equal(shared.statusCode, 201, shared.payload);
+      assert.equal((await claim("shared")).statusCode, 403);
+      const [sharedRow] = await sql`SELECT project_id, status FROM devices WHERE key = 'shared'`;
+      assert.deepEqual(sharedRow, { project_id: null, status: "idle" });
+      const [left, right] = await Promise.all([
+        request("POST", "/devices", projectAuth, { key: "race", transport: "adb", project_id: projectA }),
+        claim("race"),
+      ]);
+      assert.deepEqual([left.statusCode, right.statusCode].sort(), [201, 403]);
+      const [winner] = await sql`SELECT project_id FROM devices WHERE key = 'race'`;
+      assert.equal(winner.project_id, left.statusCode === 201 ? projectA : projectB);
     } finally {
       if (closeApp) await closeApp().catch(() => undefined);
       if (endSql) await endSql().catch(() => undefined);

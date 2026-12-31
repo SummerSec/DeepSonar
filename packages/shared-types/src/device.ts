@@ -274,7 +274,7 @@ export function deviceStatusForAction(action: DeviceStatusAction): DeviceStatus 
   return "idle";
 }
 
-/** 只有既未被下架、也未被维护的登记项才会被下发给 rig（broker 侧的准入集合）。 */
+/** 仅空闲设备进入 rig 的可租集合。 */
 export function deviceIsRigEligible(status: string): boolean {
-  return status !== "revoked" && status !== "maintenance";
+  return status === "idle";
 }
