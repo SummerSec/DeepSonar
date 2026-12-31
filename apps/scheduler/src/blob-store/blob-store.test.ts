@@ -9,14 +9,28 @@ import type { S3Client } from "@aws-sdk/client-s3";
 import {
   LocalBlobStore,
   S3BlobStore,
+  assertDeterministicVerifyBlobUri,
+  assertManagedBlobUri,
   assertSharedAssetBlobUri,
   assertTrafficEvidenceBlobUri,
+  deterministicVerifyBlobUri,
   objectKeyFor,
   parseBlobStoreKind,
   sharedAssetBlobUri,
   sharedAssetUploadUri,
   trafficEvidenceBlobUri,
 } from "./index.js";
+
+test("deterministic verify blob uri is isolated managed CAS path", () => {
+  const sha = "c".repeat(64);
+  const uri = deterministicVerifyBlobUri(sha);
+  assert.equal(uri, `deterministic-verify/sha256/cc/${sha}`);
+  assert.equal(assertDeterministicVerifyBlobUri(uri, sha), uri);
+  assert.equal(assertManagedBlobUri(uri), uri);
+  assert.throws(() => deterministicVerifyBlobUri("not-a-hash"), /invalid_deterministic_verify_blob_sha256/);
+  assert.throws(() => assertDeterministicVerifyBlobUri("deterministic-verify/sha256/dd/" + sha), /invalid_deterministic_verify_blob_uri/);
+  assert.throws(() => assertDeterministicVerifyBlobUri(`shared-assets/sha256/cc/${sha}`), /invalid_deterministic_verify_blob_uri/);
+});
 
 test("shared asset blob uri is CAS path", () => {
   const sha = "a".repeat(64);

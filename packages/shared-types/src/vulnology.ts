@@ -125,7 +125,7 @@ export function parseManagedCasBlobUri(uri: string): string | null {
   if (!uri || uri.startsWith("/") || uri.includes("\\")) return null;
   const parts = uri.split("/");
   if (parts.some((seg) => seg.length === 0 || seg === "." || seg === "..")) return null;
-  if (parts.length === 4 && (parts[0] === "shared-assets" || parts[0] === "workspace-snapshots") && parts[1] === "sha256") {
+  if (parts.length === 4 && (parts[0] === "shared-assets" || parts[0] === "workspace-snapshots" || parts[0] === "deterministic-verify") && parts[1] === "sha256") {
     const [, , shard, digest] = parts;
     if (!SHA256_LOWER_HEX_RE.test(digest) || shard !== digest.slice(0, 2)) return null;
     return digest;

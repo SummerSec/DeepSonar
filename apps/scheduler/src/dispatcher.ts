@@ -22,7 +22,7 @@ import { materializeReportInput } from "./report-input.js";
 import { warnSwallowedError } from "./safe-error-log.js";
 import { allowedVerifyTriggerFindingIds } from "./domains/hub-orchestration/waiting-evidence-batch.js";
 import { executeDeterministicFindingReportJob, isDeterministicFindingReportJob } from "./deterministic-finding-report.js";
-import { executeDeterministicVerifyJob, getManagedDeterministicExecutor } from "./verify-deterministic.js";
+import { executeDeterministicVerifyJob } from "./verify-deterministic.js";
 import { assertCurrentRuntimeImageKey } from "@deepsonar/shared-types";
 import { randomUUID } from "node:crypto";
 import { attemptSnapshotIdentity } from "./domains/job-attempt/snapshot-identity.js";
@@ -32,6 +32,7 @@ import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index
 import { accumulateDispatchCounts, dispatchSkipReason, type DispatchCandidate, type ActiveDispatchRow } from "./dispatch-active-concurrency.js";
 import { assertPiSnapshotLaunchSelection } from "./provider-settings.js";
 import { sql } from "./db.js";
+import { asJsonRecord } from "./json-record.js";
 import {
   SHARED_ASSETS_PUBLISHED_SUBDIR,
   computeSharedAssetsCasScopeHash,
@@ -787,16 +788,15 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
   try {
     const [job] = await sql`SELECT * FROM jobs WHERE id = ${jobId}`;
     if (!job) return;
-    const attempt = await getActiveAttempt(sql, jobId);
-    if (attempt?.id !== attemptId || attempt.cancel_requested) return;
-    activeAttempt = attempt;
+    activeAttempt = await getActiveAttempt(sql, jobId);
+    if (activeAttempt?.id !== attemptId || activeAttempt.cancel_requested) return;
     if (job.type === NATIVE_PLATFORM_STATUS_SUMMARY) {
       nativeStatus = {};
       if (config.runtime.agentMode !== "real") throw new UnauthorizedPtyRecoveryError();
-      if (attempt.attempt_no === 2) nativeStatus.resume = (await consumeNativeStatusSummaryRecovery(sql, jobId, attemptId)) ?? undefined;
+      if (activeAttempt.attempt_no === 2) nativeStatus.resume = (await consumeNativeStatusSummaryRecovery(sql, jobId, attemptId)) ?? undefined;
       if (!await canStartNativeStatusSummary(sql, jobId, attemptId, nativeStatus.resume)) throw new UnauthorizedPtyRecoveryError();
     } else await assertPtyRecoveryExecutionAuthorized(sql, jobId, attemptId);
-    if (await runPlatformStatusSummary(job, attempt)) return;
+    if (await runPlatformStatusSummary(job, activeAttempt)) return;
     // 沙箱启动走同一异常保护和独立超时。
     const useReal = config.runtime.agentMode === "real" && (nativeStatus !== undefined || await isRealType(job.type as string));
     const snapshot = job.agent_snapshot_json as AgentRuntimeSnapshot | null;
@@ -854,7 +854,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     // Hub 与 Worker 共用 Job 创建时冻结的 allow_egress。
     const allowEgress = useReal && snapshotAllowEgress;
     assertChromeRuntimeEgressAllowed(runtimeImageKey, snapshotAllowEgress);
-    if (job.type === "verify_finding" && job.finding_id && getManagedDeterministicExecutor()) {
+    if (job.type === "verify_finding" && job.finding_id) {
       const detVerify = await executeDeterministicVerifyJob(job, attemptId);
       if (detVerify.settled) return;
       if (detVerify.status === "blocked") {
@@ -862,7 +862,16 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
           `DETERMINISTIC_VERIFY_BLOCKED: ${detVerify.error_codes.join(",")}: ${detVerify.reasons.join("；")}`,
         );
       }
+      if (detVerify.nextAttemptId) {
+        attemptId = detVerify.nextAttemptId;
+        activeAttempt = await getActiveAttempt(sql, jobId);
+        if (activeAttempt?.id !== attemptId || activeAttempt.cancel_requested) return;
+      }
     }
+    // 宿主按当前轮次定位建箱和执行记录，交接后不能沿用首轮序号。
+    const attemptNo = String(activeAttempt.attempt_no);
+    const inputDigest = String(asJsonRecord(activeAttempt.snapshot_identity_json).snapshot_sha256 ?? "")
+      .replace(/^sha256:/, "") || null;
     if (!snapshot.sandbox_limits) {
       throw new Error(`job ${jobId} 缺少冻结的沙箱资源限制`);
     }
@@ -969,7 +978,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       // still ready before the runner creates immutable Config.Env.
       platformCapability = await preparePlatformCapability(jobId, snapshot);
     }
-    provisionEffectId = `provision:${String(attempt.attempt_no)}`;
+    provisionEffectId = `provision:${attemptNo}`;
     await sql.begin(async (tx) => {
       // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
       await lockCurrentProvisioningAttempt(tx as unknown as typeof sql, jobId, attemptId!, "preparing", nativeStatus);
@@ -979,11 +988,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       const admitted = await beginEffect(tx as unknown as typeof sql, attemptId!, {
         effectId: provisionEffectId!,
         kind: "provision",
-        inputDigest: String(
-          attempt.snapshot_identity_json && typeof attempt.snapshot_identity_json === "object"
-            ? (attempt.snapshot_identity_json as Record<string, unknown>).snapshot_sha256 ?? ""
-            : "",
-        ).replace(/^sha256:/, "") || null,
+        inputDigest,
         resourceIdentity: {
           job_id: jobId,
           attempt_id: attemptId,
@@ -1206,15 +1211,11 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       await assertContinuationExecutionOwner(tx as unknown as typeof sql, jobId, attemptId!);
       if (nativeStatus && !await canStartNativeStatusSummary(tx as unknown as typeof sql, jobId, attemptId!, nativeStatus.resume, true)) throw new UnauthorizedPtyRecoveryError();
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
-      const nextAgentRunEffectId = `agent_run:${String(attempt.attempt_no)}`;
+      const nextAgentRunEffectId = `agent_run:${attemptNo}`;
       const started = await beginEffect(tx as unknown as typeof sql, attemptId!, {
         effectId: nextAgentRunEffectId,
         kind: "agent_run",
-        inputDigest: String(
-          attempt.snapshot_identity_json && typeof attempt.snapshot_identity_json === "object"
-            ? (attempt.snapshot_identity_json as Record<string, unknown>).snapshot_sha256 ?? ""
-            : "",
-        ).replace(/^sha256:/, "") || null,
+        inputDigest,
         resourceIdentity: { job_id: jobId, attempt_id: attemptId, sandbox_id: handle!.sandboxId },
         intent: { runner: useReal ? "real" : "fake", job_type: String(job.type) },
       });

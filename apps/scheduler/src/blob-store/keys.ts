@@ -4,6 +4,7 @@
  */
 
 const SHARED_ASSET_BLOB_URI_RE = /^shared-assets\/sha256\/([0-9a-f]{2})\/([0-9a-f]{64})$/;
+const DETERMINISTIC_VERIFY_BLOB_URI_RE = /^deterministic-verify\/sha256\/([0-9a-f]{2})\/([0-9a-f]{64})$/;
 const WORKSPACE_SNAPSHOT_BLOB_URI_RE = /^workspace-snapshots\/sha256\/([0-9a-f]{2})\/([0-9a-f]{64})$/;
 const TRAFFIC_EVIDENCE_BLOB_URI_RE =
   /^traffic-evidence\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([0-9a-f]{2})\/([0-9a-f]{64})$/;
@@ -62,8 +63,25 @@ export function assertTrafficEvidenceBlobUri(blobUri: string): string {
   return normalized;
 }
 
+export function deterministicVerifyBlobUri(sha256: string): string {
+  const hex = sha256.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(hex)) throw new Error("invalid_deterministic_verify_blob_sha256");
+  return `deterministic-verify/sha256/${hex.slice(0, 2)}/${hex}`;
+}
+
+export function assertDeterministicVerifyBlobUri(blobUri: string, sha256?: string): string {
+  const normalized = blobUri.replaceAll("\\", "/").replace(/^\/+/, "");
+  const match = DETERMINISTIC_VERIFY_BLOB_URI_RE.exec(normalized);
+  if (!match || (sha256 !== undefined && match[2] !== sha256)) {
+    throw new Error("invalid_deterministic_verify_blob_uri");
+  }
+  if (match[1] !== match[2]!.slice(0, 2)) throw new Error("invalid_deterministic_verify_blob_uri");
+  return normalized;
+}
+
 export function assertManagedBlobUri(blobUri: string): string {
   const normalized = blobUri.replaceAll("\\", "/").replace(/^\/+/, "");
+  if (normalized.startsWith("deterministic-verify/")) return assertDeterministicVerifyBlobUri(normalized);
   if (normalized.startsWith("workspace-snapshots/")) return assertWorkspaceSnapshotBlobUri(normalized);
   if (normalized.startsWith("traffic-evidence/")) return assertTrafficEvidenceBlobUri(normalized);
   return assertSharedAssetBlobUri(normalized);

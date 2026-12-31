@@ -52,10 +52,12 @@ import { refreshHostDiskPressure, startHostDiskMonitor } from "./host-disk.js";
 import { startRuntimeImageGc } from "./runtime-image-gc.js";
 import { startTrafficAuditRetentionCleanup } from "./domains/traffic-audit/retention-cleanup.js";
 import { seedLocalWorkerNode } from "./domains/worker-nodes/index.js";
+import { registerProductionDeterministicVerifyExecutor } from "./deterministic-verify-executor.js";
 
 async function main() {
   // Preload must observe the complete governed graph before any SQL or service starts.
   bootFindingQualityAssets();
+  registerProductionDeterministicVerifyExecutor({ runner });
   // 运行时 SDK 内部个别异步错误会以 unhandledRejection 冒出（如 daemon 启动失败），
   // 绝不能因此崩掉整个调度进程 —— 记日志即可，job 级错误由 runJob 的 try/catch 兜底
   process.on("unhandledRejection", (reason) => {

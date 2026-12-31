@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
-import { PLATFORM_VERIFIER_SOURCE_ROLE } from "@deepsonar/shared-types";
+import { PLATFORM_VERIFIER_SOURCE_ROLE, TaskContract } from "@deepsonar/shared-types";
 import {
   isDeterministicMediumFastTrackEligible,
   isQualifiedPlatformVerifierFact,
@@ -77,9 +77,19 @@ function makeJob(overrides: Record<string, unknown> = {}): Record<string, unknow
     payload_json: {},
     agent_snapshot_json: {
       runtime_image: { image_key: "deepsonar-audit", image_ref: "deepsonar-audit:frozen" },
-      task_contract: {
+      task_contract: TaskContract.parse({
+        schema_version: 1,
+        template_id: "blackbox",
+        template_version: 1,
+        objective: "Verify finding deterministically",
         targets: ["http://127.0.0.1", "bin://target-parser", "pkg://com.example.demo"],
-      },
+        scope: ["Authorized test target only"],
+        acceptance: ["Deterministic oracle satisfied"],
+        evidence: ["Deterministic replay observation"],
+        baseline: SUBJECT_REV,
+        required_actions: ["read"],
+        allowed_actions: ["read"],
+      }),
       managed_oast_tokens: ["ds-oast-token-9876543210"],
     },
     ...overrides,
@@ -707,5 +717,10 @@ test("静态边界断言：dispatcher.ts 中确定性验证接线位于 taskCont
   assert.ok(
     blockedGuardIdx > wireIdx && blockedGuardIdx < beginProvisionIdx,
     "dispatcher.ts 必须在 provision 前阻断 blocked 结果，严禁把被拒/不可重放任务回落给 LLM 沙箱",
+  );
+  const wireSlice = source.slice(Math.max(0, wireIdx - 200), wireIdx + 120);
+  assert.ok(
+    !wireSlice.includes("getManagedDeterministicExecutor()"),
+    "dispatcher.ts 严禁在入口用 getManagedDeterministicExecutor() 短路，否则无执行器时会绕过 fail-closed blocked 拦截",
   );
 });

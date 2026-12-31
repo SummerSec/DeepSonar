@@ -32,6 +32,7 @@ import {
   markAttemptInterrupted,
   requestAttemptCancel,
   settleAttemptTerminal,
+  type AttemptRow,
 } from "../job-attempt/index.js";
 import {
   CHROME_JOB_STALL_SEC,
@@ -135,6 +136,51 @@ export async function lockActiveExecution(
   if (!job) return false;
   const attempt = await getActiveAttempt(tx, jobId, true);
   return attempt?.id === attemptId && attempt.cancel_requested === false;
+}
+
+/**
+ * 确定性 PoC 沙箱已进入 provisioning 并销毁后未产出 supports，回落常规 LLM 验证时执行一沙箱一 Attempt 原子交接：
+ * 收口旧 Attempt（保留已结算的 provision effect 与已结案的流量会话），
+ * 为同一 Job 创建下一条活跃 Attempt（attempt_no + 1, phase = 'preparing'），并将 Job 从 provisioning 退回 claimed。
+ */
+export async function handoffDeterministicFallbackAttempt(
+  tx: JobLifecycleDatabase,
+  input: {
+    jobId: string;
+    attemptId: string;
+    reason: string;
+    outcome?: Record<string, unknown>;
+  },
+): Promise<AttemptRow | null> {
+  const [active] = await tx<{
+    project_id: string;
+    snapshot_identity_json: Record<string, string>;
+    resource_labels_json: Record<string, string>;
+  }[]>`
+    SELECT j.project_id, a.snapshot_identity_json, a.resource_labels_json
+    FROM jobs j JOIN job_attempts a ON a.job_id = j.id
+    WHERE j.id = ${input.jobId} AND j.status = 'provisioning' AND j.started_at IS NULL
+      AND a.id = ${input.attemptId} AND a.status = 'active' AND NOT a.cancel_requested
+    FOR UPDATE OF j, a`;
+  if (!active) return null;
+  await settleAttemptTerminal(tx, input.jobId, "failed", {
+    reason: input.reason,
+    handoff_to_llm_verify: true,
+    ...(input.outcome ?? {}),
+  });
+  await tx`
+    UPDATE jobs
+    SET status = 'claimed', sandbox_id = NULL, error = NULL
+    WHERE id = ${input.jobId} AND status = 'provisioning' AND started_at IS NULL`;
+  await recordJobStatusTransitionAudit(tx, {
+    jobId: input.jobId,
+    projectId: active.project_id,
+    fromStatus: "provisioning",
+    toStatus: "claimed",
+    trigger: "dispatcher",
+    reason: input.reason,
+  });
+  return createAttempt(tx, input.jobId, active.snapshot_identity_json, active.resource_labels_json);
 }
 
 const REAPER_BATCH_LIMIT = 200;

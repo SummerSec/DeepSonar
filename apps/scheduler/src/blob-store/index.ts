@@ -5,10 +5,12 @@ import type { BlobStore, BlobStoreKind } from "./types.js";
 
 export type { BlobStore, BlobStoreKind, BlobPutOptions, BlobPutStreamResult } from "./types.js";
 export {
+  assertDeterministicVerifyBlobUri,
   assertManagedBlobUri,
   assertSharedAssetBlobUri,
   assertTrafficEvidenceBlobUri,
   assertWorkspaceSnapshotBlobUri,
+  deterministicVerifyBlobUri,
   objectKeyFor,
   sharedAssetBlobUri,
   sharedAssetUploadUri,
