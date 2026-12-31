@@ -23,9 +23,12 @@ import {
   WORKSPACE_SNAPSHOT_STATUS_LABEL,
   WorkspaceSnapshotHttpError,
   formatSnapshotBytes,
+  snapshotArchivePrompt,
+  snapshotRetentionLabel,
   workspaceSnapshotsApi,
   type ProjectWorkspaceSnapshotItem,
 } from "../workspace-snapshots-api";
+import { useConfirmDialog } from "./ConfirmDialog";
 import { FilterBar } from "./FilterBar";
 
 const PAGE_LIMIT = 20;
@@ -81,6 +84,7 @@ export interface ProjectWorkspaceSnapshotsPanelProps {
 
 export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSnapshotsPanelProps) {
   const { me } = useAuth();
+  const confirm = useConfirmDialog();
   const canWrite = canAccessAnyScope(me, ["assets:write"]) && me?.actor?.role !== "viewer";
 
   const [kindFilter, setKindFilter] = useState<"" | WorkspaceSnapshotKind>("");
@@ -189,6 +193,7 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
   }
 
   async function handleArchive(item: ProjectWorkspaceSnapshotItem) {
+    if (!await confirm(snapshotArchivePrompt(item))) return;
     setBusyId(item.id);
     setFeedback(null);
     try {
@@ -197,7 +202,7 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
         setRevokeTarget(null);
         setRevokeReason("");
       }
-      setFeedback({ tone: "ok", text: `已归档 v${item.snapshot_version}` });
+      setFeedback({ tone: "ok", text: `已归档 v${item.snapshot_version}，${snapshotRetentionLabel(item)}。` });
       reload();
     } catch (err) {
       setFeedback({ tone: "err", text: err instanceof Error ? err.message : "归档失败" });
@@ -470,12 +475,14 @@ export function ProjectWorkspaceSnapshotsPanel({ projectId }: ProjectWorkspaceSn
                             下载
                           </button>
                         )}
+                        {!active && <span className="text-[12px] text-[var(--muted)]">{snapshotRetentionLabel(item)}</span>}
                         {canWrite && active && (
                           <>
                             <button
                               type="button"
                               onClick={() => handleArchive(item)}
-                              disabled={isBusy}
+                              disabled={isBusy || item.active_ref_count > 0}
+                              title={item.active_ref_count > 0 ? "有作业正在使用，暂时无法归档" : undefined}
                               className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-[var(--text)] ring-1 ring-[var(--line)] transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
                             >
                               <Archive size={13} trigger="auto" />

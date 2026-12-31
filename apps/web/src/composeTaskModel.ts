@@ -127,7 +127,7 @@ function retentionReason(feedback: TaskRetryFeedback): string {
   const labels: Record<string, string> = {
     device_lease: "设备使用历史", knowledge: "知识治理记录", continuation_budget: "续做预算记录",
     quality_observation: "质量观测记录", external_duplicate: "其他任务的重复处置记录",
-    external_reference: "其他任务的执行或报告引用", workspace_snapshot: "工作区快照",
+    external_reference: "其他任务的执行或报告引用",
   };
   return (feedback.retained_kinds ?? []).filter(kind => Object.hasOwn(labels, kind)).map(kind => labels[kind]).join("、") || "治理或审计记录";
 }

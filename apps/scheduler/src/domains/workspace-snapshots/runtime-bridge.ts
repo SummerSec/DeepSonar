@@ -17,6 +17,7 @@ import type {
 } from "@deepsonar/runtime-sandbox";
 import { ControlInputError } from "../../control-input.js";
 import { sql } from "../../db.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 import { inspectAndNormalizeWorkspaceSnapshotArchive, packFilesToWorkspaceSnapshotArchive } from "./archive.js";
 import {
   authorizeCanvasWorkspaceSnapshotAccess,
@@ -30,6 +31,7 @@ import {
 import {
   cleanupWorkspaceSnapshotVolume,
   reapInactiveWorkspaceSnapshotsAndBlobs,
+  type WorkspaceSnapshotCleanupTarget,
   withWorkspaceSnapshotMountLock,
 } from "./lifecycle.js";
 import { assertWorkspaceSnapshotAllowedForRole, mountPathForWorkspaceSnapshot, WorkspaceSnapshotError } from "./policy.js";
@@ -137,6 +139,13 @@ export function buildWorkspaceSnapshotSandboxExtras(snapshot: unknown): {
 /** 将 WorkspaceSnapshotError 映射为脱敏 ControlInputError（可修正失败走 RepairFeedback）。 */
 export function workspaceSnapshotControlError(error: unknown): ControlInputError {
   if (error instanceof WorkspaceSnapshotError) {
+    if (error.statusCode === 503 && error.code === "workspace_snapshot_blob_gc_pending") {
+      return new ControlInputError(error.code, error.message, undefined, undefined, {
+        repairCategory: "transient_retryable",
+        retryable: true,
+        nextAction: "保留原文件，稍后使用相同的幂等键重试发布。",
+      });
+    }
     return new ControlInputError(
       error.statusCode === 403 ? "tool_not_allowed" : "invalid_payload",
       error.message,
@@ -491,44 +500,71 @@ export async function executeAgentListWorkspaceSnapshots(input: {
   }
 }
 
+/** 事务提交后释放运行缓存，清理失败不改变已提交的归档或删除结果。 */
+export async function settleWorkspaceSnapshots(
+  volumeManager: WorkspaceSnapshotVolumeManager,
+  canvasId: string,
+  snapshots: WorkspaceSnapshotCleanupTarget[],
+): Promise<void> {
+  if (!snapshots.length) return;
+  await reapOrphanWorkspaceSnapshotVolumes(volumeManager, snapshots)
+    .catch(err => warnSwallowedError("workspace-snapshots", "cleanup_workspace_snapshots", err, { canvasId }));
+}
+
 /** Reaper / 启动对账：按双门规则清扫非活跃只读卷，并执行无引用元数据与 CAS blob GC。 */
 export async function reapOrphanWorkspaceSnapshotVolumes(
   volumeManager: WorkspaceSnapshotVolumeManager,
+  targets?: readonly WorkspaceSnapshotCleanupTarget[],
 ): Promise<{
   removed: number;
   skippedActive: number;
   skippedConflict: number;
+  volumeCleanupFailures: number;
   untracked: number;
   purgedSnapshots: number;
   reclaimedBlobs: number;
   blobDeleteFailures: number;
 }> {
-  const volumes = await volumeManager.listManaged();
+  const ids = targets && new Set(targets.map(t => t.id.toLowerCase()));
+  const liveVolumeSnapshotIds = new Set<string>();
+  let volumeCleanupFailures = 0;
+  const volumes = await volumeManager.listManaged().catch(error => {
+    if (!targets) throw error;
+    // 已硬删除任务的孤儿内容可独立回收。
+    volumeCleanupFailures += 1;
+    warnSwallowedError("workspace-snapshots", "list_volumes", error);
+    return [];
+  });
   let removed = 0;
   let skippedActive = 0;
   let skippedConflict = 0;
   let untracked = 0;
-  const liveVolumeSnapshotIds = new Set<string>();
 
   for (const vol of volumes) {
-    // 仅清理状态已非 active 或已无本地记录的卷；active 且有缓存价值的卷留给同 Canvas 并发复用。
-    const [row] = await sql`SELECT status FROM canvas_workspace_snapshots WHERE id = ${vol.snapshotId}`;
-    if (row && row.status === "active") {
+    if (ids && !ids.has(vol.snapshotId.toLowerCase())) continue;
+    const [row] = await sql`SELECT 1 FROM canvas_workspace_snapshots s
+      JOIN canvases c ON c.id = s.canvas_id AND c.project_id = s.project_id
+      WHERE s.id = ${vol.snapshotId} AND s.status = 'active' AND c.status = 'active'`;
+    if (row) {
       liveVolumeSnapshotIds.add(vol.snapshotId.toLowerCase());
       continue;
     }
     const outcome = await cleanupWorkspaceSnapshotVolume(vol, (assertPermitted) =>
       volumeManager.removeVolume(vol, assertPermitted),
-    );
+    ).catch(error => {
+      volumeCleanupFailures += 1;
+      warnSwallowedError("workspace-snapshots", "remove_volume", error, { volumeName: vol.volumeName });
+    });
     if (outcome === "removed") {
       removed += 1;
     } else {
       liveVolumeSnapshotIds.add(vol.snapshotId.toLowerCase());
       if (outcome === "skipped_active_refs") skippedActive += 1;
       else if (outcome === "skipped_conflict") skippedConflict += 1;
-      else untracked += 1;
+      else if (outcome === "untracked") untracked += 1;
     }
   }
-  const gc = await reapInactiveWorkspaceSnapshotsAndBlobs({ liveVolumeSnapshotIds });
-  return { removed, skippedActive, skippedConflict, untracked, ...gc };
+  // 旧画布的归档状态仅决定是否回收运行卷，不能代替用户归档快照。
+  const gc = await reapInactiveWorkspaceSnapshotsAndBlobs({ liveVolumeSnapshotIds, targets });
+  return { removed, skippedActive, skippedConflict, volumeCleanupFailures, untracked, ...gc };
 }

@@ -26,7 +26,8 @@ import {
 import { sql } from "../../db.js";
 import { asSqlExecutor, type SqlExecutor } from "../../db-types.js";
 import { ControlInputError } from "../../control-input.js";
-import { runner } from "../../runtime.js";
+import { runner, workspaceSnapshotVolumeManager } from "../../runtime.js";
+import { settleWorkspaceSnapshots, type WorkspaceSnapshotCleanupTarget } from "../workspace-snapshots/index.js";
 import { recoverCancelledDerivedJob } from "../job-control/recovery.js";
 import {
   SNAPSHOT_STALE,
@@ -166,10 +167,6 @@ async function canvasKnowledgeRetention(tx: SqlExecutor, canvasId: string, actio
             OR budget_execution_job_id IN (SELECT id FROM canvas_jobs))) AS external_jobs,
       (SELECT count(*)::int FROM task_reports WHERE canvas_id <> ${canvasId}
         AND report_job_id IN (SELECT id FROM canvas_jobs)) AS external_reports,
-      CASE WHEN ${action === "delete"} THEN (SELECT count(*)::int FROM (
-        SELECT id FROM canvas_workspace_snapshots WHERE canvas_id = ${canvasId}
-        UNION SELECT snapshot_id FROM job_workspace_snapshots WHERE canvas_id = ${canvasId}
-      ) snapshots) ELSE 0 END AS workspace_snapshots,
       (SELECT count(*)::int FROM job_continuations WHERE source_job_id IN (SELECT id FROM canvas_jobs)
         OR target_job_id IN (SELECT id FROM canvas_jobs)
         OR budget_owner_job_id IN (SELECT id FROM canvas_jobs)) AS continuation_budget_chain,
@@ -298,13 +295,6 @@ async function settleCancelledCanvasJobs(cancelled: JobLifecycleRow[]): Promise<
     await releaseDeviceLeasesForJobQuietly(id, "cancelled");
     await recoverCancelledDerivedJob(job, "task archived/deleted").catch((err) => warnSwallowedError("project-task", "cancel_recover_derived_job", err, { jobId: id }));
   }
-}
-
-/** 取消画布上全部活动 job（归档前兜底），自带事务。 */
-async function cancelActiveJobsOnCanvas(canvasId: string): Promise<number> {
-  const cancelled = await sql.begin((txRaw) => cancelCanvasJobsInTransaction(txRaw, canvasId));
-  await settleCancelledCanvasJobs(cancelled);
-  return cancelled.length;
 }
 
 async function withProjectJobQuota<T extends Record<string, unknown>>(
@@ -1588,34 +1578,35 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
    */
   app.post("/tasks/:canvasId/archive", async (req, reply) => {
     const { canvasId } = req.params as { canvasId: string };
-    const [canvas] = await sql`SELECT * FROM canvases WHERE id = ${canvasId}`;
-    if (!canvas) return reply.code(404).send({ error: "canvas not found" });
-    if ((canvas.status as string) === "archived") {
-      return reply.code(200).send({
-        id: canvasId,
-        status: "archived",
-        archived_at: canvas.archived_at,
-        cancelled_jobs: 0,
-      });
-    }
-    const cancelled = await cancelActiveJobsOnCanvas(canvasId);
-    await patchCanvasConvergence(sql, canvasId, {
-      hub_paused: true,
-      paused_reason: "task_archived",
-    }).catch((err) => warnSwallowedError("project-task", "archive_patch_convergence", err, { canvasId }));
-    const [row] = await sql`
-      UPDATE canvases
-      SET status = 'archived', archived_at = now()
-      WHERE id = ${canvasId}
-      RETURNING id, status, archived_at, project_id, title`;
+    const result = await sql.begin(async tx => {
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
+      const [locked] = await tx`SELECT id FROM canvases WHERE id = ${canvasId} FOR UPDATE`;
+      if (!locked) return null;
+      const [canvas] = await tx`SELECT id, status, archived_at FROM canvases WHERE id = ${canvasId}`;
+      if (canvas.status === "archived") return { alreadyArchived: canvas };
+      const cancelled = await cancelCanvasJobsInTransaction(tx, canvasId);
+      await patchCanvasConvergence(asSqlExecutor(tx), canvasId, { hub_paused: true, paused_reason: "task_archived" });
+      const [row] = await tx`
+        UPDATE canvases SET status = 'archived', archived_at = now()
+        WHERE id = ${canvasId} RETURNING id, status, archived_at, project_id, title`;
+      const snapshots = await tx<WorkspaceSnapshotCleanupTarget[]>`
+        UPDATE canvas_workspace_snapshots SET status = 'archived', archived_at = now()
+        WHERE canvas_id = ${canvasId} AND status = 'active' RETURNING id, content_sha256`;
+      return { row, cancelled, snapshots };
+    });
+    if (!result) return reply.code(404).send({ error: "canvas not found" });
+    if (result.alreadyArchived) return { ...result.alreadyArchived, cancelled_jobs: 0 };
+    const { row, cancelled, snapshots } = result;
+    await settleCancelledCanvasJobs(cancelled);
+    await settleWorkspaceSnapshots(workspaceSnapshotVolumeManager, canvasId, snapshots);
     await audit(req, {
       action: "task.archive",
       resourceType: "canvas",
       resourceId: canvasId,
       projectId: row.project_id as string,
-      after: { status: "archived", cancelled_jobs: cancelled },
+      after: { status: "archived", cancelled_jobs: cancelled.length },
     });
-    return { ...row, cancelled_jobs: cancelled };
+    return { ...row, cancelled_jobs: cancelled.length };
   });
 
   /** 取消归档：恢复为 active，不自动唤醒 Hub（需手动继续执行）。 */
@@ -1665,10 +1656,13 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       const cancelled = await cancelCanvasJobsInTransaction(tx, canvasId);
       // 删除画布会清空来源外键，须在清空前按原引用锁定候选。
       const oldArtifacts = await lockPurgeableCanvasArtifacts(tx, canvasId);
+      await tx`DELETE FROM job_workspace_snapshots WHERE canvas_id = ${canvasId}`;
+      const snapshots = await tx<WorkspaceSnapshotCleanupTarget[]>`
+        DELETE FROM canvas_workspace_snapshots WHERE canvas_id = ${canvasId} RETURNING id, content_sha256`;
       await wipeCanvasRuntimeData(tx, canvasId);
       await tx`DELETE FROM canvases WHERE id = ${canvasId}`;
       if (oldArtifacts.length) await tx`DELETE FROM shared_assets WHERE id = ANY(${oldArtifacts}::uuid[])`;
-      return { cancelled };
+      return { cancelled, snapshots };
     });
     if (!result) return reply.code(404).send({ error: "canvas not found" });
     if (result.conflict) return reply.code(409).send(result.conflict);
@@ -1678,6 +1672,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     // is best effort — the rows are already deleted and a teardown failure must not turn a
     // completed delete into an error for the caller.
     await settleCancelledCanvasJobs(cancelled);
+    await settleWorkspaceSnapshots(workspaceSnapshotVolumeManager, canvasId, result.snapshots);
 
     await audit(req, {
       action: "task.delete",

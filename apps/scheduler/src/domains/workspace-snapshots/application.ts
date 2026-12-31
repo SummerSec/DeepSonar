@@ -23,7 +23,7 @@ import {
   packDirectoryToWorkspaceSnapshotArchive,
   type InspectedWorkspaceSnapshotArchive,
 } from "./archive.js";
-import { countActiveWorkspaceSnapshotRefs } from "./lifecycle.js";
+import { countActiveWorkspaceSnapshotRefs, lockWorkspaceSnapshotBlob } from "./lifecycle.js";
 import {
   assertSnapshotAccessAllowed,
   assertWorkspaceSnapshotAllowedForRole,
@@ -225,10 +225,19 @@ async function persistInspectedWorkspaceSnapshot(
       SELECT COALESCE(SUM(b.archive_bytes), 0)::bigint AS bytes
         FROM canvas_workspace_snapshots s
         JOIN workspace_snapshot_blobs b ON b.content_sha256 = s.content_sha256
-       WHERE s.canvas_id = ${input.canvasId}`;
+       WHERE s.canvas_id = ${input.canvasId} AND s.status = 'active'`;
+    // 旧清理审计没有版本号，只能追溯到成功落库的发布或上传审计。
     const [kindUsage] = await tx`
-      SELECT COUNT(*)::int AS version_count,
-             COALESCE(MAX(s.snapshot_version), 0)::int AS max_version
+      SELECT COUNT(*) FILTER (WHERE s.status = 'active')::int AS version_count,
+             GREATEST(MAX(s.snapshot_version), 0, (
+               SELECT MAX(CASE WHEN jsonb_typeof(after_json->'snapshot_version') = 'number'
+                                   AND pg_input_is_valid(after_json->>'snapshot_version', 'integer')
+                               THEN (after_json->>'snapshot_version')::int END)
+                 FROM audit_logs
+                WHERE project_id = ${input.projectId} AND resource_type = 'workspace_snapshot' AND result = 'ok'
+                  AND action IN ('workspace_snapshot.publish', 'workspace_snapshot.upload', 'workspace_snapshot.purge_metadata')
+                  AND after_json->>'canvas_id' = ${input.canvasId} AND after_json->>'kind' = ${kind}
+             )) AS max_version
         FROM canvas_workspace_snapshots s
        WHERE s.canvas_id = ${input.canvasId}
          AND s.kind = ${kind}`;
@@ -249,6 +258,13 @@ async function persistInspectedWorkspaceSnapshot(
       );
     }
 
+    await lockWorkspaceSnapshotBlob(tx, inspected.contentSha256);
+    const [pending] = await tx`SELECT 1 FROM workspace_snapshot_blobs
+      WHERE content_sha256 = ${inspected.contentSha256} AND gc_pending`;
+    if (pending) {
+      throw new WorkspaceSnapshotError("workspace_snapshot_blob_gc_pending",
+        "该内容的清理结果尚未确认。请保留本地文件，待平台核清后再发布。", { statusCode: 503 });
+    }
     if (!(await store.exists(blobUri))) {
       await store.put(blobUri, inspected.archiveBytes, { contentType: "application/gzip" });
     }
@@ -551,10 +567,7 @@ export async function revokeCanvasWorkspaceSnapshot(
          AND project_id = ${input.projectId}
          AND canvas_id = ${input.canvasId}
        RETURNING *`;
-    const activeRefs = await countActiveWorkspaceSnapshotRefs(
-      tx as unknown as Parameters<typeof countActiveWorkspaceSnapshotRefs>[0],
-      record.id,
-    );
+    const activeRefs = await countActiveWorkspaceSnapshotRefs(tx, record.id);
     return {
       snapshot: publicWorkspaceSnapshotView(
         toRecord({
@@ -594,10 +607,7 @@ export async function archiveCanvasWorkspaceSnapshot(
         statusCode: 409,
       });
     }
-    const activeRefs = await countActiveWorkspaceSnapshotRefs(
-      tx as unknown as Parameters<typeof countActiveWorkspaceSnapshotRefs>[0],
-      record.id,
-    );
+    const activeRefs = await countActiveWorkspaceSnapshotRefs(tx, record.id);
     if (activeRefs > 0) {
       throw new WorkspaceSnapshotError(
         "workspace_snapshot_active_refs",

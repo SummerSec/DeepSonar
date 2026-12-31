@@ -56,6 +56,7 @@ export const CONTROL_INPUT_ERROR_CODES = {
   sharedAssetOnDemandUnsupported: "shared_asset_on_demand_unsupported",
   sharedAssetDeliveryUnknown: "shared_asset_delivery_unknown",
   sharedAssetStorageUnavailable: "shared_asset_storage_unavailable",
+  workspaceSnapshotBlobGcPending: "workspace_snapshot_blob_gc_pending",
   // 宿主冻结的前置条件缺失，不是 Agent 能通过改写 payload 补齐的输入错误。
   taskResultContractMissing: "task_result_contract_missing",
   taskResultContractInvalid: "task_result_contract_invalid",

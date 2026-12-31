@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { JSDOM } from "jsdom";
-import { act, createElement } from "react";
+import { act, createElement, type ReactElement } from "react";
+import { workspaceSnapshotsApi } from "../workspace-snapshots-api";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { api, type CanvasSummary, type Project } from "../api";
 import { ApiRequestError } from "../login-error";
@@ -28,7 +29,7 @@ const canvas: CanvasSummary = {
   last_job_status: null, last_job_priority: null, last_job_at: null,
 };
 
-async function setup(context: TestContext, projects: Project[] = [], task: CanvasSummary | CanvasSummary[] = canvas) {
+async function setup(context: TestContext, projects: Project[] = [], task: CanvasSummary | CanvasSummary[] = canvas, panel?: ReactElement) {
   const dom = new JSDOM("<!doctype html><div id='page'></div><div id='toasts'></div>", { url: "http://127.0.0.1", pretendToBeVisual: true });
   const replacements = {
     window: dom.window, document: dom.window.document, navigator: dom.window.navigator,
@@ -62,7 +63,7 @@ async function setup(context: TestContext, projects: Project[] = [], task: Canva
     messages: [],
     past_rounds: [],
   }));
-  context.mock.method(api, "authStatus", async () => ({ auth_required: true, has_users: true, bootstrap_available: false, default_admin_credentials_active: false, session_ttl_days: 1 }));
+  context.mock.method(api, "authStatus", async () => ({ auth_required: !panel, has_users: true, bootstrap_available: false, default_admin_credentials_active: false, session_ttl_days: 1 }));
   context.mock.method(api, "canvases", async () => (Array.isArray(task) ? task : [task]).map(item => ({ ...item })));
   const { createRoot } = await import("react-dom/client");
   const { TasksPage } = await import("./TasksPage");
@@ -73,7 +74,7 @@ async function setup(context: TestContext, projects: Project[] = [], task: Canva
   let navigate!: ReturnType<typeof useNavigate>;
   function Page() {
     navigate = useNavigate();
-    return createElement(TasksPage);
+    return panel ?? createElement(TasksPage);
   }
   const unmountPage = () => {
     if (!mounted) return;
@@ -107,6 +108,7 @@ async function setup(context: TestContext, projects: Project[] = [], task: Canva
     await click("归档");
     const dialog = dom.window.document.querySelector('[role="alertdialog"]');
     assert.ok(dialog);
+    assert.match(dialog.textContent ?? "", /工作区快照将一并归档.*释放配额.*回收只读卷.*只读审计.*宽限期后永久清理.*不会恢复快照/);
     await click("归档任务", dialog);
   };
   return {
@@ -117,19 +119,49 @@ async function setup(context: TestContext, projects: Project[] = [], task: Canva
   };
 }
 
+for (const mounted of [true, false]) {
+  test(`#2042 ${mounted ? "任务" : "项目"}快照归档前说明保留结果，取消时不提交`, async context => {
+    const item = { id: "snapshot", canvas_id: canvas.id, canvas_title: canvas.title, kind: "source_baseline",
+      snapshot_version: 3, content_sha256: "a".repeat(64), origin: "human", active_ref_count: 0,
+      total_ref_count: mounted ? 1 : 0, status: "active", created_at: new Date().toISOString() };
+    const page = async () => ({ items: [item], total: 1, has_more: false });
+    context.mock.method(workspaceSnapshotsApi, "list", page);
+    context.mock.method(workspaceSnapshotsApi, "listByProject", page);
+    const submit = context.mock.method(workspaceSnapshotsApi, "archive", async () => { item.status = "archived"; });
+    const panel = mounted
+      ? createElement((await import("../task-workbench/WorkspaceSnapshotsPanel")).WorkspaceSnapshotsPanel, { projectId: "A", canvasId: canvas.id })
+      : createElement((await import("../components/ProjectWorkspaceSnapshotsPanel")).ProjectWorkspaceSnapshotsPanel, { projectId: "A" });
+    const env = await setup(context, [], canvas, panel);
+    for (const action of ["取消", "归档快照"]) {
+      await env.click("归档");
+      const dialog = env.dom.window.document.querySelector('[role="alertdialog"]');
+      assert.ok(dialog);
+      assert.match(dialog.textContent ?? "", /无法恢复.*释放配额.*回收只读卷/);
+      assert.match(dialog.textContent ?? "", mounted ? /只读审计/ : /宽限期后将永久清理/);
+      const confirm = [...dialog.querySelectorAll("button")].find(button => button.textContent?.trim() === "归档快照");
+      assert.ok(confirm);
+      assert.equal(confirm.classList.contains("bg-red-600"), !mounted);
+      await env.click(action, dialog);
+      assert.equal(submit.mock.callCount(), action === "取消" ? 0 : 1);
+    }
+    assert.match(env.container.textContent ?? "", mounted ? /只读审计/ : /宽限期后清理/);
+  });
+}
+
 test("#2051 永久删除被保留记录阻止时，用中文展示原因且不移除任务", async context => {
   const env = await setup(context, []);
   context.mock.method(api, "deleteTask", async () => { throw new ApiRequestError({ method: "DELETE",
     path: `/tasks/${canvas.id}`, status: 409, errorCode: "TASK_DELETE_KNOWLEDGE_RETAINED",
     serverMessage: "23503: foreign key constraint", retryFeedback: {
-      retained_kinds: ["quality_observation", "external_duplicate", "workspace_snapshot", "external_reference"],
+      retained_kinds: ["quality_observation", "external_duplicate", "external_reference"],
     } }); });
   await env.click("删除");
   const dialog = env.dom.window.document.querySelector('[role="alertdialog"]');
   assert.ok(dialog);
+  assert.match(dialog.textContent ?? "", /全部工作区快照.*永久删除.*无法恢复.*没有其他快照引用/);
   await env.click("永久删除", dialog);
   const message = env.container.querySelector('[role="alert"]')?.textContent ?? "";
-  assert.match(message, /质量观测记录、其他任务的重复处置记录、工作区快照、其他任务的执行或报告引用.*归档/);
+  assert.match(message, /质量观测记录、其他任务的重复处置记录、其他任务的执行或报告引用.*归档/);
   assert.doesNotMatch(message, /[a-zA-Z]|23503/);
   assert.ok(env.container.textContent?.includes(canvas.title));
 });

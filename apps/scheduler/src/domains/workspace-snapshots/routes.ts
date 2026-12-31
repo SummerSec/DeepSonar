@@ -8,6 +8,8 @@ import { z } from "zod";
 import { audit } from "../../audit.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
+import type { WorkspaceSnapshotVolumeManager } from "@deepsonar/runtime-sandbox";
+import { settleWorkspaceSnapshots } from "./runtime-bridge.js";
 import { validationHttpError } from "../../http-validation-error.js";
 import { projectScopeAllows } from "../../project-scope.js";
 import {
@@ -85,7 +87,7 @@ function parseLabels(raw: string | undefined): Record<string, string> {
   return z.record(z.string().min(1).max(60), z.string().max(200)).parse(parsed);
 }
 
-export function registerWorkspaceSnapshotRoutes(app: FastifyInstance): void {
+export function registerWorkspaceSnapshotRoutes(app: FastifyInstance, volumeManager: WorkspaceSnapshotVolumeManager): void {
   app.get("/projects/:id/workspace-snapshots", async (req, reply) => {
     try {
       const { id } = req.params as { id: string };
@@ -300,6 +302,7 @@ export function registerWorkspaceSnapshotRoutes(app: FastifyInstance): void {
         snapshotId: validSnapshotId,
         actorProjectScope: req.actor?.projectId ?? null,
       });
+      await settleWorkspaceSnapshots(volumeManager, validCanvasId, [result.snapshot]);
       await audit(req, {
         action: "workspace_snapshot.archive",
         projectId,

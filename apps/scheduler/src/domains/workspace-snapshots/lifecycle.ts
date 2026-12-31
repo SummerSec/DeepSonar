@@ -1,5 +1,7 @@
 import postgres from "postgres";
-import { assertWorkspaceSnapshotBlobUri, getSharedAssetBlobStore, type BlobStore } from "../../blob-store/index.js";
+import { getSharedAssetBlobStore, workspaceSnapshotBlobUri, type BlobStore } from "../../blob-store/index.js";
+import type { SqlExecutor } from "../../db-types.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 import { config } from "../../config.js";
 import { insertAuditLog } from "../../audit.js";
 import { sql } from "../../db.js";
@@ -118,7 +120,7 @@ export async function recordWorkspaceSnapshotVolumeAllocation(
  * 内容引用门（门 1）：任何未终态 Job 或活跃 Attempt 引用该 snapshot_id 时禁止回收。
  */
 export async function countActiveWorkspaceSnapshotRefs(
-  query: WorkspaceSnapshotLifecycleSession["query"],
+  query: (strings: TemplateStringsArray, ...values: string[]) => Promise<Array<Record<string, unknown>>>,
   snapshotId: string,
 ): Promise<number> {
   const canonicalSnapshotId = canonicalUuid(snapshotId, "snapshot id");
@@ -312,13 +314,16 @@ export interface WorkspaceSnapshotBlobGcResult {
   blobDeleteFailures: number;
 }
 
-/**
- * 第三层确定性回收（CAS BlobStore GC）：
- * 1. 仅对已归档/撤销、超过保留宽限期、无任何 `job_workspace_snapshots` 引用且无残留受管卷的快照执行元数据清理并写入审计；
- * 2. 仅对已无任何 `canvas_workspace_snapshots` 引用的孤儿 `workspace_snapshot_blobs` 删除索引行并清理 BlobStore 字节；
- * 3. 若并发发布重新引用同一 `content_sha256`，受外键 `ON DELETE RESTRICT` 保护自动跳过，不删除在用对象。
- */
+export type WorkspaceSnapshotCleanupTarget = { id: string; content_sha256: string };
+
+/** 发布和回收同一份内容必须串行，不能在发布检查字节存在后再删掉它。 */
+export async function lockWorkspaceSnapshotBlob(tx: SqlExecutor, sha: string): Promise<void> {
+  await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`workspace-snapshot-blob:${sha}`}, 0))`;
+}
+
+/** 宽限期后只清理无挂载记录的非活跃快照。历史挂载与快照一起保留。 */
 export async function reapInactiveWorkspaceSnapshotsAndBlobs(options: {
+  targets?: readonly WorkspaceSnapshotCleanupTarget[];
   db?: typeof sql;
   blobStore?: BlobStore;
   retentionHours?: number;
@@ -328,95 +333,133 @@ export async function reapInactiveWorkspaceSnapshotsAndBlobs(options: {
   const db = options.db ?? sql;
   const blobStore = options.blobStore ?? getSharedAssetBlobStore();
   const retentionHours = Math.max(0, options.retentionHours ?? config.workspaceSnapshots.inactiveBlobRetentionHours);
-  const liveVolumeIds = new Set(
-    [...(options.liveVolumeSnapshotIds ?? [])].map((id) => id.toLowerCase()),
-  );
+  const { targets } = options;
   const connect = options.connect ?? openSession;
+  // 请求提交后的定向清理只处理已失去引用的内容，过期元数据由定期清扫处理。
+  if (targets) return { purgedSnapshots: 0, ...await reapOrphanBlobs(db, blobStore, connect, targets) };
+  const liveVolumeIds = [...(options.liveVolumeSnapshotIds ?? [])].map(id => id.toLowerCase());
 
-  const candidates = await db<Array<{ id: string; project_id: string; canvas_id: string; status: string; content_sha256: string }>>`
-    SELECT s.id, s.project_id, s.canvas_id, s.status, s.content_sha256
+  const candidates = await db<Array<{ id: string; canvas_id: string }>>`
+    SELECT s.id, s.canvas_id
       FROM canvas_workspace_snapshots s
      WHERE s.status IN ('archived', 'revoked')
        AND COALESCE(s.archived_at, s.revoked_at) <= now() - make_interval(hours => ${retentionHours})
-       AND NOT EXISTS (
-         SELECT 1 FROM job_workspace_snapshots r WHERE r.snapshot_id = s.id
-       )
+       AND s.id <> ALL(${liveVolumeIds}::uuid[])
+       AND NOT EXISTS (SELECT 1 FROM job_workspace_snapshots m WHERE m.snapshot_id = s.id)
      ORDER BY COALESCE(s.archived_at, s.revoked_at) ASC
      LIMIT 100`;
 
   let purgedSnapshots = 0;
   for (const candidate of candidates) {
-    const idLower = String(candidate.id).toLowerCase();
-    if (liveVolumeIds.has(idLower)) continue;
-    const lock = await acquireLock(idLower, connect);
+    const lock = await acquireLock(candidate.id, connect);
     try {
-      const [refRow] = await lock.query`
-        SELECT EXISTS (SELECT 1 FROM job_workspace_snapshots WHERE snapshot_id = ${idLower}) AS has_refs`;
-      if (refRow?.has_refs === true) continue;
-      const [deleted] = await lock.query`
-        DELETE FROM canvas_workspace_snapshots
-         WHERE id = ${idLower}
-           AND status IN ('archived', 'revoked')
-           AND NOT EXISTS (SELECT 1 FROM job_workspace_snapshots r WHERE r.snapshot_id = canvas_workspace_snapshots.id)
-         RETURNING id, project_id, canvas_id, status, content_sha256`;
-      if (deleted) {
-        purgedSnapshots += 1;
-        await insertAuditLog(lock.query, {
+      const purged = await db.begin(async tx => {
+        await tx`SELECT id FROM canvases WHERE id = ${candidate.canvas_id} FOR UPDATE`;
+        const [snapshot] = await tx`
+          SELECT project_id, kind, snapshot_version, status, content_sha256
+          FROM canvas_workspace_snapshots WHERE id = ${candidate.id}
+            AND status IN ('archived', 'revoked')
+            AND COALESCE(archived_at, revoked_at) <= now() - make_interval(hours => ${retentionHours})
+          FOR UPDATE`;
+        if (!snapshot || await countActiveWorkspaceSnapshotRefs(tx, candidate.id) > 0) return false;
+        const [deleted] = await tx`DELETE FROM canvas_workspace_snapshots s WHERE id = ${candidate.id}
+          AND NOT EXISTS (SELECT 1 FROM job_workspace_snapshots m WHERE m.snapshot_id = s.id) RETURNING id`;
+        if (!deleted) return false;
+        await insertAuditLog(tx, {
           actorType: "internal",
           actorId: "reaper",
           action: "workspace_snapshot.purge_metadata",
-          projectId: String(deleted.project_id),
+          projectId: snapshot.project_id,
           resourceType: "workspace_snapshot",
-          resourceId: String(deleted.id),
+          resourceId: candidate.id,
           after: {
-            canvas_id: String(deleted.canvas_id),
-            prior_status: String(deleted.status),
-            content_sha256: String(deleted.content_sha256),
+            canvas_id: candidate.canvas_id,
+            kind: snapshot.kind,
+            snapshot_version: snapshot.snapshot_version,
+            prior_status: snapshot.status,
+            content_sha256: snapshot.content_sha256,
           },
           result: "ok",
         });
-      }
+        return true;
+      });
+      if (purged) purgedSnapshots += 1;
     } finally {
       await lock.release();
     }
   }
 
-  const orphanBlobs = await db<Array<{ content_sha256: string; blob_uri: string }>>`
-    SELECT b.content_sha256, b.blob_uri
+  return { purgedSnapshots, ...await reapOrphanBlobs(db, blobStore, connect) };
+}
+
+/** 同一摘要的清扫互斥，避免另一个清扫器在首次删除尚未发出时提前解除隔离。 */
+async function reclaimBlob(db: typeof sql, store: BlobStore, query: WorkspaceSnapshotLifecycleSession["query"], sha: string) {
+  const key = workspaceSnapshotBlobUri(sha);
+  const [lock] = await query`SELECT pg_try_advisory_lock(hashtextextended(${key}, 0)) AS acquired`;
+  if (!lock?.acquired) return false;
+  try {
+    const claim = await db.begin(async tx => {
+      await lockWorkspaceSnapshotBlob(tx, sha);
+      const [blob] = await tx`SELECT blob_uri, gc_pending FROM workspace_snapshot_blobs b
+        WHERE content_sha256 = ${sha}
+          AND NOT EXISTS (SELECT 1 FROM canvas_workspace_snapshots s WHERE s.content_sha256 = b.content_sha256)
+        FOR UPDATE`;
+      if (!blob) return null;
+      if (blob.blob_uri !== key) {
+        await tx`UPDATE workspace_snapshot_blobs SET gc_checked_at = clock_timestamp() WHERE content_sha256 = ${sha}`;
+        return { invalidUri: true } as const;
+      }
+      await tx`UPDATE workspace_snapshot_blobs SET gc_pending = true, gc_checked_at = clock_timestamp()
+        WHERE content_sha256 = ${sha}`;
+      return { pending: blob.gc_pending };
+    });
+    if (!claim) return false;
+    if ("invalidUri" in claim) throw new Error("工作区快照内容地址与摘要不一致");
+    // 提交意图后只发一次删除。超时、断连或重启后只读核实，不重放删除。
+    if (!claim.pending) await store.delete?.(key);
+    if (await store.exists(key)) throw new Error("工作区快照内容仍在，保留清理隔离");
+    return await db.begin(async tx => {
+      await lockWorkspaceSnapshotBlob(tx, sha);
+      const [deleted] = await tx`DELETE FROM workspace_snapshot_blobs b
+        WHERE content_sha256 = ${sha} AND blob_uri = ${key} AND gc_pending
+          AND NOT EXISTS (SELECT 1 FROM canvas_workspace_snapshots s WHERE s.content_sha256 = b.content_sha256)
+        RETURNING content_sha256`;
+      return Boolean(deleted);
+    });
+  } finally {
+    await query`SELECT pg_advisory_unlock(hashtextextended(${key}, 0))`;
+  }
+}
+
+async function reapOrphanBlobs(db: typeof sql, blobStore: BlobStore, connect: OpenSession, targets?: readonly WorkspaceSnapshotCleanupTarget[]) {
+  const orphanBlobs = await db<Array<{ content_sha256: string }>>`
+    SELECT b.content_sha256
       FROM workspace_snapshot_blobs b
      WHERE NOT EXISTS (
        SELECT 1 FROM canvas_workspace_snapshots s WHERE s.content_sha256 = b.content_sha256
      )
-     ORDER BY b.created_at ASC
-     LIMIT 100`;
+       ${targets ? db`AND b.content_sha256 = ANY(${targets.map(t => t.content_sha256)}::text[])` : db``}
+     ORDER BY COALESCE(b.gc_checked_at, b.created_at), b.content_sha256
+     LIMIT ${targets?.length ?? 100}`;
 
   let reclaimedBlobs = 0;
   let blobDeleteFailures = 0;
-  for (const blob of orphanBlobs) {
-    let deletedRow: { content_sha256: string; blob_uri: string } | undefined;
-    try {
-      const rows = await db<Array<{ content_sha256: string; blob_uri: string }>>`
-        DELETE FROM workspace_snapshot_blobs
-         WHERE content_sha256 = ${blob.content_sha256}
-           AND NOT EXISTS (
-             SELECT 1 FROM canvas_workspace_snapshots s WHERE s.content_sha256 = workspace_snapshot_blobs.content_sha256
-           )
-         RETURNING content_sha256, blob_uri`;
-      deletedRow = rows[0];
-    } catch {
-      // 并发发布若在删除瞬间写入新快照，ON DELETE RESTRICT 自动阻止删除，保守跳过。
-      continue;
+  if (!orphanBlobs.length || !blobStore.delete) return { reclaimedBlobs, blobDeleteFailures };
+  const session = await connect();
+  try {
+    for (const { content_sha256: sha } of orphanBlobs) {
+      try {
+        if (!await reclaimBlob(db, blobStore, session.query, sha)) continue;
+        reclaimedBlobs += 1;
+        inc("deepsonar_workspace_snapshot_blobs_reclaimed_total", {});
+      } catch (error) {
+        blobDeleteFailures += 1;
+        warnSwallowedError("workspace-snapshots", "delete_blob", error, { sha });
+      }
     }
-    if (!deletedRow) continue;
-    try {
-      const key = assertWorkspaceSnapshotBlobUri(deletedRow.blob_uri);
-      await blobStore.delete?.(key);
-      reclaimedBlobs += 1;
-      inc("deepsonar_workspace_snapshot_blobs_reclaimed_total", {});
-    } catch {
-      blobDeleteFailures += 1;
-    }
+  } finally {
+    await session.close();
   }
 
-  return { purgedSnapshots, reclaimedBlobs, blobDeleteFailures };
+  return { reclaimedBlobs, blobDeleteFailures };
 }
