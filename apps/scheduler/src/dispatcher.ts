@@ -868,8 +868,12 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       }
       if (detVerify.nextAttemptId) {
         attemptId = detVerify.nextAttemptId;
+        activeAttempt = await getActiveAttempt(sql, jobId);
+        if (activeAttempt?.id !== attemptId || activeAttempt.cancel_requested) return;
       }
     }
+    // 宿主按当前轮次定位建箱和执行记录，交接后不能沿用首轮序号。
+    const attemptNo = String(activeAttempt.attempt_no);
     if (!snapshot.sandbox_limits) {
       throw new Error(`job ${jobId} 缺少冻结的沙箱资源限制`);
     }
@@ -976,7 +980,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       // still ready before the runner creates immutable Config.Env.
       platformCapability = await preparePlatformCapability(jobId, snapshot);
     }
-    provisionEffectId = `provision:${String(attempt.attempt_no)}`;
+    provisionEffectId = `provision:${attemptNo}`;
     await sql.begin(async (tx) => {
       // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
       await lockCurrentProvisioningAttempt(tx as unknown as typeof sql, jobId, attemptId!, "preparing", nativeStatus);
@@ -1213,7 +1217,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       await assertContinuationExecutionOwner(tx as unknown as typeof sql, jobId, attemptId!);
       if (nativeStatus && !await canStartNativeStatusSummary(tx as unknown as typeof sql, jobId, attemptId!, nativeStatus.resume, true)) throw new UnauthorizedPtyRecoveryError();
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
-      const nextAgentRunEffectId = `agent_run:${String(attempt.attempt_no)}`;
+      const nextAgentRunEffectId = `agent_run:${attemptNo}`;
       const started = await beginEffect(tx as unknown as typeof sql, attemptId!, {
         effectId: nextAgentRunEffectId,
         kind: "agent_run",
