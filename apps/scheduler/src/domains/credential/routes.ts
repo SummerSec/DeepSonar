@@ -441,8 +441,13 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
 
 
 
-  function normalizeCredentialMeta(raw: Record<string, unknown>, kind: string, provider: string): Record<string, unknown> {
-    const metadata = sanitizeCredentialMetadata(raw, { kind, provider, mode: "reject" });
+  function normalizeCredentialMeta(raw: Record<string, unknown>, kind: string, provider: string, settingsConfig?: unknown): Record<string, unknown> {
+    const baseUrl = kind === "llm_provider" && raw.base_url === undefined && settingsConfig !== undefined
+      ? extractBaseUrlFromSettings(settingsConfig) : null;
+    const metadata = sanitizeCredentialMetadata(baseUrl ? { ...raw, base_url: baseUrl } : raw, { kind, provider, mode: "reject" });
+    if (kind === "llm_provider" && provider === "gateway" && typeof metadata.base_url !== "string") {
+      throw new Error("统一网关（gateway）必须填写网关地址（metadata.base_url）");
+    }
     if (Object.prototype.hasOwnProperty.call(metadata, "base_url") && !providerSupportsBaseUrl(kind, provider)) {
       throw new Error("Provider catalog disallows base_url for this provider");
     }
@@ -477,7 +482,7 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
     }
     let metadata: Record<string, unknown>;
     try {
-      metadata = normalizeCredentialMeta(body.metadata, body.kind, body.provider);
+      metadata = normalizeCredentialMeta(body.metadata, body.kind, body.provider, body.settings_config);
     } catch (error) {
       return reply.code(400).send({ error: error instanceof Error ? error.message : "metadata 非法" });
     }
@@ -504,15 +509,6 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
       return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) });
     }
     const metaJson = body.meta ?? {};
-    // Keep public_metadata.base_url / models in sync with settingsConfig so health
-    // probes and binding gates share one closed loop with the CC Switch profile.
-    if (body.kind === "llm_provider") {
-      const fromSettings = extractBaseUrlFromSettings(settingsConfig);
-      if (fromSettings && typeof metadata.base_url !== "string") metadata.base_url = fromSettings;
-    }
-    if (body.kind === "llm_provider" && body.provider === "gateway" && typeof metadata.base_url !== "string") {
-      return reply.code(400).send({ error: "统一网关（gateway）必须填写网关地址（metadata.base_url）" });
-    }
     const [row] = await sql`
       INSERT INTO credentials ${sql({
         name: body.name,
@@ -575,8 +571,8 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
       .parse(req.body);
 
     const result = await sql.begin(async (tx) => {
-      const runtimeFieldsChanged = body.provider !== undefined || body.project_id !== undefined || body.metadata !== undefined
-        || body.agent_cli !== undefined || body.settings_config !== undefined || body.meta !== undefined;
+      const updatesConnection = body.provider !== undefined || body.metadata !== undefined || body.settings_config !== undefined;
+      const runtimeFieldsChanged = updatesConnection || body.project_id !== undefined || body.agent_cli !== undefined || body.meta !== undefined;
       if (runtimeFieldsChanged) {
         await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
       }
@@ -595,6 +591,12 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
       const targetProjectId = body.project_id !== undefined
         ? body.project_id
         : (existing.project_id as string | null) ?? null;
+      const targetAgentCli = body.agent_cli !== undefined
+        ? body.agent_cli
+        : targetProvider === "gateway" ? null : existing.agent_cli;
+      if (existing.kind === "llm_provider" && targetProvider === "gateway" && targetAgentCli) {
+        return { error: "统一网关（gateway）凭据默认供所有 CLI 共用，不得限定单一 agent_cli", error_code: "CREDENTIAL_CLI_INCOMPATIBLE" };
+      }
       const submittedSettingsConfig = body.settings_config !== undefined
         ? restoreMaskedSecretValues(existing.settings_config_json, body.settings_config)
         : existing.settings_config_json;
@@ -603,21 +605,9 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
       }
       let targetSettingsConfig: Record<string, unknown>;
       try {
-        targetSettingsConfig = normalizeProviderSettings(
-          body.agent_cli !== undefined ? body.agent_cli : existing.agent_cli,
-          submittedSettingsConfig,
-          targetProvider,
-        );
+        targetSettingsConfig = normalizeProviderSettings(targetAgentCli, submittedSettingsConfig, targetProvider);
       } catch (error) {
         return { error: error instanceof Error ? error.message : String(error) };
-      }
-      const targetAgentCli = targetProvider === "gateway"
-        ? (body.agent_cli ? body.agent_cli : null)
-        : body.agent_cli !== undefined
-          ? body.agent_cli
-          : (existing.agent_cli as string | null) ?? null;
-      if (existing.kind === "llm_provider" && targetProvider === "gateway" && targetAgentCli) {
-        return { error: "统一网关（gateway）凭据默认供所有 CLI 共用，不得限定单一 agent_cli", error_code: "CREDENTIAL_CLI_INCOMPATIBLE" };
       }
       if (existing.kind === "llm_provider" && targetAgentCli) {
         const compatibilityError = validateCredentialCompatibility(targetAgentCli, targetProvider);
@@ -630,91 +620,61 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
         || (existing.kind !== "oci_registry" && !isProviderKnown(targetProvider))) {
         return { error: UNKNOWN_PROVIDER_ERROR };
       }
-      let targetMetadata: Record<string, unknown>;
-      try {
-        targetMetadata = body.metadata !== undefined
-          ? normalizeCredentialMeta(body.metadata, String(existing.kind), targetProvider)
-          : projectCredentialMetadata(String(existing.kind), targetProvider, existing.public_metadata_json);
-      } catch (error) {
-        return { error: error instanceof Error ? error.message : "metadata 非法" };
+      const storedMetadata = projectCredentialMetadata(String(existing.kind), targetProvider, existing.public_metadata_json);
+      let targetMetadata = storedMetadata;
+      if (updatesConnection) {
+        try {
+          targetMetadata = normalizeCredentialMeta(body.metadata ?? storedMetadata, String(existing.kind), targetProvider,
+            targetProvider === "gateway" || body.settings_config !== undefined ? targetSettingsConfig : undefined);
+        } catch (error) {
+          return { error: error instanceof Error ? error.message : "metadata 非法" };
+        }
       }
-      const impact = { role_config_count: 0, pending_job_count: 0 };
       if (providerChanged && existing.kind !== "llm_provider") {
         return { error: "只有 llm_provider Credential 可以迁移 provider" };
       }
       if (runtimeFieldsChanged && existing.kind === "llm_provider") {
-        // #707: 改 agent_cli / provider 时，若仍被在跑 Job 引用则拒绝（要求先排空）。
-        const agentCliChanging = body.agent_cli !== undefined
-          && body.agent_cli !== ((existing.agent_cli as string | null) ?? null);
-        const affiliationChanging = providerChanged || agentCliChanging;
-        const active = await tx`
-          SELECT id FROM jobs
-          WHERE status IN ('claimed','provisioning','running')
-            AND agent_snapshot_json->>'credential_id' = ${id}
-          LIMIT 1`;
-        if (affiliationChanging && active.length > 0) {
-          return {
-            conflict: true,
-            error: "Credential 仍被 claimed/provisioning/running Job 引用，不能修改 agent_cli 或 provider；请先排空在跑任务",
-            error_code: "CREDENTIAL_IN_USE_BY_RUNNING_JOBS",
-          };
-        }
-        const bindings: Array<Record<string, unknown>> = [];
         const runtimeJobs = await tx`
           SELECT id, status, project_id,
                  COALESCE(agent_snapshot_json->>'agent_cli', ${PLATFORM_DEFAULT_AGENT_CLI}) AS agent_cli,
                  NULLIF(agent_snapshot_json->>'model', '') AS model
           FROM jobs
           WHERE status IN ('pending','claimed','provisioning','running','waiting_human')
-            AND agent_snapshot_json->>'credential_id' = ${id}`;
+            AND agent_snapshot_json->>'credential_id' = ${existing.id}`;
+        // 协议与 CLI 都参与网关绑定指纹，排队和等待人工处理的任务也已冻结配置。
+        if ((providerChanged || targetAgentCli !== existing.agent_cli) && runtimeJobs.length > 0) {
+          return {
+            error: "仍有任务使用此账号。请等任务结束或取消任务后，再修改协议或 CLI 绑定。",
+            error_code: "CREDENTIAL_IN_USE_BY_RUNNING_JOBS",
+            affected_jobs: runtimeJobs
+              .filter(job => !actorProjectId || job.project_id === actorProjectId)
+              .map(job => ({ id: job.id, status: job.status })),
+          };
+        }
         const mutationError = validateCredentialRuntimeMutation({
           provider: targetProvider,
           projectId: targetProjectId,
           metadata: targetMetadata,
           settingsConfig: targetSettingsConfig,
           credentialAgentCli: targetAgentCli,
-          consumers: [
-            ...bindings.map((binding) => ({
-              source: `RoleConfig ${String(binding.role_config_id)}`,
-              agentCli: String(binding.agent_cli),
-              model: typeof binding.model === "string" && binding.model ? binding.model : null,
-              projectId: (binding.project_id as string | null) ?? null,
-            })),
-            ...runtimeJobs.map((job) => ({
-              source: `${job.status === "pending" ? "pending" : "活动"} Job ${String(job.id)}`,
-              agentCli: String(job.agent_cli),
-              model: typeof job.model === "string" && job.model ? job.model : null,
-              projectId: (job.project_id as string | null) ?? null,
-            })),
-          ],
+          consumers: runtimeJobs.map((job) => ({
+            source: `${job.status === "pending" ? "pending" : "活动"} Job ${String(job.id)}`,
+            agentCli: String(job.agent_cli),
+            model: typeof job.model === "string" && job.model ? job.model : null,
+            projectId: (job.project_id as string | null) ?? null,
+          })),
         });
         if (mutationError) return { error: mutationError };
-        impact.role_config_count = bindings.length;
       }
       const sets: Record<string, unknown> = {};
       if (body.name !== undefined) sets.name = body.name;
       if (body.provider !== undefined) sets.provider = body.provider;
       if (body.project_id !== undefined) sets.project_id = body.project_id;
-      if (body.metadata !== undefined) {
-        sets.public_metadata_json = targetMetadata;
-      }
-      if (body.agent_cli !== undefined) sets.agent_cli = body.agent_cli;
-      if (body.settings_config !== undefined) {
-        sets.settings_config_json = targetSettingsConfig;
-        // Keep probe metadata aligned when settingsConfig is updated.
-        const fromSettings = extractBaseUrlFromSettings(targetSettingsConfig);
-        if (fromSettings) {
-          const nextMeta = body.metadata !== undefined
-            ? targetMetadata
-            : projectCredentialMetadata(String(existing.kind), targetProvider, existing.public_metadata_json);
-          if (typeof nextMeta.base_url !== "string" || !nextMeta.base_url) {
-            nextMeta.base_url = fromSettings;
-            sets.public_metadata_json = nextMeta;
-          }
-        }
-      }
+      if (body.metadata !== undefined || targetMetadata.base_url !== storedMetadata.base_url) sets.public_metadata_json = targetMetadata;
+      if (body.agent_cli !== undefined || (runtimeFieldsChanged && targetProvider === "gateway")) sets.agent_cli = targetAgentCli;
+      if (body.settings_config !== undefined) sets.settings_config_json = targetSettingsConfig;
       if (body.meta !== undefined) sets.meta_json = body.meta;
-      if (body.provider !== undefined || body.metadata !== undefined || body.settings_config !== undefined) {
+      if (updatesConnection) {
         sets.health_status = "unknown";
         sets.health_error_category = null;
         sets.health_detail = null;
@@ -722,19 +682,10 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
         sets.model_catalog_json = [];
         sets.model_catalog_fetched_at = null;
       }
-      if (providerChanged) {
-        const pending = await tx`
-          UPDATE jobs
-          SET agent_snapshot_json = jsonb_set(agent_snapshot_json, '{credential_provider}', to_jsonb(${targetProvider}::text), true)
-          WHERE status = 'pending' AND agent_snapshot_json->>'credential_id' = ${id}
-          RETURNING id`;
-        impact.pending_job_count = pending.length;
-      }
       const [row] = await tx`
         UPDATE credentials SET ${tx(sets as never)} WHERE id = ${id} RETURNING ${CRED_SAFE}`;
       return {
         row,
-        impact,
         before: {
           name: existing.name,
           kind: existing.kind,
@@ -746,13 +697,8 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
     });
     if (!result) return reply.code(404).send({ error: "credential not found" });
     if ("scope" in result && result.scope) return reply.code(403).send({ error: result.error, error_code: "PROJECT_MISMATCH" });
-    if ("conflict" in result && result.conflict) {
-      return reply.code(409).send({
-        error: result.error,
-        ...(("error_code" in result && result.error_code) ? { error_code: result.error_code } : {}),
-      });
-    }
-    if ("error" in result) return reply.code(400).send({ error: result.error });
+    if ("affected_jobs" in result) return reply.code(409).send(result);
+    if ("error" in result) return reply.code(400).send(result);
     await audit(req, {
       action: "credential.update",
       resourceType: "credential",
@@ -765,18 +711,15 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
         projectId: result.before.project_id,
         metadata: result.before.public_metadata_json,
       }),
-      after: {
-        ...credentialAuditState({
-          name: result.row.name,
-          provider: result.row.provider,
-          kind: result.row.kind,
-          projectId: result.row.project_id,
-          metadata: result.row.public_metadata_json,
-        }),
-        impact: result.impact,
-      },
+      after: credentialAuditState({
+        name: result.row.name,
+        provider: result.row.provider,
+        kind: result.row.kind,
+        projectId: result.row.project_id,
+        metadata: result.row.public_metadata_json,
+      }),
     });
-    return credentialView(result.row as Record<string, unknown>, { impact: result.impact });
+    return credentialView(result.row as Record<string, unknown>);
   });
 
   app.post("/credentials/:id/rotate", async (req, reply) => {

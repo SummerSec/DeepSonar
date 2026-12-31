@@ -1272,6 +1272,34 @@ test("#1725 graph_query(kind=findings, scope=project) 跳过全图加载、拒�
   );
 });
 
+test("#2055 盲审在读取项目 Finding 列表或详情前拒绝查询，仍可查当前画布", async () => {
+  for (const context of [
+    { roleName: "review", isolationMode: "standard" },
+    { roleName: "audit", isolationMode: "independent_review" },
+    { jobType: "verify_finding", roleName: "audit", isolationMode: "standard" },
+  ] as const) {
+    const store = memoryStore(fixtureGraph());
+    store.loadProjectFindings = async () => assert.fail("盲审不得读取项目 Finding 列表");
+    store.loadProjectFindingDetail = async () => assert.fail("盲审不得读取项目 Finding 详情或报告");
+    const job = { jobId: JOB, canvasId: CANVAS, store, ...context };
+    for (const payload of [
+      { kind: "findings", scope: "project" },
+      { kind: "finding_detail", scope: "project", finding_id: FINDING_ID },
+    ]) {
+      await assert.rejects(executeGraphQuery({ ...job, payload }), (error: unknown) => {
+        assert.ok(error instanceof PlatformRuntimeHandlerError);
+        assert.equal(error.code, "OPERATION_REJECTED");
+        assert.deepEqual(error.rejection, { statusCode: 422, errorCode: "invalid_payload", retryable: false, path: "scope" });
+        return true;
+      });
+    }
+    assert.equal(store.snapshot().calls, 0);
+    const local = await executeGraphQuery({ ...job, payload: { kind: "findings", scope: "canvas" } });
+    assert.equal(local.items.length, 1);
+    assert.deepEqual(local.referable_ids, [FINDING_NODE]);
+  }
+});
+
 test("#1725 graph_query(kind=findings, scope=canvas) 支持按 query 与归一化 location 过滤", async () => {
   const graph = fixtureGraph();
   graph.findings.push({
@@ -1497,10 +1525,11 @@ test("A-T2 P0: independent review role under agent graph scope filters out maker
     [id(930), id(932)],
   );
 
-  // Source-level guarantee: executor-real passes roleKind and roleName into both graph entrypoints
+  // 执行器传入冻结角色和隔离模式，不能从查询参数取值。
   const executorSource = readFileSync(new URL("./executor-real.ts", import.meta.url), "utf8");
   assert.match(executorSource, /buildGraphSnapshot\(canvasId,\s*graphScope,\s*\{[\s\S]*?roleKind:\s*snapshot\.role_kind,\s*roleName:\s*snapshot\.name,/);
-  assert.match(executorSource, /executeGraphQuery\(\{[\s\S]*?scope:\s*graphScope \?\? "agent",\s*roleKind:\s*snapshot\.role_kind,\s*roleName:\s*snapshot\.name,/);
+  assert.match(executorSource, /const isolationMode = snapshot\.shared_assets_isolation_mode \?\? snapshot\.shared_assets_policy\?\.isolation_mode \?\? null;/);
+  assert.match(executorSource, /executeGraphQuery\(\{[\s\S]*?scope:\s*graphScope \?\? "agent",\s*jobType:\s*type,\s*roleKind:\s*snapshot\.role_kind,\s*roleName:\s*snapshot\.name,\s*isolationMode,/);
 });
 
 test("#2017 finding_detail schema, secret stripping, blind-scope rejection, referable isolation, and budget", async () => {

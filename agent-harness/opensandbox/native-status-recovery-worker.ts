@@ -20,8 +20,8 @@ try {
   const stale = await ingestEvent(jobId, { v: 1, event_id: lateId, type: "done",
     payload: { summary: "上一轮执行的迟到完成回执" } }, predecessorId);
   assert.equal(stale.deduped, true);
-  assert.equal((await sql`SELECT event_id FROM events WHERE event_id=${lateId}`).length, 0);
-  assert.equal((await sql`SELECT event_id FROM event_dedup WHERE event_id=${lateId}`).length, 0);
+  assert.equal((await sql`SELECT event_id FROM events WHERE job_id=${jobId} AND event_id=${lateId}`).length, 0);
+  assert.equal((await sql`SELECT event_id FROM event_dedup WHERE job_id=${jobId} AND event_id=${lateId}`).length, 0);
   await drainInFlight(90_000);
   await reconcileOnBoot();
   assert.equal(await dispatchOnce(), 0);

@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-27
+> 同步日期：2026-12-31
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -465,9 +465,9 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：Canvas 查询必须按 Job scope、脱敏规则、单次查询硬上限及显式配置的累计调用/字节额度返回有界结果；每次结果必须标记截断/省略和 `referable_ids`，不得提供任意 `canvas_id`/`project_id` 越权查询。
 - **决策来源**：上下文按需读取降低泄露和上下文失控风险，引用集是提交决策的可验证边界。
-- **实现状态**：as-built；累计额度及无限语义见[用量限制](../USAGE_LIMITS.md)，计数和审计仍保留。完整响应另有源码硬上限（含引用及元数据），超限返回 `graph_query_response_too_large`，不写入计数、已见引用或 Plan 读取证明。证据仅返回预览时，不授权被截断的 Fact 引用。#1580 已支持 `kind="delta"` + `since_revision` 增量新息查询（复用持久 `canvas_changes` 水位，沿用 `GraphScope` 盲审与敏感键过滤，越界返回可修正 `graph_query_cursor_gap`），并在 `overview` 暴露 `canvas_revision`。#1725 已支持 `kind="findings"` 的可选 `scope="project"` 与 `query`/`location` 项目内有界只读查重摘要（由当前 Job 绑定 `project_id`，仍禁止传 `canvas_id`/`project_id`，不含全文 `summary`，跨画布记录不进 `referable_ids`，`verify` 盲审拒绝）。
+- **实现状态**：as-built；累计额度及无限语义见[用量限制](../USAGE_LIMITS.md)，计数和审计仍保留。完整响应另有源码硬上限（含引用及元数据），超限返回 `graph_query_response_too_large`，不写入计数、已见引用或 Plan 读取证明。证据仅返回预览时，不授权被截断的 Fact 引用。#1580 已支持 `kind="delta"` + `since_revision` 增量新息查询（复用持久 `canvas_changes` 水位，沿用 `GraphScope` 盲审与敏感键过滤，越界返回可修正 `graph_query_cursor_gap`），并在 `overview` 暴露 `canvas_revision`。#1725 已支持 `kind="findings"` 的可选 `scope="project"` 与 `query`/`location` 项目内有界只读查重摘要（由当前 Job 绑定 `project_id`，仍禁止传 `canvas_id`/`project_id`，不含全文 `summary`，跨画布记录不进 `referable_ids`）。项目级 `findings` 和 `finding_detail` 在读取前按作业类型、图作用域、角色及冻结隔离模式判定盲审；命中任一盲审条件即返回 422（#2055）。
 - **代码入口**：[Graph Query](../../apps/scheduler/src/graph-query.ts)、[Graph Query Delta](../../apps/scheduler/src/graph-query-delta.ts)、[Project Finding Lookup](../../apps/scheduler/src/domains/finding-research/lookup.ts)、[shared graph schemas](../../packages/shared-types/src/index.ts)、[Graph budget tests](../../apps/scheduler/src/graph-budget.test.ts)。
-- **验证证据**：`pnpm ci:unit:graph-references`、`pnpm ci:integration:graph-references`。
+- **验证证据**：`pnpm ci:unit:graph-references`、`pnpm ci:integration:graph-references`、`pnpm ci:integration:finding-research`。
 
 ### FR-CANVAS-003 durable 变更与广播账本
 
@@ -764,6 +764,7 @@ OCI 扫描创建与凭据删除共用凭据行锁；导入事务内重验 active
 
 - **规范要求**：Hub 选择 Provider/model 必须来自当前 Job 可见、active 且 CLI 兼容的 catalog；Provider 健康、模型目录和 alias policy 必须在快照解析时校验，不兼容或未知值必须 fail closed。
 - **决策来源**：凭据、模型、CLI 和镜像是组合约束，不能由 prompt 绕过目录。
+- **凭据迁移（#2058）**：统一网关凭据必须有有效地址，不绑定单一 CLI。变更协议或 CLI 绑定前必须排空引用该凭据的未结束 Job，不得改写已创建 Job 的快照。见[迁移与引用保护](09-interface-specs.md#项目凭据引用保护914-切片)。
 - **实现状态**：as-built；model catalog 默认不允许未知 alias passthrough。#757 的 readiness 与 Job 共用凭据先行解析：Provider/model/项目授权先筛候选，唯一账号决定 CLI，Hub 显式 CLI 保持硬约束；跨 CLI 多候选以项目/全局显式偏好消歧，种子 NULL 不构成偏好。白名单读取不自动种 ID，显式不可用引用要求管理员修复，不扩大授权。#914 的引用保护切片在设置事务内重验所有保留/新增凭据，并与 DELETE 共用凭据行锁；项目 impact 按 actor scope 过滤，删除独立检查全局引用，拒绝时不自动修复白名单。此处为 #925 服务端切片；#929 已交付默认账号显式选择与修复导航，详见[接口规格](09-interface-specs.md#项目凭据引用保护914-切片)。
 - **代码入口**：[Provider adapter](../../apps/scheduler/src/domains/provider-adapter/catalog.ts)、[model admission](../../apps/scheduler/src/domains/provider-adapter/model-catalog-admit.ts)、[resolve credential](../../apps/scheduler/src/domains/provider-adapter/resolve-credential.ts)、[限制发现](../../apps/scheduler/src/domains/provider-adapter/model-discovery.ts)、[预算冻结](../../apps/scheduler/src/domains/provider-adapter/model-budget.ts)。
 - **#1002 P1-8 补充契约**：显式授权且 Provider/CLI/解析模型一致的多账号池，新 Job 按余量比例降序、真实在途数升序、历史分配数升序、当前分配数升序、默认平局优先、稳定 ID 选择并冻结。readiness 只读，不消耗轮次；已有 Job 重新核对当前授权、模型/CLI 后，合法原冻结账号优先于默认账号，满额时等待原账号，身份漂移/累计预算及未知效果门保留。恢复身份优先顺序沿用已合入的 #1103。#1078 的凭据/模型/Provider 容量使用管理 metadata、全局规则与所有项目活动占用，本项目排队和人工等待只作分配排序。明确健康失败临时排除，失效引用整次拒绝。全满返回稳定错误，创建路径冻结无秘密的等待审计并保持 pending，合并间隔重读，不用执行 timeout 取消排队；实际领取仍由现有并发准入控制。不同模型或 Provider 不自动任选；实现/回归见[运行时视图](06-runtime-view.md#凭据与-cli-解析757)。

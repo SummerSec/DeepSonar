@@ -610,7 +610,7 @@ export async function verifyCompletionRepairExhausted(
   const history = await db<ControlReceiptHistoryRow[]>`
     SELECT e.event_id,e.attempt_id::text AS attempt_id,e.payload_json,
       a.job_id::text AS attempt_job_id,d.job_id::text AS dedup_job_id
-    FROM events e LEFT JOIN job_attempts a ON a.id=e.attempt_id LEFT JOIN event_dedup d ON d.event_id=e.event_id
+    FROM events e LEFT JOIN job_attempts a ON a.id=e.attempt_id LEFT JOIN event_dedup d ON d.job_id=e.job_id AND d.event_id=e.event_id
     WHERE e.job_id=${jobId} AND e.type='control_receipt' AND e.payload_json->>'operation'='mark_job_done'
     ORDER BY e.job_seq LIMIT ${COMPLETION_REPAIR_LIMIT + 1}`;
   return verifyCompletionRepairReceipts(jobId, history);
@@ -687,7 +687,7 @@ async function verifyPlatformRecoveryFailed(db: Database, jobId: string): Promis
       ) AS root_verified
     FROM events e
     LEFT JOIN job_attempts a ON a.id = e.attempt_id
-    LEFT JOIN event_dedup d ON d.event_id = e.event_id
+    LEFT JOIN event_dedup d ON d.job_id = e.job_id AND d.event_id = e.event_id
     WHERE e.job_id = ${jobId}
       AND e.attempt_id = ${latestAttemptId}
       AND e.type = 'control_receipt'

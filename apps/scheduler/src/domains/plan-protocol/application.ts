@@ -57,6 +57,7 @@ async function latestPlanV2(
   canvasId: string,
   projectId: string,
   planJobId: string,
+  authorJobId: string,
   excludeEventId?: string,
 ): Promise<V2Plan | null> {
   const [row] = await tx`
@@ -64,7 +65,7 @@ async function latestPlanV2(
     FROM events e
     JOIN jobs j ON j.id=e.job_id AND j.canvas_id=${canvasId} AND j.project_id=${projectId}
     WHERE e.type='plan'
-      AND e.event_id IS DISTINCT FROM ${excludeEventId ?? null}
+      AND (e.job_id, e.event_id) IS DISTINCT FROM (${authorJobId}, ${excludeEventId ?? null})
       AND (
         e.job_id=${planJobId}
         OR e.payload_json->'revision'->>'plan_job_id'=${planJobId}
@@ -306,7 +307,7 @@ async function validateAndPreparePlanV2(
   if (payload.plan.tasks.length > payload.plan.budget.max_tasks) {
     throw new ControlInputError("plan_budget_exhausted", "Plan v2 task 数量超过用户授权的 lifetime max_tasks", "plan.tasks");
   }
-  const previous = await latestPlanV2(tx, canvasId, projectId, ownerId, eventId);
+  const previous = await latestPlanV2(tx, canvasId, projectId, ownerId, jobId, eventId);
   const expectedRoute = previous?.route_revision ?? "0";
   const expectedSha = previous ? contentSha256(previous) : null;
   if (revision.expected_route_revision !== expectedRoute || revision.expected_plan_sha256 !== expectedSha) {

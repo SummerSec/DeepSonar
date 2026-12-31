@@ -273,7 +273,7 @@ test("#1754 submit_task_knowledge_suggestion 按真实归因拆分生命周期/�
       if (statement.includes("FROM canvas_nodes") && statement.includes("node_type='root'")) return state.root ? [state.root] : [];
       if (statement.includes("FROM projects WHERE")) return state.project ? [state.project] : [];
       if (statement.includes("FROM project_knowledge_receipts") && statement.includes("idempotency_key=")) return state.prior ? [state.prior] : [];
-      if (statement.includes("FROM event_dedup")) return state.usedEvent ? [{ event_id: values[0] }] : [];
+      if (statement.includes("FROM event_dedup")) return state.usedEvent ? [{ event_id: values[1] }] : [];
       if (statement.includes("type='control_receipt'")) return state.controlReceipt ? [{ payload_json: state.controlReceipt }] : [];
       if (statement.includes("FROM project_knowledge_receipts") && statement.includes("attempt_id=")) return state.existingAttemptReceipt ? [state.existingAttemptReceipt] : [];
       if (statement.includes("FROM canvas_nodes n")) {

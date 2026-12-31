@@ -3,12 +3,14 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { Plan, mergePlanAudit } from "@deepsonar/shared-types";
 import { createPlanExecutionFixture } from "./plan-execution-test-fixture.js";
-import { readPlanAudit } from "./domains/plan-protocol/application.js";
 import { taskInputSha256 } from "./domains/plan-protocol/task-input.js";
 
 test("historical v1 is immutable/readable, refuses new execution and permits durable safe human stops", { skip: !process.env.TEST_DATABASE_URL }, async () => {
   const h = await createPlanExecutionFixture();
   try {
+    // 隔离库就绪后再加载依赖数据库配置的计划模块。
+    const { readPlanAudit } = await import("./domains/plan-protocol/application.js");
+    const { readPlanObjective } = await import("./domains/plan-protocol/objective.js");
     const f = await h.fixture();
     const plan = Plan.parse({ v: 1, goal: "Retain historical scoped execution evidence", tasks: [h.task("historical", f.root)],
       completion: { mode: "explicit_result", description: "Historical operator completion criterion", required_outputs: [] } });
@@ -44,11 +46,18 @@ test("historical v1 is immutable/readable, refuses new execution and permits dur
         after_reply: " The Scheduler will recheck the original Job scope; this reply is not an ACK, permission grant, or completion. ",
       },
       plan_basis: { ...basis, outcome: "needs_human", expected_gain: undefined } };
+    // 另一个项目已用同一幂等键提交计划，不得阻止当前 Job 申请人工处理。
+    const other = await h.fixture();
+    const submitted = await h.invoke(other.hub, "submit_plan", h.proposal(other), key);
+    assert.equal(submitted.statusCode, 200, submitted.payload);
+    const [child] = await h.children(other.hub);
+    const objective = await readPlanObjective(h.sql, child.id, other.canvas, other.hub, [], key);
+    assert.equal(objective.planJobId, other.hub, "排除子 Job 的事件时必须保留计划所有者的同名事件");
     h.holdPlanCommit.add(f.hub);
     const accepted = await h.invoke(f.hub, "request_human", stop, key);
     assert.equal(accepted.statusCode, 200, accepted.payload);
     assert.equal(accepted.json().receipt_status, "persisted_deferred");
-    assert.equal((await h.sql`SELECT id FROM events WHERE event_id=${key} AND type='human'`).length, 0);
+    assert.equal((await h.sql`SELECT id FROM events WHERE job_id=${f.hub} AND event_id=${key} AND type='human'`).length, 0);
     h.api.clearPlatformApiIdempotencyCache(); h.api.unregisterRuntimeHandler(f.hub);
     const recovered = await h.invoke(f.hub, "request_human", stop, key);
     assert.deepEqual(recovered.json(), accepted.json());

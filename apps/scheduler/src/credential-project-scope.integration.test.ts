@@ -250,6 +250,93 @@ if (!testDatabaseUrl) {
       assert.equal(removedAdmin.statusCode, 404, removedAdmin.payload);
       });
 
+      await t.test("#2058 迁移到统一网关必须解除 CLI 绑定、保留有效地址并通过升级预检", async () => {
+        const created = await inject("POST", "/credentials", {
+          name: "gateway-migration", kind: "llm_provider", provider: "anthropic", agent_cli: "pi", secret: randomUUID(),
+        });
+        assert.equal(created.statusCode, 201, created.payload);
+        const id = JSON.parse(created.payload).id;
+        const url = `/credentials/${id}`;
+        const metadata = { base_url: "http://127.0.0.1/v1" };
+        const pinned = await inject("PATCH", url, { provider: "gateway", agent_cli: "pi", metadata });
+        assert.equal(pinned.statusCode, 400, pinned.payload);
+        assert.equal(JSON.parse(pinned.payload).error_code, "CREDENTIAL_CLI_INCOMPATIBLE");
+        const missing = await inject("PATCH", url, { provider: "gateway" });
+        assert.equal(missing.statusCode, 400, missing.payload);
+        assert.match(JSON.parse(missing.payload).error, /base_url/);
+
+        const migrated = await inject("PATCH", url, { provider: "gateway", metadata });
+        assert.equal(migrated.statusCode, 200, migrated.payload);
+        assert.equal(JSON.parse(migrated.payload).impact, undefined);
+        const cleared = await inject("PATCH", url, { metadata: {} });
+        assert.equal(cleared.statusCode, 400, cleared.payload);
+        assert.match(JSON.parse(cleared.payload).error, /base_url/);
+        const [stored] = await sql`
+          SELECT id, kind, provider, project_id, status, agent_cli, public_metadata_json, settings_config_json, meta_json,
+                 ciphertext, nonce, auth_tag FROM credentials WHERE id = ${id}`;
+        assert.equal(stored.provider, "gateway");
+        assert.equal(stored.agent_cli, null);
+        assert.deepEqual(stored.public_metadata_json, metadata);
+        const { validatePlatformUpgradeConfiguration } = await import("./platform-upgrade-preflight.js");
+        const { PREFLIGHT_SCHEMA } = await import("./platform-upgrade-preflight-contract.js");
+        const { SCHEMA_VERSION } = await import("./schema-version.js");
+        const preflight = await validatePlatformUpgradeConfiguration({
+          schema: PREFLIGHT_SCHEMA, database_schema_version: SCHEMA_VERSION, target_schema_version: SCHEMA_VERSION,
+          environment: { AGENT_MODE: "fake", DEEPSONAR_MASTER_KEY: process.env.DEEPSONAR_MASTER_KEY },
+          global_settings: [{ id: "global", rules_json: {}, runtime_registry_channel: "github" }],
+          projects: [{ id: ownProjectId, config_json: {} }], credentials: [stored],
+          agent_roles: [], role_configs: [], role_config_files: [], runtime_images: [], runtime_image_versions: [],
+        });
+        assert.equal(preflight.ok, true, JSON.stringify(preflight.blocking_errors));
+
+        const fromSettings = await inject("PATCH", url, {
+          metadata: {}, settings_config: { baseUrl: "http://127.0.0.1/v2/" },
+        });
+        assert.equal(fromSettings.statusCode, 200, fromSettings.payload);
+        const [updated] = await sql`SELECT public_metadata_json FROM credentials WHERE id = ${id}`;
+        assert.equal(updated.public_metadata_json.base_url, "http://127.0.0.1/v2");
+      });
+
+      await t.test("#2058 等待人工处理的任务阻止迁移，结束后可以从已存设置补齐网关地址", async () => {
+        const id = await createCredential("waiting-migration", ownProjectId);
+        const url = `/credentials/${id}`;
+        const baseUrl = "http://127.0.0.1/v1";
+        await sql`UPDATE credentials SET agent_cli = 'pi', settings_config_json = ${sql.json({ baseUrl })} WHERE id = ${id}`;
+        const waiting = randomUUID();
+        const hidden = randomUUID();
+        const snapshot = { credential_id: id, credential_provider: "anthropic", agent_cli: "pi" };
+        await sql`INSERT INTO jobs (id, project_id, type, status, agent_snapshot_json)
+          VALUES (${waiting}, ${ownProjectId}, 'audit', 'waiting_human', ${sql.json(snapshot)})`;
+        const sameBinding = await inject("PATCH", url, { agent_cli: "pi" });
+        assert.equal(sameBinding.statusCode, 200, sameBinding.payload);
+        const unpin = await inject("PATCH", url, { agent_cli: null });
+        assert.equal(unpin.statusCode, 409, unpin.payload);
+        const blocked = await inject("PATCH", url, { provider: "gateway" });
+        assert.equal(blocked.statusCode, 409, blocked.payload);
+        assert.deepEqual(JSON.parse(blocked.payload).affected_jobs, [{ id: waiting, status: "waiting_human" }]);
+        // 其他项目的旧引用同样阻止迁移，但任务标识不得返回给当前项目。
+        await sql`INSERT INTO jobs (id, project_id, type, status, agent_snapshot_json)
+          VALUES (${hidden}, ${otherProjectId}, 'audit', 'pending', ${sql.json(snapshot)})`;
+        const scoped = await inject("PATCH", `/credentials/${id.toUpperCase()}`, { provider: "gateway" });
+        assert.equal(scoped.statusCode, 409, scoped.payload);
+        assert.deepEqual(JSON.parse(scoped.payload).affected_jobs, [{ id: waiting, status: "waiting_human" }]);
+        const [unchanged] = await sql`SELECT provider, agent_cli FROM credentials WHERE id = ${id}`;
+        assert.equal(unchanged.provider, "anthropic");
+        assert.equal(unchanged.agent_cli, "pi");
+        await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${waiting}`;
+        const hiddenOnly = await inject("PATCH", url, { provider: "gateway" });
+        assert.equal(hiddenOnly.statusCode, 409, hiddenOnly.payload);
+        assert.deepEqual(JSON.parse(hiddenOnly.payload).affected_jobs, []);
+        await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${hidden}`;
+        const migrated = await inject("PATCH", url, { provider: "gateway" });
+        assert.equal(migrated.statusCode, 200, migrated.payload);
+        const [stored] = await sql`SELECT agent_cli, public_metadata_json FROM credentials WHERE id = ${id}`;
+        assert.equal(stored.agent_cli, null);
+        assert.equal(stored.public_metadata_json.base_url, baseUrl);
+        const [historical] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${waiting}`;
+        assert.deepEqual(historical.agent_snapshot_json, snapshot);
+      });
+
       // Reuse the process-scoped isolated DB and Fastify app because ESM caches ./db.js and ./config.js.
       await t.test("#707 Phase 1: PATCH agent_cli refused while credential held by running job", async () => {
         const projectId = randomUUID();

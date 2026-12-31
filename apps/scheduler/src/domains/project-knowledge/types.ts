@@ -43,7 +43,7 @@ export function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 export const sha256 = (value: string | Buffer): string => createHash("sha256").update(value).digest("hex");
-/** event_dedup.event_id is globally unique; scope the idempotency key to its owning Job. */
+/** 知识事件 ID 由 Job 和幂等键确定，重放时保持稳定。 */
 export function knowledgeEventId(jobId: string, key: string): string {
   const hex = sha256(`${jobId}:${key}`).slice(0, 32).split("");
   hex[12] = "5";

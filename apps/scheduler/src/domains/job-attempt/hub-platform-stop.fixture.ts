@@ -160,6 +160,10 @@ export async function runHubPlatformStopFixtures(t: TestContext, input: {
       const f = await hub();
       const keys = await history(f, gate === "receipts" ? COMPLETION_REPAIR_LIMIT : 1, gate === "tokens" || gate === "unknown_usage" ? 8 : null,
         gate === "deadline" ? new Date(Date.now() - 1_000).toISOString() : undefined);
+      if (gate === "receipts") {
+        const other = await setup();
+        await db`INSERT INTO event_dedup(job_id,event_id) VALUES(${other.jobId},${keys[0]})`;
+      }
       if (gate === "tokens" || gate === "unknown_usage") await db.begin(async raw => {
         const tx = raw as unknown as Db;
         await tx`SELECT id FROM jobs WHERE id=${f.jobId} FOR UPDATE`;
@@ -183,13 +187,13 @@ export async function runHubPlatformStopFixtures(t: TestContext, input: {
   await t.test("untrusted receipt shape, status, dedup, foreign history and unauthorized old owner cannot exhaust this execution", async () => {
     for (const gate of ["version", "status", "identity", "dedup", "foreign_attempt", "old_owner"]) {
       const f = await hub(), keys = await history(f, COMPLETION_REPAIR_LIMIT);
-      if (gate === "version") await db`UPDATE events SET payload_json=jsonb_set(payload_json,'{v}','2') WHERE event_id=${keys[0]}`;
-      else if (gate === "status") await db`UPDATE events SET payload_json=jsonb_set(payload_json,'{status}','"unknown"') WHERE event_id=${keys[0]}`;
-      else if (gate === "identity") await db`UPDATE events SET payload_json=jsonb_set(payload_json,'{idempotency_key}',to_jsonb(${randomUUID()}::text)) WHERE event_id=${keys[0]}`;
-      else if (gate === "dedup") await db`DELETE FROM event_dedup WHERE event_id=${keys[0]}`;
+      if (gate === "version") await db`UPDATE events SET payload_json=jsonb_set(payload_json,'{v}','2') WHERE job_id=${f.jobId} AND event_id=${keys[0]}`;
+      else if (gate === "status") await db`UPDATE events SET payload_json=jsonb_set(payload_json,'{status}','"unknown"') WHERE job_id=${f.jobId} AND event_id=${keys[0]}`;
+      else if (gate === "identity") await db`UPDATE events SET payload_json=jsonb_set(payload_json,'{idempotency_key}',to_jsonb(${randomUUID()}::text)) WHERE job_id=${f.jobId} AND event_id=${keys[0]}`;
+      else if (gate === "dedup") await db`DELETE FROM event_dedup WHERE job_id=${f.jobId} AND event_id=${keys[0]}`;
       else if (gate === "foreign_attempt") {
         const other = await setup();
-        await db`UPDATE events SET attempt_id=${other.attemptId},payload_json=jsonb_set(payload_json,'{attempt_id}',to_jsonb(${other.attemptId}::text)) WHERE event_id=${keys[0]}`;
+        await db`UPDATE events SET attempt_id=${other.attemptId},payload_json=jsonb_set(payload_json,'{attempt_id}',to_jsonb(${other.attemptId}::text)) WHERE job_id=${f.jobId} AND event_id=${keys[0]}`;
       } else await db.begin(async raw => {
         const tx = raw as unknown as Db;
         await tx`SELECT id FROM jobs WHERE id=${f.jobId} FOR UPDATE`;

@@ -574,11 +574,11 @@ async function retireStalePendingRecoveryHub(db: typeof sql, state: CompletionRe
     || (!originalClosed && Date.parse(state.deadline) > Date.now()
       && recovery_revision === state.recovery_revision && evidence_sha256 === state.evidence_sha256)) return false;
   const [root] = await db`SELECT e.event_id FROM events e JOIN event_dedup d ON d.event_id=e.event_id AND d.job_id=e.job_id
-    WHERE e.event_id=${state.recovery_ref} AND e.job_id=${state.target_job_id} AND e.attempt_id=${state.target_attempt_id}
+    WHERE e.job_id=${state.target_job_id} AND e.event_id=${state.recovery_ref} AND e.attempt_id=${state.target_attempt_id}
       AND e.type='control_receipt' AND e.payload_json @> ${db.json({ ...binding, authority: "scheduler", subtype, kind: "state" })}`;
   const [wake] = await db`SELECT e.event_id FROM events e JOIN event_dedup d ON d.event_id=e.event_id AND d.job_id=e.job_id
-    WHERE e.event_id=${completionRecoveryIdentity(state.target_job_id, state.target_attempt_id, `wake:${evidence_sha256}`)}
-      AND e.job_id=${state.target_job_id} AND e.attempt_id=${state.target_attempt_id} AND e.type='control_receipt'
+    WHERE e.job_id=${state.target_job_id} AND e.event_id=${completionRecoveryIdentity(state.target_job_id, state.target_attempt_id, `wake:${evidence_sha256}`)}
+      AND e.attempt_id=${state.target_attempt_id} AND e.type='control_receipt'
       AND e.payload_json @> ${db.json({ ...parsed.data, authority: "scheduler", subtype, kind: "wake", hub_job_id: hubId })}`;
   if (!root || !wake) return false;
   const [retired] = await db`UPDATE jobs j SET status='cancelled',finished_at=now(),error='completion_recovery_grant_stale'

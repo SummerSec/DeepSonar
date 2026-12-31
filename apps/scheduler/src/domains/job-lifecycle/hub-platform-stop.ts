@@ -14,7 +14,7 @@ type StopCode = "plan_objective_stopped" | "completion_repair_exhausted" | "repa
 async function readStopCode(db: typeof sql, jobId: string, attemptId: string, target: Record<string, unknown>): Promise<StopCode | null> {
   if (readPersistedPlanObjective(target)?.status === "stopped") return "plan_objective_stopped";
   const history = await db`SELECT e.event_id,e.attempt_id,e.payload_json,a.job_id AS attempt_job_id,d.job_id AS dedup_job_id
-    FROM events e LEFT JOIN job_attempts a ON a.id=e.attempt_id LEFT JOIN event_dedup d ON d.event_id=e.event_id
+    FROM events e LEFT JOIN job_attempts a ON a.id=e.attempt_id LEFT JOIN event_dedup d ON d.job_id=e.job_id AND d.event_id=e.event_id
     WHERE e.job_id=${jobId} AND e.type='control_receipt' AND e.payload_json->>'operation'='mark_job_done'
     ORDER BY e.job_seq LIMIT ${COMPLETION_REPAIR_LIMIT + 1}`;
   // Validate the existing kernel receipt identity and durable dedup/Attempt
