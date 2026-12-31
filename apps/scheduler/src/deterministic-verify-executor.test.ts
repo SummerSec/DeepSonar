@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { requireOpenSandboxLimits, type ProvisionInput, type SandboxLimits } from "@deepsonar/runtime-sandbox";
+import { requireOpenSandboxLimits, type ProvisionInput, type SandboxLimits, type SandboxRunner } from "@deepsonar/runtime-sandbox";
+import type { DeterministicPocSpec } from "@deepsonar/shared-types";
 import {
   createSandboxManagedDeterministicExecutor,
   registerProductionDeterministicVerifyExecutor,
@@ -57,7 +58,7 @@ function makeTargetAuthSnapshot(overrides?: Record<string, unknown>) {
   };
 }
 
-function makeSpec(overrides?: Record<string, unknown>) {
+function makeSpec(overrides?: Partial<DeterministicPocSpec>): DeterministicPocSpec {
   return {
     schema_version: 1,
     runtime_image_key: "deepsonar-base",
@@ -234,7 +235,7 @@ test("生产注册路径：control 先于 attack、真实 SandboxLimits/归属�
   try {
     const registered = registerProductionDeterministicVerifyExecutor({
       agentMode: "real",
-      runner: fakeRunner as never,
+      runner: fakeRunner as unknown as SandboxRunner,
     });
     assert.ok(registered !== null);
     assert.equal(getManagedDeterministicExecutor(), registered);
@@ -268,9 +269,9 @@ test("生产注册路径：control 先于 attack、真实 SandboxLimits/归属�
     assert.equal(destroyedCount, 1);
 
     // 缺少 pidsLimit 必须在调用 provision 前 fail closed
-    const exec = createSandboxManagedDeterministicExecutor({ runner: fakeRunner as never });
+    const exec = createSandboxManagedDeterministicExecutor({ runner: fakeRunner as unknown as SandboxRunner });
     const missingPids = await exec.execute({
-      spec: makeSpec() as never,
+      spec: makeSpec(),
       findingId: FINDING_ID,
       verifierJobId: "verifier-missing-pids",
       context: {
@@ -287,6 +288,59 @@ test("生产注册路径：control 先于 attack、真实 SandboxLimits/归属�
     assert.match(missingPids.attack.stderr, /pidsLimit/);
     assert.equal(provisionedInputs.length, 1);
 
+    // 4 类不支持的子能力必须在调用 provision 前 fail closed（provision 调用次数保持为 1）
+    const unsupportedSpecs: DeterministicPocSpec[] = [
+      makeSpec({
+        expected_oracle: {
+          kind: "oast_receipt",
+          channel: "http",
+          correlation_token: "ds-oast-token-9876543210",
+          min_receipts: 1,
+          require_zero_control_receipts: true,
+        },
+      }),
+      makeSpec({
+        expected_oracle: {
+          kind: "differential_response",
+          attack_must_contain: "MARKER",
+          attack_status_code: 200,
+          require_distinct_body_digest: true,
+        },
+      }),
+      makeSpec({
+        expected_oracle: {
+          kind: "log_pattern",
+          stream: "logcat",
+          pattern: "BOOM",
+          match_mode: "literal",
+          must_not_match_control: true,
+        },
+      }),
+      makeSpec({
+        replay_command: { argv: ["echo", "hi"], env_keys: ["API_KEY"] },
+      }),
+    ];
+    for (const unsupportedSpec of unsupportedSpecs) {
+      const denied = await exec.execute({
+        spec: unsupportedSpec,
+        findingId: FINDING_ID,
+        verifierJobId: "verifier-unsupported",
+        context: {
+          verifyJobId: VERIFY_JOB_ID,
+          attemptId: ATTEMPT_ID,
+          runtimeImageKey: "deepsonar-base",
+          runtimeImageRef: IMAGE_REF,
+          allowEgress: false,
+          authorizationVerified: true,
+          sandboxLimits: VALID_LIMITS,
+        },
+      });
+      assert.equal(denied.attack.exit_code, 126);
+      assert.match(denied.attack.stderr, /EXECUTOR_UNSUPPORTED_SUBCAPABILITY/);
+      assert.equal(denied.attack.artifact_uri, "");
+    }
+    assert.equal(provisionedInputs.length, 1, "不支持的子能力不得调用 runner.provision");
+
     // 沙箱执行抛错时仍必须 destroy
     const throwingRunner = {
       ...fakeRunner,
@@ -299,10 +353,10 @@ test("生产注册路径：control 先于 attack、真实 SandboxLimits/归属�
         };
       },
     };
-    const throwingExec = createSandboxManagedDeterministicExecutor({ runner: throwingRunner as never });
+    const throwingExec = createSandboxManagedDeterministicExecutor({ runner: throwingRunner as unknown as SandboxRunner });
     await assert.rejects(() =>
       throwingExec.execute({
-        spec: makeSpec() as never,
+        spec: makeSpec(),
         findingId: FINDING_ID,
         verifierJobId: "verifier-throw",
         context: {

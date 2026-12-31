@@ -73,41 +73,6 @@ export const NON_FALLBACK_DETERMINISTIC_VERIFY_ERROR_CODES = new Set<Determinist
   "authorization_not_verified",
 ]);
 
-function detectUnsupportedDeterministicOracleSubCapability(spec: {
-  expected_oracle: {
-    kind: string;
-    attack_status_code?: number;
-    control_status_code?: number;
-    stream?: string;
-  };
-  replay_command: { env_keys?: readonly string[] };
-  control_baseline?: { replay_command: { env_keys?: readonly string[] } } | null;
-}): string | null {
-  const oracle = spec.expected_oracle;
-  if (oracle.kind === "oast_receipt") {
-    return "当前托管确定性执行器尚未接入 OAST 回执采集，已回落常规验证";
-  }
-  if (
-    oracle.kind === "differential_response"
-    && (oracle.attack_status_code !== undefined || oracle.control_status_code !== undefined)
-  ) {
-    return "当前托管确定性执行器尚未采集 HTTP status_code，已回落常规验证";
-  }
-  if (
-    oracle.kind === "log_pattern"
-    && (oracle.stream === "logcat" || oracle.stream === "trace_file")
-  ) {
-    return `当前托管确定性执行器尚未支持 log_pattern 流 ${oracle.stream}，已回落常规验证`;
-  }
-  if (
-    (spec.replay_command.env_keys?.length ?? 0) > 0
-    || (spec.control_baseline?.replay_command.env_keys?.length ?? 0) > 0
-  ) {
-    return "当前托管确定性执行器尚未支持注入 replay_command.env_keys，已回落常规验证";
-  }
-  return null;
-}
-
 function rejectStatusForErrorCodes(errorCodes: readonly DeterministicVerifierErrorCode[]): "blocked" | "fallback" {
   return errorCodes.some((code) => NON_FALLBACK_DETERMINISTIC_VERIFY_ERROR_CODES.has(code))
     ? "blocked"
@@ -213,13 +178,13 @@ function buildPolicyFromSnapshot(
     snapshot.runtime_image_key,
   ]);
 
-  // 只采信冻结快照内的目标契约/目标授权范围。
+  // 只采信冻结快照内的目标契约/目标授权范围（已通过 schema 校验）。
   const contractTargets = Array.isArray(taskContract?.targets) ? taskContract.targets : [];
   const parsedAuth = targetAuthorizationSnapshot(targetAuthorization);
   const allowedTargetScopes = uniqueNonEmptyStrings([
     ...contractTargets,
     parsedAuth ? `${parsedAuth.adapter}:${parsedAuth.target_id}` : undefined,
-    parsedAuth?.target_id ?? targetAuthorization?.target_id,
+    parsedAuth?.target_id,
   ]);
 
   // 只采信冻结快照内平台签发的一次性 OAST 关联令牌集合。
@@ -500,9 +465,28 @@ export async function executeDeterministicVerifyJob(
   const runtimeImage = asJsonRecordOrNull(snapshot.runtime_image);
   const runtimeKnobs = asJsonRecordOrNull(snapshot.runtime_knobs);
   const sandboxLimitsRaw = asJsonRecordOrNull(snapshot.sandbox_limits);
-  const taskContractParsed = TaskContract.safeParse(snapshot.task_contract);
+  const taskContractRaw = snapshot.task_contract;
+  const hasTaskContract = taskContractRaw !== undefined && taskContractRaw !== null;
+  const hasTargetAuth = snapshot.target_authorization !== undefined && snapshot.target_authorization !== null;
+  const taskContractParsed = hasTaskContract ? TaskContract.safeParse(taskContractRaw) : null;
   const parsedTargetAuth = targetAuthorizationSnapshot(snapshot.target_authorization);
   const projectId = textField(job.project_id) || textField(finding.project_id);
+
+  // 普通无契约且无目标授权快照的任务不阻断常规 verify_finding，直接回落。
+  if (!hasTaskContract && !hasTargetAuth) {
+    return {
+      settled: false,
+      status: "fallback",
+      outcome: "inconclusive",
+      findingId,
+      verifierJobId: null,
+      factNodeId: null,
+      error_codes: ["executor_unavailable"],
+      reasons: ["任务缺少冻结 task_contract 与 target_authorization，跳过托管确定性验证并回落常规 verify_finding"],
+      evaluation: null,
+      fact: null,
+    };
+  }
 
   let authorizationVerified = false;
   if (parsedTargetAuth) {
@@ -510,23 +494,15 @@ export async function executeDeterministicVerifyJob(
     const notExpired = Number.isFinite(expiresAtMs) && expiresAtMs > Date.now();
     const projectMatches = !projectId || parsedTargetAuth.project_id === projectId;
     authorizationVerified = notExpired && projectMatches;
-  } else if (snapshot.target_authorization !== undefined && snapshot.target_authorization !== null) {
+  } else if (hasTargetAuth) {
     authorizationVerified = false;
-  } else if (taskContractParsed.success) {
+  } else if (taskContractParsed?.success) {
     if (!targetAuthorizationRequired(taskContractParsed.data) && taskContractParsed.data.targets.length > 0) {
       authorizationVerified = true;
     }
   } else {
-    const taskContractRaw = asJsonRecordOrNull(snapshot.task_contract);
-    const rawTargets = Array.isArray(taskContractRaw?.targets) ? taskContractRaw.targets : [];
-    const reqActions = Array.isArray(taskContractRaw?.required_actions) ? taskContractRaw.required_actions : [];
-    const allowActions = Array.isArray(taskContractRaw?.allowed_actions) ? taskContractRaw.allowed_actions : [];
-    const needsAuth = reqActions.includes("write")
-      || allowActions.includes("write")
-      || taskContractRaw?.identity !== undefined;
-    if (!needsAuth && rawTargets.length > 0) {
-      authorizationVerified = true;
-    }
+    // 冻结 task_contract 非法时一律 fail closed，不允许绕过 schema 校验。
+    authorizationVerified = false;
   }
 
   // 未通过目标授权核验属于不可回退阻断，必须在检查 executor 是否可用之前 fail closed 返回 blocked。
@@ -558,35 +534,6 @@ export async function executeDeterministicVerifyJob(
   }
 
   const executor = deps?.executor !== undefined ? deps.executor : getManagedDeterministicExecutor();
-  if (deps?.executor === undefined) {
-    const unsupportedSubCapabilityReason = detectUnsupportedDeterministicOracleSubCapability(validated.spec);
-    if (unsupportedSubCapabilityReason) {
-      return {
-        settled: false,
-        status: "fallback",
-        outcome: "inconclusive",
-        findingId,
-        verifierJobId: null,
-        factNodeId: null,
-        error_codes: ["executor_unavailable"],
-        reasons: [unsupportedSubCapabilityReason],
-        evaluation: {
-          ok: false,
-          outcome: "inconclusive",
-          oracle_kind: validated.spec.expected_oracle.kind,
-          verified_attack_sha256: null,
-          verified_control_sha256: null,
-          differential_digest: null,
-          error_codes: ["executor_unavailable"],
-          reasons: [unsupportedSubCapabilityReason],
-          expected_summary: `oracle=${validated.spec.expected_oracle.kind}`,
-          actual_summary: "executor_unavailable",
-          attempted_refutation: [],
-        },
-        fact: null,
-      };
-    }
-  }
   if (!executor) {
     return {
       settled: false,

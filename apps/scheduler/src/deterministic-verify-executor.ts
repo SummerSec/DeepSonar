@@ -68,13 +68,52 @@ function buildEmptyDeniedObservation(input: {
     exit_code: 126,
     stdout,
     stderr,
-    artifact_uri: `cas://sha256/${sha256}`,
+    artifact_uri: "",
     artifact_sha256: sha256,
     observed_sha256: sha256,
     authorization_verified: false,
     runtime_digest: input.runtimeDigest,
     duration_ms: 0,
   };
+}
+
+/**
+ * 检查当前托管沙箱执行器是否支持规范所需的预言机与命令子能力。
+ * 不支持的能力在调用 `runner.provision` 前即 fail closed 返回原因。
+ */
+export function detectUnsupportedDeterministicOracleSubCapability(spec: {
+  expected_oracle: {
+    kind: string;
+    attack_status_code?: number;
+    control_status_code?: number;
+    stream?: string;
+  };
+  replay_command: { env_keys?: readonly string[] };
+  control_baseline?: { replay_command: { env_keys?: readonly string[] } } | null;
+}): string | null {
+  const oracle = spec.expected_oracle;
+  if (oracle.kind === "oast_receipt") {
+    return "当前托管确定性执行器尚未接入 OAST 回执采集，已回落常规验证";
+  }
+  if (
+    oracle.kind === "differential_response"
+    && (oracle.attack_status_code !== undefined || oracle.control_status_code !== undefined)
+  ) {
+    return "当前托管确定性执行器尚未采集 HTTP status_code，已回落常规验证";
+  }
+  if (
+    oracle.kind === "log_pattern"
+    && (oracle.stream === "logcat" || oracle.stream === "trace_file")
+  ) {
+    return `当前托管确定性执行器尚未支持 log_pattern 流 ${oracle.stream}，已回落常规验证`;
+  }
+  if (
+    (spec.replay_command.env_keys?.length ?? 0) > 0
+    || (spec.control_baseline?.replay_command.env_keys?.length ?? 0) > 0
+  ) {
+    return "当前托管确定性执行器尚未支持注入 replay_command.env_keys，已回落常规验证";
+  }
+  return null;
 }
 
 function resolveSafeWorkdir(workdir: string | undefined): { ok: true; cwd?: string } | { ok: false; reason: string } {
@@ -224,6 +263,21 @@ export function createSandboxManagedDeterministicExecutor(
       }
 
       const validContext = checked.context;
+      const unsupportedReason = detectUnsupportedDeterministicOracleSubCapability(spec);
+      if (unsupportedReason) {
+        return {
+          attack: buildEmptyDeniedObservation({
+            runtimeDigest: validContext.runtimeImageRef,
+            reason: `EXECUTOR_UNSUPPORTED_SUBCAPABILITY: ${unsupportedReason}`,
+          }),
+          control: spec.control_baseline
+            ? buildEmptyDeniedObservation({
+              runtimeDigest: validContext.runtimeImageRef,
+              reason: `EXECUTOR_UNSUPPORTED_SUBCAPABILITY: ${unsupportedReason}`,
+            })
+            : null,
+        };
+      }
       const checkedLimits = validateSandboxLimits(validContext.sandboxLimits);
       if (!checkedLimits.ok) {
         return {
