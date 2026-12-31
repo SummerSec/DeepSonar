@@ -238,7 +238,7 @@ if (!testDatabaseUrl) {
       const attackUri = result.fact?.artifact_refs[0]?.uri ?? "";
       assert.match(attackUri, /^cas:\/\/sha256\/[0-9a-f]{64}$/);
       const sha256 = attackUri.slice("cas://sha256/".length);
-      const storedBytes = await blobStore.get(`shared-assets/sha256/${sha256.slice(0, 2)}/${sha256}`);
+      const storedBytes = await blobStore.get(`deterministic-verify/sha256/${sha256.slice(0, 2)}/${sha256}`);
       assert.equal(createHash("sha256").update(storedBytes).digest("hex"), sha256);
 
       const [verifierJob] = await sql`SELECT type, status, parent_job_id FROM jobs WHERE id = ${result.verifierJobId}`;

@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { shellQuote, type RuntimeHost, type SandboxLimits, type SandboxRunner } from "@deepsonar/runtime-sandbox";
 import type { DeterministicReplayCommand, DeterministicRunObservation } from "@deepsonar/shared-types";
-import { getSharedAssetBlobStore, sharedAssetBlobUri, type BlobStore } from "./blob-store/index.js";
+import { deterministicVerifyBlobUri, getSharedAssetBlobStore, type BlobStore } from "./blob-store/index.js";
 import { config } from "./config.js";
 import type {
   ManagedDeterministicExecutionContext,
@@ -53,7 +53,7 @@ async function persistObservationBlob(
     "utf8",
   );
   const sha256 = createHash("sha256").update(bytes).digest("hex");
-  await blobStore.put(sharedAssetBlobUri(sha256), bytes, { contentType: "application/json" });
+  await blobStore.put(deterministicVerifyBlobUri(sha256), bytes, { contentType: "application/json" });
   return { sha256, artifactUri: `cas://sha256/${sha256}` };
 }
 
@@ -273,11 +273,11 @@ export function createSandboxManagedDeterministicExecutor(
         limits: checkedLimits.limits,
       });
 
-      if (validContext.onProvisioned) {
-        await validContext.onProvisioned(handle);
-      }
-
+      let destroyed = false;
       try {
+        if (validContext.onProvisioned) {
+          await validContext.onProvisioned(handle);
+        }
         const host = await deps.runner.ensureHost(handle);
         // 先执行阴性对照组（control），再执行触发组（attack），避免攻击副作用污染对照基线。
         const control = spec.control_baseline
@@ -294,10 +294,14 @@ export function createSandboxManagedDeterministicExecutor(
         });
         return { attack, control };
       } finally {
-        await deps.runner.destroy(handle).catch((error) => {
+        try {
+          await deps.runner.destroy(handle);
+          destroyed = true;
+        } catch (error) {
           warnSwallowedError("deterministic-verify-executor", "destroy_sandbox", error);
-        });
-        if (validContext.onDestroyed) {
+        }
+        // 仅在 destroy 成功后才清除数据库中的 sandbox_id；失败时保留归属供 Reaper 回收。
+        if (destroyed && validContext.onDestroyed) {
           await validContext.onDestroyed(handle);
         }
       }

@@ -47,6 +47,7 @@ import {
 import { prepareAttemptTrafficAudit } from "./domains/traffic-audit/provision-hook.js";
 import { asJsonRecord, asJsonRecordOrNull } from "./json-record.js";
 import { isOfficialRuntimeImageKey } from "./runtime-images.js";
+import { warnSwallowedError } from "./safe-error-log.js";
 import { textField } from "./verify-fact-gate.js";
 
 export type DeterministicVerifySpecSource = "job_payload" | "finding_raw_json";
@@ -673,22 +674,34 @@ export async function executeDeterministicVerifyJob(
       ...(expectedRuntimeManual !== undefined ? { expectedRuntimeManual } : {}),
       ...(trafficAudit ? { trafficAudit } : {}),
       signal: abortController.signal,
-      onProvisioned: async (handle) => {
-        await updateAttemptResource(asSqlExecutor(sql), attemptId, {
-          sandboxId: handle.sandboxId,
-        }).catch(() => {});
-        await sql`
-          UPDATE jobs SET sandbox_id = ${handle.sandboxId}, updated_at = now() WHERE id = ${jobId}
-        `.catch(() => {});
-      },
-      onDestroyed: async () => {
-        await updateAttemptResource(asSqlExecutor(sql), attemptId, {
-          sandboxId: null,
-        }).catch(() => {});
-        await sql`
-          UPDATE jobs SET sandbox_id = NULL, updated_at = now() WHERE id = ${jobId}
-        `.catch(() => {});
-      },
+      ...(deps?.persistAndFinalize
+        ? {}
+        : {
+          onProvisioned: async (handle) => {
+            await updateAttemptResource(asSqlExecutor(sql), attemptId, {
+              sandboxId: handle.sandboxId,
+            }).catch((error) => {
+              warnSwallowedError("verify-deterministic", "record_attempt_sandbox", error);
+            });
+            await sql`
+              UPDATE jobs SET sandbox_id = ${handle.sandboxId} WHERE id = ${jobId}
+            `.catch((error) => {
+              warnSwallowedError("verify-deterministic", "record_job_sandbox", error);
+            });
+          },
+          onDestroyed: async () => {
+            await updateAttemptResource(asSqlExecutor(sql), attemptId, {
+              sandboxId: null,
+            }).catch((error) => {
+              warnSwallowedError("verify-deterministic", "clear_attempt_sandbox", error);
+            });
+            await sql`
+              UPDATE jobs SET sandbox_id = NULL WHERE id = ${jobId}
+            `.catch((error) => {
+              warnSwallowedError("verify-deterministic", "clear_job_sandbox", error);
+            });
+          },
+        }),
     },
   });
 

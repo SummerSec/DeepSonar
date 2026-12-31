@@ -102,7 +102,7 @@ function makeJob(overrides?: Record<string, unknown>) {
     type: "verify_finding",
     payload_json: { deterministic_poc: makeSpec() },
     agent_snapshot_json: {
-      allow_egress: false,
+      network_policy: { allow_egress: false },
       runtime_image: {
         image_key: "deepsonar-base",
         image_ref: IMAGE_REF,
