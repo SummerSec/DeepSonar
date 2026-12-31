@@ -13,6 +13,7 @@ import {
 } from "../credentials.js";
 import { DISPATCH_CLAIM_ADVISORY_KEY, scrubLeftoverRulesJson, stripFindingProtocolFromRules } from "../core.js";
 import { sql } from "../db.js";
+import { badStatus, ownsLease, readImport, withImportLease, type TransferRow } from "./lease.js";
 import { isErrnoCode, warnSwallowedError } from "../safe-error-log.js";
 import { freezeAgentSnapshotNetworkPolicy } from "../domains/role-runtime-snapshot/index.js";
 import {
@@ -136,13 +137,10 @@ export interface PreviewResult {
 }
 
 export async function buildPreview(importId: string): Promise<PreviewResult> {
-  const [row] = await sql`SELECT * FROM data_imports WHERE id = ${importId}`;
-  if (!row) throw Object.assign(new Error("import not found"), { code: "NOT_FOUND" });
+  return withImportLease(await readImport(importId, "project"), null, previewProject);
+}
 
-  const [claimed] = await sql`UPDATE data_imports SET status = 'validating', started_at = coalesce(started_at, now())
-    WHERE id = ${importId} AND status IN ('uploaded','preview_ready','failed') RETURNING id`;
-  if (!claimed) throw Object.assign(new Error("此数据包已处理或正在处理中，请查看导入记录。"), { code: "BAD_STATUS" });
-
+async function previewProject(row: TransferRow): Promise<PreviewResult> {
   const buf = await loadPackFile(row.source_artifact_uri as string);
   const pack = await openDeepsonarPack(buf);
   const modules = (row.selected_modules_json as ModuleKey[])?.length
@@ -263,9 +261,9 @@ export async function buildPreview(importId: string): Promise<PreviewResult> {
       source_manifest_json = ${sql.json(pack.manifest as never)},
       preview_json = ${sql.json(preview as never)},
       selected_modules_json = ${sql.json(modules as never)},
-      heartbeat_at = now()
-    WHERE id = ${importId} AND status='validating' RETURNING id`;
-  if (!ready) throw Object.assign(new Error("导入状态已变化，请查看导入记录。"), { code: "BAD_STATUS" });
+      heartbeat_at = now(), lease_expires_at = null
+    WHERE ${ownsLease(row)} AND status = 'validating' RETURNING id`;
+  if (!ready) throw badStatus();
   return preview;
 }
 
@@ -283,8 +281,7 @@ export async function applyImport(importId: string, body: ApplyBody, canWriteAss
   id_map: Record<string, unknown>;
   warnings: string[];
 }> {
-  const [row] = await sql`SELECT * FROM data_imports WHERE id = ${importId}`;
-  if (!row) throw Object.assign(new Error("import not found"), { code: "NOT_FOUND" });
+  const row = await readImport(importId, "project");
   if (row.status === "succeeded") {
     if (Object.keys(row.id_map_json?.versions ?? {}).length && !canWriteAssets) {
       throw Object.assign(new Error("查阅带原件的导入回执需要资产写入权限。"), { code: "ASSET_WRITE_REQUIRED" });
@@ -308,15 +305,7 @@ export async function applyImport(importId: string, body: ApplyBody, canWriteAss
   if (history?.originals.length && !canWriteAssets) {
     throw Object.assign(new Error("导入共享资产原件需要资产写入权限。"), { code: "ASSET_WRITE_REQUIRED" });
   }
-  const claim = await sql`
-    UPDATE data_imports SET status = 'applying', started_at = coalesce(started_at, now()),
-      claimed_at = now(), heartbeat_at = now(), attempts = attempts + 1,
-      mode = ${body.mode}
-    WHERE id = ${importId} AND status IN ('preview_ready','uploaded','failed')
-    RETURNING *`;
-  if (!claim[0]) throw Object.assign(new Error("failed to claim import"), { code: "CLAIM_FAILED" });
-
-  try {
+  return withImportLease(row, body.mode, async claim => {
     if (body.mode === "merge_configuration") {
       if (!body.target_project_id) {
         throw Object.assign(new Error("merge_configuration requires target_project_id"), { code: "NO_TARGET" });
@@ -324,23 +313,12 @@ export async function applyImport(importId: string, body: ApplyBody, canWriteAss
       if (!isConfigOnly(modules)) {
         throw Object.assign(new Error("merge_configuration 仅允许配置类模块"), { code: "MODULES_NOT_CONFIG" });
       }
-      const merged = await mergeConfiguration(body.target_project_id, pack, modules, body);
-      await sql`
-        UPDATE data_imports SET status = 'succeeded', target_project_id = ${body.target_project_id},
-          id_map_json = ${sql.json(merged.id_map as never)}, finished_at = now(), error = null
-        WHERE id = ${importId}`;
+      const merged = await mergeConfiguration(body.target_project_id, pack, modules, body, claim);
       return { project_id: body.target_project_id, id_map: merged.id_map, warnings: merged.warnings };
     }
 
-    return await createNewProject(pack, modules, body, history, importId, row.preview_json as PreviewResult | null);
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    const code = e && typeof e === "object" && "code" in e ? String((e as { code: string }).code) : "APPLY_FAILED";
-    await sql`
-      UPDATE data_imports SET status = 'failed', error = ${msg}, error_code = ${code}, finished_at = now()
-      WHERE id = ${importId} AND status='applying'`;
-    throw e;
-  }
+    return createNewProject(pack, modules, body, history, claim, row.preview_json as PreviewResult | null);
+  });
 }
 
 async function createNewProject(
@@ -348,7 +326,7 @@ async function createNewProject(
   modules: ModuleKey[],
   body: ApplyBody,
   history: AssetHistory | undefined,
-  importId: string,
+  claim: TransferRow,
   preview: PreviewResult | null,
 ): Promise<{ project_id: string; id_map: Record<string, unknown>; warnings: string[] }> {
   const srcProject = readJson<{
@@ -419,12 +397,14 @@ async function createNewProject(
     const [applied] = await tx`UPDATE data_imports SET status='succeeded', target_project_id=${projectId},
         id_map_json=${tx.json(id_map as never)},
         preview_json=${tx.json({ ...(preview ?? {}), warnings: previewWarnings } as never)},
-        finished_at=now(),error=null,error_code=null WHERE id=${importId} AND status='applying' RETURNING id`;
-    if (!applied) historyError("导入状态已改变，未应用项目。");
+        finished_at=clock_timestamp(), lease_expires_at=null
+      WHERE ${ownsLease(claim)} AND status='applying' RETURNING id`;
+    if (!applied) throw badStatus();
     return { project_id: projectId, id_map, warnings };
   }).catch(async error => {
     // 连接中断时先核对提交结果，不能清理已经交付的报告。
-    const [receipt] = await sql`SELECT status,target_project_id,id_map_json FROM data_imports WHERE id=${importId}`;
+    const [receipt] = await sql`SELECT status,target_project_id,id_map_json FROM data_imports
+      WHERE id=${claim.id} AND attempts=${claim.attempts}`;
     if (receipt?.status === "succeeded") {
       return { project_id: String(receipt.target_project_id), id_map: receipt.id_map_json as Record<string, unknown>, warnings: [] };
     }
@@ -438,6 +418,7 @@ async function mergeConfiguration(
   pack: OpenedPack,
   modules: ModuleKey[],
   body: ApplyBody,
+  claim: TransferRow,
 ): Promise<{ id_map: Record<string, unknown>; warnings: string[] }> {
   const [p] = await sql`SELECT * FROM projects WHERE id = ${targetProjectId}`;
   if (!p) throw Object.assign(new Error("target project not found"), { code: "NO_TARGET" });
@@ -481,6 +462,10 @@ async function mergeConfiguration(
 
     const sanitized = sanitizeImportedProjectConfig(cfg);
     await tx`UPDATE projects SET config_json = ${tx.json(sanitized as never)}, updated_at = now() WHERE id = ${targetProjectId}`;
+    const [applied] = await tx`UPDATE data_imports SET status = 'succeeded', target_project_id = ${targetProjectId},
+        id_map_json = ${tx.json(id_map as never)}, finished_at = clock_timestamp(), lease_expires_at = null
+      WHERE ${ownsLease(claim)} AND status = 'applying' RETURNING id`;
+    if (!applied) throw badStatus();
     return { id_map, warnings };
   });
 }

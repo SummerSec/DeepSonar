@@ -4498,7 +4498,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/imports/{id}/cancel",
     summary: "取消导入",
-    description: "仅 uploaded/validating/preview_ready 可取消，其他状态 409。无 body。",
+    description: "仅 uploaded/validating/preview_ready/applying 可取消，其他状态 409。取消成功后，正在应用的数据库变更会回滚。无 body。",
     scope: "imports:write",
     tags: ["Transfer"],
   },

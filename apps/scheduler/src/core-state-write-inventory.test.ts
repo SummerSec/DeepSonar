@@ -264,6 +264,19 @@ test("core state SQL scanner detects qualified, aliased, unsafe, and dynamic SET
   assert.equal(humanSegments.filter((s) => s.dynamicSet).length, 1);
 });
 
+test("导入导出状态更新必须限定前置状态，禁止只按记录 ID 覆写", () => {
+  for (const file of productionSourceFiles()) {
+    const source = sourceFor(file);
+    for (const table of ["data_imports", "data_exports"]) {
+      for (const { text, dynamicSet } of directColumnUpdateSegments(source, table, "status")) {
+        const where = /\bWHERE\b([\s\S]*?)(?:\bRETURNING\b|$)/i.exec(text)?.[1] ?? "";
+        assert.equal(dynamicSet, false, `${file}: ${table} 禁止动态 SET 写入状态`);
+        assert.match(where, /\bstatus\s*(?:=|IN\s*\()/i, `${file}: ${table} 缺少前置状态检查：${text}`);
+      }
+    }
+  }
+});
+
 test("core state column direct SQL writers stay within the ratchet inventory across Scheduler production modules", () => {
   const productionFiles = productionSourceFiles();
   const productionFileSet = new Set(productionFiles);

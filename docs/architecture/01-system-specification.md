@@ -937,7 +937,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：应用级 transfer 必须使用带 manifest、format/version、当前 schema_version、模块清单和 `checksums.sha256` 的 `.deepsonarpack`；导出文件必须按路径排序并计算内容/包 SHA-256。项目任务模块须同时列明业务记录、固定引用、原件范围及来源。默认不带原件。
 - **决策来源**：跨实例导入需要可验证的来源、版本和完整性，不能依赖 pg_dump 或隐式数据库结构。
-- **实现状态**：as-built；manifest 绑定源码导出的 `SCHEMA_VERSION`。`tasks` v3 随消息和成功任务报告带出引用。含 `findings` 时还带出成功单项报告。
+- **实现状态**：as-built；项目和平台导出共用[认领与续租](../../apps/scheduler/src/transfer/lease.ts)，只允许当前执行者发布未取消的包。manifest 绑定源码导出的 `SCHEMA_VERSION`。`tasks` v3 随消息和成功任务报告带出引用。含 `findings` 时还带出成功单项报告。
 - **代码入口**：[Pack implementation](../../apps/scheduler/src/transfer/pack.ts)、[Transfer routes](../../apps/scheduler/src/domains/transfer/routes.ts)、[schema](../../database/schema.sql)。
 - **验证证据**：`pnpm ci:test:transfer-schema`、`pnpm ci:unit:credential-compatibility`、`pnpm ci:integration:transfer-export`。
 
@@ -953,7 +953,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：导入必须拒绝错误 schema、过高 format major、缺 manifest/checksum、checksum mismatch、Zip Slip、超文件数/单项/总解压大小和未知模块；应用前必须支持 preview/显式 apply，不能自动迁移旧契约。承诺携带原件时逐份核对来源、版本、长度和摘要。缺件或不一致时停止，禁止猜测映射或静默改为仅带引用。
 - **决策来源**：导入是外部文件写入和配置变更，必须先完整验证再应用当前契约。
-- **实现状态**：as-built；当前 schema 不匹配直接返回 `BAD_SCHEMA_VERSION`。目标项目保留来源三元组。写入原件另需资产写权限，导入版本保持归档。
+- **实现状态**：as-built；当前 schema 不匹配直接返回 `BAD_SCHEMA_VERSION`。目标项目保留来源三元组。写入原件另需资产写权限，导入版本保持归档。新建项目、合并配置和平台导入均在业务事务内写成功回执。取消或丢失租约后不能提交。
 - **代码入口**：[Pack reader](../../apps/scheduler/src/transfer/pack.ts)、[Import application](../../apps/scheduler/src/transfer/import.ts)、[import tests](../../apps/scheduler/src/transfer/import-findings.test.ts)。
 - **验证证据**：`pnpm ci:test:transfer-schema`、`pnpm ci:unit:credential-compatibility`、`pnpm ci:integration:transfer-export`。
 
