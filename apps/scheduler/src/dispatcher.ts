@@ -208,7 +208,6 @@ import {
   probeOpenSandboxUploadBeforeDispatch,
   recordOpenSandboxJobOutcome,
   sealOpenSandboxUploadWave,
-  shouldProbeOpenSandboxUpload,
   createOpenSandboxUploadCircuitError,
 } from "./opensandbox-upload-circuit.js";
 import { countConsumedProvisionRetries, planAutomaticProvisionRetry } from "./provision-retry-budget.js";
@@ -379,19 +378,11 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
       );
       return [];
     }
-    const uploadCircuit = openSandboxUploadCircuitStatus();
-    if (!openSandboxUploadCircuitAllowsDispatch(uploadCircuit)) {
-      console.error(
-        `[dispatcher] ${OPENSANDBOX_UPLOAD_CIRCUIT_OPEN} state=${uploadCircuit.state} reason=${uploadCircuit.lastTripReason ?? "unknown"}: new claims paused`,
-      );
+    const upload = await probeOpenSandboxUploadBeforeDispatch();
+    if (!upload.ok) {
+      const { state, lastTripReason } = openSandboxUploadCircuitStatus();
+      console.error(`[dispatcher] ${OPENSANDBOX_UPLOAD_CIRCUIT_OPEN} state=${state} reason=${lastTripReason ?? upload.error}: new claims paused`);
       return [];
-    }
-    if (shouldProbeOpenSandboxUpload(uploadCircuit)) {
-      const probe = await probeOpenSandboxUploadBeforeDispatch();
-      if (!probe.ok) {
-        console.error(`[dispatcher] OPENSANDBOX_UPLOAD_PROBE failed: ${probe.error ?? "unknown"}`);
-        return [];
-      }
     }
     const createCircuit = openSandboxCreateCircuitStatus();
     const createAdmission = openSandboxCreateCircuitAllowsClaim(createCircuit);
@@ -450,6 +441,7 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
     );
     let workerSlots = Number.POSITIVE_INFINITY;
     if (config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
+      if (!openSandboxUploadCircuitAllowsDispatch(activeProvisioning)) return stop;
       const admission = openSandboxCreateCircuitAllowsClaim();
       if (!admission.allowed) {
         scheduleCreateCircuitCooldownWake();
@@ -852,12 +844,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     if (!runtimeImage) throw new Error(`job ${jobId} 缺少创建期冻结的 runtime_image.image_ref`);
 
     if (config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
-      if (shouldProbeOpenSandboxUpload()) {
-        const probe = await probeOpenSandboxUploadBeforeDispatch();
-        if (!probe.ok) {
-          throw createOpenSandboxUploadCircuitError();
-        }
-      } else if (!openSandboxUploadCircuitAllowsDispatch()) {
+      if (!(await probeOpenSandboxUploadBeforeDispatch()).ok) {
         throw createOpenSandboxUploadCircuitError();
       }
     }

@@ -10,7 +10,7 @@ if (!testDatabaseUrl) {
     skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
   }, () => {});
 } else {
-  test("dispatcher claim enforces global/project caps and scans past an ineligible page", async () => {
+  test("dispatcher claim enforces global/project caps and scans past an ineligible page", async (t) => {
     // This file intentionally has no static scheduler imports. The explicit
     // test URL must be installed before config.ts/db.ts are evaluated so a
     // local .env can never redirect the integration run to a default DB.
@@ -562,6 +562,74 @@ if (!testDatabaseUrl) {
       await runDispatchFairnessFixture(sql, claimPendingJobs, credentialId);
 
       await setRules({ maxGlobalJobs: null, maxJobsPerProject: null, maxConcurrentProvisioning: null });
+      await t.test("#2032 上传熔断冷却后单次探测，失败重新冷却，成功恢复真实认领", async () => {
+        const { config } = await import("./config.js");
+        const { refreshOpenSandboxServerStatus, resetOpenSandboxServerStatusForTests } = await import("./opensandbox-health.js");
+        const {
+          UPLOAD_CIRCUIT_COOLDOWN_MS, UPLOAD_CIRCUIT_JOBS_TO_TRIP, openSandboxUploadCircuitStatus,
+          recordOpenSandboxJobOutcome, resetOpenSandboxUploadCircuitForTests, setOpenSandboxUploadCircuitTestHooks,
+        } = await import("./opensandbox-upload-circuit.js");
+        const runtime = { ...config.runtime };
+        const id = await insertJob(projectIds[0]);
+        const trialIds: string[] = [];
+        const error = Object.assign(new Error("Upload failed (status=500)"), { statusCode: 500 });
+        const trip = async () => {
+          for (let i = 0; i < UPLOAD_CIRCUIT_JOBS_TO_TRIP; i++) {
+            await recordOpenSandboxJobOutcome({ projectId: projectIds[0], canvasId: canvasIds[0], ok: false, error });
+          }
+          assert.equal(openSandboxUploadCircuitStatus().state, "open");
+        };
+        let now = 1_000_000;
+        const probes: string[] = [];
+        resetOpenSandboxUploadCircuitForTests();
+        resetOpenSandboxServerStatusForTests();
+        try {
+          Object.assign(config.runtime, { agentMode: "real", provider: "opensandbox",
+            openSandbox: { ...runtime.openSandbox, kubernetes: true, apiKey: randomUUID(), uploadProbeImage: "" } });
+          await refreshOpenSandboxServerStatus(async () => {});
+          setOpenSandboxUploadCircuitTestHooks({ now: () => now, autoRestart: false, uploadProbe: async () => {
+            probes.push(openSandboxUploadCircuitStatus().state);
+            if (probes.length === 1) throw error;
+          } });
+          await trip();
+          now += UPLOAD_CIRCUIT_COOLDOWN_MS - 1;
+          assert.deepEqual(await claimPendingJobs(), []);
+          assert.equal(probes.length, 0);
+          now += 2;
+          assert.deepEqual(await claimPendingJobs(), []);
+          assert.deepEqual(probes, ["half_open"]);
+          assert.equal(openSandboxUploadCircuitStatus().state, "open");
+          assert.equal(openSandboxUploadCircuitStatus().openedAt, new Date(now).toISOString());
+          now += UPLOAD_CIRCUIT_COOLDOWN_MS - 1;
+          assert.deepEqual(await claimPendingJobs(), []);
+          assert.equal(probes.length, 1);
+          assert.equal((await sql`SELECT count(*)::int AS n FROM job_attempts WHERE job_id=${id}`)[0]?.n, 0);
+          now += 1;
+          const claims = await claimPendingJobs();
+          assert.deepEqual(probes, ["half_open", "half_open"]);
+          assert.equal(openSandboxUploadCircuitStatus().state, "closed");
+          assert.deepEqual(claims.map(row => row.id), [id]);
+          assert.equal((await sql`SELECT id FROM job_attempts WHERE job_id=${id}`)[0]?.id, claims[0]?.attemptId);
+
+          // 默认未配置探针镜像时，用真实任务试派；全局无限配额也只占一个创建席位。
+          await sql`DELETE FROM jobs WHERE id=${id}`;
+          trialIds.push(await insertJob(projectIds[0]), await insertJob(projectIds[0]));
+          setOpenSandboxUploadCircuitTestHooks({ uploadProbe: null });
+          await trip();
+          now += UPLOAD_CIRCUIT_COOLDOWN_MS;
+          const trials = (await Promise.all([claimPendingJobs(), claimPendingJobs()])).flat();
+          assert.equal(trials.length, 1);
+          assert.ok(trialIds.includes(trials[0]!.id));
+          assert.equal(openSandboxUploadCircuitStatus().state, "half_open");
+          await recordOpenSandboxJobOutcome({ ok: false, error });
+          assert.equal(openSandboxUploadCircuitStatus().state, "open");
+        } finally {
+          Object.assign(config.runtime, runtime);
+          resetOpenSandboxUploadCircuitForTests();
+          resetOpenSandboxServerStatusForTests();
+          await sql`DELETE FROM jobs WHERE id=ANY(${[id, ...trialIds]}::uuid[])`;
+        }
+      });
       const recoveryPending = await Promise.all(Array.from({ length: 6 }, () => insertJob(projectIds[0])));
       const { runUnlimitedCreateCircuitFixture } = await import("./dispatch-create-circuit.fixture.js");
       await runUnlimitedCreateCircuitFixture(sql, claimPendingJobs, recoveryPending);

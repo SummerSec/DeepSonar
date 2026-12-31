@@ -14,6 +14,7 @@
 import { isTransientOpenSandboxUploadError } from "@deepsonar/runtime-sandbox";
 import { config } from "./config.js";
 import { inc, setGauge } from "./metrics.js";
+import { noteUploadCircuitCooldownWake } from "./schedule-wake.js";
 
 export const OPENSANDBOX_UPLOAD_CIRCUIT_OPEN = "opensandbox_upload_circuit_open";
 
@@ -29,8 +30,6 @@ export const UPLOAD_CIRCUIT_WAVE_GAP_MS = 3 * 60 * 1000;
 export const UPLOAD_CIRCUIT_COOLDOWN_MS = 10 * 60 * 1000;
 /** Run a pre-dispatch upload probe after this many recent upload failures. */
 export const UPLOAD_CIRCUIT_PROBE_AFTER_FAILURES = 3;
-/** Treat circuit as "recently open" for probe purposes (ms). */
-export const UPLOAD_CIRCUIT_RECENT_OPEN_MS = 15 * 60 * 1000;
 
 export type OpenSandboxUploadCircuitState = "closed" | "open" | "half_open";
 
@@ -68,6 +67,7 @@ let alertSink: AlertSink | null = null;
 let autoRestartOverride: boolean | null = null;
 
 let globalState: OpenSandboxUploadCircuitState = "closed";
+let halfOpenJobTrial = false;
 let openedAtMs: number | null = null;
 let lastTripReason: string | null = null;
 let healAttemptedAtMs: number | null = null;
@@ -193,10 +193,8 @@ export function openSandboxUploadCircuitStatus(): OpenSandboxUploadCircuitStatus
   };
 }
 
-export function openSandboxUploadCircuitAllowsDispatch(
-  status: OpenSandboxUploadCircuitStatus = openSandboxUploadCircuitStatus(),
-): boolean {
-  return status.state === "closed" || status.state === "half_open";
+export function openSandboxUploadCircuitAllowsDispatch(activeProvisioning = 0): boolean {
+  return globalState === "closed" || (globalState === "half_open" && halfOpenJobTrial && activeProvisioning === 0);
 }
 
 export function isOpenSandboxUploadCircuitFailure(error: unknown): boolean {
@@ -258,7 +256,11 @@ export async function tripOpenSandboxUploadCircuit(
   const now = clock();
   const alreadyOpen = globalState === "open";
   globalState = "open";
-  openedAtMs = openedAtMs ?? now;
+  if (!alreadyOpen) {
+    openedAtMs = now;
+    halfOpenJobTrial = false;
+    noteUploadCircuitCooldownWake(UPLOAD_CIRCUIT_COOLDOWN_MS);
+  }
   lastTripReason = reason;
   publishGauge();
   if (!alreadyOpen) {
@@ -276,17 +278,9 @@ export async function tripOpenSandboxUploadCircuit(
   }
 }
 
-export function markOpenSandboxUploadCircuitHalfOpen(): void {
-  if (globalState !== "open") return;
-  const now = clock();
-  if (openedAtMs != null && now - openedAtMs < UPLOAD_CIRCUIT_COOLDOWN_MS) return;
-  globalState = "half_open";
-  publishGauge();
-  console.warn("[opensandbox-upload-circuit] entering half_open after cooldown");
-}
-
 export function closeOpenSandboxUploadCircuit(reason = "recovered"): void {
   globalState = "closed";
+  halfOpenJobTrial = false;
   openedAtMs = null;
   lastTripReason = null;
   healAttemptedAtMs = null;
@@ -340,6 +334,11 @@ export async function recordOpenSandboxJobOutcome(input: {
   state.currentWave.lastAtMs = now;
   pruneRecent(state, now);
 
+  if (upload && halfOpenJobTrial) {
+    await tripOpenSandboxUploadCircuit("upload_trial_failed", { scope: key });
+    return openSandboxUploadCircuitStatus();
+  }
+
   if (state.recentUploadAt.length >= UPLOAD_CIRCUIT_JOBS_TO_TRIP) {
     await tripOpenSandboxUploadCircuit("upload_failures_in_window", {
       scope: key,
@@ -375,33 +374,31 @@ export async function sealOpenSandboxUploadWave(input: {
   return openSandboxUploadCircuitStatus();
 }
 
-export function shouldProbeOpenSandboxUpload(
-  status: OpenSandboxUploadCircuitStatus = openSandboxUploadCircuitStatus(),
-): boolean {
-  if (status.state === "half_open") return true;
-  if (status.state === "open") return true;
-  if (status.recentUploadFailures >= UPLOAD_CIRCUIT_PROBE_AFTER_FAILURES) return true;
-  if (openedAtMs != null && clock() - openedAtMs <= UPLOAD_CIRCUIT_RECENT_OPEN_MS) return true;
-  return false;
-}
-
 export async function probeOpenSandboxUploadBeforeDispatch(): Promise<{ ok: boolean; error?: string }> {
-  markOpenSandboxUploadCircuitHalfOpen();
-  if (!shouldProbeOpenSandboxUpload()) return { ok: true };
-
-  const probe = uploadProbe
-    ?? (await import("./opensandbox-upload-probe.js")).defaultOpenSandboxUploadProbe;
+  const status = openSandboxUploadCircuitStatus();
+  if (status.state === "open") {
+    const remaining = UPLOAD_CIRCUIT_COOLDOWN_MS - (clock() - (openedAtMs ?? 0));
+    if (remaining > 0) {
+      noteUploadCircuitCooldownWake(remaining);
+      return { ok: false, error: OPENSANDBOX_UPLOAD_CIRCUIT_OPEN };
+    }
+    // 在首次等待前占用半开探针，其他认领和已领取的 Job 都不能越过探测。
+    globalState = "half_open";
+    publishGauge();
+  } else if (status.state === "half_open" || status.recentUploadFailures < UPLOAD_CIRCUIT_PROBE_AFTER_FAILURES) {
+    return { ok: openSandboxUploadCircuitAllowsDispatch() };
+  }
 
   try {
+    const probe = uploadProbe
+      ?? (await import("./opensandbox-upload-probe.js")).defaultOpenSandboxUploadProbe;
     const result = await probe();
-    if (result && typeof result === "object" && "skipped" in result && result.skipped) {
-      if (globalState === "open") {
-        return { ok: false, error: "upload_probe_unavailable" };
-      }
-      return { ok: true };
+    if (status.state === "open" && globalState === "half_open") {
+      // 未配置可选探针镜像时只试派一个真实任务，跳过探针不能证明恢复。
+      if (result?.skipped) halfOpenJobTrial = true;
+      else closeOpenSandboxUploadCircuit("probe_ok");
     }
-    if (globalState !== "closed") closeOpenSandboxUploadCircuit("probe_ok");
-    return { ok: true };
+    return { ok: openSandboxUploadCircuitAllowsDispatch() };
   } catch (error) {
     const message = error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300);
     inc("deepsonar_opensandbox_upload_probe_failures_total");
@@ -412,6 +409,7 @@ export async function probeOpenSandboxUploadBeforeDispatch(): Promise<{ ok: bool
 
 export function resetOpenSandboxUploadCircuitForTests(): void {
   globalState = "closed";
+  halfOpenJobTrial = false;
   openedAtMs = null;
   lastTripReason = null;
   healAttemptedAtMs = null;
