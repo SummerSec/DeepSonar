@@ -42,7 +42,7 @@ archive = {
 }
 (w / 'evidence/observation.json').write_text(json.dumps(archive))
 key = 'rea/' + m['job_id'] + '/observation.json'
-(w / 'evidence/publish.json').write_text(json.dumps({'scope': 'project', 'source_path': '/workspace/evidence/observation.json', 'key': key, 'content_type': 'application/json', 'role': 'evidence', 'lifecycle': 'canvas_artifact', 'tags': ['rea', 'static-analysis']}))
+(w / 'evidence/publish.json').write_text(json.dumps({'scope': 'project', 'source_path': '/workspace/evidence/observation.json', 'key': key, 'content_type': 'application/json', 'role': 'evidence', 'lifecycle': 'canvas_artifact', 'tags': ['rea', 'binary', 'static-analysis']}))
 (w / 'evidence/fact.json').write_text(json.dumps({'title': 'REA static observation', 'description': 'Static output archived for independent evaluation.', 'artifact': {'extensions': {'binary.rea-cli': {'evidence_key': key}}}}))
 PYARCHIVE
 ```
