@@ -4,7 +4,8 @@ import { getSharedAssetBlobStore, sharedAssetBlobUri } from "../../blob-store/in
 import { canonical, reject, sha256, type KnowledgeDb } from "./types.js";
 import { readKnowledgeVersionContent } from "./blobs.js";
 import { CLOSEOUT_EVALUATION_PREFIX } from "./closeout-evaluation-key.js";
-import { approvedKnowledgeVersion } from "./grant-policy.js";
+import { approvedKnowledgeVersion, grantableSkillVersion } from "./grant-policy.js";
+import { readableVersionSources } from "./version-visibility.js";
 
 /** #1790：单条冻结目录摘要字符上限、UTF-8 字节上限与整份目录摘要累计字节硬封顶，防止 `agent_snapshot_json` 膨胀。 */
 export const KNOWLEDGE_CATALOG_SUMMARY_MAX_CHARS = 160;
@@ -155,12 +156,12 @@ export async function freezeProjectKnowledgeCatalog(db: KnowledgeDb, projectId: 
     SELECT i.id AS item_id,i.project_id AS owner_project_id,v.id AS version_id,v.version,
       i.kind,v.content_sha256 AS hash,i.title,i.logical_key,i.keywords_json,NULL::uuid AS grant_id,
       b.blob_uri,b.bytes,
-      EXISTS (
+      (NOT (${readableVersionSources(db, "")}) OR EXISTS (
         SELECT 1 FROM project_knowledge_proposals p
         JOIN project_knowledge_work w ON w.id=p.work_id
         WHERE p.project_id=v.project_id AND p.candidate_version_id=v.id
           AND w.trigger_key LIKE ${CLOSEOUT_EVALUATION_PREFIX + "%"}
-      ) AS skip_summary
+      )) AS skip_summary
     FROM project_knowledge_items i JOIN project_knowledge_versions v ON v.id=i.active_version_id
       LEFT JOIN shared_asset_blobs b ON b.content_sha256=v.content_sha256
     WHERE i.project_id=${projectId} AND i.status='active' AND v.revoked_at IS NULL
@@ -169,12 +170,8 @@ export async function freezeProjectKnowledgeCatalog(db: KnowledgeDb, projectId: 
       NULL::text,0::bigint,true
     FROM project_knowledge_grants g JOIN project_knowledge_items i ON i.id=g.item_id
       JOIN project_knowledge_versions v ON v.id=g.version_id
-    WHERE g.grantee_project_id=${projectId} AND g.revoked_at IS NULL AND v.revoked_at IS NULL
-      AND i.kind='skill' AND i.status='active'
-      AND (i.active_version_id=v.id OR EXISTS (
-        SELECT 1 FROM project_knowledge_proposals p WHERE p.project_id=v.project_id
-          AND p.candidate_version_id=v.id AND p.state='active'
-      ))
+    WHERE g.grantee_project_id=${projectId} AND g.revoked_at IS NULL AND i.status='active'
+      AND ${grantableSkillVersion(db)}
     ORDER BY item_id,version_id LIMIT 1001`;
   if (rows.length > 1000) return reject("KNOWLEDGE_CATALOG_LIMIT", "Project knowledge catalog exceeds the Job snapshot budget");
   const baseEntries: Array<Omit<KnowledgeCatalogEntry, "summary">> = rows.map((row) => ({
@@ -206,9 +203,10 @@ export async function freezeProjectKnowledgeCatalog(db: KnowledgeDb, projectId: 
 
 export async function knowledgeEntryAvailable(db: KnowledgeDb, projectId: string, entry: KnowledgeCatalogEntry): Promise<boolean> {
   if (entry.owner_project_id !== projectId && (entry.kind !== "skill" || !entry.grant_id)) return false;
-  const [version] = await db`SELECT id FROM project_knowledge_versions WHERE id=${entry.version_id}
-    AND project_id=${entry.owner_project_id} AND item_id=${entry.item_id} AND version=${entry.version}
-    AND content_sha256=${entry.hash} AND revoked_at IS NULL`;
+  // 通用目录没有治理 Job 的清单，不能凭同项目身份发现或拉取受限版本。
+  const [version] = await db`SELECT v.id FROM project_knowledge_versions v WHERE v.id=${entry.version_id}
+    AND v.project_id=${entry.owner_project_id} AND v.item_id=${entry.item_id} AND v.version=${entry.version}
+    AND v.content_sha256=${entry.hash} AND v.revoked_at IS NULL AND ${readableVersionSources(db, "")}`;
   if (!version) return false;
   if (entry.owner_project_id === projectId) return true;
   if (!(await approvedKnowledgeVersion(db, entry.owner_project_id, entry.version_id))) return false;

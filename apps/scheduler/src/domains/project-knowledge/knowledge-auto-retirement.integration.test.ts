@@ -24,6 +24,11 @@ import { canonical, KnowledgeOperationError, sha256, type KnowledgeDb } from "./
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const DAY_MS = 86_400_000;
 
+function operator(projectId: string, id: string) {
+  const actor: Actor = { type: "user", id, name: "operator", projectId, scopes: ["projects:read", "projects:write"], role: "operator" };
+  return { projectId, id, actor };
+}
+
 function installMemoryBlobStore(): Map<string, Buffer> {
   const bytes = new Map<string, Buffer>();
   const store: BlobStore = {
@@ -148,7 +153,7 @@ test("#1321 负评自动下架、缺因拒收补交、同任务去重、宽限�
     await withKnowledgeDatabase(async (raw) => {
       const db = raw as unknown as KnowledgeDb;
       const seed = await seedKnowledgeJob(db);
-      const author = { projectId: seed.projectId, id: "op-1", name: "operator" };
+      const author = operator(seed.projectId, "op-1");
       const knowledgeApp = createProjectKnowledgeApplication({ db, governanceHash: "a".repeat(64) });
       const created = await createHumanKnowledgeItem(db, author, {
         kind: "memory", logical_key: "retire-negative", title: "旧排障方法", keywords: ["ops"],
@@ -343,7 +348,7 @@ test("#1321 润色不清票、实质修订重置、并发修订保护、全局�
     await withKnowledgeDatabase(async (raw) => {
       const db = raw as unknown as KnowledgeDb;
       const seed = await seedKnowledgeJob(db);
-      const author = { projectId: seed.projectId, id: "op-2", name: "operator" };
+      const author = operator(seed.projectId, "op-2");
       const knowledgeApp = createProjectKnowledgeApplication({ db, governanceHash: "b".repeat(64) });
 
       // A. 仅改标题/关键词的润色不清票：v1 累积 4 个独立根任务确认负评 -> 仅改标题与关键词（正文逐字不变）为 v2 -> v2 再收 1 个独立确认负评即满 5 自动下架。
@@ -470,7 +475,7 @@ test("#1321 旧记录没有可核实评价时间时不计入下架票", {
     await withKnowledgeDatabase(async (raw) => {
       const db = raw as unknown as KnowledgeDb;
       const seed = await seedKnowledgeJob(db);
-      const author = { projectId: seed.projectId, id: "op-legacy", name: "operator" };
+      const author = operator(seed.projectId, "op-legacy");
       const knowledgeApp = createProjectKnowledgeApplication({ db, governanceHash: "a".repeat(64) });
       const created = await createHumanKnowledgeItem(db, author, {
         kind: "memory", logical_key: "retire-legacy-time", title: "旧记录缺评价时间", keywords: ["ops"],
@@ -518,7 +523,7 @@ test("#1321 建议与确认采用负评分开：五个仅阅读/建议不下架�
     await withKnowledgeDatabase(async (raw) => {
       const db = raw as unknown as KnowledgeDb;
       const seed = await seedKnowledgeJob(db);
-      const author = { projectId: seed.projectId, id: "op-adopt", name: "operator" };
+      const author = operator(seed.projectId, "op-adopt");
       const knowledgeApp = createProjectKnowledgeApplication({ db, governanceHash: "d".repeat(64) });
 
       // 对照组 1：5 个独立根任务仅阅读并提交「建议下架」（未传 adopted 或 adopted=false）-> 绝不自动下架。
@@ -587,7 +592,7 @@ test("#1321 Skill 缩进变化开启新票池且旧版迟到负评不下架新�
     await withKnowledgeDatabase(async (raw) => {
       const db = raw as unknown as KnowledgeDb;
       const seed = await seedKnowledgeJob(db);
-      const author = { projectId: seed.projectId, id: "op-skill-polish", name: "operator" };
+      const author = operator(seed.projectId, "op-skill-polish");
       const knowledgeApp = createProjectKnowledgeApplication({ db, governanceHash: "e".repeat(64) });
 
       // 对照组 1：Skill 附件里的 Python 代码块缩进发生变化（run() 移出 if enabled:）-> 实质修订，开启新票池，

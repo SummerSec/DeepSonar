@@ -67,7 +67,7 @@ export function errorReply(reply: FastifyReply, error: unknown): FastifyReply {
   return reply.code(500).send({ error_code: "KNOWLEDGE_MANAGEMENT_ERROR", error: "知识管理请求失败" });
 }
 
-function access(req: FastifyRequest, reply: FastifyReply, projectId: string, write = false): boolean {
+function access(req: FastifyRequest, reply: FastifyReply, projectId: string, write = false): req is FastifyRequest & { actor: Actor } {
   if (!projectScopeAllows(req.actor?.projectId ?? null, projectId)
     || !req.actor || !actorHasScope(req.actor, write ? "projects:write" : "projects:read")
     || (write && req.actor.role === "viewer")) {
@@ -105,7 +105,7 @@ async function itemFor(db: Db, projectId: string, itemId: string): Promise<Row |
 }
 
 async function versionFor(db: Db, projectId: string, itemId: string, versionId: string,
-  actor?: Actor): Promise<Row | undefined> {
+  actor: Actor): Promise<Row | undefined> {
   const keysText = await readableVersionKeysJson(db, actor, projectId);
   const [version] = await db`SELECT v.* FROM project_knowledge_versions v
     WHERE v.project_id=${projectId} AND v.item_id=${itemId} AND v.id=${versionId} AND ${publicKnowledgeVersion(db)}
@@ -532,7 +532,7 @@ export function registerProjectKnowledgeRoutes(
       const { id, itemId, versionId } = req.params as { id: string; itemId: string; versionId: string };
       const projectId = Id.parse(id);
       if (!access(req, reply, projectId)) return;
-      const version = await versionFor(db, projectId, Id.parse(itemId), Id.parse(versionId));
+      const version = await versionFor(db, projectId, Id.parse(itemId), Id.parse(versionId), req.actor);
       if (!version) return reply.code(404).send({ error_code: "KNOWLEDGE_VERSION_NOT_FOUND" });
       const input = FeedbackList.parse(req.query);
       const canSeeSources = req.actor ? actorHasScope(req.actor, "tasks:read") : false;
@@ -559,7 +559,7 @@ export function registerProjectKnowledgeRoutes(
       const { id, itemId, versionId } = req.params as { id: string; itemId: string; versionId: string };
       const projectId = Id.parse(id);
       if (!access(req, reply, projectId)) return;
-      if (!await versionFor(db, projectId, Id.parse(itemId), Id.parse(versionId))) {
+      if (!await versionFor(db, projectId, Id.parse(itemId), Id.parse(versionId), req.actor)) {
         return reply.code(404).send({ error_code: "KNOWLEDGE_VERSION_NOT_FOUND" });
       }
       return await db`SELECT id,owner_project_id,item_id,version_id,grantee_project_id,granted_by,revoked_at,created_at
@@ -578,17 +578,16 @@ export function registerProjectKnowledgeRoutes(
       const [grantee] = await db`SELECT id FROM projects WHERE id=${body.grantee_project_id} AND status<>'archived'`;
       if (!grantee) return reply.code(404).send({ error_code: "KNOWLEDGE_GRANTEE_NOT_FOUND" });
       const result = await db.begin(async (tx) => {
-        // The version lock serializes grant creation with version revocation.
-        const [version] = await tx`SELECT v.id,v.revoked_at,i.kind FROM project_knowledge_versions v
-          JOIN project_knowledge_items i ON i.project_id=v.project_id AND i.id=v.item_id
-          WHERE v.project_id=${projectId} AND v.item_id=${Id.parse(itemId)}
-            AND v.id=${Id.parse(versionId)} FOR UPDATE OF v`;
-        if (!version) return { state: "missing" as const };
-        if (version.kind !== "skill" || version.revoked_at) return { state: "denied" as const };
-        if (!(await approvedKnowledgeVersion(tx as unknown as Db, projectId, versionId))) return { state: "denied" as const };
+        // 先与版本撤销串行，再分别核对授权人的来源权限和接收项目的共享资格。
+        const [locked] = await tx`SELECT id FROM project_knowledge_versions
+          WHERE project_id=${projectId} AND item_id=${Id.parse(itemId)} AND id=${Id.parse(versionId)} FOR UPDATE`;
+        // SAFETY: 两个策略只用事务句柄查询，不另开连接或事务。
+        const dbTx = tx as unknown as Db;
+        if (!locked || !(await versionFor(dbTx, projectId, itemId, versionId, req.actor))) return { state: "missing" as const };
+        if (!(await approvedKnowledgeVersion(dbTx, projectId, versionId))) return { state: "denied" as const };
         const [grant] = await tx`INSERT INTO project_knowledge_grants
           (owner_project_id,item_id,version_id,grantee_project_id,granted_by)
-          VALUES(${projectId},${itemId},${versionId},${body.grantee_project_id},${req.actor!.name})
+          VALUES(${projectId},${itemId},${versionId},${body.grantee_project_id},${req.actor.name})
           ON CONFLICT (version_id,grantee_project_id) WHERE revoked_at IS NULL DO NOTHING
           RETURNING id,owner_project_id,item_id,version_id,grantee_project_id,granted_by,revoked_at,created_at`;
         return grant ? { state: "created" as const, grant } : { state: "exists" as const };
