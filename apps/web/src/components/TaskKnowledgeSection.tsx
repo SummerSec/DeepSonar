@@ -183,25 +183,23 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
   });
 
   useEffect(() => {
-    if (!canRead || !selected) {
-      setPinnedVersion(null);
-      setDetail(null);
-      setActiveVersion(null);
-      return;
-    }
+    setPinnedVersion(null);
+    setDetail(null);
+    setActiveVersion(null);
+    if (!canRead || !selected) return;
     const controller = new AbortController();
     let active = true;
     setDetailLoading(true);
     setDetailError(null);
     Promise.all([
-      projectKnowledgeApi.version(selected.project_id, selected.id, selected.pinned_version_id, controller.signal),
-      projectKnowledgeApi.detail(selected.project_id, selected.id, controller.signal),
+      selected.pinned_content_missing ? null : projectKnowledgeApi.version(selected.project_id, selected.id, selected.pinned_version_id, controller.signal),
+      selected.current_active_version_id ? projectKnowledgeApi.detail(selected.project_id, selected.id, controller.signal) : null,
     ])
       .then(async ([pinned, itemDetail]) => {
         if (!active || controller.signal.aborted) return;
         setPinnedVersion(pinned);
         setDetail(itemDetail);
-        if (itemDetail.active_version_id && itemDetail.active_version_id !== selected.pinned_version_id) {
+        if (itemDetail?.active_version_id && itemDetail.active_version_id !== selected.pinned_version_id) {
           try {
             const currentVer = await projectKnowledgeApi.version(
               selected.project_id,
@@ -213,7 +211,7 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
           } catch {
             if (active && !controller.signal.aborted) setActiveVersion(null);
           }
-        } else {
+        } else if (itemDetail?.active_version_id) {
           setActiveVersion(pinned);
         }
         setDetailLoading(false);
@@ -441,13 +439,15 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
                 }`}
               >
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <strong className="text-sm font-medium text-[var(--text)]">{item.pinned_title}</strong>
+                  <strong className="min-w-0 text-sm font-medium text-[var(--text)] [overflow-wrap:anywhere]">
+                    {item.pinned_content_missing ? `历史原文缺失或不可读 · ${item.logical_key}` : item.pinned_title}
+                  </strong>
                   <span className="text-[12px] text-[var(--muted)]">
                     {item.relations.map((r) => RELATION_LABEL[r] ?? r).join(" / ")}
                     {item.adopted ? " · 已采纳" : ""}
                     {` · 任务固定 v${item.pinned_version}`}
                     {item.current_version && item.current_version !== item.pinned_version ? ` · 当前 v${item.current_version}` : ""}
-                    {` · ${knowledgeKindLabel(item.kind)} · ${knowledgeStatusLabel(item.current_status)}`}
+                    {` · ${knowledgeKindLabel(item.kind)} · ${item.current_status ? knowledgeStatusLabel(item.current_status) : "当前版本不可用"}`}
                   </span>
                 </div>
                 {item.pinned_summary && (
@@ -476,7 +476,10 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
         <div aria-label="任务知识详情" className="ds-surface space-y-3 p-4">
           {detailLoading && <p className="text-xs text-[var(--muted)]">正在加载固定版本与当前状态…</p>}
           {detailError && <p role="alert" className="ds-inline-alert">{detailError}</p>}
-          {pinnedVersion && (
+          {selected.pinned_content_missing && (
+            <p className="text-sm text-[var(--muted)]">任务固定版本（v{selected.pinned_version}）：历史原文缺失或不可读</p>
+          )}
+          {pinnedVersion?.id === selected.pinned_version_id && !selected.pinned_content_missing && (
             <div className="space-y-2 rounded-lg border border-[var(--line)] p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-medium text-[var(--text)]">
@@ -492,7 +495,7 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
             </div>
           )}
 
-          {detail && (
+          {selected.current_active_version_id && detail?.id === selected.id && (
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs text-[var(--muted)]">
@@ -521,7 +524,7 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
                   )}
                 </div>
               </div>
-              {activeVersion && pinnedVersion && activeVersion.id !== pinnedVersion.id && activeVersion.candidate.kind === "memory" && (
+              {activeVersion && activeVersion.id !== selected.pinned_version_id && activeVersion.candidate.kind === "memory" && (
                 <div className="rounded-lg border border-[var(--line)] p-3">
                   <p className="mb-1 text-xs font-medium text-[var(--muted)]">当前生效版本（v{activeVersion.version}）正文</p>
                   <pre data-task-current-content="true" className="max-h-48 overflow-auto whitespace-pre-wrap break-words text-xs leading-6 text-[var(--text)]">

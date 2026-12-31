@@ -9,6 +9,7 @@ import {
   type KnowledgeItem,
   type KnowledgeVersion,
   type KnowledgeVersionDetail,
+  type TaskKnowledgeItem,
 } from "../ProjectKnowledgeApi";
 
 function installDom() {
@@ -807,6 +808,7 @@ test("KnowledgeWorkbench incrementally appends pages on scroll intersection and 
 
   const offsets: number[] = [];
   const canvasOffsets: number[] = [];
+  const detailRequests: string[] = [];
   Object.assign(api, {
     authStatus: async () => ({ auth_required: true }),
     authMe: async () => ({
@@ -824,30 +826,39 @@ test("KnowledgeWorkbench incrementally appends pages on scroll intersection and 
       if (off === 0) return { items: [makeKnowledgeItem(1), makeKnowledgeItem(2)], next_offset: 2 };
       return { items: [makeKnowledgeItem(3)], next_offset: null };
     },
+    detail: async () => {
+      detailRequests.push("当前详情");
+      throw new Error("当前版本不可见");
+    },
+    version: async (_pid: string, _id: string, version: string) => {
+      detailRequests.push(version);
+      return { id: version, version: 1, item: { title: "任务知识 3" }, candidate: { kind: "memory", content: "仍可读取的固定正文" } };
+    },
     listCanvas: async (_cid: string, params: { offset?: number } = {}) => {
       const off = params.offset ?? 0;
       canvasOffsets.push(off);
-      const makeTaskItem = (n: number) => ({
+      const makeTaskItem = (n: number): TaskKnowledgeItem => ({
         id: `tk-${n}`,
         project_id: "project-lazy",
         project_name: "Lazy Project",
         canvas_id: "canvas-lazy",
         kind: "memory" as const,
         logical_key: `tk-key-${n}`,
-        title: `任务知识 ${n}`,
-        pinned_title: `任务知识 ${n}`,
+        ...(n === 2
+          ? { pinned_content_missing: true, title: null, pinned_title: null }
+          : { pinned_content_missing: false, title: `任务知识 ${n}`, pinned_title: `任务知识 ${n}` }),
         pinned_summary: null,
         pinned_version_id: `tv-${n}`,
         pinned_version: 1,
         pinned_content_sha256: "a".repeat(64),
         pinned_created_at: "2026-12-20T00:00:00.000Z",
         pinned_revoked_at: null,
-        current_title: `任务知识 ${n}`,
-        current_status: "active",
-        current_active_version_id: `tv-${n}`,
-        current_version: 1,
-        generation: 1,
-        updated_at: "2026-12-20T00:00:00.000Z",
+        current_title: null,
+        current_status: null,
+        current_active_version_id: null,
+        current_version: null,
+        generation: null,
+        updated_at: null,
         relations: ["used" as const],
         adopted: true,
         linked_at: "2026-12-20T00:00:00.000Z",
@@ -918,6 +929,18 @@ test("KnowledgeWorkbench incrementally appends pages on scroll intersection and 
     await flush();
     assert.deepEqual(canvasOffsets, [0, 2]);
     assert.match(doc.body.textContent ?? "", /任务知识 3/);
+
+    // #2053 当前版本不可见时只读固定版本，切到原文缺失项后不得残留上一条的正文。
+    const rows = [...doc.querySelectorAll("button")].filter((button) => button.textContent?.includes("任务固定 v1"));
+    assert.equal(rows.length, 3);
+    await act(async () => rows[2]!.click());
+    assert.equal(doc.querySelector("[data-task-pinned-content]")?.textContent, "仍可读取的固定正文");
+    assert.match(rows[1]!.textContent ?? "", /历史原文缺失或不可读/);
+    await act(async () => rows[1]!.click());
+    assert.deepEqual(detailRequests, ["tv-3"]);
+    assert.equal(doc.querySelector("[data-task-pinned-content]"), null);
+    assert.match(doc.querySelector("[aria-label='任务知识详情']")?.textContent ?? "", /历史原文缺失或不可读/);
+    assert.equal(doc.querySelector("[role='alert']"), null);
   } finally {
     Object.assign(api, origApi);
     Object.assign(projectKnowledgeApi, origKnowledge);

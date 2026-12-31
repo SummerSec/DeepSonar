@@ -125,31 +125,31 @@ export interface GlobalKnowledgeItem extends KnowledgeItem {
   project_name: string;
 }
 
-export interface TaskKnowledgeItem {
+export type TaskKnowledgeItem = {
   id: string;
   project_id: string;
   project_name: string;
   canvas_id: string;
   kind: "memory" | "skill";
   logical_key: string;
-  title: string;
-  pinned_title: string;
-  pinned_summary: string | null;
   pinned_version_id: string;
   pinned_version: number;
   pinned_content_sha256: string;
   pinned_created_at: string;
   pinned_revoked_at: string | null;
-  current_title: string;
-  current_status: string;
+  current_title: string | null;
+  current_status: string | null;
   current_active_version_id: string | null;
   current_version: number | null;
-  generation: number;
-  updated_at: string;
+  generation: number | null;
+  updated_at: string | null;
   relations: Array<"created" | "revised" | "used">;
   adopted: boolean;
   linked_at: string;
-}
+} & (
+  | { pinned_content_missing: false; title: string; pinned_title: string; pinned_summary: string | null }
+  | { pinned_content_missing: true; title: null; pinned_title: null; pinned_summary: null }
+);
 
 export interface KnowledgeVersion {
   id: string;

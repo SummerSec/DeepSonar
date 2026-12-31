@@ -3,7 +3,7 @@ import { z } from "zod";
 import { actorHasScope } from "../../auth.js";
 import { sql } from "../../db.js";
 import { projectScopeAllows } from "../../project-scope.js";
-import { readKnowledgeBlob } from "./blobs.js";
+import { readStoredKnowledgeBlob } from "./blobs.js";
 import { EMPTY_HUMAN_REVIEW_SUMMARY, readHumanReviewSummaries } from "./human-reviews.js";
 import {
   DEFAULT_KNOWLEDGE_LIST_ORDER,
@@ -49,6 +49,14 @@ type Row = Record<string, unknown>;
 
 function escapeLike(value: string): string {
   return `%${value.replace(/[\\%_]/g, "\\$&")}%`;
+}
+
+export function matchesTaskKnowledgeQuery(
+  item: { pinned_title: string | null; current_title: string | null; logical_key: string },
+  query: string,
+): boolean {
+  const needle = query.toLowerCase();
+  return [item.pinned_title, item.current_title, item.logical_key].some((field) => field?.toLowerCase().includes(needle));
 }
 
 function summaryFromCandidate(candidate: unknown): string | null {
@@ -173,12 +181,10 @@ export function registerKnowledgeMultiViewRoutes(
         return reply.code(403).send({ error_code: "KNOWLEDGE_SCOPE_DENIED", error: "项目知识访问被拒绝" });
       }
       const input = TaskList.parse(req.query);
-      const pattern = input.query ? escapeLike(input.query) : null;
       const keysText = await readableVersionKeysJson(db, req.actor, projectId);
 
-      // 同一任务可能创建/修订或使用同一条知识的某个精确版本；按 (item_id, pinned_version_id) 去重，
-      // 保留该任务绑定的历史精确版本，并在 SQL 分页前强制来源可见性。
-      const rows = await db<Row[]>`
+      // 固定版本决定行是否可见；当前版本只在独立授权后补充元数据。
+      const rows = db<Row[]>`
         WITH task_links AS (
           SELECT v.item_id, v.id AS pinned_version_id,
             CASE WHEN v.version = 1 THEN 'created' ELSE 'revised' END AS relation,
@@ -207,89 +213,83 @@ export function registerKnowledgeMultiViewRoutes(
           FROM task_links
           GROUP BY item_id, pinned_version_id
         )
-        SELECT i.id, i.project_id, i.kind, i.logical_key, i.title AS current_title, i.keywords_json,
-          i.status AS current_status, i.active_version_id AS current_active_version_id,
-          i.generation, i.updated_at,
-          av.version AS current_version,
+        SELECT i.id, i.project_id, i.kind, i.logical_key,
+          av.title AS current_title, av.status AS current_status, av.id AS current_active_version_id,
+          av.generation, av.updated_at, av.version AS current_version,
           v.id AS pinned_version_id, v.version AS pinned_version, v.content_sha256 AS pinned_content_sha256,
           v.created_at AS pinned_created_at, v.revoked_at AS pinned_revoked_at,
-          g.relations, g.adopted, g.linked_at
+          b.blob_uri, b.bytes, g.relations, g.adopted, g.linked_at
         FROM grouped g
         JOIN project_knowledge_items i ON i.id = g.item_id AND i.project_id = ${projectId}
         JOIN project_knowledge_versions v ON v.id = g.pinned_version_id AND v.project_id = i.project_id
           AND ${publicKnowledgeVersion(db)}
+          AND ${readableVersionSources(db, keysText)}
+        LEFT JOIN shared_asset_blobs b ON b.content_sha256 = v.content_sha256
         LEFT JOIN LATERAL (
-          SELECT v.version
+          SELECT v.id, v.version, i.title, i.status, i.generation, i.updated_at
           FROM project_knowledge_versions v
           WHERE v.id = i.active_version_id
             AND v.project_id = i.project_id
             AND ${publicKnowledgeVersion(db)}
-          LIMIT 1
+            AND ${readableVersionSources(db, keysText)}
         ) av ON true
         WHERE ${publicKnowledgeItem(db)}
-          AND ${readableVersionSources(db, keysText)}
-          AND (i.active_version_id IS NULL OR EXISTS (SELECT 1 FROM project_knowledge_versions v
-            WHERE v.id = i.active_version_id AND ${readableVersionSources(db, keysText)}))
           AND (${input.kind ?? null}::text IS NULL OR i.kind = ${input.kind ?? null})
-          AND (${pattern}::text IS NULL OR i.title ILIKE ${pattern} ESCAPE '\\' OR i.logical_key ILIKE ${pattern} ESCAPE '\\')
         ORDER BY g.linked_at DESC, i.id DESC, v.version DESC
-        LIMIT ${input.limit + 1} OFFSET ${input.offset}`;
+        LIMIT ${input.query ? null : input.limit + 1} OFFSET ${input.query ? 0 : input.offset}`;
 
-      const page = rows.slice(0, input.limit);
-      const pinnedCandidates = new Map<string, unknown>();
-      const uniqueHashes = [...new Set(page.map((row) => String(row.pinned_content_sha256)))];
-      let hashIdx = 0;
-      const hashWorkers = Math.min(8, uniqueHashes.length);
-      await Promise.all(
-        Array.from({ length: hashWorkers }, async () => {
-          while (true) {
-            const cur = hashIdx;
-            hashIdx += 1;
-            if (cur >= uniqueHashes.length) return;
-            const hash = uniqueHashes[cur]!;
-            try {
-              pinnedCandidates.set(hash, await readKnowledgeBlob(db, hash));
-            } catch {
-              // 历史 CAS 缺失时不阻塞目录渲染，回落到元数据标题
-            }
+      // 历史标题只在原文中。搜索时按序分批读，先匹配可见字段，再跳过命中项，读到下一页首条即停。
+      const items = [];
+      let skip = input.query ? input.offset : 0;
+      for await (const batch of rows.cursor(8)) {
+        const candidates = new Map<string, Promise<unknown>>();
+        const page = await Promise.all(batch.map(async (row) => {
+          const hash = String(row.pinned_content_sha256);
+          if (!candidates.has(hash)) {
+            candidates.set(hash, readStoredKnowledgeBlob({
+              hash, uri: String(row.blob_uri), bytes: Number(row.bytes),
+            }).catch(() => null));
           }
-        }),
-      );
-
-      const items = page.map((row) => {
-        const hash = String(row.pinned_content_sha256);
-        const candidate = pinnedCandidates.get(hash);
-        const pinnedTitle = recordField(candidate, "title") ?? String(row.current_title);
-        const pinnedSummary = summaryFromCandidate(candidate);
-        const rawRelations = Array.isArray(row.relations) ? row.relations.map(String) : [];
-        return {
-          id: String(row.id),
-          project_id: String(row.project_id),
-          project_name: String(canvas.project_name),
-          canvas_id: canvasId,
-          kind: String(row.kind),
-          logical_key: String(row.logical_key),
-          title: pinnedTitle,
-          pinned_title: pinnedTitle,
-          pinned_summary: pinnedSummary,
-          pinned_version_id: String(row.pinned_version_id),
-          pinned_version: Number(row.pinned_version),
-          pinned_content_sha256: hash,
-          pinned_created_at: row.pinned_created_at,
-          pinned_revoked_at: row.pinned_revoked_at ?? null,
-          current_title: String(row.current_title),
-          current_status: String(row.current_status),
-          current_active_version_id: row.current_active_version_id ? String(row.current_active_version_id) : null,
-          current_version: row.current_version === null || row.current_version === undefined ? null : Number(row.current_version),
-          generation: Number(row.generation),
-          updated_at: row.updated_at,
-          relations: rawRelations,
-          adopted: Boolean(row.adopted),
-          linked_at: row.linked_at,
-        };
-      });
-
-      return { items, next_offset: rows.length > input.limit ? input.offset + input.limit : null };
+          const candidate = await candidates.get(hash);
+          const pinnedTitle = recordField(candidate, "title");
+          return {
+            id: String(row.id),
+            project_id: String(row.project_id),
+            project_name: canvas.project_name,
+            canvas_id: canvasId,
+            kind: String(row.kind),
+            logical_key: String(row.logical_key),
+            title: pinnedTitle,
+            pinned_title: pinnedTitle,
+            pinned_content_missing: pinnedTitle === null,
+            pinned_summary: pinnedTitle === null ? null : summaryFromCandidate(candidate),
+            pinned_version_id: String(row.pinned_version_id),
+            pinned_version: Number(row.pinned_version),
+            pinned_content_sha256: hash,
+            pinned_created_at: row.pinned_created_at,
+            pinned_revoked_at: row.pinned_revoked_at,
+            current_title: recordField(row, "current_title"),
+            current_status: row.current_status,
+            current_active_version_id: row.current_active_version_id,
+            current_version: row.current_version,
+            generation: row.generation === null ? null : Number(row.generation),
+            updated_at: row.updated_at,
+            relations: Array.isArray(row.relations) ? row.relations.map(String) : [],
+            adopted: Boolean(row.adopted),
+            linked_at: row.linked_at,
+          };
+        }));
+        for (const item of page) {
+          if (input.query && !matchesTaskKnowledgeQuery(item, input.query)) continue;
+          if (skip > 0) {
+            skip -= 1;
+            continue;
+          }
+          if (items.length === input.limit) return { items, next_offset: input.offset + input.limit };
+          items.push(item);
+        }
+      }
+      return { items, next_offset: null };
     } catch (error) {
       return errorReply(reply, error);
     }

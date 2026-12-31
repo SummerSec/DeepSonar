@@ -11,6 +11,32 @@ const put = (path: string, summary: string, body: Record<string, unknown>): Op =
   ({ method: "put", path, summary, tags: ["Project knowledge"], scope: "projects:write", body });
 const del = (path: string, summary: string): Op =>
   ({ method: "delete", path, summary, tags: ["Project knowledge"], scope: "projects:write" });
+const taskKnowledgeFields = {
+  id: { type: "string", format: "uuid" },
+  project_id: { type: "string", format: "uuid" },
+  project_name: { type: "string" },
+  canvas_id: { type: "string" },
+  kind: { type: "string", enum: ["memory", "skill"] },
+  logical_key: { type: "string" },
+  title: { type: "string", nullable: true },
+  pinned_version_id: { type: "string", format: "uuid" },
+  pinned_version: { type: "integer" },
+  pinned_title: { type: "string", nullable: true },
+  pinned_summary: { type: "string", nullable: true },
+  pinned_content_missing: { type: "boolean" },
+  pinned_content_sha256: { type: "string" },
+  pinned_created_at: { type: "string", format: "date-time" },
+  pinned_revoked_at: { type: "string", format: "date-time", nullable: true },
+  current_active_version_id: { type: "string", format: "uuid", nullable: true },
+  current_version: { type: "integer", nullable: true },
+  current_title: { type: "string", nullable: true },
+  current_status: { type: "string", nullable: true },
+  generation: { type: "integer", nullable: true },
+  updated_at: { type: "string", format: "date-time", nullable: true },
+  relations: { type: "array", items: { type: "string", enum: ["created", "revised", "used"] } },
+  adopted: { type: "boolean" },
+  linked_at: { type: "string", format: "date-time" },
+};
 export const KNOWLEDGE_MANAGEMENT_OPERATIONS: Op[] = [
   get("/knowledge", "全局跨项目知识目录（按当前身份授权项目与版本来源可见性在分页前过滤；支持 sort=helpful|updated|human_up|human_down|adoptions|hits|reads|inapplicable|failure|unrated 与 order=desc|asc 分页前排序及关键词标签检索，默认 sort=helpful、order=desc 按 Agent 有用评价倒序且同分按更新时间倒序；返回 project_name、summary、feedback、eligibility、usage 与 human_reviews）", {
     ...page,
@@ -21,11 +47,26 @@ export const KNOWLEDGE_MANAGEMENT_OPERATIONS: Op[] = [
     sort: { type: "string", enum: ["helpful", "updated", "human_up", "human_down", "adoptions", "hits", "reads", "inapplicable", "failure", "unrated"], default: "helpful" },
     order: { type: "string", enum: ["desc", "asc"], default: "desc" },
   }),
-  get("/canvases/{id}/knowledge", "任务视角关联知识目录（按任务实际创建/修订/使用的固定版本 pinned_version_id 展示；当前版本编辑不改写任务历史版本指针与正文）", {
-    ...page,
-    kind: { type: "string", enum: ["memory", "skill"] },
-    query: { type: "string", maxLength: 200 },
-  }),
+  {
+    ...get("/canvases/{id}/knowledge", "任务关联知识：按任务创建、修订或使用的固定版本判定可见性", {
+      ...page,
+      kind: { type: "string", enum: ["memory", "skill"] },
+      query: { type: "string", maxLength: 200, description: "分页前按固定标题、可见的当前标题或逻辑键匹配，不区分大小写" },
+    }),
+    description: "历史原文缺失或不可读时 pinned_content_missing 为 true，title、pinned_title 和 pinned_summary 为空。没有可见的生效版本时，current_*、generation 和 updated_at 均为空。",
+    responses: {
+      "200": {
+        type: "object", required: ["items", "next_offset"],
+        properties: {
+          next_offset: { type: "integer", nullable: true },
+          items: {
+            type: "array",
+            items: { type: "object", required: Object.keys(taskKnowledgeFields), properties: taskKnowledgeFields },
+          },
+        },
+      },
+    },
+  },
   get(prefix + "/activity", "项目知识来源、积累、复用/反馈摘要及分页整理工作；反馈不是质量认证", {
     limit: { type: "integer", minimum: 1, maximum: 50, default: 10 }, offset: page.offset,
   }),

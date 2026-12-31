@@ -17,7 +17,20 @@ import {
   type KnowledgeSearchCatalogEntry,
 } from "./application.js";
 import { canonical, sha256, type KnowledgeDb } from "./types.js";
+import { matchesTaskKnowledgeQuery } from "./multi-view-routes.js";
 import { parseSearchQuery } from "../../text-search.js";
+
+test("#2053 任务检索只匹配可见标题和逻辑键，通配符按字面量处理", () => {
+  const row = { logical_key: "task-rule", pinned_title: "初始 v1_100%", current_title: "修订 V2", pinned_summary: "仅在正文" };
+  for (const query of ["初始 V1", "_100%", "v2", "TASK-RULE"]) assert.ok(matchesTaskKnowledgeQuery(row, query));
+  for (const query of ["初始%100", "修订_V2", "仅在正文"]) assert.ok(!matchesTaskKnowledgeQuery(row, query));
+  const hidden = { ...row, current_title: null };
+  assert.ok(!matchesTaskKnowledgeQuery(hidden, "修订"));
+  assert.ok(matchesTaskKnowledgeQuery(hidden, "初始"));
+  const missing = { ...hidden, pinned_title: null };
+  assert.ok(!matchesTaskKnowledgeQuery(missing, "null"));
+  assert.ok(matchesTaskKnowledgeQuery(missing, "rule"));
+});
 
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
 const JOB_ID = "22222222-2222-4222-8222-222222222222";
