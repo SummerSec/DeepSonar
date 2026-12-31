@@ -126,18 +126,21 @@ if (!testDatabaseUrl) {
       const citedOld = await upload("docs/cited-old.txt", "cited-old-body-unique");
       const msgOld = await upload("docs/msg-old.txt", "msg-old-body-unique");
       const completedJob = randomUUID();
+      const humanNodeId = randomUUID();
       const reportId = randomUUID();
       const msgId = randomUUID();
-      await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, finished_at)
-        VALUES (${completedJob}, ${projectId}, ${canvasB}, 'audit', 'succeeded', ${sql.json({})}, now() - interval '120 days')`;
+      await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, created_at, finished_at)
+        VALUES (${completedJob}, ${projectId}, ${canvasB}, 'audit', 'succeeded', ${sql.json({})}, now() - interval '120 days', now() - interval '120 days')`;
+      await sql`INSERT INTO canvas_nodes (id, canvas_id, node_type, title)
+        VALUES (${humanNodeId}, ${canvasB}, 'human', 'human')`;
       await sql`INSERT INTO task_reports (id, canvas_id, project_id, version, status, input_uri, input_sha256, created_at)
         VALUES (${reportId}, ${canvasB}, ${projectId}, 1, 'succeeded', 'r.json', ${citedOld.content_sha256}, now() - interval '120 days')`;
       await sql`INSERT INTO report_asset_citations (task_report_id, section, version_id, scope_type, version, filename, content_sha256, bytes, position)
         VALUES (${reportId}, 'summary', ${citedOld.version_id}, 'project', 1, 'cited-old.txt', ${citedOld.content_sha256}, ${Buffer.byteLength("cited-old-body-unique")}, 0)`;
-      await sql`INSERT INTO human_messages (id, canvas_id, content, created_at)
-        VALUES (${msgId}, ${canvasB}, 'old attachment', now() - interval '120 days')`;
-      await sql`INSERT INTO human_message_attachments (message_id, version_id, filename, mount_path, content_sha256, bytes)
-        VALUES (${msgId}, ${msgOld.version_id}, 'msg-old.txt', '/workspace/.deepsonar/shared/project/docs/msg-old.txt', ${msgOld.content_sha256}, ${Buffer.byteLength("msg-old-body-unique")})`;
+      await sql`INSERT INTO human_messages (id, canvas_id, human_node_id, target_kind, target_job_id, body, created_at)
+        VALUES (${msgId}, ${canvasB}, ${humanNodeId}, 'job', ${completedJob}, 'old attachment', now() - interval '120 days')`;
+      await sql`INSERT INTO human_message_attachments (message_id, version_id, filename, workspace_path, content_sha256, bytes)
+        VALUES (${msgId}, ${msgOld.version_id}, 'msg-old.txt', '/workspace/.deepsonar/inbox/msg-old.txt', ${msgOld.content_sha256}, ${Buffer.byteLength("msg-old-body-unique")})`;
       await sql`UPDATE shared_asset_versions SET created_at = now() - interval '120 days' WHERE asset_id IN (${citedOld.id}, ${msgOld.id})`;
 
       // 普通无引用旧资产 + 旧已完成作业绑定
@@ -231,17 +234,32 @@ if (!testDatabaseUrl) {
       await sql`INSERT INTO project_knowledge_items (id, project_id, kind, logical_key, title)
         VALUES (${itemId}, ${projectId}, 'memory', 'gc-keep', 'protected-knowledge')`;
       await sql`INSERT INTO project_knowledge_versions (project_id, item_id, version, content_sha256, created_by_type, created_by, sources_json, governance_hash)
-        VALUES (${projectId}, ${itemId}, 1, ${knowledgeObj.hash}, 'human', 'fixture', '[]', ${knowledgeObj.hash})`;
+        VALUES (${projectId}, ${itemId}, 1, ${knowledgeObj.hash}, 'human', 'fixture', ${sql.json([])}, ${knowledgeObj.hash})`;
       await sql`UPDATE shared_asset_blobs SET created_at = now() - interval '2 hours'`;
+
+      const blobRows = await sql`
+        SELECT content_sha256, blob_uri
+          FROM shared_asset_blobs
+         WHERE content_sha256 IN (${tempArtifact.content_sha256}, ${orphanReusable.content_sha256}, ${knowledgeObj.hash})`;
+      const blobUriByHash = new Map(blobRows.map((row) => [String(row.content_sha256), String(row.blob_uri)]));
+      const tempBlobUri = blobUriByHash.get(tempArtifact.content_sha256);
+      const orphanBlobUri = blobUriByHash.get(orphanReusable.content_sha256);
+      const knowledgeBlobUri = blobUriByHash.get(knowledgeObj.hash);
+      assert.ok(tempBlobUri);
+      assert.ok(orphanBlobUri);
+      assert.ok(knowledgeBlobUri);
+      assert.equal(await store.exists(tempBlobUri), true);
+      assert.equal(await store.exists(orphanBlobUri), true);
+      assert.equal(await store.exists(knowledgeBlobUri), true);
 
       const gcRes = await blobGcModule.reclaimOrphanSharedAssetBlobs({ db: sql, store });
       assert.equal(gcRes.abortedDueToUnresolvedRoots, false);
       assert.ok(gcRes.deletedHashes.includes(tempArtifact.content_sha256));
       assert.ok(gcRes.deletedHashes.includes(orphanReusable.content_sha256));
       assert.equal(gcRes.deletedHashes.includes(knowledgeObj.hash), false);
-      assert.equal(await store.exists(blobStoreModule.sharedAssetBlobUri(tempArtifact.content_sha256)), false);
-      assert.equal(await store.exists(blobStoreModule.sharedAssetBlobUri(orphanReusable.content_sha256)), false);
-      assert.equal(await store.exists(blobStoreModule.sharedAssetBlobUri(knowledgeObj.hash)), true);
+      assert.equal(await store.exists(tempBlobUri), false);
+      assert.equal(await store.exists(orphanBlobUri), false);
+      assert.equal(await store.exists(knowledgeBlobUri), true);
 
       // 并发上传复用竞态：在 onBeforeVerifyCandidate 窗口内新插入 shared_asset_uploads 指向候选 hash
       const raceObj = await knowledgeBlobsModule.writeKnowledgeBlob(sql, { title: "race-protected" });
