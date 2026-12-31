@@ -81,3 +81,20 @@ test("twenty references use bounded batches and one shared budget; partial reads
     assert.equal(Object.keys(partial.observed).length, 8); assert.equal(limited.bytes, 0);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test("deterministic-verify and cas URIs are denied by default and require matching digest allowlist", async () => {
+  const sha = "a".repeat(64);
+  const otherSha = "b".repeat(64);
+  const casRef = { uri: `cas://sha256/${sha}`, sha256: sha };
+  const detRef = { uri: `deterministic-verify/sha256/${sha}`, sha256: sha };
+  const check = (refs: unknown, allow?: ReadonlySet<string>) =>
+    inspectFactRetainedEvidence("job", "attempt", refs, criterionEvidenceBudget(), "/not-used",
+      allow ? { allowPlatformVerifierCasDigests: allow } : undefined);
+
+  assert.equal((await check([casRef])).reason, "evidence_scope_mismatch");
+  assert.equal((await check([detRef])).reason, "evidence_scope_mismatch");
+  assert.equal((await check([casRef], new Set([otherSha]))).reason, "evidence_scope_mismatch");
+  assert.equal((await check([{ uri: `cas://sha256/${sha}`, sha256: otherSha }], new Set([sha]))).reason, "evidence_scope_mismatch");
+  assert.equal((await check([{ uri: `deterministic-verify/sha256/${sha}`, sha256: otherSha }], new Set([sha]))).reason, "evidence_scope_mismatch");
+  assert.equal((await check([{ uri: "deterministic-verify/sha256/not-a-digest", sha256: sha }], new Set([sha]))).reason, "evidence_scope_mismatch");
+});

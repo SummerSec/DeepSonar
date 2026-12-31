@@ -547,3 +547,62 @@ test("allow_egress=true 透传 egress 与 trafficAudit、destroy 失败保留 sa
   assert.ok(saRes.error_codes.includes("executor_unavailable"));
   assert.equal(provisionedInputs.length, 1, "只读卷回落不得调用 runner.provision");
 });
+
+test("workdir 逃逸出 /workspace 时在 beforeProvision 与 runner.provision 之前拒绝", async () => {
+  let provisionCalls = 0;
+  let beforeProvisionCalls = 0;
+  const runner: SandboxRunner = {
+    async provision(input: ProvisionInput) {
+      provisionCalls += 1;
+      return { sandboxId: `sb-never-${input.jobId}` };
+    },
+    async cancelProvision() {},
+    async destroy() {},
+    async isAlive() {
+      return false;
+    },
+    async openTerminal() {
+      throw new Error("unsupported");
+    },
+    hostOf() {
+      throw new Error("hostOf must not be called");
+    },
+    async ensureHost() {
+      throw new Error("ensureHost must not be called");
+    },
+    async listResources() {
+      return [];
+    },
+    async destroyResource() {},
+  };
+  const exec = createSandboxManagedDeterministicExecutor({ runner });
+  const baseSpec = makeSpec();
+  const res = await exec.execute({
+    spec: {
+      ...baseSpec,
+      replay_command: {
+        ...baseSpec.replay_command,
+        workdir: "../../etc",
+      },
+    },
+    findingId: FINDING_ID,
+    verifierJobId: VERIFIER_JOB_ID,
+    context: {
+      verifyJobId: VERIFY_JOB_ID,
+      attemptId: ATTEMPT_ID,
+      runtimeImageRef: IMAGE_REF,
+      runtimeImageKey: "deepsonar-base",
+      allowEgress: false,
+      authorizationVerified: true,
+      sandboxLimits: VALID_LIMITS,
+      beforeProvision: async () => {
+        beforeProvisionCalls += 1;
+        return true;
+      },
+    },
+  });
+  assert.equal(provisionCalls, 0, "workdir 逃逸不得调用 runner.provision");
+  assert.equal(beforeProvisionCalls, 0, "workdir 逃逸不得调用 beforeProvision");
+  assert.equal(res.attack.exit_code, 126);
+  assert.match(res.attack.stderr, /workdir 逃逸出 \/workspace/);
+});

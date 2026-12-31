@@ -30,16 +30,22 @@ export async function inspectFactRetainedEvidence(jobId: string, attemptId: stri
     const casMatch = CAS_SHA256_URI_RE.exec(uri);
     if (uri.startsWith("deterministic-verify/") || casMatch) {
       const allowed = options?.allowPlatformVerifierCasDigests;
-      const digestFromUri = casMatch ? casMatch[1]!.toLowerCase() : normalizedSha;
-      if (!allowed || !allowed.has(digestFromUri)) {
+      let blobKey: string;
+      let uriDigest: string;
+      try {
+        if (casMatch) {
+          uriDigest = casMatch[1]!.toLowerCase();
+          blobKey = deterministicVerifyBlobUri(uriDigest);
+        } else {
+          blobKey = assertDeterministicVerifyBlobUri(uri);
+          const match = /([a-fA-F0-9]{64})$/.exec(blobKey);
+          if (!match) return fail("evidence_scope_mismatch");
+          uriDigest = match[1]!.toLowerCase();
+        }
+      } catch {
         return fail("evidence_scope_mismatch");
       }
-      let blobKey: string;
-      try {
-        blobKey = casMatch
-          ? deterministicVerifyBlobUri(digestFromUri)
-          : assertDeterministicVerifyBlobUri(uri);
-      } catch {
+      if (!allowed || !allowed.has(uriDigest) || uriDigest !== normalizedSha) {
         return fail("evidence_scope_mismatch");
       }
       if (paths.has(blobKey)) return fail("evidence_ref_duplicate");
