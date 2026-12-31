@@ -8,7 +8,7 @@ const databaseUrl = process.env.TEST_DATABASE_URL?.trim();
 if (!databaseUrl) {
   test("strong relations require isolated PostgreSQL", { skip: "TEST_DATABASE_URL is not set" }, () => {});
 } else {
-  test("source registry, mapping CAS, current-source invalidation, HTTP scope, and canvas limits", async () => {
+  test("source registry, mapping CAS, current-source invalidation, HTTP scope, and canvas limits", async (t) => {
     const adminUrl = new URL(databaseUrl);
     adminUrl.pathname = "/postgres";
     adminUrl.search = "";
@@ -163,6 +163,91 @@ if (!databaseUrl) {
       assert.deepEqual(new Set(page.items.map((item) => item.kind)), new Set(["same_problem", "same_root_cause_different_instance"]));
       assert.ok(page.items.every((item) => item.finding_id !== foreign));
       assert.deepEqual((await store.readStrongRelationPage(sameProblem, undefined, sql, project))?.items, []);
+
+      await t.test("#2044：混合来源只换一代，后台回收旧候选与强关系", async (t) => {
+        const candidates = await import("./candidate-store.js");
+        const features = await import("./store.js");
+        const { startFindingFeatureWorker } = await import("./worker.js");
+        const runBatches = async () => {
+          await features.processFeatureBatch(sql);
+          await candidates.processCandidateBatch(sql);
+          await store.processStrongRelationBatch(sql);
+        };
+        const generations = async () => (await sql`SELECT c.generation AS candidate, r.generation AS relation,
+          c.active_generation AS active_candidate, r.active_generation AS active_relation,
+          c.next_run_at AS candidate_due, r.next_run_at AS relation_due, f.next_run_at AS feature_due
+          FROM project_finding_candidate_work c JOIN project_finding_relation_work r USING (project_id)
+          JOIN project_finding_feature_work f USING (project_id) WHERE c.project_id=${project}`)[0];
+        // 让两个项目都完成首轮，已有强关系和词法候选作为回收对照。
+        await runBatches();
+        await runBatches();
+        const before = await generations();
+        const orphanJob = randomUUID(), validJob = randomUUID(), foreignArtifact = randomUUID(), validArtifact = randomUUID();
+        const orphan = randomUUID(), invalid = randomUUID(), wrongJob = randomUUID(), valid = randomUUID();
+        await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json) VALUES
+          (${orphanJob},${project},NULL,'audit','succeeded','{}'),
+          (${validJob},${project},${canvas},'audit','succeeded','{}')`;
+        await sql`INSERT INTO artifacts(id,project_id,canvas_id,job_id,artifact_key,kind,source_operation)
+          VALUES (${foreignArtifact},${foreignProject},${foreignCanvas},${jobs[3]},'foreign','security.finding','emit_finding'),
+                 (${validArtifact},${project},${canvas},${validJob},'local','security.finding','emit_finding')`;
+        await sql`INSERT INTO findings(id,project_id,job_id,artifact_id,fingerprint,title,summary) VALUES
+          (${orphan},${project},${orphanJob},NULL,'no-canvas','无画布','first declaration'),
+          (${invalid},${project},${jobs[0]},${foreignArtifact},'foreign-artifact','跨项目','first declaration'),
+          (${wrongJob},${project},${jobs[1]},${validArtifact},'wrong-job','同项目但任务不符','first declaration'),
+          (${valid},${project},${validJob},${validArtifact},'valid','正常','first declaration')`;
+        await runBatches();
+        const building = await generations();
+        assert.notEqual(building.candidate, before.candidate);
+        assert.notEqual(building.relation, before.relation);
+        assert.equal(building.active_candidate, before.candidate);
+        assert.equal(building.active_relation, before.relation);
+        await runBatches();
+        const published = await generations();
+        assert.equal(published.active_candidate, building.candidate);
+        assert.equal(published.active_relation, building.relation);
+        for (let i = 0; i < 3; i++) {
+          await sql.begin(candidates.scanCandidateProjects);
+          await sql.begin(store.scanRelationProjects);
+          await sql.begin(features.scanFeatureProjects);
+          assert.deepEqual(await generations(), published, "扫描不得提前唤醒已发布的项目");
+          await runBatches();
+          assert.deepEqual(await generations(), published, "批处理不得重新分配代或空转刷新");
+        }
+        const counts = async () => (await sql`SELECT
+          (SELECT count(*)::int FROM project_finding_candidate_edges WHERE project_id=${project} AND generation=${before.candidate}) AS edges,
+          (SELECT count(*)::int FROM project_finding_candidate_sources WHERE project_id=${project} AND generation=${before.candidate}) AS candidates,
+          (SELECT count(*)::int FROM project_finding_relations WHERE project_id=${project} AND generation=${before.relation}) AS relations,
+          (SELECT count(*)::int FROM project_finding_relation_sources WHERE project_id=${project} AND generation=${before.relation}) AS sources`)[0];
+        const old = await counts();
+        assert.ok(Object.values(old).every((n) => Number(n) > 0));
+        await store.requestStrongRelationRebuild(foreignProject, sql);
+        await store.processStrongRelationBatch(sql);
+        // 锁住旧候选边，确认该批超时后，同项目的强关系和其他项目仍能回收。
+        await sql.begin(async (tx) => {
+          await tx`SELECT 1 FROM project_finding_candidate_edges WHERE project_id=${project} AND generation=${before.candidate} FOR UPDATE`;
+          const stop = startFindingFeatureWorker({ idleDelayMs: 10 });
+          try {
+            await t.waitFor(async () => {
+              assert.deepEqual(await counts(), { ...old, relations: 0, sources: 0 });
+              assert.equal((await sql`SELECT 1 FROM project_finding_relation_sources WHERE project_id=${foreignProject}`).length, 1);
+            }, { timeout: 5000 });
+          } finally { stop(); }
+        });
+        const stop = startFindingFeatureWorker({ idleDelayMs: 10 });
+        try {
+          await t.waitFor(async () => assert.deepEqual(await counts(), { edges: 0, candidates: 0, relations: 0, sources: 0 }), { timeout: 5000 });
+        } finally { stop(); }
+        assert.deepEqual(await generations(), published);
+        const expected = [sameProblem, differentInstance, thirdInstance, valid];
+        const subjects = await sql`SELECT finding_id FROM project_finding_candidate_sources WHERE project_id=${project}`;
+        assert.deepEqual(subjects.map((row) => row.finding_id).sort(), expected.sort());
+        const extracted = await sql`SELECT finding_id FROM project_finding_features WHERE project_id=${project}`;
+        assert.deepEqual(extracted.map((row) => row.finding_id).sort(), expected);
+        const relations = await sql`SELECT finding_id FROM project_finding_relation_sources WHERE project_id=${project}`;
+        assert.deepEqual(relations.map((row) => row.finding_id).sort(), [...expected, invalid, wrongJob].sort(), "强关系只校验 Job 和画布归属");
+        assert.ok((await sql`SELECT 1 FROM project_finding_candidate_edges WHERE project_id=${project} AND generation=${published.candidate}`).length > 0);
+        assert.deepEqual((await store.readStrongRelationPage(sameProblem, undefined, sql, project, true))?.items, page.items);
+      });
 
       const sameAssetSourceId = sourceIds.get(`${sameProblem}:asset`)!;
       const [storedSource] = await sql`SELECT r.content_sha256, s.current_revision, s.revoked_at

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import postgres from 'postgres';
 
 const testUrl=process.env.TEST_DATABASE_URL;
-test('durable candidate generations, bounded pages, invalidation, recovery and management authorization', {skip:!testUrl},async()=>{
+test('durable candidate generations, bounded pages, invalidation, recovery and management authorization', {skip:!testUrl},async(t)=>{
   const adminUrl=new URL(testUrl!);adminUrl.pathname='/postgres';
   const admin=postgres(adminUrl.toString(),{max:1}),name=`candidate_fixture_${randomUUID().replaceAll('-','')}`;
   const target=new URL(adminUrl);target.pathname=`/${name}`;
@@ -203,6 +203,26 @@ test('durable candidate generations, bounded pages, invalidation, recovery and m
     assert.ok((await quietSeconds())<=0,'source drift must wake the pending work');
     await store.processCandidateBatch(sql);
     assert.notEqual((await work()).generation,publishedWork.generation,'drift triggers exactly one new generation');
+    await t.test('#2044：积压超过一批时，后台回收保留活动代和构建代的所有行', async (t) => {
+      const { startFindingFeatureWorker } = await import('./worker.js');
+      const current = await work();
+      const inventory = async () => Array.from(await sql`SELECT generation, count(*)::int AS rows FROM (
+        SELECT generation FROM project_finding_candidate_edges WHERE project_id=${project}
+        UNION ALL SELECT generation FROM project_finding_candidate_sources WHERE project_id=${project}
+      ) AS derived GROUP BY generation ORDER BY generation`);
+      const initial = await inventory();
+      const keep = initial.filter(row => [current.active_generation, current.generation].includes(row.generation));
+      assert.equal(keep.length, 2);
+      assert.ok(initial.filter(row => !keep.includes(row)).reduce((sum, row) => sum + row.rows, 0) > 500);
+      await sql`UPDATE project_finding_candidate_work SET next_run_at=now()+interval '1 hour' WHERE project_id=${project}`;
+      const stop = startFindingFeatureWorker({ idleDelayMs: 10 });
+      try {
+        await t.waitFor(async () => assert.deepEqual(await inventory(), keep), { timeout: 5000 });
+      } finally {
+        stop();
+        await sql`UPDATE project_finding_candidate_work SET next_run_at=now() WHERE project_id=${project}`;
+      }
+    });
     await finish();
     assert.ok((await quietSeconds())>6*24*3600,'after the rebuild the work sleeps again: no 30s loop');
   }finally{await appClose?.();await close?.();await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);await admin.end({timeout:5});}

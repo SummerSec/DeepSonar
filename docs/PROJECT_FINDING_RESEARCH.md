@@ -2,7 +2,7 @@
 
 > 状态：**C and D lexical/persistent candidates and the agreed #819 identity/relation/schema67 quality engineering slice are merged via #831 and accepted at fdb55a01 in Actions; #819 is closed only within that scope. Independent quality, current certificates/promotion and public strong suggestions remain deferred and not delivered.**
 > 收口（2026-10-31）：**#770 按已交付切片关闭**，强关系（同问题 / 同根因不同实例）由 [#819](https://github.com/SummerSec/DeepSonar/issues/819) 独立实现。生产执行按 AGENTS.md「验收边界」豁免，但不覆盖本文「强关系验收最小外部输入」与各未验证项。
-> 同步日期：2026-11-01
+> 同步日期：2026-12-31
 > **v0.6.3 本轮范围（2026-11-01）**：独立质量验证、人工标注与家族/资产分离调参/留出，以及后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系建议均暂缓，不阻塞本轮 PR 合并、工程 issue 收口或发布。已实现工程及现有测试/权限/CAS/发布抑制边界保留；只认最终 SHA 的现有 GitHub Actions 适用检查实际全绿，全部测试/构建/typecheck 仅在 Actions 执行。质量仍 `unknown` / `not_evaluated`、强关系 `published=false`；历史质量前置要求不表示本轮追加卡点。完整口径见[本轮评估范围](<PROJECT_FINDING_EVALUATION.md>)。
 
 此处依赖 #770 A 的独立 Job 来源身份，独立于 B 的项目查询增强。原 Finding、Artifact、Verify、人工处置和任务内 Research 都不由本投影改写。没有项目 Canvas、项目 Hub、模型调用、Job 跨任务接口或自动处置。
@@ -29,7 +29,9 @@
 
 Scheduler 现有维护 gate 注册/停止 worker；事务持有维护行共享锁并校验 runtime 身份。没有进程内通知依赖或外部效果。批次与检查点原子提交，进程中断回滚后从持久游标重试；running 是事务内状态，对外通常看到 pending，不能推断模型正在工作。
 
-相同输入摘要不重复写特征、不刷新 processed_at。完整扫描成功后原子切换活动 generation，并在 30 秒后开始下一轮有界扫描以补偿漏通知。内部 `requestFeatureRebuild` 创建新代、清零失败预算，不暴露新的用户写 API；运维命令 `pnpm finding-features:rebuild -- --project-id <UUID>` 必须提供显式 DATABASE_URL，并复查维护身份、schema 和项目。
+相同输入摘要不重复写特征、不刷新 processed_at。完整扫描成功后原子切换活动 generation。特征、候选与强关系仅在有效来源数量偏离活动代检查点数时提前唤醒已完成的项目，另保留定期刷新以覆盖数量不变的内容变化。内部 `requestFeatureRebuild` 创建新代、清零失败预算，不暴露新的用户写 API；运维命令 `pnpm finding-features:rebuild -- --project-id <UUID>` 必须提供显式 DATABASE_URL，并复查维护身份、schema 和项目。
+
+[来源筛选](../apps/scheduler/src/domains/project-finding-research/source-sql.ts)同时用于计数和加载。三条队列只接受同项目的 Job 和 Canvas。特征与词法候选还要求非空 Artifact 引用匹配项目、Job 和 Canvas。强关系只将 Artifact ID 计入 Finding 指纹，不读取 Artifact；身份缺失或历史截断仍记来源检查点。
 
 规则版本变更也创建新代，回滚版本不直接复活旧代。旧提取器的 failed 工作由每次最多 25 项目的持久注册扫描恢复，不在执行队列选择条件中加入跨版本 OR；执行队列只读非 failed 的到期工作，以匹配既有部分索引。
 
@@ -171,7 +173,7 @@ Node整段探针（含建库/数据填充）的maxRSS为153,532KiB，用户/系�
 
 ## 持久词法候选与代际失效（#770 D 后续切片）
 
-schema65 新增 candidate_scan/work/sources/edges 四张派生表。注册扫描每次最多25项目，项目 work 行锁串行化 worker、重建和清理；每批最多5个来源，每个来源只排名项目最前128条来源窗口，最多选择25个跨 Job 候选。它没有权威分区，UUID 前窗口偏置明确存在，不是全项目 top-K；每批来源扫描检查点原子提交，完整项目扫描完成才切换活动代，30秒后可以开始下一代。双端 UUID canonical 排序及项目/代/双端主键消除反向重复，双端完整来源摘要、声明摘要和规则版本保留计算依据。只持久化 `similar` / `insufficient_information`，不输出同问题、同根因、传递分组或自动处置。
+schema65 新增 candidate_scan/work/sources/edges 四张派生表。注册扫描每次最多25项目，项目 work 行锁串行化 worker、重建和清理；每批最多5个来源，每个来源只排名项目最前128条来源窗口，最多选择25个跨 Job 候选。它没有权威分区，UUID 前窗口偏置明确存在，不是全项目 top-K；每批来源扫描检查点原子提交，完整项目扫描完成才切换活动代。双端 UUID canonical 排序及项目/代/双端主键消除反向重复，双端完整来源摘要、声明摘要和规则版本保留计算依据。只持久化 `similar` / `insufficient_information`，不输出同问题、同根因、传递分组或自动处置。
 
 候选使用现有 Finding 与同项目 Job/Canvas 链、Artifact/Evidence 元数据来源协议。保存前对端点加共享锁并重查摘要；旧 worker 不能越过 work 行锁覆盖新代。每条 SQL 超时3秒，失败最多3次、间隔30秒；相同规则的失败预算不会自动重置。维护 gate 停止时批次回滚；版本更新由有界项目注册扫描恢复。Evidence 元数据超过128条明确失败，不能将截断来源当作完整来源。完整声明及内部输入摘要仍读取原文，行数限制和传输裁剪不是严格字节资源上限，也不是整批执行时限。
 
@@ -179,9 +181,11 @@ schema65 新增 candidate_scan/work/sources/edges 四张派生表。注册扫描
 
 来源进度的128/25只描述主体自己的候选窗口；反向端点也可能发现该主体，故可见关系总量可以超过25。未召回不等于明确不同。冷文件字节、共享资产与外部 URI 的权威有效性未接入，此账本只使用声明文本作为匹配理由，不升级为证据支持。
 
-运维 `pnpm finding-candidates:rebuild -- --project-id <UUID>` 要求显式 DATABASE_URL、当前 schema 与维护身份。`--prune-inactive` 在同一 work 锁下保留活动代/构建代，每次合计删除最多500条边及来源进度；旧代保留需运维按需重复清理，目前没有自动保留期策略。新代完整扫描期间继续返回旧活动代中仍有效的边。单100k项目以每批5条、每轮至少2秒等待计算，仅等待下界约11.1小时，另有特征批次、候选计算、多项目竞争和重试；不承诺低延迟全项目重算。
+[后台 worker](../apps/scheduler/src/domains/project-finding-research/worker.ts) 独立轮转项目，按主键范围查找非活动、非构建代。候选和强关系各按项目分事务回收旧边与来源检查点，每批各最多 500 行（2026-12-31 核对）。清理时复核维护身份，在 work 行锁下重新确认活动代与构建代。单批失败留待下轮，不回滚发布、不消耗重建重试次数。重启后从头轮转，已有积压也能回收。新代扫描期间继续返回旧活动代中仍有效的边。
 
-验证入口：`pnpm ci:integration:finding-research` 包含真实 PostgreSQL 并发锁竞争、停止/回滚、三次重试、来源与证据失效、游标、撤权、CLI 与处置不变；`pnpm ci:unit:finding-candidates-web` 使用真实 React/DOM 验证状态、分页、失败清空和迟到请求。[真实 v64→65 夹具](../apps/scheduler/src/schema-rebuild-candidate-fixture.ts) 从固定提交 `6a8ab4ad777df0c727b82b34834f43c99fbd7843` 获取没有候选表的完整旧 baseline，执行备份/严格恢复与重建，保留来源和 C 特征，再删除派生候选验证新代可重建。它不替代已有真实 v63 和 A 的 v62 回归。
+运维 `pnpm finding-candidates:rebuild -- --project-id <UUID>` 要求显式 DATABASE_URL、当前 schema 与维护身份。`--prune-inactive` 可单独执行一批候选回收。后台有待算来源时连续处理，空闲才退避，不承诺低延迟全项目重算。
+
+验证入口：`pnpm ci:integration:finding-research` 包含真实 PostgreSQL 混合来源多轮收敛、旧代自动回收、活动代与构建代保护、并发锁竞争、停止/回滚、三次重试、来源与证据失效、游标、撤权、CLI 与处置不变；`pnpm ci:unit:finding-candidates-web` 使用真实 React/DOM 验证状态、分页、失败清空和迟到请求。[真实 v64→65 夹具](../apps/scheduler/src/schema-rebuild-candidate-fixture.ts) 从固定提交 `6a8ab4ad777df0c727b82b34834f43c99fbd7843` 获取没有候选表的完整旧 baseline，执行备份/严格恢复与重建，保留来源和 C 特征，再删除派生候选验证新代可重建。它不替代已有真实 v63 和 A 的 v62 回归。
 
 ## 持久候选工程探针（2026-10-30）
 
