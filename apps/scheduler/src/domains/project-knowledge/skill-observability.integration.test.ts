@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import Fastify from "fastify";
+import { RecordKnowledgeFeedbackPayload } from "@deepsonar/shared-types";
 import type { Actor } from "../../auth.js";
+import { feedbackValue } from "./feedback.js";
 import {
   readAuthorizedJobSkillObservability,
   readJobSkillObservability,
@@ -74,12 +76,17 @@ test("GET /projects/:id/skill-observability separates catalog scopes, denominato
       VALUES(${foreignVersionId}, ${foreign.projectId}, ${foreignItemId}, 1, ${foreignBlobSha}, 'human', 'fixture', '[]'::jsonb, ${foreignBlobSha})`;
     await db`UPDATE project_knowledge_items SET status = 'active', active_version_id = ${foreignVersionId} WHERE id = ${foreignItemId}`;
 
+    const feedback = feedbackValue(RecordKnowledgeFeedbackPayload.parse({
+      usage_ref: randomUUID(), outcome: "failure", adopted: true, next_action: "revise",
+      evidence_refs: [{ kind: "fact", ref: randomUUID(), content_hash: HASH }],
+      reason: "采用本版本后未达到预期效果",
+    }));
     // 写入 1 条 Memory 使用记录 + 同一业务 Skill 在两次 attempt 的记录（无请求级审计，仅测跨执行去重）+ 1 条 foreign 专属记录。
     await db`INSERT INTO project_knowledge_usages(project_id, job_id, attempt_id, selector, content_sha256, feedback_json)
       VALUES
         (${pulled.projectId}, ${pulled.jobId}, ${pulled.attemptId}, 'project-memory:auth', ${HASH}, NULL),
         (${pulled.projectId}, ${pulled.jobId}, ${pulled.attemptId}, 'official:sqli', ${HASH}, NULL),
-        (${pulled.projectId}, ${pulled.jobId}, ${secondAttempt}, 'official:sqli', ${HASH}, ${db.json({ outcome: "success", adopted: true } as never)}),
+        (${pulled.projectId}, ${pulled.jobId}, ${secondAttempt}, 'official:sqli', ${HASH}, ${db.json(feedback)}),
         (${foreign.projectId}, ${foreign.jobId}, ${foreign.attemptId}, ${foreignSkillSelector}, ${foreignBlobSha}, NULL)`;
 
     // 仅给 noMatch 写入 query_no_match 审计证据；给 pulled 写入内置说明读取 3 次。
@@ -125,6 +132,9 @@ test("GET /projects/:id/skill-observability separates catalog scopes, denominato
       assert.equal(body.usage_counts.business_skill_feedback_recorded, 1);
       assert.equal(body.usage_counts.business_skill_feedback_unknown, 1);
       assert.equal(body.usage_counts.business_skill_adopted_confirmed, 1);
+      assert.equal(body.funnel.unhelpful_jobs, 1);
+      assert.equal(body.skill_items[0].feedback_unhelpful_count, 1);
+      assert.equal(body.skill_items[0].optimization_signal, "unhelpful_feedback");
       assert.equal(body.stage_breakdown.query_no_match_jobs, 1);
       assert.equal(body.stage_breakdown.pull_denied_jobs, "unknown");
       assert.equal(body.stage_breakdown.evidence_insufficient_jobs, 0);
@@ -187,6 +197,9 @@ test("GET /projects/:id/skill-observability separates catalog scopes, denominato
       assert.equal(scopedBody.job_counts.total_jobs, 3);
       assert.equal(scopedBody.project_summaries.length, 1);
       assert.equal(scopedBody.project_summaries[0].project_id, pulled.projectId);
+      assert.equal(scopedBody.project_summaries[0].unhelpful_count, 1);
+      assert.equal(scopedBody.funnel.unhelpful_jobs, 1);
+      assert.equal(scopedBody.skill_items[0].optimization_signal, "unhelpful_feedback");
       assert.equal(scopedBody.stage_breakdown.pull_denied_jobs, "unknown");
       assert.equal(
         scopedBody.skill_items.some(

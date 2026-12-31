@@ -72,7 +72,7 @@ export async function validateFeedbackUsage(db: KnowledgeDb, actor: KnowledgeAct
   if (assignment) return reject("KNOWLEDGE_SCOPE_DENIED", "Governance Job cannot create a feedback root chain");
 }
 
-const feedbackValue = (input: RecordKnowledgeFeedbackPayload) => ({ outcome: input.outcome, evidence_refs: input.evidence_refs,
+export const feedbackValue = (input: RecordKnowledgeFeedbackPayload) => ({ outcome: input.outcome, evidence_refs: input.evidence_refs,
   next_action: input.next_action, reason: input.reason,
   ...(input.adopted === undefined ? {} : { adopted: input.adopted }),
   // #1321：记录「这条反馈是什么时候写的」。读取时间（usages.created_at）不是反馈时间，
