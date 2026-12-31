@@ -1,16 +1,93 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
-import type { SandboxLimits } from "@deepsonar/runtime-sandbox";
+import type {
+  RuntimeHost,
+  SandboxLimits,
+  SandboxRunner,
+} from "@deepsonar/runtime-sandbox";
+import type { BlobStore } from "./blob-store/index.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
+
+function createMemoryBlobStore(): BlobStore & { data: Map<string, Buffer> } {
+  const data = new Map<string, Buffer>();
+  return {
+    kind: "fs",
+    data,
+    async put(key, bytes) {
+      data.set(key, Buffer.from(bytes));
+    },
+    async get(key) {
+      const value = data.get(key);
+      if (!value) throw new Error(`blob not found: ${key}`);
+      return value;
+    },
+    async exists(key) {
+      return data.has(key);
+    },
+    async delete(key) {
+      return data.delete(key);
+    },
+    async materializeLocal(key) {
+      return `/virtual/${key}`;
+    },
+  };
+}
+
+function createTypedStubRunner(options: {
+  onProvision?: (jobId: string) => void;
+  onDestroy?: () => void;
+  runImpl: (command: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+}): SandboxRunner {
+  const host: RuntimeHost = {
+    async run(command) {
+      return options.runImpl(command);
+    },
+    async runAsync() {
+      throw new Error("unsupported in deterministic verify test");
+    },
+    async uploadFile() {},
+    async readWorkspaceFile() {
+      return Buffer.alloc(0);
+    },
+    async writeHumanInboxFile() {},
+  };
+  return {
+    async provision(input) {
+      options.onProvision?.(input.jobId);
+      const handle = { sandboxId: `sb-${input.jobId}` };
+      return handle;
+    },
+    async cancelProvision() {},
+    async destroy() {
+      options.onDestroy?.();
+    },
+    async isAlive() {
+      return true;
+    },
+    async openTerminal() {
+      throw new Error("unsupported in deterministic verify test");
+    },
+    hostOf() {
+      return host;
+    },
+    async ensureHost() {
+      return host;
+    },
+    async listResources() {
+      return [];
+    },
+    async destroyResource() {},
+  };
+}
 
 if (!testDatabaseUrl) {
   test("Deterministic verify PostgreSQL integration (set TEST_DATABASE_URL to run)", {
     skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
   }, () => {});
 } else {
-  test("确定性 PoC 验证器 PG 集成：落库 platform_verifier Job、Fact、tested_by 边并收口 verify_finding", async () => {
+  test("确定性 PoC 验证器 PG 集成：落库 platform_verifier Job、Fact、tested_by 边、CAS BlobStore 并收口 verify_finding", async () => {
     process.env.DATABASE_URL = testDatabaseUrl;
     process.env.AGENT_MODE = "fake";
 
@@ -35,32 +112,33 @@ if (!testDatabaseUrl) {
       noNewPrivileges: true,
     };
 
-    let canvasId: string | null = null;
     try {
       await sql`
         INSERT INTO projects (id, name, config_json)
         VALUES (${projectId}, 'det-verify-int', ${sql.json({ rules: { hubEnabled: false } })})`;
 
-      canvasId = await ensureCanvasForTask({
+      const canvasId = await ensureCanvasForTask({
         projectId,
         title: "det-verify-canvas",
         target: { goal: "verify deterministic executor integration" },
       });
 
-      const [findingNode] = await sql`
-        INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, body_json, status, verification_status)
-        VALUES (${canvasId}, ${originJobId}, 'finding', 'det-verify-finding', ${sql.json({})}, 'open', 'unverified')
-        RETURNING id`;
-
+      // canvas_nodes_canvas_job_fk 要求 originJobId 的 jobs 行先于 canvas_nodes 插入。
       await sql`
         INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
         VALUES (${originJobId}, ${projectId}, ${canvasId}, 'recon', 'succeeded', ${sql.json({})}, ${sql.json({})})`;
 
+      // canvas_nodes_fact_verification_status_check 要求 finding 节点 verification_status 为 NULL。
+      const [findingNode] = await sql`
+        INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, body_json, status, verification_status)
+        VALUES (${canvasId}, ${originJobId}, 'finding', 'det-verify-finding', ${sql.json({})}, 'open', NULL)
+        RETURNING id`;
+
       await sql`
-        INSERT INTO findings (id, project_id, canvas_id, job_id, node_id, title, severity, status, raw_json)
+        INSERT INTO findings (id, project_id, job_id, node_id, fingerprint, title, severity, raw_json)
         VALUES (
-          ${findingId}, ${projectId}, ${canvasId}, ${originJobId}, ${findingNode.id},
-          'det-verify-finding', 'medium', 'open',
+          ${findingId}, ${projectId}, ${originJobId}, ${findingNode.id},
+          ${`fp-${findingId}`}, 'det-verify-finding', 'medium',
           ${sql.json({ severity: "medium", verification_state: { subject_revision: "rev-int" } })}
         )`;
 
@@ -84,14 +162,20 @@ if (!testDatabaseUrl) {
       };
 
       const snapshot = {
-        allow_egress: false,
+        network_policy: { allow_egress: false },
         runtime_image: { image_key: "deepsonar-base", image_ref: imageRef },
         task_contract: {
           targets: ["https://target.example"],
           required_actions: ["read"],
           allowed_actions: ["read"],
         },
-        sandbox_limits: limits,
+        sandbox_limits: {
+          cpu: limits.cpu,
+          memoryMiB: limits.memoryMiB,
+          pidsLimit: limits.pidsLimit,
+          capDropAll: limits.capDropAll,
+          noNewPrivileges: limits.noNewPrivileges,
+        },
       };
 
       await sql`
@@ -100,61 +184,47 @@ if (!testDatabaseUrl) {
           ${verifyJobId}, ${projectId}, ${canvasId}, ${findingId},
           'verify_finding', 'claimed',
           ${sql.json({ deterministic_poc: spec })},
-          ${sql.json(snapshot as never)}
+          ${sql.json(snapshot)}
         )`;
 
       await sql`
-        INSERT INTO job_attempts (id, job_id, project_id, status)
-        VALUES (${attemptId}, ${verifyJobId}, ${projectId}, 'claiming')`;
+        INSERT INTO job_attempts (id, job_id, attempt_no, status, phase, state_json)
+        VALUES (
+          ${attemptId}, ${verifyJobId}, 1, 'active', 'preparing',
+          ${sql.json({
+            version: 1,
+            attempt_id: attemptId,
+            job_id: verifyJobId,
+            status: "active",
+            phase: "preparing",
+            cancel_requested: false,
+            sandbox_id: null,
+            session_id: null,
+            session_file: null,
+          })}
+        )`;
 
       const [jobRow] = await sql`SELECT * FROM jobs WHERE id = ${verifyJobId}`;
+      const blobStore = createMemoryBlobStore();
 
       let runCount = 0;
       let destroyed = 0;
-      const fakeRunner = {
-        async provision(input: { jobId: string }) {
-          return { sandboxId: `sb-${input.jobId}` };
-        },
-        async cancelProvision() {},
-        async destroy() {
+      const stubRunner = createTypedStubRunner({
+        onDestroy: () => {
           destroyed += 1;
         },
-        async isAlive() {
-          return true;
+        async runImpl() {
+          runCount += 1;
+          return runCount === 1
+            ? { exitCode: 0, stdout: "clean control", stderr: "" }
+            : { exitCode: 0, stdout: "MARKER_PG_INT_HIT", stderr: "" };
         },
-        async openTerminal() {
-          throw new Error("unsupported");
-        },
-        hostOf() {
-          return undefined;
-        },
-        async ensureHost() {
-          return {
-            async run() {
-              runCount += 1;
-              return runCount === 1
-                ? { exitCode: 0, stdout: "clean control", stderr: "" }
-                : { exitCode: 0, stdout: "MARKER_PG_INT_HIT", stderr: "" };
-            },
-            async runAsync() {
-              throw new Error("unsupported");
-            },
-            async uploadFile() {},
-            async readWorkspaceFile() {
-              return Buffer.alloc(0);
-            },
-            async writeHumanInboxFile() {},
-          };
-        },
-        async listResources() {
-          return [];
-        },
-        async destroyResource() {},
-      };
+      });
 
       registerProductionDeterministicVerifyExecutor({
         agentMode: "real",
-        runner: fakeRunner as never,
+        runner: stubRunner,
+        blobStore,
       });
 
       const result = await executeDeterministicVerifyJob(jobRow as Record<string, unknown>, attemptId);
@@ -164,6 +234,12 @@ if (!testDatabaseUrl) {
       assert.ok(result.verifierJobId);
       assert.ok(result.factNodeId);
       assert.equal(destroyed, 1);
+
+      const attackUri = result.fact?.artifact_refs[0]?.uri ?? "";
+      assert.match(attackUri, /^cas:\/\/sha256\/[0-9a-f]{64}$/);
+      const sha256 = attackUri.slice("cas://sha256/".length);
+      const storedBytes = await blobStore.get(`shared-assets/sha256/${sha256.slice(0, 2)}/${sha256}`);
+      assert.equal(createHash("sha256").update(storedBytes).digest("hex"), sha256);
 
       const [verifierJob] = await sql`SELECT type, status, parent_job_id FROM jobs WHERE id = ${result.verifierJobId}`;
       assert.equal(verifierJob?.type, "platform_verifier");

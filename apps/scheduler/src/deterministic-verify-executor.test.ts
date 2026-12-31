@@ -124,10 +124,7 @@ function makeJob(overrides?: Record<string, unknown>) {
 
 test("生产启动装配路径：index.ts 调用 registerProductionDeterministicVerifyExecutor", () => {
   const indexSource = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
-  assert.ok(
-    indexSource.includes("registerProductionDeterministicVerifyExecutor()"),
-    "apps/scheduler/src/index.ts 必须在启动装配路径调用 registerProductionDeterministicVerifyExecutor()",
-  );
+  assert.match(indexSource, /registerProductionDeterministicVerifyExecutor\(\{\s*runner\s*\}\);/);
 });
 
 test("执行器不可用时：全部 4 类不可回退错误均返回 blocked，普通合格规范才 fallback", async () => {

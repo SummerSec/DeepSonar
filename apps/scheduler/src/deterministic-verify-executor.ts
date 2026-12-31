@@ -13,12 +13,12 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { shellQuote, type RuntimeHost, type SandboxLimits, type SandboxRunner } from "@deepsonar/runtime-sandbox";
 import type { DeterministicReplayCommand, DeterministicRunObservation } from "@deepsonar/shared-types";
+import { getSharedAssetBlobStore, sharedAssetBlobUri, type BlobStore } from "./blob-store/index.js";
 import { config } from "./config.js";
 import type {
   ManagedDeterministicExecutionContext,
   ManagedDeterministicExecutor,
 } from "./deterministic-poc-verifier.js";
-import { runner as defaultRunner } from "./runtime.js";
 import { warnSwallowedError } from "./safe-error-log.js";
 import { setManagedDeterministicExecutor } from "./verify-deterministic.js";
 
@@ -44,9 +44,20 @@ function computeObservationSha256(input: {
     .digest("hex");
 }
 
+async function persistObservationBlob(
+  blobStore: BlobStore,
+  input: { exitCode: number; stdout: string; stderr: string },
+): Promise<{ sha256: string; artifactUri: string }> {
+  const bytes = Buffer.from(
+    JSON.stringify({ exit_code: input.exitCode, stdout: input.stdout, stderr: input.stderr }),
+    "utf8",
+  );
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  await blobStore.put(sharedAssetBlobUri(sha256), bytes, { contentType: "application/json" });
+  return { sha256, artifactUri: `cas://sha256/${sha256}` };
+}
+
 function buildEmptyDeniedObservation(input: {
-  verifierJobId: string;
-  label: "attack" | "control";
   runtimeDigest: string;
   reason: string;
 }): DeterministicRunObservation {
@@ -57,7 +68,7 @@ function buildEmptyDeniedObservation(input: {
     exit_code: 126,
     stdout,
     stderr,
-    artifact_uri: `evidence://deterministic-verify/${input.verifierJobId}/${input.label}.json`,
+    artifact_uri: `cas://sha256/${sha256}`,
     artifact_sha256: sha256,
     observed_sha256: sha256,
     authorization_verified: false,
@@ -103,10 +114,9 @@ function validateSandboxLimits(limits: SandboxLimits | undefined): { ok: true; l
 
 async function runOneCommand(
   host: RuntimeHost,
+  blobStore: BlobStore,
   command: DeterministicReplayCommand,
   input: {
-    verifierJobId: string;
-    label: "attack" | "control";
     runtimeDigest: string;
     authorizationVerified: boolean;
     defaultTimeoutSec: number;
@@ -115,8 +125,6 @@ async function runOneCommand(
   const safeWorkdir = resolveSafeWorkdir(command.workdir);
   if (!safeWorkdir.ok) {
     return buildEmptyDeniedObservation({
-      verifierJobId: input.verifierJobId,
-      label: input.label,
       runtimeDigest: input.runtimeDigest,
       reason: safeWorkdir.reason,
     });
@@ -131,7 +139,7 @@ async function runOneCommand(
   const durationMs = Math.max(0, Date.now() - startedAt);
   const stdout = clampStream(result.stdout ?? "");
   const stderr = clampStream(result.stderr ?? "");
-  const sha256 = computeObservationSha256({
+  const stored = await persistObservationBlob(blobStore, {
     exitCode: result.exitCode,
     stdout,
     stderr,
@@ -140,9 +148,9 @@ async function runOneCommand(
     exit_code: result.exitCode,
     stdout,
     stderr,
-    artifact_uri: `evidence://deterministic-verify/${input.verifierJobId}/${input.label}.json`,
-    artifact_sha256: sha256,
-    observed_sha256: sha256,
+    artifact_uri: stored.artifactUri,
+    artifact_sha256: stored.sha256,
+    observed_sha256: stored.sha256,
     authorization_verified: input.authorizationVerified,
     runtime_digest: input.runtimeDigest,
     duration_ms: durationMs,
@@ -151,6 +159,7 @@ async function runOneCommand(
 
 export interface SandboxDeterministicExecutorDeps {
   runner: SandboxRunner;
+  blobStore?: BlobStore;
   defaultTimeoutSec?: number;
 }
 
@@ -202,15 +211,11 @@ export function createSandboxManagedDeterministicExecutor(
       if (!checked.ok) {
         return {
           attack: buildEmptyDeniedObservation({
-            verifierJobId,
-            label: "attack",
             runtimeDigest: checked.runtimeDigest,
             reason: checked.reason,
           }),
           control: spec.control_baseline
             ? buildEmptyDeniedObservation({
-              verifierJobId,
-              label: "control",
               runtimeDigest: checked.runtimeDigest,
               reason: checked.reason,
             })
@@ -223,15 +228,11 @@ export function createSandboxManagedDeterministicExecutor(
       if (!checkedLimits.ok) {
         return {
           attack: buildEmptyDeniedObservation({
-            verifierJobId,
-            label: "attack",
             runtimeDigest: validContext.runtimeImageRef,
             reason: checkedLimits.reason,
           }),
           control: spec.control_baseline
             ? buildEmptyDeniedObservation({
-              verifierJobId,
-              label: "control",
               runtimeDigest: validContext.runtimeImageRef,
               reason: checkedLimits.reason,
             })
@@ -241,6 +242,7 @@ export function createSandboxManagedDeterministicExecutor(
 
       const sandboxJobId = validContext.verifyJobId?.trim() || verifierJobId;
       const attemptId = validContext.attemptId ?? `det-verify-${verifierJobId}`;
+      const blobStore = deps.blobStore ?? getSharedAssetBlobStore();
 
       const handle = await deps.runner.provision({
         jobId: sandboxJobId,
@@ -266,24 +268,26 @@ export function createSandboxManagedDeterministicExecutor(
         ...(validContext.expectedRuntimeManual !== undefined
           ? { expectedRuntimeManual: validContext.expectedRuntimeManual }
           : {}),
+        ...(validContext.trafficAudit ? { trafficAudit: validContext.trafficAudit } : {}),
+        ...(validContext.signal ? { signal: validContext.signal } : {}),
         limits: checkedLimits.limits,
       });
+
+      if (validContext.onProvisioned) {
+        await validContext.onProvisioned(handle);
+      }
 
       try {
         const host = await deps.runner.ensureHost(handle);
         // 先执行阴性对照组（control），再执行触发组（attack），避免攻击副作用污染对照基线。
         const control = spec.control_baseline
-          ? await runOneCommand(host, spec.control_baseline.replay_command, {
-            verifierJobId,
-            label: "control",
+          ? await runOneCommand(host, blobStore, spec.control_baseline.replay_command, {
             runtimeDigest: validContext.runtimeImageRef,
             authorizationVerified: validContext.authorizationVerified,
             defaultTimeoutSec,
           })
           : null;
-        const attack = await runOneCommand(host, spec.replay_command, {
-          verifierJobId,
-          label: "attack",
+        const attack = await runOneCommand(host, blobStore, spec.replay_command, {
           runtimeDigest: validContext.runtimeImageRef,
           authorizationVerified: validContext.authorizationVerified,
           defaultTimeoutSec,
@@ -293,6 +297,9 @@ export function createSandboxManagedDeterministicExecutor(
         await deps.runner.destroy(handle).catch((error) => {
           warnSwallowedError("deterministic-verify-executor", "destroy_sandbox", error);
         });
+        if (validContext.onDestroyed) {
+          await validContext.onDestroyed(handle);
+        }
       }
     },
   };
@@ -305,14 +312,19 @@ export function createSandboxManagedDeterministicExecutor(
 export function registerProductionDeterministicVerifyExecutor(options?: {
   agentMode?: string;
   runner?: SandboxRunner;
+  blobStore?: BlobStore;
 }): ManagedDeterministicExecutor | null {
   const mode = options?.agentMode ?? config.runtime.agentMode;
   if (mode !== "real") {
     setManagedDeterministicExecutor(null);
     return null;
   }
+  if (!options?.runner) {
+    throw new Error("registerProductionDeterministicVerifyExecutor requires options.runner when agentMode=real");
+  }
   const executor = createSandboxManagedDeterministicExecutor({
-    runner: options?.runner ?? defaultRunner,
+    runner: options.runner,
+    ...(options.blobStore ? { blobStore: options.blobStore } : {}),
   });
   setManagedDeterministicExecutor(executor);
   return executor;

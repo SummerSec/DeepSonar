@@ -39,10 +39,12 @@ import {
 } from "./deterministic-poc-verifier.js";
 import { updateAttemptResource } from "./domains/job-attempt/index.js";
 import { createSqlJobLifecycleApplication } from "./domains/job-lifecycle/application.js";
+import { frozenSnapshotAllowEgress } from "./domains/role-runtime-snapshot/sandbox-limits.js";
 import {
   targetAuthorizationRequired,
   targetAuthorizationSnapshot,
 } from "./domains/target-authorization/application.js";
+import { prepareAttemptTrafficAudit } from "./domains/traffic-audit/provision-hook.js";
 import { asJsonRecord, asJsonRecordOrNull } from "./json-record.js";
 import { isOfficialRuntimeImageKey } from "./runtime-images.js";
 import { textField } from "./verify-fact-gate.js";
@@ -69,6 +71,41 @@ export const NON_FALLBACK_DETERMINISTIC_VERIFY_ERROR_CODES = new Set<Determinist
   "target_scope_out_of_bounds",
   "authorization_not_verified",
 ]);
+
+function detectUnsupportedDeterministicOracleSubCapability(spec: {
+  expected_oracle: {
+    kind: string;
+    attack_status_code?: number;
+    control_status_code?: number;
+    stream?: string;
+  };
+  replay_command: { env_keys?: readonly string[] };
+  control_baseline?: { replay_command: { env_keys?: readonly string[] } } | null;
+}): string | null {
+  const oracle = spec.expected_oracle;
+  if (oracle.kind === "oast_receipt") {
+    return "当前托管确定性执行器尚未接入 OAST 回执采集，已回落常规验证";
+  }
+  if (
+    oracle.kind === "differential_response"
+    && (oracle.attack_status_code !== undefined || oracle.control_status_code !== undefined)
+  ) {
+    return "当前托管确定性执行器尚未采集 HTTP status_code，已回落常规验证";
+  }
+  if (
+    oracle.kind === "log_pattern"
+    && (oracle.stream === "logcat" || oracle.stream === "trace_file")
+  ) {
+    return `当前托管确定性执行器尚未支持 log_pattern 流 ${oracle.stream}，已回落常规验证`;
+  }
+  if (
+    (spec.replay_command.env_keys?.length ?? 0) > 0
+    || (spec.control_baseline?.replay_command.env_keys?.length ?? 0) > 0
+  ) {
+    return "当前托管确定性执行器尚未支持注入 replay_command.env_keys，已回落常规验证";
+  }
+  return null;
+}
 
 function rejectStatusForErrorCodes(errorCodes: readonly DeterministicVerifierErrorCode[]): "blocked" | "fallback" {
   return errorCodes.some((code) => NON_FALLBACK_DETERMINISTIC_VERIFY_ERROR_CODES.has(code))
@@ -520,6 +557,35 @@ export async function executeDeterministicVerifyJob(
   }
 
   const executor = deps?.executor !== undefined ? deps.executor : getManagedDeterministicExecutor();
+  if (deps?.executor === undefined) {
+    const unsupportedSubCapabilityReason = detectUnsupportedDeterministicOracleSubCapability(validated.spec);
+    if (unsupportedSubCapabilityReason) {
+      return {
+        settled: false,
+        status: "fallback",
+        outcome: "inconclusive",
+        findingId,
+        verifierJobId: null,
+        factNodeId: null,
+        error_codes: ["executor_unavailable"],
+        reasons: [unsupportedSubCapabilityReason],
+        evaluation: {
+          ok: false,
+          outcome: "inconclusive",
+          oracle_kind: validated.spec.expected_oracle.kind,
+          verified_attack_sha256: null,
+          verified_control_sha256: null,
+          differential_digest: null,
+          error_codes: ["executor_unavailable"],
+          reasons: [unsupportedSubCapabilityReason],
+          expected_summary: `oracle=${validated.spec.expected_oracle.kind}`,
+          actual_summary: "executor_unavailable",
+          attempted_refutation: [],
+        },
+        fact: null,
+      };
+    }
+  }
   if (!executor) {
     return {
       settled: false,
@@ -566,13 +632,25 @@ export async function executeDeterministicVerifyJob(
 
   const runtimeImageRef = textField(runtimeImage?.image_ref);
   const runtimeImageKey = textField(runtimeImage?.image_key) || textField(snapshot.runtime_image_key);
-  const allowEgress = snapshot.allow_egress === true;
+  const allowEgress = frozenSnapshotAllowEgress(snapshot) === true;
   const expectedContract = textField(runtimeImage?.contract_version) || undefined;
   const expectedToolsManifestSha256 = textField(runtimeImage?.tools_manifest_sha256) || undefined;
   const expectedRuntimeManual = runtimeImage?.manual as ProvisionInput["expectedRuntimeManual"];
   const provisionTimeoutSec = typeof runtimeKnobs?.provision_timeout_sec === "number"
     ? runtimeKnobs.provision_timeout_sec
     : undefined;
+  const canvasId = textField(job.canvas_id) || null;
+  const trafficAudit = allowEgress && projectId
+    ? await prepareAttemptTrafficAudit({
+      projectId,
+      canvasId,
+      jobId,
+      attemptId,
+      allowEgress,
+      agentRole: "verify_finding",
+    })
+    : undefined;
+  const abortController = new AbortController();
 
   const verified = await runManagedDeterministicVerification({
     nodeId: randomUUID(),
@@ -593,6 +671,24 @@ export async function executeDeterministicVerifyJob(
       ...(expectedToolsManifestSha256 ? { expectedToolsManifestSha256 } : {}),
       ...(runtimeImageKey ? { requireRuntimeManual: isOfficialRuntimeImageKey(runtimeImageKey) } : {}),
       ...(expectedRuntimeManual !== undefined ? { expectedRuntimeManual } : {}),
+      ...(trafficAudit ? { trafficAudit } : {}),
+      signal: abortController.signal,
+      onProvisioned: async (handle) => {
+        await updateAttemptResource(asSqlExecutor(sql), attemptId, {
+          sandboxId: handle.sandboxId,
+        }).catch(() => {});
+        await sql`
+          UPDATE jobs SET sandbox_id = ${handle.sandboxId}, updated_at = now() WHERE id = ${jobId}
+        `.catch(() => {});
+      },
+      onDestroyed: async () => {
+        await updateAttemptResource(asSqlExecutor(sql), attemptId, {
+          sandboxId: null,
+        }).catch(() => {});
+        await sql`
+          UPDATE jobs SET sandbox_id = NULL, updated_at = now() WHERE id = ${jobId}
+        `.catch(() => {});
+      },
     },
   });
 

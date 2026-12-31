@@ -14,7 +14,7 @@
  *    并兼容接入 `evaluateConfirmGate`（高危保持独立核验边界，中危可确定性复现洞支持快车道收口，不写死全局 L3 门槛）。
  */
 import { createHash } from "node:crypto";
-import type { ProvisionInput, SandboxLimits } from "@deepsonar/runtime-sandbox";
+import type { ProvisionInput, SandboxLimits, SandboxRunner, TrafficAuditProvisionConfig } from "@deepsonar/runtime-sandbox";
 import {
   DeterministicPocSpec,
   DeterministicRunObservation,
@@ -105,6 +105,10 @@ export interface ManagedDeterministicExecutionContext {
   expectedToolsManifestSha256?: string;
   requireRuntimeManual?: boolean;
   expectedRuntimeManual?: ProvisionInput["expectedRuntimeManual"];
+  trafficAudit?: TrafficAuditProvisionConfig;
+  signal?: AbortSignal;
+  onProvisioned?: (handle: Awaited<ReturnType<SandboxRunner["provision"]>>) => Promise<void> | void;
+  onDestroyed?: (handle: Awaited<ReturnType<SandboxRunner["provision"]>>) => Promise<void> | void;
   authorizationVerified: boolean;
 }
 
