@@ -726,6 +726,7 @@ if (!testDatabaseUrl) {
         ]);
       });
 
+      await sql`UPDATE jobs SET finding_id=NULL WHERE finding_id=${findingId}`;
       await sql`DELETE FROM findings WHERE id=${findingId}`;
       assert.equal((await sql`SELECT count(*)::int AS count FROM shared_assets WHERE finding_id=${findingId}`)[0].count, 0);
       assert.equal((await sql`SELECT count(*)::int AS count FROM shared_asset_versions WHERE id=${findingVersionId}`)[0].count, 0);

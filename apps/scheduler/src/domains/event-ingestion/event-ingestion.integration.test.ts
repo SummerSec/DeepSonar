@@ -32,16 +32,13 @@ if (!testDatabaseUrl) {
     const canvasId = `event-ingestion-${randomUUID()}`;
     const movedCanvasId = `event-ingestion-moved-${randomUUID()}`;
     const jobId = randomUUID();
-    const legacyJobId = randomUUID();
+    const progressJobId = randomUUID();
     const repointJobId = randomUUID();
     const factRepointJobId = randomUUID();
     const verificationJobId = randomUUID();
     const terminalVerifyJobId = randomUUID();
     const verificationFindingId = randomUUID();
-    const multiCanvasJobId = randomUUID();
-    const conflictingCanvasJobId = randomUUID();
     const reportOnlyJobId = randomUUID();
-    const reportConflictJobId = randomUUID();
     const foreignProjectId = randomUUID();
     const foreignCanvasId = `event-ingestion-foreign-${randomUUID()}`;
     const foreignOriginJobId = randomUUID();
@@ -94,17 +91,17 @@ if (!testDatabaseUrl) {
       INSERT INTO jobs (
         id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json
       ) VALUES (
-        ${legacyJobId}, ${projectId}, NULL, 'audit', 'running',
+        ${progressJobId}, ${projectId}, ${canvasId}, 'audit', 'running',
         ${sql.json({ agent_cli: "claude-code", credential_id: null, model: null })}, ${sql.json({})}
       )`;
     await sql`
       INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, status, body_json)
-      VALUES (${canvasId}, ${legacyJobId}, 'job', 'legacy job', 'running', ${sql.json({})})`;
+      VALUES (${canvasId}, ${progressJobId}, 'job', '进度节点', 'running', ${sql.json({})})`;
     await sql`
       INSERT INTO jobs (
         id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json
       ) VALUES (
-        ${repointJobId}, ${projectId}, NULL, 'audit', 'running',
+        ${repointJobId}, ${projectId}, ${canvasId}, 'audit', 'running',
         ${sql.json({ agent_cli: "claude-code", credential_id: null, model: null })}, ${sql.json({})}
       )`;
     const [repointNode] = await sql<{ id: string }[]>`
@@ -115,7 +112,7 @@ if (!testDatabaseUrl) {
       INSERT INTO jobs (
         id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json
       ) VALUES (
-        ${factRepointJobId}, ${projectId}, NULL, 'review', 'running',
+        ${factRepointJobId}, ${projectId}, ${canvasId}, 'review', 'running',
         ${sql.json({ agent_cli: "claude-code", credential_id: null, model: null })}, ${sql.json({})}
       )`;
     const [factRepointNode] = await sql<{ id: string }[]>`
@@ -152,44 +149,12 @@ if (!testDatabaseUrl) {
       INSERT INTO jobs (
         id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json
       ) VALUES (
-        ${multiCanvasJobId}, ${projectId}, NULL, 'audit', 'running',
+        ${reportOnlyJobId}, ${projectId}, ${canvasId}, 'audit', 'running',
         ${sql.json({ agent_cli: "claude-code", credential_id: null, model: null })}, ${sql.json({})}
       )`;
     await sql`
       INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, status, body_json)
-      VALUES
-        (${canvasId}, ${multiCanvasJobId}, 'job', 'multi canvas A', 'running', ${sql.json({})}),
-        (${movedCanvasId}, ${multiCanvasJobId}, 'intent', 'multi canvas B', 'pending', ${sql.json({})})`;
-    await sql`
-      INSERT INTO jobs (
-        id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json
-      ) VALUES (
-        ${conflictingCanvasJobId}, ${projectId}, ${canvasId}, 'audit', 'running',
-        ${sql.json({ agent_cli: "claude-code", credential_id: null, model: null })}, ${sql.json({})}
-      )`;
-    await sql`
-      INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, status, body_json)
-      VALUES (${movedCanvasId}, ${conflictingCanvasJobId}, 'job', 'conflicting canvas', 'running', ${sql.json({})})`;
-    await sql`
-      INSERT INTO jobs (
-        id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json
-      ) VALUES (
-        ${reportOnlyJobId}, ${projectId}, NULL, 'audit', 'running',
-        ${sql.json({ agent_cli: "claude-code", credential_id: null, model: null })}, ${sql.json({})}
-      )`;
-    await sql`
-      INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, status, body_json)
-      VALUES (${canvasId}, ${reportOnlyJobId}, 'report', 'legacy report-only node', 'running', ${sql.json({})})`;
-    await sql`
-      INSERT INTO jobs (
-        id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json
-      ) VALUES (
-        ${reportConflictJobId}, ${projectId}, ${canvasId}, 'audit', 'running',
-        ${sql.json({ agent_cli: "claude-code", credential_id: null, model: null })}, ${sql.json({})}
-      )`;
-    await sql`
-      INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, status, body_json)
-      VALUES (${movedCanvasId}, ${reportConflictJobId}, 'report', 'cross canvas report', 'running', ${sql.json({})})`;
+      VALUES (${canvasId}, ${reportOnlyJobId}, 'report', '单独的报告节点', 'running', ${sql.json({})})`;
 
     const marker = (tx: typeof sql, eventId: string) =>
       tx`UPDATE canvas_nodes
@@ -463,10 +428,7 @@ if (!testDatabaseUrl) {
       assert.equal(preflightJob?.status, "running", "accepted preflight must remain read-only");
       assert.equal(preflightEvent, undefined, "accepted preflight must not ingest the deferred event");
 
-      // Simulate a legacy node re-point between the read-only hint preflight
-      // and transaction start.  The first Canvas lock must fail closed during
-      // the in-transaction node recheck; the retry resolves and writes only
-      // the new Canvas.
+      // 预读后同时移动 Job 和节点，事务必须重查归属并只在新画布写入。
       const repointEventId = randomUUID();
       const repointApp = createEventIngestionApplication(sql, async (tx, _job, envelope) => {
         await tx`UPDATE canvas_nodes
@@ -478,7 +440,9 @@ if (!testDatabaseUrl) {
       sql.begin = (async (callback: unknown) => {
         if (!moved) {
           moved = true;
-          await sql`UPDATE canvas_nodes SET canvas_id = ${movedCanvasId} WHERE id = ${repointNode.id}`;
+          await sql`WITH moved AS (
+            UPDATE jobs SET canvas_id=${movedCanvasId} WHERE id=${repointJobId} RETURNING id,canvas_id
+          ) UPDATE canvas_nodes n SET canvas_id=moved.canvas_id FROM moved WHERE n.job_id=moved.id`;
         }
         return (originalBegin as unknown as (callback: unknown) => Promise<unknown>).call(sql, callback);
       }) as never;
@@ -515,7 +479,9 @@ if (!testDatabaseUrl) {
       sql.begin = (async (callback: unknown) => {
         if (!factMoved) {
           factMoved = true;
-          await sql`UPDATE canvas_nodes SET canvas_id = ${movedCanvasId} WHERE id = ${factRepointNode.id}`;
+          await sql`WITH moved AS (
+            UPDATE jobs SET canvas_id=${movedCanvasId} WHERE id=${factRepointJobId} RETURNING id,canvas_id
+          ) UPDATE canvas_nodes n SET canvas_id=moved.canvas_id FROM moved WHERE n.job_id=moved.id`;
         }
         return (factOriginalBegin as unknown as (callback: unknown) => Promise<unknown>).call(sql, callback);
       }) as never;
@@ -539,27 +505,25 @@ if (!testDatabaseUrl) {
       // Legacy Jobs can lack canvas_id while their job node still points at a
       // Canvas.  The ingress boundary must discover that Canvas before the Job
       // lock so the real core side effect cannot reintroduce reverse locking.
-      const legacyEventId = randomUUID();
-      const legacyResult = await ingestEvent(legacyJobId, {
+      const progressEventId = randomUUID();
+      const sameCanvasResult = await ingestEvent(progressJobId, {
         v: 1,
-        event_id: legacyEventId,
+        event_id: progressEventId,
         type: "progress",
-        payload: { message: "legacy canvas hint" },
+        payload: { message: "同画布进度" },
       });
-      assert.deepEqual(legacyResult, { deduped: false, seq: 1 });
-      const [legacyNode] = await sql<{ body_json: { last_progress?: { message?: string } } }[]>`
-        SELECT body_json FROM canvas_nodes WHERE job_id = ${legacyJobId} AND node_type = 'job'`;
-      assert.equal(legacyNode?.body_json.last_progress?.message, "legacy canvas hint");
+      assert.deepEqual(sameCanvasResult, { deduped: false, seq: 1 });
+      const [progressNode] = await sql<{ body_json: { last_progress?: { message?: string } } }[]>`
+        SELECT body_json FROM canvas_nodes WHERE job_id = ${progressJobId} AND node_type = 'job'`;
+      assert.equal(progressNode?.body_json.last_progress?.message, "同画布进度");
       await sql.begin(async (tx) => {
-        await finalizeJob(tx as unknown as typeof sql, legacyJobId, "succeeded", { summary: "legacy terminal" });
+        await finalizeJob(tx as unknown as typeof sql, progressJobId, "succeeded", { summary: "进度终态" });
       });
-      const [legacyTerminalNode] = await sql<{ status: string }[]>`
-        SELECT status FROM canvas_nodes WHERE job_id = ${legacyJobId} AND node_type = 'job'`;
-      assert.equal(legacyTerminalNode?.status, "succeeded");
+      const [progressTerminalNode] = await sql<{ status: string }[]>`
+        SELECT status FROM canvas_nodes WHERE job_id = ${progressJobId} AND node_type = 'job'`;
+      assert.equal(progressTerminalNode?.status, "succeeded");
 
-      // A legacy Job may have only a report node and no jobs.canvas_id.  The
-      // terminal path must discover and lock that report Canvas before the
-      // Job row, then update the report node normally.
+      // 只有报告节点时，终态仍须写回同画布的报告。
       const boundarySummary = `${"界".repeat(2730)}ab`;
       await sql.begin(async (tx) => {
         await createAttempt(tx as unknown as typeof sql, reportOnlyJobId, { agent_cli: "claude-code" });
@@ -579,44 +543,12 @@ if (!testDatabaseUrl) {
         summary_bytes: 8192,
       });
 
-      await assert.rejects(
-        sql.begin(async (tx) => {
-          await finalizeJob(tx as unknown as typeof sql, reportConflictJobId, "succeeded", { summary: "must reject" });
-        }),
-        /outside canvas/,
-      );
-      const [reportConflictJob] = await sql<{ status: string }[]>`SELECT status FROM jobs WHERE id = ${reportConflictJobId}`;
-      const [reportConflictNode] = await sql<{ status: string }[]>`
-        SELECT status FROM canvas_nodes WHERE job_id = ${reportConflictJobId}`;
-      assert.equal(reportConflictJob?.status, "running");
-      assert.equal(reportConflictNode?.status, "running");
-
-      await assert.rejects(
-        sql.begin(async (tx) => {
-          await finalizeJob(tx as unknown as typeof sql, multiCanvasJobId, "succeeded", { summary: "must reject" });
-        }),
-        /multiple convergence canvases/,
-      );
-      const [multiCanvasJob] = await sql<{ status: string }[]>`SELECT status FROM jobs WHERE id = ${multiCanvasJobId}`;
-      const multiCanvasNodes = await sql<{ status: string }[]>`
-        SELECT status FROM canvas_nodes WHERE job_id = ${multiCanvasJobId} ORDER BY id`;
-      assert.equal(multiCanvasJob?.status, "running");
-      assert.deepEqual(
-        multiCanvasNodes.map((node) => node.status).sort(),
-        ["pending", "running"],
-      );
-
-      await assert.rejects(
-        sql.begin(async (tx) => {
-          await finalizeJob(tx as unknown as typeof sql, conflictingCanvasJobId, "succeeded", { summary: "must reject" });
-        }),
-        /outside canvas/,
-      );
-      const [conflictingJob] = await sql<{ status: string }[]>`SELECT status FROM jobs WHERE id = ${conflictingCanvasJobId}`;
-      const [conflictingNode] = await sql<{ status: string }[]>`
-        SELECT status FROM canvas_nodes WHERE job_id = ${conflictingCanvasJobId}`;
-      assert.equal(conflictingJob?.status, "running");
-      assert.equal(conflictingNode?.status, "running");
+      // 冲突在绑定节点时已被拒绝，无需等到终态收敛才发现。
+      for (const kind of ["job", "intent", "report"]) {
+        await assert.rejects(sql`INSERT INTO canvas_nodes(canvas_id,job_id,node_type,title)
+          VALUES (${movedCanvasId},${progressJobId},${kind},'跨画布节点')`,
+          { code: "23503", constraint_name: "canvas_nodes_canvas_job_fk" });
+      }
 
       const concurrentIds = [randomUUID(), randomUUID()];
       const concurrent = await Promise.all(
@@ -1562,9 +1494,9 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM canvas_nodes WHERE canvas_id IN (SELECT id FROM canvases WHERE project_id = ${projectId})`;
       await sql`DELETE FROM task_reports WHERE project_id = ${projectId}`;
       await sql`DELETE FROM finding_verification_rounds WHERE finding_id IN (SELECT id FROM findings WHERE project_id = ${projectId})`;
+      await sql`UPDATE jobs SET parent_job_id = NULL, finding_id = NULL WHERE project_id = ${projectId}`;
       await sql`DELETE FROM findings WHERE project_id = ${projectId}`;
       await sql`DELETE FROM artifacts WHERE project_id = ${projectId}`;
-      await sql`UPDATE jobs SET parent_job_id = NULL WHERE project_id = ${projectId}`;
       await sql`DELETE FROM jobs WHERE project_id = ${projectId}`;
       await sql`DELETE FROM canvases WHERE project_id = ${projectId}`;
       await deleteProjectsLeavingAuditShells(sql, [projectId]);

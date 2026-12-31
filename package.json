@@ -76,6 +76,7 @@
     "ci:unit:ci-routing": "node --test agent-harness/ci-routing.test.mjs agent-harness/classify-ci-changes.test.mjs agent-harness/ci-run-plan.test.mjs agent-harness/branch-name-policy.test.mjs agent-harness/base-apt-inputs.test.mjs agent-harness/base-cli-install.test.mjs",
     "ci:unit:docs-freshness": "pnpm --filter @deepsonar/scheduler exec tsx --test src/docs-freshness.test.ts",
     "ci:unit:ci-test-hook": "pnpm --filter @deepsonar/scheduler exec tsx --test src/ci-test-hook.test.ts",
+    "ci:integration:canvas-ownership": "pnpm --filter @deepsonar/scheduler exec tsx --test src/canvas-ownership.integration.test.ts",
     "ci:integration:canvas-lifecycle": "pnpm --filter @deepsonar/scheduler exec tsx --test --test-concurrency=1 src/canvas-lifecycle-projection.integration.test.ts src/job-tool-progress.integration.test.ts src/canvas-updates.integration.test.ts src/canvas-change-log.integration.test.ts",
     "ci:unit:role-colors": "pnpm --filter @deepsonar/scheduler exec tsx --test src/role-colors.test.ts src/canvas-delta.test.ts && pnpm --filter @deepsonar/web exec tsx --test src/role-colors.test.ts",
     "ci:integration:role-colors": "pnpm --filter @deepsonar/scheduler exec tsx --test src/role-colors.integration.test.ts",

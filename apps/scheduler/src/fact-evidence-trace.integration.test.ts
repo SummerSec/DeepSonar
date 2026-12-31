@@ -128,7 +128,7 @@ if (!databaseUrl) {
           const f = await fixture();
           if (mode === "canvas") {
             const other = randomUUID(); await sql`INSERT INTO canvases(id,project_id,title) VALUES(${other},${f.projectId},'other canvas')`;
-            await sql`UPDATE canvas_nodes SET canvas_id=${other} WHERE id=${f.factId}`;
+            await sql`UPDATE artifacts SET canvas_id=${other} WHERE id=${f.artifactId}`;
           } else await sql`UPDATE artifacts SET source_event_id=${randomUUID()} WHERE id=${f.artifactId}`;
           await blocked(f);
         }
@@ -155,6 +155,7 @@ if (!databaseUrl) {
           if (mode === "role") await sql`UPDATE canvas_nodes SET body_json=jsonb_set(body_json,'{verification,source_role}','"forged-role"'::jsonb) WHERE id=${own.factId}`;
           else {
             const canvasId = randomUUID(); await sql`INSERT INTO canvases(id,project_id,title) VALUES(${canvasId},${own.projectId},'moved Job')`;
+            await sql`UPDATE canvas_nodes SET job_id=NULL WHERE job_id=${own.reviewer.jobId}`;
             await sql`UPDATE jobs SET canvas_id=${canvasId} WHERE id=${own.reviewer.jobId}`;
           }
           await blocked(own);
