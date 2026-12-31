@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-27
+> 同步日期：2026-12-31
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -163,6 +163,7 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 - **继承与生效边界**：项目 `maxConcurrentJobs=null` 清除覆盖并继承全局（全局也不限时项目不限），`0` 暂停该项目后续领取；有限项目配额仍与有限全局上限取最小值。全局不限仅解除对应闸门，Canvas、暂停、图资格、Provider、账号、模型、CLI、lease、镜像与 provision 准入继续核验。计数口径仍为 `claimed` / `provisioning` / `running`，改配额不终止在途任务；仅内部剩余槽计算使用 `Infinity`，数据库与 JSON API 使用 `null`。
 - **设置页交互**：设置页全局配额独立保存并仅提交用户修改的字段，输入来自已存值、生效值单独读取，避免把环境变量或硬上限推导值固化为覆盖；清空保存写 `null`（其中 `maxConcurrentProvisioning` 仅在未落库覆盖且当前生效非 `null` 时展示「默认 N」占位，已存显式 `null`、环境变量 `unlimited` 或用户清空编辑时均展示「不限」，与「当前生效」保持一致），非法输入报错并禁用保存，项目设置与列表将 `null` 展示为「不限」。回归接入 `dispatch-limits`、升级预检、配置子进程与 Web DOM 测试，工程验收以最终 SHA 的 GitHub Actions 为准。
 - **OpenSandbox 创建熔断与管理探测（#1119 / #1046）**：[创建故障与管理探测](../OPENSANDBOX_1_2_UPGRADE.md#创建熔断与鉴权管理探测1119--1046)将服务故障计数与重放准入分离。真实 create 阶段 5xx 和目录创建 500 计入进程内熔断，未知效果仍拒绝重放；Scheduler 以带 `OPEN-SANDBOX-API-KEY` 的只读 List 探测管理面，List 成功与实际创建成功分别观测。
+- **上传熔断恢复（#2032）**：[上传熔断器](../../apps/scheduler/src/opensandbox-upload-circuit.ts)在冷却结束时独立唤醒调度器。认领和创建前共用同一检查：冷却期间暂停派发，到期只放行一次半开探测。上传成功后恢复认领，失败从本次失败重新冷却。未配置探针镜像时，半开只放行一个 `claimed` / `provisioning` 席位，用真实任务结果判定恢复。行为回归见 `pnpm ci:integration:dispatch-limits` 和 `pnpm ci:unit:runtime-cleanup`。
 - **熔断半开恢复门**：OpenSandbox 创建熔断半开恢复独立限制为一个 `claimed` / `provisioning` 席位（即便全局配额不限仍保留）。观察到半开的进程在 claim advisory 锁内重读熔断状态并按数据库计数核验；出站创建前同步核验 episode，过期准入沿未出站 provision 重排路径重新等待，记录 `provision_admission_deferred` 且不消耗或重置真实创建失败重试额度，保留效果归属与 `never_started` 证明。失败探针重新打开熔断并保留其他 pending Job，下一次冷却翻倍至配置上限，成功恢复后重置；熔断状态仍在进程内，多副本或重启不保证共享 episode。组合回归接入 `pnpm ci:integration:recovery`。
 - **创建响应丢失后的采纳（#1309）**：provision 已发起但缺失句柄时，按写入的 Job/Attempt 标记**仅向本次 create 命中的宿主**查询一次（`listOnCreateHost({jobId, attemptId})`）：
   - 宿主无法定位（无记录、节点下线、缺凭据）时返回未确认并写 `outcome=unconfirmed` 审计，不写沙箱归属，不因别处存在唯一匹配而采纳；
@@ -421,6 +422,7 @@ Gateway `503` 仅在内核明确证明请求尚未启动时可降级；`unknown`
   - 新分配带回执卷在 Job 行已删除时可自动回收精确卷；错配或伪造回执触发 `unknown_owner` 冲突拒绝并计入 `deepsonar_cleanup_skipped_volumes`；
   - 缺少本库回执的历史存量卷（如 #1489 既有旧卷）在 Job 不存在时永久保留、绝不自动删除（需人工核对后手动清理），独立计入 `deepsonar_cleanup_untracked_volumes` 而不刷冲突告警；Job 仍在库中的无回执卷按本库 Job 生命周期核验；
   - 前提为单个 Docker daemon 由单一数据库谱系独占管理；与原库共享 daemon 的克隆/恢复库未额外绑定安装/宿主作用域前，禁止共享 daemon 自动回收。
+- **上传探针回收（#2032）**：[上传探针](../../apps/scheduler/src/opensandbox-upload-probe.ts)使用有限租期、独立的双 UUID 和 `deepsonar.probe=upload-circuit` 标记。超时取消创建，迟到的句柄只销毁和关闭，不再写文件。直接销毁失败时，[周期扫描](../../apps/scheduler/src/resource-cleanup.ts)只在沙箱 ID 和双 UUID 都匹配本进程保留的失败记录时，才用原客户端重试该句柄的销毁。缺少句柄或进程重启后由宿主按租期回收，标签不授予删除权限。
 - **启动/周期扫描与精确清理隔离**：启动指标与周期扫描复用同一[历史 Docker 卷只读归属核对](../SHARED_ASSET_BLOB_STORE.md#历史-docker-卷只读归属核对1489)清单逻辑（`untracked` 不增加 `unknown_owner`），本库已知终态资源按原生命周期锁与重核规则回收，不以「当前库不存在」为删除授权。管理或执行生命周期确认的精确共享资产清理保留原语义，扫描路径不得借用该入口追认未知归属。
 - **共享资产只读发布子树与 guest 探针（#307 / ADR-0033 阶段 C）**：要求冻结挂载路径唯一、挂载选项明确包含 `ro` 且不含 `rw`，同时在双运行时强制施加 `subPath = published` 并探针验证来宾 `/workspace/.deepsonar/shared` 内不存在 `staging`、`host-meta`、`volume-meta.json` 或 `.staging`，任一不满足立即 fail closed 进入既有 provision 清理。探针仅证明 guest 观察到的只读与发布子树边界，不认证远端挂载来源，也不以 Scheduler 本地 inspect 替代执行端证明。运行中按需交付统一写入 `job_attempt_effects`（`effect_kind = 'shared_asset_deliver'`，`replay_policy = 'never'`），中断后的 `effect_pending` / `unknown` 仅允许只读对账，严禁自动重放。Kubernetes 逐容器资源强制证明仍记于 [D-10](12-risks-and-tech-debt.md#2-当前实现债务)。行为回归沿用 `runtime-cleanup`、`job-lifecycle`、`dispatch-limits` 与 `runtime-sandbox` 现有 Actions 入口（未执行生产清理或真实模型任务）。
 
