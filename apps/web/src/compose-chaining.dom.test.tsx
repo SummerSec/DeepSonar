@@ -20,6 +20,7 @@ import {
   isComposeChainMode,
   isComposeChainSelectionValid,
 } from "./composeTaskModel";
+import { FINDING_VERIFY_LABELS } from "./finding-verification";
 
 function renderInRouter(element: ReactElement): { html: string; text: string } {
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
@@ -436,12 +437,18 @@ test("#2099 TasksPage 加载 compose/chain 候选种子传 attention_scope=all �
       disposition: expectedDisposition,
     });
 
-    const text = container.textContent ?? "";
-    assert.match(text, /低危原语一：调试头泄露/);
-    assert.match(text, /低危原语二：弱校验接口/);
-    assert.match(text, /已反驳/);
-    assert.match(text, /已排除/);
-    assert.doesNotMatch(text, /\b(refuted|false_positive|inconclusive)\b/);
+    const seedRows = [...container.querySelectorAll<HTMLElement>(".ds-seed-row")];
+    for (const finding of lowFindings) {
+      const row = seedRows.find((el) => el.textContent?.includes(finding.title));
+      assert.ok(row, `应渲染种子行: ${finding.title}`);
+      const pills = [...row.querySelectorAll(".ds-pill")].map((el) => el.textContent?.trim() ?? "");
+      assert.equal(
+        pills[0],
+        FINDING_VERIFY_LABELS[finding.verify_status],
+        `${finding.title} 的验证状态徽章应严格匹配 ${finding.verify_status}`,
+      );
+      assert.doesNotMatch(row.textContent ?? "", /\b(refuted|false_positive|inconclusive)\b/);
+    }
 
     const checkedBoxes = container.querySelectorAll('.ds-seed-row input[type="checkbox"]:checked');
     const form = checkedBoxes[0]!.closest("form");
