@@ -8,6 +8,7 @@
 import type { FastifyRequest } from "fastify";
 import type { sql } from "../../db.js";
 import { recordDurableAudit } from "../../audit.js";
+import { projectFindingEvidence } from "../../finding-evidence.js";
 
 export interface HumanDispositionInput {
   findingId: string;
@@ -85,7 +86,7 @@ export async function applyHumanDisposition(
     await recordDurableAudit(req, {
       action: "finding.disposition",
       resourceType: "finding",
-      resourceId: input.findingId,
+      resourceId: String(row.id),
       projectId: row.project_id as string,
       before: { disposition: current.disposition, verify_status: current.verify_status },
       after: {
@@ -97,6 +98,8 @@ export async function applyHumanDisposition(
         verify_status: row.verify_status,
       },
     }, tx as unknown as typeof sql);
-    return row as Record<string, unknown>;
+    // 同一事务内投影，确保本次追加的证据也受权限约束。
+    const { findings } = await projectFindingEvidence(tx, req.actor, [row]);
+    return findings[0];
   });
 }

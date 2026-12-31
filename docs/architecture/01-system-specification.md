@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-27
+> 同步日期：2026-12-31
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -567,7 +567,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-FIND-003 Verify 状态与人工处置分离
 
-- **规范要求**：Finding 的 `verify_status` 必须与人工 `disposition` 独立维护；任何人工处置（含 `confirmed_vuln`）都不得改写技术验证态，技术验证也不得改写人工处置。人工已复现成功时可无视 `verify_status` 直接确认 `confirmed_vuln`（#1264），两者分开展示与记录：人工确认写 `disposition_by/at/note` 与追加的证据引用，平台验证仍只由 Scheduler Verify 写 `verify_status`。
+- **规范要求**：Finding 的 `verify_status` 必须与人工 `disposition` 独立维护；任何人工处置（含 `confirmed_vuln`）都不得改写技术验证态，技术验证也不得改写人工处置。人工已复现成功时可无视 `verify_status` 直接确认 `confirmed_vuln`（#1264），两者分开展示与记录：人工确认写 `disposition_by/at/note` 与追加的证据引用，平台验证仍只由 Scheduler Verify 写 `verify_status`。查看逐次处置及人工追加的证据引用必须具备 `tasks:read`；列表、详情和保存回包遵守同一规则，历史分页不影响权限判断（#2057）。
 - **决策来源**：技术事实、业务处置和人工责任属于不同状态机；人工复现不需要平台 Verify 批准才成立（#1264）。
 - **实现状态**：as-built；`PATCH /findings/:id/disposition` 不再返回 `confirmed_vuln_requires_verify`，改记审计 `disposition_source=human` 与 `evidence_refs`（限本项目 `artifact_evidence`，越界返回 400 `EVIDENCE_REF_NOT_FOUND`）。
 - **代码入口**：[Finding state matrix](../../apps/scheduler/src/finding-state-matrix.ts)、[Finding disposition](../../apps/scheduler/src/finding-disposition.ts)、[Finding routes](../../apps/scheduler/src/domains/finding-verification/routes.ts)。

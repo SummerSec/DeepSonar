@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-30
+> 同步日期：2026-12-31
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -237,7 +237,8 @@ Web 将选中的首日零点和末日次日零点分别按浏览器本地时区�
 - `PATCH /findings/:id/disposition` 不再因 `verify_status != confirmed` 返回 409，响应中 `verify_status` 保持原值；越权仍由 `findings:write` 拒绝，不新增权限通道。
 - 请求体可带 `evidence_refs`（≤10 个 UUID），须指向当前项目已存在的 `artifact_evidence`，否则返 400 `EVIDENCE_REF_NOT_FOUND`；合并去重在同条 `UPDATE` 内基于最新行完成，并发追加均保留，审计与处置同事务提交（审计失败整体回滚）。
 - 审计 `finding.disposition` 的 `before` 取自事务内 `FOR UPDATE` 行，`after` 显式写 `disposition_source: "human"`、备注与证据引用。
-- `GET /findings/:id` 新增可选 `disposition_history[]`（仅在调用方具备 `tasks:read` 时返回并解析证据）：取自 append-only 的最近 10 次 `finding.disposition` 审计，含 `disposition`/`by`/`at`/`note` 及该次追加的证据目标（`evidence_id`/`artifact_id`/`job_id`/`canvas_id`/`statement`/`kind`，不下发原始 `uri`）。无 `tasks:read` 时整段省略 `disposition_history`，并从旧字段 `evidence_refs_json` 摘除人工追加的证据引用（其余引用按兼容口径保留）。前端详情「状态」区消费该历史实现逐次展示与来源画布跳转。
+- `GET /findings/:id` 仅向有 `tasks:read` 的调用方返回 `disposition_history[]`。时间轴展示最近 10 次 `finding.disposition` 审计（核对日期 2026-12-31）。每条记录的 `by`、`at` 分别取自该行 `actor_id` 和 `at`（UTC 时间），`disposition`、`note` 和该次追加的引用取自 `after_json`。证据目标含 `evidence_id`、`artifact_id`、`job_id`、`canvas_id`、`statement` 和 `kind`，不下发原始 `uri`。详情「状态」区按次展示并链接到来源画布。
+- `GET /findings`（含分页）、`GET /findings/:id` 和 `PATCH /findings/:id/disposition` 共用[证据权限过滤](../../apps/scheduler/src/finding-evidence.ts)（#2057）。无 `tasks:read` 时，响应的 `evidence_refs_json` 按项目和 Finding 排除历次人工追加的引用，保留其他引用。过滤不受时间轴条数限制，保存回包也包含本次审计的过滤结果。
 - `GET /findings/:id` 支持可选 `?view=full|trace`（#1974，见 [finding-trace.integration.test.ts](../../apps/scheduler/src/finding-trace.integration.test.ts)）：缺省或 `full` 返回完整详情；`trace` 仅返回 `{ trace }`，非法值返回 `400 INVALID_FINDING_VIEW`。两种视图在进入处理器前均执行相同的 `findings:read` 与项目隔离校验。
 
 ### 人工结束技术验证（#1133）

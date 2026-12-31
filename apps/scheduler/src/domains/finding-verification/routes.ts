@@ -18,7 +18,7 @@ import {
 import { projectCredentialProviderError, projectJobEventPayload, projectJobPayload } from "../../credentials.js";
 import { sql } from "../../db.js";
 import { asSqlExecutor } from "../../db-types.js";
-import { actorHasScope, type Actor } from "../../auth.js";
+import { projectFindingEvidence } from "../../finding-evidence.js";
 import { loadFindingTrace } from "../../finding-trace.js";
 import { loadFactEvidenceTrace } from "../../fact-evidence-trace.js";
 import { loadDerivedFromFindings } from "../../finding-derivation.js";
@@ -122,7 +122,8 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
           OR (f.created_at = ${cursor?.created_at ?? null}::text::timestamptz AND f.id < ${cursor?.id ?? null}::uuid))
       ORDER BY f.created_at DESC, f.id DESC
       LIMIT ${paginated ? limit + 1 : limit}`;
-    const items = rows.slice(0, limit).map(({ cursor_created_at: _cursorCreatedAt, ...row }) => ({
+    const { findings } = await projectFindingEvidence(sql, req.actor, rows.slice(0, limit));
+    const items = findings.map(({ cursor_created_at: _cursorCreatedAt, ...row }) => ({
       ...row,
       research: projectFindingResearch(row as Record<string, unknown>),
     }));
@@ -669,6 +670,7 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
       researchRow,
       derived_from_findings,
       project_research_features,
+      { findings: [visibleFinding], canReadHistory },
     ] = await Promise.all([
       sql`SELECT id, type, status, error, started_at, finished_at, created_at, payload_json
           FROM jobs WHERE finding_id = ${id} ORDER BY created_at`,
@@ -693,9 +695,10 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
         actor: req.actor,
       }),
       readFeatureStatus(id, String(finding.project_id)),
+      projectFindingEvidence(sql, req.actor, [finding]),
     ]);
     const research = projectFindingResearch((researchRow[0] ?? {}) as Record<string, unknown>);
-    const [clusterMembers, lastRunRows, trace, fact_evidence_trace, humanEvidence] = await Promise.all([
+    const [clusterMembers, lastRunRows, trace, fact_evidence_trace, history] = await Promise.all([
       research?.dedupe_cluster_id
         ? sql`
             SELECT r.finding_id, r.is_canonical, r.canonical_finding_id, r.dedupe_reason,
@@ -712,13 +715,11 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
         : Promise.resolve([]),
       loadFindingTrace(sql, finding, verification_rounds),
       loadFactEvidenceTrace(sql, finding, verification_rounds),
-      // #1264：人工确认的证据按「单次处置」从审计记录取，而不是整列累计值；
-      // 只有具备 tasks:read 才解析成可点击目标，并把人工追加的引用从旧字段里摘掉。
-      readHumanDispositionHistory(req.actor, { ...finding, ...research }),
+      canReadHistory ? readHumanDispositionHistory(finding) : null,
     ]);
     const [lastRun] = lastRunRows;
     return {
-      finding: humanEvidence.finding,
+      finding: { ...visibleFinding, ...research },
       verification_control: control,
       project_research_features,
       research,
@@ -739,7 +740,7 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
       verification_rounds: verification_rounds.slice(0, 1000),
       trace,
       fact_evidence_trace,
-      ...(humanEvidence.history ? { disposition_history: humanEvidence.history } : {}),
+      ...(history ? { disposition_history: history } : {}),
     };
   });
 
@@ -853,8 +854,8 @@ interface FindingEvidenceTarget {
 
 interface DispositionHistoryEntry {
   disposition: string;
-  by: string | null;
-  at: string | null;
+  by: string;
+  at: string;
   note: string | null;
   evidence: FindingEvidenceTarget[];
 }
@@ -865,31 +866,26 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
-/**
- * 人工处置历史与本次证据目标（#1264）。
- *
- * 累计的 `finding.evidence_refs_json` 无法说明哪条证据属于哪次决定，所以逐次历史取自
- * 审计记录 `finding.disposition`（append-only）：每条给出处置、操作人、时间、备注，以及
- * 该次追加的证据目标。证据目标只在调用方具备 tasks:read 时解析；同时把人工追加过的引用
- * 从旧字段 `evidence_refs_json` 里摘掉，避免受限的人工证据顺着旧字段漏给只有 findings:read 的调用方。
- */
+/** 时间轴只展示最近的处置。操作者和时间以审计列为准，不从决定内容推断。 */
 async function readHumanDispositionHistory(
-  actor: Actor | undefined,
   finding: Record<string, unknown>,
-): Promise<{ finding: Record<string, unknown>; history: DispositionHistoryEntry[] | null }> {
+): Promise<DispositionHistoryEntry[] | null> {
   const findingId = String(finding.id);
   const projectId = String(finding.project_id);
-  const audits = await sql`
-    SELECT after_json FROM audit_logs
-    WHERE action = 'finding.disposition' AND resource_id = ${findingId} AND project_id = ${projectId}
-    ORDER BY id DESC LIMIT 20`;
-  const decisions = audits.map((row) => (row.after_json ?? {}) as Record<string, unknown>);
+  const decisions = await sql<{
+    actor_id: string;
+    at: Date;
+    disposition: string;
+    note: string | null;
+    evidence_refs: unknown;
+  }[]>`
+    SELECT actor_id, at, after_json->>'disposition' AS disposition,
+           after_json->>'note' AS note, after_json->'evidence_refs' AS evidence_refs
+    FROM audit_logs
+    WHERE action = 'finding.disposition' AND lower(resource_id) = ${findingId} AND project_id = ${projectId}
+    ORDER BY id DESC LIMIT 10`;
+  if (!decisions.length) return null;
   const humanRefs = new Set(decisions.flatMap((decision) => stringList(decision.evidence_refs)));
-  const canSeeEvidence = Boolean(actor && actorHasScope(actor, "tasks:read"));
-  const legacyRefs = stringList(finding.evidence_refs_json);
-  const visibleLegacy = canSeeEvidence ? legacyRefs : legacyRefs.filter((ref) => !humanRefs.has(ref));
-  const projectedFinding = canSeeEvidence ? finding : { ...finding, evidence_refs_json: visibleLegacy };
-  if (!canSeeEvidence || decisions.length === 0) return { finding: projectedFinding, history: null };
   const wanted = [...humanRefs].filter((ref) => EVIDENCE_LINK_ID.test(ref)).slice(0, 50);
   const targets = new Map<string, FindingEvidenceTarget>();
   if (wanted.length > 0) {
@@ -911,14 +907,13 @@ async function readHumanDispositionHistory(
       });
     }
   }
-  const history = decisions.slice(0, 10).map((decision) => ({
-    disposition: String(decision.disposition ?? ""),
-    by: typeof decision.disposition_by === "string" ? decision.disposition_by : null,
-    at: typeof decision.disposition_at === "string" ? decision.disposition_at : null,
-    note: typeof decision.note === "string" ? decision.note : null,
+  return decisions.map((decision) => ({
+    disposition: decision.disposition,
+    by: decision.actor_id,
+    at: decision.at.toISOString(),
+    note: decision.note,
     evidence: stringList(decision.evidence_refs)
       .map((ref) => targets.get(ref))
       .filter((target): target is FindingEvidenceTarget => Boolean(target)),
   }));
-  return { finding: projectedFinding, history };
 }
