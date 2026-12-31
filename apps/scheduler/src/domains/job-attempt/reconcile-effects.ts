@@ -48,7 +48,11 @@ export type EffectClassification =
   | { readonly decision: "auto"; readonly rule: string; readonly settlement: EffectSettlement }
   | { readonly decision: "undecided"; readonly rule: string; readonly missing: readonly string[] };
 
-const hasText = (value: string | null): boolean => typeof value === "string" && value.trim().length > 0;
+const hasText = (value: unknown): boolean => typeof value === "string" && value.trim().length > 0;
+
+export function missingProvisionEvidence(sandboxId: unknown) {
+  return hasText(sandboxId) ? "exact_host_destroy_receipt" : "host_provision_terminal_receipt";
+}
 
 /**
  * Classify one unknown effect from platform evidence.
@@ -77,7 +81,7 @@ export function classifyEffect(effect: EffectEvidence): EffectClassification {
       // 本地编号只能帮助定位资源。迟到创建与宿主清理都必须有独立回执。
       return {
         decision: "undecided", rule: "provision_outcome_unproven",
-        missing: [hasText(effect.sandboxId) ? "exact_host_destroy_receipt" : "host_provision_terminal_receipt"],
+        missing: [missingProvisionEvidence(effect.sandboxId)],
       };
     case "canvas_delivery":
       if (!effect.canvasReceiptPresent || !hasText(effect.canvasNodeId)) {

@@ -1016,14 +1016,33 @@ if (!testDatabaseUrl) {
         const jobJson = jobRes.json();
         assert.equal(jobJson.effect_reconciliation.blocking_effects.length, 2);
         assert.equal(jobJson.effect_reconciliation.blocking_effects[0].effect_row_id, unmatchedUnknown.id);
+        assert.equal(jobJson.effect_reconciliation.blocking_effects[1].effect_row_id, provEffect.id);
+        assert.equal(jobJson.effect_reconciliation.blocking_effects[1].missing_evidence, "host_provision_terminal_receipt");
         assert.equal(jobJson.effect_reconciliation.usage_awaiting_verification.length, 25);
 
         const availBefore = await getTaskReportAvailability(canvasId);
         assert.equal(availBefore.blockers.includes("unsettled_effect"), true);
         assert.equal(availBefore.blocking_effects?.length, 2);
         assert.equal(availBefore.blocking_effects?.[0]?.effect_row_id, unmatchedUnknown.id);
+        assert.equal(availBefore.blocking_effects?.[1]?.effect_row_id, provEffect.id);
+        assert.equal(availBefore.blocking_effects?.[1]?.missing_evidence, "host_provision_terminal_receipt");
         assert.equal(availBefore.usage_awaiting_verification?.length, 20);
         assert.equal(availBefore.usage_awaiting_verification_truncated, true);
+
+        // 本次尝试记录了编号时，任务与两条画布查询都提示核对销毁回执，不向报告暴露编号。
+        await sql`UPDATE job_attempts SET sandbox_id='sb-2050' WHERE id=${probeAttempt.id}`;
+        const boundJob = await httpApp.inject({
+          method: "GET", url: `/jobs/${probeAttemptJobId}`, headers: { authorization: `Bearer ${adminTok.plaintext}` },
+        });
+        assert.equal(boundJob.statusCode, 200);
+        assert.equal(boundJob.json().effect_reconciliation.blocking_effects[1].missing_evidence, "exact_host_destroy_receipt");
+        for (const excludeJobId of [null, jobId]) {
+          const summary = await readCanvasEffectCloseSummary(sql as never, canvasId, { excludeJobId });
+          const provision = summary.blocking_effects.find(item => item.effect_row_id === provEffect.id);
+          assert.equal(provision?.missing_evidence, "exact_host_destroy_receipt");
+          assert.doesNotMatch(JSON.stringify(provision), /sb-2050/);
+        }
+        await sql`UPDATE job_attempts SET sandbox_id=NULL WHERE id=${probeAttempt.id}`;
 
         const settlePayload = {
           outcome: "applied_run_terminated",

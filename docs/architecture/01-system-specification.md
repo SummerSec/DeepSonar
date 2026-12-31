@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-27
+> 同步日期：2026-12-31
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -226,9 +226,9 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
   `sandbox_id` 缺失/存在、错误文本、`reconcile-effects` 的本地 `outcome=not_applied`、没有日志或未看到迟到句柄均不能单独证明未开始/无残留；无法证明的 pending provision 在终态收口后仍为 unknown，已显式结算的真实 never_started / host_verified_absent 不改写。
 - **决策来源**：只有明确证明没有外部后果才能安全结束；#874 按 [ADR-0015](adr/0015-governed-completion-recovery.md)收窄历史的无 sandbox 推断，保留迟到 handle、timeout/cancel/orphan 的未知语义。
-- **实现状态**：已合入主线去除终态 helper 的无 sandbox 自动结算；main 616d7a36 工程验收见[发布基线](../RELEASE_RUNTIME_IMAGES.md#v0615-集成证据与升级边界)；后续 SHA 另验。
-- **代码入口**：[Attempt model](../../apps/scheduler/src/domains/job-attempt/model.ts)、[Attempt 应用](../../apps/scheduler/src/domains/job-attempt/application.ts)、[Attempt PostgreSQL 回归](../../apps/scheduler/src/domains/job-attempt/application.integration.test.ts)。
-- **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:job-lifecycle`、`pnpm ci:integration:recovery`；分别覆盖有/无 sandbox 仍 pending 的 provision、显式 prior never_started、迟到 handle 与运行中断。
+- **实现状态**：终态收口、定时对账、人工续做和升级命令都保留缺少宿主证据的创建记录（#874、#2050）。任务详情与画布报告共用对账判定。有编号时核对精确销毁回执，无编号时核对创建终态。限量对账仍有可能阻塞的记录未查时，命令不能报告全部结清。
+- **代码入口**：[Attempt 模型](../../apps/scheduler/src/domains/job-attempt/model.ts)、[Attempt 应用](../../apps/scheduler/src/domains/job-attempt/application.ts)、[证据判定](../../apps/scheduler/src/domains/job-attempt/reconcile-effects.ts)、[对账执行](../../apps/scheduler/src/domains/job-attempt/reconcile-effects-runner.ts)。
+- **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:job-lifecycle`、`pnpm ci:integration:recovery` 覆盖[创建与中断](../../apps/scheduler/src/domains/job-attempt/application.integration.test.ts)、明确未开始和迟到回执。`pnpm ci:integration:platform-upgrade` 覆盖[批次上限与单条人工结清](../../apps/scheduler/src/platform-upgrade-reconcile.integration.test.ts)。`pnpm ci:integration:event-ingestion` 核对[任务与画布的缺失证据](../../apps/scheduler/src/domains/event-ingestion/event-ingestion.integration.test.ts)。
 
 议题 #1002 P2-10 增清理前固定诊断的 Job 读回：原 Attempt 首次 append-only audit 与来源引用同事务发布，`GET /jobs/:id` 复用原 scope，以主键查引用并重验 scheduler/项目/Job/Attempt/版本，只返回固定诊断字段，不改变上述 no-start/unknown 规则或保留含凭据失败容器。记录不证明结算/可重放，不猜旧引用或原始 Engine 日志。见[专题](../OPENSANDBOX_1_2_UPGRADE.md#provision-失败诊断1002)；真实 SQL/HTTP/受控 Provider 回归接 `pnpm ci:integration:platform-api`。
 

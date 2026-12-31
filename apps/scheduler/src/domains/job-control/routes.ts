@@ -711,7 +711,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         ledger_settlement_status: effect.ledger_settlement_status === null || effect.ledger_settlement_status === undefined
           ? null
           : String(effect.ledger_settlement_status),
-        missing_evidence: describeMissingEffectEvidence(String(effect.effect_kind), effectStatus, awaitingUsage),
+        missing_evidence: describeMissingEffectEvidence(String(effect.effect_kind), effectStatus, awaitingUsage, job.sandbox_id ?? attempt?.sandbox_id),
         owner_role: awaitingUsage ? "platform_administrator" : "admin",
         diagnostics_path: `/jobs/${String(job.id)}/recovery-diagnostics`,
         settlement_path: awaitingUsage ? null : `/jobs/${String(job.id)}/effects/${effectRowId}/settlement`,
