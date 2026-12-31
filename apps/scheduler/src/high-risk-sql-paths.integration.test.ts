@@ -207,7 +207,8 @@ if (!testDatabaseUrl) {
         });
         assert.match(prompt, /历史 Finding 5 条（跨 2 个历史任务，已确认 1 条，已排除\/误报 3 条）/);
         assert.match(prompt, /项目 Memory 1 条、项目 Skill 1 条/);
-        assert.match(prompt, /授权共享资产候选 2 个（其中 1 个暂无结构化分类，含 1 个历史 Agent 产出资产）/);
+        assert.match(prompt, /授权共享资产候选 2 个。/);
+        assert.match(prompt, /默认按任务上下文与复用热度软排序/);
         assert.equal(prompt.includes("PRIVATE_MEMORY_SECRET_TITLE"), false);
         assert.equal(prompt.includes("do-not-leak-agent.bin"), false);
 
