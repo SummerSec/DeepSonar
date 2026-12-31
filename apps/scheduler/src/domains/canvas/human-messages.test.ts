@@ -51,6 +51,9 @@ test("human replies reference a versioned request and ignore cannot enqueue exec
   assert.match(source, /isStdinClosedBeforeWriteError/);
   assert.match(source, /delivery_status:\s*"not_sent",\s*external_effect:\s*false,\s*reason:\s*"stdin_closed_before_write"/);
   assert.doesNotMatch(source, /async function resumeWaitingHumanJob/);
+  assert.match(source, /const storedSummary = summary === undefined \? null : fitPostgresText\(summary, 500\);/);
+  assert.match(source, /payload_json:\s*\{\s*message_id:\s*messageId,\s*summary:\s*storedSummary\s*\}/);
+  assert.match(source, /ack_summary=\$\{storedSummary\}/);
 });
 
 test("only open human nodes can be ignored and ignored is a terminal resolution", () => {
