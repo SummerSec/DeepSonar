@@ -208,12 +208,14 @@ import {
 } from "./opensandbox-create-circuit.js";
 import {
   OPENSANDBOX_UPLOAD_CIRCUIT_OPEN,
+  claimOpenSandboxUploadTrial,
+  isOpenSandboxUploadTrial,
+  releaseOpenSandboxUploadTrial,
   openSandboxUploadCircuitAllowsDispatch,
   openSandboxUploadCircuitStatus,
   probeOpenSandboxUploadBeforeDispatch,
   recordOpenSandboxJobOutcome,
   sealOpenSandboxUploadWave,
-  shouldProbeOpenSandboxUpload,
   createOpenSandboxUploadCircuitError,
 } from "./opensandbox-upload-circuit.js";
 import { countConsumedProvisionRetries, planAutomaticProvisionRetry } from "./provision-retry-budget.js";
@@ -363,6 +365,7 @@ function scheduleCreateCircuitCooldownWake(): void {
 
 export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateCircuitProbe | null })[]> {
   let createProbe: CreateCircuitProbe | null = null; // claim-time half-open probe identity
+  let uploadTrialAttemptId: string | undefined;
   if (managesHostDockerRuntime()) {
     const disk = await refreshHostDiskPressure();
     if (!hostDiskAllowsDispatch(disk)) {
@@ -384,19 +387,11 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
       );
       return [];
     }
-    const uploadCircuit = openSandboxUploadCircuitStatus();
-    if (!openSandboxUploadCircuitAllowsDispatch(uploadCircuit)) {
-      console.error(
-        `[dispatcher] ${OPENSANDBOX_UPLOAD_CIRCUIT_OPEN} state=${uploadCircuit.state} reason=${uploadCircuit.lastTripReason ?? "unknown"}: new claims paused`,
-      );
+    const upload = await probeOpenSandboxUploadBeforeDispatch();
+    if (!upload.ok) {
+      const { state, lastTripReason } = openSandboxUploadCircuitStatus();
+      console.error(`[dispatcher] ${OPENSANDBOX_UPLOAD_CIRCUIT_OPEN} state=${state} reason=${lastTripReason ?? upload.error}: new claims paused`);
       return [];
-    }
-    if (shouldProbeOpenSandboxUpload(uploadCircuit)) {
-      const probe = await probeOpenSandboxUploadBeforeDispatch();
-      if (!probe.ok) {
-        console.error(`[dispatcher] OPENSANDBOX_UPLOAD_PROBE failed: ${probe.error ?? "unknown"}`);
-        return [];
-      }
     }
     const createCircuit = openSandboxCreateCircuitStatus();
     const createAdmission = openSandboxCreateCircuitAllowsClaim(createCircuit);
@@ -455,6 +450,7 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
     );
     let workerSlots = Number.POSITIVE_INFINITY;
     if (config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
+      if (!openSandboxUploadCircuitAllowsDispatch({ activeProvisioning })) return stop;
       const admission = openSandboxCreateCircuitAllowsClaim();
       if (!admission.allowed) {
         scheduleCreateCircuitCooldownWake();
@@ -576,7 +572,9 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
         await tx`UPDATE finding_reports SET status = 'generating', updated_at = now()
           WHERE report_job_id = ${row.id as string} AND status = 'pending'`;
       }
-      claimed.push({ id: row.id as string, attemptId: String(attempt.id) });
+      const attemptId = String(attempt.id);
+      if (claimOpenSandboxUploadTrial(attemptId)) uploadTrialAttemptId = attemptId;
+      claimed.push({ id: row.id as string, attemptId });
       accumulateDispatchCounts([{ ...job, count: 1 }], counts);
     }
     // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
@@ -594,13 +592,14 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
     try {
       page = await claimPage();
     } catch (error) {
+      if (uploadTrialAttemptId) releaseOpenSandboxUploadTrial(uploadTrialAttemptId);
       if (claimedJobs.length === 0) throw error;
       // Earlier pages are already committed and must reach dispatchOnce.
       console.error("[dispatcher] 后续分页领取失败，返回此前已提交的 Job:", error);
       break;
     }
     claimedJobs.push(...page.claimed.map((job) => ({ ...job, probe: createProbe })));
-    if (!page.more) break;
+    if (uploadTrialAttemptId || !page.more) break;
     if (visits === FAIR_PROJECT_VISITS_PER_TICK - 1) noteClaimContentionWake();
   }
   return claimedJobs;
@@ -858,12 +857,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     if (!runtimeImage) throw new Error(`job ${jobId} 缺少创建期冻结的 runtime_image.image_ref`);
 
     if (config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
-      if (shouldProbeOpenSandboxUpload()) {
-        const probe = await probeOpenSandboxUploadBeforeDispatch();
-        if (!probe.ok) {
-          throw createOpenSandboxUploadCircuitError();
-        }
-      } else if (!openSandboxUploadCircuitAllowsDispatch()) {
+      if (!(await probeOpenSandboxUploadBeforeDispatch(attemptId)).ok) {
         throw createOpenSandboxUploadCircuitError();
       }
     }
@@ -1071,6 +1065,9 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         try {
           await sharedAssetsPreparation?.assertCurrent();
           if (provider === "opensandbox") assertOpenSandboxCreateAdmission(createProbe);
+          if (provider === "opensandbox" && !openSandboxUploadCircuitAllowsDispatch({ attemptId })) {
+            throw createOpenSandboxUploadCircuitError();
+          }
           provisionInput.onExternalCreateStart = () => {
             provisionAttempted = true;
           };
@@ -1230,15 +1227,28 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     }
 
     if (config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
+      // 执行器正常退出也可能是取消、换代或等待人工，只有本次试派的持久成功可恢复上传。
+      if (isOpenSandboxUploadTrial(attemptId)) {
+        const [confirmed] = await sql`SELECT 1 FROM jobs j JOIN job_attempts a ON a.job_id = j.id
+          WHERE j.id = ${jobId} AND j.status = 'succeeded' AND a.id = ${attemptId}
+            AND a.status = 'succeeded' AND NOT a.cancel_requested
+            AND a.attempt_no = (SELECT max(attempt_no) FROM job_attempts WHERE job_id = j.id)`
+          .catch(error => {
+            warnSwallowedError("dispatcher", "confirm_upload_trial", error, { jobId, attemptId });
+            return [];
+          });
+        if (!confirmed) return;
+      }
       await recordOpenSandboxJobOutcome({
+        attemptId,
         projectId: (job as { project_id?: string | null }).project_id ?? null,
         canvasId: (job as { canvas_id?: string | null }).canvas_id ?? null,
         ok: true,
       }).catch((err) => console.error("[dispatcher] opensandbox upload circuit success record failed:", err));
     }
   } catch (e) {
-    const [current] = await sql<{ status: string; latest_attempt_id: string | null }[]>`
-      SELECT j.status, (SELECT id FROM job_attempts WHERE job_id = j.id ORDER BY attempt_no DESC LIMIT 1) AS latest_attempt_id
+    const [current] = await sql<{ status: string; latest_attempt_id: string | null; project_id: string; canvas_id: string | null; type: string }[]>`
+      SELECT j.status, j.project_id, j.canvas_id, j.type, (SELECT id FROM job_attempts WHERE job_id = j.id ORDER BY attempt_no DESC LIMIT 1) AS latest_attempt_id
       FROM jobs j WHERE j.id = ${jobId}`;
     const unauthorizedPtyRecovery = e instanceof UnauthorizedPtyRecoveryError;
     if ((current?.latest_attempt_id !== attemptId)
@@ -1253,6 +1263,12 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       if (e instanceof AggregateError) throw e;
       return;
     }
+    // 试派失败先于自动重排结算，避免重排的提前返回漏掉上传故障。
+    const uploadTrial = isOpenSandboxUploadTrial(attemptId);
+    const recordUploadFailure = () => recordOpenSandboxJobOutcome({
+      attemptId, projectId: current.project_id, canvasId: current.canvas_id, ok: false, error: e,
+    }).catch(error => warnSwallowedError("dispatcher", "record_upload_failure", error, { jobId, attemptId }));
+    if (uploadTrial) await recordUploadFailure();
     const rawMessage = formatDispatcherFailureMessage(e);
     const details = e && typeof e === "object" && "code" in e
       ? (e as { code?: unknown; metadata?: { bucket?: unknown; retry_after_sec?: unknown; limit?: unknown } })
@@ -1317,27 +1333,19 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       }
     }
 
-    if (config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
-      const [scope] = await sql<{ canvas_id: string | null; project_id: string | null; type: string }[]>`
-        SELECT canvas_id, project_id, type FROM jobs WHERE id = ${jobId}`;
-      const jobType = String(scope?.type ?? "");
-      if (jobType && jobType !== "hub_reason" && jobType !== "report") {
-        await recordOpenSandboxJobOutcome({
-          projectId: scope?.project_id ?? null,
-          canvasId: scope?.canvas_id ?? null,
-          ok: false,
-          error: e,
-        }).catch((err) => console.error("[dispatcher] opensandbox upload circuit record failed:", err));
-        if (scope?.canvas_id) {
+    if (!uploadTrial && config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
+      if (current.type !== "hub_reason" && current.type !== "report") {
+        await recordUploadFailure();
+        if (current.canvas_id) {
           const [active] = await sql<{ n: number }[]>`
             SELECT COUNT(*)::int AS n FROM jobs
-            WHERE canvas_id = ${scope.canvas_id}
+            WHERE canvas_id = ${current.canvas_id}
               AND status IN ('pending','claimed','provisioning','running','waiting_human')
               AND type <> ALL(${["hub_reason", "report"]})`;
           if (Number(active?.n ?? 0) === 0) {
             await sealOpenSandboxUploadWave({
-              projectId: scope.project_id,
-              canvasId: scope.canvas_id,
+              projectId: current.project_id,
+              canvasId: current.canvas_id,
             }).catch((err) => console.error("[dispatcher] opensandbox upload wave seal failed:", err));
           }
         }
@@ -1508,6 +1516,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     }
   } finally {
     stopLease?.();
+    releaseOpenSandboxUploadTrial(attemptId);
     if (attemptId && handle && !sandboxCleanupHandled) {
       await drainTrafficAuditAttemptBeforeDestroy(attemptId).catch((err) => warnSwallowedError("dispatcher", "drain_traffic_audit_before_destroy", err, { jobId, attemptId }));
     }
