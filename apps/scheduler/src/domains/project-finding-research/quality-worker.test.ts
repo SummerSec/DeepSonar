@@ -13,14 +13,37 @@ type Db = typeof sql;
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const project = id(1), subject = id(2), protocol = id(3), dataset = id(4);
 const at = "2026-11-01T00:00:00Z", fresh = "2036-11-01T00:00:00Z";
+// postgres.js 先同步拼接片段，只有外层语句会执行并消耗绑定值。
+class SqlFragment {
+  constructor(readonly text: string, readonly values: unknown[]) {}
+}
+function sqlTag(execute: (text: string, values: unknown[]) => Promise<unknown[]>) {
+  return (strings: TemplateStringsArray, ...params: unknown[]) => {
+    const values: unknown[] = [];
+    const text = strings.reduce((sql, part, i) => {
+      const param = params[i - 1];
+      if (param instanceof SqlFragment) {
+        values.push(...param.values);
+        return sql + param.text + part;
+      }
+      values.push(param);
+      return sql + "?" + part;
+    }).replace(/\s+/gu, " ").trim();
+    if (text.startsWith("FROM findings f ")) return new SqlFragment(text, values);
+    return execute(text, values);
+  };
+}
+
 function fixture(peerIds: string[] = []) {
   const calls: Array<{ text: string; values: unknown[] }> = [], rows: Record<string, unknown>[] = [];
   const sourceReads = new Map<string, number>();
   const state = { drift: false, missing: false, truncated: false, mismatch: false, write: true, peers: peerIds };
-  const db = Object.assign(async (strings: TemplateStringsArray, ...values: unknown[]) => {
-    const text = strings.join("?").replace(/\s+/gu, " ").trim();
+  const execute = async (text: string, values: unknown[]) => {
     calls.push({ text, values });
-    if (text.includes("SELECT f.id")) {
+    if (text.startsWith("SELECT f.id")) {
+      assert.ok(text.includes("FROM findings f JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id"));
+      assert.ok(text.includes("JOIN canvases c ON c.id = j.canvas_id AND c.project_id = f.project_id"));
+      assert.ok(text.endsWith("WHERE f.id = ?::uuid AND (?::uuid IS NULL OR f.project_id = ?::uuid)"));
       const finding = String(values[0]);
       assert.deepEqual(values, [finding, project, project]);
       const count = (sourceReads.get(finding) ?? 0) + 1;
@@ -63,8 +86,10 @@ function fixture(peerIds: string[] = []) {
       assert.deepEqual(values, [project, protocol, "1", dataset, 1001]); return rows;
     }
     throw new Error(`unclassified SQL: ${text}`);
-  }, { json: (value: unknown) => value }) as unknown as Db;
-  return { db, rows, calls, state };
+  };
+  // SAFETY: 观测夹具只提供被测路径调用的标签查询和 JSON 参数绑定。
+  const db = Object.assign(sqlTag(execute), { json: (value: unknown) => value }) as unknown as Db;
+  return { db, execute, rows, calls, state };
 }
 const scope = { project_id: project, protocol_id: protocol, generation: "1", dataset_record_id: dataset,
   subject_finding_id: subject, ordinal: 0 };
@@ -76,6 +101,8 @@ test("actual deployed helper calls retain raw greater-UUID peers with no labels/
   assert.deepEqual(observation.decisions.map((v) => v.prediction), ["same_problem", "same_problem"]);
   assert.deepEqual(observation.blockers, []);
   assert.equal(f.calls.filter((c) => c.text.startsWith("SELECT DISTINCT")).length, 1);
+  assert.deepEqual(f.calls[0]?.values, [subject, project, project]);
+  await assert.rejects(f.db`SELECT 1`, /unclassified SQL: SELECT 1/u);
 });
 test("257 sentinel compares first256 once and reports lower bound, never doubles pairs", async () => {
   const peers = Array.from({ length: 257 }, (_, i) => id(i + 5)), f = fixture(peers);
@@ -144,8 +171,7 @@ async function workFixture() {
     values: unknown[];
   }> = [], events: string[] = [];
   const control = { hint: "7", skip: false, cas: false, exception: "", replace: false, isolation: "repeatable read" };
-  const tag = async (strings: TemplateStringsArray, ...v: any[]) => {
-    const text = strings.join("?").replace(/\s+/gu, " ").trim();
+  const tag = sqlTag(async (text, v) => {
     calls.push({ text, values: v });
     if (text.startsWith("SELECT w.project_id")) return ["pending", "running"].includes(work.status) ? [{ project_id: project, protocol_id: protocol, generation: work.generation, head_version: control.hint }] : [];
     if (text.startsWith("SHOW transaction_isolation")) return [{ transaction_isolation: control.isolation }];
@@ -191,14 +217,14 @@ async function workFixture() {
       Object.assign(head, { version: (BigInt(head.version) + 1n).toString(), phase: v[0], latest_record_id: v[1], freeze_record_id: v[2], declaration_record_id: v[3], first_access_record_id: head.first_access_record_id ?? v[4], dataset_record_id: v[5], evaluation_record_id: v[6], review_record_id: v[7], revocation_record_id: v[8] });
       return [structuredClone(head)];
     }
-    return base.db(strings, ...v as never[]);
-  };
+    return base.execute(text, v);
+  });
   const db = Object.assign(tag, { json: (v: unknown) => v, begin: async (options: string, callback: (tx: Db) => Promise<unknown>) => {
       assert.equal(options, "isolation level repeatable read");
       events.push("begin");
       const snapshot = structuredClone({ head, work, receipts, rows: base.rows });
       try {
-        const result = await callback(db as unknown as Db);
+        const result = await callback(db);
         events.push("commit");
         return result;
       }
@@ -215,6 +241,7 @@ async function workFixture() {
         }
         throw error;
       }
+    // SAFETY: 事务夹具只实现本测试所需的 begin、查询和 JSON 参数绑定。
     } }) as unknown as Db;
   return { db, base, head, work, receipts, protocolRow, calls, events, control };
 }
