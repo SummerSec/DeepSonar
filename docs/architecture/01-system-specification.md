@@ -1231,11 +1231,11 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 受管远端 Worker 切换 OpenSandbox Server 且已有持久卷时，在暂停领取前只读试打包。试打包失败或压缩后超过 64 MiB 时拒绝继续。试打包不产生可用于回滚的备份，停机后仍须重新捕获并核验。若首次正式捕获失败，只有在原容器、卷、配置和未启动目标的证据齐全时，才允许不覆盖卷而恢复原服务（#1695）。
 
-- **规范要求**：Scheduler 必须通过受治理 OpenSandbox/Worker Node adapter 创建、监视、取消和清理 Sandbox；节点注册、heartbeat、endpoint、capacity 和 sandbox lease 必须写入 Worker registry，Scheduler 不得把 Worker 当作第二状态真相。
+- **规范要求**：Scheduler 必须通过受治理 OpenSandbox/Worker Node adapter 创建、监视、取消和清理 Sandbox；节点注册、heartbeat、endpoint、capacity 和 sandbox lease 必须写入 Worker registry，Scheduler 不得把 Worker 当作第二状态真相。PTY 探针创建确定未受理时可判不健康；结果未知或发出后未写回时禁止自动重建。仅未绑定项目的已认证平台管理员可在核对宿主后按原轮次解锁，解锁与审计必须同时成功（#2052）。
 - **决策来源**：执行资源可能远程、多副本或短暂不可用，控制面需要可替换 adapter 和持久节点目录。
 - **实现状态**：as-built；节点 catalog 在 Postgres，OpenSandbox key 仅驻留 Scheduler 内存并持久化 fingerprint。受管 Docker/Worker 新增相同 Engine 的 init 声明预检（#1002 P2-11）；普通依赖启动 fail closed，不改变注册/Job 控制边界，不认证外部节点逐容器限额。
-- **代码入口**：[Worker registry](../../apps/scheduler/src/domains/worker-nodes/registry.ts)、[OpenSandbox adapter](../../packages/runtime-sandbox/src/opensandbox.ts)、[worker routes](../../apps/scheduler/src/domains/worker-nodes/routes.ts)。
-- **验证证据**：`pnpm ci:unit:runtime-cleanup`、`pnpm ci:unit:runtime-sandbox`。
+- **代码入口**：[Worker registry](../../apps/scheduler/src/domains/worker-nodes/registry.ts)、[OpenSandbox adapter](../../packages/runtime-sandbox/src/opensandbox.ts)、[worker routes](../../apps/scheduler/src/domains/worker-nodes/routes.ts)、[PTY 健康检查](../../apps/scheduler/src/domains/worker-nodes/health.ts)。
+- **验证证据**：`pnpm ci:unit:runtime-cleanup`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:unit:authz`、`pnpm ci:integration:device-lease`。
 
 ### IR-004 OCI Registry 与运行时发布清单
 

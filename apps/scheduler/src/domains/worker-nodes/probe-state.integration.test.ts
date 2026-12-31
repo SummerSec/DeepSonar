@@ -6,12 +6,10 @@ import postgres from "postgres";
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
 /**
- * #1339：宿主是平台级资源，探针轮次状态不能给项目限定 token 或非 admin 看。
- * 这里在真实 PG + 真实 HTTP 上验证：无 token 401、非 admin 403、项目管理员 403 + 拒绝审计、
- * 平台管理员 200、宿主不存在 404。
+ * #1339、#2052：在隔离的 PostgreSQL 上验证真实路由、权限、审计和解锁后的调度复检。
  */
 if (testDatabaseUrl) {
-  test("probe-state 只对未绑定项目的管理员开放", async () => {
+  test("Worker 探针状态只允许平台管理员查阅与按轮次解锁", async (t) => {
     const adminUrl = new URL(testDatabaseUrl);
     adminUrl.pathname = "/postgres";
     const admin = postgres(adminUrl.toString(), { max: 1 });
@@ -51,9 +49,11 @@ if (testDatabaseUrl) {
       await sql`
         INSERT INTO worker_nodes (id, endpoint, kind, status, api_key_fingerprint, node_token_hash, node_token_prefix)
         VALUES (${nodeId}, '10.0.0.44:18081', 'local', 'online', 'fp-probe', 'hash-probe', 'pre-probe')`;
+      const initialToken = 2n ** 53n + 1n;
       await sql`
         UPDATE worker_nodes
-           SET dispatch_probe_attempted_at = now(), dispatch_check_token = dispatch_check_token + 1
+           SET dispatch_paused_at = now(), dispatch_probe_started_at = now() - interval '1 hour',
+               dispatch_probe_attempted_at = now() - interval '1 hour', dispatch_check_token = ${String(initialToken)}
          WHERE id = ${nodeId}`;
 
       const readerToken = generateToken();
@@ -80,6 +80,22 @@ if (testDatabaseUrl) {
         headers: token ? { authorization: `Bearer ${token}` } : {},
       });
 
+      const clear = (token: string | null, payload: Record<string, unknown>, id = nodeId) => app.inject({
+        method: "POST",
+        url: `/workers/${id}/probe-state/clear`,
+        headers: token ? { authorization: `Bearer ${token}` } : {},
+        payload,
+      });
+      const platform = platformToken.plaintext;
+      const current = async () => {
+        const response = await read(platform, nodeId);
+        assert.equal(response.statusCode, 200);
+        return response.json<{
+          check_token: string; probe_started_at: string | null; probe_attempted_at: string | null;
+          probe_unknown_at: string | null; paused_at: string | null; resume_passes: number;
+        }>();
+      };
+
       const unauth = await read(null, nodeId);
       assert.equal(unauth.statusCode, 401, "未认证请求必须返回 401");
 
@@ -101,15 +117,107 @@ if (testDatabaseUrl) {
         error_code: "PROJECT_SCOPE_FORBIDDEN",
       }, "项目限定 token 越权访问探针状态必须留存拒绝审计");
 
-      const allowed = await read(platformToken.plaintext, nodeId);
-      assert.equal(allowed.statusCode, 200);
-      const state = allowed.json<{ probe_attempted_at: string | null; probe_unknown_at: string | null; check_token: string }>();
+      const state = await current();
       assert.ok(state.probe_attempted_at, "已发起未写回的轮次必须可见");
       assert.equal(state.probe_unknown_at, null);
-      assert.equal(state.check_token, "1");
+      assert.equal(state.check_token, String(initialToken));
 
-      const missing = await read(platformToken.plaintext, "wn-missing");
+      const missing = await read(platform, "wn-missing");
       assert.equal(missing.statusCode, 404);
+      const body = { expected_token: state.check_token };
+
+      await t.test("#2052 拒绝未认证、非管理员及项目管理员，先判权限再校验轮次", async () => {
+        assert.equal((await clear(null, body)).statusCode, 401);
+        assert.equal((await clear(readerToken.plaintext, body)).statusCode, 403);
+        for (const payload of [body, {}]) {
+          const response = await clear(projectToken.plaintext, payload);
+          assert.equal(response.statusCode, 403);
+          assert.equal(response.json().error_code, "PROJECT_SCOPE_FORBIDDEN");
+        }
+        const [audit] = await sql`
+          SELECT actor_id, result, error_code FROM audit_logs
+           WHERE action = 'worker.probe_state.clear' AND resource_id = ${nodeId}`;
+        assert.deepEqual(audit, { actor_id: "项目管理员", result: "denied", error_code: "PROJECT_SCOPE_FORBIDDEN" });
+        assert.deepEqual(await current(), state);
+      });
+
+      await t.test("#2052 关闭强制鉴权也不允许内部身份或只读令牌解锁", async (t) => {
+        const { config } = await import("../../config.js");
+        const { required } = config.auth;
+        t.after(() => { Object.assign(config.auth, { required }); });
+        Object.assign(config.auth, { required: false });
+        assert.equal((await clear(null, body)).statusCode, 403);
+        assert.equal((await clear(readerToken.plaintext, body)).statusCode, 403);
+        assert.deepEqual(await current(), state);
+      });
+
+      await t.test("#2052 只接受精确十进制字符串，区分参数错误、节点缺失与旧轮次", async () => {
+        for (const payload of [{}, { expected_token: 1 }, { expected_token: "" }, { expected_token: "01" },
+          { expected_token: String(2n ** 63n) }, { ...body, force: true }]) {
+          assert.equal((await clear(platform, payload)).statusCode, 400);
+        }
+        assert.equal((await clear(platform, body, "wn-missing")).statusCode, 404);
+        const stale = await clear(platform, { expected_token: String(initialToken - 1n) });
+        assert.equal(stale.statusCode, 409);
+        assert.equal(stale.json().error_code, "WORKER_PROBE_STATE_CONFLICT");
+        assert.deepEqual(await current(), state);
+      });
+
+      await t.test("#2052 解锁和审计同事务，写审计失败则保留滞留状态", async () => {
+        await sql`ALTER TABLE audit_logs ADD CONSTRAINT fail_clear_audit
+          CHECK (action <> 'worker.probe_state.clear' OR result <> 'ok') NOT VALID`;
+        try {
+          assert.equal((await clear(platform, body)).statusCode, 500);
+          assert.deepEqual(await current(), state);
+        } finally {
+          await sql`ALTER TABLE audit_logs DROP CONSTRAINT fail_clear_audit`;
+        }
+      });
+
+      await t.test("#2052 并发解锁已发出未写回的轮次仅一次成功，非滞留态不能再清", async () => {
+        const results = await Promise.all([clear(platform, body), clear(platform, body)]);
+        assert.deepEqual(results.map((r) => r.statusCode).sort(), [200, 409]);
+        const audits = await sql`
+          SELECT actor_id, after_json->>'expected_token' AS expected_token FROM audit_logs
+           WHERE action = 'worker.probe_state.clear' AND resource_id = ${nodeId} AND result = 'ok'`;
+        assert.deepEqual([...audits], [{ actor_id: "平台管理员", expected_token: state.check_token }]);
+        const cleared = await current();
+        assert.deepEqual(cleared, { ...state, probe_started_at: null, probe_attempted_at: null, check_token: String(initialToken + 1n) });
+        const conflict = await clear(platform, { expected_token: cleared.check_token });
+        assert.equal(conflict.statusCode, 409);
+        assert.equal(conflict.json().error_code, "WORKER_PROBE_STATE_CONFLICT");
+        assert.deepEqual(await current(), cleared);
+      });
+
+      await t.test("#2052 未知轮次阻止自动复检，解锁后仍须连续通过才能恢复派发", async () => {
+        const { runPendingWorkerHealthChecks } = await import("./health.js");
+        const check = (unknown = false) => runPendingWorkerHealthChecks({
+          minReprobeIntervalMs: 0,
+          probe: async (id, options) => {
+            assert.equal(id, nodeId);
+            assert.ok(await options?.beforeCreate?.());
+            return { healthy: !unknown, verifiable: true, outcomeUnknown: unknown, reason: "模拟宿主响应" };
+          },
+        });
+        assert.equal(await check(true), 1);
+        const stuck = await current();
+        assert.ok(stuck.probe_unknown_at);
+        assert.equal(await check(), 0);
+        assert.equal((await clear(platform, body)).statusCode, 409);
+        assert.deepEqual(await current(), stuck);
+        const result = await clear(platform, { expected_token: stuck.check_token });
+        assert.equal(result.statusCode, 200);
+        assert.deepEqual(result.json(), { cleared: true });
+        assert.deepEqual(await current(), {
+          ...stuck, probe_unknown_at: null, check_token: String(BigInt(stuck.check_token) + 1n),
+        });
+        assert.equal(await check(), 1);
+        const first = await current();
+        assert.ok(first.paused_at);
+        assert.equal(first.resume_passes, 1);
+        assert.equal(await check(), 1);
+        assert.equal((await current()).paused_at, null);
+      });
     } finally {
       if (closeApp) await closeApp().catch(() => undefined);
       if (endSql) await endSql().catch(() => undefined);

@@ -1,11 +1,13 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
-import { audit } from "../../audit.js";
+import { audit, recordDurableAudit } from "../../audit.js";
 import { config } from "../../config.js";
+import { sql } from "../../db.js";
 import { isProjectScopedActor, PROJECT_SCOPE_FORBIDDEN } from "../../project-scope.js";
 import {
   bootstrapTokenConfigured,
   bootstrapTokenMatches,
+  clearWorkerProbeUnknown,
   forgetWorkerNode,
   heartbeatWorker,
   listWorkerNodes,
@@ -20,6 +22,10 @@ const CapacityBody = z.object({
   max_sandboxes: z.number().int().min(1).max(1_000),
   memory_mib: z.number().int().min(256).max(1_000_000),
   cpu: z.number().int().min(1).max(512),
+}).strict();
+
+const ClearProbeBody = z.object({
+  expected_token: z.string().refine((value) => /^(?:0|[1-9]\d{0,18})$/u.test(value) && BigInt(value) < 2n ** 63n),
 }).strict();
 
 const ReleaseIdentity = {
@@ -129,8 +135,7 @@ export function registerWorkerNodeRoutes(app: FastifyInstance): void {
     };
   });
 
-  // #1339：只读。维护者要能看到这台宿主卡在哪一轮（未知/已发起未写回/停派），
-  // 才有办法判断是否该清理；清理入口是另一个决定，不在这里顺手开放。
+  // 只读核对与按轮次解锁分开，读取状态不触发探针。
   app.get("/workers/:id/probe-state", async (req, reply) => {
     const { id } = req.params as { id: string };
     // 宿主是平台级资源：项目限定 token 即使带 admin scope 也不能读（否则相当于越出项目边界）。
@@ -149,6 +154,34 @@ export function registerWorkerNodeRoutes(app: FastifyInstance): void {
     const state = await readWorkerProbeState(id);
     if (!state) return reply.code(404).send({ error: "worker not found", error_code: "WORKER_NOT_FOUND" });
     return state;
+  });
+
+  app.post<{ Params: { id: string } }>("/workers/:id/probe-state/clear", async (req, reply) => {
+    const { id } = req.params;
+    const entry = { action: "worker.probe_state.clear", resourceType: "worker_node", resourceId: id };
+    const projectScoped = isProjectScopedActor(req.actor?.projectId);
+    // 关闭强制鉴权时也必须由可追溯的平台管理员显式解锁。
+    if (projectScoped || !req.actor?.scopes.includes("admin") || req.actor.type === "internal") {
+      const errorCode = projectScoped ? PROJECT_SCOPE_FORBIDDEN : "ADMIN_REQUIRED";
+      await recordDurableAudit(req, { ...entry, result: "denied", errorCode }, sql);
+      return reply.code(403).send({ error: "仅未绑定项目的平台管理员可解锁探针", error_code: errorCode });
+    }
+    const body = ClearProbeBody.safeParse(req.body);
+    if (!body.success) return sendWorkerError(reply, body.error);
+    const { expected_token } = body.data;
+    const cleared = await sql.begin(async (tx) => {
+      if (!await clearWorkerProbeUnknown(id, expected_token, tx)) return false;
+      await recordDurableAudit(req, { ...entry, after: { expected_token } }, tx);
+      return true;
+    });
+    if (cleared) return { cleared: true };
+    if (!await readWorkerProbeState(id)) {
+      return reply.code(404).send({ error: "节点不存在", error_code: "WORKER_NOT_FOUND" });
+    }
+    return reply.code(409).send({
+      error: "探针轮次已变化或未滞留，请重新核对节点状态",
+      error_code: "WORKER_PROBE_STATE_CONFLICT",
+    });
   });
 
   app.post("/workers/register", async (req, reply) => {

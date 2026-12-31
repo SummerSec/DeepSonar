@@ -761,6 +761,21 @@ const OPS: Op[] = [
   },
   {
     method: "post",
+    path: "/workers/{id}/probe-state/clear",
+    summary: "按核对过的轮次解除 Worker 探针滞留",
+    description: "仅已认证且未绑定项目的 admin 可调用。先确认宿主侧本轮创建已结束且无残留探针。解锁与审计同事务提交，不直接恢复派发。项目限定令牌返回 403 PROJECT_SCOPE_FORBIDDEN 并审计，节点不存在返回 404 WORKER_NOT_FOUND，轮次不匹配或未滞留返回 409 WORKER_PROBE_STATE_CONFLICT。",
+    scope: "admin",
+    tags: ["Runtime"],
+    body: {
+      type: "object", additionalProperties: false, required: ["expected_token"],
+      properties: {
+        expected_token: { type: "string", pattern: "^(?:0|[1-9][0-9]{0,18})$", description: "原样传入 GET 返回的 check_token（非负 bigint 十进制字符串）" },
+      },
+    },
+    responses: { "200": { type: "object", required: ["cleared"], properties: { cleared: { type: "boolean", enum: [true] } } } },
+  },
+  {
+    method: "post",
     path: "/workers/register",
     summary: "Worker 持 bootstrap 与升级准入凭据注册；同 identity 重登记必须验证原节点 token 并保留租约",
     headers: {
