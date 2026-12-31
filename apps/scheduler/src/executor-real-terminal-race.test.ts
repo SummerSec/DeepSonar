@@ -1068,25 +1068,59 @@ test("#2054 Hub 普通和计划预检遇到嵌套 PG 拒绝时返回 422，修�
   assert.deepEqual(terminals.map(event => event.type), ["hub_decision", "done"]);
 });
 
-test("#2152 ack_human_message 遇到 PostgreSQL 空字符拒绝时经 pgInputRejection 脱敏返回 422", async () => {
+test("#2152 ack_human_message 遇到 PostgreSQL 空字符拒绝时经 pgInputRejection 脱敏返回 422，非 U+0000 数据库错误直接透传，修正后可重提成功", async () => {
   await runExecutor(async () => {
+    const messageId = randomUUID();
     setAckHumanMessage(async () => {
       throw new Error("数据库内部详情", { cause: { code: "22021", message: "invalid byte sequence for encoding UTF8: 0x00" } });
     });
     try {
       await assert.rejects(
-        call("ack_human_message", { message_id: randomUUID(), summary: "已收到并纳入" }),
+        call("ack_human_message", { message_id: messageId, summary: "已收到并纳入" }),
         (error: unknown) => {
           assert.ok(error instanceof PlatformRuntimeHandlerError);
           assert.equal(error.code, "OPERATION_REJECTED");
           assert.equal(error.rejection?.statusCode, 422);
           assert.equal(error.rejection?.errorCode, "invalid_payload");
+          assert.equal(error.rejection?.path, "payload");
           assert.equal(error.rejection?.retryable, true);
           assert.match(error.message, /U\+0000/);
           assert.doesNotMatch(error.message, /数据库内部详情|invalid byte sequence|22021/);
           return true;
         },
       );
+
+      // 非 U+0000 PostgreSQL 异常（如 40P01 死锁或非 0x00 的 22021）不得误转为 OPERATION_REJECTED 或回显给调用方
+      const deadlockErr = Object.assign(new Error("deadlock detected on relation secret_table"), { code: "40P01" });
+      setAckHumanMessage(async () => { throw deadlockErr; });
+      await assert.rejects(
+        call("ack_human_message", { message_id: messageId, summary: "已收到并纳入" }),
+        (error: unknown) => {
+          assert.ok(error instanceof PlatformRuntimeHandlerError);
+          assert.equal(error.code, "HANDLER_FAILED");
+          assert.notEqual(error.code, "OPERATION_REJECTED");
+          assert.doesNotMatch(error.message, /deadlock|secret_table|40P01/);
+          return true;
+        },
+      );
+
+      // 已知业务拒绝码仍映射为 422 invalid_payload (path: message_id)
+      const bizErr = Object.assign(new Error("消息不属于当前 Job"), { code: "HUMAN_MESSAGE_NOT_TARGET" });
+      setAckHumanMessage(async () => { throw bizErr; });
+      await assert.rejects(
+        call("ack_human_message", { message_id: messageId, summary: "已收到并纳入" }),
+        (error: unknown) => {
+          assert.ok(error instanceof PlatformRuntimeHandlerError);
+          assert.equal(error.code, "OPERATION_REJECTED");
+          assert.equal(error.rejection?.statusCode, 422);
+          assert.equal(error.rejection?.path, "message_id");
+          return true;
+        },
+      );
+
+      // 同会话修正重提成功，随后正常完成
+      setAckHumanMessage(async () => ({ delivery_status: "acknowledged" }));
+      await call("ack_human_message", { message_id: messageId, summary: "已收到并纳入" });
     } finally {
       setAckHumanMessage();
     }
