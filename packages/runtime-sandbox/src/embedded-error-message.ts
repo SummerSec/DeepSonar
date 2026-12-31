@@ -2,16 +2,21 @@
 
 const MAX_UNWRAP = 6;
 const MAX_SCAN = 8 * 1024;
+const MAX_JSON_CANDIDATES = 32;
+const MAX_SCAN_STEPS = MAX_SCAN * 2;
 const SECRET_JSON_KEY = /"(?:api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|password|secret|token)"\s*:/iu;
+
+interface ScanBudget {
+  candidates: number;
+  steps: number;
+}
 
 export function preferInnerJsonErrorMessage(raw: string): { message: string; detail?: string } {
   if (!raw) return { message: raw };
-  const found = firstEmbeddedJsonObject(raw);
+  const found = findEmbeddedErrorMessage(raw, 0);
   if (!found) return { message: raw };
-  const inner = innermostJsonMessage(found.value);
-  if (!inner) return { message: raw };
   const prefix = stripTrailingColon(raw.slice(0, found.start));
-  const message = prefix ? `${prefix}: ${inner}` : inner;
+  const message = prefix ? `${prefix}: ${found.message}` : found.message;
   if (message === raw) return { message: raw };
   return SECRET_JSON_KEY.test(raw) ? { message } : { message, detail: raw };
 }
@@ -21,13 +26,10 @@ function innermostJsonMessage(value: unknown, depth = 0): string | undefined {
   if (typeof value === "string") {
     const trimmed = value.trim();
     if (!trimmed) return undefined;
-    const embedded = firstEmbeddedJsonObject(trimmed);
+    const embedded = findEmbeddedErrorMessage(trimmed, depth + 1);
     if (embedded) {
-      const nested = innermostJsonMessage(embedded.value, depth + 1);
-      if (nested) {
-        const prefix = stripTrailingColon(trimmed.slice(0, embedded.start));
-        return prefix ? `${prefix}: ${nested}` : nested;
-      }
+      const prefix = stripTrailingColon(trimmed.slice(0, embedded.start));
+      return prefix ? `${prefix}: ${embedded.message}` : embedded.message;
     }
     return value;
   }
@@ -47,19 +49,39 @@ function stripTrailingColon(text: string): string {
   return text.trimEnd().replace(/:+$/u, "").trimEnd();
 }
 
-function firstEmbeddedJsonObject(text: string): { start: number; value: unknown } | undefined {
+function findEmbeddedErrorMessage(text: string, depth: number): { start: number; message: string } | undefined {
+  if (depth >= MAX_UNWRAP) return undefined;
   const limit = Math.min(text.length, MAX_SCAN);
-  const start = text.slice(0, limit).indexOf("{");
-  if (start < 0) return undefined;
-  const value = parseJsonObjectAt(text, start, limit);
-  return value === undefined ? undefined : { start, value };
+  const budget: ScanBudget = { candidates: 0, steps: 0 };
+  let cursor = 0;
+  while (cursor < limit && budget.candidates < MAX_JSON_CANDIDATES && budget.steps < MAX_SCAN_STEPS) {
+    const start = text.indexOf("{", cursor);
+    if (start < 0 || start >= limit) return undefined;
+    const parsed = parseJsonObjectAt(text, start, limit, budget);
+    if (!parsed) {
+      cursor = start + 1;
+      continue;
+    }
+    const inner = innermostJsonMessage(parsed.value, depth);
+    if (inner) return { start, message: inner };
+    // Skip past valid non-error JSON objects without slicing into their nested properties.
+    cursor = parsed.end + 1;
+  }
+  return undefined;
 }
 
-function parseJsonObjectAt(text: string, start: number, limit: number): unknown | undefined {
+function parseJsonObjectAt(
+  text: string,
+  start: number,
+  limit: number,
+  budget: ScanBudget,
+): { value: unknown; end: number } | undefined {
   let depth = 0;
   let inString = false;
   let escape = false;
   for (let i = start; i < limit; i++) {
+    if (budget.steps >= MAX_SCAN_STEPS) return undefined;
+    budget.steps++;
     const ch = text[i]!;
     if (inString) {
       if (escape) escape = false;
@@ -75,8 +97,10 @@ function parseJsonObjectAt(text: string, start: number, limit: number): unknown 
     else if (ch === "}") {
       depth--;
       if (depth === 0) {
+        if (budget.candidates >= MAX_JSON_CANDIDATES) return undefined;
+        budget.candidates++;
         try {
-          return JSON.parse(text.slice(start, i + 1));
+          return { value: JSON.parse(text.slice(start, i + 1)), end: i };
         } catch {
           return undefined;
         }
