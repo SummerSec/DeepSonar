@@ -19,7 +19,12 @@ async function renderRoot(t: TestContext) {
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true });
   const { createRoot } = await import("react-dom/client");
   const container = document.getElementById("root")!;
-  const root = createRoot(container);
+  const { ConfirmDialogProvider } = await import("./components/ConfirmDialog.js");
+  const rawRoot = createRoot(container);
+  const root = {
+    render: (children: React.ReactNode) => rawRoot.render(createElement(ConfirmDialogProvider, { children })),
+    unmount: () => rawRoot.unmount(),
+  };
   t.after(() => {
     act(() => root.unmount());
     dom.window.close();

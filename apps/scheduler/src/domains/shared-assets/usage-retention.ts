@@ -4,6 +4,7 @@ import {
   DEFAULT_CANVAS_ARTIFACT_RETENTION_DAYS,
   DEFAULT_SHARED_ASSET_RETENTION_DAYS,
   type SharedAssetLifecycle,
+  type SharedAssetPurgeItem,
   type SharedAssetRetentionAction,
   type SharedAssetRetentionHoldReason,
   type SharedAssetRetentionProjection,
@@ -43,6 +44,7 @@ export const ACTIVE_JOB_STATUSES_FOR_RETENTION = [
 export interface SharedAssetProjectRetentionPolicy {
   project_id: string;
   platform_enabled: boolean;
+  purge_enabled: boolean;
   retention_enabled: boolean;
   retention_days: number | null;
   canvas_artifact_retention_days: number;
@@ -103,6 +105,7 @@ export function buildSharedAssetUsageSummary(input: {
   last_accessed_at: Date | string | null;
 }): SharedAssetUsageSummary {
   const observed =
+    input.last_used_at != null ||
     input.delivered_count > 0 ||
     input.cited_count > 0 ||
     input.preview_ok_count > 0 ||
@@ -223,7 +226,9 @@ export function evaluateArchivedAssetPurge(input: {
   scopeType: "platform" | "project" | "finding";
   status: "active" | "archived" | "quarantined";
   archivedAt: Date | null;
+  reviewHold?: boolean;
   policy: {
+    purge_enabled: boolean;
     retention_enabled: boolean;
     archived_purge_days: number;
   };
@@ -243,17 +248,13 @@ export function evaluateArchivedAssetPurge(input: {
   if (!input.policy.retention_enabled) holds.push("retention_disabled");
   else if (!purgeDays || purgeDays < 1) holds.push("policy_not_configured");
 
+  if (!input.policy.purge_enabled) holds.push("purge_disabled");
+  if (input.reviewHold) holds.push("review_hold");
   if (input.assetFacts.citedCount > 0) holds.push("cited_by_report");
   if (input.assetFacts.messageAttachmentCount > 0) holds.push("attached_to_message");
   if (input.assetFacts.activeJobCandidateCount > 0) holds.push("active_job_candidate");
 
-  const hasHardHold = holds.some((reason) =>
-    reason === "quarantined" ||
-    reason === "non_project_scope" ||
-    reason === "cited_by_report" ||
-    reason === "attached_to_message" ||
-    reason === "active_job_candidate",
-  );
+  const hasHardHold = holds.length > 0;
 
   let purgeAt: string | null = null;
   if (input.policy.retention_enabled && purgeDays >= 1) {
@@ -285,12 +286,16 @@ export function evaluateCanvasArtifactPurge(input: {
   scopeType: "platform" | "project" | "finding";
   lifecycle: SharedAssetLifecycle;
   status: "active" | "archived" | "quarantined";
+  reviewHold?: boolean;
   policy: {
+    purge_enabled: boolean;
     retention_enabled: boolean;
     canvas_artifact_retention_days: number;
   };
   latestVersionCreatedAt: Date;
   restoredAt?: Date | null;
+  canvasStatus?: CanvasState["status"];
+  canvasPaused?: boolean;
   canvasCompletedAt?: Date | null;
   canvasHasActiveJob: boolean;
   now?: Date;
@@ -310,30 +315,26 @@ export function evaluateCanvasArtifactPurge(input: {
   if (!input.policy.retention_enabled) holds.push("retention_disabled");
   else if (!retentionDays || retentionDays < 1) holds.push("policy_not_configured");
 
+  if (!input.policy.purge_enabled) holds.push("purge_disabled");
+  if (input.reviewHold) holds.push("review_hold");
   if (input.assetFacts.citedCount > 0) holds.push("cited_by_report");
   if (input.assetFacts.messageAttachmentCount > 0) holds.push("attached_to_message");
+  if ((input.canvasStatus !== "archived" && input.canvasStatus !== "completed")
+      || input.canvasPaused !== false || !toIso(input.canvasCompletedAt)) {
+    holds.push("canvas_unfinished");
+  }
   if (input.canvasHasActiveJob || input.assetFacts.activeJobCandidateCount > 0) {
     holds.push("active_job_candidate");
   }
 
-  const hasHardHold = holds.some((reason) =>
-    reason === "quarantined" ||
-    reason === "non_project_scope" ||
-    reason === "cited_by_report" ||
-    reason === "attached_to_message" ||
-    reason === "active_job_candidate",
-  );
-
   let purgeAt: string | null = null;
-  if (input.policy.retention_enabled && retentionDays >= 1) {
+  if (holds.length === 0) {
     const anchor = maxDate(input.canvasCompletedAt, input.latestVersionCreatedAt, input.restoredAt) ?? input.latestVersionCreatedAt;
     const deadline = new Date(anchor.getTime() + retentionDays * DAY_MS);
     if (now.getTime() < deadline.getTime()) {
       holds.push("within_retention_window");
     }
-    if (!hasHardHold) {
-      purgeAt = deadline.toISOString();
-    }
+    purgeAt = deadline.toISOString();
   }
 
   return {
@@ -343,20 +344,15 @@ export function evaluateCanvasArtifactPurge(input: {
   };
 }
 
-/**
- * 画布重置（wipeCanvasRuntimeData）或删除任务时，同事务内立即物理删除该画布下
- * 未提升为 project_reusable、无报告引用、无消息附件且不被其他画布活跃作业引用的 canvas_artifact。
- * 必须在删除 task_reports / jobs 之前调用，确保引用检查真实可见。
- */
-export async function purgeCanvasArtifactsForCanvas(
-  tx: typeof sql | ISql,
-  canvasId: string,
-): Promise<number> {
+/** 在原引用消失前锁定可删除工件；调用者在同一事务内执行重试或删除。 */
+export async function lockPurgeableCanvasArtifacts(tx: ISql, canvasId: string): Promise<string[]> {
   const exec = tx as typeof sql;
   const activeStatuses = [...ACTIVE_JOB_STATUSES_FOR_RETENTION];
-  const deleted = await exec`
-    DELETE FROM shared_assets a
+  const rows = await exec`
+    SELECT a.id FROM shared_assets a
+      JOIN shared_asset_project_policies p ON p.project_id = a.project_id AND p.purge_enabled
      WHERE a.scope_type = 'project'
+       AND NOT a.review_hold
        AND a.lifecycle = 'canvas_artifact'
        AND a.source_canvas_id = ${canvasId}
        AND a.status <> 'quarantined'
@@ -395,8 +391,8 @@ export async function purgeCanvasArtifactsForCanvas(
               )
             )
        )
-     RETURNING a.id`;
-  return deleted.length;
+     FOR UPDATE OF a FOR SHARE OF p`;
+  return rows.map(row => String(row.id));
 }
 
 export async function recordSharedAssetUsage(
@@ -644,33 +640,54 @@ function aggregateVersionFacts(versions: AssetVersionUsageRaw[]) {
   };
 }
 
-function summarizeAssetVersions(
-  versions: AssetVersionUsageRaw[],
-  meta: {
-    scopeType: "platform" | "project" | "finding";
-    status: "active" | "archived" | "quarantined";
-    policy: { retention_enabled: boolean; retention_days: number | null; retention_action: SharedAssetRetentionAction };
-    restoredAt?: Date | null;
-    now?: Date;
-  },
-): {
-  usage: SharedAssetUsageSummary;
-  versions_usage: SharedAssetVersionUsageSummary[];
-  retention: SharedAssetRetentionProjection;
-  latestVersionCreatedAt: Date;
-  facts: ReturnType<typeof aggregateVersionFacts>["facts"];
-} {
-  const agg = aggregateVersionFacts(versions);
-  const retention = evaluateSharedAssetRetention({
-    scopeType: meta.scopeType,
-    status: meta.status,
-    policy: meta.policy,
-    latestVersionCreatedAt: agg.latestVersionCreatedAt,
-    restoredAt: meta.restoredAt ?? null,
-    now: meta.now,
-    assetFacts: agg.facts,
-  });
-  return { ...agg, retention };
+type AssetForRetention = {
+  id: string;
+  scope_type: "platform" | "project" | "finding";
+  project_id: string | null;
+  status: "active" | "archived" | "quarantined";
+  lifecycle: SharedAssetLifecycle;
+  source_canvas_id: string | null;
+  archived_at: Date | string | null;
+  restored_at: Date | string | null;
+  review_hold: boolean;
+};
+
+type CanvasState = {
+  status: "archived" | "completed" | "unfinished";
+  paused: boolean;
+  hasActiveJob: boolean;
+  completedAt: Date | null;
+};
+
+function retentionProjection(
+  asset: AssetForRetention,
+  policy: SharedAssetProjectRetentionPolicy,
+  agg: ReturnType<typeof aggregateVersionFacts>,
+  canvas: CanvasState | undefined,
+  now?: Date,
+): SharedAssetRetentionProjection {
+  const common = {
+    scopeType: asset.scope_type, status: asset.status, policy, now,
+    latestVersionCreatedAt: agg.latestVersionCreatedAt, restoredAt: toDate(asset.restored_at),
+    assetFacts: agg.facts, reviewHold: asset.review_hold,
+  };
+  const artifact = asset.lifecycle === "canvas_artifact";
+  if (!artifact && asset.status !== "archived") return evaluateSharedAssetRetention(common);
+  const purge = artifact
+    ? evaluateCanvasArtifactPurge({
+        ...common, lifecycle: asset.lifecycle, canvasStatus: canvas?.status,
+        canvasPaused: canvas?.paused, canvasCompletedAt: canvas?.completedAt,
+        canvasHasActiveJob: canvas?.hasActiveJob === true,
+      })
+    : evaluateArchivedAssetPurge({ ...common, archivedAt: toDate(asset.archived_at) });
+  return {
+    action: "purge",
+    enabled: policy.retention_enabled && policy.purge_enabled,
+    retention_days: artifact ? policy.canvas_artifact_retention_days : policy.archived_purge_days,
+    eligible: purge.eligible,
+    expires_at: purge.purge_at,
+    hold_reasons: purge.hold_reasons,
+  };
 }
 
 export async function readSharedAssetProjectPolicy(
@@ -679,7 +696,7 @@ export async function readSharedAssetProjectPolicy(
 ): Promise<SharedAssetProjectRetentionPolicy> {
   const exec = db as typeof sql;
   const [policy] = await exec`
-    SELECT project_id, platform_enabled, retention_enabled, retention_days,
+    SELECT project_id, platform_enabled, purge_enabled, retention_enabled, retention_days,
            canvas_artifact_retention_days, archived_purge_days, retention_action,
            revision, updated_by, updated_at
       FROM shared_asset_project_policies
@@ -688,6 +705,7 @@ export async function readSharedAssetProjectPolicy(
     return {
       project_id: projectId,
       platform_enabled: false,
+      purge_enabled: false,
       retention_enabled: DEFAULT_SHARED_ASSET_RETENTION_ENABLED,
       retention_days: DEFAULT_SHARED_ASSET_RETENTION_DAYS,
       canvas_artifact_retention_days: DEFAULT_CANVAS_ARTIFACT_RETENTION_DAYS,
@@ -699,6 +717,7 @@ export async function readSharedAssetProjectPolicy(
   return {
     project_id: String(policy.project_id),
     platform_enabled: Boolean(policy.platform_enabled),
+    purge_enabled: policy.purge_enabled === true,
     retention_enabled: Boolean(policy.retention_enabled),
     retention_days: policy.retention_days == null ? null : Number(policy.retention_days),
     canvas_artifact_retention_days: Number(policy.canvas_artifact_retention_days ?? DEFAULT_CANVAS_ARTIFACT_RETENTION_DAYS),
@@ -712,117 +731,82 @@ export async function readSharedAssetProjectPolicy(
 
 export async function loadSharedAssetUsageProjections(
   db: typeof sql | ISql,
-  items: Array<{
-    id: string;
-    scope_type: "platform" | "project" | "finding";
-    project_id: string | null;
-    status: "active" | "archived" | "quarantined";
-    restored_at?: Date | string | null;
-  }>,
+  items: AssetForRetention[],
   now?: Date,
-): Promise<Map<string, {
-  usage: SharedAssetUsageSummary;
-  versions_usage: SharedAssetVersionUsageSummary[];
-  retention: SharedAssetRetentionProjection;
-}>> {
-  const result = new Map<string, {
-    usage: SharedAssetUsageSummary;
-    versions_usage: SharedAssetVersionUsageSummary[];
-    retention: SharedAssetRetentionProjection;
-  }>();
-  if (!items.length) return result;
-
-  const assetIds = items.map((item) => item.id);
-  const projectIds = [...new Set(items.map((item) => item.project_id).filter((id): id is string => Boolean(id)))];
+) {
   const exec = db as typeof sql;
-
-  const [versionRows, policyRows] = await Promise.all([
-    queryAssetVersionsUsage(exec, assetIds),
-    projectIds.length
-      ? exec`
-          SELECT project_id, retention_enabled, retention_days, retention_action
-            FROM shared_asset_project_policies
-           WHERE project_id = ANY(${projectIds}::uuid[])`
-      : Promise.resolve([]),
+  const projectIds = [...new Set(items.flatMap(item => item.project_id ? [item.project_id] : []))];
+  const canvasIds = [...new Set(items.flatMap(item =>
+    item.lifecycle === "canvas_artifact" && item.source_canvas_id ? [item.source_canvas_id] : []))];
+  const [versions, policies, canvases] = await Promise.all([
+    queryAssetVersionsUsage(exec, items.map(item => item.id)),
+    Promise.all(projectIds.map(id => readSharedAssetProjectPolicy(exec, id))),
+    queryCanvasStates(exec, canvasIds, now),
   ]);
-
+  const byProject = new Map(policies.map(policy => [policy.project_id, policy]));
   const byAsset = new Map<string, AssetVersionUsageRaw[]>();
-  for (const row of versionRows) {
+  for (const row of versions) {
     const list = byAsset.get(row.asset_id) ?? [];
     list.push(row);
     byAsset.set(row.asset_id, list);
   }
-  const policies = new Map<string, { retention_enabled: boolean; retention_days: number | null; retention_action: SharedAssetRetentionAction }>();
-  for (const row of policyRows) {
-    policies.set(String(row.project_id), {
-      retention_enabled: Boolean(row.retention_enabled),
-      retention_days: row.retention_days == null ? null : Number(row.retention_days),
-      retention_action: "archive",
-    });
-  }
-
-  for (const item of items) {
-    const policy = (item.scope_type === "project" && item.project_id ? policies.get(item.project_id) : undefined) ?? (
-      item.scope_type === "project"
-        ? {
-            retention_enabled: DEFAULT_SHARED_ASSET_RETENTION_ENABLED,
-            retention_days: DEFAULT_SHARED_ASSET_RETENTION_DAYS,
-            retention_action: "archive" as const,
-          }
-        : {
-            retention_enabled: false,
-            retention_days: null,
-            retention_action: "archive" as const,
-          }
-    );
-    const versions = byAsset.get(item.id) ?? [];
-    const summary = summarizeAssetVersions(versions, {
-      scopeType: item.scope_type,
-      status: item.status,
-      policy,
-      restoredAt: toDate(item.restored_at),
-      now,
-    });
-    result.set(item.id, {
-      usage: summary.usage,
-      versions_usage: summary.versions_usage,
-      retention: summary.retention,
-    });
-  }
-  return result;
+  return new Map(items.map(item => {
+    const agg = aggregateVersionFacts(byAsset.get(item.id) ?? []);
+    const policy = item.scope_type === "project" && item.project_id ? byProject.get(item.project_id) : undefined;
+    const canvas = item.source_canvas_id ? canvases.get(item.source_canvas_id) : undefined;
+    const retention = policy ? retentionProjection(item, policy, agg, canvas, now)
+      : evaluateSharedAssetRetention({
+          scopeType: item.scope_type, status: item.status, policy: { retention_enabled: false, retention_days: null },
+          latestVersionCreatedAt: agg.latestVersionCreatedAt, assetFacts: agg.facts, now,
+        });
+    return [item.id, { usage: agg.usage, versions_usage: agg.versions_usage, retention, latestVersionCreatedAt: agg.latestVersionCreatedAt }];
+  }));
 }
 
-async function queryCanvasStates(
-  db: typeof sql | ISql,
-  canvasIds: string[],
-): Promise<Map<string, { hasActiveJob: boolean; completedAt: Date | null }>> {
-  const result = new Map<string, { hasActiveJob: boolean; completedAt: Date | null }>();
+async function queryCanvasStates(db: typeof sql, canvasIds: string[], now = new Date()): Promise<Map<string, CanvasState>> {
+  const result = new Map<string, CanvasState>();
   if (!canvasIds.length) return result;
-  const exec = db as typeof sql;
-  const activeStatuses = [...ACTIVE_JOB_STATUSES_FOR_RETENTION];
-  const rows = await exec`
-    SELECT c.id AS canvas_id,
-           c.archived_at,
-           EXISTS (
-             SELECT 1 FROM jobs j
-              WHERE j.canvas_id = c.id
-                AND j.status = ANY(${activeStatuses}::text[])
-           ) AS has_active_job,
-           (
-             SELECT max(COALESCE(j.finished_at, j.created_at))
-               FROM jobs j
-              WHERE j.canvas_id = c.id
-           ) AS last_job_finished_at
+  const rows = await db`
+    SELECT c.id, c.status, c.archived_at,
+           c.target_json ? 'schedule' AS scheduled, c.target_json #>> '{schedule,start_at}' AS start_at,
+           (jsonb_typeof(c.target_json) <> 'object'
+            OR COALESCE(c.target_json->'hub_paused', 'false'::jsonb) <> 'false'::jsonb
+            OR COALESCE(c.target_json#>'{convergence,hub_paused}', 'false'::jsonb) <> 'false'::jsonb
+            OR COALESCE(c.target_json#>'{convergence,auto_stopped}', 'false'::jsonb) <> 'false'::jsonb
+            OR COALESCE(c.target_json#>'{convergence,pending_confirmed_ids}', '[]'::jsonb) <> '[]'::jsonb
+            OR COALESCE(c.target_json#>'{execution_control,paused}', 'false'::jsonb) <> 'false'::jsonb
+            OR COALESCE(jsonb_typeof(c.target_json->'execution_control'), 'object') <> 'object'
+            OR COALESCE(jsonb_typeof(c.target_json->'convergence'), 'object') <> 'object') AS paused,
+           EXISTS (SELECT 1 FROM jobs j WHERE j.canvas_id = c.id
+                   AND j.status = ANY(${[...ACTIVE_JOB_STATUSES_FOR_RETENTION]}::text[])) AS has_active_job,
+           last_job.status AS job_status, last_job.started_at, last_job.finished_at,
+           root.status AS root_status, root.updated_at AS root_at,
+           report.status AS report_status, report.updated_at AS report_at
       FROM canvases c
+      LEFT JOIN LATERAL (
+        SELECT status, started_at, finished_at FROM jobs WHERE canvas_id = c.id
+         ORDER BY finished_at DESC NULLS FIRST, created_at DESC, id DESC LIMIT 1
+      ) last_job ON true
+      LEFT JOIN LATERAL (
+        SELECT status, updated_at FROM canvas_nodes WHERE canvas_id = c.id AND node_type = 'root'
+         ORDER BY updated_at DESC, id DESC LIMIT 1
+      ) root ON true
+      LEFT JOIN LATERAL (
+        SELECT status, updated_at FROM canvas_nodes WHERE canvas_id = c.id AND node_type = 'report'
+         ORDER BY updated_at DESC, id DESC LIMIT 1
+      ) report ON true
      WHERE c.id = ANY(${canvasIds}::text[])`;
   for (const row of rows) {
-    const completedAt = maxDate(
-      toDate(row.archived_at as Date | string | null),
-      toDate(row.last_job_finished_at as Date | string | null),
-    );
-    result.set(String(row.canvas_id), {
-      hasActiveJob: Boolean(row.has_active_job),
-      completedAt,
+    const archived = row.status === "archived" && row.archived_at != null;
+    const signals = [row.root_status, row.report_status].filter(status => status != null);
+    const waiting = row.scheduled && !(Date.parse(row.start_at) <= now.getTime());
+    const completed = row.status === "active" && !waiting && row.job_status === "succeeded" && row.started_at && row.finished_at
+      && signals.length > 0 && signals.every(status => ["succeeded", "success", "completed", "complete"].includes(status));
+    result.set(row.id, {
+      status: archived ? "archived" : completed ? "completed" : "unfinished",
+      paused: row.paused !== false,
+      hasActiveJob: row.has_active_job,
+      completedAt: maxDate(toDate(row.archived_at), toDate(row.finished_at), toDate(row.root_at), toDate(row.report_at)),
     });
   }
   return result;
@@ -838,6 +822,9 @@ async function queryCanvasStates(
 export async function sweepProjectSharedAssetRetention(input: {
   projectId: string;
   dryRun?: boolean;
+  purge?: "scheduled" | SharedAssetPurgeItem[];
+  archive?: Pick<SharedAssetRetentionSweepItem, "asset_id" | "current_version">[];
+  checkAccess?: (tx: ISql) => Promise<void>;
   actorType?: "user" | "internal";
   actorId?: string;
   now?: Date;
@@ -848,296 +835,108 @@ export async function sweepProjectSharedAssetRetention(input: {
   const limit = Math.min(Math.max(input.limit ?? RETENTION_SWEEP_BATCH_LIMIT, 1), 200);
   const policy = await readSharedAssetProjectPolicy(sql, input.projectId);
 
-  const assets = await sql`
+  const assets = await sql<(AssetForRetention & { logical_key: string; current_version: number })[]>`
     SELECT id, scope_type, project_id, logical_key, status, lifecycle, source_canvas_id,
-           current_version, archived_at, restored_at
+           current_version, archived_at, restored_at, review_hold
       FROM shared_assets
-     WHERE scope_type = 'project'
-       AND project_id = ${input.projectId}
-       AND status IN ('active', 'archived')
+     WHERE scope_type = 'project' AND project_id = ${input.projectId} AND status IN ('active', 'archived')
      ORDER BY created_at ASC, id ASC`;
-
-  const assetIds = assets.map((row) => String(row.id));
-  const canvasIds = [
-    ...new Set(
-      assets
-        .filter((row) => row.lifecycle === "canvas_artifact" && row.source_canvas_id)
-        .map((row) => String(row.source_canvas_id)),
-    ),
-  ];
-
-  const [versionRows, canvasStates] = await Promise.all([
-    queryAssetVersionsUsage(sql, assetIds),
-    queryCanvasStates(sql, canvasIds),
-  ]);
-  const byAsset = new Map<string, AssetVersionUsageRaw[]>();
-  for (const row of versionRows) {
-    const list = byAsset.get(row.asset_id) ?? [];
-    list.push(row);
-    byAsset.set(row.asset_id, list);
-  }
-
+  const projections = await loadSharedAssetUsageProjections(sql, assets, now);
   const protectedCounts: Partial<Record<SharedAssetRetentionHoldReason, number>> = {};
   const archivedPurgeProtectedCounts: Partial<Record<SharedAssetRetentionHoldReason, number>> = {};
   const archiveCandidates: SharedAssetRetentionSweepItem[] = [];
-  const archivedPurgeCandidates: Array<{ asset_id: string; logical_key: string; current_version: number; purge_at: string }> = [];
-  const canvasPurgeCandidates: Array<{ asset_id: string; logical_key: string; current_version: number; purge_at: string }> = [];
+  const purgeCandidates: SharedAssetPurgeItem[] = [];
   let activeReusableScanned = 0;
-
+  let canvasEligible = 0;
   for (const asset of assets) {
-    const id = String(asset.id);
-    const status = asset.status as "active" | "archived";
-    const lifecycle = (asset.lifecycle === "canvas_artifact" ? "canvas_artifact" : "project_reusable") as SharedAssetLifecycle;
-    const versions = byAsset.get(id) ?? [];
-    const agg = aggregateVersionFacts(versions);
-
-    if (lifecycle === "canvas_artifact") {
-      const cState = asset.source_canvas_id ? canvasStates.get(String(asset.source_canvas_id)) : undefined;
-      const purge = evaluateCanvasArtifactPurge({
-        scopeType: "project",
-        lifecycle,
-        status,
-        policy,
-        latestVersionCreatedAt: agg.latestVersionCreatedAt,
-        restoredAt: toDate(asset.restored_at as Date | string | null),
-        canvasCompletedAt: cState?.completedAt ?? null,
-        canvasHasActiveJob: cState?.hasActiveJob ?? false,
-        now,
-        assetFacts: agg.facts,
-      });
-      if (purge.eligible && purge.purge_at) {
-        canvasPurgeCandidates.push({
-          asset_id: id,
-          logical_key: String(asset.logical_key),
-          current_version: Number(asset.current_version),
-          purge_at: purge.purge_at,
-        });
-      }
+    const projection = projections.get(asset.id);
+    if (!projection) continue;
+    const { retention, latestVersionCreatedAt } = projection;
+    if (retention.action === "archive") activeReusableScanned++;
+    if (!retention.eligible || !retention.expires_at) {
+      const counts = retention.action === "archive" ? protectedCounts : archivedPurgeProtectedCounts;
+      for (const reason of retention.hold_reasons) counts[reason] = (counts[reason] ?? 0) + 1;
       continue;
     }
-
-    if (status === "active") {
-      activeReusableScanned += 1;
-      const retention = evaluateSharedAssetRetention({
-        scopeType: "project",
-        status,
-        policy,
-        latestVersionCreatedAt: agg.latestVersionCreatedAt,
-        restoredAt: toDate(asset.restored_at as Date | string | null),
-        now,
-        assetFacts: agg.facts,
-      });
-      if (!retention.eligible) {
-        for (const reason of retention.hold_reasons) {
-          protectedCounts[reason] = (protectedCounts[reason] ?? 0) + 1;
-        }
-        continue;
-      }
-      if (retention.expires_at) {
-        archiveCandidates.push({
-          asset_id: id,
-          logical_key: String(asset.logical_key),
-          current_version: Number(asset.current_version),
-          latest_version_created_at: agg.latestVersionCreatedAt.toISOString(),
-          expires_at: retention.expires_at,
-        });
-      }
-      continue;
-    }
-
-    if (status === "archived") {
-      const purge = evaluateArchivedAssetPurge({
-        scopeType: "project",
-        status,
-        archivedAt: toDate(asset.archived_at as Date | string | null),
-        policy,
-        now,
-        assetFacts: agg.facts,
-      });
-      if (!purge.eligible) {
-        for (const reason of purge.hold_reasons) {
-          archivedPurgeProtectedCounts[reason] = (archivedPurgeProtectedCounts[reason] ?? 0) + 1;
-        }
-        continue;
-      }
-      if (purge.purge_at) {
-        archivedPurgeCandidates.push({
-          asset_id: id,
-          logical_key: String(asset.logical_key),
-          current_version: Number(asset.current_version),
-          purge_at: purge.purge_at,
-        });
-      }
+    const item = { asset_id: asset.id, logical_key: asset.logical_key, current_version: asset.current_version };
+    if (retention.action === "archive") {
+      archiveCandidates.push({ ...item, latest_version_created_at: latestVersionCreatedAt.toISOString(), expires_at: retention.expires_at });
+    } else {
+      purgeCandidates.push({ ...item, lifecycle: asset.lifecycle, purge_at: retention.expires_at });
+      if (asset.lifecycle === "canvas_artifact") canvasEligible++;
     }
   }
 
   let archivedCount = 0;
   let archivedPurgedCount = 0;
   let canvasArtifactsPurgedCount = 0;
-
+  const archiveScope = input.archive ?? (Array.isArray(input.purge) ? [] : undefined);
+  const candidates = archiveCandidates.filter(candidate => dryRun || !archiveScope || archiveScope.some(item =>
+    item.asset_id === candidate.asset_id && item.current_version === candidate.current_version
+  )).slice(0, limit);
+  const purgeScope = input.purge;
+  const purgeBatch = purgeCandidates.filter(candidate => dryRun || purgeScope === "scheduled" || purgeScope?.some(item =>
+    item.asset_id === candidate.asset_id && item.current_version === candidate.current_version
+    && item.lifecycle === candidate.lifecycle && item.purge_at === candidate.purge_at
+    && item.logical_key === candidate.logical_key
+  )).slice(0, limit - candidates.length);
   if (!dryRun && policy.retention_enabled) {
-    // Stage 1: project_reusable 逻辑归档
-    if (policy.retention_days && archiveCandidates.length > 0) {
-      for (const candidate of archiveCandidates.slice(0, limit)) {
-        const archived = await sql.begin(async (tx) => {
-          const [projectRow] = await tx`SELECT id FROM projects WHERE id = ${input.projectId} FOR SHARE`;
-          if (!projectRow) return false;
-          const [locked] = await tx`
-            SELECT id, scope_type, project_id, logical_key, status, lifecycle, current_version, restored_at
-              FROM shared_assets
-             WHERE id = ${candidate.asset_id}
-               AND scope_type = 'project'
-               AND project_id = ${input.projectId}
-               AND status = 'active'
-               AND lifecycle = 'project_reusable'
-               FOR UPDATE`;
-          if (!locked) return false;
-          const freshPolicy = await readSharedAssetProjectPolicy(tx, input.projectId);
-          const freshVersions = await queryAssetVersionsUsage(tx, [candidate.asset_id]);
-          const freshSummary = summarizeAssetVersions(freshVersions, {
-            scopeType: "project",
-            status: "active",
-            policy: freshPolicy,
-            restoredAt: toDate(locked.restored_at as Date | string | null),
-            now,
-          });
-          if (!freshSummary.retention.eligible) return false;
-          await tx`
-            UPDATE shared_assets
-               SET status = 'archived', archived_at = COALESCE(archived_at, ${now})
-             WHERE id = ${candidate.asset_id}`;
-          await insertAuditLog(tx, {
-            actorType: input.actorType ?? "internal",
-            actorId: input.actorId ?? "retention_sweeper",
-            action: "shared_asset.retention.archive",
-            projectId: input.projectId,
-            resourceType: "shared_asset",
-            resourceId: candidate.asset_id,
-            before: { status: "active", current_version: Number(locked.current_version) },
-            after: {
-              status: "archived",
-              logical_key: String(locked.logical_key),
-              retention_days: freshPolicy.retention_days,
-              expires_at: freshSummary.retention.expires_at,
-            },
-            result: "ok",
-          });
-          return true;
-        });
-        if (archived) archivedCount += 1;
-      }
-    }
-
-    // Stage 2: archived 资产满宽限期且无引用后物理删除元数据行（Blob 由全库零引用 GC 安全回收）
-    for (const candidate of archivedPurgeCandidates.slice(0, limit)) {
-      const purged = await sql.begin(async (tx) => {
-        const [projectRow] = await tx`SELECT id FROM projects WHERE id = ${input.projectId} FOR SHARE`;
-        if (!projectRow) return false;
-        const [locked] = await tx`
-          SELECT id, scope_type, project_id, logical_key, status, lifecycle, current_version, archived_at
-            FROM shared_assets
-           WHERE id = ${candidate.asset_id}
-             AND scope_type = 'project'
-             AND project_id = ${input.projectId}
-             AND status = 'archived'
+    for (const candidate of [...candidates, ...purgeBatch]) {
+      const purge = "purge_at" in candidate;
+      const applied = await sql.begin(async tx => {
+        const [project] = await tx`SELECT id FROM projects WHERE id = ${input.projectId} FOR SHARE`;
+        if (!project) return false;
+        await input.checkAccess?.(tx);
+        // 与任务重试一致，先锁画布再锁工件，暂停和重新调度不能穿过最终判定。
+        if (purge && candidate.lifecycle === "canvas_artifact") {
+          await tx`SELECT id FROM canvases WHERE id = (
+            SELECT source_canvas_id FROM shared_assets WHERE id = ${candidate.asset_id}
+          ) FOR UPDATE`;
+        }
+        const [locked] = await tx<AssetForRetention[]>`
+          SELECT * FROM shared_assets
+           WHERE id = ${candidate.asset_id} AND scope_type = 'project' AND project_id = ${input.projectId}
+             AND current_version = ${candidate.current_version} AND logical_key = ${candidate.logical_key}
+             AND lifecycle = ${purge ? candidate.lifecycle : "project_reusable"}
              FOR UPDATE`;
         if (!locked) return false;
-        const freshPolicy = await readSharedAssetProjectPolicy(tx, input.projectId);
-        const freshVersions = await queryAssetVersionsUsage(tx, [candidate.asset_id]);
-        const freshAgg = aggregateVersionFacts(freshVersions);
-        const check = evaluateArchivedAssetPurge({
-          scopeType: "project",
-          status: "archived",
-          archivedAt: toDate(locked.archived_at as Date | string | null),
-          policy: freshPolicy,
-          now,
-          assetFacts: freshAgg.facts,
-        });
-        if (!check.eligible) return false;
-        await tx`DELETE FROM shared_assets WHERE id = ${candidate.asset_id}`;
+        const fresh = (await loadSharedAssetUsageProjections(tx, [locked], now)).get(locked.id)?.retention;
+        if (!fresh?.eligible || fresh.action !== (purge ? "purge" : "archive")) return false;
+        if (purge) {
+          if (fresh.expires_at !== candidate.purge_at) return false;
+          await tx`DELETE FROM shared_assets WHERE id = ${locked.id}`;
+        } else {
+          await tx`UPDATE shared_assets SET status = 'archived', archived_at = ${now} WHERE id = ${locked.id}`;
+        }
         await insertAuditLog(tx, {
           actorType: input.actorType ?? "internal",
           actorId: input.actorId ?? "retention_sweeper",
-          action: "shared_asset.retention.purge",
+          action: !purge ? "shared_asset.retention.archive" : locked.lifecycle === "canvas_artifact"
+            ? "shared_asset.retention.purge_canvas_artifact" : "shared_asset.retention.purge",
           projectId: input.projectId,
           resourceType: "shared_asset",
-          resourceId: candidate.asset_id,
-          before: { status: "archived", current_version: Number(locked.current_version) },
-          after: {
-            deleted: true,
-            logical_key: String(locked.logical_key),
-            archived_purge_days: freshPolicy.archived_purge_days,
-            purge_at: check.purge_at,
-          },
+          resourceId: locked.id,
+          before: { status: locked.status, lifecycle: locked.lifecycle, current_version: candidate.current_version },
+          after: purge
+            ? { deleted: true, ...candidate, retention_days: fresh.retention_days }
+            : { status: "archived", ...candidate, retention_days: fresh.retention_days },
           result: "ok",
         });
         return true;
       });
-      if (purged) archivedPurgedCount += 1;
-    }
-
-    // Short-cycle: canvas_artifact 到期且无引用后物理删除元数据行
-    for (const candidate of canvasPurgeCandidates.slice(0, limit)) {
-      const purged = await sql.begin(async (tx) => {
-        const [projectRow] = await tx`SELECT id FROM projects WHERE id = ${input.projectId} FOR SHARE`;
-        if (!projectRow) return false;
-        const [locked] = await tx`
-          SELECT id, scope_type, project_id, logical_key, status, lifecycle, source_canvas_id,
-                 current_version, restored_at
-            FROM shared_assets
-           WHERE id = ${candidate.asset_id}
-             AND scope_type = 'project'
-             AND project_id = ${input.projectId}
-             AND lifecycle = 'canvas_artifact'
-             AND status <> 'quarantined'
-             FOR UPDATE`;
-        if (!locked) return false;
-        const freshPolicy = await readSharedAssetProjectPolicy(tx, input.projectId);
-        const [freshVersions, freshCanvasStates] = await Promise.all([
-          queryAssetVersionsUsage(tx, [candidate.asset_id]),
-          locked.source_canvas_id ? queryCanvasStates(tx, [String(locked.source_canvas_id)]) : Promise.resolve(new Map()),
-        ]);
-        const freshAgg = aggregateVersionFacts(freshVersions);
-        const cState = locked.source_canvas_id ? freshCanvasStates.get(String(locked.source_canvas_id)) : undefined;
-        const check = evaluateCanvasArtifactPurge({
-          scopeType: "project",
-          lifecycle: "canvas_artifact",
-          status: locked.status as "active" | "archived",
-          policy: freshPolicy,
-          latestVersionCreatedAt: freshAgg.latestVersionCreatedAt,
-          restoredAt: toDate(locked.restored_at as Date | string | null),
-          canvasCompletedAt: cState?.completedAt ?? null,
-          canvasHasActiveJob: cState?.hasActiveJob ?? false,
-          now,
-          assetFacts: freshAgg.facts,
-        });
-        if (!check.eligible) return false;
-        await tx`DELETE FROM shared_assets WHERE id = ${candidate.asset_id}`;
-        await insertAuditLog(tx, {
-          actorType: input.actorType ?? "internal",
-          actorId: input.actorId ?? "retention_sweeper",
-          action: "shared_asset.retention.purge_canvas_artifact",
-          projectId: input.projectId,
-          resourceType: "shared_asset",
-          resourceId: candidate.asset_id,
-          before: { status: String(locked.status), lifecycle: "canvas_artifact", current_version: Number(locked.current_version) },
-          after: {
-            deleted: true,
-            logical_key: String(locked.logical_key),
-            canvas_artifact_retention_days: freshPolicy.canvas_artifact_retention_days,
-            purge_at: check.purge_at,
-          },
-          result: "ok",
-        });
-        return true;
-      });
-      if (purged) canvasArtifactsPurgedCount += 1;
+      if (!applied) continue;
+      if (!purge) archivedCount++;
+      else if (candidate.lifecycle === "canvas_artifact") canvasArtifactsPurgedCount++;
+      else archivedPurgedCount++;
     }
   }
 
   return {
     project_id: input.projectId,
     dry_run: dryRun,
+    limit,
+    purge_enabled: policy.purge_enabled,
+    purge_candidates: purgeBatch,
     retention_enabled: policy.retention_enabled,
     retention_days: policy.retention_days,
     canvas_artifact_retention_days: policy.canvas_artifact_retention_days,
@@ -1146,13 +945,13 @@ export async function sweepProjectSharedAssetRetention(input: {
     scanned: activeReusableScanned,
     eligible_count: archiveCandidates.length,
     archived_count: archivedCount,
-    canvas_artifacts_eligible_count: canvasPurgeCandidates.length,
+    canvas_artifacts_eligible_count: canvasEligible,
     canvas_artifacts_purged_count: canvasArtifactsPurgedCount,
-    archived_purge_eligible_count: archivedPurgeCandidates.length,
+    archived_purge_eligible_count: purgeCandidates.length - canvasEligible,
     archived_purged_count: archivedPurgedCount,
     protected_counts: protectedCounts,
     archived_purge_protected_counts: archivedPurgeProtectedCounts,
-    candidates: archiveCandidates.slice(0, limit),
+    candidates,
   };
 }
 
@@ -1183,16 +982,21 @@ export async function runSharedAssetRetentionCleanupPass(options: {
   let canvasArtifactsPurgedCount = 0;
   for (const row of optedIn) {
     if (options.signal?.aborted) break;
-    const result = await sweepProjectSharedAssetRetention({
-      projectId: String(row.project_id),
-      dryRun: false,
-      actorType: "internal",
-      actorId: "retention_sweeper",
-      now: options.now,
-    });
-    archivedCount += result.archived_count;
-    purgedCount += result.archived_purged_count;
-    canvasArtifactsPurgedCount += result.canvas_artifacts_purged_count;
+    try {
+      const result = await sweepProjectSharedAssetRetention({
+        projectId: String(row.project_id),
+        dryRun: false,
+        purge: "scheduled",
+        actorType: "internal",
+        actorId: "retention_sweeper",
+        now: options.now,
+      });
+      archivedCount += result.archived_count;
+      purgedCount += result.archived_purged_count;
+      canvasArtifactsPurgedCount += result.canvas_artifacts_purged_count;
+    } catch (error) {
+      warnSwallowedError("shared-assets", "retention_project", error, { project_id: String(row.project_id) });
+    }
   }
 
   let blobGc: BlobGcResult | null = null;

@@ -4,7 +4,8 @@ import { isOfficialSkillSource } from "./domains/skill-source/official-catalog.j
 import { config } from "./config.js";
 import { sql } from "./db.js";
 import { recordSystemAudit } from "./audit.js";
-import { readSkillSourceManifest } from "./job-skill-catalog.js";
+import { persistSkillSourceManifest, readSkillSourceManifest } from "./job-skill-catalog.js";
+import { lockSharedAssetBlob } from "./domains/shared-assets/blob-gc.js";
 import { contentHashOf, healRoleConfigSelectorsAfterSync, type SourceModule } from "./skill-sources.js";
 
 const HASH_RE = /^[0-9a-f]{64}$/;
@@ -150,6 +151,7 @@ export async function healthySkillSourceRevision(source: SkillSourceState, remot
 /** Stage candidate, or atomically auto-publish when trusted+enabled source has auto_update enabled (#1569). */
 export async function stageOrAutoPublishSkillSourceCandidate(input: {
   captured: SkillSourceState; hash: string; candidate: SkillSourceCandidate;
+  newCatalog?: SourceModule[];
   signal?: AbortSignal; assertLock: () => Promise<void>; allowAutoPublish?: boolean;
 }, db: typeof sql = sql): Promise<{
   candidateHash: string | null;
@@ -159,13 +161,21 @@ export async function stageOrAutoPublishSkillSourceCandidate(input: {
   const emptyCleanup = { role_configs_updated: 0, migrated: [], removed: [] };
   assertSkillSourceSyncActive(input.signal);
   if (!parseSkillSourceCandidate(input.candidate)) throw new SkillSourceCandidateError("SKILL_SOURCE_MANIFEST_INVALID");
-  let verifiedCatalog: SourceModule[];
-  try {
-    verifiedCatalog = await readSkillSourceManifest({ hash: input.hash, sourceId: input.captured.id,
-      commitSha: input.candidate.commit_sha, moduleCount: input.candidate.module_count, contentHash: input.candidate.content_hash });
-  } catch { throw new SkillSourceCandidateError("SKILL_SOURCE_MANIFEST_INVALID"); }
-  assertSkillSourceSyncActive(input.signal);
   return await db.begin(async (tx) => {
+    if (input.newCatalog) {
+      const hash = await persistSkillSourceManifest(tx, {
+        sourceId: input.captured.id, commitSha: input.candidate.commit_sha, catalog: input.newCatalog,
+      });
+      if (hash !== input.hash) throw new SkillSourceCandidateError("SKILL_SOURCE_MANIFEST_INVALID");
+    } else {
+      await lockSharedAssetBlob(tx, input.hash);
+    }
+    let verifiedCatalog: SourceModule[];
+    try {
+      verifiedCatalog = await readSkillSourceManifest({ hash: input.hash, sourceId: input.captured.id,
+        commitSha: input.candidate.commit_sha, moduleCount: input.candidate.module_count, contentHash: input.candidate.content_hash });
+    } catch { throw new SkillSourceCandidateError("SKILL_SOURCE_MANIFEST_INVALID"); }
+    assertSkillSourceSyncActive(input.signal);
     const [current] = await tx`SELECT * FROM skill_sources WHERE id = ${input.captured.id} FOR UPDATE` as SkillSourceState[];
     assertSkillSourceSyncActive(input.signal);
     if (!current || !sameSkillSourceIdentity(current, input.captured)

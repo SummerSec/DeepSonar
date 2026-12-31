@@ -2,10 +2,13 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
   isSharedAssetsCasVolumeName,
+  isMissingResourceError,
   type ManagedSharedAssetsCasVolume,
   type SharedAssetsCasVolumeManager,
 } from "@deepsonar/runtime-sandbox";
 import { config } from "./config.js";
+import { sql } from "./db.js";
+import { warnSwallowedError } from "./safe-error-log.js";
 import { managesHostDockerRuntime } from "./config.js";
 import { sharedAssetsCasVolumeManager } from "./runtime.js";
 
@@ -20,25 +23,19 @@ export interface CasVolumeGcResult {
   removedVolumes: string[];
 }
 
-async function listDockerMountedVolumeNames(): Promise<Set<string>> {
-  const { stdout: idsRaw } = await execFileAsync("docker", ["ps", "-a", "-q"], {
-    timeout: 15_000,
-    maxBuffer: 8 * 1024 * 1024,
-  });
-  const ids = idsRaw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  if (ids.length === 0) return new Set();
+export async function listDockerMountedVolumeNames(
+  run = async (args: string[]) => (await execFileAsync("docker", args, { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 })).stdout,
+): Promise<Set<string>> {
+  const ids = (await run(["ps", "-a", "-q", "--no-trunc"])).trim().split(/\s+/).filter(Boolean);
   const mounted = new Set<string>();
-  const chunkSize = 64;
-  for (let i = 0; i < ids.length; i += chunkSize) {
-    const chunk = ids.slice(i, i + chunkSize);
-    const { stdout } = await execFileAsync(
-      "docker",
-      ["inspect", "--format", "{{range .Mounts}}{{if eq .Type \"volume\"}}{{.Name}}\n{{end}}{{end}}", ...chunk],
-      { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 },
-    );
-    for (const line of stdout.split(/\r?\n/)) {
-      const name = line.trim();
-      if (name) mounted.add(name);
+  for (const id of ids) {
+    try {
+      const names = await run(["inspect", "--type", "container", "--format",
+        '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}\n{{end}}{{end}}', id]);
+      for (const name of names.split(/\s+/)) if (name) mounted.add(name);
+    } catch (error) {
+      // 仅忽略本次枚举后消失的同一容器；权限、超时和守护进程故障仍中止回收。
+      if (!isMissingResourceError(error, "container", id)) throw error;
     }
   }
   return mounted;
@@ -78,35 +75,42 @@ export async function runSharedAssetsCasVolumeGcPass(options: {
   for (const vol of volumes) {
     if (options.signal?.aborted) break;
     if (!isSharedAssetsCasVolumeName(vol.volumeName)) continue;
-    if (mounted.has(vol.volumeName)) {
-      result.skippedInUse += 1;
-      continue;
-    }
-    if (maxIdleSec > 0) {
-      const createdAtMs = vol.createdAt ? Date.parse(vol.createdAt) : NaN;
-      if (!Number.isFinite(createdAtMs) || createdAtMs > cutoffMs) {
-        result.skippedFresh += 1;
-        continue;
-      }
-    }
+    const name = vol.volumeName;
     try {
-      await casManager.removeVolume(vol.volumeName, async () => {
-        const freshMounted = await listMountedVolumes();
-        if (freshMounted.has(vol.volumeName)) {
-          throw new Error("shared_assets_cas_volume_in_use");
+      const outcome = await sql.begin(async tx => {
+        const [lock] = await tx`SELECT pg_try_advisory_xact_lock(hashtextextended(${"shared-asset-cas:" + name}, 0)) AS acquired`;
+        if (!lock?.acquired) return "busy";
+        if (mounted.has(name)) {
+          await tx`DELETE FROM shared_asset_cas_idle WHERE volume_name = ${name}`;
+          return "busy";
         }
+        await tx`INSERT INTO shared_asset_cas_idle (volume_name, idle_since)
+          VALUES (${name}, ${now}) ON CONFLICT DO NOTHING`;
+        const [idle] = await tx`SELECT idle_since FROM shared_asset_cas_idle WHERE volume_name = ${name}`;
+        if (!idle || idle.idle_since.getTime() > cutoffMs) return "fresh";
+        try {
+          await casManager.removeVolume(name, async () => {
+            if ((await listMountedVolumes()).has(name)) throw new Error("shared_assets_cas_volume_in_use");
+          });
+        } catch (error) {
+          if (!(error instanceof Error && error.message === "shared_assets_cas_volume_in_use")) throw error;
+          await tx`DELETE FROM shared_asset_cas_idle WHERE volume_name = ${name}`;
+          return "busy";
+        }
+        await tx`DELETE FROM shared_asset_cas_idle WHERE volume_name = ${name}`;
+        return "removed";
       });
-      result.removedCount += 1;
-      result.removedVolumes.push(vol.volumeName);
-    } catch (error) {
-      if (error instanceof Error && error.message === "shared_assets_cas_volume_in_use") {
-        result.skippedInUse += 1;
-      } else {
-        result.failedCount += 1;
+      if (outcome === "busy") result.skippedInUse++;
+      else if (outcome === "fresh") result.skippedFresh++;
+      else {
+        result.removedCount++;
+        result.removedVolumes.push(name);
       }
+    } catch (error) {
+      warnSwallowedError("shared-assets", "cas_gc", error, { volume: name });
+      result.failedCount++;
     }
   }
-
   return result;
 }
 

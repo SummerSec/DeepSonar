@@ -501,6 +501,7 @@ export interface SharedAsset {
   archived_at?: string | null;
   restored_at?: string | null;
   current_version: number;
+  review_hold?: boolean;
   metadata_etag: string;
   version_id: string;
   version: number;
@@ -641,6 +642,7 @@ export interface SharedAssetDeleteResult {
 }
 
 export interface SharedAssetPolicy {
+  purge_enabled?: boolean;
   project_id: string;
   platform_enabled: boolean;
   retention_enabled?: boolean;
@@ -655,6 +657,7 @@ export interface SharedAssetPolicy {
 
 export type SharedAssetPolicyPatch = {
   platform_enabled?: boolean;
+  purge_enabled?: boolean;
   retention_enabled?: boolean;
   retention_days?: number | null;
   canvas_artifact_retention_days?: number;
@@ -3303,7 +3306,14 @@ export const api = {
       `/projects/${projectId}/shared-assets/policy`,
       typeof input === "boolean" ? { platform_enabled: input } : input,
     ),
-  sweepSharedAssetRetention: (projectId: string, body: { dry_run?: boolean; limit?: number } = { dry_run: true }) =>
+  setSharedAssetReviewHold: (id: string, review_hold: boolean) =>
+    send<{ id: string; review_hold: boolean }>("PATCH", `/shared-assets/${encodeURIComponent(id)}/review-hold`, { review_hold }),
+  sweepSharedAssetRetention: (projectId: string, body: {
+    dry_run?: boolean;
+    limit?: number;
+    confirm_archive?: { asset_id: string; current_version: number }[];
+    confirm_purge?: SharedAssetRetentionSweepResult["purge_candidates"];
+  } = { dry_run: true }) =>
     send<SharedAssetRetentionSweepResult>("POST", `/projects/${projectId}/shared-assets/retention/sweep`, body),
   restoreSharedAsset: (id: string) => writeAsset<SharedAsset>(`/shared-assets/${encodeURIComponent(id)}/restore`, "POST", {}),
   uploadProjectSharedAsset: (projectId: string, file: File, key: string, labels?: Record<string, string>, metadata?: SharedAssetUploadMetadata) =>

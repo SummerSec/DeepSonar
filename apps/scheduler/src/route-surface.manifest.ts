@@ -236,6 +236,7 @@ PATCH /runtime-images/registry/channel
 PATCH /runtime-images/:id([0-9a-fA-F-]{36})/visibility
 PATCH /shared-assets/:id
 PATCH /shared-assets/:id/classification
+PATCH /shared-assets/:id/review-hold
 PATCH /skill-sources/:id/auto-update
 PATCH /tasks/:canvasId
 PATCH /users/:id
@@ -569,6 +570,7 @@ PATCH /runtime-images/registry/channel
 PATCH /runtime-images/{id}/visibility
 PATCH /shared-assets/{id}
 PATCH /shared-assets/{id}/classification
+PATCH /shared-assets/{id}/review-hold
 PATCH /skill-sources/{id}/auto-update
 PATCH /tasks/{canvasId}
 PATCH /users/{id}

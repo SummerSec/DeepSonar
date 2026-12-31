@@ -141,9 +141,6 @@ export class KubernetesSharedAssetsVolumeManager implements SharedAssetsVolumeMa
     const canonicalJobId = input.jobId.toLowerCase();
     const generation = (input.generation ?? randomUUID()).toLowerCase();
     const attemptId = input.attemptId?.trim() || undefined;
-    const receipt = input.allocationReceipt;
-    if (receipt !== undefined) assertValidAllocationReceipt(receipt);
-
     const mountSpec = buildKubernetesOnDemandMountSpec({
       jobId: canonicalJobId,
       volumeGeneration: generation,
@@ -153,6 +150,8 @@ export class KubernetesSharedAssetsVolumeManager implements SharedAssetsVolumeMa
       runtimeSupportsSubPath: this.runtimeSupportsSubPath,
     });
     if (!mountSpec) return null;
+    const receipt = input.allocationReceipt ?? await input.allocateVolume?.();
+    if (receipt !== undefined) assertValidAllocationReceipt(receipt);
 
     assertSharedAssetManifestPaths(input.files.map((file) => file.relativePath));
     const claimName = mountSpec.volume.persistentVolumeClaim.claimName;
@@ -222,7 +221,7 @@ export class KubernetesSharedAssetsVolumeManager implements SharedAssetsVolumeMa
           }
           if (pvcApplied) {
             try {
-              await this.deleteNamed(["pvc", claimName]);
+              await this.removeForJob(canonicalJobId, generation, undefined, receipt);
             } catch (cleanupError) {
               cleanupErrors.push(cleanupError);
             }

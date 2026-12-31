@@ -207,6 +207,9 @@ export interface FrozenSharedAssetsCatalogSummary {
 
 export const sharedAssetRetentionHoldReasons = [
   "retention_disabled",
+  "purge_disabled",
+  "review_hold",
+  "canvas_unfinished",
   "policy_not_configured",
   "within_retention_window",
   "within_archive_grace_window",
@@ -243,7 +246,7 @@ export interface SharedAssetVersionUsageSummary extends SharedAssetUsageSummary 
 export interface SharedAssetRetentionProjection {
   enabled: boolean;
   retention_days: number | null;
-  action: SharedAssetRetentionAction;
+  action: SharedAssetRetentionAction | "purge";
   eligible: boolean;
   expires_at: string | null;
   hold_reasons: SharedAssetRetentionHoldReason[];
@@ -257,7 +260,18 @@ export interface SharedAssetRetentionSweepItem {
   expires_at: string;
 }
 
+export interface SharedAssetPurgeItem {
+  asset_id: string;
+  logical_key: string;
+  current_version: number;
+  lifecycle: SharedAssetLifecycle;
+  purge_at: string;
+}
+
 export interface SharedAssetRetentionSweepResult {
+  limit: number;
+  purge_enabled: boolean;
+  purge_candidates: SharedAssetPurgeItem[];
   project_id: string;
   dry_run: boolean;
   retention_enabled: boolean;

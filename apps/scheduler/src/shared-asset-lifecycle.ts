@@ -215,6 +215,15 @@ async function acquireLock(scope: SharedAssetLifecycleScope, operation: Operatio
       }
       return state;
     },
+    async reserveCasVolume(volumeName: string): Promise<void> {
+      if (released) throw new SharedAssetLifecycleConflictError("lock_lost");
+      // 本会话在交接结束后关闭；共享锁允许并发复用，排斥回收事务。
+      const { query } = session;
+      const [row] = await query`SELECT pg_backend_pid() AS backend_pid,
+        pg_advisory_lock_shared(hashtextextended(${"shared-asset-cas:" + volumeName}, 0))`;
+      if (row?.backend_pid !== backendPid) throw new SharedAssetLifecycleConflictError("lock_lost");
+      await query`DELETE FROM shared_asset_cas_idle WHERE volume_name = ${volumeName}`;
+    },
     async ownsRecordedVolume(volume: ScannedVolume): Promise<boolean> {
       if (released) {
         conflict(scope, operation, "lock_lost");
@@ -292,6 +301,7 @@ async function acquireLock(scope: SharedAssetLifecycleScope, operation: Operatio
 }
 
 export interface SharedAssetPreparationLease {
+  reserveCasVolume: (volumeName: string) => Promise<void>;
   assertCurrent: () => Promise<void>;
   release: () => Promise<void>;
 }
@@ -316,7 +326,7 @@ export async function acquireSharedAssetPreparation(
   };
   try {
     await assertCurrent(true); // An existing pending/unknown effect is never prepared/replayed.
-    return { assertCurrent: () => assertCurrent(), release: lock.release };
+    return { assertCurrent: () => assertCurrent(), reserveCasVolume: lock.reserveCasVolume, release: lock.release };
   } catch (error) {
     try {
       await lock.release();
