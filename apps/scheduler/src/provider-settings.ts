@@ -717,6 +717,10 @@ function extractTomlBaseUrl(configText: string): string | null {
   return firstAny ? trimTrailingSlashes(firstAny) : null;
 }
 
+export function hasNativeProviderProfiles(settingsConfig: unknown): boolean {
+  return Object.keys(asObject(asObject(settingsConfig).providers)).length > 0 || readOfficialLlmPiAiSettings(settingsConfig) !== null;
+}
+
 /** Resolve an endpoint and its owning profile together, before Job Gateway projection. */
 export function resolveProviderUpstreamFromSettings(settingsConfig: unknown): {
   baseUrl: string | null;

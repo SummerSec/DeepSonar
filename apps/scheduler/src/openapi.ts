@@ -4027,13 +4027,13 @@ const OPS: Op[] = [
         project_id: { type: "string", format: "uuid", nullable: true },
         metadata: { $ref: "#/components/schemas/CredentialMetadata" },
         agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "可选；设为 null 表示 CLI 无关共享凭据（#1554）；gateway 不可绑定单一 CLI" },
-        settings_config: { type: "object", additionalProperties: true, description: "完整 CLI 配置（可含明文 API Key）；空字段或 [已保存密钥] 表示保留原值" },
+        settings_config: { type: "object", additionalProperties: true, description: "完整 CLI 配置（可含明文 API Key）；空密钥或 [已保存密钥] 表示保留原值。Pi providers 与 DSH YAML 的请求头写入对应路由的 headers；修改原生地址时同步更新 metadata.base_url。" },
         meta: { type: "object", additionalProperties: true },
       },
     },
     responses: {
       "400": {
-        description: "参数无效、统一网关缺少有效地址，或显式限定单一 CLI（CREDENTIAL_CLI_INCOMPATIBLE）",
+        description: "参数无效、原生路由配置含顶层 headers、连接地址与原生地址不一致（GATEWAY_PROVIDER_ENDPOINT_MISMATCH）、统一网关缺少有效地址或显式限定单一 CLI（CREDENTIAL_CLI_INCOMPATIBLE）",
         content: { "application/json": { schema: ErrorSchema } },
       },
       "409": {

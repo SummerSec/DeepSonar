@@ -36,8 +36,10 @@ import {
   type Encrypted,
 } from "../../credentials.js";
 import { CredentialProbeError, discoverModelCatalog, listCredentialModelsPreview, testCredential } from "../../credential-test.js";
+import { providerCustomHeadersFromSettings } from "../../provider-custom-headers.js";
 import {
   extractBaseUrlFromSettings,
+  hasNativeProviderProfiles,
   normalizeProviderSettings,
   parseContextWindowTokens,
   projectProviderRuntimeSnapshot,
@@ -606,6 +608,10 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
       let targetSettingsConfig: Record<string, unknown>;
       try {
         targetSettingsConfig = normalizeProviderSettings(targetAgentCli, submittedSettingsConfig, targetProvider);
+        if (body.settings_config && Object.hasOwn(targetSettingsConfig, "headers")
+          && (hasNativeProviderProfiles(targetSettingsConfig) || hasNativeProviderProfiles(existing.settings_config_json))) {
+          return { error: "原生配置不接受顶层 headers。请在对应路由的 headers 中修改请求头。" };
+        }
       } catch (error) {
         return { error: error instanceof Error ? error.message : String(error) };
       }
@@ -626,6 +632,11 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
         try {
           targetMetadata = normalizeCredentialMeta(body.metadata ?? storedMetadata, String(existing.kind), targetProvider,
             targetProvider === "gateway" || body.settings_config !== undefined ? targetSettingsConfig : undefined);
+          if (existing.kind === "llm_provider" && typeof targetMetadata.base_url === "string"
+            && providerCustomHeadersFromSettings(targetSettingsConfig, targetMetadata.base_url).rejected.includes("upstream_endpoint_mismatch")) {
+            return { error: "连接地址与原生配置不一致。请将 Base URL 和原生路由地址改为同一地址后再保存。",
+              error_code: "GATEWAY_PROVIDER_ENDPOINT_MISMATCH" };
+          }
         } catch (error) {
           return { error: error instanceof Error ? error.message : "metadata 非法" };
         }
