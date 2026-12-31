@@ -86,15 +86,28 @@ test("#2163 Pi 编辑沿用原生地址拼写，保留模型覆盖；扁平配�
   assert.throws(() => patchCredentialConnection({ settings, cli: "pi", baseUrl: "" }), /填写 Base URL/);
 });
 
-test("#2163 无法唯一选中路由或 YAML 含别名时拒绝简单表单写入", () => {
-  for (const settings of [
-    { providers: { first: {}, second: {} } },
-    { config: "llm-pi-ai: {providers: {local: {}}}\nagent-default-model: {provider: missing}" },
-    { config: "llm-pi-ai: {providers: {local: &profile {}}}\nagent-default-model: *profile" },
-  ]) {
-    const cli = settings.config ? "dsh" : "pi";
-    assert.equal(credentialConnectionProfile(settings, cli), null);
-    assert.throws(() => patchCredentialConnection({ settings, cli, headers: { "x-route": "new" } }), /原生配置/);
+for (const cli of ["pi", "dsh", null, undefined] as const) {
+  test(`#2163 ${String(cli)} 不把无效路由或非扁平配置当作简单表单写入`, () => {
+    for (const settings of [
+      { providers: { first: {}, second: {} } },
+      { config: "llm-pi-ai: {providers: {local: {}}}\nagent-default-model: {provider: missing}" },
+      { config: "llm-pi-ai: {providers: {local: &profile {}}}\nagent-default-model: *profile" },
+      { config: "llm-pi-ai: [" }, { config: "model = 'local'" }, { config: {} }, { config: null },
+      { env: { OPENAI_BASE_URL: "http://127.0.0.1/local" } }, { options: {} },
+    ]) {
+      assert.equal(credentialConnectionProfile(settings, cli), null);
+      assert.throws(() => patchCredentialConnection({ settings, cli, headers: { "x-route": "new" } }), /原生配置/);
+    }
+  });
+}
+
+test("#2163 Pi 与共享凭据保留扁平配置和合法的单路由配置", () => {
+  const profile = { api: "openai-completions", models: [{ id: "local" }] };
+  const headers = { "x-route": "new" };
+  for (const cli of ["pi", null] as const) {
+    assert.deepEqual(patchCredentialConnection({ settings: profile, cli, headers }), { ...profile, headers });
+    const config = { "llm-pi-ai": { providers: { local: profile } } };
+    assert.deepEqual(credentialConnectionProfile({ config }, cli)?.profile, profile);
   }
 });
 

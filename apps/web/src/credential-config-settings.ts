@@ -323,6 +323,7 @@ export function resolveCredentialBaseUrl(input: {
 /** 简单表单没有路由选择器，不能像只读展示那样取首项。 */
 export function credentialConnectionProfile(settings: Record<string, unknown>, cli?: AgentCli | null) {
   const document = readOfficialLlmPiAiDocumentClient(settings);
+  if (!document && (settings.config !== undefined || settings.env !== undefined || settings.options !== undefined)) return null;
   if (cli === "dsh" && (!document || typeof settings.config !== "string")) return null;
   if (document && settings.providers !== undefined) return null;
   if (!document && settings.providers === undefined) return { profile: settings, document };

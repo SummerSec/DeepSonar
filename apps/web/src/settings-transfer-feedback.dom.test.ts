@@ -350,7 +350,13 @@ for (const cli of ["pi", "dsh"] as const) {
       credentials: [credential], projects: [], onChanged: () => {},
     })));
     await f.click(f.button("编辑"));
-    assert.match(f.container.textContent ?? "", /原生配置/);
+    const gateway = f.button("统一网关Magpie 推荐");
+    assert.ok(gateway.disabled);
+    assert.match(f.container.textContent ?? "", /原生配置.*地址.*统一网关/);
+    await f.click(gateway);
+    assert.equal(gateway.getAttribute("aria-pressed"), "false");
+    assert.equal(f.button("保存修改").disabled, false);
+    assert.equal(f.button("OpenAI 兼容").disabled, false);
     for (const label of ["Provider Base URL", "自定义请求头 JSON"]) {
       const field = f.container.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${label}"]`);
       assert.ok(field?.disabled);
@@ -364,6 +370,22 @@ for (const cli of ["pi", "dsh"] as const) {
     assert.deepEqual(patches, [{ name: "新名称", project_id: null }]);
   });
 }
+
+test("#2163 多路由已有明确地址时仍可切换到统一网关", async (t) => {
+  const f = await fixture();
+  t.after(f.close);
+  const credential: ProviderCredential = { ...providerCredential(), agent_cli: "pi", public_metadata_json: { base_url: nativeUrl },
+    settings_config_json: nativeConnection("pi", true) };
+  await f.render(h(ConfirmDialogProvider, null, h(ProviderAccountFlow, {
+    credentials: [credential], projects: [], onChanged: () => {},
+  })));
+  await f.click(f.button("编辑"));
+  const gateway = f.button("统一网关Magpie 推荐");
+  assert.equal(gateway.disabled, false);
+  await f.click(gateway);
+  assert.equal(gateway.getAttribute("aria-pressed"), "true");
+  assert.equal(f.button("保存修改").disabled, false);
+});
 
 test("#2059 编辑预览不使用已存密钥，重填后只发送当前草稿，改动后清除旧结果", async (t) => {
   const f = await fixture();

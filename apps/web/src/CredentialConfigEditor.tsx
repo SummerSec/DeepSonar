@@ -227,6 +227,7 @@ export function CredentialConfigEditor({
   }, [maxConcurrent]);
   const headersValidation = useMemo(() => validateJsonObjectText(customHeadersJson), [customHeadersJson]);
 
+  const gatewayBlocked = connectionLocked && !baseUrl.trim();
   const hasBaseUrl = provider !== "gateway" || baseUrl.trim().length > 0;
   const hasSecret = Boolean(effectiveEditorSecret(secret));
   const hasModel = defaultModel.trim().length > 0 || enabledModels.length > 0 || discoveredModels.length > 0;
@@ -266,6 +267,8 @@ export function CredentialConfigEditor({
               type="button"
               className="provider-segmented-btn"
               aria-pressed={activeMode.value === item.value}
+              disabled={item.value === "gateway" && gatewayBlocked}
+              aria-describedby={item.value === "gateway" && gatewayBlocked ? "provider-route-hint" : undefined}
               onClick={() => onProviderChange(item.value)}
             >
               <span>{item.label}</span>
@@ -303,7 +306,9 @@ export function CredentialConfigEditor({
             spellCheck={false}
           />
           {connectionLocked && (
-            <span id="provider-route-hint" className="provider-field-hint">路由不明确，请在原生配置中修改地址和请求头。</span>
+            <span id="provider-route-hint" className="provider-field-hint">
+              {gatewayBlocked ? "请用原生配置编辑地址和请求头，缺少连接地址时无法切换到统一网关。" : "路由不明确，请在原生配置中修改地址和请求头。"}
+            </span>
           )}
         </label>
 
