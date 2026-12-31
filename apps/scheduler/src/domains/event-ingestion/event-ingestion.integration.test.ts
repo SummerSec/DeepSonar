@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
 import { deleteProjectsLeavingAuditShells } from "../../test-project-teardown.js";
+import { scrubPostgresJson } from "./pg-text-safety.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -19,7 +20,8 @@ if (!testDatabaseUrl) {
     const { migrate, sql } = await import("../../db.js");
     const { createEventIngestionApplication } = await import("./application.js");
     const { createAttempt } = await import("../job-attempt/application.js");
-    const { finalizeJob, ingestEvent, lockCanvasForConvergence, preflightDeferredSemanticEvent } = await import("../../core.js");
+    const { ensureCanvasForTask, finalizeJob, ingestEvent, ingestEventBundle, lockCanvasForConvergence, preflightDeferredSemanticEvent } = await import("../../core.js");
+    const { planSettlementDigest } = await import("./control-receipt.js");
     const { ControlInputError } = await import("../../control-input.js");
     const { computeHubDecisionRevision } = await import("../hub-orchestration/decision-revision.js");
     const { evaluateAnalysisCompleteGate } = await import("../../verify.js");
@@ -796,6 +798,106 @@ if (!testDatabaseUrl) {
         SELECT body_json->>'summary' AS summary FROM canvas_nodes WHERE job_id = ${nulSummaryJobId}`;
       assert.equal(nulSummaryNode?.summary, "accepted\\0summary\nnext");
 
+      await t.test("#2054 真实副作用与事件共用清洗值，回执仍按原始载荷校验", async () => {
+        const canvas = await ensureCanvasForTask({ projectId, title: "事件存储清洗", target: {} });
+        const job = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+          VALUES (${job}, ${projectId}, ${canvas}, 'audit', 'running', '{}')`;
+        await sql`INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, status, body_json)
+          VALUES (${canvas}, ${job}, 'job', '事件存储清洗', 'running', '{}')`;
+        const { id: attemptId } = await createAttempt(sql, job);
+        assert.ok(typeof attemptId === "string");
+        const progress = { v: 1, type: "progress", event_id: randomUUID(), payload: { message: "检查\u0000进度" } } as const;
+        const fact = { v: 1, type: "fact", event_id: randomUUID(), payload: {
+          title: "样本\u0000记录", description: "在样本\u0000记录中发现两个字段之间包含分隔符。",
+          artifact: {
+            claims: [{ statement: "字段\u0000分隔", subject: { label: "样本\u0000字段" } }],
+            evidence: [{ statement: "记录\u0000原文", uri: "sample\u0000.log" }],
+          },
+        } } as const;
+        const finding = { v: 1, type: "finding", event_id: randomUUID(), payload: {
+          profile: "general", severity: "low", title: "样本\u0000记录的字段分隔异常",
+          summary: "读取样本\u0000记录时，两个字段合并为一列，导致导出的记录与原始字段数量不一致。",
+          location: "src/sample.ts:17", evidence_refs: ["src/sample.ts:17"], raw: { lines: ["字段\u0000值"] },
+        } } as const;
+        const human = { v: 1, type: "human", event_id: randomUUID(), payload: {
+          reason: "需要确认样本\u0000的导出规则。",
+          subject: { type: "platform_blocker", kind: "business_decision" },
+          guidance: {
+            question: "是否保留样本\u0000中的分隔符？", required_action: "请确认导出格式的要求。",
+            reply_instructions: "请回复保留或移除。", after_reply: "按选择的格式重新核对导出内容。",
+          },
+        } } as const;
+        const receipt = { operation: "request_human", idempotency_key: human.event_id, attempt_id: attemptId,
+          settlement_digest: planSettlementDigest("request_human", human.payload) };
+        await sql`INSERT INTO events (job_id, event_id, attempt_id, job_seq, type, payload_json)
+          VALUES (${job}, ${randomUUID()}, ${attemptId}, 1, 'control_receipt', ${sql.json(receipt)})`;
+
+        const badKey = { ...finding, payload: { ...finding.payload, raw: { "a\u0000b": 1, "a\\0b": 2 } } };
+        await assert.rejects(ingestEventBundle(job, [progress, badKey]), (error: unknown) =>
+          error instanceof ControlInputError && error.code === "invalid_payload" && error.retryable && error.path === "payload.raw.<nul-key>");
+        const [rolledBack] = await sql`SELECT
+          (SELECT count(*)::int FROM event_dedup WHERE job_id = ${job}) AS markers,
+          (SELECT count(*)::int FROM events WHERE job_id = ${job} AND type <> 'control_receipt') AS events,
+          body_json FROM canvas_nodes WHERE job_id = ${job}`;
+        assert.deepEqual(rolledBack, { markers: 0, events: 0, body_json: {} });
+
+        const bundle = [progress, fact, finding, human];
+        const accepted = await ingestEventBundle(job, bundle);
+        assert.deepEqual(accepted.map((result) => result.seq), [2, 3, 4, 5]);
+        const events = await sql`SELECT payload_json FROM events WHERE job_id = ${job} AND type <> 'control_receipt' ORDER BY job_seq`;
+        assert.deepEqual(events.map((row) => row.payload_json), bundle.map(({ payload }) => scrubPostgresJson(payload)));
+        assert.equal(events[0].payload_json.message, "检查\\0进度");
+        const [observation] = await sql`SELECT a.body_json->>'description' AS description, c.statement,
+            c.subject_json->>'label' AS label, e.statement AS evidence, e.uri, n.title, n.body_json->>'description' AS node_description
+          FROM artifacts a JOIN artifact_claims c ON c.artifact_id = a.id JOIN artifact_evidence e ON e.artifact_id = a.id
+          JOIN canvas_nodes n ON n.id = a.node_id WHERE a.job_id = ${job} AND a.source_event_id = ${fact.event_id}`;
+        assert.deepEqual(observation, {
+          description: events[1].payload_json.description, statement: "字段\\0分隔", label: "样本\\0字段",
+          evidence: "记录\\0原文", uri: "sample\\0.log", title: "样本\\0记录", node_description: events[1].payload_json.description,
+        });
+        const [projection] = await sql`SELECT f.title, f.summary, f.raw_json->'lines' AS lines,
+            a.body_json->>'title' AS artifact_title, c.statement, n.title AS node_title, n.body_json->>'summary' AS node_summary
+          FROM findings f JOIN artifacts a ON a.id = f.artifact_id JOIN artifact_claims c ON c.artifact_id = a.id
+          JOIN canvas_nodes n ON n.id = f.node_id WHERE f.job_id = ${job} AND a.source_event_id = ${finding.event_id}`;
+        const { title, summary } = events[2].payload_json;
+        assert.deepEqual(projection, { title, summary, lines: ["字段\\0值"], artifact_title: title, statement: summary, node_title: title, node_summary: summary });
+        const [request] = await sql`SELECT r.payload_json, n.title, n.body_json->'guidance' AS guidance,
+            j.status, p.body_json->'last_progress' AS progress
+          FROM human_requests r JOIN jobs j ON j.id = r.job_id JOIN canvas_nodes n ON n.job_id = j.id AND n.node_type = 'human'
+          JOIN canvas_nodes p ON p.job_id = j.id AND p.node_type = 'job' WHERE r.job_id = ${job} AND r.source_event_id = ${human.event_id}`;
+        assert.deepEqual(request, { payload_json: events[3].payload_json, title: "需要确认样本\\0的导出规则。",
+          guidance: events[3].payload_json.guidance, status: "waiting_human", progress: events[0].payload_json });
+        assert.deepEqual(await ingestEvent(job, human), { deduped: true });
+        await assert.rejects(ingestEvent(job, { ...human, payload: events[3].payload_json }), (error: unknown) =>
+          error instanceof ControlInputError && error.code === "invalid_payload");
+      });
+
+      await t.test("#2054 同包提交 Hub 结论和完成摘要，根节点与作业节点都保留清洗结果", async () => {
+        const canvas = await ensureCanvasForTask({ projectId, title: "完成事件清洗", target: {} });
+        const hub = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES
+          (${randomUUID()}, ${projectId}, ${canvas}, 'audit', 'succeeded', '{}'),
+          (${hub}, ${projectId}, ${canvas}, 'hub_reason', 'running', '{}')`;
+        await sql`INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, status, body_json)
+          VALUES (${canvas}, ${hub}, 'job', '完成事件清洗', 'running', '{}')`;
+        await createAttempt(sql, hub);
+        const results = await ingestEventBundle(hub, [
+          { v: 1, type: "hub_decision", event_id: randomUUID(), payload: { complete: { from: [], description: "已核对\u0000全部样本的字段。" } } },
+          { v: 1, type: "done", event_id: randomUUID(), payload: { summary: "核对\u0000完成，导出记录与样本一致。" } },
+        ]);
+        assert.deepEqual(results.map((result) => result.deduped), [false, false]);
+        const [row] = await sql`SELECT j.status, r.body_json->>'conclusion' AS conclusion, n.body_json->>'summary' AS summary,
+            h.payload_json#>>'{complete,description}' AS decision, d.payload_json->>'summary' AS done
+          FROM jobs j JOIN canvas_nodes r ON r.canvas_id = j.canvas_id AND r.node_type = 'root'
+          JOIN canvas_nodes n ON n.job_id = j.id AND n.node_type = 'job'
+          JOIN events h ON h.job_id = j.id AND h.type = 'hub_decision'
+          JOIN events d ON d.job_id = j.id AND d.type = 'done' WHERE j.id = ${hub}`;
+        const conclusion = "已核对\\0全部样本的字段。";
+        const summary = "核对\\0完成，导出记录与样本一致。";
+        assert.deepEqual(row, { status: "succeeded", conclusion, summary, decision: conclusion, done: summary });
+      });
+
       // #1543: expected_revision 语义乐观锁（拒绝 -> 反馈 -> 修正 -> 通过版本检查）+ 活跃 Attempt / 未结算效果收口门
       const liveHubRev = await computeHubDecisionRevision(sql, canvasId, jobId);
       assert.match(liveHubRev, /^hrev:[0-9a-f]{16}$/);
@@ -1331,9 +1433,15 @@ if (!testDatabaseUrl) {
           SELECT COUNT(*)::int AS count FROM jobs WHERE parent_job_id = ${planHubJob}`;
         assert.equal(planRejectedCount?.count, 0, "422 submit_plan rejection must not create partial Worker Jobs");
 
+        const planEventId = randomUUID();
+        const nulPlan = mkPlanPayload("deepsonar-kali-minimal");
+        nulPlan.revision.rationale += "\u0000";
+        await assert.rejects(ingestEvent(planHubJob, { v: 1, event_id: planEventId, type: "plan", payload: nulPlan }),
+          (error: unknown) => error instanceof ControlInputError && error.code === "invalid_payload"
+            && error.retryable && error.path === "payload.revision.rationale");
         const planAccepted = await ingestEvent(planHubJob, {
           v: 1,
-          event_id: randomUUID(),
+          event_id: planEventId,
           type: "plan",
           payload: mkPlanPayload("deepsonar-kali-minimal"),
         });

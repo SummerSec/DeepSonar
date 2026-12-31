@@ -17,6 +17,7 @@ import {
   conflictSqlstateLabel,
 } from "../../db-conflict-retry.js";
 import { CONTROL_INPUT_ERROR_CODES, ControlInputError } from "../../control-input.js";
+import { pgInputRejection } from "../../pg-input-error.js";
 import {
   consumeEventRateLimit,
   EventRateLimitError,
@@ -408,21 +409,23 @@ async function appendAndApplyBundle(
       const [{ next }] = await tx<[{ next: number }]>`
         SELECT COALESCE(MAX(job_seq), 0) + 1 AS next FROM events WHERE job_id = ${jobId}`;
 
+      // 回执、去重与预付额度只认原始载荷。事件行和同事务副作用共用一份存储副本。
+      const storedEnvelope = scrubPostgresJson(envelope);
       await tx`
         INSERT INTO events ${tx({
           job_id: jobId,
-          event_id: envelope.event_id,
+          event_id: storedEnvelope.event_id,
           job_seq: next,
           attempt_id: ingest.attemptId,
-          type: envelope.type,
-          payload_json: scrubPostgresJson(envelope.payload ?? {}) as never,
+          type: storedEnvelope.type,
+          payload_json: storedEnvelope.payload as never,
         })}`;
 
       // The callback runs before this transaction commits.  A thrown side
       // effect rolls back every event_dedup/events row and side effect in the
       // bundle, making retry of the same bundle safe without a new marker.
       const preflightedPlan = preflightedPlans?.get(envelope.event_id);
-      await sideEffects(tx, jobId, envelope, preflightedPlan ? { ...ingest, preflightedPlan } : ingest);
+      await sideEffects(tx, jobId, storedEnvelope, preflightedPlan ? { ...ingest, preflightedPlan } : ingest);
       if (envelope.type === "done" || envelope.type === "human") {
         const [current] = await tx<{ status: string }[]>`SELECT status FROM jobs WHERE id = ${jobId}`;
         if (envelope.type === "done") finalizedInThisIngest = current?.status === "succeeded";
@@ -508,7 +511,7 @@ export function createEventIngestionApplication(
           continue;
         }
         if (isDbConflict) throw new DatabaseConflictExhaustedError(MAX_INGEST_LOCK_ATTEMPTS, error);
-        throw error;
+        throw pgInputRejection(error) ?? error;
       }
     }
     throw new Error(`event ${envelopes[0]!.event_id} could not stabilize its Canvas lock target`);

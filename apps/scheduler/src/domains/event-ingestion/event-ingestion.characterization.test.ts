@@ -31,7 +31,10 @@ test("event-ingestion owns semantic side effects behind explicit ports", () => {
     applicationSource.indexOf("payloadNulPolicy(envelope.type") < applicationSource.indexOf("INSERT INTO events"),
     "NUL 策略必须先于 events 主插入（键与 plan 值在产生效果前拒绝）",
   );
-  assert.match(applicationSource, /scrubPostgresJson\(envelope\.payload \?\? \{\}\)/);
+  // #2054：禁止事件行清洗后又将原始载荷交给副作用。
+  assert.match(applicationSource, /const storedEnvelope = scrubPostgresJson\(envelope\)/);
+  assert.match(applicationSource, /payload_json: storedEnvelope\.payload/);
+  assert.match(applicationSource, /await sideEffects\(tx, jobId, storedEnvelope,/);
   assert.match(applicationSource, /attempt_id: ingest\.attemptId/);
   assert.match(applicationSource, /status = 'active'/);
   assert.match(applicationSource, /finalizedInThisIngest && envelope\.type === "done"/);
