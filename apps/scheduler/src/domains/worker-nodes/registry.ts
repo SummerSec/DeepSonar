@@ -6,6 +6,7 @@ import { sql } from "../../db.js";
 import type { SqlExecutor } from "../../db-types.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 import { parseRemoteWorkerEndpoint, type WorkerEndpointPolicy } from "./endpoint.js";
+import { workerRank, type WorkerPlacement } from "./placement.js";
 import { workerPtyCircuit } from "./pty-circuit.js";
 import {
   fingerprintApiKey,
@@ -17,6 +18,7 @@ import {
   parseWorkerEndpoint,
   parseWorkerLabels,
   parseWorkerNodeId,
+  pickRoundRobinWorker,
   shouldReuseLocalWorkerToken,
   WorkerNodeError,
   workerTokensEqual,
@@ -31,7 +33,7 @@ import {
 export type WorkerDispatchClaim = DispatchableWorker & { reservationId: string };
 
 export type ClaimWorkerOptions = {
-  requireLocal?: boolean;
+  placement: WorkerPlacement;
   now?: number;
   jobId?: string;
   attemptId?: string;
@@ -333,7 +335,8 @@ export async function heartbeatWorker(input: WorkerAdmission & {
       memoryMib: row.capacity_json?.memory_mib,
       cpu: row.capacity_json?.cpu,
     });
-    const labels = input.labels ? parseWorkerLabels(input.labels) : (row.labels_json ?? {});
+    const labels = input.labels ? parseWorkerLabels(input.labels) : { ...row.labels_json };
+    if (!input.labels) delete labels.gateway_ipv4;
     const [updated] = await tx<WorkerRow[]>`
       UPDATE worker_nodes SET
         status = ${admitted ? 'online' : 'unavailable'},
@@ -414,134 +417,58 @@ export async function forgetWorkerNode(id: string): Promise<DispatchableWorker |
   return node;
 }
 
-export async function countAvailableWorkerPlaneSlots(
-  db: typeof sql = sql,
-  options: { now?: number; requireLocal?: boolean } = {},
-): Promise<number> {
+/** 预检和预留共用节点集。预留先按固定顺序锁节点，再用新语句复读租约，避免并发超卖。 */
+export async function workerPlaneCandidates(
+  db: SqlExecutor, mode: "admission" | "reserve" | { reuse: string },
+): Promise<(DispatchableWorker & { occupied: number })[]> {
   const knownIds = [...apiKeys.keys()];
-  if (knownIds.length === 0) return 0;
-
-  const now = options.now ?? Date.now();
-  const staleCutoff = new Date(now - workerStaleAfterMs());
-  const requireLocal = options.requireLocal === true;
-  const serverVersion = resolveProductVersion();
-
-  const [state] = await db<WorkerUpgradeState[]>`SELECT * FROM platform_upgrade_state WHERE id = 'global'`;
-  if (!state || state.phase !== "active" || (state.target_version && state.target_version !== serverVersion)) return 0;
-
-  const evictableWarmIds = [...warmPoolLeaseProtectionProvider().sandboxIds];
-  const rows = await db<{
-    id: string;
-    kind: WorkerKind;
-    protocol_version: number;
-    platform_version: string;
-    deployment_generation: string;
-    capacity_json: { max_sandboxes?: number };
-    occupied_sandboxes: number;
-  }[]>`
-    SELECT w.id, w.kind, w.protocol_version, w.platform_version, w.deployment_generation, w.capacity_json,
-      (
-        SELECT count(*)::int FROM worker_sandbox_leases l
-         WHERE l.worker_id = w.id
-           AND NOT (l.job_id = 'warm-pool' AND l.sandbox_id = ANY(${evictableWarmIds}))
-      ) AS occupied_sandboxes
-      FROM worker_nodes w
-     WHERE w.status <> 'unavailable'
-       AND w.id = ANY(${knownIds})
-       AND (${requireLocal} = false OR w.kind = 'local')
-       AND (w.kind = 'local' OR w.last_heartbeat_at > ${staleCutoff})
-       AND w.dispatch_paused_at IS NULL`;
-
-  let totalFree = 0;
-  for (const row of rows) {
-    if (row.kind === "remote" && !workerAdmissionMatches(state, {
-      protocolVersion: row.protocol_version,
-      platformVersion: row.platform_version,
-      deploymentGeneration: row.deployment_generation,
-    }, serverVersion)) continue;
-    const maxSandboxes = parseWorkerCapacity({ maxSandboxes: row.capacity_json?.max_sandboxes }).maxSandboxes;
-    totalFree += Math.max(0, maxSandboxes - Number(row.occupied_sandboxes ?? 0));
-  }
-  if (totalFree <= 0) return 0;
-
-  const [unleased] = await db<{ n: number }[]>`
-    SELECT count(*)::int AS n
-      FROM jobs j
-     WHERE j.status IN ('claimed', 'provisioning')
-       AND NOT EXISTS (
-         SELECT 1 FROM worker_sandbox_leases l WHERE l.job_id = j.id::text
-       )`;
-  return Math.max(0, totalFree - Number(unleased?.n ?? 0));
+  if (!knownIds.length) return [];
+  const [state] = await db<WorkerUpgradeState[]>`SELECT * FROM platform_upgrade_state WHERE id = 'global'
+    ${mode === "reserve" ? db`FOR SHARE` : db``}`;
+  const version = resolveProductVersion();
+  if (!state || state.phase !== "active" || (state.target_version && state.target_version !== version)) return [];
+  const rows = await db<WorkerRow[]>`
+    SELECT * FROM worker_nodes WHERE id = ANY(${knownIds})
+      AND status = 'online' AND dispatch_paused_at IS NULL
+    ORDER BY id ${mode === "reserve" ? db`FOR UPDATE` : db``}`;
+  const evictable = [...warmPoolLeaseProtectionProvider().idleSandboxIds];
+  if (typeof mode === "object") evictable.push(mode.reuse);
+  const leases = await db<{ worker_id: string; occupied: number; idle: number }[]>`
+    SELECT worker_id, count(*)::int AS occupied,
+           count(*) FILTER (WHERE job_id = 'warm-pool' AND sandbox_id = ANY(${evictable}::text[]))::int AS idle
+    FROM worker_sandbox_leases WHERE worker_id = ANY(${knownIds}) GROUP BY worker_id`;
+  const counts = new Map(leases.map(row => [row.worker_id, row]));
+  return rows.map(row => {
+    const lease = counts.get(row.id);
+    const occupied = lease?.occupied ?? 0;
+    return { ...fromRow(row, occupied - (lease?.idle ?? 0)), occupied };
+  }).filter(node => node.kind === "local" || workerAdmissionMatches(state, node, version));
 }
 
-export async function claimWorkerForDispatch(
-  options: ClaimWorkerOptions = {},
-): Promise<WorkerDispatchClaim | null> {
-  const knownIds = [...apiKeys.keys()];
-  if (knownIds.length === 0) return null;
-
-  const now = options.now ?? Date.now();
-  const staleCutoff = new Date(now - workerStaleAfterMs());
-  const requireLocal = options.requireLocal === true;
-  const reservationId = `reserve:${randomUUID()}`;
-  const jobId = options.jobId ?? null;
-  const attemptId = options.attemptId ?? null;
-
-  // #1339：停派状态以库里的 dispatch_paused_at 为准，重启或另一个调度器都读同一份记录。
-  return sql.begin(async (tx) => {
-    const [state] = await tx<WorkerUpgradeState[]>`SELECT * FROM platform_upgrade_state WHERE id = 'global' FOR SHARE`;
-    const serverVersion = resolveProductVersion();
-    if (!state || state.phase !== "active" || (state.target_version && state.target_version !== serverVersion)) return null;
-    const skipped: string[] = [];
-    for (;;) {
-      const [row] = await tx<WorkerRow[]>`
-        SELECT w.*, (
-          SELECT count(*)::int FROM worker_sandbox_leases l WHERE l.worker_id = w.id
-        ) AS active_sandboxes
-          FROM worker_nodes w
-         WHERE w.status <> 'unavailable'
-           AND w.id = ANY(${knownIds})
-           AND (${requireLocal} = false OR w.kind = 'local')
-           AND (w.kind = 'local' OR w.last_heartbeat_at > ${staleCutoff})
-           AND (${skipped.length} = 0 OR NOT (w.id = ANY(${skipped})))
-           AND w.dispatch_paused_at IS NULL
-           AND (
-             SELECT count(*) FROM worker_sandbox_leases l WHERE l.worker_id = w.id
-           ) < coalesce((w.capacity_json->>'max_sandboxes')::int, 8)
-         ORDER BY w.last_dispatch_at NULLS FIRST, w.id
-         FOR UPDATE OF w
-         LIMIT 1`;
-      if (!row) return null;
-      if (row.kind === "remote" && !workerAdmissionMatches(state, {
-        protocolVersion: row.protocol_version, platformVersion: row.platform_version,
-        deploymentGeneration: row.deployment_generation,
-      }, serverVersion)) { skipped.push(row.id); continue; }
-
-      const [{ n }] = await tx<{ n: number }[]>`
-        SELECT count(*)::int AS n FROM worker_sandbox_leases WHERE worker_id = ${row.id}`;
-      const occupied = Number(n ?? 0);
-      const maxSandboxes = parseWorkerCapacity({
-        maxSandboxes: row.capacity_json?.max_sandboxes,
-      }).maxSandboxes;
-      if (occupied >= maxSandboxes) {
-        skipped.push(row.id);
-        continue;
-      }
-      // #1339 评审：本轮只做只读归因，派发路径保持原样（不因 PTY 熔断跳过 worker）。
-      await tx`
-        INSERT INTO worker_sandbox_leases (sandbox_id, worker_id, job_id, attempt_id)
-        VALUES (${reservationId}, ${row.id}, ${jobId}, ${attemptId})`;
-      const [updated] = await tx<WorkerRow[]>`
-        UPDATE worker_nodes
-           SET last_dispatch_at = now(), updated_at = now()
-         WHERE id = ${row.id}
-        RETURNING *`;
-      return {
-        ...fromRow(updated ?? row, occupied + 1),
-        lastDispatchAt: now,
-        reservationId,
-      };
+export async function claimWorkerForDispatch(options: ClaimWorkerOptions): Promise<WorkerDispatchClaim | null> {
+  return sql.begin(async tx => {
+    const nodes = await workerPlaneCandidates(tx, "reserve");
+    const now = options.now ?? Date.now();
+    const stale = workerStaleAfterMs();
+    const preferred = pickRoundRobinWorker(nodes, now, stale, options.placement);
+    if (!preferred) return null;
+    // 冷创建不能为躲开可驱逐的远端预热租约而抢走本地独占任务的槽位。
+    const rank = workerRank(preferred);
+    const physical = nodes.filter(node => workerRank(node) === rank)
+      .map(node => ({ ...node, activeSandboxes: node.occupied }));
+    const worker = pickRoundRobinWorker(physical, now, stale, options.placement);
+    if (!worker) return null;
+    if (options.jobId === "warm-pool") {
+      // 补池只用确定的余量。不能抢在并发冷创建之前消耗最后的槽位。
+      const [pending] = await tx`SELECT count(*)::int AS n FROM jobs j WHERE status IN ('claimed','provisioning')
+        AND NOT EXISTS (SELECT 1 FROM worker_sandbox_leases l WHERE l.job_id = j.id::text)`;
+      if (worker.activeSandboxes + Number(pending.n) >= worker.capacity.maxSandboxes) return null;
     }
+    const reservationId = `reserve:${randomUUID()}`;
+    await tx`INSERT INTO worker_sandbox_leases (sandbox_id, worker_id, job_id, attempt_id)
+      VALUES (${reservationId}, ${worker.id}, ${options.jobId ?? null}, ${options.attemptId ?? null})`;
+    await tx`UPDATE worker_nodes SET last_dispatch_at = now(), updated_at = now() WHERE id = ${worker.id}`;
+    return { ...worker, activeSandboxes: worker.activeSandboxes + 1, lastDispatchAt: now, reservationId };
   });
 }
 
@@ -600,12 +527,14 @@ export async function rebindSandboxLease(input: {
 }
 
 export interface WarmPoolProtectedLeaseState {
+  readonly idleSandboxIds: readonly string[];
   readonly sandboxIds: readonly string[];
   readonly inflightAttemptIds: readonly string[];
 }
 
 let warmPoolLeaseProtectionProvider: () => WarmPoolProtectedLeaseState = () => ({
   sandboxIds: [],
+  idleSandboxIds: [],
   inflightAttemptIds: [],
 });
 

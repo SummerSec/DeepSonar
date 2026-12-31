@@ -1,7 +1,7 @@
 import { withProvisionTimeout } from "./dispatcher-provision-timeout.js"; import { prepareAttemptTrafficAudit } from "./domains/traffic-audit/provision-hook.js"; import { closeTrafficAuditAttempt, drainTrafficAuditAttemptBeforeDestroy } from "./domains/traffic-audit/capture-ingest.js";
 import { adoptUnknownProvisionSandbox } from "./provision-adoption.js";
 import { runPendingWorkerHealthChecks, startWorkerHealthCheckLoop } from "./domains/worker-nodes/health.js";
-import { countAvailableWorkerPlaneSlots } from "./domains/worker-nodes/index.js";
+import { isRealType, readWorkerAdmission, type WorkerJob } from "./dispatch-worker-capacity.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
 import { databaseConflictSummary, sanitizeTerminalMessage } from "./db-conflict-retry.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
@@ -331,15 +331,6 @@ export async function drainInFlight(timeoutMs = 15_000): Promise<void> {
   leaseRenewals.stopAll();
 }
 
-/** 内置 real 类型；其余 job.type 若在角色注册表（agent_roles）中也为 real（Phase ② 自定义角色） */
-const REAL_BASE_TYPES = new Set(["verify_finding", "hub_reason", "report", "goal_dispatcher"]);
-
-async function isRealType(type: string): Promise<boolean> {
-  if (REAL_BASE_TYPES.has(type)) return true;
-  const [r] = await sql`SELECT 1 FROM agent_roles WHERE name = ${type}`;
-  return Boolean(r);
-}
-
 let platformClaimsPauseLogged: string | null = null;
 
 /** Log the platform claim pause once per reason instead of on every dispatch wake-up. */
@@ -452,7 +443,7 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
       (n, row) => n + (["claimed", "provisioning"].includes(String(row.status)) ? Number(row.count) : 0),
       0,
     );
-    let workerSlots = Number.POSITIVE_INFINITY;
+    let workers: Awaited<ReturnType<typeof readWorkerAdmission>> | undefined;
     if (config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
       if (!openSandboxUploadCircuitAllowsDispatch({ activeProvisioning })) return stop;
       const admission = openSandboxCreateCircuitAllowsClaim();
@@ -462,10 +453,10 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
       }
       createProbe = createCircuitProbeFor(admission);
       if (!config.runtime.openSandbox.kubernetes) {
-        // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
-        workerSlots = await countAvailableWorkerPlaneSlots(tx as unknown as typeof sql);
+        workers = await readWorkerAdmission(tx);
       }
     }
+    const workerSlots = workers?.countAvailableWorkerPlaneSlots("isolated") ?? Number.POSITIVE_INFINITY;
     const slots = Math.min(
       dispatchSlots(rules.maxGlobalJobs, totalActive),
       provisionSlots(rules.maxConcurrentProvisioning, activeProvisioning),
@@ -484,7 +475,7 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
     if (!project) return stop;
     // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
     const counts = accumulateDispatchCounts(active as unknown as ActiveDispatchRow[]);
-    type PendingCandidate = DispatchCandidate & {
+    type PendingCandidate = DispatchCandidate & WorkerJob & {
       id: string; priority: number; created_at_key: string;
       canvas_project_id: string | null; canvas_status: string | null;
     };
@@ -513,7 +504,12 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
       const dispatchSkip = dispatchSkipReason(job, counts, rules, projectJobLimitForCandidate(job, rules.maxJobsPerProject));
       if (["provider", "credential", "model"].includes(dispatchSkip ?? "")
         && (job.agent_snapshot_json as AgentRuntimeSnapshot | undefined)?.credential_selection) noteCredentialCapacityWake();
-      return dispatchSkip ? skip(dispatchSkip) : true;
+      if (dispatchSkip) return skip(dispatchSkip);
+      if (workers && workers.countAvailableWorkerPlaneSlots(await workers.placementFor(job)) === 0) {
+        noteWorkerCapacityWake();
+        return skip("worker_capacity");
+      }
+      return true;
     };
     // 只冻结本页的身份提示；资格判定在排好序的画布/项目锁与 Job SKIP LOCKED 复读之后以权威结果为准。
     const selected: PendingCandidate[] = await tx<PendingCandidate[]>`${projection}

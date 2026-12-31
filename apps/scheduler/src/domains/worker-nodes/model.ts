@@ -1,3 +1,4 @@
+import { supportsPlacement, workerRank, type WorkerPlacement } from "./placement.js";
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 
 const API_KEY_FINGERPRINT_SALT = "deepsonar-worker-api-key-fingerprint-v1";
@@ -169,24 +170,25 @@ export function workerIsDispatchable(
   node: DispatchableWorker,
   now: number,
   staleAfterMs: number,
-  options: { requireLocal?: boolean } = {},
+  placement: WorkerPlacement,
 ): boolean {
-  if (options.requireLocal && node.kind !== "local") return false;
+  if (!supportsPlacement(node, placement)) return false;
   if (!node.hasApiKey) return false;
   if (effectiveWorkerStatus(node, now, staleAfterMs) !== "online") return false;
   return node.activeSandboxes < node.capacity.maxSandboxes;
 }
 
-/** Oldest last_dispatch_at first; ties break on node id. Local-only when requireLocal. */
+/** 同一能力档按上次派发时间轮转。 */
 export function pickRoundRobinWorker(
   nodes: DispatchableWorker[],
   now: number,
   staleAfterMs: number,
-  options: { requireLocal?: boolean } = {},
+  placement: WorkerPlacement,
 ): DispatchableWorker | null {
-  const ready = nodes.filter((node) => workerIsDispatchable(node, now, staleAfterMs, options));
-  if (ready.length === 0) return null;
+  const ready = nodes.filter((node) => workerIsDispatchable(node, now, staleAfterMs, placement));
   ready.sort((a, b) => {
+    const rank = workerRank(a) - workerRank(b);
+    if (rank !== 0) return rank;
     const left = a.lastDispatchAt ?? 0;
     const right = b.lastDispatchAt ?? 0;
     if (left !== right) return left - right;
