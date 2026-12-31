@@ -750,6 +750,42 @@ test("单轨自动识别直接生效，人工覆盖与恢复自动分别提交�
   assert.equal(document.activeElement?.getAttribute("aria-label"), "搜索文件");
 });
 
+test("#2160 详情返回审核保留时禁用删除，目录随后保留时撤销待确认的删除", async t => {
+  const { root, button, click, document } = await setup(t);
+  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
+  const row = { ...asAsset(preview(1)), review_hold: false };
+  const held = { ...row, review_hold: true };
+  let resolveDetails!: (value: SavedAsset) => void;
+  const pending = new Promise<SavedAsset>(resolve => { resolveDetails = resolve; });
+  t.mock.method(api, "sharedAssetDetails", async () => pending);
+  const remove = t.mock.fn(async () => {});
+  const render = (listedAsset: SavedAsset, key: string) => act(async () => root.render(
+    <SharedAssetDetailDrawer key={key} asset={row} listedAsset={listedAsset} writable onDelete={remove}
+      onDownload={unexpectedDownload} onClose={() => assert.fail("审核保留不关闭抽屉")}
+      onUpdated={() => {}} onRefresh={() => {}} />
+  ));
+  await render(row, "详情");
+  await act(async () => resolveDetails(held));
+  assert.equal(button("删除")?.disabled, true);
+  await act(async () => button("删除")!.click());
+  assert.equal(button("确认删除"), undefined);
+
+  t.mock.method(api, "sharedAssetDetails", async () => row);
+  await render(row, "目录");
+  await click("删除");
+  const confirm = button("确认删除");
+  assert.ok(confirm && !confirm.disabled);
+  await render(held, "目录");
+  assert.equal(button("确认删除"), undefined);
+  assert.equal(button("删除")?.disabled, true);
+  assert.ok(document.querySelector('[role="dialog"]'));
+  await act(async () => confirm.click());
+  assert.equal(remove.mock.callCount(), 0);
+  await render(row, "目录");
+  assert.equal(button("删除")?.disabled, false);
+  assert.equal(button("确认删除"), undefined);
+});
+
 test("中文输入法、Esc 和遮罩不清空草稿，明确取消后才能离开编辑，查看者不能修改", async (t) => {
   const { root, click, button, document, dom } = await setup(t);
   const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");

@@ -68,13 +68,20 @@ export function SharedAssetDetailDrawer({
   const heading = useRef<HTMLHeadingElement>(null);
   const editing = mode === "text";
   const asset = details ?? row;
+  const reviewHeld = Boolean(asset.review_hold || listedAsset?.review_hold);
+  const deleteDisabled = saving || !onDelete || reviewHeld;
   const deleting = typeof mode === "object" ? mode.deleting : null;
   // 详情可能比目录新。已发出的删除由事务裁定，未提交的旧确认立即撤销。
   const staleDelete = deleting && (deleting.version_id !== asset.version_id ||
     listedAsset && listedAsset.version >= deleting.version && listedAsset.version_id !== deleting.version_id);
   useLayoutEffect(() => {
-    if (staleDelete && !saving) onClose("version_changed");
-  }, [staleDelete, saving, onClose]);
+    if (!deleting || saving) return;
+    if (staleDelete) onClose("version_changed");
+    else if (reviewHeld) {
+      setMode("view");
+      heading.current?.focus({ preventScroll: true });
+    }
+  }, [deleting, staleDelete, reviewHeld, saving, onClose]);
   const canEditContent = Boolean(writable && preview?.previewable && !preview.truncated);
   const changedText = draftContent !== (preview?.content ?? "");
   const changedSummary = draftSummary.trim() !== (asset.labels_json?.summary ?? "");
@@ -248,7 +255,7 @@ export function SharedAssetDetailDrawer({
   }
 
   async function handleDelete() {
-    if (saving || !onDelete || !deleting || staleDelete) return;
+    if (deleteDisabled || !deleting || staleDelete) return;
     setSaving(true); setError("");
     try { await onDelete(deleting); }
     finally { setSaving(false); }
@@ -368,7 +375,7 @@ export function SharedAssetDetailDrawer({
             <button type="button" disabled={!details || saving} aria-disabled={downloading} onClick={() => void download()} className="ds-chip-btn min-h-11">
               <DownloadSimple size={15} />{downloading ? "下载中…" : readError?.action === "retry" ? "重试下载" : "下载"}
             </button>
-            {writable && <button type="button" disabled={actionsDisabled || !onDelete} onClick={() => selectMode({ deleting: asset })}
+            {writable && <button type="button" disabled={actionsDisabled || deleteDisabled} onClick={() => selectMode({ deleting: asset })}
               className="ds-chip-btn ml-auto min-h-11 text-[var(--badge-failed)]">
               <Trash size={15} />删除
             </button>}
@@ -405,7 +412,7 @@ export function SharedAssetDetailDrawer({
                 文件会移出目录。有历史引用时转为归档，否则永久删除，无法撤销。
               </p>
               <div className="mt-3 flex items-center gap-2">
-                <button type="button" disabled={saving || !onDelete} onClick={() => void handleDelete()} className="ds-primary-btn min-h-11 bg-red-600 hover:bg-red-500">
+                <button type="button" disabled={deleteDisabled || Boolean(staleDelete)} onClick={() => void handleDelete()} className="ds-primary-btn min-h-11 bg-red-600 hover:bg-red-500">
                   {saving ? <SpinnerGap size={14} className="animate-spin" /> : <Trash size={14} />}确认删除
                 </button>
                 <button type="button" disabled={saving} onClick={close} className="ds-chip-btn min-h-11">取消</button>

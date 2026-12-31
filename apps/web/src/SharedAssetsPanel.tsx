@@ -553,7 +553,7 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
           setReload({ assetId: updated.id });
         }}
         onUseInTask={onUseInTask}
-        onDelete={busy || selected.asset.review_hold ? undefined : remove} />}
+        onDelete={busy ? undefined : remove} />}
     </section>
   );
 }
