@@ -236,9 +236,18 @@ export function TaskCanvasPage() {
   const [intentSaving, setIntentSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { message, kind, flash, clear } = useOperationFeedback(`${projectId}:${canvasId}`);
-  const [taskReport, setTaskReport] = useState<TaskReport | null>(null);
-  const [taskReportError, setTaskReportError] = useState<string | null>(null);
-  const [reportSettledScope, setReportSettledScope] = useState<string | null>(null);
+  const [reportState, setReportState] = useState<{
+    scope: string;
+    report: TaskReport | null;
+    error: string | null;
+    settled: boolean;
+  }>({ scope: "", report: null, error: null, settled: false });
+  const reportGenerationRef = useRef(0);
+  const reportScope = `${projectId ?? ""}:${canvasId ?? ""}`;
+  const currentReportState = reportState.scope === reportScope ? reportState : null;
+  const taskReport = currentReportState?.report ?? null;
+  const taskReportError = currentReportState?.error ?? null;
+  const reportReady = currentReportState?.settled ?? false;
   const [findingTrace, setFindingTrace] = useState<FindingTrace | null>(null);
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerNode, setComposerNode] = useState<CanvasNode | null>(null);
@@ -286,8 +295,7 @@ export function TaskCanvasPage() {
     setMeta(null);
     setNodes([]);
     setNodesCanvasId(null);
-    setTaskReport(null);
-    setTaskReportError(null);
+    setReportState({ scope: `${projectId}:${canvasId}`, report: null, error: null, settled: false });
     setConvergence(null);
     setError(null);
     setComposerOpen(false);
@@ -327,22 +335,33 @@ export function TaskCanvasPage() {
   useEffect(() => {
     if (!projectId || !canvasId) return;
     const scope = `${projectId}:${canvasId}`;
+    const generation = ++reportGenerationRef.current;
+    setReportState({ scope, report: null, error: null, settled: false });
     return startWorkbenchReportSummaryPolling({
       projectId,
       canvasId,
       authScopeKey: reportAuthScopeKey,
       onReport: (report) => {
-        setTaskReport(report);
-        setReportSettledScope(scope);
+        if (generation !== reportGenerationRef.current) return;
+        setReportState((prev) => ({
+          scope,
+          report,
+          error: prev.scope === scope ? prev.error : null,
+          settled: true,
+        }));
       },
       onError: (err) => {
-        setTaskReportError(err);
-        if (err !== null) setReportSettledScope(scope);
+        if (generation !== reportGenerationRef.current) return;
+        setReportState((prev) => ({
+          scope,
+          report: prev.scope === scope ? prev.report : null,
+          error: err,
+          settled: err !== null ? true : prev.scope === scope ? prev.settled : false,
+        }));
       },
       onAccessDenied: (msg) => {
-        setTaskReport(null);
-        setTaskReportError(msg);
-        setReportSettledScope(scope);
+        if (generation !== reportGenerationRef.current) return;
+        setReportState({ scope, report: null, error: msg, settled: true });
       },
     });
   }, [projectId, canvasId, reportAuthScopeKey]);
@@ -985,7 +1004,6 @@ export function TaskCanvasPage() {
   ];
 
   const currentMeta = meta && meta.id === canvasId ? meta : null;
-  const reportReady = reportSettledScope === `${projectId ?? ""}:${canvasId ?? ""}`;
   const statsReady = (Boolean(findingsSummary) || Boolean(findingsSummaryError))
     && (Boolean(factsSummary) || Boolean(factsSummaryError));
   const overviewReady = Boolean(currentMeta) && statsReady;

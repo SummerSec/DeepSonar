@@ -573,3 +573,60 @@ test("摘要与 ReportPanel 同范围并发共享在途请求，切换页签不�
   await env.unmount();
   assert.equal(requests[2].deferred.signal?.aborted, true);
 });
+
+test("#2117 工作台切换 A -> B（未返回）-> A 时报告保持加载态，不闪烁「尚未生成」", async (context) => {
+  const env = await setupDom(context);
+  const requests: Array<{ projectId: string; canvasId: string; deferred: Deferred<ProjectReportAggregation> }> = [];
+  api.projectReports = (projectId, opts, signal) => {
+    const deferred = createDeferred<ProjectReportAggregation>(signal);
+    requests.push({ projectId, canvasId: opts?.canvas_id ?? "", deferred });
+    return deferred.promise;
+  };
+
+  const router = createMemoryRouter([{
+    path: "/projects/:projectId/tasks/:canvasId",
+    element: (
+      <AuthProvider><RequireAuth><ConfirmDialogProvider><env.TaskCanvasPage /></ConfirmDialogProvider></RequireAuth></AuthProvider>
+    ),
+  }], { initialEntries: ["/projects/project-a/tasks/task-a?tab=overview"] });
+  context.after(() => router.dispose());
+
+  await act(async () => env.root.render(<RouterProvider router={router} />));
+  await env.flush();
+  assert.equal(requests.length, 1);
+
+  // Task A resolves with v2.
+  await act(async () => {
+    requests[0].deferred.resolve(makeAggregation("project-a", "task-a", [makeReport("project-a", "task-a", 2)]));
+  });
+  await env.flush();
+  assert.match(env.dom.window.document.body.textContent ?? "", /v2/);
+
+  // Switch to Task B while B's report request stays pending.
+  await act(async () => { await router.navigate("/projects/project-a/tasks/task-b?tab=overview"); });
+  await env.flush();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].canvasId, "task-b");
+  assert.ok(env.dom.window.document.querySelector('[aria-busy="true"][aria-label="加载报告状态…"]'));
+  assert.doesNotMatch(env.dom.window.document.body.textContent ?? "", /尚未生成/);
+
+  // Switch back to Task A before B resolves: A must stay in report loading state, never flashing "尚未生成".
+  await act(async () => { await router.navigate("/projects/project-a/tasks/task-a?tab=overview"); });
+  await env.flush();
+  assert.equal(requests[1].deferred.signal?.aborted, true);
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].canvasId, "task-a");
+  assert.ok(
+    env.dom.window.document.querySelector('[aria-busy="true"][aria-label="加载报告状态…"]'),
+    "B 未返回就切回 A 时必须保持报告加载占位",
+  );
+  assert.doesNotMatch(env.dom.window.document.body.textContent ?? "", /尚未生成/);
+
+  // Once A's fresh request resolves, v2 renders again.
+  await act(async () => {
+    requests[2].deferred.resolve(makeAggregation("project-a", "task-a", [makeReport("project-a", "task-a", 2)]));
+  });
+  await env.flush();
+  assert.equal(env.dom.window.document.querySelector('[aria-busy="true"][aria-label="加载报告状态…"]'), null);
+  assert.match(env.dom.window.document.body.textContent ?? "", /v2/);
+});
