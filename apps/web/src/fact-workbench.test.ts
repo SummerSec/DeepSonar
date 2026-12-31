@@ -50,18 +50,211 @@ test("historical verifying facts have a static label instead of a live verifier"
   assert.equal(VERIFICATION_META.verified.label, "人工已确认");
 });
 
-test("#2103 nodes, FactDetailPanel, and Sidebar keep Fact status sourced from VERIFICATION_META without live dots", () => {
-  const nodesSrc = source("nodes.tsx");
-  assert.match(nodesSrc, /n\.node_type === "fact"\s*\?\s*\(VERIFICATION_META\[n\.verification_status \?\? status\]\?\.color/);
-  assert.match(nodesSrc, /status && !\(n\.node_type === "fact" && verification\)/);
-  assert.match(nodesSrc, /n\.node_type !== "fact" && LIVE_STATUS\.has\(status\)/);
+test("#2103 nodes, FactDetailPanel, and Sidebar render neutral Fact status without live dots or open/warn badges", async (t) => {
+  const { JSDOM } = await import("jsdom");
+  const { act } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
+    url: "http://127.0.0.1/",
+  });
+  const savedGlobals = new Map<string, PropertyDescriptor | undefined>();
+  const keys = ["window", "document", "navigator", "HTMLElement", "Element", "Node", "SVGElement", "Event", "KeyboardEvent", "MutationObserver", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"];
+  class StubResizeObserver { observe() {} unobserve() {} disconnect() {} }
+  const nextValues: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    navigator: dom.window.navigator,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    SVGElement: dom.window.SVGElement,
+    Event: dom.window.Event,
+    KeyboardEvent: dom.window.KeyboardEvent,
+    MutationObserver: dom.window.MutationObserver,
+    ResizeObserver: StubResizeObserver,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  for (const key of keys) {
+    savedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { value: nextValues[key], configurable: true, writable: true });
+  }
+  const origFact = api.fact;
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  t.after(async () => {
+    api.fact = origFact;
+    await act(async () => { root.unmount(); });
+    dom.window.close();
+    for (const key of keys) {
+      const desc = savedGlobals.get(key);
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete (globalThis as Record<string, unknown>)[key];
+    }
+  });
 
-  const detailSrc = source("FactDetailPanel.tsx");
-  assert.match(detailSrc, /node\.node_type === "fact"/);
-  assert.match(detailSrc, /live=\{false\}/);
+  // 1) nodes.tsx: Fact with status='open' + unverified, and status='verifying' + verifying
+  const { ReactFlowProvider } = await import("@xyflow/react");
+  const { nodeTypes } = await import("./nodes");
+  const FactNode = nodeTypes.fact;
+  const makeNodeProps = (status: string, verification_status: "unverified" | "verifying") => ({
+    id: `n-${verification_status}`,
+    type: "fact" as const,
+    data: {
+      canvas: {
+        id: `n-${verification_status}`,
+        node_type: "fact" as const,
+        title: "条目文本",
+        status,
+        verification_status,
+        job_id: null,
+        body_json: {},
+        updated_at: "2026-12-30T10:00:00.000Z",
+        x: 0,
+        y: 0,
+        w: 220,
+        h: 90,
+      },
+    },
+    selected: false,
+    draggable: false,
+    selectable: true,
+    deletable: false,
+    dragging: false,
+    zIndex: 0,
+    isConnectable: false,
+    positionAbsoluteX: 0,
+    positionAbsoluteY: 0,
+  });
 
-  const sidebarSrc = source("Sidebar.tsx");
-  assert.match(sidebarSrc, /!isCloseout && node\.node_type !== "fact" && node\.status && <StatusDot/);
+  await act(async () => {
+    root.render(
+      createElement(
+        ReactFlowProvider,
+        null,
+        createElement(
+          "div",
+          null,
+          createElement("div", { "data-testid": "fact-unverified" }, createElement(FactNode, makeNodeProps("open", "unverified"))),
+          createElement("div", { "data-testid": "fact-verifying" }, createElement(FactNode, makeNodeProps("verifying", "verifying"))),
+        ),
+      ),
+    );
+  });
+  const unverifiedEl = container.querySelector('[data-testid="fact-unverified"]')!;
+  const verifyingEl = container.querySelector('[data-testid="fact-verifying"]')!;
+  assert.equal((unverifiedEl.textContent?.match(/已记录 · 未经人工确认/g) ?? []).length, 1);
+  assert.doesNotMatch(unverifiedEl.textContent ?? "", /待处置|待验证|验证中/);
+  assert.equal(unverifiedEl.querySelector(".deepsonar-live-dot"), null);
+  assert.equal((verifyingEl.textContent?.match(/历史验证记录/g) ?? []).length, 1);
+  assert.doesNotMatch(verifyingEl.textContent ?? "", /待处置|待验证|验证中/);
+  assert.equal(verifyingEl.querySelector(".deepsonar-live-dot"), null);
+
+  // 2) Sidebar.tsx: Fact node renders verification badge without StatusDot overlay
+  const { Sidebar } = await import("./Sidebar");
+  const { ConfirmDialogProvider } = await import("./components/ConfirmDialog");
+  await act(async () => {
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(Sidebar, {
+          canvasId: "c-1",
+          projectId: "p-1",
+          node: {
+            id: "f-sidebar",
+            node_type: "fact",
+            title: "侧栏条目",
+            status: "verifying",
+            verification_status: "verifying",
+            job_id: null,
+            body_json: {},
+            updated_at: "2026-12-30T10:00:00.000Z",
+            x: 0,
+            y: 0,
+            w: 220,
+            h: 90,
+          },
+          onClose: () => {},
+          onTraceFinding: () => {},
+        }),
+      ),
+    );
+  });
+  assert.match(container.textContent ?? "", /历史验证记录/);
+  assert.doesNotMatch(container.textContent ?? "", /待处置|待验证|验证中/);
+  assert.equal(container.querySelector(".deepsonar-live-dot"), null);
+  assert.equal(container.querySelector(".status-badge"), null, "Sidebar Fact header must not render StatusDot/StatusBadge");
+
+  // 3) FactDetailPanel.tsx: trace.nodes with unverified, verifying, and missing verification_status (status='open')
+  const { FactDetailPanel } = await import("./FactDetailPanel");
+  api.fact = async () => ({
+    fact: {
+      id: "fact-1",
+      canvas_id: "c-1",
+      title: "详情条目",
+      description: "记录描述",
+      verification_status: "unverified",
+      job_id: null,
+      created_at: "2026-12-30T10:00:00.000Z",
+      updated_at: "2026-12-30T10:00:00.000Z",
+      verification: null,
+      finding: null,
+      job: null,
+      body_json: {},
+      usage: {
+        kind: "observation",
+        finding_usage: "none",
+        attention_required: false,
+        used_by_finding_ids: [],
+        used_by_findings_truncated: false,
+        reasons: [],
+        next_action: "none",
+        report_quantity_gate: false,
+        integrity: { status: "not_applicable", blockers: [] },
+      },
+    },
+    finding: null,
+    job: null,
+    trace: {
+      nodes: [
+        { id: "t-unverified", node_type: "fact", title: "链路条目 A", status: "open", verification_status: "unverified", job_id: null },
+        { id: "t-verifying", node_type: "fact", title: "链路条目 B", status: "open", verification_status: "verifying", job_id: null },
+        { id: "t-missing", node_type: "fact", title: "链路条目 C", status: "open", job_id: null },
+      ],
+      edges: [],
+    },
+  });
+
+  await act(async () => {
+    root.render(
+      createElement(
+        ConfirmDialogProvider,
+        null,
+        createElement(FactDetailPanel, {
+          canvasId: "c-1",
+          factId: "fact-1",
+          onClose: () => {},
+          onOpenFinding: () => {},
+          onOpenJob: () => {},
+        }),
+      ),
+    );
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+  const traceHeading = dom.window.document.getElementById("fact-trace-heading");
+  const traceSection = traceHeading?.closest("section");
+  assert.ok(traceSection, "FactDetailPanel trace section must render");
+  const traceBadges = Array.from(traceSection.querySelectorAll(".status-badge"));
+  assert.equal(traceBadges.length, 3);
+  assert.equal(traceBadges[0]?.textContent?.trim(), "已记录 · 未经人工确认");
+  assert.equal(traceBadges[0]?.getAttribute("title"), "unverified");
+  assert.equal(traceBadges[1]?.textContent?.trim(), "历史验证记录");
+  assert.equal(traceBadges[1]?.getAttribute("title"), "verifying");
+  assert.equal(traceBadges[2]?.textContent?.trim(), "已记录 · 未经人工确认");
+  assert.equal(traceBadges[2]?.getAttribute("title"), "unverified", "missing verification_status must normalize to unverified, not open");
+  assert.doesNotMatch(traceBadges[2]?.getAttribute("style") ?? "", /--badge-warn/);
+  assert.equal(traceSection.querySelector(".deepsonar-live-dot"), null);
 });
 
 test("adopted evidence keeps manual trust and actionable counts independent", () => {

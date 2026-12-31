@@ -341,7 +341,7 @@ export function GroupTimelineCard({
             compact
             value={
               entry.nodeType === "fact"
-                ? (VERIFICATION_META[entry.status]?.label ?? STATUS_LABEL[entry.status] ?? entry.status)
+                ? (VERIFICATION_META[entry.status]?.label ?? VERIFICATION_META.unverified.label)
                 : (STATUS_LABEL[entry.status] ?? entry.status)
             }
           />

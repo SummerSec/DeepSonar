@@ -1447,7 +1447,7 @@ test("#2103 群聊 Fact 里程碑卡片经 buildGroupChatTimeline 投影使用 V
     makeNode({
       id: "fact-unverified",
       node_type: "fact",
-      title: "普通未验证事实",
+      title: "记录条目 A",
       status: "open",
       verification_status: "unverified",
       updated_at: "2026-12-30T10:00:00.000Z",
@@ -1455,7 +1455,7 @@ test("#2103 群聊 Fact 里程碑卡片经 buildGroupChatTimeline 投影使用 V
     makeNode({
       id: "fact-verifying",
       node_type: "fact",
-      title: "历史验证记录事实",
+      title: "记录条目 B",
       status: "open",
       verification_status: "verifying",
       updated_at: "2026-12-30T10:01:00.000Z",
@@ -1463,18 +1463,26 @@ test("#2103 群聊 Fact 里程碑卡片经 buildGroupChatTimeline 投影使用 V
     makeNode({
       id: "fact-verified",
       node_type: "fact",
-      title: "人工确认事实",
+      title: "记录条目 C",
       status: "open",
       verification_status: "verified",
       updated_at: "2026-12-30T10:02:00.000Z",
     }),
     makeNode({
+      id: "fact-open-fallback",
+      node_type: "fact",
+      title: "记录条目 D",
+      status: "open",
+      verification_status: null,
+      updated_at: "2026-12-30T10:03:00.000Z",
+    }),
+    makeNode({
       id: "finding-verifying",
       node_type: "finding",
-      title: "真实验证中漏洞",
+      title: "候选项 E",
       status: "open",
       body_json: { verify_status: "verifying" },
-      updated_at: "2026-12-30T10:03:00.000Z",
+      updated_at: "2026-12-30T10:04:00.000Z",
     }),
   ];
 
@@ -1486,7 +1494,7 @@ test("#2103 群聊 Fact 里程碑卡片经 buildGroupChatTimeline 投影使用 V
     findingIdByNodeId: new Map([["finding-verifying", "finding-1"]]),
   });
 
-  assert.equal(entries.length, 4);
+  assert.equal(entries.length, 5);
   await act(async () => {
     root.render(
       createElement(
@@ -1505,12 +1513,11 @@ test("#2103 群聊 Fact 里程碑卡片经 buildGroupChatTimeline 投影使用 V
   });
 
   const cards = Array.from(container.querySelectorAll("article"));
-  assert.equal(cards.length, 4);
-  assert.match(cards[0]?.textContent ?? "", /已记录 · 未经人工确认/);
-  assert.doesNotMatch(cards[0]?.textContent ?? "", /待验证|验证中|待处置/);
-  assert.match(cards[1]?.textContent ?? "", /历史验证记录/);
-  assert.doesNotMatch(cards[1]?.textContent ?? "", /待验证|验证中|待处置/);
-  assert.match(cards[2]?.textContent ?? "", /人工已确认/);
-  assert.doesNotMatch(cards[2]?.textContent ?? "", /已验证|待验证|验证中/);
-  assert.match(cards[3]?.textContent ?? "", /验证中/);
+  assert.equal(cards.length, 5);
+  const chipText = (card: Element | undefined) => card?.querySelector("header .ds-sem-chip")?.textContent?.trim();
+  assert.equal(chipText(cards[0]), "已记录 · 未经人工确认");
+  assert.equal(chipText(cards[1]), "历史验证记录");
+  assert.equal(chipText(cards[2]), "人工已确认");
+  assert.equal(chipText(cards[3]), "已记录 · 未经人工确认");
+  assert.equal(chipText(cards[4]), "验证中");
 });

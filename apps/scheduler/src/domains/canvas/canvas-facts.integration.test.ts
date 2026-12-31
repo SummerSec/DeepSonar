@@ -234,6 +234,8 @@ if (!testDatabaseUrl) {
       assert.equal(detail.fact.usage.plan_usage_truncated, false);
       assert.equal(detail.trace.edges.some((edge: { edge_type: string }) => edge.edge_type === "reviewed_by"), true);
       assert.equal(detail.trace.nodes.some((node: { id: string }) => node.id === high.nodeId), true);
+      const selfTraceNode = detail.trace.nodes.find((node: { id: string }) => node.id === legalFactId);
+      assert.equal(selfTraceNode?.verification_status, detail.fact.verification_status);
       assert.equal((await app.inject({ method: "GET", url: `/canvases/${otherCanvasId}/facts/${legalFactId}` })).statusCode, 404);
 
       const patchResponse = await app.inject({
