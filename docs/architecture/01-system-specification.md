@@ -723,7 +723,7 @@ Plan 可选显式关联目标评审已接线：plan_binding.goal_review 记录�
 
 - **规范要求**：镜像发布/启用必须经扫描、批准、通道 evidence 和平台兼容性检查；启动 warmup 或通道 pull 未就绪时，Job 创建/派发必须返回可重试的 `runtime_image_not_ready`，不得使用未核验镜像。
 - **决策来源**：目录存在不代表当前宿主或通道可执行，readiness 必须区别准备中、不可用和错误。
-- **实现状态**：as-built；同 digest 通道重试最多使用一次额外 pull attempt，失败保持 fail closed。#964 已补[精确退休软件拦截](../DEPRECATIONS.md#软件拒绝边界9642026-11-07-核对)：新登记/启用/批准/复扫/pull 和直接版本 ID 解析拒绝，queued pull/scan 在副作用前重验，tracked-tag/周期复扫不生新任务；历史 Job/Evidence/审计不改写。HTTP/PG 与副作用契约回归接入 `pnpm ci:integration:runtime-image-promotions`、`pnpm ci:unit:runtime-images`、`pnpm ci:unit:image-admission`；运营清理未执行且非本轮工程验收前置。
+- **实现状态**：as-built；[镜像扫描租约](../../apps/image-admission/src/scan-lease.ts)保护在途扫描，拒绝失效实例写回，回收过期记录后允许复扫（#2049）。同 digest 通道重试最多使用一次额外 pull attempt，失败保持 fail closed。#964 已补[精确退休软件拦截](../DEPRECATIONS.md#软件拒绝边界9642026-11-07-核对)：新登记/启用/批准/复扫/pull 和直接版本 ID 解析拒绝，queued pull/scan 在副作用前重验，tracked-tag/周期复扫不生新任务；历史 Job/Evidence/审计不改写。HTTP/PG 与副作用契约回归接入 `pnpm ci:integration:runtime-image-promotions`、`pnpm ci:unit:runtime-images`、`pnpm ci:unit:image-admission`；运营清理未执行且非本轮工程验收前置。
 - **代码入口**：[runtime image readiness](../../apps/scheduler/src/runtime-image-readiness.ts)、[pull/reconcile](../../apps/scheduler/src/runtime-image-reconcile.ts)、[image tests](../../apps/scheduler/src/runtime-image-readiness.test.ts)。
 - **验证证据**：`pnpm ci:unit:runtime-images`、`pnpm ci:integration:runtime-image-channels`、`pnpm ci:unit:runtime-registry`；OpenHarmony Fuzz 的 [原生行为回归](<../../agent-harness/test-openharmony-fuzz-runtime.mjs>)由专项 CI 与 Release 对 fresh/reuse 候选同样执行，覆盖默认工具链、两种 engine、PIE 与 sanitizer 真实报告，见[发布契约](<../RELEASE_RUNTIME_IMAGES.md#openharmony-specialist-ci-contract>)。入口存在不等于通过，按最终 SHA / 镜像 digest 的 Actions 结果验收。
 

@@ -626,7 +626,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r typecheck
       - run: pnpm -r build
-      - name: Runtime image promotion reconciliation (channel-only v2 fixture)
+      - name: 运行镜像晋升对账、扫描租约与升级排空（隔离 PostgreSQL）
         env:
           TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
         run: pnpm ci:integration:runtime-image-promotions
