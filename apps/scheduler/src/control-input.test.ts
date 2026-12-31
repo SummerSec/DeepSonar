@@ -294,13 +294,18 @@ test("#2065 HubIntentPayload fail-closed 拒绝旧 language_server_capability_id
   // 3) 修正 -> 接受：移除失效字段后通过严格契约
   const repaired = HubDecisionPayload.safeParse({ intents: [baseIntent] });
   assert.equal(repaired.success, true);
-
-  // 已移除的 snapshot 旧文案分支不再映射为 4xx 控制面输入错误
-  assert.equal(
-    classifyHubSnapshotControlError(
-      new SnapshotUnresolvableError(new Error("language server capability unavailable (missing: clangd): not found")),
-      { intentPathPrefix: "intents.0" },
-    ),
-    null,
-  );
 });
+
+for (const message of [
+  "language-server capability is not registered: language-server.clangd",
+  "language-server capability gopls is incompatible with image deepsonar-base",
+]) {
+  test(`#2065 快照错误不再归为控制面输入错误：${message}`, () => {
+    assert.equal(
+      classifyHubSnapshotControlError(new SnapshotUnresolvableError(new Error(message)), {
+        intentPathPrefix: "intents.0",
+      }),
+      null,
+    );
+  });
+}
