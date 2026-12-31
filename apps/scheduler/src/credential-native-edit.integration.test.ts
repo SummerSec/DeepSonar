@@ -67,14 +67,79 @@ test("#2163 原生凭据编辑、连接探测与 Gateway 绑定", { skip: !datab
 
   for (const cli of ["pi", "dsh"] as const) {
     const settings = nativeSettings(cli, oldUrl, "old");
+    const createBody = () => ({ kind: "llm_provider", name: `${cli}-${randomUUID()}`, provider: "openai",
+      agent_cli: cli, secret: randomUUID(), settings_config: settings });
     const create = async () => {
-      const response = await app.inject({ method: "POST", url: "/credentials", payload: {
-        kind: "llm_provider", name: `${cli}-${randomUUID()}`, provider: "openai", agent_cli: cli,
-        secret: randomUUID(), settings_config: settings,
-      } });
+      const response = await app.inject({ method: "POST", url: "/credentials", payload: createBody() });
       assert.equal(response.statusCode, 201, response.body);
+      assert.equal(response.json().public_metadata_json.base_url, oldUrl);
       return response.json<{ id: string }>().id;
     };
+    await t.test(`${cli} 编辑原生请求头不把缺省的元数据地址改为显式覆盖`, async () => {
+      const id = await create();
+      await sql`UPDATE credentials SET public_metadata_json='{}' WHERE id=${id}`;
+      for (const metadata of [undefined, { max_concurrent: 3 }]) {
+        const updated = nativeSettings(cli, oldUrl, metadata ? "second" : "first");
+        const patch = await app.inject({ method: "PATCH", url: `/credentials/${id}`, payload: { settings_config: updated, metadata } });
+        assert.equal(patch.statusCode, 200, patch.body);
+        assert.deepEqual(patch.json().public_metadata_json, metadata ?? {});
+        const current = await stored(id);
+        assert.deepEqual(current.public_metadata_json, metadata ?? {});
+        assert.deepEqual(current.settings_config_json, updated);
+        assert.doesNotThrow(() => freezeGatewayProviderBinding(current));
+      }
+    });
+
+    await t.test(`${cli} 可一步迁移为带请求头的扁平统一网关`, async () => {
+      const id = await create();
+      const flat = { headers: { "x-route": "gateway" } };
+      const response = await app.inject({ method: "PATCH", url: `/credentials/${id}`, payload: {
+        provider: "gateway", metadata: { base_url: newUrl }, settings_config: flat,
+      } });
+      assert.equal(response.statusCode, 200, response.body);
+      const current = await stored(id);
+      assert.deepEqual(current, { id, provider: "gateway", agent_cli: null, public_metadata_json: { base_url: newUrl },
+        settings_config_json: flat });
+      assert.doesNotThrow(() => freezeGatewayProviderBinding(current));
+    });
+
+    for (const [label, change] of [
+      ["原生配置附带顶层请求头", { settings_config: { ...settings, headers: { "x-route": "ignored" } } }],
+      ["地址冲突", { metadata: { base_url: newUrl } }],
+    ] as const) {
+      await t.test(`${cli} 创建拒绝${label}，不新增凭据`, async () => {
+        const payload = { ...createBody(), ...change };
+        const response = await app.inject({ method: "POST", url: "/credentials", payload });
+        assert.equal(response.statusCode, 400, response.body);
+        if (label === "地址冲突") assert.equal(response.json().error_code, "GATEWAY_PROVIDER_ENDPOINT_MISMATCH");
+        else assert.match(response.json().error, /headers|请求头/);
+        assert.equal((await sql`SELECT id FROM credentials WHERE name=${payload.name}`).length, 0);
+      });
+    }
+
+    if (cli === "pi") {
+      const local = { baseUrl: oldUrl, models: [{ id: model }] };
+      for (const [label, invalid] of [
+        ["非字符串值", { providers: { local: { ...local, headers: { "X-Route": 42 } } } }],
+        ["重复名称", { providers: { local: { ...local, headers: { "X-Route": "one", "x-route": "two" } } } }],
+        ["非法名称", { providers: { local: { ...local, headers: { "bad name": "value" } } } }],
+        ["超长值", { providers: { local: { ...local, headers: { "x-route": "x".repeat(1025) } } } }],
+        ["备用路由值无效", { providers: { local, other: { headers: { "x-route": 42 } } } }],
+        ["模型覆盖值无效", { providers: { local: { ...local, modelOverrides: { [model]: { headers: { "x-route": 42 } } } } } }],
+      ] as const) {
+        await t.test(`Pi 创建与编辑拒绝请求头${label}，不写库`, async () => {
+          const id = await create();
+          const before = await stored(id);
+          const payload = { ...createBody(), settings_config: invalid };
+          const post = await app.inject({ method: "POST", url: "/credentials", payload });
+          const patch = await app.inject({ method: "PATCH", url: `/credentials/${id}`, payload: { settings_config: invalid } });
+          assert.deepEqual([post.statusCode, patch.statusCode], [400, 400]);
+          for (const response of [post, patch]) assert.match(response.json().error, /请求头/);
+          assert.equal((await sql`SELECT id FROM credentials WHERE name=${payload.name}`).length, 0);
+          assert.deepEqual(await stored(id), before);
+        });
+      }
+    }
     await t.test(`${cli} 更新请求头与地址后，探活和 Gateway 都访问对应地址并发送新请求头`, async () => {
       const id = await create();
       for (const path of ["old", "new"]) {
@@ -113,7 +178,6 @@ test("#2163 原生凭据编辑、连接探测与 Gateway 绑定", { skip: !datab
       ["顶层请求头", { settings_config: { ...settings, headers: { "x-route": "ignored" } } }, /headers|请求头/],
       ["只改元数据地址", { metadata: { base_url: newUrl } }, /地址.*原生|原生.*地址/],
       ["只改原生地址", { settings_config: nativeSettings(cli, newUrl, "old") }, /地址.*原生|原生.*地址/],
-      ["仅含顶层请求头的替换", { settings_config: { headers: { "x-route": "ignored" } } }, /headers|请求头/],
       ["多路由顶层请求头", { settings_config: { ...nativeSettings(cli, oldUrl, "old", true), headers: {} } }, /headers|请求头/],
       ["多路由地址冲突", { settings_config: nativeSettings(cli, oldUrl, "old", true), metadata: { base_url: newUrl } },
         cli === "pi" ? /地址.*原生/ : /只能声明所选的一个/],

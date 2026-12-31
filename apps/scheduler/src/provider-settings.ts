@@ -971,6 +971,16 @@ function piProviderSource(
   return Object.keys(settings).length > 0 ? { deepsonar: settings } : {};
 }
 
+/** 目录探测只读当前路由，写入时还要校验其他路由、模型定义和模型覆盖。 */
+export function hasInvalidPiProfileHeaders(settingsConfig: unknown): boolean {
+  return Object.values(piProviderSource(settingsConfig)).some((raw) => {
+    const profile = asObject(raw);
+    const models = Array.isArray(profile.models) ? profile.models : Object.values(asObject(profile.models));
+    return [profile, ...models, ...Object.values(asObject(profile.modelOverrides))]
+      .some((layer) => hasInvalidProviderHeaders(sanitizeProviderCustomHeaders(asObject(layer).headers)));
+  });
+}
+
 function listPiCatalogModelIds(providers: Record<string, unknown>, settingsConfig?: unknown): string[] {
   const found: string[] = [];
   const push = (value: string) => {

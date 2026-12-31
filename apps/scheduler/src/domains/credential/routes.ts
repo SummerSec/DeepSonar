@@ -36,9 +36,10 @@ import {
   type Encrypted,
 } from "../../credentials.js";
 import { CredentialProbeError, discoverModelCatalog, listCredentialModelsPreview, testCredential } from "../../credential-test.js";
-import { providerCustomHeadersFromSettings } from "../../provider-custom-headers.js";
+import { hasInvalidProviderHeaders, providerCustomHeadersFromSettings } from "../../provider-custom-headers.js";
 import {
   extractBaseUrlFromSettings,
+  hasInvalidPiProfileHeaders,
   hasNativeProviderProfiles,
   normalizeProviderSettings,
   parseContextWindowTokens,
@@ -456,6 +457,21 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
     return metadata;
   }
 
+  function validateProviderConnection(settings: Record<string, unknown>, metadata: Record<string, unknown>) {
+    if (Object.hasOwn(settings, "headers") && hasNativeProviderProfiles(settings)) {
+      return { error: "原生配置不接受顶层 headers。请在对应路由的 headers 中修改请求头。" };
+    }
+    const headers = providerCustomHeadersFromSettings(settings, typeof metadata.base_url === "string" ? metadata.base_url : undefined);
+    if (headers.rejected.includes("upstream_endpoint_mismatch")) {
+      return { error: "连接地址与原生配置不一致。请将 Base URL 和原生路由地址改为同一地址后再保存。",
+        error_code: "GATEWAY_PROVIDER_ENDPOINT_MISMATCH" };
+    }
+    if (hasInvalidProviderHeaders(headers) || hasInvalidPiProfileHeaders(settings)) {
+      return { error: "自定义请求头无效。请使用合法且不重复的名称、字符串值，并检查数量和长度。" };
+    }
+    return null;
+  }
+
   function credentialMutableToActor(projectId: unknown, actorProjectId: string | null): boolean {
     return !actorProjectId || (projectId !== null && projectId !== undefined && String(projectId) === actorProjectId);
   }
@@ -507,6 +523,10 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
     let settingsConfig: Record<string, unknown>;
     try {
       settingsConfig = normalizeProviderSettings(body.agent_cli, body.settings_config ?? {}, body.provider);
+      if (body.kind === "llm_provider") {
+        const error = validateProviderConnection(settingsConfig, metadata);
+        if (error) return reply.code(400).send(error);
+      }
     } catch (error) {
       return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) });
     }
@@ -608,10 +628,6 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
       let targetSettingsConfig: Record<string, unknown>;
       try {
         targetSettingsConfig = normalizeProviderSettings(targetAgentCli, submittedSettingsConfig, targetProvider);
-        if (body.settings_config && Object.hasOwn(targetSettingsConfig, "headers")
-          && (hasNativeProviderProfiles(targetSettingsConfig) || hasNativeProviderProfiles(existing.settings_config_json))) {
-          return { error: "原生配置不接受顶层 headers。请在对应路由的 headers 中修改请求头。" };
-        }
       } catch (error) {
         return { error: error instanceof Error ? error.message : String(error) };
       }
@@ -631,11 +647,10 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
       if (updatesConnection) {
         try {
           targetMetadata = normalizeCredentialMeta(body.metadata ?? storedMetadata, String(existing.kind), targetProvider,
-            targetProvider === "gateway" || body.settings_config !== undefined ? targetSettingsConfig : undefined);
-          if (existing.kind === "llm_provider" && typeof targetMetadata.base_url === "string"
-            && providerCustomHeadersFromSettings(targetSettingsConfig, targetMetadata.base_url).rejected.includes("upstream_endpoint_mismatch")) {
-            return { error: "连接地址与原生配置不一致。请将 Base URL 和原生路由地址改为同一地址后再保存。",
-              error_code: "GATEWAY_PROVIDER_ENDPOINT_MISMATCH" };
+            targetProvider === "gateway" ? targetSettingsConfig : undefined);
+          if (existing.kind === "llm_provider") {
+            const error = validateProviderConnection(targetSettingsConfig, targetMetadata);
+            if (error) return error;
           }
         } catch (error) {
           return { error: error instanceof Error ? error.message : "metadata 非法" };
