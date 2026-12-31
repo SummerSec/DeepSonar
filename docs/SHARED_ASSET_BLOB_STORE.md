@@ -231,7 +231,9 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 共享资产在容器内挂载为普通目录树。若 `a/b.json` 与 `a/b.json/c.csv` 并存，`cp` 先写出文件后，再为子路径执行 `mkdir` 会触发 `EEXIST`；单条路径冲突即可导致整个 Job 在 provision 前失败（现场曾因单条冲突导致 2898 条资产整体挂载失败）。
 
-- **发布期校验**：`createSharedAsset` 在 scope 级 advisory lock / transaction 内执行前缀检查。命名空间与挂载命名空间一致（`platform`、单个 `project` 或单个 `finding`），不同 Finding 下的同名前缀不构成冲突。命中冲突时返回 `shared_asset_path_conflict` 并给出**两个冲突键**：Agent 发布侧转为可重试的 `invalid_payload`（`path` 为 `key`），HTTP 上传返回 `409`。
+- **创建与恢复共用[事务守卫](../apps/scheduler/src/domains/shared-assets/activation.ts)（#2043）**：平台、单个项目和单个 Finding 各自拥有独立的活跃目录。按作用域获取事务锁（UUID 大小写归一），复核写权限和归属后检查同名键和父子路径，持锁到提交。恢复还须锁定并复查归档行。并发写入冲突路径时，后到者只能在前一笔提交后看到新键。
+- **按目录段匹配**：将 `/` 分隔的祖先键交给 `= ANY(...)`，子路径用 PostgreSQL `starts_with(logical_key, key || '/')`。不把 JavaScript 的 UTF-16 长度当作数据库字符数。`a/🔥` 与 `a/🔥/b.txt` 冲突，与 `a/🔥2/b.txt` 可以共存。
+- **冲突反馈**：同名创建沿用不可变键与 Agent 追加版本规则。父子路径冲突时，Agent 仍收到含两个键的可修正提示（`path=key`）；HTTP 上传返回 `409 shared_asset_path_conflict`，恢复返回 `409 asset_restore_key_conflict`。同时具有 `assets:read` 才返回冲突键和方向。失败的恢复保留归档状态。
 - **物化侧纵深防御**：`assertSharedAssetManifestPaths` 在 staging 前检查同一挂载根下的清单前缀冲突及保留名 `catalog.json`，命中时抛出 `shared_assets_manifest_conflict`（附两个冲突键），避免原始 `EEXIST` 与随机 staging 路径暴露到 Job 终态。存量冲突数据需人工改名或归档后再重派。
 
 ### Agent 工具与存储后端边界
