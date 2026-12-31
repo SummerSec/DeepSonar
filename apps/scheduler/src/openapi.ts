@@ -3986,6 +3986,7 @@ const OPS: Op[] = [
     method: "patch",
     path: "/credentials/{id}",
     summary: "更新 Credential 配置（空密钥 / [已保存密钥] 表示不修改已有 API Key）",
+    description: "迁移到 gateway 自动清除旧 CLI 绑定。网关地址优先取 metadata.base_url，缺省时从有效 settings_config 提取。变更协议或 CLI 绑定前必须等关联任务结束。成功时仅返回凭据，不改写已有任务的冻结快照。",
     scope: "agents:write",
     tags: ["Credentials"],
     body: {
@@ -3998,6 +3999,32 @@ const OPS: Op[] = [
         agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "可选；设为 null 表示 CLI 无关共享凭据（#1554）；gateway 不可绑定单一 CLI" },
         settings_config: { type: "object", additionalProperties: true, description: "完整 CLI 配置（可含明文 API Key）；空字段或 [已保存密钥] 表示保留原值" },
         meta: { type: "object", additionalProperties: true },
+      },
+    },
+    responses: {
+      "400": {
+        description: "参数无效、统一网关缺少有效地址，或显式限定单一 CLI（CREDENTIAL_CLI_INCOMPATIBLE）",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      "409": {
+        description: "仍有未结束任务使用此凭据。affected_jobs 仅列出调用方可见的关联任务。",
+        content: { "application/json": { schema: {
+          type: "object", required: ["error", "error_code", "affected_jobs"],
+          properties: {
+            error: { type: "string" },
+            error_code: { type: "string", enum: ["CREDENTIAL_IN_USE_BY_RUNNING_JOBS"] },
+            affected_jobs: {
+              type: "array",
+              items: {
+                type: "object", required: ["id", "status"],
+                properties: {
+                  id: { type: "string", format: "uuid" },
+                  status: { type: "string", enum: ["pending", "claimed", "provisioning", "running", "waiting_human"] },
+                },
+              },
+            },
+          },
+        } } },
       },
     },
   },

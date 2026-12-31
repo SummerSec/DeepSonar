@@ -224,8 +224,8 @@ test("#1554: credential routes accept CLI-agnostic credentials, disallow gateway
   const patch = routes.slice(patchStart, patchEnd);
   assert.match(patch, /agent_cli: AgentCliSchema\.nullable\(\)\.optional\(\)/);
   assert.match(patch, /CREDENTIAL_IN_USE_BY_RUNNING_JOBS/);
-  assert.match(patch, /affiliationChanging/);
-  assert.match(patch, /status IN \('claimed','provisioning','running'\)/);
+  assert.match(patch, /status IN \('pending','claimed','provisioning','running','waiting_human'\)/);
+  assert.doesNotMatch(patch, /UPDATE\s+jobs\b/i);
 
   const createStart = routes.indexOf('app.post("/credentials"');
   const createEnd = routes.indexOf('app.patch("/credentials/:id"', createStart);

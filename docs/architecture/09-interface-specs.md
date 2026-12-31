@@ -74,6 +74,9 @@ RoleConfig 提示词层（#1888）支持 `instructions_mode`（`append` / `repla
 
 ### 项目凭据引用保护（#914 切片）
 
+- **凭据迁移（#2058）**：`PATCH /credentials/:id` 切换到 `gateway` 时清除旧 CLI 绑定。显式绑定单一 CLI 返回 `400 CREDENTIAL_CLI_INCOMPATIBLE`。`metadata` 按整对象替换，省略则沿用已存值。网关地址缺省时从本次生效的 `settings_config` 提取，仍无有效地址返回 400。
+- **冻结快照保护**：变更协议或 CLI 绑定时，任何项目仍有 `pending`、`claimed`、`provisioning`、`running` 或 `waiting_human` Job 引用该凭据，接口返回 `409 CREDENTIAL_IN_USE_BY_RUNNING_JOBS`。`affected_jobs` 仅列出调用方可见的任务 ID 与状态。任务结束后再提交，成功时只返回凭据，不改写 Job 快照。
+
 - **影响查询与作用域隔离**：`GET /credentials/:id` 的 `impact` 与 `GET /credentials/:id/impact` 仅返回 actor 可见项目的 `project_references`（`count` 为该作用域完整计数，`items` 按[引用查询](../../apps/scheduler/src/credential-project-references.ts)有界返回）；读全局凭据不授予跨项目查看权。DELETE 的完整性判定检查全部项目，存在 `enabled_credential_ids` 或 `default_credential_id` 引用时返回 `409 CREDENTIAL_PROJECT_REFERENCE` 及修复指引，响应仍只展示可见引用。
 - **历史用量引用（#1002 P1-7）**：`usage_history` 返回 actor 范围内全部状态的 `token_generations` 与 `ledger_entries`，按同 Job/项目账本引用去重计数，不返回历史正文或扩权，见[历史预算契约](../MODEL_GATEWAY_TRANSPARENCY.md#删除凭据与历史预算1002-p1-7a)。
 - **PATCH 与 DELETE 锁序互斥**：设置 PATCH 在项目 `FOR NO KEY UPDATE` 锁内合并配置，按 UUID 顺序取得与 DELETE 共用的凭据行锁并持锁至提交（允许凭据迁移外键 `KEY SHARE`，避免双向死锁）。设置写入重验新增与保留的全部引用是否 active 且属于全局或当前项目，失效返回 `400 provider_credential_allowlist_stale` 并保持原配置；模型/回退按缺省账号名单重验，清除或收窄缺省账号时清除配对模型，显式提交无账号模型则拒绝。缺失白名单键表示不收紧，显式 `[]` 禁止全部账号，不自动删键、换账号或改写历史 Job。
