@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { requireOpenSandboxLimits, type ProvisionInput, type RuntimeHost, type SandboxLimits, type SandboxRunner } from "@deepsonar/runtime-sandbox";
+import { requireOpenSandboxLimits, type ProvisionInput, type RuntimeHost, type SandboxLimits, type SandboxRunner, type TrafficAuditProvisionConfig } from "@deepsonar/runtime-sandbox";
 import type { DeterministicPocSpec } from "@deepsonar/shared-types";
 import { TaskContract } from "@deepsonar/shared-types";
 import {
@@ -472,15 +472,9 @@ test("allow_egress=true 透传 egress 与 trafficAudit、destroy 失败保留 sa
     async destroyResource() {},
   };
 
-  const trafficAudit = {
-    enabled: true as const,
-    attemptId: ATTEMPT_ID,
-    jobId: VERIFY_JOB_ID,
-    projectId: "proj-1",
-    proxyPort: 18080,
-    proxyToken: "tok-test",
-    caCertPem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
-    mode: "mitm" as const,
+  const trafficAudit: TrafficAuditProvisionConfig = {
+    enabled: true,
+    allowTlsDecryption: false,
   };
 
   const exec = createSandboxManagedDeterministicExecutor({ runner });
@@ -497,7 +491,7 @@ test("allow_egress=true 透传 egress 与 trafficAudit、destroy 失败保留 sa
       authorizationVerified: true,
       requireRuntimeManual: true,
       sandboxLimits: VALID_LIMITS,
-      trafficAudit: trafficAudit as unknown as NonNullable<Parameters<typeof exec.execute>[0]["context"]["trafficAudit"]>,
+      trafficAudit,
       onDestroyed: async () => {
         onDestroyedCalls += 1;
       },
