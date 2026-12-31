@@ -981,3 +981,119 @@ test("TaskOverview surfaces read-only unfinished diagnostic and failed stage rea
   }
   void context;
 });
+
+test("#2117 TaskOverview 冷加载渲染骨架态，就绪与统计失败态分别显示真实数据与「暂不可用」", async () => {
+  const { createRoot } = await import("react-dom/client");
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
+    url: "http://127.0.0.1",
+  });
+  const keys = ["window", "document", "HTMLElement", "Element", "Node", "Event", "MouseEvent", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"] as const;
+  const previous = new Map(keys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  Object.defineProperty(globalThis, "window", { value: dom.window, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "document", { value: dom.window.document, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "HTMLElement", { value: dom.window.HTMLElement, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "Element", { value: dom.window.Element, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "Node", { value: dom.window.Node, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "Event", { value: dom.window.Event, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "MouseEvent", { value: dom.window.MouseEvent, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "ResizeObserver", { value: class { observe() {} unobserve() {} disconnect() {} }, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { value: true, configurable: true, writable: true });
+
+  const { TaskOverview } = await import("./TaskOverview");
+  const root = createRoot(dom.window.document.getElementById("root")!);
+  const coldOutcome = {
+    objective: "尚未写明目标",
+    lifecycle: "idle" as const,
+    lifecycle_reason: "尚未创建运行",
+    confirmed_count: 0,
+    pending_verification_count: 0,
+    needs_human_count: 0,
+    needs_human_fact_count: 0,
+    conflict_count: 0,
+    covered_scope: [],
+    uncovered_scope: [],
+    current_report_version: null,
+    current_report_status: null,
+    report_stale: false,
+    last_updated_at: "",
+    findings_stats_unavailable: false,
+    facts_stats_unavailable: false,
+  };
+
+  try {
+    // 1. Cold load / unready state
+    await act(async () => {
+      root.render(createElement(TaskOverview, {
+        outcome: coldOutcome,
+        actions: [],
+        trace: [],
+        confirmedFindings: [],
+        loading: true,
+      }));
+    });
+    const busyNode = dom.window.document.querySelector('[aria-busy="true"]');
+    assert.ok(busyNode, "冷加载期间必须标记 aria-busy=true");
+    const loadingText = dom.window.document.body.textContent ?? "";
+    assert.match(loadingText, /加载任务…/);
+    assert.doesNotMatch(loadingText, /尚未写明目标/);
+    assert.doesNotMatch(loadingText, /当前没有待处理事项/);
+    assert.doesNotMatch(loadingText, /尚未生成/);
+    assert.equal(dom.window.document.querySelector(".task-overview-stat-value"), null, "冷加载期间不得渲染 0 值统计数字");
+
+    // 2. Loaded success state
+    await act(async () => {
+      root.render(createElement(TaskOverview, {
+        outcome: {
+          ...coldOutcome,
+          objective: "核查鉴权边界",
+          lifecycle: "running",
+          lifecycle_reason: "正在运行",
+          confirmed_count: 3,
+          pending_verification_count: 2,
+          needs_human_fact_count: 1,
+          conflict_count: 0,
+          current_report_version: 1,
+          current_report_status: "succeeded",
+        },
+        actions: [],
+        trace: [],
+        confirmedFindings: [],
+        loading: false,
+      }));
+    });
+    assert.equal(dom.window.document.querySelector('[aria-busy="true"]'), null);
+    assert.match(dom.window.document.body.textContent ?? "", /核查鉴权边界/);
+    assert.equal(statValue(findStatCard(dom.window.document, "已确认")), "3");
+    assert.equal(statValue(findStatCard(dom.window.document, "待验证")), "2");
+    assert.equal(statValue(findStatCard(dom.window.document, "待人工")), "1");
+    assert.equal(statValue(findStatCard(dom.window.document, "冲突")), "0");
+
+    // 3. Stats failure state (not loading, not fake 0)
+    await act(async () => {
+      root.render(createElement(TaskOverview, {
+        outcome: {
+          ...coldOutcome,
+          objective: "核查鉴权边界",
+          findings_stats_unavailable: true,
+          facts_stats_unavailable: true,
+        },
+        actions: [],
+        trace: [],
+        confirmedFindings: [],
+        loading: false,
+      }));
+    });
+    assert.equal(dom.window.document.querySelector('[aria-busy="true"]'), null);
+    assert.equal(statValue(findStatCard(dom.window.document, "已确认")), "暂不可用");
+    assert.equal(statValue(findStatCard(dom.window.document, "待验证")), "暂不可用");
+    assert.equal(statValue(findStatCard(dom.window.document, "待人工")), "暂不可用");
+    assert.equal(statValue(findStatCard(dom.window.document, "冲突")), "暂不可用");
+  } finally {
+    await act(async () => { root.unmount(); });
+    for (const [key, desc] of previous) {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete (globalThis as Record<string, unknown>)[key];
+    }
+    dom.window.close();
+  }
+});

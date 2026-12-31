@@ -110,6 +110,7 @@ export function TaskOverview({
   confirmedFindings,
   unfinishedDiagnostic,
   reportError,
+  loading = false,
   onOpenFinding,
   onOpenAction,
   onOpenView,
@@ -121,6 +122,7 @@ export function TaskOverview({
   confirmedFindings: readonly FindingSummary[];
   unfinishedDiagnostic?: UnfinishedTaskDiagnostic | null;
   reportError?: string | null;
+  loading?: boolean;
   onOpenFinding?: (findingId: string) => void;
   onOpenAction?: (action: TaskAction) => void;
   onOpenView?: (view: TaskWorkbenchView) => void;
@@ -143,6 +145,7 @@ export function TaskOverview({
   // 判定（任何屏宽都准确），并随容器宽度变化复测；展开态不再复测，否则 scrollHeight 等于
   // clientHeight 会把自己“收起”入口也藏掉。
   useEffect(() => {
+    if (loading) return;
     if (goalExpanded) return;
     const node = goalRef.current;
     if (!node) return;
@@ -154,7 +157,9 @@ export function TaskOverview({
     const observer = new ResizeObserver(measure);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [goalExpanded, outcome.objective]);
+  }, [loading, goalExpanded, outcome.objective]);
+
+  if (loading) return <TaskOverviewLoadingSkeleton />;
 
   const stages = trace.filter(
     (item): item is TaskTraceEntry & { kind: Exclude<TaskTraceEntry["kind"], "intent"> } => item.kind !== "intent",
@@ -564,5 +569,60 @@ function ViewLink({ onClick, children }: { onClick: () => void; children: ReactN
       {children}
       <ArrowRight size={11} />
     </button>
+  );
+}
+
+function TaskOverviewLoadingSkeleton() {
+  return (
+    <div
+      className="task-overview flex h-full min-h-0 min-w-0 flex-col gap-5 overflow-x-hidden overflow-y-auto overscroll-contain p-4 sm:p-6"
+      aria-busy="true"
+      aria-label="加载任务总览…"
+    >
+      <div className="mx-auto flex w-full max-w-[1360px] flex-col gap-5">
+        <header className="task-overview-hero">
+          <span className="task-overview-kicker">任务目标</span>
+          <h1 className="task-overview-title mt-1.5 text-[17px] font-medium leading-7 tracking-[-0.02em] sm:text-[18px]">
+            加载任务…
+          </h1>
+          <div className="mt-2 h-4 w-56 rounded bg-[var(--surface-hover)] motion-safe:animate-pulse" aria-hidden="true" />
+        </header>
+
+        <OverviewBlock title="当前状态" compact>
+          <div className="h-4 w-48 rounded bg-[var(--surface-hover)] motion-safe:animate-pulse" aria-hidden="true" />
+        </OverviewBlock>
+
+        <section className="grid grid-cols-2 gap-3 xl:grid-cols-4" aria-label="验证结果统计">
+          {["已确认", "待验证", "待人工", "冲突"].map((label) => (
+            <div key={label} className="task-overview-stat is-neutral">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-[var(--text-muted)]">{label}</span>
+                <span className="task-overview-stat-dot is-neutral" aria-hidden="true" />
+              </div>
+              <div className="mt-1.5 h-6 w-14 rounded bg-[var(--surface-hover)] motion-safe:animate-pulse" aria-hidden="true" />
+              <div className="mt-1.5 h-3.5 w-24 rounded bg-[var(--surface-hover)] motion-safe:animate-pulse" aria-hidden="true" />
+            </div>
+          ))}
+        </section>
+
+        <div className="grid gap-4 lg:grid-cols-2">
+          <OverviewBlock title="得到了什么">
+            <div className="h-16 rounded bg-[var(--surface-hover)] motion-safe:animate-pulse" aria-hidden="true" />
+          </OverviewBlock>
+          <OverviewBlock title="还缺什么">
+            <div className="h-16 rounded bg-[var(--surface-hover)] motion-safe:animate-pulse" aria-hidden="true" />
+          </OverviewBlock>
+        </div>
+
+        <div className="grid gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(17rem,0.85fr)]">
+          <OverviewBlock title="任务阶段">
+            <div className="h-16 rounded bg-[var(--surface-hover)] motion-safe:animate-pulse" aria-hidden="true" />
+          </OverviewBlock>
+          <OverviewBlock title="报告">
+            <div className="h-16 rounded bg-[var(--surface-hover)] motion-safe:animate-pulse" aria-hidden="true" />
+          </OverviewBlock>
+        </div>
+      </div>
+    </div>
   );
 }

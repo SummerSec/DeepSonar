@@ -1264,6 +1264,7 @@ export function TaskCanvasPage() {
               confirmedFindings={findingsForProjection.filter((finding) => finding.verify_status === "confirmed")}
               unfinishedDiagnostic={meta?.unfinished_diagnostic}
               reportError={taskReportError}
+              loading={!meta || (!findingsSummary && !findingsSummaryError) || (!factsSummary && !factsSummaryError)}
               onOpenFinding={(findingId) => setQuery("finding", findingId)}
               onOpenAction={openAction}
               onOpenView={setTab}

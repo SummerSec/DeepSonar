@@ -124,6 +124,7 @@ test("#1057 工作台交互回归：徽标来源、横幅降噪、自驱标签�
   assert.match(page, /ACTIVE_JOB\.has\(job\.status\) \|\|\s*RESUMABLE_JOB\.has\(job\.status\),/);
   // 冷加载不把未加载数据渲染成真实 0
   assert.match(page, /countsReady=\{Boolean\(meta\)\}/);
+  assert.match(page, /loading=\{!meta \|\| \(!findingsSummary && !findingsSummaryError\) \|\| \(!factsSummary && !factsSummaryError\)\}/);
   assert.match(header, /状态加载中…/);
 
   // 总览双列网格两路都有内容，不再留死列；空态文案不再夹带实现说明
