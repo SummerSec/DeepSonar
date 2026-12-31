@@ -149,6 +149,10 @@ export interface WaitingHumanTaskDetail {
   subject: string | null;
   trigger_source: string | null;
   dispatched_by_goal_autopilot: boolean;
+  same_goal_round: boolean;
+  only_authorization_blockers: boolean;
+  has_human_messages: boolean;
+  has_confirmed_findings: boolean;
   frozen_allow_egress: boolean | null;
   supersede_count: number;
   supersede_root_canvas_id: string;
@@ -396,6 +400,7 @@ export async function readPlatformBlockerStatus(db: typeof sql): Promise<Platfor
 export async function readProjectAutopilotSnapshot(
   db: typeof sql,
   projectId: string,
+  audience: "dispatcher" | "view" = "dispatcher",
 ): Promise<ProjectAutopilotSnapshot | null> {
   const [project] = await db<{ id: string; name: string; status: string }[]>`
     SELECT id::text AS id, name, status
@@ -561,6 +566,9 @@ export async function readProjectAutopilotSnapshot(
       trigger_source: string | null;
       target_json: Record<string, unknown> | null;
       has_unsettled_effects: boolean;
+      only_authorization_blockers: boolean;
+      has_human_messages: boolean;
+      has_confirmed_findings: boolean | null;
       bound_shared_asset_version_ids: string[] | null;
     }>>`
       SELECT
@@ -571,6 +579,20 @@ export async function readProjectAutopilotSnapshot(
         NULLIF(hr.payload_json->>'subject', '') AS subject,
         c.trigger_source,
         c.target_json,
+        -- 取消会关闭整张画布的请求。任一等待作业缺少开放授权阻塞，或混有其他请求，都不得替换。
+        NOT EXISTS (
+          SELECT 1 FROM jobs w
+          LEFT JOIN human_requests r ON r.job_id = w.id AND r.status IN ('open', 'answered')
+          WHERE w.canvas_id = c.id AND w.status = 'waiting_human'
+            AND (r.status = 'open' AND r.project_id = c.project_id AND r.canvas_id = c.id
+              AND r.payload_json->'subject'->>'type' = 'platform_blocker'
+              AND r.payload_json->'subject'->>'kind' = 'authorization') IS NOT TRUE
+        ) AS only_authorization_blockers,
+        EXISTS (SELECT 1 FROM human_messages m WHERE m.canvas_id = c.id) AS has_human_messages,
+        ${audience === "dispatcher" ? db`EXISTS (
+          SELECT 1 FROM findings f JOIN jobs fj ON fj.id = f.job_id
+          WHERE fj.canvas_id = c.id AND f.verify_status = 'confirmed'
+        )` : db`NULL::boolean`} AS has_confirmed_findings,
         EXISTS (
           SELECT 1
           FROM job_attempt_effects e
@@ -683,6 +705,8 @@ export async function readProjectAutopilotSnapshot(
       title,
       reason,
     });
+    // 只读视图不查询自愈所需的发现状态，也不产生可执行的资格明细。
+    if (row.has_confirmed_findings === null) continue;
     const target = row.target_json && typeof row.target_json === "object" && !Array.isArray(row.target_json)
       ? row.target_json
       : null;
@@ -706,6 +730,10 @@ export async function readProjectAutopilotSnapshot(
       dispatched_by_goal_autopilot:
         row.trigger_source === GOAL_DISPATCHER_TRIGGER_SOURCE
         && origin?.kind === GOAL_DISPATCHER_TRIGGER_SOURCE,
+      same_goal_round: currentRound !== null && origin?.goal_round_id === currentRound.id,
+      only_authorization_blockers: row.only_authorization_blockers,
+      has_human_messages: row.has_human_messages,
+      has_confirmed_findings: row.has_confirmed_findings,
       frozen_allow_egress: typeof frozenAllowEgress === "boolean" ? frozenAllowEgress : null,
       supersede_count: Math.max(recordedSupersedeCount, lineageCount),
       supersede_root_canvas_id: rootCanvasId,
@@ -797,7 +825,7 @@ export async function readProjectGoalAutopilotView(
   options?: { includeFindings?: boolean },
 ): Promise<ProjectGoalAutopilotResponse | null> {
   const includeFindings = options?.includeFindings !== false;
-  const snapshot = await readProjectAutopilotSnapshot(db, projectId);
+  const snapshot = await readProjectAutopilotSnapshot(db, projectId, "view");
   if (!snapshot) return null;
 
   const roundScope = snapshot.currentRound
