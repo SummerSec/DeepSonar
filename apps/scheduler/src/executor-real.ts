@@ -837,6 +837,7 @@ export async function executeReal(
   const isReport = snapshot.name === "report";
   const graphScope: GraphScope | null =
     isHub ? "hub" : isVerify ? "verify" : isReport ? "report" : isRole || isAudit ? "agent" : null;
+  const isolationMode = snapshot.shared_assets_isolation_mode ?? snapshot.shared_assets_policy?.isolation_mode ?? null;
   const graph =
     canvasId && graphScope
       ? await buildGraphSnapshot(canvasId, graphScope, {
@@ -1603,8 +1604,10 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
         canvasId: context.canvasId ?? canvasId,
         payload: context.input,
         scope: graphScope ?? "agent",
+        jobType: type,
         roleKind: snapshot.role_kind,
         roleName: snapshot.name,
+        isolationMode,
         liveProjectedIds: hubProjectedIds,
         allowedOperationIds: controlToolNames,
       }) };
@@ -1612,7 +1615,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
     if (operation === "list_coverage_frontier" || operation === "upsert_coverage_items") {
       try {
         const res = operation === "list_coverage_frontier"
-          ? await executeAgentListCoverageFrontier({ canvasId: context.canvasId ?? canvasId, projectId: job.project_id as string, jobType: type, graphScope, roleName: snapshot.name, isolationMode: snapshot.shared_assets_isolation_mode ?? snapshot.shared_assets_policy?.isolation_mode ?? null, rawPayload: context.input })
+          ? await executeAgentListCoverageFrontier({ canvasId: context.canvasId ?? canvasId, projectId: job.project_id as string, jobType: type, graphScope, roleName: snapshot.name, isolationMode, rawPayload: context.input })
           : await executeAgentUpsertCoverageItems({ jobId, attemptId, projectId: job.project_id as string, canvasId: context.canvasId ?? canvasId, eventId: context.eventId || randomUUID(), rawPayload: context.input });
         return { accepted: true, operation, ...res };
       } catch (error) { if (error instanceof ControlInputError) throw controlInputRuntimeRejection(error); throw error; }

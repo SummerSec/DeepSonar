@@ -574,7 +574,7 @@ if (!testDatabaseUrl) {
       await sql`
         INSERT INTO canvases (id, project_id, title, target_json) VALUES
           (${cRound1}, ${p1725}, 'round 1', ${sql.json({})}),
-          (${cRound2}, ${p1725}, 'round 2', ${sql.json({})}),
+          (${cRound2}, ${p1725}, 'round 2', ${sql.json({ network_policy: { allow_egress: false } })}),
           (${cOther}, ${pOther}, 'other proj canvas', ${sql.json({})})`;
       await sql`
         INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json) VALUES
@@ -901,6 +901,55 @@ if (!testDatabaseUrl) {
           assert.ok(!evidenceStr.includes(forbidden), `脱敏后不得泄露敏感值 ${forbidden}`);
         }
         assert.ok(evidenceStr.includes("/api/dom/free") && evidenceStr.includes("keep"));
+
+        // #2055 在同一份可读报告上区分角色盲审、冻结模式盲审和普通 Job。
+        const { createJob } = await import("../../core.js");
+        const { PlatformRuntimeHandlerError } = await import("../platform-api/registry.js");
+        for (const [type, sharedAssetIsolationMode, blind] of [
+          ["review", "standard", true],
+          ["review", "independent_review", true],
+          ["audit", "independent_review", true],
+          ["audit", "standard", false],
+          ["hub_reason", "catalog_readonly", false],
+        ] as const) {
+          const { job } = await createJob({ projectId: p1725, canvasId: cRound2, type, sharedAssetIsolationMode });
+          assert.ok(job);
+          const frozen = job.agent_snapshot_json;
+          assert.equal(frozen.name, type);
+          assert.ok(frozen.platform_tools.includes("graph_query"));
+          assert.equal(frozen.shared_assets_isolation_mode, sharedAssetIsolationMode);
+          const query = (payload: unknown) => graphQueryModule.executeGraphQuery({
+            jobId: job.id,
+            jobType: job.type,
+            canvasId: cRound2,
+            scope: frozen.role_kind === "hub" ? "hub" : "agent",
+            roleKind: frozen.role_kind,
+            roleName: frozen.name,
+            isolationMode: frozen.shared_assets_isolation_mode,
+            payload,
+          });
+          const list = { kind: "findings", scope: "project" };
+          const detail = { kind: "finding_detail", scope: "project", finding_id: fRound1 };
+          if (blind) {
+            for (const payload of [list, detail]) {
+              await assert.rejects(query(payload), (error: unknown) => {
+                assert.ok(error instanceof PlatformRuntimeHandlerError);
+                assert.equal(error.code, "OPERATION_REJECTED");
+                assert.deepEqual(error.rejection, { statusCode: 422, errorCode: "invalid_payload", retryable: false, path: "scope" });
+                for (const marker of [fRound1, cRound1, "Blink DOM", "上游修复提交", "跨画布原语报告"]) {
+                  assert.ok(!error.message.includes(marker));
+                }
+                return true;
+              });
+            }
+            const local = await query({ kind: "findings", scope: "canvas" });
+            assert.ok(local.referable_ids.includes(nRound2));
+            assert.ok(!JSON.stringify(local).includes(fRound1));
+          } else {
+            assert.partialDeepStrictEqual((await query(list)).items, [{ finding_id: fRound1, same_canvas: false }]);
+            assert.partialDeepStrictEqual((await query(detail)).items, [{ id: fRound1, summary: detailReportMarkdown }]);
+          }
+        }
 
         // 最新 succeeded 报告文件不可读时安全回退到 findings.summary 并标记 omitted.report_fallback
         await sql`
