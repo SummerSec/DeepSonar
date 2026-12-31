@@ -92,6 +92,21 @@ export const DeviceLeaseGrant = z
   .strict();
 export type DeviceLeaseGrant = z.infer<typeof DeviceLeaseGrant>;
 
+const rigPushFields = { rig: DeviceRigId, devices: z.int().nonnegative() };
+
+/** 管理面强制释放：平台结束的租约数与每个 rig 的准入推送结果分开报告。 */
+export const DeviceLeaseReleaseResponse = z.strictObject({
+  released: z.int().nonnegative(),
+  rig_pushes: z.array(z.discriminatedUnion("ok", [
+    z.strictObject({ ...rigPushFields, ok: z.literal(true), revision: z.int(), mode: z.string() }),
+    z.strictObject({
+      ...rigPushFields, ok: z.literal(false),
+      reason: z.enum(["stale_revision", "unauthorized", "unavailable", "not_configured"]),
+    }),
+  ])),
+});
+export type DeviceLeaseReleaseResponse = z.infer<typeof DeviceLeaseReleaseResponse>;
+
 /** 稳定失败码：可重试（设备不可用）与不可重试（未授权）分离。 */
 export const DEVICE_LEASE_ERROR_CODES = {
   notAuthorized: "device_not_authorized",

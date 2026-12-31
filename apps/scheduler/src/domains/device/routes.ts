@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { DeviceRegistration, DeviceStatusAction } from "@deepsonar/shared-types";
+import { type DeviceLeaseReleaseResponse, DeviceRegistration, DeviceStatusAction } from "@deepsonar/shared-types";
 import { audit, recordDurableAudit } from "../../audit.js";
 import { config } from "../../config.js";
 import { rigForId } from "../../device-rigs.js";
@@ -24,7 +24,7 @@ import { pushDesiredDevices, readRigAdmission } from "./rig-registry.js";
  *
  * - 登记项以 `key`（= broker 侧设备句柄，通常是序列号）为身份；写操作后把当前期望集合整集推给 rig 的
  *   broker（未配置 broker 时跳过，不假装成功）；
- * - 推送结果不参与事务：DB 写入是平台侧真相，broker 同步失败只作为 `rig_push` 上报，由操作者重试；
+ * - 推送结果不参与事务：DB 写入是平台侧真相，broker 同步失败只作为 `rig_pushes` 上报，由操作者重试；
  * - 项目主体（`actor.projectId`）只能管理本项目设备；`project_id` 为空的平台共享池仅平台主体可改；
  * - 有在途租约时不下架、不删除（避免"已下架但还租着"的中间态），必须先强制释放。
  */
@@ -418,10 +418,9 @@ export function registerDeviceRoutes(app: FastifyInstance): void {
       before: { state: lease.state },
       after: { reason: "manual_release" },
     });
-    // 复用 Job 终态释放路径：置 released + 设备回 idle + 通知 broker（broker 失败只记录，
-    // 其自身租约 TTL 与 Reaper 兜底回收）。
+    // 平台释放数与准入推送结果分开返回，Broker 通知失败不回滚平台租约。
     const released = await releaseDeviceLeasesForJob(lease.job_id, "manual_release");
-    return reply.send({ released, rig_push: await pushDesiredDevices() });
+    return reply.send({ released, rig_pushes: await pushDesiredDevices() } satisfies DeviceLeaseReleaseResponse);
   });
 
   app.get("/devices/:id/events", async (req, reply) => {

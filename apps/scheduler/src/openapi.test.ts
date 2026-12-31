@@ -93,6 +93,29 @@ test("Job detail declares the nullable per-attempt recovery values returned by t
   assert.deepEqual(recovery.enum, ["auto_provision_retry", "manual_rerun", "none", "unknown", null]);
 });
 
+test("强制释放租约要求平台释放数与逐 rig 推送数组", () => {
+  const { paths } = buildOpenApiDocument();
+  const path = "/device-leases/{id}/release";
+  assert.ok(paths && typeof paths === "object" && path in paths);
+  const schema = {
+    type: "object", additionalProperties: false, required: ["released", "rig_pushes"],
+    properties: {
+      released: { type: "integer", minimum: 0 },
+      rig_pushes: { type: "array", items: { oneOf: [
+        { required: ["rig", "devices", "ok", "revision", "mode"] },
+        { required: ["rig", "devices", "ok", "reason"] },
+      ] } },
+    },
+  };
+  assert.partialDeepStrictEqual(paths[path], {
+    post: {
+      "x-deepsonar-scope": "admin",
+      responses: { "200": { content: { "application/json": { schema } } } },
+    },
+  });
+  assert.doesNotMatch(JSON.stringify(paths[path]), /"rig_push"/);
+});
+
 test("canvas delta OpenAPI exposes a required since query parameter", () => {
   const document = buildOpenApiDocument();
   const operation = (document.paths as Record<string, Record<string, unknown>>)["/canvases/{id}/delta"]?.get as Record<string, unknown>;

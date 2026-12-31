@@ -948,6 +948,7 @@ export {
   DeviceStatusAction,
   DeviceLeaseEndpoint,
   DeviceLeaseGrant,
+  DeviceLeaseReleaseResponse,
   DeviceLeaseTokenPayload,
   DeviceRequirement,
   deviceSandboxEnv,
