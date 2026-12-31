@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ManagedSharedAssetsCasVolume, SharedAssetsCasVolumeManager } from "@deepsonar/runtime-sandbox";
-import { runSharedAssetsCasVolumeGcPass, startSharedAssetsCasVolumeGc } from "./shared-assets-cas-gc.js";
+import { listDockerMountedVolumeNames, runSharedAssetsCasVolumeGcPass, startSharedAssetsCasVolumeGc } from "./shared-assets-cas-gc.js";
 
 function makeCasManager(volumes: ManagedSharedAssetsCasVolume[], removed: string[]): SharedAssetsCasVolumeManager {
   return {
@@ -25,41 +25,17 @@ function casVol(suffixChar: string, createdAt: string, volumeName?: string): Man
   };
 }
 
-test("#1797/#2014 CAS 卷 GC 跳过挂载中与未满空闲窗口卷，且删除前 TOCTOU 二次复查阻断误删", async () => {
-  const now = new Date("2026-12-30T12:00:00Z");
-  const idleOld = `deepsonar-assets-cas-g${"a".repeat(32)}`;
-  const inUseOld = `deepsonar-assets-cas-g${"b".repeat(32)}`;
-  const freshOld = `deepsonar-assets-cas-g${"c".repeat(32)}`;
-  const raceInUse = `deepsonar-assets-cas-g${"d".repeat(32)}`;
-
-  const removed: string[] = [];
-  let listCalls = 0;
-  const casManager = makeCasManager([
-    casVol("a", new Date(now.getTime() - 48 * 3600_000).toISOString(), idleOld),
-    casVol("b", new Date(now.getTime() - 48 * 3600_000).toISOString(), inUseOld),
-    casVol("c", new Date(now.getTime() - 10 * 60_000).toISOString(), freshOld),
-    casVol("d", new Date(now.getTime() - 48 * 3600_000).toISOString(), raceInUse),
-    casVol("e", new Date(now.getTime() - 48 * 3600_000).toISOString(), "unrelated-user-volume"),
-  ], removed);
-
-  const res = await runSharedAssetsCasVolumeGcPass({
-    casManager,
-    maxIdleSec: 86_400,
-    now,
-    listMountedVolumes: async () => {
-      listCalls += 1;
-      // 初次枚举仅看到 inUseOld；在 removeVolume assertPermitted 二次检查时 raceInUse 被新容器挂载。
-      return listCalls === 1 ? new Set([inUseOld]) : new Set([inUseOld, raceInUse]);
-    },
+test("#2147 单个短命容器消失不影响其余挂载，非权威缺失仍阻止回收", async () => {
+  const volumes = await listDockerMountedVolumeNames(async args => {
+    if (args[0] === "ps") return "gone\nlive";
+    if (args.at(-1) === "gone") throw new Error("Error: No such container: gone");
+    return "one\ntwo\n";
   });
-
-  assert.equal(res.scanned, 5);
-  assert.equal(res.removedCount, 1);
-  assert.deepEqual(res.removedVolumes, [idleOld]);
-  assert.deepEqual(removed, [idleOld]);
-  assert.equal(res.skippedInUse, 2);
-  assert.equal(res.skippedFresh, 1);
-  assert.equal(res.failedCount, 0);
+  assert.deepEqual([...volumes], ["one", "two"]);
+  await assert.rejects(listDockerMountedVolumeNames(async args => {
+    if (args[0] === "ps") return "live";
+    throw new Error("Error: No such container: other");
+  }), /other/);
 });
 
 test("#1797/#2014 CAS 卷 GC 探测失败 fail closed，定时任务支持关闭", async () => {

@@ -15,7 +15,7 @@ test("existing Job/Intent nodes receive frozen Skill warnings without duplicates
     await db`INSERT INTO canvas_nodes(id,canvas_id,job_id,node_type,title,status,body_json)
       VALUES(${jobNode},${job.canvasId},${job.jobId},'job','existing Job','failed',${db.json(body)}),
             (${intentNode},${job.canvasId},${job.jobId},'intent','existing Intent','cancelled',${db.json(body)}),
-            (${foreignNode},${other.canvasId},${job.jobId},'job','foreign canvas','pending',${db.json(body)})`;
+            (${foreignNode},${other.canvasId},${other.jobId},'job','foreign canvas','pending',${db.json(body)})`;
     await db`INSERT INTO canvas_nodes(id,canvas_id,job_id,node_type,title,status,verification_status,body_json)
       VALUES(${factNode},${job.canvasId},${job.jobId},'fact','fact','pending','unverified',${db.json(body)})`;
     const frozen: FrozenJobSkillCatalog = {
@@ -28,7 +28,7 @@ test("existing Job/Intent nodes receive frozen Skill warnings without duplicates
       agent_snapshot_json: { job_skill_catalog: frozen } };
     await ensureJobNode(job.jobId, input, db as never);
     await ensureJobNode(job.jobId, input, db as never);
-    const rows = await db`SELECT id,status,body_json FROM canvas_nodes WHERE job_id=${job.jobId}`;
+    const rows = await db`SELECT id,status,body_json FROM canvas_nodes WHERE job_id IN (${job.jobId},${other.jobId})`;
     assert.equal(rows.length, 4, "existing Job/Intent projection must not create replacement nodes");
     for (const [id, status] of [[jobNode, "failed"], [intentNode, "cancelled"]]) {
       const row = rows.find(value => value.id === id)!;

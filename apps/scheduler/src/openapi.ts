@@ -6,7 +6,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
 import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetRetentionSweep, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
-import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
+import { DeviceLeaseReleaseResponse, HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -664,7 +664,11 @@ const OPS: Op[] = [
   { method: "patch", path: "/devices/{id}", summary: "设备管理动作（enable / maintenance / revoke）；有在途租约时 revoke 返回 409", scope: "admin", tags: ["Devices"] },
   { method: "delete", path: "/devices/{id}", summary: "删除设备登记（有在途租约时 409，需先强制释放）", scope: "admin", tags: ["Devices"] },
   { method: "get", path: "/device-leases", summary: "设备租约列表（按 job / project / device / state 过滤）", scope: "tasks:read", tags: ["Devices"] },
-  { method: "post", path: "/device-leases/{id}/release", summary: "强制释放租约（人工抢回设备；设备回 idle 并同步 rig）", scope: "admin", tags: ["Devices"] },
+  {
+    method: "post", path: "/device-leases/{id}/release", scope: "admin", tags: ["Devices"],
+    summary: "强制释放该 Job 的在途设备租约，返回平台释放数与各 rig 的准入推送结果",
+    responses: { "200": z.toJSONSchema(DeviceLeaseReleaseResponse, { target: "openapi-3.0" }) },
+  },
   { method: "get", path: "/devices/{id}/events", summary: "设备控制面事件时间线（append-only）", scope: "tasks:read", tags: ["Devices"] },
   // meta
   {
@@ -1333,8 +1337,8 @@ const OPS: Op[] = [
   { method: "get", path: "/projects/{id}/shared-assets", summary: "项目共享资产目录", scope: "assets:read", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/projects/{id}/shared-assets", summary: "上传项目共享资产（x-asset-key 指定逻辑路径）", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
   { method: "get", path: "/projects/{id}/shared-assets/policy", summary: "项目共享资产策略（含平台开关与保留期设置）", scope: "assets:read", tags: ["Shared Assets"], responses: assetPolicyResponses },
-  { method: "patch", path: "/projects/{id}/shared-assets/policy", summary: "更新项目对平台共享资产的访问设置及可选两阶段保留期策略（默认 90 天归档、30 天宽限清理、7 天画布工件清理）", scope: "assets:write", tags: ["Shared Assets"], responses: assetPolicyResponses, body: { type: "object", additionalProperties: false, properties: { platform_enabled: { type: "boolean" }, retention_enabled: { type: "boolean" }, retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true }, canvas_artifact_retention_days: { type: "integer", minimum: 1, maximum: 365 }, archived_purge_days: { type: "integer", minimum: 1, maximum: 3650 } } } },
-  { method: "post", path: "/projects/{id}/shared-assets/retention/sweep", summary: "项目共享资产保留期影响预览（默认 dry_run=true）或按项目保留策略执行可恢复归档", scope: "assets:write", tags: ["Shared Assets"], ...assetRetentionSweep },
+  { method: "patch", path: "/projects/{id}/shared-assets/policy", summary: "更新共享资产策略。自动归档不含永久删除，另以 purge_enabled 显式授权巡检及任务重试、删除时清除工件", scope: "assets:write", tags: ["Shared Assets"], responses: assetPolicyResponses, body: { type: "object", additionalProperties: false, properties: { platform_enabled: { type: "boolean" }, purge_enabled: { type: "boolean" }, retention_enabled: { type: "boolean" }, retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true }, canvas_artifact_retention_days: { type: "integer", minimum: 1, maximum: 365 }, archived_purge_days: { type: "integer", minimum: 1, maximum: 3650 } } } },
+  { method: "post", path: "/projects/{id}/shared-assets/retention/sweep", summary: "默认预览。dry_run=false 仅执行可恢复归档；永久删除还须项目授权并逐项回传 confirm_purge 清单，全部阶段共用 limit", scope: "assets:write", tags: ["Shared Assets"], ...assetRetentionSweep },
   { method: "get", path: "/findings/{id}/shared-assets", summary: "Finding 只读工作包目录", scope: "assets:read", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/findings/{id}/shared-assets", summary: "上传 Finding 共享资产", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
   { method: "get", path: "/platform/shared-assets", summary: "平台共享资产目录（管理员）", scope: "assets:manage", tags: ["Shared Assets"], ...assetDirectory },
@@ -1355,7 +1359,25 @@ const OPS: Op[] = [
       "409": { description: "资产已隔离或已归档", content: { "application/json": { schema: ErrorSchema } } },
     },
   },
-  { method: "post", path: "/shared-assets/{id}/restore", summary: "恢复已归档的共享资产至活跃目录（记录 restored_at 重新计算保留期，拒绝隔离资产或同路径冲突）", scope: "assets:write", tags: ["Shared Assets"] },
+  {
+    method: "post", path: "/shared-assets/{id}/restore", summary: "恢复归档资产，拒绝与活跃文件同名或互为父子路径的键",
+    scope: "assets:write", tags: ["Shared Assets"],
+    description: "平台资产另需管理员权限。恢复成功时记录 restored_at，重新计算保留期。",
+    responses: {
+      "409": {
+        description: "资产已隔离、未归档或路径冲突。父子路径冲突时，仅对同时具有 assets:read 的调用者返回冲突键和方向。",
+        content: { "application/json": { schema: {
+          type: "object", required: ["error"],
+          properties: {
+            error: { type: "string", enum: ["asset_quarantined", "asset_not_archived_conflict", "asset_restore_key_conflict"] },
+            conflict_key: { type: "string", description: "同一作用域内冲突的活跃逻辑键" },
+            conflict_direction: { type: "string", enum: ["ancestor", "descendant"], description: "活跃逻辑键是待恢复键的父路径或子路径" },
+          },
+        } } },
+      },
+    },
+  },
+  { method: "patch", path: "/shared-assets/{id}/review-hold", summary: "保留或解除项目资产的人工审核保护，保护期间禁止永久删除", scope: "assets:write", tags: ["Shared Assets"], body: { type: "object", additionalProperties: false, required: ["review_hold"], properties: { review_hold: { type: "boolean" } } } },
   { method: "get", path: "/shared-assets/{id}/content", summary: "下载活跃资产当前版本，校验完整文件后返回", scope: "assets:read", tags: ["Shared Assets"], responses: AssetContentResponses },
   { method: "get", path: "/shared-assets/{id}/preview", summary: "预览活跃资产当前版本，校验完整文件后截断文本（上限 128 KiB）", scope: "assets:read", tags: ["Shared Assets"], responses: AssetReadErrors },
   { method: "get", path: "/shared-assets/{id}", summary: "只读当前文件信息和分类依据，不读取正文", scope: "assets:read", tags: ["Shared Assets"], responses: { "200": assetDetails } },
@@ -5140,6 +5162,8 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         RoleConfigInput: {
           type: "object",
           properties: {
+            expected_config_id: { type: "string", format: "uuid", nullable: true, description: "传 null 表示仅在配置不存在时创建；更新时传所读配置 ID。与 expected_version 分别校验，任一条件不符返回 409 ROLE_CONFIG_VERSION_CONFLICT。两项均省略时无条件创建或覆盖。" },
+            expected_version: { type: "integer", minimum: 1, description: "可选。更新全局或项目配置时传入所读版本。版本不符或记录已删除时返回 409 ROLE_CONFIG_VERSION_CONFLICT；新建项目覆盖不传全局 ID 或版本。" },
             agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "仅全局；null/省略清除显式CLI偏好" },
             dsh_task_mode: { type: "string", enum: ["standard", "ptc"], default: "standard" },
             model: { type: "string", nullable: true, description: "仅全局模型偏好；项目 RoleConfig 不接受" },

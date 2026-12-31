@@ -1,7 +1,7 @@
 # Shared Asset BlobStore
 
-> 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649/#1806/#1807）**；索引见 [`README.md`](README.md)。
-> 同步日期 2026-12-26。FR-ASSET-003 / FR-ASSET-004 覆盖目录分类与更新、审计证据类规则与有界头部采样、业务标签筛选、按版本使用账本与默认开启（90 天）的可恢复保留期归档、阶段 B 作业选择接线与阶段 C 运行中 `request_shared_asset` 及双运行时 `published/` 按需只读子树交付。
+> 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512/#1649/#1806/#1807/#2147）**；索引见 [`README.md`](README.md)。
+> 同步日期 2026-12-31。FR-ASSET-003 / FR-ASSET-004 覆盖目录分类与更新、审计证据类规则与有界头部采样、业务标签筛选、按版本使用账本与默认开启（90 天）的可恢复保留期归档、阶段 B 作业选择接线与阶段 C 运行中 `request_shared_asset` 及双运行时 `published/` 按需只读子树交付。
 
 共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
@@ -107,11 +107,12 @@ export BLOB_S3_FORCE_PATH_STYLE=true
    - `DELETE /shared-assets/:id` 现要求必传请求头 `X-Expected-Version-Id`（已确认的 `version_id`）。旧页面、独立客户端及滚动更新期间缺头或格式非法请求统一返回 `400`，不修改资产也不写删除审计；服务端严禁自动重取最新版代删，调用方须刷新页面或升级客户端后再携带已确认的 `version_id` 提交。事务在行锁内复核写权限与当前版本，正文换版导致旧确认过期时返回 `409 asset_version_conflict` 且不删除或归档。无引用时删除资产元数据并保留内容供后续回收，有作业或消息引用时转为归档。隔离资产拒绝归档和删除，无论是否存在历史引用。
    - [删除时](../apps/scheduler/src/domains/shared-assets/application.ts)还要检查作业快照中的候选目录。即使候选版本没有单独写入绑定表，快照引用的资产也只归档，保留原版本和内容摘要。
    - 项目包导入导出仍在 `/projects/:projectId/transfer`。本次未扩大原件导出范围。
-3. **两阶段清理、画布工件回收与安全孤儿 Blob GC（#2014，schema 119）**：
-   - `project_reusable` 逻辑归档（默认 90 天，`retention_days`）与物理删除解耦：滑动窗口取最新版本创建时间、`restored_at`、`last_used_at`（含消息附件时间）与最近成功访问时间；历史交付、报告引用与消息附件不再永久阻止逻辑归档，归档后仍可经 ADR-0032 报告引用与消息附件端点复查。活跃作业候选、隔离与非项目作用域仍受保护。
-   - `archived` 物理清理（默认 30 天宽限，`archived_purge_days`）：仅清理已超过宽限期且无报告引用、无人工消息附件、无活跃作业候选的归档资产；普通已完成作业不再永久阻塞清理。
-   - `canvas_artifact` 物理清理：任务重置或删除画布时（`wipeCanvasRuntimeData`）即时删除本画布未提升且无跨画布活跃作业/报告/消息引用的画布工件；定期巡检清理超过 `canvas_artifact_retention_days`（默认 7 天）且所属画布无活跃作业、无外部引用的工件。
-   - 孤儿 Blob GC（[`blob-gc.ts`](../apps/scheduler/src/domains/shared-assets/blob-gc.ts)）：全集群检查 8 张根表（含 `shared_asset_uploads` 并发上传预留）；存在 `unresolved_roots > 0` 时 fail closed 终止全部删除；逐 `content_sha256` 持有与上传/知识/技能写入共用的 `pg_advisory_xact_lock` 并 `FOR UPDATE SKIP LOCKED` 复核后，先删数据库行再调 `store.delete(uri)`，存储删除失败时事务回滚。
+3. **归档、永久删除与孤儿 Blob 回收（#2014 / #2147，schema 121；默认值核对 2026-12-31）**：
+   - `retention_enabled` 只默认授权可恢复归档。新项目、无策略行和升级的旧项目均未授权永久删除（`purge_enabled=false`）。项目写入者可单独授权，关闭归档时一并撤销。重启归档不会恢复删除授权。人工审核前可在项目资产行选择「审核保留」，解除前所有版本都禁止永久删除。
+   - `project_reusable` 按最新版本创建、恢复、交付、引用、附件与成功访问时间滑动归档，默认 90 天。归档不影响原报告与附件查阅。启用永久删除后，已归档资产满宽限期（默认 30 天）且无报告、消息附件、活跃作业、审核保留或隔离保护才可永久删除。
+   - `canvas_artifact` 默认保留 7 天。只有明确归档并有归档时间，或活跃画布最近的作业实际启动并成功结束且有明确成功的根节点或报告，才计算期限。取归档、作业结束、终态更新、版本创建与恢复的最晚时间。归档会暂停调度，该暂停不阻止归档工件计算期限。取消归档后按活跃画布判断，暂停、失败待重试、待调度或终态未知均保留。无论是否归档，有在途作业、审核保留、报告引用、消息附件或缺少来源时均保留。手动重试和删除任务不等待周期：仅在授权范围内先锁定未提升、无外部引用、无审核保留的工件，重试先清除再冻结，删除先删画布再按锁定清单清除；事务失败全部回滚。
+   - `POST /projects/:id/shared-assets/retention/sweep` 默认预览。三类操作共用 `limit`，先归档再删除。仅传 `dry_run:false` 只归档。Web 以 `confirm_archive` 指定本批归档项的 ID 和版号，执行永久删除还须回传本批 `purge_candidates` 为 `confirm_purge`，服务端只处理项目内仍匹配的版本、路径、生命周期和期限；后台巡检按项目显式授权执行。各项目故障隔离，最终独立运行全库回收。
+   - [孤儿 Blob 回收](../apps/scheduler/src/domains/shared-assets/blob-gc.ts)每轮枚举全部引用根（包括上传预留）；任一根无法解析则整批停止。逐个锁定摘要并按索引复核当前引用和宽限期。仅在即将删除该对象时提交 `gc_pending` 阻止复用，收到中止请求后不再处理下一项。存储回执未知或数据库提交失败时保留标记。后续巡检只读核实，确认对象不存在后清除索引；对象仍在则告警并阻止自动重放，需核对存储操作回执。确认删除前，该摘要的上传返回 `503 asset_blob_gc_pending`，内部锁或数据库故障不得记为官方目录下载失败。技能清单发布、历史导入和知识登记共用摘要锁。
    - 目录接口支持 `status=active|archived`，Web「共享文件」页提供「活跃 / 归档」切换与归档恢复（`POST /shared-assets/:id/restore` 事务内复核写权限、精确键与前缀路径冲突）。
 4. **Job 准备与按需只读交付（ADR-0033 阶段 C）**：取消启动期全量预挂载。Job 仅对必需初始交付项（或显式绑定的报告来源）经 BlobStore `materializeLocal` 写入受管卷 `published/` 子树；无候选且无初始文件的作业不建空卷；有候选且获准按需交付的普通 Worker 仅挂载受管卷 `published/` 只读子树至 `/workspace/.deepsonar/shared`（同卷根兄弟目录 `staging/` 与 `host-meta/` 绝不暴露给来宾），运行中按需经 `request_shared_asset` 实时复核权限/完整性/租约/额度后硬链接原子发布并记入 `job_attempt_effects`（`effect_kind = 'shared_asset_deliver'`，`replay_policy = 'never'`）。`mark_job_done.report_citations` 仅接纳本 Attempt 在 `job_attempt_effects` 中已确认结算为 `delivered` 的共享资产来源。
 
@@ -172,7 +173,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 管理接口见[接口规格](architecture/09-interface-specs.md#共享资产预览编辑删除与发现增强)和[契约](../apps/scheduler/src/domains/shared-assets/management-contract.ts)。复核时分别测试跨项目同名文件、同一版本多领域命中、更正与补算并发、更新后查阅旧版引用、审计失败回滚、只读和平台权限。后续网页交付须另测小屏筛选、输入法、取消、撤销、冲突时保留输入和空结果。
 
-- **使用记录与保留期策略（#1807）**：目录列表与详情接口只读投影每项资产的 `usage`（`observation_state`、`candidate_count`、`delivered_count`、`cited_count`、`preview_ok_count`、`download_ok_count`、`access_failed_count`、`last_used_at`、`last_accessed_at`）与 `retention`（`enabled`、`retention_days`、`action`、`eligible`、`expires_at`、`hold_reasons`），详情另按版本拆分 `versions_usage`。无使用记录如实标示为 `no_recorded_usage`，不得将其等同于无价值或可删除。项目共享资产自动归档默认开启、保留天数默认为 `90` 天（2026-12-26 核对，常量见 [`usage-retention.ts`](../apps/scheduler/src/domains/shared-assets/usage-retention.ts) `DEFAULT_SHARED_ASSET_RETENTION_ENABLED` / `DEFAULT_SHARED_ASSET_RETENTION_DAYS`）；项目可调整天数或显式关闭（`retention_enabled=false`）。[保留巡检](../apps/scheduler/src/domains/shared-assets/usage-retention.ts)对未显式关闭的活跃项目按整项资产全版本评估：任一版本存在交付、报告引用、人工消息附件、任一活跃作业候选（`pending`/`claimed`/`provisioning`/`running`/`waiting_human`）或保留期内服务端访问时均受保护不归档；到期项仅执行可恢复归档（`status='archived'`，支持 `POST /shared-assets/:id/restore` 恢复；恢复会记录 `restored_at` 并按当前 `retention_days` 重新计算保留窗口，避免过期资产恢复后在未预览/未下载时被下次巡检立即再次归档，且不伪造访问统计），不改写冻结报告引用，且保留巡检不执行任何物理 CAS Blob 删除（保护项目知识与技能目录等共享 Blob 引用）。巡检周期见 [config.ts](../apps/scheduler/src/config.ts) `DEEPSONAR_SHARED_ASSET_RETENTION_INTERVAL_SEC`。
+- **使用记录与保留期策略（#1807）**：目录列表与详情接口只读投影每项资产的 `usage`（`observation_state`、`candidate_count`、`delivered_count`、`cited_count`、`preview_ok_count`、`download_ok_count`、`access_failed_count`、`last_used_at`、`last_accessed_at`）与 `retention`（`enabled`、`retention_days`、`action`、`eligible`、`expires_at`、`hold_reasons`），详情另按版本拆分 `versions_usage`。无使用记录如实标示为 `no_recorded_usage`，不得将其等同于无价值或可删除。项目共享资产自动归档默认开启、保留天数默认为 `90` 天（2026-12-26 核对，常量见 [`usage-retention.ts`](../apps/scheduler/src/domains/shared-assets/usage-retention.ts) `DEFAULT_SHARED_ASSET_RETENTION_ENABLED` / `DEFAULT_SHARED_ASSET_RETENTION_DAYS`）；项目可调整天数或显式关闭（`retention_enabled=false`）。消息附件也计入已观察到的使用。归档资产和画布工件按永久删除规则投影期限与保护原因。恢复会记录 `restored_at` 并重算保留窗口，不伪造访问事实。巡检周期见 [config.ts](../apps/scheduler/src/config.ts) `DEEPSONAR_SHARED_ASSET_RETENTION_INTERVAL_SEC`。
 
 活跃作业的候选保护与删除引用检查均同时检查版本绑定表、历史内联 `agent_snapshot_json.shared_assets` 以及外置冻结目录表 `shared_asset_frozen_catalogs`（按 `(project_id, selection_revision)` 关联，#2013）。只要任一版本仍在活跃作业的冻结目录中，即使没有绑定行，也保留整项项目资产。两处引用按作业和版本去重。冻结目录只用于判断保留资格，不增加历史候选次数，也不算实际使用。跨实例 `.deepsonarpack` 导入导出同步携带被引用外置目录至 `data/shared_asset_frozen_catalogs.jsonl`（仅作历史范围证据，绝不写入目标活跃目录）；引用目录缺失时标记 `shared_assets_catalog_resolution: "unavailable"`，绝不伪造 0 项。
 
@@ -230,7 +231,9 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 共享资产在容器内挂载为普通目录树。若 `a/b.json` 与 `a/b.json/c.csv` 并存，`cp` 先写出文件后，再为子路径执行 `mkdir` 会触发 `EEXIST`；单条路径冲突即可导致整个 Job 在 provision 前失败（现场曾因单条冲突导致 2898 条资产整体挂载失败）。
 
-- **发布期校验**：`createSharedAsset` 在 scope 级 advisory lock / transaction 内执行前缀检查。命名空间与挂载命名空间一致（`platform`、单个 `project` 或单个 `finding`），不同 Finding 下的同名前缀不构成冲突。命中冲突时返回 `shared_asset_path_conflict` 并给出**两个冲突键**：Agent 发布侧转为可重试的 `invalid_payload`（`path` 为 `key`），HTTP 上传返回 `409`。
+- **创建与恢复共用[事务守卫](../apps/scheduler/src/domains/shared-assets/activation.ts)（#2043）**：平台、单个项目和单个 Finding 各自拥有独立的活跃目录。按作用域获取事务锁（UUID 大小写归一），复核写权限和归属后检查同名键和父子路径，持锁到提交。恢复还须锁定并复查归档行。并发写入冲突路径时，后到者只能在前一笔提交后看到新键。
+- **按目录段匹配**：将 `/` 分隔的祖先键交给 `= ANY(...)`，子路径用 PostgreSQL `starts_with(logical_key, key || '/')`。不把 JavaScript 的 UTF-16 长度当作数据库字符数。`a/🔥` 与 `a/🔥/b.txt` 冲突，与 `a/🔥2/b.txt` 可以共存。
+- **冲突反馈**：同名创建沿用不可变键与 Agent 追加版本规则。父子路径冲突时，Agent 仍收到含两个键的可修正提示（`path=key`）；HTTP 上传返回 `409 shared_asset_path_conflict`，恢复返回 `409 asset_restore_key_conflict`。同时具有 `assets:read` 才返回冲突键和方向。失败的恢复保留归档状态。
 - **物化侧纵深防御**：`assertSharedAssetManifestPaths` 在 staging 前检查同一挂载根下的清单前缀冲突及保留名 `catalog.json`，命中时抛出 `shared_assets_manifest_conflict`（附两个冲突键），避免原始 `EEXIST` 与随机 staging 路径暴露到 Job 终态。存量冲突数据需人工改名或归档后再重派。
 
 ### Agent 工具与存储后端边界
@@ -262,10 +265,12 @@ Agent 不会获得任何 S3 凭据，也不得直接访问对象存储。平台�
 
 ### 统一 Fence、分配回执与孤儿卷归属核验
 
+不可变 CAS 卷不创建每作业分配回执。按卷名持有 PostgreSQL 共享租约至只读挂载交接；准备失败且无未交付证据时结算 `unknown`，不探测每作业卷。回收须取得同名排他锁，从首次确认无挂载开始计时。新准备或挂载会重置空闲时间。删除前再核实挂载；单个容器在枚举后消失只忽略该容器，其余探测错误停止删除。
+
 Dispatcher、Reaper、reconcile 与受管资源清理共用同一套 fence 语义：
 
 - **清理返回值与错误语义**：`cleanup` 返回 `false` 表示因旧归属、活跃归属或未登记卷而拒绝删除；回调完成且锁释放成功才返回 `true`。连接、锁、SQL、daemon、ownership/generation 与删除错误继续向上抛出，仅当精确匹配 daemon not-found 时按幂等不存在处理。扫描器调用时传入其观察到的 `generation`。
-- **分配回执与自动回收**：Scheduler 创建 Docker 卷前写入 `shared_assets.allocate_docker_volume` 审计记录，并将回执编号写入卷标签。新分配的带回执卷在 Job 硬删除或重试重置后，启动与周期扫描仍可按本库 `audit_logs` 核对 `jobId` 与 `generation`，并在删除前再次核查 Job 状态及实际卷标签后自动回收。错配或伪造回执会触发 `unknown_owner` 冲突拒绝，计入 `deepsonar_cleanup_skipped_volumes`（与活跃 / 冲突跳过卷同口径）。
+- **分配回执与自动回收**：Scheduler 按需创建每作业 Docker 卷或 Kubernetes PVC 前写入 `shared_assets.allocate_docker_volume` 审计记录，回执编号写入卷标签及准备效果记录，Kubernetes 同时标记 PVC 与播种 Pod。无候选且无初始文件或复用 CAS 卷时不签发。新分配的带回执卷在 Job 硬删除或重试重置后，启动与周期扫描仍可按本库 `audit_logs` 核对 `jobId` 与 `generation`，并在删除前再次核查 Job 状态及实际卷标签后自动回收。错配或伪造回执会触发 `unknown_owner` 冲突拒绝，计入 `deepsonar_cleanup_skipped_volumes`（与活跃 / 冲突跳过卷同口径）。
 - **单 daemon 独占前提**：分配回执仅绑定本库 `audit_logs` 中的 `jobId` 与 `generation`，前提是单个 Docker daemon 由单一数据库谱系独占管理。与原库共享同一 Docker daemon 的克隆 / 恢复库不会被区分为独立安装；未额外绑定安装 / 宿主作用域前，禁止共享同一 daemon 自动回收。
 - **历史卷与异库卷保护**：卷没有分配回执，且本库也没有对应 Job 时，系统按 `untracked` 保留，不自动删除。此类卷可能来自历史部署或其他数据库，须先人工核对归属。最近一次扫描的保留数量见 `deepsonar_cleanup_untracked_volumes`。
 - **孤儿卷三分类告警指标**：启动对账的孤儿卷指标复用同一套本库 `audit_logs` / `jobs` 只读归属校验，避免历史卷或错配 / 换库回执卷顶高已核验回收告警：

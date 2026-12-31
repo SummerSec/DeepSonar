@@ -1,14 +1,14 @@
 import {
   CREDENTIAL_MODEL_ID_MAX_LENGTH,
   CredentialMetadataError,
-  normalizeModelCatalog,
   projectCredentialMetadata,
   isProviderKnown,
   type CredentialHealthErrorCategory,
 } from "./credentials.js";
-import type { ModelDescriptor } from "@deepsonar/shared-types";
+import type { CurrentAgentCli, ModelDescriptor } from "@deepsonar/shared-types";
 import { descriptorsFromModelDiscovery } from "./domains/provider-adapter/model-discovery.js";
-import { probeGatewayIdentity } from "./domains/provider-adapter/unified-gateway.js";
+import { probeGatewayIdentity, resolveCredentialSelectableModels, resolveWireProtocolForJob } from "./domains/provider-adapter/unified-gateway.js";
+import { PLATFORM_DEFAULT_AGENT_CLI } from "./domains/role-runtime-snapshot/default-cli.js";
 import { claudeCliFingerprintHeaders } from "./claude-cli-fingerprint.js";
 import { composeUpstreamRequestHeaders, hasInvalidProviderHeaders, providerCustomHeadersFromSettings } from "./provider-custom-headers.js";
 import { collectSecretValues, redactSecretAssignments } from "./credential-secret-projection.js";
@@ -16,8 +16,6 @@ import { decryptSecret, PROVIDER_ENV_MAP } from "./credentials.js";
 import {
   extractBaseUrlFromSettings,
   extractInferenceProtocol,
-  extractModelsFromSettings,
-  splitPiModelRef,
   type InferenceWireProtocol,
 } from "./provider-settings.js";
 
@@ -27,6 +25,7 @@ export const CREDENTIAL_PROVIDER_RESPONSE_MAX_BYTES = 1024 * 1024;
 type CredentialProbe = {
   provider: string;
   kind?: string;
+  agent_cli?: CurrentAgentCli | null;
   ciphertext: string;
   nonce: string;
   auth_tag: string;
@@ -39,7 +38,7 @@ type CredentialProbe = {
 
 type CredentialRequestInput = Pick<
   CredentialProbe,
-  "provider" | "kind" | "public_metadata_json" | "settings_config_json" | "model_catalog_json"
+  "provider" | "kind" | "agent_cli" | "public_metadata_json" | "settings_config_json" | "model_catalog_json"
 >;
 
 export type CredentialProbeResult = {
@@ -186,10 +185,13 @@ export function authHeadersForProtocol(protocol: InferenceWireProtocol, secret: 
     : { Authorization: `Bearer ${secret}` };
 }
 
-/** Prefer wire protocol from settings; fall back to Credential.provider for catalog probes. */
 function resolveProbeProtocol(cred: CredentialRequestInput): InferenceWireProtocol {
   try {
-    return extractInferenceProtocol(cred.settings_config_json, cred.provider);
+    return extractInferenceProtocol(cred.settings_config_json, resolveWireProtocolForJob({
+      provider: cred.provider,
+      agentCli: cred.agent_cli ?? PLATFORM_DEFAULT_AGENT_CLI,
+      publicMetadata: cred.public_metadata_json,
+    }));
   } catch (error) {
     const message = error instanceof Error ? error.message : "不支持的推理协议";
     throw new CredentialProbeError(message, "configuration");
@@ -267,17 +269,17 @@ type InferenceProbeRequest = {
   timeoutMs: number;
 };
 
-/**
- * 推理探测使用的模型 id：优先 settingsConfig 声明的模型（与真实 Job 同一来源），
- * 退化到已保存的模型目录。用 splitPiModelRef 剥掉 Pi 的 `provider/model` 前缀，
- * 与 Pi 启动路径保持同一口径。没有可用模型时不探测推理路径。
- */
 function inferenceProbeModel(cred: CredentialRequestInput): string | null {
-  const candidates = [
-    ...extractModelsFromSettings(cred.settings_config_json).map((model) => splitPiModelRef(model).modelId),
-    ...normalizeModelCatalog(cred.model_catalog_json),
-  ];
-  return candidates.find((model) => model.trim().length > 0 && model.trim().length <= CREDENTIAL_MODEL_ID_MAX_LENGTH)?.trim() ?? null;
+  const candidates = resolveCredentialSelectableModels({
+    provider: cred.provider,
+    // 与合成 CLI 配置一样，以绑定的 CLI 过滤目录；仅有目录的凭据也能探测（#748）。
+    effectiveAgentCli: cred.agent_cli,
+    publicMetadata: projectCredentialMetadata(cred.kind ?? "llm_provider", cred.provider, cred.public_metadata_json),
+    settingsConfig: cred.settings_config_json,
+    modelCatalog: cred.model_catalog_json,
+    modelFormat: "upstream",
+  });
+  return candidates.find((model) => model.length <= CREDENTIAL_MODEL_ID_MAX_LENGTH) ?? null;
 }
 
 function inferenceProbeBody(protocol: InferenceWireProtocol, model: string): string {

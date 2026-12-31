@@ -1,7 +1,8 @@
-import type { TransactionSql } from "postgres";
+import type { ISql, TransactionSql } from "postgres";
 import { sql } from "../../db.js";
 import { EXTRACTOR_VERSION, extractFindingFeatures, sourceInputDigest, type FindingFeatureSource } from "./model.js";
 import { maintenanceIdentityMatches } from "../../platform-maintenance.js";
+import { featureSourceFrom } from "./source-sql.js";
 
 export const FEATURE_BATCH_SIZE = 20;
 export const FEATURE_PROJECT_SCAN_SIZE = 25;
@@ -10,8 +11,8 @@ export const FEATURE_RESCAN_SECONDS = 604_800;
 type Db = typeof sql;
 
 /** Evidence metadata participates in freshness, but is never exposed as proof. */
-export async function loadFeatureSource(db: Db, findingId: string): Promise<FindingFeatureSource | null> {
-  const [row] = await db`
+export async function loadFeatureSource(db: ISql, findingId: string): Promise<FindingFeatureSource | null> {
+  const [row] = await db<FindingFeatureSource[]>`
     SELECT f.id, f.project_id, f.job_id, j.canvas_id, f.artifact_id, a.revision AS artifact_revision,
       f.title, f.location, f.summary, f.profile, f.category, f.source_digest,
       to_char(f.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at,
@@ -20,11 +21,8 @@ export async function loadFeatureSource(db: Db, findingId: string): Promise<Find
         'evidence', (SELECT COALESCE(jsonb_agg(to_jsonb(e) ORDER BY e.ordinal), '[]'::jsonb)
           FROM (SELECT id, ordinal, kind, polarity, uri, sha256, md5(statement) AS statement_digest, md5(payload_json::text) AS payload_digest
             FROM artifact_evidence WHERE artifact_id = a.id ORDER BY ordinal LIMIT 129) e)) AS artifact_evidence
-    FROM findings f JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
-    JOIN canvases c ON c.id = j.canvas_id AND c.project_id = f.project_id
-    LEFT JOIN artifacts a ON a.id = f.artifact_id AND a.project_id = f.project_id AND a.job_id = f.job_id AND a.canvas_id = j.canvas_id
-    WHERE (f.artifact_id IS NULL OR a.id IS NOT NULL) AND f.id = ${findingId}::uuid`;
-  return row ? row as unknown as FindingFeatureSource : null;
+    ${featureSourceFrom(db)} AND f.id = ${findingId}::uuid`;
+  return row ?? null;
 }
 
 /** Explicit rebuild creates a new generation; callers must already own management authorization. */
@@ -49,11 +47,10 @@ export async function scanFeatureProjects(tx: TransactionSql): Promise<number> {
       ON CONFLICT (project_id) DO UPDATE SET generation = gen_random_uuid(), extractor_version = EXCLUDED.extractor_version,
         cursor_id = NULL, status = 'pending', attempts = 0, error_code = NULL, next_run_at = now(), updated_at = now()
       WHERE project_finding_feature_work.extractor_version IS DISTINCT FROM EXCLUDED.extractor_version`;
-    // 仅在 findings 计数与当前活跃 generation 的特征行数偏离时唤醒已发布项目，
-    // 避免无来源变化时每 30 秒空转重扫全表。
+    // 无效来源不会写特征，也不应持续唤醒同一个 worker。
     await tx`UPDATE project_finding_feature_work w SET next_run_at = now(), updated_at = now()
       WHERE w.project_id = ${project.id}::uuid AND w.status = 'succeeded'
-        AND (SELECT count(*) FROM findings f WHERE f.project_id = w.project_id)
+        AND (SELECT count(*) ${featureSourceFrom(tx)} AND f.project_id = w.project_id)
           IS DISTINCT FROM (SELECT count(*) FROM project_finding_features p
             WHERE p.project_id = w.project_id AND p.generation = w.active_generation)`;
   }

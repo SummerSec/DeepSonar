@@ -60,3 +60,16 @@ test("project image drawer and terminal chrome follow theme tokens", () => {
   assert.match(picker, /theme-input-surface/);
   assert.doesNotMatch(picker, /type="date"|type="time"|type="datetime-local"/);
 });
+
+test("credential form components avoid hardcoded border-white/bg-white surfaces", () => {
+  for (const name of ["CredentialConfigEditor.tsx", "ModelConcurrencyFields.tsx"]) {
+    const source = readFileSync(path.join(sourceRoot, name), "utf8");
+    assert.doesNotMatch(source, /\bborder-white\//, `${name} must use theme tokens instead of border-white/*`);
+    assert.doesNotMatch(source, /\bbg-white\//, `${name} must use theme tokens instead of bg-white/*`);
+  }
+
+  const concurrency = readFileSync(path.join(sourceRoot, "ModelConcurrencyFields.tsx"), "utf8");
+  assert.match(concurrency, /provider-allowlist-box/);
+  assert.match(concurrency, /provider-input/);
+  assert.doesNotMatch(concurrency, /\bcc-switch-input\b/);
+});

@@ -19,7 +19,7 @@ function groupStyleForEdge(style?: CSSProperties): CSSProperties | undefined {
   if (!style) return undefined;
   const out: Record<string, string | number> = {};
   if (style.opacity !== undefined) out.opacity = style.opacity;
-  for (const [key, value] of Object.entries(style as Record<string, unknown>)) {
+  for (const [key, value] of Object.entries(style)) {
     if (key.startsWith("--") && (typeof value === "string" || typeof value === "number")) {
       out[key] = value;
     }

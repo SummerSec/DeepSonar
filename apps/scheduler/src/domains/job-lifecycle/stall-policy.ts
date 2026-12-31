@@ -169,29 +169,3 @@ export function toolCallPhaseFromProgressMessage(message: unknown): ToolCallPhas
   if (message.startsWith(TOOL_CALL_COMPLETED_PREFIX)) return "completed";
   return null;
 }
-
-export function shouldReapStalledJob(input: {
-  now: Date;
-  startedAt: Date;
-  lastEventAt?: Date | null;
-  stallSec: number;
-  imageKey?: unknown;
-  jobType?: unknown;
-  leaseExpiresAt?: Date | null;
-  inflightTool?: string | null;
-  latestToolCallPhase?: ToolCallPhase | null;
-}): boolean {
-  const stallSec = resolveJobStallSec(input.imageKey, input.stallSec, input.jobType);
-  if (stallSec <= 0) return false;
-  const lastActivity = input.lastEventAt && input.lastEventAt > input.startedAt
-    ? input.lastEventAt
-    : input.startedAt;
-  if (lastActivity.getTime() + stallSec * 1000 >= input.now.getTime()) return false;
-  const leaseLive = Boolean(input.leaseExpiresAt && input.leaseExpiresAt.getTime() > input.now.getTime());
-  if (leaseLive && (Boolean(input.inflightTool) || input.latestToolCallPhase === "started")) {
-    // #1086：在飞 tool 的豁免有上限；超龄的挂死工具按停滞收口。
-    const budgetSec = inflightToolBudgetSec(input.imageKey, input.stallSec, input.jobType);
-    return lastActivity.getTime() + budgetSec * 1000 < input.now.getTime();
-  }
-  return true;
-}

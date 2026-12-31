@@ -25,8 +25,8 @@ import {
   officialSkillSourceIdentityBackfillSql,
   agentRoleDescriptionOverwriteSql,
   roleConfigModuleBackfillSql,
-  topologicalCopyOrder,
 } from "./schema-rebuild.js";
+import { topologicalCopyOrder } from "./schema-rebuild-foreign-keys.js";
 import { DEEPSONAR_SKILLS_SOURCE_ID, OFFICIAL_SKILL_SOURCE_ID } from "./domains/skill-source/official-catalog.js";
 import { parseGeneratedColumns, parseTableManifest, SCHEMA_FILE } from "./migration-runner.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
@@ -101,7 +101,7 @@ test("rebuild plan treats catalog tables as baseline-owned when source is empty"
      CREATE TABLE role_configs (id uuid);`,
   );
   assert.equal(manifest.has("schema_meta"), true);
-  assert.equal(SCHEMA_VERSION, 120);
+  assert.equal(SCHEMA_VERSION, 122);
   const dataLayerBackfill = legacyRuntimeDataLayersBackfillSql();
   assert.match(dataLayerBackfill, /UPDATE runtime_data_layers/);
   assert.match(dataLayerBackfill, /SET enabled = true/);

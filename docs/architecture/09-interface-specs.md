@@ -61,6 +61,8 @@ Dashboard 汇总 `totals` 契约区分（#1995 / #2011 阶段 1）：`GET /dashb
 
 [Management Skill](../../skills/deepsonar-management/SKILL.md) 及 Python CLI 遵循现行 credential-first 契约：RoleConfig 不再写账号绑定或 `reasoning`，项目角色由 Hub/Job 在可见目录内选择且不设角色启用开关。旧 `project-settings update --roles` 在发请求前明确拒绝；项目 CLI/Provider 白名单仍是授权边界，不因删角色开关而放宽。
 
+全局与项目 RoleConfig 全量 PUT 分别校验 `expected_config_id` 与 `expected_version`（正整数）。工作台首次创建项目覆盖时发送 `expected_config_id: null`，不传全局版本，要求目标记录不存在。更新时同时提交所读配置 UUID 和版本，避免误写删除后重建的同版本记录。两项均省略时按声明创建或覆盖。服务端在写事务内串行核对条件，由唯一索引保护并发插入；条件不符或另一请求抢先创建均返回 `409 ROLE_CONFIG_VERSION_CONFLICT`。PUT、知悉与重置均在写事务内投影本次完整结果，不在审计后回读。工作台仅接受同一配置递增一版的知悉或重置响应（#2041）。
+
 RoleConfig 提示词层（#1888）支持 `instructions_mode`（`append` / `replace`，`replace` 正文不可为空，返回 `INSTRUCTIONS_REQUIRED_FOR_REPLACE`），视图同时投影只读内置基线、已确认基线、`builtin_baseline_status`（`current` / `updated` / `unacknowledged`，缺少历史确认记录归入 `unacknowledged` 而不误报已更新）、`has_builtin_update` 与组合后的 `effective_instructions_markdown`；原 `role-configs sync-builtin-prompts` 已移除，改为 `POST /role-configs/:id/acknowledge-builtin`（须传 `expected_builtin_sha256`，可选 `expected_version`）与 `POST /role-configs/:id/reset-instructions`（须传 `expected_version`），版本或基线不一致返回 `409`（`ROLE_CONFIG_VERSION_CONFLICT` / `BUILTIN_BASELINE_CHANGED`）并保留最新内容（管理 CLI 对应 `role-configs acknowledge-builtin` 与 `role-configs reset-instructions`），仅对内置角色开放并保留非提示词配置。`pnpm ci:unit:management-skill` 通过离线 CLI 请求与真实 `RoleConfigPutBody` 校验分层指令参数、新子命令与已删参数拒绝（工程验收以最终 SHA 的 GitHub Actions 为准）。
 
 ### 全局 Skill 源候选审批（#960）
@@ -92,6 +94,8 @@ RoleConfig 提示词层（#1888）支持 `instructions_mode`（`append` / `repla
 
 ### 凭据容量与健康反馈（#1078）
 
+**连接测试（#491、#2038）**：`POST /credentials/:id/test` 对 `anthropic` 和 `openai` 按 [Job 选模规则](../../apps/scheduler/src/domains/provider-adapter/unified-gateway.ts)取首个可用模型。显式选模模式下先取 `default_model`，再取 `enabled_models`，仅 `all_discovered` 补充目录；未指定模式时原生配置中的模型优先。原生协议声明优先，否则按 Provider、`wire_protocol` 和绑定的 CLI 选择协议。未绑定的 OpenAI 凭据默认用 Responses。推理成功即通过，推理返回 401 才判认证失败。目录返回 401、403、404、405 不判认证失败。`gateway` 仍按 [ADR-0028](adr/0028-unified-gateway-provider-model.md) 检查 `/api/hello` 和 `/v1/models`。
+
 readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_credential_all_at_capacity`（RepairFeedback `transient_retryable`，下一步 `wait_for_provider_capacity`，预检示 `CREDENTIAL_AT_CAPACITY` 警告）。临时健康排除后全部不可用或冻结账号不健康返回 `provider_credential_health_unavailable`（预检示 `CREDENTIAL_HEALTH_UNAVAILABLE`，下一步检查连接）；显式授权引用失效整次返回 stale 错误。Job 创建内部允许保存容量等待决定并保持 `pending`，领取按固定间隔重读，无最大排队时长或超时取消策略。
 
 新快照可选 `credential_selection` 记录版本、观测时刻、选择理由与候选三层容量，`capacity_wait` 仅在创建期容量阻挡时出现，不含等待 deadline 或执行 timeout 预算。字段语义与跨 Provider 未交付边界见[运行时视图](06-runtime-view.md#凭据与-cli-解析757)，历史快照保持冻结。
@@ -115,6 +119,12 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 | 减少的负担 | 避免把「仅启用 Pi」误当作默认模型已配置，创建失败后可直接看到冲突与修复位置 |
 | 新增代价与去重 | 沿用已有 settings 字段与可搜索选择器；提交区只投影可行动诊断，不重复输出完整错误链 |
 | 工程验证证据 | 覆盖配置 PATCH/回显、空目录与多候选、Hub/Worker 优先级、诊断脱敏与两处创建接线；`pnpm ci:unit:web-quick-start` 组件回归覆盖失败预检不建任务、项目切换与迟到反馈隔离（工程验收以最终 SHA 的 GitHub Actions 为准） |
+
+### 设备租约释放（#2033）
+
+- Scheduler 把 Broker 签发的 `lease_id` 原样写入 `device_leases.id`。只接受规范小写 UUID。传输类型不符、ID 不合规或落库失败时，按回执原键归还。Job 终态、人工释放与 Reaper 回收都使用账本中的同一 ID。
+- Broker `POST /lease/release` 返回 `{ok: true, released: boolean}`。`true` 表示命中租约（含幂等重放），`false` 表示账本没有该 ID，Scheduler 记录 `release_broker_lease_missing` 告警。非 2xx 或回执不合法按通知失败记录，不撤销平台已提交的释放。
+- 管理员调用 `POST /device-leases/:id/release` 释放对应 Job 的在途租约。`released` 是平台结束的租约数。`rig_pushes` 是准入清单推送结果数组，每项包含 `rig`、`devices`、`ok`，成功附 `revision`、`mode`，失败附 `reason`。未配置时返回空数组。推送失败不回滚释放。
 
 ### Job 诊断、设备绑定与 PTY 续做许可
 
@@ -318,6 +328,7 @@ Finding 记录保持不可变历史真相：重复仅体现在查询与计数口
 
 机器契约以[路由与严格请求体](../../apps/scheduler/src/domains/project-finding-research/quality-api.ts)和 [OpenAPI allowlist](../../apps/scheduler/src/domains/project-finding-research/quality-openapi.ts) 为准；2026-11-01 合入的 SQL/HTTP 工程切片在 `fdb55a01` 通过 Actions（见[验收证据](../PROJECT_FINDING_EVALUATION.md#819-sql-quality-engineering-2026-11-01-merged-engineering-slice)，不含后续修复或独立质量验收）。
 
+- **质量资产**：`GET /assets` 返回的 `module_digests` 与 OpenAPI 共用[受治理模块清单](../../apps/scheduler/src/domains/project-finding-research/quality-assets.ts)。其中 `source_sql` 绑定强关系来源筛选，纳入 `code_digest`。未捕获该模块时禁止启动质量资产。
 - **强认证与不可变 CAS**：全部路由在 body 处理前要求真实用户登录会话、admin/operator 角色、admin scope 及同项目归属；API token、bootstrap、internal 与 Job actor 不可担任评审人。拒绝未知 query/字段，响应 `no-store`；CAS `expected_version` 须为有符号 bigint 范围的规范十进制字符串（禁止 JSON number）；actor、时间戳、质量标记与报告摘要由服务端生成。
 - **preParsing 暴露落盘**：payload 的 preParsing 在 JSON 解码、媒体拒收、body 上限与准入前独立提交 holdout 访问记录，后续拒绝不回滚；复用请求 key 但原始身份未知时在消费 body 前冲突且不追加二次暴露。迟到 freeze、回执/scope/已加载资产失配与过期 CAS 均 fail closed，稳定错误码含 `QUALITY_HEAD_VERSION_CONFLICT`，错误投影有界且不回显原始标签。
 - **只读报告与评审快照**：Report GET 在单次 caller repeatable-read 快照内重建完成 work、不可变观测、实际评估与当前 source/identity 绑定并重算指标/摘要；显式 allowlist 只暴露绑定、聚合比率/计数与 blocker，不暴露 `report.input`、原始标签或 selector 轨迹。Review 在同一快照核查持久链与账号冲突及当前报告；两者均保持 `quality_status=not_evaluated`，结构评审/撤销不构成外部人工认证、证书、晋升或公开强关系授权。
@@ -392,13 +403,15 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 与上述四接口共有的最近结束记录不同，只读诊断对象 `unfinished_diagnostic`（#1822，`read_only: true`、`authorizes_retry: false`）**仅**由 `GET /projects/:id/canvases` 与 `GET /canvases/:id` 返回，不加入 `/canvases/:id/summary` 或 `/canvases/:id/delta`。内部用于派生诊断的 `waiting_human_count` 与 `has_unsettled_effect`（按 `gatewayUsageAwaitingVerification` 排除待核实网关用量）在对外响应前剔除，不暴露为未声明字段，也不会据此宣称所有账目或用量已结清。
 
-对已启动、当前无活动工作且没有有效收尾的任务，若原状态为空闲，最近结束的运行是 `failed`、`timeout` 或 `orphan`，列表和工作台分别显示运行失败、超时或失联，仪表盘归入失败。中断详情链接指向对应的运行。最近运行成功但任务缺少根节点或报告成功记录、又无后续工作时，仪表盘和卡片单列为「未收尾」（`unfinished`）。列表的「未收尾」筛选同时包含这两组任务。暂停、归档、取消、定时等待、从未启动的失败和已有报告均保留各自判据。状态展示不触发调度。
+对已启动、当前无活动工作且没有有效收尾的任务，若原状态为空闲，最近结束的运行是 `failed`、`timeout` 或 `orphan`，列表和工作台分别显示运行失败、超时或失联，仪表盘归入失败。中断详情链接指向对应的运行。最近运行成功但任务缺少根节点或报告成功记录、又无后续工作时，仪表盘和卡片单列为「未收尾」（`unfinished`）。列表的「未收尾」筛选（#2127）包含 `interrupted`、`unfinished`、`failed` 生命周期状态（含根节点/报告失败与 `root_status="succeeded" + report_status="failed"` 混合终态）以及阻断型 `unfinished_diagnostic`（`unsettled_effect`、`never_started_failed`、`cancelled_unreported`、`waiting_state_unattributed` 与 `kind="none"` 但 `blocker` 非空的过期阶段兜底），同时显式排除 `paused`（含 `pausing` 排空）、`waiting_human`、`answered_human_resuming`、`platform_recovery_wait` 及正常已完成/正常活跃运行（`kind="none"` 且 `blocker=null`）。归档、定时等待和已有正常报告均保留各自判据。状态展示不触发调度。
 
 任务工作台按项目与列表状态绑定结果、计数、上次成功时间与错误：切换项目或视图后立即清除旧数据并丢弃迟到响应，首次加载显示占位、首次失败提供重试且不显示 `0`，成功取得完整数据且确认为零时才显示 `0`；同列表后续普通刷新失败保留上次成功结果并提示「刷新失败，显示上次结果」与上次成功时间，恢复后移除提示；遇到 `401`/`403` 鉴权失效或权限撤回时立即清空曾经可见的统计与明细。
 
 ### 共享资产预览、编辑、删除与发现增强
 
-- **项目策略与保留期（#1807 / #2014）**。`GET /projects/:id/shared-assets/policy` 和同路径的 `PATCH` 分别要求 `assets:read` 和 `assets:write`。两者均返回 `project_id`、`platform_enabled`、整数 `revision` 及项目两阶段清理策略字段 `retention_enabled`（默认 `true`）、`retention_days`（默认 `90`）、`canvas_artifact_retention_days`（默认 `7`，1..365）、`archived_purge_days`（默认 `30`，1..3650）、`retention_action`（仅 `archive`）。未设置时修订号为 `0`，首次保存为 `1`，此后每次保存递增。显式传 `retention_enabled=true` 与 `retention_days=null` 时拒绝（须提供 `retention_days`）；`POST /projects/:id/shared-assets/retention/sweep`（要求 `assets:write`，默认 `dry_run=true`）先预览再执行两阶段清理（`project_reusable` 逻辑归档与物理删除解耦、`archived` 超宽限期且零引用物理清理、`canvas_artifact` 超期无活跃任务且零引用物理清理），返回 `canvas_artifacts_*` 与 `archived_purge_*` 统计；项目显式关闭保留策略时拒绝非干跑执行（`409 asset_retention_disabled`）；`POST /shared-assets/:id/restore`（要求 `assets:write`，平台资产另须管理员）支持将已归档资产恢复至活跃目录（记录 `restored_at` 以重新计算保留窗口且不伪造访问统计，事务内复核写权限、精确键与前缀路径冲突，冲突返回 `409 asset_restore_key_conflict`，并写 durable 审计）。
+- **项目策略与保留期（#1807 / #2014 / #2147，2026-12-31 核对）**。`GET /projects/:id/shared-assets/policy` 和同路径的 `PATCH` 分别要求 `assets:read` 和 `assets:write`。两者均返回 `project_id`、`platform_enabled`、整数 `revision` 及项目两阶段清理策略字段 `retention_enabled`（默认 `true`）、`retention_days`（默认 `90`）、`canvas_artifact_retention_days`（默认 `7`，1..365）、`archived_purge_days`（默认 `30`，1..3650）、`retention_action`（仅 `archive`）。未设置时修订号为 `0`，首次保存为 `1`，此后每次保存递增。显式传 `retention_enabled=true` 与 `retention_days=null` 时拒绝（须提供 `retention_days`）；`purge_enabled` 默认为 `false`，仅显式授权后才允许后台永久删除及任务重试、删除时清理工件。关闭保留策略同时撤销授权。`PATCH /shared-assets/:id/review-hold`（`assets:write`）设置项目资产的 `review_hold`，保留时禁止永久删除。
+- `POST /projects/:id/shared-assets/retention/sweep`（`assets:write`）默认预览。归档清单 `candidates` 和永久删除清单 `purge_candidates` 共用 `limit`，先归档。仅传 `dry_run=false` 不删除；传 `confirm_archive` 时只归档其中匹配的 `asset_id` 和 `current_version`。项目授权后，另传 `confirm_purge` 原样确认预览的删除项。事务内复核授权、状态、版本、逻辑键、生命周期、期限和保护条件。关闭策略拒绝执行（`409 asset_retention_disabled`），未授权永久删除拒绝确认请求（`409 asset_purge_disabled`）。`POST /shared-assets/:id/restore`（要求 `assets:write`，平台资产另须管理员）与创建共用作用域事务锁。事务内复核写权限、归属和归档状态。与活跃键同名或互为父子路径时返回 `409 asset_restore_key_conflict`，保留归档状态。同名冲突仅返回错误码。父子路径冲突且调用者同时有 `assets:read` 时，创建和恢复均附 `conflict_key`（活跃逻辑键）和 `conflict_direction`（相对请求键的 `ancestor` 或 `descendant`）。恢复成功才写持久审计和 `restored_at`，重新计算保留窗口，不增加访问次数。
+- 共享资产写入命中仍待对账的原件时返回 `503 asset_blob_gc_pending`。由平台核实删除结果，不要求调用方修改内容。
 
 - **目录**。项目、平台和 Finding 的目录支持 `status=active|archived`（默认 `active`），支持按逻辑键和标签搜索，返回 `metadata_etag`。通用 `GET /shared-assets/:id/preview` 和 `/content` 只读活跃资产的当前版本，要求 `assets:read`；归档资产仅沿 ADR-0032 报告引用与消息附件端点复查。
 - **人用筛选（FR-ASSET-004 / #1806 / #2015）**。三个目录均接受 `kinds`、`platforms` 重复枚举参数、`origin`（`human`/`agent`/`system`）、`lifecycle`、`artifact_role`、`domain_tag`、`source_canvas_id`、`sort`（`heat` 默认 / `recent` / `key`），以及可选重复业务标签参数 `label=key=value`（仅对已授权作用域内 `labels_json` 精确匹配，与内容分类严格分离）。同维度取并集、不同维度、业务标签和关键词取交集。先按范围筛选，再分页。列表返回 `counts`（含 `total`、`kinds`、`platforms`、`roles`、`domain_tags`）、单轨生效分类与 `classification.source`（`auto`/`manual`），当前详情另给识别依据和 `manual_override`。双轨 `suggestions`/`pending`、`domains`、`unclassified`、`match=suggested` 与 `POST /platform/shared-assets/reclassify` 已退役。

@@ -52,7 +52,11 @@ export function RoleInstructionsSection({
 }: RoleInstructionsSectionProps) {
   const [confirmReset, setConfirmReset] = useState(false);
   const [baselineOpen, setBaselineOpen] = useState(false);
-  const [baselineDiffOpen, setBaselineDiffOpen] = useState(false);
+  const [comparison, setComparison] = useState<{ before: string | null; after: string | null } | null>(null);
+  const baselineDiffOpen = comparison !== null;
+  const toggleBaselineDiff = () => setComparison(comparison ? null : {
+    before: acknowledgedBuiltinMarkdown, after: builtinMarkdown,
+  });
   const [effectiveDiffOpen, setEffectiveDiffOpen] = useState(false);
   const [effectivePreviewOpen, setEffectivePreviewOpen] = useState(false);
 
@@ -68,19 +72,20 @@ export function RoleInstructionsSection({
     () => composePreviewInstructions(effectiveBase, mode, markdown),
     [effectiveBase, mode, markdown],
   );
-  const baselineMissing = showBuiltinUi
-    && effectiveStatus === "updated"
-    && typeof acknowledgedBuiltinMarkdown !== "string";
+  // 知悉后只在当前展开期间保留原对照，收起后以服务端的已确认基线为准。
+  const retained = effectiveStatus === "current" && comparison?.after === builtinMarkdown;
+  const before = retained ? comparison.before : acknowledgedBuiltinMarkdown;
+  const baselineMissing = showBuiltinUi && (effectiveStatus === "updated" || retained) && before === null;
   const baselineChanged = showBuiltinUi
     && effectiveStatus !== "unacknowledged"
-    && typeof acknowledgedBuiltinMarkdown === "string"
-    && normalizeLineEndings(acknowledgedBuiltinMarkdown).trim() !== normalizeLineEndings(builtinMarkdown).trim();
+    && typeof before === "string"
+    && normalizeLineEndings(before).trim() !== normalizeLineEndings(builtinMarkdown).trim();
   const canOpenBaselineDiff = baselineChanged || baselineMissing;
   const baselineDiff = useMemo(
     () => (baselineDiffOpen && baselineChanged
-      ? computeLineDiff(acknowledgedBuiltinMarkdown, builtinMarkdown)
+      ? computeLineDiff(before, builtinMarkdown)
       : null),
-    [baselineDiffOpen, baselineChanged, acknowledgedBuiltinMarkdown, builtinMarkdown],
+    [baselineDiffOpen, baselineChanged, before, builtinMarkdown],
   );
   const blankReplaceWarning = showBuiltinUi && mode === "replace" && markdown.trim().length === 0;
   const hasCustomContent = mode === "replace" || markdown.trim().length > 0;
@@ -105,7 +110,7 @@ export function RoleInstructionsSection({
                   type="button"
                   className="role-inline-btn"
                   aria-expanded={baselineDiffOpen}
-                  onClick={() => setBaselineDiffOpen((open) => !open)}
+                  onClick={toggleBaselineDiff}
                 >
                   {baselineDiffOpen ? "收起基线差异" : "查看基线差异"}
                 </button>
@@ -231,7 +236,7 @@ export function RoleInstructionsSection({
                 type="button"
                 className="role-inline-btn"
                 aria-expanded={baselineDiffOpen}
-                onClick={() => setBaselineDiffOpen((open) => !open)}
+                onClick={toggleBaselineDiff}
               >
                 {baselineDiffOpen ? "收起基线差异" : "查看基线差异"}
               </button>

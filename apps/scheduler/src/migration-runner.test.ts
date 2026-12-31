@@ -23,7 +23,7 @@ test("schema baseline declares SCHEMA_VERSION and has no migration ledger", asyn
   );
   assert.ok(match, "schema.sql must declare schema_meta version");
   assert.equal(Number(match[1]), SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 120);
+  assert.equal(SCHEMA_VERSION, 122);
   assert.match(body, /CREATE TABLE event_dedup\s*\([^;]*PRIMARY KEY \(job_id, event_id\)/);
   for (const definition of [
     "CREATE INDEX jobs_finding_idx ON jobs (finding_id) WHERE finding_id IS NOT NULL;",

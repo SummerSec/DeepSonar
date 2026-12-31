@@ -1,5 +1,5 @@
 import { validatePiExtensionIds } from "@deepsonar/shared-types";
-import type { AuthMe, RoleConfigInput } from "./api";
+import type { AuthMe, RoleConfigInput, RuntimeKnobOverride } from "./api";
 
 export const AGENT_PACK_SCHEMA = "deepsonar.agentpack/v1";
 export const AGENT_PACK_MAX_BYTES = 256 * 1024;
@@ -114,6 +114,45 @@ function validateEnvironment(envKeys: string[], envVars: Record<string, unknown>
   return envVars as Record<string, string>;
 }
 
+const RUNTIME_KNOB_BOUNDS: Record<keyof RuntimeKnobOverride, { min: number; max: number; note?: string }> = {
+  stallSec: { min: 0, max: 172_800, note: "0 关闭" },
+  jobTokenMaxRequests: { min: 0, max: 1_000_000, note: "0 不限制" },
+  timeoutSec: { min: 60, max: 172_800 },
+  shellCommandTimeoutSec: { min: 10, max: 10_800 },
+};
+const RUNTIME_KNOB_SNAKE_KEYS: Record<string, keyof RuntimeKnobOverride> = {
+  stall_sec: "stallSec",
+  job_token_max_requests: "jobTokenMaxRequests",
+  timeout_sec: "timeoutSec",
+  shell_command_timeout_sec: "shellCommandTimeoutSec",
+};
+
+function validateRuntimeKnobs(value: unknown): RuntimeKnobOverride {
+  if (value === undefined || value === null) return {};
+  const raw = record(value, "config.runtime_knobs");
+  const result: RuntimeKnobOverride = {};
+  for (const [key, item] of Object.entries(raw)) {
+    if (Object.hasOwn(RUNTIME_KNOB_SNAKE_KEYS, key)) {
+      throw new Error(`config.runtime_knobs 已删除 snake_case 别名 ${key}，请使用 ${RUNTIME_KNOB_SNAKE_KEYS[key]}`);
+    }
+    if (!Object.hasOwn(RUNTIME_KNOB_BOUNDS, key)) {
+      throw new Error(`config.runtime_knobs 包含不支持的字段: ${key}`);
+    }
+    const typedKey = key as keyof RuntimeKnobOverride;
+    if (item === null) {
+      result[typedKey] = null;
+      continue;
+    }
+    const bounds = RUNTIME_KNOB_BOUNDS[typedKey];
+    if (typeof item !== "number" || !Number.isSafeInteger(item) || item < bounds.min || item > bounds.max) {
+      const suffix = bounds.note ? `（${bounds.note}）` : "";
+      throw new Error(`config.runtime_knobs.${typedKey} 必须是 ${bounds.min}-${bounds.max} 的整数${suffix}`);
+    }
+    result[typedKey] = item;
+  }
+  return result;
+}
+
 export function parseAgentPack(input: string): AgentPack {
   if (new TextEncoder().encode(input).byteLength > AGENT_PACK_MAX_BYTES) throw new Error("Agent 配置包超过 256 KiB");
   let parsed: unknown;
@@ -155,6 +194,7 @@ export function parseAgentPack(input: string): AgentPack {
   )) {
     throw new Error("config.context_window_tokens 必须是 1024–10000000 的整数或 null");
   }
+  const runtimeKnobs = validateRuntimeKnobs(rawConfig.runtime_knobs);
   const config: RoleConfigInput = {
     agent_cli: agentCli,
     dsh_task_mode: dshTaskMode as RoleConfigInput["dsh_task_mode"],
@@ -170,6 +210,7 @@ export function parseAgentPack(input: string): AgentPack {
     platform_tools: booleanRecord(rawConfig.platform_tools, "config.platform_tools"),
     instructions_markdown: nullableString(rawConfig.instructions_markdown, "config.instructions_markdown", 100_000),
     runtime_image_key: nullableString(rawConfig.runtime_image_key, "config.runtime_image_key"),
+    runtime_knobs: runtimeKnobs,
     config_files: [],
   };
   return {

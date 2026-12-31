@@ -18,7 +18,7 @@ export const attemptId = randomUUID();
 export const projectId = randomUUID();
 const canvasId = randomUUID();
 export const rootId = randomUUID();
-const operations = ["mark_job_done", "request_human", "submit_plan", "submit_hub_decision", "publish_shared_asset", "list_shared_assets"];
+const operations = ["mark_job_done", "request_human", "submit_plan", "submit_hub_decision", "publish_shared_asset", "list_shared_assets", "ack_human_message"];
 const snapshot = {
   name: "audit", role_kind: "role", agent_cli: "pi",
   model: undefined as string | undefined,
@@ -256,8 +256,13 @@ mock.module(new URL("./domains/context/index.js", import.meta.url), { namedExpor
   persistJobRuntimeContext: async () => {},
 } });
 const humanMessages = await import("./domains/canvas/human-messages.js");
+let ackHumanMessageHandler: typeof humanMessages.acknowledgeHumanMessage = humanMessages.acknowledgeHumanMessage;
+export function setAckHumanMessage(handler?: typeof humanMessages.acknowledgeHumanMessage) {
+  ackHumanMessageHandler = handler ?? humanMessages.acknowledgeHumanMessage;
+}
 mock.module(new URL("./domains/canvas/human-messages.js", import.meta.url), { namedExports: { ...humanMessages,
   registerHumanMessageRuntime: async () => async () => {},
+  acknowledgeHumanMessage: (...args: Parameters<typeof humanMessages.acknowledgeHumanMessage>) => ackHumanMessageHandler(...args),
 } });
 const canvasUpdates = await import("./canvas-updates.js");
 mock.module(new URL("./canvas-updates.js", import.meta.url), { namedExports: { ...canvasUpdates,

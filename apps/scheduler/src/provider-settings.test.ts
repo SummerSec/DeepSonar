@@ -482,11 +482,23 @@ test("Pi unavailable model fails at snapshot freeze with provider/model feedback
       settingsConfig: settings,
       defaultModel: null,
     }),
-    /PI_MODEL_UNAVAILABLE: path model.*not-a-model.*grok-4\.6/,
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /PI_MODEL_UNAVAILABLE: path model.*deepsonar\/not-a-model.*未在已声明的模型目录中登记.*grok-4\.6/);
+      assert.doesNotMatch(err.message, /需要目录中的模型 id/);
+      assert.doesNotMatch(err.message, /RoleConfig\.model/);
+      return true;
+    },
   );
   assert.throws(
     () => resolvePiCliModelSelection({ model: "missing-model", settingsConfig: settings }),
-    /PI_MODEL_UNAVAILABLE: path model/,
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /PI_MODEL_UNAVAILABLE: path model.*missing-model.*未在已声明的模型目录中登记.*grok-4\.6/);
+      assert.doesNotMatch(err.message, /需要目录中的模型 id/);
+      assert.doesNotMatch(err.message, /RoleConfig\.model/);
+      return true;
+    },
   );
 });
 
@@ -832,20 +844,23 @@ test("#624 extractInferenceProtocol prefers settings api and rejects unsupported
     extractInferenceProtocol,
     readSettingsWireApi,
   } = await import("./provider-settings.js");
+  const { resolveWireProtocolForJob } = await import("./domains/provider-adapter/unified-gateway.js");
+  const openai = resolveWireProtocolForJob({ provider: "openai", agentCli: "pi" });
+  const anthropic = resolveWireProtocolForJob({ provider: "anthropic", agentCli: "pi" });
   assert.equal(
-    extractInferenceProtocol({ providers: { deepsonar: { api: "openai-responses" } } }, "anthropic"),
+    extractInferenceProtocol({ providers: { deepsonar: { api: "openai-responses" } } }, anthropic),
     "openai-responses",
   );
   assert.equal(
-    extractInferenceProtocol({ providers: { deepsonar: { api: "openai-completions" } } }, "openai"),
+    extractInferenceProtocol({ providers: { deepsonar: { api: "openai-completions" } } }, openai),
     "openai-completions",
   );
-  assert.equal(extractInferenceProtocol({}, "openai"), "openai-responses");
-  assert.equal(extractInferenceProtocol({}, "anthropic"), "anthropic-messages");
+  assert.equal(extractInferenceProtocol({}, openai), "openai-responses");
+  assert.equal(extractInferenceProtocol({}, anthropic), "anthropic-messages");
   assert.equal(extractDeclaredInferenceProtocol({}), null);
   assert.equal(readSettingsWireApi({ providers: { x: { api: "grpc-weird" } } }), "grpc-weird");
   assert.throws(
-    () => extractInferenceProtocol({ providers: { x: { api: "grpc-weird" } } }, "openai"),
+    () => extractInferenceProtocol({ providers: { x: { api: "grpc-weird" } } }, openai),
     /不支持的推理协议：grpc-weird/,
   );
 });

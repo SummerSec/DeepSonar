@@ -652,6 +652,7 @@ test("Dispatcher contract: private preparation permit survives runner handoff an
   assert.ok(run.indexOf('transitionJob(jobId, "running"', provision) < release);
   const cleanup = run.indexOf("await cleanupSharedAssetsForJob({ jobId, attemptId }");
   assert.ok(cleanup > release);
-  assert.match(run.slice(cleanup), /removeForJob\(jobId, sharedAssetsGeneration, assertCurrent, allocationReceipt\)/);
+  assert.match(run.slice(prepare, provision), /shared_assets_allocation_receipt: allocation\?\.allocationReceipt \?\? null/);
+  assert.match(run.slice(cleanup), /removeForJob\(jobId, sharedAssetsGeneration, assertCurrent, allocation\?\.allocationReceipt\)/);
   assert.ok(run.indexOf("await runner.destroy(h)") < run.indexOf("await sharedAssetsPreparation.release()"));
 });

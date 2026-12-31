@@ -894,18 +894,20 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：Job 终态、Lease 过期或人工强制释放必须幂等归还 Broker 租约、把设备置回 idle/相应状态并追加 device_events；释放失败必须可观测且由 Broker TTL/Reaper 兜底。
 - **决策来源**：设备泄漏会阻塞后续任务，外部 Broker 失败不能让数据库永远保持 leased。
-- **实现状态**：as-built；释放和过期各有统一入口与 append-only 事件。
+- **实现状态**：as-built；平台与 Broker 共用租约 ID，回滚与释放校验 Broker 回执。人工释放返回平台释放数和逐 rig 推送结果，详见[设备租约释放](09-interface-specs.md#设备租约释放2033)。
 - **代码入口**：[Device release](../../apps/scheduler/src/domains/device/application.ts)、[device routes](../../apps/scheduler/src/domains/device/routes.ts)、[device schema](../../database/schema.sql)。
-- **验证证据**：`pnpm ci:unit:device-lease`、`pnpm ci:integration:device-lease`、`pnpm ci:unit:job-lifecycle`。
+- **验证证据**：`pnpm ci:unit:device-lease`、`pnpm ci:integration:device-lease`、`pnpm ci:unit:job-lifecycle`、`pnpm ci:unit:authz`、`pnpm ci:unit:web-facts`。
 
 ### FR-ASSET-001 Shared Asset scope 与 CAS
 
 - **规范要求**：shared asset 必须声明 platform/project/finding scope、origin、logical key、版本和 SHA-256 CAS Blob；finding asset 必须与 Finding 同项目，key 必须拒绝绝对路径、`.`/`..`、反斜杠和控制字符。
 - 项目对平台共享文件的访问策略在读取和更新时返回相同类型的修订号，客户端可直接比较保存结果与重读值。
+- 同一平台、项目或 Finding 的活跃目录中，一个逻辑键不得同时用作文件和目录。创建或恢复资产时必须串行核对同一作用域内的同名键和父子路径；不同作用域相互独立。
+- 可恢复归档不授予永久删除权限。巡检、任务重试与删除仅按项目显式授权清理；人工审核保留或仍有活跃作业时不得按周期删除。归档时的调度暂停不阻止计算保留期；活跃画布（含取消归档后）暂停、未完成或终态未知时必须保留工件。手动永久删除必须确认预览项，提交时重新核对项目、版本与保护条件。
 - 消息附件和报告列出的文件只能按原引用复查。先校验项目归属和读取权限，再判断隔离、归档及完整性。隔离覆盖全部版本，禁止通过归档或删除改写其状态。按块校验完整原件，限制并发查阅，提交响应前再次核对隔离状态。
 - **决策来源**：资产可能是 PoC、证书、二进制或报告附件，需内容寻址和项目/Finding 隔离。
-- **实现状态**：as-built；数据库 trigger、key/MIME/size 校验共同约束 scope。#1649 在用户查阅时核对历史引用、版本及完整字节。普通目录和通用读取只接受活跃资产。
-- **代码入口**：[Shared asset application](../../apps/scheduler/src/domains/shared-assets/application.ts)、[shared asset schema](../../database/schema.sql)、[BlobStore](../../apps/scheduler/src/blob-store)、[查阅路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)。
+- **实现状态**：as-built；数据库 trigger、key/MIME/size 校验共同约束 scope。#1649 在用户查阅时核对历史引用、版本及完整字节。目录区分活跃和归档，通用读取只接受活跃资产。
+- **代码入口**：[共享资产](../../apps/scheduler/src/domains/shared-assets/application.ts)、[创建与恢复守卫](../../apps/scheduler/src/domains/shared-assets/activation.ts)、[shared asset schema](../../database/schema.sql)、[BlobStore](../../apps/scheduler/src/blob-store)、[查阅路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)。
 - **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:web-facts`。
 
 ### FR-ASSET-002 Agent 发布必须持有有效 Lease
@@ -913,12 +915,13 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **规范要求**：Agent origin 的 Asset 版本只能由仍处于 running、持有效 lease、拥有 sandbox 的 Job 发布；Job 终态或 Lease 过期后的迟到发布必须拒绝，不得覆盖 immutable key。
 - **决策来源**：迟到回调可能来自已取消沙箱，必须阻止越过终态的写入。
 - **实现状态**：as-built；应用锁和数据库 trigger 双重检查。
-- **代码入口**：[Shared asset publish guard](../../apps/scheduler/src/domains/shared-assets/application.ts)、[schema trigger](../../database/schema.sql)、[shared asset tests](../../apps/scheduler/src/shared-assets.test.ts)。
+- **代码入口**：[发布守卫](../../apps/scheduler/src/domains/shared-assets/activation.ts)、[schema trigger](../../database/schema.sql)、[shared asset tests](../../apps/scheduler/src/shared-assets.test.ts)。
 - **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:job-lifecycle`。
 
 ### FR-ASSET-003 Job 资产选择和只读挂载冻结
 
 - **规范要求**：Job 必须按 project/Finding scope 解析当前 asset versions，计算 selection revision，记录 `job_shared_asset_versions` 并将候选边界、有效分类与隔离策略冻结到快照（严格剥离 `blob_uri`）；进行中 Job 不得因后续资产版本或分类变化而漂移。默认不再全量预挂载原件，仅对必需初始交付项物化，其余候选经受控 `request_shared_asset` 实时复核权限、完整性、租约与额度后原子硬链接发布至受管卷 `published/` 只读子树（同卷根兄弟目录 `staging/` / `host-meta/` 绝不对来宾可见），交付状态记入 `job_attempt_effects`（`effect_kind='shared_asset_deliver'`，`replay_policy='never'`）；`effect_pending`/`unknown` 严禁自动重放。`role_kind === "hub"` 严格保持 `catalog_readonly`（仅查目录元数据、不向 hub 沙箱挂载或补取原件，显式 `shared_asset_inputs` 冻结于画布并透传交付给实际执行 worker `role_kind === "role"`）；`verify_finding`（`independent_review`）继续严禁 `request_shared_asset` 与全量预挂载，隔离 maker 创建及无法证明独立性的 Agent 来源，仅对经独立性核准的客观复核归档显式标记 `initial_delivery: true` 并经 `published/` 子树只读挂载；`knowledge_isolated` / `trial_arm_asset_free` / `system_asset_free` 严格清空候选、提示词与共享资产工具权限；报告作业仅纳入本画布/Finding 显式关联来源且无运行中补取权。`mark_job_done.report_citations` 仅接纳本 Attempt 已确认交付的原件；作业清单随后变化不得改写消息或报告已固定的引用。
+- CAS 卷按内容复用，不得签发每作业卷回执或以每作业卷不存在推断未交付。准备租约与挂载均阻止回收，空闲从确认无挂载开始计算。
 - **决策来源**：执行需要稳定材料，资产更新应影响下一次 Job 而不是当前快照；按需只读发布避免全量预挂载放大 I/O 与暴露面（[ADR-0033](adr/0033-shared-asset-on-demand-delivery.md)）。
 - **实现状态**：mount path 固定在 `/workspace/.deepsonar/shared/` 且 Docker 与 Kubernetes 双运行时均强制仅挂载 `published/` 只读子树并删除旧全量预挂载分支；全部作业创建与重跑路径已统一接入 [job-selection.ts](../../apps/scheduler/src/domains/shared-assets/job-selection.ts) 与 [on-demand-delivery.ts](../../apps/scheduler/src/domains/shared-assets/on-demand-delivery.ts)，冻结 `classification`、`classification_revision`、`initial_delivery`、`delivery_mode`、`shared_assets_isolation_mode`、`shared_assets_policy` 与升级后的 `shared_assets_revision` 并严格剥离 `blob_uri`；仅 `initial_delivery=true` 条目进入启动期只读卷与工作区静态目录副本，候选全集不灌入提示词；#1817 已落地非消费隔离角色零盲挂与普通 Worker 有界预绑定（上限见 `DEFAULT_WORKER_JOB_ASSET_VERSION_BIND_LIMIT`），按需交付确认后再补记绑定，且删除路径补查作业冻结快照防误删历史资产；历史旧快照保持不可变只读事实；#871 生命周期锁与代际隔离已扩展至 Kubernetes PVC。
 - **代码入口**：[Asset selection](../../apps/scheduler/src/domains/shared-assets/application.ts)、[Job selection & isolation](../../apps/scheduler/src/domains/shared-assets/job-selection.ts)、[Selection policy](../../apps/scheduler/src/domains/shared-assets/selection-policy.ts)、[按需交付与对账](../../apps/scheduler/src/domains/shared-assets/on-demand-delivery.ts)、[按需卷原语](../../packages/runtime-sandbox/src/shared-assets-on-demand-volume.ts)、[Docker 卷管理器](../../packages/runtime-sandbox/src/shared-assets-volume.ts)、[Kubernetes 卷管理器](../../packages/runtime-sandbox/src/kubernetes-shared-assets-volume.ts)、[生命周期锁](../../apps/scheduler/src/shared-asset-lifecycle.ts)、[资产专题](../SHARED_ASSET_BLOB_STORE.md#跨-attempt-共享卷生命周期871)。
@@ -1210,6 +1213,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **规范要求**：系统必须以 OpenAPI 描述管理面 HTTP 路由和 scope，以 Job-scoped OpenAPI/HTTP Control API 描述 Agent operation，并以一次性 ticket 建立 WebSocket/terminal 流；接口 surface、scope 和内部例外必须与注册路由一致。
 - **决策来源**：不同调用者需要不同认证、契约和补读语义，不能用一个模糊 API 面覆盖。
 - **实现状态**：as-built；路由注册与 OpenAPI 有 characterization gate。
+- **角色配置（#2041）**：工作台首次创建项目覆盖时要求目标记录不存在，保存已有配置时绑定草稿所读配置 ID 和版本。知悉保留草稿与对比，恢复内置默认只重置提示词层。后续保存以本次写入的事务快照为准。保存、知悉、重置或移除项目覆盖遇到写入权限拒绝时重新核对读权。移除时若覆盖已不存在，重新读取项目配置。后台刷新不清除保存失败提示。并发变更或仅丧失写权限时保留草稿；确认读权限失效时清空私有内容。
 - **代码入口**：[OpenAPI](../../apps/scheduler/src/openapi.ts)、[route surface manifest](../../apps/scheduler/src/route-surface.manifest.ts)、[platform API routes](../../apps/scheduler/src/domains/platform-api/routes.ts)。
 - **验证证据**：`pnpm ci:unit:authz`、`pnpm ci:unit:scheduler-characterization`、`pnpm ci:smoke:control-api`。
 
@@ -1343,9 +1347,9 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：`database/schema.sql` 必须是唯一 schema 基线且与 `SCHEMA_VERSION` 同步；改表必须修改基线、bump 版本并重建/验证，不得添加启动时增量 ALTER 链或按旧版本隐式迁移。
 - **决策来源**：稳定列、外键、唯一约束和权限骨架需要可审计的单一来源。
-- **实现状态**：as-built（单一基线纪律）；受控维护升级在排空轮询到期后拒绝迟到的成功结果，保留原有暂停和续做流程（#1905）。已新增只读计划、身份隔离与候选重建模块，宿主与受管 SSH 已接线，最终 schema 61 → 62 组合镜像的隔离演练已有通过记录，具体范围见下述验证证据。维护授权不允许清除未审批配置或回滚激活后的合法写入；计划绑定源/目标 DDL 指纹，源库冻结保全，见 [ADR 0008](adr/0008-maintenance-candidate-upgrade.md)。
+- **实现状态**：as-built（单一基线纪律）；#2063 由数据库约束 Job 的项目归属、节点和边的画布归属。受控维护升级在排空轮询到期后拒绝迟到的成功结果，保留原有暂停和续做流程（#1905）。已新增只读计划、身份隔离与候选重建模块，宿主与受管 SSH 已接线，最终 schema 61 → 62 组合镜像的隔离演练已有通过记录，具体范围见下述验证证据。维护授权不允许清除未审批配置或回滚激活后的合法写入；计划绑定源/目标 DDL 指纹，源库冻结保全，见 [ADR 0008](adr/0008-maintenance-candidate-upgrade.md)。
 - **代码入口**：[schema version](../../apps/scheduler/src/schema-version.ts)、[schema rebuild](../../apps/scheduler/src/schema-rebuild.ts)、[有效 ACL 保全](../../apps/scheduler/src/schema-rebuild-acl.ts)、[database baseline](../../database/schema.sql)、[维护升级状态机](../../deploy/platform-upgrade-maintenance.mjs)、[候选库管理](../../deploy/platform-upgrade-candidate.mjs)、[只读计划](../../apps/scheduler/src/platform-upgrade-schema-plan.ts)。
-- **验证证据**：`pnpm ci:unit:migrations`、`pnpm ci:unit:docs-freshness`、`pnpm db:rebuild -- --plan`；#1002 P2-13 [隔离授权回归](../../apps/scheduler/src/schema-rebuild-acl-fixture.ts)覆盖 schema/default/对象与列级 ACL、grant option、运行时 identity/serial 写入和越权拒绝，以及独立受限连接在基线发布前后无法安装历史表触发器、无持久 DDL/后续写入泄露、提交前失败回滚新对象和后续回填失败仍拒绝私有列读取，不改变角色身份。
+- **验证证据**：#2063 [归属外键](../../apps/scheduler/src/canvas-ownership.integration.test.ts)（`pnpm ci:integration:canvas-ownership`）与[任务清理事务](../../apps/scheduler/src/task-retry-hub-snapshot.integration.test.ts)（`pnpm ci:integration:recovery`）；`pnpm ci:unit:migrations`、`pnpm ci:unit:docs-freshness`、`pnpm db:rebuild -- --plan`；#1002 P2-13 [隔离授权回归](../../apps/scheduler/src/schema-rebuild-acl-fixture.ts)覆盖 schema/default/对象与列级 ACL、grant option、运行时 identity/serial 写入和越权拒绝，以及独立受限连接在基线发布前后无法安装历史表触发器、无持久 DDL/后续写入泄露、提交前失败回滚新对象和后续回填失败仍拒绝私有列读取，不改变角色身份。
 
   既有[维护故障注入](../../deploy/platform-upgrade-maintenance.test.mjs) 与 [候选库实测](../../apps/scheduler/src/platform-upgrade-schema-integration.test.ts) 已有隔离证据，schema 61 → 62 的 16 项 Compose 场景及独立知识后台停写场景已通过并清理，包含单机、多节点、回滚恢复、中断续做及排空阻断。
 

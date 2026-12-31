@@ -193,6 +193,7 @@ export async function settleFailedInitialSharedAssetsPreparation(input: {
   attemptId: string;
   volumeGeneration: string;
   allocationReceipt?: string;
+  casPreparation: boolean;
   items: ReadonlyArray<{ asset: SharedAssetSelection; relativePath: string; effectId: string }>;
   copyStarted: boolean;
   prepareError: unknown;
@@ -217,7 +218,8 @@ export async function settleFailedInitialSharedAssetsPreparation(input: {
         }
       : undefined
   );
-  const outcome = await resolveInitialPrepareFailureOutcome({
+  // CAS 可直接复用已有内容，没有复制标记也不能证明未交付。
+  const outcome = input.casPreparation ? "unknown" : await resolveInitialPrepareFailureOutcome({
     copyStarted: input.copyStarted,
     prepareError: input.prepareError,
     confirmVolumeAbsent,

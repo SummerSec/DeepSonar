@@ -4,7 +4,7 @@ import { RotateCw, Target } from "kubai-icons-react";
 import { memo, useId, useState } from "react";
 import { AssetReadError, AssetUnavailableError, type SharedAsset } from "../api";
 import {
-  artifactRoleLabels, classificationSourceLabels, facetText, formatBytes, usageStatusLabel,
+  artifactRoleLabels, classificationSourceLabels, facetText, formatBytes, usageStatusLabel, retentionHoldReasonLabels,
 } from "../shared-asset-display";
 import { formatDate } from "../ui";
 
@@ -28,8 +28,13 @@ const FileSummary = memo(function FileSummary({ asset, archivedView = false }: {
   const labels = [roleLabel, ...categoryLabels, sourceLabel, ...tagLabels, heatLabel].filter(Boolean).join(" · ");
   const usage = asset.usage;
   const retention = asset.retention;
+  const purge = retention?.action === "purge";
+  const purgeLine = purge
+    ? [retention.expires_at ? `预计永久删除 ${formatDate(retention.expires_at)}` : "暂不删除",
+      ...retention.hold_reasons.map(reason => retentionHoldReasonLabels[reason])].join(" · ")
+    : "";
   const usageLine = archivedView
-    ? (asset.archived_at ? `归档于 ${formatDate(asset.archived_at)}` : "已归档")
+    ? [asset.archived_at ? `归档于 ${formatDate(asset.archived_at)}` : "已归档", purgeLine].filter(Boolean).join(" · ")
     : usage
       ? [
           usageStatusLabel(usage),
@@ -38,7 +43,7 @@ const FileSummary = memo(function FileSummary({ asset, archivedView = false }: {
             : usage.last_accessed_at
               ? `最后访问 ${formatDate(usage.last_accessed_at)}`
               : "",
-          retention?.enabled && retention.expires_at ? `预计归档 ${formatDate(retention.expires_at)}` : "",
+          purge ? purgeLine : retention?.enabled && retention.expires_at ? `预计归档 ${formatDate(retention.expires_at)}` : "",
         ].filter(Boolean).join(" · ")
       : "";
   return <>
@@ -77,6 +82,7 @@ export function AssetRows({
   onUseInTask,
   onPromote,
   onRestore,
+  onReviewHold,
 }: {
   assets: SharedAsset[];
   rowError?: { id: string; content: React.ReactNode; below?: boolean };
@@ -95,6 +101,7 @@ export function AssetRows({
   onUseInTask?: (asset: SharedAsset) => void;
   onPromote?: (asset: SharedAsset) => void;
   onRestore?: (asset: SharedAsset) => void;
+  onReviewHold?: (asset: SharedAsset) => void;
 }) {
   const [downloading, setDownloading] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<{ versionId: string; error: AssetReadError } | null>(null);
@@ -162,6 +169,12 @@ export function AssetRows({
               )}
               <div className="flex flex-wrap items-center gap-1">
                 {!issue?.below && issue?.content}
+                {writable && onReviewHold && asset.scope_type === "project" && !confirming && (
+                  <button type="button" disabled={busy} className="ds-chip-btn min-h-11 px-2.5 text-[12px]"
+                    onClick={() => onReviewHold(asset)} aria-pressed={Boolean(asset.review_hold)}>
+                    {asset.review_hold ? "解除保留" : "审核保留"}
+                  </button>
+                )}
                 {archivedView ? (
                   writable && onRestore ? (
                     <button
@@ -247,7 +260,7 @@ export function AssetRows({
                   >
                     {downloading === asset.id ? <span role="status">下载中…</span> : rowIcons.download}
                   </button>
-                  {writable && onRequestDelete && (
+                  {writable && !asset.review_hold && onRequestDelete && (
                     <button
                       type="button"
                       disabled={stale}

@@ -80,9 +80,11 @@ export interface RoleWorkbenchProps {
   sourceDetails: Record<string, SkillSourceDetail>;
   loadError?: string | null;
   busy: boolean;
+  removing?: boolean;
   saved: boolean;
-  failed: boolean;
-  onSaveConfig: (roleId: string, body: RoleConfigInput) => void;
+  readRevoked?: boolean;
+  removedConfigId?: string | null;
+  onSaveConfig: (roleId: string, body: RoleConfigInput) => Promise<RoleConfigView | undefined>;
   onInstructionsSynced?: () => void;
   onRemoveProjectConfig?: (roleId: string) => void;
   onCreateRole?: (body: { name: string; title: string; description: string }) => Promise<void>;
@@ -119,8 +121,10 @@ export function RoleWorkbench({
   sourceDetails,
   loadError = null,
   busy,
+  removing = false,
   saved,
-  failed,
+  readRevoked = false,
+  removedConfigId,
   onSaveConfig,
   onInstructionsSynced,
   onRemoveProjectConfig,
@@ -214,10 +218,12 @@ export function RoleWorkbench({
     return sortedRoles.filter((r) => `${r.name} ${r.title} ${r.description}`.toLowerCase().includes(needle));
   }, [sortedRoles, roleQuery]);
 
+  const scopeConfigs = projectId ? projConfigs : globalConfigs;
+  const configListRevision = useMemo(() => Symbol(), [scopeConfigs]);
   const globalConfigOf = (roleId: string): RoleConfigView | null =>
     globalConfigs.find((c) => c.role_id === roleId) ?? null;
   const projConfigOf = (roleId: string): ProjectRoleConfigEntry | null =>
-    projConfigs.find((c) => c.role_id === roleId) ?? null;
+    projConfigs.find((c) => c.role_id === roleId && (!c.project_config || c.project_config.project_id === projectId)) ?? null;
   const effectiveConfigOf = (roleId: string): RoleConfigView | null => {
     if (projectId) return projConfigOf(roleId)?.project_config ?? globalConfigOf(roleId);
     return globalConfigOf(roleId);
@@ -227,6 +233,14 @@ export function RoleWorkbench({
     () => sortedRoles.find((r) => r.id === selectedRoleId) ?? null,
     [sortedRoles, selectedRoleId],
   );
+
+  useEffect(() => {
+    if (readRevoked) {
+      setPendingAction(null);
+      setEditorDirty(false);
+      setDirtyCount(0);
+    }
+  }, [readRevoked]);
 
   const guardUnsaved = (action: () => void) => {
     if (editorDirty && view === "roles") {
@@ -531,23 +545,19 @@ export function RoleWorkbench({
             {selectedRole ? (
               <div className="rw-detail-inner">
                 <RoleConfigEditor
-                  key={`${projectId ?? "global"}:${selectedRole.id}:${effectiveConfigOf(selectedRole.id)?.version ?? 0}`}
+                  key={`${projectId ?? "global"}:${selectedRole.id}`}
                   title={`${selectedRole.title || selectedRole.name} · ${selectedRole.name}`}
                   roleName={selectedRole.name}
                   roleKind={selectedRole.kind}
                   isBuiltin={selectedRole.builtin}
-                  isNewProjectOverride={Boolean(projectId && !projConfigOf(selectedRole.id)?.project_config)}
                   globalEffectiveInstructions={
                     globalConfigOf(selectedRole.id)?.effective_instructions_markdown
                     ?? globalConfigOf(selectedRole.id)?.builtin_instructions_markdown
                     ?? null
                   }
                   projectId={projectId ?? undefined}
-                  initial={
-                    projectId
-                      ? projConfigOf(selectedRole.id)?.project_config ?? globalConfigOf(selectedRole.id)
-                      : globalConfigOf(selectedRole.id)
-                  }
+                  initial={effectiveConfigOf(selectedRole.id)}
+                  configListRevision={configListRevision}
                   credentials={
                     projectId
                       ? credentials.filter((c) => c.project_id === null || c.project_id === projectId)
@@ -556,8 +566,10 @@ export function RoleWorkbench({
                   sources={sources}
                   sourceDetails={sourceDetails}
                   busy={busy}
+                  removing={removing}
                   saved={saved}
-                  failed={failed}
+                  readRevoked={readRevoked}
+                  removedConfigId={removedConfigId}
                   activeSection={editorSection}
                   onSectionChange={setEditorSection}
                   onDirtyChange={(dirty, count) => {
@@ -585,11 +597,12 @@ export function RoleWorkbench({
                       {projectId && projConfigOf(selectedRole.id)?.project_config_id && onRemoveProjectConfig && (
                         <button
                           type="button"
+                          disabled={busy || removing}
                           onClick={() => onRemoveProjectConfig(selectedRole.id)}
                           className="rw-btn-danger-ghost"
                         >
                           <Trash size={13} trigger="auto" />
-                          <span>移除覆盖</span>
+                          <span>{removing ? "移除中…" : "移除覆盖"}</span>
                         </button>
                       )}
                     </div>

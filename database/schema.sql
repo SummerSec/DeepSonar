@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 120);
+INSERT INTO schema_meta (id, version) VALUES ('global', 122);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -129,7 +129,7 @@ $$ LANGUAGE plpgsql IMMUTABLE;
 CREATE TABLE jobs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   project_id uuid NOT NULL REFERENCES projects(id),
-  canvas_id text REFERENCES canvases(id),
+  canvas_id text,
   parent_job_id uuid REFERENCES jobs(id),
   budget_owner_job_id uuid REFERENCES jobs(id),
   budget_execution_job_id uuid,
@@ -156,6 +156,8 @@ CREATE TABLE jobs (
   execution_deadline_at timestamptz,
   finished_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT jobs_canvas_id_id_uniq UNIQUE (canvas_id, id),
+  CONSTRAINT jobs_project_canvas_fk FOREIGN KEY (project_id, canvas_id) REFERENCES canvases(project_id, id),
   CONSTRAINT jobs_status_check CHECK (
     status IN (
       'pending', 'claimed', 'provisioning', 'running', 'waiting_human',
@@ -177,6 +179,9 @@ CREATE INDEX jobs_pending_idx ON jobs (status, priority DESC, created_at)
   WHERE status = 'pending';
 CREATE INDEX jobs_lease_idx ON jobs (lease_expires_at) WHERE status = 'running';
 CREATE INDEX jobs_canvas_idx ON jobs (canvas_id);
+-- 逐对象复核冻结引用，只索引清单，不索引整份作业快照。
+CREATE INDEX jobs_skill_manifest_gc_idx ON jobs USING gin ((agent_snapshot_json #> '{job_skill_catalog,sources}') jsonb_path_ops);
+CREATE INDEX jobs_knowledge_entries_gc_idx ON jobs USING gin ((agent_snapshot_json #> '{project_knowledge_catalog,entries}') jsonb_path_ops);
 ALTER TABLE jobs ADD CONSTRAINT jobs_budget_execution_fk FOREIGN KEY (budget_execution_job_id) REFERENCES jobs(id);
 CREATE INDEX jobs_budget_owner_idx ON jobs (budget_owner_job_id);
 -- 同一 Finding 同时最多一个活跃 Verify Job（多轮验证业务轮次与 Job 重试分离）
@@ -559,6 +564,8 @@ CREATE TABLE project_finding_features (
 );
 CREATE INDEX project_finding_features_project ON project_finding_features(project_id, generation, finding_id);
 CREATE UNIQUE INDEX findings_project_scan_idx ON findings(project_id, id);
+ALTER TABLE jobs ADD CONSTRAINT jobs_project_finding_fk
+  FOREIGN KEY (project_id, finding_id) REFERENCES findings(project_id, id);
 -- 重复处置目标同 project 由复合外键保证，避免只在路由层校验（#1206 R4）
 ALTER TABLE findings ADD CONSTRAINT findings_duplicate_of_same_project_fk
   FOREIGN KEY (project_id, duplicate_of) REFERENCES findings(project_id, id);
@@ -1152,12 +1159,19 @@ CREATE INDEX finding_research_cluster_idx
 CREATE INDEX finding_research_project_canonical_idx
   ON finding_research (project_id, is_canonical);
 
+-- 首次确认无挂载的时间；新准备租约和挂载观测会清空该记录。
+CREATE TABLE shared_asset_cas_idle (
+  volume_name text PRIMARY KEY,
+  idle_since timestamptz NOT NULL
+);
+
 CREATE TABLE shared_asset_blobs (
   content_sha256 text PRIMARY KEY,
   bytes bigint NOT NULL,
   content_type text NOT NULL,
   blob_uri text NOT NULL UNIQUE,
   created_at timestamptz NOT NULL DEFAULT now(),
+  gc_pending boolean NOT NULL DEFAULT false,
   CONSTRAINT shared_asset_blobs_sha_check CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
   CONSTRAINT shared_asset_blobs_bytes_check CHECK (bytes >= 0)
 );
@@ -1171,6 +1185,7 @@ CREATE TABLE shared_asset_uploads (
   expires_at timestamptz NOT NULL DEFAULT (clock_timestamp() + interval '15 minutes')
 );
 CREATE INDEX shared_asset_uploads_scope_idx ON shared_asset_uploads (quota_scope);
+CREATE INDEX shared_asset_uploads_blob_idx ON shared_asset_uploads (content_sha256);
 CREATE INDEX shared_asset_uploads_expiry_idx ON shared_asset_uploads (expires_at, id);
 
 CREATE TABLE shared_assets (
@@ -1184,6 +1199,7 @@ CREATE TABLE shared_assets (
   labels_json jsonb NOT NULL DEFAULT '{}',
   lifecycle text NOT NULL DEFAULT 'project_reusable',
   source_canvas_id text REFERENCES canvases(id) ON DELETE SET NULL,
+  review_hold boolean NOT NULL DEFAULT false,
   artifact_role text NOT NULL DEFAULT 'other',
   domain_tags_json jsonb NOT NULL DEFAULT '[]',
   status text NOT NULL DEFAULT 'active',
@@ -1346,8 +1362,9 @@ CREATE TRIGGER shared_asset_agent_publish_guard_trigger
 CREATE TABLE shared_asset_project_policies (
   project_id uuid PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
   platform_enabled boolean NOT NULL DEFAULT false,
-  -- 共享资产保留与两段式自动清理策略（#1807 / #2014）：默认开启 90 天不活跃归档、30 天归档宽限后物理删除、7 天任务交接产物清理。
+  -- 默认仅自动归档。归档资产和画布工件的永久删除须另行授权（#2147）。
   retention_enabled boolean NOT NULL DEFAULT true,
+  purge_enabled boolean NOT NULL DEFAULT false CHECK (NOT purge_enabled OR retention_enabled),
   retention_days integer DEFAULT 90 CHECK (retention_days IS NULL OR (retention_days >= 1 AND retention_days <= 3650)),
   canvas_artifact_retention_days integer NOT NULL DEFAULT 7 CHECK (canvas_artifact_retention_days >= 1 AND canvas_artifact_retention_days <= 365),
   archived_purge_days integer NOT NULL DEFAULT 30 CHECK (archived_purge_days >= 1 AND archived_purge_days <= 3650),
@@ -1538,8 +1555,8 @@ CREATE INDEX job_workspace_snapshots_snapshot_idx
 
 CREATE TABLE canvas_nodes (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  canvas_id text NOT NULL,
-  job_id uuid REFERENCES jobs(id),
+  canvas_id text NOT NULL REFERENCES canvases(id),
+  job_id uuid,
   node_type text NOT NULL,
   title text NOT NULL,
   body_json jsonb NOT NULL DEFAULT '{}',
@@ -1551,6 +1568,8 @@ CREATE TABLE canvas_nodes (
   verification_status text,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT canvas_nodes_canvas_id_id_uniq UNIQUE (canvas_id, id),
+  CONSTRAINT canvas_nodes_canvas_job_fk FOREIGN KEY (canvas_id, job_id) REFERENCES jobs(canvas_id, id),
   CONSTRAINT canvas_nodes_verification_status_check CHECK (
     verification_status IS NULL
     OR verification_status IN ('unverified','verifying','verified','rejected','needs_human')
@@ -1655,11 +1674,13 @@ CREATE INDEX job_continuations_root_idx ON job_continuations(budget_owner_job_id
 
 CREATE TABLE canvas_edges (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  canvas_id text NOT NULL,
-  from_node_id uuid NOT NULL REFERENCES canvas_nodes(id),
-  to_node_id uuid NOT NULL REFERENCES canvas_nodes(id),
+  canvas_id text NOT NULL REFERENCES canvases(id),
+  from_node_id uuid NOT NULL,
+  to_node_id uuid NOT NULL,
   edge_type text NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now()
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT canvas_edges_canvas_from_node_fk FOREIGN KEY (canvas_id, from_node_id) REFERENCES canvas_nodes(canvas_id, id),
+  CONSTRAINT canvas_edges_canvas_to_node_fk FOREIGN KEY (canvas_id, to_node_id) REFERENCES canvas_nodes(canvas_id, id)
 );
 CREATE INDEX canvas_edges_canvas_idx ON canvas_edges (canvas_id);
 CREATE INDEX canvas_edges_from_node_idx ON canvas_edges (from_node_id);
@@ -1755,6 +1776,8 @@ CREATE TABLE skill_sources (
   CONSTRAINT skill_sources_trust_check
     CHECK (trust_status IN ('quarantined', 'trusted', 'disabled'))
 );
+CREATE INDEX skill_sources_catalog_blob_idx ON skill_sources (catalog_snapshot_hash);
+CREATE INDEX skill_sources_candidate_blob_idx ON skill_sources (candidate_hash);
 
 CREATE TABLE agent_roles (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2702,21 +2725,6 @@ BEGIN
   END;
 
   IF TG_OP = 'UPDATE' AND old_canvas_id IS DISTINCT FROM new_canvas_id THEN
-    -- A caller may already hold either canvas lock before this trigger runs.
-    -- Lexical ordering alone cannot prevent a cycle in that case, so acquire
-    -- the second lock with NOWAIT and let the caller retry on 55P03 instead of
-    -- waiting for PostgreSQL's deadlock detector (40P01).
-    -- deepsonar_canvas_append_change only updates non-key columns
-    -- (change_revision/change_floor_revision), so FOR NO KEY UPDATE preserves
-    -- strict writer serialization while staying compatible with FOR KEY SHARE
-    -- readers/FK locks (e.g. forwardCanvasEvent).
-    IF old_canvas_id < new_canvas_id THEN
-      PERFORM 1 FROM canvases WHERE id = old_canvas_id FOR NO KEY UPDATE NOWAIT;
-      PERFORM 1 FROM canvases WHERE id = new_canvas_id FOR NO KEY UPDATE NOWAIT;
-    ELSE
-      PERFORM 1 FROM canvases WHERE id = new_canvas_id FOR NO KEY UPDATE NOWAIT;
-      PERFORM 1 FROM canvases WHERE id = old_canvas_id FOR NO KEY UPDATE NOWAIT;
-    END IF;
     PERFORM deepsonar_canvas_append_change(old_canvas_id, entity_type, old_entity_id, 'delete', old_projection);
     PERFORM deepsonar_canvas_append_change(new_canvas_id, entity_type, new_entity_id, 'upsert', new_projection);
     RETURN NEW;
@@ -2743,6 +2751,20 @@ BEGIN
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
+
+-- 跨画布移动必须先于外键的 KEY SHARE 检查拿锁，否则两个已各锁一张画布的事务会互等。
+CREATE OR REPLACE FUNCTION deepsonar_lock_canvas_move() RETURNS trigger AS $$
+BEGIN
+  PERFORM 1 FROM canvases WHERE id IN (OLD.canvas_id, NEW.canvas_id)
+    ORDER BY id FOR NO KEY UPDATE NOWAIT;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER canvas_nodes_lock_move BEFORE UPDATE OF canvas_id ON canvas_nodes
+  FOR EACH ROW WHEN (OLD.canvas_id IS DISTINCT FROM NEW.canvas_id) EXECUTE FUNCTION deepsonar_lock_canvas_move();
+CREATE TRIGGER canvas_edges_lock_move BEFORE UPDATE OF canvas_id ON canvas_edges
+  FOR EACH ROW WHEN (OLD.canvas_id IS DISTINCT FROM NEW.canvas_id) EXECUTE FUNCTION deepsonar_lock_canvas_move();
 
 CREATE TRIGGER canvas_nodes_revision_change
   AFTER INSERT OR UPDATE OR DELETE ON canvas_nodes
@@ -3140,6 +3162,7 @@ CREATE TABLE project_knowledge_work (
 );
 CREATE UNIQUE INDEX project_knowledge_work_one_running ON project_knowledge_work(project_id) WHERE state = 'running';
 CREATE INDEX project_knowledge_work_pending ON project_knowledge_work(next_attempt_at) WHERE state = 'pending';
+CREATE INDEX project_knowledge_work_blob_idx ON project_knowledge_work USING gin (input_manifest_json jsonb_path_ops);
 
 CREATE TABLE project_knowledge_items (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -3187,6 +3210,7 @@ CREATE TABLE project_knowledge_versions (
   CHECK ((created_by_type = 'human') = (created_by IS NOT NULL)),
   FOREIGN KEY (project_id,item_id) REFERENCES project_knowledge_items(project_id,id)
 );
+CREATE INDEX project_knowledge_versions_blob_idx ON project_knowledge_versions (content_sha256);
 CREATE INDEX project_knowledge_versions_project_item_ver_idx
   ON project_knowledge_versions (project_id, item_id, version DESC);
 CREATE INDEX project_knowledge_versions_creator_job_idx
@@ -3246,6 +3270,7 @@ CREATE TABLE project_knowledge_job_assignments (
   CHECK ((stage = 'trial') = (case_id IS NOT NULL AND arm IS NOT NULL))
 );
 CREATE UNIQUE INDEX project_knowledge_one_assignment_trial ON project_knowledge_job_assignments(proposal_id,case_id,arm) WHERE stage='trial';
+CREATE INDEX project_knowledge_assignments_blob_idx ON project_knowledge_job_assignments USING gin (input_manifest_json jsonb_path_ops);
 CREATE TABLE project_knowledge_evaluations (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   project_id uuid NOT NULL,
@@ -3282,6 +3307,8 @@ CREATE TABLE project_knowledge_receipts (
   settled_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE(project_id,id), UNIQUE(job_id,idempotency_key)
 );
+CREATE INDEX project_knowledge_receipts_blob_idx ON project_knowledge_receipts ((result_json->>'blob_hash'))
+  WHERE operation = 'submit_task_knowledge_suggestion' AND result_json->>'result' = 'suggestions';
 CREATE TRIGGER project_knowledge_receipts_immutable BEFORE UPDATE OR DELETE ON project_knowledge_receipts
   FOR EACH ROW EXECUTE FUNCTION deepsonar_knowledge_append_only();
 CREATE TABLE project_knowledge_grants (

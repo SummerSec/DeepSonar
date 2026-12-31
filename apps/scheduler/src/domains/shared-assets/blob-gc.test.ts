@@ -32,27 +32,8 @@ function createFakeBlobDb(options: {
   const assignmentManifests = options.assignmentManifests ?? [];
   const jobSnapshots = options.jobSnapshots ?? [];
 
-  const SHA_RE = /^[a-f0-9]{64}$/;
-  const isReferenced = (hash: string): boolean => {
-    if (sharedAssetVersions.includes(hash)) return true;
-    if (sharedAssetUploads.includes(hash)) return true;
-    if (knowledgeVersions.includes(hash)) return true;
-    if (skillSources.some((s) => s.catalog_snapshot_hash === hash || s.candidate_hash === hash)) return true;
-    if (knowledgeReceipts.some((r) => r.blob_hash === hash)) return true;
-    if (workManifests.some((w) => !Array.isArray(w.input_manifest_json) || w.input_manifest_json.some((e: { blob_hash?: unknown }) => e?.blob_hash === hash))) return true;
-    if (assignmentManifests.some((a) => !Array.isArray(a.input_manifest_json) || a.input_manifest_json.some((e: { blob_hash?: unknown }) => e?.blob_hash === hash))) return true;
-    return jobSnapshots.some((j) => {
-      const snap = j.agent_snapshot_json as {
-        job_skill_catalog?: { sources?: Array<{ manifest_hash?: string | null }> };
-        project_knowledge_catalog?: { entries?: Array<{ hash?: string }> };
-      } | null;
-      return Boolean(
-        snap?.job_skill_catalog?.sources?.some((s) => s.manifest_hash === hash)
-        || snap?.project_knowledge_catalog?.entries?.some((e) => e.hash === hash),
-      );
-    });
-  };
-
+  const pending = new Set<string>();
+  const checks: string[] = [];
   const makeExecutor = (workingBlobs: typeof blobs) => {
     const exec = async (strings: TemplateStringsArray, ...values: unknown[]): Promise<Array<Record<string, unknown>>> => {
       const text = strings.join("?").replace(/\s+/g, " ").trim();
@@ -77,12 +58,6 @@ function createFakeBlobDb(options: {
       }
       if (text === "SELECT input_manifest_json FROM project_knowledge_work") return workManifests;
       if (text === "SELECT input_manifest_json FROM project_knowledge_job_assignments") return assignmentManifests;
-      if (text.includes("FROM project_knowledge_work WHERE jsonb_typeof")) {
-        return workManifests.filter((w) => !Array.isArray(w.input_manifest_json));
-      }
-      if (text.includes("FROM project_knowledge_job_assignments WHERE jsonb_typeof")) {
-        return assignmentManifests.filter((a) => !Array.isArray(a.input_manifest_json));
-      }
       if (text.startsWith("SELECT agent_snapshot_json FROM jobs")) return jobSnapshots;
       if (text.startsWith("SELECT content_sha256 FROM shared_asset_blobs")) {
         return workingBlobs.map((b) => ({ content_sha256: b.content_sha256 }));
@@ -90,17 +65,21 @@ function createFakeBlobDb(options: {
       if (text.startsWith("SELECT content_sha256, created_at FROM shared_asset_blobs")) {
         return workingBlobs.map((b) => ({ content_sha256: b.content_sha256, created_at: b.created_at }));
       }
-      if (text.startsWith("SELECT content_sha256, blob_uri, created_at FROM shared_asset_blobs")) {
+      if (text.startsWith("SELECT 1 AS referenced WHERE")) {
         const target = String(values[0]);
-        const found = workingBlobs.find((b) => b.content_sha256 === target);
-        return found ? [{ ...found }] : [];
+        assert.ok(values.every(value => value === target));
+        checks.push(target);
+        return sharedAssetUploads.includes(target) ? [{ referenced: 1 }] : [];
       }
-      if (text.startsWith("SELECT 1 AS hit WHERE EXISTS")) {
+      if (text.startsWith("SELECT content_sha256, blob_uri, created_at, gc_pending FROM shared_asset_blobs")
+        || text.startsWith("SELECT blob_uri FROM shared_asset_blobs")) {
         const target = String(values[0]);
-        return isReferenced(target) ? [{ hit: 1 }] : [];
+        const found = workingBlobs.find(b => b.content_sha256 === target);
+        return found ? [{ ...found, gc_pending: pending.has(target) }] : [];
       }
-      if (text.startsWith("SELECT 1 AS hit FROM project_knowledge_receipts")) {
-        return knowledgeReceipts.some((r) => !r.blob_hash || !SHA_RE.test(r.blob_hash)) ? [{ hit: 1 }] : [];
+      if (text.startsWith("UPDATE shared_asset_blobs SET gc_pending")) {
+        pending.add(String(values[0]));
+        return [];
       }
       if (text.startsWith("DELETE FROM shared_asset_blobs")) {
         const target = String(values[0]);
@@ -122,7 +101,7 @@ function createFakeBlobDb(options: {
     },
   });
 
-  return { db: db as unknown as NonNullable<Parameters<typeof reclaimOrphanSharedAssetBlobs>[0]>["db"], blobs };
+  return { db: db as unknown as NonNullable<Parameters<typeof reclaimOrphanSharedAssetBlobs>[0]>["db"], blobs, pending, checks };
 }
 
 test("#2014 Blob GC 在 unresolved_roots > 0 时 fail closed 终止全部删除", async () => {
@@ -185,6 +164,36 @@ test("#2014 Blob GC 保护新写入宽限期与在途 shared_asset_uploads 预�
   assert.equal(res.failedCount, 1);
   assert.deepEqual(deletedUris, [sharedAssetBlobUri(failHash)]);
   assert.equal(fake.blobs.length, 3, "存储删除失败必须回滚数据库行");
+});
+
+test("#2160 中止仅结算已开始的对象，单项失败不提前锁住后续对象", async () => {
+  const hashes = ["first", "second", "last"].map(sha256Hex);
+  for (const abort of [true, false]) {
+    const controller = new AbortController();
+    const fake = createFakeBlobDb({ blobs: hashes.map(hash => ({
+      content_sha256: hash, blob_uri: sharedAssetBlobUri(hash), created_at: new Date(0),
+    })) });
+    const touched: string[][] = [];
+    const store: BlobStore = {
+      kind: "fs", put: async () => {}, get: async () => Buffer.alloc(0), materializeLocal: async key => key,
+      exists: async () => false,
+      delete: async key => {
+        touched.push([...fake.pending]);
+        if (key === sharedAssetBlobUri(hashes[0]!)) {
+          if (abort) controller.abort();
+          throw new Error("删除回执待核对");
+        }
+        return true;
+      },
+    };
+    const result = await reclaimOrphanSharedAssetBlobs({ db: fake.db, signal: controller.signal, store });
+    assert.equal(result.failedCount, 1);
+    assert.deepEqual(touched[0], [hashes[0]], "首个对象删除时其余对象尚未标记");
+    assert.deepEqual(fake.checks, abort ? hashes.slice(0, 1) : hashes);
+    assert.deepEqual(result.deletedHashes, abort ? [] : hashes.slice(1));
+    assert.deepEqual(fake.blobs.map(row => row.content_sha256), abort ? hashes : hashes.slice(0, 1));
+    if (abort) assert.deepEqual([...fake.pending], [hashes[0]]);
+  }
 });
 
 test("#2014 Blob GC 在真实 FS BlobStore 与模拟 S3 BlobStore 上仅删除真正孤儿对象", async () => {

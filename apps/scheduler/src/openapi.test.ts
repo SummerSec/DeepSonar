@@ -93,6 +93,29 @@ test("Job detail declares the nullable per-attempt recovery values returned by t
   assert.deepEqual(recovery.enum, ["auto_provision_retry", "manual_rerun", "none", "unknown", null]);
 });
 
+test("强制释放租约要求平台释放数与逐 rig 推送数组", () => {
+  const { paths } = buildOpenApiDocument();
+  const path = "/device-leases/{id}/release";
+  assert.ok(paths && typeof paths === "object" && path in paths);
+  const schema = {
+    type: "object", additionalProperties: false, required: ["released", "rig_pushes"],
+    properties: {
+      released: { type: "integer", minimum: 0 },
+      rig_pushes: { type: "array", items: { oneOf: [
+        { required: ["rig", "devices", "ok", "revision", "mode"] },
+        { required: ["rig", "devices", "ok", "reason"] },
+      ] } },
+    },
+  };
+  assert.partialDeepStrictEqual(paths[path], {
+    post: {
+      "x-deepsonar-scope": "admin",
+      responses: { "200": { content: { "application/json": { schema } } } },
+    },
+  });
+  assert.doesNotMatch(JSON.stringify(paths[path]), /"rig_push"/);
+});
+
 test("canvas delta OpenAPI exposes a required since query parameter", () => {
   const document = buildOpenApiDocument();
   const operation = (document.paths as Record<string, Record<string, unknown>>)["/canvases/{id}/delta"]?.get as Record<string, unknown>;
@@ -240,10 +263,17 @@ test("runtime registry channel OpenAPI is strict and project-scope aware", () =>
   );
 });
 
-test("RoleConfigInput no longer accepts credentials or pi_extensions (#690)", () => {
+test("RoleConfigInput 支持按版本更新，不接受凭据或扩展绑定（#690 / #2041）", () => {
   const document = buildOpenApiDocument();
   const schemas = (document.components as Record<string, unknown>).schemas as Record<string, Record<string, any>>;
   const props = schemas.RoleConfigInput?.properties ?? {};
+  assert.equal(props.expected_config_id.type, "string");
+  assert.equal(props.expected_config_id.format, "uuid");
+  assert.equal(props.expected_config_id.nullable, true);
+  assert.match(props.expected_config_id.description, /null.*不存在.*409 ROLE_CONFIG_VERSION_CONFLICT/);
+  assert.equal(props.expected_version.type, "integer");
+  assert.equal(props.expected_version.minimum, 1);
+  assert.match(props.expected_version.description, /409 ROLE_CONFIG_VERSION_CONFLICT/);
   assert.equal(props.credentials, undefined);
   assert.equal(props.pi_extensions, undefined);
   assert.equal((document.paths as Record<string, unknown>)["/credentials/batch-bind"], undefined);

@@ -65,16 +65,16 @@ if (!testDatabaseUrl) {
           ${sql.json({})}, ${sql.json({})}, ${"2026-09-11T01:26:00.000Z"}, ${"2026-09-11T01:30:00.000Z"}
         )`;
       await sql`
+        INSERT INTO findings (id, project_id, job_id, fingerprint, title, verify_status, disposition, created_at)
+        VALUES
+          (${confirmedId}, ${projectId}, ${makerId}, ${`fp-ok-${canvasId}`}, 'confirmed finding', 'confirmed', 'open', ${"2026-09-11T01:05:00.000Z"}),
+          (${fpId}, ${projectId}, ${makerId}, ${`fp-bad-${canvasId}`}, 'rejected finding', 'pending', 'rejected_fp', ${"2026-09-11T01:06:00.000Z"})`;
+      await sql`
         INSERT INTO jobs (id, project_id, canvas_id, finding_id, type, status, agent_snapshot_json, payload_json, started_at, finished_at)
         VALUES (
           ${verifyId}, ${projectId}, ${canvasId}, ${confirmedId}, 'verify_finding', 'succeeded',
           ${sql.json({})}, ${sql.json({})}, ${"2026-09-11T01:31:00.000Z"}, ${"2026-09-11T01:36:00.000Z"}
         )`;
-      await sql`
-        INSERT INTO findings (id, project_id, job_id, fingerprint, title, verify_status, disposition, created_at)
-        VALUES
-          (${confirmedId}, ${projectId}, ${makerId}, ${`fp-ok-${canvasId}`}, 'confirmed finding', 'confirmed', 'open', ${"2026-09-11T01:05:00.000Z"}),
-          (${fpId}, ${projectId}, ${makerId}, ${`fp-bad-${canvasId}`}, 'rejected finding', 'pending', 'rejected_fp', ${"2026-09-11T01:06:00.000Z"})`;
       await sql`
         INSERT INTO finding_verification_rounds (finding_id, attempt, verify_job_id, status, proposed_verdict, final_outcome)
         VALUES (${confirmedId}, 1, ${verifyId}, 'confirmed', 'rework', 'confirmed')`;
@@ -179,6 +179,7 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM job_attempts WHERE job_id = ANY(${[hubId, makerId, verifyId, childId]}::uuid[])`;
       await sql`DELETE FROM events WHERE job_id = ${hubId}`;
       await sql`DELETE FROM finding_verification_rounds WHERE finding_id = ANY(${[confirmedId, fpId]}::uuid[])`;
+      await sql`UPDATE jobs SET finding_id = NULL WHERE id = ${verifyId}`;
       await sql`DELETE FROM findings WHERE project_id = ANY(${[projectId, otherProjectId]}::uuid[])`;
       await sql`DELETE FROM jobs WHERE project_id = ANY(${[projectId, otherProjectId]}::uuid[])`;
       await sql`DELETE FROM canvases WHERE project_id = ANY(${[projectId, otherProjectId]}::uuid[])`;

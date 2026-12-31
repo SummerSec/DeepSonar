@@ -22,6 +22,7 @@ import { QUALITY_WORKER_MODULE_URL } from "./quality-worker.js";
 import { QUALITY_API_MODULE_URL } from "./quality-api.js";
 import { RELATION_READ_MODULE_URL } from "./relation-read.js";
 import { RELATION_COMPUTATION_MODULE_URL } from "./relation-computation.js";
+import { SOURCE_SQL_MODULE_URL } from "./source-sql.js";
 
 /** Actual source returned by the trusted Node load chain is captured before
  * evaluation. Node/runtime loader/preload are the platform TCB; signed immutable
@@ -30,15 +31,15 @@ import { RELATION_COMPUTATION_MODULE_URL } from "./relation-computation.js";
  * respective evaluator-input bytes and may intentionally have different hashes.
  */
 export const QUALITY_ASSETS_MODULE_URL = import.meta.url;
-const REQUIRED_MODULES = [
+export const REQUIRED_MODULES = Object.freeze([
   "contract", "metrics", "identity", "identity_sources", "identity_mappings",
-  "selector", "assets", "store", "ledger", "state", "worker", "api", "relation_read", "relation_computation",
-] as const;
+  "selector", "assets", "store", "ledger", "state", "worker", "api", "relation_read", "relation_computation", "source_sql",
+] as const);
 
 /** Host modules must join this internal manifest before bootstrap is allowed.
  * Incomplete integration is a hard error, never a partially trusted scope.
  */
-function moduleOrigins(): Readonly<Record<string, string>> {
+function moduleOrigins(): Readonly<Record<typeof REQUIRED_MODULES[number], string>> {
   return {
     contract: QUALITY_CONTRACT_MODULE_URL, metrics: QUALITY_METRICS_MODULE_URL,
     identity: STRONG_IDENTITY_MODULE_URL, identity_sources: IDENTITY_SOURCE_MODULE_URL,
@@ -46,6 +47,7 @@ function moduleOrigins(): Readonly<Record<string, string>> {
     assets: QUALITY_ASSETS_MODULE_URL, store: QUALITY_STORE_MODULE_URL, ledger: QUALITY_LEDGER_MODULE_URL,
     state: QUALITY_STATE_STORE_MODULE_URL, worker: QUALITY_WORKER_MODULE_URL, api: QUALITY_API_MODULE_URL,
     relation_read: RELATION_READ_MODULE_URL, relation_computation: RELATION_COMPUTATION_MODULE_URL,
+    source_sql: SOURCE_SQL_MODULE_URL,
   };
 }
 
@@ -97,7 +99,7 @@ export function bootFindingQualityAssets(): LoadedQualityAssets {
     || REQUIRED_MODULES.some((name) => !origins[name])) {
     throw new QualityContractError("QUALITY_ASSET_MANIFEST_INCOMPLETE");
   }
-  const module_digests = Object.freeze(Object.fromEntries(REQUIRED_MODULES.map((name) => [name, captureOrigin(origins[name]!)])));
+  const module_digests = Object.freeze(Object.fromEntries(REQUIRED_MODULES.map((name) => [name, captureOrigin(origins[name])])));
   const normalization_digest = qualityDigest({ origin: module_digests.identity,
     normalizer: digestIdentityValue.toString(), snapshot: identitySnapshotDigest.toString() });
   const strong_rule_digest = qualityDigest({ origin: module_digests.identity,
@@ -122,7 +124,7 @@ export function requireFindingQualityAssets(): LoadedQualityAssets {
   if (!loaded) throw new QualityContractError("QUALITY_ASSETS_NOT_BOOTSTRAPPED");
   const origins = moduleOrigins();
   for (const name of REQUIRED_MODULES) {
-    if (captureOrigin(origins[name]!) !== loaded.module_digests[name]) throw new QualityContractError("QUALITY_LOADED_SOURCE_DRIFT");
+    if (captureOrigin(origins[name]) !== loaded.module_digests[name]) throw new QualityContractError("QUALITY_LOADED_SOURCE_DRIFT");
   }
   if (qualityDigest(actualConfiguration()) !== loaded.config_digest) throw new QualityContractError("QUALITY_LOADED_CONFIG_DRIFT");
   return loaded;

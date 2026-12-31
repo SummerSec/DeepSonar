@@ -251,6 +251,7 @@ test(
     const checkRetention = async () => {
       const map = await loadSharedAssetUsageProjections(sql, [{
         id: String(reusableAsset.id),
+        lifecycle: "project_reusable", source_canvas_id: null, archived_at: null, restored_at: null, review_hold: false,
         scope_type: "project",
         project_id: projectId,
         status: "active",
