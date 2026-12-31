@@ -291,7 +291,15 @@ export function FactDetailPanel({
                     <div key={node.id} className="theme-surface min-w-0 rounded-lg px-3 py-2.5 ring-1">
                       <div className="flex min-w-0 flex-wrap items-center gap-2">
                         <span className="font-mono text-[10px] uppercase text-zinc-500">{node.node_type}</span>
-                        {node.status && <StatusBadge status={node.status} />}
+                        {node.node_type === "fact" ? (
+                          <StatusBadge
+                            status={node.verification_status ?? node.status ?? "unverified"}
+                            label={VERIFICATION_META[node.verification_status ?? node.status ?? "unverified"]?.label ?? "已记录 · 未经人工确认"}
+                            live={false}
+                          />
+                        ) : (
+                          node.status && <StatusBadge status={node.status} />
+                        )}
                         <span className="min-w-0 flex-1 break-words text-[12px] text-zinc-300">{node.title}</span>
                         {node.job_id && (
                           <button type="button" onClick={() => onOpenJob(node.job_id as string)} className="font-mono text-[10px] text-acc-400 hover:text-acc-300">

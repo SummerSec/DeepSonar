@@ -1438,58 +1438,79 @@ test("PR #1709 P1 续评：客户端列表未刷新而服务端已换轮时，�
   });
 });
 
-test("#2103 群聊 Fact 里程碑卡片使用 VERIFICATION_META 中性文案，不退化为待验证/验证中", async (t) => {
+test("#2103 群聊 Fact 里程碑卡片经 buildGroupChatTimeline 投影使用 VERIFICATION_META 中性文案，不退化为待验证/验证中", async (t) => {
   const { container, root } = await setupDom(t);
   const { GroupTimelineCard } = await import("./TaskGroupChatViews");
+  const { buildGroupChatTimeline } = await import("./task-group-chat-model");
 
-  const unverifiedFact = {
-    kind: "milestone" as const,
-    id: "milestone:fact-unverified",
-    at: "2026-12-30T10:00:00.000Z",
-    sender: "Agent",
-    jobId: null,
-    nodeType: "fact",
-    nodeId: "fact-unverified",
-    title: "普通未验证事实",
-    summary: "已记录观察结果",
-    severity: null,
-    status: "unverified",
-    findingId: null,
-  };
-  const verifyingFact = {
-    ...unverifiedFact,
-    id: "milestone:fact-verifying",
-    nodeId: "fact-verifying",
-    title: "历史验证记录事实",
-    status: "verifying",
-  };
-  const verifyingFinding = {
-    ...unverifiedFact,
-    id: "milestone:finding-verifying",
-    nodeType: "finding",
-    nodeId: "finding-verifying",
-    title: "真实验证中漏洞",
-    status: "verifying",
-    findingId: "finding-1",
-  };
+  const nodes = [
+    makeNode({
+      id: "fact-unverified",
+      node_type: "fact",
+      title: "普通未验证事实",
+      status: "open",
+      verification_status: "unverified",
+      updated_at: "2026-12-30T10:00:00.000Z",
+    }),
+    makeNode({
+      id: "fact-verifying",
+      node_type: "fact",
+      title: "历史验证记录事实",
+      status: "open",
+      verification_status: "verifying",
+      updated_at: "2026-12-30T10:01:00.000Z",
+    }),
+    makeNode({
+      id: "fact-verified",
+      node_type: "fact",
+      title: "人工确认事实",
+      status: "open",
+      verification_status: "verified",
+      updated_at: "2026-12-30T10:02:00.000Z",
+    }),
+    makeNode({
+      id: "finding-verifying",
+      node_type: "finding",
+      title: "真实验证中漏洞",
+      status: "open",
+      body_json: { verify_status: "verifying" },
+      updated_at: "2026-12-30T10:03:00.000Z",
+    }),
+  ];
 
+  const entries = buildGroupChatTimeline({
+    members: [],
+    messages: [],
+    broadcasts: [],
+    nodes,
+    findingIdByNodeId: new Map([["finding-verifying", "finding-1"]]),
+  });
+
+  assert.equal(entries.length, 4);
   await act(async () => {
     root.render(
       createElement(
         "div",
         null,
-        createElement(GroupTimelineCard, { entry: unverifiedFact, onSelectMember: () => {} }),
-        createElement(GroupTimelineCard, { entry: verifyingFact, onSelectMember: () => {} }),
-        createElement(GroupTimelineCard, { entry: verifyingFinding, onSelectMember: () => {} }),
+        ...entries.map((entry) =>
+          createElement(GroupTimelineCard, {
+            key: entry.id,
+            entry,
+            onSelectMember: () => {},
+            onMentionJob: () => {},
+          }),
+        ),
       ),
     );
   });
 
   const cards = Array.from(container.querySelectorAll("article"));
-  assert.equal(cards.length, 3);
+  assert.equal(cards.length, 4);
   assert.match(cards[0]?.textContent ?? "", /已记录 · 未经人工确认/);
-  assert.doesNotMatch(cards[0]?.textContent ?? "", /待验证|验证中/);
+  assert.doesNotMatch(cards[0]?.textContent ?? "", /待验证|验证中|待处置/);
   assert.match(cards[1]?.textContent ?? "", /历史验证记录/);
-  assert.doesNotMatch(cards[1]?.textContent ?? "", /待验证|验证中/);
-  assert.match(cards[2]?.textContent ?? "", /验证中/);
+  assert.doesNotMatch(cards[1]?.textContent ?? "", /待验证|验证中|待处置/);
+  assert.match(cards[2]?.textContent ?? "", /人工已确认/);
+  assert.doesNotMatch(cards[2]?.textContent ?? "", /已验证|待验证|验证中/);
+  assert.match(cards[3]?.textContent ?? "", /验证中/);
 });

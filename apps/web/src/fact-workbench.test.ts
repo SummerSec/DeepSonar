@@ -50,6 +50,20 @@ test("historical verifying facts have a static label instead of a live verifier"
   assert.equal(VERIFICATION_META.verified.label, "人工已确认");
 });
 
+test("#2103 nodes, FactDetailPanel, and Sidebar keep Fact status sourced from VERIFICATION_META without live dots", () => {
+  const nodesSrc = source("nodes.tsx");
+  assert.match(nodesSrc, /n\.node_type === "fact"\s*\?\s*\(VERIFICATION_META\[n\.verification_status \?\? status\]\?\.color/);
+  assert.match(nodesSrc, /status && !\(n\.node_type === "fact" && verification\)/);
+  assert.match(nodesSrc, /n\.node_type !== "fact" && LIVE_STATUS\.has\(status\)/);
+
+  const detailSrc = source("FactDetailPanel.tsx");
+  assert.match(detailSrc, /node\.node_type === "fact"/);
+  assert.match(detailSrc, /live=\{false\}/);
+
+  const sidebarSrc = source("Sidebar.tsx");
+  assert.match(sidebarSrc, /!isCloseout && node\.node_type !== "fact" && node\.status && <StatusDot/);
+});
+
 test("adopted evidence keeps manual trust and actionable counts independent", () => {
   const html = renderFacts({
     usage: {

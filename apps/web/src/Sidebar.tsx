@@ -159,7 +159,7 @@ export function Sidebar({
             <span className="font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">
               {isCloseout ? "任务收尾" : node.node_type}
             </span>
-            {!isCloseout && node.status && <StatusDot status={jobStatus || node.status} />}
+            {!isCloseout && node.node_type !== "fact" && node.status && <StatusDot status={jobStatus || node.status} />}
             {verification && (
               <span
                 className="rounded border px-1 font-mono text-[11px]"

@@ -161,7 +161,9 @@ const BaseNode = memo(function BaseNode({ data }: NodeProps<DEEPSONARNode>) {
   const style = SEMANTIC_STYLE[semantic];
   const displayColor = nodeDisplayColor(n);
   const status = n.status ?? "";
-  const statusColor = STATUS_COLOR[status] ?? "#71717a";
+  const statusColor = n.node_type === "fact"
+    ? (VERIFICATION_META[n.verification_status ?? status]?.color ?? "#7f8796")
+    : (STATUS_COLOR[status] ?? "#71717a");
   const severity = (n.body_json?.severity as string) ?? null;
   const sevColor = severity ? (SEVERITY_COLOR[severity] ?? "#71717a") : null;
   const findingVerifyKey = semantic === "finding" ? String(n.body_json?.verify_status ?? "") : "";
@@ -294,17 +296,17 @@ const BaseNode = memo(function BaseNode({ data }: NodeProps<DEEPSONARNode>) {
                 )}
               </div>
             </div>
-            {status && (
+            {status && !(n.node_type === "fact" && verification) && (
               <span className="ml-auto flex shrink-0 items-center gap-1">
                 <span
-                  className={`node-status-dot inline-block size-1.5 rounded-full ${LIVE_STATUS.has(status) ? "deepsonar-live-dot" : ""}`}
+                  className={`node-status-dot inline-block size-1.5 rounded-full ${n.node_type !== "fact" && LIVE_STATUS.has(status) ? "deepsonar-live-dot" : ""}`}
                   style={{ background: statusColor }}
                 />
                 <span className="node-state node-lod-medium text-[10px]" style={{ color: statusColor }}>
                   {n.node_type === "knowledge_closeout"
                     ? closeoutStatus[status] ?? "待查看"
                     : n.node_type === "fact"
-                      ? (VERIFICATION_META[status]?.label ?? STATUS_LABEL[status] ?? status)
+                      ? (VERIFICATION_META[status]?.label ?? "已记录 · 未经人工确认")
                       : STATUS_LABEL[status] ?? status}
                 </span>
               </span>
