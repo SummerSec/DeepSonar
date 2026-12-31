@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-30
+> 同步日期：2026-12-31
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -73,6 +73,9 @@ RoleConfig 提示词层（#1888）支持 `instructions_mode`（`append` / `repla
 注意力成本上，明确区分「已批准可下发」与「候选待审批」，同 hash 健康检查不反复要求审批，缺损/失败/pending 不伪装为健康，Job/Canvas 陈旧与待审 warning 仅作创建期观察。验证入口为 `pnpm ci:unit:startup-gate`、`pnpm ci:unit:project-knowledge`、`pnpm ci:integration:platform-api`（工程验收以最终 SHA 的 GitHub Actions 为准）。
 
 ### 项目凭据引用保护（#914 切片）
+
+- **凭据迁移（#2058）**：`PATCH /credentials/:id` 切换到 `gateway` 时清除旧 CLI 绑定。显式绑定单一 CLI 返回 `400 CREDENTIAL_CLI_INCOMPATIBLE`。`metadata` 按整对象替换，省略则沿用已存值。网关地址缺省时从本次生效的 `settings_config` 提取，仍无有效地址返回 400。
+- **冻结快照保护**：变更协议或 CLI 绑定时，任何项目仍有 `pending`、`claimed`、`provisioning`、`running` 或 `waiting_human` Job 引用该凭据，接口返回 `409 CREDENTIAL_IN_USE_BY_RUNNING_JOBS`。`affected_jobs` 仅列出调用方可见的任务 ID 与状态。任务结束后再提交，成功时只返回凭据，不改写 Job 快照。
 
 - **影响查询与作用域隔离**：`GET /credentials/:id` 的 `impact` 与 `GET /credentials/:id/impact` 仅返回 actor 可见项目的 `project_references`（`count` 为该作用域完整计数，`items` 按[引用查询](../../apps/scheduler/src/credential-project-references.ts)有界返回）；读全局凭据不授予跨项目查看权。DELETE 的完整性判定检查全部项目，存在 `enabled_credential_ids` 或 `default_credential_id` 引用时返回 `409 CREDENTIAL_PROJECT_REFERENCE` 及修复指引，响应仍只展示可见引用。
 - **历史用量引用（#1002 P1-7）**：`usage_history` 返回 actor 范围内全部状态的 `token_generations` 与 `ledger_entries`，按同 Job/项目账本引用去重计数，不返回历史正文或扩权，见[历史预算契约](../MODEL_GATEWAY_TRANSPARENCY.md#删除凭据与历史预算1002-p1-7a)。
