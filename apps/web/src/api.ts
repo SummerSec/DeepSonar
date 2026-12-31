@@ -2292,7 +2292,7 @@ export interface RuntimeKnobOverride {
 }
 
 export type RoleConfigInput = {
-  expected_config_id?: string;
+  expected_config_id?: string | null;
   expected_version?: number;
   agent_cli?: "pi" | "dsh" | null;
   dsh_task_mode?: "standard" | "ptc";

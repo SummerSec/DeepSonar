@@ -537,7 +537,7 @@ test("RoleWorkbench 切换角色、项目与移除同版本覆盖时不串草稿
   await fill("textarea", "项目指令");
   await click("保存配置");
   assert.equal(saves[0]?.expected_version, undefined);
-  assert.equal(saves[0]?.expected_config_id, undefined);
+  assert.equal(saves[0]?.expected_config_id, null);
   assert.ok(!container.querySelector(".rw-dirty-pill"));
   props.globalConfigs = [{ ...config }, makeGlobalConfig(other.id)];
   await render();
@@ -610,7 +610,10 @@ test("后台新增、删除和同版重建覆盖均保留草稿，明确重置�
   }
 });
 
-async function setupSettings(t: TestContext, writeStatus: number, readStatus: number, projectId: string | null = null) {
+type SettingsAction = "保存配置" | "标记已知悉" | "重置为内置默认" | "新建覆盖";
+
+async function setupSettings(t: TestContext, writeStatus: number, readStatus: number,
+  projectId: string | null = null, action: SettingsAction = "保存配置") {
   const fixture = await setupWorkbench(t);
   const { root, role, config, fill, click } = fixture;
   const { MemoryRouter } = await import("react-router-dom");
@@ -619,7 +622,8 @@ async function setupSettings(t: TestContext, writeStatus: number, readStatus: nu
   const { clearToasts } = await import("../toast");
   t.after(clearToasts);
   const other = makeRole("role-test", "test", "测试", "role");
-  const state = { attempted: false, reads: 0, removed: false };
+  const state = { attempted: false, reads: 0, removed: false, submitted: "" };
+  const creating = action === "新建覆盖";
   t.mock.method(api, "authStatus", async () => ({ auth_required: false, has_users: false, bootstrap_available: false,
     default_admin_credentials_active: false, session_ttl_days: 1 }));
   t.mock.method(api, "agentRoles", async () => [role, other]);
@@ -629,12 +633,15 @@ async function setupSettings(t: TestContext, writeStatus: number, readStatus: nu
     t.mock.method(api, "credentials", async () => []);
     t.mock.method(api, "settings", async () => ({ effective_rules: {}, finding_protocol: null, effective_finding_protocol: null }));
   }
-  // 从 HTTP 边界返回失败，覆盖 GET 的带状态错误与 PUT 的 ApiRequestError 两条真实解析路径。
+  // 从 HTTP 边界返回失败，覆盖 GET 的带状态错误与写请求的 ApiRequestError 两条解析路径。
   const readPath = projectId ? `/api/projects/${projectId}/role-configs` : "/api/role-configs/global";
+  const post = action === "标记已知悉" ? "acknowledge-builtin" : action === "重置为内置默认" ? "reset-instructions" : null;
+  const writePath = post ? `/api/role-configs/${projectId ? "覆盖甲" : config.id}/${post}` : `${readPath}/${role.id}`;
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
-    if (init?.method === "PUT" && path === `${readPath}/${role.id}`) {
+    if (init?.method === (post ? "POST" : "PUT") && path === writePath) {
       state.attempted = true;
+      state.submitted = String(init.body);
       return Response.json({ error_code: writeStatus === 409 ? "ROLE_CONFIG_VERSION_CONFLICT" : "FORBIDDEN" },
         { status: writeStatus });
     }
@@ -644,36 +651,67 @@ async function setupSettings(t: TestContext, writeStatus: number, readStatus: nu
     }
     if (path === "/api/role-configs/global") {
       return Response.json([{ ...config, effective_instructions_markdown: "全局继承内容",
-        ...(writeStatus === 409 && state.attempted ? { version: 8, instructions_markdown: "最新正文" } : {}) },
+        ...(!projectId && writeStatus === 409 && state.attempted ? { version: 8, instructions_markdown: "最新正文" } : {}) },
         makeGlobalConfig(other.id)]);
     }
     assert.equal(path, readPath);
-    return Response.json(state.removed ? [] : [{ ...role, role_id: role.id, config_source: "project", project_config_id: "覆盖甲",
-      project_config: { ...config, project_id: projectId, id: "覆盖甲" } }]);
+    if (state.removed || (creating && !state.attempted)) return Response.json([]);
+    return Response.json([{ ...role, role_id: role.id, config_source: "project", project_config_id: "覆盖甲",
+      project_config: { ...config, project_id: projectId, id: "覆盖甲",
+        ...(creating ? { version: 1, instructions_markdown: "乙先保存的正文" } : {}) } }]);
   });
   await act(async () => root.render(
     <MemoryRouter><AuthProvider><SettingsPanel projectId={projectId} variant="page" /></AuthProvider></MemoryRouter>,
   ));
   await click("长期指令");
+  if (creating) assert.equal(fixture.container.querySelector("textarea")?.value, "");
   await fill("textarea", "私有草稿");
-  await click("查看基线差异");
-  await click(projectId ? "继承基准" : "只读内置基线");
-  await click("查看最终生效预览");
-  assert.ok(fixture.container.querySelector(".role-diff-panel"));
-  assert.match(fixture.container.querySelector(".role-preview-panel")?.textContent ?? "", /私有草稿/);
-  await click("保存配置");
+  if (!creating) {
+    await click("查看基线差异");
+    await click("分栏视图");
+    await click(projectId ? "继承基准" : "只读内置基线");
+    await click("查看最终生效预览");
+    assert.ok(fixture.container.querySelector(".role-diff-split"));
+    assert.match(fixture.container.querySelector(".role-preview-panel")?.textContent ?? "", /私有草稿/);
+  }
+  await click(creating ? "保存配置" : action);
+  if (action === "重置为内置默认") await click("确认重置");
   return { ...fixture, state };
 }
 
-for (const [write, read, projectId] of [[401, 401, null], [403, 403, null], [409, 403, null], [403, 200, null],
-  [403, 403, "p1"], [403, 200, "p1"]] as const) {
-  test(`${projectId ? "项目" : "全局"}设置页保存返回 ${write} 后重新读取 ${read}，仅确认读权失效时清除私有内容`, async (t) => {
-    const { container, state } = await setupSettings(t, write, read, projectId);
+test("两人看到无覆盖时，首次保存显式要求记录不存在；409 后保留甲的输入直至主动载入乙的配置", async (t) => {
+  const { container, click, state } = await setupSettings(t, 409, 200, "p1", "新建覆盖");
+  const body = JSON.parse(state.submitted);
+  assert.equal(body.expected_config_id, null);
+  assert.equal(body.expected_version, undefined);
+  assert.equal(body.instructions_markdown, "私有草稿");
+  assert.equal(state.reads, 1);
+  assert.equal(container.querySelector("textarea")?.value, "私有草稿");
+  assert.match(container.textContent ?? "", /保存失败：角色配置已变更/);
+  assert.equal(container.querySelectorAll(".rw-editor .app-feedback, .rw-editor .rw-inline-error").length, 1);
+  assert.ok(container.querySelector(".rw-dirty-pill"));
+  await click("重置");
+  assert.equal(container.querySelector("textarea")?.value, "乙先保存的正文");
+  assert.equal(container.querySelector(".rw-editor-head .rw-meta-mono")?.textContent, "v1");
+});
+
+for (const [write, read, projectId, action = "保存配置"] of [
+  [401, 401, null], [403, 403, null], [409, 403, null], [403, 200, null], [403, 403, "p1"], [403, 200, "p1"],
+  [403, 200, "p1", "标记已知悉"], [403, 403, "p1", "标记已知悉"],
+  [403, 200, "p1", "重置为内置默认"], [403, 403, "p1", "重置为内置默认"],
+  [401, 200, null, "标记已知悉"], [401, 401, null, "重置为内置默认"],
+] as const) {
+  test(`${projectId ? "项目" : "全局"}设置页${action}返回 ${write} 后重新读取 ${read}，仅确认读权失效时清除私有内容`, async (t) => {
+    const { container, state } = await setupSettings(t, write, read, projectId, action);
     assert.equal(state.reads, 1);
     if (read === 200) {
       assert.equal(container.querySelector("textarea")?.value, "私有草稿");
-      assert.ok(container.querySelector(".role-diff-panel"));
+      assert.ok(container.querySelector(".role-diff-split"));
+      assert.ok(container.querySelector(".role-baseline-box pre"));
       assert.match(container.querySelector(".role-preview-panel")?.textContent ?? "", /私有草稿/);
+      if (action !== "保存配置") {
+        assert.match(container.querySelector(".role-inline-error")?.textContent ?? "", write === 403 ? /无权修改/ : /身份验证失败/);
+      }
       assert.ok(container.querySelector(".rw-dirty-pill"));
     } else {
       assert.ok(!container.querySelector("textarea, .role-diff-panel, .role-preview-panel, .role-baseline-pre, .rw-dirty-pill"));
@@ -683,6 +721,15 @@ for (const [write, read, projectId] of [[401, 401, null], [403, 403, null], [409
     }
   });
 }
+
+test("没有未保存改动时，读权复核成功也应保留知悉失败提示", async (t) => {
+  const { container, click, state } = await setupSettings(t, 403, 200, null, "标记已知悉");
+  await click("重置");
+  assert.ok(!container.querySelector(".rw-dirty-pill"));
+  await click("标记已知悉");
+  assert.equal(state.reads, 2);
+  assert.match(container.querySelector(".role-inline-error")?.textContent ?? "", /无权修改/);
+});
 
 test("项目设置只有主动移除覆盖成功才丢弃当前草稿并回落到全局", async (t) => {
   const { container, state, click } = await setupSettings(t, 409, 200, "p1");

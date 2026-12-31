@@ -172,7 +172,6 @@ function RoleConfigForm({
   }, [failure, flash, clear]);
   const [baselineBusy, setBaselineBusy] = useState(false);
   const [baselineError, setBaselineError] = useState<string | null>(null);
-  const [authRevoked, setAuthRevoked] = useState(false);
 
   const section = controlledSection ?? internalSection;
   const setSection = (next: RoleEditorSection) => {
@@ -221,12 +220,11 @@ function RoleConfigForm({
   const canRefresh = initial && activeView && initial.id === activeView.id
     && initial !== activeView && initial.version >= activeView.version;
   if (initial !== lastInitial && !sourceConflict) setLastInitial(initial);
-  if (removed || (authRevoked && initial !== lastInitial) || (!isDirty && (sourceChanged || canRefresh))) {
+  if (removed || (!isDirty && (sourceChanged || canRefresh))) {
     setActiveView(initial);
     setForm(formOf(initial, Boolean(projectId && initial?.project_id !== projectId)));
-    setAuthRevoked(false);
     setError(null);
-    setBaselineError(null);
+    if (sourceChanged || removed) setBaselineError(null);
   }
 
   useEffect(() => {
@@ -306,7 +304,7 @@ function RoleConfigForm({
       }
       // RoleConfig 只保存职责/指令/工具；运行时凭据由项目授权解析。
       const body: RoleConfigInput = {
-        ...(activeView && !isNewProjectOverride ? roleConfigUpdateFields(activeView) : {}),
+        ...(activeView && !isNewProjectOverride ? roleConfigUpdateFields(activeView) : { expected_config_id: null }),
         ...(!projectId ? {
           agent_cli: (form.agent_cli || null) as RoleConfigInput["agent_cli"],
           model: form.model.trim() || null,
@@ -367,12 +365,11 @@ function RoleConfigForm({
       onInstructionsSynced?.();
     } catch (e) {
       if (e instanceof ApiRequestError && (e.status === 401 || e.status === 403)) {
-        setActiveView(null);
-        setAuthRevoked(true);
-        setForm((current) => ({ ...current, instructions_mode: "append", instructions_markdown: "" }));
+        setBaselineError(e.status === 403 ? "当前账号无权修改提示词。" : "身份验证失败，未能修改提示词。");
         onInstructionsSynced?.();
+      } else {
+        setBaselineError(e instanceof Error ? e.message : String(e));
       }
-      setBaselineError(e instanceof Error ? e.message : String(e));
     } finally {
       setBaselineBusy(false);
     }
@@ -446,7 +443,7 @@ function RoleConfigForm({
         <div className="rw-editor-actions">
           {headerExtra}
           {isDirty && (
-            <button type="button" onClick={resetChanges} disabled={busy || baselineBusy || authRevoked} className="rw-btn-ghost">
+            <button type="button" onClick={resetChanges} disabled={busy || baselineBusy} className="rw-btn-ghost">
               <RotateCw size={13} trigger="auto" />
               <span>重置</span>
             </button>
@@ -454,7 +451,7 @@ function RoleConfigForm({
           <button type="button" onClick={onCancel} className="rw-btn-ghost rw-close-btn" aria-label="收起">
             <X size={14} />
           </button>
-          <button type="button" onClick={submit} disabled={busy || baselineBusy || authRevoked || sourceConflict} className="rw-btn-primary">
+          <button type="button" onClick={submit} disabled={busy || baselineBusy || sourceConflict} className="rw-btn-primary">
             <Save size={13} trigger="auto" />
             <span>{busy ? "保存中…" : saved ? "已保存" : failed && isDirty ? "保存失败" : "保存配置"}</span>
           </button>
@@ -484,7 +481,7 @@ function RoleConfigForm({
       </div>
 
       <FeedbackNotice kind="error" message={message} onDismiss={() => setFailure(null)} />
-      {(sourceConflict || error) && (
+      {!message && (sourceConflict || error) && (
         <div role="alert" className="rw-inline-error">
           {sourceConflict ? "角色配置来源已变更。请先复制要保留的草稿，再点「重置」载入最新配置。" : error}
         </div>
@@ -714,39 +711,31 @@ function RoleConfigForm({
                 </HelpTip>
               </div>
               <span className="rw-meta-mono">
-                {authRevoked
-                  ? "权限已失效"
-                  : instructionLength > 0
-                    ? `${form.instructions_mode === "replace" ? "替换" : "追加"} · ${instructionLength} 字`
-                    : (isBuiltin && form.instructions_mode === "append" ? "使用内置默认" : "未填写")}
+                {instructionLength > 0
+                  ? `${form.instructions_mode === "replace" ? "替换" : "追加"} · ${instructionLength} 字`
+                  : (isBuiltin && form.instructions_mode === "append" ? "使用内置默认" : "未填写")}
               </span>
             </div>
-            {authRevoked ? (
-              <div className="ds-attachment-alert" role="alert">
-                {baselineError ?? "当前会话已无权查看该角色的长期指令。"}
-              </div>
-            ) : (
-              <RoleInstructionsSection
-                alwaysOpen
-                isBuiltin={isBuiltin}
-                isProjectOverride={Boolean(projectId)}
-                mode={form.instructions_mode}
-                markdown={form.instructions_markdown}
-                builtinMarkdown={activeView?.builtin_instructions_markdown ?? null}
-                acknowledgedBuiltinMarkdown={activeView?.acknowledged_builtin_markdown ?? null}
-                baseLayerMarkdown={authRevoked ? null : (projectId ? globalEffectiveInstructions : (activeView?.builtin_instructions_markdown ?? null))}
-                baselineStatus={baselineStatus}
-                hasBuiltinUpdate={hasBuiltinUpdate}
-                key={activeView?.id}
-                actionBusy={baselineBusy || busy || sourceConflict}
-                actionError={baselineError}
-                canManageBaselineActions={Boolean(activeView?.id && !isNewProjectOverride)}
-                onModeChange={(nextMode) => setForm((current) => ({ ...current, instructions_mode: nextMode }))}
-                onMarkdownChange={(value) => setForm((current) => ({ ...current, instructions_markdown: value }))}
-                onAcknowledgeBuiltin={() => syncInstructions("acknowledge")}
-                onResetInstructions={() => syncInstructions("reset")}
-              />
-            )}
+            <RoleInstructionsSection
+              alwaysOpen
+              isBuiltin={isBuiltin}
+              isProjectOverride={Boolean(projectId)}
+              mode={form.instructions_mode}
+              markdown={form.instructions_markdown}
+              builtinMarkdown={activeView?.builtin_instructions_markdown ?? null}
+              acknowledgedBuiltinMarkdown={activeView?.acknowledged_builtin_markdown ?? null}
+              baseLayerMarkdown={projectId ? globalEffectiveInstructions : (activeView?.builtin_instructions_markdown ?? null)}
+              baselineStatus={baselineStatus}
+              hasBuiltinUpdate={hasBuiltinUpdate}
+              key={activeView?.id}
+              actionBusy={baselineBusy || busy || sourceConflict}
+              actionError={baselineError}
+              canManageBaselineActions={Boolean(activeView?.id && !isNewProjectOverride)}
+              onModeChange={(nextMode) => setForm((current) => ({ ...current, instructions_mode: nextMode }))}
+              onMarkdownChange={(value) => setForm((current) => ({ ...current, instructions_markdown: value }))}
+              onAcknowledgeBuiltin={() => syncInstructions("acknowledge")}
+              onResetInstructions={() => syncInstructions("reset")}
+            />
           </div>
         )}
 
