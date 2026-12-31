@@ -194,3 +194,25 @@ test("skipped metadata is bounded to ten distinct sources, preserves missing-job
     } finally { await app.close(); }
   });
 });
+
+test("activity returns legacy_batch_retired verbatim instead of masking it as details_unavailable", async () => {
+  await withKnowledgeDatabase(async db => {
+    const owner = await seedKnowledgeJob(db);
+    const retiredWorkId = randomUUID();
+    await db`INSERT INTO project_knowledge_work(id,project_id,state,trigger_key,governance_hash,reason)
+      VALUES(${retiredWorkId},${owner.projectId},'blocked',${`knowledge:project:${owner.projectId}:${retiredWorkId}`},${hash},'legacy_batch_retired')`;
+    const app = Fastify();
+    app.addHook("onRequest", async req => { req.actor = { type: "api_token", id: "fixture", name: "fixture",
+      projectId: owner.projectId, scopes: ["projects:read"] }; });
+    registerKnowledgeActivityRoutes(app, { db: db as never });
+    try {
+      const response = await app.inject({ method: "GET", url: `/projects/${owner.projectId}/knowledge/activity` });
+      assert.equal(response.statusCode, 200, response.body);
+      const body = response.json();
+      const item = body.items.find((row: { id: string }) => row.id === retiredWorkId);
+      assert.ok(item);
+      assert.equal(item.state, "blocked");
+      assert.equal(item.reason, "legacy_batch_retired");
+    } finally { await app.close(); }
+  });
+});
