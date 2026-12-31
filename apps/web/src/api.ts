@@ -2292,6 +2292,7 @@ export interface RuntimeKnobOverride {
 }
 
 export type RoleConfigInput = {
+  expected_config_id?: string;
   expected_version?: number;
   agent_cli?: "pi" | "dsh" | null;
   dsh_task_mode?: "standard" | "ptc";
@@ -2361,6 +2362,7 @@ export interface RoleConfigView {
 /** 全量 PUT 更新已有配置时，按读取版本原样带回由配置中心管理的字段。 */
 export function roleConfigUpdateFields(view: RoleConfigView) {
   return {
+    expected_config_id: view.id,
     expected_version: view.version,
     context_window_tokens: view.context_window_tokens,
     sandbox_limits: view.sandbox_limits_json,

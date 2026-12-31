@@ -67,7 +67,7 @@ const inputCls = "theme-input-surface ds-input ds-input-mono";
 const labelCls = "ds-field-label";
 
 const isAuthRevokedError = (error: unknown): boolean =>
-  error instanceof ApiRequestError && (error.status === 401 || error.status === 403);
+  typeof error === "object" && error !== null && "status" in error && (error.status === 401 || error.status === 403);
 
 export function SettingsPanel({
   projectId,
@@ -96,7 +96,9 @@ export function SettingsPanel({
   const [rulesSaved, setRulesSaved] = useState(false);
   const [rulesFailed, setRulesFailed] = useState(false);
   const [configSaved, setConfigSaved] = useState(false);
-  const [configFailed, setConfigFailed] = useState(false);
+  const [globalReadRevoked, setGlobalReadRevoked] = useState(false);
+  const [revokedProjectId, setRevokedProjectId] = useState<string | null>(null);
+  const [removedConfigId, setRemovedConfigId] = useState<string | null>(null);
   const [cliActive, setCliActive] = useState<Record<string, number>>({});
   const [providerActive, setProviderActive] = useState<Record<string, number>>({});
   const trafficRetention = useGlobalTrafficRetention();
@@ -133,7 +135,7 @@ export function SettingsPanel({
     const showAgentLoadError = (label: string, error: unknown) => {
       if (credentialRequest !== credentialRequestId.current) return;
       loadFailed = true;
-      const detail = error instanceof Error ? error.message : String(error);
+      const detail = isAuthRevokedError(error) ? "当前账号无权读取。" : error instanceof Error ? error.message : String(error);
       flashLoadError(`${label}加载失败：${detail}`, "error");
     };
     const dataNeeds = settingsSectionDataNeeds(projectId, globalSection);
@@ -143,10 +145,14 @@ export function SettingsPanel({
         .then((list) => {
           if (credentialRequest !== credentialRequestId.current) return;
           setGlobalConfigs(list);
+          setGlobalReadRevoked(false);
         })
         .catch((error) => {
           if (credentialRequest !== credentialRequestId.current) return;
-          if (isAuthRevokedError(error)) setGlobalConfigs([]);
+          if (isAuthRevokedError(error)) {
+            setGlobalConfigs([]);
+            setGlobalReadRevoked(true);
+          }
           showAgentLoadError("全局 Agent 配置", error);
         }));
     }
@@ -167,10 +173,14 @@ export function SettingsPanel({
         .then((list) => {
           if (credentialRequest !== credentialRequestId.current) return;
           setProjConfigs(list);
+          setRevokedProjectId(null);
         })
         .catch((error) => {
           if (credentialRequest !== credentialRequestId.current) return;
-          if (isAuthRevokedError(error)) setProjConfigs([]);
+          if (isAuthRevokedError(error)) {
+            setProjConfigs([]);
+            setRevokedProjectId(projectId);
+          }
           showAgentLoadError("项目 Agent 配置", error);
         }));
       requests.push(api
@@ -327,7 +337,6 @@ export function SettingsPanel({
   const saveRoleConfig = async (roleId: string, body: RoleConfigInput) => {
     setConfigBusy(true);
     setConfigSaved(false);
-    setConfigFailed(false);
     try {
       const updated = projectId
         ? await api.putProjectRoleConfig(projectId, roleId, body)
@@ -340,14 +349,15 @@ export function SettingsPanel({
       reload();
       return updated;
     } catch (e) {
-      setConfigFailed(true);
-      if (e instanceof ApiRequestError && e.errorCode === "ROLE_CONFIG_VERSION_CONFLICT") {
-        flash("保存失败：角色配置已变更。请先复制要保留的草稿，再点「重置」载入最新配置。", "error");
+      if (isAuthRevokedError(e)) {
         reload();
-      } else {
-        flash(`保存失败：${e instanceof Error ? e.message : e}`, "error");
+        throw new Error("当前账号无权修改角色配置。");
       }
-      return undefined;
+      if (e instanceof ApiRequestError && e.errorCode === "ROLE_CONFIG_VERSION_CONFLICT") {
+        reload();
+        throw new Error("角色配置已变更。请先复制要保留的草稿，再点「重置」载入最新配置。");
+      }
+      throw e;
     } finally {
       setConfigBusy(false);
     }
@@ -357,8 +367,12 @@ export function SettingsPanel({
   const removeProjectConfig = async (roleId: string) => {
     if (!projectId) return;
     try {
+      const removedId = projConfigs.find((row) => row.role_id === roleId)?.project_config_id;
       await api.deleteProjectRoleConfig(projectId, roleId);
-      setConfigFailed(false);
+      if (removedId) {
+        setRemovedConfigId(removedId);
+        setProjConfigs((rows) => rows.filter((row) => row.project_config_id !== removedId));
+      }
       flash("已移除项目覆盖（回落全局缺省）");
       reload();
     } catch (e) {
@@ -751,7 +765,8 @@ export function SettingsPanel({
             loadError={agentLoadError}
             busy={configBusy}
             saved={configSaved}
-            failed={configFailed}
+            readRevoked={globalReadRevoked || (projectId !== null && revokedProjectId === projectId)}
+            removedConfigId={removedConfigId}
             onSaveConfig={saveRoleConfig}
             onInstructionsSynced={reload}
             onRemoveProjectConfig={projectId ? (roleId) => void removeProjectConfig(roleId) : undefined}

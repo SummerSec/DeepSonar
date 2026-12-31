@@ -50,6 +50,7 @@ async function setupWorkbench(t: TestContext) {
     window: dom.window,
     document: dom.window.document,
     navigator: dom.window.navigator,
+    localStorage: dom.window.localStorage,
     HTMLElement: dom.window.HTMLElement,
     Element: dom.window.Element,
     Node: dom.window.Node,
@@ -85,7 +86,7 @@ async function setupWorkbench(t: TestContext) {
   };
   const props: RoleWorkbenchProps = {
     projectId: null, roles: [role], globalConfigs: [config], projConfigs: [],
-    credentials: [], sources: [], sourceDetails: {}, busy: false, saved: false, failed: false,
+    credentials: [], sources: [], sourceDetails: {}, busy: false, saved: false,
     onSaveConfig: async () => undefined,
   };
   const render = () => act(async () => root.render(<RoleWorkbench {...props} />));
@@ -127,7 +128,6 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
         sourceDetails={{}}
         busy={false}
         saved={false}
-        failed={false}
         onSaveConfig={async () => undefined}
       />,
     );
@@ -212,7 +212,6 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
         sourceDetails={{}}
         busy={false}
         saved={false}
-        failed={false}
         onSaveConfig={async () => undefined}
         projectsLoader={async () => [
           { id: "00000000-0000-4000-8000-000000000001", name: "示例项目", description: "", status: "active", created_at: "2026-12-26T00:00:00.000Z" } as never,
@@ -447,7 +446,9 @@ for (const action of ["知悉", "重置"]) {
     await click("保存配置");
     assert.equal(saves.length, 1);
     const body = saves[0]!;
+    assert.equal(body.expected_config_id, config.id);
     assert.equal(body.expected_version, 8);
+    assert.doesNotMatch(container.textContent ?? "", /知悉前基线/);
     assert.equal(body.model, "草稿模型");
     assert.equal(body.instructions_markdown, reset ? null : "未保存指令");
     assert.equal(Object.keys(body.platform_tools).length, 1);
@@ -504,7 +505,6 @@ test("RoleWorkbench 知悉前后刷新不丢输入；仅指令改动重置后为
   await render();
   await click("保存配置");
   assert.equal(submittedVersion, 10);
-  props.failed = true;
   props.globalConfigs = [{ ...current, version: 11, instructions_markdown: "并发更新" }];
   await render();
   assert.equal(field?.value, "本地新草稿");
@@ -537,15 +537,17 @@ test("RoleWorkbench 切换角色、项目与移除同版本覆盖时不串草稿
   await fill("textarea", "项目指令");
   await click("保存配置");
   assert.equal(saves[0]?.expected_version, undefined);
+  assert.equal(saves[0]?.expected_config_id, undefined);
   assert.ok(!container.querySelector(".rw-dirty-pill"));
   props.globalConfigs = [{ ...config }, makeGlobalConfig(other.id)];
   await render();
   assert.equal(text(), "项目指令", "全局清单先返回时仍应编辑刚创建的项目覆盖");
   await click("保存配置");
   assert.equal(saves[1]?.expected_version, project.version);
+  assert.equal(saves[1]?.expected_config_id, project.id);
   props.projConfigs = [{ ...role, role_id: role.id, project_config_id: project.id, project_config_version: project.version,
     project_config: project, global_config_id: config.id, global_config_version: config.version, config_source: "project" }];
-  props.onRemoveProjectConfig = () => { props.projConfigs = []; };
+  props.onRemoveProjectConfig = () => { props.removedConfigId = project.id; props.projConfigs = []; };
   await render();
   await fill("textarea", "覆盖草稿");
   await click("移除覆盖");
@@ -559,4 +561,165 @@ test("RoleWorkbench 切换角色、项目与移除同版本覆盖时不串草稿
   props.projectId = null;
   await render();
   assert.equal(text(), "已保存指令");
+});
+
+test("工作台拒绝跳版知悉与换记录重置，保留所读版本和本地草稿", async (t) => {
+  const { container, props, config, render, click, fill } = await setupWorkbench(t);
+  t.mock.method(api, "acknowledgeRoleConfigBuiltin", async () => ({ ...config, version: 9 }));
+  t.mock.method(api, "resetRoleConfigInstructions", async () => ({ ...config, id: "新记录", version: 8, instructions_markdown: null }));
+  const saves: RoleConfigInput[] = [];
+  props.onSaveConfig = async (_, body) => { saves.push(body); return undefined; };
+  await render();
+  await click("长期指令");
+  await fill("textarea", "不能被覆盖的正文");
+  await click("查看基线差异");
+  for (const action of ["标记已知悉", "重置为内置默认"]) {
+    await click(action);
+    if (action === "重置为内置默认") await click("确认重置");
+    assert.match(container.querySelector(".role-inline-error")?.textContent ?? "", /冲突/);
+    assert.equal(container.querySelector(".rw-editor-head .rw-meta-mono")?.textContent, "v7");
+    assert.equal(container.querySelector("textarea")?.value, "不能被覆盖的正文");
+    assert.ok(container.querySelector(".role-diff-panel"));
+  }
+  await click("保存配置");
+  assert.equal(saves[0]?.expected_config_id, config.id);
+  assert.equal(saves[0]?.expected_version, 7);
+});
+
+test("后台新增、删除和同版重建覆盖均保留草稿，明确重置后才切换来源", async (t) => {
+  const { container, props, role, config, render, click, fill } = await setupWorkbench(t);
+  props.projectId = "p1";
+  const project = (id: string) => ({
+    ...role, role_id: role.id, project_config_id: id, project_config_version: 1, config_source: "project" as const,
+    global_config_id: config.id, global_config_version: config.version,
+    project_config: { ...config, id, version: 1, project_id: "p1", instructions_markdown: id },
+  });
+  await render();
+  await click("长期指令");
+  for (const next of ["覆盖甲", "覆盖乙", ""]) {
+    await fill("textarea", "本地草稿");
+    props.projConfigs = next ? [project(next)] : [];
+    await render();
+    assert.equal(container.querySelector("textarea")?.value, "本地草稿");
+    assert.ok(container.querySelector(".rw-dirty-pill"));
+    assert.match(container.querySelector(".rw-inline-error")?.textContent ?? "", /配置.*变更/);
+    assert.ok(container.querySelector<HTMLButtonElement>(".rw-editor .rw-btn-primary")?.disabled);
+    await click("重置");
+    assert.equal(container.querySelector("textarea")?.value, next);
+    assert.ok(!container.querySelector(".rw-dirty-pill"));
+  }
+});
+
+async function setupSettings(t: TestContext, writeStatus: number, readStatus: number, projectId: string | null = null) {
+  const fixture = await setupWorkbench(t);
+  const { root, role, config, fill, click } = fixture;
+  const { MemoryRouter } = await import("react-router-dom");
+  const { AuthProvider } = await import("../auth");
+  const { SettingsPanel } = await import("../SettingsPanel");
+  const { clearToasts } = await import("../toast");
+  t.after(clearToasts);
+  const other = makeRole("role-test", "test", "测试", "role");
+  const state = { attempted: false, reads: 0, removed: false };
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false, has_users: false, bootstrap_available: false,
+    default_admin_credentials_active: false, session_ttl_days: 1 }));
+  t.mock.method(api, "agentRoles", async () => [role, other]);
+  t.mock.method(api, "skillSources", async () => []);
+  if (projectId) {
+    t.mock.method(api, "projectRoles", async () => [role, other]);
+    t.mock.method(api, "credentials", async () => []);
+    t.mock.method(api, "settings", async () => ({ effective_rules: {}, finding_protocol: null, effective_finding_protocol: null }));
+  }
+  // 从 HTTP 边界返回失败，覆盖 GET 的带状态错误与 PUT 的 ApiRequestError 两条真实解析路径。
+  const readPath = projectId ? `/api/projects/${projectId}/role-configs` : "/api/role-configs/global";
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (init?.method === "PUT" && path === `${readPath}/${role.id}`) {
+      state.attempted = true;
+      return Response.json({ error_code: writeStatus === 409 ? "ROLE_CONFIG_VERSION_CONFLICT" : "FORBIDDEN" },
+        { status: writeStatus });
+    }
+    if (path === readPath && state.attempted) {
+      state.reads++;
+      if (readStatus !== 200) return Response.json({ error: "无法读取配置" }, { status: readStatus });
+    }
+    if (path === "/api/role-configs/global") {
+      return Response.json([{ ...config, effective_instructions_markdown: "全局继承内容",
+        ...(writeStatus === 409 && state.attempted ? { version: 8, instructions_markdown: "最新正文" } : {}) },
+        makeGlobalConfig(other.id)]);
+    }
+    assert.equal(path, readPath);
+    return Response.json(state.removed ? [] : [{ ...role, role_id: role.id, config_source: "project", project_config_id: "覆盖甲",
+      project_config: { ...config, project_id: projectId, id: "覆盖甲" } }]);
+  });
+  await act(async () => root.render(
+    <MemoryRouter><AuthProvider><SettingsPanel projectId={projectId} variant="page" /></AuthProvider></MemoryRouter>,
+  ));
+  await click("长期指令");
+  await fill("textarea", "私有草稿");
+  await click("查看基线差异");
+  await click(projectId ? "继承基准" : "只读内置基线");
+  await click("查看最终生效预览");
+  assert.ok(fixture.container.querySelector(".role-diff-panel"));
+  assert.match(fixture.container.querySelector(".role-preview-panel")?.textContent ?? "", /私有草稿/);
+  await click("保存配置");
+  return { ...fixture, state };
+}
+
+for (const [write, read, projectId] of [[401, 401, null], [403, 403, null], [409, 403, null], [403, 200, null],
+  [403, 403, "p1"], [403, 200, "p1"]] as const) {
+  test(`${projectId ? "项目" : "全局"}设置页保存返回 ${write} 后重新读取 ${read}，仅确认读权失效时清除私有内容`, async (t) => {
+    const { container, state } = await setupSettings(t, write, read, projectId);
+    assert.equal(state.reads, 1);
+    if (read === 200) {
+      assert.equal(container.querySelector("textarea")?.value, "私有草稿");
+      assert.ok(container.querySelector(".role-diff-panel"));
+      assert.match(container.querySelector(".role-preview-panel")?.textContent ?? "", /私有草稿/);
+      assert.ok(container.querySelector(".rw-dirty-pill"));
+    } else {
+      assert.ok(!container.querySelector("textarea, .role-diff-panel, .role-preview-panel, .role-baseline-pre, .rw-dirty-pill"));
+      assert.doesNotMatch(container.textContent ?? "", /私有草稿|已保存指令|旧基线|新基线|全局继承内容/);
+      assert.match(container.textContent ?? "", /无权查看/);
+      assert.doesNotMatch(container.textContent ?? "", /保存失败/);
+    }
+  });
+}
+
+test("项目设置只有主动移除覆盖成功才丢弃当前草稿并回落到全局", async (t) => {
+  const { container, state, click } = await setupSettings(t, 409, 200, "p1");
+  let attempts = 0;
+  t.mock.method(api, "deleteProjectRoleConfig", async () => {
+    if (++attempts === 1) throw new Error("移除失败");
+    state.removed = true;
+    return { ok: true };
+  });
+  await click("移除覆盖");
+  assert.equal(container.querySelector("textarea")?.value, "私有草稿");
+  await click("移除覆盖");
+  assert.equal(container.querySelector("textarea")?.value, "");
+  assert.ok(!container.querySelector(".rw-dirty-pill, .role-diff-panel, .role-preview-panel"));
+  assert.doesNotMatch(container.textContent ?? "", /移除覆盖/);
+});
+
+test("设置页保存失败只属于本次草稿，重置、再次编辑及切换角色都会清除失败态", async (t) => {
+  const { container, click, fill } = await setupSettings(t, 409, 200);
+  const label = () => container.querySelector(".rw-editor .rw-btn-primary")?.textContent;
+  assert.equal(label(), "保存失败");
+  assert.equal(container.querySelector("textarea")?.value, "私有草稿");
+  await click("重置");
+  assert.equal(container.querySelector("textarea")?.value, "最新正文");
+  await fill("textarea", "重新编辑");
+  assert.equal(label(), "保存配置");
+  assert.doesNotMatch(container.textContent ?? "", /保存失败/);
+  await click("保存配置");
+  assert.equal(label(), "保存失败");
+  await fill("textarea", "继续编辑");
+  assert.equal(label(), "保存配置");
+  await click("保存配置");
+  assert.equal(label(), "保存失败");
+  const other = container.querySelectorAll<HTMLButtonElement>('.rw-role-list [role="option"]')[1]!;
+  await act(async () => other.click());
+  await click("放弃并切换");
+  await fill("textarea", "其他角色的草稿");
+  assert.equal(label(), "保存配置");
+  assert.doesNotMatch(container.textContent ?? "", /保存失败/);
 });

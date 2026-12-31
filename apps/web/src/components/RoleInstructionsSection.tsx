@@ -132,7 +132,7 @@ export function RoleInstructionsSection({
         {showBuiltinUi && canOpenBaselineDiff && baselineDiffOpen && (
           <RoleInstructionsDiffView
             title="内置基线差异"
-            beforeLabel={retained ? "知悉前基线" : "上次已确认基线"}
+            beforeLabel="上次已确认基线"
             afterLabel="当前内置基线"
             lines={baselineDiff?.lines ?? []}
             summary={baselineDiff?.summary ?? EMPTY_DIFF_SUMMARY}

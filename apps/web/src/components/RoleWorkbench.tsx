@@ -81,7 +81,8 @@ export interface RoleWorkbenchProps {
   loadError?: string | null;
   busy: boolean;
   saved: boolean;
-  failed: boolean;
+  readRevoked?: boolean;
+  removedConfigId?: string | null;
   onSaveConfig: (roleId: string, body: RoleConfigInput) => Promise<RoleConfigView | undefined>;
   onInstructionsSynced?: () => void;
   onRemoveProjectConfig?: (roleId: string) => void;
@@ -120,7 +121,8 @@ export function RoleWorkbench({
   loadError = null,
   busy,
   saved,
-  failed,
+  readRevoked = false,
+  removedConfigId,
   onSaveConfig,
   onInstructionsSynced,
   onRemoveProjectConfig,
@@ -227,6 +229,14 @@ export function RoleWorkbench({
     () => sortedRoles.find((r) => r.id === selectedRoleId) ?? null,
     [sortedRoles, selectedRoleId],
   );
+
+  useEffect(() => {
+    if (readRevoked) {
+      setPendingAction(null);
+      setEditorDirty(false);
+      setDirtyCount(0);
+    }
+  }, [readRevoked]);
 
   const guardUnsaved = (action: () => void) => {
     if (editorDirty && view === "roles") {
@@ -552,7 +562,8 @@ export function RoleWorkbench({
                   sourceDetails={sourceDetails}
                   busy={busy}
                   saved={saved}
-                  failed={failed}
+                  readRevoked={readRevoked}
+                  removedConfigId={removedConfigId}
                   activeSection={editorSection}
                   onSectionChange={setEditorSection}
                   onDirtyChange={(dirty, count) => {

@@ -16,7 +16,6 @@ import {
   allowedPlatformTools,
   requiredPlatformTools,
   resolvePlatformTools,
-  type PlatformToolConfig,
   type PlatformToolName,
 } from "@deepsonar/shared-types";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
@@ -29,7 +28,10 @@ import {
   type SkillSource,
   type SkillSourceDetail,
 } from "./api";
+import { FeedbackNotice } from "./FeedbackNotice";
+import { useOperationFeedback } from "./use-operation-feedback";
 import { ApiRequestError } from "./login-error";
+import { formOf, type ConfigForm } from "./role-config-form";
 import { RoleInstructionsSection } from "./components/RoleInstructionsSection";
 import { CliIcon } from "./components/CliBadge";
 import { SearchableSelect } from "./SearchableSelect";
@@ -51,63 +53,6 @@ import {
  */
 
 export type RoleEditorSection = "tools" | "general" | "instructions" | "modules";
-
-interface ConfigForm {
-  agent_cli: string;
-  dsh_task_mode: "standard" | "ptc";
-  model: string;
-  env_keys: string[];
-  env_vars: Record<string, string>;
-  config_files: Array<{ path: string; content: string }>;
-  instructions_mode: "append" | "replace";
-  instructions_markdown: string;
-  runtime_image_key: string;
-  modules: string[];
-  skills: string;
-  commands: string;
-  mcps: string;
-  subagents: string;
-  platform_tools: PlatformToolConfig;
-}
-
-const EMPTY: ConfigForm = {
-  agent_cli: "",
-  dsh_task_mode: "standard",
-  model: "",
-  env_keys: [],
-  env_vars: {},
-  config_files: [],
-  instructions_mode: "append",
-  instructions_markdown: "",
-  runtime_image_key: "",
-  modules: [],
-  skills: "[]",
-  commands: "[]",
-  mcps: "[]",
-  subagents: "[]",
-  platform_tools: {},
-};
-
-function formOf(cfg: RoleConfigView | null | undefined, isNewProjectOverride = false): ConfigForm {
-  if (!cfg) return EMPTY;
-  return {
-    agent_cli: cfg.agent_cli ?? "",
-    dsh_task_mode: cfg.dsh_task_mode ?? "standard",
-    model: cfg.model ?? "",
-    env_keys: cfg.env_keys ?? [],
-    env_vars: cfg.env_vars_json ?? {},
-    config_files: (cfg.config_files ?? []).map((file) => ({ path: file.path, content: file.content })),
-    instructions_mode: isNewProjectOverride ? "append" : (cfg.instructions_mode ?? "append"),
-    instructions_markdown: isNewProjectOverride ? "" : (cfg.instructions_markdown ?? ""),
-    runtime_image_key: cfg.runtime_image_key ?? "",
-    modules: cfg.modules_json ?? [],
-    skills: JSON.stringify(cfg.skills_json ?? [], null, 2),
-    commands: JSON.stringify(cfg.commands_json ?? [], null, 2),
-    mcps: JSON.stringify(cfg.mcps_json ?? [], null, 2),
-    subagents: JSON.stringify(cfg.subagents_json ?? [], null, 2),
-    platform_tools: cfg.platform_tools_json ?? {},
-  };
-}
 
 function parseJsonArray(text: string): Record<string, unknown>[] {
   const v = JSON.parse(text || "[]") as unknown;
@@ -151,30 +96,7 @@ function ToolSwitch({
   );
 }
 
-export function RoleConfigEditor({
-  title,
-  roleName,
-  roleKind,
-  isBuiltin = false,
-  globalEffectiveInstructions = null,
-  projectId,
-  initial,
-  credentials,
-  sources,
-  sourceDetails,
-  enabledSkillSourceIds = null,
-  busy,
-  saved = false,
-  failed = false,
-  onSave,
-  onInstructionsSynced,
-  onCancel,
-  onDirtyChange,
-  headerExtra,
-  defaultSection = "tools",
-  activeSection: controlledSection,
-  onSectionChange,
-}: {
+interface RoleConfigEditorProps {
   title: string;
   roleName: string;
   roleKind: "role" | "hub" | "system";
@@ -188,7 +110,8 @@ export function RoleConfigEditor({
   enabledSkillSourceIds?: string[] | null;
   busy: boolean;
   saved?: boolean;
-  failed?: boolean;
+  readRevoked?: boolean;
+  removedConfigId?: string | null;
   onSave: (body: RoleConfigInput) => Promise<RoleConfigView | undefined>;
   onInstructionsSynced?: () => void;
   onCancel: () => void;
@@ -197,7 +120,38 @@ export function RoleConfigEditor({
   defaultSection?: RoleEditorSection;
   activeSection?: RoleEditorSection;
   onSectionChange?: (section: RoleEditorSection) => void;
-}) {
+}
+
+export function RoleConfigEditor(props: RoleConfigEditorProps) {
+  // 确认读权失效时卸载表单，旧请求的回调不能再写入恢复后的编辑会话。
+  if (props.readRevoked) return <div role="alert" className="rw-inline-error">当前账号无权查看角色配置。</div>;
+  return <RoleConfigForm {...props} />;
+}
+
+function RoleConfigForm({
+  title,
+  roleName,
+  roleKind,
+  isBuiltin = false,
+  globalEffectiveInstructions = null,
+  projectId,
+  initial,
+  credentials,
+  sources,
+  sourceDetails,
+  enabledSkillSourceIds = null,
+  busy,
+  saved = false,
+  removedConfigId,
+  onSave,
+  onInstructionsSynced,
+  onCancel,
+  onDirtyChange,
+  headerExtra,
+  defaultSection = "tools",
+  activeSection: controlledSection,
+  onSectionChange,
+}: RoleConfigEditorProps) {
   const [lastInitial, setLastInitial] = useState(initial);
   const [activeView, setActiveView] = useState(initial);
   const isNewProjectOverride = Boolean(projectId && activeView?.project_id !== projectId);
@@ -208,6 +162,14 @@ export function RoleConfigEditor({
   const [collapsedGroups, setCollapsedGroups] = useState<Set<PlatformToolGroupId>>(() => new Set());
   const [expandedTools, setExpandedTools] = useState<Set<PlatformToolName>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<{ form: ConfigForm; message: string } | null>(null);
+  const { flash, clear, message } = useOperationFeedback();
+  const failed = failure?.form === form;
+  if (failure && !failed) setFailure(null);
+  useEffect(() => {
+    if (failure) flash(failure.message, "error");
+    else clear();
+  }, [failure, flash, clear]);
   const [baselineBusy, setBaselineBusy] = useState(false);
   const [baselineError, setBaselineError] = useState<string | null>(null);
   const [authRevoked, setAuthRevoked] = useState(false);
@@ -252,15 +214,14 @@ export function RoleConfigEditor({
     changedToolCount + (generalDirty ? 1 : 0) + (instructionsDirty ? 1 : 0) + (modulesDirty ? 1 : 0);
   const isDirty = dirtyCount > 0;
 
-  // 切换配置来源时重建表单。原记录有草稿时保留读版本，避免用外部新版本覆盖并发修改。
-  const incoming = initial !== lastInitial && !(failed && isDirty);
-  if (incoming) setLastInitial(initial);
-  // 新建项目覆盖后，全局清单可能先于项目清单返回，旧来源的刷新不能撤销刚创建的覆盖。
-  const sourceChanged = incoming && initial?.id !== activeView?.id
-    && (initial?.id !== lastInitial?.id || authRevoked);
-  const canRefresh = !isDirty && initial && activeView && initial.id === activeView.id
+  // 新建覆盖后全局列表可能先返回。只有父层的来源确实切换时才切换配置。
+  const sourceChanged = initial?.id !== activeView?.id && initial?.id !== lastInitial?.id;
+  const removed = removedConfigId && removedConfigId === activeView?.id && removedConfigId !== initial?.id;
+  const sourceConflict = sourceChanged && isDirty && !removed;
+  const canRefresh = initial && activeView && initial.id === activeView.id
     && initial !== activeView && initial.version >= activeView.version;
-  if (sourceChanged || canRefresh) {
+  if (initial !== lastInitial && !sourceConflict) setLastInitial(initial);
+  if (removed || (authRevoked && initial !== lastInitial) || (!isDirty && (sourceChanged || canRefresh))) {
     setActiveView(initial);
     setForm(formOf(initial, Boolean(projectId && initial?.project_id !== projectId)));
     setAuthRevoked(false);
@@ -331,9 +292,12 @@ export function RoleConfigEditor({
   const resetChanges = () => {
     setForm(baseline);
     setError(null);
+    setFailure(null);
+    setBaselineError(null);
   };
 
   const submit = async () => {
+    setFailure(null);
     try {
       if (isBuiltin && form.instructions_mode === "replace" && form.instructions_markdown.trim().length === 0) {
         setError("替换模式下指令正文不能为空；如需恢复默认请切回追加并留空。");
@@ -369,7 +333,7 @@ export function RoleConfigEditor({
         setBaselineError(null);
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setFailure({ form, message: `保存失败：${e instanceof Error ? e.message : e}` });
     }
   };
 
@@ -386,6 +350,12 @@ export function RoleConfigEditor({
         updated = await api.acknowledgeRoleConfigBuiltin(id, { expected_builtin_sha256, expected_version });
       } else {
         updated = await api.resetRoleConfigInstructions(id, { expected_version });
+      }
+      if (updated.id !== id || updated.version !== expected_version + 1) {
+        onInstructionsSynced?.();
+        throw new Error("角色配置冲突，草稿已保留。请核对最新配置后重试。");
+      }
+      if (action === "reset") {
         setForm((current) => ({
           ...current,
           instructions_mode: updated.instructions_mode ?? "append",
@@ -484,7 +454,7 @@ export function RoleConfigEditor({
           <button type="button" onClick={onCancel} className="rw-btn-ghost rw-close-btn" aria-label="收起">
             <X size={14} />
           </button>
-          <button type="button" onClick={submit} disabled={busy || baselineBusy || authRevoked} className="rw-btn-primary">
+          <button type="button" onClick={submit} disabled={busy || baselineBusy || authRevoked || sourceConflict} className="rw-btn-primary">
             <Save size={13} trigger="auto" />
             <span>{busy ? "保存中…" : saved ? "已保存" : failed && isDirty ? "保存失败" : "保存配置"}</span>
           </button>
@@ -513,9 +483,10 @@ export function RoleConfigEditor({
         })}
       </div>
 
-      {error && (
+      <FeedbackNotice kind="error" message={message} onDismiss={() => setFailure(null)} />
+      {(sourceConflict || error) && (
         <div role="alert" className="rw-inline-error">
-          {error}
+          {sourceConflict ? "角色配置来源已变更。请先复制要保留的草稿，再点「重置」载入最新配置。" : error}
         </div>
       )}
 
@@ -767,7 +738,7 @@ export function RoleConfigEditor({
                 baselineStatus={baselineStatus}
                 hasBuiltinUpdate={hasBuiltinUpdate}
                 key={activeView?.id}
-                actionBusy={baselineBusy || busy}
+                actionBusy={baselineBusy || busy || sourceConflict}
                 actionError={baselineError}
                 canManageBaselineActions={Boolean(activeView?.id && !isNewProjectOverride)}
                 onModeChange={(nextMode) => setForm((current) => ({ ...current, instructions_mode: nextMode }))}
