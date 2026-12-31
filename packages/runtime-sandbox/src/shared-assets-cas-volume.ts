@@ -195,6 +195,11 @@ export function isEligibleForSharedAssetsCas(input: {
   return true;
 }
 
+/** 计算 CAS 共享资产卷使用的项目/Finding 隔离作用域 SHA-256 哈希。 */
+export function computeSharedAssetsCasScopeHash(scopeKey: string): string {
+  return sha256Hex(assertSafeScopeKey(scopeKey));
+}
+
 /**
  * 计算不可变只读共享资产集合的内容寻址摘要。
  * 摘要绑定：协议版本 + 租户/项目 scopeHash + catalog.json 确定字节摘要 + 排序后的文件清单。
@@ -243,7 +248,7 @@ export function computeSharedAssetsCasDigest(input: {
   assertSharedAssetManifestPaths(normalizedFiles.map((file) => file.relativePath));
   normalizedFiles.sort((a, b) => compareCodePoint(a.relativePath, b.relativePath));
 
-  const scopeHash = sha256Hex(scopeKey);
+  const scopeHash = computeSharedAssetsCasScopeHash(scopeKey);
   const catalogJson = `${JSON.stringify(canonicalizeJsonValue(input.catalog), null, 2)}\n`;
   const catalogSha256 = sha256Hex(catalogJson);
   const digestPayload = JSON.stringify({
