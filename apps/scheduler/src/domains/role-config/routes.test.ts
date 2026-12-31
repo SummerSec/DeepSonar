@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Fastify from "fastify";
 import {
+  buildRoleConfigUpsertWarnings,
   INVALID_ROLE_CONFIG_ID,
   INVALID_ROLE_ID,
   registerRoleConfigRoutes,
@@ -59,4 +60,31 @@ test("RoleConfig path params reject non-UUID values before SQL", async () => {
       assertClientError(response, item.errorCode);
     }
   });
+});
+
+test("buildRoleConfigUpsertWarnings maps dropped_fields by actual field and reason (#2078)", () => {
+  assert.deepEqual(buildRoleConfigUpsertWarnings({ dropped_fields: [] }), []);
+
+  const passthroughWarnings = buildRoleConfigUpsertWarnings({
+    dropped_fields: [{
+      field: "allow_model_catalog_passthrough",
+      reason: "role_config_passthrough_retired_use_project_allowlist_or_env",
+    }],
+  });
+  assert.equal(passthroughWarnings.length, 1);
+  assert.equal(passthroughWarnings[0].category, "model_correctable");
+  assert.equal(passthroughWarnings[0].code, "ROLE_CONFIG_PASSTHROUGH_RETIRED");
+  assert.equal(passthroughWarnings[0].field, "allow_model_catalog_passthrough");
+  assert.match(passthroughWarnings[0].message, /allow_model_catalog_passthrough/);
+  assert.doesNotMatch(JSON.stringify(passthroughWarnings), /inherit_global|ROLE_CONFIG_MODEL_DROPPED_INHERIT_GLOBAL|project_managed/);
+
+  const genericWarnings = buildRoleConfigUpsertWarnings({
+    dropped_fields: [{ field: "custom_field", reason: "custom_reason" }],
+  });
+  assert.deepEqual(genericWarnings, [{
+    category: "model_correctable",
+    code: "ROLE_CONFIG_FIELD_DROPPED",
+    field: "custom_field",
+    message: "字段 custom_field 未落库（原因：custom_reason）。",
+  }]);
 });
