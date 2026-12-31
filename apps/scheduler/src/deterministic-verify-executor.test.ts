@@ -641,11 +641,8 @@ test("authorizationVerified=false 经 runManagedDeterministicVerification 返回
     policy: {
       findingId: FINDING_ID,
       subjectRevision: spec.subject_revision,
-      allowedScopes: ["https://target.example"],
+      allowedTargetScopes: ["https://target.example"],
       allowedRuntimeImageKeys: ["deepsonar-base"],
-      authorizationVerified: false,
-      allowEgress: false,
-      originJobId: ORIGIN_JOB_ID,
     },
     executor: exec,
     context: {
