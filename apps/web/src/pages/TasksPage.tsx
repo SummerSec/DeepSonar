@@ -30,7 +30,8 @@ import { FindingProtocolEditor } from "../FindingProtocolEditor";
 import { SearchableMultiSelect } from "../SearchableSelect";
 import { deriveCanvasLifecycle } from "../task-lifecycle";
 import { formatBeijingTime, nextBeijing8amLocalValue, parseDatetimeLocalToIso, scheduleTimeIssue } from "../task-schedule";
-import { SEED_SEVERITY_OPTIONS, COMPOSE_SEED_VERIFY_OPTIONS, defaultComposeTaskTemplate, filterComposeSeedCandidates, isComposeChainMode, MAX_COMPOSE_SEEDS, parseComposeSeedQuery } from "../composeTaskModel";
+import { SEED_SEVERITY_OPTIONS, COMPOSE_SEED_DISPOSITIONS, COMPOSE_SEED_VERIFY_OPTIONS, defaultComposeTaskTemplate, filterComposeSeedCandidates, isComposeChainMode, MAX_COMPOSE_SEEDS, parseComposeSeedQuery } from "../composeTaskModel";
+import { FINDING_VERIFY_LABELS, normalizeFindingVerifyKey } from "../finding-verification";
 import { DISPOSITION_OPTIONS, FilterSelect, PageHeader, PageSkeleton, PrimaryButton, SecondaryButton, SeverityBadge, formatTime } from "../ui";
 import { TaskEnvironmentFields } from "./TaskEnvironmentFields.js";
 import { TaskListCard } from "./TaskListCard";
@@ -132,7 +133,11 @@ function NewTaskForm({
     if (form.kind !== "compose") return;
     let active = true;
     setSeedLoading(true);
-    api.findings({ project_id: projectId })
+    api.findings({
+      project_id: projectId,
+      attention_scope: "all",
+      disposition: [...COMPOSE_SEED_DISPOSITIONS].join(","),
+    })
       .then((items) => {
         if (!active) return;
         const eligible = filterComposeSeedCandidates(items);
@@ -442,7 +447,7 @@ function NewTaskForm({
                         <span className="flex flex-wrap items-center gap-1.5">
                           <span className="text-[13px] font-medium text-[var(--text)]">{finding.title}</span>
                           <SeverityBadge severity={finding.severity} />
-                          <span className="ds-pill">{COMPOSE_SEED_VERIFY_OPTIONS.find((option) => option.value === String(finding.verify_status ?? "pending"))?.label ?? finding.verify_status ?? "待验证"}</span>
+                          <span className="ds-pill">{FINDING_VERIFY_LABELS[normalizeFindingVerifyKey(finding.verify_status)] ?? finding.verify_status ?? "待验证"}</span>
                           <span className="ds-pill">{DISPOSITION_OPTIONS.find((option) => option.value === String(finding.disposition ?? "open"))?.label ?? finding.disposition}</span>
                         </span>
                         <span className="mt-0.5 block truncate font-mono text-[11px] text-[var(--muted)]">{finding.profile} · {finding.canvas_title ?? "原任务未知"} · {finding.location ?? "无位置"}</span>
