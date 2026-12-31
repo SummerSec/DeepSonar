@@ -12,7 +12,8 @@ export interface QuotaScope {
 
 export function quotaKey(scope: QuotaScope) {
   if (scope.type === "platform") return "platform";
-  return scope.type === "finding" ? `finding:${scope.findingId}` : `project:${scope.projectId}`;
+  // PostgreSQL 按 UUID 比较归属，锁键和预留也必须忽略 UUID 的大小写。
+  return (scope.type === "finding" ? `finding:${scope.findingId}` : `project:${scope.projectId}`).toLowerCase();
 }
 
 export async function lockQuota(tx: ISql, scope: QuotaScope) {

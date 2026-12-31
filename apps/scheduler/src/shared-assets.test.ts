@@ -16,6 +16,7 @@ import {
   sharedAssetPathConflictMessage,
   validateAssetContentType,
 } from "./domains/shared-assets/index.js";
+import { quotaKey } from "./domains/shared-assets/upload-storage.js";
 import { MAX_RELATED_FINDING_IDS, parseRelatedFindingIds } from "./core.js";
 
 test("shared asset keys and mount paths reject traversal and host paths", () => {
@@ -47,6 +48,18 @@ test("#1144 同一挂载命名空间内的文件/目录前缀冲突在发布期�
   assert.equal(findSharedAssetPathConflict("a/b.json", ["a/b.json2", "a/b.json.bak"]), null);
   assert.equal(findSharedAssetPathConflict("project/a/b.json", ["finding/x/a/b.json"]), null);
   assert.equal(findSharedAssetPathConflict("a", ["b/c"]), null);
+});
+
+test("#2043 父子路径按完整目录段匹配，作用域锁按 UUID 归一", () => {
+  for (const key of ["a/🔥", "a/𠮷"]) {
+    const child = `${key}/dir/file.txt`;
+    assert.deepEqual(findSharedAssetPathConflict(child, [key]), { key, direction: "ancestor" });
+    assert.deepEqual(findSharedAssetPathConflict(key, [child]), { key: child, direction: "descendant" });
+    assert.equal(findSharedAssetPathConflict(key, [`${key}2/file.txt`]), null);
+  }
+  const id = "123e4567-e89b-12d3-a456-426614174000";
+  assert.equal(quotaKey({ type: "project", projectId: id.toUpperCase() }), `project:${id}`);
+  assert.equal(quotaKey({ type: "finding", findingId: id.toUpperCase() }), `finding:${id}`);
 });
 
 test("Agent publish schema is strict and cannot publish platform-owned runtime files", () => {

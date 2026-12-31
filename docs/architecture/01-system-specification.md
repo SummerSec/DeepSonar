@@ -902,11 +902,12 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：shared asset 必须声明 platform/project/finding scope、origin、logical key、版本和 SHA-256 CAS Blob；finding asset 必须与 Finding 同项目，key 必须拒绝绝对路径、`.`/`..`、反斜杠和控制字符。
 - 项目对平台共享文件的访问策略在读取和更新时返回相同类型的修订号，客户端可直接比较保存结果与重读值。
+- 同一平台、项目或 Finding 的活跃目录中，一个逻辑键不得同时用作文件和目录。创建或恢复资产时必须串行核对同一作用域内的同名键和父子路径；不同作用域相互独立。
 - 可恢复归档不授予永久删除权限。巡检、任务重试与删除仅按项目显式授权清理；人工审核保留或仍有活跃作业时不得按周期删除。归档时的调度暂停不阻止计算保留期；活跃画布（含取消归档后）暂停、未完成或终态未知时必须保留工件。手动永久删除必须确认预览项，提交时重新核对项目、版本与保护条件。
 - 消息附件和报告列出的文件只能按原引用复查。先校验项目归属和读取权限，再判断隔离、归档及完整性。隔离覆盖全部版本，禁止通过归档或删除改写其状态。按块校验完整原件，限制并发查阅，提交响应前再次核对隔离状态。
 - **决策来源**：资产可能是 PoC、证书、二进制或报告附件，需内容寻址和项目/Finding 隔离。
 - **实现状态**：as-built；数据库 trigger、key/MIME/size 校验共同约束 scope。#1649 在用户查阅时核对历史引用、版本及完整字节。目录区分活跃和归档，通用读取只接受活跃资产。
-- **代码入口**：[Shared asset application](../../apps/scheduler/src/domains/shared-assets/application.ts)、[shared asset schema](../../database/schema.sql)、[BlobStore](../../apps/scheduler/src/blob-store)、[查阅路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)。
+- **代码入口**：[共享资产](../../apps/scheduler/src/domains/shared-assets/application.ts)、[创建与恢复守卫](../../apps/scheduler/src/domains/shared-assets/activation.ts)、[shared asset schema](../../database/schema.sql)、[BlobStore](../../apps/scheduler/src/blob-store)、[查阅路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)。
 - **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:web-facts`。
 
 ### FR-ASSET-002 Agent 发布必须持有有效 Lease
@@ -914,7 +915,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **规范要求**：Agent origin 的 Asset 版本只能由仍处于 running、持有效 lease、拥有 sandbox 的 Job 发布；Job 终态或 Lease 过期后的迟到发布必须拒绝，不得覆盖 immutable key。
 - **决策来源**：迟到回调可能来自已取消沙箱，必须阻止越过终态的写入。
 - **实现状态**：as-built；应用锁和数据库 trigger 双重检查。
-- **代码入口**：[Shared asset publish guard](../../apps/scheduler/src/domains/shared-assets/application.ts)、[schema trigger](../../database/schema.sql)、[shared asset tests](../../apps/scheduler/src/shared-assets.test.ts)。
+- **代码入口**：[发布守卫](../../apps/scheduler/src/domains/shared-assets/activation.ts)、[schema trigger](../../database/schema.sql)、[shared asset tests](../../apps/scheduler/src/shared-assets.test.ts)。
 - **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:job-lifecycle`。
 
 ### FR-ASSET-003 Job 资产选择和只读挂载冻结
