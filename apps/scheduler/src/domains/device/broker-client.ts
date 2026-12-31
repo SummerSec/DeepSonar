@@ -1,4 +1,5 @@
 import { DeviceLeaseGrant, type DeviceRequirement } from "@deepsonar/shared-types";
+import { z } from "zod";
 import { config } from "../../config.js";
 import { rigForId, type DeviceRig } from "../../device-rigs.js";
 
@@ -114,13 +115,16 @@ export async function acquireDeviceOnBroker(input: {
   return parsed.data;
 }
 
-/** 释放租约。幂等：broker 对未知/已释放租约返回 200 或 404 都算成功。 */
+const brokerReleaseReceipt = z.strictObject({ ok: z.literal(true), released: z.boolean() });
+
+/** true 表示命中账本，false 表示租约不存在。HTTP 或回执异常不能当作幂等成功。 */
 export async function releaseDeviceOnBroker(input: {
   leaseId: string;
   deviceKey: string;
   reason?: string;
   rig: DeviceRig;
-}): Promise<void> {
+}): Promise<boolean> {
+  const reason = input.reason ?? "released";
   const response = await brokerFetch(
     input.rig,
     "/lease/release",
@@ -129,13 +133,31 @@ export async function releaseDeviceOnBroker(input: {
       body: JSON.stringify({
         lease_id: input.leaseId,
         device_key: input.deviceKey,
-        reason: input.reason ?? "released",
+        reason,
       }),
     },
     config.device.releaseTimeoutMs,
   );
-  if (response.ok || response.status === 404) return;
-  throw new DeviceNotAvailableError(
-    `device broker 释放租约失败（rig ${input.rig.id}，HTTP ${response.status}）`,
-  );
+  if (!response.ok) {
+    throw new DeviceNotAvailableError(
+      `device broker 释放租约失败（rig ${input.rig.id}，HTTP ${response.status}）`,
+    );
+  }
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new DeviceNotAvailableError("device broker 返回了无法解析的释放响应");
+  }
+  const parsed = brokerReleaseReceipt.safeParse(payload);
+  if (!parsed.success) throw new DeviceNotAvailableError("device broker 释放响应不符合契约");
+  if (!parsed.data.released) {
+    console.warn(JSON.stringify({
+      scope: "device", operation: "release_broker_lease_missing",
+      // 回滚时可能收到不可信的非 UUID 原键，不把它写进日志。
+      leaseId: z.uuid().safeParse(input.leaseId).data ?? null,
+      rigId: input.rig.id, reason, released: false,
+    }));
+  }
+  return parsed.data.released;
 }

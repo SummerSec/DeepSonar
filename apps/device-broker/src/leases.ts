@@ -161,7 +161,7 @@ export class LeaseStore {
     return { ok: true, lease, device };
   }
 
-  /** 幂等释放；未知租约也返回 released（Scheduler 侧把 404 当成功）。 */
+  /** 幂等释放：已结束的租约仍能命中，只有账本中不存在的 ID 才返回空租约。 */
   release(
     leaseId: string,
     reason: string,

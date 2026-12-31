@@ -79,7 +79,8 @@ export type DeviceLeaseEndpoint = z.infer<typeof DeviceLeaseEndpoint>;
 /** broker `/lease/acquire` 的成功响应（Scheduler 解析，不盲信 broker 输出）。 */
 export const DeviceLeaseGrant = z
   .object({
-    lease_id: z.string().trim().min(1).max(200),
+    // 保留账本原键。Scheduler 在落库前校验 UUID，拒绝时仍须按原键归还。
+    lease_id: z.string().min(1).max(200),
     device_key: z.string().trim().min(1).max(200),
     model: z.string().trim().max(120).nullish(),
     transport: z.enum(DEVICE_TRANSPORTS),
