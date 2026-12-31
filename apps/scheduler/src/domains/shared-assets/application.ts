@@ -19,6 +19,7 @@ import {
   SharedAssetDeliveryState,
   SharedAssetIsolationMode,
   SharedAssetLifecycle,
+  type SharedAssetListStatus,
   SharedAssetSelectionBasis,
 } from "@deepsonar/shared-types";
 import {
@@ -517,6 +518,7 @@ export type AssetListQuery = Partial<AssetSelections> & {
   artifactRole?: SharedAssetArtifactRole;
   domainTag?: string;
   sourceCanvasId?: string;
+  status?: SharedAssetListStatus;
 };
 
 export async function listSharedAssets(input: AssetListQuery & {
@@ -580,7 +582,7 @@ export async function listSharedAssets(input: AssetListQuery & {
       FROM shared_assets a
       JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version
       LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
-      WHERE ${owner} AND a.status='active'
+      WHERE ${owner} AND a.status=${input.status ?? "active"}
         ${searchCond}
         ${labelCond}
         ${lifecycleCond}

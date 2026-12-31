@@ -1,13 +1,14 @@
 import { DownloadSimple, Eye, File, PencilSimple, Trash, X } from "@phosphor-icons/react";
-import { assetFacets, type SharedAssetRetentionSweepResult } from "@deepsonar/shared-types";
-import { Target } from "kubai-icons-react";
+import { assetFacets, type SharedAssetListStatus } from "@deepsonar/shared-types";
+import { RotateCw, Target } from "kubai-icons-react";
 import { memo, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, AssetReadError, AssetUnavailableError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy, type SharedAssetFilter } from "./api";
 import { AssetDirectoryFilters, BUSINESS_LABEL_KEYS } from "./components/AssetDirectoryFilters";
+import { SharedAssetRetentionPanel } from "./components/SharedAssetRetentionPanel";
 import { SharedAssetUpload } from "./components/SharedAssetUpload";
 import { PAGE_SIZE, readAssetWindow, type AssetWindow, type PageAction } from "./shared-asset-directory";
-import { AssetWriteError, facetText, formatBytes, retentionHoldReasonLabels, usageStatusLabel } from "./shared-asset-display";
+import { AssetWriteError, facetText, formatBytes, usageStatusLabel, writeFailure } from "./shared-asset-display";
 import { formatDate } from "./ui";
 import { useAuth } from "./auth";
 import { SharedAssetDetailDrawer } from "./components/SharedAssetDetailDrawer";
@@ -25,7 +26,7 @@ const rowIcons = {
   remove: <Trash size={15} />,
 };
 
-const FileSummary = memo(function FileSummary({ asset }: { asset: SharedAsset }) {
+const FileSummary = memo(function FileSummary({ asset, archivedView = false }: { asset: SharedAsset; archivedView?: boolean }) {
   const summary = asset.labels_json?.summary;
   const c = asset.classification;
   const confirmed = assetFacets.map(key => facetText(c[key], c[key].length > 2)).filter(Boolean);
@@ -34,17 +35,19 @@ const FileSummary = memo(function FileSummary({ asset }: { asset: SharedAsset })
   const labels = [...confirmed, ...(suggestions.length ? ["建议", ...suggestions] : []), status].filter(Boolean).join(" · ");
   const usage = asset.usage;
   const retention = asset.retention;
-  const usageLine = usage
-    ? [
-        usageStatusLabel(usage),
-        usage.last_used_at
-          ? `最后使用 ${formatDate(usage.last_used_at)}`
-          : usage.last_accessed_at
-            ? `最后访问 ${formatDate(usage.last_accessed_at)}`
-            : "",
-        retention?.enabled && retention.expires_at ? `预计归档 ${formatDate(retention.expires_at)}` : "",
-      ].filter(Boolean).join(" · ")
-    : "";
+  const usageLine = archivedView
+    ? (asset.archived_at ? `归档于 ${formatDate(asset.archived_at)}` : "已归档")
+    : usage
+      ? [
+          usageStatusLabel(usage),
+          usage.last_used_at
+            ? `最后使用 ${formatDate(usage.last_used_at)}`
+            : usage.last_accessed_at
+              ? `最后访问 ${formatDate(usage.last_accessed_at)}`
+              : "",
+          retention?.enabled && retention.expires_at ? `预计归档 ${formatDate(retention.expires_at)}` : "",
+        ].filter(Boolean).join(" · ")
+      : "";
   return <>
     {summary && (
       <p className="mt-1 truncate text-[12px] text-[var(--text-secondary,var(--muted))]" title={summary}>
@@ -67,6 +70,7 @@ const FileSummary = memo(function FileSummary({ asset }: { asset: SharedAsset })
 function AssetRows({
   assets,
   writable,
+  archivedView = false,
   pendingDelete,
   busy,
   onInspect,
@@ -79,11 +83,13 @@ function AssetRows({
   onConfirmDelete,
   onCancelDelete,
   onUseInTask,
+  onRestore,
 }: {
   assets: SharedAsset[];
   rowError?: { id: string; content: React.ReactNode; below?: boolean };
   staleVersions?: string[];
   writable: boolean;
+  archivedView?: boolean;
   pendingDelete: Pick<SharedAsset, "id" | "version_id"> | null;
   busy: boolean;
   onInspect: (asset: SharedAsset, preview?: boolean) => void;
@@ -94,6 +100,7 @@ function AssetRows({
   onConfirmDelete?: (asset: SharedAsset) => void;
   onCancelDelete?: () => void;
   onUseInTask?: (asset: SharedAsset) => void;
+  onRestore?: (asset: SharedAsset) => void;
 }) {
   const [downloading, setDownloading] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<{ versionId: string; error: AssetReadError } | null>(null);
@@ -125,29 +132,55 @@ function AssetRows({
         return (
           <div key={asset.id} data-asset-row={asset.id} className="scroll-my-1 py-3 space-y-2">
             <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
-              <button
-                type="button"
-                data-asset-id={asset.id}
-                onClick={() => onInspect(asset)}
-                className="min-w-0 text-left group"
-              >
-                <div className="flex min-w-0 items-center gap-2">
-                  {rowIcons.file}
-                  <span className={`${confirming ? "break-all" : "truncate"} font-mono text-[13px] text-[var(--text)] group-hover:underline`} title={asset.logical_key}>
-                    {asset.logical_key}
-                  </span>
-                  <span className="ds-pill shrink-0 font-mono">v{asset.version}</span>
+              {archivedView ? (
+                <div className="min-w-0 text-left">
+                  <div className="flex min-w-0 items-center gap-2">
+                    {rowIcons.file}
+                    <span className="truncate font-mono text-[13px] text-[var(--text)]" title={asset.logical_key}>
+                      {asset.logical_key}
+                    </span>
+                    <span className="ds-pill shrink-0 font-mono">v{asset.version}</span>
+                    <span className="ds-pill shrink-0">已归档</span>
+                  </div>
+                  <FileSummary asset={asset} archivedView />
                 </div>
-                {confirming ? <div className="grid">
-                  <div className="invisible col-start-1 row-start-1 min-w-0"><FileSummary asset={asset} /></div>
-                  <span id={warning} className="col-start-1 row-start-1 mt-1 text-[12px] text-[var(--badge-failed)]">
-                    有引用则归档，否则永久删除，无法撤销
-                  </span>
-                </div> : <FileSummary asset={asset} />}
-              </button>
+              ) : (
+                <button
+                  type="button"
+                  data-asset-id={asset.id}
+                  onClick={() => onInspect(asset)}
+                  className="min-w-0 text-left group"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    {rowIcons.file}
+                    <span className={`${confirming ? "break-all" : "truncate"} font-mono text-[13px] text-[var(--text)] group-hover:underline`} title={asset.logical_key}>
+                      {asset.logical_key}
+                    </span>
+                    <span className="ds-pill shrink-0 font-mono">v{asset.version}</span>
+                  </div>
+                  {confirming ? <div className="grid">
+                    <div className="invisible col-start-1 row-start-1 min-w-0"><FileSummary asset={asset} /></div>
+                    <span id={warning} className="col-start-1 row-start-1 mt-1 text-[12px] text-[var(--badge-failed)]">
+                      有引用则归档，否则永久删除，无法撤销
+                    </span>
+                  </div> : <FileSummary asset={asset} />}
+                </button>
+              )}
               <div className="flex flex-wrap items-center gap-1">
                 {!issue?.below && issue?.content}
-                {confirming && onConfirmDelete && onCancelDelete ? (
+                {archivedView ? (
+                  writable && onRestore ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      aria-label={`恢复 ${asset.logical_key}`}
+                      onClick={() => onRestore(asset)}
+                      className="ds-chip-btn min-h-11 px-2.5 text-[12px]"
+                    >
+                      <RotateCw size={13} trigger="auto" />恢复
+                    </button>
+                  ) : null
+                ) : confirming && onConfirmDelete && onCancelDelete ? (
                   // 保留原来四个操作和三处间隔的宽度，原位再点一次落在“取消”。
                   <div role="group" data-delete-version={asset.version_id} aria-label={`删除「${asset.logical_key}」`} aria-describedby={warning}
                     className="flex w-[11.75rem] max-w-full flex-wrap items-center justify-end gap-1.5" onKeyDown={event => {
@@ -252,22 +285,9 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
   const counts = directory?.awaitingCounts ? null : directory?.counts ?? null;
   const [policy, setPolicy] = useState<SharedAssetPolicy | null>(null);
   const [policyError, setPolicyError] = useState(false);
-  const [retentionDraft, setRetentionDraft] = useState<{ enabled: boolean; days: string } | null>(null);
-  const savedEnabled = policy?.retention_enabled ?? true;
-  const savedDays = policy?.retention_days ?? 90;
-  const retention = retentionDraft ?? { enabled: savedEnabled, days: String(savedDays) };
-  const days = Number(retention.days);
-  const validDays = Number.isInteger(days) && days >= 1 && days <= 3650;
-  const retentionChanged = retention.enabled !== savedEnabled || days !== savedDays;
-  const retentionInput = useRef<HTMLInputElement>(null);
-  const [sweepPreview, setSweepPreview] = useState<SharedAssetRetentionSweepResult | null>(null);
-  const [sweepAction, setSweepAction] = useState<"preview" | "archive" | null>(null);
-  const sweepBusy = sweepAction !== null;
-  const batchSize = sweepPreview?.candidates.length ?? 0;
-  const previewButton = useRef<HTMLButtonElement>(null);
   const [filter, setFilter] = useState<SharedAssetFilter>({});
+  const archivedView = filter.status === "archived";
   const [busy, setBusy] = useState(false);
-  const canSaveRetention = retentionChanged && validDays && !busy && !sweepBusy;
   const [loading, setLoading] = useState(true);
   const [retryPage, setRetryPage] = useState<PageAction | null>(null);
   const section = useRef<HTMLElement>(null);
@@ -336,7 +356,6 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
       .then((value) => {
         if (!active) return;
         setPolicy(value);
-        setSweepPreview(null);
         setPolicyError(false);
       })
       .catch(() => { if (active) setPolicyError(true); });
@@ -453,26 +472,6 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
   }
 
   function refresh() { setReload({}); }
-  async function sweepRetention(action: "preview" | "archive", trigger: HTMLButtonElement) {
-    if (!projectId || busy || sweepBusy || retentionChanged) return;
-    setSweepAction(action); setError(null); setNotice(null);
-    let preview: SharedAssetRetentionSweepResult | null = null;
-    try {
-      if (action === "preview") {
-        preview = await api.sweepSharedAssetRetention(projectId, { dry_run: true });
-        return;
-      }
-      const applied = await api.sweepSharedAssetRetention(projectId, { dry_run: false, limit: batchSize });
-      setNotice(`本次归档 ${applied.archived_count} 项资产，可恢复。`);
-      refresh();
-    } catch {
-      setError({ message: action === "preview" ? "预览归档影响失败，请稍后重试。" : "无法确认归档结果，请重新预览归档影响。" });
-    } finally {
-      if (action === "archive" && document.activeElement === trigger) previewButton.current?.focus({ preventScroll: true });
-      setSweepPreview(preview);
-      setSweepAction(null);
-    }
-  }
   function refreshFile(unavailable?: AssetReadError, assetId?: string) {
     if (!canUpdate()) return;
     if (!unavailable) return refresh();
@@ -517,6 +516,41 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
     setRetryPage(null);
     setLoading(true);
     saved(res.mode === "archived" ? "已移出目录，原引用仍可复查。" : `已删除 ${asset.logical_key}。`);
+  }
+  async function restore(asset: SharedAsset) {
+    if (busy || !canUpdate()) return;
+    setBusy(true); setError(null); setNotice(null);
+    try {
+      await api.restoreSharedAsset(asset.id);
+      if (!canUpdate()) return;
+      request.current++;
+      setDirectory(current => current && {
+        ...current,
+        items: current.items.filter(item => item.id !== asset.id),
+        rangeChanged: false,
+        awaitingCounts: true,
+      });
+      setRetryPage(null);
+      setNotice(`已恢复 ${asset.logical_key}。`);
+      refresh();
+    } catch (err) {
+      if (!canUpdate()) return;
+      if (err instanceof AssetUnavailableError) return refreshFile(err, asset.id);
+      setError({ id: asset.id, message: writeFailure(err) });
+    } finally {
+      setBusy(false);
+    }
+  }
+  function switchStatus(next: SharedAssetListStatus) {
+    if ((filter.status ?? "active") === next) return;
+    setSelected(null);
+    setPendingDelete(null);
+    setError(null);
+    setNotice(null);
+    setFilter(current => {
+      const { status: _ignored, ...rest } = current;
+      return next === "archived" ? { ...rest, status: "archived" } : rest;
+    });
   }
   async function remove(asset: SharedAsset) {
     if (busy) return;
@@ -610,119 +644,49 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
         {policyError && <div role="alert" className="ds-inline-alert">
           暂时无法确认平台共享数据是否启用。<button type="button" className="ds-chip-btn" onClick={refresh}>重新加载</button>
         </div>}
-        {projectId && policy && !policyError && (() => {
-          const retentionSummary = `保留与自动归档策略 · ${savedEnabled
-            ? `已开启（${savedDays} 天无使用记录后可恢复归档）`
-            : "已关闭（不自动归档）"}`;
-          if (!writable) {
-            return (
-              <div className="mb-3 rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] px-3.5 py-2.5 text-[12px] font-medium text-[var(--text)]">
-                {retentionSummary}
-              </div>
-            );
-          }
-          return (
-            <details className="mb-3 rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] px-3.5 py-2.5 text-[12px]">
-              <summary className="cursor-pointer select-none font-medium text-[var(--text)]">
-                {retentionSummary}
-              </summary>
-              <div className="mt-3 space-y-2.5 text-[var(--muted)]">
-                <div className="flex flex-wrap items-center gap-3">
-                  <label className="ds-check-label text-[12px] text-[var(--text)]">
-                    <input type="checkbox" checked={retention.enabled} disabled={busy || sweepBusy}
-                      onChange={event => {
-                        setRetentionDraft({ ...retention, enabled: event.target.checked });
-                        setSweepPreview(null);
-                      }} />
-                    启用自动归档
-                  </label>
-                  <label className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text)]">
-                    <span className="whitespace-nowrap">保留天数</span>
-                    <input ref={retentionInput} type="number" min={1} max={3650} value={retention.days} aria-invalid={!validDays}
-                      disabled={busy || sweepBusy}
-                      onChange={event => {
-                        setRetentionDraft({ ...retention, days: event.target.value });
-                        setSweepPreview(null);
-                      }}
-                      className="theme-input-surface ds-input w-24 py-1 text-[12px]" />
-                  </label>
-                  <button type="button" disabled={!validDays} aria-disabled={!canSaveRetention}
-                    className="ds-chip-btn min-h-9 text-[12px] aria-disabled:opacity-50"
-                    onClick={async () => {
-                      if (!canSaveRetention) return;
-                      setBusy(true); setError(null); setNotice(null);
-                      try {
-                        const savedPolicy = await api.updateSharedAssetPolicy(projectId, {
-                          retention_enabled: retention.enabled, retention_days: days,
-                        });
-                        setPolicy(savedPolicy);
-                        setRetentionDraft(null);
-                        setSweepPreview(null);
-                        setNotice(savedPolicy.retention_enabled
-                          ? `已开启自动归档策略（保留 ${savedPolicy.retention_days} 天）。`
-                          : "已关闭自动归档策略。");
-                        refresh();
-                      } catch {
-                        setError({ message: "保存保留策略失败，请检查输入后重试。" });
-                      } finally { setBusy(false); }
-                    }}
-                  >
-                    保存保留策略
-                  </button>
-                  {retentionChanged && <>
-                    <button type="button" className="ds-chip-btn min-h-9 text-[12px]" disabled={busy || sweepBusy}
-                      onClick={() => {
-                        setRetentionDraft(null);
-                        retentionInput.current?.focus({ preventScroll: true });
-                      }}>撤销修改</button>
-                    <span role="status">{validDays ? "请先保存或撤销修改，再预览归档影响。" : "保留天数须为 1 至 3650 的整数。"}</span>
-                  </>}
-                  <button ref={previewButton} type="button" disabled={retentionChanged} aria-disabled={retentionChanged || busy || sweepBusy}
-                    className="ds-chip-btn min-h-9 text-[12px]"
-                    onClick={event => sweepRetention("preview", event.currentTarget)}
-                  >
-                    {sweepAction === "preview" ? "评估中…" : "预览归档影响"}
-                  </button>
-                  {!retentionChanged && savedEnabled && batchSize > 0 && (
-                    <button type="button" aria-disabled={busy || sweepBusy}
-                      className="ds-primary-btn min-h-9 text-[12px]"
-                      onClick={event => sweepRetention("archive", event.currentTarget)}
-                    >
-                      {sweepAction === "archive" ? "归档中…" : `本次最多归档 ${batchSize} 项`}
-                    </button>
-                  )}
-                </div>
-                {sweepPreview && !sweepBusy && (
-                  <div role="status" className="rounded-lg border border-[var(--line)] bg-[var(--surface)] p-2.5 text-[12px] space-y-1">
-                    <p className="text-[var(--text)]">
-                      扫描活跃项目资产 {sweepPreview.scanned} 项，符合可恢复归档条件 {sweepPreview.eligible_count} 项（仅预览，未改动资产）。
-                    </p>
-                    {Object.keys(sweepPreview.protected_counts).length > 0 && (
-                      <p>
-                        受保护原因：
-                        {Object.entries(sweepPreview.protected_counts)
-                          .map(([reason, count]) => `${retentionHoldReasonLabels[reason as keyof typeof retentionHoldReasonLabels] ?? reason} ${count}`)
-                          .join(" · ")}
-                      </p>
-                    )}
-                  </div>
-                )}
-              </div>
-            </details>
-          );
-        })()}
-        {writable && access && <SharedAssetUpload ref={forgetUploadTarget} projectId={projectId} busy={busy} setBusy={setBusy} onSaved={saved}
+        {projectId && policy && !policyError && (
+          <SharedAssetRetentionPanel
+            projectId={projectId}
+            policy={policy}
+            writable={writable}
+            busy={busy}
+            setBusy={setBusy}
+            setPolicy={setPolicy}
+            setError={setError}
+            setNotice={setNotice}
+            onRefresh={refresh}
+          />
+        )}
+        {writable && access && !archivedView && <SharedAssetUpload ref={forgetUploadTarget} projectId={projectId} busy={busy} setBusy={setBusy} onSaved={saved}
           onReviewed={refreshFile} onStart={() => { setNotice(null); setError(null); }} />}
         {!errorAt && message}
         {notice && <div role="status" className="flex items-center justify-between gap-2 break-all text-[13px]">
           {notice}<button type="button" aria-label="关闭提示" className="ds-chip-btn" onClick={() => setNotice(null)}><X size={14} /></button>
         </div>}
+        <div role="group" aria-label="资产状态" className="mb-3 inline-flex items-center rounded-lg border border-[var(--line)] bg-[var(--surface-tint)] p-0.5 text-[12px]">
+          {(["active", "archived"] as const).map(status => {
+            const active = (filter.status ?? "active") === status;
+            return (
+              <button
+                key={status}
+                type="button"
+                aria-pressed={active}
+                onClick={() => switchStatus(status)}
+                className={`rounded-md px-3 py-1 font-medium transition-colors ${
+                  active ? "bg-[var(--surface)] text-[var(--text)] shadow-sm" : "text-[var(--muted)] hover:text-[var(--text)]"
+                }`}
+              >
+                {status === "active" ? "活跃" : "归档"}
+              </button>
+            );
+          })}
+        </div>
         <AssetDirectoryFilters value={filter} onChange={setFilter} counts={counts} result={result} labelOptions={labelOptions} />
         {!retryAt && !errorAt && failure}
         {!loading && !loadError && !assets.length && <p className="py-6 text-center text-[13px] text-[var(--muted)]">
           {hasFacet && counts?.pending && (filter.match || !counts.suggested) ? "清空筛选后可按名称查找。"
             : filter.match ? "没有其他建议匹配。" : hasFacet && counts?.suggested ? `没有精确匹配，可查看 ${counts.suggested} 个建议匹配的文件。`
-            : filtered ? "没有符合条件的文件，请调整或清空筛选。" : "暂时没有共享文件。"}
+            : filtered ? "没有符合条件的文件，请调整或清空筛选。" : archivedView ? "暂时没有归档文件。" : "暂时没有共享文件。"}
         </p>}
         {offset > 0 && <div className="flex flex-wrap items-center gap-2">
           {pageButton("previous", `查看前 ${PAGE_SIZE} 个`)}
@@ -731,20 +695,24 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
         {directory?.rangeChanged && <p role="status" data-asset-range="" className="text-[13px] text-[var(--muted)]">
           目录已变化，原位置已不在当前范围。现显示第 {offset + 1}–{offset + assets.length} 个文件。
         </p>}
-        <AssetRows assets={assets} writable={writable} pendingDelete={pendingDelete} busy={busy}
+        <AssetRows assets={assets} writable={writable} archivedView={archivedView} pendingDelete={pendingDelete} busy={busy}
           staleVersions={directory?.staleVersions}
           rowError={retryAt ? { id: retryAt, content: failure } : errorAt
             ? { id: errorAt, below: true, content: <>{message}{failure}</> }
             : undefined}
           onRefresh={refreshFile} onDownload={downloadFile}
-          onInspect={(asset, preview) => { setPendingDelete(null); setSelected({ asset, editing: false, preview }); }}
+          onInspect={(asset, preview) => {
+            if (archivedView) return;
+            setPendingDelete(null); setSelected({ asset, editing: false, preview });
+          }}
           onEdit={asset => { setPendingDelete(null); setSelected({ asset, editing: true }); }}
           onRequestDelete={({ id, version_id }) => {
             setError(current => current?.id === id ? null : current);
             setPendingDelete({ id, version_id });
           }}
           onConfirmDelete={(asset) => void remove(asset)} onCancelDelete={() => setPendingDelete(null)}
-          onUseInTask={onUseInTask} />
+          onUseInTask={archivedView ? undefined : onUseInTask}
+          onRestore={archivedView ? (asset => void restore(asset)) : undefined} />
         {hasMore && assets.length > 0 && <div ref={loadMoreAssetsSentinel} data-infinite-sentinel="shared-assets" className="flex flex-wrap items-center gap-2">
           {pageButton("next", "加载更多")}
         </div>}

@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 118);
+INSERT INTO schema_meta (id, version) VALUES ('global', 119);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1230,6 +1230,8 @@ CREATE INDEX shared_assets_project_lifecycle_idx
   ON shared_assets (project_id, lifecycle, status, created_at DESC) WHERE scope_type = 'project';
 CREATE INDEX shared_assets_source_canvas_idx
   ON shared_assets (source_canvas_id, status) WHERE source_canvas_id IS NOT NULL;
+CREATE INDEX shared_assets_archived_purge_idx
+  ON shared_assets (project_id, archived_at) WHERE scope_type = 'project' AND status = 'archived';
 CREATE INDEX shared_assets_domain_tags_gin_idx
   ON shared_assets USING gin (domain_tags_json);
 CREATE INDEX shared_assets_finding_active_idx
@@ -1343,9 +1345,11 @@ CREATE TRIGGER shared_asset_agent_publish_guard_trigger
 CREATE TABLE shared_asset_project_policies (
   project_id uuid PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
   platform_enabled boolean NOT NULL DEFAULT false,
-  -- 共享资产保留与过期自动归档策略（#1807）：默认开启 90 天可恢复归档，项目管理员可调整保留天数或显式关闭。
+  -- 共享资产保留与两段式自动清理策略（#1807 / #2014）：默认开启 90 天不活跃归档、30 天归档宽限后物理删除、7 天任务交接产物清理。
   retention_enabled boolean NOT NULL DEFAULT true,
   retention_days integer DEFAULT 90 CHECK (retention_days IS NULL OR (retention_days >= 1 AND retention_days <= 3650)),
+  canvas_artifact_retention_days integer NOT NULL DEFAULT 7 CHECK (canvas_artifact_retention_days >= 1 AND canvas_artifact_retention_days <= 365),
+  archived_purge_days integer NOT NULL DEFAULT 30 CHECK (archived_purge_days >= 1 AND archived_purge_days <= 3650),
   retention_action text NOT NULL DEFAULT 'archive' CHECK (retention_action IN ('archive')),
   revision bigint NOT NULL DEFAULT 1,
   updated_by text,

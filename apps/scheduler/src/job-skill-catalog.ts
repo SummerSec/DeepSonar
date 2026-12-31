@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { getSharedAssetBlobStore, sharedAssetBlobUri } from "./blob-store/index.js";
+import { lockSharedAssetBlob } from "./domains/shared-assets/blob-gc.js";
 import type { RoleRuntimeSnapshotTransaction } from "./domains/role-runtime-snapshot/ports.js";
 import { canonical } from "./domains/project-knowledge/types.js";
 import { config } from "./config.js";
@@ -120,11 +121,18 @@ export async function persistSkillSourceManifest(
   if (sha256(await store.get(uri)) !== hash) {
     throw new JobSkillCatalogError("JOB_SKILL_CATALOG_INTEGRITY", "Skill source manifest persistence failed");
   }
-  // Indexing is idempotent. The caller publishes the pointer only after CAS is durable.
-  await db`
-    INSERT INTO shared_asset_blobs (content_sha256, bytes, content_type, blob_uri)
-    VALUES (${hash}, ${bytes.byteLength}, ${"application/json"}, ${uri})
-    ON CONFLICT (content_sha256) DO NOTHING`;
+  const register = async (exec: CatalogDb) => {
+    await lockSharedAssetBlob(exec as unknown as import("postgres").ISql, hash);
+    // Re-check object presence inside the blob lock in case a concurrent GC ran between put and insert.
+    if (!await store.exists(uri)) await store.put(uri, bytes, { contentType: "application/json" });
+    await exec`
+      INSERT INTO shared_asset_blobs (content_sha256, bytes, content_type, blob_uri)
+      VALUES (${hash}, ${bytes.byteLength}, ${"application/json"}, ${uri})
+      ON CONFLICT (content_sha256) DO NOTHING`;
+  };
+  const maybeTx = db as CatalogDb & { begin?: <T>(fn: (tx: CatalogDb) => Promise<T>) => Promise<T> };
+  if (typeof maybeTx.begin === "function") await maybeTx.begin(register);
+  else await register(db);
   return hash;
 }
 

@@ -10,6 +10,7 @@ export class AssetConflict extends Error {
   constructor(code: string, readonly details: {
     asset_id?: string; current_version?: number; metadata_etag?: string;
     classification_revision?: number; duplicate_version?: number;
+    conflict_key?: string; conflict_direction?: string;
   }) { super(code); }
 }
 

@@ -606,6 +606,18 @@ export const config = {
       3600,
       7 * 24 * 3600,
     ),
+    /** 共享资产不可变 CAS 卷周期 GC 间隔（秒，0 表示关闭，#1797 / #2014）。 */
+    casVolumeGcIntervalSec: boundedNonNegativeInt(
+      "DEEPSONAR_SHARED_ASSETS_CAS_GC_INTERVAL_SEC",
+      3600,
+      7 * 24 * 3600,
+    ),
+    /** 共享资产不可变 CAS 卷最小空闲保留时长（秒，默认 24 小时，#1797 / #2014）。 */
+    casVolumeMaxIdleSec: boundedNonNegativeInt(
+      "DEEPSONAR_SHARED_ASSETS_CAS_MAX_IDLE_SEC",
+      86_400,
+      30 * 24 * 3600,
+    ),
   },
 
   workspaceSnapshots: {

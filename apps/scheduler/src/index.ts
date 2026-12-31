@@ -1,6 +1,7 @@
 import { startAssetUploadCleanup } from "./domains/shared-assets/upload-storage.js";
 import { startAssetClassificationBackfill } from "./domains/shared-assets/classification-backfill.js";
 import { startSharedAssetRetentionCleanup } from "./domains/shared-assets/usage-retention.js";
+import { startSharedAssetsCasVolumeGc } from "./shared-assets-cas-gc.js";
 import { startFindingFeatureWorker } from "./domains/project-finding-research/worker.js";
 import { bootFindingQualityAssets } from "./domains/project-finding-research/quality-assets.js";
 import { startFindingQualityWorker } from "./domains/project-finding-research/quality-worker.js";
@@ -106,6 +107,7 @@ async function main() {
       registerStop(startAssetUploadCleanup());
       registerStop(startAssetClassificationBackfill());
       registerStop(startSharedAssetRetentionCleanup());
+      registerStop(startSharedAssetsCasVolumeGc());
       registerStop(startFindingFeatureWorker());
       const stopQualityWorker = startFindingQualityWorker();
       registerStop(() => {

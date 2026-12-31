@@ -1,7 +1,7 @@
 import { z } from "zod";
 import {
   AssetClassificationChanges, assetDomains, assetEvidenceCodes, assetFacets, assetFormats, assetKinds, assetPlatforms,
-  sharedAssetArtifactRoles, SharedAssetDomainTags, sharedAssetLifecycles,
+  sharedAssetArtifactRoles, SharedAssetDomainTags, sharedAssetLifecycles, sharedAssetListStatuses,
   sharedAssetRetentionActions, sharedAssetRetentionHoldReasons, sharedAssetUsageObservationStates,
 } from "@deepsonar/shared-types";
 
@@ -108,8 +108,10 @@ export const assetPolicyResponses = {
     type: "object", required: ["project_id", "platform_enabled", "revision"],
     properties: {
       project_id: { type: "string", format: "uuid" }, platform_enabled: { type: "boolean" },
-      retention_enabled: { type: "boolean", description: "默认 true；开启后自动归档超过保留天数且未使用的项目共享资产，项目可显式关闭。" },
-      retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true, description: "默认 90 天。" },
+      retention_enabled: { type: "boolean", description: "默认 true；开启后按两阶段策略自动归档与清理项目共享资产，项目可显式关闭。" },
+      retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true, description: "默认 90 天；项目可复用资产滑动保留天数。" },
+      canvas_artifact_retention_days: { type: "integer", minimum: 1, maximum: 365, description: "默认 7 天；未提升画布工件保留天数。" },
+      archived_purge_days: { type: "integer", minimum: 1, maximum: 3650, description: "默认 30 天；归档资产物理清理宽限天数。" },
       retention_action: { type: "string", enum: sharedAssetRetentionActions },
       revision: { type: "integer", minimum: 0, description: "未设置时为 0，首次保存后为 1，每次保存递增。" },
       updated_by: { type: "string", nullable: true }, updated_at: { type: "string", format: "date-time" },
@@ -128,17 +130,31 @@ export const assetRetentionSweep = {
   responses: {
     "200": {
       type: "object",
-      required: ["project_id", "dry_run", "retention_enabled", "retention_days", "action", "scanned", "eligible_count", "archived_count", "protected_counts", "candidates"],
+      required: [
+        "project_id", "dry_run", "retention_enabled", "retention_days",
+        "canvas_artifact_retention_days", "archived_purge_days", "action",
+        "scanned", "eligible_count", "archived_count",
+        "canvas_artifacts_eligible_count", "canvas_artifacts_purged_count",
+        "archived_purge_eligible_count", "archived_purged_count",
+        "protected_counts", "archived_purge_protected_counts", "candidates",
+      ],
       properties: {
         project_id: { type: "string", format: "uuid" },
         dry_run: { type: "boolean" },
         retention_enabled: { type: "boolean" },
         retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true },
+        canvas_artifact_retention_days: { type: "integer", minimum: 1, maximum: 365 },
+        archived_purge_days: { type: "integer", minimum: 1, maximum: 3650 },
         action: { type: "string", enum: sharedAssetRetentionActions },
         scanned: { type: "integer", minimum: 0 },
         eligible_count: { type: "integer", minimum: 0 },
         archived_count: { type: "integer", minimum: 0 },
+        canvas_artifacts_eligible_count: { type: "integer", minimum: 0 },
+        canvas_artifacts_purged_count: { type: "integer", minimum: 0 },
+        archived_purge_eligible_count: { type: "integer", minimum: 0 },
+        archived_purged_count: { type: "integer", minimum: 0 },
         protected_counts: { type: "object", additionalProperties: { type: "integer", minimum: 0 } },
+        archived_purge_protected_counts: { type: "object", additionalProperties: { type: "integer", minimum: 0 } },
         candidates: { type: "array", items: { type: "object", properties: {
           asset_id: { type: "string", format: "uuid" },
           logical_key: { type: "string" },
@@ -173,6 +189,7 @@ export const assetDirectory = {
     artifact_role: { type: "string", enum: sharedAssetArtifactRoles, description: "按工件角色筛选。" },
     domain_tag: { type: "string", maxLength: 48, description: "按单个开放领域/环境标签筛选（自动转小写）。" },
     source_canvas_id: { type: "string", maxLength: 200, description: "按来源画布 ID 筛选。" },
+    status: { type: "string", enum: sharedAssetListStatuses, default: "active", description: "目录状态（默认 active；传 archived 查看已归档资产）。" },
     label: { type: "array", items: { type: "string", maxLength: 261 }, maxItems: 10, description: "业务标签精确筛选（格式 key=value，如 round=1、outcome=confirmed、evidence_kind=poc），与文件内容分类严格分离。" },
     match: { type: "string", enum: ["suggested"] }, unclassified: { type: "string", enum: assetFacets }, query: { type: "string", maxLength: 120 },
     limit: { type: "integer", minimum: 1, maximum: 100 }, offset: { type: "integer", minimum: 0 },

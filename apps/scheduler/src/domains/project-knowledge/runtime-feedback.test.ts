@@ -290,6 +290,7 @@ test("#1754 submit_task_knowledge_suggestion 按真实归因拆分生命周期/�
         return [{ job_id: jobId, window_started_at: new Date(), progress_count: 0, standard_count: 0, terminal_count: 0 }];
       }
       if (statement.includes("UPDATE job_event_rate_limits")) return [];
+      if (statement.includes("pg_advisory_xact_lock")) return [];
       if (statement.includes("INTO shared_asset_blobs")) { state.inserts.push("shared_asset_blobs"); return []; }
       if (statement.includes("SELECT COALESCE(MAX(job_seq),0)+1")) return [{ next: 1 }];
       if (statement.includes("INSERT INTO event_dedup")) { state.inserts.push("event_dedup"); return []; }

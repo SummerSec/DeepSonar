@@ -32,7 +32,12 @@ import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index
 import { accumulateDispatchCounts, dispatchSkipReason, type DispatchCandidate, type ActiveDispatchRow } from "./dispatch-active-concurrency.js";
 import { assertPiSnapshotLaunchSelection } from "./provider-settings.js";
 import { sql } from "./db.js";
-import { SHARED_ASSETS_PUBLISHED_SUBDIR, isWorkerPlaneNoCapacityError } from "@deepsonar/runtime-sandbox";
+import {
+  SHARED_ASSETS_PUBLISHED_SUBDIR,
+  computeSharedAssetsCasScopeHash,
+  isSharedAssetsCasVolumeName,
+  isWorkerPlaneNoCapacityError,
+} from "@deepsonar/runtime-sandbox";
 import { reserveInitialSharedAssetDeliveries, settleInitialSharedAssetDeliveries } from "./domains/shared-assets/index.js";
 import { materializeReservedInitialAssets, planAttemptSharedAssetsPreparation, settleFailedInitialSharedAssetsPreparation } from "./shared-asset-request-control.js";
 import { prepareWorkspaceSnapshotMountsForJob } from "./domains/workspace-snapshots/index.js";
@@ -753,6 +758,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
   let sharedAssetsVolumeName: string | null = null;
   let sharedAssetsGeneration: string | undefined;
   let allocationReceipt: string | undefined;
+  let casScopeKey: string | undefined;
   let sharedAssetsPreparation: SharedAssetPreparationLease | null = null;
   let provisionEffectId: string | null = null;
   let provisionAttempted = false;
@@ -884,12 +890,16 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
       allocationReceipt = await recordDockerVolumeAllocation(jobId, attemptId!, sharedAssetsGeneration);
       let copyStarted = false;
+      casScopeKey = job.finding_id
+        ? `project:${String(job.project_id)}:finding:${String(job.finding_id)}`
+        : `project:${String(job.project_id)}`;
       try {
         sharedAssetsVolumeName = await runWithCopyMarkers({
           note: (phase) => noteCopyMarker(phase),
           run: (onProgress) => sharedAssetsVolumeManager.prepare({
             jobId, attemptId: attemptId!, generation: sharedAssetsGeneration, allocationReceipt,
             candidateCount: assetPlan.candidateCount, onDemandEnabled: assetPlan.onDemandEnabled,
+            casScopeKey,
             assertCurrent: sharedAssetsPreparation!.assertCurrent, files, catalog: assetPlan.catalog,
             onProgress: (phase) => { if (phase === "copy_started") copyStarted = true; onProgress(phase); },
           }),
@@ -1007,7 +1017,13 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         expectedRuntimeManual: snapshot.runtime_image.manual ?? undefined,
         expectedRuntimeImageKey: snapshot.runtime_image.image_key,
         sharedAssetsMount: sharedAssetsVolumeName
-          ? { volumeName: sharedAssetsVolumeName, subPath: SHARED_ASSETS_PUBLISHED_SUBDIR, generation: sharedAssetsGeneration }
+          ? isSharedAssetsCasVolumeName(sharedAssetsVolumeName)
+            ? {
+                volumeName: sharedAssetsVolumeName,
+                subPath: SHARED_ASSETS_PUBLISHED_SUBDIR,
+                casScopeHash: computeSharedAssetsCasScopeHash(casScopeKey!),
+              }
+            : { volumeName: sharedAssetsVolumeName, subPath: SHARED_ASSETS_PUBLISHED_SUBDIR, generation: sharedAssetsGeneration }
           : undefined,
         workspaceSnapshotMounts: workspaceSnapshotMounts.length > 0 ? workspaceSnapshotMounts : undefined,
         // Job 快照是运行时资源的唯一权威；这里不读取可变服务配置，保证
@@ -1517,7 +1533,9 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       if (deviceLease) await releaseDeviceLeasesForJobQuietly(jobId, "attempt_terminal").catch((err) => warnSwallowedError("dispatcher", "release_device_leases", err, { jobId }));
       await revokeJobTokens(jobId, "dispatcher_cleanup").catch((err) => warnSwallowedError("dispatcher", "revoke_job_tokens", err, { jobId }));
       if (platformCapability) await revokeJobCapabilityTokens(jobId).catch((err) => warnSwallowedError("dispatcher", "revoke_job_capability_tokens", err, { jobId }));
-      if (sharedAssetsVolumeName) await sharedAssetsVolumeManager.removeForJob(jobId, sharedAssetsGeneration, assertCurrent, allocationReceipt);
+      if (sharedAssetsVolumeName && !isSharedAssetsCasVolumeName(sharedAssetsVolumeName)) {
+        await sharedAssetsVolumeManager.removeForJob(jobId, sharedAssetsGeneration, assertCurrent, allocationReceipt);
+      }
     }).catch((e) => {
       inc("deepsonar_shared_assets_cleanup_failed_total");
       console.error(`[dispatcher] 共享资产卷/生命周期回收失败 ${jobId}:`, e);

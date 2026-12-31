@@ -143,7 +143,17 @@ export interface SharedAssetInputErrorDetail {
   superseded_detail?: SharedAssetSupersededDetail;
 }
 
-// ---------- 共享资产使用记录与保留期策略（#1807） ----------
+// ---------- 共享资产使用记录与保留期策略（#1807 / #2014） ----------
+
+export const DEFAULT_SHARED_ASSET_RETENTION_DAYS = 90;
+export const DEFAULT_CANVAS_ARTIFACT_RETENTION_DAYS = 7;
+export const DEFAULT_ARCHIVED_PURGE_DAYS = 30;
+export const MAX_SHARED_ASSET_RETENTION_DAYS = 3650;
+export const MAX_CANVAS_ARTIFACT_RETENTION_DAYS = 365;
+export const MAX_ARCHIVED_PURGE_DAYS = 3650;
+
+export const sharedAssetListStatuses = ["active", "archived"] as const;
+export type SharedAssetListStatus = typeof sharedAssetListStatuses[number];
 
 export const sharedAssetUsageKinds = ["candidate", "delivered", "cited", "preview", "download"] as const;
 export type SharedAssetUsageKind = typeof sharedAssetUsageKinds[number];
@@ -185,10 +195,11 @@ export const sharedAssetRetentionHoldReasons = [
   "retention_disabled",
   "policy_not_configured",
   "within_retention_window",
+  "within_archive_grace_window",
   "cited_by_report",
   "attached_to_message",
   "active_job_candidate",
-  "version_delivered",
+  "recent_usage_observed",
   "recent_access_observed",
   "non_project_scope",
   "quarantined",
@@ -237,10 +248,17 @@ export interface SharedAssetRetentionSweepResult {
   dry_run: boolean;
   retention_enabled: boolean;
   retention_days: number | null;
+  canvas_artifact_retention_days: number;
+  archived_purge_days: number;
   action: SharedAssetRetentionAction;
   scanned: number;
   eligible_count: number;
   archived_count: number;
+  canvas_artifacts_eligible_count: number;
+  canvas_artifacts_purged_count: number;
+  archived_purge_eligible_count: number;
+  archived_purged_count: number;
   protected_counts: Partial<Record<SharedAssetRetentionHoldReason, number>>;
+  archived_purge_protected_counts: Partial<Record<SharedAssetRetentionHoldReason, number>>;
   candidates: SharedAssetRetentionSweepItem[];
 }

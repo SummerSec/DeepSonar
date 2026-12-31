@@ -28,6 +28,7 @@ import {
   assertSharedAssetsCasVolumeOwnership,
   buildCasReadonlyVerifyScript,
   computeSharedAssetsCasDigest,
+  computeSharedAssetsCasScopeHash,
   isEligibleForSharedAssetsCas,
   isSharedAssetsCasVolumeName,
   sharedAssetsCasVolumeName,
@@ -778,4 +779,35 @@ test("对抗回归：同名外部卷绝不误删、重试删卷重检归属/许�
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+test("assertInspectedSharedAssetsVolume 校验 CAS 卷作用域哈希并在缺省时 fail closed", async () => {
+  const { assertInspectedSharedAssetsVolume } = await import("./opensandbox.js");
+  const digest = "a".repeat(64);
+  const catalogSha = "b".repeat(64);
+  const scopeHash = computeSharedAssetsCasScopeHash(`project:${JOB_A}`);
+  const otherScopeHash = computeSharedAssetsCasScopeHash(`project:${JOB_B}`);
+  const volumeName = sharedAssetsCasVolumeName(digest);
+  const inspected = {
+    Name: volumeName,
+    Driver: "local",
+    Scope: "local",
+    Labels: {
+      [SHARED_ASSETS_CAS_VOLUME_LABEL]: "true",
+      [SHARED_ASSETS_CAS_SCHEMA_LABEL]: SHARED_ASSETS_CAS_SCHEMA,
+      [SHARED_ASSETS_CAS_DIGEST_LABEL]: digest,
+      [SHARED_ASSETS_CAS_SCOPE_HASH_LABEL]: scopeHash,
+      [SHARED_ASSETS_CAS_CATALOG_SHA_LABEL]: catalogSha,
+      [SHARED_ASSETS_CAS_FILE_COUNT_LABEL]: "2",
+    },
+  };
+  assert.doesNotThrow(() => assertInspectedSharedAssetsVolume(inspected, volumeName, JOB_A, undefined, scopeHash));
+  assert.throws(
+    () => assertInspectedSharedAssetsVolume(inspected, volumeName, JOB_A, undefined, undefined),
+    /shared_assets_cas_scope_missing/,
+  );
+  assert.throws(
+    () => assertInspectedSharedAssetsVolume(inspected, volumeName, JOB_A, undefined, otherScopeHash),
+    /shared_assets_cas_scope_mismatch/,
+  );
 });

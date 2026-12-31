@@ -107,7 +107,13 @@ export BLOB_S3_FORCE_PATH_STYLE=true
    - `DELETE /shared-assets/:id` 现要求必传请求头 `X-Expected-Version-Id`（已确认的 `version_id`）。旧页面、独立客户端及滚动更新期间缺头或格式非法请求统一返回 `400`，不修改资产也不写删除审计；服务端严禁自动重取最新版代删，调用方须刷新页面或升级客户端后再携带已确认的 `version_id` 提交。事务在行锁内复核写权限与当前版本，正文换版导致旧确认过期时返回 `409 asset_version_conflict` 且不删除或归档。无引用时删除资产元数据并保留内容供后续回收，有作业或消息引用时转为归档。隔离资产拒绝归档和删除，无论是否存在历史引用。
    - [删除时](../apps/scheduler/src/domains/shared-assets/application.ts)还要检查作业快照中的候选目录。即使候选版本没有单独写入绑定表，快照引用的资产也只归档，保留原版本和内容摘要。
    - 项目包导入导出仍在 `/projects/:projectId/transfer`。本次未扩大原件导出范围。
-3. **Job 准备与按需只读交付（ADR-0033 阶段 C）**：取消启动期全量预挂载。Job 仅对必需初始交付项（或显式绑定的报告来源）经 BlobStore `materializeLocal` 写入受管卷 `published/` 子树；无候选且无初始文件的作业不建空卷；有候选且获准按需交付的普通 Worker 仅挂载受管卷 `published/` 只读子树至 `/workspace/.deepsonar/shared`（同卷根兄弟目录 `staging/` 与 `host-meta/` 绝不暴露给来宾），运行中按需经 `request_shared_asset` 实时复核权限/完整性/租约/额度后硬链接原子发布并记入 `job_attempt_effects`（`effect_kind = 'shared_asset_deliver'`，`replay_policy = 'never'`）。`mark_job_done.report_citations` 仅接纳本 Attempt 在 `job_attempt_effects` 中已确认结算为 `delivered` 的共享资产来源。
+3. **两阶段清理、画布工件回收与安全孤儿 Blob GC（#2014，schema 119）**：
+   - `project_reusable` 逻辑归档（默认 90 天，`retention_days`）与物理删除解耦：滑动窗口取最新版本创建时间、`restored_at`、`last_used_at`（含消息附件时间）与最近成功访问时间；历史交付、报告引用与消息附件不再永久阻止逻辑归档，归档后仍可经 ADR-0032 报告引用与消息附件端点复查。活跃作业候选、隔离与非项目作用域仍受保护。
+   - `archived` 物理清理（默认 30 天宽限，`archived_purge_days`）：仅清理已超过宽限期且无报告引用、无人工消息附件、无活跃作业候选的归档资产；普通已完成作业不再永久阻塞清理。
+   - `canvas_artifact` 物理清理：任务重置或删除画布时（`wipeCanvasRuntimeData`）即时删除本画布未提升且无跨画布活跃作业/报告/消息引用的画布工件；定期巡检清理超过 `canvas_artifact_retention_days`（默认 7 天）且所属画布无活跃作业、无外部引用的工件。
+   - 孤儿 Blob GC（[`blob-gc.ts`](../apps/scheduler/src/domains/shared-assets/blob-gc.ts)）：全集群检查 8 张根表（含 `shared_asset_uploads` 并发上传预留）；存在 `unresolved_roots > 0` 时 fail closed 终止全部删除；逐 `content_sha256` 持有与上传/知识/技能写入共用的 `pg_advisory_xact_lock` 并 `FOR UPDATE SKIP LOCKED` 复核后，先删数据库行再调 `store.delete(uri)`，存储删除失败时事务回滚。
+   - 目录接口支持 `status=active|archived`，Web「共享文件」页提供「活跃 / 归档」切换与归档恢复（`POST /shared-assets/:id/restore` 事务内复核写权限、精确键与前缀路径冲突）。
+4. **Job 准备与按需只读交付（ADR-0033 阶段 C）**：取消启动期全量预挂载。Job 仅对必需初始交付项（或显式绑定的报告来源）经 BlobStore `materializeLocal` 写入受管卷 `published/` 子树；无候选且无初始文件的作业不建空卷；有候选且获准按需交付的普通 Worker 仅挂载受管卷 `published/` 只读子树至 `/workspace/.deepsonar/shared`（同卷根兄弟目录 `staging/` 与 `host-meta/` 绝不暴露给来宾），运行中按需经 `request_shared_asset` 实时复核权限/完整性/租约/额度后硬链接原子发布并记入 `job_attempt_effects`（`effect_kind = 'shared_asset_deliver'`，`replay_policy = 'never'`）。`mark_job_done.report_citations` 仅接纳本 Attempt 在 `job_attempt_effects` 中已确认结算为 `delivered` 的共享资产来源。
 
 数据库中的 `blob_uri` 始终保存逻辑 CAS 路径；设置 `BLOB_S3_PREFIX` 后，桶内实际对象键为 `BLOB_S3_PREFIX` 与该逻辑路径的拼接。
 

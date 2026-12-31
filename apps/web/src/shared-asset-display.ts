@@ -83,6 +83,9 @@ function writeProblem(status: number, info: WriteProblem | null) {
       ? `内容与第 ${info.duplicate_version} 版相同，未更新。` : "内容与历史版本相同，未更新。";
     case "asset_quota_exceeded": return "存储空间不足，文件未更新。";
     case "asset_quarantined": return "文件已隔离，无法修改。";
+    case "asset_archived": return "文件已归档，请先恢复后再操作。";
+    case "asset_not_archived_conflict": return "文件当前不是归档状态，请刷新目录。";
+    case "asset_restore_key_conflict": return "活跃目录中已有同名或冲突路径的文件，无法直接恢复，请先处理冲突文件。";
     case "invalid_asset_key": return "请用相对路径和正斜杠，避开空目录、冒号和上级目录。";
   }
   if (status === 413) return "文件过大，请选择更小的文件。";
@@ -123,10 +126,11 @@ export const retentionHoldReasonLabels: Record<SharedAssetRetentionHoldReason, s
   retention_disabled: "项目未开启自动归档",
   policy_not_configured: "未设置保留天数",
   within_retention_window: "最新版本或恢复时间仍在保留期内",
+  within_archive_grace_window: "仍在归档清理宽限期内",
   cited_by_report: "已被定稿报告引用",
   attached_to_message: "已被人工消息附带",
   active_job_candidate: "进行中的任务仍将此资产的某个版本列为候选",
-  version_delivered: "存在已交付到作业的版本",
+  recent_usage_observed: "保留期内存在使用记录",
   recent_access_observed: "保留期内存在服务端访问记录",
   non_project_scope: "非项目作用域资产不参与自动归档",
   quarantined: "资产已隔离",

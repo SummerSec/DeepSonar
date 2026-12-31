@@ -152,7 +152,8 @@ test("feedback batch locks every version before items so concurrent revocation c
     const item = randomUUID(), hash = "a".repeat(64);
     const [v1, v2] = [randomUUID(), randomUUID()].sort() as [string, string];
     // This fixture only exercises SQL locks and live authorization, without CAS IO.
-    await registerKnowledgeBlob(db, hash, 1);
+    await db`INSERT INTO shared_asset_blobs(content_sha256,bytes,content_type,blob_uri)
+      VALUES(${hash},1,'application/json',${sharedAssetBlobUri(hash)}) ON CONFLICT(content_sha256) DO NOTHING`;
     await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
       VALUES(${item},${first.projectId},'memory',${item},'concurrent feedback target')`;
     const usages: string[] = [];
