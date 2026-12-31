@@ -547,7 +547,9 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
 
 仅 `pending` 可认领导出。收集完再切换到 `packaging`。取消先完成时，即使文件已写完也不发布。导入预览和应用只能从 `uploaded`、`preview_ready` 或 `failed` 认领。项目导入成功后再次应用只读已有回执，平台导入拒绝重复应用。`POST /imports/:id/cancel` 也可取消 `applying`：取消先提交则业务写入回滚，应用先提交则取消返回 409。
 
-[迁移租约](../../apps/scheduler/src/transfer/lease.ts)以 `attempts` 区分认领批次。执行者定期续租，推进或写回结果时须仍持有本次有效租约。导入的业务写入与成功回执在同一事务提交。[后台任务](../../apps/scheduler/src/transfer/worker.ts)将租约过期或缺失的 `collecting`、`packaging`、`validating`、`applying` 标为 `failed`（`LEASE_EXPIRED`），不自动重放。见[并发和故障注入测试](../../apps/scheduler/src/transfer/lease.integration.test.ts)。
+[迁移租约](../../apps/scheduler/src/transfer/lease.ts)以 `attempts` 区分认领批次。执行者定期续租，推进或写回结果时须仍持有本次有效租约。导入的业务写入与成功回执在同一事务提交。[后台任务](../../apps/scheduler/src/transfer/worker.ts)独立执行导出和租约回收，慢导出不阻塞下一轮回收。租约过期或缺失的 `collecting`、`packaging`、`validating`、`applying` 记录会被标为 `failed`（`LEASE_EXPIRED`），不自动重放。失败状态写回出错时记录告警，保留原始导入错误，由后续回收处理。
+
+[导出文件](../../apps/scheduler/src/transfer/export.ts)写盘中断时清理残片。发布回执写入报错时，按导出 ID 和认领批次复查，只在确认未成功发布时删除文件。若复查也失败，保留文件并记录告警。见[并发和故障注入测试](../../apps/scheduler/src/transfer/lease.integration.test.ts)。
 
 项目 `POST /projects/:id/exports/preview` 和 `POST /projects/:id/exports` 使用同一请求。`include_blobs` 默认为假。`tasks` v3 迁移消息、成功任务报告和固定引用，选中 `findings` 还迁移成功的单项报告。预览的 `asset_history` 分列记录、未记录引用的报告、引用数、原件数和字节数，选项中没有任务时为空。列表和详情用实际导出结果及 `download_allowed` 描述当前可下载范围。
 
