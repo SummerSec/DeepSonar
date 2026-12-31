@@ -37,7 +37,7 @@ Management API 面向用户、Web 与受信任自动化，覆盖项目/任务、
 | `external_duplicates` | `external_duplicate` | 清理范围外将待删发现标为重复目标的处置；同批删除的不计 |
 | `external_jobs`、`external_reports` | `external_reference` | 外部执行的父级或预算引用、其他画布的报告来源 |
 
-工作区快照不属于保留分类（#2042）。命中任一保留项时，挂载与快照都不变。检查通过后，硬删除一并清理画布的挂载与快照，清空重试只移除旧 Job 的挂载。`POST /tasks/:canvasId/archive` 同步归档活跃快照，取消归档不恢复快照。任务归档和单快照归档均释放活跃配额、回收运行只读卷。历史挂载、对应快照和内容保留供只读审计，只有无作业引用的快照才在宽限期后清理。硬删除任务才移除全部快照，并回收没有其他引用的内容。
+工作区快照不属于保留分类（#2042）。命中任一保留项时，挂载与快照都不变。检查通过后，硬删除一并清理画布的挂载与快照，清空重试只移除旧 Job 的挂载。`POST /tasks/:canvasId/archive` 同步归档活跃快照，取消归档不恢复快照。任务归档和单快照归档均释放活跃配额、回收运行只读卷。历史挂载、对应快照和内容保留供只读审计，只有无作业引用的快照才在宽限期后清理。硬删除任务才移除全部快照，并回收没有其他引用的内容。升级前已归档画布下的活跃快照不会自动归档或删除，回收运行卷后仍可按原权限下载。
 
 只读预检与重试使用同一口径。Web 对保留冲突只展示中文原因和下一步，不显示请求路径、约束名或数据库错误。
 
@@ -598,7 +598,7 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
 
 - **管理 API**（`/projects/:id/workspace-snapshots` 与 `/projects/:id/canvases/:canvasId/workspace-snapshots`、`/:snapshotId`、`/:snapshotId/archive`、`/:snapshotId/revoke`）：
   - `GET /projects/{id}/workspace-snapshots`（`assets:read` 与同项目 `projectScopeAllows` 校验，#2016）跨项目内画布分页读取工作区快照清单（支持 `kind` / `status` / `canvas_id` / `limit` / `offset`），返回 `canvas_title`、`active_ref_count`、`total_ref_count`、`total` 与 `has_more` 并剥离 `blob_uri`；跨项目返回 `403`，项目不存在返回 `404`。Web「项目数据」页（`?view=assets|snapshots|coverage`）按单视图独立判权：「复用工件」与「工作区快照」需要 `assets:read`（归档/撤销另需 `assets:write` 且非 `viewer`），「项目覆盖面」需要 `tasks:read`；任一视图无权不阻塞其他有权限视图切换。
-  - Canvas 级清单（支持 `kind`、`include_inactive` 并返回 `active_ref_count`/`total_ref_count`）、详情与归档下载共用 `authorizeCanvasWorkspaceSnapshotAccess`（强制 `project_id` + `canvas_id` 同源，`assets:read`/`assets:write` scope）；撤销立即阻止新冻结、provision 挂载与正文下载，响应如实标注 `existing_running_jobs_not_recalled=true`；单独归档快照时，存在活跃 Job/Attempt 引用则返回 `409 workspace_snapshot_active_refs`。发布时，画布字节配额与同类版本数只计 `active`；归档或撤销后立即释放额度，版本号继续递增。同摘要内容的删除结果未核清时返回 `503 workspace_snapshot_blob_gc_pending`，不复用或写入对象。
+  - Canvas 级清单（支持 `kind`、`include_inactive` 并返回 `active_ref_count`/`total_ref_count`）、详情与归档下载共用 `authorizeCanvasWorkspaceSnapshotAccess`（强制 `project_id` + `canvas_id` 同源，`assets:read`/`assets:write` scope）；撤销立即阻止新冻结、provision 挂载与正文下载，响应如实标注 `existing_running_jobs_not_recalled=true`；单独归档快照时，存在活跃 Job/Attempt 引用则返回 `409 workspace_snapshot_active_refs`。发布时，画布字节配额与同类版本数只计 `active`；归档或撤销后立即释放额度，版本号继续递增。同摘要内容的删除结果未核清时返回 `503 workspace_snapshot_blob_gc_pending`，不复用或写入对象。Control API 的 `publish_workspace_snapshot` 同样返回 `503`，分类为 `transient_retryable`，保留原目录并使用相同幂等键稍后重试。
 - **Control API**：`list_workspace_snapshots`（只读，[`ListWorkspaceSnapshotsPayload`](../../packages/shared-types/src/workspace-snapshots.ts)）按当前 Job 冻结画布分页返回活跃工作区快照元数据（含 `snapshot_id`、`kind`、`snapshot_version`、`content_sha256`、`mount_path`、`origin`、文件数与字节数，禁止传 `canvas_id`/`project_id`，绝不暴露 `blob_uri`），并自动按 `assertWorkspaceSnapshotAllowedForRole` 过滤独立复核角色（`review`/`verify`/`system`）不可见的 `analysis_context` 与 `agent` 来源 `build_and_index_cache`；`publish_workspace_snapshot` 支持 `source_baseline`、`build_and_index_cache`、`analysis_context` 三类提案（可选 `toolchain_digest`/`tool_version`），由宿主扫描并打包为确定性 `tar.gz`；命中路径穿越、`symlink`/`hardlink`、凭据文件/内嵌 token 或配额/版本数超限时返回脱敏可修正 `RepairFeedback`，零写入落盘。Hub Intent 通过 `workspace_snapshot_ids` / `workspace_snapshot_id`（及可选 `expected_workspace_snapshot_sha256`）显式冻结精确版本（同类最多 1 个，不自动选最新）；`review`/`verify` 禁止挂载 `analysis_context` 与 `agent` 产出的 `build_and_index_cache`。详见 [SHARED_ASSET_BLOB_STORE.md](../SHARED_ASSET_BLOB_STORE.md#canvas-级只读工作区快照1512)。
 
 ### 覆盖前沿与暴露面树只读接口（#1579 / #1698 / #1864）
