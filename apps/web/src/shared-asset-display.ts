@@ -1,7 +1,7 @@
 import {
-  assetCategoryNames, assetDomains, assetKinds, assetPlatforms, type AssetFacet,
-  type AssetObservations, type AssetSelections, type SharedAssetRetentionHoldReason,
-  type SharedAssetUsageSummary,
+  assetCategoryNames, assetKinds, assetPlatforms, type AssetClassificationSource, type AssetFacet,
+  type AssetObservations, type AssetSelections, type SharedAssetArtifactRole,
+  type SharedAssetRetentionHoldReason, type SharedAssetUsageSummary,
 } from "@deepsonar/shared-types";
 import type { AssetVersionGuard } from "./api";
 
@@ -11,18 +11,35 @@ export function formatBytes(value: number): string {
   return `${(value / 1024 ** 2).toFixed(1)} MB`;
 }
 
-export const facetValues = { domains: assetDomains, kinds: assetKinds, platforms: assetPlatforms };
-export const facetNames: Record<AssetFacet, string> = { domains: "领域", kinds: "资料类型", platforms: "适用平台" };
+export const facetValues = { kinds: assetKinds, platforms: assetPlatforms };
+export const facetNames: Record<AssetFacet, string> = { kinds: "资料类型", platforms: "适用平台" };
+export const artifactRoleLabels: Record<SharedAssetArtifactRole, string> = {
+  target: "测试目标",
+  spec: "接口/规范",
+  harness: "复现/脚本",
+  config: "配置",
+  evidence: "证据",
+  other: "其他",
+};
+export const originLabels: Record<"human" | "agent" | "system", string> = {
+  human: "人工上传",
+  agent: "Agent 发布",
+  system: "系统生成",
+};
+export const classificationSourceLabels: Record<AssetClassificationSource, string> = {
+  auto: "自动",
+  manual: "人工",
+};
 export const formatNames = {
   text: "文本", json: "JSON", yaml: "YAML", zip: "ZIP", gzip: "GZIP", tar: "TAR", binary: "二进制", pdf: "PDF", unknown: "格式未确定",
 } satisfies Record<AssetObservations["format"], string>;
-const explanations: Record<Exclude<AssetObservations["evidence"], "expo_config" | "tauri_config">, string> = {
-  openapi: "符合接口定义的版本、说明和路径结构，无法据此确定产品领域。",
-  web_manifest: "网页应用清单包含名称、启动地址和显示方式。",
+const explanations: Record<AssetObservations["evidence"], string> = {
+  openapi: "符合接口定义的版本、说明和路径结构。",
   ios_package: "目录包含 iOS 应用清单和同名程序。",
   android_package: "目录同时包含 Android 应用清单、程序和资源表。",
-  android_manifest: "文件包含 Android 应用清单的命名空间和应用声明。",
-  macos_app_plist: "应用属性列表声明了 macOS 的应用主类 NSApplication。",
+  harmony_package: "归档包含 HarmonyOS 应用清单或包配置。",
+  elf_binary: "文件头包含 ELF 可执行文件或共享库签名。",
+  squashfs_firmware: "文件头包含 SquashFS 固件镜像签名。",
   tabular_data: "文件包含表格字段定义，各行数据与字段一一对应。",
   json_records: "JSON 包含结构一致的记录数组或结构化测试与审计结果。",
   sarif_report: "JSON 符合 SARIF 静态分析与审计结果报告结构。",
@@ -32,29 +49,18 @@ const explanations: Record<Exclude<AssetObservations["evidence"], "expo_config" 
   delimited_table: "表格的列名不重复，各行列数相同，并含数值列。",
   timestamped_log: "每行都包含日期、时间、日志级别和事件内容。",
   html_page: "网页包含完整的 HTML 文档结构、标题和正文。",
-  desktop_entry: "桌面应用入口在同一段声明名称、类型和启动项。",
-  cloud_template: "文件声明了云资源模板版本与资源类型。",
-  thing_description: "设备描述包含物联网标准标识和设备能力。",
-  service: "服务清单包含名称和服务端口。",
   source: "文本包含明确的程序源码结构（如脚本解释器声明、导入语句或函数定义）。",
   markdown: "文本包含 Markdown 标题和正文。",
   pdf: "文件包含 PDF 开头和结束标记。",
-  tar_archive: "文件包含有效的 TAR 归档头结构，仅凭归档本身无法确定用途。",
-  archive: "仅凭压缩包的目录或归档头无法确定用途。",
-  conflict: "分类依据不一致，未自动建议分类。仍可按名称查找。",
+  tar_archive: "文件包含有效的 TAR 归档头结构。",
+  archive: "压缩包或归档文件，按需解包查看。",
+  conflict: "分类依据不一致，未自动设定分类。",
   limit: "文件超出自动识别范围，仍可按名称查找。",
-  unknown: "文件中没有足够的分类依据。",
+  unknown: "未命中强特征规则，仍可按名称和标签查找。",
 };
 
 export function evidenceText(observed: AssetObservations) {
-  const { evidence, domains, platforms } = observed;
-  if (evidence === "expo_config") {
-    const web = domains.includes("web") ? "Expo 清单将 Web 列为网页端目标。" : "";
-    const mobile = platforms.length ? `移动端明确支持 ${facetText(platforms)}。` : "";
-    return web + mobile;
-  }
-  if (evidence === "tauri_config") return `Tauri 配置声明了桌面窗口，打包目标对应 ${facetText(platforms)}。`;
-  return explanations[evidence];
+  return explanations[observed.evidence];
 }
 
 export function facetText(values: readonly AssetSelections[AssetFacet][number][], short = false) {

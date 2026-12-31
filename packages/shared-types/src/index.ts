@@ -1,7 +1,5 @@
 export * from "./asset-classification.js";
 import {
-  assetDomains,
-  assetFacets,
   assetKinds,
   assetPlatforms,
   sharedAssetArtifactRoles,
@@ -1011,9 +1009,10 @@ export const RequestSharedAssetPayload = z.object({
 export type RequestSharedAssetPayload = z.infer<typeof RequestSharedAssetPayload>;
 
 export const ListSharedAssetsPreferPayload = z.object({
-  domains: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
   kinds: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
   platforms: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+  roles: z.array(z.enum(sharedAssetArtifactRoles)).max(sharedAssetArtifactRoles.length).optional(),
+  tags: SharedAssetDomainTags.optional(),
   keywords: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
   prefer_newest: z.boolean().optional(),
 }).strict();
@@ -1024,16 +1023,13 @@ export const ListSharedAssetsPayload = z.object({
   prefix: z.string().trim().min(1).max(120).optional(),
   query: z.string().trim().min(1).max(120).optional(),
   labels: z.record(z.string().min(1).max(60), z.string().max(200)).optional(),
-  domains: z.array(z.enum(assetDomains)).max(assetDomains.length).optional(),
   kinds: z.array(z.enum(assetKinds)).max(assetKinds.length).optional(),
   platforms: z.array(z.enum(assetPlatforms)).max(assetPlatforms.length).optional(),
   lifecycle: z.enum(sharedAssetLifecycles).optional(),
   role: z.enum(sharedAssetArtifactRoles).optional(),
   tags: SharedAssetDomainTags.optional(),
-  unclassified: z.array(z.enum(assetFacets)).max(assetFacets.length).optional(),
-  match: z.enum(["exact", "suggested"]).optional(),
   prefer: ListSharedAssetsPreferPayload.optional(),
-  sort: z.enum(["relevance", "key", "newest"]).optional(),
+  sort: z.enum(["relevance", "heat", "key", "newest"]).optional(),
   // Host listSharedAssets caps at 100.
   limit: z.number().int().min(1).max(100).optional(),
   offset: z.number().int().min(0).max(1_000_000).optional(),

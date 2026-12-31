@@ -5,7 +5,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
-import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetReclassifyResponses, assetRetentionSweep, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
+import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetRetentionSweep, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
 import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
@@ -1317,22 +1317,6 @@ const OPS: Op[] = [
   { method: "post", path: "/findings/{id}/shared-assets", summary: "上传 Finding 共享资产", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
   { method: "get", path: "/platform/shared-assets", summary: "平台共享资产目录（管理员）", scope: "assets:manage", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/platform/shared-assets", summary: "上传平台共享资产（管理员）", scope: "assets:manage", tags: ["Shared Assets"], ...assetUpload },
-  {
-    method: "post",
-    path: "/platform/shared-assets/reclassify",
-    summary: "预览或唤醒全平台活跃共享资产的全局规则补算（管理员）",
-    description: "仅限具备 assets:manage 的管理员调用；传 {dry_run: true} 时仅统计全局待补算数量且不调度后台维护任务，否则唤醒全局补算并记入全局范围审计。",
-    scope: "assets:manage",
-    tags: ["Shared Assets"],
-    body: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        dry_run: { type: "boolean", description: "为 true 时只读预览全局 pending 数量，不唤醒后台补算任务。" },
-      },
-    },
-    responses: assetReclassifyResponses,
-  },
   { method: "post", path: "/shared-assets/{id}/archive", summary: "归档共享资产（保留历史版本，拒绝隔离资产）", scope: "assets:write", tags: ["Shared Assets"] },
   {
     method: "post",

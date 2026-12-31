@@ -186,19 +186,9 @@ export const AGENT_OPERATION_NEXT_ACTION_NOTES: Readonly<Record<string, Operatio
     "已完成能力包物化预览（未激活或修改 RoleConfig）；依据解析摘要与权限投影继续后续编排或决策。",
   list_shared_assets: (ctx) => {
     const canRequest = ctx.body.can_request_assets === true || hasOp(ctx, "request_shared_asset");
-    const unclassifiedCount = typeof ctx.body.unclassified_candidate_count === "number"
-      ? ctx.body.unclassified_candidate_count
-      : 0;
-    const total = typeof ctx.body.total === "number" ? ctx.body.total : undefined;
-    const unclassifiedHint = unclassifiedCount > 0
-      ? (total === 0
-        ? "注意：授权目录仍有未分类历史资产，请改用无过滤分页 list_shared_assets({}) 或按多词 query / prefer.keywords 检索，避免精确 domains/kinds/platforms 过滤筛空。"
-        : "注意：授权目录含未分类历史资产，建议优先无过滤分页或按多词 query / prefer.keywords 检索，避免精确 domains/kinds/platforms 过滤漏检。")
-      : "";
-    const base = canRequest
-      ? "已交付条目（delivered=true）可直接读取 read_path；可按 lifecycle/role/tags 筛选；未交付条目如需原件，成对复制 version_id 与 content_sha256 并携带新 UUID Idempotency-Key 调用 request_shared_asset。"
-      : "已获取冻结共享资产目录；可按 lifecycle/role/tags 筛选，仅可读取已交付条目的 read_path，当前未授权按需补取，按现有信息继续任务。";
-    return unclassifiedHint ? `${base}${unclassifiedHint}` : base;
+    return canRequest
+      ? "已交付条目（delivered=true）可直接读取 read_path；结果已按任务上下文与复用热度软排序；未交付条目如需原件，成对复制 version_id 与 content_sha256 并携带新 UUID Idempotency-Key 调用 request_shared_asset。"
+      : "已获取冻结共享资产目录；结果已按任务上下文与复用热度软排序，仅可读取已交付条目的 read_path，当前未授权按需补取，按现有信息继续任务。";
   },
   request_shared_asset: (ctx) => {
     const status = typeof ctx.body.status === "string" ? ctx.body.status : "";

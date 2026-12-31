@@ -1,8 +1,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
-  assetDomains, assetFacets, assetKinds, assetPlatforms,
-  sharedAssetArtifactRoles, sharedAssetLifecycles, sharedAssetListStatuses,
+  assetKinds, assetPlatforms,
+  sharedAssetArtifactRoles, sharedAssetDirectorySorts, sharedAssetLifecycles, sharedAssetListStatuses,
   type AssetClassificationDetail,
   type SharedAssetArtifactRole,
   type SharedAssetLifecycle,
@@ -39,8 +39,6 @@ import {
   sweepProjectSharedAssetRetention,
 } from "./usage-retention.js";
 import { withVerifiedAssetRead } from "./verified-read.js";
-import { countPendingAssetClassifications, requestAssetClassificationBackfill } from "./classification-backfill.js";
-import { ASSET_RULE_REVISION } from "./recognition.js";
 
 const Id = z.string().uuid();
 const repeated = <T extends string>(values: readonly T[]) => z.preprocess(
@@ -67,25 +65,20 @@ function parseLabelQuery(pairs: string[] | undefined): Record<string, string> | 
 }
 
 const ListQuery = z.object({
-  domains: repeated(assetDomains),
   kinds: repeated(assetKinds),
   platforms: repeated(assetPlatforms),
+  origin: z.enum(["human", "agent", "system"]).optional(),
   lifecycle: z.enum(sharedAssetLifecycles).optional(),
   artifact_role: z.enum(sharedAssetArtifactRoles).optional(),
   domain_tag: z.string().trim().min(1).max(48).optional(),
   source_canvas_id: z.string().trim().min(1).max(200).optional(),
   status: z.enum(sharedAssetListStatuses).default("active"),
+  sort: z.enum(sharedAssetDirectorySorts).default("heat"),
   label: repeatedLabelPairs,
-  unclassified: z.enum(assetFacets).optional(),
-  match: z.literal("suggested").optional(),
   query: z.string().trim().min(1).max(120).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
   offset: z.coerce.number().int().min(0).default(0),
-}).strict().refine((input) => !input.unclassified || !input[input.unclassified], {
-  message: "同一维度不能同时指定分类和未确定", path: ["unclassified"],
-}).refine((input) => !input.match || assetFacets.some((key) => input[key]?.length), {
-  message: "查看建议匹配前请先选择领域、资料类型或适用平台", path: ["match"],
-});
+}).strict();
 
 type Edit = "file" | "classification" | "text";
 function parseUpdate(req: FastifyRequest, kind: Edit) {
@@ -336,6 +329,7 @@ async function serveAsset(
     const abort = () => { if (!reply.raw.writableFinished) controller.abort(); };
     if (reply.raw.destroyed) return;
     reply.raw.once("close", abort);
+    let postRead: { done: Promise<void>; failed: boolean; error?: unknown } | undefined;
     try {
       await withVerifiedAssetRead({
         uri: String(asset.blob_uri), size, sha256: String(asset.content_sha256), operation, signal: controller.signal,
@@ -376,8 +370,11 @@ async function serveAsset(
               domainTags: live.domain_tags_json,
             }) } : preview);
         }
-        await Promise.all([
-          reply,
+        const pending: { done: Promise<void>; failed: boolean; error?: unknown } = {
+          done: Promise.resolve(),
+          failed: false,
+        };
+        pending.done = Promise.all([
           audit(req, { ...entry, after: preview
             ? { ...after, previewable: preview.previewable, truncated: preview.truncated } : after }),
           recordSharedAssetUsageBestEffort({
@@ -391,10 +388,19 @@ async function serveAsset(
               ? { source, previewable: preview.previewable, truncated: preview.truncated }
               : { source },
           }),
-        ]);
+        ]).then(() => undefined, (error) => {
+          pending.failed = true;
+          pending.error = error;
+        });
+        postRead = pending;
+        await reply;
       });
     } finally {
       reply.raw.off("close", abort);
+    }
+    if (postRead) {
+      await postRead.done;
+      if (postRead.failed) throw postRead.error;
     }
   } catch (error) {
     if (!reply.sent && !reply.raw.destroyed) return errorReply(reply, error);
@@ -594,23 +600,6 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
   app.post("/platform/shared-assets", { bodyLimit: config.sharedAssets.maxFileBytes }, async (req, reply) => {
     if (!requireWriter(req, reply, true)) return;
     return upload(req, reply, { scope: "platform" });
-  });
-  app.post("/platform/shared-assets/reclassify", async (req, reply) => {
-    if (!requireWriter(req, reply, true)) return;
-    const body = z.object({ dry_run: z.boolean().optional() }).strict().parse(req.body ?? {});
-    const dryRun = body.dry_run === true;
-    const pending = await countPendingAssetClassifications({ type: "all" });
-    if (!dryRun) {
-      requestAssetClassificationBackfill();
-      await audit(req, {
-        action: "shared_asset.reclassify",
-        projectId: null,
-        resourceType: "shared_asset_classification",
-        resourceId: "global",
-        after: { scope: "global", rule_revision: ASSET_RULE_REVISION, pending },
-      });
-    }
-    return { scheduled: !dryRun, dry_run: dryRun, scope: "global", rule_revision: ASSET_RULE_REVISION, pending };
   });
 
   app.post("/shared-assets/:id/archive", async (req, reply) => {
@@ -845,7 +834,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
               domain_tags: Array.isArray(next.domain_tags) ? next.domain_tags : [],
               classification_revision: (next.classification as AssetClassificationDetail).revision,
               ...(change.classification ? {
-                version_id: change.classification.version_id, classification_changes: change.classification.classification_changes,
+                version_id: change.classification.version_id, classification_override: change.classification.classification_override,
               } : {}),
             },
           }, tx);

@@ -36,10 +36,9 @@ function makeAsset(index: number, overrides: Partial<SharedAssetSelection> = {})
     version_created_at: new Date(Date.UTC(2026, 11, 1, 0, index)).toISOString(),
     mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/${key}`,
     classification: {
-      domains: [],
       kinds: [],
       platforms: [],
-      suggestions: { domains: [], kinds: [], platforms: [] },
+      source: "auto",
       revision: 0,
     },
     classification_revision: 0,

@@ -51,7 +51,8 @@ async function checkReturnedHistory(path: string) {
     JOIN shared_asset_version_classifications c ON c.version_id=v.id CROSS JOIN global_settings s
     WHERE a.logical_key='web.txt' AND v.version=1`;
   assert.notEqual(project, origin.project_id);
-  assert.deepEqual(origin.effective_json.domains, ["mobile", "web"]);
+  assert.deepEqual(origin.effective_json.kinds, ["document"]);
+  assert.deepEqual(origin.effective_json.platforms, ["android"]);
   const [canvas] = await sql`SELECT id FROM canvases WHERE project_id=${project}`;
   const messages = `/canvases/${canvas.id}/messages`;
   const result = await app.inject({ method: "GET", url: messages, headers });
@@ -109,7 +110,7 @@ async function exportHistory() {
   }
   await updateSharedAsset({ id: String(first.id), actor: "整理者", classification: {
     version_id: String(first.version_id), expected_classification_revision: 1,
-    classification_changes: { domains: { add: ["web", "mobile"], remove: [] } },
+    classification_override: { kinds: ["document"], platforms: ["android"] },
   } });
   await updateSharedAsset({ id: String(first.id), expectedVersion: 1, expectedMetadataEtag: String(first.metadata_etag),
     actor: "上传者", content: "目录新版", summary: "仅供当前目录展示" });

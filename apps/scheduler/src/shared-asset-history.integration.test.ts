@@ -145,7 +145,7 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
     const before = await snapshot();
     const result = await app.inject({ method: "PATCH", url: file.current+"/classification", headers: owner,
       payload: { version_id: file.version, expected_classification_revision: 1,
-        classification_changes: { domains: { add: ["mobile", "web"], remove: [] } } } });
+        classification_override: { kinds: ["document"], platforms: ["android"] } } });
     assert.equal(result.statusCode, 200, result.payload);
     assert.equal(result.json().classification.revision, 2);
     assert.deepEqual(await snapshot(), before);

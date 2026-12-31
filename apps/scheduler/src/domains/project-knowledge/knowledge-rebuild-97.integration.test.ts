@@ -14,7 +14,7 @@ import { SCHEMA_FILE, type MigrationConnection } from "../../migration-runner.js
 import { restoreFindingSourceBackup } from "../../schema-rebuild-finding-fixture.js";
 import { rebuildSchemaOnReservedSession } from "../../schema-rebuild.js";
 import { SCHEMA_VERSION } from "../../schema-version.js";
-import { effectiveSelection, readClassification } from "../shared-assets/classification.js";
+import { readClassification } from "../shared-assets/classification.js";
 import { ASSET_RULE_REVISION } from "../shared-assets/recognition.js";
 import { registerProjectKnowledgeRoutes } from "./routes.js";
 
@@ -208,10 +208,12 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
       domains: { add: ["web" as const], remove: [] as const },
       kinds: { add: ["api" as const], remove: [] as const },
     };
-    const effective = effectiveSelection(
-      { format: "json", evidence: "openapi", domains: [], kinds: ["api"], platforms: [] },
-      { domains: { add: ["web"], remove: [] }, kinds: { add: ["api"], remove: [] } },
-    );
+    const effective = {
+      domains: ["web"] as const,
+      kinds: ["api"] as const,
+      platforms: [] as const,
+      suggestions: { domains: [] as const, kinds: [] as const, platforms: [] as const },
+    };
     await db`INSERT INTO shared_asset_version_classifications (
         version_id, rule_revision, revision, observations_json, corrections_json, effective_json
       ) VALUES (
@@ -290,6 +292,10 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
         archived_purge_days: 30,
         retention_action: "archive",
       })),
+      shared_asset_version_classifications: history.shared_asset_version_classifications.map((row) => {
+        const { corrections_json: _dropped, ...rest } = row as Record<string, unknown>;
+        return { ...rest, source: "auto", manual_override_json: null };
+      }),
       task_reports: history.task_reports.map((row) => ({
         ...(row as Record<string, unknown>),
         openui_uri: null,
@@ -361,10 +367,9 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
     assert.deepEqual(await store.get(assetBlobUri), assetBytes);
 
     const preservedClassification = await readClassification(db as never, assetVersionId);
-    assert.deepEqual(preservedClassification.domains, ["web"]);
     assert.deepEqual(preservedClassification.kinds, ["api"]);
-    assert.equal(preservedClassification.corrected, true);
-    assert.equal(preservedClassification.pending, false);
+    assert.equal(preservedClassification.source, "auto");
+    assert.equal(preservedClassification.manual_override, null);
     assert.equal(preservedClassification.revision, 2);
     assert.equal(preservedClassification.rule_revision, ASSET_RULE_REVISION);
 

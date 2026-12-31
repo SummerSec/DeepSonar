@@ -1160,15 +1160,25 @@ test("#1790 buildKnowledgeSearchNote 字段指引与 ReadProjectKnowledgePayload
     false,
   );
 
-  // list_shared_assets note 在存在未分类历史资产时提示无过滤分页或关键词检索
-  const emptyWithUnclassified = buildAgentOperationNote({
+  // #2015 单轨分类与软排序下，list_shared_assets note 明确按任务上下文与复用热度软排序并指导按需补取
+  const listWithRequest = buildAgentOperationNote({
     operationId: "list_shared_assets",
     statusCode: 200,
-    body: { accepted: true, can_request_assets: true, total: 0, unclassified_candidate_count: 217 },
+    body: { accepted: true, can_request_assets: true, total: 0 },
     allowedOperationIds: ["list_shared_assets", "request_shared_asset"],
   });
-  assert.match(emptyWithUnclassified, /未分类历史资产/);
-  assert.match(emptyWithUnclassified, /list_shared_assets\(\{\}\)/);
+  assert.match(listWithRequest, /任务上下文与复用热度软排序/);
+  assert.match(listWithRequest, /request_shared_asset/);
+  assert.doesNotMatch(listWithRequest, /未分类历史资产/);
+
+  const listReadOnly = buildAgentOperationNote({
+    operationId: "list_shared_assets",
+    statusCode: 200,
+    body: { accepted: true, can_request_assets: false, total: 0 },
+    allowedOperationIds: ["list_shared_assets"],
+  });
+  assert.match(listReadOnly, /任务上下文与复用热度软排序/);
+  assert.match(listReadOnly, /未授权按需补取/);
 });
 
 test("#1938 logPlatformHandlerFailure 脱敏记录根因、栈帧与连续失败告警，且 invokeRuntimeHandler 保留 cause", async () => {

@@ -155,13 +155,13 @@ if (!testDatabaseUrl) {
         headers: headersA,
       });
       assert.equal(searchByName.statusCode, 200, searchByName.payload);
-      const foundList = searchByName.json() as { items: Array<{ id: string; classification: { domains: string[]; suggestions: { kinds: string[] }; revision: number } }> };
+      const foundList = searchByName.json() as { items: Array<{ id: string; classification: { kinds: string[]; platforms: string[]; source: string; revision: number } }> };
       assert.equal(foundList.items.length, 1);
       assert.equal(foundList.items[0]!.id, ordersAsset.id);
-      assert.deepEqual(foundList.items[0]!.classification.domains, []);
-      assert.ok(foundList.items[0]!.classification.suggestions.kinds.includes("api"));
+      assert.deepEqual(foundList.items[0]!.classification.kinds, ["api"]);
+      assert.equal(foundList.items[0]!.classification.source, "auto");
 
-      // 人工更正为 web + mobile 双领域 + api 类型
+      // 人工覆盖为 api + android/linux 平台
       const patchCls = await app.inject({
         method: "PATCH",
         url: `/shared-assets/${ordersAsset.id}/classification`,
@@ -169,24 +169,24 @@ if (!testDatabaseUrl) {
         payload: {
           version_id: ordersAsset.version_id,
           expected_classification_revision: foundList.items[0]!.classification.revision,
-          classification_changes: {
-            domains: { add: ["web", "mobile"], remove: [] },
-            kinds: { add: ["api"], remove: [] },
+          classification_override: {
+            kinds: ["api"],
+            platforms: ["android", "linux"],
           },
         },
       });
       assert.equal(patchCls.statusCode, 200, patchCls.payload);
 
-      // 联合筛选双领域严格去重，只返回同一 version_id 一次
+      // 联合筛选多平台严格去重，只返回同一 version_id 一次
       const unionRes = await app.inject({
         method: "GET",
-        url: `/projects/${projectA}/shared-assets?domains=web&domains=mobile`,
+        url: `/projects/${projectA}/shared-assets?platforms=android&platforms=linux`,
         headers: headersA,
       });
       assert.equal(unionRes.statusCode, 200, unionRes.payload);
-      const unionBody = unionRes.json() as { items: Array<{ version_id: string }>; counts: { exact: number } };
+      const unionBody = unionRes.json() as { items: Array<{ version_id: string }>; counts: { total: number } };
       assert.equal(unionBody.items.length, 1);
-      assert.equal(unionBody.counts.exact, 1);
+      assert.equal(unionBody.counts.total, 1);
       assert.equal(unionBody.items[0]!.version_id, ordersAsset.version_id);
 
       // 阶段 B 冻结边界：更正前已创建的作业冻结快照与修订保持不可变；新建选择保留完全相同的版本身份，同时冻结更新后的有效分类与新修订。
@@ -210,8 +210,9 @@ if (!testDatabaseUrl) {
         }));
       assert.deepEqual(identityOf(afterSelection.assets), identityOf(beforeSelection.assets));
       const updatedOrders = afterSelection.assets.find((item) => item.version_id === ordersAsset.version_id);
-      assert.deepEqual(updatedOrders?.classification?.domains, ["mobile", "web"]);
+      assert.deepEqual(updatedOrders?.classification?.platforms, ["android", "linux"]);
       assert.deepEqual(updatedOrders?.classification?.kinds, ["api"]);
+      assert.equal(updatedOrders?.classification?.source, "manual");
 
       // 两项独立任务共用同一 version_id，各自保留冻结记录
       const jobWeb = await coreModule.createJob({ projectId: projectA, canvasId: canvasA, type: "audit", payload: { task_tag: "web-docs" } });

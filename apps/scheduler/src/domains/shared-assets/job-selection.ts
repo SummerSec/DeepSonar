@@ -13,8 +13,7 @@ import {
   MAX_SHARED_ASSET_DOMAIN_TAGS,
   sharedAssetArtifactRoles,
   sharedAssetLifecycles,
-  type AssetDomain,
-  type AssetFacet,
+  type AssetClassificationSource,
   type AssetKind,
   type AssetPlatform,
   type FrozenSharedAssetClassification,
@@ -49,6 +48,7 @@ import {
 import { classificationDetail } from "./classification.js";
 import {
   computeFrozenSelectionRevision,
+  deriveTaskContextPreferences,
   freezeJobSelection,
   normalizeLogicalPath,
   normalizePreferences,
@@ -260,8 +260,6 @@ export function emptyIsolatedSharedAssetsSnapshot(
       total_count: 0,
       initial_delivery_count: 0,
       explicit_count: 0,
-      unclassified_count: 0,
-      unclassified_agent_count: 0,
     },
     shared_assets_isolation_mode: mode,
     shared_assets_policy: toFrozenPolicy(isolation, [], []),
@@ -285,14 +283,9 @@ function cleanLabels(value: unknown): Record<string, string> {
 
 function toFrozenClassification(raw: ReturnType<typeof classificationDetail>): FrozenSharedAssetClassification {
   return {
-    domains: [...raw.domains] as AssetDomain[],
     kinds: [...raw.kinds] as AssetKind[],
     platforms: [...raw.platforms] as AssetPlatform[],
-    suggestions: {
-      domains: [...raw.suggestions.domains] as AssetDomain[],
-      kinds: [...raw.suggestions.kinds] as AssetKind[],
-      platforms: [...raw.suggestions.platforms] as AssetPlatform[],
-    },
+    source: raw.source,
     revision: raw.revision,
   };
 }
@@ -396,8 +389,11 @@ export async function resolvePhaseBSharedAssetSelection(
            a.current_version,
            c.rule_revision,
            c.revision AS classification_revision,
+           c.source AS classification_source,
            c.observations_json,
-           c.corrections_json
+           c.manual_override_json,
+           COALESCE(heat.reuse_heat, 0)::int AS reuse_heat,
+           heat.last_used_at
     FROM shared_assets a
     JOIN shared_asset_versions v
       ON v.asset_id = a.id
@@ -406,6 +402,11 @@ export async function resolvePhaseBSharedAssetSelection(
        OR (${extraExactVersionUuids.length > 0} AND v.id = ANY(${extraExactVersionUuids.length ? extraExactVersionUuids : ["00000000-0000-0000-0000-000000000000"]}::uuid[]))
      )
     LEFT JOIN shared_asset_version_classifications c ON c.version_id = v.id
+    LEFT JOIN LATERAL (
+      SELECT count(*)::int AS reuse_heat, max(u.created_at) AS last_used_at
+      FROM shared_asset_usages u
+      WHERE u.asset_id = a.id AND u.kind IN ('delivered', 'cited') AND u.result = 'ok'
+    ) heat ON true
     WHERE a.status = 'active' AND (
       (a.scope_type = 'project' AND a.project_id = ${projectId} AND (
         a.lifecycle = 'project_reusable'
@@ -485,8 +486,9 @@ export async function resolvePhaseBSharedAssetSelection(
         ? {
             rule_revision: row.rule_revision,
             revision: row.classification_revision,
+            source: row.classification_source,
             observations_json: row.observations_json,
-            corrections_json: row.corrections_json,
+            manual_override_json: row.manual_override_json,
           }
         : undefined,
     );
@@ -543,6 +545,12 @@ export async function resolvePhaseBSharedAssetSelection(
       summary,
       labels,
       version_created_at: updatedAt ?? null,
+      lifecycle: (row.lifecycle as SharedAssetLifecycle) ?? "project_reusable",
+      source_canvas_id: row.source_canvas_id ? String(row.source_canvas_id) : null,
+      artifact_role: (row.artifact_role as SharedAssetArtifactRole) ?? "other",
+      domain_tags: readStoredDomainTags(row.domain_tags_json),
+      reuse_heat: Number(row.reuse_heat ?? 0),
+      last_used_at: isoString(row.last_used_at) ?? null,
       classification,
       mount_path: mountPath,
       independence_verified: independenceVerified,
@@ -667,14 +675,9 @@ export async function resolvePhaseBSharedAssetSelection(
     }
     const deliveryMode: SharedAssetDeliveryState = isInitial ? "delivered" : "candidate";
     const classification: FrozenSharedAssetClassification = meta?.classification ?? {
-      domains: [...(candidate.classification?.domains ?? [])],
       kinds: [...(candidate.classification?.kinds ?? [])],
       platforms: [...(candidate.classification?.platforms ?? [])],
-      suggestions: {
-        domains: [...(candidate.classification?.suggestions?.domains ?? [])],
-        kinds: [...(candidate.classification?.suggestions?.kinds ?? [])],
-        platforms: [...(candidate.classification?.suggestions?.platforms ?? [])],
-      },
+      source: candidate.classification?.source ?? "auto",
       revision: candidate.classification?.revision ?? 0,
     };
     const updatedAt = meta?.updatedAt ?? candidate.version_created_at ?? undefined;
@@ -987,42 +990,34 @@ export function buildSharedAssetsRuntimeArtifacts(
   const summary = snapshot.shared_assets_catalog_summary;
   const candidateCount = isAssetFree ? 0 : (summary ? summary.total_count : allCandidates.length);
   const initialDeliveredCount = isAssetFree ? 0 : deliveredAssets.length;
-  const unclassifiedCandidateCount = isAssetFree
-    ? 0
-    : (summary ? summary.unclassified_count : countUnclassifiedSharedAssetEntries(allCandidates).total);
-  const unclassifiedAgentCandidateCount = isAssetFree
-    ? 0
-    : (summary ? summary.unclassified_agent_count : countUnclassifiedSharedAssetEntries(allCandidates).agent);
 
   // 严禁将候选全集灌入初始提示词；隔离/零候选作业不注入任何共享资产提示。
   let promptSuffix: string | null = null;
   if (exposePromptHint && candidateCount > 0) {
-    const unclassifiedNote = unclassifiedCandidateCount > 0
-      ? `（其中 ${unclassifiedCandidateCount} 个候选暂无结构化分类${unclassifiedAgentCandidateCount > 0 ? `，含 ${unclassifiedAgentCandidateCount} 个历史 Agent 产出资产` : ""}；请优先调用 list_shared_assets({}) 无过滤分页浏览，或传多词 query / prefer.keywords 按关键词检索，切勿先用 domains/kinds/platforms 精确过滤以免筛掉未分类历史资产）`
-      : "（支持无过滤分页浏览，或按 query、lifecycle/role/tags、领域/类型/平台与 prefer 筛选）";
+    const filterNote = "（默认按任务上下文与复用热度软排序；支持按 query、lifecycle/role/tags、kinds/platforms 与 prefer 检索）";
     if (canRequestAssets && initialDeliveredCount > 0) {
       promptSuffix =
         `本 Job 初始已交付 ${initialDeliveredCount} 个只读共享资产到 ${SHARED_ASSETS_READONLY_ROOT}`
         + `（授权候选目录共 ${candidateCount} 个共享资产候选；未交付候选不含 read_path）。`
-        + `先调用 list_shared_assets 查阅目录${unclassifiedNote}；仅对已交付项返回 read_path，可用普通文件工具读取或 cp 到 /workspace；`
+        + `先调用 list_shared_assets 查阅目录${filterNote}；仅对已交付项返回 read_path，可用普通文件工具读取或 cp 到 /workspace；`
         + `确需未交付候选原件时，成对使用 list_shared_assets 返回的 (version_id, content_sha256) 调用 request_shared_asset 按需交付。`
         + `禁止修改共享目录，禁止从共享目录 publish，禁止用 HTTP/S3/curl 拉取。`;
     } else if (canRequestAssets) {
       promptSuffix =
         `本 Job 初始已交付 0 个共享资产（授权候选目录共 ${candidateCount} 个共享资产候选，未预挂载候选原件）。`
-        + `先调用 list_shared_assets 查阅元数据${unclassifiedNote}（未交付候选不含 read_path），`
+        + `先调用 list_shared_assets 查阅元数据${filterNote}（未交付候选不含 read_path），`
         + `确需原件时成对使用返回的 (version_id, content_sha256) 调用 request_shared_asset 按需交付到 ${SHARED_ASSETS_READONLY_ROOT} 后再读取；`
         + `禁止修改共享目录，禁止从共享目录 publish，禁止用 HTTP/S3/curl 拉取。`;
     } else if (initialDeliveredCount > 0) {
       promptSuffix =
         `本 Job 初始已交付 ${initialDeliveredCount} 个只读共享资产到 ${SHARED_ASSETS_READONLY_ROOT}`
         + `（授权候选目录共 ${candidateCount} 个；只读模式，不可调用 request_shared_asset）。`
-        + `先调用 list_shared_assets 核对已交付项的 read_path${unclassifiedNote}再读取或 cp 到 /workspace；`
+        + `先调用 list_shared_assets 核对已交付项的 read_path${filterNote}再读取或 cp 到 /workspace；`
         + `禁止修改共享目录，禁止从共享目录 publish，禁止用 HTTP/S3/curl 拉取。`;
     } else {
       promptSuffix =
         `本 Job 初始已交付 0 个共享资产（授权候选目录共 ${candidateCount} 个，仅目录元数据只读可见，未挂载候选原件，不可调用 request_shared_asset）。`
-        + `需要查阅授权资料元信息时调用 list_shared_assets${unclassifiedNote}；`
+        + `需要查阅授权资料元信息时调用 list_shared_assets${filterNote}；`
         + `未交付候选不含 read_path，禁止用 HTTP/S3/curl 拉取。`;
     }
   }
@@ -1272,15 +1267,10 @@ export interface ListSharedAssetsOperationResult {
   readonly can_request_assets: boolean;
   readonly candidate_count: number;
   readonly delivered_count: number;
-  readonly unclassified_candidate_count: number;
-  readonly unclassified_agent_candidate_count: number;
-  readonly discovery_hint?: string;
   readonly assets: readonly ListSharedAssetsResultItem[];
   readonly total: number;
   readonly counts: {
     readonly total: number;
-    readonly exact: number;
-    readonly suggested: number;
     readonly delivered: number;
     readonly facets: FacetCounts;
   };
@@ -1288,27 +1278,6 @@ export interface ListSharedAssetsOperationResult {
   readonly offset: number;
   readonly next_offset: number | null;
   readonly next_cursor: string | null;
-}
-
-/** 统计未填充任何有效结构化分类（domains/kinds/platforms 全空）的候选条目数量与其中 origin="agent" 数量。 */
-export function countUnclassifiedSharedAssetEntries(
-  entries: readonly { readonly origin?: unknown; readonly classification?: unknown }[],
-): { readonly total: number; readonly agent: number } {
-  let total = 0;
-  let agent = 0;
-  for (const entry of entries) {
-    const cls = entry.classification && typeof entry.classification === "object" && !Array.isArray(entry.classification)
-      ? (entry.classification as { domains?: unknown; kinds?: unknown; platforms?: unknown })
-      : null;
-    const hasDomains = Array.isArray(cls?.domains) && cls.domains.length > 0;
-    const hasKinds = Array.isArray(cls?.kinds) && cls.kinds.length > 0;
-    const hasPlatforms = Array.isArray(cls?.platforms) && cls.platforms.length > 0;
-    if (!hasDomains && !hasKinds && !hasPlatforms) {
-      total += 1;
-      if (entry.origin === "agent") agent += 1;
-    }
-  }
-  return { total, agent };
 }
 
 function snapshotEntryToFrozenCandidate(raw: Record<string, unknown>, index: number): FrozenCandidateAsset {
@@ -1337,9 +1306,6 @@ function snapshotEntryToFrozenCandidate(raw: Record<string, unknown>, index: num
   const clsRaw = raw.classification && typeof raw.classification === "object" && !Array.isArray(raw.classification)
     ? raw.classification as Record<string, unknown>
     : undefined;
-  const sugRaw = clsRaw?.suggestions && typeof clsRaw.suggestions === "object" && !Array.isArray(clsRaw.suggestions)
-    ? clsRaw.suggestions as Record<string, unknown>
-    : undefined;
   return {
     asset_id: assetId,
     version_id: versionId,
@@ -1355,19 +1321,18 @@ function snapshotEntryToFrozenCandidate(raw: Record<string, unknown>, index: num
     status: "active",
     summary,
     labels,
+    lifecycle: typeof raw.lifecycle === "string" ? raw.lifecycle as SharedAssetLifecycle : "project_reusable",
+    source_canvas_id: typeof raw.source_canvas_id === "string" ? raw.source_canvas_id : null,
+    artifact_role: typeof raw.artifact_role === "string" ? raw.artifact_role as SharedAssetArtifactRole : "other",
+    domain_tags: readStoredDomainTags(raw.domain_tags),
+    reuse_heat: typeof raw.reuse_heat === "number" && Number.isFinite(raw.reuse_heat) ? raw.reuse_heat : 0,
+    last_used_at: isoString(raw.last_used_at) ?? null,
     version_created_at: updatedAt ?? null,
     classification: clsRaw
       ? {
-          domains: Array.isArray(clsRaw.domains) ? clsRaw.domains as AssetDomain[] : [],
           kinds: Array.isArray(clsRaw.kinds) ? clsRaw.kinds as AssetKind[] : [],
           platforms: Array.isArray(clsRaw.platforms) ? clsRaw.platforms as AssetPlatform[] : [],
-          suggestions: sugRaw
-            ? {
-                domains: Array.isArray(sugRaw.domains) ? sugRaw.domains as AssetDomain[] : [],
-                kinds: Array.isArray(sugRaw.kinds) ? sugRaw.kinds as AssetKind[] : [],
-                platforms: Array.isArray(sugRaw.platforms) ? sugRaw.platforms as AssetPlatform[] : [],
-              }
-            : undefined,
+          source: clsRaw.source === "manual" ? "manual" : "auto" as AssetClassificationSource,
           revision: typeof clsRaw.revision === "number"
             ? clsRaw.revision
             : typeof raw.classification_revision === "number"
@@ -1380,7 +1345,7 @@ function snapshotEntryToFrozenCandidate(raw: Record<string, unknown>, index: num
 }
 
 /**
- * 纯函数执行 `list_shared_assets` 筛选、排序、游标校验与交付路径门禁；
+ * 纯函数执行 `list_shared_assets` 筛选、上下文与热度软排序、游标校验与交付路径门禁；
  * 由 `executeListSharedAssetsForJob` 在实时权限重验之后调用。
  */
 export function queryJobSharedAssetsCatalog(input: {
@@ -1390,6 +1355,9 @@ export function queryJobSharedAssetsCatalog(input: {
     readonly shared_assets_policy?: FrozenSharedAssetsPolicy | null;
     readonly shared_assets_isolation_mode?: SharedAssetIsolationMode | null;
     readonly platform_tools?: readonly string[];
+    readonly target?: unknown;
+    readonly target_json?: unknown;
+    readonly runtime_image_key?: string | null;
   };
   readonly rawInput: Record<string, unknown>;
   /** 可选实时权限白名单（undefined 表示离线单测不跳过字段校验，传入 Set 时仅保留集合内版本）。 */
@@ -1409,15 +1377,28 @@ export function queryJobSharedAssetsCatalog(input: {
     ...(rawInput.prefix !== undefined ? { prefix: rawInput.prefix as string } : {}),
     ...(rawInput.query !== undefined ? { query: rawInput.query as string } : {}),
     ...(rawInput.labels !== undefined ? { labels: rawInput.labels as Record<string, string> } : {}),
-    ...(rawInput.domains !== undefined ? { domains: rawInput.domains as string[] } : {}),
     ...(rawInput.kinds !== undefined ? { kinds: rawInput.kinds as string[] } : {}),
     ...(rawInput.platforms !== undefined ? { platforms: rawInput.platforms as string[] } : {}),
-    ...(rawInput.unclassified !== undefined ? { unclassified: rawInput.unclassified as string[] } : {}),
-    ...(rawInput.match !== undefined ? { match: rawInput.match as "exact" | "suggested" } : {}),
   };
-  const rawPrefer: SharedAssetPreferenceInput | undefined =
+  const callerPrefer: SharedAssetPreferenceInput | undefined =
     rawInput.prefer && typeof rawInput.prefer === "object" && !Array.isArray(rawInput.prefer)
       ? rawInput.prefer as SharedAssetPreferenceInput
+      : undefined;
+  const contextPrefer = deriveTaskContextPreferences({
+    targetJson: snapshot.target_json ?? snapshot.target,
+    runtimeImageKey: snapshot.runtime_image_key,
+  });
+  const rawPrefer: SharedAssetPreferenceInput | undefined = callerPrefer
+    ? {
+        kinds: callerPrefer.kinds,
+        platforms: callerPrefer.platforms ?? contextPrefer.platforms,
+        roles: callerPrefer.roles,
+        tags: [...new Set([...(callerPrefer.tags ?? []), ...(contextPrefer.tags ?? [])])].slice(0, MAX_SHARED_ASSET_DOMAIN_TAGS),
+        keywords: callerPrefer.keywords ?? contextPrefer.keywords,
+        prefer_newest: callerPrefer.prefer_newest,
+      }
+    : (contextPrefer.platforms?.length || contextPrefer.tags?.length || contextPrefer.keywords?.length)
+      ? contextPrefer
       : undefined;
 
   const filterCheck = validateAndNormalizeQueryFilter(rawFilter);
@@ -1440,8 +1421,8 @@ export function queryJobSharedAssetsCatalog(input: {
   }
 
   const rawSort = rawInput.sort;
-  const sortMode: "relevance" | "key" | "newest" =
-    rawSort === "key" || rawSort === "newest" || rawSort === "relevance"
+  const sortMode: "relevance" | "heat" | "key" | "newest" =
+    rawSort === "key" || rawSort === "newest" || rawSort === "heat" || rawSort === "relevance"
       ? rawSort
       : "relevance";
 
@@ -1599,7 +1580,23 @@ export function queryJobSharedAssetsCatalog(input: {
 
   const candidateByVersion = new Map(filteredCandidates.map((c) => [c.version_id, c]));
   let orderedItems = [...queried.items];
-  if (sortMode === "key") {
+  if (sortMode === "heat") {
+    const heatOf = (versionId: string) => candidateByVersion.get(versionId)?.reuse_heat ?? 0;
+    const recencyOf = (versionId: string) => {
+      const c = candidateByVersion.get(versionId);
+      const iso = c?.last_used_at ?? c?.version_created_at;
+      const ms = iso ? Date.parse(iso) : Number.NEGATIVE_INFINITY;
+      return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+    };
+    orderedItems.sort((a, b) => {
+      const heatDiff = heatOf(b.version_id) - heatOf(a.version_id);
+      if (heatDiff !== 0) return heatDiff;
+      const timeDiff = recencyOf(b.version_id) - recencyOf(a.version_id);
+      if (timeDiff !== 0) return timeDiff;
+      return normalizeLogicalPath(a.key).localeCompare(normalizeLogicalPath(b.key))
+        || a.version_id.localeCompare(b.version_id);
+    });
+  } else if (sortMode === "key") {
     orderedItems.sort((a, b) =>
       normalizeLogicalPath(a.key).localeCompare(normalizeLogicalPath(b.key))
       || a.version_id.localeCompare(b.version_id),
@@ -1663,21 +1660,6 @@ export function queryJobSharedAssetsCatalog(input: {
     ? encodeSharedAssetsCursor({ v: 1, rev: revision, fp, offset: nextOffset })
     : null;
 
-  const catalogAccessible = queried.can_list_catalog && !isolation.clear_candidates;
-  const unclassifiedStats = catalogAccessible
-    ? countUnclassifiedSharedAssetEntries(authorizedLiveCandidates)
-    : { total: 0, agent: 0 };
-  const usedExactFacetFilter =
-    filterCheck.filter.match === "exact"
-    && (filterCheck.filter.domains.length > 0
-      || filterCheck.filter.kinds.length > 0
-      || filterCheck.filter.platforms.length > 0);
-  const discoveryHint = unclassifiedStats.total > 0
-    ? (usedExactFacetFilter && orderedItems.length === 0
-      ? `当前精确分类筛选（domains/kinds/platforms）命中 0 条，但授权目录仍有 ${unclassifiedStats.total} 个未分类候选资产${unclassifiedStats.agent > 0 ? `（含 ${unclassifiedStats.agent} 个历史 Agent 产出资产）` : ""}；请改用无过滤分页 list_shared_assets({}) 或按多词 query / prefer.keywords 检索。`
-      : `当前授权目录含 ${unclassifiedStats.total} 个暂无结构化分类的候选资产${unclassifiedStats.agent > 0 ? `（含 ${unclassifiedStats.agent} 个历史 Agent 产出资产）` : ""}；建议优先无过滤分页浏览或按多词 query / prefer.keywords 检索，避免精确 domains/kinds/platforms 过滤漏检历史资产。`)
-    : undefined;
-
   return {
     readonly: true,
     revision: snapshot.shared_assets_revision ?? null,
@@ -1685,17 +1667,12 @@ export function queryJobSharedAssetsCatalog(input: {
     isolation_mode: isolation.mode,
     can_list_catalog: queried.can_list_catalog,
     can_request_assets: queried.can_request_assets,
-    candidate_count: catalogAccessible ? authorizedLiveCandidates.length : 0,
+    candidate_count: queried.can_list_catalog ? authorizedLiveCandidates.length : 0,
     delivered_count: deliveredCount,
-    unclassified_candidate_count: unclassifiedStats.total,
-    unclassified_agent_candidate_count: unclassifiedStats.agent,
-    ...(discoveryHint ? { discovery_hint: discoveryHint } : {}),
     assets: pageItems,
     total: orderedItems.length,
     counts: {
       total: queried.counts.total,
-      exact: queried.counts.exact,
-      suggested: queried.counts.suggested,
       delivered: deliveredCount,
       facets: queried.counts.facets,
     },

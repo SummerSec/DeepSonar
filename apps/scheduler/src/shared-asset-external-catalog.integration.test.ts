@@ -322,8 +322,6 @@ test(
           total_count: 7,
           initial_delivery_count: 0,
           explicit_count: 0,
-          unclassified_count: 0,
-          unclassified_agent_count: 0,
         },
       } as never)})`;
 
@@ -411,7 +409,7 @@ test(
           name: "audit",
           shared_assets: [],
           shared_assets_catalog_ref: badRev,
-          shared_assets_catalog_summary: { total_count: 2, initial_delivery_count: 0, explicit_count: 0, unclassified_count: 0, unclassified_agent_count: 0 },
+          shared_assets_catalog_summary: { total_count: 2, initial_delivery_count: 0, explicit_count: 0 },
         },
       })}\n`),
     );
@@ -469,7 +467,7 @@ test(
           name: "audit",
           shared_assets: [],
           shared_assets_catalog_ref: conflictRev,
-          shared_assets_catalog_summary: { total_count: 1, initial_delivery_count: 0, explicit_count: 0, unclassified_count: 0, unclassified_agent_count: 0 },
+          shared_assets_catalog_summary: { total_count: 1, initial_delivery_count: 0, explicit_count: 0 },
         },
       })}\n${JSON.stringify({
         source_id: randomUUID(),
@@ -480,7 +478,7 @@ test(
           name: "audit",
           shared_assets: [],
           shared_assets_catalog_ref: badFirstRev,
-          shared_assets_catalog_summary: { total_count: 1, initial_delivery_count: 0, explicit_count: 0, unclassified_count: 0, unclassified_agent_count: 0 },
+          shared_assets_catalog_summary: { total_count: 1, initial_delivery_count: 0, explicit_count: 0 },
         },
       })}\n`),
     );
@@ -519,7 +517,7 @@ test(
     const corruptExportProjectId = randomUUID();
     const corruptExportCanvasId = `canvas-corrupt-${randomUUID().slice(0, 8)}`;
     const corruptExportRev = "rev-corrupt-export";
-    const corruptSummary = { total_count: 2, initial_delivery_count: 1, explicit_count: 1, unclassified_count: 0, unclassified_agent_count: 0 };
+    const corruptSummary = { total_count: 2, initial_delivery_count: 1, explicit_count: 1 };
     await sql`INSERT INTO projects(id, name) VALUES (${corruptExportProjectId}, '损坏目录导出校验项目')`;
     await sql`INSERT INTO canvases(id, project_id, title, target_json)
       VALUES (${corruptExportCanvasId}, ${corruptExportProjectId}, '损坏目录画布', '{"network_policy":{"allow_egress":false}}'::jsonb)`;

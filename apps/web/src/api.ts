@@ -1,7 +1,7 @@
 import {
-  assetFacets, type AssetClassification, type AssetClassificationChanges, type AssetClassificationDetail,
-  type AssetFacet, type AssetSelections, type FindingAttentionScope, type FindingInconclusiveBody, type FindingVerificationControl,
-  type SharedAssetArtifactRole, type SharedAssetLifecycle, type SharedAssetListStatus,
+  assetFacets, type AssetClassification, type AssetClassificationDetail, type AssetClassificationOverride,
+  type AssetSelections, type FindingAttentionScope, type FindingInconclusiveBody, type FindingVerificationControl,
+  type SharedAssetArtifactRole, type SharedAssetDirectorySort, type SharedAssetLifecycle, type SharedAssetListStatus,
   type SharedAssetRetentionAction, type SharedAssetRetentionProjection, type SharedAssetRetentionSweepResult,
   type SharedAssetUsageSummary, type SharedAssetVersionUsageSummary,
 } from "@deepsonar/shared-types";
@@ -495,6 +495,8 @@ export interface SharedAsset {
   source_canvas_id?: string | null;
   artifact_role?: SharedAssetArtifactRole;
   domain_tags?: string[];
+  reuse_heat?: number;
+  last_used_at?: string | null;
   status: "active" | "archived" | "quarantined";
   archived_at?: string | null;
   restored_at?: string | null;
@@ -601,13 +603,13 @@ export function attachmentPath(owner: AttachmentOwner, versionId: string) {
 export type SharedAssetFilter = Partial<AssetSelections> & {
   query?: string;
   labels?: Record<string, string>;
+  origin?: "human" | "agent" | "system";
   lifecycle?: SharedAssetLifecycle;
   artifact_role?: SharedAssetArtifactRole;
   domain_tag?: string;
   source_canvas_id?: string;
   status?: SharedAssetListStatus;
-  unclassified?: AssetFacet;
-  match?: "suggested";
+  sort?: SharedAssetDirectorySort;
 };
 type SharedAssetQuery = SharedAssetFilter & { limit?: number; offset?: number };
 export type AssetVersionGuard = Pick<SharedAsset, "id" | "version" | "metadata_etag">;
@@ -615,7 +617,7 @@ export type AssetVersionGuard = Pick<SharedAsset, "id" | "version" | "metadata_e
 export interface SharedAssetCorrection {
   version_id: string;
   expected_classification_revision: number;
-  classification_changes: AssetClassificationChanges;
+  classification_override: AssetClassificationOverride;
 }
 
 export interface SharedAssetUpdateBody {
@@ -659,7 +661,13 @@ export type SharedAssetPolicyPatch = {
   archived_purge_days?: number;
 };
 
-export type SharedAssetCounts = Record<AssetFacet, Record<string, number>> & { exact: number; suggested: number; pending: number };
+export type SharedAssetCounts = {
+  total: number;
+  kinds: Record<string, number>;
+  platforms: Record<string, number>;
+  roles: Record<string, number>;
+  domain_tags: Record<string, number>;
+};
 export interface SharedAssetPage { items: SharedAsset[]; limit: number; offset: number; result_revision: string; counts: SharedAssetCounts }
 
 export interface CanvasNode {
@@ -2615,7 +2623,7 @@ async function readDirectory(path: string, signal?: AbortSignal) {
 
 function directoryQuery(page: SharedAssetQuery) {
   const params = new URLSearchParams();
-  for (const key of ["query", "lifecycle", "artifact_role", "domain_tag", "source_canvas_id", "status", "unclassified", "match", "offset", "limit"] as const) {
+  for (const key of ["query", "origin", "lifecycle", "artifact_role", "domain_tag", "source_canvas_id", "status", "sort", "offset", "limit"] as const) {
     if (page[key] != null && page[key] !== "") params.set(key, String(page[key]));
   }
   for (const key of assetFacets) for (const value of page[key] ?? []) params.append(key, value);
@@ -2635,13 +2643,28 @@ async function writeAsset<T = SavedAsset>(path: string, method: "POST" | "PATCH"
   return parseValidatedJson<T>(res, path);
 }
 
-async function uploadSharedAsset(path: string, file: File, key: string, labels: Record<string, string> = {}): Promise<SharedAsset> {
+export interface SharedAssetUploadMetadata {
+  lifecycle?: SharedAssetLifecycle;
+  artifactRole?: SharedAssetArtifactRole;
+  domainTags?: string[];
+}
+
+async function uploadSharedAsset(
+  path: string,
+  file: File,
+  key: string,
+  labels: Record<string, string> = {},
+  metadata?: SharedAssetUploadMetadata,
+): Promise<SharedAsset> {
   const headers: Record<string, string> = {
     "content-type": "application/octet-stream",
     "x-asset-key": encodeURIComponent(key),
     "x-asset-key-encoding": "percent",
   };
   if (file.type) headers["x-asset-content-type"] = file.type;
+  if (metadata?.lifecycle) headers["x-asset-lifecycle"] = metadata.lifecycle;
+  if (metadata?.artifactRole) headers["x-asset-role"] = metadata.artifactRole;
+  if (metadata?.domainTags?.length) headers["x-asset-tags"] = JSON.stringify(metadata.domainTags);
   if (Object.keys(labels).length) {
     headers["x-asset-labels"] = JSON.stringify(labels).replace(
       /[^\x20-\x7e]/g,
@@ -3283,18 +3306,12 @@ export const api = {
   sweepSharedAssetRetention: (projectId: string, body: { dry_run?: boolean; limit?: number } = { dry_run: true }) =>
     send<SharedAssetRetentionSweepResult>("POST", `/projects/${projectId}/shared-assets/retention/sweep`, body),
   restoreSharedAsset: (id: string) => writeAsset<SharedAsset>(`/shared-assets/${encodeURIComponent(id)}/restore`, "POST", {}),
-  reclassifyPlatformSharedAssets: (body?: { dry_run?: boolean }) =>
-    send<{ scheduled: boolean; dry_run: boolean; scope: "global"; rule_revision: number; pending: number }>(
-      "POST",
-      "/platform/shared-assets/reclassify",
-      body ?? {},
-    ),
-  uploadProjectSharedAsset: (projectId: string, file: File, key: string, labels?: Record<string, string>) =>
-    uploadSharedAsset(`/projects/${projectId}/shared-assets`, file, key, labels),
-  uploadFindingSharedAsset: (findingId: string, file: File, key: string, labels?: Record<string, string>) =>
-    uploadSharedAsset(`/findings/${findingId}/shared-assets`, file, key, labels),
-  uploadPlatformSharedAsset: (file: File, key: string, labels?: Record<string, string>) =>
-    uploadSharedAsset("/platform/shared-assets", file, key, labels),
+  uploadProjectSharedAsset: (projectId: string, file: File, key: string, labels?: Record<string, string>, metadata?: SharedAssetUploadMetadata) =>
+    uploadSharedAsset(`/projects/${projectId}/shared-assets`, file, key, labels, metadata),
+  uploadFindingSharedAsset: (findingId: string, file: File, key: string, labels?: Record<string, string>, metadata?: SharedAssetUploadMetadata) =>
+    uploadSharedAsset(`/findings/${findingId}/shared-assets`, file, key, labels, metadata),
+  uploadPlatformSharedAsset: (file: File, key: string, labels?: Record<string, string>, metadata?: SharedAssetUploadMetadata) =>
+    uploadSharedAsset("/platform/shared-assets", file, key, labels, metadata),
   sharedAssetDetails: async (id: string, signal?: AbortSignal) => {
     const path = `/shared-assets/${id}`;
     return parseValidatedJsonRecord<SavedAsset>(await readAsset(path, signal), path, isSavedAssetShape, "共享资产详情");
