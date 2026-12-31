@@ -6,6 +6,7 @@ import {
   WORKER_HEALTH_TIMEOUT_MS,
   resetWorkerHealthProbeStateForTests,
   runPendingWorkerHealthChecks,
+  type WorkerHealthProbe,
   WORKER_HEALTH_PROBE_TTL_SECONDS,
 } from "./health.js";
 
@@ -21,12 +22,13 @@ function ptyHandle(termination: string) {
 }
 
 function fakeClient(overrides: {
+  list?: () => Promise<never>;
   create?: (input: unknown) => Promise<unknown>;
 }) {
   const created: unknown[] = [];
   const destroyed: string[] = [];
   const client = {
-    list: async () => [] as unknown[],
+    list: overrides.list ?? (async () => [] as unknown[]),
     connect: async () => { throw new Error("探针不得借用业务沙箱"); },
     create: overrides.create ?? (async (input: unknown) => {
       created.push(input);
@@ -116,48 +118,95 @@ test("#1339 没有句柄时只有明确未被受理的错误才算确定失败",
   resetWorkerHealthProbeStateForTests();
 });
 
-test("#2052 创建探针时解包 fetch 的连接错误，确定未受理就写回不健康，不锁未知", async (t) => {
+function refused(address = "127.0.0.1:18081") {
+  return Object.assign(new Error(`connect ECONNREFUSED ${address}`), { code: "ECONNREFUSED" });
+}
+
+function fetchFailure(...errors: unknown[]) {
+  return new TypeError("fetch failed", { cause: new AggregateError(errors) });
+}
+
+async function checkFailure(stage: "list" | "create", error: unknown, expected: "paused" | "unknown" | "released") {
   resetWorkerHealthProbeStateForTests();
-  t.after(resetWorkerHealthProbeStateForTests);
-  const applied: boolean[] = [];
-  const markUnknown = t.mock.fn(async () => true);
+  const fail = async () => { throw error; };
+  const { client } = fakeClient(stage === "list" ? { list: fail } : { create: fail });
+  const writes: string[] = [];
+  let result: WorkerHealthProbe | undefined;
+  await runPendingWorkerHealthChecks({
+    listPaused: async () => [worker.id],
+    claimProbe: async () => ({ token: "1", paused: true }),
+    markAttempted: async () => { writes.push("attempted"); return true; },
+    probe: async (id, options) => {
+      result = await probeWorkerHealth(id, 1_000, { ...baseDeps, createClient: () => client, ...options });
+      return result;
+    },
+    apply: async (_, healthy) => { writes.push(healthy ? "healthy" : "paused"); return "paused"; },
+    markUnknown: async () => { writes.push("unknown"); return true; },
+    releaseProbe: async () => { writes.push("released"); return true; },
+  });
+  resetWorkerHealthProbeStateForTests();
+  assert.ok(result);
+  assert.equal(result.healthy, false);
+  assert.equal(result.verifiable, expected !== "released");
+  assert.equal(result.outcomeUnknown, expected === "unknown");
+  assert.deepEqual(writes, stage === "create" ? ["attempted", expected] : [expected]);
+}
+
+test("#2052 只有各地址均明确未受理时才写回不健康，不锁未知", async () => {
   for (const code of ["ECONNREFUSED", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN"]) {
-    const error = new TypeError("fetch failed", {
-      cause: new AggregateError([Object.assign(new Error(`connect ${code}`), { code })]),
-    });
-    const result = await probeWorkerHealth(worker.id, 1_000, {
-      ...baseDeps,
-      createClient: () => fakeClient({ create: async () => { throw error; } }).client,
-    });
-    assert.equal(result.healthy, false, code);
-    assert.equal(result.verifiable, true, code);
-    assert.equal(result.outcomeUnknown, false, code);
-    const verified = await runPendingWorkerHealthChecks({
-      listPaused: async () => [worker.id],
-      claimProbe: async () => ({ token: "1", paused: true }),
-      probe: async () => result,
-      apply: async (_, healthy) => { applied.push(healthy); return "paused"; },
-      markUnknown,
-      minReprobeIntervalMs: 0,
-    });
-    assert.equal(verified, 1);
-    assert.equal(applied.pop(), false);
-    assert.equal(markUnknown.mock.callCount(), 0);
+    await checkFailure("create", fetchFailure(Object.assign(new Error(`connect ${code}`), { code })), "paused");
+  }
+  const both = fetchFailure(refused("::1:18081"), refused());
+  await checkFailure("create", both, "paused");
+  await checkFailure("list", both, "paused");
+  await checkFailure("create", { errors: [{ code: "ECONNREFUSED" }, new Error("getaddrinfo ENOTFOUND worker")] }, "paused");
+});
+
+for (const code of ["ECONNRESET", "ETIMEDOUT", "UND_ERR_SOCKET", "EPIPE", "ECONNABORTED", "ERR_SOCKET_CLOSED",
+  "ERR_STREAM_PREMATURE_CLOSE", "UND_ERR_ABORTED", "AbortError", "UNKNOWN"]) {
+  test(`#2052 创建时拒绝连接与 ${code} 混合，必须写入未知`, async () => {
+    const other = code === "AbortError" ? new DOMException("aborted", code)
+      : Object.assign(new Error(code === "UND_ERR_SOCKET" ? "other side closed" : code), { code });
+    await checkFailure("create", fetchFailure(refused(), other), "unknown");
+  });
+}
+
+test("#2052 HTTP 响应与矛盾的外层错误不能由内层拒绝连接证明未受理", async () => {
+  const gateway = Object.assign(refused(), { statusCode: 502 });
+  await checkFailure("create", gateway, "unknown");
+  await checkFailure("create", fetchFailure(refused(), new Error("socket hang up")), "unknown");
+  await checkFailure("create", fetchFailure(refused(), Object.assign(refused(), { status: 503 })), "unknown");
+  await checkFailure("create", Object.assign(fetchFailure(refused()), { code: "EPIPE" }), "unknown");
+  for (const message of ["socket hang up", "request timed out", "HTTP 500 ECONNREFUSED"]) {
+    await checkFailure("create", new Error(message, { cause: refused() }), "unknown");
   }
 });
 
-test("#2052 创建探针时连接重置、响应中断或超时，仍按结果未知处理", async (t) => {
-  t.after(resetWorkerHealthProbeStateForTests);
-  for (const message of ["read ECONNRESET", "socket hang up", "ETIMEDOUT"]) {
-    const error = new TypeError("fetch failed", {
-      cause: new AggregateError([new Error("connect ECONNREFUSED"), new Error(message)]),
-    });
-    const result = await probeWorkerHealth(worker.id, 1_000, {
-      ...baseDeps,
-      createClient: () => fakeClient({ create: async () => { throw error; } }).client,
-    });
-    assert.equal(result.outcomeUnknown, true, message);
+test("#2052 前置列表收到 502 或混合错误，只释放租约，不停派也不锁未知", async () => {
+  await checkFailure("list", Object.assign(refused(), { statusCode: 502 }), "released");
+  await checkFailure("list", fetchFailure(refused(), new Error("ETIMEDOUT")), "released");
+});
+
+test("#2052 聚合错误超过上限时，不因断连出现在第 4 或第 5 位而改变结果", async () => {
+  for (const message of ["ECONNRESET", "socket hang up", "ETIMEDOUT"]) {
+    for (const index of [3, 4]) {
+      const errors: Error[] = [refused(), refused(), refused(), refused()];
+      errors.splice(index, 0, new Error(message));
+      await checkFailure("create", fetchFailure(...errors), "unknown");
+    }
   }
+  await checkFailure("create", fetchFailure(refused(), refused(), refused(), refused(), refused()), "unknown");
+});
+
+test("#2052 空分支、过深原因链、环路或并存的未知 cause 都必须写入未知", async () => {
+  await checkFailure("create", Object.assign(new AggregateError([]), { code: "ECONNREFUSED" }), "unknown");
+  let deep: Error = refused();
+  for (let i = 0; i < 6; i++) deep = new TypeError("fetch failed", { cause: deep });
+  await checkFailure("create", fetchFailure(refused(), deep), "unknown");
+  const cycle = new AggregateError([refused()]);
+  cycle.cause = cycle;
+  await checkFailure("create", cycle, "unknown");
+  await checkFailure("create", { errors: [refused()], cause: new Error("unknown") }, "unknown");
 });
 
 test("#1339 无法验证时释放本轮探针租约", async () => {

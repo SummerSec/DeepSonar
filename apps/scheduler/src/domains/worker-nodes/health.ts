@@ -11,6 +11,7 @@
  */
 import { OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, createSdkOpenSandboxClient } from "@deepsonar/runtime-sandbox";
 import { config } from "../../config.js";
+import { isJsonRecord } from "../../json-record.js";
 import { inc } from "../../metrics.js";
 import { workerPtyCircuit, WORKER_PTY_CIRCUIT_RESUME_PASSES } from "./pty-circuit.js";
 import {
@@ -48,25 +49,37 @@ const probesInFlight = new Set<string>();
 const PROBE_JOB_META = "pty-health-probe";
 const probeCooldownUntil = new Map<string, number>();
 const nextReprobeAt = new Map<string, number>();
-/** 明确证明请求未被宿主受理的连接层错误（未建立远端沙箱）。 */
-const HOST_REJECTED_RE = /\b(?:ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN)\b/iu;
+const HOST_REJECTION_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN"]);
 
-/**
- * 沿 `cause`/`errors` 链收集错误码与消息：SDK 常把真正的连接错误包一层
- * （`Error: fetch failed` + `cause: AggregateError [ECONNREFUSED]`），只看顶层 message 会误判成「瞬态」。
- */
-export function connectionFailureEvidence(error: unknown, depth = 0): string {
-  if (depth > 4 || error === null || error === undefined) return "";
-  if (typeof error !== "object") return String(error);
-  const record = error as { message?: unknown; code?: unknown; cause?: unknown; errors?: unknown };
-  const parts: string[] = [];
-  if (typeof record.message === "string") parts.push(record.message);
-  if (typeof record.code === "string") parts.push(record.code);
-  if (Array.isArray(record.errors)) {
-    for (const nested of record.errors.slice(0, 4)) parts.push(connectionFailureEvidence(nested, depth + 1));
+/** 只认完整的 Node 建连或解析错误，不从 HTTP 正文、断连提示等任意文案中提取错误码。 */
+function isHostRejectionLeaf(code: unknown, message: unknown): boolean {
+  if (message === undefined || message === "") return typeof code === "string" && HOST_REJECTION_CODES.has(code);
+  if (typeof message !== "string") return false;
+  const messageCode = /^(?:connect )?([A-Z_]+)(?: [\da-fA-F:.]+:\d+(?: - Local \([\da-fA-F:.]+\))?)?$/u.exec(message)?.[1]
+    ?? /^getaddrinfo (ENOTFOUND|EAI_AGAIN) [\w.-]+$/u.exec(message)?.[1];
+  return messageCode !== undefined && HOST_REJECTION_CODES.has(messageCode) && (code === undefined || code === messageCode);
+}
+
+/** 必须能核实每个分支都在建连前失败。超出遍历边界时不能只采信已读到的部分。 */
+function isDefiniteHostRejection(error: unknown, path = new Set<object>()): boolean {
+  if (!isJsonRecord(error) || path.size > 4 || path.has(error)) return false;
+  const { name, message, code, status, statusCode, errors, cause } = error;
+  if (typeof status === "number" || typeof statusCode === "number") return false;
+  if (name !== undefined && name !== "Error" && name !== "TypeError" && name !== "AggregateError") return false;
+  if (name === "AggregateError" && !Array.isArray(errors)) return false;
+  if (errors === undefined && cause === undefined) return isHostRejectionLeaf(code, message);
+
+  // 原生 fetch 和 AggregateError 包装可以不带错误码，不能掩盖外层的冲突信号。
+  if (code !== undefined && (typeof code !== "string" || !HOST_REJECTION_CODES.has(code))) return false;
+  if (message !== undefined && message !== "" && message !== "fetch failed") return false;
+  const next = new Set(path).add(error);
+  if (errors !== undefined) {
+    if (!Array.isArray(errors) || errors.length === 0 || errors.length > 4) return false;
+    for (const child of errors) {
+      if (!isDefiniteHostRejection(child, next)) return false;
+    }
   }
-  if (record.cause !== undefined) parts.push(connectionFailureEvidence(record.cause, depth + 1));
-  return parts.filter(Boolean).join(" | ");
+  return cause === undefined || isDefiniteHostRejection(cause, next);
 }
 
 /** 测试钩子：清空单飞、冷却与最小复检间隔状态，避免用例之间互相影响。 */
@@ -162,13 +175,12 @@ export async function probeWorkerHealth(
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const evidence = connectionFailureEvidence(error);
-    if (HOST_REJECTED_RE.test(evidence)) {
+    if (isDefiniteHostRejection(error)) {
       return {
         healthy: false,
         verifiable: true,
         outcomeUnknown: false,
-        reason: `前置探针列表检查确认宿主不可达：${evidence || message}`,
+        reason: `前置探针列表检查确认宿主不可达：${message}`,
       };
     }
     return {
@@ -258,10 +270,7 @@ export async function probeWorkerHealth(
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const evidence = connectionFailureEvidence(error);
-    // 同一错误链同时包含断连或超时时，单个地址拒绝连接不足以证明本次创建未受理。
-    const hostRejected = HOST_REJECTED_RE.test(evidence) && !/ECONNRESET|socket hang up|ETIMEDOUT|timeout|timed out/iu.test(evidence);
-    const outcomeUnknown = !session && (createTimedOut || !hostRejected);
+    const outcomeUnknown = !session && (createTimedOut || !isDefiniteHostRejection(error));
     if (outcomeUnknown) {
       probeCooldownUntil.set(workerId, Date.now() + WORKER_HEALTH_UNKNOWN_COOLDOWN_MS);
       console.warn(`[worker-pty-circuit] probe outcome unknown worker=${workerId}; cooling down ${WORKER_HEALTH_UNKNOWN_COOLDOWN_MS}ms`);
