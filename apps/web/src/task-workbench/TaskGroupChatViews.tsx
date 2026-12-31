@@ -10,7 +10,7 @@ import { humanMessageStatusLabel } from "../human-messages";
 import { LiveStream, StreamView } from "../LiveStream";
 import { describeProcessStreamPage, mergeStreamRecords, recordsToStreamBlocks } from "../live-stream-model";
 import { MarkdownView } from "../MarkdownView";
-import { STATUS_COLOR } from "../semantics";
+import { STATUS_COLOR, VERIFICATION_META } from "../semantics";
 import { SeverityBadge, STATUS_LABEL } from "../ui";
 import { useHumanMessageRequest } from "../use-human-message-request";
 import {
@@ -336,7 +336,15 @@ export function GroupTimelineCard({
         <span className="font-mono text-[10px] uppercase text-[var(--muted)]">{entry.nodeType}</span>
         {entry.severity && <SeverityBadge severity={entry.severity} />}
         {entry.status && (
-          <SemanticChip tone="neutral" compact value={STATUS_LABEL[entry.status] ?? entry.status} />
+          <SemanticChip
+            tone="neutral"
+            compact
+            value={
+              entry.nodeType === "fact"
+                ? (VERIFICATION_META[entry.status]?.label ?? STATUS_LABEL[entry.status] ?? entry.status)
+                : (STATUS_LABEL[entry.status] ?? entry.status)
+            }
+          />
         )}
         <span className="ml-auto font-mono text-[10px] text-[var(--muted)]">{shortTime(entry.at)}</span>
       </header>

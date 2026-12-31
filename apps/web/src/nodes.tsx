@@ -301,7 +301,11 @@ const BaseNode = memo(function BaseNode({ data }: NodeProps<DEEPSONARNode>) {
                   style={{ background: statusColor }}
                 />
                 <span className="node-state node-lod-medium text-[10px]" style={{ color: statusColor }}>
-                  {n.node_type === "knowledge_closeout" ? closeoutStatus[status] ?? "待查看" : STATUS_LABEL[status] ?? status}
+                  {n.node_type === "knowledge_closeout"
+                    ? closeoutStatus[status] ?? "待查看"
+                    : n.node_type === "fact"
+                      ? (VERIFICATION_META[status]?.label ?? STATUS_LABEL[status] ?? status)
+                      : STATUS_LABEL[status] ?? status}
                 </span>
               </span>
             )}

@@ -1437,3 +1437,59 @@ test("PR #1709 P1 续评：客户端列表未刷新而服务端已换轮时，�
     body: "确认改发给当前活跃轮次",
   });
 });
+
+test("#2103 群聊 Fact 里程碑卡片使用 VERIFICATION_META 中性文案，不退化为待验证/验证中", async (t) => {
+  const { container, root } = await setupDom(t);
+  const { GroupTimelineCard } = await import("./TaskGroupChatViews");
+
+  const unverifiedFact = {
+    kind: "milestone" as const,
+    id: "milestone:fact-unverified",
+    at: "2026-12-30T10:00:00.000Z",
+    sender: "Agent",
+    jobId: null,
+    nodeType: "fact",
+    nodeId: "fact-unverified",
+    title: "普通未验证事实",
+    summary: "已记录观察结果",
+    severity: null,
+    status: "unverified",
+    findingId: null,
+  };
+  const verifyingFact = {
+    ...unverifiedFact,
+    id: "milestone:fact-verifying",
+    nodeId: "fact-verifying",
+    title: "历史验证记录事实",
+    status: "verifying",
+  };
+  const verifyingFinding = {
+    ...unverifiedFact,
+    id: "milestone:finding-verifying",
+    nodeType: "finding",
+    nodeId: "finding-verifying",
+    title: "真实验证中漏洞",
+    status: "verifying",
+    findingId: "finding-1",
+  };
+
+  await act(async () => {
+    root.render(
+      createElement(
+        "div",
+        null,
+        createElement(GroupTimelineCard, { entry: unverifiedFact, onSelectMember: () => {} }),
+        createElement(GroupTimelineCard, { entry: verifyingFact, onSelectMember: () => {} }),
+        createElement(GroupTimelineCard, { entry: verifyingFinding, onSelectMember: () => {} }),
+      ),
+    );
+  });
+
+  const cards = Array.from(container.querySelectorAll("article"));
+  assert.equal(cards.length, 3);
+  assert.match(cards[0]?.textContent ?? "", /已记录 · 未经人工确认/);
+  assert.doesNotMatch(cards[0]?.textContent ?? "", /待验证|验证中/);
+  assert.match(cards[1]?.textContent ?? "", /历史验证记录/);
+  assert.doesNotMatch(cards[1]?.textContent ?? "", /待验证|验证中/);
+  assert.match(cards[2]?.textContent ?? "", /验证中/);
+});
