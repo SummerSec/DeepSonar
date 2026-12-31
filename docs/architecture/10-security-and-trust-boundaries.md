@@ -100,6 +100,10 @@ accepted human/完成与人工等待不替换，Agent 的 platform_blocker/busin
 
 共享卷删除由 PostgreSQL 同 Job 生命周期锁和最新 Attempt fence 保护，取得锁后再读取当前归属；扫描时旧判断不能授权删除。Docker 必须同时核验 managed/Job/generation 标签及严格资源身份，helper 按 inspect 得到的容器 ID 删除，卷使用 non-force removal；label/inspect/connection/锁丢失/忙碌/daemon 错误均不能伪装成功或不存在。prepare 锁保持至只读 mount handoff 与资源绑定提交，失败只销毁本次 handle，见[资产专题](../SHARED_ASSET_BLOB_STORE.md#跨-attempt-共享卷生命周期871)。
 
+## 远端网关授权（IR-003 / #2036）
+
+Worker 自报地址不能指定控制面请求目标。调度器只接受与该节点配置完全相符的私网 IPv4，沿用代次、心跳、密钥与停派检查。来宾先解析固定代理名，去重后必须只有获准地址。检查通过后才直接探测该 IP，不再解析域名，不携带令牌。地址不一致、解析不唯一或探测失败时终止准备并清理，不改走本机 Docker、直连 Scheduler 或放宽网络。共享卷、工作区快照及需要宿主侧车注入的流量审计不外派。
+
 ## OpenSandbox SDK replay boundary (IR-001/003)
 
 The 2026-11-01 upgrade preserves Scheduler authority: [connectionConfig](../../packages/runtime-sandbox/src/opensandbox-sdk-client.ts) sets wakeRetryEnabled=false and disables metrics while preserving existing proxy/timeout.

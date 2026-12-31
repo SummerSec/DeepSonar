@@ -61,8 +61,8 @@ if (!testDatabaseUrl) {
       const beat = await heartbeatWorker({ ...identity, token: first.nodeToken, apiKey: "worker-b-key" });
       assert.equal(beat?.id, ids[0]);
 
-      const picked1 = await claimWorkerForDispatch();
-      const picked2 = await claimWorkerForDispatch();
+      const picked1 = await claimWorkerForDispatch({ placement: "isolated" });
+      const picked2 = await claimWorkerForDispatch({ placement: "isolated" });
       assert.ok(picked1 && picked2);
       assert.notEqual(picked1.id, picked2.id);
       assert.deepEqual([picked1.id, picked2.id].sort(), ids.slice().sort());
@@ -141,7 +141,7 @@ if (!testDatabaseUrl) {
         SELECT count(*)::int AS paused FROM worker_nodes WHERE dispatch_paused_at IS NOT NULL`;
       assert.equal(pausedRows, 0, "请求检查不等于暂停派发");
       await sql`DELETE FROM worker_nodes WHERE id = ${ids[1]!}`;
-      const claimed = await claimWorkerForDispatch({ now: now + 500 });
+      const claimed = await claimWorkerForDispatch({ placement: "isolated", now: now + 500 });
       assert.equal(claimed?.id, ids[0], "已请求检查但未判定不健康时仍要能领单：请求检查不得挡住派发");
     } finally {
       resetWorkerPtyCircuitForTests();
@@ -177,14 +177,14 @@ if (!testDatabaseUrl) {
         capacity: { maxSandboxes: 3, memoryMib: 1024, cpu: 1 },
       });
 
-      const results = await Promise.all(Array.from({ length: 10 }, () => claimWorkerForDispatch()));
+      const results = await Promise.all(Array.from({ length: 10 }, () => claimWorkerForDispatch({ placement: "isolated" })));
       const won = results.filter((row) => row != null);
       assert.equal(won.length, 3);
       assert.equal(new Set(won.map((row) => row.reservationId)).size, 3);
       const [{ n }] = await sql<{ n: number }[]>`
         SELECT count(*)::int AS n FROM worker_sandbox_leases WHERE worker_id = ${nodeId}`;
       assert.equal(n, 3);
-      assert.equal(await claimWorkerForDispatch(), null);
+      assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null);
     } finally {
       await sql`DELETE FROM worker_sandbox_leases WHERE worker_id LIKE ${`${prefix}%`}`;
       await sql`DELETE FROM worker_nodes WHERE id LIKE ${`${prefix}%`}`;
@@ -433,7 +433,7 @@ if (!testDatabaseUrl) {
       clearWorkerApiKeysForTests();
       await assert.rejects(() => registerRemoteWorker({ ...registration, protocolVersion: undefined }), /not admitted/);
       const original = await registerRemoteWorker(registration);
-      const lease = await claimWorkerForDispatch();
+      const lease = await claimWorkerForDispatch({ placement: "isolated" });
       assert.ok(lease);
       await sql`UPDATE worker_nodes SET last_heartbeat_at = now() - interval '1 minute' WHERE id = ${nodeId}`;
       await sql`UPDATE platform_upgrade_state SET generation = ${generation}, phase = 'preparing',
@@ -441,7 +441,7 @@ if (!testDatabaseUrl) {
       const stale = await heartbeatWorker({ token: original.nodeToken });
       assert.equal(stale?.status, "unavailable");
       assert.ok(stale!.lastHeartbeatAt > Date.now() - 10_000, "fenced authenticated heartbeat retains liveness");
-      assert.equal(await claimWorkerForDispatch(), null);
+      assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null);
       await assert.rejects(() => registerRemoteWorker({ ...registration, ...next, generationToken }), /paused/);
       // A late provisioning result settles its existing lease during maintenance.
       await finalizeSandboxLease({ reservationId: lease.reservationId, sandboxId: `${nodeId}-late`, workerId: nodeId });
@@ -458,32 +458,32 @@ if (!testDatabaseUrl) {
         existingNodeToken: original.nodeToken, endpoint: "10.0.0.45:18081" }), /cannot change worker endpoint/);
       // Even a stale status=online cannot bypass the transactional generation filter.
       await sql`UPDATE worker_nodes SET status = 'online' WHERE id = ${nodeId}`;
-      assert.equal(await claimWorkerForDispatch(), null);
+      assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null);
       const enrolled = await registerRemoteWorker({ ...registration, ...next, generationToken, existingNodeToken: original.nodeToken });
       assert.equal(enrolled.nodeToken, original.nodeToken);
       assert.equal(enrolled.node.deploymentGeneration, generation);
       assert.equal(enrolled.node.status, "online");
       assert.equal(enrolled.node.activeSandboxes, 1);
       assert.equal((await heartbeatWorker({ ...next, generationToken, token: original.nodeToken }))?.status, "online");
-      assert.equal((await claimWorkerForDispatch())?.id, nodeId);
+      assert.equal((await claimWorkerForDispatch({ placement: "isolated" }))?.id, nodeId);
       const leases = await sql`SELECT sandbox_id FROM worker_sandbox_leases WHERE worker_id = ${nodeId}`;
       assert.ok(leases.some(row => row.sandbox_id === `${nodeId}-late`));
       // Public release/generation values do not authorize a retired agent.
       assert.equal((await heartbeatWorker({ ...next, token: original.nodeToken }))?.status, "unavailable");
-      assert.equal(await claimWorkerForDispatch(), null);
+      assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null);
       await registerRemoteWorker({ ...registration, ...next, generationToken, existingNodeToken: original.nodeToken });
       assert.equal((await heartbeatWorker({ ...next, generationToken: "wrong", token: original.nodeToken }))?.status, "unavailable");
       await registerRemoteWorker({ ...registration, ...next, generationToken, existingNodeToken: original.nodeToken });
       // A subsequent old heartbeat fences again, and a good heartbeat cannot clear it.
       assert.equal((await heartbeatWorker({ ...identity, token: original.nodeToken }))?.status, "unavailable");
       assert.equal((await heartbeatWorker({ ...next, generationToken, token: original.nodeToken }))?.status, "unavailable");
-      assert.equal(await claimWorkerForDispatch(), null);
+      assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null);
       await registerRemoteWorker({ ...registration, ...next, generationToken, existingNodeToken: original.nodeToken });
       let pendingClaim: ReturnType<typeof claimWorkerForDispatch> | undefined;
       let settled = false;
       await sql.begin(async (tx) => {
         await tx`SELECT id FROM platform_upgrade_state WHERE id = 'global' FOR UPDATE`;
-        pendingClaim = claimWorkerForDispatch().finally(() => { settled = true; });
+        pendingClaim = claimWorkerForDispatch({ placement: "isolated" }).finally(() => { settled = true; });
         await new Promise(resolve => setTimeout(resolve, 50));
         assert.equal(settled, false, "claim must share the maintenance-state transaction lock");
         await tx`UPDATE platform_upgrade_state SET phase = 'preparing' WHERE id = 'global'`;
@@ -520,7 +520,7 @@ if (!testDatabaseUrl) {
         nodeId, endpoint: "10.0.0.31:18081", apiKey: "pause-key",
         capacity: { maxSandboxes: 2, memoryMib: 1024, cpu: 1 },
       });
-      assert.equal((await claimWorkerForDispatch())?.id, nodeId, "未停派时可以领单");
+      assert.equal((await claimWorkerForDispatch({ placement: "isolated" }))?.id, nodeId, "未停派时可以领单");
 
       // 未停派的宿主验证通过：只算「验证过了」，并立即释放探针租约，
       // 否则这台宿主接下来一整个租约窗口都领不到下一次复查。
@@ -538,13 +538,13 @@ if (!testDatabaseUrl) {
       assert.ok(round0);
       assert.equal(await applyWorkerHealthCheck(nodeId, false, round0, 2), "paused");
       assert.deepEqual(await listDispatchPausedWorkerIds(), [nodeId]);
-      assert.equal(await claimWorkerForDispatch(), null, "库里有停派记录就不能再派新任务");
+      assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null, "库里有停派记录就不能再派新任务");
 
       // 一次通过只计数，从真实领取入口看仍然领不到。
       const round1 = await claimWorkerHealthProbe(nodeId, 60_000);
       assert.ok(round1);
       assert.equal(await applyWorkerHealthCheck(nodeId, true, round1, 2), "counted");
-      assert.equal(await claimWorkerForDispatch(), null, "一次通过不得恢复接单");
+      assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null, "一次通过不得恢复接单");
 
       // 夹一次失败要重计：这一次通过又不能顶数。
       const round2 = await claimWorkerHealthProbe(nodeId, 60_000);
@@ -553,14 +553,14 @@ if (!testDatabaseUrl) {
       const round3 = await claimWorkerHealthProbe(nodeId, 60_000);
       assert.ok(round3);
       assert.equal(await applyWorkerHealthCheck(nodeId, true, round3, 2), "counted");
-      assert.equal(await claimWorkerForDispatch(), null, "失败之后的第一次通过不算连续通过");
+      assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null, "失败之后的第一次通过不算连续通过");
 
       // 连续第二次通过才解除接单。
       const round4 = await claimWorkerHealthProbe(nodeId, 60_000);
       assert.ok(round4);
       assert.equal(await applyWorkerHealthCheck(nodeId, true, round4, 2), "resumed");
       assert.deepEqual(await listDispatchPausedWorkerIds(), []);
-      assert.equal((await claimWorkerForDispatch())?.id, nodeId, "连续通过后恢复接单");
+      assert.equal((await claimWorkerForDispatch({ placement: "isolated" }))?.id, nodeId, "连续通过后恢复接单");
 
       // 并发交错 1：检查 A 读到轮次后，副本 B 先写入新失败；A 的「通过」必须作废，
       // 不能只按 id 把 B 刚写的停派清掉。
@@ -573,7 +573,7 @@ if (!testDatabaseUrl) {
         WHERE id = ${nodeId}`;
       assert.equal(await applyWorkerHealthCheck(nodeId, true, roundA, 2), "stale", "A 的旧轮次结果不得清除 B 的新停派");
       assert.deepEqual(await listDispatchPausedWorkerIds(), [nodeId], "B 写的停派必须保留");
-      assert.equal(await claimWorkerForDispatch(), null);
+      assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null);
 
       // 并发交错 2：恢复之后，恢复前那一轮的失败结果不得再把宿主停派。
       const roundPass1 = await claimWorkerHealthProbe(nodeId, 60_000);
@@ -590,7 +590,7 @@ if (!testDatabaseUrl) {
       assert.ok(round5);
       await applyWorkerHealthCheck(nodeId, false, round5, 2);
       await sql`UPDATE worker_nodes SET last_heartbeat_at = now() WHERE id = ${nodeId}`;
-      assert.equal(await claimWorkerForDispatch(), null, "心跳不得让停派失效");
+      assert.equal(await claimWorkerForDispatch({ placement: "isolated" }), null, "心跳不得让停派失效");
 
       // 探针结果未知：宿主级未知标记挡住自动领取，人工清除后才恢复。
       const roundUnknown = await claimWorkerHealthProbe(nodeId, 60_000);
@@ -776,8 +776,8 @@ if (!testDatabaseUrl) {
       assert.deepEqual(workerPtyCircuit.workersNeedingHealthCheck(), [], "落库停派后应清掉内存待检标记");
 
       // A 停派期间，连续领取任务稳定落在 B。
-      const claim1 = await claimWorkerForDispatch();
-      const claim2 = await claimWorkerForDispatch();
+      const claim1 = await claimWorkerForDispatch({ placement: "isolated" });
+      const claim2 = await claimWorkerForDispatch({ placement: "isolated" });
       assert.equal(claim1?.id, workerB, "A 停派后应稳定选 B");
       assert.equal(claim2?.id, workerB, "A 停派后第二次领取仍应选 B");
       await sql`DELETE FROM worker_sandbox_leases WHERE worker_id LIKE ${`${prefix}%`}`;
@@ -802,8 +802,8 @@ if (!testDatabaseUrl) {
       assert.equal(createCalls, 2, "恢复需要精确连续两次探针通过");
       assert.deepEqual(await listDispatchPausedWorkerIds(), []);
 
-      const afterResume1 = await claimWorkerForDispatch();
-      const afterResume2 = await claimWorkerForDispatch();
+      const afterResume1 = await claimWorkerForDispatch({ placement: "isolated" });
+      const afterResume2 = await claimWorkerForDispatch({ placement: "isolated" });
       assert.deepEqual([afterResume1?.id, afterResume2?.id].sort(), [workerA, workerB].sort(), "A 恢复后应重新参与轮询接单");
     } finally {
       if (stopLoop) stopLoop();
@@ -824,7 +824,6 @@ if (!testDatabaseUrl) {
     const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
     const {
       clearWorkerApiKeysForTests,
-      countAvailableWorkerPlaneSlots,
       recordSandboxLease,
       registerRemoteWorker,
       registerWarmPoolLeaseProtectionProvider,
@@ -832,6 +831,8 @@ if (!testDatabaseUrl) {
     } = await import("./registry.js");
     await migrate();
 
+    const { readWorkerAdmission } = await import("../../dispatch-worker-capacity.js");
+    const countIsolatedSlots = async () => (await readWorkerAdmission(sql)).countAvailableWorkerPlaneSlots("isolated");
     const prefix = `wn-cap-${randomUUID().slice(0, 8)}`;
     const nodeA = `${prefix}-a`;
     const nodePaused = `${prefix}-paused`;
@@ -862,31 +863,32 @@ if (!testDatabaseUrl) {
         capacity: { maxSandboxes: 5, memoryMib: 2048, cpu: 2 },
       });
       await sql`UPDATE worker_nodes SET dispatch_paused_at = now() WHERE id = ${nodePaused}`;
-      assert.equal(await countAvailableWorkerPlaneSlots(sql), 3);
+      assert.equal(await countIsolatedSlots(), 3);
 
       // 真实租约占 1 槽
       await recordSandboxLease({ sandboxId: `${prefix}-real-1`, workerId: nodeA, jobId: leasedJobId, attemptId: randomUUID() });
-      assert.equal(await countAvailableWorkerPlaneSlots(sql), 2);
+      assert.equal(await countIsolatedSlots(), 2);
 
       // 活预热池容器可复用/可驱逐，不阻塞认领容量；在途补池 reserve 行仍计为占用
       await recordSandboxLease({ sandboxId: `${prefix}-warm-live`, workerId: nodeA, jobId: "warm-pool", attemptId: randomUUID() });
       await recordSandboxLease({ sandboxId: `reserve:${prefix}-warm-inflight`, workerId: nodeA, jobId: "warm-pool", attemptId: randomUUID() });
       registerWarmPoolLeaseProtectionProvider(() => ({
         sandboxIds: [`${prefix}-warm-live`],
+        idleSandboxIds: [`${prefix}-warm-live`],
         inflightAttemptIds: [],
       }));
-      assert.equal(await countAvailableWorkerPlaneSlots(sql), 1);
+      assert.equal(await countIsolatedSlots(), 1);
 
       // 已 claimed 但尚未写入租约行的 Job 扣减 1 槽；一旦写入租约行就不重复扣减
       const snapshot = { agent_cli: "pi", credential_id: null, credential_provider: null, model: null };
       await sql`INSERT INTO projects (id, name, config_json) VALUES (${projectId}, ${prefix}, ${sql.json({})})`;
       await sql`INSERT INTO canvases (id, project_id, title, target_json) VALUES (${canvasId}, ${projectId}, 'cap', ${sql.json({})})`;
       await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
-        VALUES (${unleasedJobId}, ${projectId}, ${canvasId}, 'audit', 'claimed', ${sql.json(snapshot as never)})`;
-      assert.equal(await countAvailableWorkerPlaneSlots(sql), 0);
+        VALUES (${unleasedJobId}, ${projectId}, ${canvasId}, 'offline_fixture', 'claimed', ${sql.json(snapshot as never)})`;
+      assert.equal(await countIsolatedSlots(), 0);
 
       await recordSandboxLease({ sandboxId: `reserve:${prefix}-unleased-job`, workerId: nodeA, jobId: unleasedJobId, attemptId: randomUUID() });
-      assert.equal(await countAvailableWorkerPlaneSlots(sql), 0);
+      assert.equal(await countIsolatedSlots(), 0);
 
       // 释放租约后必须收到 worker_capacity_available 通知；但 unleasedJobId 仍为 claimed 且已无租约行，槽位仍为 0
       receivedNotifications.length = 0;
@@ -896,11 +898,11 @@ if (!testDatabaseUrl) {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
       assert.ok(receivedNotifications.includes("worker_capacity_available"));
-      assert.equal(await countAvailableWorkerPlaneSlots(sql), 0);
+      assert.equal(await countIsolatedSlots(), 0);
 
       // unleasedJobId 进入终态后，槽位恢复为 1
       await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${unleasedJobId}`;
-      assert.equal(await countAvailableWorkerPlaneSlots(sql), 1);
+      assert.equal(await countIsolatedSlots(), 1);
 
       // 释放真实租约后必须再次收到 worker_capacity_available 通知，槽位恢复为 2
       receivedNotifications.length = 0;
@@ -910,9 +912,9 @@ if (!testDatabaseUrl) {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
       assert.ok(receivedNotifications.includes("worker_capacity_available"));
-      assert.equal(await countAvailableWorkerPlaneSlots(sql), 2);
+      assert.equal(await countIsolatedSlots(), 2);
     } finally {
-      registerWarmPoolLeaseProtectionProvider(() => ({ sandboxIds: [], inflightAttemptIds: [] }));
+      registerWarmPoolLeaseProtectionProvider(() => ({ sandboxIds: [], idleSandboxIds: [], inflightAttemptIds: [] }));
       if (unlisten) await unlisten().catch(() => {});
       await listenSql.end({ timeout: 2 }).catch(() => {});
       await sql`DELETE FROM worker_sandbox_leases WHERE worker_id LIKE ${`${prefix}%`}`;

@@ -1,7 +1,26 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { workerReleaseIdentity, WORKER_PROTOCOL_VERSION } from "./worker-register-contract.mjs";
+import { workerLabels, workerReleaseIdentity, WORKER_PROTOCOL_VERSION } from "./worker-register-contract.mjs";
+
+test("只有私网固定网关健康时才在本次心跳声明能力", async t => {
+  const env = { DEEPSONAR_WORKER_GATEWAY_IPV4: "10.42.0.19" };
+  const stub = t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, "http://10.42.0.19:3100/_deepsonar_health");
+    assert.equal(init.redirect, "error");
+    assert.ok(init.signal instanceof AbortSignal);
+    return new Response("ok");
+  });
+  for (const ip of ["", "127.0.0.1", "10.42.999.8", "10.0.0.1:8080", "169.254.169.254"]) {
+    assert.deepEqual(await workerLabels({ DEEPSONAR_WORKER_GATEWAY_IPV4: ip }), { kind: "remote" });
+  }
+  assert.equal(stub.mock.callCount(), 0);
+  assert.deepEqual(await workerLabels(env), { kind: "remote", gateway_ipv4: "10.42.0.19" });
+  stub.mock.mockImplementation(async () => new Response("ok", { status: 503 }));
+  assert.deepEqual(await workerLabels(env), { kind: "remote" });
+  stub.mock.mockImplementation(async () => { throw new Error("不可达"); });
+  assert.deepEqual(await workerLabels(env), { kind: "remote" });
+});
 
 test("worker agent declares its release and stable registration protocol, never OpenSandbox version", () => {
   const identity = workerReleaseIdentity({ DEEPSONAR_VERSION: "0.5.7", OPEN_SANDBOX_VERSION: "99.99.99" });
@@ -60,6 +79,7 @@ for (const preparing of [false, true]) test(preparing ? "candidate worker remain
     for (const request of requests) {
       assert.equal(request.headers["x-deepsonar-worker-generation-token"], "generation-secret-fixture");
       assert.equal(request.body.node_id, "same-installation");
+      assert.deepEqual(request.body.labels, { kind: "remote" });
       assert.equal(request.body.protocol_version, 1);
       assert.equal(request.body.platform_version, "0.5.7");
       assert.equal(request.body.deployment_generation, "generation-fixture");

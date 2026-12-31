@@ -154,6 +154,8 @@ export interface OpenSandboxRunOptions {
 
 export interface OpenSandboxSession {
   id: string;
+  /** 仅由 Worker 平面设置；远端使用预绑定网关，不得操作本机 Docker。 */
+  remoteGatewayIp?: string;
   run(command: string, options?: OpenSandboxRunOptions): Promise<{
     exitCode: number;
     stdout: string;
@@ -179,6 +181,9 @@ export interface OpenSandboxClient {
   /** True only when create() guarantees invoking input.onBeforeOutboundCreate before any outbound create call. */
   readonly managesOutboundCreateFence?: boolean;
   create(input: OpenSandboxCreateInput): Promise<OpenSandboxSession>;
+  canReuse?(session: OpenSandboxSession, input: OpenSandboxCreateInput): Promise<boolean>;
+  /** 提供后只能驱逐返回的空闲 ID；空集表示无匹配槽位。 */
+  preferredEvictions?(input: OpenSandboxCreateInput, idleIds: readonly string[]): Promise<ReadonlySet<string>>;
   connect(id: string): Promise<OpenSandboxSession | undefined>;
   list(filter?: { jobId?: string; attemptId?: string }): Promise<RuntimeResource[]>;
   destroy?(id: string): Promise<void>;
@@ -734,6 +739,26 @@ export async function ensureSharedAssetsParentWritable(
   }
 }
 
+/** 从来宾用户验证固定代理名只解析到获准地址，并确认代理可达；不向探针传入令牌。 */
+async function verifyRemoteGateway(session: OpenSandboxSession, expectedIp: string): Promise<void> {
+  const script = `
+    const host = "${DEEPSONAR_GATEWAY_PROXY_HOST}";
+    (async () => {
+      const ips = await require("node:dns").promises.lookup(host, { all: true });
+      const addresses = [...new Set(ips.map(entry => entry.address))];
+      if (addresses.length !== 1 || addresses[0] !== ${JSON.stringify(expectedIp)}) process.exit(1);
+      const response = await fetch("http://" + addresses[0] + ":3100/_deepsonar_health", {
+        redirect: "error", signal: AbortSignal.timeout(3000)
+      });
+      if (response.status !== 200 || await response.text() !== "ok") process.exit(1);
+      process.stdout.write(addresses[0]);
+    })().catch(() => process.exit(1));`;
+  const result = await session.run(`node -e ${shellQuote(script)}`, { timeoutMs: 5_000, idempotent: true });
+  if (result.exitCode !== 0 || result.stdout.trim() !== expectedIp) {
+    throw new GatewayHostsBindError("远端沙箱无法确认已授权的网关地址或健康状态");
+  }
+}
+
 export type OpenSandboxGatewayBinder = (input: {
   sandboxId: string;
   upstreamUrl: string;
@@ -1015,7 +1040,7 @@ export class OpenSandboxRunner implements SandboxRunner {
     try {
       let warmSession: OpenSandboxSession | undefined;
       if (this.options.warmPool) {
-        const warmAcquire = this.options.warmPool.acquire(resolvedInput);
+        const warmAcquire = this.options.warmPool.acquire(resolvedInput, { refillOnMiss: false });
         this.provisioning.set(key, warmAcquire);
         warmSession = await warmAcquire;
       }
@@ -1037,8 +1062,9 @@ export class OpenSandboxRunner implements SandboxRunner {
         // 在 provision() 返回给 dispatcher 落库 jobs.sandbox_id 前统一由 finally 块释放移交保护，
         // 避免 Reaper 泳道 5 在途扫描误杀正在准备的真实任务沙箱。
       } else {
+        const createInput = mapOpenSandboxCreateInput(resolvedInput);
         const createCold = async (): Promise<OpenSandboxSession> => {
-          const createInput = mapOpenSandboxCreateInput(resolvedInput);
+          if (input.signal?.aborted) throw new Error("provision 已取消");
           if (this.client.managesOutboundCreateFence === true) {
             createInput.onBeforeOutboundCreate = input.onExternalCreateStart;
           } else {
@@ -1062,7 +1088,7 @@ export class OpenSandboxRunner implements SandboxRunner {
               && evictions < maxEvictions
               && !input.signal?.aborted
               && isWorkerPlaneNoCapacityError(createError)
-              && await this.options.warmPool.evictOldestIdle()
+              && await this.options.warmPool.evictOldestIdle(createInput)
             ) {
               evictions += 1;
               continue;
@@ -1072,6 +1098,8 @@ export class OpenSandboxRunner implements SandboxRunner {
         }
       }
       if (input.signal?.aborted) throw new Error("provision 已取消");
+      // 冷创建拿到业务槽位后才补池，避免异步换桶与本次创建争用同一租约。
+      if (!warmSession) void this.options.warmPool?.warm(resolvedInput);
       const live = session;
       this.sessions.set(live.id, live);
       const host = createOpenSandboxRuntimeHost(live);
@@ -1180,7 +1208,10 @@ export class OpenSandboxRunner implements SandboxRunner {
         }
       }
       let gatewayBind: { hostname: string; ip: string } | undefined;
-      if ((input.network === "restricted" || input.network === "egress") && this.gateway && input.gatewayUpstreamUrl) {
+      if (live.remoteGatewayIp) {
+        stage = "gateway";
+        await verifyRemoteGateway(live, live.remoteGatewayIp);
+      } else if ((input.network === "restricted" || input.network === "egress") && this.gateway && input.gatewayUpstreamUrl) {
         stage = "gateway";
         gatewayBind = await bindGatewayHostnameAsRoot(live, host, {
           bind: () => this.gateway!.bind({
