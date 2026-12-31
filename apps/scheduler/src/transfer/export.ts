@@ -6,6 +6,7 @@ import { checkOriginalAccess, collectHistory, exportInstanceId } from "./history
 import type { HistorySummary } from "./history.js";
 import { validateModuleSelectors } from "@deepsonar/shared-types";
 import { sql } from "../db.js";
+import { warnSwallowedError } from "../safe-error-log.js";
 import { ownsLease, withExportLease, type TransferRow } from "./lease.js";
 import {
   projectCredentialMetadata,
@@ -208,14 +209,29 @@ export async function publishExport(row: TransferRow, files: PackFile[], manifes
 
   await ensureTransferDirs();
   const outPath = path.join(transferRoot(), "exports", `${row.id}.deepsonarpack`);
-  const { sha256, size } = await writeDeepsonarPack(files, manifest, outPath);
-  const [published] = await sql`
-    UPDATE data_exports SET status = 'succeeded', options_json = ${sql.json(options as never)},
-      artifact_uri = ${outPath}, artifact_sha256 = ${sha256}, artifact_size = ${size},
-      expires_at = clock_timestamp() + interval '7 days', finished_at = clock_timestamp(),
-      heartbeat_at = clock_timestamp(), lease_expires_at = null, error = null, error_code = null
-    WHERE ${ownsLease(row)} AND status = 'packaging' RETURNING id`;
-  if (!published) await removeFileSafe(outPath);
+  const { sha256, size } = await writeDeepsonarPack(files, manifest, outPath).catch(async error => {
+    await removeFileSafe(outPath);
+    throw error;
+  });
+  try {
+    const [published] = await sql`
+      UPDATE data_exports SET status = 'succeeded', options_json = ${sql.json(options as never)},
+        artifact_uri = ${outPath}, artifact_sha256 = ${sha256}, artifact_size = ${size},
+        expires_at = clock_timestamp() + interval '7 days', finished_at = clock_timestamp(),
+        heartbeat_at = clock_timestamp(), lease_expires_at = null, error = null, error_code = null
+      WHERE ${ownsLease(row)} AND status = 'packaging' RETURNING id`;
+    if (!published) await removeFileSafe(outPath);
+  } catch (error) {
+    // 连接可能在提交后断开。等待该批次的写锁释放，只有确认未发布才删文件。
+    try {
+      const [receipt] = await sql`SELECT status FROM data_exports
+        WHERE id = ${row.id} AND attempts = ${row.attempts} FOR UPDATE`;
+      if (receipt && receipt.status !== "succeeded") await removeFileSafe(outPath);
+    } catch (readError) {
+      warnSwallowedError("transfer", "check_export_receipt", readError, { exportId: row.id, attempt: row.attempts });
+    }
+    throw error;
+  }
 }
 
 function stripConfigSecrets(configJson: unknown): Record<string, unknown> {
