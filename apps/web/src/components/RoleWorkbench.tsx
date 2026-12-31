@@ -80,6 +80,7 @@ export interface RoleWorkbenchProps {
   sourceDetails: Record<string, SkillSourceDetail>;
   loadError?: string | null;
   busy: boolean;
+  removing?: boolean;
   saved: boolean;
   readRevoked?: boolean;
   removedConfigId?: string | null;
@@ -120,6 +121,7 @@ export function RoleWorkbench({
   sourceDetails,
   loadError = null,
   busy,
+  removing = false,
   saved,
   readRevoked = false,
   removedConfigId,
@@ -564,6 +566,7 @@ export function RoleWorkbench({
                   sources={sources}
                   sourceDetails={sourceDetails}
                   busy={busy}
+                  removing={removing}
                   saved={saved}
                   readRevoked={readRevoked}
                   removedConfigId={removedConfigId}
@@ -594,11 +597,12 @@ export function RoleWorkbench({
                       {projectId && projConfigOf(selectedRole.id)?.project_config_id && onRemoveProjectConfig && (
                         <button
                           type="button"
+                          disabled={busy || removing}
                           onClick={() => onRemoveProjectConfig(selectedRole.id)}
                           className="rw-btn-danger-ghost"
                         >
                           <Trash size={13} trigger="auto" />
-                          <span>移除覆盖</span>
+                          <span>{removing ? "移除中…" : "移除覆盖"}</span>
                         </button>
                       )}
                     </div>

@@ -31,7 +31,7 @@ import {
 import { FeedbackNotice } from "./FeedbackNotice";
 import { useOperationFeedback } from "./use-operation-feedback";
 import { ApiRequestError } from "./login-error";
-import { formOf, type ConfigForm } from "./role-config-form";
+import { formOf, roleConfigErrorMessage, type ConfigForm } from "./role-config-form";
 import { RoleInstructionsSection } from "./components/RoleInstructionsSection";
 import { CliIcon } from "./components/CliBadge";
 import { SearchableSelect } from "./SearchableSelect";
@@ -110,6 +110,7 @@ interface RoleConfigEditorProps {
   sourceDetails: Record<string, SkillSourceDetail>;
   enabledSkillSourceIds?: string[] | null;
   busy: boolean;
+  removing: boolean;
   saved?: boolean;
   readRevoked?: boolean;
   removedConfigId?: string | null;
@@ -143,6 +144,7 @@ function RoleConfigForm({
   sourceDetails,
   enabledSkillSourceIds = null,
   busy,
+  removing,
   saved = false,
   removedConfigId,
   onSave,
@@ -154,10 +156,6 @@ function RoleConfigForm({
   activeSection: controlledSection,
   onSectionChange,
 }: RoleConfigEditorProps) {
-  const configListRevisionRef = useRef(configListRevision);
-  useLayoutEffect(() => {
-    configListRevisionRef.current = configListRevision;
-  }, [configListRevision]);
   const [createdAgainst, setCreatedAgainst] = useState<symbol | null>(null);
   const [activeView, setActiveView] = useState(initial);
   const isNewProjectOverride = Boolean(projectId && activeView?.project_id !== projectId);
@@ -219,7 +217,18 @@ function RoleConfigForm({
     changedToolCount + (generalDirty ? 1 : 0) + (instructionsDirty ? 1 : 0) + (modulesDirty ? 1 : 0);
   const isDirty = dirtyCount > 0;
 
-  const conflictMessage = isDirty
+  const writing = busy || removing || baselineBusy;
+  const configListRevisionRef = useRef(configListRevision);
+  const flashRef = useRef(flash);
+  const isDirtyRef = useRef(isDirty);
+  // 写入期间仍可编辑，回执需要使用当前表单的反馈入口与草稿状态。
+  useLayoutEffect(() => {
+    configListRevisionRef.current = configListRevision;
+    flashRef.current = flash;
+    isDirtyRef.current = isDirty;
+  }, [configListRevision, flash, isDirty]);
+
+  const conflictMessage = () => isDirtyRef.current
     ? "角色配置已变更。请先复制要保留的草稿，再点「重置」载入最新配置。"
     : "角色配置已变更，请核对最新配置后重试。";
   // 只忽略新建前那份列表。全局列表先返回不能撤销项目覆盖，新的项目列表则能确认它已被删除。
@@ -342,7 +351,7 @@ function RoleConfigForm({
     } catch (e) {
       const conflict = e instanceof ApiRequestError && e.errorCode === "ROLE_CONFIG_VERSION_CONFLICT";
       if (conflict) setCreatedAgainst(null);
-      flash(`保存失败：${conflict ? conflictMessage : e instanceof Error ? e.message : e}`, "error");
+      flashRef.current(`保存失败：${conflict ? conflictMessage() : roleConfigErrorMessage(e)}`, "error");
     }
   };
 
@@ -377,13 +386,13 @@ function RoleConfigForm({
     } catch (e) {
       if (e instanceof ApiRequestError && (e.status === 404 || e.status === 409)) {
         setCreatedAgainst(null);
-        setBaselineError(e.status === 404 ? "角色配置已不存在，请核对最新配置。" : conflictMessage);
+        setBaselineError(e.status === 404 ? "角色配置已不存在，请核对最新配置。" : conflictMessage());
         onInstructionsSynced?.();
       } else if (e instanceof ApiRequestError && (e.status === 401 || e.status === 403)) {
         setBaselineError(e.status === 403 ? "当前账号无权修改提示词。" : "身份验证失败，未能修改提示词。");
         onInstructionsSynced?.();
       } else {
-        setBaselineError(e instanceof Error ? e.message : String(e));
+        setBaselineError(roleConfigErrorMessage(e));
       }
     } finally {
       setBaselineBusy(false);
@@ -458,7 +467,7 @@ function RoleConfigForm({
         <div className="rw-editor-actions">
           {headerExtra}
           {isDirty && (
-            <button type="button" onClick={resetChanges} disabled={busy || baselineBusy} className="rw-btn-ghost">
+            <button type="button" onClick={resetChanges} disabled={writing} className="rw-btn-ghost">
               <RotateCw size={13} trigger="auto" />
               <span>重置</span>
             </button>
@@ -466,7 +475,7 @@ function RoleConfigForm({
           <button type="button" onClick={onCancel} className="rw-btn-ghost rw-close-btn" aria-label="收起">
             <X size={14} />
           </button>
-          <button type="button" onClick={submit} disabled={busy || baselineBusy || sourceConflict} className="rw-btn-primary">
+          <button type="button" onClick={submit} disabled={writing || sourceConflict} className="rw-btn-primary">
             <Save size={13} trigger="auto" />
             <span>{busy ? "保存中…" : saved ? "已保存" : message && isDirty ? "保存失败" : "保存配置"}</span>
           </button>
@@ -743,7 +752,7 @@ function RoleConfigForm({
               baselineStatus={baselineStatus}
               hasBuiltinUpdate={hasBuiltinUpdate}
               key={activeView?.id}
-              actionBusy={baselineBusy || busy || sourceConflict}
+              actionBusy={writing || sourceConflict}
               actionError={baselineError}
               canManageBaselineActions={Boolean(activeView?.id && !isNewProjectOverride)}
               onModeChange={(nextMode) => editForm((current) => ({ ...current, instructions_mode: nextMode }))}

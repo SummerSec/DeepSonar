@@ -18,6 +18,7 @@ import {
 } from "./api";
 import { useAuth } from "./auth";
 import { ApiRequestError } from "./login-error";
+import { roleConfigErrorMessage } from "./role-config-form";
 import { canAccessAnyScope } from "./permissions";
 
 import { TokensPanel } from "./TokensPanel";
@@ -113,7 +114,8 @@ export function SettingsPanel({
   // 角色即配置：全局缺省清单 + 项目视角清单
   const [globalConfigs, setGlobalConfigs] = useState<GlobalRoleConfigEntry[]>([]);
   const [projConfigs, setProjConfigs] = useState<ProjectRoleConfigEntry[]>([]);
-  const [configBusy, setConfigBusy] = useState(false);
+  const [configWrite, setConfigWrite] = useState<"save" | "remove" | null>(null);
+  const removingConfig = useRef(false);
   const canManageSources = canAccessAnyScope(me, ["skills:write"]) && !me?.actor?.project_id;
   const feedbackScope = `${projectId ?? "global"}:${globalSection}`;
   const { message, kind, flash, clear } = useOperationFeedback(feedbackScope);
@@ -335,7 +337,7 @@ export function SettingsPanel({
 
   /** 保存角色运行配置（全局缺省 / 项目覆盖共用；全量声明式 PUT） */
   const saveRoleConfig = async (roleId: string, body: RoleConfigInput) => {
-    setConfigBusy(true);
+    setConfigWrite("save");
     setConfigSaved(false);
     try {
       const updated = projectId
@@ -356,13 +358,15 @@ export function SettingsPanel({
       if (e instanceof ApiRequestError && e.errorCode === "ROLE_CONFIG_VERSION_CONFLICT") reload();
       throw e;
     } finally {
-      setConfigBusy(false);
+      setConfigWrite(null);
     }
   };
 
   /** 移除项目覆盖（回落到全局缺省） */
   const removeProjectConfig = async (roleId: string) => {
-    if (!projectId) return;
+    if (!projectId || configWrite || removingConfig.current) return;
+    removingConfig.current = true;
+    setConfigWrite("remove");
     try {
       const removedId = projConfigs.find((row) => row.role_id === roleId)?.project_config_id;
       await api.deleteProjectRoleConfig(projectId, roleId);
@@ -380,8 +384,11 @@ export function SettingsPanel({
         flash("该项目覆盖已不存在。", "warn");
         reload();
       } else {
-        flash(`移除失败：${e instanceof Error ? e.message : e}`, "error");
+        flash(`移除失败：${roleConfigErrorMessage(e)}`, "error");
       }
+    } finally {
+      removingConfig.current = false;
+      setConfigWrite(null);
     }
   };
 
@@ -768,7 +775,8 @@ export function SettingsPanel({
             sources={sources}
             sourceDetails={sourceDetails}
             loadError={agentLoadError}
-            busy={configBusy}
+            busy={configWrite === "save"}
+            removing={configWrite === "remove"}
             saved={configSaved}
             readRevoked={globalReadRevoked || (projectId !== null && revokedProjectId === projectId)}
             removedConfigId={removedConfigId}

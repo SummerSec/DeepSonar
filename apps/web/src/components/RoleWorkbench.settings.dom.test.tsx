@@ -8,8 +8,14 @@ const projectConfigId = "00000000-0000-4000-8000-000000000041";
 
 type SettingsAction = "保存配置" | "标记已知悉" | "重置为内置默认" | "新建覆盖" | "移除覆盖";
 
+function pauseWrite() {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  return { pending, release: () => act(async () => release()) };
+}
+
 async function setupSettings(t: TestContext, writeStatus: number, readStatus: number,
-  projectId: string | null = null, action: SettingsAction = "保存配置", dirty = true) {
+  projectId: string | null = null, action: SettingsAction = "保存配置", dirty = true, writeGate?: Promise<void>) {
   const fixture = await setupWorkbench(t);
   const { root, role, config, fill, click } = fixture;
   const { MemoryRouter } = await import("react-router-dom");
@@ -18,7 +24,7 @@ async function setupSettings(t: TestContext, writeStatus: number, readStatus: nu
   const { clearToasts, ToastHost } = await import("../toast");
   t.after(clearToasts);
   const other = makeRole("role-test", "test", "测试", "role");
-  const state = { attempted: false, reads: 0, removed: false, submitted: "" };
+  const state = { attempted: false, writes: 0, reads: 0, removed: false, submitted: "" };
   const creating = action === "新建覆盖";
   t.mock.method(api, "authStatus", async () => ({ auth_required: false, has_users: false, bootstrap_available: false,
     default_admin_credentials_active: false, session_ttl_days: 1 }));
@@ -37,8 +43,12 @@ async function setupSettings(t: TestContext, writeStatus: number, readStatus: nu
     const path = String(input);
     if (init?.method === (post ? "POST" : action === "移除覆盖" ? "DELETE" : "PUT") && path === writePath) {
       state.attempted = true;
-      state.removed = writeStatus === 404 || (Boolean(projectId && post) && writeStatus === 409);
+      state.writes++;
       state.submitted = String(init.body);
+      if (writeGate) await writeGate;
+      state.removed = writeStatus === 404 || (Boolean(projectId && post) && writeStatus === 409);
+      if (writeStatus === 400) return Response.json({ error: "请检查配置内容。", error_code: "INVALID_CONFIG" }, { status: 400 });
+      if (writeStatus === 500) return Response.json({}, { status: 500 });
       if (writeStatus === 404) return Response.json({ error: "RoleConfig not found" }, { status: 404 });
       const conflict = action === "标记已知悉" ? "BUILTIN_BASELINE_CHANGED" : "ROLE_CONFIG_VERSION_CONFLICT";
       return Response.json({ error_code: writeStatus === 409 ? conflict : "FORBIDDEN" }, { status: writeStatus });
@@ -193,7 +203,8 @@ test("项目设置只有主动移除覆盖成功才丢弃当前草稿并回落�
   await click("移除覆盖");
   assert.equal(container.querySelector("textarea")?.value, "");
   assert.ok(!container.querySelector(".rw-dirty-pill, .role-diff-panel, .role-preview-panel"));
-  assert.doesNotMatch(container.textContent ?? "", /移除覆盖/);
+  assert.doesNotMatch(container.textContent ?? "", /移除覆盖|保存失败/);
+  assert.doesNotMatch(container.ownerDocument.querySelector(".app-toast-stack")?.textContent ?? "", /保存失败/);
 });
 
 for (const status of [403, 409]) {
@@ -208,6 +219,101 @@ for (const status of [403, 409]) {
     assert.ok(!dom.window.document.querySelector(".app-toast, .rw-editor .app-feedback"));
   });
 }
+
+for (const [status, dirty, reason] of [
+  [409, false, /角色配置已变更。请先复制要保留的草稿/],
+  [403, true, /当前账号无权修改角色配置/],
+  [400, false, /请检查配置内容/],
+  [500, true, /请稍后重试/],
+] as const) {
+  test(`保存途中编辑，${status} 仍提示失败并保留最新草稿，后续操作清除提示`, async (t) => {
+    const gate = pauseWrite();
+    const { container, dom, state, fill, click } = await setupSettings(t, status, 200, null, "保存配置", dirty, gate.pending);
+    assert.equal(JSON.parse(state.submitted).instructions_markdown, dirty ? "私有草稿" : "已保存指令");
+    assert.ok(container.querySelector<HTMLButtonElement>(".rw-editor .rw-btn-primary")?.disabled);
+    await fill("textarea", "等待保存时继续输入");
+    await gate.release();
+    assert.equal(container.querySelector("textarea")?.value, "等待保存时继续输入");
+    assert.ok(container.querySelector(".rw-dirty-pill"));
+    for (const selector of [".rw-editor .app-feedback", ".app-toast"]) {
+      const feedback = dom.window.document.querySelector(selector)?.textContent ?? "";
+      assert.match(feedback, reason);
+      assert.doesNotMatch(feedback, /PUT|role-configs|INVALID_CONFIG/);
+    }
+    if (status === 409) {
+      await click("重置");
+      assert.equal(container.querySelector("textarea")?.value, "最新正文");
+    } else {
+      await fill("textarea", "失败后重新编辑");
+    }
+    assert.ok(!dom.window.document.querySelector(".app-toast, .rw-editor .app-feedback"));
+  });
+}
+
+test("等待保存时撤销全部改动，409 不再提示复制草稿", async (t) => {
+  const gate = pauseWrite();
+  const { container, fill } = await setupSettings(t, 409, 200, null, "保存配置", true, gate.pending);
+  await fill("textarea", "已保存指令");
+  await gate.release();
+  assert.equal(container.querySelector("textarea")?.value, "最新正文");
+  assert.match(container.querySelector(".rw-editor .app-feedback")?.textContent ?? "", /核对最新配置后重试/);
+});
+
+test("保存途中切换角色，旧角色的迟到错误不出现在新角色和浮动提示中", async (t) => {
+  const gate = pauseWrite();
+  const { container, dom, fill, click } = await setupSettings(t, 400, 200, null, "保存配置", false, gate.pending);
+  await fill("textarea", "在途输入");
+  const other = container.querySelectorAll<HTMLButtonElement>('.rw-role-list [role="option"]')[1]!;
+  await act(async () => other.click());
+  await click("放弃并切换");
+  await gate.release();
+  assert.match(container.querySelector(".rw-editor-title")?.textContent ?? "", /测试/);
+  assert.ok(!dom.window.document.querySelector(".app-toast, .rw-editor .app-feedback"));
+});
+
+test("再次提交立即清除旧反馈，关闭行内提示同步关闭浮动错误", async (t) => {
+  const { container, dom, click } = await setupSettings(t, 400, 200);
+  const gate = pauseWrite();
+  t.mock.method(api, "putGlobalRoleConfig", async () => { await gate.pending; throw new Error("再次失败"); });
+  assert.ok(container.querySelector(".rw-editor .app-feedback"));
+  await click("保存失败");
+  assert.ok(!dom.window.document.querySelector(".app-toast, .rw-editor .app-feedback"));
+  await gate.release();
+  assert.match(dom.window.document.querySelector(".app-toast")?.textContent ?? "", /再次失败/);
+  const close = container.querySelector<HTMLButtonElement>('.rw-editor .app-feedback [aria-label="关闭提示"]');
+  assert.ok(close);
+  await act(async () => close.click());
+  assert.ok(!dom.window.document.querySelector(".app-toast, .rw-editor .app-feedback"));
+});
+
+test("保存未完成不能移除覆盖；返回后可操作", async (t) => {
+  const gate = pauseWrite();
+  const { container } = await setupSettings(t, 400, 200, "p1", "保存配置", true, gate.pending);
+  const remove = container.querySelector<HTMLButtonElement>(".rw-editor .rw-btn-danger-ghost");
+  assert.ok(remove?.disabled);
+  await gate.release();
+  assert.equal(remove.disabled, false);
+});
+
+test("移除在途时禁用按钮，重复点击只发送一次，失败恢复并显示服务端说明", async (t) => {
+  const gate = pauseWrite();
+  const { container, state } = await setupSettings(t, 400, 200, "p1", "移除覆盖", true, gate.pending);
+  const remove = container.querySelector<HTMLButtonElement>(".rw-editor .rw-btn-danger-ghost");
+  assert.ok(remove?.disabled);
+  await act(async () => remove.click());
+  assert.equal(state.writes, 1);
+  await gate.release();
+  assert.equal(remove.disabled, false);
+  await act(async () => { remove.click(); remove.click(); });
+  assert.equal(state.writes, 2, "同一轮连点也只开始一次新的移除");
+  assert.match(container.textContent ?? "", /移除失败：请检查配置内容/);
+  assert.doesNotMatch(container.textContent ?? "", /DELETE|role-configs|INVALID_CONFIG/);
+});
+
+test("知悉失败只展示服务端说明，不输出请求路径和错误码", async (t) => {
+  const { container } = await setupSettings(t, 400, 200, "p1", "标记已知悉");
+  assert.equal(container.querySelector(".role-inline-error")?.textContent, "请检查配置内容。");
+});
 
 test("设置页保存失败只属于本次草稿，重置、再次编辑及切换角色都会清除失败态", async (t) => {
   const { container, click, fill } = await setupSettings(t, 409, 200);

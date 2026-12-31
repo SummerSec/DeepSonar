@@ -1,5 +1,11 @@
 import type { PlatformToolConfig } from "@deepsonar/shared-types";
 import type { RoleConfigView } from "./api";
+import { ApiRequestError } from "./login-error";
+
+export function roleConfigErrorMessage(error: unknown): string {
+  if (error instanceof ApiRequestError) return error.serverMessage?.trim() || "请求未完成，请稍后重试。";
+  return error instanceof Error ? error.message : String(error);
+}
 
 export interface ConfigForm {
   agent_cli: string;
