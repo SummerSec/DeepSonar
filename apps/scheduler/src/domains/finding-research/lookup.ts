@@ -10,10 +10,13 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { GRAPH_QUERY_LIMITS } from "@deepsonar/shared-types";
+import { GRAPH_QUERY_LIMITS, sharedAssetIsolationModes } from "@deepsonar/shared-types";
+import { z } from "zod";
 import { config } from "../../config.js";
 import type { sql } from "../../db.js";
 import { ControlInputError } from "../../control-input.js";
+import { isBlindCoverageScope } from "../coverage-frontier/runtime-bridge.js";
+import { PlatformRuntimeHandlerError } from "../platform-api/registry.js";
 import {
   extractUpstreamAnchors,
   hasConflictingUpstreamAnchors,
@@ -563,6 +566,40 @@ async function loadBoundedProjectFindings(
   };
 }
 
+const isolationModeSchema = z.enum(sharedAssetIsolationModes);
+const findingScopeSnapshot = z.object({
+  name: z.string().trim().min(1),
+  shared_assets_isolation_mode: isolationModeSchema.optional(),
+  shared_assets_policy: z.object({ isolation_mode: isolationModeSchema }).optional(),
+});
+
+export function projectFindingScopeRejection(): PlatformRuntimeHandlerError {
+  const message = '盲审限制：停止查询项目级 Finding。请仅传 kind="findings" 和 scope="canvas" 查询当前画布，或根据已授权材料继续独立复核。';
+  return new PlatformRuntimeHandlerError("OPERATION_REJECTED", message, {
+    statusCode: 422, errorCode: "invalid_payload", retryable: true, path: "scope", next_action: message,
+  });
+}
+
+async function projectIdForFindingLookup(db: LookupDatabase, input: { jobId: string; canvasId: string }): Promise<string> {
+  const [job] = await db<{ project_id: string; type: string; agent_snapshot_json: unknown }[]>`
+    SELECT project_id, type, agent_snapshot_json
+    FROM jobs
+    WHERE id = ${input.jobId} AND canvas_id = ${input.canvasId}
+    LIMIT 1`;
+  if (!job) {
+    throw new ControlInputError("invalid_payload", "查询项目级 Finding 要求 Job 绑定当前画布。", "canvas_id");
+  }
+  const snapshot = findingScopeSnapshot.safeParse(job.agent_snapshot_json);
+  if (!snapshot.success) throw projectFindingScopeRejection();
+  const policyMode = snapshot.data.shared_assets_policy?.isolation_mode;
+  const mode = snapshot.data.shared_assets_isolation_mode ?? policyMode;
+  if (!mode || (policyMode && mode !== policyMode)) throw projectFindingScopeRejection();
+  if (isBlindCoverageScope({ jobType: job.type, roleName: snapshot.data.name, isolationMode: mode })) {
+    throw projectFindingScopeRejection();
+  }
+  return job.project_id;
+}
+
 /**
  * Job-scoped 项目内 Finding 查重：严格由数据库 jobs.project_id 决定作用域，绝不越界读取其他项目。
  */
@@ -583,19 +620,8 @@ export async function queryProjectFindingsForAgent(
   omitted: Record<string, number>;
   referable_ids: string[];
 }> {
-  const [jobRow] = await db<{ project_id: string; canvas_id: string | null }[]>`
-    SELECT project_id, canvas_id
-    FROM jobs
-    WHERE id = ${input.jobId} AND canvas_id = ${input.canvasId}
-    LIMIT 1`;
-  if (!jobRow) {
-    throw new ControlInputError(
-      "invalid_payload",
-      "project findings lookup requires a Job bound to the current canvas",
-      "canvas_id",
-    );
-  }
-  const { records, scanTruncated } = await loadBoundedProjectFindings(db, String(jobRow.project_id));
+  const projectId = await projectIdForFindingLookup(db, input);
+  const { records, scanTruncated } = await loadBoundedProjectFindings(db, projectId);
   const result = filterAndRankProjectFindings(records, {
     currentCanvasId: input.canvasId,
     query: input.query,
@@ -630,18 +656,7 @@ export async function queryProjectFindingDetailForAgent(
   omitted: Record<string, number>;
   referable_ids: string[];
 }> {
-  const [jobRow] = await db<{ project_id: string; canvas_id: string | null }[]>`
-    SELECT project_id, canvas_id
-    FROM jobs
-    WHERE id = ${input.jobId} AND canvas_id = ${input.canvasId}
-    LIMIT 1`;
-  if (!jobRow) {
-    throw new ControlInputError(
-      "invalid_payload",
-      "project finding detail lookup requires a Job bound to the current canvas",
-      "canvas_id",
-    );
-  }
+  const projectId = await projectIdForFindingLookup(db, input);
   const [row] = await db<SqlFindingDetailRow[]>`
     SELECT f.id, f.title, f.severity, f.profile, f.category, f.tags_json,
            f.location, f.summary, f.evidence_refs_json, f.verify_status, f.disposition,
@@ -656,7 +671,7 @@ export async function queryProjectFindingDetailForAgent(
       ORDER BY fr.version DESC
       LIMIT 1
     ) report ON true
-    WHERE f.project_id = ${jobRow.project_id}
+    WHERE f.project_id = ${projectId}
       AND f.id = ${input.findingId}::uuid
     LIMIT 1`;
   if (!row) {

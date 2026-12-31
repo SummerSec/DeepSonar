@@ -51,6 +51,7 @@ export {
   EMIT_FINDING_DUPLICATE_CANDIDATES_LIMIT,
   PROJECT_FINDING_LOOKUP_SCAN_LIMIT,
   filterAndRankProjectFindings,
+  projectFindingScopeRejection,
   projectProjectFindingDetail,
   queryProjectFindingDetailForAgent,
   queryProjectFindingsForAgent,
