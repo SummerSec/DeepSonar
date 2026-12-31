@@ -1,7 +1,7 @@
 # DeepSonar Management API 契约
 
 > 状态：当前集成分支 API 参考；字段与授权以运行时 schema 和宿主实现为准，未验收范围明确保留。
-> 同步日期：2026-12-29
+> 同步日期：2026-12-31
 
 > **权威机器可读 schema（运行时）**：调度器提供以下豁免鉴权端点，优先以此为准。
 > - `GET /openapi.json` — OpenAPI 3.0.3 完整 JSON
@@ -225,6 +225,8 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 
 ### 结果与报告
 
+无 `tasks:read` 时，Finding 列表、详情和处置回包隐藏同一 Finding 上的人工引用，包含人工再次引用的原有证据。不得据此判断证据不存在或已删除。单项报告下载需要 `findings:read`；该 Finding 有人工引用且所选版本的冻结输入含这些引用或无法核实时，下载 Markdown、OpenUI 或 HTML 还需要 `tasks:read`，否则返回 403。
+
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
 | GET | /findings | findings:read | Finding 列表；`?project_id=` / `?canvas_id=`；未分页窗口 500 条 |
@@ -234,7 +236,7 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | POST | /findings/:id/verify | jobs:control | 人工强制创建下一轮 Scheduler Verify；可选 `{reason?}`，仍受活动任务、轮次和深度护栏约束 |
 | POST | /findings/:id/vulnology/override | admin | 平台管理员记录 Finding 的 Vulnology 形式化验证复核备注（普通 `findings:write` 返 403）；必填 `{reason, subject_revision}`（修订版缺失或不匹配返 409）。仅同事务写内部复核备注与 `finding.vulnology.override` 审计，绝不清除 `blocking` 或绕过自动形式化/完整性门禁，不伪造 `formal_verified=true`，不改写历史轮次或 `verify_status`，且导出报告不披露内部操作人标识或备注正文 |
 | POST | /findings/:id/evidence-jobs | jobs:control | 新建绑定当前 Finding 的补证 Job，body 为 `{role: review\|test}` |
-| PATCH | /findings/:id/disposition | findings:write | `{disposition, note?, duplicate_of?}`；`duplicate` 必须带同项目、存在、非自身的 `duplicate_of`，其他处置携带则 400 `DUPLICATE_TARGET_NOT_ALLOWED` |
+| PATCH | /findings/:id/disposition | findings:write | `{disposition, note?, duplicate_of?, evidence_refs?}`；`duplicate` 必须带同项目、存在、非自身的 `duplicate_of`，其他处置携带则 400 `DUPLICATE_TARGET_NOT_ALLOWED` |
 | POST | /findings/:id/comments | findings:write | `{body, request_hub?}`；评论可请求 Hub 继续分析 |
 | DELETE | /findings/:id/comments/:commentId | findings:write | 删除评论 |
 | POST | /findings/:id/links | findings:write | `{url, title?, link_type?}` |

@@ -568,7 +568,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-FIND-003 Verify 状态与人工处置分离
 
-- **规范要求**：Finding 的 `verify_status` 必须与人工 `disposition` 独立维护；任何人工处置（含 `confirmed_vuln`）都不得改写技术验证态，技术验证也不得改写人工处置。人工已复现成功时可无视 `verify_status` 直接确认 `confirmed_vuln`（#1264），两者分开展示与记录：人工确认写 `disposition_by/at/note` 与追加的证据引用，平台验证仍只由 Scheduler Verify 写 `verify_status`。
+- **规范要求**：Finding 的 `verify_status` 必须与人工 `disposition` 独立维护；任何人工处置（含 `confirmed_vuln`）都不得改写技术验证态，技术验证也不得改写人工处置。人工已复现成功时可无视 `verify_status` 直接确认 `confirmed_vuln`（#1264），两者分开展示与记录：人工确认写 `disposition_by/at/note` 与追加的证据引用，平台验证仍只由 Scheduler Verify 写 `verify_status`。查看逐次处置及人工引用的证据必须具备 `tasks:read`；列表、详情、历史 Job 投影和保存回包遵守同一规则，历史分页不影响权限判断。原有证据被人工再次引用时按人工引用保护，不删除原证据。新建独立 Verify 的主体和图上下文排除人工处置引用（#2057）。
 - **决策来源**：技术事实、业务处置和人工责任属于不同状态机；人工复现不需要平台 Verify 批准才成立（#1264）。
 - **实现状态**：as-built；`PATCH /findings/:id/disposition` 不再返回 `confirmed_vuln_requires_verify`，改记审计 `disposition_source=human` 与 `evidence_refs`（限本项目 `artifact_evidence`，越界返回 400 `EVIDENCE_REF_NOT_FOUND`）。
 - **代码入口**：[Finding state matrix](../../apps/scheduler/src/finding-state-matrix.ts)、[Finding disposition](../../apps/scheduler/src/finding-disposition.ts)、[Finding routes](../../apps/scheduler/src/domains/finding-verification/routes.ts)。
@@ -704,7 +704,7 @@ Plan 可选显式关联目标评审已接线：plan_binding.goal_review 记录�
 
 ### FR-RPT-004 报告下载与格式投影
 
-- **规范要求**：系统必须提供经 project/Finding scope 授权的 Markdown 和 SARIF 下载，下载内容只能由冻结 Report 输入和已持久化结果生成；不得把 SARIF 当作模型内部唯一真相。按版查阅引用清单需要对应报告读权限，访问原件另需资产读权限。
+- **规范要求**：系统必须提供经 project/Finding scope 授权的 Markdown 和 SARIF 下载，下载内容只能由冻结 Report 输入和已持久化结果生成；不得把 SARIF 当作模型内部唯一真相。按版查阅引用清单需要对应报告读权限，访问原件另需资产读权限。单项报告在冻结输入前排除人工处置引用。若该 Finding 有人工引用，且报告冻结输入含这些引用或无法核实，下载该版本还必须具备 `tasks:read`（#2057）。
 - **决策来源**：人和工具需要不同交付格式，内部 Artifact/Fact/Finding 仍需保留。
 - **实现状态**：as-built；Task Report 提供 Markdown/SARIF，Finding Report 提供 Markdown。#767 目标投影为 contracted/invalid 时 SARIF results 为空并保留评价原因；无契约路径保留技术 confirmed 结果并标记 technical-only/任务未评估。两者均不能计任务达标，空结果不表示无技术问题。
 - **代码入口**：[OpenAPI report operations](../../apps/scheduler/src/openapi.ts)、[Report routes](../../apps/scheduler/src/domains/report-convergence/routes.ts)、[下载测试](../../apps/scheduler/src/report-download.openapi.test.ts)。

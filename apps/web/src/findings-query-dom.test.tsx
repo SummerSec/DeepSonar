@@ -13,6 +13,7 @@ import { ConfirmDialogProvider } from "./components/ConfirmDialog";
 import { ProjectReportsPage } from "./pages/ProjectReportsPage";
 import { DEFAULT_HIDDEN_FINDING_COLUMNS, FindingsPage } from "./pages/FindingsPage";
 import { ApiRequestError } from "./login-error";
+import { formatTime } from "./ui";
 import { useFindingsQuery } from "./useFindingsQuery";
 
 function deferred<T>() {
@@ -426,7 +427,10 @@ test("Finding detail keeps one candidate entry and its state across conditional 
     assert.match(humanText, /待验证/u, "技术验证仍按 Verify 自己的结果展示");
     // #1264：逐次处置各自带着那一次追加的证据，并能点开来源任务。
     assert.match(humanText, /逐次人工处置/u);
-    assert.match(humanText, /人工复现：越权读取成功/u);
+    const timeline = document.querySelector('[aria-label="人工处置审计时间轴"]')?.textContent ?? "";
+    assert.match(timeline, /reviewer-a/u);
+    assert.ok(timeline.includes(formatTime("2026-02-02T00:00:00.000Z")), "时间轴必须展示该次处置的时间");
+    assert.match(timeline, /人工复现：越权读取成功/u);
     const evidenceLink = Array.from(document.querySelectorAll("a")).find((anchor) => anchor.textContent === "人工复现：越权读取成功");
     assert.ok(evidenceLink, "证据必须可点开");
     assert.match(evidenceLink!.getAttribute("href") ?? "", /\/tasks\/canvas-1$/u);

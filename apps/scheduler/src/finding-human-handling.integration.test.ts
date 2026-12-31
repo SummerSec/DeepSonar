@@ -10,7 +10,7 @@ if (!testDatabaseUrl) {
     skip: "未设置 TEST_DATABASE_URL，拒绝使用调度器默认数据库",
   }, () => {});
 } else {
-  test("人工 needs_human 收口与 Hub 恢复保持同一事务", async () => {
+  test("人工 needs_human 收口与 Hub 恢复保持同一事务", async (t) => {
     const adminUrl = new URL(testDatabaseUrl);
     adminUrl.pathname = "/postgres";
     adminUrl.search = "";
@@ -54,7 +54,8 @@ if (!testDatabaseUrl) {
       const hubNodeId = randomUUID();
       const findingNodeId = randomUUID();
       await sql`INSERT INTO projects (id, name) VALUES (${projectId}, '人工收口集成项目')`;
-      await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasId}, ${projectId}, '人工收口集成画布')`;
+      await sql`INSERT INTO canvases (id, project_id, title, target_json)
+        VALUES (${canvasId}, ${projectId}, '人工收口集成画布', ${sql.json({ network_policy: { allow_egress: false } })})`;
       await sql`
         INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
         VALUES (${sourceJobId}, ${projectId}, ${canvasId}, 'audit', 'succeeded', ${sql.json({})}, ${sql.json({})})`;
@@ -295,15 +296,27 @@ if (!testDatabaseUrl) {
           VALUES (${evidenceId},${artifactId},${`人工复现证据 ${label}`},'observation')`;
         return evidenceId;
       };
+      const evidenceHeaders = { authorization: `Bearer ${evidenceToken.plaintext}` };
+      const originalRef = await seedEvidence("original");
       const evidenceA = await seedEvidence("A");
+      // 同一引用在另一条 Finding 上是原有证据，不能按项目统一屏蔽。
+      await sql`UPDATE findings SET evidence_refs_json = ${sql.json([originalRef])} WHERE id = ${findingId}`;
+      await sql`UPDATE findings SET evidence_refs_json = ${sql.json([evidenceA])} WHERE id = ${confirmedFindingId}`;
+      // 路径允许大写 UUID，审计必须记录数据库中的规范 ID。
       const firstConfirm = await app.inject({
-        method: "PATCH", url: `/findings/${findingId}/disposition`, headers,
+        method: "PATCH", url: `/findings/${findingId.toUpperCase()}/disposition`, headers,
         payload: { disposition: "confirmed_vuln", note: "人工确认 A", evidence_refs: [evidenceA] },
       });
       assert.equal(firstConfirm.statusCode, 200, firstConfirm.payload);
+      await t.test("#2057 大写路径写入规范的画布变更 ID", async () => {
+        const [change] = await sql`SELECT entity_id, projection_json FROM canvas_changes
+          WHERE canvas_id = ${canvasId} AND projection_json->>'kind' = 'finding_disposition'
+          ORDER BY revision DESC LIMIT 1`;
+        assert.equal(change.entity_id, findingId);
+        assert.equal(change.projection_json.finding_id, findingId);
+      });
       const withEvidence = await app.inject({
-        method: "GET", url: `/findings/${findingId}`,
-        headers: { authorization: `Bearer ${evidenceToken.plaintext}` },
+        method: "GET", url: `/findings/${findingId}`, headers: evidenceHeaders,
       });
       assert.equal(withEvidence.statusCode, 200, withEvidence.payload);
       const firstHistory = withEvidence.json().disposition_history;
@@ -317,16 +330,18 @@ if (!testDatabaseUrl) {
       // 改判：每条决定各自保留自己的证据，旧决定仍可核查。
       const evidenceB = await seedEvidence("B");
       const rejudge = await app.inject({
-        method: "PATCH", url: `/findings/${findingId}/disposition`, headers,
+        method: "PATCH", url: `/findings/${findingId}/disposition`, headers: evidenceHeaders,
         payload: { disposition: "resolved", note: "改判 B", evidence_refs: [evidenceB] },
       });
       assert.equal(rejudge.statusCode, 200, rejudge.payload);
       const afterRejudge = await app.inject({
-        method: "GET", url: `/findings/${findingId}`,
-        headers: { authorization: `Bearer ${evidenceToken.plaintext}` },
+        method: "GET", url: `/findings/${findingId}`, headers: evidenceHeaders,
       });
+      assert.equal(afterRejudge.statusCode, 200, afterRejudge.payload);
       const history = afterRejudge.json().disposition_history as Array<{
         disposition: string;
+        by: string;
+        at: string;
         note: string | null;
         evidence: Array<{ evidence_id: string }>;
       }>;
@@ -336,15 +351,24 @@ if (!testDatabaseUrl) {
       assert.equal(history[1].disposition, "confirmed_vuln");
       assert.deepEqual(history[1].evidence.map((item) => item.evidence_id), [evidenceA], "旧决定的证据仍可核查");
 
+      await t.test("#2057 每次处置的操作者与时间来自当次审计", async () => {
+        const audits = await sql<{ actor_id: string; at: Date }[]>`
+          SELECT actor_id, at FROM audit_logs
+          WHERE action = 'finding.disposition' AND resource_id = ${findingId} ORDER BY id DESC`;
+        assert.deepEqual(history.map(({ by }) => by), ["证据可读", "人工收口项目 Token"]);
+        assert.deepEqual(history.map(({ by, at }) => ({ by, at })),
+          audits.map(({ actor_id, at }) => ({ by: actor_id, at: at.toISOString() })));
+      });
+      await t.test("#2057 处置回包按 tasks:read 过滤本次与既有人工引用", () => {
+        assert.deepEqual(firstConfirm.json().evidence_refs_json, [originalRef]);
+        assert.deepEqual(rejudge.json().evidence_refs_json.sort(), [originalRef, evidenceA, evidenceB].sort());
+      });
+
       const withoutTasksRead = await app.inject({ method: "GET", url: `/findings/${findingId}`, headers });
       assert.equal(withoutTasksRead.statusCode, 200, withoutTasksRead.payload);
       const masked = withoutTasksRead.json();
       assert.equal(masked.disposition_history, undefined, "没有 tasks:read 时不给逐次证据");
-      assert.deepEqual(
-        (masked.finding.evidence_refs_json as string[]).filter((ref) => ref === evidenceA || ref === evidenceB),
-        [],
-        "人工追加的证据引用不得顺着旧字段漏出",
-      );
+      assert.deepEqual(masked.finding.evidence_refs_json, [originalRef]);
 
       // 同项目其他画布的证据也能点击（tasks:read 是项目级，不按画布收窄）。
       const otherCanvas = randomUUID();
@@ -364,8 +388,7 @@ if (!testDatabaseUrl) {
       });
       assert.equal(thirdDecision.statusCode, 200, thirdDecision.payload);
       const crossCanvas = await app.inject({
-        method: "GET", url: `/findings/${findingId}`,
-        headers: { authorization: `Bearer ${evidenceToken.plaintext}` },
+        method: "GET", url: `/findings/${findingId}`, headers: evidenceHeaders,
       });
       const crossCanvasHistory = crossCanvas.json().disposition_history as Array<{
         disposition: string;
@@ -375,6 +398,143 @@ if (!testDatabaseUrl) {
       assert.equal(crossCanvasHistory[0].evidence[0].evidence_id, evidenceC);
       assert.equal(crossCanvasHistory[0].evidence[0].canvas_id, otherCanvas, "同项目其他画布的证据也要给出来源画布");
       assert.equal(crossCanvasHistory[0].evidence[0].job_id, otherCanvasJob);
+
+      // 让三次带证据的处置都移出原来的 20 条审计窗口。
+      for (let i = 0; i < 20; i++) {
+        const saved = await app.inject({
+          method: "PATCH", url: `/findings/${findingId}/disposition`, headers,
+          payload: { disposition: i % 2 ? "accepted" : "open" },
+        });
+        assert.equal(saved.statusCode, 200, saved.payload);
+      }
+      for (const [scope, requestHeaders, expectedRefs, historyLength] of [
+        ["无 tasks:read", headers, [originalRef], undefined],
+        ["有 tasks:read", evidenceHeaders, [originalRef, evidenceA, evidenceB, evidenceC].sort(), 10],
+      ] as const) {
+        await t.test(`#2057 处置超过 20 次后不带证据的保存回包：${scope}`, async () => {
+          const result = await app.inject({
+            method: "PATCH", url: `/findings/${findingId}/disposition`, headers: requestHeaders,
+            payload: { disposition: "accepted" },
+          });
+          assert.equal(result.statusCode, 200, result.payload);
+          assert.deepEqual(result.json().evidence_refs_json.sort(), expectedRefs);
+        });
+        await t.test(`#2057 处置超过 20 次后的详情：${scope}`, async () => {
+          const result = await app.inject({ method: "GET", url: `/findings/${findingId}`, headers: requestHeaders });
+          assert.equal(result.statusCode, 200, result.payload);
+          const { finding, disposition_history } = result.json();
+          assert.deepEqual(finding.evidence_refs_json.sort(), expectedRefs);
+          assert.equal(disposition_history?.length, historyLength);
+        });
+        for (const query of ["", "&limit=10"]) {
+          await t.test(`#2057 ${query ? "分页" : "普通"}列表按 Finding 过滤：${scope}`, async () => {
+            const result = await app.inject({
+              method: "GET", url: `/findings?attention_scope=all${query}`, headers: requestHeaders,
+            });
+            assert.equal(result.statusCode, 200, result.payload);
+            const rows: Array<{ id: string; evidence_refs_json: string[] }> = query ? result.json().items : result.json();
+            assert.deepEqual(rows.find((row) => row.id === findingId)?.evidence_refs_json.sort(), expectedRefs);
+            assert.deepEqual(rows.find((row) => row.id === confirmedFindingId)?.evidence_refs_json, [evidenceA]);
+          });
+        }
+      }
+
+      const controlHeaders = { authorization: `Bearer ${readToken.plaintext}` };
+      await t.test("#2057 新 Verify 不冻结人工引用，旧快照只在响应中过滤", async () => {
+        const subjectNode = randomUUID();
+        await sql`INSERT INTO canvas_nodes (id, canvas_id, node_type, title, status, body_json)
+          VALUES (${subjectNode}, ${canvasId}, 'finding', '独立验证主体', 'verifying', '{}')`;
+        await sql`UPDATE findings SET node_id = ${subjectNode}, evidence_refs_json = ${sql.json([originalRef, evidenceA])}
+          WHERE id = ${noHubFindingId}`;
+        const legacyId = randomUUID();
+        const legacyRefs = [{ uri: originalRef, sha256: "a".repeat(64) }, { uri: evidenceA }, { uri: evidenceB }];
+        const legacyPayload = { finding: { id: noHubFindingId, artifact_refs: legacyRefs } };
+        await sql`INSERT INTO jobs(id, project_id, canvas_id, finding_id, type, status, agent_snapshot_json, payload_json)
+          VALUES (${legacyId}, ${projectId}, ${canvasId}, ${noHubFindingId}, 'verify_finding', 'succeeded', '{}', ${sql.json(legacyPayload)})`;
+        const saved = await app.inject({
+          method: "PATCH", url: `/findings/${noHubFindingId}/disposition`, headers,
+          payload: { disposition: "accepted", evidence_refs: [evidenceA, evidenceB] },
+        });
+        assert.equal(saved.statusCode, 200, saved.payload);
+        assert.deepEqual(saved.json().evidence_refs_json, [originalRef], "同一 Finding 的双重来源也保守隐藏");
+        const verify = await app.inject({ method: "POST", url: `/findings/${noHubFindingId}/verify`, headers: controlHeaders });
+        assert.equal(verify.statusCode, 202, verify.payload);
+        const verifyId = verify.json().verify_job_id;
+        const [frozen] = await sql`SELECT payload_json FROM jobs WHERE id = ${verifyId}`;
+        assert.deepEqual(frozen.payload_json.finding.artifact_refs, [{ uri: originalRef }]);
+        for (const [reader, refs, oldRefs] of [
+          [headers, [originalRef], legacyRefs.slice(0, 1)],
+          [evidenceHeaders, [originalRef, evidenceA, evidenceB].sort(), legacyRefs],
+        ] as const) {
+          const detail = await app.inject({ method: "GET", url: `/findings/${noHubFindingId}`, headers: reader });
+          assert.equal(detail.statusCode, 200, detail.payload);
+          const { finding, verification_jobs } = detail.json();
+          assert.deepEqual(finding.evidence_refs_json.sort(), refs);
+          const jobPayload = (id: string) => verification_jobs.find((job: { id: string }) => job.id === id).payload_json;
+          assert.deepEqual(jobPayload(legacyId).finding.artifact_refs, oldRefs);
+          assert.deepEqual(jobPayload(verifyId).finding.artifact_refs, [{ uri: originalRef }]);
+        }
+        const [legacy] = await sql`SELECT payload_json FROM jobs WHERE id = ${legacyId}`;
+        assert.deepEqual(legacy.payload_json, legacyPayload, "旧快照不改写");
+        const { buildGraphSnapshot } = await import("./graph.js");
+        const { loadCanvasGraph } = await import("./graph-query.js");
+        const graph = await buildGraphSnapshot(canvasId, "verify", { findingId: noHubFindingId });
+        assert.ok(graph.yaml.includes(originalRef));
+        assert.ok(!graph.yaml.includes(evidenceA) && !graph.yaml.includes(evidenceB));
+        const query = await loadCanvasGraph(canvasId, verifyId, { scope: "verify" });
+        assert.deepEqual(query.findings.find((row) => row.id === noHubFindingId)?.evidence_refs, [originalRef]);
+      });
+
+      await t.test("#2057 单项报告冻结前过滤人工引用，受限详情不返回原始报告输入", async () => {
+        const saved = await app.inject({
+          method: "PATCH", url: `/findings/${confirmedFindingId}/disposition`, headers,
+          payload: { disposition: "confirmed_vuln", evidence_refs: [evidenceB] },
+        });
+        assert.equal(saved.statusCode, 200, saved.payload);
+        const report = await app.inject({
+          method: "POST", url: `/findings/${confirmedFindingId}/report`, headers: controlHeaders,
+          payload: { llm_polish: true },
+        });
+        assert.equal(report.statusCode, 200, report.payload);
+        const [job] = await sql`SELECT payload_json FROM jobs WHERE id = ${report.json().job_id}`;
+        assert.equal(job.payload_json.report_mode, "llm_polish");
+        assert.deepEqual(JSON.parse(job.payload_json.report_input_json).finding.evidence_refs, [evidenceA]);
+        const detail = await app.inject({ method: "GET", url: `/findings/${confirmedFindingId}`, headers });
+        assert.equal(detail.statusCode, 200, detail.payload);
+        assert.ok(!detail.payload.includes(evidenceB));
+        const reportJob = detail.json().verification_jobs.find((row: { id: string }) => row.id === report.json().job_id);
+        assert.equal(reportJob.payload_json.report_input_json, undefined);
+      });
+
+      await t.test("#2057 历史大写 ID 参与过滤，空值及非数组审计不影响读取", async () => {
+        await sql`INSERT INTO audit_logs(actor_type, actor_id, action, project_id, resource_type, resource_id, after_json)
+          VALUES ('user', '历史操作者', 'finding.disposition', ${projectId}, 'finding', ${findingId.toUpperCase()},
+            ${sql.json({ disposition: "open", evidence_refs: [originalRef] })}),
+            ('user', '空引用', 'finding.disposition', ${projectId}, 'finding', ${findingId}, '{"evidence_refs":null}'),
+            ('user', '非数组', 'finding.disposition', ${projectId}, 'finding', ${findingId}, '{"evidence_refs":{}}')`;
+        const restricted = await app.inject({ method: "GET", url: `/findings/${findingId}`, headers });
+        assert.equal(restricted.statusCode, 200, restricted.payload);
+        assert.deepEqual(restricted.json().finding.evidence_refs_json, []);
+        const allowed = await app.inject({ method: "GET", url: `/findings/${findingId}`, headers: evidenceHeaders });
+        assert.equal(allowed.statusCode, 200, allowed.payload);
+        const history = allowed.json().disposition_history;
+        for (const entry of history.slice(0, 2)) {
+          assert.equal(entry.disposition, "");
+          assert.deepEqual(entry.evidence, []);
+        }
+        assert.equal(history[2].by, "历史操作者");
+        assert.equal(history[2].evidence[0].evidence_id, originalRef);
+        assert.ok(allowed.json().finding.evidence_refs_json.includes(originalRef), "隐藏不删除原有证据");
+      });
+
+      await t.test("#2057 撤回 tasks:read 后立即收回历史和双重来源引用", async () => {
+        await sql`UPDATE api_tokens SET scopes = ${["findings:read"]} WHERE token_prefix = ${evidenceToken.prefix}`;
+        const detail = await app.inject({ method: "GET", url: `/findings/${noHubFindingId}`, headers: evidenceHeaders });
+        assert.equal(detail.statusCode, 200, detail.payload);
+        assert.equal(detail.json().disposition_history, undefined);
+        assert.deepEqual(detail.json().finding.evidence_refs_json, [originalRef]);
+        assert.ok(!detail.payload.includes(evidenceA) && !detail.payload.includes(evidenceB));
+      });
 
       // 跨项目令牌看不到这条 Finding。
       const otherProject = randomUUID();
