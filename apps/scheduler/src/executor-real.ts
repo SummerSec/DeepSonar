@@ -134,6 +134,7 @@ import {
   invalidRole,
 } from "./control-input.js";
 import { assertSemanticEventPayloadSize } from "./domains/event-ingestion/application.js";
+import { pgInputRejection } from "./pg-input-error.js";
 import { EventRateLimitError } from "./domains/event-ingestion/rate-limit.js";
 import {
   applyRuntimeContextEvent,
@@ -1307,6 +1308,8 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
       assertSemanticEventPayloadSize(event.type, event.payload);
     } catch (error) {
       if (error instanceof ControlInputError) throw error;
+      const rejection = pgInputRejection(error);
+      if (rejection) throw rejection;
       const detail = error instanceof Error ? error.message : String(error);
       throw invalidControlPayload(`语义事件不符合严格契约：${detail}`, "event");
     }
@@ -1651,9 +1654,8 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
           { statusCode: 429, errorCode: error.code, retryable: true, details: { ...error.metadata } },
         );
       }
-      if (error instanceof ControlInputError) {
-        throw controlInputRuntimeRejection(error);
-      }
+      const rejection = error instanceof ControlInputError ? error : pgInputRejection(error);
+      if (rejection) throw controlInputRuntimeRejection(rejection);
       throw error;
     }
     if(context.planPhase==="prepare") return {plan_prepared:true};

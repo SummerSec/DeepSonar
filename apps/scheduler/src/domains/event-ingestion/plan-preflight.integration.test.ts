@@ -6,7 +6,7 @@ import { createPlanExecutionFixture } from "../../plan-execution-test-fixture.js
 test(
   "#1997 submit_plan preflight reuses fresh snapshots with 0 tx-local prepares, rejects tail index, and falls back on drift",
   { skip: process.env.TEST_DATABASE_URL?.trim() ? false : "TEST_DATABASE_URL is not set; refusing to use the scheduler default database" },
-  async () => {
+  async (t) => {
     // Create the isolated fixture database BEFORE importing any module that touches db.ts.
     const h = await createPlanExecutionFixture();
     try {
@@ -172,6 +172,28 @@ test(
       assert.equal(outsideCalls.length, 0);
       assert.equal(insideTxCalls.length, 0);
       assert.equal((await h.children(f3.hub)).length, 0);
+
+      await t.test("#2054 Control API 预检含空字符的 Intent，同键重试只创建一个任务", async () => {
+        // 独立普通画布不带 Plan 目标，走 submit_hub_decision 的常规幂等缓存。
+        const canvas = await core.ensureCanvasForTask({ projectId: f.project, title: "普通预检样本", target: {} });
+        const [root] = await sql<{ id: string }[]>`SELECT id FROM canvas_nodes WHERE canvas_id = ${canvas} AND node_type = 'root'`;
+        const hub = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json)
+          SELECT ${hub}, project_id, ${canvas}, type, 'pending', agent_snapshot_json,
+            ${sql.json({ graph_query: { projected_node_ids: [root.id] } })} FROM jobs WHERE id = ${f.hub}`;
+        await h.start(hub);
+        const key = randomUUID();
+        const payload = { intents: [{ role: "review", from: [root.id], description: "核对样本\u0000导出的字段",
+          prompt: "请核对样本导出的每个字段，逐条比对输入和输出记录，说明是否有内容缺失。" }] };
+        const first = await h.invoke(hub, "submit_hub_decision", payload, key);
+        const replay = await h.invoke(hub, "submit_hub_decision", payload, key);
+        assert.equal(first.statusCode, 200, first.payload);
+        assert.equal(replay.statusCode, 200, replay.payload);
+        assert.deepEqual(replay.json(), first.json());
+        assert.equal((await h.children(hub)).length, 1);
+        const nodes = await sql`SELECT title FROM canvas_nodes WHERE canvas_id = ${canvas} AND node_type = 'intent'`;
+        assert.deepEqual(nodes.map((node) => node.title), ["核对样本\\0导出的字段"]);
+      });
     } finally {
       await h.close();
     }

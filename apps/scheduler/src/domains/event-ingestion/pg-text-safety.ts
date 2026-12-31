@@ -1,3 +1,6 @@
+import { EventEnvelope, HubDecisionPayload, HumanPayload } from "@deepsonar/shared-types";
+import { invalidControlPayload } from "../../control-input.js";
+
 /**
  * PostgreSQL 拒绝 U+0000 进入 JSONB 文本转换（22P05:
  * "unsupported Unicode escape sequence ... cannot be converted to text."）。
@@ -47,7 +50,46 @@ export function payloadNulPolicy(type: string, payload: unknown): PayloadNulFind
   return type === "plan" ? findPayloadNul(payload, true) : null;
 }
 
-/** 检出第一处 U+0000：对象键（任意类型）或字符串值（仅用于身份敏感载荷）。 */
+export function assertPayloadNulPolicy(type: string, payload: unknown): void {
+  const nul = payloadNulPolicy(type, payload);
+  if (nul) throw invalidControlPayload(nul.kind === "key"
+    ? `事件载荷的对象键含 U+0000（${nul.path}）；请重命名该键后重试，平台不会静默丢弃字段。`
+    : "plan 载荷的语义字段含 U+0000；请改写为可打印文本后重提，以保持已接受提案的幂等身份。", nul.path);
+}
+
+function ownsField(value: unknown, key: PropertyKey): value is Record<PropertyKey, unknown> {
+  return value !== null && typeof value === "object" && Object.hasOwn(value, key);
+}
+
+// 只对扩写后超限的字段改用等宽 ASCII，保留正文和已有的字面 \0，不截断 UTF-8。
+function fitStoredText(raw: unknown, stored: unknown, path: PropertyKey[]): void {
+  const [key, ...rest] = path;
+  if (key === undefined || !ownsField(raw, key) || !ownsField(stored, key)) return;
+  const value = raw[key];
+  if (rest.length) fitStoredText(value, stored[key], rest);
+  else if (typeof value === "string" && value.includes("\u0000")) stored[key] = value.replaceAll("\u0000", "?");
+}
+
+/** 预检和入库使用相同的字段上限；Hub 的内部信封不校验 intents，须用完整契约。 */
+export function storedEvent<T extends EventEnvelope | { type: "hub_decision" | "human"; payload: unknown }>(event: T): T {
+  if (!findPayloadNul(event.payload, true)) return event;
+  const stored = scrubPostgresJson(event);
+  const deferred = stored.type === "hub_decision" || stored.type === "human";
+  const parsed = stored.type === "hub_decision" ? HubDecisionPayload.safeParse(stored.payload)
+    : stored.type === "human" ? HumanPayload.safeParse(stored.payload) : EventEnvelope.safeParse(stored);
+  if (!parsed.success) {
+    for (const issue of parsed.error.issues) {
+      // Done 摘要另有 UTF-8 字节检查，其他自定义约束不得通过改写来规避。
+      const summaryBytes = event.type === "done" && issue.code === "custom" && issue.path.at(-1) === "summary";
+      if (issue.code === "too_big" || summaryBytes) {
+        fitStoredText(event, stored, deferred ? ["payload", ...issue.path] : issue.path);
+      }
+    }
+  }
+  return stored;
+}
+
+/** 检出第一处 U+0000：对象键（任意类型）或字符串值。 */
 export function findPayloadNul(value: unknown, wantValues = false, path = "payload"): PayloadNulFinding | null {
   if (typeof value === "string") return wantValues && value.includes("\u0000") ? { kind: "value", path } : null;
   if (Array.isArray(value)) {

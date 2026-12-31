@@ -322,9 +322,9 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：Agent 必须通过 `emit_progress`、`emit_fact`、`emit_finding`、`mark_job_done`、`request_human` 等注册 operation 提案语义事件；普通文本、CLI 输出、伪造工具调用、Shell 控制文件或管理 API 不得被当作语义状态。新的 `request_human` 必须带严格 `guidance` 对象，说明问题、用户具体要做的动作、回复方式或可选项，以及回复后的业务计划。Hub 动态提示、固定 Control Skill 和内置角色提问示例都必须遵循同一要求；凭据不得要求用户贴入聊天，也不得捏造配置入口。报告作业经 `mark_job_done.report_citations` 申报共享资产引用，准备与结算时分别核对。不得从 Markdown 或挂载清单推断引用。
 - **决策来源**：只有结构化、带 Job 身份的事件才能进入事实和状态机；人工请求要能直接指导用户完成下一步，不让用户从泛化的阻塞描述中猜测操作。
-- **实现状态**：受治理 Control operation 与拒绝路径 as-built。本轮已为 `request_human` 增加指导契约和提示约束；最终 SHA 的实现核对与 Actions 验收待完成。
-- **代码入口**：[operation definitions](../../apps/scheduler/src/domains/platform-api/operations.ts)、[shared request guidance](../../packages/shared-types/src/human-request.ts)、[event ingestion](../../apps/scheduler/src/domains/event-ingestion/side-effects.ts)、[平台控制 Skill](../../apps/scheduler/src/platform-control-skill.ts)、[Hub 动态提示](../../apps/scheduler/src/executor-real.ts)、[内置角色提示](../../apps/scheduler/src/domains/role-runtime-snapshot/application.ts)。
-- **验证证据**：`pnpm ci:smoke:control-api`、`pnpm ci:unit:canvas-facts`、`pnpm ci:unit:bounded-contexts`、`pnpm ci:unit:executor-real`、`pnpm ci:integration:platform-api`；检查 strict schema、完整持久化及各提示入口一致性。最终 SHA Actions 尚未执行，不报告为通过。
+- **实现状态**：受治理 Control operation 与拒绝路径 as-built。`request_human` 已增加指导契约和提示约束。预检和入库遵守相同的空字符与字段长度规则。事件行与副作用共享存储副本，去重与回执校验仍使用原始载荷，见[运行时视图](06-runtime-view.md#正常链路)。
+- **代码入口**：[operation definitions](../../apps/scheduler/src/domains/platform-api/operations.ts)、[shared request guidance](../../packages/shared-types/src/human-request.ts)、[事件入库](../../apps/scheduler/src/domains/event-ingestion/application.ts)、[语义副作用](../../apps/scheduler/src/domains/event-ingestion/side-effects.ts)、[平台控制 Skill](../../apps/scheduler/src/platform-control-skill.ts)、[Hub 动态提示](../../apps/scheduler/src/executor-real.ts)、[内置角色提示](../../apps/scheduler/src/domains/role-runtime-snapshot/application.ts)。
+- **验证证据**：`pnpm ci:smoke:control-api`、`pnpm ci:unit:canvas-facts`、`pnpm ci:unit:bounded-contexts`、`pnpm ci:unit:executor-real`、`pnpm ci:integration:platform-api`；检查 strict schema、完整持久化及各提示入口一致性。`pnpm ci:integration:event-ingestion` 与 `pnpm ci:unit:job-lifecycle` 验证跨表写入、拒绝回滚和数据库错误脱敏。
 
 ### FR-CTRL-005 标准 RepairFeedback
 
