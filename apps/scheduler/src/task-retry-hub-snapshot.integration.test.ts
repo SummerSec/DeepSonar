@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import postgres from "postgres";
+import { canvasScheduleBlocksDispatch } from "./task-schedule.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -10,7 +11,7 @@ if (!testDatabaseUrl) {
     skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
   }, () => {});
 } else {
-  test("resume-session Hub force-wake and retry map unresolvable current config to 409 SNAPSHOT_STALE", async () => {
+  test("resume-session Hub force-wake and retry map unresolvable current config to 409 SNAPSHOT_STALE", async (t) => {
     const adminUrl = new URL(testDatabaseUrl);
     adminUrl.pathname = "/postgres";
     const admin = postgres(adminUrl.toString(), { max: 1 });
@@ -137,7 +138,10 @@ if (!testDatabaseUrl) {
       })} WHERE id = ${projectId}`;
       const created = await app.inject({
         method: "POST", url: `/projects/${projectId}/tasks`,
-        payload: { title: "Pi slash model", content: "Verify the configured model identity", allow_egress: false },
+        payload: {
+          title: "Pi slash model", content: "Verify the configured model identity", allow_egress: false,
+          scheduled_start_at: new Date(Date.now() + 3_600_000).toISOString(),
+        },
       });
       assert.equal(created.statusCode, 201, created.payload);
       const { prepareCanvasRetryFkFixture, assertCanvasRetryReferences } = await import("./canvas-retry-fk-fixture.js");
@@ -156,8 +160,31 @@ if (!testDatabaseUrl) {
       assert.equal((await sql`SELECT status FROM jobs WHERE id=${succeededJobId}`)[0]?.status, "succeeded");
       await assertCanvasRetryReferences(sql, fkFixture, false);
       await sql.unsafe("DROP TRIGGER reject_retry_fixture ON jobs; DROP FUNCTION reject_retry_fixture()");
-      const retried = await app.inject({ method: "POST", url: `/tasks/${canvasId}/retry` });
-      assert.equal(retried.statusCode, 201, retried.payload);
+      await t.test("#2031 手动重试清除旧定时和收敛状态，仅认领重试任务的新 Hub", async () => {
+        const { claimPendingJobs } = await import("./dispatcher.js");
+        const [control] = await sql`
+          SELECT c.target_json, j.status FROM jobs j JOIN canvases c ON c.id = j.canvas_id
+          WHERE j.id = ${created.json().job.id}`;
+        assert.equal(control.status, "pending");
+        assert.equal(canvasScheduleBlocksDispatch(control.target_json), true);
+        assert.deepEqual(await claimPendingJobs(), []);
+
+        const [original] = await sql`SELECT target_json FROM canvases WHERE id = ${canvasId}`;
+        await sql`UPDATE canvases SET target_json = target_json || ${sql.json({
+          schedule: control.target_json.schedule, convergence: { hub_paused: true },
+        })} WHERE id = ${canvasId}`;
+        const retried = await app.inject({ method: "POST", url: `/tasks/${canvasId}/retry` });
+        assert.equal(retried.statusCode, 201, retried.payload);
+        assert.equal(retried.json().type, "hub_reason");
+        const [state] = await sql`
+          SELECT c.target_json, n.body_json->'target' AS root_target
+          FROM canvases c JOIN canvas_nodes n ON n.canvas_id = c.id
+          WHERE c.id = ${canvasId} AND n.node_type = 'root'`;
+        assert.deepEqual(state.target_json, original.target_json);
+        assert.deepEqual(state.root_target, original.target_json);
+        assert.equal(canvasScheduleBlocksDispatch(state.target_json), false);
+        assert.deepEqual((await claimPendingJobs()).map(job => job.id), [retried.json().id]);
+      });
       await assertCanvasRetryReferences(sql, fkFixture, true);
       const snapshots = await sql`SELECT id,timeout_sec,agent_snapshot_json FROM jobs WHERE project_id = ${projectId}`;
       assert.equal(snapshots.length, 2);
