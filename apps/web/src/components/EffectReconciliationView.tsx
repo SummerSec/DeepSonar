@@ -11,9 +11,9 @@ import { SearchableSelect } from "../SearchableSelect";
 const ACTIVE_JOB_STATUSES = new Set(["pending", "claimed", "provisioning", "running"]);
 
 const OUTCOME_OPTIONS: ReadonlyArray<{ value: OperatorEffectSettlementOutcome; label: string }> = [
-  { value: "not_applied", label: "not_applied（已确认未产生外部副作用）" },
-  { value: "applied_run_terminated", label: "applied_run_terminated（已确认运行已终止）" },
-  { value: "delivered", label: "delivered（已确认投递送达）" },
+  { value: "not_applied", label: "已确认未产生外部副作用" },
+  { value: "applied_run_terminated", label: "已确认运行终止" },
+  { value: "delivered", label: "已确认投递送达" },
 ];
 
 export function missingEvidenceLabel(code: string): string {
@@ -26,12 +26,12 @@ export function missingEvidenceLabel(code: string): string {
       return "待宿主销毁回执";
     case "job_usage_ledger_row":
       return "待网关用量账本记录";
-    case "sandbox_identity_evidence":
-      return "待沙箱资源回执";
+    case "host_provision_terminal_receipt":
+      return "待宿主确认沙箱创建结果";
     case "canvas_delivery_receipt":
       return "待画布投递回执";
     default:
-      return code;
+      return "待核实操作结果";
   }
 }
 
@@ -113,7 +113,7 @@ function OperatorSettlementRow({
 
   const submit = async () => {
     if (!validOutcome) {
-      setError("请先按核验依据主动选择结清结论（outcome），不得凭默认值提交。");
+      setError("请先按核验依据选择结清结论。");
       return;
     }
     setBusy(true);
@@ -125,11 +125,8 @@ function OperatorSettlementRow({
         evidence: evidence.trim(),
         operation_id: operationId.trim(),
       });
-      setDoneMsg(
-        res.replayed
-          ? `已重读原见证结果（${res.outcome}，operation_id=${res.operation_id}）`
-          : `已记录管理员单条见证（${res.outcome}）；未重放效果、未改写用量、未重跑 Job。`,
-      );
+      const conclusion = OUTCOME_OPTIONS.find(option => option.value === res.outcome)?.label;
+      setDoneMsg([res.replayed ? `已读取原见证（${res.operation_id}）` : "已记录管理员见证", conclusion].filter(Boolean).join(" · "));
       setOpen(false);
       onSettled?.();
     } catch (cause) {
@@ -155,7 +152,8 @@ function OperatorSettlementRow({
             记录单条核销（提交后不可覆盖），不重放外部操作。
           </p>
           <SearchableSelect
-            label="结清结论（outcome，必选）"
+            className="grid min-w-0 gap-1 text-[11px]"
+            label="结清结论（必选）"
             ariaLabel="结清结论"
             placeholder="请按核验依据主动选择结清结论"
             searchable={false}
@@ -166,7 +164,7 @@ function OperatorSettlementRow({
           />
           <div>
             <label className="block text-[11px] text-zinc-400">
-              书面依据（evidence，8–512 字符，勿填凭据或原文）
+              书面依据（8–512 字符，勿填凭据或原文）
               <input
                 type="text"
                 value={evidence}
@@ -178,7 +176,7 @@ function OperatorSettlementRow({
           </div>
           <div>
             <label className="block text-[11px] text-zinc-400">
-              幂等操作 ID（operation_id）
+              幂等操作 ID
               <input
                 type="text"
                 value={operationId}
