@@ -88,6 +88,7 @@ export { lockCurrentProvisioningAttempt };
 const DISPATCHER_EXCEPTION_FALLBACK = "exception";
 
 function nonEmptyDispatcherFailureMessage(error: unknown, composed: string): string {
+  if (isPgInputErrorMessage(composed)) return EVENT_PAYLOAD_CONTROL_CHARACTERS_MESSAGE;
   const trimmed = composed.trim();
   if (trimmed) return trimmed;
   if (error instanceof Error) {
@@ -111,13 +112,16 @@ export function classifyDispatcherFailure(error: unknown): { reason: string; mes
   const errorCode = error && typeof error === "object" && "code" in error
     ? (error as { code?: unknown }).code
     : null;
+  const message = formatDispatcherFailureMessage(error);
+  if (message === EVENT_PAYLOAD_CONTROL_CHARACTERS_MESSAGE) {
+    return { reason: EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON, message };
+  }
   if (errorCode === "PLATFORM_HANDLER_FAILED") {
-    return { reason: "platform_handler_failed", message: formatDispatcherFailureMessage(error) };
+    return { reason: "platform_handler_failed", message };
   }
   if (errorCode === "PLATFORM_COMPLETION_BLOCKED") {
-    return { reason: "platform_completion_blocked", message: formatDispatcherFailureMessage(error) };
+    return { reason: "platform_completion_blocked", message };
   }
-  const message = formatDispatcherFailureMessage(error);
   if (isContextWindowExceededMessage(message)) {
     return { reason: CONTEXT_WINDOW_EXCEEDED_REASON, message };
   }
@@ -126,8 +130,6 @@ export function classifyDispatcherFailure(error: unknown): { reason: string; mes
   }
   // #1032 P1-3：凭据守卫拒绝是平台永久失败，早于 fallback，且不被任何自动重试路径消费。
   if (isCredentialInBusinessDataMessage(message)) return { reason: CREDENTIAL_IN_BUSINESS_DATA_REASON, message: formatCredentialInBusinessDataMessage(message) };
-  // #1066：事件载荷 NUL 导致的 PG 输入拒绝是确定性输入错误，错误文本不得回显 DB 原文。
-  if (isPgInputErrorMessage(message)) return { reason: EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON, message: EVENT_PAYLOAD_CONTROL_CHARACTERS_MESSAGE };
   // #1473：沙箱起不来不要一律落成 "exception"，否则按原因聚合算不出来。
   const sandboxFailure = classifySandboxStartFailure(message);
   if (sandboxFailure) return { reason: sandboxFailure, message };
@@ -149,6 +151,7 @@ export function formatDispatcherFailureMessage(error: unknown): string {
     const nested = value[key];
     if (nested && typeof nested === "object" && !Array.isArray(nested)) objects.push(nested as Record<string, unknown>);
   }
+  if (objects.some(isPgInputErrorMessage)) return EVENT_PAYLOAD_CONTROL_CHARACTERS_MESSAGE;
   const details = objects.flatMap((item) => [
     item.code,
     item.statusCode,
