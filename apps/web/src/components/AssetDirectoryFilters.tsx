@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { Funnel, X } from "@phosphor-icons/react";
-import { assetCategoryNames, assetFacets, type AssetFacet } from "@deepsonar/shared-types";
+import {
+  assetCategoryNames, assetFacets, sharedAssetArtifactRoles, sharedAssetDirectorySorts, sharedAssetLifecycles,
+  type AssetFacet, type SharedAssetArtifactRole, type SharedAssetDirectorySort, type SharedAssetLifecycle,
+} from "@deepsonar/shared-types";
 import type { SharedAssetCounts, SharedAssetFilter } from "../api";
-import { facetNames, facetText, facetValues } from "../shared-asset-display";
+import { artifactRoleLabels, facetNames, facetText, facetValues, originLabels } from "../shared-asset-display";
 import { SearchableMultiSelect, SearchableSelect } from "../SearchableSelect";
 import { FilterBar } from "./FilterBar";
 
@@ -11,6 +14,17 @@ const BUSINESS_LABEL_TITLES: Record<string, string> = {
   evidence_kind: "用途",
   outcome: "结果",
   finding_id: "Finding",
+};
+
+const SORT_LABELS: Record<SharedAssetDirectorySort, string> = {
+  heat: "复用热度",
+  recent: "最近更新",
+  key: "文件路径",
+};
+
+const LIFECYCLE_LABELS: Record<SharedAssetLifecycle, string> = {
+  project_reusable: "复用资产",
+  canvas_artifact: "画布工件",
 };
 
 export const BUSINESS_LABEL_KEYS = ["round", "evidence_kind", "outcome", "finding_id"] as const;
@@ -30,11 +44,18 @@ export function AssetDirectoryFilters({ value, onChange, counts, result, labelOp
   const search = useRef<HTMLInputElement>(null);
   const activeLabels = Object.entries(value.labels ?? {}).filter(([k, v]) => k && v);
   const applied = [
-    ...assetFacets.map((key) => value.unclassified === key
-      ? `${facetNames[key]}未确定` : facetText(value[key] ?? [], true)).filter(Boolean),
+    value.origin ? originLabels[value.origin] : "",
+    value.lifecycle ? LIFECYCLE_LABELS[value.lifecycle] : "",
+    value.artifact_role ? artifactRoleLabels[value.artifact_role] : "",
+    value.domain_tag ? `#${value.domain_tag}` : "",
+    ...assetFacets.map((key) => facetText(value[key] ?? [], true)).filter(Boolean),
     ...activeLabels.map(([key, val]) => `${BUSINESS_LABEL_TITLES[key] ?? key}: ${val}`),
-  ];
-  const active = Boolean(applied.length || keyword || value.query);
+  ].filter(Boolean);
+  const active = Boolean(applied.length || keyword || value.query || (value.sort && value.sort !== "heat"));
+
+  useEffect(() => {
+    setKeyword(value.query ?? "");
+  }, [value.query]);
 
   useEffect(() => {
     if (composing || keyword.trim() === (value.query ?? "")) return;
@@ -42,79 +63,155 @@ export function AssetDirectoryFilters({ value, onChange, counts, result, labelOp
     return () => clearTimeout(timer);
   }, [keyword, composing, value, onChange]);
 
-  function apply(next: SharedAssetFilter) {
-    if (!assetFacets.some((key) => next[key]?.length)) delete next.match;
-    onChange(next);
+  function selectFacet(key: AssetFacet, selected: string[]) {
+    onChange({ ...value, [key]: selected });
   }
-  function select(key: AssetFacet, selected: string[]) {
-    const next = { ...value, [key]: selected };
-    if (selected.length && key === value.unclassified) delete next.unclassified;
-    apply(next);
-  }
+
   function selectLabel(key: string, selected: string) {
     const nextLabels = { ...(value.labels ?? {}) };
     if (selected) nextLabels[key] = selected;
     else delete nextLabels[key];
-    const next = { ...value, labels: Object.keys(nextLabels).length ? nextLabels : undefined };
-    apply(next);
+    onChange({ ...value, labels: Object.keys(nextLabels).length ? nextLabels : undefined });
   }
 
   const visibleLabelKeys = BUSINESS_LABEL_KEYS.filter(
     (key) => (labelOptions?.[key]?.length ?? 0) > 0 || Boolean(value.labels?.[key]),
   );
+  const domainTagOptions = Object.entries(counts?.domain_tags ?? {})
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([tag, count]) => ({ value: tag, label: tag, hint: `${count} 个文件` }));
+  if (value.domain_tag && !domainTagOptions.some((item) => item.value === value.domain_tag)) {
+    domainTagOptions.unshift({ value: value.domain_tag, label: value.domain_tag, hint: "" });
+  }
 
   return (
-    <FilterBar label="文件筛选" summary={result}
-      onClear={active ? () => { setKeyword(""); onChange({}); } : undefined}>
+    <FilterBar
+      label="文件筛选"
+      summary={result}
+      onClear={active ? () => { setKeyword(""); onChange({ status: value.status }); } : undefined}
+    >
       <div className="filter-control asset-search">
         <span>搜索文件</span>
         <div className="flex min-w-0 items-center gap-2">
           <div className="relative min-w-0 flex-1">
-            <input ref={search} aria-label="搜索文件" maxLength={120} placeholder="路径、摘要或标签"
-              value={keyword} onChange={(event) => setKeyword(event.target.value)}
-              onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
+            <input
+              ref={search}
+              aria-label="搜索文件"
+              maxLength={120}
+              placeholder="路径、摘要或标签"
+              value={keyword}
+              onChange={(event) => setKeyword(event.target.value)}
+              onCompositionStart={() => setComposing(true)}
+              onCompositionEnd={() => setComposing(false)}
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.nativeEvent.isComposing) onChange({ ...value, query: keyword.trim() });
-              }} style={{ paddingRight: 38 }} />
-            {keyword && <button type="button" aria-label="清空搜索" className="absolute inset-y-0 right-0 grid w-10 place-items-center text-[var(--muted)]"
-              onClick={() => { setKeyword(""); onChange({ ...value, query: "" }); search.current?.focus(); }}>
-              <X size={15} />
-            </button>}
+              }}
+              style={{ paddingRight: 38 }}
+            />
+            {keyword && (
+              <button
+                type="button"
+                aria-label="清空搜索"
+                className="absolute inset-y-0 right-0 grid w-10 place-items-center text-[var(--muted)]"
+                onClick={() => { setKeyword(""); onChange({ ...value, query: "" }); search.current?.focus(); }}
+              >
+                <X size={15} />
+              </button>
+            )}
           </div>
-          <button type="button" aria-expanded={expanded}
-            className="ds-chip-btn min-h-11 shrink-0" onClick={() => setExpanded((open) => !open)}>
+          <button
+            type="button"
+            aria-expanded={expanded}
+            className="ds-chip-btn min-h-11 shrink-0"
+            onClick={() => setExpanded((open) => !open)}
+          >
             <Funnel size={16} />筛选{applied.length ? ` (${applied.length})` : ""}
           </button>
         </div>
-        {assetFacets.some((key) => value[key]?.length) && <div className="flex flex-wrap gap-1.5" role="group" aria-label="匹配方式">
-          <button type="button" className="ds-chip-btn min-h-11 tabular-nums" aria-pressed={!value.match}
-            onClick={() => value.match && onChange({ ...value, match: undefined })}>精确匹配{counts && ` ${counts.exact}`}</button>
-          <button type="button" className="ds-chip-btn min-h-11 tabular-nums" aria-pressed={value.match === "suggested"}
-            onClick={() => !value.match && onChange({ ...value, match: "suggested" })}>建议匹配{counts && (!counts.pending || counts.suggested > 0) && ` ${counts.suggested}`}</button>
-          {!!counts?.pending && <span role="status" className="self-center text-[13px] text-[var(--muted)]">
-            还有 {counts.pending} 个文件待识别，建议匹配可能更新。
-          </span>}
-        </div>}
         {!expanded && applied.length > 0 && <small className="text-[var(--muted)]">{applied.join(" · ")}</small>}
       </div>
+      <SearchableSelect
+        label="排序"
+        placeholder="复用热度"
+        searchable={false}
+        options={sharedAssetDirectorySorts.map((key) => ({ value: key, label: SORT_LABELS[key] }))}
+        value={value.sort ?? "heat"}
+        onChange={(selected) => {
+          const sort = sharedAssetDirectorySorts.find((item) => item === selected) ?? "heat";
+          onChange({ ...value, sort: sort === "heat" ? undefined : sort });
+        }}
+      />
+      {expanded && (
+        <SearchableSelect
+          label="来源"
+          placeholder="全部"
+          searchable={false}
+          options={(["human", "agent", "system"] as const).map((origin) => ({ value: origin, label: originLabels[origin] }))}
+          value={value.origin ?? ""}
+          onChange={(selected) => {
+            const origin = (["human", "agent", "system"] as const).find((item) => item === selected);
+            onChange({ ...value, origin });
+          }}
+        />
+      )}
+      {expanded && (
+        <SearchableSelect
+          label="生命周期"
+          placeholder="全部"
+          searchable={false}
+          options={sharedAssetLifecycles.map((item) => ({ value: item, label: LIFECYCLE_LABELS[item] }))}
+          value={value.lifecycle ?? ""}
+          onChange={(selected) => {
+            const lifecycle = sharedAssetLifecycles.find((item) => item === selected);
+            onChange({ ...value, lifecycle: lifecycle as SharedAssetLifecycle | undefined });
+          }}
+        />
+      )}
+      {expanded && (
+        <SearchableSelect
+          label="工件角色"
+          placeholder="全部"
+          searchable={false}
+          options={sharedAssetArtifactRoles.map((role) => ({
+            value: role,
+            label: artifactRoleLabels[role],
+            hint: counts ? `${counts.roles[role] ?? 0} 个文件` : undefined,
+          }))}
+          value={value.artifact_role ?? ""}
+          onChange={(selected) => {
+            const role = sharedAssetArtifactRoles.find((item) => item === selected);
+            onChange({ ...value, artifact_role: role as SharedAssetArtifactRole | undefined });
+          }}
+        />
+      )}
+      {expanded && (
+        <SearchableSelect
+          label="领域标签"
+          placeholder="全部"
+          options={domainTagOptions}
+          value={value.domain_tag ?? ""}
+          onChange={(selected) => onChange({ ...value, domain_tag: selected || undefined })}
+        />
+      )}
       {expanded && assetFacets.map((key) => (
-        <SearchableMultiSelect key={key} value={value[key] ?? []} onChange={(selected) => select(key, selected)}
-          label={facetNames[key]} placeholder="全部"
+        <SearchableMultiSelect
+          key={key}
+          value={value[key] ?? []}
+          onChange={(selected) => selectFacet(key, selected)}
+          label={facetNames[key]}
+          placeholder="全部"
           options={facetValues[key].map((item) => ({
-            value: item, label: assetCategoryNames[item],
-            hint: counts ? `已确定 ${counts[key][item] ?? 0} 个文件` : undefined,
-          }))} />
+            value: item,
+            label: assetCategoryNames[item],
+            hint: counts ? `${counts[key][item] ?? 0} 个文件` : undefined,
+          }))}
+        />
       ))}
-      {expanded && <SearchableSelect label="未确定" placeholder="不限" searchable={false}
-        options={assetFacets.map((key) => ({ value: key, label: `${facetNames[key]}未确定` }))}
-        value={value.unclassified ?? ""} onChange={(selected) => {
-          const key = assetFacets.find((item) => item === selected);
-          const next = { ...value, unclassified: key };
-          if (key) delete next[key];
-          apply(next);
-        }} />}
       {expanded && visibleLabelKeys.map((key) => {
-        const values = Array.from(new Set([...(labelOptions?.[key] ?? []), ...(value.labels?.[key] ? [value.labels[key]] : [])])).sort();
+        const values = Array.from(new Set([
+          ...(labelOptions?.[key] ?? []),
+          ...(value.labels?.[key] ? [value.labels[key]] : []),
+        ])).sort();
         return (
           <SearchableSelect
             key={key}
@@ -144,7 +241,7 @@ export function AssetDirectoryFilters({ value, onChange, counts, result, labelOp
             <input
               aria-label="精确标签值"
               maxLength={200}
-              placeholder="输入任意精确值（可跨页匹配）"
+              placeholder="输入任意精确值"
               value={customLabelVal}
               onChange={(event) => setCustomLabelVal(event.target.value)}
               onKeyDown={(event) => {

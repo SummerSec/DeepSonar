@@ -8,11 +8,14 @@ import { AssetDirectoryFilters, BUSINESS_LABEL_KEYS } from "./components/AssetDi
 import { SharedAssetRetentionPanel } from "./components/SharedAssetRetentionPanel";
 import { SharedAssetUpload } from "./components/SharedAssetUpload";
 import { PAGE_SIZE, readAssetWindow, type AssetWindow, type PageAction } from "./shared-asset-directory";
-import { AssetWriteError, facetText, formatBytes, usageStatusLabel, writeFailure } from "./shared-asset-display";
+import {
+  artifactRoleLabels, AssetWriteError, classificationSourceLabels, facetText, formatBytes,
+  retentionHoldReasonLabels, usageStatusLabel, writeFailure,
+} from "./shared-asset-display";
 import { formatDate } from "./ui";
 import { useAuth } from "./auth";
 import { SharedAssetDetailDrawer } from "./components/SharedAssetDetailDrawer";
-import { usePendingClassification } from "./usePendingClassification";
+import { SharedAssetTreeView } from "./components/SharedAssetTreeView";
 import { useInfiniteScrollTrigger } from "./hooks/useInfiniteScrollTrigger";
 import { canAccessAnyScope } from "./permissions";
 import { buildUseAssetInTaskUrl, draftFromSharedAsset } from "./task-shared-asset-inputs";
@@ -29,10 +32,12 @@ const rowIcons = {
 const FileSummary = memo(function FileSummary({ asset, archivedView = false }: { asset: SharedAsset; archivedView?: boolean }) {
   const summary = asset.labels_json?.summary;
   const c = asset.classification;
-  const confirmed = assetFacets.map(key => facetText(c[key], c[key].length > 2)).filter(Boolean);
-  const suggestions = assetFacets.map(key => facetText(c.suggestions[key], c.suggestions[key].length > 2)).filter(Boolean);
-  const status = c.pending ? "待识别" : !c.domains.length && !c.suggestions.domains.length ? "领域未确定" : "";
-  const labels = [...confirmed, ...(suggestions.length ? ["建议", ...suggestions] : []), status].filter(Boolean).join(" · ");
+  const roleLabel = asset.artifact_role && asset.artifact_role !== "other" ? artifactRoleLabels[asset.artifact_role] : "";
+  const categoryLabels = assetFacets.map((key) => facetText(c[key], c[key].length > 2)).filter(Boolean);
+  const tagLabels = (asset.domain_tags ?? []).slice(0, 3).map((tag) => `#${tag}`);
+  const heatLabel = (asset.reuse_heat ?? 0) > 0 ? `复用 ${asset.reuse_heat}` : "";
+  const sourceLabel = classificationSourceLabels[c.source];
+  const labels = [roleLabel, ...categoryLabels, sourceLabel, ...tagLabels, heatLabel].filter(Boolean).join(" · ");
   const usage = asset.usage;
   const retention = asset.retention;
   const usageLine = archivedView
@@ -54,7 +59,6 @@ const FileSummary = memo(function FileSummary({ asset, archivedView = false }: {
         {summary}
       </p>
     )}
-    {/* 补算完成时只换同一行的分类，避免把下方操作按钮推走。 */}
     <div className="mt-1 flex min-w-0 items-center gap-3 text-[12px] text-[var(--muted)]">
       <span className="shrink-0">{formatBytes(Number(asset.bytes))}</span>
       <span className="truncate" title={labels}>{labels}</span>
@@ -83,6 +87,7 @@ function AssetRows({
   onConfirmDelete,
   onCancelDelete,
   onUseInTask,
+  onPromote,
   onRestore,
 }: {
   assets: SharedAsset[];
@@ -100,6 +105,7 @@ function AssetRows({
   onConfirmDelete?: (asset: SharedAsset) => void;
   onCancelDelete?: () => void;
   onUseInTask?: (asset: SharedAsset) => void;
+  onPromote?: (asset: SharedAsset) => void;
   onRestore?: (asset: SharedAsset) => void;
 }) {
   const [downloading, setDownloading] = useState<string | null>(null);
@@ -204,6 +210,16 @@ function AssetRows({
                     </button>
                   </div>
                 ) : <>
+                  {writable && onPromote && asset.scope_type === "project" && asset.lifecycle === "canvas_artifact" && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onPromote(asset)}
+                      className="ds-chip-btn min-h-11 px-2.5 text-[11px]"
+                    >
+                      提升为复用
+                    </button>
+                  )}
                   {onUseInTask && (
                     <button
                       type="button"
@@ -286,6 +302,7 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
   const [policy, setPolicy] = useState<SharedAssetPolicy | null>(null);
   const [policyError, setPolicyError] = useState(false);
   const [filter, setFilter] = useState<SharedAssetFilter>({});
+  const [viewMode, setViewMode] = useState<"list" | "tree">("list");
   const archivedView = filter.status === "archived";
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -379,7 +396,7 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
     }
     if (!signal) { setLoadError(null); setLoading(true); }
     try {
-      const next = await readAssetWindow(changed ? null : directory, action, filter.match ?? "exact", async offset => {
+      const next = await readAssetWindow(changed ? null : directory, action, async offset => {
         const params = { ...filter, limit: PAGE_SIZE, offset };
         const page = findingId ? await api.findingSharedAssets(findingId, params, activeSignal)
           : projectId ? await api.projectSharedAssets(projectId, params, activeSignal) : await api.platformSharedAssets(params, activeSignal);
@@ -394,7 +411,7 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
       const row = active?.closest<HTMLElement>("[data-asset-row]");
       const pager = active instanceof HTMLElement && section.current?.contains(active) && active.dataset.assetPage;
       if (active && pager) {
-        const atEnd = next.offset + next.items.length >= next.counts[filter.match ?? "exact"];
+        const atEnd = next.offset + next.items.length >= next.counts.total;
         if (rangeChanged) {
           focusNext.current = { from: active, id: next.items[0].id, revealRow: true };
         } else if (paging) {
@@ -517,6 +534,22 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
     setLoading(true);
     saved(res.mode === "archived" ? "已移出目录，原引用仍可复查。" : `已删除 ${asset.logical_key}。`);
   }
+  async function promote(asset: SharedAsset) {
+    if (busy || !canUpdate()) return;
+    setBusy(true); setError(null); setNotice(null);
+    try {
+      await api.promoteSharedAsset(asset.id);
+      if (!canUpdate()) return;
+      setNotice(`已将 ${asset.logical_key} 提升为项目复用资产。`);
+      refresh();
+    } catch (err) {
+      if (!canUpdate()) return;
+      if (err instanceof AssetUnavailableError) return refreshFile(err, asset.id);
+      setError({ id: asset.id, message: writeFailure(err) });
+    } finally {
+      setBusy(false);
+    }
+  }
   async function restore(asset: SharedAsset) {
     if (busy || !canUpdate()) return;
     setBusy(true); setError(null); setNotice(null);
@@ -572,19 +605,21 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
     } finally { setBusy(false); }
   }
 
-  const filtered = !!(filter.query || filter.unclassified || assetFacets.some((key) => filter[key]?.length) || Object.keys(filter.labels ?? {}).length);
+  const filtered = !!(
+    filter.query
+    || filter.origin
+    || filter.lifecycle
+    || filter.artifact_role
+    || filter.domain_tag
+    || assetFacets.some((key) => filter[key]?.length)
+    || Object.keys(filter.labels ?? {}).length
+  );
   const labelOptions: Partial<Record<typeof BUSINESS_LABEL_KEYS[number], string[]>> = {};
   for (const key of BUSINESS_LABEL_KEYS) {
     const values = Array.from(new Set(assets.map(item => item.labels_json?.[key]).filter((v): v is string => Boolean(v)))).sort();
     if (values.length) labelOptions[key] = values;
   }
   const hasFacet = assetFacets.some((key) => filter[key]?.length);
-  // 有筛选时，待识别文件尚未进入建议结果，即使空页也要检查。长列表不在后台反复重读多页。
-  // 翻页时后端可能已完成补算。新页的待识别数归零也不能遗留首屏旧行。
-  const pending = assets.some(item => item.classification.pending) || (hasFacet && !!counts?.pending);
-  const canCheck = pending && !selected && !loading && !loadError && !busy && !pendingDelete;
-  const longList = assets.length > 2 * PAGE_SIZE;
-  const paused = usePendingClassification(canCheck && !longList, signal => loadPage("refresh", signal));
   const retryAt = loadError?.action && !retryPage && assets.some(asset => asset.id === reload.assetId) ? reload.assetId : undefined;
   const errorAt = !retryAt && error?.id && assets.some(item => item.id === error.id) ? error.id : undefined;
   const message = error && <div role="alert" className="ds-inline-alert">{error.message}</div>;
@@ -602,7 +637,7 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
       }}>重试</button>}
     </div>
   );
-  const total = counts?.[filter.match ?? "exact"];
+  const total = counts?.total;
   const hasMore = total !== undefined && offset + assets.length < total;
   const loadMoreAssetsSentinel = useInfiniteScrollTrigger({
     enabled: Boolean(hasMore && assets.length > 0 && !loading && !busy && !loadError && !pendingDelete),
@@ -663,30 +698,50 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
         {notice && <div role="status" className="flex items-center justify-between gap-2 break-all text-[13px]">
           {notice}<button type="button" aria-label="关闭提示" className="ds-chip-btn" onClick={() => setNotice(null)}><X size={14} /></button>
         </div>}
-        <div role="group" aria-label="资产状态" className="mb-3 inline-flex items-center rounded-lg border border-[var(--line)] bg-[var(--surface-tint)] p-0.5 text-[12px]">
-          {(["active", "archived"] as const).map(status => {
-            const active = (filter.status ?? "active") === status;
-            return (
-              <button
-                key={status}
-                type="button"
-                aria-pressed={active}
-                onClick={() => switchStatus(status)}
-                className={`rounded-md px-3 py-1 font-medium transition-colors ${
-                  active ? "bg-[var(--surface)] text-[var(--text)] shadow-sm" : "text-[var(--muted)] hover:text-[var(--text)]"
-                }`}
-              >
-                {status === "active" ? "活跃" : "归档"}
-              </button>
-            );
-          })}
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <div role="group" aria-label="资产状态" className="inline-flex items-center rounded-lg border border-[var(--line)] bg-[var(--surface-tint)] p-0.5 text-[12px]">
+            {(["active", "archived"] as const).map(status => {
+              const active = (filter.status ?? "active") === status;
+              return (
+                <button
+                  key={status}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => switchStatus(status)}
+                  className={`rounded-md px-3 py-1 font-medium transition-colors ${
+                    active ? "bg-[var(--surface)] text-[var(--text)] shadow-sm" : "text-[var(--muted)] hover:text-[var(--text)]"
+                  }`}
+                >
+                  {status === "active" ? "活跃" : "归档"}
+                </button>
+              );
+            })}
+          </div>
+          {!archivedView && (
+            <div role="group" aria-label="视图切换" className="inline-flex items-center rounded-lg border border-[var(--line)] bg-[var(--surface-tint)] p-0.5 text-[12px]">
+              {(["list", "tree"] as const).map(mode => {
+                const active = viewMode === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setViewMode(mode)}
+                    className={`rounded-md px-3 py-1 font-medium transition-colors ${
+                      active ? "bg-[var(--surface)] text-[var(--text)] shadow-sm" : "text-[var(--muted)] hover:text-[var(--text)]"
+                    }`}
+                  >
+                    {mode === "list" ? "列表" : "目录树"}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
         <AssetDirectoryFilters value={filter} onChange={setFilter} counts={counts} result={result} labelOptions={labelOptions} />
         {!retryAt && !errorAt && failure}
         {!loading && !loadError && !assets.length && <p className="py-6 text-center text-[13px] text-[var(--muted)]">
-          {hasFacet && counts?.pending && (filter.match || !counts.suggested) ? "清空筛选后可按名称查找。"
-            : filter.match ? "没有其他建议匹配。" : hasFacet && counts?.suggested ? `没有精确匹配，可查看 ${counts.suggested} 个建议匹配的文件。`
-            : filtered ? "没有符合条件的文件，请调整或清空筛选。" : archivedView ? "暂时没有归档文件。" : "暂时没有共享文件。"}
+          {filtered ? "没有符合条件的文件，请调整或清空筛选。" : archivedView ? "暂时没有归档文件。" : "暂时没有共享文件。"}
         </p>}
         {offset > 0 && <div className="flex flex-wrap items-center gap-2">
           {pageButton("previous", `查看前 ${PAGE_SIZE} 个`)}
@@ -695,34 +750,38 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
         {directory?.rangeChanged && <p role="status" data-asset-range="" className="text-[13px] text-[var(--muted)]">
           目录已变化，原位置已不在当前范围。现显示第 {offset + 1}–{offset + assets.length} 个文件。
         </p>}
-        <AssetRows assets={assets} writable={writable} archivedView={archivedView} pendingDelete={pendingDelete} busy={busy}
-          staleVersions={directory?.staleVersions}
-          rowError={retryAt ? { id: retryAt, content: failure } : errorAt
-            ? { id: errorAt, below: true, content: <>{message}{failure}</> }
-            : undefined}
-          onRefresh={refreshFile} onDownload={downloadFile}
-          onInspect={(asset, preview) => {
-            if (archivedView) return;
-            setPendingDelete(null); setSelected({ asset, editing: false, preview });
-          }}
-          onEdit={asset => { setPendingDelete(null); setSelected({ asset, editing: true }); }}
-          onRequestDelete={({ id, version_id }) => {
-            setError(current => current?.id === id ? null : current);
-            setPendingDelete({ id, version_id });
-          }}
-          onConfirmDelete={(asset) => void remove(asset)} onCancelDelete={() => setPendingDelete(null)}
-          onUseInTask={archivedView ? undefined : onUseInTask}
-          onRestore={archivedView ? (asset => void restore(asset)) : undefined} />
+        {!archivedView && viewMode === "tree" ? (
+          <SharedAssetTreeView
+            assets={assets}
+            writable={writable}
+            busy={busy}
+            onInspect={asset => { setPendingDelete(null); setSelected({ asset, editing: false }); }}
+            onPromote={asset => void promote(asset)}
+          />
+        ) : (
+          <AssetRows assets={assets} writable={writable} archivedView={archivedView} pendingDelete={pendingDelete} busy={busy}
+            staleVersions={directory?.staleVersions}
+            rowError={retryAt ? { id: retryAt, content: failure } : errorAt
+              ? { id: errorAt, below: true, content: <>{message}{failure}</> }
+              : undefined}
+            onRefresh={refreshFile} onDownload={downloadFile}
+            onInspect={(asset, preview) => {
+              if (archivedView) return;
+              setPendingDelete(null); setSelected({ asset, editing: false, preview });
+            }}
+            onEdit={asset => { setPendingDelete(null); setSelected({ asset, editing: true }); }}
+            onRequestDelete={({ id, version_id }) => {
+              setError(current => current?.id === id ? null : current);
+              setPendingDelete({ id, version_id });
+            }}
+            onConfirmDelete={(asset) => void remove(asset)} onCancelDelete={() => setPendingDelete(null)}
+            onUseInTask={archivedView ? undefined : onUseInTask}
+            onPromote={archivedView ? undefined : (asset => void promote(asset))}
+            onRestore={archivedView ? (asset => void restore(asset)) : undefined} />
+        )}
         {hasMore && assets.length > 0 && <div ref={loadMoreAssetsSentinel} data-infinite-sentinel="shared-assets" className="flex flex-wrap items-center gap-2">
           {pageButton("next", "加载更多")}
         </div>}
-        {canCheck && (paused || longList) && <button type="button" className="ds-chip-btn min-h-11" onClick={event => {
-          if (event.currentTarget === document.activeElement) {
-            const last = section.current?.querySelector<HTMLButtonElement>("[data-asset-row]:last-child [data-asset-id]");
-            (last ?? section.current?.querySelector<HTMLInputElement>(".asset-search input"))?.focus({ preventScroll: true });
-          }
-          refresh();
-        }}>刷新分类</button>}
       </div>
       {selected && <SharedAssetDetailDrawer
         asset={selected.asset} writable={writable} initialEditing={selected.editing} initialPreview={selected.preview}

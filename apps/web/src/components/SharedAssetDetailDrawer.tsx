@@ -3,10 +3,12 @@ import { Target } from "kubai-icons-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, AssetReadError, AssetUnavailableError, type SavedAsset, type SharedAsset, type SharedAssetPreview } from "../api";
-import { facetText, formatBytes, needsAssetReview, retentionHoldReasonLabels, usageStatusLabel, versionResult, writeFailure } from "../shared-asset-display";
+import {
+  artifactRoleLabels, classificationSourceLabels, facetText, formatBytes, needsAssetReview,
+  originLabels, retentionHoldReasonLabels, usageStatusLabel, versionResult, writeFailure,
+} from "../shared-asset-display";
 import { formatDate } from "../ui";
 import { AssetClassificationView } from "./AssetClassificationView";
-import { usePendingClassification } from "../usePendingClassification";
 import { MarkdownView } from "../MarkdownView";
 
 function formatJsonPreview(raw: string): string {
@@ -139,29 +141,6 @@ export function SharedAssetDetailDrawer({
     if (bodyError) panel.current?.querySelector<HTMLElement>("[role=alert][tabindex]")?.focus();
     else if (preview && editing) panel.current?.querySelector("textarea")?.focus();
   }, [preview, editing, bodyError]);
-
-  // 只更新当前版本的分类。正在编辑、加载预览或处理错误时暂停，保留草稿和阅读位置。
-  const waiting = !!details?.classification.pending && mode === "view" && !saving && !downloading &&
-    !loading && !readError && !bodyError && (!wantBody || !!preview);
-  const paused = usePendingClassification(waiting, async (signal) => {
-    if (!details) return;
-    try {
-      const next = await api.sharedAssetDetails(details.id, signal);
-      if (signal.aborted) return;
-      if (next.version_id !== details.version_id || next.metadata_etag !== details.metadata_etag) {
-        setReadError(new AssetReadError("文件已有更新，仍显示打开时的内容。", "refresh"));
-      } else if (next.classification.revision > details.classification.revision) {
-        setDetails({ ...details, classification: next.classification });
-        onRefresh();
-      }
-    } catch (err) {
-      if (signal.aborted) return;
-      const failure = AssetReadError.from(err);
-      if (failure.action === "retry") return;
-      if (failure.action === "refresh") setReadError(failure);
-      else onRefresh(failure);
-    }
-  });
 
   function selectMode(next: typeof mode) {
     setError(""); setNotice(""); setConflict(false); setReviewing(false);
@@ -331,6 +310,7 @@ export function SharedAssetDetailDrawer({
   // 直接预览时，先等正文或错误就位，避免把正在阅读的分类推到屏幕外。
   const showInfo = details && mode === "view" && (!initialPreview || !wantBody || !!preview);
   const actionsDisabled = !details || saving || downloading;
+  const canPromote = writable && asset.scope_type === "project" && asset.lifecycle === "canvas_artifact" && asset.status === "active";
   const extraLabels = Object.entries(asset.labels_json ?? {}).filter(([key]) => key !== "summary");
 
   return createPortal(
@@ -350,10 +330,14 @@ export function SharedAssetDetailDrawer({
           <div className="flex min-w-0 items-start justify-between gap-3">
             <div className="min-w-0">
               <h3 ref={heading} tabIndex={-1} className="break-all text-[16px] font-semibold outline-none">{asset.logical_key}</h3>
-              <div className="mt-1 flex flex-wrap gap-x-3 text-[12px] text-[var(--muted)]">
+              <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[12px] text-[var(--muted)]">
                 <span>第 {asset.version} 版</span>
                 <span>{formatBytes(Number(asset.bytes))}</span>
                 <span>{{ project: "项目文件", platform: "平台文件", finding: "只读工作包" }[asset.scope_type]}</span>
+                {asset.lifecycle && <span>{asset.lifecycle === "canvas_artifact" ? "画布工件" : "复用资产"}</span>}
+                {asset.artifact_role && asset.artifact_role !== "other" && <span>{artifactRoleLabels[asset.artifact_role]}</span>}
+                <span>{classificationSourceLabels[asset.classification.source]}分类</span>
+                {(asset.reuse_heat ?? 0) > 0 && <span className="tabular-nums">复用 {asset.reuse_heat}</span>}
               </div>
             </div>
             <button type="button" disabled={saving} aria-label={mode === "view" ? "关闭抽屉" : "取消操作"} onClick={close}
@@ -366,6 +350,14 @@ export function SharedAssetDetailDrawer({
             className={`mt-3 flex flex-wrap items-center gap-2${details ? "" : " invisible"}`} aria-hidden={!details}>
             {onUseInTask && <button type="button" disabled={actionsDisabled} onClick={() => onUseInTask(asset)} className="ds-chip-btn min-h-11">
               <Target size={14} trigger="auto" />用于任务
+            </button>}
+            {canPromote && <button type="button" disabled={actionsDisabled}
+              onClick={() => void save(async () => {
+                await api.promoteSharedAsset(asset.id);
+                return api.sharedAssetDetails(asset.id);
+              }, "已提升为项目复用资产。")}
+              className="ds-chip-btn min-h-11">
+              提升为复用
             </button>}
             {writable && <button type="button" disabled={actionsDisabled} onClick={() => selectMode("text")} className="ds-chip-btn min-h-11">
               <PencilSimple size={15} />编辑
@@ -395,16 +387,11 @@ export function SharedAssetDetailDrawer({
             {details && mode === "view" && readError.action === "refresh" &&
               <button type="button" className="ds-chip-btn min-h-11" disabled={saving} onClick={() => void reviewLatest()}>查看当前版本</button>}
           </div>}
-          {paused && <p className="flex items-center gap-2 text-[13px]">
-            暂时无法确认新的分类。
-            <button type="button" className="ds-chip-btn min-h-11" onClick={() => void reviewLatest()}>查看当前版本</button>
-          </p>}
           {bodyError && <p role="alert" tabIndex={-1} className="ds-inline-alert">{bodyError.message}</p>}
           {reviewing && details && <div role="status" className="space-y-2 border-l-2 border-[var(--line-strong)] pl-3 text-[13px]">
             <p>当前为第 {details.version} 版。{editing && !changedText && !changedSummary
               ? "当前内容和草稿一致，无需再次保存。" : "已保留本次修改，请核对当前内容。"}</p>
-            {mode === "classification" && <p>已保存的分类为{facetText([...details.classification.domains,
-              ...details.classification.kinds, ...details.classification.platforms]) || "未确定"}。</p>}
+            {mode === "classification" && <p>已保存的分类为{facetText([...details.classification.kinds, ...details.classification.platforms]) || "未归类"}。</p>}
             <p>当前摘要为{details.labels_json?.summary || "空"}。</p>
             {preview?.previewable && <details open={editing && changedText}>
               <summary className="cursor-pointer">查看当前正文{preview.truncated && "（节选）"}</summary>
@@ -510,19 +497,26 @@ export function SharedAssetDetailDrawer({
 
           {showInfo && <details className="break-all text-[12px] text-[var(--muted)]">
             <summary className="cursor-pointer">文件信息</summary>
-            <p className="mt-2">{asset.content_type} · {{ human: "成员上传", agent: "作业发布", system: "系统生成" }[details.version_origin]}</p>
+            <p className="mt-2">{asset.content_type} · {originLabels[details.version_origin]}</p>
             <p className="font-mono">SHA-256 {asset.content_sha256}</p>
             {asset.created_by_job_id && <p>来源作业 {asset.created_by_job_id}</p>}
             {row.version_id === asset.version_id && (asset.updated_at || asset.created_at) && <p>
               上传于 {new Date(asset.updated_at ?? asset.created_at).toLocaleString()}</p>}
           </details>}
 
-          {showInfo && (asset.labels_json?.summary || extraLabels.length > 0) && (
+          {showInfo && (asset.labels_json?.summary || extraLabels.length > 0 || (asset.domain_tags?.length ?? 0) > 0) && (
             <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-tint)] p-3 text-[12px] space-y-1.5">
               {asset.labels_json?.summary && (
                 <div>
                   <span className="mr-2 text-[var(--muted)]">摘要</span>
                   <span className="text-[var(--text)]">{asset.labels_json.summary}</span>
+                </div>
+              )}
+              {(asset.domain_tags?.length ?? 0) > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {asset.domain_tags!.map((tag) => (
+                    <span key={tag} className="ds-pill">#{tag}</span>
+                  ))}
                 </div>
               )}
               {extraLabels.length > 0 && (

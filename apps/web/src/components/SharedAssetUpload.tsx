@@ -1,7 +1,14 @@
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
-import { FileArrowUp } from "@phosphor-icons/react";
+import { FileArrowUp, X } from "@phosphor-icons/react";
+import {
+  MAX_SHARED_ASSET_DOMAIN_TAGS, SHARED_ASSET_DOMAIN_TAG_RE, sharedAssetArtifactRoles,
+  type SharedAssetArtifactRole,
+} from "@deepsonar/shared-types";
 import { api, AssetReadError, AssetUnavailableError, type AssetVersionGuard, type SavedAsset } from "../api";
-import { AssetWriteError, formatBytes, needsAssetReview, versionResult, writeFailure } from "../shared-asset-display";
+import { artifactRoleLabels, AssetWriteError, formatBytes, needsAssetReview, versionResult, writeFailure } from "../shared-asset-display";
+import { SearchableSelect } from "../SearchableSelect";
+
+const QUICK_DOMAIN_TAGS = ["web", "api", "mobile", "android", "ios", "harmony", "firmware", "cloud", "auth", "crypto"] as const;
 
 export function SharedAssetUpload({ ref, projectId, busy, setBusy, onStart, onSaved, onReviewed }: {
   ref: Ref<(assetId: string) => void>;
@@ -16,6 +23,9 @@ export function SharedAssetUpload({ ref, projectId, busy, setBusy, onStart, onSa
   const [file, setFile] = useState<File | null>(null);
   const [key, setKey] = useState("");
   const [summary, setSummary] = useState("");
+  const [artifactRole, setArtifactRole] = useState<SharedAssetArtifactRole | "">("");
+  const [domainTags, setDomainTags] = useState<string[]>([]);
+  const [tagDraft, setTagDraft] = useState("");
   const [{ existing, conflict, latest, error }, setResult] = useState<{
     existing?: AssetVersionGuard; conflict?: boolean; latest?: SavedAsset; error?: string;
   }>({});
@@ -44,8 +54,37 @@ export function SharedAssetUpload({ ref, projectId, busy, setBusy, onStart, onSa
     else restoreFocus.current = true;
     setFile(next);
     if (!next || !file || !key || key === file.name) setKey(next?.name ?? "");
-    if (!next) setSummary("");
+    if (!next) {
+      setSummary("");
+      setArtifactRole("");
+      setDomainTags([]);
+      setTagDraft("");
+    }
     resetTarget();
+  }
+
+  function toggleTag(tag: string) {
+    const normalized = tag.trim().toLowerCase();
+    if (!normalized || !SHARED_ASSET_DOMAIN_TAG_RE.test(normalized)) return;
+    setDomainTags((prev) => {
+      if (prev.includes(normalized)) return prev.filter((item) => item !== normalized);
+      if (prev.length >= MAX_SHARED_ASSET_DOMAIN_TAGS) return prev;
+      return [...prev, normalized];
+    });
+  }
+
+  function addDraftTag() {
+    const parts = tagDraft.split(/[\s,，]+/).map((item) => item.trim().toLowerCase()).filter(Boolean);
+    if (!parts.length) return;
+    setDomainTags((prev) => {
+      const next = [...prev];
+      for (const part of parts) {
+        if (next.length >= MAX_SHARED_ASSET_DOMAIN_TAGS) break;
+        if (SHARED_ASSET_DOMAIN_TAG_RE.test(part) && !next.includes(part)) next.push(part);
+      }
+      return next;
+    });
+    setTagDraft("");
   }
 
   function startRequest() {
@@ -80,9 +119,15 @@ export function SharedAssetUpload({ ref, projectId, busy, setBusy, onStart, onSa
     setResult(result => ({ ...result, error: undefined }));
     try {
       const labels = summary.trim() ? { summary: summary.trim() } : undefined;
+      const metadata = artifactRole || domainTags.length
+        ? {
+            ...(artifactRole ? { artifactRole } : {}),
+            ...(domainTags.length ? { domainTags } : {}),
+          }
+        : undefined;
       const saved = target ? await api.uploadSharedAssetVersion(target, file)
-        : projectId ? await api.uploadProjectSharedAsset(projectId, file, key.trim(), labels)
-          : await api.uploadPlatformSharedAsset(file, key.trim(), labels);
+        : projectId ? await api.uploadProjectSharedAsset(projectId, file, key.trim(), labels, metadata)
+          : await api.uploadPlatformSharedAsset(file, key.trim(), labels, metadata);
       if (excluded.has(saved.id)) return;
       choose(null);
       onSaved(`${saved.logical_key} · ${target ? versionResult(target.version, saved.version) : "已上传"}`);
@@ -134,6 +179,79 @@ export function SharedAssetUpload({ ref, projectId, busy, setBusy, onStart, onSa
           <button type="button" className="ds-chip-btn min-h-11" disabled={busy} onClick={() => choose(null)}>取消</button>
         </div>
       </div>
+      {!existing && (
+        <div className="grid gap-3 sm:grid-cols-[12rem_minmax(0,1fr)] sm:items-start">
+          <SearchableSelect
+            label="工件角色（选填）"
+            placeholder="自动判断"
+            searchable={false}
+            value={artifactRole}
+            options={sharedAssetArtifactRoles.map((role) => ({ value: role, label: artifactRoleLabels[role] }))}
+            onChange={(selected) => {
+              if (busy) return;
+              const role = sharedAssetArtifactRoles.find((item) => item === selected);
+              setArtifactRole(role ?? "");
+            }}
+          />
+          <div className="space-y-1.5">
+            <span className="ds-field-label block">领域标签（选填）</span>
+            <div className="flex flex-wrap gap-1.5">
+              {QUICK_DOMAIN_TAGS.map((tag) => {
+                const selected = domainTags.includes(tag);
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    disabled={busy}
+                    aria-pressed={selected}
+                    onClick={() => toggleTag(tag)}
+                    className="ds-chip-btn min-h-8 px-2.5 text-[12px]"
+                  >
+                    {selected && <span aria-hidden="true">✓</span>}
+                    {tag}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <input
+                aria-label="自定义领域标签"
+                value={tagDraft}
+                maxLength={48}
+                disabled={busy}
+                placeholder="输入标签，回车添加（如 java、oauth）"
+                onChange={(event) => setTagDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing && tagDraft.trim()) {
+                    event.preventDefault();
+                    addDraftTag();
+                  }
+                }}
+                className="theme-input-surface ds-input min-h-9 min-w-[180px] flex-1 text-[12px]"
+              />
+              <button type="button" className="ds-chip-btn min-h-9 text-[12px]" disabled={busy || !tagDraft.trim()} onClick={addDraftTag}>
+                添加标签
+              </button>
+            </div>
+            {domainTags.some((tag) => !(QUICK_DOMAIN_TAGS as readonly string[]).includes(tag)) && (
+              <div className="flex flex-wrap gap-1.5">
+                {domainTags.filter((tag) => !(QUICK_DOMAIN_TAGS as readonly string[]).includes(tag)).map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    disabled={busy}
+                    aria-label={`移除标签 ${tag}`}
+                    onClick={() => toggleTag(tag)}
+                    className="ds-pill inline-flex items-center gap-1 text-[11px]"
+                  >
+                    {tag}<X size={11} />
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
       {existing && <div className="flex flex-wrap items-center gap-2 text-[13px]">
         <span ref={conflictNote} role="status" tabIndex={-1}>同名文件已有第 {existing.version} 版。更新时保留原路径和原摘要。</span>
         {conflict ? <button type="button" disabled={busy} className="ds-chip-btn" onClick={() => void review(existing)}>
