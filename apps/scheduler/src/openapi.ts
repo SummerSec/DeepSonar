@@ -88,7 +88,7 @@ const TaskRetentionProperties = {
   ...ErrorSchema.properties,
   retained: {
     type: "object", additionalProperties: { type: "integer", minimum: 1 },
-    description: "仅返回非零计数。quality_observations 为质量观测数，external_duplicates 为本次清理范围外的重复处置数，external_jobs 和 external_reports 为外部执行和报告引用数，workspace_snapshots 仅在硬删除时统计。",
+    description: "仅返回非零计数。quality_observations 为质量观测数，external_duplicates 为本次清理范围外的重复处置数，external_jobs 和 external_reports 为外部执行和报告引用数。",
   },
   retained_kinds: { type: "array", items: { type: "string", enum: retainedKinds } },
   retained_reason: { type: "string", enum: ["device_history", "governance_records"] },
@@ -4622,7 +4622,7 @@ const OPS: Op[] = [
     path: "/tasks/{canvasId}/archive",
     summary: "归档任务（软删除）",
     description:
-      "取消画布上活动 Job、吊销 Job Token、暂停 Hub，历史数据保留；已归档再调用幂等返回 cancelled_jobs=0。无 body。",
+      "取消活动 Job、吊销 Job Token、暂停 Hub，同步归档活跃工作区快照。提交后回收受管卷，宽限期后清理无活跃引用的快照和孤儿内容。已归档再调用返回 cancelled_jobs=0。",
     scope: "tasks:write",
     tags: ["Tasks"],
   },
@@ -4630,7 +4630,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/tasks/{canvasId}/unarchive",
     summary: "取消归档任务",
-    description: "恢复为 active，不自动唤醒 Hub（需显式继续执行）。所属项目已归档时 409。",
+    description: "恢复为 active，不自动唤醒 Hub 或恢复已归档工作区快照。所属项目已归档时 409。",
     scope: "tasks:write",
     tags: ["Tasks"],
   },
@@ -4639,7 +4639,7 @@ const OPS: Op[] = [
     path: "/tasks/{canvasId}",
     summary: "硬删除任务数据",
     description:
-      "存在质量观测、外部重复处置、工作区快照等保留引用时返回 409，不取消执行。检查通过才取消活动执行并永久删除画布及运行数据。无请求体。",
+      "存在知识治理、续做预算、设备租约、质量观测、外部重复处置或外部执行与报告引用时返回 409，保留任务和快照。检查通过后取消活动执行，同事务删除挂载、工作区快照、运行数据和画布。提交后回收受管卷和零引用内容。",
     scope: "tasks:write",
     tags: ["Tasks"],
     responses: { "409": TaskConflictResponse },

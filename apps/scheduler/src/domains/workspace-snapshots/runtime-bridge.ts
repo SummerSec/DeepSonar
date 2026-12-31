@@ -17,6 +17,7 @@ import type {
 } from "@deepsonar/runtime-sandbox";
 import { ControlInputError } from "../../control-input.js";
 import { sql } from "../../db.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 import { inspectAndNormalizeWorkspaceSnapshotArchive, packFilesToWorkspaceSnapshotArchive } from "./archive.js";
 import {
   authorizeCanvasWorkspaceSnapshotAccess,
@@ -30,6 +31,7 @@ import {
 import {
   cleanupWorkspaceSnapshotVolume,
   reapInactiveWorkspaceSnapshotsAndBlobs,
+  type WorkspaceSnapshotCleanupTarget,
   withWorkspaceSnapshotMountLock,
 } from "./lifecycle.js";
 import { assertWorkspaceSnapshotAllowedForRole, mountPathForWorkspaceSnapshot, WorkspaceSnapshotError } from "./policy.js";
@@ -494,6 +496,7 @@ export async function executeAgentListWorkspaceSnapshots(input: {
 /** Reaper / 启动对账：按双门规则清扫非活跃只读卷，并执行无引用元数据与 CAS blob GC。 */
 export async function reapOrphanWorkspaceSnapshotVolumes(
   volumeManager: WorkspaceSnapshotVolumeManager,
+  targets?: readonly WorkspaceSnapshotCleanupTarget[],
 ): Promise<{
   removed: number;
   skippedActive: number;
@@ -503,32 +506,50 @@ export async function reapOrphanWorkspaceSnapshotVolumes(
   reclaimedBlobs: number;
   blobDeleteFailures: number;
 }> {
-  const volumes = await volumeManager.listManaged();
+  const ids = targets && new Set(targets.map(t => t.id));
+  if (!targets) {
+    // 补齐旧任务遗漏的归档，无卷的历史快照也能进入宽限期清理。
+    await sql`UPDATE canvas_workspace_snapshots s
+       SET status = 'archived', archived_at = COALESCE(c.archived_at, now())
+      FROM canvases c WHERE c.id = s.canvas_id AND c.project_id = s.project_id
+       AND c.status = 'archived' AND s.status = 'active'`;
+  }
+  const liveVolumeSnapshotIds = new Set<string>();
+  const volumes = await volumeManager.listManaged().catch(error => {
+    if (!targets) throw error;
+    // 卷状态未知时保留快照元数据，已硬删除任务的孤儿内容仍可独立回收。
+    warnSwallowedError("workspace-snapshots", "list_volumes", error);
+    for (const target of targets) liveVolumeSnapshotIds.add(target.id);
+    return [];
+  });
   let removed = 0;
   let skippedActive = 0;
   let skippedConflict = 0;
   let untracked = 0;
-  const liveVolumeSnapshotIds = new Set<string>();
 
   for (const vol of volumes) {
-    // 仅清理状态已非 active 或已无本地记录的卷；active 且有缓存价值的卷留给同 Canvas 并发复用。
-    const [row] = await sql`SELECT status FROM canvas_workspace_snapshots WHERE id = ${vol.snapshotId}`;
-    if (row && row.status === "active") {
+    if (ids && !ids.has(vol.snapshotId)) continue;
+    const [row] = await sql`SELECT 1 FROM canvas_workspace_snapshots s
+      JOIN canvases c ON c.id = s.canvas_id AND c.project_id = s.project_id
+      WHERE s.id = ${vol.snapshotId} AND s.status = 'active' AND c.status = 'active'`;
+    if (row) {
       liveVolumeSnapshotIds.add(vol.snapshotId.toLowerCase());
       continue;
     }
     const outcome = await cleanupWorkspaceSnapshotVolume(vol, (assertPermitted) =>
       volumeManager.removeVolume(vol, assertPermitted),
-    );
+    ).catch(error => {
+      warnSwallowedError("workspace-snapshots", "remove_volume", error, { volumeName: vol.volumeName });
+    });
     if (outcome === "removed") {
       removed += 1;
     } else {
       liveVolumeSnapshotIds.add(vol.snapshotId.toLowerCase());
       if (outcome === "skipped_active_refs") skippedActive += 1;
       else if (outcome === "skipped_conflict") skippedConflict += 1;
-      else untracked += 1;
+      else if (outcome === "untracked") untracked += 1;
     }
   }
-  const gc = await reapInactiveWorkspaceSnapshotsAndBlobs({ liveVolumeSnapshotIds });
+  const gc = await reapInactiveWorkspaceSnapshotsAndBlobs({ liveVolumeSnapshotIds, targets });
   return { removed, skippedActive, skippedConflict, untracked, ...gc };
 }

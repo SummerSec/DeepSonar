@@ -13,7 +13,6 @@ const RETENTION_GROUPS = [
   { kind: "quality_observation", label: "质量观测记录", keys: ["quality_observations"] },
   { kind: "external_duplicate", label: "其他任务的重复处置记录", keys: ["external_duplicates"] },
   { kind: "external_reference", label: "其他任务的执行或报告引用", keys: ["external_jobs", "external_reports"] },
-  { kind: "workspace_snapshot", label: "工作区快照", keys: ["workspace_snapshots"] },
 ] as const;
 
 export type RetainedKind = typeof RETENTION_GROUPS[number]["kind"];

@@ -196,9 +196,12 @@ if (!testDatabaseUrl) {
           (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_revoked",
         );
 
-        // job1 终态后，v2 归档成功；Canvas 配额超限返回 413
-        await sql`UPDATE job_attempts SET status = 'succeeded', phase = 'terminal' WHERE id = ${attempt1}`;
+        // 即使 Job 已终态，活跃 Attempt 仍阻止释放已撤销版本。
         await sql`UPDATE jobs SET status = 'succeeded' WHERE id = ${job1}`;
+        const protectedGc = await reapInactiveWorkspaceSnapshotsAndBlobs({ retentionHours: 0 });
+        assert.equal(protectedGc.purgedSnapshots, 0);
+        assert.equal((await sql`SELECT job_id FROM job_workspace_snapshots WHERE snapshot_id=${v1.id}`).length, 1);
+        await sql`UPDATE job_attempts SET status = 'succeeded', phase = 'terminal' WHERE id = ${attempt1}`;
         const archivedV2 = await archiveCanvasWorkspaceSnapshot(sql, {
           projectId: projectA,
           canvasId: canvasA,
@@ -404,7 +407,26 @@ if (!testDatabaseUrl) {
         assert.equal(projectEmpty.items.length, 0);
         assert.equal(projectEmpty.has_more, false);
 
-        // Slice 3: 第三层 CAS BlobStore GC —— 仅清理无任何 job 引用的过宽限归档快照与孤儿 blob
+        // 已撤销版本和已归档版本都不占额度；最高版本被物理回收后也不能复用编号。
+        const publish = (limits: { canvasQuotaBytes?: number; maxVersionsPerKind?: number }) => publishWorkspaceSnapshot({
+          projectId: projectA, canvasId: canvasB, origin: "human", actor: "测试",
+          rawArchive: canvasBArchive.archiveBytes, ...limits,
+        });
+        const quota = { canvasQuotaBytes: 2 * canvasBSnap.archive_bytes, maxVersionsPerKind: 2 };
+        const second = await publish(quota);
+        await assert.rejects(() => publish({ canvasQuotaBytes: quota.canvasQuotaBytes }),
+          (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_canvas_quota_exceeded");
+        await assert.rejects(() => publish({ maxVersionsPerKind: quota.maxVersionsPerKind }),
+          (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_version_limit_exceeded");
+        await archiveCanvasWorkspaceSnapshot(sql, { projectId: projectA, canvasId: canvasB, snapshotId: second.id });
+        const third = await publish(quota);
+        assert.equal(third.snapshot_version, 3);
+        await revokeCanvasWorkspaceSnapshot(sql, { projectId: projectA, canvasId: canvasB, snapshotId: third.id, reason: "测试" });
+        const fourth = await publish(quota);
+        assert.equal(fourth.snapshot_version, 4);
+        await archiveCanvasWorkspaceSnapshot(sql, { projectId: projectA, canvasId: canvasB, snapshotId: fourth.id });
+
+        // 超过宽限期、没有活跃引用和残留卷时回收快照与孤儿内容。
         const ephemeralArchive = packFilesToWorkspaceSnapshotArchive(
           [{ path: "ephemeral.txt", bytes: Buffer.from(`gc-target-${randomUUID()}\n`) }],
           workspaceSnapshotLimitsForKind("analysis_context"),
@@ -425,19 +447,19 @@ if (!testDatabaseUrl) {
         const blobStore = blobStoreModule.getSharedAssetBlobStore();
         assert.equal(await blobStore.exists(ephemeralSnap.blob_uri), true);
 
-        // 若受管卷仍在活，GC 跳过对应快照元数据清理（含早先归档的 v2 与刚归档的 ephemeralSnap）
+        // 受管卷未释放时，GC 保留对应快照。
         const skippedGc = await reapInactiveWorkspaceSnapshotsAndBlobs({
           db: sql,
           blobStore,
           retentionHours: 0,
-          liveVolumeSnapshotIds: new Set([v2.id, ephemeralSnap.id]),
+          liveVolumeSnapshotIds: new Set([v1.id, v2.id, ephemeralSnap.id, second.id, third.id, fourth.id]),
         });
         assert.equal(skippedGc.purgedSnapshots, 0);
         const [ephemeralBeforeRelease] = await sql`SELECT id FROM canvas_workspace_snapshots WHERE id = ${ephemeralSnap.id}`;
         assert.ok(ephemeralBeforeRelease);
         assert.equal(await blobStore.exists(ephemeralSnap.blob_uri), true);
 
-        // 卷已释放后，GC 清理无引用的 ephemeralSnap 与孤儿 blob，但保留有历史引用的 v1
+        // 终态挂载不阻塞回收，Job 的冻结快照仍保留。
         const gcResult = await reapInactiveWorkspaceSnapshotsAndBlobs({
           db: sql,
           blobStore,
@@ -446,8 +468,10 @@ if (!testDatabaseUrl) {
         assert.ok(gcResult.purgedSnapshots >= 1);
         assert.ok(gcResult.reclaimedBlobs >= 1);
         assert.equal(await blobStore.exists(ephemeralSnap.blob_uri), false);
-        const [v1StillExists] = await sql`SELECT id FROM canvas_workspace_snapshots WHERE id = ${v1.id}`;
-        assert.ok(v1StillExists, "有历史 Job 引用的快照元数据不得被 GC 物理删除");
+        assert.equal((await sql`SELECT id FROM canvas_workspace_snapshots WHERE id IN (${v1.id}, ${fourth.id})`).length, 0);
+        const [history] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${job1}`;
+        assert.deepEqual(history.agent_snapshot_json.workspace_snapshots, [frozenV1]);
+        assert.equal((await publish(quota)).snapshot_version, 5);
       } finally {
         resetBlobStore?.();
         if (endSql) await endSql();

@@ -7,7 +7,7 @@ test("#2051 硬删除、清空重试与确认前检查声明相同的保留分�
   const response = { content: { "application/json": { schema: { properties: {
     retained: { additionalProperties: { type: "integer", minimum: 1 } },
     retained_kinds: { items: { enum: ["knowledge", "continuation_budget", "device_lease", "quality_observation",
-      "external_duplicate", "external_reference", "workspace_snapshot"] } },
+      "external_duplicate", "external_reference"] } },
     retained_reason: { type: "string" }, next_action: { type: "string" },
   } } } } };
   assert.partialDeepStrictEqual(paths, {

@@ -23,7 +23,7 @@ import {
   packDirectoryToWorkspaceSnapshotArchive,
   type InspectedWorkspaceSnapshotArchive,
 } from "./archive.js";
-import { countActiveWorkspaceSnapshotRefs } from "./lifecycle.js";
+import { countActiveWorkspaceSnapshotRefs, lockWorkspaceSnapshotBlob } from "./lifecycle.js";
 import {
   assertSnapshotAccessAllowed,
   assertWorkspaceSnapshotAllowedForRole,
@@ -225,10 +225,15 @@ async function persistInspectedWorkspaceSnapshot(
       SELECT COALESCE(SUM(b.archive_bytes), 0)::bigint AS bytes
         FROM canvas_workspace_snapshots s
         JOIN workspace_snapshot_blobs b ON b.content_sha256 = s.content_sha256
-       WHERE s.canvas_id = ${input.canvasId}`;
+       WHERE s.canvas_id = ${input.canvasId} AND s.status = 'active'`;
+    // 配额只计活跃版本；已物理清理的版本号由同事务写入的清理审计保留。
     const [kindUsage] = await tx`
-      SELECT COUNT(*)::int AS version_count,
-             COALESCE(MAX(s.snapshot_version), 0)::int AS max_version
+      SELECT COUNT(*) FILTER (WHERE s.status = 'active')::int AS version_count,
+             GREATEST(MAX(s.snapshot_version), 0, (
+               SELECT MAX((after_json->>'snapshot_version')::int) FROM audit_logs
+                WHERE project_id = ${input.projectId} AND action = 'workspace_snapshot.purge_metadata'
+                  AND after_json->>'canvas_id' = ${input.canvasId} AND after_json->>'kind' = ${kind}
+             )) AS max_version
         FROM canvas_workspace_snapshots s
        WHERE s.canvas_id = ${input.canvasId}
          AND s.kind = ${kind}`;
@@ -249,6 +254,7 @@ async function persistInspectedWorkspaceSnapshot(
       );
     }
 
+    await lockWorkspaceSnapshotBlob(tx, inspected.contentSha256);
     if (!(await store.exists(blobUri))) {
       await store.put(blobUri, inspected.archiveBytes, { contentType: "application/gzip" });
     }
