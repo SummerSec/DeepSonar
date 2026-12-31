@@ -25,6 +25,7 @@ import {
   sortModelsWithGroupsFirst,
 } from "./provider-account-helpers";
 import type { ProviderCredential } from "./api";
+import { credentialConnectionProfile, patchCredentialConnection, resolveCredentialBaseUrl } from "./credential-config-settings";
 
 const flow = readFileSync(new URL("./ProviderAccountFlow.tsx", import.meta.url), "utf8");
 const editor = readFileSync(new URL("./CredentialConfigEditor.tsx", import.meta.url), "utf8");
@@ -68,6 +69,34 @@ function sampleCred(overrides: Partial<ProviderCredential> = {}): ProviderCreden
     ...overrides,
   };
 }
+
+test("#2163 Pi 编辑沿用原生地址拼写，保留模型覆盖；扁平配置不创建路由", () => {
+  const baseURL = "http://127.0.0.1/old";
+  const baseUrl = "http://127.0.0.1/new";
+  const headers = { "x-route": "new" };
+  const models = [{ id: "local", headers: { "x-model": "keep" } }];
+  const profile = { baseURL, models, headers: { "x-route": "old" } };
+  const updated = { baseURL: baseUrl, models, headers };
+  const settings = { providers: { local: profile }, headers: { "x-route": "ignored" } };
+  assert.deepEqual(credentialConnectionProfile(settings, "pi")?.profile, profile);
+  assert.deepEqual(patchCredentialConnection({ settings, cli: "pi", baseUrl, headers }), { providers: { local: updated } });
+  assert.equal(resolveCredentialBaseUrl({ settings_config_json: profile }), baseURL);
+  assert.deepEqual(patchCredentialConnection({ settings: profile, cli: "pi", baseUrl, headers }), updated);
+  assert.equal(patchCredentialConnection({ settings: { models }, cli: "pi", baseUrl }), undefined);
+  assert.throws(() => patchCredentialConnection({ settings, cli: "pi", baseUrl: "" }), /填写 Base URL/);
+});
+
+test("#2163 无法唯一选中路由或 YAML 含别名时拒绝简单表单写入", () => {
+  for (const settings of [
+    { providers: { first: {}, second: {} } },
+    { config: "llm-pi-ai: {providers: {local: {}}}\nagent-default-model: {provider: missing}" },
+    { config: "llm-pi-ai: {providers: {local: &profile {}}}\nagent-default-model: *profile" },
+  ]) {
+    const cli = settings.config ? "dsh" : "pi";
+    assert.equal(credentialConnectionProfile(settings, cli), null);
+    assert.throws(() => patchCredentialConnection({ settings, cli, headers: { "x-route": "new" } }), /原生配置/);
+  }
+});
 
 test("#1554 Magpie routing groups sort first and display routing-group labels", () => {
   assert.equal(isMagpieRoutingGroup("group/daily-coding"), true);

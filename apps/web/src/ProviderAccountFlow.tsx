@@ -19,6 +19,7 @@ import {
   type ProbeStatusSummary,
   type ProviderMode,
 } from "./CredentialConfigEditor";
+import { credentialConnectionProfile, patchCredentialConnection } from "./credential-config-settings";
 import { ApiRequestError } from "./login-error";
 import { useOperationFeedback } from "./use-operation-feedback";
 import { FeedbackNotice } from "./FeedbackNotice";
@@ -66,6 +67,7 @@ interface CredentialDraft {
   contextWindowTokens: string;
   reasoning: string;
   customHeadersJson: string;
+  connectionLocked?: boolean;
   projectId: string;
 }
 
@@ -118,9 +120,8 @@ function draftFromCredential(credential: ProviderCredential): CredentialDraft {
   const mode: ModelSelectionMode = meta.model_selection_mode === "allowlist"
     ? "allowlist"
     : "all_discovered";
-  const headers = settings.headers && typeof settings.headers === "object" && !Array.isArray(settings.headers)
-    ? formatJsonObject(settings.headers as Record<string, unknown>)
-    : "";
+  const connection = credentialConnectionProfile(settings, credential.agent_cli);
+  const headers = connection?.profile.headers;
   const contextVal = typeof meta.context_window_tokens === "number"
     ? String(meta.context_window_tokens)
     : typeof settings.context_window_tokens === "number"
@@ -135,7 +136,8 @@ function draftFromCredential(credential: ProviderCredential): CredentialDraft {
     name: credential.name,
     provider,
     secret: "",
-    baseUrl: resolveCredentialBaseUrl(credential),
+    connectionLocked: !connection,
+    baseUrl: resolveCredentialBaseUrl(connection ? credential : { public_metadata_json: meta }),
     defaultModel,
     modelSelectionMode: mode,
     enabledModels: mode === "allowlist" ? enabled : [],
@@ -148,7 +150,8 @@ function draftFromCredential(credential: ProviderCredential): CredentialDraft {
     wireProtocol: typeof meta.wire_protocol === "string" ? meta.wire_protocol : "",
     contextWindowTokens: contextVal,
     reasoning,
-    customHeadersJson: headers,
+    customHeadersJson: headers && typeof headers === "object" && !Array.isArray(headers)
+      ? formatJsonObject(headers as Record<string, unknown>) : "",
     projectId: credential.project_id ?? "",
   };
 }
@@ -162,10 +165,7 @@ function connectionOptions(draft: CredentialDraft) {
   };
 }
 
-function buildPayloadFromDraft(draft: CredentialDraft): {
-  metadata: Record<string, unknown>;
-  settingsConfig: Record<string, unknown>;
-} {
+function buildPayloadFromDraft(draft: CredentialDraft) {
   const baseUrl = normalizeProviderBaseUrl(draft.baseUrl).replace(/\/+$/u, "");
   if (draft.modelSelectionMode === "allowlist" && draft.enabledModels.length === 0) {
     throw new Error("已选择「仅启用已选模型」，请至少选择 1 个模型或路由组。");
@@ -213,8 +213,14 @@ function buildEditPatch(credential: ProviderCredential, draft: CredentialDraft, 
   const initial = draftFromCredential(credential);
   const { metadata, settingsConfig } = buildPayloadFromDraft(draft);
   // 显示时推导的地址、模型和默认选项不是用户填写的覆盖值。地址来源也参与冻结指纹。
+  const baseUrl = normalizeProviderBaseUrl(draft.baseUrl);
+  const addressChanged = baseUrl !== initial.baseUrl;
+  if (!addressChanged) {
+    if (Object.hasOwn(credential.public_metadata_json, "base_url")) metadata.base_url = credential.public_metadata_json.base_url;
+    else delete metadata.base_url;
+  }
   for (const [key, field] of [
-    ["base_url", "baseUrl"], ["default_model", "defaultModel"], ["model_selection_mode", "modelSelectionMode"],
+    ["default_model", "defaultModel"], ["model_selection_mode", "modelSelectionMode"],
     ["context_window_tokens", "contextWindowTokens"], ["reasoning", "reasoning"],
   ] as const) {
     if (draft[field] === initial[field] && !(key in credential.public_metadata_json)) delete metadata[key];
@@ -224,10 +230,14 @@ function buildEditPatch(credential: ProviderCredential, draft: CredentialDraft, 
   if (keys.length !== Object.keys(saved).length || keys.some(key => JSON.stringify(metadata[key]) !== JSON.stringify(saved[key]))) {
     patch.metadata = metadata;
   }
-  if (draft.customHeadersJson !== initial.customHeadersJson) {
-    const settings = { ...credential.settings_config_json };
-    delete settings.headers;
-    patch.settings_config = { ...settings, ...settingsConfig };
+  const headersChanged = draft.customHeadersJson !== initial.customHeadersJson;
+  if (headersChanged || addressChanged) {
+    const settings = patchCredentialConnection({
+      settings: credential.settings_config_json ?? {}, cli: credential.agent_cli,
+      baseUrl: addressChanged ? baseUrl : undefined,
+      headers: headersChanged ? settingsConfig.headers ?? null : undefined,
+    });
+    if (settings) patch.settings_config = settings;
   }
   return patch;
 }
@@ -718,6 +728,7 @@ export function ProviderAccountFlow({
                         providerCatalog={catalog}
                         secret={editDraft.secret}
                         onSecretChange={(secret) => setEditDraft((prev) => ({ ...prev, secret, probeStatus: null }))}
+                        connectionLocked={editDraft.connectionLocked}
                         baseUrl={editDraft.baseUrl}
                         onBaseUrlChange={(baseUrl) => setEditDraft((prev) => ({ ...prev, baseUrl, probeStatus: null }))}
                         defaultModel={editDraft.defaultModel}
