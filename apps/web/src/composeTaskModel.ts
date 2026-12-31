@@ -1,16 +1,12 @@
 import { api, type AuthMe, type DerivedFromFindingSummary, type FindingSummary } from "./api";
+import { FINDING_VERIFY_OPTIONS } from "./finding-verification";
 import { ApiRequestError, type TaskRetryFeedback } from "./login-error";
 
 export const MAX_COMPOSE_SEEDS = 8;
 export const MIN_COMPOSE_CHAIN_SEEDS = 2;
 export const MAX_COMPOSE_CHAIN_SEEDS = MAX_COMPOSE_SEEDS;
 export const COMPOSE_SEED_DISPOSITIONS = new Set(["open", "accepted", "human_reproducing", "confirmed_vuln"]);
-export const COMPOSE_SEED_VERIFY_OPTIONS = [
-  { value: "pending", label: "待验证" },
-  { value: "verifying", label: "验证中" },
-  { value: "needs_human", label: "待人工" },
-  { value: "confirmed", label: "已确认" },
-] as const;
+export const COMPOSE_SEED_VERIFY_OPTIONS = FINDING_VERIFY_OPTIONS;
 
 export function isComposeSeedCandidate(finding: FindingSummary): boolean {
   return COMPOSE_SEED_DISPOSITIONS.has(String(finding.disposition ?? "open"));

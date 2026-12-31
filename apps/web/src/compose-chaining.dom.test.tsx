@@ -4,13 +4,15 @@ import { JSDOM } from "jsdom";
 import { act, createElement, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { api, type AuthMe, type FindingSummary, type Project } from "./api";
+import { api, type AuthMe, type FindingSummary, type Project, type ProjectSettings } from "./api";
 import { AuthProvider } from "./auth";
 import { ConfirmDialogProvider } from "./components/ConfirmDialog";
 import { goalAutopilotApi } from "./components/goal-autopilot/goal-autopilot-api";
 import { ComposeChainToolbar } from "./components/ComposeChainToolbar";
 import { DerivedFromFindingsSection } from "./components/DerivedFromFindingsSection";
 import {
+  COMPOSE_SEED_DISPOSITIONS,
+  COMPOSE_SEED_VERIFY_OPTIONS,
   canLaunchComposeChain,
   composeChainTaskUrl,
   defaultComposeTaskTemplate,
@@ -182,52 +184,125 @@ test("#2099 api.findings 序列化 attention_scope 参数并在省略时不发�
   }
 });
 
-test("#2099 TasksPage 加载 compose/chain 候选种子传 attention_scope=all，保留低于门槛原语预选并可提交", async () => {
+async function waitFor(predicate: () => boolean, label: string, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+  }
+  assert.fail(`等待超时: ${label}`);
+}
+
+test("#2099 TasksPage 加载 compose/chain 候选种子传 attention_scope=all 与 disposition，保留低危原语预选、渲染中文验证态并可提交", async () => {
   const projA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const lowId1 = "f1111111-1111-4111-8111-111111111111";
   const lowId2 = "f2222222-2222-4222-8222-222222222222";
+  const expectedDisposition = [...COMPOSE_SEED_DISPOSITIONS].join(",");
+  assert.deepEqual(
+    COMPOSE_SEED_VERIFY_OPTIONS.map((option) => option.value),
+    ["pending", "verifying", "confirmed", "false_positive", "needs_human", "refuted", "inconclusive"],
+  );
   const lowFindings: FindingSummary[] = [
     {
       id: lowId1,
       canvas_id: "11111111-1111-4111-8111-111111111111",
       project_id: projA,
       job_id: "j1",
+      node_id: null,
       title: "低危原语一：调试头泄露",
       severity: "low",
       category: "info-leak",
       profile: "web",
-      verify_status: "pending",
+      tags_json: [],
+      evidence_refs_json: [],
+      scoring_json: {},
+      location: "GET /debug",
+      summary: null,
+      verify_status: "refuted",
       disposition: "open",
       fingerprint: "fp-1",
       created_at: "2026-12-01T00:00:00Z",
-    } as unknown as FindingSummary,
+    },
     {
       id: lowId2,
       canvas_id: "22222222-2222-4222-8222-222222222222",
       project_id: projA,
       job_id: "j2",
+      node_id: null,
       title: "低危原语二：弱校验接口",
       severity: "low",
       category: "auth",
       profile: "web",
-      verify_status: "pending",
+      tags_json: [],
+      evidence_refs_json: [],
+      scoring_json: {},
+      location: "POST /check",
+      summary: null,
+      verify_status: "false_positive",
       disposition: "open",
       fingerprint: "fp-2",
       created_at: "2026-12-01T00:01:00Z",
-    } as unknown as FindingSummary,
+    },
   ];
   const project: Project = {
     id: projA,
     name: "测试项目",
-    description: null,
-    target_json: {},
-    allow_egress: false,
-    canvas_count: 1,
-    active_job_count: 0,
-    finding_count: 2,
-    archived_at: null,
+    description: "",
+    status: "active",
     created_at: "2026-12-01T00:00:00Z",
-  } as unknown as Project;
+  };
+  const projectSettings: ProjectSettings = {
+    rules: {},
+    effective_rules: {
+      minVerifySeverity: "medium",
+      maxFollowupsPerJob: 0,
+      maxFollowupDepth: 0,
+      maxAutoRetries: 0,
+      maxNoProgressRounds: 0,
+      auditTimeoutSec: 3600,
+      verifyTimeoutSec: 1800,
+      stallSec: 600,
+      jobTokenMaxRequests: 1000,
+      provisionTimeoutSec: 300,
+      shellCommandTimeoutSec: 120,
+      hubEnabled: true,
+      maxHubRounds: 0,
+      maxIntentsPerDecision: 5,
+      allowEgress: false,
+      maxGlobalJobs: null,
+      maxJobsPerProject: null,
+      maxConcurrentJobs: 2,
+      maxConcurrentJobsSource: "global",
+      maxConcurrentProvisioning: null,
+      maxConcurrentByProvider: {},
+      maxConcurrentByAgentCli: {},
+    },
+    finding_protocol: null,
+    effective_finding_protocol: {
+      display_name: "安全审计默认协议",
+      mode: "hybrid",
+      default_profile: "security_finding",
+      allowed_profiles: ["security_finding"],
+      scoring: {
+        default_standard: "CVSS",
+        default_version: "3.1",
+        accepted_versions: ["3.1"],
+        require_scoring_for_profiles: [],
+      },
+      source: "global",
+    },
+    enabled_agent_clis: ["pi"],
+    enabled_credential_ids: [],
+    credential_ids_configured: false,
+    default_agent_cli: null,
+    default_credential_id: null,
+    default_model_ref: null,
+    fallback_model_refs: [],
+    allow_model_catalog_passthrough: false,
+    active_jobs: 0,
+  };
 
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://127.0.0.1" });
   const globals = {
@@ -247,7 +322,13 @@ test("#2099 TasksPage 加载 compose/chain 候选种子传 attention_scope=all�
 
   const findingsCalls: Array<Parameters<typeof api.findings>[0]> = [];
   const createTaskCalls: Array<{ projectId: string; body: Parameters<typeof api.createTask>[1] }> = [];
+  const unexpectedFetches: string[] = [];
   const mocks = [
+    mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      unexpectedFetches.push(url);
+      throw new Error(`未拦截的 fetch 请求: ${url}`);
+    }),
     mock.method(api, "authStatus", async () => ({
       auth_required: false,
       has_users: false,
@@ -255,35 +336,30 @@ test("#2099 TasksPage 加载 compose/chain 候选种子传 attention_scope=all�
       default_admin_credentials_active: false,
       session_ttl_days: 1,
     })),
-    mock.method(api, "authMe", async () => ({
+    mock.method(api, "authMe", async (): Promise<AuthMe> => ({
       auth_required: false,
       authenticated: true,
       actor: { type: "user", name: "tester", scopes: ["tasks:write", "findings:read"], project_id: null, role: "admin" },
       user: null,
-    } as unknown as AuthMe)),
-    mock.method(api, "projects", async () => [project]),
-    mock.method(api, "canvases", async () => []),
-    mock.method(api, "settings", async () => ({
-      effective_finding_protocol: {
-        id: "security_default",
-        display_name: "安全审计默认协议",
-        mode: "hybrid",
-        default_profile: "security_finding",
-        allowed_profiles: ["security_finding"],
-        scoring: { default_standard: "CVSS", default_version: "3.1", accepted_versions: ["3.1"] },
-        source: "platform",
-      },
-      effective_min_verify_severity: "medium",
     })),
+    mock.method(api, "projects", async () => [project]),
+    mock.method(api, "project", async () => project),
+    mock.method(api, "canvases", async () => []),
+    mock.method(api, "settings", async () => projectSettings),
     mock.method(api, "projectSharedAssets", async () => ({ items: [], next_cursor: null, has_more: false })),
     mock.method(api, "findings", async (opts?: Parameters<typeof api.findings>[0]) => {
       findingsCalls.push(opts);
-      // 模拟后端 minVerifySeverity="medium"：未显式传 attention_scope="all" 时滤掉全部低危原语
-      return opts?.attention_scope === "all" ? lowFindings : [];
+      // 模拟后端 minVerifySeverity="medium" 与 disposition 窗口过滤
+      return opts?.attention_scope === "all" && opts.disposition === expectedDisposition
+        ? lowFindings
+        : [];
     }),
     mock.method(api, "createTask", async (projectId: string, body: Parameters<typeof api.createTask>[1]) => {
       createTaskCalls.push({ projectId, body });
-      return { canvas_id: "33333333-3333-4333-8333-333333333333", job_id: "j-new" };
+      return {
+        canvas_id: "33333333-3333-4333-8333-333333333333",
+        job: { id: "j-new", status: "pending" },
+      };
     }),
     mock.method(goalAutopilotApi, "get", async (projectId: string) => ({
       project_id: projectId,
@@ -316,7 +392,6 @@ test("#2099 TasksPage 加载 compose/chain 候选种子传 attention_scope=all�
 
   const container = dom.window.document.getElementById("root")!;
   const root = createRoot(container);
-  const flashMessages: string[] = [];
   try {
     const { TasksPage } = await import("./pages/TasksPage");
     await act(async () => {
@@ -335,10 +410,7 @@ test("#2099 TasksPage 加载 compose/chain 候选种子传 attention_scope=all�
                 null,
                 createElement(Route, {
                   path: "/projects/:projectId/tasks",
-                  element: createElement(TasksPage, {
-                    projects: [project],
-                    flash: (message: string) => { flashMessages.push(message); },
-                  }),
+                  element: createElement(TasksPage),
                 }),
                 createElement(Route, {
                   path: "/projects/:projectId/tasks/:canvasId",
@@ -349,30 +421,39 @@ test("#2099 TasksPage 加载 compose/chain 候选种子传 attention_scope=all�
           ),
         ),
       );
-      await new Promise((resolve) => setTimeout(resolve, 20));
     });
 
+    await waitFor(
+      () => container.querySelectorAll('.ds-seed-row input[type="checkbox"]:checked').length === 2,
+      "两条低于门槛的低危原语保持预选状态",
+    );
+
+    assert.deepEqual(unexpectedFetches, [], "测试期间不得产生未拦截的 fetch 请求");
     assert.equal(findingsCalls.length >= 1, true, "TasksPage 必须发起 api.findings 加载候选种子");
-    assert.deepEqual(findingsCalls[0], { project_id: projA, attention_scope: "all" });
+    assert.deepEqual(findingsCalls[0], {
+      project_id: projA,
+      attention_scope: "all",
+      disposition: expectedDisposition,
+    });
 
     const text = container.textContent ?? "";
     assert.match(text, /低危原语一：调试头泄露/);
     assert.match(text, /低危原语二：弱校验接口/);
-    const checkedBoxes = container.querySelectorAll('.ds-seed-row input[type="checkbox"]:checked');
-    assert.equal(checkedBoxes.length, 2, "两条低于门槛的低危原语必须保持预选状态");
+    assert.match(text, /已反驳/);
+    assert.match(text, /已排除/);
+    assert.doesNotMatch(text, /\b(refuted|false_positive|inconclusive)\b/);
 
-    const seedCheckbox = checkedBoxes[0]!;
-    const form = seedCheckbox.closest("form");
+    const checkedBoxes = container.querySelectorAll('.ds-seed-row input[type="checkbox"]:checked');
+    const form = checkedBoxes[0]!.closest("form");
     assert.ok(form, "应渲染创建任务表单");
     const submitBtn = form.querySelector<HTMLButtonElement>('button[type="submit"]');
     assert.ok(submitBtn, "应渲染创建任务提交按钮");
-    assert.equal(submitBtn.disabled, false, `提交按钮不应被禁用 (flash=${JSON.stringify(flashMessages)})`);
+    assert.equal(submitBtn.disabled, false, "提交按钮不应被禁用");
     await act(async () => {
       submitBtn.click();
-      await new Promise((resolve) => setTimeout(resolve, 20));
     });
+    await waitFor(() => createTaskCalls.length === 1, "提交 compose 任务");
 
-    assert.equal(createTaskCalls.length, 1, `应成功提交 compose 任务 (flash=${JSON.stringify(flashMessages)})`);
     assert.equal(createTaskCalls[0]!.projectId, projA);
     assert.equal(createTaskCalls[0]!.body.kind, "compose");
     assert.deepEqual(createTaskCalls[0]!.body.seed_finding_ids, [lowId1, lowId2]);
