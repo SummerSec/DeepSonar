@@ -10,7 +10,7 @@ test("#1236 只有设备租约历史时给专门的码与引导，不复读知�
   assert.equal(verdict.reason, "device_history");
   assert.deepEqual(verdict.kinds, ["device_lease"]);
   const guidance = retryRetentionGuidance(verdict);
-  assert.match(guidance.error, /设备使用记录仍引用它的旧 Job/u);
+  assert.match(guidance.error, /需要保留设备使用记录/u);
   assert.match(guidance.next_action, /任务本来支持继续时/u);
   assert.match(guidance.next_action, /另建新任务/u);
   assert.doesNotMatch(guidance.next_action, /治理\/审计记录/u);

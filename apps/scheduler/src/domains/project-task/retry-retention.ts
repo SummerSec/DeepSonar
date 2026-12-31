@@ -6,18 +6,18 @@
  * 「被知识/治理记录挡住」必须能被调用方区分开，并用不同的错误码与引导返回。
  */
 
-const CONTINUATION_KEYS = ["continuation_budget_chain"] as const;
-
-const KNOWLEDGE_KEYS = [
-  "work",
-  "versions",
-  "proposals",
-  "assignments",
-  "evaluations",
-  "receipts",
+const RETENTION_GROUPS = [
+  { kind: "knowledge", label: "知识治理记录", keys: ["work", "versions", "proposals", "assignments", "evaluations", "receipts"] },
+  { kind: "continuation_budget", label: "续做预算记录", keys: ["continuation_budget_chain"] },
+  { kind: "device_lease", label: "设备使用历史", keys: ["device_leases"] },
+  { kind: "quality_observation", label: "质量观测记录", keys: ["quality_observations"] },
+  { kind: "external_duplicate", label: "其他任务的重复处置记录", keys: ["external_duplicates"] },
+  { kind: "external_reference", label: "其他任务的执行或报告引用", keys: ["external_jobs", "external_reports"] },
+  { kind: "workspace_snapshot", label: "工作区快照", keys: ["workspace_snapshots"] },
 ] as const;
 
-export type RetainedKind = "knowledge" | "continuation_budget" | "device_lease";
+export type RetainedKind = typeof RETENTION_GROUPS[number]["kind"];
+export const retainedKinds = RETENTION_GROUPS.map(group => group.kind);
 
 export type RetryRetentionVerdict =
   | { blocked: false; retained: Record<string, number> }
@@ -29,10 +29,7 @@ export type RetryRetentionVerdict =
  * 而是设备使用记录必须原样保留，因此要么保留该任务继续，要么另建任务。
  */
 export function classifyRetryRetention(retained: Record<string, number>): RetryRetentionVerdict {
-  const kinds: RetainedKind[] = [];
-  if (KNOWLEDGE_KEYS.some((key) => Number(retained[key] ?? 0) > 0)) kinds.push("knowledge");
-  if (CONTINUATION_KEYS.some((key) => Number(retained[key] ?? 0) > 0)) kinds.push("continuation_budget");
-  if (Number(retained.device_leases ?? 0) > 0) kinds.push("device_lease");
+  const kinds = RETENTION_GROUPS.filter(group => group.keys.some(key => retained[key] > 0)).map(group => group.kind);
   if (kinds.length === 0) return { blocked: false, retained };
   return {
     blocked: true,
@@ -46,16 +43,19 @@ export function classifyRetryRetention(retained: Record<string, number>): RetryR
 }
 
 /** 面向用户的引导；设备历史与知识记录的可行动作不同，不能复读同一句话。 */
-export function retryRetentionGuidance(verdict: Extract<RetryRetentionVerdict, { blocked: true }>): { error: string; next_action: string } {
+export function retryRetentionGuidance(verdict: Extract<RetryRetentionVerdict, { blocked: true }>, action: "delete" | "retry" = "retry"): { error: string; next_action: string } {
+  const labels = RETENTION_GROUPS.filter(group => verdict.kinds.includes(group.kind)).map(group => group.label).join("、");
+  if (action === "delete") {
+    return { error: `该任务需要保留${labels}，无法永久删除。`, next_action: "请保留原任务，或将任务归档。" };
+  }
   if (verdict.reason === "device_history") {
     return {
-      error: "该任务的设备使用记录仍引用它的旧 Job，清空重试会删除该 Job",
-      next_action: "设备使用记录必须保留：请保留此任务不动，任务本来支持继续时可用「继续此任务」；"
-        + "如确需从零开始，请另建新任务。",
+      error: "该任务需要保留设备使用记录，无法清空重试。",
+      next_action: "任务本来支持继续时可用「继续此任务」；如需从零开始，请通过「下达任务」另建新任务。",
     };
   }
   return {
-    error: "task records must be retained",
-    next_action: "该任务留下了不可删除的治理/审计记录；重试会清空运行数据，因此请先确认这些记录的去向。",
+    error: `该任务需要保留${labels}，无法清空重试。`,
+    next_action: "请保留原任务，通过「下达任务」按原目标新建任务。",
   };
 }

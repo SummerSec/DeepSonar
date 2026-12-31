@@ -26,7 +26,9 @@
 
 **画布归属（#2063）**：`jobs` 的 `(project_id, canvas_id)` 和 `(project_id, finding_id)` 分别引用同项目画布和 Finding。两项引用都可为空。节点和边必须引用已有画布。节点的 `job_id` 可为空，非空时必须引用同画布 Job。边的两个端点必须都在该画布。PostgreSQL 用复合外键拒绝越界插入和更新（`23503`）。
 
-移动节点或边时，`BEFORE UPDATE` 在外键检查前按 ID 顺序锁定新旧画布（`FOR NO KEY UPDATE NOWAIT`），锁冲突返回 `55P03`。硬删除和清空重跑先锁画布，在同一事务中先删边再删节点，先解除指向待删 Finding 的引用，再删 Finding 和来源 Job。同项目其他画布引用该 Finding 的 Job 只清空 `finding_id`。只有硬删除会删除画布。
+移动节点或边时，`BEFORE UPDATE` 在外键检查前按 ID 顺序锁定新旧画布（`FOR NO KEY UPDATE NOWAIT`），锁冲突返回 `55P03`。硬删除和清空重跑按调度锁、画布、预算根、成员 Job、Finding 的顺序加锁（#2051）。在保留检查前，对待删 Job 和 Finding 加 `FOR UPDATE`，等待并发外键写入持有的 `KEY SHARE` 锁释放，再用下一条语句读取已提交的引用。质量观测只追加，不删除；清理范围外的 `duplicate_of` 与人工处置原样保留。两端都在清理范围内的重复处置可随同一条 `DELETE FROM findings` 一起删除。
+
+检查通过后，同一事务先删边再删节点，解除 `jobs.finding_id` 引用，再删 Finding 和来源 Job。同项目其他画布引用该 Finding 的 Job 只清空 `finding_id`。硬删除还要删除画布，因此任何状态的工作区快照或挂载引用都阻止硬删除。重跑保留画布、快照版本与 Blob，旧 Job 的挂载引用随 Job 级联删除，快照回收仍由工作区生命周期管理。
 
 | 实体/表组 | 作用 | 关键关系或约束 |
 | --- | --- | --- |

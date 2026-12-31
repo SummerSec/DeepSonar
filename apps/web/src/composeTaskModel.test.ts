@@ -79,8 +79,8 @@ test("compose retry errors turn stale seeds into an actionable next step", () =>
 
 test("retry POST keeps all retention details and displays each retained category", async context => {
   const body = { error: "task records must be retained", error_code: "TASK_DELETE_KNOWLEDGE_RETAINED",
-    retained: { device_leases: 1, receipts: 2, continuation_budget_chain: 1 },
-    retained_kinds: ["knowledge", "continuation_budget", "device_lease"], retained_reason: "governance_records",
+    retained: { device_leases: 1, receipts: 2, continuation_budget_chain: 1, quality_observations: 2, external_duplicates: 1 },
+    retained_kinds: ["knowledge", "continuation_budget", "device_lease", "quality_observation", "external_duplicate"], retained_reason: "governance_records",
     next_action: "请保留原任务，在任务工作台通过「下达任务」新建任务。" };
   context.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify(body), {
     status: 409, headers: { "content-type": "application/json" },
@@ -91,7 +91,7 @@ test("retry POST keeps all retention details and displays each retained category
     assert.deepEqual(error.retryFeedback.retained, body.retained);
     assert.deepEqual(error.retryFeedback.retained_kinds, body.retained_kinds);
     const message = composeRetryErrorMessage(error);
-    for (const text of ["设备使用历史", "知识治理记录", "续做预算记录", body.next_action]) assert.ok(message.includes(text));
+    for (const text of ["设备使用历史", "知识治理记录", "续做预算记录", "质量观测记录", "其他任务的重复处置记录", body.next_action]) assert.ok(message.includes(text));
     assert.doesNotMatch(message, /POST \/tasks|TASK_DELETE_KNOWLEDGE_RETAINED|task records/);
     return true;
   });
