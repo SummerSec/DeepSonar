@@ -452,3 +452,25 @@ test("new discovery tools are part of the default platform tool set", () => {
 test("builtin packs do not impose an implicit token allowance", () => {
   for (const pack of BUILTIN_CAPABILITY_PACKS) assert.equal(pack.manifest.budget.max_tokens, undefined);
 });
+
+test("#2065 capability discovery excludes language-server.clangd and returns RepairFeedback on describe", () => {
+  const catalog = buildCapabilityCatalog({});
+  const listedIds = listCapabilities(catalog, {}).capabilities.map((item) => item.id);
+  assert.equal(listedIds.includes("language-server.clangd"), false);
+  assert.equal(listedIds.some((id) => id.startsWith("language-server.")), false);
+
+  const searchIds = searchCapabilities(catalog, { query: "clangd" }).capabilities.map((item) => item.id);
+  assert.equal(searchIds.includes("language-server.clangd"), false);
+
+  // 拒绝 -> 反馈 -> 修正 -> 接受
+  const missing = describeCapability(catalog, { id: "language-server.clangd" });
+  assert.equal(missing.capability, null);
+  assert.equal(missing.repair.length, 1);
+  assert.equal(RepairFeedback.safeParse(missing.repair[0]).success, true);
+  assert.equal(missing.repair[0]?.category, "model_correctable");
+  assert.equal(missing.repair[0]?.code, "CAPABILITY_NOT_FOUND");
+
+  const recovered = describeCapability(catalog, { id: "repository.static_audit" });
+  assert.equal(recovered.capability?.id, "repository.static_audit");
+  assert.equal(recovered.repair.length, 0);
+});

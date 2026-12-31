@@ -12,7 +12,6 @@ import {
   type FrozenCliCapabilityPack,
   type FrozenMaterializationPack,
   type FrozenProviderModelSnapshot,
-  type FrozenLanguageServerCapability,
   type PlatformToolConfig,
   type ReasoningValue,
 } from "@deepsonar/shared-types";
@@ -35,10 +34,6 @@ import {
 } from "../../provider-settings.js";
 import { isOfficialRuntimeImageKey, resolveRuntimeImageForJob } from "../../runtime-images.js";
 import { freezeTaskCapabilityPack } from "../capability-pack/index.js";
-import {
-  findLanguageServerCapability,
-  freezeLanguageServerCapability,
-} from "../language-server-capability/index.js";
 import {
   admitCliCapabilities,
 } from "../cli-capability/index.js";
@@ -330,7 +325,7 @@ async function resolveAgentSnapshotForJobUnchecked(
   db: RoleRuntimeSnapshotTransaction,
   projectId: string,
   jobType: string,
-  options?: { existingCredentialId?: string | null; existingJobId?: string | null; runtimeImageKey?: string | null; agentCli?: string | null; provider?: string | null; modelRef?: string | null; modelRequirements?: Record<string, unknown> | null; runtimeProfile?: import("@deepsonar/shared-types").RuntimeProfileOverridePayload | null; taskPromptOverride?: string | null; roleDefinition?: import("@deepsonar/shared-types").HubRoleDefinitionPayload | null; baseRoleName?: string | null; languageServerCapabilityId?: string | null; cliCapabilityIds?: readonly string[] | null; piExtensionIds?: readonly string[] | null },
+  options?: { existingCredentialId?: string | null; existingJobId?: string | null; runtimeImageKey?: string | null; agentCli?: string | null; provider?: string | null; modelRef?: string | null; modelRequirements?: Record<string, unknown> | null; runtimeProfile?: import("@deepsonar/shared-types").RuntimeProfileOverridePayload | null; taskPromptOverride?: string | null; roleDefinition?: import("@deepsonar/shared-types").HubRoleDefinitionPayload | null; baseRoleName?: string | null; cliCapabilityIds?: readonly string[] | null; piExtensionIds?: readonly string[] | null },
 ): Promise<RoleRuntimeSnapshotResult> {
   const roleName = roleNameForJobType(jobType);
   const [role] = (await db`SELECT id, name, description, kind, builtin, ui_color, project_id
@@ -656,23 +651,6 @@ async function resolveAgentSnapshotForJobUnchecked(
 
   const agent_runtime_launch = buildAgentRuntimeLaunchSpecification(runtime_profile, runtimeImage.image_key);
 
-  let language_server: FrozenLanguageServerCapability | undefined;
-  const requestedLs = typeof options?.languageServerCapabilityId === "string"
-    ? options.languageServerCapabilityId.trim()
-    : "";
-  if (requestedLs) {
-    const module = findLanguageServerCapability(requestedLs);
-    if (!module) {
-      throw new Error(`language-server capability is not registered: ${requestedLs}`);
-    }
-    if (!module.compatible_images.includes(runtimeImage.image_key)) {
-      throw new Error(
-        `language-server capability ${requestedLs} is incompatible with image ${runtimeImage.image_key}`,
-      );
-    }
-    language_server = freezeLanguageServerCapability({ module, imageKey: runtimeImage.image_key });
-  }
-
   let cli_capabilities: FrozenCliCapability[] | undefined;
   let cli_capability_pack: FrozenCliCapabilityPack | undefined;
   const requestedCliIds = Array.isArray(options?.cliCapabilityIds)
@@ -775,7 +753,6 @@ async function resolveAgentSnapshotForJobUnchecked(
     }),
     runtime_profile,
     agent_runtime_launch,
-    ...(language_server ? { language_server } : {}),
     ...(cli_capabilities ? { cli_capabilities, cli_capability_pack } : {}),
     component_materialization_pack,
     ...(provider_model ? { provider_model } : {}),
@@ -818,7 +795,7 @@ export async function resolveAgentSnapshotForJob(
   db: RoleRuntimeSnapshotTransaction = DEFAULT_SNAPSHOT_DB,
   projectId: string,
   jobType: string,
-  options?: { existingCredentialId?: string | null; existingJobId?: string | null; runtimeImageKey?: string | null; agentCli?: string | null; provider?: string | null; modelRef?: string | null; modelRequirements?: Record<string, unknown> | null; runtimeProfile?: import("@deepsonar/shared-types").RuntimeProfileOverridePayload | null; taskPromptOverride?: string | null; roleDefinition?: import("@deepsonar/shared-types").HubRoleDefinitionPayload | null; baseRoleName?: string | null; languageServerCapabilityId?: string | null; cliCapabilityIds?: readonly string[] | null; piExtensionIds?: readonly string[] | null },
+  options?: { existingCredentialId?: string | null; existingJobId?: string | null; runtimeImageKey?: string | null; agentCli?: string | null; provider?: string | null; modelRef?: string | null; modelRequirements?: Record<string, unknown> | null; runtimeProfile?: import("@deepsonar/shared-types").RuntimeProfileOverridePayload | null; taskPromptOverride?: string | null; roleDefinition?: import("@deepsonar/shared-types").HubRoleDefinitionPayload | null; baseRoleName?: string | null; cliCapabilityIds?: readonly string[] | null; piExtensionIds?: readonly string[] | null },
 ): Promise<RoleRuntimeSnapshotResult> {
   try {
     return await resolveAgentSnapshotForJobUnchecked(db, projectId, jobType, options);

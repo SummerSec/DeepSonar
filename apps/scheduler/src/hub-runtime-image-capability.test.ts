@@ -33,7 +33,9 @@ test("Hub catalog capability fields cover official specialty keys Hub must match
   assert.match(hubRuntimeImageCapability("deepsonar-reverse").selection_hints.join(" "), /REA|Ghidra|deepsonar-reverse/);
   assert.ok(hubRuntimeImageCapability("deepsonar-reverse").capabilities.includes("binary.rea.cli"));
   assert.match(hubRuntimeImageCapability("deepsonar-chrome-test").selection_hints.join(" "), /CDP|Chromium/);
-  assert.ok(hubRuntimeImageCapability("deepsonar-chrome-audit").capabilities.includes("language-server.clangd"));
+  const chromeAudit = hubRuntimeImageCapability("deepsonar-chrome-audit");
+  assert.equal(chromeAudit.capabilities.includes("language-server.clangd"), false);
+  assert.equal(chromeAudit.selection_hints.some((hint) => hint.includes("language-server.clangd")), false);
 });
 
 test("unknown image keys still expose fail-closed capability boundaries for Hub", () => {

@@ -3,7 +3,6 @@ import type { RuntimeImageSnapshot } from "../../runtime-images.js";
 import type { MissingModule } from "../../skill-sources.js";
 import type { FrozenCapabilityPack } from "../capability-pack/catalog.js";
 import type { FrozenAgentRuntimeProfile,
-  FrozenLanguageServerCapability,
   FrozenCliCapability,
   FrozenCliCapabilityPack,
   FrozenMaterializationPack,
@@ -63,8 +62,6 @@ export interface RoleRuntimeSnapshotResult {
   module_content_hash: string;
   /** Frozen Capability Pack envelope for this Job; selectors/digest do not follow later source sync. */
   capability_pack?: FrozenCapabilityPack;
-  /** Frozen language-server capability selected for this Job (#604); absent when Hub did not admit one. */
-  language_server?: FrozenLanguageServerCapability;
   /** Frozen CLI capabilities selected for this Job (#611); absent when Hub did not propose any. */
   cli_capabilities?: FrozenCliCapability[];
   /** Pack fingerprint over the selected CLI capability set (#611). */
@@ -157,8 +154,6 @@ export interface RoleRuntimeSnapshotApplication {
       /** Capability requirements rechecked before the Job snapshot is frozen. */
       modelRequirements?: Record<string, unknown> | null;
       runtimeProfile?: RuntimeProfileOverridePayload | null;
-      /** Hub 提案的 language-server capability id（#604）；省略则不冻结。 */
-      languageServerCapabilityId?: string | null;
       /** Hub 提案的通用 CLI 能力 id 列表（#611）；省略则不冻结。 */
       cliCapabilityIds?: readonly string[] | null;
       /** Hub 提案的已注册 Pi 扩展 id（#690）；仅能力组合，不来自 RoleConfig.pi_extensions。 */

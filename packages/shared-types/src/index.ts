@@ -62,20 +62,6 @@ import {
 } from "./capability-pack.js";
 
 export {
-  LANGUAGE_SERVER_CAPABILITY_SCHEMA,
-  LANGUAGE_SERVER_OPERATIONS,
-  LANGUAGE_SERVER_UNAVAILABLE_CODE,
-  LanguageServerCapabilityId,
-  LanguageServerCapabilityManifest,
-  LanguageServerLimits,
-  LanguageServerOperation,
-  LanguageServerUnavailableReason,
-  LanguageServerFileRange,
-  LanguageServerQueryResult,
-  FrozenLanguageServerCapability,
-} from "./language-server-capability.js";
-export type { LanguageServerOperation as LanguageServerOperationName } from "./language-server-capability.js";
-export {
   CLI_CAPABILITY_SCHEMA,
   CLI_UNAVAILABLE_CODE,
   CliCapabilityId,
@@ -1539,14 +1525,6 @@ export const HubIntentPayload = z
       allow_unverified: z.boolean().optional(),
       allow_passthrough: z.boolean().optional(),
     }).strict().optional(),
-    // Hub 可选提案语言服务器能力：只能来自 list_capabilities / describe_capability
-    // 返回的已登记 id（首期 language-server.clangd）。省略则不冻结 language_server。
-    language_server_capability_id: z
-      .string()
-      .min(3)
-      .max(160)
-      .regex(/^[a-z][a-z0-9_.-]*$/)
-      .optional(),
     // Hub 可选提案通用 CLI 能力集合：只能来自 list_capabilities / describe_capability
     // 返回的已登记 id（#611 phase 1）。省略则不冻结 cli_capabilities。
     cli_capability_ids: z

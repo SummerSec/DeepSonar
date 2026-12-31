@@ -77,7 +77,6 @@ export const DOCS_ONLY_PATHS = Object.freeze([
   "docs/HUMAN_CONTINUATION.md",
   "docs/INTEGRATION_POOL_TEARDOWN.md",
   "docs/ISSUE_752_TRIAL.md",
-  "docs/LANGUAGE_SERVER_CAPABILITIES.md",
   "docs/MODEL_GATEWAY_TRANSPARENCY.md",
   "docs/ONE_CLICK_DEPLOYMENT.md",
   "docs/OPENSANDBOX_1_2_UPGRADE.md",

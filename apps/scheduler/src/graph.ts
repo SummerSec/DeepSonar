@@ -910,8 +910,6 @@ export interface HubIntent {
   model_ref?: string;
   /** Hub 模型能力要求；Scheduler 在冻结前重新校验。 */
   model_requirements?: Record<string, unknown>;
-  /** Hub 提案的 language-server capability id（如 language-server.clangd）；省略则不绑定 LSP。 */
-  language_server_capability_id?: string;
   /** Hub 提案的通用 CLI 能力 id 列表（#611）；省略则不冻结 cli_capabilities。 */
   cli_capability_ids?: string[];
   /** Hub 提案的已注册 Pi 扩展 id 列表（#690）；省略则不冻结 pi_extensions。 */

@@ -1891,7 +1891,6 @@ export async function resolveAgentSnapshotForJob(
     taskPromptOverride?: string | null;
     roleDefinition?: import("@deepsonar/shared-types").HubRoleDefinitionPayload | null;
     baseRoleName?: string | null;
-    languageServerCapabilityId?: string | null;
     cliCapabilityIds?: readonly string[] | null;
     piExtensionIds?: readonly string[] | null;
     sharedAssetInputs?: ReadonlyArray<{ version_id: string; content_sha256: string; source?: "explicit_user_input" | "contract_required" }>;

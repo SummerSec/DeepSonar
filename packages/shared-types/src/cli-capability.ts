@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-/** Governed general CLI capability modules (#611). Distinct from Capability Pack skill envelopes and language-server modules. */
+/** Governed general CLI capability modules (#611). Distinct from Capability Pack skill envelopes. */
 export const CLI_CAPABILITY_SCHEMA = "deepsonar.cli-capability/v1" as const;
 
 export const CliCapabilityId = z

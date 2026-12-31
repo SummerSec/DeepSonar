@@ -1,7 +1,7 @@
 # 05 构建块与所有权
 
 > 状态：**as-built**（#741）。列出四个应用、三个共享包和 Scheduler 域的责任边界及依赖方向；领域状态机由专题文档维护。
-> 同步日期：2026-12-16
+> 同步日期：2026-12-31
 
 构建块按照“入口组装、领域负责规则、基础设施负责外部效果”分层。所有权以目录、注册入口和运行时依赖为事实；完整 bounded-context 说明见 [ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -58,7 +58,6 @@ flowchart LR
 | `job-attempt` | Attempt、phase、effect pending/settlement、replay 和资源清理 | → dispatcher、sandbox、audit |
 | `job-control` | 取消、恢复、重跑、人工路径等管理动作 | → job-lifecycle、job-attempt、canvas |
 | `job-lifecycle` | Job 状态策略、claim/failure/timeout/orphan/reconcile | → attempt、dispatcher、hub |
-| `language-server-capability` | 语言服务能力目录和准入描述 | → capability-pack、platform-api |
 | `plan-protocol` | 用户 objective/路线 CAS、Plan v2/Result、lifetime 预算、依赖/实际输出及完成判据 | → platform-api、event-ingestion、hub-orchestration、job-control、canvas；复用既有 Intent materializer |
 | `platform-api` | Job-scoped Control operation registry、token、动态接口和反馈 | → 所有允许 Agent 提案的域 |
 | `platform-claims` | 平台级暂停/恢复等 claim | → dispatcher、settings、audit |
