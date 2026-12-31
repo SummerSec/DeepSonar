@@ -7,8 +7,8 @@
  *   1. `AGENTS.md` / `DESIGN.md` / `docs/**` / `skills/**` 里的当前 schema 版本 == `SCHEMA_VERSION`；
  *   2. as-built 文档里引用的 `pnpm <script>` 都存在于根 `package.json`；
  *   3. 文档里的相对链接与图片都有目标文件；
- *   4. 已删机制（`project_managed` / `image_strategy` / `role_runtime_images` / `项目镜像策略`）
- *      只允许出现在已声明「解释移除」的文档里；
+ *   4. 已删机制（按词条独立白名单，含 `image_strategy` / `role_runtime_images` / `language-server.clangd` / `research.hypothesis_loop`）
+ *      不得回流到未豁免文档；
  *   5. `docs/architecture/**`（#741）文首标注状态与同步日期，必需视图与 ADR 齐全；
  *   6. 需求定义唯一，追溯矩阵完整，架构文档引用的需求 ID 存在；
  *   7. 开发 Skill 可发现，CLAUDE 保持为 AGENTS 的 Git 符号链接。
@@ -71,26 +71,45 @@ const HISTORICAL_DOCS = new Set([
   "docs/RELEASE_READINESS_POST_v0.4.4.md",
 ]);
 
-/**
- * 允许出现已删机制字面量的文档：它们都在解释「该机制已删除 / 已被清扫 / 已被收敛」。
- * 其它文件命中即失败——确需在别处解释已删机制时，把文件加进本清单，并在 PR 里说明原因。
- */
-const DEAD_TOKEN_DOCS = new Set([
+interface DeadTokenRule {
+  readonly token: string;
+  readonly allowedDocs: ReadonlySet<string>;
+}
+
+const LEGACY_IMAGE_STRATEGY_EXPLANATION_DOCS: ReadonlySet<string> = new Set([
   "DESIGN.md",
-  "CHANGELOG.md",
-  "docs/README.md",
-  "docs/ONE_CLICK_DEPLOYMENT.md",
-  "docs/RUNTIME_ROLE_IMAGE_MATRIX.md",
 ]);
 
-const DEAD_TOKENS = [
-  "project_managed",
-  "image_strategy",
-  "role_runtime_images",
-  "项目镜像策略",
-  "language-server.clangd",
-  "research.hypothesis_loop",
+const NO_ALLOWED_DOCS: ReadonlySet<string> = new Set();
+
+/**
+ * 已删机制字面量按词条各自绑定允许解释的文档集合，避免旧词条的历史解释文档豁免新删机制。
+ * 其它文件命中即失败——确需在某篇文档解释「已移除」时，仅把该文件加进对应词条的 allowedDocs，并在 PR 中说明原因。
+ */
+const DEAD_TOKEN_RULES: readonly DeadTokenRule[] = [
+  { token: "project_managed", allowedDocs: NO_ALLOWED_DOCS },
+  { token: "image_strategy", allowedDocs: LEGACY_IMAGE_STRATEGY_EXPLANATION_DOCS },
+  { token: "role_runtime_images", allowedDocs: LEGACY_IMAGE_STRATEGY_EXPLANATION_DOCS },
+  { token: "项目镜像策略", allowedDocs: NO_ALLOWED_DOCS },
+  { token: "language-server.clangd", allowedDocs: NO_ALLOWED_DOCS },
+  { token: "research.hypothesis_loop", allowedDocs: NO_ALLOWED_DOCS },
 ];
+
+function findDeadTokenOffenders(
+  documents: readonly { readonly file: string; readonly body: string }[],
+  rules: readonly DeadTokenRule[] = DEAD_TOKEN_RULES,
+): string[] {
+  const offenders: string[] = [];
+  for (const { file, body } of documents) {
+    const plain = stripFences(body);
+    for (const rule of rules) {
+      if (!plain.includes(rule.token)) continue;
+      if (rule.allowedDocs.has(file)) continue;
+      offenders.push(`${file}: ${rule.token}`);
+    }
+  }
+  return [...new Set(offenders)].sort();
+}
 
 /** `pnpm` 后面不是脚本名的常见写法。 */
 const NON_SCRIPT_TOKENS = new Set(["install", "exec", "dlx", "add", "run", "workspace"]);
@@ -396,20 +415,41 @@ test("文档不得写缺少核对基线的「本 PR 基线默认 N / 当前默�
   );
 });
 
-test("#696 已删机制只出现在解释性文档里", () => {
-  const offenders: string[] = [];
-  for (const file of docFiles()) {
-    const body = stripFences(read(file));
-    for (const token of DEAD_TOKENS) {
-      if (!body.includes(token)) continue;
-      if (DEAD_TOKEN_DOCS.has(file)) continue;
-      offenders.push(`${file}: ${token}`);
-    }
-  }
+test("#2065/#2070 已删机制按词条独立白名单守卫，历史解释文档不得豁免新删词条", () => {
   assert.deepEqual(
-    [...new Set(offenders)].sort(),
+    findDeadTokenOffenders([
+      { file: "DESIGN.md", body: "自由组合（已移除 `image_strategy` / `role_runtime_images`）。" },
+      { file: "docs/README.md", body: "```md\nlanguage-server.clangd\nresearch.hypothesis_loop\n```" },
+    ]),
     [],
-    "已删机制出现在未声明的文档里；确需解释该机制时把文件加进本套件的 DEAD_TOKEN_DOCS，否则请改写为当前 as-built 说法",
+  );
+
+  assert.deepEqual(
+    findDeadTokenOffenders([
+      { file: "DESIGN.md", body: "误回流 `language-server.clangd` 与 `research.hypothesis_loop`。" },
+      { file: "docs/README.md", body: "误回流 `language-server.clangd`" },
+      { file: "docs/ONE_CLICK_DEPLOYMENT.md", body: "误回流 `research.hypothesis_loop`" },
+      { file: "docs/RUNTIME_ROLE_IMAGE_MATRIX.md", body: "误回流 `image_strategy` 与 `project_managed`" },
+    ]),
+    [
+      "DESIGN.md: language-server.clangd",
+      "DESIGN.md: research.hypothesis_loop",
+      "docs/ONE_CLICK_DEPLOYMENT.md: research.hypothesis_loop",
+      "docs/README.md: language-server.clangd",
+      "docs/RUNTIME_ROLE_IMAGE_MATRIX.md: image_strategy",
+      "docs/RUNTIME_ROLE_IMAGE_MATRIX.md: project_managed",
+    ],
+  );
+});
+
+test("#696 已删机制只出现在解释性文档里", () => {
+  const offenders = findDeadTokenOffenders(
+    docFiles().map((file) => ({ file, body: read(file) })),
+  );
+  assert.deepEqual(
+    offenders,
+    [],
+    "已删机制出现在未声明的文档里；确需解释该机制时仅把文件加进对应词条的 DEAD_TOKEN_RULES.allowedDocs，否则请改写为当前 as-built 说法",
   );
 });
 
