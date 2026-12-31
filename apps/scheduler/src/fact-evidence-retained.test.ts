@@ -106,6 +106,7 @@ test("platform_verifier CAS bytes verify under allowlist and reject tampering", 
   const key = `deterministic-verify/sha256/${sha.slice(0, 2)}/${sha}`;
   const casUri = `cas://sha256/${sha}`;
   const store = getSharedAssetBlobStore();
+  assert.ok(store.delete, "篡改测试必须能删除原始对象并清理夹具");
   try {
     await store.put(key, bytes, { contentType: "application/json" });
     const allow = new Set([sha]);
