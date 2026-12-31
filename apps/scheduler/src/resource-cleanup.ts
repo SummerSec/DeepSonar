@@ -10,6 +10,7 @@ import { inc, setGauge } from "./metrics.js";
 import { runner, sharedAssetsVolumeManager, workspaceSnapshotVolumeManager } from "./runtime.js";
 import { reapOrphanWorkspaceSnapshotVolumes } from "./domains/workspace-snapshots/index.js";
 import { adoptLateOrphanProvisionSandbox } from "./provision-adoption.js";
+import { retryUploadProbeCleanup } from "./opensandbox-upload-probe.js";
 import {
   cleanupSandboxResourceForJob,
   cleanupScannedSharedAssetsForJobOutcome,
@@ -190,9 +191,10 @@ export async function cleanupManagedResourcesOnce(
     let untrackedVolumes = 0;
     let containerFailures = 0;
     let volumeFailures = 0;
-    for (const container of orphanContainers) {
+    for (const { containerId, jobId, attemptId } of orphanContainers) {
       try {
-        const removed = await dependencies.removeContainer(container.containerId, container.jobId, container.attemptId);
+        const removed = await retryUploadProbeCleanup(containerId, jobId, attemptId)
+          || await dependencies.removeContainer(containerId, jobId, attemptId);
         if (removed === false) { skippedContainers += 1; continue; }
         removedContainers += 1;
       } catch (error) {
@@ -200,7 +202,7 @@ export async function cleanupManagedResourcesOnce(
         inc("deepsonar_sandbox_cleanup_failed_total");
         inc("deepsonar_desired_state_cleanup_failures_total", { resource: "container" });
         console.error(
-          `[cleanup] container removal failed ${container.containerId}:`,
+          `[cleanup] container removal failed ${containerId}:`,
           error instanceof Error ? error.message : error,
         );
       }
