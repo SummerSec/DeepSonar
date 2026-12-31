@@ -316,6 +316,29 @@ test("#1721 限流写库后保留异常和重置时间，启动和周期检查�
   });
 });
 
+test("#2160 发布事务失败或原件正在回收时保留真实原因和上一版指针", options, async () => {
+  await isolated(async f => {
+    await bootstrapOfficialSkillCatalog(f.db);
+    const before = await f.source();
+    const next = await fixtureCatalog(Number(before.official_catalog_version) + 1);
+    await f.db.unsafe(`
+      CREATE FUNCTION reject_catalog_publication() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'publication_failed' USING ERRCODE = '40001'; END $$;
+      CREATE TRIGGER reject_catalog_publication BEFORE UPDATE OF catalog_snapshot_hash ON skill_sources
+        FOR EACH ROW EXECUTE FUNCTION reject_catalog_publication()`);
+    await assert.rejects(f.sync(releaseFetch(next)), error =>
+      error instanceof Error && "code" in error && error.code === "40001");
+    assert.equal((await f.source()).last_sync_error, null);
+    await f.db.unsafe("DROP TRIGGER reject_catalog_publication ON skill_sources; DROP FUNCTION reject_catalog_publication()");
+    const hash = await seedHistoricalCatalog(f.db, historicalFile("refs/tags/v0.8.11", "agent-harness/official-skill-catalog.json"));
+    await f.db`UPDATE shared_asset_blobs SET gc_pending=true WHERE content_sha256=${hash}`;
+    await assert.rejects(f.sync(releaseFetch(historicalFile("refs/tags/v0.8.11", "agent-harness/official-skill-catalog.json"))), /asset_blob_gc_pending/);
+    const after = await f.source();
+    assert.equal(after.catalog_snapshot_hash, hash);
+    assert.equal(after.last_sync_error, null);
+  });
+});
+
 test("下载、来源、格式、摘要和超时失败保留上一版", options, async () => {
   await isolated(async f => {
     const baseVersion = (await readBundledOfficialCatalog()).version;

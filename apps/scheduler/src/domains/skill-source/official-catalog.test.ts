@@ -21,6 +21,22 @@ import { listProjectSkillSourceBindings, setProjectSkillSourceEnabled } from "..
 const bundled = (): OfficialCatalog =>
   JSON.parse(readFileSync(new URL("../../../../../agent-harness/official-skill-catalog.json", import.meta.url), "utf8")) as OfficialCatalog;
 
+test("#2160 官方目录已有发布指针时，数据库和回收锁错误不会被记为下载失败", async () => {
+  const { bootstrapOfficialSkillCatalog } = await import("./official-catalog-publication.js");
+  for (const failure of [new Error("asset_blob_gc_pending"), Object.assign(new Error("事务中断"), { code: "40001" })]) {
+    const source = {
+      id: OFFICIAL_SKILL_SOURCE_ID, repo_url: "https://github.com/SummerSec/DeepSonar.git", branch: "main",
+      enabled: true, trust_status: "trusted", official_catalog_version: 1, catalog_snapshot_hash: "a".repeat(64),
+    };
+    // SAFETY: 只允许读取来源并尝试开启事务，任何错误码写入均使测试失败。
+    const db = Object.assign(async (parts: TemplateStringsArray) => {
+      assert.match(parts.join("?"), /^SELECT \* FROM skill_sources WHERE id=/);
+      return [source];
+    }, { begin: async () => { throw failure; } }) as unknown as Parameters<typeof bootstrapOfficialSkillCatalog>[0];
+    await assert.rejects(bootstrapOfficialSkillCatalog(db), error => error === failure);
+  }
+});
+
 test("#1478 随发行版携带的目录本身通过校验", () => {
   const result = parseOfficialCatalog(bundled());
   assert.equal(result.ok, true, result.ok ? "" : result.reason);
