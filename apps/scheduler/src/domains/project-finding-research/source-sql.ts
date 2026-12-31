@@ -1,5 +1,7 @@
 import type { ISql } from "postgres";
 
+export const SOURCE_SQL_MODULE_URL = import.meta.url;
+
 /** 强关系只读取 Finding 本身，不以 Artifact 归属筛选来源。 */
 export function findingEnvelopeFrom(db: ISql) {
   return db`FROM findings f

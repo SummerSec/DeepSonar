@@ -316,6 +316,7 @@ Finding 记录保持不可变历史真相：重复仅体现在查询与计数口
 
 机器契约以[路由与严格请求体](../../apps/scheduler/src/domains/project-finding-research/quality-api.ts)和 [OpenAPI allowlist](../../apps/scheduler/src/domains/project-finding-research/quality-openapi.ts) 为准；2026-11-01 合入的 SQL/HTTP 工程切片在 `fdb55a01` 通过 Actions（见[验收证据](../PROJECT_FINDING_EVALUATION.md#819-sql-quality-engineering-2026-11-01-merged-engineering-slice)，不含后续修复或独立质量验收）。
 
+- **质量资产**：`GET /assets` 返回的 `module_digests` 与 OpenAPI 共用[受治理模块清单](../../apps/scheduler/src/domains/project-finding-research/quality-assets.ts)。其中 `source_sql` 绑定强关系来源筛选，纳入 `code_digest`。未捕获该模块时禁止启动质量资产。
 - **强认证与不可变 CAS**：全部路由在 body 处理前要求真实用户登录会话、admin/operator 角色、admin scope 及同项目归属；API token、bootstrap、internal 与 Job actor 不可担任评审人。拒绝未知 query/字段，响应 `no-store`；CAS `expected_version` 须为有符号 bigint 范围的规范十进制字符串（禁止 JSON number）；actor、时间戳、质量标记与报告摘要由服务端生成。
 - **preParsing 暴露落盘**：payload 的 preParsing 在 JSON 解码、媒体拒收、body 上限与准入前独立提交 holdout 访问记录，后续拒绝不回滚；复用请求 key 但原始身份未知时在消费 body 前冲突且不追加二次暴露。迟到 freeze、回执/scope/已加载资产失配与过期 CAS 均 fail closed，稳定错误码含 `QUALITY_HEAD_VERSION_CONFLICT`，错误投影有界且不回显原始标签。
 - **只读报告与评审快照**：Report GET 在单次 caller repeatable-read 快照内重建完成 work、不可变观测、实际评估与当前 source/identity 绑定并重算指标/摘要；显式 allowlist 只暴露绑定、聚合比率/计数与 blocker，不暴露 `report.input`、原始标签或 selector 轨迹。Review 在同一快照核查持久链与账号冲突及当前报告；两者均保持 `quality_status=not_evaluated`，结构评审/撤销不构成外部人工认证、证书、晋升或公开强关系授权。
