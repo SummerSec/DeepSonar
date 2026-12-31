@@ -22,7 +22,7 @@ import { materializeReportInput } from "./report-input.js";
 import { warnSwallowedError } from "./safe-error-log.js";
 import { allowedVerifyTriggerFindingIds } from "./domains/hub-orchestration/waiting-evidence-batch.js";
 import { executeDeterministicFindingReportJob, isDeterministicFindingReportJob } from "./deterministic-finding-report.js";
-import { executeDeterministicVerifyJob, getManagedDeterministicExecutor } from "./verify-deterministic.js";
+import { executeDeterministicVerifyJob } from "./verify-deterministic.js";
 import { assertCurrentRuntimeImageKey } from "@deepsonar/shared-types";
 import { randomUUID } from "node:crypto";
 import { attemptSnapshotIdentity } from "./domains/job-attempt/snapshot-identity.js";
@@ -858,7 +858,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     // Hub 与 Worker 共用 Job 创建时冻结的 allow_egress。
     const allowEgress = useReal && snapshotAllowEgress;
     assertChromeRuntimeEgressAllowed(runtimeImageKey, snapshotAllowEgress);
-    if (job.type === "verify_finding" && job.finding_id && getManagedDeterministicExecutor()) {
+    if (job.type === "verify_finding" && job.finding_id) {
       const detVerify = await executeDeterministicVerifyJob(job, attemptId);
       if (detVerify.settled) return;
       if (detVerify.status === "blocked") {

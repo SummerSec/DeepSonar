@@ -708,4 +708,9 @@ test("静态边界断言：dispatcher.ts 中确定性验证接线位于 taskCont
     blockedGuardIdx > wireIdx && blockedGuardIdx < beginProvisionIdx,
     "dispatcher.ts 必须在 provision 前阻断 blocked 结果，严禁把被拒/不可重放任务回落给 LLM 沙箱",
   );
+  const wireSlice = source.slice(Math.max(0, wireIdx - 200), wireIdx + 120);
+  assert.ok(
+    !wireSlice.includes("getManagedDeterministicExecutor()"),
+    "dispatcher.ts 严禁在入口用 getManagedDeterministicExecutor() 短路，否则无执行器时会绕过 fail-closed blocked 拦截",
+  );
 });

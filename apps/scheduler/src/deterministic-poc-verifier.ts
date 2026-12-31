@@ -90,12 +90,27 @@ export interface DeterministicOracleEvaluation {
   attempted_refutation: string[];
 }
 
+/** 托管确定性执行上下文：由调度器从冻结 Job 快照提取并透传，严禁由 PoC 规范自报扩权。 */
+export interface ManagedDeterministicExecutionContext {
+  runtimeImageRef: string;
+  runtimeImageKey: string;
+  allowEgress: boolean;
+  sandboxLimits?: {
+    cpus?: number;
+    memoryMb?: number;
+    timeoutSec?: number;
+  };
+  authorizationVerified: boolean;
+  attemptId?: string;
+}
+
 /** 受控托管执行器抽象（由可信内核沙箱或行为测试注入）。 */
 export interface ManagedDeterministicExecutor {
   execute(input: {
     spec: DeterministicPocSpecType;
     findingId: string;
     verifierJobId: string;
+    context?: ManagedDeterministicExecutionContext;
   }): Promise<DeterministicRunPair>;
 }
 
@@ -743,6 +758,7 @@ export async function runManagedDeterministicVerification(input: {
   rawSpec: unknown;
   policy: DeterministicVerifierPolicyContext;
   executor?: ManagedDeterministicExecutor | null;
+  context?: ManagedDeterministicExecutionContext;
 }): Promise<{
   ok: boolean;
   evaluation: DeterministicOracleEvaluation;
@@ -779,6 +795,7 @@ export async function runManagedDeterministicVerification(input: {
     spec: validated.spec,
     findingId: input.policy.findingId,
     verifierJobId: input.verifierJobId,
+    ...(input.context ? { context: input.context } : {}),
   });
   const evaluation = evaluateDeterministicOracle(validated.spec, observations, input.policy);
   const fact = buildPlatformVerifierFact({

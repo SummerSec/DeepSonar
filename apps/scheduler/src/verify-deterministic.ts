@@ -4,7 +4,7 @@
  * 设计边界（严守 AGENTS.md 第 4、5、6 条，零 schema 变更）：
  * 1. 必须在 `taskContractPreflight`、`assertCurrentRuntimeImageKey`、`assertChromeRuntimeEgressAllowed`
  *    通过后、LLM 沙箱 `provision` 之前执行，严禁绕过目标授权、冻结 egress 与镜像白名单策略；
- * 2. 生产默认未配置托管执行器（`getManagedDeterministicExecutor() === null`），绝不伪造 `supports`；
+ * 2. 生产启动时由 `registerProductionDeterministicVerifyExecutor` 注册受管沙箱执行器，未配置时保持 `null` 且绝不伪造 `supports`；
  * 3. 任何规范非法、恒真预言机、缺阴性对照、触发与对照摘要相同、`effect_pending`/`unknown`、
  *    `replay_policy="never"`、`authorization_verified !== true` 或 `executor_unavailable` 一律 fail closed，
  *    返回结构化 `fallback` 结果供调用方决定回落常规 `verify_finding` 沙箱执行；
@@ -495,12 +495,37 @@ export async function executeDeterministicVerifyJob(
     };
   }
 
+  const snapshot = asJsonRecord(job.agent_snapshot_json);
+  const runtimeImage = asJsonRecordOrNull(snapshot.runtime_image);
+  const sandboxLimits = asJsonRecordOrNull(snapshot.sandbox_limits);
+  const targetAuthorization = asJsonRecordOrNull(snapshot.target_authorization);
+  const runtimeImageRef = textField(runtimeImage?.image_ref);
+  const runtimeImageKey = textField(runtimeImage?.image_key) || textField(snapshot.runtime_image_key);
+  const allowEgress = snapshot.allow_egress === true;
+  const authorizationVerified = targetAuthorization?.verified === true || targetAuthorization?.authorized === true;
+
   const verified = await runManagedDeterministicVerification({
     nodeId: randomUUID(),
     verifierJobId,
     rawSpec: extracted.rawSpec,
     policy,
     executor,
+    context: {
+      runtimeImageRef,
+      runtimeImageKey,
+      allowEgress,
+      authorizationVerified,
+      attemptId,
+      ...(sandboxLimits
+        ? {
+          sandboxLimits: {
+            ...(typeof sandboxLimits.cpus === "number" ? { cpus: sandboxLimits.cpus } : {}),
+            ...(typeof sandboxLimits.memory_mb === "number" ? { memoryMb: sandboxLimits.memory_mb } : {}),
+            ...(typeof sandboxLimits.timeout_sec === "number" ? { timeoutSec: sandboxLimits.timeout_sec } : {}),
+          },
+        }
+        : {}),
+    },
   });
 
   if (
