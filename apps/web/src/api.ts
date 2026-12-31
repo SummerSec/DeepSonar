@@ -3789,9 +3789,8 @@ export const api = {
     patch: {
       name?: string;
       provider?: string;
-      project_id?: string | null;
+      project_id: string | null;
       metadata?: Record<string, unknown>;
-      agent_cli?: CurrentAgentCli | null;
       settings_config?: Record<string, unknown>;
       meta?: Record<string, unknown>;
     },
@@ -3816,8 +3815,6 @@ export const api = {
       gateway_vendor?: "magpie" | "generic";
       gateway_version?: string | null;
     }>("POST", `/credentials/${id}/test`),
-  credentialModels: (id: string) =>
-    send<CredentialModels>("POST", `/credentials/${id}/models`),
   credentialModelsPreview: (input: {
     agent_cli?: CurrentAgentCli | null;
     provider: string;

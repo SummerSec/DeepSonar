@@ -76,6 +76,8 @@ RoleConfig 提示词层（#1888）支持 `instructions_mode`（`append` / `repla
 
 ### 项目凭据引用保护（#914 切片）
 
+- **凭据编辑（#2059）**：[连接管理](../../apps/web/src/ProviderAccountFlow.tsx) 保存时显式提交 `project_id`（全局为 `null`，项目管理员锁定本项目），由服务端校验任务引用。拒绝时保留草稿并展示原因。编辑不传 `agent_cli`，由下述迁移规则决定绑定。仅在改动请求头时替换 `settings_config`，保留其他原生字段；不把从原生配置推导的地址回写成地址覆盖。
+- **草稿预览（#2059）**：编辑时须重新填写密钥，才能以当前连接类型、地址、协议偏好和自定义请求头调用 `POST /credentials/models/preview`。未填时可保存其他修改，但不发预览请求。预览不读已存密钥，不调用会更新健康状态与模型目录的 `POST /credentials/:id/models`。保存后的连接测试与列表的「测试并同步」仍针对已保存配置。
 - **凭据迁移（#2058）**：`PATCH /credentials/:id` 切换到 `gateway` 时清除旧 CLI 绑定。显式绑定单一 CLI 返回 `400 CREDENTIAL_CLI_INCOMPATIBLE`。`metadata` 按整对象替换，省略则沿用已存值。网关地址缺省时从本次生效的 `settings_config` 提取，仍无有效地址返回 400。
 - **冻结快照保护**：变更协议或 CLI 绑定时，任何项目仍有 `pending`、`claimed`、`provisioning`、`running` 或 `waiting_human` Job 引用该凭据，接口返回 `409 CREDENTIAL_IN_USE_BY_RUNNING_JOBS`。`affected_jobs` 仅列出调用方可见的任务 ID 与状态。任务结束后再提交，成功时只返回凭据，不改写 Job 快照。
 

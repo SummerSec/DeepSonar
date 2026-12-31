@@ -314,11 +314,10 @@ export function resolveCredentialBaseUrl(input: {
   settings_config_json?: Record<string, unknown> | null;
   public_metadata_json?: Record<string, unknown> | null;
 } | null | undefined): string {
-  const fromSettings = extractBaseUrlFromSettingsClient(input?.settings_config_json ?? null);
-  if (fromSettings) return fromSettings;
-  const meta = input?.public_metadata_json ?? {};
-  const raw = meta.base_url;
-  return typeof raw === "string" && raw.trim() ? raw.trim().replace(/\/+$/u, "") : "";
+  const raw = input?.public_metadata_json?.base_url;
+  return typeof raw === "string" && raw.trim()
+    ? raw.trim().replace(/\/+$/u, "")
+    : extractBaseUrlFromSettingsClient(input?.settings_config_json);
 }
 
 export const CONTEXT_WINDOW_TOKENS_MIN = 1_024;
