@@ -24,7 +24,6 @@ if (!testDatabaseUrl) {
     const jobId = randomUUID();
     const concurrentJobId = randomUUID();
     const now = new Date("2026-08-05T00:00:12.000Z");
-    const eventIds: string[] = [];
     await sql`
       INSERT INTO projects (id, name, config_json)
       VALUES (${projectId}, 'event-rate-limit', ${sql.json({ rules: { hubEnabled: false } })})`;
@@ -68,7 +67,6 @@ if (!testDatabaseUrl) {
       const secondId = randomUUID();
       const replayId = firstId;
       const limitedId = randomUUID();
-      eventIds.push(firstId, secondId, limitedId);
       assert.deepEqual(await app.ingestEvent(jobId, {
         v: 1, event_id: firstId, type: "progress", payload: { message: "one" },
       }), { deduped: false, seq: 1 });
@@ -92,8 +90,8 @@ if (!testDatabaseUrl) {
       );
       assert.equal(sideEffectCount, 2, "rejected event must not run side effects");
       assert.deepEqual(rateLimitObservations, ["progress"], "rate-limit observation is emitted once for the rejected first delivery");
-      const [limitedEvent] = await sql`SELECT 1 FROM events WHERE event_id = ${limitedId}`;
-      const [limitedDedup] = await sql`SELECT 1 FROM event_dedup WHERE event_id = ${limitedId}`;
+      const [limitedEvent] = await sql`SELECT 1 FROM events WHERE job_id = ${jobId} AND event_id = ${limitedId}`;
+      const [limitedDedup] = await sql`SELECT 1 FROM event_dedup WHERE job_id = ${jobId} AND event_id = ${limitedId}`;
       assert.equal(limitedEvent, undefined, "rate rejection must roll back event row");
       assert.equal(limitedDedup, undefined, "rate rejection must roll back dedup marker");
       const [counter] = await sql<{ progress_count: number; terminal_count: number }[]>`
@@ -103,7 +101,6 @@ if (!testDatabaseUrl) {
       // Terminal/control events use an independent reserved bucket.
       const terminalOne = randomUUID();
       const terminalTwo = randomUUID();
-      eventIds.push(terminalOne, terminalTwo);
       assert.equal((await app.ingestEvent(jobId, {
         v: 1, event_id: terminalOne, type: "human", payload: {
           reason: "operator review",
@@ -130,7 +127,6 @@ if (!testDatabaseUrl) {
       // Five callers race from independent Scheduler-like transactions; the
       // row lock allows exactly two progress events through, never more.
       const concurrentIds = Array.from({ length: 5 }, () => randomUUID());
-      eventIds.push(...concurrentIds);
       const concurrentResults = await Promise.allSettled(concurrentIds.map((eventId) => app.ingestEvent(concurrentJobId, {
         v: 1, event_id: eventId, type: "progress", payload: { message: eventId },
       })));
@@ -148,7 +144,6 @@ if (!testDatabaseUrl) {
       // historical scan and permits a new progress event.
       now.setTime(now.getTime() + 61_000);
       const afterWindow = randomUUID();
-      eventIds.push(afterWindow);
       assert.equal((await app.ingestEvent(jobId, {
         v: 1, event_id: afterWindow, type: "progress", payload: { message: "new window" },
       })).deduped, false);
@@ -156,10 +151,8 @@ if (!testDatabaseUrl) {
         SELECT progress_count FROM job_event_rate_limits WHERE job_id = ${jobId}`;
       assert.equal(resetCounter?.progress_count, 1);
     } finally {
-      for (const eventId of eventIds) {
-        await sql`DELETE FROM event_dedup WHERE event_id = ${eventId}`;
-        await sql`DELETE FROM events WHERE event_id = ${eventId}`;
-      }
+      await sql`DELETE FROM event_dedup WHERE job_id IN (${jobId}, ${concurrentJobId})`;
+      await sql`DELETE FROM events WHERE job_id IN (${jobId}, ${concurrentJobId})`;
       await sql`DELETE FROM canvas_edges WHERE canvas_id = ${canvasId}`;
       await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;
       await sql`DELETE FROM jobs WHERE project_id = ${projectId}`;

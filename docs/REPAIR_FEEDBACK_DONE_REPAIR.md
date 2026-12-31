@@ -1,7 +1,7 @@
 # `mark_job_done` 持久修正回执（#776 B）
 
 > 状态：**as-built（#776 B/C、#874 受治理恢复 v1、#923、#1082、#1518、#1749、#1750、#1753）**。工程验收以 GitHub Actions 对应测试套件为准；真实模型理解与恢复质量未评测。
-> 同步日期：2026-12-22
+> 同步日期：2026-12-31
 
 `mark_job_done` 持久修正回执机制仅覆盖完成提案链路，复用现有 Control HTTP、语义 `events`、Job/Attempt 与效果边界：不引入第二执行通道，不新增数据表或 schema bump，也不自动重跑 Job。前置冻结矩阵见 #776 A 设计，C0/C1 的限定扩展见下文，整体收口范围见[验收矩阵](REPAIR_FEEDBACK_ACCEPTANCE.md)。
 
@@ -18,7 +18,7 @@
 ### 回执落库与跨操作防碰撞
 
 - 回执记录保存 input digest、原 key、revision、Attempt 与快照身份及原 HTTP 结果；无效正文不落库。
-- 原 key 始终作为 HTTP 幂等身份；宿主 `control_receipt` 与最终 `done` 分别使用绑定 Job 与 key 的不同确定性 event ID，避免不同 Job 复用同 key 时触发全局去重碰撞。Agent 不能通过事件提交接口伪造 receipt。
+- 原 key 始终作为 HTTP 幂等身份；宿主 `control_receipt` 与最终 `done` 分别使用绑定 Job 与 key 的不同确定性 event ID，让同一 Job 的回执与完成事件分别去重。Agent 不能通过事件提交接口伪造 receipt。
 - 完成提交与项目知识 mutation 在同一 Job 锁事务内双向检查持久 key 归属，防止不同 operation 因派生 event ID 不同而复用同一 key（此约束不代表所有其他 operation 均已具备通用持久幂等账本）。
 
 ### 执行阶段与对外语义

@@ -283,15 +283,15 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
     assert.equal((await ingestion.ingestEvent(clock.jobId, event, clock.attemptId)).deduped, true);
     assert.equal(applied, 0);
     assert.equal(await status(clock.jobId), "running");
-    assert.equal((await sql`SELECT event_id FROM events WHERE event_id=${lateId}`).length, 0);
-    assert.equal((await sql`SELECT event_id FROM event_dedup WHERE event_id=${lateId}`).length, 0);
+    assert.equal((await sql`SELECT event_id FROM events WHERE job_id=${clock.jobId} AND event_id=${lateId}`).length, 0);
+    assert.equal((await sql`SELECT event_id FROM event_dedup WHERE job_id=${clock.jobId} AND event_id=${lateId}`).length, 0);
     const [successor] = await sql`SELECT status FROM job_attempts WHERE id=${next}`;
     assert.equal(String(successor.status), "active");
     // The same valid envelope from its actual owner still reaches the normal
     // append path. This proves the stale-owner test is not a global mute.
     assert.equal((await ingestion.ingestEvent(clock.jobId, event, next)).deduped, false);
     assert.equal(applied, 1);
-    const [appended] = await sql`SELECT attempt_id FROM events WHERE event_id=${lateId}`;
+    const [appended] = await sql`SELECT attempt_id FROM events WHERE job_id=${clock.jobId} AND event_id=${lateId}`;
     assert.equal(String(appended.attempt_id), next);
   });
 });

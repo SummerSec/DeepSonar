@@ -98,7 +98,8 @@ test(
       // 2. Fresh 6-task single-root plan: 6 prepares outside tx, 0 inside write tx, 1 root dispatched.
       outsideCalls.length = 0;
       insideTxCalls.length = 0;
-      await app.ingestEvent(f.hub, { v: 1, event_id: randomUUID(), type: "plan", payload: multiProposal } as never);
+      const sharedId = randomUUID();
+      await app.ingestEvent(f.hub, { v: 1, event_id: sharedId, type: "plan", payload: multiProposal } as never);
       assert.equal(outsideCalls.length, 6, "all 6 tasks must prepare outside the write tx");
       assert.equal(insideTxCalls.length, 0, "fresh preflight must result in 0 prepares inside write tx");
       assert.equal((await h.children(f.hub)).length, 1, "only root task t1 is dispatched immediately");
@@ -139,7 +140,13 @@ test(
           },
         },
       );
-      await driftApp.ingestEvent(f2.hub, { v: 1, event_id: randomUUID(), type: "plan", payload: driftProposal } as never);
+      // 另一个 Job 复用同一 ID 时仍需预检，重放时只比较本 Job 的提案。
+      const secondPlan = { v: 1, event_id: sharedId, type: "plan", payload: driftProposal } as const;
+      assert.equal((await driftApp.ingestEvent(f2.hub, secondPlan)).deduped, false);
+      assert.equal((await driftApp.ingestEvent(f2.hub, secondPlan)).deduped, true);
+      const receipt = await h.invoke(f2.hub, "submit_plan", driftProposal, sharedId);
+      assert.equal(receipt.statusCode, 200, receipt.payload);
+      assert.equal(receipt.json().plan_job_id, f2.hub);
       assert.equal(outsideCalls.length, 3);
       assert.equal(insideTxCalls.length, 3, "stale stamp must fall back to tx-local prepare");
       assert.equal((await h.children(f2.hub)).length, 1);

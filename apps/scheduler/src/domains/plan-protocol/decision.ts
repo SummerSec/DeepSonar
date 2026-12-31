@@ -45,7 +45,7 @@ export async function validatePlanDecision(
       return null;
     }
     if (persistedObjective
-      || await activePlanBasis(db,canvasId,projectId,options.eventId)
+      || await activePlanBasis(db,canvasId,projectId,{ jobId, eventId: options.eventId })
       || await explicitPlanOwner(db,canvasId,projectId)) {
       throw new ControlInputError('plan_context_required','该任务已启用目标依据，Hub 决策不得省略当前 plan_basis。','plan_basis');
     }
