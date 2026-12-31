@@ -124,3 +124,61 @@ test("unconfigured agent packs do not create an explicit Claude preference", () 
   }));
   assert.equal(pack.config.agent_cli, null);
 });
+
+test("#2109 agent pack round-trips validated runtime_knobs and rejects invalid shapes/keys/bounds", () => {
+  const base = {
+    schema: AGENT_PACK_SCHEMA,
+    name: "knobs_pack",
+    title: "Knobs pack",
+    description: "Runtime knobs fixture",
+    publisher: "local",
+    version: "1.0.0",
+  };
+  const parse = (runtime_knobs?: unknown) => parseAgentPack(JSON.stringify({
+    ...base,
+    config: runtime_knobs === undefined ? {} : { runtime_knobs },
+  }));
+
+  assert.deepEqual(parse().config.runtime_knobs, {});
+  assert.deepEqual(parse(null).config.runtime_knobs, {});
+
+  assert.deepEqual(
+    parse({
+      stallSec: 0,
+      jobTokenMaxRequests: 1_000_000,
+      timeoutSec: 600,
+      shellCommandTimeoutSec: null,
+    }).config.runtime_knobs,
+    {
+      stallSec: 0,
+      jobTokenMaxRequests: 1_000_000,
+      timeoutSec: 600,
+      shellCommandTimeoutSec: null,
+    },
+  );
+
+  for (const invalidType of [[], "invalid", 42, true]) {
+    assert.throws(() => parse(invalidType), /config\.runtime_knobs 必须是对象/);
+  }
+  assert.throws(() => parse({ stall_sec: 120 }), /snake_case 别名 stall_sec.*stallSec/);
+  assert.throws(() => parse({ job_token_max_requests: 100 }), /snake_case 别名 job_token_max_requests.*jobTokenMaxRequests/);
+  assert.throws(() => parse({ timeout_sec: 300 }), /snake_case 别名 timeout_sec.*timeoutSec/);
+  assert.throws(() => parse({ shell_command_timeout_sec: 60 }), /snake_case 别名 shell_command_timeout_sec.*shellCommandTimeoutSec/);
+  assert.throws(() => parse({ provisionTimeoutSec: 60 }), /不支持的字段: provisionTimeoutSec/);
+
+  const outOfRangeCases: Array<[Record<string, unknown>, RegExp]> = [
+    [{ stallSec: -1 }, /stallSec 必须是 0-172800 的整数/],
+    [{ stallSec: 172_801 }, /stallSec 必须是 0-172800 的整数/],
+    [{ stallSec: 12.5 }, /stallSec 必须是 0-172800 的整数/],
+    [{ jobTokenMaxRequests: -1 }, /jobTokenMaxRequests 必须是 0-1000000 的整数/],
+    [{ jobTokenMaxRequests: 1_000_001 }, /jobTokenMaxRequests 必须是 0-1000000 的整数/],
+    [{ jobTokenMaxRequests: "100" }, /jobTokenMaxRequests 必须是 0-1000000 的整数/],
+    [{ timeoutSec: 59 }, /timeoutSec 必须是 60-172800 的整数/],
+    [{ timeoutSec: 172_801 }, /timeoutSec 必须是 60-172800 的整数/],
+    [{ shellCommandTimeoutSec: 9 }, /shellCommandTimeoutSec 必须是 10-10800 的整数/],
+    [{ shellCommandTimeoutSec: 10_801 }, /shellCommandTimeoutSec 必须是 10-10800 的整数/],
+  ];
+  for (const [knobs, pattern] of outOfRangeCases) {
+    assert.throws(() => parse(knobs), pattern);
+  }
+});
