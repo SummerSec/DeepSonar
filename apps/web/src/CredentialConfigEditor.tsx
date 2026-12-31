@@ -338,7 +338,7 @@ export function CredentialConfigEditor({
             </button>
           </div>
           {mode === "edit" && !hasSecret && (
-            <span id="provider-preview-hint" className="provider-field-hint">预览当前配置需重新填写密钥。仅保存修改可留空。</span>
+            <span id="provider-preview-hint" className="provider-field-hint">预览需重新填写密钥，直接保存可留空。</span>
           )}
         </div>
       </div>
