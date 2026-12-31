@@ -1,13 +1,17 @@
 // #961 P2/P3: the V8 compile stage must not inherit BASE_IMAGE, and PR/CI
 // builds must not be able to satisfy the release skip-if-unchanged check.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { computeFingerprint } from "./image-build-fingerprint.mjs";
+import { KALI_GHA_MODES, runtimeImageCachePolicy } from "./runtime-image-cache-policy.mjs";
+
+const { parse } = createRequire(new URL("../apps/scheduler/package.json", import.meta.url))("yaml");
 
 const read = (relative) => readFileSync(new URL(`../${relative}`, import.meta.url), "utf8");
 
@@ -156,6 +160,84 @@ test("release uses its own namespace and never the legacy or CI tag", () => {
     "release must not consult the legacy src tag",
   );
   assert.ok(!/needs\.[\w-]+\.outputs\.src_tag/.test(release), "no job output may forward the legacy tag");
+});
+
+// 只展开仓库实际使用的写入表达式。未识别的目标必须报错，不能按字面量判定为隔离。
+function expandCacheTo(input, matrix, steps) {
+  if (input.trim() === "${{ steps.cache_policy.outputs.cache_to }}") {
+    assert.match(steps.find(step => step.id === "cache_policy")?.run ?? "", /node agent-harness\/runtime-image-cache-policy\.mjs/u);
+    return KALI_GHA_MODES.map(kaliGhaMode => runtimeImageCachePolicy({
+      toolset: matrix.toolset, owner: "fixture", srcTag: "src-ci-fixture", kaliGhaMode,
+    }).cacheTo).join("\n");
+  }
+  return input.replace(/\$\{\{\s*!matrix\.registry_cache_only && format\('([^']+)', matrix\.name\) \|\| ''\s*\}\}/gu,
+    (_, format) => {
+      assert.ok(matrix.name, "发布缓存矩阵缺少 name");
+      return matrix.registry_cache_only ? "" : format.replaceAll("{0}", matrix.name);
+    })
+    .replace(/\$\{\{\s*matrix\.(\w+)\s*\}\}/gu, (_, key) => {
+      assert.ok(Object.hasOwn(matrix, key), `缺少缓存矩阵参数 ${key}`);
+      return matrix[key];
+    });
+}
+
+function cacheTarget(line, job) {
+  const { type, ref, scope } = Object.fromEntries(line.split(",").map(field => field.trim().split("=")));
+  if (type === "registry") {
+    const tag = ref?.match(/:([\w.-]+)$/u)?.[1];
+    assert.ok(tag, `${job} 无法确认缓存标签：${line}`);
+    return `registry:${tag}`;
+  }
+  assert.equal(type, "gha", `${job} 无法识别缓存写入：${line}`);
+  assert.match(scope ?? "", /^[\w.-]+$/u, `${job} 无法确认 GHA scope：${line}`);
+  return `gha:${scope}`;
+}
+
+function cacheWrites(workflow) {
+  const writes = new Set();
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    for (const step of job.steps ?? []) {
+      assert.doesNotMatch(step.run ?? "", /--cache-to\b/u, `${name} 必须使用可静态检查的 with.cache-to`);
+      const input = step.with?.["cache-to"];
+      if (input === undefined) continue;
+      const rows = job.strategy?.matrix ? job.strategy.matrix.include : [{}];
+      assert.ok(rows?.length, `${name} 的缓存矩阵无法展开`);
+      for (const matrix of rows) {
+        for (const line of expandCacheTo(input, matrix, job.steps).split("\n").filter(Boolean)) {
+          writes.add(cacheTarget(line, name));
+        }
+      }
+    }
+  }
+  return writes;
+}
+
+function assertCacheIsolation(file, workflow, release) {
+  const overlap = [...cacheWrites(workflow).intersection(release)];
+  assert.deepEqual(overlap, [], `${file} 写入了发布缓存：${overlap.join(", ")}`);
+}
+
+test("#2093 所有非发布工作流的缓存写入标签与 GHA scope 均与发布隔离", () => {
+  const release = cacheWrites(parse(read(".github/workflows/release.yml")));
+  for (const file of readdirSync(new URL("../.github/workflows/", import.meta.url))) {
+    if (file === "release.yml" || !/\.ya?ml$/u.test(file)) continue;
+    assertCacheIsolation(file, parse(read(`.github/workflows/${file}`)), release);
+  }
+});
+
+test("#2093 分别拒绝覆写发布矩阵的注册表标签、架构 scope 和条件 scope", () => {
+  const release = cacheWrites(parse(read(".github/workflows/release.yml")));
+  const ci = parse(read(CI_WORKFLOWS[0]));
+  const build = ci.jobs["chrome-fuzz-arm64-build"].steps.find(step => step.id === "build");
+  for (const [input, expected] of [
+    ["type=registry,ref=ghcr.io/fixture/deepsonar-chrome-fuzz:buildcache-arm64,mode=max", /registry:buildcache-arm64/u],
+    ["type=gha,mode=max,scope=chrome-fuzz-arm64", /gha:chrome-fuzz-arm64/u],
+    ["type=gha,scope=audit,mode=max", /gha:audit/u],
+    ["type=gha,scope=${{ steps.unknown.outputs.scope }}", /无法确认 GHA scope/u],
+  ]) {
+    build.with["cache-to"] = input;
+    assert.throws(() => assertCacheIsolation("ci.yml", ci, release), expected);
+  }
 });
 
 test("the V8 builder is pinned and decoupled from BASE_IMAGE", () => {
