@@ -386,6 +386,7 @@ const ROUTE_SCOPES: Record<string, string> = {
   "DELETE /credentials/:id": "agents:write",
   "GET /workers": "admin",
   "GET /workers/:id/probe-state": "admin",
+  "POST /workers/:id/probe-state/clear": "admin",
   "DELETE /workers/:id": "admin",
   "GET /ws": "tasks:read",
   "GET /terminal-ws": "jobs:control",

@@ -339,6 +339,7 @@ POST /tokens/:id/rotate
 POST /traffic-audit/cleanup
 POST /users
 POST /users/:id/password
+POST /workers/:id/probe-state/clear
 POST /workers/heartbeat
 POST /workers/register
 PUT /gateway/*
@@ -668,6 +669,7 @@ POST /users
 POST /users/{id}/password
 POST /workers/heartbeat
 POST /workers/register
+POST /workers/{id}/probe-state/clear
 PUT /projects/{id}/role-configs/{roleId}
 PUT /projects/{id}/runtime-images/{imageId}
 PUT /projects/{id}/skill-sources/{sourceId}

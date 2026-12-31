@@ -140,7 +140,9 @@ OCI 镜像导入在创建扫描的事务内校验并锁定凭据，与删除互�
 
 权限校验不能替代资源隔离。沙箱网络、文件、设备、共享资产配额、Job 并发和事件预算仍由 Scheduler 和运行时 host 强制；镜像准入只回答“该摘要能否被选择”，不能让镜像取得平台管理权限。涉及 Job/Attempt 的沙箱 provision、Agent run、Gateway 和清理效果按各自 effect/settlement 与对账规则记录；Management 配置、image-admission 扫描和 Registry 发布使用自己的数据库状态与审计，不虚构 Job Attempt 账本。
 
-议题 #1339 的 Worker 节点与 `GET /workers/:id/probe-state` 属于平台级运维边界：仅未绑定项目的 `admin` 主体可读取宿主探针轮次状态，项目限定 token（即使携带 `admin` scope）一律拒绝为 `403 PROJECT_SCOPE_FORBIDDEN` 并留存 `worker.probe_state` 拒绝审计；该只读入口不授予探针解锁（`clearWorkerProbeUnknown`）或凭据访问权限。
+Worker 探针属于平台运维边界（#1339、#2052）。仅未绑定项目的 `admin` 可读取 `GET /workers/:id/probe-state`；`POST /workers/:id/probe-state/clear` 还要求已认证的管理员身份，关闭强制鉴权时的内部身份不能解锁。项目限定令牌即使有 `admin` 也返回 `403 PROJECT_SCOPE_FORBIDDEN`，分别记录 `worker.probe_state` 和 `worker.probe_state.clear` 拒绝审计。
+
+解锁前由管理员确认宿主侧本轮创建已结束且无残留探针。`expected_token` 只用于比对核对过的轮次，不是授权凭据。解锁操作和记录操作者、节点、轮次的审计在同一事务内提交；审计失败则回滚。冲突后必须重新核对，禁止自动换令牌重试。
 
 议题 #1002 P2-11 的受管 Docker init 只读取 OpenSandbox 所用 Engine 的能力声明，不接受模型或 RoleConfig 自报“limits 已强制”。读不到或已声明不支持时阻止依赖启动；socket 只读挂载本身不是 Engine API 权限隔离。该 init 不证明逐容器 enforcement，未受管端点、重启或复用 init 的剩余信任缺口见 [D-10](12-risks-and-tech-debt.md#2-当前实现债务)；原资源隔离要求不因此降级。详见[资源预检](../OPENSANDBOX_1_2_UPGRADE.md#managed-docker-resource-preflight-1002-p2-11)。
 

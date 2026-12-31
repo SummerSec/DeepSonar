@@ -55,7 +55,8 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | POST | /workers/register | 豁免（bootstrap token） | `{node_id,endpoint,opensandbox_api_key,capacity,protocol_version,platform_version,deployment_generation}`；返回一次性 `node_token`。不能占用保留 `local`（及 `DEEPSONAR_WORKER_LOCAL_ID`），已有节点重新准入必须携 `X-DeepSonar-Worker-Node-Token` 验证原身份；受管 generation 还必须携独立 `X-DeepSonar-Worker-Generation-Token`，不能仅凭 bootstrap token 换 id 绕过；远程 endpoint 拒绝 loopback / link-local / `169.254.0.0/16` / 不可路由地址。按 IP 限流并写审计 |
 | POST | /workers/heartbeat | 豁免（node token） | 刷新存活与容量；版本/generation 或受管代次的 X-DeepSonar-Worker-Generation-Token 缺失或不匹配时保持 unavailable，正确心跳也不能自行解除已有 fence；不能改 endpoint / protocol / kind。拒绝改写所有权时 `409 WORKER_HEARTBEAT_OWNERSHIP`。按 IP 限流；拒绝写入审计 |
 | DELETE | /workers/:id | admin | 显式 forget 无租约节点；存在租约时 `409`，不得删除执行证据。升级重新准入使用 register 并保留原 token/leases |
-| GET | /workers/:id/probe-state | admin | 只读：该宿主探针轮次状态（`check_token`、`probe_started_at`/`probe_attempted_at`/`probe_unknown_at`、停派状态）。仅未绑定项目的平台级 admin 可读，项目限定 token 返回 `403 PROJECT_SCOPE_FORBIDDEN` 并写审计，宿主不存在返回 `404 WORKER_NOT_FOUND`；解锁入口另行确认，不在此接口内 |
+| GET | /workers/:id/probe-state | admin | 只读：该宿主探针轮次状态（`check_token`、`probe_started_at`/`probe_attempted_at`/`probe_unknown_at`、停派状态）。仅未绑定项目的平台级 admin 可读，项目限定 token 返回 `403 PROJECT_SCOPE_FORBIDDEN` 并写审计，宿主不存在返回 `404 WORKER_NOT_FOUND` |
+| POST | /workers/:id/probe-state/clear | admin | 仅已认证且未绑定项目的平台管理员可解锁。先读探针状态，人工确认该轮创建已结束且宿主无残留探针，再将 `check_token` 原样作为字符串提交 `{expected_token}`。成功返回 `{cleared:true}`，记录审计；只恢复复检资格，不直接恢复派发。参数错误 `400`，项目限定 token `403 PROJECT_SCOPE_FORBIDDEN` 并审计，节点不存在 `404 WORKER_NOT_FOUND`，轮次不符或未滞留 `409 WORKER_PROBE_STATE_CONFLICT`。冲突后重新核对，禁止自动换令牌重试 |
 
 ### 项目
 

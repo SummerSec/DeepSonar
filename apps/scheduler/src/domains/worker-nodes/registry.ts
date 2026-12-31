@@ -3,6 +3,7 @@ import { resolveProductVersion } from "../../product-version.js";
 import { workerAdmissionMatches, workerGenerationTokenMatches, WORKER_PROTOCOL_VERSION, type WorkerAdmission, type WorkerUpgradeState } from "./admission.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
+import type { SqlExecutor } from "../../db-types.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 import { parseRemoteWorkerEndpoint, type WorkerEndpointPolicy } from "./endpoint.js";
 import { workerPtyCircuit } from "./pty-circuit.js";
@@ -853,8 +854,8 @@ export async function readWorkerProbeState(workerId: string): Promise<{
  * 只能由人工/维护流程在确认宿主侧已没有遗留探针后调用。
  * 必须带上人工核对时的轮次令牌：迟到的旧清除不能抹掉下一轮。
  */
-export async function clearWorkerProbeUnknown(workerId: string, expectedToken: string): Promise<boolean> {
-  const rows = await sql<{ id: string }[]>`
+export async function clearWorkerProbeUnknown(workerId: string, expectedToken: string, db: SqlExecutor = sql): Promise<boolean> {
+  const rows = await db<{ id: string }[]>`
     UPDATE worker_nodes
        SET dispatch_probe_unknown_at = NULL,
            dispatch_probe_started_at = NULL,
