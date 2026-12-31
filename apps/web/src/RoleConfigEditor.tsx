@@ -18,7 +18,7 @@ import {
   resolvePlatformTools,
   type PlatformToolName,
 } from "@deepsonar/shared-types";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   roleConfigUpdateFields,
@@ -154,6 +154,10 @@ function RoleConfigForm({
   activeSection: controlledSection,
   onSectionChange,
 }: RoleConfigEditorProps) {
+  const configListRevisionRef = useRef(configListRevision);
+  useLayoutEffect(() => {
+    configListRevisionRef.current = configListRevision;
+  }, [configListRevision]);
   const [createdAgainst, setCreatedAgainst] = useState<symbol | null>(null);
   const [activeView, setActiveView] = useState(initial);
   const isNewProjectOverride = Boolean(projectId && activeView?.project_id !== projectId);
@@ -167,12 +171,13 @@ function RoleConfigForm({
   // 反馈跟随用户编辑轮次，不跟随后台刷新生成的表单对象。
   const [editRevision, setEditRevision] = useState(0);
   const { flash, clear, message } = useOperationFeedback(String(editRevision));
-  const editForm: typeof setForm = (next) => {
-    setEditRevision((revision) => revision + 1);
-    setForm(next);
-  };
   const [baselineBusy, setBaselineBusy] = useState(false);
   const [baselineError, setBaselineError] = useState<string | null>(null);
+  const editForm: typeof setForm = (next) => {
+    setEditRevision((revision) => revision + 1);
+    setBaselineError(null);
+    setForm(next);
+  };
 
   const section = controlledSection ?? internalSection;
   const setSection = (next: RoleEditorSection) => {
@@ -229,7 +234,6 @@ function RoleConfigForm({
     if (removed) editForm(next);
     else setForm(next);
     setError(null);
-    if (sourceChanged || removed) setBaselineError(null);
   }
 
   useEffect(() => {
@@ -295,11 +299,11 @@ function RoleConfigForm({
   const resetChanges = () => {
     editForm(baseline);
     setError(null);
-    setBaselineError(null);
   };
 
   const submit = async () => {
     clear();
+    setBaselineError(null);
     try {
       if (isBuiltin && form.instructions_mode === "replace" && form.instructions_markdown.trim().length === 0) {
         setError("替换模式下指令正文不能为空；如需恢复默认请切回追加并留空。");
@@ -330,10 +334,10 @@ function RoleConfigForm({
       setError(null);
       const updated = await onSave(body);
       if (updated) {
-        if (body.expected_config_id === null) setCreatedAgainst(configListRevision);
+        // 提交期间旧 GET 可能已回填，以写入成功时的列表为准。
+        if (body.expected_config_id === null) setCreatedAgainst(configListRevisionRef.current);
         setActiveView(updated);
         setForm((current) => current === form ? formOf(updated) : current);
-        setBaselineError(null);
       }
     } catch (e) {
       const conflict = e instanceof ApiRequestError && e.errorCode === "ROLE_CONFIG_VERSION_CONFLICT";
@@ -371,8 +375,9 @@ function RoleConfigForm({
       setActiveView(updated);
       onInstructionsSynced?.();
     } catch (e) {
-      if (e instanceof ApiRequestError && e.status === 409) {
-        setBaselineError(conflictMessage);
+      if (e instanceof ApiRequestError && (e.status === 404 || e.status === 409)) {
+        setCreatedAgainst(null);
+        setBaselineError(e.status === 404 ? "角色配置已不存在，请核对最新配置。" : conflictMessage);
         onInstructionsSynced?.();
       } else if (e instanceof ApiRequestError && (e.status === 401 || e.status === 403)) {
         setBaselineError(e.status === 403 ? "当前账号无权修改提示词。" : "身份验证失败，未能修改提示词。");
