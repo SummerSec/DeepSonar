@@ -88,7 +88,6 @@ export { lockCurrentProvisioningAttempt };
 const DISPATCHER_EXCEPTION_FALLBACK = "exception";
 
 function nonEmptyDispatcherFailureMessage(error: unknown, composed: string): string {
-  if (isPgInputErrorMessage(composed)) return EVENT_PAYLOAD_CONTROL_CHARACTERS_MESSAGE;
   const trimmed = composed.trim();
   if (trimmed) return trimmed;
   if (error instanceof Error) {
@@ -109,27 +108,25 @@ export function classifyDispatcherFailure(error: unknown): { reason: string; mes
   if (error instanceof DeviceNotAvailableError) {
     return { reason: "device_not_available", message: `device_not_available: ${error.message}` };
   }
-  const errorCode = error && typeof error === "object" && "code" in error
-    ? (error as { code?: unknown }).code
-    : null;
-  const message = formatDispatcherFailureMessage(error);
-  if (message === EVENT_PAYLOAD_CONTROL_CHARACTERS_MESSAGE) {
-    return { reason: EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON, message };
+  const errorCode = error && typeof error === "object" && "code" in error ? error.code : null;
+  // 先用完整上下文判断业务原因，再隐藏混入其中的数据库详情。
+  const { message, pgInput } = dispatcherFailureDetails(error);
+  if (errorCode === "PLATFORM_COMPLETION_BLOCKED") {
+    return { reason: "platform_completion_blocked", message: pgInput ? "PLATFORM_COMPLETION_BLOCKED: 平台阻止了完成提交。" : message };
   }
-  if (errorCode === "PLATFORM_HANDLER_FAILED") {
+  if (errorCode === "PLATFORM_HANDLER_FAILED" && !pgInput) {
     return { reason: "platform_handler_failed", message };
   }
-  if (errorCode === "PLATFORM_COMPLETION_BLOCKED") {
-    return { reason: "platform_completion_blocked", message };
-  }
+  // #1032：凭据守卫是永久拒绝，不得进入自动重试。
+  if (isCredentialInBusinessDataMessage(message)) return { reason: CREDENTIAL_IN_BUSINESS_DATA_REASON,
+    message: formatCredentialInBusinessDataMessage(pgInput ? "请求含凭据，网关已拒绝。" : message) };
   if (isContextWindowExceededMessage(message)) {
-    return { reason: CONTEXT_WINDOW_EXCEEDED_REASON, message };
+    return { reason: CONTEXT_WINDOW_EXCEEDED_REASON, message: pgInput ? "模型上下文超出上限。" : message };
   }
   if (isPiStreamTruncationMessage(message)) {
-    return { reason: PI_STREAM_TRUNCATED_REASON, message };
+    return { reason: PI_STREAM_TRUNCATED_REASON, message: pgInput ? "模型响应流提前中断。" : message };
   }
-  // #1032 P1-3：凭据守卫拒绝是平台永久失败，早于 fallback，且不被任何自动重试路径消费。
-  if (isCredentialInBusinessDataMessage(message)) return { reason: CREDENTIAL_IN_BUSINESS_DATA_REASON, message: formatCredentialInBusinessDataMessage(message) };
+  if (pgInput) return { reason: EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON, message: EVENT_PAYLOAD_CONTROL_CHARACTERS_MESSAGE };
   // #1473：沙箱起不来不要一律落成 "exception"，否则按原因聚合算不出来。
   const sandboxFailure = classifySandboxStartFailure(message);
   if (sandboxFailure) return { reason: sandboxFailure, message };
@@ -141,17 +138,20 @@ function scrubDispatcherText(value: string): string {
   return value.replace(/[\u0000-\u001f\u007f]/gu, " ");
 }
 
-/** Keep provider error details that are otherwise hidden behind SDK wrappers. */
 export function formatDispatcherFailureMessage(error: unknown): string {
+  return classifyDispatcherFailure(error).message;
+}
+
+/** 保留嵌套错误用于分类。数据库错误只检查原始字段，避免把拼接的数字误认成错误码。 */
+function dispatcherFailureDetails(error: unknown): { message: string; pgInput: boolean } {
   const message = scrubDispatcherText(error instanceof Error ? error.message : String(error));
-  if (!error || typeof error !== "object") return nonEmptyDispatcherFailureMessage(error, message);
+  if (!error || typeof error !== "object") return { message: nonEmptyDispatcherFailureMessage(error, message), pgInput: isPgInputErrorMessage(error) };
   const value = error as Record<string, unknown>;
   const objects: Record<string, unknown>[] = [value];
   for (const key of ["error", "response", "responseBody", "rawResponse", "data", "body", "details", "cause"]) {
     const nested = value[key];
     if (nested && typeof nested === "object" && !Array.isArray(nested)) objects.push(nested as Record<string, unknown>);
   }
-  if (objects.some(isPgInputErrorMessage)) return EVENT_PAYLOAD_CONTROL_CHARACTERS_MESSAGE;
   const details = objects.flatMap((item) => [
     item.code,
     item.statusCode,
@@ -160,10 +160,11 @@ export function formatDispatcherFailureMessage(error: unknown): string {
     item.detail,
   ]).filter((item) => item !== undefined && item !== null && String(item).trim() !== "").map((item) => scrubDispatcherText(String(item)));
   const unique = [...new Set(details)].filter((item) => !message.includes(item));
-  const composed = unique.length > 0
+  // 原始 400 JSON 必须完整匹配；拼接嵌套错误会破坏凭据拒绝的结尾。
+  const composed = unique.length > 0 && !isCredentialInBusinessDataMessage(message)
     ? (message.trim() ? `${message} (${unique.join("; ")})` : unique.join("; "))
     : message;
-  return nonEmptyDispatcherFailureMessage(error, composed);
+  return { message: nonEmptyDispatcherFailureMessage(error, composed), pgInput: objects.some(isPgInputErrorMessage) };
 }
 
 /** Transient OpenSandbox provision failures (startup, hostfwd/proxy upload) eligible for one automatic retry. */
@@ -1272,19 +1273,17 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       attemptId, projectId: current.project_id, canvasId: current.canvas_id, ok: false, error: e,
     }).catch(error => warnSwallowedError("dispatcher", "record_upload_failure", error, { jobId, attemptId }));
     if (uploadTrial) await recordUploadFailure();
-    const rawMessage = formatDispatcherFailureMessage(e);
+    const classified = classifyDispatcherFailure(e);
+    const rawMessage = classified.message;
     const details = e && typeof e === "object" && "code" in e
       ? (e as { code?: unknown; metadata?: { bucket?: unknown; retry_after_sec?: unknown; limit?: unknown } })
       : null;
     // 对执行器边界后的限流错误保留稳定、低基数观测，不序列化事件正文。
-    const classified = classifyDispatcherFailure(e);
     const failureReason = classified.reason;
-    const formatted = e instanceof RuntimeImageNotReadyError
-      ? classified.message
-      : details?.code === "event_rate_limited"
+    const formatted = details?.code === "event_rate_limited"
       ? `${rawMessage} (code=event_rate_limited bucket=${String(details.metadata?.bucket ?? "unknown")} retry_after_sec=${String(details.metadata?.retry_after_sec ?? "unknown")} limit=${String(details.metadata?.limit ?? "unknown")})`
       : rawMessage;
-    let msg = formatted.trim() || classified.message.trim() || DISPATCHER_EXCEPTION_FALLBACK;
+    let msg = formatted.trim() || DISPATCHER_EXCEPTION_FALLBACK;
     // #1314：数据库冲突的原文含 PID/事务号，终态错误只保留稳定类别（不承诺无外部效果、不承诺可重试）。
     msg = sanitizeTerminalMessage(msg, e);
     // #1032 P1-3：终态失败以平台稳定错误码开头，不再以 CLI 进程退出文案收尾。
