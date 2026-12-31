@@ -138,6 +138,9 @@ for (const mounted of [true, false]) {
       assert.ok(dialog);
       assert.match(dialog.textContent ?? "", /无法恢复.*释放配额.*回收只读卷/);
       assert.match(dialog.textContent ?? "", mounted ? /只读审计/ : /宽限期后将永久清理/);
+      const confirm = [...dialog.querySelectorAll("button")].find(button => button.textContent?.trim() === "归档快照");
+      assert.ok(confirm);
+      assert.equal(confirm.classList.contains("bg-red-600"), !mounted);
       await env.click(action, dialog);
       assert.equal(submit.mock.callCount(), action === "取消" ? 0 : 1);
     }

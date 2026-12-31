@@ -107,6 +107,7 @@ export function snapshotArchivePrompt(item: WorkspaceSnapshotItem) {
     title: `归档${WORKSPACE_SNAPSHOT_KIND_LABEL[item.kind]} v${item.snapshot_version}？`,
     description: `归档后无法恢复。系统将释放配额并回收只读卷。${retention}`,
     confirmLabel: "归档快照",
+    tone: item.total_ref_count === 0 ? "danger" as const : "default" as const,
   };
 }
 
