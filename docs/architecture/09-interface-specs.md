@@ -545,6 +545,10 @@ WS 使用一次性 ticket、项目/Job scope 与本地 Evidence catch-up。`stre
 
 transfer 域校验格式、hash、版本/计数、项目 scope、路径与 provenance。导入可保留历史 Job 终态、旧 Attempt/effect 与 provenance，但不能恢复历史 token、沙箱或 secret，也不直接授权新 active execution；重跑须按当前 admission 与 snapshot 重新治理，导入与导出均写审计。
 
+仅 `pending` 可认领导出。收集完再切换到 `packaging`。取消先完成时，即使文件已写完也不发布。导入预览和应用只能从 `uploaded`、`preview_ready` 或 `failed` 认领。项目导入成功后再次应用只读已有回执，平台导入拒绝重复应用。`POST /imports/:id/cancel` 也可取消 `applying`：取消先提交则业务写入回滚，应用先提交则取消返回 409。
+
+[迁移租约](../../apps/scheduler/src/transfer/lease.ts)以 `attempts` 区分认领批次。执行者定期续租，推进或写回结果时须仍持有本次有效租约。导入的业务写入与成功回执在同一事务提交。[后台任务](../../apps/scheduler/src/transfer/worker.ts)将租约过期或缺失的 `collecting`、`packaging`、`validating`、`applying` 标为 `failed`（`LEASE_EXPIRED`），不自动重放。见[并发和故障注入测试](../../apps/scheduler/src/transfer/lease.integration.test.ts)。
+
 项目 `POST /projects/:id/exports/preview` 和 `POST /projects/:id/exports` 使用同一请求。`include_blobs` 默认为假。`tasks` v3 迁移消息、成功任务报告和固定引用，选中 `findings` 还迁移成功的单项报告。预览的 `asset_history` 分列记录、未记录引用的报告、引用数、原件数和字节数，选项中没有任务时为空。列表和详情用实际导出结果及 `download_allowed` 描述当前可下载范围。
 
 携带原件仅适用于任务记录，下载前重新核对权限和包摘要。导入预检与应用都校验包内声明。任务记录只能导入新项目。`asset_history.mode` 为 `references_only` 或 `with_originals`，承诺原件却缺件时报错。授权与复查规则见[迁移专题](../SHARED_ASSET_BLOB_STORE.md#跨实例带走引用或原件)。
