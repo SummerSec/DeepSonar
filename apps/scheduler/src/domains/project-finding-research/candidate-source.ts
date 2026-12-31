@@ -1,6 +1,6 @@
 import type { TransactionSql } from 'postgres';
-import { sql } from '../../db.js';
 import { loadFeatureSource } from './store.js';
+import { featureSourceFrom } from './source-sql.js';
 import {
   EXTRACTOR_VERSION, NORMALIZATION_VERSION, RELATION_RULE_VERSION, sourceInputDigest,
   type FindingFeatures, type FindingFeatureSource,
@@ -32,7 +32,7 @@ interface CandidateSourceBatchRow extends FindingFeatureSource {
 
 /** Full internal input digest is private freshness metadata, never an API field. */
 export async function loadCandidateSource(tx: TransactionSql, id: string, project?: string | null) {
-  const source = await loadFeatureSource(tx as unknown as typeof sql, id);
+  const source = await loadFeatureSource(tx, id);
   if (!source || (project && source.project_id !== project)) return null;
   const evidence = (source.artifact_evidence as { evidence?: unknown[] } | undefined)?.evidence;
   if (Array.isArray(evidence) && evidence.length >= 129) throw new Error('CANDIDATE_EVIDENCE_BUDGET_EXCEEDED');
@@ -71,11 +71,7 @@ export async function loadCandidateSourcesBatch(
       left(f.summary, greatest(0, ${CANDIDATE_TEXT_LIMIT} - char_length(f.title) - coalesce(char_length(f.location), 0))) AS decl_summary,
       encode(sha256(convert_to(jsonb_build_array(f.title, f.location, f.summary, f.profile, f.category)::text, 'UTF8')), 'hex') AS declaration_stamp,
       char_length(f.title) + coalesce(char_length(f.location), 0) + coalesce(char_length(f.summary), 0) > ${CANDIDATE_TEXT_LIMIT} AS text_truncated
-    FROM findings f
-    JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
-    JOIN canvases c ON c.id = j.canvas_id AND c.project_id = f.project_id
-    LEFT JOIN artifacts a ON a.id = f.artifact_id AND a.project_id = f.project_id AND a.job_id = f.job_id AND a.canvas_id = j.canvas_id
-    WHERE (f.artifact_id IS NULL OR a.id IS NOT NULL)
+    ${featureSourceFrom(tx)}
       AND f.project_id = ${project}::uuid
       AND f.id = ANY(${uniqueIds}::uuid[])`;
 

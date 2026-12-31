@@ -4,6 +4,7 @@ import { rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import postgres from "postgres";
+import { asSqlExecutor } from "./db-types.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -99,7 +100,39 @@ if (!testDatabaseUrl) {
         return res.json() as { id: string; version_id: string; content_sha256: string };
       };
 
-      // 1. wipeCanvasRuntimeData 即时删除未提升无引用 canvas_artifact，保留 promoted 与被引用工件。
+      const directory = `/projects/${projectId}/shared-assets`;
+      const policy = async (payload: Record<string, unknown>) => {
+        const res = await app.inject({ method: "PATCH", url: `${directory}/policy`, headers: auth, payload });
+        assert.equal(res.statusCode, 200, res.payload);
+        return res.json();
+      };
+      const sweep = async (payload: Record<string, unknown>) => {
+        const res = await app.inject({ method: "POST", url: `${directory}/retention/sweep`, headers: auth, payload });
+        assert.equal(res.statusCode, 200, res.payload);
+        return res.json();
+      };
+      const hold = async (id: string, review_hold: boolean) => {
+        const res = await app.inject({ method: "PATCH", url: `/shared-assets/${id}/review-hold`, headers: auth, payload: { review_hold } });
+        assert.equal(res.statusCode, 200, res.payload);
+      };
+      assert.equal((await policy({ retention_enabled: true })).purge_enabled, false);
+      const unapproved = await upload("tmp/retained.txt", "未授权时保留", {
+        "x-asset-lifecycle": "canvas_artifact", "x-asset-source-canvas-id": canvasA,
+      });
+      const deleteCanvas = async (id: string) => {
+        const res = await app.inject({ method: "DELETE", url: `/tasks/${id}`, headers: auth });
+        assert.equal(res.statusCode, 200, res.payload);
+      };
+      await deleteCanvas(canvasA);
+      assert.equal((await sql`SELECT id FROM shared_assets WHERE id = ${unapproved.id}`).length, 1);
+      await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasA}, ${projectId}, '重置测试')`;
+      assert.equal((await policy({ purge_enabled: true })).purge_enabled, true);
+
+      // 删除任务保留已提升和人工保留的工件。
+      const heldArtifact = await upload("tmp/review.txt", "人工审核", {
+        "x-asset-lifecycle": "canvas_artifact", "x-asset-source-canvas-id": canvasA,
+      });
+      await hold(heldArtifact.id, true);
       const tempArtifact = await upload("tmp/canvas-only.txt", "canvas-temp-unique", {
         "x-asset-lifecycle": "canvas_artifact",
         "x-asset-source-canvas-id": canvasA,
@@ -108,15 +141,17 @@ if (!testDatabaseUrl) {
         "x-asset-lifecycle": "canvas_artifact",
         "x-asset-source-canvas-id": canvasA,
       });
+      await hold(promotedArtifact.id, true);
       const promoteRes = await app.inject({
         method: "POST",
         url: `/shared-assets/${promotedArtifact.id}/promote`,
         headers: auth,
       });
       assert.equal(promoteRes.statusCode, 200, promoteRes.payload);
+      assert.equal(promoteRes.json().review_hold, true);
 
-      const purgedByWipe = await retentionModule.purgeCanvasArtifactsForCanvas(sql, canvasA);
-      assert.equal(purgedByWipe, 1);
+      await deleteCanvas(canvasA);
+      assert.equal((await sql`SELECT id FROM shared_assets WHERE id = ${heldArtifact.id} AND review_hold`).length, 1);
       const [tempAfterWipe] = await sql`SELECT id FROM shared_assets WHERE id = ${tempArtifact.id}`;
       assert.equal(tempAfterWipe, undefined);
       const [promotedAfterWipe] = await sql`SELECT id, lifecycle FROM shared_assets WHERE id = ${promotedArtifact.id}`;
@@ -214,18 +249,87 @@ if (!testDatabaseUrl) {
 
       // 4. Stage 2：满 30 天宽限期的归档资产仅删除无报告/无消息/无活跃作业引用者
       await sql`UPDATE shared_assets SET archived_at = now() - interval '35 days' WHERE id IN (${citedOld.id}, ${msgOld.id}, ${orphanReusable.id})`;
-      const sweep2 = await app.inject({
-        method: "POST",
-        url: `/projects/${projectId}/shared-assets/retention/sweep`,
-        headers: auth,
-        payload: { dry_run: false },
-      });
-      assert.equal(sweep2.statusCode, 200, sweep2.payload);
-      assert.equal(sweep2.json().archived_purged_count, 1);
+      assert.equal((await sweep({ dry_run: false })).archived_purged_count, 0);
+      const archivePreview = await sweep({ dry_run: true });
+      assert.deepEqual(archivePreview.purge_candidates.map((item: { asset_id: string }) => item.asset_id), [orphanReusable.id]);
+      await hold(orphanReusable.id, true);
+      const approved = { dry_run: false, confirm_purge: archivePreview.purge_candidates };
+      assert.equal((await sweep(approved)).archived_purged_count, 0);
+      const protectedList = await app.inject({ method: "GET", url: `${directory}?status=archived`, headers: auth });
+      const byId = (id: string) => protectedList.json().items.find((item: { id: string }) => item.id === id);
+      assert.ok(byId(orphanReusable.id).retention.hold_reasons.includes("review_hold"));
+      assert.equal(byId(msgOld.id).usage.observation_state, "observed");
+      assert.ok(byId(msgOld.id).retention.hold_reasons.includes("attached_to_message"));
+      await hold(orphanReusable.id, false);
+      assert.equal((await sweep({ ...approved, confirm_purge: [{ ...archivePreview.purge_candidates[0], current_version: 2 }] })).archived_purged_count, 0);
+      assert.equal((await sweep(approved)).archived_purged_count, 1);
       const [purgedRow] = await sql`SELECT id FROM shared_assets WHERE id = ${orphanReusable.id}`;
       assert.equal(purgedRow, undefined);
       const keptRows = await sql`SELECT id FROM shared_assets WHERE id IN (${citedOld.id}, ${msgOld.id})`;
       assert.equal(keptRows.length, 2);
+
+      // 同一批数据库事实在目录、预览、执行和后台巡检下保持一致。
+      const cases = [
+        ["完成", {}, "succeeded", "completed", true],
+        ["归档", {}, null, null, true],
+        ["缺少终态", {}, "succeeded", null, false],
+        ["未知", {}, "succeeded", "unknown", false],
+        ["待调度", {}, "succeeded", "analysis_complete", false],
+        ["失败", {}, "failed", "completed", false],
+        ["暂停", { hub_paused: true }, "succeeded", "completed", false],
+        ["收敛暂停", { convergence: { hub_paused: true } }, "succeeded", "completed", false],
+        ["人工暂停", { execution_control: { paused: true } }, "succeeded", "completed", false],
+        ["自动停止", { convergence: { auto_stopped: true } }, "succeeded", "completed", false],
+        ["未来调度", { schedule: { start_at: "2099-01-01T00:00:00Z" } }, "succeeded", "completed", false],
+        ["等待确认", { convergence: { pending_confirmed_ids: [randomUUID()] } }, "succeeded", "completed", false],
+      ] as const;
+      const ids = new Map<string, boolean>();
+      for (const [title, target, job, root, eligible] of cases) {
+        const id = randomUUID();
+        const archived = title === "归档";
+        await sql`INSERT INTO canvases(id, project_id, title, target_json, status, archived_at)
+          VALUES (${id}, ${projectId}, ${title}, ${sql.json(target)}, ${archived ? "archived" : "active"},
+          CASE WHEN ${archived} THEN now() - interval '8 days' END)`;
+        if (job) await sql`INSERT INTO jobs(project_id, canvas_id, type, status, agent_snapshot_json, started_at, finished_at)
+          VALUES (${projectId}, ${id}, 'audit', ${job}, '{}', now() - interval '9 days', now() - interval '8 days')`;
+        if (root) await sql`INSERT INTO canvas_nodes(canvas_id, node_type, title, status, updated_at)
+          VALUES (${id}, 'root', ${title}, ${root}, now() - interval '8 days')`;
+        const item = await upload(`tmp/${id}.txt`, title, {
+          "x-asset-lifecycle": "canvas_artifact", "x-asset-source-canvas-id": id,
+        });
+        await sql`UPDATE shared_asset_versions SET created_at = now() - interval '8 days' WHERE asset_id = ${item.id}`;
+        ids.set(item.id, eligible);
+      }
+      await policy({ purge_enabled: false });
+      assert.equal((await sweep({ dry_run: true })).canvas_artifacts_eligible_count, 0);
+      assert.equal((await retentionModule.runSharedAssetRetentionCleanupPass({ runBlobGc: false })).canvasArtifactsPurgedCount, 0);
+      await policy({ purge_enabled: true });
+      const preview = await sweep({ dry_run: true });
+      assert.equal(preview.canvas_artifacts_eligible_count, 2);
+      const listed = await app.inject({ method: "GET", url: `${directory}?lifecycle=canvas_artifact&limit=100`, headers: auth });
+      assert.equal(listed.statusCode, 200, listed.payload);
+      const detached = listed.json().items.find((item: { id: string }) => item.id === unapproved.id);
+      assert.deepEqual(detached.retention.hold_reasons, ["canvas_unfinished"]);
+      assert.equal(detached.retention.eligible, false);
+      for (const [id, eligible] of ids) {
+        assert.equal(preview.purge_candidates.some((item: { asset_id: string }) => item.asset_id === id), eligible);
+        const projection = listed.json().items.find((item: { id: string }) => item.id === id).retention;
+        assert.equal(projection.action, "purge");
+        assert.equal(projection.eligible, eligible);
+      }
+      const first = await sweep({ dry_run: true, limit: 1 });
+      assert.equal(first.candidates.length + first.purge_candidates.length, 1);
+      assert.equal((await sweep({ dry_run: false })).canvas_artifacts_purged_count, 0);
+      const later = await upload("docs/newly-expired.txt", "预览后才到期");
+      await sql`UPDATE shared_asset_versions SET created_at = now() - interval '120 days' WHERE asset_id = ${later.id}`;
+      const confirmed = await sweep({ dry_run: false, limit: 1, confirm_archive: [], confirm_purge: first.purge_candidates });
+      assert.equal(confirmed.canvas_artifacts_purged_count, 1);
+      assert.equal(confirmed.archived_count, 0);
+      assert.equal((await sql`SELECT status FROM shared_assets WHERE id = ${later.id}`)[0]?.status, "active");
+      assert.equal((await retentionModule.runSharedAssetRetentionCleanupPass({ runBlobGc: false })).canvasArtifactsPurgedCount, 1);
+      for (const [id, eligible] of ids) {
+        assert.equal((await sql`SELECT id FROM shared_assets WHERE id = ${id}`).length, eligible ? 0 : 1);
+      }
 
       // 5. 安全孤儿 Blob GC：保护知识/技能共享对象，删除真正孤儿对象，并验证并发上传复用竞态
       const knowledgeObj = await knowledgeBlobsModule.writeKnowledgeBlob(sql, { title: "protected-knowledge" });
@@ -278,6 +382,102 @@ if (!testDatabaseUrl) {
       assert.equal(raceGc.skippedReferenced, 1);
       assert.equal(raceGc.deletedCount, 0);
       assert.equal(await store.exists(blobStoreModule.sharedAssetBlobUri(raceObj.hash)), true);
+
+      // 并发 GC 在发布事务提交前看到旧孤儿；二次核查必须等待同一摘要锁。
+      const { persistSkillSourceManifest } = await import("./job-skill-catalog.js");
+      const manifest = { sourceId: randomUUID(), commitSha: null, catalog: [] };
+      const hash = await sql.begin(tx => persistSkillSourceManifest(tx, manifest));
+      await sql`UPDATE shared_asset_blobs SET created_at = now() - interval '2 hours' WHERE content_sha256 = ${hash}`;
+      let racingGc: ReturnType<typeof blobGcModule.reclaimOrphanSharedAssetBlobs> | undefined;
+      await sql.begin(async tx => {
+        assert.equal(await persistSkillSourceManifest(tx, manifest), hash);
+        let start!: () => void;
+        const scanned = new Promise<void>(resolve => { start = resolve; });
+        racingGc = blobGcModule.reclaimOrphanSharedAssetBlobs({
+          db: sql, store, onBeforeVerifyCandidate: async key => { if (key === hash) start(); },
+        });
+        await Promise.race([scanned, racingGc.then(() => assert.fail("未命中并发窗口"))]);
+        const [held] = await sql`SELECT NOT pg_try_advisory_xact_lock(hashtextextended(${"shared-asset-blob:" + hash}, 0)) AS blocked`;
+        assert.equal(held.blocked, true);
+        await tx`INSERT INTO skill_sources(id,name,repo_url,catalog_snapshot_hash)
+          VALUES (${manifest.sourceId}, 'GC 并发发布', 'http://127.0.0.1/catalog', ${hash})`;
+      });
+      assert.ok((await racingGc)?.skippedReferenced);
+      assert.equal(await store.exists(blobStoreModule.sharedAssetBlobUri(hash)), true);
+
+      const knowledge = { title: "复用旧知识" };
+      const reuse = await knowledgeBlobsModule.writeKnowledgeBlob(sql, knowledge);
+      await sql.begin(tx => knowledgeBlobsModule.registerKnowledgeBlob(asSqlExecutor(tx), reuse.hash, reuse.bytes));
+      await sql`UPDATE shared_asset_blobs SET created_at = now() - interval '2 hours' WHERE content_sha256 = ${reuse.hash}`;
+      const refreshed = await blobGcModule.reclaimOrphanSharedAssetBlobs({
+        db: sql, store, onBeforeVerifyCandidate: async key => {
+          if (key === reuse.hash) await knowledgeBlobsModule.writeKnowledgeBlob(sql, knowledge);
+        },
+      });
+      assert.ok(refreshed.skippedTooYoung);
+      await sql.begin(tx => knowledgeBlobsModule.registerKnowledgeBlob(asSqlExecutor(tx), reuse.hash, reuse.bytes));
+
+      // 对象已删但响应丢失，或延迟约束导致元数据提交失败：下一轮只对账，不再次删除。
+      for (const failure of ["响应丢失", "提交失败"]) {
+        const orphan = await knowledgeBlobsModule.writeKnowledgeBlob(sql, { failure });
+        await sql.begin(tx => knowledgeBlobsModule.registerKnowledgeBlob(asSqlExecutor(tx), orphan.hash, orphan.bytes));
+        const uri = blobStoreModule.sharedAssetBlobUri(orphan.hash);
+        const originalBytes = await store.get(uri);
+        await sql`UPDATE shared_asset_blobs SET created_at = now() - interval '2 hours' WHERE content_sha256 = ${orphan.hash}`;
+        if (failure === "提交失败") {
+          await sql.unsafe(`
+            CREATE FUNCTION reject_gc_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+              BEGIN RAISE EXCEPTION 'gc_commit_failed'; END $$;
+            CREATE CONSTRAINT TRIGGER reject_gc_commit AFTER DELETE ON shared_asset_blobs
+              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_gc_commit()`);
+        }
+        let attempts = 0;
+        const failingStore = {
+          kind: store.kind, get: store.get.bind(store), put: store.put.bind(store),
+          materializeLocal: store.materializeLocal.bind(store), exists: store.exists.bind(store),
+          delete: async (key: string) => {
+            attempts++;
+            const deleted = await store.delete!(key);
+            if (failure === "响应丢失") throw new Error("对象删除响应丢失");
+            return deleted;
+          },
+        };
+        const failed = await blobGcModule.reclaimOrphanSharedAssetBlobs({ store: failingStore });
+        assert.equal(failed.failedCount, 1);
+        assert.equal(await store.exists(uri), false);
+        assert.equal((await sql`SELECT gc_pending FROM shared_asset_blobs WHERE content_sha256 = ${orphan.hash}`)[0]?.gc_pending, true);
+        const blocked = await app.inject({
+          method: "POST", url: directory, headers: {
+            ...auth, "content-type": "application/octet-stream", "x-asset-key": "blocked.json",
+            "x-asset-content-type": "application/json",
+          }, payload: originalBytes,
+        });
+        assert.equal(blocked.statusCode, 503, blocked.payload);
+        assert.equal(blocked.json().error, "asset_blob_gc_pending");
+        if (failure === "提交失败") await sql.unsafe("DROP TRIGGER reject_gc_commit ON shared_asset_blobs; DROP FUNCTION reject_gc_commit()");
+        const recovered = await blobGcModule.reclaimOrphanSharedAssetBlobs({ store: failingStore });
+        assert.deepEqual(recovered.deletedHashes, [orphan.hash]);
+        assert.equal(attempts, 1);
+      }
+
+      // 一个项目的写入失败不阻塞其他项目和全库回收。
+      const broken = await upload("tmp/trigger.txt", "注入归档故障");
+      const healthyId = randomUUID();
+      const healthyAsset = randomUUID();
+      await sql`INSERT INTO projects(id, name) VALUES (${healthyId}, '正常项目')`;
+      await sql`INSERT INTO shared_assets(id,scope_type,project_id,logical_key,origin,status,current_version)
+        VALUES (${healthyAsset},'project',${healthyId},'ok.txt','human','active',1)`;
+      await sql`INSERT INTO shared_asset_versions(asset_id,version,content_sha256,bytes,content_type,origin)
+        SELECT ${healthyAsset},1,content_sha256,bytes,content_type,origin FROM shared_asset_versions WHERE asset_id = ${broken.id}`;
+      await sql`UPDATE shared_asset_versions SET created_at = now() - interval '120 days' WHERE asset_id IN (${healthyAsset},${broken.id})`;
+      await sql.unsafe(`
+        CREATE FUNCTION reject_project_archive() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN IF OLD.logical_key = 'tmp/trigger.txt' THEN RAISE EXCEPTION 'injected'; END IF; RETURN NEW; END $$;
+        CREATE TRIGGER reject_project_archive BEFORE UPDATE ON shared_assets FOR EACH ROW EXECUTE FUNCTION reject_project_archive()`);
+      const isolated = await retentionModule.runSharedAssetRetentionCleanupPass();
+      assert.ok(isolated.blobGc);
+      assert.equal((await sql`SELECT status FROM shared_assets WHERE id = ${healthyAsset}`)[0]?.status, "archived");
+      assert.equal((await sql`SELECT status FROM shared_assets WHERE id = ${broken.id}`)[0]?.status, "active");
     } finally {
       if (closeApp) await closeApp().catch(() => {});
       if (endSql) await endSql().catch(() => {});

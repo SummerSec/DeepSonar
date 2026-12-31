@@ -4,6 +4,7 @@ import path from "node:path";
 import { config } from "../config.js";
 import { assertSharedAssetBlobUri, getSharedAssetBlobStore, sharedAssetBlobUri } from "../blob-store/index.js";
 import type { sql } from "../db.js";
+import { lockSharedAssetBlob } from "../domains/shared-assets/blob-gc.js";
 import { validateAssetContentType } from "../domains/shared-assets/index.js";
 import { checkedOriginal, historyError, referenceKey, type AssetHistory, type HistoricalReference } from "./history.js";
 import { type OpenedPack } from "./pack.js";
@@ -17,6 +18,9 @@ async function importOriginals(tx: typeof sql, project: string, files: Map<strin
   const groups = new Map<string, string>();
   if (!data.originals.length) return versions;
   const store = getSharedAssetBlobStore();
+  for (const hash of [...new Set(data.originals.map(ref => ref.content_sha256))].sort()) {
+    await lockSharedAssetBlob(tx, hash);
+  }
   for (const ref of data.originals) {
     const key = referenceKey(ref);
     const content = files.get(`originals/${key}`)!;

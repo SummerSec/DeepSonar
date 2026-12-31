@@ -902,9 +902,10 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：shared asset 必须声明 platform/project/finding scope、origin、logical key、版本和 SHA-256 CAS Blob；finding asset 必须与 Finding 同项目，key 必须拒绝绝对路径、`.`/`..`、反斜杠和控制字符。
 - 项目对平台共享文件的访问策略在读取和更新时返回相同类型的修订号，客户端可直接比较保存结果与重读值。
+- 可恢复归档不授予永久删除权限。巡检、任务重试与删除仅按项目显式授权清理；人工审核保留、暂停、未完成或终态未知的画布工件不得按周期删除。手动永久删除必须确认预览项，提交时重新核对项目、版本与保护条件。
 - 消息附件和报告列出的文件只能按原引用复查。先校验项目归属和读取权限，再判断隔离、归档及完整性。隔离覆盖全部版本，禁止通过归档或删除改写其状态。按块校验完整原件，限制并发查阅，提交响应前再次核对隔离状态。
 - **决策来源**：资产可能是 PoC、证书、二进制或报告附件，需内容寻址和项目/Finding 隔离。
-- **实现状态**：as-built；数据库 trigger、key/MIME/size 校验共同约束 scope。#1649 在用户查阅时核对历史引用、版本及完整字节。普通目录和通用读取只接受活跃资产。
+- **实现状态**：as-built；数据库 trigger、key/MIME/size 校验共同约束 scope。#1649 在用户查阅时核对历史引用、版本及完整字节。目录区分活跃和归档，通用读取只接受活跃资产。
 - **代码入口**：[Shared asset application](../../apps/scheduler/src/domains/shared-assets/application.ts)、[shared asset schema](../../database/schema.sql)、[BlobStore](../../apps/scheduler/src/blob-store)、[查阅路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)。
 - **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:web-facts`。
 
@@ -919,6 +920,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 ### FR-ASSET-003 Job 资产选择和只读挂载冻结
 
 - **规范要求**：Job 必须按 project/Finding scope 解析当前 asset versions，计算 selection revision，记录 `job_shared_asset_versions` 并将候选边界、有效分类与隔离策略冻结到快照（严格剥离 `blob_uri`）；进行中 Job 不得因后续资产版本或分类变化而漂移。默认不再全量预挂载原件，仅对必需初始交付项物化，其余候选经受控 `request_shared_asset` 实时复核权限、完整性、租约与额度后原子硬链接发布至受管卷 `published/` 只读子树（同卷根兄弟目录 `staging/` / `host-meta/` 绝不对来宾可见），交付状态记入 `job_attempt_effects`（`effect_kind='shared_asset_deliver'`，`replay_policy='never'`）；`effect_pending`/`unknown` 严禁自动重放。`role_kind === "hub"` 严格保持 `catalog_readonly`（仅查目录元数据、不向 hub 沙箱挂载或补取原件，显式 `shared_asset_inputs` 冻结于画布并透传交付给实际执行 worker `role_kind === "role"`）；`verify_finding`（`independent_review`）继续严禁 `request_shared_asset` 与全量预挂载，隔离 maker 创建及无法证明独立性的 Agent 来源，仅对经独立性核准的客观复核归档显式标记 `initial_delivery: true` 并经 `published/` 子树只读挂载；`knowledge_isolated` / `trial_arm_asset_free` / `system_asset_free` 严格清空候选、提示词与共享资产工具权限；报告作业仅纳入本画布/Finding 显式关联来源且无运行中补取权。`mark_job_done.report_citations` 仅接纳本 Attempt 已确认交付的原件；作业清单随后变化不得改写消息或报告已固定的引用。
+- CAS 卷按内容复用，不得签发每作业卷回执或以每作业卷不存在推断未交付。准备租约与挂载均阻止回收，空闲从确认无挂载开始计算。
 - **决策来源**：执行需要稳定材料，资产更新应影响下一次 Job 而不是当前快照；按需只读发布避免全量预挂载放大 I/O 与暴露面（[ADR-0033](adr/0033-shared-asset-on-demand-delivery.md)）。
 - **实现状态**：mount path 固定在 `/workspace/.deepsonar/shared/` 且 Docker 与 Kubernetes 双运行时均强制仅挂载 `published/` 只读子树并删除旧全量预挂载分支；全部作业创建与重跑路径已统一接入 [job-selection.ts](../../apps/scheduler/src/domains/shared-assets/job-selection.ts) 与 [on-demand-delivery.ts](../../apps/scheduler/src/domains/shared-assets/on-demand-delivery.ts)，冻结 `classification`、`classification_revision`、`initial_delivery`、`delivery_mode`、`shared_assets_isolation_mode`、`shared_assets_policy` 与升级后的 `shared_assets_revision` 并严格剥离 `blob_uri`；仅 `initial_delivery=true` 条目进入启动期只读卷与工作区静态目录副本，候选全集不灌入提示词；#1817 已落地非消费隔离角色零盲挂与普通 Worker 有界预绑定（上限见 `DEFAULT_WORKER_JOB_ASSET_VERSION_BIND_LIMIT`），按需交付确认后再补记绑定，且删除路径补查作业冻结快照防误删历史资产；历史旧快照保持不可变只读事实；#871 生命周期锁与代际隔离已扩展至 Kubernetes PVC。
 - **代码入口**：[Asset selection](../../apps/scheduler/src/domains/shared-assets/application.ts)、[Job selection & isolation](../../apps/scheduler/src/domains/shared-assets/job-selection.ts)、[Selection policy](../../apps/scheduler/src/domains/shared-assets/selection-policy.ts)、[按需交付与对账](../../apps/scheduler/src/domains/shared-assets/on-demand-delivery.ts)、[按需卷原语](../../packages/runtime-sandbox/src/shared-assets-on-demand-volume.ts)、[Docker 卷管理器](../../packages/runtime-sandbox/src/shared-assets-volume.ts)、[Kubernetes 卷管理器](../../packages/runtime-sandbox/src/kubernetes-shared-assets-volume.ts)、[生命周期锁](../../apps/scheduler/src/shared-asset-lifecycle.ts)、[资产专题](../SHARED_ASSET_BLOB_STORE.md#跨-attempt-共享卷生命周期871)。

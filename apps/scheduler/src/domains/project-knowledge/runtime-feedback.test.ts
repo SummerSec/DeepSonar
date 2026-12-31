@@ -7,7 +7,7 @@ import {
   TASK_KNOWLEDGE_SUGGESTION_OPERATION,
 } from "@deepsonar/shared-types";
 import { hashJobSnapshot } from "../platform-api/tokens.js";
-import { KnowledgeOperationError, reject, type KnowledgeDb } from "./types.js";
+import { KnowledgeOperationError, reject, sha256, type KnowledgeDb } from "./types.js";
 import { createKnowledgeRuntime, readTaskSuggestionFactRefs, shouldEmitKnowledgeSourceRefs } from "./runtime.js";
 import { computeEvidenceSourceHash, computeFactSourceHash, recheckKnowledgeSources, resolveKnowledgeSource } from "./inputs.js";
 import { buildKnowledgeFeedbackHint } from "./feedback-hint.js";
@@ -230,6 +230,7 @@ test("#1754 submit_task_knowledge_suggestion 按真实归因拆分生命周期/�
     validFactIds: Set<string>;
     targetResolved: boolean;
     locks: string[];
+    blobQueries: unknown[][];
     inserts: string[];
   };
 
@@ -260,6 +261,7 @@ test("#1754 submit_task_knowledge_suggestion 按真实归因拆分生命周期/�
     validFactIds: new Set([validFactId]),
     targetResolved: false,
     locks: [],
+    blobQueries: [],
     inserts: [],
   });
 
@@ -290,8 +292,23 @@ test("#1754 submit_task_knowledge_suggestion 按真实归因拆分生命周期/�
         return [{ job_id: jobId, window_started_at: new Date(), progress_count: 0, standard_count: 0, terminal_count: 0 }];
       }
       if (statement.includes("UPDATE job_event_rate_limits")) return [];
-      if (statement.includes("pg_advisory_xact_lock")) return [];
-      if (statement.includes("INTO shared_asset_blobs")) { state.inserts.push("shared_asset_blobs"); return []; }
+      if (statement === "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))") {
+        state.blobQueries.push(["lock", ...values]);
+        return [];
+      }
+      if (statement === "SELECT 1 FROM shared_asset_blobs WHERE content_sha256 = ? AND gc_pending") {
+        state.blobQueries.push(["check", ...values]);
+        return [];
+      }
+      if (statement === "UPDATE shared_asset_blobs SET created_at = clock_timestamp() WHERE content_sha256 = ?") {
+        state.blobQueries.push(["refresh", ...values]);
+        return [];
+      }
+      if (statement.includes("INTO shared_asset_blobs")) {
+        state.blobQueries.push(["register", values[0]]);
+        state.inserts.push("shared_asset_blobs");
+        return [];
+      }
       if (statement.includes("SELECT COALESCE(MAX(job_seq),0)+1")) return [{ next: 1 }];
       if (statement.includes("INSERT INTO event_dedup")) { state.inserts.push("event_dedup"); return []; }
       if (statement.includes("INSERT INTO events")) { state.inserts.push("events"); return []; }
@@ -519,6 +536,7 @@ test("#1754 submit_task_knowledge_suggestion 按真实归因拆分生命周期/�
     });
     assert.ok(!JSON.stringify(evidenceBody).includes(foreignFactId), "越界引用 UUID 不得回显");
     assert.equal(state.inserts.length, 0, "被拒提交不得写入事件或回执");
+    assert.deepEqual(state.blobQueries, [], "证据越界时不得操作 Blob");
 
     // 按反馈修正为本 Attempt 合法 Fact 引用并换新 key 重新提交 -> 接受
     const accepted = await invoke(state, {
@@ -528,6 +546,15 @@ test("#1754 submit_task_knowledge_suggestion 按真实归因拆分生命周期/�
     assert.equal(accepted?.accepted, true);
     assert.equal(accepted?.operation, operation);
     assert.equal(accepted?.receipt_status, "settled");
+    assert.equal(blobs.size, 1);
+    const [content] = blobs.values();
+    assert.ok(content);
+    const hash = sha256(content);
+    const lock = ["lock", `shared-asset-blob:${hash}`];
+    assert.deepEqual(state.blobQueries, [
+      lock, ["check", hash], ["refresh", hash],
+      lock, ["check", hash], ["register", hash],
+    ], "准备和登记必须分别持锁检查同一摘要，确认未回收后才续期或登记");
     assert.deepEqual(state.inserts, ["shared_asset_blobs", "event_dedup", "events", "project_knowledge_receipts"]);
   } finally {
     setSharedAssetBlobStoreForTests(null);

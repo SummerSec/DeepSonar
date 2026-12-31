@@ -20,7 +20,7 @@ import { OfficialCatalogError } from "./domains/skill-source/official-catalog-re
 import { computeRateLimitWindow, defaultRateLimitWindows, type SkillSourceRateLimitWindow } from "./domains/skill-source/official-rate-limit.js";
 import { isOfficialSkillSource } from "./domains/skill-source/official-catalog.js";
 import { sql } from "./db.js";
-import { persistSkillSourceManifest } from "./job-skill-catalog.js";
+import { encodeSkillSourceManifest } from "./job-skill-catalog.js";
 import { probeSkillSourceRemoteHead } from "./skill-source-drift.js";
 import { inc } from "./metrics.js";
 import { matchParsedSearchQuery, normalizeSearchText, parseSearchQuery, prepareSearchField } from "./text-search.js";
@@ -1000,6 +1000,7 @@ export async function syncSkillSource(
       const skipped = revision !== null;
       let hash: string;
       let candidate: SkillSourceCandidate;
+      let newCatalog: SourceModule[] | undefined;
       if (revision) {
         hash = revision.hash;
         candidate = { ...revision.candidate, synced_at: new Date().toISOString(), synced_by: syncedBy ?? null };
@@ -1011,7 +1012,8 @@ export async function syncSkillSource(
         const catalog = scanSkillSourceRepo(tmp);
         assertSyncNotAborted(signal, "skill source sync");
         const commitSha = String(stdout).trim();
-        hash = await persistSkillSourceManifest(db as never, { sourceId: src.id, commitSha, catalog });
+        newCatalog = catalog;
+        hash = createHash("sha256").update(encodeSkillSourceManifest({ sourceId: src.id, commitSha, catalog })).digest("hex");
         candidate = {
           schema: SKILL_SOURCE_CANDIDATE_SCHEMA, source_instance_id: src.source_instance_id,
           repo_url: src.repo_url, branch: src.branch, revocation_epoch: String(src.revocation_epoch),
@@ -1020,7 +1022,7 @@ export async function syncSkillSource(
         };
       }
       const outcome = await stageOrAutoPublishSkillSourceCandidate({
-        captured: src, hash, candidate, signal, assertLock, allowAutoPublish: true,
+        captured: src, hash, candidate, newCatalog, signal, assertLock, allowAutoPublish: true,
       }, db);
       const changed = outcome.autoPublished || skillSourceCatalogChanged({ previousCommitSha, previousContentHash,
         lastCommitSha: candidate.commit_sha, lastContentHash: candidate.content_hash });

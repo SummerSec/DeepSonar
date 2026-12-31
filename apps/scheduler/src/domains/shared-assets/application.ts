@@ -641,6 +641,8 @@ export async function listSharedAssets(input: AssetListQuery & {
       scope_type: row.scope_type as SharedAssetScope,
       project_id: (row.project_id as string | null) ?? null,
       status: row.status as "active" | "archived" | "quarantined",
+      lifecycle: row.lifecycle, source_canvas_id: row.source_canvas_id,
+      archived_at: row.archived_at, review_hold: row.review_hold,
       restored_at: (row.restored_at as Date | string | null) ?? null,
     })),
   );
@@ -927,10 +929,11 @@ export async function deleteSharedAsset(id: string, options: DeleteSharedAssetOp
     if (!scopeRow) throw new Error("asset_not_found");
     await lockQuota(tx, assetQuotaScope(scopeRow));
 
-    const [existing] = await tx`SELECT id, status, logical_key, current_version FROM shared_assets WHERE id=${id} FOR UPDATE`;
+    const [existing] = await tx`SELECT id, review_hold, status, logical_key, current_version FROM shared_assets WHERE id=${id} FOR UPDATE`;
     if (!existing) throw new Error("asset_not_found");
     await options.checkAccess?.(tx, String(scopeRow.scope_type), scopeRow.project_id as string | null);
     if (existing.status === "quarantined") throw new Error("asset_quarantined");
+    if (existing.review_hold) throw new Error("asset_review_hold_conflict");
     // 等锁期间正文可能已换版。以锁定行指向的版本核对确认，归档和物理删除共用此判断。
     const [version] = await tx`SELECT id FROM shared_asset_versions
       WHERE asset_id=${id} AND version=${existing.current_version} AND id=${options.expectedVersionId}`;

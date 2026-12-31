@@ -103,6 +103,7 @@ if (!testDatabaseUrl) {
           project_id: projectId,
           platform_enabled: false,
           retention_enabled: true,
+          purge_enabled: false,
           retention_days: 90,
           canvas_artifact_retention_days: 7,
           archived_purge_days: 30,

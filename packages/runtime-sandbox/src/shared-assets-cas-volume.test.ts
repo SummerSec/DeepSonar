@@ -573,7 +573,14 @@ test("DockerSharedAssetsVolumeManager 可选接入 CAS：仅确定性只读集�
     );
 
     // 1. 两个只读非按需作业（如相同只读输入的 report/verify）：均走 CAS，第二次 0 busybox / 0 拷贝。
+    const reserved: string[] = [];
+    let receipts = 0;
+    const allocation = {
+      reserveCasVolume: async (name: string) => { reserved.push(name); },
+      allocateVolume: async () => { receipts++; return "42"; },
+    };
     const vol1 = await volumeManager.prepare({
+      ...allocation,
       jobId: JOB_A,
       attemptId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       candidateCount: 1,
@@ -583,6 +590,7 @@ test("DockerSharedAssetsVolumeManager 可选接入 CAS：仅确定性只读集�
       catalog: { assets: ["evidence.txt"] },
     });
     const vol2 = await volumeManager.prepare({
+      ...allocation,
       jobId: JOB_B,
       attemptId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
       candidateCount: 1,
@@ -594,10 +602,13 @@ test("DockerSharedAssetsVolumeManager 可选接入 CAS：仅确定性只读集�
     assert.ok(vol1 && isSharedAssetsCasVolumeName(vol1));
     assert.equal(vol2, vol1);
     assert.equal(casDocker.copyCalls.length, 1);
+    assert.deepEqual(reserved, [vol1, vol2]);
+    assert.equal(receipts, 0);
     assert.equal(jobDocker.calls.length, 0, "走 CAS 路径时不得误建 per-job 卷");
 
     // 2. 按需动态交付（onDemandEnabled: true）强制绕过 CAS，走原单 Job 代际隔离卷。
     const onDemandVol = await volumeManager.prepare({
+      ...allocation,
       jobId: JOB_A,
       attemptId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
       generation: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
@@ -608,6 +619,7 @@ test("DockerSharedAssetsVolumeManager 可选接入 CAS：仅确定性只读集�
       catalog: { assets: ["evidence.txt"] },
     });
     assert.equal(onDemandVol, "deepsonar-assets-gdddddddddddd4ddd8ddddddddddddddd");
+    assert.equal(receipts, 1);
     assert.equal(isSharedAssetsCasVolumeName(onDemandVol!), false);
     assert.equal(casDocker.copyCalls.length, 1, "onDemandEnabled=true 绝不可触发 CAS");
 

@@ -513,6 +513,43 @@ test("inference probe is authoritative while catalog-only failures stay unknown"
   }
 });
 
+test("#2038 连接探测按凭据选模，原生协议优先，保留目录和路由组的完整模型名", async (t) => {
+  const { encryptSecret } = await import("./credentials.js");
+  const { testCredential } = await import("./credential-test.js");
+  const upstream = Fastify();
+  t.after(() => upstream.close());
+  const calls: Array<[string, string | undefined]> = [];
+  upstream.all<{ Body: { model: string } }>("/*", (req, reply) => {
+    calls.push([req.url, req.body?.model]);
+    return reply.code(req.method === "POST" ? 200 : 401).send({});
+  });
+  const base_url = await upstream.listen({ host: "127.0.0.1", port: 0 });
+  const credential = { ...encryptSecret("synthetic-probe"), provider: "openai" };
+  const native = { providers: { local: { api: "openai-responses", models: [{ id: "local/native" }] } } };
+  const cases = [
+    { meta: { default_model: " group/chat ", wire_protocol: " openai-completions " }, path: "chat/completions", model: "group/chat" },
+    { meta: { default_model: "first", enabled_models: ["second"], wire_protocol: "openai-responses" }, path: "responses", model: "first" },
+    { meta: { default_model: " ", enabled_models: [null, 3, "", "bad\u0000id", "a".repeat(201), " valid "], wire_protocol: "other" }, path: "responses", model: "valid" },
+    { meta: { default_model: 123, wire_protocol: " " }, catalog: ["group/cached"], path: "responses", model: "group/cached" },
+    { meta: { default_model: "other", wire_protocol: "openai-completions" }, settings: native, path: "responses", model: "native" },
+    { meta: { model_selection_mode: "allowlist", enabled_models: ["allowed"] }, settings: native, catalog: ["cached"], path: "responses", model: "allowed" },
+    { meta: { model_selection_mode: "all_discovered" }, settings: native, catalog: ["cached"], path: "responses", model: "cached" },
+    { meta: { model_selection_mode: "allowlist" }, catalog: ["forbidden"], path: "models" },
+    { meta: { default_model: "shared" }, path: "responses", model: "shared" },
+    { meta: { default_model: "pinned" }, cli: "dsh" as const, path: "chat/completions", model: "pinned" },
+    { meta: { wire_protocol: "openai-responses" }, cli: "dsh" as const, catalog: ["cached"], path: "responses", model: "cached" },
+  ];
+  for (const item of cases) {
+    const result = await testCredential({
+      ...credential, agent_cli: item.cli ?? null, public_metadata_json: { base_url, ...item.meta },
+      settings_config_json: item.settings ?? {}, model_catalog_json: item.catalog ?? [],
+    });
+    assert.deepEqual(calls.splice(0), [[`/v1/${item.path}`, item.model]]);
+    assert.equal(result.ok, item.path !== "models");
+    if (!result.ok) assert.equal(result.category, "unknown");
+  }
+});
+
 test("unreachable /models soft-degrades to an empty catalog", async () => {
   const { encryptSecret } = await import("./credentials.js");
   const { discoverModelCatalog, listCredentialModelsPreview } = await import("./credential-test.js");
@@ -1054,11 +1091,12 @@ test("#1554 gateway probe detects Magpie /api/hello and syncs routing groups & m
     assert.ok(preview.models.includes("group/daily-coding"));
     assert.ok(preview.models.includes("anthropic/claude-sonnet-4-5"));
 
+    seenUrls.length = 0;
     const tested = await testCredential({
       provider: "gateway",
       kind: "llm_provider",
       ...encryptSecret("magpie-deepsonar"),
-      public_metadata_json: { base_url: "http://127.0.0.1:3425" },
+      public_metadata_json: { base_url: "http://127.0.0.1:3425", default_model: "group/daily-coding", wire_protocol: "openai-completions" },
       settings_config_json: {},
     });
     assert.equal(tested.ok, true);
@@ -1066,7 +1104,7 @@ test("#1554 gateway probe detects Magpie /api/hello and syncs routing groups & m
     assert.equal(tested.gateway_version, "0.9.4");
     assert.match(tested.detail, /Magpie 网关 v0\.9\.4/);
     assert.ok(tested.model_catalog?.includes("group/daily-coding"));
-    assert.ok(seenUrls.includes("http://127.0.0.1:3425/api/hello"));
+    assert.deepEqual(seenUrls, ["http://127.0.0.1:3425/api/hello", "http://127.0.0.1:3425/v1/models"]);
   } finally { globalThis.fetch = originalFetch; }
 });
 

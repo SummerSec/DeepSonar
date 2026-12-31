@@ -6,6 +6,7 @@ import {
   type DeclarationRow,
 } from './lexical-search.js';
 import type { FindingFeatures } from './model.js';
+import { featureSourceFrom } from './source-sql.js';
 import {
   CANDIDATE_BATCH_SIZE, CANDIDATE_PROJECT_SCAN_SIZE, CANDIDATE_RULE_VERSION,
   loadCandidateSourcesBatch, type LoadedCandidateSource,
@@ -185,11 +186,10 @@ export async function scanCandidateProjects(tx: TransactionSql): Promise<number>
       ON CONFLICT(project_id) DO UPDATE SET generation=gen_random_uuid(),rule_version=EXCLUDED.rule_version,
         cursor_id=NULL,status='pending',attempts=0,error_code=NULL,next_run_at=now(),updated_at=now()
       WHERE project_finding_candidate_work.rule_version IS DISTINCT FROM EXCLUDED.rule_version`;
-    // #1122：只在来源集合变化时唤醒已发布的项目，取代「succeeded 后每 30 秒无条件全量重建」。
-    // 用 findings 行数与已发布 generation 的 sources 行数比较，两次都是走索引的计数，代价与项目规模线性。
+    // 只比较可写入来源检查点的 Finding，跳过无效来源链后也能休眠。
     await tx`UPDATE project_finding_candidate_work w SET next_run_at=now(),updated_at=now()
       WHERE w.project_id=${project.id}::uuid AND w.status='succeeded'
-        AND (SELECT count(*) FROM findings f WHERE f.project_id=w.project_id)
+        AND (SELECT count(*) ${featureSourceFrom(tx)} AND f.project_id=w.project_id)
           IS DISTINCT FROM (SELECT count(*) FROM project_finding_candidate_sources s
             WHERE s.project_id=w.project_id AND s.generation=w.active_generation)`;
   }
@@ -447,7 +447,7 @@ export async function processCandidateBatch(db: Db = sql, enabled=()=>true): Pro
   });
 }
 
-/** Explicit operator cleanup, at most 500 derived rows; never active/build generations. */
+/** 后台与运维共用单批 500 行预算，保留活动代和构建代。 */
 export async function pruneInactiveCandidateBatch(project: string,tx: TransactionSql): Promise<number> {
   const [work]=await tx`SELECT generation,active_generation FROM project_finding_candidate_work WHERE project_id=${project}::uuid FOR UPDATE`;
   if (!work) return 0;

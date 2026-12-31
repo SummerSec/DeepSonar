@@ -64,6 +64,7 @@ export interface EnsureSharedAssetsCasVolumeInput {
   catalog: unknown;
   assertCurrent?: AssertPermitted;
   onProgress?: (phase: "copy_started" | "copy_completed") => void;
+  reserveCasVolume?: (volumeName: string) => Promise<void>;
 }
 
 export interface SharedAssetsCasDigestResult {
@@ -544,6 +545,7 @@ export class DockerSharedAssetsCasVolumeManager implements SharedAssetsCasVolume
 
   async ensure(input: EnsureSharedAssetsCasVolumeInput): Promise<EnsureSharedAssetsCasVolumeResult> {
     const spec = computeSharedAssetsCasDigest(input);
+    if (input.reserveCasVolume) await input.reserveCasVolume(spec.volumeName);
     await input.assertCurrent?.();
 
     const cached = this.verifiedVolumes.get(spec.volumeName);

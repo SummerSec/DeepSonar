@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { REQUIRED_MODULES } from "./quality-assets.js";
 import {
   QualityProtocolBodySchema, QualityDatasetBodySchema, QualityDigestSchema,
   QualityRunBindingSchema, QualityTimestampSchema, QualityUuidSchema,
@@ -70,8 +71,7 @@ const assetsProperties = Object.fromEntries(["code_digest", "config_digest", "se
   "strong_rule_digest"].map(name => [name, digest]));
 const assetVersions = Object.fromEntries(["extractor_version", "normalization_version", "strong_rule_version",
   "metric_version", "population_version", "label_mapping_version"].map(name => [name, text]));
-const moduleDigests = Object.fromEntries(["contract", "metrics", "identity", "identity_sources", "identity_mappings",
-  "selector", "assets", "store", "ledger", "state", "worker", "api", "relation_read", "relation_computation"].map(name => [name, digest]));
+const moduleDigests = Object.fromEntries(REQUIRED_MODULES.map(name => [name, digest]));
 const Assets = object({ ...assetsProperties, ...assetVersions,
   integrity_basis: { type: "string", enum: ["node_sync_load_returned_source_under_trusted_preload"] },
   module_digests: object(moduleDigests) });

@@ -107,7 +107,7 @@ const retentionProjectionSchema = {
   properties: {
     enabled: { type: "boolean" },
     retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true },
-    action: { type: "string", enum: sharedAssetRetentionActions },
+    action: { type: "string", enum: [...sharedAssetRetentionActions, "purge"] },
     eligible: { type: "boolean" },
     expires_at: { type: "string", format: "date-time", nullable: true },
     hold_reasons: { type: "array", items: { type: "string", enum: sharedAssetRetentionHoldReasons } },
@@ -122,10 +122,20 @@ export const assetPolicyResponses = {
       retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true, description: "默认 90 天；项目可复用资产滑动保留天数。" },
       canvas_artifact_retention_days: { type: "integer", minimum: 1, maximum: 365, description: "默认 7 天；未提升画布工件保留天数。" },
       archived_purge_days: { type: "integer", minimum: 1, maximum: 3650, description: "默认 30 天；归档资产物理清理宽限天数。" },
+      purge_enabled: { type: "boolean", default: false },
       retention_action: { type: "string", enum: sharedAssetRetentionActions },
       revision: { type: "integer", minimum: 0, description: "未设置时为 0，首次保存后为 1，每次保存递增。" },
       updated_by: { type: "string", nullable: true }, updated_at: { type: "string", format: "date-time" },
     },
+  },
+};
+const purgeItem = {
+  type: "object", additionalProperties: false,
+  required: ["asset_id", "logical_key", "current_version", "lifecycle", "purge_at"],
+  properties: {
+    asset_id: { type: "string", format: "uuid" }, logical_key: { type: "string" },
+    current_version: { type: "integer", minimum: 1 }, lifecycle: { type: "string", enum: ["project_reusable", "canvas_artifact"] },
+    purge_at: { type: "string", format: "date-time" },
   },
 };
 export const assetRetentionSweep = {
@@ -135,6 +145,11 @@ export const assetRetentionSweep = {
     properties: {
       dry_run: { type: "boolean", default: true },
       limit: { type: "integer", minimum: 1, maximum: 200 },
+      confirm_archive: { type: "array", maxItems: 200, items: {
+        type: "object", additionalProperties: false, required: ["asset_id", "current_version"],
+        properties: { asset_id: { type: "string", format: "uuid" }, current_version: { type: "integer", minimum: 1 } },
+      } },
+      confirm_purge: { type: "array", minItems: 1, maxItems: 200, items: purgeItem, description: "仅确认预览中的永久删除项，锁内重新核对版本和期限。" },
     },
   },
   responses: {
@@ -147,10 +162,13 @@ export const assetRetentionSweep = {
         "canvas_artifacts_eligible_count", "canvas_artifacts_purged_count",
         "archived_purge_eligible_count", "archived_purged_count",
         "protected_counts", "archived_purge_protected_counts", "candidates",
+        "limit", "purge_enabled", "purge_candidates",
       ],
       properties: {
         project_id: { type: "string", format: "uuid" },
         dry_run: { type: "boolean" },
+        limit: { type: "integer" }, purge_enabled: { type: "boolean" },
+        purge_candidates: { type: "array", items: purgeItem },
         retention_enabled: { type: "boolean" },
         retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true },
         canvas_artifact_retention_days: { type: "integer", minimum: 1, maximum: 365 },
@@ -208,6 +226,7 @@ export const assetDirectory = {
       source_canvas_id: { type: "string", nullable: true },
       artifact_role: { type: "string", enum: sharedAssetArtifactRoles },
       domain_tags: { type: "array", items: { type: "string" }, maxItems: 16 },
+      review_hold: { type: "boolean" },
       classification, usage: usageSummarySchema, retention: retentionProjectionSchema,
     } } },
     limit: { type: "integer" }, offset: { type: "integer" },
@@ -240,6 +259,7 @@ export const assetDetails = {
       created_at: { type: "string", format: "date-time" },
       ...usageSummarySchema.properties,
     } } },
+    review_hold: { type: "boolean" },
     retention: retentionProjectionSchema,
   },
 };

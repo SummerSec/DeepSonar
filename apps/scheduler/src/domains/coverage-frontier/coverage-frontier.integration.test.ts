@@ -417,6 +417,17 @@ if (!testDatabaseUrl) {
       });
 
       // 9a. 在 wipeCanvasRuntimeData 之后注入事务失败，验证整笔重试回滚，旧覆盖行及其全部引用完整保留
+      // 重试前的工件既不能进入新快照，也不能在失败回滚时丢失。
+      const artifactId = randomUUID();
+      const artifactVersion = randomUUID();
+      const hash = "a".repeat(64);
+      await sql`INSERT INTO shared_asset_project_policies(project_id, purge_enabled) VALUES (${retryProjectId},true)`;
+      await sql`INSERT INTO shared_asset_blobs(content_sha256,bytes,content_type,blob_uri)
+        VALUES (${hash},1,'text/plain',${"sha256/" + hash})`;
+      await sql`INSERT INTO shared_assets(id,scope_type,project_id,logical_key,origin,status,current_version,lifecycle,source_canvas_id)
+        VALUES (${artifactId},'project',${retryProjectId},'retry.txt','human','active',1,'canvas_artifact',${retryCanvasId})`;
+      await sql`INSERT INTO shared_asset_versions(id,asset_id,version,content_sha256,bytes,content_type,origin)
+        VALUES (${artifactVersion},${artifactId},1,${hash},1,'text/plain','human')`;
       await sql.unsafe(`
         CREATE FUNCTION reject_coverage_retry_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
@@ -461,12 +472,20 @@ if (!testDatabaseUrl) {
           last_job_id: retryWorkerJobId,
         },
       ]);
+      assert.equal((await sql`SELECT id FROM shared_assets WHERE id = ${artifactId}`).length, 1);
       const [factAfterRollback] = await sql`SELECT id::text FROM canvas_nodes WHERE id = ${retryFactId}`;
       assert.equal(factAfterRollback?.id, retryFactId);
 
       // 9b. 正常执行重试：旧覆盖状态随运行态数据一并清空，不得残留断开引用的旧行，且无关画布不受影响
       const okRetry = await app.inject({ method: "POST", url: `/tasks/${retryCanvasId}/retry` });
       assert.equal(okRetry.statusCode, 201, okRetry.payload);
+      assert.equal((await sql`SELECT id FROM shared_assets WHERE id = ${artifactId}`).length, 0);
+      const [frozen] = await sql`SELECT j.agent_snapshot_json, c.items_json FROM jobs j
+        LEFT JOIN shared_asset_frozen_catalogs c ON c.project_id = j.project_id
+          AND c.selection_revision = j.agent_snapshot_json->>'shared_assets_catalog_ref'
+        WHERE j.canvas_id = ${retryCanvasId}`;
+      assert.ok(frozen);
+      assert.equal(JSON.stringify(frozen).includes(artifactVersion), false);
 
       const afterRetryCoverage = await app.inject({ method: "GET", url: `/canvases/${retryCanvasId}/coverage` });
       assert.equal(afterRetryCoverage.statusCode, 200, afterRetryCoverage.payload);

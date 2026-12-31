@@ -146,9 +146,11 @@ function unknownEvidence(value: Row) {
     "EXTERNAL_SOURCE_PROVENANCE_UNVERIFIED", "PREACCESS_THRESHOLD_ADOPTION_UNVERIFIED"]);
 }
 
-test("actual captured 14-module assets and register/freeze/declaration/admission never certify quality", async t => {
+test("质量资产包含来源 SQL 摘要，登记、冻结、声明和准入仍不签发质量证书", async t => {
   const f = await harness(t, false), asset = await f.app.inject(`${f.base}/assets`);
-  assert.equal(asset.statusCode, 200); assert.equal(Object.keys(asset.json().assets.module_digests).length, 14);
+  assert.equal(asset.statusCode, 200);
+  assert.deepEqual(asset.json().assets.module_digests, assets.module_digests);
+  assert.match(asset.json().assets.module_digests.source_sql, /^sha256:[a-f0-9]{64}$/u);
   assert.equal(asset.json().assets.code_digest, assets.code_digest); unknownEvidence(asset.json());
   await f.register(); const replay = await f.post("/protocols", protocolBody); assert.equal(replay.statusCode, 200);
   assert.equal(replay.json().protocol.id, f.protocolId); assert.equal(f.state.records.length, 1);
