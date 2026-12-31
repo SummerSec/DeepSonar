@@ -189,7 +189,7 @@ export interface KnowledgeDetail extends KnowledgeItem {
 }
 
 export interface KnowledgeVersionDetail extends KnowledgeVersion {
-  item: { id: string; kind: string; title: string; logical_key: string };
+  item: { id: string; kind: string; title: string | null; logical_key: string };
   candidate: { kind: "memory" | "skill"; content?: string; files?: Record<string, string> };
 }
 
@@ -261,7 +261,7 @@ async function request<T>(path: string, method = "GET", body?: unknown, readOpti
   const response = await authFetch(path, { ...readOptions, method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   if (!response.ok) {
     const { errorCode, message } = extractJsonErrorDetail(await readOptionalJsonRecord(response));
-    throw new Error(errorCode ?? message ?? `HTTP ${response.status}`);
+    throw Object.assign(new Error(errorCode ?? message ?? `HTTP ${response.status}`), { status: response.status });
   }
   return parseValidatedJson<T>(response, path);
 }
@@ -610,7 +610,7 @@ export const projectKnowledgeApi = {
     if (input.query) params.set("query", input.query);
     params.set("offset", String(input.offset ?? 0));
     params.set("limit", String(input.limit ?? 20));
-    return request<Page<TaskKnowledgeItem>>(`/canvases/${encodeURIComponent(canvasId)}/knowledge?${params}`, "GET", undefined, { signal });
+    return request<Page<TaskKnowledgeItem> & { search_incomplete?: true }>(`/canvases/${encodeURIComponent(canvasId)}/knowledge?${params}`, "GET", undefined, { signal });
   },
   list: (
     projectId: string,

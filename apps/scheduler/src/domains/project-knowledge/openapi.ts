@@ -59,6 +59,7 @@ export const KNOWLEDGE_MANAGEMENT_OPERATIONS: Op[] = [
         type: "object", required: ["items", "next_offset"],
         properties: {
           next_offset: { type: "integer", nullable: true },
+          search_incomplete: { type: "boolean", description: "仅首次搜索无匹配且部分可见历史标题不可读时返回 true" },
           items: {
             type: "array",
             items: { type: "object", required: Object.keys(taskKnowledgeFields), properties: taskKnowledgeFields },
@@ -100,7 +101,13 @@ export const KNOWLEDGE_MANAGEMENT_OPERATIONS: Op[] = [
   get(prefix + "/{itemId}", "知识详情、版本、来源、评测审查、使用记录与人工点赞摘要 human_reviews；eligibility 挂在详情顶层（口径同目录接口，只读不写库）；已下架条目另附只读 retirement 投影（retired_reason、宽限期 grace、restorable、protected_references 与 deletion_enabled=false）"),
   get(prefix + "/{itemId}/versions", "分页读取历史版本", page),
   get(version + "/feedback", "某版本的评价计数与明细（时间倒序；outcome=success|failure|inapplicable|unrated，unrated 表示读过但未分类评价；只有所属项目可读，来源引用保持不透明）", { ...page, outcome: { type: "string", enum: ["success", "failure", "inapplicable", "unrated"] } }),
-  get(version, "读取知识精确版本（来源项目管理权限）"),
+  {
+    ...get(version, "读取知识精确版本（来源项目管理权限）"),
+    description: "item.title 仅取自所读版本的原文。没有字符串标题时返回 null。",
+    responses: { "200": { type: "object", properties: {
+      item: { type: "object", properties: { title: { type: "string", nullable: true } } },
+    } } },
+  },
   get(version + "/grants", "查看精确版本授权"),
   post(version + "/grants", "来源项目授权另一个项目使用精确 Skill 版本，不授权来源资料", {
     type: "object", additionalProperties: false, required: ["grantee_project_id"],

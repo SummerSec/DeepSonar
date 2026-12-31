@@ -479,7 +479,7 @@ export function ReportPanel({
             ? <EmptyState title="正在读取 Finding 报告" />
             : <FindingReportList items={findingReports} onOpenFinding={onOpenFinding} />}
         </section>
-        <TaskKnowledgeSection projectId={projectId} canvasId={canvasId} />
+        <TaskKnowledgeSection key={`${projectId}:${canvasId}`} projectId={projectId} canvasId={canvasId} />
       </div>
     </div>
   );

@@ -241,13 +241,14 @@ export function registerKnowledgeMultiViewRoutes(
       // 历史标题只在原文中。搜索时按序分批读，先匹配可见字段，再跳过命中项，读到下一页首条即停。
       const items = [];
       let skip = input.query ? input.offset : 0;
+      let missingTitle = false;
       for await (const batch of rows.cursor(8)) {
         const candidates = new Map<string, Promise<unknown>>();
         const page = await Promise.all(batch.map(async (row) => {
           const hash = String(row.pinned_content_sha256);
-          if (!candidates.has(hash)) {
+          if (!candidates.has(hash) && typeof row.blob_uri === "string" && row.bytes != null) {
             candidates.set(hash, readStoredKnowledgeBlob({
-              hash, uri: String(row.blob_uri), bytes: Number(row.bytes),
+              hash, uri: row.blob_uri, bytes: Number(row.bytes),
             }).catch(() => null));
           }
           const candidate = await candidates.get(hash);
@@ -280,6 +281,7 @@ export function registerKnowledgeMultiViewRoutes(
           };
         }));
         for (const item of page) {
+          missingTitle ||= item.pinned_content_missing;
           if (input.query && !matchesTaskKnowledgeQuery(item, input.query)) continue;
           if (skip > 0) {
             skip -= 1;
@@ -288,6 +290,10 @@ export function registerKnowledgeMultiViewRoutes(
           if (items.length === input.limit) return { items, next_offset: input.offset + input.limit };
           items.push(item);
         }
+      }
+      // 仅首次搜索确无命中时，说明已授权记录中有标题未能核对，不暴露数量或标识。
+      if (input.query && !input.offset && !items.length && missingTitle) {
+        return { items, next_offset: null, search_incomplete: true };
       }
       return { items, next_offset: null };
     } catch (error) {

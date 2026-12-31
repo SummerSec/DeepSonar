@@ -598,7 +598,7 @@ AgentPack（`deepsonar.agentpack/v1`）是 Web 本地导入/安装格式；当�
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
 | GET | /knowledge | projects:read | 全局跨项目知识目录：`?project_id=&kind=&status=&query=&sort=&order=&limit=&offset=`；项目作用域与版本来源可见性均在分页前过滤，支持 `sort=helpful\|updated\|human_up\|human_down\|adoptions\|hits\|reads\|inapplicable\|failure\|unrated` 与 `order=desc\|asc` 分页前排序（默认 `sort=helpful`、`order=desc`，同分按更新时间倒序），自动排除已归档项目，每项附带 `project_name`、`summary`、`feedback`、`eligibility`、`usage` 与 `human_reviews` |
-| GET | /canvases/:id/knowledge | projects:read | 任务知识目录：`?kind=&query=&limit=&offset=`。按创建、修订或使用的 `pinned_version_id` 授权，返回固定版号、标题、摘要、`relations` 与 `adopted`。原文缺失或不可读时 `pinned_content_missing=true`，`title`、`pinned_title`、`pinned_summary` 为 `null`。无可见生效版时 `current_*`、`generation`、`updated_at` 为 `null`。`query` 只匹配固定标题、可见当前标题和逻辑键，先匹配后分页。 |
+| GET | /canvases/:id/knowledge | projects:read | 任务知识目录：`?kind=&query=&limit=&offset=`。按创建、修订或使用的 `pinned_version_id` 授权，返回固定版号、标题、摘要、`relations` 与 `adopted`。原文缺失或不可读时 `pinned_content_missing=true`，`title`、`pinned_title`、`pinned_summary` 为 `null`。无可见生效版时 `current_*`、`generation`、`updated_at` 为 `null`。`query` 只匹配固定标题、可见当前标题和逻辑键，先匹配后分页。仅当首次搜索无命中且筛选范围内有可见历史标题不可读时，返回 `search_incomplete=true`。 |
 | GET | /projects/:id/knowledge | projects:read | 目录：`?kind=&status=&query=&sort=&order=&limit=&offset=`（`limit+1` 探测 `next_offset`）；支持 `sort=helpful\|updated\|human_up\|human_down\|adoptions\|hits\|reads\|inapplicable\|failure\|unrated` 与 `order=desc\|asc` 分页前排序（默认 `sort=helpful`、`order=desc`，同分按更新时间倒序）及关键词标签检索；附带 `summary`、`feedback`、`eligibility`、`usage` 与 `human_reviews` |
 | GET | /projects/:id/knowledge/backfill | projects:read | 只读查询历史任务沉淀：来源登记/采集/跳过审计与旧收尾状态；不判定资格、不触发整理 |
 | GET | /projects/:id/knowledge/closeout/:rootId | projects:read | 按任务根节点读取候选与评测摘要，详情还要求来源与修订目标读取权限 |
@@ -616,7 +616,7 @@ AgentPack（`deepsonar.agentpack/v1`）是 Web 本地导入/安装格式；当�
 | GET | /projects/:id/knowledge/:itemId | projects:read | 条目详情（含 active 版本指针）；不存在 `404 KNOWLEDGE_ITEM_NOT_FOUND` |
 | GET | /projects/:id/knowledge/:itemId/versions | projects:read | 版本历史分页（`limit/offset`），含 `content_sha256`、来源、`revoked_at/reason` |
 | GET | /projects/:id/knowledge/:itemId/versions/:versionId/feedback | projects:read | 该版本的评价计数（success/failure/inapplicable/unrated/total）与明细，按时间倒序；`outcome=unrated` 表示读过但没有分类评价；只有所属项目可读 |
-| GET | /projects/:id/knowledge/:itemId/versions/:versionId | projects:read | 精确版本正文 + 条目摘要；只有所属项目能读历史内容，来源引用保持不透明 |
+| GET | /projects/:id/knowledge/:itemId/versions/:versionId | projects:read | 精确版本正文 + 条目摘要；`item.title` 仅取自该版原文，没有字符串标题时为 `null`。只有所属项目能读历史内容，来源引用保持不透明 |
 | GET | /projects/:id/knowledge/:itemId/versions/:versionId/grants | projects:read | 该版本已发出的项目间授权（最多 100 条） |
 | POST | /projects/:id/knowledge/:itemId/versions/:versionId/grants | projects:write | `{grantee_project_id}`；仅 `kind=skill` 且已通过评测、未撤销的版本可授；自授 `400 KNOWLEDGE_GRANT_SELF`、接收方无效 `404`、条件不符 `409 KNOWLEDGE_GRANT_DENIED`、重复 `409 KNOWLEDGE_GRANT_EXISTS` |
 | POST | /projects/:id/knowledge/grants/:grantId/revoke | projects:write | 撤销授权（安全收紧，立即生效）；不存在或已撤销 `404 KNOWLEDGE_GRANT_NOT_ACTIVE` |

@@ -516,7 +516,7 @@ export function registerProjectKnowledgeRoutes(
       const candidate = await readKnowledgeBlob(db, String(version.content_sha256));
       const [visible] = redactVersionSources([version as Row], req.actor);
       // 读取历史版本时用该版本自己的标题；当前条目标题会被新版本改写，不能带出去。
-      const versionTitle = recordField(candidate, "title") ?? item.title;
+      const versionTitle = recordField(candidate, "title");
       return { ...visible, item: { id: item.id, kind: item.kind, title: versionTitle, logical_key: item.logical_key }, candidate };
     } catch (error) { return errorReply(reply, error); }
   });

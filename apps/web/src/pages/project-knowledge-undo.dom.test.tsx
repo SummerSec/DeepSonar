@@ -764,6 +764,194 @@ test("viewer role renders read-only human review counts without interactive vote
   }
 });
 
+test("#2150 任务知识详情独立加载，切换或撤权不保留旧内容", async (t) => {
+  const env = installDom();
+  const { createRoot } = await import("react-dom/client");
+  const { AuthProvider } = await import("../auth");
+  const { TaskKnowledgeSection } = await import("../components/TaskKnowledgeSection");
+  const doc = env.dom.window.document;
+  const root = createRoot(doc.getElementById("root")!);
+  const origApi = { ...api };
+  const originalFetch = globalThis.fetch;
+  Object.assign(api, {
+    authStatus: async () => ({ auth_required: true }),
+    authMe: async () => ({
+      authenticated: true, auth_required: true,
+      actor: { type: "api_token", id: "reader", role: "operator", scopes: ["projects:read"] },
+    }),
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+    Object.assign(api, origApi);
+    globalThis.fetch = originalFetch;
+    env.restore();
+  });
+
+  const row = (id: string) => ({
+    id, project_id: "p", canvas_id: "a", kind: "memory", logical_key: id,
+    pinned_version_id: `${id}-v1`, pinned_version: 1, pinned_content_missing: false,
+    pinned_title: `历史标题${id}`, pinned_summary: `历史摘要${id}`, relations: ["used"],
+    current_active_version_id: `${id}-v2`, current_version: 2, current_status: "active",
+  });
+  const version = (id: string) => Response.json({
+    id, version: id.endsWith("1") ? 1 : 2, item: { title: `原文标题${id}` },
+    candidate: { kind: "memory", content: `正文${id}` },
+  });
+  let list = () => Response.json({ items: [row("甲"), row("乙")], next_offset: null });
+  let intercept: (path: string, signal?: AbortSignal | null) => Promise<Response> | Response | undefined;
+  globalThis.fetch = async (input, init) => {
+    const path = decodeURIComponent(new URL(String(input), "http://127.0.0.1").pathname);
+    const override = intercept(path, init?.signal);
+    if (override) return override;
+    if (path.includes("/canvases/")) return list();
+    const id = path.split("/").at(-1);
+    if (!id) throw new Error("缺少版本或条目标识");
+    if (path.includes("/versions/")) return version(id);
+    return Response.json({ id, project_id: "p", title: `当前标题${id}`, status: "active", active_version_id: `${id}-v2`, version: 2 });
+  };
+  const render = async (canvasId = "a") => {
+    await act(async () => root.render(createElement(AuthProvider, null, createElement(TaskKnowledgeSection, { projectId: "p", canvasId }))));
+  };
+  const click = async (label: string) => {
+    const target = [...doc.querySelectorAll("button")].find((b) => b.textContent?.includes(label));
+    assert.ok(target, `缺少按钮：${label}`);
+    await act(async () => target.click());
+  };
+  const text = () => doc.body.textContent ?? "";
+  const error = (status: number) => Response.json({ error_code: "KNOWLEDGE_VERSION_NOT_FOUND" }, { status });
+  const reset = async () => {
+    await act(async () => root.render(null));
+    intercept = () => undefined;
+    list = () => Response.json({ items: [row("甲"), row("乙")], next_offset: null });
+    await render();
+  };
+
+  for (const status of [404, 503]) {
+    await t.test(`当前详情返回 ${status}，仍显示已授权的历史正文`, async () => {
+      await reset();
+      intercept = path => path.endsWith("/甲") ? error(status) : undefined;
+      await click("历史标题甲");
+      assert.match(text(), /正文甲-v1/);
+      assert.doesNotMatch(text(), /正文甲-v2|当前标题甲/);
+      assert.match(doc.querySelector("[role=alert]")?.textContent ?? "", /当前版本/);
+      if (status === 404) assert.doesNotMatch(doc.querySelector("[aria-current]")?.textContent ?? "", /当前 v2/);
+    });
+  }
+  for (const status of [403, 404, 500]) {
+    await t.test(`历史原文返回 ${status}，仍显示独立读取的当前正文`, async () => {
+      await reset();
+      intercept = path => path.endsWith("/甲-v1") ? error(status) : undefined;
+      await click("历史标题甲");
+      assert.match(text(), /当前标题甲/);
+      assert.match(text(), /正文甲-v2/);
+      assert.doesNotMatch(text(), /正文甲-v1/);
+      assert.match(doc.querySelector("[role=alert]")?.textContent ?? "", /历史原文/);
+      if (status !== 500) assert.doesNotMatch(text(), /历史标题甲|历史摘要甲/);
+    });
+  }
+  await t.test("当前正文返回 403 时清除当前标题和版号，不丢历史正文", async () => {
+    await reset();
+    intercept = path => path.endsWith("/甲-v2") ? error(403) : undefined;
+    await click("历史标题甲");
+    assert.match(text(), /正文甲-v1/);
+    assert.doesNotMatch(text(), /当前标题甲|正文甲-v2/);
+    assert.doesNotMatch(doc.querySelector("[aria-current]")?.textContent ?? "", /当前 v2/);
+    assert.match(doc.querySelector("[role=alert]")?.textContent ?? "", /当前版本/);
+  });
+  await t.test("迟到的成功响应不得覆盖下一条，取消不报错", async () => {
+    await reset();
+    let complete!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { complete = resolve; });
+    let signal: AbortSignal | null | undefined;
+    intercept = (path, requestSignal) => {
+      if (path.endsWith("/甲-v1")) {
+        signal = requestSignal;
+        return pending;
+      }
+      if (path.endsWith("/乙-v2")) return Promise.reject(new DOMException("已取消", "AbortError"));
+    };
+    await click("历史标题甲");
+    assert.match(text(), /正文甲-v2/, "当前版无需等待历史原文");
+    await click("历史标题乙");
+    assert.ok(signal?.aborted);
+    await act(async () => complete(version("甲-v1")));
+    assert.match(text(), /正文乙-v1/);
+    assert.doesNotMatch(text(), /正文甲|当前标题甲/);
+    assert.equal(doc.querySelector("[role=alert]"), null);
+  });
+  await t.test("卸载取消尚未返回的当前正文，迟到的拒绝不影响重新挂载的内容", async () => {
+    await reset();
+    let complete!: (response: Response) => void;
+    let signal: AbortSignal | null | undefined;
+    intercept = (path, requestSignal) => {
+      if (path.endsWith("/甲-v2")) {
+        signal = requestSignal;
+        return new Promise<Response>(resolve => { complete = resolve; });
+      }
+    };
+    await click("历史标题甲");
+    assert.match(text(), /正文甲-v1/, "历史原文无需等待当前版");
+    await reset();
+    assert.ok(signal?.aborted);
+    await click("历史标题乙");
+    await act(async () => complete(error(404)));
+    assert.match(text(), /正文乙-v2/);
+    assert.equal(doc.querySelector("[role=alert]"), null);
+  });
+  await t.test("同一组件切换画布后不显示上个任务的列表、正文与错误", async () => {
+    await reset();
+    await click("历史标题甲");
+    assert.match(text(), /正文甲-v1/);
+    list = () => Response.json({ items: [], next_offset: null });
+    await render("b");
+    assert.doesNotMatch(text(), /历史标题甲|历史摘要甲|正文甲|当前标题甲|收起详情/);
+  });
+  for (const mode of ["完整", "分页", "失败"]) {
+    await t.test(`${mode}刷新后未确认旧记录权限，隐藏正文和元数据`, async () => {
+      await reset();
+      await click("历史标题甲");
+      assert.match(text(), /正文甲-v2/);
+      list = () => mode === "失败" ? error(503) : Response.json({ items: [row("乙")], next_offset: mode === "分页" ? 1 : null });
+      await click("刷新知识");
+      assert.doesNotMatch(text(), /历史标题甲|历史摘要甲|正文甲|当前标题甲|收起详情/);
+    });
+  }
+  await t.test("刷新尚未返回时隐藏旧正文，重新授权后才可重新显示", async () => {
+    await reset();
+    await click("历史标题甲");
+    let complete!: (response: Response) => void;
+    intercept = path => path.includes("/canvases/") ? new Promise<Response>(resolve => { complete = resolve; }) : undefined;
+    await click("刷新知识");
+    assert.doesNotMatch(text(), /历史标题甲|历史摘要甲|正文甲|当前标题甲|收起详情/);
+    await act(async () => complete(list()));
+    assert.match(text(), /正文甲-v1/);
+    assert.match(text(), /正文甲-v2/);
+  });
+  await t.test("历史缺失且当前版不可见的记录撤权后不残留选择或逻辑键", async () => {
+    await reset();
+    list = () => Response.json({ items: [{ ...row("甲"), logical_key: "旧记录标识", pinned_content_missing: true,
+      pinned_title: null, pinned_summary: null, current_active_version_id: null, current_status: null, current_version: null }], next_offset: null });
+    await click("刷新知识");
+    await click("旧记录标识");
+    assert.match(text(), /收起详情/);
+    list = () => Response.json({ items: [], next_offset: null });
+    await click("刷新知识");
+    assert.doesNotMatch(text(), /旧记录标识|历史原文缺失|收起详情/);
+  });
+  await t.test("筛选未命中时隐藏已打开的旧记录，只有服务端确认历史缺失才说明", async () => {
+    await reset();
+    await click("历史标题甲");
+    list = () => Response.json({ items: [], next_offset: null, search_incomplete: true });
+    await act(async () => setControlValue(doc.querySelector<HTMLInputElement>("[aria-label='筛选任务知识']")!, "查无结果"));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)); });
+    assert.doesNotMatch(text(), /历史标题甲|历史摘要甲|正文甲|当前标题甲|收起详情/);
+    assert.match(text(), /部分历史原文不可读/);
+    list = () => Response.json({ items: [], next_offset: null });
+    await click("刷新知识");
+    assert.doesNotMatch(text(), /部分历史原文不可读/);
+  });
+});
+
 test("KnowledgeWorkbench incrementally appends pages on scroll intersection and TaskKnowledgeSection lazy-loads next_offset", async () => {
   const env = installDom();
   const observerCallbacks: Array<IntersectionObserverCallback> = [];

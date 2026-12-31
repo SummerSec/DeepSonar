@@ -299,7 +299,7 @@ function startServer() {
         const canvasId = decodeURIComponent(canvasKnowledge[1]);
         const kind = (url.searchParams.get("kind") ?? "").trim();
         const query = (url.searchParams.get("query") ?? "").trim();
-        const matched = taskLinks
+        const visible = taskLinks
           .filter((link) => link.canvas_id === canvasId)
           .map((link) => {
             const target = items.find((entry) => entry.id === link.item_id);
@@ -335,12 +335,11 @@ function startServer() {
               linked_at: link.linked_at,
             };
           })
-          .filter((row) => row !== null)
-          .filter((row) => {
-            if (kind && row.kind !== kind) return false;
-            return !query || [row.pinned_title, row.current_title, row.logical_key].some((value) => value?.toLowerCase().includes(query.toLowerCase()));
-          });
-        return sendJson(res, 200, { items: matched, next_offset: null });
+          .filter((row) => row && (!kind || row.kind === kind));
+        const matched = visible.filter(row => !query || [row.pinned_title, row.current_title, row.logical_key]
+          .some(value => value?.toLowerCase().includes(query.toLowerCase())));
+        const incomplete = query && !matched.length && visible.some(row => row.pinned_content_missing);
+        return sendJson(res, 200, { items: matched, next_offset: null, ...(incomplete ? { search_incomplete: true } : {}) });
       }
 
       // 新建、修订、下架、恢复（严格校验 projectId 与 expected_version）
@@ -765,6 +764,7 @@ async function run() {
       [...document.querySelectorAll("[aria-label='本任务关联知识'] button")].find((b) => (b.textContent || "").includes("任务固定 v1"))?.click();
     })()`);
     await waitForSelector(cdp, "[data-task-pinned-content]", "任务固定历史版本内容");
+    await waitForSelector(cdp, "[data-task-current-content]", "独立加载的当前版本内容");
     const taskBefore = await cdp.evaluate(`(() => ({
       pinned: document.querySelector("[data-task-pinned-content]")?.textContent ?? "",
       current: document.querySelector("[data-task-current-content]")?.textContent ?? "",
@@ -778,6 +778,8 @@ async function run() {
     await clickText(cdp, "保存为新版本（v4）");
     await sleep(500);
     assert.equal(items.find((entry) => entry.id === "item-0")?.version, 4, "任务视角修订必须将服务端推进到 v4");
+    await waitForSelector(cdp, "[data-task-pinned-content]", "修订后重新核实固定历史版本");
+    await waitForSelector(cdp, "[data-task-current-content]", "修订后重新核实当前版本");
     const taskAfter = await cdp.evaluate(`(() => ({
       pinned: document.querySelector("[data-task-pinned-content]")?.textContent ?? "",
       current: document.querySelector("[data-task-current-content]")?.textContent ?? "",
@@ -815,6 +817,21 @@ async function run() {
     const section = "[aria-label='本任务关联知识']";
     const search = "[aria-label='筛选任务知识']";
     const row = `${section} button strong`;
+    // 目录声明两版可读，打开详情时才失去其中一版。
+    state.hideCurrent = true;
+    await cdp.evaluate(`document.querySelector("${row}").closest('button').click()`);
+    await waitForSelector(cdp, "[data-task-pinned-content]", "当前详情失效不影响已授权历史正文");
+    await waitForSelector(cdp, `${section} [role='alert']`, "当前详情错误");
+    assert.doesNotMatch(await cdp.evaluate(`document.querySelector("${section}").textContent`), /新版项目指南|当前 v4/u);
+    await clickText(cdp, "收起详情");
+    state.hideCurrent = false;
+    await clickText(cdp, "刷新知识");
+    state.missingPinned = true;
+    await cdp.evaluate(`document.querySelector("${row}").closest('button').click()`);
+    await waitForSelector(cdp, "[data-task-current-content]", "历史原文失效不影响当前正文");
+    await waitForSelector(cdp, `${section} [role='alert']`, "历史原文错误");
+    assert.doesNotMatch(await cdp.evaluate(`document.querySelector("${section}").textContent`), /条目 0 的正文/u);
+    state.missingPinned = false;
     state.hideCurrent = true;
     await cdp.send("Emulation.setEmulatedMedia", { features: [
       { name: "prefers-color-scheme", value: "dark" }, { name: "prefers-reduced-motion", value: "reduce" },
@@ -822,6 +839,7 @@ async function run() {
     await openUrl(cdp, taskReportUrl, 375, row, "受限新版下的历史知识");
     await setInputValue(cdp, search, "新版项目指南");
     await waitForSelector(cdp, `${section} > p.ds-surface`, "受限标题没有匹配结果");
+    assert.doesNotMatch(await cdp.evaluate(`document.querySelector("${section}").textContent`), /部分历史原文不可读/u);
     await setInputValue(cdp, search, "条目 0");
     await waitForSelector(cdp, row, "按改名前的固定标题检索");
     await cdp.evaluate(`document.querySelector("${row}").closest('button').click()`);
@@ -835,6 +853,7 @@ async function run() {
     state.missingPinned = true;
     await setInputValue(cdp, search, "条目");
     await waitForSelector(cdp, `${section} > p.ds-surface`, "原文缺失时不匹配历史标题");
+    assert.match(await cdp.evaluate(`document.querySelector("${section}").textContent`), /部分历史原文不可读/u);
     await setInputValue(cdp, search, "新版项目指南");
     await waitForSelector(cdp, row, "当前标题仍可查询");
     await cdp.evaluate(`document.querySelector("${row}").closest('button').click()`);

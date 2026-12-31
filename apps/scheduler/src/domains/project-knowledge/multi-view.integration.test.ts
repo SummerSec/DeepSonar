@@ -506,6 +506,10 @@ test("#1609 P2-8 task GET /canvases/:id/knowledge keeps pinned historical versio
           current_active_version_id: null, generation: null, updated_at: null });
         assert.deepEqual(await list("初始任务", 1), { items: [pinned], next_offset: null });
         assert.deepEqual(await list("受限治理", 1), { items: [], next_offset: null });
+        // 受限历史的原文即使丢失，也不能触发读者的检索不完整提示。
+        remove(restrictedHash);
+        assert.deepEqual(await list("受限治理", 1), { items: [], next_offset: null });
+        await putCandidate(db, { kind: "memory", title: restrictedTitle, content: "受限正文" });
         actor = { ...actor, scopes: ["projects:read", "tasks:read"] };
         const allowed = await list("受限治理");
         assert.equal(allowed.items.length, 2);
@@ -526,6 +530,20 @@ test("#1609 P2-8 task GET /canvases/:id/knowledge keeps pinned historical versio
         assert.deepEqual(await list("历史复用", 1, 9), { items: [usedBefore], next_offset: null });
       });
 
+      await t.test("#2150 精确版本原文没有字符串标题时不得借用受限生效标题", async () => {
+        actor = { ...actor, scopes: ["projects:read"] };
+        const versionId = randomUUID();
+        const hash = await putCandidate(db, { kind: "memory", title: 42, content: "可见的旧正文" });
+        await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+          created_by_type,created_by,sources_json,governance_hash)
+          VALUES(${versionId},${owner.projectId},${createdItemId},4,${hash},'human','seed-reviewer','[]',${hash})`;
+        const version = await app.inject({ method: "GET", url: `/projects/${owner.projectId}/knowledge/${createdItemId}/versions/${versionId}` });
+        assert.equal(version.statusCode, 200, version.body);
+        assert.equal(version.json().item.title, null);
+        assert.equal(version.json().candidate.content, "可见的旧正文");
+        assert.ok(!version.body.includes(restrictedTitle));
+      });
+
       await t.test("#2053 固定原文丢失或校验失败只标记该版本，不借用新版标题", async () => {
         actor = { ...actor, scopes: ["projects:read", "tasks:read"] };
         for (const corrupt of [false, true]) {
@@ -537,8 +555,10 @@ test("#1609 P2-8 task GET /canvases/:id/knowledge keeps pinned historical versio
           assert.equal(missing?.title, null);
           assert.equal(missing?.pinned_summary, null);
           assert.equal(missing?.current_title, restrictedTitle);
-          assert.deepEqual((await list("初始任务")).items, []);
-          assert.equal((await list("受限治理")).items.length, 2);
+          assert.deepEqual(await list("初始任务"), { items: [], next_offset: null, search_incomplete: true });
+          const hits = await list("受限治理");
+          assert.equal(hits.items.length, 2);
+          assert.ok(!("search_incomplete" in hits));
         }
       });
 
