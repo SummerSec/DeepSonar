@@ -628,16 +628,7 @@ export async function executeDeterministicVerifyJob(
     ? runtimeKnobs.provision_timeout_sec
     : undefined;
   const canvasId = textField(job.canvas_id) || null;
-  const trafficAudit = allowEgress && projectId
-    ? await prepareAttemptTrafficAudit({
-      projectId,
-      canvasId,
-      jobId,
-      attemptId,
-      allowEgress,
-      agentRole: "verify_finding",
-    })
-    : undefined;
+  let trafficAuditEnabled = false;
   let enteredProvisioning = false;
   let provisionSettled = false;
   const provisionEffectId = `deterministic-provision:${attemptId}`;
@@ -663,7 +654,22 @@ export async function executeDeterministicVerifyJob(
         ...(expectedToolsManifestSha256 ? { expectedToolsManifestSha256 } : {}),
         ...(runtimeImageKey ? { requireRuntimeManual: isOfficialRuntimeImageKey(runtimeImageKey) } : {}),
         ...(expectedRuntimeManual !== undefined ? { expectedRuntimeManual } : {}),
-        ...(trafficAudit ? { trafficAudit } : {}),
+        ...(allowEgress && projectId
+          ? {
+            prepareTrafficAudit: async () => {
+              const prepared = await prepareAttemptTrafficAudit({
+                projectId,
+                canvasId,
+                jobId,
+                attemptId,
+                allowEgress,
+                agentRole: "verify_finding",
+              });
+              if (prepared?.enabled) trafficAuditEnabled = true;
+              return prepared;
+            },
+          }
+          : {}),
         ...(deps?.persistAndFinalize
           ? {}
           : {
@@ -715,7 +721,7 @@ export async function executeDeterministicVerifyJob(
                 await updateAttemptResource(tx, attemptId, {
                   sandboxId: handle.sandboxId,
                 });
-                await tx`UPDATE jobs SET sandbox_id = ${handle.sandboxId} WHERE id = ${jobId}`;
+                await tx`UPDATE jobs SET sandbox_id = ${handle.sandboxId} WHERE id = ${jobId} AND status = 'provisioning'`;
                 if (enteredProvisioning && !provisionSettled) {
                   await settleEffect(tx as unknown as Parameters<typeof settleEffect>[0], attemptId, provisionEffectId, {
                     status: "settled",
@@ -725,14 +731,14 @@ export async function executeDeterministicVerifyJob(
                 }
               });
             },
-            onDestroyed: async () => {
+            onDestroyed: async (handle) => {
               await updateAttemptResource(asSqlExecutor(sql), attemptId, {
                 sandboxId: null,
               }).catch((error) => {
                 warnSwallowedError("verify-deterministic", "clear_attempt_sandbox", error);
               });
               await sql`
-                UPDATE jobs SET sandbox_id = NULL WHERE id = ${jobId}
+                UPDATE jobs SET sandbox_id = NULL WHERE id = ${jobId} AND sandbox_id = ${handle.sandboxId}
               `.catch((error) => {
                 warnSwallowedError("verify-deterministic", "clear_job_sandbox", error);
               });
@@ -741,7 +747,7 @@ export async function executeDeterministicVerifyJob(
       },
     });
   } catch (error) {
-    if (trafficAudit?.enabled) {
+    if (trafficAuditEnabled) {
       await closeTrafficAuditAttempt(jobId, attemptId).catch((closeErr) => {
         warnSwallowedError("verify-deterministic", "close_traffic_audit_on_error", closeErr);
       });
@@ -797,11 +803,6 @@ export async function executeDeterministicVerifyJob(
     || verified.evaluation.outcome !== "supports"
     || !isQualifiedPlatformVerifierFact(factToQualificationRow(verified.fact), { originJobId })
   ) {
-    if (trafficAudit?.enabled && !enteredProvisioning) {
-      await closeTrafficAuditAttempt(jobId, attemptId).catch((closeErr) => {
-        warnSwallowedError("verify-deterministic", "close_traffic_audit_on_fallback", closeErr);
-      });
-    }
     const status = rejectStatusForErrorCodes(verified.evaluation.error_codes);
     let nextAttemptId: string | undefined;
     if (status === "fallback" && enteredProvisioning && !deps?.persistAndFinalize) {
@@ -836,7 +837,7 @@ export async function executeDeterministicVerifyJob(
   const entered = await (deps?.enterRunning ?? enterDeterministicVerifyRunning)(jobId, attemptId);
   if (!entered) {
     return {
-      settled: false,
+      settled: true,
       status: "skipped",
       outcome: null,
       findingId,

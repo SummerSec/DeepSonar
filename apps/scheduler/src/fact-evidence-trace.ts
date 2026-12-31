@@ -192,10 +192,14 @@ export async function loadFactEvidenceTrace(
       )),
     );
     const retainedAttemptScope = row.attempt_id ? String(row.attempt_id) : "platform_verifier";
-    const platformVerifierCasDigests = isPlatformVerifier && Array.isArray(verification.artifact_refs)
+    const detRecord = record(verification.deterministic_verification);
+    const platformVerifierCasDigests = isPlatformVerifier
+      && detRecord.passed === true
+      && detRecord.control_baseline_verified === true
+      && detRecord.authorization_verified === true
       ? new Set(
-        verification.artifact_refs
-          .map((ref) => (ref && typeof ref === "object" ? String((ref as Record<string, unknown>).sha256 ?? "") : ""))
+        [detRecord.attack_sha256, detRecord.control_sha256]
+          .filter((value): value is string => typeof value === "string")
           .map((sha) => sha.replace(/^sha256:/, "").toLowerCase())
           .filter((sha) => /^[a-f0-9]{64}$/.test(sha)),
       )

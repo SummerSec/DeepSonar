@@ -106,6 +106,7 @@ export interface ManagedDeterministicExecutionContext {
   requireRuntimeManual?: boolean;
   expectedRuntimeManual?: ProvisionInput["expectedRuntimeManual"];
   trafficAudit?: TrafficAuditProvisionConfig;
+  prepareTrafficAudit?: () => Promise<TrafficAuditProvisionConfig | undefined>;
   signal?: AbortSignal;
   beforeProvision?: () => Promise<boolean> | boolean;
   onProvisionFailed?: (error: unknown) => Promise<void> | void;

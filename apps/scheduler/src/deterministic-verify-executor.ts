@@ -87,7 +87,7 @@ function buildEmptyDeniedObservation(input: {
     exit_code: 126,
     stdout,
     stderr,
-    artifact_uri: "",
+    artifact_uri: "denied://policy",
     artifact_sha256: sha256,
     observed_sha256: sha256,
     authorization_verified: false,
@@ -178,19 +178,13 @@ async function runOneCommand(
     runtimeDigest: string;
     authorizationVerified: boolean;
     defaultTimeoutSec: number;
+    cwd?: string;
   },
 ): Promise<DeterministicRunObservation> {
-  const safeWorkdir = resolveSafeWorkdir(command.workdir);
-  if (!safeWorkdir.ok) {
-    return buildEmptyDeniedObservation({
-      runtimeDigest: input.runtimeDigest,
-      reason: safeWorkdir.reason,
-    });
-  }
   const timeoutSec = command.timeout_sec ?? input.defaultTimeoutSec;
   const startedAt = Date.now();
   const result = await host.run(buildShellCommand(command), {
-    ...(safeWorkdir.cwd ? { cwd: safeWorkdir.cwd } : {}),
+    ...(input.cwd ? { cwd: input.cwd } : {}),
     timeoutMs: Math.max(1, timeoutSec) * 1000,
     idempotent: false,
   });
@@ -361,6 +355,8 @@ export function createSandboxManagedDeterministicExecutor(
         if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
         throw new DeterministicExecutorCancelledError("verify_job_not_claimed_or_cancelled");
       }
+      const trafficAudit = validContext.trafficAudit
+        ?? (validContext.prepareTrafficAudit ? await validContext.prepareTrafficAudit() : undefined);
       let handle: Awaited<ReturnType<SandboxRunner["provision"]>>;
       try {
         handle = await withProvisionTimeout(
@@ -388,7 +384,7 @@ export function createSandboxManagedDeterministicExecutor(
             ...(validContext.expectedRuntimeManual !== undefined
               ? { expectedRuntimeManual: validContext.expectedRuntimeManual }
               : {}),
-            ...(validContext.trafficAudit ? { trafficAudit: validContext.trafficAudit } : {}),
+            ...(trafficAudit ? { trafficAudit } : {}),
             signal: abortController.signal,
             limits: checkedLimits.limits,
           }),
@@ -427,16 +423,18 @@ export function createSandboxManagedDeterministicExecutor(
             runtimeDigest: validContext.runtimeImageRef,
             authorizationVerified: validContext.authorizationVerified,
             defaultTimeoutSec,
+            ...(controlWorkdirCheck.cwd ? { cwd: controlWorkdirCheck.cwd } : {}),
           })
           : null;
         const attack = await runOneCommand(host, blobStore, spec.replay_command, {
           runtimeDigest: validContext.runtimeImageRef,
           authorizationVerified: validContext.authorizationVerified,
           defaultTimeoutSec,
+          ...(attackWorkdirCheck.cwd ? { cwd: attackWorkdirCheck.cwd } : {}),
         });
         return { attack, control };
       } finally {
-        if (validContext.trafficAudit?.enabled) {
+        if (trafficAudit?.enabled) {
           await drainTrafficAuditAttemptBeforeDestroy(attemptId).catch((error) => {
             warnSwallowedError("deterministic-verify-executor", "drain_traffic_audit_before_destroy", error);
           });
@@ -447,7 +445,7 @@ export function createSandboxManagedDeterministicExecutor(
         } catch (error) {
           warnSwallowedError("deterministic-verify-executor", "destroy_sandbox", error);
         }
-        if (validContext.trafficAudit?.enabled) {
+        if (trafficAudit?.enabled) {
           await closeTrafficAuditAttempt(sandboxJobId, attemptId).catch((error) => {
             warnSwallowedError("deterministic-verify-executor", "close_traffic_audit_attempt", error);
           });
