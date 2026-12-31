@@ -33,6 +33,14 @@ export class DeterministicExecutorUnsupportedError extends Error {
   }
 }
 
+/** 当 Job 在 provision 前已被取消或不再属于当前 attempt 时抛出，由调度器直接退出（绝不回落 LLM 建箱）。 */
+export class DeterministicExecutorCancelledError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DeterministicExecutorCancelledError";
+  }
+}
+
 const DEFAULT_COMMAND_TIMEOUT_SEC = 60;
 const WORKSPACE_ROOT = "/workspace";
 const MAX_OBSERVED_STREAM_BYTES = 131072;
@@ -319,7 +327,7 @@ export function createSandboxManagedDeterministicExecutor(
       if (validContext.beforeProvision && !(await validContext.beforeProvision())) {
         unregisterProvision();
         if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
-        throw new DeterministicExecutorUnsupportedError("verify_job_not_claimed_or_cancelled");
+        throw new DeterministicExecutorCancelledError("verify_job_not_claimed_or_cancelled");
       }
       let handle: Awaited<ReturnType<SandboxRunner["provision"]>>;
       try {

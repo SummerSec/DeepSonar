@@ -92,6 +92,8 @@ export interface DeterministicVerifyExecutionResult {
   reasons: string[];
   evaluation: DeterministicOracleEvaluation | null;
   fact: PlatformVerifierFactProjection | null;
+  /** true 表示确定性执行器已将 Job 状态从 claimed 推进为 provisioning。 */
+  enteredProvisioning?: boolean;
 }
 
 export interface DeterministicVerifyDeps {
@@ -541,6 +543,24 @@ export async function executeDeterministicVerifyJob(
     };
   }
 
+  // P1-1：若冻结快照声明了必须挂载的工作区快照或共享资产初始交付项，而确定性执行器尚未挂载只读卷，
+  // 显式 fallback 回常规验证，避免依赖源码/样本的 PoC 在空 /workspace 下被误判为 refutes。
+  const hasWorkspaceSnapshots = Array.isArray(snapshot.workspace_snapshots) && snapshot.workspace_snapshots.length > 0;
+  if (hasWorkspaceSnapshots) {
+    return {
+      settled: false,
+      status: "fallback",
+      outcome: "inconclusive",
+      findingId,
+      verifierJobId: null,
+      factNodeId: null,
+      error_codes: ["executor_unavailable"],
+      reasons: ["冻结快照包含 workspace_snapshots 只读卷，确定性执行器尚未挂载，已回落常规 verify_finding"],
+      evaluation: null,
+      fact: null,
+    };
+  }
+
   const executor = deps?.executor !== undefined ? deps.executor : getManagedDeterministicExecutor();
   if (!executor) {
     return {
@@ -716,6 +736,21 @@ export async function executeDeterministicVerifyJob(
         warnSwallowedError("verify-deterministic", "close_traffic_audit_on_error", closeErr);
       });
     }
+    if (error instanceof Error && error.name === "DeterministicExecutorCancelledError") {
+      return {
+        settled: true,
+        status: "skipped",
+        outcome: null,
+        findingId,
+        verifierJobId: null,
+        factNodeId: null,
+        error_codes: [],
+        reasons: [error.message],
+        evaluation: null,
+        fact: null,
+        enteredProvisioning,
+      };
+    }
     if (error instanceof Error && error.name === "DeterministicExecutorUnsupportedError") {
       return {
         settled: false,
@@ -740,6 +775,7 @@ export async function executeDeterministicVerifyJob(
           attempted_refutation: [],
         },
         fact: null,
+        enteredProvisioning,
       };
     }
     throw error;
@@ -762,6 +798,7 @@ export async function executeDeterministicVerifyJob(
       reasons: verified.evaluation.reasons,
       evaluation: verified.evaluation,
       fact: null,
+      enteredProvisioning,
     };
   }
 

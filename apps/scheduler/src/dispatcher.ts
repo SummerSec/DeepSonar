@@ -858,6 +858,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     // Hub 与 Worker 共用 Job 创建时冻结的 allow_egress。
     const allowEgress = useReal && snapshotAllowEgress;
     assertChromeRuntimeEgressAllowed(runtimeImageKey, snapshotAllowEgress);
+    let detVerifyEnteredProvisioning = false;
     if (job.type === "verify_finding" && job.finding_id) {
       const detVerify = await executeDeterministicVerifyJob(job, attemptId);
       if (detVerify.settled) return;
@@ -866,6 +867,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
           `DETERMINISTIC_VERIFY_BLOCKED: ${detVerify.error_codes.join(",")}: ${detVerify.reasons.join("；")}`,
         );
       }
+      detVerifyEnteredProvisioning = Boolean(detVerify.enteredProvisioning);
     }
     if (!snapshot.sandbox_limits) {
       throw new Error(`job ${jobId} 缺少冻结的沙箱资源限制`);
@@ -881,6 +883,11 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     const provisioning = await sql.begin(async transaction => {
       const tx = transaction as unknown as typeof sql;
       if (!await lockActiveExecution(tx, jobId, attemptId)) return null;
+      if (detVerifyEnteredProvisioning) {
+        const [alreadyProvisioning] = await tx`
+          SELECT id FROM jobs WHERE id = ${jobId} AND status = 'provisioning' FOR UPDATE`;
+        return alreadyProvisioning ?? null;
+      }
       return createSqlJobLifecycleApplication(tx).transitionJob(jobId, "provisioning");
     });
     if (!provisioning) return;

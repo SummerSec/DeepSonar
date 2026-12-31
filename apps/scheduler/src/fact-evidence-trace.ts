@@ -173,17 +173,26 @@ export async function loadFactEvidenceTrace(
     const body = record(row.body_json);
     const verification = record(body.verification);
     const jobId = (row.job_id as string | null) ?? null;
+    const isPlatformVerifier = row.job_type === "platform_verifier"
+      && verification.source_role === "platform_verifier"
+      && verification.source_job_id === jobId;
     const sourceValid = Boolean(
       row.node_type === "fact" && verification.finding_id === findingId
-      && jobId && row.attempt_id && row.attempt_id === row.latest_attempt_id
-      && row.job_status === "succeeded" && row.attempt_status === "succeeded" && row.unsafe_effect === false
-      && row.verification_status !== "rejected" && row.artifact_status === "submitted" && row.superseded_at === null
-      && row.artifact_project_id === projectId && row.artifact_canvas_id === canvasId && row.artifact_job_id === jobId
-      && row.source_operation === "emit_fact"
-      && verificationIdentityWithControlCheck(verification) === verificationIdentityWithControlCheck(record(row.source_payload).verification)
-      && verification.source_job_id === jobId && verification.source_role === row.job_type,
+      && jobId
+      && row.job_status === "succeeded" && row.unsafe_effect === false
+      && row.verification_status !== "rejected"
+      && (isPlatformVerifier || (
+        row.attempt_id && row.attempt_id === row.latest_attempt_id
+        && row.attempt_status === "succeeded"
+        && row.artifact_status === "submitted" && row.superseded_at === null
+        && row.artifact_project_id === projectId && row.artifact_canvas_id === canvasId && row.artifact_job_id === jobId
+        && row.source_operation === "emit_fact"
+        && verificationIdentityWithControlCheck(verification) === verificationIdentityWithControlCheck(record(row.source_payload).verification)
+        && verification.source_job_id === jobId && verification.source_role === row.job_type
+      )),
     );
-    const retained = sourceValid ? await inspectFactRetainedEvidence(jobId!, String(row.attempt_id), verification.artifact_refs, evidenceBudget)
+    const retainedAttemptScope = row.attempt_id ? String(row.attempt_id) : "platform_verifier";
+    const retained = sourceValid ? await inspectFactRetainedEvidence(jobId!, retainedAttemptScope, verification.artifact_refs, evidenceBudget)
       : { observed: {}, readable: false, reason: "fact_evidence_source_unavailable_or_changed" };
     if (retained.readable) byteVerified.add(String(row.id));
     const hasControlCheck = verification.control_check !== undefined && verification.control_check !== null;

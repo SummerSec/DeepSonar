@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
-import { assertDeterministicVerifyBlobUri } from "./blob-store/keys.js";
+import { assertDeterministicVerifyBlobUri, deterministicVerifyBlobUri } from "./blob-store/keys.js";
 import { getSharedAssetBlobStore } from "./blob-store/index.js";
 import { inspectCriterionEvidence, type EvidenceReadBudget } from "./domains/plan-protocol/criterion-evidence.js";
+
+const CAS_SHA256_URI_RE = /^cas:\/\/sha256\/([a-fA-F0-9]{64})$/;
 
 export interface FactRetainedEvidenceInspection {
   observed: Record<string, string>;
@@ -17,23 +19,26 @@ export async function inspectFactRetainedEvidence(jobId: string, attemptId: stri
   if (!Number.isSafeInteger(budget.bytes) || budget.bytes < 0) return fail("evidence_unavailable_or_budget_exceeded");
   if (![jobId, attemptId].every(id => /^[a-zA-Z0-9_-]+$/.test(id))) return fail("evidence_scope_mismatch");
   const items: Array<{ id: string; uri: string; sha256: string }> = [];
-  const detItems: Array<{ uri: string; sha256: string }> = [];
+  const detItems: Array<{ uri: string; blobKey: string; sha256: string }> = [];
   const paths = new Set<string>();
   for (const [index, raw] of refs.entries()) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fail("evidence_ref_invalid");
     const { uri, sha256 } = raw as Record<string, unknown>;
     if (typeof uri !== "string" || uri.length > 2000 || typeof sha256 !== "string" || !/^(?:sha256:)?[a-fA-F0-9]{64}$/.test(sha256)) return fail("evidence_ref_invalid");
     const normalizedSha = sha256.replace(/^sha256:/, "").toLowerCase();
-    if (uri.startsWith("deterministic-verify/")) {
-      let validatedUri: string;
+    const casMatch = CAS_SHA256_URI_RE.exec(uri);
+    if (uri.startsWith("deterministic-verify/") || casMatch) {
+      let blobKey: string;
       try {
-        validatedUri = assertDeterministicVerifyBlobUri(uri);
+        blobKey = casMatch
+          ? deterministicVerifyBlobUri(casMatch[1]!.toLowerCase())
+          : assertDeterministicVerifyBlobUri(uri);
       } catch {
         return fail("evidence_scope_mismatch");
       }
-      if (paths.has(validatedUri)) return fail("evidence_ref_duplicate");
-      paths.add(validatedUri);
-      detItems.push({ uri: validatedUri, sha256: normalizedSha });
+      if (paths.has(blobKey)) return fail("evidence_ref_duplicate");
+      paths.add(blobKey);
+      detItems.push({ uri, blobKey, sha256: normalizedSha });
       continue;
     }
     const relative = uri.startsWith(`jobs/${jobId}/`) ? uri.slice(`jobs/${jobId}/`.length) : uri;
@@ -49,7 +54,7 @@ export async function inspectFactRetainedEvidence(jobId: string, attemptId: stri
     const store = getSharedAssetBlobStore();
     for (const item of detItems) {
       try {
-        const bytes = await store.get(item.uri);
+        const bytes = await store.get(item.blobKey);
         if (bytes.byteLength > budget.bytes) {
           reasons.push("evidence_unavailable_or_budget_exceeded");
           continue;
