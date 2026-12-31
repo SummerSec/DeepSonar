@@ -107,6 +107,7 @@ async function setup(context: TestContext, projects: Project[] = [], task: Canva
     await click("归档");
     const dialog = dom.window.document.querySelector('[role="alertdialog"]');
     assert.ok(dialog);
+    assert.match(dialog.textContent ?? "", /工作区快照将一并归档.*不会恢复快照/);
     await click("归档任务", dialog);
   };
   return {
@@ -122,14 +123,15 @@ test("#2051 永久删除被保留记录阻止时，用中文展示原因且不�
   context.mock.method(api, "deleteTask", async () => { throw new ApiRequestError({ method: "DELETE",
     path: `/tasks/${canvas.id}`, status: 409, errorCode: "TASK_DELETE_KNOWLEDGE_RETAINED",
     serverMessage: "23503: foreign key constraint", retryFeedback: {
-      retained_kinds: ["quality_observation", "external_duplicate", "workspace_snapshot", "external_reference"],
+      retained_kinds: ["quality_observation", "external_duplicate", "external_reference"],
     } }); });
   await env.click("删除");
   const dialog = env.dom.window.document.querySelector('[role="alertdialog"]');
   assert.ok(dialog);
+  assert.match(dialog.textContent ?? "", /工作区快照.*永久删除.*无法恢复/);
   await env.click("永久删除", dialog);
   const message = env.container.querySelector('[role="alert"]')?.textContent ?? "";
-  assert.match(message, /质量观测记录、其他任务的重复处置记录、工作区快照、其他任务的执行或报告引用.*归档/);
+  assert.match(message, /质量观测记录、其他任务的重复处置记录、其他任务的执行或报告引用.*归档/);
   assert.doesNotMatch(message, /[a-zA-Z]|23503/);
   assert.ok(env.container.textContent?.includes(canvas.title));
 });
