@@ -26,7 +26,18 @@ Management API 面向用户、Web 与受信任自动化，覆盖项目/任务、
 
 ### 清空重试的确认前检查（#1236）
 
-`GET /tasks/:canvasId/retry-availability` 为使用 `jobs:control` 与项目范围校验的只读入口，检查归档、活动执行与历史保留引用：返回 `allowed`，阻塞时给出具体原因与保留分类。Web 列表和详情在清空确认前调用该接口，保留分类与下一步同时用于处理实际 POST 的 409；查询通过后，重试仍按原事务内的当前事实、设备与执行配置准入。通过任务工作台「下达任务」另建任务继续走原创建权限与设备授权。回归接入既有 recovery 与 web-facts 工作流。
+`GET /tasks/:canvasId/retry-availability` 为使用 `jobs:control` 与项目范围校验的只读入口，检查归档、活动执行与历史保留引用：返回 `allowed`，阻塞时给出具体原因与保留分类。Web 列表和详情在清空确认前调用该接口，保留分类与下一步同时用于处理实际 POST 的 409；查询通过后，重试仍按原事务内的当前事实、设备与执行配置准入。通过任务工作台「下达任务」另建任务继续走原创建权限与设备授权。
+
+`DELETE /tasks/:canvasId` 和 `POST /tasks/:canvasId/retry` 在取消执行或清理数据前检查保留引用（#2051）。命中时返回 `409 TASK_DELETE_KNOWLEDGE_RETAINED`，`retained` 只列非零计数，`retained_kinds` 列出全部分类，`retained_reason` 区分仅设备历史与其他保留记录，`next_action` 指向归档或另建任务。除知识、续做预算与设备历史外，还检查：
+
+| `retained` 计数 | `retained_kinds` 分类 | 保留范围 |
+| --- | --- | --- |
+| `quality_observations` | `quality_observation` | 引用待删发现的不可变质量观测 |
+| `external_duplicates` | `external_duplicate` | 清理范围外将待删发现标为重复目标的处置；同批删除的不计 |
+| `external_jobs`、`external_reports` | `external_reference` | 外部执行的父级或预算引用、其他画布的报告来源 |
+| `workspace_snapshots` | `workspace_snapshot` | 仅硬删除检查，快照与挂载引用按快照编号去重；清空重试保留画布与快照 |
+
+只读预检与重试使用同一口径。Web 对保留冲突只展示中文原因和下一步，不显示请求路径、约束名或数据库错误。
 
 Fact 列表、详情与人工动作响应的只读 `usage` 投影分别描述用途、当前 Finding 实际引用与待处理原因（#1019）：列表采用有界范围查询，详情再读取留存证据与当前 Plan 判据，截断与无法确认明确呈现未知。`GET /canvases/:id/facts/summary` 沿用 `tasks:read` 与项目范围校验，提供不受 50 条分页截断的任务级 Fact 状态分桶计数、canonical Finding 支持/反驳冲突数及最近事实更新时间，供任务工作台总览独立刷新（与 `GET /projects/:id/findings/summary?canvas_id=...` 配套；读取失败界面显示「暂不可用」，不回退假 0）。投影不授予写入权限，详见[证据追踪](../EVIDENCE_TRACE.md#事实用途与待处理投影1019)。
 
