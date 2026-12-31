@@ -308,3 +308,30 @@ test("edge visual families group 9 edge types into decision, execution, and evid
   assert.match(motionCss, /\.react-flow\[data-lod="macro"\]/);
   assert.match(motionCss, /\.react-flow\[data-lod="medium"\]/);
 });
+
+test("#2103 fact cluster badges use neutral VERIFICATION_META labels without implying backlog", () => {
+  const parent = makeNode("job-1", "job", { status: "succeeded" });
+  const facts = [
+    makeNode("f-1", "fact", { status: "open", verification_status: "unverified" }),
+    makeNode("f-2", "fact", { status: "open", verification_status: "unverified" }),
+    makeNode("f-3", "fact", { status: "open", verification_status: "verifying" }),
+    makeNode("f-4", "fact", { status: "open", verification_status: "verified" }),
+    makeNode("f-5", "fact", { status: "open", verification_status: "rejected" }),
+  ];
+  const nodes = [parent, ...facts];
+  const edges = facts.map((fact) => makeEdge(parent.id, fact.id, "produces"));
+  const projected = buildClusterProjection({
+    nodes,
+    edges,
+    graphNodes: nodes,
+    graphEdges: edges,
+    enabled: true,
+    expandedClusterIds: new Set(),
+  });
+  assert.equal(projected.clusters.length, 1);
+  assert.deepEqual(projected.clusters[0]?.badges, [
+    { label: "人工已确认", count: 1, tone: "verified" },
+    { label: "已记录", count: 3, tone: "muted" },
+    { label: "已排除", count: 1, tone: "muted" },
+  ]);
+});

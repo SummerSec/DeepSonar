@@ -74,13 +74,16 @@ function collectSummaryBadges(members: readonly CanvasNode[], groupKind: Semanti
     if (refuted > 0) badges.push({ label: "已证伪", count: refuted, tone: "muted" });
   } else if (groupKind === "fact") {
     let verified = 0;
-    let unverified = 0;
+    let rejected = 0;
+    let recorded = 0;
     for (const node of members) {
       if (node.verification_status === "verified") verified += 1;
-      else unverified += 1;
+      else if (node.verification_status === "rejected") rejected += 1;
+      else recorded += 1;
     }
-    if (verified > 0) badges.push({ label: "已核验", count: verified, tone: "verified" });
-    if (unverified > 0) badges.push({ label: "待核验", count: unverified, tone: "muted" });
+    if (verified > 0) badges.push({ label: "人工已确认", count: verified, tone: "verified" });
+    if (recorded > 0) badges.push({ label: "已记录", count: recorded, tone: "muted" });
+    if (rejected > 0) badges.push({ label: "已排除", count: rejected, tone: "muted" });
   } else {
     let succeeded = 0;
     let failed = 0;
