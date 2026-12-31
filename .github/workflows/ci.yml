@@ -744,7 +744,7 @@ jobs:
         env:
           TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
         run: pnpm ci:integration:transfer-export
-      - name: Credential catalog probe soft-degrade PostgreSQL integration
+      - name: 凭据目录降级、原生配置编辑与 Gateway 转发 PostgreSQL 集成测试
         env:
           TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
         run: pnpm ci:integration:credential-catalog

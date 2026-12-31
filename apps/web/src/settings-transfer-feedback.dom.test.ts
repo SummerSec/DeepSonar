@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test, { mock } from "node:test";
 import { JSDOM } from "jsdom";
+import { parse, stringify } from "yaml";
 import { act, createElement as h, Fragment, type ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { api, type CredentialImpact, type EffectiveRules, type GlobalSettings, type ProviderCredential, type PublicUser } from "./api";
@@ -282,15 +283,23 @@ test("#2059 全局管理员切换凭据作用域，列表显示重新读取的�
   assert.ok(f.button("保存修改"));
 });
 
+const nativeUrl = "http://127.0.0.1/v1";
+const editedUrl = "http://127.0.0.1/other";
+function nativeConnection(cli: "pi" | "dsh", multiple = false) {
+  const profile = { api: "anthropic-messages", models: [{ id: "local" }], headers: { "x-route": "old" },
+    ...(cli === "pi" ? { baseUrl: nativeUrl } : { baseURL: nativeUrl }) };
+  const providers = { local: profile, ...(multiple ? { second: { ...profile, headers: { "x-route": "other" } } } : {}) };
+  const document = { "llm-pi-ai": { providers }, "agent-default-model": { provider: "local", model: "local" } };
+  return cli === "pi" ? { providers } : { config: stringify(document, { aliasDuplicateObjects: false }) };
+}
+
 for (const cli of ["pi", "dsh"] as const) {
-  test(`#2059 项目管理员编辑 ${cli} 时锁定本项目，改名和并发保留绑定与原生配置，只替换显式修改的请求头`, async (t) => {
+  test(`#2059 #2163 项目管理员编辑 ${cli} 时锁定本项目，改名和并发保留原生配置，按路由编辑请求头和地址`, async (t) => {
     const f = await fixture();
     t.after(f.close);
-    const native = cli === "pi"
-      ? { providers: { local: { baseUrl: "http://127.0.0.1/v1", models: [{ id: "local" }] } } }
-      : { config: "agent-default-model:\n  provider: local\n  model: local" };
+    const native = nativeConnection(cli);
     const credential: ProviderCredential = { ...providerCredential(), project_id: scopeProject.id, scope: "project",
-      agent_cli: cli, settings_config_json: { ...native, headers: { "x-route": "old" } } };
+      agent_cli: cli, settings_config_json: native };
     api.authMe = async () => ({ auth_required: true, authenticated: true, user: null,
       actor: { type: "token", name: "项目管理员", role: null, scopes: ["agents:write"], project_id: scopeProject.id } });
     api.testCredential = async () => ({ ok: true, detail: "正常" });
@@ -305,14 +314,78 @@ for (const cli of ["pi", "dsh"] as const) {
     await f.fill("并发上限", "3");
     await f.click(f.button("保存修改"));
     assert.deepEqual(patches[0], { name: "已改名", project_id: scopeProject.id, metadata: { max_concurrent: 3 } });
-    for (const headers of [{ "x-route": "new" }, null]) {
+    for (const [headers, address] of [[{ "x-route": "new: #value" }, nativeUrl], [null, nativeUrl],
+      [undefined, editedUrl], [{ "x-route": "true" }, editedUrl]] as const) {
       await f.click(f.button("编辑"));
-      await f.fill("自定义请求头 JSON", headers ? JSON.stringify(headers) : "");
+      const field = f.container.querySelector<HTMLTextAreaElement>('[aria-label="自定义请求头 JSON"]');
+      assert.deepEqual(JSON.parse(field?.value || "{}"), { "x-route": "old" });
+      assert.equal(f.container.querySelector<HTMLInputElement>('[aria-label="Provider Base URL"]')?.value, nativeUrl);
+      if (headers !== undefined) await f.fill("自定义请求头 JSON", headers ? JSON.stringify(headers) : "");
+      if (address !== nativeUrl) await f.fill("Provider Base URL", `${address}/`);
       await f.click(f.button("保存修改"));
-      assert.deepEqual(patches.at(-1)?.settings_config, headers ? { ...native, headers } : native);
+      const patch = patches.at(-1);
+      const settings = patch?.settings_config;
+      assert.ok(settings);
+      assert.equal(Object.hasOwn(settings, "headers"), false);
+      assert.deepEqual(patch.metadata, address === nativeUrl ? undefined : { base_url: address });
+      const profile = { api: "anthropic-messages", models: [{ id: "local" }],
+        ...(headers === null ? {} : { headers: headers ?? { "x-route": "old" } }) };
+      if (cli === "pi") assert.deepEqual(settings, { providers: { local: { ...profile, baseUrl: address } } });
+      else assert.deepEqual(parse(String(settings.config)), {
+        "llm-pi-ai": { providers: { local: { ...profile, baseURL: address } } },
+        "agent-default-model": { provider: "local", model: "local" },
+      });
+      assert.deepEqual(credential.settings_config_json, nativeConnection(cli));
     }
   });
+
+  test(`#2163 ${cli} 多路由禁用简单表单的地址、请求头和预览，仍可改名`, async (t) => {
+    const f = await fixture();
+    t.after(f.close);
+    const credential = { ...providerCredential(), agent_cli: cli, settings_config_json: nativeConnection(cli, true) };
+    const patches: unknown[] = [];
+    api.updateCredential = async (_, patch) => { patches.push(patch); return credential; };
+    api.testCredential = async () => ({ ok: true, detail: "正常" });
+    await f.render(h(ConfirmDialogProvider, null, h(ProviderAccountFlow, {
+      credentials: [credential], projects: [], onChanged: () => {},
+    })));
+    await f.click(f.button("编辑"));
+    const gateway = f.button("统一网关Magpie 推荐");
+    assert.ok(gateway.disabled);
+    assert.match(f.container.textContent ?? "", /原生配置.*地址.*统一网关/);
+    await f.click(gateway);
+    assert.equal(gateway.getAttribute("aria-pressed"), "false");
+    assert.equal(f.button("保存修改").disabled, false);
+    assert.equal(f.button("OpenAI 兼容").disabled, false);
+    for (const label of ["Provider Base URL", "自定义请求头 JSON"]) {
+      const field = f.container.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${label}"]`);
+      assert.ok(field?.disabled);
+      assert.equal(field.value, "");
+    }
+    await f.fill("Provider API Key", "draft-key");
+    assert.ok(f.button("连接并拉取模型").disabled);
+    await f.fill("Provider API Key", "");
+    await f.fill("账号名称", "新名称");
+    await f.click(f.button("保存修改"));
+    assert.deepEqual(patches, [{ name: "新名称", project_id: null }]);
+  });
 }
+
+test("#2163 多路由已有明确地址时仍可切换到统一网关", async (t) => {
+  const f = await fixture();
+  t.after(f.close);
+  const credential: ProviderCredential = { ...providerCredential(), agent_cli: "pi", public_metadata_json: { base_url: nativeUrl },
+    settings_config_json: nativeConnection("pi", true) };
+  await f.render(h(ConfirmDialogProvider, null, h(ProviderAccountFlow, {
+    credentials: [credential], projects: [], onChanged: () => {},
+  })));
+  await f.click(f.button("编辑"));
+  const gateway = f.button("统一网关Magpie 推荐");
+  assert.equal(gateway.disabled, false);
+  await f.click(gateway);
+  assert.equal(gateway.getAttribute("aria-pressed"), "true");
+  assert.equal(f.button("保存修改").disabled, false);
+});
 
 test("#2059 编辑预览不使用已存密钥，重填后只发送当前草稿，改动后清除旧结果", async (t) => {
   const f = await fixture();

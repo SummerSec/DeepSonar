@@ -89,7 +89,10 @@ RoleConfig 提示词层（#1888）支持 `instructions_mode`（`append` / `repla
 
 ### 项目凭据引用保护（#914 切片）
 
-- **凭据编辑（#2059）**：[连接管理](../../apps/web/src/ProviderAccountFlow.tsx) 保存时显式提交 `project_id`（全局为 `null`，项目管理员锁定本项目），由服务端校验任务引用。拒绝时保留草稿并展示原因。编辑不传 `agent_cli`，由下述迁移规则决定绑定。仅在改动请求头时替换 `settings_config`，保留其他原生字段；不把从原生配置推导的地址回写成地址覆盖。
+- **凭据编辑（#2059）**：[连接管理](../../apps/web/src/ProviderAccountFlow.tsx) 保存时显式提交 `project_id`（全局为 `null`，项目管理员锁定本项目），由服务端校验任务引用。拒绝时保留草稿并展示原因。编辑不传 `agent_cli`，由下述迁移规则决定绑定。
+- **地址来源（#2163）**：`POST /credentials` 创建模型凭据时，`metadata.base_url` 缺省且能从 `settings_config` 提取地址时，将该地址写入元数据。`PATCH /credentials/:id` 仅对 `gateway` 推导并保存缺省地址。其他协议只改原生配置时保留元数据原值或缺省状态，显式提交 `metadata` 时按整对象替换。
+- **原生连接编辑（#2163）**：[简单表单](../../apps/web/src/credential-config-settings.ts) 优先显示 `metadata.base_url`，缺省时从原生配置提取。Pi 的自定义请求头写入 `providers.<route>.headers`，DSH 写入 `config` YAML 的 `llm-pi-ai.providers.<route>.headers`；清空只删除该路由的请求头。没有路由表的扁平配置仍使用顶层 `headers`。更改地址时，同一请求更新元数据与该路由已声明的 `baseUrl`、`baseURL` 或 `base_url`。只有原生字段变化时才提交完整 `settings_config`，保留其余字段。无法确定唯一路由、无法解析 `config` 或配置使用 `env`、`options` 等非扁平结构时，表单禁用地址、请求头和预览，提示改用原生配置，不影响改名。此时若缺少明确的连接地址，不能切换到统一网关。
+- **保存校验（#2163）**：`POST /credentials` 和 `PATCH /credentials/:id` 在写入模型连接前，用[网关与探活共用的解析器](../../apps/scheduler/src/provider-custom-headers.ts)校验最终元数据和配置。地址冲突返回 `400 GATEWAY_PROVIDER_ENDPOINT_MISMATCH`。原生路由同时带顶层 `headers`，或路由、模型定义和模型覆盖中的请求头名称、值、数量或长度不合规时返回 `400`。判断只看目标配置，迁移到 `gateway` 时可以同时替换为含合法请求头的扁平配置。拒绝时不写库，不改变排队或等待人工处理任务的绑定指纹。
 - **草稿预览（#2059）**：编辑时须重新填写密钥，才能以当前连接类型、地址、协议偏好和自定义请求头调用 `POST /credentials/models/preview`。未填时可保存其他修改，但不发预览请求。预览不读已存密钥，不调用会更新健康状态与模型目录的 `POST /credentials/:id/models`。保存后的连接测试与列表的「测试并同步」仍针对已保存配置。
 - **凭据迁移（#2058）**：`PATCH /credentials/:id` 切换到 `gateway` 时清除旧 CLI 绑定。显式绑定单一 CLI 返回 `400 CREDENTIAL_CLI_INCOMPATIBLE`。`metadata` 按整对象替换，省略则沿用已存值。网关地址缺省时从本次生效的 `settings_config` 提取，仍无有效地址返回 400。
 - **冻结快照保护**：变更协议或 CLI 绑定时，任何项目仍有 `pending`、`claimed`、`provisioning`、`running` 或 `waiting_human` Job 引用该凭据，接口返回 `409 CREDENTIAL_IN_USE_BY_RUNNING_JOBS`。`affected_jobs` 仅列出调用方可见的任务 ID 与状态。任务结束后再提交，成功时只返回凭据，不改写 Job 快照。
