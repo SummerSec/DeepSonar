@@ -137,6 +137,53 @@ export async function lockActiveExecution(
   return attempt?.id === attemptId && attempt.cancel_requested === false;
 }
 
+/**
+ * 确定性 PoC 沙箱已进入 provisioning 并销毁后未产出 supports，回落常规 LLM 验证时执行一沙箱一 Attempt 原子交接：
+ * 收口旧 Attempt（保留已结算的 provision effect 与已结案的流量会话），
+ * 为同一 Job 创建下一条活跃 Attempt（attempt_no + 1, phase = 'preparing'），并将 Job 从 provisioning 退回 claimed。
+ */
+export async function handoffDeterministicFallbackAttempt(
+  tx: JobLifecycleDatabase,
+  input: {
+    jobId: string;
+    attemptId: string;
+    reason: string;
+    outcome?: Record<string, unknown>;
+  },
+): Promise<{ nextAttemptId: string } | null> {
+  const [job] = await tx`
+    SELECT id, project_id, status
+    FROM jobs
+    WHERE id = ${input.jobId}
+      AND status = 'provisioning'
+      AND started_at IS NULL
+    FOR UPDATE`;
+  if (!job) return null;
+  const active = await getActiveAttempt(tx, input.jobId, true);
+  if (!active || active.id !== input.attemptId || active.cancel_requested !== false) {
+    return null;
+  }
+  await settleAttemptTerminal(tx, input.jobId, "failed", {
+    reason: input.reason,
+    handoff_to_llm_verify: true,
+    ...(input.outcome ?? {}),
+  });
+  await tx`
+    UPDATE jobs
+    SET status = 'claimed', sandbox_id = NULL, error = NULL
+    WHERE id = ${input.jobId} AND status = 'provisioning' AND started_at IS NULL`;
+  await recordJobStatusTransitionAudit(tx, {
+    jobId: input.jobId,
+    projectId: (job.project_id as string | null) ?? null,
+    fromStatus: "provisioning",
+    toStatus: "claimed",
+    trigger: "dispatcher",
+    reason: input.reason,
+  });
+  const next = await createAttempt(tx, input.jobId);
+  return { nextAttemptId: String(next.id) };
+}
+
 const REAPER_BATCH_LIMIT = 200;
 const DEFAULT_REAPER_LOCK_TIMEOUT_MS = 5_000;
 const ACCEPTED_UNSETTLED_COMPLETION_NOTE = "；完成回执已接受但结算未完成";

@@ -38,7 +38,7 @@ import {
   type PlatformVerifierFactProjection,
 } from "./deterministic-poc-verifier.js";
 import { beginEffect, markEffectUnknown, settleEffect, updateAttemptResource } from "./domains/job-attempt/index.js";
-import { createSqlJobLifecycleApplication } from "./domains/job-lifecycle/application.js";
+import { createSqlJobLifecycleApplication, handoffDeterministicFallbackAttempt } from "./domains/job-lifecycle/application.js";
 import { frozenSnapshotAllowEgress } from "./domains/role-runtime-snapshot/sandbox-limits.js";
 import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
 import {
@@ -96,6 +96,8 @@ export interface DeterministicVerifyExecutionResult {
   fact: PlatformVerifierFactProjection | null;
   /** true 表示确定性执行器已将 Job 状态从 claimed 推进为 provisioning。 */
   enteredProvisioning?: boolean;
+  /** 若确定性沙箱已进入 provisioning 后回落常规 LLM 验证，则已完成一沙箱一 Attempt 原子交接的新 Attempt ID。 */
+  nextAttemptId?: string;
 }
 
 export interface DeterministicVerifyDeps {
@@ -795,9 +797,29 @@ export async function executeDeterministicVerifyJob(
     || verified.evaluation.outcome !== "supports"
     || !isQualifiedPlatformVerifierFact(factToQualificationRow(verified.fact), { originJobId })
   ) {
+    if (trafficAudit?.enabled && !enteredProvisioning) {
+      await closeTrafficAuditAttempt(jobId, attemptId).catch((closeErr) => {
+        warnSwallowedError("verify-deterministic", "close_traffic_audit_on_fallback", closeErr);
+      });
+    }
+    const status = rejectStatusForErrorCodes(verified.evaluation.error_codes);
+    let nextAttemptId: string | undefined;
+    if (status === "fallback" && enteredProvisioning && !deps?.persistAndFinalize) {
+      const handedOff = await sql.begin(async (txRaw) => {
+        return handoffDeterministicFallbackAttempt(asSqlExecutor(txRaw), {
+          jobId,
+          attemptId,
+          reason: "deterministic_verify_fallback",
+          outcome: { outcome: verified.evaluation.outcome },
+        });
+      });
+      if (handedOff) {
+        nextAttemptId = handedOff.nextAttemptId;
+      }
+    }
     return {
       settled: false,
-      status: rejectStatusForErrorCodes(verified.evaluation.error_codes),
+      status,
       outcome: verified.evaluation.outcome,
       findingId,
       verifierJobId,
@@ -807,6 +829,7 @@ export async function executeDeterministicVerifyJob(
       evaluation: verified.evaluation,
       fact: null,
       enteredProvisioning,
+      ...(nextAttemptId ? { nextAttemptId } : {}),
     };
   }
 

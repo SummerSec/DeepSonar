@@ -120,8 +120,8 @@ test("legacy recovery exceptions are modeled behind the lifecycle application se
   assert.doesNotMatch(reconcileSource, /UPDATE\s+jobs\s+SET\s+status/);
   assert.match(
     dispatcherSource,
-    /if \(!await lockActiveExecution\((\w+), jobId, attemptId\)\) return null;\s*if \(detVerifyEnteredProvisioning\) \{\s*const \[alreadyProvisioning\] = await \1`\s*SELECT id FROM jobs WHERE id = \$\{jobId\} AND status = 'provisioning' FOR UPDATE`;\s*return alreadyProvisioning \?\? null;\s*\}\s*return createSqlJobLifecycleApplication\(\1\)\.transitionJob\(jobId, "provisioning"\)/,
-    "Dispatcher 必须在同一事务内核对当前 Attempt，再复用确定性验证已进入的 provisioning 状态或首次将 Job 转为 provisioning",
+    /if \(!await lockActiveExecution\((\w+), jobId, attemptId\)\) return null;\s*return createSqlJobLifecycleApplication\(\1\)\.transitionJob\(jobId, "provisioning"\)/,
+    "Dispatcher 必须在同一事务内核对当前 Attempt，再将 Job 转为 provisioning",
   );
   assert.doesNotMatch(dispatcherSource, /UPDATE\s+jobs\s+SET\s+status/);
   assert.match(dispatcherSource, /planAutomaticProvisionRetry/);
