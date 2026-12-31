@@ -155,6 +155,9 @@ if (!databaseUrl) {
       const [work] = await sql`SELECT status,error_code,active_generation,next_run_at,now(),next_run_at<=now() AS ready FROM project_finding_relation_work WHERE project_id=${project}`;
       assert.notEqual(work.status, "failed", JSON.stringify(work));
       assert.ok(work.active_generation, JSON.stringify({ work, processed }));
+      // 主动错开两代的处理时间，不依赖测试是否恰好跨秒。
+      await sql`UPDATE project_finding_relations SET processed_at = processed_at - interval '1 minute'
+        WHERE project_id=${project} AND generation=${work.active_generation}`;
       const page = await store.readStrongRelationPage(sameProblem, undefined, sql, project, true);
       assert.ok(page);
       assert.equal(page.published, false);
@@ -205,6 +208,11 @@ if (!databaseUrl) {
         const published = await generations();
         assert.equal(published.active_candidate, building.candidate);
         assert.equal(published.active_relation, building.relation);
+        const publishedPage = await store.readStrongRelationPage(sameProblem, undefined, sql, project, true);
+        assert.ok(publishedPage);
+        assert.equal(publishedPage.active_generation, published.active_relation);
+        const businessFields = ({ processed_at: _time, ...fields }: typeof page.items[number]) => fields;
+        assert.deepEqual(publishedPage.items.map(businessFields), page.items.map(businessFields), "换代必须保留关系标识和全部业务字段");
         for (let i = 0; i < 3; i++) {
           await sql.begin(candidates.scanCandidateProjects);
           await sql.begin(store.scanRelationProjects);
@@ -246,7 +254,8 @@ if (!databaseUrl) {
         const relations = await sql`SELECT finding_id FROM project_finding_relation_sources WHERE project_id=${project}`;
         assert.deepEqual(relations.map((row) => row.finding_id).sort(), [...expected, invalid, wrongJob].sort(), "强关系只校验 Job 和画布归属");
         assert.ok((await sql`SELECT 1 FROM project_finding_candidate_edges WHERE project_id=${project} AND generation=${published.candidate}`).length > 0);
-        assert.deepEqual((await store.readStrongRelationPage(sameProblem, undefined, sql, project, true))?.items, page.items);
+        assert.deepEqual(await store.readStrongRelationPage(sameProblem, undefined, sql, project, true), publishedPage,
+          "回收旧代不得改变活动代关系、处理时间或页面状态");
       });
 
       const sameAssetSourceId = sourceIds.get(`${sameProblem}:asset`)!;
