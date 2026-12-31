@@ -198,7 +198,7 @@ export async function loadFactEvidenceTrace(
     const hasControlCheck = verification.control_check !== undefined && verification.control_check !== null;
     const controlRetained = hasControlCheck
       ? sourceValid
-        ? await inspectFactControlCheckRetainedEvidence(jobId!, String(row.attempt_id), verification.control_check, retained, evidenceBudget)
+        ? await inspectFactControlCheckRetainedEvidence(jobId!, retainedAttemptScope, verification.control_check, retained, evidenceBudget)
         : { observed: {}, readable: false, reason: "fact_evidence_source_unavailable_or_changed" }
       : null;
     controlCheckDiagnosisByFactId.set(

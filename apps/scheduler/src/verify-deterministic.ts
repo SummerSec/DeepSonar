@@ -40,6 +40,7 @@ import {
 import { beginEffect, markEffectUnknown, settleEffect, updateAttemptResource } from "./domains/job-attempt/index.js";
 import { createSqlJobLifecycleApplication } from "./domains/job-lifecycle/application.js";
 import { frozenSnapshotAllowEgress } from "./domains/role-runtime-snapshot/sandbox-limits.js";
+import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
 import {
   targetAuthorizationRequired,
   targetAuthorizationSnapshot,
@@ -49,6 +50,7 @@ import { closeTrafficAuditAttempt } from "./domains/traffic-audit/capture-ingest
 import { asJsonRecord, asJsonRecordOrNull } from "./json-record.js";
 import { isOfficialRuntimeImageKey } from "./runtime-images.js";
 import { warnSwallowedError } from "./safe-error-log.js";
+import { planAttemptSharedAssetsPreparation } from "./shared-asset-request-control.js";
 import { taskContractDigest } from "./task-outcome-snapshot.js";
 import { textField } from "./verify-fact-gate.js";
 
@@ -546,7 +548,11 @@ export async function executeDeterministicVerifyJob(
   // P1-1：若冻结快照声明了必须挂载的工作区快照或共享资产初始交付项，而确定性执行器尚未挂载只读卷，
   // 显式 fallback 回常规验证，避免依赖源码/样本的 PoC 在空 /workspace 下被误判为 refutes。
   const hasWorkspaceSnapshots = Array.isArray(snapshot.workspace_snapshots) && snapshot.workspace_snapshots.length > 0;
-  if (hasWorkspaceSnapshots) {
+  const assetPlan = planAttemptSharedAssetsPreparation(snapshot as unknown as AgentRuntimeSnapshot, {
+    type: "verify_finding",
+    payload_json: job.payload_json,
+  });
+  if (hasWorkspaceSnapshots || assetPlan?.createVolume) {
     return {
       settled: false,
       status: "fallback",
@@ -555,7 +561,11 @@ export async function executeDeterministicVerifyJob(
       verifierJobId: null,
       factNodeId: null,
       error_codes: ["executor_unavailable"],
-      reasons: ["冻结快照包含 workspace_snapshots 只读卷，确定性执行器尚未挂载，已回落常规 verify_finding"],
+      reasons: [
+        hasWorkspaceSnapshots
+          ? "冻结快照包含 workspace_snapshots 只读卷，确定性执行器尚未挂载，已回落常规 verify_finding"
+          : "冻结快照包含 shared_assets 初始交付卷，确定性执行器尚未挂载，已回落常规 verify_finding",
+      ],
       evaluation: null,
       fact: null,
     };
