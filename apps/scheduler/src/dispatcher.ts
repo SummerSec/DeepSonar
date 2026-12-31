@@ -886,7 +886,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       });
       const files = await materializeReservedInitialAssets(reservedInitial);
       sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
-      allocationReceipt = await recordDockerVolumeAllocation(jobId, attemptId!, sharedAssetsGeneration);
+      let casPreparation = false;
       let copyStarted = false;
       casScopeKey = job.finding_id
         ? `project:${String(job.project_id)}:finding:${String(job.finding_id)}`
@@ -895,7 +895,15 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         sharedAssetsVolumeName = await runWithCopyMarkers({
           note: (phase) => noteCopyMarker(phase),
           run: (onProgress) => sharedAssetsVolumeManager.prepare({
-            jobId, attemptId: attemptId!, generation: sharedAssetsGeneration, allocationReceipt,
+            jobId, attemptId: attemptId!, generation: sharedAssetsGeneration,
+            reserveCasVolume: async name => {
+              casPreparation = true;
+              await sharedAssetsPreparation!.reserveCasVolume(name);
+            },
+            allocateDockerVolume: async () => {
+              allocationReceipt = await recordDockerVolumeAllocation(jobId, attemptId!, sharedAssetsGeneration!);
+              return allocationReceipt;
+            },
             candidateCount: assetPlan.candidateCount, onDemandEnabled: assetPlan.onDemandEnabled,
             casScopeKey,
             assertCurrent: sharedAssetsPreparation!.assertCurrent, files, catalog: assetPlan.catalog,
@@ -916,7 +924,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         });
         await settleFailedInitialSharedAssetsPreparation({
           db: sql, jobId, attemptId: attemptId!, volumeGeneration: sharedAssetsGeneration,
-          allocationReceipt, items: reservedInitial, copyStarted, prepareError, volumeManager: sharedAssetsVolumeManager,
+          casPreparation, allocationReceipt, items: reservedInitial, copyStarted, prepareError, volumeManager: sharedAssetsVolumeManager,
         }).catch((err) => warnSwallowedError("dispatcher", "settle_failed_initial_shared_assets", err, { jobId, attemptId }));
         throw prepareError;
       }

@@ -300,6 +300,8 @@ export interface PreparationInput {
    */
   casScopeKey?: string;
   assertCurrent?: AssertCurrent;
+  reserveCasVolume?: (volumeName: string) => Promise<void>;
+  allocateDockerVolume?: () => Promise<string>;
   /**
    * #1333：真实复制进度。只有实际搬运字节的那一次 docker cp 前后各回调一次，
    * 用于让 Reaper 判断「拷贝确实在推进」，而不是把等待锁或准备阶段当成进度。
@@ -483,6 +485,7 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
         ...(file.versionId ? { versionId: file.versionId } : {}),
       }));
       const ensured = await this.casManager.ensure({
+        reserveCasVolume: input.reserveCasVolume,
         scopeKey: input.casScopeKey,
         files: casFiles,
         catalog: input.catalog,
@@ -495,7 +498,7 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     const name = onDemandSharedAssetsVolumeName(generation);
     const canonicalJobId = input.jobId.toLowerCase();
     const attemptId = input.attemptId?.trim() || undefined;
-    const receipt = input.allocationReceipt;
+    const receipt = input.allocationReceipt ?? await input.allocateDockerVolume?.();
     if (receipt !== undefined) assertValidAllocationReceipt(receipt);
     const helper = helperName(generation);
     const permit = input.assertCurrent;

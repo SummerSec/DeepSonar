@@ -131,6 +131,42 @@ if (!testDatabaseUrl) {
       await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'shared-asset serialization integration')`;
       await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasId}, ${projectId}, 'shared-asset serialization')`;
 
+      await t.test("#2147 CAS 准备租约、挂载和删除前复核均重置空闲窗口", async () => {
+        const { runSharedAssetsCasVolumeGcPass } = await import("./shared-assets-cas-gc.js");
+        const scope = await fixture();
+        const volumeName = "deepsonar-assets-cas-g" + "a".repeat(32);
+        const digest = "a".repeat(64);
+        let removed = 0;
+        const gc = (seconds: number, mountedAfter = Infinity) => {
+          let checks = 0;
+          return runSharedAssetsCasVolumeGcPass({
+            now: new Date(1_800_000_000_000 + seconds * 1000), maxIdleSec: 10,
+            listMountedVolumes: async () => new Set(++checks >= mountedAfter ? [volumeName] : []),
+            casManager: {
+              ensure: async () => { throw new Error("不应创建卷"); },
+              listManaged: async () => [{ volumeName, digest, scopeHash: digest, catalogSha256: digest,
+                fileCount: 1, createdAt: "2020-01-01T00:00:00Z" }],
+              removeVolume: async (_, permit) => { await permit?.(); removed++; },
+            },
+          });
+        };
+        assert.equal((await gc(0)).skippedFresh, 1);
+        const lease = await acquireSharedAssetPreparation({ jobId: scope.jobId, attemptId: scope.newAttempt, canvasId });
+        try {
+          await lease.reserveCasVolume(volumeName);
+          assert.equal((await gc(15)).skippedInUse, 1);
+        } finally { await lease.release(); }
+        assert.equal((await gc(20)).skippedFresh, 1);
+        assert.equal((await gc(31, 1)).skippedInUse, 1);
+        assert.equal((await gc(32)).skippedFresh, 1);
+        assert.equal((await gc(45, 2)).skippedInUse, 1);
+        assert.equal((await gc(46)).skippedFresh, 1);
+        assert.equal((await gc(55)).skippedFresh, 1);
+        assert.equal(removed, 0);
+        assert.equal((await gc(56)).removedCount, 1);
+        assert.equal(removed, 1);
+      });
+
       await t.test("boot and periodic cleanup reject foreign UUIDs and copied labels, but remove DB-bound terminal and old resources", async () => {
         const scope = await fixture(false);
         await sql`UPDATE job_attempts SET sandbox_id='owned-terminal' WHERE id=${scope.oldAttempt}`;
