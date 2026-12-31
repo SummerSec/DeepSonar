@@ -426,3 +426,130 @@ test("生产注册路径：control 先于 attack、真实 SandboxLimits/归属�
     setManagedDeterministicExecutor(null);
   }
 });
+
+test("allow_egress=true 透传 egress 与 trafficAudit、destroy 失败保留 sandbox_id、只读卷前置回落零建箱", async () => {
+  const provisionedInputs: ProvisionInput[] = [];
+  let onDestroyedCalls = 0;
+
+  const host: RuntimeHost = {
+    async run() {
+      return { exitCode: 0, stdout: "MARKER_EGRESS_HIT", stderr: "" };
+    },
+    async runAsync() {
+      throw new Error("unsupported");
+    },
+    async uploadFile() {},
+    async readWorkspaceFile() {
+      return Buffer.alloc(0);
+    },
+    async writeHumanInboxFile() {},
+  };
+
+  const runner: SandboxRunner = {
+    async provision(input: ProvisionInput) {
+      provisionedInputs.push(input);
+      return { sandboxId: `sb-egress-${input.jobId}` };
+    },
+    async cancelProvision() {},
+    async destroy() {
+      throw new Error("destroy failed intentionally");
+    },
+    async isAlive() {
+      return true;
+    },
+    async openTerminal() {
+      throw new Error("unsupported");
+    },
+    hostOf() {
+      return host;
+    },
+    async ensureHost() {
+      return host;
+    },
+    async listResources() {
+      return [];
+    },
+    async destroyResource() {},
+  };
+
+  const trafficAudit = {
+    enabled: true as const,
+    attemptId: ATTEMPT_ID,
+    jobId: VERIFY_JOB_ID,
+    projectId: "proj-1",
+    proxyPort: 18080,
+    proxyToken: "tok-test",
+    caCertPem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+    mode: "mitm" as const,
+  };
+
+  const exec = createSandboxManagedDeterministicExecutor({ runner });
+  const runResult = await exec.execute({
+    spec: makeSpec(),
+    findingId: FINDING_ID,
+    verifierJobId: "verifier-egress",
+    context: {
+      verifyJobId: VERIFY_JOB_ID,
+      attemptId: ATTEMPT_ID,
+      runtimeImageKey: "deepsonar-base",
+      runtimeImageRef: IMAGE_REF,
+      allowEgress: true,
+      authorizationVerified: true,
+      requireRuntimeManual: true,
+      sandboxLimits: VALID_LIMITS,
+      trafficAudit: trafficAudit as unknown as NonNullable<Parameters<typeof exec.execute>[0]["context"]["trafficAudit"]>,
+      onDestroyed: async () => {
+        onDestroyedCalls += 1;
+      },
+    },
+  });
+
+  assert.ok(runResult.attack);
+  assert.equal(provisionedInputs.length, 1);
+  assert.equal(provisionedInputs[0]?.network, "egress");
+  assert.equal(provisionedInputs[0]?.requireRuntimeManual, true);
+  assert.ok(provisionedInputs[0]?.trafficAudit, "allow_egress=true 时必须透传 trafficAudit");
+  assert.equal(onDestroyedCalls, 0, "destroy 抛错时不得调用 onDestroyed，须保留 sandbox_id");
+
+  // workspace_snapshots 冻结快照必须在 beforeProvision / runner.provision 之前 fallback
+  const wsJob = makeJob({
+    agent_snapshot_json: {
+      ...(makeJob().agent_snapshot_json as Record<string, unknown>),
+      workspace_snapshots: [{ snapshot_id: "ws-1", mount_path: "/workspace/snap" }],
+    },
+  });
+  const wsRes = await executeDeterministicVerifyJob(wsJob, ATTEMPT_ID, {
+    executor: exec,
+    loadFinding: async () => makeFinding(),
+  });
+  assert.equal(wsRes.status, "fallback");
+  assert.equal(wsRes.outcome, "inconclusive");
+  assert.ok(wsRes.error_codes.includes("executor_unavailable"));
+
+  // shared_assets 初始交付卷必须在 beforeProvision / runner.provision 之前 fallback
+  const saJob = makeJob({
+    agent_snapshot_json: {
+      ...(makeJob().agent_snapshot_json as Record<string, unknown>),
+      shared_assets_isolation_mode: "normal",
+      shared_assets: [
+        {
+          asset_id: "asset-1",
+          version_id: "ver-1",
+          logical_path: "poc/input.bin",
+          sha256: SHA256_A,
+          size_bytes: 16,
+          initial_delivery: true,
+          delivery_mode: "initial",
+        },
+      ],
+    },
+  });
+  const saRes = await executeDeterministicVerifyJob(saJob, ATTEMPT_ID, {
+    executor: exec,
+    loadFinding: async () => makeFinding(),
+  });
+  assert.equal(saRes.status, "fallback");
+  assert.equal(saRes.outcome, "inconclusive");
+  assert.ok(saRes.error_codes.includes("executor_unavailable"));
+  assert.equal(provisionedInputs.length, 1, "只读卷回落不得调用 runner.provision");
+});

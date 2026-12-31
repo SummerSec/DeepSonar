@@ -292,12 +292,11 @@ if (!testDatabaseUrl) {
 
       const [roundRow] = await sql`
         SELECT final_outcome FROM finding_verification_rounds
-        WHERE finding_id = ${findingId}
+        WHERE finding_id = ${findingId} AND verify_job_id = ${verifyJobId}
         ORDER BY created_at DESC
         LIMIT 1`;
-      if (roundRow) {
-        assert.equal(roundRow.final_outcome, "confirmed");
-      }
+      assert.ok(roundRow, "必须生成并落盘 finding_verification_rounds 轮次记录");
+      assert.equal(roundRow.final_outcome, "confirmed");
     } finally {
       setManagedDeterministicExecutor(null);
       await sql.end({ timeout: 5 });
