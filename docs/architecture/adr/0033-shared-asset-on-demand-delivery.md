@@ -233,7 +233,7 @@
 
 ## 后续增补（2026-12-31，#2015）
 
-- 维持原「阶段 B/C 按需供给与可信内核隔离」决策不变，仅收敛目录分类与检索排序层为单轨模型（schema 119）：
+- 维持原「阶段 B/C 按需供给与可信内核隔离」决策不变，仅收敛目录分类与检索排序层为单轨模型（schema 120）：
   - 移除封闭 6 领域、`suggestions`/`pending` 双轨、`classification-backfill.ts` 与 `POST /platform/shared-assets/reclassify`；
   - `shared_asset_version_classifications` 改用 `source`（`auto`/`manual`）与 `manual_override_json` 覆盖列，强特征规则（`ASSET_RULE_REVISION = 12`）直接写入生效分类；
   - `selection-policy.ts` 升级为 `phase-b.selection-policy/v2` 六层软排序，注入目标上下文偏好但不硬隔离跨领域资产；
