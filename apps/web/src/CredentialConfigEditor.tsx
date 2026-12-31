@@ -303,7 +303,7 @@ export function CredentialConfigEditor({
             spellCheck={false}
           />
           {connectionLocked && (
-            <span id="provider-route-hint" className="provider-field-hint">无法确定唯一的路由。请在原生配置中修改地址和请求头。</span>
+            <span id="provider-route-hint" className="provider-field-hint">路由不明确，请在原生配置中修改地址和请求头。</span>
           )}
         </label>
 
@@ -323,7 +323,7 @@ export function CredentialConfigEditor({
                 autoComplete="off"
                 placeholder={mode === "edit" ? "已加密保存（留空保持不变）" : activeMode.secretPlaceholder}
                 aria-label="Provider API Key"
-                aria-describedby={connectionLocked ? "provider-route-hint" : mode === "edit" && !hasSecret ? "provider-preview-hint" : undefined}
+                aria-describedby={mode === "edit" && !hasSecret && !connectionLocked ? "provider-preview-hint" : undefined}
               />
               <button
                 type="button"

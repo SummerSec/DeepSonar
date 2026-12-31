@@ -343,7 +343,7 @@ export function patchCredentialConnection(input: {
 }): Record<string, unknown> | undefined {
   const settings = structuredClone(input.settings);
   const connection = credentialConnectionProfile(settings, input.cli);
-  if (!connection) throw new Error("无法确定唯一的路由。请在原生配置中修改地址和请求头。");
+  if (!connection) throw new Error("路由不明确，请在原生配置中修改地址和请求头。");
   const { profile, document } = connection;
   const keys = ["baseUrl", "baseURL", "base_url"].filter(key => Object.hasOwn(profile, key));
   if (input.baseUrl !== undefined && keys.length > 0) {
