@@ -221,12 +221,12 @@ export interface GoalAutopilotComposablePrimitiveGroup {
 
 export const SupersedeBlockedTaskPayload = z.object({
   blocked_canvas_id: safeSingleLineText(1, 128).describe(
-    "待替换的阻塞画布 ID（必须为当前项目由 goal_dispatcher 创建、处于 waiting_human 且含 open 人工请求、无活跃执行作业与未决外部效果的画布）。",
+    "仅选当前目标轮次由 goal_dispatcher 派发且 self_heal_eligible=true 的 waiting_human 画布。所有等待作业都须有开放的 platform_blocker/authorization 请求。不得替换有活跃作业、未决外部效果、人工回复或已确认发现的画布。",
   ),
   conflict_kind: z.enum(SELF_HEAL_CONFLICT_KINDS).describe(
     "结构化不可逆配置冲突类别：egress_disabled_conflict（项目允许出网但画布被误冻结为 allow_egress=false）、"
     + "missing_shared_asset_binding（漏挂项目活跃共享资产）、"
-    + "immutable_task_contract_or_env_conflict（task_contract 或 environment 初始化误配）。",
+    + "immutable_task_contract_or_env_conflict（修正 task_contract 或 environment 时还须恢复已授权的出网或补挂缺失的项目活跃资产）。",
   ),
   reason: safeMultiLineText(1, 1_000).describe(
     "可核查审计说明（1..1000 字符）：说明为何属不可逆初始化误配、本次修正了哪项配置、且修正完全在项目既有授权内。",

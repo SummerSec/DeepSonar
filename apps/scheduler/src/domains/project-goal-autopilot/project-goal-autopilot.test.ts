@@ -1607,6 +1607,10 @@ test("#1972 开放配置字段默认值/不可逆危害披露、SupersedeBlocked
     subject: "需要源码或出网",
     trigger_source: "goal_autodispatch",
     dispatched_by_goal_autopilot: true,
+    same_goal_round: true,
+    only_authorization_blockers: true,
+    has_human_messages: false,
+    has_confirmed_findings: false,
     frozen_allow_egress: false as boolean | null,
     supersede_count: 0,
     supersede_root_canvas_id: "canvas-a",
@@ -1622,6 +1626,19 @@ test("#1972 开放配置字段默认值/不可逆危害披露、SupersedeBlocked
   assert.equal(egressEligible.can_self_heal_egress_conflict, true);
   assert.equal(egressEligible.has_unbound_project_assets, false);
   assert.equal(egressEligible.self_heal_ineligible_reason, null);
+
+  for (const [change, reason] of [
+    [{ same_goal_round: false }, "supersede_round_mismatch"],
+    [{ only_authorization_blockers: false }, "supersede_platform_blocker_required"],
+    [{ has_human_messages: true }, "supersede_human_reply"],
+    [{ has_confirmed_findings: true }, "supersede_confirmed_finding"],
+  ] as const) {
+    const protectedTask = evaluateWaitingHumanSelfHealEligibility({
+      detail: { ...baseDetail, ...change }, projectAllowEgress: true, activeSharedAssetVersionIds: ["available"],
+    });
+    assert.equal(protectedTask.self_heal_eligible, false);
+    assert.equal(protectedTask.self_heal_ineligible_reason, reason);
+  }
 
   const projectForbidsEgress = evaluateWaitingHumanSelfHealEligibility({
     detail: baseDetail,

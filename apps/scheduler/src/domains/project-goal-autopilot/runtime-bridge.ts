@@ -15,7 +15,7 @@ import {
   EnterIdleSleepPayload,
   GOAL_DISPATCHER_ROLE_NAME,
   GOAL_DISPATCHER_TRIGGER_SOURCE,
-  MAX_SELF_HEAL_SUPERSEDES_PER_LINEAGE,
+  type SupersedeBlockedTaskInput,
   ProposeNextTasksPayload,
   SupersedeBlockedTaskPayload,
   normalizeTaskContract,
@@ -24,7 +24,9 @@ import {
 import {
   CONTROL_INPUT_ERROR_CODES,
   ControlInputError,
+  type ControlInputErrorCode,
 } from "../../control-input.js";
+import { insertAuditLog } from "../../audit.js";
 import {
   DISPATCH_CLAIM_ADVISORY_KEY,
   createJobInTransaction,
@@ -36,12 +38,12 @@ import { sql } from "../../db.js";
 import { asSqlExecutor } from "../../db-types.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 import { readTaskExecutionControl } from "../../task-execution-control.js";
+import { normalizeEnvironment } from "../../target-environment-merge.js";
 import { interruptProvision } from "../job-attempt/provision-cancellation.js";
-import { strictUnsettledEffectConditionSql } from "../job-attempt/effect-status-predicates.js";
 import { createSqlJobLifecycleApplication } from "../job-lifecycle/index.js";
 import type { JobLifecycleRow } from "../job-lifecycle/index.js";
 import { readProjectEnvironment } from "../project-task/project-environment.js";
-import { frozenCanvasAllowEgress } from "../role-runtime-snapshot/sandbox-limits.js";
+import { evaluateWaitingHumanSelfHealEligibility, listActiveProjectSharedAssetVersionIds } from "./evaluator.js";
 import {
   SharedAssetInputValidationError,
 } from "../shared-assets/job-selection.js";
@@ -245,6 +247,7 @@ export async function executeAgentProposeNextTasks(input: {
   }
 
   return sql.begin(async (txRaw) => {
+    // SAFETY: postgres.js 事务复用连接池的查询模板接口，派发只使用当前事务句柄。
     const tx = txRaw as unknown as typeof sql;
     const [existingDecision] = await tx<{ id: string; outcome: string; dispatched_canvas_ids: string[] | null }[]>`
       SELECT id::text AS id, outcome, dispatched_canvas_ids
@@ -610,6 +613,152 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function supersedeRefusal(code: ControlInputErrorCode, message: string, path = "blocked_canvas_id") {
+  return new ControlInputError(code, message, path, undefined, {
+    repairCategory: "model_correctable",
+    nextAction: '只选择本轮摘要中 self_heal_eligible=true 的画布，修正实际冲突后用新 Idempotency-Key 重提；没有合规方案时改调 enter_idle_sleep(reason_code="waiting_human")。',
+  });
+}
+
+async function guardSupersedeBlockedTask(tx: typeof sql, input: {
+  projectId: string;
+  lockedRound: GoalRoundRow;
+  dispatcherPayload: unknown;
+  proposal: SupersedeBlockedTaskInput;
+  frozenContract: ReturnType<typeof normalizeTaskContract> | undefined;
+  environment: SupersedeBlockedTaskInput["replacement_task"]["environment"] | null;
+}) {
+  const { blocked_canvas_id, conflict_kind, replacement_task } = input.proposal;
+  // 与人工取消保持相同锁序；先锁父行，防止复核后新增作业、请求、消息和发现。
+  await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
+  const [blockedCanvas] = await tx<Array<{
+    id: string;
+    status: string;
+    trigger_source: string | null;
+    target_json: Record<string, unknown> | null;
+  }>>`
+    SELECT id::text AS id, status, trigger_source, target_json
+    FROM canvases
+    WHERE id = ${blocked_canvas_id} AND project_id = ${input.projectId}::uuid
+    FOR UPDATE`;
+  if (!blockedCanvas || blockedCanvas.status !== "active") {
+    throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.supersedeNotEligible, "请指定当前项目的活跃画布。");
+  }
+  const blockedTarget = blockedCanvas.target_json ?? {};
+  if (readTaskExecutionControl(blockedTarget).paused) {
+    throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.supersedeNotEligible, "原画布已暂停，不能自动替换或重启。");
+  }
+  const scheduleObj = asRecord(blockedTarget.schedule);
+  const scheduledStartAt = typeof scheduleObj?.start_at === "string" ? Date.parse(scheduleObj.start_at) : NaN;
+  const origin = asRecord(blockedTarget.goal_autopilot_origin);
+  if (blockedCanvas.trigger_source !== GOAL_DISPATCHER_TRIGGER_SOURCE || origin?.kind !== GOAL_DISPATCHER_TRIGGER_SOURCE) {
+    throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.supersedeNotEligible, "仅允许替换 goal_dispatcher 自身派发的阻塞画布。");
+  }
+  if (origin.goal_round_id !== input.lockedRound.id) {
+    throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.supersedeRoundMismatch, "原画布不属于当前目标轮次。");
+  }
+  if (Number.isFinite(scheduledStartAt) && scheduledStartAt > Date.now()) {
+    throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.supersedeNotEligible, "未来定时任务不得提前替换。");
+  }
+
+  const jobs = await tx<{ status: string }[]>`
+    SELECT status FROM jobs WHERE canvas_id = ${blockedCanvas.id} ORDER BY id FOR UPDATE`;
+  if (jobs.some(({ status }) => ["pending", "claimed", "provisioning", "running"].includes(status))) {
+    throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.supersedeNotEligible, "原画布仍有活跃作业，不能自动替换。");
+  }
+  const requests = await tx<{ id: string }[]>`
+    SELECT hr.id FROM human_requests hr JOIN jobs j ON j.id = hr.job_id
+    WHERE j.canvas_id = ${blockedCanvas.id} AND j.status = 'waiting_human' AND hr.status IN ('open', 'answered')
+    ORDER BY hr.id FOR UPDATE OF hr`;
+  // 已有发现可原地改为 confirmed；锁住所有状态再读取资格，避免只锁到已确认的行。
+  await tx`SELECT f.id FROM findings f JOIN jobs j ON j.id = f.job_id
+    WHERE j.canvas_id = ${blockedCanvas.id} ORDER BY f.id FOR SHARE OF f`;
+  await tx`SELECT id FROM projects WHERE id = ${input.projectId} FOR SHARE`;
+  await tx`SELECT id FROM global_settings WHERE id = 'global' FOR SHARE`;
+  const snapshot = await readProjectAutopilotSnapshot(tx, input.projectId);
+  if (!snapshot?.projectActive) {
+    throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.supersedeNotEligible, "项目当前未处于活跃状态。", "project_id");
+  }
+  const detail = snapshot.waitingHumanDetails?.find((item) => item.canvas_id === blockedCanvas.id);
+  if (!detail || requests.length === 0) {
+    throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.supersedePlatformBlockerRequired, "当前没有可替换的开放平台阻塞请求。");
+  }
+  const liveRules = await rulesForProject(tx, input.projectId);
+  const nextAllowEgress = replacement_task.allow_egress ?? liveRules.allowEgress;
+  if (nextAllowEgress && !liveRules.allowEgress) {
+    throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.supersedeNotEligible, "当前项目禁止出网，不得扩权。", "replacement_task.allow_egress");
+  }
+  const activeSharedAssetVersionIds = await listActiveProjectSharedAssetVersionIds(tx, input.projectId);
+  const eligibility = evaluateWaitingHumanSelfHealEligibility({
+    detail, projectAllowEgress: liveRules.allowEgress, activeSharedAssetVersionIds,
+  });
+  if (!eligibility.self_heal_eligible) {
+    const reason = eligibility.self_heal_ineligible_reason;
+    if (reason === "reached_supersede_limit") {
+      throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.invalidReferenceBudget, eligibility.self_heal_hints[0]);
+    }
+    const code = reason === "supersede_round_mismatch" || reason === "supersede_platform_blocker_required"
+      || reason === "supersede_human_reply" || reason === "supersede_confirmed_finding"
+      ? reason : CONTROL_INPUT_ERROR_CODES.supersedeNotEligible;
+    throw supersedeRefusal(code, eligibility.self_heal_hints[0] ?? "未发现项目既有授权内可修正的配置自锁。");
+  }
+  const candidates = asRecord(asRecord(input.dispatcherPayload)?.project_summary)?.waiting_human_tasks;
+  if (!Array.isArray(candidates) || !candidates.some((item: unknown) => {
+    const task = asRecord(item);
+    return task?.canvas_id === blockedCanvas.id && task.self_heal_eligible === true;
+  })) {
+    throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.supersedeNotEligible, "本次调度的冻结摘要未确认该画布可以自愈。");
+  }
+
+  const restoresEgress = eligibility.can_self_heal_egress_conflict && nextAllowEgress;
+  const bindsMissingAsset = replacement_task.shared_asset_inputs?.some(({ version_id }) =>
+    activeSharedAssetVersionIds.includes(version_id) && !detail.bound_shared_asset_version_ids.includes(version_id)) ?? false;
+  if (conflict_kind === "egress_disabled_conflict" && !restoresEgress) {
+    throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.supersedeConflictUnresolved,
+      "仅原画布禁用出网且项目允许时，才可省略 allow_egress 继承项目出网授权。", "replacement_task.allow_egress");
+  }
+  if (conflict_kind === "missing_shared_asset_binding" && !bindsMissingAsset) {
+    throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.supersedeConflictUnresolved,
+      "请绑定原画布未挂载的项目活跃共享资产版本。", "replacement_task.shared_asset_inputs");
+  }
+  if (conflict_kind === "immutable_task_contract_or_env_conflict") {
+    if (!restoresEgress && !bindsMissingAsset) {
+      throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.supersedeConflictUnresolved,
+        "仅改契约或环境不能解除阻塞。请同时恢复已授权的出网或补挂缺失的项目活跃资产。", "replacement_task");
+    }
+    let oldContractNorm: string | null = null;
+    if (blockedTarget.task_contract) {
+      try {
+        oldContractNorm = stableJsonStringify(normalizeTaskContract(blockedTarget.task_contract));
+      } catch {
+        oldContractNorm = stableJsonStringify(blockedTarget.task_contract);
+      }
+    }
+    const newContractNorm = input.frozenContract ? stableJsonStringify(input.frozenContract) : null;
+    const oldEnv = normalizeEnvironment(blockedTarget.target_environment);
+    if (oldContractNorm === newContractNorm && stableJsonStringify(oldEnv) === stableJsonStringify(input.environment)) {
+      throw supersedeRefusal(
+        CONTROL_INPUT_ERROR_CODES.supersedeConflictUnresolved,
+        "conflict_kind=immutable_task_contract_or_env_conflict 要求重建任务的 task_contract 或 environment 与原阻塞画布存在实质差异。",
+        "replacement_task",
+      );
+    }
+  }
+
+  return {
+    blockedCanvas,
+    snapshot,
+    rootCanvasId: detail.supersede_root_canvas_id,
+    effectiveSupersedeCount: detail.supersede_count,
+    nextAllowEgress,
+    requestIds: requests.map(({ id }) => id),
+    detail,
+    eligibility,
+    restoresEgress,
+    bindsMissingAsset,
+  };
+}
+
 export async function executeAgentSupersedeBlockedTask(input: {
   jobId: string;
   attemptId?: string | null;
@@ -639,7 +788,7 @@ export async function executeAgentSupersedeBlockedTask(input: {
   }
 
   const ctx = readFrozenDispatcherContext(job);
-  const { blocked_canvas_id, conflict_kind, reason, replacement_task } = parsed.data;
+  const { conflict_kind, reason, replacement_task } = parsed.data;
   if (replacement_task.kind === "compose") {
     throw new ControlInputError(
       CONTROL_INPUT_ERROR_CODES.invalidPayload,
@@ -648,10 +797,16 @@ export async function executeAgentSupersedeBlockedTask(input: {
     );
   }
 
-  const [inheritedEnvironment, projectRules] = await Promise.all([
-    readProjectEnvironment(sql, input.projectId).catch(() => null),
+  const [projectEnvironment, projectRules] = await Promise.all([
+    readProjectEnvironment(sql, input.projectId),
     rulesForProject(sql, input.projectId),
   ]);
+  if (replacement_task.environment === undefined && projectEnvironment.state === "unavailable") {
+    throw supersedeRefusal(CONTROL_INPUT_ERROR_CODES.supersedeNotEligible,
+      "无法核对项目默认环境，请明确提供重建环境。", "replacement_task.environment");
+  }
+  const environment = normalizeEnvironment(replacement_task.environment
+    ?? (projectEnvironment.state === "configured" ? projectEnvironment.value : null));
 
   const nextAllowEgress = typeof replacement_task.allow_egress === "boolean"
     ? replacement_task.allow_egress
@@ -680,6 +835,7 @@ export async function executeAgentSupersedeBlockedTask(input: {
 
   let cancelledJobs: JobLifecycleRow[] = [];
   const txResult = await sql.begin(async (txRaw) => {
+    // SAFETY: postgres.js 事务和连接池共用查询模板接口，守卫只在当前事务内查询。
     const tx = txRaw as unknown as typeof sql;
     const [existingDecision] = await tx<{ id: string; outcome: string }[]>`
       SELECT id::text AS id, outcome
@@ -735,205 +891,11 @@ export async function executeAgentSupersedeBlockedTask(input: {
       };
     }
 
-    // Match cancelCanvasJobsInTransaction lock ordering to avoid deadlocks with dispatcher claim.
-    await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
-    const [blockedCanvas] = await tx<Array<{
-      id: string;
-      title: string;
-      status: string;
-      trigger_source: string | null;
-      target_json: Record<string, unknown> | null;
-    }>>`
-      SELECT id::text AS id, title, status, trigger_source, target_json
-      FROM canvases
-      WHERE id = ${blocked_canvas_id} AND project_id = ${input.projectId}::uuid
-      FOR UPDATE`;
-    if (!blockedCanvas) {
-      throw new ControlInputError(
-        CONTROL_INPUT_ERROR_CODES.invalidPayload,
-        `未找到待替换画布 ${blocked_canvas_id} 或其不属于当前项目。`,
-        "blocked_canvas_id",
-      );
-    }
-    if (blockedCanvas.status !== "active") {
-      throw new ControlInputError(
-        CONTROL_INPUT_ERROR_CODES.invalidPayload,
-        `画布 ${blocked_canvas_id} 当前状态为 ${blockedCanvas.status}，仅活跃画布允许替换。`,
-        "blocked_canvas_id",
-      );
-    }
-
-    const blockedTarget = asRecord(blockedCanvas.target_json) ?? {};
-    const execControl = readTaskExecutionControl(blockedTarget);
-    if (execControl.paused) {
-      throw new ControlInputError(
-        CONTROL_INPUT_ERROR_CODES.invalidPayload,
-        "该画布已被用户暂停，严禁自动替换或重启。",
-        "blocked_canvas_id",
-      );
-    }
-    const scheduleObj = asRecord(blockedTarget.schedule);
-    const scheduledStartAt = typeof scheduleObj?.start_at === "string" ? Date.parse(scheduleObj.start_at) : NaN;
-
-    const origin = asRecord(blockedTarget.goal_autopilot_origin);
-    if (
-      blockedCanvas.trigger_source !== GOAL_DISPATCHER_TRIGGER_SOURCE
-      || origin?.kind !== GOAL_DISPATCHER_TRIGGER_SOURCE
-    ) {
-      throw new ControlInputError(
-        CONTROL_INPUT_ERROR_CODES.invalidPayload,
-        "仅允许替换由 goal_dispatcher 自身派发的阻塞画布；人工或其他来源画布请改用 enter_idle_sleep(reason_code=\"waiting_human\")。",
-        "blocked_canvas_id",
-      );
-    }
-
-    const [jobCounts] = await tx<Array<{
-      total_jobs: number;
-      active_exec_jobs: number;
-      active_report_jobs: number;
-      open_waiting_human_jobs: number;
-      has_unsettled_effects: boolean;
-    }>>`
-      SELECT
-        (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = ${blockedCanvas.id}) AS total_jobs,
-        (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = ${blockedCanvas.id} AND j.status IN ('pending','claimed','provisioning','running')) AS active_exec_jobs,
-        (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = ${blockedCanvas.id} AND j.type = 'report' AND j.status IN ('pending','claimed','provisioning','running')) AS active_report_jobs,
-        (SELECT COUNT(*)::int FROM jobs j WHERE j.canvas_id = ${blockedCanvas.id} AND j.status = 'waiting_human'
-          AND EXISTS (SELECT 1 FROM human_requests hr WHERE hr.job_id = j.id AND hr.status = 'open')) AS open_waiting_human_jobs,
-        EXISTS (
-          SELECT 1
-          FROM job_attempt_effects e
-          JOIN jobs j2 ON j2.id = e.job_id
-          WHERE j2.canvas_id = ${blockedCanvas.id}
-            AND ${strictUnsettledEffectConditionSql(tx as unknown as typeof sql)}
-        ) AS has_unsettled_effects`;
-
-    if (Number.isFinite(scheduledStartAt) && scheduledStartAt > Date.now() && Number(jobCounts?.total_jobs ?? 0) === 0) {
-      throw new ControlInputError(
-        CONTROL_INPUT_ERROR_CODES.invalidPayload,
-        "该画布为未来定时任务，严禁自动替换或提前启动。",
-        "blocked_canvas_id",
-      );
-    }
-    if (Number(jobCounts?.active_exec_jobs ?? 0) > 0 || Number(jobCounts?.active_report_jobs ?? 0) > 0) {
-      throw new ControlInputError(
-        CONTROL_INPUT_ERROR_CODES.invalidPayload,
-        "该画布仍存在活跃执行或报告作业，不得替换为新画布。",
-        "blocked_canvas_id",
-      );
-    }
-    if (Number(jobCounts?.open_waiting_human_jobs ?? 0) <= 0) {
-      throw new ControlInputError(
-        CONTROL_INPUT_ERROR_CODES.invalidPayload,
-        "该画布当前不存在含 open 人工请求的 waiting_human 作业，不符合自愈替换条件。",
-        "blocked_canvas_id",
-      );
-    }
-    if (jobCounts?.has_unsettled_effects) {
-      throw new ControlInputError(
-        CONTROL_INPUT_ERROR_CODES.invalidPayload,
-        "该画布存在未决外部效果（effect_pending 或 unknown），严禁自动替换或重放；请改用 enter_idle_sleep(reason_code=\"waiting_human\") 交由人工处理。",
-        "blocked_canvas_id",
-      );
-    }
-
-    const rootCanvasId = typeof origin.supersede_root_canvas_id === "string" && origin.supersede_root_canvas_id.trim()
-      ? origin.supersede_root_canvas_id.trim()
-      : blockedCanvas.id;
-    const recordedSupersedeCount = typeof origin.supersede_count === "number" && Number.isFinite(origin.supersede_count)
-      ? Math.max(0, Math.trunc(origin.supersede_count))
-      : 0;
-    const [lineageRow] = await tx<Array<{ count: number }>>`
-      SELECT COUNT(*)::int AS count
-      FROM canvases
-      WHERE project_id = ${input.projectId}::uuid
-        AND id <> ${rootCanvasId}
-        AND target_json->'goal_autopilot_origin'->>'supersede_root_canvas_id' = ${rootCanvasId}`;
-    const effectiveSupersedeCount = Math.max(recordedSupersedeCount, Number(lineageRow?.count ?? 0));
-    if (effectiveSupersedeCount >= MAX_SELF_HEAL_SUPERSEDES_PER_LINEAGE) {
-      throw new ControlInputError(
-        CONTROL_INPUT_ERROR_CODES.invalidReferenceBudget,
-        `任务血缘 ${rootCanvasId} 已达到自愈替换硬上限（${MAX_SELF_HEAL_SUPERSEDES_PER_LINEAGE} 次），不得再次自动替换。请改用 enter_idle_sleep(reason_code="waiting_human") 升级人工处理。`,
-        "blocked_canvas_id",
-        { supersede_root_canvas_id: rootCanvasId, supersede_count: effectiveSupersedeCount, max_supersedes: MAX_SELF_HEAL_SUPERSEDES_PER_LINEAGE },
-      );
-    }
-
-    // Re-read live project rules inside transaction to prevent TOCTOU authorization expansion.
-    const liveRules = await rulesForProject(tx, input.projectId);
-    const liveNextAllowEgress = typeof replacement_task.allow_egress === "boolean"
-      ? replacement_task.allow_egress
-      : liveRules.allowEgress;
-    if (liveNextAllowEgress && !liveRules.allowEgress) {
-      throw new ControlInputError(
-        CONTROL_INPUT_ERROR_CODES.invalidPayload,
-        "当前项目规则 allow_egress=false，不得越权扩网。请改用 enter_idle_sleep(reason_code=\"waiting_human\") 升级人工调整项目授权。",
-        "replacement_task.allow_egress",
-      );
-    }
-
-    const blockedAllowEgress = frozenCanvasAllowEgress(blockedTarget);
-    if (conflict_kind === "egress_disabled_conflict") {
-      if (!(blockedAllowEgress === false && liveRules.allowEgress === true && liveNextAllowEgress === true)) {
-        throw new ControlInputError(
-          CONTROL_INPUT_ERROR_CODES.invalidPayload,
-          "egress_disabled_conflict 仅在原画布被冻结为 allow_egress=false、项目当前 allow_egress=true 且重建任务恢复 allow_egress=true（建议省略以继承）时成立。",
-          "conflict_kind",
-          { blocked_allow_egress: blockedAllowEgress ?? null, project_allow_egress: liveRules.allowEgress, replacement_allow_egress: liveNextAllowEgress },
-        );
-      }
-    } else if (conflict_kind === "missing_shared_asset_binding") {
-      const requestedAssets = replacement_task.shared_asset_inputs ?? [];
-      if (requestedAssets.length === 0) {
-        throw new ControlInputError(
-          CONTROL_INPUT_ERROR_CODES.invalidPayload,
-          "conflict_kind=missing_shared_asset_binding 时，replacement_task.shared_asset_inputs 必须非空。",
-          "replacement_task.shared_asset_inputs",
-        );
-      }
-      const boundRows = await tx<Array<{ version_id: string }>>`
-        SELECT DISTINCT jsav.version_id::text AS version_id
-        FROM job_shared_asset_versions jsav
-        JOIN jobs j ON j.id = jsav.job_id
-        WHERE j.canvas_id = ${blockedCanvas.id}`;
-      const boundSet = new Set(boundRows.map((r) => r.version_id));
-      if (!requestedAssets.some((asset) => !boundSet.has(asset.version_id))) {
-        throw new ControlInputError(
-          CONTROL_INPUT_ERROR_CODES.invalidPayload,
-          "conflict_kind=missing_shared_asset_binding 时，replacement_task.shared_asset_inputs 必须包含至少 1 个原阻塞画布尚未绑定的活跃共享资产 version_id。",
-          "replacement_task.shared_asset_inputs",
-        );
-      }
-    } else {
-      let oldContractNorm: string | null = null;
-      if (blockedTarget.task_contract) {
-        try {
-          oldContractNorm = stableJsonStringify(normalizeTaskContract(blockedTarget.task_contract));
-        } catch {
-          oldContractNorm = stableJsonStringify(blockedTarget.task_contract);
-        }
-      }
-      const newContractNorm = frozenContract ? stableJsonStringify(frozenContract) : null;
-      const oldEnvNorm = blockedTarget.target_environment ? stableJsonStringify(blockedTarget.target_environment) : null;
-      const newEnv = replacement_task.environment ?? inheritedEnvironment ?? null;
-      const newEnvNorm = newEnv ? stableJsonStringify(newEnv) : null;
-      if (oldContractNorm === newContractNorm && oldEnvNorm === newEnvNorm) {
-        throw new ControlInputError(
-          CONTROL_INPUT_ERROR_CODES.invalidPayload,
-          "conflict_kind=immutable_task_contract_or_env_conflict 要求重建任务的 task_contract 或 environment 与原阻塞画布存在实质差异。",
-          "replacement_task",
-        );
-      }
-    }
-
-    const snapshot = await readProjectAutopilotSnapshot(tx, input.projectId);
-    if (!snapshot || !snapshot.projectActive) {
-      throw new ControlInputError(
-        CONTROL_INPUT_ERROR_CODES.invalidPayload,
-        "项目当前未处于活跃状态，不得替换或派发任务。",
-        "project_id",
-      );
-    }
+    const guard = await guardSupersedeBlockedTask(tx, {
+      projectId: input.projectId, lockedRound, dispatcherPayload: job.payload_json,
+      proposal: parsed.data, frozenContract, environment,
+    });
+    const { blockedCanvas, snapshot, rootCanvasId, effectiveSupersedeCount } = guard;
     if (snapshot.platformBlocker.active) {
       throw new ControlInputError(
         CONTROL_INPUT_ERROR_CODES.invalidPayload,
@@ -983,6 +945,7 @@ export async function executeAgentSupersedeBlockedTask(input: {
 
     try {
       await txRaw.savepoint(async (spRaw) => {
+        // SAFETY: 保存点句柄复用 postgres.js 查询模板接口，所有写入都使用同一保存点。
         const sp = spRaw as unknown as typeof sql;
         const spExec = asSqlExecutor(spRaw);
 
@@ -1028,14 +991,8 @@ export async function executeAgentSupersedeBlockedTask(input: {
           goal: replacement_task.content,
           kind: "standard",
           ...(frozenContract ? { task_contract: frozenContract } : {}),
-          ...(replacement_task.allow_egress !== undefined
-            ? { network_policy: { allow_egress: replacement_task.allow_egress } }
-            : {}),
-          ...(replacement_task.environment !== undefined
-            ? { target_environment: replacement_task.environment }
-            : inheritedEnvironment
-              ? { target_environment: inheritedEnvironment }
-              : {}),
+          network_policy: { allow_egress: guard.nextAllowEgress },
+          ...(environment ? { target_environment: environment } : {}),
           goal_autopilot_origin: provenance,
         };
 
@@ -1091,6 +1048,39 @@ export async function executeAgentSupersedeBlockedTask(input: {
             ${ctx.triggerSignal}, ${ctx.triggerCanvasId ?? blockedCanvas.id}, ${input.jobId}::uuid,
             'dispatched', 'superseded_blocked_task', ${reason}, ${ctx.stateFingerprint}, ${[newCanvasId]}
           )`;
+
+        const audit = await insertAuditLog(sp, {
+          actorType: "job",
+          actorId: input.jobId,
+          requestId: input.eventId,
+          action: "goal_autopilot.supersede_blocked_task",
+          projectId: input.projectId,
+          resourceType: "canvas",
+          resourceId: blockedCanvas.id,
+          before: {
+            canvas_id: blockedCanvas.id,
+            job_ids: cancelledJobs.map(({ id }) => String(id)),
+            human_request_ids: guard.requestIds,
+            subject: { type: "platform_blocker", kind: "authorization" },
+            allow_egress: guard.detail.frozen_allow_egress,
+            shared_asset_version_ids: guard.detail.bound_shared_asset_version_ids,
+          },
+          after: {
+            canvas_id: newCanvasId,
+            job_id: newJobId,
+            goal_round_id: lockedRound.id,
+            goal_revision: lockedRound.revision,
+            decision_id: decisionId,
+            conflict_kind,
+            reason,
+            self_heal_eligible: guard.eligibility.self_heal_eligible,
+            restored_egress: guard.restoresEgress,
+            bound_missing_asset: guard.bindsMissingAsset,
+            allow_egress: guard.nextAllowEgress,
+            shared_asset_version_ids: sharedAssetInputs?.map(({ version_id }) => version_id) ?? [],
+          },
+        });
+        if (!audit.id) throw new Error("替换阻塞任务的审计未落库，回滚本次替换。");
 
         await sp`
           UPDATE project_goal_rounds

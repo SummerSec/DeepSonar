@@ -1,7 +1,7 @@
 # 项目目标驱动与只读交付摘要（ADR-0034 / #1689 Phase 2）
 
 > 状态：**as-built（单项目目标驱动 + Phase 2 只读交付基线核对摘要）**。旧 `#1689` Phase 1 人工触发规则（Cron / 事件过滤器 / 模板变量）已按 [ADR-0034](architecture/adr/0034-project-goal-autodispatch.md) 整套退役并删除；Phase 4 独立 RBAC 跨项目撤权未纳入本切片。
-> 同步日期：2026-12-29
+> 同步日期：2026-12-31
 
 本专题记录项目级目标驱动与只读交付核对的已落地边界：零手工规则配置的单项目目标驱动、10 态任务槽位映射、可信内核 `goal_dispatcher` 受治理控制面、基于 OpenUI 的结构化评估卡片与长目标入口，以及分离材料版本与交付判据的只读交付基线摘要和共同平台阻塞归并。
 
@@ -28,7 +28,11 @@
 ## 2. 受治理控制面与单事务原子建单
 
 1. **事务外预检（零数据库行锁）**：`propose_next_tasks` 与 `supersede_blocked_task` 先校验 `goal_dispatcher` 身份、负载结构、任务数量不超过 `allowed_dispatch_count` 与越权扩网禁令（项目 `allow_egress=false` 时拒绝 `allow_egress=true`），并在 PostgreSQL 事务外执行 `taskContractPreflight` 与项目默认目标环境读取；任何可修正问题抛出 `ControlInputError` 返回结构化 `RepairFeedback`，允许同会话修正重提。
-2. **配置披露与误配自愈边界（#1972）**：`project_summary` 实时透传 `project_runtime_policy`（项目 `allow_egress`、默认镜像键、需出网镜像列表与可用镜像目录）与 `waiting_human_tasks` 自愈资格判定；发现自身派发且 `self_heal_eligible=true` 的阻塞画布时，`task_blocked` 触发信号绕过冷却立即唤醒 `goal_dispatcher`。`supersede_blocked_task` 按与画布取消一致的锁序在单事务 `SAVEPOINT` 内取消原作业（PG 触发器 `jobs_close_human_requests` 自动关闭开放人工请求）、归档原画布并重建修正画布；单条任务血缘最多替换 `1` 次，存在未决外部效果或需要扩权/人工输入时必须升级人工。
+2. **配置披露与误配自愈（#1972、#2040）**：`project_summary` 提供项目出网规则、镜像目录和等待任务的自愈资格。有合规候选时，`task_blocked` 可绕过冷却唤醒调度。调用 `supersede_blocked_task` 时，内核执行以下检查：
+   - 只接受本项目、本轮由 `goal_autodispatch` 派发的活跃画布。暂停、未来定时、有活跃作业或未决外部效果、达到血缘替换上限的画布均不得替换。
+   - 所有等待作业都必须有开放的 `platform_blocker` 请求，且仅限 `subject.kind=authorization`。缺少请求、混有其他请求、已有人工回复或已有确认发现时，保留原画布和请求。
+   - 调度 Job 的冻结摘要和锁内实时复核均须满足 `self_heal_eligible=true`。重建必须恢复项目允许而原画布禁用的出网，或补挂原画布未绑定的项目活跃资产。`immutable_task_contract_or_env_conflict` 还须实际改变契约或环境。
+   - 拒绝时返回 `RepairFeedback`，允许同一调度 Job 修正重提或改调 `enter_idle_sleep`。通过后，在同一保存点内取消作业、由 `jobs_close_human_requests` 关闭请求、归档、重建并写入决策和不可变审计。审计失败则全部回滚。
 3. **摘要口径与 `enter_idle_sleep(goal_achieved)` 确定性校验（#2004）**：`queryProjectFindingsSummary` 在簇聚合层严格区分活跃与整簇 `archived` 成员（混合簇归入活跃并取活跃成员最高严重度分桶），并按当前轮次（`MIN(created_at) >= roundStartedAt`）计算 `current_round` 增量，避免历史重复项被计为本轮新簇。`enter_idle_sleep` 在 `reason_code="goal_achieved"` 时强制要求结构化 `achievement_basis`（`finding_threshold` 或 `deliverable_completed`），`waiting_human` / `insufficient_inputs` 禁止携带；服务端在 `project_goal_rounds FOR UPDATE` 锁内重新执行实时 SQL 交叉核验，拦截虚假计数与新一轮零派发零新完成画布秒结并返回 `RepairFeedback`，允许同会话改调 `propose_next_tasks`。
 4. **单事务行锁复核与原子提交**：进入单一 PostgreSQL 事务后锁 `project_goal_rounds`（`FOR UPDATE`），复核轮次活跃态、自动推进开关、目标修订号 `revision`、实时平台阻塞、实时空闲槽位与防重标题集合；随后在 `SAVEPOINT` 内依次执行画布创建（`ensureCanvasForTaskInTransaction`，`triggerSource = 'goal_autodispatch'`）、入口 `hub_reason` Job 创建（`createJobInTransaction`，支持 `contract_required` 共享资产绑定）与 `project_autodispatch_decisions` 决策写入。任一步抛错时全事务回滚，不留孤立画布或决策记录。
 

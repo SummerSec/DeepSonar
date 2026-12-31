@@ -271,7 +271,8 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   supersede_blocked_task: [
     "### `supersede_blocked_task` — 在项目既有授权内替换自身派发的不可逆误配阻塞任务",
     "- 仅 `goal_dispatcher` 系统角色可用。参数：`blocked_canvas_id`、`conflict_kind`（`egress_disabled_conflict` / `missing_shared_asset_binding` / `immutable_task_contract_or_env_conflict`）、`reason`（可核查审计说明）与 `replacement_task`。",
-    "- 边界：仅允许替换自身派发、无活跃执行/报告作业、无未决外部效果、含 open 人工请求的 `waiting_human` 画布；单条任务血缘最多替换 1 次；严禁越权扩网（项目 `allow_egress=false` 时不得设为 `true`）。原子归档原画布并触发关闭原 `human_requests`，随后重建修正画布。",
+    "- 仅替换本轮自身派发且 `self_heal_eligible=true` 的 `waiting_human` 画布。所有等待作业只能有开放的 `platform_blocker/authorization` 请求。有活跃作业、未决外部效果、人工回复或已确认发现时不得替换。",
+    "- 必须恢复项目已授权的出网或补挂缺失的项目活跃资产。仅改契约或环境无效。单条任务血缘最多替换 1 次。取消、关闭原请求、归档、重建和审计同事务提交。",
     '- 示例：`{"blocked_canvas_id":"<canvas_id>","conflict_kind":"egress_disabled_conflict","reason":"原画布误冻结 allow_egress=false 导致无法拉取目标源码；项目允许出网，省略该字段重建以继承项目规则。","replacement_task":{"title":"审计支付回调签名校验（继承项目出网）","content":"按项目规则继承出网权限后完成支付回调验签审计。","dedupe_rationale":"替换因误冻结不出网而阻塞的自身派发画布"}}`',
   ].join("\n"),
   enter_idle_sleep: [
