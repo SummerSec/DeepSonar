@@ -1,6 +1,7 @@
 import { Check, CircleNotch } from "@phosphor-icons/react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
+  useEffect,
   useLayoutEffect,
   useRef,
   type ButtonHTMLAttributes,
@@ -259,6 +260,17 @@ export function MotionDrawerShell({
   children: ReactNode;
 }) {
   const reduceMotion = useReducedMotion();
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      // ConfirmDialog is portaled; let it handle Escape before closing this drawer.
+      if (document.querySelector('[role="alertdialog"]')) return;
+      event.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
   if (!canAnimateInDom()) {
     return (
       <div
