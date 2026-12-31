@@ -13,6 +13,7 @@ import { promisify } from "node:util";
 import { baselineTransactionBody, MIGRATE_LOCK_ID, parseGeneratedColumns, parseTableManifest, runMigrations, SCHEMA_FILE, type MigrationConnection } from "./migration-runner.js";
 import { assertOwnedSequencesAligned, preparePublicSearchPath, reconcileOwnedSequences } from "./owned-sequences.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
+import { readForeignKeys, topologicalCopyOrder } from "./schema-rebuild-foreign-keys.js";
 import { capturePublicAcl, restorePublicSchemaAcl, restorePublicObjectAcl } from "./schema-rebuild-acl.js";
 import { DEEPSONAR_SKILLS_SOURCE_ID, OFFICIAL_SKILL_SOURCE_ID } from "./domains/skill-source/official-catalog.js";
 import {
@@ -89,7 +90,6 @@ type ColumnRow = { table_name: string; column_name: string; is_identity: string;
 type CountRow = { count: number };
 type VersionRow = { version: number };
 type JobRow = { id: string; status: string; type: string };
-type FkRow = { src: string; dst: string };
 
 function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -107,38 +107,6 @@ export function quoteSqlLiteral(value: string): string {
 export function intersectColumns(source: Iterable<string>, target: Iterable<string>): string[] {
   const targetSet = new Set(target);
   return [...source].filter((column) => targetSet.has(column)).sort((left, right) => left.localeCompare(right));
-}
-
-export function topologicalCopyOrder(tables: string[], foreignKeys: Array<{ from: string; to: string }>): string[] {
-  const tableSet = new Set(tables);
-  const incoming = new Map<string, number>();
-  const outgoing = new Map<string, string[]>();
-  for (const table of tables) {
-    incoming.set(table, 0);
-    outgoing.set(table, []);
-  }
-  for (const { from, to } of foreignKeys) {
-    if (from === to || !tableSet.has(from) || !tableSet.has(to)) continue;
-    outgoing.get(to)?.push(from);
-    incoming.set(from, (incoming.get(from) ?? 0) + 1);
-  }
-  const ready = tables.filter((table) => (incoming.get(table) ?? 0) === 0).sort((left, right) => left.localeCompare(right));
-  const ordered: string[] = [];
-  while (ready.length > 0) {
-    const current = ready.shift();
-    if (!current) break;
-    ordered.push(current);
-    for (const next of outgoing.get(current) ?? []) {
-      const remaining = (incoming.get(next) ?? 0) - 1;
-      incoming.set(next, remaining);
-      if (remaining === 0) ready.push(next);
-      ready.sort((left, right) => left.localeCompare(right));
-    }
-  }
-  for (const table of tables) {
-    if (!ordered.includes(table)) ordered.push(table);
-  }
-  return ordered;
 }
 
 export function buildCopyInsertSql(options: {
@@ -349,21 +317,6 @@ export async function planSchemaRebuild(
     newTables,
     tables,
   };
-}
-
-async function readForeignKeys(db: MigrationConnection, schema: string): Promise<Array<{ from: string; to: string }>> {
-  const rows = await db<FkRow>`
-    SELECT
-      c.conrelid::regclass::text AS src,
-      c.confrelid::regclass::text AS dst
-    FROM pg_constraint c
-    JOIN pg_namespace n ON n.oid = c.connamespace
-    WHERE c.contype = 'f' AND n.nspname = ${schema}
-  `;
-  return rows.map((row) => ({
-    from: row.src.includes(".") ? row.src.split(".").pop() ?? row.src : row.src,
-    to: row.dst.includes(".") ? row.dst.split(".").pop() ?? row.dst : row.dst,
-  }));
 }
 
 function extractStatement(schemaSql: string, startMarker: string, endMarker: string): string {
@@ -732,7 +685,11 @@ export async function rebuildSchemaToLatest(
   // broad defaults must never authorize persistent DDL on historical objects.
   const applied = await runMigrations(db, {
     schemaFile, targetVersion,
-    beforeBaselineCommit: (transaction) => restorePublicObjectAcl(transaction, acl),
+    beforeBaselineCommit: async (transaction) => {
+      // 回填时临时关闭外键检查，只有复核成功的库才能标记为当前版本。
+      await transaction`DELETE FROM schema_meta WHERE id = 'global'`;
+      await restorePublicObjectAcl(transaction, acl);
+    },
   });
   if (applied.length === 0) {
     throw new Error("fresh baseline was not applied after recreating the public schema");
@@ -740,7 +697,7 @@ export async function rebuildSchemaToLatest(
 
   const targetColumns = await readColumnMap(db, "public");
   const sourceColumns = await readColumnMap(db, REBUILD_STAGING_SCHEMA);
-  const foreignKeys = await readForeignKeys(db, "public");
+  const foreignKeys = await readForeignKeys(db);
   const copyTables = plan.tables
     .filter((table) => table.action === "copy")
     .map((table) => table.table);
@@ -787,6 +744,9 @@ export async function rebuildSchemaToLatest(
   }
   await ensureOfficialSeeds(db, schemaSql);
   await reconcileOwnedSequences(db);
+  // replica 模式下写入的行未经检查。直接 VALIDATE 会跳过已标为有效的外键。
+  if (foreignKeys.length) await db.unsafe(foreignKeys.map((key) => key.recheck).join("\n"));
+  await db`INSERT INTO schema_meta (id, version) VALUES ('global', ${targetVersion})`;
   await runMigrations(db, { schemaFile, targetVersion });
   await restorePublicObjectAcl(db, acl);
 

@@ -615,7 +615,7 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
         }
         return events;
       }
-      return fail(textFrom(event.error ?? event.message) ?? "Pi assistant message failed", "process");
+      return failRuntime(textFrom(event.error ?? event.message), "Pi assistant message failed", "process");
     }
     beginPiMessageOutput(state);
     return piTextFromMessageEvent(line, state);

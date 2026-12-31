@@ -1005,6 +1005,71 @@ test("Pi error / extension_error 优先展示嵌入 JSON 的 message", () => {
   ]);
 });
 
+test("preferInnerJsonErrorMessage 跳过前缀非 JSON 花括号继续解析后续 JSON 错误", () => {
+  const prefixed = "{ctx} upstream failed: {\"error\":{\"message\":\"rate limit exceeded\"}}";
+  assert.deepEqual(preferInnerJsonErrorMessage(prefixed), {
+    message: "{ctx} upstream failed: rate limit exceeded",
+    detail: prefixed,
+  });
+  const nestedInvalid = "{not-json: {\"error\":{\"message\":\"inner error\"}}}";
+  assert.deepEqual(preferInnerJsonErrorMessage(nestedInvalid), {
+    message: "{not-json: inner error",
+    detail: nestedInvalid,
+  });
+  const nestedValidNonError = "{ctx: {\"id\": 1}} upstream failed: {\"error\":{\"message\":\"rate limit exceeded\"}}";
+  assert.deepEqual(preferInnerJsonErrorMessage(nestedValidNonError), {
+    message: "{ctx: {\"id\": 1}} upstream failed: rate limit exceeded",
+    detail: nestedValidNonError,
+  });
+  const metadataPrefixWithSecret = "{\"trace_id\":\"req-1\"} OpenAI API error (401): {\"error\":{\"message\":\"bad key\",\"token\":\"tok-secret\"}}";
+  const redacted = preferInnerJsonErrorMessage(metadataPrefixWithSecret);
+  assert.deepEqual(redacted, {
+    message: "{\"trace_id\":\"req-1\"} OpenAI API error (401): bad key",
+  });
+  assert.doesNotMatch(redacted.message, /tok-secret/);
+  const singleNonError = "{\"meta\":{\"message\":\"inner\"}}";
+  assert.deepEqual(preferInnerJsonErrorMessage(singleNonError), {
+    message: singleNonError,
+  });
+  const unclosedBraces = "{".repeat(8192);
+  assert.deepEqual(preferInnerJsonErrorMessage(unclosedBraces), { message: unclosedBraces });
+  const repeatedInvalid = "{a}".repeat(2730);
+  assert.deepEqual(preferInnerJsonErrorMessage(repeatedInvalid), { message: repeatedInvalid });
+  const overlongPrefix = `${"x".repeat(8192)} {\"error\":{\"message\":\"too far\"}}`;
+  assert.deepEqual(preferInnerJsonErrorMessage(overlongPrefix), { message: overlongPrefix });
+});
+
+test("Pi message_update error 非 assistant 兜底同样解包内嵌 JSON 并脱敏敏感字段", () => {
+  const adapter = AGENT_CLI_RUNTIME_ADAPTERS.pi;
+  const expected = "OpenAI API error (401): 无效的令牌 (request id: 20260901210556871436957gdfwdwZcW5EDY)";
+  assert.deepEqual(adapter.decodeOutput({
+    type: "message_update",
+    assistantMessageEvent: { type: "error", error: PI_ISSUE_320_SAMPLE },
+  }, {}), [
+    { type: "result", subtype: "error", is_error: true, result: expected, detail: PI_ISSUE_320_SAMPLE, runnerErrorSource: "process" },
+  ]);
+  const secretEvents = adapter.decodeOutput({
+    type: "message_update",
+    assistantMessageEvent: {
+      type: "error",
+      error: { message: "{\"message\":\"unauthorized\",\"api_key\":\"sk-secret-value\"}" },
+    },
+  }, {});
+  assert.equal(secretEvents[0]?.is_error, true);
+  assert.equal(secretEvents[0]?.result, "unauthorized");
+  assert.equal(secretEvents[0]?.detail, undefined);
+  assert.equal(secretEvents[0]?.runnerErrorSource, "process");
+  assert.doesNotMatch(JSON.stringify(secretEvents[0]), /sk-secret-value|api_key/);
+  const prefixed = "{ctx} OpenAI API error (401): {\"error\":{\"message\":\"bad key\",\"token\":\"tok-secret\"}}";
+  const prefixedEvents = adapter.decodeOutput({
+    type: "message_update",
+    assistantMessageEvent: { type: "error", error: prefixed },
+  }, {});
+  assert.deepEqual(prefixedEvents, [
+    { type: "result", subtype: "error", is_error: true, result: "{ctx} OpenAI API error (401): bad key", runnerErrorSource: "process" },
+  ]);
+});
+
 test("DSH JSON-RPC 错误同样提取嵌入 JSON message", () => {
   const adapter = AGENT_CLI_RUNTIME_ADAPTERS.dsh;
   const raw = "OpenAI API error (401): {\"message\":\"unauthorized client detected\"}";

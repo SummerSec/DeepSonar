@@ -127,11 +127,25 @@ export function composeRetryErrorMessage(error: unknown): string {
   return `重试失败：${message}`;
 }
 
+function retentionReason(feedback: TaskRetryFeedback): string {
+  const labels: Record<string, string> = {
+    device_lease: "设备使用历史", knowledge: "知识治理记录", continuation_budget: "续做预算记录",
+    quality_observation: "质量观测记录", external_duplicate: "其他任务的重复处置记录",
+    external_reference: "其他任务的执行或报告引用", workspace_snapshot: "工作区快照",
+  };
+  return (feedback.retained_kinds ?? []).filter(kind => Object.hasOwn(labels, kind)).map(kind => labels[kind]).join("、") || "治理或审计记录";
+}
+
+export function composeDeleteErrorMessage(error: unknown): string {
+  if (error instanceof ApiRequestError && error.status === 409 && error.errorCode === "TASK_DELETE_KNOWLEDGE_RETAINED") {
+    return `该任务需要保留${retentionReason(error.retryFeedback)}，无法永久删除。请保留原任务或将其归档。`;
+  }
+  return `删除失败：${error instanceof Error ? error.message : error}`;
+}
+
 function retryRetentionMessage(feedback: TaskRetryFeedback): string {
-  const labels: Record<string, string> = { device_lease: "设备使用历史", knowledge: "知识治理记录", continuation_budget: "续做预算记录" };
-  const reasons = (feedback.retained_kinds ?? []).map(kind => labels[kind]).filter(Boolean);
-  const reason = reasons.length ? reasons.join("、") : "治理或审计记录";
-  return `该任务有需要保留的${reason}，无法清空历史重试。${feedback.next_action ?? "请保留原任务。"}可在任务工作台通过「下达任务」按原目标新建任务。`;
+  const next = feedback.next_action ?? "请保留原任务，通过「下达任务」按原目标新建任务。";
+  return `该任务需要保留${retentionReason(feedback)}，无法清空历史重试。${next}`;
 }
 
 export async function requireTaskRetryAllowed(canvasId: string, signal?: AbortSignal): Promise<void> {

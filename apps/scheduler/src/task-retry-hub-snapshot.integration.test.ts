@@ -201,6 +201,18 @@ if (!testDatabaseUrl) {
         payload: { title: "Independent B", content: "Keep this task unchanged", allow_egress: false } });
       assert.equal(taskB.statusCode, 201, taskB.payload);
       const bCanvas = String(taskB.json().canvas_id);
+      // 两个入口都必须清除 Job → Finding → 来源 Job 的引用环，以及原有节点和边。
+      for (const [owner, source] of [[aCanvas, aJob], [bCanvas, String(taskB.json().job.id)]]) {
+        const [finding] = await sql`INSERT INTO findings(project_id,job_id,fingerprint,title)
+          VALUES (${projectId},${source},'retry','任务清理') RETURNING id`;
+        const [report] = await sql`INSERT INTO jobs(project_id,canvas_id,finding_id,type,status,agent_snapshot_json)
+          VALUES (${projectId},${owner},${finding.id},'report','succeeded','{}') RETURNING id`;
+        const [node] = await sql`INSERT INTO canvas_nodes(canvas_id,job_id,node_type,title)
+          VALUES (${owner},${report.id},'job','报告') RETURNING id`;
+        const edges = await sql`INSERT INTO canvas_edges(canvas_id,from_node_id,to_node_id,edge_type)
+          SELECT canvas_id,id,${node.id},'contains' FROM canvas_nodes WHERE canvas_id=${owner} AND node_type='root'`;
+        assert.equal(edges.count, 1);
+      }
       await sql`UPDATE jobs SET status='failed',finished_at=clock_timestamp() WHERE id=${aJob}`;
       await sql`UPDATE canvas_nodes SET status='failed',updated_at=clock_timestamp() WHERE canvas_id=${aCanvas} AND node_type='root'`;
       const jobsBefore = await sql`SELECT * FROM jobs WHERE canvas_id=${aCanvas} ORDER BY id`;
@@ -223,6 +235,19 @@ if (!testDatabaseUrl) {
       assert.deepEqual(newJob.agent_snapshot_json.runtime_knobs, expectedKnobs);
       assert.deepEqual(await sql`SELECT * FROM jobs WHERE canvas_id=${bCanvas} ORDER BY id`, bBefore,
         "restarting A cannot change another task's execution or history");
+
+      assert.equal((await sql`SELECT id FROM findings WHERE job_id=${aJob}`).length, 0);
+      assert.equal((await sql`SELECT id FROM jobs WHERE canvas_id=${aCanvas}`).length, 1);
+      const [linked] = await sql`INSERT INTO jobs(project_id,canvas_id,finding_id,type,status,agent_snapshot_json)
+        SELECT project_id,${aCanvas},id,'report','succeeded','{}' FROM findings
+        WHERE job_id=${String(taskB.json().job.id)} RETURNING id`;
+      const deleted = await app.inject({ method: "DELETE", url: `/tasks/${bCanvas}` });
+      assert.equal(deleted.statusCode, 200, deleted.payload);
+      assert.equal(deleted.json().deleted, true);
+      assert.equal((await sql`SELECT id FROM canvases WHERE id=${bCanvas}`).length, 0);
+      const [survivor] = await sql`SELECT canvas_id,finding_id FROM jobs WHERE id=${linked.id}`;
+      assert.equal(survivor.canvas_id, aCanvas);
+      assert.equal(survivor.finding_id, null);
 
       // #490: an archived canvas must answer retry/resume with a stable error_code.
       await sql`UPDATE canvases SET status = 'archived', archived_at = now() WHERE id = ${canvasId}`;

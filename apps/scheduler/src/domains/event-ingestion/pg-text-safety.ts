@@ -70,6 +70,13 @@ function fitStoredText(raw: unknown, stored: unknown, path: PropertyKey[]): void
   else if (typeof value === "string" && value.includes("\u0000")) stored[key] = value.replaceAll("\u0000", "?");
 }
 
+/** 清洗可入库的单个文本字段：默认将 U+0000 替换为字面 `\0`；若扩写超过 maxLength 字符上限则改用等宽 `?`。 */
+export function fitPostgresText(value: string, maxLength: number): string {
+  if (!value.includes("\u0000")) return value;
+  const scrubbed = scrubPostgresText(value);
+  return scrubbed.length > maxLength ? value.replaceAll("\u0000", "?") : scrubbed;
+}
+
 /** 预检和入库使用相同的字段上限；Hub 的内部信封不校验 intents，须用完整契约。 */
 export function storedEvent<T extends EventEnvelope | { type: "hub_decision" | "human"; payload: unknown }>(event: T): T {
   if (!findPayloadNul(event.payload, true)) return event;
@@ -79,9 +86,10 @@ export function storedEvent<T extends EventEnvelope | { type: "hub_decision" | "
     : stored.type === "human" ? HumanPayload.safeParse(stored.payload) : EventEnvelope.safeParse(stored);
   if (!parsed.success) {
     for (const issue of parsed.error.issues) {
-      // Done 摘要另有 UTF-8 字节检查，其他自定义约束不得通过改写来规避。
-      const summaryBytes = event.type === "done" && issue.code === "custom" && issue.path.at(-1) === "summary";
-      if (issue.code === "too_big" || summaryBytes) {
+      // Done 摘要和 openui 另有 UTF-8 字节检查，其他自定义约束不得通过改写来规避。
+      const doneBytesField = event.type === "done" && issue.code === "custom"
+        && (issue.path.at(-1) === "summary" || issue.path.at(-1) === "openui");
+      if (issue.code === "too_big" || doneBytesField) {
         fitStoredText(event, stored, deferred ? ["payload", ...issue.path] : issue.path);
       }
     }

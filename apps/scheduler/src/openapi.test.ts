@@ -2,6 +2,21 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildOpenApiDocument } from "./openapi.js";
 
+test("#2051 硬删除、清空重试与确认前检查声明相同的保留分类和计数", () => {
+  const { paths } = buildOpenApiDocument();
+  const response = { content: { "application/json": { schema: { properties: {
+    retained: { additionalProperties: { type: "integer", minimum: 1 } },
+    retained_kinds: { items: { enum: ["knowledge", "continuation_budget", "device_lease", "quality_observation",
+      "external_duplicate", "external_reference", "workspace_snapshot"] } },
+    retained_reason: { type: "string" }, next_action: { type: "string" },
+  } } } } };
+  assert.partialDeepStrictEqual(paths, {
+    "/tasks/{canvasId}": { delete: { responses: { "409": response } } },
+    "/tasks/{canvasId}/retry": { post: { responses: { "201": {}, "409": response } } },
+    "/tasks/{canvasId}/retry-availability": { get: { responses: { "200": response } } },
+  });
+});
+
 test("平台文件策略的读写使用同一整数修订号契约，沿用各自权限", () => {
   const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
   const policy = paths["/projects/{id}/shared-assets/policy"];
@@ -263,10 +278,17 @@ test("runtime registry channel OpenAPI is strict and project-scope aware", () =>
   );
 });
 
-test("RoleConfigInput no longer accepts credentials or pi_extensions (#690)", () => {
+test("RoleConfigInput 支持按版本更新，不接受凭据或扩展绑定（#690 / #2041）", () => {
   const document = buildOpenApiDocument();
   const schemas = (document.components as Record<string, unknown>).schemas as Record<string, Record<string, any>>;
   const props = schemas.RoleConfigInput?.properties ?? {};
+  assert.equal(props.expected_config_id.type, "string");
+  assert.equal(props.expected_config_id.format, "uuid");
+  assert.equal(props.expected_config_id.nullable, true);
+  assert.match(props.expected_config_id.description, /null.*不存在.*409 ROLE_CONFIG_VERSION_CONFLICT/);
+  assert.equal(props.expected_version.type, "integer");
+  assert.equal(props.expected_version.minimum, 1);
+  assert.match(props.expected_version.description, /409 ROLE_CONFIG_VERSION_CONFLICT/);
   assert.equal(props.credentials, undefined);
   assert.equal(props.pi_extensions, undefined);
   assert.equal((document.paths as Record<string, unknown>)["/credentials/batch-bind"], undefined);

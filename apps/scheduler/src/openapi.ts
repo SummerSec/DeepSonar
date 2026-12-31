@@ -15,6 +15,7 @@ import { config } from "./config.js";
 import { FINDING_DISPOSITIONS } from "./finding-disposition.js";
 import { RUNTIME_IMAGE_REGISTRY_CHANNELS } from "./runtime-image-registry-contract.js";
 import { CanvasDetailResponseSchema, CanvasWaitAttributionSchema, LatestFinishedJobSchema, UnfinishedTaskDiagnosticSchema } from "./domains/canvas/openapi.js";
+import { retainedKinds } from "./domains/project-task/retry-retention.js";
 import { KNOWLEDGE_MANAGEMENT_OPERATIONS } from "./domains/project-knowledge/openapi.js";
 import { PROGRAM_ELIGIBILITY_OPERATIONS, PROGRAM_ELIGIBILITY_OPENAPI_SCHEMAS } from "./domains/program-eligibility/openapi.js";
 import { FINDING_RELATION_OPERATIONS, FINDING_RELATION_SCHEMAS } from "./domains/project-finding-research/relation-openapi.js";
@@ -81,6 +82,21 @@ const ErrorSchema = {
     error_code: { type: "string", description: "稳定机器可读错误代码（若该错误提供）" },
   },
   required: ["error"],
+};
+
+const TaskRetentionProperties = {
+  ...ErrorSchema.properties,
+  retained: {
+    type: "object", additionalProperties: { type: "integer", minimum: 1 },
+    description: "仅返回非零计数。quality_observations 为质量观测数，external_duplicates 为本次清理范围外的重复处置数，external_jobs 和 external_reports 为外部执行和报告引用数，workspace_snapshots 仅在硬删除时统计。",
+  },
+  retained_kinds: { type: "array", items: { type: "string", enum: retainedKinds } },
+  retained_reason: { type: "string", enum: ["device_history", "governance_records"] },
+  next_action: { type: "string" },
+};
+const TaskConflictResponse = {
+  description: "操作冲突。保留记录阻止清理时返回 TASK_DELETE_KNOWLEDGE_RETAINED、分类、计数与下一步。",
+  content: { "application/json": { schema: { ...ErrorSchema, properties: TaskRetentionProperties } } },
 };
 
 const AssetReadErrors = {
@@ -1359,7 +1375,24 @@ const OPS: Op[] = [
       "409": { description: "资产已隔离或已归档", content: { "application/json": { schema: ErrorSchema } } },
     },
   },
-  { method: "post", path: "/shared-assets/{id}/restore", summary: "恢复已归档的共享资产至活跃目录（记录 restored_at 重新计算保留期，拒绝隔离资产或同路径冲突）", scope: "assets:write", tags: ["Shared Assets"] },
+  {
+    method: "post", path: "/shared-assets/{id}/restore", summary: "恢复归档资产，拒绝与活跃文件同名或互为父子路径的键",
+    scope: "assets:write", tags: ["Shared Assets"],
+    description: "平台资产另需管理员权限。恢复成功时记录 restored_at，重新计算保留期。",
+    responses: {
+      "409": {
+        description: "资产已隔离、未归档或路径冲突。父子路径冲突时，仅对同时具有 assets:read 的调用者返回冲突键和方向。",
+        content: { "application/json": { schema: {
+          type: "object", required: ["error"],
+          properties: {
+            error: { type: "string", enum: ["asset_quarantined", "asset_not_archived_conflict", "asset_restore_key_conflict"] },
+            conflict_key: { type: "string", description: "同一作用域内冲突的活跃逻辑键" },
+            conflict_direction: { type: "string", enum: ["ancestor", "descendant"], description: "活跃逻辑键是待恢复键的父路径或子路径" },
+          },
+        } } },
+      },
+    },
+  },
   { method: "patch", path: "/shared-assets/{id}/review-hold", summary: "保留或解除项目资产的人工审核保护，保护期间禁止永久删除", scope: "assets:write", tags: ["Shared Assets"], body: { type: "object", additionalProperties: false, required: ["review_hold"], properties: { review_hold: { type: "boolean" } } } },
   { method: "get", path: "/shared-assets/{id}/content", summary: "下载活跃资产当前版本，校验完整文件后返回", scope: "assets:read", tags: ["Shared Assets"], responses: AssetContentResponses },
   { method: "get", path: "/shared-assets/{id}/preview", summary: "预览活跃资产当前版本，校验完整文件后截断文本（上限 128 KiB）", scope: "assets:read", tags: ["Shared Assets"], responses: AssetReadErrors },
@@ -2015,9 +2048,11 @@ const OPS: Op[] = [
     method: "post",
     path: "/tasks/{canvasId}/retry",
     summary: "重试任务（清空历史后从意图重跑）",
-    description: "清空本画布运行数据后按当前 RoleConfig/Credential 重冻入口 Hub。当前配置无法解析时返回 409 SNAPSHOT_STALE 且不清空现有数据。",
+    description: "保留画布与工作区快照，清空运行数据后按当前配置重新创建入口任务。存在质量观测、外部重复处置等保留引用时返回 409；当前配置无法解析时返回 409 SNAPSHOT_STALE。两种情况均不清空数据。",
     scope: "jobs:control",
     tags: ["Tasks"],
+    successStatus: "201",
+    responses: { "409": TaskConflictResponse },
   },
   {
     method: "get",
@@ -2027,10 +2062,7 @@ const OPS: Op[] = [
     scope: "jobs:control",
     tags: ["Tasks"],
     responses: { "200": { type: "object", required: ["allowed"], properties: {
-      allowed: { type: "boolean" }, error_code: { type: "string" }, error: { type: "string" },
-      retained: { type: "object", additionalProperties: { type: "integer", minimum: 0 } },
-      retained_kinds: { type: "array", items: { type: "string", enum: ["knowledge", "continuation_budget", "device_lease"] } },
-      retained_reason: { type: "string", enum: ["device_history", "governance_records"] }, next_action: { type: "string" },
+      allowed: { type: "boolean" }, ...TaskRetentionProperties,
     } } },
   },
   {
@@ -4607,9 +4639,10 @@ const OPS: Op[] = [
     path: "/tasks/{canvasId}",
     summary: "硬删除任务数据",
     description:
-      "先取消活动 Job，再删除画布与 jobs/findings/events/报告/图节点；不可恢复。无 body。",
+      "存在质量观测、外部重复处置、工作区快照等保留引用时返回 409，不取消执行。检查通过才取消活动执行并永久删除画布及运行数据。无请求体。",
     scope: "tasks:write",
     tags: ["Tasks"],
+    responses: { "409": TaskConflictResponse },
   },
   {
     method: "post",
@@ -5145,6 +5178,8 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         RoleConfigInput: {
           type: "object",
           properties: {
+            expected_config_id: { type: "string", format: "uuid", nullable: true, description: "传 null 表示仅在配置不存在时创建；更新时传所读配置 ID。与 expected_version 分别校验，任一条件不符返回 409 ROLE_CONFIG_VERSION_CONFLICT。两项均省略时无条件创建或覆盖。" },
+            expected_version: { type: "integer", minimum: 1, description: "可选。更新全局或项目配置时传入所读版本。版本不符或记录已删除时返回 409 ROLE_CONFIG_VERSION_CONFLICT；新建项目覆盖不传全局 ID 或版本。" },
             agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "仅全局；null/省略清除显式CLI偏好" },
             dsh_task_mode: { type: "string", enum: ["standard", "ptc"], default: "standard" },
             model: { type: "string", nullable: true, description: "仅全局模型偏好；项目 RoleConfig 不接受" },

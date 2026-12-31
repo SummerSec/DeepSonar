@@ -58,7 +58,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：系统必须支持任务启动、暂停、继续执行、重试、取消、归档和取消归档，并保留归档任务的 Canvas、Job、Evidence 与 Report 引用；`resume-session` 只能恢复仍可识别的 Job/Attempt 账本或创建受治理的新执行，不得宣称跨进程恢复 CLI/模型会话；归档不得默默物理删除历史真相。
 - **决策来源**：运维操作和审计需要可恢复的历史，取消必须传播到在途执行；跨进程 Session resume 没有当前实现证据，必须与任务级继续执行语义分开。
-- **实现状态**：部分达标；任务归档/取消归档和受限 `resume-session` 入口已实现并保留历史引用，但跨进程 CLI/模型会话恢复不是当前能力；显式硬删除端点仍需按本规范人工区分。#1002 P1-6 只为现有任务 retry 的节点引用与 Finding 候选级联外键增加完整前缀索引，不修改删除事务、外键或项目范围。#1192 的知识整理历史是任务列表的只读筛选，待处理的工作继续显示在常用列表。#1822 的恢复说明仅显示本次执行最近可见的进展时间、调度器记录和当前权限允许的下一步。事件正文留在原视图。记录不足时标明未知，错误文本不能授权重跑。
+- **实现状态**：部分达标；任务归档/取消归档和受限 `resume-session` 入口已实现并保留历史引用，但跨进程 CLI/模型会话恢复不是当前能力；显式硬删除和清空重试受[历史保留检查](09-interface-specs.md#清空重试的确认前检查1236)约束（#2051），不改写其他任务的重复处置。#1002 P1-6 只为现有任务 retry 的节点引用与 Finding 候选级联外键增加完整前缀索引，不修改删除事务、外键或项目范围。#1192 的知识整理历史是任务列表的只读筛选，待处理的工作继续显示在常用列表。#1822 的恢复说明仅显示本次执行最近可见的进展时间、调度器记录和当前权限允许的下一步。事件正文留在原视图。记录不足时标明未知，错误文本不能授权重跑。
 - **代码入口**：[项目任务路由](../../apps/scheduler/src/domains/project-task/routes.ts)、[Job 重跑集成测试](../../apps/scheduler/src/job-rerun.integration.test.ts)、[恢复集成测试](../../apps/scheduler/src/recovery-issue186.integration.test.ts)、[schema](../../database/schema.sql)。
 - **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:job-lifecycle`、`pnpm ci:integration:recovery`；人工分别验证 archive/unarchive 与 `resume-session`，并核对没有把 Session archive 当作跨进程 resume（入口，未在本任务执行）；#1002 P1-6 的节点引用/多 generation 候选级联索引前后计划与 buffer 对照、HTTP retry 回滚/成功/跨项目完整行隔离回归复用 recovery，基线重建复用 `pnpm ci:unit:migrations`，不证明现场延迟。
 
@@ -902,11 +902,12 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：shared asset 必须声明 platform/project/finding scope、origin、logical key、版本和 SHA-256 CAS Blob；finding asset 必须与 Finding 同项目，key 必须拒绝绝对路径、`.`/`..`、反斜杠和控制字符。
 - 项目对平台共享文件的访问策略在读取和更新时返回相同类型的修订号，客户端可直接比较保存结果与重读值。
+- 同一平台、项目或 Finding 的活跃目录中，一个逻辑键不得同时用作文件和目录。创建或恢复资产时必须串行核对同一作用域内的同名键和父子路径；不同作用域相互独立。
 - 可恢复归档不授予永久删除权限。巡检、任务重试与删除仅按项目显式授权清理；人工审核保留或仍有活跃作业时不得按周期删除。归档时的调度暂停不阻止计算保留期；活跃画布（含取消归档后）暂停、未完成或终态未知时必须保留工件。手动永久删除必须确认预览项，提交时重新核对项目、版本与保护条件。
 - 消息附件和报告列出的文件只能按原引用复查。先校验项目归属和读取权限，再判断隔离、归档及完整性。隔离覆盖全部版本，禁止通过归档或删除改写其状态。按块校验完整原件，限制并发查阅，提交响应前再次核对隔离状态。
 - **决策来源**：资产可能是 PoC、证书、二进制或报告附件，需内容寻址和项目/Finding 隔离。
 - **实现状态**：as-built；数据库 trigger、key/MIME/size 校验共同约束 scope。#1649 在用户查阅时核对历史引用、版本及完整字节。目录区分活跃和归档，通用读取只接受活跃资产。
-- **代码入口**：[Shared asset application](../../apps/scheduler/src/domains/shared-assets/application.ts)、[shared asset schema](../../database/schema.sql)、[BlobStore](../../apps/scheduler/src/blob-store)、[查阅路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)。
+- **代码入口**：[共享资产](../../apps/scheduler/src/domains/shared-assets/application.ts)、[创建与恢复守卫](../../apps/scheduler/src/domains/shared-assets/activation.ts)、[shared asset schema](../../database/schema.sql)、[BlobStore](../../apps/scheduler/src/blob-store)、[查阅路由](../../apps/scheduler/src/domains/shared-assets/routes.ts)。
 - **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:web-facts`。
 
 ### FR-ASSET-002 Agent 发布必须持有有效 Lease
@@ -914,7 +915,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **规范要求**：Agent origin 的 Asset 版本只能由仍处于 running、持有效 lease、拥有 sandbox 的 Job 发布；Job 终态或 Lease 过期后的迟到发布必须拒绝，不得覆盖 immutable key。
 - **决策来源**：迟到回调可能来自已取消沙箱，必须阻止越过终态的写入。
 - **实现状态**：as-built；应用锁和数据库 trigger 双重检查。
-- **代码入口**：[Shared asset publish guard](../../apps/scheduler/src/domains/shared-assets/application.ts)、[schema trigger](../../database/schema.sql)、[shared asset tests](../../apps/scheduler/src/shared-assets.test.ts)。
+- **代码入口**：[发布守卫](../../apps/scheduler/src/domains/shared-assets/activation.ts)、[schema trigger](../../database/schema.sql)、[shared asset tests](../../apps/scheduler/src/shared-assets.test.ts)。
 - **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:job-lifecycle`。
 
 ### FR-ASSET-003 Job 资产选择和只读挂载冻结
@@ -1212,6 +1213,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **规范要求**：系统必须以 OpenAPI 描述管理面 HTTP 路由和 scope，以 Job-scoped OpenAPI/HTTP Control API 描述 Agent operation，并以一次性 ticket 建立 WebSocket/terminal 流；接口 surface、scope 和内部例外必须与注册路由一致。
 - **决策来源**：不同调用者需要不同认证、契约和补读语义，不能用一个模糊 API 面覆盖。
 - **实现状态**：as-built；路由注册与 OpenAPI 有 characterization gate。
+- **角色配置（#2041）**：工作台首次创建项目覆盖时要求目标记录不存在，保存已有配置时绑定草稿所读配置 ID 和版本。知悉保留草稿与对比，恢复内置默认只重置提示词层。后续保存以本次写入的事务快照为准。保存、知悉、重置或移除项目覆盖遇到写入权限拒绝时重新核对读权。移除时若覆盖已不存在，重新读取项目配置。后台刷新不清除保存失败提示。并发变更或仅丧失写权限时保留草稿；确认读权限失效时清空私有内容。
 - **代码入口**：[OpenAPI](../../apps/scheduler/src/openapi.ts)、[route surface manifest](../../apps/scheduler/src/route-surface.manifest.ts)、[platform API routes](../../apps/scheduler/src/domains/platform-api/routes.ts)。
 - **验证证据**：`pnpm ci:unit:authz`、`pnpm ci:unit:scheduler-characterization`、`pnpm ci:smoke:control-api`。
 
@@ -1347,9 +1349,9 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：`database/schema.sql` 必须是唯一 schema 基线且与 `SCHEMA_VERSION` 同步；改表必须修改基线、bump 版本并重建/验证，不得添加启动时增量 ALTER 链或按旧版本隐式迁移。
 - **决策来源**：稳定列、外键、唯一约束和权限骨架需要可审计的单一来源。
-- **实现状态**：as-built（单一基线纪律）；受控维护升级在排空轮询到期后拒绝迟到的成功结果，保留原有暂停和续做流程（#1905）。已新增只读计划、身份隔离与候选重建模块，宿主与受管 SSH 已接线，最终 schema 61 → 62 组合镜像的隔离演练已有通过记录，具体范围见下述验证证据。维护授权不允许清除未审批配置或回滚激活后的合法写入；计划绑定源/目标 DDL 指纹，源库冻结保全，见 [ADR 0008](adr/0008-maintenance-candidate-upgrade.md)。
+- **实现状态**：as-built（单一基线纪律）；#2063 由数据库约束 Job 的项目归属、节点和边的画布归属。受控维护升级在排空轮询到期后拒绝迟到的成功结果，保留原有暂停和续做流程（#1905）。已新增只读计划、身份隔离与候选重建模块，宿主与受管 SSH 已接线，最终 schema 61 → 62 组合镜像的隔离演练已有通过记录，具体范围见下述验证证据。维护授权不允许清除未审批配置或回滚激活后的合法写入；计划绑定源/目标 DDL 指纹，源库冻结保全，见 [ADR 0008](adr/0008-maintenance-candidate-upgrade.md)。
 - **代码入口**：[schema version](../../apps/scheduler/src/schema-version.ts)、[schema rebuild](../../apps/scheduler/src/schema-rebuild.ts)、[有效 ACL 保全](../../apps/scheduler/src/schema-rebuild-acl.ts)、[database baseline](../../database/schema.sql)、[维护升级状态机](../../deploy/platform-upgrade-maintenance.mjs)、[候选库管理](../../deploy/platform-upgrade-candidate.mjs)、[只读计划](../../apps/scheduler/src/platform-upgrade-schema-plan.ts)。
-- **验证证据**：`pnpm ci:unit:migrations`、`pnpm ci:unit:docs-freshness`、`pnpm db:rebuild -- --plan`；#1002 P2-13 [隔离授权回归](../../apps/scheduler/src/schema-rebuild-acl-fixture.ts)覆盖 schema/default/对象与列级 ACL、grant option、运行时 identity/serial 写入和越权拒绝，以及独立受限连接在基线发布前后无法安装历史表触发器、无持久 DDL/后续写入泄露、提交前失败回滚新对象和后续回填失败仍拒绝私有列读取，不改变角色身份。
+- **验证证据**：#2063 [归属外键](../../apps/scheduler/src/canvas-ownership.integration.test.ts)（`pnpm ci:integration:canvas-ownership`）与[任务清理事务](../../apps/scheduler/src/task-retry-hub-snapshot.integration.test.ts)（`pnpm ci:integration:recovery`）；`pnpm ci:unit:migrations`、`pnpm ci:unit:docs-freshness`、`pnpm db:rebuild -- --plan`；#1002 P2-13 [隔离授权回归](../../apps/scheduler/src/schema-rebuild-acl-fixture.ts)覆盖 schema/default/对象与列级 ACL、grant option、运行时 identity/serial 写入和越权拒绝，以及独立受限连接在基线发布前后无法安装历史表触发器、无持久 DDL/后续写入泄露、提交前失败回滚新对象和后续回填失败仍拒绝私有列读取，不改变角色身份。
 
   既有[维护故障注入](../../deploy/platform-upgrade-maintenance.test.mjs) 与 [候选库实测](../../apps/scheduler/src/platform-upgrade-schema-integration.test.ts) 已有隔离证据，schema 61 → 62 的 16 项 Compose 场景及独立知识后台停写场景已通过并清理，包含单机、多节点、回滚恢复、中断续做及排空阻断。
 

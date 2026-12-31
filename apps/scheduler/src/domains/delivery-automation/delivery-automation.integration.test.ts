@@ -1080,6 +1080,7 @@ if (!testDatabaseUrl) {
           { dedupe_cluster_id: null, cluster_confirmed_count: 2 },
         );
       } finally {
+        await sql`DELETE FROM canvas_nodes WHERE canvas_id IN (${canvasC}, ${canvasBTemp})`;
         await sql`DELETE FROM findings WHERE project_id = ${projectFindings}::uuid OR job_id = ${jobBTemp}::uuid`;
         await sql`DELETE FROM jobs WHERE project_id = ${projectFindings}::uuid OR id = ${jobBTemp}::uuid`;
         await sql`DELETE FROM canvases WHERE project_id = ${projectFindings}::uuid OR id = ${canvasBTemp}`;

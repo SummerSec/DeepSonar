@@ -150,7 +150,7 @@ if (!testDatabaseUrl) {
       await sql`
         INSERT INTO canvas_nodes (id, canvas_id, job_id, node_type, title, body_json, status, verification_status)
         VALUES (
-          ${otherFactNodeId}, ${otherCanvasId}, ${workerJobId}, 'fact', 'Foreign canvas fact',
+          ${otherFactNodeId}, ${otherCanvasId}, NULL, 'fact', 'Foreign canvas fact',
           ${sql.json({ description: "Belongs to another canvas" } as never)}, 'open', 'verified'
         )`;
 
