@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import postgres from "postgres";
-import { renewScan, settleScan, type ClaimedScan } from "./scan-lease.js";
+import { reapExpiredScans, renewScan, settleScan, type ClaimedScan } from "./scan-lease.js";
 
 const repo = new URL("../../../", import.meta.url);
 const { unsettledScansSql, scanBlockMessage } = await import(new URL("deploy/platform-upgrade-maintenance-host.mjs", repo).href);
@@ -20,6 +20,7 @@ test("#2049 准入实例与维护宿主共用 PostgreSQL 扫描租约", async (t
   await admin`CREATE DATABASE ${admin(name)}`;
   target.pathname = `/${name}`;
   const db = postgres(target.href, { max: 1, onnotice: () => {} });
+  const locks = postgres(target.href, { max: 1 });
   const previous = process.env.DATABASE_URL;
   process.env.DATABASE_URL = target.href;
   try {
@@ -31,6 +32,16 @@ test("#2049 准入实例与维护宿主共用 PostgreSQL 扫描租约", async (t
       return row;
     };
     const heartbeat = (row: ClaimedScan) => db.begin(tx => renewScan(tx, row));
+    const renewBehindLock = async (row: ClaimedScan) => {
+      const { beat } = await locks.begin(async (lock) => {
+        await lock`SELECT id FROM runtime_image_scans WHERE id = ${row.scan_id} FOR UPDATE`;
+        const beat = heartbeat(row);
+        const first = await Promise.race([beat.then(() => "续期"), lock`SELECT pg_sleep(0.2)`.then(() => "解锁")]);
+        assert.equal(first, "解锁");
+        return { beat };
+      });
+      await beat;
+    };
     const counts = async () => {
       const [row] = await db.unsafe(unsettledScansSql);
       return JSON.parse(row.json_build_object);
@@ -86,6 +97,19 @@ test("#2049 准入实例与维护宿主共用 PostgreSQL 扫描租约", async (t
         await worker.queueContinuousRescans();
         assert.equal(await worker.claimScan(), null);
       });
+      await t.test("凭据删除检查短暂锁行时，心跳等待解锁再续期", async () => {
+        await db`UPDATE runtime_image_scans SET lease_expires_at = now() + interval '10 seconds' WHERE id = ${owner.scan_id}`;
+        await renewBehindLock(owner);
+        const [fresh] = await db`SELECT lease_expires_at > now() + interval '10 seconds' AS extended
+          FROM runtime_image_scans WHERE id = ${owner.scan_id}`;
+        assert.ok(fresh.extended);
+      });
+      await t.test("等待凭据检查解锁时租约已过期，不得恢复心跳", async () => {
+        await db`UPDATE runtime_image_scans SET lease_expires_at = clock_timestamp() + interval '100 milliseconds'
+          WHERE id = ${owner.scan_id}`;
+        await assert.rejects(renewBehindLock(owner), expired);
+        assert.equal((await state()).live, false);
+      });
       await t.test("过期后不能续期、成功写回或失败吊销；被接管后也不能覆盖新结果", async () => {
         await db`UPDATE runtime_image_scans SET lease_expires_at = now() WHERE id = ${owner.scan_id}`;
         assert.deepEqual(await counts(), { active: 0, stale: 1 });
@@ -140,12 +164,63 @@ test("#2049 准入实例与维护宿主共用 PostgreSQL 扫描租约", async (t
         await worker.fail(next, new Error("本次扫描失败"));
         assert.equal((await state()).trust_status, "revoked");
       });
+
+      for (const other of [null, "queued", "running"]) {
+        await t.test(`失租时${other ? `另有 ${other} 扫描仍保持扫描中` : "孤立版本退回隔离并保留原因"}`, async () => {
+          const [pending] = await db`INSERT INTO runtime_image_versions (runtime_image_id, version, status_reason)
+            VALUES (${image.id}, ${randomUUID()}, '等待重新准入') RETURNING id`;
+          await db`INSERT INTO runtime_image_scans (runtime_image_version_id) VALUES (${pending.id})`;
+          const row = await claim();
+          assert.equal(row.id, pending.id);
+          const readVersion = async () => (await db`SELECT trust_status, status_reason FROM runtime_image_versions WHERE id = ${row.id}`)[0];
+          assert.equal((await readVersion()).trust_status, "scanning");
+          await db`UPDATE runtime_image_scans SET lease_expires_at = now() WHERE id = ${row.scan_id}`;
+          if (other === "queued") await db`INSERT INTO runtime_image_scans (runtime_image_version_id) VALUES (${row.id})`;
+          if (other === "running") {
+            await db`INSERT INTO runtime_image_scans (runtime_image_version_id, status, worker_id, lease_token, heartbeat_at, lease_expires_at)
+              VALUES (${row.id}, 'running', 'peer', gen_random_uuid(), now(), now() + interval '1 minute')`;
+          }
+          await db.begin(reapExpiredScans);
+          assert.deepEqual({ ...await readVersion() }, {
+            trust_status: other ? "scanning" : "quarantined", status_reason: "等待重新准入",
+          });
+          const [old] = await db`SELECT status, error FROM runtime_image_scans WHERE id = ${row.scan_id}`;
+          assert.deepEqual({ ...old }, { status: "failed", error: "SCAN_LEASE_EXPIRED" });
+          await db`DELETE FROM runtime_image_versions WHERE id = ${row.id}`;
+        });
+      }
+
+      await t.test("批量回收跳过被锁扫描，解锁后再回收，不改动已有信任决定", async () => {
+        const versions = await db`INSERT INTO runtime_image_versions (runtime_image_id, version, trust_status)
+          SELECT ${image.id}, decision, decision FROM unnest(ARRAY['trusted','revoked','rejected','disabled']) decision
+          RETURNING id, trust_status`;
+        const ids = versions.map(v => v.id);
+        const [locked] = await db`INSERT INTO runtime_image_scans (runtime_image_version_id, status, started_at)
+          SELECT id, 'running', now() - interval '1 day' FROM runtime_image_versions WHERE id = ANY(${ids}::uuid[]) RETURNING id`;
+        await locks.begin(async (lock) => {
+          await lock`SELECT id FROM runtime_image_scans WHERE id = ${locked.id} FOR UPDATE`;
+          await db.begin(async (tx) => {
+            await tx`SET LOCAL lock_timeout = '500ms'`;
+            await reapExpiredScans(tx);
+          });
+          const pending = await db`SELECT id FROM runtime_image_scans WHERE runtime_image_version_id = ANY(${ids}::uuid[])
+            AND status = 'running'`;
+          assert.deepEqual(pending.map(s => s.id), [locked.id]);
+        });
+        await db.begin(reapExpiredScans);
+        const failed = await db`SELECT id FROM runtime_image_scans WHERE runtime_image_version_id = ANY(${ids}::uuid[])
+          AND status = 'failed' AND error = 'SCAN_LEASE_EXPIRED'`;
+        assert.equal(failed.length, ids.length);
+        const changed = await db`SELECT id FROM runtime_image_versions WHERE id = ANY(${ids}::uuid[]) AND trust_status <> version`;
+        assert.equal(changed.length, 0);
+      });
     } finally {
       await worker.shutdown();
     }
   } finally {
     if (previous === undefined) delete process.env.DATABASE_URL;
     else process.env.DATABASE_URL = previous;
+    await locks.end();
     await db.end();
     await admin`DROP DATABASE ${admin(name)}`;
   }

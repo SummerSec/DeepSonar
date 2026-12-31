@@ -25,8 +25,11 @@ function ownsLease(tx: postgres.TransactionSql, row: ClaimedScan) {
 }
 
 export async function renewScan(tx: postgres.TransactionSql, row: ClaimedScan) {
+  // 凭据检查只锁行、不改行时，UPDATE 等锁后不会重算过期时间。先等锁，再按实时时钟验租。
+  await tx`SET LOCAL lock_timeout = '5s'`;
+  await tx`SELECT id FROM runtime_image_scans WHERE id = ${row.scan_id} FOR UPDATE`;
   const updated = await tx`UPDATE runtime_image_scans SET status = 'running', ${leaseTimes(tx)}
-    WHERE id IN (SELECT id FROM runtime_image_scans WHERE ${ownsLease(tx, row)} FOR UPDATE SKIP LOCKED)`;
+    WHERE ${ownsLease(tx, row)}`;
   if (!updated.count) throw new ScanLeaseExpired(row.scan_id);
 }
 
@@ -50,12 +53,31 @@ export async function settleScan(
 }
 
 export async function reapExpiredScans(tx: postgres.TransactionSql) {
-  await tx`UPDATE runtime_image_scans SET status = 'failed', error = 'SCAN_LEASE_EXPIRED',
-    result_json = result_json || '{"error_code":"SCAN_LEASE_EXPIRED"}'::jsonb, finished_at = clock_timestamp(),
-    lease_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL
-    WHERE status IN ('claimed','running')
-      AND (lease_expires_at <= now() OR (lease_expires_at IS NULL
-        AND COALESCE(started_at, created_at) <= now() - ${leaseSeconds} * interval '1 second'))`;
+  const versions = await tx<{ id: string }[]>`
+    WITH reaped AS (
+      UPDATE runtime_image_scans SET status = 'failed', error = 'SCAN_LEASE_EXPIRED',
+        result_json = result_json || '{"error_code":"SCAN_LEASE_EXPIRED"}'::jsonb, finished_at = clock_timestamp(),
+        lease_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL
+      WHERE id IN (
+        SELECT id FROM runtime_image_scans WHERE status IN ('claimed','running')
+          AND (lease_expires_at <= now() OR (lease_expires_at IS NULL
+            AND COALESCE(started_at, created_at) <= now() - ${leaseSeconds} * interval '1 second'))
+        ORDER BY id FOR UPDATE SKIP LOCKED
+      )
+      RETURNING runtime_image_version_id
+    )
+    SELECT id FROM runtime_image_versions
+    WHERE id IN (SELECT DISTINCT runtime_image_version_id FROM reaped) AND trust_status = 'scanning'
+    ORDER BY id FOR UPDATE`;
+  if (!versions.length) return;
+
+  // 同一语句的快照仍能看到刚回收的在途行。锁定版本后另起语句复核，保留原隔离原因。
+  await tx`UPDATE runtime_image_versions SET trust_status = 'quarantined', updated_at = clock_timestamp()
+    WHERE id = ANY(${versions.map(v => v.id)}::uuid[]) AND trust_status = 'scanning'
+      AND NOT EXISTS (
+        SELECT 1 FROM runtime_image_scans s WHERE s.runtime_image_version_id = runtime_image_versions.id
+          AND s.status IN ('queued','claimed','running')
+      )`;
 }
 
 /** 续期串行执行；上一次仍无响应时停止扫描，不让挂起的数据库请求拖过租期。 */

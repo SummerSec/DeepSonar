@@ -262,6 +262,8 @@ if (testDatabaseUrl) {
       const [version] = await db`INSERT INTO runtime_image_versions (runtime_image_id, version) VALUES (${image.id}, '1') RETURNING id`;
       const [scan] = await db`INSERT INTO runtime_image_scans (runtime_image_version_id, status, worker_id, result_json)
         VALUES (${version.id}, 'succeeded', 'old', '{"contract":"passed"}') RETURNING id`;
+      const [running] = await db`INSERT INTO runtime_image_scans (runtime_image_version_id, status, worker_id, started_at)
+        VALUES (${version.id}, 'running', 'stopped', now() - interval '1 day') RETURNING id`;
       const result = await rebuildSchemaOnReservedSession(
         () => db.reserve() as unknown as Promise<MigrationConnection & { release: () => void | Promise<void> }>,
         { mode: "apply", dump: false, terminateScheduler: false },
@@ -273,6 +275,12 @@ if (testDatabaseUrl) {
         FROM runtime_image_scans WHERE id = ${scan.id}`;
       assert.deepEqual({ ...stored }, { status: "succeeded", worker_id: "old", result_json: { contract: "passed" },
         lease_token: null, heartbeat_at: null, lease_expires_at: null });
+      const [orphan] = await db`SELECT status, lease_token, heartbeat_at, lease_expires_at FROM runtime_image_scans WHERE id = ${running.id}`;
+      assert.deepEqual({ ...orphan }, { status: "running", lease_token: null, heartbeat_at: null, lease_expires_at: null });
+      const { reapExpiredScans } = await import(new URL("../../image-admission/src/scan-lease.ts", import.meta.url).href);
+      await db.begin(reapExpiredScans);
+      const [reaped] = await db`SELECT status, error FROM runtime_image_scans WHERE id = ${running.id}`;
+      assert.deepEqual({ ...reaped }, { status: "failed", error: "SCAN_LEASE_EXPIRED" });
     } finally {
       await db.end();
       await admin.unsafe(`DROP DATABASE IF EXISTS "${target.name}"`);

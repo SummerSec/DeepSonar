@@ -366,7 +366,8 @@ async function inspectAndScanAuthorized(row: ClaimedScan, signal: AbortSignal) {
   } catch (error) {
     probeError = error;
   } finally {
-    const cleanupError = await removeAdmissionProbe(probeId).then(() => undefined, (error) => error);
+    const cleanup = signal.aborted ? stopOwnedScanner(probeId) : removeAdmissionProbe(probeId);
+    const cleanupError = await cleanup.then(() => undefined, (error) => error);
     await unlink(archivePath).catch(() => {});
     if (probeError) throw probeError;
     if (cleanupError) throw cleanupError;
