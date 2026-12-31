@@ -16,7 +16,8 @@ interface Row {
   effect_kind: string;
   attempt_status: string | null;
   sandbox_id: string | null;
-  usage_rows: number;
+  usage_rows: number | null;
+  awaiting_usage?: boolean;
   canvas_node_id: string | null;
   canvas_receipt_present?: boolean;
   canvas_delivery_delivered?: boolean | null;
@@ -100,6 +101,50 @@ test("apply settles only provable effects, records audit fields and stays idempo
   assert.deepEqual([...remaining.keys()], [uuid(60), uuid(70), uuid(71)]);
 });
 
+test("有无沙箱编号的创建记录都保留，跨批次的回执和待核实用量不能抵消阻塞", async () => {
+  for (const sandbox_id of [null, "sb-2050"]) {
+    const [first, second, provision, usage] = agentRuns(4);
+    const { db, remaining } = fakeDb([
+      ...[first, second].map(row => ({ ...row, effect_kind: "gateway_model_request", usage_rows: 1 })),
+      { ...provision, effect_kind: "provision", sandbox_id },
+      { ...usage, effect_kind: "gateway_model_request", usage_rows: null, awaiting_usage: true },
+    ]);
+    for (const action of ["scan", "apply"] as const) {
+      const batch = await runEffectReconcile(db, { action, operation_id: "limited-2050", limit: 1 });
+      assert.equal(batch.ok, false);
+      assert.equal(batch.settlement_state, "scan_incomplete");
+      assert.equal(batch.applied, action === "scan" ? 0 : 1);
+      assert.equal(batch.summary.auto_count, 1);
+      assert.equal(batch.usage_awaiting_verification_count, 0);
+    }
+    for (const action of ["scan", "apply"] as const) {
+      const batch = await runEffectReconcile(db, { action, operation_id: "full-2050" });
+      assert.equal(batch.ok, false);
+      assert.equal(batch.settlement_state, "blocked_undecided");
+      assert.equal(batch.blocking_undecided_count, 1);
+      assert.equal(batch.usage_awaiting_verification_count, 1);
+      assert.deepEqual(batch.summary.undecided[0], {
+        effect_id: provision.id, effect_kind: "provision",
+        missing: [sandbox_id ? "exact_host_destroy_receipt" : "host_provision_terminal_receipt"],
+      });
+    }
+    assert.deepEqual([...remaining.keys()], [provision.id, usage.id]);
+  }
+});
+
+test("恰好一批可结清的记录在扫描时待执行，写入后才报告清空", async () => {
+  const { db } = fakeDb([{ ...agentRuns(1)[0], effect_kind: "gateway_model_request", usage_rows: 1 }]);
+  const request = { operation_id: "one-batch", limit: 1 };
+  const scan = await runEffectReconcile(db, { ...request, action: "scan" });
+  assert.equal(scan.ok, true);
+  assert.equal(scan.backlog_clear, false);
+  assert.equal(scan.settlement_state, "pending_apply");
+  const applied = await runEffectReconcile(db, { ...request, action: "apply" });
+  assert.equal(applied.applied, 1);
+  assert.equal(applied.backlog_clear, true);
+  assert.equal(applied.settlement_state, "all_settled");
+});
+
 test("invalid requests are refused before any statement runs", async () => {
   const { db, statements } = fakeDb(agentRuns(1));
   await assert.rejects(runEffectReconcile(db, { action: "apply" } as never), /INVALID_RECONCILE_OPERATION_ID/u);
@@ -115,7 +160,7 @@ test("a scan never touches rows outside the unknown/effect_pending window", asyn
   await scanUnknownEffects(db, 10);
   assert.equal(statements.length, 1, "a scan issues exactly one statement");
   assert.match(statements[0], /WHERE e\.status IN \('unknown', 'effect_pending'\)/u);
-  assert.match(statements[0], /LIMIT 10/u);
+  assert.match(statements[0], /LIMIT 11$/u, "额外一条只用于判断是否还有下一批");
   assert.doesNotMatch(statements[0], /UPDATE|DELETE|INSERT/u, "scan must stay read-only");
 });
 
@@ -203,6 +248,7 @@ test("an effect on a still-active attempt is left to the kernel", async () => {
 test("#1624 reconcileCanvasEffects 只结算可证据证明的非活跃兄弟效果，绝不改写 undecided 或 replay_policy", async () => {
   const statements: string[] = [];
   const usageId = uuid(103);
+  const unboundId = uuid(104);
   const provId = "b3f5c1a2-0000-4000-8000-000000000101";
   const agentRunId = "b3f5c1a2-0000-4000-8000-000000000102";
   const db = Object.assign(async () => [], {
@@ -212,6 +258,9 @@ test("#1624 reconcileCanvasEffects 只结算可证据证明的非活跃兄弟效
         return [
           {
             id: usageId, effect_kind: "gateway_model_request", usage_rows: 1,
+          },
+          {
+            id: unboundId, effect_kind: "provision", sandbox_id: null, usage_rows: 0,
           },
           {
             id: provId,
@@ -249,11 +298,12 @@ test("#1624 reconcileCanvasEffects 只结算可证据证明的非活跃兄弟效
     "human-continuation:req-1624",
   );
   assert.equal(result.applied, 1);
-  assert.equal(result.remaining, 2);
+  assert.equal(result.remaining, 3);
   assert.deepEqual(result.remainingKinds, ["agent_run", "provision"]);
   const updateSql = statements.find((stmt) => stmt.includes("UPDATE job_attempt_effects")) ?? "";
   assert.match(updateSql, new RegExp(usageId));
   assert.doesNotMatch(updateSql, new RegExp(provId));
+  assert.doesNotMatch(updateSql, new RegExp(unboundId));
   assert.doesNotMatch(updateSql, new RegExp(agentRunId));
   assert.match(updateSql, /"reconciled_by":"human-continuation-reconcile"/);
   assert.doesNotMatch(updateSql, /replay_policy\s*=/);

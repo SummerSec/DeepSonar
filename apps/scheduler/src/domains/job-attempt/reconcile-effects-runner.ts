@@ -120,7 +120,7 @@ const toEvidence = (row: EvidenceRow): EffectEvidence => ({
   canvasDeliveryDelivered: row.canvas_delivery_delivered === null || row.canvas_delivery_delivered === undefined ? null : row.canvas_delivery_delivered === true,
 });
 
-export type ReconcileSettlementState = "all_settled" | "unblocked_awaiting_usage" | "blocked_undecided";
+export type ReconcileSettlementState = "all_settled" | "unblocked_awaiting_usage" | "blocked_undecided" | "scan_incomplete" | "pending_apply";
 
 export interface ReconcileResult {
   readonly ok: boolean;
@@ -140,11 +140,6 @@ export interface UnsettledEffectCounts {
   readonly usage_awaiting_verification: number;
 }
 
-function resolveSettlementState(blockingUndecided: number, awaitingUsage: number): ReconcileSettlementState {
-  if (blockingUndecided > 0) return "blocked_undecided";
-  return awaitingUsage > 0 ? "unblocked_awaiting_usage" : "all_settled";
-}
-
 /**
  * Classify the current unknown/effect_pending backlog.
  *
@@ -154,11 +149,40 @@ function resolveSettlementState(blockingUndecided: number, awaitingUsage: number
 export async function scanUnknownEffects(db: MigrationConnection, limit = DEFAULT_RECONCILE_LIMIT) {
   // SAFETY: the projection above fixes every column name and type; postgres returns
   // exactly one row object per unknown effect, and toEvidence() re-validates each field.
-  const rows = (await db.unsafe(EVIDENCE_QUERY(limit))) as (EvidenceRow & { awaiting_usage: boolean })[];
-  const effects = rows.map(toEvidence);
-  // 只扣除同批次且仍未决的用量，防止批次外记录抵消未知创建结果。
-  const awaitingUsage = rows.filter(row => row.awaiting_usage && Number(row.usage_rows) === 0).length;
-  return { effects, summary: summarizeEvidence(effects), awaitingUsage };
+  const rows = (await db.unsafe(EVIDENCE_QUERY(limit + 1))) as (EvidenceRow & { awaiting_usage: boolean })[];
+  // 待核实用量排在最后。只多看一条判断后面是否还可能有阻塞项，不把它纳入本批结算。
+  const next = rows[limit];
+  const batch = rows.slice(0, limit);
+  const effects = batch.map(toEvidence);
+  const summary = summarizeEvidence(effects);
+  // 只从分类后仍未决的同一条网关请求扣除待核实用量。
+  const awaitingIds = new Set(batch.filter(row => row.awaiting_usage).map(row => row.id));
+  const awaitingUsage = summary.undecided.filter(row => row.effect_kind === "gateway_model_request" && awaitingIds.has(row.effect_id)).length;
+  return { effects, summary, awaitingUsage, incomplete: next !== undefined && !next.awaiting_usage };
+}
+
+function reconcileResult(
+  action: ReconcileAction,
+  applied: number,
+  { summary, awaitingUsage, incomplete }: Awaited<ReturnType<typeof scanUnknownEffects>>,
+): ReconcileResult {
+  const blockingUndecided = summary.undecided_count - awaitingUsage;
+  let state: ReconcileSettlementState = "all_settled";
+  if (blockingUndecided > 0) state = "blocked_undecided";
+  else if (incomplete) state = "scan_incomplete";
+  else if (summary.auto_count > 0) state = "pending_apply";
+  else if (awaitingUsage > 0) state = "unblocked_awaiting_usage";
+  return {
+    ok: state === "all_settled" || state === "unblocked_awaiting_usage" || (action === "scan" && state === "pending_apply"),
+    action,
+    applied,
+    remaining_unknown: summary.unknown_total,
+    usage_awaiting_verification_count: awaitingUsage,
+    blocking_undecided_count: blockingUndecided,
+    backlog_clear: summary.unknown_total === 0,
+    settlement_state: state,
+    summary,
+  };
 }
 
 /**
@@ -340,24 +364,11 @@ export async function runEffectReconcile(db: MigrationConnection, input: Reconci
   const limit = input.limit ?? DEFAULT_RECONCILE_LIMIT;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > DEFAULT_RECONCILE_LIMIT) throw new Error("INVALID_RECONCILE_LIMIT");
 
-  const { effects, summary, awaitingUsage } = await scanUnknownEffects(db, limit);
-  if (input.action === "scan") {
-    const blockingUndecided = Math.max(0, summary.undecided_count - awaitingUsage);
-    return {
-      ok: blockingUndecided === 0,
-      action: "scan",
-      applied: 0,
-      remaining_unknown: summary.unknown_total,
-      usage_awaiting_verification_count: awaitingUsage,
-      blocking_undecided_count: blockingUndecided,
-      backlog_clear: summary.undecided_count === 0,
-      settlement_state: resolveSettlementState(blockingUndecided, awaitingUsage),
-      summary,
-    };
-  }
+  const batch = await scanUnknownEffects(db, limit);
+  if (input.action === "scan") return reconcileResult("scan", 0, batch);
 
   const groups = new Map<string, { ids: string[]; classification: Extract<EffectClassification, { decision: "auto" }> }>();
-  for (const effect of effects) {
+  for (const effect of batch.effects) {
     const classification = classifyEffect(effect);
     if (classification.decision !== "auto") continue;
     const key = JSON.stringify(classification.settlement);
@@ -384,17 +395,5 @@ export async function runEffectReconcile(db: MigrationConnection, input: Reconci
     applied += rows.length;
   }
 
-  const remaining = await scanUnknownEffects(db, limit);
-  const blockingUndecided = Math.max(0, remaining.summary.undecided_count - remaining.awaitingUsage);
-  return {
-    ok: blockingUndecided === 0,
-    action: "apply",
-    applied,
-    remaining_unknown: remaining.summary.unknown_total,
-    usage_awaiting_verification_count: remaining.awaitingUsage,
-    blocking_undecided_count: blockingUndecided,
-    backlog_clear: remaining.summary.undecided_count === 0,
-    settlement_state: resolveSettlementState(blockingUndecided, remaining.awaitingUsage),
-    summary: remaining.summary,
-  };
+  return reconcileResult("apply", applied, await scanUnknownEffects(db, limit));
 }

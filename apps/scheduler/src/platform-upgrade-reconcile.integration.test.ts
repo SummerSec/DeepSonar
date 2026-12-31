@@ -131,6 +131,37 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       }
     });
 
+    await t.test("#2050 限量对账不会把后续批次的未知创建报告为全部结清", async () => {
+      for (const limit of [1, 3]) {
+        await reset();
+        const canvas = `batch-${randomUUID()}`;
+        await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'批次对账')`;
+        for (let i = 0; i < 2; i++) {
+          const { job, attempt } = await fixture("canvas_delivery", "unknown", false);
+          const node = randomUUID();
+          await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,verification_status) VALUES(${node},${canvas},'fact','事实','unverified')`;
+          await db`INSERT INTO canvas_broadcasts(id,canvas_id,source_job_id,source_node_id,target_job_id,attempt_id,effect_id,source_node_type,delivery_status,delivered_at,payload_sha256)
+            VALUES(${randomUUID()},${canvas},${job},${node},${job},${attempt},'fixture-effect','fact','injected',now(),repeat('a',64))`;
+        }
+        const provision = await fixture("provision", "unknown", false);
+        const before = await effect(provision.id);
+        for (const action of ["scan", "apply"]) {
+          const result = cli({ action, operation_id: "limited-2050", limit });
+          assert.equal(result.ok, false);
+          assert.equal(result.backlog_clear, false);
+          assert.equal(result.settlement_state, limit === 1 ? "scan_incomplete" : "blocked_undecided");
+          assert.equal(result.applied, action === "scan" ? 0 : Math.min(2, limit));
+          assert.ok(result.summary.unknown_total <= limit);
+          assert.deepEqual(await effect(provision.id), before);
+        }
+        const final = cli({ action: "apply", operation_id: "remaining-2050", limit });
+        assert.equal(final.applied, limit === 1 ? 1 : 0);
+        assert.equal(final.settlement_state, "blocked_undecided");
+        assert.equal(final.summary.undecided[0]?.effect_id, provision.id);
+        assert.deepEqual(await effect(provision.id), before);
+      }
+    });
+
     await t.test("中断、单 Job 对账和全局对账只采用当前作用域内的已结算用量", async () => {
       const foreignProject = randomUUID();
       await db`INSERT INTO projects(id,name) VALUES(${foreignProject},'foreign usage fixture')`;
@@ -540,6 +571,12 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
           const [led] = await db`SELECT settlement_status FROM job_usage_ledger WHERE id=${item.ledgerId}`;
           assert.equal(led.settlement_status, "unknown");
         }
+
+        // 只有待核实用量时，限量扫描仍允许继续，但不能报告全部结清。
+        const limited = await runEffectReconcile(migration, { action: "scan", operation_id: "usage-2050", limit: 1 });
+        assert.equal(limited.ok, true);
+        assert.equal(limited.backlog_clear, false);
+        assert.equal(limited.settlement_state, "unblocked_awaiting_usage");
 
         // #2050 只扫一条时，批次外待核实的用量不能抵消未知创建结果。
         const provision = await fixture("provision", "unknown", false);
