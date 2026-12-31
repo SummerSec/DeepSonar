@@ -4,7 +4,7 @@ import {durableRename} from './platform-upgrade-filesystem.mjs';
 import {resolve, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHash, randomBytes} from 'node:crypto';
-import {hostAdapter, platformValues} from './platform-upgrade-host.mjs';
+import {hostAdapter, platformValues, resolveEngineIdentity} from './platform-upgrade-host.mjs';
 import {
   assertDrained,
   buildPlatformClaimsSnapshotSql,
@@ -416,9 +416,7 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
     readJournal: () => readPrivateJson(resolve(recovery, 'maintenance.json')),
     writeJournal: async state => {await mkdir(recovery, {recursive: true, mode: 0o700}); await chmod(recovery, 0o700); await durablePrivateWrite(resolve(recovery, 'maintenance.json'), JSON.stringify(state));},
     async deploymentBinding() {
-      const context = commandEnv.DOCKER_CONTEXT || (commandEnv.DOCKER_HOST ? null : run(['context', 'show']).toString().trim());
-      const endpoint = context ? JSON.parse(run(['context', 'inspect', context, '--format', '{{json .Endpoints.docker.Host}}']).toString()) : commandEnv.DOCKER_HOST;
-      if (!endpoint) throw new Error('Docker endpoint identity unavailable');
+      const {context, endpoint} = resolveEngineIdentity({commandEnv, run});
       const mounts = JSON.parse(run(['inspect', '--format', '{{json .Mounts}}', transport.pgContainer()]).toString());
       const postgresStorage = mounts.filter(mount => mount.Destination === '/var/lib/postgresql/data').map(mount => ({type: mount.Type, name: mount.Name, source: mount.Source, destination: mount.Destination}));
       if (postgresStorage.length !== 1) throw new Error('PostgreSQL durable storage binding unavailable');

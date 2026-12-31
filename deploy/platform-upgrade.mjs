@@ -136,7 +136,7 @@ export async function streamVerifiedBackupFile(filePath, { expectedHash, sink = 
     const onSinkCloseOrError = error => {
       if (settled) return;
       const code = error?.code;
-      const earlyClose = allowSinkEarlyClose && (!error || code === 'EPIPE' || code === 'EOF' || code === 'ERR_STREAM_DESTROYED' || code === 'ECONNRESET');
+      const earlyClose = allowSinkEarlyClose && (!error || code === 'EPIPE');
       if (earlyClose) {
         if (sinkEnding) {
           finishEndingSink();
@@ -147,7 +147,7 @@ export async function streamVerifiedBackupFile(filePath, { expectedHash, sink = 
         gunzip.resume();
         return;
       }
-      fail(error ?? new Error('backup consumer stream closed unexpectedly'));
+      fail(error ?? Object.assign(new Error('backup consumer stream closed unexpectedly'), {code: 'ERR_STREAM_PREMATURE_CLOSE'}));
     };
 
     if (sink) {
