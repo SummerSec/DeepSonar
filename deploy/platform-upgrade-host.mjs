@@ -32,24 +32,21 @@ const services = [...PLATFORM_IMAGE_KEYS];
 const keys = Object.fromEntries(services.map(service => [service, platformImageKey(service)]));
 const maxBuffer = 512 * 1024 * 1024;
 
-/**
- * Bind an upgrade to a real engine identity (#845). podman/buildah has no
- * `docker context` subcommand, so fall back to the engine's own id/host name from
- * `docker info`. A placeholder identity is never acceptable: the value guards
- * check/apply/rollback against operating on a different deployment.
- */
+// 升级检查、执行与回滚必须指向同一引擎。已选定的上下文解析失败时，禁止改用其他目标。
 export function resolveEngineIdentity({commandEnv = process.env, run}) {
-  if (commandEnv.DOCKER_CONTEXT) {
-    const endpoint = run(['context', 'inspect', commandEnv.DOCKER_CONTEXT, '--format', '{{json .Endpoints.docker.Host}}']).toString();
-    return {context: commandEnv.DOCKER_CONTEXT, endpoint: JSON.parse(endpoint)};
+  let context = commandEnv.DOCKER_CONTEXT;
+  if (!context && commandEnv.DOCKER_HOST) return {context: null, endpoint: commandEnv.DOCKER_HOST};
+  if (!context) {
+    try {
+      context = run(['context', 'show']).toString().trim();
+    } catch {
+      // Podman 没有 context 子命令，改用引擎自身报告的实例信息。
+    }
   }
-  if (commandEnv.DOCKER_HOST) return {context: null, endpoint: commandEnv.DOCKER_HOST};
-  try {
-    const context = run(['context', 'show']).toString().trim();
+  if (context) {
     const endpoint = JSON.parse(run(['context', 'inspect', context, '--format', '{{json .Endpoints.docker.Host}}']).toString());
-    if (context && endpoint) return {context, endpoint};
-  } catch {
-    // Engine without context support (podman alias): fall through to docker info.
+    if (typeof endpoint !== 'string' || !endpoint.trim()) throw new Error('Docker endpoint identity unavailable');
+    return {context, endpoint};
   }
   let info;
   try {
@@ -58,8 +55,16 @@ export function resolveEngineIdentity({commandEnv = process.env, run}) {
     info = null;
   }
   const identifier = value => typeof value === 'string' ? value.trim() : '';
-  const id = identifier(info?.ID) || identifier(info?.host?.id);
-  const name = identifier(info?.Name) || identifier(info?.host?.hostname);
+  if (info?.host || info?.store) {
+    const hostname = identifier(info.host?.hostname);
+    const graphRoot = identifier(info.store?.graphRoot);
+    const socket = identifier(info.host?.remoteSocket?.path) || identifier(info.remoteSocket?.path);
+    if (!hostname || (!graphRoot && !socket)) throw new Error('cannot identify the Docker deployment target: 缺少 Podman 主机名或实例路径');
+    // 同机不同用户可共用主机名。只记录稳定字段，不让套接字在线状态影响绑定。
+    const instance = JSON.stringify([hostname, graphRoot, socket, info.host.security?.rootless]);
+    return {context: null, endpoint: `engine://podman:${createHash('sha256').update(instance).digest('hex')}`};
+  }
+  const id = identifier(info?.ID), name = identifier(info?.Name);
   if (!id && !name) {
     throw new Error('cannot identify the Docker deployment target: no --context/DOCKER_HOST, and `docker info` reported neither an engine id nor a host name');
   }
@@ -214,13 +219,8 @@ export function hostAdapter(options = {}) {
     return allowedStatuses.length > 1 ? {stdout: output.stdout, status: output.status} : output.stdout;
   });
   let boundTarget;
-  // #845: podman/buildah has no `docker context` subcommand. Bind the target to a
-  // real engine identity instead of a placeholder: context+endpoint on the Docker
-  // CLI, DOCKER_HOST when set, otherwise the engine's own id/host name from
-  // `docker info`. Identity must stay comparable across check/apply/rollback.
-  const engineIdentity = () => resolveEngineIdentity({commandEnv, run});
   const deploymentTarget = () => {
-    const {context, endpoint} = engineIdentity();
+    const {context, endpoint} = resolveEngineIdentity({commandEnv, run});
     if (!endpoint) throw new Error('cannot identify Docker deployment target');
     // Hash the endpoint/context identity: never persist URLs that might contain credentials.
     const dockerIdentity = createHash('sha256').update(JSON.stringify({context, endpoint})).digest('hex');

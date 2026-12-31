@@ -270,7 +270,7 @@ test('sameCompletedDeploymentBinding allows Compose/inventory evolution while pi
   assert.equal(sameCompletedDeploymentBinding(base, []), false);
 });
 
-async function completedArchivalFixture(t, {status, pgVolume = 'deepsonar_pgdata', rollbackComment = true} = {}) {
+async function completedArchivalFixture(t, {status, pgVolume = 'deepsonar_pgdata', rollbackComment = true, podmanInfo} = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'maintenance-completed-binding-'));
   t.after(() => rm(directory, {recursive: true, force: true}));
   const composeFile = 'docker-compose.prod.yml';
@@ -297,6 +297,8 @@ async function completedArchivalFixture(t, {status, pgVolume = 'deepsonar_pgdata
   const calls = [];
   const run = (args, input) => {
     calls.push(args);
+    if (podmanInfo && args[0] === 'context') throw new Error('不支持上下文');
+    if (podmanInfo && args[0] === 'info') return Buffer.from(JSON.stringify(podmanInfo));
     if (args[0] === 'context' && args[1] === 'show') return Buffer.from('default\n');
     if (args[0] === 'context' && args[1] === 'inspect') return Buffer.from(JSON.stringify('unix:///var/run/docker.sock'));
     if (args.includes('up')) throw new Error('unexpected compose up during completed journal archival');
@@ -407,6 +409,27 @@ async function completedArchivalFixture(t, {status, pgVolume = 'deepsonar_pgdata
     setRollbackComment: value => {hasRollbackComment = value;},
   };
 }
+
+test('维护入口在没有 Docker 上下文时绑定 Podman 实例，切换实例后不能复用升级记录', async t => {
+  for (const key of ['DOCKER_HOST', 'DOCKER_CONTEXT']) {
+    const previous = process.env[key];
+    delete process.env[key];
+    t.after(() => {if (previous !== undefined) process.env[key] = previous;});
+  }
+  const podmanInfo = {host: {hostname: 's66', security: {rootless: true}}, store: {graphRoot: '/home/test/.local/share/containers/storage'}};
+  const f = await completedArchivalFixture(t, {status: 'complete', podmanInfo});
+  const binding = await maintenanceHostAdapter(f.baseOptions).deploymentBinding();
+  assert.deepEqual(binding, f.state.binding);
+  assert.match(binding.dockerIdentity, /^[0-9a-f]{64}$/u);
+  const options = {...f.baseOptions, version: 'v2.0.0', releaseProvider: async () => {throw new Error('已进入版本检查');}};
+  const original = podmanInfo.store.graphRoot;
+  podmanInfo.store.graphRoot = '/data/other';
+  await assert.rejects(runHostMaintenance('apply', options), /completed deployment binding mismatch/);
+  await access(f.journalPath);
+  podmanInfo.store.graphRoot = original;
+  await assert.rejects(runHostMaintenance('apply', options), /已进入版本检查/);
+  await access(f.archivedPath);
+});
 
 for (const status of ['complete', 'rollback_resumed']) {
   test(`apply archives prior ${status} journal after target Compose file updates without running compose up`, async t => {

@@ -746,22 +746,48 @@ test('engine identity uses context, DOCKER_HOST, or the engine id in that order'
     {context: 'remote', endpoint: 'tcp://10.0.0.5:2376'});
 });
 
-test('a podman-style engine without context support binds to its own identity', () => {
-  const podman = (info) => args => {
+test('已选择的上下文无法识别端点时禁止改用其他引擎', () => {
+  for (const commandEnv of [{}, {DOCKER_CONTEXT: 'remote', DOCKER_HOST: 'unix:///var/run/docker.sock'}]) {
+    assert.throws(() => resolveEngineIdentity({commandEnv, run: args => {
+      assert.equal(args[0], 'context');
+      return Buffer.from(args[1] === 'show' ? 'remote' : '"  "');
+    }}), /endpoint identity unavailable/u);
+  }
+});
+
+test('没有上下文的 Docker 引擎按自身标识绑定', () => {
+  const withoutContext = (info) => args => {
     if (args[0] === 'context') throw Object.assign(new Error('unrecognized command `docker context show`'), {status: 125});
     if (args[0] === 'info') return Buffer.from(JSON.stringify(info));
     return Buffer.alloc(0);
   };
-  assert.deepEqual(resolveEngineIdentity({commandEnv: {}, run: podman({ID: 'e1b2', Name: 's66'})}), {context: null, endpoint: 'engine://e1b2'});
-  assert.deepEqual(resolveEngineIdentity({commandEnv: {}, run: podman({host: {id: ' e1b2 ', hostname: 's66'}})}), {context: null, endpoint: 'engine://e1b2'});
-  assert.deepEqual(resolveEngineIdentity({commandEnv: {}, run: podman({host: {hostname: ' s66 '}})}), {context: null, endpoint: 'engine://name:s66'});
-  assert.throws(() => resolveEngineIdentity({commandEnv: {}, run: podman({host: {id: 123, hostname: '  '}})}), /cannot identify/u);
-  assert.deepEqual(resolveEngineIdentity({commandEnv: {}, run: podman({ID: '', Name: 's66'})}), {context: null, endpoint: 'engine://name:s66'});
+  assert.deepEqual(resolveEngineIdentity({commandEnv: {}, run: withoutContext({ID: 'e1b2', Name: 's66'})}), {context: null, endpoint: 'engine://e1b2'});
+  assert.deepEqual(resolveEngineIdentity({commandEnv: {}, run: withoutContext({ID: '', Name: 's66'})}), {context: null, endpoint: 'engine://name:s66'});
   assert.notDeepEqual(
-    resolveEngineIdentity({commandEnv: {}, run: podman({ID: 'e1b2'})}),
-    resolveEngineIdentity({commandEnv: {}, run: podman({ID: 'f9c3'})}),
+    resolveEngineIdentity({commandEnv: {}, run: withoutContext({ID: 'e1b2'})}),
+    resolveEngineIdentity({commandEnv: {}, run: withoutContext({ID: 'f9c3'})}),
     'identity must stay comparable across check/apply/rollback',
   );
+});
+
+test('Podman 按主机和存储实例绑定，拒绝只有主机名的目标', () => {
+  const identity = info => resolveEngineIdentity({commandEnv: {}, run: args => {
+    if (args[0] === 'context') throw new Error('不支持上下文');
+    assert.deepEqual(args, ['info', '--format', '{{json .}}']);
+    return Buffer.from(JSON.stringify(info));
+  }});
+  const host = {hostname: 's66', security: {rootless: true}, remoteSocket: {path: '/run/user/1001/podman/podman.sock', exists: true}};
+  const store = {graphRoot: '/home/test/.local/share/containers/storage'};
+  const instance = identity({host, store});
+  assert.equal(instance.context, null);
+  assert.match(instance.endpoint, /^engine:\/\/podman:[0-9a-f]{64}$/u);
+  assert.deepEqual(instance, identity({host: {...host, remoteSocket: {...host.remoteSocket, exists: false}}, store}));
+  assert.notDeepEqual(instance, identity({host, store: {graphRoot: '/data/storage'}}));
+  assert.notDeepEqual(instance, identity({host: {...host, security: {rootless: false}}, store}));
+  assert.notDeepEqual(instance, identity({host: {...host, hostname: 's67'}, store}));
+  assert.notDeepEqual(identity({host}), identity({host: {...host, remoteSocket: {path: '/run/user/1002/podman/podman.sock'}}}));
+  assert.throws(() => identity({host: {hostname: 's66', security: {rootless: true}}, Name: 's66'}), /cannot identify/u);
+  assert.throws(() => identity({host: {hostname: '  '}, store}), /cannot identify/u);
 });
 
 test('an engine with no identity at all fails closed instead of inventing one', () => {
