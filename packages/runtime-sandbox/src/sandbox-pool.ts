@@ -404,7 +404,7 @@ export class CleanSandboxPool {
         continue;
       }
 
-      const healthy = await this.probeHealthy(head.session);
+      const healthy = await this.probeHealthy(head.session, input);
       if (!healthy) {
         this.onEvent?.("evict");
         void this.destroyProtectedSession(head.session);
@@ -689,8 +689,9 @@ export class CleanSandboxPool {
     return task;
   }
 
-  private async probeHealthy(session: OpenSandboxSession): Promise<boolean> {
+  private async probeHealthy(session: OpenSandboxSession, input: ProvisionInput): Promise<boolean> {
     try {
+      if (this.client.canReuse && !await this.client.canReuse(session, mapOpenSandboxCreateInput(input))) return false;
       const state = await session.getState();
       if (!/^running$/i.test(state)) return false;
       const probe = await session.run("true", { timeoutMs: LIVENESS_PROBE_TIMEOUT_MS });

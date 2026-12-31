@@ -154,6 +154,8 @@ export interface OpenSandboxRunOptions {
 
 export interface OpenSandboxSession {
   id: string;
+  /** 仅由 Worker 平面设置；远端使用预绑定网关，不得操作本机 Docker。 */
+  remoteGatewayIp?: string;
   run(command: string, options?: OpenSandboxRunOptions): Promise<{
     exitCode: number;
     stdout: string;
@@ -179,6 +181,7 @@ export interface OpenSandboxClient {
   /** True only when create() guarantees invoking input.onBeforeOutboundCreate before any outbound create call. */
   readonly managesOutboundCreateFence?: boolean;
   create(input: OpenSandboxCreateInput): Promise<OpenSandboxSession>;
+  canReuse?(session: OpenSandboxSession, input: OpenSandboxCreateInput): Promise<boolean>;
   connect(id: string): Promise<OpenSandboxSession | undefined>;
   list(filter?: { jobId?: string; attemptId?: string }): Promise<RuntimeResource[]>;
   destroy?(id: string): Promise<void>;
@@ -734,6 +737,24 @@ export async function ensureSharedAssetsParentWritable(
   }
 }
 
+/** 从来宾用户验证固定代理名只解析到获准地址，并确认代理可达；不向探针传入令牌。 */
+async function verifyRemoteGateway(session: OpenSandboxSession, expectedIp: string): Promise<void> {
+  const script = `
+    const host = "${DEEPSONAR_GATEWAY_PROXY_HOST}";
+    (async () => {
+      const ips = await require("node:dns").promises.lookup(host, { all: true });
+      const response = await fetch("http://" + host + ":3100/_deepsonar_health", {
+        redirect: "error", signal: AbortSignal.timeout(3000)
+      });
+      if (response.status !== 200 || await response.text() !== "ok") process.exit(1);
+      process.stdout.write([...new Set(ips.map(entry => entry.address))].join(","));
+    })().catch(() => process.exit(1));`;
+  const result = await session.run(`node -e ${shellQuote(script)}`, { timeoutMs: 5_000, idempotent: true });
+  if (result.exitCode !== 0 || result.stdout.trim() !== expectedIp) {
+    throw new GatewayHostsBindError("远端沙箱无法确认已授权的网关地址或健康状态");
+  }
+}
+
 export type OpenSandboxGatewayBinder = (input: {
   sandboxId: string;
   upstreamUrl: string;
@@ -1180,7 +1201,10 @@ export class OpenSandboxRunner implements SandboxRunner {
         }
       }
       let gatewayBind: { hostname: string; ip: string } | undefined;
-      if ((input.network === "restricted" || input.network === "egress") && this.gateway && input.gatewayUpstreamUrl) {
+      if (live.remoteGatewayIp) {
+        stage = "gateway";
+        await verifyRemoteGateway(live, live.remoteGatewayIp);
+      } else if ((input.network === "restricted" || input.network === "egress") && this.gateway && input.gatewayUpstreamUrl) {
         stage = "gateway";
         gatewayBind = await bindGatewayHostnameAsRoot(live, host, {
           bind: () => this.gateway!.bind({

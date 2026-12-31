@@ -154,6 +154,7 @@ services:
       # the Unix socket on the gateway_upstream volume (#685), never via DNS. The URL
       # host below is only the Host header / path prefix; it is not resolved.
       DEEPSONAR_GATEWAY_SANDBOX_URL: ${DEEPSONAR_GATEWAY_SANDBOX_URL:-http://deepsonar-gateway-proxy:3100/gateway}
+      DEEPSONAR_WORKER_GATEWAYS: ${DEEPSONAR_WORKER_GATEWAYS:-}
       DEEPSONAR_GATEWAY_PROXY_UPSTREAM_URL: ${DEEPSONAR_GATEWAY_PROXY_UPSTREAM_URL:-http://scheduler:3100/gateway}
       DEEPSONAR_GATEWAY_UPSTREAM_SOCKET_VOLUME: ${DEEPSONAR_GATEWAY_UPSTREAM_SOCKET_VOLUME:-deepsonar-gateway-upstream}
       DEEPSONAR_GATEWAY_UPSTREAM_SOCKET_DIR: /run/deepsonar-gateway
