@@ -1082,3 +1082,158 @@ test("#2084 核心统计加载期间预展开平台接口明细后，core 就绪
   assert.equal(detailsCalls2, 2);
   assert.match(dom.window.document.body.textContent ?? "", /当前范围暂无平台接口调用记录/u);
 });
+
+test("#2084 同批渲染切换项目或刷新统计时，旧 core 响应不得触发折叠后的明细请求且 StrictMode 下仅请求一次", async (context) => {
+  const { dom, root, flush } = await withDom(context);
+  const { StrictMode } = await import("react");
+  const { SkillObservabilityPanel } = await import("./SkillObservabilityPanel");
+
+  const deferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => { resolve = res; });
+    return { promise, resolve };
+  };
+
+  const projectA = BASE_SUMMARY.project_id;
+  const projectB = "00000000-0000-4000-8000-000000000002";
+
+  // 1) 项目 A core 放行后同一 act 内切换至项目 B -> 折叠且明细调用 0 次
+  const coreA1 = deferred<SkillObservabilitySummary>();
+  const coreB1 = deferred<SkillObservabilitySummary>();
+  let detailsCallsSwitch = 0;
+  const makeLoadDetails = (counter: () => void) => async (pid: string | null) => {
+    counter();
+    return {
+      scope: "project" as const,
+      project_id: pid ?? projectA,
+      sampling_snapshot_at: "2026-12-28T08:00:00.000Z",
+      filters: BASE_SUMMARY.filters,
+      loaded_sections: { core: false, skill_items: false, platform_api: true },
+      platform_api_summary: [],
+      data_notes: [],
+    };
+  };
+  const renderSwitch = (projectId: string) =>
+    createElement(
+      StrictMode,
+      null,
+      createElement(SkillObservabilityPanel, {
+        projectId,
+        loadFn: async (pid) => (pid === projectA ? coreA1.promise : coreB1.promise),
+        loadDetailsFn: makeLoadDetails(() => { detailsCallsSwitch += 1; }),
+      }),
+    );
+
+  await act(async () => { root.render(renderSwitch(projectA)); });
+  const toggleSwitch = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleSwitch);
+  await act(async () => { toggleSwitch.click(); });
+  assert.equal(toggleSwitch.getAttribute("aria-expanded"), "true");
+
+  await act(async () => {
+    coreA1.resolve({
+      ...BASE_SUMMARY,
+      project_id: projectA,
+      loaded_sections: { core: true, skill_items: true, platform_api: false },
+      platform_api_summary: [],
+    });
+    await Promise.resolve();
+    root.render(renderSwitch(projectB));
+  });
+  await act(async () => {
+    coreB1.resolve({
+      ...BASE_SUMMARY,
+      project_id: projectB,
+      loaded_sections: { core: true, skill_items: true, platform_api: false },
+      platform_api_summary: [],
+    });
+  });
+  await flush();
+  assert.equal(
+    dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle")?.getAttribute("aria-expanded"),
+    "false",
+  );
+  assert.equal(detailsCallsSwitch, 0, "同批切换项目至 B 后，折叠状态不得发出明细请求");
+
+  // 2) 项目 A core 放行后同一 act 内递增 refreshKey -> 折叠且明细调用 0 次
+  const coreRefresh1 = deferred<SkillObservabilitySummary>();
+  const coreRefresh2 = deferred<SkillObservabilitySummary>();
+  let refreshCall = 0;
+  let detailsCallsRefresh = 0;
+  const renderRefresh = (refreshKey: number) =>
+    createElement(
+      StrictMode,
+      null,
+      createElement(SkillObservabilityPanel, {
+        key: "refresh-race",
+        projectId: projectA,
+        refreshKey,
+        loadFn: async () => {
+          refreshCall += 1;
+          return refreshCall === 1 ? coreRefresh1.promise : coreRefresh2.promise;
+        },
+        loadDetailsFn: makeLoadDetails(() => { detailsCallsRefresh += 1; }),
+      }),
+    );
+  await act(async () => { root.render(renderRefresh(0)); });
+  const toggleRefresh = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleRefresh);
+  await act(async () => { toggleRefresh.click(); });
+  assert.equal(toggleRefresh.getAttribute("aria-expanded"), "true");
+
+  await act(async () => {
+    coreRefresh1.resolve({
+      ...BASE_SUMMARY,
+      project_id: projectA,
+      loaded_sections: { core: true, skill_items: true, platform_api: false },
+      platform_api_summary: [],
+    });
+    await Promise.resolve();
+    root.render(renderRefresh(1));
+  });
+  await act(async () => {
+    coreRefresh2.resolve({
+      ...BASE_SUMMARY,
+      project_id: projectA,
+      loaded_sections: { core: true, skill_items: true, platform_api: false },
+      platform_api_summary: [],
+    });
+  });
+  await flush();
+  assert.equal(
+    dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle")?.getAttribute("aria-expanded"),
+    "false",
+  );
+  assert.equal(detailsCallsRefresh, 0, "同批递增 refreshKey 后，折叠状态不得发出明细请求");
+
+  // 3) StrictMode 下正常预展开仅发起一次明细请求
+  const coreStrict = deferred<SkillObservabilitySummary>();
+  let detailsCallsStrict = 0;
+  await act(async () => {
+    root.render(
+      createElement(
+        StrictMode,
+        null,
+        createElement(SkillObservabilityPanel, {
+          key: "strict-once",
+          projectId: projectA,
+          loadFn: async () => coreStrict.promise,
+          loadDetailsFn: makeLoadDetails(() => { detailsCallsStrict += 1; }),
+        }),
+      ),
+    );
+  });
+  const toggleStrict = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleStrict);
+  await act(async () => { toggleStrict.click(); });
+  await act(async () => {
+    coreStrict.resolve({
+      ...BASE_SUMMARY,
+      project_id: projectA,
+      loaded_sections: { core: true, skill_items: true, platform_api: false },
+      platform_api_summary: [],
+    });
+  });
+  await flush();
+  assert.equal(detailsCallsStrict, 1, "StrictMode 下预展开仅应发起一次明细请求");
+});
