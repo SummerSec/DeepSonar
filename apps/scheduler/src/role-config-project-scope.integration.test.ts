@@ -222,13 +222,26 @@ if (!testDatabaseUrl) {
       const ownPutView = JSON.parse(ownPut.payload);
       assert.equal(ownPutView.project_id, ownProjectId);
       assert.equal(ownPutView.runtime_image_key, null);
+      assert.deepEqual(ownPutView.dropped_fields, []);
+      assert.equal(ownPutView.upsert_warnings, undefined);
       const [legacyAfterClear] = await sql`
         SELECT runtime_image_key FROM role_configs WHERE id = ${ownRoleConfigId}`;
       assert.equal(legacyAfterClear.runtime_image_key, null);
       const projectUpdate = await inject("PUT", `/projects/${ownProjectId}/role-configs/${roleId}`, {
-        expected_version: ownPutView.version, instructions_markdown: "项目更新",
+        expected_version: ownPutView.version,
+        instructions_markdown: "项目更新",
+        allow_model_catalog_passthrough: true,
       });
       assert.equal(projectUpdate.statusCode, 200, projectUpdate.payload);
+      const projectUpdateBody = JSON.parse(projectUpdate.payload);
+      assert.deepEqual(projectUpdateBody.dropped_fields, [{
+        field: "allow_model_catalog_passthrough",
+        reason: "role_config_passthrough_retired_use_project_allowlist_or_env",
+      }]);
+      assert.equal(projectUpdateBody.upsert_warnings?.length, 1);
+      assert.equal(projectUpdateBody.upsert_warnings[0].field, "allow_model_catalog_passthrough");
+      assert.equal(projectUpdateBody.upsert_warnings[0].code, "ROLE_CONFIG_PASSTHROUGH_RETIRED");
+      assert.doesNotMatch(JSON.stringify(projectUpdateBody.upsert_warnings), /inherit_global|ROLE_CONFIG_MODEL_DROPPED_INHERIT_GLOBAL|project_managed/);
       const ownDelete = await inject("DELETE", `/projects/${ownProjectId}/role-configs/${roleId}`);
       assert.equal(ownDelete.statusCode, 200, ownDelete.payload);
       const staleProjectPut = await inject("PUT", `/projects/${ownProjectId}/role-configs/${roleId}`, {
@@ -324,6 +337,23 @@ if (!testDatabaseUrl) {
       assert.equal(rejectedCredentials.statusCode, 400, rejectedCredentials.payload);
       const unscopedPut = await inject("PUT", `/role-configs/global/${roleId}`, { agent_cli: "pi" }, adminHeaders);
       assert.equal(unscopedPut.statusCode, 200, unscopedPut.payload);
+      const unscopedPutBody = JSON.parse(unscopedPut.payload);
+      assert.deepEqual(unscopedPutBody.dropped_fields, []);
+      assert.equal(unscopedPutBody.upsert_warnings, undefined);
+      const globalPassthroughPut = await inject("PUT", `/role-configs/global/${roleId}`, {
+        agent_cli: "pi",
+        allow_model_catalog_passthrough: true,
+      }, adminHeaders);
+      assert.equal(globalPassthroughPut.statusCode, 200, globalPassthroughPut.payload);
+      const globalPassthroughBody = JSON.parse(globalPassthroughPut.payload);
+      assert.deepEqual(globalPassthroughBody.dropped_fields, [{
+        field: "allow_model_catalog_passthrough",
+        reason: "role_config_passthrough_retired_use_project_allowlist_or_env",
+      }]);
+      assert.equal(globalPassthroughBody.upsert_warnings?.length, 1);
+      assert.equal(globalPassthroughBody.upsert_warnings[0].field, "allow_model_catalog_passthrough");
+      assert.equal(globalPassthroughBody.upsert_warnings[0].code, "ROLE_CONFIG_PASSTHROUGH_RETIRED");
+      assert.doesNotMatch(JSON.stringify(globalPassthroughBody.upsert_warnings), /inherit_global|ROLE_CONFIG_MODEL_DROPPED_INHERIT_GLOBAL|project_managed/);
       // #1888: 使用内置角色 audit 校验基线分层、replace 非空校验、三态与并发确认/重置。
       const [builtinAuditCfg] = await sql`
         SELECT rc.id AS config_id, rc.role_id

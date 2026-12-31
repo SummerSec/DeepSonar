@@ -64,6 +64,35 @@ function rejectUnlessUuid(
   return true;
 }
 
+export function buildRoleConfigUpsertWarnings(input: {
+  dropped_fields: Array<{ field: string; reason: string }>;
+}): Array<{
+  category: "model_correctable";
+  code: string;
+  field: string;
+  message: string;
+}> {
+  return input.dropped_fields.map((entry) => {
+    if (
+      entry.field === "allow_model_catalog_passthrough"
+      && entry.reason === "role_config_passthrough_retired_use_project_allowlist_or_env"
+    ) {
+      return {
+        category: "model_correctable" as const,
+        code: "ROLE_CONFIG_PASSTHROUGH_RETIRED",
+        field: entry.field,
+        message: "allow_model_catalog_passthrough 已退役，RoleConfig 不会写入该字段；请改用项目白名单或平台 env 配置。",
+      };
+    }
+    return {
+      category: "model_correctable" as const,
+      code: "ROLE_CONFIG_FIELD_DROPPED",
+      field: entry.field,
+      message: `字段 ${entry.field} 未落库（原因：${entry.reason}）。`,
+    };
+  });
+}
+
 export function registerRoleConfigRoutes(app: FastifyInstance): void {
   // ---------- RoleConfig（§4.2：角色即配置；全局缺省 + 项目级覆盖） ----------
 
@@ -334,18 +363,6 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
     };
   }
 
-
-  function buildRoleConfigUpsertWarnings(input: {
-    dropped_fields: Array<{ field: string; reason: string }>;
-  }) {
-    if (input.dropped_fields.length === 0) return [];
-    return [{
-      category: "model_correctable" as const,
-      code: "ROLE_CONFIG_MODEL_DROPPED_INHERIT_GLOBAL",
-      field: "model",
-      message: "项目镜像策略 inherit_global（或非 project_managed）时 RoleConfig.model 不会落库",
-    }];
-  }
 
   async function auditRoleConfigPassthroughEnable(
     req: FastifyRequest,
