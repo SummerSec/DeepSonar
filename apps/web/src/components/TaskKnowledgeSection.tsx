@@ -26,15 +26,22 @@ function isAbortError(error: unknown): boolean {
   return Boolean(error && typeof error === "object" && (error as { name?: string }).name === "AbortError");
 }
 
+function isAccessLost(error: unknown): boolean {
+  return error instanceof Error && "status" in error && (error.status === 403 || error.status === 404);
+}
+
+function taskKnowledgeKey(row: TaskKnowledgeItem) {
+  return `${row.id}:${row.pinned_version_id}`;
+}
+
 function mergeTaskKnowledgeItems(
   current: readonly TaskKnowledgeItem[],
   incoming: readonly TaskKnowledgeItem[],
 ): TaskKnowledgeItem[] {
-  const keyOf = (row: TaskKnowledgeItem) => `${row.id}:${row.pinned_version_id}`;
-  const seen = new Set(current.map(keyOf));
+  const seen = new Set(current.map(taskKnowledgeKey));
   const merged = [...current];
   for (const row of incoming) {
-    const key = keyOf(row);
+    const key = taskKnowledgeKey(row);
     if (!seen.has(key)) {
       seen.add(key);
       merged.push(row);
@@ -52,8 +59,12 @@ function mergeTaskKnowledgeItems(
  */
 export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: string; canvasId: string }) {
   const { me } = useAuth();
-  const canRead = canAccessAnyScope(me, ["projects:read"]);
+  if (!canAccessAnyScope(me, ["projects:read"])) return null;
   const canWrite = canAccessAnyScope(me, ["projects:write"]) && me?.actor?.role !== "viewer";
+  return <TaskKnowledgeList key={`${projectId}:${canvasId}`} projectId={projectId} canvasId={canvasId} canWrite={canWrite} />;
+}
+
+function TaskKnowledgeList({ projectId, canvasId, canWrite }: { projectId: string; canvasId: string; canWrite: boolean }) {
 
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -78,11 +89,13 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
   }, [query]);
 
   const [selected, setSelected] = useState<TaskKnowledgeItem | null>(null);
+  const [searchIncomplete, setSearchIncomplete] = useState(false);
   const [pinnedVersion, setPinnedVersion] = useState<KnowledgeVersionDetail | null>(null);
   const [detail, setDetail] = useState<KnowledgeDetail | null>(null);
   const [activeVersion, setActiveVersion] = useState<KnowledgeVersionDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState<string | null>(null);
+  const [pinnedError, setPinnedError] = useState<string | null>(null);
+  const [currentError, setCurrentError] = useState<string | null>(null);
 
   const [editOpen, setEditOpen] = useState(false);
   const [editTitle, setEditTitle] = useState("");
@@ -112,7 +125,7 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
   const lastOpenedKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!canRead || !canvasId) return;
+    if (!canvasId) return;
     const controller = new AbortController();
     let active = true;
     loadMoreControllerRef.current?.abort();
@@ -120,6 +133,11 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
     const epoch = listEpochRef.current + 1;
     listEpochRef.current = epoch;
     setLoading(true);
+    setSelected(null);
+    setItems([]);
+    setNextOffset(null);
+    setEditOpen(false);
+    setSearchIncomplete(false);
     setLoadingMore(false);
     setError(null);
     setLoadMoreError(null);
@@ -132,25 +150,31 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
         if (!active || controller.signal.aborted || listEpochRef.current !== epoch) return;
         setItems(res.items);
         setNextOffset(res.next_offset);
+        setSearchIncomplete(res.search_incomplete === true);
         setLoading(false);
-        setSelected((current) => {
-          if (!current) return null;
-          return res.items.find((row) => row.id === current.id && row.pinned_version_id === current.pinned_version_id) ?? current;
-        });
+        // 筛选或分页未命中也无法确认旧记录的授权，只按标识重新选择本次返回的行。
+        const key = lastOpenedKeyRef.current;
+        if (key) {
+          const row = res.items.find(item => taskKnowledgeKey(item) === key);
+          if (row) setSelected(row);
+          else lastOpenedKeyRef.current = null;
+        }
       })
       .catch((err) => {
         if (!active || controller.signal.aborted || isAbortError(err) || listEpochRef.current !== epoch) return;
-        setError(formatKnowledgeError(err));
+        setError(isAccessLost(err) ? "任务关联知识已不可用" : "任务关联知识加载失败，请刷新重试");
+        lastOpenedKeyRef.current = null;
         setLoading(false);
       });
     return () => {
       active = false;
       controller.abort();
+      loadMoreControllerRef.current?.abort();
     };
-  }, [canRead, canvasId, debouncedQuery, kind, refresh]);
+  }, [canvasId, debouncedQuery, kind, refresh]);
 
   const loadMore = useCallback(() => {
-    if (!canRead || !canvasId || nextOffset === null || loading || loadingMore) return;
+    if (!canvasId || nextOffset === null || loading || loadingMore) return;
     const epoch = listEpochRef.current;
     loadMoreControllerRef.current?.abort();
     const controller = new AbortController();
@@ -169,13 +193,21 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
       })
       .catch((err) => {
         if (controller.signal.aborted || isAbortError(err) || listEpochRef.current !== epoch) return;
+        if (isAccessLost(err)) {
+          setItems([]);
+          setSelected(null);
+          lastOpenedKeyRef.current = null;
+          setNextOffset(null);
+          setError("任务关联知识已不可用");
+          return;
+        }
         setLoadMoreError(formatKnowledgeError(err));
       })
       .finally(() => {
         if (loadMoreControllerRef.current === controller) loadMoreControllerRef.current = null;
         if (!controller.signal.aborted && listEpochRef.current === epoch) setLoadingMore(false);
       });
-  }, [canRead, canvasId, debouncedQuery, kind, loading, loadingMore, nextOffset]);
+  }, [canvasId, debouncedQuery, kind, loading, loadingMore, nextOffset]);
 
   const loadMoreSentinelRef = useInfiniteScrollTrigger({
     enabled: Boolean(nextOffset !== null && !loading && !loadingMore && !loadMoreError),
@@ -183,56 +215,61 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
   });
 
   useEffect(() => {
-    if (!canRead || !selected) {
-      setPinnedVersion(null);
-      setDetail(null);
-      setActiveVersion(null);
-      return;
-    }
+    setPinnedVersion(null);
+    setDetail(null);
+    setActiveVersion(null);
+    setPinnedError(null);
+    setCurrentError(null);
+    if (!selected) return;
     const controller = new AbortController();
-    let active = true;
+    const { signal } = controller;
+    const { project_id, id, pinned_version_id } = selected;
     setDetailLoading(true);
-    setDetailError(null);
-    Promise.all([
-      projectKnowledgeApi.version(selected.project_id, selected.id, selected.pinned_version_id, controller.signal),
-      projectKnowledgeApi.detail(selected.project_id, selected.id, controller.signal),
-    ])
-      .then(async ([pinned, itemDetail]) => {
-        if (!active || controller.signal.aborted) return;
-        setPinnedVersion(pinned);
-        setDetail(itemDetail);
-        if (itemDetail.active_version_id && itemDetail.active_version_id !== selected.pinned_version_id) {
-          try {
-            const currentVer = await projectKnowledgeApi.version(
-              selected.project_id,
-              selected.id,
-              itemDetail.active_version_id,
-              controller.signal,
-            );
-            if (active && !controller.signal.aborted) setActiveVersion(currentVer);
-          } catch {
-            if (active && !controller.signal.aborted) setActiveVersion(null);
-          }
-        } else {
-          setActiveVersion(pinned);
-        }
-        setDetailLoading(false);
-      })
-      .catch((err) => {
-        if (!active || controller.signal.aborted || isAbortError(err)) return;
-        setDetailError(formatKnowledgeError(err));
-        setDetailLoading(false);
-      });
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [canRead, selected, refresh]);
 
-  if (!canRead) return null;
+    // 目录与打开详情之间可能发生撤权。仅移除被拒绝的一侧，另一侧独立显示。
+    const failed = (side: "pinned" | "current", error: unknown) => {
+      if (signal.aborted || isAbortError(error)) return;
+      const denied = isAccessLost(error);
+      if (side === "pinned") {
+        setPinnedError(denied ? "历史原文已不可用" : "历史原文加载失败，请刷新重试");
+        if (denied) setItems(rows => rows.filter(row => row.pinned_version_id !== pinned_version_id));
+      } else {
+        setCurrentError(denied ? "当前版本已不可用" : "当前版本加载失败，请刷新重试");
+        if (denied) {
+          setDetail(null);
+          setItems(rows => rows.map(row => row.id === id ? {
+            ...row, current_title: null, current_status: null, current_active_version_id: null,
+            current_version: null, generation: null, updated_at: null,
+          } : row));
+        }
+      }
+    };
+    const pinned = selected.pinned_content_missing
+      ? Promise.resolve(null)
+      : projectKnowledgeApi.version(project_id, id, pinned_version_id, signal);
+    const loadPinned = pinned.then(version => {
+      if (!signal.aborted) setPinnedVersion(version);
+    }).catch(error => failed("pinned", error));
+
+    const loadCurrent = async () => {
+      if (!selected.current_active_version_id) return;
+      const current = await projectKnowledgeApi.detail(project_id, id, signal);
+      if (signal.aborted) return;
+      setDetail(current);
+      if (!current.active_version_id) return;
+      const version = current.active_version_id === pinned_version_id
+        ? await pinned
+        : await projectKnowledgeApi.version(project_id, id, current.active_version_id, signal);
+      if (!signal.aborted) setActiveVersion(version);
+    };
+    void Promise.allSettled([loadPinned, loadCurrent().catch(error => failed("current", error))]).then(() => {
+      if (!signal.aborted) setDetailLoading(false);
+    });
+    return () => controller.abort();
+  }, [selected]);
 
   const openTaskItem = (item: TaskKnowledgeItem) => {
-    lastOpenedKeyRef.current = `${item.id}:${item.pinned_version_id}`;
+    lastOpenedKeyRef.current = taskKnowledgeKey(item);
     setSelected(item);
     setEditOpen(false);
     setEditNotice(null);
@@ -245,6 +282,7 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
     setSelected(null);
     setEditOpen(false);
     const key = lastOpenedKeyRef.current;
+    lastOpenedKeyRef.current = null;
     if (key) {
       queueMicrotask(() => { rowRefs.current.get(key)?.focus({ preventScroll: true }); });
     }
@@ -359,7 +397,7 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
 
   const activeUndo = (() => {
     const id = selected?.id ?? latestUndoItemId;
-    if (!id) return null;
+    if (!id || !items.some(item => item.id === id && item.current_active_version_id)) return null;
     const receipt = undoReceipts[id];
     if (!receipt || dismissedReceipts[id] === receipt.receiptId) return null;
     return receipt;
@@ -418,14 +456,16 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
 
       {error && <div role="alert" className="ds-inline-alert">{error}</div>}
       {loading && <p className="text-sm text-[var(--muted)]">正在加载任务关联知识…</p>}
-      {!loading && !error && items.length === 0 && (
-        <p className="ds-surface px-4 py-4 text-xs text-[var(--muted)]">本任务当前筛选下没有关联知识记录。</p>
+      {!loading && !error && !selected && items.length === 0 && (
+        <p className="ds-surface px-4 py-4 text-xs text-[var(--muted)]">
+          {searchIncomplete ? "未找到匹配项，部分历史原文不可读。" : "本任务当前筛选下没有关联知识记录。"}
+        </p>
       )}
       {items.length > 0 && (
         <div className="ds-surface overflow-hidden">
           {items.map((item) => {
-            const key = `${item.id}:${item.pinned_version_id}`;
-            const isSelected = selected?.id === item.id && selected?.pinned_version_id === item.pinned_version_id;
+            const key = taskKnowledgeKey(item);
+            const isSelected = selected && taskKnowledgeKey(selected) === key;
             return (
               <button
                 key={key}
@@ -441,13 +481,15 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
                 }`}
               >
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <strong className="text-sm font-medium text-[var(--text)]">{item.pinned_title}</strong>
+                  <strong className="min-w-0 text-sm font-medium text-[var(--text)] [overflow-wrap:anywhere]">
+                    {item.pinned_content_missing ? `历史原文缺失或不可读 · ${item.logical_key}` : item.pinned_title}
+                  </strong>
                   <span className="text-[12px] text-[var(--muted)]">
                     {item.relations.map((r) => RELATION_LABEL[r] ?? r).join(" / ")}
                     {item.adopted ? " · 已采纳" : ""}
                     {` · 任务固定 v${item.pinned_version}`}
                     {item.current_version && item.current_version !== item.pinned_version ? ` · 当前 v${item.current_version}` : ""}
-                    {` · ${knowledgeKindLabel(item.kind)} · ${knowledgeStatusLabel(item.current_status)}`}
+                    {` · ${knowledgeKindLabel(item.kind)} · ${item.current_status ? knowledgeStatusLabel(item.current_status) : "当前版本不可用"}`}
                   </span>
                 </div>
                 {item.pinned_summary && (
@@ -475,12 +517,15 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
       {selected && (
         <div aria-label="任务知识详情" className="ds-surface space-y-3 p-4">
           {detailLoading && <p className="text-xs text-[var(--muted)]">正在加载固定版本与当前状态…</p>}
-          {detailError && <p role="alert" className="ds-inline-alert">{detailError}</p>}
-          {pinnedVersion && (
+          {pinnedError && <p role="alert" className="ds-inline-alert">{pinnedError}</p>}
+          {selected.pinned_content_missing && (
+            <p className="text-sm text-[var(--muted)]">任务固定版本（v{selected.pinned_version}）：历史原文缺失或不可读</p>
+          )}
+          {pinnedVersion?.id === selected.pinned_version_id && !selected.pinned_content_missing && (
             <div className="space-y-2 rounded-lg border border-[var(--line)] p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-medium text-[var(--text)]">
-                  任务固定版本（v{pinnedVersion.version}）：{pinnedVersion.item.title}
+                  任务固定版本（v{pinnedVersion.version}）：{pinnedVersion.item.title ?? "历史标题缺失"}
                 </h3>
                 <span className="text-[11px] text-[var(--muted)]">历史版本不可修改</span>
               </div>
@@ -492,7 +537,8 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
             </div>
           )}
 
-          {detail && (
+          {currentError && <p role="alert" className="ds-inline-alert">{currentError}</p>}
+          {selected.current_active_version_id && detail?.id === selected.id && (
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs text-[var(--muted)]">
@@ -521,7 +567,7 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
                   )}
                 </div>
               </div>
-              {activeVersion && pinnedVersion && activeVersion.id !== pinnedVersion.id && activeVersion.candidate.kind === "memory" && (
+              {activeVersion && activeVersion.id !== selected.pinned_version_id && activeVersion.candidate.kind === "memory" && (
                 <div className="rounded-lg border border-[var(--line)] p-3">
                   <p className="mb-1 text-xs font-medium text-[var(--muted)]">当前生效版本（v{activeVersion.version}）正文</p>
                   <pre data-task-current-content="true" className="max-h-48 overflow-auto whitespace-pre-wrap break-words text-xs leading-6 text-[var(--text)]">

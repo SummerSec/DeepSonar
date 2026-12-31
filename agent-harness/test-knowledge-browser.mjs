@@ -40,7 +40,7 @@ function makeItem(projectId, id, index, title, extra = {}) {
     id,
     project_id: projectId,
     kind: "memory",
-    logical_key: `key-${id}`,
+    logical_key: id === "item-0" ? `key-${"history".repeat(20)}` : `key-${id}`,
     title: title ?? `条目 ${index}`,
     keywords_json: index === 5 ? ["auth", "sw:nginx:1.25"] : [],
     status: "active",
@@ -130,7 +130,7 @@ function startServer() {
       linked_at: NOW,
     },
   ];
-  const state = { failNextRestore: false, restoreDelayMs: 0 };
+  const state = { failNextRestore: false, restoreDelayMs: 0, hideCurrent: false, missingPinned: false };
   const humanReviewsByItem = new Map();
   const summarizeHumanReviews = (item) => {
     const mine = humanReviewsByItem.get(item.id) ?? null;
@@ -299,13 +299,15 @@ function startServer() {
         const canvasId = decodeURIComponent(canvasKnowledge[1]);
         const kind = (url.searchParams.get("kind") ?? "").trim();
         const query = (url.searchParams.get("query") ?? "").trim();
-        const matched = taskLinks
+        const visible = taskLinks
           .filter((link) => link.canvas_id === canvasId)
           .map((link) => {
             const target = items.find((entry) => entry.id === link.item_id);
             if (!target) return null;
             const pinned = (versionsByItem.get(target.id) ?? []).find((v) => v.id === link.pinned_version_id);
             if (!pinned) return null;
+            const current = state.hideCurrent ? null : target;
+            const title = state.missingPinned ? null : pinned.title;
             return {
               id: target.id,
               project_id: target.project_id,
@@ -313,32 +315,31 @@ function startServer() {
               canvas_id: canvasId,
               kind: target.kind,
               logical_key: target.logical_key,
-              title: pinned.title,
-              pinned_title: pinned.title,
-              pinned_summary: pinned.content.slice(0, 240),
+              title,
+              pinned_title: title,
+              pinned_content_missing: state.missingPinned,
+              pinned_summary: state.missingPinned ? null : pinned.content.slice(0, 240),
               pinned_version_id: pinned.id,
               pinned_version: pinned.version,
               pinned_content_sha256: pinned.content_sha256,
               pinned_created_at: pinned.created_at,
               pinned_revoked_at: pinned.revoked_at,
-              current_title: target.title,
-              current_status: target.status,
-              current_active_version_id: target.active_version_id,
-              current_version: target.version,
-              generation: target.generation,
-              updated_at: target.updated_at,
+              current_title: current?.title ?? null,
+              current_status: current?.status ?? null,
+              current_active_version_id: current?.active_version_id ?? null,
+              current_version: current?.version ?? null,
+              generation: current?.generation ?? null,
+              updated_at: current?.updated_at ?? null,
               relations: link.relations,
               adopted: link.adopted,
               linked_at: link.linked_at,
             };
           })
-          .filter((row) => row !== null)
-          .filter((row) => {
-            if (kind && row.kind !== kind) return false;
-            if (query && !row.current_title.includes(query) && !row.pinned_title.includes(query) && !row.logical_key.includes(query)) return false;
-            return true;
-          });
-        return sendJson(res, 200, { items: matched, next_offset: null });
+          .filter((row) => row && (!kind || row.kind === kind));
+        const matched = visible.filter(row => !query || [row.pinned_title, row.current_title, row.logical_key]
+          .some(value => value?.toLowerCase().includes(query.toLowerCase())));
+        const incomplete = query && !matched.length && visible.some(row => row.pinned_content_missing);
+        return sendJson(res, 200, { items: matched, next_offset: null, ...(incomplete ? { search_incomplete: true } : {}) });
       }
 
       // 新建、修订、下架、恢复（严格校验 projectId 与 expected_version）
@@ -475,12 +476,14 @@ function startServer() {
         const itemId = decodeURIComponent(rawItemId);
         const found = projectItems.find((entry) => entry.id === itemId);
         if (!found) return sendJson(res, 404, { error: "not found" });
+        if (state.hideCurrent && (!rawVersionId || rawVersionId === found.active_version_id)) return sendJson(res, 404, { error: "当前版本不可见" });
         const itemVersions = versionsByItem.get(itemId) ?? [];
         if (rawVersionId) {
           const versionId = decodeURIComponent(rawVersionId);
           if (sub === "feedback") return sendJson(res, 200, { counts: { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 }, items: [] });
           if (sub === "grants") return sendJson(res, 200, []);
-          const v = itemVersions.find((entry) => entry.id === versionId) ?? itemVersions[0];
+          const v = itemVersions.find((entry) => entry.id === versionId);
+          if (!v || (state.missingPinned && v.id === taskLinks[0].pinned_version_id)) return sendJson(res, 404, { error: "历史原文缺失" });
           const { usage: _ignored, content, title, ...detail } = v;
           return sendJson(res, 200, {
             ...detail,
@@ -761,6 +764,7 @@ async function run() {
       [...document.querySelectorAll("[aria-label='本任务关联知识'] button")].find((b) => (b.textContent || "").includes("任务固定 v1"))?.click();
     })()`);
     await waitForSelector(cdp, "[data-task-pinned-content]", "任务固定历史版本内容");
+    await waitForSelector(cdp, "[data-task-current-content]", "独立加载的当前版本内容");
     const taskBefore = await cdp.evaluate(`(() => ({
       pinned: document.querySelector("[data-task-pinned-content]")?.textContent ?? "",
       current: document.querySelector("[data-task-current-content]")?.textContent ?? "",
@@ -769,10 +773,13 @@ async function run() {
     assert.equal(taskBefore.current.trim(), "浏览器连续修订后的 v3 正文", "任务视角同时显示当前最新 v3 正文");
 
     await clickText(cdp, "编辑当前版本（基于 v3）");
+    await setInputValue(cdp, "[aria-label='编辑当前标题']", "新版项目指南");
     await setInputValue(cdp, "[aria-label='编辑当前正文']", "任务视角就地修订的 v4 正文");
     await clickText(cdp, "保存为新版本（v4）");
     await sleep(500);
     assert.equal(items.find((entry) => entry.id === "item-0")?.version, 4, "任务视角修订必须将服务端推进到 v4");
+    await waitForSelector(cdp, "[data-task-pinned-content]", "修订后重新核实固定历史版本");
+    await waitForSelector(cdp, "[data-task-current-content]", "修订后重新核实当前版本");
     const taskAfter = await cdp.evaluate(`(() => ({
       pinned: document.querySelector("[data-task-pinned-content]")?.textContent ?? "",
       current: document.querySelector("[data-task-current-content]")?.textContent ?? "",
@@ -806,7 +813,69 @@ async function run() {
     }))()`);
     assert.equal(taskReturn.filter, "条目 0", "收起任务知识详情必须保留筛选词");
     assert.ok(String(taskReturn.focused).includes("条目 0"), "收起任务知识详情必须恢复条目焦点");
-    console.log("[knowledge-browser] 场景 6 通过：任务视角固定历史版、就地修订/新建/撤销与筛选焦点恢复全部通过");
+    assert.equal(items.find((entry) => entry.id === "item-0")?.title, "新版项目指南");
+    const section = "[aria-label='本任务关联知识']";
+    const search = "[aria-label='筛选任务知识']";
+    const row = `${section} button strong`;
+    // 目录声明两版可读，打开详情时才失去其中一版。
+    state.hideCurrent = true;
+    await cdp.evaluate(`document.querySelector("${row}").closest('button').click()`);
+    await waitForSelector(cdp, "[data-task-pinned-content]", "当前详情失效不影响已授权历史正文");
+    await waitForSelector(cdp, `${section} [role='alert']`, "当前详情错误");
+    assert.doesNotMatch(await cdp.evaluate(`document.querySelector("${section}").textContent`), /新版项目指南|当前 v4/u);
+    await clickText(cdp, "收起详情");
+    state.hideCurrent = false;
+    await clickText(cdp, "刷新知识");
+    state.missingPinned = true;
+    await cdp.evaluate(`document.querySelector("${row}").closest('button').click()`);
+    await waitForSelector(cdp, "[data-task-current-content]", "历史原文失效不影响当前正文");
+    await waitForSelector(cdp, `${section} [role='alert']`, "历史原文错误");
+    assert.doesNotMatch(await cdp.evaluate(`document.querySelector("${section}").textContent`), /条目 0 的正文/u);
+    state.missingPinned = false;
+    state.hideCurrent = true;
+    await cdp.send("Emulation.setEmulatedMedia", { features: [
+      { name: "prefers-color-scheme", value: "dark" }, { name: "prefers-reduced-motion", value: "reduce" },
+    ] });
+    await openUrl(cdp, taskReportUrl, 375, row, "受限新版下的历史知识");
+    await setInputValue(cdp, search, "新版项目指南");
+    await waitForSelector(cdp, `${section} > p.ds-surface`, "受限标题没有匹配结果");
+    assert.doesNotMatch(await cdp.evaluate(`document.querySelector("${section}").textContent`), /部分历史原文不可读/u);
+    await setInputValue(cdp, search, "条目 0");
+    await waitForSelector(cdp, row, "按改名前的固定标题检索");
+    await cdp.evaluate(`document.querySelector("${row}").closest('button').click()`);
+    await waitForSelector(cdp, "[data-task-pinned-content]", "当前版本受限仍能读取固定正文");
+    const history = await cdp.evaluate(`document.querySelector("${section}").textContent`);
+    assert.match(history, /条目 0 的正文/u);
+    assert.doesNotMatch(history, /新版项目指南|当前 v4|编辑当前版本|任务视角就地修订的 v4 正文/u);
+    await clickText(cdp, "收起详情");
+
+    state.hideCurrent = false;
+    state.missingPinned = true;
+    await setInputValue(cdp, search, "条目");
+    await waitForSelector(cdp, `${section} > p.ds-surface`, "原文缺失时不匹配历史标题");
+    assert.match(await cdp.evaluate(`document.querySelector("${section}").textContent`), /部分历史原文不可读/u);
+    await setInputValue(cdp, search, "新版项目指南");
+    await waitForSelector(cdp, row, "当前标题仍可查询");
+    await cdp.evaluate(`document.querySelector("${row}").closest('button').click()`);
+    await waitForSelector(cdp, "[data-task-current-content]", "固定原文缺失仍可查看授权的当前版本");
+    const missing = await cdp.evaluate(`({
+      title: document.querySelector("${row}").textContent,
+      detail: document.querySelector("[aria-label='任务知识详情']").textContent,
+      dark: document.documentElement.dataset.colorScheme,
+      reduced: matchMedia("(prefers-reduced-motion: reduce)").matches,
+      overflow: document.querySelector("${row}").scrollWidth > document.querySelector("${row}").clientWidth
+        || document.querySelector("${section}").scrollWidth > document.querySelector("${section}").clientWidth,
+    })`);
+    assert.match(missing.title, /历史原文缺失或不可读/u);
+    assert.doesNotMatch(missing.title, /新版项目指南/u);
+    assert.match(missing.detail, /固定版本（v1）：历史原文缺失或不可读/u);
+    assert.doesNotMatch(missing.detail, /条目 0 的正文/u);
+    assert.equal(missing.dark, "dark");
+    assert.equal(missing.reduced, true);
+    assert.equal(missing.overflow, false, "窄屏长逻辑键与任务知识区不应横向溢出");
+    state.missingPinned = false;
+    await cdp.send("Emulation.setEmulatedMedia", { features: [] });
+    console.log("[knowledge-browser] 场景 6 通过：固定标题检索、当前版本受限、历史原文缺失、就地修订/新建/撤销与筛选焦点恢复");
 
     // 场景 7（全局视角 /knowledge）：
     // 跨项目列表（项目 A + 项目 B）、真实滚动恢复（saved > 0）、项目筛选保留、选归属项目就地新建、修订与跨返回目录 UndoBar。

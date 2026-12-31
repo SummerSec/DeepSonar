@@ -26,11 +26,16 @@ export async function registerKnowledgeBlob(tx: KnowledgeDb, hash: string, bytes
 export async function readKnowledgeBlob(db: KnowledgeDb, hash: string): Promise<unknown> {
   const [row] = await db`SELECT blob_uri,bytes FROM shared_asset_blobs WHERE content_sha256=${hash}`;
   if (!row) return reject("KNOWLEDGE_SOURCE_MISSING", "Knowledge content is unavailable");
-  if (!Number.isSafeInteger(Number(row.bytes)) || Number(row.bytes) < 0 || Number(row.bytes) > KNOWLEDGE_LIMITS.bundleBytes * 3)
+  return readStoredKnowledgeBlob({ hash, uri: String(row.blob_uri), bytes: Number(row.bytes) });
+}
+
+/** 已在目录查询中取得存储元数据时，复用同一读取上限和完整性校验。 */
+export async function readStoredKnowledgeBlob({ hash, uri, bytes }: { hash: string; uri: string; bytes: number }): Promise<unknown> {
+  if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > KNOWLEDGE_LIMITS.bundleBytes * 3)
     return reject("KNOWLEDGE_INPUT_TOO_LARGE", "Knowledge content exceeds the bounded CAS read budget");
-  const bytes = await getSharedAssetBlobStore().get(String(row.blob_uri));
-  if (bytes.length !== Number(row.bytes) || sha256(bytes) !== hash) throw new KnowledgeOperationError("KNOWLEDGE_HASH_MISMATCH", "Knowledge content hash mismatch", "permanent_failure", "Stop using this frozen content and report its integrity failure to Scheduler; changing the requested hash cannot repair stored evidence.");
-  return JSON.parse(bytes.toString("utf8")) as unknown;
+  const content = await getSharedAssetBlobStore().get(uri);
+  if (content.length !== bytes || sha256(content) !== hash) throw new KnowledgeOperationError("KNOWLEDGE_HASH_MISMATCH", "Knowledge content hash mismatch", "permanent_failure", "Stop using this frozen content and report its integrity failure to Scheduler; changing the requested hash cannot repair stored evidence.");
+  return JSON.parse(content.toString("utf8")) as unknown;
 }
 
 /** Version CAS bytes are canonical JSON of the complete KnowledgeCandidate. */

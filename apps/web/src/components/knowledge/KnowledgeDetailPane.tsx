@@ -272,7 +272,7 @@ export function KnowledgeDetailPane({
                       itemId: detail.id,
                       versionId: version.id,
                       expectedVersion: version.version,
-                      title: version.item.title,
+                      title: version.item.title ?? "",
                       keywords: formatKnowledgeKeywords(detail.keywords_json),
                       initialKeywords: formatKnowledgeKeywords(detail.keywords_json),
                       content: version.candidate.content ?? "",
