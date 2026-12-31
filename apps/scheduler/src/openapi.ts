@@ -736,7 +736,14 @@ const OPS: Op[] = [
   { method: "get", path: "/openapi.json", summary: "OpenAPI 3 JSON schema", scope: null, tags: ["Meta"] },
   { method: "get", path: "/schema", summary: "API schema（默认 OpenAPI JSON；?format=markdown 返回 Markdown）", scope: null, tags: ["Meta"] },
   { method: "get", path: "/schema.md", summary: "API Markdown 文档", scope: null, tags: ["Meta"] },
-  { method: "get", path: "/metrics", summary: "Prometheus 指标文本", scope: "authenticated", tags: ["Meta"] },
+  {
+    method: "get", path: "/metrics", scope: "admin", tags: ["Meta"],
+    summary: "全平台 Prometheus 指标",
+    description: "仅未绑定项目的 admin 可读取。启用认证时，缺少或无效的 Bearer 返回 401，缺少 admin 返回 403。绑定项目的 admin 返回 403 PROJECT_SCOPE_FORBIDDEN。本地关闭认证且未携带 Token 时使用内部管理员身份。",
+    responses: {
+      "200": { description: "Prometheus 文本", content: { "text/plain": { schema: { type: "string" } } } },
+    },
+  },
   {
     method: "get",
     path: "/workers",
