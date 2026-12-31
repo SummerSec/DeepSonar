@@ -316,6 +316,11 @@ export function createSandboxManagedDeterministicExecutor(
       });
 
       const provisionTimeoutMs = Math.max(1, validContext.provisionTimeoutSec ?? 120) * 1000;
+      if (validContext.beforeProvision && !(await validContext.beforeProvision())) {
+        unregisterProvision();
+        if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+        throw new DeterministicExecutorUnsupportedError("verify_job_not_claimed_or_cancelled");
+      }
       let handle: Awaited<ReturnType<SandboxRunner["provision"]>>;
       try {
         handle = await withProvisionTimeout(
@@ -358,6 +363,13 @@ export function createSandboxManagedDeterministicExecutor(
             }
           },
         );
+      } catch (error) {
+        if (validContext.onProvisionFailed) {
+          await Promise.resolve(validContext.onProvisionFailed(error)).catch((settleErr) => {
+            warnSwallowedError("deterministic-verify-executor", "on_provision_failed", settleErr);
+          });
+        }
+        throw error;
       } finally {
         unregisterProvision();
         if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);

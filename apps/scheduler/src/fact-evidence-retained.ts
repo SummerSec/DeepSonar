@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { assertDeterministicVerifyBlobUri } from "./blob-store/keys.js";
+import { getSharedAssetBlobStore } from "./blob-store/index.js";
 import { inspectCriterionEvidence, type EvidenceReadBudget } from "./domains/plan-protocol/criterion-evidence.js";
 
 export interface FactRetainedEvidenceInspection {
@@ -14,20 +17,55 @@ export async function inspectFactRetainedEvidence(jobId: string, attemptId: stri
   if (!Number.isSafeInteger(budget.bytes) || budget.bytes < 0) return fail("evidence_unavailable_or_budget_exceeded");
   if (![jobId, attemptId].every(id => /^[a-zA-Z0-9_-]+$/.test(id))) return fail("evidence_scope_mismatch");
   const items: Array<{ id: string; uri: string; sha256: string }> = [];
+  const detItems: Array<{ uri: string; sha256: string }> = [];
   const paths = new Set<string>();
   for (const [index, raw] of refs.entries()) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fail("evidence_ref_invalid");
     const { uri, sha256 } = raw as Record<string, unknown>;
     if (typeof uri !== "string" || uri.length > 2000 || typeof sha256 !== "string" || !/^(?:sha256:)?[a-fA-F0-9]{64}$/.test(sha256)) return fail("evidence_ref_invalid");
+    const normalizedSha = sha256.replace(/^sha256:/, "").toLowerCase();
+    if (uri.startsWith("deterministic-verify/")) {
+      let validatedUri: string;
+      try {
+        validatedUri = assertDeterministicVerifyBlobUri(uri);
+      } catch {
+        return fail("evidence_scope_mismatch");
+      }
+      if (paths.has(validatedUri)) return fail("evidence_ref_duplicate");
+      paths.add(validatedUri);
+      detItems.push({ uri: validatedUri, sha256: normalizedSha });
+      continue;
+    }
     const relative = uri.startsWith(`jobs/${jobId}/`) ? uri.slice(`jobs/${jobId}/`.length) : uri;
     if (!relative.startsWith(`attempts/${attemptId}/`) || relative.includes("\\") || /[\u0000-\u001f\u007f]/.test(relative)
       || relative.split("/").some(part => !part || part === "." || part === "..")) return fail("evidence_scope_mismatch");
     if (paths.has(relative)) return fail("evidence_ref_duplicate");
     paths.add(relative);
-    items.push({ id: String(index), uri, sha256: sha256.replace(/^sha256:/, "").toLowerCase() });
+    items.push({ id: String(index), uri, sha256: normalizedSha });
   }
   const observed: Record<string, string> = {};
   const reasons: string[] = [];
+  if (detItems.length > 0) {
+    const store = getSharedAssetBlobStore();
+    for (const item of detItems) {
+      try {
+        const bytes = await store.get(item.uri);
+        if (bytes.byteLength > budget.bytes) {
+          reasons.push("evidence_unavailable_or_budget_exceeded");
+          continue;
+        }
+        budget.bytes -= bytes.byteLength;
+        const actualSha = createHash("sha256").update(bytes).digest("hex");
+        if (actualSha !== item.sha256) {
+          reasons.push("evidence_digest_mismatch");
+          continue;
+        }
+        observed[item.uri] = actualSha;
+      } catch {
+        reasons.push("evidence_unavailable_or_budget_exceeded");
+      }
+    }
+  }
   for (let start = 0; start < items.length; start += 8) {
     const batch = items.slice(start, start + 8);
     const result = await inspectCriterionEvidence(jobId, attemptId, batch, budget, blobDir);

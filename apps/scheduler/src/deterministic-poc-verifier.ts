@@ -107,6 +107,8 @@ export interface ManagedDeterministicExecutionContext {
   expectedRuntimeManual?: ProvisionInput["expectedRuntimeManual"];
   trafficAudit?: TrafficAuditProvisionConfig;
   signal?: AbortSignal;
+  beforeProvision?: () => Promise<boolean> | boolean;
+  onProvisionFailed?: (error: unknown) => Promise<void> | void;
   onProvisioned?: (handle: Awaited<ReturnType<SandboxRunner["provision"]>>) => Promise<void> | void;
   onDestroyed?: (handle: Awaited<ReturnType<SandboxRunner["provision"]>>) => Promise<void> | void;
   authorizationVerified: boolean;

@@ -37,7 +37,7 @@ import {
   type ManagedDeterministicExecutor,
   type PlatformVerifierFactProjection,
 } from "./deterministic-poc-verifier.js";
-import { updateAttemptResource } from "./domains/job-attempt/index.js";
+import { beginEffect, markEffectUnknown, settleEffect, updateAttemptResource } from "./domains/job-attempt/index.js";
 import { createSqlJobLifecycleApplication } from "./domains/job-lifecycle/application.js";
 import { frozenSnapshotAllowEgress } from "./domains/role-runtime-snapshot/sandbox-limits.js";
 import {
@@ -274,19 +274,21 @@ async function enterDeterministicVerifyRunning(
   return sql.begin(async (txRaw) => {
     const tx = asSqlExecutor(txRaw);
     const [active] = await tx`
-      SELECT j.id
+      SELECT j.id, j.status
       FROM jobs j
       JOIN job_attempts a ON a.job_id = j.id
       WHERE j.id = ${jobId}
-        AND j.status = 'claimed'
+        AND j.status IN ('claimed', 'provisioning')
         AND a.id = ${attemptId}
         AND a.status = 'active'
         AND NOT a.cancel_requested
       FOR UPDATE OF j, a`;
     if (!active) return false;
     const lifecycle = createSqlJobLifecycleApplication(tx);
-    const provisioned = await lifecycle.transitionJob(jobId, "provisioning");
-    if (!provisioned) return false;
+    if (active.status === "claimed") {
+      const provisioned = await lifecycle.transitionJob(jobId, "provisioning");
+      if (!provisioned) return false;
+    }
     const updatedAttempt = await updateAttemptResource(tx, attemptId, {
       sandboxId: null,
       phase: "provisioned",
@@ -605,6 +607,9 @@ export async function executeDeterministicVerifyJob(
     })
     : undefined;
   const abortController = new AbortController();
+  let enteredProvisioning = false;
+  let provisionSettled = false;
+  const provisionEffectId = `deterministic-provision:${attemptId}`;
 
   let verified: Awaited<ReturnType<typeof runManagedDeterministicVerification>>;
   try {
@@ -632,6 +637,48 @@ export async function executeDeterministicVerifyJob(
         ...(deps?.persistAndFinalize
           ? {}
           : {
+            beforeProvision: async () => {
+              const admitted = await sql.begin(async (txRaw) => {
+                const tx = asSqlExecutor(txRaw);
+                const [active] = await tx`
+                  SELECT j.id
+                  FROM jobs j
+                  JOIN job_attempts a ON a.job_id = j.id
+                  WHERE j.id = ${jobId}
+                    AND j.status = 'claimed'
+                    AND a.id = ${attemptId}
+                    AND a.status = 'active'
+                    AND NOT a.cancel_requested
+                  FOR UPDATE OF j, a`;
+                if (!active) return false;
+                const lifecycle = createSqlJobLifecycleApplication(tx);
+                const transitioned = await lifecycle.transitionJob(jobId, "provisioning");
+                if (!transitioned) return false;
+                const started = await beginEffect(tx as unknown as Parameters<typeof beginEffect>[0], attemptId, {
+                  effectId: provisionEffectId,
+                  kind: "provision",
+                  resourceIdentity: {
+                    job_id: jobId,
+                    attempt_id: attemptId,
+                    verifier_job_id: verifierJobId,
+                  },
+                  intent: {
+                    image_ref: runtimeImageRef,
+                    network: allowEgress ? "egress" : "none",
+                  },
+                });
+                return Boolean(started);
+              });
+              if (admitted) enteredProvisioning = true;
+              return admitted;
+            },
+            onProvisionFailed: async (error) => {
+              if (!enteredProvisioning || provisionSettled) return;
+              await sql.begin(async (txRaw) => {
+                const tx = asSqlExecutor(txRaw);
+                await markEffectUnknown(tx as unknown as Parameters<typeof markEffectUnknown>[0], attemptId, provisionEffectId, error);
+              });
+            },
             onProvisioned: async (handle) => {
               await sql.begin(async (txRaw) => {
                 const tx = asSqlExecutor(txRaw);
@@ -639,6 +686,13 @@ export async function executeDeterministicVerifyJob(
                   sandboxId: handle.sandboxId,
                 });
                 await tx`UPDATE jobs SET sandbox_id = ${handle.sandboxId} WHERE id = ${jobId}`;
+                if (enteredProvisioning && !provisionSettled) {
+                  await settleEffect(tx as unknown as Parameters<typeof settleEffect>[0], attemptId, provisionEffectId, {
+                    status: "settled",
+                    outcome: { result: "provisioned", sandbox_id: handle.sandboxId },
+                  });
+                  provisionSettled = true;
+                }
               });
             },
             onDestroyed: async () => {

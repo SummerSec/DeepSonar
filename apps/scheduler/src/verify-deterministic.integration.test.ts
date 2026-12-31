@@ -282,10 +282,18 @@ if (!testDatabaseUrl) {
       const [finalFinding] = await sql`SELECT verify_status FROM findings WHERE id = ${findingId}`;
       assert.equal(finalFinding?.verify_status, "confirmed");
 
+      const [effectRow] = await sql`
+        SELECT effect_kind, status FROM job_attempt_effects
+        WHERE attempt_id = ${attemptId} AND effect_kind = 'provision'
+        ORDER BY created_at DESC
+        LIMIT 1`;
+      assert.equal(effectRow?.effect_kind, "provision");
+      assert.equal(effectRow?.status, "settled");
+
       const [roundRow] = await sql`
         SELECT final_outcome FROM finding_verification_rounds
         WHERE finding_id = ${findingId}
-        ORDER BY round_no DESC
+        ORDER BY created_at DESC
         LIMIT 1`;
       if (roundRow) {
         assert.equal(roundRow.final_outcome, "confirmed");
