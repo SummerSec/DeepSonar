@@ -60,9 +60,13 @@ export async function withImportLease<T>(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const code = error && typeof error === "object" && "code" in error ? String(error.code) : mode ? "APPLY_FAILED" : "PREVIEW_FAILED";
-    await sql`UPDATE data_imports SET status = 'failed', error = ${message}, error_code = ${code},
-      finished_at = clock_timestamp(), lease_expires_at = null
-      WHERE ${ownsLease(claim)} AND status = ${status}`;
+    try {
+      await sql`UPDATE data_imports SET status = 'failed', error = ${message}, error_code = ${code},
+        finished_at = clock_timestamp(), lease_expires_at = null
+        WHERE ${ownsLease(claim)} AND status = ${status}`;
+    } catch (writeError) {
+      warnSwallowedError("transfer", "record_import_failure", writeError, { importId: claim.id, attempt: claim.attempts });
+    }
     throw error;
   } finally {
     clearInterval(timer);
@@ -83,9 +87,13 @@ export async function withExportLease(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const code = error && typeof error === "object" && "code" in error ? String(error.code) : "EXPORT_FAILED";
-    await sql`UPDATE data_exports SET status = 'failed', error = ${message}, error_code = ${code},
-      finished_at = clock_timestamp(), heartbeat_at = clock_timestamp(), lease_expires_at = null
-      WHERE ${ownsLease(claim)} AND status IN ('collecting','packaging')`;
+    try {
+      await sql`UPDATE data_exports SET status = 'failed', error = ${message}, error_code = ${code},
+        finished_at = clock_timestamp(), heartbeat_at = clock_timestamp(), lease_expires_at = null
+        WHERE ${ownsLease(claim)} AND status IN ('collecting','packaging')`;
+    } catch (writeError) {
+      warnSwallowedError("transfer", "record_export_failure", writeError, { exportId: id, attempt: claim.attempts });
+    }
   } finally {
     clearInterval(timer);
   }

@@ -6,6 +6,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { audit } from "../../audit.js";
 import { sql } from "../../db.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 import { isProjectScopedActor, PROJECT_MISMATCH, PROJECT_SCOPE_FORBIDDEN } from "../../project-scope.js";
 import { parseProjectExportRequest } from "../../transfer/export-request.js";
 import { assertExportActiveJobsOption, resolveModules } from "../../transfer/modules.js";
@@ -13,6 +14,14 @@ import { buildPreview, applyImport } from "../../transfer/import.js";
 import { saveImportUpload, loadPackFile, removeFileSafe, sha256Hex, openDeepsonarPack } from "../../transfer/pack.js";
 import { applyPlatformImport, buildPlatformPreview, PLATFORM_FORMAT, resolvePlatformModules } from "../../transfer/platform.js";
 import { processExportRow } from "../../transfer/worker.js";
+
+function scheduleExport(exportId: string, scope: "project" | "platform") {
+  setImmediate(() => {
+    void processExportRow(exportId, scope).catch(error => {
+      warnSwallowedError("transfer", "process_immediate_export", error, { exportId, exportScope: scope });
+    });
+  });
+}
 
 function canExportHistory(req: FastifyRequest, modules: string[], originals: boolean) {
   return !!req.actor && (!modules.includes("tasks") || actorHasScope(req.actor, "tasks:read"))
@@ -93,9 +102,7 @@ export function registerTransferRoutes(app: FastifyInstance): void {
         projectId: id,
         after: { preset: body.preset, modules, scope: "project", include_blobs: !!body.include_blobs },
       });
-      setImmediate(() => {
-        void processExportRow(row.id as string, "project");
-      });
+      scheduleExport(row.id, "project");
       return reply.code(201).send(row);
     });
 
@@ -142,9 +149,7 @@ export function registerTransferRoutes(app: FastifyInstance): void {
         resourceId: row.id as string,
         after: { preset: body.preset, modules, scope: "platform" },
       });
-      setImmediate(() => {
-        void processExportRow(row.id as string, "platform");
-      });
+      scheduleExport(row.id, "platform");
       return reply.code(201).send(row);
     });
 
