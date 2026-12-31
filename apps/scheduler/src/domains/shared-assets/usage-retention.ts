@@ -319,8 +319,10 @@ export function evaluateCanvasArtifactPurge(input: {
   if (input.reviewHold) holds.push("review_hold");
   if (input.assetFacts.citedCount > 0) holds.push("cited_by_report");
   if (input.assetFacts.messageAttachmentCount > 0) holds.push("attached_to_message");
-  if ((input.canvasStatus !== "archived" && input.canvasStatus !== "completed")
-      || input.canvasPaused !== false || !toIso(input.canvasCompletedAt)) {
+  // 归档本身会暂停调度；取消归档后，即使已有完成记录也必须重新检查暂停状态。
+  const finished = input.canvasStatus === "archived"
+    || (input.canvasStatus === "completed" && input.canvasPaused === false);
+  if (!finished || !toIso(input.canvasCompletedAt)) {
     holds.push("canvas_unfinished");
   }
   if (input.canvasHasActiveJob || input.assetFacts.activeJobCandidateCount > 0) {
@@ -653,7 +655,7 @@ type AssetForRetention = {
 };
 
 type CanvasState = {
-  status: "archived" | "completed" | "unfinished";
+  status: "archived" | "completed" | "active" | "unfinished";
   paused: boolean;
   hasActiveJob: boolean;
   completedAt: Date | null;
@@ -803,7 +805,7 @@ async function queryCanvasStates(db: typeof sql, canvasIds: string[], now = new 
     const completed = row.status === "active" && !waiting && row.job_status === "succeeded" && row.started_at && row.finished_at
       && signals.length > 0 && signals.every(status => ["succeeded", "success", "completed", "complete"].includes(status));
     result.set(row.id, {
-      status: archived ? "archived" : completed ? "completed" : "unfinished",
+      status: archived ? "archived" : completed ? "completed" : row.status === "active" ? "active" : "unfinished",
       paused: row.paused !== false,
       hasActiveJob: row.has_active_job,
       completedAt: maxDate(toDate(row.archived_at), toDate(row.finished_at), toDate(row.root_at), toDate(row.report_at)),
