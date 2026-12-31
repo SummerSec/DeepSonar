@@ -22,6 +22,7 @@ import { registerRuntimeImageToolGovernanceRoutes } from "./domains/runtime-imag
 import { registerSettingsRoutes } from "./domains/settings/routes.js";
 import { registerSharedAssetRoutes } from "./domains/shared-assets/routes.js";
 import { registerWorkspaceSnapshotRoutes } from "./domains/workspace-snapshots/routes.js";
+import { workspaceSnapshotVolumeManager } from "./runtime.js";
 import { registerSkillSourceRoutes } from "./domains/skill-source/routes.js";
 import { registerStreamRoutes } from "./domains/stream/routes.js";
 import { registerSystemRoutes } from "./domains/system/routes.js";
@@ -57,7 +58,7 @@ export function registerRoutes(app: FastifyInstance) {
   registerFindingRelationRoutes(app);
   registerFindingQualityRoutes(app);
   registerSharedAssetRoutes(app);
-  registerWorkspaceSnapshotRoutes(app);
+  registerWorkspaceSnapshotRoutes(app, workspaceSnapshotVolumeManager);
 
   // Model Gateway（§6.3）：自身用 DEEPSONAR_JOB_TOKEN 鉴权（authHook 豁免 /gateway/*）
   registerGateway(app);

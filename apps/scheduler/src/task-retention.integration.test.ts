@@ -31,7 +31,8 @@ test("#2051 删除和清空重试共用外键保留规则", { timeout: 90_000 },
   const { getSharedAssetBlobStore, LocalBlobStore } = await import("./blob-store/index.js");
   const { workspaceSnapshotVolumeManager } = await import("./runtime.js");
   const { packFilesToWorkspaceSnapshotArchive, publishWorkspaceSnapshot, recordWorkspaceSnapshotVolumeAllocation,
-    reapOrphanWorkspaceSnapshotVolumes, workspaceSnapshotLimitsForKind } = await import("./domains/workspace-snapshots/index.js");
+    reapInactiveWorkspaceSnapshotsAndBlobs, reapOrphanWorkspaceSnapshotVolumes,
+    workspaceSnapshotLimitsForKind } = await import("./domains/workspace-snapshots/index.js");
   const { registerRoutes } = await import("./routes.js");
   const { encryptSecret } = await import("./credentials.js");
   const app = (await import("fastify")).default({ logger: false });
@@ -123,10 +124,13 @@ test("#2051 删除和清空重试共用外键保留规则", { timeout: 90_000 },
     const snapshot = await publish(task, content);
     await sql`INSERT INTO job_workspace_snapshots(job_id,snapshot_id,project_id,canvas_id,kind,snapshot_version,content_sha256,mount_path)
       VALUES (${task.job},${snapshot.id},${project},${task.canvas},${snapshot.kind},${snapshot.snapshot_version},${snapshot.content_sha256},'/workspace/.deepsonar/snapshots/analysis_context')`;
-    const generation = randomUUID();
-    const allocationReceipt = await recordWorkspaceSnapshotVolumeAllocation(snapshot.id, generation);
-    volumes.set(snapshot.id, { snapshotId: snapshot.id, generation, allocationReceipt, volumeName: workspaceSnapshotVolumeName(generation) });
+    await allocateVolume(snapshot.id);
     return snapshot;
+  }
+  async function allocateVolume(snapshotId: string) {
+    const generation = randomUUID();
+    const allocationReceipt = await recordWorkspaceSnapshotVolumeAllocation(snapshotId, generation);
+    volumes.set(snapshotId, { snapshotId, generation, allocationReceipt, volumeName: workspaceSnapshotVolumeName(generation) });
   }
   const snapshotRows = (id: string) => sql`SELECT * FROM canvas_workspace_snapshots JOIN workspace_snapshot_blobs USING(content_sha256) WHERE id=${id}`;
   const mounts = (id: string) => sql`SELECT * FROM job_workspace_snapshots WHERE snapshot_id=${id}`;
@@ -176,19 +180,26 @@ test("#2051 删除和清空重试共用外键保留规则", { timeout: 90_000 },
     const legacy = await seed(), current = await seed();
     const stale = await mount(legacy), live = await mount(current);
     const unmounted = await publish(legacy);
+    await allocateVolume(unmounted.id);
+    const bytes = await store.get(unmounted.blob_uri);
     await sql`UPDATE canvases SET status='archived', archived_at=now()-interval '366 days' WHERE id=${legacy.canvas}`;
     await sql`UPDATE jobs SET status='pending' WHERE id=${legacy.job}`;
-    const [start] = await sql`SELECT now() AS time`;
     await reapOrphanWorkspaceSnapshotVolumes(workspaceSnapshotVolumeManager);
     assert.equal((await snapshotRows(stale.id))[0].status, "active");
     assert.equal(volumes.has(stale.id), true);
-    const [backfilled] = await snapshotRows(unmounted.id);
-    assert.equal(backfilled.status, "archived");
-    assert.ok(backfilled.archived_at >= start.time);
-    assert.equal(await store.exists(unmounted.blob_uri), true);
+    assert.equal(volumes.has(unmounted.id), false);
+    // 宽限期即使已经耗尽，也不能把画布归档当作存量快照的归档授权。
+    await reapInactiveWorkspaceSnapshotsAndBlobs({ retentionHours: 0 });
+    const [preserved] = await snapshotRows(unmounted.id);
+    assert.equal(preserved.status, "active");
+    assert.equal(preserved.archived_at, null);
+    const download = await app.inject({ method: "GET",
+      url: `/projects/${project}/canvases/${legacy.canvas}/workspace-snapshots/${unmounted.id}/archive` });
+    assert.equal(download.statusCode, 200, download.body);
+    assert.deepEqual(download.rawPayload, bytes);
     await sql`UPDATE jobs SET status='failed' WHERE id=${legacy.job}`;
     await reapOrphanWorkspaceSnapshotVolumes(workspaceSnapshotVolumeManager);
-    assert.equal((await snapshotRows(stale.id))[0].status, "archived");
+    assert.equal((await snapshotRows(stale.id))[0].status, "active");
     assert.equal(volumes.has(stale.id), false);
     assert.equal(volumes.has(live.id), true);
   });

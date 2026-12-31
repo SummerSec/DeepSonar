@@ -26,7 +26,7 @@ import {
 import { sql } from "../../db.js";
 import { asSqlExecutor, type SqlExecutor } from "../../db-types.js";
 import { ControlInputError } from "../../control-input.js";
-import { runner } from "../../runtime.js";
+import { runner, workspaceSnapshotVolumeManager } from "../../runtime.js";
 import { settleWorkspaceSnapshots, type WorkspaceSnapshotCleanupTarget } from "../workspace-snapshots/index.js";
 import { recoverCancelledDerivedJob } from "../job-control/recovery.js";
 import {
@@ -1598,7 +1598,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     if (result.alreadyArchived) return { ...result.alreadyArchived, cancelled_jobs: 0 };
     const { row, cancelled, snapshots } = result;
     await settleCancelledCanvasJobs(cancelled);
-    await settleWorkspaceSnapshots(canvasId, snapshots);
+    await settleWorkspaceSnapshots(workspaceSnapshotVolumeManager, canvasId, snapshots);
     await audit(req, {
       action: "task.archive",
       resourceType: "canvas",
@@ -1672,7 +1672,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     // is best effort — the rows are already deleted and a teardown failure must not turn a
     // completed delete into an error for the caller.
     await settleCancelledCanvasJobs(cancelled);
-    await settleWorkspaceSnapshots(canvasId, result.snapshots);
+    await settleWorkspaceSnapshots(workspaceSnapshotVolumeManager, canvasId, result.snapshots);
 
     await audit(req, {
       action: "task.delete",

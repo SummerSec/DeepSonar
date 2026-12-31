@@ -405,12 +405,16 @@ async function reclaimBlob(db: typeof sql, store: BlobStore, query: WorkspaceSna
           AND NOT EXISTS (SELECT 1 FROM canvas_workspace_snapshots s WHERE s.content_sha256 = b.content_sha256)
         FOR UPDATE`;
       if (!blob) return null;
-      if (blob.blob_uri !== key) throw new Error("工作区快照内容地址与摘要不一致");
+      if (blob.blob_uri !== key) {
+        await tx`UPDATE workspace_snapshot_blobs SET gc_checked_at = clock_timestamp() WHERE content_sha256 = ${sha}`;
+        return { invalidUri: true } as const;
+      }
       await tx`UPDATE workspace_snapshot_blobs SET gc_pending = true, gc_checked_at = clock_timestamp()
         WHERE content_sha256 = ${sha}`;
       return { pending: blob.gc_pending };
     });
     if (!claim) return false;
+    if ("invalidUri" in claim) throw new Error("工作区快照内容地址与摘要不一致");
     // 提交意图后只发一次删除。超时、断连或重启后只读核实，不重放删除。
     if (!claim.pending) await store.delete?.(key);
     if (await store.exists(key)) throw new Error("工作区快照内容仍在，保留清理隔离");

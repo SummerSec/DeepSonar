@@ -139,6 +139,13 @@ export function buildWorkspaceSnapshotSandboxExtras(snapshot: unknown): {
 /** 将 WorkspaceSnapshotError 映射为脱敏 ControlInputError（可修正失败走 RepairFeedback）。 */
 export function workspaceSnapshotControlError(error: unknown): ControlInputError {
   if (error instanceof WorkspaceSnapshotError) {
+    if (error.statusCode === 503 && error.code === "workspace_snapshot_blob_gc_pending") {
+      return new ControlInputError(error.code, error.message, undefined, undefined, {
+        repairCategory: "transient_retryable",
+        retryable: true,
+        nextAction: "保留原文件，稍后使用相同的幂等键重试发布。",
+      });
+    }
     return new ControlInputError(
       error.statusCode === 403 ? "tool_not_allowed" : "invalid_payload",
       error.message,
@@ -493,6 +500,17 @@ export async function executeAgentListWorkspaceSnapshots(input: {
   }
 }
 
+/** 事务提交后释放运行缓存，清理失败不改变已提交的归档或删除结果。 */
+export async function settleWorkspaceSnapshots(
+  volumeManager: WorkspaceSnapshotVolumeManager,
+  canvasId: string,
+  snapshots: WorkspaceSnapshotCleanupTarget[],
+): Promise<void> {
+  if (!snapshots.length) return;
+  await reapOrphanWorkspaceSnapshotVolumes(volumeManager, snapshots)
+    .catch(err => warnSwallowedError("workspace-snapshots", "cleanup_workspace_snapshots", err, { canvasId }));
+}
+
 /** Reaper / 启动对账：按双门规则清扫非活跃只读卷，并执行无引用元数据与 CAS blob GC。 */
 export async function reapOrphanWorkspaceSnapshotVolumes(
   volumeManager: WorkspaceSnapshotVolumeManager,
@@ -546,17 +564,7 @@ export async function reapOrphanWorkspaceSnapshotVolumes(
       else if (outcome === "untracked") untracked += 1;
     }
   }
+  // 旧画布的归档状态仅决定是否回收运行卷，不能代替用户归档快照。
   const gc = await reapInactiveWorkspaceSnapshotsAndBlobs({ liveVolumeSnapshotIds, targets });
-  if (!targets) {
-    // 在本轮清理后补归档，从核实无活跃引用时重新计算宽限期。
-    await sql`UPDATE canvas_workspace_snapshots s SET status = 'archived', archived_at = now()
-      FROM canvases c WHERE c.id = s.canvas_id AND c.project_id = s.project_id
-       AND c.status = 'archived' AND s.status = 'active'
-       AND NOT EXISTS (
-         SELECT 1 FROM job_workspace_snapshots r JOIN jobs j ON j.id = r.job_id
-          WHERE r.snapshot_id = s.id AND (j.status IN ('pending', 'claimed', 'provisioning', 'running', 'waiting_human')
-            OR EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = j.id AND a.status = 'active'))
-       )`;
-  }
   return { removed, skippedActive, skippedConflict, volumeCleanupFailures, untracked, ...gc };
 }

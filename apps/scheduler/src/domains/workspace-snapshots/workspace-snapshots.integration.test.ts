@@ -502,6 +502,14 @@ if (!testDatabaseUrl) {
         const [remaining] = await sql`SELECT gc_pending FROM workspace_snapshot_blobs WHERE content_sha256 LIKE '0000000000%'`;
         assert.equal(remaining.gc_pending, true);
         assert.equal((await reapInactiveWorkspaceSnapshotsAndBlobs()).reclaimedBlobs, 1);
+
+        const invalidSha = "f".repeat(64);
+        await sql`INSERT INTO workspace_snapshot_blobs(content_sha256, archive_bytes, unpacked_bytes, file_count, blob_uri)
+          VALUES (${invalidSha}, 0, 0, 0, ${"workspace-snapshots/sha256/aa/" + invalidSha})`;
+        assert.equal((await reapInactiveWorkspaceSnapshotsAndBlobs()).blobDeleteFailures, 1);
+        const [invalid] = await sql`SELECT gc_checked_at, gc_pending FROM workspace_snapshot_blobs WHERE content_sha256 = ${invalidSha}`;
+        assert.ok(invalid.gc_checked_at);
+        assert.equal(invalid.gc_pending, false);
       } finally {
         resetBlobStore?.();
         if (endSql) await endSql();

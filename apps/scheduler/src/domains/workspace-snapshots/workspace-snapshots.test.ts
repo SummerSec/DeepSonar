@@ -15,9 +15,13 @@ import {
   WorkspaceSnapshotFrozenRef,
 } from "@deepsonar/shared-types";
 import { listProjectWorkspaceSnapshots } from "./application.js";
+import { NoopWorkspaceSnapshotVolumeManager } from "@deepsonar/runtime-sandbox";
 import { registerWorkspaceSnapshotRoutes } from "./routes.js";
+import { controlInputRejectionFields } from "../../control-input.js";
+import { controlRuntimeRejection } from "../platform-api/repair.js";
 import {
   collectRoleVisibleWorkspaceSnapshotsPage,
+  workspaceSnapshotControlError,
   filterWorkspaceSnapshotsForRole,
   type WorkspaceSnapshotFilterRow,
 } from "./runtime-bridge.js";
@@ -62,6 +66,22 @@ function makeFakeSession(handler: (sqlText: string, values: unknown[]) => Array<
     close: async () => undefined,
   };
 }
+
+test("#2042 publish_workspace_snapshot 清理隔离返回 503，同一请求可重试，无需修改目录", () => {
+  const error = workspaceSnapshotControlError(new WorkspaceSnapshotError(
+    "workspace_snapshot_blob_gc_pending", "清理结果待核实", { statusCode: 503 },
+  ));
+  const fields = controlInputRejectionFields(error);
+  const body = controlRuntimeRejection({
+    operation: "publish_workspace_snapshot", code: fields.errorCode, message: error.message, ...fields,
+  });
+  assert.equal(fields.statusCode, 503);
+  assert.equal(fields.path, undefined);
+  assert.equal(body.error_code, "workspace_snapshot_blob_gc_pending");
+  assert.equal(body.retryable, true);
+  assert.equal(body.repair.category, "transient_retryable");
+  assert.doesNotMatch(JSON.stringify(body), /source_dir|invalid_payload|model_correctable/);
+});
 
 test("unified access policy enforces project+canvas scope and blocks revoked content/freeze/provision", () => {
   const projectA = randomUUID();
@@ -679,7 +699,7 @@ test("project workspace snapshots query schema and route authz/validation bounda
       projectId: typeof scopeProject === "string" ? scopeProject : null,
     };
   });
-  registerWorkspaceSnapshotRoutes(app);
+  registerWorkspaceSnapshotRoutes(app, new NoopWorkspaceSnapshotVolumeManager());
 
   const projectA = randomUUID();
   const projectB = randomUUID();
