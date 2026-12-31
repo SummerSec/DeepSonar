@@ -636,7 +636,6 @@ export async function executeDeterministicVerifyJob(
       agentRole: "verify_finding",
     })
     : undefined;
-  const abortController = new AbortController();
   let enteredProvisioning = false;
   let provisionSettled = false;
   const provisionEffectId = `deterministic-provision:${attemptId}`;
@@ -663,7 +662,6 @@ export async function executeDeterministicVerifyJob(
         ...(runtimeImageKey ? { requireRuntimeManual: isOfficialRuntimeImageKey(runtimeImageKey) } : {}),
         ...(expectedRuntimeManual !== undefined ? { expectedRuntimeManual } : {}),
         ...(trafficAudit ? { trafficAudit } : {}),
-        signal: abortController.signal,
         ...(deps?.persistAndFinalize
           ? {}
           : {
@@ -836,18 +834,7 @@ export async function executeDeterministicVerifyJob(
     summary,
   });
   if (!persisted.settled) {
-    return {
-      settled: false,
-      status: "skipped",
-      outcome: null,
-      findingId,
-      verifierJobId,
-      factNodeId: null,
-      error_codes: [],
-      reasons: ["verify_job_finalize_skipped"],
-      evaluation: verified.evaluation,
-      fact: null,
-    };
+    throw new Error(`deterministic verify job ${jobId} entered running but persistAndFinalize returned unsettled`);
   }
 
   return {

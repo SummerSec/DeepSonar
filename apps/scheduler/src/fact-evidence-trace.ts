@@ -192,7 +192,23 @@ export async function loadFactEvidenceTrace(
       )),
     );
     const retainedAttemptScope = row.attempt_id ? String(row.attempt_id) : "platform_verifier";
-    const retained = sourceValid ? await inspectFactRetainedEvidence(jobId!, retainedAttemptScope, verification.artifact_refs, evidenceBudget)
+    const platformVerifierCasDigests = isPlatformVerifier && Array.isArray(verification.artifact_refs)
+      ? new Set(
+        verification.artifact_refs
+          .map((ref) => (ref && typeof ref === "object" ? String((ref as Record<string, unknown>).sha256 ?? "") : ""))
+          .map((sha) => sha.replace(/^sha256:/, "").toLowerCase())
+          .filter((sha) => /^[a-f0-9]{64}$/.test(sha)),
+      )
+      : undefined;
+    const retained = sourceValid
+      ? await inspectFactRetainedEvidence(
+        jobId!,
+        retainedAttemptScope,
+        verification.artifact_refs,
+        evidenceBudget,
+        undefined,
+        platformVerifierCasDigests ? { allowPlatformVerifierCasDigests: platformVerifierCasDigests } : undefined,
+      )
       : { observed: {}, readable: false, reason: "fact_evidence_source_unavailable_or_changed" };
     if (retained.readable) byteVerified.add(String(row.id));
     const hasControlCheck = verification.control_check !== undefined && verification.control_check !== null;

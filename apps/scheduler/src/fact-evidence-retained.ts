@@ -12,7 +12,8 @@ export interface FactRetainedEvidenceInspection {
 }
 /** Exact scoped references only. Observations come from retained bytes, never manifest declarations. */
 export async function inspectFactRetainedEvidence(jobId: string, attemptId: string, refs: unknown,
-  budget: EvidenceReadBudget, blobDir?: string): Promise<FactRetainedEvidenceInspection> {
+  budget: EvidenceReadBudget, blobDir?: string,
+  options?: { allowPlatformVerifierCasDigests?: ReadonlySet<string> }): Promise<FactRetainedEvidenceInspection> {
   const fail = (reason: string): FactRetainedEvidenceInspection => ({ observed: {}, readable: false, reason });
   if (!Array.isArray(refs) || !refs.length) return fail("evidence_refs_missing");
   if (refs.length > 20) return fail("evidence_refs_over_limit");
@@ -28,10 +29,15 @@ export async function inspectFactRetainedEvidence(jobId: string, attemptId: stri
     const normalizedSha = sha256.replace(/^sha256:/, "").toLowerCase();
     const casMatch = CAS_SHA256_URI_RE.exec(uri);
     if (uri.startsWith("deterministic-verify/") || casMatch) {
+      const allowed = options?.allowPlatformVerifierCasDigests;
+      const digestFromUri = casMatch ? casMatch[1]!.toLowerCase() : normalizedSha;
+      if (!allowed || !allowed.has(digestFromUri)) {
+        return fail("evidence_scope_mismatch");
+      }
       let blobKey: string;
       try {
         blobKey = casMatch
-          ? deterministicVerifyBlobUri(casMatch[1]!.toLowerCase())
+          ? deterministicVerifyBlobUri(digestFromUri)
           : assertDeterministicVerifyBlobUri(uri);
       } catch {
         return fail("evidence_scope_mismatch");
@@ -62,7 +68,7 @@ export async function inspectFactRetainedEvidence(jobId: string, attemptId: stri
         budget.bytes -= bytes.byteLength;
         const actualSha = createHash("sha256").update(bytes).digest("hex");
         if (actualSha !== item.sha256) {
-          reasons.push("evidence_digest_mismatch");
+          reasons.push("evidence_content_mismatch");
           continue;
         }
         observed[item.uri] = actualSha;

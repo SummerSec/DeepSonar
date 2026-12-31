@@ -524,7 +524,7 @@ test("allow_egress=true 透传 egress 与 trafficAudit、destroy 失败保留 sa
   const saJob = makeJob({
     agent_snapshot_json: {
       ...(makeJob().agent_snapshot_json as Record<string, unknown>),
-      shared_assets_isolation_mode: "normal",
+      shared_assets_isolation_mode: "independent_review",
       shared_assets: [
         {
           asset_id: "asset-1",

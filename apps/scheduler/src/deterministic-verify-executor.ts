@@ -301,6 +301,38 @@ export function createSandboxManagedDeterministicExecutor(
             : null,
         };
       }
+      const attackWorkdirCheck = resolveSafeWorkdir(spec.replay_command.workdir);
+      const controlWorkdirCheck = spec.control_baseline
+        ? resolveSafeWorkdir(spec.control_baseline.replay_command.workdir)
+        : { ok: true as const };
+      if (!attackWorkdirCheck.ok) {
+        return {
+          attack: buildEmptyDeniedObservation({
+            runtimeDigest: validContext.runtimeImageRef,
+            reason: attackWorkdirCheck.reason,
+          }),
+          control: spec.control_baseline
+            ? buildEmptyDeniedObservation({
+              runtimeDigest: validContext.runtimeImageRef,
+              reason: attackWorkdirCheck.reason,
+            })
+            : null,
+        };
+      }
+      if (!controlWorkdirCheck.ok) {
+        return {
+          attack: buildEmptyDeniedObservation({
+            runtimeDigest: validContext.runtimeImageRef,
+            reason: controlWorkdirCheck.reason,
+          }),
+          control: spec.control_baseline
+            ? buildEmptyDeniedObservation({
+              runtimeDigest: validContext.runtimeImageRef,
+              reason: controlWorkdirCheck.reason,
+            })
+            : null,
+        };
+      }
 
       const sandboxJobId = validContext.verifyJobId?.trim() || verifierJobId;
       const attemptId = validContext.attemptId ?? `det-verify-${verifierJobId}`;
