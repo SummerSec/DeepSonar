@@ -2,9 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp, stat, chmod, rm, writeFile, readFile, readdir} from 'node:fs/promises';
 import {readFileSync} from 'node:fs';
-import {spawn, spawnSync} from 'node:child_process';
+import childProcess, {spawn, spawnSync} from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
+import {hostAdapter} from './platform-upgrade-host.mjs';
 import {createHash} from 'node:crypto';
-import {gunzipSync} from 'node:zlib';
+import {gunzipSync, gzipSync} from 'node:zlib';
+import {EventEmitter} from 'node:events';
+import {Readable, Writable} from 'node:stream';
 import {fileURLToPath} from 'node:url';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -75,16 +79,102 @@ test('schema CLI exit status must agree with its structured success report', asy
 // alongside a *successful* status. That turned a good backup into a failed step.
 import {isRunFailure, runFailureMessage} from './platform-upgrade-maintenance-transport.mjs';
 
-test('a successful child with EPIPE is not a failure', () => {
+test('只有读取目录且正常退出时才接受标准输入 EPIPE', () => {
   const epipe = {status: 0, signal: null, error: Object.assign(new Error('write EPIPE'), {code: 'EPIPE'})};
-  assert.equal(isRunFailure(epipe, [0]), false);
-  assert.equal(isRunFailure(epipe, [0, 1]), false);
+  const list = {allowStdinEarlyClose: true};
+  assert.equal(isRunFailure(epipe, [0], list), false);
+  assert.equal(isRunFailure(epipe, [0, 1], list), false);
+  assert.equal(isRunFailure(epipe), true);
+  assert.equal(isRunFailure({...epipe, status: 1}, [0, 1], list), true);
+  for (const code of ['ETIMEDOUT', 'ENOBUFS', 'ENOENT', undefined]) {
+    assert.equal(isRunFailure({status: 0, error: Object.assign(new Error(), {code})}, [0], list), true);
+  }
   // A missing binary (status null) stays a failure even with an `error` object.
   assert.equal(isRunFailure({status: null, error: Object.assign(new Error('spawn failed'), {code: 'ENOENT'})}, [0]), true);
   assert.equal(isRunFailure({status: 1}, [0]), true);
   assert.equal(isRunFailure({status: 1}, [0, 1]), false);
   assert.equal(isRunFailure({status: 125}, [0, 1]), true);
   assert.equal(isRunFailure(undefined, [0]), true);
+});
+
+test('两种宿主入口的同步命令都拒绝带错误的零退出码，只有读目录可提前关闭输入', async t => {
+  let code;
+  const mock = t.mock.method(childProcess, 'spawnSync', () => ({
+    status: 0, stdout: Buffer.from('目录'), error: Object.assign(new Error(), {code}),
+  }));
+  syncBuiltinESMExports();
+  t.after(() => {mock.mock.restore(); syncBuiltinESMExports();});
+  const {run} = createMaintenanceTransport({compose: ['compose'], commandEnv: {}});
+  const host = hostAdapter();
+  const list = ['exec', '-i', 'postgres', 'pg_restore', '--list'];
+  const input = Buffer.from('PGDMP');
+  for (code of ['ETIMEDOUT', 'ENOBUFS', 'ENOENT', 'EPIPE']) {
+    const expected = new RegExp('exit 0, error ' + code);
+    await assert.rejects(host.recoveryClaims(), expected);
+    assert.throws(() => run(['exec', '-i', 'postgres', 'pg_restore'], input), expected);
+    assert.throws(() => run(list), expected);
+    assert.throws(() => run(['exec', '-i', 'postgres', 'pg_restore', '-d', '--list'], input), expected);
+    if (code === 'EPIPE') assert.equal(run(list, input).toString(), '目录');
+    else assert.throws(() => run(list, input), expected);
+  }
+});
+
+test('归档恢复遇到输入中断，先收集退出码，进程不退出时及时停止并保留流错误', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'maintenance-consumer-'));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const filePath = join(directory, 'backup.gz');
+  await durablePrivateWrite(filePath, gzipSync('PGDMP-data'));
+  for (const code of ['EPIPE', 'ECONNRESET', null]) {
+    for (const hung of [false, true]) {
+      const signals = [];
+      const transport = createMaintenanceTransport({
+        compose: ['compose'], run: () => Buffer.from('a'.repeat(64)), archiveTimeoutMs: 2000,
+        spawn: () => {
+          const child = new EventEmitter();
+          child.stdin = new Writable({write(_chunk, _encoding, callback) {
+            if (code) callback(Object.assign(new Error(code), {code}));
+            else this.destroy();
+            if (!hung) setImmediate(() => child.emit('close', 7, null));
+          }});
+          child.kill = signal => {signals.push(signal); child.emit('close', null, signal);};
+          // 模拟进程仍存活，让未按时停止的实现能明确超时失败。
+          const timer = setTimeout(() => child.emit('close', 9, null), 1500);
+          child.once('close', () => clearTimeout(timer));
+          return child;
+        },
+      });
+      await assert.rejects(transport.restoreArchiveFile({filePath}),
+        hung ? new RegExp(code ?? 'closed unexpectedly') : /docker exec exit 7/);
+      assert.deepEqual(signals, hung ? ['SIGTERM'] : []);
+    }
+  }
+});
+
+test('备份超时、缓冲区溢出或启动失败时，即使进程返回 0 也不保留备份', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'maintenance-transport-'));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  for (const code of ['ETIMEDOUT', 'ENOBUFS', 'ENOENT', 'EPIPE']) {
+    const transport = createMaintenanceTransport({
+      compose: ['compose'],
+      run: () => Buffer.from('a'.repeat(64)),
+      archiveTimeoutMs: 100,
+      spawn: () => {
+        const child = new EventEmitter();
+        child.stdout = Readable.from([Buffer.from('PGDMP-partial')]);
+        const timer = setTimeout(() => child.emit('close', 0, null), 1_000);
+        child.once('close', () => clearTimeout(timer));
+        child.kill = () => child.emit('close', 0, null);
+        if (code !== 'ETIMEDOUT') queueMicrotask(() => {
+          child.emit('error', Object.assign(new Error(), {code}));
+          child.emit('close', 0, null);
+        });
+        return child;
+      },
+    });
+    await assert.rejects(transport.dumpArchiveToFile({filePath: join(directory, code)}),
+      new RegExp('docker exec exit 0, error ' + code));
+    assert.deepEqual(await readdir(directory), []);
+  }
 });
 
 test('failure detail carries exit status instead of "output suppressed", and hides stderr by default', () => {
@@ -175,6 +265,10 @@ test('streaming dumpArchiveToFile, listArchiveFile, and restoreArchiveFile pipe 
         process.exit(0);
       }
       if (args[0] === 'exec' && args.includes('pg_restore')) {
+        if (mode === 'restore-early-exit') {
+          process.stdin.once('data', () => process.exit(0));
+          return;
+        }
         if (mode === 'restore-fail') {
           process.stderr.write('password=secret-db-pass restore error');
           process.exit(1);
@@ -277,6 +371,10 @@ test('streaming dumpArchiveToFile, listArchiveFile, and restoreArchiveFile pipe 
   assert.equal(JSON.stringify(restoreRecord.args).includes('super-secret-restore-pass'), false);
   assert.equal(restoreRecord.total, dumpResult.uncompressedBytes);
   assert.equal(restoreRecord.sha256, expectedUncompressedHash);
+  await assert.rejects(
+    transportFor('restore-early-exit').restoreArchiveFile({filePath: backupPath, expectedHash: dumpResult.sha256}),
+    /EPIPE|ECONNRESET|closed unexpectedly/,
+  );
   await assert.rejects(
     transportFor('restore-fail').restoreArchiveFile({
       role: 'ds_maint',

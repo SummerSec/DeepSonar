@@ -107,7 +107,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
    - `DELETE /shared-assets/:id` 现要求必传请求头 `X-Expected-Version-Id`（已确认的 `version_id`）。旧页面、独立客户端及滚动更新期间缺头或格式非法请求统一返回 `400`，不修改资产也不写删除审计；服务端严禁自动重取最新版代删，调用方须刷新页面或升级客户端后再携带已确认的 `version_id` 提交。事务在行锁内复核写权限与当前版本，正文换版导致旧确认过期时返回 `409 asset_version_conflict` 且不删除或归档。无引用时删除资产元数据并保留内容供后续回收，有作业或消息引用时转为归档。隔离资产拒绝归档和删除，无论是否存在历史引用。
    - [删除时](../apps/scheduler/src/domains/shared-assets/application.ts)还要检查作业快照中的候选目录。即使候选版本没有单独写入绑定表，快照引用的资产也只归档，保留原版本和内容摘要。
    - 项目包导入导出仍在 `/projects/:projectId/transfer`。本次未扩大原件导出范围。
-3. **两阶段清理、画布工件回收与安全孤儿 Blob GC（#2014，schema 118）**：
+3. **两阶段清理、画布工件回收与安全孤儿 Blob GC（#2014，schema 119）**：
    - `project_reusable` 逻辑归档（默认 90 天，`retention_days`）与物理删除解耦：滑动窗口取最新版本创建时间、`restored_at`、`last_used_at`（含消息附件时间）与最近成功访问时间；历史交付、报告引用与消息附件不再永久阻止逻辑归档，归档后仍可经 ADR-0032 报告引用与消息附件端点复查。活跃作业候选、隔离与非项目作用域仍受保护。
    - `archived` 物理清理（默认 30 天宽限，`archived_purge_days`）：仅清理已超过宽限期且无报告引用、无人工消息附件、无活跃作业候选的归档资产；普通已完成作业不再永久阻塞清理。
    - `canvas_artifact` 物理清理：任务重置或删除画布时（`wipeCanvasRuntimeData`）即时删除本画布未提升且无跨画布活跃作业/报告/消息引用的画布工件；定期巡检清理超过 `canvas_artifact_retention_days`（默认 7 天）且所属画布无活跃作业、无外部引用的工件。

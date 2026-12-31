@@ -332,7 +332,7 @@ if (!testDatabaseUrl) {
       );
       const [crossCanvasState] = await sql`
         SELECT j.status,
-          (SELECT COUNT(*)::int FROM events WHERE event_id = ${crossCanvasEventId}) AS events,
+          (SELECT COUNT(*)::int FROM events WHERE job_id = ${crossCanvasHub.jobId} AND event_id = ${crossCanvasEventId}) AS events,
           (SELECT COUNT(*)::int FROM canvas_nodes WHERE job_id = ${crossCanvasHub.jobId} AND node_type = 'human') AS human_nodes
         FROM jobs j WHERE j.id = ${crossCanvasHub.jobId}`;
       assert.deepEqual(crossCanvasState, { status: "running", events: 0, human_nodes: 0 });

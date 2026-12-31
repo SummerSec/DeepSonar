@@ -372,13 +372,13 @@ async function appendAndApplyBundle(
           || receipt.attempt_id!==ingest.attemptId) throw new ControlInputError('invalid_payload','Event key belongs to a different accepted control proposal');
       }
       const dedup = await tx`
-        INSERT INTO event_dedup (event_id, job_id) VALUES (${envelope.event_id}, ${jobId})
-        ON CONFLICT (event_id) DO NOTHING
+        INSERT INTO event_dedup (job_id, event_id) VALUES (${jobId}, ${envelope.event_id})
+        ON CONFLICT (job_id, event_id) DO NOTHING
         RETURNING event_id`;
       if (dedup.length === 0) {
-        const [prior] = await tx`SELECT job_id,type,payload_json FROM events WHERE event_id=${envelope.event_id}`;
+        const [prior] = await tx`SELECT type,payload_json FROM events WHERE job_id=${jobId} AND event_id=${envelope.event_id}`;
         if (envelope.type === "plan" || (prior?.type === "plan" && prior.payload_json?.revision)) {
-          if (!prior || prior.job_id !== jobId || prior.type !== envelope.type
+          if (!prior || prior.type !== envelope.type
             || controlInputDigest(prior.payload_json) !== controlInputDigest(envelope.payload)) {
             throw new ControlInputError("invalid_payload", "Plan event key belongs to a different input or operation");
           }
@@ -472,7 +472,7 @@ export function createEventIngestionApplication(
     if (options.preflightPlan) {
       for (const envelope of envelopes) {
         if (envelope.type !== "plan") continue;
-        const [deduped] = await db`SELECT 1 FROM event_dedup WHERE event_id = ${envelope.event_id}`;
+        const [deduped] = await db`SELECT 1 FROM event_dedup WHERE job_id = ${jobId} AND event_id = ${envelope.event_id}`;
         if (deduped) continue;
         const preflighted = await options.preflightPlan(db, jobId, envelope);
         if (preflighted) preflightedPlans.set(envelope.event_id, preflighted);

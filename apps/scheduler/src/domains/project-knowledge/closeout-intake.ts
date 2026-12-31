@@ -190,7 +190,7 @@ export async function submitTaskKnowledgeSuggestion(context: PlatformRuntimeHand
       const { receipt_ref, receipt_status } = prior.result_json as Record<string, unknown>;
       return { accepted: true, operation, receipt_ref, receipt_status };
     }
-    const [used] = await tx`SELECT event_id FROM event_dedup WHERE event_id=${key}`;
+    const [used] = await tx`SELECT event_id FROM event_dedup WHERE job_id=${jobId} AND event_id=${key}`;
     if (used || await readControlReceiptByKey(tx, jobId, key)) {
       return rejectSuggestionStop(
         "KNOWLEDGE_IDEMPOTENCY_CONFLICT",

@@ -1998,13 +1998,6 @@ export interface ProviderCredential {
   };
 }
 
-export interface CredentialUpdateResponse extends ProviderCredential {
-  impact?: {
-    role_config_count: number;
-    pending_job_count: number;
-  };
-}
-
 export type RuntimeImageTrustStatus = "quarantined" | "scanning" | "trusted" | "disabled" | "rejected" | "revoked";
 
 export interface RuntimeImageSummary {
@@ -3773,7 +3766,7 @@ export const api = {
     settings_config?: Record<string, unknown>;
     meta?: Record<string, unknown>;
   }) => send<ProviderCredential>("POST", "/credentials", c),
-  /** 更新非敏感字段（名称 / provider / 项目 / base_url / settingsConfig 等）；密钥仍走 rotate */
+  /** 更新凭据。协议或 CLI 绑定变更遇到未结束任务时返回 409，原任务保留冻结配置。 */
   updateCredential: (
     id: string,
     patch: {
@@ -3785,7 +3778,7 @@ export const api = {
       settings_config?: Record<string, unknown>;
       meta?: Record<string, unknown>;
     },
-  ) => send<CredentialUpdateResponse>("PATCH", `/credentials/${id}`, patch),
+  ) => send<ProviderCredential>("PATCH", `/credentials/${id}`, patch),
   rotateCredential: (id: string, secret: string) =>
     send<ProviderCredential>("POST", `/credentials/${id}/rotate`, { secret }),
   setCredentialStatus: (id: string, status: "active" | "disabled" | "rotation_required") =>

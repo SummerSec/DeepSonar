@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 118);
+INSERT INTO schema_meta (id, version) VALUES ('global', 119);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -268,9 +268,10 @@ CREATE INDEX job_attempt_effects_recovery_idx ON job_attempt_effects (status, re
   WHERE status IN ('effect_pending', 'unknown');
 
 CREATE TABLE event_dedup (
-  event_id text PRIMARY KEY,
+  event_id text NOT NULL,
   job_id uuid NOT NULL,
-  first_seen_at timestamptz NOT NULL DEFAULT now()
+  first_seen_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (job_id, event_id)
 );
 
 CREATE TABLE events (

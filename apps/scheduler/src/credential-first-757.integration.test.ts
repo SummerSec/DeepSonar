@@ -139,9 +139,9 @@ if (!testDatabaseUrl) {
       const projectRoleWrite = await app.inject({ method: "PUT", url: `/projects/${projectId}/role-configs/${role.id}`, payload: { agent_cli: "pi", model: "claude-sonnet-4" } });
       assert.equal(projectRoleWrite.statusCode, 400, projectRoleWrite.payload);
       await t.test("#1002 two same-project pool accounts freeze independently and execute through the real Gateway", async () => {
-        const [http, core, gateway, attempts, recovery] = await Promise.all([
+        const [http, core, gateway, dispatcher, recovery] = await Promise.all([
           import("node:http"), import("./core.js"), import("./gateway.js"),
-          import("./domains/job-attempt/application.js"), import("./domains/job-control/rerun.js"),
+          import("./dispatcher.js"), import("./domains/job-control/rerun.js"),
         ]);
         const seenKeys: string[] = [];
         const upstream = http.createServer((request, response) => {
@@ -171,6 +171,16 @@ if (!testDatabaseUrl) {
           const selected = [firstJob, secondJob].map(job => String(job.agent_snapshot_json.credential_id));
           assert.deepEqual([...selected].sort(), [...ids].sort(), "both accounts are used without changing the project default");
           const before = [firstJob, secondJob].map(job => structuredClone(job.agent_snapshot_json));
+          // #2058：迁移被拒后，原任务必须仍能凭完整的冻结配置通过下方 Gateway 请求。
+          assert.equal(firstJob.status, "pending");
+          const migration = await app.inject({ method: "PATCH", url: `/credentials/${selected[0]}`, payload: { provider: "gateway" } });
+          assert.equal(migration.statusCode, 409, migration.payload);
+          assert.equal(migration.json().error_code, "CREDENTIAL_IN_USE_BY_RUNNING_JOBS");
+          assert.deepEqual(migration.json().affected_jobs, [{ id: firstJob.id, status: "pending" }]);
+          const [unchanged] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id=${firstJob.id}`;
+          assert.deepEqual(unchanged.agent_snapshot_json, before[0]);
+          const claimed = await dispatcher.claimPendingJobs();
+          assert.deepEqual(claimed.map(job => job.id).sort(), [firstJob.id, secondJob.id].sort());
           await assertReadinessCli("pi");
           await core.createJob({ projectId, canvasId, type: "audit", maxRequests: 2 });
           const refreshed = await recovery.resolveCurrentSnapshotForExistingJob(sql, firstJob);
@@ -179,7 +189,6 @@ if (!testDatabaseUrl) {
             const credentialId = selected[index]!;
             assert.equal(job.agent_snapshot_json.runtime_profile.provider_ref.credential_id, credentialId);
             await sql`UPDATE jobs SET status='running', started_at=now(), lease_expires_at=now()+interval '1 hour' WHERE id=${job.id}`;
-            await sql.begin(tx => attempts.createAttempt(tx as unknown as typeof sql, String(job.id)));
             const token = await gateway.mintJobToken({ jobId: String(job.id), projectId, credentialId, workload: "main", ttlSec: 3600, maxRequests: 2 });
             const response = await gatewayApp.inject({ method: "POST", url: "/gateway/v1/messages",
               headers: { authorization: `Bearer ${token.plaintext}`, "x-deepsonar-request-id": randomUUID(), "x-deepsonar-workload": "main" },

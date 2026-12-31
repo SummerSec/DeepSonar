@@ -28,7 +28,7 @@ export type CompletionReceipt = {
   recovery_ref?: string;
 };
 
-/** Both identities are Job-scoped because event_dedup has a global primary key. */
+/** 同一 Job 的回执和完成事件使用不同的事件 ID，重放时各自保持稳定。 */
 function completionIdentity(kind: "done", jobId: string, key: string): string {
   const hex = createHash("sha256").update(`deepsonar:completion-${kind}:v1:${jobId}:${key}`).digest("hex");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;

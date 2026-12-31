@@ -365,7 +365,7 @@ export function createProjectKnowledgeApplication({ db, governanceHash }: Knowle
         if (envelope.type !== "knowledge" || jobId !== actor.jobId || ingest?.jobStatusAtLock !== "running" || ingest.attemptId !== actor.attemptId) return reject("KNOWLEDGE_JOB_INACTIVE", "Job changed before knowledge settlement");
         // The ingestion transaction already owns the Job lock. An earlier read
         // outside this boundary cannot reserve a key against concurrent completion.
-        const [revision] = await tx`SELECT id FROM events WHERE event_id=${key} AND type='plan' AND payload_json ? 'revision'`;
+        const [revision] = await tx`SELECT id FROM events WHERE job_id=${jobId} AND event_id=${key} AND type='plan' AND payload_json ? 'revision'`;
         if (revision) throw new KnowledgeOperationError("KNOWLEDGE_IDEMPOTENCY_CONFLICT", "Idempotency key belongs to a Plan revision", "permanent_failure", "Stop this knowledge proposal; the key belongs to a Plan revision, not a knowledge receipt. Preserve the original Plan request and report its key ownership conflict to Scheduler; do not replay with a new key.");
         if (await readControlReceiptByKey(tx, jobId, key)) {
           throw new KnowledgeOperationError("KNOWLEDGE_IDEMPOTENCY_CONFLICT", "Idempotency key belongs to a control receipt", "permanent_failure", "Stop this knowledge proposal; the key belongs to a control receipt, not a knowledge receipt. Preserve the original control request and report its key ownership conflict to Scheduler; do not replay with a new key.");
