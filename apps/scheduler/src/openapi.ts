@@ -6,7 +6,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
 import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetRetentionSweep, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
-import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
+import { DeviceLeaseReleaseResponse, HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -664,7 +664,11 @@ const OPS: Op[] = [
   { method: "patch", path: "/devices/{id}", summary: "设备管理动作（enable / maintenance / revoke）；有在途租约时 revoke 返回 409", scope: "admin", tags: ["Devices"] },
   { method: "delete", path: "/devices/{id}", summary: "删除设备登记（有在途租约时 409，需先强制释放）", scope: "admin", tags: ["Devices"] },
   { method: "get", path: "/device-leases", summary: "设备租约列表（按 job / project / device / state 过滤）", scope: "tasks:read", tags: ["Devices"] },
-  { method: "post", path: "/device-leases/{id}/release", summary: "强制释放租约（人工抢回设备；设备回 idle 并同步 rig）", scope: "admin", tags: ["Devices"] },
+  {
+    method: "post", path: "/device-leases/{id}/release", scope: "admin", tags: ["Devices"],
+    summary: "强制释放该 Job 的在途设备租约，返回平台释放数与各 rig 的准入推送结果",
+    responses: { "200": z.toJSONSchema(DeviceLeaseReleaseResponse, { target: "openapi-3.0" }) },
+  },
   { method: "get", path: "/devices/{id}/events", summary: "设备控制面事件时间线（append-only）", scope: "tasks:read", tags: ["Devices"] },
   // meta
   {

@@ -142,7 +142,7 @@ Job pending → claimed（申请设备，写 pending 租约）
   网络与契约不符映射为稳定代号且不回显 broker 正文，未知结果只读回不自动重放。
   平台仅下发 `idle` 且没有 `pending` / `active` 租约的设备。每条记录携带 `project_id`，只有显式 `null` 表示共享池；缺失归属的旧记录不能参与分配，升级后须重新同步。
   Scheduler 在申请前查验 Job、Attempt 和可租登记项，并用 `eligible_keys` 限定本次候选。Broker 取候选、rig 准入和申请项目范围的交集，签发后再次检查项目归属。
-  Scheduler 收到回执后按原登记 ID、key、rig、传输类型、项目与空闲状态做条件更新。更新失败或独占索引冲突时，按 Broker 签发的租约 ID 归还，不自动创建设备。终态释放和过期回收后重新同步准入集合。
+  Scheduler 收到回执后按原登记 ID、key、rig、传输类型、项目与空闲状态做条件更新。平台直接使用 Broker 签发的租约 ID，不自动创建设备。回滚、终态、人工释放与过期回收使用同一 ID，账本未命中时记录告警。释放或回收后重新同步准入集合。详见[设备租约释放](architecture/09-interface-specs.md#设备租约释放2033)。
   管理端点：`GET /devices`、`POST /devices`（`key` = broker 侧设备句柄，`UNIQUE(key)` 唯一标识设备）、
   `PATCH /devices/:id`（`enable` / `maintenance` / `revoke`）、`DELETE /devices/:id`、
   `GET /device-leases`、`POST /device-leases/:id/release`、`GET /devices/:id/events`（append-only）。
@@ -155,7 +155,7 @@ Job pending → claimed（申请设备，写 pending 租约）
   `ci:smoke:device`（真机 rig，未配置时 skip）。
 - 管理面板：Web 平台级 `/devices` 页面（`apps/web/src/pages/DevicesPage.tsx`）——逐 rig 准入摘要、登记列表
   （含 rig 列）、租约列表，以及登记（可选目标 rig）/ 启用 / 转维护 / 下架 / 删除与强制释放；写操作仅 `admin`
-  可用，只读角色仅看列表。
+  可用，只读角色仅看列表。强制释放后，页面逐个显示推送结果，部分失败时保留已释放的结果并提示失败原因。
 - **多 rig（schema v50）**：默认 rig 仍是 `DEEPSONAR_DEVICE_BROKER_URL`（id = `default`），其余 rig 由
   `DEEPSONAR_DEVICE_RIGS`（`;` 分隔的 `id=http(s)://host:port|token`）声明；设备归属进 `devices.rig_id`
   （`CHECK` 约束 + 索引），端点与入站凭据**只来自平台配置**，不落库、不进 evidence。写操作按 rig 分组

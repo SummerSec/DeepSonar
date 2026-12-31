@@ -1,5 +1,5 @@
 import {
-  assetFacets, type AssetClassification, type AssetClassificationDetail, type AssetClassificationOverride,
+  assetFacets, DeviceLeaseReleaseResponse, type AssetClassification, type AssetClassificationDetail, type AssetClassificationOverride,
   type AssetSelections, type FindingAttentionScope, type FindingInconclusiveBody, type FindingVerificationControl,
   type SharedAssetArtifactRole, type SharedAssetDirectorySort, type SharedAssetLifecycle, type SharedAssetListStatus,
   type SharedAssetRetentionAction, type SharedAssetRetentionProjection, type SharedAssetRetentionSweepResult,
@@ -2897,14 +2897,7 @@ export interface DeviceRegistry {
 }
 
 /** 一次写操作向每个已配置 rig 的推送结果。 */
-export interface DeviceRigPush {
-  rig: string;
-  devices: number;
-  ok: boolean;
-  revision?: number;
-  mode?: string;
-  reason?: string;
-}
+export type DeviceRigPush = DeviceLeaseReleaseResponse["rig_pushes"][number];
 
 export interface DeviceRegistrationBody {
   key: string;
@@ -2936,11 +2929,14 @@ export const api = {
       "DELETE",
       `/devices/${id}`,
     ),
-  releaseDeviceLease: (id: string) =>
-    send<{ released: number; rig_pushes: DeviceRigPush[] }>(
-      "POST",
-      `/device-leases/${id}/release`,
-    ),
+  releaseDeviceLease: async (id: string) => {
+    const path = `/device-leases/${id}/release`;
+    const receipt = DeviceLeaseReleaseResponse.safeParse(await send<unknown>("POST", path));
+    if (!receipt.success) throw new ApiResponseFormatError({
+      path, status: 200, reason: "invalid_shape", message: "租约释放结果不完整，请刷新列表核对。",
+    });
+    return receipt.data;
+  },
 
   dashboardOverview: () => get<DashboardOverview>("/dashboard/overview"),
   dashboardOps: () => get<DashboardOps>("/dashboard/ops"),

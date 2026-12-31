@@ -894,9 +894,9 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：Job 终态、Lease 过期或人工强制释放必须幂等归还 Broker 租约、把设备置回 idle/相应状态并追加 device_events；释放失败必须可观测且由 Broker TTL/Reaper 兜底。
 - **决策来源**：设备泄漏会阻塞后续任务，外部 Broker 失败不能让数据库永远保持 leased。
-- **实现状态**：as-built；释放和过期各有统一入口与 append-only 事件。
+- **实现状态**：as-built；平台与 Broker 共用租约 ID，回滚与释放校验 Broker 回执。人工释放返回平台释放数和逐 rig 推送结果，详见[设备租约释放](09-interface-specs.md#设备租约释放2033)。
 - **代码入口**：[Device release](../../apps/scheduler/src/domains/device/application.ts)、[device routes](../../apps/scheduler/src/domains/device/routes.ts)、[device schema](../../database/schema.sql)。
-- **验证证据**：`pnpm ci:unit:device-lease`、`pnpm ci:integration:device-lease`、`pnpm ci:unit:job-lifecycle`。
+- **验证证据**：`pnpm ci:unit:device-lease`、`pnpm ci:integration:device-lease`、`pnpm ci:unit:job-lifecycle`、`pnpm ci:unit:authz`、`pnpm ci:unit:web-facts`。
 
 ### FR-ASSET-001 Shared Asset scope 与 CAS
 

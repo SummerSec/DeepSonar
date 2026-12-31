@@ -120,26 +120,32 @@ test("broker acquire maps untrusted responses into the two stable device errors"
   }
 });
 
-test("release treats an unknown lease as already released and surfaces transport failures", async () => {
-  const { DeviceNotAvailableError, releaseDeviceOnBroker } = await import(
-    "./broker-client.js"
-  );
-  const originalFetch = globalThis.fetch;
-  try {
-    for (const status of [200, 404]) {
-      globalThis.fetch = (async () =>
-        new Response("{}", { status })) as typeof fetch;
-      await releaseDeviceOnBroker({ leaseId: "lease-1", deviceKey: "rig-1", rig: testRig });
-    }
-    globalThis.fetch = (async () =>
-      new Response("{}", { status: 500 })) as typeof fetch;
-    await assert.rejects(
-      () => releaseDeviceOnBroker({ leaseId: "lease-1", deviceKey: "rig-1", rig: testRig }),
-      (error: unknown) => error instanceof DeviceNotAvailableError,
-    );
-  } finally {
-    globalThis.fetch = originalFetch;
+test("释放租约区分命中、账本缺失和不可信回执", async (t) => {
+  const { DeviceNotAvailableError, releaseDeviceOnBroker } = await import("./broker-client.js");
+  const release = () => releaseDeviceOnBroker({ leaseId: grant.lease_id, deviceKey: grant.device_key, rig: testRig });
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (message: string) => warnings.push(message));
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ ok: true, released: true }));
+  assert.equal(await release(), true);
+  assert.equal(warnings.length, 0);
+
+  fetch.mock.mockImplementation(async () => Response.json({ ok: true, released: false }));
+  assert.equal(await release(), false);
+  assert.equal(await releaseDeviceOnBroker({ leaseId: "untrusted-key", deviceKey: grant.device_key, rig: testRig }), false);
+  assert.deepEqual(warnings.map((line) => JSON.parse(line).leaseId), [grant.lease_id, null]);
+  assert.doesNotMatch(warnings.join(""), /untrusted-key/);
+
+  for (const response of [
+    new Response("not-json"), Response.json(null), Response.json({ ok: true }),
+    Response.json({ released: true }), Response.json({ ok: false, released: true }),
+    Response.json({ ok: true, released: "false" }),
+    Response.json({ ok: true, released: false }, { status: 404 }),
+    Response.json({ ok: true, released: true }, { status: 500 }),
+  ]) {
+    fetch.mock.mockImplementation(async () => response);
+    await assert.rejects(release, DeviceNotAvailableError);
   }
+  assert.equal(warnings.length, 2);
 });
 
 test("device jobs fail closed without frozen egress", async () => {
