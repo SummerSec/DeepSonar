@@ -28,6 +28,7 @@ export function isBlindCoverageScope(input: {
   return (
     input.jobType === "verify_finding" ||
     input.jobType === "verify" ||
+    input.jobType === "review" ||
     input.graphScope === "verify" ||
     input.roleName === "verify" ||
     input.roleName === "review" ||

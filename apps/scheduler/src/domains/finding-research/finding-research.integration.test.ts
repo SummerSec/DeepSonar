@@ -579,7 +579,7 @@ if (!testDatabaseUrl) {
       await sql`
         INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json) VALUES
           (${jRound1}, ${p1725}, ${cRound1}, 'audit', 'succeeded', ${sql.json({})}, ${sql.json({})}),
-          (${jRound2}, ${p1725}, ${cRound2}, 'audit', 'running', ${sql.json({})}, ${sql.json({})}),
+          (${jRound2}, ${p1725}, ${cRound2}, 'audit', 'running', ${sql.json({})}, ${sql.json({ name: "audit", shared_assets_isolation_mode: "standard" })}),
           (${jOther}, ${pOther}, ${cOther}, 'audit', 'succeeded', ${sql.json({})}, ${sql.json({})})`;
       await sql`
         INSERT INTO canvas_nodes (id, canvas_id, job_id, node_type, title, body_json, status) VALUES
@@ -905,6 +905,45 @@ if (!testDatabaseUrl) {
         // #2055 在同一份可读报告上区分角色盲审、冻结模式盲审和普通 Job。
         const { createJob } = await import("../../core.js");
         const { PlatformRuntimeHandlerError } = await import("../platform-api/registry.js");
+        const list = { kind: "findings", scope: "project" };
+        const detail = { kind: "finding_detail", scope: "project", finding_id: fRound1 };
+        const isScopeRejection = (error: unknown) => {
+          assert.ok(error instanceof PlatformRuntimeHandlerError);
+          assert.equal(error.code, "OPERATION_REJECTED");
+          assert.deepEqual(error.rejection, {
+            statusCode: 422, errorCode: "invalid_payload", retryable: true, path: "scope", next_action: error.message,
+          });
+          for (const marker of [fRound1, cRound1, "Blink DOM", "上游修复提交", "跨画布原语报告"]) {
+            assert.ok(!error.message.includes(marker));
+          }
+          return true;
+        };
+
+        // #2146 不传运行时角色或隔离信息，单独验证数据库中的每个盲审信号和损坏快照。
+        const standard = { name: "audit", shared_assets_isolation_mode: "standard" };
+        for (const [type, snapshot] of [
+          ["verify_finding", standard],
+          ["verify", standard],
+          ["review", standard],
+          ["audit", { ...standard, name: "verify" }],
+          ["audit", { ...standard, name: "review" }],
+          ["audit", { name: "audit", shared_assets_isolation_mode: "independent_review" }],
+          ["audit", { name: "audit", shared_assets_policy: { isolation_mode: "independent_review" } }],
+          ["audit", { ...standard, shared_assets_policy: { isolation_mode: "independent_review" } }],
+          ["audit", { ...standard, shared_assets_isolation_mode: "invalid" }],
+          ["audit", { ...standard, shared_assets_policy: null }],
+          ["audit", { ...standard, name: null }],
+          ["audit", { name: "audit" }],
+          ["audit", {}],
+          ["audit", "损坏的快照"],
+        ] as const) {
+          const jobId = randomUUID();
+          await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+            VALUES (${jobId}, ${p1725}, ${cRound2}, ${type}, 'running', ${sql.json(snapshot)})`;
+          for (const payload of [list, detail]) {
+            await assert.rejects(graphQueryModule.executeGraphQuery({ jobId, canvasId: cRound2, payload }), isScopeRejection);
+          }
+        }
         for (const [type, sharedAssetIsolationMode, blind] of [
           ["review", "standard", true],
           ["review", "independent_review", true],
@@ -928,19 +967,10 @@ if (!testDatabaseUrl) {
             isolationMode: frozen.shared_assets_isolation_mode,
             payload,
           });
-          const list = { kind: "findings", scope: "project" };
-          const detail = { kind: "finding_detail", scope: "project", finding_id: fRound1 };
           if (blind) {
             for (const payload of [list, detail]) {
-              await assert.rejects(query(payload), (error: unknown) => {
-                assert.ok(error instanceof PlatformRuntimeHandlerError);
-                assert.equal(error.code, "OPERATION_REJECTED");
-                assert.deepEqual(error.rejection, { statusCode: 422, errorCode: "invalid_payload", retryable: false, path: "scope" });
-                for (const marker of [fRound1, cRound1, "Blink DOM", "上游修复提交", "跨画布原语报告"]) {
-                  assert.ok(!error.message.includes(marker));
-                }
-                return true;
-              });
+              await assert.rejects(query(payload), isScopeRejection);
+              await assert.rejects(graphQueryModule.executeGraphQuery({ jobId: job.id, canvasId: cRound2, payload }), isScopeRejection);
             }
             const local = await query({ kind: "findings", scope: "canvas" });
             assert.ok(local.referable_ids.includes(nRound2));

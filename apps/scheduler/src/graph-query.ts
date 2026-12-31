@@ -46,6 +46,7 @@ import {
   extractUpstreamAnchors,
   locationParts,
   matchUpstreamAnchors,
+  projectFindingScopeRejection,
   queryProjectFindingDetailForAgent,
   queryProjectFindingsForAgent,
 } from "./domains/finding-research/index.js";
@@ -961,9 +962,7 @@ export async function executeGraphQuery(input: {
     roleName: input.roleName,
     isolationMode: input.isolationMode,
   })) {
-    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", '盲审任务不能查询项目级 Finding。请用 kind="findings" 和 scope="canvas" 查询当前画布。', {
-      statusCode: 422, errorCode: "invalid_payload", retryable: false, path: "scope",
-    });
+    throw projectFindingScopeRejection();
   }
   if (planObjective && !store.loadPlanObjective) {
     throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "Plan objective reader is unavailable", {

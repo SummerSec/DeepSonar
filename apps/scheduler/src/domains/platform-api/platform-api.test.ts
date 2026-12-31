@@ -6,6 +6,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ControlToolInputSchemasJson, ReadProjectKnowledgePayload } from "@deepsonar/shared-types";
 import type { sql } from "../../db.js";
+import { platformToolGuide } from "../../platform-tools.js";
 import { isActiveInflightPendingEffect } from "../job-attempt/active-inflight-effect.js";
 import { completionInputDigest, completionReceiptId } from "../event-ingestion/completion-receipt.js";
 import {
@@ -156,6 +157,16 @@ test("graph_query is a registered read-only Job control API", () => {
   });
   assert.equal(projection.operations[0]?.read_only, true);
   assert.equal(projection.operations[0]?.event_type, null);
+  const description = projection.operations[0]?.description;
+  assert.ok(description);
+  assert.equal(operation.description, description);
+  for (const guide of [description, platformToolGuide(["graph_query"])]) {
+    const rule = guide.split(/[.。\n]/).find((sentence) => sentence.includes("422"));
+    assert.ok(rule);
+    assert.match(rule, /findings.*finding_detail.*project/);
+    assert.match(rule, /\bverify\b.*\breview\b.*independent_review/);
+    assert.match(rule, /拒绝|fail closed/);
+  }
 });
 
 test("list_available_runtime_images is a registered read-only operation with a strict empty payload", () => {

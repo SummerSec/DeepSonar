@@ -521,6 +521,7 @@ test("#1849 P2-2 Control API list_coverage_frontier(scope='project') 盲审隔�
   const blindCases = [
     { jobType: "verify_finding", graphScope: "verify", roleName: "verify", isolationMode: "independent_review" },
     { jobType: "verify_finding", graphScope: "agent", roleName: "audit", isolationMode: "standard" },
+    { jobType: "review", graphScope: "agent", roleName: "audit", isolationMode: "standard" },
     { jobType: "explore", graphScope: "verify", roleName: "audit", isolationMode: "standard" },
     { jobType: "explore", graphScope: "agent", roleName: "review", isolationMode: "standard" },
     { jobType: "explore", graphScope: "agent", roleName: "audit", isolationMode: "independent_review" },

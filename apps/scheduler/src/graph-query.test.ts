@@ -33,6 +33,7 @@ import {
   projectWorkspaceSnapshotsForScope,
 } from "./graph-context-projections.js";
 import { PLATFORM_OPERATION_IDS } from "./domains/platform-api/operations.js";
+import { buildAgentOperationNote } from "./domains/platform-api/agent-note.js";
 import { controlRuntimeRejection } from "./domains/platform-api/repair.js";
 import { PersistedPlanObjective } from "./domains/plan-protocol/objective.js";
 import { ControlInputError } from "./control-input.js";
@@ -1272,9 +1273,11 @@ test("#1725 graph_query(kind=findings, scope=project) 跳过全图加载、拒�
   );
 });
 
-test("#2055 盲审在读取项目 Finding 列表或详情前拒绝查询，仍可查当前画布", async () => {
+test("#2055 / #2146 盲审拒绝项目级列表和详情后，按同一条反馈改查当前画布", async () => {
   for (const context of [
     { roleName: "review", isolationMode: "standard" },
+    { jobType: "review" },
+    { jobType: "verify" },
     { roleName: "audit", isolationMode: "independent_review" },
     { jobType: "verify_finding", roleName: "audit", isolationMode: "standard" },
   ] as const) {
@@ -1289,7 +1292,27 @@ test("#2055 盲审在读取项目 Finding 列表或详情前拒绝查询，仍�
       await assert.rejects(executeGraphQuery({ ...job, payload }), (error: unknown) => {
         assert.ok(error instanceof PlatformRuntimeHandlerError);
         assert.equal(error.code, "OPERATION_REJECTED");
-        assert.deepEqual(error.rejection, { statusCode: 422, errorCode: "invalid_payload", retryable: false, path: "scope" });
+        const rejection = error.rejection;
+        assert.ok(rejection);
+        assert.equal(rejection.statusCode, 422);
+        const body = controlRuntimeRejection({
+          ...rejection,
+          operation: "graph_query",
+          code: rejection.errorCode,
+          message: error.message,
+          rawInput: payload,
+        });
+        const note = buildAgentOperationNote({
+          operationId: "graph_query", statusCode: rejection.statusCode, body: { ...body }, allowedOperationIds: ["graph_query"],
+        });
+        assert.equal(body.error_code, "invalid_payload");
+        assert.equal(body.path, "scope");
+        assert.equal(body.repair.category, "model_correctable");
+        assert.equal(body.retryable, true);
+        assert.match(body.error, /盲审.*项目级.*kind="findings".*scope="canvas".*当前画布/);
+        assert.equal(body.repair.next_action, body.error);
+        assert.equal(note, body.error);
+        assert.doesNotMatch(note, /修复 Job 权限|request_human/);
         return true;
       });
     }
