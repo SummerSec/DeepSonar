@@ -12,14 +12,16 @@ import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
 import {
   MAX_SHARED_ASSET_DOMAIN_TAGS,
   type AssetFacet,
-  AssetSelections,
-  FrozenSharedAssetClassification,
-  FrozenSharedAssetsPolicy,
-  SharedAssetArtifactRole,
-  SharedAssetDeliveryState,
-  SharedAssetIsolationMode,
-  SharedAssetLifecycle,
-  SharedAssetSelectionBasis,
+  type AssetSelections,
+  type FrozenSharedAssetClassification,
+  type FrozenSharedAssetsPolicy,
+  type SharedAssetArtifactRole,
+  type SharedAssetDeliveryState,
+  type SharedAssetDirectorySort,
+  type SharedAssetIsolationMode,
+  type SharedAssetLifecycle,
+  type SharedAssetListStatus,
+  type SharedAssetSelectionBasis,
 } from "@deepsonar/shared-types";
 import {
   normalizeSharedAssetDomainTags,
@@ -29,14 +31,13 @@ import {
 } from "./artifact-metadata.js";
 import { hydrateSnapshotSharedAssets } from "./frozen-catalog-store.js";
 import { AssetConflict, classificationDetail, effectiveSelection, readClassification, saveClassification, type ClassificationUpdate } from "./classification.js";
-import { ASSET_RULE_REVISION, inspectAsset, unknownAsset } from "./recognition.js";
+import { inspectAsset, unknownAsset } from "./recognition.js";
 import {
   resolvePhaseBSharedAssetSelection,
   selectSharedAssetsForJobVersionBinding,
   type ResolveSharedAssetSelectionOptions,
   type ResolvedSharedAssetSelection,
 } from "./job-selection.js";
-import { requestAssetClassificationBackfill } from "./classification-backfill.js";
 import { emptySharedAssetUsageSummary, loadSharedAssetUsageProjections } from "./usage-retention.js";
 
 export type SharedAssetScope = "platform" | "project" | "finding";
@@ -195,18 +196,22 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
     origin: input.origin,
     canvasId: input.sourceCanvasId,
   });
-  const artifactRole = normalizeSharedAssetRole(input.artifactRole);
+  const observed = (await inspectAsset(input.bytes)) ?? unknownAsset();
+  const artifactRole = input.artifactRole !== undefined
+    ? normalizeSharedAssetRole(input.artifactRole)
+    : (observed.inferred_role ?? "other");
   const explicitDomainTags = input.domainTags !== undefined ? normalizeSharedAssetDomainTags(input.domainTags) : undefined;
   const contextDomainTags = input.contextDomainTags !== undefined ? normalizeSharedAssetDomainTags(input.contextDomainTags) : [];
-  const createDomainTags = Array.from(new Set([...(explicitDomainTags ?? []), ...contextDomainTags]))
+  const inferredDomainTags = observed.inferred_domain_tags.length > 0
+    ? normalizeSharedAssetDomainTags(observed.inferred_domain_tags)
+    : [];
+  const createDomainTags = Array.from(new Set([...(explicitDomainTags ?? []), ...contextDomainTags, ...inferredDomainTags]))
     .slice(0, MAX_SHARED_ASSET_DOMAIN_TAGS);
   if (input.bytes.byteLength > config.sharedAssets.maxFileBytes) throw new Error("asset_file_too_large");
-  const observed = await inspectAsset(input.bytes);
   const sha256 = createHash("sha256").update(input.bytes).digest("hex");
   const scope: QuotaScope = { type: input.scope, projectId: input.projectId, findingId: input.findingId };
   if (input.scope !== "platform" && !input.projectId) throw new Error("asset_project_required");
   if (input.scope === "finding" && !input.findingId) throw new Error("asset_finding_required");
-  let deferred = false;
   let previousLifecycle: SharedAssetLifecycle | null = null;
   try {
     const result = await withPreparedBlob(scope, { sha: sha256, content: input.bytes, contentType }, input.checkAccess, upload => sql.begin(async tx => {
@@ -378,8 +383,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
           signal: "asset_published",
         });
       }
-      const classification = await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined));
-      deferred = classification.pending;
+      const classification = await saveClassification(tx, createdVersion.id, { observed: observed ?? unknownAsset() }, classificationDetail(undefined));
       const finalLabels = existing ? (input.labels ?? existing.labels_json ?? {}) : (input.labels ?? {});
       if (existing) {
         await tx`
@@ -421,7 +425,6 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
       };
     }));
     const output = result as Record<string, unknown>;
-    if (deferred) requestAssetClassificationBackfill();
     if (input.origin === "agent" && input.jobId) {
       const nextLifecycleValue = String(output.lifecycle);
       await insertAuditLog(sql, {
@@ -511,12 +514,13 @@ export type AssetListQuery = Partial<AssetSelections> & {
   labels?: Record<string, string>;
   limit?: number;
   offset?: number;
-  unclassified?: AssetFacet;
-  match?: "suggested";
+  origin?: SharedAssetOrigin;
+  sort?: SharedAssetDirectorySort;
   lifecycle?: SharedAssetLifecycle;
   artifactRole?: SharedAssetArtifactRole;
   domainTag?: string;
   sourceCanvasId?: string;
+  status?: SharedAssetListStatus;
 };
 
 export async function listSharedAssets(input: AssetListQuery & {
@@ -524,6 +528,7 @@ export async function listSharedAssets(input: AssetListQuery & {
 }) {
   const limit = Math.min(Math.max(input.limit ?? 50, 1), 100);
   const offset = Math.max(input.offset ?? 0, 0);
+  const sort: SharedAssetDirectorySort = input.sort ?? "heat";
   const query = input.query?.trim();
   const pattern = query ? `%${query.replace(/[\\%_]/g, "\\$&")}%` : null;
   const labelEntries = Object.entries(input.labels ?? {}).filter(([k, v]) => k.length > 0 && v.length > 0);
@@ -532,98 +537,101 @@ export async function listSharedAssets(input: AssetListQuery & {
     : input.scope === "finding"
       ? sql`a.scope_type='finding' AND a.project_id=${input.projectId!} AND a.finding_id=${input.findingId!}`
       : sql`a.scope_type='project' AND a.project_id=${input.projectId!}`;
-  const matches = (key: AssetFacet, suggestions = false) => {
+  const matches = (key: AssetFacet) => {
     const values = input[key];
     if (!values?.length) return sql`true`;
-    const exact = sql`(c.effective_json -> ${key}::text) ?| ${sql.array(values)}::text[]`;
-    return suggestions
-      ? sql`(${exact} OR (c.rule_revision>=${ASSET_RULE_REVISION}
-          AND (c.effective_json -> 'suggestions' -> ${key}::text) ?| ${sql.array(values)}::text[]))`
-      : exact;
+    return sql`(c.effective_json -> ${key}::text) ?| ${sql.array(values)}::text[]`;
   };
-  // 分项只保留其他维度的精确条件，避免已选领域把其余可选领域显示成零。
-  const facetCounts = (key: AssetFacet) => sql`COALESCE((SELECT jsonb_object_agg(item,n) FROM (
+  const roleMatches = input.artifactRole ? sql`a.artifact_role = ${input.artifactRole}` : sql`true`;
+  const tagMatches = input.domainTag?.trim()
+    ? sql`a.domain_tags_json @> ${sql.json([input.domainTag.trim().toLowerCase()])}::jsonb`
+    : sql`true`;
+  const arrayFacetCounts = (col: "kinds" | "platforms" | "domain_tags") => sql`COALESCE((SELECT jsonb_object_agg(item,n) FROM (
     SELECT item,sum(file_count) AS n FROM grouped
-    CROSS JOIN LATERAL jsonb_array_elements_text(${sql(key)}) AS part(item)
+    CROSS JOIN LATERAL jsonb_array_elements_text(${sql(col)}) AS part(item)
     GROUP BY item
   ) AS parts),'{}'::jsonb)`;
-  const unknown = input.unclassified
-    ? sql`AND COALESCE(jsonb_array_length(c.effective_json -> ${input.unclassified}::text),0)=0` : sql``;
+  const scalarFacetCounts = (col: "artifact_role") => sql`COALESCE((SELECT jsonb_object_agg(item,n) FROM (
+    SELECT ${sql(col)} AS item,sum(file_count) AS n FROM grouped
+    WHERE ${sql(col)} IS NOT NULL
+    GROUP BY ${sql(col)}
+  ) AS parts),'{}'::jsonb)`;
   const searchCond = pattern
     ? sql`AND (a.logical_key ILIKE ${pattern} OR a.labels_json::text ILIKE ${pattern})`
     : sql``;
   const labelCond = labelFilter
     ? sql`AND a.labels_json @> ${sql.json(labelFilter)}::jsonb`
     : sql``;
+  const originCond = input.origin
+    ? sql`AND a.origin = ${input.origin}`
+    : sql``;
   const lifecycleCond = input.lifecycle
     ? sql`AND a.lifecycle = ${input.lifecycle}`
-    : sql``;
-  const roleCond = input.artifactRole
-    ? sql`AND a.artifact_role = ${input.artifactRole}`
-    : sql``;
-  const tagCond = input.domainTag?.trim()
-    ? sql`AND a.domain_tags_json @> ${sql.json([input.domainTag.trim().toLowerCase()])}::jsonb`
     : sql``;
   const canvasCond = input.sourceCanvasId?.trim()
     ? sql`AND a.source_canvas_id = ${input.sourceCanvasId.trim()}`
     : sql``;
-  // 一次查询固定授权范围、计数和本页。每份文件只落入一个组，分页为空也返回计数。
+  const orderBy = sort === "recent"
+    ? sql`created_at DESC, id DESC`
+    : sort === "key"
+      ? sql`logical_key ASC, id DESC`
+      : sql`reuse_heat DESC, COALESCE(last_used_at, created_at) DESC, logical_key ASC, id DESC`;
+  // 一次查询固定授权范围、单轨计数和本页。复用热度按 delivered/cited 成功事件聚合，零写入副作用。
   const rows = await sql`
     WITH scoped AS (
-      SELECT a.id,v.id AS version_id,v.created_at, coalesce(c.rule_revision,0)<${ASSET_RULE_REVISION} AS pending,
-        CASE WHEN ${matches("domains")} AND ${matches("kinds")} AND ${matches("platforms")} THEN 'exact'
-          WHEN ${matches("domains", true)} AND ${matches("kinds", true)} AND ${matches("platforms", true)} THEN 'suggested'
-        END AS bucket,
-        CASE WHEN ${matches("kinds")} AND ${matches("platforms")} THEN c.effective_json->'domains' END AS domains,
-        CASE WHEN ${matches("domains")} AND ${matches("platforms")} THEN c.effective_json->'kinds' END AS kinds,
-        CASE WHEN ${matches("domains")} AND ${matches("kinds")} THEN c.effective_json->'platforms' END AS platforms
+      SELECT a.id,v.id AS version_id,a.logical_key,v.created_at,
+        COALESCE(heat.reuse_heat, 0)::int AS reuse_heat,
+        heat.last_used_at,
+        (${matches("kinds")} AND ${matches("platforms")} AND ${roleMatches} AND ${tagMatches}) AS matched,
+        CASE WHEN ${matches("platforms")} AND ${roleMatches} AND ${tagMatches} THEN c.effective_json->'kinds' END AS kinds,
+        CASE WHEN ${matches("kinds")} AND ${roleMatches} AND ${tagMatches} THEN c.effective_json->'platforms' END AS platforms,
+        CASE WHEN ${matches("kinds")} AND ${matches("platforms")} AND ${tagMatches} THEN a.artifact_role END AS artifact_role,
+        CASE WHEN ${matches("kinds")} AND ${matches("platforms")} AND ${roleMatches} THEN a.domain_tags_json END AS domain_tags
       FROM shared_assets a
       JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version
       LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
-      WHERE ${owner} AND a.status='active'
+      LEFT JOIN LATERAL (
+        SELECT count(*)::int AS reuse_heat, max(u.created_at) AS last_used_at
+        FROM shared_asset_usages u
+        WHERE u.asset_id = a.id AND u.kind IN ('delivered', 'cited') AND u.result = 'ok'
+      ) heat ON true
+      WHERE ${owner} AND a.status=${input.status ?? "active"}
         ${searchCond}
         ${labelCond}
+        ${originCond}
         ${lifecycleCond}
-        ${roleCond}
-        ${tagCond}
         ${canvasCond}
-        ${unknown}
     ), grouped AS (
-      -- 总数与三个维度分别分组。每个维度的相同数组只展开一次，按文件数累加。
-      -- 未参与当前分组的列为 NULL，不会计入其他维度或总数。
-      SELECT bucket,pending,domains,kinds,platforms,count(*)::int AS file_count
-      FROM scoped GROUP BY GROUPING SETS ((bucket,pending),(domains),(kinds),(platforms))
+      SELECT matched,kinds,platforms,artifact_role,domain_tags,count(*)::int AS file_count
+      FROM scoped GROUP BY GROUPING SETS ((matched),(kinds),(platforms),(artifact_role),(domain_tags))
     ), counts AS (
-      SELECT coalesce(sum(file_count) FILTER (WHERE bucket='exact'),0)::int AS exact,
-        coalesce(sum(file_count) FILTER (WHERE bucket='suggested'),0)::int AS suggested,
-        coalesce(sum(file_count) FILTER (WHERE pending),0)::int AS pending,
-        ${facetCounts("domains")} AS domains, ${facetCounts("kinds")} AS kinds, ${facetCounts("platforms")} AS platforms
+      SELECT coalesce(sum(file_count) FILTER (WHERE matched),0)::int AS total,
+        ${arrayFacetCounts("kinds")} AS kinds,
+        ${arrayFacetCounts("platforms")} AS platforms,
+        ${scalarFacetCounts("artifact_role")} AS roles,
+        ${arrayFacetCounts("domain_tags")} AS domain_tags
       FROM grouped
     ), ranked AS (
-      SELECT id, version_id, created_at, row_number() OVER (ORDER BY created_at DESC,id DESC) AS ordinal
-      FROM scoped WHERE bucket=${input.match ?? "exact"}
+      SELECT id, version_id, row_number() OVER (ORDER BY ${orderBy}) AS ordinal
+      FROM scoped WHERE matched
     ), page AS (
-      -- 修订覆盖整组有序版本。复用 ranked 排序序位避免二次全集排序。
       SELECT encode(sha256(coalesce(string_agg(uuid_send(version_id), ''::bytea ORDER BY ordinal),
           ''::bytea)), 'hex') AS result_revision,
         array_agg(version_id ORDER BY ordinal) FILTER (WHERE ordinal BETWEEN ${offset + 1} AND ${offset + limit}) AS ids
       FROM ranked
     )
-    -- 计数与修订只在首行返回。空页由左连接保留这一行。
     SELECT CASE WHEN COALESCE(entry.pos, 1) = 1
       THEN to_jsonb(counts) || jsonb_build_object('result_revision',page.result_revision) END AS counts,
       a.*, v.id AS version_id, v.version, v.content_sha256, v.bytes, v.content_type,
-      v.created_by_job_id, v.origin AS version_origin, v.created_at AS updated_at, c.revision AS classification_revision,
-      c.effective_json, coalesce(c.rule_revision,0)<${ASSET_RULE_REVISION} AS pending,
-      coalesce(c.corrections_json <> '{}'::jsonb,false) AS corrected
+      v.created_by_job_id, v.origin AS version_origin, v.created_at AS updated_at,
+      c.revision AS classification_revision, c.source AS classification_source, c.effective_json
     FROM counts CROSS JOIN page
     LEFT JOIN LATERAL unnest(page.ids) WITH ORDINALITY AS entry(version_id, pos) ON true
     LEFT JOIN shared_asset_versions v ON v.id=entry.version_id
     LEFT JOIN shared_assets a ON a.id=v.asset_id
     LEFT JOIN shared_asset_version_classifications c ON c.version_id=v.id
     ORDER BY entry.pos ASC NULLS FIRST`;
-  const empty = effectiveSelection(unknownAsset(), {});
-  // 修订只标识当前结果组内的有序版本，不含其他筛选的文件，也不参与写入校验。
+  const empty = effectiveSelection(unknownAsset(), null);
   const { result_revision, ...counts } = rows[0]!.counts;
   const pageRows = rows.filter(row => row.id);
   const usageMap = await loadSharedAssetUsageProjections(
@@ -639,17 +647,21 @@ export async function listSharedAssets(input: AssetListQuery & {
   return {
     result_revision,
     counts,
-    items: pageRows.map(({ counts, classification_revision, effective_json, pending, corrected, ...row }) => {
+    items: pageRows.map(({ counts, classification_revision, classification_source, effective_json, ...row }) => {
       const projection = usageMap.get(String(row.id));
+      const effective = (effective_json ?? { kinds: empty.kinds, platforms: empty.platforms }) as { kinds: string[]; platforms: string[] };
       return {
         ...row,
         lifecycle: (row.lifecycle as SharedAssetLifecycle) ?? "project_reusable",
         source_canvas_id: (row.source_canvas_id as string | null) ?? null,
         artifact_role: (row.artifact_role as SharedAssetArtifactRole) ?? "other",
         domain_tags: readStoredDomainTags(row.domain_tags_json),
-        // 补算前保留人工确认值，列表和筛选均不再提供旧规则的建议。
-        classification: { ...(effective_json ?? empty), ...(pending ? { suggestions: empty.suggestions } : {}),
-          revision: Number(classification_revision ?? 0), pending, corrected },
+        classification: {
+          kinds: Array.isArray(effective.kinds) ? effective.kinds : [],
+          platforms: Array.isArray(effective.platforms) ? effective.platforms : [],
+          source: classification_source === "manual" ? "manual" : "auto",
+          revision: Number(classification_revision ?? 0),
+        },
         usage: projection?.usage ?? emptySharedAssetUsageSummary(),
         retention: projection?.retention ?? {
           enabled: false,
@@ -719,9 +731,8 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
   const contentType = prepare ? validateAssetContentType(input.contentType ?? String(scopeRow.content_type), String(scopeRow.logical_key))
     : String(scopeRow.content_type);
   const file = prepare ? { sha: sha256, content: bytes, contentType, assetId: input.id } : null;
-  let deferred = false;
-  const result = await withPreparedBlob(scope, file, input.checkAccess, async upload => {
-    const observed = upload && bytes ? await inspectAsset(bytes) : undefined;
+  return withPreparedBlob(scope, file, input.checkAccess, async upload => {
+    const observed = upload && bytes ? ((await inspectAsset(bytes)) ?? unknownAsset()) : undefined;
     return sql.begin(async tx => {
       await lockQuota(tx, scope);
 
@@ -864,8 +875,7 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
           signal: "asset_published",
         });
       }
-      const classification = await saveClassification(tx, createdVersion.id, { observed }, classificationDetail(undefined));
-      deferred = classification.pending;
+      const classification = await saveClassification(tx, createdVersion.id, { observed: observed ?? unknownAsset() }, classificationDetail(undefined));
       const payload: Record<string, unknown> = {
         ...updated,
         domain_tags: readStoredDomainTags(updated.domain_tags_json),
@@ -888,8 +898,6 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
       return payload;
     });
   });
-  if (deferred) requestAssetClassificationBackfill();
-  return result;
 }
 
 interface SharedAssetDeleteResult {

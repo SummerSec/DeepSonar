@@ -42,16 +42,18 @@ async function showCatalog(root: import("react-dom/client").Root) {
 
 type Sample = SharedAssetPreview & Pick<SavedAsset, "classification" | "labels_json">;
 
-function preview(version: number, domains: ("web" | "mobile" | "iot")[] = [], revision = 1): Sample {
+function preview(version: number, kinds: ("api" | "document" | "config" | "source")[] = [], revision = 1): Sample {
   return {
     id: "file", version_id: `version-${version}`, version, metadata_etag: String(version), logical_key: "订单.txt",
     labels_json: {}, total_bytes: 6, preview_bytes: 6, content: "说明", content_type: "text/plain",
     content_sha256: "a".repeat(64), previewable: true, truncated: false, format: "text", reason: null,
     classification: {
-      suggestions: { domains: [], kinds: [], platforms: [] },
-      domains, kinds: [], platforms: [], revision, rule_revision: 1, pending: false, corrected: domains.length > 0,
-      observations: { format: "text", evidence: "unknown", domains: [], kinds: [], platforms: [] },
-      corrections: domains.length ? { domains: { add: domains, remove: [] } } : {},
+      kinds, platforms: [], source: kinds.length > 0 ? "manual" : "auto", revision, rule_revision: 12,
+      observations: {
+        format: "text", evidence: "unknown", kinds: [], platforms: [],
+        inferred_domain_tags: [], inferred_role: null,
+      },
+      manual_override: kinds.length ? { kinds } : null,
     },
   };
 }
@@ -61,284 +63,14 @@ function asAsset(data: Sample): SavedAsset {
     status: "active", current_version: data.version, bytes: data.total_bytes, created_by_job_id: null, created_at: "" };
 }
 
-function pendingClock(t: TestContext, dom: JSDOM) {
-  const timers = new Map<number, () => Promise<void>>();
-  let id = 0;
-  t.mock.method(dom.window, "setTimeout", (fn: () => Promise<void>) => { timers.set(++id, fn); return id; });
-  t.mock.method(dom.window, "clearTimeout", (key: number) => { timers.delete(key); });
-  const hide = (hidden: boolean) => act(() => {
-    Object.defineProperty(dom.window.document, "hidden", { value: hidden, configurable: true });
-    dom.window.document.dispatchEvent(new dom.window.Event("visibilitychange"));
-  });
-  return { timers, hide, next: async () => {
-    assert.equal(timers.size, 1);
-    const [key, run] = [...timers][0]!;
-    timers.delete(key);
-    await act(async () => { await run(); });
-  } };
-}
-
-function pendingFile() {
-  const file = asAsset(preview(1));
-  file.classification.pending = true;
-  file.classification.observations = { ...file.classification.observations, kinds: ["source"], evidence: "source" };
-  return file;
-}
-
-test("目录只在可见时检查待识别结果，更新后停止，保留所在行焦点", async t => {
-  const { root, dom, document } = await setup(t);
-  const clock = pendingClock(t, dom);
-  const ready = asAsset(preview(1, [], 2));
-  ready.classification.suggestions = { domains: ["web", "mobile"], kinds: ["config"], platforms: ["android", "ios"] };
-  let pending = true;
-  const list = t.mock.method(api, "findingSharedAssets", async () => ({
-    offset: 0, limit: 50, result_revision: "a".repeat(64), items: [pending ? pendingFile() : ready],
-    counts: { exact: 1, suggested: 0, pending: Number(pending), domains: {}, kinds: {}, platforms: {} },
-  }));
-  await clock.hide(true);
-  await showCatalog(root);
-  assert.match(document.body.textContent!, /待识别/);
-  assert.equal(clock.timers.size, 0);
-  const row = document.querySelector<HTMLButtonElement>("[data-asset-id]")!;
-  row.focus();
-  await clock.hide(false);
-  assert.equal(clock.timers.size, 1);
-  await clock.hide(true);
-  assert.equal(clock.timers.size, 0);
-  pending = false;
-  await clock.hide(false);
-  await clock.next();
-  assert.match(document.body.textContent!, /建议 · Web、移动端 · 配置 · Android、iOS/);
-  assert.equal(clock.timers.size, 0);
-  assert.equal(list.mock.callCount(), 2);
-  assert.ok(document.activeElement === row);
-});
-
-test("分类尚未补齐时不把零条建议当成无匹配，部分恢复后继续提示并保留当前筛选", async t => {
-  const { root, dom, document, click, button } = await setup(t);
-  const clock = pendingClock(t, dom);
-  await clock.hide(false);
-  const file = asAsset(preview(1, [], 2));
-  file.classification.suggestions.platforms = ["macos"];
-  let remaining = 2;
-  t.mock.method(api, "findingSharedAssets", async (_: string, query: Parameters<typeof api.findingSharedAssets>[1] = {}) => {
-    const filtered = query.platforms?.includes("macos");
-    const suggested = filtered && remaining < 2 ? 1 : 0;
-    const items = !filtered ? [pendingFile(), { ...pendingFile(), id: "other", version_id: "other-version" }]
-      : query.match && suggested ? [file] : [];
-    return { items, offset: 0, limit: 50, result_revision: "a".repeat(64),
-      counts: { exact: filtered ? 0 : items.length, suggested, pending: remaining, domains: {}, kinds: {}, platforms: {} } };
-  });
-  await showCatalog(root);
-  await click("筛选");
-  await click("适用平台");
-  const option = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(el => el.textContent?.startsWith("macOS"));
-  assert.ok(option);
-  await act(async () => option.click());
-  await click("完成");
-  assert.ok(button("精确匹配 0") && button("建议匹配"));
-  assert.match(document.body.textContent!, /2 个文件待识别/);
-  await click("建议匹配");
-  assert.doesNotMatch(document.body.textContent!, /没有其他建议|没有符合条件|建议匹配 0/);
-  remaining = 1;
-  await clock.next();
-  assert.match(document.body.textContent!, /1 个文件待识别/);
-  assert.match(document.body.textContent!, /订单.txt/);
-  assert.equal(document.activeElement, button("建议匹配 1"));
-  remaining = 0;
-  await clock.next();
-  assert.doesNotMatch(document.body.textContent!, /待识别/);
-  assert.equal(button("建议匹配 1")?.getAttribute("aria-pressed"), "true");
-  assert.equal(clock.timers.size, 0);
-});
-
-test("后台补算迟迟未完成时停止自动读取，可手动刷新，撤权清空旧目录", async t => {
-  const { root, dom, document, click } = await setup(t);
-  const clock = pendingClock(t, dom);
-  await clock.hide(false);
-  let denied = false;
-  const list = t.mock.method(api, "findingSharedAssets", async () => {
-    if (denied) throw new AssetReadError("无法继续查看。");
-    return { offset: 0, limit: 50, result_revision: "a".repeat(64), items: [pendingFile()],
-      counts: { exact: 1, suggested: 0, pending: 1, domains: {}, kinds: {}, platforms: {} } };
-  });
-  await showCatalog(root);
-  for (let i = 0; i < 3; i++) await clock.next();
-  assert.equal(clock.timers.size, 0);
-  assert.equal(list.mock.callCount(), 4);
-  denied = true;
-  await click("刷新分类");
-  assert.match(document.body.textContent!, /无法继续查看/);
-  assert.doesNotMatch(document.body.textContent!, /订单.txt|待识别|个文件/);
-});
-
-test("详情中不提供过期建议，编辑时暂停，取消后补入同版跨端依据且不读取正文", async t => {
-  const { root, dom, document, click, button } = await setup(t);
-  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
-  const clock = pendingClock(t, dom);
-  await clock.hide(false);
-  const first = pendingFile();
-  const ready = asAsset(preview(1, [], 2));
-  const selections = { domains: ["web", "mobile"], kinds: ["config"], platforms: ["ios"] } as SavedAsset["classification"]["suggestions"];
-  ready.classification.suggestions = selections;
-  ready.classification.observations = { format: "json", evidence: "expo_config", ...selections };
-  t.mock.method(api, "sharedAssetDetails", async () => ready).mock.mockImplementationOnce(async () => first);
-  t.mock.method(api, "previewSharedAsset", () => assert.fail("分类复查不应触发原件读取"));
-  const refresh = t.mock.fn();
-  await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={first} writable
-    onUpdated={() => {}} onRefresh={refresh} onClose={() => {}} onDelete={unexpectedDelete} />));
-  await click("更正分类");
-  assert.ok(!button("采纳源代码建议"));
-  await click("Web");
-  assert.equal(clock.timers.size, 0);
-  assert.equal(button("Web")?.getAttribute("aria-pressed"), "true");
-  await click("取消");
-  await clock.next();
-  const section = document.querySelector('[aria-label="文件分类"]')!;
-  assert.match(section.textContent!, /建议 · Web、移动端/);
-  assert.match(section.textContent!, /Web.*网页/);
-  assert.match(section.textContent!, /移动端.*iOS/);
-  assert.equal(refresh.mock.callCount(), 1);
-  assert.equal(clock.timers.size, 0);
-});
-
-test("查看中打开更正，已发出的分类检查要取消，迟到的答复不能覆盖选择", async t => {
-  const { root, dom, click, button } = await setup(t);
-  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
-  const clock = pendingClock(t, dom);
-  await clock.hide(false);
-  const first = pendingFile();
-  let finish!: (value: SavedAsset) => void;
-  let check: AbortSignal | undefined;
-  const reply = new Promise<SavedAsset>(resolve => { finish = resolve; });
-  t.mock.method(api, "sharedAssetDetails", async (_id: string, signal: AbortSignal) => {
-    check = signal;
-    return reply;
-  }).mock.mockImplementationOnce(async () => first);
-  const refreshed = t.mock.fn();
-  await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={first} writable
-    onUpdated={() => {}} onRefresh={refreshed} onClose={() => {}} onDelete={unexpectedDelete} />));
-  const checking = [...clock.timers.values()][0]!();
-  await click("更正分类");
-  await click("移动端");
-  assert.equal(check?.aborted, true);
-  await act(async () => { finish(asAsset(preview(1, ["web"], 2))); await checking; });
-  assert.equal(button("移动端")?.getAttribute("aria-pressed"), "true");
-  assert.equal(button("Web")?.getAttribute("aria-pressed"), "false");
-  assert.equal(refreshed.mock.callCount(), 0);
-});
-
-test("补算检查遇到短暂故障不丢文件，确认撤权时关闭详情、清除旧结果", async t => {
-  const { root, dom, document } = await setup(t);
-  const clock = pendingClock(t, dom);
-  await clock.hide(false);
-  const file = pendingFile();
-  const list = t.mock.method(api, "findingSharedAssets", async () => { throw new AssetReadError("目录已不可见。"); });
-  list.mock.mockImplementationOnce(async () => ({ offset: 0, limit: 50, result_revision: "a".repeat(64), items: [file],
-    counts: { exact: 1, suggested: 0, pending: 1, domains: {}, kinds: {}, platforms: {} } }));
-  let visits = 0;
-  t.mock.method(api, "sharedAssetDetails", async () => {
-    if (++visits === 1) return file;
-    if (visits === 2) throw new AssetReadError("读取繁忙。", "retry");
-    throw new AssetReadError("文件已不可见。");
-  });
-  await showCatalog(root);
-  await act(async () => document.querySelector<HTMLButtonElement>("[data-asset-id]")!.click());
-  await clock.next();
-  assert.match(document.querySelector('[role="dialog"]')!.textContent!, /订单.txt/);
-  await clock.next();
-  assert.ok(!document.querySelector('[role="dialog"]'));
-  assert.doesNotMatch(document.body.textContent!, /订单.txt|待识别/);
-  assert.match(document.body.textContent!, /目录已不可见/);
-  assert.equal(clock.timers.size, 0);
-});
-
-test("等待识别时收到更新版本，只提示重新核对，不自动切换原件", async t => {
-  const { root, dom, document, click } = await setup(t);
-  const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
-  const clock = pendingClock(t, dom);
-  await clock.hide(false);
-  const first = pendingFile();
-  const latest = asAsset(preview(2, ["mobile"]));
-  t.mock.method(api, "sharedAssetDetails", async () => latest).mock.mockImplementationOnce(async () => first);
-  await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={first} writable={false}
-    onUpdated={() => {}} onRefresh={() => {}} onClose={() => {}} onDelete={unexpectedDelete} />));
-  await clock.next();
-  assert.match(document.body.textContent!, /第 1 版/);
-  assert.doesNotMatch(document.body.textContent!, /移动端/);
-  await click("查看当前版本");
-  assert.match(document.body.textContent!, /第 2 版/);
-  assert.match(document.body.textContent!, /移动端/);
-  assert.equal(clock.timers.size, 0);
-});
-
-function pendingPage(total: number, offset: number, pending: boolean) {
-  const items = Array.from({ length: Math.min(50, total - offset) }, (_, i) =>
-    ({ ...(pending && i + offset === 0 ? pendingFile() : asAsset(preview(1))), id: String(i + offset) }));
-  return { offset, limit: 50, result_revision: "a".repeat(64), items, counts: { exact: total, suggested: 0, pending: Number(pending), domains: {}, kinds: {}, platforms: {} } };
-}
-
-for (const outcome of ["缩短", "清空", "已移焦", "暂时失败"]) {
-  test(`后台重查后加载更多消失，${outcome}时只接续仍在原按钮上的焦点`, async t => {
-    const { root, dom, button, document } = await setup(t);
-    const clock = pendingClock(t, dom);
-    await clock.hide(false);
-    let finish!: () => void;
-    const delayed = new Promise<void>(resolve => { finish = resolve; });
-    const list = t.mock.method(api, "findingSharedAssets", async () => {
-      await delayed;
-      if (outcome === "暂时失败") throw new AssetReadError("目录繁忙。", "retry");
-      return pendingPage(outcome === "清空" ? 0 : 3, 0, false);
-    });
-    list.mock.mockImplementationOnce(async () => pendingPage(51, 0, true));
-    await showCatalog(root);
-    button("加载更多")!.focus();
-    const reading = [...clock.timers.values()][0]!();
-    const outside = document.body.appendChild(document.createElement("button"));
-    if (outcome === "已移焦") outside.focus();
-    await act(async () => { finish(); await reading; });
-    assert.ok(!button("加载更多"));
-    const focus = document.activeElement!;
-    if (outcome === "已移焦") assert.ok(focus === outside);
-    else if (outcome === "清空") assert.equal(focus.getAttribute("aria-label"), "搜索文件");
-    else if (outcome === "暂时失败") assert.equal(focus.getAttribute("role"), "alert");
-    else assert.equal(focus.getAttribute("data-asset-id"), "2");
-  });
-}
-
-for (const total of [75, 108]) {
-  test(`翻页时后台完成补算，已加载 ${total} 项仍能更新旧行且不连续重查长列表`, async t => {
-    const { root, dom, click, document } = await setup(t);
-    const clock = pendingClock(t, dom);
-    await clock.hide(false);
-    const offsets: number[] = [];
-    t.mock.method(api, "findingSharedAssets", async (_: string, { offset = 0 }) => {
-      offsets.push(offset);
-      return pendingPage(total, offset, offsets.length === 1);
-    });
-    await showCatalog(root);
-    await click("加载更多");
-    assert.match(document.body.textContent!, /待识别/);
-    if (total === 108) {
-      await click("加载更多");
-      assert.equal(clock.timers.size, 0);
-      await click("刷新分类");
-      assert.deepEqual(offsets, [0, 50, 100, 0, 50, 100]);
-      assert.equal(document.activeElement?.getAttribute("data-asset-id"), "107");
-    } else {
-      await clock.next();
-      assert.deepEqual(offsets, [0, 50, 0, 50]);
-      assert.equal(document.activeElement?.getAttribute("data-asset-id"), "50");
-    }
-    assert.doesNotMatch(document.body.textContent!, /待识别/);
-    assert.equal(clock.timers.size, 0);
-  });
+function emptyCounts(total: number) {
+  return { total, kinds: {}, platforms: {}, roles: {}, domain_tags: {} };
 }
 
 function directoryPage(ids: string[], offset: number, revision: string) {
   return {
     result_revision: revision.repeat(64), offset, limit: 50,
-    counts: { exact: ids.length, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+    counts: emptyCounts(ids.length),
     items: ids.slice(offset, offset + 50).map(id => ({
       ...asAsset(preview(1)), id, version_id: `版本-${id}`, logical_key: `展册/${id}.txt`,
     })),
@@ -577,24 +309,24 @@ test("万条目录末页发生页首等量替换，重读只涉及相邻三页�
     offsets.push(offset);
     return directoryPage(ids, offset, ids === original ? "a" : "b");
   };
-  let page = (await readAssetWindow(null, "refresh", "exact", read))!;
+  let page = (await readAssetWindow(null, "refresh", read))!;
   for (let end = 100; end <= 9950; end += 50) {
-    page = (await readAssetWindow(page, "next", "exact", read))!;
+    page = (await readAssetWindow(page, "next", read))!;
     assert.deepEqual(page.items.map(item => item.id), original.slice(Math.max(0, end - 150), end));
   }
   assert.deepEqual(offsets.splice(0), Array.from({ length: 199 }, (_, i) => i * 50));
-  const last = (await readAssetWindow(page, "next", "exact", read))!;
+  const last = (await readAssetWindow(page, "next", read))!;
   assert.deepEqual(offsets.splice(0), [9950]);
   assert.equal(last.offset, 9850);
   ids = ["新", ...original.slice(1)];
-  page = (await readAssetWindow(page, "next", "exact", read))!;
+  page = (await readAssetWindow(page, "next", read))!;
   assert.deepEqual(offsets.splice(0), [9950, 9850, 9900, 9950]);
   assert.equal(page.result_revision, "b".repeat(64));
   assert.deepEqual(page.items.map(item => item.id), ids.slice(9850));
-  page = (await readAssetWindow(page, "refresh", "exact", read))!;
+  page = (await readAssetWindow(page, "refresh", read))!;
   assert.deepEqual(offsets.splice(0), [9850, 9900, 9950]);
   for (let start = 9800; start >= 0; start -= 50) {
-    page = (await readAssetWindow(page, "previous", "exact", read))!;
+    page = (await readAssetWindow(page, "previous", read))!;
     assert.deepEqual(offsets.splice(0), [start]);
     assert.deepEqual(page.items.map(item => item.id), ids.slice(start, start + 150));
   }
@@ -606,7 +338,7 @@ test("首批重读之前还有一次更新，以重读首个返回页为准，�
   const first = directoryPage(ids, 0, "a");
   const changed = ["二", "一", ...ids];
   const offsets: number[] = [];
-  const page = (await readAssetWindow(first, "next", "exact", async offset => {
+  const page = (await readAssetWindow(first, "next", async offset => {
     offsets.push(offset);
     return offsets.length === 1 ? directoryPage(changed.slice(1), offset, "b") : directoryPage(changed, offset, "c");
   }))!;
@@ -641,17 +373,17 @@ test("深页读到第二次变动、残页、取消或范围消失，不发布�
   const current = { ...directoryPage(ids, 100, "a"), items: directoryPage(ids, 100, "a").items
     .concat(directoryPage(ids, 150, "a").items, directoryPage(ids, 200, "a").items) };
   const offsets: number[] = [];
-  await assert.rejects(readAssetWindow(current, "next", "exact", async offset => {
+  await assert.rejects(readAssetWindow(current, "next", async offset => {
     offsets.push(offset);
     return directoryPage(ids.slice(1), offset, offsets.length > 2 ? "c" : "b");
   }), /仍在变化/);
   assert.deepEqual(offsets.splice(0), [250, 150, 200]);
   assert.equal(current.items.length, 150);
-  await assert.rejects(readAssetWindow(current, "next", "exact", async offset =>
+  await assert.rejects(readAssetWindow(current, "next", async offset =>
     ({ ...directoryPage(ids, offset, "a"), items: [] })), /完整的一页/);
-  assert.equal(await readAssetWindow(current, "previous", "exact", async () => undefined), undefined);
+  assert.equal(await readAssetWindow(current, "previous", async () => undefined), undefined);
   for (const remaining of [53, 0]) {
-    const result = (await readAssetWindow(current, "next", "exact", async offset => {
+    const result = (await readAssetWindow(current, "next", async offset => {
       offsets.push(offset);
       return directoryPage(ids.slice(0, remaining), offset, "b");
     }))!;
@@ -748,7 +480,7 @@ test("翻页重读不抢回已移出的焦点，确认失权时清除旧结果",
 test("文件总数与已加载数区分，末页正好装满时不再请求空页", async t => {
   const { root, click, button, document } = await setup(t);
   const page = t.mock.method(api, "findingSharedAssets", async (_: string, { offset = 0, limit = 50 }) => ({
-    offset, limit, result_revision: "a".repeat(64), counts: { exact: 100, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+    offset, limit, result_revision: "a".repeat(64), counts: emptyCounts(100),
     items: Array.from({ length: limit }, (_, i) => ({ ...asAsset(preview(1)), id: String(offset + i) })),
   }));
   await showCatalog(root);
@@ -767,7 +499,7 @@ test("翻页暂不可用保留上次结果，确认撤权后不再显示名称�
     requests++;
     if (requests === 1) return {
       items: Array.from({ length: 50 }, (_, i) => ({ ...asAsset(preview(1)), id: String(i) })),
-      offset: 0, limit: 50, result_revision: "a".repeat(64), counts: { exact: 51, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+      offset: 0, limit: 50, result_revision: "a".repeat(64), counts: emptyCounts(51),
     };
     if (requests === 2) throw new AssetReadError("稍后重试。", "retry");
     throw new AssetReadError("没有权限。");
@@ -788,13 +520,13 @@ async function writableDirectory(t: TestContext, total: number, beforePage: (off
   const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
   t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
   const file = (index: number, revision = 1) => ({
-    ...asAsset(preview(1, revision > 1 ? ["web"] : [], revision)), id: String(index), logical_key: `文件${index}.txt`,
+    ...asAsset(preview(1, revision > 1 ? ["api"] : [], revision)), id: String(index), logical_key: `文件${index}.txt`,
   });
   const offsets: number[] = [];
   t.mock.method(api, "platformSharedAssets", async ({ offset = 0, limit = 50 }) => {
     offsets.push(offset);
     const count = await beforePage(offset);
-    return { offset, limit, result_revision: String(count).padStart(64, "0"), counts: { exact: count, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+    return { offset, limit, result_revision: String(count).padStart(64, "0"), counts: emptyCounts(count),
       items: Array.from({ length: Math.min(count - offset, limit) }, (_, i) => file(i + offset)) };
   });
   t.mock.method(api, "sharedAssetDetails", async () => file(total - 1));
@@ -803,8 +535,8 @@ async function writableDirectory(t: TestContext, total: number, beforePage: (off
   for (let offset = 50; offset < total; offset += 50) await ui.click("加载更多");
   await ui.click(`编辑 文件${total - 1}.txt`);
   await ui.click("取消操作");
-  await ui.click("更正分类");
-  await ui.click("Web");
+  await ui.click("编辑分类");
+  await ui.click("接口定义");
   await ui.click("保存分类");
   await ui.click("关闭抽屉");
   return { ...ui, offsets, save };
@@ -888,32 +620,17 @@ test("抽屉关闭后才确认失权，清空列表并将原行的焦点交给�
   assert.equal(document.activeElement?.textContent, "目录已不可见。");
 });
 
-test("确定值和建议分开计数，加载中不展示假零，重复选择不发送请求", async t => {
-  const { root, button, click } = await setup(t);
-  const { AssetDirectoryFilters } = await import("./components/AssetDirectoryFilters");
-  const change = t.mock.fn();
-  const filters = (loaded: boolean) => <AssetDirectoryFilters value={{ domains: ["mobile"] }}
-    counts={loaded ? { exact: 0, suggested: 2, pending: 0, domains: {}, kinds: {}, platforms: {} } : null} result="" onChange={change} />;
-  await act(async () => root.render(filters(false)));
-  assert.ok(button("精确匹配") && button("建议匹配"));
-  await act(async () => root.render(filters(true)));
-  await click("精确匹配 0");
-  assert.equal(change.mock.callCount(), 0);
-  await click("建议匹配 2");
-  assert.deepEqual(change.mock.calls[0]!.arguments, [{ domains: ["mobile"], match: "suggested" }]);
-});
-
-test("撤回选择后不移除他人的更正，核对新版后仍能按修订撤销", async (t) => {
+test("撤回选择后不移除他人的修改，核对新版后仍能按修订撤销", async (t) => {
   const { root, click, button, document } = await setup(t);
   const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
   const initial = preview(1);
-  const latest = preview(2, ["web"], 2);
+  const latest = preview(2, ["api"], 2);
   const written: SharedAssetCorrection[] = [];
   t.mock.method(api, "sharedAssetDetails", async () => asAsset(latest)).mock.mockImplementationOnce(async () => asAsset(initial));
   t.mock.method(api, "correctSharedAsset", async (_: string, input: SharedAssetCorrection) => {
     written.push(input);
     if (written.length === 1) throw new AssetWriteError(409, { error: "asset_version_conflict", current_version: 2 });
-    return asAsset(written.length === 2 ? preview(2, ["web", "mobile"], 3) : preview(2, ["web"], 4));
+    return asAsset(written.length === 2 ? preview(2, ["api", "document"], 3) : preview(2, ["api"], 4));
   });
   function Drawer() {
     const [asset, setAsset] = useState<SharedAsset>(asAsset(initial));
@@ -921,75 +638,82 @@ test("撤回选择后不移除他人的更正，核对新版后仍能按修订�
       onRefresh={() => {}} onClose={() => {}} onDelete={unexpectedDelete} />;
   }
   await act(async () => root.render(<Drawer />));
-  await click("更正分类");
-  await click("Web");
-  await click("Web");
-  await click("移动端");
+  await click("编辑分类");
+  await click("接口定义");
+  await click("接口定义");
+  await click("说明文档");
   await click("保存分类");
   assert.equal(document.activeElement?.getAttribute("role"), "alert");
   assert.ok(button("保存分类")?.disabled);
   await click("查看最新内容");
   assert.equal(written.length, 1);
-  assert.equal(button("Web")?.getAttribute("aria-pressed"), "true");
-  assert.equal(button("移动端")?.getAttribute("aria-pressed"), "true");
+  assert.equal(button("说明文档")?.getAttribute("aria-pressed"), "true");
   await click("保存分类");
   assert.equal(written[1].version_id, latest.version_id);
   assert.equal(written[1].expected_classification_revision, 2);
-  assert.deepEqual(written[1].classification_changes, { domains: { add: ["web", "mobile"], remove: [] } });
-  await click("撤销更正");
+  assert.deepEqual(written[1].classification_override, { kinds: ["document"] });
+  await click("撤销修改");
   assert.equal(written[2].expected_classification_revision, 3);
-  assert.deepEqual(written[2].classification_changes, { domains: { add: ["web"], remove: [] } });
+  assert.deepEqual(written[2].classification_override, { kinds: ["api"] });
 });
 
-test("恢复自动判断只清除当时的人工值，并发更正保留", async (t) => {
+test("恢复自动只清除当时的人工值，并发修改保留", async (t) => {
   const { root, click, button } = await setup(t);
   const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
-  const initial = preview(1, ["web"], 2);
-  t.mock.method(api, "sharedAssetDetails", async () => asAsset(preview(1, ["web", "iot"], 3)))
+  const initial = preview(1, ["api"], 2);
+  t.mock.method(api, "sharedAssetDetails", async () => asAsset(preview(1, ["api", "config"], 3)))
     .mock.mockImplementationOnce(async () => asAsset(initial));
   t.mock.method(api, "correctSharedAsset", async () => { throw new AssetWriteError(409, { error: "asset_classification_conflict" }); });
   await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={asAsset(initial)} writable
     onRefresh={() => {}} onClose={() => {}} onDelete={unexpectedDelete} onUpdated={() => {}} />));
-  await click("更正分类"); await click("领域恢复自动判断"); await click("保存分类"); await click("查看最新内容");
-  assert.equal(button("Web")?.getAttribute("aria-pressed"), "false");
-  assert.equal(button("IoT")?.getAttribute("aria-pressed"), "true");
+  await click("编辑分类");
+  await click("资料类型恢复自动");
+  await click("保存分类");
+  await click("查看最新内容");
+  assert.equal(button("接口定义")?.getAttribute("aria-pressed"), "false");
+  assert.equal(button("配置")?.getAttribute("aria-pressed"), "false");
 });
 
-test("详情区分依据不一致和依据不足，仍展示已有人工更正且不读取正文", async t => {
+test("详情区分依据不一致，仍展示已有人工分类且不读取正文", async t => {
   const { root, document } = await setup(t);
   const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
-  const asset = asAsset(preview(1, ["web", "mobile"]));
+  const asset = asAsset(preview(1, ["api", "document"]));
   asset.classification.observations = { ...asset.classification.observations, format: "json", evidence: "conflict" };
   t.mock.method(api, "sharedAssetDetails", async () => asset);
   const previewRead = t.mock.method(api, "previewSharedAsset", async () => assert.fail("无需读取正文"));
   await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={asset} writable={false}
     onUpdated={() => {}} onRefresh={() => {}} onClose={() => {}} onDelete={unexpectedDelete} />));
-  const reasons = [...document.querySelectorAll("details")].find(d => d.querySelector("summary")?.textContent === "判断依据");
+  const reasons = [...document.querySelectorAll("details")].find(d => d.querySelector("summary")?.textContent === "识别依据");
   assert.match(reasons?.textContent ?? "", /JSON · .*依据不一致/);
-  assert.match(document.body.textContent!, /含人工更正/);
-  assert.doesNotMatch(document.body.textContent!, /没有足够的分类依据|采纳.*建议/);
+  assert.match(document.body.textContent!, /人工/);
   assert.equal(previewRead.mock.callCount(), 0);
 });
 
-test("建议未被自动选中，采纳、恢复和排除分别提交；文件移出结果时回到本目录搜索框", async (t) => {
+test("单轨自动识别直接生效，人工覆盖与恢复自动分别提交，文件移出结果时回到搜索框", async (t) => {
   const { root, click, button, document } = await setup(t);
   const { SharedAssetDetailDrawer } = await import("./components/SharedAssetDetailDrawer");
   const initial = preview(1);
+  initial.classification.kinds = ["api"];
   initial.classification.observations = {
     ...initial.classification.observations, format: "yaml", evidence: "openapi", kinds: ["api"],
+    inferred_domain_tags: ["api"], inferred_role: "spec",
   };
-  initial.classification.suggestions.kinds = ["api"];
   t.mock.method(api, "sharedAssetDetails", async () => asAsset(initial));
   const written: SharedAssetCorrection[] = [];
   t.mock.method(api, "correctSharedAsset", async (_: string, input: SharedAssetCorrection) => {
     written.push(input);
     const next = preview(1, [], 1 + written.length);
-    const kinds = input.classification_changes.kinds;
     next.classification.observations = initial.classification.observations;
-    if (kinds) {
-      next.classification.corrections.kinds = kinds;
-      next.classification.kinds = kinds.add;
-    } else next.classification.suggestions.kinds = ["api"];
+    if (input.classification_override === null) {
+      next.classification.source = "auto";
+      next.classification.manual_override = null;
+      next.classification.kinds = ["api"];
+    } else {
+      next.classification.source = "manual";
+      next.classification.manual_override = input.classification_override;
+      next.classification.kinds = input.classification_override.kinds ?? ["api"];
+      next.classification.platforms = input.classification_override.platforms ?? [];
+    }
     return asAsset(next);
   });
   function Directory() {
@@ -1004,27 +728,19 @@ test("建议未被自动选中，采纳、恢复和排除分别提交；文件�
   }
   await act(async () => root.render(<Directory />));
   await click("查看文件");
-  assert.match(document.body.textContent!, /YAML · 符合接口定义.*无法据此确定产品领域/);
-  await click("更正分类");
-  assert.equal(button("接口定义")?.getAttribute("aria-pressed"), "false");
-  await click("采纳接口定义建议");
-  const suggestion = document.activeElement;
-  assert.equal(suggestion?.textContent, "建议 · 接口定义已选");
+  assert.match(document.body.textContent!, /YAML · 符合接口定义/);
+  assert.match(document.querySelector('[aria-label="文件分类"]')!.textContent!, /自动/);
+  await click("编辑分类");
   assert.equal(button("接口定义")?.getAttribute("aria-pressed"), "true");
-  await click("资料类型恢复自动判断");
-  assert.equal(document.activeElement, button("接口定义")?.closest("fieldset"));
-  await click("排除接口定义建议");
-  assert.equal(document.activeElement, suggestion);
-  assert.equal(suggestion?.textContent, "建议 · 接口定义已排除");
-  await click("资料类型恢复自动判断");
-  await click("采纳接口定义建议");
+  await click("说明文档");
   await click("保存分类");
-  await click("更正分类"); await click("资料类型恢复自动判断"); await click("保存分类");
-  await click("更正分类"); await click("排除接口定义建议"); await click("保存分类");
-  assert.deepEqual(written.map((entry) => entry.classification_changes), [
-    { kinds: { add: ["api"], remove: [] } }, { kinds: null }, { kinds: { add: [], remove: ["api"] } },
+  await click("编辑分类");
+  await click("恢复自动");
+  assert.deepEqual(written.map((entry) => entry.classification_override), [
+    { kinds: ["api", "document"] },
+    null,
   ]);
-  assert.deepEqual(written.map((entry) => entry.expected_classification_revision), [1, 2, 3]);
+  assert.deepEqual(written.map((entry) => entry.expected_classification_revision), [1, 2]);
   await click("关闭抽屉");
   assert.equal(document.activeElement?.getAttribute("aria-label"), "搜索文件");
 });
@@ -1059,7 +775,7 @@ test("中文输入法、Esc 和遮罩不清空草稿，明确取消后才能离�
   await click("编辑");
   assert.equal(document.querySelector("textarea")?.value, "说明");
   await act(async () => root.render(view(false)));
-  for (const name of ["更正分类", "编辑", "上传新版本", "删除"]) assert.equal(button(name), undefined);
+  for (const name of ["编辑分类", "编辑", "上传新版本", "删除"]) assert.equal(button(name), undefined);
   assert.ok(button("下载"));
 });
 
@@ -1176,13 +892,13 @@ test("文件详情不取原件，预览繁忙时仍能编辑摘要、更正分�
   await act(async () => root.render(<SharedAssetDetailDrawer onDownload={unexpectedDownload} asset={asset} writable
     onRefresh={() => {}} onClose={() => {}} onDelete={unexpectedDelete} onUpdated={() => {}} />));
   assert.equal(read.mock.callCount(), 0);
-  assert.match(document.body.textContent!, /成员上传/);
-  assert.doesNotMatch(document.body.textContent!, /作业发布/);
+  assert.match(document.body.textContent!, /人工上传/);
+  assert.doesNotMatch(document.body.textContent!, /Agent 发布/);
   await click("预览正文");
   assert.match(document.body.textContent!, /文件读取繁忙/);
   assert.equal(document.activeElement?.getAttribute("role"), "alert");
-  await click("更正分类");
-  assert.ok(button("Web"));
+  await click("编辑分类");
+  assert.ok(button("接口定义"));
   await click("取消");
   await click("编辑");
   assert.ok(document.querySelector('input[placeholder^="简述文件"]'));
@@ -1248,11 +964,21 @@ test("目录参数重复传入，中文路径只编码一次，原始文件更�
       current_version: 2, metadata_etag: "etag" }, { status: 409 });
     return Response.json(init.method === "POST" ? {} : directoryPage([], 0, "a"));
   });
-  await api.projectSharedAssets("project", { domains: ["web", "iot"], kinds: ["document"], query: "说明", match: "suggested" });
+  await api.projectSharedAssets("project", {
+    kinds: ["document", "api"], platforms: ["linux"], query: "说明", sort: "recent",
+    origin: "agent", lifecycle: "canvas_artifact", artifact_role: "spec", domain_tag: "auth",
+  });
   const params = new URL(seen[0].url, "http://127.0.0.1").searchParams;
-  assert.deepEqual(params.getAll("domains"), ["web", "iot"]);
+  assert.deepEqual(params.getAll("kinds"), ["document", "api"]);
+  assert.deepEqual(params.getAll("platforms"), ["linux"]);
   assert.equal(params.get("query"), "说明");
-  assert.equal(params.get("match"), "suggested");
+  assert.equal(params.get("sort"), "recent");
+  assert.equal(params.get("origin"), "agent");
+  assert.equal(params.get("lifecycle"), "canvas_artifact");
+  assert.equal(params.get("artifact_role"), "spec");
+  assert.equal(params.get("domain_tag"), "auth");
+  assert.equal(params.get("match"), null);
+  assert.equal(params.get("domains"), null);
   const uploaded = new File(["说明"], "中文 100%.txt");
   await assert.rejects(api.uploadProjectSharedAsset("project", uploaded, uploaded.name), (e) =>
     e instanceof AssetWriteError && e.existing?.version === 2 && e.existing?.metadata_etag === "etag");
@@ -1283,7 +1009,7 @@ test("稳定翻页复用保留行后，从旧行打开详情以最新读取的�
     const items = offset === 0 ? page0 : page1;
     return {
       items, offset, limit: 50, result_revision: rev,
-      counts: { exact: 51, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+      counts: emptyCounts(51),
     };
   });
   const latestDetail: SavedAsset = {
@@ -1291,11 +1017,13 @@ test("稳定翻页复用保留行后，从旧行打开详情以最新读取的�
     metadata_etag: "fresh-etag-from-other-session",
     labels_json: { summary: "他人并发修改后的最新摘要" },
     classification: {
-      domains: ["web"], kinds: [], platforms: [],
-      suggestions: { domains: [], kinds: [], platforms: [] },
-      revision: 3, pending: false, corrected: true, rule_revision: 10,
-      observations: { domains: [], kinds: [], platforms: [], format: "text", evidence: "unknown" },
-      corrections: { domains: { add: ["web"], remove: [] } },
+      kinds: ["api"], platforms: [], source: "manual",
+      revision: 3, rule_revision: 12,
+      observations: {
+        kinds: [], platforms: [], format: "text", evidence: "unknown",
+        inferred_domain_tags: [], inferred_role: null,
+      },
+      manual_override: { kinds: ["api"] },
     },
   };
   const detailsMock = t.mock.method(api, "sharedAssetDetails", async (id: string) => {
@@ -1307,7 +1035,7 @@ test("稳定翻页复用保留行后，从旧行打开详情以最新读取的�
     savedCorrection = body;
     return {
       ...latestDetail,
-      classification: { ...latestDetail.classification, domains: ["mobile", "web"], revision: 4 },
+      classification: { ...latestDetail.classification, kinds: ["api", "document"], revision: 4 },
     };
   });
   let savedSummaryEdit: Parameters<typeof api.updateSharedAsset>[1] | undefined;
@@ -1317,7 +1045,7 @@ test("稳定翻页复用保留行后，从旧行打开详情以最新读取的�
       ...latestDetail,
       metadata_etag: "etag-after-summary-edit",
       labels_json: { summary: body.summary ?? undefined },
-      classification: { ...latestDetail.classification, domains: ["mobile", "web"], revision: 4 },
+      classification: { ...latestDetail.classification, kinds: ["api", "document"], revision: 4 },
     };
   });
   const { AuthProvider } = await import("./auth");
@@ -1344,8 +1072,8 @@ test("稳定翻页复用保留行后，从旧行打开详情以最新读取的�
   await act(async () => { firstRowButton.click(); });
   assert.equal(detailsMock.mock.callCount(), 1);
   assert.match(document.body.textContent!, /他人并发修改后的最新摘要/);
-  await click("更正分类");
-  await click("移动端");
+  await click("编辑分类");
+  await click("说明文档");
   await click("保存分类");
   assert.ok(savedCorrection, "应使用最新详情的分类修订提交保存");
   assert.equal(savedCorrection.version_id, "ver-0");
@@ -1397,7 +1125,7 @@ test("项目共享文件列表行与详情抽屉均保留「用于任务」入�
     items: [staleRow],
     offset: 0,
     limit: 50,
-    counts: { exact: 1, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+    counts: emptyCounts(1),
     result_revision: "c".repeat(64),
   }));
   t.mock.method(api, "sharedAssetDetails", async () => freshDetail);
@@ -1525,12 +1253,14 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
     platform_enabled: false,
     retention_enabled: true,
     retention_days: 90 as number | null,
+    canvas_artifact_retention_days: 7,
+    archived_purge_days: 30,
     retention_action: "archive" as const,
     revision: 0,
   };
   t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
   t.mock.method(api, "sharedAssetPolicy", async () => ({ ...currentPolicy }));
-  t.mock.method(api, "updateSharedAssetPolicy", async (_projectId: string, patch: { retention_enabled: boolean; retention_days: number }) => {
+  t.mock.method(api, "updateSharedAssetPolicy", async (_projectId: string, patch: { retention_enabled: boolean; retention_days: number; canvas_artifact_retention_days?: number; archived_purge_days?: number }) => {
     policyUpdates.push(patch);
     currentPolicy = { ...currentPolicy, ...patch, revision: currentPolicy.revision + 1 };
     return { ...currentPolicy };
@@ -1546,11 +1276,18 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
       dry_run: body?.dry_run !== false,
       retention_enabled: true,
       retention_days: currentPolicy.retention_days,
+      canvas_artifact_retention_days: currentPolicy.canvas_artifact_retention_days,
+      archived_purge_days: currentPolicy.archived_purge_days,
       action: "archive" as const,
       scanned: total,
       eligible_count: total,
       archived_count: archived,
+      canvas_artifacts_eligible_count: 0,
+      canvas_artifacts_purged_count: 0,
+      archived_purge_eligible_count: 0,
+      archived_purged_count: 0,
       protected_counts: {},
+      archived_purge_protected_counts: {},
       candidates: Array.from({ length: batch }, (_, i) => ({
         asset_id: `asset-usage-${i + 1}`,
         logical_key: `file-${i + 1}.txt`,
@@ -1562,14 +1299,14 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
   });
   t.mock.method(api, "projectSharedAssets", async () => ({
     items: [rowAsset], offset: 0, limit: 50, result_revision: "d".repeat(64),
-    counts: { exact: 1, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+    counts: emptyCounts(1),
   }));
   let detailAsset = rowAsset;
   t.mock.method(api, "sharedAssetDetails", async () => detailAsset);
 
   await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="proj-usage" /></AuthProvider></MemoryRouter>));
   assert.match(document.body.textContent!, /未观察到交付或引用（候选绑定记录 4）/);
-  assert.match(document.body.textContent!, /已开启（90 天无使用记录后可恢复归档）/);
+  assert.match(document.body.textContent!, /已开启（活跃 90 天归档 · 归档 30 天清理 · 画布工件 7 天清理）/);
   assert.doesNotMatch(document.body.textContent!, /仅在显式开启后/);
   assert.doesNotMatch(document.body.textContent!, /已被报告引用或存在已交付新版的资产始终受保护/);
 
@@ -1605,18 +1342,18 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
   }
 
   const retentionCheckbox = [...document.querySelectorAll<HTMLInputElement>("input[type=checkbox]")].find((el) =>
-    el.parentElement?.textContent?.includes("启用自动归档"),
+    el.parentElement?.textContent?.includes("启用自动归档与清理"),
   );
   assert.ok(retentionCheckbox);
   assert.equal(retentionCheckbox.checked, true);
   await act(async () => { retentionCheckbox.click(); });
   await click("保存保留策略");
-  assert.deepEqual(policyUpdates, [{ retention_enabled: false, retention_days: 90 }]);
-  assert.match(document.body.textContent!, /已关闭（不自动归档）/);
+  assert.deepEqual(policyUpdates, [{ retention_enabled: false, retention_days: 90, archived_purge_days: 30, canvas_artifact_retention_days: 7 }]);
+  assert.match(document.body.textContent!, /已关闭/);
   await act(async () => { retentionCheckbox.click(); });
   await click("保存保留策略");
-  assert.deepEqual(policyUpdates.at(-1), { retention_enabled: true, retention_days: 90 });
-  assert.match(document.body.textContent!, /已开启（90 天无使用记录后可恢复归档）/);
+  assert.deepEqual(policyUpdates.at(-1), { retention_enabled: true, retention_days: 90, archived_purge_days: 30, canvas_artifact_retention_days: 7 });
+  assert.match(document.body.textContent!, /已开启（活跃 90 天归档 · 归档 30 天清理 · 画布工件 7 天清理）/);
 
   const days = document.querySelector<HTMLInputElement>("input[type=number]")!;
   const enterDays = (value: string) => act(async () => {
@@ -1627,7 +1364,7 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
     await enterDays(value);
     await click("保存保留策略");
     assert.equal(document.activeElement, button("保存保留策略"));
-    assert.deepEqual(policyUpdates.at(-1), { retention_enabled: true, retention_days: expected });
+    assert.deepEqual(policyUpdates.at(-1), { retention_enabled: true, retention_days: expected, archived_purge_days: 30, canvas_artifact_retention_days: 7 });
   }
   const savedCount = policyUpdates.length;
   for (const value of ["90.5", "0", "", "3651"]) {
@@ -1662,29 +1399,28 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
     eligible = total;
     await click("预览归档影响");
     assert.deepEqual(sweepCalls.at(-1), { dry_run: true });
-    assert.ok(document.body.textContent!.includes(`符合可恢复归档条件 ${total} 项`));
-    assert.match(document.body.textContent!, /仅预览，未改动资产/);
+    assert.ok(document.body.textContent!.includes(`待归档 ${total} 项`));
     await click("本次最多归档 100 项");
     assert.deepEqual(sweepCalls.at(-1), { dry_run: false, limit: 100 });
     assert.equal(document.activeElement, button("预览归档影响"));
-    assert.match(document.body.textContent!, /本次归档 100 项资产/);
-    assert.doesNotMatch(document.body.textContent!, /本次最多归档|符合可恢复归档条件/);
+    assert.match(document.body.textContent!, /本次归档 100 项/);
+    assert.doesNotMatch(document.body.textContent!, /本次最多归档|待归档/);
     await click("预览归档影响");
-    assert.ok(document.body.textContent!.includes(`符合可恢复归档条件 ${total - 100} 项`));
+    assert.ok(document.body.textContent!.includes(`待归档 ${total - 100} 项`));
     assert.equal(Boolean(button("本次最多归档 1 项")), total === 101);
   }
   // 预览后新增到期资产也不得突破用户看到的上限。
   eligible = 2;
   await click("本次最多归档 1 项");
   assert.deepEqual(sweepCalls.at(-1), { dry_run: false, limit: 1 });
-  assert.match(document.body.textContent!, /本次归档 1 项资产/);
+  assert.match(document.body.textContent!, /本次归档 1 项/);
   assert.equal(eligible, 1);
 
   await click("预览归档影响");
   t.mock.method(api, "sweepSharedAssetRetention", async () => { throw new Error("模拟断线"); });
   await click("本次最多归档 1 项");
   assert.match(document.body.textContent!, /无法确认归档结果，请重新预览/);
-  assert.doesNotMatch(document.body.textContent!, /本次最多归档|符合可恢复归档条件/);
+  assert.doesNotMatch(document.body.textContent!, /本次最多归档|待归档/);
   assert.equal(document.activeElement, button("预览归档影响"));
 });
 
@@ -1695,7 +1431,10 @@ test("#1806 分类显示词表覆盖全部新增格式与审计证据代码，�
     assert.ok(formatNames[format], `formatNames 缺少 ${format}`);
   }
   for (const evidence of assetEvidenceCodes) {
-    const text = evidenceText({ domains: ["web"], kinds: ["dataset"], platforms: ["linux"], format: "json", evidence });
+    const text = evidenceText({
+      kinds: ["dataset"], platforms: ["linux"], format: "json", evidence,
+      inferred_domain_tags: [], inferred_role: null,
+    });
     assert.ok(text && text.length > 0, `evidenceText 缺少 ${evidence}`);
   }
 
@@ -1710,11 +1449,13 @@ test("#1806 分类显示词表覆盖全部新增格式与审计证据代码，�
     logical_key: "audit/round-2/harness.js",
     labels_json: { summary: "V8 复现脚本", round: "2", evidence_kind: "poc", outcome: "confirmed" },
     classification: {
-      domains: [], kinds: [], platforms: [],
-      suggestions: { domains: [], kinds: ["source"], platforms: [] },
-      revision: 1, pending: false, corrected: false, rule_revision: 11,
-      observations: { domains: [], kinds: ["source"], platforms: [], format: "text", evidence: "source" },
-      corrections: {},
+      kinds: ["source"], platforms: [], source: "auto",
+      revision: 1, rule_revision: 12,
+      observations: {
+        kinds: ["source"], platforms: [], format: "text", evidence: "source",
+        inferred_domain_tags: [], inferred_role: null,
+      },
+      manual_override: null,
     },
   };
   t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
@@ -1729,7 +1470,7 @@ test("#1806 分类显示词表覆盖全部新增格式与审计证据代码，�
     queries.push({ ...(query ?? {}) });
     return {
       items: [sampleRow], offset: 0, limit: 50, result_revision: "c".repeat(64),
-      counts: { exact: 1, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+      counts: emptyCounts(1),
     };
   });
   await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="proj-audit" /></AuthProvider></MemoryRouter>));
@@ -1776,11 +1517,267 @@ test("只读视角展示保留策略摘要且不渲染空白折叠面板或冗�
   }));
   t.mock.method(api, "projectSharedAssets", async () => ({
     items: [], offset: 0, limit: 50, result_revision: "e".repeat(64),
-    counts: { exact: 0, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+    counts: emptyCounts(0),
   }));
   await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="proj-viewer" /></AuthProvider></MemoryRouter>));
-  assert.match(document.body.textContent!, /保留与自动归档策略 · 已开启（90 天无使用记录后可恢复归档）/);
+  assert.match(document.body.textContent!, /保留与两阶段清理策略 · 已开启（活跃 90 天归档 · 归档 30 天清理 · 画布工件 7 天清理）/);
   assert.equal(document.querySelector("details"), null);
   assert.doesNotMatch(document.body.textContent!, /仅在显式开启后/);
   assert.doesNotMatch(document.body.textContent!, /已被报告引用或存在已交付新版的资产始终受保护/);
+});
+
+test("#2014 活跃/归档切换、归档恢复成功与冲突保留、只读视角隐藏恢复按钮", async t => {
+  const { root, document, button, click } = await setup(t);
+  const { AuthProvider } = await import("./auth");
+  const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
+  const queries: Array<Record<string, unknown>> = [];
+  let detailsCalls = 0;
+  let restoreBehavior: "ok" | "conflict" = "conflict";
+  const archivedAsset: SavedAsset = {
+    ...asAsset(preview(2)),
+    id: "arch-1",
+    version_id: "arch-ver-2",
+    logical_key: "docs/old-archived.md",
+    status: "archived",
+    archived_at: "2026-12-01T08:00:00Z",
+  };
+  let archivedList = [archivedAsset];
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+  t.mock.method(api, "sharedAssetPolicy", async () => ({
+    project_id: "proj-arch",
+    platform_enabled: false,
+    revision: 1,
+    retention_enabled: true,
+    retention_days: 90,
+    canvas_artifact_retention_days: 7,
+    archived_purge_days: 30,
+    retention_action: "archive" as const,
+  }));
+  t.mock.method(api, "projectSharedAssets", async (_projectId: string, query?: Record<string, unknown>) => {
+    queries.push({ ...(query ?? {}) });
+    const items = query?.status === "archived" ? archivedList : [];
+    return {
+      items, offset: 0, limit: 50, result_revision: "f".repeat(64),
+      counts: emptyCounts(items.length),
+    };
+  });
+  t.mock.method(api, "sharedAssetDetails", async () => {
+    detailsCalls += 1;
+    return archivedAsset;
+  });
+  t.mock.method(api, "restoreSharedAsset", async (id: string) => {
+    if (restoreBehavior === "conflict") {
+      throw new AssetWriteError(409, { error: "asset_restore_key_conflict" });
+    }
+    archivedList = archivedList.filter((item) => item.id !== id);
+    return { ...archivedAsset, status: "active", archived_at: null };
+  });
+
+  await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="proj-arch" /></AuthProvider></MemoryRouter>));
+  await click("归档");
+  assert.equal(queries.at(-1)?.status, "archived");
+  assert.match(document.body.textContent!, /docs\/old-archived\.md/);
+  assert.match(document.body.textContent!, /归档于/);
+  assert.equal(button("预览 docs/old-archived.md"), undefined);
+  assert.equal(button("编辑 docs/old-archived.md"), undefined);
+  assert.equal(button("下载 docs/old-archived.md"), undefined);
+  assert.equal(button("删除 docs/old-archived.md"), undefined);
+  assert.equal(button("用于任务"), undefined);
+  assert.equal(detailsCalls, 0);
+
+  // 恢复冲突：行保持可见并展示冲突提示
+  await click("恢复 docs/old-archived.md");
+  assert.match(document.body.textContent!, /活跃目录中已有同名或冲突路径的文件/);
+  assert.match(document.body.textContent!, /docs\/old-archived\.md/);
+
+  // 恢复成功：移出归档视图并提示
+  restoreBehavior = "ok";
+  await click("恢复 docs/old-archived.md");
+  assert.match(document.body.textContent!, /已恢复 docs\/old-archived\.md/);
+  assert.match(document.body.textContent!, /暂时没有归档文件/);
+});
+
+test("#2014 只读视角在归档视图隐藏恢复按钮", async t => {
+  const { root, document, button, click } = await setup(t);
+  const { AuthProvider } = await import("./auth");
+  const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
+  const archivedAsset: SavedAsset = {
+    ...asAsset(preview(1)),
+    id: "arch-ro-1",
+    logical_key: "docs/ro-archived.md",
+    status: "archived",
+    archived_at: "2026-12-01T08:00:00Z",
+  };
+  t.mock.method(api, "authStatus", async () => ({ auth_required: true, role: "viewer" }));
+  t.mock.method(api, "sharedAssetPolicy", async () => ({
+    project_id: "proj-arch-ro",
+    platform_enabled: false,
+    revision: 0,
+    retention_enabled: true,
+    retention_days: 90,
+    canvas_artifact_retention_days: 7,
+    archived_purge_days: 30,
+    retention_action: "archive" as const,
+  }));
+  t.mock.method(api, "projectSharedAssets", async (_projectId: string, query?: Record<string, unknown>) => ({
+    items: query?.status === "archived" ? [archivedAsset] : [],
+    offset: 0,
+    limit: 50,
+    result_revision: "a".repeat(64),
+    counts: emptyCounts(query?.status === "archived" ? 1 : 0),
+  }));
+  await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="proj-arch-ro" /></AuthProvider></MemoryRouter>));
+  await click("归档");
+  assert.match(document.body.textContent!, /docs\/ro-archived\.md/);
+  assert.equal(button("恢复 docs/ro-archived.md"), undefined);
+});
+
+test("#2015 排序默认复用热度，支持切换排序及来源/生命周期/工件角色/领域标签筛选", async t => {
+  const { root, document, click } = await setup(t);
+  const { AuthProvider } = await import("./auth");
+  const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
+  const queries: Array<Record<string, unknown>> = [];
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+  t.mock.method(api, "sharedAssetPolicy", async () => ({
+    project_id: "proj-rank",
+    platform_enabled: false,
+    revision: 0,
+    retention_enabled: true,
+    retention_days: 90,
+    retention_action: "archive" as const,
+  }));
+  t.mock.method(api, "projectSharedAssets", async (_projectId: string, query?: Record<string, unknown>) => {
+    queries.push({ ...(query ?? {}) });
+    return {
+      items: [], offset: 0, limit: 50, result_revision: "a".repeat(64),
+      counts: { total: 0, kinds: {}, platforms: {}, roles: { spec: 2 }, domain_tags: { api: 3 } },
+    };
+  });
+  await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="proj-rank" /></AuthProvider></MemoryRouter>));
+  assert.equal(queries.at(-1)?.sort, undefined);
+
+  const selectOption = async (label: string, optionPrefix: string) => {
+    const trigger = [...document.querySelectorAll("button")].find((b) =>
+      b.closest(".filter-control")?.textContent?.includes(label),
+    );
+    assert.ok(trigger, `应找到 ${label} 下拉触发器`);
+    await act(async () => { trigger.click(); });
+    const option = [...document.querySelectorAll<HTMLElement>("[role=option]")].find((el) =>
+      el.textContent?.trim().startsWith(optionPrefix),
+    );
+    assert.ok(option, `${label} 应包含选项 ${optionPrefix}`);
+    await act(async () => { option.click(); });
+  };
+
+  await selectOption("排序", "最近更新");
+  assert.equal(queries.at(-1)?.sort, "recent");
+  await click("筛选");
+  await selectOption("来源", "Agent 发布");
+  assert.equal(queries.at(-1)?.origin, "agent");
+  await selectOption("生命周期", "画布工件");
+  assert.equal(queries.at(-1)?.lifecycle, "canvas_artifact");
+  await selectOption("工件角色", "接口/规范");
+  assert.equal(queries.at(-1)?.artifact_role, "spec");
+  await selectOption("领域标签", "api");
+  assert.equal(queries.at(-1)?.domain_tag, "api");
+});
+
+test("#2015 列表/目录树切换、目录折叠展开与画布工件一键提升为复用", async t => {
+  const { root, document, click } = await setup(t);
+  const { AuthProvider } = await import("./auth");
+  const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
+  const artifact: SavedAsset = {
+    ...asAsset(preview(1)),
+    id: "canvas-art-1",
+    version_id: "canvas-art-ver-1",
+    logical_key: "specs/orders/openapi.json",
+    lifecycle: "canvas_artifact",
+    artifact_role: "spec",
+    domain_tags: ["api"],
+    reuse_heat: 3,
+  };
+  let promotedId: string | undefined;
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+  t.mock.method(api, "sharedAssetPolicy", async () => ({
+    project_id: "proj-tree",
+    platform_enabled: false,
+    revision: 0,
+    retention_enabled: true,
+    retention_days: 90,
+    retention_action: "archive" as const,
+  }));
+  t.mock.method(api, "projectSharedAssets", async () => ({
+    items: [artifact], offset: 0, limit: 50, result_revision: "b".repeat(64),
+    counts: emptyCounts(1),
+  }));
+  t.mock.method(api, "promoteSharedAsset", async (id: string) => {
+    promotedId = id;
+    return { ...artifact, lifecycle: "project_reusable" as const };
+  });
+
+  await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="proj-tree" /></AuthProvider></MemoryRouter>));
+  await click("目录树");
+  assert.ok(document.querySelector('[aria-label="目录树视图"]'));
+  assert.match(document.body.textContent!, /openapi\.json/);
+  assert.match(document.body.textContent!, /复用 3/);
+
+  const specsFolder = [...document.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')].find((b) =>
+    b.textContent?.includes("specs"),
+  );
+  assert.ok(specsFolder);
+  assert.equal(specsFolder.getAttribute("aria-expanded"), "true");
+  await act(async () => { specsFolder.click(); });
+  assert.equal(specsFolder.getAttribute("aria-expanded"), "false");
+  assert.doesNotMatch(document.body.textContent!, /openapi\.json/);
+  await act(async () => { specsFolder.click(); });
+  assert.match(document.body.textContent!, /openapi\.json/);
+
+  await click("提升为复用");
+  assert.equal(promotedId, "canvas-art-1");
+  assert.match(document.body.textContent!, /已将 specs\/orders\/openapi\.json 提升为项目复用资产/);
+});
+
+test("#2015 上传表单发送 x-asset-role 与 x-asset-tags 请求头", async t => {
+  const { root, dom, document, click } = await setup(t);
+  const { SharedAssetUpload } = await import("./components/SharedAssetUpload");
+  const seen: Headers[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    seen.push(new Headers(init.headers));
+    return Response.json({ ...asAsset(preview(1)), id: "up-1", logical_key: "probe.yaml" }, { status: 201 });
+  });
+  let busy = false;
+  const saved: string[] = [];
+  await act(async () => root.render(
+    <SharedAssetUpload
+      ref={null}
+      projectId="proj-up"
+      busy={busy}
+      setBusy={(value) => { busy = value; }}
+      onStart={() => {}}
+      onReviewed={() => {}}
+      onSaved={(msg) => saved.push(msg)}
+    />,
+  ));
+  const picker = document.querySelector<HTMLInputElement>("input[type=file]")!;
+  await act(async () => {
+    Object.defineProperty(picker, "files", { value: [new dom.window.File(["openapi: 3.1.0"], "probe.yaml")] });
+    picker.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  });
+  const roleTrigger = [...document.querySelectorAll("button")].find((b) =>
+    b.closest(".filter-control")?.textContent?.includes("工件角色"),
+  );
+  assert.ok(roleTrigger, "应渲染工件角色选择器");
+  await act(async () => { roleTrigger.click(); });
+  const specOption = [...document.querySelectorAll<HTMLElement>("[role=option]")].find((el) =>
+    el.textContent?.includes("接口/规范"),
+  );
+  assert.ok(specOption);
+  await act(async () => { specOption.click(); });
+  await click("api");
+  await click("auth");
+  await click("上传");
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.get("x-asset-role"), "spec");
+  assert.deepEqual(JSON.parse(seen[0]!.get("x-asset-tags")!), ["api", "auth"]);
+  assert.equal(saved.length, 1);
 });

@@ -102,6 +102,66 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       });
     }
 
+    await t.test("#2050 对账命令保留未知创建结果，只有单条人工证据能结清", async () => {
+      await reset();
+      for (const sandboxId of [null, "sandbox-2050"]) {
+        const f = await fixture("provision", "unknown", false);
+        await db`UPDATE job_attempts SET sandbox_id=${sandboxId} WHERE id=${f.attempt}`;
+        const before = await effect(f.id);
+        for (const action of ["scan", "apply"]) {
+          const output = cli({ action, operation_id: "reconcile-2050" });
+          assert.equal(output.ok, false);
+          assert.equal(output.applied, 0);
+          assert.equal(output.settlement_state, "blocked_undecided");
+          assert.deepEqual(output.summary.undecided, [{
+            effect_id: f.id, effect_kind: "provision",
+            missing: [sandboxId ? "exact_host_destroy_receipt" : "host_provision_terminal_receipt"],
+          }]);
+          assert.deepEqual(await effect(f.id), before);
+        }
+        const evidence = sandboxId ? "宿主回执确认对应容器已销毁" : "宿主回执确认未创建且请求已终止";
+        const outcome = sandboxId ? "applied_run_terminated" : "not_applied";
+        const output = cli({ ...operator(f.id, "operator-2050"), outcome, evidence });
+        assert.equal(output.settled, true);
+        const after = await effect(f.id);
+        assert.equal(after.status, "settled");
+        assert.equal(after.replay_policy, before.replay_policy);
+        assert.equal(after.settlement_json.operator_evidence, evidence);
+        assert.equal(after.evidence_ref, "operator:operator-2050");
+      }
+    });
+
+    await t.test("#2050 限量对账不会把后续批次的未知创建报告为全部结清", async () => {
+      for (const limit of [1, 3]) {
+        await reset();
+        const canvas = `batch-${randomUUID()}`;
+        await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'批次对账')`;
+        for (let i = 0; i < 2; i++) {
+          const { job, attempt } = await fixture("canvas_delivery", "unknown", false);
+          const node = randomUUID();
+          await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,verification_status) VALUES(${node},${canvas},'fact','事实','unverified')`;
+          await db`INSERT INTO canvas_broadcasts(id,canvas_id,source_job_id,source_node_id,target_job_id,attempt_id,effect_id,source_node_type,delivery_status,delivered_at,payload_sha256)
+            VALUES(${randomUUID()},${canvas},${job},${node},${job},${attempt},'fixture-effect','fact','injected',now(),repeat('a',64))`;
+        }
+        const provision = await fixture("provision", "unknown", false);
+        const before = await effect(provision.id);
+        for (const action of ["scan", "apply"]) {
+          const result = cli({ action, operation_id: "limited-2050", limit });
+          assert.equal(result.ok, false);
+          assert.equal(result.backlog_clear, false);
+          assert.equal(result.settlement_state, limit === 1 ? "scan_incomplete" : "blocked_undecided");
+          assert.equal(result.applied, action === "scan" ? 0 : Math.min(2, limit));
+          assert.ok(result.summary.unknown_total <= limit);
+          assert.deepEqual(await effect(provision.id), before);
+        }
+        const final = cli({ action: "apply", operation_id: "remaining-2050", limit });
+        assert.equal(final.applied, limit === 1 ? 1 : 0);
+        assert.equal(final.settlement_state, "blocked_undecided");
+        assert.equal(final.summary.undecided[0]?.effect_id, provision.id);
+        assert.deepEqual(await effect(provision.id), before);
+      }
+    });
+
     await t.test("中断、单 Job 对账和全局对账只采用当前作用域内的已结算用量", async () => {
       const foreignProject = randomUUID();
       await db`INSERT INTO projects(id,name) VALUES(${foreignProject},'foreign usage fixture')`;
@@ -511,6 +571,22 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
           const [led] = await db`SELECT settlement_status FROM job_usage_ledger WHERE id=${item.ledgerId}`;
           assert.equal(led.settlement_status, "unknown");
         }
+
+        // 只有待核实用量时，限量扫描仍允许继续，但不能报告全部结清。
+        const limited = await runEffectReconcile(migration, { action: "scan", operation_id: "usage-2050", limit: 1 });
+        assert.equal(limited.ok, true);
+        assert.equal(limited.backlog_clear, false);
+        assert.equal(limited.settlement_state, "unblocked_awaiting_usage");
+
+        // #2050 只扫一条时，批次外待核实的用量不能抵消未知创建结果。
+        const provision = await fixture("provision", "unknown", false);
+        for (const action of ["scan", "apply"] as const) {
+          const batch = await runEffectReconcile(migration, { action, operation_id: "batch-2050", limit: 1 });
+          assert.equal(batch.settlement_state, "blocked_undecided");
+          assert.equal(batch.blocking_undecided_count, 1);
+          assert.equal(batch.summary.undecided[0]?.effect_id, provision.id);
+        }
+        await db`DELETE FROM jobs WHERE id=${provision.job}`;
 
         // Negative guard 1: foreign project ledger fails closed.
         await db`UPDATE job_usage_ledger SET project_id=${foreignProject} WHERE id=${seededIds[0].ledgerId}`;

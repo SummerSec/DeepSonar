@@ -249,7 +249,7 @@ export function applyPlanObjectivePatch(input: {
 }
 
 /** Only committed semantic events are authority; report display windows are never decision heads. */
-export async function activePlanBasis(db: typeof sql, canvasId: string, projectId: string, excludeEventId?: string) {
+export async function activePlanBasis(db: typeof sql, canvasId: string, projectId: string, exclude?: { jobId: string; eventId?: string }) {
   const [canvas] = await db`SELECT target_json FROM canvases WHERE id=${canvasId} AND project_id=${projectId}`;
   const objective = readPersistedPlanObjective(canvas?.target_json);
   const execution = readPlanExecutionState(canvas?.target_json);
@@ -257,7 +257,7 @@ export async function activePlanBasis(db: typeof sql, canvasId: string, projectI
   const [row] = await db`SELECT e.payload_json->'plan_basis' AS basis FROM events e
     JOIN jobs j ON j.id=e.job_id AND j.canvas_id=${canvasId} AND j.project_id=${projectId}
     WHERE e.type IN ('hub_decision','human') AND e.payload_json ? 'plan_basis'
-      AND e.event_id IS DISTINCT FROM ${excludeEventId ?? null}
+      AND (e.job_id, e.event_id) IS DISTINCT FROM (${exclude?.jobId ?? null}, ${exclude?.eventId ?? null})
       AND (${!objective} OR e.payload_json->'plan_basis'->>'plan_job_id'=${execution?.plan_job_id ?? null})
     ORDER BY e.id ASC LIMIT 1`;
   if (!row) return null;
@@ -302,7 +302,7 @@ export async function readPlanObjective(
     WHERE j.id=${jobId} AND j.canvas_id=${canvasId}`;
   if (!job) throw new ControlInputError("invalid_payload", "计划读取必须在当前 Job 的 Canvas 内。", "plan_basis");
   const projectId=String(job.project_id);
-  const active=await activePlanBasis(db,canvasId,projectId,excludeEventId);
+  const active=await activePlanBasis(db,canvasId,projectId,{ jobId, eventId: excludeEventId });
   const ownerId=active?.plan_job_id ?? await explicitPlanOwner(db,canvasId,projectId);
   const planJobId=requestedPlanId ?? ownerId ?? jobId;
   if (ownerId && ownerId!==planJobId) throw new ControlInputError("invalid_payload", "当前任务已绑定另一个目标，不得重置补证预算。", "plan_basis.plan_job_id");
@@ -311,9 +311,10 @@ export async function readPlanObjective(
   const audit=readPlanAudit(owner?.payload_json);
   const plan=audit?.raw;
   if (!plan || audit.source!=="submit_plan") throw new ControlInputError("invalid_payload", "需要当前任务内显式提交的 Plan 原文。", "plan_basis.plan_job_id");
+  const otherEvent = db`(e.job_id, e.event_id) IS DISTINCT FROM (${jobId}, ${excludeEventId ?? null})`;
   const [origin]=await db`SELECT e.id::text AS id,e.payload_json FROM events e
     JOIN jobs j ON j.id=e.job_id AND j.canvas_id=${canvasId} AND j.project_id=${projectId}
-    WHERE e.type='plan' AND e.event_id IS DISTINCT FROM ${excludeEventId ?? null}
+    WHERE e.type='plan' AND ${otherEvent}
       AND ((e.job_id=${planJobId} AND NOT (e.payload_json ? 'revision'))
         OR e.payload_json->'revision'->>'plan_job_id'=${planJobId}) ORDER BY e.id DESC LIMIT 1`;
   // Historical v1 is readable only here; live Control and ingestion use v2.
@@ -329,14 +330,14 @@ export async function readPlanObjective(
   if (!original.success || contentSha256(original.data.plan)!==planSha) throw new ControlInputError("invalid_payload", "Plan 原文与持久来源事件不一致。", "plan_basis.plan_sha256");
   const [head]=await db`SELECT e.id::text AS id FROM events e
     JOIN jobs j ON j.id=e.job_id AND j.canvas_id=${canvasId} AND j.project_id=${projectId}
-    WHERE e.event_id IS DISTINCT FROM ${excludeEventId ?? null} AND (
+    WHERE ${otherEvent} AND (
       (e.type='plan' AND (e.job_id=${planJobId} OR e.payload_json->'revision'->>'plan_job_id'=${planJobId})) OR
       (e.type IN ('hub_decision','human') AND e.payload_json->'plan_basis'->>'plan_job_id'=${planJobId}))
     ORDER BY e.id DESC LIMIT 1`;
   const [spent]=await db`SELECT 1 FROM events e
     JOIN jobs j ON j.id=e.job_id AND j.canvas_id=${canvasId} AND j.project_id=${projectId}
     WHERE e.type='hub_decision' AND e.payload_json->'plan_basis'->>'outcome'='continue'
-      AND e.event_id IS DISTINCT FROM ${excludeEventId ?? null} LIMIT 1`;
+      AND ${otherEvent} LIMIT 1`;
   const budget=criterionEvidenceBudget(), sources=new Map<string,CriterionSource|null>();
   const criteria=await loadPlanCriteria(db,canvasId,projectId,planJobId,plan,budget,sources);
   for (const factId of [...new Set(sourceIds)].sort()) {

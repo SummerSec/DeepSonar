@@ -71,7 +71,7 @@ export async function withVerifiedAssetRead(input: ReadInput, respond: (result: 
     }
     if (!input.signal.aborted) await respond(result);
   } finally {
-    try { await file?.close(); } finally {
+    try { if (file) await file.close(); } finally {
       if (background) backfillActive = false;
       else activeReads--;
     }

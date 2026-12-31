@@ -15,7 +15,7 @@ if (!testDatabaseUrl) {
     skip: "TEST_DATABASE_URL is not set",
   }, () => {});
 } else {
-  test("token subset, job tenancy, image catalog, usage, and transfer stay inside actor bounds", async () => {
+  test("token subset, job tenancy, image catalog, usage, and transfer stay inside actor bounds", async (t) => {
     const adminUrl = new URL(testDatabaseUrl);
     adminUrl.pathname = "/postgres";
     adminUrl.search = "";
@@ -117,6 +117,9 @@ if (!testDatabaseUrl) {
       });
       const operatorSession = await issueUserSession(operatorUser.id);
       const operatorUserHeaders = { authorization: `Bearer ${operatorSession.token}` };
+      const viewer = await createUser({ username: `viewer-${randomUUID().slice(0, 8)}`, password: `${randomUUID()}A!`, role: "viewer" });
+      const viewerSession = await issueUserSession(viewer.id);
+      const viewerHeaders = { authorization: `Bearer ${viewerSession.token}` };
 
       // Historical continuation uses the normal operator scope and exact project boundary.
       {
@@ -125,9 +128,7 @@ if (!testDatabaseUrl) {
           VALUES(${jobId},${ownProjectId},'audit','failed','{}'::jsonb)`;
         const payload = { mutation_id: randomUUID(), request_id: requestId, expected_revision: 0,
           reply: { message_id: randomUUID(), body: "Check authorized saved progress" } };
-        const viewer = await createUser({ username: `viewer-${randomUUID().slice(0,8)}`, password: `${randomUUID()}A!`, role: "viewer" });
-        const viewerSession = await issueUserSession(viewer.id);
-        const denied = await inject("POST", `/jobs/${jobId}/continuations`, { authorization: `Bearer ${viewerSession.token}` }, payload);
+        const denied = await inject("POST", `/jobs/${jobId}/continuations`, viewerHeaders, payload);
         assert.equal(denied.statusCode, 403, denied.payload);
         const cross = await insertToken("history-cross", ["jobs:control"], otherProjectId);
         assert.equal((await inject("POST", `/jobs/${jobId}/continuations`, cross.headers, payload)).statusCode, 403);
@@ -478,6 +479,58 @@ if (!testDatabaseUrl) {
       assert.equal(operatorSeesOther.statusCode, 200, operatorSeesOther.payload);
       const adminSeesPlatform = await inject("GET", `/exports/${platformExportId}`, adminTok.headers);
       assert.equal(adminSeesPlatform.statusCode, 200, adminSeesPlatform.payload);
+
+      const base = await app.listen({ host: "127.0.0.1", port: 0 });
+      const metrics = (headers?: Record<string, string>) => fetch(`${base}/metrics`, { headers });
+      const noScopes = await insertToken("metrics-no-scopes", [], null);
+      await t.test("GET /metrics 仅向未绑定项目的管理员返回全平台指标（#2061）", async () => {
+        const anonymous = await metrics();
+        assert.equal(anonymous.status, 401);
+        assert.deepEqual(await anonymous.json(), { error: "缺少 Authorization: Bearer <token>" });
+
+        const reader = await insertToken("metrics-reader", ["projects:read", "tasks:read"], ownProjectId);
+        for (const [name, headers] of [
+          ["项目只读 Token", reader.headers], ["零权限 Token", noScopes.headers],
+          ["非管理员 Token", operatorTok.headers], ["只读用户", viewerHeaders], ["操作员", operatorUserHeaders],
+        ] as const) {
+          const denied = await metrics(headers);
+          assert.equal(denied.status, 403, name);
+          assert.deepEqual(await denied.json(), { error: "scope 不足：需要 admin" }, name);
+        }
+        const projectAdmin = await metrics(elevatedInProject.headers);
+        assert.equal(projectAdmin.status, 403);
+        assert.deepEqual(await projectAdmin.json(), {
+          error: "项目级 Token 不能读取平台指标", error_code: "PROJECT_SCOPE_FORBIDDEN",
+        });
+        const [denial] = await sql`
+          SELECT error_code FROM audit_logs WHERE action = 'auth.denied' AND resource_id = 'GET /metrics'
+            AND project_id = ${ownProjectId} AND result = 'denied'`;
+        assert.equal(denial?.error_code, "PROJECT_SCOPE_FORBIDDEN");
+
+        const user = await createUser({ username: `admin-${randomUUID().slice(0, 8)}`, password: `${randomUUID()}A!`, role: "admin" });
+        const session = await issueUserSession(user.id);
+        for (const headers of [adminTok.headers, { authorization: `Bearer ${session.token}` }]) {
+          const allowed = await metrics(headers);
+          assert.equal(allowed.status, 200);
+          assert.match(allowed.headers.get("content-type") ?? "", /^text\/plain; version=0\.0\.4/);
+          assert.match(allowed.headers.get("cache-control") ?? "", /no-store/);
+          const text = await allowed.text();
+          assert.match(text, /^# TYPE deepsonar_jobs_active gauge$/m);
+          assert.match(text, /^deepsonar_audit_logs_total [1-9]\d*$/m);
+        }
+      });
+      await t.test("本地关闭认证时沿用内部主体，但不能提升显式 Token 的权限", async (t) => {
+        const { config } = await import("./config.js");
+        t.mock.property(config.auth, "required", false);
+        const local = await metrics();
+        assert.equal(local.status, 200);
+        assert.match(await local.text(), /^deepsonar_jobs_active \d+$/m);
+        for (const headers of [noScopes.headers, elevatedInProject.headers]) {
+          const denied = await metrics(headers);
+          assert.equal(denied.status, 403);
+          assert.doesNotMatch(await denied.text(), /deepsonar_/);
+        }
+      });
     } finally {
       if (closeApp) await closeApp();
       if (endSql) await endSql();

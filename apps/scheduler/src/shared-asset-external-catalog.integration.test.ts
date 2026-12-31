@@ -322,8 +322,6 @@ test(
           total_count: 7,
           initial_delivery_count: 0,
           explicit_count: 0,
-          unclassified_count: 0,
-          unclassified_agent_count: 0,
         },
       } as never)})`;
 
@@ -411,7 +409,7 @@ test(
           name: "audit",
           shared_assets: [],
           shared_assets_catalog_ref: badRev,
-          shared_assets_catalog_summary: { total_count: 2, initial_delivery_count: 0, explicit_count: 0, unclassified_count: 0, unclassified_agent_count: 0 },
+          shared_assets_catalog_summary: { total_count: 2, initial_delivery_count: 0, explicit_count: 0 },
         },
       })}\n`),
     );
@@ -469,7 +467,7 @@ test(
           name: "audit",
           shared_assets: [],
           shared_assets_catalog_ref: conflictRev,
-          shared_assets_catalog_summary: { total_count: 1, initial_delivery_count: 0, explicit_count: 0, unclassified_count: 0, unclassified_agent_count: 0 },
+          shared_assets_catalog_summary: { total_count: 1, initial_delivery_count: 0, explicit_count: 0 },
         },
       })}\n${JSON.stringify({
         source_id: randomUUID(),
@@ -480,7 +478,7 @@ test(
           name: "audit",
           shared_assets: [],
           shared_assets_catalog_ref: badFirstRev,
-          shared_assets_catalog_summary: { total_count: 1, initial_delivery_count: 0, explicit_count: 0, unclassified_count: 0, unclassified_agent_count: 0 },
+          shared_assets_catalog_summary: { total_count: 1, initial_delivery_count: 0, explicit_count: 0 },
         },
       })}\n`),
     );
@@ -519,7 +517,7 @@ test(
     const corruptExportProjectId = randomUUID();
     const corruptExportCanvasId = `canvas-corrupt-${randomUUID().slice(0, 8)}`;
     const corruptExportRev = "rev-corrupt-export";
-    const corruptSummary = { total_count: 2, initial_delivery_count: 1, explicit_count: 1, unclassified_count: 0, unclassified_agent_count: 0 };
+    const corruptSummary = { total_count: 2, initial_delivery_count: 1, explicit_count: 1 };
     await sql`INSERT INTO projects(id, name) VALUES (${corruptExportProjectId}, '损坏目录导出校验项目')`;
     await sql`INSERT INTO canvases(id, project_id, title, target_json)
       VALUES (${corruptExportCanvasId}, ${corruptExportProjectId}, '损坏目录画布', '{"network_policy":{"allow_egress":false}}'::jsonb)`;
@@ -1474,10 +1472,13 @@ test(
     await sql`INSERT INTO projects(id, name) VALUES (${isoProjectId}, 'autopilot 隔离回归项目')`;
     await sql`INSERT INTO canvases(id, project_id, title, target_json)
       VALUES (${isoCanvasA}, ${isoProjectId}, '画布 A', '{"network_policy":{"allow_egress":true},"target_environment":"linux"}'::jsonb)`;
+    const isoRoundId = randomUUID();
     await sql`INSERT INTO canvases(id, project_id, title, trigger_source, target_json)
-      VALUES (${isoCanvasB}, ${isoProjectId}, '画布 B', 'goal_autodispatch', '{"network_policy":{"allow_egress":true},"goal_autopilot_origin":{"kind":"goal_autodispatch"}}'::jsonb)`;
-    await sql`INSERT INTO project_goal_rounds(project_id, round_number, revision, goal_text, max_concurrent_tasks, status, autopilot_enabled)
-      VALUES (${isoProjectId}, 1, 1, '验证共享资产生命周期隔离', 2, 'active', true)`;
+      VALUES (${isoCanvasB}, ${isoProjectId}, '画布 B', 'goal_autodispatch', ${sql.json({
+        network_policy: { allow_egress: true }, goal_autopilot_origin: { kind: "goal_autodispatch", goal_round_id: isoRoundId },
+      })})`;
+    await sql`INSERT INTO project_goal_rounds(id, project_id, round_number, revision, goal_text, max_concurrent_tasks, status, autopilot_enabled)
+      VALUES (${isoRoundId}, ${isoProjectId}, 1, 1, '验证共享资产生命周期隔离', 2, 'active', true)`;
     const isoJobA = randomUUID();
     const isoAttemptA = randomUUID();
     const isoSandboxA = `sbx-${randomUUID()}`;
@@ -1492,10 +1493,11 @@ test(
     await sql`INSERT INTO job_attempts(id, job_id, attempt_no, status, cancel_requested)
       VALUES (${isoAttemptB}, ${isoJobB}, 1, 'active', false)`;
     const isoEventId = `evt-${randomUUID()}`;
+    const isoBlocker = { reason: "等待共享资产", subject: { type: "platform_blocker", kind: "authorization" } };
     await sql`INSERT INTO events(job_id, event_id, job_seq, attempt_id, type, payload_json)
-      VALUES (${isoJobB}, ${isoEventId}, 1, ${isoAttemptB}, 'human_request', ${sql.json({ reason: "等待共享资产", subject: "iso-check" } as never)})`;
+      VALUES (${isoJobB}, ${isoEventId}, 1, ${isoAttemptB}, 'human_request', ${sql.json(isoBlocker)})`;
     await sql`INSERT INTO human_requests(id, source_event_id, project_id, canvas_id, job_id, attempt_id, status, payload_json)
-      VALUES (${randomUUID()}, ${isoEventId}, ${isoProjectId}, ${isoCanvasB}, ${isoJobB}, ${isoAttemptB}, 'open', ${sql.json({ reason: "等待共享资产", subject: "iso-check" } as never)})`;
+      VALUES (${randomUUID()}, ${isoEventId}, ${isoProjectId}, ${isoCanvasB}, ${isoJobB}, ${isoAttemptB}, 'open', ${sql.json(isoBlocker)})`;
     const isoHeaders = await mintToken(isoProjectId, ["assets:read", "assets:write"]);
 
     const notifyEvents: Array<{ project_id: string; signal: string }> = [];

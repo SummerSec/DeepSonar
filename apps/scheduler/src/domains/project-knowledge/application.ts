@@ -53,7 +53,7 @@ export type KnowledgeSearchCatalogEntry = {
   kind: "memory" | "skill"; hash: string; grant_id?: string;
   title?: string; logical_key?: string; keywords?: string[]; summary?: string;
 };
-type CatalogEntry = KnowledgeSearchCatalogEntry;
+type CatalogEntry = KnowledgeSearchCatalogEntry & { prompt_visible?: boolean };
 
 /**
  * #1790：按 kind、可信环境适用性、结构化 keywords 过滤，并对非空 query 做中英文分词检索与确定性相关性排序。
@@ -270,7 +270,7 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
         }
       }
     }
-    const page = filtered.slice(start, start + limit).map((entry) =>
+    const page = filtered.slice(start, start + limit).map(({ prompt_visible: _promptVisible, ...entry }) =>
       applicabilityOf(entry) === "unknown" ? { ...entry, applicability: "unknown" as const } : entry);
     // #1321：只对本次返回页记账；失败不影响搜索本身（命中统计是旁路观测）。
     const hitAttemptId = typeof actor.attemptId === "string" && actor.attemptId.length > 0 ? actor.attemptId : null;
@@ -365,7 +365,7 @@ export function createProjectKnowledgeApplication({ db, governanceHash }: Knowle
         if (envelope.type !== "knowledge" || jobId !== actor.jobId || ingest?.jobStatusAtLock !== "running" || ingest.attemptId !== actor.attemptId) return reject("KNOWLEDGE_JOB_INACTIVE", "Job changed before knowledge settlement");
         // The ingestion transaction already owns the Job lock. An earlier read
         // outside this boundary cannot reserve a key against concurrent completion.
-        const [revision] = await tx`SELECT id FROM events WHERE event_id=${key} AND type='plan' AND payload_json ? 'revision'`;
+        const [revision] = await tx`SELECT id FROM events WHERE job_id=${jobId} AND event_id=${key} AND type='plan' AND payload_json ? 'revision'`;
         if (revision) throw new KnowledgeOperationError("KNOWLEDGE_IDEMPOTENCY_CONFLICT", "Idempotency key belongs to a Plan revision", "permanent_failure", "Stop this knowledge proposal; the key belongs to a Plan revision, not a knowledge receipt. Preserve the original Plan request and report its key ownership conflict to Scheduler; do not replay with a new key.");
         if (await readControlReceiptByKey(tx, jobId, key)) {
           throw new KnowledgeOperationError("KNOWLEDGE_IDEMPOTENCY_CONFLICT", "Idempotency key belongs to a control receipt", "permanent_failure", "Stop this knowledge proposal; the key belongs to a control receipt, not a knowledge receipt. Preserve the original control request and report its key ownership conflict to Scheduler; do not replay with a new key.");

@@ -12,7 +12,7 @@ import http from "node:http";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { launchBrowser, sendJson, sleep } from "./test-canvas-browser.mjs";
+import { launchBrowser, sendJson, sleep, waitFor } from "./test-canvas-browser.mjs";
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
 const WEB_DIST_DIR = path.resolve(HERE, "../apps/web/dist");
@@ -346,52 +346,51 @@ async function run() {
       const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('人工核销'));
       btn?.click();
     })()`);
-    await sleep(250);
+    await waitFor(() => cdp.evaluate(`Boolean(document.querySelector('button[aria-label="结清结论"]'))`), { label: "核销表单展开" });
 
-    // 填 evidence 但不选 outcome -> 确认提交按钮必须禁用
+    // 只填写核验依据时不能提交。
+    const evidence = "已核对宿主上的容器终止回执";
     await cdp.evaluate(`(() => {
       const inputs = [...document.querySelectorAll('input[type="text"]')];
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(inputs[0], 'verified container terminated on host 1624');
+      setter.call(inputs[0], ${JSON.stringify(evidence)});
       inputs[0].dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
-    await sleep(150);
-    const disabledBeforeSelect = await cdp.evaluate(`(() => {
-      const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('确认提交管理员见证'));
-      return Boolean(btn && btn.disabled);
-    })()`);
-    assert.equal(disabledBeforeSelect, true, "未主动选择 outcome 前确认提交按钮必须禁用");
+    const confirmButton = `[...document.querySelectorAll('button')].find((b) => b.textContent?.includes('确认提交管理员见证'))`;
+    assert.equal(await cdp.evaluate(`${confirmButton}?.disabled`), true, "未主动选择结论前必须禁用提交按钮");
     assert.equal(state.settleRequests.length, 0);
 
-    // 主动通过 SearchableSelect 点选 applied_run_terminated
-    await cdp.evaluate(`(() => { document.querySelector('button[aria-label="结清结论"]')?.click(); })()`);
-    await sleep(200);
-    await cdp.evaluate(`(() => {
-      const opt = [...document.querySelectorAll('[role="option"]')].find((el) => (el.textContent ?? '').includes('applied_run_terminated'));
-      opt?.click();
-    })()`);
-    await sleep(200);
+    // 用户按中文标签选择结论，接口仍接收原协议值。
+    await cdp.evaluate(`document.querySelector('button[aria-label="结清结论"]').click()`);
+    await waitFor(() => cdp.evaluate(`(() => {
+      const opt = [...document.querySelectorAll('[role="option"]')].find((el) => el.textContent?.trim() === '已确认运行终止');
+      if (!opt) return false;
+      opt.click();
+      return true;
+    })()`), { label: "选中“已确认运行终止”" });
+    await waitFor(() => cdp.evaluate(`${confirmButton}?.disabled === false`), { label: "选择结论后允许提交" });
 
-    // 先触发 403，确认错误原地展示且表单未丢失输入、未把状态标为已结清
+    // 首次提交应真正到达接口，拒绝后保留核验依据和所选结论。
     state.failNextSettleStatus = 403;
-    await cdp.evaluate(`(() => {
-      const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('确认提交管理员见证'));
-      btn?.click();
-    })()`);
+    await cdp.evaluate(`${confirmButton}.click()`);
+    await waitFor(() => state.settleRequests.length > 0, { label: "首次核销请求到达接口" });
+    assert.equal(state.settleRequests.length, 1);
+    assert.equal(state.settleRequests[0].outcome, "applied_run_terminated");
+    assert.equal(state.settleRequests[0].evidence, evidence);
     const errText = await waitForText(cdp, /operator effect settlement requires admin|OPERATOR_SETTLEMENT_FORBIDDEN|403/i);
     assert.equal(state.settled, false);
     assert.match(errText, /未决外部操作（前 1 条）/);
     assert.match(errText, /阻塞收口/);
+    assert.equal(await cdp.evaluate(`document.querySelector('input[type="text"]')?.value`), evidence);
+    assert.equal(await cdp.evaluate(`document.querySelector('button[aria-label="结清结论"]')?.textContent?.trim()`), "已确认运行终止");
 
-    // 再次提交（200 成功）-> 触发 onSettled 刷新并展示生成的报告正文
-    await cdp.evaluate(`(() => {
-      const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('确认提交管理员见证'));
-      btn?.click();
-    })()`);
+    // 再次提交成功后刷新报告。
+    await cdp.evaluate(`${confirmButton}.click()`);
     const settledText = await waitForText(cdp, /Report Generated After Settlement/);
     assert.equal(state.settled, true);
     assert.equal(state.settleRequests.length, 2);
     assert.equal(state.settleRequests[1].outcome, "applied_run_terminated");
+    assert.deepEqual(state.settleRequests[1], state.settleRequests[0], "重试时应保留结论、依据和幂等操作编号");
     assert.match(settledText, /All blocking effects attested/);
     console.log("[effect-reconciliation-browser] 场景 2 通过：admin 无默认结论、403 原地保错、200 结清后刷新出报告");
   } finally {

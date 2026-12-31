@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 import type { BrokerDevice } from "./device.js";
 
 /**
@@ -7,24 +8,25 @@ import type { BrokerDevice } from "./device.js";
  *
  * 平台是「哪台设备可用」的权威：Scheduler 用 `PUT /rig/devices` 把期望集合整集替换进来。
  * broker 自身不持数据库、不持长期凭据；状态落在 rig 本地文件里，重启续用；
- * 文件缺失或损坏时生效集合为空（fail closed），等待平台重新 push。
+ * 文件缺失或损坏时按从未同步处理，只允许显式配置的设备。
  *
- * 与 rig 侧 env 上限的关系（三种模式，`snapshot().mode` 可自查）：
- *   1. 从未 push（`env-legacy`）：沿用 #495 行为——`DEVICE_BROKER_ALLOWED_KEYS` 由 LeaseStore 强制，
- *      空 = 拒绝所有设备；
+ * 与 rig 侧 env 上限的关系（`snapshot().mode` 可自查）：
+ *   1. 从未 push（`env-legacy`）：只允许 `DEVICE_BROKER_ALLOWED_KEYS` 中的设备，空则全部拒绝；
  *   2. push 过且 `ALLOWED_KEYS` 非空（`platform-and-ceiling`）：生效集合 = 平台集合 ∩ env 上限
  *      （rig 主人保留否决权）；
  *   3. push 过且 `ALLOWED_KEYS` 为空：`DEVICE_BROKER_TRUST_PLATFORM=1` 才用平台集合（`platform`），
  *      否则一律不可用（`deny-all`）——防止平台在未获授权时借用 rig。
  */
 
-export type ExpectedDevice = {
-  key: string;
-  transport: "adb" | "hdc";
-  model?: string | null;
-  /** 显式 false 的条目不会进入生效集合（保留字段便于平台表达"登记但未启用"）。 */
-  enabled?: boolean;
-};
+export const ExpectedDevice = z.object({
+  key: z.string().min(1).max(200),
+  // 只有显式 null 表示共享，历史快照缺少归属时不能推断为共享池。
+  project_id: z.string().min(1).max(200).nullable(),
+  transport: z.enum(["adb", "hdc"]),
+  model: z.string().max(120).nullish(),
+  enabled: z.boolean().optional(),
+}).strict();
+export type ExpectedDevice = z.infer<typeof ExpectedDevice>;
 
 export type RegistrySnapshot = {
   revision: number;
@@ -39,21 +41,19 @@ export type RegistryMode =
   | "platform"
   | "deny-all";
 
-const IMPLEMENTED_TRANSPORTS = new Set(["adb", "hdc"]);
-
 export type ApplyOutcome =
   | { ok: true; snapshot: RegistrySnapshot }
   | { ok: false; reason: "revision_regression" };
 
-function normalize(devices: ExpectedDevice[]): Map<string, ExpectedDevice> {
+function normalize(devices: unknown[]): Map<string, ExpectedDevice> {
   const normalized = new Map<string, ExpectedDevice>();
-  for (const device of devices) {
-    if (!device || typeof device.key !== "string" || device.key.length === 0)
-      continue;
-    if (!IMPLEMENTED_TRANSPORTS.has(device.transport)) continue;
-    if (device.enabled === false) continue;
+  for (const entry of devices) {
+    const parsed = ExpectedDevice.safeParse(entry);
+    if (!parsed.success || parsed.data.enabled === false) continue;
+    const device = parsed.data;
     normalized.set(device.key, {
       key: device.key,
+      project_id: device.project_id,
       transport: device.transport,
       model: device.model ?? null,
     });
@@ -77,7 +77,7 @@ export class DeviceRegistry {
     },
   ) {}
 
-  /** 启动时读取上一次 push；缺失/损坏/非法一律当作"从未 push"（fail closed）。 */
+  /** 启动时读取上一次 push；缺失、损坏或非法时按从未同步处理。 */
   load(): void {
     if (!this.deps.statePath) return;
     try {
@@ -94,7 +94,7 @@ export class DeviceRegistry {
       if (!Array.isArray(parsed.devices)) return;
       this.revision = Math.floor(parsed.revision);
       this.pushedAt = parsed.pushedAt;
-      this.pushed = normalize(parsed.devices as ExpectedDevice[]);
+      this.pushed = normalize(parsed.devices);
     } catch {
       // 文件不存在、不可读或 JSON 损坏：保持空集合，等待平台重新 push。
       this.revision = 0;
@@ -108,7 +108,7 @@ export class DeviceRegistry {
   }
 
   mode(): RegistryMode {
-    if (this.pushed.size === 0) return "env-legacy";
+    if (!this.reconciled()) return "env-legacy";
     if (this.deps.ceilingKeys.length > 0) return "platform-and-ceiling";
     return this.deps.trustPlatform ? "platform" : "deny-all";
   }
@@ -149,16 +149,15 @@ export class DeviceRegistry {
     return { ok: true, snapshot: this.snapshot() };
   }
 
-  /** 物理枚举到且位于生效集合内的设备才可发租约。 */
-  isUsable(device: Pick<BrokerDevice, "key" | "transport">): boolean {
-    // 从未 reconcile：沿用 env 上限语义（LeaseStore 已强制），保持 #495 部署行为不变。
-    if (this.pushed.size === 0) return true;
+  /** 列表展示整台 rig，申请和签发复核还须匹配项目归属。 */
+  isUsable(device: Pick<BrokerDevice, "key" | "transport">, projectId?: string): boolean {
+    const listed = this.deps.ceilingKeys.includes(device.key);
+    if (!this.reconciled()) return listed;
+    // 空集合也是平台指令，环境名单不能放行平台已移除的设备。
     const expected = this.pushed.get(device.key);
-    if (!expected) return false;
-    if (expected.transport !== device.transport) return false;
-    if (this.deps.ceilingKeys.length > 0)
-      return this.deps.ceilingKeys.includes(device.key);
-    return this.deps.trustPlatform;
+    if (!expected || expected.transport !== device.transport) return false;
+    if (projectId !== undefined && expected.project_id !== null && expected.project_id !== projectId) return false;
+    return this.mode() === "platform" || listed;
   }
 
   private persist(): void {

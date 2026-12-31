@@ -24,7 +24,7 @@ if (!config.adbEndpointHost) {
  );
 }
 
-// 启动时恢复上一次平台 push 的期望集合；文件缺失/损坏则空集合（fail closed），等平台重推。
+// 恢复平台上次推送的集合（包括空集合）；未恢复时仅允许环境名单内的设备。
 const registry = new DeviceRegistry({
  ceilingKeys: config.allowedKeys,
  trustPlatform: config.trustPlatform,

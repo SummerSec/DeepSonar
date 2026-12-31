@@ -1,4 +1,5 @@
 import { sql } from "./db.js";
+import { withoutHumanEvidence } from "./finding-evidence.js";
 import { taskTargetForPrompt } from "./task-compose.js";
 import { isSeverityInVerifyScope, normalizeFindingArtifactRefs } from "./verify.js";
 import { findingVerificationSummaries } from "./verify-summaries.js";
@@ -360,12 +361,14 @@ export async function buildGraphSnapshot(
     const key = String(edge.to_node_id);
     intentFrom.set(key, [...(intentFrom.get(key) ?? []), String(edge.from_node_id)]);
   }
-  const findingRows = await sql`
-    SELECT f.id, f.node_id, f.job_id, f.title, f.severity, f.location, f.summary, f.verify_status, f.evidence_refs_json
+  const rawFindings = await sql`
+    SELECT f.id, f.project_id, f.node_id, f.job_id, f.title, f.severity, f.location, f.summary, f.verify_status, f.evidence_refs_json
     FROM findings f
     JOIN jobs j ON j.id = f.job_id
     WHERE j.canvas_id = ${canvasId}
     ORDER BY f.created_at ASC, f.id ASC`;
+  const findingRows = scope === "verify" || options.roleName === "verify"
+    ? (await withoutHumanEvidence(sql, rawFindings)).findings : rawFindings;
   interface VisibleFindingRow {
     id: string;
     node_id: string;

@@ -44,8 +44,6 @@ const CATALOG_SUMMARY_KEYS = [
   "total_count",
   "initial_delivery_count",
   "explicit_count",
-  "unclassified_count",
-  "unclassified_agent_count",
 ] as const;
 
 const FROZEN_CATALOG_ENTRY_STRING_KEYS = [

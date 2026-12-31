@@ -216,6 +216,40 @@ if (!testDatabaseUrl) {
         "findings:read must not download a task report",
       );
 
+      // 旧版模型报告可能把当时冻结的人工引用写入正文。下载时按当前权限核对原输入。
+      const oldReportJob = randomUUID();
+      const oldRef = randomUUID();
+      const frozen = JSON.stringify({
+        scope: "finding", report_version: 1, project: { id: ownProjectId }, task: { canvas_id: ownCanvasId },
+        finding: { id: findingId, evidence_refs: [oldRef] },
+      });
+      const inputSha = createHash("sha256").update(frozen).digest("hex");
+      const inputUri = `finding-reports/${findingId}/v1/report-input.json`;
+      await sql`INSERT INTO jobs(id, project_id, canvas_id, finding_id, type, status, payload_json, agent_snapshot_json)
+        VALUES (${oldReportJob}, ${ownProjectId}, ${ownCanvasId}, ${findingId}, 'report', 'succeeded', ${sql.json({
+          kind: "finding_report", report_mode: "llm_polish", finding_id: findingId, report_version: 1,
+          report_input_json: frozen, report_input_uri: inputUri, report_input_sha256: inputSha,
+        })}, '{}')`;
+      await sql`UPDATE finding_reports SET report_job_id = ${oldReportJob}, input_sha256 = ${inputSha}
+        WHERE id = ${findingReportId}`;
+      const both = await insertToken("报告与任务可读", ["findings:read", "tasks:read"], ownProjectId);
+      for (const ref of [randomUUID(), oldRef]) {
+        await sql`INSERT INTO audit_logs(actor_type, actor_id, action, project_id, resource_type, resource_id, after_json)
+          VALUES ('user', '人工确认', 'finding.disposition', ${ownProjectId}, 'finding', ${findingId},
+            ${sql.json({ evidence_refs: [ref] })})`;
+        for (const format of ["markdown", "openui", "html"]) {
+          const url = `/reports/${findingReportId}/${format}`;
+          const download = await inject("GET", url, ownFindingRead);
+          assert.equal(download.statusCode, ref === oldRef ? 403 : 200, format);
+          assert.equal((await inject("GET", url, both)).statusCode, 200, format);
+        }
+      }
+
+      await sql`UPDATE finding_reports SET report_job_id = NULL WHERE id = ${findingReportId}`;
+      const historyUrl = `/reports/${findingReportId}/markdown`;
+      assert.equal((await inject("GET", historyUrl, ownFindingRead)).statusCode, 403, "有人工引用但无法核实历史输入时拒绝下载");
+      assert.equal((await inject("GET", historyUrl, both)).payload, findingMarkdown, "授权读取仍保留原报告字节");
+
       const sarifResponse = await inject("GET", `/reports/${ownReportId}/sarif`, ownRead);
       assert.equal(sarifResponse.statusCode, 200, sarifResponse.payload);
       assert.match(sarifResponse.headers["content-type"] ?? "", /^application\/sarif\+json/);

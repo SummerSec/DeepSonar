@@ -76,6 +76,7 @@ export function generateToken(): { plaintext: string; prefix: string; hash: stri
 /** 路由 → 所需 scope（§6.1 scope 表）；未列出的写操作默认 admin，读操作只需已认证 */
 const ROUTE_SCOPES: Record<string, string> = {
   "GET /health/startup": "tasks:read",
+  "GET /metrics": "admin",
   "GET /knowledge": "projects:read",
   "GET /canvases/:id/knowledge": "projects:read",
   "GET /projects/:id/knowledge": "projects:read",
@@ -252,7 +253,6 @@ const ROUTE_SCOPES: Record<string, string> = {
   "POST /findings/:id/shared-assets": "assets:write",
   "GET /platform/shared-assets": "assets:manage",
   "POST /platform/shared-assets": "assets:manage",
-  "POST /platform/shared-assets/reclassify": "assets:manage",
   "POST /shared-assets/:id/archive": "assets:write",
   "POST /shared-assets/:id/promote": "assets:write",
   "POST /shared-assets/:id/restore": "assets:write",
@@ -263,6 +263,7 @@ const ROUTE_SCOPES: Record<string, string> = {
   "PATCH /shared-assets/:id/classification": "assets:write",
   "POST /shared-assets/:id/versions": "assets:write",
   "DELETE /shared-assets/:id": "assets:write",
+  "GET /projects/:id/workspace-snapshots": "assets:read",
   "GET /projects/:id/canvases/:canvasId/workspace-snapshots": "assets:read",
   "POST /projects/:id/canvases/:canvasId/workspace-snapshots": "assets:write",
   "GET /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId": "assets:read",

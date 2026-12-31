@@ -181,6 +181,21 @@ test("readiness exposes HOST_DISK_PRESSURE and blocks only at error threshold", 
   assert.ok(error.checks.some((check) =>
     check.code === "HOST_DISK_PRESSURE" && check.severity === "error"));
 });
+test("#2032 管理面健康也不能掩盖上传熔断，探针成功后恢复就绪", async t => {
+  const circuit = await import("./opensandbox-upload-circuit.js");
+  t.after(circuit.resetOpenSandboxUploadCircuitForTests);
+  let now = 1_000_000;
+  circuit.setOpenSandboxUploadCircuitTestHooks({ now: () => now, autoRestart: false, uploadProbe: async () => {} });
+  await circuit.tripOpenSandboxUploadCircuit("upload_failures_in_window");
+  const input = baseInput({ openSandboxServer: { level: "ok", domain: "127.0.0.1:8080", checkedAt: null, error: null } });
+  const blocked = evaluateReadiness(input);
+  assert.equal(blocked.ready, false);
+  assert.ok(blocked.checks.some(check => check.code === "OPENSANDBOX_UPLOAD_CIRCUIT_OPEN"));
+  now += circuit.UPLOAD_CIRCUIT_COOLDOWN_MS;
+  await circuit.probeOpenSandboxUploadBeforeDispatch();
+  assert.equal(evaluateReadiness(input).ready, true);
+});
+
 test("OpenSandbox server probe fails readiness when unreachable or unconfigured", () => {
   const ready = evaluateReadiness(baseInput({
     openSandboxServer: {

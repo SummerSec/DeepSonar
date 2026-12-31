@@ -10,7 +10,7 @@ if (!testDatabaseUrl) {
     skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
   }, () => {});
 } else {
-  test("event append, duplicate replay, concurrent sequencing, rollback, and finalize lock order", async () => {
+  test("event append, duplicate replay, concurrent sequencing, rollback, and finalize lock order", async (t) => {
     // Install the explicit URL before importing db/core so a developer .env
     // cannot redirect this integration run to an existing database.
     process.env.DATABASE_URL = testDatabaseUrl;
@@ -43,12 +43,6 @@ if (!testDatabaseUrl) {
     const foreignCanvasId = `event-ingestion-foreign-${randomUUID()}`;
     const foreignOriginJobId = randomUUID();
     const foreignFindingId = randomUUID();
-    const fixture = {
-      jobId,
-      projectId,
-      canvasId,
-      eventIds: [] as string[],
-    };
 
     await sql`
       INSERT INTO projects (id, name, config_json)
@@ -209,7 +203,6 @@ if (!testDatabaseUrl) {
       });
 
       const duplicateId = randomUUID();
-      fixture.eventIds.push(duplicateId);
       const first = await app.ingestEvent(jobId, {
         v: 1,
         event_id: duplicateId,
@@ -226,11 +219,33 @@ if (!testDatabaseUrl) {
       assert.deepEqual(duplicate, { deduped: true });
       assert.equal(callbackCount, 1, "duplicate event must not invoke semantic side effects");
 
+      await t.test("#2030 同项目和跨项目的 Job 并发复用事件 ID，各自只写入一次", async () => {
+        const jobs = [randomUUID(), randomUUID(), randomUUID()];
+        await sql`INSERT INTO jobs (id, project_id, type, status, agent_snapshot_json) VALUES
+          (${jobs[0]}, ${projectId}, 'audit', 'running', '{}'),
+          (${jobs[1]}, ${projectId}, 'audit', 'running', '{}'),
+          (${jobs[2]}, ${foreignProjectId}, 'audit', 'running', '{}')`;
+        const sharedId = randomUUID();
+        const applied: string[] = [];
+        const concurrentApp = createEventIngestionApplication(sql, async (_tx, id) => { applied.push(id); });
+        const results = await Promise.all(jobs.flatMap((id) => Array.from({ length: 16 }, () =>
+          concurrentApp.ingestEvent(id, { v: 1, event_id: sharedId, type: "progress", payload: { message: id } }))));
+        assert.equal(results.filter((result) => !result.deduped).length, jobs.length);
+        assert.deepEqual(applied.sort(), [...jobs].sort());
+        for (const id of jobs) {
+          const rows = await sql`SELECT e.job_seq, e.payload_json->>'message' AS message
+            FROM events e JOIN event_dedup d USING (job_id, event_id)
+            WHERE e.job_id = ${id} AND e.event_id = ${sharedId}`;
+          assert.equal(rows.length, 1);
+          assert.equal(rows[0].job_seq, 1);
+          assert.equal(rows[0].message, id);
+        }
+      });
+
       // Verification binding failures must reject the whole fact event.  The
       // fact node, event row and dedup marker are all inside one transaction;
       // no ordinary fact may survive a failed evidence attachment.
       const invalidVerificationEventId = randomUUID();
-      fixture.eventIds.push(invalidVerificationEventId);
       await assert.rejects(
         ingestEvent(factRepointJobId, {
           v: 1,
@@ -252,8 +267,8 @@ if (!testDatabaseUrl) {
       );
       const [rolledBackFact] = await sql`
         SELECT 1 FROM canvas_nodes WHERE job_id = ${factRepointJobId} AND title = 'should rollback'`;
-      const [rolledBackFactEvent] = await sql`SELECT 1 FROM events WHERE event_id = ${invalidVerificationEventId}`;
-      const [rolledBackFactDedup] = await sql`SELECT 1 FROM event_dedup WHERE event_id = ${invalidVerificationEventId}`;
+      const [rolledBackFactEvent] = await sql`SELECT 1 FROM events WHERE job_id = ${factRepointJobId} AND event_id = ${invalidVerificationEventId}`;
+      const [rolledBackFactDedup] = await sql`SELECT 1 FROM event_dedup WHERE job_id = ${factRepointJobId} AND event_id = ${invalidVerificationEventId}`;
       assert.equal(rolledBackFact, undefined);
       assert.equal(rolledBackFactEvent, undefined);
       assert.equal(rolledBackFactDedup, undefined);
@@ -262,7 +277,6 @@ if (!testDatabaseUrl) {
       // Finding's project/origin Job must agree.  A foreign-project Finding is
       // rejected before its evidence node can commit.
       const foreignProjectEventId = randomUUID();
-      fixture.eventIds.push(foreignProjectEventId);
       await assert.rejects(
         ingestEvent(verificationJobId, {
           v: 1,
@@ -290,7 +304,6 @@ if (!testDatabaseUrl) {
 
       // A test Job cannot masquerade as a review evidence producer.
       const wrongKindEventId = randomUUID();
-      fixture.eventIds.push(wrongKindEventId);
       await assert.rejects(
         ingestEvent(verificationJobId, {
           v: 1,
@@ -317,7 +330,6 @@ if (!testDatabaseUrl) {
       // fact node.  The finding edge and verification body must commit with
       // the event, proving the strict host boundary accepts valid input.
       const validVerificationEventId = randomUUID();
-      fixture.eventIds.push(validVerificationEventId);
       const validVerification = await ingestEvent(verificationJobId, {
         v: 1,
         event_id: validVerificationEventId,
@@ -358,7 +370,6 @@ if (!testDatabaseUrl) {
       // executor-real's semantic buffer: verify requires verdict, while a
       // regular role must not smuggle verifier-only fields into done.
       const verifyMissingVerdictId = randomUUID();
-      fixture.eventIds.push(verifyMissingVerdictId);
       await assert.rejects(
         ingestEvent(terminalVerifyJobId, {
           v: 1,
@@ -369,7 +380,6 @@ if (!testDatabaseUrl) {
         (error: unknown) => error instanceof Error && /invalid_done/.test(error.message),
       );
       const verifyWhitespaceEvidenceId = randomUUID();
-      fixture.eventIds.push(verifyWhitespaceEvidenceId);
       await assert.rejects(
         ingestEvent(terminalVerifyJobId, {
           v: 1,
@@ -380,7 +390,6 @@ if (!testDatabaseUrl) {
         (error: unknown) => error instanceof Error,
       );
       const nonVerifyVerdictId = randomUUID();
-      fixture.eventIds.push(nonVerifyVerdictId);
       await assert.rejects(
         ingestEvent(verificationJobId, {
           v: 1,
@@ -392,7 +401,6 @@ if (!testDatabaseUrl) {
       );
 
       const oversizedDoneId = randomUUID();
-      fixture.eventIds.push(oversizedDoneId);
       await assert.rejects(
         ingestEvent(jobId, {
           v: 1,
@@ -405,7 +413,7 @@ if (!testDatabaseUrl) {
           && error.retryable,
       );
       const [oversizedDoneJob] = await sql<{ status: string }[]>`SELECT status FROM jobs WHERE id = ${jobId}`;
-      const [oversizedDoneEvent] = await sql`SELECT 1 FROM events WHERE event_id = ${oversizedDoneId}`;
+      const [oversizedDoneEvent] = await sql`SELECT 1 FROM events WHERE job_id = ${jobId} AND event_id = ${oversizedDoneId}`;
       assert.equal(oversizedDoneJob?.status, "running");
       assert.equal(oversizedDoneEvent, undefined, "rejected done must not persist a terminal event");
 
@@ -457,7 +465,6 @@ if (!testDatabaseUrl) {
       // the in-transaction node recheck; the retry resolves and writes only
       // the new Canvas.
       const repointEventId = randomUUID();
-      fixture.eventIds.push(repointEventId);
       const repointApp = createEventIngestionApplication(sql, async (tx, _job, envelope) => {
         await tx`UPDATE canvas_nodes
           SET body_json = body_json || ${tx.json({ repointed_event_id: envelope.event_id })}, updated_at = now()
@@ -495,7 +502,6 @@ if (!testDatabaseUrl) {
       // row is independently revalidated under the locked Canvas before the
       // callback can write the fact convergence side effect.
       const factRepointEventId = randomUUID();
-      fixture.eventIds.push(factRepointEventId);
       const factRepointApp = createEventIngestionApplication(sql, async (tx, _job, envelope) => {
         await tx`UPDATE canvas_nodes
           SET body_json = body_json || ${tx.json({ fact_repointed_event_id: envelope.event_id })}, updated_at = now()
@@ -531,7 +537,6 @@ if (!testDatabaseUrl) {
       // Canvas.  The ingress boundary must discover that Canvas before the Job
       // lock so the real core side effect cannot reintroduce reverse locking.
       const legacyEventId = randomUUID();
-      fixture.eventIds.push(legacyEventId);
       const legacyResult = await ingestEvent(legacyJobId, {
         v: 1,
         event_id: legacyEventId,
@@ -611,7 +616,6 @@ if (!testDatabaseUrl) {
       assert.equal(conflictingNode?.status, "running");
 
       const concurrentIds = [randomUUID(), randomUUID()];
-      fixture.eventIds.push(...concurrentIds);
       const concurrent = await Promise.all(
         concurrentIds.map((eventId) =>
           app.ingestEvent(jobId, {
@@ -638,7 +642,6 @@ if (!testDatabaseUrl) {
         await marker(tx, envelope.event_id);
       });
       const retryId = randomUUID();
-      fixture.eventIds.push(retryId);
       await assert.rejects(
         failingApp.ingestEvent(jobId, {
           v: 1,
@@ -648,8 +651,8 @@ if (!testDatabaseUrl) {
         }),
         /simulated semantic crash/,
       );
-      const [rolledBackEvent] = await sql`SELECT 1 FROM events WHERE event_id = ${retryId}`;
-      const [rolledBackDedup] = await sql`SELECT 1 FROM event_dedup WHERE event_id = ${retryId}`;
+      const [rolledBackEvent] = await sql`SELECT 1 FROM events WHERE job_id = ${jobId} AND event_id = ${retryId}`;
+      const [rolledBackDedup] = await sql`SELECT 1 FROM event_dedup WHERE job_id = ${jobId} AND event_id = ${retryId}`;
       assert.equal(rolledBackEvent, undefined, "append must roll back with side-effect failure");
       assert.equal(rolledBackDedup, undefined, "dedup marker must roll back with side-effect failure");
 
@@ -676,7 +679,6 @@ if (!testDatabaseUrl) {
           ${sql.json({ agent_cli: "claude-code", credential_id: null, model: null })}, ${sql.json({})}
         )`;
       const terminalEventId = randomUUID();
-      fixture.eventIds.push(terminalEventId);
       const finalizeDirect = sql.begin(async (rawTx) =>
         finalizeJob(rawTx as unknown as typeof sql, terminalJobId, "succeeded", { summary: "direct" }),
       );
@@ -700,8 +702,8 @@ if (!testDatabaseUrl) {
         assert.equal(eventResult.reason.code, "job_not_running");
         assert.equal((directResult.value as boolean), true, "direct finalize winner must commit");
       }
-      const [terminalEvent] = await sql`SELECT 1 FROM events WHERE event_id = ${terminalEventId}`;
-      const [terminalDedup] = await sql`SELECT 1 FROM event_dedup WHERE event_id = ${terminalEventId}`;
+      const [terminalEvent] = await sql`SELECT 1 FROM events WHERE job_id = ${terminalJobId} AND event_id = ${terminalEventId}`;
+      const [terminalDedup] = await sql`SELECT 1 FROM event_dedup WHERE job_id = ${terminalJobId} AND event_id = ${terminalEventId}`;
       const [terminalQuota] = await sql`SELECT 1 FROM job_event_rate_limits WHERE job_id = ${terminalJobId}`;
       if (eventResult.status === "fulfilled") {
         assert.ok(terminalEvent);
@@ -730,7 +732,6 @@ if (!testDatabaseUrl) {
         INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, status, body_json)
         VALUES (${canvasId}, ${lockRaceJobId}, 'job', 'lock-race job', 'running', ${sql.json({})})`;
       const progressIds = [randomUUID(), randomUUID(), randomUUID()];
-      fixture.eventIds.push(...progressIds);
       const ingestProgress = Promise.all(
         progressIds.map((eventId, index) =>
           ingestEvent(lockRaceJobId, {
@@ -765,7 +766,6 @@ if (!testDatabaseUrl) {
       // #1066：载荷里的 U+0000 会在 JSONB 文本转换时触发 22P05；主插入必须清洗，
       // 且清洗只发生在存储面，接收方 payload 保持原值供回执/去重 digest 校验。
       const nulEventId = randomUUID();
-      fixture.eventIds.push(nulEventId);
       await app.ingestEvent(jobId, {
         v: 1,
         event_id: nulEventId,
@@ -954,18 +954,18 @@ if (!testDatabaseUrl) {
 
       // #1624 深化闭环验证：
       // 1) readRecoveryDiagnostics / readCompletionExecutionState 严格分列待核实用量与真实阻塞，不推荐对等待核实用量执行人工结清；
-      // 2) reconcileCanvasEffects 自动结算可证明的 provision，同时保持 undecided agent_run 与 replay_policy='never' 不变；
+      // 2) 对账保留缺少宿主回执的 provision 和 agent_run，人工逐条结清；
       // 3) 经真实 Fastify HTTP 路由验证 GET /jobs/:id、GET /canvases/:id/report（503/409 unavailable 分列与截断）与
       //    POST /jobs/:id/effects/:effectId/settlement 的服务端鉴权（401/403 拒绝、admin 200 结清）→ 收口门放行。
       const [provEffect] = await sql<{ id: string }[]>`
         INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, step, replay_policy, status, created_at)
-        VALUES (${probeAttempt.id}, ${probeAttemptJobId}, 'provision:auto-reconcile-1624', 'provision', 4, 'never', 'unknown', now() + interval '2 minutes')
+        VALUES (${probeAttempt.id}, ${probeAttemptJobId}, 'provision:unverified-1624', 'provision', 4, 'never', 'unknown', now() + interval '2 minutes')
         RETURNING id`;
       const { reconcileCanvasEffects } = await import("../job-attempt/reconcile-effects-runner.js");
       const autoRec = await reconcileCanvasEffects(sql as never, canvasId, jobId, `test-1624-${randomUUID().slice(0, 8)}`);
-      assert.equal(autoRec.applied, 1, "provable provision effect must be settled by reconcileCanvasEffects");
-      assert.equal(autoRec.remaining, 1, "only non-usage undecided effect must count as remaining");
-      assert.deepEqual(autoRec.remainingKinds, ["agent_run"], "undecided agent_run must remain unsettled without counting awaiting-usage rows");
+      assert.equal(autoRec.applied, 0);
+      assert.equal(autoRec.remaining, 2);
+      assert.deepEqual(autoRec.remainingKinds, ["agent_run", "provision"]);
 
       const { readRecoveryDiagnostics } = await import("../job-control/recovery-diagnostics.js");
       const diagBefore = await readRecoveryDiagnostics(sql as never, probeAttemptJobId);
@@ -1014,16 +1014,35 @@ if (!testDatabaseUrl) {
         });
         assert.equal(jobRes.statusCode, 200, jobRes.body);
         const jobJson = jobRes.json();
-        assert.equal(jobJson.effect_reconciliation.blocking_effects.length, 1);
+        assert.equal(jobJson.effect_reconciliation.blocking_effects.length, 2);
         assert.equal(jobJson.effect_reconciliation.blocking_effects[0].effect_row_id, unmatchedUnknown.id);
+        assert.equal(jobJson.effect_reconciliation.blocking_effects[1].effect_row_id, provEffect.id);
+        assert.equal(jobJson.effect_reconciliation.blocking_effects[1].missing_evidence, "host_provision_terminal_receipt");
         assert.equal(jobJson.effect_reconciliation.usage_awaiting_verification.length, 25);
 
         const availBefore = await getTaskReportAvailability(canvasId);
         assert.equal(availBefore.blockers.includes("unsettled_effect"), true);
-        assert.equal(availBefore.blocking_effects?.length, 1);
+        assert.equal(availBefore.blocking_effects?.length, 2);
         assert.equal(availBefore.blocking_effects?.[0]?.effect_row_id, unmatchedUnknown.id);
+        assert.equal(availBefore.blocking_effects?.[1]?.effect_row_id, provEffect.id);
+        assert.equal(availBefore.blocking_effects?.[1]?.missing_evidence, "host_provision_terminal_receipt");
         assert.equal(availBefore.usage_awaiting_verification?.length, 20);
         assert.equal(availBefore.usage_awaiting_verification_truncated, true);
+
+        // 本次尝试记录了编号时，任务与两条画布查询都提示核对销毁回执，不向报告暴露编号。
+        await sql`UPDATE job_attempts SET sandbox_id='sb-2050' WHERE id=${probeAttempt.id}`;
+        const boundJob = await httpApp.inject({
+          method: "GET", url: `/jobs/${probeAttemptJobId}`, headers: { authorization: `Bearer ${adminTok.plaintext}` },
+        });
+        assert.equal(boundJob.statusCode, 200);
+        assert.equal(boundJob.json().effect_reconciliation.blocking_effects[1].missing_evidence, "exact_host_destroy_receipt");
+        for (const excludeJobId of [null, jobId]) {
+          const summary = await readCanvasEffectCloseSummary(sql as never, canvasId, { excludeJobId });
+          const provision = summary.blocking_effects.find(item => item.effect_row_id === provEffect.id);
+          assert.equal(provision?.missing_evidence, "exact_host_destroy_receipt");
+          assert.doesNotMatch(JSON.stringify(provision), /sb-2050/);
+        }
+        await sql`UPDATE job_attempts SET sandbox_id=NULL WHERE id=${probeAttempt.id}`;
 
         const settlePayload = {
           outcome: "applied_run_terminated",
@@ -1050,7 +1069,17 @@ if (!testDatabaseUrl) {
         });
         assert.equal(settledRes.statusCode, 200, settledRes.body);
 
-        // 结清唯一阻塞外部效果后，尽管仍有 25 条待核实用量，收口门与 execution_state 与 recovery-diagnostics 全部不再判阻塞
+        const stillBlocked = await evaluateAnalysisCompleteGate(sql as never, canvasId, { excludeJobId: jobId });
+        assert.ok(stillBlocked.blockers.includes("unsettled_effect"));
+        const provisionRes = await httpApp.inject({
+          method: "POST",
+          url: `/jobs/${probeAttemptJobId}/effects/${provEffect.id}/settlement`,
+          payload: { outcome: "not_applied", evidence: "宿主确认本次创建没有发生且不存在迟到请求", operation_id: "operator-2050" },
+          headers: { authorization: `Bearer ${adminTok.plaintext}` },
+        });
+        assert.equal(provisionRes.statusCode, 200, provisionRes.body);
+
+        // 结清两条阻塞外部效果后，尽管仍有 25 条待核实用量，收口门与 execution_state 与 recovery-diagnostics 全部不再判阻塞
         const gateAfterAdminSettle = await evaluateAnalysisCompleteGate(sql as never, canvasId, { excludeJobId: jobId });
         assert.equal(gateAfterAdminSettle.blockers.includes("unsettled_effect"), false);
         const { readCompletionExecutionState } = await import("../platform-api/completion-state.js");
@@ -1333,10 +1362,8 @@ if (!testDatabaseUrl) {
         await deleteProjectsLeavingAuditShells(sql, [chromeProjectId]);
       }
     } finally {
-      for (const eventId of fixture.eventIds) {
-        await sql`DELETE FROM event_dedup WHERE event_id = ${eventId}`;
-        await sql`DELETE FROM events WHERE event_id = ${eventId}`;
-      }
+      await sql`DELETE FROM event_dedup WHERE job_id IN (SELECT id FROM jobs WHERE project_id IN (${projectId}, ${foreignProjectId}))`;
+      await sql`DELETE FROM events WHERE job_id IN (SELECT id FROM jobs WHERE project_id IN (${projectId}, ${foreignProjectId}))`;
       await sql`DELETE FROM canvas_edges WHERE canvas_id IN (SELECT id FROM canvases WHERE project_id = ${projectId})`;
       await sql`DELETE FROM canvas_nodes WHERE canvas_id IN (SELECT id FROM canvases WHERE project_id = ${projectId})`;
       await sql`DELETE FROM task_reports WHERE project_id = ${projectId}`;

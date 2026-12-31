@@ -6,7 +6,7 @@ import {Transform} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {resolveComposeEnvironment} from './platform-upgrade-preflight.mjs';
 import {withPrivateWriteStream} from './platform-upgrade-filesystem.mjs';
-import {isRunFailure, runFailureMessage, spawnStreamingDocker} from './platform-upgrade-maintenance-transport.mjs';
+import {spawnStreamingDocker} from './platform-upgrade-maintenance-transport.mjs';
 import {verifyOpenSandboxReleaseImagesAsync} from '../agent-harness/check-platform-release.mjs';
 import {inspectRuntimeManifestAsync} from '../agent-harness/runtime-platform-manifests.mjs';
 
@@ -101,7 +101,7 @@ raise SystemExit(check())`;
 // capability and SQLite PRAGMA integrity_check before touching any live file, then moves entries
 // on the same filesystem. If cutover fails and any reverse-move fails, keeps .deepsonar-restore-prev-*
 // intact so original bytes stay recoverable and subsequent attempts fail closed. Never leaks secrets.
-export const STAGED_RESTORE_PY = `import json, os, secrets, shutil, sqlite3, sys, tarfile, urllib.parse
+export const STAGED_RESTORE_PY = `import gzip, json, os, secrets, shutil, sqlite3, sys, tarfile, urllib.parse
 STAGE_PREFIX = ".deepsonar-restore-stage-"
 PREV_PREFIX = ".deepsonar-restore-prev-"
 SQLITE_MAGIC = b"SQLite format 3\\x00"
@@ -181,7 +181,7 @@ def restore():
         os.mkdir(stage_dir, 0o700)
         stage_real = os.path.realpath(stage_dir)
         member_count = 0
-        with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tar:
+        with gzip.GzipFile(fileobj=sys.stdin.buffer, mode="rb") as archive, tarfile.open(fileobj=archive, mode="r|") as tar:
             for member in tar:
                 raw_name = member.name
                 if raw_name.startswith("/") or "\\\\" in raw_name:
@@ -217,6 +217,9 @@ def restore():
                     member_count += 1
                 else:
                     raise ValueError("unsupported member type")
+            # tar 在结束块就能返回。继续读到 gzip 末尾，校验长度和校验和后再切换目录。
+            while archive.read(64 * 1024):
+                pass
         if member_count == 0:
             raise ValueError("empty archive")
         fsync_dir(stage_real)
@@ -1181,22 +1184,8 @@ async function streamFileIntoDocker({spawn, dockerBinary = 'docker', args, comma
       callback(null, chunk);
     },
   });
-  let streamError = null;
-  let stoppedByStream = false;
-  try {
-    await pipeline(createReadStream(filePath), hasher, proc.child.stdin);
-  } catch (error) {
-    streamError = error;
-    if (!proc.isClosed()) {
-      stoppedByStream = true;
-      proc.stop();
-    }
-  }
-  const exitResult = await proc.exitPromise;
-  if (!stoppedByStream && isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
-  if (streamError && isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
-  if (streamError && !['EPIPE', 'EOF', 'ERR_STREAM_DESTROYED', 'ECONNRESET'].includes(streamError?.code)) throw streamError;
-  if (isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
+  // tar 校验和分阶段恢复都要求完整输入，即使消费方提前退出且返回零也要拒绝。
+  await proc.waitForStream(pipeline(createReadStream(filePath), hasher, proc.child.stdin, {signal: proc.signal}));
   if (stdoutOverflow) throw new Error('OpenSandbox archive output exceeded limit');
   if (bytes === 0) throw new Error('OpenSandbox backup archive is empty');
   const actualSha256 = hash.digest('hex');
@@ -1238,21 +1227,7 @@ export async function backupOpenSandboxData({
           callback(null, chunk);
         },
       });
-      let streamError = null;
-      let stoppedByStream = false;
-      try {
-        await pipeline(proc.child.stdout, hasher, privateSink);
-      } catch (error) {
-        streamError = error;
-        if (!proc.isClosed()) {
-          stoppedByStream = true;
-          proc.stop();
-        }
-      }
-      const exitResult = await proc.exitPromise;
-      if (!stoppedByStream && isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
-      if (streamError) throw streamError;
-      if (isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
+      await proc.waitForStream(pipeline(proc.child.stdout, hasher, privateSink, {signal: proc.signal}));
       if (totalBytes === 0) throw new Error('OpenSandbox backup archive is empty');
       return {sha256: hash.digest('hex'), bytes: totalBytes};
     });

@@ -8,6 +8,7 @@
 import type { FastifyRequest } from "fastify";
 import type { sql } from "../../db.js";
 import { recordDurableAudit } from "../../audit.js";
+import { projectFindingEvidence } from "../../finding-evidence.js";
 
 export interface HumanDispositionInput {
   findingId: string;
@@ -63,6 +64,7 @@ export async function applyHumanDisposition(
         END
       WHERE id = ${input.findingId}
       RETURNING *`;
+    const findingId = String(row.id);
     // #1580：推进画布 revision 并写入 meta(finding_disposition) 变更行（不含 id 字段，不影响 Web L0 canvas meta），
     // 确保只改人工处置时 graph_query(kind="delta") 也能感知处置状态变化。
     if (canvasId) {
@@ -70,11 +72,11 @@ export async function applyHumanDisposition(
         SELECT deepsonar_canvas_append_change(
           ${canvasId},
           'meta',
-          ${input.findingId},
+          ${findingId},
           'upsert',
           ${tx.json({
             kind: "finding_disposition",
-            finding_id: input.findingId,
+            finding_id: findingId,
             node_id: row.node_id ? String(row.node_id) : null,
             disposition: input.disposition,
             verify_status: String(row.verify_status ?? ""),
@@ -85,7 +87,7 @@ export async function applyHumanDisposition(
     await recordDurableAudit(req, {
       action: "finding.disposition",
       resourceType: "finding",
-      resourceId: input.findingId,
+      resourceId: findingId,
       projectId: row.project_id as string,
       before: { disposition: current.disposition, verify_status: current.verify_status },
       after: {
@@ -97,6 +99,8 @@ export async function applyHumanDisposition(
         verify_status: row.verify_status,
       },
     }, tx as unknown as typeof sql);
-    return row as Record<string, unknown>;
+    // 同一事务内投影，确保本次追加的证据也受权限约束。
+    const { findings } = await projectFindingEvidence(tx, req.actor, [row]);
+    return findings[0];
   });
 }

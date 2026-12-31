@@ -22,7 +22,6 @@ test("传输字节对照基准：真实落盘统计 v0.8.9 全量预挂载与阶
   assert.equal(ce10.v089Baseline.initialFilesDelivered, 5);
   assert.equal(ce10.v089Baseline.initialBytesCopied, ce10.candidateTotalBytes);
   assert.ok(ce10.v089Baseline.unusedCandidateBytesExposed > 0);
-  // 阶段 C 反例 10：无必需输入初始传输严格为 0，仅补取 42 KiB 接口文件，重复请求增量严格为 0，staging 零残留
   assert.equal(ce10.phaseCOnDemand.volumeCreated, true);
   assert.equal(ce10.phaseCOnDemand.initialFilesDelivered, 0);
   assert.equal(ce10.phaseCOnDemand.initialBytesCopied, 0);
@@ -48,50 +47,37 @@ test("传输字节对照基准：真实落盘统计 v0.8.9 全量预挂载与阶
   assert.equal(isolated.phaseCOnDemand.totalBytesCopied, 0);
 });
 
-test("留出集评测脚手架：明确标注仅合成夹具、强制建议层且拒绝跨组泄漏与零留出伪通过", async () => {
+test("单轨留出集评测脚手架：明确标注仅合成夹具且拒绝跨组泄漏与零留出伪通过（#2015）", async () => {
   const fixtures = buildSyntheticHoldoutFixtures();
   const report = await evaluateSyntheticHoldout({
     samples: fixtures,
     predict: async (bytes: Buffer) => {
       const observed = await inspectAsset(bytes);
-      const selected = effectiveSelection(observed, {});
-      return {
-        effective: { domains: selected.domains, kinds: selected.kinds, platforms: selected.platforms },
-        suggestions: selected.suggestions,
-      };
+      const selected = effectiveSelection(observed!, null);
+      return { effective: { kinds: selected.kinds, platforms: selected.platforms } };
     },
     isIndependentHumanAnnotation: false,
   });
 
-  // 诚实边界：未接入独立人工标注前恒定阻塞质量门，且所有自动规则保持建议层
   assert.equal(report.dataset_kind, "synthetic_fixture_only");
   assert.equal(report.synthetic_only, true);
   assert.equal(report.is_independent_human_annotation, false);
-  assert.equal(report.effective_rule_mode, "suggestion_only");
-  assert.equal(report.deterministic_promotion_allowed, false);
+  assert.equal(report.effective_rule_mode, "single_track_auto");
   assert.equal(report.release_gate_verdict, "blocked_missing_human_holdout");
   assert.equal(report.disclaimer, SYNTHETIC_DISCLAIMER);
-  assert.deepEqual(report.deterministic_layer_leaks, []);
   assert.ok(report.split_counts.calibration >= 2);
   assert.ok(report.split_counts.holdout >= 5);
 
-  // 反例 03 与 03a：伪装二进制零建议，OpenAPI 仅建议 api 且不猜领域，确定层全部为 0 TP / 0 FP
-  const apiScore = report.suggestion_scores.kinds.find((s) => s.value === "api");
+  const apiScore = report.effective_scores.kinds.find((s) => s.value === "api");
   assert.ok(apiScore);
   assert.equal(apiScore.tp, 1);
   assert.equal(apiScore.fp, 0);
-  for (const score of report.deterministic_scores.domains) {
-    assert.equal(score.tp, 0);
-    assert.equal(score.fp, 0);
-  }
 
-  // 反例检验 1：空留出集必须报错，禁止零分母伪通过
   assert.throws(
     () => assertIsolatedHoldoutSplit(fixtures.filter((f) => f.split === "calibration")),
     /holdout_eval_zero_holdout_samples/,
   );
 
-  // 反例检验 2：跨组共享 project / productFamily / 内容摘要必须报错
   const cal0 = fixtures.find((f) => f.split === "calibration")!;
   const hold0 = fixtures.find((f) => f.split === "holdout")!;
   assert.throws(
@@ -106,16 +92,4 @@ test("留出集评测脚手架：明确标注仅合成夹具、强制建议层�
     () => assertIsolatedHoldoutSplit([cal0, { ...hold0, bytes: cal0.bytes }]),
     /holdout_eval_group_leak/,
   );
-
-  // 反例检验 3：若未获人工标注的自动规则泄漏进 effective 确定层，必须检出并阻断
-  const leaked = await evaluateSyntheticHoldout({
-    samples: fixtures,
-    predict: () => ({
-      effective: { domains: ["web"], kinds: [], platforms: [] },
-      suggestions: { domains: [], kinds: [], platforms: [] },
-    }),
-    isIndependentHumanAnnotation: false,
-  });
-  assert.equal(leaked.release_gate_verdict, "blocked_deterministic_leak_detected");
-  assert.equal(leaked.deterministic_layer_leaks.length, report.split_counts.holdout);
 });

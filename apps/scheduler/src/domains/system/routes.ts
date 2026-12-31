@@ -1,4 +1,6 @@
+import { audit } from "../../audit.js";
 import { actorHasScope, type Actor } from "../../auth.js";
+import { PROJECT_SCOPE_FORBIDDEN } from "../../project-scope.js";
 import type { FastifyInstance } from "fastify";
 import { renderMetrics } from "../../metrics.js";
 import { observeQuantileBucketSeconds, observeThresholdCounts } from "../../metrics.js";
@@ -52,8 +54,23 @@ export function registerSystemRoutes(
     openSandboxStatus?: () => Promise<OpenSandboxServerStatus> | OpenSandboxServerStatus;
   } = {},
 ): void {
-  app.get("/metrics", async (_req, reply) =>
-    reply.type("text/plain; version=0.0.4").send(await renderMetrics()));
+  app.get("/metrics", async (req, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    if (!req.actor) return reply.code(401).send({ error: "需要登录" });
+    // 指标汇总全平台数据，项目内的 admin 也不能读取。
+    const projectScoped = req.actor.projectId !== null;
+    if (projectScoped || !actorHasScope(req.actor, "admin")) {
+      await audit(req, {
+        action: "auth.denied", resourceType: "route", resourceId: `${req.method} /metrics`,
+        projectId: req.actor.projectId, result: "denied",
+        errorCode: projectScoped ? PROJECT_SCOPE_FORBIDDEN : "insufficient_scope",
+      });
+      return reply.code(403).send(projectScoped
+        ? { error: "项目级 Token 不能读取平台指标", error_code: PROJECT_SCOPE_FORBIDDEN }
+        : { error: "scope 不足：需要 admin" });
+    }
+    return reply.type("text/plain; version=0.0.4").send(await renderMetrics());
+  });
 
   app.get("/openapi.json", async (_req, reply) =>
     reply.type("application/json; charset=utf-8").send(buildOpenApiDocument()));

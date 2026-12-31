@@ -82,7 +82,8 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-TASK-009 单项目目标驱动与只读基线交付摘要
 
-- **规范要求**：系统必须在单项目边界内支持目标驱动的自动任务派发（零手工 Cron/事件规则表单）：用户可在新建项目表单、任务工作台顶部「项目目标条」、下达任务表单（`目标驱动` 模式）、首页快速发起入口与管理 CLI（`goal.*`）提交多行长目标，设定或修改项目目标后默认开启推进并可在目标编辑交互内联配置并发任务上限（`max_concurrent_tasks`，仅限制同时在途画布数，与 Agent 并发上限 `maxConcurrentJobs` 解耦，#1970）；任务完成、失败、空闲、单任务 `waiting_human`、人工回复、共享资产发布、目标更新及平台恢复经 `pg_notify('deepsonar_goal_autopilot')` 与低频补扫唤醒内核评估器。`waiting_human` 与 `#1759` 无开放 `human_requests` 的单任务恢复等待均不占并发槽位，且后者不向用户展示虚假人工处理入口；`paused`、`pausing`、`scheduled`、`archived` 画布绝不自动重启。平台阻塞熔断、状态指纹休眠去重与连续无进展停机必须零 LLM 执行；需规划下一步任务时仅通过只读受治理系统 Job（`goal_dispatcher`）与 Job-scoped Control API（`propose_next_tasks` / `enter_idle_sleep`）提案，并在 `project_goal_rounds` 行锁事务内复核轮次状态、开关与精确目标修订号，旧修订提案新增 `0` 个画布且不覆写新目标状态。`GET /projects/:id/goal-autopilot` 的发现统计与近期已确认发现须受 `findings:read` 权限门控；前端以确定性 OpenUI 卡片（回退 Markdown）呈现评估结论与长目标折叠视图。保留的只读交付摘要（#1689 Phase 2）必须将材料版本核对与独立交付判据正交分离，聚合共同平台阻塞并严格遵守 `project-scope.ts` 权限隔离且零写操作。
+- **规范要求**：系统必须在单项目边界内支持目标驱动的自动任务派发（零手工 Cron/事件规则表单）：用户可在新建项目表单、任务工作台顶部「项目目标条」、下达任务表单（`目标驱动` 模式）、首页快速发起入口与管理 CLI（`goal.*`）提交多行长目标，设定或修改项目目标后默认开启推进并可在目标编辑交互内联配置并发任务上限（`max_concurrent_tasks`，仅限制同时在途画布数，与 Agent 并发上限 `maxConcurrentJobs` 解耦，#1970）；任务完成、失败、空闲、单任务 `waiting_human`、人工回复、共享资产发布、目标更新及平台恢复经 `pg_notify('deepsonar_goal_autopilot')` 与低频补扫唤醒内核评估器。`waiting_human` 与 `#1759` 无开放 `human_requests` 的单任务恢复等待均不占并发槽位，且后者不向用户展示虚假人工处理入口；`paused`、`pausing`、`scheduled`、`archived` 画布绝不自动重启。平台阻塞熔断、状态指纹休眠去重与连续无进展停机必须零 LLM 执行；需规划下一步任务时仅通过只读受治理系统 Job（`goal_dispatcher`）与 Job-scoped Control API（`propose_next_tasks` / `supersede_blocked_task` / `enter_idle_sleep`）提案，并在 `project_goal_rounds` 行锁事务内复核轮次状态、开关与精确目标修订号，旧修订提案新增 `0` 个画布且不覆写新目标状态。`GET /projects/:id/goal-autopilot` 的发现统计与近期已确认发现须受 `findings:read` 权限门控；前端以确定性 OpenUI 卡片（回退 Markdown）呈现评估结论与长目标折叠视图。保留的只读交付摘要（#1689 Phase 2）必须将材料版本核对与独立交付判据正交分离，聚合共同平台阻塞并严格遵守 `project-scope.ts` 权限隔离且零写操作。
+- **阻塞任务替换（#2040）**：仅限本轮自身派发、经内核确认可在现有授权内解除的配置自锁。不得关闭普通人工请求或作废人工回复及已确认发现。替换与不可变审计必须同事务提交。
 - **决策来源**：[ADR-0034](adr/0034-project-goal-autodispatch.md)（优化人的注意力，替代 `#1689` Phase 1 手工规则并保留 Phase 2 只读基线摘要）；不引入跨项目大模型调度器或独立 RBAC。
 - **实现状态**：as-built（单项目目标驱动、多入口长目标创建、前端确定性 OpenUI 评估卡片与 Phase 2 只读交付摘要已接线，schema v99）；独立 RBAC 跨项目撤权留作后续。
 - **代码入口**：[项目目标契约](../../packages/shared-types/src/project-goal-autopilot.ts)、[交付契约](../../packages/shared-types/src/delivery-automation.ts)、[目标驱动域](../../apps/scheduler/src/domains/project-goal-autopilot/)、[交付摘要域](../../apps/scheduler/src/domains/delivery-automation/)、[专题文档](../DELIVERY_AUTOMATION.md)、[前端项目目标条](../../apps/web/src/components/goal-autopilot/)、[前端只读交付摘要](../../apps/web/src/components/delivery-automation/)。
@@ -226,9 +227,9 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
   `sandbox_id` 缺失/存在、错误文本、`reconcile-effects` 的本地 `outcome=not_applied`、没有日志或未看到迟到句柄均不能单独证明未开始/无残留；无法证明的 pending provision 在终态收口后仍为 unknown，已显式结算的真实 never_started / host_verified_absent 不改写。
 - **决策来源**：只有明确证明没有外部后果才能安全结束；#874 按 [ADR-0015](adr/0015-governed-completion-recovery.md)收窄历史的无 sandbox 推断，保留迟到 handle、timeout/cancel/orphan 的未知语义。
-- **实现状态**：已合入主线去除终态 helper 的无 sandbox 自动结算；main 616d7a36 工程验收见[发布基线](../RELEASE_RUNTIME_IMAGES.md#v0615-集成证据与升级边界)；后续 SHA 另验。
-- **代码入口**：[Attempt model](../../apps/scheduler/src/domains/job-attempt/model.ts)、[Attempt 应用](../../apps/scheduler/src/domains/job-attempt/application.ts)、[Attempt PostgreSQL 回归](../../apps/scheduler/src/domains/job-attempt/application.integration.test.ts)。
-- **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:job-lifecycle`、`pnpm ci:integration:recovery`；分别覆盖有/无 sandbox 仍 pending 的 provision、显式 prior never_started、迟到 handle 与运行中断。
+- **实现状态**：终态收口、定时对账、人工续做和升级命令都保留缺少宿主证据的创建记录（#874、#2050）。任务详情与画布报告共用对账判定。有编号时核对精确销毁回执，无编号时核对创建终态。限量对账仍有可能阻塞的记录未查时，命令不能报告全部结清。
+- **代码入口**：[Attempt 模型](../../apps/scheduler/src/domains/job-attempt/model.ts)、[Attempt 应用](../../apps/scheduler/src/domains/job-attempt/application.ts)、[证据判定](../../apps/scheduler/src/domains/job-attempt/reconcile-effects.ts)、[对账执行](../../apps/scheduler/src/domains/job-attempt/reconcile-effects-runner.ts)。
+- **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:job-lifecycle`、`pnpm ci:integration:recovery` 覆盖[创建与中断](../../apps/scheduler/src/domains/job-attempt/application.integration.test.ts)、明确未开始和迟到回执。`pnpm ci:integration:platform-upgrade` 覆盖[批次上限与单条人工结清](../../apps/scheduler/src/platform-upgrade-reconcile.integration.test.ts)。`pnpm ci:integration:event-ingestion` 核对[任务与画布的缺失证据](../../apps/scheduler/src/domains/event-ingestion/event-ingestion.integration.test.ts)。
 
 议题 #1002 P2-10 增清理前固定诊断的 Job 读回：原 Attempt 首次 append-only audit 与来源引用同事务发布，`GET /jobs/:id` 复用原 scope，以主键查引用并重验 scheduler/项目/Job/Attempt/版本，只返回固定诊断字段，不改变上述 no-start/unknown 规则或保留含凭据失败容器。记录不证明结算/可重放，不猜旧引用或原始 Engine 日志。见[专题](../OPENSANDBOX_1_2_UPGRADE.md#provision-失败诊断1002)；真实 SQL/HTTP/受控 Provider 回归接 `pnpm ci:integration:platform-api`。
 
@@ -465,9 +466,9 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：Canvas 查询必须按 Job scope、脱敏规则、单次查询硬上限及显式配置的累计调用/字节额度返回有界结果；每次结果必须标记截断/省略和 `referable_ids`，不得提供任意 `canvas_id`/`project_id` 越权查询。
 - **决策来源**：上下文按需读取降低泄露和上下文失控风险，引用集是提交决策的可验证边界。
-- **实现状态**：as-built；累计额度及无限语义见[用量限制](../USAGE_LIMITS.md)，计数和审计仍保留。完整响应另有源码硬上限（含引用及元数据），超限返回 `graph_query_response_too_large`，不写入计数、已见引用或 Plan 读取证明。证据仅返回预览时，不授权被截断的 Fact 引用。#1580 已支持 `kind="delta"` + `since_revision` 增量新息查询（复用持久 `canvas_changes` 水位，沿用 `GraphScope` 盲审与敏感键过滤，越界返回可修正 `graph_query_cursor_gap`），并在 `overview` 暴露 `canvas_revision`。#1725 已支持 `kind="findings"` 的可选 `scope="project"` 与 `query`/`location` 项目内有界只读查重摘要（由当前 Job 绑定 `project_id`，仍禁止传 `canvas_id`/`project_id`，不含全文 `summary`，跨画布记录不进 `referable_ids`，`verify` 盲审拒绝）。
+- **实现状态**：as-built；累计额度及无限语义见[用量限制](../USAGE_LIMITS.md)，计数和审计仍保留。完整响应另有源码硬上限（含引用及元数据），超限返回 `graph_query_response_too_large`，不写入计数、已见引用或 Plan 读取证明。证据仅返回预览时，不授权被截断的 Fact 引用。#1580 已支持 `kind="delta"` + `since_revision` 增量新息查询（复用持久 `canvas_changes` 水位，沿用 `GraphScope` 盲审与敏感键过滤，越界返回可修正 `graph_query_cursor_gap`），并在 `overview` 暴露 `canvas_revision`。#1725 已支持 `kind="findings"` 的可选 `scope="project"` 与 `query`/`location` 项目内有界只读查重摘要（由当前 Job 绑定 `project_id`，仍禁止传 `canvas_id`/`project_id`，不含全文 `summary`，跨画布记录不进 `referable_ids`）。项目级 `findings` 和 `finding_detail` 在读取前按作业类型、图作用域、角色及冻结隔离模式判定盲审；命中任一盲审条件即返回 422（#2055）。
 - **代码入口**：[Graph Query](../../apps/scheduler/src/graph-query.ts)、[Graph Query Delta](../../apps/scheduler/src/graph-query-delta.ts)、[Project Finding Lookup](../../apps/scheduler/src/domains/finding-research/lookup.ts)、[shared graph schemas](../../packages/shared-types/src/index.ts)、[Graph budget tests](../../apps/scheduler/src/graph-budget.test.ts)。
-- **验证证据**：`pnpm ci:unit:graph-references`、`pnpm ci:integration:graph-references`。
+- **验证证据**：`pnpm ci:unit:graph-references`、`pnpm ci:integration:graph-references`、`pnpm ci:integration:finding-research`。
 
 ### FR-CANVAS-003 durable 变更与广播账本
 
@@ -567,7 +568,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-FIND-003 Verify 状态与人工处置分离
 
-- **规范要求**：Finding 的 `verify_status` 必须与人工 `disposition` 独立维护；任何人工处置（含 `confirmed_vuln`）都不得改写技术验证态，技术验证也不得改写人工处置。人工已复现成功时可无视 `verify_status` 直接确认 `confirmed_vuln`（#1264），两者分开展示与记录：人工确认写 `disposition_by/at/note` 与追加的证据引用，平台验证仍只由 Scheduler Verify 写 `verify_status`。
+- **规范要求**：Finding 的 `verify_status` 必须与人工 `disposition` 独立维护；任何人工处置（含 `confirmed_vuln`）都不得改写技术验证态，技术验证也不得改写人工处置。人工已复现成功时可无视 `verify_status` 直接确认 `confirmed_vuln`（#1264），两者分开展示与记录：人工确认写 `disposition_by/at/note` 与追加的证据引用，平台验证仍只由 Scheduler Verify 写 `verify_status`。查看逐次处置及人工引用的证据必须具备 `tasks:read`；列表、详情、历史 Job 投影和保存回包遵守同一规则，历史分页不影响权限判断。原有证据被人工再次引用时按人工引用保护，不删除原证据。新建独立 Verify 的主体和图上下文排除人工处置引用（#2057）。
 - **决策来源**：技术事实、业务处置和人工责任属于不同状态机；人工复现不需要平台 Verify 批准才成立（#1264）。
 - **实现状态**：as-built；`PATCH /findings/:id/disposition` 不再返回 `confirmed_vuln_requires_verify`，改记审计 `disposition_source=human` 与 `evidence_refs`（限本项目 `artifact_evidence`，越界返回 400 `EVIDENCE_REF_NOT_FOUND`）。
 - **代码入口**：[Finding state matrix](../../apps/scheduler/src/finding-state-matrix.ts)、[Finding disposition](../../apps/scheduler/src/finding-disposition.ts)、[Finding routes](../../apps/scheduler/src/domains/finding-verification/routes.ts)。
@@ -703,7 +704,7 @@ Plan 可选显式关联目标评审已接线：plan_binding.goal_review 记录�
 
 ### FR-RPT-004 报告下载与格式投影
 
-- **规范要求**：系统必须提供经 project/Finding scope 授权的 Markdown 和 SARIF 下载，下载内容只能由冻结 Report 输入和已持久化结果生成；不得把 SARIF 当作模型内部唯一真相。按版查阅引用清单需要对应报告读权限，访问原件另需资产读权限。
+- **规范要求**：系统必须提供经 project/Finding scope 授权的 Markdown 和 SARIF 下载，下载内容只能由冻结 Report 输入和已持久化结果生成；不得把 SARIF 当作模型内部唯一真相。按版查阅引用清单需要对应报告读权限，访问原件另需资产读权限。单项报告在冻结输入前排除人工处置引用。若该 Finding 有人工引用，且报告冻结输入含这些引用或无法核实，下载该版本还必须具备 `tasks:read`（#2057）。
 - **决策来源**：人和工具需要不同交付格式，内部 Artifact/Fact/Finding 仍需保留。
 - **实现状态**：as-built；Task Report 提供 Markdown/SARIF，Finding Report 提供 Markdown。#767 目标投影为 contracted/invalid 时 SARIF results 为空并保留评价原因；无契约路径保留技术 confirmed 结果并标记 technical-only/任务未评估。两者均不能计任务达标，空结果不表示无技术问题。
 - **代码入口**：[OpenAPI report operations](../../apps/scheduler/src/openapi.ts)、[Report routes](../../apps/scheduler/src/domains/report-convergence/routes.ts)、[下载测试](../../apps/scheduler/src/report-download.openapi.test.ts)。
@@ -764,6 +765,7 @@ OCI 扫描创建与凭据删除共用凭据行锁；导入事务内重验 active
 
 - **规范要求**：Hub 选择 Provider/model 必须来自当前 Job 可见、active 且 CLI 兼容的 catalog；Provider 健康、模型目录和 alias policy 必须在快照解析时校验，不兼容或未知值必须 fail closed。
 - **决策来源**：凭据、模型、CLI 和镜像是组合约束，不能由 prompt 绕过目录。
+- **凭据迁移（#2058）**：统一网关凭据必须有有效地址，不绑定单一 CLI。变更协议或 CLI 绑定前必须排空引用该凭据的未结束 Job，不得改写已创建 Job 的快照。见[迁移与引用保护](09-interface-specs.md#项目凭据引用保护914-切片)。
 - **实现状态**：as-built；model catalog 默认不允许未知 alias passthrough。#757 的 readiness 与 Job 共用凭据先行解析：Provider/model/项目授权先筛候选，唯一账号决定 CLI，Hub 显式 CLI 保持硬约束；跨 CLI 多候选以项目/全局显式偏好消歧，种子 NULL 不构成偏好。白名单读取不自动种 ID，显式不可用引用要求管理员修复，不扩大授权。#914 的引用保护切片在设置事务内重验所有保留/新增凭据，并与 DELETE 共用凭据行锁；项目 impact 按 actor scope 过滤，删除独立检查全局引用，拒绝时不自动修复白名单。此处为 #925 服务端切片；#929 已交付默认账号显式选择与修复导航，详见[接口规格](09-interface-specs.md#项目凭据引用保护914-切片)。
 - **代码入口**：[Provider adapter](../../apps/scheduler/src/domains/provider-adapter/catalog.ts)、[model admission](../../apps/scheduler/src/domains/provider-adapter/model-catalog-admit.ts)、[resolve credential](../../apps/scheduler/src/domains/provider-adapter/resolve-credential.ts)、[限制发现](../../apps/scheduler/src/domains/provider-adapter/model-discovery.ts)、[预算冻结](../../apps/scheduler/src/domains/provider-adapter/model-budget.ts)。
 - **#1002 P1-8 补充契约**：显式授权且 Provider/CLI/解析模型一致的多账号池，新 Job 按余量比例降序、真实在途数升序、历史分配数升序、当前分配数升序、默认平局优先、稳定 ID 选择并冻结。readiness 只读，不消耗轮次；已有 Job 重新核对当前授权、模型/CLI 后，合法原冻结账号优先于默认账号，满额时等待原账号，身份漂移/累计预算及未知效果门保留。恢复身份优先顺序沿用已合入的 #1103。#1078 的凭据/模型/Provider 容量使用管理 metadata、全局规则与所有项目活动占用，本项目排队和人工等待只作分配排序。明确健康失败临时排除，失效引用整次拒绝。全满返回稳定错误，创建路径冻结无秘密的等待审计并保持 pending，合并间隔重读，不用执行 timeout 取消排队；实际领取仍由现有并发准入控制。不同模型或 Provider 不自动任选；实现/回归见[运行时视图](06-runtime-view.md#凭据与-cli-解析757)。
@@ -870,9 +872,9 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 ### FR-DEV-001 设备接入经 Broker 与租约
 
-- **规范要求**：物理设备必须经 device broker 暴露为可租借 endpoint，设备租约必须绑定 Job/Attempt、独占并落库审计；沙箱不得直连或持有设备长期凭据。
+- **规范要求**：物理设备必须经 device broker 暴露为可租借 endpoint，设备租约必须绑定 Job/Attempt、独占并落库审计；沙箱不得直连或持有设备长期凭据。只允许租用本项目或平台共享池已登记的空闲设备。同 key 重新登记必须有权管理原归属和目标归属，且设备未出租、没有在途租约。
 - **决策来源**：设备是高风险外部资源，Broker 和租约是隔离、授权、回收的边界。
-- **实现状态**：as-built（Phase 1）；当前受支持 transport/独占要求由代码校验。
+- **实现状态**：as-built（Phase 1）；[设备准入与项目隔离](../DEVICE_ACCESS.md#5-分期落地)在 Broker 筛选、Scheduler 申请和落库时分别生效。
 - **代码入口**：[Device application](../../apps/scheduler/src/domains/device/index.ts)、[device schema](../../database/schema.sql)、[broker client](../../apps/scheduler/src/domains/device/broker-client.ts)。
 - **验证证据**：`pnpm ci:unit:device-lease`、`pnpm ci:integration:device-lease`、`pnpm ci:smoke:device`。
 
@@ -1245,10 +1247,10 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 ### IR-005 Device Broker/Rig
 
-- **规范要求**：设备外部接口必须由 broker 根据冻结 requirement 申请/释放，返回 transport、endpoint 和短期 lease 投影；Scheduler 必须校验返回 transport 与需求一致并在落库冲突时归还 Broker 租约。
+- **规范要求**：设备外部接口必须由 broker 根据冻结 requirement 申请/释放，返回 transport、endpoint 和短期 lease 投影。平台下发的设备必须带 `project_id`，仅显式 `null` 表示共享池。Scheduler 必须复核设备身份、项目、rig、transport 和空闲状态，落库冲突时按 Broker 签发的租约 ID 归还。
 - **决策来源**：Broker 是不可信外部进程，设备独占性最终由数据库和释放补偿保证。
-- **实现状态**：as-built（Phase 1 支持边界）；Broker 实机可用性不由单元测试推定。
-- **代码入口**：[Device broker client](../../apps/scheduler/src/domains/device/broker-client.ts)、[Device application](../../apps/scheduler/src/domains/device/index.ts)、[device schema](../../database/schema.sql)。
+- **实现状态**：as-built（Phase 1 支持边界）；[设备准入与分配](../DEVICE_ACCESS.md)覆盖平台清空集合、环境硬上限与同一 rig 多设备独占分配（#2034）。Broker 实机可用性不由单元测试推定。
+- **代码入口**：[设备准入](../../apps/device-broker/src/registry.ts)、[租约分配](../../apps/device-broker/src/leases.ts)、[Device broker client](../../apps/scheduler/src/domains/device/broker-client.ts)、[Device application](../../apps/scheduler/src/domains/device/index.ts)、[device schema](../../database/schema.sql)。
 - **验证证据**：`pnpm ci:unit:device-broker`、`pnpm ci:integration:device-lease`、`pnpm ci:smoke:device`。
 
 ### IR-006 shared asset BlobStore 与 Evidence 本地事实边界
@@ -1276,12 +1278,12 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 ### IR-008 Prometheus/Health 观测端点
 
-- **规范要求**：系统必须提供健康、就绪和 metrics 端点，端点返回的指标/状态只含受控计数、错误类别和组件 readiness，不得输出 token、Provider secret、完整 prompt 或沙箱原文。
+- **规范要求**：系统必须提供健康、就绪和 metrics 端点。全平台指标只向未绑定项目且具备 `admin` 权限的主体开放。端点返回的指标/状态只含受控计数、错误类别和组件 readiness，不得输出 token、Provider secret、完整 prompt 或沙箱原文。
 - **决策来源**：运维探针和监控系统需要机器可读状态而不是秘密副本。
-- **实现状态**：as-built；health/readiness/metrics 路由已注册并有 route surface 约束。
+- **实现状态**：as-built；健康探针与指标抓取分开。`GET /metrics` 在[路由权限表](../../apps/scheduler/src/auth.ts)声明 `admin`，在输出前复核权限和项目绑定（#2061）。
 - **列表延迟尾部（#1136）**：`deepsonar_api_list_query_seconds` 按分页和成功/失败保留样本，有限累积桶包含 30/60/120/300 秒。超过 300 秒的观测仍计入 `+Inf`、`_count` 和 `_sum`；排障时用同标签的 `+Inf` 与 `le="300"` 累积桶在同一时间窗内的增量差监控溢出，不把处于溢出范围的分位数当作准确耗时。
 - **代码入口**：[system routes](../../apps/scheduler/src/domains/system/routes.ts)、[metrics](../../apps/scheduler/src/metrics.ts)、[readiness](../../apps/scheduler/src/readiness.ts)。
-- **验证证据**：`pnpm ci:unit:runtime-cleanup`、`pnpm ci:unit:scheduler-characterization`、`pnpm ci:unit:authz`。
+- **验证证据**：`pnpm ci:unit:runtime-cleanup`、`pnpm ci:unit:scheduler-characterization`、`pnpm ci:unit:authz`、`pnpm ci:integration:authz-boundaries`。
 
 ### IR-009 GitHub Release 与部署证据
 

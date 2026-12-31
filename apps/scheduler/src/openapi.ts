@@ -5,7 +5,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
-import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetReclassifyResponses, assetRetentionSweep, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
+import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetRetentionSweep, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
 import { HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
@@ -649,6 +649,8 @@ function listTimeQuery(field: string) {
   };
 }
 
+const FINDING_REPORT_DOWNLOAD_SCOPE = "单项报告需要 findings:read。若该 Finding 有人工引用，且该版冻结输入含这些引用或无法核实，还需 tasks:read，否则返回 403。";
+
 const OPS: Op[] = [
   ...PROGRAM_ELIGIBILITY_OPERATIONS,
   ...FINDING_RELATION_OPERATIONS,
@@ -658,7 +660,7 @@ const OPS: Op[] = [
   ...PROJECT_GOAL_AUTOPILOT_OPERATIONS,
   // 设备准入与管理面（#505 阶段 1）：平台是权威，写操作后把期望集合整集推给 rig broker。
   { method: "get", path: "/devices", summary: "设备登记列表（含在途租约与 rig 准入状态；不返回租约 token）", scope: "tasks:read", tags: ["Devices"] },
-  { method: "post", path: "/devices", summary: "登记/更新一台真实设备（key = broker 侧设备句柄；登记后下发给 rig）", scope: "admin", tags: ["Devices"] },
+  { method: "post", path: "/devices", summary: "登记或更新设备（无权管理原归属或目标归属返回 403，已出租或有在途租约返回 409）", scope: "admin", tags: ["Devices"] },
   { method: "patch", path: "/devices/{id}", summary: "设备管理动作（enable / maintenance / revoke）；有在途租约时 revoke 返回 409", scope: "admin", tags: ["Devices"] },
   { method: "delete", path: "/devices/{id}", summary: "删除设备登记（有在途租约时 409，需先强制释放）", scope: "admin", tags: ["Devices"] },
   { method: "get", path: "/device-leases", summary: "设备租约列表（按 job / project / device / state 过滤）", scope: "tasks:read", tags: ["Devices"] },
@@ -734,7 +736,14 @@ const OPS: Op[] = [
   { method: "get", path: "/openapi.json", summary: "OpenAPI 3 JSON schema", scope: null, tags: ["Meta"] },
   { method: "get", path: "/schema", summary: "API schema（默认 OpenAPI JSON；?format=markdown 返回 Markdown）", scope: null, tags: ["Meta"] },
   { method: "get", path: "/schema.md", summary: "API Markdown 文档", scope: null, tags: ["Meta"] },
-  { method: "get", path: "/metrics", summary: "Prometheus 指标文本", scope: "authenticated", tags: ["Meta"] },
+  {
+    method: "get", path: "/metrics", scope: "admin", tags: ["Meta"],
+    summary: "全平台 Prometheus 指标",
+    description: "仅未绑定项目的 admin 可读取。启用认证时，缺少或无效的 Bearer 返回 401，缺少 admin 返回 403。绑定项目的 admin 返回 403 PROJECT_SCOPE_FORBIDDEN。本地关闭认证且未携带 Token 时使用内部管理员身份。",
+    responses: {
+      "200": { description: "Prometheus 文本", content: { "text/plain": { schema: { type: "string" } } } },
+    },
+  },
   {
     method: "get",
     path: "/workers",
@@ -1309,28 +1318,12 @@ const OPS: Op[] = [
   { method: "get", path: "/projects/{id}/shared-assets", summary: "项目共享资产目录", scope: "assets:read", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/projects/{id}/shared-assets", summary: "上传项目共享资产（x-asset-key 指定逻辑路径）", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
   { method: "get", path: "/projects/{id}/shared-assets/policy", summary: "项目共享资产策略（含平台开关与保留期设置）", scope: "assets:read", tags: ["Shared Assets"], responses: assetPolicyResponses },
-  { method: "patch", path: "/projects/{id}/shared-assets/policy", summary: "更新项目对平台共享资产的访问设置及可选保留期策略（默认开启 90 天自动归档）", scope: "assets:write", tags: ["Shared Assets"], responses: assetPolicyResponses, body: { type: "object", additionalProperties: false, properties: { platform_enabled: { type: "boolean" }, retention_enabled: { type: "boolean" }, retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true } } } },
+  { method: "patch", path: "/projects/{id}/shared-assets/policy", summary: "更新项目对平台共享资产的访问设置及可选两阶段保留期策略（默认 90 天归档、30 天宽限清理、7 天画布工件清理）", scope: "assets:write", tags: ["Shared Assets"], responses: assetPolicyResponses, body: { type: "object", additionalProperties: false, properties: { platform_enabled: { type: "boolean" }, retention_enabled: { type: "boolean" }, retention_days: { type: "integer", minimum: 1, maximum: 3650, nullable: true }, canvas_artifact_retention_days: { type: "integer", minimum: 1, maximum: 365 }, archived_purge_days: { type: "integer", minimum: 1, maximum: 3650 } } } },
   { method: "post", path: "/projects/{id}/shared-assets/retention/sweep", summary: "项目共享资产保留期影响预览（默认 dry_run=true）或按项目保留策略执行可恢复归档", scope: "assets:write", tags: ["Shared Assets"], ...assetRetentionSweep },
   { method: "get", path: "/findings/{id}/shared-assets", summary: "Finding 只读工作包目录", scope: "assets:read", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/findings/{id}/shared-assets", summary: "上传 Finding 共享资产", scope: "assets:write", tags: ["Shared Assets"], ...assetUpload },
   { method: "get", path: "/platform/shared-assets", summary: "平台共享资产目录（管理员）", scope: "assets:manage", tags: ["Shared Assets"], ...assetDirectory },
   { method: "post", path: "/platform/shared-assets", summary: "上传平台共享资产（管理员）", scope: "assets:manage", tags: ["Shared Assets"], ...assetUpload },
-  {
-    method: "post",
-    path: "/platform/shared-assets/reclassify",
-    summary: "预览或唤醒全平台活跃共享资产的全局规则补算（管理员）",
-    description: "仅限具备 assets:manage 的管理员调用；传 {dry_run: true} 时仅统计全局待补算数量且不调度后台维护任务，否则唤醒全局补算并记入全局范围审计。",
-    scope: "assets:manage",
-    tags: ["Shared Assets"],
-    body: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        dry_run: { type: "boolean", description: "为 true 时只读预览全局 pending 数量，不唤醒后台补算任务。" },
-      },
-    },
-    responses: assetReclassifyResponses,
-  },
   { method: "post", path: "/shared-assets/{id}/archive", summary: "归档共享资产（保留历史版本，拒绝隔离资产）", scope: "assets:write", tags: ["Shared Assets"] },
   {
     method: "post",
@@ -1355,6 +1348,7 @@ const OPS: Op[] = [
   { method: "patch", path: "/shared-assets/{id}/classification", summary: "更正当前版本分类", scope: "assets:write", tags: ["Shared Assets"], ...assetCorrection },
   { method: "post", path: "/shared-assets/{id}/versions", summary: "上传共享资产新版本", scope: "assets:write", tags: ["Shared Assets"], ...assetVersion },
   { method: "delete", path: "/shared-assets/{id}", summary: "删除共享资产（拒绝隔离资产，存在历史 Job/消息引用时转为归档）", scope: "assets:write", tags: ["Shared Assets"], ...assetDelete },
+  { method: "get", path: "/projects/{id}/workspace-snapshots", summary: "项目级只读工作区快照清单（#2016）", scope: "assets:read", tags: ["Shared Assets"] },
   { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "Canvas 只读工作区快照清单（#1512）", scope: "assets:read", tags: ["Shared Assets"] },
   { method: "post", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "发布 Canvas 只读工作区快照（source_baseline / build_and_index_cache / analysis_context，tar.gz 持久化前硬拒凭据与路径逃逸）", scope: "assets:write", tags: ["Shared Assets"], bodyContentType: "application/gzip", body: { type: "string", format: "binary" } },
   { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}", summary: "查看 Canvas 工作区快照元数据", scope: "assets:read", tags: ["Shared Assets"] },
@@ -2511,7 +2505,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/findings",
     summary: "Finding 列表（SARIF 对齐）",
-    description: "筛选字段支持逗号分隔多选；不同维度 AND。默认按所属项目有效 minVerifySeverity 收敛并排除 refuted/false_positive/archived/rejected_fp；显式传 attention_scope、fingerprint、severity 或已驳回/归档状态筛选时尊重显式条件。带 limit/cursor 返回游标页，按 created_at/id 降序，列表为当前可变视图。技术验证、严重度与语义研究排序分列返回：research / dedupe_cluster_id / canonical_finding_id / priority_score 不改写 verify_status。",
+    description: "筛选字段支持逗号分隔多选；不同维度 AND。默认按所属项目有效 minVerifySeverity 收敛并排除 refuted/false_positive/archived/rejected_fp；显式传 attention_scope、fingerprint、severity 或已驳回/归档状态筛选时尊重显式条件。带 limit/cursor 返回游标页，按 created_at/id 降序，列表为当前可变视图。技术验证、严重度与语义研究排序分列返回：research / dedupe_cluster_id / canonical_finding_id / priority_score 不改写 verify_status。没有 tasks:read 时，普通列表和分页列表的 evidence_refs_json 都隐藏该 Finding 历次人工引用的证据，包括人工再次引用的原有证据。",
     scope: "findings:read",
     tags: ["Findings"],
     query: {
@@ -2538,7 +2532,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/findings/{id}",
     summary: "Finding 完整详情与结构化验证追踪",
-    description: "project_research_features 仅显示当前来源匹配的特征计算状态/字段覆盖；权威身份不足且关系质量门未验收，不返回跨任务同问题建议。trace 仅投影同画布的结构化来源、review/test 证据、Fact/Intent 有向流、Verify 轮次与 exact Hub 关联；不从 prompt 推断关系。research / cluster_members / last_research_run 是语义去重与相对优先级，不改写 verify_status、severity 或报告门禁。derived_from_findings 为只读同项目来源发现摘要（id/title/severity/verify_status/disposition/canvas_id），严格受 findings:read 与同项目作用域约束，绝不泄露跨项目记录且不改写来源发现状态。disposition_history 给出逐次人工处置（取自 finding.disposition 审计记录）与该次追加的证据目标（evidence_id/artifact_id/job_id/canvas_id/statement/kind，不含原始 uri），仅在调用方具备 tasks:read 时返回；缺该权限时整段省略，且人工追加过的引用会从 evidence_refs_json 里摘除，避免受限证据顺着旧字段漏出。",
+    description: "project_research_features 仅显示当前来源匹配的特征计算状态/字段覆盖；权威身份不足且关系质量门未验收，不返回跨任务同问题建议。trace 仅投影同画布的结构化来源、review/test 证据、Fact/Intent 有向流、Verify 轮次与 exact Hub 关联；不从 prompt 推断关系。research / cluster_members / last_research_run 是语义去重与相对优先级，不改写 verify_status、severity 或报告门禁。derived_from_findings 为只读同项目来源发现摘要（id/title/severity/verify_status/disposition/canvas_id），严格受 findings:read 与同项目作用域约束，绝不泄露跨项目记录且不改写来源发现状态。disposition_history 给出逐次人工处置（by 和 at 分别取自该次审计的 actor_id 和 at）与该次追加的证据目标（evidence_id/artifact_id/job_id/canvas_id/statement/kind，不含原始 uri）。没有 tasks:read 时省略历史和报告 Job 的 report_input_json，并从 evidence_refs_json 和 verification_jobs[].payload_json.finding.artifact_refs 隐藏该 Finding 历次人工引用的证据。原有证据被人工再次引用时也隐藏，原证据与历史 Job 不变。",
     scope: "findings:read",
     tags: ["Findings"],
     query: {
@@ -2591,7 +2585,7 @@ const OPS: Op[] = [
     method: "patch",
     path: "/findings/{id}/disposition",
     summary: "人工更新 Finding 处置态",
-    description: "disposition 为人工业务闭环；confirmed_vuln 是人工确认的事实，可独立于 verify_status 且不改写它（#1264）；可带 evidence_refs（≤10 个本项目 artifact_evidence id，越界 400 EVIDENCE_REF_NOT_FOUND）。duplicate 必须同时提供 duplicate_of（同 project、存在、非自身），用来把「已提交同族重复」与平台 refuted/inconclusive 分开；非 duplicate 处置不接受 duplicate_of。",
+    description: "disposition 为人工业务闭环；confirmed_vuln 是人工确认的事实，可独立于 verify_status 且不改写它（#1264）；可带 evidence_refs（≤10 个本项目 artifact_evidence id，越界 400 EVIDENCE_REF_NOT_FOUND）。duplicate 必须同时提供 duplicate_of（同 project、存在、非自身），用来把「已提交同族重复」与平台 refuted/inconclusive 分开；非 duplicate 处置不接受 duplicate_of。没有 tasks:read 时，响应的 evidence_refs_json 隐藏本次和此前人工引用的证据，含人工再次引用的原有证据。",
     scope: "findings:write",
     tags: ["Findings"],
     body: {
@@ -2663,7 +2657,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/findings/{id}/verify",
     summary: "人工强制创建下一轮 Verify",
-    description: "显式人工动作可绕过严重度与已有证据门，但不绕过活动 Verify 唯一约束、最大轮次、画布归属和锁序。",
+    description: "显式人工动作可绕过严重度与已有证据门，但不绕过活动 Verify 唯一约束、最大轮次、画布归属和锁序。独立 Verify 的新主体快照和图上下文排除人工处置引用。",
     scope: "jobs:control",
     tags: ["Findings"],
     successStatus: "202",
@@ -2738,7 +2732,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/findings/{id}/report",
     summary: "为 confirmed Finding 生成或刷新版本化报告",
-    description: "同一 Finding 最多一个活动报告；刷新追加版本，不改写 Finding 技术状态。默认走免 LLM 沙箱的确定性模板直出，且默认拒绝低于项目 minVerifySeverity 或已驳回/归档/确认误报的 Finding；显式传 llm_polish=true 时启用模型润色，显式传 include_all=true 时允许绕过门槛/归档过滤生成全量单条报告。",
+    description: "同一 Finding 最多一个活动报告；刷新追加版本，不改写 Finding 技术状态。默认走免 LLM 沙箱的确定性模板直出，且默认拒绝低于项目 minVerifySeverity 或已驳回/归档/确认误报的 Finding；显式传 llm_polish=true 时启用模型润色，显式传 include_all=true 时允许绕过门槛/归档过滤生成全量单条报告。两种生成模式均在冻结输入前排除人工处置引用。",
     scope: "jobs:control",
     tags: ["Reports"],
     body: {
@@ -2921,7 +2915,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/reports/{id}/markdown",
     summary: "下载 Markdown 报告",
-    description: "仅返回服务端已生成的 Markdown 文件；响应为 attachment，不是 JSON。",
+    description: `仅返回服务端已生成的 Markdown 文件；响应为 attachment，不是 JSON。${FINDING_REPORT_DOWNLOAD_SCOPE}`,
     scope: "tasks:read | findings:read",
     tags: ["Reports"],
     responses: {
@@ -2964,7 +2958,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/reports/{id}/openui",
     summary: "下载 OpenUI Lang 交互报告源码",
-    description: "仅返回服务端已校验落盘的 OpenUI Lang 只读报告源文件；响应为 attachment。",
+    description: `仅返回服务端已校验落盘的 OpenUI Lang 只读报告源文件；响应为 attachment。${FINDING_REPORT_DOWNLOAD_SCOPE}`,
     scope: "tasks:read | findings:read",
     tags: ["Reports"],
     responses: {
@@ -2984,7 +2978,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/reports/{id}/html",
     summary: "下载离线交互式 HTML 报告",
-    description: "零外网 CDN 的单文件离线交互报告，内联 Markdown 底稿与 OpenUI 源码。",
+    description: `零外网 CDN 的单文件离线交互报告，内联 Markdown 底稿与 OpenUI 源码。${FINDING_REPORT_DOWNLOAD_SCOPE}`,
     scope: "tasks:read | findings:read",
     tags: ["Reports"],
     responses: {
@@ -3985,6 +3979,7 @@ const OPS: Op[] = [
     method: "patch",
     path: "/credentials/{id}",
     summary: "更新 Credential 配置（空密钥 / [已保存密钥] 表示不修改已有 API Key）",
+    description: "迁移到 gateway 自动清除旧 CLI 绑定。网关地址优先取 metadata.base_url，缺省时从有效 settings_config 提取。变更协议或 CLI 绑定前必须等关联任务结束。成功时仅返回凭据，不改写已有任务的冻结快照。",
     scope: "agents:write",
     tags: ["Credentials"],
     body: {
@@ -3997,6 +3992,32 @@ const OPS: Op[] = [
         agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "可选；设为 null 表示 CLI 无关共享凭据（#1554）；gateway 不可绑定单一 CLI" },
         settings_config: { type: "object", additionalProperties: true, description: "完整 CLI 配置（可含明文 API Key）；空字段或 [已保存密钥] 表示保留原值" },
         meta: { type: "object", additionalProperties: true },
+      },
+    },
+    responses: {
+      "400": {
+        description: "参数无效、统一网关缺少有效地址，或显式限定单一 CLI（CREDENTIAL_CLI_INCOMPATIBLE）",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      "409": {
+        description: "仍有未结束任务使用此凭据。affected_jobs 仅列出调用方可见的关联任务。",
+        content: { "application/json": { schema: {
+          type: "object", required: ["error", "error_code", "affected_jobs"],
+          properties: {
+            error: { type: "string" },
+            error_code: { type: "string", enum: ["CREDENTIAL_IN_USE_BY_RUNNING_JOBS"] },
+            affected_jobs: {
+              type: "array",
+              items: {
+                type: "object", required: ["id", "status"],
+                properties: {
+                  id: { type: "string", format: "uuid" },
+                  status: { type: "string", enum: ["pending", "claimed", "provisioning", "running", "waiting_human"] },
+                },
+              },
+            },
+          },
+        } } },
       },
     },
   },

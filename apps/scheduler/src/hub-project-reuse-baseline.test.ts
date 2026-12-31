@@ -23,9 +23,18 @@ const HUB_TOOLS = [
   "mark_job_done",
 ];
 
-function makeCatalog(entries: Array<{ kind: "memory" | "skill"; title: string }>) {
+function makeCatalog(visible: Array<{ kind: "memory" | "skill"; title: string }>) {
+  const entries = visible.map(entry => ({ ...entry, prompt_visible: true }));
   return { entries, hash: sha256(canonical(entries)) };
 }
+
+test("#2046 Hub 不统计受限条目和没有可见性标记的历史条目", () => {
+  const entries = [{ kind: "memory", prompt_visible: false }, { kind: "skill" }];
+  const counts = extractFrozenHubReuseCounts({ project_knowledge_catalog: { entries, hash: sha256(canonical(entries)) } },
+    [...HUB_TOOLS, "search_skills"], PROJECT_ID);
+  assert.equal(counts.projectMemoryCount, 0);
+  assert.equal(counts.projectSkillCount, 0);
+});
 
 function makeExternalCatalog(
   projectId: string,
@@ -169,12 +178,12 @@ test("#1790 loadHubProjectReuseBaselinePrompt 注入有界计数与先查后派�
   assert.match(prompt, /已确认 7 条/);
   assert.match(prompt, /已排除\/误报 4 条/);
   assert.match(prompt, /项目 Memory 2 条/);
-  assert.match(prompt, /授权共享资产候选 2 个（其中 1 个暂无结构化分类，含 1 个历史 Agent 产出资产）/);
+  assert.match(prompt, /授权共享资产候选 2 个。/);
   assert.match(prompt, /search_project_knowledge\(\{\}\)/);
   assert.match(prompt, /item_id→item_ref、version、hash→expected_hash/);
   assert.match(prompt, /graph_query\(\{kind:"findings", scope:"project"\}\)/);
   assert.match(prompt, /list_shared_assets\(\{\}\)/);
-  assert.match(prompt, /切勿先用 domains\/kinds\/platforms 精确过滤/);
+  assert.match(prompt, /默认按任务上下文与复用热度软排序/);
   assert.match(prompt, /不能替代当前目标版本的实测证据/);
   assert.match(prompt, /verify_finding \/ independent_review 盲审范围/);
   // 严格有界：绝不泄露知识标题、资产文件名或向 Hub 提示 request_shared_asset
@@ -216,8 +225,6 @@ test("#1790 空历史项目返回空串，未授权工具与隔离/篡改快照�
     externalSkillSourceCount: 0,
     externalSkillModuleCount: 0,
     sharedAssetCandidateCount: 0,
-    unclassifiedSharedAssetCount: 0,
-    unclassifiedAgentSharedAssetCount: 0,
   });
 
   const tamperedExternal = extractFrozenHubReuseCounts(
@@ -243,8 +250,6 @@ test("#1790 空历史项目返回空串，未授权工具与隔离/篡改快照�
       projectMemoryCount: 10,
       projectSkillCount: 2,
       sharedAssetCandidateCount: 20,
-      unclassifiedSharedAssetCount: 15,
-      unclassifiedAgentSharedAssetCount: 15,
     },
     ["graph_query"],
   );

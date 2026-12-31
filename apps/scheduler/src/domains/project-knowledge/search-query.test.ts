@@ -204,7 +204,7 @@ test("#1790 search_project_knowledge 支持省略 query 确定性分页浏览、
   const e2 = makeEntry("2", { title: "project-a pre-auth 敏感信息", keywords: ["pre-auth"], summary: "发现敏感信息端点" });
   const e3 = makeEntry("3", { title: "OpenHarmony 专用经验", keywords: ["sw:openharmony:16.0"], summary: "仅 16.0 适用" });
   const e4 = makeEntry("4", { title: "已撤销历史条目", keywords: ["web"], summary: "应被实时过滤" });
-  const entries = [e1, e2, e3, e4];
+  const entries = [{ ...e1, prompt_visible: true }, e2, e3, e4];
   const catalog = { entries, hash: sha256(canonical(entries)) };
 
   const db = mockSearchDb({
@@ -233,6 +233,7 @@ test("#1790 search_project_knowledge 支持省略 query 确定性分页浏览、
   const page1 = await invoke({ limit: 1 });
   assert.equal((page1.items as KnowledgeSearchCatalogEntry[]).length, 1);
   assert.equal((page1.items as KnowledgeSearchCatalogEntry[])[0]?.item_id, e1.item_id);
+  assert.doesNotMatch(JSON.stringify(page1.items), /prompt_visible/, "提示计数标记不属于 Agent 搜索结果");
   assert.equal(typeof page1.next_cursor, "string");
   assert.match(String(page1.note), /item_id→item_ref/);
   assert.match(String(page1.note), /expected_hash/);
@@ -303,7 +304,7 @@ test("#1790 freezeProjectKnowledgeCatalog 仅读取同项目非受限条目摘�
         grant_id: null,
         blob_uri: sharedAssetBlobUri(localHash),
         bytes: localBody.length,
-        skip_summary: false,
+        prompt_visible: true,
       },
       {
         // 即使假想返回行意外带有 blob_uri，JS 双重防线也必须拦截跨项目 grant 条目。
@@ -319,7 +320,7 @@ test("#1790 freezeProjectKnowledgeCatalog 仅读取同项目非受限条目摘�
         grant_id: "20000000-0000-4000-8000-000000000002",
         blob_uri: sharedAssetBlobUri(foreignHash),
         bytes: foreignBody.length,
-        skip_summary: false,
+        prompt_visible: true,
       },
       {
         // 同项目跨共享 hash 的受限 closeout 版本不得挂摘要，也不得单独触发 CAS 读取。
@@ -335,7 +336,7 @@ test("#1790 freezeProjectKnowledgeCatalog 仅读取同项目非受限条目摘�
         grant_id: null,
         blob_uri: sharedAssetBlobUri(restrictedHash),
         bytes: restrictedBody.length,
-        skip_summary: true,
+        prompt_visible: false,
       },
       {
         // 即使与本地普通条目共享同一内容 hash，跨项目授权条目也不得复用 summariesByHash。
@@ -351,7 +352,7 @@ test("#1790 freezeProjectKnowledgeCatalog 仅读取同项目非受限条目摘�
         grant_id: "20000000-0000-4000-8000-000000000004",
         blob_uri: null,
         bytes: 0,
-        skip_summary: true,
+        prompt_visible: true,
       },
     ];
   }) as unknown as KnowledgeDb;
@@ -359,6 +360,7 @@ test("#1790 freezeProjectKnowledgeCatalog 仅读取同项目非受限条目摘�
   try {
     const frozen = await freezeProjectKnowledgeCatalog(mockDb, PROJECT_ID);
     assert.equal(frozen.entries.length, 4);
+    assert.deepEqual(frozen.entries.map(entry => entry.prompt_visible), [true, true, false, true]);
     assert.equal(frozen.entries[0]?.summary, "本地项目可复用登录前边界摘要");
     assert.equal(frozen.entries[1]?.summary, undefined);
     assert.equal(frozen.entries[2]?.summary, undefined);

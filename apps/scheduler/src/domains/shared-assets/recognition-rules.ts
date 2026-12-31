@@ -10,7 +10,6 @@ const MAX_GZIP_PROBE_INPUT_BYTES = 16 * 1024;
 const TAR_HEADER_BYTES = 512;
 const RESERVED_MANIFEST_KEYS = [
   "openapi", "swagger", "profile", "schema", "path", "resourceLogs",
-  "expo", "$schema", "@context", "AWSTemplateFormatVersion", "apiVersion", "start_url", "display",
 ] as const;
 const RESULT_COLLECTION_KEYS = [
   "results", "findings", "cases", "tests", "checks", "records", "items", "entries", "samples", "events",
@@ -18,7 +17,14 @@ const RESULT_COLLECTION_KEYS = [
 const RESULT_COUNTER_KEYS = ["total", "passed", "failed", "errors", "skipped", "count"] as const;
 
 export function unknownAsset(): AssetObservations {
-  return { format: "unknown", evidence: "unknown", domains: [], kinds: [], platforms: [] };
+  return {
+    format: "unknown",
+    evidence: "unknown",
+    kinds: [],
+    platforms: [],
+    inferred_domain_tags: [],
+    inferred_role: null,
+  };
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -29,39 +35,6 @@ function nonempty(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-// 只认清单明示的目标。不从默认值、关联应用、运行环境或文件名补全其他平台。
-function expoTargets(value: unknown): AssetObservations | undefined {
-  if (!object(value) || !nonempty(value.name) || !nonempty(value.slug) || !/^[\w-]+$/.test(value.slug)) return;
-  const targets = value.platforms;
-  if (!Array.isArray(targets) || !targets.length || new Set(targets).size !== targets.length ||
-      !targets.every((item) => item === "web" || item === "android" || item === "ios")) return;
-  const result: AssetObservations = { ...unknownAsset(), format: "json", evidence: "expo_config", kinds: ["config"] };
-  if (targets.includes("web")) result.domains.push("web");
-  if (targets.includes("android")) result.platforms.push("android");
-  if (targets.includes("ios")) result.platforms.push("ios");
-  if (result.platforms.length) result.domains.push("mobile");
-  return result;
-}
-
-const desktopBundles = new Map<string, "windows" | "macos" | "linux">([
-  ["msi", "windows"], ["nsis", "windows"], ["app", "macos"], ["dmg", "macos"],
-  ["deb", "linux"], ["rpm", "linux"], ["appimage", "linux"], ["pacman", "linux"],
-]);
-
-function desktopTargets(value: Record<string, unknown>): AssetObservations | undefined {
-  if (typeof value.$schema !== "string" || !/^https:\/\/schema\.tauri\.app\/config\/2(?:\.\d+\.\d+)?$/.test(value.$schema) ||
-      !nonempty(value.identifier) || value.identifier === "com.tauri.dev" ||
-      !/^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/.test(value.identifier) ||
-      !object(value.app) || !Array.isArray(value.app.windows) ||
-      !value.app.windows.some((item) => object(item) && nonempty(item.title) && item.create !== false) ||
-      !object(value.bundle) || value.bundle.active !== true) return;
-  const targets = value.bundle.targets;
-  if (!Array.isArray(targets) || !targets.length || !targets.every((item) => desktopBundles.has(item))) return;
-  const platforms = [...new Set(targets.map((item) => desktopBundles.get(item)!))];
-  return { format: "json", evidence: "tauri_config", kinds: ["config"], domains: ["desktop"], platforms };
-}
-
-// 只识别带完整内联记录的表格，绝不跟随数据地址。日志必须逐组、逐条满足同一结构。
 function inlineTable(value: Record<string, unknown>) {
   if (value.profile !== "tabular-data-resource" || !nonempty(value.name) || "path" in value ||
       !object(value.schema) || !Array.isArray(value.schema.fields) || !value.schema.fields.length ||
@@ -122,35 +95,17 @@ function inspectMapping(value: unknown, format: "json" | "yaml"): AssetObservati
   const matches: AssetObservations[] = [];
   if (((typeof value.openapi === "string" && /^3\.\d+\.\d+$/.test(value.openapi)) || value.swagger === "2.0") &&
       object(value.info) && nonempty(value.info.title) && nonempty(value.info.version) && object(value.paths)) {
-    matches.push({ ...result, evidence: "openapi", kinds: ["api"] });
-  }
-  if (format === "json" && (nonempty(value.name) || nonempty(value.short_name)) && nonempty(value.start_url) &&
-      /^(?:\/|\.\/|https?:\/\/)/.test(value.start_url) && typeof value.display === "string" &&
-      ["fullscreen", "standalone", "minimal-ui", "browser"].includes(value.display)) {
-    matches.push({ ...result, evidence: "web_manifest", kinds: ["config"], domains: ["web"] });
-  }
-  const ctx = value["@context"];
-  const contexts = Array.isArray(ctx) ? ctx : [ctx];
-  if (format === "json" && contexts.some((c) => c === "https://www.w3.org/2019/wot/td/v1" || c === "https://www.w3.org/2022/wot/td/v1.1") &&
-      nonempty(value.title) && (object(value.properties) || object(value.actions) || object(value.events))) {
-    matches.push({ ...result, evidence: "thing_description", kinds: ["config"], domains: ["iot"] });
-  }
-  if (value.AWSTemplateFormatVersion === "2010-09-09" && object(value.Resources) &&
-      Object.values(value.Resources).some((r) => object(r) && nonempty(r.Type) && r.Type.startsWith("AWS::"))) {
-    matches.push({ ...result, evidence: "cloud_template", kinds: ["config"], domains: ["cloud"] });
-  }
-  if (value.apiVersion === "v1" && value.kind === "Service" && object(value.metadata) && nonempty(value.metadata.name) &&
-      object(value.spec) && Array.isArray(value.spec.ports) && value.spec.ports.some((p) => object(p) && typeof p.port === "number" &&
-        Number.isInteger(p.port) && p.port >= 1 && p.port <= 65535)) {
-    matches.push({ ...result, evidence: "service", kinds: ["config"], domains: ["server"] });
+    matches.push({
+      ...result,
+      evidence: "openapi",
+      kinds: ["api"],
+      inferred_domain_tags: ["api"],
+      inferred_role: "spec",
+    });
   }
   if (format === "json") {
-    const expo = expoTargets(value.expo);
-    const desktop = desktopTargets(value);
-    if (expo) matches.push(expo);
-    if (desktop) matches.push(desktop);
     if (inlineTable(value)) matches.push({ ...result, evidence: "tabular_data", kinds: ["dataset"] });
-    if (sarifReport(value)) matches.push({ ...result, evidence: "sarif_report", kinds: ["dataset"] });
+    if (sarifReport(value)) matches.push({ ...result, evidence: "sarif_report", kinds: ["dataset"], inferred_role: "evidence" });
     if (logGroups(value.resourceLogs)) matches.push({ ...result, evidence: "otlp_logs", kinds: ["log"] });
   }
   if (matches.length > 1) return { ...result, evidence: "conflict" };
@@ -166,7 +121,6 @@ async function inspectJson(text: string, bare: AssetObservations): Promise<Asset
   try { value = JSON.parse(text); } catch { return bare; }
   const json: AssetObservations = { ...bare, format: "json" };
   if (!object(value) && !Array.isArray(value)) return json;
-  // JSON.parse 会覆盖前面出现的同名字段。复用清单解析器检查原文，包括转义后同名的键。
   const { parseDocument } = await import("yaml");
   try {
     const doc = parseDocument(text, { schema: "json", uniqueKeys: true, merge: false, prettyErrors: false });
@@ -179,7 +133,6 @@ async function inspectJson(text: string, bare: AssetObservations): Promise<Asset
   return inspectMapping(value, "json");
 }
 
-// YAML 只接受单份可识别的清单。重复键、别名、未知标签与多文档均不参与判断。
 async function inspectYaml(text: string): Promise<AssetObservations | undefined> {
   const { parseDocument } = await import("yaml");
   try {
@@ -188,7 +141,6 @@ async function inspectYaml(text: string): Promise<AssetObservations | undefined>
     const mapping = doc.toJS({ maxAliasCount: 0 });
     if (object(mapping)) return inspectMapping(mapping, "yaml");
   } catch {
-    // 整份文本可能是包含 YAML 示例的说明，交给后续文本规则判断。
     return;
   }
 }
@@ -207,7 +159,6 @@ function isValidTarHeader(block: Buffer): boolean {
   return sum === expected;
 }
 
-// 仅做有界头部解压探测（最多读入 16 KiB、最多输出 512 B 核验 tar 头），不展开条目或递归解压。
 async function inspectGzip(bytes: Buffer): Promise<AssetObservations | undefined> {
   if (bytes.length < 10 || bytes[0] !== 0x1f || bytes[1] !== 0x8b || bytes[2] !== 0x08 || (bytes[3]! & 0xe0) !== 0) {
     return;
@@ -259,7 +210,38 @@ function isValidZipLocalHeader(bytes: Buffer): boolean {
   return !bytes.subarray(30, 30 + nameLen).includes(0);
 }
 
-// 仅对完整、小型、非分卷的 ZIP 检查目录。不给解析器传入超限目录，不提取条目或递归检查。
+function inspectBinaryMagic(bytes: Buffer): AssetObservations | undefined {
+  // ELF 可执行文件或共享库（\x7fELF）
+  if (bytes.length >= 4 && bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46) {
+    return {
+      ...unknownAsset(),
+      format: "binary",
+      evidence: "elf_binary",
+      kinds: ["package"],
+      platforms: ["linux"],
+      inferred_domain_tags: ["binary", "linux"],
+      inferred_role: "target",
+    };
+  }
+  // SquashFS 固件镜像（小端 hsqs 或大端 sqsh）
+  if (bytes.length >= 4) {
+    const magic = bytes.subarray(0, 4).toString("latin1");
+    if (magic === "hsqs" || magic === "sqsh") {
+      return {
+        ...unknownAsset(),
+        format: "binary",
+        evidence: "squashfs_firmware",
+        kinds: ["firmware"],
+        platforms: ["linux"],
+        inferred_domain_tags: ["iot", "firmware"],
+        inferred_role: "target",
+      };
+    }
+  }
+  return undefined;
+}
+
+// 仅对完整、小型、非分卷的 ZIP 检查强特征文件头（APK / IPA / HAP）。不提取条目或递归解压。
 async function inspectArchive(bytes: Buffer): Promise<AssetObservations> {
   const result: AssetObservations = { ...unknownAsset(), format: "zip", evidence: "archive" };
   const end = bytes.length - 22;
@@ -267,7 +249,6 @@ async function inspectArchive(bytes: Buffer): Promise<AssetObservations> {
       bytes.readUInt16LE(end + 20) !== 0 || bytes.readUInt32LE(end + 12) + bytes.readUInt32LE(end + 16) !== end) return result;
   const entries = bytes.readUInt16LE(end + 10);
   if (!entries || entries > MAX_ARCHIVE_ENTRIES || bytes.readUInt16LE(end + 8) !== entries) return result;
-  // 对照实际目录签名数量，不能只信文件尾声明的条目数。
   let count = 0;
   for (let pos = bytes.indexOf("PK\x01\x02"); pos !== -1; pos = bytes.indexOf("PK\x01\x02", pos + 4)) {
     if (++count > entries) return result;
@@ -281,33 +262,45 @@ async function inspectArchive(bytes: Buffer): Promise<AssetObservations> {
     const android = names.has("AndroidManifest.xml") && names.has("classes.dex") && names.has("resources.arsc");
     const ios = [...names].some((n) => {
       const app = /^Payload\/([^/]+)\.app\/Info\.plist$/.exec(n);
-      return app && names.has(n.slice(0, -"Info.plist".length) + app[1]);
+      return Boolean(app && names.has(n.slice(0, -"Info.plist".length) + app[1]));
     });
-    if (android && ios) return { ...result, evidence: "conflict" };
-    if (!android && !ios) return result;
-    return { ...result, kinds: ["package"], domains: ["mobile"], platforms: [android ? "android" : "ios"],
-      evidence: android ? "android_package" : "ios_package" };
+    const harmony = names.has("pack.info") && (names.has("module.json") || names.has("config.json"));
+    const hits = [android, ios, harmony].filter(Boolean).length;
+    if (hits > 1) return { ...result, evidence: "conflict" };
+    if (android) {
+      return {
+        ...result,
+        evidence: "android_package",
+        kinds: ["package"],
+        platforms: ["android"],
+        inferred_domain_tags: ["mobile", "android"],
+        inferred_role: "target",
+      };
+    }
+    if (ios) {
+      return {
+        ...result,
+        evidence: "ios_package",
+        kinds: ["package"],
+        platforms: ["ios"],
+        inferred_domain_tags: ["mobile", "ios"],
+        inferred_role: "target",
+      };
+    }
+    if (harmony) {
+      return {
+        ...result,
+        evidence: "harmony_package",
+        kinds: ["package"],
+        platforms: ["harmony"],
+        inferred_domain_tags: ["mobile", "harmony"],
+        inferred_role: "target",
+      };
+    }
+    return result;
   } catch {
     return result;
   }
-}
-
-// 桌面入口只能取主组的字段，附加动作中的名称和启动项不属于主入口。
-function desktopEntry(text: string) {
-  const [header, ...lines] = text.split(/\r?\n/);
-  if (header !== "[Desktop Entry]") return false;
-  const main = new Map<string, string>();
-  let inMain = true;
-  for (const line of lines) {
-    if (line === "[Desktop Entry]") return false;
-    if (line.startsWith("[")) inMain = false;
-    if (!inMain || !line.trim() || line.startsWith("#")) continue;
-    const split = line.indexOf("=");
-    const key = line.slice(0, split).trim();
-    if (split <= 0 || !key || main.has(key)) return false;
-    main.set(key, line.slice(split + 1).trim());
-  }
-  return main.get("Type") === "Application" && !!main.get("Name") && !!main.get("Exec");
 }
 
 async function delimitedTable(input: string, minRows = 2) {
@@ -318,13 +311,12 @@ async function delimitedTable(input: string, minRows = 2) {
   if (!header.includes(delimiter)) return false;
   const { parse } = await import("csv-parse/sync");
   try {
-    // 完整解析带引号和换行的单元格。表头不重复，至少两条等宽记录，并有一列都是数值。
     const [fields, ...rows] = parse(input, { delimiter });
     if (!fields || fields.length < 2 || rows.length < minRows) return false;
-    const names = fields.map(field => field.trim().toLowerCase());
-    if (!names.every(name => /\p{L}/u.test(name) && !/[\r\n\t]/.test(name)) || new Set(names).size !== names.length) return false;
-    return rows.every(row => row.every(nonempty)) &&
-      fields.some((_, i) => rows.every(row => /^[+-]?\d+(?:\.\d+)?$/.test(row[i].trim())));
+    const names = fields.map((field: string) => field.trim().toLowerCase());
+    if (!names.every((name: string) => /\p{L}/u.test(name) && !/[\r\n\t]/.test(name)) || new Set(names).size !== names.length) return false;
+    return rows.every((row: string[]) => row.every(nonempty)) &&
+      fields.some((_: string, i: number) => rows.every((row: string[]) => /^[+-]?\d+(?:\.\d+)?$/.test(row[i]!.trim())));
   } catch {
     return false;
   }
@@ -345,7 +337,7 @@ function validCalendarDate(date: string): boolean {
 function timestampedLog(text: string, minLines = 1) {
   const lines = text.split(/\r?\n/);
   if (lines.length < minLines) return false;
-  return lines.every(line => {
+  return lines.every((line) => {
     const match = TIMESTAMPED_LOG_RE.exec(line);
     const date = match?.[1] ?? match?.[2];
     return Boolean(date && validCalendarDate(date));
@@ -366,9 +358,9 @@ function isStructuredLogRecord(value: Record<string, unknown>): boolean {
 }
 
 async function inspectJsonLines(text: string, bare: AssetObservations, minLines = 2): Promise<AssetObservations | undefined> {
-  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (lines.length < minLines) return;
-  if (!lines.every(line => line.startsWith("{") && line.endsWith("}"))) return;
+  if (!lines.every((line) => line.startsWith("{") && line.endsWith("}"))) return;
   const parsed: Record<string, unknown>[] = [];
   for (const line of lines) {
     let item: unknown;
@@ -427,7 +419,6 @@ function stripLeadingHashComments(text: string): string {
   }
 }
 
-// 过滤夹杂正文说明的文档片段：无缩进顶层行不得出现纯自然语言叙述句（如“下一节介绍数组。”）。
 function hasTopLevelProseLine(text: string, commentStyle: "slash" | "hash"): boolean {
   const lines = text.split(/\r?\n/);
   let inBlockComment = false;
@@ -458,7 +449,6 @@ function hasTopLevelProseLine(text: string, commentStyle: "slash" | "hash"): boo
       }
       if (trimmed.startsWith("#")) continue;
     }
-    // 缩进行属于代码块内部，仅对顶层无缩进行判定是否混入自然语言段落。
     if (/^[ \t]/.test(raw)) continue;
     if (/[。！？]$/.test(trimmed) && !/[=(){};:]/.test(trimmed)) return true;
     if (!/[=(){}[\];:<>,.+*/"'`@#\\|&-]|^(?:import|export|from|def|async|class|return|else|try|finally|pass|break|continue|package|mod|pub|use|fn|struct|enum|interface|type|const|let|var)\b/.test(trimmed)) {
@@ -515,7 +505,6 @@ function looksLikeCSource(text: string, minLines = 2): boolean {
 }
 
 function looksLikeSource(text: string, minLines = 1): boolean {
-  // 1. JS / TS / MJS / CJS
   let jsBody = stripLeadingSlashComments(text);
   jsBody = jsBody.replace(/^["']use strict["'];?[ \t]*(?:\r?\n|$)/, "").trimStart();
   if (jsBody && !jsBody.startsWith("```")) {
@@ -541,7 +530,6 @@ function looksLikeSource(text: string, minLines = 1): boolean {
     }
   }
 
-  // 2. Python
   const pyBody = stripLeadingHashComments(text);
   if (pyBody && !pyBody.startsWith("```")) {
     if (minLines === 1 && /^(?:async )?def +[a-zA-Z_]\w*\([^\n)]*\):[ \t]*\r?\n[ \t]+\S/.test(pyBody)) {
@@ -559,7 +547,6 @@ function looksLikeSource(text: string, minLines = 1): boolean {
     }
   }
 
-  // 3. Go / Rust
   const slashBody = stripLeadingSlashComments(text);
   if (slashBody && !slashBody.startsWith("```")) {
     if (/^package[ \t]+[a-z_]\w*[ \t]*\r?\n/.test(slashBody) &&
@@ -606,7 +593,6 @@ function decodeUtf8Prefix(bytes: Buffer): string | undefined {
   }
 }
 
-// 不接受解析器自动补出的根、正文或结束标签。解析过程不执行脚本，也不加载引用。
 async function htmlPage(text: string) {
   const { parse } = await import("parse5");
   let invalid = false;
@@ -622,87 +608,13 @@ async function htmlPage(text: string) {
   if (!body?.sourceCodeLocation?.endTag || text.slice(body.sourceCodeLocation.endTag.endOffset, html.sourceCodeLocation.endTag.startOffset).trim()) {
     return false;
   }
-  return !!title?.sourceCodeLocation?.endTag && title.childNodes.some(node => "value" in node && nonempty(node.value)) &&
-    body.childNodes.some(node => "tagName" in node || ("value" in node && nonempty(node.value)));
-}
-
-async function androidManifest(text: string) {
-  if (text.includes("<!DOCTYPE") || text.includes("<!ENTITY")) return false;
-  const { SaxesParser } = await import("saxes");
-  const xml = new SaxesParser({ xmlns: true });
-  let depth = 0, manifest = false, apps = 0;
-  xml.on("opentag", tag => {
-    depth++;
-    if (depth === 1) manifest = tag.name === "manifest" && !tag.uri && tag.ns.android === "http://schemas.android.com/apk/res/android";
-    if (depth === 2 && tag.name === "application" && !tag.uri) apps++;
-  });
-  xml.on("closetag", () => { depth--; });
-  try {
-    xml.write(text).close();
-    return manifest && apps === 1;
-  } catch {
-    return false;
-  }
-}
-
-// 仅读取完整 XML 属性列表中的直属声明。标准文档头只作字符串比对，不加载 DTD。
-async function applicationPlist(text: string): Promise<AssetObservations["evidence"]> {
-  const { SaxesParser } = await import("saxes");
-  const xml = new SaxesParser({ xmlns: true });
-  const values = new Set(["dict", "array", "string", "integer", "real", "date", "data", "true", "false"]);
-  const stack: { name: string; text: string; keys?: Set<string>; key?: string }[] = [];
-  let valid = true, hasDictionary = false, application = false, incompatible = false, macPlatform = false;
-  xml.on("xmldecl", ({ encoding }) => { valid &&= !encoding || /^utf-?8$/i.test(encoding); });
-  xml.on("doctype", header => {
-    valid &&= /^\s*plist\s+PUBLIC\s+"-\/\/Apple(?: Computer)?\/\/DTD PLIST 1\.0\/\/EN"\s+"http:\/\/www\.apple\.com\/DTDs\/PropertyList-1\.0\.dtd"\s*$/.test(header);
-  });
-  xml.on("opentag", ({ name, uri, attributes }) => {
-    const parent = stack.at(-1);
-    if (uri || Object.keys(attributes).some(key => parent !== undefined || key !== "version" || attributes[key].value !== "1.0")) valid = false;
-    if (!parent) valid &&= name === "plist";
-    else if (parent.name === "plist") {
-      valid &&= !hasDictionary && name === "dict";
-      hasDictionary = true;
-    } else if (parent.name === "dict" && parent.key === undefined) valid &&= name === "key";
-    else valid &&= (parent.name === "dict" || parent.name === "array") && values.has(name);
-    stack.push({ name, text: "", keys: name === "dict" ? new Set() : undefined });
-  });
-  const append = (part: string) => {
-    const item = stack.at(-1);
-    if (item) item.text += part;
-  };
-  xml.on("text", append);
-  xml.on("cdata", append);
-  xml.on("closetag", () => {
-    const item = stack.pop()!;
-    const parent = stack.at(-1);
-    if (item.key !== undefined || (["plist", "dict", "array", "true", "false"].includes(item.name) && item.text.trim())) valid = false;
-    // 根字典只接受直接配对的值。若声明支持的平台，数组里的每一项也必须一致。
-    if (stack.length === 3 && stack[1].key === "CFBundleSupportedPlatforms") {
-      macPlatform = item.name === "string" && item.text === "MacOSX";
-      incompatible ||= !macPlatform;
-    }
-    if (!parent?.keys) return;
-    if (item.name === "key") {
-      if (!item.text || parent.keys.has(item.text)) valid = false;
-      parent.keys.add(item.text);
-      parent.key = item.text;
-      return;
-    }
-    if (stack.length === 2) {
-      if (parent.key === "NSPrincipalClass") application = item.name === "string" && item.text === "NSApplication";
-      if (parent.key === "CFBundlePackageType") valid &&= item.name === "string" && item.text === "APPL";
-      if (parent.key === "LSRequiresIPhoneOS") incompatible ||= item.name !== "false";
-      if (parent.key === "CFBundleSupportedPlatforms") incompatible ||= item.name !== "array" || !macPlatform;
-    }
-    parent.key = undefined;
-  });
-  try { xml.write(text).close(); } catch { return "unknown"; }
-  if (!valid || !application) return "unknown";
-  return incompatible ? "conflict" : "macos_app_plist";
+  return !!title?.sourceCodeLocation?.endTag && title.childNodes.some((node) => "value" in node && nonempty(node.value)) &&
+    body.childNodes.some((node) => "tagName" in node || ("value" in node && nonempty(node.value)));
 }
 
 async function inspectTruncatedPrefix(bytes: Buffer): Promise<AssetObservations> {
+  const magic = inspectBinaryMagic(bytes);
+  if (magic) return magic;
   const limited: AssetObservations = { ...unknownAsset(), evidence: "limit" };
   if (bytes.length >= 4 && bytes.readUInt32LE(0) === 0x04034b50) {
     return isValidZipLocalHeader(bytes) ? { ...unknownAsset(), format: "zip", evidence: "archive" } : limited;
@@ -742,6 +654,8 @@ async function inspectTruncatedPrefix(bytes: Buffer): Promise<AssetObservations>
 
 async function inspectContents(bytes: Buffer, maxTextBytes: number, truncated = false): Promise<AssetObservations> {
   if (truncated) return inspectTruncatedPrefix(bytes);
+  const magic = inspectBinaryMagic(bytes);
+  if (magic) return magic;
   if (bytes.length >= 4 && bytes.readUInt32LE(0) === 0x04034b50) return inspectArchive(bytes);
   const gzip = await inspectGzip(bytes);
   if (gzip) return gzip;
@@ -749,7 +663,7 @@ async function inspectContents(bytes: Buffer, maxTextBytes: number, truncated = 
     return { ...unknownAsset(), format: "tar", evidence: "tar_archive" };
   }
   if (bytes.subarray(0, 5).toString("latin1") === "%PDF-" && bytes.subarray(-1024).includes("%%EOF")) {
-    return { ...unknownAsset(), format: "pdf", kinds: ["document"], evidence: "pdf" };
+    return { ...unknownAsset(), format: "pdf", kinds: ["document"], evidence: "pdf", inferred_role: "spec" };
   }
   if (bytes.length > maxTextBytes) return { ...unknownAsset(), evidence: "limit" };
   const binary: AssetObservations = { ...unknownAsset(), format: "binary" };
@@ -760,9 +674,6 @@ async function inspectContents(bytes: Buffer, maxTextBytes: number, truncated = 
   const text = input.trim();
   const bare: AssetObservations = { ...unknownAsset(), format: "text" };
   if (text.startsWith("{") || text.startsWith("[")) {
-    if (text.startsWith("[Desktop Entry]") && desktopEntry(text)) {
-      return { ...bare, evidence: "desktop_entry", domains: ["desktop"], kinds: ["config"] };
-    }
     const json = await inspectJson(text, bare);
     if (json.format === "json") return json;
     if (text.startsWith("{")) {
@@ -774,23 +685,15 @@ async function inspectContents(bytes: Buffer, maxTextBytes: number, truncated = 
     }
     return bare;
   }
-  if (/^(?:openapi|swagger|AWSTemplateFormatVersion|apiVersion):(?:\s|$)/m.test(text)) {
+  if (/^(?:openapi|swagger):(?:\s|$)/m.test(text)) {
     const yaml = await inspectYaml(text);
     if (yaml) return yaml;
   }
   if (/^<!doctype\s+html\s*>/i.test(text)) {
-    return await htmlPage(text) ? { ...bare, evidence: "html_page", domains: ["web"], kinds: ["source"] } : bare;
+    return await htmlPage(text)
+      ? { ...bare, evidence: "html_page", kinds: ["source"], inferred_domain_tags: ["web"] }
+      : bare;
   }
-  if (/^(?:<\?xml[^>]*>\s*)?<manifest\s/.test(text) && await androidManifest(text)) {
-    return { ...bare, evidence: "android_manifest", kinds: ["config"], platforms: ["android"], domains: ["mobile"] };
-  }
-  if (text.startsWith("<") && /<plist(?:\s|>)/.test(text)) {
-    const evidence = await applicationPlist(text);
-    return evidence === "macos_app_plist"
-      ? { ...bare, evidence, domains: ["desktop"], platforms: ["macos"], kinds: ["config"] }
-      : { ...bare, evidence };
-  }
-  // 说明书和教程常在正文中引用函数。仅当整份文本满足源码头部声明且无顶层散文行时判定为 source，避免 `# 注释` 开头的 Python 被误判为 Markdown。
   if (looksLikeShebangScript(text) || looksLikeCSource(text) || looksLikeSource(text)) {
     return { ...bare, evidence: "source", kinds: ["source"] };
   }

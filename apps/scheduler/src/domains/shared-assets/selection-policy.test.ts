@@ -227,83 +227,57 @@ test("shared_asset_inputs: 校验值不匹配返回可修正错误，修正后�
   assert.equal(repaired.accepted[0]?.version_id, "ver-api-1");
 });
 
-// ---------- 2. 查询筛选与 unclassified 互斥校验 + match=suggested 边界 ----------
+// ---------- 2. 单轨查询筛选校验 ----------
 
-test("查询筛选: 同维度指定值与 unclassified 同传时拒绝并给出可修正反馈，修正后仅匹配有效集合为空的条目", () => {
-  // 拒绝：domains 与 unclassified=domains 互斥
+test("查询筛选: 非法 kinds/platforms 返回可修正错误，合法单轨筛选直接命中", () => {
   const invalid = validateAndNormalizeQueryFilter({
-    domains: ["web"],
-    unclassified: ["domains"],
+    kinds: ["unknown_kind"],
+    platforms: ["symbian"],
   });
   assert.equal(invalid.ok, false);
-  assert.equal(invalid.errors[0]?.code, "unclassified_facet_conflict");
-  assert.equal(invalid.errors[0]?.field, "domains");
+  assert.equal(invalid.errors[0]?.code, "invalid_filter_value");
 
-  // 拒绝：match=suggested 未提供具体分类值
-  const badSuggested = validateAndNormalizeQueryFilter({
-    query: "orders",
-    unclassified: ["domains"],
-    match: "suggested",
-  });
-  assert.equal(badSuggested.ok, false);
-  assert.equal(badSuggested.errors[0]?.code, "suggested_match_requires_facet_value");
-
-  // 修正后执行查询：即使存在 suggestions.domains=["mobile"]，有效 domains 为空仍属于 unclassified=domains
   const frozen = freezeJobSelection({
     scope: BASE_SCOPE,
     catalog_assets: [
       makeAsset({
-        version_id: "ver-unknown-domain-with-sug",
+        version_id: "ver-api-auto",
         key: "orders.openapi.json",
-        classification: {
-          domains: [],
-          kinds: ["api"],
-          platforms: [],
-          suggestions: { domains: ["mobile"] },
-        },
+        classification: { kinds: ["api"], platforms: [], source: "auto" },
       }),
       makeAsset({
-        version_id: "ver-confirmed-mobile",
+        version_id: "ver-mobile-manual",
         key: "mobile-guide.md",
-        classification: { domains: ["mobile"], kinds: ["document"], platforms: ["android"] },
+        classification: { kinds: ["document"], platforms: ["android"], source: "manual" },
       }),
     ],
   });
 
-  const unclassifiedResult = queryFrozenSelection(frozen, {
-    filter: { kinds: ["api"], unclassified: ["domains"] },
-  });
-  assert.equal(unclassifiedResult.ok, true);
-  assert.deepEqual(
-    unclassifiedResult.items.map((i) => i.version_id),
-    ["ver-unknown-domain-with-sug"],
-  );
+  const apiOnly = queryFrozenSelection(frozen, { filter: { kinds: ["api"] } });
+  assert.equal(apiOnly.ok, true);
+  assert.equal(apiOnly.counts.total, 1);
+  assert.deepEqual(apiOnly.items.map((i) => i.version_id), ["ver-api-auto"]);
 
-  // 精确筛选 mobile 不混入仅有建议的条目；suggested 仅返回靠建议成立且与 exact 互斥的条目
-  const exactMobile = queryFrozenSelection(frozen, { filter: { domains: ["mobile"], match: "exact" } });
-  assert.equal(exactMobile.ok, true);
-  assert.deepEqual(exactMobile.items.map((i) => i.version_id), ["ver-confirmed-mobile"]);
-  assert.equal(exactMobile.counts.exact, 1);
-  assert.equal(exactMobile.counts.suggested, 1);
-
-  const suggestedMobile = queryFrozenSelection(frozen, { filter: { domains: ["mobile"], match: "suggested" } });
-  assert.equal(suggestedMobile.ok, true);
-  assert.deepEqual(suggestedMobile.items.map((i) => i.version_id), ["ver-unknown-domain-with-sug"]);
+  const androidOnly = queryFrozenSelection(frozen, { filter: { platforms: ["android"] } });
+  assert.equal(androidOnly.ok, true);
+  assert.deepEqual(androidOnly.items.map((i) => i.version_id), ["ver-mobile-manual"]);
 });
 
 // ---------- 3. prefer 偏好归一化与中文别名映射 ----------
 
 test("prefer 归一化: 支持中文别名且顺序无关，超长关键词与未受控值返回可修正错误", () => {
   const normA = normalizePreferences({
-    domains: ["网页"],
     platforms: ["安卓", "苹果"],
     kinds: ["接口定义"],
+    roles: ["spec"],
+    tags: ["web"],
     keywords: ["订单", "iOS", "安卓"],
   });
   assert.equal(normA.ok, true);
-  assert.deepEqual(normA.preferences.domains, ["web"]);
   assert.deepEqual(normA.preferences.platforms, ["android", "ios"]);
   assert.deepEqual(normA.preferences.kinds, ["api"]);
+  assert.deepEqual(normA.preferences.roles, ["spec"]);
+  assert.deepEqual(normA.preferences.tags, ["web"]);
   assert.equal(normA.preferences.has_preferences, true);
 
   // 顺序无关合并：["android", "安卓"] 与 ["安卓", "android"] 产出同一词项，不重复加分
@@ -340,17 +314,18 @@ test("中文别名排序: 仅服务检索排序，不扩权、不编造置信分
       makeAsset({
         version_id: "ver-ios",
         key: "z-ios-sdk.md",
-        classification: { domains: ["mobile"], kinds: ["document"], platforms: ["ios"] },
+        classification: { kinds: ["document"], platforms: ["ios"], source: "auto" },
       }),
       makeAsset({
         version_id: "ver-android",
         key: "m-android-sdk.md",
-        classification: { domains: ["mobile"], kinds: ["document"], platforms: ["android"] },
+        classification: { kinds: ["document"], platforms: ["android"], source: "auto" },
       }),
       makeAsset({
         version_id: "ver-web",
         key: "a-web-portal.md",
-        classification: { domains: ["web"], kinds: ["document"], platforms: [] },
+        domain_tags: ["web"],
+        classification: { kinds: ["document"], platforms: [], source: "auto" },
       }),
       // 越权平台资产即使完全命中「安卓」，也严禁被别名放行
       makeAsset({
@@ -358,7 +333,7 @@ test("中文别名排序: 仅服务检索排序，不扩权、不编造置信分
         scope: "platform",
         project_id: null,
         key: "android-platform-secret.md",
-        classification: { domains: ["mobile"], kinds: ["document"], platforms: ["android"] },
+        classification: { kinds: ["document"], platforms: ["android"], source: "auto" },
       }),
     ],
   });
@@ -376,67 +351,72 @@ test("中文别名排序: 仅服务检索排序，不扩权、不编造置信分
   assert.equal(iosQuery.ok, true);
   assert.equal(iosQuery.items[0]?.version_id, "ver-ios");
 
-  const webQuery = queryFrozenSelection(frozen, { prefer: { domains: ["网页"] } });
+  const webQuery = queryFrozenSelection(frozen, { prefer: { tags: ["web"] } });
   assert.equal(webQuery.ok, true);
   assert.equal(webQuery.items[0]?.version_id, "ver-web");
 });
 
-// ---------- 4. 第 5.4 节 5 级确定性相关性排序（含多领域不重复加分与显式最新排序） ----------
+// ---------- 4. 单轨上下文 + 热度确定性软排序 ----------
 
-test("第 5.4 节 5 级排序: ① 必需/明确关联置顶 > ② 类型 > ③ 平台优先于领域且未知优于不匹配、多领域不重复加分 > ④ 关键词与低可靠建议 > ⑤ 稳定破平", () => {
+test("软排序: ① 必需/明确关联置顶 > ② 类型 > ③ 平台/角色/开放标签且未知优于不匹配 > ④ 关键词 > ⑤ 复用热度 > ⑥ 时间与路径破平", () => {
   const candidates: FrozenCandidateAsset[] = [
     makeAsset({
       version_id: "ver-required",
       key: "z-required.bin",
-      classification: { domains: ["desktop"], kinds: ["firmware"], platforms: ["windows"] },
+      classification: { kinds: ["firmware"], platforms: ["windows"], source: "auto" },
     }),
     makeAsset({
       version_id: "ver-explicit",
       key: "z-explicit.bin",
-      classification: { domains: ["desktop"], kinds: ["firmware"], platforms: ["windows"] },
+      classification: { kinds: ["firmware"], platforms: ["windows"], source: "auto" },
     }),
     makeAsset({
-      version_id: "ver-kind-platform-domain",
+      version_id: "ver-kind-platform-tag",
       key: "d-api.json",
-      classification: { domains: ["mobile"], kinds: ["api"], platforms: ["android"] },
+      domain_tags: ["mobile"],
+      classification: { kinds: ["api"], platforms: ["android"], source: "auto" },
     }),
     makeAsset({
-      version_id: "ver-kind-platform-unknown-domain",
+      version_id: "ver-kind-platform-unknown-tag",
       key: "e-api.json",
-      classification: { domains: [], kinds: ["api"], platforms: ["android"] },
+      classification: { kinds: ["api"], platforms: ["android"], source: "auto" },
     }),
     makeAsset({
-      version_id: "ver-kind-unknown-platform-mobile-domain",
+      version_id: "ver-kind-unknown-platform-mobile-tag",
       key: "b-api.json",
-      classification: { domains: ["mobile"], kinds: ["api"], platforms: [] },
+      domain_tags: ["mobile"],
+      classification: { kinds: ["api"], platforms: [], source: "auto" },
     }),
     makeAsset({
-      version_id: "ver-kind-mismatched-platform-mobile-domain",
+      version_id: "ver-kind-mismatched-platform-mobile-tag",
       key: "a-api.json",
-      classification: { domains: ["mobile"], kinds: ["api"], platforms: ["ios"] },
+      domain_tags: ["mobile"],
+      classification: { kinds: ["api"], platforms: ["ios"], source: "auto" },
+    }),
+    makeAsset({
+      version_id: "ver-unknown-kind-hot",
+      key: "notes-hot.txt",
+      reuse_heat: 10,
+      classification: { kinds: [], platforms: [], source: "auto" },
     }),
     makeAsset({
       version_id: "ver-unknown-kind-with-keyword",
       key: "orders-notes.txt",
       summary: "订单接口补充",
-      classification: { domains: [], kinds: [], platforms: [] },
-    }),
-    makeAsset({
-      version_id: "ver-unknown-kind-with-suggestion",
-      key: "misc-draft.txt",
-      classification: { domains: [], kinds: [], platforms: [], suggestions: { kinds: ["api"] } },
+      classification: { kinds: [], platforms: [], source: "auto" },
     }),
     makeAsset({
       version_id: "ver-mismatched-kind-package",
       key: "orders-mobile.apk",
-      classification: { domains: ["mobile"], kinds: ["package"], platforms: ["android"] },
+      domain_tags: ["mobile"],
+      classification: { kinds: ["package"], platforms: ["android"], source: "auto" },
     }),
   ];
 
   const pref = normalizePreferences({
     kinds: ["api"],
     platforms: ["android"],
-    domains: ["mobile"],
+    tags: ["mobile"],
     keywords: ["orders"],
   });
   assert.equal(pref.ok, true);
@@ -451,55 +431,55 @@ test("第 5.4 节 5 级排序: ① 必需/明确关联置顶 > ② 类型 > ③ 
   assert.deepEqual(
     ranked.map((r) => r.candidate.version_id),
     [
-      "ver-required",                              // ① 必需输入单独置顶
-      "ver-explicit",                              // ① 明确业务关联
-      "ver-kind-platform-domain",                  // ② api + ③ android + mobile
-      "ver-kind-platform-unknown-domain",          // ② api + ③ android + 领域未确定
-      "ver-kind-unknown-platform-mobile-domain",   // ② api + ③ 平台未确定优于平台不匹配
-      "ver-kind-mismatched-platform-mobile-domain",// ② api + ③ 平台明确不匹配
-      "ver-unknown-kind-with-keyword",             // ② 类型未确定 + ④ 路径关键词命中
-      "ver-unknown-kind-with-suggestion",          // ② 类型未确定 + ④ 低可靠建议命中
-      "ver-mismatched-kind-package",               // ② 类型明确不匹配（即使平台与领域全中）
+      "ver-required",
+      "ver-explicit",
+      "ver-kind-platform-tag",
+      "ver-kind-platform-unknown-tag",
+      "ver-kind-unknown-platform-mobile-tag",
+      "ver-kind-mismatched-platform-mobile-tag",
+      "ver-unknown-kind-with-keyword",
+      "ver-unknown-kind-hot",
+      "ver-mismatched-kind-package",
     ],
   );
   assert.ok(ranked[0]?.reasons.includes("required_input"));
   assert.ok(ranked[1]?.reasons.includes("explicit_association"));
-  assert.ok(ranked[7]?.reasons.includes("suggestion_kind_matched"));
+  assert.ok(ranked[7]?.reasons.includes("reuse_heat_boost"));
 });
 
-test("多领域命中不重复加分 & 显式 prefer_newest 仅按冻结时间破平且绝不换版", () => {
-  const prefMultiDomain = normalizePreferences({ domains: ["web", "mobile"] });
-  assert.equal(prefMultiDomain.ok, true);
+test("多标签命中不重复加分 & 显式 prefer_newest 仅按冻结时间破平且绝不换版", () => {
+  const prefMultiTag = normalizePreferences({ tags: ["web", "mobile"] });
+  assert.equal(prefMultiTag.ok, true);
 
-  const dualDomainLaterPath = makeAsset({
+  const dualTagLaterPath = makeAsset({
     version_id: "ver-dual",
     key: "b-shared-doc.md",
-    classification: { domains: ["web", "mobile"], kinds: ["document"], platforms: [] },
+    domain_tags: ["web", "mobile"],
+    classification: { kinds: ["document"], platforms: [], source: "auto" },
     version_created_at: "2026-12-10T00:00:00.000Z",
   });
-  const singleDomainEarlierPath = makeAsset({
+  const singleTagEarlierPath = makeAsset({
     version_id: "ver-single",
     key: "a-mobile-doc.md",
-    classification: { domains: ["mobile"], kinds: ["document"], platforms: [] },
-    version_created_at: "2026-12-16T00:00:00.000Z",
+    domain_tags: ["mobile"],
+    classification: { kinds: ["document"], platforms: [], source: "auto" },
+    version_created_at: "2026-12-10T00:00:00.000Z",
   });
 
-  // 两者均命中领域交集（不按命中个数重复加分），故按第 ⑤ 级规范化路径 a < b 稳定破平
   const rankedNoNewest = rankFrozenCandidates({
-    candidates: [dualDomainLaterPath, singleDomainEarlierPath],
-    preferences: prefMultiDomain.preferences,
+    candidates: [dualTagLaterPath, singleTagEarlierPath],
+    preferences: prefMultiTag.preferences,
   });
   assert.deepEqual(
     rankedNoNewest.map((r) => r.candidate.version_id),
     ["ver-single", "ver-dual"],
   );
 
-  // 显式 prefer_newest 时按冻结版本创建时间降序；若 ver-dual 更晚创建则排前，但不改变其冻结版本
-  const newerDual = { ...dualDomainLaterPath, version_created_at: "2026-12-18T00:00:00.000Z" };
-  const prefNewest = normalizePreferences({ domains: ["web", "mobile"], prefer_newest: true });
+  const newerDual = { ...dualTagLaterPath, version_created_at: "2026-12-18T00:00:00.000Z" };
+  const prefNewest = normalizePreferences({ tags: ["web", "mobile"], prefer_newest: true });
   assert.equal(prefNewest.ok, true);
   const rankedNewest = rankFrozenCandidates({
-    candidates: [singleDomainEarlierPath, newerDual],
+    candidates: [singleTagEarlierPath, newerDual],
     preferences: prefNewest.preferences,
   });
   assert.deepEqual(
@@ -511,46 +491,39 @@ test("多领域命中不重复加分 & 显式 prefer_newest 仅按冻结时间�
 
 // ---------- 5. 工程反例 06、09、16 ----------
 
-test("工程反例 06: 双领域联合筛选去重不重复计数；任务仅要求接口定义时明确类型优先且找到未知领域接口文件", () => {
+test("工程反例 06: 开放标签软匹配不硬隔离跨领域资产，并准确统计分项计数", () => {
   const sharedApi = makeAsset({
     version_id: "ver-shared-api",
     key: "shared-orders.openapi.json",
-    classification: { domains: ["web", "mobile"], kinds: ["api"], platforms: [] },
+    domain_tags: ["web", "mobile"],
+    classification: { kinds: ["api"], platforms: [], source: "auto" },
   });
-  const unknownDomainApi = makeAsset({
+  const unknownTagApi = makeAsset({
     version_id: "ver-unknown-domain-api",
     key: "payments.openapi.json",
-    classification: { domains: [], kinds: ["api"], platforms: [] },
+    classification: { kinds: ["api"], platforms: [], source: "auto" },
   });
   const mobileApk = makeAsset({
     version_id: "ver-mobile-apk",
     key: "app-release.apk",
-    classification: { domains: ["mobile"], kinds: ["package"], platforms: ["android"] },
+    domain_tags: ["mobile"],
+    classification: { kinds: ["package"], platforms: ["android"], source: "auto" },
   });
 
   const frozen = freezeJobSelection({
     scope: BASE_SCOPE,
-    catalog_assets: [sharedApi, unknownDomainApi, mobileApk],
+    catalog_assets: [sharedApi, unknownTagApi, mobileApk],
   });
 
-  // 1) 用户筛两个领域（web + mobile）：shared-orders.openapi.json 只返回一次且 total 不重复计数
-  const dualFilter = queryFrozenSelection(frozen, {
-    filter: { domains: ["web", "mobile"] },
-  });
-  assert.equal(dualFilter.ok, true);
-  assert.equal(dualFilter.counts.total, 2);
-  assert.deepEqual(
-    dualFilter.items.map((i) => i.version_id),
-    ["ver-mobile-apk", "ver-shared-api"],
-  );
-  // 分项计数可交叉（web=1, mobile=2），不得简单相加充当总数
-  assert.equal(dualFilter.counts.facets.domains.web, 1);
-  assert.equal(dualFilter.counts.facets.domains.mobile, 2);
+  const all = queryFrozenSelection(frozen);
+  assert.equal(all.ok, true);
+  assert.equal(all.counts.total, 3);
+  assert.equal(all.counts.facets.domain_tags.web, 1);
+  assert.equal(all.counts.facets.domain_tags.mobile, 2);
 
-  // 2) 任务要求接口定义并偏好移动端/安卓：未知领域接口文件仍可由类型找到，且排在无关安装包之前
   const apiTaskFilter = queryFrozenSelection(frozen, {
     filter: { kinds: ["api"] },
-    prefer: { kinds: ["api"], domains: ["mobile"], platforms: ["android"] },
+    prefer: { kinds: ["api"], tags: ["mobile"], platforms: ["android"] },
   });
   assert.equal(apiTaskFilter.ok, true);
   assert.deepEqual(
@@ -558,9 +531,8 @@ test("工程反例 06: 双领域联合筛选去重不重复计数；任务仅要
     ["ver-shared-api", "ver-unknown-domain-api"],
   );
 
-  // 3) 不加硬过滤仅给偏好时：两个接口定义（含未知领域接口文件）均排在 mobile+android 安装包之前
   const apiTaskPreferOnly = queryFrozenSelection(frozen, {
-    prefer: { kinds: ["api"], domains: ["mobile"], platforms: ["android"] },
+    prefer: { kinds: ["api"], tags: ["mobile"], platforms: ["android"] },
   });
   assert.equal(apiTaskPreferOnly.ok, true);
   assert.deepEqual(
@@ -578,7 +550,7 @@ test("工程反例 09: 创建任务后目录升版与修改分类，按旧快照
       key: "orders.openapi.json",
       sha256: sha("3"),
       version_created_at: "2026-12-10T10:00:00.000Z",
-      classification: { domains: [], kinds: ["api"], platforms: [] },
+      classification: { kinds: ["api"], platforms: [], source: "auto" },
     }),
     makeAsset({
       asset_id: "asset-guide",
@@ -587,21 +559,20 @@ test("工程反例 09: 创建任务后目录升版与修改分类，按旧快照
       key: "mobile-guide.md",
       sha256: sha("1"),
       version_created_at: "2026-12-12T10:00:00.000Z",
-      classification: { domains: ["mobile"], kinds: ["document"], platforms: ["android"] },
+      domain_tags: ["mobile"],
+      classification: { kinds: ["document"], platforms: ["android"], source: "auto" },
     }),
   ];
 
-  // t0 冻结作业快照
   const frozenAtT0 = freezeJobSelection({
     scope: BASE_SCOPE,
     catalog_assets: mutableCatalog,
     shared_asset_inputs: [{ version_id: "ver-orders-3", content_sha256: sha("3") }],
   });
   const queryBeforeMutation = queryFrozenSelection(frozenAtT0, {
-    prefer: { domains: ["mobile"], prefer_newest: true },
+    prefer: { tags: ["mobile"], prefer_newest: true },
   });
 
-  // t1 目录上传 orders v4 并更改分类为 mobile，且就地修改外部输入数组
   const catalogAtT1: FrozenCandidateAsset[] = [
     makeAsset({
       asset_id: "asset-orders",
@@ -610,30 +581,29 @@ test("工程反例 09: 创建任务后目录升版与修改分类，按旧快照
       key: "orders.openapi.json",
       sha256: sha("4"),
       version_created_at: "2026-12-18T10:00:00.000Z",
-      classification: { domains: ["mobile", "web"], kinds: ["api"], platforms: ["android"] },
+      domain_tags: ["mobile", "web"],
+      classification: { kinds: ["api"], platforms: ["android"], source: "auto" },
     }),
     mutableCatalog[1]!,
   ];
   mutableCatalog.splice(0, mutableCatalog.length, ...catalogAtT1);
 
-  // 按旧快照重试（resume-frozen）：候选版本、分类、顺序与选择修订完全固定，绝不换版到 v4
   const retryOldSnapshot = queryFrozenSelection(frozenAtT0, {
-    prefer: { domains: ["mobile"], prefer_newest: true },
+    prefer: { tags: ["mobile"], prefer_newest: true },
   });
   assert.equal(retryOldSnapshot.selection_revision, queryBeforeMutation.selection_revision);
   assert.deepEqual(
-    retryOldSnapshot.items.map((i) => ({ id: i.version_id, ver: i.version, domains: i.classification.domains })),
-    queryBeforeMutation.items.map((i) => ({ id: i.version_id, ver: i.version, domains: i.classification.domains })),
+    retryOldSnapshot.items.map((i) => ({ id: i.version_id, ver: i.version, kinds: i.classification.kinds })),
+    queryBeforeMutation.items.map((i) => ({ id: i.version_id, ver: i.version, kinds: i.classification.kinds })),
   );
   assert.equal(retryOldSnapshot.items[0]?.version_id, "ver-orders-3");
 
-  // 按当前配置重跑（rerun-current）：从 t1 目录重新冻结，获得 v4、新分类与新 selection_revision
   const rerunCurrent = freezeJobSelection({
     scope: BASE_SCOPE,
     catalog_assets: catalogAtT1,
   });
   assert.notEqual(rerunCurrent.selection_revision, frozenAtT0.selection_revision);
-  const rerunQuery = queryFrozenSelection(rerunCurrent, { prefer: { domains: ["mobile"] } });
+  const rerunQuery = queryFrozenSelection(rerunCurrent, { prefer: { tags: ["mobile"] } });
   assert.equal(rerunQuery.items.some((i) => i.version_id === "ver-orders-4"), true);
   assert.equal(rerunQuery.items.some((i) => i.version_id === "ver-orders-3"), false);
 });
@@ -750,19 +720,19 @@ test("harmony（HarmonyOS）动态词表筛选与别名排序: 与共享词表�
       makeAsset({
         version_id: "ver-android",
         key: "a-android-client.md",
-        classification: { domains: ["mobile"], kinds: ["document"], platforms: ["android"] },
+        classification: { kinds: ["document"], platforms: ["android"], source: "auto" },
       }),
       makeAsset({
         version_id: "ver-harmony",
         key: "z-harmony-app.hap",
-        classification: { domains: ["mobile"], kinds: ["package"], platforms: ["harmony"] },
+        classification: { kinds: ["package"], platforms: ["harmony"], source: "auto" },
       }),
       makeAsset({
         version_id: "ver-blocked-harmony",
         scope: "platform",
         project_id: null,
         key: "platform-harmony-secret.hap",
-        classification: { domains: ["mobile"], kinds: ["package"], platforms: ["harmony"] },
+        classification: { kinds: ["package"], platforms: ["harmony"], source: "auto" },
       }),
     ],
   });
@@ -793,28 +763,28 @@ test("#1790 filter.query 支持中英文多词分词召回、相关性排序与�
         key: "recon/project-a/pre-auth-gateway.json",
         origin: "agent",
         summary: "project-a 网关登录前敏感信息测绘结果",
-        classification: { domains: [], kinds: [], platforms: [] },
+        classification: { kinds: [], platforms: [], source: "auto" },
       }),
       makeAsset({
         version_id: "ver-partial-one",
         key: "recon/project-a/sitemap.txt",
         origin: "agent",
         summary: "主站静态路径列表",
-        classification: { domains: [], kinds: [], platforms: [] },
+        classification: { kinds: [], platforms: [], source: "auto" },
       }),
       makeAsset({
         version_id: "ver-android-alias",
         key: "mobile/payment-openapi.yaml",
         origin: "human",
         summary: "支付接口定义",
-        classification: { domains: ["mobile"], kinds: ["api"], platforms: ["android"] },
+        classification: { kinds: ["api"], platforms: ["android"], source: "auto" },
       }),
       makeAsset({
         version_id: "ver-unrelated",
         key: "ops/backup-schedule.txt",
         origin: "agent",
         summary: "数据库归档计划",
-        classification: { domains: [], kinds: [], platforms: [] },
+        classification: { kinds: [], platforms: [], source: "auto" },
       }),
       makeAsset({
         version_id: "ver-blocked-platform",

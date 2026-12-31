@@ -4,8 +4,10 @@ import {
   GraphQueryPayload,
   type GraphQueryKind,
   type GraphQueryPayload as GraphQueryInput,
+  type SharedAssetIsolationMode,
 } from "@deepsonar/shared-types";
 import { sql } from "./db.js";
+import { withoutHumanEvidence } from "./finding-evidence.js";
 import { ControlInputError } from "./control-input.js";
 import { queryPlanGap, mergePlanRead, type PlanReadProof } from "./domains/plan-protocol/gap-query.js";
 import { config } from "./config.js";
@@ -30,6 +32,7 @@ import {
   serializeFindingStatusIndex,
   short,
 } from "./graph.js";
+import { isBlindCoverageScope } from "./domains/coverage-frontier/runtime-bridge.js";
 import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
 import { buildAgentOperationNote } from "./domains/platform-api/agent-note.js";
 import { computeHubDecisionRevision } from "./domains/hub-orchestration/decision-revision.js";
@@ -272,11 +275,13 @@ export async function loadCanvasGraph(
     const edges = (await tx`
       SELECT from_node_id, to_node_id, edge_type
       FROM canvas_edges WHERE canvas_id = ${canvasId}`) as CanvasEdge[];
-    const findingRows = await tx`
-      SELECT f.id, f.node_id, f.title, f.severity, f.location, f.summary, f.verify_status, f.evidence_refs_json
+    const rawFindings = await tx`
+      SELECT f.id, f.project_id, f.node_id, f.title, f.severity, f.location, f.summary, f.verify_status, f.evidence_refs_json
       FROM findings f
       JOIN jobs j ON j.id = f.job_id
       WHERE j.canvas_id = ${canvasId}`;
+    const findingRows = options?.scope === "verify" || options?.roleName === "verify"
+      ? (await withoutHumanEvidence(tx, rawFindings)).findings : rawFindings;
     const imported: VisibleFinding[] = nodes
       .filter((node) => {
         const body = asRecord(node.body_json);
@@ -904,8 +909,10 @@ export async function executeGraphQuery(input: {
   canvasId: string | null;
   payload: unknown;
   scope?: GraphScope;
+  jobType?: string | null;
   roleKind?: string | null;
   roleName?: string | null;
+  isolationMode?: SharedAssetIsolationMode | null;
   store?: GraphQueryStore;
   maxCalls?: number;
   maxBytes?: number;
@@ -948,8 +955,13 @@ export async function executeGraphQuery(input: {
   const isProjectFindings = parsed.data.kind === "findings" && parsed.data.scope === "project";
   const isProjectFindingDetail = parsed.data.kind === "finding_detail" && parsed.data.scope === "project";
   const scope: GraphScope = input.scope ?? "agent";
-  if ((isProjectFindings || isProjectFindingDetail) && (scope === "verify" || input.roleName === "verify")) {
-    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "verify blind scope does not permit project findings lookup", {
+  if ((isProjectFindings || isProjectFindingDetail) && isBlindCoverageScope({
+    jobType: input.jobType,
+    graphScope: scope,
+    roleName: input.roleName,
+    isolationMode: input.isolationMode,
+  })) {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", '盲审任务不能查询项目级 Finding。请用 kind="findings" 和 scope="canvas" 查询当前画布。', {
       statusCode: 422, errorCode: "invalid_payload", retryable: false, path: "scope",
     });
   }

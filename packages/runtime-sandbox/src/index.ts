@@ -100,12 +100,14 @@ export interface ProvisionFailureDiagnostic {
 }
 
 export interface SharedAssetsMount {
-  /** Must be a Scheduler-owned deepsonar-assets-g* volume/PVC created by the trusted host. */
+  /** Must be a Scheduler-owned deepsonar-assets-g* or deepsonar-assets-cas-g* volume/PVC created by the trusted host. */
   volumeName: string;
   /** Mandatory published subtree mounted read-only; volume root mounting is forbidden. */
   subPath: "published";
-  /** Volume generation UUID bound to the owning Attempt. */
+  /** Volume generation UUID bound to the owning Attempt (per-job volumes only). */
   generation?: string;
+  /** Project/Finding isolation scope hash required when mounting an immutable CAS volume. */
+  casScopeHash?: string;
 }
 
 export interface WorkspaceSnapshotMount {
@@ -623,6 +625,7 @@ export {
   assertSharedAssetsCasVolumeOwnership,
   buildCasReadonlyVerifyScript,
   computeSharedAssetsCasDigest,
+  computeSharedAssetsCasScopeHash,
   isEligibleForSharedAssetsCas,
   isSharedAssetsCasVolumeName,
   sharedAssetsCasVolumeName,

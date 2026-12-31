@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import rateLimit from "@fastify/rate-limit";
 import { z } from "zod";
 import { audit } from "../../audit.js";
-import { actorHasScope } from "../../auth.js";
+import { actorHasScope, type Actor } from "../../auth.js";
 import { validationHttpError } from "../../http-validation-error.js";
 import { projectScopeAllows } from "../../project-scope.js";
 import { KnowledgeCandidate } from "@deepsonar/shared-types";
@@ -34,7 +34,7 @@ const RestoreBody = z.object({
   reason: z.string().trim().min(1).max(2000).optional(),
 }).strict();
 
-function access(req: FastifyRequest, reply: FastifyReply, projectId: string): boolean {
+function access(req: FastifyRequest, reply: FastifyReply, projectId: string): req is FastifyRequest & { actor: Actor } {
   if (!projectScopeAllows(req.actor?.projectId ?? null, projectId)
     || !req.actor || !actorHasScope(req.actor, "projects:write") || req.actor.role === "viewer") {
     reply.code(403).send({ error_code: "KNOWLEDGE_SCOPE_DENIED", error: "项目知识访问被拒绝" });
@@ -53,9 +53,8 @@ function reply_(reply: FastifyReply, error: unknown): FastifyReply {
   return reply.code(500).send({ error_code: "KNOWLEDGE_MANAGEMENT_ERROR", error: "知识管理请求失败" });
 }
 
-function authorOf(req: FastifyRequest, projectId: string): KnowledgeAuthor {
-  const name = req.actor?.name ?? "unknown";
-  return { projectId, id: req.actor?.id ?? name, name };
+function authorOf(actor: Actor, projectId: string): KnowledgeAuthor {
+  return { projectId, id: actor.id ?? actor.name, actor };
 }
 
 /** #1256：人类在项目内维护知识的四个入口；全部要求 projects:write 且非 viewer。 */
@@ -76,7 +75,7 @@ export function registerHumanKnowledgeRoutes(
     try {
       const body = CreateBody.parse(req.body ?? {});
       const candidate = KnowledgeCandidate.parse({ ...body, keywords: body.keywords ?? [] });
-      const result = await createHumanKnowledgeItem(db, authorOf(req, projectId), candidate);
+      const result = await createHumanKnowledgeItem(db, authorOf(req.actor, projectId), candidate);
       await recordAudit(req, { action: "project_knowledge.create", projectId, resourceType: "project_knowledge_item",
         resourceId: result.item_ref, after: { version: result.version, kind: body.kind, logical_key: body.logical_key } });
       return reply.code(201).send(result);
@@ -90,8 +89,6 @@ export function registerHumanKnowledgeRoutes(
     if (!access(req, reply, projectId)) return reply;
     try {
       const body = ReviseBody.parse(req.body ?? {});
-      const [item] = await db`SELECT id FROM project_knowledge_items WHERE project_id=${projectId} AND id=${parsedItem}`;
-      if (!item) return reply.code(404).send({ error_code: "KNOWLEDGE_ITEM_NOT_FOUND" });
       // 关键词不传＝沿用基准版本；只有显式 keywords: [] 才清空。
       const revision: KnowledgeRevisionInput = {
         title: body.title,
@@ -100,7 +97,7 @@ export function registerHumanKnowledgeRoutes(
         ...(body.files === undefined ? {} : { files: body.files }),
         ...(body.reason === undefined ? {} : { reason: body.reason }),
       };
-      const result = await reviseHumanKnowledgeItem(db, authorOf(req, projectId), parsedItem, body.expected_version, revision);
+      const result = await reviseHumanKnowledgeItem(db, authorOf(req.actor, projectId), parsedItem, body.expected_version, revision);
       await recordAudit(req, { action: "project_knowledge.revise", projectId, resourceType: "project_knowledge_item",
         resourceId: parsedItem, after: { version: result.version, expected_version: body.expected_version, reason: body.reason ?? null } });
       return reply.code(201).send(result);
@@ -113,7 +110,7 @@ export function registerHumanKnowledgeRoutes(
     const parsedItem = Id.parse(itemId);
     if (!access(req, reply, projectId)) return reply;
     try {
-      const result = await archiveHumanKnowledgeItem(db, authorOf(req, projectId), parsedItem);
+      const result = await archiveHumanKnowledgeItem(db, authorOf(req.actor, projectId), parsedItem);
       await recordAudit(req, { action: "project_knowledge.archive", projectId, resourceType: "project_knowledge_item",
         resourceId: parsedItem, after: { status: result.status } });
       return result;
@@ -127,7 +124,7 @@ export function registerHumanKnowledgeRoutes(
     if (!access(req, reply, projectId)) return reply;
     try {
       const body = RestoreBody.parse(req.body ?? {});
-      const result = await restoreHumanKnowledgeItem(db, authorOf(req, projectId), parsedItem, {
+      const result = await restoreHumanKnowledgeItem(db, authorOf(req.actor, projectId), parsedItem, {
         ...(body.reason === undefined ? {} : { reason: body.reason }),
       });
       await recordAudit(req, { action: "project_knowledge.restore", projectId, resourceType: "project_knowledge_item",

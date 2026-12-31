@@ -161,6 +161,8 @@ export function testSharedAssetRebuild(version: number, commit: string) {
           ...(history.shared_asset_project_policies as Record<string, unknown>),
           retention_enabled: true,
           retention_days: 90,
+          canvas_artifact_retention_days: 7,
+          archived_purge_days: 30,
           retention_action: "archive",
         },
         task_reports: {
@@ -183,20 +185,14 @@ export function testSharedAssetRebuild(version: number, commit: string) {
         await restored.end();
       }
 
-      const [{ sql }, { backfillAssetClassifications }, { ASSET_RULE_REVISION }] = await Promise.all([
-        import("./db.js"), import("./domains/shared-assets/classification-backfill.js"), import("./domains/shared-assets/recognition.js"),
+      const [{ sql }, { readClassification }] = await Promise.all([
+        import("./db.js"), import("./domains/shared-assets/classification.js"),
       ]);
       endSql = () => sql.end({ timeout: 5 });
       blobStoreModule.setSharedAssetBlobStoreForTests(store);
-      const [before] = await sql`SELECT COUNT(*)::int AS count FROM shared_asset_version_classifications`;
-      assert.equal(Number(before?.count), 0);
-      assert.equal(await backfillAssetClassifications(new AbortController().signal), 0);
-      const [classification] = await sql`SELECT rule_revision,revision,effective_json FROM shared_asset_version_classifications WHERE version_id=${versionId}`;
-      assert.equal(Number(classification?.rule_revision), ASSET_RULE_REVISION);
-      assert.equal(Number(classification?.revision), 1);
-      assert.deepEqual(classification?.effective_json.kinds, []);
-      assert.deepEqual(classification?.effective_json.suggestions.kinds, ["api"]);
-      assert.deepEqual(await captureHistory(db), expectedAfterRebuild, "分类补算不得改写原记录");
+      const preserved = await readClassification(sql, versionId);
+      assert.equal(preserved.source, "auto");
+      assert.deepEqual(await captureHistory(db), expectedAfterRebuild, "重建须完整保留原记录");
     } finally {
       blobStoreModule?.setSharedAssetBlobStoreForTests(null);
       await endSql?.().catch(() => { /* best-effort: test fixture sql close */ });

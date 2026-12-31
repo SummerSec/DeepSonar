@@ -104,7 +104,7 @@ test("Hub completion feedback preserves scoped gate and final ingestion revalida
       (error: unknown) => error instanceof ControlInputError && error.code === "invalid_payload"
         && error.retryable && error.path === "complete" && !JSON.stringify(error.details).includes("SECRET")
         && (error.details?.expected as { observed_counts: { active_work: number } }).observed_counts.active_work === 1);
-    const [eventCount] = await sql`SELECT count(*)::int AS n FROM events WHERE event_id=${eventId}`;
+    const [eventCount] = await sql`SELECT count(*)::int AS n FROM events WHERE job_id=${a.jobId} AND event_id=${eventId}`;
     assert.equal(eventCount.n, 0, "final gate failure rolls back event insertion");
     const [rootState] = await sql`SELECT status FROM canvas_nodes WHERE id=${a.rootId}`;
     assert.equal(rootState.status, "active");
@@ -120,7 +120,7 @@ test("Hub completion feedback preserves scoped gate and final ingestion revalida
     const envelope = { v: 1 as const, event_id: acceptedId, type: "hub_decision" as const, payload: a.payload };
     await core.ingestEvent(a.jobId, envelope);
     await core.ingestEvent(a.jobId, envelope);
-    const [committed] = await sql`SELECT count(*)::int AS n FROM events WHERE event_id=${acceptedId}`;
+    const [committed] = await sql`SELECT count(*)::int AS n FROM events WHERE job_id=${a.jobId} AND event_id=${acceptedId}`;
     assert.equal(committed.n, 1, "restored gate accepts the event and replay does not duplicate it");
     const [completedRoot] = await sql`SELECT status FROM canvas_nodes WHERE id=${a.rootId}`;
     assert.equal(completedRoot.status, "analysis_complete");

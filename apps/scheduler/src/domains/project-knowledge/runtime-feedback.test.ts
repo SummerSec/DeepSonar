@@ -273,7 +273,7 @@ test("#1754 submit_task_knowledge_suggestion 按真实归因拆分生命周期/�
       if (statement.includes("FROM canvas_nodes") && statement.includes("node_type='root'")) return state.root ? [state.root] : [];
       if (statement.includes("FROM projects WHERE")) return state.project ? [state.project] : [];
       if (statement.includes("FROM project_knowledge_receipts") && statement.includes("idempotency_key=")) return state.prior ? [state.prior] : [];
-      if (statement.includes("FROM event_dedup")) return state.usedEvent ? [{ event_id: values[0] }] : [];
+      if (statement.includes("FROM event_dedup")) return state.usedEvent ? [{ event_id: values[1] }] : [];
       if (statement.includes("type='control_receipt'")) return state.controlReceipt ? [{ payload_json: state.controlReceipt }] : [];
       if (statement.includes("FROM project_knowledge_receipts") && statement.includes("attempt_id=")) return state.existingAttemptReceipt ? [state.existingAttemptReceipt] : [];
       if (statement.includes("FROM canvas_nodes n")) {
@@ -290,6 +290,7 @@ test("#1754 submit_task_knowledge_suggestion 按真实归因拆分生命周期/�
         return [{ job_id: jobId, window_started_at: new Date(), progress_count: 0, standard_count: 0, terminal_count: 0 }];
       }
       if (statement.includes("UPDATE job_event_rate_limits")) return [];
+      if (statement.includes("pg_advisory_xact_lock")) return [];
       if (statement.includes("INTO shared_asset_blobs")) { state.inserts.push("shared_asset_blobs"); return []; }
       if (statement.includes("SELECT COALESCE(MAX(job_seq),0)+1")) return [{ next: 1 }];
       if (statement.includes("INSERT INTO event_dedup")) { state.inserts.push("event_dedup"); return []; }

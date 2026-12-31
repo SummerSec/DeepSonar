@@ -6,7 +6,7 @@
 共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
 - **数据库**：`shared_assets`、`shared_asset_versions`、`shared_asset_blobs`（记录 `content_sha256` 与逻辑路径 `blob_uri`）。
-- `shared_asset_version_classifications` 按版本保存结构建议和人工更正。`shared_asset_usages` 按版本记录交付、报告引用与服务端预览/下载事实（区分 `ok` 与 `denied`/`error`/`unpreviewable`）。`shared_asset_uploads` 记录本次写入的预留、字节数和到期时间。`shared_asset_project_policies` 保存平台开关及默认开启的项目级保留期策略（默认 `retention_enabled=true`、`retention_days=90`、`retention_action='archive'`，常量见 [`usage-retention.ts`](../apps/scheduler/src/domains/shared-assets/usage-retention.ts)）。
+- `shared_asset_version_classifications` 按版本保存单轨强特征分类与可选人工覆盖（`source`: `auto` / `manual`，`manual_override_json`）。`shared_asset_usages` 按版本记录交付、报告引用与服务端预览/下载事实（区分 `ok` 与 `denied`/`error`/`unpreviewable`）。`shared_asset_uploads` 记录本次写入的预留、字节数和到期时间。`shared_asset_project_policies` 保存平台开关及默认开启的项目级保留期策略（默认 `retention_enabled=true`、`retention_days=90`、`retention_action='archive'`，常量见 [`usage-retention.ts`](../apps/scheduler/src/domains/shared-assets/usage-retention.ts)）。
 - **字节数据**：不写入 Postgres JSONB、Canvas 或 Graph YAML。
 - **逻辑键（与后端无关）**：
 
@@ -107,7 +107,13 @@ export BLOB_S3_FORCE_PATH_STYLE=true
    - `DELETE /shared-assets/:id` 现要求必传请求头 `X-Expected-Version-Id`（已确认的 `version_id`）。旧页面、独立客户端及滚动更新期间缺头或格式非法请求统一返回 `400`，不修改资产也不写删除审计；服务端严禁自动重取最新版代删，调用方须刷新页面或升级客户端后再携带已确认的 `version_id` 提交。事务在行锁内复核写权限与当前版本，正文换版导致旧确认过期时返回 `409 asset_version_conflict` 且不删除或归档。无引用时删除资产元数据并保留内容供后续回收，有作业或消息引用时转为归档。隔离资产拒绝归档和删除，无论是否存在历史引用。
    - [删除时](../apps/scheduler/src/domains/shared-assets/application.ts)还要检查作业快照中的候选目录。即使候选版本没有单独写入绑定表，快照引用的资产也只归档，保留原版本和内容摘要。
    - 项目包导入导出仍在 `/projects/:projectId/transfer`。本次未扩大原件导出范围。
-3. **Job 准备与按需只读交付（ADR-0033 阶段 C）**：取消启动期全量预挂载。Job 仅对必需初始交付项（或显式绑定的报告来源）经 BlobStore `materializeLocal` 写入受管卷 `published/` 子树；无候选且无初始文件的作业不建空卷；有候选且获准按需交付的普通 Worker 仅挂载受管卷 `published/` 只读子树至 `/workspace/.deepsonar/shared`（同卷根兄弟目录 `staging/` 与 `host-meta/` 绝不暴露给来宾），运行中按需经 `request_shared_asset` 实时复核权限/完整性/租约/额度后硬链接原子发布并记入 `job_attempt_effects`（`effect_kind = 'shared_asset_deliver'`，`replay_policy = 'never'`）。`mark_job_done.report_citations` 仅接纳本 Attempt 在 `job_attempt_effects` 中已确认结算为 `delivered` 的共享资产来源。
+3. **两阶段清理、画布工件回收与安全孤儿 Blob GC（#2014，schema 119）**：
+   - `project_reusable` 逻辑归档（默认 90 天，`retention_days`）与物理删除解耦：滑动窗口取最新版本创建时间、`restored_at`、`last_used_at`（含消息附件时间）与最近成功访问时间；历史交付、报告引用与消息附件不再永久阻止逻辑归档，归档后仍可经 ADR-0032 报告引用与消息附件端点复查。活跃作业候选、隔离与非项目作用域仍受保护。
+   - `archived` 物理清理（默认 30 天宽限，`archived_purge_days`）：仅清理已超过宽限期且无报告引用、无人工消息附件、无活跃作业候选的归档资产；普通已完成作业不再永久阻塞清理。
+   - `canvas_artifact` 物理清理：任务重置或删除画布时（`wipeCanvasRuntimeData`）即时删除本画布未提升且无跨画布活跃作业/报告/消息引用的画布工件；定期巡检清理超过 `canvas_artifact_retention_days`（默认 7 天）且所属画布无活跃作业、无外部引用的工件。
+   - 孤儿 Blob GC（[`blob-gc.ts`](../apps/scheduler/src/domains/shared-assets/blob-gc.ts)）：全集群检查 8 张根表（含 `shared_asset_uploads` 并发上传预留）；存在 `unresolved_roots > 0` 时 fail closed 终止全部删除；逐 `content_sha256` 持有与上传/知识/技能写入共用的 `pg_advisory_xact_lock` 并 `FOR UPDATE SKIP LOCKED` 复核后，先删数据库行再调 `store.delete(uri)`，存储删除失败时事务回滚。
+   - 目录接口支持 `status=active|archived`，Web「共享文件」页提供「活跃 / 归档」切换与归档恢复（`POST /shared-assets/:id/restore` 事务内复核写权限、精确键与前缀路径冲突）。
+4. **Job 准备与按需只读交付（ADR-0033 阶段 C）**：取消启动期全量预挂载。Job 仅对必需初始交付项（或显式绑定的报告来源）经 BlobStore `materializeLocal` 写入受管卷 `published/` 子树；无候选且无初始文件的作业不建空卷；有候选且获准按需交付的普通 Worker 仅挂载受管卷 `published/` 只读子树至 `/workspace/.deepsonar/shared`（同卷根兄弟目录 `staging/` 与 `host-meta/` 绝不暴露给来宾），运行中按需经 `request_shared_asset` 实时复核权限/完整性/租约/额度后硬链接原子发布并记入 `job_attempt_effects`（`effect_kind = 'shared_asset_deliver'`，`replay_policy = 'never'`）。`mark_job_done.report_citations` 仅接纳本 Attempt 在 `job_attempt_effects` 中已确认结算为 `delivered` 的共享资产来源。
 
 数据库中的 `blob_uri` 始终保存逻辑 CAS 路径；设置 `BLOB_S3_PREFIX` 后，桶内实际对象键为 `BLOB_S3_PREFIX` 与该逻辑路径的拼接。
 
@@ -126,7 +132,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 **精确匹配和建议匹配**
 
-精确匹配只查已确定的分类。首版的自动规则尚未通过独立质量评测，因此只有人工添加的值进入精确结果。有建议但没有确定值的维度仍属“未确定”。至少传入一个具体分类时，可用 `match=suggested` 查询建议匹配。同一文件不会同时出现在两组结果中。目录同时在同一读快照返回 `counts.pending`（授权范围内符合关键词和未确定条件的待识别数，不计入匹配总数）。规则升级导致版本待补算期间，读路径立即停用旧规则建议并保留人工更正。
+单轨分类直接以强特征规则结果生效（`source: "auto"`）；人工通过 `classification_override` 覆盖后标记为 `source: "manual"`，传 `null` 恢复自动判断。筛选不再区分精确/建议或维护 `counts.pending`。默认按复用热度（`sort=heat`）排序。
 
 例如，文件已经归到 Web，系统另有“接口定义”建议。只筛 Web 时，文件在精确结果中。再选“接口定义”时，文件在建议结果中。采纳建议后，同样的组合筛选就能在精确结果里找到它。无需先分类才能按名称查找或更新。
 
@@ -144,9 +150,8 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 文件创建和正文更新时，Scheduler 用本次提交的字节做本地判断。已通过原发布校验的文件走同一版本写入逻辑。列表接口返回结果，详情接口返回判断依据。数据库只保存结构代码、建议值和规则修订，不收录内部文件名、原文片段或模型判断。
 
-- [识别规则](../apps/scheduler/src/domains/shared-assets/recognition-rules.ts)在[独立解析线程](../apps/scheduler/src/domains/shared-assets/recognition.ts)中串行处理受控输入，受独立内存、单次超时和队列上限约束。规则只读文件字节内容，不读取文件名后缀或用户可控标签，不展开压缩条目，不执行或外发文件、不跟随数据内路径或地址。规则覆盖 JSON/YAML 清单、Expo/Tauri/macOS 应用属性列表、SARIF 与结构化 JSON 记录集/测试结果、NDJSON/JSONL 结构化日志与记录集、OpenTelemetry 日志、结构化分隔表格与时间戳日志（含方括号与 Python 日志格式）、完整 HTML、多语句源码（Shebang/JS/TS/Python/C/C++/Go/Rust）、Markdown、PDF 标志、小型 ZIP 目录及 GZIP/POSIX TAR 归档头。超出 [ASSET_INSPECTION_MAX_BYTES](../apps/scheduler/src/domains/shared-assets/recognition.ts) 且不超过 [ASSET_HEAD_SAMPLE_MAX_FILE_BYTES](../apps/scheduler/src/domains/shared-assets/recognition.ts) 的文件仅将有界头部前缀传入解析线程做头部采样，仅对可由前缀确定验证的结构给出格式或建议，其余大文件保持独立 `limit` 语义。
-- 接口定义本身不能证明产品领域。多种清单特征冲突、仅有文件后缀、超限、归档本身或依据不足时，对应维度保留为空。大安装包、固件和通用二进制不保证自动识别。独立标注质量尚未验收，所有自动值仅作为建议。
-- [存量补算](../apps/scheduler/src/domains/shared-assets/classification-backfill.ts)随平台维护门启动，按版本创建时间从新到旧分批处理活跃资产的当前版；递增 [ASSET_RULE_REVISION](../apps/scheduler/src/domains/shared-assets/recognition.ts) 后自动触发重算，也可由具备 `assets:manage` 的管理员经 `POST /platform/shared-assets/reclassify` 只读预览（`dry_run: true`）或显式唤醒全局补算任务（审计如实记录 `scope: "global"`，不开放项目级写权限代触全局维护）。后台串行使用独立读取名额，交互读取满载时让行。超出头部采样上限的文件仅记录 `limit`；其余版本在流式核对完整字节数与摘要时仅保留有界前缀，再在资产行锁内核对活跃状态、版本、摘要和规则修订。缺件或读取失败保留待识别，有限重试后仍可按名称找到。补算不覆盖人工值，不修改旧版本、已归档资产、内容时间和分类之外的记录。
+- [识别规则](../apps/scheduler/src/domains/shared-assets/recognition-rules.ts)在[独立解析线程](../apps/scheduler/src/domains/shared-assets/recognition.ts)中串行处理受控输入，受独立内存、单次超时和队列上限约束。规则覆盖 APK/IPA/HAP、OpenAPI/Swagger、PDF、ELF、SquashFS、SARIF、表格/JSON 记录集、JSONL/结构化日志、OTLP、tar/gzip/zip、HTML、源码、Markdown 与时间戳日志；超出采样上限的文件仅记录 `limit`。
+- #2015 已退役后台存量补算 `classification-backfill.ts` 与 `POST /platform/shared-assets/reclassify`；分类随上传、换版与人工覆盖即时更新。
 - **业务标签精确筛选（#1806）**：三个目录接口均支持可选重复参数 `label=key=value`（仅对已授权作用域内的 `labels_json` 做精确包含匹配，如 `round`、`finding_id`、`outcome`、`evidence_kind`），与文件内容分类严格分离，不反向参与或修改自动分类观察结果。
 
 **如何更正**
@@ -232,7 +237,7 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 | 工具 | Agent 视角 | 存储后端（fs / S3） |
 | --- | --- | --- |
-| `list_shared_assets` | 按 `scope`、`prefix`、`query`、`labels`、`lifecycle`、`role`、`tags`、`domains`、`kinds`、`platforms`、`unclassified`、`match`、`prefer`（含中文别名）、`sort`（`relevance` / `key` / `newest`）与绑定修订的 `cursor` 分页查询冻结候选目录与当前 Attempt 交付状态（`delivered`、`candidate_count`、`delivered_count`、`summary`、`updated_at`）；每页实时重验当前权限与项目平台开关，**仅本 Attempt 已确认交付条目返回 `read_path` / `mount_path`** | 透明：元数据来自外置冻结目录表或历史内联快照（剥离 `blob_uri`）与实时数据库授权/交付账本，静态副本仅含初始交付文件 |
+| `list_shared_assets` | 按 `scope`、`prefix`、`query`、`labels`、`lifecycle`、`role`、`tags`、`kinds`、`platforms`、`prefer`、`sort`（`relevance` / `heat` / `key` / `newest`）与绑定修订的 `cursor` 分页查询冻结候选目录与当前 Attempt 交付状态（`delivered`、`candidate_count`、`delivered_count`、`summary`、`updated_at`）；自动注入目标上下文偏好进行六层软排序（不硬隔离跨领域资产），每页实时重验当前权限与项目平台开关，**仅本 Attempt 已确认交付条目返回 `read_path` / `mount_path`** | 透明：元数据来自外置冻结目录表或历史内联快照（剥离 `blob_uri`）与实时数据库授权/交付账本，静态副本仅含初始交付文件 |
 | `request_shared_asset` | 仅普通 Worker 角色（`role_kind=role`）可用；成对提交 `(version_id, content_sha256)` 与 UUID `Idempotency-Key` 申请单文件只读交付；可修正错误走 `RepairFeedback`，`effect_pending`/`unknown` 仅允许 `GET ?receipt_key=<uuid>` 只读对账、严禁自动重放 | Scheduler 事务外从 `shared_asset_blobs` 读取字节到同卷根 `staging/` 校验摘要，短临界区复核权限/租约/代际后硬链接原子曝光至 `published/` |
 | `publish_shared_asset` | 提案工作区文件路径与可选 `summary` / `labels` / `lifecycle` / `role` / `tags`（仅 `scope=project` 在画布内发布默认 `canvas_artifact`，`scope=finding` 禁止 `canvas_artifact` 且默认 `project_reusable`） | Scheduler `createSharedAsset` → BlobStore `put` |
 

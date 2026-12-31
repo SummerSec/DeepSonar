@@ -59,6 +59,10 @@ export {
 
 export type WaitingHumanSelfHealIneligibleReason =
   | "not_goal_autopilot_canvas"
+  | "supersede_round_mismatch"
+  | "supersede_platform_blocker_required"
+  | "supersede_human_reply"
+  | "supersede_confirmed_finding"
   | "reached_supersede_limit"
   | "unsettled_external_effects"
   | "no_in_scope_immutable_config_conflict";
@@ -91,23 +95,30 @@ export function evaluateWaitingHumanSelfHealEligibility(input: {
       self_heal_ineligible_reason: "not_goal_autopilot_canvas",
     };
   }
+  const deny = (reason: WaitingHumanSelfHealIneligibleReason, hint: string): WaitingHumanSelfHealEligibility => ({
+    self_heal_eligible: false,
+    can_self_heal_egress_conflict: canSelfHealEgressConflict,
+    has_unbound_project_assets: hasUnboundProjectAssets,
+    self_heal_hints: [hint],
+    self_heal_ineligible_reason: reason,
+  });
+  if (!detail.same_goal_round) {
+    return deny("supersede_round_mismatch", "原画布不属于当前目标轮次，不能跨轮次替换。");
+  }
+  if (!detail.only_authorization_blockers) {
+    return deny("supersede_platform_blocker_required", "仅能替换全部等待作业都因开放的授权类平台阻塞而暂停的画布。保留人工复核、凭据、材料和业务决策请求。");
+  }
+  if (detail.has_human_messages) {
+    return deny("supersede_human_reply", "原画布已有人工回复，不能自动归档。");
+  }
+  if (detail.has_confirmed_findings) {
+    return deny("supersede_confirmed_finding", "原画布已有确认的发现，不能自动归档。");
+  }
   if (detail.supersede_count >= MAX_SELF_HEAL_SUPERSEDES_PER_LINEAGE) {
-    return {
-      self_heal_eligible: false,
-      can_self_heal_egress_conflict: canSelfHealEgressConflict,
-      has_unbound_project_assets: hasUnboundProjectAssets,
-      self_heal_hints: ["已达到单条任务自愈替换上限，必须交由人工处理。"],
-      self_heal_ineligible_reason: "reached_supersede_limit",
-    };
+    return deny("reached_supersede_limit", "已达到单条任务自愈替换上限，必须交由人工处理。");
   }
   if (detail.has_unsettled_effects) {
-    return {
-      self_heal_eligible: false,
-      can_self_heal_egress_conflict: canSelfHealEgressConflict,
-      has_unbound_project_assets: hasUnboundProjectAssets,
-      self_heal_hints: ["画布存在未决外部效果（effect_pending/unknown），严禁自动替换或重放。"],
-      self_heal_ineligible_reason: "unsettled_external_effects",
-    };
+    return deny("unsettled_external_effects", "画布存在未决外部效果（effect_pending/unknown），严禁自动替换或重放。");
   }
 
   if (canSelfHealEgressConflict) {
@@ -136,7 +147,7 @@ export function evaluateWaitingHumanSelfHealEligibility(input: {
   };
 }
 
-async function listActiveProjectSharedAssetVersionIds(
+export async function listActiveProjectSharedAssetVersionIds(
   db: typeof sql,
   projectId: string,
 ): Promise<string[]> {

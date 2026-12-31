@@ -15,7 +15,7 @@ import type { BrokerDependencies } from "./config.js";
 import type { BrokerDevice, DeviceRunner } from "./device.js";
 import { hdcDevices, hdcRunner } from "./hdc.js";
 import { LeaseStore } from "./leases.js";
-import { DeviceRegistry } from "./registry.js";
+import { DeviceRegistry, ExpectedDevice } from "./registry.js";
 
 /**
  * Device broker HTTP 面（#495 Phase 1）。路径与 DeviceLeaseGrant 契约由 shared-types 单源定义：
@@ -33,6 +33,7 @@ const AcquireBody = z
     project_id: z.string().min(1).max(200),
     transport: z.string().min(1).max(32),
     device_key: z.string().min(1).max(200).nullish(),
+    eligible_keys: z.array(z.string().min(1).max(200)).max(256).optional(),
     model: z.string().min(1).max(120).nullish(),
     exclusive: z.boolean().default(true),
     ttl_sec: z.number().int().min(60).max(86_400).optional(),
@@ -51,18 +52,7 @@ const ReleaseBody = z
 const ReconcileBody = z
   .object({
     revision: z.number().int().min(0),
-    devices: z
-      .array(
-        z
-          .object({
-            key: z.string().min(1).max(200),
-            transport: z.enum(["adb", "hdc"]),
-            model: z.string().max(120).nullish(),
-            enabled: z.boolean().optional(),
-          })
-          .strict(),
-      )
-      .max(256),
+    devices: z.array(ExpectedDevice).max(256),
   })
   .strict();
 
@@ -72,7 +62,6 @@ export type BrokerServerOptions = {
   run?: DeviceRunner;
   /** 允许测试注入 stub hdc；默认执行真实 hdc。 */
   hdcRun?: DeviceRunner;
-  store?: LeaseStore;
   /** 平台准入登记表；默认按 config 构造并从状态文件恢复。 */
   registry?: DeviceRegistry;
   /** 设备枚举：默认 adb + hdc 各枚举一次（单路失败不拖垮另一路）。 */
@@ -101,14 +90,12 @@ export function buildBrokerServer(
       created.load();
       return created;
     })();
-  const store =
-    options.store ??
-    new LeaseStore({
-      allowedKeys: config.allowedKeys,
-      leaseSecret: config.leaseSecret,
-      ttlDefaultSec: config.leaseTtlSecDefault,
-      ttlMaxSec: config.leaseTtlSecMax,
-    });
+  const store = new LeaseStore({
+    registry,
+    leaseSecret: config.leaseSecret,
+    ttlDefaultSec: config.leaseTtlSecDefault,
+    ttlMaxSec: config.leaseTtlSecMax,
+  });
   const enumerate =
     options.enumerate ??
     (async (): Promise<BrokerDevice[]> => {
@@ -184,8 +171,8 @@ export function buildBrokerServer(
   app.get("/rig/devices", async (request, reply) => {
     if (!inboundAllowed(request))
       return denyInbound(reply, 401, "unauthorized", "invalid broker token");
-    const snapshot = registry.snapshot();
     const enumerated = await enumerate().catch(() => []);
+    const snapshot = registry.snapshot();
     return {
       revision: snapshot.revision,
       pushed_at: snapshot.pushedAt,
@@ -260,7 +247,7 @@ export function buildBrokerServer(
         model: device.model,
         state: device.state,
         transport: device.transport,
-        whitelisted: config.allowedKeys.includes(device.key),
+        whitelisted: true,
       })),
     };
   });
@@ -304,9 +291,9 @@ export function buildBrokerServer(
         `broker 未配置可被沙箱访问的 ${body.transport} 端点主机`,
       );
     }
-    const devices = (await enumerate()).filter((device) =>
-      registry.isUsable(device),
-    );
+    // Scheduler 的实时范围只能收窄候选集，不能覆盖 rig 准入或项目授权。
+    const eligible = body.eligible_keys && new Set(body.eligible_keys);
+    const devices = await enumerate();
     const outcome = await store.acquire(
       {
         jobId: body.job_id,
@@ -318,7 +305,7 @@ export function buildBrokerServer(
         exclusive: body.exclusive,
         ttlSec: body.ttl_sec ?? config.leaseTtlSecDefault,
       },
-      devices,
+      eligible ? devices.filter(({ key }) => eligible.has(key)) : devices,
     );
     if (!outcome.ok) {
       await audit({
@@ -348,8 +335,7 @@ export function buildBrokerServer(
     const grant = {
       lease_id: lease.leaseId,
       device_key: lease.deviceKey,
-      model:
-        devices.find((device) => device.key === lease.deviceKey)?.model ?? null,
+      model: outcome.device.model,
       transport: lease.transport,
       endpoint,
       token: lease.token,

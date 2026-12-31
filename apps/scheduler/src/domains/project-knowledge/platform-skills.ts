@@ -4,7 +4,7 @@ import { KNOWLEDGE_FIXED_CASES, KNOWLEDGE_CASE_POLICY_VERSION } from "./case-pol
 import { DEEPSONAR_CONTROL_SKILL } from "../../platform-control-skill.js";
 import { countFrozenJobSkillCatalog, type FrozenJobSkillCatalog } from "../../job-skill-catalog.js";
 import { buildSkillRouterDescription, type SkillRouterIndex } from "./skill-router.js";
-import { canonical, sha256 } from "./types.js";
+import { countFrozenKnowledgeForPrompt, type KnowledgePromptCatalog } from "./catalog-snapshot.js";
 
 const DISCOVERY_NAME = "deepsonar-skill-discovery";
 const DISCOVERY_BODY = `# 按需发现与使用知识
@@ -142,7 +142,7 @@ const MEMORY_ISOLATED_JOB_TYPES = new Set([
 export function projectKnowledgeReuseHint(snapshot: {
   knowledge_assignment?: unknown;
   platform_tools?: readonly string[];
-  project_knowledge_catalog?: { entries: Array<{ kind: string }>; hash: string };
+  project_knowledge_catalog?: KnowledgePromptCatalog;
   job_skill_catalog?: FrozenJobSkillCatalog | null;
 }, jobType: string, projectId?: string): string {
   if (snapshot.knowledge_assignment) return "";
@@ -154,12 +154,9 @@ export function projectKnowledgeReuseHint(snapshot: {
   const canPullSkill = tools.includes("pull_skill");
   const canDiscoverAndPullSkill = (hasSearchSkills || hasListSkills) && canPullSkill;
 
-  const catalog = snapshot.project_knowledge_catalog;
-  const catalogValid = Boolean(catalog?.entries.length && catalog.hash === sha256(canonical(catalog.entries)));
-  const memory = catalogValid && canReadMemory
-    ? catalog!.entries.filter(entry => entry.kind === "memory").length : 0;
-  const projectSkills = catalogValid && canDiscoverAndPullSkill
-    ? catalog!.entries.filter(entry => entry.kind === "skill").length : 0;
+  const counts = countFrozenKnowledgeForPrompt(snapshot.project_knowledge_catalog);
+  const memory = canReadMemory ? counts.memory : 0;
+  const projectSkills = canDiscoverAndPullSkill ? counts.skill : 0;
   const externalCatalog = canDiscoverAndPullSkill
     ? countFrozenJobSkillCatalog(snapshot.job_skill_catalog, projectId)
     : { sourceCount: 0, moduleCount: 0 };

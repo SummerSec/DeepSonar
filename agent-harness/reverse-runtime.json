@@ -65,7 +65,7 @@
   "skill": {
     "id": "deepsonar-rea-cli",
     "path": "skills/deepsonar-rea-cli/SKILL.md",
-    "content_hash": "sha256:e1f81298196028c8fd96636bd9c2ab7339ece1862337e9f3511ff1feeb5b2a73"
+    "content_hash": "sha256:8b7bd5c0bfb02b00843ae52c1488e29395b2bb9dfbedf7c533b488147ddbd9a0"
   },
   "toolsets": {
     "reverse": {

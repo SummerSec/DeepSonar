@@ -3,6 +3,7 @@ import test from "node:test";
 import { verifyDeviceLeaseToken } from "@deepsonar/shared-types";
 import type { BrokerDevice } from "./device.js";
 import { LeaseStore } from "./leases.js";
+import { DeviceRegistry } from "./registry.js";
 
 const SECRET = "broker-lease-secret-0123456789abcdef";
 const device: BrokerDevice = {
@@ -19,15 +20,21 @@ const hdcDevice: BrokerDevice = {
   transport: "hdc",
 };
 
+const shared = { key: device.key, transport: device.transport, project_id: null };
+
+function makeRegistry(ceilingKeys: string[], trustPlatform = true) {
+  return new DeviceRegistry({ ceilingKeys, trustPlatform, statePath: null });
+}
+
 function store(
   options: {
-    allowedKeys?: string[];
+    registry?: DeviceRegistry;
     now?: () => number;
     ttlMaxSec?: number;
   } = {},
 ) {
   return new LeaseStore({
-    allowedKeys: options.allowedKeys ?? ["rig-1"],
+    registry: options.registry ?? makeRegistry([device.key]),
     leaseSecret: SECRET,
     ttlDefaultSec: 900,
     ttlMaxSec: options.ttlMaxSec ?? 3600,
@@ -47,7 +54,7 @@ const acquireInput = {
 };
 
 test("hdc leases bind their transport and never cross-match adb devices", async () => {
-  const s = store({ allowedKeys: [hdcDevice.key] });
+  const s = store({ registry: makeRegistry([hdcDevice.key]) });
   // adb 请求拿不到 hdc 设备。
   const crossMatch = await s.acquire(acquireInput, [hdcDevice]);
   assert.equal(crossMatch.ok, false);
@@ -97,7 +104,7 @@ test("acquire only grants whitelisted devices and mints a verifiable short-lived
   );
 
   // 名单外的设备与未实现的传输都不发租约（fail closed）。
-  const notWhitelisted = await store({ allowedKeys: [] }).acquire(
+  const notWhitelisted = await store({ registry: makeRegistry([]) }).acquire(
     acquireInput,
     [device],
   );
@@ -130,6 +137,103 @@ test("one device holds at most one live lease and re-acquire is refused", async 
     true,
   );
   assert.equal(s.release("unknown-lease", "released").lease, null);
+});
+
+test("首次同步即为空集合时，环境名单不能重新放行设备", () => {
+  const registry = makeRegistry([device.key]);
+  assert.equal(registry.mode(), "env-legacy");
+  assert.equal(registry.isUsable(device), true);
+  registry.apply({ revision: 0, devices: [] });
+  assert.equal(registry.reconciled(), true);
+  assert.equal(registry.mode(), "platform-and-ceiling");
+  assert.equal(registry.isUsable(device), false);
+});
+
+test("同一设备组跳过忙碌设备，指定设备时不改租其他设备", async () => {
+  const second = { ...device, key: "rig-2" };
+  const pool = [device, second];
+  const s = store({ registry: makeRegistry([device.key, second.key]) });
+  const first = await s.acquire(acquireInput, pool);
+  assert.ok(first.ok);
+  assert.equal(first.lease.deviceKey, device.key);
+  assert.deepEqual(
+    await s.acquire({ ...acquireInput, deviceKey: device.key }, pool),
+    { ok: false, reason: "device_busy" },
+  );
+  const next = await s.acquire(
+    { ...acquireInput, jobId: "job-2", model: device.model },
+    pool,
+  );
+  assert.ok(next.ok);
+  assert.equal(next.lease.deviceKey, second.key);
+  assert.deepEqual(await s.acquire(acquireInput, pool), {
+    ok: false,
+    reason: "device_busy",
+  });
+});
+
+for (const mode of ["env-legacy", "platform", "platform-and-ceiling"]) {
+  test(`${mode}：仅在准入范围内并发分配，不重复签发`, async () => {
+    const pair = [device, { ...device, key: "rig-2" }];
+    const pool = [{ ...device, key: "rig-3" }, ...pair];
+    const registry = makeRegistry(
+      mode === "platform" ? [] : ["rig-1", "rig-2"],
+    );
+    if (mode !== "env-legacy") {
+      registry.apply({
+        revision: 1,
+        devices: (mode === "platform" ? pair : pool).map(({ key }) => ({ ...shared, key })),
+      });
+    }
+    assert.equal(registry.mode(), mode);
+    const s = store({ registry });
+    const [first, second] = await Promise.all([
+      s.acquire(acquireInput, pool),
+      s.acquire({ ...acquireInput, jobId: "job-2" }, pool),
+    ]);
+    assert.ok(first.ok && second.ok);
+    assert.equal(first.lease.deviceKey, "rig-1");
+    assert.equal(second.lease.deviceKey, "rig-2");
+    assert.deepEqual(await s.acquire(acquireInput, pool), {
+      ok: false,
+      reason: "device_busy",
+    });
+  });
+}
+
+test("签发期间撤销准入时不发租约，重新准入后可再租", async () => {
+  const registry = makeRegistry([]);
+  registry.apply({ revision: 1, devices: [shared] });
+  const s = store({ registry });
+  const pending = s.acquire(acquireInput, [device]);
+  registry.apply({ revision: 2, devices: [] });
+  assert.deepEqual(await pending, { ok: false, reason: "not_whitelisted" });
+  assert.deepEqual(s.list(), []);
+  registry.apply({ revision: 3, devices: [shared] });
+  assert.ok((await s.acquire(acquireInput, [device])).ok);
+});
+
+test("签发期间设备转入其他项目时拒绝租约，原签发预留可释放", async () => {
+  const registry = makeRegistry([]);
+  registry.apply({ revision: 1, devices: [shared] });
+  const s = store({ registry });
+  const pending = s.acquire(acquireInput, [device]);
+  registry.apply({ revision: 2, devices: [{ ...shared, project_id: "other" }] });
+  assert.deepEqual(await pending, { ok: false, reason: "not_whitelisted" });
+  assert.deepEqual(s.list(), []);
+  assert.ok((await s.acquire({ ...acquireInput, projectId: "other" }, [device])).ok);
+});
+
+test("未授权平台或同名设备传输类型不符时不发租约", async () => {
+  const untrusted = makeRegistry([], false);
+  untrusted.apply({ revision: 1, devices: [shared] });
+  assert.equal(untrusted.mode(), "deny-all");
+  const mismatched = makeRegistry([]);
+  mismatched.apply({ revision: 1, devices: [{ ...shared, transport: "hdc" }] });
+  for (const registry of [untrusted, mismatched]) {
+    const result = await store({ registry }).acquire(acquireInput, [device]);
+    assert.deepEqual(result, { ok: false, reason: "not_whitelisted" });
+  }
 });
 
 test("ttl is bounded by the broker ceiling and expiry frees the device", async () => {

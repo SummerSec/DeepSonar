@@ -5,6 +5,7 @@ import {
   WORKSPACE_SNAPSHOT_MOUNT_PATHS,
   WORKSPACE_SNAPSHOT_MOUNT_ROOT,
   WorkspaceSnapshotFrozenRef,
+  type ProjectWorkspaceSnapshotListResponse,
   type WorkspaceSnapshotKind,
   type WorkspaceSnapshotOrigin,
   type WorkspaceSnapshotStatus,
@@ -122,8 +123,8 @@ export function publicWorkspaceSnapshotView(record: WorkspaceSnapshotRecord) {
   return {
     ...rest,
     mount_path: mountPathForWorkspaceSnapshot(record.kind),
-    authoritative_truth: false,
-    is_finding: false,
+    authoritative_truth: false as const,
+    is_finding: false as const,
   };
 }
 
@@ -411,7 +412,7 @@ export async function listCanvasWorkspaceSnapshots(
        AND s.canvas_id = ${input.canvasId}
        AND (${kindFilter}::text IS NULL OR s.kind = ${kindFilter})
        AND (${Boolean(input.includeInactive)}::boolean OR s.status = 'active')
-     ORDER BY s.created_at DESC, s.snapshot_version DESC
+     ORDER BY s.created_at DESC, s.snapshot_version DESC, s.id DESC
      LIMIT ${limit} OFFSET ${offset}`;
   return {
     items: rows.map((row) => ({
@@ -421,6 +422,89 @@ export async function listCanvasWorkspaceSnapshots(
     })),
     limit,
     offset,
+  };
+}
+
+/**
+ * 项目级只读工作区快照分页清单（#2016）。
+ * 复用 `canvas_workspace_snapshots_canvas_idx` 的 `project_id` 前导列，零 Schema 变更。
+ */
+export async function listProjectWorkspaceSnapshots(
+  db: DbHandle,
+  input: {
+    projectId: string;
+    kind?: WorkspaceSnapshotKind;
+    status?: WorkspaceSnapshotStatus;
+    canvasId?: string;
+    actorProjectScope?: string | null;
+    limit?: number;
+    offset?: number;
+  },
+): Promise<ProjectWorkspaceSnapshotListResponse> {
+  if (input.actorProjectScope && input.actorProjectScope !== input.projectId) {
+    throw new WorkspaceSnapshotError("workspace_snapshot_project_scope_forbidden", "无权访问目标项目的工作区快照。", {
+      statusCode: 403,
+    });
+  }
+  const [project] = await db`SELECT id FROM projects WHERE id = ${input.projectId}`;
+  if (!project) {
+    throw new WorkspaceSnapshotError("workspace_snapshot_project_not_found", "目标项目不存在。", {
+      statusCode: 404,
+    });
+  }
+  const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), 100);
+  const offset = Math.max(Math.trunc(input.offset ?? 0), 0);
+  const kindFilter = input.kind ?? null;
+  const statusFilter = input.status ?? null;
+  const canvasFilter = input.canvasId?.trim() || null;
+
+  const [countRow] = await db`
+    SELECT COUNT(*)::int AS total
+      FROM canvas_workspace_snapshots s
+     WHERE s.project_id = ${input.projectId}
+       AND (${kindFilter}::text IS NULL OR s.kind = ${kindFilter})
+       AND (${statusFilter}::text IS NULL OR s.status = ${statusFilter})
+       AND (${canvasFilter}::text IS NULL OR s.canvas_id = ${canvasFilter})`;
+
+  const rows = await db`
+    SELECT s.*, b.archive_bytes, b.unpacked_bytes, b.file_count, b.blob_uri,
+           c.title AS canvas_title,
+           COALESCE(ref_stats.total_ref_count, 0)::int AS total_ref_count,
+           COALESCE(ref_stats.active_ref_count, 0)::int AS active_ref_count
+      FROM canvas_workspace_snapshots s
+      JOIN workspace_snapshot_blobs b ON b.content_sha256 = s.content_sha256
+      LEFT JOIN canvases c ON c.id = s.canvas_id AND c.project_id = s.project_id
+      LEFT JOIN LATERAL (
+        SELECT COUNT(DISTINCT r.job_id)::int AS total_ref_count,
+               COUNT(DISTINCT r.job_id) FILTER (
+                 WHERE j.status IN ('pending', 'claimed', 'provisioning', 'running', 'waiting_human')
+                    OR EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = j.id AND a.status = 'active')
+               )::int AS active_ref_count
+          FROM job_workspace_snapshots r
+          JOIN jobs j ON j.id = r.job_id
+         WHERE r.snapshot_id = s.id
+      ) ref_stats ON TRUE
+     WHERE s.project_id = ${input.projectId}
+       AND (${kindFilter}::text IS NULL OR s.kind = ${kindFilter})
+       AND (${statusFilter}::text IS NULL OR s.status = ${statusFilter})
+       AND (${canvasFilter}::text IS NULL OR s.canvas_id = ${canvasFilter})
+     ORDER BY s.created_at DESC, s.snapshot_version DESC, s.id DESC
+     LIMIT ${limit} OFFSET ${offset}`;
+
+  const total = Number((countRow as Record<string, unknown> | undefined)?.total ?? 0);
+  const items = rows.map((row) => ({
+    ...publicWorkspaceSnapshotView(toRecord(row as Record<string, unknown>)),
+    canvas_title: row.canvas_title == null ? null : String(row.canvas_title),
+    active_ref_count: Number(row.active_ref_count ?? 0),
+    total_ref_count: Number(row.total_ref_count ?? 0),
+  }));
+  return {
+    project_id: input.projectId,
+    items,
+    total,
+    limit,
+    offset,
+    has_more: offset + items.length < total,
   };
 }
 

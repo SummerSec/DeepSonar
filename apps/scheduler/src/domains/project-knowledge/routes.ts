@@ -3,7 +3,7 @@ import { z } from "zod";
 import { TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
 import { audit } from "../../audit.js";
 import { actorHasScope, type Actor } from "../../auth.js";
-import { readableVersionKeysJson, readableVersionSources } from "./version-visibility.js";
+import { publicKnowledgeItem, publicKnowledgeVersion, readableVersionKeysJson, readableVersionSources } from "./version-visibility.js";
 import { type Eligibility } from "./eligibility.js";
 import { assessKnowledgeRetirementProtection, readVersionEligibilityMap } from "./retirement.js";
 import { sql } from "../../db.js";
@@ -67,7 +67,7 @@ export function errorReply(reply: FastifyReply, error: unknown): FastifyReply {
   return reply.code(500).send({ error_code: "KNOWLEDGE_MANAGEMENT_ERROR", error: "知识管理请求失败" });
 }
 
-function access(req: FastifyRequest, reply: FastifyReply, projectId: string, write = false): boolean {
+function access(req: FastifyRequest, reply: FastifyReply, projectId: string, write = false): req is FastifyRequest & { actor: Actor } {
   if (!projectScopeAllows(req.actor?.projectId ?? null, projectId)
     || !req.actor || !actorHasScope(req.actor, write ? "projects:write" : "projects:read")
     || (write && req.actor.role === "viewer")) {
@@ -77,8 +77,6 @@ function access(req: FastifyRequest, reply: FastifyReply, projectId: string, wri
   return true;
 }
 
-// Evaluation-only drafts use the existing version store, but stay private to the
-// source-checked closeout detail. A revision must not hide the existing active item.
 /** 无权读原始资料的人看不到受限版本的来源字段（#1286）。 */
 function redactVersionSources(rows: Row[], actor: Actor | undefined): Row[] {
   if (actor && actorHasScope(actor, "tasks:read")) return rows;
@@ -89,28 +87,25 @@ function redactVersionSources(rows: Row[], actor: Actor | undefined): Row[] {
   });
 }
 
-export function publicKnowledgeVersion(db: Db) {
-  return db`NOT EXISTS (SELECT 1 FROM project_knowledge_proposals p JOIN project_knowledge_work w ON w.id=p.work_id
-    WHERE p.project_id=v.project_id AND p.candidate_version_id=v.id AND w.trigger_key LIKE ${CLOSEOUT_EVALUATION_PREFIX + "%"})`;
-}
-
-export function publicKnowledgeItem(db: Db) {
-  return db`(i.active_version_id IS NOT NULL OR NOT EXISTS (
-    SELECT 1 FROM project_knowledge_versions v WHERE v.project_id=i.project_id AND v.item_id=i.id AND NOT (${publicKnowledgeVersion(db)})))`;
-}
-
 async function itemFor(db: Db, projectId: string, itemId: string): Promise<Row | undefined> {
   const [item] = await db`SELECT i.* FROM project_knowledge_items i WHERE i.project_id=${projectId} AND i.id=${itemId} AND ${publicKnowledgeItem(db)}`;
   return item as Row | undefined;
 }
 
 async function versionFor(db: Db, projectId: string, itemId: string, versionId: string,
-  actor?: Actor): Promise<Row | undefined> {
+  actor: Actor): Promise<Row | undefined> {
   const keysText = await readableVersionKeysJson(db, actor, projectId);
   const [version] = await db`SELECT v.* FROM project_knowledge_versions v
     WHERE v.project_id=${projectId} AND v.item_id=${itemId} AND v.id=${versionId} AND ${publicKnowledgeVersion(db)}
       AND ${readableVersionSources(db, keysText)}`;
   return version as Row | undefined;
+}
+
+/** 授权和撤销先锁定同一精确版本，再按最新来源权限和送评状态判断。 */
+async function lockVisibleVersion(tx: Db, projectId: string, itemId: string, versionId: string, actor: Actor) {
+  const [locked] = await tx`SELECT id FROM project_knowledge_versions
+    WHERE project_id=${projectId} AND item_id=${Id.parse(itemId)} AND id=${Id.parse(versionId)} FOR UPDATE`;
+  return locked && versionFor(tx, projectId, itemId, versionId, actor);
 }
 
 /** #1321：按版本聚合只读使用统计；失败时返回 available=false（不是零）。 */
@@ -532,7 +527,7 @@ export function registerProjectKnowledgeRoutes(
       const { id, itemId, versionId } = req.params as { id: string; itemId: string; versionId: string };
       const projectId = Id.parse(id);
       if (!access(req, reply, projectId)) return;
-      const version = await versionFor(db, projectId, Id.parse(itemId), Id.parse(versionId));
+      const version = await versionFor(db, projectId, Id.parse(itemId), Id.parse(versionId), req.actor);
       if (!version) return reply.code(404).send({ error_code: "KNOWLEDGE_VERSION_NOT_FOUND" });
       const input = FeedbackList.parse(req.query);
       const canSeeSources = req.actor ? actorHasScope(req.actor, "tasks:read") : false;
@@ -559,7 +554,7 @@ export function registerProjectKnowledgeRoutes(
       const { id, itemId, versionId } = req.params as { id: string; itemId: string; versionId: string };
       const projectId = Id.parse(id);
       if (!access(req, reply, projectId)) return;
-      if (!await versionFor(db, projectId, Id.parse(itemId), Id.parse(versionId))) {
+      if (!await versionFor(db, projectId, Id.parse(itemId), Id.parse(versionId), req.actor)) {
         return reply.code(404).send({ error_code: "KNOWLEDGE_VERSION_NOT_FOUND" });
       }
       return await db`SELECT id,owner_project_id,item_id,version_id,grantee_project_id,granted_by,revoked_at,created_at
@@ -578,17 +573,13 @@ export function registerProjectKnowledgeRoutes(
       const [grantee] = await db`SELECT id FROM projects WHERE id=${body.grantee_project_id} AND status<>'archived'`;
       if (!grantee) return reply.code(404).send({ error_code: "KNOWLEDGE_GRANTEE_NOT_FOUND" });
       const result = await db.begin(async (tx) => {
-        // The version lock serializes grant creation with version revocation.
-        const [version] = await tx`SELECT v.id,v.revoked_at,i.kind FROM project_knowledge_versions v
-          JOIN project_knowledge_items i ON i.project_id=v.project_id AND i.id=v.item_id
-          WHERE v.project_id=${projectId} AND v.item_id=${Id.parse(itemId)}
-            AND v.id=${Id.parse(versionId)} FOR UPDATE OF v`;
-        if (!version) return { state: "missing" as const };
-        if (version.kind !== "skill" || version.revoked_at) return { state: "denied" as const };
-        if (!(await approvedKnowledgeVersion(tx as unknown as Db, projectId, versionId))) return { state: "denied" as const };
+        // SAFETY: 只借用事务句柄加锁和执行同一事务内的 SQL 查询。
+        const dbTx = tx as unknown as Db;
+        if (!(await lockVisibleVersion(dbTx, projectId, itemId, versionId, req.actor))) return { state: "missing" as const };
+        if (!(await approvedKnowledgeVersion(dbTx, projectId, versionId))) return { state: "denied" as const };
         const [grant] = await tx`INSERT INTO project_knowledge_grants
           (owner_project_id,item_id,version_id,grantee_project_id,granted_by)
-          VALUES(${projectId},${itemId},${versionId},${body.grantee_project_id},${req.actor!.name})
+          VALUES(${projectId},${itemId},${versionId},${body.grantee_project_id},${req.actor.name})
           ON CONFLICT (version_id,grantee_project_id) WHERE revoked_at IS NULL DO NOTHING
           RETURNING id,owner_project_id,item_id,version_id,grantee_project_id,granted_by,revoked_at,created_at`;
         return grant ? { state: "created" as const, grant } : { state: "exists" as const };
@@ -626,10 +617,13 @@ export function registerProjectKnowledgeRoutes(
       if (!access(req, reply, projectId, true)) return;
       const body = RevokeBody.parse(req.body);
       const result = await db.begin(async (tx) => {
+        // SAFETY: 可见性查询与撤销共用当前事务的行锁，不另开连接。
+        const dbTx = tx as unknown as Db;
+        if (!(await lockVisibleVersion(dbTx, projectId, itemId, versionId, req.actor))) return null;
         const [version] = await tx`UPDATE project_knowledge_versions
           SET revoked_at=now(),revoked_reason=${body.reason}
-          WHERE project_id=${projectId} AND item_id=${Id.parse(itemId)}
-            AND id=${Id.parse(versionId)} AND revoked_at IS NULL
+          WHERE project_id=${projectId} AND item_id=${itemId}
+            AND id=${versionId} AND revoked_at IS NULL
           RETURNING id,item_id,version,revoked_at,revoked_reason`;
         if (!version) return null;
         await tx`UPDATE project_knowledge_grants SET revoked_at=now()

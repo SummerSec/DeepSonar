@@ -160,8 +160,11 @@ if (!testDatabaseUrl) {
             (${projectB}::uuid, ${jobOther}::uuid, 'fp-other', 'Foreign Project Finding Excluded', 'critical', 'confirmed', 'open')`;
 
         const catalogEntries = [
-          { kind: "memory", title: "PRIVATE_MEMORY_SECRET_TITLE" },
-          { kind: "skill", title: "PRIVATE_SKILL_SECRET_TITLE" },
+          { kind: "memory", title: "PRIVATE_MEMORY_SECRET_TITLE", prompt_visible: true },
+          { kind: "skill", title: "PRIVATE_SKILL_SECRET_TITLE", prompt_visible: true },
+          // 受限条目和未标记的历史条目均不计入提示。
+          { kind: "memory", prompt_visible: false },
+          { kind: "skill" },
         ];
         const snapshot = {
           role_kind: "hub",
@@ -207,8 +210,10 @@ if (!testDatabaseUrl) {
         });
         assert.match(prompt, /历史 Finding 5 条（跨 2 个历史任务，已确认 1 条，已排除\/误报 3 条）/);
         assert.match(prompt, /项目 Memory 1 条、项目 Skill 1 条/);
-        assert.match(prompt, /授权共享资产候选 2 个（其中 1 个暂无结构化分类，含 1 个历史 Agent 产出资产）/);
+        assert.match(prompt, /授权共享资产候选 2 个。/);
+        assert.match(prompt, /默认按任务上下文与复用热度软排序/);
         assert.equal(prompt.includes("PRIVATE_MEMORY_SECRET_TITLE"), false);
+        assert.equal(prompt.includes("PRIVATE_SKILL_SECRET_TITLE"), false);
         assert.equal(prompt.includes("do-not-leak-agent.bin"), false);
 
         // canvasId=null 计入同项目全部 3 个历史画布的 6 条 Finding

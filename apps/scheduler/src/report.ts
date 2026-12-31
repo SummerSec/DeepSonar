@@ -15,6 +15,7 @@ import { isRetryableDatabaseConflict } from "./db-conflict-retry.js";
 import { freezeJobRuntimeConfiguration } from "./job-runtime-freeze.js";
 import { taskReportCoverageOk } from "./report-coverage.js";
 import { sql } from "./db.js";
+import { withoutHumanEvidence } from "./finding-evidence.js";
 import {
   fixedPriorityForJob,
   maybeTriggerHub,
@@ -604,6 +605,8 @@ export async function buildFindingReportInput(
     missing?: string[];
   };
 
+  // 单项报告的读者不一定有 tasks:read，确定性生成和模型润色必须使用相同的受限输入。
+  const { findings: [subject] } = await withoutHumanEvidence(db, [finding]);
   const input: FindingReportInput = {
     task_outcome: await loadTaskOutcomeReport(db, String(finding.canvas_id), String(finding.project_id), [findingId]),
     scope: "finding",
@@ -626,7 +629,7 @@ export async function buildFindingReportInput(
       profile: String(finding.profile),
       category: (finding.category as string | null) ?? null,
       tags: (finding.tags_json as string[]) ?? [],
-      evidence_refs: (finding.evidence_refs_json as string[]) ?? [],
+      evidence_refs: (subject.evidence_refs_json as string[]) ?? [],
       scoring: Object.keys((finding.scoring_json ?? {}) as Record<string, unknown>).length
         ? (finding.scoring_json as Record<string, unknown>)
         : null,

@@ -1,7 +1,7 @@
 # DeepSonar Management API 契约
 
 > 状态：当前集成分支 API 参考；字段与授权以运行时 schema 和宿主实现为准，未验收范围明确保留。
-> 同步日期：2026-12-29
+> 同步日期：2026-12-31
 
 > **权威机器可读 schema（运行时）**：调度器提供以下豁免鉴权端点，优先以此为准。
 > - `GET /openapi.json` — OpenAPI 3.0.3 完整 JSON
@@ -50,7 +50,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | GET | /openapi.json | 豁免 | OpenAPI 3.0.3 完整文档 |
 | GET | /schema | 豁免 | `?format=openapi`（默认）/ `summary` / `markdown` |
 | GET | /schema.md | 豁免 | Markdown 契约（本文件） |
-| GET | /metrics | admin | Prometheus 文本 |
+| GET | /metrics | admin | 全平台 Prometheus 文本。仅未绑定项目的管理员可读。启用认证时，未认证返回 401，缺少 admin 返回 403，项目级 admin 返回 `403 PROJECT_SCOPE_FORBIDDEN`。本地关闭认证且未提供 Token 时使用内部管理员身份。 |
 | GET | /workers | admin | 执行面 worker 注册表（无凭据） |
 | POST | /workers/register | 豁免（bootstrap token） | `{node_id,endpoint,opensandbox_api_key,capacity,protocol_version,platform_version,deployment_generation}`；返回一次性 `node_token`。不能占用保留 `local`（及 `DEEPSONAR_WORKER_LOCAL_ID`），已有节点重新准入必须携 `X-DeepSonar-Worker-Node-Token` 验证原身份；受管 generation 还必须携独立 `X-DeepSonar-Worker-Generation-Token`，不能仅凭 bootstrap token 换 id 绕过；远程 endpoint 拒绝 loopback / link-local / `169.254.0.0/16` / 不可路由地址。按 IP 限流并写审计 |
 | POST | /workers/heartbeat | 豁免（node token） | 刷新存活与容量；版本/generation 或受管代次的 X-DeepSonar-Worker-Generation-Token 缺失或不匹配时保持 unavailable，正确心跳也不能自行解除已有 fence；不能改 endpoint / protocol / kind。拒绝改写所有权时 `409 WORKER_HEARTBEAT_OWNERSHIP`。按 IP 限流；拒绝写入审计 |
@@ -141,29 +141,28 @@ CLI 快捷命令：`goal get <projectId>`、`goal set <projectId> --goal <文本
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET / POST | /projects/:id/shared-assets | assets:read / assets:write | 项目目录；GET 支持 `query/limit/offset/label`（可重复 `key=value` 业务标签过滤）与 `lifecycle/artifact_role/domain_tag/source_canvas_id`，POST 为原始字节并要求 `x-asset-key`，可选 `x-asset-lifecycle/x-asset-role/x-asset-tags/x-asset-source-canvas-id` |
-| GET / PATCH | /projects/:id/shared-assets/policy | assets:read / assets:write | 读取或设置 `{platform_enabled, retention_enabled?, retention_days?}`（默认开启 90 天可恢复归档，项目可显式关闭；响应另含只读 `retention_action: "archive"`），读写结果的 `revision` 均为整数，未设置时为 `0` |
-| POST | /projects/:id/shared-assets/retention/sweep | assets:write | 项目级保留策略扫描（按整项资产全部版本统一判定，新版仍活跃/使用时不归档，且保护引用/附件/5 种活跃状态 Job 资产）；默认 `{dry_run: true}` 只读预演，`dry_run: false` 仅执行可恢复归档并记审计，不执行物理 Blob 删除 |
-| GET / POST | /findings/:id/shared-assets | assets:read / assets:write | Finding 工作包；GET 支持 `query/limit/offset/label/lifecycle/artifact_role/domain_tag/source_canvas_id`，服务端校验 Finding 归属项目；POST 禁止 `X-Asset-Lifecycle: canvas_artifact` |
-| GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset/label/lifecycle/artifact_role/domain_tag/source_canvas_id` |
-| POST | /platform/shared-assets/reclassify | assets:manage + admin actor | 管理员显式预览或唤醒全局共享资产规则补算；请求体支持 `{dry_run?}`（`dry_run: true` 只读返回全局 `pending` 且不触发调度；默认 `false` 唤醒后台全局补算并记入全局范围审计，保留人工更正与历史版本） |
+| GET / POST | /projects/:id/shared-assets | assets:read / assets:write | 项目目录；GET 支持 `query/origin/sort(heat|recent|key)/limit/offset/status(active|archived)/label`（可重复 `key=value` 业务标签过滤）与 `kinds/platforms/lifecycle/artifact_role/domain_tag/source_canvas_id`，POST 为原始字节并要求 `x-asset-key`，可选 `x-asset-lifecycle/x-asset-role/x-asset-tags/x-asset-source-canvas-id` |
+| GET / PATCH | /projects/:id/shared-assets/policy | assets:read / assets:write | 读取或设置 `{platform_enabled, retention_enabled?, retention_days?, canvas_artifact_retention_days?, archived_purge_days?}`（默认开启：90 天归档、30 天归档宽限清理、7 天画布工件清理，项目可显式关闭；响应另含只读 `retention_action: "archive"`），读写结果的 `revision` 均为整数，未设置时为 `0` |
+| POST | /projects/:id/shared-assets/retention/sweep | assets:write | 项目级两阶段保留与清理扫描（`project_reusable` 滑动 90 天可恢复归档 → `archived` 30 天宽限且零引用物理清理，`canvas_artifact` 7 天且无活跃任务/零引用物理清理；历史交付/引用/附件不再永久阻止逻辑归档，报告引用与消息附件仍阻止物理清理）；默认 `{dry_run: true}` 只读预演，`dry_run: false` 执行并记审计 |
+| GET / POST | /findings/:id/shared-assets | assets:read / assets:write | Finding 工作包；GET 支持 `query/origin/sort/limit/offset/status/label/kinds/platforms/lifecycle/artifact_role/domain_tag/source_canvas_id`，服务端校验 Finding 归属项目；POST 禁止 `X-Asset-Lifecycle: canvas_artifact` |
+| GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/origin/sort/limit/offset/status/label/kinds/platforms/lifecycle/artifact_role/domain_tag/source_canvas_id` |
 | GET | /shared-assets/:id/content | assets:read | 只下载活跃资产当前版，先核对长度与 SHA-256。项目限定主体读取平台资产需要启用平台策略。响应头 `X-Shared-Asset-Version-Id` 标明版本 |
 | GET | /shared-assets/:id/preview | assets:read | 同下载资格与完整性校验。按 UTF-8 字符边界截断，二进制或非法文本不作文本预览 |
-| GET | /shared-assets/:id | assets:read | 读取当前版文件信息和分类依据，不加载正文。`classification.pending` 表示待补算，期间保留此前的观察与人工值且建议列表为空；`observations.format` 与 `observations.evidence` 采用共享枚举（含 `yaml`、`macos_app_plist`、`conflict` 等），建议不等于人工确认 |
+| GET | /shared-assets/:id | assets:read | 读取当前版文件信息和单轨分类依据（`classification.source` 为 `auto`/`manual`，`observations.format` 与 `observations.evidence` 采用共享枚举），不加载正文 |
 | PATCH | /shared-assets/:id | assets:read + assets:write | 编辑正文、摘要、标签、生命周期（仅限 `project` 资产提升至 `project_reusable`）、工件角色与领域标签，更新与审计原子提交。平台文件的各项更新另查管理员身份 |
-| PATCH | /shared-assets/:id/classification | assets:read + assets:write | 只更正当前版本分类 |
+| PATCH | /shared-assets/:id/classification | assets:read + assets:write | 只修改当前版本单轨分类覆盖（`classification_override`） |
 | POST | /shared-assets/:id/versions | assets:read + assets:write | 上传新版本，保留当前路径和提交时的最新说明 |
 | DELETE | /shared-assets/:id | assets:write | 现要求必传 `X-Expected-Version-Id`（已确认的 `version_id`）。旧页面、独立客户端或滚动更新期间缺头及格式错误返回 `400` 且不修改资产、不写删除审计；服务端严禁自动重取最新版代删，调用方须刷新或升级后再带确认的 `version_id` 提交。正文换版后旧确认返回 `409 asset_version_conflict`，须重新核对并确认。隔离时拒绝。无历史引用时删除元数据，有引用时归档。平台资产另需管理员权限 |
 | POST | /shared-assets/:id/archive | assets:write | 保留原引用和版本，拒绝归档隔离资产。平台资产另需管理员权限 |
 | POST | /shared-assets/:id/promote | assets:read + assets:write | 将 `canvas_artifact` 画布工件提升为 `project_reusable` 项目可复用共享资产并写入 `shared_asset.promote` 持久审计；拒绝平台资产、`finding` 作用域资产、已归档资产与隔离资产 |
-| POST | /shared-assets/:id/restore | assets:write | 恢复处于 `archived` 状态的共享资产为 `active`（记录 `restored_at` 并按当前 `retention_days` 重新计算保留窗口，不伪造预览/下载访问记录；核对数据库资产元数据、归档状态与同作用域活动逻辑键冲突，同事务写审计；不读取或哈希对象正文，原件完整性在 preview/content 读取时校验）。平台资产另需管理员权限 |
+| POST | /shared-assets/:id/restore | assets:write | 恢复处于 `archived` 状态的共享资产为 `active`（记录 `restored_at` 并按当前 `retention_days` 重新计算保留窗口，不伪造预览/下载访问记录；事务内复核写权限、归档状态、同作用域精确逻辑键与前缀路径冲突并写审计，冲突返回 `409 asset_restore_key_conflict`；不读取或哈希对象正文，原件完整性在 preview/content 读取时校验）。平台资产另需管理员权限 |
 
-人用目录中，`domains`、`kinds`、`platforms` 可重复传入[枚举值](../../../packages/shared-types/src/asset-classification.ts)。同一维度任一命中即可，不同维度和关键词同时约束结果。`unclassified` 取一个维度名，不能同时指定该维度值。列表返回 `counts`（含 `exact`、`suggested`、`pending` 与分项）、有效分类、`classification.suggestions` 和修订，当前版详情另给判断依据和更正集合。旧规则待补算期间停用旧建议并保留人工值。默认精确匹配不计建议。指定具体分类后可传 `match=suggested`，只列需要建议才能命中的文件。仅有建议的维度仍属未确定。
+人用目录采用单轨分类（`kinds`、`platforms`[枚举值](../../../packages/shared-types/src/asset-classification.ts)）与开放 `domain_tag` / `artifact_role` / `lifecycle` / `origin` 筛选。同一维度任一命中即可，不同维度、标签和关键词同时约束结果。列表返回 `counts`（含 `total`、`kinds`、`platforms`、`roles`、`domain_tags`）与 `classification.source`（`auto` / `manual`），当前版详情另给识别依据和 `manual_override`。默认按复用热度（`sort=heat`，支持 `heat` / `recent` / `key`）排序。
 
 目录按版本创建时间、资产 ID 倒序分页。同一访问范围、筛选和匹配组内，仅拼接 `result_revision` 相同的页。即使总数相同，修订不同也应重读所需范围。撤权即清空原结果。
 
 - 新建时用 `x-asset-key` 提交相对路径，用正斜杠分隔目录，正文为原始字节。含中文时将路径做 UTF-8 百分号编码并携带 `X-Asset-Key-Encoding: percent`。同名不覆盖。
-- JSON 编辑须带 `expected_version` 与 `expected_metadata_etag`。分类更正仅带 `version_id`、`expected_classification_revision`、`classification_changes`，不得混写正文和说明。每个维度提交完整的 `add` 和 `remove` 数组，传 `null` 恢复自动判断。
+- JSON 编辑须带 `expected_version` 与 `expected_metadata_etag`。分类覆盖仅带 `version_id`、`expected_classification_revision`、`classification_override`（传 `null` 恢复自动判断），不得混写正文和说明。
 - 同一文件上传新版本用 `application/octet-stream`，必传 `X-Expected-Version`，可传 `X-Asset-Content-Type`。不传路径或归属。遇到 `409` 先核对当前版本和修订，禁止自动覆盖。
 
 Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻结的 `list_shared_assets` / `request_shared_asset` / `publish_shared_asset`（通过 Job-scoped Control API `/control/v1/jobs/:jobId/operations/:operationId`）：
@@ -172,10 +171,11 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 - `publish_shared_asset` 支持可选 `summary`、`labels`、`lifecycle`（`canvas_artifact`/`project_reusable`；仅 `scope=project` 在画布内发布默认 `canvas_artifact`，`scope=finding` 禁止 `canvas_artifact` 且默认 `project_reusable`）、`role`（工件角色，默认 `other`）与 `tags`（开放领域/环境标签，最多 16 个，自动继承画布环境与镜像标签），且只能发布普通 `/workspace` 正则文件到 project 或当前绑定 Finding，不能写 platform。
 - `mark_job_done.report_citations` 仅接受本 Attempt 在 `job_attempt_effects` 中已确认交付（`status='settled'` 且 `outcome='delivered'`）的共享资产版本，未交付候选不得冒充本次已读原件。
 
-### Canvas 工作区快照（#1512）
+### Canvas 工作区快照（#1512 / #2016）
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
+| GET | /projects/:id/workspace-snapshots | assets:read | 项目级只读工作区快照分页清单（#2016，零 Schema 变更）；支持 `kind`/`status`/`canvas_id`/`limit`/`offset`，返回 `project_id`/`items`（含 `canvas_title`、`active_ref_count`、`total_ref_count`，剥离 `blob_uri`）/`total`/`has_more`；跨项目返回 403，项目不存在返回 404 |
 | GET / POST | /projects/:id/canvases/:canvasId/workspace-snapshots | assets:read / assets:write | Canvas 只读工作区快照清单与上传（支持 `source_baseline`/`build_and_index_cache`/`analysis_context`）；GET 支持 `kind/limit/offset/include_inactive` 并返回活跃与累计引用计数，POST 接受 `tar.gz` 字节流并在持久化前硬拒路径穿越、符号链接/硬链接与凭据 |
 | GET | /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId | assets:read | 查看单条快照元数据（强制校验 `project_id + canvas_id` 同源） |
 | GET | /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId/archive | assets:read | 下载活跃快照归档；与清单共用同一授权判定，撤销或归档后拒绝 |
@@ -224,6 +224,8 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 
 ### 结果与报告
 
+无 `tasks:read` 时，Finding 列表、详情和处置回包隐藏同一 Finding 上的人工引用，包含人工再次引用的原有证据。不得据此判断证据不存在或已删除。单项报告下载需要 `findings:read`；该 Finding 有人工引用且所选版本的冻结输入含这些引用或无法核实时，下载 Markdown、OpenUI 或 HTML 还需要 `tasks:read`，否则返回 403。
+
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
 | GET | /findings | findings:read | Finding 列表；`?project_id=` / `?canvas_id=`；未分页窗口 500 条 |
@@ -233,7 +235,7 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | POST | /findings/:id/verify | jobs:control | 人工强制创建下一轮 Scheduler Verify；可选 `{reason?}`，仍受活动任务、轮次和深度护栏约束 |
 | POST | /findings/:id/vulnology/override | admin | 平台管理员记录 Finding 的 Vulnology 形式化验证复核备注（普通 `findings:write` 返 403）；必填 `{reason, subject_revision}`（修订版缺失或不匹配返 409）。仅同事务写内部复核备注与 `finding.vulnology.override` 审计，绝不清除 `blocking` 或绕过自动形式化/完整性门禁，不伪造 `formal_verified=true`，不改写历史轮次或 `verify_status`，且导出报告不披露内部操作人标识或备注正文 |
 | POST | /findings/:id/evidence-jobs | jobs:control | 新建绑定当前 Finding 的补证 Job，body 为 `{role: review\|test}` |
-| PATCH | /findings/:id/disposition | findings:write | `{disposition, note?, duplicate_of?}`；`duplicate` 必须带同项目、存在、非自身的 `duplicate_of`，其他处置携带则 400 `DUPLICATE_TARGET_NOT_ALLOWED` |
+| PATCH | /findings/:id/disposition | findings:write | `{disposition, note?, duplicate_of?, evidence_refs?}`；`duplicate` 必须带同项目、存在、非自身的 `duplicate_of`，其他处置携带则 400 `DUPLICATE_TARGET_NOT_ALLOWED` |
 | POST | /findings/:id/comments | findings:write | `{body, request_hub?}`；评论可请求 Hub 继续分析 |
 | DELETE | /findings/:id/comments/:commentId | findings:write | 删除评论 |
 | POST | /findings/:id/links | findings:write | `{url, title?, link_type?}` |

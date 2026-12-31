@@ -190,6 +190,17 @@ function normalizeRoute(entry: string): string {
   return entry.replace(/:([A-Za-z0-9_]+)(?:\([^)]*\))?/g, "{$1}");
 }
 
+test("管理面 GET 必须显式登记权限，只有公开入口和当前身份查询例外（#2061）", () => {
+  const unscoped = REGISTERED_ROUTE_SURFACE.filter((route) =>
+    route.startsWith("GET ") && !INTERNAL_ROUTE_ALLOWLIST.has(normalizeRoute(route))
+    && requiredScopeForRoute("GET", route.slice(4)) === null);
+  assert.deepEqual(sortedUnique(unscoped), [
+    "GET /auth/me", "GET /auth/status", "GET /health", "GET /openapi.json", "GET /schema", "GET /schema.md",
+  ]);
+  assert.equal(requiredScopeForRoute("GET", "/metrics"), "admin");
+  assert.equal(requiredScopeForRoute("GET", "/health/startup"), "tasks:read");
+});
+
 test("every registered management route is documented in OpenAPI (#492)", () => {
   const documented = new Set(openApiSurface());
   const undocumented = sortedUnique(REGISTERED_ROUTE_SURFACE.map(normalizeRoute))
@@ -226,6 +237,13 @@ test("OpenAPI operations map to registered routes and the enforced scope (#492)"
       const key = `${upper} ${path}`;
       if (!registered.has(key)) mismatches.push(`${key}: not a registered route`);
       const documentedScope = operation["x-deepsonar-scope"];
+      if (key === "GET /metrics") {
+        assert.equal(documentedScope, "admin");
+        assert.deepEqual(operation.security, [{ bearerAuth: [] }]);
+        assert.partialDeepStrictEqual(operation.responses, {
+          "200": { content: { "text/plain": { schema: { type: "string" } } } },
+        });
+      }
       // 豁免端点（/health、/auth/login、/workers/register 等）由 authHook 白名单放行，不走 scope 表。
       if (documentedScope === "exempt") continue;
       if (DOCUMENTED_SCOPE_EXCEPTIONS[key]) {

@@ -521,8 +521,8 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
             VALUES(${id},${f.projectId},${f.canvasId},'hub_reason',${sql.json(z.json().parse(hubSnapshot))},${sql.json(hub.payload_json)})`;
           hub = await readJob(id);
         }
-        if (gate === "wake_dedup") await sql`DELETE FROM event_dedup WHERE event_id=${recovery.completionRecoveryIdentity(f.jobId, f.attemptId, `wake:${first.evidence_sha256}`)}`;
-        if (gate === "root_dedup") await sql`DELETE FROM event_dedup WHERE event_id=${first.recovery_ref}`;
+        if (gate === "wake_dedup") await sql`DELETE FROM event_dedup WHERE job_id=${f.jobId} AND event_id=${recovery.completionRecoveryIdentity(f.jobId, f.attemptId, `wake:${first.evidence_sha256}`)}`;
+        if (gate === "root_dedup") await sql`DELETE FROM event_dedup WHERE job_id=${f.jobId} AND event_id=${first.recovery_ref}`;
         if (gate === "claimed_at") await sql`UPDATE jobs SET claimed_at=clock_timestamp() WHERE id=${hub.id}`;
         if (gate === "started_at") await sql`UPDATE jobs SET started_at=clock_timestamp() WHERE id=${hub.id}`;
         if (gate === "sandbox_id") await sql`UPDATE jobs SET sandbox_id='observed-runtime' WHERE id=${hub.id}`;
@@ -614,8 +614,8 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
         const code = gate === "manual_pause" ? "recovery_paused" : gate === "evidence" ? "recovery_stale"
           : gate === "capability" ? "recovery_not_authorized" : "recovery_inactive";
         await assert.rejects(finalApply(String(hub.id), decision, key), assertCode(code));
-        const [events] = await sql`SELECT count(*)::int AS n FROM events WHERE event_id=${key}`;
-        const [dedup] = await sql`SELECT count(*)::int AS n FROM event_dedup WHERE event_id=${key}`;
+        const [events] = await sql`SELECT count(*)::int AS n FROM events WHERE job_id=${hub.id} AND event_id=${key}`;
+        const [dedup] = await sql`SELECT count(*)::int AS n FROM event_dedup WHERE job_id=${hub.id} AND event_id=${key}`;
         assert.equal(events.n, 0); assert.equal(dedup.n, 0, "failed apply rolls back semantic event and dedup together");
         assert.equal((await sql`SELECT status FROM job_attempt_effects WHERE attempt_id=${f.attemptId}`)[0].status, "unknown");
         assert.deepEqual((await sql`SELECT payload_json FROM events WHERE job_id=${hub.id} AND payload_json->>'idempotency_key'=${key}`)[0].payload_json, before);
@@ -912,7 +912,7 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
         assert.notEqual(response.json().accepted, true, label);
         assert.ok(!response.body.includes(token.token), "must not echo the capability");
         assert.deepEqual(await protectedState(), before, label + ": rejection must not change state, budget, receipts, effects, or execution");
-        assert.equal((await sql`SELECT event_id FROM event_dedup WHERE event_id=${key}`).length, 0, label);
+        assert.equal((await sql`SELECT event_id FROM event_dedup WHERE job_id=${hubId} AND event_id=${key}`).length, 0, label);
       };
 
       await deny("missing decision fields", { recovery: { ...decision, recovery_ref: undefined } });
@@ -993,7 +993,7 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       const beforeBypass = await protectedState();
       await assert.rejects(finalApply(hubId, decision, bypassKey), assertCode("recovery_not_authorized"));
       assert.deepEqual(await protectedState(), beforeBypass);
-      assert.equal((await sql`SELECT event_id FROM event_dedup WHERE event_id=${bypassKey}`).length, 0);
+      assert.equal((await sql`SELECT event_id FROM event_dedup WHERE job_id=${hubId} AND event_id=${bypassKey}`).length, 0);
 
       // Positive control: submit the actual rendered JSON, then apply through
       // the real semantic ingestion transaction, not a fake enqueue port.

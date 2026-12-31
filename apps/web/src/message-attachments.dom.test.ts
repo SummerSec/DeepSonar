@@ -228,14 +228,20 @@ test("目录更新后不混合旧标题和新内容，也不保存意外版本",
 });
 
 function catalogFile(index: number): SavedAsset {
-  const empty = { domains: [], kinds: [], platforms: [] };
+  const empty = { kinds: [], platforms: [] };
   return {
     id: String(index), version_id: `v${index}`, version: 1, current_version: 1, metadata_etag: "m",
     logical_key: `展册/${index}.txt`, content_type: "text/plain", content_sha256: "a".repeat(64), bytes: 6,
     scope_type: "finding", project_id: "project", finding_id: "catalog", labels_json: {}, immutable: true,
     origin: "human", version_origin: "human", created_by_job_id: null, created_at: "", status: "active",
-    classification: { ...empty, revision: 1, rule_revision: 1, suggestions: empty, pending: false, corrected: false,
-      observations: { ...empty, format: "text", evidence: "unknown" }, corrections: {} },
+    classification: {
+      ...empty,
+      source: "auto",
+      revision: 1,
+      rule_revision: 12,
+      observations: { ...empty, format: "text", evidence: "unknown", inferred_domain_tags: [], inferred_role: null },
+      manual_override: null,
+    },
   };
 }
 
@@ -264,7 +270,7 @@ for (const [result, saved] of [
         const total = result === "翻页失权" ? 51 : removed ? 1 : 2;
         return Response.json({ offset: 0, limit: 50, result_revision: (removed ? "b" : "a").repeat(64),
           items: Array.from({ length: Math.min(total, 50) }, (_, i) => catalogFile(i + Number(removed))),
-          counts: { exact: total, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+          counts: { total, kinds: {}, platforms: {}, roles: {}, domain_tags: {} } });
       }
       if (path.endsWith("/content")) {
         const i = Number(path.split("/").at(-2));
@@ -351,7 +357,7 @@ for (const [method, status, error, allowed] of [
       if (path.endsWith("/0")) return Response.json(file);
       const items = writes && !allowed ? [] : [file];
       return Response.json({ items, offset: 0, limit: 50, result_revision: "a".repeat(64),
-        counts: { exact: items.length, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+        counts: { total: items.length, kinds: {}, platforms: {}, roles: {}, domain_tags: {} } });
     });
     await act(async () => root.render(createElement(AuthProvider, { children: createElement(SharedAssetsPanel, { projectId: null }) })));
     await click("下载 展册/0.txt");
@@ -397,7 +403,7 @@ for (const [action, restored] of [["上传", false], ["列表删除", false], ["
       if (++pages === 2) return new Response(null, { status: 503 });
       const current = pages === 1 ? file : { ...file, id: "1", version_id: "v1", logical_key: "新目录.txt" };
       return Response.json({ items: [current], offset: 0, limit: 50, result_revision: "a".repeat(64),
-        counts: { exact: 1, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+        counts: { total: 1, kinds: {}, platforms: {}, roles: {}, domain_tags: {} } });
     });
     await act(async () => root.render(createElement(AuthProvider, { children: createElement(SharedAssetsPanel, { projectId: null }) })));
     await click("下载 展册/0.txt");
@@ -483,7 +489,7 @@ for (const scenario of ["移除", "归档", "隔离", "删除", "迟到的重名
       if (path.endsWith("/0")) return late.promise;
       const items = files.filter((_, i) => !gone || i !== removed);
       return Response.json({ items, offset: 0, limit: 50, result_revision: (gone ? "b" : "a").repeat(64),
-        counts: { exact: items.length, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+        counts: { total: items.length, kinds: {}, platforms: {}, roles: {}, domain_tags: {} } });
     });
     await act(async () => root.render(createElement(AuthProvider, { children: createElement(SharedAssetsPanel, { projectId: null }) })));
     const picker = document.querySelector<HTMLInputElement>('input[type="file"]')!;
@@ -559,7 +565,7 @@ for (const scenario of ["取消", "按 Esc 取消", "确认默认焦点", "删�
       if (fail && reads === 2) return new Response(null, { status: 503 });
       const items = reads === 1 ? files : files.filter((_, i) => i !== target);
       return Response.json({ items, offset: 0, limit: 50, result_revision: (reads === 1 ? "a" : "b").repeat(64),
-        counts: { exact: items.length, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+        counts: { total: items.length, kinds: {}, platforms: {}, roles: {}, domain_tags: {} } });
     });
     await act(async () => root.render(createElement(AuthProvider, { children: createElement(SharedAssetsPanel, { projectId: null }) })));
     const row = (i: number) => document.querySelector<HTMLButtonElement>(`[data-asset-id="${i}"]`);
@@ -624,7 +630,7 @@ test("深页删除只复查当前范围，较早的翻页响应和临时错误�
       return { ...catalogFile(index + (count === 399 && index >= 100 ? 1 : 0)), scope_type: "platform", project_id: null, finding_id: null };
     });
     return Response.json({ items, offset, limit: 50, result_revision: (count === 400 ? "a" : "b").repeat(64),
-      counts: { exact: count, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+      counts: { total: count, kinds: {}, platforms: {}, roles: {}, domain_tags: {} } });
   }
   t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
     if (init.method === "DELETE") {
@@ -673,7 +679,7 @@ for (const origin of ["列表", "详情"]) for (const outcome of ["断流", "对
       if (path.endsWith("/0")) return Response.json(file);
       const items = ++reads > 1 && outcome === "断流" ? [] : [file];
       return Response.json({ items, offset: 0, limit: 50, result_revision: (items.length ? "a" : "b").repeat(64),
-        counts: { exact: items.length, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+        counts: { total: items.length, kinds: {}, platforms: {}, roles: {}, domain_tags: {} } });
     });
     await act(async () => root.render(createElement(AuthProvider, { children: createElement(SharedAssetsPanel, { projectId: null }) })));
     if (origin === "详情") {
@@ -701,7 +707,7 @@ for (const origin of ["列表", "详情"]) for (const change of ["确认前换�
       : { ...file, version: 2, current_version: 2, version_id: crypto.randomUUID() };
     const page = (items: typeof file[]) => Response.json({ items, offset: 0, limit: 50,
       result_revision: (items[0] === file ? "a" : "b").repeat(64),
-      counts: { exact: items.length, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} } });
+      counts: { total: items.length, kinds: {}, platforms: {}, roles: {}, domain_tags: {} } });
     const refresh = deferred<Response>(), receipt = deferred<Response>();
     const fail = change === "换版后刷新失败", after = change === "确认后换版" || fail;
     const sent: (string | null)[] = [];

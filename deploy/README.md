@@ -83,12 +83,12 @@ Linux 使用 `flock` 和文件/目录 `fsync`；Windows 原生后端使用本地
 
 | 引擎能力 | 校验路径 |
 | --- | --- |
-| 有 docker buildx | 原路径不变 |
+| 有 docker buildx | 直接校验。鉴权、网络或清单查询失败时保留原错误，不切换到 Registry v2 |
 | 无 buildx（podman/buildah） | Registry v2 `GET /v2/<repo>/manifests/<digest>`，响应体自行 sha256 必须等于请求的 digest；只接受 OCI index / Docker manifest-list / 单 manifest 媒体类型 |
 
 两条路径之后都走同一套平台集合与子 manifest 校验，cosign 签名验证恒用 GHCR 引用、不随之变化。**校验失败不会因回退而放行**：凭据缺失、HTTP 异常、内容类型不符、digest 不符都会 fail closed，并给出该配凭据还是该换宿主的具体说明。
 
-部署目标身份同样不依赖 `docker context`：`DOCKER_CONTEXT` → `DOCKER_HOST` → `docker info` 报出的 engine id / 主机名，取第一个可用的**真实**身份；三者都没有时升级直接拒绝启动，不用占位符。
+部署目标依次取 `DOCKER_CONTEXT`、`DOCKER_HOST` 和当前 Docker 上下文。无上下文时读取 `docker info`。Docker 使用引擎 ID 或主机名。Podman 用主机名、存储目录、套接字路径和无根模式生成实例摘要，防止同一主机上的不同实例共用升级记录。缺少主机名，或存储目录和套接字路径都缺失时，拒绝升级。
 
 ### 管理 API 的单条效果结清（#1002 P1-9）
 
@@ -107,6 +107,10 @@ Linux 使用 `flock` 和文件/目录 `fsync`；Windows 原生后端使用本地
 隔离 PostgreSQL/真实 HTTP 回归 `job-effect-settlement.integration.test.ts` 已接现有 `pnpm ci:integration:recovery`，覆盖权限/跨项目、活动/排队、精确重试/内容冲突/竞争、原生锁忙、真实 Gateway token 的管理拒绝、已耗额度与 unknown ledger 保持原值。最终 SHA 的完整 Actions 尚待执行；未执行生产人工结清，不宣称现场维修链已恢复。下方 CLI 的独立全局计数/退出契约保持不变，不能把单条 API 结果当作维护升级许可。
 
 ### 未知效果的人工结清（#899）
+
+后台对账、人工续做和升级命令都保留缺少宿主回执的沙箱创建记录（`provision`）。有沙箱编号时核对对应容器的销毁回执。没有编号时核对宿主的创建终态，排除迟到创建后再逐条结清。批次内的阻塞数只扣除同批待核实的用量。
+
+`scan` 和 `apply` 会多看一条记录，判断后面是否还有可能阻塞的效果。多读的记录不计入本批统计，也不会写入。若本批已发现缺少证据的记录，返回 `blocked_undecided`。后续仍可能有阻塞项时返回 `scan_incomplete`，退出码为 1。只有待核实用量时仍可继续。可自动结清的记录在实际写入前显示为 `pending_apply`。仅非活动尝试的未决记录为空时才报告 `all_settled`。
 
 对账 CLI 的 `apply` 只结清能由平台证据判定的效果。`interrupted` 尝试上的 `agent_run` 在没有正面退出证据时不可自动判定，会让升级计划一直停在 `UNSETTLED_SOURCE_EFFECTS`。此时用一次性人工结清，而不是手改库：
 

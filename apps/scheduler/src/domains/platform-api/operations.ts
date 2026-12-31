@@ -114,7 +114,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   list_shared_assets: {
     summary: "List shared assets available to the current Job",
-    description: "Return live-authorized entries from this Job's frozen shared asset candidate catalog with optional scope, prefix, tokenized CJK/English keyword query, exact labels, lifecycle (canvas_artifact/project_reusable), artifact role, domain tags, structured classification filters (domains/kinds/platforms/unclassified/match), deterministic ranking preferences (prefer), sort (relevance/key/newest), and revision-bound pagination (limit/offset/cursor). Historical agent-produced assets often lack structured classification; prefer unfiltered pagination or tokenized query / prefer.keywords before applying strict facet filters. Only entries confirmed delivered in this Attempt include read_path/mount_path; undelivered candidates never expose read_path and require request_shared_asset when authorized.",
+    description: "Return live-authorized entries from this Job's frozen shared asset candidate catalog with optional scope, prefix, tokenized CJK/English keyword query, exact labels, lifecycle (canvas_artifact/project_reusable), artifact role, domain tags, single-track classification filters (kinds/platforms), soft ranking preferences (prefer: kinds/platforms/roles/tags/keywords), sort (relevance/heat/key/newest), and revision-bound pagination (limit/offset/cursor). Only entries confirmed delivered in this Attempt include read_path/mount_path; undelivered candidates never expose read_path and require request_shared_asset when authorized.",
     readOnly: true,
     eventType: null,
   },

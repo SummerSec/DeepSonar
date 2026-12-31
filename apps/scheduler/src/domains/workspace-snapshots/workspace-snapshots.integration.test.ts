@@ -54,6 +54,7 @@ if (!testDatabaseUrl) {
           authorizeCanvasWorkspaceSnapshotAccess,
           downloadCanvasWorkspaceSnapshotArchive,
           listCanvasWorkspaceSnapshots,
+          listProjectWorkspaceSnapshots,
           packFilesToWorkspaceSnapshotArchive,
           publishWorkspaceSnapshot,
           reapInactiveWorkspaceSnapshotsAndBlobs,
@@ -336,6 +337,72 @@ if (!testDatabaseUrl) {
         assert.equal(listedCaches.items.length, 1);
         assert.equal(listedCaches.items[0]?.total_ref_count, 1);
         assert.equal(listedCaches.items[0]?.active_ref_count, 0);
+
+        // 项目级跨 Canvas 快照列表：分页、筛选、canvas_title、空态、绝不暴露 blob_uri (#2016)
+        const canvasBArchive = packFilesToWorkspaceSnapshotArchive(
+          [{ path: "b/index.ts", bytes: Buffer.from("export const b = 1;\n") }],
+          workspaceSnapshotLimitsForKind("source_baseline"),
+        );
+        const canvasBSnap = await publishWorkspaceSnapshot({
+          projectId: projectA,
+          canvasId: canvasB,
+          kind: "source_baseline",
+          rawArchive: canvasBArchive.archiveBytes,
+          origin: "human",
+          actor: "tester",
+        });
+        const projectAllPage1 = await listProjectWorkspaceSnapshots(sql, {
+          projectId: projectA,
+          limit: 2,
+          offset: 0,
+        });
+        assert.equal(projectAllPage1.project_id, projectA);
+        assert.equal(projectAllPage1.items.length, 2);
+        assert.ok(projectAllPage1.total >= 3);
+        assert.equal(projectAllPage1.has_more, true);
+        assert.equal("blob_uri" in projectAllPage1.items[0]!, false);
+        const projectAllPage2 = await listProjectWorkspaceSnapshots(sql, {
+          projectId: projectA,
+          limit: 2,
+          offset: 2,
+        });
+        const page1Ids = new Set(projectAllPage1.items.map((item) => item.id));
+        assert.ok(projectAllPage2.items.length >= 1);
+        assert.equal(
+          projectAllPage2.items.some((item) => page1Ids.has(item.id)),
+          false,
+          "second page must not repeat snapshot IDs from first page",
+        );
+        const unionIds = new Set([
+          ...projectAllPage1.items.map((item) => item.id),
+          ...projectAllPage2.items.map((item) => item.id),
+        ]);
+        assert.ok(unionIds.has(canvasBSnap.id), "paginated union must include canvas B snapshot");
+        assert.equal(
+          unionIds.size,
+          projectAllPage1.items.length + projectAllPage2.items.length,
+        );
+        const projectCanvasBOnly = await listProjectWorkspaceSnapshots(sql, {
+          projectId: projectA,
+          canvasId: canvasB,
+        });
+        assert.equal(projectCanvasBOnly.total, 1);
+        assert.equal(projectCanvasBOnly.items[0]?.id, canvasBSnap.id);
+        assert.equal(projectCanvasBOnly.items[0]?.canvas_title, "Canvas B");
+        assert.equal(projectCanvasBOnly.has_more, false);
+        const projectCachesOnly = await listProjectWorkspaceSnapshots(sql, {
+          projectId: projectA,
+          kind: "build_and_index_cache",
+          status: "active",
+        });
+        assert.equal(projectCachesOnly.total, 1);
+        assert.equal(projectCachesOnly.items[0]?.canvas_title, "Canvas A");
+        const projectEmpty = await listProjectWorkspaceSnapshots(sql, {
+          projectId: projectB,
+        });
+        assert.equal(projectEmpty.total, 0);
+        assert.equal(projectEmpty.items.length, 0);
+        assert.equal(projectEmpty.has_more, false);
 
         // Slice 3: 第三层 CAS BlobStore GC —— 仅清理无任何 job 引用的过宽限归档快照与孤儿 blob
         const ephemeralArchive = packFilesToWorkspaceSnapshotArchive(

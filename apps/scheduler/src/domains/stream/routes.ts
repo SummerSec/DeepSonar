@@ -163,25 +163,35 @@ export function registerStreamRoutes(app: FastifyInstance): void {
     if (!isUuid(jobId)) return socket.close(4400, "invalid job_id");
     const actor = consumeWsTicket(q.ticket ?? "", jobId, "terminal");
     if (!actor) return socket.close(4401, "invalid or expired terminal ticket");
+    req.actor = actor;
     if (!actor.scopes.includes("admin") && !actor.scopes.includes("jobs:control")) {
       return socket.close(4403, "terminal permission denied");
     }
+    const closeGuard = installWsCloseGuard(socket);
+    const reject = (code: number, reason: string) => {
+      const open = closeGuard.isOpen();
+      closeGuard.dispose();
+      if (open) socket.close(code, reason);
+    };
+    if (!closeGuard.isOpen()) return closeGuard.dispose();
     const [job] = await sql`
       SELECT id, project_id, status, sandbox_id, lease_expires_at, agent_snapshot_json
       FROM jobs WHERE id = ${jobId}`;
-    if (!job) return socket.close(4404, "job not found");
-    if (actor.projectId && actor.projectId !== job.project_id) return socket.close(4403, "project scope denied");
-    if (!STREAMABLE_JOB_STATUSES.has(String(job.status))) return socket.close(4409, "job is not running");
-    if (!job.sandbox_id) return socket.close(4411, "job sandbox is unavailable");
+    if (!closeGuard.isOpen()) return closeGuard.dispose();
+    if (!job) return reject(4404, "job not found");
+    if (actor.projectId && actor.projectId !== job.project_id) return reject(4403, "project scope denied");
+    if (!STREAMABLE_JOB_STATUSES.has(String(job.status))) return reject(4409, "job is not running");
+    if (!job.sandbox_id) return reject(4411, "job sandbox is unavailable");
     if (job.lease_expires_at && new Date(String(job.lease_expires_at)).getTime() <= Date.now()) {
-      return socket.close(4411, "job lease expired");
+      return reject(4411, "job lease expired");
     }
     const snapshot = job.agent_snapshot_json as Record<string, unknown> | null;
     const runtime = snapshot?.agent_runtime as { capabilities?: { interactiveTerminal?: boolean } } | undefined;
-    if (runtime?.capabilities?.interactiveTerminal !== true) return socket.close(4412, "runtime terminal unsupported");
+    if (runtime?.capabilities?.interactiveTerminal !== true) return reject(4412, "runtime terminal unsupported");
     if (!runner.openTerminal || !await runner.isAlive({ sandboxId: String(job.sandbox_id) }).catch(() => false)) {
-      return socket.close(4411, "job sandbox is unavailable");
+      return reject(4411, "job sandbox is unavailable");
     }
+    if (!closeGuard.isOpen()) return closeGuard.dispose();
 
     const cols = Number.parseInt(q.cols ?? "120", 10);
     const rows = Number.parseInt(q.rows ?? "32", 10);
@@ -191,12 +201,18 @@ export function registerStreamRoutes(app: FastifyInstance): void {
     } catch (error) {
       const code = error instanceof Error ? error.message.slice(0, 80) : "TERMINAL_OPEN_FAILED";
       await audit(req, { action: "terminal.open", projectId: String(job.project_id), resourceType: "job", resourceId: jobId, result: "error", errorCode: code });
-      return socket.close(code === "TERMINAL_PROVIDER_UNSUPPORTED" ? 4412 : 4411, code);
+      return reject(code === "TERMINAL_PROVIDER_UNSUPPORTED" ? 4412 : 4411, code);
     }
 
+    const openAudit = audit(req, {
+      action: "terminal.open",
+      projectId: String(job.project_id),
+      resourceType: "job",
+      resourceId: jobId,
+      after: { session_id: terminal.id },
+    });
     let inputBytes = 0;
     let outputBytes = 0;
-    let closeReason = "client_disconnect";
     let closed = false;
     let idleTimer: NodeJS.Timeout;
     const queue = new WsSendQueue(socket, {
@@ -212,27 +228,29 @@ export function registerStreamRoutes(app: FastifyInstance): void {
     const close = async (reason: string, code?: number) => {
       if (closed) return;
       closed = true;
-      closeReason = reason;
       clearTimeout(idleTimer);
       queue.stop();
       await terminal.close().catch(() => undefined);
+      // 先释放 PTY 和槽位，再等打开审计落库，保证同一会话的审计顺序。
+      await openAudit;
       await audit(req, {
         action: "terminal.close",
         projectId: String(job.project_id),
         resourceType: "job",
         resourceId: jobId,
-        after: { session_id: terminal.id, input_bytes: inputBytes, output_bytes: outputBytes, close_reason: closeReason },
+        after: { session_id: terminal.id, input_bytes: inputBytes, output_bytes: outputBytes, close_reason: reason },
       });
       if (code && socket.readyState < 2) socket.close(code, reason);
     };
+    // 在等待审计前接管断连事件，连同打开 PTY 期间的断连一起处理。
+    const disconnected = !closeGuard.isOpen();
+    closeGuard.dispose();
+    if (disconnected) return close("client_disconnect");
+    socket.on("close", () => void close("client_disconnect"));
+    socket.on("error", () => void close("socket_error"));
     resetIdle();
-    await audit(req, {
-      action: "terminal.open",
-      projectId: String(job.project_id),
-      resourceType: "job",
-      resourceId: jobId,
-      after: { session_id: terminal.id },
-    });
+    await openAudit;
+    if (closed || socket.readyState !== socket.OPEN) return close("client_disconnect");
     queue.enqueue({ type: "ready", session_id: terminal.id });
 
     socket.on("message", (raw: unknown) => {
@@ -255,8 +273,6 @@ export function registerStreamRoutes(app: FastifyInstance): void {
         void close("invalid_frame", 4400);
       }
     });
-    socket.on("close", () => void close("client_disconnect"));
-    socket.on("error", () => void close("socket_error"));
 
     try {
       for await (const data of terminal.output) {

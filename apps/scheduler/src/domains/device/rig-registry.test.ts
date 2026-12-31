@@ -12,6 +12,7 @@ process.env.DEEPSONAR_DEVICE_TRANSPORTS = "adb,hdc";
 const rigRows = [
   {
     key: "rig-1",
+    project_id: "project-a",
     transport: "adb",
     model: "Pixel-7",
     status: "idle",
@@ -19,6 +20,7 @@ const rigRows = [
   },
   {
     key: "rig-2",
+    project_id: null,
     transport: "adb",
     model: null,
     status: "maintenance",
@@ -26,6 +28,7 @@ const rigRows = [
   },
   {
     key: "oh-1",
+    project_id: null,
     transport: "hdc",
     model: null,
     status: "leased",
@@ -33,6 +36,7 @@ const rigRows = [
   },
   {
     key: "gone",
+    project_id: null,
     transport: "serial",
     model: null,
     status: "idle",
@@ -40,11 +44,14 @@ const rigRows = [
   },
   {
     key: "rig-3",
+    project_id: null,
     transport: "adb",
     model: "Pixel-8",
     status: "revoked",
     updated_at: new Date("2026-09-13T14:00:00Z"),
   },
+  { key: "offline", project_id: null, transport: "adb", model: null, status: "offline", updated_at: null },
+  { key: "shared", project_id: null, transport: "hdc", model: null, status: "idle", updated_at: null },
 ];
 
 function withStubFetch(
@@ -69,12 +76,12 @@ function withStubFetch(
   });
 }
 
-test("desired set drops revoked/maintenance rows and unimplemented transports", async () => {
+test("仅下发空闲设备，保留私有归属与共享池标记", async () => {
   const { desiredRigDevices } = await import("./rig-registry.js");
   const desired = desiredRigDevices(rigRows);
-  assert.deepEqual(desired.map((device) => device.key).sort(), [
-    "oh-1",
-    "rig-1",
+  assert.deepEqual(desired.map((device) => [device.key, device.project_id]), [
+    ["rig-1", "project-a"],
+    ["shared", null],
   ]);
   assert.equal(
     desired.find((device) => device.key === "rig-1")?.model,
@@ -136,13 +143,13 @@ test("push reads the broker revision first and sends the monotonic one", async (
       );
       const body = calls[1]!.body as {
         revision: number;
-        devices: Array<{ key: string }>;
+        devices: Array<{ key: string; project_id: string | null }>;
       };
       // revision 必须大于 broker 当前值（41），且集合里不能出现下架/未实现的条目。
       assert.ok(body.revision > 41, `revision 必须单调：${body.revision}`);
-      assert.deepEqual(body.devices.map((device) => device.key).sort(), [
-        "oh-1",
-        "rig-1",
+      assert.deepEqual(body.devices.map((device) => [device.key, device.project_id]), [
+        ["rig-1", "project-a"],
+        ["shared", null],
       ]);
     },
   );
@@ -175,7 +182,7 @@ test("push maps broker refusals to stable reasons without echoing the body", asy
             ),
       async () => {
         const outcome = await pushRigAdmission([
-          { key: "rig-1", transport: "adb", model: null, updatedAtMs: 1 },
+          { key: "rig-1", project_id: null, transport: "adb", model: null, updatedAtMs: 1 },
         ]);
         assert.deepEqual(outcome, { ok: false, reason: item.reason });
       },

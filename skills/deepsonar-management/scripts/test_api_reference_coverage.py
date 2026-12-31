@@ -107,7 +107,7 @@ class ApiReferenceCoverage(unittest.TestCase):
         # `/health`、`/auth/login`、`/workers/register` 等豁免入口不在 ROUTE_SCOPES 中，
         # Job-scoped Control 走独立前缀。这里只要求它们被显式登记，不允许凭空多出路由。
         exempt = {"/health", "/openapi.json", "/schema", "/schema.md", "/auth/status", "/auth/login",
-                  "/auth/bootstrap", "/auth/me", "/workers/register", "/workers/heartbeat", "/metrics"}
+                  "/auth/bootstrap", "/auth/me", "/workers/register", "/workers/heartbeat"}
         exempt_prefixes = ("/control/v1/jobs/", "/gateway/")
         known = {_normalise(route.split(" ", 1)[1]) for route in self.routes}
         invented = []

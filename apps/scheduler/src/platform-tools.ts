@@ -220,7 +220,7 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   ].join("\n"),
   list_shared_assets: [
     "### `list_shared_assets` — 查询本 Job 冻结的授权共享资产目录与交付状态",
-    "- 参数（均可选）：`scope`（platform|project|finding）、`prefix`（逻辑 key 前缀）、`query`（匹配路径、summary 与 labels 关键词）、`labels`（精确自定义标签过滤）、`lifecycle`（`canvas_artifact`|`project_reusable`）、`role`（工件角色：`target`|`spec`|`harness`|`config`|`evidence`|`other`）、`tags`（开放领域/环境标签）、`domains` / `kinds` / `platforms`（受控词表结构化筛选）、`unclassified`（按有效集合为空筛选，不得与同维度具体值同传）、`match`（`exact` 或 `suggested`）、`prefer`（`{ domains, kinds, platforms, keywords, prefer_newest }`，支持中文别名，仅影响确定性排序，不扩权）、`sort`（`relevance` / `key` / `newest`）、`limit`、`offset`、`cursor`（绑定当前 `shared_assets_revision` 与查询条件的续页游标）。",
+    "- 参数（均可选）：`scope`（platform|project|finding）、`prefix`（逻辑 key 前缀）、`query`（匹配路径、summary、labels 与 tags 关键词）、`labels`（精确自定义标签过滤）、`lifecycle`（`canvas_artifact`|`project_reusable`）、`role`（工件角色：`target`|`spec`|`harness`|`config`|`evidence`|`other`）、`tags`（开放领域/环境标签）、`kinds` / `platforms`（单轨自动/人工分类筛选）、`prefer`（`{ kinds, platforms, roles, tags, keywords, prefer_newest }`，仅影响软排序，不扩权不硬隔离）、`sort`（`relevance` / `heat` / `key` / `newest`）、`limit`、`offset`、`cursor`（绑定当前 `shared_assets_revision` 与查询条件的续页游标）。",
     "- **严格区分已交付与未交付候选**：仅对本次 Attempt 已确认交付（`delivered=true`）的条目返回 `read_path` / `mount_path`，未交付候选严禁返回可读路径；已交付文件直接用普通 Read/cat 打开 `read_path`，需要改写时先 `cp` 到 `/workspace`。",
     `- 每次查询实时重验当前权限、项目平台开关与资产活跃状态；若目标条目 \`delivered=false\` 且已获准 \`request_shared_asset\`，按返回配对 \`(version_id, content_sha256)\` 按需补取。Agent 不得用 HTTP/S3/curl 拉取，也没有对象存储凭据；禁止修改 \`${SHARED_ASSETS_READONLY_ROOT}\` 或从共享目录 publish。`,
     '- 示例：`{"kinds":["api"],"prefer":{"platforms":["安卓"],"keywords":["orders"]},"limit":20}`',
@@ -271,7 +271,8 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   supersede_blocked_task: [
     "### `supersede_blocked_task` — 在项目既有授权内替换自身派发的不可逆误配阻塞任务",
     "- 仅 `goal_dispatcher` 系统角色可用。参数：`blocked_canvas_id`、`conflict_kind`（`egress_disabled_conflict` / `missing_shared_asset_binding` / `immutable_task_contract_or_env_conflict`）、`reason`（可核查审计说明）与 `replacement_task`。",
-    "- 边界：仅允许替换自身派发、无活跃执行/报告作业、无未决外部效果、含 open 人工请求的 `waiting_human` 画布；单条任务血缘最多替换 1 次；严禁越权扩网（项目 `allow_egress=false` 时不得设为 `true`）。原子归档原画布并触发关闭原 `human_requests`，随后重建修正画布。",
+    "- 仅替换本轮自身派发且 `self_heal_eligible=true` 的 `waiting_human` 画布。所有等待作业只能有开放的 `platform_blocker/authorization` 请求。有活跃作业、未决外部效果、人工回复或已确认发现时不得替换。",
+    "- 必须恢复项目已授权的出网或补挂缺失的项目活跃资产。仅改契约或环境无效。单条任务血缘最多替换 1 次。取消、关闭原请求、归档、重建和审计同事务提交。",
     '- 示例：`{"blocked_canvas_id":"<canvas_id>","conflict_kind":"egress_disabled_conflict","reason":"原画布误冻结 allow_egress=false 导致无法拉取目标源码；项目允许出网，省略该字段重建以继承项目规则。","replacement_task":{"title":"审计支付回调签名校验（继承项目出网）","content":"按项目规则继承出网权限后完成支付回调验签审计。","dedupe_rationale":"替换因误冻结不出网而阻塞的自身派发画布"}}`',
   ].join("\n"),
   enter_idle_sleep: [

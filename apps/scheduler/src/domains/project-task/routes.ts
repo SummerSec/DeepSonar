@@ -1,3 +1,4 @@
+import { purgeCanvasArtifactsForCanvas } from "../shared-assets/usage-retention.js";
 import { lockCanvasContinuationBudgets } from "../job-control/continuation-budget.js";
 import { inspectGatewayRequestBudget, ensureGatewayRequestBudget, GatewayRequestBudgetError } from "../../gateway-request-policy.js";
 import { readRepairRequeueAdmission } from "../job-control/repair-admission.js";
@@ -191,6 +192,8 @@ async function canvasKnowledgeRetention(tx: any, canvasId: string): Promise<Reco
 }
 
 async function wipeCanvasRuntimeData(tx: any, canvasId: string): Promise<void> {
+  // #2014: 在删除 task_reports / jobs 之前清理本画布未提升、无外部引用的交接产物。
+  await purgeCanvasArtifactsForCanvas(tx, canvasId);
   // #1579: 覆盖前沿属于当前画布运行态视图；在清除节点与 Job 前同事务清空，避免旧状态失去引用后残留在重跑视图中。
   await tx`DELETE FROM canvas_coverage_items WHERE canvas_id = ${canvasId}`;
   await tx`UPDATE canvas_nodes SET job_id = NULL WHERE canvas_id = ${canvasId}`;

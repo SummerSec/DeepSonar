@@ -11,7 +11,6 @@ export type AssetWindow = Pick<SharedAssetPage, "items" | "counts" | "offset" | 
 export async function readAssetWindow(
   previous: AssetWindow | null,
   action: PageAction,
-  match: "exact" | "suggested",
   read: (offset: number) => Promise<SharedAssetPage | undefined>,
 ): Promise<AssetWindow | undefined> {
   const forward = action === "next";
@@ -31,7 +30,7 @@ export async function readAssetWindow(
     const position = prepend ? offset : offset + items.length;
     const page = await read(position);
     if (!page) return;
-    const total = page.counts[match];
+    const total = page.counts.total;
     if (page.offset !== position || page.items.length !== Math.min(PAGE_SIZE, Math.max(0, total - position))) {
       throw new AssetReadError("未能取得完整的一页文件，请重试。", "retry");
     }

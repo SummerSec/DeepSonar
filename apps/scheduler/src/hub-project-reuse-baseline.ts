@@ -11,9 +11,8 @@
 
 import type { SqlExecutor } from "./db-types.js";
 import { readNonNegativeInt } from "./json-record.js";
-import { canonical, sha256 } from "./domains/project-knowledge/types.js";
+import { countFrozenKnowledgeForPrompt, type KnowledgePromptCatalog } from "./domains/project-knowledge/catalog-snapshot.js";
 import { countFrozenJobSkillCatalog, type FrozenJobSkillCatalog } from "./job-skill-catalog.js";
-import { countUnclassifiedSharedAssetEntries } from "./domains/shared-assets/job-selection.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const FORBIDDEN_JOB_TYPES = new Set([
@@ -43,8 +42,6 @@ export interface HubProjectReuseCounts {
   readonly externalSkillSourceCount?: number;
   readonly externalSkillModuleCount?: number;
   readonly sharedAssetCandidateCount: number;
-  readonly unclassifiedSharedAssetCount: number;
-  readonly unclassifiedAgentSharedAssetCount: number;
 }
 
 export interface HubProjectReuseEligibilityInput {
@@ -58,16 +55,11 @@ export interface HubProjectReuseEligibilityInput {
 export interface HubProjectReuseSnapshotLike {
   readonly role_kind?: string | null;
   readonly knowledge_assignment?: unknown;
-  readonly project_knowledge_catalog?: {
-    readonly entries?: readonly { readonly kind?: string }[];
-    readonly hash?: string;
-  } | null;
+  readonly project_knowledge_catalog?: KnowledgePromptCatalog | null;
   readonly job_skill_catalog?: FrozenJobSkillCatalog | null;
   readonly shared_assets?: readonly { readonly origin?: unknown; readonly classification?: unknown }[];
   readonly shared_assets_catalog_summary?: {
     readonly total_count: number;
-    readonly unclassified_count: number;
-    readonly unclassified_agent_count: number;
   } | null;
   readonly shared_assets_isolation_mode?: string | null;
   readonly shared_assets_policy?: {
@@ -110,36 +102,18 @@ export function extractFrozenHubReuseCounts(
   | "externalSkillSourceCount"
   | "externalSkillModuleCount"
   | "sharedAssetCandidateCount"
-  | "unclassifiedSharedAssetCount"
-  | "unclassifiedAgentSharedAssetCount"
 > {
   const hasSkillDiscovery =
     controlToolNames.includes("search_skills") || controlToolNames.includes("list_available_skills");
-  let projectMemoryCount = 0;
-  let projectSkillCount = 0;
-  const catalog = snapshot.project_knowledge_catalog;
-  if (
-    !snapshot.knowledge_assignment
-    && catalog
-    && Array.isArray(catalog.entries)
-    && catalog.entries.length > 0
-    && catalog.hash === sha256(canonical(catalog.entries))
-  ) {
-    if (controlToolNames.includes("search_project_knowledge")) {
-      projectMemoryCount = catalog.entries.filter((entry) => entry.kind === "memory").length;
-    }
-    if (hasSkillDiscovery) {
-      projectSkillCount = catalog.entries.filter((entry) => entry.kind === "skill").length;
-    }
-  }
+  const counts = countFrozenKnowledgeForPrompt(snapshot.knowledge_assignment ? null : snapshot.project_knowledge_catalog);
+  const projectMemoryCount = controlToolNames.includes("search_project_knowledge") ? counts.memory : 0;
+  const projectSkillCount = hasSkillDiscovery ? counts.skill : 0;
 
   const externalCatalog = !snapshot.knowledge_assignment && hasSkillDiscovery
     ? countFrozenJobSkillCatalog(snapshot.job_skill_catalog, projectId)
     : { sourceCount: 0, moduleCount: 0 };
 
   let sharedAssetCandidateCount = 0;
-  let unclassifiedSharedAssetCount = 0;
-  let unclassifiedAgentSharedAssetCount = 0;
   const policy = snapshot.shared_assets_policy;
   const isoMode = policy?.isolation_mode ?? snapshot.shared_assets_isolation_mode ?? "catalog_readonly";
   const canListAssets =
@@ -150,17 +124,10 @@ export function extractFrozenHubReuseCounts(
   if (canListAssets) {
     if (snapshot.shared_assets_catalog_summary) {
       sharedAssetCandidateCount = snapshot.shared_assets_catalog_summary.total_count;
-      unclassifiedSharedAssetCount = snapshot.shared_assets_catalog_summary.unclassified_count;
-      unclassifiedAgentSharedAssetCount = snapshot.shared_assets_catalog_summary.unclassified_agent_count;
     } else if (Array.isArray(snapshot.shared_assets)) {
-      const validEntries = snapshot.shared_assets.filter(
-        (item): item is { readonly origin?: unknown; readonly classification?: unknown } =>
-          Boolean(item && typeof item === "object" && !Array.isArray(item)),
-      );
-      sharedAssetCandidateCount = validEntries.length;
-      const unclassified = countUnclassifiedSharedAssetEntries(validEntries);
-      unclassifiedSharedAssetCount = unclassified.total;
-      unclassifiedAgentSharedAssetCount = unclassified.agent;
+      sharedAssetCandidateCount = snapshot.shared_assets.filter(
+        (item) => Boolean(item && typeof item === "object" && !Array.isArray(item)),
+      ).length;
     }
   }
 
@@ -170,8 +137,6 @@ export function extractFrozenHubReuseCounts(
     externalSkillSourceCount: externalCatalog.sourceCount,
     externalSkillModuleCount: externalCatalog.moduleCount,
     sharedAssetCandidateCount,
-    unclassifiedSharedAssetCount,
-    unclassifiedAgentSharedAssetCount,
   };
 }
 
@@ -199,12 +164,6 @@ export function buildHubProjectReuseBaselinePrompt(
   const externalSkillModuleCount = hasSkillDiscovery ? readNonNegativeInt(counts.externalSkillModuleCount) : 0;
   const hasExternalSkills = externalSkillSourceCount > 0 && externalSkillModuleCount > 0;
   const sharedAssetCandidateCount = hasListSharedAssets ? readNonNegativeInt(counts.sharedAssetCandidateCount) : 0;
-  const unclassifiedSharedAssetCount = hasListSharedAssets
-    ? Math.min(sharedAssetCandidateCount, readNonNegativeInt(counts.unclassifiedSharedAssetCount))
-    : 0;
-  const unclassifiedAgentSharedAssetCount = hasListSharedAssets
-    ? Math.min(unclassifiedSharedAssetCount, readNonNegativeInt(counts.unclassifiedAgentSharedAssetCount))
-    : 0;
 
   const hasProjectHistory =
     priorFindingsTotal > 0
@@ -243,10 +202,7 @@ export function buildHubProjectReuseBaselinePrompt(
     summaryParts.push(`当前冻结知识目录含 ${kBits.join("、")}`);
   }
   if (sharedAssetCandidateCount > 0) {
-    const assetDetail = unclassifiedSharedAssetCount > 0
-      ? `（其中 ${unclassifiedSharedAssetCount} 个暂无结构化分类${unclassifiedAgentSharedAssetCount > 0 ? `，含 ${unclassifiedAgentSharedAssetCount} 个历史 Agent 产出资产` : ""}）`
-      : "";
-    summaryParts.push(`授权共享资产候选 ${sharedAssetCandidateCount} 个${assetDetail}`);
+    summaryParts.push(`授权共享资产候选 ${sharedAssetCandidateCount} 个`);
   }
 
   const steps: string[] = [];
@@ -274,11 +230,8 @@ export function buildHubProjectReuseBaselinePrompt(
     );
   }
   if (sharedAssetCandidateCount > 0) {
-    const filterWarning = unclassifiedSharedAssetCount > 0
-      ? "（存在未分类历史资产，切勿先用 domains/kinds/platforms 精确过滤以免筛空）"
-      : "";
     steps.push(
-      `按需查授权共享资产目录：调用 list_shared_assets({}) 无过滤分页浏览，或传多词 query / prefer.keywords 按关键词检索${filterWarning}；Hub 仅查目录元数据，不直接拉取原件。`,
+      `按需查授权共享资产目录：调用 list_shared_assets({})（默认按任务上下文与复用热度软排序）或传 query / role / tags / prefer.keywords 检索；Hub 仅查目录元数据，不直接拉取原件。`,
     );
   }
   steps.push(

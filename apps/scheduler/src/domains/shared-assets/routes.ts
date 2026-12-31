@@ -1,8 +1,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
-  assetDomains, assetFacets, assetKinds, assetPlatforms,
-  sharedAssetArtifactRoles, sharedAssetLifecycles,
+  assetKinds, assetPlatforms,
+  sharedAssetArtifactRoles, sharedAssetDirectorySorts, sharedAssetLifecycles, sharedAssetListStatuses,
   type AssetClassificationDetail,
   type SharedAssetArtifactRole,
   type SharedAssetLifecycle,
@@ -20,6 +20,7 @@ import { projectScopeAllows } from "../../project-scope.js";
 import {
   createSharedAsset,
   deleteSharedAsset,
+  findSharedAssetPathConflict,
   listSharedAssets,
   sharedAssetMetadataEtag,
   updateSharedAsset,
@@ -28,6 +29,8 @@ import {
 import { CorrectAssetBody, UpdateAssetBody } from "./management-contract.js";
 import { buildSharedAssetPreview } from "./preview.js";
 import {
+  DEFAULT_ARCHIVED_PURGE_DAYS,
+  DEFAULT_CANVAS_ARTIFACT_RETENTION_DAYS,
   DEFAULT_SHARED_ASSET_RETENTION_DAYS,
   emptySharedAssetUsageSummary,
   loadSharedAssetUsageProjections,
@@ -36,8 +39,6 @@ import {
   sweepProjectSharedAssetRetention,
 } from "./usage-retention.js";
 import { withVerifiedAssetRead } from "./verified-read.js";
-import { countPendingAssetClassifications, requestAssetClassificationBackfill } from "./classification-backfill.js";
-import { ASSET_RULE_REVISION } from "./recognition.js";
 
 const Id = z.string().uuid();
 const repeated = <T extends string>(values: readonly T[]) => z.preprocess(
@@ -64,24 +65,20 @@ function parseLabelQuery(pairs: string[] | undefined): Record<string, string> | 
 }
 
 const ListQuery = z.object({
-  domains: repeated(assetDomains),
   kinds: repeated(assetKinds),
   platforms: repeated(assetPlatforms),
+  origin: z.enum(["human", "agent", "system"]).optional(),
   lifecycle: z.enum(sharedAssetLifecycles).optional(),
   artifact_role: z.enum(sharedAssetArtifactRoles).optional(),
   domain_tag: z.string().trim().min(1).max(48).optional(),
   source_canvas_id: z.string().trim().min(1).max(200).optional(),
+  status: z.enum(sharedAssetListStatuses).default("active"),
+  sort: z.enum(sharedAssetDirectorySorts).default("heat"),
   label: repeatedLabelPairs,
-  unclassified: z.enum(assetFacets).optional(),
-  match: z.literal("suggested").optional(),
   query: z.string().trim().min(1).max(120).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
   offset: z.coerce.number().int().min(0).default(0),
-}).strict().refine((input) => !input.unclassified || !input[input.unclassified], {
-  message: "同一维度不能同时指定分类和未确定", path: ["unclassified"],
-}).refine((input) => !input.match || assetFacets.some((key) => input[key]?.length), {
-  message: "查看建议匹配前请先选择领域、资料类型或适用平台", path: ["match"],
-});
+}).strict();
 
 type Edit = "file" | "classification" | "text";
 function parseUpdate(req: FastifyRequest, kind: Edit) {
@@ -332,6 +329,7 @@ async function serveAsset(
     const abort = () => { if (!reply.raw.writableFinished) controller.abort(); };
     if (reply.raw.destroyed) return;
     reply.raw.once("close", abort);
+    let postRead: { done: Promise<void>; failed: boolean; error?: unknown } | undefined;
     try {
       await withVerifiedAssetRead({
         uri: String(asset.blob_uri), size, sha256: String(asset.content_sha256), operation, signal: controller.signal,
@@ -372,8 +370,11 @@ async function serveAsset(
               domainTags: live.domain_tags_json,
             }) } : preview);
         }
-        await Promise.all([
-          reply,
+        const pending: { done: Promise<void>; failed: boolean; error?: unknown } = {
+          done: Promise.resolve(),
+          failed: false,
+        };
+        pending.done = Promise.all([
           audit(req, { ...entry, after: preview
             ? { ...after, previewable: preview.previewable, truncated: preview.truncated } : after }),
           recordSharedAssetUsageBestEffort({
@@ -387,10 +388,19 @@ async function serveAsset(
               ? { source, previewable: preview.previewable, truncated: preview.truncated }
               : { source },
           }),
-        ]);
+        ]).then(() => undefined, (error) => {
+          pending.failed = true;
+          pending.error = error;
+        });
+        postRead = pending;
+        await reply;
       });
     } finally {
       reply.raw.off("close", abort);
+    }
+    if (postRead) {
+      await postRead.done;
+      if (postRead.failed) throw postRead.error;
     }
   } catch (error) {
     if (!reply.sent && !reply.raw.destroyed) return errorReply(reply, error);
@@ -436,9 +446,15 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         platform_enabled: z.boolean().optional(),
         retention_enabled: z.boolean().optional(),
         retention_days: z.number().int().min(1).max(3650).nullable().optional(),
+        canvas_artifact_retention_days: z.number().int().min(1).max(365).optional(),
+        archived_purge_days: z.number().int().min(1).max(3650).optional(),
       }).strict().refine(
-        (input) => input.platform_enabled !== undefined || input.retention_enabled !== undefined || input.retention_days !== undefined,
-        { message: "至少指定 platform_enabled、retention_enabled 或 retention_days 之一" },
+        (input) => input.platform_enabled !== undefined
+          || input.retention_enabled !== undefined
+          || input.retention_days !== undefined
+          || input.canvas_artifact_retention_days !== undefined
+          || input.archived_purge_days !== undefined,
+        { message: "至少指定 platform_enabled、retention_enabled、retention_days、canvas_artifact_retention_days 或 archived_purge_days 之一" },
       ).parse(req.body);
       const updated = await sql.begin(async (tx) => {
         // 先锁父项目行，串行化无策略行时的并发部分 PATCH，并与归档提交（FOR SHARE）互斥。
@@ -450,19 +466,29 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         const nextRetentionDays = body.retention_days === undefined
           ? (before.retention_days ?? (nextRetentionEnabled ? DEFAULT_SHARED_ASSET_RETENTION_DAYS : null))
           : body.retention_days;
+        const nextCanvasArtifactRetentionDays = body.canvas_artifact_retention_days
+          ?? before.canvas_artifact_retention_days
+          ?? DEFAULT_CANVAS_ARTIFACT_RETENTION_DAYS;
+        const nextArchivedPurgeDays = body.archived_purge_days
+          ?? before.archived_purge_days
+          ?? DEFAULT_ARCHIVED_PURGE_DAYS;
         if (nextRetentionEnabled && nextRetentionDays == null) {
           throw new Error("asset_retention_days_required");
         }
         const [saved] = await tx`
           INSERT INTO shared_asset_project_policies (
-            project_id, platform_enabled, retention_enabled, retention_days, retention_action, updated_by
+            project_id, platform_enabled, retention_enabled, retention_days,
+            canvas_artifact_retention_days, archived_purge_days, retention_action, updated_by
           ) VALUES (
-            ${projectId}, ${nextPlatformEnabled}, ${nextRetentionEnabled}, ${nextRetentionDays}, 'archive', ${req.actor?.name ?? "anonymous"}
+            ${projectId}, ${nextPlatformEnabled}, ${nextRetentionEnabled}, ${nextRetentionDays},
+            ${nextCanvasArtifactRetentionDays}, ${nextArchivedPurgeDays}, 'archive', ${req.actor?.name ?? "anonymous"}
           )
           ON CONFLICT (project_id) DO UPDATE SET
             platform_enabled = EXCLUDED.platform_enabled,
             retention_enabled = EXCLUDED.retention_enabled,
             retention_days = EXCLUDED.retention_days,
+            canvas_artifact_retention_days = EXCLUDED.canvas_artifact_retention_days,
+            archived_purge_days = EXCLUDED.archived_purge_days,
             retention_action = 'archive',
             revision = shared_asset_project_policies.revision + 1,
             updated_by = EXCLUDED.updated_by,
@@ -477,12 +503,16 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
             platform_enabled: before.platform_enabled,
             retention_enabled: before.retention_enabled,
             retention_days: before.retention_days,
+            canvas_artifact_retention_days: before.canvas_artifact_retention_days,
+            archived_purge_days: before.archived_purge_days,
             revision: before.revision,
           },
           after: {
             platform_enabled: Boolean(saved.platform_enabled),
             retention_enabled: Boolean(saved.retention_enabled),
             retention_days: saved.retention_days == null ? null : Number(saved.retention_days),
+            canvas_artifact_retention_days: Number(saved.canvas_artifact_retention_days),
+            archived_purge_days: Number(saved.archived_purge_days),
             retention_action: "archive",
             revision: Number(saved.revision),
           },
@@ -492,6 +522,8 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
           platform_enabled: Boolean(saved.platform_enabled),
           retention_enabled: Boolean(saved.retention_enabled),
           retention_days: saved.retention_days == null ? null : Number(saved.retention_days),
+          canvas_artifact_retention_days: Number(saved.canvas_artifact_retention_days),
+          archived_purge_days: Number(saved.archived_purge_days),
           retention_action: "archive" as const,
           revision: Number(saved.revision),
         };
@@ -509,7 +541,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
       }).strict().parse(req.body ?? {});
       if (!body.dry_run) {
         const policy = await readSharedAssetProjectPolicy(sql, projectId);
-        if (!policy.retention_enabled || !policy.retention_days) {
+        if (!policy.retention_enabled) {
           return reply.code(409).send({ error: "asset_retention_disabled" });
         }
       }
@@ -530,6 +562,10 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
           scanned: result.scanned,
           eligible_count: result.eligible_count,
           archived_count: result.archived_count,
+          canvas_artifacts_eligible_count: result.canvas_artifacts_eligible_count,
+          canvas_artifacts_purged_count: result.canvas_artifacts_purged_count,
+          archived_purge_eligible_count: result.archived_purge_eligible_count,
+          archived_purged_count: result.archived_purged_count,
         },
       });
       return result;
@@ -565,23 +601,6 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
     if (!requireWriter(req, reply, true)) return;
     return upload(req, reply, { scope: "platform" });
   });
-  app.post("/platform/shared-assets/reclassify", async (req, reply) => {
-    if (!requireWriter(req, reply, true)) return;
-    const body = z.object({ dry_run: z.boolean().optional() }).strict().parse(req.body ?? {});
-    const dryRun = body.dry_run === true;
-    const pending = await countPendingAssetClassifications({ type: "all" });
-    if (!dryRun) {
-      requestAssetClassificationBackfill();
-      await audit(req, {
-        action: "shared_asset.reclassify",
-        projectId: null,
-        resourceType: "shared_asset_classification",
-        resourceId: "global",
-        after: { scope: "global", rule_revision: ASSET_RULE_REVISION, pending },
-      });
-    }
-    return { scheduled: !dryRun, dry_run: dryRun, scope: "global", rule_revision: ASSET_RULE_REVISION, pending };
-  });
 
   app.post("/shared-assets/:id/archive", async (req, reply) => {
     if (!requireWriter(req, reply)) return;
@@ -609,6 +628,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
       const asset = await resolveAsset(req, id);
       if (!requireWriter(req, reply, asset.scope_type === "platform")) return;
       return await sql.begin(async (tx) => {
+        await lockAssetWriteAccess(tx, req, String(asset.scope_type), (asset.project_id as string | null) ?? null, false);
         const [current] = await tx`
           SELECT id, status, scope_type, project_id, finding_id, logical_key
             FROM shared_assets
@@ -617,12 +637,25 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         if (!current) throw new Error("asset_not_found");
         if (current.status === "quarantined") throw new Error("asset_quarantined");
         if (current.status !== "archived") throw new Error("asset_not_archived_conflict");
+        const key = String(current.logical_key);
         const [collision] = current.scope_type === "platform"
-          ? await tx`SELECT id FROM shared_assets WHERE scope_type='platform' AND logical_key=${String(current.logical_key)} AND status='active' AND id<>${id} LIMIT 1`
+          ? await tx`SELECT id FROM shared_assets WHERE scope_type='platform' AND logical_key=${key} AND status='active' AND id<>${id} LIMIT 1`
           : current.scope_type === "finding"
-            ? await tx`SELECT id FROM shared_assets WHERE scope_type='finding' AND finding_id=${String(current.finding_id)} AND logical_key=${String(current.logical_key)} AND status='active' AND id<>${id} LIMIT 1`
-            : await tx`SELECT id FROM shared_assets WHERE scope_type='project' AND project_id=${String(current.project_id)} AND logical_key=${String(current.logical_key)} AND status='active' AND id<>${id} LIMIT 1`;
+            ? await tx`SELECT id FROM shared_assets WHERE scope_type='finding' AND finding_id=${String(current.finding_id)} AND logical_key=${key} AND status='active' AND id<>${id} LIMIT 1`
+            : await tx`SELECT id FROM shared_assets WHERE scope_type='project' AND project_id=${String(current.project_id)} AND logical_key=${key} AND status='active' AND id<>${id} LIMIT 1`;
         if (collision) throw new Error("asset_restore_key_conflict");
+        const prefixCandidates = current.scope_type === "platform"
+          ? await tx`SELECT logical_key FROM shared_assets WHERE status='active' AND scope_type='platform' AND id<>${id} AND logical_key<>${key} AND (left(logical_key, ${key.length + 1})=${`${key}/`} OR left(${key}, char_length(logical_key)+1)=logical_key||'/')`
+          : current.scope_type === "finding"
+            ? await tx`SELECT logical_key FROM shared_assets WHERE status='active' AND scope_type='finding' AND finding_id=${String(current.finding_id)} AND id<>${id} AND logical_key<>${key} AND (left(logical_key, ${key.length + 1})=${`${key}/`} OR left(${key}, char_length(logical_key)+1)=logical_key||'/')`
+            : await tx`SELECT logical_key FROM shared_assets WHERE status='active' AND scope_type='project' AND project_id=${String(current.project_id)} AND id<>${id} AND logical_key<>${key} AND (left(logical_key, ${key.length + 1})=${`${key}/`} OR left(${key}, char_length(logical_key)+1)=logical_key||'/')`;
+        const pathConflict = findSharedAssetPathConflict(key, prefixCandidates.map((row) => String(row.logical_key)));
+        if (pathConflict) {
+          throw new AssetConflict("asset_restore_key_conflict", {
+            conflict_key: pathConflict.key,
+            conflict_direction: pathConflict.direction,
+          });
+        }
         const [restored] = await tx`
           UPDATE shared_assets
              SET status = 'active', archived_at = NULL, restored_at = now()
@@ -634,7 +667,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
           resourceType: "shared_asset",
           resourceId: id,
           before: { status: "archived" },
-          after: { status: "active", logical_key: String(current.logical_key) },
+          after: { status: "active", logical_key: key },
         }, tx as unknown as typeof sql);
         return restored;
       });
@@ -801,7 +834,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
               domain_tags: Array.isArray(next.domain_tags) ? next.domain_tags : [],
               classification_revision: (next.classification as AssetClassificationDetail).revision,
               ...(change.classification ? {
-                version_id: change.classification.version_id, classification_changes: change.classification.classification_changes,
+                version_id: change.classification.version_id, classification_override: change.classification.classification_override,
               } : {}),
             },
           }, tx);

@@ -1,7 +1,7 @@
 # 10 安全与信任边界
 
 > 状态：**as-built**（#741；#767/#775/#1768/#1873 同步）。标出用户、模型、执行环境、镜像、导入包和设备之间的信任边界及跨界校验点。
-> 同步日期：2026-12-26
+> 同步日期：2026-12-31
 
 DeepSonar 把用户输入、模型输出、第三方镜像、导入包、设备和外部 Provider 都当作不可信或可能失效的边界对象。Scheduler 是可信执行内核，持有最小必要的控制权；PostgreSQL、Canvas、Evidence 和 Sandbox 各自保存不同真相。安全设计事实见 [DESIGN.md](../../DESIGN.md)、[DEVICE_ACCESS.md](../DEVICE_ACCESS.md) 和 [AI_NATIVE_TRUSTED_KERNEL.md](../AI_NATIVE_TRUSTED_KERNEL.md)。
 
@@ -33,6 +33,8 @@ flowchart LR
 | 跨界 | 校验和隔离 | 失败处理 |
 | --- | --- | --- |
 | 用户/Web → Management | token hash/prefix、scope、项目 path、请求 schema、审计；Web 不挂载 DB/Blob | 认证/授权拒绝，不产生领域副作用 |
+| Prometheus → `GET /metrics`（#2061） | 指标跨项目汇总。输出前同时核验 `admin` 和 `projectId === null`，不按项目过滤或授权 | 启用认证时未认证返回 `401`。项目 Token（含 `admin`）、零权限 Token 和普通用户返回 `403`。拒绝写审计，不生成指标正文 |
+| 人工处置 → Finding、Verify 与单项报告 | 按同一 Finding 的全部处置审计识别人工引用，含原有证据再次引用。独立验证和单项报告不引入这些引用 | 无 `tasks:read` 时过滤历史 Job 投影；含人工引用或无法核实输入的受限报告拒绝下载。见[接口规则](09-interface-specs.md#人工确认漏洞存在1264) |
 | 用量账本 → Web | 按项目限制汇总，任务排行、受影响任务与画布筛选另验 `tasks:read` | 仅有 `projects:read` 时只返回汇总。指定画布时先验权限，不披露画布是否存在。切换项目或撤权后清除旧结果 |
 | Agent/模型 → Control | capability token、Job/Canvas/project 绑定、snapshot hash、operation allowlist、严格 shared schema、引用可见性、预算、幂等 | 401/403/409/422/429 或 RepairFeedback；不接受普通文本伪造事件 |
 | Scheduler → Trusted target authority | 仅使用 Scheduler 宿主配置的 URL、authority ID、secret 引用和动作链；请求绑定项目/目标/认证主体/tenant/role/resource、必需前置条件、内容与契约 SHA、派生 revision 和 freshness；response 严格复核作用域、精确动作、前置条件、authority revision 与 expiry | deny、撤权、过期、配置漂移、binding/前置条件不匹配、超时、重定向、secret 缺失或响应越界均 fail closed；secret 不进 Job snapshot、audit、feedback 或 Evidence，authority 不执行目标动作 |
@@ -45,10 +47,12 @@ flowchart LR
 | Release/Registry → image-admission | 按 `DEEPSONAR_COSIGN_*` 配置执行签名或 keyless identity/issuer 检查，并校验扫描、不可变摘要、运行时工具手册契约和来源状态；未启用策略时官方 catalog 可为 `signature: skipped` | fail closed；第三方镜像扫描失败不进入 trusted；签名策略未启用时不能把 skipped 解释为已验证，官方异常仍记录告警 |
 | image-admission → Job snapshot | 只写受信目录和摘要，Dispatcher 再校验 enabled/trusted/兼容性 | Job 不可创建或 provisioning 失败；Agent 不能扩大镜像权限 |
 | 导入包 → Scheduler | 格式、hash、大小/计数、路径、provenance、项目 scope、资源配额和 schema | 拒绝整包或隔离失败项，不执行包内脚本；历史终态可作为不可变记录保留，但不恢复 token/沙箱/secret 或直接授权新的 active execution |
-| Scheduler → Device Broker/设备 | 项目 opt-in、任务冻结 device requirement、Broker token、当前实现的 device-key allowlist、租约和 Reaper；serial/VID-PID 枚举尚未实现 | 未授权返回冲突；租约过期回收；设备输出只作为不可信证据 |
+| Scheduler → Device Broker/设备 | 项目 opt-in、任务冻结 device requirement、Broker token、[设备准入集合与环境硬上限](../DEVICE_ACCESS.md)、独占租约和 Reaper；serial/VID-PID 枚举尚未实现 | 平台清空集合后不得回退环境名单；未准入时拒发租约，过期回收；设备输出只作为不可信证据 |
 | Canvas/Evidence → Verify/Report | 结构化 Fact、Artifact、Evidence manifest、输入 hash、验证门和权限 | 缺证据进入 waiting/rework/needs_human；投影失败不改写事实 |
 | Plane（未实现占位） → Scheduler | 当前没有外部调用、配置、事件 dedup 或回执路径；未来集成须单独定义来源标识、作用域和审计 | 当前不存在集成失败路径；不得把占位描述解释为 as-built 外部边界 |
 | Scheduler → Web/WS | 一次性 ticket、Job/project scope、本地 Evidence 可见性、消息大小和背压 | 不可见时 `visibility=unavailable`；关闭流而不伪造补读 |
+
+设备登记以数据库归属为准，不能以请求中的目标项目替代原归属授权。Broker 的准入快照不能替代实时校验：Scheduler 仅向本项目或共享池的空闲设备发放租约，落库时再次核对设备身份、归属和状态。详见[设备准入与登记](../DEVICE_ACCESS.md#5-分期落地)。
 
 ## Kernel 门禁不等于模型分类（#1002 P0-3）
 
@@ -112,7 +116,7 @@ Installed-SDK regression is local engineering evidence, not actual new pinned-se
 
 任务会话收尾仅接受本项目、同画布、当前获授权 Attempt 的来源。通用事件和画布投影不含建议正文。详情读取按项目和来源权限重新校验，有修订目标时也重新校验指定版本。建议没有激活知识、派发治理工作或改变任务完成状态的权限。
 
-知识 Skill 和项目治理 recipe 都是不可信内容，不得改变平台固定安全 case、Job 工具/网络/镜像/凭据边界。跨项目 grant 只许可精确内容版本；运行时读取仍以 Scheduler 的最新撤销记录为准。trial 的安全用例通过受控输入探针触发真实 API 拒绝，Evidence 要绑定 case×arm、独立 Job/Attempt 和 CAS 资产字节；当前夹具可验证校验逻辑，真实沙箱与模型行为尚需独立试验。见[项目知识专题](../PROJECT_KNOWLEDGE.md)。
+知识 Skill 和项目治理 recipe 都是不可信内容，不得改变平台固定安全 case、Job 工具/网络/镜像/凭据边界。人类修订原样继承基准版本的来源。普通任务的 Skill 推荐、选择和项目治理配方在读取正文前排除私有送评候选与受限来源版本。Worker 与 Hub 的提示计数不包含这些版本。跨项目 grant 只许可已审批且无受限来源的精确 Skill 版本。授权、目录冻结与运行时读取均按接收方不继承来源权限的规则校验，并以 Scheduler 的最新撤销记录为准。trial 的安全用例通过受控输入探针触发真实 API 拒绝，Evidence 要绑定 case×arm、独立 Job/Attempt 和 CAS 资产字节；当前夹具可验证校验逻辑，真实沙箱与模型行为尚需独立试验。见[项目知识专题](../PROJECT_KNOWLEDGE.md)。
 
 凭据在管理域与运行时域分开：数据库保存加密字段和安全元数据，Job snapshot 只保存引用和经过审计的非秘密选择；Gateway 在 Scheduler 进程内按 Provider 认证转发请求，沙箱只拿到短期 Job token。Gateway 上游请求/响应体不落库，usage ledger 只保存用量计数；Job Evidence writer 在持久化运行流和 OTLP 前对已登记的运行时 secret 脱敏并清理控制字符，事件和审计仍按各自结构化 schema/投影保存。审计保留主体、scope、操作、结果和关联 ID。
 

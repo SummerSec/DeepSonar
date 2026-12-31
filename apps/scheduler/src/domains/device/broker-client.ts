@@ -70,6 +70,7 @@ export async function acquireDeviceOnBroker(input: {
   jobId: string;
   attemptId: string;
   projectId: string;
+  eligibleKeys: string[];
   requirement: DeviceRequirement;
   rig: DeviceRig;
 }): Promise<DeviceLeaseGrant> {
@@ -82,6 +83,7 @@ export async function acquireDeviceOnBroker(input: {
         job_id: input.jobId,
         attempt_id: input.attemptId,
         project_id: input.projectId,
+        eligible_keys: input.eligibleKeys,
         transport: input.requirement.transport,
         device_key: input.requirement.key ?? null,
         model: input.requirement.model ?? null,

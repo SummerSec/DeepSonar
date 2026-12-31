@@ -7,6 +7,7 @@ import {
   verifyDeviceLeaseToken,
 } from "@deepsonar/shared-types";
 import type { BrokerDevice } from "./device.js";
+import type { DeviceRegistry } from "./registry.js";
 
 /**
  * 租约登记表（Phase 1 为进程内状态）。
@@ -44,7 +45,7 @@ export type AcquireInput = {
 };
 
 export type AcquireOutcome =
-  | { ok: true; lease: BrokerLease }
+  | { ok: true; lease: BrokerLease; device: BrokerDevice }
   | {
       ok: false;
       reason:
@@ -57,10 +58,11 @@ export type AcquireOutcome =
 
 export class LeaseStore {
   private readonly leases = new Map<string, BrokerLease>();
+  private readonly issuing = new Set<string>();
 
   constructor(
     private readonly deps: {
-      allowedKeys: string[];
+      registry: DeviceRegistry;
       leaseSecret: string;
       ttlDefaultSec: number;
       ttlMaxSec: number;
@@ -70,20 +72,6 @@ export class LeaseStore {
 
   private now(): number {
     return this.deps.now ? this.deps.now() : Date.now();
-  }
-
-  private isWhitelisted(deviceKey: string): boolean {
-    return this.deps.allowedKeys.includes(deviceKey);
-  }
-
-  private activeLeaseFor(deviceKey: string): BrokerLease | null {
-    for (const lease of this.leases.values()) {
-      if (lease.deviceKey !== deviceKey) continue;
-      if (lease.releasedAt !== null) continue;
-      if (lease.expiresAt <= this.now()) continue;
-      return lease;
-    }
-    return null;
   }
 
   /** 到期即视为释放：设备回到可用池，token 立即失效。 */
@@ -118,12 +106,16 @@ export class LeaseStore {
       (device) => device.transport === transport && matchesRequest(device),
     );
     if (candidates.length === 0) return { ok: false, reason: "no_device" };
-    const device = candidates.find((candidate) =>
-      this.isWhitelisted(candidate.key),
-    );
-    if (!device) return { ok: false, reason: "not_whitelisted" };
-    if (this.activeLeaseFor(device.key))
-      return { ok: false, reason: "device_busy" };
+    const { registry } = this.deps;
+    const usable = candidates.filter((device) => registry.isUsable(device, input.projectId));
+    if (usable.length === 0) return { ok: false, reason: "not_whitelisted" };
+
+    const busy = new Set(this.issuing);
+    for (const lease of this.leases.values()) {
+      if (lease.releasedAt === null) busy.add(lease.deviceKey);
+    }
+    const device = usable.find(({ key }) => !busy.has(key));
+    if (!device) return { ok: false, reason: "device_busy" };
 
     const ttlSec = Math.min(
       Math.max(
@@ -142,7 +134,16 @@ export class LeaseStore {
       exp: Math.floor(expiresAt / 1000),
       nonce: randomUUID().replaceAll("-", ""),
     });
-    const token = await mintDeviceLeaseToken(payload, this.deps.leaseSecret);
+    // 签发期间预留设备，防止并发请求重复分配；签发后按最新平台集合复核。
+    this.issuing.add(device.key);
+    let token: string;
+    try {
+      token = await mintDeviceLeaseToken(payload, this.deps.leaseSecret);
+    } finally {
+      this.issuing.delete(device.key);
+    }
+    if (!registry.isUsable(device, input.projectId))
+      return { ok: false, reason: "not_whitelisted" };
     const lease: BrokerLease = {
       leaseId,
       deviceKey: device.key,
@@ -157,7 +158,7 @@ export class LeaseStore {
       token,
     };
     this.leases.set(leaseId, lease);
-    return { ok: true, lease };
+    return { ok: true, lease, device };
   }
 
   /** 幂等释放；未知租约也返回 released（Scheduler 侧把 404 当成功）。 */

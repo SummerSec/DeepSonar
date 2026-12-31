@@ -97,7 +97,7 @@ const extraCanvasIds: string[] = [];
           (SELECT COUNT(*)::int FROM canvas_nodes WHERE job_id = ${jobId}) AS nodes,
           (SELECT COUNT(*)::int FROM findings WHERE job_id = ${jobId}) AS findings`;
       assert.deepEqual(after, before, `${type}: rejected event must roll back dedup/quota/event/Canvas writes`);
-      const [dedup] = await sql`SELECT 1 FROM event_dedup WHERE event_id = ${eventId}`;
+      const [dedup] = await sql`SELECT 1 FROM event_dedup WHERE job_id = ${jobId} AND event_id = ${eventId}`;
       assert.equal(dedup, undefined, `${type}: rejected event id must remain retryable`);
     };
 
@@ -328,7 +328,7 @@ const extraCanvasIds: string[] = [];
           status,
           (SELECT COUNT(*)::int FROM events WHERE job_id = ${sameIngestHumanJob} AND type = 'human') AS human_events,
           (SELECT COUNT(*)::int FROM events WHERE job_id = ${sameIngestHumanJob} AND type = 'done') AS done_events,
-          (SELECT COUNT(*)::int FROM events WHERE event_id = ${lateDoneAfterHumanId}) AS late_done
+          (SELECT COUNT(*)::int FROM events WHERE job_id = ${sameIngestHumanJob} AND event_id = ${lateDoneAfterHumanId}) AS late_done
         FROM jobs WHERE id = ${sameIngestHumanJob}`;
       assert.deepEqual(sameIngestHumanState, {
         status: "waiting_human",
@@ -363,7 +363,7 @@ const extraCanvasIds: string[] = [];
       const [sameIngestHubState] = await sql<{ status: string; late_hub: number }[]>`
         SELECT
           status,
-          (SELECT COUNT(*)::int FROM events WHERE event_id = ${lateHubAfterHumanId}) AS late_hub
+          (SELECT COUNT(*)::int FROM events WHERE job_id = ${sameIngestHubJob} AND event_id = ${lateHubAfterHumanId}) AS late_hub
         FROM jobs WHERE id = ${sameIngestHubJob}`;
       assert.deepEqual(sameIngestHubState, { status: "waiting_human", late_hub: 0 });
 
@@ -597,7 +597,7 @@ const extraCanvasIds: string[] = [];
         SELECT
           status,
           (SELECT COUNT(*)::int FROM events WHERE job_id = ${doneFirstCloseJob} AND type IN ('hub_decision', 'done')) AS events,
-          (SELECT COUNT(*)::int FROM events WHERE event_id = ${lateDoneId}) AS late_done
+          (SELECT COUNT(*)::int FROM events WHERE job_id = ${doneFirstCloseJob} AND event_id = ${lateDoneId}) AS late_done
         FROM jobs WHERE id = ${doneFirstCloseJob}`;
       assert.deepEqual(doneFirstState, { status: "succeeded", events: 2, late_done: 0 });
 

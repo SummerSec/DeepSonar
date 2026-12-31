@@ -29,6 +29,10 @@ import {
   assertDockerOnDemandVolumeOwnership,
 } from "./shared-assets-on-demand-volume.js";
 import {
+  assertSharedAssetsCasVolumeOwnership,
+  isSharedAssetsCasVolumeName,
+} from "./shared-assets-cas-volume.js";
+import {
   TRAFFIC_AUDIT_SIDECAR_DELIVERY_ERROR_CODE,
   buildSidecarTrafficAuditConfigPayload,
   injectTrafficAuditConfigToDockerSidecar,
@@ -874,7 +878,12 @@ export interface OpenSandboxRunnerOptions {
    */
   kubernetesResources?: boolean;
   /** Docker 路径：create 前校验 Scheduler 已准备的 labeled volume，避免引擎自动建空卷。 */
-  inspectSharedAssetsVolume?: (volumeName: string, jobId: string, generation?: string) => Promise<void>;
+  inspectSharedAssetsVolume?: (
+    volumeName: string,
+    jobId: string,
+    generation?: string,
+    casScopeHash?: string,
+  ) => Promise<void>;
   /**
    * Docker 路径默认走 Engine `docker exec -u 0` 修复 shared-assets 挂载父目录
    * （/workspace/.deepsonar）对 guest 的写权限；单测可替换。Kubernetes 用 execd uid=0。
@@ -902,20 +911,26 @@ export interface OpenSandboxRunnerOptions {
   warmPool?: CleanSandboxPool;
 }
 
-export async function inspectPreparedSharedAssetsVolume(
+export function assertInspectedSharedAssetsVolume(
+  inspected: unknown,
   volumeName: string,
   jobId: string,
   generation?: string,
-): Promise<void> {
-  const raw = await docker("volume", "inspect", volumeName, "--format", "{{json .}}");
-  let inspected: unknown;
-  try {
-    inspected = JSON.parse(raw);
-  } catch {
-    throw new Error("shared assets volume inspect is not JSON");
-  }
+  casScopeHash?: string,
+): void {
   if (!inspected || typeof inspected !== "object") {
     throw new Error("shared assets volume inspect is not JSON");
+  }
+  if (isSharedAssetsCasVolumeName(volumeName)) {
+    const scopeHash = casScopeHash?.trim();
+    if (!scopeHash) {
+      throw new Error("shared_assets_cas_scope_missing: 挂载 CAS 共享资产卷必须提供作用域哈希以校验项目隔离");
+    }
+    assertSharedAssetsCasVolumeOwnership(inspected, {
+      volumeName,
+      scopeHash,
+    });
+    return;
   }
   if (generation) {
     assertDockerOnDemandVolumeOwnership(inspected, {
@@ -926,6 +941,22 @@ export async function inspectPreparedSharedAssetsVolume(
     return;
   }
   assertSharedAssetsVolumeOwnership(inspected, volumeName, jobId);
+}
+
+export async function inspectPreparedSharedAssetsVolume(
+  volumeName: string,
+  jobId: string,
+  generation?: string,
+  casScopeHash?: string,
+): Promise<void> {
+  const raw = await docker("volume", "inspect", volumeName, "--format", "{{json .}}");
+  let inspected: unknown;
+  try {
+    inspected = JSON.parse(raw);
+  } catch {
+    throw new Error("shared assets volume inspect is not JSON");
+  }
+  assertInspectedSharedAssetsVolume(inspected, volumeName, jobId, generation, casScopeHash);
 }
 
 /** Only fixed signals survive: SDK response bodies, messages, stacks and env stay out of audit. */
@@ -965,7 +996,12 @@ export class OpenSandboxRunner implements SandboxRunner {
     }
     if (input.sharedAssetsMount && !kubernetes) {
       const inspect = this.options.inspectSharedAssetsVolume ?? inspectPreparedSharedAssetsVolume;
-      await inspect(input.sharedAssetsMount.volumeName, input.jobId, input.sharedAssetsMount.generation);
+      await inspect(
+        input.sharedAssetsMount.volumeName,
+        input.jobId,
+        input.sharedAssetsMount.generation,
+        input.sharedAssetsMount.casScopeHash,
+      );
     }
     const key = `${input.jobId}:${input.attemptId}`;
     const resolvedInput: ProvisionInput = {

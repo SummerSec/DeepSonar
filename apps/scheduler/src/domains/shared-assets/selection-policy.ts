@@ -9,14 +9,17 @@
 
 import { createHash } from "node:crypto";
 import {
-  assetDomains,
+  assetClassificationSources,
   assetFacets,
   assetKinds,
   assetPlatforms,
-  type AssetDomain,
+  sharedAssetArtifactRoles,
+  type AssetClassificationSource,
   type AssetFacet,
   type AssetKind,
   type AssetPlatform,
+  type SharedAssetArtifactRole,
+  type SharedAssetLifecycle,
 } from "@deepsonar/shared-types";
 import {
   matchesSearchTermCjkPartial,
@@ -27,13 +30,12 @@ import {
   type SearchQueryTerm,
 } from "../../text-search.js";
 
-export const SELECTION_POLICY_VERSION = "phase-b.selection-policy/v1" as const;
-export const ASSET_DOMAINS = assetDomains;
+export const SELECTION_POLICY_VERSION = "phase-b.selection-policy/v2" as const;
 export const ASSET_KINDS = assetKinds;
 export const ASSET_PLATFORMS = assetPlatforms;
 export const ASSET_FACETS = assetFacets;
 
-export type { AssetDomain, AssetFacet, AssetKind, AssetPlatform };
+export type { AssetClassificationSource, AssetFacet, AssetKind, AssetPlatform, SharedAssetArtifactRole, SharedAssetLifecycle };
 export type SharedAssetScope = "platform" | "project" | "finding";
 export type SharedAssetStatus = "active" | "archived" | "quarantined";
 
@@ -44,17 +46,14 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/u;
 
 export interface AssetSelections {
-  readonly domains: readonly AssetDomain[];
   readonly kinds: readonly AssetKind[];
   readonly platforms: readonly AssetPlatform[];
 }
 
 export interface FrozenAssetClassification {
-  readonly domains?: readonly AssetDomain[];
   readonly kinds?: readonly AssetKind[];
   readonly platforms?: readonly AssetPlatform[];
-  /** 未经独立质量验收的低可靠自动建议；不得进入精确筛选，仅在排序第 ④ 级作弱信号。 */
-  readonly suggestions?: Partial<AssetSelections>;
+  readonly source?: AssetClassificationSource;
   readonly revision?: number;
 }
 
@@ -86,7 +85,15 @@ export interface FrozenCandidateAsset {
   readonly current_version_id?: string;
   readonly summary?: string | null;
   readonly labels?: Readonly<Record<string, string>>;
-  /** 冻结版本创建时间（ISO-8601），仅在显式要求最新排序时参与第 ⑤ 级破平前序，绝不调换已选版本。 */
+  readonly lifecycle?: SharedAssetLifecycle;
+  readonly source_canvas_id?: string | null;
+  readonly artifact_role?: SharedAssetArtifactRole;
+  readonly domain_tags?: readonly string[];
+  /** 历史复用热度（成功 delivered/cited 计数，仅用于软排序，不扩权）。 */
+  readonly reuse_heat?: number;
+  /** 最近一次成功交付或引用时间（ISO-8601）。 */
+  readonly last_used_at?: string | null;
+  /** 冻结版本创建时间（ISO-8601）。 */
   readonly version_created_at?: string | null;
   readonly classification?: FrozenAssetClassification;
   /** 仅服务端保存的目标挂载路径；未确认交付前严禁作为 read_path 返回给来宾。 */
@@ -168,8 +175,6 @@ export interface SharedAssetInputsValidationResult {
 
 export type QueryValidationErrorCode =
   | "invalid_filter_value"
-  | "unclassified_facet_conflict"
-  | "suggested_match_requires_facet_value"
   | "invalid_preference_value"
   | "invalid_preference_keyword";
 
@@ -184,33 +189,28 @@ export interface RepairableValidationError {
 export interface SharedAssetQueryFilter {
   readonly scope?: SharedAssetScope;
   readonly prefix?: string;
-  readonly domains?: readonly string[];
   readonly kinds?: readonly string[];
   readonly platforms?: readonly string[];
-  readonly unclassified?: readonly string[];
   readonly query?: string;
   readonly labels?: Readonly<Record<string, string>>;
-  readonly match?: "exact" | "suggested";
 }
 
 export interface NormalizedSharedAssetQueryFilter {
   readonly scope?: SharedAssetScope;
   readonly prefix?: string;
-  readonly domains: readonly AssetDomain[];
   readonly kinds: readonly AssetKind[];
   readonly platforms: readonly AssetPlatform[];
-  readonly unclassified: readonly AssetFacet[];
   readonly query?: string;
   readonly labels: Readonly<Record<string, string>>;
-  readonly match: "exact" | "suggested";
 }
 
 export interface SharedAssetPreferenceInput {
-  readonly domains?: readonly string[];
   readonly kinds?: readonly string[];
   readonly platforms?: readonly string[];
+  readonly roles?: readonly string[];
+  readonly tags?: readonly string[];
   readonly keywords?: readonly string[];
-  /** 仅在任务显式要求“最新”时设为 true；仅影响第 ⑤ 级破平前序，绝不调换已选版本。 */
+  /** 仅在任务显式要求“最新”时设为 true；绝不调换已选版本。 */
   readonly prefer_newest?: boolean;
 }
 
@@ -221,9 +221,10 @@ export interface NormalizedKeywordTerm {
 }
 
 export interface NormalizedPreferences {
-  readonly domains: readonly AssetDomain[];
   readonly kinds: readonly AssetKind[];
   readonly platforms: readonly AssetPlatform[];
+  readonly roles: readonly SharedAssetArtifactRole[];
+  readonly tags: readonly string[];
   readonly keywords: readonly NormalizedKeywordTerm[];
   readonly prefer_newest: boolean;
   readonly has_preferences: boolean;
@@ -254,13 +255,12 @@ export type RankingReasonCode =
   | "explicit_association"
   | "kind_matched"
   | "platform_matched"
-  | "domain_matched"
+  | "role_matched"
+  | "domain_tag_matched"
   | "path_keyword_matched"
   | "summary_keyword_matched"
   | "label_keyword_matched"
-  | "suggestion_kind_matched"
-  | "suggestion_platform_matched"
-  | "suggestion_domain_matched"
+  | "reuse_heat_boost"
   | "newest_frozen_version";
 
 export interface RankedCandidateResult {
@@ -280,7 +280,7 @@ export interface ProjectedCatalogListItem {
   readonly bytes: number;
   readonly summary?: string;
   readonly classification: AssetSelections & {
-    readonly suggestions: AssetSelections;
+    readonly source: AssetClassificationSource;
     readonly revision: number;
   };
   readonly reasons: readonly RankingReasonCode[];
@@ -290,9 +290,10 @@ export interface ProjectedCatalogListItem {
 }
 
 export interface FacetCounts {
-  readonly domains: Readonly<Record<AssetDomain, number>>;
   readonly kinds: Readonly<Record<AssetKind, number>>;
   readonly platforms: Readonly<Record<AssetPlatform, number>>;
+  readonly roles: Readonly<Record<SharedAssetArtifactRole, number>>;
+  readonly domain_tags: Readonly<Record<string, number>>;
 }
 
 export interface FrozenJobSelection {
@@ -317,34 +318,23 @@ export interface FrozenSelectionQueryResult {
   readonly ranked: readonly RankedCandidateResult[];
   readonly counts: {
     readonly total: number;
-    readonly exact: number;
-    readonly suggested: number;
     readonly facets: FacetCounts;
   };
 }
 
 // ---------- 受控词表与中文别名（仅服务检索排序，不扩权、不编造置信分） ----------
 
-const DOMAIN_SET = new Set<string>(ASSET_DOMAINS);
 const KIND_SET = new Set<string>(ASSET_KINDS);
 const PLATFORM_SET = new Set<string>(ASSET_PLATFORMS);
-const FACET_SET = new Set<string>(ASSET_FACETS);
+const ROLE_SET = new Set<string>(sharedAssetArtifactRoles);
+const SOURCE_SET = new Set<string>(assetClassificationSources);
 const SCOPE_SET = new Set<string>(["platform", "project", "finding"]);
-
-const DOMAIN_ALIASES: Readonly<Record<string, AssetDomain>> = {
-  web: "web", "网页": "web", "网页端": "web", "前端": "web", "网站": "web", h5: "web",
-  mobile: "mobile", "移动": "mobile", "移动端": "mobile", "手机": "mobile", "手机端": "mobile", "手机应用": "mobile", app: "mobile",
-  desktop: "desktop", "桌面": "desktop", "桌面端": "desktop", "桌面客户端": "desktop", pc: "desktop",
-  iot: "iot", "物联网": "iot", "嵌入式": "iot", "设备": "iot",
-  server: "server", "服务端": "server", "后端": "server", "服务器": "server",
-  cloud: "cloud", "云": "cloud", "云端": "cloud", "云平台": "cloud", "云原生": "cloud",
-};
 
 const KIND_ALIASES: Readonly<Record<string, AssetKind>> = {
   source: "source", "源码": "source", "源代码": "source", "代码": "source",
   api: "api", "接口": "api", "接口定义": "api", "接口文档": "api", openapi: "api", swagger: "api",
   document: "document", "文档": "document", "说明": "document", "说明文档": "document", "手册": "document", "说明书": "document",
-  package: "package", "安装包": "package", "应用包": "package", "发行包": "package", apk: "package", ipa: "package",
+  package: "package", "安装包": "package", "应用包": "package", "发行包": "package", apk: "package", ipa: "package", hap: "package",
   firmware: "firmware", "固件": "firmware",
   config: "config", "配置": "config", "配置文件": "config", "部署清单": "config",
   dataset: "dataset", "数据集": "dataset",
@@ -381,20 +371,26 @@ function normalizeFacetArray<T extends string>(values: readonly T[] | undefined,
   return [...seen].sort(compareCodePoint);
 }
 
+function normalizeTags(values: readonly string[] | undefined): string[] {
+  if (!values?.length) return [];
+  const seen = new Set<string>();
+  for (const raw of values) {
+    if (typeof raw !== "string") continue;
+    const token = raw.trim().toLowerCase();
+    if (token) seen.add(token);
+  }
+  return [...seen].sort(compareCodePoint);
+}
+
 function normalizeClassification(raw: FrozenAssetClassification | undefined) {
-  const domains = normalizeFacetArray(raw?.domains, DOMAIN_SET);
   const kinds = normalizeFacetArray(raw?.kinds, KIND_SET);
   const platforms = normalizeFacetArray(raw?.platforms, PLATFORM_SET);
-  const dSet = new Set<string>(domains), kSet = new Set<string>(kinds), pSet = new Set<string>(platforms);
+  const source: AssetClassificationSource =
+    raw?.source && SOURCE_SET.has(raw.source) ? raw.source : "auto";
   return {
-    domains,
     kinds,
     platforms,
-    suggestions: {
-      domains: normalizeFacetArray(raw?.suggestions?.domains, DOMAIN_SET).filter((v) => !dSet.has(v)),
-      kinds: normalizeFacetArray(raw?.suggestions?.kinds, KIND_SET).filter((v) => !kSet.has(v)),
-      platforms: normalizeFacetArray(raw?.suggestions?.platforms, PLATFORM_SET).filter((v) => !pSet.has(v)),
-    },
+    source,
     revision: typeof raw?.revision === "number" && Number.isSafeInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 0,
   };
 }
@@ -402,19 +398,16 @@ function normalizeClassification(raw: FrozenAssetClassification | undefined) {
 function cloneFrozenCandidate(asset: FrozenCandidateAsset): FrozenCandidateAsset {
   const cls = normalizeClassification(asset.classification);
   const labels = asset.labels ? Object.freeze({ ...asset.labels }) : undefined;
+  const domainTags = asset.domain_tags ? Object.freeze(normalizeTags(asset.domain_tags)) : undefined;
   return Object.freeze({
     ...asset,
     key: normalizeLogicalPath(asset.key),
     ...(labels ? { labels } : {}),
+    ...(domainTags ? { domain_tags: domainTags } : {}),
     classification: Object.freeze({
-      domains: Object.freeze(cls.domains),
       kinds: Object.freeze(cls.kinds),
       platforms: Object.freeze(cls.platforms),
-      suggestions: Object.freeze({
-        domains: Object.freeze(cls.suggestions.domains),
-        kinds: Object.freeze(cls.suggestions.kinds),
-        platforms: Object.freeze(cls.suggestions.platforms),
-      }),
+      source: cls.source,
       revision: cls.revision,
     }),
   });
@@ -428,9 +421,95 @@ function parseTimestampMs(iso: string | null | undefined): number {
 
 function emptyFacetCounts(): FacetCounts {
   return {
-    domains: Object.fromEntries(ASSET_DOMAINS.map((d) => [d, 0])) as Record<AssetDomain, number>,
     kinds: Object.fromEntries(ASSET_KINDS.map((k) => [k, 0])) as Record<AssetKind, number>,
     platforms: Object.fromEntries(ASSET_PLATFORMS.map((p) => [p, 0])) as Record<AssetPlatform, number>,
+    roles: Object.fromEntries(sharedAssetArtifactRoles.map((r) => [r, 0])) as Record<SharedAssetArtifactRole, number>,
+    domain_tags: {},
+  };
+}
+
+function normalizeContextTag(raw: string): string | null {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._:/-]+/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .slice(0, 48);
+  return cleaned || null;
+}
+
+/**
+ * 从当前任务上下文（目标环境与运行镜像）推导软排序偏好（#2015）。
+ * 仅用于提升相关资产排序，绝不硬隔离跨领域资产。
+ */
+export function deriveTaskContextPreferences(input: {
+  readonly targetJson?: unknown;
+  readonly runtimeImageKey?: string | null;
+}): SharedAssetPreferenceInput {
+  const tags = new Set<string>();
+  const platforms = new Set<AssetPlatform>();
+  const keywords = new Set<string>();
+
+  const scanPlatform = (value: string) => {
+    const lower = value.toLowerCase();
+    if (lower.includes("android") || lower.includes("apk")) platforms.add("android");
+    if (lower.includes("ios") || lower.includes("ipa")) platforms.add("ios");
+    if (lower.includes("harmony") || lower.includes("openharmony") || lower.includes("ohos")) platforms.add("harmony");
+    if (lower.includes("windows") || lower.includes("win32")) platforms.add("windows");
+    if (lower.includes("macos") || lower.includes("darwin")) platforms.add("macos");
+    if (lower.includes("linux") || lower.includes("ubuntu") || lower.includes("alpine")) platforms.add("linux");
+  };
+
+  if (input.targetJson && typeof input.targetJson === "object" && !Array.isArray(input.targetJson)) {
+    const target = input.targetJson as Record<string, unknown>;
+    const env = target.target_environment;
+    if (typeof env === "string" && env.trim()) {
+      const tag = normalizeContextTag(`env:${env}`);
+      if (tag) tags.add(tag);
+      scanPlatform(env);
+    } else if (env && typeof env === "object" && !Array.isArray(env)) {
+      const record = env as Record<string, unknown>;
+      const software = typeof record.software === "string" ? record.software.trim() : "";
+      const version = typeof record.version === "string" ? record.version.trim() : "";
+      if (software) {
+        const tag = normalizeContextTag(`env:${software}`);
+        if (tag) tags.add(tag);
+        scanPlatform(software);
+        if (keywords.size < MAX_PREFER_KEYWORDS && software.length <= MAX_PREFER_KEYWORD_LENGTH) {
+          keywords.add(software);
+        }
+      }
+      if (software && version) {
+        const tag = normalizeContextTag(`env:${software}-${version}`);
+        if (tag) tags.add(tag);
+      } else if (version) {
+        const tag = normalizeContextTag(`env:${version}`);
+        if (tag) tags.add(tag);
+      }
+    }
+    if (typeof target.platform === "string") scanPlatform(target.platform);
+    for (const key of ["domain_tags", "tags"] as const) {
+      const list = target[key];
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (typeof item !== "string") continue;
+        const tag = normalizeContextTag(item);
+        if (tag) tags.add(tag);
+        scanPlatform(item);
+      }
+    }
+  }
+
+  if (typeof input.runtimeImageKey === "string" && input.runtimeImageKey.trim()) {
+    const tag = normalizeContextTag(`image:${input.runtimeImageKey}`);
+    if (tag) tags.add(tag);
+    scanPlatform(input.runtimeImageKey);
+  }
+
+  return {
+    ...(platforms.size > 0 ? { platforms: [...platforms].sort(compareCodePoint) } : {}),
+    ...(tags.size > 0 ? { tags: [...tags].sort(compareCodePoint).slice(0, 16) } : {}),
+    ...(keywords.size > 0 ? { keywords: [...keywords].slice(0, MAX_PREFER_KEYWORDS) } : {}),
   };
 }
 
@@ -730,38 +809,8 @@ export function validateAndNormalizeQueryFilter(
     return [...valid].sort(compareCodePoint);
   };
 
-  const domains = parseEnumList("domains", raw.domains, DOMAIN_SET, ASSET_DOMAINS);
   const kinds = parseEnumList("kinds", raw.kinds, KIND_SET, ASSET_KINDS);
   const platforms = parseEnumList("platforms", raw.platforms, PLATFORM_SET, ASSET_PLATFORMS);
-  const unclassified = parseEnumList("unclassified", raw.unclassified, FACET_SET, ASSET_FACETS);
-
-  // 同维度指定值与 unclassified 同传时拒绝并给出可修正错误
-  const facetValues: Record<AssetFacet, readonly string[]> = { domains, kinds, platforms };
-  for (const facet of unclassified) {
-    if (facetValues[facet].length > 0) {
-      errors.push({
-        field: facet, code: "unclassified_facet_conflict",
-        message: `筛选条件冲突：维度 ${facet} 不能同时指定具体值与 unclassified=${facet}。`,
-        guidance: `请二选一：要么移除 ${facet} 的具体值以筛选“未确定”，要么从 unclassified 中移除 ${facet}。`,
-      });
-    }
-  }
-
-  const match = raw.match ?? "exact";
-  if (match !== "exact" && match !== "suggested") {
-    errors.push({
-      field: "match", code: "invalid_filter_value",
-      message: `match 取值无效：${String(raw.match)}。`,
-      guidance: "请将 match 设为 exact 或 suggested。",
-      allowed_values: ["exact", "suggested"],
-    });
-  } else if (match === "suggested" && domains.length === 0 && kinds.length === 0 && platforms.length === 0) {
-    errors.push({
-      field: "match", code: "suggested_match_requires_facet_value",
-      message: "使用 match=suggested 时必须至少指定一个具体的 domains、kinds 或 platforms 取值。",
-      guidance: "请补充至少一个具体分类值，或将 match 改为 exact（默认）。",
-    });
-  }
 
   if (errors.length > 0) return { ok: false, errors };
 
@@ -772,7 +821,7 @@ export function validateAndNormalizeQueryFilter(
 
   return {
     ok: true,
-    filter: { ...(scope ? { scope } : {}), ...(prefix ? { prefix } : {}), domains, kinds, platforms, unclassified, ...(query ? { query } : {}), labels, match },
+    filter: { ...(scope ? { scope } : {}), ...(prefix ? { prefix } : {}), kinds, platforms, ...(query ? { query } : {}), labels },
   };
 }
 
@@ -799,21 +848,35 @@ function parsePreferenceFacet<T extends string>(
 }
 
 /**
- * 归一化排序偏好 `prefer`（提案第 5.3、6.3 节）：
- * - 仅接受受控词表值（含中文别名）与长度受限关键词；中文别名仅服务检索排序，不扩权、不编造置信分。
+ * 归一化排序偏好 `prefer`：
+ * - 仅接受受控词表值（含中文别名）、角色、开放标签与长度受限关键词；仅服务软排序，不扩权、不编造置信分。
  */
 export function normalizePreferences(
   raw: SharedAssetPreferenceInput = {},
 ): { ok: true; preferences: NormalizedPreferences } | { ok: false; errors: readonly RepairableValidationError[] } {
   const errors: RepairableValidationError[] = [];
-  const domains = new Set<AssetDomain>();
   const kinds = new Set<AssetKind>();
   const platforms = new Set<AssetPlatform>();
+  const roles = new Set<SharedAssetArtifactRole>();
+  const tags = new Set<string>();
   const keywordTermsByKey = new Map<string, { raw: string; tokens: Set<string> }>();
 
-  parsePreferenceFacet("prefer.domains", raw.domains, DOMAIN_ALIASES, ASSET_DOMAINS, domains, errors);
   parsePreferenceFacet("prefer.kinds", raw.kinds, KIND_ALIASES, ASSET_KINDS, kinds, errors);
   parsePreferenceFacet("prefer.platforms", raw.platforms, PLATFORM_ALIASES, ASSET_PLATFORMS, platforms, errors);
+  for (const item of raw.roles ?? []) {
+    const token = typeof item === "string" ? item.trim().toLowerCase() : "";
+    if (ROLE_SET.has(token)) roles.add(token as SharedAssetArtifactRole);
+    else errors.push({
+      field: "prefer.roles", code: "invalid_preference_value",
+      message: `prefer.roles 包含未受控取值：${String(item)}。`,
+      guidance: `请仅使用受控工件角色：${sharedAssetArtifactRoles.join(", ")}。`,
+      allowed_values: sharedAssetArtifactRoles,
+    });
+  }
+  for (const item of raw.tags ?? []) {
+    const token = typeof item === "string" ? item.trim().toLowerCase() : "";
+    if (token && !CONTROL_CHAR_RE.test(token) && token.length <= 48) tags.add(token);
+  }
 
   const rawKeywords = raw.keywords ?? [];
   if (rawKeywords.length > MAX_PREFER_KEYWORDS) {
@@ -847,8 +910,6 @@ export function normalizePreferences(
       const tokens = new Set<string>([lower]);
       let canonicalKey = `kw:${lower}`;
 
-      const domainAlias = DOMAIN_ALIASES[lower];
-      if (domainAlias) { domains.add(domainAlias); tokens.add(domainAlias); canonicalKey = `domain:${domainAlias}`; }
       const kindAlias = KIND_ALIASES[lower];
       if (kindAlias) { kinds.add(kindAlias); tokens.add(kindAlias); canonicalKey = `kind:${kindAlias}`; }
       const platformAlias = PLATFORM_ALIASES[lower];
@@ -862,9 +923,10 @@ export function normalizePreferences(
 
   if (errors.length > 0) return { ok: false, errors };
 
-  const normalizedDomains = [...domains].sort(compareCodePoint);
   const normalizedKinds = [...kinds].sort(compareCodePoint);
   const normalizedPlatforms = [...platforms].sort(compareCodePoint);
+  const normalizedRoles = [...roles].sort(compareCodePoint);
+  const normalizedTags = [...tags].sort(compareCodePoint);
   const keywords: NormalizedKeywordTerm[] = [...keywordTermsByKey.values()].map((entry) => ({
     raw: entry.raw,
     tokens: [...entry.tokens].sort(compareCodePoint),
@@ -874,19 +936,21 @@ export function normalizePreferences(
   return {
     ok: true,
     preferences: {
-      domains: normalizedDomains,
       kinds: normalizedKinds,
       platforms: normalizedPlatforms,
+      roles: normalizedRoles,
+      tags: normalizedTags,
       keywords,
       prefer_newest: preferNewest,
       has_preferences:
-        normalizedDomains.length > 0 || normalizedKinds.length > 0 || normalizedPlatforms.length > 0
+        normalizedKinds.length > 0 || normalizedPlatforms.length > 0
+        || normalizedRoles.length > 0 || normalizedTags.length > 0
         || keywords.length > 0 || preferNewest,
     },
   };
 }
 
-// ---------- 5. 筛选与分项计数（维度内并集、跨维度交集、多领域不重复计数） ----------
+// ---------- 5. 筛选与分项计数（维度内并集、跨维度交集） ----------
 
 function hasIntersection(values: readonly string[], targets: readonly string[]): boolean {
   if (targets.length === 0) return true;
@@ -896,8 +960,6 @@ function hasIntersection(values: readonly string[], targets: readonly string[]):
 
 function queryTermAliasTokens(term: SearchQueryTerm): readonly string[] {
   const aliases: string[] = [];
-  const d = DOMAIN_ALIASES[term.raw];
-  if (d && d !== term.raw) aliases.push(d);
   const k = KIND_ALIASES[term.raw];
   if (k && k !== term.raw && !aliases.includes(k)) aliases.push(k);
   const p = PLATFORM_ALIASES[term.raw];
@@ -915,9 +977,6 @@ interface CandidateQueryMatch {
   readonly labelHit: boolean;
 }
 
-/**
- * #1790：`filter.query` 中英文分词匹配与相关性指标，与 `prefer.keywords` 的中文别名与字段范围保持一致。
- */
 function evaluateCandidateQueryMatch(
   candidate: FrozenCandidateAsset,
   parsedQuery: ParsedSearchQuery,
@@ -932,9 +991,11 @@ function evaluateCandidateQueryMatch(
     ? Object.entries(candidate.labels).map(([k, v]) => `${k} ${v}`).join(" ")
     : "";
   const labelsField = prepareSearchField(labelsRaw);
-  const combinedField = prepareSearchField([normKey, candidate.summary ?? "", labelsRaw].join(" "));
+  const tagsRaw = (candidate.domain_tags ?? []).join(" ");
+  const tagsField = prepareSearchField(tagsRaw);
+  const combinedField = prepareSearchField([normKey, candidate.summary ?? "", labelsRaw, tagsRaw].join(" "));
   const cls = normalizeClassification(candidate.classification);
-  const classificationValues = new Set<string>([...cls.domains, ...cls.kinds, ...cls.platforms]);
+  const classificationValues = new Set<string>([...cls.kinds, ...cls.platforms, ...(candidate.domain_tags ?? [])]);
 
   let matchedTerms = 0;
   let partialTerms = 0;
@@ -946,7 +1007,7 @@ function evaluateCandidateQueryMatch(
     const aliases = queryTermAliasTokens(term);
     const hitPath = matchesSearchTermDirect(pathField, term, aliases);
     const hitSummary = matchesSearchTermDirect(summaryField, term, aliases);
-    const hitLabels = matchesSearchTermDirect(labelsField, term, aliases);
+    const hitLabels = matchesSearchTermDirect(labelsField, term, aliases) || matchesSearchTermDirect(tagsField, term, aliases);
     const hitCls = aliases.some((alias) => classificationValues.has(alias)) || classificationValues.has(term.raw);
     if (hitPath || hitSummary || hitLabels || hitCls) {
       matchedTerms += 1;
@@ -994,9 +1055,7 @@ function matchesBaseConditions(
     if (!evaluateCandidateQueryMatch(candidate, query).matched) return false;
   }
 
-  const cls = normalizeClassification(candidate.classification);
-  // 有效集合为空即视为“未确定”，即使存在低可靠建议也不改变未确定状态。
-  return filter.unclassified.every((facet) => cls[facet].length === 0);
+  return true;
 }
 
 function matchesExactFacets(
@@ -1005,23 +1064,8 @@ function matchesExactFacets(
   ignoreFacet?: AssetFacet,
 ): boolean {
   const cls = normalizeClassification(candidate.classification);
-  return (ignoreFacet === "domains" || filter.domains.length === 0 || hasIntersection(cls.domains, filter.domains))
-    && (ignoreFacet === "kinds" || filter.kinds.length === 0 || hasIntersection(cls.kinds, filter.kinds))
+  return (ignoreFacet === "kinds" || filter.kinds.length === 0 || hasIntersection(cls.kinds, filter.kinds))
     && (ignoreFacet === "platforms" || filter.platforms.length === 0 || hasIntersection(cls.platforms, filter.platforms));
-}
-
-function matchesSuggestedOnly(candidate: FrozenCandidateAsset, filter: NormalizedSharedAssetQueryFilter): boolean {
-  if (filter.domains.length === 0 && filter.kinds.length === 0 && filter.platforms.length === 0) return false;
-  if (matchesExactFacets(candidate, filter)) return false;
-  const cls = normalizeClassification(candidate.classification);
-  let usedSuggestion = false;
-  for (const facet of ASSET_FACETS) {
-    const targets = filter[facet];
-    if (targets.length === 0 || hasIntersection(cls[facet], targets)) continue;
-    if (!hasIntersection(cls.suggestions[facet], targets)) return false;
-    usedSuggestion = true;
-  }
-  return usedSuggestion;
 }
 
 function deduplicateByVersionId(candidates: readonly FrozenCandidateAsset[]): FrozenCandidateAsset[] {
@@ -1040,20 +1084,27 @@ function computeFacetCounts(
   filter: NormalizedSharedAssetQueryFilter,
 ): FacetCounts {
   const counts = emptyFacetCounts();
-  const domains = counts.domains as Record<AssetDomain, number>;
   const kinds = counts.kinds as Record<AssetKind, number>;
   const platforms = counts.platforms as Record<AssetPlatform, number>;
+  const roles = counts.roles as Record<SharedAssetArtifactRole, number>;
+  const domainTags = counts.domain_tags as Record<string, number>;
 
   for (const candidate of baseMatched) {
     const cls = normalizeClassification(candidate.classification);
-    if (matchesExactFacets(candidate, filter, "domains")) for (const d of cls.domains) domains[d]++;
     if (matchesExactFacets(candidate, filter, "kinds")) for (const k of cls.kinds) kinds[k]++;
     if (matchesExactFacets(candidate, filter, "platforms")) for (const p of cls.platforms) platforms[p]++;
+    if (matchesExactFacets(candidate, filter)) {
+      const role = candidate.artifact_role && ROLE_SET.has(candidate.artifact_role) ? candidate.artifact_role : "other";
+      roles[role]++;
+      for (const tag of candidate.domain_tags ?? []) {
+        domainTags[tag] = (domainTags[tag] ?? 0) + 1;
+      }
+    }
   }
   return counts;
 }
 
-// ---------- 6. 第 5.4 节 5 级确定性相关性排序（无编造置信分） ----------
+// ---------- 6. 上下文与热度软排序（无硬隔离、无编造置信分） ----------
 
 /** 0 = 精确命中，1 = 维度未确定，2 = 明确不匹配。空条件固定返回 0（不计匹配）。 */
 function triStateFacetRank(effectiveValues: readonly string[], preferredValues: readonly string[]): 0 | 1 | 2 {
@@ -1070,39 +1121,45 @@ function evaluateCandidateForRanking(
   parsedQuery?: ParsedSearchQuery,
 ) {
   const cls = normalizeClassification(candidate.classification);
+  const candidateTags = normalizeTags(candidate.domain_tags);
+  const candidateRole = candidate.artifact_role && ROLE_SET.has(candidate.artifact_role) ? candidate.artifact_role : "other";
   const reasons: RankingReasonCode[] = [];
 
-  // ① 明确关联 / 必需输入置顶
+  // ① 必需输入 / 明确业务关联置顶
   const isRequired = requiredVersionIds.has(candidate.version_id);
   const isExplicit = !isRequired && explicitlyAssociatedVersionIds.has(candidate.version_id);
   const tier1Binding: 0 | 1 | 2 = isRequired ? 0 : isExplicit ? 1 : 2;
   if (isRequired) reasons.push("required_input");
   else if (isExplicit) reasons.push("explicit_association");
 
-  // ② 资料类型相符
+  // ② 资料类型软匹配
   const tier2Kind = triStateFacetRank(cls.kinds, preferences.kinds);
   if (preferences.kinds.length > 0 && tier2Kind === 0) reasons.push("kind_matched");
 
-  // ③ 平台匹配优先于领域交集；未确定排在明确不匹配之前；多领域命中不重复加分（均为布尔 0/1/2）
+  // ③ 平台、工件角色与开放领域标签软匹配（布尔 0/1/2，不硬隔离跨领域资产）
   const tier3Platform = triStateFacetRank(cls.platforms, preferences.platforms);
   if (preferences.platforms.length > 0 && tier3Platform === 0) reasons.push("platform_matched");
-  const tier3Domain = triStateFacetRank(cls.domains, preferences.domains);
-  if (preferences.domains.length > 0 && tier3Domain === 0) reasons.push("domain_matched");
+  const tier3Role = triStateFacetRank(candidateRole === "other" && preferences.roles.length > 0 ? [] : [candidateRole], preferences.roles);
+  if (preferences.roles.length > 0 && tier3Role === 0) reasons.push("role_matched");
+  const tier3DomainTag = triStateFacetRank(candidateTags, preferences.tags);
+  if (preferences.tags.length > 0 && tier3DomainTag === 0) reasons.push("domain_tag_matched");
 
-  // ④ 路径 / 摘要 / 普通标签关键词与 filter.query 分词命中 + 低可靠建议（绝不挤掉 ①–③ 级）
+  // ④ 路径 / 摘要 / 标签 / 分词 query 关键词命中
   const normalizedPath = normalizeLogicalPath(candidate.key);
   const normalizedPathLower = normalizedPath.toLowerCase();
   const summaryLower = (candidate.summary ?? "").toLowerCase();
   const labelsLower = candidate.labels
     ? Object.entries(candidate.labels).map(([k, v]) => `${k} ${v}`).join(" ").toLowerCase()
     : "";
+  const tagsLower = candidateTags.join(" ");
 
   let keywordTermHits = 0;
   let pathHit = false, summaryHit = false, labelHit = false;
   for (const term of preferences.keywords) {
     const hitPath = term.tokens.some((tok) => normalizedPathLower.includes(tok));
     const hitSummary = summaryLower.length > 0 && term.tokens.some((tok) => summaryLower.includes(tok));
-    const hitLabels = labelsLower.length > 0 && term.tokens.some((tok) => labelsLower.includes(tok));
+    const hitLabels = (labelsLower.length > 0 && term.tokens.some((tok) => labelsLower.includes(tok)))
+      || (tagsLower.length > 0 && term.tokens.some((tok) => tagsLower.includes(tok)));
     if (hitPath || hitSummary || hitLabels) {
       keywordTermHits++;
       if (hitPath) pathHit = true;
@@ -1123,19 +1180,21 @@ function evaluateCandidateForRanking(
   if (summaryHit) reasons.push("summary_keyword_matched");
   if (labelHit) reasons.push("label_keyword_matched");
 
-  const sugKind = preferences.kinds.length > 0 && tier2Kind !== 0 && hasIntersection(cls.suggestions.kinds, preferences.kinds);
-  const sugPlatform = preferences.platforms.length > 0 && tier3Platform !== 0 && hasIntersection(cls.suggestions.platforms, preferences.platforms);
-  const sugDomain = preferences.domains.length > 0 && tier3Domain !== 0 && hasIntersection(cls.suggestions.domains, preferences.domains);
-  if (sugKind) reasons.push("suggestion_kind_matched");
-  if (sugPlatform) reasons.push("suggestion_platform_matched");
-  if (sugDomain) reasons.push("suggestion_domain_matched");
+  // ⑤ 历史复用热度（成功 delivered/cited 计数）
+  const reuseHeat = typeof candidate.reuse_heat === "number" && Number.isFinite(candidate.reuse_heat) && candidate.reuse_heat > 0
+    ? Math.floor(candidate.reuse_heat)
+    : 0;
+  if (reuseHeat > 0) reasons.push("reuse_heat_boost");
 
+  // ⑥ 最近使用 / 冻结版本创建时间
+  const lastUsedMs = parseTimestampMs(candidate.last_used_at);
   const versionCreatedMs = parseTimestampMs(candidate.version_created_at);
+  const recencyMs = Number.isFinite(lastUsedMs) ? lastUsedMs : versionCreatedMs;
   if (preferences.prefer_newest && Number.isFinite(versionCreatedMs)) reasons.push("newest_frozen_version");
 
   return {
-    candidate, normalizedPath, normalizedPathLower, versionCreatedMs, reasons,
-    tier1Binding, tier2Kind, tier3Platform, tier3Domain,
+    candidate, normalizedPath, normalizedPathLower, versionCreatedMs, recencyMs, reuseHeat, reasons,
+    tier1Binding, tier2Kind, tier3Platform, tier3Role, tier3DomainTag,
     tier4KeywordTermHits: keywordTermHits,
     tier4FullPhraseHit: queryMatch?.fullPhraseHit ?? 0,
     tier4PartialTermHits: queryMatch?.partialTerms ?? 0,
@@ -1143,20 +1202,18 @@ function evaluateCandidateForRanking(
       pathHit ? 0 : 1,
       summaryHit ? 0 : 1,
       labelHit ? 0 : 1,
-      sugKind ? 0 : 1,
-      sugPlatform ? 0 : 1,
-      sugDomain ? 0 : 1,
     ] as const,
   };
 }
 
 /**
- * 第 5.4 节 5 级确定性排序：
+ * 确定性上下文 + 复用热度软排序（#2015）：
  * ① 必需输入 > 明确业务关联 > 普通候选
- * ② 资料类型相符 > 类型未确定 > 类型不匹配
- * ③ 平台匹配 > 平台未确定 > 平台不匹配，其次领域交集 > 领域未确定 > 领域不匹配（多领域不重复加分）
- * ④ 路径 / 摘要 / 普通标签关键词与分词 query 命中，其次低可靠建议命中
- * ⑤ 显式要求最新时按冻结版本创建时间降序（绝不换版），最终用规范化逻辑路径与 version_id 稳定破平
+ * ② 资料类型相符 > 未确定 > 不匹配
+ * ③ 平台 / 工件角色 / 开放领域标签软匹配（跨领域资产仅降权，永不硬隔离）
+ * ④ 路径 / 摘要 / 标签 / 分词 query 关键词命中
+ * ⑤ 历史复用热度（delivered_ok + cited_ok）降序
+ * ⑥ 最近使用 / 创建时间降序，最终用规范化逻辑路径与 version_id 稳定破平
  */
 export function rankFrozenCandidates(input: {
   readonly candidates: readonly FrozenCandidateAsset[];
@@ -1176,16 +1233,19 @@ export function rankFrozenCandidates(input: {
     if (a.tier1Binding !== b.tier1Binding) return a.tier1Binding - b.tier1Binding;
     if (a.tier2Kind !== b.tier2Kind) return a.tier2Kind - b.tier2Kind;
     if (a.tier3Platform !== b.tier3Platform) return a.tier3Platform - b.tier3Platform;
-    if (a.tier3Domain !== b.tier3Domain) return a.tier3Domain - b.tier3Domain;
+    if (a.tier3Role !== b.tier3Role) return a.tier3Role - b.tier3Role;
+    if (a.tier3DomainTag !== b.tier3DomainTag) return a.tier3DomainTag - b.tier3DomainTag;
     if (a.tier4KeywordTermHits !== b.tier4KeywordTermHits) return b.tier4KeywordTermHits - a.tier4KeywordTermHits;
     if (a.tier4FullPhraseHit !== b.tier4FullPhraseHit) return b.tier4FullPhraseHit - a.tier4FullPhraseHit;
     if (a.tier4PartialTermHits !== b.tier4PartialTermHits) return b.tier4PartialTermHits - a.tier4PartialTermHits;
     for (let i = 0; i < a.tier4Flags.length; i++) {
       if (a.tier4Flags[i] !== b.tier4Flags[i]) return a.tier4Flags[i] - b.tier4Flags[i];
     }
+    if (a.reuseHeat !== b.reuseHeat) return b.reuseHeat - a.reuseHeat;
     if (input.preferences.prefer_newest && a.versionCreatedMs !== b.versionCreatedMs) {
       return b.versionCreatedMs - a.versionCreatedMs;
     }
+    if (a.recencyMs !== b.recencyMs) return b.recencyMs - a.recencyMs;
     return compareCodePoint(a.normalizedPathLower, b.normalizedPathLower)
       || compareCodePoint(a.normalizedPath, b.normalizedPath)
       || compareCodePoint(a.candidate.version_id, b.candidate.version_id);
@@ -1369,7 +1429,7 @@ export function queryFrozenSelection(
     readonly delivered_version_ids?: readonly string[];
   } = {},
 ): FrozenSelectionQueryResult {
-  const emptyCounts = { total: 0, exact: 0, suggested: 0, facets: emptyFacetCounts() };
+  const emptyCounts = { total: 0, facets: emptyFacetCounts() };
   const filterValidation = validateAndNormalizeQueryFilter(input.filter);
   const prefValidation = normalizePreferences(input.prefer);
   const errors: RepairableValidationError[] = [
@@ -1400,9 +1460,7 @@ export function queryFrozenSelection(
   const filter = filterValidation.filter;
   const parsedQuery = filter.query ? parseSearchQuery(filter.query) : undefined;
   const baseMatched = deduplicateByVersionId(frozen.candidates).filter((c) => matchesBaseConditions(c, filter, parsedQuery));
-  const exactMatched = baseMatched.filter((c) => matchesExactFacets(c, filter));
-  const suggestedMatched = baseMatched.filter((c) => matchesSuggestedOnly(c, filter));
-  const selected = filter.match === "suggested" ? suggestedMatched : exactMatched;
+  const selected = baseMatched.filter((c) => matchesExactFacets(c, filter));
 
   const ranked = rankFrozenCandidates({
     candidates: selected,
@@ -1421,6 +1479,6 @@ export function queryFrozenSelection(
     can_list_catalog: frozen.isolation.can_list_catalog,
     can_request_assets: frozen.isolation.can_request_assets,
     items, ranked,
-    counts: { total: selected.length, exact: exactMatched.length, suggested: suggestedMatched.length, facets: computeFacetCounts(baseMatched, filter) },
+    counts: { total: selected.length, facets: computeFacetCounts(baseMatched, filter) },
   };
 }

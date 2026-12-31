@@ -51,7 +51,7 @@ function buildSharedProjectCatalog(): FrozenCandidateAsset[] {
       sha256: sha("a"),
       bytes: 42_000,
       summary: "订单核心 OpenAPI 接口定义",
-      classification: { domains: ["web", "mobile"], kinds: ["api"], platforms: [] },
+      classification: { kinds: ["api"], platforms: [], source: "auto" },
       independence_verified: true,
     }),
     asset({
@@ -60,8 +60,8 @@ function buildSharedProjectCatalog(): FrozenCandidateAsset[] {
       key: "api/payments.openapi.json",
       sha256: sha("b"),
       bytes: 28_000,
-      summary: "支付接口定义（尚未标注产品领域）",
-      classification: { domains: [], kinds: ["api"], platforms: [] },
+      summary: "支付接口定义",
+      classification: { kinds: ["api"], platforms: [], source: "auto" },
     }),
     asset({
       asset_id: "asset-android-apk",
@@ -71,7 +71,7 @@ function buildSharedProjectCatalog(): FrozenCandidateAsset[] {
       sha256: sha("c"),
       bytes: 15_000_000,
       summary: "安卓测试安装包",
-      classification: { domains: ["mobile"], kinds: ["package"], platforms: ["android"] },
+      classification: { kinds: ["package"], platforms: ["android"], source: "auto" },
     }),
     asset({
       asset_id: "asset-iot-firmware",
@@ -80,7 +80,7 @@ function buildSharedProjectCatalog(): FrozenCandidateAsset[] {
       sha256: sha("d"),
       bytes: 8_000_000,
       summary: "设备端网关固件",
-      classification: { domains: ["iot"], kinds: ["firmware"], platforms: ["linux"] },
+      classification: { kinds: ["firmware"], platforms: ["linux"], source: "auto" },
     }),
     asset({
       asset_id: "asset-manual-pdf",
@@ -89,7 +89,7 @@ function buildSharedProjectCatalog(): FrozenCandidateAsset[] {
       sha256: sha("e"),
       bytes: 1_200_000,
       summary: "设备使用说明书",
-      classification: { domains: ["iot"], kinds: ["document"], platforms: [] },
+      classification: { kinds: ["document"], platforms: [], source: "auto" },
       independence_verified: true,
     }),
     asset({
@@ -99,7 +99,7 @@ function buildSharedProjectCatalog(): FrozenCandidateAsset[] {
       sha256: sha("f"),
       bytes: 12_000,
       summary: "maker 文本自述（独立复核隔离来源）",
-      classification: { domains: ["web"], kinds: ["document"], platforms: [] },
+      classification: { kinds: ["document"], platforms: [], source: "auto" },
       independence_verified: false,
     }),
     asset({
@@ -110,7 +110,7 @@ function buildSharedProjectCatalog(): FrozenCandidateAsset[] {
       sha256: sha("9"),
       bytes: 500_000,
       summary: "其他项目机密文件",
-      classification: { domains: ["web"], kinds: ["api"], platforms: [] },
+      classification: { kinds: ["api"], platforms: [], source: "auto" },
     }),
   ];
 }
@@ -126,7 +126,7 @@ test("阶段 B 离线重放批量对照: 统计必需输入完整率、初始字
       scope: PROJECT_SCOPE,
       catalog_assets: catalog,
       shared_asset_inputs: [{ version_id: "ver-orders-api-3", content_sha256: sha("a") }],
-      prefer: { domains: ["网页"], kinds: ["接口定义"] },
+      prefer: { kinds: ["接口定义"], tags: ["web"] },
       isolation_mode: "standard",
       ground_truth: {
         expected_required_versions: [{ version_id: "ver-orders-api-3", content_sha256: sha("a") }],
@@ -141,7 +141,7 @@ test("阶段 B 离线重放批量对照: 统计必需输入完整率、初始字
       description: "移动端文档任务需要订单接口定义",
       scope: PROJECT_SCOPE,
       catalog_assets: catalog,
-      prefer: { domains: ["移动端"], kinds: ["接口定义"], platforms: ["安卓"], keywords: ["orders"] },
+      prefer: { kinds: ["接口定义"], platforms: ["安卓"], keywords: ["orders"] },
       isolation_mode: "standard",
       ground_truth: {
         expected_required_versions: [],
@@ -157,7 +157,7 @@ test("阶段 B 离线重放批量对照: 统计必需输入完整率、初始字
       scope: PROJECT_SCOPE,
       catalog_assets: catalog,
       filter: { kinds: ["api"] },
-      prefer: { kinds: ["api"], domains: ["mobile"], keywords: ["payments"] },
+      prefer: { kinds: ["api"], keywords: ["payments"] },
       isolation_mode: "standard",
       ground_truth: {
         relevant_version_ids: ["ver-payments-api-1"],
@@ -493,7 +493,7 @@ test("缺陷检测验证: 漏报必需输入、静默错版、误放行、隔离
     key: "builds/shop-android.apk",
     content_sha256: sha("c"),
     bytes: 15_000_000,
-    classification: { domains: ["mobile"], kinds: ["package"], platforms: ["android"], suggestions: { domains: [], kinds: [], platforms: [] }, revision: 0 },
+    classification: { kinds: ["package"], platforms: ["android"], source: "auto", revision: 0 },
     reasons: [],
     availability: "requestable",
     read_path: "/workspace/.deepsonar/shared/project/builds/shop-android.apk",
@@ -532,14 +532,14 @@ test("离线重放支持 harmony 平台筛选与 HarmonyOS 偏好命中 Top-5", 
     key: "builds/shop-harmony.hap",
     sha256: sha("9"),
     bytes: 12_000_000,
-    classification: { domains: ["mobile"], kinds: ["package"], platforms: ["harmony"] },
+    classification: { kinds: ["package"], platforms: ["harmony"], source: "auto" },
   });
   const androidAsset = asset({
     version_id: "ver-android-apk-2",
     key: "builds/shop-android.apk",
     sha256: sha("c"),
     bytes: 15_000_000,
-    classification: { domains: ["mobile"], kinds: ["package"], platforms: ["android"] },
+    classification: { kinds: ["package"], platforms: ["android"], source: "auto" },
   });
 
   const report = runOfflineReplayComparison([

@@ -1,5 +1,6 @@
 import { getSharedAssetBlobStore, sharedAssetBlobUri } from "../../blob-store/index.js";
 import { KnowledgeCandidate, KNOWLEDGE_LIMITS, type KnowledgeCandidate as Candidate } from "@deepsonar/shared-types";
+import { lockSharedAssetBlob } from "../shared-assets/blob-gc.js";
 import { canonical, KnowledgeOperationError, reject, sha256, type KnowledgeDb } from "./types.js";
 
 export async function writeKnowledgeBlob(db: KnowledgeDb, value: unknown): Promise<{ hash: string; bytes: number }> {
@@ -13,8 +14,13 @@ export async function writeKnowledgeBlob(db: KnowledgeDb, value: unknown): Promi
 }
 
 export async function registerKnowledgeBlob(tx: KnowledgeDb, hash: string, bytes: number): Promise<void> {
+  await lockSharedAssetBlob(tx as unknown as import("postgres").ISql, hash);
+  const uri = sharedAssetBlobUri(hash);
+  if (!(await getSharedAssetBlobStore().exists(uri))) {
+    throw new KnowledgeOperationError("KNOWLEDGE_SOURCE_MISSING", "Knowledge blob is unavailable in CAS store");
+  }
   await tx`INSERT INTO shared_asset_blobs(content_sha256,bytes,content_type,blob_uri)
-    VALUES(${hash},${bytes},'application/json',${sharedAssetBlobUri(hash)}) ON CONFLICT(content_sha256) DO NOTHING`;
+    VALUES(${hash},${bytes},'application/json',${uri}) ON CONFLICT(content_sha256) DO NOTHING`;
 }
 
 export async function readKnowledgeBlob(db: KnowledgeDb, hash: string): Promise<unknown> {

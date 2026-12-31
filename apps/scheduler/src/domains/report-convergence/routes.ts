@@ -1,4 +1,8 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { isHumanEvidenceRef, projectFindingEvidence } from "../../finding-evidence.js";
+import { asJsonRecord } from "../../json-record.js";
+import { readFrozenReportInput } from "../../report-input.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
 import { audit } from "../../audit.js";
 import { parseListTimeRange } from "../../list-time-range.js";
 import { sql } from "../../db.js";
@@ -24,6 +28,35 @@ import { renderOfflineInteractiveReportHtml } from "../../report-openui.js";
 function reportDownloadFilename(reportId: string, extension: "md" | "sarif" | "openui" | "html"): string {
   const safeId = reportId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "unknown";
   return `report-${safeId}.${extension}`;
+}
+
+/** 历史报告可能含有人工引用。附件摘要不可改写，下载前核对该版本的冻结输入。 */
+async function reportForDownload(id: string, req: FastifyRequest, reply: FastifyReply) {
+  const report = await getTaskReportById(id) ?? await getFindingReportById(id);
+  if (!report) {
+    reply.code(404).send({ error: "report not found" });
+    return null;
+  }
+  if (!report.finding_id || report.status !== "succeeded") return report;
+  const evidence = await projectFindingEvidence(sql, req.actor, [{ id: report.finding_id, project_id: report.project_id }]);
+  if (evidence.canReadHistory) return report;
+  const refs = evidence.hiddenByFinding.get(report.finding_id);
+  if (!refs?.size) return report;
+  const [job] = await sql`SELECT type, canvas_id, project_id, finding_id, payload_json FROM jobs
+    WHERE id = ${report.report_job_id} AND project_id = ${report.project_id} AND finding_id = ${report.finding_id}`;
+  if (job) {
+    try {
+      const input = readFrozenReportInput(job, {
+        input_uri: report.input_uri, input_sha256: report.input_sha256, version: report.version,
+      }).toString("utf8");
+      const frozenRefs = asJsonRecord(asJsonRecord(JSON.parse(input)).finding).evidence_refs;
+      if (Array.isArray(frozenRefs) && !frozenRefs.some((ref) => isHumanEvidenceRef(ref, refs))) return report;
+    } catch (error) {
+      warnSwallowedError("report-download", "verify_frozen_input", error);
+    }
+  }
+  reply.code(403).send({ error: "查看此版本的报告需要任务读取权限" });
+  return null;
 }
 
 /** Report route adapter; shared auth/ownership hooks remain on the parent app. */
@@ -122,8 +155,8 @@ export function registerReportRoutes(app: FastifyInstance): void {
 
   app.get("/reports/:id/markdown", async (req, reply) => {
     const { id } = req.params as { id: string };
-    const report = await getTaskReportById(id) ?? await getFindingReportById(id);
-    if (!report) return reply.code(404).send({ error: "report not found" });
+    const report = await reportForDownload(id, req, reply);
+    if (!report) return reply;
     if (report.status !== "succeeded" || !report.markdown_uri) {
       return reply.code(409).send({ error: "report not ready", status: report.status });
     }
@@ -169,8 +202,8 @@ export function registerReportRoutes(app: FastifyInstance): void {
 
   app.get("/reports/:id/openui", async (req, reply) => {
     const { id } = req.params as { id: string };
-    const report = await getTaskReportById(id) ?? await getFindingReportById(id);
-    if (!report) return reply.code(404).send({ error: "report not found" });
+    const report = await reportForDownload(id, req, reply);
+    if (!report) return reply;
     if (report.status !== "succeeded" || !report.openui_uri) {
       return reply.code(409).send({ error: "report openui not ready", status: report.status });
     }
@@ -187,8 +220,8 @@ export function registerReportRoutes(app: FastifyInstance): void {
 
   app.get("/reports/:id/html", async (req, reply) => {
     const { id } = req.params as { id: string };
-    const report = await getTaskReportById(id) ?? await getFindingReportById(id);
-    if (!report) return reply.code(404).send({ error: "report not found" });
+    const report = await reportForDownload(id, req, reply);
+    if (!report) return reply;
     if (report.status !== "succeeded" || !report.markdown_uri) {
       return reply.code(409).send({ error: "report not ready", status: report.status });
     }

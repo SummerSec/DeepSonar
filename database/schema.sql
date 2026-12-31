@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 117);
+INSERT INTO schema_meta (id, version) VALUES ('global', 120);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -268,9 +268,10 @@ CREATE INDEX job_attempt_effects_recovery_idx ON job_attempt_effects (status, re
   WHERE status IN ('effect_pending', 'unknown');
 
 CREATE TABLE event_dedup (
-  event_id text PRIMARY KEY,
+  event_id text NOT NULL,
   job_id uuid NOT NULL,
-  first_seen_at timestamptz NOT NULL DEFAULT now()
+  first_seen_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (job_id, event_id)
 );
 
 CREATE TABLE events (
@@ -1229,6 +1230,8 @@ CREATE INDEX shared_assets_project_lifecycle_idx
   ON shared_assets (project_id, lifecycle, status, created_at DESC) WHERE scope_type = 'project';
 CREATE INDEX shared_assets_source_canvas_idx
   ON shared_assets (source_canvas_id, status) WHERE source_canvas_id IS NOT NULL;
+CREATE INDEX shared_assets_archived_purge_idx
+  ON shared_assets (project_id, archived_at) WHERE scope_type = 'project' AND status = 'archived';
 CREATE INDEX shared_assets_domain_tags_gin_idx
   ON shared_assets USING gin (domain_tags_json);
 CREATE INDEX shared_assets_finding_active_idx
@@ -1273,13 +1276,14 @@ CREATE INDEX shared_asset_versions_blob_idx ON shared_asset_versions (content_sh
 CREATE INDEX shared_asset_versions_asset_ver_created_idx
   ON shared_asset_versions (asset_id, version, created_at DESC);
 
--- 每版独立的目录投影。检索值仅由观察与更正计算，不参与权限、内容摘要或作业冻结。
+-- 每版独立的单轨目录投影（#2015）。自动识别直接生效，人工覆盖优先，不参与权限、内容摘要或作业冻结。
 CREATE TABLE shared_asset_version_classifications (
   version_id uuid PRIMARY KEY REFERENCES shared_asset_versions(id) ON DELETE CASCADE,
   rule_revision integer NOT NULL CHECK (rule_revision >= 0),
   revision integer NOT NULL CHECK (revision > 0),
+  source text NOT NULL DEFAULT 'auto' CHECK (source IN ('auto', 'manual')),
   observations_json jsonb NOT NULL CHECK (jsonb_typeof(observations_json) = 'object'),
-  corrections_json jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(corrections_json) = 'object'),
+  manual_override_json jsonb CHECK (manual_override_json IS NULL OR jsonb_typeof(manual_override_json) = 'object'),
   effective_json jsonb NOT NULL CHECK (jsonb_typeof(effective_json) = 'object'),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
@@ -1342,9 +1346,11 @@ CREATE TRIGGER shared_asset_agent_publish_guard_trigger
 CREATE TABLE shared_asset_project_policies (
   project_id uuid PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
   platform_enabled boolean NOT NULL DEFAULT false,
-  -- 共享资产保留与过期自动归档策略（#1807）：默认开启 90 天可恢复归档，项目管理员可调整保留天数或显式关闭。
+  -- 共享资产保留与两段式自动清理策略（#1807 / #2014）：默认开启 90 天不活跃归档、30 天归档宽限后物理删除、7 天任务交接产物清理。
   retention_enabled boolean NOT NULL DEFAULT true,
   retention_days integer DEFAULT 90 CHECK (retention_days IS NULL OR (retention_days >= 1 AND retention_days <= 3650)),
+  canvas_artifact_retention_days integer NOT NULL DEFAULT 7 CHECK (canvas_artifact_retention_days >= 1 AND canvas_artifact_retention_days <= 365),
+  archived_purge_days integer NOT NULL DEFAULT 30 CHECK (archived_purge_days >= 1 AND archived_purge_days <= 3650),
   retention_action text NOT NULL DEFAULT 'archive' CHECK (retention_action IN ('archive')),
   revision bigint NOT NULL DEFAULT 1,
   updated_by text,

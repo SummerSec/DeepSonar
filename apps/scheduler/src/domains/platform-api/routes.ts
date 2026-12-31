@@ -464,7 +464,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
   if (!key) return sendInputError(400, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required");
   if (!isUuid(key)) return sendInputError(400, "IDEMPOTENCY_KEY_INVALID", "Idempotency-Key must be a UUID");
   const parsed = parseOperationInput(req, definition, key);
-  if (await isPlanRevisionKey(key) && (definition.operationId !== "submit_plan"
+  if (await isPlanRevisionKey(jobId, key) && (definition.operationId !== "submit_plan"
     || !parsed.input || typeof parsed.input !== "object" || !("revision" in parsed.input))) {
     return sendInputError(409,"IDEMPOTENCY_KEY_CONFLICT","Key belongs to a committed Plan revision");
   }

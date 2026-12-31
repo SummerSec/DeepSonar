@@ -60,10 +60,9 @@ function sampleCandidate(overrides: Partial<SharedAssetSelection> = {}): SharedA
     finding_id: null,
     origin: "human",
     classification: {
-      domains: [],
       kinds: [],
       platforms: [],
-      suggestions: { domains: [], kinds: [], platforms: [] },
+      source: "auto",
       revision: 0,
     },
     classification_revision: 0,

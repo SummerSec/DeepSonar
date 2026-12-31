@@ -94,11 +94,11 @@ test("项目包在两套数据库和独立文件目录之间复查原件", { ski
     contentType:"text/plain",origin:"human",actor:"本地用户"});
   await updateSharedAsset({ id: String(collision.id), actor: "本地用户", classification: {
     version_id: String(collision.version_id), expected_classification_revision: 1,
-    classification_changes: { domains: { add: ["desktop"], remove: [] } },
+    classification_override: { kinds: ["document"], platforms: ["linux"] },
   } });
   for (const exported of [pack,packRefs]) {
     assert.doesNotMatch(exported.files.get("data/asset-history.json")!.toString(),
-      /"classification"|"effective_json"|"corrections_json"|仅供当前目录展示/);
+      /"classification"|"effective_json"|"manual_override_json"|仅供当前目录展示/);
   }
   for (const [label,content,include] of [["只带引用",refs,false],["携带原件",bytes,true]] as const) {
     await t.test(label+"保留来源，跨项目同名同摘要不关联，重复应用不增加记录",async t => {
@@ -179,7 +179,7 @@ test("项目包在两套数据库和独立文件目录之间复查原件", { ski
       assert.equal(classifications.length, 0);
       const [kept] = await sql`SELECT effective_json FROM shared_asset_version_classifications
         WHERE version_id=${String(collision.version_id)}`;
-      assert.deepEqual(kept.effective_json.domains, ["desktop"]);
+      assert.deepEqual(kept.effective_json.platforms, ["linux"]);
 
       // 接收方再次导出，包头记录本实例，引用始终使用最初的来源三元组。
       const { runExport } = await import("./export.js");

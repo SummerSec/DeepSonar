@@ -23,8 +23,7 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 let claimContentionTimer: ReturnType<typeof setTimeout> | null = null;
 let credentialCapacityTimer: ReturnType<typeof setTimeout> | null = null;
 let workerCapacityTimer: ReturnType<typeof setTimeout> | null = null;
-let createCircuitTimer: ReturnType<typeof setTimeout> | null = null;
-let createCircuitWakeAtMs: number | null = null;
+const circuitTimers = new Map<"create" | "upload", { timer: ReturnType<typeof setTimeout>; wakeAt: number }>();
 let armedUntilMs: number | null = null;
 let refreshRequestsDueKick = false;
 let dispatcherEpoch = 0;
@@ -106,9 +105,8 @@ export function unbindScheduleWake(): void {
   credentialCapacityTimer = null;
   if (workerCapacityTimer) clearTimeout(workerCapacityTimer);
   workerCapacityTimer = null;
-  if (createCircuitTimer) clearTimeout(createCircuitTimer);
-  createCircuitTimer = null;
-  createCircuitWakeAtMs = null;
+  for (const { timer } of circuitTimers.values()) clearTimeout(timer);
+  circuitTimers.clear();
 }
 
 function fireKick(): void {
@@ -147,23 +145,28 @@ export function noteWorkerCapacityWake(): void {
   workerCapacityTimer.unref?.();
 }
 
-/**
- * OpenSandbox 创建熔断冷却结束后唤醒事件驱动调度器。
- * 同一冷却窗口内的重复拒绝合并为单个独立定时器，不覆盖数据库定时唤醒。
- */
-export function noteCreateCircuitCooldownWake(delayMs: number): void {
+/** 两种熔断各自合并重复唤醒，先到的截止时间不能吞掉另一种熔断的重试。 */
+function noteCircuitCooldownWake(kind: "create" | "upload", delayMs: number): void {
   if (!kick || !Number.isFinite(delayMs)) return;
   const waitMs = Math.min(Math.max(Math.ceil(delayMs) + WAKE_SLACK_MS, 1), MAX_TIMER_MS);
-  const targetMs = Date.now() + waitMs;
-  if (createCircuitTimer && createCircuitWakeAtMs != null && targetMs >= createCircuitWakeAtMs - WAKE_SLACK_MS) return;
-  if (createCircuitTimer) clearTimeout(createCircuitTimer);
-  createCircuitWakeAtMs = targetMs;
-  createCircuitTimer = setTimeout(() => {
-    createCircuitTimer = null;
-    createCircuitWakeAtMs = null;
+  const wakeAt = Date.now() + waitMs;
+  const pending = circuitTimers.get(kind);
+  if (pending && wakeAt >= pending.wakeAt - WAKE_SLACK_MS) return;
+  if (pending) clearTimeout(pending.timer);
+  const timer = setTimeout(() => {
+    circuitTimers.delete(kind);
     fireKick();
   }, waitMs);
-  createCircuitTimer.unref?.();
+  timer.unref?.();
+  circuitTimers.set(kind, { timer, wakeAt });
+}
+
+export function noteCreateCircuitCooldownWake(delayMs: number): void {
+  noteCircuitCooldownWake("create", delayMs);
+}
+
+export function noteUploadCircuitCooldownWake(delayMs: number): void {
+  noteCircuitCooldownWake("upload", delayMs);
 }
 
 export function noteScheduleWakeAt(at: Date | number | string | null | undefined): void {
