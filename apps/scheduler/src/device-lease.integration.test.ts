@@ -21,6 +21,8 @@ if (testDatabaseUrl) {
     const brokerCalls: Array<{ path: string; body: Record<string, unknown> }> =
       [];
     const leaseTtlSec = 600;
+    let beforeGrant: (() => Promise<void>) | undefined;
+    let brokerLeaseId = "";
 
     // 假 broker：只验证 Scheduler 侧的授权/独占/回收语义，不依赖真机或 adb。
     server = http.createServer((request, response) => {
@@ -28,19 +30,25 @@ if (testDatabaseUrl) {
       request.on("data", (chunk) => {
         raw += String(chunk);
       });
-      request.on("end", () => {
+      request.on("end", async () => {
         brokerCalls.push({
           path: String(request.url ?? ""),
           body: raw ? (JSON.parse(raw) as Record<string, unknown>) : {},
         });
         response.setHeader("content-type", "application/json");
+        if (request.url === "/rig/devices") {
+          response.writeHead(200).end(JSON.stringify({ revision: 1, mode: "platform" }));
+          return;
+        }
         if (request.url === "/lease/acquire") {
+          await beforeGrant?.();
+          brokerLeaseId = randomUUID();
           const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
           // 按请求的 transport 回话：broker 是设备真相，调度器只按契约解析（#504）。
           const transport = body.transport === "hdc" ? "hdc" : "adb";
           response.writeHead(201).end(
             JSON.stringify({
-              lease_id: randomUUID(),
+              lease_id: brokerLeaseId,
               device_key: String(
                 body.device_key ??
                   (transport === "hdc" ? "target-oh-1" : "rig-1"),
@@ -136,6 +144,9 @@ if (testDatabaseUrl) {
         network_policy: { allow_egress: true },
       });
 
+      // 只有平台预先登记的设备可租：同项目 adb 和共享池 hdc 各一台。
+      await sql`INSERT INTO devices (key, project_id, transport, status) VALUES
+        ('rig-1', ${projectId}, 'adb', 'idle'), ('target-oh-1', NULL, 'hdc', 'idle')`;
       // 1) 授权后租到设备：端点进 env、租约 active、设备 leased，token 不落库。
       const first = await insertJob(projectId, canvasId, "test");
       const lease = await deviceModule.acquireDeviceLeaseForJob({
@@ -183,7 +194,7 @@ if (testDatabaseUrl) {
         1,
       );
 
-      // 3) 独占性：DB 部分唯一索引是最终仲裁者，broker 侧租约被回滚。
+      // 3) 独占性：已租设备在请求 broker 之前拒绝。
       const second = await insertJob(projectId, canvasId, "test");
       await assert.rejects(
         () =>
@@ -199,7 +210,7 @@ if (testDatabaseUrl) {
       );
       assert.equal(
         brokerCalls.filter((call) => call.path === "/lease/release").length,
-        1,
+        0,
       );
       const [secondLease] =
         await sql`SELECT count(*)::int AS count FROM device_leases WHERE job_id = ${second.jobId}`;
@@ -223,7 +234,7 @@ if (testDatabaseUrl) {
       );
       assert.equal(
         brokerCalls.filter((call) => call.path === "/lease/acquire").length,
-        2,
+        1,
       );
 
       // 5) 终态释放：租约 released、设备回 idle，broker 收到释放。
@@ -243,6 +254,7 @@ if (testDatabaseUrl) {
       const [idleDevice] =
         await sql`SELECT status FROM devices WHERE key = 'rig-1'`;
       assert.equal(idleDevice.status, "idle");
+      assert.equal(brokerCalls.find((call) => call.path === "/lease/release")?.body.lease_id, brokerLeaseId);
       // 幂等：重复释放不再改动任何行。
       assert.equal(
         await deviceModule.releaseDeviceLeasesForJob(
@@ -273,6 +285,10 @@ if (testDatabaseUrl) {
       const [idleAgain] =
         await sql`SELECT status FROM devices WHERE key = 'rig-1'`;
       assert.equal(idleAgain.status, "idle");
+      assert.deepEqual(brokerCalls.at(-1)?.body.devices, [
+        { key: "rig-1", project_id: projectId, transport: "adb", model: null },
+        { key: "target-oh-1", project_id: null, transport: "hdc", model: null },
+      ]);
       const events = await sql`
         SELECT action FROM device_events WHERE lease_id = ${reaped.leaseId} ORDER BY id`;
       assert.deepEqual(
@@ -296,7 +312,7 @@ if (testDatabaseUrl) {
       );
       assert.equal(
         brokerCalls.filter((call) => call.path === "/lease/acquire").length,
-        3,
+        2,
       );
       const [noEgressLease] =
         await sql`SELECT count(*)::int AS count FROM device_leases WHERE job_id = ${noEgress.jobId}`;
@@ -403,6 +419,54 @@ if (testDatabaseUrl) {
       const [idleHdc] =
         await sql`SELECT status FROM devices WHERE key = 'target-oh-1'`;
       assert.equal(idleHdc.status, "idle");
+      const [shared] = await sql`SELECT project_id FROM devices WHERE key = 'target-oh-1'`;
+      assert.equal(shared.project_id, null);
+
+      // 申请前按项目和状态筛选，不能从 broker 响应自动登记未知设备。
+      const foreign = randomUUID();
+      await sql`INSERT INTO projects (id, name) VALUES (${foreign}, 'private rig')`;
+      await sql`INSERT INTO devices (key, project_id, transport, status) VALUES
+        ('private', ${foreign}, 'adb', 'idle'), ('removed', NULL, 'adb', 'revoked'),
+        ('repair', ${projectId}, 'adb', 'maintenance'), ('offline', NULL, 'adb', 'offline')`;
+      const denied = await insertJob(projectId, canvasId, "test");
+      const acquire = (key?: string) => deviceModule.acquireDeviceLeaseForJob({
+        ...denied, projectId, roleName: "test",
+        snapshot: { ...snapshotFor("test"), device_requirement: { ...requirement, key } },
+      });
+      const beforeDenied = brokerCalls.length;
+      for (const key of ["private", "removed", "repair", "offline", "unknown"]) {
+        await assert.rejects(acquire(key), { code: "device_not_available" });
+      }
+      assert.equal(brokerCalls.length, beforeDenied);
+
+      // 模拟未指定设备时，broker 发放期间平台更改了归属或状态。
+      for (const [owner, status] of [[foreign, "idle"], [projectId, "revoked"], [null, "maintenance"]] as const) {
+        beforeGrant = async () => {
+          await sql`UPDATE devices SET project_id = ${owner}, status = ${status} WHERE key = 'rig-1'`;
+        };
+        await assert.rejects(acquire(), { code: "device_not_available" });
+        assert.deepEqual(brokerCalls.at(-2)?.body.eligible_keys, ["rig-1"]);
+        assert.equal(brokerCalls.at(-1)?.path, "/lease/release");
+        assert.equal(brokerCalls.at(-1)?.body.lease_id, brokerLeaseId);
+        const [row] = await sql`SELECT project_id, status FROM devices WHERE key = 'rig-1'`;
+        assert.deepEqual(row, { project_id: owner, status });
+        await sql`UPDATE devices SET project_id = ${projectId}, status = 'idle' WHERE key = 'rig-1'`;
+      }
+      // 预检后才出现的在途租约由部分唯一索引拦截，状态更新也必须回滚。
+      beforeGrant = async () => {
+        await sql`INSERT INTO device_leases (device_id, job_id, attempt_id, project_id, state, granted_by)
+          SELECT id, ${second.jobId}, ${second.attemptId}, ${projectId}, 'pending', 'dispatcher'
+          FROM devices WHERE key = 'rig-1'`;
+      };
+      await assert.rejects(acquire(), { code: "device_not_available" });
+      assert.equal(brokerCalls.at(-1)?.body.lease_id, brokerLeaseId);
+      const [rolledBack] = await sql`SELECT status FROM devices WHERE key = 'rig-1'`;
+      assert.equal(rolledBack.status, "idle");
+      beforeGrant = undefined;
+      await deviceModule.releaseDeviceLeasesForJobQuietly(second.jobId, "attempt_terminal");
+      assert.equal(brokerCalls.at(-1)?.path, "/rig/devices");
+      const [none] = await sql`SELECT count(*)::int AS count FROM device_leases WHERE job_id = ${denied.jobId}`;
+      assert.equal(none.count, 0);
       const { verifyDeviceEvidenceEntrypoints, verifyTaskDeviceCreation } = await import("./device-verification.fixture.js");
       await verifyTaskDeviceCreation(projectId);
       await verifyDeviceEvidenceEntrypoints(projectId);

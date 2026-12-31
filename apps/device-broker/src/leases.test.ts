@@ -20,6 +20,8 @@ const hdcDevice: BrokerDevice = {
   transport: "hdc",
 };
 
+const shared = { key: device.key, transport: device.transport, project_id: null };
+
 function makeRegistry(ceilingKeys: string[], trustPlatform = true) {
   return new DeviceRegistry({ ceilingKeys, trustPlatform, statePath: null });
 }
@@ -180,7 +182,7 @@ for (const mode of ["env-legacy", "platform", "platform-and-ceiling"]) {
     if (mode !== "env-legacy") {
       registry.apply({
         revision: 1,
-        devices: mode === "platform" ? pair : pool,
+        devices: (mode === "platform" ? pair : pool).map(({ key }) => ({ ...shared, key })),
       });
     }
     assert.equal(registry.mode(), mode);
@@ -201,22 +203,33 @@ for (const mode of ["env-legacy", "platform", "platform-and-ceiling"]) {
 
 test("签发期间撤销准入时不发租约，重新准入后可再租", async () => {
   const registry = makeRegistry([]);
-  registry.apply({ revision: 1, devices: [device] });
+  registry.apply({ revision: 1, devices: [shared] });
   const s = store({ registry });
   const pending = s.acquire(acquireInput, [device]);
   registry.apply({ revision: 2, devices: [] });
   assert.deepEqual(await pending, { ok: false, reason: "not_whitelisted" });
   assert.deepEqual(s.list(), []);
-  registry.apply({ revision: 3, devices: [device] });
+  registry.apply({ revision: 3, devices: [shared] });
   assert.ok((await s.acquire(acquireInput, [device])).ok);
+});
+
+test("签发期间设备转入其他项目时拒绝租约，原签发预留可释放", async () => {
+  const registry = makeRegistry([]);
+  registry.apply({ revision: 1, devices: [shared] });
+  const s = store({ registry });
+  const pending = s.acquire(acquireInput, [device]);
+  registry.apply({ revision: 2, devices: [{ ...shared, project_id: "other" }] });
+  assert.deepEqual(await pending, { ok: false, reason: "not_whitelisted" });
+  assert.deepEqual(s.list(), []);
+  assert.ok((await s.acquire({ ...acquireInput, projectId: "other" }, [device])).ok);
 });
 
 test("未授权平台或同名设备传输类型不符时不发租约", async () => {
   const untrusted = makeRegistry([], false);
-  untrusted.apply({ revision: 1, devices: [device] });
+  untrusted.apply({ revision: 1, devices: [shared] });
   assert.equal(untrusted.mode(), "deny-all");
   const mismatched = makeRegistry([]);
-  mismatched.apply({ revision: 1, devices: [{ ...device, transport: "hdc" }] });
+  mismatched.apply({ revision: 1, devices: [{ ...shared, transport: "hdc" }] });
   for (const registry of [untrusted, mismatched]) {
     const result = await store({ registry }).acquire(acquireInput, [device]);
     assert.deepEqual(result, { ok: false, reason: "not_whitelisted" });

@@ -872,9 +872,9 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 ### FR-DEV-001 设备接入经 Broker 与租约
 
-- **规范要求**：物理设备必须经 device broker 暴露为可租借 endpoint，设备租约必须绑定 Job/Attempt、独占并落库审计；沙箱不得直连或持有设备长期凭据。
+- **规范要求**：物理设备必须经 device broker 暴露为可租借 endpoint，设备租约必须绑定 Job/Attempt、独占并落库审计；沙箱不得直连或持有设备长期凭据。只允许租用本项目或平台共享池已登记的空闲设备。同 key 重新登记必须有权管理原归属和目标归属，且设备未出租、没有在途租约。
 - **决策来源**：设备是高风险外部资源，Broker 和租约是隔离、授权、回收的边界。
-- **实现状态**：as-built（Phase 1）；当前受支持 transport/独占要求由代码校验。
+- **实现状态**：as-built（Phase 1）；[设备准入与项目隔离](../DEVICE_ACCESS.md#5-分期落地)在 Broker 筛选、Scheduler 申请和落库时分别生效。
 - **代码入口**：[Device application](../../apps/scheduler/src/domains/device/index.ts)、[device schema](../../database/schema.sql)、[broker client](../../apps/scheduler/src/domains/device/broker-client.ts)。
 - **验证证据**：`pnpm ci:unit:device-lease`、`pnpm ci:integration:device-lease`、`pnpm ci:smoke:device`。
 
@@ -1247,7 +1247,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 ### IR-005 Device Broker/Rig
 
-- **规范要求**：设备外部接口必须由 broker 根据冻结 requirement 申请/释放，返回 transport、endpoint 和短期 lease 投影；Scheduler 必须校验返回 transport 与需求一致并在落库冲突时归还 Broker 租约。
+- **规范要求**：设备外部接口必须由 broker 根据冻结 requirement 申请/释放，返回 transport、endpoint 和短期 lease 投影。平台下发的设备必须带 `project_id`，仅显式 `null` 表示共享池。Scheduler 必须复核设备身份、项目、rig、transport 和空闲状态，落库冲突时按 Broker 签发的租约 ID 归还。
 - **决策来源**：Broker 是不可信外部进程，设备独占性最终由数据库和释放补偿保证。
 - **实现状态**：as-built（Phase 1 支持边界）；[设备准入与分配](../DEVICE_ACCESS.md)覆盖平台清空集合、环境硬上限与同一 rig 多设备独占分配（#2034）。Broker 实机可用性不由单元测试推定。
 - **代码入口**：[设备准入](../../apps/device-broker/src/registry.ts)、[租约分配](../../apps/device-broker/src/leases.ts)、[Device broker client](../../apps/scheduler/src/domains/device/broker-client.ts)、[Device application](../../apps/scheduler/src/domains/device/index.ts)、[device schema](../../database/schema.sql)。

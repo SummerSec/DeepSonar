@@ -4,6 +4,7 @@ import {
   isImplementedDeviceTransport,
 } from "@deepsonar/shared-types";
 import { config } from "../../config.js";
+import { sql } from "../../db.js";
 import { rigForId, type DeviceRig } from "../../device-rigs.js";
 import { DeviceNotAvailableError } from "./broker-client.js";
 
@@ -19,8 +20,19 @@ import { DeviceNotAvailableError } from "./broker-client.js";
  *  - **不回显响应正文**：broker 响应按共享契约解析，错误只映射成稳定代号。
  */
 
+type RigDeviceRow = {
+  key: string;
+  project_id: string | null;
+  transport: string;
+  model: string | null;
+  status: string;
+  updated_at: unknown;
+  rig_id?: string | null;
+};
+
 export type DesiredRigDevice = {
   key: string;
+  project_id: string | null;
   transport: "adb" | "hdc";
   model: string | null;
   updatedAtMs: number;
@@ -81,32 +93,21 @@ export function nextRigRevision(
   return Math.max(current + 1, newest);
 }
 
-/**
- * 由 `devices` 行计算期望集合：只保留已实现的 transport，`revoked` / `maintenance` 的登记项不下发
- * （等于平台侧下架），其余状态（idle / leased / offline）都保持登记。
- */
-export function desiredRigDevices(
-  rows: Array<{
-    key: string;
-    transport: string;
-    model?: string | null;
-    status?: string;
-    updated_at?: unknown;
-  }>,
-): DesiredRigDevice[] {
+/** 仅下发已实现传输的空闲设备，显式保留私有归属与共享池标记。 */
+export function desiredRigDevices(rows: RigDeviceRow[]): DesiredRigDevice[] {
   const desired = new Map<string, DesiredRigDevice>();
   for (const row of rows) {
     if (!isImplementedDeviceTransport(row.transport)) continue;
-    const status = typeof row.status === "string" ? row.status : "idle";
-    if (!deviceIsRigEligible(status)) continue;
+    if (!deviceIsRigEligible(row.status)) continue;
     const parsed =
       row.updated_at instanceof Date
         ? row.updated_at.getTime()
         : Date.parse(String(row.updated_at ?? ""));
     desired.set(row.key, {
       key: row.key,
+      project_id: row.project_id,
       transport: row.transport,
-      model: row.model ?? null,
+      model: row.model,
       updatedAtMs: Number.isFinite(parsed) ? parsed : 0,
     });
   }
@@ -123,16 +124,7 @@ export function rowRigId(row: { rig_id?: string | null }): string {
  * 按 rig 把 `devices` 行分组成各自的期望集合。**每个已配置的 rig 都会出现**（可能是空集合）：
  * 整集替换语义要求"这个 rig 不该有设备"也要显式推空集，否则下架/删除不会真正生效。
  */
-export function desiredByRig(
-  rows: Array<{
-    key: string;
-    transport: string;
-    model?: string | null;
-    status?: string;
-    updated_at?: unknown;
-    rig_id?: string | null;
-  }>,
-): Map<string, DesiredRigDevice[]> {
+export function desiredByRig(rows: RigDeviceRow[]): Map<string, DesiredRigDevice[]> {
   const grouped = new Map<string, typeof rows>();
   for (const row of rows) {
     const rigId = rowRigId(row);
@@ -228,6 +220,7 @@ export async function pushRigAdmission(
         revision,
         devices: devices.map((device) => ({
           key: device.key,
+          project_id: device.project_id,
           transport: device.transport,
           model: device.model,
         })),
@@ -253,20 +246,18 @@ export async function pushRigAdmission(
   };
 }
 
-/**
- * 把当前期望集合推给**所有已配置的 rig**（各自整集替换）。推送不参与事务：DB 是平台侧真相，
- * 失败只作为结果回报给调用方（管理面写入 response、调度器只记日志），由操作者/下一轮重试。
- */
-export async function pushAllRigAdmissions(
-  rows: Array<{
-    key: string;
-    transport: string;
-    model?: string | null;
-    status?: string;
-    updated_at?: unknown;
-    rig_id?: string | null;
-  }>,
-): Promise<RigPushResult[]> {
+/** 管理写入和租约释放后，从已提交的登记与租约记录重建准入集合。 */
+export async function pushDesiredDevices(): Promise<RigPushResult[]> {
+  if (!rigRegistryConfigured()) return [];
+  const rows = await sql<RigDeviceRow[]>`
+    SELECT key, project_id, transport, model, status, updated_at, rig_id FROM devices d
+    WHERE NOT EXISTS (
+      SELECT 1 FROM device_leases l WHERE l.device_id = d.id AND l.state IN ('pending', 'active')
+    ) ORDER BY key`;
+  return pushAllRigAdmissions(rows);
+}
+
+export async function pushAllRigAdmissions(rows: RigDeviceRow[]): Promise<RigPushResult[]> {
   if (!rigRegistryConfigured()) return [];
   const grouped = desiredByRig(rows);
   const results: RigPushResult[] = [];

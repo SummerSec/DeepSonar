@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import {
   DeviceRequirement,
   deviceSandboxEnv,
@@ -7,6 +6,8 @@ import {
 import { config } from "../../config.js";
 import { rigForId } from "../../device-rigs.js";
 import { sql } from "../../db.js";
+import type { SqlExecutor } from "../../db-types.js";
+import { isUuid } from "../../project-scope.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 import { frozenSnapshotAllowEgress } from "../role-runtime-snapshot/index.js";
 import {
@@ -16,6 +17,7 @@ import {
   deviceBrokerConfigured,
   releaseDeviceOnBroker,
 } from "./broker-client.js";
+import { pushDesiredDevices } from "./rig-registry.js";
 
 /**
  * 设备租约应用层（#495）：授权 → 向 broker 申请 → 落库（DB 是独占性的最终仲裁者）→
@@ -118,7 +120,7 @@ export async function assertDeviceAccessAuthorized(
 }
 
 export async function recordDeviceEvents(
-  db: typeof sql,
+  db: SqlExecutor,
   rows: Array<{
     device_id: string | null;
     lease_id: string | null;
@@ -174,14 +176,29 @@ export async function acquireDeviceLeaseForJob(input: {
   const rig = rigForId(config.device.rigs, requirement.rig_id);
   if (!rig) throw new DeviceNotAuthorizedError("设备 rig 未配置");
 
-  const leaseId = randomUUID();
+  // 不跨网络持锁。先按真实 Job/Attempt 和平台登记筛选，收到回执后再原子复核。
+  const candidates = await sql<Array<{ id: string; key: string }>>`
+    SELECT d.id, d.key FROM devices d
+    WHERE d.rig_id = ${rig.id} AND d.transport = ${requirement.transport}
+      AND (${requirement.key ?? null}::text IS NULL OR d.key = ${requirement.key ?? null})
+      AND (d.project_id IS NULL OR d.project_id = ${input.projectId}) AND d.status = 'idle'
+      AND NOT EXISTS (
+        SELECT 1 FROM device_leases l WHERE l.device_id = d.id AND l.state IN ('pending', 'active')
+      )
+      AND EXISTS (
+        SELECT 1 FROM jobs j JOIN job_attempts a ON a.job_id = j.id
+        WHERE j.id = ${input.jobId} AND j.project_id = ${input.projectId} AND a.id = ${input.attemptId}
+      )`;
+  if (!candidates.length) throw new DeviceNotAvailableError("没有符合要求的空闲设备");
   const grant = await acquireDeviceOnBroker({
     jobId: input.jobId,
     attemptId: input.attemptId,
     projectId: input.projectId,
+    eligibleKeys: candidates.map(({ key }) => key),
     requirement,
     rig,
   });
+  const leaseId = grant.lease_id;
   // broker 是不可信外部进程：返回的 transport 必须与冻结需求一致，否则按契约不符 fail closed，
   // 并把 broker 侧刚发出的租约还回去（#504）。
   if (grant.transport !== requirement.transport) {
@@ -197,22 +214,16 @@ export async function acquireDeviceLeaseForJob(input: {
   }
 
   try {
-    await sql.begin(async (txRaw) => {
-      // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-      const tx = txRaw as unknown as typeof sql;
-      const [device] = await tx<[{ id: string; status: string }?]>`
-        INSERT INTO devices (project_id, key, model, transport, broker_ref, rig_id, status, capabilities_json, spec_json)
-        VALUES (${null}, ${grant.device_key}, ${grant.model ?? null}, ${grant.transport},
-                ${grant.device_key}, ${rig.id}, 'leased', ${tx.json([grant.transport] as never)}, ${tx.json({} as never)})
-        ON CONFLICT (key) DO UPDATE SET
-          model = COALESCE(EXCLUDED.model, devices.model),
-          transport = EXCLUDED.transport,
-          broker_ref = EXCLUDED.broker_ref,
-          rig_id = EXCLUDED.rig_id,
-          status = 'leased',
-          updated_at = now()
-        RETURNING id, status`;
-      if (!device) throw new DeviceNotAvailableError("设备登记失败");
+    const candidate = candidates.find(({ key }) => key === grant.device_key);
+    if (!candidate || !isUuid(leaseId)) throw new DeviceNotAvailableError("设备租约与准入记录不符");
+    await sql.begin(async (tx) => {
+      const [device] = await tx<{ id: string }[]>`
+        UPDATE devices SET status = 'leased', updated_at = now()
+        WHERE id = ${candidate.id} AND key = ${grant.device_key}
+          AND rig_id = ${rig.id} AND transport = ${grant.transport}
+          AND (project_id IS NULL OR project_id = ${input.projectId}) AND status = 'idle'
+        RETURNING id`;
+      if (!device) throw new DeviceNotAvailableError("设备不再符合租用条件");
       await tx`
         INSERT INTO device_leases (
           id, device_id, job_id, attempt_id, project_id, state, endpoint_json,
@@ -380,6 +391,7 @@ export async function reapExpiredDeviceLeases(
       rig: leaseRig,
     }).catch((err) => warnSwallowedError("device", "release_broker_expired", err, { leaseId: lease.id, rigId: leaseRig.id }));
   }
+  if (expired.length) await pushDesiredDevices();
   return expired.length;
 }
 
@@ -389,13 +401,15 @@ export async function releaseDeviceLeasesForJobQuietly(
   reason: string,
 ): Promise<void> {
   if (!config.device.enabled) return;
-  await releaseDeviceLeasesForJob(jobId, reason).catch((error: unknown) => {
+  try {
+    if (await releaseDeviceLeasesForJob(jobId, reason)) await pushDesiredDevices();
+  } catch (error) {
     console.error(
       "[device] 释放设备租约失败:",
       jobId,
       error instanceof Error ? error.message : error,
     );
-  });
+  }
 }
 
 /**

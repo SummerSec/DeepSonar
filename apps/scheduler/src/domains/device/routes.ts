@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { DeviceRegistration, DeviceStatusAction } from "@deepsonar/shared-types";
-import { audit } from "../../audit.js";
+import { audit, recordDurableAudit } from "../../audit.js";
 import { config } from "../../config.js";
 import { rigForId } from "../../device-rigs.js";
 import { sql } from "../../db.js";
@@ -17,12 +17,7 @@ import {
   registrationRow,
   statusAfterAction,
 } from "./management.js";
-import {
-  pushAllRigAdmissions,
-  readRigAdmission,
-  rigRegistryConfigured,
-  type RigPushResult,
-} from "./rig-registry.js";
+import { pushDesiredDevices, readRigAdmission } from "./rig-registry.js";
 
 /**
  * 设备准入与管理面（#505 阶段 1）：平台是权威。
@@ -86,25 +81,6 @@ function forbidden(reply: FastifyReply, req: FastifyRequest): FastifyReply {
     error: `token 仅限项目 ${req.actor?.projectId ?? ""}`,
     error_code: PROJECT_MISMATCH,
   });
-}
-
-/**
- * 把当前期望集合推给**所有已配置 rig**（各自整集替换）：`devices.rig_id` 是归属，端点与凭据来自平台
- * 配置。推送不参与事务 —— DB 写入是平台侧真相，失败只作为 `rig_pushes` 回报给操作者，由他重试。
- */
-async function pushDesiredDevices(): Promise<RigPushResult[]> {
-  if (!rigRegistryConfigured()) return [];
-  const rows = await sql<
-    Array<{
-      key: string;
-      transport: string;
-      model: string | null;
-      status: string;
-      updated_at: unknown;
-      rig_id: string;
-    }>
-  >`SELECT key, transport, model, status, updated_at, rig_id FROM devices ORDER BY key`;
-  return pushAllRigAdmissions(rows);
 }
 
 export function registerDeviceRoutes(app: FastifyInstance): void {
@@ -175,56 +151,56 @@ export function registerDeviceRoutes(app: FastifyInstance): void {
           .code(400)
           .send({ error: "project not found", error_code: "INVALID_PROJECT" });
     }
-    const [device] = await sql<
-      Array<{ id: string; status: string; created_at: string }>
-    >`
-      INSERT INTO devices (
-        project_id, key, model, transport, broker_ref, rig_id, status, capabilities_json, spec_json
-      ) VALUES (
-        ${row.project_id}, ${row.key}, ${row.model}, ${row.transport}, ${row.key}, ${row.rig_id},
-        ${row.status}, ${sql.json([row.transport] as never)}, ${sql.json({} as never)}
-      )
-      ON CONFLICT (key) DO UPDATE SET
-        project_id = EXCLUDED.project_id,
-        model = COALESCE(EXCLUDED.model, devices.model),
-        transport = EXCLUDED.transport,
-        rig_id = EXCLUDED.rig_id,
-        status = EXCLUDED.status,
-        updated_at = now()
-      RETURNING id, status, created_at`;
-    if (!device)
-      return reply
-        .code(500)
-        .send({ error: "device write failed", error_code: "DEVICE_WRITE_FAILED" });
-    const actor = req.actor?.name ?? "anonymous";
-    await recordDeviceEvents(sql, [
-      {
-        device_id: device.id,
-        lease_id: null,
-        job_id: null,
-        actor,
-        action: "device_register",
-        payload: {
-          device_key: row.key,
-          transport: row.transport,
-          project_id: row.project_id,
-          rig_id: row.rig_id,
-          status: device.status,
-        },
-      },
-    ]);
-    await audit(req, {
-      action: "device.register",
-      resourceType: "device",
-      resourceId: device.id,
-      after: {
+    const result = await sql.begin(async (tx) => {
+      // 首次登记尚无行可锁；同 key 串行后再读归属，避免并发创建互相覆盖。
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${`device-register:${row.key}`}))`;
+      const [current] = await tx<Pick<DeviceListRow, "id" | "project_id" | "status">[]>`
+        SELECT id, project_id, status FROM devices WHERE key = ${row.key} FOR UPDATE`;
+      if (current) {
+        if (!projectAllowed(req, current.project_id)) return { kind: "forbidden" } as const;
+        const [active] = await tx`
+          SELECT id FROM device_leases WHERE device_id = ${current.id} AND state IN ('pending', 'active')`;
+        if (current.status === "leased" || active) return { kind: "leased" } as const;
+      }
+      type Written = Pick<DeviceListRow, "id" | "status" | "created_at">;
+      const [device] = current
+        ? await tx<Written[]>`
+            UPDATE devices SET project_id = ${row.project_id}, model = COALESCE(${row.model}, model),
+              transport = ${row.transport}, rig_id = ${row.rig_id}, status = ${row.status}, updated_at = now()
+            WHERE id = ${current.id} RETURNING id, status, created_at`
+        : await tx<Written[]>`
+            INSERT INTO devices (project_id, key, model, transport, broker_ref, rig_id, status, capabilities_json)
+            VALUES (${row.project_id}, ${row.key}, ${row.model}, ${row.transport}, ${row.key}, ${row.rig_id},
+                    ${row.status}, ${tx.json([row.transport])})
+            RETURNING id, status, created_at`;
+      if (!device) throw new Error("device write failed");
+      const after = {
         device_key: row.key,
         transport: row.transport,
         project_id: row.project_id,
         rig_id: row.rig_id,
         status: device.status,
-      },
+      };
+      await recordDeviceEvents(tx, [{
+        device_id: device.id,
+        lease_id: null,
+        job_id: null,
+        actor: req.actor?.name ?? "anonymous",
+        action: "device_register",
+        payload: after,
+      }]);
+      await recordDurableAudit(req, {
+        action: "device.register", resourceType: "device", resourceId: device.id, after,
+      }, tx);
+      return { kind: "registered", device } as const;
     });
+    if (result.kind === "forbidden") return forbidden(reply, req);
+    if (result.kind === "leased")
+      return reply.code(409).send({
+        error: "设备仍有在途租约，请先强制释放",
+        error_code: "DEVICE_HAS_ACTIVE_LEASE",
+      });
+    const { device } = result;
     return reply.code(201).send({
       device: {
         id: device.id,

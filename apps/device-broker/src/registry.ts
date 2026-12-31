@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 import type { BrokerDevice } from "./device.js";
 
 /**
@@ -17,13 +18,15 @@ import type { BrokerDevice } from "./device.js";
  *      否则一律不可用（`deny-all`）——防止平台在未获授权时借用 rig。
  */
 
-export type ExpectedDevice = {
-  key: string;
-  transport: "adb" | "hdc";
-  model?: string | null;
-  /** 显式 false 的条目不会进入生效集合（保留字段便于平台表达"登记但未启用"）。 */
-  enabled?: boolean;
-};
+export const ExpectedDevice = z.object({
+  key: z.string().min(1).max(200),
+  // 只有显式 null 表示共享，历史快照缺少归属时不能推断为共享池。
+  project_id: z.string().min(1).max(200).nullable(),
+  transport: z.enum(["adb", "hdc"]),
+  model: z.string().max(120).nullish(),
+  enabled: z.boolean().optional(),
+}).strict();
+export type ExpectedDevice = z.infer<typeof ExpectedDevice>;
 
 export type RegistrySnapshot = {
   revision: number;
@@ -38,21 +41,19 @@ export type RegistryMode =
   | "platform"
   | "deny-all";
 
-const IMPLEMENTED_TRANSPORTS = new Set(["adb", "hdc"]);
-
 export type ApplyOutcome =
   | { ok: true; snapshot: RegistrySnapshot }
   | { ok: false; reason: "revision_regression" };
 
-function normalize(devices: ExpectedDevice[]): Map<string, ExpectedDevice> {
+function normalize(devices: unknown[]): Map<string, ExpectedDevice> {
   const normalized = new Map<string, ExpectedDevice>();
-  for (const device of devices) {
-    if (!device || typeof device.key !== "string" || device.key.length === 0)
-      continue;
-    if (!IMPLEMENTED_TRANSPORTS.has(device.transport)) continue;
-    if (device.enabled === false) continue;
+  for (const entry of devices) {
+    const parsed = ExpectedDevice.safeParse(entry);
+    if (!parsed.success || parsed.data.enabled === false) continue;
+    const device = parsed.data;
     normalized.set(device.key, {
       key: device.key,
+      project_id: device.project_id,
       transport: device.transport,
       model: device.model ?? null,
     });
@@ -93,7 +94,7 @@ export class DeviceRegistry {
       if (!Array.isArray(parsed.devices)) return;
       this.revision = Math.floor(parsed.revision);
       this.pushedAt = parsed.pushedAt;
-      this.pushed = normalize(parsed.devices as ExpectedDevice[]);
+      this.pushed = normalize(parsed.devices);
     } catch {
       // 文件不存在、不可读或 JSON 损坏：保持空集合，等待平台重新 push。
       this.revision = 0;
@@ -148,12 +149,14 @@ export class DeviceRegistry {
     return { ok: true, snapshot: this.snapshot() };
   }
 
-  /** 物理枚举到且位于生效集合内的设备才可发租约。 */
-  isUsable(device: Pick<BrokerDevice, "key" | "transport">): boolean {
+  /** 列表展示整台 rig，申请和签发复核还须匹配项目归属。 */
+  isUsable(device: Pick<BrokerDevice, "key" | "transport">, projectId?: string): boolean {
     const listed = this.deps.ceilingKeys.includes(device.key);
     if (!this.reconciled()) return listed;
     // 空集合也是平台指令，环境名单不能放行平台已移除的设备。
-    if (this.pushed.get(device.key)?.transport !== device.transport) return false;
+    const expected = this.pushed.get(device.key);
+    if (!expected || expected.transport !== device.transport) return false;
+    if (projectId !== undefined && expected.project_id !== null && expected.project_id !== projectId) return false;
     return this.mode() === "platform" || listed;
   }
 
