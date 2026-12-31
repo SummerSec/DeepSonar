@@ -30,6 +30,8 @@ export function useCanvasSync({
   canvasRootRef,
   focusNodeId,
   onData,
+  onLoadError,
+  retryKey = 0,
   onResetCanvas,
 }: {
   canvasId: string;
@@ -37,6 +39,8 @@ export function useCanvasSync({
   canvasRootRef?: RefObject<HTMLDivElement | null>;
   focusNodeId?: string | null;
   onData?: (data: CanvasData) => void;
+  onLoadError?: (error: string | null) => void;
+  retryKey?: number;
   onResetCanvas?: () => void;
 }) {
   const [data, setData] = useState<CanvasData | null>(null);
@@ -57,6 +61,9 @@ export function useCanvasSync({
   activeRef.current = active;
   const onResetCanvasRef = useRef(onResetCanvas);
   onResetCanvasRef.current = onResetCanvas;
+  const onLoadErrorRef = useRef(onLoadError);
+  onLoadErrorRef.current = onLoadError;
+  const retrySummaryRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -177,8 +184,13 @@ export function useCanvasSync({
         setData(next);
         setSelected((previous) => syncSelectedNode(next, previous, hydratedNodesRef.current));
         setError(null);
+        onLoadErrorRef.current?.(null);
       } catch (e) {
-        if (alive && !isAbortError(e, signal)) setError(String(e));
+        if (alive && !isAbortError(e, signal)) {
+          const message = String(e);
+          setError(message);
+          onLoadErrorRef.current?.(message);
+        }
       }
     };
     const loadDelta = async (signal: AbortSignal) => {
@@ -213,6 +225,8 @@ export function useCanvasSync({
       }
     };
     setData(null);
+    setError(null);
+    onLoadErrorRef.current?.(null);
     clearSelected();
     focusedNodeRef.current = "";
     onResetCanvasRef.current?.();
@@ -226,17 +240,28 @@ export function useCanvasSync({
       immediate: false,
       pauseWhenHidden: true,
     });
+    retrySummaryRef.current = () => {
+      if (!alive) return;
+      setError(null);
+      onLoadErrorRef.current?.(null);
+      summaryPoller.trigger();
+    };
     void loadSummary(initController.signal).then(() => {
       if (alive) deltaPoller.trigger();
     });
     return () => {
       alive = false;
+      retrySummaryRef.current = null;
       syncGenerationRef.current += 1;
       initController.abort();
       deltaPoller.stop();
       summaryPoller.stop();
     };
   }, [canvasId, clearSelected, onData]);
+
+  useEffect(() => {
+    if (retryKey > 0) retrySummaryRef.current?.();
+  }, [retryKey]);
 
   useEffect(() => {
     setBroadcastPage(null);

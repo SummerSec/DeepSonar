@@ -193,6 +193,8 @@ export function TaskCanvasPage() {
   const focusNode = searchParams.get("focusNode");
 
   const [meta, setMeta] = useState<CanvasData["canvas"] | null>(null);
+  const [canvasLoadError, setCanvasLoadError] = useState<string | null>(null);
+  const [canvasRetryKey, setCanvasRetryKey] = useState(0);
   const [nodes, setNodes] = useState<CanvasNode[]>([]);
   const [nodesCanvasId, setNodesCanvasId] = useState<string | null>(null);
   const [facts, setFacts] = useState<FactSummary[]>([]);
@@ -236,6 +238,7 @@ export function TaskCanvasPage() {
   const { message, kind, flash, clear } = useOperationFeedback(`${projectId}:${canvasId}`);
   const [taskReport, setTaskReport] = useState<TaskReport | null>(null);
   const [taskReportError, setTaskReportError] = useState<string | null>(null);
+  const [reportSettledScope, setReportSettledScope] = useState<string | null>(null);
   const [findingTrace, setFindingTrace] = useState<FindingTrace | null>(null);
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerNode, setComposerNode] = useState<CanvasNode | null>(null);
@@ -323,15 +326,23 @@ export function TaskCanvasPage() {
 
   useEffect(() => {
     if (!projectId || !canvasId) return;
+    const scope = `${projectId}:${canvasId}`;
     return startWorkbenchReportSummaryPolling({
       projectId,
       canvasId,
       authScopeKey: reportAuthScopeKey,
-      onReport: setTaskReport,
-      onError: setTaskReportError,
+      onReport: (report) => {
+        setTaskReport(report);
+        setReportSettledScope(scope);
+      },
+      onError: (err) => {
+        setTaskReportError(err);
+        if (err !== null) setReportSettledScope(scope);
+      },
       onAccessDenied: (msg) => {
         setTaskReport(null);
         setTaskReportError(msg);
+        setReportSettledScope(scope);
       },
     });
   }, [projectId, canvasId, reportAuthScopeKey]);
@@ -417,7 +428,17 @@ export function TaskCanvasPage() {
     setNodes(canvas.nodes ?? []);
     setConvergence(canvas.convergence ?? parseConvergenceFromTarget(canvas.canvas?.target_json));
     setNodesCanvasId(canvasId ?? null);
+    setCanvasLoadError(null);
   }, [canvasId]);
+
+  const onCanvasLoadError = useCallback((err: string | null) => {
+    setCanvasLoadError(err);
+  }, []);
+
+  const retryCanvasLoad = useCallback(() => {
+    setCanvasLoadError(null);
+    setCanvasRetryKey((key) => key + 1);
+  }, []);
 
   const loadMoreFacts = async () => {
     if (!canvasId || !factsHasMore || !factsCursor || factsLoadingMore) return;
@@ -963,6 +984,12 @@ export function TaskCanvasPage() {
     { key: "report", icon: FileText },
   ];
 
+  const currentMeta = meta && meta.id === canvasId ? meta : null;
+  const reportReady = reportSettledScope === `${projectId ?? ""}:${canvasId ?? ""}`;
+  const statsReady = (Boolean(findingsSummary) || Boolean(findingsSummaryError))
+    && (Boolean(factsSummary) || Boolean(factsSummaryError));
+  const overviewReady = Boolean(currentMeta) && statsReady;
+
   return (
     <TaskWorkbenchShell
       view={tab}
@@ -972,20 +999,20 @@ export function TaskCanvasPage() {
       header={(
         <TaskWorkbenchHeader
           projectId={projectId}
-          title={meta?.title ?? "加载任务…"}
+          title={currentMeta?.title ?? "加载任务…"}
           outcome={outcome}
           statusLines={statusLines}
           findingProtocol={findingProtocol}
           decisionLabel={decisionLabel}
-          createdAt={meta?.created_at}
+          createdAt={currentMeta?.created_at}
           startExecValue={startExecValue}
           startExecTitle={startExecTitle}
           lifecycleActive={lifecycleActive}
           executionElapsed={executionElapsed}
-          startedAt={meta?.started_at}
+          startedAt={currentMeta?.started_at}
           endValue={isScheduled ? "定时等待" : lifecycleActive ? "进行中" : taskLifecycle.endedAt ? formatTime(taskLifecycle.endedAt) : "—"}
           endTitle={taskLifecycle.endedAt && !lifecycleActive ? formatTime(taskLifecycle.endedAt) : undefined}
-          countsReady={Boolean(meta)}
+          countsReady={overviewReady}
           onOpenStat={openOverviewStat}
           onOpenReport={() => setTab("report")}
           collapsed={headerCollapsed}
@@ -1231,6 +1258,8 @@ export function TaskCanvasPage() {
               canvasId={canvasId}
               active={tab === "canvas"}
               onData={onCanvasData}
+              onLoadError={onCanvasLoadError}
+              retryKey={canvasRetryKey}
               trace={findingTrace}
               focusNodeId={focusNode}
               findingIdByNodeId={findingIdByNodeId}
@@ -1250,7 +1279,7 @@ export function TaskCanvasPage() {
               })}
             />
             {tab === "canvas" && mapMode === "surface" && (
-              <div className="absolute inset-0 z-20"><SurfaceTreeView canvasId={canvasId} projectId={projectId} taskTitle={meta?.title} active onOpenFinding={(id) => setQuery("finding", id)} /></div>
+              <div className="absolute inset-0 z-20"><SurfaceTreeView canvasId={canvasId} projectId={projectId} taskTitle={currentMeta?.title} active onOpenFinding={(id) => setQuery("finding", id)} /></div>
             )}
           </div>
         </div>
@@ -1262,9 +1291,12 @@ export function TaskCanvasPage() {
               actions={pendingActions}
               trace={trace}
               confirmedFindings={findingsForProjection.filter((finding) => finding.verify_status === "confirmed")}
-              unfinishedDiagnostic={meta?.unfinished_diagnostic}
+              unfinishedDiagnostic={currentMeta?.unfinished_diagnostic}
               reportError={taskReportError}
-              loading={!meta || (!findingsSummary && !findingsSummaryError) || (!factsSummary && !factsSummaryError)}
+              reportLoading={!reportReady}
+              loading={!overviewReady}
+              loadError={!currentMeta ? canvasLoadError : null}
+              onRetry={retryCanvasLoad}
               onOpenFinding={(findingId) => setQuery("finding", findingId)}
               onOpenAction={openAction}
               onOpenView={setTab}

@@ -33,6 +33,7 @@ interface PageFixture {
   findingsSummaryError?: string | null;
   onFactsSummary?: (canvasId: string) => Promise<CanvasFactsSummary>;
   onFindingsSummary?: (projectId: string) => Promise<ProjectFindingsSummary>;
+  onCanvasLoad?: (canvasId: string, retryKey: number) => Promise<CanvasSummary & { project_id: string }>;
 }
 
 function summarizeFacts(canvasId: string, facts: readonly FactSummary[]): CanvasFactsSummary {
@@ -159,9 +160,21 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
           format: "module",
           source: `
             import { useEffect } from "react";
-            export function CanvasView({ canvasId, onData }) {
+            export function CanvasView({ canvasId, onData, onLoadError, retryKey = 0 }) {
               useEffect(() => {
                 let alive = true;
+                const loader = globalThis.__TEST_OVERVIEW_CANVAS_LOAD__;
+                if (loader) {
+                  Promise.resolve().then(() => loader(canvasId, retryKey)).then((canvas) => {
+                    if (!alive) return;
+                    onLoadError?.(null);
+                    onData?.({ canvas, canvas_id: canvasId, nodes: [], edges: [] });
+                  }).catch((err) => {
+                    if (!alive) return;
+                    onLoadError?.(err instanceof Error ? err.message : String(err));
+                  });
+                  return () => { alive = false; };
+                }
                 Promise.resolve().then(() => {
                   if (!alive) return;
                   onData?.({
@@ -179,7 +192,7 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
                   });
                 });
                 return () => { alive = false; };
-              }, [canvasId, onData]);
+              }, [canvasId, onData, onLoadError, retryKey]);
               return null;
             }
           `,
@@ -201,6 +214,7 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
   dom.window.Element.prototype.scrollIntoView = () => {};
   const replacements = {
     __TEST_OVERVIEW_CANVAS__: fixture.canvasById,
+    __TEST_OVERVIEW_CANVAS_LOAD__: fixture.onCanvasLoad,
     window: dom.window,
     document: dom.window.document,
     HTMLElement: dom.window.HTMLElement,
@@ -1033,8 +1047,8 @@ test("#2117 TaskOverview 冷加载渲染骨架态，就绪与统计失败态分�
     });
     const busyNode = dom.window.document.querySelector('[aria-busy="true"]');
     assert.ok(busyNode, "冷加载期间必须标记 aria-busy=true");
+    assert.equal(busyNode.getAttribute("aria-label"), "加载任务总览…");
     const loadingText = dom.window.document.body.textContent ?? "";
-    assert.match(loadingText, /加载任务…/);
     assert.doesNotMatch(loadingText, /尚未写明目标/);
     assert.doesNotMatch(loadingText, /当前没有待处理事项/);
     assert.doesNotMatch(loadingText, /尚未生成/);
@@ -1095,5 +1109,157 @@ test("#2117 TaskOverview 冷加载渲染骨架态，就绪与统计失败态分�
       else delete (globalThis as Record<string, unknown>)[key];
     }
     dom.window.close();
+  }
+});
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("#2117 TaskCanvasPage 页面级冷加载：顶栏与总览统一就绪、报告独立占位、无假零与无闪烁", async (context) => {
+  const canvasDef = createDeferred<CanvasSummary & { project_id: string }>();
+  const factsDef = createDeferred<CanvasFactsSummary>();
+  const findingsDef = createDeferred<ProjectFindingsSummary>();
+  const reportDef = createDeferred<{
+    project_id: string;
+    tasks: Array<{
+      canvas_id: string;
+      title: string;
+      kind: string;
+      status: string;
+      created_at: string;
+      archived_at: null;
+      task_reports: TaskReport[];
+      finding_reports: never[];
+    }>;
+  }>();
+
+  const env = await mountTaskCanvasPage(context, {
+    findings: [makeFinding("f1", { verify_status: "confirmed" })],
+    facts: [makeFact("fact-01", { verification_status: "needs_human" })],
+    onCanvasLoad: () => canvasDef.promise,
+    onFactsSummary: () => factsDef.promise,
+    onFindingsSummary: () => findingsDef.promise,
+    responses: {
+      projectReports: () => reportDef.promise,
+    },
+  });
+  try {
+    const doc = env.dom.window.document;
+    // 1. All pending: header shows loading, overview shows skeleton, no fallback or fake 0s.
+    assert.match(doc.body.textContent ?? "", /状态加载中…/);
+    assert.ok(doc.querySelector('[aria-busy="true"][aria-label="加载任务总览…"]'));
+    assert.doesNotMatch(doc.body.textContent ?? "", /尚未写明目标|尚未生成|当前没有待处理事项/);
+
+    // 2. Meta resolves first while stats & report still pending: header & overview BOTH stay loading.
+    await act(async () => {
+      canvasDef.resolve({
+        id: "task-a",
+        title: "异步冷加载任务",
+        project_id: "project-a",
+        status: "active",
+        created_at: "2026-01-01T00:00:00Z",
+        target_json: { content: "验证首屏异步顺序" },
+      } as unknown as CanvasSummary & { project_id: string });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.match(doc.body.textContent ?? "", /异步冷加载任务/);
+    assert.match(doc.body.textContent ?? "", /状态加载中…/, "meta 先到但统计未返回时顶栏不得闪烁假零");
+    assert.ok(doc.querySelector('[aria-busy="true"][aria-label="加载任务总览…"]'));
+
+    // 3. Stats resolve while report is still pending: overview shows real stats, report shows loading (not 尚未生成).
+    await act(async () => {
+      factsDef.resolve(summarizeFacts("task-a", [makeFact("fact-01", { verification_status: "needs_human" })]));
+      findingsDef.resolve(summarizeFindings("project-a", [makeFinding("f1", { verify_status: "confirmed" })]));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(doc.querySelector('[aria-busy="true"][aria-label="加载任务总览…"]'), null);
+    assert.equal(statValue(findStatCard(doc, "已确认")), "1");
+    assert.equal(statValue(findStatCard(doc, "待人工")), "1");
+    assert.ok(doc.querySelector('[aria-busy="true"][aria-label="加载报告状态…"]'), "报告在途期间应显示加载占位");
+    assert.doesNotMatch(doc.body.textContent ?? "", /尚未生成/);
+
+    // 4. Report resolves: report card displays version.
+    await act(async () => {
+      reportDef.resolve({
+        project_id: "project-a",
+        tasks: [{
+          canvas_id: "task-a",
+          title: "异步冷加载任务",
+          kind: "standard",
+          status: "succeeded",
+          created_at: "2026-01-01T00:00:00Z",
+          archived_at: null,
+          task_reports: [{
+            id: "rep-2",
+            canvas_id: "task-a",
+            project_id: "project-a",
+            version: 2,
+            status: "succeeded",
+            title: "已生成报告",
+            summary_json: {},
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:00Z",
+          } as unknown as TaskReport],
+          finding_reports: [],
+        }],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(doc.querySelector('[aria-busy="true"][aria-label="加载报告状态…"]'), null);
+    assert.match(doc.body.textContent ?? "", /v2/);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("#2117 TaskCanvasPage 元数据首屏加载失败时展示错误与重试入口，点击重试可恢复", async (context) => {
+  let attempts = 0;
+  const env = await mountTaskCanvasPage(context, {
+    findings: [],
+    facts: [],
+    onCanvasLoad: async (canvasId) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("HTTP 503 service unavailable");
+      return {
+        id: canvasId,
+        title: "重试恢复后的任务",
+        project_id: "project-a",
+        status: "active",
+        created_at: "2026-01-01T00:00:00Z",
+        target_json: { content: "重试恢复成功" },
+      } as unknown as CanvasSummary & { project_id: string };
+    },
+  });
+  try {
+    const doc = env.dom.window.document;
+    const alertBox = doc.querySelector('[role="alert"]');
+    assert.ok(alertBox, "首屏元数据失败必须展示错误态而不是卡死在骨架");
+    assert.match(alertBox.textContent ?? "", /任务信息加载失败/);
+    assert.match(alertBox.textContent ?? "", /HTTP 503 service unavailable/);
+    assert.equal(doc.querySelector('[aria-busy="true"][aria-label="加载任务总览…"]'), null);
+
+    const retryBtn = [...doc.querySelectorAll("button")].find((btn) => btn.textContent?.trim() === "重试");
+    assert.ok(retryBtn, "错误态必须提供重试按钮");
+    await act(async () => {
+      retryBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(attempts, 2);
+    assert.equal(doc.querySelector('[role="alert"]'), null);
+    assert.match(doc.body.textContent ?? "", /重试恢复后的任务/);
+    assert.match(doc.body.textContent ?? "", /重试恢复成功/);
+  } finally {
+    await env.cleanup();
   }
 });

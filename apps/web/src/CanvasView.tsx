@@ -65,6 +65,8 @@ export function CanvasView({
   canvasId,
   active = true,
   onData,
+  onLoadError,
+  retryKey,
   trace,
   focusNodeId,
   findingIdByNodeId,
@@ -79,6 +81,8 @@ export function CanvasView({
   /** 非过程画布 Tab 时停渲染 Job/节点抽屉，避免盖住列表（#219）。 */
   active?: boolean;
   onData?: (data: CanvasData) => void;
+  onLoadError?: (error: string | null) => void;
+  retryKey?: number;
   trace?: FindingTrace | null;
   focusNodeId?: string | null;
   findingIdByNodeId?: ReadonlyMap<string, string>;
@@ -137,6 +141,8 @@ export function CanvasView({
     canvasRootRef,
     focusNodeId,
     onData,
+    onLoadError,
+    retryKey,
     onResetCanvas: resetProjectionState,
   });
 

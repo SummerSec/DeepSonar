@@ -116,10 +116,30 @@ function makeHttpError(status: number, message: string): Error & { status: numbe
 async function setupDom(context: TestContext) {
   const hooks = registerHooks({
     load(url, options, nextLoad) {
-      for (const name of ["CanvasView", "TerminalPanel"]) {
-        if (url.endsWith(`/${name}.tsx`)) {
-          return { format: "module", source: `export function ${name}() { return null; }`, shortCircuit: true };
-        }
+      if (url.endsWith("/CanvasView.tsx")) {
+        return {
+          format: "module",
+          source: `import { useEffect } from "react";
+export function CanvasView({ canvasId, onData }) {
+  useEffect(() => {
+    let alive = true;
+    Promise.resolve().then(() => {
+      if (!alive) return;
+      onData?.({
+        canvas: { id: canvasId, title: canvasId, status: "running", target_json: {}, created_at: "2026-01-01T00:00:00Z" },
+        nodes: [],
+        edges: [],
+      });
+    });
+    return () => { alive = false; };
+  }, [canvasId, onData]);
+  return null;
+}`,
+          shortCircuit: true,
+        };
+      }
+      if (url.endsWith("/TerminalPanel.tsx")) {
+        return { format: "module", source: "export function TerminalPanel() { return null; }", shortCircuit: true };
       }
       if (url.endsWith(".css")) return { format: "module", source: "export {};", shortCircuit: true };
       return nextLoad(url, options);

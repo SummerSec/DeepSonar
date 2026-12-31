@@ -122,9 +122,9 @@ test("#1057 工作台交互回归：徽标来源、横幅降噪、自驱标签�
   assert.match(page, /j\.role_name !== j\.type/);
   // 操作列条件必须覆盖可重跑 Job，否则 failed/timeout/orphan 的「旧快照重跑」入口会消失
   assert.match(page, /ACTIVE_JOB\.has\(job\.status\) \|\|\s*RESUMABLE_JOB\.has\(job\.status\),/);
-  // 冷加载不把未加载数据渲染成真实 0
-  assert.match(page, /countsReady=\{Boolean\(meta\)\}/);
-  assert.match(page, /loading=\{!meta \|\| \(!findingsSummary && !findingsSummaryError\) \|\| \(!factsSummary && !factsSummaryError\)\}/);
+  // 冷加载不把未加载数据渲染成真实 0（顶栏与总览共用同一 overviewReady 口径）
+  assert.match(page, /countsReady=\{overviewReady\}/);
+  assert.match(page, /loading=\{!overviewReady\}/);
   assert.match(header, /状态加载中…/);
 
   // 总览双列网格两路都有内容，不再留死列；空态文案不再夹带实现说明

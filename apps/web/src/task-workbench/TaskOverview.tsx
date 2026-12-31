@@ -110,7 +110,10 @@ export function TaskOverview({
   confirmedFindings,
   unfinishedDiagnostic,
   reportError,
+  reportLoading = false,
   loading = false,
+  loadError,
+  onRetry,
   onOpenFinding,
   onOpenAction,
   onOpenView,
@@ -122,7 +125,10 @@ export function TaskOverview({
   confirmedFindings: readonly FindingSummary[];
   unfinishedDiagnostic?: UnfinishedTaskDiagnostic | null;
   reportError?: string | null;
+  reportLoading?: boolean;
   loading?: boolean;
+  loadError?: string | null;
+  onRetry?: () => void;
   onOpenFinding?: (findingId: string) => void;
   onOpenAction?: (action: TaskAction) => void;
   onOpenView?: (view: TaskWorkbenchView) => void;
@@ -145,7 +151,7 @@ export function TaskOverview({
   // 判定（任何屏宽都准确），并随容器宽度变化复测；展开态不再复测，否则 scrollHeight 等于
   // clientHeight 会把自己“收起”入口也藏掉。
   useEffect(() => {
-    if (loading) return;
+    if (loading || loadError) return;
     if (goalExpanded) return;
     const node = goalRef.current;
     if (!node) return;
@@ -157,7 +163,9 @@ export function TaskOverview({
     const observer = new ResizeObserver(measure);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [loading, goalExpanded, outcome.objective]);
+  }, [loading, loadError, goalExpanded, outcome.objective]);
+
+  if (loadError) return <TaskOverviewLoadError error={loadError} onRetry={onRetry} />;
 
   if (loading) return <TaskOverviewLoadingSkeleton />;
 
@@ -412,7 +420,8 @@ export function TaskOverview({
           <OverviewBlock title="任务阶段">
             <ol className="ds-overview-stage-grid grid gap-x-5 gap-y-0 sm:grid-cols-2 xl:grid-cols-3">
               {stages.map((item, index) => {
-                const tone = traceStatusTone(item.status);
+                const stagePendingReport = reportLoading && item.kind === "report";
+                const tone = stagePendingReport ? "muted" : traceStatusTone(item.status);
                 return (
                   <li key={item.id} className="task-overview-stage is-flat min-w-0">
                     <div className="flex items-center justify-between gap-2">
@@ -422,11 +431,13 @@ export function TaskOverview({
                       </span>
                       <span className={`task-overview-stage-status is-${tone}`}>
                         <span className="task-overview-dot" aria-hidden="true" />
-                        {traceStatusLabel(item.status)}
+                        {stagePendingReport ? "加载中" : traceStatusLabel(item.status)}
                       </span>
                     </div>
-                    <div className="mt-1.5 break-words text-[12px] leading-5 text-[var(--text)]">{item.title}</div>
-                    {["failed", "waiting_human", "cancelled", "timeout"].includes(item.status.toLowerCase()) && item.reason && (
+                    <div className="mt-1.5 break-words text-[12px] leading-5 text-[var(--text)]">
+                      {stagePendingReport ? "加载报告状态…" : item.title}
+                    </div>
+                    {!stagePendingReport && ["failed", "waiting_human", "cancelled", "timeout"].includes(item.status.toLowerCase()) && item.reason && (
                       <div className="mt-1 break-words text-[11px] leading-4 text-[var(--text-muted)]">{item.reason}</div>
                     )}
                   </li>
@@ -437,25 +448,32 @@ export function TaskOverview({
 
           <OverviewBlock
             title="报告"
-            badge={<SemanticChip tone={reportBadge.tone} dot={reportBadge.tone !== "neutral"} compact value={reportBadge.label} />}
+            badge={reportLoading ? null : <SemanticChip tone={reportBadge.tone} dot={reportBadge.tone !== "neutral"} compact value={reportBadge.label} />}
             action={onOpenView ? <ViewLink onClick={() => onOpenView("report")}>打开报告</ViewLink> : null}
           >
-            <div className="flex flex-col gap-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <strong className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--text-strong)]">
-                  {reportCopy.heading}
-                </strong>
-                <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                  更新 {relativeTime(outcome.last_updated_at)}
-                </span>
+            {reportLoading ? (
+              <div aria-busy="true" aria-label="加载报告状态…" className="flex flex-col gap-2">
+                <div className="h-5 w-24 rounded bg-[var(--surface-hover)] motion-safe:animate-pulse" aria-hidden="true" />
+                <div className="h-4 w-48 rounded bg-[var(--surface-hover)] motion-safe:animate-pulse" aria-hidden="true" />
               </div>
-              <p className="text-[12px] leading-5 text-[var(--text-muted)]">{reportCopy.detail}</p>
-              {reportError && (
-                <p role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] leading-4 text-[var(--badge-failed)]">
-                  报告状态刷新失败：{reportError}
-                </p>
-              )}
-            </div>
+            ) : (
+              <div className="flex flex-col gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <strong className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--text-strong)]">
+                    {reportCopy.heading}
+                  </strong>
+                  <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                    更新 {relativeTime(outcome.last_updated_at)}
+                  </span>
+                </div>
+                <p className="text-[12px] leading-5 text-[var(--text-muted)]">{reportCopy.detail}</p>
+                {reportError && (
+                  <p role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] leading-4 text-[var(--badge-failed)]">
+                    报告状态刷新失败：{reportError}
+                  </p>
+                )}
+              </div>
+            )}
           </OverviewBlock>
         </div>
       </div>
@@ -572,6 +590,32 @@ function ViewLink({ onClick, children }: { onClick: () => void; children: ReactN
   );
 }
 
+function TaskOverviewLoadError({ error, onRetry }: { error: string; onRetry?: () => void }) {
+  return (
+    <div
+      className="task-overview flex h-full min-h-0 min-w-0 flex-col gap-5 overflow-x-hidden overflow-y-auto overscroll-contain p-4 sm:p-6"
+      role="alert"
+    >
+      <div className="mx-auto flex w-full max-w-[1360px] flex-col gap-4">
+        <section className="task-overview-card flex flex-col gap-3">
+          <div className="flex items-center gap-2 text-[var(--badge-failed)]">
+            <WarningCircle size={16} className="shrink-0" />
+            <h1 className="text-[14px] font-semibold">任务信息加载失败</h1>
+          </div>
+          <p className="break-words text-[12px] leading-5 text-[var(--text-muted)]">{error}</p>
+          {onRetry && (
+            <div>
+              <ActionButton variant="secondary" size="xs" onClick={onRetry}>
+                重试
+              </ActionButton>
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
+
 function TaskOverviewLoadingSkeleton() {
   return (
     <div
@@ -582,10 +626,8 @@ function TaskOverviewLoadingSkeleton() {
       <div className="mx-auto flex w-full max-w-[1360px] flex-col gap-5">
         <header className="task-overview-hero">
           <span className="task-overview-kicker">任务目标</span>
-          <h1 className="task-overview-title mt-1.5 text-[17px] font-medium leading-7 tracking-[-0.02em] sm:text-[18px]">
-            加载任务…
-          </h1>
-          <div className="mt-2 h-4 w-56 rounded bg-[var(--surface-hover)] motion-safe:animate-pulse" aria-hidden="true" />
+          <div className="mt-2 h-5 w-72 max-w-full rounded bg-[var(--surface-hover)] motion-safe:animate-pulse" aria-hidden="true" />
+          <div className="mt-2 h-4 w-56 max-w-full rounded bg-[var(--surface-hover)] motion-safe:animate-pulse" aria-hidden="true" />
         </header>
 
         <OverviewBlock title="当前状态" compact>
