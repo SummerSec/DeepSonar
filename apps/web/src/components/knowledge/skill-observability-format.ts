@@ -14,6 +14,17 @@ export function isLowSample(denominator: number | null | undefined): boolean {
   return denominator == null || denominator < LOW_SAMPLE_THRESHOLD;
 }
 
+export function resolveCohortStats(jobs: SkillObservabilitySummary["job_counts"]) {
+  const { observed_group_jobs: total, observed_group_pulled_jobs: pulled, business_skill_pulled_jobs: allPulled } = jobs;
+  if (![total, pulled, allPulled].every((n) => Number.isSafeInteger(n) && n >= 0)) return null;
+  if (pulled > total || pulled > allPulled) return null;
+
+  // 服务端直接返回同一对整数的商，零分母只接受 null。
+  const rate = total > 0 ? pulled / total : null;
+  if (jobs.observed_group_pull_rate !== rate) return null;
+  return { total, pulled, rate, outside: allPulled - pulled };
+}
+
 export function formatPct(rate: number | null | undefined): string {
   if (rate === null || rate === undefined || !Number.isFinite(rate)) return "—";
   const pct = rate * 100;

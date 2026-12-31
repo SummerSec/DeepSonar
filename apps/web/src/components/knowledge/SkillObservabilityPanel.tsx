@@ -20,6 +20,7 @@ import {
   formatShortTime,
   isLowSample,
   platformOpLabel,
+  resolveCohortStats,
   SIGNAL_META,
   sinceIsoForWindow,
   skillDisplayName,
@@ -271,16 +272,8 @@ export function SkillObservabilityPanel({
   );
 
   const funnel = useMemo(() => (data ? deriveFunnel(data) : null), [data]);
-  const obsJobs = data?.job_counts.observed_group_jobs ?? 0;
-  const rawCohortPulled = data?.job_counts.observed_group_pulled_jobs;
-  const hasValidCohortPulled =
-    typeof rawCohortPulled === "number" && Number.isSafeInteger(rawCohortPulled) && rawCohortPulled >= 0;
-  const obsPulled = hasValidCohortPulled ? rawCohortPulled : null;
-  const outOfCohortCount = data && obsPulled !== null
-    ? Math.max(0, data.job_counts.business_skill_pulled_jobs - obsPulled)
-    : 0;
-  const pullRateValue = obsPulled !== null ? data?.job_counts.observed_group_pull_rate ?? null : null;
-  const pullRateLow = isLowSample(obsJobs);
+  const cohort = data ? resolveCohortStats(data.job_counts) : null;
+  const pullRateLow = isLowSample(cohort?.total);
   const feedbackLow = isLowSample(funnel?.pulled_jobs ?? 0);
 
   return (
@@ -390,7 +383,7 @@ export function SkillObservabilityPanel({
           <div className="so-funnel" role="region" aria-label="任务口径生效漏斗">
             <div className="so-funnel-step">
               <span className="so-funnel-label">可调用任务</span>
-              <span className="so-funnel-value tabular-nums">{obsJobs}</span>
+              <span className="so-funnel-value tabular-nums">{cohort?.total ?? "未知"}</span>
               <span className="so-funnel-sub tabular-nums">
                 授权 {data.job_counts.authorized_jobs} · 总任务 {data.job_counts.total_jobs}
               </span>
@@ -409,15 +402,15 @@ export function SkillObservabilityPanel({
               <span className="so-funnel-label">已拉取任务</span>
               <div className="so-funnel-val-row">
                 <span className="so-funnel-value tabular-nums">
-                  {obsPulled === null ? "未知" : `${obsPulled} / ${obsJobs}`}
+                  {cohort ? `${cohort.pulled} / ${cohort.total}` : "未知"}
                 </span>
-                <span className={`so-funnel-pct tabular-nums${pullRateLow || obsPulled === null ? " is-muted" : ""}`}>
-                  {obsPulled === null ? "—" : formatPct(pullRateValue)}
+                <span className={`so-funnel-pct tabular-nums${pullRateLow ? " is-muted" : ""}`}>
+                  {formatPct(cohort?.rate)}
                 </span>
               </div>
               <span className="so-funnel-sub tabular-nums">
                 记录 {data.usage_counts.business_skill_dedup_records} 条
-                {outOfCohortCount > 0 ? ` · 含组外 ${outOfCohortCount} 次` : ""}
+                {cohort && cohort.outside > 0 ? ` · 含组外 ${cohort.outside} 个任务` : ""}
               </span>
             </div>
             <div className="so-funnel-step">
