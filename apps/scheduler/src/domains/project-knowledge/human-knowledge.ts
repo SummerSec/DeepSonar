@@ -1,4 +1,5 @@
 import { KnowledgeCandidate } from "@deepsonar/shared-types";
+import type { Actor } from "../../auth.js";
 import { recordDurableSystemAudit } from "../../audit.js";
 import { readKnowledgeVersionContent, registerKnowledgeBlob, writeKnowledgeBlob } from "./blobs.js";
 import { computeGraceWindow, normalizeKnowledgeBody } from "./eligibility.js";
@@ -11,12 +12,13 @@ import {
   RESTORABLE_RETIRED_REASONS,
 } from "./retirement.js";
 import { canonical, KnowledgeOperationError, sha256, type KnowledgeDb } from "./types.js";
+import { publicKnowledgeItem, publicKnowledgeVersion, readableVersionKeysJson, readableVersionSources } from "./version-visibility.js";
 
 /** 人类（Web 操作员）在项目内维护知识时的身份；没有 Job/Attempt，因此单独记录作者。 */
 export interface KnowledgeAuthor {
   projectId: string;
   id: string;
-  name: string;
+  actor: Actor;
 }
 
 export interface KnowledgeWriteResult {
@@ -77,17 +79,37 @@ export interface KnowledgeRevisionInput {
   reason?: string;
 }
 
+async function readableHumanItem(db: KnowledgeDb, author: KnowledgeAuthor, itemId: string) {
+  const keys = await readableVersionKeysJson(db, author.actor, author.projectId);
+  const [item] = await db<Array<{
+    kind: string; logical_key: string; status: string; active_version_id: string | null;
+    retired_reason: string | null; updated_at: Date; base_version: number | null; base_revoked_at: Date | null;
+  }>>`SELECT i.kind, i.logical_key, i.status, i.active_version_id, i.retired_reason, i.updated_at,
+      v.version AS base_version, v.revoked_at AS base_revoked_at
+    FROM project_knowledge_items i
+    LEFT JOIN project_knowledge_versions v ON v.project_id=i.project_id AND v.item_id=i.id AND v.id=i.active_version_id
+    WHERE i.project_id=${author.projectId} AND i.id=${itemId} AND ${publicKnowledgeItem(db)}
+      AND (i.active_version_id IS NULL OR (v.id IS NOT NULL AND ${publicKnowledgeVersion(db)}))
+      AND NOT EXISTS (
+        SELECT 1 FROM project_knowledge_versions v WHERE v.project_id=i.project_id AND v.item_id=i.id
+          AND (i.active_version_id IS NULL OR v.id=i.active_version_id)
+          AND NOT (${readableVersionSources(db, keys)})
+      )`;
+  return item ?? notFound();
+}
+
+async function lockReadableHumanItem(tx: KnowledgeDb, author: KnowledgeAuthor, itemId: string) {
+  const [locked] = await tx`SELECT id FROM project_knowledge_items WHERE project_id=${author.projectId} AND id=${itemId} FOR UPDATE`;
+  if (!locked) return notFound();
+  // 先拿到条目锁，再用新语句核对当前生效版本和来源，避免沿用等锁前的快照。
+  return readableHumanItem(tx, author, itemId);
+}
+
 export async function reviseHumanKnowledgeItem(
   db: KnowledgeDb, author: KnowledgeAuthor, itemId: string, expectedVersion: number, input: KnowledgeRevisionInput,
 ): Promise<KnowledgeWriteResult> {
-  // 锁外准备：状态与基准只做一次快照，正文读取与 CAS 写入都不占条目锁；
-  // 事务内再重验条目状态、基准 ID/版本/哈希与撤销条件，沿用 revision-feedback.ts 的模式。
-  const [snapshot] = await db`SELECT i.kind, i.logical_key, i.status, i.active_version_id,
-      v.version AS base_version, v.revoked_at AS base_revoked_at
-    FROM project_knowledge_items i
-    LEFT JOIN project_knowledge_versions v ON v.project_id=i.project_id AND v.id=i.active_version_id
-    WHERE i.project_id=${author.projectId} AND i.id=${itemId}`;
-  if (!snapshot) notFound();
+  // 读取正文和写入 CAS 前先校验来源，不持有条目锁。
+  const snapshot = await readableHumanItem(db, author, itemId);
   refuseClosed(snapshot.status);
   if (!snapshot.active_version_id || !snapshot.base_version) {
     throw new KnowledgeOperationError("KNOWLEDGE_ITEM_NOT_FOUND", "知识条目没有可编辑的生效版本", "permanent_failure", "刷新条目后重试；没有生效版本时请新建条目。");
@@ -113,9 +135,9 @@ export async function reviseHumanKnowledgeItem(
     // 加锁顺序与「版本撤回」一致：先锁版本行、再锁条目行，避免撤回与编辑互等。
     const [base] = await tx`SELECT version, revoked_at FROM project_knowledge_versions
       WHERE project_id=${author.projectId} AND id=${String(snapshot.active_version_id)} FOR UPDATE`;
-    const [locked] = await tx`SELECT kind, logical_key, status, active_version_id FROM project_knowledge_items
-      WHERE project_id=${author.projectId} AND id=${itemId} FOR UPDATE`;
-    if (!locked) notFound();
+    // SAFETY: 事务句柄支持下列查询与元数据登记，所有操作都在同一事务中。
+    const blobDb = tx as unknown as KnowledgeDb;
+    const locked = await lockReadableHumanItem(blobDb, author, itemId);
     refuseClosed(locked.status);
     if (String(locked.active_version_id ?? "") !== String(snapshot.active_version_id)
       || locked.kind !== snapshot.kind || locked.logical_key !== snapshot.logical_key) {
@@ -127,11 +149,12 @@ export async function reviseHumanKnowledgeItem(
         base?.revoked_at ? "permanent_failure" : "model_correctable",
         base?.revoked_at ? "停止基于这个版本编辑；需要新内容请新建条目。" : "重新读取条目最新版本，确认差异后用新的 expected_version 重新提交。");
     }
-    // SAFETY: postgres.js 的事务句柄与连接句柄共用同一 SQL 接口；这里只登记同一事务内的 blob 元数据。
-    const blobDb = tx as unknown as KnowledgeDb;
     await registerKnowledgeBlob(blobDb, blob.hash, blob.bytes);
     const [created] = await tx`INSERT INTO project_knowledge_versions(project_id,item_id,version,content_sha256,created_by_type,created_by,revision_reason,sources_json,governance_hash)
-      VALUES(${author.projectId},${itemId},${version},${blob.hash},'human',${author.id},${input.reason ?? null},'[]'::jsonb,${humanGovernanceHash({ projectId: author.projectId, itemId, version, contentHash: blob.hash })}) RETURNING id,version`;
+      SELECT project_id,item_id,${version},${blob.hash},'human',${author.id},${input.reason ?? null},sources_json,
+        ${humanGovernanceHash({ projectId: author.projectId, itemId, version, contentHash: blob.hash })}
+      FROM project_knowledge_versions WHERE project_id=${author.projectId} AND item_id=${itemId} AND id=${snapshot.active_version_id}
+      RETURNING id,version`;
     if (isPolish) {
       await recordVersionPolishAudit(blobDb, {
         projectId: author.projectId,
@@ -147,13 +170,16 @@ export async function reviseHumanKnowledgeItem(
 }
 
 export async function archiveHumanKnowledgeItem(db: KnowledgeDb, author: KnowledgeAuthor, itemId: string): Promise<{ item_ref: string; status: "retired" }> {
-  return db.begin(async (tx) => {
-    const [item] = await tx`SELECT id,status FROM project_knowledge_items WHERE project_id=${author.projectId} AND id=${itemId} FOR UPDATE`;
-    if (!item) notFound();
-    if (item!.status === "revoked") {
+  await readableHumanItem(db, author, itemId);
+  return db.begin(async (txRaw) => {
+    // SAFETY: 只借用事务句柄执行 SQL 和写入同一事务的审计，不在其中开启新事务。
+    const tx = txRaw as unknown as KnowledgeDb;
+    const item = await lockReadableHumanItem(tx, author, itemId);
+    if (item.status === "draft") return notFound();
+    if (item.status === "revoked") {
       throw new KnowledgeOperationError("KNOWLEDGE_REVOKED", "该知识条目已被撤回，不能再下架", "permanent_failure", "停止操作这个条目；撤回由安全流程处理，不能通过下架绕过。");
     }
-    if (item!.status === "retired") return { item_ref: itemId, status: "retired" as const };
+    if (item.status === "retired") return { item_ref: itemId, status: "retired" as const };
     await tx`UPDATE project_knowledge_items SET status='retired',retired_reason='archived_by_user',generation=generation+1,updated_at=now() WHERE id=${itemId}`;
     await recordDurableSystemAudit({
       action: "project_knowledge.archived",
@@ -161,9 +187,9 @@ export async function archiveHumanKnowledgeItem(db: KnowledgeDb, author: Knowled
       resourceType: "project_knowledge_item",
       resourceId: itemId,
       actorId: `human:${author.id}`,
-      before: { status: String(item!.status) },
+      before: { status: item.status },
       after: { status: "retired", retired_reason: "archived_by_user" },
-    }, tx as unknown as KnowledgeDb);
+    }, tx);
     return { item_ref: itemId, status: "retired" as const };
   });
 }
@@ -174,14 +200,11 @@ export async function restoreHumanKnowledgeItem(
   itemId: string,
   options: { reason?: string; now?: Date } = {},
 ): Promise<{ item_ref: string; status: "active" }> {
+  await readableHumanItem(db, author, itemId);
   const now = options.now ?? new Date();
   return db.begin(async (txRaw) => {
     const tx = txRaw as unknown as KnowledgeDb;
-    const [item] = await tx<Array<{
-      id: string; status: string; retired_reason: string | null; active_version_id: string | null; updated_at: Date;
-    }>>`SELECT id,status,retired_reason,active_version_id,updated_at FROM project_knowledge_items
-      WHERE project_id=${author.projectId} AND id=${itemId} FOR UPDATE`;
-    if (!item) notFound();
+    const item = await lockReadableHumanItem(tx, author, itemId);
     if (item.status !== "retired" || !item.active_version_id
       || !item.retired_reason || !RESTORABLE_RETIRED_REASONS.has(item.retired_reason)) {
       throw new KnowledgeOperationError("KNOWLEDGE_RESTORE_DENIED", "只有用户下架或宽限期内自动下架的条目可以恢复；评测淘汰或撤回的条目不能直接恢复", "permanent_failure", "不要通过恢复绕过评测淘汰或安全撤回；需要新内容请新建条目。");

@@ -18,13 +18,13 @@ import {
   EMPTY_FEEDBACK,
   errorReply,
   knowledgeCardFacts,
-  publicKnowledgeItem,
-  publicKnowledgeVersion,
   recordField,
 } from "./routes.js";
 import type { KnowledgeDb } from "./types.js";
 import { EMPTY_VERSION_USAGE, UNAVAILABLE_VERSION_USAGE, type VersionUsage } from "./version-usage.js";
-import { readableGlobalVersionKeysJson, readableVersionKeysJson, readableVersionSources } from "./version-visibility.js";
+import {
+  publicKnowledgeItem, publicKnowledgeVersion, readableGlobalVersionKeysJson, readableVersionKeysJson, readableVersionSources,
+} from "./version-visibility.js";
 
 const Id = z.string().uuid();
 const CanvasId = z.string().trim().min(1).max(200);

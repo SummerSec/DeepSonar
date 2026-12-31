@@ -17,8 +17,9 @@ test("platform discovery cannot be overridden and ordinary Jobs do not receive g
 });
 
 test("ordinary Jobs receive a bounded reuse pointer while independent and governance Jobs remain isolated on Memory and unified on Skills", () => {
-  const entries = [{ kind: "memory", title: "private title" }, { kind: "skill", title: "private skill title" }];
-  const memoryOnly = [{ kind: "memory", title: "private title" }];
+  const memoryOnly = [{ kind: "memory", title: "private title", prompt_visible: true }];
+  const entries = [...memoryOnly, { kind: "skill", title: "private skill title", prompt_visible: true },
+    { kind: "skill", prompt_visible: false }, { kind: "memory" }];
   const snapshot = { project_knowledge_catalog: { entries, hash: sha256(canonical(entries)) },
     platform_tools: ["search_project_knowledge", "read_project_knowledge", "search_skills", "pull_skill"] };
   const hint = projectKnowledgeReuseHint(snapshot, "audit");
@@ -123,7 +124,7 @@ test("#1774 feedback_hint 仅在授权 record_knowledge_feedback 时返回，且
   assert.match(withRequired, /record_knowledge_feedback/u);
   assert.doesNotMatch(buildPullSkillNote(["record_knowledge_feedback"], true, { requiredSkillCount: 2 }), /required_skills/u);
 
-  const entries = [{ kind: "memory", title: "m" }, { kind: "skill", title: "s" }];
+  const entries = [{ kind: "memory", title: "m", prompt_visible: true }, { kind: "skill", title: "s", prompt_visible: true }];
   const withFeedback = projectKnowledgeReuseHint({
     project_knowledge_catalog: { entries, hash: sha256(canonical(entries)) },
     platform_tools: ["search_project_knowledge", "read_project_knowledge", "search_skills", "pull_skill", "record_knowledge_feedback"],
@@ -189,7 +190,7 @@ test("#1849 projectKnowledgeReuseHint surfaces verified numeric-only external sk
   assert.equal(onlyExternal.includes("EMPTY_SOURCE"), false);
 
   // 有项目 Memory + 0 项目 Skill + 冻结外部 Skill 源 → 同时报项目 Memory 与外部 Skill 源/模块数
-  const memoryEntries = Array.from({ length: 13 }, (_, idx) => ({ kind: "memory", title: `m-${idx}` }));
+  const memoryEntries = Array.from({ length: 13 }, (_, idx) => ({ kind: "memory", title: `m-${idx}`, prompt_visible: true }));
   const memoryAndExternal = projectKnowledgeReuseHint({
     platform_tools: ["search_project_knowledge", "read_project_knowledge", "search_skills", "list_available_skills", "pull_skill"],
     project_knowledge_catalog: { entries: memoryEntries, hash: sha256(canonical(memoryEntries)) },
