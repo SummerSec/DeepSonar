@@ -3277,6 +3277,7 @@ export const api = {
     verify_status?: string;
     disposition?: string;
     canvas_id?: string;
+    attention_scope?: FindingAttentionScope;
   }) => unwrapPage(await get<FindingSummary[] | PageEnvelope<FindingSummary>>(`/findings${qs({
     project_id: opts?.project_id,
     severity: opts?.severity,
@@ -3285,6 +3286,7 @@ export const api = {
     verify_status: opts?.verify_status,
     disposition: opts?.disposition,
     canvas_id: opts?.canvas_id,
+    attention_scope: opts?.attention_scope,
   })}`)),
   projectFindingsSummary: (projectId: string, opts?: Omit<FindingQueryFilters, "project_id">, signal?: AbortSignal) =>
     get<ProjectFindingsSummary>(`/projects/${projectId}/findings/summary${qs({ ...opts })}`, signal),

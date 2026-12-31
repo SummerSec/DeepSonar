@@ -132,7 +132,7 @@ function NewTaskForm({
     if (form.kind !== "compose") return;
     let active = true;
     setSeedLoading(true);
-    api.findings({ project_id: projectId })
+    api.findings({ project_id: projectId, attention_scope: "all" })
       .then((items) => {
         if (!active) return;
         const eligible = filterComposeSeedCandidates(items);
