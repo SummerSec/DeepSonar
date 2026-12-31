@@ -25,6 +25,8 @@ function redactDiagnostic(text) {
 }
 
 // 只有 pg_restore --list 读完目录后可以提前关闭标准输入（#845）。
+const isArchiveList = args => args.at(-2) === 'pg_restore' && args.at(-1) === '--list';
+
 export function isRunFailure(result, allowed = [0], {allowStdinEarlyClose = false} = {}) {
   if (!allowed.includes(result?.status)) return true;
   if (result.error == null) return false;
@@ -59,33 +61,65 @@ export function spawnStreamingDocker(spawnImpl, dockerBinary, args, {env, stdio,
     stderrChunks.push(slice);
     stderrBytes += slice.length;
   });
-  let spawnError = null;
-  let timeoutError = null;
-  let killTimer;
-  const timer = timeoutMs > 0 ? setTimeout(() => {
-    timeoutError = Object.assign(new Error('ETIMEDOUT'), {code: 'ETIMEDOUT'});
-    try {child.kill('SIGTERM');} catch {}
+  const controller = new AbortController();
+  let closed = false;
+  let spawnError, timeoutError, killTimer, graceTimer;
+  let stoppedByStream = false;
+  const stop = () => {
+    if (closed || killTimer) return;
+    clearTimeout(timer);
     killTimer = setTimeout(() => {try {child.kill('SIGKILL');} catch {}}, 5_000);
     killTimer.unref?.();
+    try {child.kill('SIGTERM');} catch {}
+  };
+  const timer = timeoutMs > 0 ? setTimeout(() => {
+    timeoutError = Object.assign(new Error('ETIMEDOUT'), {code: 'ETIMEDOUT'});
+    stop();
   }, timeoutMs) : null;
   timer?.unref?.();
-
-  let closed = false;
   const exitPromise = new Promise(resolve => {
     child.once('error', error => {spawnError = error;});
     child.once('close', (status, signal) => {
       closed = true;
-      if (timer) clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
-      resolve({status, signal, error: spawnError ?? timeoutError, stderr: Buffer.concat(stderrChunks)});
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      clearTimeout(graceTimer);
+      const exit = {status, signal, error: spawnError ?? timeoutError, stderr: Buffer.concat(stderrChunks)};
+      if (isRunFailure(exit)) controller.abort(new Error(runFailureMessage(args, exit)));
+      resolve(exit);
     });
   });
 
-  const stop = () => {
-    if (closed) return;
-    try {child.kill('SIGTERM');} catch {}
+  // 消费方先关管道时，短暂等它报告退出码。读目录允许提前关管道，但仍须按时退出。
+  const expectExit = () => {
+    if (closed || killTimer || graceTimer) return;
+    graceTimer = setTimeout(() => {
+      stoppedByStream = true;
+      stop();
+    }, 500);
   };
-  return {child, exitPromise, stop, isClosed: () => closed};
+  child.stdin?.once('close', () => {if (!child.stdin.writableFinished) expectExit();});
+  const waitForStream = async stream => {
+    let value, streamError;
+    try {
+      value = await stream;
+    } catch (error) {
+      streamError = error;
+      if (['EPIPE', 'ECONNRESET', 'ERR_STREAM_PREMATURE_CLOSE'].includes(error.code)) {
+        expectExit();
+      } else if (!closed) {
+        stoppedByStream = true;
+        stop();
+      }
+    }
+    const exit = await exitPromise;
+    // 主动停止产生的信号不能覆盖文件错误，进程自身的超时或启动错误仍优先。
+    if (exit.error || (!stoppedByStream && isRunFailure(exit))) throw controller.signal.reason;
+    if (streamError) throw streamError;
+    if (stoppedByStream) throw new Error('归档命令提前关闭输入后未及时退出');
+    return value;
+  };
+  return {child, waitForStream, signal: controller.signal};
 }
 
 // Constant program; all connection credentials and SQL arrive on stdin. Never
@@ -107,7 +141,7 @@ export function createMaintenanceTransport({
   const spawnImpl = injectedSpawn ?? spawn;
   const run = injectedRun ?? ((args, input, env = commandEnv, allowed = [0], timeoutMs = 600_000) => {
     const result = spawnSync(dockerBinary, args, {input, env, maxBuffer: STDOUT_LIMIT, timeout: Math.min(timeoutMs, 600_000)});
-    const allowStdinEarlyClose = input != null && args.includes('pg_restore') && args.includes('--list');
+    const allowStdinEarlyClose = input != null && isArchiveList(args);
     if (isRunFailure(result, allowed, {allowStdinEarlyClose})) throw new Error(runFailureMessage(args, result));
     return allowed.length > 1 ? {stdout: result.stdout, status: result.status} : result.stdout;
   });
@@ -185,21 +219,7 @@ export function createMaintenanceTransport({
           callback(null, chunk);
         },
       });
-      let streamError = null;
-      let stoppedByStream = false;
-      try {
-        await pipeline(proc.child.stdout, pgdmpInspector, createGzip(), compressedHasher, privateSink);
-      } catch (error) {
-        streamError = error;
-        if (!proc.isClosed()) {
-          stoppedByStream = true;
-          proc.stop();
-        }
-      }
-      const exitResult = await proc.exitPromise;
-      if (!stoppedByStream && isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
-      if (streamError) throw streamError;
-      if (isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
+      await proc.waitForStream(pipeline(proc.child.stdout, pgdmpInspector, createGzip(), compressedHasher, privateSink, {signal: proc.signal}));
       if (uncompressedBytes <= 5 || Buffer.from(magic).toString('ascii') !== 'PGDMP') {
         throw new Error('backup is not a nonempty PostgreSQL custom archive');
       }
@@ -240,40 +260,18 @@ export function createMaintenanceTransport({
     } else {
       proc.child.stdout?.resume();
     }
-    const abortController = new AbortController();
-    let streamFailedFirst = false;
-    let childFailedFirst = false;
-    const exitWatch = proc.exitPromise.then(exitResult => {
-      if (isRunFailure(exitResult, [0]) && !streamFailedFirst) {
-        childFailedFirst = true;
-        abortController.abort(new Error(runFailureMessage(args, exitResult)));
-      }
-      return exitResult;
-    });
-    const streamWatch = streamVerifiedBackupFile(filePath, {
+    const verified = await proc.waitForStream(streamVerifiedBackupFile(filePath, {
       expectedHash,
       sink: proc.child.stdin,
-      allowSinkEarlyClose: args.includes('--list'),
-      signal: abortController.signal,
-    }).catch(error => {
-      // 消费方断开时等退出码，保留 pg_restore 自身的失败原因。
-      if (!childFailedFirst && !['EPIPE', 'ECONNRESET'].includes(error?.code)) {
-        streamFailedFirst = true;
-        proc.stop();
-      }
-      throw error;
-    });
-    const [streamResult, exitResult] = await Promise.allSettled([streamWatch, exitWatch]);
-    const exit = exitResult.status === 'fulfilled' ? exitResult.value : {status: null, error: exitResult.reason};
-    if (streamResult.status === 'rejected' && !childFailedFirst) throw streamResult.reason;
-    if (isRunFailure(exit, [0])) throw new Error(runFailureMessage(args, exit));
-    if (streamResult.status === 'rejected') throw streamResult.reason;
+      allowSinkEarlyClose: isArchiveList(args),
+      signal: proc.signal,
+    }));
     if (stdoutOverflow) throw new Error('backup archive listing exceeded limit');
     return {
       stdout: captureStdout ? Buffer.concat(stdoutChunks).toString('utf8') : '',
-      sha256: streamResult.value.hash,
-      bytes: streamResult.value.bytes,
-      uncompressedBytes: streamResult.value.uncompressedBytes,
+      sha256: verified.hash,
+      bytes: verified.bytes,
+      uncompressedBytes: verified.uncompressedBytes,
     };
   };
   const listArchiveFile = ({filePath, expectedHash}) => consumeArchiveFile({

@@ -131,10 +131,10 @@ test('streaming backup verification handles >512 MiB uncompressed archives and r
   }
 
   // Early EPIPE on sink must still verify the full file hash and trailing gzip integrity.
-  const earlyCloseSink = () => {
+  const earlyCloseSink = (code = 'EPIPE') => {
     const sink = new Writable({
       write(_chunk, _enc, callback) {
-        callback(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+        callback(Object.assign(new Error(code), { code }));
       },
     });
     return sink;
@@ -144,6 +144,9 @@ test('streaming backup verification handles >512 MiB uncompressed archives and r
   const validHash = createHash('sha256').update(validBytes).digest('hex');
   const earlyOk = await streamVerifiedBackupFile(validEarlyPath, { expectedHash: validHash, sink: earlyCloseSink(), allowSinkEarlyClose: true });
   assert.equal(earlyOk.hash, validHash);
+  for (const code of ['EIO', 'ETIMEDOUT', 'ERR_STREAM_DESTROYED', 'ECONNRESET']) {
+    await assert.rejects(streamVerifiedBackupFile(validEarlyPath, {sink: earlyCloseSink(code), allowSinkEarlyClose: true}), {code});
+  }
   await assert.rejects(
     streamVerifiedBackupFile(validEarlyPath, { expectedHash: '0'.repeat(64), sink: earlyCloseSink(), allowSinkEarlyClose: true }),
     /checksum/,

@@ -3,7 +3,7 @@
 // Maintenance upgrade CLI; programmatic hostAdapter retains isolated legacy test seams.
 import { readFile, writeFile, rename, mkdir, rm, open, chmod } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -21,7 +21,7 @@ import {
   verifyBackup,
 } from './platform-upgrade.mjs';
 import { assertPrivateFile, withPrivateWriteStream } from './platform-upgrade-filesystem.mjs';
-import { isRunFailure, runFailureMessage, spawnStreamingDocker } from './platform-upgrade-maintenance-transport.mjs';
+import { createMaintenanceTransport, spawnStreamingDocker } from './platform-upgrade-maintenance-transport.mjs';
 import { CONFIG_SNAPSHOT_SQL, preflightBlock, targetConfigurationPreflight } from './platform-upgrade-preflight.mjs';
 import { verifyPlatformReleaseAsync } from '../agent-harness/check-platform-release.mjs';
 import { PLATFORM_IMAGE_KEYS, PLATFORM_IMAGE_CHANNEL_NAMES, platformImageKey, platformImageRefPattern, resolvePlatformImageValues } from './platform-release-catalog.mjs';
@@ -30,7 +30,6 @@ import { inspectRuntimeManifestAsync, runnablePlatformDigests } from '../agent-h
 const dir = dirname(fileURLToPath(import.meta.url));
 const services = [...PLATFORM_IMAGE_KEYS];
 const keys = Object.fromEntries(services.map(service => [service, platformImageKey(service)]));
-const maxBuffer = 512 * 1024 * 1024;
 
 // 升级检查、执行与回滚必须指向同一引擎。已选定的上下文解析失败时，禁止改用其他目标。
 export function resolveEngineIdentity({commandEnv = process.env, run}) {
@@ -212,12 +211,7 @@ export function hostAdapter(options = {}) {
   const spawnImpl = options.spawn ?? spawn;
   const dockerBinary = options.dockerBinary ?? 'docker';
   const archiveTimeoutMs = options.archiveTimeoutMs ?? 3_600_000;
-  const run = options.run ?? ((args, input, env = commandEnv, allowedStatuses = [0], timeoutMs = 600_000) => {
-    const output = spawnSync(dockerBinary, args, { env, input, maxBuffer, timeout: Math.min(timeoutMs, 600_000) });
-    const allowStdinEarlyClose = input != null && args.includes('pg_restore') && args.includes('--list');
-    if (isRunFailure(output, allowedStatuses, {allowStdinEarlyClose})) throw new Error(runFailureMessage(args, output));
-    return allowedStatuses.length > 1 ? {stdout: output.stdout, status: output.status} : output.stdout;
-  });
+  const {run} = createMaintenanceTransport({compose, commandEnv, dockerBinary, run: options.run});
   let boundTarget;
   const deploymentTarget = () => {
     const {context, endpoint} = resolveEngineIdentity({commandEnv, run});
@@ -384,21 +378,7 @@ export function hostAdapter(options = {}) {
             callback(null, chunk);
           },
         });
-        let streamError = null;
-        let stoppedByStream = false;
-        try {
-          await pipeline(proc.child.stdout, pgdmpInspector, createGzip(), compressedHasher, privateSink);
-        } catch (error) {
-          streamError = error;
-          if (!proc.isClosed()) {
-            stoppedByStream = true;
-            proc.stop();
-          }
-        }
-        const exitResult = await proc.exitPromise;
-        if (!stoppedByStream && isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
-        if (streamError) throw streamError;
-        if (isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
+        await proc.waitForStream(pipeline(proc.child.stdout, pgdmpInspector, createGzip(), compressedHasher, privateSink, {signal: proc.signal}));
         if (uncompressedBytes <= 5 || Buffer.from(magic).toString('ascii') !== 'PGDMP') {
           throw new Error('backup is not a nonempty PostgreSQL custom archive');
         }
@@ -436,37 +416,16 @@ export function hostAdapter(options = {}) {
         if (stdoutBytes <= 64 * 1024 * 1024) stdoutChunks.push(buf);
         else stdoutOverflow = true;
       });
-      const abortController = new AbortController();
-      let streamFailedFirst = false;
-      let childFailedFirst = false;
-      const exitWatch = proc.exitPromise.then(exitResult => {
-        if (isRunFailure(exitResult, [0]) && !streamFailedFirst) {
-          childFailedFirst = true;
-          abortController.abort(new Error(runFailureMessage(args, exitResult)));
-        }
-        return exitResult;
-      });
-      const streamWatch = streamVerifiedBackupFile(filePath, {
+      const verified = await proc.waitForStream(streamVerifiedBackupFile(filePath, {
         expectedHash: backup.hash,
         sink: proc.child.stdin,
         allowSinkEarlyClose: true,
-        signal: abortController.signal,
-      }).catch(error => {
-        if (!childFailedFirst) {
-          streamFailedFirst = true;
-          proc.stop();
-        }
-        throw error;
-      });
-      const [streamResult, exitResult] = await Promise.allSettled([streamWatch, exitWatch]);
-      const exit = exitResult.status === 'fulfilled' ? exitResult.value : {status: null, error: exitResult.reason};
-      if (streamResult.status === 'rejected' && !childFailedFirst) throw streamResult.reason;
-      if (isRunFailure(exit, [0])) throw new Error(runFailureMessage(args, exit));
-      if (streamResult.status === 'rejected') throw streamResult.reason;
+        signal: proc.signal,
+      }));
       if (stdoutOverflow) throw new Error('backup archive listing exceeded limit');
       const list = Buffer.concat(stdoutChunks).toString('utf8');
       if (!/TABLE DATA public global_settings/.test(list) || !/TABLE DATA public schema_meta/.test(list)) throw new Error('backup lacks required control/schema data');
-      return { ok: true, file: backup.file, hash: streamResult.value.hash, bytes: streamResult.value.bytes, uncompressedBytes: streamResult.value.uncompressedBytes };
+      return { ok: true, file: backup.file, hash: verified.hash, bytes: verified.bytes, uncompressedBytes: verified.uncompressedBytes };
     },
     async stop() {
       // --api can point at the wrong deployment. Never trust its pause/drain

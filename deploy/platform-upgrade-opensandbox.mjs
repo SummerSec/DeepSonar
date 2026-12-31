@@ -6,7 +6,7 @@ import {Transform} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {resolveComposeEnvironment} from './platform-upgrade-preflight.mjs';
 import {withPrivateWriteStream} from './platform-upgrade-filesystem.mjs';
-import {isRunFailure, runFailureMessage, spawnStreamingDocker} from './platform-upgrade-maintenance-transport.mjs';
+import {spawnStreamingDocker} from './platform-upgrade-maintenance-transport.mjs';
 import {verifyOpenSandboxReleaseImagesAsync} from '../agent-harness/check-platform-release.mjs';
 import {inspectRuntimeManifestAsync} from '../agent-harness/runtime-platform-manifests.mjs';
 
@@ -1181,16 +1181,8 @@ async function streamFileIntoDocker({spawn, dockerBinary = 'docker', args, comma
       callback(null, chunk);
     },
   });
-  let streamError = null;
-  try {
-    await pipeline(createReadStream(filePath), hasher, proc.child.stdin);
-  } catch (error) {
-    streamError = error;
-    proc.stop();
-  }
-  const exitResult = await proc.exitPromise;
-  if (isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
-  if (streamError) throw streamError;
+  // tar 校验和分阶段恢复都要求完整输入，即使消费方提前退出且返回零也要拒绝。
+  await proc.waitForStream(pipeline(createReadStream(filePath), hasher, proc.child.stdin, {signal: proc.signal}));
   if (stdoutOverflow) throw new Error('OpenSandbox archive output exceeded limit');
   if (bytes === 0) throw new Error('OpenSandbox backup archive is empty');
   const actualSha256 = hash.digest('hex');
@@ -1232,21 +1224,7 @@ export async function backupOpenSandboxData({
           callback(null, chunk);
         },
       });
-      let streamError = null;
-      let stoppedByStream = false;
-      try {
-        await pipeline(proc.child.stdout, hasher, privateSink);
-      } catch (error) {
-        streamError = error;
-        if (!proc.isClosed()) {
-          stoppedByStream = true;
-          proc.stop();
-        }
-      }
-      const exitResult = await proc.exitPromise;
-      if (!stoppedByStream && isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
-      if (streamError) throw streamError;
-      if (isRunFailure(exitResult, [0])) throw new Error(runFailureMessage(args, exitResult));
+      await proc.waitForStream(pipeline(proc.child.stdout, hasher, privateSink, {signal: proc.signal}));
       if (totalBytes === 0) throw new Error('OpenSandbox backup archive is empty');
       return {sha256: hash.digest('hex'), bytes: totalBytes};
     });

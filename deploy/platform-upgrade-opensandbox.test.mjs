@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {execFile, spawnSync} from 'node:child_process';
-import {readFileSync} from 'node:fs';
+import {readFileSync, unlinkSync} from 'node:fs';
+import {EventEmitter} from 'node:events';
+import {Readable, Writable} from 'node:stream';
 import {mkdtemp, readFile, rm, symlink, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
@@ -412,6 +414,58 @@ test('assertNoActiveOpenSandboxSandboxes blocks active sandboxes, allows zero, a
     run,
   }), {stopped: true, active: 0});
   assert.equal(execCalled, false);
+});
+
+test('OpenSandbox 备份、校验和恢复按先发生的错误失败，校验与恢复都必须收完文件', async t => {
+  const recovery = await mkdtemp(join(tmpdir(), 'os-stream-'));
+  t.after(() => rm(recovery, {recursive: true, force: true}));
+  const file = opensandboxBackupFilename(GENERATION);
+  const filePath = join(recovery, file);
+  const archive = gzipSync('归档数据');
+  const options = {
+    dc: () => Buffer.from(OS_CONTAINER_ID), run: () => inspectPayload({running: false}),
+    schedulerImage: TARGET_SCHEDULER_IMAGE, restoreImage: SOURCE_OS_IMAGE, recovery, generation: GENERATION,
+    storageMount: {type: 'volume', name: 'deepsonar_opensandbox-data', destination: '/var/lib/opensandbox'},
+    backup: {file, sha256: createHash('sha256').update(archive).digest('hex')},
+  };
+  const spawnFor = (stage, failure) => (_binary, args) => {
+    const child = new EventEmitter();
+    const action = args.includes('-czf') ? '备份' : args.includes('-tzf') ? '校验' : '恢复';
+    const fault = action === stage ? failure : null;
+    const close = () => {
+      if (fault === 'ETIMEDOUT') child.emit('error', Object.assign(new Error(), {code: fault}));
+      child.emit('close', fault === '进程失败' ? 8 : 0, null);
+    };
+    child.kill = signal => child.emit('close', null, signal);
+    if (action === '备份') {
+      child.stdout = Readable.from([archive]);
+      child.stdout.once('end', close);
+      return child;
+    }
+    if (fault === 'ENOENT') unlinkSync(filePath);
+    const output = action === '校验' ? './opensandbox.db\n' : '{"restored":true,"sqlite_verified":1}';
+    child.stdout = Readable.from([Buffer.from(output)]);
+    child.stdin = new Writable({write(_chunk, _encoding, callback) {
+      if (fault === 'EPIPE' || fault === '进程失败') callback(Object.assign(new Error('EPIPE'), {code: 'EPIPE'}));
+      else callback();
+      setImmediate(close);
+    }});
+    return child;
+  };
+  await assert.rejects(backupOpenSandboxData({...options, spawn: spawnFor('备份', 'ETIMEDOUT')}), /exit 0, error ETIMEDOUT/);
+  await assert.rejects(readFile(filePath), {code: 'ENOENT'});
+  const backup = await backupOpenSandboxData({...options, spawn: spawnFor()});
+  assert.equal(backup.sha256, options.backup.sha256);
+  assert.equal((await restoreOpenSandboxData({...options, spawn: spawnFor()})).restored, true);
+  for (const [stage, operation] of [['校验', verifyOpenSandboxBackup], ['恢复', restoreOpenSandboxData]]) {
+    for (const [fault, expected] of [['ETIMEDOUT', /exit 0, error ETIMEDOUT/], ['EPIPE', {code: 'EPIPE'}],
+      ['进程失败', /docker run exit 8/], ['ENOENT', {code: 'ENOENT'}]]) {
+      await t.test(stage + '遇到' + fault, async () => {
+        await writeFile(filePath, archive);
+        await assert.rejects(operation({...options, spawn: spawnFor(stage, fault)}), expected);
+      });
+    }
+  }
 });
 
 test('backupOpenSandboxData, verifyOpenSandboxBackup and restoreOpenSandboxData require stopped container and reject tampering or unsafe archive entries', async t => {
