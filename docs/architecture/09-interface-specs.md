@@ -116,6 +116,12 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 | 新增代价与去重 | 沿用已有 settings 字段与可搜索选择器；提交区只投影可行动诊断，不重复输出完整错误链 |
 | 工程验证证据 | 覆盖配置 PATCH/回显、空目录与多候选、Hub/Worker 优先级、诊断脱敏与两处创建接线；`pnpm ci:unit:web-quick-start` 组件回归覆盖失败预检不建任务、项目切换与迟到反馈隔离（工程验收以最终 SHA 的 GitHub Actions 为准） |
 
+### 设备租约释放（#2033）
+
+- Scheduler 把 Broker 签发的 `lease_id` 原样写入 `device_leases.id`。只接受规范小写 UUID。传输类型不符、ID 不合规或落库失败时，按回执原键归还。Job 终态、人工释放与 Reaper 回收都使用账本中的同一 ID。
+- Broker `POST /lease/release` 返回 `{ok: true, released: boolean}`。`true` 表示命中租约（含幂等重放），`false` 表示账本没有该 ID，Scheduler 记录 `release_broker_lease_missing` 告警。非 2xx 或回执不合法按通知失败记录，不撤销平台已提交的释放。
+- 管理员调用 `POST /device-leases/:id/release` 释放对应 Job 的在途租约。`released` 是平台结束的租约数。`rig_pushes` 是准入清单推送结果数组，每项包含 `rig`、`devices`、`ok`，成功附 `revision`、`mode`，失败附 `reason`。未配置时返回空数组。推送失败不回滚释放。
+
 ### Job 诊断、设备绑定与 PTY 续做许可
 
 #### Job provision 诊断读回（#1002 P2-10）
