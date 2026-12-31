@@ -140,14 +140,16 @@ Job pending → claimed（申请设备，写 pending 租约）
   签发期间预留设备，签发后复核准入，只有匹配的准入设备全部占用时才返回 `device_busy`。
   平台侧 `domains/device/rig-registry.ts` 负责「先读回 revision 再把期望集合整集推过去」，409/401/
   网络与契约不符映射为稳定代号且不回显 broker 正文，未知结果只读回不自动重放。
-  管理端点：`GET /devices`、`POST /devices`（`key` = broker 侧设备句柄，`UNIQUE(key)` 幂等 upsert）、
+  平台仅下发 `idle` 且没有 `pending` / `active` 租约的设备。每条记录携带 `project_id`，只有显式 `null` 表示共享池；缺失归属的旧记录不能参与分配，升级后须重新同步。
+  Scheduler 在申请前查验 Job、Attempt 和可租登记项，并用 `eligible_keys` 限定本次候选。Broker 取候选、rig 准入和申请项目范围的交集，签发后再次检查项目归属。
+  Scheduler 收到回执后按原登记 ID、key、rig、传输类型、项目与空闲状态做条件更新。更新失败或独占索引冲突时，按 Broker 签发的租约 ID 归还，不自动创建设备。终态释放和过期回收后重新同步准入集合。
+  管理端点：`GET /devices`、`POST /devices`（`key` = broker 侧设备句柄，`UNIQUE(key)` 唯一标识设备）、
   `PATCH /devices/:id`（`enable` / `maintenance` / `revoke`）、`DELETE /devices/:id`、
   `GET /device-leases`、`POST /device-leases/:id/release`、`GET /devices/:id/events`（append-only）。
   读取 scope 为 `tasks:read`、写入为 `admin`；项目主体只能管理本项目设备，`devices.project_id`
-  为空的平台共享池仅平台主体可改。有在途租约时 `revoke` / `DELETE` 返回 409 `DEVICE_HAS_ACTIVE_LEASE`；
+  为空的平台共享池仅平台主体可改。`POST` 按 key 串行登记，锁定原记录后校验原归属；无权管理原归属或目标归属返回 403 `PROJECT_MISMATCH`。设备状态为 `leased` 或有在途租约时，重新登记返回 409 `DEVICE_HAS_ACTIVE_LEASE`。有在途租约时 `revoke` / `DELETE` 同样返回 409；
   有租约历史时 `DELETE` 返回 409 `DEVICE_HAS_LEASE_HISTORY`（只能下架，审计不可删）。
-  **`devices.broker_ref` 是 broker 侧设备句柄（序列号），不是 rig 标识**；一个 Scheduler 只对单一
-  `DEEPSONAR_DEVICE_BROKER_URL` 推送，多 rig 需要按 rig 配置端点（尚未实现）。
+  **`devices.broker_ref` 是 broker 侧设备句柄（序列号），不是 rig 标识**；按 `devices.rig_id` 分组下发。
 - 测试：`ci:unit:device-broker`、`ci:unit:device-lease`、`ci:integration:device-lease`
   （含管理面 `device-management.integration.test.ts`：400 / 403 / 409 与 rig 推送）、
   `ci:smoke:device`（真机 rig，未配置时 skip）。

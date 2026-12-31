@@ -51,6 +51,8 @@ flowchart LR
 | Plane（未实现占位） → Scheduler | 当前没有外部调用、配置、事件 dedup 或回执路径；未来集成须单独定义来源标识、作用域和审计 | 当前不存在集成失败路径；不得把占位描述解释为 as-built 外部边界 |
 | Scheduler → Web/WS | 一次性 ticket、Job/project scope、本地 Evidence 可见性、消息大小和背压 | 不可见时 `visibility=unavailable`；关闭流而不伪造补读 |
 
+设备登记以数据库归属为准，不能以请求中的目标项目替代原归属授权。Broker 的准入快照不能替代实时校验：Scheduler 仅向本项目或共享池的空闲设备发放租约，落库时再次核对设备身份、归属和状态。详见[设备准入与登记](../DEVICE_ACCESS.md#5-分期落地)。
+
 ## Kernel 门禁不等于模型分类（#1002 P0-3）
 
 [Reaper Hub 停止器](../../apps/scheduler/src/domains/job-lifecycle/hub-platform-stop.ts)只使用当前同项目 Canvas、最新唯一活动/未取消 Attempt、完整 stopped objective 及原完成回执/已知修正用量/冻结期限；锁内重核 sandbox/lease 绑定。
