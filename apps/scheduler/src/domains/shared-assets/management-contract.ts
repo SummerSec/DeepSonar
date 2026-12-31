@@ -1,7 +1,7 @@
 import { z } from "zod";
 import {
-  AssetClassificationChanges, assetDomains, assetEvidenceCodes, assetFacets, assetFormats, assetKinds, assetPlatforms,
-  sharedAssetArtifactRoles, SharedAssetDomainTags, sharedAssetLifecycles, sharedAssetListStatuses,
+  AssetClassificationOverride, assetClassificationSources, assetEvidenceCodes, assetFacets, assetFormats, assetKinds, assetPlatforms,
+  sharedAssetArtifactRoles, sharedAssetDirectorySorts, SharedAssetDomainTags, sharedAssetLifecycles, sharedAssetListStatuses,
   sharedAssetRetentionActions, sharedAssetRetentionHoldReasons, sharedAssetUsageObservationStates,
 } from "@deepsonar/shared-types";
 
@@ -12,7 +12,7 @@ const VersionGuard = z.object({
 export const CorrectAssetBody = z.object({
   version_id: z.string().uuid(),
   expected_classification_revision: z.number().int().min(0),
-  classification_changes: AssetClassificationChanges,
+  classification_override: AssetClassificationOverride,
 }).strict();
 export const UpdateAssetBody = VersionGuard.extend({
   content: z.string().optional(),
@@ -31,20 +31,30 @@ export const UpdateAssetBody = VersionGuard.extend({
 const arrayOf = (values: readonly string[]) => ({
   type: "array", items: { type: "string", enum: values }, maxItems: values.length,
 });
-const facets = { domains: arrayOf(assetDomains), kinds: arrayOf(assetKinds), platforms: arrayOf(assetPlatforms) };
+const facets = { kinds: arrayOf(assetKinds), platforms: arrayOf(assetPlatforms) };
 const classification = {
-  type: "object", required: [...assetFacets, "suggestions", "revision", "pending", "corrected"],
-  properties: { ...facets, suggestions: { type: "object", required: assetFacets, properties: facets }, revision: { type: "integer", minimum: 0 }, pending: { type: "boolean" }, corrected: { type: "boolean" } },
-};
-const changes = z.toJSONSchema(AssetClassificationChanges, { target: "openapi-3.0", io: "input" });
-const detail = {
-  type: "object", required: [...classification.required, "rule_revision", "observations", "corrections"],
+  type: "object", required: [...assetFacets, "source", "revision"],
   properties: {
-    ...classification.properties, rule_revision: { type: "integer", minimum: 0 }, corrections: changes,
+    ...facets,
+    source: { type: "string", enum: assetClassificationSources },
+    revision: { type: "integer", minimum: 0 },
+  },
+};
+const overrideSchema = z.toJSONSchema(AssetClassificationOverride, { target: "openapi-3.0", io: "input" });
+const detail = {
+  type: "object", required: [...classification.required, "rule_revision", "observations", "manual_override"],
+  properties: {
+    ...classification.properties,
+    rule_revision: { type: "integer", minimum: 0 },
+    manual_override: overrideSchema,
     observations: {
-      type: "object", required: [...assetFacets, "format", "evidence"],
+      type: "object", required: [...assetFacets, "format", "evidence", "inferred_domain_tags", "inferred_role"],
       properties: {
-        ...facets, format: { type: "string", enum: assetFormats }, evidence: { type: "string", enum: assetEvidenceCodes },
+        ...facets,
+        format: { type: "string", enum: assetFormats },
+        evidence: { type: "string", enum: assetEvidenceCodes },
+        inferred_domain_tags: { type: "array", items: { type: "string" } },
+        inferred_role: { type: "string", enum: sharedAssetArtifactRoles, nullable: true },
       },
     },
   },
@@ -167,41 +177,30 @@ export const assetRetentionSweep = {
   },
 };
 
-export const assetReclassifyResponses = {
-  "200": {
-    type: "object", required: ["scheduled", "dry_run", "scope", "rule_revision", "pending"],
-    properties: {
-      scheduled: { type: "boolean" },
-      dry_run: { type: "boolean" },
-      scope: { type: "string", enum: ["global"] },
-      rule_revision: { type: "integer", minimum: 1 },
-      pending: { type: "integer", minimum: 0 },
-    },
-  },
-};
-
 const optionCounts = { type: "object", additionalProperties: { type: "integer", minimum: 1 } };
 export const assetDirectory = {
-  description: "同一维度重复参数取并集，跨维度、业务标签（label=键=值，仅匹配已授权作用域内 labels_json，不参与内容分类推断）和关键词取交集。未确定与同维度的具体值互斥。先按授权范围筛选，再分页。counts.exact 与 counts.suggested 分别统计分页前的精确命中和仅凭建议命中，两组互斥。counts.pending 统计授权范围内符合关键词、业务标签和未确定条件的待识别文件，忽略具体分类值，不能与匹配数相加。旧规则的观察只保留作记录，补算前停用其建议。counts.domains、counts.kinds 和 counts.platforms 只计确定值，忽略本维度的具体多选，保留其余条件，未列出的选项为零，分项可重叠。match=suggested 至少指定一个具体分类，只返回需要建议才可匹配的文件。",
+  description: "同一维度重复参数取并集，跨维度、来源、生命周期、角色、开放领域标签、业务标签（label=键=值）和关键词取交集。默认按复用热度（成功交付+引用次数）排序，支持 heat/recent/key。counts 返回分页前总数及各分项计数。",
   query: {
     ...facets,
+    origin: { type: "string", enum: ["human", "agent", "system"], description: "按来源筛选。" },
     lifecycle: { type: "string", enum: sharedAssetLifecycles, description: "按工件生命周期筛选（canvas_artifact 或 project_reusable）。" },
     artifact_role: { type: "string", enum: sharedAssetArtifactRoles, description: "按工件角色筛选。" },
     domain_tag: { type: "string", maxLength: 48, description: "按单个开放领域/环境标签筛选（自动转小写）。" },
     source_canvas_id: { type: "string", maxLength: 200, description: "按来源画布 ID 筛选。" },
     status: { type: "string", enum: sharedAssetListStatuses, default: "active", description: "目录状态（默认 active；传 archived 查看已归档资产）。" },
+    sort: { type: "string", enum: sharedAssetDirectorySorts, default: "heat", description: "排序方式：heat（默认，复用热度）、recent（最近更新）、key（路径）。" },
     label: { type: "array", items: { type: "string", maxLength: 261 }, maxItems: 10, description: "业务标签精确筛选（格式 key=value，如 round=1、outcome=confirmed、evidence_kind=poc），与文件内容分类严格分离。" },
-    match: { type: "string", enum: ["suggested"] }, unclassified: { type: "string", enum: assetFacets }, query: { type: "string", maxLength: 120 },
+    query: { type: "string", maxLength: 120 },
     limit: { type: "integer", minimum: 1, maximum: 100 }, offset: { type: "integer", minimum: 0 },
   },
   responses: { "200": { type: "object", required: ["items", "result_revision", "counts", "limit", "offset"], properties: {
     result_revision: {
       type: "string", pattern: "^[0-9a-f]{64}$",
-      description: "当前筛选和匹配组内、分页前的有序版本清单摘要。翻页时只合并同一范围、相同修订的结果。不能用于授权或修改文件。",
+      description: "当前筛选和排序组内、分页前的有序版本清单摘要。翻页时只合并同一范围、相同修订的结果。不能用于授权或修改文件。",
     },
-    counts: { type: "object", required: ["exact", "suggested", "pending", ...assetFacets], properties: {
-      exact: { type: "integer", minimum: 0 }, suggested: { type: "integer", minimum: 0 }, pending: { type: "integer", minimum: 0 },
-      domains: optionCounts, kinds: optionCounts, platforms: optionCounts,
+    counts: { type: "object", required: ["total", ...assetFacets, "roles", "domain_tags"], properties: {
+      total: { type: "integer", minimum: 0 },
+      kinds: optionCounts, platforms: optionCounts, roles: optionCounts, domain_tags: optionCounts,
     } },
     items: { type: "array", items: { type: "object", properties: {
       ...versionFields,
@@ -251,7 +250,7 @@ export const assetUpdate = {
   body: z.toJSONSchema(UpdateAssetBody, { target: "openapi-3.0", io: "input" }), responses: saved,
 };
 export const assetCorrection = {
-  description: writer + "仅核对版本标识与分类修订。每个维度提交完整增减集合，传 null 恢复自动判断，省略保留。",
+  description: writer + "仅核对版本标识与分类修订。提交 classification_override（覆盖 kinds/platforms），传 null 恢复自动判断。",
   body: z.toJSONSchema(CorrectAssetBody, { target: "openapi-3.0", io: "input" }), responses: saved,
 };
 export const assetVersion = {

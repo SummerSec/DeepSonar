@@ -17,16 +17,6 @@ function isCompactRetainedEntry(entry: Record<string, unknown>): boolean {
     && entry.selection_basis.some((basis) => typeof basis === "string" && COMPACT_RETAIN_BASES.has(basis));
 }
 
-function isUnclassifiedEntry(entry: Record<string, unknown>): boolean {
-  const cls = entry.classification && typeof entry.classification === "object" && !Array.isArray(entry.classification)
-    ? entry.classification as Record<string, unknown>
-    : null;
-  if (!cls) return true;
-  const hasFacet = (key: "domains" | "kinds" | "platforms") =>
-    Array.isArray(cls[key]) && (cls[key] as unknown[]).length > 0;
-  return !hasFacet("domains") && !hasFacet("kinds") && !hasFacet("platforms");
-}
-
 function stripHostFields(asset: SharedAssetSelection): SharedAssetSelection {
   const { blob_uri: _blobUri, ...safe } = asset;
   return safe;
@@ -69,8 +59,6 @@ export function buildCompactSnapshotSharedAssets(
 } {
   let initialDeliveryCount = 0;
   let explicitCount = 0;
-  let unclassifiedCount = 0;
-  let unclassifiedAgentCount = 0;
   const compactAssets: SharedAssetSelection[] = [];
 
   for (const asset of assets) {
@@ -81,10 +69,6 @@ export function buildCompactSnapshotSharedAssets(
       explicitCount += 1;
       compactAssets.push(stripHostFields(asset));
     }
-    if (isUnclassifiedEntry(record)) {
-      unclassifiedCount += 1;
-      if (asset.origin === "agent") unclassifiedAgentCount += 1;
-    }
   }
 
   return {
@@ -94,8 +78,6 @@ export function buildCompactSnapshotSharedAssets(
       total_count: assets.length,
       initial_delivery_count: initialDeliveryCount,
       explicit_count: explicitCount,
-      unclassified_count: unclassifiedCount,
-      unclassified_agent_count: unclassifiedAgentCount,
     },
   };
 }

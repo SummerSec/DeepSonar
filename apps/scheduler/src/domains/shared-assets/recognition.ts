@@ -4,7 +4,7 @@ import type { AssetObservations } from "@deepsonar/shared-types";
 import { ruleModule, unknownAsset } from "./recognition-rules.js";
 
 export { unknownAsset };
-export const ASSET_RULE_REVISION = 11;
+export const ASSET_RULE_REVISION = 12;
 export const ASSET_INSPECTION_MAX_BYTES = 256 * 1024;
 // 超出 256 KiB 的文件只向解析线程传递前 256 KiB 头部做有界采样；超过 32 MiB 的大文件保持超限语义。
 export const ASSET_HEAD_SAMPLE_MAX_FILE_BYTES = 32 * 1024 * 1024;

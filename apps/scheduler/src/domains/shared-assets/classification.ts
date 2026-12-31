@@ -1,7 +1,10 @@
 import { type ISql } from "postgres";
 import {
-  assetFacets, type AssetClassificationChanges, type AssetClassificationDetail,
-  type AssetCorrections, type AssetObservations, type AssetSelections,
+  type AssetClassificationDetail,
+  type AssetClassificationOverride,
+  type AssetClassificationSource,
+  type AssetObservations,
+  type AssetSelections,
 } from "@deepsonar/shared-types";
 import { ASSET_RULE_REVISION, unknownAsset } from "./recognition.js";
 
@@ -17,75 +20,117 @@ export class AssetConflict extends Error {
 export type ClassificationUpdate = {
   version_id: string;
   expected_classification_revision: number;
-  classification_changes: AssetClassificationChanges;
+  classification_override: AssetClassificationOverride;
 };
 
-// 当前规则均未通过独立质量验收。自动值只进入建议，人工添加值才进入精确结果。
+function normalizeOverride(raw: unknown): AssetClassificationOverride {
+  if (raw === undefined || raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as { kinds?: unknown; platforms?: unknown };
+  const out: NonNullable<AssetClassificationOverride> = {};
+  if (Array.isArray(record.kinds)) out.kinds = [...new Set(record.kinds)] as NonNullable<AssetClassificationOverride>["kinds"];
+  if (Array.isArray(record.platforms)) out.platforms = [...new Set(record.platforms)] as NonNullable<AssetClassificationOverride>["platforms"];
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * 单轨自动生效、人工优先（#2015）：
+ * - 自动识别结果直接生效（source = 'auto'）；
+ * - 人工显式覆盖的维度优先于自动值（source = 'manual'），未覆盖维度沿用自动识别结果。
+ */
 export function effectiveSelection(
-  observed: AssetObservations, corrections: AssetCorrections, rule = ASSET_RULE_REVISION,
-): AssetSelections & {
-  suggestions: AssetSelections;
-} {
-  const suggest = <T extends string>(values: T[], delta?: { add: T[]; remove: T[] }) =>
-    rule < ASSET_RULE_REVISION ? [] : values.filter((v) => !delta?.remove.includes(v) && !delta?.add.includes(v));
+  observed: AssetObservations,
+  manualOverride: AssetClassificationOverride = null,
+): AssetSelections & { source: AssetClassificationSource } {
+  if (manualOverride === null) {
+    return {
+      kinds: [...observed.kinds].sort(),
+      platforms: [...observed.platforms].sort(),
+      source: "auto",
+    };
+  }
   return {
-    domains: [...(corrections.domains?.add ?? [])].sort(),
-    kinds: [...(corrections.kinds?.add ?? [])].sort(),
-    platforms: [...(corrections.platforms?.add ?? [])].sort(),
-    suggestions: {
-      domains: suggest(observed.domains, corrections.domains),
-      kinds: suggest(observed.kinds, corrections.kinds),
-      platforms: suggest(observed.platforms, corrections.platforms),
-    },
+    kinds: [...(manualOverride.kinds ?? observed.kinds)].sort(),
+    platforms: [...(manualOverride.platforms ?? observed.platforms)].sort(),
+    source: "manual",
+  };
+}
+
+export function normalizeObservations(raw: unknown): AssetObservations {
+  const base = unknownAsset();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return base;
+  const record = raw as Partial<AssetObservations>;
+  return {
+    format: record.format ?? base.format,
+    evidence: record.evidence ?? base.evidence,
+    kinds: Array.isArray(record.kinds) ? record.kinds : [],
+    platforms: Array.isArray(record.platforms) ? record.platforms : [],
+    inferred_domain_tags: Array.isArray(record.inferred_domain_tags) ? record.inferred_domain_tags : [],
+    inferred_role: record.inferred_role ?? null,
   };
 }
 
 export function classificationDetail(row: Record<string, unknown> | undefined): AssetClassificationDetail {
-  const observations = (row?.observations_json ?? unknownAsset()) as AssetObservations;
-  const corrections = (row?.corrections_json ?? {}) as AssetCorrections;
+  const observations = normalizeObservations(row?.observations_json);
+  const manualOverride = normalizeOverride(row?.manual_override_json);
   const rule = Number(row?.rule_revision ?? 0);
+  const effective = effectiveSelection(observations, manualOverride);
+  const source: AssetClassificationSource =
+    row?.source === "manual" || manualOverride !== null ? "manual" : "auto";
   return {
-    ...effectiveSelection(observations, corrections, rule),
-    revision: Number(row?.revision ?? 0), pending: rule < ASSET_RULE_REVISION,
-    corrected: Object.keys(corrections).length > 0, rule_revision: rule, observations, corrections,
+    kinds: effective.kinds,
+    platforms: effective.platforms,
+    source,
+    revision: Number(row?.revision ?? 0),
+    rule_revision: rule,
+    observations,
+    manual_override: manualOverride,
   };
 }
 
-export async function readClassification(tx: ISql, versionId: string) {
+export async function readClassification(tx: ISql, versionId: string): Promise<AssetClassificationDetail> {
   const [row] = await tx`SELECT * FROM shared_asset_version_classifications WHERE version_id=${versionId}`;
   return classificationDetail(row);
 }
 
-// 三条写入路径都持有逻辑资产行锁。按修订再做条件写，防止晚到的旧计算覆盖人工更正。
+// 写入路径持有逻辑资产行锁，按 revision 做乐观并发控制，防止晚到的自动写入覆盖人工值。
 export async function saveClassification(
-  tx: ISql, versionId: string, change: { observed: AssetObservations | undefined } | ClassificationUpdate,
+  tx: ISql,
+  versionId: string,
+  change: { observed: AssetObservations } | ClassificationUpdate,
   current: AssetClassificationDetail,
-) {
-  const corrections = { ...current.corrections };
-  if ("classification_changes" in change) {
+): Promise<AssetClassificationDetail> {
+  let manualOverride: AssetClassificationOverride = current.manual_override;
+  let observations = current.observations;
+  let rule = current.rule_revision;
+
+  if ("classification_override" in change) {
     if (change.version_id !== versionId || change.expected_classification_revision !== current.revision) {
       throw new AssetConflict("asset_classification_conflict", { classification_revision: current.revision });
     }
-    for (const facet of assetFacets) {
-      const value = change.classification_changes[facet];
-      if (value === undefined) continue;
-      if (!value || (!value.add.length && !value.remove.length)) delete corrections[facet];
-      else Object.assign(corrections, { [facet]: value });
-    }
-  } else if (!current.pending) return current;
-  // 新版暂时无法识别时也写入待补算记录，保留规则修订 0，后续更正有明确的并发基线。
-  const observed = "observed" in change ? change.observed : undefined;
-  const observations = observed ?? current.observations;
-  const rule = observed ? ASSET_RULE_REVISION : current.rule_revision;
-  const effective = effectiveSelection(observations, corrections, rule);
+    manualOverride = change.classification_override;
+  } else {
+    observations = change.observed;
+    rule = ASSET_RULE_REVISION;
+  }
+
+  const effective = effectiveSelection(observations, manualOverride);
   const [saved] = await tx`
     INSERT INTO shared_asset_version_classifications
-      (version_id,rule_revision,revision,observations_json,corrections_json,effective_json)
-    VALUES (${versionId},${rule},${current.revision + 1},${tx.json(observations)},${tx.json(corrections)},${tx.json(effective)})
-    ON CONFLICT (version_id) DO UPDATE SET rule_revision=excluded.rule_revision, revision=excluded.revision,
-      observations_json=excluded.observations_json, corrections_json=excluded.corrections_json,
-      effective_json=excluded.effective_json, updated_at=now()
-    WHERE shared_asset_version_classifications.revision=${current.revision}
+      (version_id, rule_revision, revision, source, observations_json, manual_override_json, effective_json)
+    VALUES (
+      ${versionId}, ${rule}, ${current.revision + 1}, ${effective.source},
+      ${tx.json(observations)}, ${manualOverride === null ? null : tx.json(manualOverride)},
+      ${tx.json({ kinds: effective.kinds, platforms: effective.platforms })}
+    )
+    ON CONFLICT (version_id) DO UPDATE SET
+      rule_revision = excluded.rule_revision,
+      revision = excluded.revision,
+      source = excluded.source,
+      observations_json = excluded.observations_json,
+      manual_override_json = excluded.manual_override_json,
+      effective_json = excluded.effective_json,
+      updated_at = now()
+    WHERE shared_asset_version_classifications.revision = ${current.revision}
     RETURNING *`;
   if (!saved) {
     const latest = await readClassification(tx, versionId);

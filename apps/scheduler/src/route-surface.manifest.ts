@@ -291,7 +291,6 @@ POST /platform/claims/pause
 POST /platform/claims/resume
 POST /platform/exports
 POST /platform/shared-assets
-POST /platform/shared-assets/reclassify
 POST /projects
 POST /projects/:id/archive
 POST /projects/:id/canvases/:canvasId/workspace-snapshots
@@ -619,7 +618,6 @@ POST /platform/claims/pause
 POST /platform/claims/resume
 POST /platform/exports
 POST /platform/shared-assets
-POST /platform/shared-assets/reclassify
 POST /projects
 POST /projects/{id}/archive
 POST /projects/{id}/canvases/{canvasId}/workspace-snapshots
