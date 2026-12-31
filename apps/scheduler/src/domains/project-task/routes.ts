@@ -945,7 +945,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     }
     if (result.reason === "target_authorization_blocked") {
       return reply.code(409).send({
-        error: "鐩爣鎺堟潈 authority 鏈‘璁ゅ綋鍓嶄换鍔℃潯浠讹紱Canvas 鏈洿鏂?",
+        error: "目标授权 authority 未确认当前任务条件；Canvas 未更新",
         error_code: "task_contract_blocked",
         task_contract_blockers: result.blockers,
       });
