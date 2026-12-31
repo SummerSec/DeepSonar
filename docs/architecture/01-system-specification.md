@@ -766,7 +766,7 @@ OCI 扫描创建与凭据删除共用凭据行锁；导入事务内重验 active
 
 - **规范要求**：Hub 选择 Provider/model 必须来自当前 Job 可见、active 且 CLI 兼容的 catalog；Provider 健康、模型目录和 alias policy 必须在快照解析时校验，不兼容或未知值必须 fail closed。
 - **决策来源**：凭据、模型、CLI 和镜像是组合约束，不能由 prompt 绕过目录。
-- **凭据编辑（#2059）**：保存时提交选定的作用域。改名、调并发或切换作用域不得解除 CLI 绑定、丢失原生配置或改变未结束任务的网关绑定指纹。草稿预览不得使用已存密钥或改写凭据健康状态和模型目录。
+- **凭据编辑（#2059、#2163）**：保存时提交选定的作用域。改名、调并发或切换作用域不得解除 CLI 绑定、丢失原生配置或改变未结束任务的网关绑定指纹。简单表单只编辑唯一可确定的原生路由，地址和请求头必须属于同一路由。服务端拒绝写入冲突地址或无效的顶层请求头。草稿预览不得使用已存密钥或改写凭据健康状态和模型目录。
 - **凭据迁移（#2058）**：统一网关凭据必须有有效地址，不绑定单一 CLI。变更协议或 CLI 绑定前必须排空引用该凭据的未结束 Job，不得改写已创建 Job 的快照。见[迁移与引用保护](09-interface-specs.md#项目凭据引用保护914-切片)。
 - **实现状态**：as-built；model catalog 默认不允许未知 alias passthrough。#757 的 readiness 与 Job 共用凭据先行解析：Provider/model/项目授权先筛候选，唯一账号决定 CLI，Hub 显式 CLI 保持硬约束；跨 CLI 多候选以项目/全局显式偏好消歧，种子 NULL 不构成偏好。白名单读取不自动种 ID，显式不可用引用要求管理员修复，不扩大授权。#914 的引用保护切片在设置事务内重验所有保留/新增凭据，并与 DELETE 共用凭据行锁；项目 impact 按 actor scope 过滤，删除独立检查全局引用，拒绝时不自动修复白名单。此处为 #925 服务端切片；#929 已交付默认账号显式选择与修复导航，详见[接口规格](09-interface-specs.md#项目凭据引用保护914-切片)。
 - **代码入口**：[Provider adapter](../../apps/scheduler/src/domains/provider-adapter/catalog.ts)、[model admission](../../apps/scheduler/src/domains/provider-adapter/model-catalog-admit.ts)、[resolve credential](../../apps/scheduler/src/domains/provider-adapter/resolve-credential.ts)、[限制发现](../../apps/scheduler/src/domains/provider-adapter/model-discovery.ts)、[预算冻结](../../apps/scheduler/src/domains/provider-adapter/model-budget.ts)。
