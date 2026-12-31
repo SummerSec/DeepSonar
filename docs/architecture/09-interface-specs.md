@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-30
+> 同步日期：2026-12-31
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -264,7 +264,7 @@ Finding 记录保持不可变历史真相：重复仅体现在查询与计数口
 | `GET /projects/:id/findings/summary` | `findings:read` | 除记录数外返回 `distinct_by_fingerprint` / `distinct_by_cluster`（未分组按记录计）；`duplicate` 在 disposition 桶单列，不与 `refuted` / `inconclusive` 混算 |
 | `POST /projects/:id/finding-research/recluster` | `findings:write` | 项目级显式重聚类（#1725）；请求体 `{dry_run?, include_singletons?}`，缺省 `dry_run=true` 只读预览归组变化与簇内 `verify_status`/`disposition`/`severity` 冲突；显式 `dry_run=false` 在项目 advisory lock 内幂等重算 `finding_research*` 并写审计，对含相反结论（`has_opposing_verdict`）的冲突簇跳过归属改写以保留成员独立可见性，绝不修改 `findings` 表；配套离线运维脚本 `pnpm finding-research:recluster` |
 
-数据库以复合外键 `(project_id, duplicate_of) → findings(project_id, id)`、成对约束 `duplicate ⟺ duplicate_of NOT NULL` 及防自指向 CHECK 兜底。Agent 控制面 `graph_query(kind="findings")` 同步支持可选 `scope="project"` 与 `query`/`location` 做项目内有界只读查重摘要（仍由当前 Job 绑定 `project_id`，禁止传 `project_id`/`canvas_id`，不含全文 `summary`，跨画布不进 `referable_ids`，`verify` 盲审拒绝），`emit_finding` 成功接受后返回非阻断 `duplicate_candidates` 提示（不因启发式命中硬阻断合法提交）。
+数据库以复合外键 `(project_id, duplicate_of) → findings(project_id, id)`、成对约束 `duplicate ⟺ duplicate_of NOT NULL` 及防自指向 CHECK 兜底。Agent 控制面 `graph_query(kind="findings")` 同步支持可选 `scope="project"` 与 `query`/`location` 做项目内有界只读查重摘要（仍由当前 Job 绑定 `project_id`，禁止传 `project_id`/`canvas_id`，不含全文 `summary`，跨画布不进 `referable_ids`，盲审任务拒绝项目级查询），`emit_finding` 成功接受后返回非阻断 `duplicate_candidates` 提示（不因启发式命中硬阻断合法提交）。
 
 ### Finding 评论的停止目标拒绝（#1002）
 
@@ -470,7 +470,9 @@ Control `graph_query` 支持分页只读 `plan_gap`，`submit_hub_decision` / `r
 
 `graph_query(kind=delta, since_revision)`（#1580）为 Job-scoped 增量新息只读入口：在单个 `REPEATABLE READ READ ONLY` 事务快照内读取 `canvases.change_revision`、`canvas_changes`（含 `applyHumanDisposition` 写入的 `meta(kind="finding_disposition")` 处置变更及时间兜底）与同一快照的 `hub_decision_revision`，不再触发全量 `loadCanvas`；按 `revision` 原子递增顺序分页交付，返回 `delivered_revision` / `has_more` / `next_cursor` / `resync_required`，严格禁止在截断或响应超字节被拒时推进至 `upper_revision` 跳过未交付记录。未完整交付的增量页（`has_more=true` 或 `resync_required=true`）严禁返回 `hub_decision_revision` 且绝不回退到快照外二次读取，仅在读完末页（`has_more=false && resync_required=false`）时发放同快照 `hub_decision_revision` 供 Hub 提交决策。同时遵守 `GraphScope` 盲审隔离（`verify` scope 隐藏 maker 标题、摘要与严重度，所有 scope 排除内部 `job` 节点与敏感键）及字节预算；水位越界返回可修正 `graph_query_cursor_gap` 指引先经 `overview`/`index` 重同步。`overview` 与初始图快照附带 `canvas_revision` 供后续增量续读。
 
-`graph_query(kind=finding_detail, scope="project", finding_id)`（#2017）为 Job-scoped 单条跨画布 Finding 有界结构化详情只读入口：强制绑定当前 Job 所属 `project_id`（`.strict()` 拒绝外部 `project_id` / `canvas_id`），在 `verify` 盲审作用域直接返回 422 拒绝，对齐 `task-compose` 字段白名单（优先读取经路径与 SHA-256 校验的最新成功报告 Markdown，失败回退 `findings.summary` 并按 `GRAPH_QUERY_LIMITS.findingDetailChars` 截断），剥离 7 类凭据键，不暴露 `raw_json`，不写入 `referable_ids`，计入既有次数与字节预算。
+`graph_query` 的项目级 `findings` 和 `finding_detail` 与 `list_coverage_frontier` 共用 `isBlindCoverageScope`（#2055）。作业类型为 `verify_finding` / `verify`、图作用域为 `verify`、角色为 `verify` / `review` 或冻结隔离模式为 `independent_review` 时，在读取项目数据前返回 `422 invalid_payload`（`path=scope`）。当前画布的 `findings` 仍按原作用域投影。
+
+`graph_query(kind=finding_detail, scope="project", finding_id)`（#2017）为 Job-scoped 单条跨画布 Finding 有界结构化详情只读入口：强制绑定当前 Job 所属 `project_id`（`.strict()` 拒绝外部 `project_id` / `canvas_id`），对齐 `task-compose` 字段白名单（优先读取经路径与 SHA-256 校验的最新成功报告 Markdown，失败回退 `findings.summary` 并按 `GRAPH_QUERY_LIMITS.findingDetailChars` 截断），剥离 7 类凭据键，不暴露 `raw_json`，不写入 `referable_ids`，计入既有次数与字节预算。
 
 #### 成果候选入口（#767）
 
