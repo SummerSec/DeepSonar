@@ -1,5 +1,58 @@
 ## [Unreleased]
 
+## [0.11.3] - 2026-12-31
+
+### 新增
+
+- **项目数据模块重构总览落地（#2012 / #2013 / #2014 / #2015 / #2016，Schema 117 / 119 / 120）**：
+  - **外置冻结目录去重与画布工件分层（#2013 / #2024，Schema 117）**：新增内容寻址表 `shared_asset_frozen_catalogs` 消除任务快照膨胀；为 `shared_assets` 引入 `lifecycle`（`project_reusable` / `canvas_artifact`）、`source_canvas_id`、`artifact_role` 与 `domain_tags_json`，支持 Agent 画布内默认隔离发布与 `POST /shared-assets/:id/promote` 提升为项目复用工件，并补齐跨实例冻结目录迁移与缺失 fail-closed（`503` / `unavailable`）语义。
+  - **两阶段自动清理、安全孤儿 Blob GC 与 CAS 卷回收（#2014 / #2130，Schema 119）**：解耦 Stage 1 逻辑归档（默认 90 天滑动窗口，历史报告引用与附件不再永久阻断，2026-12-31 核对）与 Stage 2 归档物理清理（默认 30 天宽限且零引用，2026-12-31 核对），新增短周期 `canvas_artifact` 清理（默认 7 天及画布清空即时清理，2026-12-31 核对）；新增全库 8 类引用根 fail-closed 孤儿 Blob GC 与 per-sha256 事务咨询锁 `lockSharedAssetBlob`；默认接线 `#1797` CAS 卷回收与定时 GC；Web 端补齐活跃/归档视图切换、一键恢复与三字段清理策略配置。
+  - **单轨自动分类、复用热度软排序与目录树视图（#2015 / #2140，Schema 120）**：收敛 `shared_asset_version_classifications` 为单轨自动生效（`kinds` / `platforms`、`source: auto/manual`）与 `manual_override_json` 人工覆盖，退役封闭 6 领域、`suggestions`/`pending` 双轨、`classification-backfill.ts` 与 `POST /platform/shared-assets/reclassify`；`list_shared_assets` 升级为 `phase-b.selection-policy/v2` 六层任务上下文与复用热度软排序；Web 端提供列表/目录树双视图、复用热度默认排序、上传角色与开放领域标签选择，并修复 `serveAsset` 响应完成后立即释放读取名额以消除审计延迟误报 `503 asset_read_busy`。
+  - **项目级工作区快照接口与三视图工作台（#2016 / #2028）**：新增 `GET /projects/:id/workspace-snapshots` 项目级分页接口，将「项目数据」页重组为复用工件、工作区快照与项目覆盖面三视图工作台（保持 8 个一级页签不变）。
+- **统一风险展示口径、次级视图与报告三主章节（#2011 阶段 1 / #2020，Schema 116）**：统一风险严重度与关注焦点展示口径，提供次级视图切换，将报告正文收敛为已确认 / 未证实 / 待人工确认三主章节并将低于门槛原语及已驳回/归档/误报折叠至文末附录；同步更新 `report` 系统角色描述与提示词基线。
+- **跨画布单条详情查询与 `goal_dispatcher` 受控 `compose` 串链闭环（#2017 / #2026）**：补齐跨画布单条 Finding 详情只读查询能力；在目标驱动摘要中透出 `composable_primitive_groups`，支持 `goal_dispatcher` 按 2..8 条去重 `seed_finding_ids` 提案受控 `kind="compose"` 串链任务（单次唤醒上限 1 个，2026-12-31 核对）。
+- **发现清单默认收敛核心列与工作台信息密度精简（#2003 / #2007 / #2009）**：发现清单表格默认隐藏「来源」与「位置」列仅展示核心 4 列（2026-12-31 核对），任务工作台折叠目标驱动评估详情并收纳任务卡操作。
+
+### 变更
+
+- **同步 `v0.11.2` 发布后的镜像摘要清单（#1993，`1fb199abe`）**：更新 `deploy/runtime-image-registry.json` 与平台镜像摘要。
+- **OpenSandbox 上游组件成组同步升级至 `release-1.3.2` 与双架构验收（#1693 / #2005 / #2021）**：按统一官方 BOM 成组同步升级 SDK、Server、`execd` 与 `deepsonar-egress` 基底，移除 `#1645` 过渡基线，并补充 `amd64`/`arm64` 双架构升级回退及双栈/纯 IPv4 沙箱 CI 验收。
+- **消除技能观测 `jobs.agent_snapshot_json` 全表 TOAST 解压（#2010，Schema 115）**：新增 `deepsonar_job_skill_observability_meta` 轻量提取函数与索引路径，避免聚合查询解压大对象，并默认仅查询最新可信镜像版本。
+- **扩充 Web UI 解释文案静态门禁并修正增量基准（#2025 / #2027）**：清理历史页面冗余防御性文案，扩充 `ui-copy-guard` 守卫规则，并按 `git merge-base` 计算增量检查起点以消除跨分支误报。
+
+### 修复
+
+- **Podman 4.9.4 运行时兼容与部署脚本加固（#1994 / #1998 / #2047 / #2048 / #2129）**：修复 `image-admission` 探针清理不支持 `--filter status=dead` 报错与已退出沙箱 `kill` 409 冲突导致删除泄漏；部署脚本拒绝超时备份、修正 `buildx` 回退与 Podman 目标识别。
+- **Chrome 运行时出网校验与 `/gateway/_allowance` 稳定性修复（#1996 / #1999 / #1997 / #2001）**：将 Chrome 运行时 egress 校验失败转为可修正 `422 ControlInputError`；优化 `/gateway/_allowance` 耗时观测、事务拆分与超时重试。
+- **态势统计口径与目标驱动安全边界加固（#1995 / #2000 / #2004 / #2006 / #2040 / #2139）**：对齐 Dashboard 高危与待人工口径并将开放处置判断下沉至 `shared-types`；为发现摘要补充多维口径并加固 `goal_achieved` 确定性校验（`achievement_basis`）；限制阻塞画布自愈替换并强制同事务审计。
+- **流量审计写入稳定性与 Reaper 补结修复（#2018 / #2023 / #2019 / #2022）**：清洗 PostgreSQL 写入 NUL 字节、分类 ingest 错误并支持 `http_500` 批次二分；周期 Reaper 补结增加 90s 宽限期（2026-12-31 核对）并聚合告警横幅。
+- **调度器锁死、事件去重、沙箱熔断与凭据/盲审/知识安全修复（#2029 / #2030 / #2032 / #2034 / #2037 / #2046 / #2050 / #2055 / #2057 / #2058 / #2131–#2141）**：
+  - 将画布行锁收敛降级为 `FOR NO KEY UPDATE` 消除 `40P01` 死锁（#2029）；
+  - `event_dedup` 主键改为 `(job_id, event_id)` 按 Job 隔离事件去重与回执查询，避免跨 Job 丢事件（#2030 / #2135，Schema 118）；
+  - 恢复 OpenSandbox 上传熔断半开探测并回收超时会话（#2032 / #2138），缺少宿主回执时保留未决沙箱创建记录（#2050 / #2131）；
+  - 恢复终端审计操作者并回收建连中断会话（#2037 / #2132），统一 `device-broker` 设备准入、清空后拒发租约并跳过忙碌设备（#2034 / #2141）；
+  - 拦截盲审任务跨画布查询项目 Finding（#2055 / #2133），恢复人工处置历史并统一过滤 Finding 人工证据（#2057 / #2137）；
+  - 迁移统一网关时清除旧 CLI 绑定并保护未结束任务快照（#2058 / #2134），修复项目知识人类修订丢失来源与版本子路由授权不一致（#2046 / #2136）。
+
+### 升级注意事项
+
+- **数据库基线由 `v0.11.2`（Schema `114`）升至 `v0.11.3`（Schema `120`，2026-12-31 核对，常量见 `apps/scheduler/src/schema-version.ts`）**：
+  - `115`（`#2010`）：新增 `deepsonar_job_skill_observability_meta` 提取函数与轻量技能观测路径，消除 `agent_snapshot_json` 全表 TOAST 解压。
+  - `116`（`#2011` / `#2020`）：更新 `report` 系统角色描述与提示词基线以匹配报告三主章节与附录折叠。
+  - `117`（`#2013` / `#2024`）：`shared_assets` 新增 `lifecycle` / `source_canvas_id` / `artifact_role` / `domain_tags_json`，新增内容寻址外置冻结目录表 `shared_asset_frozen_catalogs`。
+  - `118`（`#2030` / `#2135`）：`event_dedup` 主键改为 `(job_id, event_id)`。
+  - `119`（`#2014` / `#2130`）：`shared_asset_project_policies` 新增 `canvas_artifact_retention_days` 与 `archived_purge_days`，新增归档清理部分索引 `shared_assets_archived_purge_idx`。
+  - `120`（`#2015` / `#2140`）：`shared_asset_version_classifications` 收敛为单轨自动分类与 `manual_override_json` 覆盖列（移除 `corrections_json`），退役 `POST /platform/shared-assets/reclassify` 与后台补算。
+  - 非空旧库无启动期自动增量迁移，升级前必须先备份并验证可还原，执行 `pnpm db:rebuild -- --plan` 核对计划后，通过受控维护升级路径（`deploy.sh` / `deploy.ps1` `upgrade check` 与 `upgrade apply`）重建候选库。
+- **内置角色提示词复审**：`v0.11.2..HEAD` 期间，`#2004`/`#2006` 与 `#2017`/`#2026` 已同步更新 `goal_dispatcher`（`goal_achieved` `achievement_basis` 硬校验与 `compose` 受控串链），`#2011`/`#2020` 已更新 `report`（三主章节与附录折叠），`#2013`/`#2024` 已更新 `explore`/`analyze`/`test`/`code`/`audit`（`list_shared_assets` 筛选、`publish_shared_asset` 生命周期与 `publish_workspace_snapshot`）；经发版前逐项核对，全部 10 个内置角色提示词无已退役字段（`reclassify`/`backfill`/`unclassified`/`domains` 等）残留，其余角色无新增控制面工具或硬门变动，无需额外修改。
+- **工程验证范围、未实测边界与开放 Issue 声明**：`v0.11.2..31debcc23` 期间合入的 33 个提交（含 `#1993`、`#1998`–`#2010`、`#2020`–`#2029`、`#2129`–`#2141`）均已通过各自 PR 在 GitHub Actions 的隔离工程门禁。**生产宿主机实机部署、真实非空生产库从 `v0.11.2` 或更早版本升至 `v0.11.3` 的受控演练、生产 `BLOB_STORE=s3` 与多节点 Kubernetes 只读多挂、单轨分类独立人工留出集质量与真实模型闭环收益均未实测，保持 `unknown`**。仓库当前共有 85 个开放 Issue（2026-12-31 核对，含历史延续项 `#1693` 与代码审计批次 `#2031`–`#2127`，其中 `#2089`、`#2108` 分别跟踪下方延续已知问题）。
+- **运行时镜像与平台镜像摘要口径**：首次安装、升级与核对同版本不可变平台镜像及运行时镜像 digest 时，必须以本版 GitHub Release 附件 `runtime-image-registry.json`（含 `platform` 段）为准，勿以 tag 快照内的 `deploy/.env.example` 替代。
+
+### 已知问题
+
+- **延续 `v0.10.8` / `v0.11.2` — 群聊表单改作普通消息时可能丢失草稿或恢复已清空备注（#1912，现由 #2089 跟踪）**：本版未修改 `apps/web/src/task-workbench/TaskGroupChat.tsx`，现状与 `#1912` 复测记录一致。详见 [#1912 组件复测记录](https://github.com/SummerSec/DeepSonar/pull/1912#issuecomment-8125505774)。
+- **延续 `v0.10.8` / `v0.11.2` — 同机多实例下 Trivy 缓存卷同名且扫描容器清理未按实例隔离（#1907，现由 #2108 跟踪）**：本版 `#1994` / `#1998` 仅将 `cleanupAdmissionProbes` 改为单次 `docker ps -a` 状态筛选以兼容 Podman 4.9.4，未修改 `deepsonar_trivy_cache` 同名卷或按实例隔离清理逻辑，现状不变。详见 [#1907 合入后复核](https://github.com/SummerSec/DeepSonar/pull/1907#issuecomment-8120686804)。
+
 ## [0.11.2] - 2026-12-29
 
 ### 新增
@@ -3131,3 +3184,4 @@
 [0.11.0]: https://github.com/SummerSec/DeepSonar/compare/v0.10.8...v0.11.0
 [0.11.1]: https://github.com/SummerSec/DeepSonar/compare/v0.11.0...v0.11.1
 [0.11.2]: https://github.com/SummerSec/DeepSonar/compare/v0.11.1...v0.11.2
+[0.11.3]: https://github.com/SummerSec/DeepSonar/compare/v0.11.2...v0.11.3
