@@ -30,7 +30,11 @@ function createTaggedSqlMock(
 ) {
   const queries: CapturedQuery[] = [];
   const fn = (strings: TemplateStringsArray, ...values: unknown[]) => {
-    const text = strings.join("?").replace(/\s+/g, " ").trim();
+    const text = strings.reduce((sql, part, i) => {
+      const value = values[i - 1];
+      const fragment = value && typeof value === "object" && "__fragment" in value ? value.__fragment : "?";
+      return `${sql}${fragment}${part}`;
+    }).replace(/\s+/g, " ").trim();
     // 兼容嵌套 SQL 片段（例如 `tx\`id > ${cursor}::uuid\``），直接同步返回占位对象。
     if (!/^(?:SELECT|INSERT|UPDATE|DELETE|SET)\b/i.test(text)) {
       return { __fragment: text, values };
@@ -47,7 +51,7 @@ test("空闲刷新周期与批处理上限常量符合 7 天止血与 500 行清
   assert.equal(RELATION_PRUNE_BATCH_LIMIT, 500);
 });
 
-test("scanRelationProjects 仅在 finding 与活跃 relation_sources 计数偏离时唤醒 succeeded 项目", async () => {
+test("scanRelationProjects 按同项目 Job 和画布筛选，不因 Artifact 缺失漏算强关系来源", async () => {
   const projectA = "11111111-1111-4111-8111-111111111111";
   const projectB = "22222222-2222-4222-8222-222222222222";
   const { sql: tx, queries } = createTaggedSqlMock((text) => {
@@ -71,7 +75,8 @@ test("scanRelationProjects 仅在 finding 与活跃 relation_sources 计数偏�
     const update = wakeUpdates[idx]!;
     assert.equal(update.values[0], projectId);
     assert.match(update.text, /w\.status = 'succeeded'/);
-    assert.match(update.text, /SELECT count\(\*\) FROM findings f WHERE f\.project_id = w\.project_id/);
+    assert.match(update.text, /SELECT count\(\*\) FROM findings f JOIN jobs j .* JOIN canvases c .* WHERE f\.project_id = w\.project_id/);
+    assert.doesNotMatch(update.text, /JOIN artifacts/);
     assert.match(
       update.text,
       /IS DISTINCT FROM \(SELECT count\(\*\) FROM project_finding_relation_sources s WHERE s\.project_id = w\.project_id AND s\.generation = w\.active_generation\)/,
@@ -105,7 +110,7 @@ test("scanRelationProjects 满批扫描时推进游标到最后一个项目 ID",
   assert.equal(cursorUpdate.values[0], fullBatch.at(-1)?.id);
 });
 
-test("scanFeatureProjects 同步按 finding 与活跃 features 计数偏离唤醒 succeeded 项目", async () => {
+test("scanFeatureProjects 只比较可读取 Artifact 的特征来源与活跃代特征行数", async () => {
   const projectId = "33333333-3333-4333-8333-333333333333";
   const { sql: tx, queries } = createTaggedSqlMock((text) => {
     if (text.startsWith("SELECT cursor_id FROM project_finding_feature_scan")) {
@@ -126,7 +131,8 @@ test("scanFeatureProjects 同步按 finding 与活跃 features 计数偏离唤�
   assert.ok(wakeUpdate);
   assert.equal(wakeUpdate.values[0], projectId);
   assert.match(wakeUpdate.text, /w\.status = 'succeeded'/);
-  assert.match(wakeUpdate.text, /SELECT count\(\*\) FROM findings f WHERE f\.project_id = w\.project_id/);
+  assert.match(wakeUpdate.text, /SELECT count\(\*\) FROM findings f JOIN jobs j .* JOIN canvases c .* LEFT JOIN artifacts a /);
+  assert.match(wakeUpdate.text, /WHERE \(f\.artifact_id IS NULL OR a\.id IS NOT NULL\) AND f\.project_id = w\.project_id/);
   assert.match(
     wakeUpdate.text,
     /IS DISTINCT FROM \(SELECT count\(\*\) FROM project_finding_features p WHERE p\.project_id = w\.project_id AND p\.generation = w\.active_generation\)/,
