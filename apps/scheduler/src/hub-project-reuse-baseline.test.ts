@@ -23,9 +23,18 @@ const HUB_TOOLS = [
   "mark_job_done",
 ];
 
-function makeCatalog(entries: Array<{ kind: "memory" | "skill"; title: string }>) {
+function makeCatalog(visible: Array<{ kind: "memory" | "skill"; title: string }>) {
+  const entries = visible.map(entry => ({ ...entry, prompt_visible: true }));
   return { entries, hash: sha256(canonical(entries)) };
 }
+
+test("#2046 Hub 不统计受限条目和没有可见性标记的历史条目", () => {
+  const entries = [{ kind: "memory", prompt_visible: false }, { kind: "skill" }];
+  const counts = extractFrozenHubReuseCounts({ project_knowledge_catalog: { entries, hash: sha256(canonical(entries)) } },
+    [...HUB_TOOLS, "search_skills"], PROJECT_ID);
+  assert.equal(counts.projectMemoryCount, 0);
+  assert.equal(counts.projectSkillCount, 0);
+});
 
 function makeExternalCatalog(
   projectId: string,

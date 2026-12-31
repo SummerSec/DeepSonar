@@ -53,7 +53,7 @@ export type KnowledgeSearchCatalogEntry = {
   kind: "memory" | "skill"; hash: string; grant_id?: string;
   title?: string; logical_key?: string; keywords?: string[]; summary?: string;
 };
-type CatalogEntry = KnowledgeSearchCatalogEntry;
+type CatalogEntry = KnowledgeSearchCatalogEntry & { prompt_visible?: boolean };
 
 /**
  * #1790：按 kind、可信环境适用性、结构化 keywords 过滤，并对非空 query 做中英文分词检索与确定性相关性排序。
@@ -270,7 +270,7 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
         }
       }
     }
-    const page = filtered.slice(start, start + limit).map((entry) =>
+    const page = filtered.slice(start, start + limit).map(({ prompt_visible: _promptVisible, ...entry }) =>
       applicabilityOf(entry) === "unknown" ? { ...entry, applicability: "unknown" as const } : entry);
     // #1321：只对本次返回页记账；失败不影响搜索本身（命中统计是旁路观测）。
     const hitAttemptId = typeof actor.attemptId === "string" && actor.attemptId.length > 0 ? actor.attemptId : null;

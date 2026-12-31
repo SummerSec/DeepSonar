@@ -1,6 +1,7 @@
 import type { KnowledgeInputManifestEntry } from "@deepsonar/shared-types";
 import type { KnowledgeActor } from "./inputs.js";
 import { readKnowledgeVersionContent } from "./blobs.js";
+import { publicKnowledgeVersion, readableVersionSources } from "./version-visibility.js";
 import { canonical, KnowledgeOperationError, reject, sha256, type KnowledgeDb } from "./types.js";
 
 export const GOVERNOR_LOGICAL_KEY = "deepsonar/project-knowledge-governor";
@@ -19,7 +20,8 @@ export async function frozenGovernorRecipe(db: KnowledgeDb, actor: KnowledgeActo
     JOIN shared_asset_blobs b ON b.content_sha256=v.content_sha256
     WHERE v.id=${String(entry.version_id)} AND v.item_id=${String(entry.item_id)} AND v.project_id=${actor.projectId}
       AND v.content_sha256=${String(entry.hash)} AND v.revoked_at IS NULL AND i.status<>'revoked' AND i.kind='skill'
-      AND i.logical_key=${GOVERNOR_LOGICAL_KEY}`;
+      AND i.logical_key=${GOVERNOR_LOGICAL_KEY}
+      AND ${publicKnowledgeVersion(db)} AND ${readableVersionSources(db, "")}`;
   if (!row) return reject("KNOWLEDGE_REVOKED", "Frozen project governor recipe is revoked");
   const candidate = await readKnowledgeVersionContent(db, String(entry.version_id));
   if (candidate.kind !== "skill" || candidate.logical_key !== GOVERNOR_LOGICAL_KEY)

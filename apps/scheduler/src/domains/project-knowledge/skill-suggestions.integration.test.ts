@@ -5,6 +5,7 @@ import { setSharedAssetBlobStoreForTests, sharedAssetBlobUri, type BlobStore } f
 import { freezeJobSkillCatalog } from "../../job-skill-catalog.js";
 import { PlatformRuntimeHandlerError, type PlatformRuntimeHandlerContext } from "../platform-api/registry.js";
 import { freezeProjectKnowledgeCatalog } from "./catalog-snapshot.js";
+import { CLOSEOUT_EVALUATION_PREFIX } from "./closeout-evaluation-key.js";
 import { registerKnowledgeBlob, writeKnowledgeBlob } from "./blobs.js";
 import { createKnowledgeRuntime } from "./runtime.js";
 import { canonical, sha256 } from "./types.js";
@@ -84,6 +85,30 @@ test("suggestions expose exact compatible identity without treating catalog or c
     assert.equal((await db`SELECT COUNT(*)::int AS n FROM project_knowledge_receipts WHERE job_id=${job.jobId}`)[0].n, 1);
     await noUsageOrWork(db);
     await assert.rejects(runtime({ ...selected, input: { ...choice(suggestion), reason: "different" } }), rejected("KNOWLEDGE_IDEMPOTENCY_CONFLICT"));
+  });
+});
+
+test("#2046 已冻结的 Skill 转为私有送评候选后，推荐和选择都不得读取正文", options, async () => {
+  await isolated(async (db, store) => {
+    const job = await seedKnowledgeJob(db), skill = await addSkill(db, job);
+    await freeze(db, job);
+    const runtime = createKnowledgeRuntime({ db, governanceHash: skill.hash });
+    const previous = await runtime(context(job)) as unknown as Suggestion;
+    assert.equal(previous.total, 1);
+    const [work] = await db`INSERT INTO project_knowledge_work(project_id,trigger_key,state,stage,governance_hash)
+      VALUES(${job.projectId},${CLOSEOUT_EVALUATION_PREFIX + randomUUID()},'running','maker',${skill.hash}) RETURNING id`;
+    await db`INSERT INTO project_knowledge_proposals(project_id,work_id,action,revision,candidate_version_id,
+      maker_job_id,idempotency_key,request_digest,input_digest,reason)
+      VALUES(${job.projectId},${work.id},'create',1,${skill.version},${job.jobId},${randomUUID()},${skill.hash},${skill.hash},'私有送评')`;
+    let reads = 0;
+    store.onGet = async () => { reads++; };
+    const hidden = await runtime(context(job));
+    assert.deepEqual(hidden?.items, []);
+    assert.deepEqual(hidden?.diagnostics, []);
+    assert.equal(hidden?.total, 0);
+    await assert.rejects(runtime(context(job, "record_skill_choice", choice(previous))), rejected("KNOWLEDGE_CHOICE_UNAVAILABLE"));
+    assert.equal(reads, 0);
+    assert.equal((await db`SELECT id FROM project_knowledge_receipts WHERE job_id=${job.jobId}`).length, 0);
   });
 });
 

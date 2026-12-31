@@ -1,5 +1,18 @@
 import { actorHasScope, type Actor } from "../../auth.js";
+import { CLOSEOUT_EVALUATION_PREFIX } from "./closeout-evaluation-key.js";
 import type { KnowledgeDb } from "./types.js";
+
+/** 送评候选只对专用预览开放，不能出现在普通版本入口。版本别名为 v。 */
+export function publicKnowledgeVersion(db: KnowledgeDb) {
+  return db`NOT EXISTS (SELECT 1 FROM project_knowledge_proposals p JOIN project_knowledge_work w ON w.id=p.work_id
+    WHERE p.project_id=v.project_id AND p.candidate_version_id=v.id AND w.trigger_key LIKE ${CLOSEOUT_EVALUATION_PREFIX + "%"})`;
+}
+
+/** 尚无生效版本时隐藏私有送评条目；修订候选不影响已发布的版本。条目别名为 i。 */
+export function publicKnowledgeItem(db: KnowledgeDb) {
+  return db`(i.active_version_id IS NOT NULL OR NOT EXISTS (
+    SELECT 1 FROM project_knowledge_versions v WHERE v.project_id=i.project_id AND v.item_id=i.id AND NOT (${publicKnowledgeVersion(db)})))`;
+}
 
 /**
  * #1286：已发布版本的「来源可见性」判定，直接下推到 SQL。

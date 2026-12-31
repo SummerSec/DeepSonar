@@ -11,7 +11,7 @@
 
 import type { SqlExecutor } from "./db-types.js";
 import { readNonNegativeInt } from "./json-record.js";
-import { canonical, sha256 } from "./domains/project-knowledge/types.js";
+import { countFrozenKnowledgeForPrompt, type KnowledgePromptCatalog } from "./domains/project-knowledge/catalog-snapshot.js";
 import { countFrozenJobSkillCatalog, type FrozenJobSkillCatalog } from "./job-skill-catalog.js";
 import { countUnclassifiedSharedAssetEntries } from "./domains/shared-assets/job-selection.js";
 
@@ -58,10 +58,7 @@ export interface HubProjectReuseEligibilityInput {
 export interface HubProjectReuseSnapshotLike {
   readonly role_kind?: string | null;
   readonly knowledge_assignment?: unknown;
-  readonly project_knowledge_catalog?: {
-    readonly entries?: readonly { readonly kind?: string }[];
-    readonly hash?: string;
-  } | null;
+  readonly project_knowledge_catalog?: KnowledgePromptCatalog | null;
   readonly job_skill_catalog?: FrozenJobSkillCatalog | null;
   readonly shared_assets?: readonly { readonly origin?: unknown; readonly classification?: unknown }[];
   readonly shared_assets_catalog_summary?: {
@@ -115,23 +112,9 @@ export function extractFrozenHubReuseCounts(
 > {
   const hasSkillDiscovery =
     controlToolNames.includes("search_skills") || controlToolNames.includes("list_available_skills");
-  let projectMemoryCount = 0;
-  let projectSkillCount = 0;
-  const catalog = snapshot.project_knowledge_catalog;
-  if (
-    !snapshot.knowledge_assignment
-    && catalog
-    && Array.isArray(catalog.entries)
-    && catalog.entries.length > 0
-    && catalog.hash === sha256(canonical(catalog.entries))
-  ) {
-    if (controlToolNames.includes("search_project_knowledge")) {
-      projectMemoryCount = catalog.entries.filter((entry) => entry.kind === "memory").length;
-    }
-    if (hasSkillDiscovery) {
-      projectSkillCount = catalog.entries.filter((entry) => entry.kind === "skill").length;
-    }
-  }
+  const counts = countFrozenKnowledgeForPrompt(snapshot.knowledge_assignment ? null : snapshot.project_knowledge_catalog);
+  const projectMemoryCount = controlToolNames.includes("search_project_knowledge") ? counts.memory : 0;
+  const projectSkillCount = hasSkillDiscovery ? counts.skill : 0;
 
   const externalCatalog = !snapshot.knowledge_assignment && hasSkillDiscovery
     ? countFrozenJobSkillCatalog(snapshot.job_skill_catalog, projectId)

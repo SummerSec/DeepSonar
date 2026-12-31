@@ -243,6 +243,7 @@ test("#1873 resolveJobSkillRouterIndex 统一覆盖非 trial 授权 Job、尊重
     }
     // postgres.js 先构造来源可见性子句，再把它嵌入版本查询。
     if (query.includes("jsonb_array_elements") && query.includes("v.sources_json")) return [];
+    if (query.includes("FROM project_knowledge_proposals") && query.includes("p.candidate_version_id=v.id")) return [];
     if (query.includes("FROM project_knowledge_versions")) {
       return [{ id: "v-1" }];
     }

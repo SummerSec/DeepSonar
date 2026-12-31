@@ -3,6 +3,7 @@ import type { KnowledgeActor } from "./inputs.js";
 import { canonical, KnowledgeOperationError, reject, sha256, type KnowledgeDb } from "./types.js";
 import { projectSkillSelector, type FrozenKnowledgeCatalog, type KnowledgeCatalogEntry } from "./catalog-snapshot.js";
 import { readKnowledgeVersionContent } from "./blobs.js";
+import { publicKnowledgeVersion, readableVersionSources } from "./version-visibility.js";
 import { assessSkillApplicability, SKILL_SUGGESTION_POLICY, type SuggestionEnvironment } from "./skill-suggestion-rules.js";
 
 export interface PreparedSuggestions { catalogHash: string; candidates: Array<{ entry: KnowledgeCatalogEntry; raw: string | undefined }>; truncated: boolean }
@@ -17,6 +18,7 @@ async function currentSuggestionScope(db: KnowledgeDb, actor: KnowledgeActor, en
     LEFT JOIN (project_knowledge_versions v JOIN project_knowledge_items i
       ON i.id=v.item_id AND i.project_id=v.project_id AND i.kind='skill' AND i.status<>'revoked')
       ON v.project_id=j.project_id AND v.id IN ${db(ids.length ? ids : ["00000000-0000-0000-0000-000000000000"])} AND v.revoked_at IS NULL
+        AND ${publicKnowledgeVersion(db)} AND ${readableVersionSources(db, "")}
     WHERE j.id=${actor.jobId} AND j.project_id=${actor.projectId} AND j.status='running'
       AND j.lease_expires_at>clock_timestamp() AND a.id=${actor.attemptId} AND a.status='active' AND NOT a.cancel_requested`;
   const job = rows[0];

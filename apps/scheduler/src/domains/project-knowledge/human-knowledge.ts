@@ -12,7 +12,7 @@ import {
   RESTORABLE_RETIRED_REASONS,
 } from "./retirement.js";
 import { canonical, KnowledgeOperationError, sha256, type KnowledgeDb } from "./types.js";
-import { readableVersionKeysJson, readableVersionSources } from "./version-visibility.js";
+import { publicKnowledgeItem, publicKnowledgeVersion, readableVersionKeysJson, readableVersionSources } from "./version-visibility.js";
 
 /** 人类（Web 操作员）在项目内维护知识时的身份；没有 Job/Attempt，因此单独记录作者。 */
 export interface KnowledgeAuthor {
@@ -88,8 +88,13 @@ async function readableHumanItem(db: KnowledgeDb, author: KnowledgeAuthor, itemI
       v.version AS base_version, v.revoked_at AS base_revoked_at
     FROM project_knowledge_items i
     LEFT JOIN project_knowledge_versions v ON v.project_id=i.project_id AND v.item_id=i.id AND v.id=i.active_version_id
-    WHERE i.project_id=${author.projectId} AND i.id=${itemId}
-      AND (i.active_version_id IS NULL OR (v.id IS NOT NULL AND ${readableVersionSources(db, keys)}))`;
+    WHERE i.project_id=${author.projectId} AND i.id=${itemId} AND ${publicKnowledgeItem(db)}
+      AND (i.active_version_id IS NULL OR (v.id IS NOT NULL AND ${publicKnowledgeVersion(db)}))
+      AND NOT EXISTS (
+        SELECT 1 FROM project_knowledge_versions v WHERE v.project_id=i.project_id AND v.item_id=i.id
+          AND (i.active_version_id IS NULL OR v.id=i.active_version_id)
+          AND NOT (${readableVersionSources(db, keys)})
+      )`;
   return item ?? notFound();
 }
 
@@ -170,6 +175,7 @@ export async function archiveHumanKnowledgeItem(db: KnowledgeDb, author: Knowled
     // SAFETY: 只借用事务句柄执行 SQL 和写入同一事务的审计，不在其中开启新事务。
     const tx = txRaw as unknown as KnowledgeDb;
     const item = await lockReadableHumanItem(tx, author, itemId);
+    if (item.status === "draft") return notFound();
     if (item.status === "revoked") {
       throw new KnowledgeOperationError("KNOWLEDGE_REVOKED", "该知识条目已被撤回，不能再下架", "permanent_failure", "停止操作这个条目；撤回由安全流程处理，不能通过下架绕过。");
     }

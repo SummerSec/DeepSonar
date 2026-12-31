@@ -3,9 +3,8 @@ import type { AvailableSkill } from "../../skill-sources.js";
 import { getSharedAssetBlobStore, sharedAssetBlobUri } from "../../blob-store/index.js";
 import { canonical, reject, sha256, type KnowledgeDb } from "./types.js";
 import { readKnowledgeVersionContent } from "./blobs.js";
-import { CLOSEOUT_EVALUATION_PREFIX } from "./closeout-evaluation-key.js";
 import { approvedKnowledgeVersion, grantableSkillVersion } from "./grant-policy.js";
-import { readableVersionSources } from "./version-visibility.js";
+import { publicKnowledgeVersion, readableVersionSources } from "./version-visibility.js";
 
 /** #1790：单条冻结目录摘要字符上限、UTF-8 字节上限与整份目录摘要累计字节硬封顶，防止 `agent_snapshot_json` 膨胀。 */
 export const KNOWLEDGE_CATALOG_SUMMARY_MAX_CHARS = 160;
@@ -17,8 +16,26 @@ export interface KnowledgeCatalogEntry {
   kind: "memory" | "skill"; hash: string; grant_id?: string;
   title: string; logical_key: string; keywords: string[];
   summary?: string;
+  prompt_visible?: boolean;
 }
 export interface FrozenKnowledgeCatalog { entries: KnowledgeCatalogEntry[]; hash: string }
+
+export interface KnowledgePromptCatalog {
+  readonly entries?: readonly { readonly kind?: string; readonly prompt_visible?: boolean }[];
+  readonly hash?: string;
+}
+
+/** 提示只计入冻结时明确对普通任务可见的条目。缺少标记的历史快照不推断权限。 */
+export function countFrozenKnowledgeForPrompt(catalog: KnowledgePromptCatalog | null | undefined) {
+  const counts = { memory: 0, skill: 0 };
+  if (!Array.isArray(catalog?.entries) || catalog.hash !== sha256(canonical(catalog.entries))) return counts;
+  for (const entry of catalog.entries) {
+    if (entry.prompt_visible !== true) continue;
+    if (entry.kind === "memory") counts.memory++;
+    if (entry.kind === "skill") counts.skill++;
+  }
+  return counts;
+}
 
 /** 将文本压平空白并按字符数 + UTF-8 字节数双重硬截断（不切破多字节字符）。 */
 export function truncateBoundedKnowledgeSummary(
@@ -156,12 +173,7 @@ export async function freezeProjectKnowledgeCatalog(db: KnowledgeDb, projectId: 
     SELECT i.id AS item_id,i.project_id AS owner_project_id,v.id AS version_id,v.version,
       i.kind,v.content_sha256 AS hash,i.title,i.logical_key,i.keywords_json,NULL::uuid AS grant_id,
       b.blob_uri,b.bytes,
-      (NOT (${readableVersionSources(db, "")}) OR EXISTS (
-        SELECT 1 FROM project_knowledge_proposals p
-        JOIN project_knowledge_work w ON w.id=p.work_id
-        WHERE p.project_id=v.project_id AND p.candidate_version_id=v.id
-          AND w.trigger_key LIKE ${CLOSEOUT_EVALUATION_PREFIX + "%"}
-      )) AS skip_summary
+      (${publicKnowledgeVersion(db)} AND ${readableVersionSources(db, "")}) AS prompt_visible
     FROM project_knowledge_items i JOIN project_knowledge_versions v ON v.id=i.active_version_id
       LEFT JOIN shared_asset_blobs b ON b.content_sha256=v.content_sha256
     WHERE i.project_id=${projectId} AND i.status='active' AND v.revoked_at IS NULL
@@ -178,14 +190,14 @@ export async function freezeProjectKnowledgeCatalog(db: KnowledgeDb, projectId: 
     item_id: String(row.item_id), owner_project_id: String(row.owner_project_id),
     version_id: String(row.version_id), version: Number(row.version),
     kind: row.kind as "skill" | "memory", hash: String(row.hash), title: String(row.title),
-    logical_key: String(row.logical_key), keywords: row.keywords_json as string[],
+    logical_key: String(row.logical_key), keywords: row.keywords_json as string[], prompt_visible: row.prompt_visible === true,
     ...(row.grant_id ? { grant_id: String(row.grant_id) } : {}),
   }));
   const restrictedVersionIds = new Set<string>();
   const summaryRows = rows.map((row) => {
     const hash = String(row.hash);
     const ownerProjectId = String(row.owner_project_id);
-    const skipSummary = Boolean(row.skip_summary) || Boolean(row.grant_id) || ownerProjectId !== projectId;
+    const skipSummary = row.prompt_visible !== true || Boolean(row.grant_id) || ownerProjectId !== projectId;
     if (skipSummary) restrictedVersionIds.add(String(row.version_id));
     return {
       hash,
@@ -206,7 +218,8 @@ export async function knowledgeEntryAvailable(db: KnowledgeDb, projectId: string
   // 通用目录没有治理 Job 的清单，不能凭同项目身份发现或拉取受限版本。
   const [version] = await db`SELECT v.id FROM project_knowledge_versions v WHERE v.id=${entry.version_id}
     AND v.project_id=${entry.owner_project_id} AND v.item_id=${entry.item_id} AND v.version=${entry.version}
-    AND v.content_sha256=${entry.hash} AND v.revoked_at IS NULL AND ${readableVersionSources(db, "")}`;
+    AND v.content_sha256=${entry.hash} AND v.revoked_at IS NULL
+    AND ${publicKnowledgeVersion(db)} AND ${readableVersionSources(db, "")}`;
   if (!version) return false;
   if (entry.owner_project_id === projectId) return true;
   if (!(await approvedKnowledgeVersion(db, entry.owner_project_id, entry.version_id))) return false;

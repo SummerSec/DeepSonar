@@ -4,7 +4,11 @@ import test from "node:test";
 import Fastify from "fastify";
 import type { Actor } from "../../auth.js";
 import { setSharedAssetBlobStoreForTests, sharedAssetBlobUri, type BlobStore } from "../../blob-store/index.js";
+import { extractFrozenHubReuseCounts } from "../../hub-project-reuse-baseline.js";
 import { createProjectKnowledgeApplication } from "./application.js";
+import { CLOSEOUT_EVALUATION_PREFIX } from "./closeout-evaluation-key.js";
+import { projectKnowledgeReuseHint } from "./platform-skills.js";
+import { frozenGovernorRecipe, GOVERNOR_LOGICAL_KEY } from "./recipe.js";
 import { freezeProjectKnowledgeCatalog, visibleKnowledgeEntries } from "./catalog-snapshot.js";
 import { registerProjectKnowledgeRoutes } from "./routes.js";
 import { seedKnowledgeJob, withKnowledgeDatabase } from "./test-support.js";
@@ -373,14 +377,59 @@ test("#1286 无 tasks:read 的读者看不到受限版本的来源字段，也�
   });
 });
 
-test("#2046 人类维护、版本子路由与跨项目授权沿用当前来源权限", async () => {
+test("#2046 未发布的私有送评草稿和受限来源草稿不允许维护或探测", async () => {
+  await withKnowledgeDatabase(async db => {
+    const job = await seedKnowledgeJob(db);
+    const hash = "d".repeat(64);
+    await db`INSERT INTO shared_asset_blobs(content_sha256,bytes,content_type,blob_uri)
+      VALUES(${hash},1,'application/json',${sharedAssetBlobUri(hash)})`;
+    const [work] = await db`INSERT INTO project_knowledge_work(project_id,trigger_key,state,stage,governance_hash)
+      VALUES(${job.projectId},${CLOSEOUT_EVALUATION_PREFIX + randomUUID()},'running','maker',${hash}) RETURNING id`;
+    await db`INSERT INTO project_knowledge_job_assignments(job_id,project_id,work_id,stage)
+      VALUES(${job.jobId},${job.projectId},${work.id},'maker')`;
+    const actor: Actor = { type: "api_token", id: "operator", name: "维护员", projectId: job.projectId, scopes: ["projects:write"] };
+    const app = Fastify();
+    app.addHook("onRequest", async request => { request.actor = actor; });
+    registerProjectKnowledgeRoutes(app, { db, recordAudit: async () => {} });
+    try {
+      for (const kind of ["closeout", "restricted"]) {
+        const item = randomUUID(), version = randomUUID();
+        const sources = kind === "restricted" ? [{ kind: "task", job_id: job.jobId, content_hash: hash }] : [];
+        await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
+          VALUES(${item},${job.projectId},'skill',${kind},'私有草稿')`;
+        await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+          creator_job_id,creator_attempt_id,sources_json,governance_hash)
+          VALUES(${version},${job.projectId},${item},1,${hash},${job.jobId},${job.attemptId},${db.json(sources)},${hash})`;
+        if (kind === "closeout") {
+          await db`INSERT INTO project_knowledge_proposals(project_id,work_id,action,revision,candidate_version_id,
+            maker_job_id,idempotency_key,request_digest,input_digest,reason)
+            VALUES(${job.projectId},${work.id},'create',1,${version},${job.jobId},${randomUUID()},${hash},${hash},'私有送评')`;
+        }
+        const path = `/projects/${job.projectId}/knowledge/${item}`;
+        const state = () => db`SELECT to_jsonb(i) AS item,to_jsonb(v) AS version FROM project_knowledge_items i
+          JOIN project_knowledge_versions v ON v.item_id=i.id WHERE i.id=${item}`;
+        const before = await state();
+        for (const action of ["archive", "restore", `versions/${version}/revoke`]) {
+          const res = await app.inject({ method: "POST", url: `${path}/${action}`, payload: { reason: "拒绝探测" } });
+          assert.equal(res.statusCode, 404, `${kind} ${action}: ${res.body}`);
+          if (action === "archive" || action === "restore") assert.equal(res.json().error_code, "KNOWLEDGE_ITEM_NOT_FOUND");
+          assert.deepEqual(await state(), before);
+        }
+      }
+      assert.equal((await db`SELECT id FROM audit_logs WHERE project_id=${job.projectId} AND action='project_knowledge.archived'`).length, 0);
+    } finally { await app.close(); }
+  });
+});
+
+test("#2046 人类维护、版本子路由与跨项目授权沿用当前来源权限", async t => {
   await withKnowledgeDatabase(async (db) => {
-    const owner = await seedKnowledgeJob(db, undefined, ["search_project_knowledge"]);
+    const tools = ["search_project_knowledge", "suggest_project_skills", "search_skills", "pull_skill"];
+    const owner = await seedKnowledgeJob(db, undefined, tools);
     const source = await seedKnowledgeJob(db, owner.projectId);
     const grantee = await seedKnowledgeJob(db);
     const itemId = randomUUID(), versionId = randomUUID();
     const files = { "SKILL.md": "# 初版" };
-    const candidate = { kind: "skill", logical_key: "governed", title: "来源校验", keywords: [], files };
+    const candidate = { kind: "skill", logical_key: GOVERNOR_LOGICAL_KEY, title: "来源校验", keywords: [], files };
     const bytes = Buffer.from(JSON.stringify(candidate));
     const hash = createHash("sha256").update(bytes).digest("hex");
     const sources = [{ kind: "task", job_id: owner.jobId }, { kind: "task", job_id: source.jobId, content_hash: hash }];
@@ -429,8 +478,8 @@ test("#2046 人类维护、版本子路由与跨项目授权沿用当前来源�
     const revision = { expected_version: 1, title: "来源校验修订", files: { "SKILL.md": "# 修订" } };
     const post = (url: string, payload = {}) => app.inject({ method: "POST", url, payload });
     const state = () => db`SELECT to_jsonb(i) AS item,
-      (SELECT count(*) FROM project_knowledge_versions WHERE item_id=i.id) AS versions,
-      (SELECT count(*) FROM project_knowledge_grants WHERE item_id=i.id) AS grants
+      (SELECT jsonb_agg(to_jsonb(v) ORDER BY v.version) FROM project_knowledge_versions v WHERE v.item_id=i.id) AS versions,
+      (SELECT jsonb_agg(to_jsonb(g) ORDER BY g.id) FROM project_knowledge_grants g WHERE g.item_id=i.id) AS grants
       FROM project_knowledge_items i WHERE i.id=${itemId}`;
     try {
       assert.equal((await post(`${versionPath}/grants`, grant)).statusCode, 201, "普通业务来源可共享");
@@ -499,6 +548,43 @@ test("#2046 人类维护、版本子路由与跨项目授权沿用当前来源�
         tokenId: randomUUID(), idempotencyKey: null });
       assert.deepEqual(found.items, [], "普通业务 Agent 不能检索受限修订");
       assert.deepEqual(await visibleKnowledgeEntries(db, owner.projectId, catalog), [], "普通业务 Agent 不能发现受限 Skill");
+      const snapshot = { project_knowledge_catalog: catalog, platform_tools: tools };
+      await t.test("普通业务推荐不读受限修订正文，也不产生诊断", async () => {
+        const before = reads;
+        const suggestion = await knowledge.invoke({ ...owner, operationId: "suggest_project_skills",
+          input: { target: { task_type: "audit", input_kind: "source", target_version: "v1" }, limit: 5 },
+          eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: null });
+        assert.equal(reads, before, "过滤必须早于正文读取");
+        assert.equal(suggestion.total, 0);
+        assert.deepEqual(suggestion.items, []);
+        assert.deepEqual(suggestion.diagnostics, []);
+      });
+      await t.test("治理配方不读取受限修订正文", async () => {
+        const before = reads;
+        await assert.rejects(frozenGovernorRecipe(db, { ...owner, snapshot }), { error_code: "KNOWLEDGE_REVOKED" });
+        assert.equal(reads, before);
+      });
+      await t.test("受限目录不生成 Worker 复用提示或 Hub 计数", () => {
+        assert.equal(catalog.entries.length, 1, "保留治理 Job 按清单判定的候选");
+        assert.equal(projectKnowledgeReuseHint(snapshot, "audit", owner.projectId), "");
+        assert.equal(extractFrozenHubReuseCounts(snapshot, tools, owner.projectId).projectSkillCount, 0);
+      });
+      await t.test("隐藏版本拒绝撤销，管理员可撤销受限版本", async () => {
+        actor = { ...operator, scopes: ["projects:write"] };
+        const before = await state();
+        const revoke = () => post(`${current}/revoke`, { reason: "撤销受限版本" });
+        assert.equal((await revoke()).statusCode, 404);
+        assert.deepEqual(await state(), before);
+        actor = admin;
+        assert.equal((await revoke()).statusCode, 200);
+        const [item] = await db`SELECT i.status,i.active_version_id,v.revoked_at FROM project_knowledge_items i
+          JOIN project_knowledge_versions v ON v.item_id=i.id WHERE v.id=${newId}`;
+        assert.equal(item.status, "revoked");
+        assert.equal(item.active_version_id, null);
+        assert.ok(item.revoked_at);
+        actor = operator;
+        assert.equal((await post(`${path}/restore`)).statusCode, 404, "撤销后仍不能探测受限历史");
+      });
     } finally {
       await app.close();
       setSharedAssetBlobStoreForTests(null);
