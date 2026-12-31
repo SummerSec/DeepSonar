@@ -329,6 +329,7 @@ async function serveAsset(
     const abort = () => { if (!reply.raw.writableFinished) controller.abort(); };
     if (reply.raw.destroyed) return;
     reply.raw.once("close", abort);
+    let postRead: { done: Promise<void>; failed: boolean; error?: unknown } | undefined;
     try {
       await withVerifiedAssetRead({
         uri: String(asset.blob_uri), size, sha256: String(asset.content_sha256), operation, signal: controller.signal,
@@ -369,8 +370,11 @@ async function serveAsset(
               domainTags: live.domain_tags_json,
             }) } : preview);
         }
-        await Promise.all([
-          reply,
+        const pending: { done: Promise<void>; failed: boolean; error?: unknown } = {
+          done: Promise.resolve(),
+          failed: false,
+        };
+        pending.done = Promise.all([
           audit(req, { ...entry, after: preview
             ? { ...after, previewable: preview.previewable, truncated: preview.truncated } : after }),
           recordSharedAssetUsageBestEffort({
@@ -384,10 +388,19 @@ async function serveAsset(
               ? { source, previewable: preview.previewable, truncated: preview.truncated }
               : { source },
           }),
-        ]);
+        ]).then(() => undefined, (error) => {
+          pending.failed = true;
+          pending.error = error;
+        });
+        postRead = pending;
+        await reply;
       });
     } finally {
       reply.raw.off("close", abort);
+    }
+    if (postRead) {
+      await postRead.done;
+      if (postRead.failed) throw postRead.error;
     }
   } catch (error) {
     if (!reply.sent && !reply.raw.destroyed) return errorReply(reply, error);
