@@ -1376,9 +1376,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         AND status IN ('pending','claimed','provisioning','running','waiting_human') LIMIT 1`;
     if (active.length > 0) return reply.code(409).send({ error: "该任务仍有活动 job，请先取消后再重试" });
 
-    // Retry is an explicit "run again now" — drop any leftover schedule gate.
-    const target = clearTaskSchedule({ ...((canvas.target_json ?? {}) as Record<string, unknown>) });
-    delete target.convergence;
+    const target: Record<string, unknown> = canvas.target_json ?? {};
     const title = (canvas.title as string) || "任务";
     const content =
       (typeof target.content === "string" && target.content.trim()) ||
@@ -1422,7 +1420,8 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       // Resolve and validate against the locked canvas target before deleting
       // any retry state or inserting the new Hub Job. A compose retry is a new
       // execution, so disposed or stale seeds fail closed before the wipe.
-      const retryTarget = (lockedCanvas.target_json ?? {}) as Record<string, unknown>;
+      const retryTarget = clearTaskSchedule({ ...(lockedCanvas.target_json ?? {}) });
+      delete retryTarget.convergence;
       const seedFindings = await validateFrozenTaskSeedsForRetry(
         // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
         asSqlExecutor(tx),
