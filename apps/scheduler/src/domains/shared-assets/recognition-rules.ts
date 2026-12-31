@@ -259,8 +259,11 @@ async function inspectArchive(bytes: Buffer): Promise<AssetObservations> {
     const files = Object.values(zip.files);
     if (files.length !== entries || files.some((f) => f.unsafeOriginalName && f.unsafeOriginalName !== f.name)) return result;
     const names = new Set(files.filter((f) => !f.dir).map((f) => f.name));
-    const android = names.has("AndroidManifest.xml") && names.has("classes.dex");
-    const ios = [...names].some((n) => /^Payload\/[^/]+\.app\/Info\.plist$/.test(n));
+    const android = names.has("AndroidManifest.xml") && names.has("classes.dex") && names.has("resources.arsc");
+    const ios = [...names].some((n) => {
+      const app = /^Payload\/([^/]+)\.app\/Info\.plist$/.exec(n);
+      return Boolean(app && names.has(n.slice(0, -"Info.plist".length) + app[1]));
+    });
     const harmony = names.has("pack.info") && (names.has("module.json") || names.has("config.json"));
     const hits = [android, ios, harmony].filter(Boolean).length;
     if (hits > 1) return { ...result, evidence: "conflict" };

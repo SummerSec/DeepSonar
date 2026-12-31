@@ -321,6 +321,8 @@ test("ZIP 包识别 APK / IPA / HAP，混合包、加密或损坏包不猜平台
     encrypted,
     (await archive(android)).subarray(0, -1),
     await archive(["classes.dex"]),
+    await archive(["AndroidManifest.xml", "classes.dex"]),
+    await archive(["Payload/Path.app/Info.plist", "Payload/Path.app/icon.png"]),
     await archive([...android, ...Array.from({ length: 260 }, (_, i) => String(i))]),
   ]) {
     const result = await inspectAsset(sample);

@@ -579,8 +579,8 @@ test("共享文件提交、失败清理与单轨分类一致性", { skip: !base 
     assert.equal(restored.json().classification.manual_override, null);
   });
 
-  await t.test("单轨自动识别直接可查，人工覆盖后即时生效并保留版本", async () => {
-    t.after(() => { actor = internal; });
+  await t.test("单轨自动识别直接可查，人工覆盖后即时生效并保留版本", async (sub) => {
+    sub.after(() => { actor = internal; });
     const samples = (await classificationSamples()).filter((row) => row.split === "留出");
     const projects = new Map<string, string>();
     const files = new Map<string, { id: string; version: string }>();
