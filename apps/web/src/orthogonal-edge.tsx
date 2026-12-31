@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, type CSSProperties } from "react";
 import { BaseEdge, type Edge, type EdgeProps } from "@xyflow/react";
 import {
   orthogonalBusPoints,
@@ -14,6 +14,18 @@ export type OrthogonalEdgeData = {
   points?: LayoutPoint[];
   active?: boolean;
 };
+
+function groupStyleForEdge(style?: CSSProperties): CSSProperties | undefined {
+  if (!style) return undefined;
+  const out: Record<string, string | number> = {};
+  if (style.opacity !== undefined) out.opacity = style.opacity;
+  for (const [key, value] of Object.entries(style as Record<string, unknown>)) {
+    if (key.startsWith("--") && (typeof value === "string" || typeof value === "number")) {
+      out[key] = value;
+    }
+  }
+  return Object.keys(out).length > 0 ? (out as CSSProperties) : undefined;
+}
 
 export const OrthogonalEdge = memo(function OrthogonalEdge({
   id,
@@ -43,7 +55,7 @@ export const OrthogonalEdge = memo(function OrthogonalEdge({
   const path = roundedPolylinePath(points, 8);
   const mid = pathMidpoint(points);
   return (
-    <g style={style}>
+    <g style={groupStyleForEdge(style)}>
       <BaseEdge
         id={id}
         path={path}
