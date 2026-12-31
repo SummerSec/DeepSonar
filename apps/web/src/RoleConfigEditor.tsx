@@ -164,14 +164,13 @@ function RoleConfigForm({
   const [collapsedGroups, setCollapsedGroups] = useState<Set<PlatformToolGroupId>>(() => new Set());
   const [expandedTools, setExpandedTools] = useState<Set<PlatformToolName>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
-  const [failure, setFailure] = useState<{ form: ConfigForm; message: string } | null>(null);
-  const { flash, clear, message } = useOperationFeedback();
-  const failed = failure?.form === form;
-  if (failure && !failed) setFailure(null);
-  useEffect(() => {
-    if (failure) flash(failure.message, "error");
-    else clear();
-  }, [failure, flash, clear]);
+  // 反馈跟随用户编辑轮次，不跟随后台刷新生成的表单对象。
+  const [editRevision, setEditRevision] = useState(0);
+  const { flash, clear, message } = useOperationFeedback(String(editRevision));
+  const editForm: typeof setForm = (next) => {
+    setEditRevision((revision) => revision + 1);
+    setForm(next);
+  };
   const [baselineBusy, setBaselineBusy] = useState(false);
   const [baselineError, setBaselineError] = useState<string | null>(null);
 
@@ -226,7 +225,9 @@ function RoleConfigForm({
     && initial !== activeView && initial.version >= activeView.version;
   if (removed || (!isDirty && (sourceChanged || canRefresh))) {
     setActiveView(initial);
-    setForm(formOf(initial, Boolean(projectId && initial?.project_id !== projectId)));
+    const next = formOf(initial, Boolean(projectId && initial?.project_id !== projectId));
+    if (removed) editForm(next);
+    else setForm(next);
     setError(null);
     if (sourceChanged || removed) setBaselineError(null);
   }
@@ -278,28 +279,27 @@ function RoleConfigForm({
 
   const setToolEnabled = (tool: PlatformToolName, nextEnabled: boolean) => {
     if (requiredPlatformToolSet.has(tool)) return;
-    setForm((current) => ({
+    editForm((current) => ({
       ...current,
       platform_tools: { ...current.platform_tools, [tool]: nextEnabled },
     }));
   };
 
   const handleGroupBulkToggle = (groupTools: readonly PlatformToolName[], nextEnabled: boolean) => {
-    setForm((current) => ({
+    editForm((current) => ({
       ...current,
       platform_tools: toggleToolGroup(current.platform_tools, groupTools, requiredPlatformToolSet, nextEnabled),
     }));
   };
 
   const resetChanges = () => {
-    setForm(baseline);
+    editForm(baseline);
     setError(null);
-    setFailure(null);
     setBaselineError(null);
   };
 
   const submit = async () => {
-    setFailure(null);
+    clear();
     try {
       if (isBuiltin && form.instructions_mode === "replace" && form.instructions_markdown.trim().length === 0) {
         setError("替换模式下指令正文不能为空；如需恢复默认请切回追加并留空。");
@@ -338,7 +338,7 @@ function RoleConfigForm({
     } catch (e) {
       const conflict = e instanceof ApiRequestError && e.errorCode === "ROLE_CONFIG_VERSION_CONFLICT";
       if (conflict) setCreatedAgainst(null);
-      setFailure({ form, message: `保存失败：${conflict ? conflictMessage : e instanceof Error ? e.message : e}` });
+      flash(`保存失败：${conflict ? conflictMessage : e instanceof Error ? e.message : e}`, "error");
     }
   };
 
@@ -361,7 +361,7 @@ function RoleConfigForm({
         throw new Error("角色配置冲突，草稿已保留。请核对最新配置后重试。");
       }
       if (action === "reset") {
-        setForm((current) => ({
+        editForm((current) => ({
           ...current,
           instructions_mode: updated.instructions_mode ?? "append",
           instructions_markdown: updated.instructions_markdown ?? "",
@@ -463,7 +463,7 @@ function RoleConfigForm({
           </button>
           <button type="button" onClick={submit} disabled={busy || baselineBusy || sourceConflict} className="rw-btn-primary">
             <Save size={13} trigger="auto" />
-            <span>{busy ? "保存中…" : saved ? "已保存" : failed && isDirty ? "保存失败" : "保存配置"}</span>
+            <span>{busy ? "保存中…" : saved ? "已保存" : message && isDirty ? "保存失败" : "保存配置"}</span>
           </button>
         </div>
       </header>
@@ -490,7 +490,7 @@ function RoleConfigForm({
         })}
       </div>
 
-      <FeedbackNotice kind="error" message={message} onDismiss={() => setFailure(null)} />
+      <FeedbackNotice kind="error" message={message} onDismiss={clear} />
       {!message && (sourceConflict || error) && (
         <div role="alert" className="rw-inline-error">
           {sourceConflict ? "角色配置来源已变更。请先复制要保留的草稿，再点「重置」载入最新配置。" : error}
@@ -657,7 +657,7 @@ function RoleConfigForm({
                   <SearchableSelect
                     className="w-full"
                     value={form.agent_cli}
-                    onChange={(agent_cli) => setForm({ ...form, agent_cli })}
+                    onChange={(agent_cli) => editForm({ ...form, agent_cli })}
                     options={[
                       { value: "pi", label: "Pi" },
                       { value: "dsh", label: "DSH" },
@@ -673,7 +673,7 @@ function RoleConfigForm({
                   <input
                     className="rw-input"
                     value={form.model}
-                    onChange={(event) => setForm({ ...form, model: event.target.value })}
+                    onChange={(event) => editForm({ ...form, model: event.target.value })}
                     placeholder="未指定（使用凭据配置）"
                   />
                 </div>
@@ -700,7 +700,7 @@ function RoleConfigForm({
                       type="button"
                       aria-pressed={form.dsh_task_mode === mode}
                       className={`rw-seg-btn${form.dsh_task_mode === mode ? " is-active" : ""}`}
-                      onClick={() => setForm((current) => ({ ...current, dsh_task_mode: mode }))}
+                      onClick={() => editForm((current) => ({ ...current, dsh_task_mode: mode }))}
                     >
                       {mode === "standard" ? "Standard" : "PTC"}
                     </button>
@@ -741,8 +741,8 @@ function RoleConfigForm({
               actionBusy={baselineBusy || busy || sourceConflict}
               actionError={baselineError}
               canManageBaselineActions={Boolean(activeView?.id && !isNewProjectOverride)}
-              onModeChange={(nextMode) => setForm((current) => ({ ...current, instructions_mode: nextMode }))}
-              onMarkdownChange={(value) => setForm((current) => ({ ...current, instructions_markdown: value }))}
+              onModeChange={(nextMode) => editForm((current) => ({ ...current, instructions_mode: nextMode }))}
+              onMarkdownChange={(value) => editForm((current) => ({ ...current, instructions_markdown: value }))}
               onAcknowledgeBuiltin={() => syncInstructions("acknowledge")}
               onResetInstructions={() => syncInstructions("reset")}
             />
@@ -756,7 +756,7 @@ function RoleConfigForm({
               sources={pickerSources}
               sourceDetails={sourceDetails}
               selected={form.modules}
-              onChange={(modules) => setForm({ ...form, modules })}
+              onChange={(modules) => editForm({ ...form, modules })}
             />
           </div>
         )}

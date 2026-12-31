@@ -376,6 +376,9 @@ export function SettingsPanel({
       if (isAuthRevokedError(e)) {
         flash("移除失败：当前账号无权移除项目覆盖。", "error");
         reload();
+      } else if (e instanceof ApiRequestError && e.status === 404) {
+        flash("该项目覆盖已不存在。", "warn");
+        reload();
       } else {
         flash(`移除失败：${e instanceof Error ? e.message : e}`, "error");
       }

@@ -136,14 +136,10 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
   await fill('.rw-detail input[type="search"]', "emit_finding");
   const toggleBtn = container.querySelector<HTMLButtonElement>('.rw-detail button[role="switch"]:not([disabled])');
   assert.ok(toggleBtn, "筛选后应有可切换的工具开关");
-  await act(async () => {
-    toggleBtn.click();
-  });
+  await act(async () => toggleBtn.click());
 
   // 点击切换到 verify，应弹出未保存确认横幅
-  await act(async () => {
-    options()[2]?.click();
-  });
+  await act(async () => options()[2]?.click());
   const unsavedDialog = container.querySelector('[role="alertdialog"]');
   assert.ok(unsavedDialog, "有未保存改动时切换角色必须拦截");
   assert.match(unsavedDialog.textContent ?? "", /未保存改动/);
@@ -160,9 +156,7 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
     b.textContent?.includes("audit"),
   );
   assert.ok(auditHeaderBtn);
-  await act(async () => {
-    auditHeaderBtn.click();
-  });
+  await act(async () => auditHeaderBtn.click());
   assert.ok(container.querySelector(".rw-role-list"), "点击矩阵列头应跳回角色配置视图");
   assert.equal(options()[1]?.getAttribute("aria-selected"), "true");
 
@@ -315,13 +309,7 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
     );
   });
 
-  const obsTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) =>
-    b.textContent?.includes("使用观测"),
-  );
-  assert.ok(obsTab);
-  await act(async () => {
-    obsTab.click();
-  });
+  await click("使用观测");
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
@@ -335,9 +323,7 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
     (b.textContent ?? "").includes("示例项目"),
   );
   assert.ok(drillBtn);
-  await act(async () => {
-    drillBtn.click();
-  });
+  await act(async () => drillBtn.click());
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
@@ -611,7 +597,7 @@ async function setupSettings(t: TestContext, writeStatus: number, readStatus: nu
   const { MemoryRouter } = await import("react-router-dom");
   const { AuthProvider } = await import("../auth");
   const { SettingsPanel } = await import("../SettingsPanel");
-  const { clearToasts } = await import("../toast");
+  const { clearToasts, ToastHost } = await import("../toast");
   t.after(clearToasts);
   const other = makeRole("role-test", "test", "测试", "role");
   const state = { attempted: false, reads: 0, removed: false, submitted: "" };
@@ -633,6 +619,7 @@ async function setupSettings(t: TestContext, writeStatus: number, readStatus: nu
     const path = String(input);
     if (init?.method === (post ? "POST" : action === "移除覆盖" ? "DELETE" : "PUT") && path === writePath) {
       state.attempted = true;
+      state.removed = action === "移除覆盖" && writeStatus === 404;
       state.submitted = String(init.body);
       const conflict = action === "标记已知悉" ? "BUILTIN_BASELINE_CHANGED" : "ROLE_CONFIG_VERSION_CONFLICT";
       return Response.json({ error_code: writeStatus === 409 ? conflict : "FORBIDDEN" }, { status: writeStatus });
@@ -653,7 +640,7 @@ async function setupSettings(t: TestContext, writeStatus: number, readStatus: nu
         ...(creating ? { version: 1, instructions_markdown: "乙先保存的正文" } : {}) } }]);
   });
   await act(async () => root.render(
-    <MemoryRouter><AuthProvider><SettingsPanel projectId={projectId} variant="page" /></AuthProvider></MemoryRouter>,
+    <MemoryRouter><AuthProvider><SettingsPanel projectId={projectId} variant="page" /><ToastHost /></AuthProvider></MemoryRouter>,
   ));
   await click("长期指令");
   if (creating) assert.equal(fixture.container.querySelector("textarea")?.value, "");
@@ -744,6 +731,15 @@ test("没有未保存改动时，读权复核成功也应保留知悉失败提�
   assert.match(container.querySelector(".role-inline-error")?.textContent ?? "", /无权修改/);
 });
 
+test("移除覆盖返回 404 时重新读取项目清单，保留草稿直至主动回落", async (t) => {
+  const { container, state, click } = await setupSettings(t, 404, 200, "p1", "移除覆盖");
+  assert.equal(state.reads, 1);
+  assert.equal(container.querySelector("textarea")?.value, "私有草稿");
+  await click("重置");
+  assert.equal(container.querySelector("textarea")?.value, "");
+  assert.doesNotMatch(container.textContent ?? "", /移除覆盖/);
+});
+
 test("项目设置只有主动移除覆盖成功才丢弃当前草稿并回落到全局", async (t) => {
   const { container, state, click } = await setupSettings(t, 409, 200, "p1");
   let attempts = 0;
@@ -760,6 +756,19 @@ test("项目设置只有主动移除覆盖成功才丢弃当前草稿并回落�
   assert.doesNotMatch(container.textContent ?? "", /移除覆盖/);
 });
 
+for (const status of [403, 409]) {
+  test(`无改动保存返回 ${status}，刷新后保留行内与浮动提示，再编辑才清除`, async (t) => {
+    const { container, dom, state, fill } = await setupSettings(t, status, 200, null, "保存配置", false);
+    assert.equal(state.reads, 1);
+    assert.equal(container.querySelector("textarea")?.value, status === 403 ? "已保存指令" : "最新正文");
+    const reason = status === 403 ? /保存失败：当前账号无权修改/ : /保存失败：角色配置已变更/;
+    assert.match(container.querySelector(".rw-editor .app-feedback")?.textContent ?? "", reason);
+    assert.match(dom.window.document.querySelector(".app-toast")?.textContent ?? "", reason);
+    await fill("textarea", "重新编辑");
+    assert.ok(!dom.window.document.querySelector(".app-toast, .rw-editor .app-feedback"));
+  });
+}
+
 test("设置页保存失败只属于本次草稿，重置、再次编辑及切换角色都会清除失败态", async (t) => {
   const { container, click, fill } = await setupSettings(t, 409, 200);
   const label = () => container.querySelector(".rw-editor .rw-btn-primary")?.textContent;
@@ -767,6 +776,7 @@ test("设置页保存失败只属于本次草稿，重置、再次编辑及切�
   assert.equal(container.querySelector("textarea")?.value, "私有草稿");
   await click("重置");
   assert.equal(container.querySelector("textarea")?.value, "最新正文");
+  assert.ok(!container.ownerDocument.querySelector(".app-toast, .rw-editor .app-feedback"));
   await fill("textarea", "重新编辑");
   assert.equal(label(), "保存配置");
   assert.doesNotMatch(container.textContent ?? "", /保存失败/);
