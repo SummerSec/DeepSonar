@@ -18,6 +18,7 @@ import {
   getManagedDeterministicExecutor,
   setManagedDeterministicExecutor,
 } from "./verify-deterministic.js";
+import { runManagedDeterministicVerification } from "./deterministic-poc-verifier.js";
 
 const PROJECT_ID = "00000000-0000-4000-8000-000000000001";
 const ORIGIN_JOB_ID = "00000000-0000-4000-8000-000000000010";
@@ -605,4 +606,65 @@ test("workdir 逃逸出 /workspace 时在 beforeProvision 与 runner.provision �
   assert.equal(beforeProvisionCalls, 0, "workdir 逃逸不得调用 beforeProvision");
   assert.equal(res.attack.exit_code, 126);
   assert.match(res.attack.stderr, /workdir 逃逸出 \/workspace/);
+});
+
+test("authorizationVerified=false 经 runManagedDeterministicVerification 返回 authorization_not_verified 且不含 observation_invalid", async () => {
+  const runner: SandboxRunner = {
+    async provision(input: ProvisionInput) {
+      return { sandboxId: `sb-never-${input.jobId}` };
+    },
+    async cancelProvision() {},
+    async destroy() {},
+    async isAlive() {
+      return false;
+    },
+    async openTerminal() {
+      throw new Error("unsupported");
+    },
+    hostOf() {
+      throw new Error("hostOf must not be called");
+    },
+    async ensureHost() {
+      throw new Error("ensureHost must not be called");
+    },
+    async listResources() {
+      return [];
+    },
+    async destroyResource() {},
+  };
+  const exec = createSandboxManagedDeterministicExecutor({ runner });
+  const spec = makeSpec();
+  const res = await runManagedDeterministicVerification({
+    nodeId: "fact-node-1",
+    verifierJobId: VERIFIER_JOB_ID,
+    rawSpec: spec,
+    policy: {
+      findingId: FINDING_ID,
+      subjectRevision: spec.subject_revision,
+      allowedScopes: ["https://target.example"],
+      allowedRuntimeImageKeys: ["deepsonar-base"],
+      authorizationVerified: false,
+      allowEgress: false,
+      originJobId: ORIGIN_JOB_ID,
+    },
+    executor: exec,
+    context: {
+      verifyJobId: VERIFY_JOB_ID,
+      attemptId: ATTEMPT_ID,
+      runtimeImageRef: IMAGE_REF,
+      runtimeImageKey: "deepsonar-base",
+      allowEgress: false,
+      authorizationVerified: false,
+      sandboxLimits: VALID_LIMITS,
+    },
+  });
+  assert.equal(res.ok, false);
+  assert.ok(
+    res.evaluation.error_codes.includes("authorization_not_verified"),
+    `expected authorization_not_verified, got ${JSON.stringify(res.evaluation.error_codes)}`,
+  );
+  assert.ok(
+    !res.evaluation.error_codes.includes("observation_invalid"),
+    `must not contain observation_invalid, got ${JSON.stringify(res.evaluation.error_codes)}`,
+  );
 });

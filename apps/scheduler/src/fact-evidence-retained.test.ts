@@ -98,3 +98,52 @@ test("deterministic-verify and cas URIs are denied by default and require matchi
   assert.equal((await check([{ uri: `deterministic-verify/sha256/${sha.slice(0, 2)}/${sha}`, sha256: otherSha }], new Set([sha]))).reason, "evidence_scope_mismatch");
   assert.equal((await check([{ uri: "deterministic-verify/sha256/not-a-digest", sha256: sha }], new Set([sha]))).reason, "evidence_scope_mismatch");
 });
+
+test("platform_verifier CAS bytes verify under allowlist and reject tampering", async () => {
+  const { getSharedAssetBlobStore } = await import("./blob-store/index.js");
+  const bytes = Buffer.from(`deterministic-verify-cas-proof-${randomUUID()}`);
+  const sha = createHash("sha256").update(bytes).digest("hex");
+  const key = `deterministic-verify/sha256/${sha.slice(0, 2)}/${sha}`;
+  const casUri = `cas://sha256/${sha}`;
+  const store = getSharedAssetBlobStore();
+  try {
+    await store.put(key, bytes, { contentType: "application/json" });
+    const allow = new Set([sha]);
+    const okCas = await inspectFactRetainedEvidence(
+      "job",
+      "attempt",
+      [{ uri: casUri, sha256: sha }],
+      criterionEvidenceBudget(),
+      "/not-used",
+      { allowPlatformVerifierCasDigests: allow },
+    );
+    assert.equal(okCas.readable, true);
+    assert.equal(okCas.observed[casUri], sha);
+
+    const okDet = await inspectFactRetainedEvidence(
+      "job",
+      "attempt",
+      [{ uri: key, sha256: sha }],
+      criterionEvidenceBudget(),
+      "/not-used",
+      { allowPlatformVerifierCasDigests: allow },
+    );
+    assert.equal(okDet.readable, true);
+    assert.equal(okDet.observed[key], sha);
+
+    await store.delete(key);
+    await store.put(key, Buffer.from("tampered-bytes"), { contentType: "application/json" });
+    const tampered = await inspectFactRetainedEvidence(
+      "job",
+      "attempt",
+      [{ uri: casUri, sha256: sha }],
+      criterionEvidenceBudget(),
+      "/not-used",
+      { allowPlatformVerifierCasDigests: allow },
+    );
+    assert.equal(tampered.readable, false);
+    assert.match(tampered.reason ?? "", /evidence_content_mismatch/);
+  } finally {
+    await store.delete(key).catch(() => {});
+  }
+});
