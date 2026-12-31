@@ -1671,18 +1671,47 @@ test("invokeDurableCompletion logs redacted warning before returning 503 COMPLET
   }
 });
 
-test("#2014 request_shared_asset 遇到已归档或已清理资产的拒绝反馈不包含物理路径或 blob_uri", () => {
-  const archivedRepair = "该资产已归档或清理，不在当前活跃目录中。请先调用 list_shared_assets 重新核对可用候选。";
-  const note = buildAgentOperationNote({
-    operationId: "request_shared_asset",
-    statusCode: 409,
-    body: {
-      accepted: false,
-      error_code: "SHARED_ASSET_UNAVAILABLE",
-      repair: { next_action: archivedRepair },
-    },
-    allowedOperationIds: ["list_shared_assets", "request_shared_asset"],
-  });
-  assert.equal(note, archivedRepair);
-  assert.doesNotMatch(note, /blob_uri|shared-assets\/sha256|\/var\/|\/data\/|BLOB_DIR/i);
+test("#2147 请求已归档或已清理的冻结版本时，真实拒绝反馈指示停止补取且不泄露路径", async () => {
+  const { executeRequestSharedAsset, SharedAssetDeliveryRejectionError } = await import("../shared-assets/on-demand-delivery.js");
+  const projectId = randomUUID();
+  const version_id = randomUUID();
+  const sha256 = "a".repeat(64);
+  const candidate = { asset_id: randomUUID(), version_id, sha256, project_id: projectId, scope: "project", bytes: 7 };
+  const generation = randomUUID();
+  for (const archived of [true, false]) {
+    let checked = false;
+    // SAFETY: 请求在只读核验阶段拒绝，夹具只提供作业和版本两条查询。
+    const db = (async (parts: TemplateStringsArray) => {
+      const query = parts.join(" ");
+      if (query.includes("FROM jobs j")) return [{ job_status: "running", leased: true, attempt_status: "active",
+        cancel_requested: false, recorded_generation: generation }];
+      assert.match(query, /FROM shared_asset_versions v/);
+      checked = true;
+      return archived ? [{ ...candidate, content_sha256: sha256, scope_type: "project", asset_status: "archived",
+        blob_uri: "/data/shared-assets/sha256/private" }] : [];
+    }) as unknown as typeof sql;
+    await assert.rejects(executeRequestSharedAsset({
+      jobId: randomUUID(), attemptId: randomUUID(), projectId, db, jobType: "audit",
+      volumeGeneration: generation, runtime: null, materializeBlob: async () => assert.fail("禁止读取原件"),
+      // SAFETY: 只读核验只消费冻结的角色、工具和候选字段。
+      snapshot: { name: "audit", role_kind: "role", platform_tools: ["list_shared_assets", "request_shared_asset"],
+        shared_assets: [candidate] } as Parameters<typeof executeRequestSharedAsset>[0]["snapshot"],
+    }, { idempotencyKey: randomUUID(), rawPayload: { version_id, content_sha256: sha256 } }), (error: unknown) => {
+      assert.ok(error instanceof SharedAssetDeliveryRejectionError);
+      const rejection = error.rejection;
+      assert.equal(rejection.errorCode, "shared_asset_unavailable");
+      assert.equal(rejection.retryable, false);
+      const note = buildAgentOperationNote({
+        operationId: "request_shared_asset", statusCode: rejection.statusCode,
+        body: { accepted: false, error_code: rejection.errorCode, repair: { next_action: rejection.next_action } },
+        allowedOperationIds: ["list_shared_assets", "request_shared_asset"],
+      });
+      assert.ok(note);
+      assert.equal(note, rejection.next_action);
+      assert.match(note, /不要重复请求/);
+      assert.doesNotMatch(JSON.stringify({ rejection, note }), /blob_uri|shared-assets\/sha256|\/var\/|\/data\/|BLOB_DIR/i);
+      return true;
+    });
+    assert.equal(checked, true);
+  }
 });
