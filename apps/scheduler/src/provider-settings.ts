@@ -812,20 +812,15 @@ export function extractDeclaredInferenceProtocol(settingsConfig: unknown): Infer
   return asInferenceWireProtocol(readSettingsWireApi(settingsConfig));
 }
 
-/**
- * Effective inference wire protocol for Credential health probes (#624).
- * Prefer settingsConfig declaration; otherwise match create-path defaults:
- * anthropic → anthropic-messages, openai → openai-responses.
- * Throws when settings declare an unrecognized api/protocol string.
- */
-export function extractInferenceProtocol(settingsConfig: unknown, provider: string): InferenceWireProtocol {
+/** 原生设置的显式协议优先；没有声明时使用 Job 解析的协议，声明无效则拒绝探测。 */
+export function extractInferenceProtocol(settingsConfig: unknown, defaultProtocol: InferenceWireProtocol): InferenceWireProtocol {
   const raw = readSettingsWireApi(settingsConfig);
   if (raw) {
     const declared = asInferenceWireProtocol(raw);
     if (!declared) throw new Error(`不支持的推理协议：${raw}`);
     return declared;
   }
-  return provider === "anthropic" ? "anthropic-messages" : "openai-responses";
+  return defaultProtocol;
 }
 
 function pushUniqueModelId(found: string[], value: unknown): void {

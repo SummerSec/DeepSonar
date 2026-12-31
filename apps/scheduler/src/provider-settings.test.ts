@@ -832,20 +832,23 @@ test("#624 extractInferenceProtocol prefers settings api and rejects unsupported
     extractInferenceProtocol,
     readSettingsWireApi,
   } = await import("./provider-settings.js");
+  const { resolveWireProtocolForJob } = await import("./domains/provider-adapter/unified-gateway.js");
+  const openai = resolveWireProtocolForJob({ provider: "openai", agentCli: "pi" });
+  const anthropic = resolveWireProtocolForJob({ provider: "anthropic", agentCli: "pi" });
   assert.equal(
-    extractInferenceProtocol({ providers: { deepsonar: { api: "openai-responses" } } }, "anthropic"),
+    extractInferenceProtocol({ providers: { deepsonar: { api: "openai-responses" } } }, anthropic),
     "openai-responses",
   );
   assert.equal(
-    extractInferenceProtocol({ providers: { deepsonar: { api: "openai-completions" } } }, "openai"),
+    extractInferenceProtocol({ providers: { deepsonar: { api: "openai-completions" } } }, openai),
     "openai-completions",
   );
-  assert.equal(extractInferenceProtocol({}, "openai"), "openai-responses");
-  assert.equal(extractInferenceProtocol({}, "anthropic"), "anthropic-messages");
+  assert.equal(extractInferenceProtocol({}, openai), "openai-responses");
+  assert.equal(extractInferenceProtocol({}, anthropic), "anthropic-messages");
   assert.equal(extractDeclaredInferenceProtocol({}), null);
   assert.equal(readSettingsWireApi({ providers: { x: { api: "grpc-weird" } } }), "grpc-weird");
   assert.throws(
-    () => extractInferenceProtocol({ providers: { x: { api: "grpc-weird" } } }, "openai"),
+    () => extractInferenceProtocol({ providers: { x: { api: "grpc-weird" } } }, openai),
     /不支持的推理协议：grpc-weird/,
   );
 });

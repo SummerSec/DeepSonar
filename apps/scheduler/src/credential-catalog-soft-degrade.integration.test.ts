@@ -10,7 +10,7 @@ if (!testDatabaseUrl) {
     skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
   }, () => {});
 } else {
-  test("unreachable /models still saves credential; RoleConfig upsert without bindings", async () => {
+  test("凭据目录降级、连接探测与角色配置", async (t) => {
     const adminUrl = new URL(testDatabaseUrl);
     adminUrl.pathname = "/postgres";
     const admin = postgres(adminUrl.toString(), { max: 1 });
@@ -59,6 +59,69 @@ if (!testDatabaseUrl) {
           payload: payload === undefined ? undefined : JSON.stringify(payload),
         }) as unknown as Promise<InjectResponse>);
       const json = (response: InjectResponse) => JSON.parse(response.payload) as Record<string, any>;
+
+      await t.test("#2038 Web 凭据用元数据探测推理，目录 401 不覆盖就绪证据", async (t) => {
+        const { loadReadiness } = await import("./readiness.js");
+        const upstream = Fastify();
+        t.after(() => upstream.close());
+        const calls: Array<[string, string, string | undefined]> = [];
+        let inferenceStatus = 200;
+        upstream.all<{ Body: { model: string } }>("/*", (req, reply) => {
+          calls.push([req.method, req.url, req.body?.model]);
+          if (req.url === "/v1/models") return reply.code(401).send({});
+          if (req.url === "/v1/chat/completions" || req.url === "/v1/messages") return reply.code(inferenceStatus).send({});
+          return reply.code(404).send({});
+        });
+        const base_url = await upstream.listen({ host: "127.0.0.1", port: 0 });
+        const projectId = randomUUID();
+        await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'probe-2038')`;
+        for (const { provider, model, metadata, path } of [
+          { provider: "openai", model: "group/chat", metadata: { default_model: "group/chat", wire_protocol: "openai-completions" }, path: "/v1/chat/completions" },
+          { provider: "anthropic", model: "default", metadata: { default_model: "default" }, path: "/v1/messages" },
+          { provider: "anthropic", model: "enabled", metadata: { enabled_models: ["enabled", "second"] }, path: "/v1/messages" },
+        ]) {
+          const draft = { provider, secret: randomUUID(), metadata: { base_url, ...metadata }, settings_config: {}, agent_cli: null };
+          const preview = await request("POST", "/credentials/models/preview", draft);
+          assert.equal(preview.statusCode, 200, preview.payload);
+          assert.equal(json(preview).state, "probe_failed");
+          assert.equal(json(preview).error_category, "unknown");
+          assert.deepEqual(calls.splice(0), [["GET", "/v1/models", undefined]]);
+          const created = await request("POST", "/credentials", { ...draft, project_id: projectId, name: `probe-${model}` });
+          assert.equal(created.statusCode, 201, created.payload);
+          const id = String(json(created).id);
+          const [row] = await sql`SELECT settings_config_json, model_catalog_json, model_catalog_fetched_at FROM credentials WHERE id = ${id}`;
+          assert.deepEqual(row.settings_config_json, {});
+          assert.deepEqual(row.model_catalog_json, []);
+          assert.equal(row.model_catalog_fetched_at, null);
+
+          const tested = await request("POST", `/credentials/${id}/test`, {});
+          assert.equal(tested.statusCode, 200, tested.payload);
+          assert.deepEqual(calls.splice(0), [["POST", path, model]]);
+          assert.equal(json(tested).ok, true);
+          assert.equal(json(tested).probe_path, "inference");
+          assert.equal(tested.payload.includes(draft.secret), false);
+          const [health] = await sql`SELECT health_status, health_error_category FROM credentials WHERE id = ${id}`;
+          assert.equal(health.health_status, "ok");
+          assert.equal(health.health_error_category, null);
+          if (provider !== "openai") continue;
+
+          const refresh = await request("POST", `/credentials/${id}/models`, {});
+          assert.equal(json(refresh).state, "probe_failed");
+          const { checks } = await loadReadiness(sql, { projectId });
+          assert.ok(checks.some((check) => check.credential?.credential_id === id && check.code === "CREDENTIAL_TEST_READY"));
+          assert.deepEqual(calls.splice(0), [["GET", "/v1/models", undefined]]);
+
+          inferenceStatus = 401;
+          const rejected = await request("POST", `/credentials/${id}/test`, {});
+          assert.deepEqual(calls.splice(0), [["POST", path, model]]);
+          assert.equal(json(rejected).ok, false);
+          assert.equal(json(rejected).category, "authentication");
+          const [failure] = await sql`SELECT health_status, health_error_category FROM credentials WHERE id = ${id}`;
+          assert.equal(failure.health_status, "error");
+          assert.equal(failure.health_error_category, "authentication");
+          inferenceStatus = 200;
+        }
+      });
 
       globalThis.fetch = (async () => {
         throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:8088"), { code: "ECONNREFUSED" });
