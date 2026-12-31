@@ -473,9 +473,9 @@ export function SharedAssetDetailDrawer({
                 <div className="space-y-1 border-t border-[var(--line)] pt-2 text-[var(--muted)]">
                   <p>
                     保留策略：{details.retention.enabled && details.retention.retention_days
-                      ? `已开启（${details.retention.retention_days} 天，到期可恢复归档）`
+                      ? `已开启（${details.retention.retention_days} 天，到期${details.retention.action === "purge" ? "永久删除" : "可恢复归档"}）`
                       : "未开启自动归档"}
-                    {details.retention.expires_at ? ` · 预计归档 ${formatDate(details.retention.expires_at)}` : ""}
+                    {details.retention.expires_at ? ` · 预计${details.retention.action === "purge" ? "永久删除" : "归档"} ${formatDate(details.retention.expires_at)}` : ""}
                   </p>
                   {details.retention.hold_reasons.length > 0 && (
                     <div className="flex flex-wrap gap-1.5">

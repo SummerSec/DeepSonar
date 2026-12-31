@@ -13,7 +13,12 @@ async function setup(t: TestContext) {
   const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true });
   const { createRoot } = await import("react-dom/client");
-  const root = createRoot(document.getElementById("root")!);
+  const { ConfirmDialogProvider } = await import("./components/ConfirmDialog");
+  const rawRoot = createRoot(document.getElementById("root")!);
+  const root = {
+    render: (view: React.ReactNode) => rawRoot.render(<ConfirmDialogProvider>{view}</ConfirmDialogProvider>),
+    unmount: () => rawRoot.unmount(),
+  };
   t.after(() => {
     act(() => root.unmount());
     dom.window.close();
@@ -1275,6 +1280,7 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
       project_id: "proj-usage",
       dry_run: body?.dry_run !== false,
       retention_enabled: true,
+      purge_enabled: false, purge_candidates: [], limit: body.limit ?? 100,
       retention_days: currentPolicy.retention_days,
       canvas_artifact_retention_days: currentPolicy.canvas_artifact_retention_days,
       archived_purge_days: currentPolicy.archived_purge_days,
@@ -1306,7 +1312,7 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
 
   await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="proj-usage" /></AuthProvider></MemoryRouter>));
   assert.match(document.body.textContent!, /未观察到交付或引用（候选绑定记录 4）/);
-  assert.match(document.body.textContent!, /已开启（活跃 90 天归档 · 归档 30 天清理 · 画布工件 7 天清理）/);
+  assert.match(document.body.textContent!, /活跃资产 90 天后归档 · 未授权永久删除/);
   assert.doesNotMatch(document.body.textContent!, /仅在显式开启后/);
   assert.doesNotMatch(document.body.textContent!, /已被报告引用或存在已交付新版的资产始终受保护/);
 
@@ -1342,18 +1348,18 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
   }
 
   const retentionCheckbox = [...document.querySelectorAll<HTMLInputElement>("input[type=checkbox]")].find((el) =>
-    el.parentElement?.textContent?.includes("启用自动归档与清理"),
+    el.parentElement?.textContent?.includes("启用自动归档"),
   );
   assert.ok(retentionCheckbox);
   assert.equal(retentionCheckbox.checked, true);
   await act(async () => { retentionCheckbox.click(); });
   await click("保存保留策略");
-  assert.deepEqual(policyUpdates, [{ retention_enabled: false, retention_days: 90, archived_purge_days: 30, canvas_artifact_retention_days: 7 }]);
+  assert.deepEqual(policyUpdates, [{ retention_enabled: false, retention_days: 90, archived_purge_days: 30, canvas_artifact_retention_days: 7, purge_enabled: false }]);
   assert.match(document.body.textContent!, /已关闭/);
   await act(async () => { retentionCheckbox.click(); });
   await click("保存保留策略");
-  assert.deepEqual(policyUpdates.at(-1), { retention_enabled: true, retention_days: 90, archived_purge_days: 30, canvas_artifact_retention_days: 7 });
-  assert.match(document.body.textContent!, /已开启（活跃 90 天归档 · 归档 30 天清理 · 画布工件 7 天清理）/);
+  assert.deepEqual(policyUpdates.at(-1), { retention_enabled: true, retention_days: 90, archived_purge_days: 30, canvas_artifact_retention_days: 7, purge_enabled: false });
+  assert.match(document.body.textContent!, /活跃资产 90 天后归档 · 未授权永久删除/);
 
   const days = document.querySelector<HTMLInputElement>("input[type=number]")!;
   const enterDays = (value: string) => act(async () => {
@@ -1364,7 +1370,7 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
     await enterDays(value);
     await click("保存保留策略");
     assert.equal(document.activeElement, button("保存保留策略"));
-    assert.deepEqual(policyUpdates.at(-1), { retention_enabled: true, retention_days: expected, archived_purge_days: 30, canvas_artifact_retention_days: 7 });
+    assert.deepEqual(policyUpdates.at(-1), { retention_enabled: true, retention_days: expected, archived_purge_days: 30, canvas_artifact_retention_days: 7, purge_enabled: false });
   }
   const savedCount = policyUpdates.length;
   for (const value of ["90.5", "0", "", "3651"]) {
@@ -1378,12 +1384,12 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
 
   eligible = 1;
   for (const edit of [() => enterDays("30"), () => act(async () => { retentionCheckbox.click(); })]) {
-    await click("预览归档影响");
+    await click("预览清理影响");
     assert.ok(button("本次最多归档 1 项"));
     const calls = sweepCalls.length;
     await edit();
     assert.equal(button("本次最多归档 1 项"), undefined);
-    const previewButton = button("预览归档影响")!;
+    const previewButton = button("预览清理影响")!;
     assert.equal(previewButton.disabled, true);
     await act(async () => { previewButton.click(); });
     assert.equal(sweepCalls.length, calls);
@@ -1397,31 +1403,32 @@ test("#1807 共享资产列表与详情抽屉诚实展示使用观测、受保�
 
   for (const total of [100, 101]) {
     eligible = total;
-    await click("预览归档影响");
+    await click("预览清理影响");
     assert.deepEqual(sweepCalls.at(-1), { dry_run: true });
     assert.ok(document.body.textContent!.includes(`待归档 ${total} 项`));
     await click("本次最多归档 100 项");
-    assert.deepEqual(sweepCalls.at(-1), { dry_run: false, limit: 100 });
-    assert.equal(document.activeElement, button("预览归档影响"));
+    assert.deepEqual(sweepCalls.at(-1), { dry_run: false, limit: 100,
+      confirm_archive: Array.from({ length: 100 }, (_, i) => ({ asset_id: `asset-usage-${i + 1}`, current_version: 2 })) });
+    assert.equal(document.activeElement, button("预览清理影响"));
     assert.match(document.body.textContent!, /本次归档 100 项/);
     assert.doesNotMatch(document.body.textContent!, /本次最多归档|待归档/);
-    await click("预览归档影响");
+    await click("预览清理影响");
     assert.ok(document.body.textContent!.includes(`待归档 ${total - 100} 项`));
     assert.equal(Boolean(button("本次最多归档 1 项")), total === 101);
   }
   // 预览后新增到期资产也不得突破用户看到的上限。
   eligible = 2;
   await click("本次最多归档 1 项");
-  assert.deepEqual(sweepCalls.at(-1), { dry_run: false, limit: 1 });
+  assert.deepEqual(sweepCalls.at(-1), { dry_run: false, limit: 1, confirm_archive: [{ asset_id: "asset-usage-1", current_version: 2 }] });
   assert.match(document.body.textContent!, /本次归档 1 项/);
   assert.equal(eligible, 1);
 
-  await click("预览归档影响");
+  await click("预览清理影响");
   t.mock.method(api, "sweepSharedAssetRetention", async () => { throw new Error("模拟断线"); });
   await click("本次最多归档 1 项");
-  assert.match(document.body.textContent!, /无法确认归档结果，请重新预览/);
+  assert.match(document.body.textContent!, /无法确认清理结果，请重新预览/);
   assert.doesNotMatch(document.body.textContent!, /本次最多归档|待归档/);
-  assert.equal(document.activeElement, button("预览归档影响"));
+  assert.equal(document.activeElement, button("预览清理影响"));
 });
 
 test("#1806 分类显示词表覆盖全部新增格式与审计证据代码，业务标签筛选与内容分类独立传递", async t => {
@@ -1520,10 +1527,81 @@ test("只读视角展示保留策略摘要且不渲染空白折叠面板或冗�
     counts: emptyCounts(0),
   }));
   await act(async () => root.render(<MemoryRouter><AuthProvider><SharedAssetsPanel projectId="proj-viewer" /></AuthProvider></MemoryRouter>));
-  assert.match(document.body.textContent!, /保留与两阶段清理策略 · 已开启（活跃 90 天归档 · 归档 30 天清理 · 画布工件 7 天清理）/);
+  assert.match(document.body.textContent!, /活跃资产 90 天后归档 · 未授权永久删除/);
   assert.equal(document.querySelector("details"), null);
   assert.doesNotMatch(document.body.textContent!, /仅在显式开启后/);
   assert.doesNotMatch(document.body.textContent!, /已被报告引用或存在已交付新版的资产始终受保护/);
+});
+
+test("#2147 跨项目清空草稿和删除清单，取消不发送，二次确认只发送所见版本", async t => {
+  const { root, document, button, click } = await setup(t);
+  const { SharedAssetRetentionPanel } = await import("./components/SharedAssetRetentionPanel");
+  const item = { asset_id: "id", logical_key: "docs/report.txt", lifecycle: "project_reusable", current_version: 2,
+    purge_at: "2026-12-31T08:00:00Z" };
+  const calls: unknown[] = [];
+  t.mock.method(api, "sweepSharedAssetRetention", async (id: string, body: unknown) => {
+    calls.push([id, body]);
+    return { candidates: [], purge_candidates: [item], limit: 100, protected_counts: {}, eligible_count: 0,
+      archived_purge_eligible_count: 1, canvas_artifacts_eligible_count: 0, archived_count: 0, archived_purged_count: 1 };
+  });
+  const saves: unknown[] = [];
+  t.mock.method(api, "updateSharedAssetPolicy", async (id: string, patch: unknown) => {
+    saves.push([id, patch]);
+    return { purge_enabled: true };
+  });
+  const show = async (id: string, purge: boolean) => act(async () => root.render(
+    <SharedAssetRetentionPanel projectId={id} policy={{ project_id: id, revision: 1, platform_enabled: false,
+      retention_enabled: true, purge_enabled: purge }} writable busy={false}
+      setPolicy={() => {}} setBusy={() => {}} setError={() => {}} setNotice={() => {}} onRefresh={() => {}} />
+  ));
+  await show("a", false);
+  const checkbox = () => document.querySelectorAll<HTMLInputElement>("input[type=checkbox]")[1]!;
+  await act(async () => checkbox().click());
+  await click("保存保留策略");
+  assert.match(document.body.textContent!, /所有版本均无法恢复/);
+  await click("取消");
+  assert.equal(saves.length, 0);
+  await show("b", false);
+  assert.equal(checkbox().checked, false);
+  assert.equal(button("撤销修改"), undefined);
+  await show("c", true);
+  await click("预览清理影响");
+  assert.match(document.body.textContent!, /每批合计最多 100 项.*docs\/report.txt/);
+  await click("永久删除 1 项");
+  assert.ok(button("步骤 2：永久删除")?.disabled);
+  await click("取消");
+  assert.equal(calls.length, 1);
+  await show("d", true);
+  assert.equal(button("永久删除 1 项"), undefined);
+  await click("预览清理影响");
+  await click("永久删除 1 项");
+  await click("步骤 1：解锁");
+  await click("步骤 2：永久删除");
+  assert.deepEqual(calls.at(-1), ["d", { dry_run: false, limit: 1, confirm_archive: [], confirm_purge: [item] }]);
+});
+
+test("#2147 人工保留时隐藏删除，切换项目取消解除操作", async t => {
+  const { root, document, button, click } = await setup(t);
+  const { AuthProvider } = await import("./auth");
+  const { SharedAssetsPanel } = await import("./SharedAssetsPanel");
+  const asset = { ...asAsset(preview(1)), scope_type: "project", review_hold: true, logical_key: "review.txt" };
+  t.mock.method(api, "authStatus", async () => ({ auth_required: false }));
+  t.mock.method(api, "sharedAssetPolicy", async (project_id: string) => ({ project_id, platform_enabled: false, revision: 1 }));
+  t.mock.method(api, "projectSharedAssets", async (projectId: string) => ({
+    items: projectId === "a" ? [asset] : [], offset: 0, limit: 50, result_revision: "f".repeat(64),
+    counts: emptyCounts(projectId === "a" ? 1 : 0),
+  }));
+  const update = t.mock.method(api, "setSharedAssetReviewHold", async () => assert.fail("不能解除旧项目的保留"));
+  const show = (id: string) => act(async () => root.render(
+    <MemoryRouter><AuthProvider><SharedAssetsPanel projectId={id} /></AuthProvider></MemoryRouter>
+  ));
+  await show("a");
+  assert.equal(button("删除 review.txt"), undefined);
+  await click("解除保留");
+  assert.match(document.body.textContent!, /解除审核保留？/);
+  await show("b");
+  assert.doesNotMatch(document.body.textContent!, /解除审核保留？/);
+  assert.equal(update.mock.callCount(), 0);
 });
 
 test("#2014 活跃/归档切换、归档恢复成功与冲突保留、只读视角隐藏恢复按钮", async t => {
@@ -1538,6 +1616,8 @@ test("#2014 活跃/归档切换、归档恢复成功与冲突保留、只读视�
     id: "arch-1",
     version_id: "arch-ver-2",
     logical_key: "docs/old-archived.md",
+    retention: { action: "purge", enabled: true, retention_days: 30, eligible: false,
+      expires_at: "2026-12-31T08:00:00Z", hold_reasons: ["within_archive_grace_window"] },
     status: "archived",
     archived_at: "2026-12-01T08:00:00Z",
   };
@@ -1578,6 +1658,7 @@ test("#2014 活跃/归档切换、归档恢复成功与冲突保留、只读视�
   assert.equal(queries.at(-1)?.status, "archived");
   assert.match(document.body.textContent!, /docs\/old-archived\.md/);
   assert.match(document.body.textContent!, /归档于/);
+  assert.match(document.body.textContent!, /预计永久删除.*仍在归档清理宽限期内/);
   assert.equal(button("预览 docs/old-archived.md"), undefined);
   assert.equal(button("编辑 docs/old-archived.md"), undefined);
   assert.equal(button("下载 docs/old-archived.md"), undefined);
