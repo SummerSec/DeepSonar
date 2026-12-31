@@ -1,5 +1,5 @@
 import {
-  assetFacets, type AssetClassification, type AssetClassificationDetail, type AssetClassificationOverride,
+  assetFacets, DeviceLeaseReleaseResponse, type AssetClassification, type AssetClassificationDetail, type AssetClassificationOverride,
   type AssetSelections, type FindingAttentionScope, type FindingInconclusiveBody, type FindingVerificationControl,
   type SharedAssetArtifactRole, type SharedAssetDirectorySort, type SharedAssetLifecycle, type SharedAssetListStatus,
   type SharedAssetRetentionAction, type SharedAssetRetentionProjection, type SharedAssetRetentionSweepResult,
@@ -501,6 +501,7 @@ export interface SharedAsset {
   archived_at?: string | null;
   restored_at?: string | null;
   current_version: number;
+  review_hold?: boolean;
   metadata_etag: string;
   version_id: string;
   version: number;
@@ -641,6 +642,7 @@ export interface SharedAssetDeleteResult {
 }
 
 export interface SharedAssetPolicy {
+  purge_enabled?: boolean;
   project_id: string;
   platform_enabled: boolean;
   retention_enabled?: boolean;
@@ -655,6 +657,7 @@ export interface SharedAssetPolicy {
 
 export type SharedAssetPolicyPatch = {
   platform_enabled?: boolean;
+  purge_enabled?: boolean;
   retention_enabled?: boolean;
   retention_days?: number | null;
   canvas_artifact_retention_days?: number;
@@ -2907,14 +2910,7 @@ export interface DeviceRegistry {
 }
 
 /** 一次写操作向每个已配置 rig 的推送结果。 */
-export interface DeviceRigPush {
-  rig: string;
-  devices: number;
-  ok: boolean;
-  revision?: number;
-  mode?: string;
-  reason?: string;
-}
+export type DeviceRigPush = DeviceLeaseReleaseResponse["rig_pushes"][number];
 
 export interface DeviceRegistrationBody {
   key: string;
@@ -2946,11 +2942,14 @@ export const api = {
       "DELETE",
       `/devices/${id}`,
     ),
-  releaseDeviceLease: (id: string) =>
-    send<{ released: number; rig_pushes: DeviceRigPush[] }>(
-      "POST",
-      `/device-leases/${id}/release`,
-    ),
+  releaseDeviceLease: async (id: string) => {
+    const path = `/device-leases/${id}/release`;
+    const receipt = DeviceLeaseReleaseResponse.safeParse(await send<unknown>("POST", path));
+    if (!receipt.success) throw new ApiResponseFormatError({
+      path, status: 200, reason: "invalid_shape", message: "租约释放结果不完整，请刷新列表核对。",
+    });
+    return receipt.data;
+  },
 
   dashboardOverview: () => get<DashboardOverview>("/dashboard/overview"),
   dashboardOps: () => get<DashboardOps>("/dashboard/ops"),
@@ -3316,7 +3315,14 @@ export const api = {
       `/projects/${projectId}/shared-assets/policy`,
       typeof input === "boolean" ? { platform_enabled: input } : input,
     ),
-  sweepSharedAssetRetention: (projectId: string, body: { dry_run?: boolean; limit?: number } = { dry_run: true }) =>
+  setSharedAssetReviewHold: (id: string, review_hold: boolean) =>
+    send<{ id: string; review_hold: boolean }>("PATCH", `/shared-assets/${encodeURIComponent(id)}/review-hold`, { review_hold }),
+  sweepSharedAssetRetention: (projectId: string, body: {
+    dry_run?: boolean;
+    limit?: number;
+    confirm_archive?: { asset_id: string; current_version: number }[];
+    confirm_purge?: SharedAssetRetentionSweepResult["purge_candidates"];
+  } = { dry_run: true }) =>
     send<SharedAssetRetentionSweepResult>("POST", `/projects/${projectId}/shared-assets/retention/sweep`, body),
   restoreSharedAsset: (id: string) => writeAsset<SharedAsset>(`/shared-assets/${encodeURIComponent(id)}/restore`, "POST", {}),
   uploadProjectSharedAsset: (projectId: string, file: File, key: string, labels?: Record<string, string>, metadata?: SharedAssetUploadMetadata) =>

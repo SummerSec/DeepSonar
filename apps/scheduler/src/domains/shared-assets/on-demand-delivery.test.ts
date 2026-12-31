@@ -676,6 +676,7 @@ test("#34 P1-3：初始卷 prepare 失败在拷贝启动后必须经权威 volum
   // 2) Docker 拷贝后 helper/staging 清理抛普通 Error（非 AggregateError）且卷仍存在 -> 必须结算 unknown。
   const dockerBusyDb = createMockSql(() => []);
   const dockerBusyOutcome = await settleFailedInitialSharedAssetsPreparation({
+    casPreparation: false,
     db: dockerBusyDb.db,
     jobId,
     attemptId,
@@ -729,7 +730,20 @@ test("#34 P1-3：初始卷 prepare 失败在拷贝启动后必须经权威 volum
 
   // 5) 拷贝启动后抛非 AggregateError，且运行时只读对账权威证实 volume_absent -> 允许结算 not_delivered。
   const absentDb = createMockSql(() => []);
+  for (const copyStarted of [false, true]) {
+    const casDb = createMockSql(() => []);
+    let probes = 0;
+    const result = await settleFailedInitialSharedAssetsPreparation({
+      db: casDb.db, jobId, attemptId, volumeGeneration: generation,
+      casPreparation: true, copyStarted, items: [item], prepareError: new Error("CAS 交接未确认"),
+      confirmVolumeAbsent: async () => { probes++; return true; },
+    });
+    assert.equal(result, "unknown");
+    assert.equal(probes, 0);
+    assert.match(casDb.updates[0]!.query, /SET status = 'unknown'/u);
+  }
   const absentOutcome = await settleFailedInitialSharedAssetsPreparation({
+    casPreparation: false,
     db: absentDb.db,
     jobId,
     attemptId,

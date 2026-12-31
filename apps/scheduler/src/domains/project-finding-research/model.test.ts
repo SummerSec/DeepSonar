@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import postgres from "postgres";
 import {
   compareFindingFeatures, extractFindingFeatures, IDENTITY_FIELDS, lexicalSimilarity,
   normalizeLexicalText, rankLexicalCandidates, sourceInputDigest,
@@ -416,6 +417,56 @@ test("startFindingFeatureWorker 在 processed > 0 时连续立即 drain，空闲
   assert.equal(candidateCalls, 4, "3 批积压 + 1 批空闲探测必须连续 drain 完毕");
   const totalDrainMs = tickTimestamps[3]! - tickTimestamps[0]!;
   assert.ok(totalDrainMs < 500, `连续 drain 不应触发 2s 退避睡眠，实际耗时=${totalDrainMs.toFixed(1)}ms`);
+});
+
+test("后台回收只在限时事务通过维护身份校验后探测，停止后不告警或续跑", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const warnings = t.mock.method(console, "warn", () => {});
+  const db = postgres({ host: "127.0.0.1" });
+  t.after(() => db.end());
+  const state = { phase: "preparing", generation: "", runtime_role: "", target_version: "", current_role: "postgres" };
+  const transactions: string[][] = [];
+  type Query = (strings: TemplateStringsArray | string) => unknown;
+  t.mock.method(db, "begin", async (run: (tx: Query) => Promise<unknown>) => {
+    const statements: string[] = [];
+    transactions.push(statements);
+    function query(strings: TemplateStringsArray | string) {
+      if (typeof strings === "string") return strings;
+      const text = strings.join("?").trim();
+      if (!text || /^(least|greatest|EXISTS)/u.test(text)) return text;
+      if (text.startsWith("SET LOCAL")) { statements.push(text); return []; }
+      if (text.includes("FROM platform_upgrade_state") && text.endsWith("FOR SHARE")) {
+        statements.push("维护身份");
+        return [state];
+      }
+      if (text.startsWith("WITH page AS MATERIALIZED")) {
+        statements.push("旧代探测");
+        stop();
+        throw new Error("连接池关闭");
+      }
+      assert.fail(`意外的回收 SQL: ${text}`);
+    }
+    return run(query);
+  });
+  const idle = async () => 0;
+  const stop = startFindingFeatureWorker({ db, idleDelayMs: 10,
+    processFeatureBatch: idle, processCandidateBatch: idle, processStrongRelationBatch: idle });
+  t.after(stop);
+  const step = async () => {
+    t.mock.timers.tick(10);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+  await step();
+  state.phase = "active";
+  state.generation = "other";
+  await step();
+  state.generation = "";
+  await step();
+  const checks = ["SET LOCAL statement_timeout = '3000ms'", "SET LOCAL lock_timeout = '100ms'", "维护身份"];
+  assert.deepEqual(transactions, [checks, checks, [...checks, "旧代探测"]]);
+  await step();
+  assert.equal(transactions.length, 3);
+  assert.equal(warnings.mock.callCount(), 0);
 });
 
 test("loadCandidateSourcesBatch 保持与单条 loadCandidateSource 一致的 15 列 input_digest 并强制证据预算上限", async () => {

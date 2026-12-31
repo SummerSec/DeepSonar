@@ -25,6 +25,8 @@ if (testDatabaseUrl) {
     let server: http.Server | null = null;
     const rigPushes: Array<Record<string, unknown>> = [];
     let rigRevision = 0;
+    const leaseId = randomUUID();
+    let activeLease: string | null = leaseId;
 
     // 假 broker：验证平台是权威（期望集合整集推送），不依赖真机或 adb。
     server = http.createServer((request, response) => {
@@ -54,7 +56,13 @@ if (testDatabaseUrl) {
             .end(JSON.stringify({ revision: rigRevision, mode: "platform" }));
           return;
         }
-        response.writeHead(200).end(JSON.stringify({ ok: true, released: true }));
+        if (request.url === "/lease/release") {
+          const released = activeLease !== null && body.lease_id === activeLease;
+          if (released) activeLease = null;
+          response.writeHead(200).end(JSON.stringify({ ok: true, released }));
+          return;
+        }
+        response.writeHead(404).end();
       });
     });
     await new Promise<void>((resolve) =>
@@ -222,7 +230,6 @@ if (testDatabaseUrl) {
         INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
         VALUES (${jobId}, ${projectA}, ${canvasId}, 'test', 'running',
                 ${sql.json({} as never)}, ${sql.json({ name: "test" } as never)})`;
-      const leaseId = randomUUID();
       const pushesBeforeConflict = rigPushes.length;
       const assertRegistrationBlocked = async () => {
         const blocked = await request("POST", "/devices", adminAuth, {
@@ -274,7 +281,13 @@ if (testDatabaseUrl) {
         adminAuth,
       );
       assert.equal(released.statusCode, 200, released.payload);
-      assert.equal(released.json().released, 1);
+      assert.equal(activeLease, null);
+      const receipt = released.json();
+      assert.equal(receipt.released, 1);
+      assert.equal("rig_push" in receipt, false);
+      assert.deepEqual(receipt.rig_pushes, [
+        { rig: "default", ok: true, devices: 1, mode: "platform", revision: rigRevision },
+      ]);
       const [afterRelease] = await sql<Array<{ state: string }>>`
         SELECT state FROM device_leases WHERE id = ${leaseId}`;
       assert.equal(afterRelease.state, "released");

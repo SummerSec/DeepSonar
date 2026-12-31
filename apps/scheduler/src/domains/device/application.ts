@@ -3,11 +3,11 @@ import {
   deviceSandboxEnv,
   isImplementedDeviceTransport,
 } from "@deepsonar/shared-types";
+import { z } from "zod";
 import { config } from "../../config.js";
 import { rigForId } from "../../device-rigs.js";
 import { sql } from "../../db.js";
 import type { SqlExecutor } from "../../db-types.js";
-import { isUuid } from "../../project-scope.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 import { frozenSnapshotAllowEgress } from "../role-runtime-snapshot/index.js";
 import {
@@ -23,6 +23,9 @@ import { pushDesiredDevices } from "./rig-registry.js";
  * 设备租约应用层（#495）：授权 → 向 broker 申请 → 落库（DB 是独占性的最终仲裁者）→
  * 终态/过期释放。Phase 1 只支持 adb + 独占，且只在项目 opt-in 后可用。
  */
+
+// PostgreSQL 会把 UUID 读成小写，Broker 的账本则按原串查找。拒绝会变形的 ID。
+const canonicalLeaseId = z.uuid().lowercase();
 
 export type FrozenDeviceRequirement = DeviceRequirement;
 
@@ -215,7 +218,9 @@ export async function acquireDeviceLeaseForJob(input: {
 
   try {
     const candidate = candidates.find(({ key }) => key === grant.device_key);
-    if (!candidate || !isUuid(leaseId)) throw new DeviceNotAvailableError("设备租约与准入记录不符");
+    if (!candidate || !canonicalLeaseId.safeParse(leaseId).success) {
+      throw new DeviceNotAvailableError("设备租约与准入记录不符");
+    }
     await sql.begin(async (tx) => {
       const [device] = await tx<{ id: string }[]>`
         UPDATE devices SET status = 'leased', updated_at = now()
@@ -280,7 +285,7 @@ export async function acquireDeviceLeaseForJob(input: {
 
 /**
  * 释放某个 Job 的全部未结束租约并把设备放回 idle。幂等；broker 侧失败只记录不抛出，
- * 因为 broker 自身租约 TTL 与 Reaper 会兜底回收。
+ * 返回平台结束的租约数。Broker 未命中会告警，通知失败由 Broker 自身 TTL 兜底。
  */
 export async function releaseDeviceLeasesForJob(
   jobId: string,
@@ -331,13 +336,9 @@ export async function releaseDeviceLeasesForJob(
       deviceKey: lease.key,
       reason,
       rig: leaseRig,
-    }).catch((error: unknown) => {
-      console.error(
-        "[device] broker 释放租约失败:",
-        lease.id,
-        error instanceof Error ? error.message : error,
-      );
-    });
+    }).catch((err) => warnSwallowedError("device", "release_broker_lease", err, {
+      leaseId: lease.id, rigId: leaseRig.id, reason,
+    }));
   }
   return leases.length;
 }

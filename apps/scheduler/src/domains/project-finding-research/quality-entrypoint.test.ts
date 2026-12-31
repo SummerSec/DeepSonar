@@ -16,6 +16,7 @@ const graph = {
   worker: ["quality-worker", "processFindingQualityWork"], api: ["quality-api", "findingQualityEvidenceStatus"],
   relation_read: ["relation-read", "readStrongRelationPage"],
   relation_computation: ["relation-computation", "processStrongRelationBatch"],
+  source_sql: ["source-sql", "findingEnvelopeFrom"],
 } as const;
 const basis = "node_sync_load_returned_source_under_trusted_preload";
 const modes = [
@@ -25,7 +26,7 @@ const modes = [
     expected: "node --import ./dist/domains/project-finding-research/quality-source-bootstrap.js dist/index.js" },
 ] as const;
 type Mode = typeof modes[number];
-type Scenario = "preloaded" | "missing" | "late-prerequisite" | "cached-graph";
+type Scenario = "preloaded" | "missing" | "late-prerequisite" | "late-source-sql" | "cached-graph";
 
 function runGraph(mode: Mode, scenario: Scenario): Record<string, unknown> {
   assert.equal(scripts[mode.script], mode.expected, "actual package entrypoint and preload order");
@@ -48,10 +49,11 @@ function runGraph(mode: Mode, scenario: Scenario): Record<string, unknown> {
     const loadGraph = async () => Object.fromEntries(await Promise.all(
       Object.entries(graph).map(async ([key, [name]]) => [key, await import(url(name))])));
     let cached;
-    if (scenario === "late-prerequisite") {
-      cached = await import(url("quality-contract"));
+    if (scenario === "late-prerequisite" || scenario === "late-source-sql") {
+      const early = url(scenario === "late-source-sql" ? "source-sql" : "quality-contract");
+      cached = await import(early);
       await import(${JSON.stringify(bootstrap)});
-      assert.strictEqual(await import(url("quality-contract")), cached);
+      assert.strictEqual(await import(early), cached);
     }
     if (scenario === "cached-graph") {
       cached = await loadGraph();
@@ -75,7 +77,7 @@ function runGraph(mode: Mode, scenario: Scenario): Record<string, unknown> {
       assert.strictEqual(modules.assets.requireFindingQualityAssets(), assets);
       assert.equal(assets.integrity_basis, ${JSON.stringify(basis)});
       assert.deepEqual(Object.keys(assets.module_digests).sort(), Object.keys(graph).sort());
-      assert.equal(Object.keys(assets.module_digests).length, 14);
+      assert.equal(Object.keys(assets.module_digests).length, 15);
       assert.ok(Object.isFrozen(assets));
       assert.ok(Object.isFrozen(assets.module_digests));
       const capture = await import(url("quality-source-capture")), observed = {};
@@ -132,17 +134,17 @@ function runGraph(mode: Mode, scenario: Scenario): Record<string, unknown> {
 // Actual package graphs only; adversarial leaf-loader cases are covered separately.
 // Compiled assets are REQUIRED: missing dist fails instead of silently skipping.
 for (const mode of modes) {
-  test(`${mode.name} package preload captures the actual 14-module graph before asset boot`, () => {
+  test(`${mode.name} 入口在启动前捕获完整模块图和来源 SQL`, () => {
     const result = runGraph(mode, "preloaded");
     assert.equal(result.node_version, process.versions.node);
     assert.equal(result.integrity_basis, basis);
-    assert.equal(Object.keys(result.module_digests as object).length, 14);
+    assert.equal(Object.keys(result.module_digests as object).length, Object.keys(graph).length);
   });
-  for (const scenario of ["missing", "late-prerequisite", "cached-graph"] as const) {
+  for (const scenario of ["missing", "late-prerequisite", "late-source-sql", "cached-graph"] as const) {
     test(`${mode.name} actual graph fails closed for ${scenario}`, () => {
       const result = runGraph(mode, scenario);
       assert.equal(result.scenario, scenario);
-      assert.equal((result.modules as unknown[]).length, 14);
+      assert.deepEqual(result.modules, Object.keys(graph));
     });
   }
 }

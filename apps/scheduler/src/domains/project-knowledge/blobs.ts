@@ -8,13 +8,19 @@ export async function writeKnowledgeBlob(db: KnowledgeDb, value: unknown): Promi
   const hash = sha256(buffer);
   const uri = sharedAssetBlobUri(hash);
   const store = getSharedAssetBlobStore();
-  if (!(await store.exists(uri))) await store.put(uri, buffer, { contentType: "application/json" });
-  // Metadata is deliberately inserted in the domain transaction, after CAS is durable.
+  const prepare = async (tx: import("postgres").ISql) => {
+    await lockSharedAssetBlob(tx, hash);
+    if (!await store.exists(uri)) await store.put(uri, buffer, { contentType: "application/json" });
+    // 在登记引用前续期复用的旧孤儿，新对象仍随业务事务登记。
+    await tx`UPDATE shared_asset_blobs SET created_at = clock_timestamp() WHERE content_sha256 = ${hash}`;
+  };
+  if (typeof db.begin === "function") await db.begin(prepare);
+  else await prepare(db);
   return { hash, bytes: buffer.length };
 }
 
 export async function registerKnowledgeBlob(tx: KnowledgeDb, hash: string, bytes: number): Promise<void> {
-  await lockSharedAssetBlob(tx as unknown as import("postgres").ISql, hash);
+  await lockSharedAssetBlob(tx, hash);
   const uri = sharedAssetBlobUri(hash);
   if (!(await getSharedAssetBlobStore().exists(uri))) {
     throw new KnowledgeOperationError("KNOWLEDGE_SOURCE_MISSING", "Knowledge blob is unavailable in CAS store");

@@ -308,10 +308,12 @@ test("#1074 timeout does not claim a resource was destroyed or a human reply was
 
 test("reapStalledExecution casts interpolated stall seconds to int before * interval", async () => {
   const queries: string[] = [];
+  const rawQueries: string[] = [];
   const db = Object.assign(
     ((strings: TemplateStringsArray) => {
       const query = strings.join(" ").replace(/\s+/gu, " ").trim();
       queries.push(query);
+      rawQueries.push(strings.raw.join(" ").replace(/\s+/gu, " ").trim());
       return [];
     }) as unknown as typeof sql,
     { json: (value: unknown) => value },
@@ -325,6 +327,13 @@ test("reapStalledExecution casts interpolated stall seconds to int before * inte
     stall,
     /END\s*\)\s*\*\s*interval/,
     "CASE/GREATEST result must not be multiplied as text",
+  );
+  const rawStall = rawQueries.find((query) => query.includes("产出停滞"));
+  assert.ok(rawStall, "raw stall UPDATE must run");
+  assert.match(
+    rawStall,
+    /CASE WHEN COALESCE\(NULLIF\(error, ''\), ''\) = '' THEN '' ELSE E'\\n' END \|\| '产出停滞（Reaper 判定）'/,
+    "ordinary stall UPDATE must separate non-empty error with newline",
   );
 });
 

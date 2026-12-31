@@ -5,6 +5,7 @@ import { useNavigate } from "react-router-dom";
 import { api, AssetReadError, AssetUnavailableError, type SharedAsset, type SharedAssetDeleteResult, type SharedAssetPolicy, type SharedAssetFilter } from "./api";
 import { AssetDirectoryFilters, BUSINESS_LABEL_KEYS } from "./components/AssetDirectoryFilters";
 import { SharedAssetRetentionPanel } from "./components/SharedAssetRetentionPanel";
+import { useConfirmDialog } from "./components/ConfirmDialog";
 import { AssetRows } from "./components/SharedAssetRows";
 import { SharedAssetUpload } from "./components/SharedAssetUpload";
 import { PAGE_SIZE, readAssetWindow, type AssetWindow, type PageAction } from "./shared-asset-directory";
@@ -23,6 +24,7 @@ const deleteVersionChanged = "文件已更新，未删除。请核对新版本�
 type DirectoryProps = { projectId: string | null; findingId?: string; writable: boolean; onUseInTask?: (asset: SharedAsset) => void };
 
 function AssetDirectory({ projectId, findingId, writable, onUseInTask }: DirectoryProps) {
+  const confirm = useConfirmDialog();
   const platform = projectId === null && !findingId;
   const [directory, setDirectory] = useState<(AssetWindow & { rangeChanged: boolean; awaitingCounts?: boolean; staleVersions?: string[] }) | null>(null);
   const { items: assets = [], offset = 0 } = directory ?? {};
@@ -78,7 +80,11 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
     forgetUploadTarget.current?.(assetId);
   }
 
-  useLayoutEffect(() => () => cancelDownloads(), []);
+  const reviewConfirmation = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => {
+    cancelDownloads();
+    reviewConfirmation.current?.abort();
+  }, []);
 
   async function downloadFile(asset: SharedAsset) {
     if (!access) return;
@@ -278,6 +284,26 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
       setBusy(false);
     }
   }
+  async function toggleReviewHold(asset: SharedAsset) {
+    if (busy || !canUpdate()) return;
+    reviewConfirmation.current = new AbortController();
+    if (asset.review_hold && !await confirm({
+      title: "解除审核保留？", tone: "danger", confirmLabel: "解除保留",
+      signal: reviewConfirmation.current.signal,
+      description: `解除后，若「${asset.logical_key}」符合清理条件，系统会永久删除所有版本，无法恢复。`,
+    })) return;
+    if (!canUpdate()) return;
+    setBusy(true); setError(null); setNotice(null);
+    try {
+      const result = await api.setSharedAssetReviewHold(asset.id, !asset.review_hold);
+      if (!canUpdate()) return;
+      setNotice(result.review_hold ? "审核期间将保留所有版本。" : "已解除审核保留。");
+      refresh();
+    } catch {
+      if (canUpdate()) setError({ id: asset.id, message: "无法更新审核保留，请刷新后重试。" });
+    } finally { setBusy(false); }
+  }
+
   async function restore(asset: SharedAsset) {
     if (busy || !canUpdate()) return;
     setBusy(true); setError(null); setNotice(null);
@@ -328,7 +354,8 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
         request.current++;
         setDirectory(current => current && { ...current, staleVersions: [...(current.staleVersions ?? []), asset.version_id] });
       }
-      setError({ id: asset.id, message: changed ? deleteVersionChanged : "删除结果尚未确认。请核对当前目录，避免重复删除。" });
+      setError({ id: asset.id, message: err instanceof AssetWriteError && err.reviewHold
+        ? "文件处于审核保留中，请先解除保留。" : changed ? deleteVersionChanged : "删除结果尚未确认。请核对当前目录，避免重复删除。" });
       refresh();
     } finally { setBusy(false); }
   }
@@ -505,6 +532,7 @@ function AssetDirectory({ projectId, findingId, writable, onUseInTask }: Directo
             onConfirmDelete={(asset) => void remove(asset)} onCancelDelete={() => setPendingDelete(null)}
             onUseInTask={archivedView ? undefined : onUseInTask}
             onPromote={archivedView ? undefined : (asset => void promote(asset))}
+            onReviewHold={projectId ? asset => void toggleReviewHold(asset) : undefined}
             onRestore={archivedView ? (asset => void restore(asset)) : undefined} />
         )}
         {hasMore && assets.length > 0 && <div ref={loadMoreAssetsSentinel} data-infinite-sentinel="shared-assets" className="flex flex-wrap items-center gap-2">

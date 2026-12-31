@@ -546,7 +546,16 @@ if (!testDatabaseUrl) {
 
       const [silentRow] = await sql`SELECT status, error FROM jobs WHERE id = ${silentAudit}`;
       assert.equal(silentRow.status, "failed");
-      assert.match(String(silentRow.error), /产出停滞/);
+      assert.equal(silentRow.error, "产出停滞（Reaper 判定）");
+
+      const priorErrorStall = await insertRunning("deepsonar-audit");
+      await sql`UPDATE jobs SET error = '先前错误' WHERE id = ${priorErrorStall}`;
+      await createAttempt(sql, priorErrorStall, { agent_cli: "claude-code" });
+      const priorErrorReaped = await app.reapStalledExecution(900);
+      assert.ok(priorErrorReaped.some((row) => row.id === priorErrorStall));
+      const [priorErrorRow] = await sql`SELECT status, error FROM jobs WHERE id = ${priorErrorStall}`;
+      assert.equal(priorErrorRow.status, "failed");
+      assert.equal(priorErrorRow.error, "先前错误\n产出停滞（Reaper 判定）");
 
       const { expireDanglingHumanNodes } = await import("../canvas/human-node-expire.js");
       // cancelJobsOnCanvas 会收走 waitingFreshId；live 请求必须绑一条仍为 waiting_human 的 Job。

@@ -66,6 +66,8 @@ accepted human/完成与人工等待不替换，Agent 的 platform_blocker/busin
 
 ## 共享资产按版本查阅（#1649）
 
+可恢复归档不授权永久删除。项目写入者单独授权后，保留巡检、任务重试与删除才可清理符合条件的工件。手动永久删除须确认预览清单；审核保留覆盖所有版本。删除结果未知的对象禁止复用或自动重放，见[共享资产专题](../SHARED_ASSET_BLOB_STORE.md)。
+
 1. 管理 API 先验项目归属与当前权限。原消息同时要求 `tasks:read` 和 `assets:read`，只认同项目、同画布下已登记的消息附件。通用入口对项目限定主体读取平台文件重查 `platform_enabled`。授权不足不披露隔离状态。
    - 人用分类（FR-ASSET-004）只在原作用域内筛选。不依赖分类、文件后缀或标签授权。编辑、分类更正和上传新版均要求 `assets:read` 和 `assets:write`，平台资料另查管理员。无读取权限时，在内容比较前对当前、历史和全新内容统一返回 `403 ASSETS_READ_REQUIRED`，不返回版号、摘要或链接。冲突提示中的现行版本、旧版编号、分类修订或元数据校验值要求 `assets:read`。自动识别只在本地检查有界结构，不执行文件、解包条目或发送到模型。见[目录边界](../SHARED_ASSET_BLOB_STORE.md#目录分类和更新)。
    - **作业冻结与按需交付边界（ADR-0033 阶段 B + C）**：`agent_snapshot_json.shared_assets` 严格剥离宿主私有 `blob_uri`，只记录冻结元信息、有效分类（自动未验收规则保持 `suggestions` 层）与 `initial_delivery` / `delivery_mode` 标记；候选全集不写入沙箱静态目录副本或初始提示词。普通执行 Worker（`role_kind === "role"`）默认零初始挂载，按需经 `request_shared_asset` 补取，传入 `shared_asset_inputs` 时仅初始交付指定版本；`role_kind === "hub"` 严格保持 `catalog_readonly`（仅查目录元数据、不向 hub 沙箱挂载或补取原件，显式 `shared_asset_inputs` 透传交付给执行 Worker）；独立复核（`verify_finding`、`review` 与 `goal_review`）按 `independent_review` 策略隔离 maker 创建及无法证明独立性的 Agent 来源并严禁 `request_shared_asset`，仅经独立性核准的客观复核归档可经 `published/` 子树初始只读挂载；知识隔离、`trial` 与系统零资产作业同步清空候选清单、提示词与共享资产工具权限；报告作业仅纳入本画布/Finding 显式关联来源且无运行中补取权；`list_shared_assets` 每页实时重验当前权限与项目平台开关，未交付候选严禁返回 `read_path` / `mount_path`。

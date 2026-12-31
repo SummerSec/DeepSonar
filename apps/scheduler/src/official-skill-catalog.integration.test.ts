@@ -7,17 +7,17 @@ import { join } from "node:path";
 import test from "node:test";
 import { bootstrapOfficialSkillCatalog } from "./domains/skill-source/official-catalog-publication.js";
 import { OfficialCatalogError, readBundledOfficialCatalog } from "./domains/skill-source/official-catalog-release.js";
-import { DEEPSONAR_SKILLS_SOURCE_ID, moduleDigest, OFFICIAL_SKILL_SOURCE_ID as sourceId } from "./domains/skill-source/official-catalog.js";
+import { DEEPSONAR_SKILLS_SOURCE_ID, moduleDigest, parseOfficialCatalog, OFFICIAL_SKILL_SOURCE_ID as sourceId } from "./domains/skill-source/official-catalog.js";
 import { createKnowledgeRuntime } from "./domains/project-knowledge/runtime.js";
-import { withKnowledgeDatabase } from "./domains/project-knowledge/test-support.js";
-import { freezeJobSkillCatalog, loadJobSkillCatalog } from "./job-skill-catalog.js";
-import { setSharedAssetBlobStoreForTests, type BlobStore } from "./blob-store/index.js";
+import { withKnowledgeDatabase, type TestSql } from "./domains/project-knowledge/test-support.js";
+import { encodeSkillSourceManifest, freezeJobSkillCatalog, loadJobSkillCatalog } from "./job-skill-catalog.js";
+import { getSharedAssetBlobStore, setSharedAssetBlobStoreForTests, sharedAssetBlobUri, type BlobStore } from "./blob-store/index.js";
 import { createJobInTransaction } from "./core.js";
 import { refreshTrustedSkillSourcesOnce, type SkillSourceRateLimitWindow, type SkillSourceRefreshTarget } from "./skill-source-refresh.js";
 import { rebuildSchemaOnReservedSession } from "./schema-rebuild.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import type { MigrationConnection } from "./migration-runner.js";
-import { startSkillSourceBootSync, syncSkillSource, syncTrustedSkillSourcesOnce } from "./skill-sources.js";
+import { contentHashOf, startSkillSourceBootSync, syncSkillSource, syncTrustedSkillSourcesOnce } from "./skill-sources.js";
 
 const options = { skip: !process.env.TEST_DATABASE_URL, timeout: 30_000 };
 const commit = "a".repeat(40);
@@ -154,22 +154,58 @@ test("启动与周期入口自动发布，旧 Job 与角色选择保持原样", 
   });
 });
 
+function historicalFile(ref: string, path: string): string {
+  return execFileSync("git", ["show", `${ref}:${path}`], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+}
+
+// 旧库只预置当时的清单和发布指针，不在重建前执行当前基线的发布事务。
+async function seedHistoricalCatalog(db: TestSql, bytes: string) {
+  const parsed = parseOfficialCatalog(JSON.parse(bytes));
+  assert.ok(parsed.ok);
+  assert.equal(parsed.catalog.version, 4);
+  const catalog = parsed.catalog.modules.map(({ id, kind, plugin, name, description, files }) => ({
+    id, kind, plugin, name, description,
+    files: Object.fromEntries(Object.entries(files).sort(([a], [b]) => a.localeCompare(b))),
+  }));
+  const manifest = encodeSkillSourceManifest({ sourceId, commitSha: null, catalog });
+  const hash = createHash("sha256").update(manifest).digest("hex");
+  const uri = sharedAssetBlobUri(hash);
+  await getSharedAssetBlobStore().put(uri, manifest, { contentType: "application/json" });
+  await db`INSERT INTO shared_asset_blobs(content_sha256, bytes, content_type, blob_uri)
+    VALUES (${hash}, ${manifest.length}, 'application/json', ${uri})`;
+  await db`UPDATE skill_sources SET official_catalog_version = ${parsed.catalog.version},
+    catalog_json = ${db.json(catalog)}, catalog_snapshot_hash = ${hash}, last_content_hash = ${contentHashOf(catalog)},
+    last_commit_sha = NULL, synced_at = now(), synced_by = 'fixture', last_checked_at = now()
+    WHERE id = ${sourceId}`;
+  return hash;
+}
+
 test("#1720/#1721 两种已发布版本 4 目录从 schema 93 重建后升级，历史快照保持可读", { ...options, timeout: 90_000 }, async () => {
-  const fromTag = (tag: string, path: string) => execFileSync("git", ["show", `refs/tags/${tag}:${path}`],
-    { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
-  const baseline = fromTag("v0.8.11", "database/schema.sql");
+  const baseline = historicalFile("refs/tags/v0.8.11", "database/schema.sql");
   const bundled = await readBundledOfficialCatalog();
   assert.ok(bundled.version > 4);
-  const versions = ["v0.8.9", "v0.8.11"].map(tag => fromTag(tag, "agent-harness/official-skill-catalog.json"));
+  const versions = ["v0.8.9", "v0.8.11"].map(tag => historicalFile(`refs/tags/${tag}`, "agent-harness/official-skill-catalog.json"));
   const upgraded = new Set<string>();
   for (const [i, bytes] of versions.entries()) {
     await isolated(async f => {
-      await f.sync(releaseFetch(bytes));
+      const hash = await seedHistoricalCatalog(f.db, bytes);
       const before = await f.source();
+      assert.equal(before.catalog_snapshot_hash, hash);
       assert.equal(Number(before.official_catalog_version), 4);
       const frozen = await f.freeze();
       const history = await loadJobSkillCatalog(f.db as never, f.projectId, frozen);
       assert.ok(history.find(source => source.id === sourceId)?.catalog.length);
+      await f.db`UPDATE skill_sources SET last_sync_error = 'official_version_conflict' WHERE id = ${sourceId}`;
+      const result = await rebuildSchemaOnReservedSession(
+        // SAFETY: 隔离数据库的专用连接实现重建所需的查询和 release。
+        () => f.db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
+        { mode: "apply", dump: false, terminateScheduler: false });
+      assert.equal(result.plan.currentVersion, 93);
+      assert.equal(result.plan.targetVersion, SCHEMA_VERSION);
+      assert.equal(result.applied, true);
+      assert.equal((await f.source()).last_sync_error, "official_version_conflict");
+      assert.equal((await f.source()).catalog_snapshot_hash, hash);
+      await f.db`UPDATE skill_sources SET last_sync_error = NULL WHERE id = ${sourceId}`;
       const blobsBefore = f.blobKeys();
       const blobRowsBefore = (await f.db`SELECT content_sha256 FROM shared_asset_blobs ORDER BY content_sha256`).map(r => String(r.content_sha256));
       const auditsBefore = (await f.audits()).length;
@@ -184,14 +220,6 @@ test("#1720/#1721 两种已发布版本 4 目录从 schema 93 重建后升级，
         blobRowsBefore,
         "同版冲突不得写入孤立 shared_asset_blobs 索引行",
       );
-      const result = await rebuildSchemaOnReservedSession(
-        // SAFETY: 隔离数据库的专用连接实现重建所需的查询和 release。
-        () => f.db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
-        { mode: "apply", dump: false, terminateScheduler: false });
-      assert.equal(result.plan.currentVersion, 93);
-      assert.equal(result.plan.targetVersion, SCHEMA_VERSION);
-      assert.equal(result.applied, true);
-      assert.equal((await f.source()).last_sync_error, "official_version_conflict");
       await bootstrapOfficialSkillCatalog(f.db);
       const live = await f.source();
       assert.equal(Number(live.official_catalog_version), bundled.version);
@@ -208,17 +236,20 @@ test("#1720/#1721 两种已发布版本 4 目录从 schema 93 重建后升级，
 });
 
 test("#1721 主线 schema 94（#1689）重建至当前基线退役旧交付自动化表并允许记录限流与超限错误码", { ...options, timeout: 90_000 }, async () => {
-  const baselineV94 = execFileSync("git", ["show", "0c78cafcd:database/schema.sql"],
-    { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+  const baselineV94 = historicalFile("0c78cafcd", "database/schema.sql");
   await isolated(async f => {
-    await bootstrapOfficialSkillCatalog(f.db);
+    const hash = await seedHistoricalCatalog(f.db, historicalFile("0c78cafcd", "agent-harness/official-skill-catalog.json"));
     const liveBefore = await f.source();
+    assert.equal(liveBefore.catalog_snapshot_hash, hash);
     await f.db`
       INSERT INTO project_automation_rules (project_id, name, trigger_kind, event_type, template_json)
       VALUES (${f.projectId}, 'v94-交付自动化旧规则', 'event', 'project_task.converged', '{}'::jsonb)
     `;
     // 旧主线 v94 约束尚未包含 official_rate_limited，落库会被 CHECK 拒绝。
-    await assert.rejects(f.sync(async () => new Response(null, { status: 429 })), /skill_sources_last_sync_error_check/);
+    await assert.rejects(
+      f.db`UPDATE skill_sources SET last_sync_error = 'official_rate_limited' WHERE id = ${sourceId}`,
+      /skill_sources_last_sync_error_check/,
+    );
 
     const result = await rebuildSchemaOnReservedSession(
       // SAFETY: 隔离数据库的专用连接实现重建所需的查询和 release。
@@ -282,6 +313,29 @@ test("#1721 限流写库后保留异常和重置时间，启动和周期检查�
     assert.equal(live.last_sync_error, "official_response_too_large");
     assert.equal(live.catalog_snapshot_hash, initial.catalog_snapshot_hash);
     assert.equal((await f.audits()).length, 1);
+  });
+});
+
+test("#2160 发布事务失败或原件正在回收时保留真实原因和上一版指针", options, async () => {
+  await isolated(async f => {
+    await bootstrapOfficialSkillCatalog(f.db);
+    const before = await f.source();
+    const next = await fixtureCatalog(Number(before.official_catalog_version) + 1);
+    await f.db.unsafe(`
+      CREATE FUNCTION reject_catalog_publication() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'publication_failed' USING ERRCODE = '40001'; END $$;
+      CREATE TRIGGER reject_catalog_publication BEFORE UPDATE OF catalog_snapshot_hash ON skill_sources
+        FOR EACH ROW EXECUTE FUNCTION reject_catalog_publication()`);
+    await assert.rejects(f.sync(releaseFetch(next)), error =>
+      error instanceof Error && "code" in error && error.code === "40001");
+    assert.equal((await f.source()).last_sync_error, null);
+    await f.db.unsafe("DROP TRIGGER reject_catalog_publication ON skill_sources; DROP FUNCTION reject_catalog_publication()");
+    const hash = await seedHistoricalCatalog(f.db, historicalFile("refs/tags/v0.8.11", "agent-harness/official-skill-catalog.json"));
+    await f.db`UPDATE shared_asset_blobs SET gc_pending=true WHERE content_sha256=${hash}`;
+    await assert.rejects(f.sync(releaseFetch(historicalFile("refs/tags/v0.8.11", "agent-harness/official-skill-catalog.json"))), /asset_blob_gc_pending/);
+    const after = await f.source();
+    assert.equal(after.catalog_snapshot_hash, hash);
+    assert.equal(after.last_sync_error, null);
   });
 });
 

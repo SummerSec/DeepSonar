@@ -14,6 +14,7 @@ import { audit, recordDurableAudit } from "../../audit.js";
 import { actorHasScope } from "../../auth.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
+import { asSqlExecutor } from "../../db-types.js";
 import { notifyProjectGoalAutopilotInTx } from "../project-goal-autopilot/store.js";
 import { validationHttpError } from "../../http-validation-error.js";
 import { projectScopeAllows } from "../../project-scope.js";
@@ -123,6 +124,7 @@ function errorReply(reply: FastifyReply, error: unknown) {
   const mapped = validationHttpError(error);
   if (mapped) return reply.code(mapped.statusCode).send(mapped.body);
   const code = error instanceof Error ? error.message : "shared_asset_error";
+  if (code === "asset_blob_gc_pending") return reply.code(503).send({ error: code });
   if (code.includes("not_in_project") || code.includes("forbidden")) return reply.code(403).send({ error: code });
   if (code.includes("not_found")) return reply.code(404).send({ error: code });
   if (code.includes("quota") || code.includes("too_large")) return reply.code(413).send({ error: code });
@@ -444,25 +446,30 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
     try {
       const body = z.object({
         platform_enabled: z.boolean().optional(),
+        purge_enabled: z.boolean().optional(),
         retention_enabled: z.boolean().optional(),
         retention_days: z.number().int().min(1).max(3650).nullable().optional(),
         canvas_artifact_retention_days: z.number().int().min(1).max(365).optional(),
         archived_purge_days: z.number().int().min(1).max(3650).optional(),
       }).strict().refine(
         (input) => input.platform_enabled !== undefined
+          || input.purge_enabled !== undefined
           || input.retention_enabled !== undefined
           || input.retention_days !== undefined
           || input.canvas_artifact_retention_days !== undefined
           || input.archived_purge_days !== undefined,
-        { message: "至少指定 platform_enabled、retention_enabled、retention_days、canvas_artifact_retention_days 或 archived_purge_days 之一" },
+        { message: "请指定要更新的项目策略" },
       ).parse(req.body);
       const updated = await sql.begin(async (tx) => {
         // 先锁父项目行，串行化无策略行时的并发部分 PATCH，并与归档提交（FOR SHARE）互斥。
         const [projectRow] = await tx`SELECT id FROM projects WHERE id = ${projectId} FOR NO KEY UPDATE`;
         if (!projectRow) throw new Error("project_not_found");
+        await lockAssetWriteAccess(tx, req, "project", projectId, false);
         const before = await readSharedAssetProjectPolicy(tx, projectId);
         const nextPlatformEnabled = body.platform_enabled ?? before.platform_enabled;
         const nextRetentionEnabled = body.retention_enabled ?? before.retention_enabled;
+        if (body.purge_enabled && !nextRetentionEnabled) throw new Error("asset_retention_disabled");
+        const nextPurgeEnabled = nextRetentionEnabled && (body.purge_enabled ?? before.purge_enabled);
         const nextRetentionDays = body.retention_days === undefined
           ? (before.retention_days ?? (nextRetentionEnabled ? DEFAULT_SHARED_ASSET_RETENTION_DAYS : null))
           : body.retention_days;
@@ -477,14 +484,15 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         }
         const [saved] = await tx`
           INSERT INTO shared_asset_project_policies (
-            project_id, platform_enabled, retention_enabled, retention_days,
+            project_id, platform_enabled, purge_enabled, retention_enabled, retention_days,
             canvas_artifact_retention_days, archived_purge_days, retention_action, updated_by
           ) VALUES (
-            ${projectId}, ${nextPlatformEnabled}, ${nextRetentionEnabled}, ${nextRetentionDays},
+            ${projectId}, ${nextPlatformEnabled}, ${nextPurgeEnabled}, ${nextRetentionEnabled}, ${nextRetentionDays},
             ${nextCanvasArtifactRetentionDays}, ${nextArchivedPurgeDays}, 'archive', ${req.actor?.name ?? "anonymous"}
           )
           ON CONFLICT (project_id) DO UPDATE SET
             platform_enabled = EXCLUDED.platform_enabled,
+            purge_enabled = EXCLUDED.purge_enabled,
             retention_enabled = EXCLUDED.retention_enabled,
             retention_days = EXCLUDED.retention_days,
             canvas_artifact_retention_days = EXCLUDED.canvas_artifact_retention_days,
@@ -501,6 +509,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
           resourceId: projectId,
           before: {
             platform_enabled: before.platform_enabled,
+            purge_enabled: before.purge_enabled,
             retention_enabled: before.retention_enabled,
             retention_days: before.retention_days,
             canvas_artifact_retention_days: before.canvas_artifact_retention_days,
@@ -509,6 +518,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
           },
           after: {
             platform_enabled: Boolean(saved.platform_enabled),
+            purge_enabled: saved.purge_enabled,
             retention_enabled: Boolean(saved.retention_enabled),
             retention_days: saved.retention_days == null ? null : Number(saved.retention_days),
             canvas_artifact_retention_days: Number(saved.canvas_artifact_retention_days),
@@ -538,9 +548,17 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
       const body = z.object({
         dry_run: z.boolean().default(true),
         limit: z.number().int().min(1).max(200).optional(),
+        confirm_archive: z.array(z.object({
+          asset_id: z.string().uuid(), current_version: z.number().int().positive(),
+        }).strict()).max(200).optional(),
+        confirm_purge: z.array(z.object({
+          asset_id: z.string().uuid(), logical_key: z.string().min(1), current_version: z.number().int().positive(),
+          lifecycle: z.enum(sharedAssetLifecycles), purge_at: z.string().datetime(),
+        }).strict()).min(1).max(200).optional(),
       }).strict().parse(req.body ?? {});
       if (!body.dry_run) {
         const policy = await readSharedAssetProjectPolicy(sql, projectId);
+        if (body.confirm_purge && !policy.purge_enabled) return reply.code(409).send({ error: "asset_purge_disabled" });
         if (!policy.retention_enabled) {
           return reply.code(409).send({ error: "asset_retention_disabled" });
         }
@@ -549,6 +567,9 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         projectId,
         dryRun: body.dry_run,
         limit: body.limit,
+        archive: body.confirm_archive,
+        purge: body.confirm_purge,
+        checkAccess: tx => lockAssetWriteAccess(tx, req, "project", projectId, false),
         actorType: "user",
         actorId: req.actor?.name ?? "anonymous",
       });
@@ -600,6 +621,27 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
   app.post("/platform/shared-assets", { bodyLimit: config.sharedAssets.maxFileBytes }, async (req, reply) => {
     if (!requireWriter(req, reply, true)) return;
     return upload(req, reply, { scope: "platform" });
+  });
+
+  app.patch("/shared-assets/:id/review-hold", async (req, reply) => {
+    if (!requireWriter(req, reply)) return;
+    try {
+      const id = Id.parse((req.params as { id: string }).id);
+      const { review_hold } = z.object({ review_hold: z.boolean() }).strict().parse(req.body);
+      const asset = await resolveAsset(req, id);
+      if (asset.scope_type !== "project") throw new Error("asset_scope_forbidden");
+      return await sql.begin(async tx => {
+        await lockAssetWriteAccess(tx, req, "project", asset.project_id, false);
+        const [current] = await tx`SELECT review_hold FROM shared_assets WHERE id = ${id} FOR UPDATE`;
+        if (!current) throw new Error("asset_not_found");
+        await tx`UPDATE shared_assets SET review_hold = ${review_hold} WHERE id = ${id}`;
+        await recordDurableAudit(req, {
+          action: "shared_asset.review_hold", projectId: asset.project_id, resourceType: "shared_asset",
+          resourceId: id, before: { review_hold: current.review_hold }, after: { review_hold },
+        }, asSqlExecutor(tx));
+        return { id, review_hold };
+      });
+    } catch (error) { return errorReply(reply, error); }
   });
 
   app.post("/shared-assets/:id/archive", async (req, reply) => {
@@ -721,6 +763,8 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
           scope_type: updated.scope_type as SharedAssetScope,
           project_id: (updated.project_id as string | null) ?? null,
           status: updated.status as "active" | "archived" | "quarantined",
+          lifecycle: updated.lifecycle, source_canvas_id: updated.source_canvas_id,
+          archived_at: updated.archived_at, review_hold: updated.review_hold,
           restored_at: (updated.restored_at as Date | string | null) ?? null,
         }]);
         const projection = projections.get(String(updated.id));
@@ -731,7 +775,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
           source_canvas_id: (updated.source_canvas_id as string | null) ?? null,
           artifact_role: updated.artifact_role as SharedAssetArtifactRole,
           domain_tags: readStoredDomainTags(updated.domain_tags_json),
-          status: updated.status, created_at: updated.created_at, current_version: Number(updated.current_version),
+          status: updated.status, review_hold: updated.review_hold, created_at: updated.created_at, current_version: Number(updated.current_version),
           version_id: current.version_id, version: Number(current.version), version_origin: current.version_origin,
           updated_at: current.version_created_at, created_by_job_id: current.version_job_id,
           content_sha256: current.content_sha256, content_type: current.content_type, bytes: Number(current.bytes),
@@ -766,6 +810,8 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         scope_type: row.scope_type as SharedAssetScope,
         project_id: (row.project_id as string | null) ?? null,
         status: row.status as "active" | "archived" | "quarantined",
+        lifecycle: row.lifecycle, source_canvas_id: row.source_canvas_id,
+        archived_at: row.archived_at, review_hold: row.review_hold,
         restored_at: (row.restored_at as Date | string | null) ?? null,
       }]);
       const projection = projections.get(String(row.id));
@@ -777,7 +823,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         source_canvas_id: (row.source_canvas_id as string | null) ?? null,
         artifact_role: (row.artifact_role as SharedAssetArtifactRole) ?? "other",
         domain_tags: readStoredDomainTags(row.domain_tags_json),
-        status: row.status, created_at: row.created_at, current_version: row.current_version,
+        status: row.status, review_hold: row.review_hold, created_at: row.created_at, current_version: row.current_version,
         version_id: row.version_id, version: row.version, version_origin: row.version_origin,
         updated_at: row.version_created_at, created_by_job_id: row.version_job_id,
         content_sha256: row.content_sha256, content_type: row.content_type, bytes: Number(row.bytes),

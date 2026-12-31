@@ -1,4 +1,4 @@
-import { purgeCanvasArtifactsForCanvas } from "../shared-assets/usage-retention.js";
+import { lockPurgeableCanvasArtifacts } from "../shared-assets/usage-retention.js";
 import { lockCanvasContinuationBudgets } from "../job-control/continuation-budget.js";
 import { inspectGatewayRequestBudget, ensureGatewayRequestBudget, GatewayRequestBudgetError } from "../../gateway-request-policy.js";
 import { readRepairRequeueAdmission } from "../job-control/repair-admission.js";
@@ -192,8 +192,6 @@ async function canvasKnowledgeRetention(tx: any, canvasId: string): Promise<Reco
 }
 
 async function wipeCanvasRuntimeData(tx: any, canvasId: string): Promise<void> {
-  // #2014: 在删除 task_reports / jobs 之前清理本画布未提升、无外部引用的交接产物。
-  await purgeCanvasArtifactsForCanvas(tx, canvasId);
   // #1579: 覆盖前沿属于当前画布运行态视图；在清除节点与 Job 前同事务清空，避免旧状态失去引用后残留在重跑视图中。
   await tx`DELETE FROM canvas_coverage_items WHERE canvas_id = ${canvasId}`;
   await tx`UPDATE canvas_nodes SET job_id = NULL WHERE canvas_id = ${canvasId}`;
@@ -945,7 +943,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     }
     if (result.reason === "target_authorization_blocked") {
       return reply.code(409).send({
-        error: "鐩爣鎺堟潈 authority 鏈‘璁ゅ綋鍓嶄换鍔℃潯浠讹紱Canvas 鏈洿鏂?",
+        error: "目标授权 authority 未确认当前任务条件；Canvas 未更新",
         error_code: "task_contract_blocked",
         task_contract_blockers: result.blockers,
       });
@@ -1431,6 +1429,9 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       const retrySharedAssetInputs = retrySharedAssetInputsParsed?.success && retrySharedAssetInputsParsed.data.length > 0
         ? retrySharedAssetInputsParsed.data.map((item) => ({ ...item, source: "explicit_user_input" as const }))
         : undefined;
+      // 同一事务内先移出旧工件，冻结失败时连同旧画布一起回滚。
+      const oldArtifacts = await lockPurgeableCanvasArtifacts(tx, canvasId);
+      if (oldArtifacts.length) await tx`DELETE FROM shared_assets WHERE id = ANY(${oldArtifacts}::uuid[])`;
       let snapshot = await freezeSnapshotDeviceRequirement(
         // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
         asSqlExecutor(tx),
@@ -1671,8 +1672,11 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         retained = await canvasKnowledgeRetention(tx, canvasId);
         if (Object.keys(retained).length > 0) throw new TaskDeleteRefused("retained", retained);
         cancelled = await cancelCanvasJobsInTransaction(tx, canvasId);
+        // 删除画布会清空来源外键，须在清空前按原引用锁定候选。
+        const oldArtifacts = await lockPurgeableCanvasArtifacts(tx, canvasId);
         await wipeCanvasRuntimeData(tx, canvasId);
         await tx`DELETE FROM canvases WHERE id = ${canvasId}`;
+        if (oldArtifacts.length) await tx`DELETE FROM shared_assets WHERE id = ANY(${oldArtifacts}::uuid[])`;
       });
     } catch (error) {
       if (!(error instanceof TaskDeleteRefused)) throw error;

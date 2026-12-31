@@ -40,7 +40,9 @@ test("genuine PostgreSQL/root HTTP: stored sessions admit, execute and review a 
     assert.equal(connected!.name, name);
     const migration = await sql.reserve();
     try { await runMigrations(migration as unknown as import("../../migration-runner.js").MigrationConnection); } finally { migration.release(); }
-    const loaded = assets.bootFindingQualityAssets(); assert.equal(Object.keys(loaded.module_digests).length, 14);
+    const loaded = assets.bootFindingQualityAssets();
+    assert.equal(Object.keys(loaded.module_digests).length, 15);
+    assert.match(loaded.module_digests.source_sql, /^sha256:[a-f0-9]{64}$/u);
     const project = randomUUID(), foreign = randomUUID(), findings = [randomUUID(), randomUUID()].sort();
     const app = Fastify({ logger: false }); closeApp = () => app.close();
     await app.register(websocket); registerRoutes(app);

@@ -529,6 +529,10 @@ if (!testDatabaseUrl) {
         payload: { content: "revoked edit must remain uncommitted" },
       });
       assert.equal(rejectedPatch.statusCode, 409, rejectedPatch.payload);
+      const rejectedPatchBody = rejectedPatch.json() as { error: string; error_code: string };
+      assert.equal(rejectedPatchBody.error_code, "task_contract_blocked");
+      assert.equal(rejectedPatchBody.error, "目标授权 authority 未确认当前任务条件；Canvas 未更新");
+      assert.doesNotMatch(rejectedPatchBody.error, /[\uE000-\uF8FF\uFFFD?]/);
       const [canvasAfterRejectedPatch] = await sql`SELECT target_json FROM canvases WHERE id = ${canvasId}`;
       assert.deepEqual(canvasAfterRejectedPatch.target_json, updatedCanvas.target_json);
       const grantsAfterRejectedPatch = await sql`

@@ -27,13 +27,12 @@ async function publish(input: {
   const shouldPersistManifest =
     capturedVersion < catalog.version
     || (capturedVersion === catalog.version && captured.catalog_snapshot_hash === hash);
-  if (shouldPersistManifest) {
-    assertSkillSourceSyncActive(signal);
-    // SAFETY: 清单索引只使用数据库的标签查询接口。
-    await persistSkillSourceManifest(db as never, manifest);
-    await readSkillSourceManifest({ hash, sourceId: captured.id, commitSha: null, moduleCount: modules.length, contentHash });
-  }
   return await db.begin(async tx => {
+    if (shouldPersistManifest) {
+      assertSkillSourceSyncActive(signal);
+      await persistSkillSourceManifest(tx, manifest);
+      await readSkillSourceManifest({ hash, sourceId: captured.id, commitSha: null, moduleCount: modules.length, contentHash });
+    }
     const [current] = await tx`SELECT * FROM skill_sources WHERE id=${captured.id} FOR UPDATE` as SkillSourceState[];
     if (!current || !sameSkillSourceIdentity(current, captured)) throw new SkillSourceCandidateError("SKILL_SOURCE_CANDIDATE_CONFLICT");
     if (!canPublish(current)) throw new SkillSourceCandidateError("SKILL_SOURCE_DISABLED");
@@ -76,20 +75,16 @@ export async function bootstrapOfficialSkillCatalog(db: typeof sql = sql): Promi
     await publish({ captured: source, catalog, actor: "bundled-official-catalog" }, db);
   } catch (error) {
     if (error instanceof SkillSourceCandidateError && ["SKILL_SOURCE_CANDIDATE_CONFLICT", "SKILL_SOURCE_DISABLED"].includes(error.error_code)) return;
-    if (!source.catalog_snapshot_hash) throw error;
+    if (!source.catalog_snapshot_hash || !(error instanceof OfficialCatalogError)) throw error;
     await recordOfficialCheckFailure(source, error, db);
   }
 }
 
-async function recordOfficialCheckFailure(source: SkillSourceState, error: unknown, db: typeof sql, signal?: AbortSignal): Promise<string> {
-  let reason: string = "official_download_failed";
-  if (signal?.aborted) reason = "official_check_timeout";
-  else if (error instanceof OfficialCatalogError) reason = error.code;
-  await db`UPDATE skill_sources SET last_checked_at=now(), last_sync_error=${reason}
+async function recordOfficialCheckFailure(source: SkillSourceState, error: OfficialCatalogError, db: typeof sql): Promise<void> {
+  await db`UPDATE skill_sources SET last_checked_at=now(), last_sync_error=${error.code}
     WHERE id=${source.id} AND source_instance_id=${source.source_instance_id} AND repo_url=${source.repo_url} AND branch=${source.branch}
       AND revocation_epoch=${String(source.revocation_epoch)} AND catalog_snapshot_hash IS NOT DISTINCT FROM ${source.catalog_snapshot_hash}
       AND enabled=true AND trust_status='trusted'`;
-  return reason;
 }
 
 export async function syncOfficialSkillCatalog(source: SkillSourceState, actor: string, signal: AbortSignal | undefined,
@@ -97,12 +92,16 @@ export async function syncOfficialSkillCatalog(source: SkillSourceState, actor: 
   if (!canPublish(source)) throw new SkillSourceCandidateError("SKILL_SOURCE_DISABLED");
   const bounded = signal ?? AbortSignal.timeout(20_000);
   try {
-    const release = await fetchOfficialCatalog(bounded, get, now);
+    const release = await fetchOfficialCatalog(bounded, get, now).catch(error => {
+      if (error instanceof OfficialCatalogError) throw error;
+      throw new OfficialCatalogError(bounded.aborted ? "official_check_timeout" : "official_download_failed");
+    });
     return await publish({ captured: source, ...release, actor, signal: bounded, assertLock }, db);
   } catch (error) {
-    if (error instanceof SkillSourceCandidateError && !bounded.aborted) throw error;
-    const reason = await recordOfficialCheckFailure(source, error, db, bounded);
-    if (error instanceof OfficialCatalogError && !bounded.aborted) throw error;
-    throw new Error(reason);
+    const failure = error instanceof SkillSourceCandidateError && error.error_code === "SKILL_SOURCE_SYNC_CANCELLED"
+      ? new OfficialCatalogError("official_check_timeout") : error;
+    if (!(failure instanceof OfficialCatalogError)) throw failure;
+    await recordOfficialCheckFailure(source, failure, db);
+    throw failure;
   }
 }

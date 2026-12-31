@@ -812,20 +812,15 @@ export function extractDeclaredInferenceProtocol(settingsConfig: unknown): Infer
   return asInferenceWireProtocol(readSettingsWireApi(settingsConfig));
 }
 
-/**
- * Effective inference wire protocol for Credential health probes (#624).
- * Prefer settingsConfig declaration; otherwise match create-path defaults:
- * anthropic → anthropic-messages, openai → openai-responses.
- * Throws when settings declare an unrecognized api/protocol string.
- */
-export function extractInferenceProtocol(settingsConfig: unknown, provider: string): InferenceWireProtocol {
+/** 原生设置的显式协议优先；没有声明时使用 Job 解析的协议，声明无效则拒绝探测。 */
+export function extractInferenceProtocol(settingsConfig: unknown, defaultProtocol: InferenceWireProtocol): InferenceWireProtocol {
   const raw = readSettingsWireApi(settingsConfig);
   if (raw) {
     const declared = asInferenceWireProtocol(raw);
     if (!declared) throw new Error(`不支持的推理协议：${raw}`);
     return declared;
   }
-  return provider === "anthropic" ? "anthropic-messages" : "openai-responses";
+  return defaultProtocol;
 }
 
 function pushUniqueModelId(found: string[], value: unknown): void {
@@ -1013,9 +1008,9 @@ export function resolvePiCliModelSelection(input: {
   const hintedProvider = exactCatalogId ? undefined : split.provider;
   if (declaredAliases.length > 0 && !declaredAliases.includes(cliModel) && !declaredAliases.includes(trimmed)) {
     throw new Error(
-      `PI_MODEL_UNAVAILABLE: path model 不可用。Pi CLI --model 需要目录中的模型 id（${cliModel}），`
-      + `不能使用未登记的 selector ${trimmed}。已声明：${declaredAliases.join(", ")}。`
-      + `请修改 RoleConfig.model 或 Provider models。`,
+      `PI_MODEL_UNAVAILABLE: path model 不可用。请求的模型 selector ${trimmed} 未在已声明的模型目录中登记。`
+      + `已声明：${declaredAliases.join(", ")}。`
+      + `请修改项目默认模型、Provider 模型目录或 Hub 提案 model_ref。`,
     );
   }
   const frozen = input.frozenProvider?.trim() || undefined;

@@ -211,7 +211,7 @@ test("unpublished strong relation reads short-circuit before scanning project_fi
     const query = strings.join("?");
     findingQueries.push(query);
     if (query.startsWith("SET LOCAL")) return Promise.resolve([]);
-    if (query.includes("AS source_fingerprint") && query.includes("FROM findings f")) {
+    if (query.includes("AS source_fingerprint")) {
       return Promise.resolve([{
         id: finding,
         project_id: project,

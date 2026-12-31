@@ -104,9 +104,11 @@ export class AssetWriteError extends Error {
   readonly existing?: AssetVersionGuard;
   readonly needsReview: boolean;
   readonly versionConflict: boolean;
+  readonly reviewHold: boolean;
   constructor(status: number, info: WriteProblem | null) {
     super(writeProblem(status, info));
     this.versionConflict = status === 409 && info?.error === "asset_version_conflict";
+    this.reviewHold = status === 409 && info?.error === "asset_review_hold_conflict";
     this.needsReview = status === 408 || status >= 500 || this.versionConflict ||
       status === 409 && ["asset_metadata_conflict", "asset_classification_conflict"].includes(info?.error ?? "");
     if (info?.error === "immutable_asset_key_exists" && info.asset_id && info.current_version && info.metadata_etag) {
@@ -130,6 +132,9 @@ export function versionResult(previous: number, next: number) {
 
 export const retentionHoldReasonLabels: Record<SharedAssetRetentionHoldReason, string> = {
   retention_disabled: "项目未开启自动归档",
+  purge_disabled: "未授权永久删除",
+  review_hold: "人工审核保留",
+  canvas_unfinished: "任务尚未确认结束",
   policy_not_configured: "未设置保留天数",
   within_retention_window: "最新版本或恢复时间仍在保留期内",
   within_archive_grace_window: "仍在归档清理宽限期内",

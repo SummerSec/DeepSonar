@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 import { buildOpenApiDocument } from "../../openapi.js";
 import {
@@ -245,7 +244,7 @@ test("#2014 活跃作业候选、隔离与非项目作用域阻断逻辑归档�
 
 test("#2014 Stage 2 归档物理清理宽限期（默认 30 天）与短周期画布工件清理（默认 7 天）判定正确", () => {
   const noRefs = { citedCount: 0, messageAttachmentCount: 0, activeJobCandidateCount: 0 };
-  const purgePolicy = { retention_enabled: true, archived_purge_days: 30 };
+  const purgePolicy = { purge_enabled: true, retention_enabled: true, archived_purge_days: 30 };
 
   const inGrace = evaluateArchivedAssetPurge({
     scopeType: "project",
@@ -275,7 +274,7 @@ test("#2014 Stage 2 归档物理清理宽限期（默认 30 天）与短周期�
     ["活跃作业候选", { assetFacts: { ...noRefs, activeJobCandidateCount: 1 } }, "active_job_candidate"],
     ["隔离资产", { status: "quarantined" as const }, "quarantined"],
     ["平台作用域", { scopeType: "platform" as const }, "non_project_scope"],
-    ["策略关闭", { policy: { retention_enabled: false, archived_purge_days: 30 } }, "retention_disabled"],
+    ["策略关闭", { policy: { purge_enabled: false, retention_enabled: false, archived_purge_days: 30 } }, "retention_disabled"],
   ] as const) {
     const res = evaluateArchivedAssetPurge({
       scopeType: "scopeType" in patch ? patch.scopeType : "project",
@@ -289,76 +288,45 @@ test("#2014 Stage 2 归档物理清理宽限期（默认 30 天）与短周期�
     assert.ok(res.hold_reasons.includes(expectedHold), `${label} 应包含 ${expectedHold}`);
   }
 
-  // canvas_artifact 7 天清理
-  const canvasPolicy = { retention_enabled: true, canvas_artifact_retention_days: 7 };
-  assert.equal(
-    evaluateCanvasArtifactPurge({
-      scopeType: "project",
-      lifecycle: "project_reusable",
-      status: "active",
-      policy: canvasPolicy,
-      latestVersionCreatedAt: new Date(NOW.getTime() - 30 * DAY),
-      canvasHasActiveJob: false,
-      now: NOW,
-      assetFacts: noRefs,
-    }).eligible,
-    false,
-  );
-  assert.equal(
-    evaluateCanvasArtifactPurge({
-      scopeType: "project",
-      lifecycle: "canvas_artifact",
-      status: "active",
-      policy: canvasPolicy,
-      latestVersionCreatedAt: new Date(NOW.getTime() - 8 * DAY),
-      canvasHasActiveJob: true,
-      now: NOW,
-      assetFacts: noRefs,
-    }).eligible,
-    false,
-  );
-  assert.equal(
-    evaluateCanvasArtifactPurge({
-      scopeType: "project",
-      lifecycle: "canvas_artifact",
-      status: "active",
-      policy: canvasPolicy,
-      latestVersionCreatedAt: new Date(NOW.getTime() - 6 * DAY),
-      canvasHasActiveJob: false,
-      now: NOW,
-      assetFacts: noRefs,
-    }).eligible,
-    false,
-  );
-  assert.equal(
-    evaluateCanvasArtifactPurge({
-      scopeType: "project",
-      lifecycle: "canvas_artifact",
-      status: "active",
-      policy: canvasPolicy,
-      latestVersionCreatedAt: new Date(NOW.getTime() - 8 * DAY),
-      canvasHasActiveJob: false,
-      now: NOW,
-      assetFacts: { ...noRefs, citedCount: 1 },
-    }).eligible,
-    false,
-  );
-  assert.equal(
-    evaluateCanvasArtifactPurge({
-      scopeType: "project",
-      lifecycle: "canvas_artifact",
-      status: "active",
-      policy: canvasPolicy,
-      latestVersionCreatedAt: new Date(NOW.getTime() - 8 * DAY),
-      canvasHasActiveJob: false,
-      now: NOW,
-      assetFacts: noRefs,
-    }).eligible,
-    true,
-  );
+  const finished = new Date(NOW.getTime() - 8 * DAY);
+  const artifact = {
+    scopeType: "project", lifecycle: "canvas_artifact", status: "active",
+    policy: { retention_enabled: true, purge_enabled: true, canvas_artifact_retention_days: 7 },
+    latestVersionCreatedAt: finished, canvasHasActiveJob: false, now: NOW, assetFacts: noRefs,
+  } as const;
+  assert.equal(evaluateCanvasArtifactPurge(artifact).eligible, false);
+  const completed = { ...artifact, canvasStatus: "completed", canvasPaused: false, canvasCompletedAt: finished } as const;
+  assert.equal(evaluateCanvasArtifactPurge(completed).eligible, true);
+  assert.equal(evaluateCanvasArtifactPurge({ ...completed, canvasStatus: "archived" }).eligible, true);
+  const archived = { ...completed, canvasStatus: "archived", canvasPaused: true } as const;
+  assert.equal(evaluateCanvasArtifactPurge(archived).eligible, true);
+  for (const [changes, reason] of [
+    [{ canvasCompletedAt: null }, "canvas_unfinished"],
+    [{ canvasCompletedAt: new Date(NOW.getTime() - 6 * DAY) }, "within_retention_window"],
+    [{ canvasHasActiveJob: true }, "active_job_candidate"],
+    [{ reviewHold: true }, "review_hold"],
+    [{ assetFacts: { ...noRefs, citedCount: 1 } }, "cited_by_report"],
+    [{ assetFacts: { ...noRefs, messageAttachmentCount: 1 } }, "attached_to_message"],
+    [{ policy: { ...artifact.policy, purge_enabled: false } }, "purge_disabled"],
+  ] as const) {
+    const protectedArtifact = evaluateCanvasArtifactPurge({ ...archived, ...changes });
+    assert.equal(protectedArtifact.eligible, false);
+    assert.deepEqual(protectedArtifact.hold_reasons, [reason]);
+  }
+  for (const canvasStatus of ["active", "completed"] as const) {
+    const restored = evaluateCanvasArtifactPurge({ ...archived, canvasStatus });
+    assert.equal(restored.eligible, false);
+    assert.deepEqual(restored.hold_reasons, ["canvas_unfinished"]);
+  }
+  for (const blocked of [
+    { lifecycle: "project_reusable" }, { canvasHasActiveJob: true }, { canvasStatus: "unfinished" },
+    { canvasStatus: undefined }, { canvasPaused: true }, { canvasPaused: undefined }, { canvasCompletedAt: null },
+    { latestVersionCreatedAt: new Date(NOW.getTime() - 6 * DAY) }, { assetFacts: { ...noRefs, citedCount: 1 } },
+    { reviewHold: true }, { policy: { ...artifact.policy, purge_enabled: false } },
+  ] as const) assert.equal(evaluateCanvasArtifactPurge({ ...completed, ...blocked }).eligible, false);
 });
 
-test("#1807 后台保留巡检支持 intervalSec=0 关闭、仅含可恢复归档且覆盖全部 5 种活跃作业状态", () => {
+test("#1807 后台保留巡检支持 intervalSec=0 关闭、显式授权永久删除且覆盖全部 5 种活跃作业状态", () => {
   let runs = 0;
   const stopDisabled = startSharedAssetRetentionCleanup({
     intervalSec: 0,
@@ -370,12 +338,7 @@ test("#1807 后台保留巡检支持 intervalSec=0 关闭、仅含可恢复归�
   stopDisabled();
   assert.equal(runs, 0);
 
-  // 校验活跃作业状态保护严格匹配 schema.sql 的 5 种活跃状态，不含无效状态，且不存在物理 Blob 删除路径
   assert.deepEqual([...ACTIVE_JOB_STATUSES_FOR_RETENTION], ["pending", "claimed", "provisioning", "running", "waiting_human"]);
-  const source = readFileSync(new URL("./usage-retention.ts", import.meta.url), "utf8");
-  // 绑定和冻结快照的状态筛选由 shared-assets.integration.test.ts 在 PostgreSQL 中逐项验证。
-  assert.doesNotMatch(source, /DELETE FROM shared_asset_blobs/);
-  assert.doesNotMatch(source, /store\.delete/);
 
   const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
   const policy = paths["/projects/{id}/shared-assets/policy"];
@@ -387,6 +350,8 @@ test("#1807 后台保留巡检支持 intervalSec=0 关闭、仅含可恢复归�
   const sweep = paths["/projects/{id}/shared-assets/retention/sweep"].post;
   assert.equal(sweep["x-deepsonar-scope"], "assets:write");
   assert.equal(sweep.requestBody.content["application/json"].schema.properties.dry_run.default, true);
+  assert.equal(policy.patch.requestBody.content["application/json"].schema.properties.purge_enabled.type, "boolean");
+  assert.equal(sweep.requestBody.content["application/json"].schema.properties.confirm_purge.type, "array");
   const restore = paths["/shared-assets/{id}/restore"].post;
   assert.equal(restore["x-deepsonar-scope"], "assets:write");
   const detail = paths["/shared-assets/{id}"].get.responses["200"].content["application/json"].schema.properties;

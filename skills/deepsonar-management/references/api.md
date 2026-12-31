@@ -143,8 +143,9 @@ CLI 快捷命令：`goal get <projectId>`、`goal set <projectId> --goal <文本
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
 | GET / POST | /projects/:id/shared-assets | assets:read / assets:write | 项目目录；GET 支持 `query/origin/sort(heat|recent|key)/limit/offset/status(active|archived)/label`（可重复 `key=value` 业务标签过滤）与 `kinds/platforms/lifecycle/artifact_role/domain_tag/source_canvas_id`，POST 为原始字节并要求 `x-asset-key`，可选 `x-asset-lifecycle/x-asset-role/x-asset-tags/x-asset-source-canvas-id` |
-| GET / PATCH | /projects/:id/shared-assets/policy | assets:read / assets:write | 读取或设置 `{platform_enabled, retention_enabled?, retention_days?, canvas_artifact_retention_days?, archived_purge_days?}`（默认开启：90 天归档、30 天归档宽限清理、7 天画布工件清理，项目可显式关闭；响应另含只读 `retention_action: "archive"`），读写结果的 `revision` 均为整数，未设置时为 `0` |
-| POST | /projects/:id/shared-assets/retention/sweep | assets:write | 项目级两阶段保留与清理扫描（`project_reusable` 滑动 90 天可恢复归档 → `archived` 30 天宽限且零引用物理清理，`canvas_artifact` 7 天且无活跃任务/零引用物理清理；历史交付/引用/附件不再永久阻止逻辑归档，报告引用与消息附件仍阻止物理清理）；默认 `{dry_run: true}` 只读预演，`dry_run: false` 执行并记审计 |
+| GET / PATCH | /projects/:id/shared-assets/policy | assets:read / assets:write | 设置 `platform_enabled`、`retention_enabled`、`retention_days`、`canvas_artifact_retention_days`、`archived_purge_days`、`purge_enabled`。默认只可恢复归档；永久删除须单独授权，含后台巡检及重试、删除任务时清除工件。关闭归档同时撤销删除授权。返回整数 `revision` 和只读 `retention_action: "archive"` |
+| POST | /projects/:id/shared-assets/retention/sweep | assets:write | 默认预览，归档和永久删除共用 `limit`。仅传 `dry_run:false` 只归档。按预览执行时以 `confirm_archive` 指定归档项；永久删除另须项目授权及人工确认，将预览的 `purge_candidates` 原样传给 `confirm_purge`，不自动重试 |
+| PATCH | /shared-assets/:id/review-hold | assets:write | `{review_hold: true}` 保护项目资产全部版本，禁止永久删除。解除保留须显式传 `false` |
 | GET / POST | /findings/:id/shared-assets | assets:read / assets:write | Finding 工作包；GET 支持 `query/origin/sort/limit/offset/status/label/kinds/platforms/lifecycle/artifact_role/domain_tag/source_canvas_id`，服务端校验 Finding 归属项目；POST 禁止 `X-Asset-Lifecycle: canvas_artifact` |
 | GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/origin/sort/limit/offset/status/label/kinds/platforms/lifecycle/artifact_role/domain_tag/source_canvas_id` |
 | GET | /shared-assets/:id/content | assets:read | 只下载活跃资产当前版，先核对长度与 SHA-256。项目限定主体读取平台资产需要启用平台策略。响应头 `X-Shared-Asset-Version-Id` 标明版本 |
@@ -515,12 +516,12 @@ LLM `provider` 表示 Gateway wire protocol：`anthropic` = Anthropic Messages�
 | PATCH | /projects/:id/settings | agents:write | `device_access_enabled: true\|false\|null` 项目级 opt-in（默认关；null 清除）。设备租约的发放前置就是它 |
 | GET | /projects/:id/settings | agents:read | 返回 `device_access_enabled` |
 | GET | /devices | tasks:read | 设备注册表：`?status=&project_id=&limit=`（默认 200，上限 500）；项目级 token 只看到本项目设备；同一响应回报每个 rig 的 `broker_configured` / `admission`，一个 rig 不可达不影响其它 rig 的结论 |
-| POST | /devices | admin | 登记设备 `{key, project_id?, rig_id, model, transport, capabilities?, spec?}`；`rig_id` 必须已在 `DEEPSONAR_DEVICE_RIGS` 配好，否则 `400 INVALID_RIG`；登记后立即推送 broker 期望集合 |
+| POST | /devices | admin | 登记设备 `{key, project_id?, rig_id, model, transport, capabilities?, spec?}`；`rig_id` 必须已在 `DEEPSONAR_DEVICE_RIGS` 配好，否则 `400 INVALID_RIG`；登记后立即推送 broker 期望集合，返回 `{device, rig_pushes}` |
 | PATCH | /devices/:id | admin | `{action}` 改设备状态（如上下线）；返回 `{device, rig_pushes}` |
-| DELETE | /devices/:id | admin | 显式 forget 设备；存在活跃租约时 `409`，不删除执行证据 |
+| DELETE | /devices/:id | admin | 删除登记，返回 `{deleted, device_key, rig_pushes}`；存在活跃租约或租约历史时返回 `409` |
 | GET | /devices/:id/events | tasks:read | 该设备的 append-only 事件（不含凭据） |
 | GET | /device-leases | tasks:read | 租约列表：`?state=&job_id=&device_id=&project_id=&limit=`（默认 200，上限 500）；项目级 token 只看到本项目租约 |
-| POST | /device-leases/:id/release | admin | 手工释放该设备全部租约（复用 Job 终态释放路径：置 `released`、设备回 `idle`、通知 broker） |
+| POST | /device-leases/:id/release | admin | 强制释放该租约所属 Job 的在途租约。返回 `{released, rig_pushes}`：`released` 为平台释放数，`rig_pushes` 为逐 rig 准入推送数组。按 `ok` 判断，失败时查看 `reason`。已结束的租约返回 `409`。 |
 
 设备经 **device broker** 暴露为可租借端点，沙箱不直连物理设备：
 
