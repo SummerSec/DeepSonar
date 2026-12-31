@@ -116,6 +116,50 @@ test("#1339 没有句柄时只有明确未被受理的错误才算确定失败",
   resetWorkerHealthProbeStateForTests();
 });
 
+test("#2052 创建探针时解包 fetch 的连接错误，确定未受理就写回不健康，不锁未知", async (t) => {
+  resetWorkerHealthProbeStateForTests();
+  t.after(resetWorkerHealthProbeStateForTests);
+  const applied: boolean[] = [];
+  const markUnknown = t.mock.fn(async () => true);
+  for (const code of ["ECONNREFUSED", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN"]) {
+    const error = new TypeError("fetch failed", {
+      cause: new AggregateError([Object.assign(new Error(`connect ${code}`), { code })]),
+    });
+    const result = await probeWorkerHealth(worker.id, 1_000, {
+      ...baseDeps,
+      createClient: () => fakeClient({ create: async () => { throw error; } }).client,
+    });
+    assert.equal(result.healthy, false, code);
+    assert.equal(result.verifiable, true, code);
+    assert.equal(result.outcomeUnknown, false, code);
+    const verified = await runPendingWorkerHealthChecks({
+      listPaused: async () => [worker.id],
+      claimProbe: async () => ({ token: "1", paused: true }),
+      probe: async () => result,
+      apply: async (_, healthy) => { applied.push(healthy); return "paused"; },
+      markUnknown,
+      minReprobeIntervalMs: 0,
+    });
+    assert.equal(verified, 1);
+    assert.equal(applied.pop(), false);
+    assert.equal(markUnknown.mock.callCount(), 0);
+  }
+});
+
+test("#2052 创建探针时连接重置、响应中断或超时，仍按结果未知处理", async (t) => {
+  t.after(resetWorkerHealthProbeStateForTests);
+  for (const message of ["read ECONNRESET", "socket hang up", "ETIMEDOUT"]) {
+    const error = new TypeError("fetch failed", {
+      cause: new AggregateError([new Error("connect ECONNREFUSED"), new Error(message)]),
+    });
+    const result = await probeWorkerHealth(worker.id, 1_000, {
+      ...baseDeps,
+      createClient: () => fakeClient({ create: async () => { throw error; } }).client,
+    });
+    assert.equal(result.outcomeUnknown, true, message);
+  }
+});
+
 test("#1339 无法验证时释放本轮探针租约", async () => {
   resetWorkerHealthProbeStateForTests();
   const released: string[] = [];

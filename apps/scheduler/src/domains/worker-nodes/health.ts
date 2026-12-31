@@ -49,7 +49,7 @@ const PROBE_JOB_META = "pty-health-probe";
 const probeCooldownUntil = new Map<string, number>();
 const nextReprobeAt = new Map<string, number>();
 /** 明确证明请求未被宿主受理的连接层错误（未建立远端沙箱）。 */
-const HOST_REJECTED_RE = /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN/iu;
+const HOST_REJECTED_RE = /\b(?:ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN)\b/iu;
 
 /**
  * 沿 `cause`/`errors` 链收集错误码与消息：SDK 常把真正的连接错误包一层
@@ -258,9 +258,9 @@ export async function probeWorkerHealth(
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    // 没拿到句柄时默认按「结果未知」处理：只有能证明宿主压根没受理的错误才当确定失败。
-    // 连接被重置、响应中途断开（ECONNRESET / socket hang up）都无法证明宿主没建出沙箱。
-    const hostRejected = HOST_REJECTED_RE.test(message);
+    const evidence = connectionFailureEvidence(error);
+    // 同一错误链同时包含断连或超时时，单个地址拒绝连接不足以证明本次创建未受理。
+    const hostRejected = HOST_REJECTED_RE.test(evidence) && !/ECONNRESET|socket hang up|ETIMEDOUT|timeout|timed out/iu.test(evidence);
     const outcomeUnknown = !session && (createTimedOut || !hostRejected);
     if (outcomeUnknown) {
       probeCooldownUntil.set(workerId, Date.now() + WORKER_HEALTH_UNKNOWN_COOLDOWN_MS);
