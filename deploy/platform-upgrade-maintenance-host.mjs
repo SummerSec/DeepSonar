@@ -53,14 +53,17 @@ const hasOpenSandboxConfigChange = os => Boolean(os?.execdChanged || os?.egressC
 const services = [...PLATFORM_IMAGE_KEYS];
 const imageKeys = services.map(platformImageKey);
 const hash = value => createHash('sha256').update(value).digest('hex');
-// #845: image admission can leave scans claimed/running after its worker dies.
-// A scan older than this window no longer holds a live claim; blocking the
-// upgrade on it strands every maintenance run forever.
-const DEFAULT_SCAN_LEASE_MINUTES = 10;
-/** Only a scan inside the lease window still holds a live claim (#845). */
-export const scanBlockMessage = ({active, stale}, leaseMinutes) => active === 0
+// 排空发生在重建之前。旧源库没有租约列，无法证明扫描已停止，必须继续阻断。
+export const unsettledScansSql = `SELECT json_build_object(
+  'active', count(*) FILTER (WHERE lease_expires_at IS NULL OR lease_expires_at > now()),
+  'stale', count(*) FILTER (WHERE lease_expires_at <= now()))::text
+FROM (
+  SELECT (to_jsonb(s)->>'lease_expires_at')::timestamptz AS lease_expires_at
+  FROM runtime_image_scans s WHERE status IN ('claimed','running')
+) scans`;
+export const scanBlockMessage = ({active, stale}) => active === 0
   ? null
-  : `image admission scans must settle before backup: ${active} active, ${stale} stale beyond ${leaseMinutes}m`;
+  : `image admission scans must settle before backup: ${active} active, ${stale} stale`;
 const literal = value => "'" + String(value).replaceAll("'", "''") + "'";
 // #842: values come from the journaled target, already resolved against the
 // deployment's current registry channel by hostAdapter.release().
@@ -211,18 +214,14 @@ export function maintenanceHostAdapter(options = {}) {
     const saved = await secrets(state);
     return maintenanceNodes({inventory: saved.inventory, registeredWorkerIds: saved.registeredWorkerIds, transport: options.nodeTransport, sshOptions: options.sshOptions, run, commandEnv});
   };
-  const scanLeaseMinutes = Number.isSafeInteger(options.scanLeaseMinutes) && options.scanLeaseMinutes > 0
-    ? options.scanLeaseMinutes : DEFAULT_SCAN_LEASE_MINUTES;
-  // Stale scans are reported, never silently ignored: an operator must still see how
-  // many admission rows were abandoned by a dead worker.
   const unsettledScans = async (state, remainingMs) => {
     const saved = await secrets(state);
-    const value = await adminScalar(state, {database: saved.source.database, remainingMs, sql: `SELECT json_build_object(
-'active', count(*) FILTER (WHERE coalesce(started_at, created_at) > now() - interval '${scanLeaseMinutes} minutes'),
-'stale', count(*) FILTER (WHERE coalesce(started_at, created_at) <= now() - interval '${scanLeaseMinutes} minutes'))::text
-FROM runtime_image_scans WHERE status IN ('claimed','running')`});
-    const parsed = JSON.parse(value);
-    return {active: Number(parsed?.active ?? 0), stale: Number(parsed?.stale ?? 0)};
+    const value = await adminScalar(state, {database: saved.source.database, remainingMs, sql: unsettledScansSql});
+    const counts = JSON.parse(value);
+    if (![counts?.active, counts?.stale].every(n => Number.isSafeInteger(n) && n >= 0)) {
+      throw new Error('镜像扫描租约统计无效，停止升级');
+    }
+    return counts;
   };
   const openSandboxSpawn = options.run ? options.spawn : spawn;
   const inspectOpenSandboxManifest = options.inspectOpenSandboxManifest ?? (options.run ? null : inspectRuntimeManifestAsync);
@@ -251,7 +250,7 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
     assertDrained(result);
     remainingMs?.();
     const scans = await unsettledScans(state, remainingMs);
-    const blocked = scanBlockMessage(scans, scanLeaseMinutes);
+    const blocked = scanBlockMessage(scans);
     if (blocked) throw new Error(blocked);
     return result;
   };

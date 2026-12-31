@@ -32,7 +32,7 @@ export const STATUS_LABEL: Record<string, string> = {
   orphan: "已失联",
   cancelled: "已取消",
   confirmed: "已确认",
-  unverified: "待验证",
+  unverified: "已记录 · 未经人工确认",
   verifying: "验证中",
   verified: "已验证",
   rejected: "已排除",

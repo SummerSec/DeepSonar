@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 122);
+INSERT INTO schema_meta (id, version) VALUES ('global', 123);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2262,11 +2262,21 @@ CREATE TABLE runtime_image_scans (
   created_at timestamptz NOT NULL DEFAULT now(),
   started_at timestamptz,
   finished_at timestamptz,
+  lease_token uuid,
+  heartbeat_at timestamptz,
+  lease_expires_at timestamptz,
+  CONSTRAINT runtime_image_scans_lease_check CHECK (
+    (lease_token IS NULL AND heartbeat_at IS NULL AND lease_expires_at IS NULL)
+    OR (status IN ('claimed', 'running') AND worker_id IS NOT NULL
+        AND lease_token IS NOT NULL AND heartbeat_at IS NOT NULL AND lease_expires_at IS NOT NULL)
+  ),
   CONSTRAINT runtime_image_scans_status_check CHECK (
     status IN ('queued', 'claimed', 'running', 'succeeded', 'failed')
   )
 );
 CREATE INDEX runtime_image_scans_queue_idx ON runtime_image_scans (status, created_at);
+CREATE INDEX runtime_image_scans_lease_idx ON runtime_image_scans (lease_expires_at)
+  WHERE status IN ('claimed', 'running');
 
 -- Scheduler 本机镜像拉取账本。重启后 in-flight 标 interrupted，不自动 resume。
 -- 不进入 .deepsonarpack；操作员可查询后重新 POST /pull。

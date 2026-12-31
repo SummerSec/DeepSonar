@@ -1,7 +1,7 @@
 # DeepSonar 一键部署
 
 > **状态：运维 as-built**。索引：[`README.md`](README.md)。
-> 同步日期：2026-12-16
+> 同步日期：2026-12-31
 
 本文件与代码及 `deploy/deploy.sh`、`deploy/deploy.ps1` 对齐，作为生产与单机部署的操作手册；根目录 `README.md` 为快速入口，细节以本文件与部署脚本为准。
 
@@ -198,7 +198,12 @@ CLI、模型与长期密钥**不在**部署环境变量中选择，而是由 Cre
   任何 gateway 变更均须单独完成嵌套 `[ingress.gateway]` 地址与 `[ingress.gateway.route]` 模式预检，以及钉死版本服务端/后端/路由的独立验证，不从旧 1.1 声明推断 1.2 后端能力（详见 [升级记录](OPENSANDBOX_1_2_UPGRADE.md)）。
 
   #548 引入的 Scheduler 侧 upload 重试、provision 分类与 NUL 清洗在 `direct` 模式下持续生效。
-- **派发与容错**：受限网络或需挂载共享资产卷的 Job 仅派发至 `local` worker（gateway sidecar 运行在控制面 Docker 引擎上）。Worker 心跳超时仅停止新派发，不自动开启新 attempt。派发 claim 与容量预留在同一事务内完成（#434），create 失败时释放占位 lease。
+- **派发与容错**：未获网关授权的远端只能运行无挂载的断网沙箱。领取前按任务需求核算可用槽位；创建时选节点与占位在同一事务内完成，创建失败释放占位。心跳超时停止新派发，不重放在途任务。
+- **远端承接真实任务（#2036）**：须预先准备受管的路径过滤代理。以下为接入步骤（核对基线 2026-12-31），不是 OpenSandbox Ingress Gateway 配置。
+  1. 在远端受信私网部署本版 [`GATEWAY_PROXY_SCRIPT`](../packages/runtime-sandbox/src/runtime-gateway.ts)，将 `DEEPSONAR_GATEWAY_UPSTREAM` 固定到本控制面的受保护 `/gateway` 上游。仅允许 Worker 及其沙箱网段访问代理。不得用暴露管理 API 的通用反向代理替代。
+  2. 配置受管 DNS，使沙箱内 `deepsonar-gateway-proxy` 只解析到该代理的一个 RFC1918 IPv4。确认 Worker 与受限、出网两类沙箱都能访问代理的 `3100/_deepsonar_health` 并返回 `ok`。保留默认来宾 Gateway 与 Control 地址。不要把控制面的 Docker socket 挂入远端。
+  3. 控制面设置 `DEEPSONAR_WORKER_GATEWAYS=worker-a=10.0.0.9`，多个映射用逗号分隔。远端设置 `DEEPSONAR_WORKER_NODE_ID=worker-a` 和 `DEEPSONAR_WORKER_GATEWAY_IPV4=10.0.0.9`。按各自部署流程应用配置。登记和每次心跳都重验代理，执行前来宾再次核对 DNS 与健康状态。
+  4. 撤回时移除控制面映射并应用配置，或清除远端地址并等待新心跳。已运行的任务保留原租约。共享资产卷、工作区快照和需宿主注入审计配置的任务仍在本机运行；不得为了分流关闭项目审计。
 - **官方镜像来源**：官方 Agent 镜像 digest 优先取自同版本 GitHub Release 附件 `runtime-image-registry.json`（tag checkout 内置的 `deploy/runtime-image-registry.json` 仅为 bundled fallback，因 Release 回写发生在打 tag 之后可能滞后于目标版本）；`DEEPSONAR_OFFICIAL_*_IMAGE` 仅在清单尚无版本时作启动兜底，不可使用可变 tag 绕过市场信任。发布与多通道规范见 [`RELEASE_RUNTIME_IMAGES.md`](./RELEASE_RUNTIME_IMAGES.md) 与 [`RUNTIME_IMAGE_REGISTRY_CONTRACT.md`](./RUNTIME_IMAGE_REGISTRY_CONTRACT.md)。
 
 ### 4.1 共享资产 helper 与 provision admission（#158）

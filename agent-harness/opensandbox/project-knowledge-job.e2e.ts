@@ -74,7 +74,7 @@ try {
   const localWorker = await workers.seedLocalWorkerNode();
   assert.ok(localWorker);
   const dispatchable = (await workers.listWorkerNodes()).find((worker) => worker.id === localWorker.id);
-  assert.ok(dispatchable && workers.workerIsDispatchable(dispatchable, Date.now(), 60_000, { requireLocal: true }));
+  assert.ok(dispatchable && workers.workerIsDispatchable(dispatchable, Date.now(), 60_000, "local"));
   app = Fastify({ logger: false }); platform.registerPlatformControlRoutes(app); gateway.registerGateway(app);
   await app.listen({ port: 3100, host: "0.0.0.0" });
   const owner = randomUUID(), consumer = randomUUID();

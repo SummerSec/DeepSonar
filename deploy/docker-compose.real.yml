@@ -10,6 +10,7 @@ services:
       # Sandboxes call the managed proxy; the proxy reaches Scheduler over the
       # gateway_upstream Unix socket declared in docker-compose.prod.yml (#685).
       DEEPSONAR_GATEWAY_SANDBOX_URL: ${DEEPSONAR_GATEWAY_SANDBOX_URL:-http://deepsonar-gateway-proxy:3100/gateway}
+      DEEPSONAR_WORKER_GATEWAYS: ${DEEPSONAR_WORKER_GATEWAYS:-}
       DEEPSONAR_GATEWAY_PROXY_UPSTREAM_URL: ${DEEPSONAR_GATEWAY_PROXY_UPSTREAM_URL:-http://scheduler:3100/gateway}
       # Read-only bind of the host Docker data filesystem; statfs only, never file traversal/deletion.
       DEEPSONAR_HOST_DISK_PATH: /host-disk

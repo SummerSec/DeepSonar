@@ -108,7 +108,7 @@ export async function createMaintenanceMultinodeFixture(config, root) {
         const remoteEnvironment=envOf(inspect(remoteScheduler));
         assert.equal(remoteEnvironment.DEEPSONAR_VERSION,expectedVersion);assert.equal(remoteEnvironment.DEEPSONAR_UPGRADE_GENERATION,state.generation);
         const rootId=rootSchedulerId();
-        const claimCode="let raw='';for await(const b of process.stdin)raw+=b;const p=JSON.parse(raw);const r=await import('/app/apps/scheduler/dist/domains/worker-nodes/registry.js');const {sql}=await import('/app/apps/scheduler/dist/db.js');try{r.clearWorkerApiKeysForTests();r.rememberWorkerApiKey(p.id,p.key);const claim=await r.claimWorkerForDispatch();if(claim)await r.releaseSandboxLease(claim.reservationId);console.log(JSON.stringify({claimed:claim?.id??null}));}finally{await sql.end({timeout:5})}";
+        const claimCode="let raw='';for await(const b of process.stdin)raw+=b;const p=JSON.parse(raw);const r=await import('/app/apps/scheduler/dist/domains/worker-nodes/registry.js');const {sql}=await import('/app/apps/scheduler/dist/db.js');try{r.clearWorkerApiKeysForTests();r.rememberWorkerApiKey(p.id,p.key);const claim=await r.claimWorkerForDispatch({placement:'isolated'});if(claim)await r.releaseSandboxLease(claim.reservationId);console.log(JSON.stringify({claimed:claim?.id??null}));}finally{await sql.end({timeout:5})}";
         const claim=()=>JSON.parse(docker(['exec','-i',rootId,'node','--input-type=module','-e',claimCode],JSON.stringify({id:workerId,key:apiKey})));
         assert.equal(claim().claimed,workerId,'admitted current generation must be dispatchable');
         if(!verifyOldIdentity)return {remoteControlReady:true,workerAdmitted:true,oldGenerationFenced:null,publicGenerationSpoofFenced:null,network};

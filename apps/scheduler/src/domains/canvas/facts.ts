@@ -313,7 +313,7 @@ export function registerCanvasFactRoutes(app: FastifyInstance): void {
     const [traceNodes, traceEdges] = await Promise.all([
       sql`
         SELECT DISTINCT adjacent.id, adjacent.node_type, LEFT(adjacent.title, 300) AS title,
-               adjacent.status, adjacent.job_id
+               adjacent.status, adjacent.verification_status, adjacent.job_id
         FROM canvas_nodes adjacent
         WHERE adjacent.canvas_id = ${id}
           AND (

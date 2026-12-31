@@ -14,6 +14,7 @@ Management API 面向用户、Web 与受信任自动化，覆盖项目/任务、
 - **认证与脱敏边界**：管理 API token 以 hash/prefix 存储，明文只在创建或轮换时返回，token scope 与路径 project scope 同时校验。管理认证入口仅对健康检查、schema、bootstrap、Worker 注册与 WS ticket 保留明确例外；`/gateway` 与 `/control/v1/jobs` 使用独立 Job-scoped 凭据。认证失败与授权拒绝均写审计，但不记录 token、Provider 原文或内部堆栈；旧配置不通过兼容转换继续运行，不能借另一认证面绕过契约。
 - **凭据投影与项目角色约束**：Provider credential 与平台 API token 分离，密文以 nonce/auth tag 存储，常规 credential projection 不含 ciphertext；特定 `settings_config` 字段仍受管理 scope、审计与脱敏约束，Job snapshot 投影不携带长期 secret。项目 RoleConfig 写入拒绝 `agent_cli` / `model` 且读取不暴露，导出不含这两项、导入含这两项（即使为 `NULL`）亦拒绝；全局 CLI 接受 `NULL` 表示未指定偏好。项目 Agent 设置分别表达 CLI 与凭据白名单是否显式收紧，`credential_ids_configured` 区分未配置与空名单，读取不持久化凭据 ID。readiness 检查项携带与 Job 解析同源的 RepairFeedback，悬空或停用白名单须管理员修复（#757）。
 - **只读版本发现与 Worker 探针状态**：管理员只读 `GET /platform/updates` 读取 catalog 同步最近一次写入的当前部署与 `platform` 比较结果，不触发新比较，也不执行升级、apply 或 rollback，项目 token 不可调用。管理员只读 `GET /workers/:id/probe-state`（#1339）返回指定宿主探针轮次状态（`worker_id`、`check_token`、`probe_started_at`、`probe_attempted_at`、`probe_unknown_at`、`paused_at`、`pause_reason`、`resume_passes`），仅未绑定项目的平台级 `admin` 可读：项目限定 token（即使持有 `admin` scope）返回 `403 PROJECT_SCOPE_FORBIDDEN` 并写 `worker.probe_state` 拒绝审计，宿主不存在返回 `404 WORKER_NOT_FOUND`。读取不解锁，也不返回凭据。
+- **远端网关（#2036）**：`POST /workers/register` 与 `POST /workers/heartbeat` 沿用 `labels`。本轮 `gateway_ipv4` 仅报告网关健康的私网地址；缺失、与控制面节点绑定不符或节点失效时不授予网关能力。详见[部署视图](07-deployment-view.md)。
 - **Worker 探针解锁（#2052）**：仅已认证且未绑定项目的 `admin` 可调用 `POST /workers/:id/probe-state/clear`。请求体只接受 `expected_token`，须原样传入已人工核对的 `check_token`（非负 bigint 十进制字符串）。格式错误返回 `400 WORKER_REQUEST_INVALID`，项目限定令牌返回 `403 PROJECT_SCOPE_FORBIDDEN`，节点不存在返回 `404 WORKER_NOT_FOUND`。轮次不符或没有未知、已发起未写回标记时，返回 `409 WORKER_PROBE_STATE_CONFLICT`，不改节点。成功返回 `200 {"cleared":true}`，允许后续复检，不直接恢复派发。
 
 ### 任务下发契约（#767）
@@ -90,7 +91,10 @@ RoleConfig 提示词层（#1888）支持 `instructions_mode`（`append` / `repla
 
 ### 项目凭据引用保护（#914 切片）
 
-- **凭据编辑（#2059）**：[连接管理](../../apps/web/src/ProviderAccountFlow.tsx) 保存时显式提交 `project_id`（全局为 `null`，项目管理员锁定本项目），由服务端校验任务引用。拒绝时保留草稿并展示原因。编辑不传 `agent_cli`，由下述迁移规则决定绑定。仅在改动请求头时替换 `settings_config`，保留其他原生字段；不把从原生配置推导的地址回写成地址覆盖。
+- **凭据编辑（#2059）**：[连接管理](../../apps/web/src/ProviderAccountFlow.tsx) 保存时显式提交 `project_id`（全局为 `null`，项目管理员锁定本项目），由服务端校验任务引用。拒绝时保留草稿并展示原因。编辑不传 `agent_cli`，由下述迁移规则决定绑定。
+- **地址来源（#2163）**：`POST /credentials` 创建模型凭据时，`metadata.base_url` 缺省且能从 `settings_config` 提取地址时，将该地址写入元数据。`PATCH /credentials/:id` 仅对 `gateway` 推导并保存缺省地址。其他协议只改原生配置时保留元数据原值或缺省状态，显式提交 `metadata` 时按整对象替换。
+- **原生连接编辑（#2163）**：[简单表单](../../apps/web/src/credential-config-settings.ts) 优先显示 `metadata.base_url`，缺省时从原生配置提取。Pi 的自定义请求头写入 `providers.<route>.headers`，DSH 写入 `config` YAML 的 `llm-pi-ai.providers.<route>.headers`；清空只删除该路由的请求头。没有路由表的扁平配置仍使用顶层 `headers`。更改地址时，同一请求更新元数据与该路由已声明的 `baseUrl`、`baseURL` 或 `base_url`。只有原生字段变化时才提交完整 `settings_config`，保留其余字段。无法确定唯一路由、无法解析 `config` 或配置使用 `env`、`options` 等非扁平结构时，表单禁用地址、请求头和预览，提示改用原生配置，不影响改名。此时若缺少明确的连接地址，不能切换到统一网关。
+- **保存校验（#2163）**：`POST /credentials` 和 `PATCH /credentials/:id` 在写入模型连接前，用[网关与探活共用的解析器](../../apps/scheduler/src/provider-custom-headers.ts)校验最终元数据和配置。地址冲突返回 `400 GATEWAY_PROVIDER_ENDPOINT_MISMATCH`。原生路由同时带顶层 `headers`，或路由、模型定义和模型覆盖中的请求头名称、值、数量或长度不合规时返回 `400`。判断只看目标配置，迁移到 `gateway` 时可以同时替换为含合法请求头的扁平配置。拒绝时不写库，不改变排队或等待人工处理任务的绑定指纹。
 - **草稿预览（#2059）**：编辑时须重新填写密钥，才能以当前连接类型、地址、协议偏好和自定义请求头调用 `POST /credentials/models/preview`。未填时可保存其他修改，但不发预览请求。预览不读已存密钥，不调用会更新健康状态与模型目录的 `POST /credentials/:id/models`。保存后的连接测试与列表的「测试并同步」仍针对已保存配置。
 - **凭据迁移（#2058）**：`PATCH /credentials/:id` 切换到 `gateway` 时清除旧 CLI 绑定。显式绑定单一 CLI 返回 `400 CREDENTIAL_CLI_INCOMPATIBLE`。`metadata` 按整对象替换，省略则沿用已存值。网关地址缺省时从本次生效的 `settings_config` 提取，仍无有效地址返回 400。
 - **冻结快照保护**：变更协议或 CLI 绑定时，任何项目仍有 `pending`、`claimed`、`provisioning`、`running` 或 `waiting_human` Job 引用该凭据，接口返回 `409 CREDENTIAL_IN_USE_BY_RUNNING_JOBS`。`affected_jobs` 仅列出调用方可见的任务 ID 与状态。任务结束后再提交，成功时只返回凭据，不改写 Job 快照。

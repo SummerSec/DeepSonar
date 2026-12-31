@@ -1,11 +1,11 @@
 # 07 部署视图
 
 > 状态：**as-built**（#741）。描述生产 Compose、运行时网络、镜像准入、远程 Worker/设备和多副本限制；地址与凭据由部署环境提供。
-> 同步日期：2026-12-30
+> 同步日期：2026-12-31
 
 部署事实来自 `deploy/` 下的 Compose 文件、运行时包和镜像准入代码。下图省略环境变量值、镜像摘要和密钥，仅保留拓扑和连接方向。
 
-- **维护升级排空（#1905）**：暂停后，[宿主轮询](../../deploy/platform-upgrade-maintenance-host.mjs)按单调时钟计算统一截止时间。定位容器、任务查询和扫描查询共用剩余时间，达到截止时间后不接受成功结果或开启新一轮。[部署说明](../../deploy/README.md#维护升级的前置断言与扫描租约845)列出超时后的续做方式。
+- **维护升级排空（#1905、#2049）**：有效扫描租约阻断升级。旧源库没有租约列时，所有在途扫描都阻断升级，不能仅按启动时间放行。暂停后，[宿主轮询](../../deploy/platform-upgrade-maintenance-host.mjs)按单调时钟计算统一截止时间。定位容器、任务查询和扫描查询共用剩余时间，达到截止时间后不接受成功结果或开启新一轮。[部署说明](../../deploy/README.md#维护升级的前置断言与扫描租约845)列出超时后的续做方式。
 - **普通重启（#1892）**：登录和历史查询可用时，部署仍须等 `/health.ready=true`。默认 Linux 本机 Docker 通过已挂载的引擎套接字读取分层下载进度。显式客户端配置和其他连接沿用 Docker CLI，缺少字节事件时只显示阶段。两条路径共用摘要校验和单次准备的重试预算，见[进度与排障](../runbooks/runtime-image-pull-partial-failure.md)。
 - **不可变平台镜像**：Compose 的 Scheduler、Web、image-admission 服务分别由 Release 同步的完整不可变 digest 引用指定（`DEEPSONAR_SCHEDULER_IMAGE` / `DEEPSONAR_WEB_IMAGE` / `DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/<name>@sha256:...`，#740 P1），部署版本由 `DEEPSONAR_VERSION` 显式声明。`DEEPSONAR_IMAGE_TAG` 已删除，`deploy.sh` / `deploy.ps1` 对旧变量与非 digest 引用 fail closed。
 - **沙箱与运行时镜像分离**：OpenSandbox/Worker 基础服务由 Compose 按摘要固定；Job 运行时镜像须经准入市场并在快照中保存解析后的不可变 digest，二者不可混用。
@@ -101,6 +101,10 @@ Agent、Hub、导入包和任意管理文本不能提交新的 OCI 源。实现�
 在 #952 / #964 中，[退休镜像策略](../DEPRECATIONS.md#软件拒绝边界9642026-11-07-核对)由 Scheduler 目录/管理 API 和 admission Worker 共用精确 key 判定：旧 remote 与 trusted 数据库行不能回流当前市场；新登记、批准、启用、复扫、pull 和直接版本 ID 解析 fail closed；queued pull/scan 在外部 pull 前重验，tracked tags 与周期复扫不再生成工作。原发布目录先完整校验再作带 exclusions 的产品投影，历史快照、Evidence 与审计不删除或重绑。种子删除不改 schema 结构；运营清库/GC 未执行，不作为软件验收前置。相关回归已接入 CI（工程验收以最终 SHA 的 GitHub Actions 为准）。
 
 OpenHarmony Fuzz 的工具链与发布检查（核对 2026-11-01）见[发布契约](<../RELEASE_RUNTIME_IMAGES.md#openharmony-specialist-ci-contract>)和[工具链边界](<../RUNTIME_TEST_TOOLCHAINS.md>)。镜像内 Clang/compiler-rt 与 AFL++ 插件匹配；专项 CI 和 Release 对 fresh 与 reused 候选均执行双架构原生 sanitizer 与真实 harness 编译回归，失败阻止后续发布。QEMU 的静态 ELF 检查不冒充动态执行，缓存命中不代表当前宿主可运行；合成回归不证明 OpenHarmony 产品、真机或生产质量。具体运行结果以对应 PR / Release 的精确 SHA 与镜像摘要证据为准。
+
+## 远端 Worker 网关（IR-003 / #2036）
+
+执行面不共享 Docker 引擎。控制面用 `DEEPSONAR_WORKER_GATEWAYS` 绑定节点 ID 和私网 IPv4；远端 `worker-join` 用 `DEEPSONAR_WORKER_GATEWAY_IPV4` 探测该地址。默认不授予远端网关能力。远端沙箱通过受管 DNS 访问预先部署的路径过滤代理，来宾复核解析与健康状态。控制面的 Docker 网关绑定仅用于本机。接入与撤回见[一键部署](../ONE_CLICK_DEPLOYMENT.md#40-远程执行面-worker-join415-p0)。
 
 ## OpenSandbox 升级部署基线（IR-001 / IR-003）
 

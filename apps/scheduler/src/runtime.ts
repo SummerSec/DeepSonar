@@ -87,7 +87,9 @@ async function createRealRunner(): Promise<SandboxRunner> {
     })
     : undefined;
   if (warmPool) {
-    registerWarmPoolLeaseProtectionProvider(() => warmPool.listProtectedLeaseHandles());
+    registerWarmPoolLeaseProtectionProvider(() => ({
+      ...warmPool.listProtectedLeaseHandles(), idleSandboxIds: warmPool.listIdleSandboxIds(),
+    }));
   }
   const realRunner = new OpenSandboxRunner(client, {
     bind: config.runtime.openSandbox.kubernetes

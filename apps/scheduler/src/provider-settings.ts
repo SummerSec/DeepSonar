@@ -717,6 +717,10 @@ function extractTomlBaseUrl(configText: string): string | null {
   return firstAny ? trimTrailingSlashes(firstAny) : null;
 }
 
+export function hasNativeProviderProfiles(settingsConfig: unknown): boolean {
+  return Object.keys(asObject(asObject(settingsConfig).providers)).length > 0 || readOfficialLlmPiAiSettings(settingsConfig) !== null;
+}
+
 /** Resolve an endpoint and its owning profile together, before Job Gateway projection. */
 export function resolveProviderUpstreamFromSettings(settingsConfig: unknown): {
   baseUrl: string | null;
@@ -965,6 +969,16 @@ function piProviderSource(
   const configured = asObject(settings.providers);
   if (Object.keys(configured).length > 0) return configured;
   return Object.keys(settings).length > 0 ? { deepsonar: settings } : {};
+}
+
+/** 目录探测只读当前路由，写入时还要校验其他路由、模型定义和模型覆盖。 */
+export function hasInvalidPiProfileHeaders(settingsConfig: unknown): boolean {
+  return Object.values(piProviderSource(settingsConfig)).some((raw) => {
+    const profile = asObject(raw);
+    const models = Array.isArray(profile.models) ? profile.models : Object.values(asObject(profile.models));
+    return [profile, ...models, ...Object.values(asObject(profile.modelOverrides))]
+      .some((layer) => hasInvalidProviderHeaders(sanitizeProviderCustomHeaders(asObject(layer).headers)));
+  });
 }
 
 function listPiCatalogModelIds(providers: Record<string, unknown>, settingsConfig?: unknown): string[] {

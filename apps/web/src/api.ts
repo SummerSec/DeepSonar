@@ -917,6 +917,7 @@ export interface FactTraceNode {
   node_type: string;
   title: string;
   status: string | null;
+  verification_status?: string | null;
   job_id: string | null;
 }
 

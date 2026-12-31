@@ -135,7 +135,7 @@ test("local worker from OPEN_SANDBOX_DOMAIN stays dispatchable without heartbeat
     hasApiKey: true,
   });
   assert.equal(effectiveWorkerStatus(node, 60_000, 45_000), "online");
-  assert.equal(workerIsDispatchable(node, 60_000, 45_000), true);
+  assert.equal(workerIsDispatchable(node, 60_000, 45_000, "isolated"), true);
 });
 
 test("round-robin skips stale, full, and keyless workers then prefers oldest dispatch", () => {
@@ -147,24 +147,27 @@ test("round-robin skips stale, full, and keyless workers then prefers oldest dis
     worker({ id: "nokey", hasApiKey: false, lastDispatchAt: 1 }),
     worker({ id: "a", lastHeartbeatAt: now, lastDispatchAt: 20 }),
     worker({ id: "b", lastHeartbeatAt: now, lastDispatchAt: 10 }),
-  ], now, staleAfterMs);
+  ], now, staleAfterMs, "isolated");
   assert.equal(picked?.id, "b");
 });
 
-test("gateway or shared-volume jobs can require the local worker", () => {
+test("本地卷和没有获准网关的网络任务只使用本机", () => {
   const now = 10_000;
   const remote = worker({ id: "remote-a", lastHeartbeatAt: now });
   const local = worker({ id: "local", kind: "local", lastDispatchAt: 9_000 });
-  assert.equal(pickRoundRobinWorker([remote, local], now, 45_000)?.id, "remote-a");
-  assert.equal(pickRoundRobinWorker([remote, local], now, 45_000, { requireLocal: true })?.id, "local");
-  assert.equal(pickRoundRobinWorker([remote], now, 45_000, { requireLocal: true }), null);
+  assert.equal(pickRoundRobinWorker([remote, local], now, 45_000, "isolated")?.id, "remote-a");
+  assert.equal(pickRoundRobinWorker([remote, local], now, 45_000, "local")?.id, "local");
+  assert.equal(pickRoundRobinWorker([remote], now, 45_000, "local"), null);
+  assert.equal(pickRoundRobinWorker([remote], now, 45_000, "gateway"), null);
+  remote.labels.gateway_ipv4 = "10.42.0.19";
+  assert.equal(pickRoundRobinWorker([remote, local], now, 45_000, "gateway")?.id, "local");
 });
 
 test("single-node mode always returns the only ready worker", () => {
   const now = 10_000;
   const only = worker({ id: "local", kind: "local" });
-  assert.equal(pickRoundRobinWorker([only], now, 45_000)?.id, "local");
-  assert.equal(pickRoundRobinWorker([worker({ id: "full", kind: "local", activeSandboxes: 2 })], now, 45_000), null);
+  assert.equal(pickRoundRobinWorker([only], now, 45_000, "isolated")?.id, "local");
+  assert.equal(pickRoundRobinWorker([worker({ id: "full", kind: "local", activeSandboxes: 2 })], now, 45_000, "isolated"), null);
 });
 
 

@@ -378,7 +378,7 @@ export class CleanSandboxPool {
    * 不符合洁净池准入条件时直接返回 undefined（fail-closed），不触发该请求的预热。
    * 取出后该容器 ID 留在 handingOffIds 直至调用方执行 completeHandoff(session.id)。
    */
-  async acquire(input: ProvisionInput): Promise<OpenSandboxSession | undefined> {
+  async acquire(input: ProvisionInput, options?: { refillOnMiss?: boolean }): Promise<OpenSandboxSession | undefined> {
     if (this.closed || this.maxSizePerBucket <= 0 || input.signal?.aborted) {
       this.onEvent?.("bypass");
       return undefined;
@@ -397,24 +397,14 @@ export class CleanSandboxPool {
       queue.shift();
       if (queue.length === 0) this.buckets.delete(spec.bucketKey);
 
-      if (input.signal?.aborted || this.closed || head.expiresAt <= this.now()) {
+      const reusable = !input.signal?.aborted && !this.closed && head.expiresAt > this.now()
+        && await this.probeHealthy(head.session, input);
+      if (!reusable || input.signal?.aborted || this.closed) {
         this.onEvent?.("evict");
-        void this.destroyProtectedSession(head.session);
+        // 领取时已将该槽计作可用，冷创建前必须等销毁及租约释放结束。
+        await this.destroyProtectedSession(head.session);
         if (input.signal?.aborted || this.closed) return undefined;
         continue;
-      }
-
-      const healthy = await this.probeHealthy(head.session);
-      if (!healthy) {
-        this.onEvent?.("evict");
-        void this.destroyProtectedSession(head.session);
-        continue;
-      }
-
-      if (input.signal?.aborted || this.closed) {
-        this.onEvent?.("evict");
-        void this.destroyProtectedSession(head.session);
-        return undefined;
       }
 
       this.onEvent?.("hit");
@@ -423,7 +413,7 @@ export class CleanSandboxPool {
     }
 
     this.onEvent?.("miss");
-    this.scheduleRefill(spec);
+    if (options?.refillOnMiss !== false) this.scheduleRefill(spec);
     return undefined;
   }
 
@@ -443,12 +433,12 @@ export class CleanSandboxPool {
     return this.buckets.get(spec.bucketKey)?.length ?? 0;
   }
 
-  /**
-   * 按最老创建时间（LRU/FIFO）驱逐并销毁 1 个空闲预热容器，释放其 worker 槽位。
-   * 返回 true 表示已驱逐并销毁 1 个空闲容器；false 表示无可驱逐容器。
-   */
-  async evictOldestIdle(excludeBucketKey?: string): Promise<boolean> {
-    const victim = this.popOldestIdleEntry(excludeBucketKey);
+  /** 只有未提供候选过滤的客户端才允许全池驱逐。 */
+  async evictOldestIdle(input: OpenSandboxCreateInput): Promise<boolean> {
+    if (this.buckets.size === 0) return false;
+    const preferred = await this.client.preferredEvictions?.(input, this.listIdleSandboxIds());
+    if (input.signal?.aborted || this.closed || preferred?.size === 0) return false;
+    const victim = this.popOldestIdleEntry(undefined, preferred);
     if (!victim) return false;
     this.onEvent?.("evict");
     await this.destroyProtectedSession(victim.session);
@@ -584,7 +574,7 @@ export class CleanSandboxPool {
     return total;
   }
 
-  private popOldestIdleEntry(excludeBucketKey?: string): PooledSandboxEntry | null {
+  private popOldestIdleEntry(excludeBucketKey?: string, candidates?: ReadonlySet<string>): PooledSandboxEntry | null {
     let victimBucketKey: string | null = null;
     let victimIndex = -1;
     let victimCreatedAt = Number.POSITIVE_INFINITY;
@@ -592,6 +582,7 @@ export class CleanSandboxPool {
       if (excludeBucketKey !== undefined && bucketKey === excludeBucketKey) continue;
       for (let idx = 0; idx < entries.length; idx += 1) {
         const entry = entries[idx]!;
+        if (candidates && !candidates.has(entry.session.id)) continue;
         if (entry.createdAt < victimCreatedAt) {
           victimCreatedAt = entry.createdAt;
           victimBucketKey = bucketKey;
@@ -620,13 +611,8 @@ export class CleanSandboxPool {
     const inflightInBucket = inflightSet?.size ?? 0;
     if (idleInBucket + inflightInBucket >= this.maxSizePerBucket) return null;
 
-    // 达总容量上限时，按 LRU 驱逐其他桶最旧空闲容器，避免旧镜像桶长期锁死新镜像预热。
-    let lruVictim: PooledSandboxEntry | null = null;
-    if (this.totalCapacityInUse() >= this.maxTotalSize) {
-      lruVictim = this.popOldestIdleEntry(spec.bucketKey);
-      if (!lruVictim) return null;
-      this.onEvent?.("evict");
-    }
+    const full = this.totalCapacityInUse() >= this.maxTotalSize;
+    if (full && this.buckets.size === 0) return null;
 
     const bucketTasks = inflightSet ?? new Set<Promise<void>>();
     this.inflightByBucket.set(spec.bucketKey, bucketTasks);
@@ -646,8 +632,15 @@ export class CleanSandboxPool {
     const task = (async () => {
       let session: OpenSandboxSession | undefined;
       try {
-        if (lruVictim) {
-          await this.destroyProtectedSession(lruVictim.session);
+        if (full) {
+          const preferred = this.client.preferredEvictions
+            ? await this.client.preferredEvictions(createInput, this.listIdleSandboxIds())
+            : undefined;
+          if (this.closed || this.hasInvalidationAdvanced(spec.image, epochSnapshot)) return;
+          const victim = this.popOldestIdleEntry(spec.bucketKey, preferred);
+          if (!victim) return;
+          this.onEvent?.("evict");
+          await this.destroyProtectedSession(victim.session);
         }
         if (this.closed || this.hasInvalidationAdvanced(spec.image, epochSnapshot)) {
           return;
@@ -689,8 +682,9 @@ export class CleanSandboxPool {
     return task;
   }
 
-  private async probeHealthy(session: OpenSandboxSession): Promise<boolean> {
+  private async probeHealthy(session: OpenSandboxSession, input: ProvisionInput): Promise<boolean> {
     try {
+      if (this.client.canReuse && !await this.client.canReuse(session, mapOpenSandboxCreateInput(input))) return false;
       const state = await session.getState();
       if (!/^running$/i.test(state)) return false;
       const probe = await session.run("true", { timeoutMs: LIVENESS_PROBE_TIMEOUT_MS });

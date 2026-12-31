@@ -3990,6 +3990,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/credentials",
     summary: "登记凭据（AES-GCM 加密）",
+    description: "创建模型凭据时，metadata.base_url 缺省则从 settings_config 提取地址并保存。原生路由不能同时声明顶层 headers。非法请求头返回 400，地址冲突返回 400 GATEWAY_PROVIDER_ENDPOINT_MISMATCH。",
     scope: "agents:write",
     tags: ["Credentials"],
     body: {
@@ -4002,13 +4003,13 @@ const OPS: Op[] = [
         secret: { type: "string" },
         project_id: { type: "string", format: "uuid", nullable: true },
         agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "可选；默认为 null（CLI 无关共享凭据，按 Provider 协议兼容全部支持 CLI；gateway 禁止限定单一 CLI，#1554）" },
-        settings_config: { type: "object", additionalProperties: true, description: "可选扩展配置（例如自定义 headers）；未提供方言配置时运行时按目标 CLI 自动合成" },
+        settings_config: { type: "object", additionalProperties: true, description: "扁平配置使用顶层 headers。Pi providers 和 DSH YAML 使用对应路由的 headers。未提供方言配置时运行时按目标 CLI 自动合成。" },
         meta: { type: "object", additionalProperties: true },
         metadata: {
           type: "object",
           additionalProperties: false,
           properties: {
-            base_url: { type: "string", format: "uri", description: "仅 http/https；不得含 userinfo/query/fragment（gateway 必填）" },
+            base_url: { type: "string", format: "uri", description: "仅 http/https；不得含 userinfo/query/fragment。gateway 必须提供地址或可从配置提取地址。" },
             model_selection_mode: { type: "string", enum: ["all_discovered", "allowlist"] },
             enabled_models: { type: "array", maxItems: 200, items: { type: "string", maxLength: 200 } },
             default_model: { type: "string", maxLength: 200, description: "默认模型或 Magpie 路由组 ID（例如 group/daily-coding）" },
@@ -4031,7 +4032,7 @@ const OPS: Op[] = [
     method: "patch",
     path: "/credentials/{id}",
     summary: "更新 Credential 配置（空密钥 / [已保存密钥] 表示不修改已有 API Key）",
-    description: "迁移到 gateway 自动清除旧 CLI 绑定。网关地址优先取 metadata.base_url，缺省时从有效 settings_config 提取。变更协议或 CLI 绑定前必须等关联任务结束。成功时仅返回凭据，不改写已有任务的冻结快照。",
+    description: "迁移到 gateway 自动清除旧 CLI 绑定，可同时提交带 headers 的扁平配置。只有 gateway 在 metadata.base_url 缺省时从有效 settings_config 提取地址并保存。变更协议或 CLI 绑定前必须等关联任务结束。成功时仅返回凭据，不改写已有任务的冻结快照。",
     scope: "agents:write",
     tags: ["Credentials"],
     body: {
@@ -4042,13 +4043,13 @@ const OPS: Op[] = [
         project_id: { type: "string", format: "uuid", nullable: true },
         metadata: { $ref: "#/components/schemas/CredentialMetadata" },
         agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "可选；设为 null 表示 CLI 无关共享凭据（#1554）；gateway 不可绑定单一 CLI" },
-        settings_config: { type: "object", additionalProperties: true, description: "完整 CLI 配置（可含明文 API Key）；空字段或 [已保存密钥] 表示保留原值" },
+        settings_config: { type: "object", additionalProperties: true, description: "完整 CLI 配置（可含明文 API Key）；空密钥或 [已保存密钥] 表示保留原值。Pi providers 与 DSH YAML 的请求头写入对应路由的 headers；修改原生地址时同步更新 metadata.base_url。" },
         meta: { type: "object", additionalProperties: true },
       },
     },
     responses: {
       "400": {
-        description: "参数无效、统一网关缺少有效地址，或显式限定单一 CLI（CREDENTIAL_CLI_INCOMPATIBLE）",
+        description: "参数或请求头无效、原生路由配置含顶层 headers、连接地址与原生地址不一致（GATEWAY_PROVIDER_ENDPOINT_MISMATCH）、统一网关缺少有效地址或显式限定单一 CLI（CREDENTIAL_CLI_INCOMPATIBLE）",
         content: { "application/json": { schema: ErrorSchema } },
       },
       "409": {

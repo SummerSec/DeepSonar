@@ -256,6 +256,7 @@ export {
   isGatewayHostsRootRun,
   mapOpenSandboxCreateInput,
   mapOpenSandboxNetworkPolicy,
+  OPENSANDBOX_TRAFFIC_AUDIT_META,
   openSandboxCreateExtensions,
   openSandboxDockerContainerName,
   requireOpenSandboxLimits,

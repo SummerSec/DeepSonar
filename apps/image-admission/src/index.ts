@@ -1,5 +1,6 @@
 import { assertCurrentRuntimeImageKey, isRetiredRuntimeImageKey, RETIRED_RUNTIME_IMAGE_KEYS, RuntimeImageRetiredError } from "@deepsonar/shared-types";
-import { AdmissionMaintenanceBlocked, createAdmissionMaintenanceGate, type AdmissionUpgradeState } from "./maintenance.js";
+import { AdmissionMaintenanceBlocked, admissionMaintenanceAllowsWork, createAdmissionMaintenanceGate, type AdmissionUpgradeState } from "./maintenance.js";
+import { leaseTimes, reapExpiredScans, renewScan, ScanLeaseExpired, settleScan, withScanHeartbeat, type ClaimedScan, type ScanOutcome } from "./scan-lease.js";
 import { execFile, spawn } from "node:child_process";
 import { createDecipheriv, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -73,9 +74,9 @@ function decryptCredential(row: { ciphertext: string; nonce: string; auth_tag: s
   return Buffer.concat([decipher.update(Buffer.from(row.ciphertext, "base64")), decipher.final()]).toString("utf8");
 }
 
-function dockerLogin(registry: string, username: string, secret: string): Promise<void> {
+function dockerLogin(registry: string, username: string, secret: string, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn("docker", ["login", registry, "--username", username, "--password-stdin"], { stdio: ["pipe", "ignore", "pipe"] });
+    const child = spawn("docker", ["login", registry, "--username", username, "--password-stdin"], { signal, stdio: ["pipe", "ignore", "pipe"] });
     let stderr = "";
     child.stderr.on("data", (chunk) => { stderr += String(chunk); });
     child.on("error", reject);
@@ -84,7 +85,7 @@ function dockerLogin(registry: string, username: string, secret: string): Promis
   });
 }
 
-async function registrySession(row: Record<string, unknown>): Promise<() => Promise<void>> {
+async function registrySession(row: ClaimedScan, signal: AbortSignal): Promise<() => Promise<void>> {
   const seed = (row.scan_seed ?? {}) as Record<string, unknown>;
   const credentialId = seed.registry_credential_id as string | undefined;
   if (!credentialId) return async () => {};
@@ -96,7 +97,8 @@ async function registrySession(row: Record<string, unknown>): Promise<() => Prom
   const registry = String(metadata.registry ?? "").trim().toLowerCase();
   const username = String(metadata.username ?? "").trim();
   if (registry !== registryOf((row.scan_image_ref ?? row.image_ref) as string) || !username) throw new Error("registry Credential metadata does not match image registry");
-  await dockerLogin(registry, username, decryptCredential(credential as never));
+  signal.throwIfAborted();
+  await dockerLogin(registry, username, decryptCredential(credential as never), signal);
   return async () => { await docker(["logout", registry], 30_000).catch(() => {}); };
 }
 
@@ -109,9 +111,10 @@ function requireImmutableScanner(name: ScannerName): string {
   return scannerImages[name];
 }
 
-async function docker(args: string[], timeout = 15 * 60_000, maxBuffer = 64 * 1024 * 1024): Promise<string> {
+async function docker(args: string[], timeout = 15 * 60_000, signal?: AbortSignal): Promise<string> {
   await maintenance.requireActive();
-  const { stdout } = await execFileP("docker", args, { timeout, maxBuffer });
+  signal?.throwIfAborted();
+  const { stdout } = await execFileP("docker", args, { timeout, signal, maxBuffer: 64 * 1024 * 1024 });
   return stdout.trim();
 }
 
@@ -154,9 +157,15 @@ async function cleanupAdmissionProbes(): Promise<void> {
   }
 }
 
+// 仅清理本进程命名的扫描容器。续期因数据库断开而失败时，清理不能再依赖数据库。
+async function stopOwnedScanner(name: string) {
+  await execFileP("docker", ["rm", "-f", name], { timeout: 10_000 }).catch(() => {});
+}
+
 async function runNamedScanner(
   scannerName: ScannerName,
-  scanId: string | undefined,
+  scanId: string,
+  signal: AbortSignal,
   dockerArgs: string[],
   timeout = 15 * 60_000,
 ): Promise<string> {
@@ -164,21 +173,22 @@ async function runNamedScanner(
   const containerName = nameIdx >= 0 ? dockerArgs[nameIdx + 1]! : scannerContainerName(scannerName, scanId);
   activeScannerContainers.add(containerName);
   try {
-    return await docker(dockerArgs, timeout);
+    return await docker(dockerArgs, timeout, signal);
   } catch (error) {
-    // execFile timeout kills only the local docker CLI; explicitly remove the daemon container.
-    await removeAdmissionProbe(containerName).catch(() => {});
+    if (signal.aborted) await stopOwnedScanner(containerName);
+    else await removeAdmissionProbe(containerName).catch(() => {});
     throw error;
   } finally {
     activeScannerContainers.delete(containerName);
   }
 }
 
-async function scanner(name: keyof typeof scannerImages, args: string[], scanId?: string): Promise<string> {
+async function scanner(name: keyof typeof scannerImages, args: string[], scanId: string, signal: AbortSignal): Promise<string> {
   const containerName = scannerContainerName(name, scanId);
   return runNamedScanner(
     name,
     scanId,
+    signal,
     buildScannerRunArgs({
       scannerImage: requireImmutableScanner(name),
       scannerName: name,
@@ -192,13 +202,13 @@ async function scanner(name: keyof typeof scannerImages, args: string[], scanId?
   );
 }
 
-async function verifyImageSignature(resolvedRef: string, scanId?: string) {
+async function verifyImageSignature(resolvedRef: string, scanId: string, signal: AbortSignal) {
   const policy = resolveCosignVerifyPolicy();
   if (policy.mode === "skip") return skippedSignatureResult(policy.reason);
   if (policy.mode === "misconfigured") throw new Error(`scanner_misconfigured: ${policy.reason}`);
   try {
     return {
-      signature: JSON.parse(await scanner("cosign", buildCosignVerifyArgs(resolvedRef, policy), scanId)),
+      signature: JSON.parse(await scanner("cosign", buildCosignVerifyArgs(resolvedRef, policy), scanId, signal)),
       status: "verified" as const,
     };
   } catch (error) {
@@ -206,9 +216,30 @@ async function verifyImageSignature(resolvedRef: string, scanId?: string) {
   }
 }
 
-async function claimScan(): Promise<Record<string, unknown> | null> {
-  await maintenance.requireActive();
+const identity = { generation: process.env.DEEPSONAR_UPGRADE_GENERATION ?? "", version: process.env.DEEPSONAR_VERSION ?? "" };
+
+async function readState(db: postgres.Sql | postgres.TransactionSql) {
+  const [state] = await db<AdmissionUpgradeState[]>`
+    SELECT phase, generation, runtime_role, target_version, CURRENT_USER AS current_role
+    FROM platform_upgrade_state WHERE id = 'global' FOR SHARE`;
+  return state ?? null;
+}
+
+async function requireActive(tx: postgres.TransactionSql) {
+  if (!admissionMaintenanceAllowsWork(await readState(tx), identity)) throw new AdmissionMaintenanceBlocked();
+}
+
+// 暂停只拦新领取；在途扫描仍可续期、结算。与暂停更新共用行锁，防止排空后才提交领取。
+async function canClaim(tx: postgres.TransactionSql) {
+  await requireActive(tx);
+  const [open] = await tx`SELECT id FROM global_settings WHERE id = 'global' AND NOT claims_paused FOR SHARE`;
+  return Boolean(open);
+}
+
+export async function claimScan(): Promise<ClaimedScan | null> {
   return sql.begin(async (tx) => {
+    if (!await canClaim(tx)) return null;
+    await reapExpiredScans(tx);
     const [scan] = await tx`
       SELECT s.id, s.runtime_image_version_id
       FROM runtime_image_scans s
@@ -218,7 +249,8 @@ async function claimScan(): Promise<Record<string, unknown> | null> {
     if (!scan) return null;
     await tx`
       UPDATE runtime_image_scans SET status = 'claimed', worker_id = ${workerId},
-        attempts = attempts + 1, started_at = now() WHERE id = ${scan.id as string}`;
+        attempts = attempts + 1, started_at = clock_timestamp(), lease_token = gen_random_uuid(), ${leaseTimes(tx)}
+      WHERE id = ${scan.id as string}`;
     await tx`
       UPDATE runtime_image_versions SET
         trust_status = CASE WHEN trust_status = 'trusted' THEN 'trusted' ELSE 'scanning' END,
@@ -227,16 +259,16 @@ async function claimScan(): Promise<Record<string, unknown> | null> {
         AND runtime_image_id NOT IN (
           SELECT id FROM runtime_images WHERE image_key = ANY(${[...RETIRED_RUNTIME_IMAGE_KEYS]}::text[])
         )`;
-    const [row] = await tx`
-      SELECT s.id AS scan_id, s.result_json AS scan_seed, v.*, ri.image_key, ri.source_kind
+    const [result] = await tx<ClaimedScan[]>`
+      SELECT s.id AS scan_id, s.worker_id, s.lease_token, s.result_json AS scan_seed, v.*, ri.image_key, ri.source_kind
       FROM runtime_image_scans s
       JOIN runtime_image_versions v ON v.id = s.runtime_image_version_id
       JOIN runtime_images ri ON ri.id = v.runtime_image_id
       WHERE s.id = ${scan.id as string}`;
-    const result = row as Record<string, unknown>;
+    if (!result) throw new ScanLeaseExpired(String(scan.id));
     const refs = await tx`
       SELECT image_ref FROM runtime_image_version_refs
-      WHERE version_id = ${result.id as string}`;
+      WHERE version_id = ${result.id}`;
     try {
       result.scan_image_ref = selectAdmissionImageRef({
         sourceKind: String(result.source_kind),
@@ -253,10 +285,9 @@ async function claimScan(): Promise<Record<string, unknown> | null> {
   });
 }
 
-async function inspectAndScanAuthorized(row: Record<string, unknown>) {
-  assertCurrentRuntimeImageKey(String(row.image_key));
-  const scanId = row.scan_id as string;
-  const versionId = row.id as string;
+async function inspectAndScanAuthorized(row: ClaimedScan, signal: AbortSignal) {
+  const scanId = row.scan_id;
+  const scanDocker = (args: string[]) => docker(args, undefined, signal);
   if (row.scan_selection_error) throw new Error(String(row.scan_selection_error));
   const imageRef = row.scan_image_ref as string;
   const scanSeed = row.scan_seed && typeof row.scan_seed === "object"
@@ -265,9 +296,8 @@ async function inspectAndScanAuthorized(row: Record<string, unknown>) {
   const restoreOfficialTrust = isOfficialSource(row.source_kind) && scanSeed.restore_official_trust === true;
   if (!allowedRegistries.has(registryOf(imageRef))) throw new Error(`registry not allowed: ${registryOf(imageRef)}`);
 
-  await sql`UPDATE runtime_image_scans SET status = 'running' WHERE id = ${scanId}`;
-  await pullAdmissionRuntimeImage(String(row.image_key), imageRef, (ref) => docker(["pull", ref]));
-  const inspect = JSON.parse(await docker(["image", "inspect", imageRef]))[0] as Record<string, unknown>;
+  await pullAdmissionRuntimeImage(String(row.image_key), imageRef, (ref) => scanDocker(["pull", ref]));
+  const inspect = JSON.parse(await scanDocker(["image", "inspect", imageRef]))[0] as Record<string, unknown>;
   const repoDigests = (inspect.RepoDigests as string[] | undefined) ?? [];
   const resolvedRef = /@sha256:[0-9a-f]{64}$/.test(imageRef) ? imageRef : repoDigests[0];
   if (!resolvedRef) throw new Error("registry did not provide immutable RepoDigest");
@@ -285,16 +315,16 @@ async function inspectAndScanAuthorized(row: Record<string, unknown>) {
   assertRuntimeManualLabel(labels, manualRequired);
 
   const hardening = ["run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--cpus", "1", "--memory", "1g", "--pids-limit", "256", "--entrypoint", "sh", resolvedRef, "-lc"];
-  const manifestText = await docker([...hardening, "cat /opt/deepsonar/tool-manifest.json && test -x /bin/sh && test -d /workspace"]);
+  const manifestText = await scanDocker([...hardening, "cat /opt/deepsonar/tool-manifest.json && test -x /bin/sh && test -d /workspace"]);
   const manifest = JSON.parse(manifestText) as { contract?: string; tools?: unknown[]; platforms?: string[]; manual?: unknown };
-  const toolsManifestSha256 = (await docker([...hardening, "sha256sum /opt/deepsonar/tool-manifest.json | cut -d' ' -f1"])).trim();
+  const toolsManifestSha256 = (await scanDocker([...hardening, "sha256sum /opt/deepsonar/tool-manifest.json | cut -d' ' -f1"])).trim();
   if (manifest.contract !== "deepsonar.runtime.contract/v1" || !Array.isArray(manifest.tools)) {
     throw new Error("invalid tool manifest contract");
   }
   const normalizedTools = normalizeAdmissionToolsManifest(manifest.tools);
   let manual: RuntimeManualMetadata | undefined;
   if (manualRequired || manifest.manual !== undefined || labels["io.deepsonar.manuals"] !== undefined) {
-    const manualText = await docker([...hardening, `test -f ${RUNTIME_MANUAL_INDEX_PATH} && test -r ${RUNTIME_MANUAL_INDEX_PATH} && cat ${RUNTIME_MANUAL_INDEX_PATH}`]);
+    const manualText = await scanDocker([...hardening, `test -f ${RUNTIME_MANUAL_INDEX_PATH} && test -r ${RUNTIME_MANUAL_INDEX_PATH} && cat ${RUNTIME_MANUAL_INDEX_PATH}`]);
     let manualIndex: unknown;
     try {
       manualIndex = JSON.parse(manualText);
@@ -303,10 +333,10 @@ async function inspectAndScanAuthorized(row: Record<string, unknown>) {
     }
     manual = validateRuntimeManualPair(manifest.manual, manualIndex, String(row.image_key));
   }
-  await docker([...hardening, "git --version && rg --version && jq --version && file --version && python3 --version && node --version"]);
-  const setuid = (await docker([...hardening, "find / -xdev -type f -perm /6000 -print 2>/dev/null || true"])).split("\n").filter(Boolean);
+  await scanDocker([...hardening, "git --version && rg --version && jq --version && file --version && python3 --version && node --version"]);
+  const setuid = (await scanDocker([...hardening, "find / -xdev -type f -perm /6000 -print 2>/dev/null || true"])).split("\n").filter(Boolean);
 
-  const probeId = await docker([
+  const probeId = await scanDocker([
     "create",
     "--label", "deepsonar.managed=true",
     "--label", ADMISSION_PROBE_LABEL,
@@ -318,10 +348,11 @@ async function inspectAndScanAuthorized(row: Record<string, unknown>) {
   try {
     // 同一 scanId 的历史残留先清掉（export 中途被杀会留下同名或 CLI 临时文件）。
     await unlink(archivePath).catch(() => {});
-    await docker(["export", "-o", archivePath, probeId]);
+    await scanDocker(["export", "-o", archivePath, probeId]);
     await runNamedScanner(
       "clamav",
       scanId,
+      signal,
       buildClamavRunArgs({
         scannerImage: requireImmutableScanner("clamav"),
         containerName: scannerContainerName("clamav", scanId),
@@ -335,15 +366,16 @@ async function inspectAndScanAuthorized(row: Record<string, unknown>) {
   } catch (error) {
     probeError = error;
   } finally {
-    const cleanupError = await removeAdmissionProbe(probeId).then(() => undefined, (error) => error);
+    const cleanup = signal.aborted ? stopOwnedScanner(probeId) : removeAdmissionProbe(probeId);
+    const cleanupError = await cleanup.then(() => undefined, (error) => error);
     await unlink(archivePath).catch(() => {});
     if (probeError) throw probeError;
     if (cleanupError) throw cleanupError;
   }
 
-  const signatureScan = await verifyImageSignature(resolvedRef, scanId);
-  const sbom = JSON.parse(await scanner("syft", [resolvedRef, "-o", "cyclonedx-json"], scanId));
-  const vulnerabilityReport = JSON.parse(await scanner("trivy", ["image", "--scanners", "vuln,secret", "--format", "json", "--severity", "HIGH,CRITICAL", resolvedRef], scanId));
+  const signatureScan = await verifyImageSignature(resolvedRef, scanId, signal);
+  const sbom = JSON.parse(await scanner("syft", [resolvedRef, "-o", "cyclonedx-json"], scanId, signal));
+  const vulnerabilityReport = JSON.parse(await scanner("trivy", ["image", "--scanners", "vuln,secret", "--format", "json", "--severity", "HIGH,CRITICAL", resolvedRef], scanId, signal));
   const criticalCount = ((vulnerabilityReport.Results ?? []) as Array<{ Vulnerabilities?: Array<{ Severity?: string }> }>).flatMap((result) => result.Vulnerabilities ?? []).filter((item) => item.Severity === "CRITICAL").length;
   const secretCount = ((vulnerabilityReport.Results ?? []) as Array<{ Secrets?: unknown[] }>).reduce((sum, result) => sum + (result.Secrets?.length ?? 0), 0);
   const vulnPolicy = evaluateVulnerabilityAdmissionPolicy({
@@ -366,22 +398,34 @@ async function inspectAndScanAuthorized(row: Record<string, unknown>) {
     worker_id: workerId,
     ...(manual ? { manual } : {}),
   };
+  return { resolvedRef, digest, platforms, normalizedTools, toolsManifestSha256, sbom, signatureScan,
+    scanSummary, sizeBytes: Number(inspect.Size ?? 0), restoreOfficialTrust };
+}
+
+async function finish(row: ClaimedScan, outcome: ScanOutcome, updateVersion?: (tx: postgres.TransactionSql) => Promise<void>) {
   await sql.begin(async (tx) => {
+    await requireActive(tx);
+    await settleScan(tx, row, outcome, updateVersion);
+  });
+}
+
+export async function succeed(row: ClaimedScan, result: Awaited<ReturnType<typeof inspectAndScanAuthorized>>) {
+  const { resolvedRef, digest, platforms, normalizedTools, toolsManifestSha256, sbom, signatureScan,
+    scanSummary, sizeBytes, restoreOfficialTrust } = result;
+  const { critical: criticalCount, secrets: secretCount } = scanSummary;
+  await finish(row, { status: "succeeded", result: { ...scanSummary, resolved_ref: resolvedRef, digest } }, async (tx) => {
     await tx`
       UPDATE runtime_image_versions SET resolved_ref = ${resolvedRef}, digest = ${digest},
         platforms_json = ${tx.json(platforms as never)}, tools_json = ${tx.json(normalizedTools as never)},
         tools_manifest_sha256 = ${toolsManifestSha256},
         sbom_json = ${tx.json(sbom as never)}, signature_json = ${tx.json(signatureScan.signature as never)},
-        scan_summary_json = ${tx.json(scanSummary as never)}, size_bytes = ${Number(inspect.Size ?? 0)},
+        scan_summary_json = ${tx.json(scanSummary as never)}, size_bytes = ${sizeBytes},
         scanned_at = now(),
         trust_status = CASE WHEN trust_status = 'trusted' OR ${restoreOfficialTrust} THEN 'trusted' ELSE 'quarantined' END,
         approved_by = CASE WHEN ${restoreOfficialTrust} THEN 'official-catalog-rescan' ELSE approved_by END,
         approved_at = CASE WHEN ${restoreOfficialTrust} THEN now() ELSE approved_at END,
         status_reason = NULL, updated_at = now()
-      WHERE id = ${versionId} AND trust_status <> 'revoked'`;
-    await tx`
-      UPDATE runtime_image_scans SET status = 'succeeded', result_json = ${tx.json({ ...scanSummary, resolved_ref: resolvedRef, digest } as never)},
-        finished_at = now() WHERE id = ${scanId}`;
+      WHERE id = ${row.id} AND trust_status <> 'revoked'`;
   });
   if (restoreOfficialTrust) {
     await writeAdmissionAudit("runtime_image.trust_restored", row, {
@@ -400,11 +444,11 @@ async function inspectAndScanAuthorized(row: Record<string, unknown>) {
   }
 }
 
-async function inspectAndScan(row: Record<string, unknown>) {
+async function inspectAndScan(row: ClaimedScan, signal: AbortSignal) {
   assertCurrentRuntimeImageKey(String(row.image_key));
   if (row.scan_selection_error) throw new Error(String(row.scan_selection_error));
-  const closeRegistrySession = await registrySession(row);
-  try { await inspectAndScanAuthorized(row); }
+  const closeRegistrySession = await registrySession(row, signal);
+  try { return await inspectAndScanAuthorized(row, signal); }
   finally { await closeRegistrySession(); }
 }
 
@@ -433,12 +477,9 @@ async function writeAdmissionAudit(action: string, row: Record<string, unknown>,
   });
 }
 
-async function fail(row: Record<string, unknown>, error: unknown) {
+export async function fail(row: ClaimedScan, error: unknown) {
   if (error instanceof RuntimeImageRetiredError) {
-    await sql`
-      UPDATE runtime_image_scans SET status = 'failed', error = ${error.message},
-        result_json = COALESCE(result_json, '{}'::jsonb) || ${sql.json({ error_code: error.code })},
-        finished_at = now() WHERE id = ${String(row.scan_id)}`;
+    await finish(row, { status: "failed", error: error.message, code: error.code });
     return; // Preserve historical versions, Jobs, snapshots and audit facts.
   }
   const message = error instanceof Error ? error.message : String(error);
@@ -453,8 +494,7 @@ async function fail(row: Record<string, unknown>, error: unknown) {
     errorMessage: message,
   });
   const preserveOfficialTrust = isOfficialSource(row.source_kind) && row.trust_status === "trusted" && !revoke;
-  await sql.begin(async (tx) => {
-    await tx`UPDATE runtime_image_scans SET status = 'failed', error = ${message}, finished_at = now() WHERE id = ${row.scan_id as string}`;
+  await finish(row, { status: "failed", error: message }, async (tx) => {
     if (preserveOfficialTrust) {
       await tx`
         UPDATE runtime_image_versions SET status_reason = ${message}, updated_at = now()
@@ -495,8 +535,16 @@ async function fail(row: Record<string, unknown>, error: unknown) {
 async function tick() {
   const row = await claimScan();
   if (!row) return;
-  try { await inspectAndScan(row); }
-  catch (error) {
+  const renew = () => sql.begin(async (tx) => {
+    await requireActive(tx);
+    await renewScan(tx, row);
+  });
+  await renew();
+  try {
+    const result = await withScanHeartbeat(row.scan_id, renew, (signal) => inspectAndScan(row, signal));
+    await succeed(row, result);
+  } catch (error) {
+    if (error instanceof ScanLeaseExpired) throw error;
     if (error instanceof AdmissionMaintenanceBlocked || !await maintenance.authorized()) return;
     await fail(row, error);
   }
@@ -566,8 +614,11 @@ async function sweepScanVolumeTask() {
 }
 
 /** 可信版本周期复扫。第三方扫描失败会自动 revoked；官方 catalog 只记失败与告警，不自动吊销。 */
-async function queueContinuousRescans() {
-  await sql`
+export async function queueContinuousRescans() {
+  await sql.begin(async (tx) => {
+    if (!await canClaim(tx)) return;
+    await reapExpiredScans(tx);
+    await tx`
     WITH current_promoted AS (
       SELECT DISTINCT ON (v.runtime_image_id) v.id
       FROM runtime_image_versions v
@@ -600,18 +651,15 @@ async function queueContinuousRescans() {
         SELECT 1 FROM runtime_image_scans s
         WHERE s.runtime_image_version_id = v.id
           AND s.status = 'failed'
+          AND s.result_json->>'error_code' IS DISTINCT FROM 'SCAN_LEASE_EXPIRED'
           AND COALESCE(s.finished_at, s.started_at, s.created_at) > now() - (${failedRescanBackoffSec} * interval '1 second')
       )`;
+  });
 }
 
 const maintenance = createAdmissionMaintenanceGate({
-  identity: { generation: process.env.DEEPSONAR_UPGRADE_GENERATION ?? "", version: process.env.DEEPSONAR_VERSION ?? "" },
-  readState: async () => {
-    const [row] = await sql`
-      SELECT phase, generation, runtime_role, target_version, CURRENT_USER AS current_role
-      FROM platform_upgrade_state WHERE id = 'global'`;
-    return row ? row as unknown as AdmissionUpgradeState : null;
-  },
+  identity,
+  readState: () => readState(sql),
   start: (registerStop) => {
     const launch = (name: string, task: () => Promise<unknown>) => {
       void (async () => { if (await maintenance.authorized()) await task(); })().catch((error) => {
@@ -636,19 +684,23 @@ const maintenance = createAdmissionMaintenanceGate({
     launch("sweepScanVolumeTask", sweepScanVolumeTask);
   },
 });
-console.log(`[image-admission] worker=${workerId} poll=${pollMs}ms`);
-const maintenanceTimer = setInterval(() => void maintenance.refresh(), 1_000);
-void maintenance.refresh();
-const shutdown = async () => {
-  clearInterval(maintenanceTimer);
+export async function shutdown() {
   maintenance.close();
   const running = [...activeScannerContainers];
   activeScannerContainers.clear();
-  for (const name of running) {
-    await execFileP("docker", ["rm", "-f", name], { timeout: 10_000 }).catch(() => {});
-  }
+  for (const name of running) await stopOwnedScanner(name);
   await sql.end();
-  process.exit(0);
-};
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+}
+
+if (import.meta.main) {
+  console.log(`[image-admission] worker=${workerId} poll=${pollMs}ms`);
+  const maintenanceTimer = setInterval(() => void maintenance.refresh(), 1_000);
+  void maintenance.refresh();
+  const stop = async () => {
+    clearInterval(maintenanceTimer);
+    await shutdown();
+    process.exit(0);
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+}

@@ -1437,3 +1437,87 @@ test("PR #1709 P1 续评：客户端列表未刷新而服务端已换轮时，�
     body: "确认改发给当前活跃轮次",
   });
 });
+
+test("#2103 群聊 Fact 里程碑卡片经 buildGroupChatTimeline 投影使用 VERIFICATION_META 中性文案，不退化为待验证/验证中", async (t) => {
+  const { container, root } = await setupDom(t);
+  const { GroupTimelineCard } = await import("./TaskGroupChatViews");
+  const { buildGroupChatTimeline } = await import("./task-group-chat-model");
+
+  const nodes = [
+    makeNode({
+      id: "fact-unverified",
+      node_type: "fact",
+      title: "记录条目 A",
+      status: "open",
+      verification_status: "unverified",
+      updated_at: "2026-12-30T10:00:00.000Z",
+    }),
+    makeNode({
+      id: "fact-verifying",
+      node_type: "fact",
+      title: "记录条目 B",
+      status: "open",
+      verification_status: "verifying",
+      updated_at: "2026-12-30T10:01:00.000Z",
+    }),
+    makeNode({
+      id: "fact-verified",
+      node_type: "fact",
+      title: "记录条目 C",
+      status: "open",
+      verification_status: "verified",
+      updated_at: "2026-12-30T10:02:00.000Z",
+    }),
+    makeNode({
+      id: "fact-open-fallback",
+      node_type: "fact",
+      title: "记录条目 D",
+      status: "open",
+      verification_status: null,
+      updated_at: "2026-12-30T10:03:00.000Z",
+    }),
+    makeNode({
+      id: "finding-verifying",
+      node_type: "finding",
+      title: "候选项 E",
+      status: "open",
+      body_json: { verify_status: "verifying" },
+      updated_at: "2026-12-30T10:04:00.000Z",
+    }),
+  ];
+
+  const entries = buildGroupChatTimeline({
+    members: [],
+    messages: [],
+    broadcasts: [],
+    nodes,
+    findingIdByNodeId: new Map([["finding-verifying", "finding-1"]]),
+  });
+
+  assert.equal(entries.length, 5);
+  await act(async () => {
+    root.render(
+      createElement(
+        "div",
+        null,
+        ...entries.map((entry) =>
+          createElement(GroupTimelineCard, {
+            key: entry.id,
+            entry,
+            onSelectMember: () => {},
+            onMentionJob: () => {},
+          }),
+        ),
+      ),
+    );
+  });
+
+  const cards = Array.from(container.querySelectorAll("article"));
+  assert.equal(cards.length, 5);
+  const chipText = (card: Element | undefined) => card?.querySelector("header .ds-sem-chip")?.textContent?.trim();
+  assert.equal(chipText(cards[0]), "已记录 · 未经人工确认");
+  assert.equal(chipText(cards[1]), "历史验证记录");
+  assert.equal(chipText(cards[2]), "人工已确认");
+  assert.equal(chipText(cards[3]), "已记录 · 未经人工确认");
+  assert.equal(chipText(cards[4]), "验证中");
+});
