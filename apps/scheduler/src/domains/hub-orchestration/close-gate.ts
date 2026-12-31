@@ -120,6 +120,7 @@ export async function hasUnsettledWorkEffects(
 }
 
 type CanvasEffectVisibilityRaw = {
+  sandbox_id?: string | null;
   effect_row_id: string;
   effect_id: string;
   job_id: string;
@@ -150,7 +151,7 @@ function toCanvasEffectVisibilityItem(
     status,
     replay_policy: String(row.replay_policy),
     ledger_settlement_status: row.ledger_settlement_status === null ? null : String(row.ledger_settlement_status),
-    missing_evidence: describeMissingEffectEvidence(String(row.effect_kind), status, awaitingUsage),
+    missing_evidence: describeMissingEffectEvidence(String(row.effect_kind), status, awaitingUsage, row.sandbox_id),
     owner_role: awaitingUsage ? "platform_administrator" : "admin",
     diagnostics_path: `/jobs/${jobId}/recovery-diagnostics`,
     settlement_path: awaitingUsage ? null : `/jobs/${jobId}/effects/${effectRowId}/settlement`,
@@ -179,12 +180,14 @@ export async function readCanvasEffectCloseSummary(
                j.type AS job_type,
                j.status AS job_status,
                e.attempt_id::text AS attempt_id,
+               coalesce(j.sandbox_id, a.sandbox_id) AS sandbox_id,
                e.effect_kind,
                e.status,
                e.replay_policy,
                l.settlement_status AS ledger_settlement_status
         FROM job_attempt_effects e
         JOIN jobs j ON j.id = e.job_id
+        LEFT JOIN job_attempts a ON a.id = e.attempt_id AND a.job_id = e.job_id
         LEFT JOIN job_usage_ledger l
           ON l.attempt_id = e.attempt_id
          AND l.effect_id = e.effect_id
@@ -206,12 +209,14 @@ export async function readCanvasEffectCloseSummary(
                j.type AS job_type,
                j.status AS job_status,
                e.attempt_id::text AS attempt_id,
+               coalesce(j.sandbox_id, a.sandbox_id) AS sandbox_id,
                e.effect_kind,
                e.status,
                e.replay_policy,
                l.settlement_status AS ledger_settlement_status
         FROM job_attempt_effects e
         JOIN jobs j ON j.id = e.job_id
+        LEFT JOIN job_attempts a ON a.id = e.attempt_id AND a.job_id = e.job_id
         LEFT JOIN job_usage_ledger l
           ON l.attempt_id = e.attempt_id
          AND l.effect_id = e.effect_id

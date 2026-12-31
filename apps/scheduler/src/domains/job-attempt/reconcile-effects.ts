@@ -42,15 +42,17 @@ export interface EffectEvidence {
 export type EffectSettlement =
   | { readonly outcome: "applied_run_terminated"; readonly attempt_status: string }
   | { readonly outcome: "applied_with_usage"; readonly usage_rows: number }
-  | { readonly outcome: "applied_resource_absent" }
-  | { readonly outcome: "not_applied" }
   | { readonly outcome: "delivered"; readonly canvas_node_id: string };
 
 export type EffectClassification =
   | { readonly decision: "auto"; readonly rule: string; readonly settlement: EffectSettlement }
   | { readonly decision: "undecided"; readonly rule: string; readonly missing: readonly string[] };
 
-const hasText = (value: string | null): boolean => typeof value === "string" && value.trim().length > 0;
+const hasText = (value: unknown): boolean => typeof value === "string" && value.trim().length > 0;
+
+export function missingProvisionEvidence(sandboxId: unknown) {
+  return hasText(sandboxId) ? "exact_host_destroy_receipt" : "host_provision_terminal_receipt";
+}
 
 /**
  * Classify one unknown effect from platform evidence.
@@ -76,11 +78,11 @@ export function classifyEffect(effect: EffectEvidence): EffectClassification {
         ? { decision: "auto", rule: "usage_ledger_recorded", settlement: { outcome: "applied_with_usage", usage_rows: effect.usageRows } }
         : { decision: "undecided", rule: "usage_ledger_missing", missing: ["job_usage_ledger_row"] };
     case "provision":
-      // A recorded sandbox was created, so the effect reached the resource layer and the
-      // resource is gone now; no sandbox id means it never got that far.
-      return hasText(effect.sandboxId)
-        ? { decision: "auto", rule: "sandbox_identity_recorded", settlement: { outcome: "applied_resource_absent" } }
-        : { decision: "auto", rule: "sandbox_identity_absent", settlement: { outcome: "not_applied" } };
+      // 本地编号只能帮助定位资源。迟到创建与宿主清理都必须有独立回执。
+      return {
+        decision: "undecided", rule: "provision_outcome_unproven",
+        missing: [missingProvisionEvidence(effect.sandboxId)],
+      };
     case "canvas_delivery":
       if (!effect.canvasReceiptPresent || !hasText(effect.canvasNodeId)) {
         return { decision: "undecided", rule: "canvas_receipt_missing", missing: ["canvas_delivery_receipt"] };

@@ -37,18 +37,13 @@ test("gateway_model_request is only settled when the usage ledger recorded the r
   );
 });
 
-test("provision is decided by whether a sandbox identity was ever recorded", () => {
-  assert.deepEqual(
-    classifyEffect(evidence({ effectKind: "provision", sandboxId: "sandbox-9" })),
-    { decision: "auto", rule: "sandbox_identity_recorded", settlement: { outcome: "applied_resource_absent" } },
-  );
-  assert.deepEqual(
-    classifyEffect(evidence({ effectKind: "provision", sandboxId: null })),
-    { decision: "auto", rule: "sandbox_identity_absent", settlement: { outcome: "not_applied" } },
-  );
-  // An empty or padded identity is not evidence of creation.
-  assert.equal(classifyEffect(evidence({ effectKind: "provision", sandboxId: "   " })).decision, "auto");
-  assert.deepEqual(classifyEffect(evidence({ effectKind: "provision", sandboxId: "  " })).rule, "sandbox_identity_absent");
+test("#2050 本地沙箱编号不能证明资源从未创建或已经销毁", () => {
+  for (const sandboxId of ["sandbox-9", null, "  "]) {
+    assert.deepEqual(classifyEffect(evidence({ effectKind: "provision", sandboxId })), {
+      decision: "undecided", rule: "provision_outcome_unproven",
+      missing: [sandboxId?.trim() ? "exact_host_destroy_receipt" : "host_provision_terminal_receipt"],
+    });
+  }
 });
 
 test("canvas_delivery needs the delivered node, and unknown kinds are never guessed", () => {
@@ -74,17 +69,16 @@ test("the summary compresses hundreds of rows into few lines and lists only the 
   ];
   const summary = summarizeEvidence(rows);
   assert.equal(summary.unknown_total, 324);
-  assert.equal(summary.auto_count, 72);
-  assert.equal(summary.undecided_count, 252, "old unknown runs require exact host evidence");
+  assert.equal(summary.auto_count, 46);
+  assert.equal(summary.undecided_count, 278, "old unknown runs require exact host evidence");
   assert.deepEqual(summary.undecided.slice(-2).map((row) => row.effect_id), ["undecided-usage", "undecided-kind"]);
   assert.deepEqual(summary.undecided[0].missing, ["exact_host_destroy_receipt"]);
-  assert.equal(summary.groups.length, 3, "one line per kind/rule/outcome");
+  assert.equal(summary.groups.length, 2, "one line per kind/rule/outcome");
   assert.deepEqual(
     summary.groups.map((group) => [group.effect_kind, group.outcome, group.count]),
     [
       ["canvas_delivery", "delivered", 15],
       ["gateway_model_request", "applied_with_usage", 31],
-      ["provision", "not_applied", 26],
     ],
   );
 });

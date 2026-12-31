@@ -1,4 +1,5 @@
 import type { sql } from "../../db.js";
+import { missingProvisionEvidence } from "./reconcile-effects.js";
 import {
   BLOCKING_UNSETTLED_EFFECTS_COUNT_SQL,
   GATEWAY_USAGE_AWAITING_EXISTS_SQL,
@@ -120,7 +121,9 @@ export function describeMissingEffectEvidence(
   effectKind: string,
   status: string,
   usageAwaitingVerification: boolean,
+  sandboxId: unknown = null,
 ): string {
+  if (effectKind === "provision") return missingProvisionEvidence(sandboxId);
   if (usageAwaitingVerification) return "job_usage_ledger_settled";
   if (status === "effect_pending") return "effect_settlement_receipt";
   switch (effectKind) {
@@ -129,8 +132,6 @@ export function describeMissingEffectEvidence(
       return "exact_host_destroy_receipt";
     case "gateway_model_request":
       return "job_usage_ledger_row";
-    case "provision":
-      return "sandbox_identity_evidence";
     case "canvas_delivery":
       return "canvas_delivery_receipt";
     default:

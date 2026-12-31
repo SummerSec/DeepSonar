@@ -525,6 +525,11 @@ test("#1624 isGatewayUsageAwaitingVerification enforces exact ledger/effect bind
   assert.equal(describeMissingEffectEvidence("gateway_model_request", "unknown", true), "job_usage_ledger_settled");
   assert.equal(describeMissingEffectEvidence("gateway_model_request", "unknown", false), "job_usage_ledger_row");
   assert.equal(describeMissingEffectEvidence("agent_run", "unknown", false), "exact_host_destroy_receipt");
+  for (const status of ["unknown", "effect_pending"]) {
+    assert.equal(describeMissingEffectEvidence("provision", status, false, "sb-2050"), "exact_host_destroy_receipt");
+    assert.equal(describeMissingEffectEvidence("provision", status, false, null), "host_provision_terminal_receipt");
+    assert.equal(describeMissingEffectEvidence("provision", status, false, "  "), "host_provision_terminal_receipt");
+  }
   assert.equal(describeMissingEffectEvidence("external_write", "effect_pending", false), "effect_settlement_receipt");
 });
 

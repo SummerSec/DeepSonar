@@ -243,8 +243,10 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       assert.match(dom.window.document.body.textContent!, /读取失败/);
     });
     await context.test("#1624 / #1975 EffectReconciliationView uses authoritative effect_reconciliation, labels provision/shared_asset_deliver, and gates operator settlement by admin", async () => {
-      const { EffectReconciliationView, effectKindLabel, splitJobUnsettledEffects } = await import("./components/EffectReconciliationView");
+      const { EffectReconciliationView, effectKindLabel, missingEvidenceLabel, splitJobUnsettledEffects } = await import("./components/EffectReconciliationView");
       assert.equal(effectKindLabel("provision"), "沙箱准备");
+      assert.equal(missingEvidenceLabel("exact_host_destroy_receipt"), "待宿主销毁回执");
+      assert.equal(missingEvidenceLabel("unknown_receipt"), "待核实操作结果");
       assert.equal(effectKindLabel("shared_asset_deliver"), "共享资产投递");
       const emptySplit = splitJobUnsettledEffects({
         ...detail,
@@ -280,7 +282,7 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
               status: "unknown",
               replay_policy: "never",
               ledger_settlement_status: null,
-              missing_evidence: "sandbox_identity_evidence",
+              missing_evidence: "host_provision_terminal_receipt",
               owner_role: "admin",
               diagnostics_path: `/jobs/${detail.job.id}/recovery-diagnostics`,
               settlement_path: `/jobs/${detail.job.id}/effects/eff-row-block/settlement`,
@@ -340,6 +342,8 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
         );
       });
       assert.match(dom.window.document.body.textContent!, /未决外部操作（1）/);
+      assert.match(dom.window.document.body.textContent!, /待宿主确认沙箱创建结果/);
+      assert.doesNotMatch(dom.window.document.body.textContent!, /host_provision_terminal_receipt/);
       assert.match(dom.window.document.body.textContent!, /待核实用量（1 条）/);
       assert.match(dom.window.document.body.innerHTML, /replay=never/);
       assert.equal(
@@ -389,9 +393,10 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       assert.ok(outcomeTrigger);
       await act(async () => { outcomeTrigger.click(); });
       const targetOption = [...dom.window.document.querySelectorAll('[role="option"]')].find((el) =>
-        el.textContent?.includes("applied_run_terminated"),
+        el.textContent?.includes("已确认运行终止"),
       ) as HTMLElement | undefined;
       assert.ok(targetOption);
+      assert.doesNotMatch(dom.window.document.body.textContent!, /applied_run_terminated|not_applied|operation_id/);
       await act(async () => { targetOption.click(); });
 
       const confirmBtn = [...dom.window.document.querySelectorAll("button")].find((b) =>
@@ -403,6 +408,7 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       assert.equal(settleCalls[0]?.jobId, "ended");
       assert.equal(settleCalls[0]?.effectRowId, "eff-row-block");
       assert.equal(settleCalls[0]?.body.outcome, "applied_run_terminated");
+      assert.match(dom.window.document.body.textContent!, /已记录管理员见证 · 已确认运行终止/);
       assert.equal(settleCalls[0]?.body.evidence, "verified container destroy receipt");
       assert.equal(refreshed, 1);
 
@@ -450,7 +456,7 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       assert.ok(errTrigger);
       await act(async () => { errTrigger.click(); });
       const errOpt = [...dom.window.document.querySelectorAll('[role="option"]')].find((el) =>
-        el.textContent?.includes("not_applied"),
+        el.textContent?.includes("已确认未产生外部副作用"),
       ) as HTMLElement | undefined;
       assert.ok(errOpt);
       await act(async () => { errOpt.click(); });
