@@ -18,7 +18,8 @@
  *      与 `Vulnology` 门禁（高危/严重仍保留双证门槛，缺证照常回弹）。
  */
 import { randomUUID } from "node:crypto";
-import { PLATFORM_VERIFIER_SOURCE_ROLE } from "@deepsonar/shared-types";
+import type { ProvisionInput, SandboxLimits } from "@deepsonar/runtime-sandbox";
+import { PLATFORM_VERIFIER_SOURCE_ROLE, TaskContract } from "@deepsonar/shared-types";
 import { config } from "./config.js";
 import { finalizeJob, lockCanvasForConvergence } from "./core.js";
 import { sql } from "./db.js";
@@ -38,7 +39,12 @@ import {
 } from "./deterministic-poc-verifier.js";
 import { updateAttemptResource } from "./domains/job-attempt/index.js";
 import { createSqlJobLifecycleApplication } from "./domains/job-lifecycle/application.js";
+import {
+  targetAuthorizationRequired,
+  targetAuthorizationSnapshot,
+} from "./domains/target-authorization/application.js";
 import { asJsonRecord, asJsonRecordOrNull } from "./json-record.js";
+import { isOfficialRuntimeImageKey } from "./runtime-images.js";
 import { textField } from "./verify-fact-gate.js";
 
 export type DeterministicVerifySpecSource = "job_payload" | "finding_raw_json";
@@ -171,9 +177,11 @@ function buildPolicyFromSnapshot(
 
   // 只采信冻结快照内的目标契约/目标授权范围。
   const contractTargets = Array.isArray(taskContract?.targets) ? taskContract.targets : [];
+  const parsedAuth = targetAuthorizationSnapshot(targetAuthorization);
   const allowedTargetScopes = uniqueNonEmptyStrings([
     ...contractTargets,
-    targetAuthorization?.target_id,
+    parsedAuth ? `${parsedAuth.adapter}:${parsedAuth.target_id}` : undefined,
+    parsedAuth?.target_id ?? targetAuthorization?.target_id,
   ]);
 
   // 只采信冻结快照内平台签发的一次性 OAST 关联令牌集合。
@@ -450,6 +458,67 @@ export async function executeDeterministicVerifyJob(
     };
   }
 
+  const snapshot = asJsonRecord(job.agent_snapshot_json);
+  const runtimeImage = asJsonRecordOrNull(snapshot.runtime_image);
+  const runtimeKnobs = asJsonRecordOrNull(snapshot.runtime_knobs);
+  const sandboxLimitsRaw = asJsonRecordOrNull(snapshot.sandbox_limits);
+  const taskContractParsed = TaskContract.safeParse(snapshot.task_contract);
+  const parsedTargetAuth = targetAuthorizationSnapshot(snapshot.target_authorization);
+  const projectId = textField(job.project_id) || textField(finding.project_id);
+
+  let authorizationVerified = false;
+  if (parsedTargetAuth) {
+    const expiresAtMs = Date.parse(parsedTargetAuth.decision_expires_at);
+    const notExpired = Number.isFinite(expiresAtMs) && expiresAtMs > Date.now();
+    const projectMatches = !projectId || parsedTargetAuth.project_id === projectId;
+    authorizationVerified = notExpired && projectMatches;
+  } else if (snapshot.target_authorization !== undefined && snapshot.target_authorization !== null) {
+    authorizationVerified = false;
+  } else if (taskContractParsed.success) {
+    if (!targetAuthorizationRequired(taskContractParsed.data) && taskContractParsed.data.targets.length > 0) {
+      authorizationVerified = true;
+    }
+  } else {
+    const taskContractRaw = asJsonRecordOrNull(snapshot.task_contract);
+    const rawTargets = Array.isArray(taskContractRaw?.targets) ? taskContractRaw.targets : [];
+    const reqActions = Array.isArray(taskContractRaw?.required_actions) ? taskContractRaw.required_actions : [];
+    const allowActions = Array.isArray(taskContractRaw?.allowed_actions) ? taskContractRaw.allowed_actions : [];
+    const needsAuth = reqActions.includes("write")
+      || allowActions.includes("write")
+      || taskContractRaw?.identity !== undefined;
+    if (!needsAuth && rawTargets.length > 0) {
+      authorizationVerified = true;
+    }
+  }
+
+  // 未通过目标授权核验属于不可回退阻断，必须在检查 executor 是否可用之前 fail closed 返回 blocked。
+  if (!authorizationVerified) {
+    return {
+      settled: false,
+      status: "blocked",
+      outcome: "inconclusive",
+      findingId,
+      verifierJobId: null,
+      factNodeId: null,
+      error_codes: ["authorization_not_verified"],
+      reasons: ["冻结目标授权快照缺失、已过期、项目不匹配或未满足契约授权要求，已 fail closed 阻断"],
+      evaluation: {
+        ok: false,
+        outcome: "inconclusive",
+        oracle_kind: validated.spec.expected_oracle.kind,
+        verified_attack_sha256: null,
+        verified_control_sha256: null,
+        differential_digest: null,
+        error_codes: ["authorization_not_verified"],
+        reasons: ["冻结目标授权快照缺失、已过期、项目不匹配或未满足契约授权要求，已 fail closed 阻断"],
+        expected_summary: `oracle=${validated.spec.expected_oracle.kind}`,
+        actual_summary: "authorization_not_verified",
+        attempted_refutation: [],
+      },
+      fact: null,
+    };
+  }
+
   const executor = deps?.executor !== undefined ? deps.executor : getManagedDeterministicExecutor();
   if (!executor) {
     return {
@@ -495,14 +564,15 @@ export async function executeDeterministicVerifyJob(
     };
   }
 
-  const snapshot = asJsonRecord(job.agent_snapshot_json);
-  const runtimeImage = asJsonRecordOrNull(snapshot.runtime_image);
-  const sandboxLimits = asJsonRecordOrNull(snapshot.sandbox_limits);
-  const targetAuthorization = asJsonRecordOrNull(snapshot.target_authorization);
   const runtimeImageRef = textField(runtimeImage?.image_ref);
   const runtimeImageKey = textField(runtimeImage?.image_key) || textField(snapshot.runtime_image_key);
   const allowEgress = snapshot.allow_egress === true;
-  const authorizationVerified = targetAuthorization?.verified === true || targetAuthorization?.authorized === true;
+  const expectedContract = textField(runtimeImage?.contract_version) || undefined;
+  const expectedToolsManifestSha256 = textField(runtimeImage?.tools_manifest_sha256) || undefined;
+  const expectedRuntimeManual = runtimeImage?.manual as ProvisionInput["expectedRuntimeManual"];
+  const provisionTimeoutSec = typeof runtimeKnobs?.provision_timeout_sec === "number"
+    ? runtimeKnobs.provision_timeout_sec
+    : undefined;
 
   const verified = await runManagedDeterministicVerification({
     nodeId: randomUUID(),
@@ -511,20 +581,18 @@ export async function executeDeterministicVerifyJob(
     policy,
     executor,
     context: {
+      verifyJobId: jobId,
+      attemptId,
       runtimeImageRef,
       runtimeImageKey,
       allowEgress,
       authorizationVerified,
-      attemptId,
-      ...(sandboxLimits
-        ? {
-          sandboxLimits: {
-            ...(typeof sandboxLimits.cpus === "number" ? { cpus: sandboxLimits.cpus } : {}),
-            ...(typeof sandboxLimits.memory_mb === "number" ? { memoryMb: sandboxLimits.memory_mb } : {}),
-            ...(typeof sandboxLimits.timeout_sec === "number" ? { timeoutSec: sandboxLimits.timeout_sec } : {}),
-          },
-        }
-        : {}),
+      ...(sandboxLimitsRaw ? { sandboxLimits: sandboxLimitsRaw as SandboxLimits } : {}),
+      ...(provisionTimeoutSec !== undefined ? { provisionTimeoutSec } : {}),
+      ...(expectedContract ? { expectedContract } : {}),
+      ...(expectedToolsManifestSha256 ? { expectedToolsManifestSha256 } : {}),
+      ...(runtimeImageKey ? { requireRuntimeManual: isOfficialRuntimeImageKey(runtimeImageKey) } : {}),
+      ...(expectedRuntimeManual !== undefined ? { expectedRuntimeManual } : {}),
     },
   });
 

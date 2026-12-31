@@ -2,14 +2,16 @@
  * 托管确定性 PoC 验证器生产执行器与启动注册（#2056）。
  *
  * 设计边界：
- * 1. 仅使用调度器冻结快照绑定的 `runtimeImageRef`、`allowEgress` 与 `sandboxLimits`，
- *    拒绝任何与 `spec.runtime_image_key` 不匹配的调用，绝不伪造 `authorization_verified`；
- * 2. 所有命令参数经 `shellQuote` 安全转义，无隐式 shell 拼接注入；
- * 3. 单次验证在同一受管沙箱内依次执行触发组与阴性对照组，`finally` 必然销毁沙箱；
- * 4. 仅在 `agentMode === "real"` 时由 `registerProductionDeterministicVerifyExecutor` 注册。
+ * 1. 仅使用调度器冻结快照绑定的 `runtimeImageRef`、`allowEgress`、`sandboxLimits`（含 `cpu` / `memoryMiB` / `pidsLimit`）
+ *    与镜像契约字段，拒绝任何与 `spec.runtime_image_key` 不匹配的调用，绝不伪造 `authorization_verified`；
+ * 2. 所有命令参数经 `shellQuote` 安全转义，相对 `workdir` 严格限制在 `/workspace` 目录内；
+ * 3. 单次验证在同一受管沙箱内先执行阴性对照组（control）再执行触发组（attack），`finally` 必然销毁沙箱；
+ * 4. `oast_receipt` 及其他不可观测字段（`oast_receipts` / `status_code` / `logcat`）不在执行器侧伪造，保持 fail closed；
+ * 5. 仅在 `agentMode === "real"` 时由 `registerProductionDeterministicVerifyExecutor` 注册。
  */
 import { createHash } from "node:crypto";
-import { shellQuote, type RuntimeHost, type SandboxRunner } from "@deepsonar/runtime-sandbox";
+import path from "node:path";
+import { shellQuote, type RuntimeHost, type SandboxLimits, type SandboxRunner } from "@deepsonar/runtime-sandbox";
 import type { DeterministicReplayCommand, DeterministicRunObservation } from "@deepsonar/shared-types";
 import { config } from "./config.js";
 import type {
@@ -21,6 +23,7 @@ import { warnSwallowedError } from "./safe-error-log.js";
 import { setManagedDeterministicExecutor } from "./verify-deterministic.js";
 
 const DEFAULT_COMMAND_TIMEOUT_SEC = 60;
+const WORKSPACE_ROOT = "/workspace";
 const MAX_OBSERVED_STREAM_BYTES = 131072;
 
 function clampStream(text: string): string {
@@ -63,6 +66,41 @@ function buildEmptyDeniedObservation(input: {
   };
 }
 
+function resolveSafeWorkdir(workdir: string | undefined): { ok: true; cwd?: string } | { ok: false; reason: string } {
+  if (!workdir) return { ok: true };
+  if (path.posix.isAbsolute(workdir)) {
+    const normalized = path.posix.normalize(workdir);
+    if (normalized === WORKSPACE_ROOT || normalized.startsWith(`${WORKSPACE_ROOT}/`)) {
+      return { ok: true, cwd: normalized };
+    }
+    return { ok: false, reason: `禁止访问 /workspace 之外的 workdir: ${workdir}` };
+  }
+  const resolved = path.posix.resolve(WORKSPACE_ROOT, workdir);
+  if (resolved !== WORKSPACE_ROOT && !resolved.startsWith(`${WORKSPACE_ROOT}/`)) {
+    return { ok: false, reason: `workdir 逃逸出 /workspace: ${workdir}` };
+  }
+  return { ok: true, cwd: resolved };
+}
+
+function validateSandboxLimits(limits: SandboxLimits | undefined): { ok: true; limits: SandboxLimits } | { ok: false; reason: string } {
+  if (!limits || typeof limits.cpu !== "number" || limits.cpu <= 0) {
+    return { ok: false, reason: "SANDBOX_LIMITS_MISSING: cpu" };
+  }
+  if (typeof limits.memoryMiB !== "number" || limits.memoryMiB <= 0) {
+    return { ok: false, reason: "SANDBOX_LIMITS_MISSING: memoryMiB" };
+  }
+  if (typeof limits.pidsLimit !== "number" || limits.pidsLimit <= 0) {
+    return { ok: false, reason: "SANDBOX_LIMITS_MISSING: pidsLimit" };
+  }
+  if (limits.capDropAll === false) {
+    return { ok: false, reason: "SANDBOX_LIMITS_INSECURE: capDropAll" };
+  }
+  if (limits.noNewPrivileges === false) {
+    return { ok: false, reason: "SANDBOX_LIMITS_INSECURE: noNewPrivileges" };
+  }
+  return { ok: true, limits };
+}
+
 async function runOneCommand(
   host: RuntimeHost,
   command: DeterministicReplayCommand,
@@ -74,10 +112,19 @@ async function runOneCommand(
     defaultTimeoutSec: number;
   },
 ): Promise<DeterministicRunObservation> {
+  const safeWorkdir = resolveSafeWorkdir(command.workdir);
+  if (!safeWorkdir.ok) {
+    return buildEmptyDeniedObservation({
+      verifierJobId: input.verifierJobId,
+      label: input.label,
+      runtimeDigest: input.runtimeDigest,
+      reason: safeWorkdir.reason,
+    });
+  }
   const timeoutSec = command.timeout_sec ?? input.defaultTimeoutSec;
   const startedAt = Date.now();
   const result = await host.run(buildShellCommand(command), {
-    ...(command.workdir ? { cwd: command.workdir } : {}),
+    ...(safeWorkdir.cwd ? { cwd: safeWorkdir.cwd } : {}),
     timeoutMs: Math.max(1, timeoutSec) * 1000,
     idempotent: false,
   });
@@ -172,41 +219,59 @@ export function createSandboxManagedDeterministicExecutor(
       }
 
       const validContext = checked.context;
+      const checkedLimits = validateSandboxLimits(validContext.sandboxLimits);
+      if (!checkedLimits.ok) {
+        return {
+          attack: buildEmptyDeniedObservation({
+            verifierJobId,
+            label: "attack",
+            runtimeDigest: validContext.runtimeImageRef,
+            reason: checkedLimits.reason,
+          }),
+          control: spec.control_baseline
+            ? buildEmptyDeniedObservation({
+              verifierJobId,
+              label: "control",
+              runtimeDigest: validContext.runtimeImageRef,
+              reason: checkedLimits.reason,
+            })
+            : null,
+        };
+      }
+
+      const sandboxJobId = validContext.verifyJobId?.trim() || verifierJobId;
       const attemptId = validContext.attemptId ?? `det-verify-${verifierJobId}`;
-      const timeoutSec = Math.max(
-        defaultTimeoutSec,
-        spec.replay_command.timeout_sec ?? 0,
-        spec.control_baseline?.replay_command.timeout_sec ?? 0,
-        validContext.sandboxLimits?.timeoutSec ?? 0,
-      );
 
       const handle = await deps.runner.provision({
-        jobId: verifierJobId,
+        jobId: sandboxJobId,
         attemptId,
         image: validContext.runtimeImageRef,
         network: validContext.allowEgress ? "egress" : "none",
         env: {},
-        provisionTimeoutSec: timeoutSec,
-        expectedRuntimeImageKey: validContext.runtimeImageKey,
-        ...(validContext.sandboxLimits?.cpus !== undefined || validContext.sandboxLimits?.memoryMb !== undefined
-          ? {
-            limits: {
-              ...(validContext.sandboxLimits.cpus !== undefined ? { cpu: validContext.sandboxLimits.cpus } : {}),
-              ...(validContext.sandboxLimits.memoryMb !== undefined ? { memoryMiB: validContext.sandboxLimits.memoryMb } : {}),
-            },
-          }
+        resourceLabels: {
+          "deepsonar.job": sandboxJobId,
+          "deepsonar.attempt": attemptId,
+        },
+        ...(validContext.provisionTimeoutSec !== undefined
+          ? { provisionTimeoutSec: validContext.provisionTimeoutSec }
           : {}),
+        expectedRuntimeImageKey: validContext.runtimeImageKey,
+        ...(validContext.expectedContract ? { expectedContract: validContext.expectedContract } : {}),
+        ...(validContext.expectedToolsManifestSha256
+          ? { expectedToolsManifestSha256: validContext.expectedToolsManifestSha256 }
+          : {}),
+        ...(validContext.requireRuntimeManual !== undefined
+          ? { requireRuntimeManual: validContext.requireRuntimeManual }
+          : {}),
+        ...(validContext.expectedRuntimeManual !== undefined
+          ? { expectedRuntimeManual: validContext.expectedRuntimeManual }
+          : {}),
+        limits: checkedLimits.limits,
       });
 
       try {
         const host = await deps.runner.ensureHost(handle);
-        const attack = await runOneCommand(host, spec.replay_command, {
-          verifierJobId,
-          label: "attack",
-          runtimeDigest: validContext.runtimeImageRef,
-          authorizationVerified: validContext.authorizationVerified,
-          defaultTimeoutSec,
-        });
+        // 先执行阴性对照组（control），再执行触发组（attack），避免攻击副作用污染对照基线。
         const control = spec.control_baseline
           ? await runOneCommand(host, spec.control_baseline.replay_command, {
             verifierJobId,
@@ -216,6 +281,13 @@ export function createSandboxManagedDeterministicExecutor(
             defaultTimeoutSec,
           })
           : null;
+        const attack = await runOneCommand(host, spec.replay_command, {
+          verifierJobId,
+          label: "attack",
+          runtimeDigest: validContext.runtimeImageRef,
+          authorizationVerified: validContext.authorizationVerified,
+          defaultTimeoutSec,
+        });
         return { attack, control };
       } finally {
         await deps.runner.destroy(handle).catch((error) => {

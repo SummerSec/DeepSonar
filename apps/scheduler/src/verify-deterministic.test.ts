@@ -79,6 +79,8 @@ function makeJob(overrides: Record<string, unknown> = {}): Record<string, unknow
       runtime_image: { image_key: "deepsonar-audit", image_ref: "deepsonar-audit:frozen" },
       task_contract: {
         targets: ["http://127.0.0.1", "bin://target-parser", "pkg://com.example.demo"],
+        required_actions: ["read"],
+        allowed_actions: ["read"],
       },
       managed_oast_tokens: ["ds-oast-token-9876543210"],
     },

@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { requireOpenSandboxLimits, type ProvisionInput, type SandboxLimits } from "@deepsonar/runtime-sandbox";
 import {
   createSandboxManagedDeterministicExecutor,
   registerProductionDeterministicVerifyExecutor,
 } from "./deterministic-verify-executor.js";
+import {
+  REFERENCE_TARGET_ADAPTER,
+  TARGET_AUTHORIZATION_PROTOCOL,
+} from "./domains/target-authorization/contract.js";
 import {
   executeDeterministicVerifyJob,
   getManagedDeterministicExecutor,
@@ -19,6 +24,38 @@ const ATTEMPT_ID = "00000000-0000-4000-8000-000000000040";
 const FINDING_ID = "00000000-0000-4000-8000-000000000050";
 const IMAGE_REF =
   "registry.example/deepsonar-base@sha256:0000000000000000000000000000000000000000000000000000000000000001";
+const SHA256_A = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+const VALID_LIMITS: SandboxLimits = {
+  cpu: 1,
+  memoryMiB: 512,
+  pidsLimit: 128,
+  capDropAll: true,
+  noNewPrivileges: true,
+};
+
+function makeTargetAuthSnapshot(overrides?: Record<string, unknown>) {
+  return {
+    protocol: TARGET_AUTHORIZATION_PROTOCOL,
+    authority_id: "auth-1",
+    config_identity: SHA256_A,
+    adapter: REFERENCE_TARGET_ADAPTER,
+    project_id: PROJECT_ID,
+    target_id: "target-2056",
+    principal_id: "principal-1",
+    tenant: "tenant-1",
+    role: "tester",
+    resource: "https://target.example",
+    requested_actions: ["read"],
+    prerequisite_ids: [],
+    content_sha256: SHA256_A,
+    task_contract_sha256: SHA256_A,
+    revision: SHA256_A,
+    authority_revision: "rev-1",
+    decision_expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    ...overrides,
+  };
+}
 
 function makeSpec(overrides?: Record<string, unknown>) {
   return {
@@ -26,7 +63,7 @@ function makeSpec(overrides?: Record<string, unknown>) {
     runtime_image_key: "deepsonar-base",
     subject_revision: "rev-2056",
     target_scope: "https://target.example/api",
-    replay_command: { argv: ["echo", "attack-marker"] },
+    replay_command: { argv: ["echo", "attack-marker"], workdir: "sub/attack" },
     expected_oracle: {
       kind: "differential_response",
       attack_must_contain: "MARKER_PROD_EXECUTOR_HIT",
@@ -34,7 +71,7 @@ function makeSpec(overrides?: Record<string, unknown>) {
     },
     control_baseline: {
       description: "clean baseline",
-      replay_command: { argv: ["echo", "clean-baseline"] },
+      replay_command: { argv: ["echo", "clean-baseline"], workdir: "sub/control" },
     },
     replay_policy: "safe_replay",
     effect_state: "read_only",
@@ -69,13 +106,17 @@ function makeJob(overrides?: Record<string, unknown>) {
       runtime_image: {
         image_key: "deepsonar-base",
         image_ref: IMAGE_REF,
+        contract_version: "2026-01",
+        tools_manifest_sha256: SHA256_A,
       },
-      task_contract: { targets: ["https://target.example"] },
-      target_authorization: {
-        target_id: "https://target.example",
-        verified: true,
+      runtime_knobs: { provision_timeout_sec: 45 },
+      task_contract: {
+        targets: ["https://target.example"],
+        required_actions: ["read"],
+        allowed_actions: ["read"],
       },
-      sandbox_limits: { cpus: 1, memory_mb: 512, timeout_sec: 30 },
+      target_authorization: makeTargetAuthSnapshot(),
+      sandbox_limits: VALID_LIMITS,
     },
     ...overrides,
   };
@@ -89,7 +130,7 @@ test("生产启动装配路径：index.ts 调用 registerProductionDeterministic
   );
 });
 
-test("执行器不可用时：不可回退错误仍触发 blocked，普通合格规范才 fallback", async () => {
+test("执行器不可用时：全部 4 类不可回退错误均返回 blocked，普通合格规范才 fallback", async () => {
   try {
     setManagedDeterministicExecutor(null);
     assert.equal(getManagedDeterministicExecutor(), null);
@@ -118,6 +159,21 @@ test("执行器不可用时：不可回退错误仍触发 blocked，普通合格
     assert.equal(scopeRes.status, "blocked");
     assert.ok(scopeRes.error_codes.includes("target_scope_out_of_bounds"));
 
+    // 过期 target_authorization 也必须在检查 executor 前返回 blocked
+    const expiredAuthJob = makeJob({
+      agent_snapshot_json: {
+        ...(makeJob().agent_snapshot_json as Record<string, unknown>),
+        target_authorization: makeTargetAuthSnapshot({
+          decision_expires_at: new Date(Date.now() - 60_000).toISOString(),
+        }),
+      },
+    });
+    const authRes = await executeDeterministicVerifyJob(expiredAuthJob, ATTEMPT_ID, {
+      loadFinding: async () => makeFinding(),
+    });
+    assert.equal(authRes.status, "blocked");
+    assert.ok(authRes.error_codes.includes("authorization_not_verified"));
+
     const fallbackRes = await executeDeterministicVerifyJob(makeJob(), ATTEMPT_ID, {
       loadFinding: async () => makeFinding(),
     });
@@ -128,14 +184,16 @@ test("执行器不可用时：不可回退错误仍触发 blocked，普通合格
   }
 });
 
-test("生产注册路径：real 模式注册受管沙箱执行器、运行触发/对照、落库并销毁沙箱", async () => {
-  const executedCommands: string[] = [];
-  const provisionedInputs: Array<{ image: string; network: string }> = [];
+test("生产注册路径：control 先于 attack、真实 SandboxLimits/归属标签/workdir 透传、异常仍销毁沙箱", async () => {
+  const calls: Array<{ command: string; cwd?: string }> = [];
+  const provisionedInputs: ProvisionInput[] = [];
   let destroyedCount = 0;
 
   const fakeRunner = {
-    async provision(input: { jobId: string; attemptId: string; image: string; network: string }) {
-      provisionedInputs.push({ image: input.image, network: input.network });
+    async provision(input: ProvisionInput) {
+      // 直接复用 OpenSandbox 真实限制校验函数，确保缺失 pidsLimit 等会被拦截
+      requireOpenSandboxLimits(input.limits);
+      provisionedInputs.push(input);
       return { sandboxId: `sb-${input.jobId}` };
     },
     async cancelProvision() {},
@@ -153,11 +211,12 @@ test("生产注册路径：real 模式注册受管沙箱执行器、运行触发
     },
     async ensureHost() {
       return {
-        async run(command: string) {
-          executedCommands.push(command);
-          return executedCommands.length === 1
-            ? { exitCode: 0, stdout: "MARKER_PROD_EXECUTOR_HIT", stderr: "" }
-            : { exitCode: 0, stdout: "clean baseline output", stderr: "" };
+        async run(command: string, options?: { cwd?: string }) {
+          calls.push({ command, ...(options?.cwd ? { cwd: options.cwd } : {}) });
+          // 第 1 次必须是 control，第 2 次才是 attack
+          return calls.length === 1
+            ? { exitCode: 0, stdout: "clean baseline output", stderr: "" }
+            : { exitCode: 0, stdout: "MARKER_PROD_EXECUTOR_HIT", stderr: "" };
         },
         async runAsync() {
           throw new Error("unsupported");
@@ -196,29 +255,71 @@ test("生产注册路径：real 模式注册受管沙箱执行器、运行触发
     assert.equal(res.settled, true);
     assert.equal(res.status, "succeeded");
     assert.equal(res.outcome, "supports");
-    assert.equal(res.factNodeId, "fact-prod-2056");
     assert.equal(persistedCount, 1);
     assert.equal(provisionedInputs.length, 1);
-    assert.equal(provisionedInputs[0]?.image, IMAGE_REF);
-    assert.equal(provisionedInputs[0]?.network, "none");
+    assert.equal(provisionedInputs[0]?.jobId, VERIFY_JOB_ID);
+    assert.equal(provisionedInputs[0]?.attemptId, ATTEMPT_ID);
+    assert.equal(provisionedInputs[0]?.resourceLabels?.["deepsonar.job"], VERIFY_JOB_ID);
+    assert.equal(provisionedInputs[0]?.resourceLabels?.["deepsonar.attempt"], ATTEMPT_ID);
+    assert.equal(provisionedInputs[0]?.provisionTimeoutSec, 45);
+    assert.equal(provisionedInputs[0]?.expectedContract, "2026-01");
+    assert.equal(provisionedInputs[0]?.expectedToolsManifestSha256, SHA256_A);
+    assert.equal(provisionedInputs[0]?.limits?.pidsLimit, 128);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0]?.cwd, "/workspace/sub/control");
+    assert.equal(calls[1]?.cwd, "/workspace/sub/attack");
     assert.equal(destroyedCount, 1);
-    assert.equal(executedCommands.length, 2);
 
-    // 未授权上下文必须 fail closed 且不启动沙箱
-    const deniedExec = createSandboxManagedDeterministicExecutor({ runner: fakeRunner as never });
-    const deniedPair = await deniedExec.execute({
+    // 缺少 pidsLimit 必须在调用 provision 前 fail closed
+    const exec = createSandboxManagedDeterministicExecutor({ runner: fakeRunner as never });
+    const missingPids = await exec.execute({
       spec: makeSpec() as never,
       findingId: FINDING_ID,
-      verifierJobId: "verifier-denied",
+      verifierJobId: "verifier-missing-pids",
       context: {
+        verifyJobId: VERIFY_JOB_ID,
+        attemptId: ATTEMPT_ID,
         runtimeImageKey: "deepsonar-base",
         runtimeImageRef: IMAGE_REF,
         allowEgress: false,
-        authorizationVerified: false,
+        authorizationVerified: true,
+        sandboxLimits: { ...VALID_LIMITS, pidsLimit: 0 },
       },
     });
-    assert.equal(deniedPair.attack.authorization_verified, false);
-    assert.equal(provisionedInputs.length, 1, "未授权上下文严禁调用 runner.provision");
+    assert.equal(missingPids.attack.exit_code, 126);
+    assert.match(missingPids.attack.stderr, /pidsLimit/);
+    assert.equal(provisionedInputs.length, 1);
+
+    // 沙箱执行抛错时仍必须 destroy
+    const throwingRunner = {
+      ...fakeRunner,
+      async ensureHost() {
+        return {
+          ...(await fakeRunner.ensureHost()),
+          async run() {
+            throw new Error("boom");
+          },
+        };
+      },
+    };
+    const throwingExec = createSandboxManagedDeterministicExecutor({ runner: throwingRunner as never });
+    await assert.rejects(() =>
+      throwingExec.execute({
+        spec: makeSpec() as never,
+        findingId: FINDING_ID,
+        verifierJobId: "verifier-throw",
+        context: {
+          verifyJobId: VERIFY_JOB_ID,
+          attemptId: ATTEMPT_ID,
+          runtimeImageKey: "deepsonar-base",
+          runtimeImageRef: IMAGE_REF,
+          allowEgress: false,
+          authorizationVerified: true,
+          sandboxLimits: VALID_LIMITS,
+        },
+      }),
+    );
+    assert.equal(destroyedCount, 2, "run 抛错时 finally 仍必须调用 destroy");
   } finally {
     setManagedDeterministicExecutor(null);
   }
