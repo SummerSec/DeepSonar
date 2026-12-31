@@ -60,7 +60,9 @@ if (!((registry.schema === "deepsonar.registry/v1" || registry.schema === "deeps
   throw new Error("注册表 schema 无效");
 }
 const platformVersion = registry.platform?.version ?? "unknown";
-const agentVersions = [...new Set(registry.images.map((item) => item?.version).filter(Boolean))].sort();
+const agentVersions = [...new Set(
+  registry.images.flatMap((image) => (Array.isArray(image?.versions) ? image.versions.map((version) => version?.version) : [])).filter(Boolean),
+)].sort();
 console.error(`[pull-runtime-images] manifest=${file} platform.version=${platformVersion} agent_versions=${agentVersions.join(",") || "none"}`);
 const channel = registry.selected_channel || process.env.DEEPSONAR_RUNTIME_REGISTRY_CHANNEL || "aliyun-acr";
 if (!["github", "dockerhub", "aliyun-acr"].includes(channel)) throw new Error(`invalid selected channel: ${channel}`);
