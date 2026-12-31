@@ -6,9 +6,12 @@ import {
   WORKSPACE_SNAPSHOT_ORIGIN_LABEL,
   WORKSPACE_SNAPSHOT_STATUS_LABEL,
   formatSnapshotBytes,
+  snapshotArchivePrompt,
+  snapshotRetentionLabel,
   workspaceSnapshotsApi,
   type WorkspaceSnapshotItem,
 } from "../workspace-snapshots-api";
+import { useConfirmDialog } from "../components/ConfirmDialog";
 
 const KIND_FILTERS: ReadonlyArray<{ key: "all" | WorkspaceSnapshotKind; label: string }> = [
   { key: "all", label: "全部类别" },
@@ -58,6 +61,7 @@ export interface WorkspaceSnapshotsPanelProps {
 export function WorkspaceSnapshotsPanel({ projectId, canvasId, onOpenJob }: WorkspaceSnapshotsPanelProps) {
   const [kindFilter, setKindFilter] = useState<"all" | WorkspaceSnapshotKind>("all");
   const [includeInactive, setIncludeInactive] = useState(true);
+  const confirm = useConfirmDialog();
   const [items, setItems] = useState<WorkspaceSnapshotItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -99,13 +103,14 @@ export function WorkspaceSnapshotsPanel({ projectId, canvasId, onOpenJob }: Work
   }, [projectId, canvasId, kindFilter, includeInactive, refreshTick]);
 
   const handleArchive = async (item: WorkspaceSnapshotItem) => {
+    if (!await confirm(snapshotArchivePrompt(item))) return;
     setBusyId(item.id);
     setFeedback(null);
     try {
       await workspaceSnapshotsApi.archive(projectId, canvasId, item.id);
       setFeedback({
         tone: "ok",
-        text: `已归档 ${WORKSPACE_SNAPSHOT_KIND_LABEL[item.kind]} v${item.snapshot_version}；后续回收将在零活跃引用后清理受管卷与孤儿对象。`,
+        text: `已归档 ${WORKSPACE_SNAPSHOT_KIND_LABEL[item.kind]} v${item.snapshot_version}，${snapshotRetentionLabel(item)}。`,
       });
       reload();
     } catch (err) {
@@ -353,7 +358,7 @@ export function WorkspaceSnapshotsPanel({ projectId, canvasId, onOpenJob }: Work
                           <button
                             type="button"
                             disabled={isBusy || !canArchive}
-                            title={canArchive ? "归档此快照（停止新冻结）" : "存在活跃 Job 引用时禁止归档"}
+                            title={canArchive ? "归档此快照" : "有作业正在使用，暂时无法归档"}
                             onClick={() => void handleArchive(item)}
                             className="rounded-md bg-white/[.05] px-2 py-1 text-[11px] text-zinc-300 ring-1 ring-white/[.08] hover:bg-white/[.1] disabled:cursor-not-allowed disabled:opacity-40"
                           >
@@ -372,7 +377,7 @@ export function WorkspaceSnapshotsPanel({ projectId, canvasId, onOpenJob }: Work
                           </button>
                         </div>
                       ) : (
-                        <span className="text-[11px] text-zinc-600">只读审计</span>
+                        <span className="text-[11px] text-[var(--muted)]">{snapshotRetentionLabel(item)}</span>
                       )}
                     </td>
                   </tr>

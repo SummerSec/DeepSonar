@@ -95,6 +95,21 @@ export const WORKSPACE_SNAPSHOT_ORIGIN_LABEL: Record<WorkspaceSnapshotOrigin, st
   system: "系统预处理",
 };
 
+export function snapshotRetentionLabel(item: Pick<WorkspaceSnapshotItem, "total_ref_count">): string {
+  return item.total_ref_count > 0 ? "只读审计" : "宽限期后清理";
+}
+
+export function snapshotArchivePrompt(item: WorkspaceSnapshotItem) {
+  const retention = item.total_ref_count > 0
+    ? "已有作业挂载记录，快照和内容将保留供只读审计。"
+    : "没有作业引用，宽限期后将永久清理快照和未共享的内容。";
+  return {
+    title: `归档${WORKSPACE_SNAPSHOT_KIND_LABEL[item.kind]} v${item.snapshot_version}？`,
+    description: `归档后无法恢复。系统将释放配额并回收只读卷。${retention}`,
+    confirmLabel: "归档快照",
+  };
+}
+
 export function formatSnapshotBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
   if (bytes < 1024) return `${bytes} B`;

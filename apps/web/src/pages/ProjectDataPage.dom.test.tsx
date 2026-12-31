@@ -4,6 +4,7 @@ import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { AuthProvider } from "../auth";
+import { ConfirmDialogProvider } from "../components/ConfirmDialog";
 import { ProjectDataPage } from "./ProjectDataPage";
 
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
@@ -158,6 +159,17 @@ async function flush() {
   }
 }
 
+async function confirmArchive(button: HTMLButtonElement) {
+  await act(async () => button.click());
+  const dialog = document.querySelector('[role="alertdialog"]');
+  assert.ok(dialog);
+  assert.match(dialog.textContent ?? "", /释放配额.*回收只读卷.*只读审计/);
+  const confirm = [...dialog.querySelectorAll("button")].find(b => b.textContent?.trim() === "归档快照");
+  assert.ok(confirm);
+  await act(async () => confirm.click());
+  await flush();
+}
+
 async function renderWorkbench(root: Awaited<ReturnType<typeof setupDom>>["root"], initialPath: string) {
   await act(async () => {
     root.render(
@@ -173,7 +185,7 @@ async function renderWorkbench(root: Awaited<ReturnType<typeof setupDom>>["root"
             null,
             createElement(Route, {
               path: "/projects/:projectId/data",
-              element: createElement(ProjectDataPage),
+              element: createElement(ConfirmDialogProvider, { children: createElement(ProjectDataPage) }),
             }),
           ),
         ),
@@ -325,10 +337,7 @@ test("ProjectDataPage 快照视图 assets:write 支持归档与内联撤销", as
     await renderWorkbench(root, initialPath);
     const archiveBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "归档");
     assert.ok(archiveBtn);
-    await act(async () => {
-      archiveBtn.click();
-    });
-    await flush();
+    await confirmArchive(archiveBtn);
     assert.equal(archiveCalled, true);
 
     const revokeBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "撤销");
@@ -423,10 +432,7 @@ test("ProjectDataPage 快照末页归档 21→20 后自动回退有效页（Barr
 
     const archiveBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "归档");
     assert.ok(archiveBtn);
-    await act(async () => {
-      archiveBtn.click();
-    });
-    await flush();
+    await confirmArchive(archiveBtn);
 
     assert.ok(requestedOffsets.includes(20), "归档前须已访问第 2 页 offset=20");
     assert.equal(requestedOffsets[requestedOffsets.length - 1], 0, "越界后须自动回退 offset=0 重拉");
@@ -516,7 +522,7 @@ test("ProjectDataPage 撤权收起撤销确认区且切换项目重置筛选与�
               null,
               createElement(Route, {
                 path: "/projects/:projectId/data",
-                element: createElement(ProjectDataPage),
+                element: createElement(ConfirmDialogProvider, { children: createElement(ProjectDataPage) }),
               }),
             ),
           ),
@@ -814,10 +820,7 @@ test("ProjectDataPage 快照视图翻页与切筛选失败不保留旧页、不�
     assert.ok(container.querySelector('input[aria-label="撤销原因"]'));
     const archiveBtn = [...firstRow.querySelectorAll("button")].find((b) => b.textContent?.trim() === "归档");
     assert.ok(archiveBtn);
-    await act(async () => {
-      archiveBtn.click();
-    });
-    await flush();
+    await confirmArchive(archiveBtn);
     assert.equal(container.querySelector('input[aria-label="撤销原因"]'), null, "归档同快照后必须收起撤销表单");
 
     // 2. 翻到第 2 页失败：不得出现第 21–20 条倒挂区间，也不得允许继续点下一页跳到 offset=40

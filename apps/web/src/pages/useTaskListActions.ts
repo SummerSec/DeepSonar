@@ -98,7 +98,7 @@ export function useTaskListActions({
   const handleArchive = async (canvasId: string) => {
     if (!await confirm({
       title: "归档该任务？",
-      description: "任务将停止调度并从默认列表隐藏，执行历史保留。工作区快照将一并归档，取消任务归档也不会恢复快照。",
+      description: "任务将停止调度并从默认列表隐藏。工作区快照将一并归档，释放配额并回收只读卷。已有挂载记录的快照保留供只读审计，无作业引用的快照和未共享的内容将在宽限期后永久清理。取消归档不会恢复快照。",
       confirmLabel: "归档任务",
       tone: "danger",
     })) return;
@@ -132,7 +132,7 @@ export function useTaskListActions({
   const handleDelete = async (canvas: CanvasSummary) => {
     if (!await confirm({
       title: `永久删除任务「${canvas.title}」？`,
-      description: "任务、执行记录、发现、画布、报告和工作区快照都将永久删除，无法恢复。",
+      description: "任务、执行记录、发现、画布、报告和全部工作区快照都将永久删除，无法恢复。系统还会清理没有其他快照引用的内容。",
       confirmLabel: "永久删除",
       tone: "danger",
     })) return;
