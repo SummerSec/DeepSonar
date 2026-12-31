@@ -117,7 +117,7 @@ export async function invokeDurablePlanDecision(input: {
         receipt=saved;return saved.result;
       }
       const [knowledge]=await tx`SELECT id FROM project_knowledge_receipts WHERE job_id=${principal.jobId} AND idempotency_key=${key}`;
-      const [used]=await tx`SELECT event_id FROM event_dedup WHERE event_id=${key}`;
+      const [used]=await tx`SELECT event_id FROM event_dedup WHERE job_id=${principal.jobId} AND event_id=${key}`;
       if(knowledge || used) return reject('IDEMPOTENCY_KEY_CONFLICT','Key already belongs to another committed operation');
       const [previous]=await tx`SELECT id FROM events WHERE job_id=${principal.jobId} AND type='control_receipt'
         AND payload_json->>'operation'=${operation} AND payload_json->>'status'='persisted_deferred' LIMIT 1`;

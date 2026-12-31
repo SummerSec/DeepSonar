@@ -128,7 +128,9 @@ test("waiting classification and recovery diagnostics expose the #1036 A/D opera
             status: "rejected", result: { statusCode: 409, body },
           };
           if (kernelValid) {
-            await sql`INSERT INTO event_dedup(event_id,job_id) VALUES(${eventId},${jobId}) ON CONFLICT DO NOTHING`;
+            // 其他项目的同名标记不得增加回执计数或干扰归属核对。
+            await sql`INSERT INTO event_dedup(job_id,event_id) VALUES
+              (${jobId},${eventId}), (${otherProjectJob},${eventId})`;
           }
           await sql`INSERT INTO events(job_id,attempt_id,event_id,job_seq,type,payload_json)
             VALUES(${jobId},${String(attempt.id)},${eventId},${index + 1},'control_receipt',${sql.json(payload)})`;
@@ -195,7 +197,9 @@ test("waiting classification and recovery diagnostics expose the #1036 A/D opera
         wake_limit: 3, wakes_used: 3, blocking: { unknown: 0, pending: 0 }, effects: [],
         truncated: false, remaining: 0,
       };
-      await sql`INSERT INTO event_dedup(event_id,job_id) VALUES(${recoveryRef},${recoveryFailedJob}), (${closedRecoveryEventId},${recoveryFailedJob})`;
+      await sql`INSERT INTO event_dedup(job_id,event_id) VALUES
+        (${recoveryFailedJob},${recoveryRef}), (${recoveryFailedJob},${closedRecoveryEventId}),
+        (${otherProjectJob},${closedRecoveryEventId})`;
       await sql`INSERT INTO events(job_id,attempt_id,event_id,job_seq,type,payload_json) VALUES
         (${recoveryFailedJob},${recoveryAttemptId},${recoveryRef},1,'control_receipt',${sql.json({
           ...recoveryBase, recovery_revision: 1, status: "needed", code: "COMPLETION_EFFECT_UNKNOWN",

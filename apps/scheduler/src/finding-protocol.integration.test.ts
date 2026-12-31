@@ -118,7 +118,7 @@ if (!testDatabaseUrl) {
       );
       const [rejectedCounts] = await sql<{ events: number; findings: number }[]>`
         SELECT
-          (SELECT COUNT(*)::int FROM events WHERE event_id = ${rejectedEventId}) AS events,
+          (SELECT COUNT(*)::int FROM events WHERE job_id = ${auditJobId} AND event_id = ${rejectedEventId}) AS events,
           (SELECT COUNT(*)::int FROM findings WHERE job_id = ${auditJobId}) AS findings`;
       assert.deepEqual(rejectedCounts, { events: 0, findings: 0 });
 
