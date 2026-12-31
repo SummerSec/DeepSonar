@@ -353,10 +353,7 @@ export function SettingsPanel({
         reload();
         throw new Error("当前账号无权修改角色配置。");
       }
-      if (e instanceof ApiRequestError && e.errorCode === "ROLE_CONFIG_VERSION_CONFLICT") {
-        reload();
-        throw new Error("角色配置已变更。请先复制要保留的草稿，再点「重置」载入最新配置。");
-      }
+      if (e instanceof ApiRequestError && e.errorCode === "ROLE_CONFIG_VERSION_CONFLICT") reload();
       throw e;
     } finally {
       setConfigBusy(false);
@@ -376,7 +373,12 @@ export function SettingsPanel({
       flash("已移除项目覆盖（回落全局缺省）");
       reload();
     } catch (e) {
-      flash(`移除失败：${e instanceof Error ? e.message : e}`, "error");
+      if (isAuthRevokedError(e)) {
+        flash("移除失败：当前账号无权移除项目覆盖。", "error");
+        reload();
+      } else {
+        flash(`移除失败：${e instanceof Error ? e.message : e}`, "error");
+      }
     }
   };
 

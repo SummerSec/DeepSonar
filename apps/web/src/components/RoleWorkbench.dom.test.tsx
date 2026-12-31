@@ -108,30 +108,15 @@ async function setupWorkbench(t: TestContext) {
 }
 
 test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未保存拦截与矩阵跳转", async (t) => {
-  const { container, dom, root } = await setupWorkbench(t);
+  const { container, dom, root, props, render, fill, click } = await setupWorkbench(t);
   const roles: ProjectRole[] = [
     makeRole("role-hub", "hub", "任务中枢", "hub"),
     makeRole("role-audit", "audit", "安全审计", "role"),
     makeRole("role-verify", "verify", "独立验证", "role"),
   ];
-  const configs = roles.map((r) => makeGlobalConfig(r.id));
-
-  await act(async () => {
-    root.render(
-      <RoleWorkbench
-        projectId={null}
-        roles={roles}
-        globalConfigs={configs}
-        projConfigs={[]}
-        credentials={[]}
-        sources={[]}
-        sourceDetails={{}}
-        busy={false}
-        saved={false}
-        onSaveConfig={async () => undefined}
-      />,
-    );
-  });
+  props.roles = roles;
+  props.globalConfigs = roles.map((r) => makeGlobalConfig(r.id));
+  await render();
 
   // 1) 主从初始选中 hub（按 KIND_ORDER 排序）
   const options = () => [...container.querySelectorAll<HTMLButtonElement>('[role="option"]')];
@@ -148,13 +133,7 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
   assert.match(container.querySelector(".rw-detail")?.textContent ?? "", /audit/);
 
   // 3) 在平台工具编辑器内搜索工具并切换一个开关，验证未保存拦截横幅
-  const toolSearch = container.querySelector<HTMLInputElement>('.rw-detail input[type="search"]');
-  assert.ok(toolSearch, "平台工具区域应包含搜索框");
-  const nativeSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
-  await act(async () => {
-    nativeSetter.call(toolSearch, "emit_finding");
-    toolSearch.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
-  });
+  await fill('.rw-detail input[type="search"]', "emit_finding");
   const toggleBtn = container.querySelector<HTMLButtonElement>('.rw-detail button[role="switch"]:not([disabled])');
   assert.ok(toggleBtn, "筛选后应有可切换的工具开关");
   await act(async () => {
@@ -170,21 +149,11 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
   assert.match(unsavedDialog.textContent ?? "", /未保存改动/);
 
   // 放弃改动并切换
-  const discardBtn = [...unsavedDialog.querySelectorAll("button")].find((b) => b.textContent?.includes("放弃并切换"));
-  assert.ok(discardBtn);
-  await act(async () => {
-    discardBtn.click();
-  });
+  await click("放弃并切换");
   assert.equal(options()[2]?.getAttribute("aria-selected"), "true");
 
   // 4) 切换到权限矩阵视图，并点击表头角色跳回该角色工具 tab
-  const matrixTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) =>
-    b.textContent?.includes("权限矩阵"),
-  );
-  assert.ok(matrixTab);
-  await act(async () => {
-    matrixTab.click();
-  });
+  await click("权限矩阵");
   assert.ok(container.querySelector(".rw-matrix-table"), "应渲染跨角色权限矩阵");
 
   const auditHeaderBtn = [...container.querySelectorAll<HTMLButtonElement>(".rw-matrix-role-btn")].find((b) =>
@@ -203,16 +172,7 @@ test("RoleWorkbench 支持主从选择、键盘上下切换、工具筛选、未
   await act(async () => {
     root.render(
       <RoleWorkbench
-        projectId={null}
-        roles={roles}
-        globalConfigs={configs}
-        projConfigs={[]}
-        credentials={[]}
-        sources={[]}
-        sourceDetails={{}}
-        busy={false}
-        saved={false}
-        onSaveConfig={async () => undefined}
+        {...props}
         projectsLoader={async () => [
           { id: "00000000-0000-4000-8000-000000000001", name: "示例项目", description: "", status: "active", created_at: "2026-12-26T00:00:00.000Z" } as never,
         ]}
@@ -563,6 +523,38 @@ test("RoleWorkbench 切换角色、项目与移除同版本覆盖时不串草稿
   assert.equal(text(), "已保存指令");
 });
 
+for (const dirty of [false, true]) {
+  test(`新建覆盖在首次项目清单返回前被删除，${dirty ? "保存冲突后重置" : "无草稿时自动"}回落至全局`, async (t) => {
+    const { container, props, config, render, fill, click } = await setupWorkbench(t);
+    props.projectId = "p1";
+    props.onSaveConfig = async (_, body) => {
+      if (body.expected_config_id === null) return { ...config, project_id: "p1", id: "P1", version: 1, instructions_markdown: "刚创建" };
+      throw new ApiRequestError({ method: "PUT", path: "/projects/p1/role-configs/audit", status: 409, errorCode: "ROLE_CONFIG_VERSION_CONFLICT" });
+    };
+    await render();
+    await click("长期指令");
+    await fill("textarea", "刚创建");
+    await click("保存配置");
+    props.globalConfigs = [{ ...config }];
+    await render();
+    const text = () => container.querySelector("textarea")?.value;
+    assert.equal(text(), "刚创建");
+    if (dirty) {
+      await fill("textarea", "仍要保留");
+      await click("保存配置");
+      assert.match(container.textContent ?? "", /保存失败/);
+    }
+    props.projConfigs = [];
+    await render();
+    if (dirty) {
+      assert.equal(text(), "仍要保留");
+      await click("重置");
+    }
+    assert.equal(text(), "");
+    assert.ok(!container.querySelector(".rw-editor-head .rw-meta-mono, .rw-dirty-pill, .rw-inline-error, .app-feedback"));
+  });
+}
+
 test("工作台拒绝跳版知悉与换记录重置，保留所读版本和本地草稿", async (t) => {
   const { container, props, config, render, click, fill } = await setupWorkbench(t);
   t.mock.method(api, "acknowledgeRoleConfigBuiltin", async () => ({ ...config, version: 9 }));
@@ -610,10 +602,10 @@ test("后台新增、删除和同版重建覆盖均保留草稿，明确重置�
   }
 });
 
-type SettingsAction = "保存配置" | "标记已知悉" | "重置为内置默认" | "新建覆盖";
+type SettingsAction = "保存配置" | "标记已知悉" | "重置为内置默认" | "新建覆盖" | "移除覆盖";
 
 async function setupSettings(t: TestContext, writeStatus: number, readStatus: number,
-  projectId: string | null = null, action: SettingsAction = "保存配置") {
+  projectId: string | null = null, action: SettingsAction = "保存配置", dirty = true) {
   const fixture = await setupWorkbench(t);
   const { root, role, config, fill, click } = fixture;
   const { MemoryRouter } = await import("react-router-dom");
@@ -639,11 +631,11 @@ async function setupSettings(t: TestContext, writeStatus: number, readStatus: nu
   const writePath = post ? `/api/role-configs/${projectId ? "覆盖甲" : config.id}/${post}` : `${readPath}/${role.id}`;
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
-    if (init?.method === (post ? "POST" : "PUT") && path === writePath) {
+    if (init?.method === (post ? "POST" : action === "移除覆盖" ? "DELETE" : "PUT") && path === writePath) {
       state.attempted = true;
       state.submitted = String(init.body);
-      return Response.json({ error_code: writeStatus === 409 ? "ROLE_CONFIG_VERSION_CONFLICT" : "FORBIDDEN" },
-        { status: writeStatus });
+      const conflict = action === "标记已知悉" ? "BUILTIN_BASELINE_CHANGED" : "ROLE_CONFIG_VERSION_CONFLICT";
+      return Response.json({ error_code: writeStatus === 409 ? conflict : "FORBIDDEN" }, { status: writeStatus });
     }
     if (path === readPath && state.attempted) {
       state.reads++;
@@ -665,14 +657,14 @@ async function setupSettings(t: TestContext, writeStatus: number, readStatus: nu
   ));
   await click("长期指令");
   if (creating) assert.equal(fixture.container.querySelector("textarea")?.value, "");
-  await fill("textarea", "私有草稿");
+  if (dirty) await fill("textarea", "私有草稿");
   if (!creating) {
     await click("查看基线差异");
     await click("分栏视图");
     await click(projectId ? "继承基准" : "只读内置基线");
     await click("查看最终生效预览");
     assert.ok(fixture.container.querySelector(".role-diff-split"));
-    assert.match(fixture.container.querySelector(".role-preview-panel")?.textContent ?? "", /私有草稿/);
+    assert.match(fixture.container.querySelector(".role-preview-panel")?.textContent ?? "", dirty ? /私有草稿/ : /已保存指令/);
   }
   await click(creating ? "保存配置" : action);
   if (action === "重置为内置默认") await click("确认重置");
@@ -695,7 +687,27 @@ test("两人看到无覆盖时，首次保存显式要求记录不存在；409 �
   assert.equal(container.querySelector(".rw-editor-head .rw-meta-mono")?.textContent, "v1");
 });
 
+for (const action of ["标记已知悉", "重置为内置默认"] as const) {
+  for (const dirty of [false, true]) {
+    test(`${action} 返回 409，${dirty ? "草稿保留至重置" : "干净表单自动同步"}`, async (t) => {
+      const { container, state, click } = await setupSettings(t, 409, 200, null, action, dirty);
+      assert.equal(state.reads, 1);
+      const text = () => container.querySelector("textarea")?.value;
+      assert.match(container.querySelector(".role-inline-error")?.textContent ?? "", /角色配置已变更/);
+      if (dirty) {
+        assert.equal(text(), "私有草稿");
+        assert.ok(container.querySelector(".role-diff-split"));
+        await click("重置");
+      }
+      assert.equal(text(), "最新正文");
+      assert.equal(container.querySelector(".rw-editor-head .rw-meta-mono")?.textContent, "v8");
+      assert.ok(!container.querySelector(".rw-dirty-pill"));
+    });
+  }
+}
+
 for (const [write, read, projectId, action = "保存配置"] of [
+  [403, 200, "p1", "移除覆盖"], [403, 403, "p1", "移除覆盖"],
   [401, 401, null], [403, 403, null], [409, 403, null], [403, 200, null], [403, 403, "p1"], [403, 200, "p1"],
   [403, 200, "p1", "标记已知悉"], [403, 403, "p1", "标记已知悉"],
   [403, 200, "p1", "重置为内置默认"], [403, 403, "p1", "重置为内置默认"],
@@ -709,7 +721,8 @@ for (const [write, read, projectId, action = "保存配置"] of [
       assert.ok(container.querySelector(".role-diff-split"));
       assert.ok(container.querySelector(".role-baseline-box pre"));
       assert.match(container.querySelector(".role-preview-panel")?.textContent ?? "", /私有草稿/);
-      if (action !== "保存配置") {
+      if (action === "移除覆盖") assert.match(container.textContent ?? "", /无权移除/);
+      if (action === "标记已知悉" || action === "重置为内置默认") {
         assert.match(container.querySelector(".role-inline-error")?.textContent ?? "", write === 403 ? /无权修改/ : /身份验证失败/);
       }
       assert.ok(container.querySelector(".rw-dirty-pill"));

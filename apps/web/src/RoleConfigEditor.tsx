@@ -104,6 +104,7 @@ interface RoleConfigEditorProps {
   globalEffectiveInstructions?: string | null;
   projectId?: string;
   initial: RoleConfigView | null | undefined;
+  configListRevision: symbol;
   credentials: ProviderCredential[];
   sources: SkillSource[];
   sourceDetails: Record<string, SkillSourceDetail>;
@@ -136,6 +137,7 @@ function RoleConfigForm({
   globalEffectiveInstructions = null,
   projectId,
   initial,
+  configListRevision,
   credentials,
   sources,
   sourceDetails,
@@ -152,7 +154,7 @@ function RoleConfigForm({
   activeSection: controlledSection,
   onSectionChange,
 }: RoleConfigEditorProps) {
-  const [lastInitial, setLastInitial] = useState(initial);
+  const [createdAgainst, setCreatedAgainst] = useState<symbol | null>(null);
   const [activeView, setActiveView] = useState(initial);
   const isNewProjectOverride = Boolean(projectId && activeView?.project_id !== projectId);
   const [form, setForm] = useState<ConfigForm>(() => formOf(initial, isNewProjectOverride));
@@ -213,13 +215,15 @@ function RoleConfigForm({
     changedToolCount + (generalDirty ? 1 : 0) + (instructionsDirty ? 1 : 0) + (modulesDirty ? 1 : 0);
   const isDirty = dirtyCount > 0;
 
-  // 新建覆盖后全局列表可能先返回。只有父层的来源确实切换时才切换配置。
-  const sourceChanged = initial?.id !== activeView?.id && initial?.id !== lastInitial?.id;
+  const conflictMessage = isDirty
+    ? "角色配置已变更。请先复制要保留的草稿，再点「重置」载入最新配置。"
+    : "角色配置已变更，请核对最新配置后重试。";
+  // 只忽略新建前那份列表。全局列表先返回不能撤销项目覆盖，新的项目列表则能确认它已被删除。
+  const sourceChanged = initial?.id !== activeView?.id && createdAgainst !== configListRevision;
   const removed = removedConfigId && removedConfigId === activeView?.id && removedConfigId !== initial?.id;
   const sourceConflict = sourceChanged && isDirty && !removed;
   const canRefresh = initial && activeView && initial.id === activeView.id
     && initial !== activeView && initial.version >= activeView.version;
-  if (initial !== lastInitial && !sourceConflict) setLastInitial(initial);
   if (removed || (!isDirty && (sourceChanged || canRefresh))) {
     setActiveView(initial);
     setForm(formOf(initial, Boolean(projectId && initial?.project_id !== projectId)));
@@ -326,12 +330,15 @@ function RoleConfigForm({
       setError(null);
       const updated = await onSave(body);
       if (updated) {
+        if (body.expected_config_id === null) setCreatedAgainst(configListRevision);
         setActiveView(updated);
         setForm((current) => current === form ? formOf(updated) : current);
         setBaselineError(null);
       }
     } catch (e) {
-      setFailure({ form, message: `保存失败：${e instanceof Error ? e.message : e}` });
+      const conflict = e instanceof ApiRequestError && e.errorCode === "ROLE_CONFIG_VERSION_CONFLICT";
+      if (conflict) setCreatedAgainst(null);
+      setFailure({ form, message: `保存失败：${conflict ? conflictMessage : e instanceof Error ? e.message : e}` });
     }
   };
 
@@ -364,7 +371,10 @@ function RoleConfigForm({
       setActiveView(updated);
       onInstructionsSynced?.();
     } catch (e) {
-      if (e instanceof ApiRequestError && (e.status === 401 || e.status === 403)) {
+      if (e instanceof ApiRequestError && e.status === 409) {
+        setBaselineError(conflictMessage);
+        onInstructionsSynced?.();
+      } else if (e instanceof ApiRequestError && (e.status === 401 || e.status === 403)) {
         setBaselineError(e.status === 403 ? "当前账号无权修改提示词。" : "身份验证失败，未能修改提示词。");
         onInstructionsSynced?.();
       } else {

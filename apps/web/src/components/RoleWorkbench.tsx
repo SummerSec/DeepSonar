@@ -216,6 +216,8 @@ export function RoleWorkbench({
     return sortedRoles.filter((r) => `${r.name} ${r.title} ${r.description}`.toLowerCase().includes(needle));
   }, [sortedRoles, roleQuery]);
 
+  const scopeConfigs = projectId ? projConfigs : globalConfigs;
+  const configListRevision = useMemo(() => Symbol(), [scopeConfigs]);
   const globalConfigOf = (roleId: string): RoleConfigView | null =>
     globalConfigs.find((c) => c.role_id === roleId) ?? null;
   const projConfigOf = (roleId: string): ProjectRoleConfigEntry | null =>
@@ -553,6 +555,7 @@ export function RoleWorkbench({
                   }
                   projectId={projectId ?? undefined}
                   initial={effectiveConfigOf(selectedRole.id)}
+                  configListRevision={configListRevision}
                   credentials={
                     projectId
                       ? credentials.filter((c) => c.project_id === null || c.project_id === projectId)
