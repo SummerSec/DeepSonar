@@ -112,14 +112,17 @@ test("#2051 删除和清空重试共用外键保留规则", { timeout: 90_000 },
     await check();
     volumes.delete(volume.snapshotId);
   });
-  async function mount(task: Task, content = randomUUID()) {
+  async function publish(task: Task, content = randomUUID()) {
     const kind = "analysis_context";
     const archive = packFilesToWorkspaceSnapshotArchive(
       [{ path: "note.txt", bytes: Buffer.from(content) }], workspaceSnapshotLimitsForKind(kind));
-    const snapshot = await publishWorkspaceSnapshot({ projectId: project, canvasId: task.canvas, kind,
+    return publishWorkspaceSnapshot({ projectId: project, canvasId: task.canvas, kind,
       rawArchive: archive.archiveBytes, origin: "human", actor: "测试" });
+  }
+  async function mount(task: Task, content = randomUUID()) {
+    const snapshot = await publish(task, content);
     await sql`INSERT INTO job_workspace_snapshots(job_id,snapshot_id,project_id,canvas_id,kind,snapshot_version,content_sha256,mount_path)
-      VALUES (${task.job},${snapshot.id},${project},${task.canvas},${kind},1,${snapshot.content_sha256},'/workspace/.deepsonar/snapshots/analysis_context')`;
+      VALUES (${task.job},${snapshot.id},${project},${task.canvas},${snapshot.kind},${snapshot.snapshot_version},${snapshot.content_sha256},'/workspace/.deepsonar/snapshots/analysis_context')`;
     const generation = randomUUID();
     const allocationReceipt = await recordWorkspaceSnapshotVolumeAllocation(snapshot.id, generation);
     volumes.set(snapshot.id, { snapshotId: snapshot.id, generation, allocationReceipt, volumeName: workspaceSnapshotVolumeName(generation) });
@@ -128,10 +131,10 @@ test("#2051 删除和清空重试共用外键保留规则", { timeout: 90_000 },
   const snapshotRows = (id: string) => sql`SELECT * FROM canvas_workspace_snapshots JOIN workspace_snapshot_blobs USING(content_sha256) WHERE id=${id}`;
   const mounts = (id: string) => sql`SELECT * FROM job_workspace_snapshots WHERE snapshot_id=${id}`;
   const archive = (task: Task) => app.inject({ method: "POST", url: `/tasks/${task.canvas}/archive` });
-  await t.test("#2042 任务归档同步归档快照，卷清理失败由清扫器重试，宽限期后清掉历史挂载和孤儿内容", async ctx => {
+  await t.test("#2042 任务归档回收卷，历史挂载及内容保留到显式删除任务", async ctx => {
     const task = await seed();
     const snapshot = await mount(task);
-    const remove = ctx.mock.method(workspaceSnapshotVolumeManager, "removeVolume", async () => { throw new Error("卷暂时占用"); }, { times: 1 });
+    const remove = ctx.mock.method(workspaceSnapshotVolumeManager, "removeVolume", async () => { throw new Error("卷暂时占用"); }, { times: 2 });
     const response = await archive(task);
     assert.equal(response.statusCode, 200, response.body);
     const [row] = await snapshotRows(snapshot.id);
@@ -140,40 +143,94 @@ test("#2051 删除和清空重试共用外键保留规则", { timeout: 90_000 },
     assert.equal(remove.mock.callCount(), 1);
     assert.equal(volumes.has(snapshot.id), true);
     assert.equal((await archive(task)).json().cancelled_jobs, 0);
+    const retry = await reapOrphanWorkspaceSnapshotVolumes(workspaceSnapshotVolumeManager, [{ ...snapshot, id: snapshot.id.toUpperCase() }]);
+    assert.equal(retry.volumeCleanupFailures, 1);
+    assert.equal(retry.removed, 0);
     await reapOrphanWorkspaceSnapshotVolumes(workspaceSnapshotVolumeManager);
     assert.equal(volumes.has(snapshot.id), false);
     assert.equal(await store.exists(snapshot.blob_uri), true);
     await sql`UPDATE canvas_workspace_snapshots SET archived_at=now()-interval '366 days' WHERE id=${snapshot.id}`;
     await reapOrphanWorkspaceSnapshotVolumes(workspaceSnapshotVolumeManager);
+    assert.equal((await mounts(snapshot.id)).length, 1);
+    assert.equal((await snapshotRows(snapshot.id)).length, 1);
+    assert.equal(await store.exists(snapshot.blob_uri), true);
+    assert.equal((await readTask(task)).length, 1);
+    const responseDelete = await app.inject({ method: "DELETE", url: `/tasks/${task.canvas}` });
+    assert.equal(responseDelete.statusCode, 200, responseDelete.body);
     assert.equal((await mounts(snapshot.id)).length, 0);
     assert.equal((await snapshotRows(snapshot.id)).length, 0);
     assert.equal(await store.exists(snapshot.blob_uri), false);
-    assert.equal((await readTask(task)).length, 1);
+  });
+  await t.test("#2042 单独归档快照立即释放只读卷，但不清理历史挂载", async () => {
+    const task = await seed();
+    const snapshot = await mount(task);
+    const response = await app.inject({ method: "POST",
+      url: `/projects/${project}/canvases/${task.canvas}/workspace-snapshots/${snapshot.id}/archive` });
+    assert.equal(response.statusCode, 200, response.body);
+    assert.equal(volumes.has(snapshot.id), false);
+    assert.equal((await snapshotRows(snapshot.id))[0].status, "archived");
+    assert.equal((await mounts(snapshot.id)).length, 1);
+    assert.equal(await store.exists(snapshot.blob_uri), true);
   });
   await t.test("#2042 清扫已归档画布下遗留的活跃快照卷，保留其他画布的卷", async () => {
     const legacy = await seed(), current = await seed();
     const stale = await mount(legacy), live = await mount(current);
-    await sql`UPDATE canvases SET status='archived', archived_at=now() WHERE id=${legacy.canvas}`;
+    const unmounted = await publish(legacy);
+    await sql`UPDATE canvases SET status='archived', archived_at=now()-interval '366 days' WHERE id=${legacy.canvas}`;
+    await sql`UPDATE jobs SET status='pending' WHERE id=${legacy.job}`;
+    const [start] = await sql`SELECT now() AS time`;
     await reapOrphanWorkspaceSnapshotVolumes(workspaceSnapshotVolumeManager);
+    assert.equal((await snapshotRows(stale.id))[0].status, "active");
+    assert.equal(volumes.has(stale.id), true);
+    const [backfilled] = await snapshotRows(unmounted.id);
+    assert.equal(backfilled.status, "archived");
+    assert.ok(backfilled.archived_at >= start.time);
+    assert.equal(await store.exists(unmounted.blob_uri), true);
+    await sql`UPDATE jobs SET status='failed' WHERE id=${legacy.job}`;
+    await reapOrphanWorkspaceSnapshotVolumes(workspaceSnapshotVolumeManager);
+    assert.equal((await snapshotRows(stale.id))[0].status, "archived");
     assert.equal(volumes.has(stale.id), false);
     assert.equal(volumes.has(live.id), true);
   });
 
-  await t.test("#2042 硬删除已归档任务，内容删除失败时保留索引供下次清扫", async ctx => {
-    const task = await seed();
-    const snapshot = await mount(task);
+  await t.test("#2042 删除前提交隔离标记，未知结果只查不重放，同批其他内容仍可回收", async ctx => {
+    const task = await seed(), other = await seed();
+    const content = randomUUID();
+    const snapshot = await mount(task, content);
+    const sibling = await publish(task);
     assert.equal((await archive(task)).statusCode, 200);
-    assert.equal(volumes.has(snapshot.id), false);
     assert.ok(store instanceof LocalBlobStore);
-    ctx.mock.method(store, "delete", async () => { throw new Error("存储暂时不可用"); }, { times: 1 });
+    const remove = store.delete.bind(store);
+    const blobs = () => sql`SELECT gc_pending FROM workspace_snapshot_blobs WHERE content_sha256=${snapshot.content_sha256}`;
+    let committed = false;
+    let publishBlocked = false;
+    let attempts = 0;
+    ctx.mock.method(store, "delete", async (key: string) => {
+      if (key !== snapshot.blob_uri) return remove(key);
+      attempts++;
+      committed = (await blobs())[0]?.gc_pending === true;
+      if (committed) {
+        await assert.rejects(publish(other, content), { code: "workspace_snapshot_blob_gc_pending" });
+        publishBlocked = true;
+      }
+      throw new Error("对象存储响应超时");
+    });
     const response = await app.inject({ method: "DELETE", url: `/tasks/${task.canvas}` });
     assert.equal(response.statusCode, 200, response.body);
-    const blobs = () => sql`SELECT blob_uri FROM workspace_snapshot_blobs WHERE content_sha256=${snapshot.content_sha256}`;
-    assert.equal((await blobs()).length, 1);
-    assert.equal(await store.exists(snapshot.blob_uri), true);
+    assert.equal(committed, true);
+    assert.equal(publishBlocked, true);
+    assert.equal(await store.exists(sibling.blob_uri), false);
+    assert.equal((await blobs())[0].gc_pending, true);
+    await assert.rejects(publish(other, content), { code: "workspace_snapshot_blob_gc_pending" });
     await reapOrphanWorkspaceSnapshotVolumes(workspaceSnapshotVolumeManager);
+    assert.equal((await blobs())[0].gc_pending, true);
+    assert.equal(await store.exists(snapshot.blob_uri), true);
+    await remove(snapshot.blob_uri);
+    await reapOrphanWorkspaceSnapshotVolumes(workspaceSnapshotVolumeManager);
+    assert.equal(attempts, 1);
     assert.equal((await blobs()).length, 0);
-    assert.equal(await store.exists(snapshot.blob_uri), false);
+    assert.equal((await publish(other, content)).content_sha256, snapshot.content_sha256);
+    assert.equal(await store.exists(snapshot.blob_uri), true);
   });
 
   await t.test("#2042 卷清单不可用时照常回收零引用内容，后续按分配回执清卷", async ctx => {

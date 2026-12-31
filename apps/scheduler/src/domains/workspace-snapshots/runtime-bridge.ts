@@ -501,25 +501,20 @@ export async function reapOrphanWorkspaceSnapshotVolumes(
   removed: number;
   skippedActive: number;
   skippedConflict: number;
+  volumeCleanupFailures: number;
   untracked: number;
   purgedSnapshots: number;
   reclaimedBlobs: number;
   blobDeleteFailures: number;
 }> {
-  const ids = targets && new Set(targets.map(t => t.id));
-  if (!targets) {
-    // 补齐旧任务遗漏的归档，无卷的历史快照也能进入宽限期清理。
-    await sql`UPDATE canvas_workspace_snapshots s
-       SET status = 'archived', archived_at = COALESCE(c.archived_at, now())
-      FROM canvases c WHERE c.id = s.canvas_id AND c.project_id = s.project_id
-       AND c.status = 'archived' AND s.status = 'active'`;
-  }
+  const ids = targets && new Set(targets.map(t => t.id.toLowerCase()));
   const liveVolumeSnapshotIds = new Set<string>();
+  let volumeCleanupFailures = 0;
   const volumes = await volumeManager.listManaged().catch(error => {
     if (!targets) throw error;
-    // 卷状态未知时保留快照元数据，已硬删除任务的孤儿内容仍可独立回收。
+    // 已硬删除任务的孤儿内容可独立回收。
+    volumeCleanupFailures += 1;
     warnSwallowedError("workspace-snapshots", "list_volumes", error);
-    for (const target of targets) liveVolumeSnapshotIds.add(target.id);
     return [];
   });
   let removed = 0;
@@ -528,7 +523,7 @@ export async function reapOrphanWorkspaceSnapshotVolumes(
   let untracked = 0;
 
   for (const vol of volumes) {
-    if (ids && !ids.has(vol.snapshotId)) continue;
+    if (ids && !ids.has(vol.snapshotId.toLowerCase())) continue;
     const [row] = await sql`SELECT 1 FROM canvas_workspace_snapshots s
       JOIN canvases c ON c.id = s.canvas_id AND c.project_id = s.project_id
       WHERE s.id = ${vol.snapshotId} AND s.status = 'active' AND c.status = 'active'`;
@@ -539,6 +534,7 @@ export async function reapOrphanWorkspaceSnapshotVolumes(
     const outcome = await cleanupWorkspaceSnapshotVolume(vol, (assertPermitted) =>
       volumeManager.removeVolume(vol, assertPermitted),
     ).catch(error => {
+      volumeCleanupFailures += 1;
       warnSwallowedError("workspace-snapshots", "remove_volume", error, { volumeName: vol.volumeName });
     });
     if (outcome === "removed") {
@@ -551,5 +547,16 @@ export async function reapOrphanWorkspaceSnapshotVolumes(
     }
   }
   const gc = await reapInactiveWorkspaceSnapshotsAndBlobs({ liveVolumeSnapshotIds, targets });
-  return { removed, skippedActive, skippedConflict, untracked, ...gc };
+  if (!targets) {
+    // 在本轮清理后补归档，从核实无活跃引用时重新计算宽限期。
+    await sql`UPDATE canvas_workspace_snapshots s SET status = 'archived', archived_at = now()
+      FROM canvases c WHERE c.id = s.canvas_id AND c.project_id = s.project_id
+       AND c.status = 'archived' AND s.status = 'active'
+       AND NOT EXISTS (
+         SELECT 1 FROM job_workspace_snapshots r JOIN jobs j ON j.id = r.job_id
+          WHERE r.snapshot_id = s.id AND (j.status IN ('pending', 'claimed', 'provisioning', 'running', 'waiting_human')
+            OR EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = j.id AND a.status = 'active'))
+       )`;
+  }
+  return { removed, skippedActive, skippedConflict, volumeCleanupFailures, untracked, ...gc };
 }

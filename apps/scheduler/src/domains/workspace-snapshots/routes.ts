@@ -8,6 +8,10 @@ import { z } from "zod";
 import { audit } from "../../audit.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
+import { workspaceSnapshotVolumeManager } from "../../runtime.js";
+import { warnSwallowedError } from "../../safe-error-log.js";
+import type { WorkspaceSnapshotCleanupTarget } from "./lifecycle.js";
+import { reapOrphanWorkspaceSnapshotVolumes } from "./runtime-bridge.js";
 import { validationHttpError } from "../../http-validation-error.js";
 import { projectScopeAllows } from "../../project-scope.js";
 import {
@@ -83,6 +87,13 @@ function parseLabels(raw: string | undefined): Record<string, string> {
     });
   }
   return z.record(z.string().min(1).max(60), z.string().max(200)).parse(parsed);
+}
+
+/** 事务提交后释放运行缓存，清理失败不改变已提交的归档或删除结果。 */
+export async function settleWorkspaceSnapshots(canvasId: string, snapshots: WorkspaceSnapshotCleanupTarget[]): Promise<void> {
+  if (!snapshots.length) return;
+  await reapOrphanWorkspaceSnapshotVolumes(workspaceSnapshotVolumeManager, snapshots)
+    .catch(err => warnSwallowedError("workspace-snapshots", "cleanup_workspace_snapshots", err, { canvasId }));
 }
 
 export function registerWorkspaceSnapshotRoutes(app: FastifyInstance): void {
@@ -300,6 +311,7 @@ export function registerWorkspaceSnapshotRoutes(app: FastifyInstance): void {
         snapshotId: validSnapshotId,
         actorProjectScope: req.actor?.projectId ?? null,
       });
+      await settleWorkspaceSnapshots(validCanvasId, [result.snapshot]);
       await audit(req, {
         action: "workspace_snapshot.archive",
         projectId,

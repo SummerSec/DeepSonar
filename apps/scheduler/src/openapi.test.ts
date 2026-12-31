@@ -17,6 +17,17 @@ test("#2051 硬删除、清空重试与确认前检查声明相同的保留分�
   });
 });
 
+test("#2042 同摘要清理结果未确认时拒绝发布，归档保留挂载历史", () => {
+  const { paths } = buildOpenApiDocument();
+  const base = "/projects/{id}/canvases/{canvasId}/workspace-snapshots";
+  assert.partialDeepStrictEqual(paths, { [base]: { post: { responses: { "503": {} } } } });
+  assert.ok(paths && typeof paths === "object");
+  const routes = new Map(Object.entries(paths));
+  for (const path of ["/tasks/{canvasId}/archive", base + "/{snapshotId}/archive"]) {
+    assert.match(JSON.stringify(routes.get(path)), /只读审计.*无作业引用/);
+  }
+});
+
 test("平台文件策略的读写使用同一整数修订号契约，沿用各自权限", () => {
   const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
   const policy = paths["/projects/{id}/shared-assets/policy"];

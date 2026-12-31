@@ -1403,11 +1403,11 @@ const OPS: Op[] = [
   { method: "delete", path: "/shared-assets/{id}", summary: "删除共享资产（拒绝隔离资产，存在历史 Job/消息引用时转为归档）", scope: "assets:write", tags: ["Shared Assets"], ...assetDelete },
   { method: "get", path: "/projects/{id}/workspace-snapshots", summary: "项目级只读工作区快照清单（#2016）", scope: "assets:read", tags: ["Shared Assets"] },
   { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "Canvas 只读工作区快照清单（#1512）", scope: "assets:read", tags: ["Shared Assets"] },
-  { method: "post", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "发布 Canvas 只读工作区快照（source_baseline / build_and_index_cache / analysis_context，tar.gz 持久化前硬拒凭据与路径逃逸）", scope: "assets:write", tags: ["Shared Assets"], bodyContentType: "application/gzip", body: { type: "string", format: "binary" } },
+  { method: "post", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "发布 Canvas 只读工作区快照（source_baseline / build_and_index_cache / analysis_context，tar.gz 持久化前硬拒凭据与路径逃逸）", description: "配额仅计活跃版本。版本号按全部状态和有效历史审计递增。", scope: "assets:write", tags: ["Shared Assets"], bodyContentType: "application/gzip", body: { type: "string", format: "binary" }, responses: { "503": { description: "workspace_snapshot_blob_gc_pending：同摘要内容尚在清理隔离中，核清前禁止重新发布。" } } },
   { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}", summary: "查看 Canvas 工作区快照元数据", scope: "assets:read", tags: ["Shared Assets"] },
   { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/archive", summary: "下载 Canvas 工作区快照归档（撤销或归档后拒绝）", scope: "assets:read", tags: ["Shared Assets"] },
   { method: "post", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/revoke", summary: "撤销 Canvas 工作区快照（立即阻断新交付，不声称收回已读副本）", scope: "assets:write", tags: ["Shared Assets"], body: { type: "object", additionalProperties: false, properties: { reason: { type: "string" } } } },
-  { method: "post", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/archive", summary: "归档 Canvas 工作区快照（存在活跃 Job/Attempt 引用时拒绝）", scope: "assets:write", tags: ["Shared Assets"] },
+  { method: "post", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/archive", summary: "归档 Canvas 工作区快照（存在活跃 Job/Attempt 引用时拒绝）", description: "释放活跃配额，提交后回收只读卷。历史挂载及其快照和内容保留供只读审计，无作业引用的快照在宽限期后清理。", scope: "assets:write", tags: ["Shared Assets"] },
 
   // tasks / canvases
   {
@@ -4623,7 +4623,7 @@ const OPS: Op[] = [
     path: "/tasks/{canvasId}/archive",
     summary: "归档任务（软删除）",
     description:
-      "取消活动 Job、吊销 Job Token、暂停 Hub，同步归档活跃工作区快照。提交后回收受管卷，宽限期后清理无活跃引用的快照和孤儿内容。已归档再调用返回 cancelled_jobs=0。",
+      "取消活动 Job、吊销 Job Token、暂停 Hub，同步归档活跃工作区快照并释放配额。提交后回收只读卷，保留历史挂载、快照和内容供只读审计。宽限期后仅清理无作业引用的快照及孤儿内容。已归档再调用返回 cancelled_jobs=0。",
     scope: "tasks:write",
     tags: ["Tasks"],
   },
@@ -4640,7 +4640,7 @@ const OPS: Op[] = [
     path: "/tasks/{canvasId}",
     summary: "硬删除任务数据",
     description:
-      "存在知识治理、续做预算、设备租约、质量观测、外部重复处置或外部执行与报告引用时返回 409，保留任务和快照。检查通过后取消活动执行，同事务删除挂载、工作区快照、运行数据和画布。提交后回收受管卷和零引用内容。",
+      "存在知识治理、续做预算、设备租约、质量观测、外部重复处置或外部执行与报告引用时返回 409，保留任务和快照。检查通过后取消活动执行，同事务永久删除全部挂载、工作区快照、运行数据和画布。提交后回收受管卷和零引用内容；删除结果未知时隔离内容并只读核查。",
     scope: "tasks:write",
     tags: ["Tasks"],
     responses: { "409": TaskConflictResponse },

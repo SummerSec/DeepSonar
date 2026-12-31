@@ -26,8 +26,8 @@ import {
 import { sql } from "../../db.js";
 import { asSqlExecutor, type SqlExecutor } from "../../db-types.js";
 import { ControlInputError } from "../../control-input.js";
-import { runner, workspaceSnapshotVolumeManager } from "../../runtime.js";
-import { reapOrphanWorkspaceSnapshotVolumes, type WorkspaceSnapshotCleanupTarget } from "../workspace-snapshots/index.js";
+import { runner } from "../../runtime.js";
+import { settleWorkspaceSnapshots, type WorkspaceSnapshotCleanupTarget } from "../workspace-snapshots/index.js";
 import { recoverCancelledDerivedJob } from "../job-control/recovery.js";
 import {
   SNAPSHOT_STALE,
@@ -295,13 +295,6 @@ async function settleCancelledCanvasJobs(cancelled: JobLifecycleRow[]): Promise<
     await releaseDeviceLeasesForJobQuietly(id, "cancelled");
     await recoverCancelledDerivedJob(job, "task archived/deleted").catch((err) => warnSwallowedError("project-task", "cancel_recover_derived_job", err, { jobId: id }));
   }
-}
-
-/** 仅在事务提交和执行器释放后清理本次涉及的卷和内容，失败由定期清扫重试。 */
-async function settleWorkspaceSnapshots(canvasId: string, snapshots: WorkspaceSnapshotCleanupTarget[]): Promise<void> {
-  if (!snapshots.length) return;
-  await reapOrphanWorkspaceSnapshotVolumes(workspaceSnapshotVolumeManager, snapshots)
-    .catch(err => warnSwallowedError("project-task", "cleanup_workspace_snapshots", err, { canvasId }));
 }
 
 async function withProjectJobQuota<T extends Record<string, unknown>>(
@@ -1588,8 +1581,9 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     const { canvasId } = req.params as { canvasId: string };
     const result = await sql.begin(async tx => {
       await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
-      const [canvas] = await tx`SELECT id, status, archived_at FROM canvases WHERE id = ${canvasId} FOR UPDATE`;
-      if (!canvas) return null;
+      const [locked] = await tx`SELECT id FROM canvases WHERE id = ${canvasId} FOR UPDATE`;
+      if (!locked) return null;
+      const [canvas] = await tx`SELECT id, status, archived_at FROM canvases WHERE id = ${canvasId}`;
       if (canvas.status === "archived") return { alreadyArchived: canvas };
       const cancelled = await cancelCanvasJobsInTransaction(tx, canvasId);
       await patchCanvasConvergence(asSqlExecutor(tx), canvasId, { hub_paused: true, paused_reason: "task_archived" });

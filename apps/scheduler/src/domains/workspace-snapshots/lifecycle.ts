@@ -120,7 +120,7 @@ export async function recordWorkspaceSnapshotVolumeAllocation(
  * 内容引用门（门 1）：任何未终态 Job 或活跃 Attempt 引用该 snapshot_id 时禁止回收。
  */
 export async function countActiveWorkspaceSnapshotRefs(
-  query: WorkspaceSnapshotLifecycleSession["query"],
+  query: (strings: TemplateStringsArray, ...values: string[]) => Promise<Array<Record<string, unknown>>>,
   snapshotId: string,
 ): Promise<number> {
   const canonicalSnapshotId = canonicalUuid(snapshotId, "snapshot id");
@@ -321,7 +321,7 @@ export async function lockWorkspaceSnapshotBlob(tx: SqlExecutor, sha: string): P
   await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`workspace-snapshot-blob:${sha}`}, 0))`;
 }
 
-/** 宽限期后一起清理终态挂载和快照；Job 的冻结快照与审计不变。 */
+/** 宽限期后只清理无挂载记录的非活跃快照。历史挂载与快照一起保留。 */
 export async function reapInactiveWorkspaceSnapshotsAndBlobs(options: {
   targets?: readonly WorkspaceSnapshotCleanupTarget[];
   db?: typeof sql;
@@ -334,8 +334,10 @@ export async function reapInactiveWorkspaceSnapshotsAndBlobs(options: {
   const blobStore = options.blobStore ?? getSharedAssetBlobStore();
   const retentionHours = Math.max(0, options.retentionHours ?? config.workspaceSnapshots.inactiveBlobRetentionHours);
   const { targets } = options;
-  const liveVolumeIds = [...(options.liveVolumeSnapshotIds ?? [])].map(id => id.toLowerCase());
   const connect = options.connect ?? openSession;
+  // 请求提交后的定向清理只处理已失去引用的内容，过期元数据由定期清扫处理。
+  if (targets) return { purgedSnapshots: 0, ...await reapOrphanBlobs(db, blobStore, connect, targets) };
+  const liveVolumeIds = [...(options.liveVolumeSnapshotIds ?? [])].map(id => id.toLowerCase());
 
   const candidates = await db<Array<{ id: string; canvas_id: string }>>`
     SELECT s.id, s.canvas_id
@@ -343,14 +345,9 @@ export async function reapInactiveWorkspaceSnapshotsAndBlobs(options: {
      WHERE s.status IN ('archived', 'revoked')
        AND COALESCE(s.archived_at, s.revoked_at) <= now() - make_interval(hours => ${retentionHours})
        AND s.id <> ALL(${liveVolumeIds}::uuid[])
-       ${targets ? db`AND s.id = ANY(${targets.map(t => t.id)}::uuid[])` : db``}
-       AND NOT EXISTS (
-         SELECT 1 FROM job_workspace_snapshots r JOIN jobs j ON j.id = r.job_id
-          WHERE r.snapshot_id = s.id AND (j.status IN ('pending', 'claimed', 'provisioning', 'running', 'waiting_human')
-            OR EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = j.id AND a.status = 'active'))
-       )
+       AND NOT EXISTS (SELECT 1 FROM job_workspace_snapshots m WHERE m.snapshot_id = s.id)
      ORDER BY COALESCE(s.archived_at, s.revoked_at) ASC
-     LIMIT ${targets?.length ?? 100}`;
+     LIMIT 100`;
 
   let purgedSnapshots = 0;
   for (const candidate of candidates) {
@@ -364,9 +361,10 @@ export async function reapInactiveWorkspaceSnapshotsAndBlobs(options: {
             AND status IN ('archived', 'revoked')
             AND COALESCE(archived_at, revoked_at) <= now() - make_interval(hours => ${retentionHours})
           FOR UPDATE`;
-        if (!snapshot || await lock.activeRefCount() > 0) return false;
-        await tx`DELETE FROM job_workspace_snapshots WHERE snapshot_id = ${candidate.id}`;
-        await tx`DELETE FROM canvas_workspace_snapshots WHERE id = ${candidate.id}`;
+        if (!snapshot || await countActiveWorkspaceSnapshotRefs(tx, candidate.id) > 0) return false;
+        const [deleted] = await tx`DELETE FROM canvas_workspace_snapshots s WHERE id = ${candidate.id}
+          AND NOT EXISTS (SELECT 1 FROM job_workspace_snapshots m WHERE m.snapshot_id = s.id) RETURNING id`;
+        if (!deleted) return false;
         await insertAuditLog(tx, {
           actorType: "internal",
           actorId: "reaper",
@@ -391,10 +389,45 @@ export async function reapInactiveWorkspaceSnapshotsAndBlobs(options: {
     }
   }
 
-  return { purgedSnapshots, ...await reapOrphanBlobs(db, blobStore, targets) };
+  return { purgedSnapshots, ...await reapOrphanBlobs(db, blobStore, connect) };
 }
 
-async function reapOrphanBlobs(db: typeof sql, blobStore: BlobStore, targets?: readonly WorkspaceSnapshotCleanupTarget[]) {
+/** 同一摘要的清扫互斥，避免另一个清扫器在首次删除尚未发出时提前解除隔离。 */
+async function reclaimBlob(db: typeof sql, store: BlobStore, query: WorkspaceSnapshotLifecycleSession["query"], sha: string) {
+  const key = workspaceSnapshotBlobUri(sha);
+  const [lock] = await query`SELECT pg_try_advisory_lock(hashtextextended(${key}, 0)) AS acquired`;
+  if (!lock?.acquired) return false;
+  try {
+    const claim = await db.begin(async tx => {
+      await lockWorkspaceSnapshotBlob(tx, sha);
+      const [blob] = await tx`SELECT blob_uri, gc_pending FROM workspace_snapshot_blobs b
+        WHERE content_sha256 = ${sha}
+          AND NOT EXISTS (SELECT 1 FROM canvas_workspace_snapshots s WHERE s.content_sha256 = b.content_sha256)
+        FOR UPDATE`;
+      if (!blob) return null;
+      if (blob.blob_uri !== key) throw new Error("工作区快照内容地址与摘要不一致");
+      await tx`UPDATE workspace_snapshot_blobs SET gc_pending = true, gc_checked_at = clock_timestamp()
+        WHERE content_sha256 = ${sha}`;
+      return { pending: blob.gc_pending };
+    });
+    if (!claim) return false;
+    // 提交意图后只发一次删除。超时、断连或重启后只读核实，不重放删除。
+    if (!claim.pending) await store.delete?.(key);
+    if (await store.exists(key)) throw new Error("工作区快照内容仍在，保留清理隔离");
+    return await db.begin(async tx => {
+      await lockWorkspaceSnapshotBlob(tx, sha);
+      const [deleted] = await tx`DELETE FROM workspace_snapshot_blobs b
+        WHERE content_sha256 = ${sha} AND blob_uri = ${key} AND gc_pending
+          AND NOT EXISTS (SELECT 1 FROM canvas_workspace_snapshots s WHERE s.content_sha256 = b.content_sha256)
+        RETURNING content_sha256`;
+      return Boolean(deleted);
+    });
+  } finally {
+    await query`SELECT pg_advisory_unlock(hashtextextended(${key}, 0))`;
+  }
+}
+
+async function reapOrphanBlobs(db: typeof sql, blobStore: BlobStore, connect: OpenSession, targets?: readonly WorkspaceSnapshotCleanupTarget[]) {
   const orphanBlobs = await db<Array<{ content_sha256: string }>>`
     SELECT b.content_sha256
       FROM workspace_snapshot_blobs b
@@ -402,33 +435,26 @@ async function reapOrphanBlobs(db: typeof sql, blobStore: BlobStore, targets?: r
        SELECT 1 FROM canvas_workspace_snapshots s WHERE s.content_sha256 = b.content_sha256
      )
        ${targets ? db`AND b.content_sha256 = ANY(${targets.map(t => t.content_sha256)}::text[])` : db``}
-     ORDER BY b.created_at ASC
+     ORDER BY COALESCE(b.gc_checked_at, b.created_at), b.content_sha256
      LIMIT ${targets?.length ?? 100}`;
 
   let reclaimedBlobs = 0;
   let blobDeleteFailures = 0;
-  for (const { content_sha256: sha } of orphanBlobs) {
-    try {
-      const removed = await db.begin(async tx => {
-        await lockWorkspaceSnapshotBlob(tx, sha);
-        const [blob] = await tx`DELETE FROM workspace_snapshot_blobs
-          WHERE content_sha256 = ${sha}
-            AND NOT EXISTS (SELECT 1 FROM canvas_workspace_snapshots WHERE content_sha256 = ${sha})
-          RETURNING blob_uri`;
-        if (!blob) return false;
-        const key = workspaceSnapshotBlobUri(sha);
-        if (blob.blob_uri !== key || !blobStore.delete) throw new Error("工作区快照内容无法安全删除");
-        // 删除失败时回滚索引，下一轮仍能定位并重试。
-        await blobStore.delete(key);
-        return true;
-      });
-      if (!removed) continue;
-      reclaimedBlobs += 1;
-      inc("deepsonar_workspace_snapshot_blobs_reclaimed_total", {});
-    } catch (error) {
-      blobDeleteFailures += 1;
-      warnSwallowedError("workspace-snapshots", "delete_blob", error, { sha });
+  if (!orphanBlobs.length || !blobStore.delete) return { reclaimedBlobs, blobDeleteFailures };
+  const session = await connect();
+  try {
+    for (const { content_sha256: sha } of orphanBlobs) {
+      try {
+        if (!await reclaimBlob(db, blobStore, session.query, sha)) continue;
+        reclaimedBlobs += 1;
+        inc("deepsonar_workspace_snapshot_blobs_reclaimed_total", {});
+      } catch (error) {
+        blobDeleteFailures += 1;
+        warnSwallowedError("workspace-snapshots", "delete_blob", error, { sha });
+      }
     }
+  } finally {
+    await session.close();
   }
 
   return { reclaimedBlobs, blobDeleteFailures };
