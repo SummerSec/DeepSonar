@@ -25,6 +25,12 @@ export const OrthogonalEdge = memo(function OrthogonalEdge({
   markerEnd,
   style,
   interactionWidth,
+  label,
+  labelStyle,
+  labelShowBg,
+  labelBgStyle,
+  labelBgPadding,
+  labelBgBorderRadius,
 }: EdgeProps<Edge<OrthogonalEdgeData>>) {
   const source = { x: sourceX, y: sourceY };
   const target = { x: targetX, y: targetY };
@@ -43,6 +49,12 @@ export const OrthogonalEdge = memo(function OrthogonalEdge({
         path={path}
         labelX={mid.x}
         labelY={mid.y}
+        label={label}
+        labelStyle={labelStyle}
+        labelShowBg={labelShowBg}
+        labelBgStyle={labelBgStyle}
+        labelBgPadding={labelBgPadding}
+        labelBgBorderRadius={labelBgBorderRadius}
         markerEnd={markerEnd}
         style={{ ...style, opacity: 1 }}
         interactionWidth={interactionWidth}
