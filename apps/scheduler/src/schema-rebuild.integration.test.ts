@@ -249,6 +249,37 @@ if (testDatabaseUrl) {
 }
 
 if (testDatabaseUrl) {
+  test("#2049 从 v122 重建时保留扫描历史，不给旧实例补发租约", async () => {
+    const adminUrl = new URL(testDatabaseUrl); adminUrl.pathname = "/postgres";
+    const admin = postgres(adminUrl.toString(), { max: 1 });
+    const target = await createDatabase(admin);
+    const db = postgres(target.url, { max: 2, onnotice: () => {} });
+    try {
+      await withReserved(db, (conn) => runMigrations(conn));
+      await db`ALTER TABLE runtime_image_scans DROP COLUMN lease_token, DROP COLUMN heartbeat_at, DROP COLUMN lease_expires_at`;
+      await db`UPDATE schema_meta SET version = 122 WHERE id = 'global'`;
+      const [image] = await db`INSERT INTO runtime_images (image_key, name, publisher) VALUES ('old-scan', '旧扫描', 'local') RETURNING id`;
+      const [version] = await db`INSERT INTO runtime_image_versions (runtime_image_id, version) VALUES (${image.id}, '1') RETURNING id`;
+      const [scan] = await db`INSERT INTO runtime_image_scans (runtime_image_version_id, status, worker_id, result_json)
+        VALUES (${version.id}, 'succeeded', 'old', '{"contract":"passed"}') RETURNING id`;
+      const result = await rebuildSchemaOnReservedSession(
+        () => db.reserve() as unknown as Promise<MigrationConnection & { release: () => void | Promise<void> }>,
+        { mode: "apply", dump: false, terminateScheduler: false },
+      );
+      assert.equal(result.applied, true);
+      assert.equal(result.plan.currentVersion, 122);
+      assert.equal(result.plan.targetVersion, SCHEMA_VERSION);
+      const [stored] = await db`SELECT status, worker_id, result_json, lease_token, heartbeat_at, lease_expires_at
+        FROM runtime_image_scans WHERE id = ${scan.id}`;
+      assert.deepEqual({ ...stored }, { status: "succeeded", worker_id: "old", result_json: { contract: "passed" },
+        lease_token: null, heartbeat_at: null, lease_expires_at: null });
+    } finally {
+      await db.end();
+      await admin.unsafe(`DROP DATABASE IF EXISTS "${target.name}"`);
+      await admin.end();
+    }
+  });
+
   test("#752 current-layout fixture marked v60 preserves identity provenance on rebuild", async () => {
     const adminUrl = new URL(testDatabaseUrl); adminUrl.pathname = "/postgres";
     const admin = postgres(adminUrl.toString(), { max: 1 });
