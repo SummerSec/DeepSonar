@@ -1138,7 +1138,9 @@ export function createSqlJobLifecycleApplication(
             )
             UPDATE jobs SET status = 'failed', finished_at = now(),
                             lease_expires_at = NULL, heartbeat_at = NULL,
-                            error = COALESCE(error, '') || '产出停滞（Reaper 判定）'
+                            error = COALESCE(NULLIF(error, ''), '')
+                              || CASE WHEN COALESCE(NULLIF(error, ''), '') = '' THEN '' ELSE E'\n' END
+                              || '产出停滞（Reaper 判定）'
             FROM due
             WHERE jobs.id = due.due_id
               AND jobs.status = 'running'
@@ -1161,7 +1163,9 @@ export function createSqlJobLifecycleApplication(
               )
               UPDATE jobs SET status = 'failed', finished_at = now(),
                               lease_expires_at = NULL, heartbeat_at = NULL,
-                              error = COALESCE(error, '') || '产出停滞（Reaper 判定）'
+                              error = COALESCE(NULLIF(error, ''), '')
+                                || CASE WHEN COALESCE(NULLIF(error, ''), '') = '' THEN '' ELSE E'\n' END
+                                || '产出停滞（Reaper 判定）'
               FROM due
               WHERE jobs.id = due.due_id
                 AND jobs.status = 'running'
