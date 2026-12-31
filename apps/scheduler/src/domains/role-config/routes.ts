@@ -104,10 +104,17 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
     configId: string;
     dropped_fields: Array<{ field: string; reason: string }>;
     before_allow_model_catalog_passthrough: boolean;
-  }> {
+  } | { statusCode: 409; error: string; error_code: "ROLE_CONFIG_VERSION_CONFLICT" }> {
     const [existing] = projectId
-      ? await tx`SELECT id, version, allow_model_catalog_passthrough, instructions_mode, instructions_markdown, acknowledged_builtin_sha256, acknowledged_builtin_markdown FROM role_configs WHERE role_id = ${roleId} AND project_id = ${projectId}`
-      : await tx`SELECT id, version, allow_model_catalog_passthrough, instructions_mode, instructions_markdown, acknowledged_builtin_sha256, acknowledged_builtin_markdown FROM role_configs WHERE role_id = ${roleId} AND project_id IS NULL`;
+      ? await tx`SELECT id, version, allow_model_catalog_passthrough, instructions_mode, instructions_markdown, acknowledged_builtin_sha256, acknowledged_builtin_markdown FROM role_configs WHERE role_id = ${roleId} AND project_id = ${projectId} FOR UPDATE`
+      : await tx`SELECT id, version, allow_model_catalog_passthrough, instructions_mode, instructions_markdown, acknowledged_builtin_sha256, acknowledged_builtin_markdown FROM role_configs WHERE role_id = ${roleId} AND project_id IS NULL FOR UPDATE`;
+    if (body.expected_version !== undefined && existing?.version !== body.expected_version) {
+      return {
+        statusCode: 409,
+        error: "角色配置已变更，请核对最新配置后再保存。",
+        error_code: "ROLE_CONFIG_VERSION_CONFLICT",
+      };
+    }
     const dropped_fields: Array<{ field: string; reason: string }> = [];
     const persistModel = projectId ? null : body.model ?? null;
     // #697: RoleConfig 不再写入/授权 allow_model_catalog_passthrough（仅平台 env + 管理员项目设置）

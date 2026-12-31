@@ -353,6 +353,8 @@ CLI 的 `project-settings update` 只封装 `--rules` 和 `--finding-protocol`�
 
 ### RoleConfig（角色 → agent 配置；声明式全量替换）
 
+全局和项目 PUT 更新已有配置时，可传 `expected_version`（所读配置的 `version`）。版本变化或记录已删除时返回 `409 ROLE_CONFIG_VERSION_CONFLICT`，重新读取并核对改动后再提交。新建项目覆盖不传全局版本。
+
 全局 PUT 示例（字段以严格的 [RoleConfigPutBody](../../../apps/scheduler/src/role-config-schema.ts) 为准；不是重置现有配置的建议）：
 
 ```json

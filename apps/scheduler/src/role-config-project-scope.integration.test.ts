@@ -225,8 +225,17 @@ if (!testDatabaseUrl) {
       const [legacyAfterClear] = await sql`
         SELECT runtime_image_key FROM role_configs WHERE id = ${ownRoleConfigId}`;
       assert.equal(legacyAfterClear.runtime_image_key, null);
-const ownDelete = await inject("DELETE", `/projects/${ownProjectId}/role-configs/${roleId}`);
+      const projectUpdate = await inject("PUT", `/projects/${ownProjectId}/role-configs/${roleId}`, {
+        expected_version: ownPutView.version, instructions_markdown: "项目更新",
+      });
+      assert.equal(projectUpdate.statusCode, 200, projectUpdate.payload);
+      const ownDelete = await inject("DELETE", `/projects/${ownProjectId}/role-configs/${roleId}`);
       assert.equal(ownDelete.statusCode, 200, ownDelete.payload);
+      const staleProjectPut = await inject("PUT", `/projects/${ownProjectId}/role-configs/${roleId}`, {
+        expected_version: JSON.parse(projectUpdate.payload).version,
+      });
+      assert.equal(staleProjectPut.statusCode, 409, staleProjectPut.payload);
+      assert.equal(JSON.parse(staleProjectPut.payload).error_code, "ROLE_CONFIG_VERSION_CONFLICT");
       const [ownAfterDelete] = await sql`SELECT id FROM role_configs WHERE id = ${ownRoleConfigId}`;
       assert.equal(ownAfterDelete, undefined);
       const ownCredentialStillThere = await sql`SELECT id FROM credentials WHERE id IN (${ownCredentialId}, ${otherCredentialId})`;
@@ -323,21 +332,34 @@ const ownDelete = await inject("DELETE", `/projects/${ownProjectId}/role-configs
       assert.equal(ackView.has_builtin_update, false);
       assert.equal(ackView.instructions_markdown, "再次编辑附加段落");
 
+      const stalePut = await inject("PUT", `/role-configs/global/${builtinRoleId}`, {
+        expected_version: staleView.version, instructions_markdown: "过时版本不得写入",
+      }, adminHeaders);
+      assert.equal(stalePut.statusCode, 409, stalePut.payload);
+      assert.equal(JSON.parse(stalePut.payload).error_code, "ROLE_CONFIG_VERSION_CONFLICT");
+      const saveAfterAck = await inject("PUT", `/role-configs/global/${builtinRoleId}`, {
+        expected_version: ackView.version, agent_cli: "pi", instructions_markdown: "知悉后保存的指令",
+      }, adminHeaders);
+      assert.equal(saveAfterAck.statusCode, 200, saveAfterAck.payload);
+      const saved = JSON.parse(saveAfterAck.payload);
+      assert.equal(saved.version, ackView.version + 1);
+      assert.equal(saved.builtin_baseline_status, "current");
+
       // reset-instructions 必须绑定 expected_version；过时版本 409 拒绝且保留最新保存的用户正文
       const resetMissingBody = await inject("POST", `/role-configs/${builtinGlobalConfigId}/reset-instructions`, {}, adminHeaders);
       assert.equal(resetMissingBody.statusCode, 400, resetMissingBody.payload);
       assert.equal(JSON.parse(resetMissingBody.payload).error_code, "EXPECTED_VERSION_REQUIRED");
 
       const resetStaleVersion = await inject("POST", `/role-configs/${builtinGlobalConfigId}/reset-instructions`, {
-        expected_version: ackView.version - 1,
+        expected_version: ackView.version,
       }, adminHeaders);
       assert.equal(resetStaleVersion.statusCode, 409, resetStaleVersion.payload);
       assert.equal(JSON.parse(resetStaleVersion.payload).error_code, "ROLE_CONFIG_VERSION_CONFLICT");
       const [preservedAfterConflict] = await sql`SELECT instructions_markdown FROM role_configs WHERE id = ${builtinGlobalConfigId}`;
-      assert.equal(preservedAfterConflict.instructions_markdown, "再次编辑附加段落");
+      assert.equal(preservedAfterConflict.instructions_markdown, "知悉后保存的指令");
 
       const resetResp = await inject("POST", `/role-configs/${builtinGlobalConfigId}/reset-instructions`, {
-        expected_version: ackView.version,
+        expected_version: saved.version,
       }, adminHeaders);
       assert.equal(resetResp.statusCode, 200, resetResp.payload);
       const resetView = JSON.parse(resetResp.payload);
@@ -345,6 +367,15 @@ const ownDelete = await inject("DELETE", `/projects/${ownProjectId}/role-configs
       assert.equal(resetView.instructions_markdown, null);
       assert.equal(resetView.has_builtin_update, false);
       assert.equal(resetView.agent_cli, "pi", "reset-instructions must preserve non-instruction fields");
+      const saveAfterReset = await inject("PUT", `/role-configs/global/${builtinRoleId}`, {
+        expected_version: resetView.version, agent_cli: "pi", model: "model-test", context_window_tokens: 8192,
+      }, adminHeaders);
+      assert.equal(saveAfterReset.statusCode, 200, saveAfterReset.payload);
+      const [persisted] = await sql`SELECT version, model, context_window_tokens, instructions_markdown FROM role_configs WHERE id = ${builtinGlobalConfigId}`;
+      assert.equal(persisted.version, resetView.version + 1);
+      assert.equal(persisted.model, "model-test");
+      assert.equal(persisted.context_window_tokens, 8192);
+      assert.equal(persisted.instructions_markdown, null);
 
       const createdRole = await inject("POST", "/agent-roles", {
         name: `unscoped_${roleId.replaceAll("-", "").slice(0, 20)}`,

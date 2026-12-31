@@ -240,10 +240,13 @@ test("runtime registry channel OpenAPI is strict and project-scope aware", () =>
   );
 });
 
-test("RoleConfigInput no longer accepts credentials or pi_extensions (#690)", () => {
+test("RoleConfigInput 支持按版本更新，不接受凭据或扩展绑定（#690 / #2041）", () => {
   const document = buildOpenApiDocument();
   const schemas = (document.components as Record<string, unknown>).schemas as Record<string, Record<string, any>>;
   const props = schemas.RoleConfigInput?.properties ?? {};
+  assert.equal(props.expected_version.type, "integer");
+  assert.equal(props.expected_version.minimum, 1);
+  assert.match(props.expected_version.description, /409 ROLE_CONFIG_VERSION_CONFLICT/);
   assert.equal(props.credentials, undefined);
   assert.equal(props.pi_extensions, undefined);
   assert.equal((document.paths as Record<string, unknown>)["/credentials/batch-bind"], undefined);
