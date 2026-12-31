@@ -49,10 +49,15 @@ function stripTrailingColon(text: string): string {
 
 function firstEmbeddedJsonObject(text: string): { start: number; value: unknown } | undefined {
   const limit = Math.min(text.length, MAX_SCAN);
-  const start = text.slice(0, limit).indexOf("{");
-  if (start < 0) return undefined;
-  const value = parseJsonObjectAt(text, start, limit);
-  return value === undefined ? undefined : { start, value };
+  let cursor = 0;
+  while (cursor < limit) {
+    const start = text.indexOf("{", cursor);
+    if (start < 0 || start >= limit) return undefined;
+    const value = parseJsonObjectAt(text, start, limit);
+    if (value !== undefined) return { start, value };
+    cursor = start + 1;
+  }
+  return undefined;
 }
 
 function parseJsonObjectAt(text: string, start: number, limit: number): unknown | undefined {
