@@ -1359,7 +1359,24 @@ const OPS: Op[] = [
       "409": { description: "资产已隔离或已归档", content: { "application/json": { schema: ErrorSchema } } },
     },
   },
-  { method: "post", path: "/shared-assets/{id}/restore", summary: "恢复已归档的共享资产至活跃目录（记录 restored_at 重新计算保留期，拒绝隔离资产或同路径冲突）", scope: "assets:write", tags: ["Shared Assets"] },
+  {
+    method: "post", path: "/shared-assets/{id}/restore", summary: "恢复归档资产，拒绝与活跃文件同名或互为父子路径的键",
+    scope: "assets:write", tags: ["Shared Assets"],
+    description: "平台资产另需管理员权限。恢复成功时记录 restored_at，重新计算保留期。",
+    responses: {
+      "409": {
+        description: "资产已隔离、未归档或路径冲突。父子路径冲突时，仅对同时具有 assets:read 的调用者返回冲突键和方向。",
+        content: { "application/json": { schema: {
+          type: "object", required: ["error"],
+          properties: {
+            error: { type: "string", enum: ["asset_quarantined", "asset_not_archived_conflict", "asset_restore_key_conflict"] },
+            conflict_key: { type: "string", description: "同一作用域内冲突的活跃逻辑键" },
+            conflict_direction: { type: "string", enum: ["ancestor", "descendant"], description: "活跃逻辑键是待恢复键的父路径或子路径" },
+          },
+        } } },
+      },
+    },
+  },
   { method: "patch", path: "/shared-assets/{id}/review-hold", summary: "保留或解除项目资产的人工审核保护，保护期间禁止永久删除", scope: "assets:write", tags: ["Shared Assets"], body: { type: "object", additionalProperties: false, required: ["review_hold"], properties: { review_hold: { type: "boolean" } } } },
   { method: "get", path: "/shared-assets/{id}/content", summary: "下载活跃资产当前版本，校验完整文件后返回", scope: "assets:read", tags: ["Shared Assets"], responses: AssetContentResponses },
   { method: "get", path: "/shared-assets/{id}/preview", summary: "预览活跃资产当前版本，校验完整文件后截断文本（上限 128 KiB）", scope: "assets:read", tags: ["Shared Assets"], responses: AssetReadErrors },
