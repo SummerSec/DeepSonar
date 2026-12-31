@@ -225,6 +225,12 @@ export function SkillObservabilityPanel({
   );
   const detailsReady = detailsAlreadyLoaded || detailsData !== null;
 
+  useEffect(() => {
+    if (detailsOpen && data && !detailsAlreadyLoaded && !detailsData && !detailsLoading && !detailsError) {
+      void loadDetails();
+    }
+  }, [detailsOpen, data, detailsAlreadyLoaded, detailsData, detailsLoading, detailsError, loadDetails]);
+
   const handleToggleDetails = useCallback(() => {
     setDetailsOpen((prev) => {
       const next = !prev;
