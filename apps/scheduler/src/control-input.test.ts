@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildRepairFeedback } from "@deepsonar/shared-types";
+import { HubDecisionPayload, RepairFeedback, buildRepairFeedback } from "@deepsonar/shared-types";
 import { UnsupportedAgentRuntimeProfileError } from "./agent-runtime-profile.js";
+import { controlSchemaRejection } from "./domains/platform-api/repair.js";
 import { ProviderCredentialResolveError } from "./domains/provider-adapter/resolve-credential.js";
 import {
   CHROME_RUNTIME_IMAGE_KEYS,
@@ -247,6 +248,59 @@ test("#1996 classifyHubSnapshotControlError maps ChromeRuntimeEgressRequiredErro
       intentPathPrefix: "intents.0",
       allowedImageKeys: mixedKeys,
     }),
+    null,
+  );
+});
+
+test("#2065 HubIntentPayload fail-closed 拒绝旧 language_server_capability_id 并输出可修正 RepairFeedback", () => {
+  const rootId = "8b82371b-8e33-447f-98f9-013208f714c5";
+  const baseIntent = {
+    from: [rootId],
+    role: "audit",
+    description: "审计 C++ 编译单元并核验关键路径",
+    prompt: "p".repeat(40),
+  };
+  const legacyPayload = {
+    intents: [{
+      ...baseIntent,
+      language_server_capability_id: "language-server.clangd",
+    }],
+  };
+
+  // 1) 拒绝：严格契约拦截已删除字段
+  const rejected = HubDecisionPayload.safeParse(legacyPayload);
+  assert.equal(rejected.success, false);
+  if (rejected.success) return;
+  assert.equal(rejected.error.issues[0]?.code, "unrecognized_keys");
+
+  // 2) 反馈：控制面返回可修正 RepairFeedback，不泄露未信字段值
+  const rejection = controlSchemaRejection({
+    operation: "submit_hub_decision",
+    code: "invalid_payload",
+    issues: rejected.error.issues,
+    rawInput: legacyPayload,
+    idempotencyKey: "00000000-0000-4000-8000-000000002065",
+  });
+  assert.equal(rejection.accepted, false);
+  assert.equal(rejection.error_code, "invalid_payload");
+  assert.equal(rejection.retryable, true);
+  assert.equal(rejection.path, "intents.0");
+  assert.equal(RepairFeedback.safeParse(rejection.repair).success, true);
+  assert.equal(rejection.repair.category, "model_correctable");
+  assert.deepEqual(rejection.repair.expected, { kind: "unknown_field" });
+  assert.match(rejection.repair.message, /不允许未知字段/);
+  assert.equal(JSON.stringify(rejection).includes("language-server.clangd"), false);
+
+  // 3) 修正 -> 接受：移除失效字段后通过严格契约
+  const repaired = HubDecisionPayload.safeParse({ intents: [baseIntent] });
+  assert.equal(repaired.success, true);
+
+  // 已移除的 snapshot 旧文案分支不再映射为 4xx 控制面输入错误
+  assert.equal(
+    classifyHubSnapshotControlError(
+      new SnapshotUnresolvableError(new Error("language server capability unavailable (missing: clangd): not found")),
+      { intentPathPrefix: "intents.0" },
+    ),
     null,
   );
 });
