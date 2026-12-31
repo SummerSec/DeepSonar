@@ -101,7 +101,7 @@ raise SystemExit(check())`;
 // capability and SQLite PRAGMA integrity_check before touching any live file, then moves entries
 // on the same filesystem. If cutover fails and any reverse-move fails, keeps .deepsonar-restore-prev-*
 // intact so original bytes stay recoverable and subsequent attempts fail closed. Never leaks secrets.
-export const STAGED_RESTORE_PY = `import json, os, secrets, shutil, sqlite3, sys, tarfile, urllib.parse
+export const STAGED_RESTORE_PY = `import gzip, json, os, secrets, shutil, sqlite3, sys, tarfile, urllib.parse
 STAGE_PREFIX = ".deepsonar-restore-stage-"
 PREV_PREFIX = ".deepsonar-restore-prev-"
 SQLITE_MAGIC = b"SQLite format 3\\x00"
@@ -181,7 +181,7 @@ def restore():
         os.mkdir(stage_dir, 0o700)
         stage_real = os.path.realpath(stage_dir)
         member_count = 0
-        with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tar:
+        with gzip.GzipFile(fileobj=sys.stdin.buffer, mode="rb") as archive, tarfile.open(fileobj=archive, mode="r|") as tar:
             for member in tar:
                 raw_name = member.name
                 if raw_name.startswith("/") or "\\\\" in raw_name:
@@ -217,6 +217,9 @@ def restore():
                     member_count += 1
                 else:
                     raise ValueError("unsupported member type")
+            # tar 在结束块就能返回。继续读到 gzip 末尾，校验长度和校验和后再切换目录。
+            while archive.read(64 * 1024):
+                pass
         if member_count == 0:
             raise ValueError("empty archive")
         fsync_dir(stage_real)

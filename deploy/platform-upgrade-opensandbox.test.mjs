@@ -863,6 +863,14 @@ with tarfile.open(os.path.join(work, "symlink.tar.gz"), "w:gz") as tar:
     timeout: 15_000,
   });
 
+  // 即使所有 tar 成员完整，缺少 gzip 校验尾也必须在切换数据卷前停止。
+  const noTrailer = join(workDir, 'missing-trailer.tar.gz');
+  await writeFile(noTrailer, readFileSync(join(workDir, 'valid.tar.gz')).subarray(0, -8));
+  const incomplete = runStageRestore(noTrailer);
+  assert.equal(incomplete.status, 1);
+  assert.equal(incomplete.stdout.trim(), 'OPENSANDBOX_RESTORE_STAGE_FAILED');
+  assert.equal(createHash('sha256').update(await readFile(join(liveDir, 'opensandbox.db'))).digest('hex'), liveHashBefore);
+
   // 1. Mid-extraction truncated stream fails and leaves live volume byte-for-byte unchanged with zero staging dirs left.
   const truncRes = runStageRestore(join(workDir, 'truncated.tar.gz'));
   assert.equal(truncRes.status, 1);
