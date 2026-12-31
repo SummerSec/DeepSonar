@@ -13,6 +13,7 @@ import {
 import {
   extractModelsFromSettings,
   extractReasoningFromSettings,
+  splitPiModelRef,
   type InferenceWireProtocol,
 } from "../../provider-settings.js";
 
@@ -80,6 +81,8 @@ export function resolveCredentialSelectableModels(input: {
   publicMetadata?: unknown;
   settingsConfig?: unknown;
   modelCatalog?: unknown;
+  /** 仅原生配置中的 Pi 引用带路由前缀，元数据和目录中的斜杠属于上游模型名。 */
+  modelFormat?: "configured" | "upstream";
 }): string[] {
   const meta = asRecord(input.publicMetadata);
   const mode = typeof meta.model_selection_mode === "string" ? meta.model_selection_mode.trim() : "";
@@ -105,7 +108,7 @@ export function resolveCredentialSelectableModels(input: {
     return out;
   }
   if (settingsModels.length > 0) {
-    for (const id of settingsModels) pushUnique(out, id);
+    for (const id of settingsModels) pushUnique(out, input.modelFormat === "upstream" ? splitPiModelRef(id).modelId : id);
     return out;
   }
   pushUnique(out, defaultModel);

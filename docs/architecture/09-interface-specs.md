@@ -92,6 +92,8 @@ RoleConfig 提示词层（#1888）支持 `instructions_mode`（`append` / `repla
 
 ### 凭据容量与健康反馈（#1078）
 
+**连接测试（#491、#2038）**：`POST /credentials/:id/test` 对 `anthropic` 和 `openai` 按 [Job 选模规则](../../apps/scheduler/src/domains/provider-adapter/unified-gateway.ts)取首个可用模型。显式选模模式下先取 `default_model`，再取 `enabled_models`，仅 `all_discovered` 补充目录；未指定模式时原生配置中的模型优先。原生协议声明优先，否则按 Provider、`wire_protocol` 和绑定的 CLI 选择协议。未绑定的 OpenAI 凭据默认用 Responses。推理成功即通过，推理返回 401 才判认证失败。目录返回 401、403、404、405 不判认证失败。`gateway` 仍按 [ADR-0028](adr/0028-unified-gateway-provider-model.md) 检查 `/api/hello` 和 `/v1/models`。
+
 readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_credential_all_at_capacity`（RepairFeedback `transient_retryable`，下一步 `wait_for_provider_capacity`，预检示 `CREDENTIAL_AT_CAPACITY` 警告）。临时健康排除后全部不可用或冻结账号不健康返回 `provider_credential_health_unavailable`（预检示 `CREDENTIAL_HEALTH_UNAVAILABLE`，下一步检查连接）；显式授权引用失效整次返回 stale 错误。Job 创建内部允许保存容量等待决定并保持 `pending`，领取按固定间隔重读，无最大排队时长或超时取消策略。
 
 新快照可选 `credential_selection` 记录版本、观测时刻、选择理由与候选三层容量，`capacity_wait` 仅在创建期容量阻挡时出现，不含等待 deadline 或执行 timeout 预算。字段语义与跨 Provider 未交付边界见[运行时视图](06-runtime-view.md#凭据与-cli-解析757)，历史快照保持冻结。
