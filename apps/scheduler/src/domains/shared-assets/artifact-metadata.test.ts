@@ -44,10 +44,9 @@ function makeAsset(overrides: Partial<SharedAssetSelection> = {}): SharedAssetSe
     artifact_role: "harness",
     domain_tags: ["web"],
     classification: {
-      domains: [],
       kinds: [],
       platforms: [],
-      suggestions: { domains: [], kinds: [], platforms: [] },
+      source: "auto",
       revision: 0,
     },
     classification_revision: 0,
@@ -136,10 +135,9 @@ test("buildCompactSnapshotSharedAssets 仅保留显式/初始交付项并准确�
     selection_basis: ["explicit_user_input"],
     blob_uri: "blobs/should-strip",
     classification: {
-      domains: ["web"],
       kinds: ["source"],
       platforms: [],
-      suggestions: { domains: [], kinds: [], platforms: [] },
+      source: "auto",
       revision: 1,
     },
   });
@@ -151,10 +149,9 @@ test("buildCompactSnapshotSharedAssets 仅保留显式/初始交付项并准确�
     selection_reason: "scope_candidate",
     selection_basis: ["scope_candidate"],
     classification: {
-      domains: [],
       kinds: [],
       platforms: [],
-      suggestions: { domains: [], kinds: [], platforms: [] },
+      source: "auto",
       revision: 0,
     },
   });
@@ -168,8 +165,6 @@ test("buildCompactSnapshotSharedAssets 仅保留显式/初始交付项并准确�
     total_count: 2,
     initial_delivery_count: 1,
     explicit_count: 1,
-    unclassified_count: 1,
-    unclassified_agent_count: 1,
   });
 });
 
@@ -207,8 +202,6 @@ test("精简快照消费者（prompt hint、hub reuse baseline）从 catalog_sum
       total_count: 5,
       initial_delivery_count: 0,
       explicit_count: 0,
-      unclassified_count: 2,
-      unclassified_agent_count: 1,
     },
     shared_assets_isolation_mode: "standard" as const,
     shared_assets_policy: {
@@ -239,8 +232,6 @@ test("精简快照消费者（prompt hint、hub reuse baseline）从 catalog_sum
     "33333333-3333-4333-8333-333333333333",
   );
   assert.equal(counts.sharedAssetCandidateCount, 5);
-  assert.equal(counts.unclassifiedSharedAssetCount, 2);
-  assert.equal(counts.unclassifiedAgentSharedAssetCount, 1);
 });
 
 test("transfer sanitize 保留外置引用与摘要并严格剥离 blob_uri/labels/classification", () => {
@@ -267,8 +258,6 @@ test("transfer sanitize 保留外置引用与摘要并严格剥离 blob_uri/labe
       total_count: 3,
       initial_delivery_count: 1,
       explicit_count: 1,
-      unclassified_count: 0,
-      unclassified_agent_count: 0,
       extra_field: 999,
     },
     shared_assets_catalog_resolution: "unavailable",
@@ -340,10 +329,9 @@ test("alignReportCandidatesInitialDelivery 将预算裁剪项降回 candidate", 
 
 test("queryJobSharedAssetsCatalog 拒绝非法 lifecycle/role、保持未过滤统计并规范化 tags 游标指纹", () => {
   const emptyClassification = {
-    domains: [],
     kinds: [],
     platforms: [],
-    suggestions: { domains: [], kinds: [], platforms: [] },
+    source: "auto" as const,
     revision: 0,
   };
   const a1 = makeAsset({
@@ -405,9 +393,6 @@ test("queryJobSharedAssetsCatalog 拒绝非法 lifecycle/role、保持未过滤�
   });
   assert.equal(page1.total, 2);
   assert.equal(page1.candidate_count, 3);
-  assert.equal(page1.unclassified_candidate_count, 3);
-  assert.equal(page1.unclassified_agent_candidate_count, 2);
-  assert.ok(page1.discovery_hint);
   assert.ok(page1.next_cursor);
 
   const page2 = queryJobSharedAssetsCatalog({

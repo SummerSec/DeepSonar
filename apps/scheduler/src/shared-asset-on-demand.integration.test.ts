@@ -172,10 +172,9 @@ test("ADR-0033 阶段 C：request_shared_asset 按需交付、幂等、RepairFee
       finding_id: findingId,
       origin: "human" as const,
       classification: {
-        domains: [],
         kinds: [],
         platforms: [],
-        suggestions: { domains: [], kinds: [], platforms: [] },
+        source: "auto" as const,
         revision: 0,
       },
       classification_revision: 0,

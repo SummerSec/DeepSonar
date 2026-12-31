@@ -65,7 +65,7 @@ test("报告只保留最终交付版明确引用的文件", { skip: !base && "�
   };
   const classify = (file: Awaited<ReturnType<typeof put>>) => updateSharedAsset({
     id: file.id, actor: "更正者", classification: { version_id: file.ref.version_id,
-      expected_classification_revision: 1, classification_changes: { domains: { add: ["mobile", "web"], remove: [] } } },
+      expected_classification_revision: 1, classification_override: { kinds: ["document"], platforms: ["android"] } },
   });
   const a = await put("甲.txt"), b = await put("乙.txt"), c = await put("丙.txt"), foreign = await put("甲.txt", other);
   // 阶段 C 报告仅纳入本画布显式关联来源：模拟审计作业在本画布已确认交付 a/b/c，且审计 Attempt 已正常收口避免阻塞 maybeDispatchReport(active_attempt)。

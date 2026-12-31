@@ -48,10 +48,9 @@ function makePhaseBSnapshot(overrides: Record<string, unknown> = {}) {
       version_created_at: "2026-12-20T10:00:00.000Z",
       mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/bin/payment.apk`,
       classification: {
-        domains: ["mobile"] as const,
         kinds: ["package"] as const,
         platforms: ["android"] as const,
-        suggestions: { domains: [] as const, kinds: [] as const, platforms: [] as const },
+        source: "auto" as const,
         revision: 3,
       },
       classification_revision: 3,
@@ -78,10 +77,9 @@ function makePhaseBSnapshot(overrides: Record<string, unknown> = {}) {
       version_created_at: "2026-12-21T08:00:00.000Z",
       mount_path: `${SHARED_ASSETS_READONLY_ROOT}/project/api/payment-openapi.yaml`,
       classification: {
-        domains: [] as const,
-        kinds: [] as const,
+        kinds: ["api"] as const,
         platforms: [] as const,
-        suggestions: { domains: ["mobile"] as const, kinds: ["api"] as const, platforms: ["android"] as const },
+        source: "auto" as const,
         revision: 1,
       },
       classification_revision: 1,
@@ -108,10 +106,9 @@ function makePhaseBSnapshot(overrides: Record<string, unknown> = {}) {
       version_created_at: "2026-12-19T08:00:00.000Z",
       mount_path: `${SHARED_ASSETS_READONLY_ROOT}/platform/guides/web-checklist.md`,
       classification: {
-        domains: ["web"] as const,
         kinds: ["document"] as const,
         platforms: ["linux"] as const,
-        suggestions: { domains: [] as const, kinds: [] as const, platforms: [] as const },
+        source: "auto" as const,
         revision: 2,
       },
       classification_revision: 2,
@@ -368,29 +365,16 @@ test("queryJobSharedAssetsCatalog enforces filters, prefer aliases, delivered-on
   assert.equal(v3Item?.delivered, false);
   assert.equal("read_path" in (v3Item as object), false);
 
-  // 3. 结构化筛选：exact 只命中已确认有效分类；match=suggested 可发现仅在建议层命中的未确认文件。
-  const exactMobile = queryJobSharedAssetsCatalog({ snapshot, rawInput: { domains: ["mobile"] } });
-  assert.deepEqual(exactMobile.assets.map((a) => a.version_id), [V1]);
-  assert.equal(exactMobile.counts.exact, 1);
-  assert.equal(exactMobile.counts.suggested, 1);
+  // 3. 单轨自动生效分类：kinds=api 直接命中 V2，无需 match=suggested 或 unclassified 参数。
+  const apiAssets = queryJobSharedAssetsCatalog({ snapshot, rawInput: { kinds: ["api"] } });
+  assert.deepEqual(apiAssets.assets.map((a) => a.version_id), [V2]);
+  assert.equal(apiAssets.counts.total, 1);
+  assert.equal("read_path" in (apiAssets.assets[0] as object), false);
 
-  const suggestedMobile = queryJobSharedAssetsCatalog({
-    snapshot,
-    rawInput: { domains: ["mobile"], match: "suggested" },
-  });
-  assert.deepEqual(suggestedMobile.assets.map((a) => a.version_id), [V2]);
-  assert.equal("read_path" in (suggestedMobile.assets[0] as object), false);
-
-  const unclassifiedPlatforms = queryJobSharedAssetsCatalog({
-    snapshot,
-    rawInput: { unclassified: ["platforms"] },
-  });
-  assert.deepEqual(unclassifiedPlatforms.assets.map((a) => a.version_id), [V2]);
-
-  // 4. prefer 中文别名（反例 06）：安卓/移动端偏好把 V1、V2 排在 Web 资料 V3 前面，并附可解释 reasons。
+  // 4. prefer 中文别名（反例 06）：安卓/接口偏好把 V1、V2 排在 Web 资料 V3 前面，并附可解释 reasons。
   const preferred = queryJobSharedAssetsCatalog({
     snapshot,
-    rawInput: { prefer: { platforms: ["安卓"], domains: ["移动端"], keywords: ["接口"] } },
+    rawInput: { prefer: { platforms: ["安卓"], keywords: ["接口"] } },
   });
   assert.deepEqual(preferred.assets.map((a) => a.version_id), [V1, V2, V3]);
   assert.ok(preferred.assets[0]!.reasons.includes("required_input"));
@@ -570,7 +554,7 @@ test("Phase B static wiring audit: all 20 job creation/rewrite paths route throu
   assert.match(read("dispatcher.ts"), /materializeReservedInitialAssets/);
 });
 
-test("#1790 未分类历史 Agent 资产：提示词与 list_shared_assets 返回摘要明确引导无过滤分页或关键词检索且隔离态零泄露", () => {
+test("#2015 历史 Agent 产出资产：多词 query 直接召回且隔离作业零泄露", () => {
   const base = makePhaseBSnapshot();
   const agentAssetA = {
     ...base.shared_assets[1]!,
@@ -580,10 +564,9 @@ test("#1790 未分类历史 Agent 资产：提示词与 list_shared_assets 返�
     origin: "agent" as const,
     summary: "project-a 网关接口鉴权与敏感信息测绘清单",
     classification: {
-      domains: [] as const,
       kinds: [] as const,
       platforms: [] as const,
-      suggestions: { domains: [] as const, kinds: [] as const, platforms: [] as const },
+      source: "auto" as const,
       revision: 0,
     },
     initial_delivery: false,
@@ -593,29 +576,17 @@ test("#1790 未分类历史 Agent 资产：提示词与 list_shared_assets 返�
     shared_assets: [base.shared_assets[0]!, base.shared_assets[1]!, agentAssetA],
   });
 
-  // 1. Executor promptSuffix 指出未分类历史 Agent 资产数量并引导无过滤分页/多词 query，不泄露文件名
+  // 1. Executor promptSuffix 提示候选总数并引导无过滤分页/多词 query，不泄露文件名
   const artifacts = buildSharedAssetsRuntimeArtifacts(
     snapshotWithAgentAssets,
     ["list_shared_assets", "request_shared_asset"],
   );
   assert.ok(artifacts.promptSuffix);
-  assert.match(artifacts.promptSuffix!, /其中 2 个候选暂无结构化分类，含 1 个历史 Agent 产出资产/);
-  assert.match(artifacts.promptSuffix!, /list_shared_assets\(\{\}\)/);
-  assert.match(artifacts.promptSuffix!, /切勿先用 domains\/kinds\/platforms 精确过滤/);
+  assert.match(artifacts.promptSuffix!, /先调用 list_shared_assets 查阅目录/);
+  assert.match(artifacts.promptSuffix!, /复用热度软排序/);
   assert.equal(artifacts.promptSuffix!.includes("gateway-routes.json"), false);
 
-  // 2. 精确 facet 过滤筛出 0 条时，返回摘要明确提示未分类候选计数与补救建议
-  const emptyExact = queryJobSharedAssetsCatalog({
-    snapshot: snapshotWithAgentAssets,
-    rawInput: { domains: ["web"] },
-  });
-  assert.equal(emptyExact.total, 0);
-  assert.equal(emptyExact.unclassified_candidate_count, 2);
-  assert.equal(emptyExact.unclassified_agent_candidate_count, 1);
-  assert.match(emptyExact.discovery_hint ?? "", /命中 0 条/);
-  assert.match(emptyExact.discovery_hint ?? "", /list_shared_assets\(\{\}\)/);
-
-  // 3. 多词 query 召回未分类历史 Agent 资产且支持游标翻页
+  // 2. 多词 query 召回历史 Agent 资产且支持游标翻页
   const multiHit = queryJobSharedAssetsCatalog({
     snapshot: snapshotWithAgentAssets,
     rawInput: { query: "project-a 网关 敏感信息", limit: 1 },
@@ -624,12 +595,11 @@ test("#1790 未分类历史 Agent 资产：提示词与 list_shared_assets 返�
   assert.equal(multiHit.assets[0]?.version_id, V4);
   assert.equal(multiHit.next_cursor, null);
 
-  // 4. 隔离作业绝不泄露未分类资产计数或 discovery_hint
+  // 3. 隔离作业绝不泄露候选资产
   const isolated = queryJobSharedAssetsCatalog({
     snapshot: emptyIsolatedSharedAssetsSnapshot("knowledge_isolated"),
     rawInput: {},
   });
-  assert.equal(isolated.unclassified_candidate_count, 0);
-  assert.equal(isolated.unclassified_agent_candidate_count, 0);
-  assert.equal(isolated.discovery_hint, undefined);
+  assert.equal(isolated.total, 0);
+  assert.equal(isolated.candidate_count, 0);
 });

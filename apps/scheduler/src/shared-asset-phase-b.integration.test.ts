@@ -92,10 +92,9 @@ test(
       classification: {
         version_id: String(apkV1.version_id),
         expected_classification_revision: 1,
-        classification_changes: {
-          domains: { add: ["mobile"], remove: [] },
-          kinds: { add: ["package"], remove: [] },
-          platforms: { add: ["android"], remove: [] },
+        classification_override: {
+          kinds: ["package"],
+          platforms: ["android"],
         },
       },
     });
@@ -126,10 +125,9 @@ test(
       classification: {
         version_id: String(platformDoc.version_id),
         expected_classification_revision: 1,
-        classification_changes: {
-          domains: { add: ["web"], remove: [] },
-          kinds: { add: ["document"], remove: [] },
-          platforms: { add: ["linux"], remove: [] },
+        classification_override: {
+          kinds: ["document"],
+          platforms: ["linux"],
         },
       },
     });
@@ -541,7 +539,7 @@ test(
         projectId,
         findingIds: [],
         snapshot: snapshot as never,
-        rawInput: { prefer: { domains: ["移动端"], kinds: ["接口定义"] } },
+        rawInput: { prefer: { kinds: ["接口定义"] } },
       });
       assert.equal(initialList.total, 3);
       assert.equal(initialList.counts.delivered, 1);

@@ -449,7 +449,7 @@ test("FindingDetailPanel 默认交互证据链无死按钮、支持引用跳转�
     result_revision: "a".repeat(64),
     limit: 50,
     offset: 0,
-    counts: { exact: 0, suggested: 0, pending: 0, domains: {}, kinds: {}, platforms: {} },
+    counts: { total: 0, kinds: {}, platforms: {}, roles: {}, domain_tags: {} },
   });
   api.findingReports = async () => [];
 

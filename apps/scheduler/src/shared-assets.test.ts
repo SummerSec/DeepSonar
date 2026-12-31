@@ -113,13 +113,9 @@ test("shared asset catalog queries are explicitly paginated and accept bounded f
   assert.deepEqual(
     ListSharedAssetsPayload.parse({
       scope: "project",
-      domains: ["mobile", "web"],
       kinds: ["package", "api"],
       platforms: ["android", "ios"],
-      unclassified: ["platforms"],
-      match: "suggested",
       prefer: {
-        domains: ["移动端"],
         kinds: ["安装包"],
         platforms: ["安卓"],
         keywords: ["支付", "apk"],
@@ -132,13 +128,9 @@ test("shared asset catalog queries are explicitly paginated and accept bounded f
     }),
     {
       scope: "project",
-      domains: ["mobile", "web"],
       kinds: ["package", "api"],
       platforms: ["android", "ios"],
-      unclassified: ["platforms"],
-      match: "suggested",
       prefer: {
-        domains: ["移动端"],
         kinds: ["安装包"],
         platforms: ["安卓"],
         keywords: ["支付", "apk"],
@@ -150,8 +142,10 @@ test("shared asset catalog queries are explicitly paginated and accept bounded f
       offset: 0,
     },
   );
-  assert.throws(() => ListSharedAssetsPayload.parse({ domains: ["unknown_domain"] }));
-  assert.throws(() => ListSharedAssetsPayload.parse({ match: "fuzzy" }));
+  assert.throws(() => ListSharedAssetsPayload.parse({ kinds: ["unknown_kind"] }));
+  assert.throws(() => ListSharedAssetsPayload.parse({ domains: ["web"] }));
+  assert.throws(() => ListSharedAssetsPayload.parse({ unclassified: ["platforms"] }));
+  assert.throws(() => ListSharedAssetsPayload.parse({ match: "suggested" }));
   assert.throws(() => ListSharedAssetsPayload.parse({ prefer: { extra: true } }));
   assert.throws(() => ListSharedAssetsPayload.parse({ project_id: "123e4567-e89b-12d3-a456-426614174000" }));
   assert.throws(() => ListSharedAssetsPayload.parse({ limit: 101 }));
