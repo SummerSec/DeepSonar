@@ -61,9 +61,11 @@ if (!testDatabaseUrl) {
     await admin`CREATE DATABASE ${admin(database)}`;
     await migrate();
 
-    const { ensureCanvasForTask } = await import("./core.js");
+    const { ensureCanvasForTask, resolveAgentSnapshotForJob } = await import("./core.js");
     const { registerProductionDeterministicVerifyExecutor } = await import("./deterministic-verify-executor.js");
     const { setManagedDeterministicExecutor } = await import("./verify-deterministic.js");
+    const { createSqlJobLifecycleApplication } = await import("./domains/job-lifecycle/index.js");
+    const { requestAttemptCancel, interruptProvision } = await import("./domains/job-attempt/index.js");
     const { dispatchOnce, drainInFlight } = await import("./dispatcher.js");
     const { runner } = await import("./runtime.js");
     const { config } = await import("./config.js");
@@ -76,6 +78,7 @@ if (!testDatabaseUrl) {
       spec?: Partial<DeterministicPocSpec>;
       invalidAuthorization?: boolean;
       allowEgress?: boolean;
+      continuation?: boolean;
     } = {}) {
       const projectId = randomUUID();
       const originJobId = randomUUID();
@@ -180,6 +183,11 @@ if (!testDatabaseUrl) {
         sandbox_limits: limits,
       };
 
+      // 续做预检会重算当前身份，使用真实的角色、适配器与镜像快照。
+      if (options.continuation) {
+        const resolved = await resolveAgentSnapshotForJob(sql, projectId, "verify_finding", [findingId]);
+        Object.assign(snapshot, resolved, { task_contract: snapshot.task_contract });
+      }
       await sql`
         INSERT INTO jobs (id, project_id, canvas_id, finding_id, type, status, payload_json, agent_snapshot_json)
         VALUES (
@@ -333,7 +341,7 @@ if (!testDatabaseUrl) {
         assert.equal(destroy.mock.callCount(), beforeProvision ? 0 : 1);
 
         const attempts = await sql`
-          SELECT id, attempt_no, status, phase, outcome_json FROM job_attempts
+          SELECT id, attempt_no, status, phase, outcome_json, snapshot_identity_json, resource_labels_json FROM job_attempts
           WHERE job_id = ${verifyJobId} ORDER BY attempt_no`;
         assert.deepEqual(attempts.map(a => [a.attempt_no, a.status, a.phase]), beforeProvision
           ? [[1, "succeeded", "terminal"]]
@@ -345,6 +353,10 @@ if (!testDatabaseUrl) {
         } else {
           assert.equal(attempts[0].outcome_json.reason, "deterministic_verify_fallback");
           assert.equal(attempts[0].outcome_json.outcome, "refutes");
+          assert.match(attempts[0].snapshot_identity_json.snapshot_sha256, /^[a-f0-9]{64}$/);
+          assert.equal(attempts[0].resource_labels_json["deepsonar.job"], verifyJobId);
+          assert.deepEqual(attempts[1].snapshot_identity_json, attempts[0].snapshot_identity_json);
+          assert.deepEqual(attempts[1].resource_labels_json, attempts[0].resource_labels_json);
           const input = deterministicProvision.mock.calls[0].arguments[0];
           assert.equal(input.attemptId, attempts[0].id);
           assert.equal(input.trafficAudit?.enabled, true);
@@ -354,12 +366,14 @@ if (!testDatabaseUrl) {
         assert.equal(provision.mock.calls[0].arguments[0].trafficAudit?.enabled, true);
         // 宿主按 Attempt 序号查找执行记录，交接后不得沿用上一轮的效果编号。
         const effects = await sql`
-          SELECT effect_id, status FROM job_attempt_effects
+          SELECT effect_id, status, input_digest FROM job_attempt_effects
           WHERE attempt_id = ${current.id} AND effect_kind IN ('provision', 'agent_run') ORDER BY effect_kind`;
         assert.deepEqual(effects.map(effect => [effect.effect_id, effect.status]), [
           [`agent_run:${current.attempt_no}`, "settled"],
           [`provision:${current.attempt_no}`, "settled"],
         ]);
+
+        for (const effect of effects) assert.equal(effect.input_digest, current.snapshot_identity_json.snapshot_sha256);
 
         // 会话按 Job/Attempt 冲突更新，单看最终条数会漏掉前置回落误写的旧会话。
         const sessions = await sql`
@@ -376,6 +390,156 @@ if (!testDatabaseUrl) {
         }
       });
     }
+
+    await suite.test("调度器：交接后常规建箱在外部调用前失败，按新归属安排重试", async (t) => {
+      const { verifyJobId } = await enqueueVerify(t);
+      const stub = createTypedStubRunner(async command => ({ exitCode: 0, stdout: command, stderr: "" }));
+      registerProductionDeterministicVerifyExecutor({ agentMode: "real", runner: stub });
+      // 走真实预算预检；建箱替身保证尚未发起任何外部创建。
+      const mode = config.runtime.agentMode;
+      t.after(() => {
+        Object.assign(config.runtime, { agentMode: mode });
+        Reflect.deleteProperty(runner, "supportsExternalCreateFence");
+      });
+      Object.assign(config.runtime, { agentMode: "real" });
+      Object.assign(runner, { supportsExternalCreateFence: true });
+      const provision = t.mock.method(runner, "provision", async (input: ProvisionInput) => {
+        assert.equal(input.jobId, verifyJobId);
+        throw new Error("SANDBOX_START_FAILED: 建箱前检查失败");
+      });
+
+      const job = await dispatch(verifyJobId);
+      assert.equal(job.status, "pending", job.error);
+      const attempts = await sql`
+        SELECT id, attempt_no, status, phase, outcome_json, snapshot_identity_json, resource_labels_json
+        FROM job_attempts WHERE job_id = ${verifyJobId} ORDER BY attempt_no`;
+      assert.deepEqual(attempts.map(a => [a.attempt_no, a.status, a.outcome_json.reason]), [
+        [1, "failed", "deterministic_verify_fallback"], [2, "failed", "provision_retry"], [3, "active", undefined],
+      ]);
+      assert.equal(attempts[2].phase, "preparing");
+      assert.deepEqual(attempts[2].snapshot_identity_json, attempts[0].snapshot_identity_json);
+      assert.deepEqual(attempts[2].resource_labels_json, attempts[0].resource_labels_json);
+      assert.deepEqual(provision.mock.calls.map(call => call.arguments[0].attemptId), [attempts[1].id]);
+      const [effect] = await sql`
+        SELECT status, settlement_json FROM job_attempt_effects
+        WHERE attempt_id = ${attempts[1].id} AND effect_id = 'provision:2'`;
+      assert.equal(effect.status, "settled");
+      assert.equal(effect.settlement_json.result, "never_started");
+      assert.equal(effect.settlement_json.external_effect, false);
+    });
+
+    await suite.test("调度器：绑定人工断点的验证在首轮走常规路径，不进入确定性建箱", async (t) => {
+      const { humanSnapshotDigest } = await import("./domains/job-control/human-continuation-store.js");
+      const { HUMAN_CHECKPOINT_MANIFEST_VERSION } = await import("./domains/job-control/human-checkpoint-files.js");
+      const { projectId, canvasId, verifyJobId } = await enqueueVerify(t, { continuation: true });
+      const source = randomUUID(), attempt = randomUUID(), request = randomUUID();
+      const reply = randomUUID(), received = randomUUID(), node = randomUUID();
+      const [job] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${verifyJobId}`;
+      const manifest = {
+        v: HUMAN_CHECKPOINT_MANIFEST_VERSION, job_id: source, attempt_id: attempt, request_id: request,
+        snapshot_sha256: humanSnapshotDigest(job.agent_snapshot_json), mode: "structured", files: [],
+      };
+      // 直接构造数据库中已有的跨任务断点，检查消费端，不改变续做创建权限。
+      await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, budget_execution_job_id)
+        VALUES (${source}, ${projectId}, ${canvasId}, 'verify_finding', 'failed', ${sql.json(job.agent_snapshot_json)}, ${verifyJobId})`;
+      await sql`UPDATE jobs SET budget_owner_job_id = ${source} WHERE id = ${verifyJobId}`;
+      await sql`INSERT INTO job_attempts (id, job_id, attempt_no, status, phase)
+        VALUES (${attempt}, ${source}, 1, 'failed', 'terminal')`;
+      await sql`INSERT INTO job_execution_clocks (job_id, budget_ms, attempt_id) VALUES (${source}, 600000, ${attempt})`;
+      await sql`INSERT INTO events (job_id, event_id, job_seq, attempt_id, type)
+        VALUES (${source}, ${request}, 1, ${attempt}, 'human')`;
+      await sql`INSERT INTO human_requests (id, source_event_id, project_id, canvas_id, job_id, attempt_id, status,
+          payload_json, checkpoint_status, manifest_json, process_exited_at, resources_released_at, reply_message_id, close_reason)
+        VALUES (${request}, ${request}, ${projectId}, ${canvasId}, ${source}, ${attempt}, 'closed',
+          '{}', 'ready', ${sql.json(manifest)}, now(), now(), ${reply}, 'failed')`;
+      await sql`INSERT INTO canvas_nodes (id, canvas_id, node_type, title, status)
+        VALUES (${node}, ${canvasId}, 'human', '断点回复', 'planned')`;
+      await sql`INSERT INTO human_messages (id, canvas_id, human_node_id, target_kind, target_job_id, body, delivery_status, acknowledged_at)
+        VALUES (${reply}, ${canvasId}, ${node}, 'job', ${source}, '继续', 'acknowledged', now()),
+               (${received}, ${canvasId}, ${node}, 'job', ${verifyJobId}, '继续', 'acknowledged', now())`;
+      await sql`INSERT INTO job_continuations (target_job_id, source_job_id, source_attempt_id, budget_owner_job_id,
+          request_id, request_revision, mutation_id, input_sha256, checkpoint_sha256, reply_message_id, execution_reply_id)
+        VALUES (${verifyJobId}, ${source}, ${attempt}, ${source}, ${request}, 0, ${randomUUID()},
+          ${humanSnapshotDigest({ request })}, ${humanSnapshotDigest(manifest)}, ${reply}, ${received})`;
+
+      const stub = createTypedStubRunner(async command => ({ exitCode: 0, stdout: command, stderr: "" }));
+      const deterministic = t.mock.method(stub, "provision");
+      const regular = t.mock.method(runner, "provision");
+      const executor = registerProductionDeterministicVerifyExecutor({ agentMode: "real", runner: stub });
+      assert.ok(executor);
+      const execute = t.mock.method(executor, "execute");
+      const final = await dispatch(verifyJobId);
+      assert.equal(final.status, "succeeded", final.error);
+      assert.equal(execute.mock.callCount(), 0);
+      assert.equal(deterministic.mock.callCount(), 0);
+      const attempts = await sql`SELECT id, attempt_no FROM job_attempts WHERE job_id = ${verifyJobId}`;
+      assert.deepEqual(attempts.map(a => a.attempt_no), [1]);
+      assert.deepEqual(regular.mock.calls.map(call => call.arguments[0].attemptId), [attempts[0].id]);
+    });
+
+    for (const reason of ["取消请求", "效果归属丢失"] as const) {
+      await suite.test(`调度器：确定性建箱期间${reason}，销毁沙箱且不执行命令`, async (t) => {
+        const { verifyJobId } = await enqueueVerify(t);
+        const run = t.mock.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" }));
+        const stub = createTypedStubRunner(run);
+        stub.provision = async input => {
+          if (reason === "取消请求") {
+            await requestAttemptCancel(sql, input.jobId, "建箱期间取消");
+          } else {
+            await sql`UPDATE job_attempt_effects SET status = 'unknown'
+              WHERE attempt_id = ${input.attemptId} AND effect_kind = 'provision'`;
+          }
+          return { sandboxId: "late-sandbox" };
+        };
+        const destroy = t.mock.method(stub, "destroy");
+        const regular = t.mock.method(runner, "provision");
+        const executor = registerProductionDeterministicVerifyExecutor({ agentMode: "real", runner: stub });
+        assert.ok(executor);
+        const execute = t.mock.method(executor, "execute");
+        const job = await dispatch(verifyJobId);
+        assert.equal(run.mock.callCount(), 0);
+        assert.deepEqual(destroy.mock.calls.map(call => call.arguments[0].sandboxId), ["late-sandbox"]);
+        assert.equal(regular.mock.callCount(), 0);
+        const result = execute.mock.calls[0].result;
+        assert.ok(result);
+        await assert.rejects(result, { name: "DeterministicExecutorCancelledError", message: "verify_job_not_claimed_or_cancelled" });
+        assert.equal(job.sandbox_id, null);
+        assert.equal(await interruptProvision(verifyJobId), false);
+        await createSqlJobLifecycleApplication(sql).cancelJob(verifyJobId, "收口测试取消请求");
+      });
+    }
+
+    await suite.test("调度器：销毁期间取消导致交接落空，保留取消终态且不再建箱", async (t) => {
+      const { verifyJobId } = await enqueueVerify(t, { allowEgress: true });
+      const stub = createTypedStubRunner(async command => ({ exitCode: 0, stdout: command, stderr: "" }));
+      stub.destroy = async () => {
+        await createSqlJobLifecycleApplication(sql).cancelJob(verifyJobId, "交接前取消");
+      };
+      registerProductionDeterministicVerifyExecutor({ agentMode: "real", runner: stub });
+      const provision = t.mock.method(runner, "provision");
+      const job = await dispatch(verifyJobId);
+      assert.equal(job.status, "cancelled");
+      assert.equal(job.error, "交接前取消");
+      assert.equal(provision.mock.callCount(), 0);
+      const attempts = await sql`SELECT attempt_no, status FROM job_attempts WHERE job_id = ${verifyJobId}`;
+      assert.deepEqual(attempts.map(a => [a.attempt_no, a.status]), [[1, "cancelled"]]);
+      const [session] = await sql`SELECT ended_at FROM traffic_capture_sessions WHERE job_id = ${verifyJobId}`;
+      assert.ok(session.ended_at);
+    });
+
+    await suite.test("调度器：销毁失败时保留成功验证的沙箱归属供回收", async (t) => {
+      const { verifyJobId } = await enqueueVerify(t);
+      let calls = 0;
+      const stub = createTypedStubRunner(async () => ({
+        exitCode: 0, stdout: ++calls === 1 ? "clean control" : "MARKER_PG_INT_HIT", stderr: "",
+      }));
+      stub.destroy = async () => { throw new Error("模拟回收失败"); };
+      registerProductionDeterministicVerifyExecutor({ agentMode: "real", runner: stub });
+      const job = await dispatch(verifyJobId);
+      assert.equal(job.status, "succeeded", job.error);
+      const [attempt] = await sql`SELECT sandbox_id FROM job_attempts WHERE job_id = ${verifyJobId}`;
+      assert.equal(attempt.sandbox_id, `sb-${verifyJobId}`);
+    });
 
     await suite.test("证据追踪：仅接受平台验证记录绑定的 CAS 字节，拒绝无关摘要和普通角色引用", async (t) => {
       const { projectId, canvasId, findingId, fact } = await dispatchSupported(t);

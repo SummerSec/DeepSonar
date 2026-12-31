@@ -39,6 +39,7 @@ import {
 } from "./deterministic-poc-verifier.js";
 import { beginEffect, markEffectUnknown, settleEffect, updateAttemptResource } from "./domains/job-attempt/index.js";
 import { createSqlJobLifecycleApplication, handoffDeterministicFallbackAttempt } from "./domains/job-lifecycle/application.js";
+import { hasHumanOrRepairBoundary } from "./domains/job-control/human-continuation-dispatch.js";
 import { frozenSnapshotAllowEgress } from "./domains/role-runtime-snapshot/sandbox-limits.js";
 import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
 import {
@@ -119,6 +120,14 @@ class DeterministicVerifyAbortedError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "DeterministicVerifyAbortedError";
+  }
+}
+
+/** 取消或失去执行归属后，销毁迟到的沙箱，不再尝试常规建箱。 */
+export class DeterministicExecutorCancelledError extends Error {
+  constructor() {
+    super("verify_job_not_claimed_or_cancelled");
+    this.name = "DeterministicExecutorCancelledError";
   }
 }
 
@@ -263,12 +272,12 @@ function factToQualificationRow(fact: PlatformVerifierFactProjection): Record<st
 }
 
 async function defaultLoadFinding(findingId: string): Promise<DeterministicVerifyFindingRow | null> {
-  const [row] = await sql`
+  const [row] = await sql<DeterministicVerifyFindingRow[]>`
     SELECT id, project_id, job_id, node_id, raw_json
     FROM findings
     WHERE id = ${findingId}
     LIMIT 1`;
-  return row ? (row as unknown as DeterministicVerifyFindingRow) : null;
+  return row ?? null;
 }
 
 async function enterDeterministicVerifyRunning(
@@ -295,10 +304,8 @@ async function enterDeterministicVerifyRunning(
       const provisioned = await lifecycle.transitionJob(jobId, "provisioning");
       if (!provisioned) return false;
     }
-    const updatedAttempt = await updateAttemptResource(tx, attemptId, {
-      sandboxId: null,
-      phase: "provisioned",
-    });
+    // 只有销毁成功的回调能清除沙箱归属。
+    const updatedAttempt = await updateAttemptResource(tx, attemptId, { phase: "provisioned" });
     if (!updatedAttempt) return false;
     const running = await lifecycle.transitionJob(jobId, "running", {
       started_at: now,
@@ -354,6 +361,7 @@ async function defaultPersistAndFinalize(input: {
           started_at: new Date(),
           finished_at: new Date(),
         } as never)}`;
+      // SAFETY: 事务句柄提供写入 Fact 所需的标签模板、对象插入和 JSON 编码接口。
       const persisted = await persistPlatformVerifierFact(tx as unknown as Parameters<typeof persistPlatformVerifierFact>[0], {
         canvasId,
         findingNodeId,
@@ -550,6 +558,7 @@ export async function executeDeterministicVerifyJob(
   // P1-1：若冻结快照声明了必须挂载的工作区快照或共享资产初始交付项，而确定性执行器尚未挂载只读卷，
   // 显式 fallback 回常规验证，避免依赖源码/样本的 PoC 在空 /workspace 下被误判为 refutes。
   const hasWorkspaceSnapshots = Array.isArray(snapshot.workspace_snapshots) && snapshot.workspace_snapshots.length > 0;
+  // SAFETY: 与常规建箱共用冻结的 Job 快照，只读取共享资产及隔离配置，不读取载荷中的资源声明。
   const assetPlan = planAttemptSharedAssetsPreparation(snapshot as unknown as AgentRuntimeSnapshot, {
     type: "verify_finding",
     payload_json: job.payload_json,
@@ -618,6 +627,15 @@ export async function executeDeterministicVerifyJob(
     };
   }
 
+  // 人工断点和修复预算绑定指定轮次，必须在原 Attempt 内继续常规验证。
+  if (!deps?.persistAndFinalize && await hasHumanOrRepairBoundary(sql, jobId)) {
+    return {
+      settled: false, status: "fallback", outcome: "inconclusive", findingId,
+      verifierJobId: null, factNodeId: null, error_codes: ["executor_unavailable"],
+      reasons: ["人工续做或修复绑定要求保留当前验证轮次"], evaluation: null, fact: null,
+    };
+  }
+
   const runtimeImageRef = textField(runtimeImage?.image_ref);
   const runtimeImageKey = textField(runtimeImage?.image_key) || textField(snapshot.runtime_image_key);
   const allowEgress = frozenSnapshotAllowEgress(snapshot) === true;
@@ -632,6 +650,11 @@ export async function executeDeterministicVerifyJob(
   let enteredProvisioning = false;
   let provisionSettled = false;
   const provisionEffectId = `deterministic-provision:${attemptId}`;
+  const skipped = (evaluation: DeterministicOracleEvaluation | null): DeterministicVerifyExecutionResult => ({
+    settled: true, status: "skipped", outcome: null, findingId,
+    verifierJobId: evaluation ? verifierJobId : null, factNodeId: null, error_codes: [],
+    reasons: ["verify_job_not_claimed_or_cancelled"], evaluation, fact: null, enteredProvisioning,
+  });
 
   let verified: Awaited<ReturnType<typeof runManagedDeterministicVerification>>;
   try {
@@ -690,7 +713,7 @@ export async function executeDeterministicVerifyJob(
                 const lifecycle = createSqlJobLifecycleApplication(tx);
                 const transitioned = await lifecycle.transitionJob(jobId, "provisioning");
                 if (!transitioned) return false;
-                const started = await beginEffect(tx as unknown as Parameters<typeof beginEffect>[0], attemptId, {
+                const started = await beginEffect(tx, attemptId, {
                   effectId: provisionEffectId,
                   kind: "provision",
                   resourceIdentity: {
@@ -712,26 +735,35 @@ export async function executeDeterministicVerifyJob(
               if (!enteredProvisioning || provisionSettled) return;
               await sql.begin(async (txRaw) => {
                 const tx = asSqlExecutor(txRaw);
-                await markEffectUnknown(tx as unknown as Parameters<typeof markEffectUnknown>[0], attemptId, provisionEffectId, error);
+                await markEffectUnknown(tx, attemptId, provisionEffectId, error);
               });
             },
             onProvisioned: async (handle) => {
               await sql.begin(async (txRaw) => {
                 const tx = asSqlExecutor(txRaw);
-                await updateAttemptResource(tx, attemptId, {
-                  sandboxId: handle.sandboxId,
+                const [owner] = await tx`
+                  SELECT j.id FROM jobs j JOIN job_attempts a ON a.job_id = j.id
+                  WHERE j.id = ${jobId} AND j.status = 'provisioning'
+                    AND a.id = ${attemptId} AND a.status = 'active' AND NOT a.cancel_requested
+                    AND a.phase = 'provision.effect_pending'
+                  FOR UPDATE OF j, a`;
+                if (!owner) throw new DeterministicExecutorCancelledError();
+                const updated = await updateAttemptResource(tx, attemptId, { sandboxId: handle.sandboxId });
+                if (!updated) throw new DeterministicExecutorCancelledError();
+                const [bound] = await tx`UPDATE jobs SET sandbox_id = ${handle.sandboxId}
+                  WHERE id = ${jobId} AND status = 'provisioning' RETURNING id`;
+                if (!bound) throw new DeterministicExecutorCancelledError();
+                const settled = await settleEffect(tx, attemptId, provisionEffectId, {
+                  status: "settled",
+                  outcome: { result: "provisioned", sandbox_id: handle.sandboxId },
                 });
-                await tx`UPDATE jobs SET sandbox_id = ${handle.sandboxId} WHERE id = ${jobId} AND status = 'provisioning'`;
-                if (enteredProvisioning && !provisionSettled) {
-                  await settleEffect(tx as unknown as Parameters<typeof settleEffect>[0], attemptId, provisionEffectId, {
-                    status: "settled",
-                    outcome: { result: "provisioned", sandbox_id: handle.sandboxId },
-                  });
-                  provisionSettled = true;
-                }
+                // 效果未命中时 settleEffect 也会返回活动轮次，必须确认阶段已推进。
+                if (settled?.id !== attemptId || settled.phase !== "provisioned") throw new DeterministicExecutorCancelledError();
               });
+              provisionSettled = true;
             },
             onDestroyed: async (handle) => {
+              if (!provisionSettled) return;
               await updateAttemptResource(asSqlExecutor(sql), attemptId, {
                 sandboxId: null,
               }).catch((error) => {
@@ -752,21 +784,7 @@ export async function executeDeterministicVerifyJob(
         warnSwallowedError("verify-deterministic", "close_traffic_audit_on_error", closeErr);
       });
     }
-    if (error instanceof Error && error.name === "DeterministicExecutorCancelledError") {
-      return {
-        settled: true,
-        status: "skipped",
-        outcome: null,
-        findingId,
-        verifierJobId: null,
-        factNodeId: null,
-        error_codes: [],
-        reasons: [error.message],
-        evaluation: null,
-        fact: null,
-        enteredProvisioning,
-      };
-    }
+    if (error instanceof DeterministicExecutorCancelledError) return skipped(null);
     if (error instanceof Error && error.name === "DeterministicExecutorUnsupportedError") {
       return {
         settled: false,
@@ -814,9 +832,8 @@ export async function executeDeterministicVerifyJob(
           outcome: { outcome: verified.evaluation.outcome },
         });
       });
-      if (handedOff) {
-        nextAttemptId = handedOff.nextAttemptId;
-      }
+      if (!handedOff) return skipped(verified.evaluation);
+      nextAttemptId = String(handedOff.id);
     }
     return {
       settled: false,
@@ -835,20 +852,7 @@ export async function executeDeterministicVerifyJob(
   }
 
   const entered = await (deps?.enterRunning ?? enterDeterministicVerifyRunning)(jobId, attemptId);
-  if (!entered) {
-    return {
-      settled: true,
-      status: "skipped",
-      outcome: null,
-      findingId,
-      verifierJobId,
-      factNodeId: null,
-      error_codes: [],
-      reasons: ["verify_job_not_claimed_or_cancelled"],
-      evaluation: verified.evaluation,
-      fact: null,
-    };
-  }
+  if (!entered) return skipped(verified.evaluation);
 
   const summary = summarizePlatformVerifierFact(verified.fact);
   const persisted = await (deps?.persistAndFinalize ?? defaultPersistAndFinalize)({

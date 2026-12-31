@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { requireOpenSandboxLimits, type ProvisionInput, type RuntimeHost, type SandboxLimits, type SandboxRunner, type TrafficAuditProvisionConfig } from "@deepsonar/runtime-sandbox";
+import { NoopRunner, requireOpenSandboxLimits, type ProvisionInput, type RuntimeHost, type SandboxLimits, type SandboxRunner, type TrafficAuditProvisionConfig } from "@deepsonar/runtime-sandbox";
 import type { DeterministicPocSpec } from "@deepsonar/shared-types";
 import { TaskContract } from "@deepsonar/shared-types";
 import {
@@ -19,6 +20,7 @@ import {
   setManagedDeterministicExecutor,
 } from "./verify-deterministic.js";
 import { runManagedDeterministicVerification } from "./deterministic-poc-verifier.js";
+import { interruptProvision } from "./domains/job-attempt/provision-cancellation.js";
 
 const PROJECT_ID = "00000000-0000-4000-8000-000000000001";
 const ORIGIN_JOB_ID = "00000000-0000-4000-8000-000000000010";
@@ -384,6 +386,7 @@ test("生产注册路径：control 先于 attack、真实 SandboxLimits/归属�
         {
           executor: exec,
           loadFinding: async () => makeFinding(),
+          persistAndFinalize: async () => assert.fail("不支持的子能力不得落库"),
         },
       );
       assert.equal(denied.status, "fallback");
@@ -547,6 +550,26 @@ test("allow_egress=true 透传 egress 与 trafficAudit、destroy 失败保留 sa
   assert.equal(saRes.outcome, "inconclusive");
   assert.ok(saRes.error_codes.includes("executor_unavailable"));
   assert.equal(provisionedInputs.length, 1, "只读卷回落不得调用 runner.provision");
+});
+
+test("流量审计准备失败时释放建箱取消句柄和父信号监听器", async (t) => {
+  const runner = new NoopRunner();
+  const provision = t.mock.method(runner, "provision");
+  const { signal } = new AbortController();
+  const executor = createSandboxManagedDeterministicExecutor({ runner });
+  await assert.rejects(executor.execute({
+    spec: makeSpec(), findingId: FINDING_ID, verifierJobId: VERIFIER_JOB_ID,
+    context: {
+      verifyJobId: VERIFY_JOB_ID, attemptId: ATTEMPT_ID, signal,
+      runtimeImageKey: "deepsonar-base", runtimeImageRef: IMAGE_REF,
+      allowEgress: true, authorizationVerified: true, sandboxLimits: VALID_LIMITS,
+      beforeProvision: async () => true,
+      prepareTrafficAudit: async () => { throw new Error("审计准备失败"); },
+    },
+  }), /审计准备失败/);
+  assert.equal(provision.mock.callCount(), 0);
+  assert.equal(await interruptProvision(VERIFY_JOB_ID, ATTEMPT_ID), false);
+  assert.equal(getEventListeners(signal, "abort").length, 0);
 });
 
 test("workdir 逃逸出 /workspace 时在 beforeProvision 与 runner.provision 之前拒绝", async () => {

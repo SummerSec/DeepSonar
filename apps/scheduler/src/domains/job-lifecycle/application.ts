@@ -32,6 +32,7 @@ import {
   markAttemptInterrupted,
   requestAttemptCancel,
   settleAttemptTerminal,
+  type AttemptRow,
 } from "../job-attempt/index.js";
 import {
   CHROME_JOB_STALL_SEC,
@@ -150,19 +151,18 @@ export async function handoffDeterministicFallbackAttempt(
     reason: string;
     outcome?: Record<string, unknown>;
   },
-): Promise<{ nextAttemptId: string } | null> {
-  const [job] = await tx`
-    SELECT id, project_id, status
-    FROM jobs
-    WHERE id = ${input.jobId}
-      AND status = 'provisioning'
-      AND started_at IS NULL
-    FOR UPDATE`;
-  if (!job) return null;
-  const active = await getActiveAttempt(tx, input.jobId, true);
-  if (!active || active.id !== input.attemptId || active.cancel_requested !== false) {
-    return null;
-  }
+): Promise<AttemptRow | null> {
+  const [active] = await tx<{
+    project_id: string;
+    snapshot_identity_json: Record<string, string>;
+    resource_labels_json: Record<string, string>;
+  }[]>`
+    SELECT j.project_id, a.snapshot_identity_json, a.resource_labels_json
+    FROM jobs j JOIN job_attempts a ON a.job_id = j.id
+    WHERE j.id = ${input.jobId} AND j.status = 'provisioning' AND j.started_at IS NULL
+      AND a.id = ${input.attemptId} AND a.status = 'active' AND NOT a.cancel_requested
+    FOR UPDATE OF j, a`;
+  if (!active) return null;
   await settleAttemptTerminal(tx, input.jobId, "failed", {
     reason: input.reason,
     handoff_to_llm_verify: true,
@@ -174,14 +174,13 @@ export async function handoffDeterministicFallbackAttempt(
     WHERE id = ${input.jobId} AND status = 'provisioning' AND started_at IS NULL`;
   await recordJobStatusTransitionAudit(tx, {
     jobId: input.jobId,
-    projectId: (job.project_id as string | null) ?? null,
+    projectId: active.project_id,
     fromStatus: "provisioning",
     toStatus: "claimed",
     trigger: "dispatcher",
     reason: input.reason,
   });
-  const next = await createAttempt(tx, input.jobId);
-  return { nextAttemptId: String(next.id) };
+  return createAttempt(tx, input.jobId, active.snapshot_identity_json, active.resource_labels_json);
 }
 
 const REAPER_BATCH_LIMIT = 200;

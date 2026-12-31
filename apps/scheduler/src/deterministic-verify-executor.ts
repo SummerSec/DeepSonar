@@ -23,21 +23,13 @@ import type {
   ManagedDeterministicExecutor,
 } from "./deterministic-poc-verifier.js";
 import { warnSwallowedError } from "./safe-error-log.js";
-import { setManagedDeterministicExecutor } from "./verify-deterministic.js";
+import { DeterministicExecutorCancelledError, setManagedDeterministicExecutor } from "./verify-deterministic.js";
 
 /** 当托管确定性执行器不支持规范要求的子能力时抛出，由调度器转为 fallback（绝非 blocked/refutes）。 */
 export class DeterministicExecutorUnsupportedError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "DeterministicExecutorUnsupportedError";
-  }
-}
-
-/** 当 Job 在 provision 前已被取消或不再属于当前 attempt 时抛出，由调度器直接退出（绝不回落 LLM 建箱）。 */
-export class DeterministicExecutorCancelledError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "DeterministicExecutorCancelledError";
   }
 }
 
@@ -350,15 +342,15 @@ export function createSandboxManagedDeterministicExecutor(
       });
 
       const provisionTimeoutMs = Math.max(1, validContext.provisionTimeoutSec ?? 120) * 1000;
-      if (validContext.beforeProvision && !(await validContext.beforeProvision())) {
-        unregisterProvision();
-        if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
-        throw new DeterministicExecutorCancelledError("verify_job_not_claimed_or_cancelled");
-      }
-      const trafficAudit = validContext.trafficAudit
-        ?? (validContext.prepareTrafficAudit ? await validContext.prepareTrafficAudit() : undefined);
+      let trafficAudit = validContext.trafficAudit;
       let handle: Awaited<ReturnType<SandboxRunner["provision"]>>;
+      let provisionStarted = false;
       try {
+        if (validContext.beforeProvision && !(await validContext.beforeProvision())) {
+          throw new DeterministicExecutorCancelledError();
+        }
+        trafficAudit ??= await validContext.prepareTrafficAudit?.();
+        provisionStarted = true;
         handle = await withProvisionTimeout(
           deps.runner.provision({
             jobId: sandboxJobId,
@@ -400,7 +392,7 @@ export function createSandboxManagedDeterministicExecutor(
           },
         );
       } catch (error) {
-        if (validContext.onProvisionFailed) {
+        if (provisionStarted && validContext.onProvisionFailed) {
           await Promise.resolve(validContext.onProvisionFailed(error)).catch((settleErr) => {
             warnSwallowedError("deterministic-verify-executor", "on_provision_failed", settleErr);
           });
