@@ -19,6 +19,7 @@ import {
   type ProbeStatusSummary,
   type ProviderMode,
 } from "./CredentialConfigEditor";
+import { ApiRequestError } from "./login-error";
 import { useOperationFeedback } from "./use-operation-feedback";
 import { FeedbackNotice } from "./FeedbackNotice";
 import { useConfirmDialog } from "./components/ConfirmDialog";
@@ -152,6 +153,15 @@ function draftFromCredential(credential: ProviderCredential): CredentialDraft {
   };
 }
 
+function connectionOptions(draft: CredentialDraft) {
+  const headers = validateJsonObjectText(draft.customHeadersJson);
+  if (!headers.ok) throw new Error(`自定义请求头 JSON 格式无效：${headers.error}`);
+  return {
+    metadata: draft.provider === "openai" && draft.wireProtocol ? { wire_protocol: draft.wireProtocol } : {},
+    settings_config: !headers.empty && Object.keys(headers.value).length ? { headers: headers.value } : {},
+  };
+}
+
 function buildPayloadFromDraft(draft: CredentialDraft): {
   metadata: Record<string, unknown>;
   settingsConfig: Record<string, unknown>;
@@ -168,8 +178,7 @@ function buildPayloadFromDraft(draft: CredentialDraft): {
   ]);
   const modelConcurrency = parseModelConcurrencyDraft(draft.modelConcurrency, allKnownModels);
   const contextWindowTokens = parseContextWindowTokens(draft.contextWindowTokens);
-  const headersValidation = validateJsonObjectText(draft.customHeadersJson);
-  if (!headersValidation.ok) throw new Error(`自定义请求头 JSON 格式无效：${headersValidation.error}`);
+  const connection = connectionOptions(draft);
 
   const metadata: Record<string, unknown> = {
     ...(baseUrl ? { base_url: baseUrl } : {}),
@@ -182,16 +191,45 @@ function buildPayloadFromDraft(draft: CredentialDraft): {
     ...(draft.gatewayVersion ? { gateway_version: draft.gatewayVersion } : {}),
     ...(maxConcurrent == null ? {} : { max_concurrent: maxConcurrent }),
     ...(modelConcurrency == null ? {} : { model_concurrency: modelConcurrency }),
-    ...(draft.provider === "openai" && draft.wireProtocol ? { wire_protocol: draft.wireProtocol } : {}),
+    ...connection.metadata,
     ...(draft.reasoning.trim() ? { reasoning: draft.reasoning.trim() } : {}),
     ...(contextWindowTokens == null ? {} : { context_window_tokens: contextWindowTokens }),
   };
 
-  const settingsConfig: Record<string, unknown> = {};
-  if (!headersValidation.empty && Object.keys(headersValidation.value).length > 0) {
-    settingsConfig.headers = headersValidation.value;
+  return { metadata, settingsConfig: connection.settings_config };
+}
+
+function editErrorMessage(error: unknown): string {
+  if (error instanceof ApiRequestError && error.serverMessage) return error.serverMessage;
+  return error instanceof Error ? error.message : String(error);
+}
+
+function buildEditPatch(credential: ProviderCredential, draft: CredentialDraft, actorProjectId: string | null) {
+  const patch: Parameters<typeof api.updateCredential>[1] = {
+    name: draft.name.trim() || credential.name,
+    project_id: actorProjectId ?? (draft.projectId || null),
+  };
+  if (draft.provider !== credential.provider) patch.provider = draft.provider;
+  const initial = draftFromCredential(credential);
+  const { metadata, settingsConfig } = buildPayloadFromDraft(draft);
+  // 显示时推导的地址、模型和默认选项不是用户填写的覆盖值。地址来源也参与冻结指纹。
+  for (const [key, field] of [
+    ["base_url", "baseUrl"], ["default_model", "defaultModel"], ["model_selection_mode", "modelSelectionMode"],
+    ["context_window_tokens", "contextWindowTokens"], ["reasoning", "reasoning"],
+  ] as const) {
+    if (draft[field] === initial[field] && !(key in credential.public_metadata_json)) delete metadata[key];
   }
-  return { metadata, settingsConfig };
+  const saved = credential.public_metadata_json;
+  const keys = Object.keys(metadata);
+  if (keys.length !== Object.keys(saved).length || keys.some(key => JSON.stringify(metadata[key]) !== JSON.stringify(saved[key]))) {
+    patch.metadata = metadata;
+  }
+  if (draft.customHeadersJson !== initial.customHeadersJson) {
+    const settings = { ...credential.settings_config_json };
+    delete settings.headers;
+    patch.settings_config = { ...settings, ...settingsConfig };
+  }
+  return patch;
 }
 
 export function ProviderAccountFlow({
@@ -253,6 +291,7 @@ export function ProviderAccountFlow({
       const result = await api.credentialModelsPreview({
         provider: createDraft.provider,
         secret,
+        ...connectionOptions(createDraft),
         ...(baseUrl ? { base_url: baseUrl } : {}),
       });
       const ok = result.state === "verified";
@@ -287,26 +326,24 @@ export function ProviderAccountFlow({
     }
   };
 
-  const probeEditDraft = async (credential: ProviderCredential) => {
+  const probeEditDraft = async () => {
     clear();
-    const newSecret = effectiveEditorSecret(editDraft.secret);
-    const baseUrl = normalizeProviderBaseUrl(editDraft.baseUrl).replace(/\/+$/u, "");
-    if (baseUrl !== editDraft.baseUrl) {
-      setEditDraft((prev) => ({ ...prev, baseUrl }));
-    }
+    const secret = effectiveEditorSecret(editDraft.secret);
+    if (!secret) return;
+    const baseUrl = normalizeProviderBaseUrl(editDraft.baseUrl);
     setProbing(true);
     try {
-      const result = newSecret
-        ? await api.credentialModelsPreview({
-          provider: editDraft.provider,
-          secret: newSecret,
-          ...(baseUrl ? { base_url: baseUrl } : {}),
-        })
-        : await api.credentialModels(credential.id);
+      const result = await api.credentialModelsPreview({
+        provider: editDraft.provider,
+        secret,
+        ...connectionOptions(editDraft),
+        ...(baseUrl ? { base_url: baseUrl } : {}),
+      });
       const ok = result.state === "verified";
       const sorted = sortModelsWithGroupsFirst(result.models ?? [], editDraft.defaultModel);
-      setEditDraft((prev) => ({
+      setEditDraft((prev) => prev !== editDraft ? prev : ({
         ...prev,
+        baseUrl,
         discoveredModels: sorted,
         gatewayVendor: result.gateway_vendor ?? prev.gatewayVendor,
         gatewayVersion: result.gateway_version ?? prev.gatewayVersion,
@@ -315,15 +352,13 @@ export function ProviderAccountFlow({
           vendor: result.gateway_vendor,
           version: result.gateway_version,
           message: ok
-            ? `已同步 ${sorted.length} 个模型`
-            : (result.detail ?? "同步失败，请检查连接或密钥"),
+            ? `已拉取 ${sorted.length} 个模型`
+            : (result.detail ?? "预览失败，请检查连接或密钥"),
         },
       }));
-      if (!newSecret) onChanged();
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      setEditDraft((prev) => ({ ...prev, probeStatus: { ok: false, message: msg } }));
-      flash(msg, "error");
+      const msg = editErrorMessage(error);
+      setEditDraft((prev) => prev !== editDraft ? prev : { ...prev, probeStatus: { ok: false, message: msg } });
     } finally {
       setProbing(false);
     }
@@ -388,25 +423,18 @@ export function ProviderAccountFlow({
   const saveEditAccount = async (credential: ProviderCredential) => {
     clear();
     setProjectReferences(null);
-    let payload: { metadata: Record<string, unknown>; settingsConfig: Record<string, unknown> };
-    try {
-      payload = buildPayloadFromDraft(editDraft);
-    } catch (error) {
-      flash(error instanceof Error ? error.message : String(error), "error");
-      return;
-    }
     setBusy(true);
     try {
-      await api.updateCredential(credential.id, {
-        name: editDraft.name.trim() || credential.name,
-        provider: editDraft.provider,
-        agent_cli: null,
-        metadata: payload.metadata,
-        settings_config: payload.settingsConfig,
-      });
+      await api.updateCredential(credential.id, buildEditPatch(credential, editDraft, actorProjectId));
       const newSecret = effectiveEditorSecret(editDraft.secret);
       if (newSecret) {
-        await api.rotateCredential(credential.id, newSecret);
+        try {
+          await api.rotateCredential(credential.id, newSecret);
+        } catch (error) {
+          onChanged();
+          flash(`配置已保存，但密钥更新失败：${editErrorMessage(error)}`, "error");
+          return;
+        }
       }
       setEditingId("");
       onChanged();
@@ -415,14 +443,14 @@ export function ProviderAccountFlow({
         const health = await api.testCredential(credential.id);
         if (health.ok) flash(`修改已保存：${health.detail}`);
         else flash(`修改已保存，但连接探测失败：${health.detail}`, "error");
-      } catch {
-        flash("修改已保存。");
+      } catch (error) {
+        flash(`修改已保存，但连接探测失败：${editErrorMessage(error)}`, "error");
       } finally {
         setSyncingId("");
         onChanged();
       }
     } catch (error) {
-      flash(String(error), "error");
+      flash(editErrorMessage(error), "error");
     } finally {
       setBusy(false);
     }
@@ -689,9 +717,9 @@ export function ProviderAccountFlow({
                         actorProjectId={actorProjectId}
                         providerCatalog={catalog}
                         secret={editDraft.secret}
-                        onSecretChange={(secret) => setEditDraft((prev) => ({ ...prev, secret }))}
+                        onSecretChange={(secret) => setEditDraft((prev) => ({ ...prev, secret, probeStatus: null }))}
                         baseUrl={editDraft.baseUrl}
-                        onBaseUrlChange={(baseUrl) => setEditDraft((prev) => ({ ...prev, baseUrl }))}
+                        onBaseUrlChange={(baseUrl) => setEditDraft((prev) => ({ ...prev, baseUrl, probeStatus: null }))}
                         defaultModel={editDraft.defaultModel}
                         onDefaultModelChange={(defaultModel) => setEditDraft((prev) => ({ ...prev, defaultModel }))}
                         modelSelectionMode={editDraft.modelSelectionMode}
@@ -701,19 +729,19 @@ export function ProviderAccountFlow({
                         discoveredModels={editDraft.discoveredModels}
                         probeStatus={editDraft.probeStatus}
                         probing={probing}
-                        onProbe={() => void probeEditDraft(credential)}
+                        onProbe={() => void probeEditDraft()}
                         maxConcurrent={editDraft.maxConcurrent}
                         onMaxConcurrentChange={(maxConcurrent) => setEditDraft((prev) => ({ ...prev, maxConcurrent }))}
                         modelConcurrency={editDraft.modelConcurrency}
                         onModelConcurrencyChange={(modelConcurrency) => setEditDraft((prev) => ({ ...prev, modelConcurrency }))}
                         wireProtocol={editDraft.wireProtocol}
-                        onWireProtocolChange={(wireProtocol) => setEditDraft((prev) => ({ ...prev, wireProtocol }))}
+                        onWireProtocolChange={(wireProtocol) => setEditDraft((prev) => ({ ...prev, wireProtocol, probeStatus: null }))}
                         contextWindowTokens={editDraft.contextWindowTokens}
                         onContextWindowTokensChange={(contextWindowTokens) => setEditDraft((prev) => ({ ...prev, contextWindowTokens }))}
                         reasoning={editDraft.reasoning}
                         onReasoningChange={(reasoning) => setEditDraft((prev) => ({ ...prev, reasoning }))}
                         customHeadersJson={editDraft.customHeadersJson}
-                        onCustomHeadersJsonChange={(customHeadersJson) => setEditDraft((prev) => ({ ...prev, customHeadersJson }))}
+                        onCustomHeadersJsonChange={(customHeadersJson) => setEditDraft((prev) => ({ ...prev, customHeadersJson, probeStatus: null }))}
                         onSubmit={() => void saveEditAccount(credential)}
                         onCancel={() => setEditingId("")}
                         busy={busy}

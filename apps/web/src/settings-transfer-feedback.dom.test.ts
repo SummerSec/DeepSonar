@@ -9,6 +9,7 @@ import { SettingsPanel } from "./SettingsPanel";
 import { TransferPanel } from "./TransferPanel";
 import { UsersPanel } from "./UsersPanel";
 import { ProviderAccountFlow } from "./ProviderAccountFlow";
+import { CredentialsPanel } from "./CredentialsPanel";
 import { ConfirmDialogProvider } from "./components/ConfirmDialog";
 import { clearToasts, ToastHost } from "./toast";
 
@@ -26,6 +27,7 @@ async function fixture() {
     agentRoles: api.agentRoles, globalRoleConfigs: api.globalRoleConfigs,
     skillSources: api.skillSources, deleteRole: api.deleteRole,
     authMe: api.authMe, credentialProviders: api.credentialProviders,
+    credentials: api.credentials, projects: api.projects, updateCredential: api.updateCredential,
     testCredential: api.testCredential, credentialImpact: api.credentialImpact,
     deleteCredential: api.deleteCredential };
   api.authStatus = async () => ({ auth_required: false, has_users: false, bootstrap_available: false,
@@ -72,7 +74,22 @@ async function fixture() {
     }
   };
   mock.timers.enable({ apis: ["setTimeout", "Date"] });
-  return { dom, container, settings, render, button, click, alerts, toasts, advance, close };
+  const fill = (label: string, value: string) => act(async () => {
+    const field = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${label}"]`);
+    assert.ok(field, label);
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, value);
+    field.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  const select = async (label: string, text: string) => {
+    const trigger = container.querySelector<HTMLElement>(`[role="combobox"][aria-label="${label}"]`);
+    assert.ok(trigger, label);
+    await click(trigger);
+    const option = Array.from(dom.window.document.querySelectorAll<HTMLElement>('[role="option"]'))
+      .find(item => item.textContent?.includes(text));
+    assert.ok(option, text);
+    await click(option);
+  };
+  return { dom, container, settings, render, button, click, fill, select, alerts, toasts, advance, close };
 }
 
 test("platform export rejects an English API reason as a persistent error and supports dismiss and recovery", async () => {
@@ -224,6 +241,113 @@ function providerCredential(id = "fixture-provider"): ProviderCredential {
     fingerprint: "fixture-fingerprint", last4: "1234", status: "active", last_used_at: null,
     rotated_at: null, created_at: "2026-11-21T00:00:00Z", created_by: null };
 }
+
+const scopeProject = { id: "project-a", name: "项目甲", description: "", status: "active" } as const;
+
+test("#2059 全局管理员切换凭据作用域，列表显示重新读取的结果，拒绝时保留编辑并显示服务端原因", async (t) => {
+  const f = await fixture();
+  t.after(f.close);
+  let saved = providerCredential();
+  api.credentials = async () => [saved];
+  api.projects = async () => [scopeProject];
+  api.testCredential = async () => ({ ok: true, detail: "正常" });
+  const patches: unknown[] = [];
+  const reason = "仍有其他项目的任务使用此凭据。";
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, `/api/credentials/${saved.id}`);
+    assert.equal(init.method, "PATCH");
+    const patch = JSON.parse(String(init.body));
+    assert.deepEqual(patch, { name: saved.name, project_id: patch.project_id });
+    patches.push(patch.project_id);
+    if (patches.length === 3) return Response.json({ error: reason }, { status: 400 });
+    saved = { ...saved, project_id: patch.project_id, scope: patch.project_id ? "project" : "global" };
+    return Response.json(saved);
+  });
+  await f.render(h(ConfirmDialogProvider, null, h(CredentialsPanel)));
+  for (const projectId of [scopeProject.id, null, scopeProject.id]) {
+    await f.click(f.button("编辑"));
+    await f.select("凭据作用域", projectId ? "仅项目：项目甲" : "全局（全部项目可用）");
+    await f.click(f.button("保存修改"));
+    assert.equal(patches.at(-1), projectId);
+    assert.equal(f.container.querySelector(".provider-row-title-line")?.textContent?.includes("项目 项目甲"), patches.length === 1);
+  }
+  assert.deepEqual(patches, [scopeProject.id, null, scopeProject.id]);
+  assert.equal(f.alerts()[0]?.querySelector(".app-feedback-content span")?.textContent, reason);
+  assert.doesNotMatch(f.container.textContent ?? "", /修改已保存/);
+  t.mock.method(api, "rotateCredential", async () => { throw new Error("暂时无法更新"); });
+  await f.fill("Provider API Key", "draft-key");
+  await f.click(f.button("保存修改"));
+  assert.match(f.alerts()[0]?.textContent ?? "", /配置已保存，但密钥更新失败：暂时无法更新/);
+  assert.match(f.container.querySelector(".provider-row-title-line")?.textContent ?? "", /项目 项目甲/);
+  assert.ok(f.button("保存修改"));
+});
+
+for (const cli of ["pi", "dsh"] as const) {
+  test(`#2059 项目管理员编辑 ${cli} 时锁定本项目，改名和并发保留绑定与原生配置，只替换显式修改的请求头`, async (t) => {
+    const f = await fixture();
+    t.after(f.close);
+    const native = cli === "pi"
+      ? { providers: { local: { baseUrl: "http://127.0.0.1/v1", models: [{ id: "local" }] } } }
+      : { config: "agent-default-model:\n  provider: local\n  model: local" };
+    const credential: ProviderCredential = { ...providerCredential(), project_id: scopeProject.id, scope: "project",
+      agent_cli: cli, settings_config_json: { ...native, headers: { "x-route": "old" } } };
+    api.authMe = async () => ({ auth_required: true, authenticated: true, user: null,
+      actor: { type: "token", name: "项目管理员", role: null, scopes: ["agents:write"], project_id: scopeProject.id } });
+    api.testCredential = async () => ({ ok: true, detail: "正常" });
+    const patches: Parameters<typeof api.updateCredential>[1][] = [];
+    api.updateCredential = async (_, patch) => { patches.push(patch); return credential; };
+    await f.render(h(ConfirmDialogProvider, null, h(ProviderAccountFlow, {
+      credentials: [credential], projects: [scopeProject], onChanged: () => {},
+    })));
+    await f.click(f.button("编辑"));
+    assert.equal(f.container.querySelector('[aria-label="凭据作用域"]'), null);
+    await f.fill("账号名称", "已改名");
+    await f.fill("并发上限", "3");
+    await f.click(f.button("保存修改"));
+    assert.deepEqual(patches[0], { name: "已改名", project_id: scopeProject.id, metadata: { max_concurrent: 3 } });
+    for (const headers of [{ "x-route": "new" }, null]) {
+      await f.click(f.button("编辑"));
+      await f.fill("自定义请求头 JSON", headers ? JSON.stringify(headers) : "");
+      await f.click(f.button("保存修改"));
+      assert.deepEqual(patches.at(-1)?.settings_config, headers ? { ...native, headers } : native);
+    }
+  });
+}
+
+test("#2059 编辑预览不使用已存密钥，重填后只发送当前草稿，改动后清除旧结果", async (t) => {
+  const f = await fixture();
+  t.after(f.close);
+  const requests: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    requests.push([url, init.body && JSON.parse(String(init.body))]);
+    return Response.json({ state: "verified", models: ["new-model"], fetched_at: null });
+  });
+  let refreshes = 0;
+  const credential = { ...providerCredential(), public_metadata_json: { base_url: "http://127.0.0.1:3424/v1" },
+    settings_config_json: { baseUrl: "http://127.0.0.1:3423/v1" } };
+  await f.render(h(ConfirmDialogProvider, null, h(ProviderAccountFlow, {
+    credentials: [credential], projects: [], onChanged: () => { refreshes++; },
+  })));
+  await f.click(f.button("编辑"));
+  assert.equal(f.container.querySelector<HTMLInputElement>('[aria-label="Provider Base URL"]')?.value, credential.public_metadata_json.base_url);
+  await f.click(f.button("OpenAI 兼容"));
+  await f.fill("Provider Base URL", "http://127.0.0.1:3425/v1/");
+  await f.select("OpenAI 协议偏好", "Chat Completions（/v1/chat/completions）");
+  await f.fill("自定义请求头 JSON", '{"x-route":"new"}');
+  await f.click(f.button("连接并拉取模型"));
+  assert.deepEqual(requests, []);
+  assert.match(f.container.textContent ?? "", /重新填写密钥/);
+  await f.fill("Provider API Key", "draft-key");
+  await f.click(f.button("连接并拉取模型"));
+  assert.deepEqual(requests, [["/api/credentials/models/preview", {
+    provider: "openai", secret: "draft-key", base_url: "http://127.0.0.1:3425/v1",
+    metadata: { wire_protocol: "openai-completions" }, settings_config: { headers: { "x-route": "new" } },
+  }]]);
+  assert.match(f.container.querySelector(".provider-probe-banner")?.textContent ?? "", /已连接/);
+  await f.fill("Provider Base URL", "http://127.0.0.1:3426/v1");
+  assert.equal(f.container.querySelector(".provider-probe-banner"), null);
+  assert.equal(refreshes, 0);
+});
 
 for (const throwOnSecond of [false, true]) {
   test(`provider 测试并同步 clears the previous success and failure while a retry is pending (${throwOnSecond ? "throw" : "error response"})`, async () => {

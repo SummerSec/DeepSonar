@@ -4113,15 +4113,15 @@ const OPS: Op[] = [
   {
     method: "post",
     path: "/credentials/models/preview",
-    summary: "预览未保存 Credential 的模型目录（不落库）",
+    summary: "使用本次填写的密钥预览草稿模型目录，不读取已存密钥或更新凭据",
     scope: "agents:write",
     tags: ["Credentials"],
     body: {
       type: "object",
-      required: ["agent_cli", "provider", "secret"],
+      required: ["provider", "secret"],
       properties: {
-        agent_cli: { type: "string", enum: ["pi", "dsh"] },
-        provider: { type: "string", enum: ["anthropic", "openai"] },
+        agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true },
+        provider: { type: "string", enum: ["gateway", "anthropic", "openai"] },
         secret: { type: "string", minLength: 1, maxLength: 4096 },
         base_url: { type: "string", format: "uri" },
         metadata: { $ref: "#/components/schemas/CredentialMetadata" },

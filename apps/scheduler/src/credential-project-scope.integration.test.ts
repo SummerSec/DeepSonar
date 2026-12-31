@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import test from "node:test";
 import { defaultDshPiAiSettings } from "@deepsonar/runtime-sandbox";
 
@@ -335,6 +336,84 @@ if (!testDatabaseUrl) {
         assert.equal(stored.public_metadata_json.base_url, baseUrl);
         const [historical] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${waiting}`;
         assert.deepEqual(historical.agent_snapshot_json, snapshot);
+      });
+
+      for (const cli of ["pi", "dsh"] as const) {
+        await t.test(`#2059 编辑 ${cli} 凭据的名称与并发不改变运行中、排队中及等待人工处理的任务绑定`, async () => {
+          const { freezeGatewayProviderBinding, assertGatewayProviderBinding } = await import("./gateway-provider-binding.js");
+          const baseUrl = "http://127.0.0.1/v1";
+          const model = "claude-sonnet-4-5";
+          const settings = cli === "pi"
+            ? { providers: { local: { api: "anthropic-messages", baseUrl, models: [{ id: model }] } } }
+            : defaultDshPiAiSettings({ route: "anthropic", protocol: "anthropic-messages", baseURL: baseUrl, model });
+          const created = await inject("POST", "/credentials", {
+            name: `native-${cli}`, kind: "llm_provider", provider: "anthropic", agent_cli: cli,
+            secret: randomUUID(), settings_config: settings,
+          });
+          assert.equal(created.statusCode, 201, created.payload);
+          const credential = JSON.parse(created.payload);
+          const binding = freezeGatewayProviderBinding(credential);
+          const snapshot = { credential_id: credential.id, agent_cli: cli, model, gateway_provider_binding: binding };
+          for (const status of ["running", "pending", "waiting_human"]) {
+            await sql`INSERT INTO jobs (id, project_id, type, status, agent_snapshot_json)
+              VALUES (${randomUUID()}, ${ownProjectId}, 'audit', ${status}, ${sql.json(snapshot)})`;
+          }
+          const url = `/credentials/${credential.id}`;
+          const rejected = await inject("PATCH", url, { project_id: otherProjectId }, adminHeaders);
+          assert.equal(rejected.statusCode, 400, rejected.payload);
+          assert.match(JSON.parse(rejected.payload).error, /不能使用项目/);
+          const name = `renamed-${cli}`;
+          const patched = await inject("PATCH", url, {
+            name, project_id: ownProjectId, metadata: { ...credential.public_metadata_json, max_concurrent: 3 },
+          });
+          assert.equal(patched.statusCode, 200, patched.payload);
+          const [stored] = await sql<{
+            id: string; name: string; project_id: string; provider: string; agent_cli: string;
+            settings_config_json: unknown; public_metadata_json: { max_concurrent: number };
+          }[]>`SELECT id, name, project_id, provider, agent_cli, settings_config_json, public_metadata_json
+            FROM credentials WHERE id = ${credential.id}`;
+          assert.equal(stored.name, name);
+          assert.equal(stored.project_id, ownProjectId);
+          assert.equal(stored.agent_cli, cli);
+          assert.equal(stored.public_metadata_json.max_concurrent, 3);
+          assert.deepEqual(stored.settings_config_json, settings);
+          const jobs = await sql`SELECT agent_snapshot_json FROM jobs WHERE agent_snapshot_json->>'credential_id' = ${credential.id}`;
+          assert.equal(jobs.length, 3);
+          for (const job of jobs) {
+            assert.deepEqual(job.agent_snapshot_json, snapshot);
+            assertGatewayProviderBinding(job.agent_snapshot_json.gateway_provider_binding, stored);
+          }
+        });
+      }
+
+      await t.test("#2059 草稿预览要求新密钥，按新地址和请求头拉取模型，不写入已保存凭据", async (t) => {
+        const requests: unknown[] = [];
+        const upstream = createServer((req, res) => {
+          requests.push([req.url, req.headers.authorization, req.headers["x-route"]]);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: [{ id: "draft-model" }] }));
+        });
+        await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+        t.after(() => upstream.close());
+        const address = upstream.address();
+        assert.ok(address && typeof address !== "string");
+        const readStored = async () => (await sql`SELECT health_status, health_detail, health_error_category, last_tested_at,
+          model_catalog_json, model_catalog_fetched_at, public_metadata_json FROM credentials WHERE id = ${ownCredentialId}`)[0];
+        const before = await readStored();
+        const preview = "/credentials/models/preview";
+        const draft = { provider: "openai", base_url: `http://127.0.0.1:${address.port}/v1`,
+          metadata: { wire_protocol: "openai-completions" }, settings_config: { headers: { "x-route": "draft" } } };
+        const secret = randomUUID();
+        assert.equal((await inject("POST", preview, draft)).statusCode, 400);
+        assert.equal((await inject("POST", preview, { ...draft, secret }, readOnlyHeaders)).statusCode, 403);
+        assert.deepEqual(requests, []);
+        assert.deepEqual(await readStored(), before);
+        const response = await inject("POST", preview, { ...draft, secret });
+        assert.equal(response.statusCode, 200, response.payload);
+        assert.deepEqual(JSON.parse(response.payload).models, ["draft-model"]);
+        assert.ok(!response.payload.includes(secret));
+        assert.deepEqual(requests, [["/v1/models", `Bearer ${secret}`, "draft"]]);
+        assert.deepEqual(await readStored(), before);
       });
 
       // Reuse the process-scoped isolated DB and Fastify app because ESM caches ./db.js and ./config.js.

@@ -128,6 +128,10 @@ test("credential project-reference OpenAPI documents scoped impact and global re
   const schemas = (document.components as Record<string, unknown>).schemas as Record<string, Record<string, any>>;
   assert.ok(schemas.CredentialImpact.required.includes("project_references"));
   assert.match(schemas.CredentialImpact.properties.project_references.description, /actor 可见项目/);
+  const preview = paths["/credentials/models/preview"].post.requestBody.content["application/json"].schema;
+  assert.deepEqual(preview.required, ["provider", "secret"]);
+  assert.ok(preview.properties.provider.enum.includes("gateway"));
+  assert.equal(preview.properties.agent_cli.nullable, true);
   const patch = paths["/credentials/{id}"].patch;
   assert.match(patch.responses["400"].description, /CREDENTIAL_CLI_INCOMPATIBLE/);
   const conflict = patch.responses["409"].content["application/json"].schema.properties;

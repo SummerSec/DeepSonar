@@ -226,13 +226,13 @@ export function CredentialConfigEditor({
   const headersValidation = useMemo(() => validateJsonObjectText(customHeadersJson), [customHeadersJson]);
 
   const hasBaseUrl = provider !== "gateway" || baseUrl.trim().length > 0;
-  const hasSecret = mode === "edit" || Boolean(effectiveEditorSecret(secret));
+  const hasSecret = Boolean(effectiveEditorSecret(secret));
   const hasModel = defaultModel.trim().length > 0 || enabledModels.length > 0 || discoveredModels.length > 0;
-  const canProbe = (provider !== "gateway" || baseUrl.trim().length > 0) && (mode === "edit" || Boolean(effectiveEditorSecret(secret)));
+  const canProbe = hasBaseUrl && hasSecret && headersValidation.ok;
   const canSubmit = Boolean(
     name.trim()
     && hasBaseUrl
-    && hasSecret
+    && (mode === "edit" || hasSecret)
     && contextValid
     && concurrencyValid
     && headersValidation.ok,
@@ -316,6 +316,7 @@ export function CredentialConfigEditor({
                 autoComplete="off"
                 placeholder={mode === "edit" ? "已加密保存（留空保持不变）" : activeMode.secretPlaceholder}
                 aria-label="Provider API Key"
+                aria-describedby={mode === "edit" && !hasSecret ? "provider-preview-hint" : undefined}
               />
               <button
                 type="button"
@@ -336,6 +337,9 @@ export function CredentialConfigEditor({
               <span>{probing ? "探测中…" : "连接并拉取模型"}</span>
             </button>
           </div>
+          {mode === "edit" && !hasSecret && (
+            <span id="provider-preview-hint" className="provider-field-hint">预览当前配置需重新填写密钥。仅保存修改可留空。</span>
+          )}
         </div>
       </div>
 
