@@ -930,6 +930,78 @@ if (!testDatabaseUrl) {
         assert.equal(row.node_summary, row.summary);
       });
 
+      await t.test("#2152 按原始摘要接受贴近 OPENUI_REPORT_MAX_BYTES 且含 U+0000 的 report done.openui 回执后仍能结算", async () => {
+        const { OPENUI_REPORT_MAX_BYTES } = await import("@deepsonar/shared-types");
+        const { completionDoneEventId, completionInputDigest, recordCompletionProposal } = await import("./completion-receipt.js");
+        const canvas = await ensureCanvasForTask({ projectId, title: "报告 OpenUI 边界", target: {} });
+        const job = randomUUID();
+        const key = randomUUID();
+        const prefix = 'root = ReportDocument("';
+        const suffix = '\\0\u0000尾", "v1", "low", "summary", [m])\nm = MetricGrid([{label: "数量", value: "1", tone: "danger"}])';
+        const fillerLen = OPENUI_REPORT_MAX_BYTES - Buffer.byteLength(prefix, "utf8") - Buffer.byteLength(suffix, "utf8");
+        const openui = `${prefix}${"a".repeat(fillerLen)}${suffix}`;
+        assert.equal(Buffer.byteLength(openui, "utf8"), OPENUI_REPORT_MAX_BYTES);
+        const summary = "报告已完成，结果已核对";
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, started_at, lease_expires_at)
+          VALUES (${job}, ${projectId}, ${canvas}, 'report', 'running', '{}', now(), now() + interval '5 minutes')`;
+        await sql`INSERT INTO task_reports (canvas_id, project_id, version, report_job_id, status, input_uri, input_sha256)
+          VALUES (${canvas}, ${projectId}, 1, ${job}, 'succeeded', 'file:///offline/input.json', ${"0".repeat(64)})`;
+        await sql`INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, status, body_json)
+          VALUES (${canvas}, ${job}, 'job', '报告 OpenUI 边界', 'running', '{}')`;
+        await createAttempt(sql, job);
+        const proposal = await recordCompletionProposal({
+          jobId: job, projectId, key, revision: 0, snapshotDigest: completionInputDigest({}),
+          rawInput: { summary, openui }, prepare: async () => ({ statusCode: 200, body: { completion_prepared: true } }),
+        });
+        assert.equal(proposal.receipt?.status, "persisted_deferred", String(proposal.body.error_code));
+        assert.equal(proposal.receipt.settlement_digest, completionInputDigest({ summary, openui }));
+        await ingestEvent(job, { v: 1, event_id: completionDoneEventId(job, key), type: "done", payload: { summary, openui } });
+        const [row] = await sql<{ status: string; openui: string }[]>`
+          SELECT j.status, e.payload_json->>'openui' AS openui
+          FROM jobs j JOIN events e ON e.job_id = j.id AND e.type = 'done'
+          WHERE j.id = ${job}`;
+        assert.equal(row.status, "succeeded");
+        assert.equal(row.openui, openui.replace("\u0000", "?"));
+        assert.equal(Buffer.byteLength(row.openui, "utf8"), OPENUI_REPORT_MAX_BYTES);
+        assert.doesNotMatch(row.openui, /\u0000/u);
+      });
+
+      await t.test("#2152 acknowledgeHumanMessage 清洗 summary 中的 U+0000 并在 500 字符上限处使用等宽问号", async () => {
+        const { acknowledgeHumanMessage } = await import("../canvas/human-messages.js");
+        const canvas = await ensureCanvasForTask({ projectId, title: "人工确认清洗", target: {} });
+        const job = randomUUID();
+        const messageShort = randomUUID();
+        const messageMax = randomUUID();
+        const humanNodeShort = randomUUID();
+        const humanNodeMax = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, started_at, lease_expires_at)
+          VALUES (${job}, ${projectId}, ${canvas}, 'audit', 'running', '{}', now(), now() + interval '5 minutes')`;
+        await sql`INSERT INTO canvas_nodes (id, canvas_id, job_id, node_type, title, status, body_json) VALUES
+          (${humanNodeShort}, ${canvas}, ${job}, 'human', '短确认', 'open', '{}'),
+          (${humanNodeMax}, ${canvas}, ${job}, 'human', '上限确认', 'open', '{}')`;
+        await createAttempt(sql, job);
+        await sql`INSERT INTO human_messages (id, canvas_id, target_kind, target_job_id, human_node_id, body, delivery_status) VALUES
+          (${messageShort}, ${canvas}, 'job', ${job}, ${humanNodeShort}, '短消息', 'injected'),
+          (${messageMax}, ${canvas}, 'job', ${job}, ${humanNodeMax}, '上限消息', 'injected')`;
+
+        const shortSummary = "已收到\u0000并纳入";
+        await acknowledgeHumanMessage(job, messageShort, shortSummary);
+        const maxSummary = `${"x".repeat(496)}\\0\u0000尾`;
+        assert.equal(maxSummary.length, 500);
+        await acknowledgeHumanMessage(job, messageMax, maxSummary);
+
+        const rows = await sql<{ message_id: string; ack_summary: string; event_summary: string }[]>`
+          SELECT hm.id AS message_id, hm.ack_summary, e.payload_json->>'summary' AS event_summary
+          FROM human_messages hm
+          JOIN events e ON e.job_id = hm.target_job_id AND e.type = 'human_message_acknowledged' AND e.payload_json->>'message_id' = hm.id::text
+          WHERE hm.id IN (${messageShort}, ${messageMax})`;
+        const byId = new Map(rows.map((r) => [r.message_id, r]));
+        assert.equal(byId.get(messageShort)?.ack_summary, "已收到\\0并纳入");
+        assert.equal(byId.get(messageShort)?.event_summary, "已收到\\0并纳入");
+        assert.equal(byId.get(messageMax)?.ack_summary, `${"x".repeat(496)}\\0?尾`);
+        assert.equal(byId.get(messageMax)?.event_summary, `${"x".repeat(496)}\\0?尾`);
+      });
+
       await t.test("#2054 同包提交 Hub 结论和完成摘要，根节点与作业节点都保留清洗结果", async () => {
         const canvas = await ensureCanvasForTask({ projectId, title: "完成事件清洗", target: {} });
         const hub = randomUUID();

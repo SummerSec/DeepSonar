@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
-import { agentControlSkills, readFrozenResource, call, completionReady, completionDiagnosticEvidence, runtimeDiagnosticEvidence, runProductionRealAgent, frozenRuntimeBudget, piRecoveryAllowed, jobId, attemptId, rootId, runExecutor, setCompletionBlockerFixture, setPreflight, terminalBundleCalls, terminalEvents, setSharedAssetPublication, sharedAssetPublicationState, sharedAssetControlApp, setCompletionRecoveryDiagnosticFixture, completionRecoveryHandoffCalls, fixtureSnapshot, fixtureProjectId, fixtureCanvasId } from "./executor-real-terminal-race.fixture.js";
+import { agentControlSkills, readFrozenResource, call, completionReady, completionDiagnosticEvidence, runtimeDiagnosticEvidence, runProductionRealAgent, frozenRuntimeBudget, piRecoveryAllowed, jobId, attemptId, rootId, runExecutor, setAckHumanMessage, setCompletionBlockerFixture, setPreflight, terminalBundleCalls, terminalEvents, setSharedAssetPublication, sharedAssetPublicationState, sharedAssetControlApp, setCompletionRecoveryDiagnosticFixture, completionRecoveryHandoffCalls, fixtureSnapshot, fixtureProjectId, fixtureCanvasId } from "./executor-real-terminal-race.fixture.js";
 import { completionInputDigest, completionReceiptId } from "./domains/event-ingestion/completion-receipt.js";
 import { completionRecoveryIdentity } from "./domains/job-attempt/recovery.js";
 import { formatDshTurnError, getAgentCliRuntimeAdapter, resolveTerminalProcessOutcome, type RealAgentResult, type RuntimeHost, type RuntimeProcess, type RuntimeProcessChunk } from "@deepsonar/runtime-sandbox";
@@ -1066,6 +1066,32 @@ test("#2054 Hub 普通和计划预检遇到嵌套 PG 拒绝时返回 422，修�
     await acceptHubAndDone();
   }, "hub");
   assert.deepEqual(terminals.map(event => event.type), ["hub_decision", "done"]);
+});
+
+test("#2152 ack_human_message 遇到 PostgreSQL 空字符拒绝时经 pgInputRejection 脱敏返回 422", async () => {
+  await runExecutor(async () => {
+    setAckHumanMessage(async () => {
+      throw new Error("数据库内部详情", { cause: { code: "22021", message: "invalid byte sequence for encoding UTF8: 0x00" } });
+    });
+    try {
+      await assert.rejects(
+        call("ack_human_message", { message_id: randomUUID(), summary: "已收到并纳入" }),
+        (error: unknown) => {
+          assert.ok(error instanceof PlatformRuntimeHandlerError);
+          assert.equal(error.code, "OPERATION_REJECTED");
+          assert.equal(error.rejection?.statusCode, 422);
+          assert.equal(error.rejection?.errorCode, "invalid_payload");
+          assert.equal(error.rejection?.retryable, true);
+          assert.match(error.message, /U\+0000/);
+          assert.doesNotMatch(error.message, /数据库内部详情|invalid byte sequence|22021/);
+          return true;
+        },
+      );
+    } finally {
+      setAckHumanMessage();
+    }
+    await call("mark_job_done", done);
+  });
 });
 
 test("executeReal: human accepted during Hub preflight rejects the late Hub", { timeout: 5000 }, async () => {

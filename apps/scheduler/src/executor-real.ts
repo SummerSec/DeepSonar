@@ -1340,6 +1340,8 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
         await acknowledgeHumanMessage(jobId, payload.message_id, payload.summary);
         acknowledgedHumanMessages += 1;
       } catch (error) {
+        const rejection = pgInputRejection(error);
+        if (rejection) throw rejection;
         const code = String((error as { code?: string }).code ?? "HUMAN_MESSAGE_ACK_REJECTED");
         throw invalidToolPayload("ack_human_message", `${code}: ${error instanceof Error ? error.message : "ack rejected"}`, "message_id");
       }
