@@ -5140,7 +5140,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         RoleConfigInput: {
           type: "object",
           properties: {
-            expected_config_id: { type: "string", format: "uuid", description: "可选。更新时与 expected_version 一起传入所读配置 ID，防止同版本记录重建后被覆盖。仅传一项时校验该项。不符或记录已删除返回 409 ROLE_CONFIG_VERSION_CONFLICT。" },
+            expected_config_id: { type: "string", format: "uuid", nullable: true, description: "传 null 表示仅在配置不存在时创建；更新时传所读配置 ID。与 expected_version 分别校验，任一条件不符返回 409 ROLE_CONFIG_VERSION_CONFLICT。两项均省略时无条件创建或覆盖。" },
             expected_version: { type: "integer", minimum: 1, description: "可选。更新全局或项目配置时传入所读版本。版本不符或记录已删除时返回 409 ROLE_CONFIG_VERSION_CONFLICT；新建项目覆盖不传全局 ID 或版本。" },
             agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "仅全局；null/省略清除显式CLI偏好" },
             dsh_task_mode: { type: "string", enum: ["standard", "ptc"], default: "standard" },

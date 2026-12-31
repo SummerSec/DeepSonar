@@ -109,13 +109,14 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
     const [existing] = projectId
       ? await tx`SELECT id, version, allow_model_catalog_passthrough, instructions_mode, instructions_markdown, acknowledged_builtin_sha256, acknowledged_builtin_markdown FROM role_configs WHERE role_id = ${roleId} AND project_id = ${projectId} FOR UPDATE`
       : await tx`SELECT id, version, allow_model_catalog_passthrough, instructions_mode, instructions_markdown, acknowledged_builtin_sha256, acknowledged_builtin_markdown FROM role_configs WHERE role_id = ${roleId} AND project_id IS NULL FOR UPDATE`;
-    if ((body.expected_config_id !== undefined && existing?.id !== body.expected_config_id)
+    const conflict = {
+      statusCode: 409,
+      error: "角色配置已变更，请核对最新配置后再保存。",
+      error_code: "ROLE_CONFIG_VERSION_CONFLICT",
+    } as const;
+    if ((body.expected_config_id !== undefined && (existing?.id ?? null) !== body.expected_config_id)
       || (body.expected_version !== undefined && existing?.version !== body.expected_version)) {
-      return {
-        statusCode: 409,
-        error: "角色配置已变更，请核对最新配置后再保存。",
-        error_code: "ROLE_CONFIG_VERSION_CONFLICT",
-      };
+      return conflict;
     }
     const dropped_fields: Array<{ field: string; reason: string }> = [];
     const persistModel = projectId ? null : body.model ?? null;
@@ -181,7 +182,9 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
         UPDATE role_configs SET ${tx(row as never)}, version = version + 1, updated_at = now()
         WHERE id = ${configId}`;
     } else {
-      const [ins] = await tx`INSERT INTO role_configs ${tx(row as never)} RETURNING id`;
+      // 空行无法加行锁；唯一索引拦住未持调度咨询锁的并发创建。
+      const [ins] = await tx`INSERT INTO role_configs ${tx(row as never)} ON CONFLICT DO NOTHING RETURNING id`;
+      if (!ins) return conflict;
       configId = ins.id as string;
     }
     await tx`DELETE FROM role_config_files WHERE role_config_id = ${configId}`;

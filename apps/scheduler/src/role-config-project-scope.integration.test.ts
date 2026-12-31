@@ -246,8 +246,15 @@ if (!testDatabaseUrl) {
       const a = JSON.parse(first.payload);
       assert.equal(a.version, 1);
       assert.equal((await inject("DELETE", projectPath)).statusCode, 200);
-      const second = await inject("PUT", projectPath, { instructions_markdown: "覆盖乙" });
+      // 两人都读到无覆盖。先创建的乙保留 v1，甲未刷新就保存也不能把乙改成 v2。
+      const createOverride = (text: string) => inject("PUT", projectPath, {
+        expected_config_id: null, instructions_markdown: text,
+      });
+      const second = await createOverride("覆盖乙");
       assert.equal(second.statusCode, 200, second.payload);
+      const staleCreate = await createOverride("甲的首次草稿");
+      assert.equal(staleCreate.statusCode, 409, staleCreate.payload);
+      assert.equal(JSON.parse(staleCreate.payload).error_code, "ROLE_CONFIG_VERSION_CONFLICT");
       const b = JSON.parse(second.payload);
       assert.notEqual(a.id, b.id);
       assert.equal(b.version, a.version);
@@ -261,6 +268,50 @@ if (!testDatabaseUrl) {
       assert.equal(intact.instructions_markdown, "覆盖乙");
       assert.equal((await inject("PUT", projectPath, { expected_config_id: "非法标识" })).statusCode, 400);
       assert.equal((await inject("PUT", projectPath, { expected_config_id: b.id })).statusCode, 200);
+
+      // 等所有请求实际排队再提交屏障事务，分别覆盖调度咨询锁与未提交记录的唯一索引等待。
+      const { DISPATCH_CLAIM_ADVISORY_KEY } = await import("./core.js");
+      const raceCreates = async (barrier: "咨询锁" | "唯一索引") => {
+        const { requests } = await sql.begin(async (tx) => {
+          if (barrier === "咨询锁") {
+            await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
+          } else {
+            await tx`INSERT INTO role_configs (role_id, project_id, instructions_markdown)
+              VALUES (${roleId}, ${ownProjectId}, '并发写入')`;
+          }
+          const requests = barrier === "咨询锁"
+            ? [createOverride("并行甲"), createOverride("并行乙")]
+            : [createOverride("不可覆盖")];
+          const deadline = Date.now() + 5000;
+          for (;;) {
+            const [blocked] = await tx`SELECT count(DISTINCT pid)::int AS waiting FROM pg_locks
+              WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`;
+            if (blocked.waiting === requests.length) return { requests };
+            assert.ok(Date.now() < deadline, `首次创建未进入${barrier}等待`);
+          }
+        });
+        return Promise.all(requests);
+      };
+      assert.equal((await inject("DELETE", projectPath)).statusCode, 200);
+      const parallel = await raceCreates("咨询锁");
+      assert.deepEqual(parallel.map((r) => r.statusCode).sort(), [200, 409]);
+      const winner = JSON.parse(parallel.find((r) => r.statusCode === 200)!.payload);
+      assert.equal(JSON.parse(parallel.find((r) => r.statusCode === 409)!.payload).error_code, "ROLE_CONFIG_VERSION_CONFLICT");
+      const rows = await sql`SELECT id, version, instructions_markdown FROM role_configs
+        WHERE project_id = ${ownProjectId} AND role_id = ${roleId}`;
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].id, winner.id);
+      assert.equal(rows[0].version, 1);
+      assert.equal(rows[0].instructions_markdown, winner.instructions_markdown);
+
+      assert.equal((await inject("DELETE", projectPath)).statusCode, 200);
+      const [raced] = await raceCreates("唯一索引");
+      assert.equal(raced.statusCode, 409, raced.payload);
+      assert.equal(JSON.parse(raced.payload).error_code, "ROLE_CONFIG_VERSION_CONFLICT");
+      const [unchanged] = await sql`SELECT version, instructions_markdown FROM role_configs
+        WHERE project_id = ${ownProjectId} AND role_id = ${roleId}`;
+      assert.equal(unchanged.version, 1);
+      assert.equal(unchanged.instructions_markdown, "并发写入");
       const ownCredentialStillThere = await sql`SELECT id FROM credentials WHERE id IN (${ownCredentialId}, ${otherCredentialId})`;
       assert.equal(ownCredentialStillThere.length, 2);
 

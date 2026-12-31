@@ -61,7 +61,7 @@ Dashboard 汇总 `totals` 契约区分（#1995 / #2011 阶段 1）：`GET /dashb
 
 [Management Skill](../../skills/deepsonar-management/SKILL.md) 及 Python CLI 遵循现行 credential-first 契约：RoleConfig 不再写账号绑定或 `reasoning`，项目角色由 Hub/Job 在可见目录内选择且不设角色启用开关。旧 `project-settings update --roles` 在发请求前明确拒绝；项目 CLI/Provider 白名单仍是授权边界，不因删角色开关而放宽。
 
-全局与项目 RoleConfig 全量 PUT 可带 `expected_config_id`（配置 UUID）与 `expected_version`（正整数）。服务端锁定目标行后逐项校验所传条件，记录缺失或任一项不符返回 `409 ROLE_CONFIG_VERSION_CONFLICT`。两项均省略时按声明创建或覆盖。工作台更新时同时提交所读 ID 和版本，避免误写删除后重建的同版本记录；新建项目覆盖不传全局 ID 或版本。PUT、知悉与重置均在写事务内投影本次完整结果，不在审计后回读。工作台仅接受同一配置递增一版的知悉或重置响应（#2041）。
+全局与项目 RoleConfig 全量 PUT 分别校验 `expected_config_id` 与 `expected_version`（正整数）。工作台首次创建项目覆盖时发送 `expected_config_id: null`，不传全局版本，要求目标记录不存在。更新时同时提交所读配置 UUID 和版本，避免误写删除后重建的同版本记录。两项均省略时按声明创建或覆盖。服务端在写事务内串行核对条件，由唯一索引保护并发插入；条件不符或另一请求抢先创建均返回 `409 ROLE_CONFIG_VERSION_CONFLICT`。PUT、知悉与重置均在写事务内投影本次完整结果，不在审计后回读。工作台仅接受同一配置递增一版的知悉或重置响应（#2041）。
 
 RoleConfig 提示词层（#1888）支持 `instructions_mode`（`append` / `replace`，`replace` 正文不可为空，返回 `INSTRUCTIONS_REQUIRED_FOR_REPLACE`），视图同时投影只读内置基线、已确认基线、`builtin_baseline_status`（`current` / `updated` / `unacknowledged`，缺少历史确认记录归入 `unacknowledged` 而不误报已更新）、`has_builtin_update` 与组合后的 `effective_instructions_markdown`；原 `role-configs sync-builtin-prompts` 已移除，改为 `POST /role-configs/:id/acknowledge-builtin`（须传 `expected_builtin_sha256`，可选 `expected_version`）与 `POST /role-configs/:id/reset-instructions`（须传 `expected_version`），版本或基线不一致返回 `409`（`ROLE_CONFIG_VERSION_CONFLICT` / `BUILTIN_BASELINE_CHANGED`）并保留最新内容（管理 CLI 对应 `role-configs acknowledge-builtin` 与 `role-configs reset-instructions`），仅对内置角色开放并保留非提示词配置。`pnpm ci:unit:management-skill` 通过离线 CLI 请求与真实 `RoleConfigPutBody` 校验分层指令参数、新子命令与已删参数拒绝（工程验收以最终 SHA 的 GitHub Actions 为准）。
 

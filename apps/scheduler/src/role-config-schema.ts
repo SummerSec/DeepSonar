@@ -2,7 +2,7 @@ import { AgentCliWriteSchema, PlatformToolName } from "@deepsonar/shared-types";
 import { z } from "zod";
 
 export const RoleConfigPutBody = z.object({
-    expected_config_id: z.string().uuid().optional(),
+    expected_config_id: z.string().uuid().nullish(),
     expected_version: z.number().int().min(1).optional(),
     agent_cli: AgentCliWriteSchema.nullish(),
     dsh_task_mode: z.enum(["standard", "ptc"]).default("standard"),
