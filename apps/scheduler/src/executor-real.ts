@@ -463,7 +463,7 @@ export function resultContract(
   }
   if (isAudit) {
     return enabled.has("emit_finding")
-      ? `每确认一个有证据的安全问题先用 graph_query(kind=findings, scope=project) 查重（同上游 Bug/同位置且含已 refuted/rejected_fp 记录），确认非重复再调用 emit_finding，可调用多次；直接提交时 title≥8、summary≥32，长内容先 Write 完整 JSON 到 /workspace，再只传 payload_file；收到明确的大小/截断拒绝时按 repair 修正，结果未知按 operation 契约查询回执或状态，禁止用故意缩短的 Finding 重试。执行结束后调用 mark_job_done。不要等到最后才批量上报 Finding；只在文本里列出 Finding 或摘要不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`
+      ? `每确认一个有证据的安全问题，先按已授权材料查重（同上游 Bug/同位置且含已 refuted/rejected_fp 记录）。仅非盲审且获准调用 graph_query 时，才用 graph_query(kind=findings, scope=project) 查重。确认非重复再调用 emit_finding，可调用多次；直接提交时 title≥8、summary≥32，长内容先 Write 完整 JSON 到 /workspace，再只传 payload_file；收到明确的大小/截断拒绝时按 repair 修正，结果未知按 operation 契约查询回执或状态，禁止用故意缩短的 Finding 重试。执行结束后调用 mark_job_done。不要等到最后才批量上报 Finding；只在文本里列出 Finding 或摘要不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`
       : `本 Job 已关闭 emit_finding；不要尝试提交 Finding。执行结束后调用 mark_job_done，在 summary 中概括完成范围与限制。只在文本里写摘要不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`;
   }
   if (enabled.has("propose_next_tasks") || enabled.has("supersede_blocked_task") || enabled.has("enter_idle_sleep")) return GOAL_DISPATCHER_RESULT_CONTRACT;
