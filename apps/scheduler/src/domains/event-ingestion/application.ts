@@ -1,6 +1,6 @@
 import { lockContinuationBudget } from "../job-control/continuation-budget.js";
 import { readControlReceiptByKey, planSettlementDigest, controlInputDigest } from "./control-receipt.js";
-import { payloadNulPolicy, scrubPostgresJson } from "./pg-text-safety.js";
+import { assertPayloadNulPolicy, storedEvent } from "./pg-text-safety.js";
 import { hasPrepaidCompletion } from "./completion-receipt.js";
 import type { PreflightedPlan } from "./plan-preflight.js";
 import {
@@ -356,12 +356,6 @@ async function appendAndApplyBundle(
         results.push({ deduped: true });
         continue;
       }
-      // #1066 评审：键重命名会与既有键碰撞并静默丢字段，plan 的存储清洗会破坏原样重放的幂等身份，
-      // 这两类都在产生任何效果前结构化拒绝；其余字符串值由存储面清洗。
-      const nul = payloadNulPolicy(envelope.type, envelope.payload ?? {});
-      if (nul) throw new ControlInputError("invalid_payload", nul.kind === "key"
-        ? `事件载荷的对象键含 U+0000（${nul.path}）；请重命名该键后重试，平台不会静默丢弃字段。`
-        : "plan 载荷的语义字段含 U+0000；请改写为可打印文本后重提，以保持已接受提案的幂等身份。", nul.path);
       if (envelope.type === "plan" && envelope.payload.revision) {
         const [knowledge] = await tx`SELECT id FROM project_knowledge_receipts WHERE job_id=${jobId} AND idempotency_key=${envelope.event_id}`;
         if (knowledge) throw new ControlInputError("invalid_payload", "Plan event key belongs to a knowledge receipt");
@@ -410,7 +404,7 @@ async function appendAndApplyBundle(
         SELECT COALESCE(MAX(job_seq), 0) + 1 AS next FROM events WHERE job_id = ${jobId}`;
 
       // 回执、去重与预付额度只认原始载荷。事件行和同事务副作用共用一份存储副本。
-      const storedEnvelope = scrubPostgresJson(envelope);
+      const storedEnvelope = storedEvent(envelope);
       await tx`
         INSERT INTO events ${tx({
           job_id: jobId,
@@ -443,7 +437,7 @@ export function createEventIngestionApplication(
   options: EventIngestionOptions = {},
 ): EventIngestionApplication {
   const maxPayloadBytes = options.maxPayloadBytes ?? SEMANTIC_EVENT_PAYLOAD_MAX_BYTES;
-  const ingestEventBundle = async (
+  const ingest = async (
     jobId: string,
     inputs: readonly EventEnvelopeInput[],
     expectedAttemptId?: string,
@@ -469,7 +463,10 @@ export function createEventIngestionApplication(
         typeof rejectedPath === "string" ? rejectedPath : undefined,
       );
     });
-    for (const envelope of envelopes) assertSemanticEventPayloadSize(envelope.type, envelope.payload, maxPayloadBytes);
+    for (const envelope of envelopes) {
+      assertSemanticEventPayloadSize(envelope.type, envelope.payload, maxPayloadBytes);
+      assertPayloadNulPolicy(envelope.type, envelope.payload);
+    }
 
     const preflightedPlans = new Map<string, PreflightedPlan>();
     if (options.preflightPlan) {
@@ -511,11 +508,14 @@ export function createEventIngestionApplication(
           continue;
         }
         if (isDbConflict) throw new DatabaseConflictExhaustedError(MAX_INGEST_LOCK_ATTEMPTS, error);
-        throw pgInputRejection(error) ?? error;
+        throw error;
       }
     }
     throw new Error(`event ${envelopes[0]!.event_id} could not stabilize its Canvas lock target`);
   };
+  // 预检、画布定位与写入共用错误边界，数据库冲突先按原策略处理。
+  const ingestEventBundle: typeof ingest = (...args) =>
+    ingest(...args).catch((error: unknown) => { throw pgInputRejection(error) ?? error; });
   return {
     async ingestEvent(jobId, input, expectedAttemptId) {
       const [result] = await ingestEventBundle(jobId, [input], expectedAttemptId);

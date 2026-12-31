@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
+import { DONE_SUMMARY_MAX_BYTES } from "@deepsonar/shared-types";
 import { deleteProjectsLeavingAuditShells } from "../../test-project-teardown.js";
 import { scrubPostgresJson } from "./pg-text-safety.js";
 
@@ -873,6 +874,62 @@ if (!testDatabaseUrl) {
           error instanceof ControlInputError && error.code === "invalid_payload");
       });
 
+      await t.test("#2054 长度上限的事实和人工请求在预检与入库时都保留正文", async () => {
+        const canvas = await ensureCanvasForTask({ projectId, title: "边界长度", target: {} });
+        const job = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+          VALUES (${job}, ${projectId}, ${canvas}, 'audit', 'running', '{}')`;
+        await sql`INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, status, body_json)
+          VALUES (${canvas}, ${job}, 'job', '长度边界', 'running', '{}')`;
+        await createAttempt(sql, job);
+        const title = `${"字".repeat(198)}\u0000尾`;
+        const question = `${"问".repeat(238)}\u0000尾`;
+        const human = {
+          reason: "请确认保留样本中的字段。", subject: { type: "platform_blocker", kind: "business_decision" },
+          guidance: { question, required_action: "请确认导出格式的要求。", reply_instructions: "请回复保留或移除。", after_reply: "按选择重新核对导出记录。" },
+        };
+        await preflightDeferredSemanticEvent(job, "human", human);
+        await ingestEventBundle(job, [
+          { v: 1, type: "fact", event_id: randomUUID(), payload: { title, description: "记录中有边界长度的标题，最后一个字必须保留。" } },
+          { v: 1, type: "human", event_id: randomUUID(), payload: human },
+        ]);
+        const [row] = await sql`SELECT f.payload_json->>'title' AS title, n.title AS node_title,
+            h.payload_json#>>'{guidance,question}' AS question, r.payload_json#>>'{guidance,question}' AS request
+          FROM events f JOIN canvas_nodes n ON n.job_id = f.job_id AND n.node_type = 'fact'
+          JOIN events h ON h.job_id = f.job_id AND h.type = 'human'
+          JOIN human_requests r ON r.job_id = h.job_id AND r.source_event_id = h.event_id
+          WHERE f.job_id = ${job} AND f.type = 'fact'`;
+        assert.equal(row.title, title.replace("\u0000", "?"));
+        assert.equal(row.node_title, row.title);
+        assert.equal(row.question, question.replace("\u0000", "?"));
+        assert.equal(row.request, row.question);
+      });
+
+      await t.test("#2054 按原始摘要接受延迟回执后，字节上限的完成事件仍能结算", async () => {
+        const { completionDoneEventId, completionInputDigest, recordCompletionProposal } = await import("./completion-receipt.js");
+        const canvas = await ensureCanvasForTask({ projectId, title: "完成摘要边界", target: {} });
+        const job = randomUUID();
+        const key = randomUUID();
+        const summary = `${"x".repeat(DONE_SUMMARY_MAX_BYTES - 4)}\u0000尾`;
+        assert.equal(Buffer.byteLength(summary), DONE_SUMMARY_MAX_BYTES);
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, started_at, lease_expires_at)
+          VALUES (${job}, ${projectId}, ${canvas}, 'audit', 'running', '{}', now(), now() + interval '5 minutes')`;
+        await sql`INSERT INTO canvas_nodes (canvas_id, job_id, node_type, title, status, body_json)
+          VALUES (${canvas}, ${job}, 'job', '完成摘要边界', 'running', '{}')`;
+        await createAttempt(sql, job);
+        const proposal = await recordCompletionProposal({ jobId: job, projectId, key, revision: 0, snapshotDigest: completionInputDigest({}),
+          rawInput: { summary }, prepare: async () => ({ statusCode: 200, body: { completion_prepared: true } }) });
+        assert.equal(proposal.receipt?.status, "persisted_deferred", String(proposal.body.error_code));
+        assert.equal(proposal.receipt.settlement_digest, completionInputDigest({ summary }));
+        await ingestEvent(job, { v: 1, event_id: completionDoneEventId(job, key), type: "done", payload: { summary } });
+        const [row] = await sql`SELECT j.status, e.payload_json->>'summary' AS summary, n.body_json->>'summary' AS node_summary
+          FROM jobs j JOIN events e ON e.job_id = j.id AND e.type = 'done'
+          JOIN canvas_nodes n ON n.job_id = j.id AND n.node_type = 'job' WHERE j.id = ${job}`;
+        assert.equal(row.status, "succeeded");
+        assert.equal(row.summary, summary.replace("\u0000", "?"));
+        assert.equal(row.node_summary, row.summary);
+      });
+
       await t.test("#2054 同包提交 Hub 结论和完成摘要，根节点与作业节点都保留清洗结果", async () => {
         const canvas = await ensureCanvasForTask({ projectId, title: "完成事件清洗", target: {} });
         const hub = randomUUID();
@@ -1352,17 +1409,25 @@ if (!testDatabaseUrl) {
           SELECT COUNT(*)::int AS count FROM jobs WHERE parent_job_id = ${hubDecisionJob}`;
         assert.equal(hubDecisionRejectedCount?.count, 0, "422 rejection must not create partial Worker Jobs");
 
+        const intents = [
+          mkIntent("核对样本\u0000导出的字段", "deepsonar-kali-minimal"),
+          mkIntent("valid kali review intent fixed 1", "deepsonar-kali-minimal"),
+        ];
+        await t.test("#2054 Hub 预检使用存储标题查询 Intent，并拒绝含空字符的对象键", async () => {
+          await preflightDeferredSemanticEvent(hubDecisionJob, "hub_decision", { intents });
+          assert.equal(intents[0].description, "核对样本\u0000导出的字段");
+          await assert.rejects(preflightDeferredSemanticEvent(hubDecisionJob, "hub_decision", { intents, "坏\u0000键": 1 }),
+            (error: unknown) => error instanceof ControlInputError && error.code === "invalid_payload" && error.path === "payload.<nul-key>");
+        });
         const hubDecisionAccepted = await ingestEvent(hubDecisionJob, {
           v: 1,
           event_id: randomUUID(),
           type: "hub_decision",
-          payload: {
-            intents: [
-              mkIntent("valid kali review intent fixed 0", "deepsonar-kali-minimal"),
-              mkIntent("valid kali review intent fixed 1", "deepsonar-kali-minimal"),
-            ],
-          },
+          payload: { intents },
         });
+        const [storedIntent] = await sql`SELECT title FROM canvas_nodes
+          WHERE canvas_id = ${hubDecisionCanvasId} AND node_type = 'intent' AND title = ${"核对样本\\0导出的字段"}`;
+        assert.ok(storedIntent);
         assert.equal(hubDecisionAccepted.deduped, false);
         const hubDecisionWorkers = await sql<{ snapshot: { runtime_image?: { image_key?: string } } }[]>`
           SELECT agent_snapshot_json AS snapshot FROM jobs WHERE parent_job_id = ${hubDecisionJob}`;
@@ -1436,14 +1501,35 @@ if (!testDatabaseUrl) {
         const planEventId = randomUUID();
         const nulPlan = mkPlanPayload("deepsonar-kali-minimal");
         nulPlan.revision.rationale += "\u0000";
-        await assert.rejects(ingestEvent(planHubJob, { v: 1, event_id: planEventId, type: "plan", payload: nulPlan }),
+        const nulEvent = { v: 1, event_id: planEventId, type: "plan", payload: nulPlan } as const;
+        let preflightCount = 0;
+        const probe = createEventIngestionApplication(sql, async () => assert.fail("拒收前不得执行副作用"), {
+          preflightPlan: async (db) => {
+            preflightCount++;
+            await db`SELECT ${"预检\u0000拒绝"}::text`;
+            return null;
+          },
+        });
+        await assert.rejects(probe.ingestEvent(planHubJob, nulEvent),
+          (error: unknown) => error instanceof ControlInputError && error.path === "payload.revision.rationale");
+        assert.equal(preflightCount, 0, "含 NUL 的计划必须在任何数据库预检前拒收");
+        await assert.rejects(ingestEvent(planHubJob, nulEvent),
           (error: unknown) => error instanceof ControlInputError && error.code === "invalid_payload"
             && error.retryable && error.path === "payload.revision.rationale");
+        const validPlan = mkPlanPayload("deepsonar-kali-minimal");
+        const isPgRejection = (error: unknown) => error instanceof ControlInputError && error.code === "invalid_payload"
+          && error.retryable && error.path === "payload" && /U\+0000/.test(error.message) && !/invalid byte sequence/.test(error.message);
+        await assert.rejects(probe.ingestEvent(planHubJob, { ...nulEvent, payload: validPlan }), isPgRejection);
+        assert.equal(preflightCount, 1);
+        // 让第一次查询绑定非法 TEXT 参数，核实画布定位和延迟预检也在错误边界内。
+        const badJobId = `${planHubJob}\u0000`;
+        await assert.rejects(ingestEvent(badJobId, { v: 1, event_id: randomUUID(), type: "progress", payload: { message: "定位画布" } }), isPgRejection);
+        await assert.rejects(preflightDeferredSemanticEvent(badJobId, "hub_decision", { intents }), isPgRejection);
         const planAccepted = await ingestEvent(planHubJob, {
           v: 1,
           event_id: planEventId,
           type: "plan",
-          payload: mkPlanPayload("deepsonar-kali-minimal"),
+          payload: validPlan,
         });
         assert.equal(planAccepted.deduped, false);
         const planWorkers = await sql<{ snapshot: { runtime_image?: { image_key?: string } } }[]>`

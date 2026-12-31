@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { NUL_REPLACEMENT, findPayloadNul, payloadNulPolicy, scrubPostgresJson } from "./pg-text-safety.js";
+import { NUL_REPLACEMENT, findPayloadNul, payloadNulPolicy, scrubPostgresJson, storedEvent } from "./pg-text-safety.js";
 
 test("scrubPostgresJson 只替换 U+0000，保留换行、制表符与对象键", () => {
   const scrubbed = scrubPostgresJson({ message: "a\u0000b\nc\td", percent: 30, nested: "\u0000", ["k\u0000"]: 1 });
@@ -46,6 +46,18 @@ test("payloadNulPolicy 只在 plan 这类身份敏感载荷上拒绝字符串值
   });
   assert.equal(payloadNulPolicy("progress", { message: "chunk\u0000with nul" }), null, "ordinary text keeps flowing and is scrubbed at storage");
   assert.equal(payloadNulPolicy("plan", { revision: { rationale: "literal \\0 only" } }), null);
+});
+
+test("#2054 仅对数组内扩写超限的字段使用单字节标记，保留字面反斜线和其余字段", () => {
+  const description = `${"字".repeat(1996)}\\0\u0000尾`;
+  const prompt = "请核对样本\u0000中的字段，逐条比对输入和输出记录，说明是否有内容缺失。";
+  const intent = { from: [], role: "review", description, prompt };
+  const payload = { intents: [intent] };
+  const stored = storedEvent({ type: "hub_decision", payload });
+  assert.equal(stored.payload.intents[0].description, `${"字".repeat(1996)}\\0?尾`);
+  assert.equal(stored.payload.intents[0].prompt, prompt.replace("\u0000", "\\0"));
+  assert.equal(intent.description, description);
+  assert.equal(intent.prompt, prompt);
 });
 
 test("findPayloadNul 报告数组下标路径", () => {

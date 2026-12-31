@@ -1047,6 +1047,27 @@ test("executeReal: DSH turn/end refusal decodes, classifies structured_terminal 
   assert.deepEqual(terminals.map(event => event.payload), [hub, done]);
 });
 
+test("#2054 Hub 普通和计划预检遇到嵌套 PG 拒绝时返回 422，修正后仍能完成", async () => {
+  const terminals = await runExecutor(async () => {
+    setPreflight(async () => { throw new Error("预检失败", { cause: { error: { code: "22021", message: "数据库内部详情" } } }); });
+    for (const options of [{}, { planPhase: "validate", planAttemptId: attemptId }] as const) {
+      await assert.rejects(call("submit_hub_decision", hub, options), (error: unknown) => {
+        assert.ok(error instanceof PlatformRuntimeHandlerError);
+        assert.equal(error.code, "OPERATION_REJECTED");
+        assert.equal(error.rejection?.statusCode, 422);
+        assert.equal(error.rejection?.errorCode, "invalid_payload");
+        assert.equal(error.rejection?.retryable, true);
+        assert.match(error.message, /U\+0000/);
+        assert.doesNotMatch(error.message, /数据库内部详情|预检失败/);
+        return true;
+      });
+    }
+    setPreflight(async () => {});
+    await acceptHubAndDone();
+  }, "hub");
+  assert.deepEqual(terminals.map(event => event.type), ["hub_decision", "done"]);
+});
+
 test("executeReal: human accepted during Hub preflight rejects the late Hub", { timeout: 5000 }, async () => {
   const entered = barrier(), resume = barrier();
   const terminals = await runExecutor(async () => {

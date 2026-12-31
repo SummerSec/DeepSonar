@@ -34,7 +34,8 @@ import {
 import { isProviderKnown, providerConcurrencyLimits } from "./credentials.js";
 import { sql } from "./db.js";
 import { withCanvasLock } from "./db-locks.js";
-import { scrubPostgresText } from "./domains/event-ingestion/pg-text-safety.js";
+import { assertPayloadNulPolicy, scrubPostgresText, storedEvent } from "./domains/event-ingestion/pg-text-safety.js";
+import { pgInputRejection } from "./pg-input-error.js";
 import { inc } from "./metrics.js";
 import { withOperationConflictRetry } from "./db-conflict-retry.js";
 import { recordSystemAudit } from "./audit.js";
@@ -189,11 +190,13 @@ export async function preflightDeferredSemanticEvent(
   type: "hub_decision" | "human",
   payload: unknown,
 ): Promise<void> {
+  assertPayloadNulPolicy(type, payload);
+  const stored = storedEvent({ type, payload });
   // #945：死锁/序列化失败是平台内部事务顺序问题，不该把整轮 Job 判失败。
   await withOperationConflictRetry("preflight_deferred_side_effects", () => sql.begin(async (tx) => {
     // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as Tx.
-    await eventIngestionSideEffectApplication.preflightDeferredSideEffects(tx as unknown as Tx, jobId, type, payload);
-  }));
+    await eventIngestionSideEffectApplication.preflightDeferredSideEffects(tx as unknown as Tx, jobId, type, stored.payload);
+  })).catch((error: unknown) => { throw pgInputRejection(error) ?? error; });
 }
 
 // ---------- 项目规则（决策层）：projects.config_json.rules 覆盖 + env 兜底 ----------
