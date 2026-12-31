@@ -6,7 +6,7 @@ export type BrokerDependencies = {
   adbBin: string;
   /** hdc 可执行文件；不在 PATH 或未安装时 hdc 枚举返回空（fail closed）。 */
   hdcBin: string;
-  /** 允许上架的设备 key 白名单；空 = 拒绝所有设备（fail closed）。 */
+  /** 首次同步前只允许名单内设备；同步后非空名单作为平台准入的硬上限。 */
   allowedKeys: string[];
   leaseTtlSecDefault: number;
   leaseTtlSecMax: number;
@@ -49,7 +49,6 @@ export function brokerConfigFromEnv(
   return {
     adbBin: env.DEVICE_BROKER_ADB_BIN?.trim() || "adb",
     hdcBin: env.DEVICE_BROKER_HDC_BIN?.trim() || "hdc",
-    // 白名单默认空 = 拒绝所有设备（fail closed）；没有显式登记的 rig 不会被借用。
     allowedKeys: (env.DEVICE_BROKER_ALLOWED_KEYS ?? "")
       .split(",")
       .map((value: string) => value.trim())

@@ -131,8 +131,13 @@ Job pending → claimed（申请设备，写 pending 租约）
 - 授权：项目 opt-in（`PATCH /projects/:id/settings` `device_access_enabled`）+ 任务级
   `device` 需求（冻结进 `jobs.agent_snapshot_json.device_requirement`，按 `roles` 命中才占用设备）。
 - 平台准入与管理面（#505 阶段 1）：broker 侧 `PUT /rig/devices` 整集替换期望集合（revision 单调、
-  同号幂等重放、回退 409 `stale_revision`；默认 `trust platform`，显式 `DEVICE_BROKER_ALLOWED_KEYS`
-  时作硬上限取交集；从未 push 时沿用 #495 的 env 行为）、`GET /rig/devices` 回读生效集合与 `mode`。
+  同号幂等重放、回退 409 `stale_revision`），`GET /rig/devices` 回读生效集合与 `mode`。
+  首次同步前（`env-legacy`）只允许 `DEVICE_BROKER_ALLOWED_KEYS` 中的设备，名单为空时拒绝全部设备。
+  同步后按平台登记的设备标识与传输类型准入：有环境名单时取交集（`platform-and-ceiling`）；
+  没有名单时默认信任平台（`platform`），关闭信任则全部拒绝（`deny-all`）。
+  空集合也是有效同步，清空后拒绝新租约，恢复该快照后仍然生效（#2034）。
+  设备列表与租约共用 `DeviceRegistry.isUsable()`。同一 rig 按请求条件选择首台空闲的准入设备；
+  签发期间预留设备，签发后复核准入，只有匹配的准入设备全部占用时才返回 `device_busy`。
   平台侧 `domains/device/rig-registry.ts` 负责「先读回 revision 再把期望集合整集推过去」，409/401/
   网络与契约不符映射为稳定代号且不回显 broker 正文，未知结果只读回不自动重放。
   管理端点：`GET /devices`、`POST /devices`（`key` = broker 侧设备句柄，`UNIQUE(key)` 幂等 upsert）、

@@ -7,11 +7,10 @@ import type { BrokerDevice } from "./device.js";
  *
  * 平台是「哪台设备可用」的权威：Scheduler 用 `PUT /rig/devices` 把期望集合整集替换进来。
  * broker 自身不持数据库、不持长期凭据；状态落在 rig 本地文件里，重启续用；
- * 文件缺失或损坏时生效集合为空（fail closed），等待平台重新 push。
+ * 文件缺失或损坏时按从未同步处理，只允许显式配置的设备。
  *
- * 与 rig 侧 env 上限的关系（三种模式，`snapshot().mode` 可自查）：
- *   1. 从未 push（`env-legacy`）：沿用 #495 行为——`DEVICE_BROKER_ALLOWED_KEYS` 由 LeaseStore 强制，
- *      空 = 拒绝所有设备；
+ * 与 rig 侧 env 上限的关系（`snapshot().mode` 可自查）：
+ *   1. 从未 push（`env-legacy`）：只允许 `DEVICE_BROKER_ALLOWED_KEYS` 中的设备，空则全部拒绝；
  *   2. push 过且 `ALLOWED_KEYS` 非空（`platform-and-ceiling`）：生效集合 = 平台集合 ∩ env 上限
  *      （rig 主人保留否决权）；
  *   3. push 过且 `ALLOWED_KEYS` 为空：`DEVICE_BROKER_TRUST_PLATFORM=1` 才用平台集合（`platform`），
@@ -77,7 +76,7 @@ export class DeviceRegistry {
     },
   ) {}
 
-  /** 启动时读取上一次 push；缺失/损坏/非法一律当作"从未 push"（fail closed）。 */
+  /** 启动时读取上一次 push；缺失、损坏或非法时按从未同步处理。 */
   load(): void {
     if (!this.deps.statePath) return;
     try {
@@ -108,7 +107,7 @@ export class DeviceRegistry {
   }
 
   mode(): RegistryMode {
-    if (this.pushed.size === 0) return "env-legacy";
+    if (!this.reconciled()) return "env-legacy";
     if (this.deps.ceilingKeys.length > 0) return "platform-and-ceiling";
     return this.deps.trustPlatform ? "platform" : "deny-all";
   }
@@ -151,14 +150,11 @@ export class DeviceRegistry {
 
   /** 物理枚举到且位于生效集合内的设备才可发租约。 */
   isUsable(device: Pick<BrokerDevice, "key" | "transport">): boolean {
-    // 从未 reconcile：沿用 env 上限语义（LeaseStore 已强制），保持 #495 部署行为不变。
-    if (this.pushed.size === 0) return true;
-    const expected = this.pushed.get(device.key);
-    if (!expected) return false;
-    if (expected.transport !== device.transport) return false;
-    if (this.deps.ceilingKeys.length > 0)
-      return this.deps.ceilingKeys.includes(device.key);
-    return this.deps.trustPlatform;
+    const listed = this.deps.ceilingKeys.includes(device.key);
+    if (!this.reconciled()) return listed;
+    // 空集合也是平台指令，环境名单不能放行平台已移除的设备。
+    if (this.pushed.get(device.key)?.transport !== device.transport) return false;
+    return this.mode() === "platform" || listed;
   }
 
   private persist(): void {

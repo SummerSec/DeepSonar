@@ -1249,8 +1249,8 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：设备外部接口必须由 broker 根据冻结 requirement 申请/释放，返回 transport、endpoint 和短期 lease 投影；Scheduler 必须校验返回 transport 与需求一致并在落库冲突时归还 Broker 租约。
 - **决策来源**：Broker 是不可信外部进程，设备独占性最终由数据库和释放补偿保证。
-- **实现状态**：as-built（Phase 1 支持边界）；Broker 实机可用性不由单元测试推定。
-- **代码入口**：[Device broker client](../../apps/scheduler/src/domains/device/broker-client.ts)、[Device application](../../apps/scheduler/src/domains/device/index.ts)、[device schema](../../database/schema.sql)。
+- **实现状态**：as-built（Phase 1 支持边界）；[设备准入与分配](../DEVICE_ACCESS.md)覆盖平台清空集合、环境硬上限与同一 rig 多设备独占分配（#2034）。Broker 实机可用性不由单元测试推定。
+- **代码入口**：[设备准入](../../apps/device-broker/src/registry.ts)、[租约分配](../../apps/device-broker/src/leases.ts)、[Device broker client](../../apps/scheduler/src/domains/device/broker-client.ts)、[Device application](../../apps/scheduler/src/domains/device/index.ts)、[device schema](../../database/schema.sql)。
 - **验证证据**：`pnpm ci:unit:device-broker`、`pnpm ci:integration:device-lease`、`pnpm ci:smoke:device`。
 
 ### IR-006 shared asset BlobStore 与 Evidence 本地事实边界
