@@ -420,7 +420,7 @@ export async function forgetWorkerNode(id: string): Promise<DispatchableWorker |
 /** 预检和预留共用节点集。预留先按固定顺序锁节点，再用新语句复读租约，避免并发超卖。 */
 export async function workerPlaneCandidates(
   db: SqlExecutor, mode: "admission" | "reserve" | { reuse: string },
-): Promise<(DispatchableWorker & { occupied: number })[]> {
+): Promise<(DispatchableWorker & { occupied: number; idleSandboxIds: string[] })[]> {
   const knownIds = [...apiKeys.keys()];
   if (!knownIds.length) return [];
   const [state] = await db<WorkerUpgradeState[]>`SELECT * FROM platform_upgrade_state WHERE id = 'global'
@@ -433,15 +433,16 @@ export async function workerPlaneCandidates(
     ORDER BY id ${mode === "reserve" ? db`FOR UPDATE` : db``}`;
   const evictable = [...warmPoolLeaseProtectionProvider().idleSandboxIds];
   if (typeof mode === "object") evictable.push(mode.reuse);
-  const leases = await db<{ worker_id: string; occupied: number; idle: number }[]>`
+  const leases = await db<{ worker_id: string; occupied: number; idle: string[] | null }[]>`
     SELECT worker_id, count(*)::int AS occupied,
-           count(*) FILTER (WHERE job_id = 'warm-pool' AND sandbox_id = ANY(${evictable}::text[]))::int AS idle
+           array_agg(sandbox_id) FILTER (WHERE job_id = 'warm-pool' AND sandbox_id = ANY(${evictable}::text[])) AS idle
     FROM worker_sandbox_leases WHERE worker_id = ANY(${knownIds}) GROUP BY worker_id`;
   const counts = new Map(leases.map(row => [row.worker_id, row]));
   return rows.map(row => {
     const lease = counts.get(row.id);
     const occupied = lease?.occupied ?? 0;
-    return { ...fromRow(row, occupied - (lease?.idle ?? 0)), occupied };
+    const idleSandboxIds = lease?.idle ?? [];
+    return { ...fromRow(row, occupied - idleSandboxIds.length), occupied, idleSandboxIds };
   }).filter(node => node.kind === "local" || workerAdmissionMatches(state, node, version));
 }
 

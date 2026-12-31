@@ -397,24 +397,14 @@ export class CleanSandboxPool {
       queue.shift();
       if (queue.length === 0) this.buckets.delete(spec.bucketKey);
 
-      if (input.signal?.aborted || this.closed || head.expiresAt <= this.now()) {
+      const reusable = !input.signal?.aborted && !this.closed && head.expiresAt > this.now()
+        && await this.probeHealthy(head.session, input);
+      if (!reusable || input.signal?.aborted || this.closed) {
         this.onEvent?.("evict");
-        void this.destroyProtectedSession(head.session);
+        // 领取时已将该槽计作可用，冷创建前必须等销毁及租约释放结束。
+        await this.destroyProtectedSession(head.session);
         if (input.signal?.aborted || this.closed) return undefined;
         continue;
-      }
-
-      const healthy = await this.probeHealthy(head.session, input);
-      if (!healthy) {
-        this.onEvent?.("evict");
-        void this.destroyProtectedSession(head.session);
-        continue;
-      }
-
-      if (input.signal?.aborted || this.closed) {
-        this.onEvent?.("evict");
-        void this.destroyProtectedSession(head.session);
-        return undefined;
       }
 
       this.onEvent?.("hit");
@@ -423,7 +413,8 @@ export class CleanSandboxPool {
     }
 
     this.onEvent?.("miss");
-    this.scheduleRefill(spec);
+    // 满池时让本次冷创建决定腾哪个槽，后台补池不能抢先驱逐其它宿主。
+    if (!this.client.preferredEvictions || this.totalCapacityInUse() < this.maxTotalSize) this.scheduleRefill(spec);
     return undefined;
   }
 
@@ -443,12 +434,13 @@ export class CleanSandboxPool {
     return this.buckets.get(spec.bucketKey)?.length ?? 0;
   }
 
-  /**
-   * 按最老创建时间（LRU/FIFO）驱逐并销毁 1 个空闲预热容器，释放其 worker 槽位。
-   * 返回 true 表示已驱逐并销毁 1 个空闲容器；false 表示无可驱逐容器。
-   */
-  async evictOldestIdle(excludeBucketKey?: string): Promise<boolean> {
-    const victim = this.popOldestIdleEntry(excludeBucketKey);
+  /** 优先腾出目标节点的物理槽位，没有匹配时才驱逐全池最老容器。 */
+  async evictOldestIdle(input: OpenSandboxCreateInput): Promise<boolean> {
+    if (this.buckets.size === 0) return false;
+    const preferred = await this.client.preferredEvictions?.(input);
+    if (input.signal?.aborted || this.closed) return false;
+    const victim = (preferred?.size ? this.popOldestIdleEntry(undefined, preferred) : null)
+      ?? this.popOldestIdleEntry();
     if (!victim) return false;
     this.onEvent?.("evict");
     await this.destroyProtectedSession(victim.session);
@@ -584,7 +576,7 @@ export class CleanSandboxPool {
     return total;
   }
 
-  private popOldestIdleEntry(excludeBucketKey?: string): PooledSandboxEntry | null {
+  private popOldestIdleEntry(excludeBucketKey?: string, candidates?: ReadonlySet<string>): PooledSandboxEntry | null {
     let victimBucketKey: string | null = null;
     let victimIndex = -1;
     let victimCreatedAt = Number.POSITIVE_INFINITY;
@@ -592,6 +584,7 @@ export class CleanSandboxPool {
       if (excludeBucketKey !== undefined && bucketKey === excludeBucketKey) continue;
       for (let idx = 0; idx < entries.length; idx += 1) {
         const entry = entries[idx]!;
+        if (candidates && !candidates.has(entry.session.id)) continue;
         if (entry.createdAt < victimCreatedAt) {
           victimCreatedAt = entry.createdAt;
           victimBucketKey = bucketKey;

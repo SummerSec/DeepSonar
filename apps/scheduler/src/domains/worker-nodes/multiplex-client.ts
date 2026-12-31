@@ -126,6 +126,17 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
         if (reserved) await releaseLease(reserved).catch((err) => warnSwallowedError("worker-nodes-multiplex", "release_lease", err, { workerId: claimed.id }));
       }
     },
+    async preferredEvictions(input) {
+      const nodes = await workerPlaneCandidates(sql, "admission");
+      const placement = createPlacement(input);
+      const now = options.now?.() ?? Date.now();
+      const stale = workerStaleAfterMs();
+      const next = pickRoundRobinWorker(nodes, now, stale, placement);
+      if (!next) return new Set<string>();
+      const rank = workerRank(next);
+      return new Set(nodes.flatMap(node => workerRank(node) === rank && workerIsDispatchable(node, now, stale, placement)
+        ? node.idleSandboxIds : []));
+    },
     async canReuse(session, input) {
       const owner = await lookupLease(session.id);
       const placement = createPlacement(input);

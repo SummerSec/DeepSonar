@@ -166,6 +166,35 @@ test("CleanSandboxPool 严格一次性消费且绝不复用，命中后异步补
   }
 });
 
+test("移交复核失败时等待销毁，取消后不冷创建且异常不泄漏移交保护", async () => {
+  const fixture = createFakePoolClient();
+  const abort = new AbortController();
+  const client: OpenSandboxClient = {
+    ...fixture,
+    async canReuse() { return false; },
+    async destroy() {
+      await new Promise(resolve => setImmediate(resolve));
+      abort.abort();
+      throw new Error("模拟远端未确认销毁");
+    },
+  };
+  const errors: string[] = [];
+  const pool = new CleanSandboxPool(client, {
+    maxSizePerBucket: 1, maxTotalSize: 1, sweepIntervalMs: 0, onCleanupFailure: id => errors.push(id),
+  });
+  try {
+    const input = baseInput({ signal: abort.signal });
+    assert.equal(await pool.warm(input), 1);
+    const runner = new OpenSandboxRunner(client, undefined, { warmPool: pool });
+    await assert.rejects(runner.provision(input), /取消/);
+    assert.deepEqual(errors, ["warm-sbx-1"]);
+    assert.deepEqual(pool.listProtectedLeaseHandles().sandboxIds, []);
+    assert.equal(fixture.created.length, 1);
+  } finally {
+    await pool.close();
+  }
+});
+
 test("CleanSandboxPool 驱逐过期或不健康容器，invalidateImage 与 close 销毁全部归属资源", async () => {
   let now = 1_000_000;
   let unhealthyId = "";

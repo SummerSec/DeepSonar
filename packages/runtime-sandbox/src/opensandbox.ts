@@ -182,6 +182,7 @@ export interface OpenSandboxClient {
   readonly managesOutboundCreateFence?: boolean;
   create(input: OpenSandboxCreateInput): Promise<OpenSandboxSession>;
   canReuse?(session: OpenSandboxSession, input: OpenSandboxCreateInput): Promise<boolean>;
+  preferredEvictions?(input: OpenSandboxCreateInput): Promise<ReadonlySet<string>>;
   connect(id: string): Promise<OpenSandboxSession | undefined>;
   list(filter?: { jobId?: string; attemptId?: string }): Promise<RuntimeResource[]>;
   destroy?(id: string): Promise<void>;
@@ -1060,8 +1061,9 @@ export class OpenSandboxRunner implements SandboxRunner {
         // 在 provision() 返回给 dispatcher 落库 jobs.sandbox_id 前统一由 finally 块释放移交保护，
         // 避免 Reaper 泳道 5 在途扫描误杀正在准备的真实任务沙箱。
       } else {
+        const createInput = mapOpenSandboxCreateInput(resolvedInput);
         const createCold = async (): Promise<OpenSandboxSession> => {
-          const createInput = mapOpenSandboxCreateInput(resolvedInput);
+          if (input.signal?.aborted) throw new Error("provision 已取消");
           if (this.client.managesOutboundCreateFence === true) {
             createInput.onBeforeOutboundCreate = input.onExternalCreateStart;
           } else {
@@ -1085,7 +1087,7 @@ export class OpenSandboxRunner implements SandboxRunner {
               && evictions < maxEvictions
               && !input.signal?.aborted
               && isWorkerPlaneNoCapacityError(createError)
-              && await this.options.warmPool.evictOldestIdle()
+              && await this.options.warmPool.evictOldestIdle(createInput)
             ) {
               evictions += 1;
               continue;

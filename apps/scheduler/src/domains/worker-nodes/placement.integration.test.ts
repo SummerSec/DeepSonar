@@ -14,7 +14,7 @@ function sandboxTransport(domain: string, creates: OpenSandboxCreateInput[], com
   const live = new Set<string>();
   return {
     async create(input) {
-      assert.equal(domain, endpoint);
+      if (input.metadata["deepsonar.job"] !== "warm-pool") assert.equal(domain, endpoint);
       creates.push(input);
       const id = randomUUID();
       live.add(id);
@@ -92,12 +92,15 @@ if (testDatabaseUrl) test("#2036 真实领单与 Worker 租约按同一网络和
     const waiting = await enqueue(90, false, true);
     const restricted = await enqueue(80);
 
-    const previous = randomUUID();
-    await sql`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase) VALUES (${previous},${waiting},1,'interrupted','interrupted')`;
-    await sql`INSERT INTO events(job_id,event_id,job_seq,type,attempt_id) VALUES (${waiting},'human',1,'human_request',${previous})`;
-    await sql`INSERT INTO human_requests(id,source_event_id,project_id,canvas_id,job_id,attempt_id,status,payload_json)
-      VALUES (${randomUUID()},'human',${project},${canvas},${waiting},${previous},'answered','{}')`;
-    assert.ok(await hasHumanOrRepairBoundary(sql, waiting));
+    const addHumanBoundary = async (jobId: string) => {
+      const previous = randomUUID();
+      await sql`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase) VALUES (${previous},${jobId},1,'interrupted','interrupted')`;
+      await sql`INSERT INTO events(job_id,event_id,job_seq,type,attempt_id) VALUES (${jobId},'human',1,'human_request',${previous})`;
+      await sql`INSERT INTO human_requests(id,source_event_id,project_id,canvas_id,job_id,attempt_id,status,payload_json)
+        VALUES (${randomUUID()},'human',${project},${canvas},${jobId},${previous},'answered','{}')`;
+      assert.ok(await hasHumanOrRepairBoundary(sql, jobId));
+    };
+    await addHumanBoundary(waiting);
     await t.test("本地满载、远端未声明网关时，重复唤醒不创建新 Attempt", async () => {
       for (let i = 0; i < 3; i++) assert.deepEqual(await claim(), []);
       assert.equal((await sql`SELECT id FROM job_attempts WHERE job_id IN (${waiting},${restricted})`).length, 1);
@@ -167,11 +170,107 @@ if (testDatabaseUrl) test("#2036 真实领单与 Worker 租约按同一网络和
       assert.equal((await sql`SELECT worker_id FROM worker_sandbox_leases WHERE job_id=${target}`).length, 0);
       await sql`UPDATE jobs SET status='failed' WHERE id=${target}`;
     });
+    const protectPool = (pool: CleanSandboxPool) => registry.registerWarmPoolLeaseProtectionProvider(() => ({
+      ...pool.listProtectedLeaseHandles(), idleSandboxIds: pool.listIdleSandboxIds(),
+    }));
+    const clearPool = () => registry.registerWarmPoolLeaseProtectionProvider(() => ({
+      sandboxIds: [], idleSandboxIds: [], inflightAttemptIds: [],
+    }));
+    await t.test("过期预热占满网关唯一槽时，人工续做等待慢销毁释放租约后冷创建", async () => {
+      let now = Date.now();
+      const slow = createWorkerPlaneOpenSandboxClient({
+        createClient: connection => sandboxTransport(connection.domain, [], []),
+      });
+      const destroy = slow.destroy!;
+      let delayed: Promise<void> | undefined;
+      slow.destroy = id => {
+        delayed = new Promise<void>(resolve => setTimeout(resolve, 150)).then(() => destroy(id));
+        return delayed;
+      };
+      const pool = new CleanSandboxPool(slow, {
+        maxSizePerBucket: 1, maxTotalSize: 1, idleTtlMs: 1000, now: () => now, sweepIntervalMs: 0,
+      });
+      protectPool(pool);
+      const target = await enqueue(100);
+      try {
+        await addHumanBoundary(target);
+        const input = provision(target, randomUUID(), "restricted");
+        assert.equal(await pool.warm(input), 1);
+        const [expired] = pool.listIdleSandboxIds();
+        assert.equal(await registry.lookupSandboxLease(expired!), gatewayWorker);
+        now += 1001;
+        const claimed = await claim();
+        assert.deepEqual(claimed.map(row => row.id), [target]);
+        const warmRunner = new OpenSandboxRunner(slow, gateway, { warmPool: pool });
+        const handle = await warmRunner.provision({ ...input, attemptId: claimed[0]!.attemptId });
+        assert.ok(delayed);
+        assert.equal(await registry.lookupSandboxLease(expired!), null);
+        assert.ok(!pool.listProtectedLeaseHandles().sandboxIds.includes(expired!));
+        assert.notEqual(handle.sandboxId, expired);
+        assert.equal(await registry.lookupSandboxLease(handle.sandboxId), gatewayWorker);
+        assert.equal((await sql`SELECT status FROM jobs WHERE id=${target}`)[0]?.status, "claimed");
+        assert.equal((await sql`SELECT id FROM job_attempts WHERE job_id=${target}`).length, 2);
+        await warmRunner.destroy(handle);
+      } finally {
+        await delayed;
+        await pool.close();
+        clearPool();
+        await sql`DELETE FROM events WHERE job_id=${target}`;
+        await sql`DELETE FROM jobs WHERE id=${target}`;
+      }
+    });
+    await t.test("网关冷创建只驱逐同档预热，保留更早的本机预热", async () => {
+      const destroyed: string[] = [];
+      let now = Date.now();
+      const plane = createWorkerPlaneOpenSandboxClient({ createClient(connection) {
+        const transport = sandboxTransport(connection.domain, [], []);
+        return {
+          ...transport,
+          async destroy(id) {
+            destroyed.push(id);
+            await transport.destroy!(id);
+          },
+        };
+      } });
+      const pool = new CleanSandboxPool(plane, {
+        maxSizePerBucket: 1, maxTotalSize: 2, now: () => now, sweepIntervalMs: 0,
+      });
+      protectPool(pool);
+      const input = provision(randomUUID(), randomUUID(), "restricted");
+      const setGateway = (enabled: boolean) => registry.heartbeatWorker({
+        ...identity, nodeId: gatewayWorker, token: remote.nodeToken, labels: enabled ? { gateway_ipv4: gatewayIp } : {},
+      });
+      try {
+        await sql`UPDATE worker_nodes SET capacity_json=jsonb_set(capacity_json,'{max_sandboxes}','8') WHERE id=${local}`;
+        await setGateway(false);
+        assert.equal(await pool.warm({ ...input, image: `fixture@sha256:${"b".repeat(64)}` }), 1);
+        const [older] = pool.listIdleSandboxIds();
+        assert.equal(await registry.lookupSandboxLease(older!), local);
+        await setGateway(true);
+        now += 100;
+        assert.equal(await pool.warm({ ...input, image: `fixture@sha256:${"c".repeat(64)}` }), 1);
+        const newer = pool.listIdleSandboxIds().find(id => id !== older)!;
+        assert.equal(await registry.lookupSandboxLease(newer), gatewayWorker);
+        const warmRunner = new OpenSandboxRunner(plane, gateway, { warmPool: pool });
+        const handle = await warmRunner.provision(input);
+        try {
+          assert.equal(await registry.lookupSandboxLease(handle.sandboxId), gatewayWorker);
+          assert.deepEqual([...destroyed], [newer]);
+          assert.deepEqual(pool.listIdleSandboxIds(), [older]);
+          assert.equal(await registry.lookupSandboxLease(older!), local);
+        } finally {
+          await warmRunner.destroy(handle);
+        }
+      } finally {
+        await pool.close();
+        clearPool();
+        await setGateway(true);
+        await sql`UPDATE worker_nodes SET capacity_json=jsonb_set(capacity_json,'{max_sandboxes}','1') WHERE id=${local}`;
+      }
+    });
     await t.test("预热池按相同网关准入移交，能力撤回后不复用旧容器", async () => {
       const pool = new CleanSandboxPool(client, { maxSizePerBucket: 1, maxTotalSize: 1, sweepIntervalMs: 0 });
-      registry.registerWarmPoolLeaseProtectionProvider(() => ({
-        ...pool.listProtectedLeaseHandles(), idleSandboxIds: pool.listIdleSandboxIds(),
-      }));
+      protectPool(pool);
       try {
         const target = await enqueue(100);
         const input = provision(target, randomUUID(), "restricted");
@@ -192,7 +291,7 @@ if (testDatabaseUrl) test("#2036 真实领单与 Worker 租约按同一网络和
         assert.deepEqual(pool.listIdleSandboxIds(), []);
       } finally {
         await pool.close();
-        registry.registerWarmPoolLeaseProtectionProvider(() => ({ sandboxIds: [], idleSandboxIds: [], inflightAttemptIds: [] }));
+        clearPool();
       }
     });
     const next = await enqueue(100);
