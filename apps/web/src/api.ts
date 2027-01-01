@@ -1182,6 +1182,7 @@ export interface JobDetail {
   job: {
     execution_state?: JobExecutionState | null;
     id: string;
+    target_node_id?: string | null;
     /** Returned by the Job detail API; older projections may omit it. */
     project_id?: string;
     canvas_id?: string | null;
@@ -1273,6 +1274,7 @@ export interface FindingQueryFilters extends Partial<ListTimeRange> {
 
 export interface ProjectFindingsSummary {
   open_needs_human_count: number;
+  latest_updated_at?: string | null;
   project_id: string;
   total: number;
   project_total: number;
@@ -3118,7 +3120,6 @@ export const api = {
       `/projects/${projectId}/canvases${qs({ status: opts?.status, ...opts?.range })}`,
       signal,
     ),
-  canvas: (canvasId: string) => get<CanvasData>(`/canvases/${canvasId}`),
   /** L0 graph projection; node body_json is a bounded summary. */
   canvasSummary: (canvasId: string, signal?: AbortSignal) => get<CanvasData & { projection?: "L0"; watermark?: string; live?: boolean }>(`/canvases/${canvasId}/summary`, signal),
   canvasDelta: (canvasId: string, since: string, signal?: AbortSignal) =>

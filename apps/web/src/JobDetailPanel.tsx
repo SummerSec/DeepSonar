@@ -563,7 +563,7 @@ function ScopedJobDetailPanel({ jobId, onClose, messages = [], targetNodeId, onS
       jobType={detail.job.type}
       jobStatus={detail.job.status}
       goalRoundId={typeof (detail.job.payload_json as Record<string, unknown> | null)?.goal_round_id === "string" ? String((detail.job.payload_json as Record<string, unknown>).goal_round_id) : null}
-      targetNodeId={targetNodeId}
+      targetNodeId={targetNodeId ?? detail.job.target_node_id}
       targetLabel={roleName !== "—" ? roleName : detail.job.type}
       onSent={(msg) => { setLocalMessages((prev) => [...prev, msg]); onMessageSent?.(msg); }}
     />

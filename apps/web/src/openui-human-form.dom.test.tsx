@@ -448,7 +448,7 @@ test("#2068 缺少目标节点的活动运行只读轻量画布摘要", async t 
   const { root } = await renderRichDom(t);
   const { InlineJobMessageComposer } = await import("./components/InlineJobMessageComposer.js");
   const calls: string[] = [];
-  api.canvas = async () => { calls.push("full"); throw new Error("unexpected canvas read"); };
+  assert.equal("canvas" in api, false);
   api.canvasSummary = async id => {
     calls.push(id);
     return { nodes: [{ id: "node", job_id: "job", node_type: "job" }] } as never;

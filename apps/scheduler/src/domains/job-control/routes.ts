@@ -299,20 +299,27 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
   });
 
   app.get("/jobs", async (req, reply) => {
+    const multi = z.string().max(4000).refine(raw => {
+      const items = raw.split(",");
+      return items.length <= 100 && items.every(item => item.trim().length > 0);
+    }).optional();
     const filters = z.object({
-      project_id: z.string().uuid().optional(), project_ids: z.string().optional(),
-      canvas_id: z.string().optional(), canvas_ids: z.string().optional(),
-      type: z.string().optional(), status: z.string().optional(), agent_cli: z.string().optional(), model: z.string().optional(),
+      project_id: z.string().uuid().optional(), project_ids: multi,
+      canvas_id: z.string().uuid().optional(), canvas_ids: multi,
+      type: multi, status: multi, agent_cli: multi, model: multi,
       cursor: z.string().optional(), after: z.string().optional(), limit: z.string().optional(),
     }).safeParse(req.query);
     if (!filters.success) return reply.code(400).send({ error: "invalid jobs filters", error_code: "INVALID_FILTER" });
     const q = filters.data;
     const split = (raw?: string) => raw?.split(",").map(value => value.trim()).filter(Boolean) ?? [];
     const projectIds = split(q.project_ids);
-    if (projectIds.some(id => !z.string().uuid().safeParse(id).success)) {
-      return reply.code(400).send({ error: "invalid projects", error_code: "INVALID_FILTER" });
-    }
     const canvases = split(q.canvas_ids), statuses = split(q.status), types = split(q.type);
+    if ([...projectIds, ...canvases].some(id => !z.string().uuid().safeParse(id).success)) {
+      return reply.code(400).send({ error: "invalid filter id", error_code: "INVALID_ID" });
+    }
+    if (projectIds.some(id => !resolveActorProjectId(req.actor?.projectId, id).ok)) {
+      return reply.code(403).send({ error: "project scope denied", error_code: "PROJECT_MISMATCH" });
+    }
     const clis = split(q.agent_cli), models = split(q.model);
     // 联表项目名 / 画布标题；从冻结快照抽出 CLI / 模型 / 角色，列表实时展示
     // agent_snapshot_json 在 createJob 时冻结，列表侧不二次解析 RoleConfig
@@ -321,7 +328,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     const projectId = scope.projectId ?? null;
     const canvasId = q.canvas_id?.trim() || null;
     const after = q.cursor ?? q.after ?? null;
-    const paginated = Boolean(canvasId || after || q.limit || q.cursor);
+    const paginated = Boolean(canvasId || canvases.length || after || q.limit || q.cursor);
     const cursor = after ? decodeCursor(after, "jobs") : null;
     if (after && (!cursor?.created_at || !cursor.id)) {
       return reply.code(400).send({ error: "invalid jobs cursor", error_code: "INVALID_CURSOR" });
@@ -617,7 +624,12 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     await rateLimited.register(rateLimit, { global: false });
     rateLimited.get("/jobs/:id", { config: { rateLimit: { max: 600, timeWindow: "1 minute" } } }, async (req, reply) => {
     const { id } = req.params as { id: string };
-    const [job] = await sql`SELECT * FROM jobs WHERE id = ${id}`;
+    const [job] = await sql`SELECT j.*,
+      CASE WHEN j.status IN ('pending','claimed','provisioning','running') AND j.type <> 'hub_reason' THEN (
+        SELECT n.id FROM canvas_nodes n WHERE n.canvas_id=j.canvas_id AND n.job_id=j.id
+          AND n.node_type IN ('job','intent','report') ORDER BY n.created_at DESC, n.id DESC LIMIT 1
+      ) END AS target_node_id
+      FROM jobs j WHERE j.id = ${id}`;
     if (!job) return reply.code(404).send({ error: "not found" });
     const [events, findings, attempts, effects, broadcasts, usage, canvases] = await Promise.all([
       sql`SELECT id, job_seq, attempt_id, type, payload_json, created_at FROM events WHERE job_id = ${id} ORDER BY id LIMIT 50`,

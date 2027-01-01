@@ -72,11 +72,13 @@ if (!testDatabaseUrl) {
 
       // 技术状态相同，只有人工处置仍开放的记录进入待办。列表和汇总沿用同一筛选范围。
       await sql`UPDATE findings SET verify_status='needs_human' WHERE project_id=${projectId}`;
+      await sql`UPDATE findings SET updated_at='2030-01-01T00:00:00Z' WHERE id=${findingA}`;
       for (const disposition of ["confirmed_vuln", "duplicate"]) {
         await sql`UPDATE findings SET disposition=${disposition},
           duplicate_of=${disposition === "duplicate" ? findingB : null} WHERE id=${findingA}`;
         const stats = (await app.inject({ method: "GET", url: `/projects/${projectId}/findings/summary` })).json();
         assert.equal(stats.open_needs_human_count, 1);
+        assert.equal(stats.latest_updated_at, "2030-01-01T00:00:00.000Z");
         assert.equal(stats.verify_status.find((row: { key: string }) => row.key === "needs_human").count, 2);
         const historical = (await app.inject({ method: "GET", url: `/projects/${projectId}/findings/summary?canvas_id=${canvasA}` })).json();
         assert.equal(historical.open_needs_human_count, 0);

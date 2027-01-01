@@ -83,6 +83,16 @@ test("status lines keep execution, cognition and delivery independent", () => {
   assert.equal(lines.delivery.label, "报告过时");
 });
 
+test("#2068 首页以外的发现有更新时，报告也标记过时", () => {
+  const outcome = projectTaskOutcomeSummary({
+    objective: "报告时效", lifecycle: { status: "completed", label: "完成", activeCount: 0 },
+    report: { version: 1, status: "succeeded", generated_at: "2026-09-11T13:00:00Z" },
+    findings: [{ id: "first", updated_at: "2026-09-11T12:00:00Z" }],
+    findingsSummary: { verify_status: [], open_needs_human_count: 0, latest_updated_at: "2026-09-11T14:00:00Z" },
+  });
+  assert.equal(outcome.report_stale, true);
+});
+
 test("#1359 只有 Finding 需要人工时任务级状态不漏报，卡片事实计数为 0", () => {
   const findings = [
     { id: "f1", title: "仅 Finding 待人工", verify_status: "needs_human", severity: "high",

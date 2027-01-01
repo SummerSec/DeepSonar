@@ -556,6 +556,26 @@ test("#1359 51 条事实（第 51 条待人工 + 前页有冲突）：总览初�
 });
 
 // #1824 只读取预置快照。订单页是样本，/projects/... 是查看该样本的控制台入口。
+for (const firstConfirmed of [false, true]) {
+  test(`#2068 第 51 条已确认结论可查看，首页已有确认 ${firstConfirmed}`, async context => {
+    const findings = Array.from({ length: 51 }, (_, i) => makeFinding(String(i), {
+      verify_status: i === 50 || (firstConfirmed && i === 0) ? "confirmed" : "pending",
+    }));
+    const env = await mountTaskCanvasPage(context, { findings, facts: [] });
+    try {
+      const doc = env.dom.window.document;
+      assert.doesNotMatch(doc.body.textContent ?? "", /还没有已确认结论/);
+      assert.ok(doc.body.textContent?.includes(firstConfirmed ? "已展示 1 / 2 条已确认" : "已展示 0 / 1 条已确认"));
+      const button = [...doc.querySelectorAll("button")].find(el => el.textContent?.includes("查看已确认发现"));
+      assert.ok(button);
+      await act(async () => button.click());
+      await env.flush();
+      assert.equal(new URLSearchParams(env.router.state.location.search).get("verify"), "confirmed");
+      assert.match(doc.body.textContent ?? "", /Finding 50/);
+    } finally { await env.cleanup(); }
+  });
+}
+
 for (const includeHistory of [false, true]) {
   test(`#2068 第 51 条发现待人工时提示部分待办，按需查看且清除旧筛选（含历史记录 ${includeHistory}）`, async context => {
     const requests: Array<string | null | undefined> = [];
@@ -617,6 +637,8 @@ for (const state of ["零待办", "请求失败", "计数缺失"]) {
       assert.equal(text.includes("当前没有待处理事项"), !unavailable);
       assert.equal(text.includes("待人工发现数量暂不可用"), unavailable);
       assert.equal(text.includes("查看待人工发现"), unavailable);
+      assert.equal(text.includes("已确认总数暂不可用"), unavailable);
+      assert.equal(text.includes("还没有已确认结论"), !unavailable);
     } finally {
       await env.cleanup();
     }

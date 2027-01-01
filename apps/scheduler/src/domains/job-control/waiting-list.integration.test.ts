@@ -43,6 +43,7 @@ describe("waiting list and #1918 canvas wait attribution", { skip: !databaseUrl 
     app.addHook("onRequest", async req => {
       if (restricted) req.actor = { type: "user", id: "viewer", name: "viewer", scopes: ["tasks:read"], projectId: restricted };
     });
+    app.addHook("preHandler", (await import("../../project-scope-hook.js")).projectScopeHook);
     registerJobControlRoutes(app);
     await app.ready();
     try {
@@ -70,6 +71,12 @@ describe("waiting list and #1918 canvas wait attribution", { skip: !databaseUrl 
       const pendingId = randomUUID();
       await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
         VALUES(${pendingId},${projectId},${canvasId},'audit','pending',${sql.json({ name: "audit" })})`;
+      const target = randomUUID();
+      await sql`INSERT INTO canvas_nodes(id,canvas_id,job_id,node_type,title,verification_status) VALUES
+        (${target},${canvasId},${pendingId},'job','target',NULL),
+        (gen_random_uuid(),${canvasId},${pendingId},'fact','evidence','unverified')`;
+      const pendingDetail = await app.inject({ method: "GET", url: `/jobs/${pendingId}` });
+      assert.equal(pendingDetail.json().job.target_node_id, target);
       const listed = await app.inject({ method: "GET", url: `/jobs?canvas_id=${canvasId}&limit=50` });
       assert.equal(listed.statusCode, 200, listed.body);
       const rows = listed.json().items as Array<Record<string, any>>;
@@ -97,6 +104,16 @@ describe("waiting list and #1918 canvas wait attribution", { skip: !databaseUrl 
       await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
         SELECT gen_random_uuid(), ${projectId}, ${canvasId}, 'audit', 'succeeded', '{"agent_cli":"pi","model":"demo"}'::jsonb
         FROM generate_series(1,205)`;
+      const otherProject = randomUUID(), otherCanvas = randomUUID();
+      await sql`INSERT INTO projects(id,name) VALUES(${otherProject},'other')`;
+      await sql`INSERT INTO canvases(id,project_id,title) VALUES(${otherCanvas},${otherProject},'other')`;
+      await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json) VALUES
+        (gen_random_uuid(),${otherProject},${otherCanvas},'audit','failed','{"agent_cli":"pi","model":"other"}'::jsonb),
+        (gen_random_uuid(),${projectId},${canvasId},'audit','succeeded','{"agent_cli":"pi","model":"excluded"}'::jsonb)`;
+      const multi = `project_ids=${projectId},${otherProject}&canvas_ids=${canvasId},${otherCanvas}`;
+      const union = await app.inject({ method: "GET", url: `/jobs?${multi}&type=audit&agent_cli=pi&model=other,excluded` });
+      assert.equal(union.statusCode, 200, union.body);
+      assert.deepEqual(new Set(union.json().items.map((j: { canvas_id: string }) => j.canvas_id)), new Set([canvasId, otherCanvas]));
       const ids = new Set<string>();
       let after: string | null = null;
       for (let n = 0; n < 5; n++) {
@@ -115,7 +132,20 @@ describe("waiting list and #1918 canvas wait attribution", { skip: !databaseUrl 
       assert.equal(after, null);
       assert.equal(ids.size, 205);
       assert.equal(firstPage.json().actor_project_id, null);
+      const rejected = async (query: string, status: number, code: string) => {
+        const res = await app.inject({ method: "GET", url: "/jobs?" + query });
+        assert.equal(res.statusCode, status, res.body);
+        assert.equal(res.json().error_code, code);
+      };
+      for (const key of ["canvas_ids", "project_ids"]) await rejected(key + "=bad-id", 400, "INVALID_ID");
+      await rejected("canvas_ids=" + randomUUID(), 404, "NOT_FOUND");
+      await rejected(`project_ids=${projectId}&canvas_ids=${otherCanvas}`, 403, "PROJECT_MISMATCH");
+      await rejected("model=" + Array(101).fill("demo").join(","), 400, "INVALID_FILTER");
+      await rejected("type=" + "a".repeat(4001), 400, "INVALID_FILTER");
       restricted = projectId;
+      await rejected(multi, 403, "PROJECT_MISMATCH");
+      await rejected("project_ids=" + otherProject, 403, "PROJECT_MISMATCH");
+      await rejected(`canvas_ids=${canvasId},${otherCanvas}`, 403, "PROJECT_MISMATCH");
       const narrowed = await app.inject({ method: "GET", url: "/jobs?limit=1" });
       assert.equal(narrowed.statusCode, 200);
       assert.equal(narrowed.json().actor_project_id, projectId);

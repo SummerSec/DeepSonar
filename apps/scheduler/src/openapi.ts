@@ -1315,7 +1315,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/projects/{id}/findings/summary",
     summary: "项目风险聚合（不受 Finding 列表窗口截断）",
-    description: "与 Finding 列表共用筛选与默认人类关注口径（按项目 minVerifySeverity 收敛并排除 refuted/false_positive/archived/rejected_fp；显式传 attention_scope、fingerprint、severity 或已驳回/归档筛选时按显式口径计算）。total 为当前筛选记录数；project_total 为活跃默认口径全量；project_all_total 为三互斥桶总和；below_threshold_count 为低于门槛原语数；excluded_or_archived_count 为已驳回/归档/确认误报数；min_verify_severity 为项目生效门槛；open_needs_human_count 仅计入验证状态为 needs_human 且人工处置仍开放的记录；distinct_by_fingerprint / distinct_by_cluster 为去重口径的独立漏洞数（不合并记录）。聚合在同一数据库快照计算。",
+    description: "与 Finding 列表共用筛选与默认人类关注口径（按项目 minVerifySeverity 收敛并排除 refuted/false_positive/archived/rejected_fp；显式传 attention_scope、fingerprint、severity 或已驳回/归档筛选时按显式口径计算）。total 为当前筛选记录数；project_total 为活跃默认口径全量；project_all_total 为三互斥桶总和；below_threshold_count 为低于门槛原语数；excluded_or_archived_count 为已驳回/归档/确认误报数；min_verify_severity 为项目生效门槛；latest_updated_at 是筛选结果中最近的发现更新时间，空集为 null；open_needs_human_count 仅计入验证状态为 needs_human 且人工处置仍开放的记录；distinct_by_fingerprint / distinct_by_cluster 为去重口径的独立漏洞数（不合并记录）。聚合在同一数据库快照计算。",
     scope: "findings:read",
     tags: ["Findings"],
     query: {
@@ -2225,13 +2225,15 @@ const OPS: Op[] = [
     method: "get",
     path: "/jobs",
     summary: "Job 列表",
-    description: "返回 Job 基础列（含 parent_job_id 用于关联 Hub 轮次与派生子运行），并按冻结快照投影 agent_cli、model、upstream_model、role_name、credential_provider、role_config_version 与 runtime_image_key。waiting_human 项包含与详情同源的 Scheduler execution_state，区分人工决定、配置/授权等待和未知效果对账；该建议不是恢复授权。分页返回 actor_project_id（本次授权限定的项目 ID，null 表示未限定项目），供界面刷新筛选候选。其他状态不额外读取恢复投影。",
+    description: "返回 Job 基础列（含 parent_job_id 用于关联 Hub 轮次与派生子运行），并按冻结快照投影 agent_cli、model、upstream_model、role_name、credential_provider、role_config_version 与 runtime_image_key。waiting_human 项包含与详情同源的 Scheduler execution_state，区分人工决定、配置/授权等待和未知效果对账；该建议不是恢复授权。分页返回 actor_project_id（本次授权限定的项目 ID，null 表示未限定项目），供界面刷新筛选候选。其他状态不额外读取恢复投影。project_id / project_ids 与 canvas_id / canvas_ids 各自单选、多选互斥。多选及 status、type、agent_cli、model 按逗号分隔，每字段最多 100 项、4000 字符。非法参数返回 400，任一项目或画布超出授权范围或归属冲突返回 403，画布不存在返回 404。传 canvas_id、canvas_ids、limit、after 或 cursor 时每页最多 50 条，返回 items、after、next_cursor、has_more、watermark、live 与授权项目 actor_project_id（不限项目时为 null）。其余请求返回最多 200 条的数组。",
     scope: "tasks:read",
     tags: ["Jobs"],
     query: {
-      project_id: { type: "string", format: "uuid" }, canvas_id: { type: "string" },
-      project_ids: { type: "string", description: "逗号分隔的项目 ID" }, canvas_ids: { type: "string", description: "逗号分隔的画布 ID" },
-      status: { type: "string" }, type: { type: "string" }, agent_cli: { type: "string" }, model: { type: "string" },
+      project_id: { type: "string", format: "uuid" }, canvas_id: { type: "string", format: "uuid" },
+      project_ids: { type: "string", maxLength: 4000, description: "逗号分隔的项目 ID" },
+      canvas_ids: { type: "string", maxLength: 4000, description: "逗号分隔的画布 ID" },
+      status: { type: "string", maxLength: 4000 }, type: { type: "string", maxLength: 4000 },
+      agent_cli: { type: "string", maxLength: 4000 }, model: { type: "string", maxLength: 4000 },
       after: { type: "string" }, cursor: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 50 },
     },
   },
@@ -2240,7 +2242,7 @@ const OPS: Op[] = [
     path: "/jobs/{id}",
     summary: "Job 详情（含事件）",
     description:
-      "current 平面快照：Job 的 component_materialization_pack 表示冻结组件，runtime_evidence.prepared_component_pack 是已准备文件的组件包指纹。Job 行、provenance（native/import）与同请求附带的近期事件。导入 Job 默认 historical/readonly。完整事件时间线请走 GET /jobs/{id}/events。human_request 独立有界读取最近持久 human 事件，不受首批 50 条事件影响；无事件为 null，旧 Attempt 或终态的请求只作历史。execution_state.accepted_history_ref 引用持久接受事件；历史接受不授予当前等待、修正或恢复权限。provision_diagnostics 为清理前已持久化的 host 失败诊断，通过原 Attempt 的不可变 system-audit 引用按当前 Job/项目重新验证，仅返回固定阶段/状态/布尔信号及来源；不含 audit 元数据、env、SDK 原文或容器日志，不证明 no-start/用量结算。历史无引用不猜测或回填，条数上限见 provision-failure-evidence.ts。plan_gaps 提供当前 Plan 内容 SHA、判据 ID 与文本（未加载绑定）；权威绑定状态由冻结报告与 Fact 详情读取。device_binding 只投影平台已记录的设备事实：需求是否冻结在快照或只写在画布、角色是否命中、Job 是否真的拿到过租约；没有连接结果记录时明确说明未记录，不把沙箱内探测失败当作设备不可用。",
+      "current 平面快照：job.target_node_id 为活动 Worker 的消息目标，无法定位时为 null，发送时仍校验目标。Job 的 component_materialization_pack 表示冻结组件，runtime_evidence.prepared_component_pack 是已准备文件的组件包指纹。Job 行、provenance（native/import）与同请求附带的近期事件。导入 Job 默认 historical/readonly。完整事件时间线请走 GET /jobs/{id}/events。human_request 独立有界读取最近持久 human 事件，不受首批 50 条事件影响；无事件为 null，旧 Attempt 或终态的请求只作历史。execution_state.accepted_history_ref 引用持久接受事件；历史接受不授予当前等待、修正或恢复权限。provision_diagnostics 为清理前已持久化的 host 失败诊断，通过原 Attempt 的不可变 system-audit 引用按当前 Job/项目重新验证，仅返回固定阶段/状态/布尔信号及来源；不含 audit 元数据、env、SDK 原文或容器日志，不证明 no-start/用量结算。历史无引用不猜测或回填，条数上限见 provision-failure-evidence.ts。plan_gaps 提供当前 Plan 内容 SHA、判据 ID 与文本（未加载绑定）；权威绑定状态由冻结报告与 Fact 详情读取。device_binding 只投影平台已记录的设备事实：需求是否冻结在快照或只写在画布、角色是否命中、Job 是否真的拿到过租约；没有连接结果记录时明确说明未记录，不把沙箱内探测失败当作设备不可用。",
     scope: "tasks:read",
     tags: ["Jobs"],
     responses: {

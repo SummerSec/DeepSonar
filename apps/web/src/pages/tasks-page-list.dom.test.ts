@@ -85,10 +85,6 @@ async function mountTasksPage(options: {
       requests.push({ projectId, status: opts.status, range: opts.range, result });
       return result.promise;
     }),
-    mock.method(api, "canvas", async () => {
-      detailCalls += 1;
-      throw new Error("list page must not fetch per-canvas detail");
-    }),
     mock.method(api, "canvasSummary", async () => {
       detailCalls += 1;
       throw new Error("list page must not fetch per-canvas summary");

@@ -176,6 +176,8 @@ export function TaskOverview({
   const reportPlaceholder = reportLoading ? "加载中" : reportUnavailable ? "暂不可用" : null;
   const reportCopy = reportSummaryText(outcome);
   const reportBadge = reportStatusBadge(outcome);
+  const shownConfirmed = Math.min(8, confirmedFindings.length);
+  const confirmedTotal = outcome.findings_stats_unavailable ? null : outcome.confirmed_count;
   const missingFindings = outcome.unloaded_human_findings ?? 0;
   const missingFacts = outcome.unloaded_human_facts ?? 0;
   const partialFindings = outcome.findings_stats_unavailable || missingFindings > 0;
@@ -355,17 +357,20 @@ export function TaskOverview({
         <div className="grid gap-4 lg:grid-cols-2">
           <OverviewBlock
             title="得到了什么"
-            badge={confirmedFindings.length > 0 ? (
-              <SemanticChip tone="success" dot compact value={`${confirmedFindings.length} 条已确认`} />
-            ) : null}
-            action={onOpenView ? <ViewLink onClick={() => onOpenView("findings")}>全部发现</ViewLink> : null}
+            badge={confirmedTotal === null || confirmedTotal < shownConfirmed
+              ? <SemanticChip tone="neutral" compact value="已确认总数暂不可用" />
+              : confirmedTotal > 0 && <SemanticChip tone="success" dot compact
+                value={shownConfirmed < confirmedTotal ? `已展示 ${shownConfirmed} / ${confirmedTotal} 条已确认` : `${confirmedTotal} 条已确认`} />}
+            action={onOpenStat && confirmedTotal !== 0
+              ? <ViewLink onClick={() => onOpenStat("confirmed")}>查看已确认发现</ViewLink>
+              : onOpenView ? <ViewLink onClick={() => onOpenView("findings")}>全部发现</ViewLink> : null}
           >
             {confirmedFindings.length === 0 ? (
               <div className="task-overview-empty">
-                <div className="text-[13px] font-medium text-[var(--text-strong)]">还没有已确认结论</div>
-                <p className="mt-1 text-[12px] leading-5 text-[var(--text-muted)]">
-                  待验证或冲突项会出现在右侧证据缺口里，验证通过后会汇总到此。
-                </p>
+                <div className="text-[13px] font-medium text-[var(--text-strong)]">
+                  {confirmedTotal === null ? "暂时无法确认是否已有结论" : confirmedTotal > 0
+                    ? "已确认的发现不在当前加载的记录中" : "还没有已确认结论"}
+                </div>
               </div>
             ) : (
               <ul className="ds-overview-list">

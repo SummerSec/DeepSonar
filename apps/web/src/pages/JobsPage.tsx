@@ -62,7 +62,7 @@ export function JobsPage() {
   const [params] = useSearchParams();
   const key = JSON.stringify(["status", "project", "canvas", "type", "cli", "model"].map(k => params.getAll(k)));
   const actor = useOptionalAuth()?.me?.actor;
-  const scope = [getAuthGeneration(), actor?.type, actor?.name, actor?.role, actor?.project_id, actor?.scopes, params.getAll("project")];
+  const scope = [getAuthGeneration(), actor?.type, actor?.name, actor?.role, actor?.project_id, actor?.scopes];
   return <JobDirectory key={JSON.stringify(scope)} queryKey={key} />;
 }
 
@@ -82,10 +82,11 @@ function JobDirectory({ queryKey }: { queryKey: string }) {
       return { scope, choices: [...byId.values()].slice(-4000) };
     });
   }, []);
-  return <JobQueue key={queryKey} choices={directory.choices} projectScope={directory.scope} remember={remember} />;
+  return <JobQueue queryKey={queryKey} choices={directory.choices} projectScope={directory.scope} remember={remember} />;
 }
 
-function JobQueue({ choices, projectScope, remember }: {
+function JobQueue({ queryKey, choices: allChoices, projectScope, remember }: {
+  queryKey: string;
   choices: OptionRow[];
   projectScope?: string | null;
   remember: (rows: JobSummary[] | null, scope?: string | null) => void;
@@ -95,6 +96,7 @@ function JobQueue({ choices, projectScope, remember }: {
   const statusFilter = readMultiSearchParam(searchParams, "status");
   const typeFilter = readMultiSearchParam(searchParams, "type");
   const projectFilter = readMultiSearchParam(searchParams, "project");
+  const choices = projectFilter.length ? allChoices.filter(row => projectFilter.includes(row.project_id)) : allChoices;
   const canvasFilter = readMultiSearchParam(searchParams, "canvas");
   const cliFilter = readMultiSearchParam(searchParams, "cli");
   const modelFilter = readMultiSearchParam(searchParams, "model");
@@ -113,6 +115,17 @@ function JobQueue({ choices, projectScope, remember }: {
   const stopPollingRef = useRef<(() => void) | null>(null);
 
   const [next, setNext] = useState<string | null>(null);
+  // Reset the page before rendering a different filter, without remounting the selectors or detail panel.
+  const [currentFilters, setCurrentFilters] = useState(queryKey);
+  if (currentFilters !== queryKey) {
+    setCurrentFilters(queryKey);
+    setHistory([]);
+    setRows([]);
+    setVisibleLimit(JOBS_PAGE_SIZE);
+    setNext(null);
+    setLoading(true);
+    setError(null);
+  }
   const query = useMemo(() => {
     const join = (key: string) => readMultiSearchParam(searchParams, key).join(",") || undefined;
     const projects = readMultiSearchParam(searchParams, "project");
@@ -166,7 +179,6 @@ function JobQueue({ choices, projectScope, remember }: {
           setLoading(false);
           return;
         }
-        remember(null);
         setAccessDenied(false);
         setError(String(e));
         setLoading(false);
@@ -230,13 +242,13 @@ function JobQueue({ choices, projectScope, remember }: {
         .sort((a, b) => a.name.localeCompare(b.name, "zh"));
     }
     const map = new Map(projectFilter.map(id => [id, id]));
-    for (const j of choices) {
+    for (const j of allChoices) {
       if (j.project_id) map.set(j.project_id, j.project_name ?? j.project_id.slice(0, 8));
     }
     return [...map.entries()]
       .map(([id, name]) => ({ id, name }))
       .sort((a, b) => a.name.localeCompare(b.name, "zh"));
-  }, [projects, choices, projectFilter, projectScope]);
+  }, [projects, allChoices, projectFilter, projectScope]);
 
   const canvasOptions = useMemo(() => {
     const map = new Map(canvasFilter.map(id => [id, id]));
@@ -369,7 +381,7 @@ function JobQueue({ choices, projectScope, remember }: {
           options={typeOptions.map((value) => ({ value, label: value }))}
           placeholder="全部类型"
           ariaLabel="按类型筛选"
-          emptyText={loading ? "正在读取候选项…" : "已加载记录中无匹配，可清除筛选后翻页补充"}
+          emptyText={loading ? "正在读取候选项…" : "已浏览的运行中无匹配，可清除筛选后翻页补充"}
         />
         <SearchableMultiSelect
           label="CLI 工具"
@@ -378,7 +390,7 @@ function JobQueue({ choices, projectScope, remember }: {
           options={cliFilterOptions}
           placeholder="全部 CLI"
           ariaLabel="按 CLI 工具筛选"
-          emptyText={loading ? "正在读取候选项…" : "已加载记录中无匹配，可清除筛选后翻页补充"}
+          emptyText={loading ? "正在读取候选项…" : "已浏览的运行中无匹配，可清除筛选后翻页补充"}
           optionIcon={value => <CliIcon cli={value} />}
         />
         <SearchableMultiSelect
@@ -388,7 +400,7 @@ function JobQueue({ choices, projectScope, remember }: {
           options={modelOptions.map((value) => ({ value, label: value }))}
           placeholder="全部模型"
           ariaLabel="按模型筛选"
-          emptyText={loading ? "正在读取候选项…" : "已加载记录中无匹配，可清除筛选后翻页补充"}
+          emptyText={loading ? "正在读取候选项…" : "已浏览的运行中无匹配，可清除筛选后翻页补充"}
         />
         <SearchableMultiSelect
           label="项目"
@@ -405,15 +417,9 @@ function JobQueue({ choices, projectScope, remember }: {
           options={canvasOptions.map((canvas) => ({ value: canvas.id, label: canvas.title }))}
           placeholder="全部画布"
           ariaLabel="按任务画布筛选"
-          emptyText={loading ? "正在读取候选项…" : "已加载记录中无匹配，可清除筛选后翻页补充"}
+          emptyText={loading ? "正在读取候选项…" : "已浏览的运行中无匹配，可清除筛选后翻页补充"}
         />
       </FilterBar>
-      {!accessDenied && (
-        <p className="mb-3 text-xs text-[var(--muted)]">
-          {loading ? "筛选项加载中。" : error ? "读取失败，候选项可能不完整。" : null}
-          类型、CLI、模型和画布列出已选项与当前项目范围内最近浏览的运行（最多 4000 条）。翻页可补充候选，筛选覆盖全部历史。
-        </p>
-      )}
 
       <CredentialRepairNotice message={rerunAction.message} repair={rerunAction.repair} />
       {error && (

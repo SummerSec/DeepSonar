@@ -45,6 +45,7 @@ export type OutcomeReport = {
 
 export type TaskFindingsSummaryInput = {
   open_needs_human_count: number;
+  latest_updated_at?: string | null;
   verify_status: ReadonlyArray<{ key: string; count: number }>;
 };
 
@@ -279,7 +280,7 @@ export function projectTaskOutcomeSummary(input: TaskOutcomeInput): TaskOutcomeS
     input.report,
     findings,
     facts,
-    [input.factsSummary?.latest_updated_at],
+    [input.factsSummary?.latest_updated_at, input.findingsSummary?.latest_updated_at],
   );
   const counts = {
     confirmed_count: confirmedCount,
@@ -312,6 +313,7 @@ export function projectTaskOutcomeSummary(input: TaskOutcomeInput): TaskOutcomeS
         input.report?.updated_at,
         input.report?.generated_at,
         input.factsSummary?.latest_updated_at,
+        input.findingsSummary?.latest_updated_at,
         ...findings.map((row) => row.updated_at ?? row.created_at),
         ...facts.map((row) => row.updated_at ?? row.created_at),
       ],
