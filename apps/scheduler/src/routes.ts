@@ -14,6 +14,7 @@ import { registerFindingQualityRoutes } from "./domains/project-finding-research
 import { registerFindingVerificationRoutes } from "./domains/finding-verification/routes.js";
 import { registerProgramEligibilityRoutes } from "./domains/program-eligibility/index.js";
 import { registerJobControlRoutes } from "./domains/job-control/routes.js";
+import { currentSnapshotUnresolvableBody, isSnapshotUnresolvableError } from "./domains/job-control/rerun.js";
 import { registerProjectTaskRoutes } from "./domains/project-task/routes.js";
 import { registerReportRoutes } from "./domains/report-convergence/routes.js";
 import { registerRoleConfigRoutes } from "./domains/role-config/routes.js";
@@ -41,6 +42,9 @@ import { runtimeImageHttpError } from "./runtime-images.js";
 
 export function registerRoutes(app: FastifyInstance) {
   app.setErrorHandler((error, _req, reply) => {
+    if (isSnapshotUnresolvableError(error)) {
+      return reply.code(409).send(currentSnapshotUnresolvableBody(error));
+    }
     const mapped = runtimeImageHttpError(error) ?? validationHttpError(error);
     if (mapped) return reply.code(mapped.statusCode).send(mapped.body);
     return reply.send(error);

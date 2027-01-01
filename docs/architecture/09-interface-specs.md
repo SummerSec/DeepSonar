@@ -123,6 +123,12 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 - **配对模型与草稿保护**：更换默认账号时 Web 清除旧模型与备用模型引用；若同次为新账号显式选模型则同笔提交 `default_model_ref` 与 `fallback_model_refs: []`，否则提交 `default_model_ref: null`。候选只取账号 `settings_config_json` 已配置模型，空目录或多候选均不自动选；普通保存保留未编辑模型，失效模型保持可见并要求显式修复。健康检查返回等价设置时保留编辑草稿，真实配置变化才加载新值并提示重新确认。
 - **单 Job 重跑诊断导航**：Job 详情、列表与画布单 Job 重跑保留原确认流程，读取 `SNAPSHOT_STALE` 的解析失败标记与结构化 `repair.code`（不按 `resolution_error` 自由文本猜测原因）：仅 `provider_credential_allowlist_stale` / `provider_credential_multi_match` 导向已知 Job 项目的 `settings?tab=roles` 与凭据页，普通身份漂移或其他权限/预算/租约拒绝不冒充账号失效。导航不触发重跑，请求身份隔离迟到响应，区分「已入队但刷新失败」与「入队被拒」。回归接入 `pnpm ci:unit:credential-compatibility`、`pnpm ci:unit:capability-pack` 与 `pnpm ci:integration:recovery`。
 
+### 建单与唤醒的快照冲突（#2067）
+
+管理接口创建任务、接收项目事件、直接建单或唤醒 Hub 时，角色与凭据不匹配会返回 `409 SNAPSHOT_STALE`。响应包含 `stale_fields: ["current_snapshot_unresolvable"]`、`resolution_error` 和 `next_action: "fix-current-configuration"`。有结构化修复建议时返回 `repair`。修复当前配置后再提交，不按冻结身份漂移执行 `rerun-current`。
+
+建单失败时不保留新画布和根节点。启动、继续执行、清空重试与强制恢复失败时保留原任务和暂停状态。立即运行 Hub、发送人工消息或提交评论触发同一冲突时，不写入新 Job、人工节点、消息或评论。目标已停止时的[评论保存规则](#finding-评论的停止目标拒绝1002)不变。
+
 ### 项目默认模型与创建冲突（#966）
 
 项目 CLI/凭据启用范围只约束候选，不自动确定模型。任务/Hub 显式提案优先于项目配对默认模型，再沿用全局角色模型，不恢复项目 RoleConfig 身份覆盖；入口 Hub 与后续 Worker 共用该解析路径，账号范围、健康、模型名单与镜像准入保持 fail closed。

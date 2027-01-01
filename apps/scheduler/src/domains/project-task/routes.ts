@@ -13,7 +13,6 @@ import {
   DISPATCH_CLAIM_ADVISORY_KEY,
   advancePlanTaskAfterTerminalJob,
   createJob,
-  ensureCanvasForTask,
   fixedPriorityForJob,
   globalRules,
   rulesForProject,
@@ -31,7 +30,6 @@ import { settleWorkspaceSnapshots, type WorkspaceSnapshotCleanupTarget } from ".
 import { recoverCancelledDerivedJob } from "../job-control/recovery.js";
 import {
   SNAPSHOT_STALE,
-  currentSnapshotUnresolvableBody,
   frozenSnapshotStaleDetail,
   isSnapshotUnresolvableError,
   requeueJob,
@@ -52,7 +50,6 @@ import {
 } from "../device/index.js";
 import { freezeSnapshotEnvironment } from "../../snapshot-environment.js";
 import { recordSnapshotSharedAssets, SharedAssetInputValidationError } from "../shared-assets/index.js";
-import { runtimeImageHttpError } from "../../runtime-images.js";
 import { projectJobProviderFields, projectJobSnapshot } from "../credential/projection.js";
 import {
   freezeAgentSnapshotNetworkPolicy,
@@ -510,11 +507,6 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       if (error instanceof SharedAssetInputValidationError) {
         return reply.code(error.httpStatus).send(error.toResponseBody());
       }
-      if (isSnapshotUnresolvableError(error)) {
-        return reply.code(409).send(currentSnapshotUnresolvableBody(error));
-      }
-      const mapped = runtimeImageHttpError(error);
-      if (mapped) return reply.code(mapped.statusCode).send(mapped.body);
       if (error instanceof SharedAssetScopeError) {
         // #1362：归属错误是调用方问题，返回稳定错误码而不是 500。
         return reply.code(409).send({ error: "seed findings must belong to this project", error_code: error.code });
@@ -595,6 +587,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         // #1362：创建事务里同样可能抛归属错误，必须用同一稳定响应，不能回落到通用 500。
         return reply.code(409).send({ error: "seed findings must belong to this project", error_code: error.code });
       }
+      if (isSnapshotUnresolvableError(error)) throw error;
       if (error instanceof TaskSeedInputError || (error instanceof Error && error.message.includes("finding protocol"))) {
         return reply.code(400).send({ error: error.message });
       }
@@ -653,7 +646,12 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       data: body.data,
     };
     const ingressKey = `event:${body.source}:${body.event_id}`;
-    const canvasId = await ensureCanvasForTask({
+    const { job, duplicated } = await createJob({
+      projectId: id,
+      type: "hub_reason",
+      ingressKey,
+      payload: { title, content, goal: content, trigger },
+    }, {
       projectId: id,
       title,
       target: { title, content, goal: content, trigger },
@@ -661,19 +659,13 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       triggerEventId: body.event_id,
       triggerPayload: body.data,
     });
-    const { job, duplicated } = await createJob({
-      projectId: id,
-      canvasId,
-      type: "hub_reason",
-      ingressKey,
-      payload: { title, content, goal: content, trigger },
-    });
     if (duplicated || !job) {
       const [existing] = await sql`
         SELECT * FROM jobs WHERE project_id = ${id} AND ingress_key = ${ingressKey} LIMIT 1`;
-      return reply.code(200).send({ canvas_id: canvasId, job: existing ?? null, duplicated: true });
+      if (!existing) return reply.code(409).send({ error: "事件创建冲突" });
+      return reply.code(200).send({ canvas_id: existing.canvas_id, job: existing, duplicated: true });
     }
-    return reply.code(201).send({ canvas_id: canvasId, job, duplicated: false });
+    return reply.code(201).send({ canvas_id: job.canvas_id, job, duplicated: false });
   });
 
   const setExecutionPaused = async (
@@ -1281,36 +1273,27 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     }
 
     // 无可恢复 Job：强制唤醒一轮 Hub 继续决策
-    let convergence;
-    try {
-      convergence = await sql.begin(async (tx) => {
-        // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-        const resumedConvergence = await patchCanvasConvergence(asSqlExecutor(tx), canvasId, {
-          hub_paused: false,
-          auto_stopped: false,
-          paused_reason: undefined,
-          paused_at: undefined,
-        });
-        await maybeTriggerHub(
-          // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-          asSqlExecutor(tx),
-          {
-            id: null,
-            project_id: projectId,
-            canvas_id: canvasId,
-            type: "manual",
-            priority: fixedPriorityForJob({ type: "hub_reason", purpose: "hub" }),
-          },
-          { manual: true, force: true, trigger: { kind: "resume_session" } },
-        );
-        return resumedConvergence;
+    const convergence = await sql.begin(async (tx) => {
+      const db = asSqlExecutor(tx);
+      const resumedConvergence = await patchCanvasConvergence(db, canvasId, {
+        hub_paused: false,
+        auto_stopped: false,
+        paused_reason: undefined,
+        paused_at: undefined,
       });
-    } catch (error) {
-      if (isSnapshotUnresolvableError(error)) {
-        return reply.code(409).send(currentSnapshotUnresolvableBody(error));
-      }
-      throw error;
-    }
+      await maybeTriggerHub(
+        db,
+        {
+          id: null,
+          project_id: projectId,
+          canvas_id: canvasId,
+          type: "manual",
+          priority: fixedPriorityForJob({ type: "hub_reason", purpose: "hub" }),
+        },
+        { manual: true, force: true, trigger: { kind: "resume_session" } },
+      );
+      return resumedConvergence;
+    });
     const [hub] = await sql`
       SELECT id, type, status, created_at FROM jobs
       WHERE canvas_id = ${canvasId} AND type = 'hub_reason'
@@ -1540,9 +1523,6 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       }
       if (error instanceof TaskSeedInputError) {
         return reply.code(409).send({ error: error.message, error_code: "COMPOSE_SEEDS_STALE" });
-      }
-      if (isSnapshotUnresolvableError(error)) {
-        return reply.code(409).send(currentSnapshotUnresolvableBody(error));
       }
       throw error;
     }

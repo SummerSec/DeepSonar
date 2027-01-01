@@ -84,6 +84,19 @@ const ErrorSchema = {
   required: ["error"],
 };
 
+const SnapshotConflictProperties = {
+  stale_fields: { type: "array", items: { type: "string" } },
+  resolution_error: { type: "string" },
+  next_action: { type: "string" },
+  repair: { type: "object", additionalProperties: true },
+};
+const SnapshotConflictResponse = {
+  description: "当前角色与凭据不匹配时返回 SNAPSHOT_STALE，stale_fields 包含 current_snapshot_unresolvable，next_action 为 fix-current-configuration。",
+  content: { "application/json": { schema: {
+    ...ErrorSchema, properties: { ...ErrorSchema.properties, ...SnapshotConflictProperties },
+  } } },
+};
+
 const TaskRetentionProperties = {
   ...ErrorSchema.properties,
   retained: {
@@ -1429,10 +1442,10 @@ const OPS: Op[] = [
         } } },
       },
       "409": {
-        description: "必要契约条件阻塞、shared_asset_inputs 提交前升版冲突（shared_asset_input_superseded，需用户确认且保留草稿）或既有任务/配置冲突；未创建任务",
+        description: "必要契约条件阻塞、shared_asset_inputs 提交前升版冲突（shared_asset_input_superseded，需用户确认且保留草稿）或配置冲突时不创建任务。" + SnapshotConflictResponse.description,
         content: { "application/json": { schema: {
           type: "object", properties: {
-            error: { type: "string" }, error_code: { type: "string" },
+            ...ErrorSchema.properties, ...SnapshotConflictProperties,
             requires_user_confirmation: { type: "boolean" },
             preserve_draft: { type: "boolean" },
             shared_asset_input_errors: { type: "array", items: { type: "object" } },
@@ -1550,6 +1563,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/projects/{id}/events",
     summary: "注入外部事件（source+event_id 幂等）",
+    responses: { "409": SnapshotConflictResponse },
     scope: "tasks:write",
     tags: ["Tasks"],
     body: {
@@ -1692,6 +1706,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/canvases/{id}/messages",
     summary: "发送人工消息或回复指定人工请求",
+    responses: { "409": SnapshotConflictResponse },
     description: "message_id 是客户端 UUID 幂等键；同 ID 更改目标、hub_mode、resume_from_job_id、parallel_dispatch 授权位、版本、正文或附件返回 409。target.kind=hub 在无活跃 Hub 时尝试自动唤醒，若任务已归档、已完成交付或 Hub 轮次达上限则返回结构化 409（HUB_WAKE_CANVAS_ARCHIVED / HUB_WAKE_TASK_FINISHED / HUB_WAKE_BUDGET_EXHAUSTED / HUB_WAKE_UNAVAILABLE）；支持可选 hub_mode（auto | fresh | resume）与 resume_from_job_id（仅限同画布终态历史 Hub）：底层仍创建新 hub_reason Job 并保持历史只读不可变，导入范围严格限定于所选历史 Hub 自身对话与该轮消息（scope=selected_hub_only，不混入其他成员或其他轮次消息），画布已有活跃 Hub 时携带 resume_from_job_id 返回 409 HUB_RESUME_CONFLICT_ACTIVE_HUB，源无效返回 409 HUB_RESUME_SOURCE_INVALID；符合安全投影边界的 Pi 旧 Hub 优先走 restricted_native 受限原生对话导入，DSH 或含压缩/OM 的旧 Hub 自动降级为 structured_excerpt 结构化摘录续接并在 202 回执（hub_resume）、审计及过程流诊断中如实标注；普通消息（parallel_dispatch 省略或 false）严格保持 canvas_busy 与 waiting_human 调度门禁不变，仅显式传入 target.parallel_dispatch=true 时才授权目标 Hub 豁免 canvas_busy（仍遵守 activeHub、waiting_human、pendingHubOlder、root_finished 与 Plan v2 约束）并记入审计；若任务处于暂停态，202 响应携带 canvas_paused=true 仅标明保存时的画布暂停状态，不阻止已有活跃 Attempt 接收投递，也不承诺解除暂停后的具体调度时机。target.kind=request 须携带 request_id/expected_revision，先保存回复并返回 202/reply_saved；断点准备、暂停或外部效果阻塞时回复仍保留。Scheduler 经文件完整性、旧进程退出、预算、快照、授权及队列准入后分配唯一新执行；泛 job/hub 消息不能恢复 waiting_human。附件仍需同项目 active project-scope 与 assets:read。注入 unknown 不自动重发，ACK 与完成分别记账。",
     scope: "tasks:write",
     tags: ["Tasks"],
@@ -2032,7 +2047,7 @@ const OPS: Op[] = [
     description: "不清除定时计划，也不重试 failed/orphan/cancelled Job；归档任务返回 409。",
     scope: "jobs:control",
     tags: ["Tasks"],
-    responses: { "200": TaskExecutionControlResponseSchema },
+    responses: { "200": TaskExecutionControlResponseSchema, "409": SnapshotConflictResponse },
   },
   {
     method: "post",
@@ -2042,7 +2057,7 @@ const OPS: Op[] = [
       "画布无活动 Job 时，先将全部启动中断的 role Worker 原地重新入队；旧 Attempt 与 unknown/never effect 保留且不自动重放。批次或单 Job 中任一冻结快照相对当前受治理身份过期时返回 409 SNAPSHOT_STALE 与 job_ids，不会静默使用旧模型；调用方应逐 Job 使用 rerun-current。无中断批次时才恢复单个可恢复 Job或唤醒 Hub。唤醒 Hub 时若当前 RoleConfig/Credential 无法解析，同样返回 409 SNAPSHOT_STALE。",
     scope: "jobs:control",
     tags: ["Tasks"],
-    responses: { "200": TaskResumeResponseSchema },
+    responses: { "200": TaskResumeResponseSchema, "409": SnapshotConflictResponse },
   },
   {
     method: "post",
@@ -2052,7 +2067,12 @@ const OPS: Op[] = [
     scope: "jobs:control",
     tags: ["Tasks"],
     successStatus: "201",
-    responses: { "409": TaskConflictResponse },
+    responses: { "409": {
+      description: TaskConflictResponse.description + SnapshotConflictResponse.description,
+      content: { "application/json": { schema: {
+        ...ErrorSchema, properties: { ...TaskRetentionProperties, ...SnapshotConflictProperties },
+      } } },
+    } },
   },
   {
     method: "get",
@@ -2172,7 +2192,7 @@ const OPS: Op[] = [
       "400": { description: "固定只读摘要缺少显式许可，或包含额外输入。" },
       "403": { description: "项目范围不匹配，或调用方不是已认证管理员用户。" },
       "409": {
-        description: "运行镜像尚未准备完成时可轮询 pull-status。固定只读摘要无法冻结项目、模型、真实沙箱或创建期许可时也返回 409。",
+        description: "运行镜像尚未准备完成时可轮询 pull-status。固定只读摘要无法冻结项目、模型、真实沙箱或创建期许可时也返回 409。" + SnapshotConflictResponse.description,
         content: {
           "application/json": {
             schema: {
@@ -2180,7 +2200,8 @@ const OPS: Op[] = [
               required: ["error", "error_code"],
               properties: {
                 error: { type: "string" },
-                error_code: { type: "string", enum: ["runtime_image_not_ready", "NATIVE_STATUS_SUMMARY_UNAVAILABLE", "PTY_CONTINUATION_CONSENT_DENIED"] },
+                ...SnapshotConflictProperties,
+                error_code: { type: "string", enum: ["runtime_image_not_ready", "NATIVE_STATUS_SUMMARY_UNAVAILABLE", "PTY_CONTINUATION_CONSENT_DENIED", "SNAPSHOT_STALE", "unsupported_config"] },
                 image_key: { type: "string", nullable: true },
                 readiness: { type: "string", enum: ["ready", "preparing", "unavailable", "error"] },
                 preparing: { type: "boolean" },
@@ -4568,6 +4589,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/findings/{id}/comments",
     summary: "新增 Finding 评论",
+    responses: { "409": SnapshotConflictResponse },
     description:
       "request_hub 默认 true：已 confirmed 的 Finding 评论后按既有暂停、轮次等准入尝试唤醒 Hub；已停止 objective 返回 hub.hub_queued=false、reason=plan_objective_stopped，评论仍以 201 保存，但不创建人工节点或清除暂停原因。该请求不具有 run-hub-now 的 manual 权限，也不修改 objective revision/预算。响应 hub 字段回报是否入队及原因（含 not_confirmed / request_hub_false）。",
     scope: "findings:write",
@@ -4680,6 +4702,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/canvases/{id}/convergence/resume",
     summary: "恢复画布 Hub 收敛",
+    responses: { "409": SnapshotConflictResponse },
     description: "body 可选 {force_hub}；force_hub=true 时同事务内强制唤醒一轮 Hub。",
     scope: "jobs:control",
     tags: ["Tasks"],
@@ -4705,6 +4728,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/canvases/{id}/convergence/run-hub-now",
     summary: "立即唤醒一轮 Hub",
+    responses: { "409": SnapshotConflictResponse },
     description: "no body；已有活动 Hub 时不重复入队，返回 ok 与最新 convergence。",
     scope: "jobs:control",
     tags: ["Tasks"],

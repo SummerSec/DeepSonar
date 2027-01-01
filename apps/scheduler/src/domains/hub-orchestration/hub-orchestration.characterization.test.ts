@@ -115,7 +115,7 @@ test("Hub application keeps no-op guards before touching the transaction", async
     queryCount += 1;
     return Promise.resolve([]);
   }) as never;
-  const app = createHubOrchestrationApplication(fakeTx, {
+  const app = createHubOrchestrationApplication({
     rulesForProject: async () => ({
       minVerifySeverity: "high",
       auditTimeoutSec: 60,
@@ -167,7 +167,7 @@ test("stopped objectives suppress automatic and forced Hub wakes without resetti
         throw continued;
       };
       const tx = Object.assign(query, { json: (value: unknown) => value }) as unknown as HubOrchestrationTransaction;
-      const app = createHubOrchestrationApplication(tx, {
+      const app = createHubOrchestrationApplication({
         rulesForProject: async () => ({ minVerifySeverity: "high", auditTimeoutSec: 60, hubEnabled: true, maxHubRounds: 3 }),
         lockCanvasForConvergence: async () => { locked = true; return true; },
         readCanvasConvergence: async () => { throw continued; },
@@ -255,7 +255,7 @@ function settlementFixture(branch: "stalled" | "guardrail" | "report-dispatch", 
       },
       settleStalledFinding: async (inner) => { await settle(inner); return true; },
     };
-    const app = createHubOrchestrationApplication(tx, ports);
+    const app = createHubOrchestrationApplication(ports);
     await app.maybeTriggerHub(tx, { id: "worker", project_id: "project", canvas_id: "canvas", type: "audit" });
   };
   return { run, patches, reportCalls: () => reportCalls, counts: () => ({ attempts, settlementCalls, queriesAfterAbort, gateCalls }) };
@@ -679,7 +679,7 @@ test("#1771 maybeTriggerHub 在 completionRecovery 唤醒时不被被动 waiting
     remaining: 0,
   };
 
-  const app = createHubOrchestrationApplication(fakeTx, {
+  const app = createHubOrchestrationApplication({
     rulesForProject: async () => ({
       minVerifySeverity: "high",
       auditTimeoutSec: 60,
@@ -753,7 +753,7 @@ test("hasActiveRunnableJobs 在 idleWake 路径排除在飞 report Job，避免�
         throw continued;
       };
       const tx = Object.assign(query, { json: (value: unknown) => value }) as unknown as HubOrchestrationTransaction;
-      const app = createHubOrchestrationApplication(tx, {
+      const app = createHubOrchestrationApplication({
         rulesForProject: async () => ({
           minVerifySeverity: "high",
           auditTimeoutSec: 60,

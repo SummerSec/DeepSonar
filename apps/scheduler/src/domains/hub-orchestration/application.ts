@@ -1,4 +1,3 @@
-import { sql } from "../../db.js";
 import { asSqlExecutor } from "../../db-types.js";
 import { asJsonRecord } from "../../json-record.js";
 import { frozenRuntimeKnobsFromSnapshot } from "../../runtime-knobs.js";
@@ -32,7 +31,6 @@ import type {
   HubCanvasConvergence,
   HubCanvasJobTerminalStatus,
   HubJobRecord,
-  HubOrchestrationDatabase,
   HubOrchestrationPorts,
   HubOrchestrationTransaction,
 } from "./ports.js";
@@ -96,7 +94,7 @@ export interface HubOrchestrationApplication {
     terminalStatus: HubCanvasJobTerminalStatus,
     opts?: Pick<HubTriggerOptions, "sourceNodeIds" | "trigger">,
   ): Promise<void>;
-  triggerHubFromHumanComment(input: HubHumanCommentInput): Promise<HubHumanCommentResult>;
+  triggerHubFromHumanComment(tx: HubOrchestrationTransaction, input: HubHumanCommentInput): Promise<HubHumanCommentResult>;
   triggerCompletionRecovery(tx: HubOrchestrationTransaction, job: HubJobRecord, state: CompletionRecoveryState): Promise<boolean>;
 }
 
@@ -107,7 +105,6 @@ export interface HubOrchestrationApplication {
  * transaction for a terminal/recovery path.
  */
 export function createHubOrchestrationApplication(
-  db: HubOrchestrationDatabase = sql,
   ports: HubOrchestrationPorts,
 ): HubOrchestrationApplication {
   async function hasActiveBlockingVerify(
@@ -628,8 +625,8 @@ export function createHubOrchestrationApplication(
     }
   }
 
-  async function triggerHubFromHumanComment(input: HubHumanCommentInput): Promise<HubHumanCommentResult> {
-    const [finding] = await db`
+  async function triggerHubFromHumanComment(tx: HubOrchestrationTransaction, input: HubHumanCommentInput): Promise<HubHumanCommentResult> {
+    const [finding] = await tx`
       SELECT f.id, f.project_id, f.verify_status, f.disposition, f.title, f.node_id, f.job_id,
              j.canvas_id, j.priority
       FROM findings f
@@ -647,94 +644,87 @@ export function createHubOrchestrationApplication(
     const projectId = finding.project_id as string;
     const preview = input.commentBody.trim().slice(0, 500);
     let hubJobId: string | undefined;
-    let stoppedObjective = false;
+    if (!await ports.lockCanvasForConvergence(tx, canvasId)) {
+      return { hub_queued: false, reason: "hub_not_queued", canvas_id: canvasId };
+    }
+    const [canvas] = await tx`SELECT target_json FROM canvases WHERE id=${canvasId} AND project_id=${projectId}`;
+    if (readPersistedPlanObjective(canvas?.target_json)?.status === "stopped") {
+      // A comment remains recorded, but does not restart the stopped objective
+      // or leave an open human node/clear its explanation after a refused wake.
+      return { hub_queued: false, reason: "plan_objective_stopped", canvas_id: canvasId };
+    }
+    const [findingNode] = finding.node_id
+      ? await tx`SELECT id, x, y FROM canvas_nodes WHERE id = ${finding.node_id as string}`
+      : [null];
+    const x = findingNode ? (findingNode.x as number) + 40 : 200;
+    const y = findingNode ? (findingNode.y as number) + 160 : 400;
+    const [humanNode] = await tx`
+      INSERT INTO canvas_nodes ${tx({
+        canvas_id: canvasId,
+        job_id: null,
+        node_type: "human",
+        title: `人工评论：${String(finding.title).slice(0, 80)}`,
+        body_json: {
+          reason: preview,
+          kind: "finding_comment",
+          finding_id: input.findingId,
+          comment_id: input.commentId,
+          author: input.authorName,
+        } as never,
+        x,
+        y,
+        status: "open",
+      })}
+      RETURNING id`;
+    if (findingNode) {
+      await ports.insertEdgeIfAbsent(tx, canvasId, findingNode.id as string, humanNode.id as string, "next");
+    }
 
-    await db.begin(async (rawTx) => {
-      // SAFETY: rawTx is the open postgres.js transaction; this domain uses
-      // only its tagged-query/json operations through the shared handle type.
-      const tx = rawTx as unknown as HubOrchestrationTransaction;
-      if (!await ports.lockCanvasForConvergence(tx, canvasId)) return;
-      const [canvas] = await tx`SELECT target_json FROM canvases WHERE id=${canvasId} AND project_id=${projectId}`;
-      if (readPersistedPlanObjective(canvas?.target_json)?.status === "stopped") {
-        // A comment remains recorded, but does not restart the stopped objective
-        // or leave an open human node/clear its explanation after a refused wake.
-        stoppedObjective = true;
-        return;
-      }
-      const [findingNode] = finding.node_id
-        ? await tx`SELECT id, x, y FROM canvas_nodes WHERE id = ${finding.node_id as string}`
-        : [null];
-      const x = findingNode ? (findingNode.x as number) + 40 : 200;
-      const y = findingNode ? (findingNode.y as number) + 160 : 400;
-      const [humanNode] = await tx`
-        INSERT INTO canvas_nodes ${tx({
-          canvas_id: canvasId,
-          job_id: null,
-          node_type: "human",
-          title: `人工评论：${String(finding.title).slice(0, 80)}`,
-          body_json: {
-            reason: preview,
-            kind: "finding_comment",
-            finding_id: input.findingId,
-            comment_id: input.commentId,
-            author: input.authorName,
-          } as never,
-          x,
-          y,
-          status: "open",
-        })}
-        RETURNING id`;
-      if (findingNode) {
-        await ports.insertEdgeIfAbsent(tx, canvasId, findingNode.id as string, humanNode.id as string, "next");
-      }
-
-      await ports.patchCanvasConvergence(tx, canvasId, {
-        auto_stopped: false,
-        paused_reason: undefined,
-        paused_at: undefined,
-      });
-
-      const before = await tx`
-        SELECT id FROM jobs WHERE canvas_id = ${canvasId} AND type = 'hub_reason'
-          AND status IN ('pending','claimed','provisioning','running') LIMIT 1`;
-      await maybeTriggerHub(
-        tx,
-        {
-          id: finding.job_id,
-          project_id: projectId,
-          canvas_id: canvasId,
-          type: "human_comment",
-          priority: ports.fixedPriorityForJob({ type: "hub_reason", purpose: "hub" }),
-        },
-        {
-          force: true,
-          sourceNodeIds: [humanNode.id as string, ...(findingNode ? [findingNode.id as string] : [])],
-          trigger: {
-            kind: "human_comment",
-            finding_id: input.findingId,
-            comment_id: input.commentId,
-            author: input.authorName,
-            comment_preview: preview,
-            finding_title: finding.title,
-          },
-        },
-      );
-
-      const after = await tx`
-        SELECT id FROM jobs WHERE canvas_id = ${canvasId} AND type = 'hub_reason'
-          AND status IN ('pending','claimed','provisioning','running')
-        ORDER BY created_at DESC LIMIT 1`;
-      if (after[0] && (!before[0] || before[0].id !== after[0].id)) {
-        hubJobId = after[0].id as string;
-        await tx`
-          UPDATE canvas_nodes SET title = 'Hub 人工反馈决策', updated_at = now()
-          WHERE job_id = ${hubJobId} AND node_type = 'job'`;
-      }
+    await ports.patchCanvasConvergence(tx, canvasId, {
+      auto_stopped: false,
+      paused_reason: undefined,
+      paused_at: undefined,
     });
 
-    if (stoppedObjective) return { hub_queued: false, reason: "plan_objective_stopped", canvas_id: canvasId };
+    const before = await tx`
+      SELECT id FROM jobs WHERE canvas_id = ${canvasId} AND type = 'hub_reason'
+        AND status IN ('pending','claimed','provisioning','running') LIMIT 1`;
+    await maybeTriggerHub(
+      tx,
+      {
+        id: finding.job_id,
+        project_id: projectId,
+        canvas_id: canvasId,
+        type: "human_comment",
+        priority: ports.fixedPriorityForJob({ type: "hub_reason", purpose: "hub" }),
+      },
+      {
+        force: true,
+        sourceNodeIds: [humanNode.id as string, ...(findingNode ? [findingNode.id as string] : [])],
+        trigger: {
+          kind: "human_comment",
+          finding_id: input.findingId,
+          comment_id: input.commentId,
+          author: input.authorName,
+          comment_preview: preview,
+          finding_title: finding.title,
+        },
+      },
+    );
+
+    const after = await tx`
+      SELECT id FROM jobs WHERE canvas_id = ${canvasId} AND type = 'hub_reason'
+        AND status IN ('pending','claimed','provisioning','running')
+      ORDER BY created_at DESC LIMIT 1`;
+    if (after[0] && (!before[0] || before[0].id !== after[0].id)) {
+      hubJobId = after[0].id as string;
+      await tx`
+        UPDATE canvas_nodes SET title = 'Hub 人工反馈决策', updated_at = now()
+        WHERE job_id = ${hubJobId} AND node_type = 'job'`;
+    }
+
     if (!hubJobId) {
-      const conv = await ports.readCanvasConvergence(db, canvasId);
+      const conv = await ports.readCanvasConvergence(tx, canvasId);
       if (conv.hub_paused) return { hub_queued: false, reason: "hub_paused", canvas_id: canvasId };
       return { hub_queued: false, reason: "hub_not_queued", canvas_id: canvasId };
     }

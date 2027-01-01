@@ -58,7 +58,7 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       return job;
     };
     // Real orchestration SQL; only snapshot resolution and unused external/domain ports are fixtures.
-    const orchestration = createHubOrchestrationApplication(sql, {
+    const orchestration = createHubOrchestrationApplication({
       rulesForProject: async () => ({ minVerifySeverity: "high", auditTimeoutSec: 3600, hubEnabled: true, maxHubRounds: 10 }),
       lockCanvasForConvergence: async (db, id) => (await db`SELECT id FROM canvases WHERE id=${id!} FOR UPDATE`).length === 1,
       readCanvasConvergence: async (db, id) => {
