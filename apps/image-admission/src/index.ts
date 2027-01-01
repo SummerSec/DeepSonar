@@ -14,7 +14,7 @@ import {
   wrapCosignVerifyError,
 } from "./cosign-verify.js";
 import { normalizePreferredRegistry, pullAdmissionRuntimeImage, selectAdmissionImageRef } from "./registry-ref.js";
-import { formatBackgroundTaskFailure, parseRemovableScannerContainerIds } from "./probe-cleanup.js";
+import { cleanupAdmissionProbes, formatBackgroundTaskFailure, removeAdmissionProbe } from "./probe-cleanup.js";
 import { resolveScannerImages, type ScannerName } from "./scanner-config.js";
 import { SCAN_VOLUME_MOUNT, sweepScanVolume } from "./scan-volume-hygiene.js";
 import {
@@ -31,7 +31,8 @@ import {
 import { normalizeAdmissionToolsManifest } from "./tool-manifest.js";
 import {
   ACTIVE_RESCAN_JOB_STATUSES,
-  ADMISSION_SCANNER_LABEL,
+  ADMISSION_PROBE_LABEL,
+  admissionLabels,
   buildClamavRunArgs,
   buildScannerRunArgs,
   resolveFailedRescanBackoffSec,
@@ -51,10 +52,10 @@ const scanSweepMs = Math.max(60_000, Number(process.env.DEEPSONAR_IMAGE_SCAN_SWE
 const preferredRegistry = normalizePreferredRegistry(process.env.DEEPSONAR_IMAGE_REGISTRY ?? "");
 const allowedRegistries = new Set((process.env.DEEPSONAR_ALLOWED_IMAGE_REGISTRIES ?? "ghcr.io,docker.io,registry-1.docker.io").split(",").map((value) => value.trim().toLowerCase()).filter(Boolean));
 const scannerImages = resolveScannerImages();
-const scanVolume = process.env.DEEPSONAR_IMAGE_SCAN_VOLUME ?? "deepsonar_admission_scan";
+const scanVolume = process.env.DEEPSONAR_IMAGE_SCAN_VOLUME?.trim() || "deepsonar_admission_scan";
+const instanceId = process.env.DEEPSONAR_IMAGE_ADMISSION_INSTANCE_ID?.trim() || scanVolume;
 const trivyCacheVolume = resolveTrivyCacheVolume();
 const trivyDbRepository = resolveTrivyDbRepository();
-const ADMISSION_PROBE_LABEL = "deepsonar.resource=image-admission-probe";
 const activeScannerContainers = new Set<string>();
 const sql = postgres(databaseUrl, { max: 2, connection: { application_name: "deepsonar-image-admission" } });
 
@@ -118,43 +119,16 @@ async function docker(args: string[], timeout = 15 * 60_000, signal?: AbortSigna
   return stdout.trim();
 }
 
-function isMissingContainer(error: unknown): boolean {
-  const value = error as { stderr?: unknown; stdout?: unknown; message?: unknown };
-  return [value?.stderr, value?.stdout, value?.message, error]
-    .map((part) => String(part ?? ""))
-    .some((part) => /no such container|container .* (?:not found|does not exist)/i.test(part));
-}
-
-async function removeAdmissionProbe(containerId: string): Promise<void> {
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= 5; attempt += 1) {
-    try {
-      await docker(["rm", "-f", containerId], 120_000);
-      return;
-    } catch (error) {
-      if (isMissingContainer(error)) return;
-      lastError = error;
-      if (attempt < 5) await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** (attempt - 1)));
-    }
-  }
-  throw lastError;
-}
-
-async function cleanupAdmissionProbes(): Promise<void> {
-  const probeIds = (await docker(["ps", "-aq", "--filter", `label=${ADMISSION_PROBE_LABEL}`], 30_000))
-    .split(/\s+/u)
-    .filter(Boolean);
-  const scannerListing = await docker([
-    "ps", "-a",
-    "--filter", `label=${ADMISSION_SCANNER_LABEL}`,
-    "--format", "{{.ID}}\t{{.State}}",
-  ], 30_000);
-  const scannerIds = parseRemovableScannerContainerIds(scannerListing);
-  for (const id of new Set([...probeIds, ...scannerIds])) {
-    await removeAdmissionProbe(id).catch((error) => {
-      console.error(`[image-admission] probe cleanup failed ${id}:`, error instanceof Error ? error.message : error);
-    });
-  }
+function cleanupStaleContainers() {
+  return cleanupAdmissionProbes({
+    instanceId,
+    docker,
+    activeScanIds: async () => {
+      const rows = await sql<{ id: string }[]>`
+        SELECT id FROM runtime_image_scans WHERE status IN ('claimed', 'running')`;
+      return new Set(rows.map(row => row.id));
+    },
+  });
 }
 
 // 仅清理本进程命名的扫描容器。续期因数据库断开而失败时，清理不能再依赖数据库。
@@ -176,7 +150,7 @@ async function runNamedScanner(
     return await docker(dockerArgs, timeout, signal);
   } catch (error) {
     if (signal.aborted) await stopOwnedScanner(containerName);
-    else await removeAdmissionProbe(containerName).catch(() => {});
+    else await removeAdmissionProbe(docker, containerName, "owned").catch(() => {});
     throw error;
   } finally {
     activeScannerContainers.delete(containerName);
@@ -193,6 +167,7 @@ async function scanner(name: keyof typeof scannerImages, args: string[], scanId:
       scannerImage: requireImmutableScanner(name),
       scannerName: name,
       containerName,
+      instanceId,
       workerId,
       scanId,
       args,
@@ -314,7 +289,8 @@ async function inspectAndScanAuthorized(row: ClaimedScan, signal: AbortSignal) {
   const manualRequired = isOfficialSource(row.source_kind);
   assertRuntimeManualLabel(labels, manualRequired);
 
-  const hardening = ["run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--cpus", "1", "--memory", "1g", "--pids-limit", "256", "--entrypoint", "sh", resolvedRef, "-lc"];
+  const probeLabels = admissionLabels(ADMISSION_PROBE_LABEL, { instanceId, workerId, scanId });
+  const hardening = ["run", "--rm", ...probeLabels, "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--cpus", "1", "--memory", "1g", "--pids-limit", "256", "--entrypoint", "sh", resolvedRef, "-lc"];
   const manifestText = await scanDocker([...hardening, "cat /opt/deepsonar/tool-manifest.json && test -x /bin/sh && test -d /workspace"]);
   const manifest = JSON.parse(manifestText) as { contract?: string; tools?: unknown[]; platforms?: string[]; manual?: unknown };
   const toolsManifestSha256 = (await scanDocker([...hardening, "sha256sum /opt/deepsonar/tool-manifest.json | cut -d' ' -f1"])).trim();
@@ -336,13 +312,7 @@ async function inspectAndScanAuthorized(row: ClaimedScan, signal: AbortSignal) {
   await scanDocker([...hardening, "git --version && rg --version && jq --version && file --version && python3 --version && node --version"]);
   const setuid = (await scanDocker([...hardening, "find / -xdev -type f -perm /6000 -print 2>/dev/null || true"])).split("\n").filter(Boolean);
 
-  const probeId = await scanDocker([
-    "create",
-    "--label", "deepsonar.managed=true",
-    "--label", ADMISSION_PROBE_LABEL,
-    "--label", `deepsonar.scan=${scanId}`,
-    resolvedRef,
-  ]);
+  const probeId = await scanDocker(["create", ...probeLabels, resolvedRef]);
   const archivePath = `${SCAN_VOLUME_MOUNT}/${scanId}.tar`;
   let probeError: unknown;
   try {
@@ -356,6 +326,7 @@ async function inspectAndScanAuthorized(row: ClaimedScan, signal: AbortSignal) {
       buildClamavRunArgs({
         scannerImage: requireImmutableScanner("clamav"),
         containerName: scannerContainerName("clamav", scanId),
+        instanceId,
         workerId,
         scanId,
         scanVolume,
@@ -366,7 +337,7 @@ async function inspectAndScanAuthorized(row: ClaimedScan, signal: AbortSignal) {
   } catch (error) {
     probeError = error;
   } finally {
-    const cleanup = signal.aborted ? stopOwnedScanner(probeId) : removeAdmissionProbe(probeId);
+    const cleanup = signal.aborted ? stopOwnedScanner(probeId) : removeAdmissionProbe(docker, probeId, "owned");
     const cleanupError = await cleanup.then(() => undefined, (error) => error);
     await unlink(archivePath).catch(() => {});
     if (probeError) throw probeError;
@@ -672,7 +643,7 @@ const maintenance = createAdmissionMaintenanceGate({
       ["tick", tick, pollMs],
       ["checkTrackedTags", checkTrackedTags, updateCheckMs],
       ["queueContinuousRescans", queueContinuousRescans, continuousRescanMs],
-      ["cleanupAdmissionProbes", cleanupAdmissionProbes, 5 * 60_000],
+      ["cleanupAdmissionProbes", cleanupStaleContainers, 5 * 60_000],
       ["sweepScanVolumeTask", sweepScanVolumeTask, scanSweepMs],
     ] as const) {
       const timer = setInterval(() => launch(name, task), interval);
@@ -680,7 +651,7 @@ const maintenance = createAdmissionMaintenanceGate({
     }
     launch("tick", tick);
     launch("queueContinuousRescans", queueContinuousRescans);
-    launch("cleanupAdmissionProbes", cleanupAdmissionProbes);
+    launch("cleanupAdmissionProbes", cleanupStaleContainers);
     launch("sweepScanVolumeTask", sweepScanVolumeTask);
   },
 });

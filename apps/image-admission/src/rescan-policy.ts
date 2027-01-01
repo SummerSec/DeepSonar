@@ -14,7 +14,21 @@ export const ACTIVE_RESCAN_JOB_STATUSES = [
   "waiting_human",
 ] as const;
 
+export const ADMISSION_PROBE_LABEL = "deepsonar.resource=image-admission-probe";
 export const ADMISSION_SCANNER_LABEL = "deepsonar.resource=image-admission-scanner";
+
+type AdmissionOwner = { instanceId: string; workerId: string; scanId: string };
+
+export function admissionLabels(resource: typeof ADMISSION_PROBE_LABEL | typeof ADMISSION_SCANNER_LABEL, owner: AdmissionOwner): string[] {
+  return [
+    "--label", "deepsonar.managed=true",
+    "--label", resource,
+    "--label", `deepsonar.instance=${owner.instanceId}`,
+    "--label", `deepsonar.worker=${owner.workerId}`,
+    "--label", `deepsonar.scan=${owner.scanId}`,
+  ];
+}
+
 export const DEFAULT_TRIVY_CACHE_VOLUME = "deepsonar_trivy_cache";
 export const TRIVY_CACHE_DIR = "/root/.cache";
 export const DEFAULT_FAILED_RESCAN_BACKOFF_SEC = 3_600;
@@ -42,12 +56,10 @@ export function scannerContainerName(scannerName: ScannerName, scanId?: string):
   return `deepsonar-admission-${scannerName}-${scope}-${nonce}`;
 }
 
-export function buildScannerRunArgs(input: {
+export function buildScannerRunArgs(input: AdmissionOwner & {
   scannerImage: string;
   scannerName: ScannerName;
   containerName: string;
-  workerId: string;
-  scanId?: string;
   args: string[];
   trivyCacheVolume?: string;
   trivyDbRepository?: string;
@@ -58,13 +70,7 @@ export function buildScannerRunArgs(input: {
     "--rm",
     "--name",
     input.containerName,
-    "--label",
-    "deepsonar.managed=true",
-    "--label",
-    ADMISSION_SCANNER_LABEL,
-    "--label",
-    `deepsonar.worker=${input.workerId}`,
-    ...(input.scanId ? ["--label", `deepsonar.scan=${input.scanId}`] : []),
+    ...admissionLabels(ADMISSION_SCANNER_LABEL, input),
     "--network",
     "bridge",
     "-v",
@@ -93,11 +99,9 @@ export function buildScannerRunArgs(input: {
   return [...dockerArgs, input.scannerImage, ...effectiveArgs];
 }
 
-export function buildClamavRunArgs(input: {
+export function buildClamavRunArgs(input: AdmissionOwner & {
   scannerImage: string;
   containerName: string;
-  workerId: string;
-  scanId: string;
   scanVolume: string;
   archivePath: string;
 }): string[] {
@@ -106,14 +110,7 @@ export function buildClamavRunArgs(input: {
     "--rm",
     "--name",
     input.containerName,
-    "--label",
-    "deepsonar.managed=true",
-    "--label",
-    ADMISSION_SCANNER_LABEL,
-    "--label",
-    `deepsonar.worker=${input.workerId}`,
-    "--label",
-    `deepsonar.scan=${input.scanId}`,
+    ...admissionLabels(ADMISSION_SCANNER_LABEL, input),
     "--network",
     "none",
     "-v",
