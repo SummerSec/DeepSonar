@@ -138,6 +138,10 @@ describe("waiting list and #1918 canvas wait attribution", { skip: !databaseUrl 
         assert.equal(res.json().error_code, code);
       };
       for (const key of ["canvas_ids", "project_ids"]) await rejected(key + "=bad-id", 400, "INVALID_ID");
+      await rejected(`project_id=${projectId}&project_ids=${projectId}`, 400, "INVALID_ID");
+      await rejected(`canvas_id=${canvasId}&canvas_ids=${canvasId}`, 400, "INVALID_ID");
+      await rejected("project_ids=", 400, "INVALID_ID");
+      await rejected("canvas_ids=", 400, "INVALID_ID");
       await rejected("canvas_ids=" + randomUUID(), 404, "NOT_FOUND");
       await rejected(`project_ids=${projectId}&canvas_ids=${otherCanvas}`, 403, "PROJECT_MISMATCH");
       await rejected("model=" + Array(101).fill("demo").join(","), 400, "INVALID_FILTER");

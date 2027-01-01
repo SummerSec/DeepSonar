@@ -185,9 +185,11 @@ test("#1944 JobsPage 首屏立即渲染筛选结构，50 条数据分批展示�
       if (query?.project_ids === "proj-1,proj-2") throw new Error("HTTP 503");
       const start = Number(query?.after ?? 0);
       const items = Array.from({ length: Math.min(50, 205 - start) }, (_, i) => makeJob(start + i + 1));
+      if (start === 0) items[1] = { ...items[1]!, status: "failed" };
       const more = start + items.length < 205;
       return { actor_project_id: null, items, next_cursor: more ? String(start + items.length) : null, has_more: more };
     },
+    rerunJobCurrent: async () => ({}),
     job: async () => {
       detailLoads++;
       return {
@@ -207,12 +209,30 @@ test("#1944 JobsPage 首屏立即渲染筛选结构，50 条数据分批展示�
     },
   });
   await act(async () => root.render(
-    <MemoryRouter key="multi" initialEntries={["/jobs?job=job-001"]}>
+    <MemoryRouter key="multi" initialEntries={["/jobs"]}>
       <ConfirmDialogProvider><JobsPage /></ConfirmDialogProvider>
     </MemoryRouter>,
   ));
   assert.equal(summaryLoads, 0, "作业详情已有目标，不额外获取画布摘要");
   assert.equal("canvas" in api, false);
+  const rerun = [...document.querySelectorAll<HTMLButtonElement>("tbody button")].find(b => b.textContent === "当前配置重跑");
+  assert.ok(rerun);
+  await act(async () => rerun.click());
+  const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(b => b.textContent === "当前配置重跑");
+  assert.ok(confirm);
+  await act(async () => confirm.click());
+  assert.match(document.body.textContent ?? "", /已按当前配置重新入队/);
+  const beforeDrawer = queries.length;
+  const openDetail = () => document.querySelector<HTMLElement>("tbody tr")!.click();
+  await act(async () => openDetail());
+  assert.equal(detailLoads, 1);
+  assert.equal(queries.length, beforeDrawer);
+  assert.match(document.body.textContent ?? "", /已按当前配置重新入队/);
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关闭运行详情"]')!.click());
+  assert.equal(queries.length, beforeDrawer);
+  assert.match(document.body.textContent ?? "", /已按当前配置重新入队/);
+  await act(async () => openDetail());
+  const detailCount = detailLoads;
   for (let i = 1; i <= 4; i++) {
     await act(async () => pageButton("下一页").click());
     assert.equal(queries.at(-1)?.after, String(i * 50));
@@ -233,7 +253,7 @@ test("#1944 JobsPage 首屏立即渲染筛选结构，50 条数据分批展示�
   }
   assert.equal(queries.at(-1)?.project_ids, "proj-1,proj-2,proj-3");
   assert.equal(projectLoads, 1);
-  assert.equal(detailLoads, 1);
+  assert.equal(detailLoads, detailCount);
   assert.equal(summaryLoads, 0, "作业详情已有目标，不额外获取画布摘要");
 
   // 403 fail-closed 立即清空列表并提示无权

@@ -60,10 +60,13 @@ function isJobsAccessDenied(err: unknown): boolean {
 
 export function JobsPage() {
   const [params] = useSearchParams();
-  const key = JSON.stringify(["status", "project", "canvas", "type", "cli", "model"].map(k => params.getAll(k)));
+  const filters = new URLSearchParams();
+  for (const key of ["status", "project", "canvas", "type", "cli", "model"]) {
+    writeMultiSearchParam(filters, key, readMultiSearchParam(params, key));
+  }
   const actor = useOptionalAuth()?.me?.actor;
   const scope = [getAuthGeneration(), actor?.type, actor?.name, actor?.role, actor?.project_id, actor?.scopes];
-  return <JobDirectory key={JSON.stringify(scope)} queryKey={key} />;
+  return <JobDirectory key={JSON.stringify(scope)} queryKey={filters.toString()} />;
 }
 
 type OptionRow = Pick<JobSummary, "id" | "project_id" | "project_name" | "canvas_id" | "canvas_title" | "type" | "agent_cli" | "model">;
@@ -108,7 +111,7 @@ function JobQueue({ queryKey, choices: allChoices, projectScope, remember }: {
   const [busy, setBusy] = useState<string | null>(null);
   const [visibleLimit, setVisibleLimit] = useState(JOBS_PAGE_SIZE);
   const [history, setHistory] = useState<string[]>([]);
-  const rerunAction = useJobRerun(JSON.stringify([searchParams.toString(), history.at(-1)]));
+  const rerunAction = useJobRerun(JSON.stringify([queryKey, history.at(-1)]));
   const [loading, setLoading] = useState(true);
   const jobsRequestSeqRef = useRef(0);
   const jobsControllerRef = useRef<AbortController | null>(null);
@@ -127,9 +130,10 @@ function JobQueue({ queryKey, choices: allChoices, projectScope, remember }: {
     setError(null);
   }
   const query = useMemo(() => {
-    const join = (key: string) => readMultiSearchParam(searchParams, key).join(",") || undefined;
-    const projects = readMultiSearchParam(searchParams, "project");
-    const canvases = readMultiSearchParam(searchParams, "canvas");
+    const filters = new URLSearchParams(queryKey);
+    const join = (key: string) => readMultiSearchParam(filters, key).join(",") || undefined;
+    const projects = readMultiSearchParam(filters, "project");
+    const canvases = readMultiSearchParam(filters, "canvas");
     return {
       project_id: projects.length === 1 ? projects[0] : undefined,
       project_ids: projects.length > 1 ? projects.join(",") : undefined,
@@ -138,7 +142,7 @@ function JobQueue({ queryKey, choices: allChoices, projectScope, remember }: {
       status: join("status"), type: join("type"), agent_cli: join("cli"), model: join("model"),
       after: history.at(-1), limit: 50,
     };
-  }, [searchParams, history]);
+  }, [queryKey, history]);
   const changePage = (cursors: string[]) => {
     jobsControllerRef.current?.abort();
     setHistory(cursors);

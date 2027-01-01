@@ -87,7 +87,9 @@ function reportSummaryText(outcome: TaskOutcomeSummary): { heading: string; deta
     heading,
     detail: outcome.report_stale
       ? "已有新证据产出，当前版本已标记为过时。"
-      : "当前版本已与已汇总证据同步。",
+      : outcome.report_freshness_unknown
+        ? "已保留当前报告，暂时无法核实最新证据。"
+        : "当前版本已与已汇总证据同步。",
   };
 }
 
@@ -98,6 +100,7 @@ function reportStatusBadge(outcome: TaskOutcomeSummary): { label: string; tone: 
   if (status === "pending" || status === "generating" || status === "running") return { label: "生成中", tone: "running" };
   if (status && status !== "succeeded") return { label: traceStatusLabel(status), tone: "warn" };
   if (outcome.report_stale) return { label: "已过时", tone: "warn" };
+  if (outcome.report_freshness_unknown) return { label: "时效暂未核实", tone: "neutral" };
   return { label: "已同步", tone: "success" };
 }
 
@@ -242,7 +245,7 @@ export function TaskOverview({
             </div>
           ) : null}
           action={
-            actions.length > 0 && onOpenView ? (
+            (actions.length > 0 || (partial && !showUnfinishedDiagnostic)) && onOpenView ? (
               <ViewLink onClick={() => onOpenView("jobs")}>查看任务运行</ViewLink>
             ) : null
           }

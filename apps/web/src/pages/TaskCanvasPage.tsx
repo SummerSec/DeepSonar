@@ -180,7 +180,7 @@ export function TaskCanvasPage() {
   const [loadedNodes, setNodes] = useState<CanvasNode[]>([]);
   const [nodesCanvasId, setNodesCanvasId] = useState<string | null>(null);
   const [facts, setFacts] = useState<FactSummary[]>([]);
-  const { factsSummary, findingsSummary, factsSummaryError, findingsSummaryError } = useTaskOverviewStats(projectId, canvasId);
+  const { factsSummary, findingsSummary, factsSummaryError, findingsSummaryError, statsRefreshFailed } = useTaskOverviewStats(projectId, canvasId);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [jobsCursor, setJobsCursor] = useState<string | null>(null);
@@ -734,6 +734,7 @@ export function TaskCanvasPage() {
     findingsSummary,
     factsSummary,
     findingsStatsUnavailable: Boolean(findingsSummaryError),
+    freshnessCheckFailed: Boolean(statsRefreshFailed || taskReportError),
     factsStatsUnavailable: Boolean(factsSummaryError),
     report: taskReport
       ? {
@@ -745,7 +746,7 @@ export function TaskCanvasPage() {
       }
       : null,
     canvasUpdatedAt: meta?.created_at ?? null,
-  }), [factsForProjection, factsSummary, factsSummaryError, findingsForProjection, findingsSummary, findingsSummaryError, meta?.created_at, meta?.target_json, meta?.title, taskLifecycle, taskReport]);
+  }), [factsForProjection, factsSummary, factsSummaryError, findingsForProjection, findingsSummary, findingsSummaryError, meta?.created_at, meta?.target_json, meta?.title, taskLifecycle, taskReport, statsRefreshFailed, taskReportError]);
   const statusLines = useMemo(() => {
     const refutedSet = new Set<string>(REFUTED_FINDING_STATUSES);
     const refutedCount = findingsSummary
@@ -762,7 +763,7 @@ export function TaskCanvasPage() {
         conflict_count: outcome.conflict_count,
         refuted_count: refutedCount,
       }),
-      projectDeliveryStatus(taskReport, outcome.report_stale),
+      projectDeliveryStatus(taskReport, outcome.report_stale, outcome.report_freshness_unknown),
     );
   }, [findingsForProjection, findingsSummary, outcome, taskLifecycle, taskReport]);
   const pendingActions = useMemo(() => projectTaskActions({

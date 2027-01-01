@@ -8,7 +8,7 @@ export type TaskActionKind = "human_decision" | "model_repair" | "transient_retr
 export type TaskActionPriority = "critical" | "high" | "normal" | "low";
 export type TaskTraceKind = "intent" | "plan" | "capability" | "run" | "evidence" | "decision" | "report";
 export type TaskCognitionStatus = "unknown" | "supported" | "conflict" | "refuted" | "needs_human";
-export type TaskDeliveryStatus = "none" | "draft" | "stale" | "delivered";
+export type TaskDeliveryStatus = "none" | "draft" | "stale" | "unverified" | "delivered";
 
 export type TaskOutcomeSummary = {
   objective: string;
@@ -31,6 +31,7 @@ export type TaskOutcomeSummary = {
   current_report_version: number | null;
   current_report_status: string | null;
   report_stale: boolean;
+  report_freshness_unknown?: boolean;
   last_updated_at: string;
 };
 

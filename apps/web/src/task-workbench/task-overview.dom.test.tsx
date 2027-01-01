@@ -556,6 +556,51 @@ test("#1359 51 条事实（第 51 条待人工 + 前页有冲突）：总览初�
 });
 
 // #1824 只读取预置快照。订单页是样本，/projects/... 是查看该样本的控制台入口。
+for (const initialFailure of [false, true]) {
+  test(`#2068 报告时效区分刷新失败、恢复与已知过时，首轮失败 ${initialFailure}`, async context => {
+    let phase = initialFailure ? "failed" : "fresh";
+    const findings = [makeFinding("first", { verify_status: "confirmed" })];
+    const env = await mountTaskCanvasPage(context, {
+      findings, facts: [],
+      report: { id: "rep", canvas_id: "task-a", project_id: "project-a", version: 1, status: "succeeded",
+        report_job_id: null, input_uri: "sample/input", input_sha256: "a".repeat(64),
+        markdown_uri: "sample/report", markdown_sha256: "b".repeat(64), sarif_uri: null, sarif_sha256: null,
+        error: null, summary_json: { generated_at: "2026-02-01T00:00:00Z" },
+        created_at: "2026-02-01T00:00:00Z", updated_at: "2026-02-01T00:00:00Z" },
+      onFindingsSummary: async projectId => {
+        if (phase === "failed") throw new Error("HTTP 503");
+        return { ...summarizeFindings(projectId, findings), latest_updated_at: phase === "stale"
+          ? "2026-03-01T00:00:00Z" : phase === "missing" ? null : "2026-01-01T00:00:00Z" };
+      },
+    });
+    try {
+      const doc = env.dom.window.document;
+      const text = () => doc.body.textContent ?? "";
+      assert.match(text(), initialFailure ? /时效暂未核实/ : /已同步/);
+      if (initialFailure) assert.doesNotMatch(text(), /已同步/);
+      phase = "fresh";
+      await env.tick();
+      assert.match(text(), /已同步/);
+      for (phase of ["failed", "missing"]) {
+        await env.tick();
+        assert.match(text(), /时效暂未核实/);
+        assert.doesNotMatch(text(), /已同步/);
+        assert.equal(statValue(findStatCard(doc, "已确认")), "1");
+        phase = "fresh";
+        await env.tick();
+        assert.match(text(), /已同步/);
+      }
+      phase = "stale";
+      await env.tick();
+      assert.match(text(), /已过时/);
+      phase = "failed";
+      await env.tick();
+      assert.match(text(), /已过时/);
+      assert.doesNotMatch(text(), /时效暂未核实|已同步/);
+    } finally { await env.cleanup(); }
+  });
+}
+
 for (const firstConfirmed of [false, true]) {
   test(`#2068 第 51 条已确认结论可查看，首页已有确认 ${firstConfirmed}`, async context => {
     const findings = Array.from({ length: 51 }, (_, i) => makeFinding(String(i), {
@@ -592,6 +637,7 @@ for (const includeHistory of [false, true]) {
       assert.ok(!requests[0]);
       assert.doesNotMatch(doc.body.textContent ?? "", /当前没有待处理事项/);
       assert.match(doc.body.textContent ?? "", /还有 1 条待人工发现未显示/);
+    assert.ok([...doc.querySelectorAll("button")].some(el => el.textContent?.includes("查看任务运行")));
       const link = [...doc.querySelectorAll("button")].find(el => el.textContent?.includes("查看待人工发现"));
       assert.ok(link);
       await act(async () => { link.click(); });

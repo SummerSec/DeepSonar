@@ -44,12 +44,14 @@ export type OutcomeReport = {
 };
 
 export type TaskFindingsSummaryInput = {
+  total?: number;
   open_needs_human_count: number;
   latest_updated_at?: string | null;
   verify_status: ReadonlyArray<{ key: string; count: number }>;
 };
 
 export type TaskFactsSummaryInput = {
+  total?: number;
   verification_status: ReadonlyArray<{ key: string; count: number }>;
   conflict_count: number;
   latest_updated_at?: string | null;
@@ -62,6 +64,7 @@ export type TaskOutcomeInput = {
   facts?: readonly OutcomeFact[];
   findingsSummary?: TaskFindingsSummaryInput | null;
   factsSummary?: TaskFactsSummaryInput | null;
+  freshnessCheckFailed?: boolean;
   findingsStatsUnavailable?: boolean;
   factsStatsUnavailable?: boolean;
   report?: OutcomeReport | null;
@@ -234,12 +237,13 @@ const DELIVERY_LABEL: Record<TaskDeliveryStatus, string> = {
   draft: "报告草稿",
   stale: "报告过时",
   delivered: "已交付",
+  unverified: "时效暂未核实",
 };
 
-export function projectDeliveryStatus(report: OutcomeReport | null | undefined, stale: boolean): TaskDeliveryStatus {
+export function projectDeliveryStatus(report: OutcomeReport | null | undefined, stale: boolean, unknown = false): TaskDeliveryStatus {
   if (!report) return "none";
   if (stale) return "stale";
-  if (report.status === "succeeded") return "delivered";
+  if (report.status === "succeeded") return unknown ? "unverified" : "delivered";
   return "draft";
 }
 
@@ -282,6 +286,15 @@ export function projectTaskOutcomeSummary(input: TaskOutcomeInput): TaskOutcomeS
     facts,
     [input.factsSummary?.latest_updated_at, input.findingsSummary?.latest_updated_at],
   );
+  // A successful summary of an empty set needs no update timestamp.
+  const hasWatermark = (summary?: { total?: number; latest_updated_at?: string | null } | null) =>
+    summary?.total === 0 || Boolean(summary?.latest_updated_at && Number.isFinite(Date.parse(summary.latest_updated_at)));
+  const generated = input.report?.generated_at ?? input.report?.updated_at ?? input.report?.created_at;
+  const reportFreshnessUnknown = input.report?.status === "succeeded" && !report_stale && Boolean(
+    input.freshnessCheckFailed || input.findingsStatsUnavailable || input.factsStatsUnavailable
+    || !generated || !Number.isFinite(Date.parse(generated))
+    || !hasWatermark(input.findingsSummary) || !hasWatermark(input.factsSummary),
+  );
   const counts = {
     confirmed_count: confirmedCount,
     pending_verification_count: pendingCount,
@@ -300,6 +313,7 @@ export function projectTaskOutcomeSummary(input: TaskOutcomeInput): TaskOutcomeS
     unloaded_human_findings: Math.max(0, humanFindingsCount - loadedHumanFindings),
     unloaded_human_facts: Math.max(0, humanFactsCount - loadedHumanFacts),
     ...counts,
+    report_freshness_unknown: reportFreshnessUnknown,
     findings_stats_unavailable: Boolean(input.findingsStatsUnavailable),
     facts_stats_unavailable: Boolean(input.factsStatsUnavailable),
     covered_scope,

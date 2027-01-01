@@ -45,6 +45,8 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
   const scope = `${projectId ?? ""}:${canvasId ?? ""}`;
   const [state, setState] = useState<{
     scope: string;
+    factsRefreshFailed?: boolean;
+    findingsRefreshFailed?: boolean;
     factsSummary: CanvasFactsSummary | null;
     findingsSummary: ProjectFindingsSummary | null;
     factsSummaryError: string | null;
@@ -88,6 +90,7 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
           ...(prev.scope === scope ? prev : { scope, findingsSummary: null, findingsSummaryError: null }),
           scope,
           factsSummary: summary,
+          factsRefreshFailed: false,
           factsSummaryError: null,
         }));
       } catch (e) {
@@ -109,6 +112,8 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
             scope,
             factsSummaryError: message,
           }));
+        } else {
+          setState(prev => prev.scope === scope ? { ...prev, factsRefreshFailed: true } : prev);
         }
       }
     };
@@ -131,6 +136,7 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
           ...(prev.scope === scope ? prev : { scope, factsSummary: null, factsSummaryError: null }),
           scope,
           findingsSummary: summary,
+          findingsRefreshFailed: false,
           findingsSummaryError: null,
         }));
       } catch (e) {
@@ -152,6 +158,8 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
             scope,
             findingsSummaryError: message,
           }));
+        } else {
+          setState(prev => prev.scope === scope ? { ...prev, findingsRefreshFailed: true } : prev);
         }
       }
     };
@@ -175,6 +183,7 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
     };
   }
   return {
+    statsRefreshFailed: Boolean(state.factsRefreshFailed || state.findingsRefreshFailed),
     factsSummary: state.factsSummary,
     findingsSummary: state.findingsSummary,
     factsSummaryError: state.factsSummaryError,
