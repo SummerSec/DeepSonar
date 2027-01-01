@@ -162,7 +162,6 @@ function ReportResults({ projectId, query }: { projectId: string; query: ReportQ
   const setStatusFilter = (next: ReportStatusFilter) => updateUrl({ report_status: next });
   const setKindFilter = (next: ReportKindFilter) => updateUrl({ report_kind: next });
   const setViewMode = (next: ReportLayoutMode) => updateUrl({ report_mode: next });
-  const setAttentionView = (next: ReportAttentionViewMode) => updateUrl({ report_view: next });
   const toggleBucket = (bucketId: ReportFoldBucketId) => {
     const next = new Set(expandedBuckets);
     if (next.has(bucketId)) next.delete(bucketId);
@@ -266,6 +265,18 @@ function ReportResults({ projectId, query }: { projectId: string; query: ReportQ
     kindFilter,
     keyword,
   });
+  const setAttentionView = (next: ReportAttentionViewMode) => {
+    if (next !== "focus" || !focusBypassed) {
+      updateUrl({ report_view: next });
+      return;
+    }
+    setKeyword("");
+    setSearchParams((prev) => {
+      const params = applyReportUrlState(prev, { report_view: "focus", report_status: "all", report_kind: "all" });
+      params.delete("report_date");
+      return params;
+    }, { replace: true });
+  };
   const attentionPartition = useMemo(
     () => partitionReportDeliverablesByAttention(visibleDeliverables),
     [visibleDeliverables],

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { mock } from "node:test";
 import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { api, type CanvasSummary, type ListTimeRange, type Project } from "../api";
 import { AuthProvider } from "../auth";
 import { ConfirmDialogProvider } from "../components/ConfirmDialog";
@@ -147,7 +147,9 @@ async function mountTasksPage(options: {
   const container = dom.window.document.getElementById("root")!;
   const root = createRoot(container);
   let navigate!: ReturnType<typeof useNavigate>;
+  let search = "";
   function Page() {
+    search = useLocation().search;
     navigate = useNavigate();
     return createElement(TasksPage);
   }
@@ -213,7 +215,7 @@ async function mountTasksPage(options: {
     }
   };
   return {
-    dom, container, requests, polls, navigate: (to: string) => act(async () => navigate(to)),
+    dom, container, requests, polls, params: () => new URLSearchParams(search), navigate: (to: string) => act(async () => navigate(to)),
     text, statsGroup, counters, cardTitles, request, poll, pollGoalBar, select, clickButton, clickAttentionAll, cleanup,
     detailCalls: () => detailCalls,
   };
@@ -264,7 +266,8 @@ test("task lists and counters belong to the selected project and status through 
     assert.match(env.container.querySelector('[role="alert"]')?.textContent ?? "", /刷新失败，显示上次结果.*上次成功时间.*刷新暂不可用/);
     assert.deepEqual(env.counters(), ["1", "0", "3"]);
 
-    await env.navigate("/projects/B/tasks");
+    assert.equal(env.params().get("task_filter"), "knowledge_history");
+    await env.navigate("/projects/B/tasks?" + env.params());
     assert.deepEqual([env.requests.at(-1)!.projectId, env.requests.at(-1)!.status], ["B", "knowledge_history"]);
     noPreviousResult("switching projects hides the previous project's tasks and counters");
     assert.doesNotMatch(env.text(), /刷新暂不可用/, "errors also belong to their project and filter");
@@ -1161,7 +1164,7 @@ test("空态点击开启目标驱动后提交 saveGoal 并触发 ProjectGoalBar 
     };
   });
   const env = await mountTasksPage({
-    initialPath: "/projects/A/tasks",
+    initialPath: "/projects/A/tasks?task_view=all&task_expanded=older_history&source=test",
     projects: [{ id: "A", name: "测试项目", status: "active" } as Project],
     goalAutopilotGet: async (projectId: string) => {
       getCalls += 1;
@@ -1204,12 +1207,39 @@ test("空态点击开启目标驱动后提交 saveGoal 并触发 ProjectGoalBar 
     assert.match(submitBtn.textContent ?? "", /开启目标驱动/);
     await act(async () => { submitBtn.click(); });
 
+    assert.equal(env.params().toString(), "task_view=all&task_expanded=older_history&source=test");
     assert.equal(saved.length, 1);
     assert.equal(saved[0]?.projectId, "A");
     assert.equal(saved[0]?.body.goal_text, "完成登录与支付链路高危审计");
     assert.ok(getCalls > beforeGets, "提交后应触发 ProjectGoalBar 刷新");
   } finally {
     saveMock.mock.restore();
+    env.cleanup();
+  }
+});
+
+test("#2088 从地址恢复筛选，取消创建只移除表单参数，后续清除与切换均写回地址", async () => {
+  const saved = "task_filter=archived&task_view=all&task_expanded=older_history&task_date=2026-12-14..2026-12-20&source=test";
+  const env = await mountTasksPage({
+    initialPath: "/projects/A/tasks?" + saved + "&mode=goal&compose=&asset_version=x&asset_sha256=y&asset_id=a&asset_key=k&asset_ver=1",
+    projects: [{ id: "A", name: "测试项目", status: "active" } as Project],
+  });
+  try {
+    assert.equal(env.requests[0]?.status, "archived");
+    assert.ok(env.requests[0]?.range?.time_from);
+    await act(async () => env.request().resolve([]));
+    await env.clickButton("取消");
+    assert.equal(env.params().toString(), saved);
+    assert.equal(env.container.querySelector("#task-goal-text"), null);
+    await env.clickButton("清除筛选");
+    assert.equal(env.params().has("task_filter"), false);
+    assert.equal(env.requests.at(-1)?.status, "active");
+    await env.select("未收尾");
+    assert.equal(env.params().get("task_filter"), "unfinished");
+    await env.navigate("/projects/A/tasks");
+    assert.equal(env.params().has("task_filter"), false);
+    assert.doesNotMatch(env.text(), /清除筛选/);
+  } finally {
     env.cleanup();
   }
 });

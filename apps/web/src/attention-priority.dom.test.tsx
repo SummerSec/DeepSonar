@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { JSDOM } from "jsdom";
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import type { ProjectFindingReportItem, ProjectReportAggregation } from "./api";
 
 function installDom(url: string) {
@@ -65,6 +64,7 @@ test("#1940 FindingReportList 默认将已处置漏洞报告收敛至二级区�
       },
     ];
     const container = dom.window.document.getElementById("root")!;
+    const { createRoot } = await import("react-dom/client");
     const root = createRoot(container);
     await act(async () => {
       root.render(
@@ -144,7 +144,9 @@ test("#1940 ProjectReportsPage 默认聚焦待行动与近期结果，展开/切
 
   api.projectReports = async () => mockAgg;
   let lastSearch = "";
+  let navigate!: ReturnType<typeof useNavigate>;
   function LocationProbe() {
+    navigate = useNavigate();
     lastSearch = useLocation().search;
     return null;
   }
@@ -152,6 +154,7 @@ test("#1940 ProjectReportsPage 默认聚焦待行动与近期结果，展开/切
   try {
     const { ProjectReportsPage } = await import("./pages/ProjectReportsPage");
     const container = dom.window.document.getElementById("root")!;
+    const { createRoot } = await import("react-dom/client");
     const root = createRoot(container);
     await act(async () => {
       root.render(
@@ -188,6 +191,24 @@ test("#1940 ProjectReportsPage 默认聚焦待行动与近期结果，展开/切
     await act(async () => allBtn.click());
     assert.match(container.querySelector('[aria-label="交付物队列"]')?.textContent ?? "", /历史误报漏洞/);
     assert.match(lastSearch, /report_view=all/);
+
+    // #2088 带筛选时切回重点关注应实际退出全量匹配，保留展开状态和无关参数。
+    await act(async () => navigate(lastSearch + "&report_kind=finding_report&report_status=readable&report_date=2026-12-14..2026-12-20&source=test"));
+    const search = container.querySelector<HTMLInputElement>(".rpt-page input[type=search]");
+    assert.ok(search);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(search, "高危");
+      search.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    assert.match(container.textContent ?? "", /已按当前筛选展示全部匹配项（共 1 项）/);
+    const focus = () => [...container.querySelectorAll<HTMLButtonElement>(".attn-bar button")]
+      .find(btn => btn.textContent?.trim() === "重点关注")!;
+    assert.equal(focus().getAttribute("aria-pressed"), "false");
+    await act(async () => focus().click());
+    assert.equal(focus().getAttribute("aria-pressed"), "true");
+    assert.equal(container.querySelector<HTMLInputElement>(".rpt-page input[type=search]")?.value, "");
+    assert.equal(lastSearch, "?report_expanded=older_history&source=test");
+    assert.match(container.querySelector('[aria-label="交付物队列"]')?.textContent ?? "", /任务-近期失败总报告/);
 
     act(() => root.unmount());
   } finally {
@@ -282,6 +303,7 @@ test("#1940 TasksPage 默认聚焦运行/待人工/异常/近期有结果任务�
   try {
     const { TasksPage } = await import("./pages/TasksPage");
     const container = dom.window.document.getElementById("root")!;
+    const { createRoot } = await import("react-dom/client");
     const root = createRoot(container);
     await act(async () => {
       root.render(
@@ -415,6 +437,7 @@ test("#2002 无重点任务但仍有待验证记录时，空态使用「已折�
   try {
     const { TasksPage } = await import("./pages/TasksPage");
     const container = dom.window.document.getElementById("root")!;
+    const { createRoot } = await import("react-dom/client");
     const root = createRoot(container);
     await act(async () => {
       root.render(

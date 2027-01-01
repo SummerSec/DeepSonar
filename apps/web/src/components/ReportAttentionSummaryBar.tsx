@@ -38,6 +38,7 @@ export function ReportAttentionToolbar({
           type="button"
           className="ds-segmented-btn"
           aria-pressed={viewMode === "focus" && !bypassed}
+          title={bypassed ? "清除报告筛选并返回重点关注" : undefined}
           onClick={() => onViewModeChange("focus")}
         >
           重点关注
