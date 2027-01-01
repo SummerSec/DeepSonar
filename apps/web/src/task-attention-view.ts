@@ -1,6 +1,6 @@
 import type { CanvasSummary } from "./api";
 import { deriveCanvasLifecycle } from "./task-lifecycle";
-import type { TaskListFilter, TaskListStatus } from "./task-running-summary";
+import { TASK_LIST_FILTERS, type TaskListFilter, type TaskListStatus } from "./task-running-summary";
 
 export const TASK_FOCUS_WINDOW_DAYS = 7;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -154,6 +154,7 @@ const VALID_BUCKETS = new Set<TaskFoldBucketId>([
 ]);
 
 export function readTaskAttentionUrlState(params: URLSearchParams): {
+  filter: TaskListFilter;
   viewMode: TaskAttentionViewMode;
   expandedBuckets: Set<TaskFoldBucketId>;
 } {
@@ -167,17 +168,24 @@ export function readTaskAttentionUrlState(params: URLSearchParams): {
       if (VALID_BUCKETS.has(trimmed)) expandedBuckets.add(trimmed);
     }
   }
-  return { viewMode, expandedBuckets };
+  const rawFilter = params.get("task_filter");
+  const filter = TASK_LIST_FILTERS.find(value => value === rawFilter) ?? "";
+  return { viewMode, expandedBuckets, filter };
 }
 
 export function applyTaskAttentionUrlState(
   current: URLSearchParams,
   patch: Partial<{
+    task_filter: TaskListFilter;
     task_view: TaskAttentionViewMode;
     task_expanded: ReadonlySet<TaskFoldBucketId>;
   }>,
 ): URLSearchParams {
   const next = new URLSearchParams(current);
+  if (patch.task_filter !== undefined) {
+    if (patch.task_filter) next.set("task_filter", patch.task_filter);
+    else next.delete("task_filter");
+  }
   if (patch.task_view !== undefined) {
     if (patch.task_view === "focus") next.delete("task_view");
     else next.set("task_view", patch.task_view);

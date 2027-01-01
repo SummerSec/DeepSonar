@@ -127,3 +127,16 @@ test("#2011 仅含低于门槛原语或已排除记录且无活跃发现的任�
   assert.deepEqual(partition.primary.map((c) => c.id), ["truly-empty-report", "hidden-plus-needs-human"]);
   assert.deepEqual(partition.recentNoFindings.map((c) => c.id), ["below-only", "excluded-only"]);
 });
+
+test("#2088 六种任务状态可从地址恢复，未知值按默认视图处理", () => {
+  const params = new URLSearchParams("task_view=all&task_expanded=older_history&other=1");
+  for (const filter of ["unfinished", "archived", "knowledge_history", "active", "running", "findings"] as const) {
+    const saved = applyTaskAttentionUrlState(params, { task_filter: filter });
+    const restored = readTaskAttentionUrlState(new URLSearchParams(saved.toString()));
+    assert.equal(restored.filter, filter);
+    assert.equal(restored.viewMode, "all");
+    assert.deepEqual([...restored.expandedBuckets], ["older_history"]);
+    assert.equal(applyTaskAttentionUrlState(saved, { task_filter: "" }).toString(), params.toString());
+  }
+  assert.equal(readTaskAttentionUrlState(new URLSearchParams("task_filter=invalid")).filter, "");
+});
