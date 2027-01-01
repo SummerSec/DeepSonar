@@ -33,6 +33,7 @@ interface PageFixture {
   responses?: Partial<Record<keyof typeof api, (...args: never[]) => Promise<unknown>>>;
   factsSummaryError?: string | null;
   findingsSummaryError?: string | null;
+  onFindingPage?: (after?: string | null) => void;
   onFactsSummary?: (canvasId: string) => Promise<CanvasFactsSummary>;
   onFindingsSummary?: (projectId: string) => Promise<ProjectFindingsSummary>;
   onCanvasLoad?: (canvasId: string, retryKey: number) => Promise<CanvasSummary & { project_id: string }>;
@@ -251,6 +252,7 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
   Object.assign(api, {
     authStatus: async () => ({ auth_required: false }),
     findingsPage: async (options: Parameters<typeof api.findingsPage>[0]): Promise<PageEnvelope<FindingSummary>> => {
+      fixture.onFindingPage?.(options?.after);
       let rows = [...fixture.findings];
       if (options?.verify_status) {
         const wanted = new Set(options.verify_status.split(","));
@@ -548,6 +550,55 @@ test("#1359 51 条事实（第 51 条待人工 + 前页有冲突）：总览初�
 });
 
 // #1824 只读取预置快照。订单页是样本，/projects/... 是查看该样本的控制台入口。
+test("#2068 第 51 条发现待人工时提示部分待办，按需查看且清除旧筛选", async context => {
+  const requests: Array<string | null | undefined> = [];
+  const findings = Array.from({ length: 50 }, (_, i) => makeFinding(String(i)));
+  findings.push(makeFinding("f51", { title: "仅末页待人工", verify_status: "needs_human" }));
+  const env = await mountTaskCanvasPage(context, {
+    findings, facts: [], onFindingPage: after => requests.push(after),
+    initialUrl: "/projects/project-a/tasks/task-a?severity=critical&profile=other&cursor=old",
+  });
+  try {
+    const doc = env.dom.window.document;
+    assert.equal(requests.length, 1);
+    assert.ok(!requests[0]);
+    assert.doesNotMatch(doc.body.textContent ?? "", /当前没有待处理事项/);
+    assert.match(doc.body.textContent ?? "", /还有 1 条待人工发现未显示/);
+    const link = [...doc.querySelectorAll("button")].find(el => el.textContent?.includes("查看待人工发现"));
+    assert.ok(link);
+    await act(async () => { link.click(); });
+    await env.flush();
+    const query = new URLSearchParams(env.router.state.location.search);
+    assert.equal(query.get("tab"), "findings");
+    assert.equal(query.get("verify"), "needs_human");
+    for (const key of ["profile", "severity", "cursor"]) assert.equal(query.has(key), false);
+    assert.match(doc.body.textContent ?? "", /仅末页待人工/);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+for (const state of ["零待办", "请求失败", "计数缺失"]) {
+  test(`#2068 发现汇总${state}时区分零待办与未知`, async context => {
+    const unavailable = state !== "零待办";
+    const env = await mountTaskCanvasPage(context, {
+      findings: Array.from({ length: 51 }, (_, i) => makeFinding(String(i))),
+      facts: [], findingsSummaryError: state === "请求失败" ? "HTTP 500" : null,
+      responses: state === "计数缺失" ? {
+        projectFindingsSummary: async () => ({ verify_status: [{ key: "needs_human" }] }),
+      } : undefined,
+    });
+    try {
+      const text = env.dom.window.document.body.textContent ?? "";
+      assert.equal(text.includes("当前没有待处理事项"), !unavailable);
+      assert.equal(text.includes("待人工发现数量暂不可用"), unavailable);
+      assert.equal(text.includes("查看待人工发现"), unavailable);
+    } finally {
+      await env.cleanup();
+    }
+  });
+}
+
 test("#2068 打开大任务只读首页与摘要，不沿游标预拉全部记录", async context => {
   const requests: Array<string | null | undefined> = [];
   const env = await mountTaskCanvasPage(context, {

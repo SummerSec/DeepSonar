@@ -187,6 +187,7 @@ export function isReportStale(
 export function projectLifecycleReason(
   lifecycle: Pick<TaskLifecycleProjection, "status" | "label" | "activeCount">,
   counts: Pick<TaskOutcomeSummary, "confirmed_count" | "pending_verification_count" | "needs_human_count" | "conflict_count" | "report_stale">,
+  statsIncomplete = false,
 ): string {
   const parts = [`当前${lifecycle.label}`];
   if (lifecycle.activeCount > 0) parts.push(`仍有 ${lifecycle.activeCount} 个活动运行`);
@@ -195,6 +196,7 @@ export function projectLifecycleReason(
   if (counts.pending_verification_count > 0) parts.push(`${counts.pending_verification_count} 条待验证`);
   if (counts.confirmed_count > 0) parts.push(`已确认 ${counts.confirmed_count} 条`);
   if (counts.report_stale) parts.push("报告已被新证据标为过时");
+  if (statsIncomplete) parts.push("待人工统计不完整");
   if (parts.length === 1) {
     if (lifecycle.status === "idle") return "尚未形成可交付结论，系统还在等待第一批证据";
     if (lifecycle.status === "completed") return "执行已结束，当前没有待处理的验证或人工事项";
@@ -259,12 +261,14 @@ export function projectTaskOutcomeSummary(input: TaskOutcomeInput): TaskOutcomeS
   const pendingCount = input.findingsSummary
     ? bucketCount(input.findingsSummary.verify_status, PENDING_VERIFY)
     : findings.filter((finding) => PENDING_VERIFY.has(findingVerifyStatus(finding))).length;
+  const loadedHumanFindings = findings.filter(finding => findingVerifyStatus(finding) === "needs_human").length;
+  const loadedHumanFacts = facts.filter(fact => fact.verification_status === "needs_human").length;
   const humanFindingsCount = input.findingsSummary
     ? bucketCount(input.findingsSummary.verify_status, new Set(["needs_human"]))
-    : findings.filter((finding) => findingVerifyStatus(finding) === "needs_human").length;
+    : loadedHumanFindings;
   const humanFactsCount = input.factsSummary
     ? bucketCount(input.factsSummary.verification_status, new Set(["needs_human"]))
-    : facts.filter((fact) => fact.verification_status === "needs_human").length;
+    : loadedHumanFacts;
   const conflictCount = input.factsSummary
     ? Math.max(0, Math.trunc(input.factsSummary.conflict_count || 0))
     : conflictFindingIds(facts).size;
@@ -290,7 +294,9 @@ export function projectTaskOutcomeSummary(input: TaskOutcomeInput): TaskOutcomeS
   return {
     objective: input.objective.trim() || "尚未写明目标",
     lifecycle: input.lifecycle.status,
-    lifecycle_reason: projectLifecycleReason(input.lifecycle, counts),
+    lifecycle_reason: projectLifecycleReason(input.lifecycle, counts, input.findingsStatsUnavailable || input.factsStatsUnavailable),
+    unloaded_human_findings: Math.max(0, humanFindingsCount - loadedHumanFindings),
+    unloaded_human_facts: Math.max(0, humanFactsCount - loadedHumanFacts),
     ...counts,
     findings_stats_unavailable: Boolean(input.findingsStatsUnavailable),
     facts_stats_unavailable: Boolean(input.factsStatsUnavailable),

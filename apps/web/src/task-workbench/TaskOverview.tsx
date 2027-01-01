@@ -36,7 +36,7 @@ const TRACE_STATUS_LABEL: Record<string, string> = {
   draft: "草稿",
 };
 
-export type OverviewStatKind = "confirmed" | "pending" | "needs_human";
+export type OverviewStatKind = "confirmed" | "pending" | "needs_human" | "human_findings";
 
 function traceStatusLabel(status: string): string {
   return TRACE_STATUS_LABEL[status.toLowerCase()] ?? status;
@@ -176,6 +176,11 @@ export function TaskOverview({
   const reportPlaceholder = reportLoading ? "加载中" : reportUnavailable ? "暂不可用" : null;
   const reportCopy = reportSummaryText(outcome);
   const reportBadge = reportStatusBadge(outcome);
+  const missingFindings = outcome.unloaded_human_findings ?? 0;
+  const missingFacts = outcome.unloaded_human_facts ?? 0;
+  const partialFindings = outcome.findings_stats_unavailable || missingFindings > 0;
+  const partialFacts = outcome.facts_stats_unavailable || missingFacts > 0;
+  const partial = partialFindings || partialFacts;
   const humanActionCount = actions.filter((item) => item.kind === "human_decision").length;
   const blockerActionCount = actions.filter((item) => item.kind === "platform_blocker" || item.kind === "unknown_effect").length;
   const heroSubtitle = outcome.lifecycle === "unfinished" && unfinishedDiagnostic?.stop_reason
@@ -242,6 +247,19 @@ export function TaskOverview({
           compact={actions.length === 0}
           frameless={actions.length > 0}
         >
+          {partial && (
+            <div role="status" className="flex flex-wrap items-center gap-2 text-xs text-[var(--text)]">
+              <span>待办仅显示部分结果。</span>
+              {partialFindings && <>
+                <span>{outcome.findings_stats_unavailable ? "待人工发现数量暂不可用。" : `还有 ${missingFindings} 条待人工发现未显示。`}</span>
+                {onOpenStat && <ViewLink onClick={() => onOpenStat("human_findings")}>查看待人工发现</ViewLink>}
+              </>}
+              {partialFacts && <>
+                <span>{outcome.facts_stats_unavailable ? "待人工事实数量暂不可用。" : `还有 ${missingFacts} 条待人工事实未显示。`}</span>
+                {onOpenStat && <ViewLink onClick={() => onOpenStat("needs_human")}>查看待人工事实</ViewLink>}
+              </>}
+            </div>
+          )}
           {actions.length === 0 ? (
             showUnfinishedDiagnostic ? (
               <div
@@ -259,7 +277,7 @@ export function TaskOverview({
                 </span>
                 {onOpenView && <ViewLink onClick={() => onOpenView("jobs")}>查看任务运行</ViewLink>}
               </div>
-            ) : (
+            ) : partial ? null : (
               <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] leading-5">
                 <span className="inline-flex items-center gap-2 text-[var(--text-muted)]">
                   <CheckCircle size={15} className="shrink-0 text-[var(--live)]" />
@@ -286,7 +304,7 @@ export function TaskOverview({
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] text-[var(--text-muted)]">
                     {showAllActions
-                      ? `已按优先级展示全部 ${actions.length} 项待处理。`
+                      ? `已按优先级展示${partial ? "已加载的" : "全部"} ${actions.length} 项待处理。`
                       : `按优先级显示前 ${DEFAULT_VISIBLE_ACTIONS} 项，另有 ${actions.length - DEFAULT_VISIBLE_ACTIONS} 项待处理。`}
                   </span>
                   <ActionButton

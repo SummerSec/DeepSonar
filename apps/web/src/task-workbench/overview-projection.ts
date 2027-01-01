@@ -8,16 +8,21 @@ import { PENDING_FINDING_STATUSES } from "./task-outcome";
 import { writeTaskWorkbenchView } from "./task-workbench-tabs";
 import type { OverviewStatKind } from "./TaskOverview";
 
+function validStatusCounts(value: unknown) {
+  return Array.isArray(value) && value.every(bucket =>
+    typeof bucket?.key === "string" && Number.isSafeInteger(bucket.count) && bucket.count >= 0);
+}
+
 function isFactsSummaryPayload(value: unknown): value is CanvasFactsSummary {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
-  return Array.isArray(record.verification_status) && typeof record.conflict_count === "number";
+  return validStatusCounts(record.verification_status) && typeof record.conflict_count === "number";
 }
 
 function isFindingsSummaryPayload(value: unknown): value is ProjectFindingsSummary {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
-  return Array.isArray(record.verify_status);
+  return validStatusCounts(record.verify_status);
 }
 
 function isAuthError(error: unknown): boolean {
@@ -183,12 +188,12 @@ export function buildOverviewStatSearchParams(
   searchParams: URLSearchParams,
   kind: OverviewStatKind,
 ): URLSearchParams {
-  if (kind === "confirmed" || kind === "pending") {
+  if (kind !== "needs_human") {
     const cleared = clearFindingQuery(writeTaskWorkbenchView(searchParams, "findings"));
     return updateFindingQuery(
       cleared,
       "verify",
-      kind === "confirmed" ? ["confirmed"] : [...PENDING_FINDING_STATUSES],
+      kind === "pending" ? [...PENDING_FINDING_STATUSES] : [kind === "human_findings" ? "needs_human" : "confirmed"],
     );
   }
   let next = writeTaskWorkbenchView(searchParams, "facts");

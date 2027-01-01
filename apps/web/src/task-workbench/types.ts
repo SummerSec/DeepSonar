@@ -19,6 +19,9 @@ export type TaskOutcomeSummary = {
   needs_human_count: number;
   /** 只含 Facts 的待人工数（卡片点击后落到的就是这份列表）；任务级合计仍看 needs_human_count。 */
   needs_human_fact_count: number;
+  /** 汇总中处于待人工状态、未在当前投影中加载的记录数。 */
+  unloaded_human_findings?: number;
+  unloaded_human_facts?: number;
   conflict_count: number;
   /** 任务级统计聚合状态：服务端聚合不可用时卡片显示「暂不可用」，不误报为 0。 */
   findings_stats_unavailable?: boolean;
