@@ -89,6 +89,27 @@ describe("waiting list and #1918 canvas wait attribution", { skip: !databaseUrl 
       const unpaged = await app.inject({ method: "GET", url: `/jobs?project_id=${projectId}` });
       assert.ok(Array.isArray(unpaged.json()), "unpaged response keeps its array contract");
       assert.equal(unpaged.json().filter((row: any) => row.execution_state).length, 3);
+      // #2068 先筛选后分页，同时间戳下按 ID 稳定翻过第 200 条。
+      await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
+        SELECT gen_random_uuid(), ${projectId}, ${canvasId}, 'audit', 'succeeded', '{"agent_cli":"pi","model":"demo"}'::jsonb
+        FROM generate_series(1,205)`;
+      const ids = new Set<string>();
+      let after: string | null = null;
+      for (let n = 0; n < 5; n++) {
+        const query = new URLSearchParams({ project_id: projectId, canvas_id: canvasId, status: "failed,succeeded",
+          type: "audit", agent_cli: "pi", model: "demo", limit: "50" });
+        if (after) query.set("after", after);
+        const response = await app.inject({ method: "GET", url: "/jobs?" + query });
+        assert.equal(response.statusCode, 200, response.body);
+        const result = response.json();
+        for (const item of result.items) {
+          assert.equal(item.status, "succeeded");
+          ids.add(item.id);
+        }
+        after = result.next_cursor;
+      }
+      assert.equal(after, null);
+      assert.equal(ids.size, 205);
     } finally {
       await app.close();
     }

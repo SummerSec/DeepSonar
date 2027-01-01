@@ -19,7 +19,6 @@ import {
   type CanvasNode,
   type FactSummary,
   type FindingTrace,
-  type FindingSummary,
   type EffectiveFindingProtocol,
   type JobSummary,
   type TaskReport,
@@ -129,21 +128,6 @@ function parseConvergenceFromTarget(target: Record<string, unknown> | undefined)
   };
 }
 
-async function loadFindingIndex(canvasId: string): Promise<FindingSummary[]> {
-  const rows: FindingSummary[] = [];
-  const seenCursors = new Set<string>();
-  let after: string | null = null;
-  for (let pageNumber = 0; pageNumber < 80; pageNumber += 1) {
-    const page = await api.findingsPage({ canvas_id: canvasId, after, limit: 50 });
-    rows.push(...page.items);
-    if (!page.has_more || !page.next_cursor) return rows;
-    if (seenCursors.has(page.next_cursor)) throw new Error("Finding 索引游标没有前进");
-    seenCursors.add(page.next_cursor);
-    after = page.next_cursor;
-  }
-  throw new Error("Finding 索引超过 4000 条安全上限");
-}
-
 /** 任务详情：只展示本任务范围 / 本任务发现 / 本任务过程画布（不混其它任务） */
 export function TaskCanvasPage() {
   const confirm = useConfirmDialog();
@@ -197,9 +181,7 @@ export function TaskCanvasPage() {
   const [nodesCanvasId, setNodesCanvasId] = useState<string | null>(null);
   const [facts, setFacts] = useState<FactSummary[]>([]);
   const { factsSummary, findingsSummary, factsSummaryError, findingsSummaryError } = useTaskOverviewStats(projectId, canvasId);
-  const [findingIndex, setFindingIndex] = useState<FindingSummary[]>([]);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
-  const [findingIndexError, setFindingIndexError] = useState<string | null>(null);
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [jobsCursor, setJobsCursor] = useState<string | null>(null);
   const [jobsHasMore, setJobsHasMore] = useState(false);
@@ -272,8 +254,6 @@ export function TaskCanvasPage() {
   useEffect(() => {
     if (!canvasId || !projectId) return;
     let stop = false;
-    setFindingIndex([]);
-    setFindingIndexError(null);
     setJobsError(null);
     setJobsPageError(null);
     setJobs([]);
@@ -293,9 +273,6 @@ export function TaskCanvasPage() {
     setComposerCanvasId(null);
     setIgnoreBusyId(null);
     setInterventionPrefs(readHumanInterventionPrefs(prefUserKey, canvasId));
-    loadFindingIndex(canvasId)
-      .then((rows) => { if (!stop) setFindingIndex((before) => mergeRefreshedPage(before, rows)); })
-      .catch((e) => { if (!stop) setFindingIndexError(String(e)); });
     const jobsPoller = startSequentialPolling(async (signal) => {
       try {
         const js = await api.jobsPage({ canvas_id: canvasId, limit: 50 }, signal);
@@ -315,11 +292,6 @@ export function TaskCanvasPage() {
     return () => { stop = true; refreshJobsRef.current = () => {}; jobsPoller.stop(); };
   }, [canvasId, projectId, prefUserKey]);
 
-  useEffect(() => {
-    if (findingHead.rows.length) {
-      setFindingIndex((before) => mergeRefreshedPage(findingHead.rows, before));
-    }
-  }, [findingHead.rows]);
 
   useEffect(() => {
     if (!projectId || !canvasId) return;
@@ -705,7 +677,7 @@ export function TaskCanvasPage() {
   /** 决策态文案：并入副标题，不用彩色 badge */
   const decisionLabel = useMemo(() => formatHubDecisionLabel(convergence), [convergence]);
 
-  const findingsForProjection = findingIndex.length ? findingIndex : findings;
+  const findingsForProjection = findings;
   const factsForProjection = factFilterKey === "|||" ? facts : [];
   const outcome = useMemo(() => projectTaskOutcomeSummary({
     objective: taskIntentContentFromTarget(meta?.target_json) || meta?.title || "",
@@ -893,28 +865,28 @@ export function TaskCanvasPage() {
     }
   };
   const visibleFindings = findingList.rows;
-  const pageError = [error, findingIndexError, jobsError, tab === "findings" ? null : findingHead.error].filter(Boolean).join("\n");
+  const pageError = [error, jobsError, tab === "findings" ? null : findingHead.error].filter(Boolean).join("\n");
   const profileOptions = Array.from(new Set([
     ...profiles,
-    ...[...findingIndex, ...findings, ...visibleFindings].map(finding => finding.profile),
+    ...[...findings, ...visibleFindings].map(finding => finding.profile),
   ])).sort().map(value => ({ value, label: value }));
   const findingProtocol = (meta?.target_json?.effective_finding_protocol ?? null) as EffectiveFindingProtocol | null;
   const findingIdByNodeId = useMemo(
     () => new Map(
-      [...findingIndex, ...findings]
+      [...findings, ...visibleFindings]
         .filter((finding) => finding.node_id)
         .map((finding) => [finding.node_id as string, finding.id]),
     ),
-    [findingIndex, findings],
+    [findings, visibleFindings],
   );
   const factFindingFilterOptions = useMemo(
     () => Array.from(new Map(
-      [...findingIndex, ...findings].map((finding) => [
+      [...findings, ...visibleFindings].map((finding) => [
         finding.id,
         { value: finding.id, label: `${finding.title} · ${finding.id.slice(0, 8)}` },
       ]),
     ).values()),
-    [findingIndex, findings],
+    [findings, visibleFindings],
   );
   const factJobFilterOptions = useMemo(
     () => jobs.map((job) => ({ value: job.id, label: `${job.role_name ?? job.type} · ${job.id.slice(0, 8)}` })),

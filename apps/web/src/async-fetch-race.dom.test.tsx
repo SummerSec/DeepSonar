@@ -357,10 +357,10 @@ test("JobsPage uses sequential polling so slow /jobs requests never livelock, an
   const jobCalls: Array<{ signal?: AbortSignal; d: ReturnType<typeof deferred<JobSummary[]>> }> = [];
   Object.assign(api, {
     projects: async () => [] as Project[],
-    jobs: (_opts?: unknown, signal?: AbortSignal) => {
+    jobsPage: (_opts?: unknown, signal?: AbortSignal) => {
       const d = deferred<JobSummary[]>();
       jobCalls.push({ signal, d });
-      return d.promise;
+      return d.promise.then(items => ({ items, has_more: false, next_cursor: null }));
     },
   });
 

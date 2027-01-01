@@ -476,6 +476,24 @@ test("#1359 51 条事实（第 51 条待人工 + 前页有冲突）：总览初�
 });
 
 // #1824 只读取预置快照。订单页是样本，/projects/... 是查看该样本的控制台入口。
+test("#2068 打开大任务只读首页与摘要，不沿游标预拉全部记录", async context => {
+  const requests: Array<string | null | undefined> = [];
+  const env = await mountTaskCanvasPage(context, {
+    findings: [], facts: [],
+    responses: { findingsPage: async (options: Parameters<typeof api.findingsPage>[0]) => {
+      requests.push(options?.after);
+      return { items: [makeFinding("first")], has_more: true, next_cursor: "next-page" };
+    } },
+  });
+  try {
+    await env.flush();
+    assert.equal(requests.length, 1);
+    assert.ok(!requests[0]);
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test("#1824 web-orders 1.0.0 的列表、工作台和报告按项目呈现同一批任务", async (context) => {
   const orders = "18240000-0000-4000-8000-000000000001";
   const stock = "18240000-0000-4000-8000-000000000002";

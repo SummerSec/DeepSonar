@@ -228,14 +228,15 @@ export function InlineJobMessageComposer({
   useEffect(() => {
     if (targetNodeId || !canvasId || !isActive || isHub || isWaitingHuman) return;
     let alive = true;
-    void api.canvas(canvasId).then((canvas) => {
+    const controller = new AbortController();
+    void api.canvasSummary(canvasId, controller.signal).then((canvas) => {
       if (!alive) return;
       const found = canvas.nodes.find(
         (node) => node.job_id === jobId && (node.node_type === "intent" || node.node_type === "job" || node.node_type === "report"),
       );
       if (found) setResolvedNodeId(found.id);
     }).catch(() => {});
-    return () => { alive = false; };
+    return () => { alive = false; controller.abort(); };
   }, [canvasId, isActive, isHub, isWaitingHuman, jobId, targetNodeId]);
 
   const request = useHumanMessageRequest(canvasId ?? "", isWaitingHuman && canvasId ? jobId : null);

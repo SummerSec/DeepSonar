@@ -96,11 +96,17 @@ test("#1944 JobsPage 首屏立即渲染筛选结构，50 条数据分批展示�
 
   const jobsPending = deferred<JobSummary[]>();
   t.mock.method(api, "projects", async () => []);
-  t.mock.method(api, "jobs", async () => jobsPending.promise);
+  const queries: Parameters<typeof api.jobsPage>[0][] = [];
+  t.mock.method(api, "jobsPage", async (query: Parameters<typeof api.jobsPage>[0]) => {
+    queries.push(query);
+    return query?.after
+      ? { items: [makeJob(201)], next_cursor: null, has_more: false }
+      : { items: await jobsPending.promise, next_cursor: "older", has_more: true };
+  });
 
   await act(async () => {
     root.render(
-      <MemoryRouter initialEntries={["/jobs"]}>
+      <MemoryRouter initialEntries={["/jobs?status=succeeded&project=proj-1&canvas=canvas-1"]}>
         <ConfirmDialogProvider>
           <JobsPage />
         </ConfirmDialogProvider>
@@ -128,6 +134,18 @@ test("#1944 JobsPage 首屏立即渲染筛选结构，50 条数据分批展示�
   await act(async () => { loadMoreBtn.click(); });
   assert.equal(document.querySelectorAll("tbody tr").length, 50);
 
+  assert.equal(queries[0]?.status, "succeeded");
+  assert.equal(queries[0]?.project_id, "proj-1");
+  assert.equal(queries[0]?.canvas_id, "canvas-1");
+  assert.equal(queries[0]?.limit, 50);
+  const pageButton = (label: string) => [...document.querySelectorAll("button")].find(b => b.textContent === label)!;
+  await act(async () => pageButton("下一页").click());
+  assert.equal(queries.at(-1)?.after, "older");
+  assert.equal(queries.at(-1)?.status, "succeeded");
+  assert.match(document.body.textContent ?? "", /任务 201/);
+  await act(async () => pageButton("上一页").click());
+  assert.equal(queries.at(-1)?.after, undefined);
+
   // 403 fail-closed 立即清空列表并提示无权
   await act(async () => {
     root.render(
@@ -138,7 +156,7 @@ test("#1944 JobsPage 首屏立即渲染筛选结构，50 条数据分批展示�
       </MemoryRouter>,
     );
   });
-  t.mock.method(api, "jobs", async () => {
+  t.mock.method(api, "jobsPage", async () => {
     throw new ApiRequestError({ method: "GET", path: "/jobs", status: 403, serverMessage: "denied" });
   });
   await act(async () => {

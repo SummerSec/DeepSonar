@@ -429,6 +429,21 @@ async function renderRichDom(t: TestContext) {
   return { container, root, dom };
 }
 
+test("#2068 缺少目标节点的活动运行只读轻量画布摘要", async t => {
+  const { root } = await renderRichDom(t);
+  const { InlineJobMessageComposer } = await import("./components/InlineJobMessageComposer.js");
+  const calls: string[] = [];
+  api.canvas = async () => { calls.push("full"); throw new Error("unexpected canvas read"); };
+  api.canvasSummary = async id => {
+    calls.push(id);
+    return { nodes: [{ id: "node", job_id: "job", node_type: "job" }] } as never;
+  };
+  await act(async () => root.render(createElement(InlineJobMessageComposer, {
+    canvasId: "light", projectId: "p", jobId: "job", jobType: "explore", jobStatus: "running",
+  })));
+  assert.deepEqual(calls, ["light"]);
+});
+
 test("InlineJobMessageComposer 支持 waiting_human OpenUI 表单提交、自由文本同步、可选清空与非法降级", async (t) => {
   const { root, container, dom } = await renderRichDom(t);
   const { InlineJobMessageComposer } = await import("./components/InlineJobMessageComposer.js");

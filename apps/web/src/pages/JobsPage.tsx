@@ -57,6 +57,12 @@ function isJobsAccessDenied(err: unknown): boolean {
 }
 
 export function JobsPage() {
+  const [params] = useSearchParams();
+  const key = JSON.stringify(["status", "project", "canvas", "type", "cli", "model"].map(k => params.getAll(k)));
+  return <JobQueue key={key} />;
+}
+
+function JobQueue() {
   const confirm = useConfirmDialog();
   const [searchParams, setSearchParams] = useSearchParams();
   const statusFilter = readMultiSearchParam(searchParams, "status");
@@ -72,29 +78,49 @@ export function JobsPage() {
   const [accessDenied, setAccessDenied] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [visibleLimit, setVisibleLimit] = useState(JOBS_PAGE_SIZE);
-  const rerunAction = useJobRerun(searchParams.toString());
+  const [history, setHistory] = useState<string[]>([]);
+  const rerunAction = useJobRerun(JSON.stringify([searchParams.toString(), history.at(-1)]));
   const [loading, setLoading] = useState(true);
   const jobsRequestSeqRef = useRef(0);
   const jobsControllerRef = useRef<AbortController | null>(null);
   const stopPollingRef = useRef<(() => void) | null>(null);
 
-  const filterKey = JSON.stringify([statusFilter, typeFilter, projectFilter, canvasFilter, cliFilter, modelFilter]);
-  useEffect(() => {
+  const [next, setNext] = useState<string | null>(null);
+  const query = useMemo(() => {
+    const join = (key: string) => readMultiSearchParam(searchParams, key).join(",") || undefined;
+    const projects = readMultiSearchParam(searchParams, "project");
+    const canvases = readMultiSearchParam(searchParams, "canvas");
+    return {
+      project_id: projects.length === 1 ? projects[0] : undefined,
+      project_ids: projects.length > 1 ? projects.join(",") : undefined,
+      canvas_id: canvases.length === 1 ? canvases[0] : undefined,
+      canvas_ids: canvases.length > 1 ? canvases.join(",") : undefined,
+      status: join("status"), type: join("type"), agent_cli: join("cli"), model: join("model"),
+      after: history.at(-1), limit: 50,
+    };
+  }, [searchParams, history]);
+  const changePage = (cursors: string[]) => {
+    jobsControllerRef.current?.abort();
+    setHistory(cursors);
+    setRows([]);
     setVisibleLimit(JOBS_PAGE_SIZE);
-  }, [filterKey]);
+    setNext(null);
+    setLoading(true);
+    setError(null);
+  };
 
-  // 拉全量队列，筛选在前端做，才能同时展示「筛选后 / 全量」；单调序号 + AbortController 防止慢轮询回写旧状态
   const reload = useCallback(() => {
     jobsControllerRef.current?.abort();
     const controller = new AbortController();
     jobsControllerRef.current = controller;
     const seq = ++jobsRequestSeqRef.current;
     return api
-      .jobs({}, controller.signal)
-      .then((list) => {
+      .jobsPage(query, controller.signal)
+      .then((page) => {
         if (controller.signal.aborted || seq !== jobsRequestSeqRef.current) return;
         setAccessDenied(false);
-        setRows(list);
+        setRows(page.items);
+        setNext(page.has_more ? page.next_cursor : null);
         setError(null);
         setLoading(false);
       })
@@ -105,6 +131,7 @@ export function JobsPage() {
           stopPollingRef.current = null;
           jobsRequestSeqRef.current += 1;
           setRows([]);
+          setNext(null);
           setAccessDenied(true);
           setError("无权查看调度队列");
           setLoading(false);
@@ -114,7 +141,7 @@ export function JobsPage() {
         setError(String(e));
         setLoading(false);
       });
-  }, []);
+  }, [query]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -193,24 +220,11 @@ export function JobsPage() {
       .sort((a, b) => a.title.localeCompare(b.title, "zh"));
   }, [rows, projectFilter]);
 
-  const visible = useMemo(() => {
-    return rows.filter((j) => {
-      if (statusFilter.length && !statusFilter.includes(j.status)) return false;
-      if (typeFilter.length && !typeFilter.includes(j.type)) return false;
-      if (projectFilter.length && !projectFilter.includes(j.project_id)) return false;
-      if (canvasFilter.length && !canvasFilter.includes(j.canvas_id ?? "")) return false;
-      if (cliFilter.length && !cliFilter.includes(j.agent_cli ?? "")) return false;
-      if (modelFilter.length && !modelFilter.includes(j.model ?? "")) return false;
-      return true;
-    });
-  }, [rows, statusFilter, typeFilter, projectFilter, canvasFilter, cliFilter, modelFilter]);
-
   const filterActive = Boolean(
     statusFilter.length || typeFilter.length || projectFilter.length || canvasFilter.length || cliFilter.length || modelFilter.length,
   );
-  const totalCount = rows.length;
-  const filteredCount = visible.length;
-  const displayedJobs = useMemo(() => visible.slice(0, visibleLimit), [visible, visibleLimit]);
+  const filteredCount = rows.length;
+  const displayedJobs = rows.slice(0, visibleLimit);
   const hasMoreJobs = filteredCount > visibleLimit;
 
   const clearFilters = () => {
@@ -269,8 +283,7 @@ export function JobsPage() {
       if (!job || busy) return;
       return rerunAction.run({ jobId: id, projectId: job.project_id, mode: kind === "resume" ? "resume" : "current",
         onSuccess: async (isCurrent) => {
-          const list = await api.jobs({});
-          if (isCurrent()) { setRows(list); setError(null); }
+          if (isCurrent()) await reload();
         },
       });
     }
@@ -307,9 +320,7 @@ export function JobsPage() {
               ? "正在加载运行记录…"
               : error
                 ? "读取失败"
-                : filterActive
-                  ? `显示 ${filteredCount} / ${totalCount} 条运行`
-                  : `共 ${totalCount} 条运行`
+                : `第 ${history.length + 1} 页 · 本页 ${filteredCount} 条运行`
         }
         onClear={filterActive ? clearFilters : undefined}
       >
@@ -390,7 +401,7 @@ export function JobsPage() {
               </tr>
             </thead>
             <tbody>
-              {visible.length === 0 ? (
+              {rows.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="px-4 py-12 text-center text-[13px] text-zinc-600">
                     {accessDenied
@@ -399,8 +410,8 @@ export function JobsPage() {
                         ? "正在加载运行记录…"
                         : error && rows.length === 0
                           ? "运行记录读取失败"
-                          : rows.length
-                            ? `没有匹配当前筛选的运行（0 / 全量 ${totalCount}），可调整或清空上方条件`
+                          : filterActive || history.length
+                            ? "当前页没有匹配的运行"
                             : "队列为空 · 没有匹配的 Job"}
                   </td>
                 </tr>
@@ -504,7 +515,7 @@ export function JobsPage() {
 
       {/* 移动端：单列卡片，避免 grid auto-column 撑宽视口 */}
       <div className="md:hidden">
-        {visible.length === 0 ? (
+        {rows.length === 0 ? (
           accessDenied ? (
             <EmptyState title="无权查看调度队列" />
           ) : loading && rows.length === 0 ? (
@@ -513,8 +524,8 @@ export function JobsPage() {
             <EmptyState title="运行记录读取失败" />
           ) : (
             <EmptyState
-              title={rows.length ? `没有匹配当前筛选的运行（0 / 全量 ${totalCount}）` : "队列为空"}
-              hint={rows.length ? "调整上方筛选条件，或清除筛选查看全量" : "没有 Job"}
+              title={filterActive || history.length ? "当前页没有匹配的运行" : "队列为空"}
+              hint={filterActive ? "调整上方筛选条件，或清除筛选查看全量" : "没有 Job"}
             />
           )
         ) : (
@@ -585,11 +596,18 @@ export function JobsPage() {
             className="secondary-button px-3 py-1.5 text-[12px]"
             onClick={() => setVisibleLimit(filteredCount)}
           >
-            显示全部 {filteredCount} 条
+            显示本页全部 {filteredCount} 条
           </button>
         </div>
       )}
 
+      {!accessDenied && (history.length > 0 || next) && (
+        <nav aria-label="运行记录翻页" className="mt-4 flex items-center gap-3">
+          <button className="secondary-button" disabled={!history.length} onClick={() => changePage(history.slice(0, -1))}>上一页</button>
+          <span>第 {history.length + 1} 页</span>
+          <button className="secondary-button" disabled={!next} onClick={() => next && changePage([...history, next])}>下一页</button>
+        </nav>
+      )}
       {selectedJob && <JobDetailPanel jobId={selectedJob} onClose={() => openJob(null)} />}
     </div>
   );
