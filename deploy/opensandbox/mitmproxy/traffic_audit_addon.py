@@ -1467,12 +1467,12 @@ class _SchedulerIngestShipper:
         deadline = time.monotonic() + max(0.05, timeout_s)
         while time.monotonic() < deadline:
             with self._lock:
-                done = self._revoked or (not self._queue and self._pending_dropped == 0 and (self._attached or not self._config_loaded))
+                done = self._revoked or (self._drained.is_set() and not self._queue and self._pending_dropped == 0 and (self._attached or not self._config_loaded))
             if done:
                 return True
             self._drained.wait(timeout=min(0.1, max(0.01, deadline - time.monotonic())))
         with self._lock:
-            return not self._queue and self._pending_dropped == 0
+            return self._drained.is_set() and not self._queue and self._pending_dropped == 0
 
     def close(self, flush_timeout_s: float = 3.0) -> None:
         self.flush(timeout_s=flush_timeout_s)
@@ -1526,18 +1526,18 @@ class _SchedulerIngestShipper:
         body: dict[str, Any],
         *,
         retry_delays_s: tuple[float, ...] | None = None,
-    ) -> tuple[bool, bool, str | None]:
+    ) -> tuple[bool, bool, str | None, int]:
         with self._lock:
             base_url = self._ingest_url
             token = self._ingest_token
         if not base_url or not token:
-            return False, False, "missing_config"
+            return False, False, "missing_config", 0
         url = f"{base_url}/{suffix.lstrip('/')}"
         parsed = urllib.parse.urlparse(url)
         scheme = (parsed.scheme or "http").lower()
         host = parsed.hostname or ""
         if scheme not in ("http", "https") or not host:
-            return False, False, "invalid_ingest_url"
+            return False, False, "invalid_ingest_url", 0
         port = parsed.port or (443 if scheme == "https" else 80)
         path = parsed.path or "/"
         if parsed.query:
@@ -1584,12 +1584,15 @@ class _SchedulerIngestShipper:
                 except Exception:
                     pass
                 if 200 <= status < 300:
-                    return True, False, None
+                    skipped = _SHIPPER_ERRORS._ingest_skipped(err_body, len(body["records"])) if suffix == "ingest" else 0
+                    if skipped is None:
+                        return False, False, "invalid_ingest_receipt", 0
+                    return True, False, None, skipped
                 last_err = _extract_safe_http_error(status, err_body)
                 if status in (401, 403):
-                    return False, True, last_err
+                    return False, True, last_err, 0
                 if 400 <= status < 500:
-                    return False, False, last_err
+                    return False, False, last_err, 0
             except Exception as exc:
                 last_err = f"{type(exc).__name__}:{exc}"
             finally:
@@ -1599,7 +1602,7 @@ class _SchedulerIngestShipper:
                     pass
             if attempt < len(delays) and not self._stop.is_set():
                 time.sleep(delays[attempt])
-        return False, False, last_err
+        return False, False, last_err, 0
 
     def _post_blob_file(
         self,
@@ -1667,7 +1670,7 @@ class _SchedulerIngestShipper:
                 status = int(resp.status)
                 resp_raw = b""
                 try:
-                    resp_raw = resp.read()
+                    resp_raw = resp.read() if 200 <= status < 300 else resp.read(4096)
                 except Exception:
                     pass
                 if 200 <= status < 300:
@@ -1684,7 +1687,7 @@ class _SchedulerIngestShipper:
                         }, False, None
                     last_err = "invalid_blob_upload_response"
                 else:
-                    last_err = f"http_{status}"
+                    last_err = _extract_safe_http_error(status, resp_raw)
                     if status in (401, 403):
                         return None, True, last_err
                     if 400 <= status < 500:
@@ -1757,7 +1760,7 @@ class _SchedulerIngestShipper:
     def _send_attach(self) -> None:
         if self._attached or self._revoked:
             return
-        ok, revoked, err = self._post_json(
+        ok, revoked, err, _ = self._post_json(
             "attach",
             {
                 "sidecar_id": os.environ.get("OPENSANDBOX_EGRESS_SANDBOX_ID") or "local-sidecar",
@@ -1790,6 +1793,22 @@ class _SchedulerIngestShipper:
         stripped["blob_bytes"] = 0
         return stripped
 
+    def _ack_batch(self, batch: list[dict[str, Any]], dropped_delta: int, skipped: int) -> bool:
+        with self._lock:
+            for item in batch:
+                self._item_retries.pop(id(item), None)
+            self._attached = True
+            self._total_shipped += len(batch) - skipped
+            self._acked_dropped += dropped_delta
+            if skipped:
+                self._pending_dropped += skipped
+                self._total_dropped += skipped
+                self._last_error = f"scheduler skipped {skipped} record(s)"
+            if not self._queue and not self._pending_dropped:
+                self._drained.set()
+                return False
+            return True
+
     def _drain_once(self) -> bool:
         if not self._try_load_config_file():
             return False
@@ -1806,6 +1825,7 @@ class _SchedulerIngestShipper:
             if not self._queue and self._pending_dropped == 0:
                 self._drained.set()
                 return False
+            self._drained.clear()
             batch: list[dict[str, Any]] = []
             batch_item_bytes: list[int] = []
             batch_bytes = 256
@@ -1843,28 +1863,19 @@ class _SchedulerIngestShipper:
                     self._last_error = spills_err
                     self._drained.set()
                 return False
+            payload: dict[str, Any] = {"records": batch}
+            if dropped_delta > 0:
+                payload["dropped_delta"] = dropped_delta
+                payload["dropped_total"] = dropped_total
+                payload["alert_code"] = "shipper_dropped"
+                payload["alert_message"] = err_msg or f"sidecar shipper dropped {dropped_delta} record(s)"
+                payload["session_status"] = "incomplete"
             if not spills_ok:
-                ok, revoked, err = False, False, spills_err
+                revoked, err = False, spills_err
             else:
-                payload: dict[str, Any] = {"records": batch}
-                if dropped_delta > 0:
-                    payload["dropped_delta"] = dropped_delta
-                    payload["dropped_total"] = dropped_total
-                    payload["alert_code"] = "shipper_dropped"
-                    payload["alert_message"] = err_msg or f"sidecar shipper dropped {dropped_delta} record(s)"
-                    payload["session_status"] = "incomplete"
-
-                ok, revoked, err = self._post_json("ingest", payload)
-            if ok:
-                with self._lock:
-                    for item in batch:
-                        self._item_retries.pop(id(item), None)
-                    self._attached = True
-                    self._total_shipped += len(batch)
-                    self._acked_dropped += dropped_delta
-                    if not self._queue and self._pending_dropped == 0:
-                        self._drained.set()
-                    return bool(self._queue)
+                ok, revoked, err, skipped = self._post_json("ingest", payload)
+                if ok:
+                    return self._ack_batch(batch, dropped_delta, skipped)
             if revoked:
                 self._cleanup_item_spills(batch)
                 with self._lock:
@@ -1932,23 +1943,10 @@ class _SchedulerIngestShipper:
                 # brief outage never strips raw_payload, while a persistent size-induced
                 # 502/reset still preserves the audit record instead of dropping it.
                 stripped = self._strip_oversized_raw_payload(batch[0])
-                probe_payload: dict[str, Any] = {"records": [stripped]}
-                if dropped_delta > 0:
-                    probe_payload["dropped_delta"] = dropped_delta
-                    probe_payload["dropped_total"] = dropped_total
-                    probe_payload["alert_code"] = "shipper_dropped"
-                    probe_payload["alert_message"] = err_msg or f"sidecar shipper dropped {dropped_delta} record(s)"
-                    probe_payload["session_status"] = "incomplete"
-                probe_ok, probe_revoked, probe_err = self._post_json("ingest", probe_payload, retry_delays_s=())
+                probe_payload = {**payload, "records": [stripped]}
+                probe_ok, probe_revoked, probe_err, skipped = self._post_json("ingest", probe_payload, retry_delays_s=())
                 if probe_ok:
-                    with self._lock:
-                        self._item_retries.pop(id(batch[0]), None)
-                        self._attached = True
-                        self._total_shipped += 1
-                        self._acked_dropped += dropped_delta
-                        if not self._queue and self._pending_dropped == 0:
-                            self._drained.set()
-                        return bool(self._queue)
+                    return self._ack_batch(batch, dropped_delta, skipped)
                 if probe_revoked:
                     with self._lock:
                         self._item_retries.clear()
