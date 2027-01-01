@@ -17,6 +17,7 @@ import {
 } from "../components/interactions/ActionPrimitives";
 import {
   EMPTY_HUMAN_FORM_DRAFT,
+  ordinaryDraftBody,
   InlineOpenUIHumanFormSwitch,
   useInlineOpenUIHumanForm,
 } from "../components/openui-human/InlineOpenUIHumanFormSlot";
@@ -307,6 +308,13 @@ export function TaskGroupChat({
   const canSendGroup = Boolean(
     projectId && resolvedTarget && !recipientGuard.blocked && !requestGuard.guard.blocked && effectiveBody.length >= 1 && effectiveBody.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy,
   );
+
+  const preserveFormBody = () => {
+    const formatted = openuiForm.formDraft.formattedBody;
+    if (!mention.body && formatted) {
+      setDraft(mention.mentionToken ? `${mention.mentionToken} ${formatted}` : formatted);
+    }
+  };
 
   const insertGenericHubMention = () => {
     setSelectedChannel("group");
@@ -635,6 +643,8 @@ export function TaskGroupChat({
                   onRetry={requestGuard.bound.retry}
                   onConfirmChanged={requestGuard.confirmChanged}
                   onConfirmEnded={() => {
+                    const next = ordinaryDraftBody(mention.body, openuiForm.formDraft.formattedBody);
+                    if (next !== mention.body) setDraft(mention.mentionToken ? `${mention.mentionToken} ${next}` : next);
                     requestGuard.confirmEnded();
                     openuiForm.resetForm();
                   }}
@@ -686,13 +696,7 @@ export function TaskGroupChat({
                     disabled={busy}
                     onSelectForm={() => openuiForm.setComposerMode("form")}
                     onSelectText={() => {
-                      if (!mention.body && openuiForm.formDraft.formattedBody) {
-                        setDraft(
-                          mention.mentionToken
-                            ? `${mention.mentionToken} ${openuiForm.formDraft.formattedBody}`
-                            : openuiForm.formDraft.formattedBody,
-                        );
-                      }
+                      preserveFormBody();
                       openuiForm.setComposerMode("text");
                     }}
                   />

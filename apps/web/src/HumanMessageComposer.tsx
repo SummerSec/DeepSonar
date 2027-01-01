@@ -8,6 +8,7 @@ import {
   OpenUIHumanFormRenderer,
   type HumanFormDraftState,
 } from "./components/openui-human/OpenUIHumanFormRenderer";
+import { EMPTY_HUMAN_FORM_DRAFT, ordinaryDraftBody } from "./components/openui-human/InlineOpenUIHumanFormSlot";
 import { HumanRequestDetails } from "./HumanRequestDetails";
 import { useHumanMessageRequest } from "./use-human-message-request";
 import {
@@ -67,7 +68,7 @@ export function HumanMessageComposer({
   const waitingHub = Boolean(waitingHubJob);
   const [replyPurposes, setReplyPurposes] = useState<{ job: boolean; hub: boolean }>({
     job: Boolean(waitingJob),
-    hub: Boolean(!nodeEligible && waitingHub),
+    hub: false,
   });
   useEffect(() => {
     if (targetKind === "job" && waitingJob) setReplyPurposes((cur) => (cur.job ? cur : { ...cur, job: true }));
@@ -142,6 +143,20 @@ export function HumanMessageComposer({
     setFormInvalid(false);
   }, [rawOpenUIForm]);
   const showCurrentRequest = activeWaiting;
+  const confirmOrdinary = () => {
+    if (!targetKind || activeWaiting || !activeReplyPurpose || busy) return;
+    setBody(ordinaryDraftBody(body, formDraft.formattedBody));
+    setFormDraft(EMPTY_HUMAN_FORM_DRAFT);
+    setFormValues({});
+    setShowFormValidation(false);
+    setError("");
+    setReplyPurposes(current => ({ ...current, [targetKind]: false }));
+    setDraftRequests(current => {
+      const next = { ...current };
+      delete next[targetKind];
+      return next;
+    });
+  };
   const canvasDetailFailed = matchingIntervention?.pending && matchingIntervention.detailStatus === "error";
   const retryRequest = () => { request.retry(); onRetryIntervention?.(); setError(""); };
   const totalBytes = useMemo(() => files.reduce((sum, file) => sum + file.size, 0), [files]);
@@ -240,7 +255,10 @@ export function HumanMessageComposer({
             </section>
           )}
           {Boolean(targetKind) && activeReplyPurpose && !activeWaiting && <div className="human-message-feedback" role="alert">
-            当前运行已不再等待人工回复，暂停发送。草稿和附件已保留，不会自动作为普通运行消息发送；请核对运行状态，或显式选择其他消息目标。
+            当前运行已不再等待人工回复，已暂停发送。草稿和附件已保留。
+            {(targetKind === "hub" || nodeEligible) && (
+              <button type="button" disabled={busy} onClick={confirmOrdinary}>确认改作普通消息</button>
+            )}
           </div>}
           {showCurrentRequest && requestChanged && <div className="human-message-feedback" role="alert">
             人工问题或版本已变化。草稿和附件已保留，请核对上方当前问题，确认后再发送。
