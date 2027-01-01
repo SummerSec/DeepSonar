@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-31
+> 同步日期：2027-01-01
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -50,15 +50,16 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：系统必须按项目、来源和 `event_id` 去重事件触发，重复投递必须返回原 Canvas/入口 Job，不得重复建立执行链。
 - **决策来源**：Webhook、重试和消息投递可能重复，任务入口需要 durable 幂等键。
-- **实现状态**：as-built；`POST /projects/:id/events` 在项目任务路由中组装 `event:${source}:${event_id}` 并由 `canvases_trigger_uniq` 与 Job ingress 幂等共同提供边界；运行中 Job 的语义事件摄入属于另一条受治理路径。
+- **实现状态**：as-built；`POST /projects/:id/events` 在项目任务路由中组装 `event:${source}:${event_id}` 并由 `canvases_trigger_uniq` 与 Job ingress 幂等共同提供边界。画布、根节点与入口 Job 同事务提交，快照冲突时一并回滚。运行中 Job 的语义事件摄入属于另一条受治理路径。
 - **代码入口**：[项目任务路由](../../apps/scheduler/src/domains/project-task/routes.ts)、[任务编排](../../apps/scheduler/src/task-compose.ts)、[schema 中的 Canvas 唯一索引](../../database/schema.sql)、[OpenAPI](../../apps/scheduler/src/openapi.ts)。
-- **验证证据**：`pnpm ci:integration:event-ingestion`、`pnpm ci:integration:event-authorization`；人工重复发送相同 `event_id` 并核对返回身份。
+- **验证证据**：`pnpm ci:integration:event-ingestion`、`pnpm ci:integration:event-authorization`、`pnpm ci:integration:recovery`；同一事件修复凭据后可重新提交，重复投递返回原画布与 Job。
 
 ### FR-TASK-004 任务生命周期、归档与受限继续执行
 
 - **规范要求**：系统必须支持任务启动、暂停、继续执行、重试、取消、归档和取消归档，并保留归档任务的 Canvas、Job、Evidence 与 Report 引用；`resume-session` 只能恢复仍可识别的 Job/Attempt 账本或创建受治理的新执行，不得宣称跨进程恢复 CLI/模型会话；归档不得默默物理删除历史真相。
 - **决策来源**：运维操作和审计需要可恢复的历史，取消必须传播到在途执行；跨进程 Session resume 没有当前实现证据，必须与任务级继续执行语义分开。
 - **实现状态**：部分达标；任务归档/取消归档和受限 `resume-session` 入口已实现并保留历史引用，但跨进程 CLI/模型会话恢复不是当前能力；显式硬删除和清空重试受[历史保留检查](09-interface-specs.md#清空重试的确认前检查1236)约束（#2051），不改写其他任务的重复处置。工作区快照是画布自有运行资产（#2042）：硬删除一并清理，清空重试只移除旧 Job 的挂载。归档释放活跃额度并回收运行卷，保留历史挂载、快照及内容供只读审计。仅无作业引用的非活跃快照在宽限期后清理。取消任务归档不恢复快照。升级前已归档画布下的活跃快照只回收运行卷，保留快照和内容，直到用户显式归档快照或删除任务。#1002 P1-6 只为现有任务 retry 的节点引用与 Finding 候选级联外键增加完整前缀索引，不修改删除事务、外键或项目范围。#1192 的知识整理历史是任务列表的只读筛选，待处理的工作继续显示在常用列表。#1822 的恢复说明仅显示本次执行最近可见的进展时间、调度器记录和当前权限允许的下一步。事件正文留在原视图。记录不足时标明未知，错误文本不能授权重跑。
+- **建单与唤醒**：角色与凭据不匹配时，管理接口返回 [409 快照冲突](09-interface-specs.md#建单与唤醒的快照冲突2067)，保留原任务、暂停状态与历史记录（#2067）。
 - **代码入口**：[项目任务路由](../../apps/scheduler/src/domains/project-task/routes.ts)、[Job 重跑集成测试](../../apps/scheduler/src/job-rerun.integration.test.ts)、[恢复集成测试](../../apps/scheduler/src/recovery-issue186.integration.test.ts)、[schema](../../database/schema.sql)。
 - **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:job-lifecycle`、`pnpm ci:integration:recovery`、`pnpm ci:integration:shared-assets`；人工分别验证 archive/unarchive 与 `resume-session`，并核对没有把 Session archive 当作跨进程 resume（入口，未在本任务执行）；#1002 P1-6 的节点引用/多 generation 候选级联索引前后计划与 buffer 对照、HTTP retry 回滚/成功/跨项目完整行隔离回归复用 recovery，基线重建复用 `pnpm ci:unit:migrations`，不证明现场延迟。
 

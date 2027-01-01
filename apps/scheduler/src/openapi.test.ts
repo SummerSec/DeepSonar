@@ -2,6 +2,24 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildOpenApiDocument } from "./openapi.js";
 
+test("#2067 建单和唤醒接口声明当前快照冲突诊断", () => {
+  const { paths } = buildOpenApiDocument();
+  for (const path of [
+    "/projects/{id}/tasks", "/projects/{id}/events", "/jobs",
+    "/tasks/{canvasId}/start", "/tasks/{canvasId}/resume-session", "/tasks/{canvasId}/retry",
+    "/canvases/{id}/convergence/run-hub-now", "/canvases/{id}/convergence/resume",
+    "/canvases/{id}/messages", "/findings/{id}/comments",
+  ]) {
+    assert.partialDeepStrictEqual(paths, { [path]: { post: { responses: { "409": {
+      content: { "application/json": { schema: { properties: {
+        error_code: path === "/jobs" ? { enum: ["SNAPSHOT_STALE"] } : { type: "string" },
+        stale_fields: { type: "array" }, resolution_error: { type: "string" },
+        next_action: { type: "string" }, repair: { type: "object" },
+      } } } },
+    } } } } }, path);
+  }
+});
+
 test("#2051 硬删除、清空重试与确认前检查声明相同的保留分类和计数", () => {
   const { paths } = buildOpenApiDocument();
   const response = { content: { "application/json": { schema: { properties: {
