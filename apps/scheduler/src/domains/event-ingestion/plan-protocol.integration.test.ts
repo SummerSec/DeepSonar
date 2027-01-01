@@ -79,13 +79,13 @@ test("ingestion retains the exact current route/result, refuses worker ownership
         checked = true;
         await effects.applySideEffects(tx, job, envelope.type, envelope.payload, { ...ingest, eventId: envelope.event_id });
         if (!change) {
-          // 复核后到 COMMIT 前，另一条连接不得抢先撤换规则或追加授权。
-          await assert.rejects(sql`SELECT id FROM global_settings WHERE id='global' FOR UPDATE NOWAIT`, { code: "55P03" });
-          await assert.rejects(sql.begin(async (other) => {
-            await other`SET LOCAL lock_timeout = '100ms'`;
-            await other`INSERT INTO audit_logs(actor_type,actor_id,action,project_id,resource_type,resource_id,after_json)
-              VALUES('system','target-authorization','task.target_authorization',${fx.project},'canvas',${fx.canvas},'{}')`;
-          }), { code: "55P03" });
+          // 提交前，另一连接仍能立即取得项目外键检查和目录写入所需的锁。
+          await assert.doesNotReject(sql.begin(async (other) => {
+            const [project] = await other`SELECT id FROM projects WHERE id=${fx.project} FOR KEY SHARE NOWAIT`;
+            assert.equal(project.id, fx.project);
+            await other`LOCK TABLE agent_roles, role_configs, role_config_files, skill_sources, runtime_images,
+              runtime_image_versions, runtime_image_version_refs, runtime_image_scans, credentials IN ROW EXCLUSIVE MODE NOWAIT`;
+          }));
         }
       }, { preflightPlan: (db, job, envelope) => effects.preflightPlanSideEffects(db, job, envelope.payload, { eventId: envelope.event_id }) });
       try {
@@ -101,7 +101,7 @@ test("ingestion retains the exact current route/result, refuses worker ownership
       assert.equal(rows.length, 1);
       return rows[0];
     }
-    await t.test("#2106 无变更时复用预检，规则与目标授权保护至提交", async () => {
+    await t.test("#2106 无变更时复用预检，不阻塞项目外键检查和全局目录写入", async () => {
       await submit(await h.fixture());
     });
     await t.test("#2106 全局规则和未刷新时间戳的项目配置均按新超时派发", async () => {

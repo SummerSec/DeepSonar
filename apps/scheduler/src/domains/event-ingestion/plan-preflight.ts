@@ -55,32 +55,6 @@ export function normalizeRuntimeImageVersionIds(ids: readonly (string | null | u
   return [...unique].sort();
 }
 
-/** 只在写事务使用。锁后另起语句读水印，等锁期间提交的变更也必须可见。 */
-export async function lockPlanPreflightInputs(tx: EventIngestionTransaction, projectId: string): Promise<void> {
-  // 项目外键插入需要 KEY SHARE，锁项目行即可隔离新授权，不锁整张审计表。
-  await tx`SELECT p.id FROM projects p CROSS JOIN global_settings g
-    WHERE p.id = ${projectId} AND g.id = 'global' FOR UPDATE OF p FOR SHARE OF g`;
-  // 平台目录可新增全局候选，仅锁现存行无法排除新增项。共享锁允许其他 Plan 并发读取。
-  await tx`LOCK TABLE agent_roles, role_configs, role_config_files, skill_sources, runtime_images,
-    runtime_image_versions, runtime_image_version_refs, runtime_image_scans, credentials IN SHARE MODE`;
-  // 项目外键阻止并发插入；对已有绑定、资产和知识授权加行锁，不锁历史知识版本。
-  await tx`WITH grants AS (
-      SELECT item_id, version_id FROM project_knowledge_grants WHERE grantee_project_id = ${projectId} FOR SHARE
-    ), policy AS (
-      SELECT platform_enabled FROM shared_asset_project_policies WHERE project_id = ${projectId} FOR SHARE
-    ), items AS (
-      SELECT active_version_id FROM project_knowledge_items
-      WHERE project_id = ${projectId} OR id IN (SELECT item_id FROM grants) FOR SHARE
-    )
-    SELECT (SELECT count(*) FROM grants), (SELECT count(*) FROM policy), (SELECT count(*) FROM items),
-           (SELECT count(*) FROM (SELECT 1 FROM project_runtime_images WHERE project_id = ${projectId} FOR SHARE) images),
-           (SELECT count(*) FROM (SELECT 1 FROM project_skill_sources WHERE project_id = ${projectId} FOR SHARE) skills),
-           (SELECT count(*) FROM (SELECT 1 FROM shared_assets WHERE project_id = ${projectId}
-             OR (scope_type = 'platform' AND (SELECT platform_enabled FROM policy)) FOR SHARE) assets),
-           (SELECT count(*) FROM (SELECT 1 FROM project_knowledge_versions
-             WHERE id IN (SELECT active_version_id FROM items UNION ALL SELECT version_id FROM grants) FOR SHARE) versions)`;
-}
-
 /**
  * 前后各读一次，按主键排序后在库内汇总。大目录只取 PostgreSQL 行版本：
  * 同一请求内，原地更新也会产生新的 (xmin, ctid)，不依赖业务时间戳或版本自增。

@@ -46,7 +46,7 @@ import {
   roleNameForJobType,
   type AgentRuntimeSnapshot,
 } from "../role-runtime-snapshot/index.js";
-import { lockPlanPreflightInputs, resolvePreparedPlanTasks, runPlanPreflight, type PreflightedPlan } from "./plan-preflight.js";
+import { resolvePreparedPlanTasks, runPlanPreflight, type PreflightedPlan } from "./plan-preflight.js";
 import type { EventIngestionTransaction } from "./application.js";
 import {
   assertHubDecisionCanvasReferences,
@@ -1439,7 +1439,6 @@ export function createEventIngestionSideEffectApplication(
     await assertTerminalEventHistory(tx, jobId, type);
 
     if (type === "plan") {
-      if (services.preflightedPlan) await lockPlanPreflightInputs(tx, String(job.project_id));
       const rules = await ports.rulesForProject(tx, job.project_id as string);
       const audit = await applySubmitPlan(tx, jobId, job as Record<string, unknown>, validatedPayload, rules.maxIntentsPerDecision, services.eventId,
         { maxFollowupsPerJob: rules.maxFollowupsPerJob ?? 0, maxHubRounds: rules.maxHubRounds ?? 0, maxIntentsPerDecision: rules.maxIntentsPerDecision, maxNoProgressRounds: config.rules.maxNoProgressRounds });
