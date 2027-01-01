@@ -1,7 +1,9 @@
 import { Funnel, TextAlignLeft, X } from "@phosphor-icons/react";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type CanvasHumanMessage, type StreamPage } from "./api";
-import { reverifyActiveUserSession } from "./auth-session";
+import { getAuthGeneration, reverifyActiveUserSession } from "./auth-session";
+import { useOptionalAuth } from "./auth";
+import { humanInterventionUiPrefUserKey } from "./human-messages";
 import { SlidingTabPill, ThinkingPill } from "./components/interactions/ActionPrimitives";
 import {
   classifyWsTicketFailure,
@@ -355,17 +357,7 @@ export function StreamView({
   );
 }
 
-export function LiveStream({
-  jobId,
-  active,
-  jobStatus,
-  canvasPaused,
-  agentLabel,
-  modelLabel,
-  dispatchedPrompt,
-  humanMessages,
-  composer,
-}: {
+type LiveStreamProps = {
   jobId: string;
   active: boolean;
   jobStatus?: string | null;
@@ -375,7 +367,24 @@ export function LiveStream({
   dispatchedPrompt?: string | null;
   humanMessages?: readonly CanvasHumanMessage[];
   composer?: ReactNode;
-}) {
+};
+
+export function LiveStream(props: LiveStreamProps) {
+  const userKey = humanInterventionUiPrefUserKey(useOptionalAuth()?.me);
+  const key = JSON.stringify([props.jobId, userKey, getAuthGeneration()]);
+  return props.active ? <StreamSession key={key} {...props} /> : null;
+}
+
+function StreamSession({
+  jobId,
+  jobStatus,
+  canvasPaused,
+  agentLabel,
+  modelLabel,
+  dispatchedPrompt,
+  humanMessages,
+  composer,
+}: LiveStreamProps) {
   const waitingForStart = isStartingJobStatus(jobStatus);
   const startingNotice = waitingForStart ? describeStartingJobStatus(jobStatus, { canvasPaused }) : null;
   const jobStatusRef = useRef(jobStatus);
@@ -384,32 +393,46 @@ export function LiveStream({
   canvasPausedRef.current = canvasPaused;
 
   const [blocks, setBlocks] = useState<StreamBlock[]>([]);
-  const [deniedJob, setDeniedJob] = useState<string | null>(null);
+  const [denied, setDenied] = useState(false);
   const [connected, setConnected] = useState(false);
   const [runEnded, setRunEnded] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [status, setStatus] = useState(() => startingNotice ?? "正在申请实时流凭证…");
 
   useEffect(() => {
-    if (!active || !waitingForStart) return;
+    if (!waitingForStart || denied) return;
     setConnected(false);
     setRunEnded(false);
     setStatus(startingNotice ?? "正在启动运行，等待连接实时流…");
-  }, [active, waitingForStart, startingNotice]);
+  }, [denied, waitingForStart, startingNotice]);
 
   useEffect(() => {
-    if (!active || waitingForStart) return;
+    if (denied || waitingForStart) return;
     let alive = true;
     let ws: WebSocket | null = null;
     let retryTimer: number | undefined;
     let retry = 0;
     let cursor: string | null = null;
     const seen = new Set<string>();
-    setDeniedJob(null);
     setBlocks([]);
     setConnected(false);
     setRunEnded(false);
     setHasMore(false);
+
+    const deny = (status: 401 | 403) => {
+      alive = false;
+      setDenied(true);
+      setConnected(false);
+      setBlocks([]);
+      setHasMore(false);
+      setStatus(status === 401 ? "实时流鉴权失败，请重新登录" : "当前账号无权查看实时流");
+    };
+    const handleHttpDenial = (error: unknown) => {
+      if (!error || typeof error !== "object" || !("status" in error)) return false;
+      if (error.status !== 401 && error.status !== 403) return false;
+      deny(error.status);
+      return true;
+    };
 
     const appendPage = (page: StreamPage) => {
       const items = page.items ?? [];
@@ -467,36 +490,37 @@ export function LiveStream({
         const proto = location.protocol === "https:" ? "wss" : "ws";
         const query = new URLSearchParams({ job_id: jobId, ticket: ticket.ticket });
         if (cursor) query.set("after", cursor);
-        ws = new WebSocket(`${proto}://${location.host}/api/ws?${query.toString()}`);
-        ws.onopen = () => {
-          if (!alive) return;
+        const socket = new WebSocket(`${proto}://${location.host}/api/ws?${query.toString()}`);
+        ws = socket;
+        socket.onopen = () => {
+          if (!alive || ws !== socket) return;
           retry = 0;
           setConnected(true);
           setStatus("实时流已连接");
         };
-        ws.onclose = (event) => {
-          if (!alive) return;
+        socket.onclose = (event) => {
+          if (!alive || ws !== socket) return;
+          ws = null;
           setConnected(false);
-          const terminal = event.code === 4400 || event.code === 4410 || event.code === 4401 || event.code === 4403 || event.code === 4404 || event.code === 4409 || event.code === 4415;
+          const terminal = event.code === 4400 || event.code === 4410 || event.code === 4404 || event.code === 4409 || event.code === 4415;
           if (event.code === 4400) setStatus("实时流游标 INVALID_CURSOR，请刷新归档");
           else if (event.code === 4410) setStatus("实时流游标 CURSOR_GAP，请刷新归档");
           else if (event.code === 4401) {
-            setStatus("实时流鉴权失败，请重新登录");
+            deny(401);
             void reverifyActiveUserSession();
+            return;
           }
           else if (event.code === 4403) {
-            setDeniedJob(jobId);
-            setBlocks([]);
-            setHasMore(false);
-            setStatus("当前账号无权查看实时流");
+            deny(403);
+            return;
           }
           else if (event.code === 4404) setStatus("Job 不存在，无法读取实时流");
           else if (event.code === 4415) setStatus("本副本看不到已确认的过程证据（未共享 BLOB_DIR，或 Job 在其他 Scheduler）");
           else if (event.code === 1013) setStatus("实时流背压，正在通过 HTTP 补齐…");
           else if (event.code !== 4409) setStatus("实时流已断开，正在重连…");
           if (event.code === 4409) {
-            void drainTerminalArchive().catch(() => {
-              if (alive) {
+            void drainTerminalArchive().catch((error) => {
+              if (alive && !handleHttpDenial(error)) {
                 setRunEnded(true);
                 setStatus("Job 已结束，实时流已关闭；可查看归档过程");
               }
@@ -506,11 +530,11 @@ export function LiveStream({
           if (terminal) { alive = false; return; }
           retryTimer = window.setTimeout(connect, Math.min(5000, 500 * 2 ** retry++));
         };
-        ws.onerror = () => {
-          if (alive) setStatus("实时流连接错误，正在重连…");
+        socket.onerror = () => {
+          if (alive && ws === socket) setStatus("实时流连接错误，正在重连…");
         };
-        ws.onmessage = (ev) => {
-          if (!alive) return;
+        socket.onmessage = (ev) => {
+          if (!alive || ws !== socket) return;
           try {
             const payload = JSON.parse(String(ev.data)) as StreamPage | StreamItem;
             if (Array.isArray((payload as StreamPage).items)) {
@@ -529,7 +553,7 @@ export function LiveStream({
           }
         };
       } catch (error) {
-        if (!alive) return;
+        if (!alive || handleHttpDenial(error)) return;
         setConnected(false);
         const failure = classifyWsTicketFailure(error, {
           jobStatus: jobStatusRef.current,
@@ -548,11 +572,9 @@ export function LiveStream({
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [active, jobId, waitingForStart]);
+  }, [denied, jobId, waitingForStart]);
 
-  if (!active) return null;
-
-  const denied = deniedJob === jobId && !waitingForStart;
+  if (denied) return <div role="status" className="px-3 py-2 text-xs text-[var(--muted)]">{status}</div>;
   const showStatusNotice = status !== "实时流已连接";
   return <div className="flex h-full min-h-0 flex-col">
     {showStatusNotice && (
@@ -568,17 +590,17 @@ export function LiveStream({
     <div className="min-h-0 flex-1">
       <StreamView
         blocks={blocks}
-        live={!denied}
+        live
         connected={connected}
         runEnded={runEnded}
         hasMore={hasMore}
         agentLabel={agentLabel}
         modelLabel={modelLabel}
-        dispatchedPrompt={denied ? null : dispatchedPrompt}
-        humanMessages={denied ? [] : humanMessages}
+        dispatchedPrompt={dispatchedPrompt}
+        humanMessages={humanMessages}
         composer={composer}
         pendingStatusLabel={waitingForStart ? startingNotice : null}
-        emptyHint={denied ? "" : startingNotice ?? "等待 agent 事件…（实时流与归档会自动补齐）"}
+        emptyHint={startingNotice ?? "等待 agent 事件…（实时流与归档会自动补齐）"}
       />
     </div>
   </div>;

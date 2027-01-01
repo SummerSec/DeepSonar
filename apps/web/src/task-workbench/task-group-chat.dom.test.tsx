@@ -1577,3 +1577,84 @@ test("#2080 侧栏切换页签保留连接和内容，切换运行隔离旧帧�
   assert.match(container.textContent ?? "", /无权查看实时流/);
   assert.doesNotMatch(container.textContent ?? "", /正在重连|重连中|正在同步|已收内容/);
 });
+
+for (const [stage, status] of [["page", 403], ["ticket", 401], ["archive", 403], ["socket", 4401]] as const) {
+  test(`#2080 ${stage} 拒绝 ${status} 后清理流、提示和消息并停止重试`, async (t) => {
+    const { root, container, LiveStream } = await setupDom(t);
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    let calls = 0;
+    let reject = false;
+    const denied = new ApiRequestError({ status, method: "GET", path: "/stream" });
+    Object.assign(api, {
+      jobStreamPage: async () => {
+        calls++;
+        if (reject && stage !== "ticket") throw denied;
+        return { items: [], live: true };
+      },
+      createWsTicket: async () => {
+        if (reject) throw denied;
+        return { ticket: "test" };
+      },
+    });
+    const message: CanvasHumanMessage = {
+      id: "m1", canvas_id: "c", human_node_id: "h", target_kind: "job", target_node_id: "n",
+      target_job_id: "j", body: "模拟消息", status: "injected", planned_at: "2026-12-14T10:00:00Z",
+      delivered_at: "2026-12-14T10:00:01Z", acknowledged_at: null, ack_summary: null, error: null, attachments: [],
+    };
+    await act(async () => root.render(createElement(LiveStream, {
+      jobId: "j", active: true, dispatchedPrompt: "模拟提示", humanMessages: [message],
+    })));
+    const ws = FakeWebSocket.instances[0]!;
+    await act(async () => {
+      ws.emitOpen();
+      ws.emitMessage({ type: "text.delta", seq: 1, at: 1760000000000, delta: "模拟正文" });
+    });
+    for (const token of ["模拟提示", "模拟消息", "模拟正文"]) assert.ok(container.textContent?.includes(token), token);
+    reject = true;
+    await act(async () => {
+      ws.onclose?.({ code: stage === "archive" ? 4409 : stage === "socket" ? 4401 : 1006 });
+      t.mock.timers.tick(600);
+    });
+    const count = calls;
+    await act(async () => {
+      ws.emitMessage({ type: "text.delta", seq: 2, at: 1760000000000, delta: "模拟迟到" });
+      t.mock.timers.tick(10000);
+    });
+    assert.equal(calls, count);
+    assert.match(container.textContent ?? "", status === 403 ? /无权查看/ : /重新登录/);
+    assert.doesNotMatch(container.textContent ?? "", /模拟|重试|重连/);
+  });
+}
+
+test("#2080 同一运行切换身份后隔离旧连接，普通网络失败仍可恢复", async (t) => {
+  const { root, container, LiveStream } = await setupDom(t);
+  const { setLocalToken } = await import("../auth-session");
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let calls = 0;
+  Object.assign(api, {
+    jobStreamPage: async () => {
+      if (++calls === 2) throw new Error("offline");
+      return { items: [], live: true };
+    },
+    createWsTicket: async () => ({ ticket: "test" }),
+  });
+  const render = () => act(async () => root.render(createElement(LiveStream, { jobId: "j", active: true })));
+  await render();
+  const first = FakeWebSocket.instances[0]!;
+  await act(async () => {
+    first.emitOpen();
+    first.emitMessage({ type: "text.delta", seq: 1, at: 1760000000000, delta: "原会话" });
+  });
+  assert.match(container.textContent ?? "", /原会话/);
+  setLocalToken("模拟身份变更");
+  await render();
+  assert.equal(first.closed, true);
+  assert.match(container.textContent ?? "", /正在重试/);
+  await act(async () => {
+    first.emitMessage({ type: "text.delta", seq: 2, at: 1760000000000, delta: "迟到消息" });
+    t.mock.timers.tick(600);
+  });
+  assert.doesNotMatch(container.textContent ?? "", /原会话|迟到消息/);
+  assert.equal(FakeWebSocket.instances.length, 2);
+  setLocalToken("");
+});

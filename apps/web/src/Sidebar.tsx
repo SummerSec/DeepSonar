@@ -4,6 +4,9 @@ import { api, type CanvasBroadcastItem, type CanvasHumanMessage, type CanvasNode
 import { factHumanActions } from "./fact-verification";
 import { broadcastStatusLabel, BROADCAST_STATUS_COLOR } from "./canvas-broadcasts";
 import { LiveStream } from "./LiveStream";
+import { getAuthGeneration } from "./auth-session";
+import { useOptionalAuth } from "./auth";
+import { humanInterventionUiPrefUserKey } from "./human-messages";
 import { InlineJobMessageComposer } from "./components/InlineJobMessageComposer";
 import { KnowledgeCloseoutDetails } from "./KnowledgeCloseoutDetails";
 import { useConfirmDialog } from "./components/ConfirmDialog";
@@ -58,7 +61,9 @@ type SidebarProps = {
 };
 
 export function Sidebar(props: SidebarProps) {
-  return <NodeSidebar key={JSON.stringify([props.canvasId, props.node.id, props.node.job_id])} {...props} />;
+  const userKey = humanInterventionUiPrefUserKey(useOptionalAuth()?.me);
+  const key = JSON.stringify([props.canvasId, props.node.id, props.node.job_id, userKey, getAuthGeneration()]);
+  return <NodeSidebar key={key} {...props} />;
 }
 
 function NodeSidebar({
