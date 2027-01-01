@@ -122,15 +122,21 @@ export class HumanInterventionDetailStore {
   }
 }
 
-/** 忽略确认与摘要轮询可能乱序。只覆盖同一节点不更新的开放快照，其他节点始终采用新数据。 */
-export function retainIgnoredInterventions(current: CanvasNode[], incoming: CanvasNode[]): CanvasNode[] {
+/** 忽略响应不含提交时间。收到服务端的已处理版本之前，不将中途更新的开放快照当作重新打开。 */
+export function retainIgnoredInterventions(
+  current: CanvasNode[], incoming: CanvasNode[], awaitingSnapshot: ReadonlySet<string>,
+): CanvasNode[] {
   const ignored = new Map(current
     .filter(node => node.node_type === "human" && isIgnoredHumanIntervention(node))
     .map(node => [node.id, node]));
-  if (!ignored.size) return incoming;
+  if (!ignored.size && !awaitingSnapshot.size) return incoming;
   return incoming.map(node => {
+    if (!isPendingHumanIntervention(node)) return node;
+    if (awaitingSnapshot.has(node.id)) {
+      return { ...node, status: "ignored", body_json: { ...node.body_json, resolution: "ignored" } };
+    }
     const previous = ignored.get(node.id);
-    if (!previous || !isPendingHumanIntervention(node)) return node;
+    if (!previous) return node;
     return node.updated_at === previous.updated_at || Date.parse(node.updated_at) < Date.parse(previous.updated_at)
       ? previous : node;
   });

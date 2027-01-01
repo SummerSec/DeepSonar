@@ -180,7 +180,11 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
                     edges: [],
                   };
                   onData?.(snapshot);
-                  globalThis.__TEST_LATE_SNAPSHOT__?.then(() => { if (alive) onData?.(snapshot); });
+                  globalThis.__TEST_LATE_SNAPSHOT__?.then(() => {
+                    if (alive) onData?.({ ...snapshot, nodes: snapshot.nodes.map(node => ({
+                      ...node, updated_at: "2026-12-16T00:00:01Z",
+                    })) });
+                  });
                 });
                 return () => { alive = false; };
               }, [canvasId, onData]);

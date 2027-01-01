@@ -55,6 +55,7 @@ import { HumanFactCard } from "../HumanFactCard";
 import { HumanMessageComposer } from "../HumanMessageComposer";
 import {
   canIgnoreHumanIntervention,
+  isIgnoredHumanIntervention,
   humanInterventionUiPrefUserKey,
   countPendingHumanInterventions,
   humanInterventionKindLabel,
@@ -242,6 +243,7 @@ export function TaskCanvasPage() {
   const [composerNode, setComposerNode] = useState<CanvasNode | null>(null);
   const [composerInterventionId, setComposerInterventionId] = useState<string | null>(null);
   const [composerCanvasId, setComposerCanvasId] = useState<string | null>(null);
+  const awaitingIgnoredSnapshot = useRef(new Set<string>());
   const [ignoreBusyId, setIgnoreBusyId] = useState<string | null>(null);
   const prefUserKey = humanInterventionUiPrefUserKey(me);
   const reportAuthScopeKey = `${prefUserKey}:${getAuthGeneration()}`;
@@ -293,6 +295,7 @@ export function TaskCanvasPage() {
     setComposerInterventionId(null);
     setComposerCanvasId(null);
     setIgnoreBusyId(null);
+    awaitingIgnoredSnapshot.current.clear();
     setInterventionPrefs(readHumanInterventionPrefs(prefUserKey, canvasId));
     loadFindingIndex(canvasId)
       .then((rows) => { if (!stop) setFindingIndex((before) => mergeRefreshedPage(before, rows)); })
@@ -415,7 +418,14 @@ export function TaskCanvasPage() {
 
   const onCanvasData = useCallback((canvas: CanvasData) => {
     setMeta(canvas.canvas ?? null);
-    setNodes(current => retainIgnoredInterventions(current, canvas.nodes ?? []));
+    const incoming = canvas.nodes ?? [];
+    if (awaitingIgnoredSnapshot.current.size) {
+      for (const node of incoming) {
+        if (isIgnoredHumanIntervention(node)) awaitingIgnoredSnapshot.current.delete(node.id);
+      }
+    }
+    const awaiting = new Set(awaitingIgnoredSnapshot.current);
+    setNodes(current => retainIgnoredInterventions(current, incoming, awaiting));
     setConvergence(canvas.convergence ?? parseConvergenceFromTarget(canvas.canvas?.target_json));
     setNodesCanvasId(canvasId ?? null);
   }, [canvasId]);
@@ -872,6 +882,7 @@ export function TaskCanvasPage() {
     try {
       await api.ignoreHumanIntervention(requestCanvasId, item.node.id);
       if (!isCurrent()) return;
+      awaitingIgnoredSnapshot.current.add(item.node.id);
       setNodes((current) => current.map((node) => node.id === item.node.id
         ? { ...node, status: "ignored", body_json: { ...node.body_json, resolution: "ignored" } }
         : node));

@@ -359,9 +359,14 @@ test("open human interventions can be ignored; processed history cannot", () => 
   const done = { ...ignored, id: pending.id, updated_at: "2026-12-31T10:00:00Z" };
   const stale = { ...pending, updated_at: "2026-12-31T09:00:00Z" };
   const newer = { ...pending, updated_at: "2026-12-31T11:00:00Z" };
-  assert.equal(retainIgnoredInterventions([done], [stale])[0], done);
-  assert.equal(retainIgnoredInterventions([done], [newer])[0], newer);
-  assert.deepEqual(retainIgnoredInterventions([done], []), []);
+  const awaiting = new Set([done.id]);
+  assert.equal(retainIgnoredInterventions([done], [newer], awaiting)[0]?.status, "ignored");
+  const confirmed = { ...done, updated_at: "2026-12-31T10:30:00Z" };
+  const observed = retainIgnoredInterventions([done], [confirmed], awaiting);
+  assert.equal(observed[0], confirmed);
+  assert.equal(retainIgnoredInterventions([done], [stale], new Set())[0], done);
+  assert.equal(retainIgnoredInterventions(observed, [newer], new Set())[0], newer);
+  assert.deepEqual(retainIgnoredInterventions([done], [], awaiting), []);
   assert.equal(canIgnoreHumanIntervention(delivered, []), false);
   assert.equal(openHumanInterventionForJob([pending, ignored], "job-1")?.id, "human-open");
   const listed = listHumanInterventions([delivered, pending, ignored]);
