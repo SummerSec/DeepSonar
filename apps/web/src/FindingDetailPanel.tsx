@@ -1,3 +1,4 @@
+import { KnownIssueBadge } from "./components/KnownIssueBadge";
 import { ArrowsClockwise, ArrowRight, ArrowSquareOut, ChatCircle, FileText, HandPalm, Link as LinkIcon, Trash, TreeStructure, X } from "@phosphor-icons/react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -330,6 +331,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                   <>
                     <span className="text-zinc-700">·</span>
                     <SeverityBadge severity={f.severity} />
+                    <KnownIssueBadge tags={f.tags_json} />
                     <StatusBadge status={f.verify_status} label={FINDING_VERIFY_LABELS[f.verify_status]} />
                     <StatusBadge status={f.disposition ?? "open"} />
                   </>

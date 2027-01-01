@@ -67,6 +67,7 @@ interface FindingRow {
   category: string | null;
   profile: string;
   severity: string | null;
+  tags_json: unknown;
   evidence_refs_json: unknown;
   created_at: string | Date;
 }
@@ -91,6 +92,7 @@ function asCandidate(row: FindingRow): ResearchCandidate {
     category: row.category == null ? null : String(row.category),
     profile: String(row.profile),
     severity: row.severity == null ? null : String(row.severity),
+    knownIssue: Array.isArray(row.tags_json) && row.tags_json.includes("known_issue"),
     evidenceRefs: refs,
     createdAt: new Date(row.created_at).toISOString(),
   };
@@ -105,7 +107,7 @@ async function loadUnclusteredProjectFindings(
 ): Promise<FindingRow[]> {
   return tx`
     SELECT f.id, j.canvas_id AS finding_canvas_id, f.title, f.location, f.summary, f.category, f.profile, f.severity,
-           f.evidence_refs_json, f.created_at
+           f.tags_json, f.evidence_refs_json, f.created_at
     FROM findings f
     LEFT JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
     WHERE f.project_id = ${projectId}
@@ -124,7 +126,7 @@ async function loadCanonicalProjectFindings(
   if (canonicalIds.length === 0) return [];
   return tx`
     SELECT f.id, j.canvas_id AS finding_canvas_id, f.title, f.location, f.summary, f.category, f.profile, f.severity,
-           f.evidence_refs_json, f.created_at
+           f.tags_json, f.evidence_refs_json, f.created_at
     FROM findings f
     LEFT JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
     WHERE f.project_id = ${projectId}

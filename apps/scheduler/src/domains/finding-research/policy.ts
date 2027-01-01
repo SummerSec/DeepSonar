@@ -37,6 +37,7 @@ export interface ResearchCandidate {
   category: string | null;
   profile: string;
   severity: string | null;
+  knownIssue?: boolean;
   evidenceRefs: readonly string[];
   createdAt: string;
 }
@@ -636,7 +637,9 @@ const SEVERITY_HINT: Record<string, number> = {
 
 function attentionRaw(finding: ResearchCandidate): number {
   const severityHint = SEVERITY_HINT[String(finding.severity ?? "")] ?? 2.5;
-  return severityHint * 10 + Math.min(finding.evidenceRefs.length, 5) * 2;
+  // 同等级内，用相邻的两个区间分开已知问题和其他记录，证据数量只在区间内加分。
+  const evidence = Math.min(finding.evidenceRefs.length, 5);
+  return severityHint * 10 + (finding.knownIssue ? evidence - 6 : evidence * 2);
 }
 
 export function rankCanonicalSet(canonicals: readonly ResearchCandidate[]): PriorityAssignment[] {
@@ -653,7 +656,7 @@ export function rankCanonicalSet(canonicals: readonly ResearchCandidate[]): Prio
     return {
       findingId: finding.id,
       score,
-      reason: `相对注意力 ${index + 1}/${ranked.length}；severity 仅作 hint=${finding.severity ?? "unset"}，证据 ${finding.evidenceRefs.length} 条。不改 verify_status/severity/报告门禁。`,
+      reason: `相对注意力 ${index + 1}/${ranked.length}；${finding.knownIssue ? "已知问题，同等级内降低优先级；" : ""}severity 仅作 hint=${finding.severity ?? "unset"}，证据 ${finding.evidenceRefs.length} 条。不改 verify_status/severity/报告门禁。`,
     };
   });
 }

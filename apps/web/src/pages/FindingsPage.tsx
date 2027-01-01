@@ -1,3 +1,4 @@
+import { KnownIssueBadge } from "../components/KnownIssueBadge";
 import { X } from "@phosphor-icons/react";
 import { GitMerge, Search } from "kubai-icons-react";
 import { useEffect, useMemo, useState } from "react";
@@ -522,6 +523,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                       >
                         <span className="line-clamp-2 break-words [overflow-wrap:anywhere]">{f.title}</span>
                       </button>
+                      <KnownIssueBadge tags={f.tags_json} />
                       {f.summary && (
                         <div className="mt-1 line-clamp-2 break-words [overflow-wrap:anywhere] text-[12px] leading-5 text-zinc-500">
                           {f.summary}
@@ -640,6 +642,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                       <span className="shrink-0">·</span>
                       <span className="min-w-0 truncate font-mono">{finding.location || "无位置"}</span>
                     </div>
+                    <KnownIssueBadge tags={finding.tags_json} />
                     <FindingStateBadges finding={finding} />
                   </div>
                 </div>

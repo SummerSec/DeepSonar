@@ -278,6 +278,34 @@ if (!testDatabaseUrl) {
         "failed run ledger should still record after savepoint rollback",
       );
 
+      // #2073 使用正式提案规范化逻辑，检验初次登记、重新读取与显式重聚类。
+      const { normalizeFindingProposal, DEFAULT_FINDING_PROTOCOL } = await import("../../finding-protocol.js");
+      const normalized = normalizeFindingProposal({
+        title: "Existing issue", location: "sample.ts:8", summary: "TODO(crbug.com/123456)",
+      }, DEFAULT_FINDING_PROTOCOL);
+      assert.ok(normalized.tags?.includes("known_issue"));
+      const taggedId = randomUUID();
+      await sql`INSERT INTO findings (id,project_id,job_id,fingerprint,title,location,summary,severity,tags_json,verify_status)
+        VALUES (${taggedId},${projectId},${jobId},'known-2073',${normalized.title},'sample.ts:8',
+          'TODO(crbug.com/123456)','high',${sql.json(normalized.tags ?? [])},'pending')`;
+      const checkKnown = async () => {
+        const [known] = await sql`SELECT f.tags_json,f.severity,f.verify_status,r.priority_reason,r.priority_score
+          FROM findings f JOIN finding_research r ON r.finding_id = f.id WHERE f.id = ${taggedId}`;
+        const [other] = await sql`SELECT priority_score FROM finding_research WHERE finding_id = ${firstId}`;
+        assert.ok(known.tags_json.includes("crbug.com/123456"));
+        assert.equal(known.severity, "high");
+        assert.equal(known.verify_status, "pending");
+        assert.match(known.priority_reason, /已知问题/);
+        assert.ok(Number(known.priority_score) < Number(other.priority_score));
+      };
+      await research.runFindingResearch(sql, { projectId, canvasId, kind: "pipeline" });
+      await checkKnown();
+      await research.runFindingResearch(sql, { projectId, canvasId, kind: "priority" });
+      await checkKnown();
+      const { reclusterProjectFindings } = await import("./recluster.js");
+      await reclusterProjectFindings(sql, { projectId, dryRun: false });
+      await checkKnown();
+
       // #1609 P2-9：独立隔离项目合成夹具验证历史单成员组、跨任务新候选、相似但不同候选、
       // 成员与汇总口径（total / distinct_by_fingerprint / distinct_by_cluster），并确认常规报告重跑不改写历史。
       const p29ProjectId = randomUUID();
