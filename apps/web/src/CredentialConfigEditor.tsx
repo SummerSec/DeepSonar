@@ -65,7 +65,7 @@ export interface ProbeStatusSummary {
   version?: string | null;
 }
 
-const PROVIDER_MODES: ReadonlyArray<{
+export const PROVIDER_MODES: ReadonlyArray<{
   value: ProviderMode;
   label: string;
   badge?: string;

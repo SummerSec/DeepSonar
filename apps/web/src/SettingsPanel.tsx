@@ -1,3 +1,4 @@
+import { PROVIDER_MODES, type ProviderMode } from "./CredentialConfigEditor";
 import { ProjectRuntimeImageAuthority } from "./components/ProjectRuntimeImageAuthority";
 import { FloppyDisk, Plus, X } from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -419,7 +420,7 @@ export function SettingsPanel({
     });
   };
 
-  const setProviderLimit = (provider: "anthropic" | "openai", raw: string) => {
+  const setProviderLimit = (provider: ProviderMode, raw: string) => {
     setRules((current) => {
       if (!current) return current;
       const next = { ...(current.maxConcurrentByProvider ?? {}) };
@@ -605,13 +606,14 @@ export function SettingsPanel({
                     </h3>
                   </div>
                   <div className="ds-grid-2">
-                    {(["anthropic", "openai"] as const).map((provider) => (
+                    {PROVIDER_MODES.map(({ value: provider, label }) => (
                       <div key={provider} className="ds-field">
                         <div className="ds-field-head">
-                          <label className="ds-field-label font-mono">{provider}</label>
+                          <label htmlFor={`provider-limit-${provider}`} className="ds-field-label">{label}</label>
                           <span className="ds-field-meta">运行 {providerActive[provider] ?? 0}</span>
                         </div>
                         <input
+                          id={`provider-limit-${provider}`}
                           type="number"
                           min={0}
                           placeholder="不限"

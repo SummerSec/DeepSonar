@@ -25,6 +25,7 @@ test("global quota DOM preserves stored drafts, validates input and saves explic
   let stored: Record<string, unknown> = { maxGlobalJobs: 4 };
   let rules = { maxGlobalJobs: 4, maxJobsPerProject: 3, maxConcurrentProvisioning: null } as EffectiveRules;
   const writes: Record<string, unknown>[] = [];
+  const latestWrite = (): Record<string, unknown> => writes.at(-1)!;
   const render = () => act(async () => { root.render(createElement(GlobalJobQuotaSection, {
     storedRules: stored, rules, activeJobs: 2, onFlash: () => {},
     onSaved: saved => { stored = saved.rules; rules = saved.effective_rules; },
@@ -119,14 +120,26 @@ test("global quota DOM preserves stored drafts, validates input and saves explic
 
     // Exercise the real parent callback: quota save must not replace the
     // unrelated rule draft with the server's unchanged effective snapshot.
-    rules = { ...rules, allowEgress: true, maxConcurrentByAgentCli: {}, maxConcurrentByProvider: {} };
+    rules = { ...rules, allowEgress: true, maxConcurrentByAgentCli: {}, maxConcurrentByProvider: { gateway: 7, openai: 4 } };
     stored = { maxGlobalJobs: 4 };
     api.authStatus = async () => ({ auth_required: false, has_users: false, bootstrap_available: false,
       default_admin_credentials_active: false, session_ttl_days: 1 });
     api.globalSettings = async () => ({ rules: stored, effective_rules: rules, finding_protocol: null,
-      effective_finding_protocol: null, active_by_agent_cli: {}, active_by_provider: {} } as unknown as GlobalSettings);
+      effective_finding_protocol: null, active_by_agent_cli: {}, active_by_provider: { gateway: 3 } } as unknown as GlobalSettings);
     await act(async () => root.render(createElement(MemoryRouter, null,
       createElement(AuthProvider, null, createElement(SettingsPanel, { projectId: null, globalSection: "platform" })))));
+    const gateway = () => container.querySelector<HTMLInputElement>("#provider-limit-gateway")!;
+    const editGateway = async (value: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(gateway(), value);
+      gateway().dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    assert.equal(gateway().labels?.[0]?.textContent, "统一网关");
+    assert.equal(gateway().value, "7");
+    assert.match(gateway().closest(".ds-field")?.textContent ?? "", /运行 3/);
+    assert.ok(container.querySelector("#provider-limit-anthropic"));
+    assert.ok(container.querySelector("#provider-limit-openai"));
+    assert.equal(container.querySelector("#provider-limit-git"), null);
+    await editGateway("2");
     const outbound = () => Array.from(container.querySelectorAll("label")).find(label =>
       label.textContent?.includes("允许 Worker 访问外部网络"))!.querySelector<HTMLInputElement>("input")!;
     await act(async () => { outbound().click(); });
@@ -151,6 +164,20 @@ test("global quota DOM preserves stored drafts, validates input and saves explic
     // request through its declared record type after the asynchronous save.
     const mainWrite: Record<string, unknown> = writes.at(-1)!;
     assert.equal(mainWrite.allowEgress, false);
+    assert.deepEqual(mainWrite.maxConcurrentByProvider, { gateway: 2, openai: 4 });
+    assert.equal(gateway().value, "2");
+    const saveRules = async () => act(async () => {
+      Array.from(container.querySelectorAll("button")).find(button => /保存规则|已保存/.test(button.textContent?.trim() ?? ""))!.click();
+    });
+    await editGateway("0");
+    await saveRules();
+    assert.deepEqual(latestWrite().maxConcurrentByProvider, { gateway: 0, openai: 4 });
+    assert.equal(gateway().value, "0");
+    await editGateway("");
+    await saveRules();
+    assert.deepEqual(latestWrite().maxConcurrentByProvider, { openai: 4 });
+    assert.equal(gateway().value, "");
+    assert.equal(gateway().placeholder, "不限");
     assert.deepEqual(mainWrite.maxConcurrentByAgentCli, { pi: 2 });
     assert.equal(Object.hasOwn(writes.at(-1)!, "maxGlobalJobs"), false, "main save does not persist quota effective values");
     assert.equal(Object.hasOwn(writes.at(-1)!, "traffic_audit_retention_days"), false, "untouched retention days is omitted from unrelated rule saves");
