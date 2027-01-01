@@ -116,10 +116,30 @@ function makeHttpError(status: number, message: string): Error & { status: numbe
 async function setupDom(context: TestContext) {
   const hooks = registerHooks({
     load(url, options, nextLoad) {
-      for (const name of ["CanvasView", "TerminalPanel"]) {
-        if (url.endsWith(`/${name}.tsx`)) {
-          return { format: "module", source: `export function ${name}() { return null; }`, shortCircuit: true };
-        }
+      if (url.endsWith("/CanvasView.tsx")) {
+        return {
+          format: "module",
+          source: `import { useEffect } from "react";
+export function CanvasView({ canvasId, onData }) {
+  useEffect(() => {
+    let alive = true;
+    Promise.resolve().then(() => {
+      if (!alive) return;
+      onData?.({
+        canvas: { id: canvasId, title: canvasId, status: "running", target_json: {}, created_at: "2026-01-01T00:00:00Z" },
+        nodes: [],
+        edges: [],
+      });
+    });
+    return () => { alive = false; };
+  }, [canvasId, onData]);
+  return null;
+}`,
+          shortCircuit: true,
+        };
+      }
+      if (url.endsWith("/TerminalPanel.tsx")) {
+        return { format: "module", source: "export function TerminalPanel() { return null; }", shortCircuit: true };
       }
       if (url.endsWith(".css")) return { format: "module", source: "export {};", shortCircuit: true };
       return nextLoad(url, options);
@@ -552,4 +572,99 @@ test("摘要与 ReportPanel 同范围并发共享在途请求，切换页签不�
   assert.equal(requests.length, 3);
   await env.unmount();
   assert.equal(requests[2].deferred.signal?.aborted, true);
+});
+
+test("#2117 工作台切换 A -> B（未返回）-> A 时报告保持加载态，不闪烁「尚未生成」", async (context) => {
+  const env = await setupDom(context);
+  const requests: Array<{ projectId: string; canvasId: string; deferred: Deferred<ProjectReportAggregation> }> = [];
+  api.projectReports = (projectId, opts, signal) => {
+    const deferred = createDeferred<ProjectReportAggregation>(signal);
+    requests.push({ projectId, canvasId: opts?.canvas_id ?? "", deferred });
+    return deferred.promise;
+  };
+
+  const router = createMemoryRouter([{
+    path: "/projects/:projectId/tasks/:canvasId",
+    element: (
+      <AuthProvider><RequireAuth><ConfirmDialogProvider><env.TaskCanvasPage /></ConfirmDialogProvider></RequireAuth></AuthProvider>
+    ),
+  }], { initialEntries: ["/projects/project-a/tasks/task-a?tab=overview"] });
+  context.after(() => router.dispose());
+
+  await act(async () => env.root.render(<RouterProvider router={router} />));
+  await env.flush();
+  assert.equal(requests.length, 1);
+
+  // Task A resolves with v2.
+  await act(async () => {
+    requests[0].deferred.resolve(makeAggregation("project-a", "task-a", [makeReport("project-a", "task-a", 2)]));
+  });
+  await env.flush();
+  assert.match(env.dom.window.document.body.textContent ?? "", /v2/);
+
+  // Switch to Task B while B's report request stays pending.
+  await act(async () => { await router.navigate("/projects/project-a/tasks/task-b?tab=overview"); });
+  await env.flush();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].canvasId, "task-b");
+  assert.ok(env.dom.window.document.querySelector('[aria-busy="true"][aria-label="加载报告状态…"]'));
+  assert.doesNotMatch(env.dom.window.document.body.textContent ?? "", /尚未生成/);
+
+  // Switch back to Task A before B resolves: A must stay in report loading state, never flashing "尚未生成".
+  await act(async () => { await router.navigate("/projects/project-a/tasks/task-a?tab=overview"); });
+  await env.flush();
+  assert.equal(requests[1].deferred.signal?.aborted, true);
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].canvasId, "task-a");
+  assert.ok(
+    env.dom.window.document.querySelector('[aria-busy="true"][aria-label="加载报告状态…"]'),
+    "B 未返回就切回 A 时必须保持报告加载占位",
+  );
+  assert.doesNotMatch(env.dom.window.document.body.textContent ?? "", /尚未生成/);
+
+  // Once A's fresh request resolves, v2 renders again.
+  await act(async () => {
+    requests[2].deferred.resolve(makeAggregation("project-a", "task-a", [makeReport("project-a", "task-a", 2)]));
+  });
+  await env.flush();
+  assert.equal(env.dom.window.document.querySelector('[aria-busy="true"][aria-label="加载报告状态…"]'), null);
+  assert.match(env.dom.window.document.body.textContent ?? "", /v2/);
+});
+
+test("#2117 首次报告查询失败、恢复为空和撤权时，顶栏与总览只在确认空结果时展示未生成", async (context) => {
+  const env = await setupDom(context);
+  const requests: Array<{ projectId: string; canvasId: string; deferred: Deferred<ProjectReportAggregation> }> = [];
+  api.projectReports = (projectId, opts, signal) => {
+    const deferred = createDeferred<ProjectReportAggregation>(signal);
+    requests.push({ projectId, canvasId: opts?.canvas_id ?? "", deferred });
+    return deferred.promise;
+  };
+
+  const router = createMemoryRouter([{
+    path: "/projects/:projectId/tasks/:canvasId",
+    element: (
+      <AuthProvider><RequireAuth><ConfirmDialogProvider><env.TaskCanvasPage /></ConfirmDialogProvider></RequireAuth></AuthProvider>
+    ),
+  }], { initialEntries: ["/projects/project-a/tasks/task-a?tab=overview"] });
+  context.after(() => router.dispose());
+
+  await act(async () => env.root.render(<RouterProvider router={router} />));
+  await env.flush();
+  const text = () => env.dom.window.document.body.textContent ?? "";
+  assert.doesNotMatch(text(), /尚未生成|报告未生成|交付未生成/);
+  await act(async () => requests[0].deferred.reject(makeHttpError(503, "暂时无法查询")));
+  await env.flush();
+  assert.match(text(), /报告状态暂不可用/);
+  assert.match(text(), /报告暂不可用/);
+  assert.doesNotMatch(text(), /尚未生成|报告未生成|交付未生成/);
+  await env.advance(5000);
+  await act(async () => requests[1].deferred.resolve(makeAggregation("project-a", "task-a", [])));
+  await env.flush();
+  assert.match(text(), /报告未生成/);
+  assert.match(text(), /尚未生成/);
+  await env.advance(5000);
+  await act(async () => requests[2].deferred.reject(makeHttpError(403, "forbidden")));
+  await env.flush();
+  assert.match(text(), /无权查看任务报告/);
+  assert.doesNotMatch(text(), /尚未生成|报告未生成|交付未生成/);
 });

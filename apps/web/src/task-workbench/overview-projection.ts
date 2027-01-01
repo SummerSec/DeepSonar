@@ -35,43 +35,74 @@ function isAuthError(error: unknown): boolean {
  * 查询失败、无权或响应结构畸形时返回 error 且置空旧统计（仅瞬时非鉴权错误保留既有有效统计），由总览卡片显示「暂不可用」而非假 0 或崩溃。
  */
 export function useTaskOverviewStats(projectId: string | undefined, canvasId: string | undefined) {
-  const [factsSummary, setFactsSummary] = useState<CanvasFactsSummary | null>(null);
-  const [findingsSummary, setFindingsSummary] = useState<ProjectFindingsSummary | null>(null);
-  const [factsSummaryError, setFactsSummaryError] = useState<string | null>(null);
-  const [findingsSummaryError, setFindingsSummaryError] = useState<string | null>(null);
+  const scope = `${projectId ?? ""}:${canvasId ?? ""}`;
+  const [state, setState] = useState<{
+    scope: string;
+    factsSummary: CanvasFactsSummary | null;
+    findingsSummary: ProjectFindingsSummary | null;
+    factsSummaryError: string | null;
+    findingsSummaryError: string | null;
+  }>({
+    scope,
+    factsSummary: null,
+    findingsSummary: null,
+    factsSummaryError: null,
+    findingsSummaryError: null,
+  });
 
   useEffect(() => {
     if (!projectId || !canvasId) return;
     let alive = true;
     let hasFactsSummary = false;
     let hasFindingsSummary = false;
-    setFactsSummary(null);
-    setFactsSummaryError(null);
-    setFindingsSummary(null);
-    setFindingsSummaryError(null);
+    setState({
+      scope,
+      factsSummary: null,
+      findingsSummary: null,
+      factsSummaryError: null,
+      findingsSummaryError: null,
+    });
     const fetchFacts = async (signal: AbortSignal) => {
       try {
         const summary = await api.factsSummary(canvasId, signal);
         if (!alive || signal.aborted) return;
         if (!isFactsSummaryPayload(summary)) {
           hasFactsSummary = false;
-          setFactsSummary(null);
-          setFactsSummaryError("invalid_facts_summary_payload");
+          setState((prev) => ({
+            ...(prev.scope === scope ? prev : { scope, findingsSummary: null, findingsSummaryError: null }),
+            scope,
+            factsSummary: null,
+            factsSummaryError: "invalid_facts_summary_payload",
+          }));
           return;
         }
         hasFactsSummary = true;
-        setFactsSummary(summary);
-        setFactsSummaryError(null);
+        setState((prev) => ({
+          ...(prev.scope === scope ? prev : { scope, findingsSummary: null, findingsSummaryError: null }),
+          scope,
+          factsSummary: summary,
+          factsSummaryError: null,
+        }));
       } catch (e) {
         if (!alive || isAbortError(e, signal)) return;
         const message = e instanceof Error ? e.message : String(e);
         if (isAuthError(e)) {
           hasFactsSummary = false;
-          setFactsSummary(null);
-          setFactsSummaryError(message);
+          setState((prev) => ({
+            ...(prev.scope === scope ? prev : { scope, findingsSummary: null, findingsSummaryError: null }),
+            scope,
+            factsSummary: null,
+            factsSummaryError: message,
+          }));
           return;
         }
-        if (!hasFactsSummary) setFactsSummaryError(message);
+        if (!hasFactsSummary) {
+          setState((prev) => ({
+            ...(prev.scope === scope ? prev : { scope, findingsSummary: null, findingsSummaryError: null, factsSummary: null }),
+            scope,
+            factsSummaryError: message,
+          }));
+        }
       }
     };
     const fetchFindings = async (signal: AbortSignal) => {
@@ -80,23 +111,41 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
         if (!alive || signal.aborted) return;
         if (!isFindingsSummaryPayload(summary)) {
           hasFindingsSummary = false;
-          setFindingsSummary(null);
-          setFindingsSummaryError("invalid_findings_summary_payload");
+          setState((prev) => ({
+            ...(prev.scope === scope ? prev : { scope, factsSummary: null, factsSummaryError: null }),
+            scope,
+            findingsSummary: null,
+            findingsSummaryError: "invalid_findings_summary_payload",
+          }));
           return;
         }
         hasFindingsSummary = true;
-        setFindingsSummary(summary);
-        setFindingsSummaryError(null);
+        setState((prev) => ({
+          ...(prev.scope === scope ? prev : { scope, factsSummary: null, factsSummaryError: null }),
+          scope,
+          findingsSummary: summary,
+          findingsSummaryError: null,
+        }));
       } catch (e) {
         if (!alive || isAbortError(e, signal)) return;
         const message = e instanceof Error ? e.message : String(e);
         if (isAuthError(e)) {
           hasFindingsSummary = false;
-          setFindingsSummary(null);
-          setFindingsSummaryError(message);
+          setState((prev) => ({
+            ...(prev.scope === scope ? prev : { scope, factsSummary: null, factsSummaryError: null }),
+            scope,
+            findingsSummary: null,
+            findingsSummaryError: message,
+          }));
           return;
         }
-        if (!hasFindingsSummary) setFindingsSummaryError(message);
+        if (!hasFindingsSummary) {
+          setState((prev) => ({
+            ...(prev.scope === scope ? prev : { scope, factsSummary: null, factsSummaryError: null, findingsSummary: null }),
+            scope,
+            findingsSummaryError: message,
+          }));
+        }
       }
     };
     const stop = startSequentialPolling(
@@ -108,9 +157,22 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
       alive = false;
       stop();
     };
-  }, [projectId, canvasId]);
+  }, [projectId, canvasId, scope]);
 
-  return { factsSummary, findingsSummary, factsSummaryError, findingsSummaryError };
+  if (state.scope !== scope) {
+    return {
+      factsSummary: null,
+      findingsSummary: null,
+      factsSummaryError: null,
+      findingsSummaryError: null,
+    };
+  }
+  return {
+    factsSummary: state.factsSummary,
+    findingsSummary: state.findingsSummary,
+    factsSummaryError: state.factsSummaryError,
+    findingsSummaryError: state.findingsSummaryError,
+  };
 }
 
 /**

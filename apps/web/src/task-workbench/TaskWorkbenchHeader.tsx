@@ -82,6 +82,8 @@ export function TaskWorkbenchHeader({
   startExecTitle,
   lifecycleActive,
   countsReady = true,
+  loadFailed = false,
+  reportState = "ready",
   executionElapsed,
   startedAt,
   endValue,
@@ -103,6 +105,8 @@ export function TaskWorkbenchHeader({
   startExecTitle?: string;
   lifecycleActive: boolean;
   countsReady?: boolean;
+  loadFailed?: boolean;
+  reportState?: "loading" | "unavailable" | "ready";
   executionElapsed: string;
   startedAt?: string | null;
   endValue: string;
@@ -115,7 +119,8 @@ export function TaskWorkbenchHeader({
 }) {
   const execTone = executionChipTone(statusLines.execution.status);
   const cogTone = cognitionChipTone(statusLines.cognition.status);
-  const delTone = deliveryChipTone(statusLines.delivery.status);
+  const reportPlaceholder = reportState === "loading" ? "加载中…" : reportState === "unavailable" ? "暂不可用" : null;
+  const delTone = reportPlaceholder ? "neutral" : deliveryChipTone(statusLines.delivery.status);
   const execLive = statusLines.execution.status === "running" || statusLines.execution.status === "reporting";
   const decisionText = decisionLabel
     ? lifecycleActive
@@ -151,7 +156,7 @@ export function TaskWorkbenchHeader({
       <div className="order-3 min-w-0 w-full flex-none sm:order-none sm:w-auto sm:flex-1">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="min-w-0 flex-1 break-words text-[14px] font-semibold text-[var(--text-strong)] sm:truncate">{title}</span>
-          {collapsed && (
+          {collapsed && !loadFailed && (
             <div className="flex shrink-0 flex-wrap items-center gap-1.5" role="group" aria-label="任务紧凑状态">
               <SemanticChip label="执行" value={statusLines.execution.label} tone={execTone} dot live={execLive} compact />
               {cogTone === "danger" && (
@@ -173,7 +178,7 @@ export function TaskWorkbenchHeader({
           )}
         </div>
         <SmoothCollapse open={!collapsed}>
-          <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-1.5 sm:mt-2 sm:gap-2" role="group" aria-label="任务核心状态">
+          {!loadFailed && <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-1.5 sm:mt-2 sm:gap-2" role="group" aria-label="任务核心状态">
             <SemanticChip
               label="执行"
               value={statusLines.execution.label}
@@ -189,7 +194,7 @@ export function TaskWorkbenchHeader({
             />
             <SemanticChip
               label="交付"
-              value={statusLines.delivery.label}
+              value={reportPlaceholder ?? statusLines.delivery.label}
               tone={delTone}
               dot={delTone !== "neutral"}
             />
@@ -201,7 +206,7 @@ export function TaskWorkbenchHeader({
                 Finding 协议：{findingProtocol.display_name} · {findingProtocol.source === "task" ? "任务配置" : findingProtocol.source === "project" ? "继承项目" : "继承全局"}
               </span>
             )}
-          </div>
+          </div>}
           {countsReady ? (
             <div className="ds-header-metrics-row" role="group" aria-label="任务关键指标">
               {decisionText && (
@@ -245,7 +250,7 @@ export function TaskWorkbenchHeader({
                 title="点击查看需要人工处理的条目"
               />
               <SemanticChip
-                value={reportText}
+                value={reportPlaceholder ? `报告${reportPlaceholder}` : reportText}
                 tone={delTone}
                 dot={delTone !== "neutral"}
                 compact
@@ -254,7 +259,7 @@ export function TaskWorkbenchHeader({
               />
             </div>
           ) : (
-            <span className="mt-1.5 block font-mono text-[10px] text-zinc-500">状态加载中…</span>
+            <span className="mt-1.5 block font-mono text-[10px] text-zinc-500">{loadFailed ? "状态暂不可用" : "状态加载中…"}</span>
           )}
           {createdAt && (
             <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[10px] text-zinc-500 sm:grid-cols-4 sm:gap-x-4">

@@ -509,9 +509,10 @@ test("#1609 rapid tab leave-and-return immediately refreshes broadcasts/messages
     origClearTimeout(id);
   }) as typeof clearTimeout;
 
-  function SyncHarness({ canvasId = "c-rapid", active }: { canvasId?: string; active: boolean }) {
+  const loadErrors: (string | null)[] = [];
+  function SyncHarness({ canvasId = "c-rapid", active, retryKey = 0 }: { canvasId?: string; active: boolean; retryKey?: number }) {
     const canvasRootRef = useRef<HTMLDivElement>(null);
-    const sync = useCanvasSync({ canvasId, active, canvasRootRef });
+    const sync = useCanvasSync({ canvasId, active, canvasRootRef, retryKey, onLoadError: (error) => loadErrors.push(error) });
     latestBroadcastCount = sync.broadcastPage?.total ?? -1;
     latestMessageCount = sync.messagePage?.total ?? -1;
     latestSelectedId = sync.selected?.id ?? null;
@@ -595,6 +596,25 @@ test("#1609 rapid tab leave-and-return immediately refreshes broadcasts/messages
     });
     assert.equal(broadcastResolvers.length, 4, "settling an older canvas request must not unlock polling while current request is in flight");
     assert.equal(messageResolvers.length, 4, "settling an older canvas message request must not unlock polling while current request is in flight");
+
+    // #2117 直接经过真实摘要加载和重试逻辑，切换任务时清除上一任务的失败。
+    let attempts = 0;
+    api.canvasSummary = async (id) => {
+      if (++attempts === 1) throw new Error("summary unavailable");
+      return { canvas_id: id, revision: "1", nodes: [], edges: [] };
+    };
+    const renderSync = (canvasId: string, retryKey: number) =>
+      act(async () => root.render(createElement(SyncHarness, { canvasId, active: false, retryKey })));
+    await renderSync("retry", 0);
+    assert.match(loadErrors.at(-1) ?? "", /summary unavailable/);
+    await renderSync("retry", 1);
+    assert.equal(attempts, 2);
+    assert.equal(loadErrors.at(-1), null);
+    attempts = 0;
+    await renderSync("failed", 1);
+    assert.match(loadErrors.at(-1) ?? "", /summary unavailable/);
+    await renderSync("recovered", 1);
+    assert.equal(loadErrors.at(-1), null);
   } finally {
     globalThis.setInterval = origSetInterval;
     globalThis.clearInterval = origClearInterval;
