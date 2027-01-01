@@ -7,7 +7,7 @@ import { FindingAttentionViewTabs, ProjectRiskSummary } from "../components/find
 import { useOptionalAuth } from "../auth";
 import { FindingDetailPanel } from "../FindingDetailPanel";
 import { ComposeChainToolbar } from "../components/ComposeChainToolbar";
-import { ProjectDateFilter } from "../components/ProjectDateFilter";
+import { ClearDateFilter, ProjectDateFilter } from "../components/ProjectDateFilter";
 import { FilterBar } from "../components/FilterBar";
 import { BulkSelectBar } from "../components/interactions/BulkSelectBar";
 import {
@@ -201,6 +201,8 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
     ...(scope === "global" ? rows.map((finding) => finding.profile) : []),
   ])].sort().map((value) => ({ value, label: value }));
   const visible = rows;
+  const clearDate = !loading && !error && !cursor && filters.time_from
+    ? <ClearDateFilter dateKey="risk_date" /> : null;
 
   const filterActive = Boolean(
     filters.time_from || severities.length || profiles.length || verifyStatuses.length || dispositions.length || q.trim()
@@ -294,7 +296,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
         />
       )}
 
-      {scope === "project" && <ProjectDateFilter dateKey="risk_date" />}
+      <ProjectDateFilter dateKey="risk_date" />
       <FindingAttentionViewTabs
         activeView={activeView}
         summary={scope === "project" ? summary : null}
@@ -481,6 +483,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                     {error
                       ? error
                       : cursor ? "本页暂无发现，可回到首页" : filters.time_from ? "当前时间范围内没有匹配的风险" : filterActive ? "没有匹配当前筛选的发现，可调整或清空上方条件" : activeView === "below_threshold" ? "暂无低于门槛的原语" : activeView === "excluded" ? "暂无已驳回、已归档或已确认误报的发现" : "暂无活跃风险"}
+                    {clearDate && <div className="mt-3">{clearDate}</div>}
                   </td>
                 </tr>
               ) : (
@@ -591,6 +594,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                           ? "暂无已驳回、已归档或已确认误报的发现"
                           : "暂无活跃风险"
             }
+            action={clearDate}
             hint={
               error
                 ? "请重试"

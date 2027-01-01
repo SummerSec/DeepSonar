@@ -258,6 +258,8 @@ Web 将选中的首日零点和末日次日零点分别按浏览器本地时区�
 | `GET /findings` 和 `GET /projects/:id/findings/summary` | 按首次发现时间 `f.created_at` 筛选后分页、聚合；默认按所属项目有效 `minVerifySeverity` 收敛并排除 `refuted`/`false_positive`/`archived`/`rejected_fp`。支持 `attention_scope=default\|below_threshold\|excluded_or_archived\|all`（未显式传时尊重 `fingerprint`/`severity`/已驳回或归档筛选）。`project_total` 为默认活跃口径全量，另返回 `project_all_total`、`min_verify_severity`、`below_threshold_count`、`excluded_or_archived_count`。 |
 | `GET /projects/:id/reports` | 仅匹配成功报告的 `summary_json.generated_at`，先筛时间再按版本归组，省略空组。返回匹配的总报告版本及各已确认发现的区间内最新版本。 |
 
+项目与全局发现均通过 `risk_date` 生成首次发现时间范围，变更时回到第一页。清除时间筛选保留搜索词和其他筛选条件。
+
 历史报告列表按每项区间内最新版本展示和计数，正文及下载绑定命中的报告 ID。历史日期视图不判断当前是否过时，按生成时间倒序排列（同时间按报告 ID 稳定排序）。没有生成时间的导入报告和未完成的生成请求保留在「全部时间」。
 
 ### Finding 项目查询（#770 切片 B）

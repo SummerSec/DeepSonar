@@ -130,7 +130,7 @@ test("date queries are scoped to a list and only a risk date change resets its c
   const risks = writeDates(reports, "risk_date", dates);
   assert.equal(risks.get("cursor"), null);
   assert.equal(findingQueryFilters(risks, "project", "p").time_from, timeQuery(dates)?.time_from);
-  assert.equal(findingQueryFilters(risks, "global").time_from, undefined);
+  assert.equal(findingQueryFilters(risks, "global").time_from, timeQuery(dates)?.time_from);
   const cleared = writeDates(risks, "risk_date", null);
   assert.equal(cleared.get("severity"), "high");
   assert.equal(cleared.get("q"), "name");

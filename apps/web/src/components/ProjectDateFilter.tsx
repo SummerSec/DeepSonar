@@ -1,8 +1,18 @@
+import { SecondaryButton } from "../ui";
 import { useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { datePresets, presetDates, readDates, writeDates, type DateKey, type DateRange } from "../project-dates";
 
 const labels = { task_date: "创建时间", report_date: "生成时间", risk_date: "首次发现时间" };
+
+export function ClearDateFilter({ dateKey }: { dateKey: DateKey }) {
+  const [, setParams] = useSearchParams();
+  return (
+    <SecondaryButton type="button" onClick={() => setParams(prev => writeDates(prev, dateKey, null), { replace: true })}>
+      清除时间筛选
+    </SecondaryButton>
+  );
+}
 
 export function ProjectDateFilter({ dateKey, compact = false }: { dateKey: DateKey; compact?: boolean }) {
   const [params, setParams] = useSearchParams();
