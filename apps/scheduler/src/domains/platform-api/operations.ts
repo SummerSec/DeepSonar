@@ -1,4 +1,4 @@
-import { ControlToolInputSchemasJson, RepairFeedbackJsonSchema } from "@deepsonar/shared-types";
+import { CONTROL_REQUEST_BODY_MAX_BYTES, ControlToolInputSchemasJson, RepairFeedbackJsonSchema } from "@deepsonar/shared-types";
 import { buildCapabilitiesNote, buildOpenApiNote } from "./agent-note.js";
 
 /** JSON Schema shape used by the dynamic Job-scoped OpenAPI projection. */
@@ -716,6 +716,7 @@ export function buildPlatformOpenApiDocument(input: {
           "400": { description: "Input or idempotency key is invalid", content: { "application/json": { schema: errorSchema() } } },
           "403": { description: "Operation is not in the token allowlist", content: { "application/json": { schema: errorSchema() } } },
           "409": { description: "Idempotency key conflicts or Job is no longer active", content: { "application/json": { schema: errorSchema() } } },
+          "413": { description: `请求体超过 ${CONTROL_REQUEST_BODY_MAX_BYTES} 字节。CONTROL_BODY_TOO_LARGE（model_correctable，retryable=false）：本次操作未执行，缩小请求后用新的 Idempotency-Key 重提。`, content: { "application/json": { schema: errorSchema() } } },
           "422": { description: "Scheduler semantic validation rejected the operation", content: { "application/json": { schema: errorSchema() } } },
           "429": { description: "Scheduler semantic-event budget is temporarily exhausted", content: { "application/json": { schema: errorSchema() } } },
           "500": { description: "Runtime handler failed without a business rejection", content: { "application/json": { schema: errorSchema() } } },

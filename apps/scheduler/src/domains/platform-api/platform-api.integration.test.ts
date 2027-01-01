@@ -56,6 +56,7 @@ if (!testDatabaseUrl) {
       await migrate();
 
       const app = Fastify({ logger: false });
+      app.post("/management-json", async () => ({ accepted: true }));
       registerPlatformControlRoutes(app);
       await app.ready();
       closeApp = () => app.close();
@@ -236,8 +237,74 @@ if (!testDatabaseUrl) {
         description: "通过真实 Job token 和 HTTP 路由提交的集成测试事实。",
       };
       const { DatabaseConflictExhaustedError } = await import("../../db-conflict-retry.js");
-      const { createEventIngestionApplication } = await import("../event-ingestion/application.js");
+      const { assertSemanticEventPayloadSize, createEventIngestionApplication } = await import("../event-ingestion/application.js");
       const { recordConsecutiveHandlerFailure } = await import("./registry.js");
+      await t.test("#2075 操作请求先受 4 MiB 限制，语义事件仍受 256 KiB 限制，修正后可继续提交", async () => {
+        const { ControlInputError } = await import("../../control-input.js");
+        const { controlInputRuntimeRejection } = await import("../../executor-real.js");
+        const { RepairFeedback } = await import("@deepsonar/shared-types");
+        const largeFact = (chars: number) => ({ ...fact, artifact: { extensions: { sample: { data: "界".repeat(chars) } } } });
+        const attempts: string[] = [];
+        registerRuntimeHandler(jobId, ({ input, eventId }) => {
+          attempts.push(eventId);
+          try {
+            assertSemanticEventPayloadSize("fact", input);
+          } catch (error) {
+            if (error instanceof ControlInputError) throw controlInputRuntimeRejection(error);
+            throw error;
+          }
+          return { accepted: true };
+        }, ["emit_fact"]);
+        try {
+          const middle = largeFact(512 * 1024);
+          const management = await app.inject({ method: "POST", url: "/management-json", payload: middle });
+          assert.equal(management.statusCode, 413);
+          assert.equal(management.json().code, "FST_ERR_CTP_BODY_TOO_LARGE");
+
+          const boundary = await app.inject({
+            method: "POST", url: `${base}/operations/emit_fact`, headers: { "content-type": "application/json" },
+            payload: "{}".padEnd(4 * 1024 * 1024),
+          });
+          assert.equal(boundary.statusCode, 401, "恰好 4 MiB 的请求应进入鉴权");
+          const oversizedKey = randomUUID();
+          const semanticKey = randomUUID();
+          assert.equal(recordConsecutiveHandlerFailure(jobId, "emit_fact"), 1);
+          for (const [key, payload, status, code, max] of [
+            [oversizedKey, largeFact(1_470_000), 413, "CONTROL_BODY_TOO_LARGE", 4 * 1024 * 1024],
+            [semanticKey, middle, 422, "invalid_payload", 256 * 1024],
+          ] as const) {
+            const rejected = await invoke("emit_fact", key, payload);
+            assert.equal(rejected.statusCode, status, rejected.payload);
+            const body = rejected.json();
+            assert.equal(body.accepted, false);
+            assert.equal(body.error_code, code);
+            if (status === 413) assert.equal(body.retryable, false);
+            const repair = RepairFeedback.parse(body.repair);
+            assert.equal(repair.category, "model_correctable");
+            assert.equal(repair.code, code);
+            assert.equal(repair.operation, "emit_fact");
+            assert.deepEqual(repair.expected, { kind: "utf8_bytes_max", max });
+            assert.ok(repair.next_action);
+            assert.match(repair.next_action, /缩短.*payload_file.*拆分事件.*新的 Idempotency-Key/);
+            assert.equal(body.note, repair.next_action);
+            assert.equal(rejected.payload.includes(grant.token), false);
+            assert.doesNotMatch(rejected.payload, /FST_ERR|stack|Bearer|界{8}/i);
+          }
+          assert.deepEqual(attempts, [semanticKey]);
+          assert.equal(recordConsecutiveHandlerFailure(jobId, "emit_fact"), 2, "超限拒绝既不累计也不清空连续失败");
+          const correctedKey = randomUUID();
+          for (const key of [correctedKey, oversizedKey]) {
+            const accepted = await invoke("emit_fact", key, fact);
+            assert.equal(accepted.statusCode, 200, accepted.payload);
+            assert.equal(accepted.json().accepted, true);
+          }
+          assert.deepEqual(attempts, [semanticKey, correctedKey, oversizedKey]);
+          assert.match(factResponses["413"].description, /CONTROL_BODY_TOO_LARGE.*model_correctable.*Idempotency-Key/);
+        } finally {
+          unregisterRuntimeHandler(jobId);
+          registerRuntimeHandler(jobId, handler, operations);
+        }
+      });
       const assertConflict = (response: InjectResponse, key: string) => {
         assert.equal(response.statusCode, 503, response.payload);
         const body = response.json();

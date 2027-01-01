@@ -142,6 +142,40 @@ test("deepsonar-ctl 支持 capabilities / schema / op (--json/--file/--stdin/空
   }
 });
 
+test("deepsonar-ctl 发送 4 MiB 请求并提取 413 修正提示，多 1 字节时本地拒绝", async () => {
+  const { runControlCli } = await loadControlCliModule();
+  const max = 4 * 1024 * 1024;
+  const nextAction = "缩短内联 payload、改用 payload_file 或拆分事件，修正后用新的 Idempotency-Key 重新提交。";
+  const code = "CONTROL_BODY_TOO_LARGE";
+  const requests: number[] = [];
+  const server = await startMockControlServer((_req, body, res) => {
+    requests.push(Buffer.byteLength(body));
+    res.writeHead(413, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      accepted: false, error_code: code, retryable: false, note: nextAction,
+      repair: { category: "model_correctable", code, next_action: nextAction },
+    }));
+  });
+  try {
+    const send = (bytes: number) => runControlCli(["op", "emit_fact", "--stdin"], {
+      env: { DEEPSONAR_API_BASE_URL: server.baseUrl },
+      readToken: () => randomUUID(),
+      readStdin: () => JSON.stringify({ description: "x".repeat(bytes - Buffer.byteLength('{"description":""}')) }),
+    });
+    const rejected = await send(max);
+    assert.equal(rejected.exitCode, 2);
+    assert.equal(JSON.parse(rejected.stdout).repair.next_action, nextAction);
+    assert.match(rejected.stderr, /status=413 .*category=model_correctable code=CONTROL_BODY_TOO_LARGE/);
+    assert.ok(rejected.stderr.includes(`next_action=${nextAction.replaceAll(" ", "_")}`));
+    const local = await send(max + 1);
+    assert.equal(local.exitCode, 1);
+    assert.match(local.stderr, /error=payload_too_large/);
+    assert.deepEqual(requests, [max]);
+  } finally {
+    await server.close();
+  }
+});
+
 test("deepsonar-ctl 完整闭环：mark_job_done 首次 revision=0 被拒 → 读取 RepairFeedback → 换新 key + revision=1 修正后被接受", async () => {
   const { runControlCli } = await loadControlCliModule();
   const token = "ctl-repair-loop-secret-777";

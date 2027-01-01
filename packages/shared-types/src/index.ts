@@ -218,6 +218,9 @@ export const PI_REASONING_EFFORTS = DSH_REASONING_EFFORTS;
 export type PiReasoningEffort = DshReasoningEffort;
 export const isPiReasoningEffort = isDshReasoningEffort;
 
+/** 控制面操作的 HTTP 请求体上限，供调度器和沙箱 CLI 共用。 */
+export const CONTROL_REQUEST_BODY_MAX_BYTES = 4 * 1024 * 1024;
+
 /** Bounds and path syntax for large Agent control payloads stored in /workspace. */
 export const SEMANTIC_EVENT_PAYLOAD_MAX_BYTES = 256 * 1024;
 export const WORKSPACE_PAYLOAD_FILE_MAX_BYTES = SEMANTIC_EVENT_PAYLOAD_MAX_BYTES;

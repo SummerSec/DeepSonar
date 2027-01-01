@@ -544,12 +544,14 @@ Control `graph_query` 支持分页只读 `plan_gap`，`submit_hub_decision` / `r
 | --- | --- | --- |
 | 认证/作用域 | 未认证、项目越界、token 过期/撤销 | 停止调用并重走管理授权，不可用新输入绕过 scope |
 | 操作/状态 | operation 不存在、不在 allowlist、Job 非运行态、状态冲突 | 读取当前 capability/Job 状态；权限与错误状态 fail closed |
+| 请求体（#2075） | 操作 POST 返回 `413 CONTROL_BODY_TOO_LARGE`（`accepted: false`、`model_correctable`、`retryable: false`） | 不原样重试。缩短内联参数，或在操作支持时使用 `payload_file`、拆分事件。先前请求若效果未知，先对账；否则修正后用新的 `Idempotency-Key` 提交。 |
 | 输入/引用 | 未知字段、坏 UUID、不可见节点/Finding、超字节/计数 | `model_correctable` 时按反馈重读有界状态并用新 key 修正 |
 | 速率/瞬态 | 429、Provider/Handler 暂不可用、Gateway stream 截断 | 仅按反馈延迟与预算重试同语义，不重放未知效果 |
 | 事务回滚（#2066） | Control API 返回 `503 DATABASE_CONFLICT_EXHAUSTED`（`transient_retryable`、`retryable: true`） | 本次事务已整体回滚，未产生外部副作用。稍后用原 `Idempotency-Key`、相同请求内容和提案版本重试。平台不缓存该错误，也不计入处理器连续失败次数。 |
 | 外部效果 | effect 已发出但结果不明、清理回执缺失 | `unknown_external_effect`，保留 effect id 转对账或人工 |
 | 永久失败 | 工具未准入、快照/权限不匹配、禁止的控制文件 | `permanent_failure`，停止自动重试并转失败/人工处理 |
 
+- **请求体与事件分层限额（#2075，核对日期 2027-01-01）**：只有 `POST /control/v1/jobs/{jobId}/operations/{operationId}` 与 `deepsonar-ctl` 共用 [4 MiB 请求体上限](../../packages/shared-types/src/index.ts)。普通路由的默认上限仍为 1 MiB。请求体在限额内仍须通过操作校验。语义事件和 `payload_file` 各限 256 KiB；例如 `emit_fact` 通过字段校验后，语义载荷超限会收到 `422 invalid_payload` 和修正提示。CLI 对本地超限输入报 `payload_too_large`，不发请求。服务端在解析阶段拒绝超限请求，不调用操作处理器、不计入连续失败、不预留幂等键。返回的 `repair.expected` 标明字节上限，`note` 与 `repair.next_action` 一致。CLI 收到 413 时输出修正提示，退出码为 2。
 - **规范包络**：规范要求 [`RepairFeedback`](../../packages/shared-types/src/repair-feedback.ts) 至少包含版本、`category`、`code`、`operation`、`path`、脱敏 `message`、`expected`、`observed_shape`（仅描述类型/长度/计数，不回显不可信正文、凭据、Provider 原文或堆栈）、`current_state_ref`、`accepted_effects`、`idempotency_key`、`proposal_revision`、`repair_attempt`、`remaining_budget` 与 `next_action`。
 - **覆盖缺口与修复纪律**：当前仅部分 Control schema/语义校验路径构造完整 envelope，auth、allowlist、部分状态错误及 Hub/Verify/Completion Gate 尚未完全统一（登记于 [D-03 实现债务](12-risks-and-tech-debt.md#2-当前实现债务)，不反向缩小规范）。模型可修正错误须重读当前状态并换新 proposal revision 与 `Idempotency-Key`；瞬态错误遵守 retry delay；未知效果禁止自动重放。
 - **本地缺 done 诊断（#951 / #1624）**：`executeReal` 运行结束后本地未观察到 done 时使用 `AGENT_COMPLETION_UNOBSERVED`，原 runner 或语义错误保留原分类。诊断写入现有 Job Evidence stream 并按项目/Job 权限读取，不新增公开 transcript 或恢复接口；原控制回执经 Job/Attempt/snapshot/receipt identity 校验后只投影元数据，结束前最近一次宿主控制面拒绝仅以脱敏操作名、错误码及白名单 `analysis_complete_gate` 阻塞键透传至用户可见消息，不透传自由文本；接纳或 done 事件不代表 Job 最终成功，读取不可用不代表零用量或可重放。终态 token 失效后由有权用户经 Job 详情/证据排查，见[完成失败诊断](../AGENT_REPAIR_LIFECYCLE.md#完成失败诊断候选951)。

@@ -1,3 +1,4 @@
+import { CONTROL_REQUEST_BODY_MAX_BYTES } from "@deepsonar/shared-types";
 import { PRIVATE_CREDENTIAL_READER_SOURCE } from "./private-credential-reader.js";
 import { shellQuote } from "./runtime-host.js";
 
@@ -37,7 +38,7 @@ ${PRIVATE_CREDENTIAL_READER_SOURCE}
 const OP_ID_RE = /^[a-z][a-z0-9_]{0,63}$/u;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const NON_NEG_INT_RE = /^\\d+$/u;
-const MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const MAX_PAYLOAD_BYTES = ${CONTROL_REQUEST_BODY_MAX_BYTES};
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MIN_TIMEOUT_MS = 1_000;
 const MAX_TIMEOUT_MS = 120_000;
