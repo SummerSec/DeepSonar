@@ -1279,6 +1279,12 @@ export const ReadinessCredentialSummary = z.object({
 });
 export type ReadinessCredentialSummary = z.infer<typeof ReadinessCredentialSummary>;
 
+/** 模型账号与协议并发共用的协议集合，不含 Git 和镜像仓库。 */
+export const LLM_PROVIDER_PROTOCOLS = ["gateway", "anthropic", "openai"] as const;
+export type LlmProvider = (typeof LLM_PROVIDER_PROTOCOLS)[number];
+export const MAX_PROVIDER_CONCURRENCY = 1000;
+export const ProviderConcurrencyLimit = z.number().int().min(0).max(MAX_PROVIDER_CONCURRENCY);
+
 /** Server-owned Provider account catalog. Secrets and environment variable names
  * are intentionally absent; the scheduler decides the auth mapping. */
 export const ProviderAccountCatalogItem = z.object({

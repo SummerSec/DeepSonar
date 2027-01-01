@@ -716,7 +716,13 @@ export function mergeGlobalRulesPatch(
     const previous = current[key];
     const previousMap =
       previous && typeof previous === "object" && !Array.isArray(previous) ? (previous as Record<string, unknown>) : {};
-    merged[key] = { ...previousMap, ...(incoming as Record<string, unknown>) };
+    const limits = { ...previousMap, ...(incoming as Record<string, unknown>) };
+    if (key === "maxConcurrentByProvider") {
+      for (const [provider, limit] of Object.entries(incoming)) {
+        if (limit === null) delete limits[provider];
+      }
+    }
+    merged[key] = limits;
   }
   return scrubLeftoverRulesJson(merged).rules;
 }

@@ -6,6 +6,8 @@ import {
   CONTEXT_WINDOW_TOKENS_MAX,
   CONTEXT_WINDOW_TOKENS_MIN,
   LEFTOVER_AGENT_CLIS,
+  LLM_PROVIDER_PROTOCOLS,
+  ProviderConcurrencyLimit,
   isCurrentAgentCli,
   isReasoningValue,
   rejectNonCurrentAgentCli,
@@ -138,10 +140,16 @@ export const UNKNOWN_PROVIDER_ERROR = "未知 provider（固定映射表外的 p
 
 /** Scheduler-owned Provider catalog. Keep capability flags beside the runtime
  * mapping so API/UI choices cannot drift from credential-test behavior. */
+const llmProviderLabels = {
+  gateway: "统一网关（Magpie / 多协议）",
+  anthropic: "Anthropic Messages",
+  openai: "OpenAI-compatible",
+};
 export const PROVIDER_CATALOG = [
-  { provider: "gateway", label: "统一网关（Magpie / 多协议）", kind: "llm_provider", auth_methods: ["api_key"], compatible_agent_cli: ["pi", "dsh"], supports_base_url: true },
-  { provider: "anthropic", label: "Anthropic Messages", kind: "llm_provider", auth_methods: ["api_key"], compatible_agent_cli: ["pi", "dsh"], supports_base_url: true },
-  { provider: "openai", label: "OpenAI-compatible", kind: "llm_provider", auth_methods: ["api_key"], compatible_agent_cli: ["pi", "dsh"], supports_base_url: true },
+  ...LLM_PROVIDER_PROTOCOLS.map(provider => ({
+    provider, label: llmProviderLabels[provider], kind: "llm_provider", auth_methods: ["api_key"],
+    compatible_agent_cli: ["pi", "dsh"], supports_base_url: true,
+  } as const)),
   { provider: "git", label: "Git repository", kind: "git", auth_methods: ["api_key"], compatible_agent_cli: [], supports_base_url: false },
   { provider: "docker", label: "OCI Registry", kind: "oci_registry", auth_methods: ["api_key"], compatible_agent_cli: [], supports_base_url: false },
 ] as const;
@@ -522,8 +530,9 @@ export function providerConcurrencyLimits(value: unknown, fallback: Record<strin
   if (value === null || typeof value !== "object" || Array.isArray(value)) return fallback;
   const limits: Record<string, number> = {};
   for (const [provider, limit] of Object.entries(value as Record<string, unknown>)) {
-    if (!isProviderKnown(provider) || typeof limit !== "number" || !Number.isInteger(limit) || limit < 0 || limit > 1000) return fallback;
-    limits[provider] = limit;
+    const parsed = ProviderConcurrencyLimit.safeParse(limit);
+    if (!isProviderKnown(provider) || !parsed.success) return fallback;
+    limits[provider] = parsed.data;
   }
   return limits;
 }
