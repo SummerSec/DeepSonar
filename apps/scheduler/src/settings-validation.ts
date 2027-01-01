@@ -1,6 +1,6 @@
 import { FindingProtocolConfig } from "@deepsonar/shared-types";
 import { z } from "zod";
-import { isProviderKnown, UNKNOWN_PROVIDER_ERROR } from "./credentials.js";
+import { isProviderAllowedForKind, isProviderKnown, UNKNOWN_PROVIDER_ERROR } from "./credentials.js";
 import {
   isValidRetirementEffectiveAt,
   KNOWLEDGE_RETIRE_BOUNDS,
@@ -67,9 +67,9 @@ export const KNOWN_RULE_KEYS = new Set([
   ...PROJECT_ONLY_RULE_KEYS,
 ]);
 const CLI_CONCURRENCY_KEYS = new Set(["pi", "dsh"]);
-const validLimitPatch = (value: unknown) => value === null
+const validLimit = (value: unknown, allowClear: boolean) => (allowClear && value === null)
   || (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 1000);
-const RulesPatch = z.record(z.string(), z.unknown()).superRefine((rules, ctx) => {
+const rulesSchema = (allowClear: boolean) => z.record(z.string(), z.unknown()).superRefine((rules, ctx) => {
   for (const key of LEFTOVER_RULE_ALIAS_KEYS) {
     if (Object.hasOwn(rules, key)) {
       ctx.addIssue({
@@ -145,7 +145,7 @@ const RulesPatch = z.record(z.string(), z.unknown()).superRefine((rules, ctx) =>
       ctx.addIssue({ code: "custom", path: ["maxConcurrentByAgentCli"], message: "Agent CLI 并发必须是对象" });
     } else {
       for (const [cli, value] of Object.entries(cliRules as Record<string, unknown>)) {
-        if (!CLI_CONCURRENCY_KEYS.has(cli) || !validLimitPatch(value)) {
+        if (!CLI_CONCURRENCY_KEYS.has(cli) || !validLimit(value, allowClear)) {
           ctx.addIssue({ code: "custom", path: ["maxConcurrentByAgentCli", cli], message: `${cli} 必须是 0-1000 的整数或 null` });
         }
       }
@@ -190,8 +190,8 @@ const RulesPatch = z.record(z.string(), z.unknown()).superRefine((rules, ctx) =>
     return;
   }
   for (const [provider, value] of Object.entries(providerRules as Record<string, unknown>)) {
-    if (!isProviderKnown(provider) || !validLimitPatch(value)) {
-      const knownProvider = isProviderKnown(provider);
+    const knownProvider = isProviderKnown(provider) && isProviderAllowedForKind("llm_provider", provider);
+    if (!knownProvider || !validLimit(value, allowClear)) {
       ctx.addIssue({
         code: "custom",
         path: knownProvider ? ["maxConcurrentByProvider", provider] : ["maxConcurrentByProvider"],
@@ -201,15 +201,19 @@ const RulesPatch = z.record(z.string(), z.unknown()).superRefine((rules, ctx) =>
   }
 });
 
+// 升级预检读取持久化配置，只有全局 PATCH 请求可以带单项删除标记。
+const RulesPatch = rulesSchema(false);
+
 export function parseConcurrencyRulesPatch(input: unknown): Record<string, unknown> {
   return RulesPatch.parse(input);
 }
 
-export const GlobalRulesPatch = RulesPatch.superRefine((rules, ctx) => {
+const globalRulesSchema = (allowClear: boolean) => rulesSchema(allowClear).superRefine((rules, ctx) => {
   if (Object.hasOwn(rules, "maxConcurrentJobs")) {
     ctx.addIssue({ code: "custom", path: ["maxConcurrentJobs"], message: "maxConcurrentJobs 只能在项目设置中配置" });
   }
 });
+export const GlobalRulesPatch = globalRulesSchema(false);
 export const ProjectRulesPatch = RulesPatch.superRefine((rules, ctx) => {
   for (const key of GLOBAL_ONLY_RULE_KEYS) {
     if (Object.hasOwn(rules, key)) {
@@ -276,7 +280,7 @@ export const StoredProjectConfig = SettingsPatchBody.extend({
 }).strict();
 
 export const GlobalSettingsPatchBody = z.object({
-  rules: GlobalRulesPatch.optional(),
+  rules: globalRulesSchema(true).optional(),
   finding_protocol: FindingProtocolConfig.nullable().optional(),
 }).refine((body) => body.rules !== undefined || body.finding_protocol !== undefined, {
   message: "at least one global setting is required",

@@ -49,7 +49,7 @@ Fact 列表、详情与人工动作响应的只读 `usage` 投影分别描述用
 
 ### 不限配额接口（#1123）
 
-`PATCH /global-settings` 的 `rules.maxConcurrentByProvider` 与 `rules.maxConcurrentByAgentCli` 按名称增量写入。已知名称的值可为 0 到 1000 的整数或 `null`。0 暂停该项后续领取，`null` 删除该项并解除这层限制，省略则保留。未知名称、整张表为 `null` 或非法值返回 400。读取时已删除项不再出现在声明和生效值中。
+`PATCH /global-settings` 的 `rules.maxConcurrentByProvider` 与 `rules.maxConcurrentByAgentCli` 按名称增量写入。仅允许已知模型协议和 CLI。请求中的单项值可为 0 到 1000 的整数或 `null`，已存单项必须是整数。0 暂停该项后续领取，`null` 删除该项并解除这层限制，省略则保留。未知名称、整张表为 `null` 或非法值返回 400。读取时已删除项不再出现在声明和生效值中。
 
 `PATCH /global-settings` 的三个并发键接受 `null` 或 `1–1000` 整数；`0`、负数、小数、字符串和越界数返回 400 并指出字段。`rules` 表示已存声明，`effective_rules` 表示含环境变量与有限全局上限约束的生效投影：其中 `maxGlobalJobs` 与 `maxJobsPerProject` 未持久化且未配环境变量时为 `null`（不限），`maxConcurrentProvisioning` 未持久化且未配环境变量时默认 `2`（未落库覆盖的旧部署升级后同样按 `2` 生效；显式写入 `null` 或 `PROVISION_CONCURRENCY=unlimited` 维持不限）；未修改字段不回写生效值，显式 `null` 持久化并覆盖环境变量限制。全局/项目/角色/Job 运行时护栏同时支持 `shellCommandTimeoutSec` / `shell_command_timeout_sec`（`10–10800` 秒整数，默认 `300`，仅作用于受治理 CLI 的 bash/shell 命令，不覆盖文件读写、MCP 或子代理调用，非法值返回 400）。
 
