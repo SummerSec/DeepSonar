@@ -281,6 +281,11 @@ if (!testDatabaseUrl) {
         assert.deepEqual(await list("active", "2026-08-04T00:00:00.000Z", start), []);
       });
       const detailActive = (await read(`/canvases/${canvasId}`)).canvas as Record<string, any>;
+      const findingNode = randomUUID(), findingId = randomUUID();
+      await sql`INSERT INTO canvas_nodes(id,canvas_id,job_id,node_type,title,body_json)
+        VALUES(${findingNode},${canvasId},${job.id},'finding','historic',${sql.json({ finding_id: randomUUID() })})`;
+      await sql`INSERT INTO findings(id,project_id,job_id,node_id,fingerprint,title)
+        VALUES(${findingId},${projectId},${job.id},${findingNode},${findingId},'historic')`;
       const summaryResponse = await read(`/canvases/${canvasId}/summary`);
       const summaryActive = summaryResponse.canvas as Record<string, any>;
       const deltaActive = await read(`/canvases/${canvasId}/delta?since=0`);
@@ -296,6 +301,10 @@ if (!testDatabaseUrl) {
           last_terminal_job_id: null,
           last_terminal_job_status: null,
         });
+      }
+      for (const nodes of [summaryResponse.nodes, deltaActive.upsert_nodes]) {
+        const linked = nodes.find((node: Record<string, unknown>) => node.id === findingNode);
+        assert.equal(linked.body_json.finding_id, findingId);
       }
       const summaryRoleJob = summaryResponse.nodes.find((node: Record<string, any>) => node.node_type === "job");
       const summaryRoleIntent = summaryResponse.nodes.find((node: Record<string, any>) => node.node_type === "intent");
@@ -421,6 +430,7 @@ if (!testDatabaseUrl) {
       });
     } finally {
       await sql`DELETE FROM canvas_edges WHERE canvas_id = ${canvasId}`;
+      await sql`DELETE FROM findings WHERE project_id = ${projectId}`;
       await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;
       await sql`DELETE FROM jobs WHERE canvas_id = ${canvasId}`;
       await sql`DELETE FROM canvases WHERE id = ${canvasId}`;

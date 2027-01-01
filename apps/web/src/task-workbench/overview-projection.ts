@@ -41,12 +41,13 @@ function isAuthError(error: unknown): boolean {
  * 任务总览独立聚合刷新（服务端统计，不受 50 条分页或列表筛选影响）。
  * 查询失败、无权或响应结构畸形时返回 error 且置空旧统计（仅瞬时非鉴权错误保留既有有效统计），由总览卡片显示「暂不可用」而非假 0 或崩溃。
  */
-export function useTaskOverviewStats(projectId: string | undefined, canvasId: string | undefined) {
-  const scope = `${projectId ?? ""}:${canvasId ?? ""}`;
+export function useTaskOverviewStats(projectId: string | undefined, canvasId: string | undefined, identity = "") {
+  const scope = JSON.stringify([projectId, canvasId, identity]);
   const [state, setState] = useState<{
     scope: string;
     factsRefreshFailed?: boolean;
     findingsRefreshFailed?: boolean;
+    findingsAccessDenied?: boolean;
     factsSummary: CanvasFactsSummary | null;
     findingsSummary: ProjectFindingsSummary | null;
     factsSummaryError: string | null;
@@ -137,6 +138,7 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
           scope,
           findingsSummary: summary,
           findingsRefreshFailed: false,
+          findingsAccessDenied: false,
           findingsSummaryError: null,
         }));
       } catch (e) {
@@ -148,6 +150,7 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
             ...(prev.scope === scope ? prev : { scope, factsSummary: null, factsSummaryError: null }),
             scope,
             findingsSummary: null,
+            findingsAccessDenied: true,
             findingsSummaryError: message,
           }));
           return;
@@ -183,6 +186,7 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
     };
   }
   return {
+    findingsAccessDenied: state.findingsAccessDenied,
     statsRefreshFailed: Boolean(state.factsRefreshFailed || state.findingsRefreshFailed),
     factsSummary: state.factsSummary,
     findingsSummary: state.findingsSummary,

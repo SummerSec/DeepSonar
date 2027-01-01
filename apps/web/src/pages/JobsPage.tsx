@@ -122,6 +122,7 @@ function JobQueue({ queryKey, choices: allChoices, projectScope, remember }: {
   const [currentFilters, setCurrentFilters] = useState(queryKey);
   if (currentFilters !== queryKey) {
     setCurrentFilters(queryKey);
+    setAccessDenied(false);
     setHistory([]);
     setRows([]);
     setVisibleLimit(JOBS_PAGE_SIZE);

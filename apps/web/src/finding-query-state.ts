@@ -1,9 +1,15 @@
 import { readDates, timeQuery } from "./project-dates";
-import type { FindingQueryFilters } from "./api";
+import type { CanvasNode, FindingQueryFilters } from "./api";
 import { readMultiSearchParam, writeMultiSearchParam } from "./searchable-select-model";
 
 export const FINDING_FILTER_PARAMS = ["severity", "profile", "verify", "disposition", "project", "canvas", "q", "risk_date"] as const;
 export const FINDING_PAGE_SIZE = 50;
+
+export function linkedFindingId(node: CanvasNode, seen?: ReadonlyMap<string, string>): string | null {
+  if (node.node_type !== "finding") return null;
+  const id = node.body_json?.finding_id;
+  return typeof id === "string" && id ? id : seen?.get(node.id) ?? null;
+}
 
 export type FindingView = "active" | "below_threshold" | "excluded";
 

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type FindingSummary, type ProjectFindingsSummary, type FindingQueryFilters } from "./api";
+import { isAccessDeniedError } from "./workbench-report-polling";
 import { isInvalidCursorError } from "./canvas-page-sync";
 import { FINDING_PAGE_SIZE } from "./finding-query-state";
 
@@ -15,6 +16,7 @@ interface QueryState {
   nextCursor: string | null;
   error: string | null;
   loading: boolean;
+  accessDenied?: boolean;
 }
 
 function emptyState(key: QueryKey): QueryState {
@@ -29,8 +31,9 @@ export function useFindingsQuery(
   after: string | null,
   enabled = true,
   onInvalidCursor?: () => void,
+  identity?: string,
 ) {
-  const serialized = JSON.stringify({ scope, projectId, filters, after, enabled });
+  const serialized = JSON.stringify({ scope, projectId, filters, after, enabled, identity });
   // Each activation/query transition owns its results, including A → B → A.
   const key = useMemo(() => ({ serialized }), [serialized]);
   const pendingState = useMemo(() => ({ ...emptyState(key), loading: enabled }), [key, enabled]);
@@ -65,7 +68,7 @@ export function useFindingsQuery(
           return;
         }
         // Fail closed: revoked or failed queries must not leave the previous page/aggregate visible.
-        if (!stopped) setState({ ...emptyState(key), error: String(error), loading: false });
+        if (!stopped) setState({ ...emptyState(key), error: String(error), accessDenied: isAccessDeniedError(error), loading: false });
       } finally {
         if (!stopped && !stopPolling) timer = setTimeout(tick, 5000);
       }

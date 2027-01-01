@@ -440,6 +440,7 @@ test("项目目标条：展示目标评估实时阶段、运行成功结果、�
   const dispatchedNotices: number[] = [];
   const stateActions: string[] = [];
   const loadedJobIds: string[] = [];
+  let summaryCalls = 0;
 
   let currentData = makeResponse({
     ui_mode: "active",
@@ -470,14 +471,16 @@ test("项目目标条：展示目标评估实时阶段、运行成功结果、�
     }),
     mock.method(api, "credentials", async () => []),
     mock.method(api, "authMe", async () => ({ scopes: ["tasks:read"], role: "member", username: "tester" }) as never),
+    mock.method(api, "canvasSummary", async () => { summaryCalls++; throw new Error("unexpected summary"); }),
     mock.method(api, "job", async (id: string) => {
       loadedJobIds.push(id);
       return {
         job: {
           id,
           project_id: PROJECT_ID,
-          canvas_id: null,
-          type: "goal_dispatcher",
+          canvas_id: id === JOB_RUNNING_ID ? TASK_CANVAS_ID : null,
+          target_node_id: id === JOB_RUNNING_ID ? "55555555-5555-4555-8555-555555555559" : null,
+          type: id === JOB_RUNNING_ID ? "explore" : "goal_dispatcher",
           status: id === JOB_FAILED_ID ? "failed" : "running",
           error: id === JOB_FAILED_ID ? "FROZEN_FINDING_PROTOCOL_MISSING" : null,
           payload_json: {
@@ -553,6 +556,9 @@ test("项目目标条：展示目标评估实时阶段、运行成功结果、�
       });
     }
     assert.deepEqual(loadedJobIds, [JOB_RUNNING_ID]);
+    assert.equal("canvas" in api, false);
+    assert.equal(summaryCalls, 0);
+    assert.ok(env.dom.window.document.querySelector('[aria-label="向当前运行发送消息"] textarea'));
     assert.match(env.dom.window.document.body.textContent ?? "", /运行详情/);
 
     const closeDrawerBtn = env.dom.window.document.querySelector<HTMLButtonElement>('button[aria-label="关闭运行详情"]');

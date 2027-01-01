@@ -36,7 +36,7 @@ async function setup(context: TestContext, paginated = false) {
   const original = { ...api };
   const findingCalls: Array<Parameters<typeof api.findingsPage>[0]> = [];
   let jobCalls = 0;
-  let failFindings = false;
+  let failFindings: boolean | "denied" = false;
   let failJobs = false;
   let findingId = "first-page-finding";
   const finding = (id: string): FindingSummary => ({
@@ -49,6 +49,7 @@ async function setup(context: TestContext, paginated = false) {
     authStatus: async () => ({ auth_required: false }),
     findingsPage: async (options: Parameters<typeof api.findingsPage>[0]): Promise<PageEnvelope<FindingSummary>> => {
       findingCalls.push(options);
+      if (failFindings === "denied") throw new ApiRequestError({ method: "GET", path: "/findings", status: 403, serverMessage: "denied" });
       if (failFindings) throw new Error("findings unavailable");
       const more = paginated && !options?.after;
       return { items: [finding(options?.after ? "second-page-finding" : findingId)],
@@ -65,7 +66,7 @@ async function setup(context: TestContext, paginated = false) {
     factsSummary: async () => ({ canvas_id: "task-a", total: 0, verification_status: [], conflict_count: 0, latest_updated_at: null }),
     projectFindingsSummary: async () => ({
       project_id: "project-a", total: 0, project_total: 0, open_needs_human_count: 0, list_window: 500, truncated: false,
-      profiles: [], severity: [], verify_status: [], disposition: [], canvases: [],
+      profiles: [{ key: "only-after-page-50", count: 1 }], severity: [], verify_status: [], disposition: [], canvases: [],
     }),
     projectReports: async () => ({ tasks: [] }),
   });
@@ -98,7 +99,7 @@ async function setup(context: TestContext, paginated = false) {
     }
   });
   return { dom, router, render, click, unmount, findingCalls, jobs: () => jobCalls,
-    failFindings: (value: boolean) => { failFindings = value; },
+    failFindings: (value: boolean | "denied") => { failFindings = value; },
     failJobs: (value: boolean) => { failJobs = value; },
     findingId: (value: string) => { findingId = value; },
     tick: async () => { await act(async () => context.mock.timers.tick(5000)); },
@@ -126,6 +127,34 @@ test("task page has one live default finding query and refreshes Jobs when findi
   await env.tick();
   assert.match(env.dom.window.document.querySelector("tbody")!.textContent!, /new-finding-while-jobs-fail/);
   assert.match(env.dom.window.document.body.textContent!, /jobs unavailable/);
+});
+
+test("#2068 审计方向取任务汇总，已浏览标签在瞬时错误后保留，撤权时清空", async context => {
+  const env = await setup(context, true);
+  await env.render();
+  const options = async (label: string) => {
+    const doc = env.dom.window.document;
+    const trigger = doc.querySelector<HTMLButtonElement>(`[role="combobox"][aria-label="${label}"]`);
+    assert.ok(trigger, label);
+    await act(async () => trigger.click());
+    const content = Array.from(doc.querySelectorAll('[role="option"]'), el => el.textContent).join(" ");
+    await act(async () => trigger.click());
+    return content;
+  };
+  assert.match(await options("审计方向"), /only-after-page-50/);
+  assert.equal(env.findingCalls.length, 1);
+  await env.click("下一页发现");
+  await env.click("事实证据");
+  assert.match(await options("关联 Finding"), /second-page-finding/);
+  env.failFindings(true);
+  await env.tick();
+  assert.match(await options("关联 Finding"), /second-page-finding/);
+  env.failFindings(false);
+  await env.tick();
+  assert.match(await options("关联 Finding"), /second-page-finding/);
+  env.failFindings("denied");
+  await env.tick();
+  assert.doesNotMatch(await options("关联 Finding"), /second-page-finding|first-page-finding/);
 });
 
 test("task finding pagination preserves browser back and reuses the default first page", async context => {

@@ -278,7 +278,7 @@ FR-JOB-008 的手动恢复接口在人工等待期间优先返回当前请求准
 
 任务发现、项目发现和 Finding 详情复用[技术验证中文标签](../../apps/web/src/finding-verification.ts)，覆盖当前状态及历史可读的 `false_positive`。任务列表经既有 `GET /findings` 携带路由画布范围及 severity/profile/`verify_status`/`disposition` 筛选并在服务端过滤分页：同维度多选按 OR，跨维度按 AND；筛选与 cursor 写入 URL，改筛选清 cursor，翻页保留浏览器历史。切换筛选或画布后旧响应不覆盖当前结果，带筛选/游标查询离开发现视图后停用，加载失败显式报错并清空旧结果。
 
-任务页未筛选首页由单份持续查询维护（供默认列表、页签计数与工作台投影复用），有筛选或游标时才启独立可见列表查询；关系索引进入任务时有界读取并合并刷新已见发现，Job 与发现刷新隔离并独立呈现失败。详情中人工处置与技术验证各自独立，`confirmed_vuln` 不再要求 `verify_status=confirmed`（#1264）。回归接入 `pnpm ci:unit:web-facts`（`findings-risk-desk.test.ts`、`findings-query-dom.test.tsx`、`task-finding-polling.dom.test.tsx`）；中文标签、禁用原因与分页重置降低状态对照与游标管理负担（收益未实测）。
+任务页未筛选首页由单份持续查询维护（供默认列表、页签计数与工作台投影复用），有筛选或游标时才启独立可见列表查询；审计方向来自任务授权汇总，关联发现标签只合并用户已浏览的分页，临时请求失败保留标签并显示错误，切换身份、任务或失去读取权限时清空。具备 `findings:read` 时，画布 L0 摘要和增量按同一项目、画布、运行与发现节点的唯一关联附带 `body_json.finding_id`，供群聊和画布跳转，不需预拉后续页。Job 与发现刷新隔离并独立呈现失败。详情中人工处置与技术验证各自独立，`confirmed_vuln` 不再要求 `verify_status=confirmed`（#1264）。回归接入 `pnpm ci:unit:web-facts`（`findings-risk-desk.test.ts`、`findings-query-dom.test.tsx`、`task-finding-polling.dom.test.tsx`）；中文标签、禁用原因与分页重置降低状态对照与游标管理负担（收益未实测）。
 
 ### 项目列表日期筛选（#1747）
 

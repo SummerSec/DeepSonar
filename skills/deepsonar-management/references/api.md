@@ -99,8 +99,8 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | POST | /projects/:id/events | tasks:write | 外部事件 `{source, event_id, event_type, title?, content?, data?}`，`source+event_id` 幂等 |
 | GET | /projects/:id/canvases | tasks:read | 画布列表（一次任务 = 一个画布）。默认及 `status=active` 跳过已收口的知识整理，`status=knowledge_history` 单独查看这批历史，`archived` 和 `all` 沿用画布状态。投影 `execution_state=pausing\|paused\|running`、`execution_active_count`、`pending_count` 与只读布尔 `has_running_job`（仅当存在 `jobs.status='running'` 时为 `true`） |
 | GET | /canvases/:id | tasks:read | 画布节点/边。`canvas` 含任务执行控制投影与 `has_running_job`。列表、详情、摘要和增量均返回最近结束的 `last_terminal_job_id` 与 `last_terminal_job_status`，无记录时均为空。勿用最近创建的 Job 推断中断或授权重试 |
-| GET | /canvases/:id/summary | tasks:read | 画布摘要 |
-| GET | /canvases/:id/delta | tasks:read | `?since=` 增量图数据 |
+| GET | /canvases/:id/summary | tasks:read | 画布摘要，有 `findings:read` 时为唯一关联的发现节点附带 `body_json.finding_id` |
+| GET | /canvases/:id/delta | tasks:read | `?since=` 增量图数据，新增与更新节点的发现链接与摘要同口径 |
 | GET | /projects/:id/coverage | tasks:read | 分页查询项目级只读共享覆盖前沿条目、五态汇总统计与跨画布去重提示 `dedupe_hints`（`status`/`surface_kind`/`canvas_id`/`exclude_canvas_id`/`q`/`limit`/`offset`，`limit` 默认 50 上限 200）；强制 `projectScopeAllows` 隔离（跨项目返回 403 `PROJECT_MISMATCH`），仅作只读覆盖视图，不替代 Verify 与 goal_review |
 | GET | /canvases/:id/coverage | tasks:read | 分页查询画布覆盖前沿定列条目与五态统计（`status`/`surface_kind`/`limit`/`offset`）；仅作覆盖视图，不替代 Verify 与 goal_review |
 | GET | /canvases/:id/nodes/:nodeId | tasks:read | 节点详情 |

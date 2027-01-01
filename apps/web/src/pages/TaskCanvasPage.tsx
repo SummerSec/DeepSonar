@@ -150,13 +150,16 @@ export function TaskCanvasPage() {
   const findingFilters = taskFindingQueryFilters(searchParams, canvasId);
   const findingCursor = searchParams.get("cursor");
   const hasFindingQuery = Boolean(findingFilters.severity || findingFilters.profile || findingFilters.verify_status || findingFilters.disposition || findingCursor);
+  const findingIdentity = JSON.stringify([projectId, canvasId, humanInterventionUiPrefUserKey(me), getAuthGeneration(),
+    me?.actor?.type, me?.actor?.project_id, me?.actor?.role, me?.actor?.scopes]);
   const findingHead = useFindingsQuery(
-    "global", undefined, { canvas_id: canvasId }, null, Boolean(projectId && canvasId),
+    "global", undefined, { canvas_id: canvasId }, null, Boolean(projectId && canvasId), undefined, findingIdentity,
   );
   const filteredFindings = useFindingsQuery(
     "global", undefined, findingFilters, findingCursor,
     Boolean(projectId && canvasId && tab === "findings" && hasFindingQuery),
     () => setSearchParams((prev) => updateFindingQuery(prev, "cursor", null), { replace: true }),
+    findingIdentity,
   );
   const findingList = hasFindingQuery ? filteredFindings : findingHead;
   const findings = findingHead.rows;
@@ -180,7 +183,7 @@ export function TaskCanvasPage() {
   const [loadedNodes, setNodes] = useState<CanvasNode[]>([]);
   const [nodesCanvasId, setNodesCanvasId] = useState<string | null>(null);
   const [facts, setFacts] = useState<FactSummary[]>([]);
-  const { factsSummary, findingsSummary, factsSummaryError, findingsSummaryError, statsRefreshFailed } = useTaskOverviewStats(projectId, canvasId);
+  const { factsSummary, findingsSummary, factsSummaryError, findingsSummaryError, statsRefreshFailed, findingsAccessDenied } = useTaskOverviewStats(projectId, canvasId, findingIdentity);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [jobsCursor, setJobsCursor] = useState<string | null>(null);
@@ -906,10 +909,10 @@ export function TaskCanvasPage() {
   };
   const visibleFindings = findingList.rows;
   // Keep only the labels already seen in this task. Never fetch extra pages on mount.
-  const scopeKey = JSON.stringify([projectId, canvasId, prefUserKey]);
+  const scopeKey = findingIdentity;
   type LinkTarget = Pick<FindingSummary, "id" | "title" | "node_id" | "profile">;
   const [seen, setSeen] = useState<{ scope: string; rows: LinkTarget[] }>({ scope: scopeKey, rows: [] });
-  const unavailable = Boolean(findingHead.error || findingList.error);
+  const unavailable = Boolean(findingHead.accessDenied || findingList.accessDenied || findingsAccessDenied);
   useEffect(() => {
     const labels = [...findings, ...visibleFindings].map(({ id, title, node_id, profile }) => ({ id, title, node_id, profile }));
     setSeen(before => ({
@@ -922,6 +925,7 @@ export function TaskCanvasPage() {
   const pageError = [error, jobsError, tab === "findings" ? null : findingHead.error].filter(Boolean).join("\n");
   const profileOptions = Array.from(new Set([
     ...profiles,
+    ...(!unavailable && Array.isArray(findingsSummary?.profiles) ? findingsSummary.profiles.map(bucket => bucket.key) : []),
     ...targets.map(finding => finding.profile),
   ])).sort().map(value => ({ value, label: value }));
   const findingProtocol = (meta?.target_json?.effective_finding_protocol ?? null) as EffectiveFindingProtocol | null;
