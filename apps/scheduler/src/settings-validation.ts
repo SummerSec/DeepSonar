@@ -67,6 +67,8 @@ export const KNOWN_RULE_KEYS = new Set([
   ...PROJECT_ONLY_RULE_KEYS,
 ]);
 const CLI_CONCURRENCY_KEYS = new Set(["pi", "dsh"]);
+const validLimitPatch = (value: unknown) => value === null
+  || (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 1000);
 const RulesPatch = z.record(z.string(), z.unknown()).superRefine((rules, ctx) => {
   for (const key of LEFTOVER_RULE_ALIAS_KEYS) {
     if (Object.hasOwn(rules, key)) {
@@ -143,8 +145,8 @@ const RulesPatch = z.record(z.string(), z.unknown()).superRefine((rules, ctx) =>
       ctx.addIssue({ code: "custom", path: ["maxConcurrentByAgentCli"], message: "Agent CLI 并发必须是对象" });
     } else {
       for (const [cli, value] of Object.entries(cliRules as Record<string, unknown>)) {
-        if (!CLI_CONCURRENCY_KEYS.has(cli) || typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 1000) {
-          ctx.addIssue({ code: "custom", path: ["maxConcurrentByAgentCli", cli], message: `${cli} 必须是 0-1000 的整数` });
+        if (!CLI_CONCURRENCY_KEYS.has(cli) || !validLimitPatch(value)) {
+          ctx.addIssue({ code: "custom", path: ["maxConcurrentByAgentCli", cli], message: `${cli} 必须是 0-1000 的整数或 null` });
         }
       }
     }
@@ -188,12 +190,12 @@ const RulesPatch = z.record(z.string(), z.unknown()).superRefine((rules, ctx) =>
     return;
   }
   for (const [provider, value] of Object.entries(providerRules as Record<string, unknown>)) {
-    if (!isProviderKnown(provider) || typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 1000) {
+    if (!isProviderKnown(provider) || !validLimitPatch(value)) {
       const knownProvider = isProviderKnown(provider);
       ctx.addIssue({
         code: "custom",
         path: knownProvider ? ["maxConcurrentByProvider", provider] : ["maxConcurrentByProvider"],
-        message: knownProvider ? `${provider} 必须是 0-1000 的整数` : UNKNOWN_PROVIDER_ERROR,
+        message: knownProvider ? `${provider} 必须是 0-1000 的整数或 null` : UNKNOWN_PROVIDER_ERROR,
       });
     }
   }

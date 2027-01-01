@@ -396,7 +396,16 @@ test("concurrency caps accept null and reject invalid finite values", () => {
   assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentByAgentCli: { "claude-code": null } }));
   assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentByAgentCli: { "claude-code": {} } }));
   assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentByProvider: { anthropic: true } }));
-  assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentByProvider: { anthropic: null } }));
+  for (const invalid of [null, { bogus: null }, { gateway: -1 }, { gateway: 1.5 }, { gateway: 1001 }]) {
+    assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentByProvider: invalid }));
+  }
+  const cleared = mergeGlobalRulesPatch({
+    maxConcurrentByProvider: { gateway: 0, openai: 4 }, maxConcurrentByAgentCli: { pi: 2, dsh: 1 },
+  }, parseConcurrencyRulesPatch({
+    maxConcurrentByProvider: { gateway: null }, maxConcurrentByAgentCli: { pi: null },
+  }));
+  assert.deepEqual(cleared.maxConcurrentByProvider, { openai: 4 });
+  assert.deepEqual(cleared.maxConcurrentByAgentCli, { dsh: 1 });
   assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentByProvider: { anthropic: {} } }));
   assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentJobs: true }));
   assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentJobs: {} }));

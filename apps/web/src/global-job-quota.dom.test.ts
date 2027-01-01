@@ -32,8 +32,22 @@ test("global quota DOM preserves stored drafts, validates input and saves explic
   })); });
   api.patchGlobalSettings = async body => {
     writes.push(body.rules!);
-    stored = { ...stored, ...body.rules };
-    rules = { ...rules, ...body.rules } as EffectiveRules;
+    const merged = { ...body.rules };
+    for (const key of ["maxConcurrentByProvider", "maxConcurrentByAgentCli"] as const) {
+      const changes = merged[key];
+      if (!changes || typeof changes !== "object") continue;
+      const limits = { ...rules[key] };
+      for (const [name, value] of Object.entries(changes)) {
+        if (value === null) delete limits[name];
+        else {
+          assert.equal(typeof value, "number");
+          limits[name] = value;
+        }
+      }
+      merged[key] = limits;
+    }
+    stored = { ...stored, ...merged };
+    rules = { ...rules, ...merged } as EffectiveRules;
     return { rules: stored, effective_rules: rules } as GlobalSettings;
   };
   const input = () => container.querySelector<HTMLInputElement>("#quota-maxGlobalJobs")!;
@@ -164,18 +178,24 @@ test("global quota DOM preserves stored drafts, validates input and saves explic
     // request through its declared record type after the asynchronous save.
     const mainWrite: Record<string, unknown> = writes.at(-1)!;
     assert.equal(mainWrite.allowEgress, false);
-    assert.deepEqual(mainWrite.maxConcurrentByProvider, { gateway: 2, openai: 4 });
+    assert.deepEqual(mainWrite.maxConcurrentByProvider, { gateway: 2 });
     assert.equal(gateway().value, "2");
     const saveRules = async () => act(async () => {
-      Array.from(container.querySelectorAll("button")).find(button => /保存规则|已保存/.test(button.textContent?.trim() ?? ""))!.click();
+      Array.from(container.querySelectorAll("button")).find(button => /保存规则|已保存|保存失败/.test(button.textContent?.trim() ?? ""))!.click();
     });
+    const savedCount = writes.length;
+    await editGateway("-1");
+    await saveRules();
+    assert.equal(writes.length, savedCount, "负数不得变为暂停");
     await editGateway("0");
     await saveRules();
-    assert.deepEqual(latestWrite().maxConcurrentByProvider, { gateway: 0, openai: 4 });
+    assert.deepEqual(latestWrite().maxConcurrentByProvider, { gateway: 0 });
     assert.equal(gateway().value, "0");
     await editGateway("");
     await saveRules();
-    assert.deepEqual(latestWrite().maxConcurrentByProvider, { openai: 4 });
+    assert.deepEqual(latestWrite().maxConcurrentByProvider, { gateway: null });
+    assert.deepEqual(rules.maxConcurrentByProvider, { openai: 4 });
+    assert.equal(container.querySelector<HTMLInputElement>("#provider-limit-openai")!.value, "4");
     assert.equal(gateway().value, "");
     assert.equal(gateway().placeholder, "不限");
     assert.deepEqual(mainWrite.maxConcurrentByAgentCli, { pi: 2 });
@@ -190,7 +210,7 @@ test("global quota DOM preserves stored drafts, validates input and saves explic
       retentionInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
     });
     await act(async () => {
-      Array.from(container.querySelectorAll("button")).find(button => /保存规则|已保存/.test(button.textContent?.trim() ?? ""))!.click();
+      Array.from(container.querySelectorAll("button")).find(button => /保存规则|已保存|保存失败/.test(button.textContent?.trim() ?? ""))!.click();
     });
     const retentionWrite: Record<string, unknown> = writes.at(-1)!;
     assert.equal(retentionWrite.traffic_audit_retention_days, 45);

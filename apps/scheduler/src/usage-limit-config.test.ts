@@ -3,12 +3,11 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const keys = ["DEEPSONAR_JOB_TOKEN_MAX_REQUESTS", "DEEPSONAR_REPAIR_MAX_TOKENS",
   "DEEPSONAR_HUB_MAX_ROUNDS", "DEEPSONAR_GRAPH_QUERY_MAX_CALLS", "DEEPSONAR_GRAPH_QUERY_MAX_BYTES"];
-const loader = fileURLToPath(new URL("../node_modules/tsx/dist/loader.mjs", import.meta.url));
+const loader = new URL("../node_modules/tsx/dist/loader.mjs", import.meta.url).href;
 const concurrencyKeys = ["MAX_GLOBAL_JOBS", "MAX_JOBS_PER_PROJECT", "PROVISION_CONCURRENCY"];
 const circuitKeys = ["OPENSANDBOX_CREATE_CIRCUIT_FAILURES", "OPENSANDBOX_CREATE_CIRCUIT_WINDOW_SECS",
   "OPENSANDBOX_CREATE_CIRCUIT_COOLDOWN_SECS", "OPENSANDBOX_CREATE_CIRCUIT_MAX_COOLDOWN_SECS"];
