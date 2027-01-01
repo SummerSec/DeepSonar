@@ -108,11 +108,11 @@ async function setup(context: TestContext, paginated = false) {
 test("task page has one live default finding query and refreshes Jobs when findings fail", async context => {
   const env = await setup(context);
   await env.render();
-  // One initial relationship-index read plus one live first-page owner.
-  assert.equal(env.findingCalls.length, 2);
+  // The live first page also supplies relationship labels.
+  assert.equal(env.findingCalls.length, 1);
   assert.equal(env.jobs(), 1);
   await env.tick();
-  assert.equal(env.findingCalls.length, 3, "one periodic request, not two");
+  assert.equal(env.findingCalls.length, 2, "one periodic request, not two");
   env.failFindings(true);
   await env.tick();
   assert.equal(env.jobs(), 3);
@@ -132,7 +132,7 @@ test("task finding pagination preserves browser back and reuses the default firs
   const env = await setup(context, true);
   await env.render();
   const firstPageCalls = env.findingCalls.filter(options => !options?.after).length;
-  assert.equal(firstPageCalls, 2);
+  assert.equal(firstPageCalls, 1);
   await env.click("下一页发现");
   assert.equal(env.router.state.location.search.includes("cursor=page-two"), true);
   assert.match(env.dom.window.document.querySelector("tbody")!.textContent!, /second-page-finding/);

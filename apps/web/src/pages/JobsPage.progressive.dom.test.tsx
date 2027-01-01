@@ -145,6 +145,14 @@ test("#1944 JobsPage 首屏立即渲染筛选结构，50 条数据分批展示�
   assert.match(document.body.textContent ?? "", /任务 201/);
   await act(async () => pageButton("上一页").click());
   assert.equal(queries.at(-1)?.after, undefined);
+  assert.match(document.body.textContent ?? "", /翻页可补充候选/);
+  const canvasSelector = document.querySelector<HTMLButtonElement>('[aria-label="按任务画布筛选"]')!;
+  assert.match(canvasSelector.textContent ?? "", /任务 1/);
+  await act(async () => canvasSelector.click());
+  assert.ok([...document.querySelectorAll('[role="option"]')].some(el => el.textContent?.includes("任务 201")),
+    "上一页保留已经浏览过的历史候选项");
+  await act(async () => canvasSelector.click());
+  assert.equal(queries.length, 3, "补充筛选候选不额外加载历史页");
 
   // 403 fail-closed 立即清空列表并提示无权
   await act(async () => {

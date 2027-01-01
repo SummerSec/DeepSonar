@@ -19,6 +19,7 @@ import {
   type CanvasNode,
   type FactSummary,
   type FindingTrace,
+  type FindingSummary,
   type EffectiveFindingProtocol,
   type JobSummary,
   type TaskReport,
@@ -865,28 +866,42 @@ export function TaskCanvasPage() {
     }
   };
   const visibleFindings = findingList.rows;
+  // Keep only the labels already seen in this task. Never fetch extra pages on mount.
+  const scopeKey = JSON.stringify([projectId, canvasId, prefUserKey]);
+  type LinkTarget = Pick<FindingSummary, "id" | "title" | "node_id" | "profile">;
+  const [seen, setSeen] = useState<{ scope: string; rows: LinkTarget[] }>({ scope: scopeKey, rows: [] });
+  const unavailable = Boolean(findingHead.error || findingList.error);
+  useEffect(() => {
+    const labels = [...findings, ...visibleFindings].map(({ id, title, node_id, profile }) => ({ id, title, node_id, profile }));
+    setSeen(before => ({
+      scope: scopeKey,
+      rows: unavailable ? [] : mergeRefreshedPage([...new Map(labels.map(row => [row.id, row])).values()],
+        before.scope === scopeKey ? before.rows : []).slice(0, 4000),
+    }));
+  }, [scopeKey, findings, visibleFindings, unavailable]);
+  const targets = seen.scope === scopeKey && !unavailable ? seen.rows : [];
   const pageError = [error, jobsError, tab === "findings" ? null : findingHead.error].filter(Boolean).join("\n");
   const profileOptions = Array.from(new Set([
     ...profiles,
-    ...[...findings, ...visibleFindings].map(finding => finding.profile),
+    ...targets.map(finding => finding.profile),
   ])).sort().map(value => ({ value, label: value }));
   const findingProtocol = (meta?.target_json?.effective_finding_protocol ?? null) as EffectiveFindingProtocol | null;
   const findingIdByNodeId = useMemo(
     () => new Map(
-      [...findings, ...visibleFindings]
+      targets
         .filter((finding) => finding.node_id)
         .map((finding) => [finding.node_id as string, finding.id]),
     ),
-    [findings, visibleFindings],
+    [targets],
   );
   const factFindingFilterOptions = useMemo(
     () => Array.from(new Map(
-      [...findings, ...visibleFindings].map((finding) => [
+      targets.map((finding) => [
         finding.id,
         { value: finding.id, label: `${finding.title} · ${finding.id.slice(0, 8)}` },
       ]),
     ).values()),
-    [findings, visibleFindings],
+    [targets],
   );
   const factJobFilterOptions = useMemo(
     () => jobs.map((job) => ({ value: job.id, label: `${job.role_name ?? job.type} · ${job.id.slice(0, 8)}` })),
@@ -1263,7 +1278,7 @@ export function TaskCanvasPage() {
               onClear={FACT_FILTER_KEYS.some(key => factFilters[key].length) ? () => clearFilters(FACT_FILTER_KEYS) : undefined}>
               <SearchableMultiSelect label="人工信任状态" value={factFilters.verification_status} onChange={(values) => setFactQuery("verification_status", values)} placeholder="全部状态" options={["unverified", "verifying", "verified", "rejected", "needs_human"].map((value) => ({ value, label: VERIFICATION_META[value].label }))} />
               <SearchableMultiSelect label="证据类型" value={factFilters.evidence_kind} onChange={(values) => setFactQuery("evidence_kind", values)} placeholder="全部类型" options={[{ value: "review", label: "独立复核" }, { value: "test", label: "运行测试" }]} />
-              <SearchableMultiSelect label="关联 Finding" value={factFilters.finding_id} onChange={(values) => setFactQuery("finding_id", values)} placeholder="全部 Finding" options={factFindingFilterOptions} />
+              <SearchableMultiSelect label="关联 Finding" value={factFilters.finding_id} onChange={(values) => setFactQuery("finding_id", values)} placeholder="不限 Finding" emptyText="已加载的发现中没有匹配项，可到任务发现翻页补充" options={factFindingFilterOptions} />
               <SearchableMultiSelect label="产出 Job" value={factFilters.job_id} onChange={(values) => setFactQuery("job_id", values)} placeholder="全部 Job" options={factJobFilterOptions} />
             </FilterBar>
 

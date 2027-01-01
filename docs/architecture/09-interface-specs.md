@@ -152,7 +152,7 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 
 #### Job provision 诊断读回（#1002 P2-10）
 
-调度队列（#2068）请求 `GET /jobs` 时传 `limit=50`，用 `after` 翻页，仅轮询当前页。单项目和单画布沿用 `project_id` 和 `canvas_id`，多选用 `project_ids` 和 `canvas_ids`。状态、类型、CLI、模型分别用 `status`、`type`、`agent_cli`、`model`。同一字段逗号分隔取并集，不同字段取交集。项目权限先限制范围，筛选在游标截断前生效。页面计数只表示本页，任务工作台通过摘要取得总数，缺少消息目标时只读 L0 画布摘要。
+调度队列（#2068）请求 `GET /jobs` 时传 `limit=50`，用 `after` 翻页，仅轮询当前页。单项目和单画布沿用 `project_id` 和 `canvas_id`，多选用 `project_ids` 和 `canvas_ids`。状态、类型、CLI、模型分别用 `status`、`type`、`agent_cli`、`model`。同一字段逗号分隔取并集，不同字段取交集。项目权限先限制范围，筛选在游标截断前生效。页面计数只表示本页。候选项来自已选值和本项目范围最近浏览的 4000 条运行，翻页补充，切换项目或访问被拒时清空。筛选查询覆盖完整历史。任务工作台通过摘要取得总数，缺少消息目标时只读 L0 画布摘要。
 
 `GET /jobs/:id` 的 `provision_diagnostics` 沿用 `tasks:read` 与项目/Job scope：仅查询原 Attempt 首次 immutable audit 引用，以数据库规范 Job ID 比较文本归属（UUID 大小写不影响结果），复核 `system/scheduler`、项目/Job/Attempt、版本与固定字段，不赋予 audit 管理权限。
 
