@@ -884,6 +884,8 @@ export const DonePayload = z
       `summary must not exceed ${DONE_SUMMARY_MAX_BYTES} UTF-8 bytes`,
     ),
     verdict: VerifyVerdict.optional(),
+    category: z.literal("risk_acceptance").optional(),
+    single_decision: z.string().trim().min(1).max(500).regex(/^[^\r\n；;。！？!?]+[。！？!?]?$/u).optional(),
     report_citations: ReportCitations.optional(),
     openui: z
       .string()
@@ -898,7 +900,17 @@ export const DonePayload = z
     // whitespace is removed, while blank/whitespace-only entries are rejected.
     missing_evidence: z.array(z.string().trim().min(1).max(200).regex(/\S/)).max(8).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((value, ctx) => {
+    const human = value.verdict === "needs_human";
+    for (const key of ["category", "single_decision"] as const) {
+      if (human !== (value[key] !== undefined)) {
+        ctx.addIssue({ code: "custom", path: [key], message: human
+          ? "仅风险取舍可请求人工，请填写 category=risk_acceptance 与单项决定 single_decision"
+          : "仅 needs_human 可以提交人工决策字段" });
+      }
+    }
+  });
 export type DonePayload = z.infer<typeof DonePayload>;
 
 export const ListAvailableRolesPayload = z.object({}).strict();

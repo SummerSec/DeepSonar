@@ -232,7 +232,7 @@ export function runtimeEvidencePolicy(roleName: string): string {
   if (roleName === "verify") return `${heading}
 
 - Verify consumes existing structured evidence; it does not create maker evidence. Missing tools, devices, services or insufficient evidence require mark_job_done with verdict=rework and a nonempty missing_evidence array naming the gaps.
-- A necessary human authorization, credential, business decision or high-risk blocker requires mark_job_done with verdict=needs_human and a summary of the required human action.
+- Only a risk acceptance decision permits mark_job_done with verdict=needs_human. Supply category=risk_acceptance and one explicit single_decision. Technical gaps require rework, never a human decision.
 - Record observations and limitations in the summary. Never invent a Finding ID or confirm from static narration alone.`;
   if (roleName === "report") return `${heading}
 

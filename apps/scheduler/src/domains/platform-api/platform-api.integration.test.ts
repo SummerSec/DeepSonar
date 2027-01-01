@@ -151,7 +151,7 @@ if (!testDatabaseUrl) {
       const verifyCaps = await app.inject({ method: "GET", url: `${verifyBase}/agent/capabilities_list`, headers: verifyAuth });
       assert.equal(verifyCaps.statusCode, 200, verifyCaps.payload);
       const verifyDoneCap = verifyCaps.json().operations.find((op: { operation_id: string }) => op.operation_id === "mark_job_done");
-      assert.deepEqual(Object.keys(verifyDoneCap.input_schema.properties).sort(), ["missing_evidence", "summary", "verdict"]);
+      assert.deepEqual(Object.keys(verifyDoneCap.input_schema.properties).sort(), ["category", "missing_evidence", "single_decision", "summary", "verdict"]);
       assert.deepEqual(verifyDoneCap.input_schema.required, ["summary", "verdict"]);
       assert.equal(verifyDoneCap.input_schema.properties.missing_evidence.minItems, 1);
       assert.equal(verifyDoneCap.input_schema.additionalProperties, false);
@@ -160,13 +160,13 @@ if (!testDatabaseUrl) {
       assert.equal(verifyOpenApi.statusCode, 200, verifyOpenApi.payload);
       const verifyOpenApiBody = verifyOpenApi.json();
       const verifyDoneOpenApiSchema = verifyOpenApiBody.paths["/control/v1/jobs/{jobId}/operations/mark_job_done"].post.requestBody.content["application/json"].schema;
-      assert.deepEqual(Object.keys(verifyDoneOpenApiSchema.properties).sort(), ["missing_evidence", "summary", "verdict"]);
+      assert.deepEqual(Object.keys(verifyDoneOpenApiSchema.properties).sort(), ["category", "missing_evidence", "single_decision", "summary", "verdict"]);
       assert.deepEqual(verifyDoneOpenApiSchema.required, ["summary", "verdict"]);
       assert.deepEqual(verifyOpenApiBody.components.schemas.mark_job_done.required, ["summary", "verdict"]);
 
       const verifyDoneDescribe = await app.inject({ method: "GET", url: `${verifyBase}/operations/mark_job_done`, headers: verifyAuth });
       assert.equal(verifyDoneDescribe.statusCode, 200, verifyDoneDescribe.payload);
-      assert.deepEqual(Object.keys(verifyDoneDescribe.json().input_schema.properties).sort(), ["missing_evidence", "summary", "verdict"]);
+      assert.deepEqual(Object.keys(verifyDoneDescribe.json().input_schema.properties).sort(), ["category", "missing_evidence", "single_decision", "summary", "verdict"]);
       assert.deepEqual(verifyDoneDescribe.json().input_schema.required, ["summary", "verdict"]);
 
       let completionRevision = 0;

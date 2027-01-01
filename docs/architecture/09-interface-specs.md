@@ -210,6 +210,17 @@ FR-CRED-003 / NFR-OBS-001 复用 `GET /dashboard/usage` 的项目权限、画布
 - **完整性标识**：按记录显式标记截断（获 `findings:read` 授权时的发现上限、以及画布/等待人工/消息/决策说明上限或运行时上下文截断）、遗漏（缺失摘要/请求输入/未上报/未知/缺少账本行）、陈旧（状态指纹或目标修订陈旧、状态变更）及获取或执行失败。按项目和北京时间日历日提供历史聚合视图。
 - **权限矩阵与内容脱敏**：响应不包含 `goal_text`、`dispatched_prompt`、消息正文、画布标题、Finding 标题或任何凭据。响应以 `integrity_scope`（`all_sections` / `visible_sections_only`）显式标明聚合截断与完整性计数的统计范围，仅由 `findings:read` 决定，不泄露受限分段状态。仅 `projects:read` 时返回聚合 `totals`/`series`/`projects`（不含发现截断计数），`run_details_visible=false` 且 `runs` 为空；另有 `tasks:read` 时返回单次运行元数据与非发现分段字节；另有 `findings:read` 时才返回 `findings_summary`/`recent_confirmed_findings` 分段（含字节与计数）及 `summary_findings_truncated` 标记与聚合截断计数。
 
+### 人工投递与验证升级（#2098）
+
+Verify 通过 `mark_job_done` 提交 `verdict=needs_human` 时必须同时给出 `category=risk_acceptance` 和一条非空、最多 500 字符的 `single_decision`。无明确取舍或非风险分类的请求被拒绝，当前会话按反馈修正。技术性证据缺口使用 `rework`。预算耗尽和未知失败原因收口为未得出结论。未知原因计入 `deepsonar_verify_policy_gap_total`。
+
+人工消息列表给出 `delivery_blocked_reason`。未找到活动执行、运行端未就绪和等待恢复分别计为 `no_active_attempt`、`runtime_unavailable` 和 `resume_pending`。投递成功清除原因。Reaper 每轮最多回收 200 条超过十分钟且从未开始投递的本地消息，记为 `failed` 和 `planned_timeout`，同时更新节点并告警。按原因累加 `deepsonar_human_delivery_blocked_total`，不重发已开始的投递，不改变任务终态。
+
+以下两项独立跟踪，当前版本未实施。
+
+- #890 S5 证据绑定的元数据更正需要单独定义字段白名单、证据归属校验、版本冲突、可撤销审计与人工处置隔离。验收须证明更正前后值可追溯、回退可用、严重度与处置不可改。
+- #890 S6 策略缺口升级需独立评审项目统计窗口、阈值、幂等样本与重置规则。验收须覆盖跨项目隔离、同一事件重放、低于和达到阈值后的派发决策。本次不引入自动批量变更人工决定的规则。
+
 ### 人工等待恢复、效果结清与运维接口
 
 #### 历史 failed 新 Job 与预算归属

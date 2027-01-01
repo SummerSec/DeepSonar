@@ -175,6 +175,8 @@ export type EventFinalizeResult = {
   summary?: string;
   error?: string;
   verdict?: string;
+  category?: string;
+  single_decision?: string;
 };
 
 /** Methods event-ingestion actually calls on verify.ts. */

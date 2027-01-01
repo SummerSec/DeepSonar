@@ -62,6 +62,22 @@ test(
       assert.deepEqual({ ...waiting }, {
         delivery_status: "planned", delivery_started_at: null, delivered_at: null, attempt_id: null,
       });
+      const { listHumanMessages, expirePlannedDeliveries } = await import("./domains/canvas/human-messages.js");
+      const queued = await listHumanMessages(canvas, 20);
+      assert.equal((queued.items[0] as { delivery_blocked_reason: string }).delivery_blocked_reason, "no_active_attempt");
+      const stale = randomUUID(), staleNode = randomUUID();
+      await sql`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,status)
+        VALUES(${staleNode},${canvas},'human','未投递','planned')`;
+      await sql`INSERT INTO human_messages(id,canvas_id,human_node_id,target_kind,target_job_id,body,planned_at)
+        VALUES(${stale},${canvas},${staleNode},'job',${job},'待投递',now()-interval '11 minutes')`;
+      assert.equal(await expirePlannedDeliveries(), 1);
+      assert.equal(await expirePlannedDeliveries(), 0);
+      const [expired] = await sql`SELECT delivery_status,error,delivered_at FROM human_messages WHERE id=${stale}`;
+      assert.equal(expired.delivery_status, "failed");
+      assert.match(expired.error, /投递超时/);
+      assert.equal(expired.delivered_at, null);
+      const { renderMetrics } = await import("./metrics.js");
+      assert.match(await renderMetrics(), /deepsonar_human_delivery_blocked_total\{reason="planned_timeout"\} 1/);
       const attemptId = await sql.begin(async (tx) => {
         const kernel = tx as unknown as typeof sql;
         return String((await createAttempt(kernel, job)).id);

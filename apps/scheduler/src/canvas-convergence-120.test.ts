@@ -165,6 +165,8 @@ if (!testDatabaseUrl) {
             eventId: verifyDoneEventId,
             summary: "Verify accepted the evidence for human review",
             verdict: "needs_human",
+            category: "risk_acceptance",
+            single_decision: "是否接受本次发布的残余风险？",
           },
           human: null,
         },
@@ -181,7 +183,13 @@ if (!testDatabaseUrl) {
         terminalOutcome: "success" as const,
       };
       assert.equal(executor.isFinalAgentRunnerError(staleProviderResult), false);
+      const invalid = { ...verifyEvents[0]!, event_id: randomUUID(),
+        payload: { summary: "missing decision item", verdict: "needs_human" } };
+      await assert.rejects(ingestEvent(verifyJobId, invalid as never));
       for (const event of verifyEvents) await ingestEvent(verifyJobId, event);
+      const [decision] = await sql`SELECT body_json FROM canvas_nodes WHERE canvas_id=${canvasId}
+        AND node_type='human' AND body_json->>'category'='risk_acceptance'`;
+      assert.equal(decision?.body_json.single_decision, "是否接受本次发布的残余风险？");
 
       const [verifyState] = await sql<{
         status: string;
@@ -402,6 +410,25 @@ if (!testDatabaseUrl) {
       const [failedRetry] = await sql<{ status: string; error: string | null }[]>`
         SELECT status, error FROM jobs WHERE id = ${failedJobId}`;
       assert.deepEqual(failedRetry, { status: "failed", error: lastFailure.error });
+
+      // #2098 取消时的未知原因也必须计入策略缺口，不能生成新的人工任务。
+      const gapId = randomUUID(), gapJob = randomUUID();
+      await sql`INSERT INTO findings(id,project_id,job_id,fingerprint,title,severity,verify_status)
+        VALUES(${gapId},${projectId},${sourceJobId},${gapId},'gap sample','low','verifying')`;
+      await sql`INSERT INTO jobs(id,project_id,canvas_id,finding_id,type,status,agent_snapshot_json)
+        VALUES(${gapJob},${projectId},${canvasId},${gapId},'verify_finding','cancelled',${sql.json(verifySnapshot)})`;
+      await sql`INSERT INTO finding_verification_rounds(finding_id,attempt,verify_job_id,status)
+        VALUES(${gapId},1,${gapJob},'running')`;
+      const { closeVerifyRound } = await import("./verify.js");
+      const { renderMetrics } = await import("./metrics.js");
+      const gaps = async () => Number((await renderMetrics()).match(/^deepsonar_verify_policy_gap_total (\d+)/m)?.[1] ?? 0);
+      const beforeGap = await gaps();
+      const result = await sql.begin(tx => closeVerifyRound(tx as unknown as typeof sql, gapJob, {
+        jobStatus: "cancelled", error: "synthetic_unknown_reason",
+      }));
+      assert.equal(result.outcome, "inconclusive");
+      assert.equal(await gaps(), beforeGap + 1);
+      assert.equal((await sql`SELECT id FROM canvas_nodes WHERE body_json->>'finding_id'=${gapId} AND node_type='human'`).length, 0);
     } finally {
       if (app) await app.close();
       await sql`DELETE FROM canvas_edges WHERE canvas_id = ${canvasId}`;

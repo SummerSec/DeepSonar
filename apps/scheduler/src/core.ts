@@ -1480,7 +1480,7 @@ export async function finalizeJob(
   tx: Tx,
   jobId: string,
   status: "succeeded" | "failed",
-  result?: { summary?: string; error?: string; verdict?: string; reportCitations?: ReportAssetCitation[]; openui?: string },
+  result?: { summary?: string; error?: string; verdict?: string; category?: string; single_decision?: string; reportCitations?: ReportAssetCitation[]; openui?: string },
 ) {
   // Terminal convergence is Canvas-first. Read the immutable canvas target
   // without a lock, acquire Canvas, then take the Job row through the guarded
@@ -1644,7 +1644,7 @@ export async function finalizeJob(
   if (job?.type === "verify_finding" && job.finding_id) {
     const closed = await findingVerification.closeVerifyRound(tx, jobId, {
       jobStatus: status === "succeeded" ? "succeeded" : "failed",
-      proposedVerdict: result?.verdict,
+      proposedVerdict: result?.verdict, category: result?.category, singleDecision: result?.single_decision,
       summary: result?.summary,
       error: result?.error,
       scheduleObservationOnMiss: true,

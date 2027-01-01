@@ -1688,7 +1688,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/canvases/{id}/messages",
     summary: "人工消息投递账本",
-    description: "返回人工消息的传输与显式确认状态。injected 仅表示已注入 Agent 会话；只有 acknowledged 表示 Agent 调用了 ack_human_message。",
+    description: "返回人工消息的传输与显式确认状态。delivery_blocked_reason 可返回 no_active_attempt、runtime_unavailable、resume_pending 或 planned_timeout，未开始投递超过 10 分钟时标为 failed。injected 仅表示已注入 Agent 会话；只有 acknowledged 表示 Agent 调用了 ack_human_message。",
     scope: "tasks:read",
     tags: ["Tasks"],
     query: { limit: { type: "integer", minimum: 1, maximum: 500, default: 100 } },

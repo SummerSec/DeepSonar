@@ -998,7 +998,7 @@ export async function closeVerifyRound(
   jobId: string,
   opts: {
     jobStatus: "succeeded" | "failed" | "timeout" | "orphan" | "cancelled";
-    proposedVerdict?: string | null;
+    proposedVerdict?: string | null; category?: string; singleDecision?: string;
     summary?: string | null;
     error?: string | null;
     precomputedVulnology?: PrecomputedVulnologySnapshot | null; scheduleObservationOnMiss?: boolean;
@@ -1079,9 +1079,7 @@ export async function closeVerifyRound(
         summary: opts.summary ?? null,
         error: reason,
       });
-      await settleFindingVerifyTerminal(tx, findingId, outcome, reason, {
-        skipRoundClose: true,
-      });
+      await settleFindingVerifyByReason(tx, findingId, reason, { skipRoundClose: true });
       return { outcome, forceHub: false };
     }
     await finishRound(tx, round.id as string, {
@@ -1140,8 +1138,7 @@ export async function closeVerifyRound(
       missing = gate.missing.length > 0 ? gate.missing : ["evidence_incomplete"];
     }
   } else if (proposed === "needs_human") {
-    // 仅当明确阻塞时接受；否则也可回弹（本实现：直接接受 needs_human）
-    final = "needs_human";
+    final = opts.category === "risk_acceptance" && opts.singleDecision?.trim() ? "needs_human" : "inconclusive";
   } else {
     final = "rework";
   }
@@ -1213,7 +1210,8 @@ export async function closeVerifyRound(
           : (final === "inconclusive" && proposed === "rework" ? "max_verification_rounds" : factFirstSettlementReason(gate));
     await settleFindingVerifyTerminal(tx, findingId, final, settleReason, {
       skipRoundClose: true,
-      extraBody: { summary: opts.summary ?? "自动验证无法闭环", missing_evidence: missing },
+      extraBody: { summary: opts.summary ?? "自动验证无法闭环", missing_evidence: missing,
+        ...(proposed === "needs_human" && final === "needs_human" ? { category: opts.category, single_decision: opts.singleDecision } : {}) },
     });
     return { outcome: final, forceHub: false };
   }
@@ -1794,7 +1792,7 @@ export async function settleFindingVerifyByReason(
   findingId: string,
   reason: string,
   options: {
-    requireWaitingHumanHub?: boolean;
+    requireWaitingHumanHub?: boolean; skipRoundClose?: boolean;
     gateFingerprint?: string;
     evidenceGrowth?: boolean;
     extraBody?: Record<string, unknown>;
@@ -1895,7 +1893,7 @@ async function ensureHumanBlocker(
       canvas_id: canvasId,
       job_id: null,
       node_type: "human",
-      title: `验证阻塞：${String(body.reason ?? "needs_human").slice(0, 80)}`,
+      title: `验证阻塞：${String(body.single_decision ?? body.reason ?? "needs_human").slice(0, 80)}`,
       body_json: {
         kind: "verification_blocker",
         finding_id: findingId,

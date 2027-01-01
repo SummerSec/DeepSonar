@@ -268,7 +268,7 @@ import { REPORT_OPENUI_FINDING_PROMPT_NOTE, REPORT_OPENUI_TASK_PROMPT_NOTE } fro
 export interface DeferredSemanticState {
   /** Set only after a current v2 Plan operation commits through ingestion. */
   executionPlan?: { eventId: string };
-  done: { eventId: string; summary: string; verdict?: VerifyVerdict; missingEvidence?: string[]; reportCitations?: ReportCitations; openui?: string } | null;
+  done: { eventId: string; summary: string; verdict?: VerifyVerdict; category?: "risk_acceptance"; single_decision?: string; missingEvidence?: string[]; reportCitations?: ReportCitations; openui?: string } | null;
   hub: { eventId: string; payload: unknown } | null;
   human: { eventId: string; payload: HumanPayload } | null;
 }
@@ -329,6 +329,8 @@ export function buildDeferredSemanticTerminalEvents(input: {
       ...(state.done.reportCitations ? { report_citations: state.done.reportCitations } : {}),
       ...(state.done.openui ? { openui: state.done.openui } : {}),
       ...(input.isVerify && verdict ? { verdict } : {}),
+      ...(input.isVerify && verdict === "needs_human"
+        ? { category: state.done.category, single_decision: state.done.single_decision } : {}),
       ...(input.isVerify && state.done.missingEvidence ? { missing_evidence: state.done.missingEvidence } : {}),
     },
   });
@@ -454,7 +456,7 @@ export function resultContract(
     return `需要派发时先调用 list_available_roles 获取本轮数据库角色；调用 submit_hub_decision 时只允许 complete、intents 或 payload_file 三选一。from 必须填写当前 YAML root_id/fact/finding 的 UUID 值（不要写字段名 root_id、别名或占位符），role 必须原样命中工具结果（英文 name，禁止缩写），每个 intent 的 description≥8、prompt≥32 且完整自包含。可选 role_prompt 是该 Worker Job 的业务提示词覆盖，只冻结到新 Job，不修改持久化 RoleConfig；省略时继承选中角色的 RoleConfig。需要临时业务身份时，在 intent 添加 role_definition（仅 scope=job，随本 Job 快照冻结，不写 agent_roles）：name/title/description/instructions_markdown 只能定义业务身份和提示词，role 仍是平台权限与工具边界，不能借此增加凭据、工具、镜像或出网权限；跨任务复用写成受治理 Skill 源里的 SKILL.md，由 Agent search_skills → pull_skill 取用；role_definition 与 role_prompt 不能同时使用。intent 可选 runtime_image_key 必须原样来自本轮 list_available_runtime_images（按 purpose/capabilities/selection_hints 匹配任务后复制 image_key），且须与该角色 CLI 兼容、readiness=ready；省略时按角色缺省镜像解析，目录之外或 CLI 不兼容的值会被整单拒绝（invalid_runtime_image），未就绪镜像拒绝（runtime_image_not_ready）且不创建 Worker。findings_index 中 verify_required=false 的 Finding 已被 minVerifySeverity 策略豁免，不得为它派 review/test 或 request_human。多意图/长 prompt 时必须先 Write 完整 JSON 到 /workspace（如 hub_decision_payload.json），再 submit_hub_decision({"payload_file":"hub_decision_payload.json"})（外层仅允许 payload_file，expected_revision / plan_basis 须写入文件内），禁止在 HTTP JSON payload 中直接塞超大内容导致截断。submit_hub_decision 每个 Job 只接受一个决策；已接受决策不得用新 key 或改内容新建提案；契约明确支持时才可原样恢复。仅明确可修正拒绝才按 repair 修正；结果未知按 operation 契约查询回执或状态，不换 key 猜测重放。随后在尚未提交完成提案时调用 mark_job_done 提交本轮摘要。只在文本里写出决策内容不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`;
   }
   if (isVerify) {
-    return `验证结束后调用 mark_job_done，必须同时提交 summary 与 verdict；verdict 只能是 confirmed、rework、needs_human、refuted。confirmed 必须通过冻结策略的完整组合硬门且 required_missing 为空，只认当前修订、成功来源 Job、独立结构化 Fact（finding_id / subject_revision / ownership / expected / actual / outcome）；安全 profile 还要求独立 review/test 配对、显式 attempted_refutation 与 Finding impact 或有依据的 impact_waiver。不要重读源码、制品或 maker 结论做第二次复核；门禁失败时调度器会记为 rework 并回弹 Hub，提案 rework 必须带非空 missing_evidence 数组。全量匹配修订的 refutes 可提案 refuted，终态仍由 Scheduler 硬门写入。只在文本里给出结论不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`;
+    return `验证结束后调用 mark_job_done，必须同时提交 summary 与 verdict；verdict 只能是 confirmed、rework、needs_human、refuted。confirmed 必须通过冻结策略的完整组合硬门且 required_missing 为空，只认当前修订、成功来源 Job、独立结构化 Fact（finding_id / subject_revision / ownership / expected / actual / outcome）；安全 profile 还要求独立 review/test 配对、显式 attempted_refutation 与 Finding impact 或有依据的 impact_waiver。不要重读源码、制品或 maker 结论做第二次复核；门禁失败时调度器会记为 rework 并回弹 Hub，提案 rework 必须带非空 missing_evidence 数组。仅需人工决定风险取舍时才可提案 needs_human，必须带 category=risk_acceptance 与只说明一项决定的 single_decision。全量匹配修订的 refutes 可提案 refuted，终态仍由 Scheduler 硬门写入。只在文本里给出结论不等于提交，平台只认 Job-scoped HTTP Control API 接纳的 operation。`;
   }
   if (isRole) {
     return enabled.has("emit_fact")
@@ -1453,6 +1455,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
         summary: p.summary.trim(),
         ...(verdict ? { verdict } : {}),
         ...(missingEvidence ? { missingEvidence } : {}),
+        ...(p.category ? { category: p.category, single_decision: p.single_decision } : {}),
         ...(p.report_citations ? { reportCitations: p.report_citations } : {}),
         ...(p.openui ? { openui: p.openui } : {}),
       });

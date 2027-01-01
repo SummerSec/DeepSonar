@@ -1322,3 +1322,12 @@ test("#1476 applyJobDeadlineEnv strips user env spoofing and mirrors Gateway dea
   applyJobDeadlineEnv({ execution_deadline_at: null, started_at: "2026-12-09T12:00:00.000Z", timeout_sec: 1800 }, fallback);
   assert.equal(fallback.DEEPSONAR_JOB_DEADLINE_AT, "2026-12-09T12:30:00.000Z");
 });
+
+test("#2098 仅明确的单项风险取舍可提交人工验证提案", () => {
+  const proposal = { summary: "需要一项风险取舍决定", verdict: "needs_human", category: "risk_acceptance", single_decision: "是否接受残余风险？" };
+  assert.ok(DonePayload.safeParse(proposal).success);
+  for (const patch of [{ category: undefined }, { single_decision: "   " }, { category: "capability_limit" },
+    { category: "policy_gap" }, { single_decision: "决定一？决定二？" }, { verdict: "rework" }]) {
+    assert.equal(DonePayload.safeParse({ ...proposal, ...patch }).success, false);
+  }
+});

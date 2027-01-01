@@ -4,6 +4,7 @@ import { lockContinuationBudget } from "../job-control/continuation-budget.js";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { sql } from "../../db.js";
+import { inc } from "../../metrics.js";
 import { canvasExecutionIsPaused } from "../../task-execution-control.js";
 import { hubRoundLimitLabel, isHubRoundWithinBudget } from "../hub-orchestration/policy.js";
 import { previewHubResumeForTarget, type HubResumePreview } from "../hub-orchestration/hub-session-resume.js";
@@ -147,6 +148,39 @@ export function resolveHumanMessageFailureStatus(input: {
   return { status, preWriteClosed };
 }
 
+type BlockedReason = "no_active_attempt" | "runtime_unavailable" | "resume_pending";
+
+async function recordBlockedDelivery(id: string, reason: BlockedReason): Promise<HumanMessageStatus> {
+  const [changed] = await sql`UPDATE human_messages SET error=${reason}, updated_at=now()
+    WHERE id=${id} AND import_origin IS NULL AND delivery_status='planned' AND delivery_started_at IS NULL
+      AND error IS DISTINCT FROM ${reason} RETURNING id`;
+  if (changed) inc("deepsonar_human_delivery_blocked_total", { reason });
+  return "planned";
+}
+
+/** 仅收口从未开始投递的消息。已认领的消息仍走效果对账，不能据此重放。 */
+export async function expirePlannedDeliveries(): Promise<number> {
+  const rows = await sql`
+    WITH due AS (
+      SELECT id FROM human_messages
+      WHERE delivery_status='planned' AND delivery_started_at IS NULL AND import_origin IS NULL
+        AND planned_at <= now() - interval '10 minutes'
+      ORDER BY planned_at, id LIMIT 200 FOR UPDATE SKIP LOCKED
+    ), expired AS (
+      UPDATE human_messages m SET delivery_status='failed', error='投递超时，10 分钟内未能开始投递', updated_at=now()
+      FROM due WHERE m.id=due.id AND m.delivery_status='planned' AND m.delivery_started_at IS NULL
+      RETURNING m.human_node_id
+    )
+    UPDATE canvas_nodes n SET status='failed', updated_at=now(),
+      body_json=n.body_json || '{"delivery_blocked_reason":"planned_timeout"}'::jsonb
+    FROM expired WHERE n.id=expired.human_node_id AND n.node_type='human' RETURNING n.id`;
+  if (rows.length) {
+    inc("deepsonar_human_delivery_blocked_total", { reason: "planned_timeout" }, rows.length);
+    console.warn(`[human-message] ${rows.length} 条消息投递超时`);
+  }
+  return rows.length;
+}
+
 export async function deliverHumanMessage(messageId: string, control?: HumanMessageRuntimeControl): Promise<HumanMessageStatus> {
   const effectId = `human_message:${messageId}`;
   let sendingAttemptId: string | undefined;
@@ -177,11 +211,11 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
       });
     }
     const attemptId = message.active_attempt_id;
-    if (typeof attemptId !== "string" || !attemptId) return "planned";
+    if (typeof attemptId !== "string" || !attemptId) return recordBlockedDelivery(messageId, "no_active_attempt");
     const registered = runtimeControls.get(String(message.target_job_id));
     const activeControl = control ?? registered?.control;
-    if (!activeControl || ((!control || message.request_id) && registered?.attemptId !== attemptId)) return "planned";
-    if(message.request_id&&(!message.resumed_at||message.attempt_no!==message.target_attempt_no)) return "planned";
+    if (!activeControl || ((!control || message.request_id) && registered?.attemptId !== attemptId)) return recordBlockedDelivery(messageId, "runtime_unavailable");
+    if(message.request_id&&(!message.resumed_at||message.attempt_no!==message.target_attempt_no)) return recordBlockedDelivery(messageId, "resume_pending");
     const attachments = await loadAttachments(messageId);
     attachmentCount = attachments.length;
     const inputDigest = createHash("sha256")
@@ -201,7 +235,7 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
     // 确保附件写入中途失败时始终保留 durable unknown 效果且禁止自动重放。
     const started = await sql.begin(async (tx) => {
       const claimed = await tx`
-        UPDATE human_messages SET delivery_started_at=now(), updated_at=now()
+        UPDATE human_messages SET delivery_started_at=now(), error=NULL, updated_at=now()
         WHERE id=${messageId} AND delivery_status='planned' AND delivery_started_at IS NULL
         RETURNING id`;
       if (claimed.length === 0) return false;
@@ -735,5 +769,14 @@ export async function listHumanMessages(canvasId: string, limit: number): Promis
     FROM human_messages m LEFT JOIN human_message_attachments a ON a.message_id=m.id
     WHERE m.canvas_id=${canvasId} GROUP BY m.id ORDER BY m.planned_at DESC, m.id DESC LIMIT ${limit}`;
   const total = Number(count?.total ?? 0);
-  return { items, total, truncated: total > items.length };
+  const projected = items.map(row => {
+    if (row.delivery_status === "planned" && ["no_active_attempt", "runtime_unavailable", "resume_pending"].includes(row.error)) {
+      return { ...row, delivery_blocked_reason: row.error, error: null };
+    }
+    if (row.delivery_status === "failed" && row.error === "投递超时，10 分钟内未能开始投递") {
+      return { ...row, delivery_blocked_reason: "planned_timeout" };
+    }
+    return row;
+  });
+  return { items: projected, total, truncated: total > items.length };
 }

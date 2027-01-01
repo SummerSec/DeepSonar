@@ -432,7 +432,7 @@ test("mark_job_done projection keeps required verdict and rework-only missing_ev
     });
     const op = projection.operations[0]!;
     const props = op.input_schema.properties as Record<string, Record<string, unknown>>;
-    assert.deepEqual(Object.keys(props).sort(), ["missing_evidence", "summary", "verdict"]);
+    assert.deepEqual(Object.keys(props).sort(), ["category", "missing_evidence", "single_decision", "summary", "verdict"]);
     assert.deepEqual(op.input_schema.required, ["summary", "verdict"]);
     assert.equal(op.input_schema.additionalProperties, false);
     assert.equal(props.missing_evidence?.minItems, 1);
@@ -448,19 +448,19 @@ test("mark_job_done projection keeps required verdict and rework-only missing_ev
     const postOp = (openapi.paths as Record<string, any>)["/control/v1/jobs/{jobId}/operations/mark_job_done"].post;
     const postSchema = postOp.requestBody.content["application/json"].schema;
     const compSchema = (openapi.components as any).schemas.mark_job_done;
-    assert.deepEqual(Object.keys(postSchema.properties).sort(), ["missing_evidence", "summary", "verdict"]);
+    assert.deepEqual(Object.keys(postSchema.properties).sort(), ["category", "missing_evidence", "single_decision", "summary", "verdict"]);
     assert.deepEqual(postSchema.required, ["summary", "verdict"]);
     assert.deepEqual(compSchema.required, ["summary", "verdict"]);
     assert.equal(postSchema.properties.missing_evidence.minItems, 1);
 
     const single = getPlatformOperation("mark_job_done", { jobType });
     assert.ok(single);
-    assert.deepEqual(Object.keys(single.inputSchema.properties as Record<string, unknown>).sort(), ["missing_evidence", "summary", "verdict"]);
+    assert.deepEqual(Object.keys(single.inputSchema.properties as Record<string, unknown>).sort(), ["category", "missing_evidence", "single_decision", "summary", "verdict"]);
     assert.deepEqual(single.inputSchema.required, ["summary", "verdict"]);
   }
 
   const sharedProps = (ControlToolInputSchemasJson.mark_job_done as Record<string, any>).properties;
-  assert.deepEqual(Object.keys(sharedProps).sort(), ["missing_evidence", "openui", "report_citations", "summary", "verdict"]);
+  assert.deepEqual(Object.keys(sharedProps).sort(), ["category", "missing_evidence", "openui", "report_citations", "single_decision", "summary", "verdict"]);
 });
 
 test("#1753 repairBudgetRequiresReconciliation only exempts current active-attempt pending repair usage", () => {
@@ -1397,7 +1397,8 @@ test("#1938 registry.ts remains free of eager config/db/metrics imports", () => 
         "await import('./src/domains/platform-api/registry.ts');",
         "process.env.BLOB_DIR = '/sentinel-after';",
         "const { config } = await import('./src/config.ts');",
-        "if (config.storage.blobDir !== '/sentinel-after') {",
+        "const { resolve } = await import('node:path');",
+        "if (config.storage.blobDir !== resolve('/sentinel-after')) {",
         "  throw new Error('config.storage.blobDir locked early: ' + config.storage.blobDir);",
         "}",
       ].join("\n"),

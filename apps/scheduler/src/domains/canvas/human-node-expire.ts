@@ -63,6 +63,8 @@ export async function expireDanglingHumanNodes(
 
 /** Reaper 存量兼底：按画布加锁后收口 dangling human 投影。 */
 export async function reapExpiredHumanNodes(): Promise<number> {
+  const { expirePlannedDeliveries } = await import("./human-messages.js");
+  await expirePlannedDeliveries();
   const canvases = await sql`
     SELECT DISTINCT canvas_id
     FROM canvas_nodes
