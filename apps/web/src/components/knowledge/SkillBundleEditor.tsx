@@ -9,7 +9,8 @@ import { formatKnowledgeError } from "../../project-knowledge-card";
 type Files = Record<string, string>;
 type Props = {
   projectId: string;
-  current?: { id: string; version: number; title: string; files: Files };
+  onReadLost?: () => void;
+  current?: { id: string; versionId: string; version: number; title: string; files: Files };
   onSaved: (result: { item_ref: string; version_ref: string; version: number }) => void;
 };
 
@@ -38,7 +39,7 @@ export async function readSkillFiles(input: File[], previous: Files): Promise<Fi
   return files;
 }
 
-type Draft = { title: string; suffix: string; files: Files; path: string; busy: boolean; error: string };
+type Draft = { suspended?: boolean; title: string; suffix: string; files: Files; path: string; busy: boolean; error: string };
 type Drafts = Record<string, Draft>;
 const DraftContext = createContext<{
   drafts: Drafts;
@@ -87,9 +88,9 @@ export function useForgetSkillDrafts() {
   return useContext(DraftContext)?.forget;
 }
 
-export function SkillBundleEditor({ projectId, current, onSaved }: Props) {
+export function SkillBundleEditor({ projectId, current, onSaved, onReadLost }: Props) {
   const owner = useContext(DraftContext);
-  const key = projectId + ":" + (current ? current.id + ":" + current.version : "new");
+  const key = projectId + ":" + (current ? current.id + ":" + current.versionId : "new");
   const [initial] = useState<Draft>(() => ({
     title: current?.title ?? "", suffix: Math.random().toString(36).slice(2, 10),
     files: current?.files ?? { "SKILL.md": "" }, path: "SKILL.md", busy: false, error: "",
@@ -115,6 +116,25 @@ export function SkillBundleEditor({ projectId, current, onSaved }: Props) {
     }
   }
 
+  async function checkReadAccess() {
+    change({ busy: true, suspended: true });
+    try {
+      if (current) await projectKnowledgeApi.version(projectId, current.id, current.versionId);
+      else await projectKnowledgeApi.list(projectId, { limit: 1 });
+      change({ busy: false, suspended: false, error: "保存被拒绝，草稿已保留，可先复制修改。" });
+      if (!mounted.current) notify("Skill 未保存，请回到原项目查看草稿。");
+    } catch (readError) {
+      if ([401, 403, 404].includes((readError as { status?: number })?.status ?? 0)) {
+        update(key, { ...initial, files: {}, title: "", error: "内容不可读，已清除这份草稿。" });
+        notify("Skill 内容已不可读，已清除这份草稿。");
+        if (mounted.current) onReadLost?.();
+      } else {
+        change({ busy: false, suspended: true, error: "暂时无法确认阅读权限，草稿已隐藏。" });
+        notify("Skill 未保存，请重新确认阅读权限。");
+      }
+    }
+  }
+
   async function save() {
     if (busy || !projectId || !title.trim()) return;
     if (!KnowledgeSkillBundle.safeParse(files).success) return change({ error: limits });
@@ -132,8 +152,7 @@ export function SkillBundleEditor({ projectId, current, onSaved }: Props) {
       const message = formatKnowledgeError(err);
       const conflict = (err as { status?: number })?.status === 409 || /conflict|409|版本冲突|版本已/i.test(message);
       if ([401, 403, 404].includes((err as { status?: number })?.status ?? 0)) {
-        update(key, { ...initial, files: {}, title: "", error: "内容不可用，已清除草稿。请刷新权限。" });
-        notify("Skill 保存被拒绝，已清除这份草稿。");
+        await checkReadAccess();
         return;
       }
       change({ busy: false, error: current && conflict ? "当前版本已变更。草稿已保留，请先复制修改，再刷新并对照最新版本修订。" : message });
@@ -142,9 +161,14 @@ export function SkillBundleEditor({ projectId, current, onSaved }: Props) {
   }
 
   if (!("SKILL.md" in files)) return <p role="alert">{error}</p>;
+  if (draft.suspended) return busy ? <p role="status">正在确认阅读权限…</p> : (
+    <div role="alert">{error}
+      <button type="button" className="kb-btn" onClick={() => void checkReadAccess()}>重新确认阅读权限</button>
+    </div>
+  );
   return (
     <fieldset disabled={busy} className="min-w-0 space-y-3" aria-label="Skill 文件包">
-      <p className="ds-field-hint">在本页收起或切换后，回到同一项目和版本可继续编辑。离开页面后不保留草稿。</p>
+      <p className="ds-field-hint">草稿按项目和版本暂存，离开本页后清除。</p>
       <input aria-label="Skill 标题" className="ds-input w-full" placeholder="Skill 标题" maxLength={200}
         value={title} onChange={e => change({ title: e.target.value })} />
       <p className="ds-field-hint">{limits} 单选附件放入 references，同路径文件将覆盖草稿中的文件。</p>

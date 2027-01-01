@@ -473,8 +473,8 @@ export function KnowledgeDetailPane({
             && !version.revoked_at && version.candidate.kind === "skill" && version.candidate.files && (
             <details className="ds-surface p-3" key={version.id + "-edit"}>
               <summary className="cursor-pointer">修订 Skill（基于 v{version.version}）</summary>
-              <SkillBundleEditor projectId={detail.project_id}
-                current={{ id: detail.id, version: version.version, title: detail.title, files: version.candidate.files }}
+              <SkillBundleEditor projectId={detail.project_id} onReadLost={onRetry}
+                current={{ id: detail.id, versionId: version.id, version: version.version, title: detail.title, files: version.candidate.files }}
                 onSaved={result => { onSelectVersion(result.version_ref); onRetry(); }} />
             </details>
           )}

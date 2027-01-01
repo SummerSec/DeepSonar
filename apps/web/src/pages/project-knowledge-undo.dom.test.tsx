@@ -1196,7 +1196,7 @@ test("#2120 Skill 文件校验、创建与版本冲突保留草稿", async (t) =
   assert.equal(saved, 1);
   const revise = t.mock.method(projectKnowledgeApi, "revise", async () => { throw Object.assign(new Error("conflict"), { status: 409 }); });
   const edit = () => wrap(createElement(SkillBundleEditor, { ...props, key: "edit",
-    current: { id: "a", version: 2, title: "示例", files } }));
+    current: { id: "a", versionId: "v2", version: 2, title: "示例", files } }));
   await act(async () => root.render(edit()));
   await act(async () => setControlValue(doc.querySelector("textarea")!, "新正文"));
   await click("保存 Skill 新版本");
@@ -1210,6 +1210,23 @@ test("#2120 Skill 文件校验、创建与版本冲突保留草稿", async (t) =
   await act(async () => root.render(edit()));
   assert.equal(doc.querySelector("textarea")!.value, "新正文");
   revise.mock.mockImplementation(async () => { throw Object.assign(new Error("denied"), { status: 403 }); });
+  let readStatus = 200;
+  t.mock.method(projectKnowledgeApi, "version", async (project: string, item: string, version: string) => {
+    assert.deepEqual([project, item, version], ["p", "a", "v2"]);
+    if (readStatus !== 200) throw Object.assign(new Error("read failed"), { status: readStatus });
+    return { id: "v2" } as KnowledgeVersionDetail;
+  });
+  await click("保存 Skill 新版本");
+  assert.equal(doc.querySelector("textarea")!.value, "新正文", "拒绝写入不代表无法读取");
+  assert.match(doc.body.textContent!, /保存被拒绝，草稿已保留/);
+  readStatus = 503;
+  await click("保存 Skill 新版本");
+  assert.equal(doc.querySelector("textarea"), null);
+  assert.match(doc.body.textContent!, /草稿已隐藏/);
+  readStatus = 200;
+  await click("重新确认阅读权限");
+  assert.equal(doc.querySelector("textarea")!.value, "新正文");
+  readStatus = 403;
   await click("保存 Skill 新版本");
   assert.equal(doc.querySelector("textarea"), null);
   assert.match(doc.body.textContent!, /已清除/);

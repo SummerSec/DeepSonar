@@ -590,8 +590,8 @@ function TaskKnowledgeList({ projectId, canvasId, canWrite }: { projectId: strin
                 {canWrite && detail.status === "active" && !activeVersion.revoked_at && activeVersion.candidate.files && (
                   <details key={activeVersion.id + "-edit"}>
                     <summary className="cursor-pointer">修订当前 Skill（任务固定版本保持不变）</summary>
-                    <SkillBundleEditor projectId={detail.project_id}
-                      current={{ id: detail.id, version: activeVersion.version, title: detail.title, files: activeVersion.candidate.files }}
+                    <SkillBundleEditor projectId={detail.project_id} onReadLost={() => setRefresh(v => v + 1)}
+                      current={{ id: detail.id, versionId: activeVersion.id, version: activeVersion.version, title: detail.title, files: activeVersion.candidate.files }}
                       onSaved={result => {
                         setEditNotice(`已生成当前版本 v${result.version}，任务固定版本保持不变`);
                         setRefresh(v => v + 1);
