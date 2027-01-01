@@ -152,6 +152,8 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 
 #### Job provision 诊断读回（#1002 P2-10）
 
+所选扩展沿用 `GET /jobs/:id` 的只读快照 `component_materialization_pack` 与准备记录 `runtime_evidence.prepared_component_pack`。Hub 的 `list_available_agent_clis` 同时返回 `pi_extensions`，列出扩展 ID、版本、最低镜像版本、兼容镜像及版本、出网要求和当前项目可用的镜像键，提案仍使用 `pi_extension_ids`。见[组件物化](../EXTENSION_MATERIALIZATION.md)。
+
 `GET /jobs/:id` 的 `provision_diagnostics` 沿用 `tasks:read` 与项目/Job scope：仅查询原 Attempt 首次 immutable audit 引用，以数据库规范 Job ID 比较文本归属（UUID 大小写不影响结果），复核 `system/scheduler`、项目/Job/Attempt、版本与固定字段，不赋予 audit 管理权限。
 
 投影只返回来源、时间及固定阶段、HTTP 状态与布尔信号；未知或旧引用不回填，SDK/body/env/审计元数据与容器日志不进入响应。读取预算见[实现源码](../../apps/scheduler/src/provision-failure-evidence.ts)，正常无引用 Job 不查 audit。引用与审计同事务在正常清理前发布，不改 lifecycle/效果/预算；[SQL/HTTP 回归](../../apps/scheduler/src/provision-failure-evidence.integration.test.ts)接入 `pnpm ci:integration:platform-api`。

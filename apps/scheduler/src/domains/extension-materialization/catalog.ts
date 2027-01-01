@@ -38,7 +38,7 @@ export const EXTENSION_MATERIALIZATION_MANIFESTS: readonly Manifest[] = [
       allow_network: ext.requires_egress,
       dependencies: [],
       entry: ext.entry,
-      manuals_path: `docs/EXTENSION_MATERIALIZATION.md#${ext.id}`,
+      manuals_path: `/workspace/.deepsonar-home/manuals/${ext.id}.md`,
       runtime_limits: { ...DEFAULT_LIMITS },
       security_level: "reviewed",
       maintenance_status: "active",
@@ -85,6 +85,18 @@ export function freezeMaterializationComponent(input: {
   };
 }
 
+export function componentManual(component: FrozenMaterializationComponent): string {
+  return [
+    `# ${component.source} ${component.version}`,
+    `组件：${component.component_id}`,
+    `环境：${component.agent_cli} / ${component.image_key}`,
+    `来源：镜像预装，入口 ${component.entry}`,
+    `需要任务出网授权：${component.allow_network ? "是" : "否"}`,
+    "仅使用调度器已注入的组件。禁止自行安装组件或改变任务网络权限。",
+    "",
+  ].join("\n");
+}
+
 export function materializationPackFingerprint(
   components: readonly FrozenMaterializationComponent[],
   imageKey: string,
@@ -101,6 +113,8 @@ export function materializationPackFingerprint(
         digest: c.digest,
         type: c.type,
         source_kind: c.source_kind,
+        manuals_path: c.manuals_path,
+        manual_sha256: createHash("sha256").update(componentManual(c)).digest("hex"),
       }))
       .sort((a, b) => a.component_id.localeCompare(b.component_id)),
   });

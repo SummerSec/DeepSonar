@@ -17,6 +17,7 @@ import { JobUsageLedgerView } from "./UsageLedgerBoard";
 import { appendUniqueRows, loadNextPageWithCursorRecovery, mergeRefreshedPage } from "./canvas-page-sync";
 import { useCursorPageLoad } from "./useCursorPageLoad";
 import { CursorPageControls } from "./components/CursorPageControls";
+import { JobComponents } from "./components/JobComponents";
 import { useConfirmDialog } from "./components/ConfirmDialog";
 import { MarkdownView } from "./MarkdownView";
 import { HumanEventSummary } from "./HumanEventSummary";
@@ -1166,6 +1167,8 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
                     <div className="mb-2 font-mono text-[10px] uppercase tracking-[0.16em] text-zinc-500">
                       运行镜像与推理
                     </div>
+                    <JobComponents pack={snapshot?.component_materialization_pack}
+                      evidence={(detail.job.payload_json as Record<string, unknown> | null)?.runtime_evidence} />
                     <div className="grid gap-2 sm:grid-cols-2">
                       <ConfigField
                         label="冻结运行镜像 key"

@@ -382,6 +382,12 @@ test("Hub pi_extension_ids 冻结已注册扩展，未注册 id 使快照不可�
   assert.equal(snapshot.pi_extensions.length, 1);
   assert.equal(snapshot.pi_extensions[0]?.id, "pi-web-access");
   assert.equal(snapshot.pi_extensions[0]?.workspace_path, ".pi/agent/extensions/pi-web-access.ts");
+  const { validateRuntimeComponents } = await import("../extension-materialization/runtime.js");
+  const checked = validateRuntimeComponents({
+    extensions: snapshot.pi_extensions, pack: snapshot.component_materialization_pack, agentCli: "pi",
+    imageKey: snapshot.runtime_image.image_key, imageVersion: snapshot.runtime_image.image_version, allowEgress: true,
+  });
+  assert.equal(checked.extensions[0]?.id, "pi-web-access");
 
   // pi-web-access 不兼容 base；显式 base 时应 fail-closed。
   await assert.rejects(

@@ -20,10 +20,10 @@
 - 类型：`pi_extension` / `image_preinstall`
 - 包：`pi-web-access`（版本与 integrity 以 `PI_EXTENSION_REGISTRY` 为准）
 - 兼容镜像：`deepsonar-audit`、`deepsonar-kali-minimal`
-- 需要出网能力声明；断网 Job 由既有 Pi 扩展物化路径跳过注入
+- 需要出网授权。未授权时发现结果为不可用，提案和执行均拒绝加载。
 
-## 后续工作
+## 发现与执行（#2071）
 
-- 将 repository Skill / 更多工具包迁入注册表
-- UI 展示组件来源、版本、digest 与物化状态
-- 镜像构建期物化与完整性校验扩写
+Hub 通过 `list_available_agent_clis` 读取本项目 Pi 目录。仅向启用 Pi 的项目返回 `pi_extensions`，其版本、要求、兼容镜像和就绪镜像供 Hub 选择。只有当前允许的镜像与扩展组合才可提案，冻结和执行时重新校验。
+
+执行器核对冻结包、镜像版本、声明集合与注册表，核验失败返回 `component_materialization_failed`。手册从登记内容生成，路径及正文摘要纳入包指纹，随加载文件写入运行工作区。完整快照保留在 Job 中，运行配置页沿用只读 Job 详情展示版本、来源、摘要和需求。准备记录与包指纹匹配才显示已准备加载文件，实际工具调用另计。注册表当前只管理镜像预装 Pi 扩展。
