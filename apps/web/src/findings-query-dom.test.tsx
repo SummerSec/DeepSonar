@@ -896,3 +896,56 @@ for (const scope of ["project", "global"] as const) test(`#2096 ${scope} 发现�
     await env.cleanup();
   }
 });
+
+test("#2096 全部时间切到今天又立即切回，旧报告不会闪回，撤权后忽略晚到结果", async () => {
+  const env = await setup();
+  const original = api.projectReports;
+  const requests: Array<ReturnType<typeof deferred<Awaited<ReturnType<typeof original>>>>> = [];
+  api.projectReports = () => {
+    const pending = deferred<Awaited<ReturnType<typeof original>>>();
+    requests.push(pending);
+    return pending.promise;
+  };
+  const router = createMemoryRouter([{ path: "/projects/:projectId/reports", element: <ProjectReportsPage /> }], {
+    initialEntries: ["/projects/project-a/reports"],
+  });
+  const change = async (label: string) => {
+    const button = [...env.container.querySelectorAll("button")].find(b => b.textContent === label);
+    assert.ok(button);
+    await act(async () => { button.click(); });
+  };
+  try {
+    await act(async () => env.root.render(<RouterProvider router={router} />));
+    const previous = {
+      project_id: "project-a", tasks: [{
+        canvas_id: "c", title: "上轮报告", status: "active", kind: "standard", created_at: "2026-01-01", archived_at: null,
+        task_reports: [], finding_reports: [{
+          finding_id: "f", title: "上轮报告", severity: "low", verify_status: "confirmed",
+          report: { id: "v1", status: "succeeded", version: 1 } as import("./api").FindingReport,
+        }],
+      }],
+    } satisfies Awaited<ReturnType<typeof original>>;
+    await act(async () => requests[0].resolve(previous));
+    const input = env.container.querySelector<HTMLInputElement>(".rpt-search input")!;
+    const win = input.ownerDocument.defaultView!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!.call(input, "上轮");
+      input.dispatchEvent(new win.Event("input", { bubbles: true }));
+    });
+    assert.match(env.container.textContent ?? "", /上轮报告/);
+    await change("今天");
+    await change("全部时间");
+    assert.equal(requests.length, 3);
+    assert.equal(input.value, "上轮");
+    assert.match(env.container.textContent ?? "", /正在读取项目报告/);
+    assert.doesNotMatch(env.container.textContent ?? "", /上轮报告/);
+    await act(async () => requests[2].reject(Object.assign(new Error("denied"), { status: 403 })));
+    await act(async () => requests[1].resolve(previous));
+    assert.match(env.container.textContent ?? "", /无权查看项目报告/);
+    assert.doesNotMatch(env.container.textContent ?? "", /上轮报告/);
+  } finally {
+    api.projectReports = original;
+    router.dispose();
+    await env.cleanup();
+  }
+});

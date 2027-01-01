@@ -104,12 +104,13 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
   const { projectId } = useParams<{ projectId: string }>();
   const [params] = useSearchParams();
   const dateValue = params.get("report_date");
-  const range = useMemo(() => timeQuery(readDates(dateValue)), [dateValue]);
+  // 全部时间也有独立的查询标识，切回同一日期时不复用上一轮结果。
+  const query = useMemo(() => ({ range: timeQuery(readDates(dateValue)) }), [dateValue]);
   if (!projectId) return null;
   const body = (
     <div className="rpt-page">
       {!embedded && <PageHeader title="项目报告" />}
-      <ReportResults key={projectId} projectId={projectId} range={range} />
+      <ReportResults key={projectId} projectId={projectId} query={query} />
     </div>
   );
   return embedded ? body : <div className="page-scroll">{body}</div>;
@@ -126,18 +127,21 @@ function isReportsAccessDenied(err: unknown): boolean {
   return false;
 }
 
-function ReportResults({ projectId, range }: { projectId: string; range?: ListTimeRange }) {
+type ReportQuery = { range: ListTimeRange | undefined };
+
+function ReportResults({ projectId, query }: { projectId: string; query: ReportQuery }) {
+  const { range } = query;
   const [searchParams, setSearchParams] = useSearchParams();
   const urlState = useMemo(() => readReportUrlState(searchParams), [searchParams]);
   const [readingId, setReadingId] = useState<string | null>(null);
   const [result, setResult] = useState<{
-    range: ListTimeRange | undefined;
+    query: ReportQuery;
   } & (
     | { kind: "ready"; data: ProjectReportAggregation }
     | { kind: "denied" | "failed"; error: string }
   )>();
   // 日期改变的首帧就隔离旧结果，保留搜索词和展开的报告 ID。
-  const current = result?.range === range ? result : undefined;
+  const current = result?.query === query ? result : undefined;
   const data = current?.kind === "ready" ? current.data : null;
   const error = current && current.kind !== "ready" ? current.error : null;
   const accessDenied = current?.kind === "denied";
@@ -178,7 +182,7 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
     return api.projectReports(projectId, { range }, controller.signal)
       .then((next) => {
         if (controller.signal.aborted || seq !== seqRef.current) return;
-        setResult({ range, kind: "ready", data: next });
+        setResult({ query, kind: "ready", data: next });
       })
       .catch((e) => {
         if (controller.signal.aborted || seq !== seqRef.current) return;
@@ -187,12 +191,12 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
           stopPollingRef.current = null;
           seqRef.current += 1;
           setReadingId(null);
-          setResult({ range, kind: "denied", error: "无权查看项目报告" });
+          setResult({ query, kind: "denied", error: "无权查看项目报告" });
           return;
         }
-        setResult({ range, kind: "failed", error: String(e) });
+        setResult({ query, kind: "failed", error: String(e) });
       });
-  }, [projectId, range]);
+  }, [projectId, query, range]);
 
   useEffect(() => {
     const stopPolling = startSequentialPolling(loadReports, 8000);
