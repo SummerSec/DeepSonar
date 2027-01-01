@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { CanvasHumanMessage, CanvasNode } from "./api.js";
-import { HumanInterventionDetailStore, isCurrentHumanTaskCallback, mergeHumanInterventionDetails } from "./human-intervention-details.js";
+import { HumanInterventionDetailStore, isCurrentHumanTaskCallback, mergeHumanInterventionDetails, retainIgnoredInterventions } from "./human-intervention-details.js";
 import {
   countPendingHumanInterventions,
   canIgnoreHumanIntervention,
@@ -344,7 +344,10 @@ test("open human interventions can be ignored; processed history cannot", () => 
     body_json: { message_id: "message-1", reason: "已投递说明" },
   });
   assert.equal(isPendingHumanIntervention(pending), true);
-  assert.equal(canIgnoreHumanIntervention(pending), true);
+  assert.equal(canIgnoreHumanIntervention(pending, []), false);
+  assert.equal(canIgnoreHumanIntervention(pending, [{ id: "job-1", status: "waiting_human" }]), false);
+  assert.equal(canIgnoreHumanIntervention(pending, [{ id: "job-1", status: "running" }]), true);
+  assert.equal(canIgnoreHumanIntervention({ ...pending, job_id: null }, []), true);
   assert.equal(isPendingHumanIntervention(node({
     id: "human-expired",
     node_type: "human",
@@ -352,8 +355,19 @@ test("open human interventions can be ignored; processed history cannot", () => 
     job_id: "job-1",
     body_json: { reason: "过期请求", resolution: "expired" },
   })), false);
-  assert.equal(canIgnoreHumanIntervention(ignored), false);
-  assert.equal(canIgnoreHumanIntervention(delivered), false);
+  assert.equal(canIgnoreHumanIntervention(ignored, []), false);
+  const done = { ...ignored, id: pending.id, updated_at: "2026-12-31T10:00:00Z" };
+  const stale = { ...pending, updated_at: "2026-12-31T09:00:00Z" };
+  const newer = { ...pending, updated_at: "2026-12-31T11:00:00Z" };
+  const awaiting = new Set([done.id]);
+  assert.equal(retainIgnoredInterventions([done], [newer], awaiting)[0]?.status, "ignored");
+  const confirmed = { ...done, updated_at: "2026-12-31T10:30:00Z" };
+  const observed = retainIgnoredInterventions([done], [confirmed], awaiting);
+  assert.equal(observed[0], confirmed);
+  assert.equal(retainIgnoredInterventions([done], [stale], new Set())[0], done);
+  assert.equal(retainIgnoredInterventions(observed, [newer], new Set())[0], newer);
+  assert.deepEqual(retainIgnoredInterventions([done], [], awaiting), []);
+  assert.equal(canIgnoreHumanIntervention(delivered, []), false);
   assert.equal(openHumanInterventionForJob([pending, ignored], "job-1")?.id, "human-open");
   const listed = listHumanInterventions([delivered, pending, ignored]);
   assert.deepEqual(listed.map((item) => item.node.id), ["human-open", "human-msg", "human-ignored"]);

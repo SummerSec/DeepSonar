@@ -25,6 +25,8 @@ interface PageFixture {
   findings: FindingSummary[];
   facts: FactSummary[];
   targetJson?: Record<string, unknown>;
+  canvasNodes?: readonly Partial<import("../api").CanvasNode>[];
+  lateSnapshot?: Promise<void>;
   report?: TaskReport | null;
   initialUrl?: string;
   canvasById?: (id: string) => CanvasSummary & { project_id: string };
@@ -177,7 +179,7 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
                 }
                 Promise.resolve().then(() => {
                   if (!alive) return;
-                  onData?.({
+                  const snapshot = {
                     canvas: globalThis.__TEST_OVERVIEW_CANVAS__?.(canvasId) ?? {
                       id: "task-a",
                       title: "总览回归测试任务",
@@ -187,8 +189,14 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
                       target_json: globalThis.__TEST_CANVAS_TARGET_JSON__(),
                     },
                     canvas_id: canvasId,
-                    nodes: [],
+                    nodes: globalThis.__TEST_INTERVENTIONS__ ?? [],
                     edges: [],
+                  };
+                  onData?.(snapshot);
+                  globalThis.__TEST_LATE_SNAPSHOT__?.then(() => {
+                    if (alive) onData?.({ ...snapshot, nodes: snapshot.nodes.map(node => ({
+                      ...node, updated_at: "2026-12-16T00:00:01Z",
+                    })) });
                   });
                 });
                 return () => { alive = false; };
@@ -213,6 +221,8 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
   });
   dom.window.Element.prototype.scrollIntoView = () => {};
   const replacements = {
+    __TEST_INTERVENTIONS__: fixture.canvasNodes,
+    __TEST_LATE_SNAPSHOT__: fixture.lateSnapshot,
     __TEST_OVERVIEW_CANVAS__: fixture.canvasById,
     __TEST_OVERVIEW_CANVAS_LOAD__: fixture.onCanvasLoad,
     window: dom.window,
@@ -400,6 +410,54 @@ function statValue(card: HTMLElement): string {
   assert.ok(strong, "统计卡必须显示数字");
   return strong.textContent?.trim() ?? "";
 }
+
+test("#2064 未绑定运行的开放待办可忽略，等待回复的运行在横幅和列表都不提供忽略", async (context) => {
+  const pending = { node_type: "human", status: "open", updated_at: "2026-12-16T00:00:00Z", body_json: {} } as const;
+  const nodes = [
+    { ...pending, id: "free", title: "独立待办", job_id: null },
+    { ...pending, id: "bound", title: "等待回复", job_id: "job-a" },
+  ];
+  const ignored: string[] = [];
+  let release!: () => void;
+  const lateSnapshot = new Promise<void>(resolve => { release = resolve; });
+  const env = await mountTaskCanvasPage(context, {
+    findings: [], facts: [], canvasNodes: nodes, lateSnapshot, initialUrl: "/projects/project-a/tasks/task-a?tab=jobs",
+    responses: {
+      jobsPage: async () => ({
+        items: [{ id: "job-a", type: "analyze", status: "waiting_human", canvas_id: "task-a",
+          created_at: pending.updated_at, payload_json: {}, agent_snapshot_json: {} }],
+        has_more: false, next_cursor: null,
+      }),
+      canvasNode: async (_id: string, id: string) => ({ node: nodes.find(node => node.id === id) }),
+      ignoreHumanIntervention: async (_id: string, id: string) => {
+        ignored.push(id);
+        return { node_id: id, status: "ignored", job_id: null, job_resumed: false, already_ignored: false };
+      },
+    },
+  });
+  try {
+    const doc = env.dom.window.document;
+    const banner = doc.querySelector('[aria-label="人工介入"]')!;
+    const toggle = banner.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    if (toggle.getAttribute("aria-expanded") === "false") await act(async () => { toggle.click(); });
+    const buttons = () => [...doc.querySelectorAll("button")].filter(b => b.textContent?.trim() === "忽略");
+    assert.match(doc.querySelector(".run-actions")?.textContent ?? "", /回复/);
+    assert.equal(buttons().length, 1);
+    assert.ok(banner.contains(buttons()[0]));
+    await act(async () => { buttons()[0]!.click(); });
+    await env.flush();
+    assert.deepEqual(ignored, ["free"]);
+    assert.equal(buttons().length, 0);
+    await act(async () => { release(); await lateSnapshot; });
+    await env.flush();
+    assert.equal(buttons().length, 0);
+    assert.match(banner.textContent ?? "", /1 条待处理/);
+    assert.match(doc.querySelector(".run-actions")?.textContent ?? "", /回复/);
+    assert.doesNotMatch(doc.body.textContent ?? "", /已忽略并继续推进/);
+  } finally {
+    await env.cleanup();
+  }
+});
 
 test("#1359 51 条事实（第 51 条待人工 + 前页有冲突）：总览初始即显示准确数字，钻取与返回总览均不篡改计数", async (context) => {
   const facts: FactSummary[] = [
