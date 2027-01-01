@@ -512,7 +512,7 @@ export async function reclusterProjectFindings(
               project_id: options.projectId,
               canonical_finding_id: assignment.canonicalFindingId,
             })}
-            ON CONFLICT (canvas_id, canonical_finding_id) DO UPDATE SET updated_at = now()
+            ON CONFLICT (project_id, canonical_finding_id) DO UPDATE SET updated_at = now()
             RETURNING id`;
           clusterId = String(created!.id);
         }

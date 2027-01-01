@@ -803,9 +803,9 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                   <div className="space-y-1.5 text-[12px] leading-5 text-zinc-300">
                     <div>优先级 {f.priority_score == null ? "未排序" : Math.round(Number(f.priority_score))}</div>
                     <div className="text-[11px] text-zinc-500">
-                      {f.is_canonical === false
-                        ? `语义重复 → ${(f.canonical_finding_id ?? "").slice(0, 8)}`
-                        : f.dedupe_cluster_id
+                      {f.is_canonical === false && f.canonical_finding_id
+                        ? `语义重复 → ${f.canonical_finding_id.slice(0, 8)}`
+                        : f.is_canonical && f.dedupe_cluster_id
                           ? "主发现"
                           : "尚未聚类"}
                     </div>
