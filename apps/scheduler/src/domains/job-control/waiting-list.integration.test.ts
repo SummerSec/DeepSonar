@@ -39,6 +39,10 @@ describe("waiting list and #1918 canvas wait attribution", { skip: !databaseUrl 
       import("../job-attempt/application.js"),
     ]);
     const app = Fastify();
+    let restricted: string | null = null;
+    app.addHook("onRequest", async req => {
+      if (restricted) req.actor = { type: "user", id: "viewer", name: "viewer", scopes: ["tasks:read"], projectId: restricted };
+    });
     registerJobControlRoutes(app);
     await app.ready();
     try {
@@ -110,6 +114,12 @@ describe("waiting list and #1918 canvas wait attribution", { skip: !databaseUrl 
       }
       assert.equal(after, null);
       assert.equal(ids.size, 205);
+      assert.equal(firstPage.json().actor_project_id, null);
+      restricted = projectId;
+      const narrowed = await app.inject({ method: "GET", url: "/jobs?limit=1" });
+      assert.equal(narrowed.statusCode, 200);
+      assert.equal(narrowed.json().actor_project_id, projectId);
+      assert.equal(narrowed.json().items[0].project_id, projectId);
     } finally {
       await app.close();
     }

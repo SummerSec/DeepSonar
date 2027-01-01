@@ -1,3 +1,5 @@
+import { useOptionalAuth } from "../auth";
+import { getAuthGeneration } from "../auth-session";
 import { useJobRerun, CredentialRepairNotice } from "../useJobRerun";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -59,28 +61,35 @@ function isJobsAccessDenied(err: unknown): boolean {
 export function JobsPage() {
   const [params] = useSearchParams();
   const key = JSON.stringify(["status", "project", "canvas", "type", "cli", "model"].map(k => params.getAll(k)));
-  return <JobDirectory key={JSON.stringify(params.getAll("project"))} queryKey={key} />;
+  const actor = useOptionalAuth()?.me?.actor;
+  const scope = [getAuthGeneration(), actor?.type, actor?.name, actor?.role, actor?.project_id, actor?.scopes, params.getAll("project")];
+  return <JobDirectory key={JSON.stringify(scope)} queryKey={key} />;
 }
 
 type OptionRow = Pick<JobSummary, "id" | "project_id" | "project_name" | "canvas_id" | "canvas_title" | "type" | "agent_cli" | "model">;
 
 function JobDirectory({ queryKey }: { queryKey: string }) {
-  const [choices, setChoices] = useState<OptionRow[]>([]);
-  const remember = useCallback((items: JobSummary[] | null) => {
-    setChoices(before => {
-      if (!items) return [];
-      const byId = new Map(before.map(row => [row.id, row]));
+  const [directory, setDirectory] = useState<{ scope?: string | null; choices: OptionRow[] }>({ choices: [] });
+  const remember = useCallback((items: JobSummary[] | null, scope?: string | null) => {
+    setDirectory(before => {
+      if (!items) return { choices: [] };
+      const retained = scope !== undefined && before.scope === scope ? before.choices : [];
+      const byId = new Map(retained.map(row => [row.id, row]));
       for (const { id, project_id, project_name, canvas_id, canvas_title, type, agent_cli, model } of items) {
         byId.delete(id);
         byId.set(id, { id, project_id, project_name, canvas_id, canvas_title, type, agent_cli, model });
       }
-      return [...byId.values()].slice(-4000);
+      return { scope, choices: [...byId.values()].slice(-4000) };
     });
   }, []);
-  return <JobQueue key={queryKey} choices={choices} remember={remember} />;
+  return <JobQueue key={queryKey} choices={directory.choices} projectScope={directory.scope} remember={remember} />;
 }
 
-function JobQueue({ choices, remember }: { choices: OptionRow[]; remember: (rows: JobSummary[] | null) => void }) {
+function JobQueue({ choices, projectScope, remember }: {
+  choices: OptionRow[];
+  projectScope?: string | null;
+  remember: (rows: JobSummary[] | null, scope?: string | null) => void;
+}) {
   const confirm = useConfirmDialog();
   const [searchParams, setSearchParams] = useSearchParams();
   const statusFilter = readMultiSearchParam(searchParams, "status");
@@ -137,7 +146,7 @@ function JobQueue({ choices, remember }: { choices: OptionRow[]; remember: (rows
       .then((page) => {
         if (controller.signal.aborted || seq !== jobsRequestSeqRef.current) return;
         setAccessDenied(false);
-        remember(page.items);
+        remember(page.items, page.actor_project_id);
         setRows(page.items);
         setNext(page.has_more ? page.next_cursor : null);
         setError(null);
@@ -157,6 +166,7 @@ function JobQueue({ choices, remember }: { choices: OptionRow[]; remember: (rows
           setLoading(false);
           return;
         }
+        remember(null);
         setAccessDenied(false);
         setError(String(e));
         setLoading(false);
@@ -214,8 +224,8 @@ function JobQueue({ choices, remember }: { choices: OptionRow[]; remember: (rows
   }, [choices, modelFilter]);
 
   const projectOptions = useMemo(() => {
-    if (projects.length) {
-      return projects
+    if (projects.length && projectScope !== undefined) {
+      return projects.filter(p => projectScope === null || p.id === projectScope)
         .map((p) => ({ id: p.id, name: p.name }))
         .sort((a, b) => a.name.localeCompare(b.name, "zh"));
     }
@@ -226,7 +236,7 @@ function JobQueue({ choices, remember }: { choices: OptionRow[]; remember: (rows
     return [...map.entries()]
       .map(([id, name]) => ({ id, name }))
       .sort((a, b) => a.name.localeCompare(b.name, "zh"));
-  }, [projects, choices, projectFilter]);
+  }, [projects, choices, projectFilter, projectScope]);
 
   const canvasOptions = useMemo(() => {
     const map = new Map(canvasFilter.map(id => [id, id]));

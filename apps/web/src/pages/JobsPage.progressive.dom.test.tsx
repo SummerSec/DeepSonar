@@ -99,9 +99,12 @@ test("#1944 JobsPage 首屏立即渲染筛选结构，50 条数据分批展示�
   const queries: Parameters<typeof api.jobsPage>[0][] = [];
   t.mock.method(api, "jobsPage", async (query: Parameters<typeof api.jobsPage>[0]) => {
     queries.push(query);
+    if (queries.length === 4) return {
+      actor_project_id: "proj-1", items: [makeJob(222)], next_cursor: null, has_more: false,
+    };
     return query?.after
-      ? { items: [makeJob(201)], next_cursor: null, has_more: false }
-      : { items: await jobsPending.promise, next_cursor: "older", has_more: true };
+      ? { actor_project_id: null, items: [makeJob(201)], next_cursor: null, has_more: false }
+      : { actor_project_id: null, items: await jobsPending.promise, next_cursor: "older", has_more: true };
   });
 
   await act(async () => {
@@ -153,6 +156,14 @@ test("#1944 JobsPage 首屏立即渲染筛选结构，50 条数据分批展示�
     "上一页保留已经浏览过的历史候选项");
   await act(async () => canvasSelector.click());
   assert.equal(queries.length, 3, "补充筛选候选不额外加载历史页");
+
+  // Same account and unchanged filters, successful response with a narrower project scope.
+  await act(async () => pageButton("下一页").click());
+  await act(async () => canvasSelector.click());
+  const options = [...document.querySelectorAll('[role="option"]')].map(el => el.textContent).join(" ");
+  assert.match(options, /任务 222/);
+  assert.doesNotMatch(options, /任务 201|任务 50/);
+  await act(async () => canvasSelector.click());
 
   // 403 fail-closed 立即清空列表并提示无权
   await act(async () => {

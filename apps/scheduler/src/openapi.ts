@@ -2223,7 +2223,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/jobs",
     summary: "Job 列表",
-    description: "返回 Job 基础列（含 parent_job_id 用于关联 Hub 轮次与派生子运行），并按冻结快照投影 agent_cli、model、upstream_model、role_name、credential_provider、role_config_version 与 runtime_image_key。waiting_human 项包含与详情同源的 Scheduler execution_state，区分人工决定、配置/授权等待和未知效果对账；该建议不是恢复授权。分页不变，其他状态不额外读取恢复投影。",
+    description: "返回 Job 基础列（含 parent_job_id 用于关联 Hub 轮次与派生子运行），并按冻结快照投影 agent_cli、model、upstream_model、role_name、credential_provider、role_config_version 与 runtime_image_key。waiting_human 项包含与详情同源的 Scheduler execution_state，区分人工决定、配置/授权等待和未知效果对账；该建议不是恢复授权。分页返回 actor_project_id（本次授权限定的项目 ID，null 表示未限定项目），供界面刷新筛选候选。其他状态不额外读取恢复投影。",
     scope: "tasks:read",
     tags: ["Jobs"],
     query: {

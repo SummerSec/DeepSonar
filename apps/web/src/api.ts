@@ -3258,7 +3258,7 @@ export const api = {
     );
   },
   jobsPage: (opts?: { project_id?: string; project_ids?: string; canvas_id?: string; canvas_ids?: string; status?: string; type?: string; agent_cli?: string; model?: string; after?: string | null; limit?: number }, signal?: AbortSignal) =>
-    get<PageEnvelope<JobSummary>>(`/jobs${qs({ ...opts, limit: opts?.limit ? String(opts.limit) : undefined })}`, signal),
+    get<PageEnvelope<JobSummary> & { actor_project_id?: string | null }>(`/jobs${qs({ ...opts, limit: opts?.limit ? String(opts.limit) : undefined })}`, signal),
   jobs: async (opts?: { project_id?: string; canvas_id?: string; status?: string }, signal?: AbortSignal) =>
     unwrapPage(await get<JobSummary[] | PageEnvelope<JobSummary>>(`/jobs${qs({ project_id: opts?.project_id, canvas_id: opts?.canvas_id, status: opts?.status })}`, signal), "/jobs"),
   findingsPage: (opts?: FindingQueryFilters & {

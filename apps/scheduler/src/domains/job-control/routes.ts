@@ -396,7 +396,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     if (!paginated) return items;
     const last = pageRows.at(-1);
     const hasMore = rows.length > limit;
-    return page(items, {
+    const result = page(items, {
       after,
       nextCursor: hasMore && last
         ? encodeCursor({ kind: "jobs", id: String(last.id), created_at: String(last.cursor_created_at) })
@@ -405,6 +405,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       live: false,
       query_plane: "current",
     });
+    return { ...result, actor_project_id: req.actor?.projectId ?? null };
   });
 
   const DISPOSITIONS = FINDING_DISPOSITIONS;
