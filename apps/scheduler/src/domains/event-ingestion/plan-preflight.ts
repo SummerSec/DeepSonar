@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { projectKnowledgeCatalogRows } from "../project-knowledge/catalog-snapshot.js";
+import { extractCanvasExplicitSharedAssetInputs } from "../shared-assets/job-selection.js";
 import type { EventIngestionDatabase, EventIngestionTransaction } from "./application.js";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
@@ -28,10 +30,7 @@ export interface PlanPreflightStamp {
   canvasStatus: string;
   ownerStatus: string;
   ownerSnapshotSha256: string;
-  projectUpdatedAt: string;
-  rolesWatermark: string;
-  trustedImagesWatermark: string;
-  credentialsWatermark: string;
+  configWatermark: string;
 }
 
 export interface PreflightedPlan<TPrepared = unknown> {
@@ -48,22 +47,6 @@ export interface PreflightedPlan<TPrepared = unknown> {
   preparedByTaskId: Map<string, TPrepared>;
 }
 
-interface ConfigWatermarks {
-  projectUpdatedAt: string;
-  rolesWatermark: string;
-  trustedImagesWatermark: string;
-  credentialsWatermark: string;
-  trustedSelectedCount: number;
-}
-
-interface WatermarkRow {
-  project_updated_at: string | null;
-  roles_watermark: string | null;
-  trusted_images_watermark: string | null;
-  credentials_watermark: string | null;
-  trusted_selected_count: number | null;
-}
-
 export function normalizeRuntimeImageVersionIds(ids: readonly (string | null | undefined)[]): string[] {
   const unique = new Set<string>();
   for (const id of ids) {
@@ -73,74 +56,86 @@ export function normalizeRuntimeImageVersionIds(ids: readonly (string | null | u
 }
 
 /**
- * Single lock-free aggregate read covering every config table that affects
- * Plan v2 Worker snapshot resolution. Includes column hashes so in-place
- * updates without bumping `updated_at` (e.g. `role_configs.runtime_knobs_json`
- * or `credentials` lacking `updated_at`) still invalidate the stamp.
+ * 前后各读一次，按主键排序后在库内汇总。大目录只取 PostgreSQL 行版本：
+ * 同一请求内，原地更新也会产生新的 (xmin, ctid)，不依赖业务时间戳或版本自增。
+ * 调度游标、心跳等高频字段不参与准入，热表只比较实际投影。
  */
 async function readConfigWatermarks(
   db: EventIngestionDatabase | EventIngestionTransaction,
-  projectId: string,
+  { projectId, canvasId, planJobId }: Pick<PreflightedPlan, "projectId" | "canvasId" | "planJobId">,
+  target: unknown,
   runtimeImageVersionIds: readonly string[],
-): Promise<ConfigWatermarks | null> {
-  const hasSelected = runtimeImageVersionIds.length > 0;
-  const [row] = await db<WatermarkRow[]>`
-    SELECT
-      (SELECT to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
-         FROM projects WHERE id = ${projectId}::uuid) AS project_updated_at,
-      (SELECT count(*)::text || ':' || md5(COALESCE(string_agg(
-         id::text || ':' || name || ':' || kind || ':' || COALESCE(project_id::text, '') || ':' ||
-         to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
-         '|' ORDER BY id), ''))
-         FROM agent_roles) || '/' ||
-      (SELECT count(*)::text || ':' || md5(COALESCE(string_agg(
-         id::text || ':' || role_id::text || ':' || COALESCE(project_id::text, '') || ':' || version::text || ':' ||
-         to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') || ':' ||
-         md5(COALESCE(agent_cli, '') || ':' || COALESCE(model, '') || ':' || COALESCE(runtime_image_key, '') || ':' ||
-           runtime_knobs_json::text || ':' || platform_tools_json::text || ':' || sandbox_limits_json::text || ':' ||
-           env_vars_json::text || ':' || skills_json::text || ':' || mcps_json::text || ':' ||
-           commands_json::text || ':' || modules_json::text || ':' || subagents_json::text || ':' ||
-           COALESCE(instructions_mode, '') || ':' || COALESCE(instructions_markdown, '')),
-         '|' ORDER BY id), ''))
-         FROM role_configs
-         WHERE project_id IS NULL OR project_id = ${projectId}::uuid) AS roles_watermark,
-      (SELECT count(*)::text || ':' ||
-         COALESCE(to_char(max(promoted_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), '') || ':' ||
-         md5(COALESCE(string_agg(
-           id::text || ':' || trust_status || ':' || COALESCE(digest, '') || ':' ||
-           to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
-           '|' ORDER BY id), ''))
-         FROM runtime_image_versions
-         WHERE trust_status = 'trusted') AS trusted_images_watermark,
-      (SELECT count(*)::text || ':' || COALESCE(sum(key_version)::text, '0') || ':' ||
-         md5(COALESCE(string_agg(
-           id::text || ':' || status || ':' || key_version::text || ':' || COALESCE(project_id::text, '') || ':' ||
-           provider || ':' || COALESCE(agent_cli, '') || ':' || settings_config_json::text || ':' ||
-           model_catalog_json::text || ':' || public_metadata_json::text,
-           '|' ORDER BY id), ''))
-         FROM credentials
-         WHERE status = 'active' AND (project_id IS NULL OR project_id = ${projectId}::uuid)) AS credentials_watermark,
-      CASE WHEN ${hasSelected}
-        THEN (SELECT count(*)::int FROM runtime_image_versions
-                WHERE id = ANY(${runtimeImageVersionIds}::uuid[]) AND trust_status = 'trusted')
-        ELSE 0
-      END AS trusted_selected_count`;
-  if (
-    !row
-    || row.project_updated_at === null
-    || row.roles_watermark === null
-    || row.trusted_images_watermark === null
-    || row.credentials_watermark === null
-  ) {
-    return null;
-  }
-  return {
-    projectUpdatedAt: row.project_updated_at,
-    rolesWatermark: row.roles_watermark,
-    trustedImagesWatermark: row.trusted_images_watermark,
-    credentialsWatermark: row.credentials_watermark,
-    trustedSelectedCount: Number(row.trusted_selected_count ?? 0),
-  };
+) {
+  const inputs = extractCanvasExplicitSharedAssetInputs(target).map((input) => input.version_id);
+  const [row] = await db<{ config_watermark: string; trusted_selected_count: number }[]>`
+    WITH providers AS (
+      SELECT id, name, provider, project_id, key_version, agent_cli, settings_config_json, public_metadata_json,
+             meta_json, model_catalog_json, model_catalog_fetched_at, health_status, health_error_category
+      FROM credentials
+      WHERE kind = 'llm_provider' AND status = 'active' AND (project_id IS NULL OR project_id = ${projectId})
+    ), asset_policy AS (
+      SELECT platform_enabled FROM shared_asset_project_policies WHERE project_id = ${projectId}
+    ), owner_trigger AS (
+      SELECT payload_json->'trigger' AS trigger FROM jobs WHERE id = ${planJobId}
+    )
+    SELECT encode(sha256(convert_to(ROW(
+      p.updated_at, p.config_json, g.rules_json, g.runtime_registry_channel,
+      (SELECT trigger FROM owner_trigger),
+      (SELECT (id, after_json) FROM audit_logs
+        WHERE actor_type = 'system' AND actor_id = 'target-authorization' AND action = 'task.target_authorization'
+          AND project_id = p.id AND resource_type = 'canvas' AND resource_id = ${canvasId}
+        ORDER BY id DESC LIMIT 1),
+      ARRAY(SELECT (id, xmin, ctid) FROM agent_roles WHERE project_id IS NULL OR project_id = p.id ORDER BY id),
+      ARRAY(SELECT (id, xmin, ctid) FROM role_configs WHERE project_id IS NULL OR project_id = p.id ORDER BY id),
+      ARRAY(SELECT (f.id, f.role_config_id, f.path, f.content_sha256, sha256(convert_to(f.content, 'UTF8')))
+        FROM role_config_files f JOIN role_configs c ON c.id = f.role_config_id
+        WHERE c.project_id IS NULL OR c.project_id = p.id ORDER BY f.id),
+      ARRAY(SELECT (id, xmin, ctid, image_key, name, description, source_kind, official, enabled, project_opt_in, visible_project_ids)
+        FROM runtime_images ORDER BY id),
+      ARRAY(SELECT (runtime_image_id, xmin, ctid, enabled) FROM project_runtime_images WHERE project_id = p.id ORDER BY runtime_image_id),
+      ARRAY(SELECT (id, xmin, ctid) FROM runtime_image_versions WHERE trust_status = 'trusted' ORDER BY id),
+      ARRAY(SELECT (id, xmin, ctid, version_id, channel, image_ref, resolved_ref, digest) FROM runtime_image_version_refs ORDER BY id),
+      ARRAY(SELECT (id, runtime_image_version_id, finished_at) FROM runtime_image_scans WHERE status = 'succeeded' ORDER BY id),
+      ARRAY(SELECT (id, xmin, ctid) FROM skill_sources ORDER BY id),
+      ARRAY(SELECT (skill_source_id, xmin, ctid, enabled, revocation_epoch) FROM project_skill_sources WHERE project_id = p.id ORDER BY skill_source_id),
+      ARRAY(SELECT c FROM providers c ORDER BY id),
+      CASE WHEN EXISTS (SELECT 1 FROM providers) THEN ARRAY(
+        SELECT (id, agent_snapshot_json->>'credential_id', agent_snapshot_json->>'credential_provider',
+                agent_snapshot_json->>'upstream_model', agent_snapshot_json->>'model')
+        FROM jobs WHERE status IN ('claimed','provisioning','running')
+          AND (agent_snapshot_json->>'credential_id' IN (SELECT id::text FROM providers)
+            OR agent_snapshot_json->>'credential_provider' IN (SELECT provider FROM providers)) ORDER BY id)
+      END,
+      CASE WHEN (SELECT count(*) FROM providers) > 1 THEN ARRAY(
+        SELECT (agent_snapshot_json->>'credential_id', count(*),
+                count(*) FILTER (WHERE status IN ('pending','claimed','provisioning','running','waiting_human')))
+        FROM jobs WHERE project_id = p.id AND agent_snapshot_json->>'credential_id' IN (SELECT id::text FROM providers)
+        GROUP BY agent_snapshot_json->>'credential_id' ORDER BY agent_snapshot_json->>'credential_id')
+      END,
+      ARRAY(SELECT (f.id, f.node_id, f.job_id, f.severity, f.location, j.canvas_id, j.project_id)
+        FROM findings f LEFT JOIN jobs j ON j.id = f.job_id
+        WHERE f.project_id = p.id AND (j.canvas_id = ${canvasId}
+          OR f.id::text = (SELECT trigger->>'finding_id' FROM owner_trigger)
+          OR f.id::text IN (SELECT lower(body_json->>'finding_id') FROM canvas_nodes
+            WHERE canvas_id = ${canvasId} AND node_type = 'finding'))
+        ORDER BY f.id),
+      (SELECT platform_enabled FROM asset_policy),
+      ARRAY(SELECT (a.id, a.xmin, a.ctid, v.id, v.xmin, v.ctid, c.xmin, c.ctid, heat.uses, heat.last_used)
+        FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id = a.id
+          AND (v.version = a.current_version OR v.id = ANY(${inputs}::uuid[]))
+        LEFT JOIN shared_asset_version_classifications c ON c.version_id = v.id
+        LEFT JOIN LATERAL (
+          SELECT count(*) AS uses, max(u.created_at) AS last_used FROM shared_asset_usages u
+          WHERE u.asset_id = a.id AND u.kind IN ('delivered','cited') AND u.result = 'ok'
+        ) heat ON true
+        WHERE a.status = 'active' AND (a.project_id = p.id OR (a.scope_type = 'platform' AND (SELECT platform_enabled FROM asset_policy)))
+        ORDER BY a.id, v.id),
+      ARRAY(SELECT k FROM (${projectKnowledgeCatalogRows(db, projectId)}) k ORDER BY item_id, version_id, grant_id)
+    )::text, 'UTF8')), 'hex') AS config_watermark,
+    (SELECT count(*)::int FROM runtime_image_versions
+      WHERE id = ANY(${runtimeImageVersionIds}::uuid[]) AND trust_status = 'trusted') AS trusted_selected_count
+    FROM projects p CROSS JOIN global_settings g WHERE p.id = ${projectId} AND g.id = 'global'`;
+  return row;
 }
 
 /**
@@ -164,18 +159,15 @@ export async function capturePlanPreflightStamp(
     WHERE id = ${params.planJobId} AND project_id = ${params.projectId} AND canvas_id = ${params.canvasId}
       AND type = 'hub_reason' AND agent_snapshot_json->>'role_kind' = 'hub'`;
   if (!canvas || !owner) return null;
-  const watermarks = await readConfigWatermarks(db, params.projectId, []);
-  if (!watermarks) return null;
+  const watermarks = await readConfigWatermarks(db, params, canvas.target_json, []);
+  if (!watermarks?.config_watermark) return null;
   return {
     canvasTargetSha256: sha256CanonicalJson(canvas.target_json),
     canvasChangeRevision: String(canvas.change_revision),
     canvasStatus: String(canvas.status),
     ownerStatus: String(owner.status),
     ownerSnapshotSha256: sha256CanonicalJson(owner.agent_snapshot_json),
-    projectUpdatedAt: watermarks.projectUpdatedAt,
-    rolesWatermark: watermarks.rolesWatermark,
-    trustedImagesWatermark: watermarks.trustedImagesWatermark,
-    credentialsWatermark: watermarks.credentialsWatermark,
+    configWatermark: watermarks.config_watermark,
   };
 }
 
@@ -233,17 +225,10 @@ export async function isPreflightedPlanFresh(
   ) {
     return false;
   }
-  const watermarks = await readConfigWatermarks(tx, current.projectId, preflighted.runtimeImageVersionIds);
+  const watermarks = await readConfigWatermarks(tx, current, current.canvas.target_json, preflighted.runtimeImageVersionIds);
   if (!watermarks) return false;
-  if (
-    watermarks.projectUpdatedAt !== stamp.projectUpdatedAt
-    || watermarks.rolesWatermark !== stamp.rolesWatermark
-    || watermarks.trustedImagesWatermark !== stamp.trustedImagesWatermark
-    || watermarks.credentialsWatermark !== stamp.credentialsWatermark
-  ) {
-    return false;
-  }
-  return watermarks.trustedSelectedCount === preflighted.runtimeImageVersionIds.length;
+  return watermarks.config_watermark === stamp.configWatermark
+    && watermarks.trusted_selected_count === preflighted.runtimeImageVersionIds.length;
 }
 
 export async function runPlanPreflight<TPrepared>(
