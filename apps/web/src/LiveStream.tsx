@@ -394,6 +394,8 @@ function StreamSession({
 
   const [blocks, setBlocks] = useState<StreamBlock[]>([]);
   const [denied, setDenied] = useState(false);
+  // 父层可能仍持有上个身份的数据。WS 建连早于服务端项目校验，等首个快照或归档读成功。
+  const [streamVerified, setStreamVerified] = useState(false);
   const [connected, setConnected] = useState(false);
   const [runEnded, setRunEnded] = useState(false);
   const [hasMore, setHasMore] = useState(false);
@@ -414,6 +416,7 @@ function StreamSession({
     let retry = 0;
     let cursor: string | null = null;
     const seen = new Set<string>();
+    setStreamVerified(false);
     setBlocks([]);
     setConnected(false);
     setRunEnded(false);
@@ -458,6 +461,7 @@ function StreamSession({
         const last = await api.jobStreamPage(jobId, { after: cursor, limit: 50 });
         if (!alive) return;
         appendPage(last);
+        setStreamVerified(true);
         lastNotice = describeProcessStreamPage(last);
         if (!last.has_more || !last.next_cursor || last.next_cursor === previousCursor) break;
       }
@@ -478,6 +482,7 @@ function StreamSession({
         });
         if (!alive) return;
         appendPage(backfill);
+        if (backfill.live === false) setStreamVerified(true);
         // Non-owner / missing local evidence: do not open WS just to receive 4415.
         if (backfill.visibility === "unavailable") {
           setConnected(false);
@@ -538,10 +543,13 @@ function StreamSession({
           try {
             const payload = JSON.parse(String(ev.data)) as StreamPage | StreamItem;
             if (Array.isArray((payload as StreamPage).items)) {
+              setStreamVerified(true);
               appendPage(payload as StreamPage);
               return;
             }
             const item = payload as StreamItem;
+            if (!Number.isFinite(item.seq)) return;
+            setStreamVerified(true);
             const key = `${item.attempt_id ?? "legacy"}:${item.seq}`;
             if (!seen.has(key)) {
               seen.add(key);
@@ -596,8 +604,8 @@ function StreamSession({
         hasMore={hasMore}
         agentLabel={agentLabel}
         modelLabel={modelLabel}
-        dispatchedPrompt={dispatchedPrompt}
-        humanMessages={humanMessages}
+        dispatchedPrompt={streamVerified && !waitingForStart ? dispatchedPrompt : null}
+        humanMessages={streamVerified && !waitingForStart ? humanMessages : undefined}
         composer={composer}
         pendingStatusLabel={waitingForStart ? startingNotice : null}
         emptyHint={startingNotice ?? "等待 agent 事件…（实时流与归档会自动补齐）"}
