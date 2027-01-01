@@ -750,7 +750,7 @@ Plan 可选显式关联目标评审已接线：plan_binding.goal_review 记录�
 
 - **规范要求**：平台按镜像版本冻结的 `tools_json` 清单提供宿主机白名单单工具直接调用观测（仅存规范工具名、计数、Job/Attempt/项目归属与采集状态，严禁保存原始命令、参数或环境变量），五态区分 `observed_used`、`no_direct_usage_observed`、`partial_no_usage_observed`、`uncollected`、`no_runs`（后两态统计值返回 `null`，不得以 `0` 替代未知）；统一观测接入决策与约束见 [ADR-0035](adr/0035-runtime-image-tool-aspect-observability.md) 与[工程规范 §3.3](11-engineering-specs.md#33-运行时与镜像)；Agent 可经非阻塞 Control API `submit_runtime_tool_request` 提报新工具需求，按 `(target_image_key, normalized_tool_key)` 自动归并，Agent 认同按 `(request_id, job_id)` 去重，人类认同按 `(request_id, actor_id)` 去重；任何反馈数量或审议状态均不得自动安装、删除或修改镜像、授权、角色配置或运行中任务；项目级主体严格隔离跨项目私有理由、`job_id` 与 `project_id`。
 - **决策来源**：镜像工具清单与实际使用需要可核验观测，同时防止原始命令泄密、刷票和自动化扩权修改供应链。
-- **实现状态**：as-built（#1957，schema 112）；已在 `/images` 页面新增「工具观测」与「工具需求」两个独立标签页，Control API 写入复用 `RepairFeedback` 同会话闭环。
+- **实现状态**：as-built（#1957，schema 112）。周期刷新只保存已确认的调用计数，运行结束时才在事务中登记完整覆盖。清单读取失败可重试，预热缓冲溢出或最终写入失败保留覆盖缺口（#2091）。已在 `/images` 页面新增「工具观测」与「工具需求」两个独立标签页，Control API 写入复用 `RepairFeedback` 同会话闭环。
 - **代码入口**：[schema](../../database/schema.sql)、[tool-usage-observer](../../apps/scheduler/src/domains/runtime-image/tool-usage-observer.ts)、[tool-observability](../../apps/scheduler/src/domains/runtime-image/tool-observability.ts)、[tool-requests](../../apps/scheduler/src/domains/runtime-image/tool-requests.ts)、[tool-governance-routes](../../apps/scheduler/src/domains/runtime-image/tool-governance-routes.ts)、[RuntimeImagesPage](../../apps/web/src/pages/RuntimeImagesPage.tsx)。
 - **验证证据**：`pnpm ci:unit:runtime-images`、`pnpm ci:unit:web-facts`、`pnpm ci:integration:runtime-image-promotions`。
 

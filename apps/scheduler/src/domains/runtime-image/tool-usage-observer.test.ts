@@ -8,6 +8,10 @@ import {
 } from "./tool-usage-observer.js";
 import { deriveObservationStatus } from "./tool-observability.js";
 
+function transactionDb<T extends object>(query: T) {
+  return Object.assign(query, { begin: (run: (tx: T) => Promise<void>) => run(query) }) as never;
+}
+
 test("whitelist only registers tools from frozen tools_json and safe aliases", () => {
   const whitelist = buildRuntimeImageToolWhitelist([
     { name: "ripgrep", version: "14.1.0", capabilities: [] },
@@ -57,7 +61,7 @@ test("observer flushes counts without persisting raw command text or secrets", a
   };
 
   const observer = createRuntimeImageToolUsageObserver({
-    db: fakeDb as never,
+    db: transactionDb(fakeDb),
     projectId: "00000000-0000-4000-8000-000000000001",
     jobId: "00000000-0000-4000-8000-000000000002",
     attemptId: "00000000-0000-4000-8000-000000000003",
@@ -90,7 +94,7 @@ test("observer records covered run row even when zero whitelisted commands occur
   };
 
   const observer = createRuntimeImageToolUsageObserver({
-    db: fakeDb as never,
+    db: transactionDb(fakeDb),
     projectId: "00000000-0000-4000-8000-000000000001",
     jobId: "00000000-0000-4000-8000-000000000002",
     attemptId: "00000000-0000-4000-8000-000000000003",
@@ -126,7 +130,7 @@ test("aspect automatically observes future custom image tools from frozen tools_
   };
 
   const aspect = createRuntimeImageToolUsageObserver({
-    db: fakeDb as never,
+    db: transactionDb(fakeDb),
     projectId: "00000000-0000-4000-8000-000000000011",
     jobId: "00000000-0000-4000-8000-000000000012",
     attemptId: "00000000-0000-4000-8000-000000000013",
@@ -158,4 +162,74 @@ test("aspect automatically observes future custom image tools from frozen tools_
         && q.values.includes(1),
     ),
   );
+});
+
+test("#2091 清单加载失败不登记零调用，恢复后只写一次缓冲计数", async () => {
+  let offline = true;
+  const writes: unknown[][] = [];
+  const db = transactionDb(async (parts: TemplateStringsArray, ...values: unknown[]) => {
+    if (parts.join("").includes("SELECT tools_json")) {
+      if (offline) throw new Error("synthetic lookup failure");
+      return [{ tools_json: [{ name: "jq", version: "1" }] }];
+    }
+    writes.push(values);
+    return [];
+  });
+  const observer = createRuntimeImageToolUsageObserver({
+    db, jobId: "j", attemptId: "a", projectId: "p", runtimeImageId: "i", runtimeImageVersionId: "v", imageKey: "base",
+  });
+  observer.observeStreamEvent("bash", { command: "jq" });
+  await observer.flush();
+  assert.equal(writes.length, 0);
+  offline = false;
+  await Promise.all([observer.flush(), observer.flush()]);
+  assert.equal(writes.filter(row => row.includes("jq")).length, 1);
+  assert.equal(writes[0]?.at(-1), 1);
+});
+
+test("#2091 预热队列超限保留已知调用，不登记完整覆盖", async () => {
+  const queries: string[] = [];
+  const db = transactionDb(async (parts: TemplateStringsArray) => {
+    const query = parts.join("");
+    queries.push(query);
+    return [{ tools_json: [{ name: "jq", version: "1" }] }];
+  });
+  const observer = createRuntimeImageToolUsageObserver({
+    db, jobId: "j", attemptId: "a", projectId: "p", runtimeImageId: "i", runtimeImageVersionId: "v", imageKey: "base",
+  });
+  for (let i = 0; i < 300; i++) observer.observeStreamEvent("bash", { command: "jq" });
+  await observer.flush();
+  assert.ok(queries.some(q => q.includes("INSERT INTO runtime_image_tool_usages")));
+  assert.ok(!queries.some(q => q.includes("INSERT INTO runtime_image_tool_usage_runs")));
+});
+
+test("#2091 周期写入只保留已知调用，收尾补齐并发到达的计数后才登记覆盖", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const writes: string[] = [];
+  let resume!: () => void;
+  const pending = new Promise<void>(resolve => { resume = resolve; });
+  const db = transactionDb(async (parts: TemplateStringsArray, ...values: unknown[]) => {
+    const query = parts.join("");
+    if (query.includes("SELECT tools_json")) return [{ tools_json: [{ name: "jq", version: "1" }] }];
+    if (query.includes("INSERT INTO runtime_image_tool_usages")) {
+      writes.push("tool:" + String(values.at(-1)));
+      await pending;
+    } else if (query.includes("INSERT INTO runtime_image_tool_usage_runs")) {
+      writes.push("run:" + String(values.at(-1)));
+    }
+    return [];
+  });
+  const observer = createRuntimeImageToolUsageObserver({
+    db, jobId: "j", attemptId: "a", projectId: "p", runtimeImageId: "i", runtimeImageVersionId: "v",
+    imageKey: "base", flushIntervalMs: 100,
+  });
+  observer.observeStreamEvent("bash", { command: "jq" });
+  t.mock.timers.tick(101);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(writes, ["tool:1"]);
+  observer.observeStreamEvent("bash", { command: "jq" });
+  const final = observer.flush();
+  resume();
+  await final;
+  assert.deepEqual(writes, ["tool:1", "tool:2", "run:2"]);
 });
