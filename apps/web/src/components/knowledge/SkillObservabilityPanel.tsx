@@ -698,7 +698,7 @@ export function SkillObservabilityPanel({
                   </div>
                 </div>
 
-                {!detailsAlreadyLoaded && detailsLoading && (
+                {!detailsReady && !detailsError && (
                   <div className="so-state" role="status">正在加载平台接口明细…</div>
                 )}
 
