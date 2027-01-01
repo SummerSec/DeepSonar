@@ -151,3 +151,30 @@ test("materializeDeclaredComponents only allows frozen pack members", () => {
   if (install.ok) throw new Error("expected fail");
   assert.equal(install.reason, "runtime_install_forbidden");
 });
+
+test("#2071 Hub 目录限定项目镜像、CLI、网络与版本，执行前复核完整物化包", async () => {
+  const { availablePiExtensions, validateRuntimeComponents } = await import("./runtime.js");
+  const { freezePiExtensions, materializeFrozenPiExtensions } = await import("../../pi-extensions.js");
+  const image = { image_key: "deepsonar-audit", compatible_agent_clis: ["pi"], readiness: "ready", image_version: "1.0.0" };
+  const web = (network: boolean) => availablePiExtensions(true, [image], network).find(e => e.id === "pi-web-access")!;
+  assert.deepEqual(availablePiExtensions(false, [image], true), []);
+  assert.equal(web(false).available, false);
+  assert.deepEqual(web(true).available_image_keys, [image.image_key]);
+  assert.ok(!availablePiExtensions(true, [{ ...image, readiness: "error" }], true).some(e => e.available));
+  const ids = [web(true).id];
+  const frozen = freezeMaterializationPackAtJobCreate({ piExtensionIds: ids, imageKey: image.image_key, agentCli: "pi" });
+  assert.ok(frozen.ok);
+  const input = { extensions: freezePiExtensions(ids, "pi", image.image_key), pack: frozen.pack,
+    imageKey: image.image_key, agentCli: "pi" as const, allowEgress: true };
+  const ready = validateRuntimeComponents(input);
+  const manual = frozen.pack.components[0]!.manuals_path!;
+  assert.match(manual, /^\/workspace\//);
+  assert.match(ready.manuals[manual]!, /pi-web-access/);
+  assert.equal(materializeFrozenPiExtensions(ready.extensions, true).injected[0]?.id, web(true).id);
+  const changed = structuredClone(frozen.pack);
+  changed.components[0]!.entry = "different";
+  for (const patch of [{ pack: changed }, { pack: undefined }, { extensions: [] }, { extensions: [{ id: "missing" }] },
+    { imageKey: "deepsonar-base" }, { allowEgress: false }, { agentCli: "dsh" as const }]) {
+    assert.throws(() => validateRuntimeComponents({ ...input, ...patch }), { code: COMPONENT_MATERIALIZATION_FAILED });
+  }
+});

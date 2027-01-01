@@ -298,3 +298,29 @@ test("全屏详情抽屉通过 Portal 挂到 document.body，元数据格不复�
   assert.doesNotMatch(metaBlock, /\btheme-drawer\b/, "metadata strip cells must not apply drawer drop shadow");
   assert.match(metaBlock, /bg-\[var\(--panel-raised\)\]/);
 });
+
+test("#2071 运行详情按组件包指纹显示准备状态，区分缺失、异常和空快照", async () => {
+  const { JobComponents } = await import("./components/JobComponents");
+  const schema = "deepsonar.extension-materialization/v1";
+  const pack = {
+    schema: "deepsonar.extension-materialization-pack/v1", image_key: "deepsonar-audit", agent_cli: "pi",
+    pack_fingerprint: "sha256:" + "a".repeat(64),
+    components: [{
+      schema, component_id: "pi.extension.pi-web-access", type: "pi_extension", source_kind: "image_preinstall",
+      source: "pi-web-access", version: "0.49.0", digest: "sha256:" + "b".repeat(64), allow_network: true,
+      entry: "dist/index.js", manuals_path: "/workspace/manual.md", image_key: "deepsonar-audit", agent_cli: "pi",
+    }],
+  };
+  const view = (value: unknown, hash: string) => renderToStaticMarkup(createElement(JobComponents, {
+    pack: value, evidence: { prepared_component_pack: hash },
+  }));
+  assert.match(view(null, ""), /缺少快照，无法核实/);
+  assert.match(view({ components: [] }, pack.pack_fingerprint), /快照格式异常，无法核实/);
+  assert.match(view({ ...pack, components: [] }, ""), /没有配置扩展/);
+  assert.match(view(pack, "unrelated"), /尚无准备记录/);
+  const html = view(pack, pack.pack_fingerprint);
+  assert.match(html, /已准备加载文件/);
+  assert.match(html, /pi-web-access/);
+  assert.match(html, /需要出网/);
+  assert.match(html, /sha256:bbb/);
+});

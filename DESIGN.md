@@ -153,6 +153,7 @@ Project 1 ── * finding dedupe clusters
 ### 4.1.3 Agent Runtime Profile（#613）与 Pi 会话观测记忆（#815）
 
 - **Agent Runtime Profile（`deepsonar.agent-runtime-profile/v1`）**：定义于 [`packages/shared-types/src/agent-runtime-profile.ts`](packages/shared-types/src/agent-runtime-profile.ts)，作为只读无密钥 Job 快照部分统一投影 `provider_ref`、`model_ref`、`reasoning_effort`、`context_window_tokens`、`extensions`、`system_prompt_ref`、`env_refs`、`native_options`（仅 `claude_code` / `pi` / `dsh` 三命名空间）与 `profile_fingerprint`。不建第二 Gateway，不存凭据值或环境变量值；不支持配置在 snapshot 解析边界 fail closed。
+- **Pi 扩展（#2071）**：Hub 经 `list_available_agent_clis` 读取项目可用的扩展与兼容镜像。执行器按[冻结组件包](docs/EXTENSION_MATERIALIZATION.md)核对注册表、版本、手册指纹和网络要求，再准备加载文件。配置页区分冻结与准备记录。
 - **受治理 Pi 会话观测记忆（`pi-observational-memory`，#815）**：锁定 canonical npm 版本与受审 wrapper 指纹并进入镜像 fingerprint，校验镜像 OM 专属下限（[`pi-extensions.ts`](packages/shared-types/src/pi-extensions.ts)）。
   - 内核签发独立 workload 凭据；Gateway 区分主任务与 memory 归因、按显式总/主/后台限额记账，并在终态撤销全部 workload token。
   - 仅内核证实未启动且持久结算零用量/`never_started` 的 transient 错误允许可见降级（不退请求次数），协议、权限或未知效果硬失败。

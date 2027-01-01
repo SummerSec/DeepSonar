@@ -48,7 +48,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   list_available_agent_clis: {
     summary: "List Agent CLIs available to the current Hub Job",
-    description: "Return the project-enabled Agent CLI allowlist (pi / dsh) with soft-default markers. Hub may propose agent_cli from this catalog; omitting lets authorized provider/model candidates determine the CLI, with explicit project/global preferences used only to resolve cross-CLI ambiguity.",
+    description: "Return the project-enabled Agent CLI allowlist (pi / dsh) with soft-default markers and pi_extensions. Only propose available IDs for a listed available_image_keys entry. Hub may propose agent_cli from this catalog; omitting lets authorized provider/model candidates determine the CLI, with explicit project/global preferences used only to resolve cross-CLI ambiguity.",
     readOnly: true,
     eventType: null,
   },
