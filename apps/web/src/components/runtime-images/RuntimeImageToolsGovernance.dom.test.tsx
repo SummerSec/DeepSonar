@@ -339,6 +339,19 @@ test("#2090 响应缺少认同结果时拒绝报成功", async (t) => {
     request_id: id, support_job_count: 3, support_project_count: 2, human_support_count: 1,
   }));
   await assert.rejects(supportRuntimeImageToolRequest(id), ApiResponseFormatError);
+  const mounted = await mount(createElement(RuntimeImageToolRequestsPanel, {
+    canManage: true, canApprove: false, fetcher: async () => REQ_FIXTURE,
+  }));
+  try {
+    const button = [...mounted.container.querySelectorAll("button")].find((b) => b.textContent?.includes("+1 认同"));
+    assert.ok(button);
+    await act(async () => { button.click(); });
+    assert.match(mounted.container.querySelector('[role="alert"]')?.textContent ?? "", /异常响应结构/);
+    assert.doesNotMatch(mounted.container.textContent ?? "", /已认同/);
+    assert.equal(button.disabled, false);
+  } finally {
+    await mounted.unmount();
+  }
 });
 
 test("#2008 observability panel filters search/status locally and resets historical version when unchecked", async () => {
