@@ -6,6 +6,8 @@ import { UndoBar } from "./components/interactions/UndoBar";
 import { OpenUIHumanFormRenderer } from "./components/openui-human/OpenUIHumanFormRenderer";
 import type { HumanInterventionItem, HumanInterventionPrefs } from "./human-messages";
 import {
+  canIgnoreHumanIntervention,
+  type HumanMessageJobRef,
   countVisiblePendingHumanInterventions,
   humanInterventionKindLabel,
   humanInterventionSubjectKind,
@@ -16,6 +18,7 @@ import { HumanRequestDetails } from "./HumanRequestDetails";
 
 export function HumanInterventionBanner({
   items,
+  jobs = [],
   undisplayedPendingCount = 0,
   prefs,
   ignoreBusyId,
@@ -27,6 +30,7 @@ export function HumanInterventionBanner({
   onRetryDetail,
 }: {
   items: readonly HumanInterventionItem[];
+  jobs?: readonly HumanMessageJobRef[];
   undisplayedPendingCount?: number;
   prefs: HumanInterventionPrefs;
   ignoreBusyId?: string | null;
@@ -199,9 +203,10 @@ export function HumanInterventionBanner({
                       {canReply ? "回复" : "读取完整内容后回复"}
                     </ActionButton>
                   )}
-                  {item.pending && item.jobId && (
+                  {item.pending && canIgnoreHumanIntervention(item.node, jobs) && (
                     <ActionButton
                       variant="secondary"
+                      disabled={ignoreBusyId != null}
                       size="xs"
                       busy={ignoreBusyId === item.node.id}
                       busyLabel="忽略中…"

@@ -185,10 +185,11 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 ### FR-JOB-010 Claim、并发和 Lease
 
 - **规范要求**：Scheduler 必须在持久化 claim、全局/项目并发和 lease 约束内领取 Job；#1123 下 `maxGlobalJobs` 与 `maxJobsPerProject` 缺省且未配环境变量时为 null（不限），`maxConcurrentProvisioning` 缺省且未配环境变量时默认为 `2`（未落库覆盖的旧部署升级后同样按 `2` 生效；显式库值 `null` 或 `PROVISION_CONCURRENCY=unlimited` 覆盖为不限），显式数字保留，0 拒绝；项目 null 继承，0 暂停新领取。Lease 续期必须绑定有效 Job/Attempt，过期或迟到回调不得重新取得执行权。
+- **协议并发（#2076）**：全局调度策略按[模型协议清单](../../packages/shared-types/src/index.ts)展示各协议的活跃占用。管理员可单独调整、暂停或取消某个协议的限制，不影响其他协议和已领取的 Job。见[配额接口](09-interface-specs.md#不限配额接口1123)。
 - **决策来源**：多 Scheduler 副本、重试和迟到网络回调不能造成双执行或跨项目资源占用。
 - **实现状态**：as-built；claim 使用持久状态和锁，跨项目按持久服务序号公平轮转，项目内沿持久游标按优先级循环扫描，前页资格变化在回绕后重新核验；有界扫描位置跨 Scheduler 与重启推进，拒绝资格不消耗服务轮次（#1118）。Lease TTL 以[配置](../../apps/scheduler/src/config.ts)为准。
 - **代码入口**：[Dispatch 控制](../../apps/scheduler/src/task-execution-control.ts)、[Job lifecycle](../../apps/scheduler/src/domains/job-lifecycle/application.ts)、[全局设置](../../apps/scheduler/src/config.ts)。
-- **验证证据**：`pnpm ci:unit:dispatch-limits`、`pnpm ci:integration:dispatch-limits`；人工并发抢同一 Job 并核对最多一个 Attempt。
+- **验证证据**：`pnpm ci:unit:dispatch-limits`、`pnpm ci:integration:dispatch-limits`、`pnpm ci:unit:web-facts`；人工并发抢同一 Job 并核对最多一个 Attempt。
 
 ### FR-JOB-011 超时、取消和清理
 
@@ -273,11 +274,11 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-CTRL-001 API-only Control 与 RepairFeedback
 
-- **规范要求**：Agent 控制面必须 API-only，不得回退 MCP、普通文本或 CLI 控制文件；对 schema、权限、工具不允许和作用域失败的严格拒绝路径，必须返回版本化 `RepairFeedback`。报告引用错误只拒绝本次提案并给出字段、修正方法和重提要求。
+- **规范要求**：Agent 控制面必须 API-only，不得回退 MCP、普通文本或 CLI 控制文件；对请求体超限、schema、权限、工具不允许和作用域失败的严格拒绝路径，必须返回版本化 `RepairFeedback`。报告引用错误只拒绝本次提案并给出字段、修正方法和重提要求。
 - **决策来源**：控制面是 Agent 提案边界，结构化拒绝才能保持 Job scope、审计和修复闭环。
-- **实现状态**：部分达标（Phase 1）；部分 Control schema/语义 payload 拒绝路径已返回 RepairFeedback，但 Hub、Verify、Completion Gate 和完整 Proposal/Receipt/Settlement 尚未统一，不把覆盖缺口写成 as-built。
+- **实现状态**：部分达标（Phase 1）；[操作请求体超限](09-interface-specs.md#稳定错误和-repairfeedback)及部分 Control schema/语义 payload 拒绝路径已返回 RepairFeedback，但 Hub、Verify、Completion Gate 和完整 Proposal/Receipt/Settlement 尚未统一，不把覆盖缺口写成 as-built。
 - **代码入口**：[RepairFeedback 类型](../../packages/shared-types/src/repair-feedback.ts)、[平台修复构造](../../apps/scheduler/src/domains/platform-api/repair.ts)、[Control routes](../../apps/scheduler/src/domains/platform-api/routes.ts)。
-- **验证证据**：`pnpm ci:smoke:control-api`、`pnpm ci:integration:platform-api`、`pnpm ci:unit:capability-pack`；人工提交 MCP/文本回退应被拒绝。#1094 的 [HTTP bootstrap](../AGENT_CLI_RUNTIME_ADAPTERS.md#平台-operation-的-http-bootstrap1094)明确 operation 与原生工具的区别，系统/工作区/启动/完成门提示渲染回归接既有 `pnpm ci:unit:verify-eligibility` / `pnpm ci:unit:executor-real`；最终 SHA Actions 另验，不代替模型效果验证。
+- **验证证据**：`pnpm ci:smoke:control-api`、`pnpm ci:integration:platform-api`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:unit:capability-pack`；人工提交 MCP/文本回退应被拒绝。#1094 的 [HTTP bootstrap](../AGENT_CLI_RUNTIME_ADAPTERS.md#平台-operation-的-http-bootstrap1094)明确 operation 与原生工具的区别，系统/工作区/启动/完成门提示渲染回归接既有 `pnpm ci:unit:verify-eligibility` / `pnpm ci:unit:executor-real`；最终 SHA Actions 另验，不代替模型效果验证。
 
 ### FR-CTRL-002 RepairFeedback 失败分类
 
@@ -634,11 +635,13 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-VERIFY-005 Verify 终态与无进展收口
 
+#2098 允许调度器用一致的独立证据更正可撤销的验证元数据，不改变冻结证据或处置。自动升级按项目、类别和 UTC 日聚合，达到阈值后转为策略缺口，保留已有人工决定。详见[接口与审计](09-interface-specs.md#人工投递与验证升级2098)。
+
 议题 #1133 补齐人工 `needs_human → inconclusive` 决定，权限为 `findings:write`，对象修订/技术状态/最后轮次 CAS、持久 mutation 幂等、新终结轮次和请求身份审计同事务。活动执行、未决效果和开放轮次拒绝，业务 disposition 独立。行为回归接 `pnpm ci:integration:verify-eligibility` 和 `pnpm ci:unit:web-facts`。
 
 - **规范要求**：Verify 必须将通过、否定、冲突、证据不足、不可判定和需人工映射为明确终态/缺项；否定 evidence 只能在完整结构化证据和成功来源 Job 下进入 refuted，冲突进入 inconclusive，不得用 needs_human 混淆。
 - **决策来源**：终态决定 Hub、Report 和人工动作，错误映射会产生虚假确认或无限循环。
-- **实现状态**：as-built；无进展护栏与默认值见[配置](../../apps/scheduler/src/config.ts)中的 `DEEPSONAR_MAX_NO_PROGRESS_ROUNDS`。#1133 后，Verify 补证回弹另有独立刹车：有效项目规则 `maxNoProgressRounds=0` 时关闭，正值仍按独立 `VERIFY_NO_PROGRESS_LIMIT`（2）判断，连续回弹的缺失证据集合完全相同即收口 `needs_human`，结算 reason 落稳定码 `verify_no_progress`。项目 → 全局 → env 的规则解析复用现有入口；真实 SQL 回归及待验边界见[运行时规则](06-runtime-view.md#verify-补证无进展开关1133)。
+- **实现状态**：as-built；无进展护栏与默认值见[配置](../../apps/scheduler/src/config.ts)中的 `DEEPSONAR_MAX_NO_PROGRESS_ROUNDS`。#1133 后，Verify 补证回弹另有独立刹车：有效项目规则 `maxNoProgressRounds=0` 时关闭，正值仍按独立 `VERIFY_NO_PROGRESS_LIMIT`（2）判断，连续回弹的缺失证据集合完全相同时进入升级判定，未达项目分类阈值按 `verify_no_progress` 收口为 `needs_human`，达到阈值则转为策略缺口。项目 → 全局 → env 的规则解析复用现有入口；真实 SQL 回归及待验边界见[运行时规则](06-runtime-view.md#verify-补证无进展开关1133)。
 - **代码入口**：[Fact-first follow-up](../../apps/scheduler/src/verify-fact-gate.ts)、[Finding state matrix](../../apps/scheduler/src/finding-state-matrix.ts)、[Verify terminal](../../apps/scheduler/src/verify-terminal.ts)。
 - **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:convergence-recovery`。
 
@@ -749,7 +752,7 @@ Plan 可选显式关联目标评审已接线：plan_binding.goal_review 记录�
 
 - **规范要求**：平台按镜像版本冻结的 `tools_json` 清单提供宿主机白名单单工具直接调用观测（仅存规范工具名、计数、Job/Attempt/项目归属与采集状态，严禁保存原始命令、参数或环境变量），五态区分 `observed_used`、`no_direct_usage_observed`、`partial_no_usage_observed`、`uncollected`、`no_runs`（后两态统计值返回 `null`，不得以 `0` 替代未知）；统一观测接入决策与约束见 [ADR-0035](adr/0035-runtime-image-tool-aspect-observability.md) 与[工程规范 §3.3](11-engineering-specs.md#33-运行时与镜像)；Agent 可经非阻塞 Control API `submit_runtime_tool_request` 提报新工具需求，按 `(target_image_key, normalized_tool_key)` 自动归并，Agent 认同按 `(request_id, job_id)` 去重，人类认同按 `(request_id, actor_id)` 去重；任何反馈数量或审议状态均不得自动安装、删除或修改镜像、授权、角色配置或运行中任务；项目级主体严格隔离跨项目私有理由、`job_id` 与 `project_id`。
 - **决策来源**：镜像工具清单与实际使用需要可核验观测，同时防止原始命令泄密、刷票和自动化扩权修改供应链。
-- **实现状态**：as-built（#1957，schema 112）；已在 `/images` 页面新增「工具观测」与「工具需求」两个独立标签页，Control API 写入复用 `RepairFeedback` 同会话闭环。
+- **实现状态**：as-built（#1957，schema 112）。周期刷新只保存已确认的调用计数，运行结束时才在事务中登记完整覆盖。清单读取失败可重试，预热缓冲溢出或最终写入失败保留覆盖缺口（#2091）。已在 `/images` 页面新增「工具观测」与「工具需求」两个独立标签页，Control API 写入复用 `RepairFeedback` 同会话闭环。
 - **代码入口**：[schema](../../database/schema.sql)、[tool-usage-observer](../../apps/scheduler/src/domains/runtime-image/tool-usage-observer.ts)、[tool-observability](../../apps/scheduler/src/domains/runtime-image/tool-observability.ts)、[tool-requests](../../apps/scheduler/src/domains/runtime-image/tool-requests.ts)、[tool-governance-routes](../../apps/scheduler/src/domains/runtime-image/tool-governance-routes.ts)、[RuntimeImagesPage](../../apps/web/src/pages/RuntimeImagesPage.tsx)。
 - **验证证据**：`pnpm ci:unit:runtime-images`、`pnpm ci:unit:web-facts`、`pnpm ci:integration:runtime-image-promotions`。
 
@@ -869,7 +872,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：项目内按任务创建、报告生成、风险首次发现时间查询。三个列表都提供今天、近 7 天、近一个月和自定义起止日期。更改范围时重置该列表分页，保留其他条件，结果和汇总使用同一范围。
 - **决策来源**：#1747 项目周报需要核对一段时间内的新增记录，后续修改不能把旧记录算入新增。
-- **实现状态**：as-built。默认全部时间，浏览器按本地日历展开日期，服务端在分页或选择报告版本之前筛选。
+- **实现状态**：as-built。默认全部时间，浏览器按本地日历展开日期，服务端在分页或选择报告版本之前筛选。项目与全局发现共用首次发现日期条件。任务、报告和发现的日期空态支持只清除时间筛选，切换报告日期保留搜索词（#2096）。
 - **代码入口**：[日期控件](../../apps/web/src/components/ProjectDateFilter.tsx)、[查询边界](../../apps/scheduler/src/list-time-range.ts)、[接口口径](09-interface-specs.md#项目列表日期筛选1747)。
 - **验证证据**：`pnpm ci:unit:web-facts`、`pnpm ci:unit:web-report-download`、`pnpm ci:unit:report-download-openapi`、`pnpm ci:integration:canvas-lifecycle`、`pnpm ci:integration:finding-protocol`、`pnpm ci:integration:report-download`。
 

@@ -646,6 +646,14 @@ export async function rebuildSchemaToLatest(
   if (plan.alreadyCurrent && !options.force) {
     return { plan, applied: false, dumpPath: null, copiedTables: [], warnings: ["schema already at the current version"] };
   }
+  // #2101 旧库仅限制同一画布内唯一。冲突需要人工核对，禁止先移动源表再尝试复制。
+  const clusters = plan.tables.find(t => t.table === "finding_dedupe_clusters" && t.action === "copy");
+  if (targetVersion >= 125 && clusters?.copied.includes("project_id") && clusters.copied.includes("canonical_finding_id")) {
+    const [duplicate] = await db<{ present: number }>`
+      SELECT 1 AS present FROM public.finding_dedupe_clusters
+      GROUP BY project_id, canonical_finding_id HAVING count(*) > 1 LIMIT 1`;
+    if (duplicate) throw new Error("finding_cluster_review_required: 同一项目的主记录对应多个去重簇，请先核对成员归属再重建");
+  }
   if (mode === "plan") {
     return { plan, applied: false, dumpPath: null, copiedTables: [], warnings };
   }

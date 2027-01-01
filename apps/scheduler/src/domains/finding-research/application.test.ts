@@ -46,7 +46,7 @@ test("dedupe stays project-scoped so the same finding merges across canvases (#1
   assert.doesNotMatch(application, /WHERE j\.canvas_id/, "去重不得再把画布当成作用域");
   assert.match(application, /WHERE f\.project_id = \$\{projectId\}/);
   assert.match(application, /FROM finding_research\s+WHERE project_id = \$\{input\.projectId\}/);
-  assert.match(application, /WHERE project_id = \$\{input\.projectId\} AND canonical_finding_id = \$\{assignment\.canonicalFindingId\}[\s\S]{0,80}LIMIT 1/);
+  assert.match(application, /ON CONFLICT \(project_id, canonical_finding_id\) DO UPDATE SET updated_at = now\(\)\s+RETURNING id/);
 });
 
 test("project recluster and pre-emit lookup never mutate findings and enforce project scope (#1725)", () => {
@@ -83,8 +83,8 @@ function createFakeResearchTx(state: {
       if (sql.includes("SELECT 1 AS present FROM findings")) {
         return Promise.resolve(state.unclustered.length > 0 || state.canonicalFindings.length > 0 ? [{ present: 1 }] : []);
       }
-      if (sql.includes("SELECT id FROM finding_dedupe_clusters")) {
-        return Promise.resolve([]);
+      if (sql.includes("INSERT INTO finding_dedupe_clusters")) {
+        return Promise.resolve([{ id: "test-cluster" }]);
       }
       return Promise.resolve([]);
     },
@@ -145,7 +145,7 @@ test("同步 emit_finding dedupe 路径仅加载 canonical 与未聚类行，且
     "未新增 canonical 时不得重写其他 canonical 的 priority_score",
   );
   assert.equal(
-    queries.filter((q) => q.sql.includes("SELECT id FROM finding_dedupe_clusters")).length,
+    queries.filter((q) => q.sql.includes("INSERT INTO finding_dedupe_clusters")).length,
     0,
     "已有 canonical 的 clusterId 应直接命中内存映射，避免 N+1 查表",
   );

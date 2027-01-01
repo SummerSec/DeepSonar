@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { SkillBundleEditor } from "./SkillBundleEditor";
 import { SearchableSelect } from "../../SearchableSelect";
 import type { EditDraft } from "../../pages/useProjectKnowledgeMaintenance";
 
@@ -12,6 +14,7 @@ export interface KnowledgeCreateFormProps {
   boundProjectName?: string | null;
   showProjectPicker: boolean;
   createProjectId: string;
+  onSkillSaved: (itemId: string) => void;
   projectOptions: ReadonlyArray<{ value: string; label: string; hint?: string }>;
   onChangeCreateProject: (value: string) => void;
   draftTitle: string;
@@ -33,6 +36,7 @@ export function KnowledgeCreateForm({
   boundProjectName,
   showProjectPicker,
   createProjectId,
+  onSkillSaved,
   projectOptions,
   onChangeCreateProject,
   draftTitle,
@@ -48,13 +52,15 @@ export function KnowledgeCreateForm({
   onSubmit,
   onCancel,
 }: KnowledgeCreateFormProps) {
+  const [skill, setSkill] = useState(false);
   const bytes = utf8Bytes(draftContent);
   const overLimit = bytes > CONTENT_BYTE_LIMIT;
 
   return (
     <section aria-label="新建知识表单" className="ds-surface shrink-0">
       <div className="ds-surface-head">
-        <h3 className="ds-surface-title">新建记忆条目</h3>
+        <h3 className="ds-surface-title">{skill ? "新建 Skill" : "新建记忆条目"}</h3>
+        <button type="button" className="kb-btn" disabled={busy} onClick={() => setSkill(!skill)}>{skill ? "改为记忆" : "改为 Skill"}</button>
         <span className="ds-surface-meta">写入后立即生效，后续修订保留完整版本历史</span>
       </div>
       <div className="ds-surface-body kb-form-grid">
@@ -77,6 +83,11 @@ export function KnowledgeCreateForm({
           )
         )}
 
+        {skill ? <>
+          {createProjectId ? <SkillBundleEditor key={createProjectId} projectId={createProjectId}
+            onSaved={result => onSkillSaved(result.item_ref)} /> : <p className="ds-field-hint">先选择归属项目</p>}
+          <button type="button" className="kb-btn" onClick={onCancel}>收起</button>
+        </> : <>
         <label className="kb-form-field">
           <span className="kb-form-label">
             <span>标题</span>
@@ -141,6 +152,7 @@ export function KnowledgeCreateForm({
             </button>
           </div>
         </div>
+        </>}
       </div>
     </section>
   );

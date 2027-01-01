@@ -924,7 +924,7 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(b'{"ok":true}')
+                self.wfile.write(b'{"ok":true,"skipped":0}')
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         port = server.server_address[1]
@@ -1047,7 +1047,7 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
                         batches.append(body)
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{"ok":true}')
+                self.wfile.write(b'{"ok":true,"skipped":0}')
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         port = server.server_address[1]
@@ -1117,7 +1117,7 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
                         delivered.extend(body.get("records") or [])
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{"ok":true}')
+                self.wfile.write(b'{"ok":true,"skipped":0}')
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), _CappedHandler)
         port = server.server_address[1]
@@ -1356,7 +1356,7 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self.wfile.write(b'{"ok":true}')
+                self.wfile.write(b'{"ok":true,"skipped":0}')
 
         srv_a = ThreadingHTTPServer(("127.0.0.1", 0), _Size502Handler)
         port_a = srv_a.server_address[1]
@@ -1430,7 +1430,7 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self.wfile.write(b'{"ok":true}')
+                self.wfile.write(b'{"ok":true,"skipped":0}')
 
         srv_b = ThreadingHTTPServer(("127.0.0.1", 0), _TransientOutageHandler)
         port_b = srv_b.server_address[1]
@@ -1497,7 +1497,7 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self.wfile.write(b'{"ok":true}')
+                self.wfile.write(b'{"ok":true,"skipped":0}')
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), _LostRespHandler)
         port = server.server_address[1]
@@ -1966,7 +1966,7 @@ class TlsFailureRequestRetentionSecurityTests(unittest.TestCase):
                         shipped.extend(body.get("records", []))
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{"ok":true}')
+                self.wfile.write(b'{"ok":true,"skipped":0}')
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), _IngestHandler)
         port = server.server_address[1]
@@ -2156,7 +2156,7 @@ class TlsFailureRequestRetentionSecurityTests(unittest.TestCase):
                         shipped_records.extend(body.get("records", []))
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{"ok":true}')
+                self.wfile.write(b'{"ok":true,"skipped":0}')
 
         class _TlsFailWithLeakyMessageSession:
             def __init__(self, impersonate: str) -> None:
@@ -2328,7 +2328,7 @@ class MemoryCapAndQueueBoundsTests(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(b'{"ok":true}')
+                self.wfile.write(b'{"ok":true,"skipped":0}')
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         port = server.server_address[1]
@@ -2427,7 +2427,7 @@ class MemoryCapAndQueueBoundsTests(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(b'{"ok":true}')
+                self.wfile.write(b'{"ok":true,"skipped":0}')
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         port = server.server_address[1]

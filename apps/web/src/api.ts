@@ -820,6 +820,7 @@ export interface CanvasHumanMessage {
   body: string;
   attachments: CanvasHumanMessageAttachment[];
   status: CanvasHumanMessageStatus;
+  delivery_blocked_reason?: "no_active_attempt" | "runtime_unavailable" | "resume_pending" | "planned_timeout";
   delivery_status?: CanvasHumanMessageStatus;
   planned_at: string;
   delivered_at: string | null;

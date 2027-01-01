@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -70,4 +71,37 @@ test("convergence gate accepts the four Scheduler terminals", () => {
   assert.equal(isVerifyConvergedStatus("pending"), false);
   assert.equal(isVerifyConvergedStatus("verifying"), false);
   assert.equal(isVerifyConvergedStatus("false_positive"), false);
+});
+
+test("#2098 verification escalation is global, versioned and bounded", async () => {
+  const { GlobalRulesPatch, ProjectRulesPatch } = await import("./settings-validation.js");
+  const { escalationCategory } = await import("./verify-escalation.js");
+  const rule = { v: 1, policy_gap_promote_threshold: 3 };
+  assert.ok(GlobalRulesPatch.safeParse({ verification_escalation: rule }).success);
+  assert.equal(ProjectRulesPatch.safeParse({ verification_escalation: rule }).success, false);
+  for (const malformed of [null, {}, { ...rule, v: 2 }, { ...rule, severity: "high" },
+    ...[0, -1, 1.5, "3", 1001].map(value => ({ policy_gap_promote_threshold: value }))]) {
+    assert.equal(GlobalRulesPatch.safeParse({ verification_escalation: malformed }).success, false);
+  }
+  assert.equal(escalationCategory("verify_needs_human"), "risk_acceptance");
+  assert.equal(escalationCategory("missing_device"), "capability_limit");
+  assert.equal(escalationCategory("verify_no_progress"), "evidence_unobtainable");
+  assert.equal(escalationCategory("new_failure"), "policy_gap");
+  assert.equal(escalationCategory("cancelled"), null);
+});
+
+test("#2098 metadata correction accepts only evidence-bound fields", async () => {
+  const { VerificationMetadataChange } = await import("./verify-metadata.js");
+  const fields = {
+    subject_revision: "tree-A:v1",
+    scope: { canvas_id: "task", source_job_id: randomUUID(), asset_version_ids: [] },
+    anchors: { review_fact_id: randomUUID(), test_fact_id: randomUUID() },
+  };
+  const command = { action: "correct", expected_change_id: null, fields };
+  assert.ok(VerificationMetadataChange.safeParse(command).success);
+  for (const patch of [{ severity: "high" }, { disposition: "accepted" }, { verify_status: "confirmed" },
+    { anchors: {} }, { scope: { ...fields.scope, project_id: randomUUID() } }]) {
+    assert.equal(VerificationMetadataChange.safeParse({ ...command, fields: { ...fields, ...patch } }).success, false);
+  }
+  assert.equal(VerificationMetadataChange.safeParse({ ...command, severity: "high" }).success, false);
 });

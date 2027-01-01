@@ -25,6 +25,8 @@ interface PageFixture {
   findings: FindingSummary[];
   facts: FactSummary[];
   targetJson?: Record<string, unknown>;
+  canvasNodes?: readonly Partial<import("../api").CanvasNode>[];
+  lateSnapshot?: Promise<void>;
   report?: TaskReport | null;
   initialUrl?: string;
   canvasById?: (id: string) => CanvasSummary & { project_id: string };
@@ -33,6 +35,7 @@ interface PageFixture {
   findingsSummaryError?: string | null;
   onFactsSummary?: (canvasId: string) => Promise<CanvasFactsSummary>;
   onFindingsSummary?: (projectId: string) => Promise<ProjectFindingsSummary>;
+  onCanvasLoad?: (canvasId: string, retryKey: number) => Promise<CanvasSummary & { project_id: string }>;
 }
 
 function summarizeFacts(canvasId: string, facts: readonly FactSummary[]): CanvasFactsSummary {
@@ -159,12 +162,24 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
           format: "module",
           source: `
             import { useEffect } from "react";
-            export function CanvasView({ canvasId, onData }) {
+            export function CanvasView({ canvasId, onData, onLoadError, retryKey = 0 }) {
               useEffect(() => {
                 let alive = true;
+                const loader = globalThis.__TEST_OVERVIEW_CANVAS_LOAD__;
+                if (loader) {
+                  Promise.resolve().then(() => loader(canvasId, retryKey)).then((canvas) => {
+                    if (!alive) return;
+                    onLoadError?.(null);
+                    onData?.({ canvas, canvas_id: canvasId, nodes: [], edges: [] });
+                  }).catch((err) => {
+                    if (!alive) return;
+                    onLoadError?.(err instanceof Error ? err.message : String(err));
+                  });
+                  return () => { alive = false; };
+                }
                 Promise.resolve().then(() => {
                   if (!alive) return;
-                  onData?.({
+                  const snapshot = {
                     canvas: globalThis.__TEST_OVERVIEW_CANVAS__?.(canvasId) ?? {
                       id: "task-a",
                       title: "总览回归测试任务",
@@ -174,12 +189,18 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
                       target_json: globalThis.__TEST_CANVAS_TARGET_JSON__(),
                     },
                     canvas_id: canvasId,
-                    nodes: [],
+                    nodes: globalThis.__TEST_INTERVENTIONS__ ?? [],
                     edges: [],
+                  };
+                  onData?.(snapshot);
+                  globalThis.__TEST_LATE_SNAPSHOT__?.then(() => {
+                    if (alive) onData?.({ ...snapshot, nodes: snapshot.nodes.map(node => ({
+                      ...node, updated_at: "2026-12-16T00:00:01Z",
+                    })) });
                   });
                 });
                 return () => { alive = false; };
-              }, [canvasId, onData]);
+              }, [canvasId, onData, onLoadError, retryKey]);
               return null;
             }
           `,
@@ -200,7 +221,10 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
   });
   dom.window.Element.prototype.scrollIntoView = () => {};
   const replacements = {
+    __TEST_INTERVENTIONS__: fixture.canvasNodes,
+    __TEST_LATE_SNAPSHOT__: fixture.lateSnapshot,
     __TEST_OVERVIEW_CANVAS__: fixture.canvasById,
+    __TEST_OVERVIEW_CANVAS_LOAD__: fixture.onCanvasLoad,
     window: dom.window,
     document: dom.window.document,
     HTMLElement: dom.window.HTMLElement,
@@ -386,6 +410,54 @@ function statValue(card: HTMLElement): string {
   assert.ok(strong, "统计卡必须显示数字");
   return strong.textContent?.trim() ?? "";
 }
+
+test("#2064 未绑定运行的开放待办可忽略，等待回复的运行在横幅和列表都不提供忽略", async (context) => {
+  const pending = { node_type: "human", status: "open", updated_at: "2026-12-16T00:00:00Z", body_json: {} } as const;
+  const nodes = [
+    { ...pending, id: "free", title: "独立待办", job_id: null },
+    { ...pending, id: "bound", title: "等待回复", job_id: "job-a" },
+  ];
+  const ignored: string[] = [];
+  let release!: () => void;
+  const lateSnapshot = new Promise<void>(resolve => { release = resolve; });
+  const env = await mountTaskCanvasPage(context, {
+    findings: [], facts: [], canvasNodes: nodes, lateSnapshot, initialUrl: "/projects/project-a/tasks/task-a?tab=jobs",
+    responses: {
+      jobsPage: async () => ({
+        items: [{ id: "job-a", type: "analyze", status: "waiting_human", canvas_id: "task-a",
+          created_at: pending.updated_at, payload_json: {}, agent_snapshot_json: {} }],
+        has_more: false, next_cursor: null,
+      }),
+      canvasNode: async (_id: string, id: string) => ({ node: nodes.find(node => node.id === id) }),
+      ignoreHumanIntervention: async (_id: string, id: string) => {
+        ignored.push(id);
+        return { node_id: id, status: "ignored", job_id: null, job_resumed: false, already_ignored: false };
+      },
+    },
+  });
+  try {
+    const doc = env.dom.window.document;
+    const banner = doc.querySelector('[aria-label="人工介入"]')!;
+    const toggle = banner.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    if (toggle.getAttribute("aria-expanded") === "false") await act(async () => { toggle.click(); });
+    const buttons = () => [...doc.querySelectorAll("button")].filter(b => b.textContent?.trim() === "忽略");
+    assert.match(doc.querySelector(".run-actions")?.textContent ?? "", /回复/);
+    assert.equal(buttons().length, 1);
+    assert.ok(banner.contains(buttons()[0]));
+    await act(async () => { buttons()[0]!.click(); });
+    await env.flush();
+    assert.deepEqual(ignored, ["free"]);
+    assert.equal(buttons().length, 0);
+    await act(async () => { release(); await lateSnapshot; });
+    await env.flush();
+    assert.equal(buttons().length, 0);
+    assert.match(banner.textContent ?? "", /1 条待处理/);
+    assert.match(doc.querySelector(".run-actions")?.textContent ?? "", /回复/);
+    assert.doesNotMatch(doc.body.textContent ?? "", /已忽略并继续推进/);
+  } finally {
+    await env.cleanup();
+  }
+});
 
 test("#1359 51 条事实（第 51 条待人工 + 前页有冲突）：总览初始即显示准确数字，钻取与返回总览均不篡改计数", async (context) => {
   const facts: FactSummary[] = [
@@ -627,7 +699,7 @@ test("#1824 web-orders 1.0.0 的列表、工作台和报告按项目呈现同一
     if (recent === "失败") assert.match(card.textContent, /运行失败|最近运行 · 失败/);
     else if (recent === "已完成") assert.match(card.textContent, /已完成/);
     else assert.ok(card.textContent.includes(`最近运行 · ${recent}`), card.textContent);
-    assert.equal(hasButton(card, "取消"), canvas.active_count > 0);
+    assert.equal(hasButton(card, "取消运行"), canvas.active_count > 0);
     const action = canvas.execution_state === "paused" ? "开始" : "暂停";
     const expectInlineAction = canvas.execution_state === "paused" || canvas.active_count > 0;
     assert.equal(hasButton(card, action), expectInlineAction);
@@ -998,4 +1070,273 @@ test("TaskOverview surfaces read-only unfinished diagnostic and failed stage rea
     dom.window.close();
   }
   void context;
+});
+
+test("#2117 TaskOverview 冷加载渲染骨架态，就绪与统计失败态分别显示真实数据与「暂不可用」", async () => {
+  const { createRoot } = await import("react-dom/client");
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
+    url: "http://127.0.0.1",
+  });
+  const keys = ["window", "document", "HTMLElement", "Element", "Node", "Event", "MouseEvent", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"] as const;
+  const previous = new Map(keys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  Object.defineProperty(globalThis, "window", { value: dom.window, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "document", { value: dom.window.document, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "HTMLElement", { value: dom.window.HTMLElement, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "Element", { value: dom.window.Element, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "Node", { value: dom.window.Node, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "Event", { value: dom.window.Event, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "MouseEvent", { value: dom.window.MouseEvent, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "ResizeObserver", { value: class { observe() {} unobserve() {} disconnect() {} }, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { value: true, configurable: true, writable: true });
+
+  const { TaskOverview } = await import("./TaskOverview");
+  const root = createRoot(dom.window.document.getElementById("root")!);
+  const coldOutcome = {
+    objective: "尚未写明目标",
+    lifecycle: "idle" as const,
+    lifecycle_reason: "尚未创建运行",
+    confirmed_count: 0,
+    pending_verification_count: 0,
+    needs_human_count: 0,
+    needs_human_fact_count: 0,
+    conflict_count: 0,
+    covered_scope: [],
+    uncovered_scope: [],
+    current_report_version: null,
+    current_report_status: null,
+    report_stale: false,
+    last_updated_at: "",
+    findings_stats_unavailable: false,
+    facts_stats_unavailable: false,
+  };
+
+  try {
+    // 1. Cold load / unready state
+    await act(async () => {
+      root.render(createElement(TaskOverview, {
+        outcome: coldOutcome,
+        actions: [],
+        trace: [],
+        confirmedFindings: [],
+        loading: true,
+      }));
+    });
+    const busyNode = dom.window.document.querySelector('[aria-busy="true"]');
+    assert.ok(busyNode, "冷加载期间必须标记 aria-busy=true");
+    assert.equal(busyNode.getAttribute("aria-label"), "加载任务总览…");
+    const loadingText = dom.window.document.body.textContent ?? "";
+    assert.doesNotMatch(loadingText, /尚未写明目标/);
+    assert.doesNotMatch(loadingText, /当前没有待处理事项/);
+    assert.doesNotMatch(loadingText, /尚未生成/);
+    assert.equal(dom.window.document.querySelector(".task-overview-stat-value"), null, "冷加载期间不得渲染 0 值统计数字");
+
+    // 2. Loaded success state
+    await act(async () => {
+      root.render(createElement(TaskOverview, {
+        outcome: {
+          ...coldOutcome,
+          objective: "核查鉴权边界",
+          lifecycle: "running",
+          lifecycle_reason: "正在运行",
+          confirmed_count: 3,
+          pending_verification_count: 2,
+          needs_human_fact_count: 1,
+          conflict_count: 0,
+          current_report_version: 1,
+          current_report_status: "succeeded",
+        },
+        actions: [],
+        trace: [],
+        confirmedFindings: [],
+        loading: false,
+      }));
+    });
+    assert.equal(dom.window.document.querySelector('[aria-busy="true"]'), null);
+    assert.match(dom.window.document.body.textContent ?? "", /核查鉴权边界/);
+    assert.equal(statValue(findStatCard(dom.window.document, "已确认")), "3");
+    assert.equal(statValue(findStatCard(dom.window.document, "待验证")), "2");
+    assert.equal(statValue(findStatCard(dom.window.document, "待人工")), "1");
+    assert.equal(statValue(findStatCard(dom.window.document, "冲突")), "0");
+
+    // 3. Stats failure state (not loading, not fake 0)
+    await act(async () => {
+      root.render(createElement(TaskOverview, {
+        outcome: {
+          ...coldOutcome,
+          objective: "核查鉴权边界",
+          findings_stats_unavailable: true,
+          facts_stats_unavailable: true,
+        },
+        actions: [],
+        trace: [],
+        confirmedFindings: [],
+        loading: false,
+      }));
+    });
+    assert.equal(dom.window.document.querySelector('[aria-busy="true"]'), null);
+    assert.equal(statValue(findStatCard(dom.window.document, "已确认")), "暂不可用");
+    assert.equal(statValue(findStatCard(dom.window.document, "待验证")), "暂不可用");
+    assert.equal(statValue(findStatCard(dom.window.document, "待人工")), "暂不可用");
+    assert.equal(statValue(findStatCard(dom.window.document, "冲突")), "暂不可用");
+  } finally {
+    await act(async () => { root.unmount(); });
+    for (const [key, desc] of previous) {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete (globalThis as Record<string, unknown>)[key];
+    }
+    dom.window.close();
+  }
+});
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("#2117 TaskCanvasPage 页面级冷加载：顶栏与总览统一就绪、报告独立占位、无假零与无闪烁", async (context) => {
+  const canvasDef = createDeferred<CanvasSummary & { project_id: string }>();
+  const factsDef = createDeferred<CanvasFactsSummary>();
+  const findingsDef = createDeferred<ProjectFindingsSummary>();
+  const reportDef = createDeferred<{
+    project_id: string;
+    tasks: Array<{
+      canvas_id: string;
+      title: string;
+      kind: string;
+      status: string;
+      created_at: string;
+      archived_at: null;
+      task_reports: TaskReport[];
+      finding_reports: never[];
+    }>;
+  }>();
+
+  const env = await mountTaskCanvasPage(context, {
+    findings: [makeFinding("f1", { verify_status: "confirmed" })],
+    facts: [makeFact("fact-01", { verification_status: "needs_human" })],
+    onCanvasLoad: () => canvasDef.promise,
+    onFactsSummary: () => factsDef.promise,
+    onFindingsSummary: () => findingsDef.promise,
+    responses: {
+      projectReports: () => reportDef.promise,
+    },
+  });
+  try {
+    const doc = env.dom.window.document;
+    // 1. All pending: header shows loading, overview shows skeleton, no fallback or fake 0s.
+    assert.match(doc.body.textContent ?? "", /状态加载中…/);
+    assert.ok(doc.querySelector('[aria-busy="true"][aria-label="加载任务总览…"]'));
+    assert.doesNotMatch(doc.body.textContent ?? "", /尚未写明目标|尚未生成|当前没有待处理事项/);
+
+    // 2. Meta resolves first while stats & report still pending: header & overview BOTH stay loading.
+    await act(async () => {
+      canvasDef.resolve({
+        id: "task-a",
+        title: "异步冷加载任务",
+        project_id: "project-a",
+        status: "active",
+        created_at: "2026-01-01T00:00:00Z",
+        target_json: { content: "验证首屏异步顺序" },
+      } as unknown as CanvasSummary & { project_id: string });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.match(doc.body.textContent ?? "", /异步冷加载任务/);
+    assert.match(doc.body.textContent ?? "", /状态加载中…/, "meta 先到但统计未返回时顶栏不得闪烁假零");
+    assert.ok(doc.querySelector('[aria-busy="true"][aria-label="加载任务总览…"]'));
+
+    // 3. Stats resolve while report is still pending: overview shows real stats, report shows loading (not 尚未生成).
+    await act(async () => {
+      factsDef.resolve(summarizeFacts("task-a", [makeFact("fact-01", { verification_status: "needs_human" })]));
+      findingsDef.resolve(summarizeFindings("project-a", [makeFinding("f1", { verify_status: "confirmed" })]));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(doc.querySelector('[aria-busy="true"][aria-label="加载任务总览…"]'), null);
+    assert.equal(statValue(findStatCard(doc, "已确认")), "1");
+    assert.equal(statValue(findStatCard(doc, "待人工")), "1");
+    assert.ok(doc.querySelector('[aria-busy="true"][aria-label="加载报告状态…"]'), "报告在途期间应显示加载占位");
+    assert.doesNotMatch(doc.body.textContent ?? "", /尚未生成|报告未生成|交付未生成/);
+
+    // 4. Report resolves: report card displays version.
+    await act(async () => {
+      reportDef.resolve({
+        project_id: "project-a",
+        tasks: [{
+          canvas_id: "task-a",
+          title: "异步冷加载任务",
+          kind: "standard",
+          status: "succeeded",
+          created_at: "2026-01-01T00:00:00Z",
+          archived_at: null,
+          task_reports: [{
+            id: "rep-2",
+            canvas_id: "task-a",
+            project_id: "project-a",
+            version: 2,
+            status: "succeeded",
+            title: "已生成报告",
+            summary_json: {},
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:00Z",
+          } as unknown as TaskReport],
+          finding_reports: [],
+        }],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(doc.querySelector('[aria-busy="true"][aria-label="加载报告状态…"]'), null);
+    assert.match(doc.body.textContent ?? "", /v2/);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("#2117 TaskCanvasPage 元数据首屏加载失败时展示错误与重试入口，点击重试可恢复", async (context) => {
+  let attempts = 0;
+  const env = await mountTaskCanvasPage(context, {
+    findings: [],
+    facts: [],
+    onCanvasLoad: async (canvasId) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("HTTP 503 service unavailable");
+      return {
+        id: canvasId,
+        title: "重试恢复后的任务",
+        project_id: "project-a",
+        status: "active",
+        created_at: "2026-01-01T00:00:00Z",
+        target_json: { content: "重试恢复成功" },
+      } as unknown as CanvasSummary & { project_id: string };
+    },
+  });
+  try {
+    const doc = env.dom.window.document;
+    const alertBox = doc.querySelector('[role="alert"]');
+    assert.ok(alertBox, "首屏元数据失败必须展示错误态而不是卡死在骨架");
+    assert.match(alertBox.textContent ?? "", /任务信息加载失败/);
+    assert.doesNotMatch(doc.querySelector(".task-workbench-header")?.textContent ?? "", /加载任务…|状态加载中/);
+    assert.match(alertBox.textContent ?? "", /HTTP 503 service unavailable/);
+    assert.equal(doc.querySelector('[aria-busy="true"][aria-label="加载任务总览…"]'), null);
+
+    const retryBtn = [...doc.querySelectorAll("button")].find((btn) => btn.textContent?.trim() === "重试");
+    assert.ok(retryBtn, "错误态必须提供重试按钮");
+    await act(async () => {
+      retryBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(attempts, 2);
+    assert.equal(doc.querySelector('[role="alert"]'), null);
+    assert.match(doc.body.textContent ?? "", /重试恢复后的任务/);
+    assert.match(doc.body.textContent ?? "", /重试恢复成功/);
+  } finally {
+    await env.cleanup();
+  }
 });

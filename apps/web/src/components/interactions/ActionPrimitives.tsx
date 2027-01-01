@@ -1,6 +1,8 @@
+import { ownsDrawerEscape } from "./drawer-escape";
 import { Check, CircleNotch } from "@phosphor-icons/react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
+  useEffect,
   useLayoutEffect,
   useRef,
   type ButtonHTMLAttributes,
@@ -259,9 +261,20 @@ export function MotionDrawerShell({
   children: ReactNode;
 }) {
   const reduceMotion = useReducedMotion();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!ownsDrawerEscape(event, dialogRef.current)) return;
+      event.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
   if (!canAnimateInDom()) {
     return (
       <div
+        ref={dialogRef} data-motion-drawer=""
         className="theme-overlay fixed inset-0 z-50 flex justify-end backdrop-blur-[2px]"
         role="dialog"
         aria-modal="true"
@@ -276,6 +289,7 @@ export function MotionDrawerShell({
   }
   return (
     <motion.div
+      ref={dialogRef} data-motion-drawer=""
       initial={reduceMotion ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.16, ease: [0.2, 0.8, 0.2, 1] }}

@@ -1,3 +1,4 @@
+import { findMaterializationComponentByPiExtensionId } from "../extension-materialization/catalog.js";
 import { recordHumanRequest } from "../job-control/human-continuation-store.js";
 import { notifyProjectGoalAutopilotInTx } from "../project-goal-autopilot/store.js";
 import { DeviceNotAuthorizedError, freezeSnapshotDeviceRequirement } from "../device/index.js";
@@ -175,6 +176,8 @@ export type EventFinalizeResult = {
   summary?: string;
   error?: string;
   verdict?: string;
+  category?: string;
+  single_decision?: string;
 };
 
 /** Methods event-ingestion actually calls on verify.ts. */
@@ -871,7 +874,11 @@ export function createEventIngestionSideEffectApplication(
     const importedSeedNodeIds = new Set(
       [...findingByNodeId.values()].filter((finding) => finding.imported).map((finding) => finding.node_id),
     );
+    const permitsNetwork = (canvas?.target_json as { network_policy?: { allow_egress?: boolean } } | null)?.network_policy?.allow_egress === true;
     for (const [index, intent] of submittedIntents.entries()) {
+      if (!permitsNetwork && intent.pi_extension_ids?.some((id: string) => findMaterializationComponentByPiExtensionId(id)?.allow_network)) {
+        throw new ControlInputError("tool_not_allowed", "该扩展需要任务出网授权，请移除后重新提交。", `intents.${index}.pi_extension_ids`);
+      }
       if (composeCanvas) {
         assertComposeScopedHubIntent(
           intent.role,

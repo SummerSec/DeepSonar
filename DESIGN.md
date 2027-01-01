@@ -153,6 +153,7 @@ Project 1 ── * finding dedupe clusters
 ### 4.1.3 Agent Runtime Profile（#613）与 Pi 会话观测记忆（#815）
 
 - **Agent Runtime Profile（`deepsonar.agent-runtime-profile/v1`）**：定义于 [`packages/shared-types/src/agent-runtime-profile.ts`](packages/shared-types/src/agent-runtime-profile.ts)，作为只读无密钥 Job 快照部分统一投影 `provider_ref`、`model_ref`、`reasoning_effort`、`context_window_tokens`、`extensions`、`system_prompt_ref`、`env_refs`、`native_options`（仅 `claude_code` / `pi` / `dsh` 三命名空间）与 `profile_fingerprint`。不建第二 Gateway，不存凭据值或环境变量值；不支持配置在 snapshot 解析边界 fail closed。
+- **Pi 扩展（#2071）**：Hub 经 `list_available_agent_clis` 读取项目可用的扩展与兼容镜像。执行器按[冻结组件包](docs/EXTENSION_MATERIALIZATION.md)核对注册表、版本、手册指纹和网络要求，再准备加载文件。配置页区分冻结与准备记录。
 - **受治理 Pi 会话观测记忆（`pi-observational-memory`，#815）**：锁定 canonical npm 版本与受审 wrapper 指纹并进入镜像 fingerprint，校验镜像 OM 专属下限（[`pi-extensions.ts`](packages/shared-types/src/pi-extensions.ts)）。
   - 内核签发独立 workload 凭据；Gateway 区分主任务与 memory 归因、按显式总/主/后台限额记账，并在终态撤销全部 workload token。
   - 仅内核证实未启动且持久结算零用量/`never_started` 的 transient 错误允许可见降级（不退请求次数），协议、权限或未知效果硬失败。
@@ -231,13 +232,15 @@ Task Report / Finding Report / SARIF 导出 / 人工处置
   - Fact `verification_status`、Finding `verify_status` 与人工 `disposition` 相互独立；人工不可直接改 `confirmed` 或把 rejected Fact 升为 `verified`。人工 `disposition=duplicate` 须绑定同项目 `duplicate_of`，单列聚合不改写 `verify_status`（#1206）。
   - **人工确认漏洞存在（#1264）**：有 `findings:write` 的操作员可记录 `confirmed_vuln`，无需平台技术验证先通过，也不改写 `verify_status`。处置与追加证据同事务记入审计；有 `tasks:read` 的读者才能查看逐次处置与对应证据。[接口规格](docs/architecture/09-interface-specs.md#人工确认漏洞存在1264)。
   - 具有 `findings:write` 权限的操作者可对 `needs_human` 的 Finding 以 CAS 显式记录无定论技术收口（新增终结轮次并同事务写审计，见[人工结束技术验证](docs/architecture/09-interface-specs.md#人工结束技术验证1133)）；补证入口复用画布设备要求冻结，无进展刹车尊重配置开关（[运行时规则](docs/architecture/06-runtime-view.md#verify-补证无进展开关1133)）。
+  - 调度器可按一致证据更正验证修订说明、范围和锚点，保留审计并支持撤销，不能改写冻结事实或人工处置。按项目和类别统计自动升级，UTC 当日达到阈值后转为策略缺口，详见[验证升级](docs/architecture/09-interface-specs.md#人工投递与验证升级2098)。
+  - Verify 的人工提案仅用于风险取舍，必须给出 `category=risk_acceptance` 和唯一决定项 `single_decision`。未开始投递的人工消息在 10 分钟后标记投递失败，已开始但结果未知的消息仍按原有效果对账，禁止自动重发。详见[接口规格](docs/architecture/09-interface-specs.md)。
   - Hub 证据唤醒按门禁指纹边沿触发（从未有过证据的 pending 必唤醒）；停滞未收口按原因分类收敛（#890）：预算/取消/停滞/陈旧/未知原因归 `inconclusive`（未知计入 `deepsonar_verify_policy_gap_total`），仅能力边界升级 `needs_human`，并写入 `paused_reason=verify_unclosed:…`，禁止静默停机。
 
 ### 6.2 Research
 
 - **已知性与覆盖前沿（#581 / #1579）**：「未找到反证」≠ `confirmed`。known issue 在 pinned revision 仍受影响时不得自动降级；覆盖率须有可解释分母（#1579 已落地 `canvas_coverage_items` 定列骨架、`CompletionPolicy.convergence_mode` 默认 `reachability` / 显式 `coverage` 收口门、受治理 `list_coverage_frontier` / `upsert_coverage_items` 与 `GET /canvases/:id/coverage`，以及带 `preconditions` 前提边界的负向 `Fact`；覆盖前沿只作规划与收口辅助视图，不替代 `goal_review` 与 `Verify` 硬门，真实模型召回率收益保持 `unknown`）。
 - **项目级聚类、显式重聚类与提交前跨画布查重（#1294 / #1318 / #1725）**：同项目跨 Canvas 的重复 Finding 共用 canonical anchor，原始 Finding 与证据保留。画布接口 `GET /canvases/:id/finding-research` 只投影本画布成员引用的组。`finding-research-v2` 规则（[policy.ts](apps/scheduler/src/domains/finding-research/policy.ts)、[anchors.ts](apps/scheduler/src/domains/finding-research/anchors.ts)）在保留 CJK 双字切分与「无文本交集时同文件同类别不单独合并」约束的基础上，新增非权威启发式上游锚点（上游 Bug/crbug、CVE、GHSA、OSS-Fuzz 与显式修复 commit SHA，排除受检基线提交与否定/对比/参考语境，且不同上游 Bug 锚点冲突时不误合并）、`location` 仓库/提交前缀与版本括号后缀规范化，以及有界前段摘要防长文稀释。存量项目可通过显式幂等入口 `POST /projects/:id/finding-research/recluster`（或 `pnpm finding-research:recluster`，默认只读 `dry_run`）全量重聚类，仅更新 `finding_research*` 表并按成员真实 `canvas_id` 清理孤立组，同时单独报告簇内 `verify_status`/`disposition`/`severity` 冲突而不改写 `findings` 真相表；对含相反验证/处置结论（`has_opposing_verdict`）的冲突簇，`apply` 跳过归属改写并保留成员原有独立归属，供有权限人员单独裁决。Agent 侧 `graph_query(kind="findings", scope="project")`（可选 `query`/`location`）提供绑定当前 Job 项目的有界只读查重摘要（不含全文 `summary`、跨画布不进 `referable_ids`）；按需读取单条历史 Finding 详情使用 `graph_query(kind="finding_detail", scope="project", finding_id)`（#2017，对齐 `task-compose` 字段白名单、优先返回最新成功报告 Markdown 并剥离 7 类凭据键，不暴露 `raw_json`、不写入 `referable_ids`）。两种项目级查询均对验证任务、`review` 任务或角色及冻结为 `independent_review` 的任务返回 422。读取前复查持久化 Job，无法确认盲审范围时也拒绝，并提示改查当前画布（#2055 / #2146）。`emit_finding` 接受后返回非阻断 `duplicate_candidates` 提示。
-- **只读辅助层**：`dedupe_reason` 和相对 `priority_score` 用于研究排序，不改 severity、`verify_status` 或报告收敛。写失败须显式记录并用 savepoint 隔离，不回滚主 Finding/Report 写入。
+- **只读辅助层**：`dedupe_reason` 和相对 `priority_score` 用于研究排序，带 `known_issue` 的条目在同一严重度内降档，列表和详情标注已知问题与上游标识，不改 severity、`verify_status` 或报告收敛。写失败须显式记录并用 savepoint 隔离，不回滚主 Finding/Report 写入。
 
 ### 6.3 Projection
 
@@ -358,7 +361,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
   6. **任务运行**：Job、Attempt、Session、Pi 风格对话过程流（含流式工具输出与内联发消息）、广播与用量；
   7. **流量审计**：任务级受管出站网络流量、多选范围筛选、SQL 下推、滚动懒加载、时间排序、受控正文预览（上限见 [`contract.ts`](apps/scheduler/src/domains/traffic-audit/contract.ts)）与大报文流式下载（`tab=traffic`，#1484 / #1606 / #1768）；
   8. **报告**：Finding Report 与 Task Report 版本、checksum 与正文。项目侧「风险与报告」统一台（`/projects/:id/findings`，`?panel=reports`）复用同一 `ReportDeliverable` 投影（旧 `/projects/:id/reports` 重定向）。
-- **[项目列表日期筛选](docs/architecture/09-interface-specs.md#项目列表日期筛选1747)**：任务、报告与风险共用日期控件，按各自的业务时间筛选，列表和汇总沿用同一日期范围。
+- **[项目列表日期筛选](docs/architecture/09-interface-specs.md#项目列表日期筛选1747)**：项目任务、报告与项目及全局发现共用日期控件，按各自的业务时间筛选，列表和汇总沿用同一日期范围。清除时间筛选保留其他条件。
 - **Canvas 与列表约束**：Canvas 为只读高级审计视图，前端在 Web Worker 中运行 elkjs 布局并支持语义聚合簇、三档缩放 LOD、触控板操控与键盘导图导航（超阈值/失败退固定列；服务端 `x/y` 仅 hint，全图服务端布局按 #148 暂缓，见 [12-risks-and-tech-debt.md](docs/architecture/12-risks-and-tech-debt.md#31-全图服务端权威布局148)）。列表用服务端分页与可搜索多选（跨维度 AND、同维度 OR）。
 
 ---

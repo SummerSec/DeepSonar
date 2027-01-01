@@ -31,6 +31,7 @@ export type HubRuntimeImageCapability = {
 
 /** Hub 本轮可提案的运行镜像目录条目；只含决策摘要，不含可执行 OCI 引用或 digest。 */
 export interface HubRuntimeImageCatalogEntry extends HubRuntimeImageCapability {
+  image_version?: string | null;
   image_key: string;
   name: string;
   description: string;
@@ -220,6 +221,7 @@ export function toHubRuntimeImageCatalogEntry(row: Record<string, unknown>): Hub
     : (dynamicSummary || capability.tool_summary);
   return {
     image_key,
+    image_version: typeof row.version === "string" ? row.version : null,
     name: String(row.name),
     description: String(row.description ?? ""),
     official: row.official === true,

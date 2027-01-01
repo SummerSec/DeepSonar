@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 124);
+INSERT INTO schema_meta (id, version) VALUES ('global', 126);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1124,7 +1124,7 @@ CREATE INDEX finding_research_runs_canvas_idx
 
 CREATE TABLE finding_dedupe_clusters (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  canvas_id text NOT NULL REFERENCES canvases(id) ON DELETE CASCADE,
+  canvas_id text REFERENCES canvases(id) ON DELETE SET NULL,
   project_id uuid NOT NULL REFERENCES projects(id),
   canonical_finding_id uuid NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -1133,8 +1133,6 @@ CREATE TABLE finding_dedupe_clusters (
 CREATE INDEX finding_dedupe_clusters_canvas_idx
   ON finding_dedupe_clusters (canvas_id, updated_at DESC);
 CREATE UNIQUE INDEX finding_dedupe_clusters_canonical_uniq
-  ON finding_dedupe_clusters (canvas_id, canonical_finding_id);
-CREATE INDEX finding_dedupe_clusters_project_canonical_idx
   ON finding_dedupe_clusters (project_id, canonical_finding_id);
 
 CREATE TABLE finding_research (
@@ -3426,6 +3424,19 @@ CREATE TABLE project_knowledge_search_hits (
 CREATE INDEX project_knowledge_search_hits_project_idx ON project_knowledge_search_hits (project_id, created_at DESC);
 CREATE INDEX project_knowledge_search_hits_version_idx ON project_knowledge_search_hits (project_id, version_id);
 CREATE INDEX project_knowledge_search_hits_item_idx ON project_knowledge_search_hits (project_id, item_id);
+
+-- 仅按精确版本和 UTC 日汇总用户搜索命中与读取，不保存身份、搜索词和正文。
+CREATE TABLE project_knowledge_human_access (
+  project_id uuid NOT NULL,
+  item_id uuid NOT NULL,
+  version_id uuid NOT NULL,
+  access_day date NOT NULL,
+  search_hits bigint NOT NULL CHECK (search_hits >= 0),
+  reads bigint NOT NULL CHECK (reads >= 0),
+  PRIMARY KEY (project_id, item_id, version_id, access_day),
+  FOREIGN KEY (project_id, item_id, version_id)
+    REFERENCES project_knowledge_versions(project_id, item_id, id) ON DELETE CASCADE
+);
 
 -- 知识条目人工点赞、踩与评语（按条目 + 操作者唯一）；
 -- 仅用于团队协作与目录排序，与 Agent 使用反馈（project_knowledge_usages）及自动淘汰完全隔离。

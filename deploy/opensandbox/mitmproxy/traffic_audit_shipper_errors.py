@@ -61,3 +61,15 @@ def _is_transient_shipper_error(err: str | None) -> bool:
     if status is not None:
         return status in (429, 500, 502, 503, 504)
     return err not in ("missing_config", "invalid_ingest_url")
+
+
+def _ingest_skipped(body: bytes, batch_size: int) -> int | None:
+    """Only a bounded integer from a successful receipt can adjust the counters."""
+    try:
+        receipt = json.loads(body)
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(receipt, dict) or receipt.get("ok") is not True:
+        return None
+    skipped = receipt.get("skipped")
+    return skipped if type(skipped) is int and 0 <= skipped <= batch_size else None

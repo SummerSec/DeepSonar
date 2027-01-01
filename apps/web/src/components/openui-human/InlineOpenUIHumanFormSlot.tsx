@@ -9,6 +9,12 @@ import {
   type HumanFormDraftState,
 } from "./OpenUIHumanFormRenderer";
 
+/** 转为普通消息后仅剩文本编辑器。保留两份不同输入，已同步的正文只出现一次。 */
+export function ordinaryDraftBody(text: string, formatted: string): string {
+  if (!formatted.trim() || text.includes(formatted.trim())) return text;
+  return text.trim() ? `${text}\n\n${formatted}` : formatted;
+}
+
 export const EMPTY_HUMAN_FORM_DRAFT: HumanFormDraftState = {
   formattedBody: "",
   missingRequired: [],

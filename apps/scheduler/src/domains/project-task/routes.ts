@@ -214,7 +214,29 @@ async function wipeCanvasRuntimeData(tx: SqlExecutor, canvasId: string): Promise
     )
     OR verify_job_id IN (SELECT id FROM jobs WHERE canvas_id = ${canvasId})`;
   await tx`DELETE FROM finding_research WHERE canvas_id = ${canvasId}`;
-  await tx`DELETE FROM finding_dedupe_clusters WHERE canvas_id = ${canvasId}`;
+  // #2101 先移交仍有跨画布成员的簇，再让无存活成员的簇随主记录删除。
+  await tx`
+    WITH successors AS (
+      SELECT DISTINCT ON (c.id) c.id, r.finding_id, r.canvas_id
+      FROM finding_dedupe_clusters c
+      JOIN findings old ON old.id = c.canonical_finding_id
+      JOIN jobs source ON source.id = old.job_id AND source.canvas_id = ${canvasId}
+      JOIN finding_research r ON r.dedupe_cluster_id = c.id AND r.project_id = c.project_id
+      JOIN findings f ON f.id = r.finding_id AND f.project_id = c.project_id
+      JOIN jobs j ON j.id = f.job_id AND j.canvas_id = r.canvas_id
+      WHERE r.canvas_id <> ${canvasId}
+      ORDER BY c.id, f.created_at, f.id
+    ), moved AS (
+      UPDATE finding_dedupe_clusters c
+      SET canonical_finding_id = s.finding_id, canvas_id = s.canvas_id, updated_at = now()
+      FROM successors s WHERE c.id = s.id
+      RETURNING c.id, c.canonical_finding_id
+    )
+    UPDATE finding_research r
+    SET canonical_finding_id = m.canonical_finding_id, is_canonical = (r.finding_id = m.canonical_finding_id),
+        dedupe_reason = NULL, priority_score = NULL, priority_reason = NULL,
+        priority_model = NULL, priority_prompt_revision = NULL, updated_at = now()
+    FROM moved m WHERE r.dedupe_cluster_id = m.id`;
   await tx`DELETE FROM finding_research_runs WHERE canvas_id = ${canvasId}`;
   await tx`DELETE FROM task_reports WHERE canvas_id = ${canvasId}`;
   // 同项目的其他画布也能引用这些 Finding，只解除指向待删记录的引用。

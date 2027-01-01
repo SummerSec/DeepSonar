@@ -327,6 +327,7 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
       "runtime_image_tool_usages",
       "runtime_image_tool_requests",
       "runtime_image_tool_request_votes",
+      "project_knowledge_human_access",
       "project_knowledge_human_reviews",
       "project_goal_rounds",
       "project_goal_revisions",
@@ -363,6 +364,8 @@ test(`schema 97 (${V97_COMMIT.slice(0, 8)}) → ${SCHEMA_VERSION} 非空基线�
     assert.equal(Number(v98Meta?.version), SCHEMA_VERSION);
     const [afterApply] = await db`SELECT to_regclass('public.project_knowledge_human_reviews')::text AS human_reviews`;
     assert.equal(afterApply?.human_reviews, "project_knowledge_human_reviews");
+    const [access] = await db`SELECT count(*)::int AS n FROM project_knowledge_human_access`;
+    assert.equal(access.n, 0, "旧库不回填人工访问记录");
     assert.deepEqual(
       await captureHistory(db),
       expectedPostRebuildHistory,

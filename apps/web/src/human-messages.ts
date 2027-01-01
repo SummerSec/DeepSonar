@@ -24,6 +24,20 @@ export function humanMessageStatusLabel(status: CanvasHumanMessageStatus): strin
   return HUMAN_MESSAGE_STATUS_META[status].label;
 }
 
+export function humanMessageDeliveryReason(message: Pick<CanvasHumanMessage, "status" | "delivery_blocked_reason">): string | null {
+  if (message.status === "planned") {
+    switch (message.delivery_blocked_reason) {
+      case "no_active_attempt": return "目标当前没有活跃运行";
+      case "runtime_unavailable": return "会话尚未就绪";
+      case "resume_pending": return "等待会话恢复";
+    }
+  }
+  if (message.status === "failed" && message.delivery_blocked_reason === "planned_timeout") {
+    return "10 分钟内未能开始投递";
+  }
+  return null;
+}
+
 export const ACTIVE_ATTEMPT_JOB_STATUSES = new Set(["claimed", "provisioning", "running"]);
 
 /**
@@ -260,9 +274,12 @@ export function isPendingHumanIntervention(node: CanvasNode): boolean {
   return HUMAN_INTERVENTION_PENDING_STATUSES.has(node.status ?? "");
 }
 
-/** Operator can dismiss an open intervention; processed/history only hide. */
-export function canIgnoreHumanIntervention(node: CanvasNode): boolean {
-  return isPendingHumanIntervention(node);
+/** 忽略只处理人工节点。关联运行状态尚未加载时，不猜测它是否仍需回复。 */
+export function canIgnoreHumanIntervention(node: CanvasNode, jobs: readonly HumanMessageJobRef[]): boolean {
+  if (!isPendingHumanIntervention(node)) return false;
+  if (!node.job_id) return true;
+  const job = jobs.find(row => row.id === node.job_id);
+  return Boolean(job?.status && !jobCanReceiveHumanReply(job));
 }
 
 export function humanInterventionJobId(node: CanvasNode): string | null {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { after } from "node:test";
 import Fastify from "fastify";
 
 process.env.DEEPSONAR_VERSION = "0.5.6";
@@ -926,4 +926,8 @@ if (!testDatabaseUrl) {
     }
   });
 
+  after(async () => {
+    const { sql } = await import("../../db.js");
+    await sql.end({ timeout: 5 });
+  });
 }

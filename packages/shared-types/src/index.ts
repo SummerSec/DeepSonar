@@ -218,6 +218,9 @@ export const PI_REASONING_EFFORTS = DSH_REASONING_EFFORTS;
 export type PiReasoningEffort = DshReasoningEffort;
 export const isPiReasoningEffort = isDshReasoningEffort;
 
+/** 控制面操作的 HTTP 请求体上限，供调度器和沙箱 CLI 共用。 */
+export const CONTROL_REQUEST_BODY_MAX_BYTES = 4 * 1024 * 1024;
+
 /** Bounds and path syntax for large Agent control payloads stored in /workspace. */
 export const SEMANTIC_EVENT_PAYLOAD_MAX_BYTES = 256 * 1024;
 export const WORKSPACE_PAYLOAD_FILE_MAX_BYTES = SEMANTIC_EVENT_PAYLOAD_MAX_BYTES;
@@ -884,6 +887,8 @@ export const DonePayload = z
       `summary must not exceed ${DONE_SUMMARY_MAX_BYTES} UTF-8 bytes`,
     ),
     verdict: VerifyVerdict.optional(),
+    category: z.literal("risk_acceptance").optional(),
+    single_decision: z.string().trim().min(1).max(500).regex(/^[^\r\n；;。！？!?]+[。！？!?]?$/u).optional(),
     report_citations: ReportCitations.optional(),
     openui: z
       .string()
@@ -898,7 +903,17 @@ export const DonePayload = z
     // whitespace is removed, while blank/whitespace-only entries are rejected.
     missing_evidence: z.array(z.string().trim().min(1).max(200).regex(/\S/)).max(8).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((value, ctx) => {
+    const human = value.verdict === "needs_human";
+    for (const key of ["category", "single_decision"] as const) {
+      if (human !== (value[key] !== undefined)) {
+        ctx.addIssue({ code: "custom", path: [key], message: human
+          ? "仅风险取舍可请求人工，请填写 category=risk_acceptance 与单项决定 single_decision"
+          : "仅 needs_human 可以提交人工决策字段" });
+      }
+    }
+  });
 export type DonePayload = z.infer<typeof DonePayload>;
 
 export const ListAvailableRolesPayload = z.object({}).strict();
@@ -1278,6 +1293,12 @@ export const ReadinessCredentialSummary = z.object({
   status: z.enum(["active", "disabled", "rotation_required"]),
 });
 export type ReadinessCredentialSummary = z.infer<typeof ReadinessCredentialSummary>;
+
+/** 模型账号与协议并发共用的协议集合，不含 Git 和镜像仓库。 */
+export const LLM_PROVIDER_PROTOCOLS = ["gateway", "anthropic", "openai"] as const;
+export type LlmProvider = (typeof LLM_PROVIDER_PROTOCOLS)[number];
+export const MAX_PROVIDER_CONCURRENCY = 1000;
+export const ProviderConcurrencyLimit = z.number().int().min(0).max(MAX_PROVIDER_CONCURRENCY);
 
 /** Server-owned Provider account catalog. Secrets and environment variable names
  * are intentionally absent; the scheduler decides the auth mapping. */

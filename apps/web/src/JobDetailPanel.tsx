@@ -1,3 +1,4 @@
+import { useStreamScope } from "./use-stream-scope";
 import { RuntimeProcessEvidenceView } from "./RuntimeProcessEvidence";
 import { GatewayStreamDiagnosticView } from "./GatewayStreamDiagnosticView";
 import { DeviceBindingView } from "./DeviceBindingView";
@@ -17,6 +18,7 @@ import { JobUsageLedgerView } from "./UsageLedgerBoard";
 import { appendUniqueRows, loadNextPageWithCursorRecovery, mergeRefreshedPage } from "./canvas-page-sync";
 import { useCursorPageLoad } from "./useCursorPageLoad";
 import { CursorPageControls } from "./components/CursorPageControls";
+import { JobComponents } from "./components/JobComponents";
 import { useConfirmDialog } from "./components/ConfirmDialog";
 import { MarkdownView } from "./MarkdownView";
 import { HumanEventSummary } from "./HumanEventSummary";
@@ -159,7 +161,11 @@ function ExecutionLedgerView({ detail, canAdminSettle = false, onSettled }: { de
   );
 }
 
-export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, onSendMessage, onMessageSent, taskCompletionMissing = false }: { jobId: string; onClose: () => void; messages?: readonly CanvasHumanMessage[]; targetNodeId?: string | null; onSendMessage?: () => void; onMessageSent?: (message: CanvasHumanMessage) => void; taskCompletionMissing?: boolean }) {
+export function JobDetailPanel(props: Parameters<typeof ScopedJobDetailPanel>[0]) {
+  return <ScopedJobDetailPanel key={useStreamScope()} {...props} />;
+}
+
+function ScopedJobDetailPanel({ jobId, onClose, messages = [], targetNodeId, onSendMessage, onMessageSent, taskCompletionMissing = false }: { jobId: string; onClose: () => void; messages?: readonly CanvasHumanMessage[]; targetNodeId?: string | null; onSendMessage?: () => void; onMessageSent?: (message: CanvasHumanMessage) => void; taskCompletionMissing?: boolean }) {
   const [localMessages, setLocalMessages] = useState<CanvasHumanMessage[]>([]);
   const confirm = useConfirmDialog();
   const [detail, setDetail] = useState<JobDetail | null>(null);
@@ -192,18 +198,6 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
   const rerunBusy = rerunAction.busy;
   const [terminalAllowed, setTerminalAllowed] = useState(false);
   const [adminAllowed, setAdminAllowed] = useState(false);
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      // ConfirmDialog is portaled; let it handle Escape before closing this drawer.
-      if (document.querySelector('[role="alertdialog"]')) return;
-      event.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
 
   // 初次加载 + 运行中轮询：与调度器账本保持同步
   useEffect(() => {
@@ -1166,6 +1160,8 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
                     <div className="mb-2 font-mono text-[10px] uppercase tracking-[0.16em] text-zinc-500">
                       运行镜像与推理
                     </div>
+                    <JobComponents pack={snapshot?.component_materialization_pack}
+                      evidence={(detail.job.payload_json as Record<string, unknown> | null)?.runtime_evidence} />
                     <div className="grid gap-2 sm:grid-cols-2">
                       <ConfigField
                         label="冻结运行镜像 key"

@@ -39,7 +39,7 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   list_available_agent_clis: [
     "### `list_available_agent_clis` — 查询 Hub 当前可提案的 Agent CLI",
     "- 参数：无参数，调用时传空对象 `{}`。",
-    "- 时机：Hub 派发 Worker 前调用；返回本项目已启用的 Agent CLI（pi / dsh）及软缺省标记。",
+    "- 时机：Hub 派发 Worker 前调用；返回本项目已启用的 Agent CLI（pi / dsh）及软缺省标记。pi_extensions 给出版本、兼容镜像及出网要求，仅可将 available=true 且镜像匹配的 id 写入 pi_extension_ids。",
     "- 边界：intent 可选字段 `agent_cli` 只能原样使用返回值；省略时平台用项目软缺省或 RoleConfig 回退。不得猜测或使用未启用 CLI（`invalid_agent_cli`）。CLI×Provider×镜像在已启用集合内可自由组合。",
     "- 示例：`{}`",
   ].join("\n"),
@@ -175,7 +175,7 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
     "### `mark_job_done` — 正常结束 Job",
     "- 普通 Worker 参数：`summary`（必填，至少 8 个非空白字符，最多 8192 UTF-8 字节）；不得传 `verdict`。",
     "- report 的 `summary` 最多 8192 UTF-8 字节；可容纳完整正文时，使用五类状态的二级标题，每个 Finding ID 在正确章节恰好出现一次。长报告只提交有界摘要；Scheduler 从冻结输入生成完整确定性模板，保留全部 Finding ID 和数值口径，不要求把全部 Finding 压进 summary。若携带 `report_citations`，所引共享资产必须属于本 Attempt 已确认交付的原件（未交付候选不得冒充本次已读原件）。",
-    "- verify 参数：`summary` 与 `verdict` 均必填；verdict 只能是 `confirmed|rework|needs_human|refuted`。",
+    "- verify 参数：`summary` 与 `verdict` 均必填；verdict 只能是 `confirmed|rework|needs_human|refuted`。仅风险取舍用 needs_human，同时提供 category=risk_acceptance 和单项决定 single_decision。",
     "- `confirmed` 仍须通过 Scheduler 硬门（成功来源 Job、finding_id / subject_revision / ownership / expected / actual / outcome，以及冻结策略要求的独立 review/test、attempted_refutation 和安全 Finding impact）；普通文本不算验证。不满足时会记为 rework 并回弹 Hub。",
     "- `rework` 必须提供非空 `missing_evidence` 字符串数组，逐项列出缺失证据，并在 summary 解释补证目标。",
     "- 时机：所有增量 fact/finding 已提交且任务确实收尾后只调用一次。Hub 必须先调用 `submit_hub_decision`。",

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -571,5 +571,10 @@ exit 1
       await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
       await sql`DELETE FROM runtime_images WHERE id IN (${officialId}, ${thirdPartyId})`;
     }
+  });
+
+  after(async () => {
+    const { sql } = await import("./db.js");
+    await sql.end({ timeout: 5 });
   });
 }

@@ -38,6 +38,7 @@ if (!testDatabaseUrl) {
     };
 
     const insertJob = async (projectId: ProjectId, options: {
+      snapshot?: typeof snapshot;
       status?: string;
       createdAt?: Date;
       priority?: number;
@@ -48,7 +49,7 @@ if (!testDatabaseUrl) {
           id, project_id, canvas_id, type, status, priority, agent_snapshot_json, created_at
         ) VALUES (
           ${id}, ${projectId}, ${canvasIds[projectIds.indexOf(projectId)]}, 'audit',
-          ${options.status ?? "pending"}, ${options.priority ?? 0}, ${sql.json(snapshot as never)},
+          ${options.status ?? "pending"}, ${options.priority ?? 0}, ${sql.json((options.snapshot ?? snapshot) as never)},
           ${options.createdAt ?? new Date()}
         )`;
       jobIds.push(id);
@@ -156,6 +157,22 @@ if (!testDatabaseUrl) {
           assert.equal(response.statusCode, 200, response.body);
           return response.json();
         };
+        // #2076：按冻结协议统计占用，清空仅删除该协议，不改其他限额和在途任务。
+        await setRules({ maxConcurrentByProvider: { openai: 0 } });
+        const gatewayJob = await insertJob(projectIds[0], { status: "running", snapshot: { ...snapshot, credential_provider: "gateway" } });
+        for (const gateway of [5, null]) {
+          const saved = await patch("/global-settings", { maxConcurrentByProvider: { gateway } });
+          const read = await app.inject({ method: "GET", url: "/global-settings" });
+          assert.equal(read.statusCode, 200, read.body);
+          const expected = gateway === null ? { openai: 0 } : { openai: 0, gateway };
+          for (const settings of [saved, read.json()]) {
+            assert.deepEqual(settings.rules.maxConcurrentByProvider, expected);
+            assert.deepEqual(settings.effective_rules.maxConcurrentByProvider, expected);
+            assert.equal(settings.active_by_provider.gateway, 1);
+          }
+        }
+        await sql`DELETE FROM jobs WHERE id = ${gatewayJob}`;
+
         // 非空旧库三种存量状态验收：未存覆盖按默认 2 生效、已配正数保留、显式 null 保持不限。
         await setRules({});
         const legacyEmptyRead = await app.inject({ method: "GET", url: "/global-settings" });

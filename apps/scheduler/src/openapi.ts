@@ -1,3 +1,4 @@
+import { VerificationMetadataChange } from "./verify-metadata.js";
 /**
  * DeepSonar HTTP API OpenAPI 3 文档（机器可读 schema）。
  * 端点：GET /openapi.json、GET /schema（同源）、GET /schema.md（人类可读摘要）。
@@ -6,7 +7,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
 import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetRetentionSweep, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
-import { DeviceLeaseReleaseResponse, HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
+import { DeviceLeaseReleaseResponse, HumanRequestGuidance, LLM_PROVIDER_PROTOCOLS, MAX_PROVIDER_CONCURRENCY, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1319,6 +1320,7 @@ const OPS: Op[] = [
     tags: ["Findings"],
     query: {
       ...listTimeQuery("首次发现时间"),
+      include_verification_escalations: { type: "boolean", description: "另附项目当日 UTC 分类计数、策略缺口数和最近五个样本 ID，不受列表筛选影响。" },
       canvas_id: { type: "string", description: "逗号分隔的来源画布 UUID，收窄聚合范围" },
       severity: { type: "string" },
       profile: { type: "string" },
@@ -1688,7 +1690,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/canvases/{id}/messages",
     summary: "人工消息投递账本",
-    description: "返回人工消息的传输与显式确认状态。injected 仅表示已注入 Agent 会话；只有 acknowledged 表示 Agent 调用了 ack_human_message。",
+    description: "返回人工消息的传输与显式确认状态。delivery_blocked_reason 可返回 no_active_attempt、runtime_unavailable、resume_pending 或 planned_timeout，未开始投递超过 10 分钟时标为 failed。injected 仅表示已注入 Agent 会话；只有 acknowledged 表示 Agent 调用了 ack_human_message。",
     scope: "tasks:read",
     tags: ["Tasks"],
     query: { limit: { type: "integer", minimum: 1, maximum: 500, default: 100 } },
@@ -2238,7 +2240,7 @@ const OPS: Op[] = [
     path: "/jobs/{id}",
     summary: "Job 详情（含事件）",
     description:
-      "current 平面快照：Job 行、provenance（native/import）与同请求附带的近期事件。导入 Job 默认 historical/readonly。完整事件时间线请走 GET /jobs/{id}/events。human_request 独立有界读取最近持久 human 事件，不受首批 50 条事件影响；无事件为 null，旧 Attempt 或终态的请求只作历史。execution_state.accepted_history_ref 引用持久接受事件；历史接受不授予当前等待、修正或恢复权限。provision_diagnostics 为清理前已持久化的 host 失败诊断，通过原 Attempt 的不可变 system-audit 引用按当前 Job/项目重新验证，仅返回固定阶段/状态/布尔信号及来源；不含 audit 元数据、env、SDK 原文或容器日志，不证明 no-start/用量结算。历史无引用不猜测或回填，条数上限见 provision-failure-evidence.ts。plan_gaps 提供当前 Plan 内容 SHA、判据 ID 与文本（未加载绑定）；权威绑定状态由冻结报告与 Fact 详情读取。device_binding 只投影平台已记录的设备事实：需求是否冻结在快照或只写在画布、角色是否命中、Job 是否真的拿到过租约；没有连接结果记录时明确说明未记录，不把沙箱内探测失败当作设备不可用。",
+      "current 平面快照：Job 的 component_materialization_pack 表示冻结组件，runtime_evidence.prepared_component_pack 是已准备文件的组件包指纹。Job 行、provenance（native/import）与同请求附带的近期事件。导入 Job 默认 historical/readonly。完整事件时间线请走 GET /jobs/{id}/events。human_request 独立有界读取最近持久 human 事件，不受首批 50 条事件影响；无事件为 null，旧 Attempt 或终态的请求只作历史。execution_state.accepted_history_ref 引用持久接受事件；历史接受不授予当前等待、修正或恢复权限。provision_diagnostics 为清理前已持久化的 host 失败诊断，通过原 Attempt 的不可变 system-audit 引用按当前 Job/项目重新验证，仅返回固定阶段/状态/布尔信号及来源；不含 audit 元数据、env、SDK 原文或容器日志，不证明 no-start/用量结算。历史无引用不猜测或回填，条数上限见 provision-failure-evidence.ts。plan_gaps 提供当前 Plan 内容 SHA、判据 ID 与文本（未加载绑定）；权威绑定状态由冻结报告与 Fact 详情读取。device_binding 只投影平台已记录的设备事实：需求是否冻结在快照或只写在画布、角色是否命中、Job 是否真的拿到过租约；没有连接结果记录时明确说明未记录，不把沙箱内探测失败当作设备不可用。",
     scope: "tasks:read",
     tags: ["Jobs"],
     responses: {
@@ -2685,6 +2687,15 @@ const OPS: Op[] = [
     },
   },
   {
+    method: "post",
+    path: "/findings/{id}/verification-metadata",
+    summary: "依据同画布独立证据更正或撤销验证元数据",
+    description: "需 findings:read 与 findings:write。expected_change_id 与当前 verification_metadata.change_id 一致，首次更正为 null。只能提交与平台复算一致的修订、来源范围及证据锚点。归属或证据异常、过期或重复撤销返回 409。不会改变技术判定或人工处置。",
+    scope: "findings:write",
+    tags: ["Findings"],
+    body: z.toJSONSchema(VerificationMetadataChange, { target: "openapi-3.0", io: "input" }) as Record<string, unknown>,
+  },
+  {
     method: "patch",
     path: "/findings/{id}/verify-status",
     summary: "人工处理等待中的 Finding 技术验证",
@@ -3118,9 +3129,18 @@ const OPS: Op[] = [
           properties: {
             ...Object.fromEntries(["maxGlobalJobs", "maxJobsPerProject", "maxConcurrentProvisioning"]
               .map(key => [key, { type: ["integer", "null"], minimum: 1, maximum: 1000 }])),
+            maxConcurrentByProvider: {
+              type: "object", additionalProperties: false,
+              description: "按模型协议更新全局并发上限。省略保留原值，0 暂停新领取，null 取消该协议的上限。",
+              properties: Object.fromEntries(LLM_PROVIDER_PROTOCOLS.map(provider => [provider,
+                { type: ["integer", "null"], minimum: 0, maximum: MAX_PROVIDER_CONCURRENCY },
+              ])),
+            },
             knowledge_retirement_enabled_at: { type: ["string", "null"], description: "知识闲置自动下架的全局启用时间（UTC ISO-8601，不得晚于当前时间）；null 表示回到 provisional 未核实" },
             knowledge_retirement_negative_tasks: { type: ["integer", "null"], minimum: 1, maximum: 1000, description: "知识按版本负评自动下架的独立根任务数阈值；null 回退默认 5" },
             knowledge_retirement_idle_days: { type: ["integer", "null"], minimum: 1, maximum: 3650, description: "知识闲置自动下架天数阈值；null 回退默认 365" },
+            verification_escalation: { type: "object", additionalProperties: false, required: ["policy_gap_promote_threshold"],
+              properties: { v: { type: "integer", enum: [1] }, policy_gap_promote_threshold: { type: "integer", minimum: 1, maximum: 1000, default: 5 } } },
             knowledge_retirement_grace_days: { type: ["integer", "null"], minimum: 1, maximum: 365, description: "知识自动下架后的保护/可恢复宽限期（天）；null 回退默认 30" },
             traffic_audit_retention_days: { type: ["integer", "null"], minimum: 1, maximum: 3650, description: "流量审计全局默认保留天数（1–3650）；null 回退默认 30 天，保留期内不设大小上限，仅影响新采集记录" },
           },

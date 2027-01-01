@@ -189,6 +189,7 @@ export interface KnowledgeDetail extends KnowledgeItem {
 }
 
 export interface KnowledgeVersionDetail extends KnowledgeVersion {
+  human_access?: { search_hits: number; reads: number } | null;
   item: { id: string; kind: string; title: string | null; logical_key: string };
   candidate: { kind: "memory" | "skill"; content?: string; files?: Record<string, string> };
 }
@@ -662,9 +663,9 @@ export const projectKnowledgeApi = {
     request<KnowledgeGrant>(`${base(projectId)}/grants/${encodeURIComponent(grantId)}/revoke`, "POST"),
   revokeVersion: (projectId: string, itemId: string, versionId: string, reason: string) =>
     request<KnowledgeVersion>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}/revoke`, "POST", { reason }),
-  create: (projectId: string, body: { kind: "memory" | "skill"; logical_key: string; title: string; keywords?: string[]; content?: string }) =>
+  create: (projectId: string, body: { kind: "memory" | "skill"; logical_key: string; title: string; keywords?: string[]; files?: Record<string, string>; content?: string }) =>
     request<{ item_ref: string; version_ref: string; version: number }>(base(projectId), "POST", body),
-  revise: (projectId: string, itemId: string, body: { expected_version: number; title: string; keywords?: string[]; content?: string; reason?: string }) =>
+  revise: (projectId: string, itemId: string, body: { expected_version: number; title: string; keywords?: string[]; files?: Record<string, string>; content?: string; reason?: string }) =>
     request<{ item_ref: string; version_ref: string; version: number }>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions`, "POST", body),
   archive: (projectId: string, itemId: string) =>
     request<{ item_ref: string; status: string }>(`${base(projectId)}/${encodeURIComponent(itemId)}/archive`, "POST", {}),

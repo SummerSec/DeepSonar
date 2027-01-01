@@ -435,8 +435,9 @@ test("Fact 详情覆盖三段内容、关闭状态与待人工裁决", () => {
   const panel = source("FactDetailPanel.tsx");
   const primitives = source("components/interactions/ActionPrimitives.tsx");
   assert.match(panel, /aria-label="Fact 详情"/);
-  assert.match(panel, /event\.key !== "Escape"/);
+  assert.doesNotMatch(panel, /window\.addEventListener\("keydown", onKeyDown\)/);
   assert.match(panel, /<MotionDrawerShell[\s\S]*onClose=\{onClose\}/);
+  assert.match(primitives, /ownsDrawerEscape\(event, dialogRef\.current\)/);
   assert.match(primitives, /event\.target === event\.currentTarget && onClose\(\)/);
   assert.match(panel, /Fact 不存在或已从当前画布删除/);
   assert.match(panel, />详情</);
@@ -479,9 +480,9 @@ test("人工介入只读取 human 节点结构化关联且有界展示", () => {
   const bannerMount = page.indexOf("<HumanInterventionBanner");
   const canvasLayer = page.indexOf("taskWorkbenchCanvasLayerClass(tab === \"canvas\")");
   assert.ok(bannerMount >= 0 && canvasLayer > bannerMount, "人工介入条必须在画布层外，各 Tab 都可点回复");
-  assert.match(page, /openHumanReply\(humanMessageTargetNodeFromContext\(item\.node, scopedNodes, jobs\), item\)/);
+  assert.match(page, /openHumanReply\(humanMessageTargetNodeFromContext\(item\.node, nodes, jobs\), item\)/);
   assert.match(page, /useHumanInterventionDetails\(canvasId \?\? "", humanDetailNodes, composerRequestNode\)/);
-  assert.match(page, /listHumanInterventions\(scopedNodes, scopedNodes\.length\)\.find/);
+  assert.match(page, /listHumanInterventions\(nodes, nodes\.length\)\.find/);
   assert.match(page, /mergeHumanInterventionDetails\(listHumanInterventions\(\[composerRequestNode\]\), humanDetailEntries\)/);
   assert.match(page, /mergeHumanInterventionDetails\(humanInterventionSources, humanDetailEntries\)/);
   assert.match(page, /onRetryDetail=\{\(item\) => retryHumanDetail\(item\.node\)\}/);
@@ -491,7 +492,8 @@ test("人工介入只读取 human 节点结构化关联且有界展示", () => {
   assert.match(page, /onSendHumanMessage=\{\(node\) => openHumanReply\(humanMessageTargetNodeFromContext\(node, nodes, jobs\)\)\}/);
   assert.match(page, /jobs=\{jobs\}/);
   assert.match(page, /ignoreHumanIntervention/);
-  assert.match(page, /listHumanInterventions\(scopedNodes\)/);
+  assert.match(page, /const nodes = useMemo\(\(\) => nodesCanvasId === canvasId \? loadedNodes : \[\]/);
+  assert.match(page, /listHumanInterventions\(nodes\)/);
   assert.match(page, /setComposerInterventionId\(intervention\?\.node\.id \?\? null\)/);
   assert.match(page, /repliedIds: \[\.\.\.new Set\(\[\.\.\.interventionPrefs\.repliedIds, composerInterventionId\]\)\]/);
   assert.match(page, /isCurrentHumanTaskCallback\(canvasId \?\? null, activeCanvasIdRef\.current\)/);

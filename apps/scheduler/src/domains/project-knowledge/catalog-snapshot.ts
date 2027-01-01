@@ -167,9 +167,9 @@ async function loadBoundedSummariesByHash(
   return summaries;
 }
 
-/** Metadata + bounded retrieval summary for same-project unrestricted entries only. Exact grants never read or copy source-project content. */
-export async function freezeProjectKnowledgeCatalog(db: KnowledgeDb, projectId: string): Promise<FrozenKnowledgeCatalog> {
-  const rows = await db`
+/** 冻结和预检复核共用同一份可见性判定，不在水印查询中读取对象存储。 */
+export function projectKnowledgeCatalogRows(db: KnowledgeDb, projectId: string) {
+  return db`
     SELECT i.id AS item_id,i.project_id AS owner_project_id,v.id AS version_id,v.version,
       i.kind,v.content_sha256 AS hash,i.title,i.logical_key,i.keywords_json,NULL::uuid AS grant_id,
       b.blob_uri,b.bytes,
@@ -185,6 +185,11 @@ export async function freezeProjectKnowledgeCatalog(db: KnowledgeDb, projectId: 
     WHERE g.grantee_project_id=${projectId} AND g.revoked_at IS NULL AND i.status='active'
       AND ${grantableSkillVersion(db)}
     ORDER BY item_id,version_id LIMIT 1001`;
+}
+
+/** Metadata + bounded retrieval summary for same-project unrestricted entries only. Exact grants never read or copy source-project content. */
+export async function freezeProjectKnowledgeCatalog(db: KnowledgeDb, projectId: string): Promise<FrozenKnowledgeCatalog> {
+  const rows = await projectKnowledgeCatalogRows(db, projectId);
   if (rows.length > 1000) return reject("KNOWLEDGE_CATALOG_LIMIT", "Project knowledge catalog exceeds the Job snapshot budget");
   const baseEntries: Array<Omit<KnowledgeCatalogEntry, "summary">> = rows.map((row) => ({
     item_id: String(row.item_id), owner_project_id: String(row.owner_project_id),

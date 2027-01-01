@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-31
+> 同步日期：2027-01-01
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -99,6 +99,7 @@ Hub/Report follow-on admission 在 savepoint 内处理该拒绝：回滚本批�
 
 - **目标与路线 CAS**：授权用户通过 `POST /projects/{id}/tasks` 或 `PATCH /tasks/{canvasId}` 提交 `plan_objective.expected_revision` CAS（含可选 `require_operator_attestation`，默认 `true`），也可接管 `scheduler_default` 目标升级为 `origin=user`。Scheduler 在 Canvas 行锁内保存目标 ID/revision、`origin`、`require_operator_attestation`、完整 CompletionPolicy、生命周期预算、输入 SHA 与状态。模型只能提交与当前目标逐字节恒等的 v2 Plan，`submit_plan` 必须带 `execution_route` CAS，校验目标 revision、路线 revision、Plan SHA 及已派发 task 字节身份。
 - **预算与事件水位去重**：用户目标修订、路线重提或新 `Idempotency-Key` 均不重置已消耗的 lifetime task/round/no-progress 预算，也不让旧目标 Job/Attempt 输出成为新目标依赖。已消费的 continue 结果以同 owner/Canvas/项目及 Plan 身份的持久 semantic event 水位去重，活动/ready 工作延后评估；相同事件在回调与进程重建中不重计，新事件即使正文相同仍可计入下一轮，缺失或不一致来源 fail closed。详见 [Plan 专题](../PLAN_GAP_PROJECTION.md#多轮推进重启与停止)。
+- **预检复用（#1997 / #2106）**：`submit_plan` 在事务外准备首个任务前记录[依赖水印](../../apps/scheduler/src/domains/event-ingestion/plan-preflight.ts)。写事务仍执行目标、路线、预算、来源和未结算效果检查。复用前核对画布、Hub、最新目标授权、全局与项目规则、角色及文件、镜像及通道、Skill 源、凭据与负载、Finding、共享资产和可见知识目录。写事务以只读查询核对水印，按 `READ COMMITTED` 读取复核语句开始前已提交的变更，不额外锁定项目行或全局配置表。水印不符时丢弃整批快照和规则，在事务内重新准入；一致时不重复解析任务。
 - **统一准入与物化**：Scheduler 先对完整路线做 Hub Intent admission，再在同一 event-ingestion 事务中调用现有 Hub Intent materializer。任一延迟 task 越权或快照、镜像、CLI、Provider、model、Finding、Verify、网络、共享资产检查失败，整条提案拒绝且不留部分 child Job。Plan v2 不设专属队列或第二执行通道。
 - **依赖释放条件**：`depends_on` 仅在前置 Job 与最新 Attempt 成功、当前目标 revision/task SHA 匹配、submitted 且未 superseded 的 Artifact/Finding/Fact 有效，且 Artifact 与对应 semantic event 的严格 `plan.output` 绑定覆盖全部 `expected_outputs` 时才释放。每项输出还须经当前 Attempt 留存 Evidence 的路径、finalized manifest、长度与 SHA 校验；这仅是工程留存关联，不是语义完成 authority，单独的 done、PlanResult 或 Artifact 绑定不能释放依赖。
 - **停止与收敛**：Scheduler 将取消、超时、失败、缺失输出、无进展、预算耗尽与 unknown external effect 持久写入停止状态，未知效果 fail closed。普通 Hub 的自动、idle 与非人工 force 唤醒在 Canvas 锁内检查当前 objective，`status=stopped` 时不创建后继 Hub、不改写停止原因或累计预算；显式人工与受治理 completion recovery 仍走原准入，不自动关闭已接受的人工等待。
@@ -338,7 +339,7 @@ RPC 按[帧与保存预算](../../packages/runtime-sandbox/src/pi-rpc-output.ts)
 `closeVerifyRound` 复用 `rulesForProject` 的「项目 → 全局 → env」有效规则：
 
 - `maxNoProgressRounds=0` 关闭本入口的缺项重复刹车；
-- 正值沿用独立阈值 `VERIFY_NO_PROGRESS_LIMIT=2`，第二次连续相同 `decision_missing` 回弹时收口 `needs_human`；
+- 正值沿用独立阈值 `VERIFY_NO_PROGRESS_LIMIT=2`，第二次连续相同 `decision_missing` 回弹时进入[分类升级](09-interface-specs.md#人工投递与验证升级2098)，低于阈值收口 `needs_human`，达到阈值后收口 `inconclusive`；
 - 每轮决策缺项仍写入 round 快照，业务轮数上限、证据门与基础设施失败处理继续分别执行。
 
 PostgreSQL 生命周期夹具通过真实 `closeVerifyRound` 事务覆盖 0 下连续三轮保持 `rework` 且无人工 blocker，以及 1、5 下第二轮收口并记录 `verify_no_progress`。回归接入 `pnpm ci:integration:verify-eligibility`，规则分类见[用量说明](../USAGE_LIMITS.md)。

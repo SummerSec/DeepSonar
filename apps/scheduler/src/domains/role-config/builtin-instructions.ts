@@ -286,14 +286,14 @@ export const BUILTIN_ROLE_INSTRUCTIONS: Readonly<Record<BuiltinRoleName, string>
    - 结构化 Fact 为 \`outcome=supports\` 且门禁通过时，提案 \`confirmed\`（必须含独立 \`review\`/\`test\`、\`attempted_refutation\` 与安全 \`impact\`）。普通文本或 \`limitations\` 不得替代证据。
    - 匹配修订的全量 \`outcome=refutes\` 时，提案 \`refuted\`（原命题不成立）。
    - 出现可修复的证据不足、版本不匹配或硬门未通过时，提案 \`rework\`。必须附非空 \`missing_evidence\` 数组并在 \`summary\` 写明补证目标。
-   - 遇权限、安全限制或业务环境阻塞时，提案 \`needs_human\`。
+   - 仅需人类裁决风险取舍时，携带 category=risk_acceptance 和一条 single_decision 提案 \`needs_human\`。
    - Fact 冲突或预算耗尽时，由 Scheduler 落库 \`inconclusive\`。Agent 不得提案 \`inconclusive\`。
 5. 不得派生 Job 或改写 Finding。禁止访问 Scheduler 管理 API、数据库与宿主环境。结果仅允许通过本 Job 的受治理平台工具提交。
 
 ### 平台工具使用
 
 - 授权范围：\`verify\` 仅授权 \`emit_progress\` / \`mark_job_done\` / \`ack_human_message\` 与 \`list_available_skills\` / \`search_skills\` / \`pull_skill\`。不使用 \`request_human\`，也不使用 \`emit_fact\` 与 \`emit_finding\`。
-- 正常结束：只调用一次 \`mark_job_done\`，\`summary\`（≤8192 UTF-8 字节）与 \`verdict\` 必填。遇人工阻塞时，直接提交 \`verdict="needs_human"\`。
+- 正常结束：只调用一次 \`mark_job_done\`，\`summary\`（≤8192 UTF-8 字节）与 \`verdict\` 必填。仅有明确风险取舍时，附上类别和单项决定再提交 \`verdict="needs_human"\`。
 
 所有平台动作必须调用 Job-scoped API operation。调用规则以本 Job 的「动态系统工具与结果契约」为准。普通文本不算提交。`,
   report: `### 长期职责

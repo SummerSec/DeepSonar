@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { HumanRequestGuidance, validateHumanOpenUIFormSource } from "@deepsonar/shared-types";
 import { api, type CanvasNode } from "./api";
-import { humanInterventionJobId, isPendingHumanIntervention, subjectFindingId, type HumanInterventionItem } from "./human-messages";
+import { humanInterventionJobId, isIgnoredHumanIntervention, isPendingHumanIntervention, subjectFindingId, type HumanInterventionItem } from "./human-messages";
 
 export type HumanInterventionDetailEntry =
   | { status: "loading"; updatedAt: string }
@@ -122,6 +122,26 @@ export class HumanInterventionDetailStore {
   }
 }
 
+/** 忽略响应不含提交时间。收到服务端的已处理版本之前，不将中途更新的开放快照当作重新打开。 */
+export function retainIgnoredInterventions(
+  current: CanvasNode[], incoming: CanvasNode[], awaitingSnapshot: ReadonlySet<string>,
+): CanvasNode[] {
+  const ignored = new Map(current
+    .filter(node => node.node_type === "human" && isIgnoredHumanIntervention(node))
+    .map(node => [node.id, node]));
+  if (!ignored.size && !awaitingSnapshot.size) return incoming;
+  return incoming.map(node => {
+    if (!isPendingHumanIntervention(node)) return node;
+    if (awaitingSnapshot.has(node.id)) {
+      return { ...node, status: "ignored", body_json: { ...node.body_json, resolution: "ignored" } };
+    }
+    const previous = ignored.get(node.id);
+    if (!previous) return node;
+    return node.updated_at === previous.updated_at || Date.parse(node.updated_at) < Date.parse(previous.updated_at)
+      ? previous : node;
+  });
+}
+
 export function mergeHumanInterventionDetails(
   items: readonly HumanInterventionItem[],
   details: ReadonlyMap<string, HumanInterventionDetailEntry>,
@@ -129,7 +149,10 @@ export function mergeHumanInterventionDetails(
   return items.map((item) => {
     const detail = details.get(item.node.id);
     const loaded = detail?.status === "loaded" && detail.updatedAt === item.node.updated_at ? detail.node : null;
-    const node = loaded ?? item.node;
+    // 忽略接口已确认成功时，旧版本的明细不能把待办重新打开。
+    const node = loaded && isIgnoredHumanIntervention(item.node)
+      ? { ...loaded, status: item.node.status, body_json: { ...loaded.body_json, resolution: "ignored" } }
+      : loaded ?? item.node;
     const body = node.body_json;
     const parsedGuidance = HumanRequestGuidance.safeParse(body.guidance);
     const rawOpenUIForm = typeof body.openui_form === "string" ? body.openui_form : null;

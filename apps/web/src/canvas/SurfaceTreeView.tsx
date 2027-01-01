@@ -1,3 +1,4 @@
+import { hasOpenPopup } from "../components/interactions/drawer-escape";
 /**
  * #1698 暴露面树（Surface Tree）纯只读拓扑视图。
  *
@@ -391,14 +392,23 @@ export function SurfaceTreeView({
     statusFilter,
   ]);
 
-  // Escape 键清除焦点高亮与详情抽屉
+  // Escape 键清除焦点高亮与详情抽屉（顶层模态或已消费事件时让位）
   useEffect(() => {
     if (!active) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setFocusId(null);
-        setSelectedNodeId(null);
-      }
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey
+      ) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]') || hasOpenPopup(document)) return;
+      setFocusId(null);
+      setSelectedNodeId(null);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

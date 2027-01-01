@@ -1,3 +1,4 @@
+import { useStreamScope } from "../use-stream-scope";
 import { type HumanOpenUIFormValues } from "@deepsonar/shared-types";
 import { CaretRight, File, X } from "@phosphor-icons/react";
 import { MessagesSquare } from "kubai-icons-react";
@@ -17,6 +18,7 @@ import {
 } from "../components/interactions/ActionPrimitives";
 import {
   EMPTY_HUMAN_FORM_DRAFT,
+  ordinaryDraftBody,
   InlineOpenUIHumanFormSwitch,
   useInlineOpenUIHumanForm,
 } from "../components/openui-human/InlineOpenUIHumanFormSlot";
@@ -85,7 +87,11 @@ export interface TaskGroupChatProps {
  * - 右侧群聊主时间线：聚合人工消息、跨 Agent 广播、人工求助与关键产出，避免并行工具流刷屏
  * - 底部输入框：默认发给 Hub（无活跃 Hub 时自动唤醒），输入 `@活跃成员` 定向注入，禁止 `@all` 群发打断
  */
-export function TaskGroupChat({
+export function TaskGroupChat(props: Parameters<typeof ScopedTaskGroupChat>[0]) {
+  return <ScopedTaskGroupChat key={useStreamScope()} {...props} />;
+}
+
+function ScopedTaskGroupChat({
   canvasId,
   projectId,
   jobs,
@@ -307,6 +313,13 @@ export function TaskGroupChat({
   const canSendGroup = Boolean(
     projectId && resolvedTarget && !recipientGuard.blocked && !requestGuard.guard.blocked && effectiveBody.length >= 1 && effectiveBody.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy,
   );
+
+  const preserveFormBody = () => {
+    const formatted = openuiForm.formDraft.formattedBody;
+    if (!mention.body && formatted) {
+      setDraft(mention.mentionToken ? `${mention.mentionToken} ${formatted}` : formatted);
+    }
+  };
 
   const insertGenericHubMention = () => {
     setSelectedChannel("group");
@@ -635,6 +648,8 @@ export function TaskGroupChat({
                   onRetry={requestGuard.bound.retry}
                   onConfirmChanged={requestGuard.confirmChanged}
                   onConfirmEnded={() => {
+                    const next = ordinaryDraftBody(mention.body, openuiForm.formDraft.formattedBody);
+                    if (next !== mention.body) setDraft(mention.mentionToken ? `${mention.mentionToken} ${next}` : next);
                     requestGuard.confirmEnded();
                     openuiForm.resetForm();
                   }}
@@ -686,13 +701,7 @@ export function TaskGroupChat({
                     disabled={busy}
                     onSelectForm={() => openuiForm.setComposerMode("form")}
                     onSelectText={() => {
-                      if (!mention.body && openuiForm.formDraft.formattedBody) {
-                        setDraft(
-                          mention.mentionToken
-                            ? `${mention.mentionToken} ${openuiForm.formDraft.formattedBody}`
-                            : openuiForm.formDraft.formattedBody,
-                        );
-                      }
+                      preserveFormBody();
                       openuiForm.setComposerMode("text");
                     }}
                   />

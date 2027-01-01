@@ -1,3 +1,4 @@
+import { SkillDrafts, useForgetSkillDrafts } from "./SkillBundleEditor";
 import { BookOpen, BookPlus, RotateCw } from "kubai-icons-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
@@ -58,9 +59,14 @@ function mergeCatalogItems(
   return merged;
 }
 
-export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps) {
+export function KnowledgeWorkbench(props: KnowledgeWorkbenchProps) {
+  return <SkillDrafts><KnowledgeWorkspace {...props} /></SkillDrafts>;
+}
+
+function KnowledgeWorkspace({ scope, projectId }: KnowledgeWorkbenchProps) {
   const [params, setParams] = useSearchParams();
   const { me } = useAuth();
+  const forget = useForgetSkillDrafts();
   const canRead = canAccessAnyScope(me, ["projects:read"]);
   const canWrite = canAccessAnyScope(me, ["projects:write"]) && me?.actor?.role !== "viewer";
   const actorProjectId = me?.actor?.project_id ?? "";
@@ -216,6 +222,7 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
       })
       .catch((error) => {
         if (!active || controller.signal.aborted || isAbortError(error) || listEpochRef.current !== epoch) return;
+        forget?.(projectId || projectFilter || "", error);
         setListError(formatKnowledgeError(error));
         setListLoading(false);
       });
@@ -654,7 +661,18 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
             scope={scope}
             boundProjectName={projectNameMap.get(actorProjectId || projectFilter) ?? shortRef(actorProjectId || projectFilter)}
             showProjectPicker={scope === "global" && !(actorProjectId || projectFilter)}
-            createProjectId={createProjectId}
+            createProjectId={effectiveCreateProject}
+            onSkillSaved={itemId => {
+              setCreateOpen(false);
+              setVersionId(null);
+              setParams(current => {
+                const next = new URLSearchParams(current);
+                if (scope === "global") next.set("project", effectiveCreateProject);
+                next.set("item", itemId);
+                return next;
+              });
+              setRefresh(v => v + 1);
+            }}
             projectOptions={projectOptions}
             onChangeCreateProject={(value) => { setCreateProjectId(value); setCreateFormError(null); }}
             draftTitle={draftTitle}

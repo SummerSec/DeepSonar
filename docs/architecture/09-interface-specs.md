@@ -49,11 +49,17 @@ Fact 列表、详情与人工动作响应的只读 `usage` 投影分别描述用
 
 ### 不限配额接口（#1123）
 
+**模型协议并发（#2076）**：`PATCH /global-settings` 按协议合并 `rules.maxConcurrentByProvider`。例如 `{"rules":{"maxConcurrentByProvider":{"gateway":null}}}` 只删除统一网关的上限，省略的协议保持原值。正整数设限，`0` 暂停新领取，`null` 不入库。协议与数值上限见[共享定义](../../packages/shared-types/src/index.ts)和 [OpenAPI](../../apps/scheduler/src/openapi.ts)。GET 与 PATCH 都返回保存后的规则、生效规则和 `active_by_provider`；占用按 Job 冻结的协议统计，计入 `claimed`、`provisioning`、`running`。
+
 `PATCH /global-settings` 的三个并发键接受 `null` 或 `1–1000` 整数；`0`、负数、小数、字符串和越界数返回 400 并指出字段。`rules` 表示已存声明，`effective_rules` 表示含环境变量与有限全局上限约束的生效投影：其中 `maxGlobalJobs` 与 `maxJobsPerProject` 未持久化且未配环境变量时为 `null`（不限），`maxConcurrentProvisioning` 未持久化且未配环境变量时默认 `2`（未落库覆盖的旧部署升级后同样按 `2` 生效；显式写入 `null` 或 `PROVISION_CONCURRENCY=unlimited` 维持不限）；未修改字段不回写生效值，显式 `null` 持久化并覆盖环境变量限制。全局/项目/角色/Job 运行时护栏同时支持 `shellCommandTimeoutSec` / `shell_command_timeout_sec`（`10–10800` 秒整数，默认 `300`，仅作用于受治理 CLI 的 bash/shell 命令，不覆盖文件读写、MCP 或子代理调用，非法值返回 400）。
 
 项目设置 `maxConcurrentJobs=null` 清除项目覆盖并继承全局，`0` 暂停新 claim；全局不限时仍允许显式有限项目值。项目列表 `max_concurrent_jobs` 与 Dashboard `global_cap` 均可为 `null`（无有限分母时 `utilization` 为 `null`）；`/dashboard/ops` 的 `jobs.concurrency.active` 与 `utilization` 仅统计实际占用执行槽位的 `claimed`、`provisioning`、`running`，排除 `pending` 与 `waiting_human`。`GET /health` 的 `concurrency_limits` 暴露三项当前全局生效值（字段 `null` 为不限，整对象 `null` 表示读数不可用），权限与就绪条件不变。
 
 Dashboard 汇总 `totals` 契约区分（#1995 / #2011 阶段 1）：`GET /dashboard/overview` 与 `GET /dashboard/ops` 均统一按所属项目有效 `minVerifySeverity` 收敛 Finding 统计并排除已驳回（`refuted`/`false_positive`）、归档（`archived`）与确认误报（`rejected_fp`），同时返回可选次级计数 `below_threshold_findings` 与 `excluded_or_archived_findings`。`GET /dashboard/overview` 的 `totals` 仍保留必填非负整数 `open_needs_human_findings`（开放处置集合 `open` / `accepted` / `human_reproducing`，`COALESCE(disposition, 'open')`），`distributions.findings` 保留原始 `verify_status` 分布键（含 `refuted`/`inconclusive` 以便与 `ops` 键集对称）；`GET /dashboard/ops` 的 `totals` 不包含 `open_needs_human_findings`，调用方不得将两个端点的 `totals` 共用同一类型。
+
+### 运行扩展快照（#2071）
+
+所选扩展沿用 `GET /jobs/:id` 的只读快照 `component_materialization_pack` 与准备记录 `runtime_evidence.prepared_component_pack`。Hub 的 `list_available_agent_clis` 同时返回 `pi_extensions`，列出扩展 ID、版本、最低镜像版本、兼容镜像及版本、出网要求和当前项目可用的镜像键，提案仍使用 `pi_extension_ids`。见[组件物化](../EXTENSION_MATERIALIZATION.md)。界面区分缺失快照、格式异常和明确无扩展。
 
 ### 退休运行镜像（#964）
 
@@ -212,6 +218,28 @@ FR-CRED-003 / NFR-OBS-001 复用 `GET /dashboard/usage` 的项目权限、画布
 - **完整性标识**：按记录显式标记截断（获 `findings:read` 授权时的发现上限、以及画布/等待人工/消息/决策说明上限或运行时上下文截断）、遗漏（缺失摘要/请求输入/未上报/未知/缺少账本行）、陈旧（状态指纹或目标修订陈旧、状态变更）及获取或执行失败。按项目和北京时间日历日提供历史聚合视图。
 - **权限矩阵与内容脱敏**：响应不包含 `goal_text`、`dispatched_prompt`、消息正文、画布标题、Finding 标题或任何凭据。响应以 `integrity_scope`（`all_sections` / `visible_sections_only`）显式标明聚合截断与完整性计数的统计范围，仅由 `findings:read` 决定，不泄露受限分段状态。仅 `projects:read` 时返回聚合 `totals`/`series`/`projects`（不含发现截断计数），`run_details_visible=false` 且 `runs` 为空；另有 `tasks:read` 时返回单次运行元数据与非发现分段字节；另有 `findings:read` 时才返回 `findings_summary`/`recent_confirmed_findings` 分段（含字节与计数）及 `summary_findings_truncated` 标记与聚合截断计数。
 
+### 人工投递与验证升级（#2098）
+
+Verify 通过 `mark_job_done` 提交 `verdict=needs_human` 时必须同时给出 `category=risk_acceptance` 和一条非空、最多 500 字符的 `single_decision`。无明确取舍或非风险分类的请求被拒绝，当前会话按反馈修正。技术性证据缺口使用 `rework`。预算耗尽和未知失败原因收口为未得出结论。未知原因计入 `deepsonar_verify_policy_gap_total`。
+
+人工消息列表给出 `delivery_blocked_reason`。未找到活动执行、运行端未就绪和等待恢复分别计为 `no_active_attempt`、`runtime_unavailable` 和 `resume_pending`。投递成功清除原因。Reaper 每轮最多回收 200 条超过十分钟且从未开始投递的本地消息，记为 `failed` 和 `planned_timeout`，同时更新节点并告警。按原因累加 `deepsonar_human_delivery_blocked_total`，不重发已开始的投递，不改变任务终态。
+
+#### 证据绑定的元数据更正
+
+Scheduler 在评估、补证或关闭验证轮次时，按当前 Finding 的归属项目与画布读取已成功的独立复核和测试事实。两种来源须来自不同作业，排除原始作业，要求非空预期与实际结果、测试步骤、相同修订及一致结论。拒绝来源不符、不可读、冲突、超出核对上限或与已冻结修订不一致的材料。更正仅写入 `findings.raw_json.verification_metadata`，详情接口可读，不能用来跳过原有确认门禁。
+
+- `fields.subject_revision` 取一致的证据版本，`scope` 包含画布、来源作业与该作业冻结的资产版本 ID。范围仅描述来源，不表示全部资产均已验证。`anchors` 各绑定一条复核和测试事实，按创建时间、ID 选取。最多核对 100 条成功来源事实和 100 个资产版本。
+- `POST /findings/:id/verification-metadata` 要求同项目的 `findings:read` 和 `findings:write`。更正传 `action=correct`、当前 `expected_change_id`（首次为 null）和完整 `fields`，平台重新计算并逐项比对。额外字段返回 400，过期、证据不一致或重复撤销返回 409。
+- 撤销传 `action=revert` 和当前可撤销的 `expected_change_id`。核对原审计与当前值一致后恢复上一份字段，替换变更编号并暂停自动更正，直到操作者再次提交通过核验的更正。审计动作 `finding.verification_metadata.correct`、`finding.verification_metadata.revert` 与修改同事务，保留操作者、依据、前后值。只读原始证据、冻结修订和历史轮次，严重度、技术判定与人工处置不参与更正。
+
+#### 验证升级统计
+
+`PATCH /global-settings` 的 `rules.verification_escalation` 接受 `{"v":1,"policy_gap_promote_threshold":5}`，版本可省略，阈值为 1 到 1000 的整数，未配置默认 5。项目不能覆盖。按项目与类别在 UTC 自然日内独立计数，跨画布串行判定，变更阈值对下一次判定生效，不重置当日计数。
+
+以 `finding.verification_escalation` 审计为准。自动升级按轮次和类别去重，无轮次时按 Finding 和类别去重。风险取舍、能力不足、缺少外部输入、补证无进展分开记录。未知原因直接记为策略缺口。达到阈值的当次及之后，同类新增请求收口为 `inconclusive`，不再建人工阻塞节点，不改以前的人工节点、人工操作或业务处置。已有轮次的 `requirements_json` 保留类别与升级结果。
+
+`GET /projects/:id/findings/summary?include_verification_escalations=true` 附加 `verification_escalations`，给出整个项目的当日分类实例数、缺口数、最近五个样本 Finding ID。该部分不跟随列表筛选，不返回原始错误或人工问题。进程指标 `deepsonar_verify_policy_gap_by_category_total` 只使用固定类别。没有新增任务队列。
+
 ### 人工等待恢复、效果结清与运维接口
 
 #### 历史 failed 新 Job 与预算归属
@@ -257,6 +285,8 @@ Web 将选中的首日零点和末日次日零点分别按浏览器本地时区�
 | `GET /projects/:id/canvases` | 按画布创建时间，与任务状态及知识整理历史条件相交。 |
 | `GET /findings` 和 `GET /projects/:id/findings/summary` | 按首次发现时间 `f.created_at` 筛选后分页、聚合；默认按所属项目有效 `minVerifySeverity` 收敛并排除 `refuted`/`false_positive`/`archived`/`rejected_fp`。支持 `attention_scope=default\|below_threshold\|excluded_or_archived\|all`（未显式传时尊重 `fingerprint`/`severity`/已驳回或归档筛选）。`project_total` 为默认活跃口径全量，另返回 `project_all_total`、`min_verify_severity`、`below_threshold_count`、`excluded_or_archived_count`。 |
 | `GET /projects/:id/reports` | 仅匹配成功报告的 `summary_json.generated_at`，先筛时间再按版本归组，省略空组。返回匹配的总报告版本及各已确认发现的区间内最新版本。 |
+
+项目与全局发现均通过 `risk_date` 生成首次发现时间范围，变更时回到第一页。清除时间筛选保留搜索词和其他筛选条件。
 
 历史报告列表按每项区间内最新版本展示和计数，正文及下载绑定命中的报告 ID。历史日期视图不判断当前是否过时，按生成时间倒序排列（同时间按报告 ID 稳定排序）。没有生成时间的导入报告和未完成的生成请求保留在「全部时间」。
 
@@ -391,7 +421,9 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 ### 项目知识接口（#752 与项目批次）
 
+- **知识文件包维护（#2120）**：全局、项目与任务的新建知识表单可切换到 Skill。可输入 SKILL.md、选择文本附件或导入目录，沿用共享文件包限制与既有人工写入接口。仅能基于当前生效版本修订，版本冲突保留本次草稿供对照。任务固定和当前内容按对应版本独立展示，不改变历史固定引用。
 - **Management 与 Control 职责**：Management API 的 `/projects/:id/knowledge` 提供按项目授权的目录、版本、work、评测、usage/feedback、receipt 查询、来源项目管理者的精确 Skill 授权与不可逆撤销（grant 校验版本已审批，不能以授权激活 candidate），以及人工点赞/踩/评语接口（`GET /projects/:id/knowledge/:itemId/human-reviews`、`PUT /projects/:id/knowledge/:itemId/human-review`、`DELETE /projects/:id/knowledge/:itemId/human-review`；写操作要求 `projects:write` 且非 `viewer`，每条目每操作者一票并写审计，与 `project_knowledge_usages` 及自动淘汰完全隔离）；`GET /knowledge` 提供按当前身份项目作用域与版本来源可见性在分页前过滤的跨项目知识目录；两类目录接口均支持分页前 `sort=helpful|updated|human_up|human_down|adoptions|hits|reads|inapplicable|failure|unrated` 与 `order=desc|asc`（默认 `sort=helpful`、`order=desc` 按 Agent 有用评价倒序，可选按更新时间、人工赞踩或当前可见生效版本的采纳/命中/读取/不适用/无用/未评价计数升降序，同分按 `updated_at DESC, id DESC` 兜底）及 `keywords_json` 标签检索。Job-scoped Control 提供搜索/读取、请求整理、提案、评测、审查与反馈；平台推导 project/Job/Attempt/stage，只读输入受冻结 manifest、audience 与当前权限约束。
+- **人工访问统计（#2120）**：管理端全局、项目、任务目录仅对已登录用户的非空查询记录返回页中的可见版本命中，任务计固定版本，其他计当前版本。零命中不产生版本计数。精确版本读取通过项目、来源与正文校验后记录，返回 `human_access.search_hits` 与 `human_access.reads`。计请求返回次数，自动刷新可重复计数，无法据此判断已读或采纳。API 令牌、内部调用和 Agent 不增加这两项计数。统计单独使用短事务，单条 SQL 限时 500ms，故障时检索页附 `human_access_unavailable=true`，版本返回 `human_access=null` 并提示统计不可用，不阻断正文或补记失败期间的数据。
 - **任务关联知识（#2053）**：`GET /canvases/:id/knowledge` 按本轮创建、修订或使用的固定版本 `pinned_version_id` 校验来源。当前版本单独授权，无可见生效版时 `current_*`、`generation`、`updated_at` 为 `null`。固定原文缺失或不可读时 `pinned_content_missing=true`，`title`、`pinned_title`、`pinned_summary` 为 `null`。后续编辑不改写固定版本。`query` 仅对返回的 `pinned_title`、`current_title` 和 `logical_key` 做不区分大小写的字面子串匹配，再对命中行应用 `offset`、`limit` 并计算 `next_offset`。仅当带检索词的首屏无匹配，且通过来源和类型筛选的记录中有历史标题不可读时，返回 `search_incomplete=true`，不返回数量或标识。精确版本详情的 `item.title` 仅读取该版原文，未提供字符串标题时为 `null`。
 - **版本来源（#2046）**：人类编辑、下架和恢复校验当前生效版本，没有生效版本时核对全部版本。版本详情、反馈、授权列表、新增授权和撤销版本均校验指定版本。私有送评候选或来源不可见时返回 `404`。授权人可读但来源受限时，跨项目授权返回 `409 KNOWLEDGE_GRANT_DENIED`。见[来源授权](../PROJECT_KNOWLEDGE.md#来源授权12862026-11-26)。
 - **知识提案来源（#2087）**：`propose_project_knowledge` 区分可修正的冻结来源失配（`KNOWLEDGE_SOURCE_NOT_FROZEN`）与无有效 maker 分配或越权（`KNOWLEDGE_SCOPE_DENIED`）。仅前者提示可用的冻结候选，见[知识拒绝反馈](../PROJECT_KNOWLEDGE.md#knowledgeskill-拒绝反馈903-切片)。
@@ -547,12 +579,14 @@ Control `graph_query` 支持分页只读 `plan_gap`，`submit_hub_decision` / `r
 | --- | --- | --- |
 | 认证/作用域 | 未认证、项目越界、token 过期/撤销 | 停止调用并重走管理授权，不可用新输入绕过 scope |
 | 操作/状态 | operation 不存在、不在 allowlist、Job 非运行态、状态冲突 | 读取当前 capability/Job 状态；权限与错误状态 fail closed |
+| 请求体（#2075） | 操作 POST 返回 `413 CONTROL_BODY_TOO_LARGE`（`accepted: false`、`model_correctable`、`retryable: false`） | 不原样重试。缩短内联参数，或在操作支持时使用 `payload_file`、拆分事件。先前请求若效果未知，先对账；否则修正后用新的 `Idempotency-Key` 提交。 |
 | 输入/引用 | 未知字段、坏 UUID、不可见节点/Finding、超字节/计数 | `model_correctable` 时按反馈重读有界状态并用新 key 修正 |
 | 速率/瞬态 | 429、Provider/Handler 暂不可用、Gateway stream 截断 | 仅按反馈延迟与预算重试同语义，不重放未知效果 |
 | 事务回滚（#2066） | Control API 返回 `503 DATABASE_CONFLICT_EXHAUSTED`（`transient_retryable`、`retryable: true`） | 本次事务已整体回滚，未产生外部副作用。稍后用原 `Idempotency-Key`、相同请求内容和提案版本重试。平台不缓存该错误，也不计入处理器连续失败次数。 |
 | 外部效果 | effect 已发出但结果不明、清理回执缺失 | `unknown_external_effect`，保留 effect id 转对账或人工 |
 | 永久失败 | 工具未准入、快照/权限不匹配、禁止的控制文件 | `permanent_failure`，停止自动重试并转失败/人工处理 |
 
+- **请求体与事件分层限额（#2075，核对日期 2027-01-01）**：只有 `POST /control/v1/jobs/{jobId}/operations/{operationId}` 与 `deepsonar-ctl` 共用 [4 MiB 请求体上限](../../packages/shared-types/src/index.ts)。普通路由的默认上限仍为 1 MiB。请求体在限额内仍须通过操作校验。语义事件和 `payload_file` 各限 256 KiB；例如 `emit_fact` 通过字段校验后，语义载荷超限会收到 `422 invalid_payload` 和修正提示。CLI 对本地超限输入报 `payload_too_large`，不发请求。服务端在解析阶段拒绝超限请求，不调用操作处理器、不计入连续失败、不预留幂等键。返回的 `repair.expected` 标明字节上限，`note` 与 `repair.next_action` 一致。CLI 收到 413 时输出修正提示，退出码为 2。
 - **规范包络**：规范要求 [`RepairFeedback`](../../packages/shared-types/src/repair-feedback.ts) 至少包含版本、`category`、`code`、`operation`、`path`、脱敏 `message`、`expected`、`observed_shape`（仅描述类型/长度/计数，不回显不可信正文、凭据、Provider 原文或堆栈）、`current_state_ref`、`accepted_effects`、`idempotency_key`、`proposal_revision`、`repair_attempt`、`remaining_budget` 与 `next_action`。
 - **覆盖缺口与修复纪律**：当前仅部分 Control schema/语义校验路径构造完整 envelope，auth、allowlist、部分状态错误及 Hub/Verify/Completion Gate 尚未完全统一（登记于 [D-03 实现债务](12-risks-and-tech-debt.md#2-当前实现债务)，不反向缩小规范）。模型可修正错误须重读当前状态并换新 proposal revision 与 `Idempotency-Key`；瞬态错误遵守 retry delay；未知效果禁止自动重放。
 - **本地缺 done 诊断（#951 / #1624）**：`executeReal` 运行结束后本地未观察到 done 时使用 `AGENT_COMPLETION_UNOBSERVED`，原 runner 或语义错误保留原分类。诊断写入现有 Job Evidence stream 并按项目/Job 权限读取，不新增公开 transcript 或恢复接口；原控制回执经 Job/Attempt/snapshot/receipt identity 校验后只投影元数据，结束前最近一次宿主控制面拒绝仅以脱敏操作名、错误码及白名单 `analysis_complete_gate` 阻塞键透传至用户可见消息，不透传自由文本；接纳或 done 事件不代表 Job 最终成功，读取不可用不代表零用量或可重放。终态 token 失效后由有权用户经 Job 详情/证据排查，见[完成失败诊断](../AGENT_REPAIR_LIFECYCLE.md#完成失败诊断候选951)。
@@ -642,4 +676,5 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
 
 - **异步分面与快路径查询**：`GET /traffic-audit`、`GET /projects/{id}/traffic` 与 `GET /canvases/{id}/traffic` 支持 `include_facets=false` 与 `include_total=false` 以跳过分面与全量计数，对应的分面、会话与总条数由 `GET /traffic-audit/facets`、`GET /projects/{id}/traffic/facets` 与 `GET /canvases/{id}/traffic/facets`（均要求 `tasks:read` 与同项目范围校验）独立异步返回。
 - **大流量外置正文与流式下载**：内部回传面增加 `POST /internal/traffic-audit/v1/attempts/:attemptId/blobs`（独立 per-Attempt `ingestToken` 鉴权，不进管理面 OpenAPI），用于 O(1) 内存流式接收大流量正文；管理面 `GET /traffic-audit/{id}/raw` 对外置正文返回有界前段预览，`GET /traffic-audit/{id}/download?part=envelope|request|response`（`tasks:read` 与同项目边界）流式输出完整字节。
+- **回传丢弃计数（#2082）**：内部 `/ingest` 成功回执的 `skipped` 是该批未通过校验的条数。侧车按本批条数扣除跳过数，下一轮提交累计 `dropped_total` 和 `shipper_dropped` 告警。空队列也要提交，调度器按同一运行尝试的累计值去重。外置文件失败只保留状态码和格式安全的错误码。
 - **两级保留天数配置**：`PATCH /global-settings` 的 `rules.traffic_audit_retention_days` 配置全局默认保留天数（整数 `1–3650` 或 `null` 恢复默认，项目设置拒绝）；`PATCH /projects/{id}/traffic-audit-policy` 的 `retention_days` 支持整数单独覆盖或传 `null` 恢复继承全局默认，变更仅影响新采集记录。详见[审计范围与留存专题](../AUDIT_EVIDENCE_RETENTION.md#5-网络流量审计1484)。

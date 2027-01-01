@@ -445,7 +445,7 @@ export function createHubOrchestrationApplication(
         await tx`
           UPDATE canvas_nodes SET status = 'analysis_complete',
             body_json = body_json || ${tx.json({
-              conclusion: `Hub 决策轮次达上限 ${limitLabel}；未完成 Finding 已收口为 needs_human，自动进入报告。`,
+              conclusion: `Hub 决策轮次达上限 ${limitLabel}；剩余验证已按预算耗尽收口为未得出结论，自动进入报告。`,
               guardrail: "budget_exhausted",
               hub_rounds_used: Number(count),
               hub_round_limit: limitLabel,

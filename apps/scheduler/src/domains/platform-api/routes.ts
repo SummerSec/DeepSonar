@@ -9,9 +9,9 @@ import { invokeDurableCompletion } from "./completion.js";
 import { readCompletionExecutionState } from "./completion-state.js";
 import { readCompletionReceipt } from "../event-ingestion/completion-receipt.js";
 import { createHash, randomUUID } from "node:crypto";
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { errorCodes, type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import rateLimit from "@fastify/rate-limit";
-import { ControlToolPayloadSchemas, KNOWLEDGE_OPERATION_IDS, REQUEST_SHARED_ASSET_OPERATION, SUBMIT_RUNTIME_TOOL_REQUEST_OPERATION, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
+import { CONTROL_REQUEST_BODY_MAX_BYTES, ControlToolPayloadSchemas, KNOWLEDGE_OPERATION_IDS, REQUEST_SHARED_ASSET_OPERATION, SUBMIT_RUNTIME_TOOL_REQUEST_OPERATION, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
 import { readSharedAssetDeliveryReceipt, type SharedAssetDeliveryRuntime } from "../shared-assets/on-demand-delivery.js";
 import {
   authenticateJobCapabilityToken,
@@ -23,6 +23,7 @@ import {
   buildPlatformOpenApiDocument,
   getPlatformOperation,
   parseCapabilitiesView,
+  PLATFORM_OPERATION_IDS,
   type PlatformOperationDefinition,
 } from "./operations.js";
 import {
@@ -590,6 +591,23 @@ export function registerPlatformControlRoutes(
 
   void app.register(async (rateLimited) => {
     await rateLimited.register(rateLimit, { global: false });
+    rateLimited.setErrorHandler<unknown, { Params: CapabilityRequest["params"] }>((error, req, reply) => {
+      if (!(error instanceof errorCodes.FST_ERR_CTP_BODY_TOO_LARGE)) throw error;
+      // 解析早于鉴权和幂等预留，只回显已注册的操作名，不推断历史请求的执行结果。
+      const nextAction = "缩短内联 payload，或按操作支持的方式改用 payload_file、拆分事件。旧请求结果未知时先对账，否则修正后用新的 Idempotency-Key 重新提交。";
+      const body = controlRuntimeRejection({
+        operation: PLATFORM_OPERATION_IDS.find(id => id === req.params.operationId) ?? "control",
+        code: "CONTROL_BODY_TOO_LARGE",
+        category: "model_correctable",
+        retryable: false,
+        message: `请求体超过 ${CONTROL_REQUEST_BODY_MAX_BYTES} 字节，本次操作未执行。`,
+        path: "body",
+        details: { expected: { kind: "utf8_bytes_max", max: CONTROL_REQUEST_BODY_MAX_BYTES } },
+        next_action: nextAction,
+      });
+      body.repair.remaining_budget = {};
+      return reply.code(413).send(attachAgentResponseNote(body, nextAction));
+    });
     const controlRateLimit = { config: { rateLimit: { max: 1_200, timeWindow: "1 minute" } } };
     rateLimited.get("/control/v1/jobs/:jobId/capabilities", controlRateLimit, sendCapabilities);
     rateLimited.get("/control/v1/jobs/:jobId/agent/capabilities_list", controlRateLimit, sendCapabilities);
@@ -683,7 +701,7 @@ export function registerPlatformControlRoutes(
     });
   });
 
-  rateLimited.post("/control/v1/jobs/:jobId/operations/:operationId", controlRateLimit, async (req, reply) => {
+  rateLimited.post("/control/v1/jobs/:jobId/operations/:operationId", { ...controlRateLimit, bodyLimit: CONTROL_REQUEST_BODY_MAX_BYTES }, async (req, reply) => {
     const typed = req as CapabilityRequest;
     const principal = await authenticateRequest(typed, reply);
     if (!principal) return;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { after } from "node:test";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
@@ -247,3 +247,10 @@ test("#1304 固定逆序落库时 started 不得覆盖 completed", { skip: datab
     await deleteProjectsLeavingAuditShells(sql, [projectId]);
   }
 });
+
+if (databaseUrl) {
+  after(async () => {
+    const { sql } = await import("../../db.js");
+    await sql.end({ timeout: 5 });
+  });
+}

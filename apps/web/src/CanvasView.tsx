@@ -1,3 +1,4 @@
+import { useStreamScope } from "./use-stream-scope";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
@@ -61,10 +62,16 @@ export { CANVAS_BROADCAST_POLL_MS, CANVAS_DELTA_POLL_MS, CANVAS_MESSAGE_POLL_MS 
 /** ELK 已迁入单例 Web Worker，避免主线程卡顿，支持更高节点阈值后才回退动态列布局。 */
 export const ELK_NODE_THRESHOLD = 600;
 
-export function CanvasView({
+export function CanvasView(props: Parameters<typeof ScopedCanvasView>[0]) {
+  return <ScopedCanvasView key={useStreamScope()} {...props} />;
+}
+
+function ScopedCanvasView({
   canvasId,
   active = true,
   onData,
+  onLoadError,
+  retryKey,
   trace,
   focusNodeId,
   findingIdByNodeId,
@@ -79,6 +86,8 @@ export function CanvasView({
   /** 非过程画布 Tab 时停渲染 Job/节点抽屉，避免盖住列表（#219）。 */
   active?: boolean;
   onData?: (data: CanvasData) => void;
+  onLoadError?: (error: string | null) => void;
+  retryKey?: number;
   trace?: FindingTrace | null;
   focusNodeId?: string | null;
   findingIdByNodeId?: ReadonlyMap<string, string>;
@@ -137,6 +146,8 @@ export function CanvasView({
     canvasRootRef,
     focusNodeId,
     onData,
+    onLoadError,
+    retryKey,
     onResetCanvas: resetProjectionState,
   });
 

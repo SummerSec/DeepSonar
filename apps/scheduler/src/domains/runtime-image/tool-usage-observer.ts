@@ -301,7 +301,7 @@ const NOOP_OBSERVER: RuntimeImageToolUsageObserver = {
 
 /**
  * 为单次 Job Attempt 创建镜像工具白名单观测器。
- * 无论是否命中工具，只要在结束时 flush 且 Attempt 有效，就会登记 `runtime_image_tool_usage_runs`
+ * 仅在结束时 flush 且清单、命令缓冲及写入均完整时登记 `runtime_image_tool_usage_runs`
  * 以区分「已覆盖运行但未观测到直接调用」与「未采集的历史运行」。
  */
 export type RuntimeImageToolUsageObserverInit = {
@@ -340,16 +340,18 @@ export function createRuntimeImageToolUsageObserver(
     flushIntervalMs: deps.flushIntervalMs ?? OBSERVE_FLUSH_INTERVAL_MS,
   };
 
-  let whitelistPromise: Promise<Map<string, string>> | null = null;
+  let whitelistPromise: Promise<Map<string, string> | null> | null = null;
   let whitelistLoaded: Map<string, string> | null = null;
   const pendingShellCommands: string[] = [];
-  let pendingCommandCount = 0;
-  const pendingToolCounts = new Map<string, number>();
-  let runRowEnsured = false;
+  let commandCount = 0;
+  let overflowed = false;
+  // 每个规范工具最多一个累计值。按快照写入，提交结果不明时再次刷新也不会重复累计。
+  const toolCounts = new Map<string, number>();
+  const persistedCounts = new Map<string, number>();
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let flushTail: Promise<void> = Promise.resolve();
 
-  const loadWhitelist = (): Promise<Map<string, string>> => {
+  const loadWhitelist = (): Promise<Map<string, string> | null> => {
     if (!whitelistPromise) {
       whitelistPromise = (async () => {
         try {
@@ -360,6 +362,7 @@ export function createRuntimeImageToolUsageObserver(
             LIMIT 1
           `;
           const rawTools = rows[0]?.tools_json;
+          if (!Array.isArray(rawTools)) throw new Error("runtime image tool manifest unavailable");
           const entries = normalizeRuntimeImageTools(rawTools);
           whitelistLoaded = buildRuntimeImageToolWhitelist(entries);
           return whitelistLoaded;
@@ -368,17 +371,16 @@ export function createRuntimeImageToolUsageObserver(
             jobId: resolved.jobId,
             versionId: resolved.runtimeImageVersionId,
           });
-          whitelistLoaded = new Map();
-          return whitelistLoaded;
+          return null;
         }
-      })();
+      })().finally(() => { whitelistPromise = null; });
     }
     return whitelistPromise;
   };
 
   const recordCommandMatches = (command: string, whitelist: ReadonlyMap<string, string>) => {
     for (const canonical of extractMatchedToolsFromShellCommand(command, whitelist)) {
-      pendingToolCounts.set(canonical, (pendingToolCounts.get(canonical) ?? 0) + 1);
+      toolCounts.set(canonical, (toolCounts.get(canonical) ?? 0) + 1);
     }
   };
 
@@ -386,59 +388,61 @@ export function createRuntimeImageToolUsageObserver(
     if (flushTimer) return;
     flushTimer = setTimeout(() => {
       flushTimer = null;
-      void flush();
+      void queueFlush(false);
     }, resolved.flushIntervalMs);
     if (typeof flushTimer.unref === "function") flushTimer.unref();
   };
 
-  const performFlush = async (): Promise<void> => {
+  const performFlush = async (final: boolean): Promise<void> => {
     const whitelist = whitelistLoaded ?? (await loadWhitelist());
+    if (!whitelist) return;
     while (pendingShellCommands.length > 0) {
       const cmd = pendingShellCommands.shift()!;
       recordCommandMatches(cmd, whitelist);
     }
-    const commandDelta = pendingCommandCount;
-    pendingCommandCount = 0;
-    const entries = [...pendingToolCounts.entries()];
-    pendingToolCounts.clear();
-
-    if (runRowEnsured && commandDelta === 0 && entries.length === 0) return;
-    const matchedDelta = entries.reduce((sum, [, count]) => sum + count, 0);
+    const seen = commandCount;
+    const entries = [...toolCounts].filter(([name, count]) => persistedCounts.get(name) !== count);
+    const complete = final && !overflowed;
+    if (!complete && !entries.length) return;
+    const matched = [...toolCounts.values()].reduce((sum, count) => sum + count, 0);
 
     try {
-      await resolved.db`
-        INSERT INTO runtime_image_tool_usage_runs (
-          job_id, attempt_id, project_id, runtime_image_id, runtime_image_version_id,
-          image_key, tools_manifest_sha256, shell_commands_seen, matched_tool_invocations,
-          first_observed_at, last_observed_at
-        ) VALUES (
-          ${resolved.jobId}, ${resolved.attemptId}, ${resolved.projectId},
-          ${resolved.runtimeImageId}, ${resolved.runtimeImageVersionId},
-          ${resolved.imageKey}, ${resolved.toolsManifestSha256},
-          ${commandDelta}, ${matchedDelta}, now(), now()
-        )
-        ON CONFLICT (job_id, attempt_id) DO UPDATE SET
-          shell_commands_seen = runtime_image_tool_usage_runs.shell_commands_seen + EXCLUDED.shell_commands_seen,
-          matched_tool_invocations = runtime_image_tool_usage_runs.matched_tool_invocations + EXCLUDED.matched_tool_invocations,
-          last_observed_at = now()
-      `;
-      runRowEnsured = true;
-
-      for (const [toolName, count] of entries) {
-        await resolved.db`
-          INSERT INTO runtime_image_tool_usages (
-            project_id, job_id, attempt_id, runtime_image_id, runtime_image_version_id,
-            image_key, tool_name, invocation_count, source_kind, first_observed_at, last_observed_at
+      await resolved.db.begin(async (tx) => {
+        for (const [toolName, count] of entries) {
+          await tx`
+            INSERT INTO runtime_image_tool_usages (
+              project_id, job_id, attempt_id, runtime_image_id, runtime_image_version_id,
+              image_key, tool_name, invocation_count, source_kind, first_observed_at, last_observed_at
+            ) VALUES (
+              ${resolved.projectId}, ${resolved.jobId}, ${resolved.attemptId},
+              ${resolved.runtimeImageId}, ${resolved.runtimeImageVersionId},
+              ${resolved.imageKey}, ${toolName}, ${count}, 'shell_command_whitelist', now(), now()
+            )
+            ON CONFLICT (job_id, attempt_id, runtime_image_version_id, tool_name) DO UPDATE SET
+              invocation_count = GREATEST(runtime_image_tool_usages.invocation_count, EXCLUDED.invocation_count),
+              last_observed_at = now()
+          `;
+        }
+        // 周期刷新仅保存已观测的正向证据。执行器的 finally 才有资格登记完整覆盖。
+        if (!complete || seen !== commandCount) return;
+        await tx`
+          INSERT INTO runtime_image_tool_usage_runs (
+            job_id, attempt_id, project_id, runtime_image_id, runtime_image_version_id,
+            image_key, tools_manifest_sha256, shell_commands_seen, matched_tool_invocations,
+            first_observed_at, last_observed_at
           ) VALUES (
-            ${resolved.projectId}, ${resolved.jobId}, ${resolved.attemptId},
+            ${resolved.jobId}, ${resolved.attemptId}, ${resolved.projectId},
             ${resolved.runtimeImageId}, ${resolved.runtimeImageVersionId},
-            ${resolved.imageKey}, ${toolName}, ${count}, 'shell_command_whitelist', now(), now()
+            ${resolved.imageKey}, ${resolved.toolsManifestSha256},
+            ${seen}, ${matched}, now(), now()
           )
-          ON CONFLICT (job_id, attempt_id, runtime_image_version_id, tool_name) DO UPDATE SET
-            invocation_count = runtime_image_tool_usages.invocation_count + EXCLUDED.invocation_count,
+          ON CONFLICT (job_id, attempt_id) DO UPDATE SET
+            shell_commands_seen = GREATEST(runtime_image_tool_usage_runs.shell_commands_seen, EXCLUDED.shell_commands_seen),
+            matched_tool_invocations = GREATEST(runtime_image_tool_usage_runs.matched_tool_invocations, EXCLUDED.matched_tool_invocations),
             last_observed_at = now()
         `;
-      }
+      });
+      for (const [name, count] of entries) persistedCounts.set(name, count);
     } catch (err) {
       warnSwallowedError("runtime-image-tool-observer", "flush_usage", err, {
         jobId: resolved.jobId,
@@ -447,12 +451,13 @@ export function createRuntimeImageToolUsageObserver(
     }
   };
 
-  const flush = (): Promise<void> => {
+  const queueFlush = (final: boolean): Promise<void> => {
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
     }
-    flushTail = flushTail.then(performFlush, performFlush);
+    const run = () => performFlush(final);
+    flushTail = flushTail.then(run, run);
     return flushTail;
   };
 
@@ -463,15 +468,17 @@ export function createRuntimeImageToolUsageObserver(
     observeStreamEvent(toolName: string, input: unknown): void {
       const command = extractShellCommandFromToolEvent(toolName, input);
       if (!command) return;
-      pendingCommandCount += 1;
+      commandCount += 1;
       if (whitelistLoaded) {
         recordCommandMatches(command, whitelistLoaded);
       } else if (pendingShellCommands.length < 256) {
         // 仅在首次异步白名单加载完成前的极短窗口内存暂存，flush 时立即清空，绝不落库。
         pendingShellCommands.push(command);
+      } else {
+        overflowed = true;
       }
       scheduleFlush();
     },
-    flush,
+    flush: () => queueFlush(true),
   };
 }

@@ -1,3 +1,6 @@
+import { changeVerificationMetadata, VerificationMetadataChange } from "../../verify-metadata.js";
+import { actorHasScope } from "../../auth.js";
+import { readEscalations } from "../../verify-escalation.js";
 import { readCandidatePage } from "../project-finding-research/candidate-read.js";
 import { FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { DeviceNotAuthorizedError, freezeSnapshotDeviceRequirement } from "../device/index.js";
@@ -146,7 +149,37 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
     const filters = parseFindingQuery({ ...(req.query as Record<string, unknown>), project_id: id });
     const summary = await loadProjectFindingsSummary(id, filters);
     if (!summary) return reply.code(404).send({ error: "project not found", error_code: "NOT_FOUND" });
+    if ((req.query as { include_verification_escalations?: string }).include_verification_escalations === "true") {
+      if (req.actor?.projectId && req.actor.projectId !== id) return reply.code(403).send({ error: "project scope denied" });
+      return { ...summary, verification_escalations: await readEscalations(sql, id) };
+    }
     return summary;
+  });
+
+  app.post("/findings/:id/verification-metadata", async (req, reply) => {
+    const actor = req.actor;
+    if (!actor || !actorHasScope(actor, "findings:write") || !actorHasScope(actor, "findings:read")) {
+      return reply.code(403).send({ error_code: "FINDING_METADATA_DENIED" });
+    }
+    const { id } = req.params as { id: string };
+    const command = VerificationMetadataChange.safeParse(req.body);
+    if (!isUuid(id) || !command.success) return reply.code(400).send({ error_code: "INVALID_VERIFICATION_METADATA" });
+    return sql.begin(async transaction => {
+      const tx = asSqlExecutor(transaction);
+      const [origin] = await tx`SELECT f.project_id,j.canvas_id FROM findings f
+        JOIN jobs j ON j.id=f.job_id AND j.project_id=f.project_id WHERE f.id=${id}
+        AND (${actor.projectId}::uuid IS NULL OR f.project_id=${actor.projectId}::uuid)`;
+      if (!origin?.canvas_id || !await lockCanvasForConvergence(tx, origin.canvas_id)) {
+        reply.code(404);
+        return { error_code: "FINDING_NOT_FOUND" };
+      }
+      const result = await changeVerificationMetadata(tx, {
+        projectId: origin.project_id, canvasId: origin.canvas_id, findingId: id,
+      }, { actorType: actor.type, actorId: actor.id ?? actor.name, requestId: req.id, mutation: command.data });
+      if (result) return result;
+      reply.code(409);
+      return { error_code: "VERIFICATION_METADATA_CONFLICT", error: "当前版本或证据与更正请求不一致，请刷新后再核对。" };
+    });
   });
 
   app.patch("/findings/:id/verify-status", async (req, reply) => {

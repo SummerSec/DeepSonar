@@ -1,4 +1,4 @@
-import { ControlToolInputSchemasJson, RepairFeedbackJsonSchema } from "@deepsonar/shared-types";
+import { CONTROL_REQUEST_BODY_MAX_BYTES, ControlToolInputSchemasJson, RepairFeedbackJsonSchema } from "@deepsonar/shared-types";
 import { buildCapabilitiesNote, buildOpenApiNote } from "./agent-note.js";
 
 /** JSON Schema shape used by the dynamic Job-scoped OpenAPI projection. */
@@ -48,7 +48,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   list_available_agent_clis: {
     summary: "List Agent CLIs available to the current Hub Job",
-    description: "Return the project-enabled Agent CLI allowlist (pi / dsh) with soft-default markers. Hub may propose agent_cli from this catalog; omitting lets authorized provider/model candidates determine the CLI, with explicit project/global preferences used only to resolve cross-CLI ambiguity.",
+    description: "Return the project-enabled Agent CLI allowlist (pi / dsh) with soft-default markers and pi_extensions. Only propose available IDs for a listed available_image_keys entry. Hub may propose agent_cli from this catalog; omitting lets authorized provider/model candidates determine the CLI, with explicit project/global preferences used only to resolve cross-CLI ambiguity.",
     readOnly: true,
     eventType: null,
   },
@@ -276,7 +276,7 @@ const MARK_JOB_DONE_NON_VERIFY_DESCRIPTION =
   `Submit the final Job summary (only summary is accepted for non-verify Jobs; do not provide verdict or missing_evidence) ${MARK_JOB_DONE_RECEIPT_GUIDANCE}`;
 
 const MARK_JOB_DONE_VERIFY_DESCRIPTION =
-  `Submit the final verification summary and required verdict (include non-empty missing_evidence only when verdict is "rework"; omit missing_evidence for other verdicts) ${MARK_JOB_DONE_RECEIPT_GUIDANCE}`;
+  `Submit the final verification summary and required verdict (include non-empty missing_evidence only when verdict is "rework"; omit missing_evidence for other verdicts). Only use needs_human for risk acceptance with category=risk_acceptance and one single_decision ${MARK_JOB_DONE_RECEIPT_GUIDANCE}`;
 
 export function isVerifyJobType(jobType?: string | null): boolean {
   return jobType === "verify_finding" || jobType === "verify";
@@ -316,6 +316,8 @@ function projectMarkJobDoneOperation(
   }
 
   delete properties.verdict;
+  delete properties.category;
+  delete properties.single_decision;
   delete properties.missing_evidence;
   inputSchema.properties = properties;
   inputSchema.required = rawRequired.filter((field) => field !== "verdict" && field !== "missing_evidence");
@@ -716,6 +718,7 @@ export function buildPlatformOpenApiDocument(input: {
           "400": { description: "Input or idempotency key is invalid", content: { "application/json": { schema: errorSchema() } } },
           "403": { description: "Operation is not in the token allowlist", content: { "application/json": { schema: errorSchema() } } },
           "409": { description: "Idempotency key conflicts or Job is no longer active", content: { "application/json": { schema: errorSchema() } } },
+          "413": { description: `请求体超过 ${CONTROL_REQUEST_BODY_MAX_BYTES} 字节。CONTROL_BODY_TOO_LARGE（model_correctable，retryable=false）：本次操作未执行，缩小请求后用新的 Idempotency-Key 重提。`, content: { "application/json": { schema: errorSchema() } } },
           "422": { description: "Scheduler semantic validation rejected the operation", content: { "application/json": { schema: errorSchema() } } },
           "429": { description: "Scheduler semantic-event budget is temporarily exhausted", content: { "application/json": { schema: errorSchema() } } },
           "500": { description: "Runtime handler failed without a business rejection", content: { "application/json": { schema: errorSchema() } } },

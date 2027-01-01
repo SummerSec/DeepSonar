@@ -641,7 +641,10 @@ export function TasksPage() {
       ? "goal"
       : "standard";
   const [project, setProject] = useState<Project | undefined>();
-  const [filter, setFilter] = useState<TaskListFilter>("");
+  const attentionUrl = useMemo(() => readTaskAttentionUrlState(searchParams), [searchParams]);
+  const updateAttentionUrl = (patch: Parameters<typeof applyTaskAttentionUrlState>[1]) => setSearchParams((prev) => applyTaskAttentionUrlState(prev, patch), { replace: true });
+  const { filter } = attentionUrl;
+  const setFilter = (next: TaskListFilter) => updateAttentionUrl({ task_filter: next });
   const filterControl = useRef<HTMLDivElement>(null);
   const focusFilter = () => filterControl.current?.querySelector<HTMLButtonElement>('[role="combobox"]')?.focus();
   const clearFilter = () => {
@@ -653,15 +656,23 @@ export function TasksPage() {
   const [creating, setCreating] = useState(
     initialSeedIds.length > 0 || initialAssetInputs.length > 0 || initialModeParam === "goal",
   );
+  const closeCreation = () => {
+    setCreating(false);
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      for (const key of ["compose", "mode", "asset_version", "asset_sha256", "asset_id", "asset_ver", "asset_key"]) {
+        next.delete(key);
+      }
+      return next;
+    }, { replace: true });
+  };
   const [goalRefreshKey, setGoalRefreshKey] = useState(0);
   const [clock, setClock] = useState(() => Date.now());
 
   const listStatus: TaskListStatus = filter === "archived" || filter === "knowledge_history" ? filter : "active";
   const dateValue = searchParams.get("task_date");
   const range = useMemo(() => timeQuery(readDates(dateValue)), [dateValue]);
-  const attentionUrl = useMemo(() => readTaskAttentionUrlState(searchParams), [searchParams]);
   const focusBypassed = shouldAutoBypassTaskFocus({ listStatus, filter, hasDateRange: Boolean(range) });
-  const updateAttentionUrl = (patch: Parameters<typeof applyTaskAttentionUrlState>[1]) => setSearchParams((prev) => applyTaskAttentionUrlState(prev, patch), { replace: true });
   const toggleTaskBucket = (bucketId: TaskFoldBucketId) => {
     const next = new Set(attentionUrl.expandedBuckets);
     if (next.has(bucketId)) next.delete(bucketId); else next.add(bucketId);
@@ -683,6 +694,7 @@ export function TasksPage() {
 
   const runningSummary = useMemo(() => summarizeRunningCanvases(canvases), [canvases]);
 
+  const tasksWithFindings = useMemo(() => canvases.filter(c => c.finding_count > 0), [canvases]);
   const filtered = useMemo(() => {
     if (filter === "active") return canvases.filter(c => deriveCanvasLifecycle(c, clock).isActive);
     if (filter === "unfinished") return canvases.filter((c) => {
@@ -705,9 +717,9 @@ export function TasksPage() {
       );
     });
     if (filter === "running") return filterActualRunningCanvases(canvases);
-    if (filter === "findings") return canvases.filter((c) => c.finding_count > 0);
+    if (filter === "findings") return tasksWithFindings;
     return canvases;
-  }, [canvases, filter, clock]);
+  }, [canvases, filter, clock, tasksWithFindings]);
   const attentionPartition = useMemo(() => partitionTasksByAttention(filtered, clock), [filtered, clock]);
   const {
     handleToggleExecution,
@@ -721,7 +733,6 @@ export function TasksPage() {
   } = useTaskListActions({ projectId, filter, setCanvases, flash });
   if (!projectId) return null;
   const activeCount = canvases.filter(c => deriveCanvasLifecycle(c, clock).isActive).length;
-  const findingCount = canvases.reduce((total, canvas) => total + canvas.finding_count, 0);
   const visibleCount = canvases.length;
   const isViewScopeFilter = filter === "" || filter === "unfinished" || filter === "knowledge_history" || filter === "archived";
 
@@ -772,7 +783,7 @@ export function TasksPage() {
           visibleCount={visibleCount}
           activeCount={activeCount}
           runningSummary={runningSummary}
-          findingCount={findingCount}
+          tasksWithFindingsCount={tasksWithFindings.length}
           onSelectFilter={setFilter}
         />
         <ProjectDateFilter dateKey="task_date" compact />
@@ -809,14 +820,10 @@ export function TasksPage() {
               initialChainMode={initialChainMode}
               initialAssetInputs={initialAssetInputs}
               flash={flash}
-              onCancel={() => {
-                setCreating(false);
-                setSearchParams(dateValue ? { task_date: dateValue } : {}, { replace: true });
-              }}
+              onCancel={closeCreation}
               onGoalStarted={() => {
-                setCreating(false);
+                closeCreation();
                 setGoalRefreshKey((key) => key + 1);
-                setSearchParams(dateValue ? { task_date: dateValue } : {}, { replace: true });
               }}
               onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)}
             />
@@ -861,7 +868,7 @@ export function TasksPage() {
                         index={offset + index}
                         clock={clock}
                         onToggleExecution={(item, paused) => void handleToggleExecution(item, paused)}
-                        onCancelLastJob={(jobId) => void handleCancelLastJob(jobId)}
+                        onCancelLastJob={handleCancelLastJob}
                         onStartNow={(id) => void handleStartNow(id)}
                         onResume={(id) => void handleResume(id)}
                         onRetry={(item, isCompose) => void handleRetry(item, isCompose)}

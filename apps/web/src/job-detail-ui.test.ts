@@ -181,11 +181,12 @@ test("网关流失败诊断在详情页区分上游报错、流截断、非法 J
   assert.doesNotMatch(missingFlagsHtml, /扫描至流结束|终态用量未观测|观测 0 字节|扫描 0 帧/);
 });
 
-test("job detail Escape closes the drawer but defers to a nested confirmation", () => {
-  assert.match(panel, /event\.key !== "Escape" \|\| event\.defaultPrevented/);
-  assert.match(panel, /document\.querySelector\('\[role="alertdialog"\]'\)/);
-  assert.match(panel, /window\.addEventListener\("keydown", onKeyDown\)/);
-  assert.match(panel, /onClose\(\);/);
+test("job detail Escape closes the drawer via MotionDrawerShell and defers to a nested confirmation", () => {
+  const primitives = readFileSync(new URL("./components/interactions/ActionPrimitives.tsx", import.meta.url), "utf8");
+  assert.match(panel, /<MotionDrawerShell[\s\S]*onClose=\{onClose\}/);
+  assert.doesNotMatch(panel, /window\.addEventListener\("keydown", onKeyDown\)/);
+  assert.match(primitives, /ownsDrawerEscape\(event, dialogRef\.current\)/);
+  assert.match(primitives, /window\.addEventListener\("keydown", onKeyDown\)/);
 });
 
 test("live terminal is an explicit, permission-gated mount", () => {
@@ -296,4 +297,30 @@ test("全屏详情抽屉通过 Portal 挂到 document.body，元数据格不复�
   const metaBlock = panel.slice(metaStart, navStart);
   assert.doesNotMatch(metaBlock, /\btheme-drawer\b/, "metadata strip cells must not apply drawer drop shadow");
   assert.match(metaBlock, /bg-\[var\(--panel-raised\)\]/);
+});
+
+test("#2071 运行详情按组件包指纹显示准备状态，区分缺失、异常和空快照", async () => {
+  const { JobComponents } = await import("./components/JobComponents");
+  const schema = "deepsonar.extension-materialization/v1";
+  const pack = {
+    schema: "deepsonar.extension-materialization-pack/v1", image_key: "deepsonar-audit", agent_cli: "pi",
+    pack_fingerprint: "sha256:" + "a".repeat(64),
+    components: [{
+      schema, component_id: "pi.extension.pi-web-access", type: "pi_extension", source_kind: "image_preinstall",
+      source: "pi-web-access", version: "0.49.0", digest: "sha256:" + "b".repeat(64), allow_network: true,
+      entry: "dist/index.js", manuals_path: "/workspace/manual.md", image_key: "deepsonar-audit", agent_cli: "pi",
+    }],
+  };
+  const view = (value: unknown, hash: string) => renderToStaticMarkup(createElement(JobComponents, {
+    pack: value, evidence: { prepared_component_pack: hash },
+  }));
+  assert.match(view(null, ""), /缺少快照，无法核实/);
+  assert.match(view({ components: [] }, pack.pack_fingerprint), /快照格式异常，无法核实/);
+  assert.match(view({ ...pack, components: [] }, ""), /没有配置扩展/);
+  assert.match(view(pack, "unrelated"), /尚无准备记录/);
+  const html = view(pack, pack.pack_fingerprint);
+  assert.match(html, /已准备加载文件/);
+  assert.match(html, /pi-web-access/);
+  assert.match(html, /需要出网/);
+  assert.match(html, /sha256:bbb/);
 });

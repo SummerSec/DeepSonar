@@ -1,68 +1,26 @@
-# 集成测试共享连接池 teardown 待办清单（issue #971）
+# 集成测试共享连接池的关闭与检查（#971、#2118）
 
-> 状态：**工程规范与长尾待办（#971）**。记录集成测试共享 `sql` 连接池关闭范式与待逐项核对的套件清单。
+> 状态：**工程规范与静态检查**。连接关闭顺序和实际退出耗时仍需在隔离的 PostgreSQL 环境验证。
 
-`apps/scheduler/src/db.ts` 导出模块级共享单例 `sql`，`config.db.idleTimeoutSec` 默认 30 秒。
-teardown 未显式 `sql.end({ timeout: 5 })` 时，node:test 进程尾部会多等约一个 idle 周期。
-本轮只处理三次 gate 样本命中的 3 个套件；生产 `config.ts` 的 idle timeout 保持不变，
-不使用 `process.exit` / 强制退出，也不用 `.catch(() => {})` 吞掉关闭错误（清理失败必须可见）。
-契约回归：`apps/scheduler/src/integration-pool-teardown.test.mjs`。
+`apps/scheduler/src/db.ts` 导出的 `sql` 是进程内单例。默认空闲超时为 30 秒，漏关连接会使测试进程在用例结束后继续等待。串行执行多个测试文件时，等待时间会累加。
 
-## 本轮已按范式处理（3 个）
+## 关闭顺序
 
-在 `finally` 最末尾、数据清理与 `app.close()` 之后调用 `sql.end({ timeout: 5 })`；
-`export` 无 Fastify 实例，直接在 `finally` 末尾关闭。
+1. 只在设置了 `TEST_DATABASE_URL` 时运行数据库用例。先选定隔离库，再加载 `db.js`。
+2. 每个用例负责清理自己的数据，关闭应用、独立连接与监听器，等待在途工作完成。
+3. 同文件的用例共用连接池。在文件级 `after` 中执行 `await sql.end({ timeout: 5 })`。即使用例失败也应执行清理。不要在 `afterEach` 或文件内较早的用例中关池。
+4. 创建独占临时库的崩溃恢复测试应先停止子进程、关闭父进程的共享池，再删除临时库并关闭管理连接。用嵌套的 `finally` 保证关池失败时仍执行后续清理。
 
-- `apps/scheduler/src/domains/dashboard/overview.integration.test.ts`
-- `apps/scheduler/src/domains/dashboard/quality.integration.test.ts`
-- `apps/scheduler/src/transfer/export.integration.test.ts`
+`node --test` 默认按文件隔离进程。`--test-concurrency=1` 限制并发度，不把多个文件合并到同一进程。调整测试运行方式时须重新确认共享池的生命周期。
 
-## 其余长尾套件
+## 回归检查
 
-静态核对：改前「使用共享 `sql` 且无 `sql.end`」的 `*.integration.test.ts` 共 21 个，
-即上节 3 个加下列 18 个。下列 18 个**未在本轮批量修改，需逐个受控验证**：
+在仓库根目录运行 `node --test apps/scheduler/src/integration-pool-teardown.test.mjs`。该检查在 CI 安装依赖前运行，递归扫描调度器下的 `*.integration.test.ts`。它识别相对路径的静态和动态 `db.js` 导入，排除纯类型引用，检查共享池、外层别名和现有批量清理写法。只关闭独立管理连接不能替代关池。原有 overview、quality 和 export 的顺序断言继续执行。
 
-- `apps/scheduler/src/domains/dashboard/ops.integration.test.ts`
-- `apps/scheduler/src/domains/event-ingestion/plan-protocol.integration.test.ts`
-- `apps/scheduler/src/domains/job-attempt/recovery.integration.test.ts`
-- `apps/scheduler/src/domains/platform-api/completion-crash.integration.test.ts`
-- `apps/scheduler/src/domains/project-knowledge/choice-evidence-export.integration.test.ts`
-- `apps/scheduler/src/domains/worker-nodes/registry.integration.test.ts`
-- `apps/scheduler/src/import-resume.integration.test.ts`
-- `apps/scheduler/src/plan-bootstrap.integration.test.ts`
-- `apps/scheduler/src/plan-decision.integration.test.ts`
-- `apps/scheduler/src/plan-execution.integration.test.ts`
-- `apps/scheduler/src/plan-replay-v2.integration.test.ts`
-- `apps/scheduler/src/plan-revision.integration.test.ts`
-- `apps/scheduler/src/platform-upgrade-knowledge.integration.test.ts`
-- `apps/scheduler/src/project-reports.integration.test.ts`
-- `apps/scheduler/src/runtime-images-channel.integration.test.ts`
-- `apps/scheduler/src/runtime-images-promotions.integration.test.ts`
-- `apps/scheduler/src/session-memory.integration.test.ts`
-- `apps/scheduler/src/shared-asset-lifecycle.integration.test.ts`
-
-清单以工作树 `rg` 复核为准。
-
-## 逐个核对的顺序
-
-1. 先按所属 gate 脚本分堆：`ci:integration:dashboard-overview`、`ci:integration:transfer-export`
-   等脚本决定一次 `tsx --test` 调用包含哪些文件、是否带 `--test-concurrency=1`。
-2. 每堆内先处理「单文件、无后台任务、无在途查询」的低风险套件，再处理多文件同调用、
-   带后台任务 / 定时器 / worker 的套件。
-3. 对每个文件固定按以下顺序核对：
-   1. 是否有后台任务、定时器、worker 或未 await 的异步查询；
-   2. 是否与同脚本其它文件共享进程：`node --test` 默认每文件独立子进程，模块级 `sql`
-      单例通常不跨文件共享；但 `--import` 预加载 / 自定义 loader、或单文件内多个 `test()`
-      共享单例时，先 `sql.end()` 的文件会让后跑用例拿到已关闭的池，必须实测确认；
-   3. `--test-concurrency=1` 只把并发度降为串行，不改变「每文件独立进程」，但会让同一次调用里
-      多个文件的尾部等待累加，因此同调用内每个文件都要各自关池；
-   4. 关池前先等在途 HTTP 请求 / 查询 / 后台任务结束，顺序为：清理数据 → `app.close()` →
-      等待在途任务 → `sql.end({ timeout: 5 })`；
-   5. 再套用范式，单独跑对应 gate 脚本计时确认尾部不再等待一个 idle 周期。
-4. 每改一个文件单独验证、确认无「池已关闭」类回归后再推进下一个，不做机械批量替换。
+#2118 补齐了仪表盘摘要审计、Worker 注册、Hub 完成冲突、工具活动、镜像工具治理、项目报告、镜像晋升、知识唤醒领取与崩溃恢复测试。静态匹配无法证明每条异常路径都执行了清理。新增写法应补充正反例，并在隔离库中运行对应的集成脚本，检查测试结果、进程退出耗时及是否出现提前关池错误。
 
 ## 约束
 
 - 不改生产 `config.ts` 的 `idleTimeoutSec`；
-- 不在 `afterEach` 或单个 `test()` 里关池（同文件其它用例还要复用共享单例）；
+- 不使用 `process.exit` 强制结束进程，不吞掉关池错误；
 - 脚本名与路径以根 `package.json` 和工作树实际文件为准。

@@ -67,6 +67,7 @@ interface FindingRow {
   category: string | null;
   profile: string;
   severity: string | null;
+  tags_json: unknown;
   evidence_refs_json: unknown;
   created_at: string | Date;
 }
@@ -91,6 +92,7 @@ function asCandidate(row: FindingRow): ResearchCandidate {
     category: row.category == null ? null : String(row.category),
     profile: String(row.profile),
     severity: row.severity == null ? null : String(row.severity),
+    knownIssue: Array.isArray(row.tags_json) && row.tags_json.includes("known_issue"),
     evidenceRefs: refs,
     createdAt: new Date(row.created_at).toISOString(),
   };
@@ -105,13 +107,13 @@ async function loadUnclusteredProjectFindings(
 ): Promise<FindingRow[]> {
   return tx`
     SELECT f.id, j.canvas_id AS finding_canvas_id, f.title, f.location, f.summary, f.category, f.profile, f.severity,
-           f.evidence_refs_json, f.created_at
+           f.tags_json, f.evidence_refs_json, f.created_at
     FROM findings f
     LEFT JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
     WHERE f.project_id = ${projectId}
       AND NOT EXISTS (
         SELECT 1 FROM finding_research r
-        WHERE r.finding_id = f.id
+        WHERE r.finding_id = f.id AND r.dedupe_cluster_id IS NOT NULL AND r.canonical_finding_id IS NOT NULL
       )
     ORDER BY f.created_at ASC, f.id ASC`;
 }
@@ -124,7 +126,7 @@ async function loadCanonicalProjectFindings(
   if (canonicalIds.length === 0) return [];
   return tx`
     SELECT f.id, j.canvas_id AS finding_canvas_id, f.title, f.location, f.summary, f.category, f.profile, f.severity,
-           f.evidence_refs_json, f.created_at
+           f.tags_json, f.evidence_refs_json, f.created_at
     FROM findings f
     LEFT JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
     WHERE f.project_id = ${projectId}
@@ -179,22 +181,16 @@ async function persistAssignments(
   for (const assignment of assignments) {
     let clusterId = clusterIds.get(assignment.canonicalFindingId);
     if (!clusterId) {
-      const [existing] = await tx<{ id: string }[]>`
-        SELECT id FROM finding_dedupe_clusters
-        WHERE project_id = ${input.projectId} AND canonical_finding_id = ${assignment.canonicalFindingId}
-        ORDER BY created_at ASC, id ASC
-        LIMIT 1`;
-      clusterId = existing?.id ?? randomUUID();
-      if (!existing) {
-        const canonicalCanvasId = canvasByFindingId.get(assignment.canonicalFindingId) ?? input.canvasId;
-        await tx`
-          INSERT INTO finding_dedupe_clusters ${tx({
-            id: clusterId,
-            canvas_id: canonicalCanvasId,
-            project_id: input.projectId,
-            canonical_finding_id: assignment.canonicalFindingId,
-          })}`;
-      }
+      const [cluster] = await tx<{ id: string }[]>`
+        INSERT INTO finding_dedupe_clusters ${tx({
+          id: randomUUID(),
+          canvas_id: canvasByFindingId.get(assignment.canonicalFindingId) ?? input.canvasId,
+          project_id: input.projectId,
+          canonical_finding_id: assignment.canonicalFindingId,
+        })}
+        ON CONFLICT (project_id, canonical_finding_id) DO UPDATE SET updated_at = now()
+        RETURNING id`;
+      clusterId = cluster!.id;
       clusterIds.set(assignment.canonicalFindingId, clusterId);
     }
     const memberCanvasId = canvasByFindingId.get(assignment.findingId) ?? input.canvasId;
@@ -285,7 +281,8 @@ export async function runFindingResearch(
   const canonicalMembership = await tx<ResearchRow[]>`
     SELECT finding_id, dedupe_cluster_id, canonical_finding_id, is_canonical, priority_score
     FROM finding_research
-    WHERE project_id = ${input.projectId} AND is_canonical = true`;
+    WHERE project_id = ${input.projectId} AND is_canonical = true
+      AND dedupe_cluster_id IS NOT NULL AND canonical_finding_id IS NOT NULL`;
 
   if (unclusteredRows.length === 0 && canonicalMembership.length === 0) {
     const [anyFinding] = await tx<{ present: number }[]>`

@@ -414,6 +414,12 @@ test("buildGroupChatTimeline aggregates human messages, grouped broadcasts, inte
   });
   assert.deepEqual(entries.map((e) => e.kind), ["human", "broadcast", "intervention", "milestone"]);
   assert.equal(entries[1]?.kind === "broadcast" ? entries[1].deliveries.length : 0, 2);
+  const broadcast = renderToStaticMarkup(createElement(GroupTimelineCard, {
+    entry: entries[1]!, onMentionJob: () => {}, onSelectMember: () => {},
+  }));
+  assert.match(broadcast, /title="已注入 Agent 会话"/);
+  assert.match(broadcast, /title="计划中"/);
+  assert.doesNotMatch(broadcast, /已写入会话/);
   assert.equal(entries[3]?.kind === "milestone" ? entries[3].findingId : null, "finding-uuid-1");
   assert.equal(filterGroupChatTimeline(entries, "broadcast", "未鉴权").length, 1);
   assert.equal(filterGroupChatTimeline(entries, "intervention", "凭证").length, 0);
@@ -520,8 +526,25 @@ test("human message timeline cards show live target Hub stage and jump button wi
   assert.match(html, /等待注入/);
   assert.match(html, /Hub #3 准备沙箱中/);
   assert.match(html, /查看 Hub 实时流/);
-  assert.match(html, /等待 Agent 确认/);
-  assert.doesNotMatch(html, /Agent 确认摘要|is-acknowledged/);
+  assert.match(html, /title="等待注入会话"/);
+  assert.doesNotMatch(html, /已写入会话|等待 Agent 确认|Agent 确认摘要|is-acknowledged/);
+  assert.ok(entry?.kind === "human");
+  for (const [status, reason, hint] of [
+    ["planned", "no_active_attempt", "等待注入会话 · 目标当前没有活跃运行"],
+    ["planned", "runtime_unavailable", "等待注入会话 · 会话尚未就绪"],
+    ["planned", "resume_pending", "等待注入会话 · 等待会话恢复"],
+    ["failed", "planned_timeout", "投递失败 · 10 分钟内未能开始投递"],
+    ["unknown", "runtime_unavailable", "投递结果未知"],
+    ["injected", "no_active_attempt", "已注入会话，等待 Agent 确认"],
+    ["acknowledged", undefined, "Agent 已确认"],
+  ] as const) {
+    const card = renderToStaticMarkup(createElement(GroupTimelineCard, {
+      entry: { ...entry, message: { ...entry.message, status, delivery_blocked_reason: reason } },
+      onMentionJob: () => {}, onSelectMember: () => {},
+    }));
+    assert.ok(card.includes(`title="${hint}"`), status);
+    if (status !== "injected") assert.doesNotMatch(card, /已写入会话|等待 Agent 确认/);
+  }
 });
 
 test("group chat timeline cards disable flex-shrink so overflow:hidden never collapses card height", () => {

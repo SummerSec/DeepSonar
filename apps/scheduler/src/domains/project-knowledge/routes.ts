@@ -1,3 +1,4 @@
+import { humanVersionAccess, recordHumanSearch } from "./human-access.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
@@ -435,7 +436,8 @@ export function registerProjectKnowledgeRoutes(
         usage: usageFor(typeof row.active_version_id === "string" ? String(row.active_version_id) : null),
         human_reviews: humanReviews.get(String(row.id)) ?? { ...EMPTY_HUMAN_REVIEW_SUMMARY },
       }));
-      return { items, next_offset: rows.length > input.limit ? input.offset + input.limit : null };
+      const accessStatus = await recordHumanSearch(db, req.actor, input.query, page);
+      return { ...accessStatus, items, next_offset: rows.length > input.limit ? input.offset + input.limit : null };
     } catch (error) { return errorReply(reply, error); }
   });
 
@@ -517,7 +519,8 @@ export function registerProjectKnowledgeRoutes(
       const [visible] = redactVersionSources([version as Row], req.actor);
       // 读取历史版本时用该版本自己的标题；当前条目标题会被新版本改写，不能带出去。
       const versionTitle = recordField(candidate, "title");
-      return { ...visible, item: { id: item.id, kind: item.kind, title: versionTitle, logical_key: item.logical_key }, candidate };
+      const human_access = await humanVersionAccess(db, req.actor, projectId, itemId, versionId);
+      return { ...visible, human_access, item: { id: item.id, kind: item.kind, title: versionTitle, logical_key: item.logical_key }, candidate };
     } catch (error) { return errorReply(reply, error); }
   });
 

@@ -213,7 +213,9 @@ const HELP: Record<string, string> = {
   deepsonar_gateway_upstream_attempts_total: "Model gateway upstream attempts",
   deepsonar_gateway_upstream_retries_total: "Model gateway upstream retries by reason",
   deepsonar_gateway_upstream_exhausted_total: "Model gateway upstream retry exhaustion by reason",
-  deepsonar_verify_policy_gap_total: "Finding verify settlements whose reason the Scheduler could not classify (#890)",
+  deepsonar_human_delivery_blocked_total: "未开始投递的消息阻塞原因变化和投递超时次数",
+  deepsonar_verify_policy_gap_total: "Unknown and promoted verification policy gaps",
+  deepsonar_verify_policy_gap_by_category_total: "Verification policy gaps by bounded escalation category",
   deepsonar_gateway_allowance_refusal_total: "仅预算读取阶段的 /gateway/_allowance 拒绝分布（凭据失效、绑定不匹配等在预算读取之前返回，不计入），按拒绝码家族（job/repair/gateway/other）与结果（denied/error）区分；标签只含固定枚举（#1338）",
   deepsonar_gateway_upstream_error_total:
     "Upstream 4xx/5xx responses seen at the model gateway, labelled by provider and status. Body text never enters the metric.",

@@ -1,3 +1,4 @@
+import { KnownIssueBadge } from "./components/KnownIssueBadge";
 import { ArrowsClockwise, ArrowRight, ArrowSquareOut, ChatCircle, FileText, HandPalm, Link as LinkIcon, Trash, TreeStructure, X } from "@phosphor-icons/react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -330,6 +331,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                   <>
                     <span className="text-zinc-700">·</span>
                     <SeverityBadge severity={f.severity} />
+                    <KnownIssueBadge tags={f.tags_json} />
                     <StatusBadge status={f.verify_status} label={FINDING_VERIFY_LABELS[f.verify_status]} />
                     <StatusBadge status={f.disposition ?? "open"} />
                   </>
@@ -801,9 +803,9 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                   <div className="space-y-1.5 text-[12px] leading-5 text-zinc-300">
                     <div>优先级 {f.priority_score == null ? "未排序" : Math.round(Number(f.priority_score))}</div>
                     <div className="text-[11px] text-zinc-500">
-                      {f.is_canonical === false
-                        ? `语义重复 → ${(f.canonical_finding_id ?? "").slice(0, 8)}`
-                        : f.dedupe_cluster_id
+                      {f.is_canonical === false && f.canonical_finding_id
+                        ? `语义重复 → ${f.canonical_finding_id.slice(0, 8)}`
+                        : f.is_canonical && f.dedupe_cluster_id
                           ? "主发现"
                           : "尚未聚类"}
                     </div>

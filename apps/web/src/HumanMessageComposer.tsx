@@ -1,3 +1,4 @@
+import { ownsDrawerEscape } from "./components/interactions/drawer-escape";
 import { validateHumanOpenUIFormSource, type HumanOpenUIFormValues } from "@deepsonar/shared-types";
 import { CheckCircle, File, PaperPlaneTilt, UploadSimple, X } from "@phosphor-icons/react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
@@ -7,6 +8,7 @@ import {
   OpenUIHumanFormRenderer,
   type HumanFormDraftState,
 } from "./components/openui-human/OpenUIHumanFormRenderer";
+import { EMPTY_HUMAN_FORM_DRAFT, ordinaryDraftBody } from "./components/openui-human/InlineOpenUIHumanFormSlot";
 import { HumanRequestDetails } from "./HumanRequestDetails";
 import { useHumanMessageRequest } from "./use-human-message-request";
 import {
@@ -48,6 +50,7 @@ export function HumanMessageComposer({
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
+  const dialogRef = useRef<HTMLElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const nodeEligible = isReplyableHumanMessageTarget(selectedNode, jobs);
   const [targetKind, setTargetKind] = useState<"hub" | "job" | null>(nodeEligible ? "job" : null);
@@ -65,12 +68,21 @@ export function HumanMessageComposer({
   const waitingHub = Boolean(waitingHubJob);
   const [replyPurposes, setReplyPurposes] = useState<{ job: boolean; hub: boolean }>({
     job: Boolean(waitingJob),
-    hub: Boolean(!nodeEligible && waitingHub),
+    hub: false,
   });
   useEffect(() => {
     if (targetKind === "job" && waitingJob) setReplyPurposes((cur) => (cur.job ? cur : { ...cur, job: true }));
     if (targetKind === "hub" && waitingHub) setReplyPurposes((cur) => (cur.hub ? cur : { ...cur, hub: true }));
   }, [targetKind, waitingHub, waitingJob]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!ownsDrawerEscape(event, dialogRef.current)) return;
+      event.preventDefault();
+      if (!busy) onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [busy, onClose]);
   const activeWaiting = targetKind === "job" ? Boolean(waitingJob) : targetKind === "hub" ? waitingHub : false;
   const activeReplyPurpose = targetKind === "job" ? replyPurposes.job : targetKind === "hub" ? replyPurposes.hub : false;
   const activeRequestJobId = targetKind === "job" && waitingJob ? jobId : targetKind === "hub" && waitingHubJob ? waitingHubJob.id : null;
@@ -131,6 +143,20 @@ export function HumanMessageComposer({
     setFormInvalid(false);
   }, [rawOpenUIForm]);
   const showCurrentRequest = activeWaiting;
+  const confirmOrdinary = () => {
+    if (!targetKind || activeWaiting || !activeReplyPurpose || busy) return;
+    setBody(ordinaryDraftBody(body, formDraft.formattedBody));
+    setFormDraft(EMPTY_HUMAN_FORM_DRAFT);
+    setFormValues({});
+    setShowFormValidation(false);
+    setError("");
+    setReplyPurposes(current => ({ ...current, [targetKind]: false }));
+    setDraftRequests(current => {
+      const next = { ...current };
+      delete next[targetKind];
+      return next;
+    });
+  };
   const canvasDetailFailed = matchingIntervention?.pending && matchingIntervention.detailStatus === "error";
   const retryRequest = () => { request.retry(); onRetryIntervention?.(); setError(""); };
   const totalBytes = useMemo(() => files.reduce((sum, file) => sum + file.size, 0), [files]);
@@ -202,7 +228,7 @@ export function HumanMessageComposer({
 
   return (
     <div className="theme-overlay human-message-layer" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && !busy && onClose()}>
-      <section className="theme-drawer human-message-composer" role="dialog" aria-modal="true" aria-labelledby={`${inputId}-title`}>
+      <section ref={dialogRef} className="theme-drawer human-message-composer" role="dialog" aria-modal="true" aria-labelledby={`${inputId}-title`}>
         <header>
           <div>
             <h2 id={`${inputId}-title`}>发送人工消息</h2>
@@ -229,7 +255,10 @@ export function HumanMessageComposer({
             </section>
           )}
           {Boolean(targetKind) && activeReplyPurpose && !activeWaiting && <div className="human-message-feedback" role="alert">
-            当前运行已不再等待人工回复，暂停发送。草稿和附件已保留，不会自动作为普通运行消息发送；请核对运行状态，或显式选择其他消息目标。
+            当前运行已不再等待人工回复，已暂停发送。草稿和附件已保留。
+            {(targetKind === "hub" || nodeEligible) && (
+              <button type="button" disabled={busy} onClick={confirmOrdinary}>确认改作普通消息</button>
+            )}
           </div>}
           {showCurrentRequest && requestChanged && <div className="human-message-feedback" role="alert">
             人工问题或版本已变化。草稿和附件已保留，请核对上方当前问题，确认后再发送。

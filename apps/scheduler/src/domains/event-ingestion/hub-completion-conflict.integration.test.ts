@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { after } from "node:test";
 import { deleteProjectsLeavingAuditShells } from "../../test-project-teardown.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
@@ -240,5 +240,10 @@ if (!testDatabaseUrl) {
       // 集成测试不得硬删项目：audit_logs 可能仍引用它（#1211 的守卫用例）。
       await deleteProjectsLeavingAuditShells(sql, [projectId]);
     }
+  });
+
+  after(async () => {
+    const { sql } = await import("../../db.js");
+    await sql.end({ timeout: 5 });
   });
 }

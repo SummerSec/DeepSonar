@@ -1,3 +1,4 @@
+import { ClearDateFilter } from "../components/ProjectDateFilter";
 import type { RunningCanvasSummary, TaskListFilter, TaskListStatus } from "../task-running-summary";
 import { EmptyState, PrimaryButton, SecondaryButton } from "../ui";
 
@@ -26,7 +27,7 @@ export function TaskListEmptyState({
     return (
       <EmptyState
         title="当前时间范围内没有匹配的任务"
-        hint="选择「全部时间」可取消日期限制。"
+        action={<ClearDateFilter dateKey="task_date" />}
       />
     );
   }
