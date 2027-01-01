@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { execFile, spawn } from "node:child_process";
 import { chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { PRIVATE_JOB_FILES_SCRIPT, materializePrivateJobFiles, privateCredentialEnvironment, privateFilesDeadlineMs } from "./private-job-files.js";
+import { PRIVATE_JOB_FILES_SCRIPT, materializePrivateJobFiles, privateCredentialEnvironment, privateFilesDeadlineMs, waitForSandboxReady } from "./private-job-files.js";
 import { PRIVATE_CREDENTIAL_READER_SOURCE } from "./private-credential-reader.js";
 import { privateJobFixture } from "./private-job-fixture.js";
 import type { RuntimeHost, RuntimeProcess } from "./runtime-host.js";
@@ -801,4 +801,204 @@ test("probePtyReady 在单次短建连超时后继续重试并在预算内成功
   assert.equal(ptyProbes, 2);
   assert.equal(creates, 1);
   assert.ok(seenConnectTimeouts.length === 2 && seenConnectTimeouts.every((v) => v <= 4_000));
+});
+
+function createSortedVirtualClock(t: TestContext, startMs: number) {
+  let now = startMs;
+  const sleeps: number[] = [];
+  interface PendingTimer {
+    handle: ReturnType<typeof setTimeout>;
+    dueAt: number;
+    delay: number;
+    cancelled: boolean;
+    run: () => void;
+  }
+  const queue: PendingTimer[] = [];
+  let scheduled = false;
+  const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+  const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
+  const byHandle = new Map<ReturnType<typeof setTimeout>, PendingTimer>();
+
+  const flushNext = () => {
+    scheduled = false;
+    while (queue.length > 0 && queue[0]!.cancelled) queue.shift();
+    const next = queue.shift();
+    if (!next) return;
+    byHandle.delete(next.handle);
+    if (next.dueAt > now) now = next.dueAt;
+    sleeps.push(next.delay);
+    next.run();
+    if (queue.length > 0) {
+      scheduled = true;
+      realSetTimeout(flushNext, 0);
+    }
+  };
+
+  const mockSetTimeout = Object.assign(
+    (fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      const ms = Math.max(0, Number(delay ?? 0));
+      const handle = realSetTimeout(() => {}, 0);
+      realClearTimeout(handle);
+      const entry: PendingTimer = {
+        handle,
+        dueAt: now + ms,
+        delay: ms,
+        cancelled: false,
+        run: () => fn(...args),
+      };
+      byHandle.set(handle, entry);
+      let insertAt = queue.length;
+      while (insertAt > 0 && queue[insertAt - 1]!.dueAt > entry.dueAt) insertAt -= 1;
+      queue.splice(insertAt, 0, entry);
+      if (!scheduled) {
+        scheduled = true;
+        realSetTimeout(flushNext, 0);
+      }
+      return handle;
+    },
+    { __promisify__: realSetTimeout.__promisify__ },
+  );
+
+  const mockClearTimeout: typeof clearTimeout = (handle) => {
+    if (typeof handle === "object" && handle !== null) {
+      const entry = byHandle.get(handle);
+      if (entry) {
+        entry.cancelled = true;
+        byHandle.delete(handle);
+        return;
+      }
+    }
+    realClearTimeout(handle);
+  };
+
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setTimeout", mockSetTimeout as typeof setTimeout);
+  t.mock.method(globalThis, "clearTimeout", mockClearTimeout);
+  return {
+    now: () => now,
+    elapsed: () => now - startMs,
+    sleeps,
+  };
+}
+
+function okProcess(): RuntimeProcess {
+  return {
+    stdinClosed: false,
+    write: async () => {},
+    closeStdin: async () => {},
+    kill: async () => {},
+    async *[Symbol.asyncIterator]() {
+      yield { type: "stdout", chunk: "ok\n" };
+      yield { type: "exit", exitCode: 0 };
+    },
+  };
+}
+
+test("#2085 waitForSandboxReady 对非有限或非正 deadlineMs 立即 fail closed", async () => {
+  let probes = 0;
+  const host: Pick<RuntimeHost, "run" | "runAsync"> = {
+    run: async () => {
+      probes += 1;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    runAsync: async () => okProcess(),
+  };
+  for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -1]) {
+    await assert.rejects(
+      waitForSandboxReady(host as RuntimeHost, invalid),
+      /^Error: PRIVATE_JOB_FILES_REJECTED reason=host_unavailable operation=create detail=timeout_ms=[^,]+,count=0$/u,
+    );
+  }
+  assert.equal(probes, 0);
+});
+
+test("#2085 冷态 materializePrivateJobFiles：/command 快速拒绝 ECONNREFUSED 持续 4.5s 后恢复，走完 3200ms 退避并仅写入一次", async (t) => {
+  const clock = createSortedVirtualClock(t, 1_000_000);
+  const seenTimeoutMs: Array<{ elapsed: number; timeoutMs: number }> = [];
+  let probes = 0;
+  let creates = 0;
+  const host: Pick<RuntimeHost, "run" | "runAsync"> = {
+    run: async (_command, options) => {
+      probes += 1;
+      seenTimeoutMs.push({ elapsed: clock.elapsed(), timeoutMs: options?.timeoutMs ?? -1 });
+      if (clock.elapsed() < 4_500) {
+        assert.equal(creates, 0, "恢复前不得发起任何 create 写入");
+        throw new Error("ECONNREFUSED");
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    runAsync: async (command) => {
+      if (command !== "true") creates += 1;
+      return okProcess();
+    },
+  };
+
+  await materializePrivateJobFiles(host as RuntimeHost, { "control-token": "synthetic-control" });
+  assert.equal(probes, 8);
+  assert.equal(creates, 1);
+  assert.deepEqual(clock.sleeps, [50, 100, 200, 400, 800, 1600, 3200]);
+  assert.equal(clock.elapsed(), 6_350);
+  for (const entry of seenTimeoutMs) {
+    assert.ok(entry.timeoutMs <= Math.min(5_000, Math.max(1, 15_000 - entry.elapsed)));
+  }
+});
+
+test("#2085 冷态 materializePrivateJobFiles：/command 立即就绪但 PTY 持续拒绝 4.5s 后恢复，仅探测一次 /command 并物化一次", async (t) => {
+  const clock = createSortedVirtualClock(t, 1_500_000);
+  let commandProbes = 0;
+  let ptyProbes = 0;
+  let creates = 0;
+  const host: Pick<RuntimeHost, "run" | "runAsync"> = {
+    run: async () => {
+      commandProbes += 1;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    runAsync: async (command) => {
+      if (command === "true") {
+        ptyProbes += 1;
+        if (clock.elapsed() < 4_500) {
+          assert.equal(creates, 0, "PTY 恢复前不得发起任何 create 写入");
+          throw new Error("ECONNREFUSED");
+        }
+        return okProcess();
+      }
+      creates += 1;
+      return okProcess();
+    },
+  };
+
+  await materializePrivateJobFiles(host as RuntimeHost, { "control-token": "synthetic-control" });
+  assert.equal(commandProbes, 1);
+  assert.equal(ptyProbes, 8);
+  assert.equal(creates, 1);
+  assert.deepEqual(clock.sleeps, [50, 100, 200, 400, 800, 1600, 3200]);
+  assert.equal(clock.elapsed(), 6_350);
+});
+
+test("#2085 冷态 materializePrivateJobFiles：持续 502 超过 15s 预算后用尽预算、收紧后期 timeoutMs 并零写入", async (t) => {
+  const clock = createSortedVirtualClock(t, 2_000_000);
+  const seenTimeoutMs: number[] = [];
+  let probes = 0;
+  let creates = 0;
+  const host: Pick<RuntimeHost, "run" | "runAsync"> = {
+    run: async (_command, options) => {
+      probes += 1;
+      seenTimeoutMs.push(options?.timeoutMs ?? -1);
+      throw new Error("HTTP 502 Bad Gateway");
+    },
+    runAsync: async () => {
+      creates += 1;
+      return okProcess();
+    },
+  };
+
+  await assert.rejects(
+    materializePrivateJobFiles(host as RuntimeHost, { "control-token": "synthetic-control" }),
+    /^Error: PRIVATE_JOB_FILES_REJECTED reason=host_unavailable operation=create detail=timeout_ms=15000,count=10$/u,
+  );
+  assert.equal(probes, 10);
+  assert.equal(creates, 0);
+  assert.deepEqual(clock.sleeps, [50, 100, 200, 400, 800, 1600, 3200, 3200, 3200, 2250]);
+  assert.equal(clock.elapsed(), 15_000);
+  assert.equal(seenTimeoutMs.at(-1), 2_250, "第 10 次探测（t=12750ms）传入 host.run 的 timeoutMs 必须收紧至剩余预算 2250ms");
 });

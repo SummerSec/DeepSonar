@@ -397,18 +397,22 @@ export async function waitForSandboxReady(
 ): Promise<number> {
   // 旧夹具只实现 runAsync，没有 run：保持兼容，不做探活。
   if (typeof host.run !== "function") return 0;
-  const deadlineAt = Date.now() + deadlineMs;
   const unavailable = (count: number): Error =>
     privateFilesRejected("host_unavailable", "create", { timeout_ms: deadlineMs, count });
+  if (!Number.isFinite(deadlineMs) || deadlineMs <= 0) throw unavailable(0);
+  const deadlineAt = Date.now() + deadlineMs;
   let attempts = 0;
   let commandReady = false;
-  for (let index = 0; index < READY_PROBE_BACKOFF_MS.length; index += 1) {
+  for (let index = 0; ; index += 1) {
     const budgetMs = deadlineAt - Date.now();
-    if (budgetMs <= 0) throw unavailable(attempts);
+    if (!(budgetMs > 0)) throw unavailable(attempts);
     if (index > 0) {
-      await new Promise(resolve => setTimeout(resolve, Math.min(READY_PROBE_BACKOFF_MS[index - 1]!, budgetMs)));
-      if (Date.now() >= deadlineAt) throw unavailable(attempts);
+      const backoffMs = READY_PROBE_BACKOFF_MS[Math.min(index - 1, READY_PROBE_BACKOFF_MS.length - 1)]!;
+      // Sleep up to the remaining budget so the loop ends promptly at deadlineAt without extra tail polling.
+      await new Promise(resolve => setTimeout(resolve, Math.min(backoffMs, budgetMs)));
     }
+    const remainingMs = deadlineAt - Date.now();
+    if (!(remainingMs > 0)) throw unavailable(attempts);
     attempts += 1;
     let ready = false;
     try {
@@ -418,11 +422,11 @@ export async function waitForSandboxReady(
         // 仅在真正 await 的 /command 探活分支内创建 rejected promise，避免 commandReady 后泄漏 unhandledRejection。
         const expired = new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(privateFilesRejected("host_unavailable", "create",
-            { timeout_ms: deadlineMs, count: attempts })), Math.max(deadlineAt - Date.now(), 0));
+            { timeout_ms: deadlineMs, count: attempts })), remainingMs);
         });
         try {
           const probe = await Promise.race([
-            host.run("true", { timeoutMs: Math.min(5_000, Math.max(1, budgetMs)), idempotent: true }),
+            host.run("true", { timeoutMs: Math.min(5_000, Math.max(1, remainingMs)), idempotent: true }),
             expired,
           ]);
           // 成功必须发生在期限内：超期后迟到的成功不改判（否则会继续写凭据）。
@@ -441,7 +445,6 @@ export async function waitForSandboxReady(
     }
     if (ready) return attempts;
   }
-  throw unavailable(attempts);
 }
 
 export async function materializePrivateJobFiles(host: RuntimeHost, files: Record<string, string>): Promise<PrivateJobFiles> {
