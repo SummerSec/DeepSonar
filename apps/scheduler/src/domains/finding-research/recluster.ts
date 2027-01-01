@@ -364,6 +364,7 @@ interface SqlFindingRow {
   verify_status: string;
   disposition: string;
   duplicate_of: string | null;
+  tags_json: unknown;
   evidence_refs_json: unknown;
   created_at: string | Date;
 }
@@ -392,6 +393,7 @@ function mapFindingRow(row: SqlFindingRow): ReclusterFindingRecord {
     verifyStatus: String(row.verify_status ?? "pending"),
     disposition: String(row.disposition ?? "open"),
     duplicateOf: row.duplicate_of == null ? null : String(row.duplicate_of),
+    knownIssue: Array.isArray(row.tags_json) && row.tags_json.includes("known_issue"),
     evidenceRefs: refs,
     createdAt: new Date(row.created_at).toISOString(),
   };
@@ -434,7 +436,7 @@ export async function reclusterProjectFindings(
     const [findingRows, researchRows] = await Promise.all([
       tx<SqlFindingRow[]>`
         SELECT f.id, j.canvas_id, f.title, f.location, f.summary, f.category, f.profile, f.severity,
-               f.verify_status, f.disposition, f.duplicate_of, f.evidence_refs_json, f.created_at
+               f.verify_status, f.disposition, f.duplicate_of, f.tags_json, f.evidence_refs_json, f.created_at
         FROM findings f
         JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
         WHERE f.project_id = ${options.projectId}

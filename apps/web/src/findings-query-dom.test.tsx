@@ -113,7 +113,10 @@ test("FindingsPage survives slow filter/page changes and ignores superseded resp
   try {
     await act(async () => env.root.render(<Profiler id="findings" onRender={env.onRender}><RouterProvider router={router} /></Profiler>));
     assert.equal(env.requests.length, 1);
-    await act(async () => env.requests[0].pending.resolve(page("initial", "page-two")));
+    const first = page("initial", "page-two");
+    first.items[0]!.tags_json = ["known_issue", "sample", "TODO(crbug.com/123456)"];
+    await act(async () => env.requests[0].pending.resolve(first));
+    assert.match(env.container.textContent ?? "", /已知问题 · TODO\(crbug.com\/123456\)/);
     const checkbox = env.container.querySelector<HTMLInputElement>('input[aria-label="选择 initial"]')!;
     await act(async () => checkbox.click());
     assert.equal(checkbox.checked, true);
@@ -359,7 +362,7 @@ test("Finding detail keeps one candidate entry and its state across conditional 
         at: "2026-02-02T00:00:00.000Z", note: "平台外人工复现成功",
         evidence: [{ evidence_id: "evidence-1", artifact_id: "artifact-1", job_id: "job-a",
           canvas_id: "canvas-1", statement: "人工复现：越权读取成功", kind: "observation" }] }] : undefined,
-      finding: { ...finding(id), verify_status: confirmed ? "confirmed" : needsHuman ? "needs_human" : "pending",
+      finding: { ...finding(id), tags_json: ["known_issue", "CVE-2026-12345"], verify_status: confirmed ? "confirmed" : needsHuman ? "needs_human" : "pending",
         ...(humanAccepted ? {
           disposition: "accepted",
           disposition_by: "reviewer-b",
@@ -411,6 +414,7 @@ test("Finding detail keeps one candidate entry and its state across conditional 
   }
   try {
     await render("subject-a");
+    assert.match(document.body.textContent ?? "", /已知问题 · CVE-2026-12345/);
     const confirmedButton = () => Array.from(document.querySelectorAll("button")).find(button => button.textContent === "漏洞存在")!;
     // #1264：人工确认不再被技术验证状态挡住，只解释两个事实分开记录。
     assert.equal(confirmedButton().disabled, false, "pending findings stay manually confirmable");

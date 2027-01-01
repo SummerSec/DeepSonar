@@ -1099,3 +1099,15 @@ test("600 条多样样本下双倒排索引聚类与增量匹配与原两两全�
     FindingResearchJudgeError,
   );
 });
+
+test("#2073 同等级的已知问题即使证据更多也排在普通记录之后", () => {
+  for (const severity of ["critical", "high", "medium", "low", "info"]) {
+    const known = { ...finding({ id: "known", severity }), knownIssue: true, evidenceRefs: Array(8).fill("ref") };
+    const fresh = finding({ id: "fresh", severity, evidenceRefs: [] });
+    const [first, second] = rankCanonicalSet([known, fresh]);
+    assert.equal(first.findingId, "fresh");
+    assert.ok(first.score > second.score);
+    assert.match(second.reason, /已知问题/);
+    assert.equal(known.severity, severity);
+  }
+});
