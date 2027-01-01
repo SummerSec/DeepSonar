@@ -121,6 +121,23 @@ test("#1609 P2-8 global GET /knowledge enforces project scope, archived exclusio
       assert.equal((await db`SELECT * FROM project_knowledge_search_hits`).length, 0);
       assert.equal((await db`SELECT * FROM project_knowledge_usages`).length, 0);
 
+      // Make only the optional statistics table unavailable in this isolated database.
+      await db`ALTER TABLE project_knowledge_human_access RENAME TO unavailable_human_access`;
+      try {
+        for (const url of ["/knowledge?query=auth-rule", path + "?query=auth-rule"]) {
+          const result = await app.inject({ method: "GET", url });
+          assert.equal(result.statusCode, 200, result.body);
+          assert.equal(result.json().human_access_unavailable, true);
+          assert.equal(result.json().items[0].id, itemA.itemId);
+        }
+        const available = await app.inject({ method: "GET", url: versionPath });
+        assert.equal(available.statusCode, 200, available.body);
+        assert.equal(available.json().human_access, null);
+        assert.equal(available.json().candidate.content, "项目 A 的鉴权正文");
+      } finally {
+        await db`ALTER TABLE unavailable_human_access RENAME TO project_knowledge_human_access`;
+      }
+
       // 项目级 token：分页前先按项目过滤（即便 projectB 更新更晚，limit=1 也必须返回 projectA 自己的条目）。
       actor = {
         type: "api_token",

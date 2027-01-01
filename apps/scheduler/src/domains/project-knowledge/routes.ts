@@ -436,8 +436,8 @@ export function registerProjectKnowledgeRoutes(
         usage: usageFor(typeof row.active_version_id === "string" ? String(row.active_version_id) : null),
         human_reviews: humanReviews.get(String(row.id)) ?? { ...EMPTY_HUMAN_REVIEW_SUMMARY },
       }));
-      await recordHumanSearch(db, req.actor, input.query, page);
-      return { items, next_offset: rows.length > input.limit ? input.offset + input.limit : null };
+      const accessStatus = await recordHumanSearch(db, req.actor, input.query, page);
+      return { ...accessStatus, items, next_offset: rows.length > input.limit ? input.offset + input.limit : null };
     } catch (error) { return errorReply(reply, error); }
   });
 

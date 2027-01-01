@@ -75,6 +75,12 @@ export function KnowledgeVersionContent({ value }: { value: KnowledgeVersionDeta
         )}
       </div>
 
+      {value.human_access !== undefined && (
+        <p className="ds-field-hint">
+          {value.human_access === null ? "人工访问统计暂不可用" :
+            `本版本已记录的人工访问 · 搜索命中 ${value.human_access.search_hits} 次 · 正文返回 ${value.human_access.reads} 次（含刷新）`}
+        </p>
+      )}
       <div className="kb-sources-block">
         <div className="mb-2 flex items-center justify-between gap-2">
           <h4 className="text-xs font-semibold text-[var(--text)]">来源引用</h4>

@@ -189,6 +189,7 @@ export interface KnowledgeDetail extends KnowledgeItem {
 }
 
 export interface KnowledgeVersionDetail extends KnowledgeVersion {
+  human_access?: { search_hits: number; reads: number } | null;
   item: { id: string; kind: string; title: string | null; logical_key: string };
   candidate: { kind: "memory" | "skill"; content?: string; files?: Record<string, string> };
 }

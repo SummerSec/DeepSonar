@@ -95,7 +95,7 @@ export const KNOWLEDGE_MANAGEMENT_OPERATIONS: Op[] = [
     type: "object", additionalProperties: false, required: ["candidate_ref"],
     properties: { candidate_ref: { type: "string", pattern: "^[a-f0-9]{64}$" } },
   }),
-  get(prefix, "项目知识目录（包含候选和历史状态，无人工激活入口；支持 sort=helpful|updated|human_up|human_down|adoptions|hits|reads|inapplicable|failure|unrated 与 order=desc|asc 在分页前按 Agent 有用/更新时间/人工赞踩或当前可见生效版本的采纳/命中/读取/不适用/无用/未评价计数升降序排列，默认 sort=helpful、order=desc 按 Agent 有用评价倒序且同分按更新时间倒序，query 同时检索标题、逻辑键与关键词标签；每项附带当前版本短文摘要 summary、按该版本聚合的 feedback 计数（含 unrated，零记录时各计数为 0）与 human_reviews 人工点赞摘要；每项另附只读 eligibility（挂在条目上、不在 versions 内）：negative_distinct_tasks=建议下架的独立根任务数（failure+next_action=retire+有效原因+可核实时间，按 budgets 根任务去重，仅标题/关键词润色延续原票）、confirmed_negative_distinct_tasks=显式确认采用（adopted=true）且带证据的独立根任务负评数（自动下架唯一负评依据）、last_success_feedback_at=显式成功评价的记录时间、idle_status=unproven|not_elapsed|elapsed（受全局规则阈值控制）、idle_days、idle_basis=provisional|confirmed；资格仅只读投影。登录用户搜索命中单独计入人工访问统计）", { ...page, kind: { type: "string", enum: ["memory", "skill"] }, status: { type: "string", enum: ["draft", "active", "stale", "retired", "revoked"] }, query: { type: "string", maxLength: 200 }, sort: { type: "string", enum: ["helpful", "updated", "human_up", "human_down", "adoptions", "hits", "reads", "inapplicable", "failure", "unrated"], default: "helpful" }, order: { type: "string", enum: ["desc", "asc"], default: "desc" } }),
+  get(prefix, "项目知识目录（包含候选和历史状态，无人工激活入口；支持 sort=helpful|updated|human_up|human_down|adoptions|hits|reads|inapplicable|failure|unrated 与 order=desc|asc 在分页前按 Agent 有用/更新时间/人工赞踩或当前可见生效版本的采纳/命中/读取/不适用/无用/未评价计数升降序排列，默认 sort=helpful、order=desc 按 Agent 有用评价倒序且同分按更新时间倒序，query 同时检索标题、逻辑键与关键词标签；每项附带当前版本短文摘要 summary、按该版本聚合的 feedback 计数（含 unrated，零记录时各计数为 0）与 human_reviews 人工点赞摘要；每项另附只读 eligibility（挂在条目上、不在 versions 内）：negative_distinct_tasks=建议下架的独立根任务数（failure+next_action=retire+有效原因+可核实时间，按 budgets 根任务去重，仅标题/关键词润色延续原票）、confirmed_negative_distinct_tasks=显式确认采用（adopted=true）且带证据的独立根任务负评数（自动下架唯一负评依据）、last_success_feedback_at=显式成功评价的记录时间、idle_status=unproven|not_elapsed|elapsed（受全局规则阈值控制）、idle_days、idle_basis=provisional|confirmed；资格仅只读投影。登录用户搜索命中单独计入人工访问统计，统计失败返回 human_access_unavailable=true 且不影响检索）", { ...page, kind: { type: "string", enum: ["memory", "skill"] }, status: { type: "string", enum: ["draft", "active", "stale", "retired", "revoked"] }, query: { type: "string", maxLength: 200 }, sort: { type: "string", enum: ["helpful", "updated", "human_up", "human_down", "adoptions", "hits", "reads", "inapplicable", "failure", "unrated"], default: "helpful" }, order: { type: "string", enum: ["desc", "asc"], default: "desc" } }),
   { ...get(prefix + "/receipts", "按原 Job 读取持久操作回执，适用于终态与重启后", { ...page, job_id: { type: "string", format: "uuid" } }), requiredQuery: ["job_id"] },
   get(prefix + "/receipts/{receiptId}", "读取项目范围内持久回执"),
   get(prefix + "/{itemId}", "知识详情、版本、来源、评测审查、使用记录与人工点赞摘要 human_reviews；eligibility 挂在详情顶层（口径同目录接口，只读不写库）；已下架条目另附只读 retirement 投影（retired_reason、宽限期 grace、restorable、protected_references 与 deletion_enabled=false）"),
@@ -103,9 +103,9 @@ export const KNOWLEDGE_MANAGEMENT_OPERATIONS: Op[] = [
   get(version + "/feedback", "某版本的评价计数与明细（时间倒序；outcome=success|failure|inapplicable|unrated，unrated 表示读过但未分类评价；只有所属项目可读，来源引用保持不透明）", { ...page, outcome: { type: "string", enum: ["success", "failure", "inapplicable", "unrated"] } }),
   {
     ...get(version, "读取知识精确版本（来源项目管理权限）"),
-    description: "item.title 仅取自所读版本的原文。没有字符串标题时返回 null。human_access 仅含登录用户对本版本的搜索返回次数和成功读取次数，包含本次读取，不参与 Agent 采纳或闲置统计。",
+    description: "item.title 仅取自所读版本的原文。没有字符串标题时返回 null。human_access 仅含登录用户对本版本的搜索返回次数和成功读取次数，包含本次读取，不参与 Agent 采纳或闲置统计。统计不可用时为 null，正文仍正常返回。",
     responses: { "200": { type: "object", properties: {
-      human_access: { type: "object", required: ["search_hits", "reads"], properties: {
+      human_access: { type: "object", nullable: true, required: ["search_hits", "reads"], properties: {
         search_hits: { type: "integer", minimum: 0 }, reads: { type: "integer", minimum: 0 },
       } },
       item: { type: "object", properties: { title: { type: "string", nullable: true } } },

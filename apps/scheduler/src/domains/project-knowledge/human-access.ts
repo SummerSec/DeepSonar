@@ -24,16 +24,36 @@ export async function recordHumanSearch(
     const id = item.pinned_version_id ?? item.active_version_id;
     return typeof id === "string" ? [id] : [];
   });
-  await increment(db, versions, "search_hit");
+  if (!versions.length) return;
+  try {
+    await db.begin(async tx => {
+      await tx`SET LOCAL statement_timeout = '500ms'`;
+      // SAFETY: increment only runs SQL on this transaction, never starts a nested transaction.
+      await increment(tx as unknown as KnowledgeDb, versions, "search_hit");
+    });
+  } catch {
+    // Reporting failure must not change a previously authorized page or its cursor.
+    return { human_access_unavailable: true };
+  }
 }
 
 export async function humanVersionAccess(
   db: KnowledgeDb, actor: Actor, projectId: string, itemId: string, versionId: string,
 ) {
-  if (actor.type === "user" && actor.id) await increment(db, [versionId], "read");
-  const [counts] = await db<Array<{ search_hits: number; reads: number }>>`
-    SELECT coalesce(sum(search_hits),0)::float8 AS search_hits, coalesce(sum(reads),0)::float8 AS reads
-    FROM project_knowledge_human_access
-    WHERE project_id=${projectId} AND item_id=${itemId} AND version_id=${versionId}`;
-  return counts;
+  try {
+    return await db.begin(async tx => {
+      await tx`SET LOCAL statement_timeout = '500ms'`;
+      if (actor.type === "user" && actor.id) {
+        // SAFETY: increment only runs SQL on this transaction.
+        await increment(tx as unknown as KnowledgeDb, [versionId], "read");
+      }
+      const [counts] = await tx<Array<{ search_hits: number; reads: number }>>`
+        SELECT coalesce(sum(search_hits),0)::float8 AS search_hits, coalesce(sum(reads),0)::float8 AS reads
+        FROM project_knowledge_human_access
+        WHERE project_id=${projectId} AND item_id=${itemId} AND version_id=${versionId}`;
+      return counts ?? null;
+    });
+  } catch {
+    return null;
+  }
 }

@@ -160,8 +160,8 @@ export function registerKnowledgeMultiViewRoutes(
       );
 
       const items = page.map((row) => hydratedById.get(String(row.id)) ?? row);
-      await recordHumanSearch(db, req.actor, input.query, page);
-      return { items, next_offset: rows.length > input.limit ? input.offset + input.limit : null };
+      const accessStatus = await recordHumanSearch(db, req.actor, input.query, page);
+      return { ...accessStatus, items, next_offset: rows.length > input.limit ? input.offset + input.limit : null };
     } catch (error) {
       return errorReply(reply, error);
     }
@@ -294,13 +294,13 @@ export function registerKnowledgeMultiViewRoutes(
           items.push(item);
         }
       }
-      await recordHumanSearch(db, req.actor, input.query, items);
-      if (more) return { items, next_offset: input.offset + input.limit };
+      const accessStatus = await recordHumanSearch(db, req.actor, input.query, items);
+      if (more) return { ...accessStatus, items, next_offset: input.offset + input.limit };
       // 仅首次搜索确无命中时，说明已授权记录中有标题未能核对，不暴露数量或标识。
       if (input.query && !input.offset && !items.length && missingTitle) {
         return { items, next_offset: null, search_incomplete: true };
       }
-      return { items, next_offset: null };
+      return { ...accessStatus, items, next_offset: null };
     } catch (error) {
       return errorReply(reply, error);
     }
