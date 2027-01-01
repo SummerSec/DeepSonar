@@ -114,6 +114,67 @@ if (!testDatabaseUrl) {
       assert.equal(partialObs.items.find((i) => i.tool_name === "jq")?.invocation_count, 1);
       assert.equal(partialObs.items.find((i) => i.tool_name === "ripgrep")?.observation_status, "partial_no_usage_observed");
 
+      // #2091 一个项目只有两次运行。失真的第二次观测不能把 1/2 覆盖变成 2/2。
+      const attempt = {
+        jobId: jobA2, projectId: projectA, attemptId: attemptA2,
+        runtimeImageId: imageId, runtimeImageVersionId: versionId, imageKey, flushIntervalMs: 60_000,
+      };
+      const assertGap = async () => {
+        const obs = await queryRuntimeImageToolsObservability(sql, { projectId: projectA }, { imageKey });
+        assert.equal(obs.summary.total_jobs, 2);
+        assert.equal(obs.summary.observed_jobs, 1);
+        assert.equal(obs.items.find(i => i.tool_name === "ripgrep")?.observation_status, "partial_no_usage_observed");
+      };
+      const offline = createRuntimeImageToolUsageObserver({
+        ...attempt,
+        db: new Proxy(sql, { apply() { throw new Error("synthetic manifest failure"); } }),
+      });
+      offline.observeStreamEvent("bash", { command: "jq" });
+      await offline.flush();
+      await assertGap();
+
+      const overflow = createRuntimeImageToolUsageObserver({ ...attempt, db: sql });
+      for (let i = 0; i < 300; i++) overflow.observeStreamEvent("bash", { command: "echo" });
+      await Promise.all([overflow.flush(), overflow.flush()]);
+      await assertGap();
+
+      // 在真实事务内仅让第二条明细失败。第一条必须回滚，下一次刷新可补齐且不重复。
+      let inserts = 0;
+      const interrupted = createRuntimeImageToolUsageObserver({
+        ...attempt,
+        db: new Proxy(sql, {
+          get(target, key, receiver) {
+            if (key !== "begin") return Reflect.get(target, key, receiver);
+            return (write: (tx: typeof sql) => Promise<void>) => sql.begin(async tx => {
+              await write(new Proxy(tx, {
+                apply(query, context, args) {
+                  if (args[0].join("").includes("INSERT INTO runtime_image_tool_usages") && ++inserts === 2) {
+                    throw new Error("synthetic usage write failure");
+                  }
+                  return Reflect.apply(query, context, args);
+                },
+              }) as unknown as typeof sql);
+            });
+          },
+        }),
+      });
+      interrupted.observeStreamEvent("bash", { command: "jq" });
+      interrupted.observeStreamEvent("bash", { command: "rg" });
+      await interrupted.flush();
+      assert.equal(inserts, 2);
+      assert.equal((await sql`SELECT 1 FROM runtime_image_tool_usages WHERE attempt_id = ${attemptA2}`).length, 0);
+      await assertGap();
+      interrupted.observeStreamEvent("bash", { command: "jq" });
+      await Promise.all([interrupted.flush(), interrupted.flush()]);
+      const [recovered] = await sql`
+        SELECT shell_commands_seen, matched_tool_invocations
+        FROM runtime_image_tool_usage_runs WHERE attempt_id = ${attemptA2}`;
+      assert.equal(recovered.shell_commands_seen, 3);
+      assert.equal(recovered.matched_tool_invocations, 3);
+      const counts = await sql`
+        SELECT tool_name, invocation_count FROM runtime_image_tool_usages WHERE attempt_id = ${attemptA2} ORDER BY tool_name`;
+      assert.deepEqual(counts.map(row => [row.tool_name, row.invocation_count]), [["jq", 2], ["ripgrep", 1]]);
+
       // 3. Control API RepairFeedback reject -> fix -> accept loop
       await assert.rejects(
         () =>
