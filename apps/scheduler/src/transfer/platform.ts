@@ -4,6 +4,7 @@
  */
 import { createHash } from "node:crypto";
 import { publishExport } from "./export.js";
+import { PlatformExportBody, PlatformExportPreset } from "./export-request.js";
 import { badStatus, ownsLease, readImport, withExportLease, withImportLease, type TransferRow } from "./lease.js";
 import { validateModuleSelectors, MODULE_SELECTOR_SOURCE_ID_RE } from "@deepsonar/shared-types";
 import {
@@ -42,14 +43,8 @@ import { filterEnvVars, parseTransferredAgentCli, parseTransferredDshTaskMode } 
 export const PLATFORM_FORMAT = "deepsonar-platform-export";
 export const PLATFORM_FORMAT_VERSION = "1.0";
 
-export type PlatformModule =
-  | "global_rules"
-  | "agent_roles"
-  | "global_role_configs"
-  | "skill_sources"
-  | "credentials";
-
-export type PlatformPreset = "platform_full" | "custom";
+export type PlatformModule = PlatformExportBody["modules"][number];
+export type PlatformPreset = PlatformExportBody["preset"];
 
 export interface PlatformManifestOptions {
   preset: PlatformPreset;
@@ -83,20 +78,12 @@ export function buildPlatformManifest(options: PlatformManifestOptions): Manifes
   };
 }
 
-const PLATFORM_PRESETS: Record<"platform_full", PlatformModule[]> = {
-  platform_full: ["global_rules", "agent_roles", "global_role_configs", "skill_sources", "credentials"],
-};
-
 export function resolvePlatformModules(
   preset: PlatformPreset,
   modules?: string[],
+  credentials?: PlatformExportBody["credentials"],
 ): PlatformModule[] {
-  if (preset === "custom" && modules?.length) {
-    return modules.filter((m): m is PlatformModule =>
-      ["global_rules", "agent_roles", "global_role_configs", "skill_sources", "credentials"].includes(m),
-    );
-  }
-  return [...PLATFORM_PRESETS.platform_full];
+  return PlatformExportBody.parse({ preset, modules, credentials }).modules;
 }
 
 function instanceFingerprint(): string {
@@ -106,17 +93,10 @@ function instanceFingerprint(): string {
 
 export async function runPlatformExport(exportId: string): Promise<void> {
   return withExportLease(exportId, "platform", async row => {
-    const options = (row.options_json ?? {}) as {
-      preset?: PlatformPreset;
-      modules?: string[];
-      credentials?: { mode?: "excluded" | "metadata" };
-    };
-    const preset = (row.preset as PlatformPreset) || options.preset || "platform_full";
-    const modules = resolvePlatformModules(
-      preset === "custom" ? "custom" : "platform_full",
-      (row.modules_json as string[]) ?? options.modules,
-    );
-    const credMode = options.credentials?.mode ?? "metadata";
+    const preset = PlatformExportPreset.parse(row.preset);
+    // 入队时已展开预设。只校验并使用当时审计的列表，不按当前全量预设扩展。
+    const modules = resolvePlatformModules("custom", row.modules_json, row.options_json?.credentials);
+    const credMode = modules.includes("credentials") ? "metadata" : "excluded";
 
     const files: PackFile[] = [];
     const counts: Record<string, number> = {};
@@ -227,7 +207,7 @@ export async function runPlatformExport(exportId: string): Promise<void> {
       counts.skill_sources = sources.length;
     }
 
-    if (modules.includes("credentials") && credMode !== "excluded") {
+    if (credMode === "metadata") {
       // 仅全局凭据（project_id IS NULL）
       const creds = await sql`
         SELECT id, name, kind, provider, fingerprint, last4, public_metadata_json, status

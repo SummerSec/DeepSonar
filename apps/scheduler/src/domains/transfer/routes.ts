@@ -8,11 +8,11 @@ import { audit } from "../../audit.js";
 import { sql } from "../../db.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 import { isProjectScopedActor, PROJECT_MISMATCH, PROJECT_SCOPE_FORBIDDEN } from "../../project-scope.js";
-import { parseProjectExportRequest } from "../../transfer/export-request.js";
+import { parsePlatformExportRequest, parseProjectExportRequest } from "../../transfer/export-request.js";
 import { assertExportActiveJobsOption, resolveModules } from "../../transfer/modules.js";
 import { buildPreview, applyImport } from "../../transfer/import.js";
 import { saveImportUpload, loadPackFile, removeFileSafe, sha256Hex, openDeepsonarPack } from "../../transfer/pack.js";
-import { applyPlatformImport, buildPlatformPreview, PLATFORM_FORMAT, resolvePlatformModules } from "../../transfer/platform.js";
+import { applyPlatformImport, buildPlatformPreview, PLATFORM_FORMAT } from "../../transfer/platform.js";
 import { processExportRow } from "../../transfer/worker.js";
 
 function scheduleExport(exportId: string, scope: "project" | "platform") {
@@ -124,14 +124,10 @@ export function registerTransferRoutes(app: FastifyInstance): void {
           error_code: PROJECT_SCOPE_FORBIDDEN,
         });
       }
-      const body = z
-        .object({
-          preset: z.enum(["platform_full", "custom"]).default("platform_full"),
-          modules: z.array(z.string()).optional(),
-          credentials: z.object({ mode: z.enum(["excluded", "metadata"]).optional() }).optional(),
-        })
-        .parse(req.body ?? {});
-      const modules = resolvePlatformModules(body.preset, body.modules);
+      const parsed = parsePlatformExportRequest(req.body);
+      if (!parsed.ok) return reply.code(parsed.status).send(parsed.body);
+      const body = parsed.body;
+      const { modules } = body;
       const [row] = await sql`
         INSERT INTO data_exports ${sql({
           project_id: null,

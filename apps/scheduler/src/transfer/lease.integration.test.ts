@@ -32,7 +32,7 @@ test("迁移任务的并发认领、取消、原子提交与崩溃恢复", { ski
   const { buildProjectManifest } = await import("./export.js");
   const { processExportRow, startTransferWorker } = await import("./worker.js");
   const { readImport, withExportLease, withImportLease } = await import("./lease.js");
-  const { removeFileSafe, transferRoot, writeDeepsonarPack } = await import("./pack.js");
+  const { openDeepsonarPack, removeFileSafe, transferRoot, writeDeepsonarPack } = await import("./pack.js");
   const app = Fastify();
   app.addHook("onRequest", async req => {
     req.actor = { type: "internal", id: null, name: "迁移测试", projectId: null, scopes: ["admin"] };
@@ -100,6 +100,60 @@ test("迁移任务的并发认领、取消、原子提交与崩溃恢复", { ski
     const res = await app.inject({ method: "POST", url: url + "/cancel" });
     assert.equal(res.statusCode, 200, res.payload);
   };
+
+  const exportPlatform = (payload: object) => app.inject({ method: "POST", url: "/platform/exports", payload });
+
+  await t.test("平台导出在入队和审计前拒绝整份非法请求", async () => {
+    for (const [payload, rejected] of [
+      [{ preset: "custom", modules: ["bogus"] }, ["bogus"]],
+      [{ preset: "custom", modules: ["global_rules", "bad", "bogus", "bad"] }, ["bad", "bogus"]],
+      [{ preset: "platform_full", modules: ["bad"] }, ["bad"]],
+      [{ modules: ["bogus"] }, ["bogus"]],
+      ...["constructor", "toString", "__proto__", "valueOf"].map(name => [{ preset: "custom", modules: [name] }, [name]] as const),
+    ] as const) {
+      const res = await exportPlatform(payload);
+      assert.equal(res.statusCode, 400, res.payload);
+      assert.equal(res.json().error_code, "UNKNOWN_EXPORT_MODULES");
+      assert.deepEqual(res.json().rejected, rejected);
+    }
+    for (const modules of [undefined, [], null, "global_rules", [null], ["global_rules", 1]]) {
+      const res = await exportPlatform({ preset: "custom", modules });
+      assert.equal(res.statusCode, 400, res.payload);
+      assert.equal(res.json().error_code, "invalid_payload");
+    }
+    assert.equal((await sql`SELECT id FROM data_exports WHERE scope='platform'`).length, 0);
+    assert.equal((await sql`SELECT id FROM audit_logs WHERE action='export.platform_create'`).length, 0);
+  });
+
+  await t.test("自定义平台导出只打包所选模块，响应、入库、审计和下载清单一致", async () => {
+    const res = await exportPlatform({ preset: "custom", modules: ["global_rules", "global_rules"] });
+    assert.equal(res.statusCode, 201, res.payload);
+    const { id, modules_json } = res.json();
+    assert.deepEqual(modules_json, ["global_rules"]);
+    await waitFor(async () => (await sql`SELECT id FROM data_exports WHERE id=${id} AND finished_at IS NOT NULL`).length > 0);
+    const [row] = await sql`SELECT status, error, modules_json FROM data_exports WHERE id=${id}`;
+    assert.equal(row.status, "succeeded", row.error);
+    assert.deepEqual(row.modules_json, modules_json);
+    const [audit] = await sql`SELECT after_json FROM audit_logs WHERE action='export.platform_create' AND resource_id=${id}`;
+    assert.deepEqual(audit.after_json.modules, modules_json);
+    const download = await app.inject({ method: "GET", url: `/exports/${id}/download` });
+    assert.equal(download.statusCode, 200);
+    const pack = await openDeepsonarPack(download.rawPayload);
+    assert.deepEqual(pack.manifest.modules, modules_json);
+    assert.equal(pack.manifest.secrets.mode, "excluded");
+    assert.deepEqual([...pack.files.keys()].sort(), ["checksums.sha256", "data/global-rules.json", "data/platform.json", "manifest.json"]);
+  });
+
+  await t.test("后台拒绝已入队的空列表或非法模块，不生成数据包", async () => {
+    for (const modules of [[], ["global_rules", "bogus"]]) {
+      const [job] = await sql`INSERT INTO data_exports(scope,preset,modules_json)
+        VALUES ('platform','custom',${sql.json(modules)}) RETURNING id`;
+      await runPlatformExport(job.id);
+      const [row] = await sql`SELECT status, artifact_uri FROM data_exports WHERE id=${job.id}`;
+      assert.equal(row.status, "failed");
+      assert.equal(row.artifact_uri, null);
+    }
+  });
 
   await t.test("平台导出只认领 pending，入口和轮询并发只发布一次", async () => {
     const id = await enqueue();

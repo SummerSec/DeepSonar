@@ -1,7 +1,7 @@
 # DeepSonar Management API 契约
 
 > 状态：当前集成分支 API 参考；字段与授权以运行时 schema 和宿主实现为准，未验收范围明确保留。
-> 同步日期：2026-12-31
+> 同步日期：2027-01-01
 
 > **权威机器可读 schema（运行时）**：调度器提供以下豁免鉴权端点，优先以此为准。
 > - `GET /openapi.json` — OpenAPI 3.0.3 完整 JSON
@@ -540,7 +540,7 @@ LLM `provider` 表示 Gateway wire protocol：`anthropic` = Anthropic Messages�
 | POST | /projects/:id/exports/preview | exports:write | 与创建导出同一请求。`asset_history` 分列消息、成功报告、未记录引用的报告、引用和原件范围。需相应记录读权限，携带原件另需 assets:read |
 | POST | /projects/:id/exports | exports:write | 项目包；`preset=configuration\|project_full\|evidence_archive\|custom`，可选 `modules/include_blobs/allow_active_jobs/credentials.mode`。`custom` 的 `modules` 只认已实现白名单（rules/roles/skills/runtime_images/environment/credentials/tasks/findings/events/audit_archive）；未知值 400 `UNKNOWN_EXPORT_MODULES` 并列出 `rejected`。`allow_active_jobs` 仅 `evidence_archive` 或 `custom` 含 `events` 可设为 true；`project_full` 携带则 `400 ACTIVE_JOBS_NOT_ALLOWED`。默认只带引用，选择任务且显式启用 `include_blobs` 才携带原件 |
 | GET | /projects/:id/exports | exports:read | 项目导出任务列表，含实际范围 asset_history 与下载资格 download_allowed |
-| POST | /platform/exports | exports:write | `{preset: platform_full\|custom, modules?: string[], credentials?: {mode}}`；`custom` 时 `modules` 可自由勾选：`global_rules` / `agent_roles` / `global_role_configs` / `skill_sources` / `credentials` |
+| POST | /platform/exports | exports:write | `{preset: platform_full\|custom, modules?: string[], credentials?: {mode}}`。默认 `platform_full`；仅 `custom` 按列表裁剪，且至少选择一项。模块按 `global_rules` / `agent_roles` / `global_role_configs` / `skill_sources` / `credentials` 顺序去重。两种预设遇到未知模块都返回 400 `UNKNOWN_EXPORT_MODULES` 并列出 `rejected`。`credentials.mode=excluded` 排除凭据元数据。 |
 | GET | /platform/exports | exports:read | 平台导出任务列表 |
 | GET | /exports/:id | exports:read | 导出详情（pending/collecting/packaging/succeeded/failed/cancelled） |
 | GET | /exports/:id/download | exports:read | 下载前重查业务记录及原件权限、平台开关、隔离状态与包摘要 |

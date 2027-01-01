@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-31
+> 同步日期：2027-01-01
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -581,6 +581,8 @@ WS 使用一次性 ticket、项目/Job scope 与本地 Evidence catch-up。`stre
 ### 导入/导出与修复基线
 
 transfer 域校验格式、hash、版本/计数、项目 scope、路径与 provenance。导入可保留历史 Job 终态、旧 Attempt/effect 与 provenance，但不能恢复历史 token、沙箱或 secret，也不直接授权新 active execution；重跑须按当前 admission 与 snapshot 重新治理，导入与导出均写审计。
+
+`POST /platform/exports` 在入队前[校验模块](../../apps/scheduler/src/transfer/export-request.ts)。`custom` 必须至少选一个有效模块；默认的 `platform_full` 允许附带列表，但不按列表缩小范围。两种预设遇到未知模块都返回 400 `UNKNOWN_EXPORT_MODULES`，用 `rejected` 列出拒绝项，不创建导出任务。`credentials.mode=excluded` 排除凭据元数据。平台按白名单顺序去重，将同一份模块清单写入任务和审计。[后台打包](../../apps/scheduler/src/transfer/platform.ts)只使用已记录的清单，空列表或非法模块会使任务失败，不重新展开预设。
 
 仅 `pending` 可认领导出。收集完再切换到 `packaging`。取消先完成时，即使文件已写完也不发布。导入预览和应用只能从 `uploaded`、`preview_ready` 或 `failed` 认领。项目导入成功后再次应用只读已有回执，平台导入拒绝重复应用。`POST /imports/:id/cancel` 也可取消 `applying`：取消先提交则业务写入回滚，应用先提交则取消返回 409。
 
