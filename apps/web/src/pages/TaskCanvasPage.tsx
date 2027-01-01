@@ -68,7 +68,7 @@ import {
   type HumanInterventionItem,
   type HumanInterventionPrefs,
 } from "../human-messages";
-import { isCurrentHumanTaskCallback, mergeHumanInterventionDetails, useHumanInterventionDetails } from "../human-intervention-details";
+import { isCurrentHumanTaskCallback, mergeHumanInterventionDetails, retainIgnoredInterventions, useHumanInterventionDetails } from "../human-intervention-details";
 import { JobDetailPanel } from "../JobDetailPanel";
 import { UsageLedgerBoard } from "../UsageLedgerBoard";
 import { MarkdownView } from "../MarkdownView";
@@ -415,7 +415,7 @@ export function TaskCanvasPage() {
 
   const onCanvasData = useCallback((canvas: CanvasData) => {
     setMeta(canvas.canvas ?? null);
-    setNodes(canvas.nodes ?? []);
+    setNodes(current => retainIgnoredInterventions(current, canvas.nodes ?? []));
     setConvergence(canvas.convergence ?? parseConvergenceFromTarget(canvas.canvas?.target_json));
     setNodesCanvasId(canvasId ?? null);
   }, [canvasId]);

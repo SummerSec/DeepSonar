@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { CanvasHumanMessage, CanvasNode } from "./api.js";
-import { HumanInterventionDetailStore, isCurrentHumanTaskCallback, mergeHumanInterventionDetails } from "./human-intervention-details.js";
+import { HumanInterventionDetailStore, isCurrentHumanTaskCallback, mergeHumanInterventionDetails, retainIgnoredInterventions } from "./human-intervention-details.js";
 import {
   countPendingHumanInterventions,
   canIgnoreHumanIntervention,
@@ -356,6 +356,12 @@ test("open human interventions can be ignored; processed history cannot", () => 
     body_json: { reason: "过期请求", resolution: "expired" },
   })), false);
   assert.equal(canIgnoreHumanIntervention(ignored, []), false);
+  const done = { ...ignored, id: pending.id, updated_at: "2026-12-31T10:00:00Z" };
+  const stale = { ...pending, updated_at: "2026-12-31T09:00:00Z" };
+  const newer = { ...pending, updated_at: "2026-12-31T11:00:00Z" };
+  assert.equal(retainIgnoredInterventions([done], [stale])[0], done);
+  assert.equal(retainIgnoredInterventions([done], [newer])[0], newer);
+  assert.deepEqual(retainIgnoredInterventions([done], []), []);
   assert.equal(canIgnoreHumanIntervention(delivered, []), false);
   assert.equal(openHumanInterventionForJob([pending, ignored], "job-1")?.id, "human-open");
   const listed = listHumanInterventions([delivered, pending, ignored]);

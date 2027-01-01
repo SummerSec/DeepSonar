@@ -122,6 +122,20 @@ export class HumanInterventionDetailStore {
   }
 }
 
+/** 忽略确认与摘要轮询可能乱序。只覆盖同一节点不更新的开放快照，其他节点始终采用新数据。 */
+export function retainIgnoredInterventions(current: CanvasNode[], incoming: CanvasNode[]): CanvasNode[] {
+  const ignored = new Map(current
+    .filter(node => node.node_type === "human" && isIgnoredHumanIntervention(node))
+    .map(node => [node.id, node]));
+  if (!ignored.size) return incoming;
+  return incoming.map(node => {
+    const previous = ignored.get(node.id);
+    if (!previous || !isPendingHumanIntervention(node)) return node;
+    return node.updated_at === previous.updated_at || Date.parse(node.updated_at) < Date.parse(previous.updated_at)
+      ? previous : node;
+  });
+}
+
 export function mergeHumanInterventionDetails(
   items: readonly HumanInterventionItem[],
   details: ReadonlyMap<string, HumanInterventionDetailEntry>,
@@ -130,7 +144,9 @@ export function mergeHumanInterventionDetails(
     const detail = details.get(item.node.id);
     const loaded = detail?.status === "loaded" && detail.updatedAt === item.node.updated_at ? detail.node : null;
     // 忽略接口已确认成功时，旧版本的明细不能把待办重新打开。
-    const node = loaded && !isIgnoredHumanIntervention(item.node) ? loaded : item.node;
+    const node = loaded && isIgnoredHumanIntervention(item.node)
+      ? { ...loaded, status: item.node.status, body_json: { ...loaded.body_json, resolution: "ignored" } }
+      : loaded ?? item.node;
     const body = node.body_json;
     const parsedGuidance = HumanRequestGuidance.safeParse(body.guidance);
     const rawOpenUIForm = typeof body.openui_form === "string" ? body.openui_form : null;

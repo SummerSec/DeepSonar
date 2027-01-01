@@ -26,6 +26,7 @@ interface PageFixture {
   facts: FactSummary[];
   targetJson?: Record<string, unknown>;
   canvasNodes?: readonly Partial<import("../api").CanvasNode>[];
+  lateSnapshot?: Promise<void>;
   report?: TaskReport | null;
   initialUrl?: string;
   canvasById?: (id: string) => CanvasSummary & { project_id: string };
@@ -165,7 +166,7 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
                 let alive = true;
                 Promise.resolve().then(() => {
                   if (!alive) return;
-                  onData?.({
+                  const snapshot = {
                     canvas: globalThis.__TEST_OVERVIEW_CANVAS__?.(canvasId) ?? {
                       id: "task-a",
                       title: "总览回归测试任务",
@@ -177,7 +178,9 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
                     canvas_id: canvasId,
                     nodes: globalThis.__TEST_INTERVENTIONS__ ?? [],
                     edges: [],
-                  });
+                  };
+                  onData?.(snapshot);
+                  globalThis.__TEST_LATE_SNAPSHOT__?.then(() => { if (alive) onData?.(snapshot); });
                 });
                 return () => { alive = false; };
               }, [canvasId, onData]);
@@ -202,6 +205,7 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
   dom.window.Element.prototype.scrollIntoView = () => {};
   const replacements = {
     __TEST_INTERVENTIONS__: fixture.canvasNodes,
+    __TEST_LATE_SNAPSHOT__: fixture.lateSnapshot,
     __TEST_OVERVIEW_CANVAS__: fixture.canvasById,
     window: dom.window,
     document: dom.window.document,
@@ -396,8 +400,10 @@ test("#2064 未绑定运行的开放待办可忽略，等待回复的运行在�
     { ...pending, id: "bound", title: "等待回复", job_id: "job-a" },
   ];
   const ignored: string[] = [];
+  let release!: () => void;
+  const lateSnapshot = new Promise<void>(resolve => { release = resolve; });
   const env = await mountTaskCanvasPage(context, {
-    findings: [], facts: [], canvasNodes: nodes, initialUrl: "/projects/project-a/tasks/task-a?tab=jobs",
+    findings: [], facts: [], canvasNodes: nodes, lateSnapshot, initialUrl: "/projects/project-a/tasks/task-a?tab=jobs",
     responses: {
       jobsPage: async () => ({
         items: [{ id: "job-a", type: "analyze", status: "waiting_human", canvas_id: "task-a",
@@ -423,6 +429,9 @@ test("#2064 未绑定运行的开放待办可忽略，等待回复的运行在�
     await act(async () => { buttons()[0]!.click(); });
     await env.flush();
     assert.deepEqual(ignored, ["free"]);
+    assert.equal(buttons().length, 0);
+    await act(async () => { release(); await lateSnapshot; });
+    await env.flush();
     assert.equal(buttons().length, 0);
     assert.match(banner.textContent ?? "", /1 条待处理/);
     assert.match(doc.querySelector(".run-actions")?.textContent ?? "", /回复/);
