@@ -24,6 +24,21 @@ export function humanMessageStatusLabel(status: CanvasHumanMessageStatus): strin
   return HUMAN_MESSAGE_STATUS_META[status].label;
 }
 
+export function humanMessageDeliveryHint(message: Pick<CanvasHumanMessage, "status" | "delivery_blocked_reason">): string {
+  const label = humanMessageStatusLabel(message.status);
+  if (message.status === "planned") {
+    switch (message.delivery_blocked_reason) {
+      case "no_active_attempt": return label + " · 目标当前没有活跃运行";
+      case "runtime_unavailable": return label + " · 会话尚未就绪";
+      case "resume_pending": return label + " · 等待会话恢复";
+    }
+  }
+  if (message.status === "failed" && message.delivery_blocked_reason === "planned_timeout") {
+    return label + " · 10 分钟内未能开始投递";
+  }
+  return label;
+}
+
 export const ACTIVE_ATTEMPT_JOB_STATUSES = new Set(["claimed", "provisioning", "running"]);
 
 /**

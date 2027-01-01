@@ -6,7 +6,7 @@ import { api, type CanvasHumanMessage, type CanvasNode } from "../api";
 import { broadcastStatusLabel } from "../canvas-broadcasts";
 import { InlineJobMessageComposer } from "../components/InlineJobMessageComposer";
 import { ActionButton, SemanticChip, SmoothCollapse } from "../components/interactions/ActionPrimitives";
-import { humanMessageStatusLabel } from "../human-messages";
+import { humanMessageDeliveryHint, humanMessageStatusLabel } from "../human-messages";
 import { LiveStream, StreamView } from "../LiveStream";
 import { describeProcessStreamPage, mergeStreamRecords, recordsToStreamBlocks } from "../live-stream-model";
 import { MarkdownView } from "../MarkdownView";
@@ -171,7 +171,7 @@ export function GroupTimelineCard({
             <span>{entry.sender}</span>
           </span>
           <span className="ds-chat-target-pill">→ {entry.targetLabel}</span>
-          <span className={`ds-pi-delivery-badge is-${msg.status}`} title="已写入会话，等待 Agent 确认">
+          <span className={`ds-pi-delivery-badge is-${msg.status}`} title={humanMessageDeliveryHint(msg)}>
             {humanMessageStatusLabel(msg.status)}
           </span>
           {stage && (
@@ -233,7 +233,7 @@ export function GroupTimelineCard({
                 type="button"
                 onClick={() => onSelectMember(d.targetJobId)}
                 className="ds-chat-delivery-chip"
-                title="已写入会话，等待模型读取"
+                title={broadcastStatusLabel(d.status)}
               >
                 <span>→ {d.targetLabel}</span>
                 <span className="opacity-75">· {broadcastStatusLabel(d.status)}</span>
