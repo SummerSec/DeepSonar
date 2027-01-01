@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { z } from "zod";
 import {
   CLI_UNAVAILABLE_CODE,
   FrozenCliCapability,
@@ -8,6 +10,7 @@ import {
 } from "@deepsonar/shared-types";
 import { buildCapabilityCatalog, describeCapability, listCapabilities, searchCapabilities } from "../capability-pack/discovery.js";
 import {
+  BASE_CLI_COMPATIBLE_IMAGES,
   PHASE1_CLI_CAPABILITY_IDS,
   admitCliCapabilities,
   admitCliCapability,
@@ -44,17 +47,49 @@ test("catalog registers phase-1 CLI capability ids plus binary.rea.cli (offline)
     assert.ok(module.binaries.length >= 1);
     assert.equal(module.network, "disabled");
     assert.ok(module.non_inferable_conclusions.length >= 1);
-    assert.match(module.summary, /Governed|governed|phase 1/i);
+    assert.match(module.summary, /^(Governed |受治理 CLI：)/);
   }
   assert.equal(findCliCapability("text.search.rg")?.tool, "rg");
   assert.equal(findCliCapability("text.search.rg")?.default_available, true);
-  assert.equal(findCliCapability("file.discovery.fd")?.default_available, false);
+  assert.equal(findCliCapability("file.discovery.fd")?.default_available, true);
+  assert.deepEqual(findCliCapability("file.discovery.fd")?.compatible_images, BASE_CLI_COMPATIBLE_IMAGES);
   assert.equal(findCliCapability("yaml.query.yq")?.default_available, false);
   assert.equal(findCliCapability("patch.diff")?.default_available, false);
   assert.equal(findCliCapability("binary.rea.cli")?.tool, "rea");
   assert.equal(findCliCapability("binary.rea.cli")?.tool_version, "7.2.0");
   assert.deepEqual(findCliCapability("binary.rea.cli")?.compatible_images, ["deepsonar-reverse"]);
   assert.equal(findCliCapability("binary.rea.cli")?.default_available, true);
+});
+
+test("手册引用只指向对应命令，且每个兼容镜像均有完整的离线条目", () => {
+  const source = "agent-harness/runtime-manuals/catalog.json";
+  const entrySchema = z.object({
+    image_key: z.string(), id: z.string(), commands: z.array(z.string()),
+    agent_visible: z.boolean(), implementation_only: z.boolean(),
+  });
+  const catalog = z.object({ images: z.array(z.object({ entries: z.array(entrySchema) })) });
+  const { images } = catalog.parse(JSON.parse(readFileSync(new URL(`../../../../../${source}`, import.meta.url), "utf8")));
+  const manuals = images.flatMap((image) => image.entries).filter((entry) => entry.agent_visible && !entry.implementation_only);
+  const fdImages = manuals.filter((entry) => entry.id === "fd").map((entry) => entry.image_key);
+  assert.deepEqual(fdImages.sort(), [...BASE_CLI_COMPATIBLE_IMAGES].sort());
+  for (const module of listCliCapabilities()) {
+    if (!module.default_available) {
+      assert.deepEqual(module.manual_paths, [], module.id);
+      continue;
+    }
+    assert.ok(module.manual_paths.length > 0, module.id);
+    const ids = module.manual_paths.map((path) => {
+      const entry = manuals.find((item) => `${source}#${item.image_key}/${item.id}` === path);
+      assert.ok(entry && module.compatible_images.includes(entry.image_key), path);
+      assert.ok(entry.commands.some((command) => module.binaries.includes(command)), `${module.id}: ${path}`);
+      return entry.id;
+    });
+    for (const imageKey of module.compatible_images) {
+      const commands = manuals.filter((entry) => entry.image_key === imageKey && ids.includes(entry.id))
+        .flatMap((entry) => entry.commands);
+      for (const binary of module.binaries) assert.ok(commands.includes(binary), `${imageKey}: ${module.id}/${binary}`);
+    }
+  }
 });
 
 test("list_capabilities / search_capabilities / describe_capability expose CLI packs offline", () => {
@@ -95,7 +130,7 @@ test("admission rejects unregistered, install, tool_missing, and incompatible im
   if (!install.ok) assert.equal(install.reason, "install_forbidden");
 
   const missing = admitCliCapability({
-    capabilityId: "file.discovery.fd",
+    capabilityId: "patch.diff",
     imageKey: "deepsonar-base",
   });
   assert.equal(missing.ok, false);
@@ -118,6 +153,30 @@ test("admission rejects unregistered, install, tool_missing, and incompatible im
   });
   assert.equal(badImage.ok, false);
   if (!badImage.ok) assert.equal(badImage.reason, "incompatible_image");
+});
+
+test("Hub 在 base 和 audit 修正缺失工具提案后可冻结 fd，独立构建的 Kali 不可用", () => {
+  for (const imageKey of ["deepsonar-base", "deepsonar-audit"]) {
+    for (const id of ["patch.diff", "yaml.query.yq"]) {
+      const rejected = admitCliCapabilities({ ids: ["file.discovery.fd", id], imageKey });
+      assert.equal(rejected.ok, false);
+      assert.equal(rejected.reason, "tool_missing");
+      assert.equal(rejected.failed_id, id);
+      assert.equal(rejected.repair.category, "model_correctable");
+      assert.equal(rejected.repair.next_action, "choose_available_cli_capability_or_continue_without_it");
+    }
+    const admitted = admitCliCapabilities({ ids: ["file.discovery.fd"], imageKey });
+    assert.equal(admitted.ok, true);
+    assert.deepEqual(admitted.frozen.map((item) => item.binaries), [["fd"]]);
+    assert.equal(admitted.pack.image_key, imageKey);
+    assert.equal(admitted.pack.pack_fingerprint, cliPackFingerprint(admitted.frozen));
+  }
+  const imageKey = "deepsonar-kali-minimal";
+  const incompatible = admitCliCapabilities({ ids: ["file.discovery.fd"], imageKey });
+  assert.equal(incompatible.ok, false);
+  assert.equal(incompatible.reason, "incompatible_image");
+  assert.deepEqual(availableCliCapabilityIdsForImage(imageKey),
+    availableCliCapabilityIdsForImage("deepsonar-base").filter((id) => id !== "file.discovery.fd"));
 });
 
 test("admission freezes id/version/image/config fingerprint; pack fingerprint is stable", () => {
@@ -158,7 +217,7 @@ test("Hub-facing available ids for base/audit include shipped CLI capabilities o
   assert.ok(base.includes("json.query.jq"));
   assert.ok(base.includes("source.control.git"));
   assert.ok(base.includes("archive.extract"));
-  assert.ok(!base.includes("file.discovery.fd"));
+  assert.ok(base.includes("file.discovery.fd"));
   assert.ok(!base.includes("yaml.query.yq"));
   assert.ok(!base.includes("patch.diff"));
   assert.deepEqual(

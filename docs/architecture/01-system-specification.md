@@ -396,9 +396,9 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：通用 CLI 必须以登记的 Capability Module/Pack 进入目录、经镜像兼容性与前置条件校验并冻结；Agent 不得在 Job 内任意安装 CLI 或以未准入命令静默降级，CLI 输出只能作为 Evidence/Fact 输入。
 - **决策来源**：工具二进制与调用边界是供应链与执行权限边界，不能由任务内容任意改变。
-- **实现状态**：as-built（首期通用 CLI 与 `binary.rea.cli`）；未登记或未上架工具保持目录缺失时 fail closed。历史未接线的语言服务器能力切片已在 #2065 物理移除，镜像预装工具（如 `deepsonar-chrome-audit` 的 `clangd`）按镜像离线工具手册使用。
+- **实现状态**：as-built（[通用 CLI 与手册绑定](../CLI_CAPABILITIES.md)及 `binary.rea.cli`）。Hub 的 base/audit 能力标签与准入共用目录。未登记、工具缺失和镜像不兼容分别拒绝；已登记但未开放的能力不绑定手册。历史未接线的语言服务器能力切片已在 #2065 物理移除，镜像预装工具（如 `deepsonar-chrome-audit` 的 `clangd`）按镜像离线工具手册使用。
 - **代码入口**：[CLI admission](../../apps/scheduler/src/domains/cli-capability/admit.ts)、[CLI catalog](../../apps/scheduler/src/domains/cli-capability/catalog.ts)、[能力契约测试](../../apps/scheduler/src/domains/cli-capability/cli-capability.test.ts)。
-- **验证证据**：`pnpm ci:unit:cli-capability`、`pnpm ci:unit:capability-pack`、`pnpm ci:images`。
+- **验证证据**：`pnpm ci:unit:cli-capability`、`pnpm ci:unit:capability-pack`、`pnpm ci:integration:hub-runtime-image`、`pnpm ci:images`。
 
 ### FR-CAP-008 能力选择证据审计
 

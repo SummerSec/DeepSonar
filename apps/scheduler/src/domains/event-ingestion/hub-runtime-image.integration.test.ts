@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
+import { assertFrozenCliCapabilities } from "../cli-capability/frozen.js";
 import { deleteProjectsLeavingAuditShells } from "../../test-project-teardown.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
@@ -27,16 +28,14 @@ if (!testDatabaseUrl) {
     const projectId = randomUUID();
     const credentialId = randomUUID();
     const canvasId = `hub-runtime-image-${randomUUID()}`;
-    const kaliDigest = `sha256:${createHash("sha256").update(`fixture:${canvasId}:kali`).digest("hex")}`;
-    const kaliRef = `cr.example.invalid/deepsonar-kali-minimal@${kaliDigest}`;
+    const fdImages = ["deepsonar-base", "deepsonar-audit"];
 
     // Fixture-owned trusted version row id, captured for finally cleanup. The
     // CI gate runs every integration step against one shared Postgres; leaving
     // running/pending Jobs or trusted version fixtures behind would poison
     // later global-claim assertions (e.g. convergence-recovery sets
     // maxGlobalJobs=4 and expects an empty active set before claiming).
-    let kaliVersionId: string | null = null;
-    let chromeVersionId: string | null = null;
+    const versionIds: string[] = [];
     try {
       await sql`
         INSERT INTO projects (id, name, config_json)
@@ -53,19 +52,24 @@ if (!testDatabaseUrl) {
       // version + selected-channel ref are fixture-owned. deepsonar-chrome-fuzz
       // has no trusted version yet, so it must be absent from the Hub catalog
       // (official specialty is default-on once a trusted version exists).
-      const [kaliVersion] = await sql<{ id: string }[]>`
-        INSERT INTO runtime_image_versions (runtime_image_id, version, image_ref, resolved_ref, digest, platforms_json, tools_json, trust_status, promoted_at)
-        SELECT id, ${`0.1.0-${randomUUID().slice(0, 8)}`}, ${kaliRef}, ${kaliRef}, ${kaliDigest},
-               ${sql.json(["linux/amd64", "linux/arm64"] as never)},
-               ${sql.json([{ name: "python3", version: "3.14" }, { name: "netcat-openbsd", version: "bundled" }] as never)},
-               'trusted', now()
-        FROM runtime_images WHERE image_key = 'deepsonar-kali-minimal'
-        RETURNING id`;
-      assert.ok(kaliVersion, "baseline deepsonar-kali-minimal row must exist");
-      kaliVersionId = kaliVersion?.id ?? null;
-      await sql`
-        INSERT INTO runtime_image_version_refs (version_id, channel, image_ref, resolved_ref, digest)
-        VALUES (${kaliVersion.id}, 'aliyun-acr', ${kaliRef}, ${kaliRef}, ${kaliDigest})`;
+      for (const imageKey of ["deepsonar-kali-minimal", ...fdImages]) {
+        const digest = `sha256:${createHash("sha256").update(`fixture:${canvasId}:${imageKey}`).digest("hex")}`;
+        const ref = `cr.example.invalid/${imageKey}@${digest}`;
+        const tools = imageKey === "deepsonar-kali-minimal"
+          ? [{ name: "python3", version: "3.14" }, { name: "netcat-openbsd", version: "bundled" }]
+          : [];
+        const [version] = await sql<{ id: string }[]>`
+          INSERT INTO runtime_image_versions (runtime_image_id, version, image_ref, resolved_ref, digest, platforms_json, tools_json, trust_status, promoted_at)
+          SELECT id, ${`0.1.0-${randomUUID().slice(0, 8)}`}, ${ref}, ${ref}, ${digest},
+                 ${sql.json(["linux/amd64", "linux/arm64"])}, ${sql.json(tools)}, 'trusted', now()
+          FROM runtime_images WHERE image_key = ${imageKey}
+          RETURNING id`;
+        assert.ok(version, imageKey);
+        versionIds.push(version.id);
+        await sql`
+          INSERT INTO runtime_image_version_refs (version_id, channel, image_ref, resolved_ref, digest)
+          VALUES (${version.id}, 'aliyun-acr', ${ref}, ${ref}, ${digest})`;
+      }
 
       const hubSnapshot = {
         name: "hub_reason",
@@ -116,6 +120,21 @@ if (!testDatabaseUrl) {
       assert.equal("image_ref" in (kaliEntry ?? {}), false);
       assert.equal("digest" in (kaliEntry ?? {}), false);
       assert.equal(catalog.some((entry) => entry.image_key === "deepsonar-chrome-fuzz"), false);
+
+      // Hub 看到的能力必须能通过预检，并随实际创建的 Job 一起落库。
+      assert.ok(!kaliEntry.capabilities.includes("file.discovery.fd"));
+      for (const imageKey of fdImages) {
+        assert.ok(catalog.find((entry) => entry.image_key === imageKey)?.capabilities.includes("file.discovery.fd"), imageKey);
+        const hub = await makeHubJob();
+        const payload = { intents: [{ ...intent(`列出 ${imageKey} 工作区文件`, imageKey), cli_capability_ids: ["file.discovery.fd"] }] };
+        await preflightDeferredSemanticEvent(hub, "hub_decision", payload);
+        await ingestEvent(hub, { v: 1, event_id: randomUUID(), type: "hub_decision", payload });
+        const [job] = await sql<{ snapshot: { cli_capabilities: { id: string; image_key: string }[] } }[]>`
+          SELECT agent_snapshot_json AS snapshot FROM jobs
+          WHERE canvas_id = ${canvasId} AND type = 'review' AND parent_job_id = ${hub}`;
+        assert.deepEqual(job.snapshot.cli_capabilities.map(({ id, image_key }) => [id, image_key]), [["file.discovery.fd", imageKey]]);
+        assertFrozenCliCapabilities(job.snapshot);
+      }
 
       // 2) Omitting the key keeps the role default resolution (review -> deepsonar-base).
       const hubDefault = await makeHubJob();
@@ -180,7 +199,7 @@ if (!testDatabaseUrl) {
         FROM runtime_images WHERE image_key = 'deepsonar-chrome-fuzz'
         RETURNING id`;
       assert.ok(chromeVersion, "baseline deepsonar-chrome-fuzz row must exist");
-      chromeVersionId = chromeVersion.id;
+      versionIds.push(chromeVersion.id);
       await sql`
         INSERT INTO runtime_image_version_refs (version_id, channel, image_ref, resolved_ref, digest)
         VALUES (${chromeVersion.id}, 'aliyun-acr', ${chromeRef}, ${chromeRef}, ${chromeDigest})`;
@@ -254,13 +273,9 @@ if (!testDatabaseUrl) {
       // consume the maxGlobalJobs budget of later tests (dispatchSlots clamps at
       // max(0, cap - active)), and a leftover trusted kali version + derived
       // pending review Jobs would bleed into runtime-image and claim assertions.
-      if (kaliVersionId) {
-        await sql`DELETE FROM runtime_image_version_refs WHERE version_id = ${kaliVersionId}`;
-        await sql`DELETE FROM runtime_image_versions WHERE id = ${kaliVersionId}`;
-      }
-      if (chromeVersionId) {
-        await sql`DELETE FROM runtime_image_version_refs WHERE version_id = ${chromeVersionId}`;
-        await sql`DELETE FROM runtime_image_versions WHERE id = ${chromeVersionId}`;
+      for (const versionId of versionIds) {
+        await sql`DELETE FROM runtime_image_version_refs WHERE version_id = ${versionId}`;
+        await sql`DELETE FROM runtime_image_versions WHERE id = ${versionId}`;
       }
       // events.job_id and canvas_nodes.job_id reference jobs without ON DELETE
       // CASCADE, so rows that point at this canvas' Jobs must go first. The

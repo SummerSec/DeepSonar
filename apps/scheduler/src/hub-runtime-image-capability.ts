@@ -8,6 +8,7 @@
  */
 
 import { agentCliIdsCompatibleWithImage } from "@deepsonar/runtime-sandbox";
+import { availableCliCapabilityIdsForImage } from "./domains/cli-capability/index.js";
 import type { RuntimeImageReadiness, RuntimeImageReadinessView } from "./runtime-image-readiness.js";
 import { formatRuntimeImageToolNames, summarizeRuntimeImageTools } from "./runtime-image-tools.js";
 
@@ -60,26 +61,26 @@ const UNKNOWN_CAPABILITY: HubRuntimeImageCapability = Object.freeze({
 const OFFICIAL_HUB_IMAGE_CAPABILITIES: Readonly<Record<string, HubRuntimeImageCapability>> = Object.freeze({
   "deepsonar-base": {
     purpose: "最小通用 Agent 运行时：探索/分析/复核/代码/Hub/Verify/报告缺省底座",
-    tool_summary: "Node 22 + 受治理通用 CLI 能力（text.search.rg / json.query.jq / source.control.git / file.inspect.file / evidence.hash.sha256sum / execution.timeout / archive.extract 等）",
-    not_included: "完整 JDK/Maven/Go/Rust 矩阵、专项浏览器/DB/设备协议、Kali metapackage；fd/yq/diff/patch 本阶段目录已登记但镜像未钉死",
+    tool_summary: "Node.js 与受治理通用 CLI：文件查找（fd）、文本搜索、JSON 查询、版本控制、文件检查、摘要、超时与解压",
+    not_included: "完整 JDK/Maven/Go/Rust 矩阵、专项浏览器/DB/设备协议、Kali metapackage、yq 和 patch",
     suited_roles: ["explore", "analyze", "review", "code", "hub_reason", "verify", "report"],
     suited_evidence: ["只读事实", "轻量分析", "缺省 verify"],
     selection_hints: ["无专项工具需求时省略 runtime_image_key", "不要为动态 PoC/APK/CDP 选 base", "通用 CLI 通过 list_capabilities 选 cli 能力 id，勿猜测未登记命令"],
-    capabilities: ["base-cli", "agent-runtime", "text.search.rg", "json.query.jq", "source.control.git", "file.inspect.file", "evidence.hash.sha256sum", "execution.timeout", "archive.extract"],
+    capabilities: ["base-cli", "agent-runtime", ...availableCliCapabilityIdsForImage("deepsonar-base")],
   },
   "deepsonar-audit": {
     purpose: "通用代码审计：读仓与 Agent 自选启发式，产出 Finding",
     tool_summary: "Base 受治理 CLI 能力 + binutils 等审计辅助；不预装决策型 SAST/密钥扫描器",
-    not_included: "Semgrep/gitleaks/shellcheck 决策扫描器、Chromium/adb/hdc；fd/yq/diff/patch 本阶段未钉死",
+    not_included: "Semgrep/gitleaks/shellcheck 决策扫描器、Chromium/adb/hdc、yq 和 patch",
     suited_roles: ["audit"],
     suited_evidence: ["静态审计 Finding", "源码阅读"],
     selection_hints: ["通用源码审计选 audit", "Chrome/C++ 专项审计选 chrome-audit；移动端选 mobile", "CLI 能力 id 见 list_capabilities（#611）"],
-    capabilities: ["source-audit", "binutils", "text.search.rg", "json.query.jq", "source.control.git", "file.inspect.file", "evidence.hash.sha256sum", "execution.timeout", "archive.extract"],
+    capabilities: ["source-audit", "binutils", ...availableCliCapabilityIdsForImage("deepsonar-audit")],
   },
   "deepsonar-kali-minimal": {
     purpose: "动态测试 / PoC：多语言编译运行时与协议/进程/本地库调试工具（Test 默认）",
     tool_summary: "Temurin JDK 8/11/17 + Maven 3.10.3、Python 3.10–3.14+uv、Go、Rust，以及 netcat(nc)/socat/openssl/dig/ip/ss/ps/sqlite3",
-    not_included: "Kali metapackage/GUI、Docker-in-Docker、完整 DB/Compose 全家桶",
+    not_included: "Kali metapackage/GUI、Docker-in-Docker、完整 DB/Compose 全家桶、fd 和 yq",
     suited_roles: ["test", "verify"],
     suited_evidence: ["runtime_test", "PoC", "多语言动态复现"],
     selection_hints: ["需要编译/跑 Java/Python/Go/Rust PoC 或做协议/TLS/端口/SQLite 动态验证选 kali-minimal", "浏览器 CDP 选 chrome-test；APK 选 mobile"],

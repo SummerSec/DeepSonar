@@ -16,14 +16,15 @@
     "source_contracts": { "type": "array", "items": { "type": "string" } },
     "images": {
       "type": "array",
-      "minItems": 13,
+      "minItems": 12,
+      "maxItems": 12,
       "items": { "$ref": "#/$defs/image" }
     },
     "totals": {
       "type": "object",
       "required": ["image_count", "entry_count", "agent_visible_entry_count", "implementation_only_entry_count"],
       "properties": {
-        "image_count": { "type": "integer", "minimum": 13 },
+        "image_count": { "type": "integer", "const": 12 },
         "entry_count": { "type": "integer", "minimum": 1 },
         "agent_visible_entry_count": { "type": "integer", "minimum": 1 },
         "implementation_only_entry_count": { "type": "integer", "minimum": 1 }
