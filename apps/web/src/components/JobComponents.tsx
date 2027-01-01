@@ -2,7 +2,11 @@ import { FrozenMaterializationPack } from "@deepsonar/shared-types";
 
 export function JobComponents({ pack, evidence }: { pack: unknown; evidence: unknown }) {
   const parsed = FrozenMaterializationPack.safeParse(pack);
-  if (!parsed.success || !parsed.data.components.length) return null;
+  if (!parsed.success || !parsed.data.components.length) {
+    const status = parsed.success ? "没有配置扩展"
+      : pack == null ? "缺少快照，无法核实" : "快照格式异常，无法核实";
+    return <p className="mt-3 text-xs text-[var(--muted)]">运行扩展 · {status}</p>;
+  }
   const prepared = Boolean(evidence && typeof evidence === "object"
     && "prepared_component_pack" in evidence && evidence.prepared_component_pack === parsed.data.pack_fingerprint);
   return (

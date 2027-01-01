@@ -298,7 +298,7 @@ test("全屏详情抽屉通过 Portal 挂到 document.body，元数据格不复�
   assert.match(metaBlock, /bg-\[var\(--panel-raised\)\]/);
 });
 
-test("#2071 运行详情按组件包指纹显示准备状态，缺失快照不显示扩展", async () => {
+test("#2071 运行详情按组件包指纹显示准备状态，区分缺失、异常和空快照", async () => {
   const { JobComponents } = await import("./components/JobComponents");
   const schema = "deepsonar.extension-materialization/v1";
   const pack = {
@@ -313,7 +313,9 @@ test("#2071 运行详情按组件包指纹显示准备状态，缺失快照不�
   const view = (value: unknown, hash: string) => renderToStaticMarkup(createElement(JobComponents, {
     pack: value, evidence: { prepared_component_pack: hash },
   }));
-  assert.equal(view(null, ""), "");
+  assert.match(view(null, ""), /缺少快照，无法核实/);
+  assert.match(view({ components: [] }, pack.pack_fingerprint), /快照格式异常，无法核实/);
+  assert.match(view({ ...pack, components: [] }, ""), /没有配置扩展/);
   assert.match(view(pack, "unrelated"), /尚无准备记录/);
   const html = view(pack, pack.pack_fingerprint);
   assert.match(html, /已准备加载文件/);

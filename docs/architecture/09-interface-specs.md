@@ -55,6 +55,10 @@ Fact 列表、详情与人工动作响应的只读 `usage` 投影分别描述用
 
 Dashboard 汇总 `totals` 契约区分（#1995 / #2011 阶段 1）：`GET /dashboard/overview` 与 `GET /dashboard/ops` 均统一按所属项目有效 `minVerifySeverity` 收敛 Finding 统计并排除已驳回（`refuted`/`false_positive`）、归档（`archived`）与确认误报（`rejected_fp`），同时返回可选次级计数 `below_threshold_findings` 与 `excluded_or_archived_findings`。`GET /dashboard/overview` 的 `totals` 仍保留必填非负整数 `open_needs_human_findings`（开放处置集合 `open` / `accepted` / `human_reproducing`，`COALESCE(disposition, 'open')`），`distributions.findings` 保留原始 `verify_status` 分布键（含 `refuted`/`inconclusive` 以便与 `ops` 键集对称）；`GET /dashboard/ops` 的 `totals` 不包含 `open_needs_human_findings`，调用方不得将两个端点的 `totals` 共用同一类型。
 
+### 运行扩展快照（#2071）
+
+所选扩展沿用 `GET /jobs/:id` 的只读快照 `component_materialization_pack` 与准备记录 `runtime_evidence.prepared_component_pack`。Hub 的 `list_available_agent_clis` 同时返回 `pi_extensions`，列出扩展 ID、版本、最低镜像版本、兼容镜像及版本、出网要求和当前项目可用的镜像键，提案仍使用 `pi_extension_ids`。见[组件物化](../EXTENSION_MATERIALIZATION.md)。界面区分缺失快照、格式异常和明确无扩展。
+
 ### 退休运行镜像（#964）
 
 运行镜像市场不返回[精确退休 key](../../packages/shared-types/src/runtime-image-retirement.ts) 的旧 DB 行；registry API 返回原目录完整校验后的当前产品投影，明确携带 `excluded_retired_image_keys`，不冒充原发布签名原文。对退休产品的 manual/import、官方登记/本地采用、启用/批准/复扫与定向拉取请求一律返回 `410` 与稳定 `error_code: RUNTIME_IMAGE_RETIRED`，直接版本 ID 解析亦不可绕过。历史 usage/Job、Evidence 与审计读取保留，不赋予新执行许可。排队 pull/scan 副作用前拒绝与运营边界见[下线专题](../DEPRECATIONS.md#软件拒绝边界9642026-11-07-核对)；HTTP/PG 回归接入 promotions CI。
@@ -151,8 +155,6 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 ### Job 诊断、设备绑定与 PTY 续做许可
 
 #### Job provision 诊断读回（#1002 P2-10）
-
-所选扩展沿用 `GET /jobs/:id` 的只读快照 `component_materialization_pack` 与准备记录 `runtime_evidence.prepared_component_pack`。Hub 的 `list_available_agent_clis` 同时返回 `pi_extensions`，列出扩展 ID、版本、最低镜像版本、兼容镜像及版本、出网要求和当前项目可用的镜像键，提案仍使用 `pi_extension_ids`。见[组件物化](../EXTENSION_MATERIALIZATION.md)。
 
 `GET /jobs/:id` 的 `provision_diagnostics` 沿用 `tasks:read` 与项目/Job scope：仅查询原 Attempt 首次 immutable audit 引用，以数据库规范 Job ID 比较文本归属（UUID 大小写不影响结果），复核 `system/scheduler`、项目/Job/Attempt、版本与固定字段，不赋予 audit 管理权限。
 
