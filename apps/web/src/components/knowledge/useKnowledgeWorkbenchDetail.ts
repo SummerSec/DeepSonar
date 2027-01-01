@@ -1,3 +1,4 @@
+import { useForgetSkillDrafts } from "./SkillBundleEditor";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { formatKnowledgeError } from "../../project-knowledge-card.js";
 import {
@@ -30,6 +31,7 @@ export function useKnowledgeWorkbenchDetail({
   canRead: boolean;
   refresh: number;
 }) {
+  const forget = useForgetSkillDrafts();
   const [detail, setDetail] = useState<KnowledgeDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -106,6 +108,7 @@ export function useKnowledgeWorkbenchDetail({
       })
       .catch((error) => {
         if (!active || controller.signal.aborted || isAbortError(error)) return;
+        forget?.(selectedProjectId, error);
         setDetail(null);
         setDetailError(formatKnowledgeError(error));
         setDetailLoading(false);
@@ -142,7 +145,12 @@ export function useKnowledgeWorkbenchDetail({
         }
       })
       .catch((error) => {
-        if (active && !controller.signal.aborted && !isAbortError(error)) setDetailError(formatKnowledgeError(error));
+        if (active && !controller.signal.aborted && !isAbortError(error)) {
+          forget?.(selectedProjectId, error);
+          setVersion(null);
+          setGrants([]);
+          setDetailError(formatKnowledgeError(error));
+        }
       });
     return () => {
       active = false;

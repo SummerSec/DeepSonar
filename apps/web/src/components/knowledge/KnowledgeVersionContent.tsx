@@ -8,12 +8,12 @@ function shortRef(value: string | null | undefined): string {
 }
 
 export function KnowledgeVersionContent({ value }: { value: KnowledgeVersionDetail }) {
-  const fileEntries = Object.entries(value.candidate.files ?? {});
+  const fileEntries = Object.entries(value.candidate.files ?? {}).sort(([a], [b]) => Number(b === "SKILL.md") - Number(a === "SKILL.md"));
   const [activeFile, setActiveFile] = useState<string>(fileEntries[0]?.[0] ?? "");
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    const first = Object.keys(value.candidate.files ?? {})[0] ?? "";
+    const first = fileEntries[0]?.[0] ?? "";
     setActiveFile(first);
     setCopied(false);
   }, [value.id]);

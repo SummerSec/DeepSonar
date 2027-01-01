@@ -826,6 +826,21 @@ test("#2150 任务知识详情独立加载，切换或撤权不保留旧内容",
     await render();
   };
 
+  await t.test("#2120 固定和当前 Skill 独立阅读，优先展示 SKILL.md", async () => {
+    await reset();
+    intercept = path => path.includes("/versions/") ? Response.json({
+      id: path.split("/").at(-1), version: path.endsWith("1") ? 1 : 2, item: { title: "文档" },
+      candidate: { kind: "skill", files: { "references/help.txt": "附件", "SKILL.md": path.endsWith("1") ? "固定原文" : "当前原文" } },
+    }) : undefined;
+    await click("历史标题甲");
+    assert.match(text(), /固定原文/);
+    assert.match(text(), /当前原文/);
+    assert.doesNotMatch(text(), /修订当前 Skill/);
+    await click("references/help.txt");
+    assert.match(text(), /附件/);
+    assert.doesNotMatch(text(), /固定原文/);
+    assert.match(text(), /当前原文/);
+  });
   for (const status of [404, 503]) {
     await t.test(`当前详情返回 ${status}，仍显示已授权的历史正文`, async () => {
       await reset();
@@ -1137,4 +1152,98 @@ test("KnowledgeWorkbench incrementally appends pages on scroll intersection and 
     else Reflect.deleteProperty(globalThis, "IntersectionObserver");
     env.restore();
   }
+});
+
+test("#2120 Skill 文件校验、创建与版本冲突保留草稿", async (t) => {
+  const env = installDom();
+  const { createRoot } = await import("react-dom/client");
+  const { SkillBundleEditor, SkillDrafts, readSkillFiles } = await import("../components/knowledge/SkillBundleEditor");
+  const doc = env.dom.window.document;
+  const root = createRoot(doc.getElementById("root")!);
+  t.after(async () => { await act(async () => root.unmount()); env.restore(); });
+  const files = await readSkillFiles([new File(["正文"], "SKILL.md"), new File(["说明"], "help.txt")], {});
+  assert.deepEqual(files, { "SKILL.md": "正文", "references/help.txt": "说明" });
+  await assert.rejects(readSkillFiles([new File(["bad"], "script.js")], files), /路径/);
+  await assert.rejects(readSkillFiles([new File([new Uint8Array([255])], "SKILL.md")], files), /UTF-8/);
+  await assert.rejects(readSkillFiles([new File([" "], "SKILL.md")], files), /非空/);
+  const nested = new File(["资料"], "doc.md");
+  Object.defineProperty(nested, "webkitRelativePath", { value: "demo/references/group/doc.md" });
+  assert.equal((await readSkillFiles([nested], files))["references/group/doc.md"], "资料");
+  let saved = 0;
+  const click = async (label: string) => {
+    const target = [...doc.querySelectorAll("button")].find(b => b.textContent === label);
+    assert.ok(target);
+    await act(async () => target.click());
+  };
+  const props = { projectId: "p", onSaved: () => { saved++; } };
+  const create = t.mock.method(projectKnowledgeApi, "create", async (..._args: Parameters<typeof projectKnowledgeApi.create>) => ({ item_ref: "a", version_ref: "v1", version: 1 }));
+  const wrap = (editor: ReturnType<typeof createElement> | null) => createElement(SkillDrafts, { children: editor });
+  await act(async () => root.render(wrap(createElement(SkillBundleEditor, props))));
+  await act(async () => setControlValue(doc.querySelector("input")!, "示例"));
+  await click("创建 Skill");
+  assert.match(doc.querySelector("[role=alert]")!.textContent!, /非空/);
+  assert.equal(create.mock.callCount(), 0);
+  await act(async () => setControlValue(doc.querySelector("textarea")!, "正文"));
+  await act(async () => root.render(wrap(null)));
+  await act(async () => root.render(wrap(createElement(SkillBundleEditor, { ...props, projectId: "other", key: "other" }))));
+  assert.equal(doc.querySelector("textarea")!.value, "");
+  await act(async () => root.render(wrap(createElement(SkillBundleEditor, props))));
+  assert.equal(doc.querySelector("textarea")!.value, "正文");
+  assert.equal(doc.querySelector("input")!.value, "示例");
+  await click("创建 Skill");
+  assert.equal(create.mock.calls[0].arguments[1]!.kind, "skill");
+  assert.deepEqual(create.mock.calls[0].arguments[1]!.files, { "SKILL.md": "正文" });
+  assert.equal(saved, 1);
+  const revise = t.mock.method(projectKnowledgeApi, "revise", async () => { throw Object.assign(new Error("conflict"), { status: 409 }); });
+  const edit = () => wrap(createElement(SkillBundleEditor, { ...props, key: "edit",
+    current: { id: "a", versionId: "v2", version: 2, title: "示例", files } }));
+  await act(async () => root.render(edit()));
+  await act(async () => setControlValue(doc.querySelector("textarea")!, "新正文"));
+  await click("保存 Skill 新版本");
+  assert.deepEqual(revise.mock.calls[0].arguments, ["p", "a", {
+    title: "示例", expected_version: 2, files: { ...files, "SKILL.md": "新正文" },
+  }]);
+  assert.match(doc.querySelector("[role=alert]")!.textContent!, /草稿已保留/);
+  assert.equal(doc.querySelector("textarea")!.value, "新正文");
+  assert.equal(saved, 1);
+  await act(async () => root.render(wrap(null)));
+  await act(async () => root.render(edit()));
+  assert.equal(doc.querySelector("textarea")!.value, "新正文");
+  revise.mock.mockImplementation(async () => { throw Object.assign(new Error("denied"), { status: 403 }); });
+  let readStatus = 200;
+  t.mock.method(projectKnowledgeApi, "version", async (project: string, item: string, version: string) => {
+    assert.deepEqual([project, item, version], ["p", "a", "v2"]);
+    if (readStatus !== 200) throw Object.assign(new Error("read failed"), { status: readStatus });
+    return { id: "v2" } as KnowledgeVersionDetail;
+  });
+  await click("保存 Skill 新版本");
+  assert.equal(doc.querySelector("textarea")!.value, "新正文", "拒绝写入不代表无法读取");
+  assert.match(doc.body.textContent!, /保存被拒绝，草稿已保留/);
+  readStatus = 503;
+  await click("保存 Skill 新版本");
+  assert.equal(doc.querySelector("textarea"), null);
+  assert.match(doc.body.textContent!, /草稿已隐藏/);
+  readStatus = 200;
+  await click("重新确认阅读权限");
+  assert.equal(doc.querySelector("textarea")!.value, "新正文");
+  readStatus = 403;
+  await click("保存 Skill 新版本");
+  assert.equal(doc.querySelector("textarea"), null);
+  assert.match(doc.body.textContent!, /已清除/);
+
+  let finish!: () => void;
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  create.mock.mockImplementation(async () => {
+    await waiting;
+    return { item_ref: "b", version_ref: "b1", version: 1 };
+  });
+  await act(async () => root.render(wrap(createElement(SkillBundleEditor, props))));
+  await act(async () => setControlValue(doc.querySelector("input")!, "新文件"));
+  await act(async () => setControlValue(doc.querySelector("textarea")!, "新草稿"));
+  await click("创建 Skill");
+  await act(async () => root.render(wrap(null)));
+  assert.match(doc.body.textContent!, /正在处理 Skill/);
+  await act(async () => finish());
+  assert.match(doc.body.textContent!, /Skill 已保存为 v1/);
+  assert.equal(saved, 1, "离开的编辑器不切换当前项目");
 });
