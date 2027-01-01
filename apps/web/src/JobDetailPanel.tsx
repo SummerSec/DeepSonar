@@ -135,6 +135,9 @@ function ExecutionLedgerView({ detail, canAdminSettle = false, onSettled }: { de
   if (!latestAttempt && detail.effects.length === 0 && detail.broadcasts.length === 0 && detail.usage.length === 0) {
     return <p className="font-mono text-[12px] text-zinc-600">该运行尚未记录执行账本。</p>;
   }
+  const phase = latestAttempt?.phase;
+  const phaseLabel = phase === "provision.effect_pending" ? "沙箱准备中"
+    : phase === "agent.effect_pending" ? "Agent 执行中" : phase ?? "—";
   const effectSummary = !projection_available ? `${detail.effects.length} · 待取得对账投影`
     : usage_awaiting_verification.length > 0 ? `${detail.effects.length} · 阻塞 ${blocking_effects.length} · 待核实用量 ${usage_awaiting_verification.length}`
       : `${detail.effects.length} · 未决 ${blocking_effects.length}`;
@@ -142,7 +145,7 @@ function ExecutionLedgerView({ detail, canAdminSettle = false, onSettled }: { de
     <div className="space-y-3">
       <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
         <ConfigField label="最新 Attempt" value={latestAttempt ? `#${latestAttempt.attempt_no} · ${latestAttempt.status}` : "—"} />
-        <ConfigField label="执行阶段" value={latestAttempt?.phase ?? "—"} />
+        <ConfigField label="执行阶段" value={phaseLabel} />
         <ConfigField label="外部效果" value={effectSummary} />
         <ConfigField label="用量记录" value={detail.usage.length ? `最近 ${detail.usage.length} 条` : "—"} />
       </div>
@@ -363,7 +366,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
         project_id: "",
         canvas_id: null,
       },
-      effects: detail.effects, attempts: detail.attempts,
+      effects: detail.effects, attempts: detail.attempts, blockingEffects: detail.effect_reconciliation?.blocking_effects,
       gatewayDiagnostic: detail.gateway_stream_diagnostic,
     })
     : { actions: [], repair: null };

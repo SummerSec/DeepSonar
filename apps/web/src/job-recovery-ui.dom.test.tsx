@@ -190,6 +190,49 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       assert.match(dom.window.document.body.textContent ?? "", /match-recovered/);
       assert.doesNotMatch(dom.window.document.body.textContent ?? "", /match-old|事件首页暂不可用|ignored-by-search/);
     });
+    await context.test("#2100 准备阶段以详情投影展示告警，不把内核收口门当成维护者待办", async t => {
+      Object.assign(dom.window, { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
+      const now = new Date().toISOString();
+      const record: JobDetail = {
+        ...detail,
+        job: { ...detail.job, status: "provisioning", error: null, execution_state: {
+          authority: "scheduler", status: "provisioning", blocker: "effects_require_reconciliation", allowed_actions: ["reconcile_effects"],
+        } },
+        attempts: [{ id: "att", attempt_no: 1, status: "active", phase: "provision.effect_pending", cancel_requested: false,
+          replay_policy: "never", sandbox_id: null, session_id: null, started_at: null, finished_at: null,
+          created_at: now, updated_at: now, error: null }],
+        effects: ["provision", "shared_asset_deliver"].map(kind => ({
+          id: kind, attempt_id: "att", effect_id: `${kind}:1`, effect_kind: kind, status: "effect_pending",
+          effect_started_at: now, settled_at: null, error: null,
+        })),
+        effect_reconciliation: { blocking_effects: [], usage_awaiting_verification: [] },
+      };
+      t.mock.method(api, "job", async () => record);
+      const showLedger = async () => {
+        await mount();
+        const result = [...dom.window.document.querySelectorAll("nav button")].find(button => button.textContent?.startsWith("结果"));
+        assert.ok(result instanceof dom.window.HTMLButtonElement);
+        await act(async () => result.click());
+        assert.match(dom.window.document.body.textContent ?? "", /执行账本/);
+      };
+      await showLedger();
+      assert.doesNotMatch(dom.window.document.body.textContent ?? "", /未决外部操作|阻塞收口|执行状态详情（维护者）|需先对账/);
+      record.effects.push({ ...record.effects[0], id: "destroy", effect_id: "sandbox_destroy:1", effect_kind: "sandbox_destroy", status: "unknown" });
+      record.effect_reconciliation = { usage_awaiting_verification: [], blocking_effects: [{
+        effect_row_id: "destroy", effect_id: "sandbox_destroy:1", effect_kind: "sandbox_destroy", status: "unknown",
+        job_id: record.job.id, job_type: record.job.type, job_status: record.job.status, attempt_id: "att",
+        replay_policy: "safe", ledger_settlement_status: null, missing_evidence: "exact_host_destroy_receipt",
+        owner_role: "admin", diagnostics_path: `/jobs/${record.job.id}/recovery-diagnostics`, settlement_path: null,
+      }] };
+      await showLedger();
+      assert.match(dom.window.document.body.textContent ?? "", /未决外部操作（1）.*阻塞收口.*沙箱销毁.*待宿主销毁回执/s);
+      assert.match(dom.window.document.body.innerHTML, /重放前需核验/);
+      assert.doesNotMatch(dom.window.document.body.innerHTML, /sandbox_destroy|shared_asset_deliver|effect_pending/);
+      record.job.execution_state = null;
+      await showLedger();
+      assert.match(dom.window.document.body.textContent ?? "", /阻塞收口.*沙箱销毁/s);
+      assert.doesNotMatch(dom.window.document.body.innerHTML, /sandbox_destroy|shared_asset_deliver|effect_pending/);
+    });
     await context.test("unknown effects and missing or mismatched state do not grant retry", async () => {
       scopes = ["jobs:control"];
       const blockingItem = {
@@ -244,6 +287,16 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
     });
     await context.test("#1624 / #1975 EffectReconciliationView uses authoritative effect_reconciliation, labels provision/shared_asset_deliver, and gates operator settlement by admin", async () => {
       const { EffectReconciliationView, effectKindLabel, missingEvidenceLabel, splitJobUnsettledEffects } = await import("./components/EffectReconciliationView");
+      const { EFFECT_KINDS } = await import("@deepsonar/shared-types");
+      assert.equal(EFFECT_KINDS.length, 7);
+      for (const kind of EFFECT_KINDS) {
+        const label = effectKindLabel(kind);
+        assert.match(label, /\p{Script=Han}/u);
+        assert.doesNotMatch(label, /[a-z]+_[a-z]+/i);
+        assert.notEqual(label, effectKindLabel("future_effect"), kind);
+      }
+      assert.equal(effectKindLabel("future_effect"), "其他外部操作");
+      assert.equal(effectKindLabel("sandbox_destroy"), "沙箱销毁");
       assert.equal(effectKindLabel("provision"), "沙箱准备");
       assert.equal(missingEvidenceLabel("exact_host_destroy_receipt"), "待宿主销毁回执");
       assert.equal(missingEvidenceLabel("unknown_receipt"), "待核实操作结果");
@@ -345,7 +398,9 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       assert.match(dom.window.document.body.textContent!, /待宿主确认沙箱创建结果/);
       assert.doesNotMatch(dom.window.document.body.textContent!, /host_provision_terminal_receipt/);
       assert.match(dom.window.document.body.textContent!, /待核实用量（1 条）/);
-      assert.match(dom.window.document.body.innerHTML, /replay=never/);
+      assert.deepEqual([...dom.window.document.querySelectorAll(".rpt-effect-row")].map(row => row.getAttribute("title")),
+        ["一次性操作 · 操作记录：eff-row-block", "一次性操作 · 操作记录：eff-row-usage"]);
+      assert.doesNotMatch(dom.window.document.body.innerHTML, /agent_run|gateway_model_request/);
       assert.equal(
         [...dom.window.document.querySelectorAll("button")].filter((b) => b.textContent?.includes("人工核销")).length,
         0,

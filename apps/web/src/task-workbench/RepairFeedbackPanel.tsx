@@ -1,3 +1,4 @@
+import { effectKindLabel, effectStatusLabel } from "../effect-labels";
 import { REPAIR_CATEGORY_META, type RepairFeedback } from "./repair-feedback";
 
 export type RepairRecoveryAction = {
@@ -51,7 +52,7 @@ export function RepairFeedbackPanel({
               className="border-l border-amber-400/30 pl-3 text-[12px] leading-5 text-zinc-300"
             >
               <span className="font-mono text-[11px] text-amber-200">
-                {effect.effect_kind ?? "effect"} · {effect.status ?? "unknown"}
+                {effectKindLabel(effect.effect_kind ?? "")} · {effectStatusLabel(effect.status ?? "unknown")}
               </span>
               <span className="ml-2 text-zinc-400">{effect.summary}</span>
             </li>

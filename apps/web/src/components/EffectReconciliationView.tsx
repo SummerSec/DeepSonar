@@ -6,7 +6,10 @@ import {
   type JobEffectReconciliationSummary,
   type OperatorEffectSettlementOutcome,
 } from "../api";
+import { effectKindLabel, effectStatusLabel } from "../effect-labels";
 import { SearchableSelect } from "../SearchableSelect";
+
+export { effectKindLabel, effectStatusLabel };
 
 const ACTIVE_JOB_STATUSES = new Set(["pending", "claimed", "provisioning", "running"]);
 
@@ -39,34 +42,9 @@ export function ownerRoleLabel(role: EffectReconciliationItem["owner_role"]): st
   return role === "platform_administrator" ? "平台管理员" : "管理员";
 }
 
-export function effectKindLabel(kind: string): string {
-  switch (kind) {
-    case "agent_run":
-      return "Agent 运行";
-    case "agent_resume":
-      return "Agent 续跑";
-    case "gateway_model_request":
-      return "模型网关请求";
-    case "provision":
-      return "沙箱准备";
-    case "shared_asset_deliver":
-      return "共享资产投递";
-    case "canvas_delivery":
-      return "画布投递";
-    default:
-      return kind;
-  }
-}
-
-export function effectStatusLabel(status: string): string {
-  switch (status) {
-    case "unknown":
-      return "结果未知";
-    case "effect_pending":
-      return "执行中";
-    default:
-      return status;
-  }
+function effectTitle(item: EffectReconciliationItem): string {
+  const replay = item.replay_policy === "safe" ? "重放前需核验" : "一次性操作";
+  return `${replay} · 操作记录：${item.effect_row_id}`;
 }
 
 export interface JobUnsettledEffectsResult extends JobEffectReconciliationSummary {
@@ -239,9 +217,8 @@ export function EffectReconciliationView({
           <ol className="space-y-2 text-[11px]" style={{ color: "var(--muted)" }}>
             {blockingEffects.map((item) => {
               const settleable = canAdminSettle && Boolean(item.settlement_path) && !ACTIVE_JOB_STATUSES.has(item.job_status);
-              const metaTitle = `${item.effect_kind} · ${item.status} · replay=${item.replay_policy} · ${item.effect_id}`;
               return (
-                <li key={item.effect_row_id} className="rpt-effect-row is-warn" title={metaTitle}>
+                <li key={item.effect_row_id} className="rpt-effect-row is-warn" title={effectTitle(item)}>
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px]">
                     <span className="font-medium" style={{ color: "var(--text)" }}>{effectKindLabel(item.effect_kind)}</span>
                     <span className="rpt-mini-badge is-warn">{effectStatusLabel(item.status)}</span>
@@ -274,9 +251,8 @@ export function EffectReconciliationView({
           </summary>
           <ol className="mt-2 space-y-2 text-[11px]" style={{ color: "var(--muted)" }}>
             {usageAwaitingVerification.map((item) => {
-              const metaTitle = `${item.effect_kind} · effect=${item.status} · ledger=${item.ledger_settlement_status ?? "unknown"} · replay=${item.replay_policy} · ${item.effect_id}`;
               return (
-                <li key={item.effect_row_id} className="rpt-effect-row" title={metaTitle}>
+                <li key={item.effect_row_id} className="rpt-effect-row" title={effectTitle(item)}>
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px]">
                     <span className="font-medium" style={{ color: "var(--text)" }}>{effectKindLabel(item.effect_kind)}</span>
                     <span className="rpt-mini-badge">{effectStatusLabel(item.status)}</span>

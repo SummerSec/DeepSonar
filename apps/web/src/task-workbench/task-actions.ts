@@ -1,3 +1,4 @@
+import { effectKindLabel } from "../effect-labels";
 import { projectRepairFeedback, type RepairFeedback } from "./repair-feedback";
 import { conflictFindingIds, findingVerifyStatus, type OutcomeFact, type OutcomeFinding } from "./task-outcome";
 import type { TaskAction, TaskActionKind, TaskActionPriority } from "./types";
@@ -117,7 +118,7 @@ export function projectUnknownEffectAction(input: {
     kind: "unknown_effect",
     title: "外部效果需要确认，不能无条件重放",
     reason: input.effectKind
-      ? `运行留下了未决外部效果（${input.effectKind}）`
+      ? `运行留下了未决外部效果（${effectKindLabel(input.effectKind)}）`
       : "运行留下了未决外部效果",
     impact: "无条件重试可能重复产生外部副作用",
     evidence_refs: [`job:${input.jobId}`, `effect:${input.effectId}`],
@@ -195,7 +196,7 @@ function projectInterruptedJobAction(job: ActionJob, status: "timeout" | "orphan
         ? `${status === "timeout" ? "运行超时" : "运行失联"}，并留下了未决外部效果`
         : `${status === "timeout" ? "运行超时" : "运行失联"}，没有效果账本证明可以安全重放`,
       impact: "无条件重试可能重复产生外部副作用",
-      evidence_refs: [`job:${job.id}`, ...unknown.map((effect) => `effect:${effect.effect_id}`)],
+      evidence_refs: [`job:${job.id}`, ...unknown.map((effect) => `effect:${effect.id ?? effect.effect_id}`)],
       recommended_action: "needs_confirmation",
       reversible: false,
       next_state: "needs_confirmation",
@@ -366,7 +367,7 @@ export function projectTaskActions(input: TaskActionInput): TaskAction[] {
         const first = unknown[0];
         actions.push(projectUnknownEffectAction({
           jobId: job.id,
-          effectId: first?.effect_id || job.id,
+          effectId: first?.id || first?.effect_id || job.id,
           effectKind: first?.effect_kind,
         }));
         continue;
@@ -390,7 +391,7 @@ export function projectTaskActions(input: TaskActionInput): TaskAction[] {
       const first = activeUnknown[0];
       actions.push(projectUnknownEffectAction({
         jobId: job.id,
-        effectId: first?.effect_id || job.id,
+        effectId: first?.id || first?.effect_id || job.id,
         effectKind: first?.effect_kind,
       }));
     }
@@ -529,6 +530,7 @@ export function projectFindingActions(input: {
 export function projectJobActions(input: {
   job: ActionJob;
   effects?: readonly ActionJobEffect[];
+  blockingEffects?: readonly ActionJobEffect[];
   attempts?: readonly ActionJobAttempt[];
   gatewayDiagnostic?: import("../GatewayStreamDiagnosticView").GatewayStreamFailureDiagnostic | null;
 }): { actions: TaskAction[]; repair: RepairFeedback | null } {
@@ -540,7 +542,7 @@ export function projectJobActions(input: {
   const attempts = input.attempts ?? input.job.attempts;
   // replay_safe 必须基于未过滤的原始账本，绝不能把「活跃在途无需告警」混同为「已证明可安全重放」。
   const hasAnyUnsettledForReplay = (rawEffects ?? []).some(isUnknownEffect);
-  const blockingUnknown = jobUnknownEffects(rawEffects, status, attempts);
+  const blockingUnknown = input.blockingEffects?.length ? input.blockingEffects : jobUnknownEffects(rawEffects, status, attempts);
   const settled = (ledger ?? []).filter((effect) => effect.status === "settled");
   const job: ActionJob = {
     ...input.job,
@@ -550,11 +552,13 @@ export function projectJobActions(input: {
   };
   const current = job.execution_state?.authority === "scheduler" && job.execution_state.status === status
     ? job.execution_state : null;
+  // 准备期间内核仍禁止收口；只有详情明确无阻塞时，才不把该门禁显示成待办。
+  const preparing = status === "provisioning" && input.blockingEffects?.length === 0
+    && (current?.blocker === "effects_require_reconciliation" || current?.blocker === "execution_inactive");
   const hasActiveIssue =
     Boolean(job.error)
     || blockingUnknown.length > 0
-    || Boolean(current?.blocker)
-    || current?.allowed_actions.includes("reconcile_effects") === true;
+    || (!preparing && (Boolean(current?.blocker) || current?.allowed_actions.includes("reconcile_effects") === true));
   if (isActive && !hasActiveIssue) {
     return { actions: [], repair: null };
   }

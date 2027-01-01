@@ -152,7 +152,7 @@ test("dashboard and job projectors keep unproven timeout in needs_confirmation",
     effects: [{ effect_id: "provision:1", effect_kind: "provision", status: "settled" }],
   });
   assert.notEqual(settledProvision.repair?.category, "unknown_external_effect");
-  assert.deepEqual(settledProvision.repair?.accepted_effects, ["provision ×1"]);
+  assert.deepEqual(settledProvision.repair?.accepted_effects, ["沙箱准备 ×1"]);
   assert.equal(settledProvision.repair?.unknown_effects.length, 0);
 });
 

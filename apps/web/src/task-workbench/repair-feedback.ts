@@ -3,6 +3,7 @@
  * Historical diagnostics are distinct from host-authorized current actions.
  */
 
+import { effectKindLabel } from "../effect-labels";
 import type { GatewayStreamFailureDiagnostic } from "../GatewayStreamDiagnosticView";
 
 export const REPAIR_CATEGORIES = [
@@ -103,7 +104,7 @@ export function aggregateSettledEffects(
   const counts = new Map<string, number>();
   for (const effect of effects) {
     if (effect.status !== "settled") continue;
-    const kind = (effect.effect_kind ?? "").trim() || "effect";
+    const kind = effectKindLabel((effect.effect_kind ?? "").trim());
     counts.set(kind, (counts.get(kind) ?? 0) + 1);
   }
   return [...counts.entries()].map(([kind, count]) => `${kind} ×${count}`);

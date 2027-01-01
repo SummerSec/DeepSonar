@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ContextState } from "@deepsonar/runtime-sandbox";
+import { EFFECT_KINDS, type EffectKind } from "@deepsonar/shared-types";
 
 /**
  * Job Attempt 的持久执行模型。
@@ -42,18 +43,7 @@ export type ReplayPolicy = (typeof REPLAY_POLICIES)[number];
 export const EFFECT_STATUSES = ["planned", "effect_pending", "settled", "unknown"] as const;
 export type EffectStatus = (typeof EFFECT_STATUSES)[number];
 
-/** 只允许平台内部定义的低基数外部效果种类。 */
-export const EFFECT_KINDS = [
-  "provision",
-  "agent_run",
-  "agent_resume",
-  "sandbox_destroy",
-  "canvas_delivery",
-  "gateway_model_request",
-  "shared_asset_deliver",
-] as const;
-
-export type EffectKind = (typeof EFFECT_KINDS)[number];
+export { EFFECT_KINDS, type EffectKind };
 
 /** 当前实现中只有销毁动作具备可重复调用的幂等语义。 */
 export const SAFE_REPLAY_EFFECT_KINDS: ReadonlySet<EffectKind> = new Set(["sandbox_destroy"]);
