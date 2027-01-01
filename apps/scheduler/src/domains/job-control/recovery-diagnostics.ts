@@ -15,8 +15,8 @@ import { sql } from "../../db.js";
 import { COMPLETION_REPAIR_LIMIT, completionReceiptId } from "../event-ingestion/completion-receipt.js";
 import { readRepairTokenBudget, readRepairTokenBudgets, type RepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
 import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
+import { readLiveProvisioningAttemptId } from "./provisioning-projection.js";
 import {
-  isActiveInflightEffect,
   projectionBlockingEffectConditionSql,
   projectionVisibleUnsettledEffectConditionSql,
 } from "../job-attempt/effect-status-predicates.js";
@@ -410,12 +410,12 @@ export async function readRecoveryDiagnostics(db0: Database, jobId: string): Pro
   const db = db0;
   const [job] = await db`SELECT id::text AS id, project_id::text AS project_id, status FROM jobs WHERE id=${jobId}`;
   if (!job) return null;
-  const [waitingRows] = await readWaitingClassificationRowsForJob(db, jobId);
+  const provisioningAttemptId = await readLiveProvisioningAttemptId(db, jobId, String(job.status));
+  const [waitingRows] = await readWaitingClassificationRowsForJob(db, jobId, provisioningAttemptId);
   const budget = await readRepairTokenBudget(db, String(job.id));
   const effects = await db<UnresolvedEffectDiagnosticRaw[]>`
     SELECT e.id::text AS effect_ref, e.effect_kind, e.status, e.step, e.created_at, e.updated_at,
       e.replay_policy, e.attempt_id::text AS attempt_id, e.settlement_json->>'reconciled_by' AS reconciled_by,
-      a.status AS attempt_status, a.cancel_requested AS attempt_cancel_requested,
       l.settlement_status AS ledger_settlement_status, l.total_tokens AS ledger_usage_tokens,
       ${gatewayUsageAwaitingVerification(db)} AS usage_awaiting_verification
     FROM job_attempt_effects e
@@ -423,7 +423,7 @@ export async function readRecoveryDiagnostics(db0: Database, jobId: string): Pro
     LEFT JOIN job_attempts a ON a.id = e.attempt_id AND a.job_id = e.job_id
     LEFT JOIN job_usage_ledger l
       ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = ${String(job.project_id)}
-    WHERE e.job_id = ${jobId} AND ${projectionVisibleUnsettledEffectConditionSql(db)}
+    WHERE e.job_id = ${jobId} AND ${projectionVisibleUnsettledEffectConditionSql(db, provisioningAttemptId)}
     ORDER BY e.created_at ASC LIMIT ${UNRESOLVED_EFFECT_DIAGNOSTICS_MAX}`;
   const toRow = (row: UnresolvedEffectDiagnosticRaw): UnresolvedEffectDiagnosticRow => ({
     effect_id: row.effect_ref,
@@ -441,19 +441,6 @@ export async function readRecoveryDiagnostics(db0: Database, jobId: string): Pro
   const unresolved: UnresolvedEffectDiagnosticRow[] = [];
   const usageAwaiting: UnresolvedEffectDiagnosticRow[] = [];
   for (const row of effects) {
-    if (
-      isActiveInflightEffect({
-        jobStatus: job.status,
-        attemptStatus: row.attempt_status,
-        attemptCancelRequested: row.attempt_cancel_requested,
-        effectStatus: row.status,
-        effectKind: row.effect_kind,
-        effectAttemptId: row.attempt_id,
-        attemptId: row.attempt_status ? row.attempt_id : null,
-      })
-    ) {
-      continue;
-    }
     if (row.usage_awaiting_verification === true) usageAwaiting.push(toRow(row));
     else unresolved.push(toRow(row));
   }
@@ -548,7 +535,6 @@ type SettledUsageUnknownRaw = {
 type UnresolvedEffectDiagnosticRaw = {
   effect_ref: string; effect_kind: string; status: string; step: number;
   created_at: Date; updated_at: Date; reconciled_by: string | null;
-  attempt_status?: string | null; attempt_cancel_requested?: boolean | null;
   ledger_settlement_status: string | null; ledger_usage_tokens: number | string | null;
   replay_policy: string; attempt_id: string; usage_awaiting_verification?: boolean;
 };
@@ -700,7 +686,8 @@ async function verifyPlatformRecoveryFailed(db: Database, jobId: string): Promis
 }
 
 /** 内部共用：单 Job 的 waiting 行 select（与批量查询同一字段面）。 */
-async function readWaitingClassificationRowsForJob(db: Database, jobId: string): Promise<[WaitingRow] | []> {
+async function readWaitingClassificationRowsForJob(db: Database, jobId: string, provisioningAttemptId: string | null): Promise<[WaitingRow] | []> {
+  const blocking = db`${projectionVisibleUnsettledEffectConditionSql(db, provisioningAttemptId)} AND NOT ${gatewayUsageAwaitingVerification(db)}`;
   const rows = await db<WaitingRow[]>`
     SELECT j.id::text AS id, j.project_id::text AS project_id, j.canvas_id, j.type, j.status,
       j.created_at, j.started_at, j.finished_at,
@@ -717,14 +704,12 @@ async function readWaitingClassificationRowsForJob(db: Database, jobId: string):
         LEFT JOIN job_attempts a ON a.id = e.attempt_id AND a.job_id = e.job_id
         LEFT JOIN job_usage_ledger l
           ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
-        WHERE e.job_id=${jobId}
-          AND ${projectionBlockingEffectConditionSql(db)}) AS unresolved_effects,
+        WHERE e.job_id=${jobId} AND ${blocking}) AS unresolved_effects,
       (SELECT array_agg(DISTINCT e.effect_kind) FROM job_attempt_effects e
         LEFT JOIN job_attempts a ON a.id = e.attempt_id AND a.job_id = e.job_id
         LEFT JOIN job_usage_ledger l
           ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
-        WHERE e.job_id=${jobId}
-          AND ${projectionBlockingEffectConditionSql(db)}) AS unresolved_effect_kinds,
+        WHERE e.job_id=${jobId} AND ${blocking}) AS unresolved_effect_kinds,
       (c.target_json->'plan_objective'->>'status') AS objective_raw_status,
       EXISTS (
         SELECT 1 FROM events e
