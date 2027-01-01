@@ -6,7 +6,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
 import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetRetentionSweep, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
-import { DeviceLeaseReleaseResponse, HumanRequestGuidance, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
+import { DeviceLeaseReleaseResponse, HumanRequestGuidance, LLM_PROVIDER_PROTOCOLS, MAX_PROVIDER_CONCURRENCY, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -3113,6 +3113,13 @@ const OPS: Op[] = [
           properties: {
             ...Object.fromEntries(["maxGlobalJobs", "maxJobsPerProject", "maxConcurrentProvisioning"]
               .map(key => [key, { type: ["integer", "null"], minimum: 1, maximum: 1000 }])),
+            maxConcurrentByProvider: {
+              type: "object", additionalProperties: false,
+              description: "按模型协议更新全局并发上限。省略保留原值，0 暂停新领取，null 取消该协议的上限。",
+              properties: Object.fromEntries(LLM_PROVIDER_PROTOCOLS.map(provider => [provider,
+                { type: ["integer", "null"], minimum: 0, maximum: MAX_PROVIDER_CONCURRENCY },
+              ])),
+            },
             knowledge_retirement_enabled_at: { type: ["string", "null"], description: "知识闲置自动下架的全局启用时间（UTC ISO-8601，不得晚于当前时间）；null 表示回到 provisional 未核实" },
             knowledge_retirement_negative_tasks: { type: ["integer", "null"], minimum: 1, maximum: 1000, description: "知识按版本负评自动下架的独立根任务数阈值；null 回退默认 5" },
             knowledge_retirement_idle_days: { type: ["integer", "null"], minimum: 1, maximum: 3650, description: "知识闲置自动下架天数阈值；null 回退默认 365" },

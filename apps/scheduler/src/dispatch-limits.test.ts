@@ -23,6 +23,9 @@ import {
 import { sql } from "./db.js";
 import { armedUntilForTests, bindScheduleWake, clearScheduleWake, noteClaimContentionWake, noteCredentialCapacityWake, noteScheduleWakeAt, refreshScheduleWakeFromDb, setKnowledgeWakeProbeForTests, unbindScheduleWake } from "./schedule-wake.js";
 import { parseConcurrencyRulesPatch } from "./domains/settings/routes.js";
+import { GlobalRulesPatch, GlobalSettingsPatchBody } from "./settings-validation.js";
+import { accumulateDispatchCounts } from "./dispatch-active-concurrency.js";
+import { providerConcurrencyLimits } from "./credentials.js";
 
 function emptyCounts(): DispatchCounts {
   return {
@@ -647,6 +650,28 @@ test("scheduler boot and transfer persist leftover rules scrub", async () => {
   assert.match(settingsValidation, /LEFTOVER_RULE_ALIAS_KEYS/);
   assert.doesNotMatch(routesSource, /export \{ parseConcurrencyRulesPatch \}/);
   assert.doesNotMatch(routesSource, /export \{ RuntimeImageRegistryChannelBody \}/);
+});
+
+test("#2076 全局 PATCH 允许逐个取消协议上限，不把删除标记写入规则或影响其他协议", () => {
+  const patch = (gateway: unknown) => GlobalSettingsPatchBody.parse({ rules: { maxConcurrentByProvider: { gateway } } }).rules!;
+  const current = { maxConcurrentByProvider: { anthropic: 3, openai: 0 } };
+  const saved = mergeGlobalRulesPatch(current, patch(2));
+  const counts = accumulateDispatchCounts([{ credential_provider: "gateway", count: 2 }]);
+  const job = { project_id: "p", agent_cli: "pi", credential_provider: "gateway", credential_id: "c", model: "m", credential_metadata: {} };
+  const reason = (rules: Record<string, unknown>) => dispatchSkipReason(job, counts, {
+    maxConcurrentByProvider: providerConcurrencyLimits(rules.maxConcurrentByProvider, {}), maxConcurrentByAgentCli: {},
+  }, null);
+  assert.equal(reason(saved), "provider");
+  assert.equal(reason(mergeGlobalRulesPatch(saved, patch(1000))), null);
+  assert.equal(reason(mergeGlobalRulesPatch(saved, patch(0))), "provider");
+  const cleared = mergeGlobalRulesPatch(saved, patch(null));
+  assert.deepEqual(cleared, current);
+  assert.equal(reason(cleared), null);
+  assert.throws(() => GlobalRulesPatch.parse(patch(null)));
+  for (const value of [-1, 1.5, 1001, "2", false]) assert.throws(() => patch(value));
+  for (const key of ["git", "unknown"]) {
+    assert.throws(() => GlobalSettingsPatchBody.parse({ rules: { maxConcurrentByProvider: { [key]: null } } }));
+  }
 });
 
 test("global settings patches deep-merge CLI and provider maps", () => {
