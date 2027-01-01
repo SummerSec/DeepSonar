@@ -12,7 +12,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ALL_SCOPES } from "./auth.js";
 import { config } from "./config.js";
-import { INVALID_PAYLOAD } from "./http-validation-error.js";
+import { INVALID_PAYLOAD, MAX_ISSUE_PATH_LENGTH } from "./http-validation-error.js";
 import { FINDING_DISPOSITIONS } from "./finding-disposition.js";
 import { PLATFORM_EXPORT_MODULES, PlatformExportPreset } from "./transfer/export-request.js";
 import { RUNTIME_IMAGE_REGISTRY_CHANNELS } from "./runtime-image-registry-contract.js";
@@ -99,7 +99,7 @@ const InvalidPayloadResponse = {
         type: "object",
         additionalProperties: false,
         required: ["path", "code"],
-        properties: { path: { type: "string" }, code: { type: "string" } },
+        properties: { path: { type: "string", maxLength: MAX_ISSUE_PATH_LENGTH }, code: { type: "string" } },
       } },
     },
   } } },
