@@ -1157,7 +1157,7 @@ test("KnowledgeWorkbench incrementally appends pages on scroll intersection and 
 test("#2120 Skill 文件校验、创建与版本冲突保留草稿", async (t) => {
   const env = installDom();
   const { createRoot } = await import("react-dom/client");
-  const { SkillBundleEditor, readSkillFiles } = await import("../components/knowledge/SkillBundleEditor");
+  const { SkillBundleEditor, SkillDrafts, readSkillFiles } = await import("../components/knowledge/SkillBundleEditor");
   const doc = env.dom.window.document;
   const root = createRoot(doc.getElementById("root")!);
   t.after(async () => { await act(async () => root.unmount()); env.restore(); });
@@ -1177,19 +1177,27 @@ test("#2120 Skill 文件校验、创建与版本冲突保留草稿", async (t) =
   };
   const props = { projectId: "p", onSaved: () => { saved++; } };
   const create = t.mock.method(projectKnowledgeApi, "create", async (..._args: Parameters<typeof projectKnowledgeApi.create>) => ({ item_ref: "a", version_ref: "v1", version: 1 }));
-  await act(async () => root.render(createElement(SkillBundleEditor, props)));
+  const wrap = (editor: ReturnType<typeof createElement> | null) => createElement(SkillDrafts, { children: editor });
+  await act(async () => root.render(wrap(createElement(SkillBundleEditor, props))));
   await act(async () => setControlValue(doc.querySelector("input")!, "示例"));
   await click("创建 Skill");
   assert.match(doc.querySelector("[role=alert]")!.textContent!, /非空/);
   assert.equal(create.mock.callCount(), 0);
   await act(async () => setControlValue(doc.querySelector("textarea")!, "正文"));
+  await act(async () => root.render(wrap(null)));
+  await act(async () => root.render(wrap(createElement(SkillBundleEditor, { ...props, projectId: "other", key: "other" }))));
+  assert.equal(doc.querySelector("textarea")!.value, "");
+  await act(async () => root.render(wrap(createElement(SkillBundleEditor, props))));
+  assert.equal(doc.querySelector("textarea")!.value, "正文");
+  assert.equal(doc.querySelector("input")!.value, "示例");
   await click("创建 Skill");
   assert.equal(create.mock.calls[0].arguments[1]!.kind, "skill");
   assert.deepEqual(create.mock.calls[0].arguments[1]!.files, { "SKILL.md": "正文" });
   assert.equal(saved, 1);
   const revise = t.mock.method(projectKnowledgeApi, "revise", async () => { throw Object.assign(new Error("conflict"), { status: 409 }); });
-  await act(async () => root.render(createElement(SkillBundleEditor, { ...props, key: "edit",
-    current: { id: "a", version: 2, title: "示例", files } })));
+  const edit = () => wrap(createElement(SkillBundleEditor, { ...props, key: "edit",
+    current: { id: "a", version: 2, title: "示例", files } }));
+  await act(async () => root.render(edit()));
   await act(async () => setControlValue(doc.querySelector("textarea")!, "新正文"));
   await click("保存 Skill 新版本");
   assert.deepEqual(revise.mock.calls[0].arguments, ["p", "a", {
@@ -1198,4 +1206,27 @@ test("#2120 Skill 文件校验、创建与版本冲突保留草稿", async (t) =
   assert.match(doc.querySelector("[role=alert]")!.textContent!, /草稿已保留/);
   assert.equal(doc.querySelector("textarea")!.value, "新正文");
   assert.equal(saved, 1);
+  await act(async () => root.render(wrap(null)));
+  await act(async () => root.render(edit()));
+  assert.equal(doc.querySelector("textarea")!.value, "新正文");
+  revise.mock.mockImplementation(async () => { throw Object.assign(new Error("denied"), { status: 403 }); });
+  await click("保存 Skill 新版本");
+  assert.equal(doc.querySelector("textarea"), null);
+  assert.match(doc.body.textContent!, /已清除/);
+
+  let finish!: () => void;
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  create.mock.mockImplementation(async () => {
+    await waiting;
+    return { item_ref: "b", version_ref: "b1", version: 1 };
+  });
+  await act(async () => root.render(wrap(createElement(SkillBundleEditor, props))));
+  await act(async () => setControlValue(doc.querySelector("input")!, "新文件"));
+  await act(async () => setControlValue(doc.querySelector("textarea")!, "新草稿"));
+  await click("创建 Skill");
+  await act(async () => root.render(wrap(null)));
+  assert.match(doc.body.textContent!, /正在处理 Skill/);
+  await act(async () => finish());
+  assert.match(doc.body.textContent!, /Skill 已保存为 v1/);
+  assert.equal(saved, 1, "离开的编辑器不切换当前项目");
 });

@@ -1,3 +1,4 @@
+import { SkillDrafts, useForgetSkillDrafts } from "./SkillBundleEditor";
 import { BookOpen, BookPlus, RotateCw } from "kubai-icons-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
@@ -58,9 +59,14 @@ function mergeCatalogItems(
   return merged;
 }
 
-export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps) {
+export function KnowledgeWorkbench(props: KnowledgeWorkbenchProps) {
+  return <SkillDrafts><KnowledgeWorkspace {...props} /></SkillDrafts>;
+}
+
+function KnowledgeWorkspace({ scope, projectId }: KnowledgeWorkbenchProps) {
   const [params, setParams] = useSearchParams();
   const { me } = useAuth();
+  const forget = useForgetSkillDrafts();
   const canRead = canAccessAnyScope(me, ["projects:read"]);
   const canWrite = canAccessAnyScope(me, ["projects:write"]) && me?.actor?.role !== "viewer";
   const actorProjectId = me?.actor?.project_id ?? "";
@@ -216,6 +222,7 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
       })
       .catch((error) => {
         if (!active || controller.signal.aborted || isAbortError(error) || listEpochRef.current !== epoch) return;
+        forget?.(projectId || projectFilter || "", error);
         setListError(formatKnowledgeError(error));
         setListLoading(false);
       });

@@ -1,4 +1,4 @@
-import { SkillBundleEditor } from "./knowledge/SkillBundleEditor";
+import { SkillBundleEditor, SkillDrafts, useForgetSkillDrafts } from "./knowledge/SkillBundleEditor";
 import { KnowledgeVersionContent } from "./knowledge/KnowledgeVersionContent";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "../auth";
@@ -63,7 +63,9 @@ export function TaskKnowledgeSection({ projectId, canvasId }: { projectId: strin
   const { me } = useAuth();
   if (!canAccessAnyScope(me, ["projects:read"])) return null;
   const canWrite = canAccessAnyScope(me, ["projects:write"]) && me?.actor?.role !== "viewer";
-  return <TaskKnowledgeList key={`${projectId}:${canvasId}`} projectId={projectId} canvasId={canvasId} canWrite={canWrite} />;
+  return <SkillDrafts key={`${projectId}:${canvasId}`}>
+    <TaskKnowledgeList projectId={projectId} canvasId={canvasId} canWrite={canWrite} />
+  </SkillDrafts>;
 }
 
 function TaskKnowledgeList({ projectId, canvasId, canWrite }: { projectId: string; canvasId: string; canWrite: boolean }) {
@@ -77,6 +79,7 @@ function TaskKnowledgeList({ projectId, canvasId, canWrite }: { projectId: strin
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const forget = useForgetSkillDrafts();
   const [createSkill, setCreateSkill] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const listEpochRef = useRef(0);
@@ -165,6 +168,7 @@ function TaskKnowledgeList({ projectId, canvasId, canWrite }: { projectId: strin
       })
       .catch((err) => {
         if (!active || controller.signal.aborted || isAbortError(err) || listEpochRef.current !== epoch) return;
+        forget?.(projectId, err);
         setError(isAccessLost(err) ? "任务关联知识已不可用" : "任务关联知识加载失败，请刷新重试");
         lastOpenedKeyRef.current = null;
         setLoading(false);
@@ -233,6 +237,7 @@ function TaskKnowledgeList({ projectId, canvasId, canWrite }: { projectId: strin
     const failed = (side: "pinned" | "current", error: unknown) => {
       if (signal.aborted || isAbortError(error)) return;
       const denied = isAccessLost(error);
+      if (side === "current") forget?.(projectId, error);
       if (side === "pinned") {
         setPinnedError(denied ? "历史原文已不可用" : "历史原文加载失败，请刷新重试");
         if (denied) setItems(rows => rows.filter(row => row.pinned_version_id !== pinned_version_id));
