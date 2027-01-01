@@ -6,6 +6,8 @@ import importlib.util
 import json
 import threading
 import unittest
+import tempfile
+from unittest.mock import Mock, patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -43,6 +45,64 @@ class ShipperErrorClassificationTests(unittest.TestCase):
         self.assertFalse(_MOD._is_transient_shipper_error("http_400:INVALID_INPUT"))
         self.assertFalse(_MOD._is_transient_shipper_error("http_410:TRAFFIC_INGEST_ATTEMPT_GONE"))
         self.assertFalse(_MOD._is_transient_shipper_error("missing_config"))
+
+    def test_ingest_receipt_requires_bounded_integer_skips(self) -> None:
+        parse = _MOD._SHIPPER_ERRORS._ingest_skipped
+        for raw in (b"{}", b"not-json", b'{"ok":false,"skipped":0}', b'{"ok":true,"skipped":true}',
+                    b'{"ok":true,"skipped":-1}', b'{"ok":true,"skipped":2}'):
+            self.assertIsNone(parse(raw, 1))
+        self.assertEqual(parse(b'{"ok":true,"skipped":0}', 0), 0)
+
+    def test_blob_failure_only_returns_safe_code(self) -> None:
+        shipper = _MOD._SchedulerIngestShipper(ingest_url="http://localhost/attempt", ingest_token="test", retry_delays_s=())
+        with tempfile.TemporaryDirectory() as tmp, patch.object(_MOD.http.client, "HTTPConnection") as factory:
+            blob = Path(tmp) / "data"
+            blob.write_bytes(b"sample")
+            reply = factory.return_value.getresponse.return_value
+            reply.status = 500
+            reply.read.return_value = b'{"error_code":"traffic_blob_storage_failed","error":"private detail"}'
+            self.assertEqual(shipper._post_blob_file(blob, "text/plain"), (None, False, "http_500:traffic_blob_storage_failed"))
+
+    def test_skipped_counts_as_drop_and_flush_waits_for_the_alert(self) -> None:
+        for probe in (None, 413, 502):
+            with self.subTest(probe=probe), patch.object(_MOD.http.client, "HTTPConnection") as factory:
+                shipper = _MOD._SchedulerIngestShipper(
+                    ingest_url="http://localhost/attempt", ingest_token="test", retry_delays_s=(), max_batch_requeues=0, split_retry_min_bytes=1024,
+                )
+                shipper._attached = True
+                shipper.enqueue({"seq": -1, "raw_payload": {"kind": "text", "value": "x" * 2048}}, None)
+                if not probe:
+                    shipper.enqueue({"seq": 1}, None)
+                conn = factory.return_value
+                def response(status: int, skipped: int) -> Mock:
+                    reply = Mock(status=status)
+                    reply.read.return_value = json.dumps({"ok": True, "skipped": skipped}).encode()
+                    return reply
+                conn.getresponse.side_effect = ([response(probe, 0)] if probe else []) + [
+                    response(200, 1), response(200, 0),
+                ]
+                self.assertTrue(shipper._drain_once())
+                self.assertEqual(shipper._total_shipped, 0 if probe else 1)
+                self.assertEqual(shipper._total_dropped, 1)
+                self.assertEqual(shipper._pending_dropped, 1)
+                self.assertFalse(shipper._drained.is_set())
+                def check_in_flight(*_args: object) -> bytes:
+                    self.assertFalse(shipper.flush(timeout_s=0.05), "正在回传告警时不能提前报告已排空")
+                    return b'{"ok":true,"skipped":0}'
+                conn.getresponse.side_effect = None
+                conn.getresponse.return_value = Mock(status=200)
+                conn.getresponse.return_value.read.side_effect = check_in_flight
+                self.assertFalse(shipper._drain_once())
+                alert = json.loads(bytes(conn.send.call_args.args[0]))
+                self.assertEqual(alert["records"], [])
+                self.assertEqual(alert["dropped_total"], 1)
+                self.assertEqual(alert["dropped_delta"], 1)
+                self.assertEqual(alert["session_status"], "incomplete")
+                self.assertEqual(alert["alert_code"], "shipper_dropped")
+                self.assertIn("skipped", alert["alert_message"])
+                self.assertEqual(shipper._acked_dropped, 1)
+                self.assertEqual(shipper._pending_dropped, 0)
+                self.assertTrue(shipper._drained.is_set())
 
     def test_shipper_bisects_persistent_http_500_batch_and_isolates_poison_record(self) -> None:
         seen_batches: list[list[int]] = []
@@ -88,7 +148,7 @@ class ShipperErrorClassificationTests(unittest.TestCase):
                     return
                 with lock:
                     accepted_seqs.update(seqs)
-                payload = json.dumps({"ok": True, "ingested": len(seqs)}).encode("utf-8")
+                payload = json.dumps({"ok": True, "ingested": len(seqs), "skipped": 0}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))

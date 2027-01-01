@@ -644,4 +644,5 @@ transfer 域校验格式、hash、版本/计数、项目 scope、路径与 prove
 
 - **异步分面与快路径查询**：`GET /traffic-audit`、`GET /projects/{id}/traffic` 与 `GET /canvases/{id}/traffic` 支持 `include_facets=false` 与 `include_total=false` 以跳过分面与全量计数，对应的分面、会话与总条数由 `GET /traffic-audit/facets`、`GET /projects/{id}/traffic/facets` 与 `GET /canvases/{id}/traffic/facets`（均要求 `tasks:read` 与同项目范围校验）独立异步返回。
 - **大流量外置正文与流式下载**：内部回传面增加 `POST /internal/traffic-audit/v1/attempts/:attemptId/blobs`（独立 per-Attempt `ingestToken` 鉴权，不进管理面 OpenAPI），用于 O(1) 内存流式接收大流量正文；管理面 `GET /traffic-audit/{id}/raw` 对外置正文返回有界前段预览，`GET /traffic-audit/{id}/download?part=envelope|request|response`（`tasks:read` 与同项目边界）流式输出完整字节。
+- **回传丢弃计数（#2082）**：内部 `/ingest` 成功回执的 `skipped` 是该批未通过校验的条数。侧车按本批条数扣除跳过数，下一轮提交累计 `dropped_total` 和 `shipper_dropped` 告警。空队列也要提交，调度器按同一运行尝试的累计值去重。外置文件失败只保留状态码和格式安全的错误码。
 - **两级保留天数配置**：`PATCH /global-settings` 的 `rules.traffic_audit_retention_days` 配置全局默认保留天数（整数 `1–3650` 或 `null` 恢复默认，项目设置拒绝）；`PATCH /projects/{id}/traffic-audit-policy` 的 `retention_days` 支持整数单独覆盖或传 `null` 恢复继承全局默认，变更仅影响新采集记录。详见[审计范围与留存专题](../AUDIT_EVIDENCE_RETENTION.md#5-网络流量审计1484)。

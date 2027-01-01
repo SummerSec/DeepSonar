@@ -102,6 +102,7 @@ if (!testDatabaseUrl) {
         headers: { authorization: `Bearer ${nulToken}` },
         payload: {
           records: [
+            { seq: -1 }, // #2082 单条校验失败，批内的有效记录仍然入库。
             {
               seq: 0,
               agent_instance_id: "audit:nul",
@@ -127,6 +128,30 @@ if (!testDatabaseUrl) {
       });
       assert.equal(nulRes.statusCode, 200, nulRes.payload);
       assert.equal(nulRes.json().ingested, 1);
+      assert.equal(nulRes.json().skipped, 1);
+      // sidecar 在下一轮即使没有新记录也提交累计丢弃数，响应丢失后重发同一水位。
+      const skipped = nulRes.json().skipped;
+      for (const delta of [1, 0]) {
+        const alert = await app.inject({
+          method: "POST",
+          url: `/internal/traffic-audit/v1/attempts/${nulAtt}/ingest`,
+          headers: { authorization: `Bearer ${nulToken}` },
+          payload: {
+            records: [], dropped_total: skipped, dropped_delta: skipped, session_status: "incomplete",
+            alert_code: "shipper_dropped", alert_message: `scheduler skipped ${skipped} record(s)`,
+          },
+        });
+        assert.equal(alert.statusCode, 200, alert.payload);
+        assert.equal(alert.json().dropped_recorded, delta);
+      }
+      const [session] = await sql`
+        SELECT records_captured, records_dropped, status, alert_code, alert_message
+        FROM traffic_capture_sessions WHERE attempt_id = ${nulAtt}`;
+      assert.equal(Number(session.records_captured), 1);
+      assert.equal(Number(session.records_dropped), 1);
+      assert.equal(session.status, "incomplete");
+      assert.equal(session.alert_code, "shipper_dropped");
+      assert.match(session.alert_message, /skipped 1/);
 
       const [storedRow] = await sql`
         SELECT path_query, summary_json, blob_key
@@ -157,6 +182,7 @@ if (!testDatabaseUrl) {
         headers: { authorization: `Bearer ${goneToken}` },
         payload: {
           records: [
+            { seq: -1 }, // #2082 单条校验失败，批内的有效记录仍然入库。
             {
               seq: 0,
               traffic_class: "target",
