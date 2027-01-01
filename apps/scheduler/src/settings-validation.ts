@@ -1,4 +1,3 @@
-import { VerificationEscalationRule } from "./verification-escalation-rule.js";
 import { FindingProtocolConfig } from "@deepsonar/shared-types";
 import { z } from "zod";
 import { isProviderKnown, UNKNOWN_PROVIDER_ERROR } from "./credentials.js";
@@ -8,6 +7,7 @@ import {
 } from "./domains/project-knowledge/eligibility.js";
 import { TRAFFIC_AUDIT_RETENTION_BOUNDS } from "./domains/traffic-audit/contract.js";
 import { RUNTIME_KNOB_BOUNDS } from "./runtime-knobs.js";
+import { VerificationEscalationRule } from "./verification-escalation-rule.js";
 export const LEFTOVER_RULE_ALIAS_KEYS = ["autoVerifySeverities", "hubWaitSeverities", "AUTO_VERIFY_SEVERITIES"] as const;
 const RULE_CONCURRENCY_KEYS = new Set(["maxGlobalJobs", "maxJobsPerProject", "maxConcurrentProvisioning"]);
 const RUNTIME_KNOB_RULE_KEYS = {

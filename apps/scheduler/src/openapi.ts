@@ -3124,11 +3124,11 @@ const OPS: Op[] = [
           properties: {
             ...Object.fromEntries(["maxGlobalJobs", "maxJobsPerProject", "maxConcurrentProvisioning"]
               .map(key => [key, { type: ["integer", "null"], minimum: 1, maximum: 1000 }])),
-            verification_escalation: { type: "object", additionalProperties: false, required: ["policy_gap_promote_threshold"],
-              properties: { v: { type: "integer", enum: [1] }, policy_gap_promote_threshold: { type: "integer", minimum: 1, maximum: 1000, default: 5 } } },
             knowledge_retirement_enabled_at: { type: ["string", "null"], description: "知识闲置自动下架的全局启用时间（UTC ISO-8601，不得晚于当前时间）；null 表示回到 provisional 未核实" },
             knowledge_retirement_negative_tasks: { type: ["integer", "null"], minimum: 1, maximum: 1000, description: "知识按版本负评自动下架的独立根任务数阈值；null 回退默认 5" },
             knowledge_retirement_idle_days: { type: ["integer", "null"], minimum: 1, maximum: 3650, description: "知识闲置自动下架天数阈值；null 回退默认 365" },
+            verification_escalation: { type: "object", additionalProperties: false, required: ["policy_gap_promote_threshold"],
+              properties: { v: { type: "integer", enum: [1] }, policy_gap_promote_threshold: { type: "integer", minimum: 1, maximum: 1000, default: 5 } } },
             knowledge_retirement_grace_days: { type: ["integer", "null"], minimum: 1, maximum: 365, description: "知识自动下架后的保护/可恢复宽限期（天）；null 回退默认 30" },
             traffic_audit_retention_days: { type: ["integer", "null"], minimum: 1, maximum: 3650, description: "流量审计全局默认保留天数（1–3650）；null 回退默认 30 天，保留期内不设大小上限，仅影响新采集记录" },
           },
