@@ -1083,6 +1083,20 @@ if (!testDatabaseUrl) {
         assert.ok(concurrent.every(result => result.status !== "failed"), JSON.stringify(concurrent));
         const groups = await sql`SELECT id FROM finding_dedupe_clusters WHERE project_id = ${project}`;
         assert.equal(groups.length, 1);
+        if (!retry) {
+          const { rebuildSchemaToLatest } = await import("../../schema-rebuild.js");
+          await sql.begin(async tx => {
+            await tx`DROP INDEX finding_dedupe_clusters_canonical_uniq`;
+            await tx`INSERT INTO finding_dedupe_clusters(project_id,canvas_id,canonical_finding_id)
+              VALUES (${project},${survivor},${primary})`;
+            await assert.rejects(rebuildSchemaToLatest(tx as never, { mode: "plan", force: true }),
+              /finding_cluster_review_required/);
+            assert.equal((await tx`SELECT id FROM finding_dedupe_clusters WHERE project_id=${project}`).length, 2);
+            await tx`DELETE FROM finding_dedupe_clusters WHERE project_id=${project} AND canvas_id=${survivor}`;
+            await tx`CREATE UNIQUE INDEX finding_dedupe_clusters_canonical_uniq
+              ON finding_dedupe_clusters(project_id,canonical_finding_id)`;
+          });
+        }
         const deleted = await app.inject(retry
           ? { method: "POST", url: `/tasks/${source}/retry` }
           : { method: "DELETE", url: `/tasks/${source}` });
