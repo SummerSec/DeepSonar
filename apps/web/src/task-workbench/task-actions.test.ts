@@ -10,6 +10,7 @@ import {
   projectUnknownEffectAction,
   sortTaskActions,
 } from "./task-actions";
+import type { EffectReconciliationItem, JobEffectSummary } from "../api";
 import type { TaskAction } from "./types";
 
 test("a current terminal projection suppresses guessed timeout work while preserving permitted recovery", () => {
@@ -381,6 +382,106 @@ test("terminal human history keeps unresolved effects ahead of read-only history
   assert.equal(rows[0].kind, "unknown_effect");
   assert.equal(rows[0].recommended_action, "confirm_unknown_effect");
   assert.doesNotMatch(rows[0].title, /等待人工|等待处理/);
+});
+
+const rowId = "f712b031-44bd-4fca-a32b-81128b50b351";
+const active = { id: "current", status: "active", finished_at: null, cancel_requested: false, error: null };
+const inactive = { authority: "scheduler", status: "provisioning", blocker: "execution_inactive", allowed_actions: ["inspect_state"] } as const;
+const reconcile = { ...inactive, blocker: "effects_require_reconciliation", allowed_actions: ["reconcile_effects"] };
+
+function pendingEffect(kind: string, status = "provisioning") {
+  const effect: JobEffectSummary = {
+    id: rowId, attempt_id: active.id, effect_id: `${kind}:1`, effect_kind: kind, status: "effect_pending",
+    error: null, effect_started_at: "2027-01-01T00:00:00Z", settled_at: null,
+  };
+  const item: EffectReconciliationItem = {
+    effect_row_id: rowId, job_id: "job", job_type: "audit", job_status: status, attempt_id: active.id,
+    effect_id: effect.effect_id, effect_kind: kind, status: "effect_pending", replay_policy: "never",
+    ledger_settlement_status: null, missing_evidence: "effect_settlement_receipt", owner_role: "admin",
+    diagnostics_path: "/jobs/job/recovery-diagnostics", settlement_path: `/jobs/job/effects/${rowId}/settlement`,
+  };
+  return { effect, item };
+}
+
+test("#2215 过期运行租约和异常准备操作按权威清单生成同一条紧急待办与修复反馈", () => {
+  for (const [kind, status, attempt] of [
+    ["agent_run", "running", active],
+    ["provision", "provisioning", active],
+    ["shared_asset_deliver", "provisioning", { ...active, cancel_requested: true }],
+    ["sandbox_destroy", "provisioning", active],
+  ] as const) {
+    const { effect, item } = pendingEffect(kind, status);
+    const state = status === "running" ? { ...inactive, status } : reconcile;
+    for (const execution_state of [state, null, { ...state, status: "claimed" }]) {
+      const job = { id: item.job_id, status, execution_state };
+      const result = projectJobActions({ job, effects: [effect], attempts: [attempt], blockingEffects: [item] });
+      assert.deepEqual(result.actions, projectTaskActions({ jobs: [{ ...job, attempts: [attempt],
+        unknown_effects: [effect], blocking_effects: [item] }] }));
+      assert.equal(result.actions.length, 1, kind);
+      const [action] = result.actions;
+      assert.equal(action.kind, "unknown_effect", kind);
+      assert.equal(action.priority, "critical");
+      assert.equal(action.reversible, false);
+      assert.equal(action.recommended_action, "confirm_unknown_effect");
+      assert.deepEqual(action.evidence_refs, ["job:job", `effect:${rowId}`]);
+      assert.doesNotMatch(action.reason, /execution_inactive|effects_require_reconciliation|sandbox_destroy/);
+      assert.equal(result.repair?.category, "unknown_external_effect");
+      assert.deepEqual(result.repair?.unknown_effects.map(row => row.effect_kind), [kind]);
+    }
+  }
+});
+
+test("#2215 空清单覆盖缺失和滞后的执行记录，旧入口仍按原始效果保守判断", () => {
+  const { effect } = pendingEffect("provision");
+  const job = { id: "job", status: "provisioning", execution_state: reconcile };
+  const stale = { ...active, id: "previous", status: "failed", error: "上次失败" };
+  for (const attempts of [undefined, [], [stale], [active, stale]]) {
+    assert.deepEqual(projectJobActions({ job, effects: [effect], attempts, blockingEffects: [] }), { actions: [], repair: null });
+  }
+  const legacy = projectJobActions({ job: { id: "job", status: "provisioning" }, effects: [effect] });
+  assert.deepEqual(legacy.actions[0]?.evidence_refs, ["job:job", `effect:${rowId}`]);
+  assert.equal(legacy.repair?.category, "unknown_external_effect");
+  const stopped = projectJobActions({ job: { id: "job", status: "timeout", replay_safe: true }, effects: [effect], blockingEffects: [] });
+  assert.equal(stopped.actions[0]?.recommended_action, "needs_confirmation");
+  assert.equal(stopped.actions[0]?.reversible, false);
+  assert.deepEqual(stopped.actions[0]?.evidence_refs, ["job:job"]);
+  assert.deepEqual(stopped.repair?.unknown_effects, []);
+});
+
+test("#2215 仅正常准备可隐藏收口提示，最新执行异常和用量待核实仍可见", () => {
+  const job = { id: "job", status: "provisioning", execution_state: inactive };
+  const normal = { job, effects: [], blockingEffects: [], attempts: [active] };
+  assert.deepEqual(projectJobActions(normal), { actions: [], repair: null });
+  for (const change of [{ cancel_requested: true }, { status: "interrupted" }, { error: "准备失败" }, { finished_at: "2027-01-01T00:01:00Z" }]) {
+    const latest = { ...active, ...change };
+    for (const execution_state of [inactive, null]) {
+      const result = projectJobActions({ ...normal, job: { ...job, execution_state }, attempts: [latest, { ...active, id: "previous" }] });
+      assert.equal(result.actions[0]?.kind, "platform_blocker", JSON.stringify(change));
+      assert.doesNotMatch(result.actions[0].reason, /execution_inactive/);
+    }
+  }
+  const { item } = pendingEffect("gateway_model_request");
+  const usage: EffectReconciliationItem = { ...item, status: "unknown", ledger_settlement_status: "unknown",
+    missing_evidence: "job_usage_ledger_settled", owner_role: "platform_administrator", settlement_path: null };
+  const result = projectJobActions({ ...normal, job: { ...job, execution_state: reconcile }, usageAwaitingVerification: [usage] });
+  assert.match(result.actions[0]?.reason ?? "", /核实.*用量|用量.*核实/);
+  assert.notEqual(result.repair?.category, "unknown_external_effect");
+  assert.deepEqual(result.actions[0].evidence_refs, ["job:job"]);
+  const ended = projectJobActions({ ...normal, job: { ...job, status: "timeout", execution_state: { ...reconcile, status: "timeout" } },
+    usageAwaitingVerification: [usage] });
+  assert.notEqual(ended.repair?.category, "unknown_external_effect");
+  assert.deepEqual(ended.repair?.unknown_effects, []);
+  assert.match(ended.actions[0].reason, /用量/);
+});
+
+test("#2215 真实阻塞不能被与动作不同步的原始账本或等待态覆盖", () => {
+  const { item } = pendingEffect("sandbox_destroy", "waiting_human");
+  for (const status of ["waiting_human", "failed", "orphan"]) {
+    const [action] = projectTaskActions({ jobs: [{ id: "job", status, unknown_effects: [], blocking_effects: [item], replay_safe: true }] });
+    assert.equal(action.kind, "unknown_effect");
+    assert.equal(action.reversible, false);
+    assert.deepEqual(action.evidence_refs, ["job:job", `effect:${rowId}`]);
+  }
 });
 
 test("active job with in-flight effect_pending entries never triggers false-positive diagnostics", () => {

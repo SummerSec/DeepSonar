@@ -21,11 +21,12 @@ const NEXT_STATE_LABEL: Record<string, string> = {
   needs_confirmation: "待确认",
 };
 
-function formatEvidenceRef(ref: string): string {
-  const match = /^(finding|job|fact):([0-9a-f-]{8,})$/i.exec(ref);
-  if (!match) return ref;
-  const prefix = match[1].toLowerCase() === "finding" ? "发现" : match[1].toLowerCase() === "job" ? "运行" : "事实";
-  return `${prefix} #${match[2].slice(0, 8)}`;
+const EVIDENCE_LABEL: Record<string, string> = { finding: "发现", job: "运行", fact: "事实", effect: "操作" };
+
+function formatEvidenceRef(ref: string, full = false): string {
+  const match = /^(finding|job|fact|effect):([0-9a-f-]{8,})$/i.exec(ref);
+  if (!match) return ref.startsWith("effect:") ? "外部操作" : ref;
+  return `${EVIDENCE_LABEL[match[1].toLowerCase()]} #${full ? match[2] : match[2].slice(0, 8)}`;
 }
 
 const KIND_LABEL: Record<TaskAction["kind"], string> = {
@@ -119,8 +120,8 @@ export function TaskActionCard({
         <div className="flex min-w-0 flex-1 items-center gap-x-2.5 overflow-hidden">
           {!action.human_request && <span className="shrink-0 whitespace-nowrap">完成后 → {NEXT_STATE_LABEL[action.next_state] ?? action.next_state}</span>}
           {action.evidence_refs.length > 0 && (
-            <span className="min-w-0 truncate font-mono text-[11px]" title={action.evidence_refs.join(" · ")}>
-              {action.evidence_refs.map(formatEvidenceRef).join(" · ")}
+            <span className="min-w-0 truncate font-mono text-[11px]" title={action.evidence_refs.map(ref => formatEvidenceRef(ref, true)).join(" · ")}>
+              {action.evidence_refs.map(ref => formatEvidenceRef(ref)).join(" · ")}
             </span>
           )}
         </div>

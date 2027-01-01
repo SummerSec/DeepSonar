@@ -157,13 +157,14 @@ export function projectRepairFeedback(input: {
   currentState?: { authority: "scheduler"; status: string; allowed_actions: readonly string[]; blocker: string | null } | null;
 }): RepairFeedback {
   const unknownEffects = input.unknownEffects ?? [];
-  const hasUnknownEffects = unknownEffects.length > 0;
   const current = input.currentState?.authority === "scheduler" && input.currentState.status === input.status
     ? input.currentState : null;
+  const hasUnknownEffects = input.unknownEffects !== undefined
+    ? unknownEffects.length > 0 : current?.allowed_actions.includes("reconcile_effects") === true;
   const category = classifyRepairCategory({
     status: input.status,
     error: input.error,
-    hasUnknownEffects: hasUnknownEffects || current?.allowed_actions.includes("reconcile_effects"),
+    hasUnknownEffects,
     hasEffectLedger: input.hasEffectLedger,
     canCorrect: current?.allowed_actions.includes("correct_proposal"),
     canRecover: current?.allowed_actions.includes("request_recovery"),
@@ -179,7 +180,7 @@ export function projectRepairFeedback(input: {
     }),
   }));
   return {
-    summary: observation ?? (hasUnknownEffects || current?.allowed_actions.includes("reconcile_effects")
+    summary: observation ?? (hasUnknownEffects
       ? "这次运行还有未核实的执行结果，需要维护者检查。"
       : input.status === "running" && current?.allowed_actions.includes("correct_proposal") ? "当前执行可以提交修正。"
       : input.status === "timeout" ? "这次运行因超时结束。"

@@ -136,7 +136,7 @@ function ExecutionLedgerView({ detail, canAdminSettle = false, onSettled }: { de
     return <p className="font-mono text-[12px] text-zinc-600">该运行尚未记录执行账本。</p>;
   }
   const phase = latestAttempt?.phase;
-  const phaseLabel = phase === "provision.effect_pending" ? "沙箱准备中"
+  const phaseLabel = phase === "preparing" ? "准备运行环境" : phase === "provision.effect_pending" ? "沙箱准备中"
     : phase === "agent.effect_pending" ? "Agent 执行中" : phase ?? "—";
   const effectSummary = !projection_available ? `${detail.effects.length} · 待取得对账投影`
     : usage_awaiting_verification.length > 0 ? `${detail.effects.length} · 阻塞 ${blocking_effects.length} · 待核实用量 ${usage_awaiting_verification.length}`
@@ -367,13 +367,14 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
         canvas_id: null,
       },
       effects: detail.effects, attempts: detail.attempts, blockingEffects: detail.effect_reconciliation?.blocking_effects,
+      usageAwaitingVerification: detail.effect_reconciliation?.usage_awaiting_verification,
       gatewayDiagnostic: detail.gateway_stream_diagnostic,
     })
     : { actions: [], repair: null };
   const allowJobRetry = terminalAllowed && detail?.job.execution_state?.authority === "scheduler"
     && detail.job.execution_state.status === detail.job.status
     && detail.job.execution_state.allowed_actions.includes("request_recovery") === true
-    && splitJobUnsettledEffects(detail).projection_available;
+    && detail.effect_reconciliation?.blocking_effects.length === 0;
   const archivedBlocks = useMemo(() => recordsToStreamBlocks(stream), [stream]);
 
   const loadMoreStream = async () => {
