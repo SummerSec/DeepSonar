@@ -17,6 +17,7 @@ const STOP_ACTIONS: Readonly<Record<string, string>> = {
   KNOWLEDGE_STORAGE_CORRUPTED: "Stop using this source; stored asset bytes failed integrity verification. Report the storage corruption blocker to Scheduler without retrying the same request or guessing another content_hash.",
 };
 const CORRECTABLE_ACTIONS: Readonly<Record<string, string>> = {
+  KNOWLEDGE_SOURCE_NOT_FROZEN: "对照候选和当前 Job 的冻结清单，按 input_ref 拆出 kind 和 ref，复制同一条目的完整 content_hash。修正所示下标后，在 Job 和 Attempt 仍有效时用新的 Idempotency-Key 重新提交。",
   KNOWLEDGE_IDEMPOTENCY_REQUIRED: "Provide a UUID Idempotency-Key, correct the request, and submit with a new Idempotency-Key while this Job and Attempt remain active.",
   KNOWLEDGE_SOURCE_REF_INVALID: "Replace ref with a valid platform UUID (for kind='fact' or kind='evidence', copy {kind, ref, content_hash} verbatim from emit_fact.knowledge_source_refs; for kind='asset', use the shared asset version_id UUID, not a workspace file path), correct the input, and submit with a new Idempotency-Key while this Job and Attempt remain active.",
   KNOWLEDGE_SUGGESTION_EVIDENCE_UNAVAILABLE: "Replace the rejected evidence_refs entry with an authorized current-Attempt Fact or Evidence {kind, ref} copied from emit_fact knowledge_source_refs (within the read size limit), correct the input, and submit with a new Idempotency-Key while this Job and Attempt remain active; or submit {\"result\":\"no_new\",\"items\":[]} or omit this optional suggestion and continue normal task completion.",

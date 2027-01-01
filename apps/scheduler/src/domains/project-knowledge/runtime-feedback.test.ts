@@ -27,6 +27,9 @@ test("Knowledge constructor and reject share fail-closed classification without 
     assert.throws(() => reject(code, "fixture", "input"), (error: unknown) => error instanceof KnowledgeOperationError
       && error.category === direct.category && error.next_action === direct.next_action && error.path === "input");
   }
+  const notFrozen = new KnowledgeOperationError("KNOWLEDGE_SOURCE_NOT_FROZEN", "fixture");
+  assert.equal(notFrozen.category, "model_correctable");
+  assert.match(notFrozen.next_action, /input_ref.*kind.*ref.*完整 content_hash.*下标.*新.*Idempotency-Key/);
   const accepted = new KnowledgeOperationError("KNOWLEDGE_SUGGESTION_ALREADY_ACCEPTED", "fixture");
   assert.equal(accepted.category, "permanent_failure");
   assert.match(accepted.next_action, /Stop duplicate.*accepted suggestion receipt.*Preserve the original receipt.*continue normal task completion.*without retrying with a new Idempotency-Key/i);
