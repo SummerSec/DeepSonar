@@ -453,9 +453,9 @@ OM 新 Job 还按 [shared registry](../../../packages/shared-types/src/pi-extens
 | POST | /runtime-images/registry/reconcile | images:manage | 只读对账：比对节点上的镜像 digest 与 catalog；`{repair: true}` 才启动受治理的定向拉取，拓扑问题仍如实报告 |
 | PATCH | /runtime-images/:id/visibility | images:manage | `{visible_project_ids}`；仅非官方产品可设（官方对所有项目默认可见，返回 `400 RUNTIME_IMAGE_VISIBILITY_OFFICIAL`）；项目限定 token 被拒 |
 | GET | /runtime-images/tools/observability | images:read | 镜像工具白名单直接调用五态观测（`observed_used`\|`no_direct_usage_observed`\|`partial_no_usage_observed`\|`uncollected`\|`no_runs`）；未知数值返回 `null`；支持 `?project_id=`、`?image_key=`、`?version_id=`、`?status=`、`?search=`、`?include_historical=true`；项目级 token 仅看本项目 |
-| GET | /runtime-images/tool-requests | images:read | 镜像工具需求与认同列表；支持 `?project_id=`、`?target_image_key=`、`?status=`、`?tool_kind=`、`?search=`、`?sort=jobs\|projects\|newest`；项目级 token 隔离跨项目私有理由与 ID |
+| GET | /runtime-images/tool-requests | images:read | 镜像工具需求与认同列表；支持 `?project_id=`、`?target_image_key=`、`?status=`、`?tool_kind=`、`?search=`、`?sort=jobs\|projects\|newest`；`status=merged` 只计各子需求直接收到的认同，其他视图按父需求汇总去重；项目级 token 只看本项目参与的需求、计数与理由 |
 | POST | /runtime-images/tool-requests | images:manage | 维护者提交镜像工具需求（`{target_image_key, tool_name, tool_kind?, reason, suggested_source?}`），按 `(target_image_key, normalized_tool_key)` 自动归并；项目限定 token 返回 403；不自动修改镜像 |
-| POST | /runtime-images/tool-requests/:id/support | images:manage | 维护者认同（点赞）既有工具需求，按 `(request_id, actor_id)` 去重；项目限定 token 返回 403 |
+| POST | /runtime-images/tool-requests/:id/support | images:manage | 维护者按 `(request_id, actor_id)` 去重认同；`action` 首次为 `supported`，重复为 `already_supported`，均返回 `request_id`、`support_job_count`、`support_project_count`、`human_support_count`；项目限定 token 返回 403 |
 | POST | /runtime-images/tool-requests/:id/review | images:approve | 维护者人工审议工具需求（`{status, decision_reason?, resolved_in_version?, merged_into_id?}`）并写审计；项目限定 token 返回 403；不自动变更镜像、角色或运行中任务 |
 
 Job 创建时冻结 `agent_snapshot_json.runtime_image`，至少包含产品/版本 ID、`image_ref=name@sha256:digest`、`image_digest`、工具清单哈希与准入扫描 ID。任务、Hub、Skill 和外部事件都不能提供任意镜像引用。
