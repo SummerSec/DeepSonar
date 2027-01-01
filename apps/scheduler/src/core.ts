@@ -74,6 +74,7 @@ import {
 } from "./domains/target-authorization/index.js";
 import type { TargetAuthorizationSnapshot } from "./domains/target-authorization/contract.js";
 import * as findingVerification from "./verify.js";
+import { observeEscalation, type EscalationDecision } from "./verify-escalation.js";
 import {
   precomputeVulnologyAuditOutsideTx,
   withPrecomputedVulnologyScope,
@@ -1749,7 +1750,7 @@ export async function recoverVerifyJobTerminal(
   options: { deferHub?: boolean } = {},
 ): Promise<void> {
   // #945: Report admission now freezes bytes in SQL; no runtime/filesystem IO is retried.
-  await withOperationConflictRetry("recover_verify_terminal", () => sql.begin(async (txRaw) => {
+  const committed = await withOperationConflictRetry("recover_verify_terminal", () => sql.begin(async (txRaw) => {
     const tx = /* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as the target. */ txRaw as unknown as Tx;
     const [candidate] = await tx`SELECT canvas_id FROM jobs WHERE id = ${jobId}`;
     if (!candidate || !(await lockCanvasForConvergence(tx, (candidate.canvas_id as string | null) ?? null))) return;
@@ -1757,7 +1758,10 @@ export async function recoverVerifyJobTerminal(
     if (!job || job.type !== "verify_finding" || !job.finding_id || job.status !== jobStatus) return;
     if (job.canvas_id !== candidate.canvas_id) throw new Error("verify recovery Canvas changed");
     await tx`SELECT id FROM job_attempts WHERE job_id = ${jobId} ORDER BY attempt_no, id FOR UPDATE`;
+    // Keep process metrics outside the retry loop, including a conflict at COMMIT.
+    let escalation: EscalationDecision | null | undefined;
     const closed = await findingVerification.closeVerifyRound(tx, jobId, {
+      onEscalation: decision => { escalation = decision; },
       jobStatus,
       error: error ?? null,
       summary: null,
@@ -1783,7 +1787,9 @@ export async function recoverVerifyJobTerminal(
         },
       );
     }
+    return escalation;
   }));
+  observeEscalation(committed);
 }
 
 export type CanvasJobTerminalStatus = HubCanvasJobTerminalStatus;

@@ -231,9 +231,10 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
 | GET | /findings | findings:read | Finding 列表；`?project_id=` / `?canvas_id=`；未分页窗口 500 条 |
-| GET | /projects/:id/findings/summary | findings:read | 项目风险聚合（严重度 / verify_status / disposition / 来源任务），默认按项目 `minVerifySeverity` 收敛并排除驳回/归档/确认误报，另返 `project_all_total`/`min_verify_severity`/`below_threshold_count`/`excluded_or_archived_count`；可选 `?canvas_id=` 与 `?attention_scope=default\|below_threshold\|excluded_or_archived\|all` |
+| GET | /projects/:id/findings/summary | findings:read | 加 `include_verification_escalations=true` 可另查项目 UTC 当日升级类别、缺口数和最近五个样本，不受列表筛选影响。项目风险聚合（严重度 / verify_status / disposition / 来源任务），默认按项目 `minVerifySeverity` 收敛并排除驳回/归档/确认误报，另返 `project_all_total`/`min_verify_severity`/`below_threshold_count`/`excluded_or_archived_count`；可选 `?canvas_id=` 与 `?attention_scope=default\|below_threshold\|excluded_or_archived\|all` |
 | GET | /findings/:id | findings:read | Finding 详情、验证 Jobs、来源事件、评论、链接、验证轮次和 trace；可选 `?view=full\|trace`（缺省或 `full` 返回完整详情；`trace` 仅返回 `{ trace }` 且不加载其余详情字段；非法值返回 400 `INVALID_FINDING_VIEW`） |
 | GET | /findings/:id/duplicates | findings:read | 同项目跨 canvas 重复候选（fingerprint 精确 / location 双向前缀 / 同 canvas cluster），逐条 `match_reason`；`limit` 1–200；显式跨项目 `project_id` 返回 403 `CROSS_PROJECT_DUPLICATE_QUERY` |
+| POST | /findings/:id/verification-metadata | findings:write | 同时要求同项目 `findings:read`。更正提交 `{action:"correct",expected_change_id,fields:{subject_revision,scope,anchors}}`，范围含 `canvas_id`、`source_job_id`、`asset_version_ids`，锚点含 `review_fact_id`、`test_fact_id`，必须与平台独立证据复算一致。首次变更编号为 null，后续取详情 `raw_json.verification_metadata.change_id`。撤销提交 `{action:"revert",expected_change_id}`。版本或证据冲突返回 409，保留审计，不改变人工处置或技术结论 |
 | POST | /findings/:id/verify | jobs:control | 人工强制创建下一轮 Scheduler Verify；可选 `{reason?}`，仍受活动任务、轮次和深度护栏约束 |
 | POST | /findings/:id/vulnology/override | admin | 平台管理员记录 Finding 的 Vulnology 形式化验证复核备注（普通 `findings:write` 返 403）；必填 `{reason, subject_revision}`（修订版缺失或不匹配返 409）。仅同事务写内部复核备注与 `finding.vulnology.override` 审计，绝不清除 `blocking` 或绕过自动形式化/完整性门禁，不伪造 `formal_verified=true`，不改写历史轮次或 `verify_status`，且导出报告不披露内部操作人标识或备注正文 |
 | POST | /findings/:id/evidence-jobs | jobs:control | 新建绑定当前 Finding 的补证 Job，body 为 `{role: review\|test}` |
@@ -334,7 +335,7 @@ Scheduler 普通有限 tick 只追加一个 heldout subject 的实际当前 SQL 
 | GET | /platform/claims | tasks:read | #740 平台级全局暂停领取状态：`{claims_paused, reason, note, paused_by, paused_at, state: running\|pausing\|paused, drained, in_flight:{claimed,provisioning,running,total}, pending, waiting_human, effect_pending_attempts, unknown_effect_attempts}`。项目级 token 403 `PLATFORM_CLAIMS_PROJECT_TOKEN_FORBIDDEN` |
 | POST | /platform/claims/pause | admin | `{reason: platform_upgrade\|maintenance, note?}`（strict，note ≤500）。持久化、跨副本生效、重启保持；只阻止新领取，不取消在途 Job。同原因幂等 `changed=false`；其他原因已暂停 409 `PLATFORM_CLAIMS_ALREADY_PAUSED`。审计 `platform.claims_pause` |
 | POST | /platform/claims/resume | admin | `{reason?}`：带 reason 时仅当前原因一致才解除，否则 409 `PLATFORM_CLAIMS_PAUSE_REASON_MISMATCH`；未暂停幂等。`pg_notify` 唤醒调度，审计 `platform.claims_resume` |
-| PATCH | /global-settings | agents:write | `{rules: {...}, finding_protocol?}` 合并；`finding_protocol` 只走顶层。claim 读 effective 并由 `pg_notify` 唤醒；库 `rules_json` 优先，并发默认以 [config](../../../apps/scheduler/src/config.ts)为准，Finding 协议版本/模式以运行时 OpenAPI 为准 |
+| PATCH | /global-settings | agents:write | `rules.verification_escalation.policy_gap_promote_threshold` 仅允许全局配置，整数 1 至 1000，默认 5，当天同项目同类别达到阈值时停止新增人工任务。`{rules: {...}, finding_protocol?}` 合并；`finding_protocol` 只走顶层。claim 读 effective 并由 `pg_notify` 唤醒；库 `rules_json` 优先，并发默认以 [config](../../../apps/scheduler/src/config.ts)为准，Finding 协议版本/模式以运行时 OpenAPI 为准 |
 | GET | /projects/:id/settings | agents:read | 项目规则、Finding 协议、设备接入、CLI/Provider 白名单及显式默认值、effective 设置与 `active_jobs`；`credential_ids_configured` 区分未配置和显式空名单 |
 | PATCH | /projects/:id/settings | agents:write | 支持 `rules`、`finding_protocol`、`device_access_enabled` 与项目 Agent 授权字段，完整形状和配额边界见 [SettingsPatchBody](../../../apps/scheduler/src/settings-validation.ts)；省略字段保持原值，`rules.maxConcurrentJobs: null` 清除项目覆盖 |
 

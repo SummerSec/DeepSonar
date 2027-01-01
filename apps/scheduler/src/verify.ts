@@ -7,7 +7,7 @@ import { syncVerificationMetadata } from "./verify-metadata.js";
  * The static imports make this dependency visible to the bounded-context map.
  */
 import { ensureHumanBlocker, insertEdgeIfAbsent } from "./verify-human-blocker.js";
-import { assessEscalation } from "./verify-escalation.js";
+import { assessEscalation, escalationFields, observeEscalation, type EscalationDecision } from "./verify-escalation.js";
 import { insertAuditLog } from "./audit.js";
 import { sql } from "./db.js";
 import { withoutHumanEvidence } from "./finding-evidence.js";
@@ -1002,6 +1002,7 @@ export async function closeVerifyRound(
   opts: {
     jobStatus: "succeeded" | "failed" | "timeout" | "orphan" | "cancelled";
     proposedVerdict?: string | null; category?: string; singleDecision?: string;
+    onEscalation?: (decision: EscalationDecision | null) => void;
     summary?: string | null;
     error?: string | null;
     precomputedVulnology?: PrecomputedVulnologySnapshot | null; scheduleObservationOnMiss?: boolean;
@@ -1075,18 +1076,21 @@ export async function closeVerifyRound(
     if (atLimit || retriesExhausted || opts.jobStatus === "cancelled") {
       const reason = retriesExhausted ? "verify_failed_retry_exhausted" : opts.error ?? `verify_${opts.jobStatus}`;
       const classified = classifyVerifyTerminalReason(reason);
-      const gap = await assessEscalation(tx, { projectId: String(finding.project_id), findingId,
+      const decision = await assessEscalation(tx, { projectId: String(finding.project_id), findingId,
         roundId: String(round.id), reason, status: classified });
+      const gap = decision?.outcome === "policy_gap" ? decision.category : null;
       const outcome = gap ? "inconclusive" : classified;
       await finishRound(tx, round.id as string, {
         status: "failed",
         proposed: null,
         final: outcome,
+        escalation: decision,
         evidence,
         summary: opts.summary ?? null,
         error: gap && gap !== "policy_gap" ? "policy_gap:" + gap : reason,
       });
       await settleFindingVerifyTerminal(tx, findingId, outcome, reason, { skipRoundClose: true });
+      (opts.onEscalation ?? observeEscalation)(decision);
       return { outcome, forceHub: false };
     }
     await finishRound(tx, round.id as string, {
@@ -1158,10 +1162,11 @@ export async function closeVerifyRound(
   // #1133：maxNoProgressRounds=0 关闭补证无进展刹车；正值仍按独立阈值 2 判断相同决策缺项。
   const noProgress = final === "rework" && rules.maxNoProgressRounds > 0 && await shouldStopForNoProgress(tx, findingId, round.id as string, missing);
   if (noProgress) final = "needs_human";
-  const gap = final === "needs_human" ? await assessEscalation(tx, {
+  const decision = final === "needs_human" ? await assessEscalation(tx, {
     projectId: String(finding.project_id), findingId, roundId: String(round.id),
     reason: noProgress ? VERIFY_NO_PROGRESS_REASON : "verify_needs_human", status: final,
   }) : null;
+  const gap = decision?.outcome === "policy_gap" ? decision.category : null;
   if (gap) final = "inconclusive";
 
   const roundStatus =
@@ -1172,6 +1177,7 @@ export async function closeVerifyRound(
     : "rework";
   await finishRound(tx, round.id as string, {
     status: roundStatus,
+    escalation: decision,
     proposed,
     final,
     evidence,
@@ -1225,6 +1231,7 @@ export async function closeVerifyRound(
       extraBody: { summary: opts.summary ?? "自动验证无法闭环", missing_evidence: missing,
         ...(proposed === "needs_human" && final === "needs_human" ? { category: opts.category, single_decision: opts.singleDecision } : {}) },
     });
+    (opts.onEscalation ?? observeEscalation)(decision);
     return { outcome: final, forceHub: false };
   }
 
@@ -1686,6 +1693,7 @@ async function finishRound(
     final: RoundOutcome;
     evidence: EvidenceSnapshot;
     decisionMissing?: string[];
+    escalation?: EscalationDecision | null;
 
     summary: string | null;
     error: string | null;
@@ -1697,6 +1705,7 @@ async function finishRound(
       status = ${opts.status},
       proposed_verdict = ${opts.proposed},
       final_outcome = ${opts.final},
+      requirements_json = requirements_json || ${tx.json(escalationFields(opts.escalation))},
       evidence_snapshot_json = ${tx.json(snapshot as never)},
       summary = ${opts.summary},
       error = ${opts.error},
@@ -1763,13 +1772,12 @@ export async function settleFindingVerifyTerminal(
       LIMIT 1`;
     if (!waitingHub) return false;
   }
-  // closeVerifyRound already recorded the decision before finalizing its round.
-  if (!options.skipRoundClose && !options.requireWaitingHumanHub && status !== "refuted") {
-    const gap = await assessEscalation(tx, { projectId: String(finding.project_id), findingId, reason, status });
-    if (gap) {
-      status = "inconclusive";
-      reason = "policy_gap:" + gap;
-    }
+  // A round with a Job already carries its decision in the terminal UPDATE.
+  const decision = !options.skipRoundClose && !options.requireWaitingHumanHub && status !== "refuted"
+    ? await assessEscalation(tx, { projectId: String(finding.project_id), findingId, reason, status }) : null;
+  if (decision?.outcome === "policy_gap") {
+    status = "inconclusive";
+    reason = "policy_gap:" + decision.category;
   }
   // 等待证据的轮次没有可收口 Job；终态接管 Finding 时显式关闭它，
   // 避免收敛门继续被该轮次阻塞。
@@ -1777,6 +1785,7 @@ export async function settleFindingVerifyTerminal(
     await tx`
       UPDATE finding_verification_rounds SET
         status = ${status}, final_outcome = ${status},
+        requirements_json = requirements_json || ${tx.json(escalationFields(decision))},
         error = ${reason}, finished_at = COALESCE(finished_at, now())
       WHERE finding_id = ${findingId} AND status IN ('pending','running')`;
   }
@@ -1790,6 +1799,7 @@ export async function settleFindingVerifyTerminal(
       ...(options.extraBody ?? {}),
     });
   }
+  observeEscalation(decision);
   return true;
 }
 
