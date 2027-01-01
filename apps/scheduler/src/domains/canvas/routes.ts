@@ -19,6 +19,7 @@ import {
   drainBlockingEffectConditionSql,
   projectionBlockingEffectConditionSql,
 } from "../job-attempt/effect-status-predicates.js";
+import { currentSnapshotUnresolvableBody, isSnapshotUnresolvableError } from "../job-control/rerun.js";
 import { page, pageLimit, parseBoundedLimit } from "../../pagination.js";
 import { buildCanvasDelta, cursorGap, parseCanvasRevision } from "../../canvas-delta.js";
 import { parseCanvasBroadcastLimit } from "./broadcast-contract.js";
@@ -646,7 +647,9 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
       return reply.code(202).send(message);
     } catch (error) {
       const statusCode = Number((error as { statusCode?: number }).statusCode ?? 500);
-      const errorCode = error instanceof HumanInterventionError ? error.errorCode
+      const snapshotConflict = isSnapshotUnresolvableError(error);
+      const errorCode = snapshotConflict ? currentSnapshotUnresolvableBody(error).error_code
+        : error instanceof HumanInterventionError ? error.errorCode
         : statusCode === 404 ? "CANVAS_NOT_FOUND" : statusCode === 409 ? "TARGET_NOT_ACTIVE" : "HUMAN_MESSAGE_REJECTED";
       await audit(req, {
         action: "canvas.human_message.create",
@@ -655,6 +658,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         resourceId: body.message_id,
         errorCode,
       });
+      if (snapshotConflict) throw error;
       return reply.code(statusCode).send({
         error: error instanceof Error ? error.message : "human message rejected",
         error_code: errorCode,
@@ -862,19 +866,19 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
   app.post("/canvases/:id/convergence/resume", async (req, reply) => {
     const { id } = req.params as { id: string };
     const body = z.object({ force_hub: z.boolean().optional() }).parse(req.body ?? {});
-    const [canvas] = await sql`SELECT id, project_id FROM canvases WHERE id = ${id}`;
-    if (!canvas) return reply.code(404).send({ error: "canvas not found" });
-    const convergence = await patchCanvasConvergence(sql, id, {
-      hub_paused: false,
-      auto_stopped: false,
-      paused_reason: undefined,
-      paused_at: undefined,
-    });
-    let hubTriggered = false;
-    if (body.force_hub) {
-      await sql.begin(async (tx) => {
+    const result = await sql.begin(async (tx) => {
+      const [canvas] = await tx`SELECT project_id FROM canvases WHERE id = ${id} FOR UPDATE`;
+      if (!canvas) return null;
+      const db = asSqlExecutor(tx);
+      const convergence = await patchCanvasConvergence(db, id, {
+        hub_paused: false,
+        auto_stopped: false,
+        paused_reason: undefined,
+        paused_at: undefined,
+      });
+      if (body.force_hub) {
         await maybeTriggerHub(
-          asSqlExecutor(tx),
+          db,
           {
             id: null,
             project_id: canvas.project_id,
@@ -884,17 +888,19 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           },
           { manual: true, force: true, trigger: { kind: "manual_resume" } },
         );
-      });
-      hubTriggered = true;
-    }
+      }
+      return { convergence, projectId: canvas.project_id };
+    });
+    if (!result) return reply.code(404).send({ error: "canvas not found" });
+    const { convergence, projectId } = result;
     await audit(req, {
       action: "canvas.convergence_resume",
       resourceType: "canvas",
       resourceId: id,
-      projectId: canvas.project_id as string,
+      projectId,
       after: { ...convergence, force_hub: body.force_hub ?? false },
     });
-    return { canvas_id: id, convergence, hub_triggered: hubTriggered };
+    return { canvas_id: id, convergence, hub_triggered: body.force_hub ?? false };
   });
 
   app.post("/canvases/:id/convergence/stop-after-gate", async (req, reply) => {

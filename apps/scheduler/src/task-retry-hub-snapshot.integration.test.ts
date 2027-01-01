@@ -52,7 +52,7 @@ if (!testDatabaseUrl) {
       const succeededJobId = randomUUID();
       await sql`
         INSERT INTO projects (id, name, config_json)
-        VALUES (${projectId}, 'Hub snapshot stale', ${sql.json({})})`;
+        VALUES (${projectId}, 'Hub snapshot stale', ${sql.json({ enabled_agent_clis: ["pi"] })})`;
       for (const enqueue of [true, false]) {
         const obsolete = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`,
           payload: { title: "Removed input", content: "Reject obsolete task creation fields", enqueue } });
@@ -96,28 +96,67 @@ if (!testDatabaseUrl) {
           ${credentialId.slice(0, 16)}, 'hubs', 'active', 'claude-code',
           ${sql.json({ env: { ANTHROPIC_MODEL: "gpt-5.6" } })}
         )`;
-      // #690/#707: no role_credentials; unique active credential with claude-code×openai
-      // fails at resolve (protocol_incompatible) → Hub snapshot unresolvable.
+      // 项目只启用 pi，唯一凭据却绑定了 claude-code。
 
-      const wake = await app.inject({ method: "POST", url: `/tasks/${canvasId}/resume-session` });
-      assert.equal(wake.statusCode, 409, wake.payload);
-      assert.equal(wake.json().error_code, "SNAPSHOT_STALE");
-      assert.equal(wake.json().next_action, "fix-current-configuration");
-      assert.deepEqual(wake.json().stale_fields, ["current_snapshot_unresolvable"]);
-      assert.match(
-        String(wake.json().resolution_error),
-        /没有兼容当前已启用 Agent CLI 的凭据|不再支持新配置|协议不兼容/,
-      );
+      const taskUrl = `/projects/${projectId}/tasks`;
+      const taskPayload = { title: "快照冲突", content: "验证入口任务的冻结配置" };
+      const eventUrl = `/projects/${projectId}/events`;
+      const eventPayload = { source: "ci", event_type: "build", event_id: randomUUID() };
+      const jobPayload = { project_id: projectId, type: "explore" };
+      const assertStale = async (url: string, payload?: Record<string, unknown>) => {
+        const response = await app.inject({ method: "POST", url, payload });
+        assert.equal(response.statusCode, 409, `${url} ${response.payload}`);
+        const body = response.json();
+        assert.equal(body.error_code, "SNAPSHOT_STALE", response.payload);
+        assert.equal(body.next_action, "fix-current-configuration");
+        assert.deepEqual(body.stale_fields, ["current_snapshot_unresolvable"]);
+        assert.equal(body.repair?.code, "provider_credential_cli_mismatch", response.payload);
+        assert.equal(body.resolution_error, body.repair.message);
+        assert.match(body.resolution_error, /没有兼容当前已启用 Agent CLI 的凭据/);
+      };
+      await assertStale(`/tasks/${canvasId}/resume-session`);
       const [wakeJob] = await sql`SELECT count(*)::int AS count FROM jobs WHERE canvas_id = ${canvasId}`;
       assert.equal(wakeJob.count, 1, "force-wake must not insert a Hub Job when the snapshot is unresolvable");
 
-      const retry = await app.inject({ method: "POST", url: `/tasks/${canvasId}/retry` });
-      assert.equal(retry.statusCode, 409, retry.payload);
-      assert.equal(retry.json().error_code, "SNAPSHOT_STALE");
-      assert.equal(retry.json().next_action, "fix-current-configuration");
-      assert.deepEqual(retry.json().stale_fields, ["current_snapshot_unresolvable"]);
+      await assertStale(`/tasks/${canvasId}/retry`);
       const [retryJob] = await sql`SELECT id, status FROM jobs WHERE id = ${succeededJobId}`;
       assert.equal(retryJob.status, "succeeded", "retry must not wipe the canvas when the Hub snapshot is unresolvable");
+
+      await t.test("#2067 建单和唤醒返回同一快照诊断，回滚画布、暂停状态和人工输入", async (t) => {
+        const messageId = randomUUID();
+        const [original] = await sql`SELECT target_json FROM canvases WHERE id=${canvasId}`;
+        const [finding] = await sql`INSERT INTO findings(project_id,job_id,fingerprint,title,verify_status)
+          VALUES (${projectId},${succeededJobId},'snapshot','评论唤醒','confirmed') RETURNING id`;
+        await sql`UPDATE canvases SET target_json=target_json || ${sql.json({
+          execution_control: { paused: true }, convergence: { auto_stopped: true, paused_reason: "保留暂停原因" },
+        })} WHERE id=${canvasId}`;
+        t.after(async () => {
+          await sql`DELETE FROM findings WHERE id=${finding.id}`;
+          await sql`UPDATE canvases SET target_json=${sql.json(original.target_json)} WHERE id=${canvasId}`;
+        });
+        const state = () => sql`SELECT id, target_json,
+          (SELECT count(*) FROM jobs WHERE project_id=${projectId}) AS jobs,
+          (SELECT count(*) FROM canvas_nodes WHERE canvas_id=${canvasId}) AS nodes,
+          (SELECT count(*) FROM human_messages WHERE canvas_id=${canvasId}) AS messages,
+          (SELECT count(*) FROM finding_comments WHERE finding_id=${finding.id}) AS comments
+          FROM canvases WHERE project_id=${projectId}`;
+        const before = await state();
+        const entries: [string, Record<string, unknown>?][] = [
+          [`/tasks/${canvasId}/start`],
+          [`/canvases/${canvasId}/convergence/run-hub-now`],
+          [`/canvases/${canvasId}/convergence/resume`, { force_hub: true }],
+          [eventUrl, eventPayload], [taskUrl, taskPayload], ["/jobs", jobPayload],
+          [`/canvases/${canvasId}/messages`, { message_id: messageId, target: { kind: "hub" }, body: "继续任务" }],
+          [`/findings/${finding.id}/comments`, { body: "请复查" }],
+        ];
+        for (const [url, payload] of entries) {
+          await assertStale(url, payload);
+          assert.deepEqual(await state(), before, url);
+        }
+        const [audit] = await sql`SELECT error_code FROM audit_logs
+          WHERE action='canvas.human_message.create' AND resource_id=${messageId} AND result='error'`;
+        assert.equal(audit?.error_code, "SNAPSHOT_STALE");
+      });
 
       // The project default must retain slash-containing catalog IDs through both task entry points.
       const modelId = "vendor/model-a";
@@ -136,6 +175,17 @@ if (!testDatabaseUrl) {
         default_credential_id: credentialId, default_model_ref: modelId,
         rules: { stallSec: 200, jobTokenMaxRequests: 50, auditTimeoutSec: 5_000 },
       })} WHERE id = ${projectId}`;
+      await t.test("#2067 任务预检通过后凭据发生冲突，创建事务回滚", async () => {
+        await sql.unsafe(`CREATE FUNCTION mismatch_on_canvas() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+          UPDATE credentials SET agent_cli='claude-code' WHERE name='hub stale credential'; RETURN NEW;
+        END $$; CREATE TRIGGER mismatch_on_canvas AFTER INSERT ON canvases FOR EACH ROW EXECUTE FUNCTION mismatch_on_canvas()`);
+        try {
+          await assertStale(taskUrl, taskPayload);
+          assert.equal((await sql`SELECT id FROM canvases WHERE project_id=${projectId}`).length, 1);
+        } finally {
+          await sql.unsafe("DROP TRIGGER mismatch_on_canvas ON canvases; DROP FUNCTION mismatch_on_canvas()");
+        }
+      });
       const created = await app.inject({
         method: "POST", url: `/projects/${projectId}/tasks`,
         payload: {
@@ -275,6 +325,29 @@ if (!testDatabaseUrl) {
       const [survivor] = await sql`SELECT canvas_id,finding_id FROM jobs WHERE id=${linked.id}`;
       assert.equal(survivor.canvas_id, aCanvas);
       assert.equal(survivor.finding_id, null);
+
+      await t.test("#2067 配置修复后可建单，同一事件只创建一个任务", async () => {
+        const job = await app.inject({ method: "POST", url: "/jobs", payload: jobPayload });
+        assert.equal(job.statusCode, 201, job.payload);
+        const event = await app.inject({ method: "POST", url: eventUrl, payload: eventPayload });
+        assert.equal(event.statusCode, 201, event.payload);
+        const duplicate = await app.inject({ method: "POST", url: eventUrl, payload: eventPayload });
+        assert.equal(duplicate.statusCode, 200, duplicate.payload);
+        assert.equal(duplicate.json().duplicated, true);
+        assert.equal(duplicate.json().canvas_id, event.json().canvas_id);
+        assert.equal(duplicate.json().job.id, event.json().job.id);
+
+        const source = event.json().job.id;
+        await sql`UPDATE jobs SET status='succeeded', finished_at=now() WHERE id=${source}`;
+        const [finding] = await sql`INSERT INTO findings(project_id,job_id,fingerprint,title,verify_status)
+          VALUES (${projectId},${source},'snapshot','评论唤醒','confirmed') RETURNING id`;
+        const comment = await app.inject({ method: "POST", url: `/findings/${finding.id}/comments`, payload: { body: "请复查" } });
+        assert.equal(comment.statusCode, 201, comment.payload);
+        assert.equal(comment.json().hub.hub_queued, true);
+        const [saved] = await sql`SELECT c.id FROM finding_comments c JOIN jobs j
+          ON j.payload_json #>> '{trigger,comment_id}'=c.id::text WHERE j.id=${comment.json().hub.hub_job_id}`;
+        assert.equal(saved?.id, comment.json().id);
+      });
 
       // #490: an archived canvas must answer retry/resume with a stable error_code.
       await sql`UPDATE canvases SET status = 'archived', archived_at = now() WHERE id = ${canvasId}`;

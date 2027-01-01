@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { registerHistoricalContinuationRoutes } from "./historical-continuation-routes.js";
 import { describeAttemptRecovery } from "../../provision-retry-budget.js";
 
@@ -24,7 +25,6 @@ import { extractDispatchPrompt, parseJsonRecord } from "../../job-dispatch-promp
 import {
   createJob,
   advancePlanTaskAfterTerminalJob,
-  ensureCanvasForTask,
   fixedPriorityForJob,
   lockCanvasForConvergence,
   priorityMatchesJob,
@@ -33,6 +33,7 @@ import {
   triggerHubFromHumanComment,
 } from "../../core.js";
 import { sql } from "../../db.js";
+import { asSqlExecutor } from "../../db-types.js";
 import { FINDING_DISPOSITIONS } from "../../finding-disposition.js";
 import { jobProvenance } from "../../import-provenance.js";
 import { readEvidenceManifestOrInflight, readNormalizedStreamPage, readSessionArtifact, SESSION_VIEW_MAX_BYTES } from "../../evidence.js";
@@ -259,16 +260,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         });
         canvasId = String(source.id);
         payload.goal_review = reviewRequest.data;
-      } else if (!consentActorId) {
-        canvasId = await ensureCanvasForTask({ projectId, title: body.title ?? `${body.type} 任务`, target: { type: body.type, ...payload } });
       }
-    } catch (error) {
-      if (error instanceof TaskSeedInputError) {
-        return reply.code(400).send({ error: error.message, error_code: "TASK_SEEDS_NOT_ALLOWED" });
-      }
-      throw error;
-    }
-    try {
       const { job, duplicated } = await createJob({
         projectId,
         canvasId,
@@ -290,7 +282,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
             }
           : {}),
         ...(consentActorId ? { ptyContinuationConsentActorId: consentActorId } : {}),
-      }, consentActorId ? { projectId, title: body.title ?? `${body.type} 任务`, target: { type: body.type, ...payload } } : undefined);
+      }, canvasId ? undefined : { projectId, title: body.title ?? `${body.type} 任务`, target: { type: body.type, ...payload } });
       if (duplicated) return reply.code(409).send({ error: "冲突的活动 Job 已存在" });
       return reply.code(201).send(job);
     } catch (error) {
@@ -298,7 +290,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         return reply.code(error.httpStatus).send(error.toResponseBody());
       }
       if (error instanceof PtyContinuationConsentError) return reply.code(409).send({ error: "创建期续做许可无法确认；任务未创建", error_code: error.message });
-      if (consentActorId && error instanceof TaskSeedInputError) return reply.code(400).send({ error: error.message, error_code: "TASK_SEEDS_NOT_ALLOWED" });
+      if (error instanceof TaskSeedInputError) return reply.code(400).send({ error: error.message, error_code: "TASK_SEEDS_NOT_ALLOWED" });
       if (reviewRequest && error instanceof ControlInputError) return reply.code(409).send({
         error: error.message, error_code: error.code, field: error.path ?? "payload.goal_review", details: error.details,
       });
@@ -480,29 +472,29 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       SELECT id, project_id, verify_status, disposition FROM findings WHERE id = ${id}`;
     if (!f) return reply.code(404).send({ error: "finding not found" });
     const authorName = req.actor?.name ?? "unknown";
-    const [row] = await sql`
-      INSERT INTO finding_comments ${sql({
-        finding_id: id,
-        body: body.body,
-        author_type: req.actor?.type ?? "user",
-        author_id: req.actor?.id ?? null,
-        author_name: authorName,
-      })}
-      RETURNING *`;
-    await sql`UPDATE findings SET updated_at = now() WHERE id = ${id}`;
-
-    let hub: { hub_queued: boolean; reason?: string; canvas_id?: string; hub_job_id?: string } | null =
-      null;
-    const isConfirmed =
-      f.verify_status === "confirmed" || f.disposition === "confirmed_vuln";
-    if (body.request_hub !== false && isConfirmed) {
-      hub = await triggerHubFromHumanComment({
+    const isConfirmed = f.verify_status === "confirmed" || f.disposition === "confirmed_vuln";
+    const { row, hub } = await sql.begin(async (tx) => {
+      // 先锁画布，再由评论外键锁定 Finding，与任务清理保持相同锁序。
+      const commentId = randomUUID();
+      const hub = body.request_hub && isConfirmed ? await triggerHubFromHumanComment(asSqlExecutor(tx), {
         findingId: id,
-        commentId: row.id as string,
+        commentId,
         commentBody: body.body,
         authorName,
-      });
-    }
+      }) : null;
+      const [row] = await tx`
+        INSERT INTO finding_comments ${tx({
+          id: commentId,
+          finding_id: id,
+          body: body.body,
+          author_type: req.actor?.type ?? "user",
+          author_id: req.actor?.id ?? null,
+          author_name: authorName,
+        })}
+        RETURNING *`;
+      await tx`UPDATE findings SET updated_at = now() WHERE id = ${id}`;
+      return { row, hub };
+    });
 
     await audit(req, {
       action: "finding.comment",

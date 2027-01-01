@@ -1376,7 +1376,7 @@ async function insertEdgeIfAbsent(tx: Tx, canvasId: string, fromId: string, toId
  * slice: the bounded context owns eligibility/trigger/round-budget SQL while
  * these adapters preserve the existing Scheduler lock and side-effect seams.
  */
-const hubOrchestrationApplication = createHubOrchestrationApplication(sql, {
+const hubOrchestrationApplication = createHubOrchestrationApplication({
   rulesForProject: async (tx, projectId) => rulesForProject(/* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as the target. */ tx as unknown as typeof sql, projectId),
   lockCanvasForConvergence,
   readCanvasConvergence: async (tx, canvasId) => readCanvasConvergence(/* SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql. */ tx as unknown as typeof sql, canvasId),
@@ -1822,8 +1822,8 @@ export async function triggerCompletionRecovery(
   return hubOrchestrationApplication.triggerCompletionRecovery(tx, job, state);
 }
 
-export async function triggerHubFromHumanComment(input: HubHumanCommentInput): Promise<HubHumanCommentResult> {
-  return hubOrchestrationApplication.triggerHubFromHumanComment(input);
+export async function triggerHubFromHumanComment(tx: Tx, input: HubHumanCommentInput): Promise<HubHumanCommentResult> {
+  return hubOrchestrationApplication.triggerHubFromHumanComment(tx, input);
 }
 
 /** 取消画布上非门控 severity 的 pending verify（drain-priority） */

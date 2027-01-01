@@ -105,17 +105,6 @@ test("normal createJob validates the frozen canvas policy before insertion", () 
   assert.equal(createJob.indexOf("assertFrozenRuntimeImageLocal"), -1);
 });
 
-test("resume-session Hub force-wake and retry map unresolvable snapshots to SNAPSHOT_STALE", () => {
-  const resume = projectTaskSource.slice(projectTaskSource.indexOf('app.post("/tasks/:canvasId/resume-session"'));
-  const wake = resume.slice(resume.indexOf("无可恢复 Job"));
-  assert.match(wake, /maybeTriggerHub/);
-  assert.match(wake, /isSnapshotUnresolvableError/);
-  assert.match(wake, /currentSnapshotUnresolvableBody/);
-  const retry = projectTaskSource.slice(projectTaskSource.indexOf('app.post("/tasks/:canvasId/retry"'));
-  assert.match(retry, /isSnapshotUnresolvableError/);
-  assert.match(retry, /currentSnapshotUnresolvableBody/);
-});
-
 test("retry validates the locked canvas policy before destructive reset and insertion", () => {
   const retry = projectTaskSource.slice(projectTaskSource.indexOf('app.post("/tasks/:canvasId/retry"'));
   const guard = retry.indexOf("freezeAgentSnapshotNetworkPolicy");
@@ -175,8 +164,6 @@ test("human task create resolves the hub snapshot before opening a canvas", () =
   const resolve = createTask.indexOf("resolveAgentSnapshotForJob");
   const createJob = createTask.indexOf("await createJob(");
   assert.ok(resolve >= 0 && createJob > resolve, "POST /tasks must resolve the snapshot before atomic task and Job creation");
-  assert.match(createTask.slice(resolve, createJob), /isSnapshotUnresolvableError/);
-  assert.match(createTask.slice(resolve, createJob), /currentSnapshotUnresolvableBody/);
   assert.equal(createTask.indexOf("assertFrozenRuntimeImageLocal"), -1);
 });
 
