@@ -55,6 +55,20 @@ function setControlValue(el: HTMLInputElement | HTMLTextAreaElement, value: stri
   el.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
+test("#2120 缺失人工统计时保留正文，不伪造零值", async () => {
+  const { KnowledgeVersionContent } = await import("../components/knowledge/KnowledgeVersionContent");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const view = (human_access: KnowledgeVersionDetail["human_access"]) => renderToStaticMarkup(
+    createElement(KnowledgeVersionContent, { value: {
+      id: "v1", version: 1, candidate: { kind: "memory", content: "可读正文" }, human_access,
+    } as KnowledgeVersionDetail }),
+  );
+  assert.match(view(null), /可读正文/);
+  assert.match(view(null), /人工访问统计暂不可用/);
+  assert.doesNotMatch(view(null), /搜索命中 0|正文返回 0/);
+  assert.match(view({ search_hits: 0, reads: 1 }), /搜索命中 0 次 · 正文返回 1 次/);
+});
+
 test("#1609 UndoBar handles slow undo, failed undo with retry, manual close, swipe dismiss, and timeout without hiding persistent restore", async () => {
   const env = installDom();
   const { createRoot } = await import("react-dom/client");
