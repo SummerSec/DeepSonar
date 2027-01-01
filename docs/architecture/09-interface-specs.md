@@ -1,9 +1,9 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-31
+> 同步日期：2027-01-01
 
-完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
+管理接口的路由和字段见 [`openapi.ts`](../../apps/scheduler/src/openapi.ts)，Job Control API 的动态 OpenAPI 见 [`operations.ts`](../../apps/scheduler/src/domains/platform-api/operations.ts)。路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
 ## Management API
 
@@ -540,6 +540,7 @@ Control `graph_query` 支持分页只读 `plan_gap`，`submit_hub_decision` / `r
 | 操作/状态 | operation 不存在、不在 allowlist、Job 非运行态、状态冲突 | 读取当前 capability/Job 状态；权限与错误状态 fail closed |
 | 输入/引用 | 未知字段、坏 UUID、不可见节点/Finding、超字节/计数 | `model_correctable` 时按反馈重读有界状态并用新 key 修正 |
 | 速率/瞬态 | 429、Provider/Handler 暂不可用、Gateway stream 截断 | 仅按反馈延迟与预算重试同语义，不重放未知效果 |
+| 事务回滚（#2066） | Control API 返回 `503 DATABASE_CONFLICT_EXHAUSTED`（`transient_retryable`、`retryable: true`） | 本次事务已整体回滚，未产生外部副作用。稍后用原 `Idempotency-Key`、相同请求内容和提案版本重试。平台不缓存该错误，也不计入处理器连续失败次数。 |
 | 外部效果 | effect 已发出但结果不明、清理回执缺失 | `unknown_external_effect`，保留 effect id 转对账或人工 |
 | 永久失败 | 工具未准入、快照/权限不匹配、禁止的控制文件 | `permanent_failure`，停止自动重试并转失败/人工处理 |
 

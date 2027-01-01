@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { ControlInputError } from '../../control-input.js';
+import { findDatabaseConflictExhaustedError } from '../../db-conflict-retry.js';
 import { sql } from '../../db.js';
 import { warnSwallowedError } from '../../safe-error-log.js';
 import { completionInputDigest } from '../event-ingestion/completion-receipt.js';
 import { readControlReceiptByKey, planSettlementDigest } from '../event-ingestion/control-receipt.js';
-import { controlRuntimeRejection } from './repair.js';
+import { controlDatabaseConflict, controlRuntimeRejection } from './repair.js';
 import { logPlatformHandlerFailure } from './handler-failure-log.js';
 import { consumeEventRateLimit, EventRateLimitError } from '../event-ingestion/rate-limit.js';
 import { invokeRuntimeHandler, PlatformRuntimeHandlerError, type PlatformRuntimeHandlerContext } from './registry.js';
@@ -71,6 +72,8 @@ export async function invokeDurablePlanDecision(input: {
     try {
       await invokeRuntimeHandler({...context,planPhase:'validate',planAttemptId:String(attempt.id)});
     } catch (error) {
+      const conflict = findDatabaseConflictExhaustedError(error);
+      if (conflict) return controlDatabaseConflict(conflict, context);
       if (error instanceof PlatformRuntimeHandlerError && error.code !== 'HANDLER_FAILED') {
         throw error;
       }
@@ -182,10 +185,9 @@ export async function invokeDurablePlanDecision(input: {
       };
     }
     if(error instanceof EventRateLimitError) return {statusCode:429,body:{...controlRuntimeRejection({operation,code:error.code,message:error.message,retryable:true,statusCode:429,details:{...error.metadata},idempotencyKey:key})}};
-    if (error instanceof PlatformRuntimeHandlerError && error.code !== 'HANDLER_FAILED') {
-      throw error;
-    }
-    if (!abortConfirmed) {
+    const conflict = findDatabaseConflictExhaustedError(error);
+    if (!conflict) {
+      if (error instanceof PlatformRuntimeHandlerError && error.code !== 'HANDLER_FAILED') throw error;
       logPlatformHandlerFailure({
         jobId: principal.jobId,
         attemptId: preparedAttempt ?? null,
@@ -193,8 +195,10 @@ export async function invokeDurablePlanDecision(input: {
         eventId: key,
         idempotencyKey: key,
         error,
-        phase: 'plan_prepare_abort_unconfirmed',
+        phase: abortConfirmed ? 'plan_prepare_aborted' : 'plan_prepare_abort_unconfirmed',
       });
+    }
+    if (!abortConfirmed) {
       return {
         statusCode: 503,
         body: {
@@ -205,15 +209,7 @@ export async function invokeDurablePlanDecision(input: {
         },
       };
     }
-    logPlatformHandlerFailure({
-      jobId: principal.jobId,
-      attemptId: preparedAttempt ?? null,
-      operation,
-      eventId: key,
-      idempotencyKey: key,
-      error,
-      phase: 'plan_prepare_aborted',
-    });
+    if (conflict) return controlDatabaseConflict(conflict, context);
     return {
       statusCode: 503,
       body: {

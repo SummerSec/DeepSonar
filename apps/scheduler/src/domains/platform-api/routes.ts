@@ -4,6 +4,7 @@ import { readCompletionRecoveryProjection } from "../job-attempt/recovery.js";
 import { readControlReceiptByKey, controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { insertAuditLog } from "../../audit.js";
 import { sql } from "../../db.js";
+import { findDatabaseConflictExhaustedError } from "../../db-conflict-retry.js";
 import { invokeDurableCompletion } from "./completion.js";
 import { readCompletionExecutionState } from "./completion-state.js";
 import { readCompletionReceipt } from "../event-ingestion/completion-receipt.js";
@@ -37,7 +38,7 @@ import {
   type PlatformHandlerFailureAuditDetail,
 } from "./handler-failure-log.js";
 import { controlInputCodeForOperation } from "../../control-input.js";
-import { controlPlatformFailure, controlRuntimeRejection, controlSchemaRejection, withScopedReferenceRefresh } from "./repair.js";
+import { controlDatabaseConflict, controlPlatformFailure, controlRuntimeRejection, controlSchemaRejection, withScopedReferenceRefresh } from "./repair.js";
 import {
   attachAgentResponseNote,
   buildAgentOperationNote,
@@ -252,6 +253,14 @@ function inputHash(value: unknown): string {
 
 export const canonicalPlatformInputHash = inputHash;
 
+// 并发调用先预留键；只释放本次预留，不能删掉同键重试的新请求。
+async function trackInvocation(cacheKey: string, stored: StoredInvocation): Promise<StoredInvocationResult> {
+  idempotencyCache.set(cacheKey, stored);
+  const result = await stored.result;
+  if (!result.cacheable && idempotencyCache.get(cacheKey) === stored) idempotencyCache.delete(cacheKey);
+  return result;
+}
+
 async function executeInvocation(
   principal: CapabilityPrincipal,
   jobId: string,
@@ -308,6 +317,8 @@ async function executeInvocation(
     resetConsecutiveHandlerFailure(jobId, operationId);
     return { statusCode: 200, body: result === undefined ? null : result, cacheable: true };
   } catch (error) {
+    const conflict = findDatabaseConflictExhaustedError(error);
+    if (conflict) return { ...controlDatabaseConflict(conflict, context), cacheable: false };
     if (error instanceof PlatformRuntimeHandlerError) {
       if (error.code === "HANDLER_NOT_REGISTERED" || error.code === "OPERATION_HANDLER_NOT_REGISTERED") {
         return {
@@ -468,8 +479,9 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     || !parsed.input || typeof parsed.input !== "object" || !("revision" in parsed.input))) {
     return sendInputError(409,"IDEMPOTENCY_KEY_CONFLICT","Key belongs to a committed Plan revision");
   }
+  const cacheKey = idempotencyCacheKey(jobId, key);
   if (definition.operationId === "mark_job_done") {
-    const existing = idempotencyCache.get(idempotencyCacheKey(jobId, key));
+    const existing = idempotencyCache.get(cacheKey);
     if (existing && existing.operationId !== "mark_job_done") return sendInputError(409, "IDEMPOTENCY_KEY_CONFLICT", "Idempotency-Key belongs to another operation");
     const revision = headerValue(req, "x-deepsonar-proposal-revision");
     if (!revision || !/^(0|[1-9][0-9]{0,3})$/.test(revision)) {
@@ -479,10 +491,10 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     if (parsed.error && !parsed.error.body) return sendInputError(parsed.error.statusCode, parsed.error.errorCode, parsed.error.message);
     const invocation = invokeDurableCompletion({ principal, key, revision: Number(revision), payload: parsed.input,
       ...(parsed.error ? { schemaFailure: { statusCode: parsed.error.statusCode, body: parsed.error.body as Record<string, unknown> } } : {}) });
-    // Reserve synchronously before yielding, so concurrent process-local mutations cannot reuse this key.
-    idempotencyCache.set(idempotencyCacheKey(jobId, key), { operationId: "mark_job_done", inputHash: inputHash(parsed.input),
-      result: invocation.then(result => ({ ...result, cacheable: true })) });
-    const result = await invocation;
+    const result = await trackInvocation(cacheKey, {
+      operationId: "mark_job_done", inputHash: inputHash(parsed.input),
+      result: invocation.then(result => ({ ...result, cacheable: result.body.error_code !== "DATABASE_CONFLICT_EXHAUSTED" })),
+    });
     return auditAndSend(result.statusCode, withOperationNote("mark_job_done", result.statusCode, result.body, principal));
   }
   const owned = await readControlReceiptByKey(sql, jobId, key);
@@ -507,7 +519,7 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
 
   if (definition.operationId === "submit_plan" && parsed.input && typeof parsed.input === "object" && "revision" in parsed.input) {
     if (parsed.eventId !== key) return sendInputError(400,"PLAN_EVENT_ID_CONFLICT","Plan event id must equal Idempotency-Key");
-    const previous = idempotencyCache.get(idempotencyCacheKey(jobId,key));
+    const previous = idempotencyCache.get(cacheKey);
     if (previous && (previous.operationId !== definition.operationId || previous.inputHash !== inputHash(parsed.input))) {
       return sendInputError(409,"IDEMPOTENCY_KEY_CONFLICT","Key belongs to another input or operation");
     }
@@ -535,7 +547,6 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     const result = await executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
     return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input), result.auditFailure);
   }
-  const cacheKey = idempotencyCacheKey(jobId, key);
   const requestHash = inputHash(parsed.input);
   const previous = idempotencyCache.get(cacheKey);
   if (previous) {
@@ -548,11 +559,10 @@ async function invokeOperation(req: CapabilityRequest, reply: FastifyReply, prin
     const result = await previous.result;
     return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input), result.auditFailure);
   }
-  const resultPromise = executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key);
-  const stored: StoredInvocation = { operationId: definition.operationId, inputHash: requestHash, result: resultPromise };
-  idempotencyCache.set(cacheKey, stored);
-  const result = await resultPromise;
-  if (!result.cacheable && idempotencyCache.get(cacheKey) === stored) idempotencyCache.delete(cacheKey);
+  const result = await trackInvocation(cacheKey, {
+    operationId: definition.operationId, inputHash: requestHash,
+    result: executeInvocation(principal, jobId, definition.operationId, parsed.input, parsed.eventId, key),
+  });
   return auditAndSend(result.statusCode, withOperationNote(definition.operationId, result.statusCode, result.body, principal, parsed.input), result.auditFailure);
 }
 

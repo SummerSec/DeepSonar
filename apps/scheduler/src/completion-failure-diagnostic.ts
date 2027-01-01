@@ -2,6 +2,7 @@ import { z } from "zod";
 import { projectCompletionRecovery } from "@deepsonar/shared-types";
 import type { RealAgentResult } from "@deepsonar/runtime-sandbox";
 import { sql } from "./db.js";
+import { findDatabaseConflictExhaustedError } from "./db-conflict-retry.js";
 import type { JobEvidenceWriter } from "./evidence.js";
 import { PlatformRuntimeHandlerError, type PlatformRuntimeHandlerContext } from "./domains/platform-api/registry.js";
 import { completionDoneEventId, completionInputDigest, completionReceiptId } from "./domains/event-ingestion/completion-receipt.js";
@@ -390,12 +391,13 @@ export function createCompletionFailureDiagnostics(input: {
             && (error.code === "HANDLER_NOT_REGISTERED" || error.code === "OPERATION_HANDLER_NOT_REGISTERED");
           const isOperationRejected = error instanceof PlatformRuntimeHandlerError
             && error.code === "OPERATION_REJECTED";
-          const isHandlerFailed = !isOperationRejected && !isUnavailable;
-          const resolvedCode = isOperationRejected
+          const conflict = findDatabaseConflictExhaustedError(error);
+          const isHandlerFailed = !conflict && !isOperationRejected && !isUnavailable;
+          const resolvedCode = conflict?.code ?? (isOperationRejected
             ? code(error.rejection?.errorCode ?? error.code)
             : isUnavailable
               ? "HANDLER_UNAVAILABLE"
-              : "HANDLER_FAILED";
+              : "HANDLER_FAILED");
           const nextRejection: RecordedHostRejection = {
             operation,
             code: resolvedCode,
