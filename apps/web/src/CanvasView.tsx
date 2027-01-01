@@ -1,3 +1,4 @@
+import { useStreamScope } from "./use-stream-scope";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
@@ -61,7 +62,11 @@ export { CANVAS_BROADCAST_POLL_MS, CANVAS_DELTA_POLL_MS, CANVAS_MESSAGE_POLL_MS 
 /** ELK 已迁入单例 Web Worker，避免主线程卡顿，支持更高节点阈值后才回退动态列布局。 */
 export const ELK_NODE_THRESHOLD = 600;
 
-export function CanvasView({
+export function CanvasView(props: Parameters<typeof ScopedCanvasView>[0]) {
+  return <ScopedCanvasView key={useStreamScope()} {...props} />;
+}
+
+function ScopedCanvasView({
   canvasId,
   active = true,
   onData,

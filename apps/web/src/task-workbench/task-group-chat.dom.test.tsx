@@ -1672,8 +1672,8 @@ test("#2080 身份切换后父层仍传旧提示和消息，在途、拒绝与�
     jobStreamPage: async () => ++calls === 2 ? pending.promise : { items: [], live: true },
     createWsTicket: async () => ({ ticket: "test" }),
   });
-  const show = (label: string) => act(async () => root.render(createElement(LiveStream, {
-    jobId: "j", active: true, dispatchedPrompt: label + "提示", humanMessages: [streamTestMessage(label + "消息")],
+  const show = (label: string, owner = "initial") => act(async () => root.render(createElement(LiveStream, {
+    key: owner, jobId: "j", active: true, dispatchedPrompt: label + "提示", humanMessages: [streamTestMessage(label + "消息")],
   })));
   const snapshot = () => act(async () => FakeWebSocket.instances.at(-1)!.emitMessage({ items: [], live: true }));
   await show("旧");
@@ -1690,10 +1690,50 @@ test("#2080 身份切换后父层仍传旧提示和消息，在途、拒绝与�
   await show("旧");
   await act(async () => FakeWebSocket.instances.at(-1)!.emitOpen());
   assert.doesNotMatch(container.textContent ?? "", /旧提示|旧消息/);
-  await show("新");
+  // 新流先到，旧父级还没有完成读取。流权限不能代替人工消息权限。
+  await snapshot();
+  await show("旧");
+  assert.doesNotMatch(container.textContent ?? "", /旧提示|旧消息/);
+  // 实际数据所有者 CanvasView / JobDetailPanel / TaskGroupChat 都按身份重新挂载。
+  await show("新", "new-owner");
   await snapshot();
   assert.match(container.textContent ?? "", /新提示/);
   assert.match(container.textContent ?? "", /新消息/);
   assert.doesNotMatch(container.textContent ?? "", /旧提示|旧消息/);
+  setLocalToken("");
+});
+
+test("#2080 不可见的归档不展示父层提示和消息", async (t) => {
+  const { root, container, LiveStream } = await setupDom(t);
+  Object.assign(api, { jobStreamPage: async () => ({ items: [], live: false, visibility: "unavailable" }) });
+  await act(async () => root.render(createElement(LiveStream, {
+    jobId: "j", active: true, dispatchedPrompt: "模拟提示", humanMessages: [streamTestMessage("模拟消息")],
+  })));
+  assert.equal(FakeWebSocket.instances.length, 0);
+  assert.doesNotMatch(container.textContent ?? "", /模拟提示|模拟消息/);
+});
+
+test("#2080 同一画布换身份时群聊重新读取人工消息，新读取完成前不复用旧消息", async (t) => {
+  const { root, container, TaskGroupChat } = await setupDom(t);
+  const { setLocalToken } = await import("../auth-session");
+  const pending = deferred<{ items: CanvasHumanMessage[]; limit: number }>();
+  let calls = 0;
+  Object.assign(api, {
+    canvasMessages: async () => ++calls === 1 ? { items: [streamTestMessage("旧群聊内容")], limit: 200 } : pending.promise,
+    canvasBroadcasts: async () => ({ items: [], limit: 500 }),
+  });
+  const render = () => act(async () => root.render(createElement(TaskGroupChat, {
+    canvasId: "c", projectId: "p", jobs: [makeJob({ id: "j" })], nodes: [makeNode({ id: "n", job_id: "j" })],
+    onOpenJob: () => {},
+  })));
+  await render();
+  assert.match(container.textContent ?? "", /旧群聊内容/);
+  setLocalToken("合成新身份");
+  await render();
+  assert.equal(calls, 2);
+  assert.doesNotMatch(container.textContent ?? "", /旧群聊内容/);
+  await act(async () => pending.resolve({ items: [streamTestMessage("新群聊内容")], limit: 200 }));
+  assert.match(container.textContent ?? "", /新群聊内容/);
+  assert.doesNotMatch(container.textContent ?? "", /旧群聊内容/);
   setLocalToken("");
 });

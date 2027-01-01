@@ -1,9 +1,8 @@
 import { Funnel, TextAlignLeft, X } from "@phosphor-icons/react";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type CanvasHumanMessage, type StreamPage } from "./api";
-import { getAuthGeneration, reverifyActiveUserSession } from "./auth-session";
-import { useOptionalAuth } from "./auth";
-import { humanInterventionUiPrefUserKey } from "./human-messages";
+import { reverifyActiveUserSession } from "./auth-session";
+import { useStreamScope } from "./use-stream-scope";
 import { SlidingTabPill, ThinkingPill } from "./components/interactions/ActionPrimitives";
 import {
   classifyWsTicketFailure,
@@ -370,9 +369,19 @@ type LiveStreamProps = {
 };
 
 export function LiveStream(props: LiveStreamProps) {
-  const userKey = humanInterventionUiPrefUserKey(useOptionalAuth()?.me);
-  const key = JSON.stringify([props.jobId, userKey, getAuthGeneration()]);
-  return props.active ? <StreamSession key={key} {...props} /> : null;
+  const scope = useStreamScope();
+  // 只有读取父层数据的组件也完成换代，才能接收其提示词和消息。
+  const [parentScope] = useState(scope);
+  const sameOwner = parentScope === scope;
+  return props.active ? (
+    <StreamSession
+      key={JSON.stringify([props.jobId, scope])}
+      {...props}
+      dispatchedPrompt={sameOwner ? props.dispatchedPrompt : null}
+      humanMessages={sameOwner ? props.humanMessages : undefined}
+      composer={sameOwner ? props.composer : undefined}
+    />
+  ) : null;
 }
 
 function StreamSession({
@@ -461,7 +470,7 @@ function StreamSession({
         const last = await api.jobStreamPage(jobId, { after: cursor, limit: 50 });
         if (!alive) return;
         appendPage(last);
-        setStreamVerified(true);
+        setStreamVerified(last.visibility !== "unavailable");
         lastNotice = describeProcessStreamPage(last);
         if (!last.has_more || !last.next_cursor || last.next_cursor === previousCursor) break;
       }
@@ -482,13 +491,13 @@ function StreamSession({
         });
         if (!alive) return;
         appendPage(backfill);
-        if (backfill.live === false) setStreamVerified(true);
         // Non-owner / missing local evidence: do not open WS just to receive 4415.
         if (backfill.visibility === "unavailable") {
           setConnected(false);
           setStatus(describeProcessStreamPage(backfill) ?? "本副本看不到已确认的过程证据");
           return;
         }
+        if (backfill.live === false) setStreamVerified(true);
         setStatus("正在申请实时流凭证…");
         const ticket = await api.createWsTicket(jobId);
         if (!alive) return;
@@ -543,7 +552,7 @@ function StreamSession({
           try {
             const payload = JSON.parse(String(ev.data)) as StreamPage | StreamItem;
             if (Array.isArray((payload as StreamPage).items)) {
-              setStreamVerified(true);
+              setStreamVerified((payload as StreamPage).visibility !== "unavailable");
               appendPage(payload as StreamPage);
               return;
             }

@@ -4,9 +4,7 @@ import { api, type CanvasBroadcastItem, type CanvasHumanMessage, type CanvasNode
 import { factHumanActions } from "./fact-verification";
 import { broadcastStatusLabel, BROADCAST_STATUS_COLOR } from "./canvas-broadcasts";
 import { LiveStream } from "./LiveStream";
-import { getAuthGeneration } from "./auth-session";
-import { useOptionalAuth } from "./auth";
-import { humanInterventionUiPrefUserKey } from "./human-messages";
+import { useStreamScope } from "./use-stream-scope";
 import { InlineJobMessageComposer } from "./components/InlineJobMessageComposer";
 import { KnowledgeCloseoutDetails } from "./KnowledgeCloseoutDetails";
 import { useConfirmDialog } from "./components/ConfirmDialog";
@@ -61,9 +59,10 @@ type SidebarProps = {
 };
 
 export function Sidebar(props: SidebarProps) {
-  const userKey = humanInterventionUiPrefUserKey(useOptionalAuth()?.me);
-  const key = JSON.stringify([props.canvasId, props.node.id, props.node.job_id, userKey, getAuthGeneration()]);
-  return <NodeSidebar key={key} {...props} />;
+  const scope = useStreamScope();
+  const [parentScope] = useState(scope);
+  const key = JSON.stringify([props.canvasId, props.node.id, props.node.job_id, scope]);
+  return <NodeSidebar key={key} {...props} messages={scope === parentScope ? props.messages : undefined} />;
 }
 
 function NodeSidebar({
@@ -237,7 +236,7 @@ function NodeSidebar({
           <button
             key={t.key}
             onClick={() => { setTab(t.key); if (t.key === "stream") setStreamOpened(true); }}
-            className={`shrink-0 rounded-full px-3 py-1.5 text-[11px] transition-colors ${
+            className={`shrink-0 rounded-full px-3 py-1.5 text-[11px] motion-safe:transition-colors ${
               tab === t.key
                 ? "bg-white/[.08] text-zinc-100"
                 : "text-zinc-600 hover:bg-white/[.04] hover:text-zinc-300"
