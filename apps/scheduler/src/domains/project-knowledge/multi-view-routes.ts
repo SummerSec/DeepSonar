@@ -1,3 +1,4 @@
+import { recordHumanSearch } from "./human-access.js";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { actorHasScope } from "../../auth.js";
@@ -159,6 +160,7 @@ export function registerKnowledgeMultiViewRoutes(
       );
 
       const items = page.map((row) => hydratedById.get(String(row.id)) ?? row);
+      await recordHumanSearch(db, req.actor, input.query, page);
       return { items, next_offset: rows.length > input.limit ? input.offset + input.limit : null };
     } catch (error) {
       return errorReply(reply, error);
@@ -242,7 +244,8 @@ export function registerKnowledgeMultiViewRoutes(
       const items = [];
       let skip = input.query ? input.offset : 0;
       let missingTitle = false;
-      for await (const batch of rows.cursor(8)) {
+      let more = false;
+      batches: for await (const batch of rows.cursor(8)) {
         const candidates = new Map<string, Promise<unknown>>();
         const page = await Promise.all(batch.map(async (row) => {
           const hash = String(row.pinned_content_sha256);
@@ -287,10 +290,12 @@ export function registerKnowledgeMultiViewRoutes(
             skip -= 1;
             continue;
           }
-          if (items.length === input.limit) return { items, next_offset: input.offset + input.limit };
+          if (items.length === input.limit) { more = true; break batches; }
           items.push(item);
         }
       }
+      await recordHumanSearch(db, req.actor, input.query, items);
+      if (more) return { items, next_offset: input.offset + input.limit };
       // 仅首次搜索确无命中时，说明已授权记录中有标题未能核对，不暴露数量或标识。
       if (input.query && !input.offset && !items.length && missingTitle) {
         return { items, next_offset: null, search_incomplete: true };

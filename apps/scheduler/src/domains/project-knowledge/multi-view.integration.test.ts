@@ -96,6 +96,31 @@ test("#1609 P2-8 global GET /knowledge enforces project scope, archived exclusio
       assert.equal(res.statusCode, 200);
       assert.deepEqual(res.json().items.map((row: { id: string }) => row.id), [itemA.itemId]);
 
+      // #2120 Search impressions and exact version reads never vote or change idle eligibility.
+      const path = `/projects/${projectA.projectId}/knowledge`;
+      const versionPath = `${path}/${itemA.itemId}/versions/${itemA.versionId}`;
+      const baseline = (await app.inject({ method: "GET", url: path })).json().items[0];
+      assert.deepEqual((await app.inject({ method: "GET", url: versionPath })).json().human_access, { search_hits: 0, reads: 0 });
+      actor = { ...actor, type: "user", projectId: projectA.projectId };
+      for (const url of ["/knowledge?query=auth-rule", path + "?query=auth-rule", path + "?query=no-match", path]) {
+        const response = await app.inject({ method: "GET", url });
+        assert.equal(response.statusCode, 200, response.body);
+      }
+      const denied = await app.inject({ method: "GET",
+        url: `/projects/${projectB.projectId}/knowledge/${itemB.itemId}/versions/${itemB.versionId}` });
+      assert.equal(denied.statusCode, 403);
+      const read = await app.inject({ method: "GET", url: versionPath });
+      assert.equal(read.statusCode, 200, read.body);
+      assert.deepEqual(read.json().human_access, { search_hits: 2, reads: 1 });
+      await Promise.all([1, 2].map(() => app.inject({ method: "GET", url: versionPath })));
+      const [daily] = await db`SELECT count(*)::int AS n, sum(reads)::int AS reads FROM project_knowledge_human_access`;
+      assert.deepEqual([daily.n, daily.reads], [1, 3]);
+      const current = (await app.inject({ method: "GET", url: path })).json().items[0];
+      assert.deepEqual(current.usage, baseline.usage);
+      assert.deepEqual(current.eligibility, baseline.eligibility);
+      assert.equal((await db`SELECT * FROM project_knowledge_search_hits`).length, 0);
+      assert.equal((await db`SELECT * FROM project_knowledge_usages`).length, 0);
+
       // 项目级 token：分页前先按项目过滤（即便 projectB 更新更晚，limit=1 也必须返回 projectA 自己的条目）。
       actor = {
         type: "api_token",
@@ -469,6 +494,20 @@ test("#1609 P2-8 task GET /canvases/:id/knowledge keeps pinned historical versio
         assert.equal(response.statusCode, 200, response.body);
         return response.json<{ items: Record<string, unknown>[]; next_offset: number | null }>();
       };
+
+      await t.test("#2120 任务搜索仅记录返回页中的固定版本", async () => {
+        const token = actor;
+        actor = { ...actor, type: "user" };
+        try {
+          const first = await list("task-", 1);
+          assert.equal(first.next_offset, 1);
+          const hits = await db`SELECT version_id,search_hits::int AS n FROM project_knowledge_human_access`;
+          assert.equal(hits.length, 1);
+          assert.equal(hits[0].version_id, first.items[0].pinned_version_id);
+          assert.equal(hits[0].n, 1);
+          assert.notEqual(hits[0].version_id, revised.version_ref);
+        } finally { actor = token; }
+      });
 
       await t.test("#2053 先匹配固定标题、可见当前标题和逻辑键，再按命中记录分页", async () => {
         for (const query of ["初始任务", "修订后的 V2", "TASK-CREATED"]) {
