@@ -114,9 +114,10 @@ test("FindingsPage survives slow filter/page changes and ignores superseded resp
     await act(async () => env.root.render(<Profiler id="findings" onRender={env.onRender}><RouterProvider router={router} /></Profiler>));
     assert.equal(env.requests.length, 1);
     const first = page("initial", "page-two");
-    first.items[0]!.tags_json = ["known_issue", "sample", "TODO(crbug.com/123456)"];
+    first.items[0]!.tags_json = ["known_issue", "TODO(普通维护备注)", "TODO(crbug.com/123456)"];
     await act(async () => env.requests[0].pending.resolve(first));
-    assert.match(env.container.textContent ?? "", /已知问题 · TODO\(crbug.com\/123456\)/);
+    assert.match(env.container.textContent ?? "", /已标记为已知问题 · crbug\.com\/123456/);
+    assert.doesNotMatch(env.container.textContent ?? "", /普通维护备注/);
     const checkbox = env.container.querySelector<HTMLInputElement>('input[aria-label="选择 initial"]')!;
     await act(async () => checkbox.click());
     assert.equal(checkbox.checked, true);
