@@ -411,7 +411,8 @@ test("#1633 启动中 Hub 从 provisioning 平滑过渡到实时流连接且不�
   });
   const liveText = container.textContent ?? "";
   assert.match(liveText, /live/);
-  assert.match(liveText, /Pi 对话实时同步中/);
+  assert.match(liveText, /对话实时同步中/);
+  assert.doesNotMatch(liveText, /Pi 对话/);
   assert.match(liveText, /Hub 已连接并开始分析/);
   assert.doesNotMatch(liveText, /Job 已结束|会话已结束/);
 });
@@ -1520,4 +1521,59 @@ test("#2103 群聊 Fact 里程碑卡片经 buildGroupChatTimeline 投影使用 V
   assert.equal(chipText(cards[2]), "人工已确认");
   assert.equal(chipText(cards[3]), "已记录 · 未经人工确认");
   assert.equal(chipText(cards[4]), "验证中");
+});
+
+test("#2080 侧栏切换页签保留连接和内容，切换运行隔离旧帧，4403 结束重连", async (t) => {
+  const { root, container } = await setupDom(t);
+  const { ConfirmDialogProvider } = await import("../components/ConfirmDialog");
+  const { Sidebar } = await import("../Sidebar");
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let tickets = 0;
+  const pages: Array<string | null> = [];
+  Object.assign(api, {
+    job: async (id: string) => ({ job: makeJob({ id }), events: [] }),
+    jobStreamPage: async (_id: string, { after }: { after: string | null }) => {
+      pages.push(after);
+      return { items: [], live: true, has_more: false, visibility: "available" };
+    },
+    createWsTicket: async () => ({ ticket: `test-${++tickets}` }),
+  });
+  const show = (id: string) => act(async () => {
+    root.render(createElement(ConfirmDialogProvider, null, createElement(Sidebar, {
+      node: makeNode({ id: "node-" + id, job_id: id }),
+      canvasId: "canvas-1", onClose: () => {},
+    })));
+  });
+  const click = async (label: string) => {
+    const button = [...container.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+    assert.ok(button, label);
+    await act(async () => { button.click(); });
+  };
+  const emit = (ws: FakeWebSocket, seq: number, delta: string) => ws.emitMessage({
+    type: "text.delta", attempt_id: "a", at: 1760000000000, seq, delta, cursor: `pos-${seq}`,
+  });
+  await show("one");
+  const first = FakeWebSocket.instances[0]!;
+  await act(async () => { first.emitOpen(); emit(first, 1, "第一条"); });
+  await click("概览");
+  assert.equal(first.closed, false);
+  await act(async () => { emit(first, 2, "第二条"); });
+  await click("事件");
+  await click("实时流");
+  assert.equal(tickets, 1);
+  assert.deepEqual(pages, [null]);
+  assert.match(container.textContent ?? "", /第一条.*第二条/s);
+  await act(async () => { first.onclose?.({ code: 1006 }); t.mock.timers.tick(800); });
+  assert.deepEqual(pages, [null, "pos-2"]);
+  const second = FakeWebSocket.instances[1]!;
+  await show("two");
+  assert.equal(second.closed, true);
+  const current = FakeWebSocket.instances[2]!;
+  await act(async () => { second.emitMessage({ type: "text.delta", seq: 6, at: 1760000000000, delta: "旧帧" }); });
+  assert.doesNotMatch(container.textContent ?? "", /第一条|第二条|旧帧/);
+  await act(async () => { current.emitOpen(); emit(current, 1, "已收内容"); current.onclose?.({ code: 4403 }); });
+  await act(async () => { t.mock.timers.tick(15000); });
+  assert.equal(tickets, 3);
+  assert.match(container.textContent ?? "", /无权查看实时流/);
+  assert.doesNotMatch(container.textContent ?? "", /正在重连|重连中|正在同步|已收内容/);
 });

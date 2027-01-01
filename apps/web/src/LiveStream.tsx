@@ -344,7 +344,7 @@ export function StreamView({
               : activeRunningTool
                 ? `正在执行工具：${activeRunningTool.action || activeRunningTool.name}`
                 : connected
-                  ? "Pi 对话实时同步中"
+                  ? "对话实时同步中"
                   : pendingStatusLabel || "连接重连中…"}
           </span>
           {modelLabel && <span className="shrink-0 opacity-75">{modelLabel}</span>}
@@ -384,6 +384,7 @@ export function LiveStream({
   canvasPausedRef.current = canvasPaused;
 
   const [blocks, setBlocks] = useState<StreamBlock[]>([]);
+  const [deniedJob, setDeniedJob] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
   const [runEnded, setRunEnded] = useState(false);
   const [hasMore, setHasMore] = useState(false);
@@ -404,6 +405,7 @@ export function LiveStream({
     let retry = 0;
     let cursor: string | null = null;
     const seen = new Set<string>();
+    setDeniedJob(null);
     setBlocks([]);
     setConnected(false);
     setRunEnded(false);
@@ -467,6 +469,7 @@ export function LiveStream({
         if (cursor) query.set("after", cursor);
         ws = new WebSocket(`${proto}://${location.host}/api/ws?${query.toString()}`);
         ws.onopen = () => {
+          if (!alive) return;
           retry = 0;
           setConnected(true);
           setStatus("实时流已连接");
@@ -481,6 +484,12 @@ export function LiveStream({
             setStatus("实时流鉴权失败，请重新登录");
             void reverifyActiveUserSession();
           }
+          else if (event.code === 4403) {
+            setDeniedJob(jobId);
+            setBlocks([]);
+            setHasMore(false);
+            setStatus("当前账号无权查看实时流");
+          }
           else if (event.code === 4404) setStatus("Job 不存在，无法读取实时流");
           else if (event.code === 4415) setStatus("本副本看不到已确认的过程证据（未共享 BLOB_DIR，或 Job 在其他 Scheduler）");
           else if (event.code === 1013) setStatus("实时流背压，正在通过 HTTP 补齐…");
@@ -494,13 +503,14 @@ export function LiveStream({
             });
             return;
           }
-          if (terminal) return;
+          if (terminal) { alive = false; return; }
           retryTimer = window.setTimeout(connect, Math.min(5000, 500 * 2 ** retry++));
         };
         ws.onerror = () => {
           if (alive) setStatus("实时流连接错误，正在重连…");
         };
         ws.onmessage = (ev) => {
+          if (!alive) return;
           try {
             const payload = JSON.parse(String(ev.data)) as StreamPage | StreamItem;
             if (Array.isArray((payload as StreamPage).items)) {
@@ -542,6 +552,7 @@ export function LiveStream({
 
   if (!active) return null;
 
+  const denied = deniedJob === jobId && !waitingForStart;
   const showStatusNotice = status !== "实时流已连接";
   return <div className="flex h-full min-h-0 flex-col">
     {showStatusNotice && (
@@ -557,17 +568,17 @@ export function LiveStream({
     <div className="min-h-0 flex-1">
       <StreamView
         blocks={blocks}
-        live
+        live={!denied}
         connected={connected}
         runEnded={runEnded}
         hasMore={hasMore}
         agentLabel={agentLabel}
         modelLabel={modelLabel}
-        dispatchedPrompt={dispatchedPrompt}
-        humanMessages={humanMessages}
+        dispatchedPrompt={denied ? null : dispatchedPrompt}
+        humanMessages={denied ? [] : humanMessages}
         composer={composer}
         pendingStatusLabel={waitingForStart ? startingNotice : null}
-        emptyHint={startingNotice ?? "等待 agent 事件…（实时流与归档会自动补齐）"}
+        emptyHint={denied ? "" : startingNotice ?? "等待 agent 事件…（实时流与归档会自动补齐）"}
       />
     </div>
   </div>;

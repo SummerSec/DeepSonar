@@ -46,16 +46,7 @@ const TABS: { key: Tab; label: string }[] = [
 ];
 
 /** 节点详情侧栏：概览 / 实时流（WS）/ 事件时间线 */
-export function Sidebar({
-  canvasId,
-  projectId,
-  node,
-  onClose,
-  onTraceFinding,
-  broadcastItems = [],
-  messages = [],
-  onSendMessage,
-}: {
+type SidebarProps = {
   canvasId: string;
   projectId?: string | null;
   node: CanvasNode;
@@ -64,7 +55,22 @@ export function Sidebar({
   broadcastItems?: readonly CanvasBroadcastItem[];
   messages?: readonly CanvasHumanMessage[];
   onSendMessage?: () => void;
-}) {
+};
+
+export function Sidebar(props: SidebarProps) {
+  return <NodeSidebar key={JSON.stringify([props.canvasId, props.node.id, props.node.job_id])} {...props} />;
+}
+
+function NodeSidebar({
+  canvasId,
+  projectId,
+  node,
+  onClose,
+  onTraceFinding,
+  broadcastItems = [],
+  messages = [],
+  onSendMessage,
+}: SidebarProps) {
   const confirm = useConfirmDialog();
   const [job, setJob] = useState<JobDetail | null>(null);
   const [expandedMessageIds, setExpandedMessageIds] = useState<string[]>([]);
@@ -75,12 +81,15 @@ export function Sidebar({
   const [tab, setTab] = useState<Tab>(
     node.job_id && node.status === "running" ? "stream" : "overview",
   );
+  const [streamOpened, setStreamOpened] = useState(tab === "stream");
   const jobStatus = job?.job.status ?? node.status ?? "";
   const canForceExit = Boolean(node.job_id && CANCELLABLE_NODE.has(jobStatus));
 
   useEffect(() => {
     setJob(null);
-    setTab(node.job_id && node.status === "running" ? "stream" : "overview");
+    const showStream = Boolean(node.job_id && node.status === "running");
+    setTab(showStream ? "stream" : "overview");
+    if (showStream) setStreamOpened(true);
     if (!node.job_id) return;
     const controller = new AbortController();
     api
@@ -222,7 +231,7 @@ export function Sidebar({
         {TABS.filter((t) => t.key !== "stream" || node.job_id).map((t) => (
           <button
             key={t.key}
-            onClick={() => setTab(t.key)}
+            onClick={() => { setTab(t.key); if (t.key === "stream") setStreamOpened(true); }}
             className={`shrink-0 rounded-full px-3 py-1.5 text-[11px] transition-colors ${
               tab === t.key
                 ? "bg-white/[.08] text-zinc-100"
@@ -239,7 +248,7 @@ export function Sidebar({
         <div className={`min-h-0 min-w-0 flex-1 overflow-hidden ${tab === "stream" ? "" : "hidden"}`}>
           <LiveStream
             jobId={node.job_id}
-            active={tab === "stream"}
+            active={streamOpened}
             jobStatus={jobStatus}
             agentLabel={node.title}
             humanMessages={messages}
