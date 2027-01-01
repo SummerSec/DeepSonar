@@ -1,7 +1,7 @@
 # DeepSonar Design
 
 > 状态：**当前主线 as-built 执行摘要与演进边界**。实现、工程验收与独立质量分开记录。
-> 同步日期：2026-12-31
+> 同步日期：2027-01-01
 > **事实入口**：本文为架构执行摘要；详细规格与专题按 [架构归属表](docs/architecture/README.md) 定位，专题状态见 [`docs/README.md`](docs/README.md)，长期 AI-native 演进方案见 [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)。实现事实以代码、[`database/schema.sql`](database/schema.sql)、OpenAPI 和测试为准；规范违约记录为缺陷，不改写规范迎合 bug。
 >
 > **质量验收与历史范围边界**：常规开发按 [`AGENTS.md#豁免范围`](AGENTS.md#豁免范围)不要求生产部署与真实模型试验，但非模型质量验收原则上不豁免。2026-11-01/02 的独立标注、留出集、后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系暂缓决定仅限 **v0.6.3 / v0.6.4** 历史发布窗口，不作为后续 PR/发布的长期豁免。工程验收以最终 SHA 在 GitHub Actions 的全部适用检查实际全绿为准；质量效果如实保持 `unknown` / `not_evaluated`，强关系保持 `published=false`，**工程完成不等于质量通过**。
@@ -140,7 +140,7 @@ Project 1 ── * finding dedupe clusters
   已落地只读目录投影与 Job 级发现操作（`list_capabilities` / `search_capabilities` / `describe_capability` / `validate_composition` / `preview_materialization`）；`deepsonar-management` 亦可被发现。
 
   **发现不是授权**，模型不得借 Manifest 或 `pull_skill` 扩大工具、凭据、镜像、`allow_egress` 或项目范围。task/session Pack 持久化生命周期、评估晋升与跨任务推荐尚未落地。
-- **General CLI 模块（`deepsonar.cli-capability/v1`，#611 / #718）**：登记 `rg`/`jq`/`git`/`file`/`sha256sum`/`timeout`/`archive.extract` 等基础工具（`fd`/`yq`/`patch.diff` 默认不可用），以及 `deepsonar-reverse` 专属的 `binary.rea.cli`（钉死 REA CLI + Ghidra，CLI-only，见 [REA 专题](docs/REA_CLI_CAPABILITIES.md)）。Hub 通过 `cli_capability_ids` 提案，Scheduler 准入冻结；CLI 输出固定 `is_finding: false`，仅作 Evidence/Fact 输入。
+- **General CLI 模块（`deepsonar.cli-capability/v1`，#611 / #718）**：登记 `rg`/`fd`/`jq`/`git`/`file`/`sha256sum`/`timeout`/`archive.extract` 等[基础能力](docs/CLI_CAPABILITIES.md)（`fd` 仅在共享基础层的镜像可用，`yaml.query.yq` 和 `patch.diff` 未开放），以及 `deepsonar-reverse` 专属的 `binary.rea.cli`（钉死 REA CLI + Ghidra，CLI-only，见 [REA 专题](docs/REA_CLI_CAPABILITIES.md)）。Hub 通过 `cli_capability_ids` 提案，Scheduler 准入冻结；CLI 输出固定 `is_finding: false`，仅作 Evidence/Fact 输入。
 - **项目知识 Memory / Skill**（[专题](docs/PROJECT_KNOWLEDGE.md)）：保存不可变版本和作者来源。独立试验、审查与持久回执管理候选。跨项目仅共享获准的精确 Skill 版本，不共享来源 Memory、Evidence 或未来版本。Job 冻结目录与实时撤销取交集；重新启用不恢复旧 Job 权限。
   - **显式沉淀与采集退役（#1197 / #1219）**：`submit_task_knowledge_suggestion` 对普通业务角色默认启用（可通过全局/项目 `platform_tools` 收紧关闭，`hub`/`system` 角色不可用），授权业务 Agent 在[任务收尾](docs/PROJECT_KNOWLEDGE.md#任务会话收尾1197)提交有证据的建议。Memory 直接入库；Skill 留在任务候选中，由有权限的操作员选送独立评测。业务 Job 不再自动登记来源，旧批量整理、领取与唤醒链已删除。`GET /projects/:id/knowledge/backfill` 只读历史记录，不判定资格、不触发整理。
   - **人类维护与卡片（#1256）**：持 `projects:write` 的操作员可直接新建、修订、下架与恢复符合条件的条目。版本记录真实作者和修订原因，不伪造 Job/Attempt。卡片接口投影版本摘要、反馈与资格，详见[维护入口](docs/PROJECT_KNOWLEDGE.md#人类维护入口12562026-11-26)与[卡片投影](docs/PROJECT_KNOWLEDGE.md#项目知识卡片投影12562026-11-24)。
