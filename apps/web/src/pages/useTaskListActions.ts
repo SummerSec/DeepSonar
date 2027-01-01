@@ -44,7 +44,15 @@ export function useTaskListActions({
     }
   };
 
-  const handleCancelLastJob = async (jobId: string) => {
+  const handleCancelLastJob = async (canvas: CanvasSummary) => {
+    const jobId = canvas.last_job_id;
+    if (!jobId || !await confirm({
+      title: `取消「${canvas.title}」的本次运行？`,
+      description: "将请求停止这次运行，尚未完成的工作会中断。任务和已有记录会保留。",
+      confirmLabel: "确认取消运行",
+      cancelLabel: "保留运行",
+      tone: "danger",
+    })) return;
     try {
       await api.cancelJob(jobId);
       flash("已提交取消请求");

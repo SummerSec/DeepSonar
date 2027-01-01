@@ -681,7 +681,7 @@ test("#1824 web-orders 1.0.0 的列表、工作台和报告按项目呈现同一
     if (recent === "失败") assert.match(card.textContent, /运行失败|最近运行 · 失败/);
     else if (recent === "已完成") assert.match(card.textContent, /已完成/);
     else assert.ok(card.textContent.includes(`最近运行 · ${recent}`), card.textContent);
-    assert.equal(hasButton(card, "取消"), canvas.active_count > 0);
+    assert.equal(hasButton(card, "取消运行"), canvas.active_count > 0);
     const action = canvas.execution_state === "paused" ? "开始" : "暂停";
     const expectInlineAction = canvas.execution_state === "paused" || canvas.active_count > 0;
     assert.equal(hasButton(card, action), expectInlineAction);
