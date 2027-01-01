@@ -2,14 +2,7 @@ import { useJobRerun, CredentialRepairNotice } from "../useJobRerun";
 import { useOperationFeedback } from "../use-operation-feedback";
 import { FeedbackNotice } from "../FeedbackNotice";
 import { TrafficAuditExplorer } from "../components/TrafficAuditExplorer";
-import {
-  CaretDown,
-  DotsThree,
-  PaperPlaneTilt,
-  Pause,
-  Play,
-  Target,
-} from "@phosphor-icons/react";
+import { CaretDown, DotsThree, PaperPlaneTilt, Pause, Play, Target } from "@phosphor-icons/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import {
