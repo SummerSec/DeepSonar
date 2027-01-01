@@ -1,3 +1,4 @@
+import { hasOpenPopup } from "../components/interactions/drawer-escape";
 /**
  * #1698 暴露面树（Surface Tree）纯只读拓扑视图。
  *
@@ -405,7 +406,7 @@ export function SurfaceTreeView({
         event.altKey ||
         event.shiftKey
       ) return;
-      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="listbox"]')) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]') || hasOpenPopup(document)) return;
       setFocusId(null);
       setSelectedNodeId(null);
     };

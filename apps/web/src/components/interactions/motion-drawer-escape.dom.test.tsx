@@ -455,7 +455,21 @@ test("双抽屉焦点留在下层时只关闭顶层", async () => {
       <MotionDrawerShell aria-label="上层" onClose={() => closed.push("上层")}>详情</MotionDrawerShell>
     </>));
     const button = env.dom.window.document.querySelector("button")!;
+    const doc = env.dom.window.document;
+    const permanent = doc.createElement("div");
+    permanent.setAttribute("role", "listbox");
+    permanent.className = "rw-role-list";
+    doc.body.prepend(permanent);
     button.focus();
+    for (const [role, css] of [["listbox", "searchable-select-popup"], ["menu", "ds-col-popover"]] as const) {
+      const popup = doc.createElement("div");
+      popup.className = css;
+      popup.setAttribute("role", role);
+      doc.body.appendChild(popup);
+      await act(async () => { dispatchEscape(env.dom, button); });
+      assert.deepEqual(closed, []);
+      popup.remove();
+    }
     await act(async () => { dispatchEscape(env.dom, button); });
     assert.deepEqual(closed, ["上层"]);
   } finally {

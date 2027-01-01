@@ -288,6 +288,7 @@ test("场景 1/4/5：细粒度权限分裂（有 tasks:read 无 findings:read）
     for (const role of ["dialog", "alertdialog", "listbox"]) {
       const overlay = document.createElement("div");
       overlay.setAttribute("role", role);
+      if (role === "listbox") overlay.className = "searchable-select-popup";
       document.body.appendChild(overlay);
       escape();
       assert.ok(drawer(), role);
@@ -297,8 +298,12 @@ test("场景 1/4/5：细粒度权限分裂（有 tasks:read 无 findings:read）
     escape({ ctrlKey: true });
     escape({}, true);
     assert.ok(drawer());
+    const permanentList = document.createElement("div");
+    permanentList.setAttribute("role", "listbox");
+    document.body.appendChild(permanentList);
     escape();
     assert.equal(drawer(), null);
+    permanentList.remove();
   } finally {
     env.cleanup();
   }
