@@ -1,3 +1,4 @@
+import { useStreamScope } from "./use-stream-scope";
 import { RuntimeProcessEvidenceView } from "./RuntimeProcessEvidence";
 import { GatewayStreamDiagnosticView } from "./GatewayStreamDiagnosticView";
 import { DeviceBindingView } from "./DeviceBindingView";
@@ -159,7 +160,11 @@ function ExecutionLedgerView({ detail, canAdminSettle = false, onSettled }: { de
   );
 }
 
-export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, onSendMessage, onMessageSent, taskCompletionMissing = false }: { jobId: string; onClose: () => void; messages?: readonly CanvasHumanMessage[]; targetNodeId?: string | null; onSendMessage?: () => void; onMessageSent?: (message: CanvasHumanMessage) => void; taskCompletionMissing?: boolean }) {
+export function JobDetailPanel(props: Parameters<typeof ScopedJobDetailPanel>[0]) {
+  return <ScopedJobDetailPanel key={useStreamScope()} {...props} />;
+}
+
+function ScopedJobDetailPanel({ jobId, onClose, messages = [], targetNodeId, onSendMessage, onMessageSent, taskCompletionMissing = false }: { jobId: string; onClose: () => void; messages?: readonly CanvasHumanMessage[]; targetNodeId?: string | null; onSendMessage?: () => void; onMessageSent?: (message: CanvasHumanMessage) => void; taskCompletionMissing?: boolean }) {
   const [localMessages, setLocalMessages] = useState<CanvasHumanMessage[]>([]);
   const confirm = useConfirmDialog();
   const [detail, setDetail] = useState<JobDetail | null>(null);

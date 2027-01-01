@@ -411,7 +411,8 @@ test("#1633 启动中 Hub 从 provisioning 平滑过渡到实时流连接且不�
   });
   const liveText = container.textContent ?? "";
   assert.match(liveText, /live/);
-  assert.match(liveText, /Pi 对话实时同步中/);
+  assert.match(liveText, /对话实时同步中/);
+  assert.doesNotMatch(liveText, /Pi 对话/);
   assert.match(liveText, /Hub 已连接并开始分析/);
   assert.doesNotMatch(liveText, /Job 已结束|会话已结束/);
 });
@@ -1520,4 +1521,219 @@ test("#2103 群聊 Fact 里程碑卡片经 buildGroupChatTimeline 投影使用 V
   assert.equal(chipText(cards[2]), "人工已确认");
   assert.equal(chipText(cards[3]), "已记录 · 未经人工确认");
   assert.equal(chipText(cards[4]), "验证中");
+});
+
+test("#2080 侧栏切换页签保留连接和内容，切换运行隔离旧帧，4403 结束重连", async (t) => {
+  const { root, container } = await setupDom(t);
+  const { ConfirmDialogProvider } = await import("../components/ConfirmDialog");
+  const { Sidebar } = await import("../Sidebar");
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let tickets = 0;
+  const pages: Array<string | null> = [];
+  Object.assign(api, {
+    job: async (id: string) => ({ job: makeJob({ id }), events: [] }),
+    jobStreamPage: async (_id: string, { after }: { after: string | null }) => {
+      pages.push(after);
+      return { items: [], live: true, has_more: false, visibility: "available" };
+    },
+    createWsTicket: async () => ({ ticket: `test-${++tickets}` }),
+  });
+  const show = (id: string) => act(async () => {
+    root.render(createElement(ConfirmDialogProvider, null, createElement(Sidebar, {
+      node: makeNode({ id: "node-" + id, job_id: id }),
+      canvasId: "canvas-1", onClose: () => {},
+    })));
+  });
+  const click = async (label: string) => {
+    const button = [...container.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+    assert.ok(button, label);
+    await act(async () => { button.click(); });
+  };
+  const emit = (ws: FakeWebSocket, seq: number, delta: string) => ws.emitMessage({
+    type: "text.delta", attempt_id: "a", at: 1760000000000, seq, delta, cursor: `pos-${seq}`,
+  });
+  await show("one");
+  const first = FakeWebSocket.instances[0]!;
+  await act(async () => { first.emitOpen(); emit(first, 1, "第一条"); });
+  await click("概览");
+  assert.equal(first.closed, false);
+  await act(async () => { emit(first, 2, "第二条"); });
+  await click("事件");
+  await click("实时流");
+  assert.equal(tickets, 1);
+  assert.deepEqual(pages, [null]);
+  assert.match(container.textContent ?? "", /第一条.*第二条/s);
+  await act(async () => { first.onclose?.({ code: 1006 }); t.mock.timers.tick(800); });
+  assert.deepEqual(pages, [null, "pos-2"]);
+  const second = FakeWebSocket.instances[1]!;
+  await show("two");
+  assert.equal(second.closed, true);
+  const current = FakeWebSocket.instances[2]!;
+  await act(async () => { second.emitMessage({ type: "text.delta", seq: 6, at: 1760000000000, delta: "旧帧" }); });
+  assert.doesNotMatch(container.textContent ?? "", /第一条|第二条|旧帧/);
+  await act(async () => { current.emitOpen(); emit(current, 1, "已收内容"); current.onclose?.({ code: 4403 }); });
+  await act(async () => { t.mock.timers.tick(15000); });
+  assert.equal(tickets, 3);
+  assert.match(container.textContent ?? "", /无权查看实时流/);
+  assert.doesNotMatch(container.textContent ?? "", /正在重连|重连中|正在同步|已收内容/);
+});
+
+function streamTestMessage(body: string): CanvasHumanMessage {
+  return {
+    id: "m1", canvas_id: "c", human_node_id: "h", target_kind: "job", target_node_id: "n",
+    target_job_id: "j", body, status: "injected", planned_at: "2026-12-14T10:00:00Z",
+    delivered_at: "2026-12-14T10:00:01Z", acknowledged_at: null, ack_summary: null, error: null, attachments: [],
+  };
+}
+
+for (const [stage, status] of [["page", 403], ["ticket", 401], ["archive", 403], ["socket", 4401]] as const) {
+  test(`#2080 ${stage} 拒绝 ${status} 后清理流、提示和消息并停止重试`, async (t) => {
+    const { root, container, LiveStream } = await setupDom(t);
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    let calls = 0;
+    let reject = false;
+    const denied = new ApiRequestError({ status, method: "GET", path: "/stream" });
+    Object.assign(api, {
+      jobStreamPage: async () => {
+        calls++;
+        if (reject && stage !== "ticket") throw denied;
+        return { items: [], live: true };
+      },
+      createWsTicket: async () => {
+        if (reject) throw denied;
+        return { ticket: "test" };
+      },
+    });
+    const message = streamTestMessage("模拟消息");
+    await act(async () => root.render(createElement(LiveStream, {
+      jobId: "j", active: true, dispatchedPrompt: "模拟提示", humanMessages: [message],
+    })));
+    const ws = FakeWebSocket.instances[0]!;
+    await act(async () => {
+      ws.emitOpen();
+      ws.emitMessage({ type: "text.delta", seq: 1, at: 1760000000000, delta: "模拟正文" });
+    });
+    for (const token of ["模拟提示", "模拟消息", "模拟正文"]) assert.ok(container.textContent?.includes(token), token);
+    reject = true;
+    await act(async () => {
+      ws.onclose?.({ code: stage === "archive" ? 4409 : stage === "socket" ? 4401 : 1006 });
+      t.mock.timers.tick(600);
+    });
+    const count = calls;
+    await act(async () => {
+      ws.emitMessage({ type: "text.delta", seq: 2, at: 1760000000000, delta: "模拟迟到" });
+      t.mock.timers.tick(10000);
+    });
+    assert.equal(calls, count);
+    assert.match(container.textContent ?? "", status === 403 ? /无权查看/ : /重新登录/);
+    assert.doesNotMatch(container.textContent ?? "", /模拟|重试|重连/);
+  });
+}
+
+test("#2080 同一运行切换身份后隔离旧连接，普通网络失败仍可恢复", async (t) => {
+  const { root, container, LiveStream } = await setupDom(t);
+  const { setLocalToken } = await import("../auth-session");
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let calls = 0;
+  Object.assign(api, {
+    jobStreamPage: async () => {
+      if (++calls === 2) throw new Error("offline");
+      return { items: [], live: true };
+    },
+    createWsTicket: async () => ({ ticket: "test" }),
+  });
+  const render = () => act(async () => root.render(createElement(LiveStream, { jobId: "j", active: true })));
+  await render();
+  const first = FakeWebSocket.instances[0]!;
+  await act(async () => {
+    first.emitOpen();
+    first.emitMessage({ type: "text.delta", seq: 1, at: 1760000000000, delta: "原会话" });
+  });
+  assert.match(container.textContent ?? "", /原会话/);
+  setLocalToken("模拟身份变更");
+  await render();
+  assert.equal(first.closed, true);
+  assert.match(container.textContent ?? "", /正在重试/);
+  await act(async () => {
+    first.emitMessage({ type: "text.delta", seq: 2, at: 1760000000000, delta: "迟到消息" });
+    t.mock.timers.tick(600);
+  });
+  assert.doesNotMatch(container.textContent ?? "", /原会话|迟到消息/);
+  assert.equal(FakeWebSocket.instances.length, 2);
+  setLocalToken("");
+});
+
+test("#2080 身份切换后父层仍传旧提示和消息，在途、拒绝与新快照三阶段隔离", async (t) => {
+  const { root, container, LiveStream } = await setupDom(t);
+  const { setLocalToken } = await import("../auth-session");
+  const pending = deferred<never>();
+  let calls = 0;
+  Object.assign(api, {
+    jobStreamPage: async () => ++calls === 2 ? pending.promise : { items: [], live: true },
+    createWsTicket: async () => ({ ticket: "test" }),
+  });
+  const show = (label: string, owner = "initial") => act(async () => root.render(createElement(LiveStream, {
+    key: owner, jobId: "j", active: true, dispatchedPrompt: label + "提示", humanMessages: [streamTestMessage(label + "消息")],
+  })));
+  const snapshot = () => act(async () => FakeWebSocket.instances.at(-1)!.emitMessage({ items: [], live: true }));
+  await show("旧");
+  await snapshot();
+  assert.match(container.textContent ?? "", /旧提示/);
+  assert.match(container.textContent ?? "", /旧消息/);
+  setLocalToken("模拟受限身份");
+  await show("旧");
+  assert.doesNotMatch(container.textContent ?? "", /旧提示|旧消息/);
+  await act(async () => pending.reject(new ApiRequestError({ method: "GET", path: "/stream", status: 403 })));
+  assert.match(container.textContent ?? "", /无权查看/);
+  assert.doesNotMatch(container.textContent ?? "", /旧提示|旧消息/);
+  setLocalToken("模拟可读身份");
+  await show("旧");
+  await act(async () => FakeWebSocket.instances.at(-1)!.emitOpen());
+  assert.doesNotMatch(container.textContent ?? "", /旧提示|旧消息/);
+  // 新流先到，旧父级还没有完成读取。流权限不能代替人工消息权限。
+  await snapshot();
+  await show("旧");
+  assert.doesNotMatch(container.textContent ?? "", /旧提示|旧消息/);
+  // 实际数据所有者 CanvasView / JobDetailPanel / TaskGroupChat 都按身份重新挂载。
+  await show("新", "new-owner");
+  await snapshot();
+  assert.match(container.textContent ?? "", /新提示/);
+  assert.match(container.textContent ?? "", /新消息/);
+  assert.doesNotMatch(container.textContent ?? "", /旧提示|旧消息/);
+  setLocalToken("");
+});
+
+test("#2080 不可见的归档不展示父层提示和消息", async (t) => {
+  const { root, container, LiveStream } = await setupDom(t);
+  Object.assign(api, { jobStreamPage: async () => ({ items: [], live: false, visibility: "unavailable" }) });
+  await act(async () => root.render(createElement(LiveStream, {
+    jobId: "j", active: true, dispatchedPrompt: "模拟提示", humanMessages: [streamTestMessage("模拟消息")],
+  })));
+  assert.equal(FakeWebSocket.instances.length, 0);
+  assert.doesNotMatch(container.textContent ?? "", /模拟提示|模拟消息/);
+});
+
+test("#2080 同一画布换身份时群聊重新读取人工消息，新读取完成前不复用旧消息", async (t) => {
+  const { root, container, TaskGroupChat } = await setupDom(t);
+  const { setLocalToken } = await import("../auth-session");
+  const pending = deferred<{ items: CanvasHumanMessage[]; limit: number }>();
+  let calls = 0;
+  Object.assign(api, {
+    canvasMessages: async () => ++calls === 1 ? { items: [streamTestMessage("旧群聊内容")], limit: 200 } : pending.promise,
+    canvasBroadcasts: async () => ({ items: [], limit: 500 }),
+  });
+  const render = () => act(async () => root.render(createElement(TaskGroupChat, {
+    canvasId: "c", projectId: "p", jobs: [makeJob({ id: "j" })], nodes: [makeNode({ id: "n", job_id: "j" })],
+    onOpenJob: () => {},
+  })));
+  await render();
+  assert.match(container.textContent ?? "", /旧群聊内容/);
+  setLocalToken("合成新身份");
+  await render();
+  assert.equal(calls, 2);
+  assert.doesNotMatch(container.textContent ?? "", /旧群聊内容/);
+  await act(async () => pending.resolve({ items: [streamTestMessage("新群聊内容")], limit: 200 }));
+  assert.match(container.textContent ?? "", /新群聊内容/);
+  assert.doesNotMatch(container.textContent ?? "", /旧群聊内容/);
+  setLocalToken("");
 });
