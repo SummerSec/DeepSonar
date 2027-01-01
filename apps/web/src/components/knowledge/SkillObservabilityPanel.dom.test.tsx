@@ -939,3 +939,339 @@ test("#1944 SkillObservabilityPanel 首屏请求 core，折叠零明细请求，
   assert.match(dom.window.document.body.textContent ?? "", /无权查看项目技能统计/u);
   assert.doesNotMatch(dom.window.document.body.textContent ?? "", /1867/u);
 });
+
+test("#2084 核心统计加载期间预展开平台接口明细后，core 就绪自动拉取明细并覆盖加载/失败/重试/空态且不重复请求", async (context) => {
+  const { dom, root, flush } = await withDom(context);
+  const { SkillObservabilityPanel } = await import("./SkillObservabilityPanel");
+
+  const deferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+
+  const coreDef = deferred<SkillObservabilitySummary>();
+  let detailsCalls = 0;
+  let detailsDef = deferred<{
+    scope: "project";
+    project_id: string;
+    sampling_snapshot_at: string;
+    filters: SkillObservabilitySummary["filters"];
+    loaded_sections: { core: false; skill_items: false; platform_api: true };
+    platform_api_summary: NonNullable<SkillObservabilitySummary["platform_api_summary"]>;
+    data_notes: string[];
+  }>();
+
+  await act(async () => {
+    root.render(
+      createElement(SkillObservabilityPanel, {
+        projectId: BASE_SUMMARY.project_id,
+        loadFn: async () => coreDef.promise,
+        loadDetailsFn: async () => {
+          detailsCalls += 1;
+          return detailsDef.promise;
+        },
+      }),
+    );
+  });
+
+  // 1) core 仍在加载中（data === null）时用户预先展开明细
+  const preToggleBtn = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(preToggleBtn);
+  await act(async () => { preToggleBtn.click(); });
+  assert.equal(preToggleBtn.getAttribute("aria-expanded"), "true");
+  assert.match(dom.window.document.body.textContent ?? "", /核心统计就绪后自动展示明细/u);
+  assert.equal(detailsCalls, 0);
+
+  // 2) core 返回（platform_api: false）-> 必须自动触发 loadDetails()
+  await act(async () => {
+    coreDef.resolve({
+      ...BASE_SUMMARY,
+      loaded_sections: { core: true, skill_items: true, platform_api: false },
+      platform_api_summary: [],
+    });
+  });
+  await flush();
+  assert.equal(detailsCalls, 1, "core 就绪后应自动发起一次 details 请求");
+  assert.match(dom.window.document.body.textContent ?? "", /正在加载平台接口明细…/u);
+
+  // 3) 明细返回非空 -> 展示表格；收起再展开不得重复请求
+  await act(async () => {
+    detailsDef.resolve({
+      scope: "project",
+      project_id: BASE_SUMMARY.project_id,
+      sampling_snapshot_at: "2026-12-28T08:00:00.000Z",
+      filters: BASE_SUMMARY.filters,
+      loaded_sections: { core: false, skill_items: false, platform_api: true },
+      platform_api_summary: [
+        {
+          operation: "emit_progress",
+          total_calls: 7,
+          ok_calls: 6,
+          denied_calls: 0,
+          error_calls: 1,
+          avg_duration_ms: 42,
+          last_called_at: "2026-12-28T08:00:00.000Z",
+        },
+      ],
+      data_notes: [],
+    });
+  });
+  await flush();
+  assert.match(dom.window.document.body.textContent ?? "", /汇报进度/u);
+  assert.match(dom.window.document.body.textContent ?? "", /42ms/u);
+
+  const toggleAfterLoaded = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleAfterLoaded);
+  await act(async () => { toggleAfterLoaded.click(); });
+  await act(async () => { toggleAfterLoaded.click(); });
+  await flush();
+  assert.equal(detailsCalls, 1, "收起再展开已有明细不得重复请求");
+
+  // 4) 第二次挂载：预展开后 details 503 -> 展示失败与重试（不陷入自动重试循环），重试返回空态
+  const coreDef2 = deferred<SkillObservabilitySummary>();
+  let detailsCalls2 = 0;
+  let shouldFail2 = true;
+  await act(async () => {
+    root.render(
+      createElement(SkillObservabilityPanel, {
+        key: "retry-case",
+        projectId: BASE_SUMMARY.project_id,
+        loadFn: async () => coreDef2.promise,
+        loadDetailsFn: async () => {
+          detailsCalls2 += 1;
+          if (shouldFail2) {
+            throw new SkillObservabilityHttpError(503, "UNAVAILABLE", "down");
+          }
+          return {
+            scope: "project" as const,
+            project_id: BASE_SUMMARY.project_id,
+            sampling_snapshot_at: "2026-12-28T08:00:00.000Z",
+            filters: BASE_SUMMARY.filters,
+            loaded_sections: { core: false, skill_items: false, platform_api: true },
+            platform_api_summary: [],
+            data_notes: [],
+          };
+        },
+      }),
+    );
+  });
+
+  const preToggleBtn2 = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(preToggleBtn2);
+  await act(async () => { preToggleBtn2.click(); });
+  await act(async () => {
+    coreDef2.resolve({
+      ...BASE_SUMMARY,
+      loaded_sections: { core: true, skill_items: true, platform_api: false },
+      platform_api_summary: [],
+    });
+  });
+  await flush();
+  assert.equal(detailsCalls2, 1, "失败后不得无限自动重试");
+  assert.match(dom.window.document.body.textContent ?? "", /平台接口明细暂不可用（未知）/u);
+
+  shouldFail2 = false;
+  const retryBtn = [...dom.window.document.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent === "重试明细",
+  );
+  assert.ok(retryBtn);
+  await act(async () => { retryBtn.click(); });
+  await flush();
+  assert.equal(detailsCalls2, 2);
+  assert.match(dom.window.document.body.textContent ?? "", /当前范围暂无平台接口调用记录/u);
+});
+
+test("#2084 同批渲染切换项目或刷新统计时，旧 core 响应不得触发折叠后的明细请求且 StrictMode 下仅请求一次", async (context) => {
+  const { dom, root, flush } = await withDom(context);
+  const { StrictMode } = await import("react");
+  const { SkillObservabilityPanel } = await import("./SkillObservabilityPanel");
+
+  const deferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => { resolve = res; });
+    return { promise, resolve };
+  };
+
+  const projectA = BASE_SUMMARY.project_id;
+  const projectB = "00000000-0000-4000-8000-000000000002";
+
+  // 1) 项目 A core 放行后同一 act 内切换至项目 B -> 折叠且明细调用 0 次
+  const coreA1 = deferred<SkillObservabilitySummary>();
+  const coreB1 = deferred<SkillObservabilitySummary>();
+  let detailsCallsSwitch = 0;
+  const makeLoadDetails = (counter: () => void) => async (pid: string | null) => {
+    counter();
+    return {
+      scope: "project" as const,
+      project_id: pid ?? projectA,
+      sampling_snapshot_at: "2026-12-28T08:00:00.000Z",
+      filters: BASE_SUMMARY.filters,
+      loaded_sections: { core: false, skill_items: false, platform_api: true },
+      platform_api_summary: [],
+      data_notes: [],
+    };
+  };
+  const renderSwitch = (projectId: string) =>
+    createElement(
+      StrictMode,
+      null,
+      createElement(SkillObservabilityPanel, {
+        projectId,
+        loadFn: async (pid) => (pid === projectA ? coreA1.promise : coreB1.promise),
+        loadDetailsFn: makeLoadDetails(() => { detailsCallsSwitch += 1; }),
+      }),
+    );
+
+  await act(async () => { root.render(renderSwitch(projectA)); });
+  const toggleSwitch = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleSwitch);
+  await act(async () => { toggleSwitch.click(); });
+  assert.equal(toggleSwitch.getAttribute("aria-expanded"), "true");
+
+  await act(async () => {
+    coreA1.resolve({
+      ...BASE_SUMMARY,
+      project_id: projectA,
+      loaded_sections: { core: true, skill_items: true, platform_api: false },
+      platform_api_summary: [],
+    });
+    await Promise.resolve();
+    root.render(renderSwitch(projectB));
+  });
+  await act(async () => {
+    coreB1.resolve({
+      ...BASE_SUMMARY,
+      project_id: projectB,
+      loaded_sections: { core: true, skill_items: true, platform_api: false },
+      platform_api_summary: [],
+    });
+  });
+  await flush();
+  assert.equal(
+    dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle")?.getAttribute("aria-expanded"),
+    "false",
+  );
+  assert.equal(detailsCallsSwitch, 0, "同批切换项目至 B 后，折叠状态不得发出明细请求");
+
+  // 2) 项目 A core 放行后同一 act 内递增 refreshKey -> 折叠且明细调用 0 次
+  const requests: { signal: AbortSignal; resolve: (value: SkillObservabilitySummary) => void }[] = [];
+  const loadCore = (_id: string, _params: unknown, signal?: AbortSignal) => {
+    assert.ok(signal);
+    const request = deferred<SkillObservabilitySummary>();
+    requests.push({ signal, resolve: request.resolve });
+    return request.promise;
+  };
+  const currentRequest = () => {
+    const active = requests.filter(({ signal }) => !signal.aborted);
+    assert.equal(active.length, 1);
+    return active[0]!;
+  };
+  let detailsCallsRefresh = 0;
+  const refreshDetails = makeLoadDetails(() => { detailsCallsRefresh += 1; });
+  const renderRefresh = (refreshKey: number) =>
+    createElement(StrictMode, null, createElement(SkillObservabilityPanel, {
+      key: "refresh-race", projectId: projectA, refreshKey,
+      loadFn: loadCore, loadDetailsFn: refreshDetails,
+    }));
+  await act(async () => { root.render(renderRefresh(0)); });
+  const coreRefresh1 = currentRequest();
+  assert.ok(requests.some(({ signal }) => signal.aborted));
+  const toggleRefresh = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleRefresh);
+  await act(async () => { toggleRefresh.click(); });
+  assert.equal(toggleRefresh.getAttribute("aria-expanded"), "true");
+
+  await act(async () => {
+    coreRefresh1.resolve({
+      ...BASE_SUMMARY,
+      project_id: projectA,
+      loaded_sections: { core: true, skill_items: true, platform_api: false },
+      platform_api_summary: [],
+    });
+    await Promise.resolve();
+    root.render(renderRefresh(1));
+  });
+  await act(async () => {
+    assert.equal(coreRefresh1.signal.aborted, true);
+    const coreRefresh2 = currentRequest();
+    coreRefresh2.resolve({
+      ...BASE_SUMMARY,
+      project_id: projectA,
+      loaded_sections: { core: true, skill_items: true, platform_api: false },
+      platform_api_summary: [],
+    });
+  });
+  await flush();
+  assert.equal(
+    dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle")?.getAttribute("aria-expanded"),
+    "false",
+  );
+  assert.equal(detailsCallsRefresh, 0, "同批递增 refreshKey 后，折叠状态不得发出明细请求");
+
+  // 3) StrictMode 下正常预展开仅发起一次明细请求
+  const coreStrict = deferred<SkillObservabilitySummary>();
+  let detailsCallsStrict = 0;
+  await act(async () => {
+    root.render(
+      createElement(
+        StrictMode,
+        null,
+        createElement(SkillObservabilityPanel, {
+          key: "strict-once",
+          projectId: projectA,
+          loadFn: async () => coreStrict.promise,
+          loadDetailsFn: makeLoadDetails(() => { detailsCallsStrict += 1; }),
+        }),
+      ),
+    );
+  });
+  const toggleStrict = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggleStrict);
+  await act(async () => { toggleStrict.click(); });
+  await act(async () => {
+    coreStrict.resolve({
+      ...BASE_SUMMARY,
+      project_id: projectA,
+      loaded_sections: { core: true, skill_items: true, platform_api: false },
+      platform_api_summary: [],
+    });
+  });
+  await flush();
+  assert.equal(detailsCallsStrict, 1, "StrictMode 下预展开仅应发起一次明细请求");
+
+  // 核心就绪后普通展开，失败时收起再展开可恢复，无需点击重试。
+  let attempts = 0;
+  const succeed = makeLoadDetails(() => {});
+  await act(async () => {
+    root.render(createElement(StrictMode, null, createElement(SkillObservabilityPanel, {
+      key: "strict-reopen",
+      projectId: projectA,
+      loadFn: loadCore,
+      loadDetailsFn: async (id) => {
+        attempts += 1;
+        if (attempts === 1) throw new SkillObservabilityHttpError(503, "UNAVAILABLE", "down");
+        return succeed(id);
+      },
+    })));
+  });
+  await act(async () => {
+    currentRequest().resolve({
+      ...BASE_SUMMARY,
+      loaded_sections: { core: true, skill_items: true, platform_api: false },
+      platform_api_summary: [],
+    });
+  });
+  const toggle = dom.window.document.querySelector<HTMLButtonElement>("button.so-details-toggle");
+  assert.ok(toggle);
+  assert.equal(attempts, 0);
+  await act(async () => { toggle.click(); });
+  assert.equal(attempts, 1);
+  assert.match(dom.window.document.body.textContent ?? "", /平台接口明细暂不可用/u);
+  await act(async () => { toggle.click(); });
+  assert.equal(attempts, 1);
+  await act(async () => { toggle.click(); });
+  assert.equal(attempts, 2);
+  assert.match(dom.window.document.body.textContent ?? "", /当前范围暂无平台接口调用记录/u);
+});

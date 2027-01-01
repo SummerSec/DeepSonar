@@ -102,8 +102,10 @@ export function SkillObservabilityPanel({
   const [visibleSkillCount, setVisibleSkillCount] = useState(SKILL_BATCH_SIZE);
   const [expandedSelector, setExpandedSelector] = useState<string | null>(null);
   const seqRef = useRef(0);
+  const dataSeqRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const detailsSeqRef = useRef(0);
+  const autoDetailsAttemptedSeqRef = useRef<number | null>(null);
   const detailsAbortRef = useRef<AbortController | null>(null);
   const activeQueryRef = useRef<SkillObservabilityQuery>({});
 
@@ -119,6 +121,7 @@ export function SkillObservabilityPanel({
   const resetDetails = useCallback(() => {
     detailsAbortRef.current?.abort();
     detailsSeqRef.current += 1;
+    autoDetailsAttemptedSeqRef.current = null;
     setDetailsOpen(false);
     setDetailsData(null);
     setDetailsLoading(false);
@@ -131,6 +134,7 @@ export function SkillObservabilityPanel({
     abortRef.current = controller;
     const seq = ++seqRef.current;
     // 同帧清空旧范围数据，杜绝切换项目或刷新时闪现旧值。
+    dataSeqRef.current = null;
     setData(null);
     resetDetails();
     setLoading(true);
@@ -146,23 +150,28 @@ export function SkillObservabilityPanel({
         : await (loadGlobalFn ?? projectKnowledgeApi.globalSkillObservability)(params, controller.signal);
       if (seq !== seqRef.current || controller.signal.aborted) return;
       if (projectId && (!("project_id" in next) || next.project_id !== projectId)) {
+        dataSeqRef.current = null;
         setData(null);
         setUnavailable(true);
         return;
       }
       if (!projectId && !isGlobalSummary(next)) {
+        dataSeqRef.current = null;
         setData(null);
         setUnavailable(true);
         return;
       }
+      dataSeqRef.current = seq;
       setData(next);
     } catch (error) {
       if (seq !== seqRef.current || controller.signal.aborted) return;
       // 401/403 立即清空旧统计状态；503 展示未知且绝不回填 0。
       if (error instanceof SkillObservabilityHttpError && (error.status === 401 || error.status === 403)) {
+        dataSeqRef.current = null;
         setData(null);
         setForbidden(true);
       } else {
+        dataSeqRef.current = null;
         setData(null);
         setUnavailable(true);
       }
@@ -198,6 +207,7 @@ export function SkillObservabilityPanel({
     } catch (error) {
       if (seq !== detailsSeqRef.current || controller.signal.aborted) return;
       if (error instanceof SkillObservabilityHttpError && (error.status === 401 || error.status === 403)) {
+        dataSeqRef.current = null;
         setData(null);
         setDetailsData(null);
         setDetailsOpen(false);
@@ -225,15 +235,30 @@ export function SkillObservabilityPanel({
   );
   const detailsReady = detailsAlreadyLoaded || detailsData !== null;
 
+  useEffect(() => {
+    if (
+      detailsOpen &&
+      data &&
+      dataSeqRef.current === seqRef.current &&
+      autoDetailsAttemptedSeqRef.current !== seqRef.current &&
+      !detailsAlreadyLoaded &&
+      !detailsData &&
+      !detailsLoading &&
+      !detailsError
+    ) {
+      autoDetailsAttemptedSeqRef.current = seqRef.current;
+      void loadDetails();
+    }
+  }, [detailsOpen, data, detailsAlreadyLoaded, detailsData, detailsLoading, detailsError, loadDetails]);
+
   const handleToggleDetails = useCallback(() => {
-    setDetailsOpen((prev) => {
-      const next = !prev;
-      if (next && data && !detailsAlreadyLoaded && !detailsData && !detailsLoading) {
-        void loadDetails();
-      }
-      return next;
-    });
-  }, [data, detailsAlreadyLoaded, detailsData, detailsLoading, loadDetails]);
+    const next = !detailsOpen;
+    if (next && detailsError) {
+      autoDetailsAttemptedSeqRef.current = null;
+      setDetailsError(false);
+    }
+    setDetailsOpen(next);
+  }, [detailsOpen, detailsError]);
 
   const skillItems = useMemo<SkillObservabilitySkillItem[]>(() => data?.skill_items ?? [], [data]);
   const apiSummary = useMemo(
@@ -673,7 +698,7 @@ export function SkillObservabilityPanel({
                   </div>
                 </div>
 
-                {!detailsAlreadyLoaded && detailsLoading && (
+                {!detailsReady && !detailsError && (
                   <div className="so-state" role="status">正在加载平台接口明细…</div>
                 )}
 
