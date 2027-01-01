@@ -33,8 +33,14 @@ const BANNED_DEFENSIVE_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp 
 ];
 
 const BANNED_VISIBLE_INTERNAL_FIELDS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
-  { label: "内部状态/时间戳字段名", pattern: /root_status=|report_status=|\bstarted_at\b/u },
+  { label: "内部状态/时间戳字段名", pattern: /root_status=|report_status=|\bstarted_at\b|\b(?:ended_at|reconciled_at)=/u },
 ];
+
+test("告警时间字段不能作为内部键值对出现在界面文案中", () => {
+  for (const field of ["ended_at", "reconciled_at"]) {
+    assert.ok(BANNED_VISIBLE_INTERNAL_FIELDS.some(({ pattern }) => pattern.test(`告警 ${field}=时间`)));
+  }
+});
 
 /** 剥离 TS/JS 注释（保留字符串内容），避免注释触发文案守卫误报。 */
 function stripComments(source: string): string {

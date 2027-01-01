@@ -1781,6 +1781,13 @@ test("#2019 summarizeTrafficSessionAlerts merges numeric shipper fallback messag
       alert_message: "sidecar shipper dropped 3 record(s)",
       records_dropped: 3,
     }),
+    ...[5, 12].map((count) => makeCaptureSession({
+      id: `scheduler-${count}`,
+      status: "incomplete",
+      alert_code: "shipper_dropped",
+      alert_message: `sidecar dropped ${count} traffic record(s)`,
+      records_dropped: count,
+    })),
     makeCaptureSession({
       id: "sd-http",
       status: "incomplete",
@@ -1796,10 +1803,10 @@ test("#2019 summarizeTrafficSessionAlerts merges numeric shipper fallback messag
     }),
   ];
   const summary = summarizeTrafficSessionAlerts(sessions);
-  assert.equal(summary.sessionCount, 4);
-  assert.equal(summary.totalDropped, 6);
+  assert.equal(summary.sessionCount, 6);
+  assert.equal(summary.totalDropped, 23);
   assert.deepEqual(summary.reasonGroups, [
-    { reason: "采集传输丢弃记录", count: 2, dropped: 4 },
+    { reason: "采集传输丢弃记录", count: 4, dropped: 21 },
     { reason: "http_502", count: 1, dropped: 2 },
     { reason: "任务终止后由清理器补结", count: 1, dropped: 0 },
   ]);
@@ -1825,8 +1832,17 @@ test("#2019 summarizeTrafficSessionAlerts merges numeric shipper fallback messag
     assert.match(text, /采集传输丢弃记录/);
     assert.match(text, /http_502/);
     assert.match(text, /任务终止后由清理器补结/);
-    assert.doesNotMatch(text, /sidecar shipper dropped/);
-    assert.doesNotMatch(text, /ended_at=/);
+    assert.doesNotMatch(text, /sidecar (?:shipper )?dropped|ended_at=|reconciled_at=/);
+    const chips = [...dom.window.document.querySelectorAll(".traffic-alert-chip")];
+    const dropped = chips.filter((chip) => chip.textContent?.includes("采集传输丢弃记录"));
+    assert.equal(dropped.length, 1);
+    assert.equal(dropped[0]?.textContent, "采集传输丢弃记录×4");
+    assert.match(dropped[0]?.getAttribute("title") ?? "", /丢弃 21 条/);
+    const toggle = dom.window.document.querySelector<HTMLButtonElement>(".traffic-alert-toggle")!;
+    await act(async () => { toggle.click(); });
+    const details = dom.window.document.querySelector(".traffic-alert-list")?.textContent ?? "";
+    assert.doesNotMatch(details, /sidecar (?:shipper )?dropped/);
+    assert.match(details, /http_502/);
   } finally {
     await act(async () => root.unmount());
     dom.window.close();

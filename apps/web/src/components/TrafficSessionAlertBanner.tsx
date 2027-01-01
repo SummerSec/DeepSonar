@@ -18,7 +18,7 @@ const ALERT_CODE_LABELS: Readonly<Record<string, string>> = {
 };
 
 const RECONCILE_SUFFIX_RE = /\s*\(ended_at=[^)]*\)\s*$/u;
-const SHIPPER_DROPPED_FALLBACK_RE = /^sidecar shipper dropped \d+ record\(s\)$/u;
+const SHIPPER_DROPPED_FALLBACK_RE = /^sidecar (?:dropped \d+ traffic|shipper dropped \d+) record\(s\)$/u;
 
 function resolveAlertGroupLabel(session: TrafficCaptureSessionItem): string {
   const code = (session.alert_code ?? "").trim();
@@ -178,7 +178,10 @@ export function TrafficSessionAlertBanner({
         >
           <div role="list">
             {summary.alertedSessions.map((session) => {
-              const detailText = session.alert_message ?? session.alert_code ?? session.status;
+              const rawDetail = session.alert_message ?? session.alert_code ?? session.status;
+              const detailText = SHIPPER_DROPPED_FALLBACK_RE.test(rawDetail.trim())
+                ? ALERT_CODE_LABELS.shipper_dropped
+                : rawDetail;
               return (
                 <div key={session.id} role="listitem" className="traffic-alert-row">
                   <span className="traffic-alert-status">[{session.status}]</span>
