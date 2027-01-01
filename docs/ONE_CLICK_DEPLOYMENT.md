@@ -239,6 +239,10 @@ rootless Podman 下容器每多挂一张启用 DNS 的网络，`/etc/resolv.conf
 
 ### 4.2 Image Admission 扫描器镜像
 
+**同机部署多个实例（#2108）**：每个实例使用不同的 Compose 项目名，并分别设置 `DEEPSONAR_IMAGE_SCAN_VOLUME` 和 `DEEPSONAR_TRIVY_CACHE_VOLUME`。两项都填独占的 Docker 命名卷名。Compose 和扫描子容器使用同一组卷名。生产栈默认用项目名标识实例；显式设置 `DEEPSONAR_IMAGE_ADMISSION_INSTANCE_ID` 时，同一实例的所有进程必须共用该值，重启后保持不变。
+
+[冒烟覆盖文件](../deploy/docker-compose.opensandbox.prod-isolated.yml)使用独立的实例标识和卷。并行运行多套冒烟栈时，分别设置 `OPEN_SANDBOX_POC_ADMISSION_VOL` 和 `OPEN_SANDBOX_POC_TRIVY_CACHE_VOL`。
+
 `image-admission` 启动时要求四个扫描器镜像均为不可变 `@sha256:<64 hex>` digest：
 
 - `DEEPSONAR_COSIGN_IMAGE`

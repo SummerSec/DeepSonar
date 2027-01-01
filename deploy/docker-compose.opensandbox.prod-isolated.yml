@@ -1,12 +1,17 @@
-# Isolate official prod+real+opensandbox resources so a smoke project cannot
-# steal or hijack the production Gateway upstream socket volume (#685) or the
-# admission scan volume.
+# 同机冒烟栈独占网关套接字、准入容器和扫描卷（#685、#2108）。
 services:
   scheduler:
     environment:
       DEEPSONAR_GATEWAY_UPSTREAM_SOCKET_VOLUME: ${OPEN_SANDBOX_POC_GATEWAY_UPSTREAM_VOL:-os-poc-gateway-upstream}
+  image-admission:
+    environment:
+      DEEPSONAR_IMAGE_ADMISSION_INSTANCE_ID: os-poc:${COMPOSE_PROJECT_NAME:-deepsonar}
+      DEEPSONAR_IMAGE_SCAN_VOLUME: ${OPEN_SANDBOX_POC_ADMISSION_VOL:-os-poc-admission-scan}
+      DEEPSONAR_TRIVY_CACHE_VOLUME: ${OPEN_SANDBOX_POC_TRIVY_CACHE_VOL:-os-poc-trivy-cache}
 volumes:
   gateway_upstream:
     name: ${OPEN_SANDBOX_POC_GATEWAY_UPSTREAM_VOL:-os-poc-gateway-upstream}
   admission_scan:
     name: ${OPEN_SANDBOX_POC_ADMISSION_VOL:-os-poc-admission-scan}
+  trivy_cache:
+    name: ${OPEN_SANDBOX_POC_TRIVY_CACHE_VOL:-os-poc-trivy-cache}

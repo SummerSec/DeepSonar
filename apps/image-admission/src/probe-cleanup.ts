@@ -1,10 +1,6 @@
-/**
- * image-admission 扫描器容器清理过滤与后台任务脱敏错误摘要（#1994）。
- *
- * 宿主机侧按 `{{.ID}}\t{{.State}}` 过滤非运行态容器，避免 Docker 与 Podman 4.9.4
- * 在 `--filter status=dead` 等参数上的方言差异导致清理中断。
- */
+import { ADMISSION_PROBE_LABEL, ADMISSION_SCANNER_LABEL } from "./rescan-policy.js";
 
+// 在宿主侧筛选状态，Podman 4.9.4 不支持 Docker 的全部状态过滤参数（#1994）。
 export const NON_RUNNING_SCANNER_STATES: ReadonlySet<string> = new Set([
   "created",
   "exited",
@@ -91,24 +87,60 @@ function summarizeError(error: unknown): RedactedErrorSummary {
   };
 }
 
-/**
- * 解析 `docker ps -a --filter label=... --format '{{.ID}}\t{{.State}}'` 输出，
- * 仅返回处于 `NON_RUNNING_SCANNER_STATES` 的容器 ID（按出现顺序去重）。
- */
-export function parseRemovableScannerContainerIds(output: string): string[] {
-  const ids = new Set<string>();
-  for (const rawLine of output.split(/\r?\n/u)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const sep = line.indexOf("\t");
-    if (sep <= 0) continue;
-    const id = line.slice(0, sep).trim();
-    const state = line.slice(sep + 1).trim().toLowerCase();
-    if (id && NON_RUNNING_SCANNER_STATES.has(state)) {
-      ids.add(id);
+type Docker = (args: string[], timeout: number) => Promise<string>;
+
+function isMissingContainer(error: unknown): boolean {
+  const parts = error && typeof error === "object"
+    ? ["stderr" in error && error.stderr, "stdout" in error && error.stdout, "message" in error && error.message, error]
+    : [error];
+  return parts.some(part => /no such container|container .* (?:not found|does not exist)/i.test(String(part)));
+}
+
+export async function removeAdmissionProbe(docker: Docker, id: string, mode: "owned" | "stale"): Promise<void> {
+  // 后台列出容器后状态仍可能变化。只有扫描自己的收尾路径可以强制停止容器。
+  const args = mode === "owned" ? ["rm", "-f", id] : ["rm", id];
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await docker(args, 120_000);
+      return;
+    } catch (error) {
+      if (isMissingContainer(error)) return;
+      if (attempt === 5) throw error;
+      await new Promise(resolve => setTimeout(resolve, 500 * 2 ** (attempt - 1)));
     }
   }
-  return [...ids];
+}
+
+export async function cleanupAdmissionProbes({ instanceId, docker, activeScanIds }: {
+  instanceId: string;
+  docker: Docker;
+  activeScanIds: () => Promise<ReadonlySet<string>>;
+}): Promise<void> {
+  const candidates = new Map<string, string>();
+  for (const label of [ADMISSION_PROBE_LABEL, ADMISSION_SCANNER_LABEL]) {
+    const listing = await docker([
+      "ps", "-a", "--no-trunc",
+      "--filter", `label=${label}`,
+      "--filter", `label=deepsonar.instance=${instanceId}`,
+      "--format", '{{.ID}}\t{{.State}}\t{{.Label "deepsonar.instance"}}\t{{.Label "deepsonar.resource"}}\t{{.Label "deepsonar.scan"}}',
+    ], 30_000);
+    for (const line of listing.split(/\r?\n/u)) {
+      const [id, state, instance, resource, scanId] = line.split("\t");
+      if (!id || !scanId || instance !== instanceId || `deepsonar.resource=${resource}` !== label) continue;
+      if (state && NON_RUNNING_SCANNER_STATES.has(state.toLowerCase())) candidates.set(id, scanId);
+    }
+  }
+  if (!candidates.size) return;
+  // 导出中的探测仍是 created，已退出的扫描器也可能还在回传结果。先列容器，再查所有进程的在途扫描。
+  const active = await activeScanIds();
+  for (const [id, scanId] of candidates) {
+    if (active.has(scanId)) continue;
+    try {
+      await removeAdmissionProbe(docker, id, "stale");
+    } catch (error) {
+      console.error(formatBackgroundTaskFailure(`cleanupAdmissionProbes:${id.slice(0, 12)}`, error));
+    }
+  }
 }
 
 /**

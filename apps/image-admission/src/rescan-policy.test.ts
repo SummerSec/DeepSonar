@@ -3,10 +3,12 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   ACTIVE_RESCAN_JOB_STATUSES,
+  ADMISSION_PROBE_LABEL,
   ADMISSION_SCANNER_LABEL,
   DEFAULT_FAILED_RESCAN_BACKOFF_SEC,
   DEFAULT_TRIVY_CACHE_VOLUME,
   TRIVY_CACHE_DIR,
+  admissionLabels,
   buildClamavRunArgs,
   buildScannerRunArgs,
   resolveFailedRescanBackoffSec,
@@ -44,6 +46,18 @@ test("resolveTrivyCacheVolume and resolveTrivyDbRepository trim blank values", (
   assert.equal(resolveTrivyDbRepository({ DEEPSONAR_TRIVY_DB_REPOSITORY: "ghcr.io/example/trivy-db:2" }), "ghcr.io/example/trivy-db:2");
 });
 
+test("探测容器记录稳定的实例、当前工作进程与扫描任务", () => {
+  assert.deepEqual(admissionLabels(ADMISSION_PROBE_LABEL, {
+    instanceId: "prod", workerId: "worker-1", scanId: "scan-1",
+  }), [
+    "--label", "deepsonar.managed=true",
+    "--label", "deepsonar.resource=image-admission-probe",
+    "--label", "deepsonar.instance=prod",
+    "--label", "deepsonar.worker=worker-1",
+    "--label", "deepsonar.scan=scan-1",
+  ]);
+});
+
 test("buildScannerRunArgs names, labels, mounts Trivy cache, and leaves syft/cosign free of Trivy flags", () => {
   const name = scannerContainerName("trivy", "12345678-aaaa-bbbb-cccc-000000000000");
   assert.match(name, /^deepsonar-admission-trivy-12345678-aaa-/);
@@ -52,10 +66,11 @@ test("buildScannerRunArgs names, labels, mounts Trivy cache, and leaves syft/cos
     scannerImage: "docker.io/aquasec/trivy@sha256:aaa",
     scannerName: "trivy",
     containerName: name,
+    instanceId: "prod",
     workerId: "admission-test",
     scanId: "scan-1",
     args: ["image", "--scanners", "vuln,secret", "example/image@sha256:bbb"],
-    trivyCacheVolume: "deepsonar_trivy_cache",
+    trivyCacheVolume: "prod_trivy_cache",
     trivyDbRepository: "registry.example/aquasec/trivy-db:2",
   });
   assert.deepEqual(trivyArgs, [
@@ -68,6 +83,8 @@ test("buildScannerRunArgs names, labels, mounts Trivy cache, and leaves syft/cos
     "--label",
     ADMISSION_SCANNER_LABEL,
     "--label",
+    "deepsonar.instance=prod",
+    "--label",
     "deepsonar.worker=admission-test",
     "--label",
     "deepsonar.scan=scan-1",
@@ -76,7 +93,7 @@ test("buildScannerRunArgs names, labels, mounts Trivy cache, and leaves syft/cos
     "-v",
     "/var/run/docker.sock:/var/run/docker.sock",
     "-v",
-    `deepsonar_trivy_cache:${TRIVY_CACHE_DIR}`,
+    `prod_trivy_cache:${TRIVY_CACHE_DIR}`,
     "docker.io/aquasec/trivy@sha256:aaa",
     "image",
     "--cache-dir",
@@ -92,7 +109,9 @@ test("buildScannerRunArgs names, labels, mounts Trivy cache, and leaves syft/cos
     scannerImage: "docker.io/anchore/syft@sha256:ccc",
     scannerName: "syft",
     containerName: "deepsonar-admission-syft-1",
+    instanceId: "prod",
     workerId: "admission-test",
+    scanId: "scan-1",
     args: ["example/image@sha256:bbb", "-o", "cyclonedx-json"],
     trivyCacheVolume: "deepsonar_trivy_cache",
     trivyDbRepository: "registry.example/aquasec/trivy-db:2",
@@ -102,12 +121,14 @@ test("buildScannerRunArgs names, labels, mounts Trivy cache, and leaves syft/cos
   assert.equal(syftArgs.includes("--db-repository"), false);
   assert.equal(syftArgs.includes("--name"), true);
   assert.equal(syftArgs.includes(ADMISSION_SCANNER_LABEL), true);
+  assert.ok(syftArgs.includes("deepsonar.instance=prod"));
 });
 
 test("buildClamavRunArgs preserves isolated network and read-only scan mount with scanner labels", () => {
   const args = buildClamavRunArgs({
     scannerImage: "docker.io/clamav/clamav@sha256:ddd",
     containerName: "deepsonar-admission-clamav-1",
+    instanceId: "smoke",
     workerId: "admission-test",
     scanId: "scan-2",
     scanVolume: "deepsonar_admission_scan",
@@ -122,6 +143,8 @@ test("buildClamavRunArgs preserves isolated network and read-only scan mount wit
     "deepsonar.managed=true",
     "--label",
     ADMISSION_SCANNER_LABEL,
+    "--label",
+    "deepsonar.instance=smoke",
     "--label",
     "deepsonar.worker=admission-test",
     "--label",
@@ -150,6 +173,7 @@ test("image-admission index scopes rescans to current promoted or active jobs, a
   assert.match(source, /buildScannerRunArgs/);
   assert.match(source, /buildClamavRunArgs/);
   assert.match(source, /activeScannerContainers/);
-  assert.match(source, /removeAdmissionProbe\(containerName\)/);
-  assert.match(source, /label=\$\{ADMISSION_SCANNER_LABEL\}/);
+  assert.match(source, /removeAdmissionProbe\(docker, containerName, "owned"\)/);
+  assert.match(source, /admissionLabels\(ADMISSION_PROBE_LABEL, \{ instanceId, workerId, scanId \}\)/);
+  assert.match(source, /"create", \.\.\.probeLabels, resolvedRef/);
 });

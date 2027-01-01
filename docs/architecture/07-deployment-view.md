@@ -1,7 +1,7 @@
 # 07 部署视图
 
 > 状态：**as-built**（#741）。描述生产 Compose、运行时网络、镜像准入、远程 Worker/设备和多副本限制；地址与凭据由部署环境提供。
-> 同步日期：2026-12-31
+> 同步日期：2027-01-01
 
 部署事实来自 `deploy/` 下的 Compose 文件、运行时包和镜像准入代码。下图省略环境变量值、镜像摘要和密钥，仅保留拓扑和连接方向。
 
@@ -79,6 +79,10 @@ flowchart TB
 远程执行使用 `docker-compose.worker.yml`：Worker Agent 注册、心跳并按控制面安排运行时；Scheduler 仍拥有 Job/Attempt、token、快照和 settlement。设备使用 `docker-compose.device-broker.yml` 的独立 rig，Broker 通过短期租约和 allowlist 访问设备，Compose 不给容器 USB passthrough 或 privileged 权限。
 
 ## 镜像准入和运行时路径
+
+同机实例各自使用[独立的扫描卷和 Trivy 缓存卷](../ONE_CLICK_DEPLOYMENT.md#42-image-admission-扫描器镜像)（#2108）。探测与扫描容器用 `deepsonar.instance` 标识实例，未通过 Compose 配置实例标识时默认使用扫描卷名。`deepsonar.worker` 记录工作进程，不决定重启后的清理范围。
+
+[启动和定时清理](../../apps/image-admission/src/probe-cleanup.ts)只回收本实例已停止或尚未启动、且不属于在途扫描的容器。导出中的探测容器仍处于 `created`，所以列出容器后还要核对数据库里的 `claimed`、`running` 扫描。查询失败时保留容器，后台删除不强制停止容器。
 
 Scheduler 官方清单刷新的间隔配置与定时器输入均受边界校验；无效值沿用安全默认值，`0` 不表示停用。规则及回归入口见[清单刷新时序](../RUNTIME_IMAGE_REGISTRY_CONTRACT.md#scheduler-refresh-timing)。这不改变部署网络、镜像信任或历史 Job 快照。
 
