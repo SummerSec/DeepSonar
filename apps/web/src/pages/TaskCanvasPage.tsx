@@ -192,10 +192,12 @@ export function TaskCanvasPage() {
   const traceFinding = searchParams.get("traceFinding");
   const focusNode = searchParams.get("focusNode");
 
-  const [meta, setMeta] = useState<CanvasData["canvas"] | null>(null);
-  const [canvasLoadError, setCanvasLoadError] = useState<string | null>(null);
+  const [loadedMeta, setMeta] = useState<CanvasData["canvas"] | null>(null);
+  const meta = loadedMeta && loadedMeta.id === canvasId ? loadedMeta : null;
+  const [loadFailure, setLoadFailure] = useState<{ id: string; message: string } | null>(null);
+  const canvasLoadError = !meta && loadFailure && loadFailure.id === canvasId ? loadFailure.message : null;
   const [canvasRetryKey, setCanvasRetryKey] = useState(0);
-  const [nodes, setNodes] = useState<CanvasNode[]>([]);
+  const [loadedNodes, setNodes] = useState<CanvasNode[]>([]);
   const [nodesCanvasId, setNodesCanvasId] = useState<string | null>(null);
   const [facts, setFacts] = useState<FactSummary[]>([]);
   const { factsSummary, findingsSummary, factsSummaryError, findingsSummaryError } = useTaskOverviewStats(projectId, canvasId);
@@ -243,11 +245,6 @@ export function TaskCanvasPage() {
     settled: boolean;
   }>({ scope: "", report: null, error: null, settled: false });
   const reportGenerationRef = useRef(0);
-  const reportScope = `${projectId ?? ""}:${canvasId ?? ""}`;
-  const currentReportState = reportState.scope === reportScope ? reportState : null;
-  const taskReport = currentReportState?.report ?? null;
-  const taskReportError = currentReportState?.error ?? null;
-  const reportReady = currentReportState?.settled ?? false;
   const [findingTrace, setFindingTrace] = useState<FindingTrace | null>(null);
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerNode, setComposerNode] = useState<CanvasNode | null>(null);
@@ -256,13 +253,18 @@ export function TaskCanvasPage() {
   const [ignoreBusyId, setIgnoreBusyId] = useState<string | null>(null);
   const prefUserKey = humanInterventionUiPrefUserKey(me);
   const reportAuthScopeKey = `${prefUserKey}:${getAuthGeneration()}`;
+  const reportScope = JSON.stringify([projectId, canvasId, reportAuthScopeKey]);
+  const currentReportState = reportState.scope === reportScope ? reportState : null;
+  const taskReport = currentReportState?.report ?? null;
+  const taskReportError = currentReportState?.error ?? null;
+  const reportReady = currentReportState?.settled ?? false;
   const jobsPage = useCursorPageLoad(JSON.stringify([projectId, canvasId, prefUserKey]));
   const refreshJobsRef = useRef<() => void>(() => {});
-  const scopedNodes = useMemo(() => nodesCanvasId === canvasId ? nodes : [], [canvasId, nodes, nodesCanvasId]);
-  const humanInterventionSources = useMemo(() => listHumanInterventions(scopedNodes), [scopedNodes]);
+  const nodes = useMemo(() => nodesCanvasId === canvasId ? loadedNodes : [], [canvasId, loadedNodes, nodesCanvasId]);
+  const humanInterventionSources = useMemo(() => listHumanInterventions(nodes), [nodes]);
   const humanDetailNodes = useMemo(() => humanInterventionSources.map((item) => item.node), [humanInterventionSources]);
   const composerRequestNode = composerOpen && composerCanvasId === canvasId
-    ? scopedNodes.find(node => node.id === composerInterventionId) ?? null : null;
+    ? nodes.find(node => node.id === composerInterventionId) ?? null : null;
   const { entries: humanDetailEntries, retry: retryHumanDetail } = useHumanInterventionDetails(canvasId ?? "", humanDetailNodes, composerRequestNode);
   const humanInterventions = useMemo(
     () => mergeHumanInterventionDetails(humanInterventionSources, humanDetailEntries),
@@ -270,7 +272,7 @@ export function TaskCanvasPage() {
   );
   const undisplayedPendingInterventions = Math.max(
     0,
-    countPendingHumanInterventions(scopedNodes) - humanInterventionSources.filter((item) => item.pending).length,
+    countPendingHumanInterventions(nodes) - humanInterventionSources.filter((item) => item.pending).length,
   );
   const composerIntervention = composerRequestNode
     ? mergeHumanInterventionDetails(listHumanInterventions([composerRequestNode]), humanDetailEntries)[0] ?? null : null;
@@ -293,9 +295,9 @@ export function TaskCanvasPage() {
     setJobsHasMore(false);
     paginationRef.current = { jobs: null, facts: null };
     setMeta(null);
+    setLoadFailure(null);
     setNodes([]);
     setNodesCanvasId(null);
-    setReportState({ scope: `${projectId}:${canvasId}`, report: null, error: null, settled: false });
     setConvergence(null);
     setError(null);
     setComposerOpen(false);
@@ -334,7 +336,7 @@ export function TaskCanvasPage() {
 
   useEffect(() => {
     if (!projectId || !canvasId) return;
-    const scope = `${projectId}:${canvasId}`;
+    const scope = reportScope;
     const generation = ++reportGenerationRef.current;
     setReportState({ scope, report: null, error: null, settled: false });
     return startWorkbenchReportSummaryPolling({
@@ -364,7 +366,7 @@ export function TaskCanvasPage() {
         setReportState({ scope, report: null, error: msg, settled: true });
       },
     });
-  }, [projectId, canvasId, reportAuthScopeKey]);
+  }, [projectId, canvasId, reportAuthScopeKey, reportScope]);
 
   useEffect(() => {
     if (!canvasId) return;
@@ -447,15 +449,15 @@ export function TaskCanvasPage() {
     setNodes(canvas.nodes ?? []);
     setConvergence(canvas.convergence ?? parseConvergenceFromTarget(canvas.canvas?.target_json));
     setNodesCanvasId(canvasId ?? null);
-    setCanvasLoadError(null);
+    setLoadFailure(null);
   }, [canvasId]);
 
   const onCanvasLoadError = useCallback((err: string | null) => {
-    setCanvasLoadError(err);
-  }, []);
+    setLoadFailure(canvasId && err ? { id: canvasId, message: err } : null);
+  }, [canvasId]);
 
   const retryCanvasLoad = useCallback(() => {
-    setCanvasLoadError(null);
+    setLoadFailure(null);
     setCanvasRetryKey((key) => key + 1);
   }, []);
 
@@ -876,7 +878,7 @@ export function TaskCanvasPage() {
   };
   const openHumanReply = (target: CanvasNode | null, requested?: HumanInterventionItem) => {
     const targetJobId = target?.job_id ?? (typeof target?.body_json?.job_id === "string" ? target.body_json.job_id : null);
-    const intervention = requested ?? listHumanInterventions(scopedNodes, scopedNodes.length).find((item) => item.jobId === targetJobId && item.pending);
+    const intervention = requested ?? listHumanInterventions(nodes, nodes.length).find((item) => item.jobId === targetJobId && item.pending);
     setComposerNode(target);
     setComposerInterventionId(intervention?.node.id ?? null);
     setComposerCanvasId(canvasId ?? null);
@@ -1003,10 +1005,9 @@ export function TaskCanvasPage() {
     { key: "report", icon: FileText },
   ];
 
-  const currentMeta = meta && meta.id === canvasId ? meta : null;
   const statsReady = (Boolean(findingsSummary) || Boolean(findingsSummaryError))
     && (Boolean(factsSummary) || Boolean(factsSummaryError));
-  const overviewReady = Boolean(currentMeta) && statsReady;
+  const overviewReady = Boolean(meta) && statsReady;
 
   return (
     <TaskWorkbenchShell
@@ -1017,20 +1018,22 @@ export function TaskCanvasPage() {
       header={(
         <TaskWorkbenchHeader
           projectId={projectId}
-          title={currentMeta?.title ?? "加载任务…"}
+          title={meta?.title ?? (canvasLoadError ? "任务信息加载失败" : "加载任务…")}
           outcome={outcome}
           statusLines={statusLines}
           findingProtocol={findingProtocol}
           decisionLabel={decisionLabel}
-          createdAt={currentMeta?.created_at}
+          createdAt={meta?.created_at}
           startExecValue={startExecValue}
           startExecTitle={startExecTitle}
           lifecycleActive={lifecycleActive}
           executionElapsed={executionElapsed}
-          startedAt={currentMeta?.started_at}
+          startedAt={meta?.started_at}
           endValue={isScheduled ? "定时等待" : lifecycleActive ? "进行中" : taskLifecycle.endedAt ? formatTime(taskLifecycle.endedAt) : "—"}
           endTitle={taskLifecycle.endedAt && !lifecycleActive ? formatTime(taskLifecycle.endedAt) : undefined}
           countsReady={overviewReady}
+          loadFailed={Boolean(canvasLoadError)}
+          reportState={!reportReady ? "loading" : taskReportError && !taskReport ? "unavailable" : "ready"}
           onOpenStat={openOverviewStat}
           onOpenReport={() => setTab("report")}
           collapsed={headerCollapsed}
@@ -1260,7 +1263,7 @@ export function TaskCanvasPage() {
           prefs={interventionPrefs}
           ignoreBusyId={ignoreBusyId}
           onPrefsChange={updateInterventionPrefs}
-          onReply={(item) => openHumanReply(humanMessageTargetNodeFromContext(item.node, scopedNodes, jobs), item)}
+          onReply={(item) => openHumanReply(humanMessageTargetNodeFromContext(item.node, nodes, jobs), item)}
           onIgnore={(item) => void ignoreIntervention(item)}
           onOpenFinding={(findingId) => setQuery("finding", findingId)}
           onOpenJob={(jobId) => setQuery("job", jobId)}
@@ -1297,7 +1300,7 @@ export function TaskCanvasPage() {
               })}
             />
             {tab === "canvas" && mapMode === "surface" && (
-              <div className="absolute inset-0 z-20"><SurfaceTreeView canvasId={canvasId} projectId={projectId} taskTitle={currentMeta?.title} active onOpenFinding={(id) => setQuery("finding", id)} /></div>
+              <div className="absolute inset-0 z-20"><SurfaceTreeView canvasId={canvasId} projectId={projectId} taskTitle={meta?.title} active onOpenFinding={(id) => setQuery("finding", id)} /></div>
             )}
           </div>
         </div>
@@ -1309,11 +1312,11 @@ export function TaskCanvasPage() {
               actions={pendingActions}
               trace={trace}
               confirmedFindings={findingsForProjection.filter((finding) => finding.verify_status === "confirmed")}
-              unfinishedDiagnostic={currentMeta?.unfinished_diagnostic}
+              unfinishedDiagnostic={meta?.unfinished_diagnostic}
               reportError={taskReportError}
               reportLoading={!reportReady}
               loading={!overviewReady}
-              loadError={!currentMeta ? canvasLoadError : null}
+              loadError={canvasLoadError}
               onRetry={retryCanvasLoad}
               onOpenFinding={(findingId) => setQuery("finding", findingId)}
               onOpenAction={openAction}

@@ -321,8 +321,8 @@ export function useCanvasSync({
   }, [canvasId, active]);
 
   useEffect(() => {
-    if (data) onData?.(data);
-  }, [data, onData]);
+    if (data && data.canvas_id === canvasId) onData?.(data);
+  }, [canvasId, data, onData]);
 
   return {
     data,

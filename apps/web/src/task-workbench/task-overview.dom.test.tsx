@@ -1185,7 +1185,7 @@ test("#2117 TaskCanvasPage 页面级冷加载：顶栏与总览统一就绪、�
     assert.equal(statValue(findStatCard(doc, "已确认")), "1");
     assert.equal(statValue(findStatCard(doc, "待人工")), "1");
     assert.ok(doc.querySelector('[aria-busy="true"][aria-label="加载报告状态…"]'), "报告在途期间应显示加载占位");
-    assert.doesNotMatch(doc.body.textContent ?? "", /尚未生成/);
+    assert.doesNotMatch(doc.body.textContent ?? "", /尚未生成|报告未生成|交付未生成/);
 
     // 4. Report resolves: report card displays version.
     await act(async () => {
@@ -1245,6 +1245,7 @@ test("#2117 TaskCanvasPage 元数据首屏加载失败时展示错误与重试�
     const alertBox = doc.querySelector('[role="alert"]');
     assert.ok(alertBox, "首屏元数据失败必须展示错误态而不是卡死在骨架");
     assert.match(alertBox.textContent ?? "", /任务信息加载失败/);
+    assert.doesNotMatch(doc.querySelector(".task-workbench-header")?.textContent ?? "", /加载任务…|状态加载中/);
     assert.match(alertBox.textContent ?? "", /HTTP 503 service unavailable/);
     assert.equal(doc.querySelector('[aria-busy="true"][aria-label="加载任务总览…"]'), null);
 

@@ -630,3 +630,41 @@ test("#2117 工作台切换 A -> B（未返回）-> A 时报告保持加载态�
   assert.equal(env.dom.window.document.querySelector('[aria-busy="true"][aria-label="加载报告状态…"]'), null);
   assert.match(env.dom.window.document.body.textContent ?? "", /v2/);
 });
+
+test("#2117 首次报告查询失败、恢复为空和撤权时，顶栏与总览只在确认空结果时展示未生成", async (context) => {
+  const env = await setupDom(context);
+  const requests: Array<{ projectId: string; canvasId: string; deferred: Deferred<ProjectReportAggregation> }> = [];
+  api.projectReports = (projectId, opts, signal) => {
+    const deferred = createDeferred<ProjectReportAggregation>(signal);
+    requests.push({ projectId, canvasId: opts?.canvas_id ?? "", deferred });
+    return deferred.promise;
+  };
+
+  const router = createMemoryRouter([{
+    path: "/projects/:projectId/tasks/:canvasId",
+    element: (
+      <AuthProvider><RequireAuth><ConfirmDialogProvider><env.TaskCanvasPage /></ConfirmDialogProvider></RequireAuth></AuthProvider>
+    ),
+  }], { initialEntries: ["/projects/project-a/tasks/task-a?tab=overview"] });
+  context.after(() => router.dispose());
+
+  await act(async () => env.root.render(<RouterProvider router={router} />));
+  await env.flush();
+  const text = () => env.dom.window.document.body.textContent ?? "";
+  assert.doesNotMatch(text(), /尚未生成|报告未生成|交付未生成/);
+  await act(async () => requests[0].deferred.reject(makeHttpError(503, "暂时无法查询")));
+  await env.flush();
+  assert.match(text(), /报告状态暂不可用/);
+  assert.match(text(), /报告暂不可用/);
+  assert.doesNotMatch(text(), /尚未生成|报告未生成|交付未生成/);
+  await env.advance(5000);
+  await act(async () => requests[1].deferred.resolve(makeAggregation("project-a", "task-a", [])));
+  await env.flush();
+  assert.match(text(), /报告未生成/);
+  assert.match(text(), /尚未生成/);
+  await env.advance(5000);
+  await act(async () => requests[2].deferred.reject(makeHttpError(403, "forbidden")));
+  await env.flush();
+  assert.match(text(), /无权查看任务报告/);
+  assert.doesNotMatch(text(), /尚未生成|报告未生成|交付未生成/);
+});
