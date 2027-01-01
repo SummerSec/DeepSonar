@@ -260,9 +260,12 @@ export function isPendingHumanIntervention(node: CanvasNode): boolean {
   return HUMAN_INTERVENTION_PENDING_STATUSES.has(node.status ?? "");
 }
 
-/** Operator can dismiss an open intervention; processed/history only hide. */
-export function canIgnoreHumanIntervention(node: CanvasNode): boolean {
-  return isPendingHumanIntervention(node);
+/** 忽略只处理人工节点。关联运行状态尚未加载时，不猜测它是否仍需回复。 */
+export function canIgnoreHumanIntervention(node: CanvasNode, jobs: readonly HumanMessageJobRef[]): boolean {
+  if (!isPendingHumanIntervention(node)) return false;
+  if (!node.job_id) return true;
+  const job = jobs.find(row => row.id === node.job_id);
+  return Boolean(job?.status && !jobCanReceiveHumanReply(job));
 }
 
 export function humanInterventionJobId(node: CanvasNode): string | null {

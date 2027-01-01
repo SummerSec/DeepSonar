@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { HumanRequestGuidance, validateHumanOpenUIFormSource } from "@deepsonar/shared-types";
 import { api, type CanvasNode } from "./api";
-import { humanInterventionJobId, isPendingHumanIntervention, subjectFindingId, type HumanInterventionItem } from "./human-messages";
+import { humanInterventionJobId, isIgnoredHumanIntervention, isPendingHumanIntervention, subjectFindingId, type HumanInterventionItem } from "./human-messages";
 
 export type HumanInterventionDetailEntry =
   | { status: "loading"; updatedAt: string }
@@ -129,7 +129,8 @@ export function mergeHumanInterventionDetails(
   return items.map((item) => {
     const detail = details.get(item.node.id);
     const loaded = detail?.status === "loaded" && detail.updatedAt === item.node.updated_at ? detail.node : null;
-    const node = loaded ?? item.node;
+    // 忽略接口已确认成功时，旧版本的明细不能把待办重新打开。
+    const node = loaded && !isIgnoredHumanIntervention(item.node) ? loaded : item.node;
     const body = node.body_json;
     const parsedGuidance = HumanRequestGuidance.safeParse(body.guidance);
     const rawOpenUIForm = typeof body.openui_form === "string" ? body.openui_form : null;

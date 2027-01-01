@@ -54,6 +54,7 @@ import { HumanInterventionBanner } from "../HumanInterventionBanner";
 import { HumanFactCard } from "../HumanFactCard";
 import { HumanMessageComposer } from "../HumanMessageComposer";
 import {
+  canIgnoreHumanIntervention,
   humanInterventionUiPrefUserKey,
   countPendingHumanInterventions,
   humanInterventionKindLabel,
@@ -863,31 +864,22 @@ export function TaskCanvasPage() {
     }
   };
   const ignoreIntervention = async (item: HumanInterventionItem) => {
-    if (!canvasId) return;
+    if (!canvasId || ignoreBusyId || !item.pending || !canIgnoreHumanIntervention(item.node, jobs)) return;
     const requestCanvasId = canvasId;
     const requestGeneration = taskGenerationRef.current.generation;
     const isCurrent = () => requestGeneration === taskGenerationRef.current.generation && isCurrentHumanTaskCallback(requestCanvasId, activeCanvasIdRef.current);
     setIgnoreBusyId(item.node.id);
-    let ignored = false;
     try {
-      const result = await api.ignoreHumanIntervention(requestCanvasId, item.node.id);
-      ignored = true;
+      await api.ignoreHumanIntervention(requestCanvasId, item.node.id);
       if (!isCurrent()) return;
-      setNodes((current) => current.map((node) => (
-        node.id === item.node.id
-          ? { ...node, status: "ignored", body_json: { ...node.body_json, resolution: "ignored" } }
-          : result.job_resumed && result.job_id && node.job_id === result.job_id && (node.node_type === "job" || node.node_type === "intent" || node.node_type === "report")
-            ? { ...node, status: "pending" }
-            : node
-      )));
-      const js = await api.jobsPage({ canvas_id: requestCanvasId, limit: 50 });
-      if (!isCurrent()) return;
-      setJobs(js.items);
-      flash(result.job_resumed ? "已忽略并继续推进" : "已忽略");
+      setNodes((current) => current.map((node) => node.id === item.node.id
+        ? { ...node, status: "ignored", body_json: { ...node.body_json, resolution: "ignored" } }
+        : node));
+      flash("已忽略");
     } catch (error) {
       if (!isCurrent()) return;
-      if (ignored) flash(`已忽略，但刷新 Job 列表失败：${error instanceof Error ? error.message : error}`, "warn");
-      else flash(`忽略失败：${error instanceof Error ? error.message : error}`, "error");
+      flash(`忽略失败：${error instanceof Error ? error.message : error}`, "error");
+      refreshJobsRef.current();
     } finally {
       if (isCurrent()) setIgnoreBusyId(null);
     }
@@ -938,10 +930,16 @@ export function TaskCanvasPage() {
   }, [jobKeyword, jobRoleTypeFilters, jobStatusFilters, jobs]);
   const hasJobFilters = Boolean(jobStatusFilters.length || jobRoleTypeFilters.length || jobKeyword);
   // 操作列的按钮只在可回复 / 有待处理介入 / Job 活动时出现；整列没有动作时不占宽度。
+  const ignorableByJob = new Map<string, HumanInterventionItem>();
+  for (const item of humanInterventions) {
+    if (item.node.job_id && item.pending && canIgnoreHumanIntervention(item.node, jobs)) {
+      ignorableByJob.set(item.node.job_id, item);
+    }
+  }
   const jobRowHasActions = visibleJobs.some(
     (job) =>
       jobCanReceiveHumanReply(job) ||
-      humanInterventions.some((row) => row.jobId === job.id && row.pending) ||
+      ignorableByJob.has(job.id) ||
       ACTIVE_JOB.has(job.status) ||
       RESUMABLE_JOB.has(job.status),
   );
@@ -1211,6 +1209,7 @@ export function TaskCanvasPage() {
       {humanInterventions.length > 0 && (
         <HumanInterventionBanner
           items={humanInterventions}
+          jobs={jobs}
           undisplayedPendingCount={undisplayedPendingInterventions}
           prefs={interventionPrefs}
           ignoreBusyId={ignoreBusyId}
@@ -1436,13 +1435,13 @@ export function TaskCanvasPage() {
                               <PaperPlaneTilt size={12} /> 回复
                             </button>
                           ) : undefined}>
-                          {humanInterventions.some((row) => row.jobId === j.id && row.pending) && (
+                          {ignorableByJob.has(j.id) && (
                             <button
                               type="button"
                               disabled={ignoreBusyId !== null}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                const item = humanInterventions.find((row) => row.jobId === j.id && row.pending);
+                                const item = ignorableByJob.get(j.id);
                                 if (item) void ignoreIntervention(item);
                               }}
                               className="run-action-item"

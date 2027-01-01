@@ -344,7 +344,10 @@ test("open human interventions can be ignored; processed history cannot", () => 
     body_json: { message_id: "message-1", reason: "已投递说明" },
   });
   assert.equal(isPendingHumanIntervention(pending), true);
-  assert.equal(canIgnoreHumanIntervention(pending), true);
+  assert.equal(canIgnoreHumanIntervention(pending, []), false);
+  assert.equal(canIgnoreHumanIntervention(pending, [{ id: "job-1", status: "waiting_human" }]), false);
+  assert.equal(canIgnoreHumanIntervention(pending, [{ id: "job-1", status: "running" }]), true);
+  assert.equal(canIgnoreHumanIntervention({ ...pending, job_id: null }, []), true);
   assert.equal(isPendingHumanIntervention(node({
     id: "human-expired",
     node_type: "human",
@@ -352,8 +355,8 @@ test("open human interventions can be ignored; processed history cannot", () => 
     job_id: "job-1",
     body_json: { reason: "过期请求", resolution: "expired" },
   })), false);
-  assert.equal(canIgnoreHumanIntervention(ignored), false);
-  assert.equal(canIgnoreHumanIntervention(delivered), false);
+  assert.equal(canIgnoreHumanIntervention(ignored, []), false);
+  assert.equal(canIgnoreHumanIntervention(delivered, []), false);
   assert.equal(openHumanInterventionForJob([pending, ignored], "job-1")?.id, "human-open");
   const listed = listHumanInterventions([delivered, pending, ignored]);
   assert.deepEqual(listed.map((item) => item.node.id), ["human-open", "human-msg", "human-ignored"]);
