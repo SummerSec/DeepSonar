@@ -76,16 +76,6 @@ export function FactDetailPanel({
     };
   }, [load]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      if (document.querySelector('[role="alertdialog"]')) return;
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
-
   const fact = detail?.fact;
   const finding = detail?.finding ?? null;
   const job = detail?.job ?? null;

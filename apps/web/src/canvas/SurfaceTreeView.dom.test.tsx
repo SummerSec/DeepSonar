@@ -274,6 +274,36 @@ test("场景 1/4/5：细粒度权限分裂（有 tasks:read 无 findings:read）
 
     // 3. 首屏防泄漏：不回显 query 中的敏感 token、未命中模板路径合成短标记（普通与编码）与未知 HTTP 方法合成标记
     assert.doesNotMatch(text, /LEAK_IN_KEY|mk-plain|mk-enc|mk%2Denc|MKMETH7A/i);
+
+    const node = env.container.querySelector<HTMLElement>(".react-flow__node");
+    assert.ok(node);
+    act(() => node.click());
+    const drawer = () => env.container.querySelector('[data-testid="surface-detail-drawer"]');
+    assert.ok(drawer());
+    const escape = (options: KeyboardEventInit = {}, consumed = false) => {
+      const event = new window.KeyboardEvent("keydown", { key: "Escape", cancelable: true, ...options });
+      if (consumed) event.preventDefault();
+      act(() => { window.dispatchEvent(event); });
+    };
+    for (const role of ["dialog", "alertdialog", "listbox"]) {
+      const overlay = document.createElement("div");
+      overlay.setAttribute("role", role);
+      if (role === "listbox") overlay.className = "searchable-select-popup";
+      document.body.appendChild(overlay);
+      escape();
+      assert.ok(drawer(), role);
+      overlay.remove();
+    }
+    escape({ isComposing: true });
+    escape({ ctrlKey: true });
+    escape({}, true);
+    assert.ok(drawer());
+    const permanentList = document.createElement("div");
+    permanentList.setAttribute("role", "listbox");
+    document.body.appendChild(permanentList);
+    escape();
+    assert.equal(drawer(), null);
+    permanentList.remove();
   } finally {
     env.cleanup();
   }

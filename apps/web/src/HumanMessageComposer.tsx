@@ -1,3 +1,4 @@
+import { ownsDrawerEscape } from "./components/interactions/drawer-escape";
 import { validateHumanOpenUIFormSource, type HumanOpenUIFormValues } from "@deepsonar/shared-types";
 import { CheckCircle, File, PaperPlaneTilt, UploadSimple, X } from "@phosphor-icons/react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
@@ -48,6 +49,7 @@ export function HumanMessageComposer({
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
+  const dialogRef = useRef<HTMLElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const nodeEligible = isReplyableHumanMessageTarget(selectedNode, jobs);
   const [targetKind, setTargetKind] = useState<"hub" | "job" | null>(nodeEligible ? "job" : null);
@@ -71,6 +73,15 @@ export function HumanMessageComposer({
     if (targetKind === "job" && waitingJob) setReplyPurposes((cur) => (cur.job ? cur : { ...cur, job: true }));
     if (targetKind === "hub" && waitingHub) setReplyPurposes((cur) => (cur.hub ? cur : { ...cur, hub: true }));
   }, [targetKind, waitingHub, waitingJob]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!ownsDrawerEscape(event, dialogRef.current)) return;
+      event.preventDefault();
+      if (!busy) onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [busy, onClose]);
   const activeWaiting = targetKind === "job" ? Boolean(waitingJob) : targetKind === "hub" ? waitingHub : false;
   const activeReplyPurpose = targetKind === "job" ? replyPurposes.job : targetKind === "hub" ? replyPurposes.hub : false;
   const activeRequestJobId = targetKind === "job" && waitingJob ? jobId : targetKind === "hub" && waitingHubJob ? waitingHubJob.id : null;
@@ -202,7 +213,7 @@ export function HumanMessageComposer({
 
   return (
     <div className="theme-overlay human-message-layer" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && !busy && onClose()}>
-      <section className="theme-drawer human-message-composer" role="dialog" aria-modal="true" aria-labelledby={`${inputId}-title`}>
+      <section ref={dialogRef} className="theme-drawer human-message-composer" role="dialog" aria-modal="true" aria-labelledby={`${inputId}-title`}>
         <header>
           <div>
             <h2 id={`${inputId}-title`}>发送人工消息</h2>

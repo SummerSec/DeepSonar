@@ -135,6 +135,7 @@ export function useCanvasSync({
       // 详情抽屉的 Escape 仅消费属于本抽屉（aside）的事件；外部按钮聚焦不关闭抽屉也不抢占 Escape (#1601 / #1609)。
       if (canvasRoot && !canvasRoot.contains(target)) return;
       if (!target.closest("aside")) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
       if (target.closest("input, textarea, select, [contenteditable=\"true\"], [role=\"dialog\"], [role=\"alertdialog\"], [role=\"listbox\"], [role=\"menu\"]")) return;
       event.preventDefault();
       clearSelected();
