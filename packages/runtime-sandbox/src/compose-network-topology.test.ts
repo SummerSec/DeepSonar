@@ -102,12 +102,16 @@ function render(...files: string[]): Stack {
   return stack;
 }
 
-/** Resolve compose interpolation using defaults only (innermost first). */
-function interpolate(value: string): string {
+/** 从内向外展开 Compose 变量。只读测试指定的值，不读取宿主环境。 */
+function interpolate(value: string, env: Record<string, string> = {}): string {
   let out = value.replace(/\$\$/g, "\u0000");
   const pattern = /\$\{([A-Za-z0-9_]+)(?:(:?[-?])([^${}]*))?\}/;
   for (let guard = 0; guard < 50 && pattern.test(out); guard++) {
-    out = out.replace(pattern, (_m, _name, op: string | undefined, rest: string | undefined) => (op && op.endsWith("-") ? rest ?? "" : ""));
+    out = out.replace(pattern, (_m, name: string, op: string | undefined, rest: string | undefined) => {
+      const configured = env[name];
+      if (configured !== undefined && (configured || !op?.startsWith(":"))) return configured;
+      return op?.endsWith("-") ? rest ?? "" : "";
+    });
   }
   return out.replace(/\u0000/g, "$");
 }
@@ -144,7 +148,7 @@ function referencedServices(stack: Stack, self: string): string[] {
     ...strings(svc.command),
     ...strings(svc.entrypoint),
     ...strings(isRecord(svc.healthcheck) ? svc.healthcheck.test : undefined),
-  ].map(interpolate);
+  ].map(value => interpolate(value));
   const found = new Set<string>(implicitReferences(self, envMap(svc.environment)));
   // host in "scheme://host", "user@host", "-h host" or a bare "host:port"; a URL scheme is not a host.
   const hostPattern = /(?:\/\/|@|(?:^|\s)-h\s+|^)([a-z][a-z0-9_.-]*)(?=:(?!\/\/)|\/|\s|$)/gm;
@@ -233,7 +237,7 @@ for (const [label, files] of BRIDGE_STACKS) {
   });
 }
 
-test("#685 isolated smoke overlay never reuses the production upstream socket volume", () => {
+test("#685、#2108 同机冒烟栈隔离生产网关、镜像准入和 Trivy 缓存", () => {
   const prod = render("docker-compose.prod.yml", "docker-compose.real.yml", "docker-compose.opensandbox.prod.yml");
   const isolated = render(
     "docker-compose.prod.yml",
@@ -246,6 +250,34 @@ test("#685 isolated smoke overlay never reuses the production upstream socket vo
   assert.equal(prodName, "deepsonar-gateway-upstream");
   assert.notEqual(isolatedName, prodName);
   assert.equal(interpolate(envMap(isolated.services.scheduler!.environment).DEEPSONAR_GATEWAY_UPSTREAM_SOCKET_VOLUME ?? ""), isolatedName);
+
+  const admission = (stack: Stack) => envMap(stack.services["image-admission"]!.environment);
+  for (const [key, variable, target, defaultName, smokeVariable] of [
+    ["admission_scan", "DEEPSONAR_IMAGE_SCAN_VOLUME", "/scan", "deepsonar_admission_scan", "OPEN_SANDBOX_POC_ADMISSION_VOL"],
+    ["trivy_cache", "DEEPSONAR_TRIVY_CACHE_VOLUME", "/var/cache/trivy", "deepsonar_trivy_cache", "OPEN_SANDBOX_POC_TRIVY_CACHE_VOL"],
+  ] as const) {
+    const binding = (stack: Stack) => {
+      const name = admission(stack)[variable];
+      assert.ok(name);
+      assert.equal(stack.volumes[key]?.name, name);
+      assert.ok(strings(stack.services["image-admission"]!.volumes).includes(`${key}:${target}`));
+      return name;
+    };
+    const production = binding(prod);
+    const smoke = binding(isolated);
+    assert.equal(interpolate(production), defaultName);
+    assert.ok(interpolate(smoke));
+    assert.notEqual(interpolate(smoke), defaultName);
+    const overrides = { [variable]: "prod-custom", [smokeVariable]: "smoke-custom" };
+    assert.equal(interpolate(production, overrides), "prod-custom");
+    assert.equal(interpolate(smoke, overrides), "smoke-custom");
+  }
+  const instance = (stack: Stack, env: Record<string, string>) =>
+    interpolate(admission(stack).DEEPSONAR_IMAGE_ADMISSION_INSTANCE_ID ?? "", env);
+  assert.equal(instance(prod, { COMPOSE_PROJECT_NAME: "prod" }), "prod");
+  const shared = { COMPOSE_PROJECT_NAME: "smoke", DEEPSONAR_IMAGE_ADMISSION_INSTANCE_ID: "prod" };
+  assert.equal(instance(prod, shared), "prod");
+  assert.equal(instance(isolated, shared), "os-poc:smoke");
 });
 
 test("#685 host stack: loopback data plane and host-ingress proxy upstream without DNS", () => {
