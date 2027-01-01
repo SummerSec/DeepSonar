@@ -83,6 +83,7 @@ test("skill discovery: deepsonar-rea-cli is listed with a pullable selector and 
   const body = pulled.skill.files["SKILL.md"];
   assert.ok(body, "pulled skill must include SKILL.md");
   // reverse-runtime.json pins the SKILL.md bytes; the pulled body must be that exact file.
+  assert.equal(body, readFileSync(path.join(repoRoot, reverseRuntime.skill.path), "utf8"));
   assert.equal(`sha256:${createHash("sha256").update(body).digest("hex")}`, reverseRuntime.skill.content_hash);
   assert.match(body, /binary\.rea\.cli/);
   assert.match(body, /deepsonar-reverse/);
@@ -111,7 +112,7 @@ test("capability discovery: binary.rea.cli is searchable and describable next to
   const described = describeCapability(records, { id: REA_CLI_CAPABILITY_ID });
   assert.equal(described.repair.length, 0);
   assert.deepEqual(described.cli_capability?.compatible_images, ["deepsonar-reverse"]);
-  assert.ok(described.cli_capability?.manual_paths.includes(reverseRuntime.skill.path));
+  assert.deepEqual(described.cli_capability?.manual_paths, ["agent-harness/runtime-manuals/catalog.json#deepsonar-reverse/rea"]);
 });
 
 test("admission: binary.rea.cli freezes only on deepsonar-reverse and matches the runtime manifest", () => {

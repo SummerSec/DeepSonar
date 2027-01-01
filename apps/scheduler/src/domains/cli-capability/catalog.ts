@@ -14,8 +14,8 @@ import {
   type CapabilityCatalogRecord,
 } from "../capability-pack/catalog.js";
 
-/** Official images that inherit or re-pin base CLI utilities (git/rg/jq/file/unzip/xz + coreutils/tar). */
-export const BASE_CLI_COMPATIBLE_IMAGES = [
+/** 通用工具既有随基础层继承的，也有在独立镜像中安装的。 */
+const COMMON_CLI_COMPATIBLE_IMAGES = [
   "deepsonar-base",
   "deepsonar-audit",
   "deepsonar-kali-minimal",
@@ -29,6 +29,9 @@ export const BASE_CLI_COMPATIBLE_IMAGES = [
   "deepsonar-mobile",
   "deepsonar-reverse",
 ] as const;
+
+// Kali 使用独立根文件系统，不经过 Dockerfile.agent 的 fd 安装层。
+export const BASE_CLI_COMPATIBLE_IMAGES = COMMON_CLI_COMPATIBLE_IMAGES.filter((key) => key !== "deepsonar-kali-minimal");
 
 const DEFAULT_LIMITS = {
   max_calls_per_job: 0,
@@ -67,7 +70,7 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     tool: "rg",
     tool_version: "image-pinned",
     binaries: ["rg"],
-    compatible_images: [...BASE_CLI_COMPATIBLE_IMAGES],
+    compatible_images: [...COMMON_CLI_COMPATIBLE_IMAGES],
     default_available: true,
     permissions: ["read_workspace"],
     network: "disabled",
@@ -86,10 +89,9 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     version: "1.0.0",
     tool: "fd",
     tool_version: "image-pinned",
-    binaries: ["fd", "fdfind"],
-    // Phase-1: registered but not yet apt-pinned in Dockerfile.agent (follow-up: fd-find + symlink).
-    compatible_images: [],
-    default_available: false,
+    binaries: ["fd"],
+    compatible_images: [...BASE_CLI_COMPATIBLE_IMAGES],
+    default_available: true,
     permissions: ["read_workspace"],
     network: "disabled",
     limits: { ...DEFAULT_LIMITS },
@@ -98,11 +100,8 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     non_inferable_conclusions: [...NON_FINDING, "File discovery is not content analysis"],
     failure_policy: FAILURE,
     cleanup: CLEANUP,
-    manual_paths: [
-      "docs/CLI_CAPABILITIES.md#filediscoveryfd",
-      "agent-harness/runtime-manuals/catalog.json#deepsonar-base/ripgrep",
-    ],
-    summary: "Governed fd file discovery (phase 1 catalog only; image pin follow-up). Admission returns tool_missing until shipped.",
+    manual_paths: manualFor("fd"),
+    summary: "受治理 CLI：在冻结的工作区内按文件名或路径查找文件。",
     example_invocation: "fd --type f --glob '*.ts' /workspace",
   }),
   manifest({
@@ -111,7 +110,7 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     tool: "jq",
     tool_version: "image-pinned",
     binaries: ["jq"],
-    compatible_images: [...BASE_CLI_COMPATIBLE_IMAGES],
+    compatible_images: [...COMMON_CLI_COMPATIBLE_IMAGES],
     default_available: true,
     permissions: ["read_workspace"],
     network: "disabled",
@@ -131,7 +130,6 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     tool: "yq",
     tool_version: "image-pinned",
     binaries: ["yq"],
-    // No mikefarah-style pin in official Debian bookworm; kislyuk yq pin deferred.
     compatible_images: [],
     default_available: false,
     permissions: ["read_workspace"],
@@ -142,11 +140,8 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     non_inferable_conclusions: [...NON_FINDING, "YAML transform is not schema validation"],
     failure_policy: FAILURE,
     cleanup: CLEANUP,
-    manual_paths: [
-      "docs/CLI_CAPABILITIES.md#yamlqueryyq",
-      "agent-harness/runtime-manuals/catalog.json#deepsonar-base/jq",
-    ],
-    summary: "Governed yq YAML query (phase 1 catalog only; image pin follow-up). Admission returns tool_missing until shipped.",
+    manual_paths: [],
+    summary: "受治理 CLI：官方镜像未安装 yq。提案返回 tool_missing。",
     example_invocation: "yq -e '.metadata.name' manifest.yaml",
   }),
   manifest({
@@ -155,7 +150,7 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     tool: "git",
     tool_version: "image-pinned",
     binaries: ["git"],
-    compatible_images: [...BASE_CLI_COMPATIBLE_IMAGES],
+    compatible_images: [...COMMON_CLI_COMPATIBLE_IMAGES],
     default_available: true,
     permissions: ["read_workspace"],
     network: "disabled",
@@ -175,7 +170,7 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     tool: "file",
     tool_version: "image-pinned",
     binaries: ["file"],
-    compatible_images: [...BASE_CLI_COMPATIBLE_IMAGES],
+    compatible_images: [...COMMON_CLI_COMPATIBLE_IMAGES],
     default_available: true,
     permissions: ["read_workspace"],
     network: "disabled",
@@ -195,7 +190,7 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     tool: "sha256sum",
     tool_version: "image-pinned",
     binaries: ["sha256sum"],
-    compatible_images: [...BASE_CLI_COMPATIBLE_IMAGES],
+    compatible_images: [...COMMON_CLI_COMPATIBLE_IMAGES],
     default_available: true,
     permissions: ["read_workspace"],
     network: "disabled",
@@ -205,7 +200,7 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     non_inferable_conclusions: [...NON_FINDING, "Digest equality is integrity, not safety"],
     failure_policy: FAILURE,
     cleanup: CLEANUP,
-    manual_paths: ["docs/CLI_CAPABILITIES.md#evidencehashsha256sum"],
+    manual_paths: manualFor("sha256sum"),
     summary: "Governed sha256sum for evidence integrity digests (coreutils on base images).",
     example_invocation: "sha256sum artifact.bin",
   }),
@@ -215,7 +210,6 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     tool: "diff",
     tool_version: "image-pinned",
     binaries: ["diff", "patch"],
-    // Phase-1: diffutils/patch not yet apt-pinned in Dockerfile.agent (follow-up).
     compatible_images: [],
     default_available: false,
     permissions: ["read_workspace", "write_workspace"],
@@ -226,8 +220,8 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     non_inferable_conclusions: [...NON_FINDING, "A clean patch apply is not a security fix verification"],
     failure_policy: FAILURE,
     cleanup: CLEANUP,
-    manual_paths: ["docs/CLI_CAPABILITIES.md#patchdiff"],
-    summary: "Governed diff/patch (phase 1 catalog only; image pin follow-up). Admission returns tool_missing until shipped.",
+    manual_paths: [],
+    summary: "受治理 CLI：基础镜像只有 diff，缺少 patch。组合能力未开放，提案返回 tool_missing。",
     example_invocation: "diff -u a.txt b.txt",
   }),
   manifest({
@@ -236,7 +230,7 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     tool: "timeout",
     tool_version: "image-pinned",
     binaries: ["timeout"],
-    compatible_images: [...BASE_CLI_COMPATIBLE_IMAGES],
+    compatible_images: [...COMMON_CLI_COMPATIBLE_IMAGES],
     default_available: true,
     permissions: ["read_workspace"],
     network: "disabled",
@@ -246,7 +240,7 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     non_inferable_conclusions: [...NON_FINDING, "Timeout wrap does not change child-tool semantics"],
     failure_policy: FAILURE,
     cleanup: CLEANUP,
-    manual_paths: ["docs/CLI_CAPABILITIES.md#executiontimeout"],
+    manual_paths: manualFor("timeout"),
     summary: "Governed timeout(1) to bound command wall time (coreutils on base images).",
     example_invocation: "timeout --signal=TERM 30s rg pattern /workspace",
   }),
@@ -256,7 +250,7 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     tool: "tar",
     tool_version: "image-pinned",
     binaries: ["tar", "unzip", "xz", "unxz"],
-    compatible_images: [...BASE_CLI_COMPATIBLE_IMAGES],
+    compatible_images: [...COMMON_CLI_COMPATIBLE_IMAGES],
     default_available: true,
     permissions: ["read_workspace", "write_workspace"],
     network: "disabled",
@@ -267,6 +261,7 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
     failure_policy: FAILURE,
     cleanup: CLEANUP,
     manual_paths: [
+      ...manualFor("tar"),
       ...manualFor("unzip"),
       ...manualFor("xz-utils"),
     ],
@@ -310,11 +305,7 @@ export const CLI_CAPABILITY_MANIFESTS: readonly CliManifest[] = [
       "On missing REA/Ghidra, incompatible image, or unparseable freeze return capability_unavailable; never apt/npm install analysis engines in-job. Truncation/timeouts are inconclusive.",
     cleanup:
       "Retain raw JSON, redacted stderr, exit code, truncation flags, sample SHA-256, tool versions, image digest and redacted argv under the Job workspace before sandbox cleanup.",
-    manual_paths: [
-      "agent-harness/runtime-manuals/catalog.json#deepsonar-reverse/rea",
-      "skills/deepsonar-rea-cli/SKILL.md",
-      "docs/REA_CLI_CAPABILITIES.md",
-    ],
+    manual_paths: ["agent-harness/runtime-manuals/catalog.json#deepsonar-reverse/rea"],
     summary:
       "Governed REA CLI (#718) on deepsonar-reverse for native analyze/decompile/xrefs/trace; CLI-only, no MCP; Hub proposes binary.rea.cli, Scheduler freezes.",
     example_invocation: "rea function /workspace/sample main --provider ghidra --json",
