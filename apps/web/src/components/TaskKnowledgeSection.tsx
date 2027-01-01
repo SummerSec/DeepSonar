@@ -1,3 +1,5 @@
+import { SkillBundleEditor } from "./knowledge/SkillBundleEditor";
+import { KnowledgeVersionContent } from "./knowledge/KnowledgeVersionContent";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "../auth";
 import { useInfiniteScrollTrigger } from "../hooks/useInfiniteScrollTrigger";
@@ -75,6 +77,7 @@ function TaskKnowledgeList({ projectId, canvasId, canWrite }: { projectId: strin
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [createSkill, setCreateSkill] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const listEpochRef = useRef(0);
   const loadMoreControllerRef = useRef<AbortController | null>(null);
@@ -441,6 +444,14 @@ function TaskKnowledgeList({ projectId, canvasId, canWrite }: { projectId: strin
 
       {canWrite && createOpen && (
         <div className="ds-surface space-y-2.5 p-4">
+          <button type="button" className={button} disabled={createBusy} onClick={() => setCreateSkill(v => !v)}>
+            {createSkill ? "改为记忆" : "改为 Skill"}
+          </button>
+          {createSkill ? <SkillBundleEditor projectId={projectId} onSaved={result => {
+            setCreateOpen(false);
+            setCreateNotice(`已在本项目新建 Skill（v${result.version}），任务固定版本保持不变`);
+            setRefresh(v => v + 1);
+          }} /> : <>
           <p className="ds-field-hint">自动归属当前任务所在项目（逻辑键：{generatedLogicalKey(createTitle, createSuffix)}）</p>
           <input aria-label="任务知识标题" value={createTitle} onChange={(e) => setCreateTitle(e.target.value)}
             placeholder="标题" className={`${field} w-full`} />
@@ -450,6 +461,7 @@ function TaskKnowledgeList({ projectId, canvasId, canWrite }: { projectId: strin
             {createBusy ? "提交中…" : "提交新建"}
           </button>
           {createError && <p role="alert" className="ds-field-error">{createError}</p>}
+          </>}
         </div>
       )}
       {createNotice && <p role="status" className="ds-inline-success">{createNotice}</p>}
@@ -529,6 +541,7 @@ function TaskKnowledgeList({ projectId, canvasId, canWrite }: { projectId: strin
                 </h3>
                 <span className="text-[11px] text-[var(--muted)]">历史版本不可修改</span>
               </div>
+              {pinnedVersion.candidate.kind === "skill" && <KnowledgeVersionContent key={pinnedVersion.id} value={pinnedVersion} />}
               {pinnedVersion.candidate.kind === "memory" && (
                 <pre data-task-pinned-content="true" className="max-h-60 overflow-auto whitespace-pre-wrap break-words text-xs leading-6 text-[var(--text)]">
                   {pinnedVersion.candidate.content}
@@ -567,6 +580,20 @@ function TaskKnowledgeList({ projectId, canvasId, canWrite }: { projectId: strin
                   )}
                 </div>
               </div>
+              {activeVersion && activeVersion.id === detail.active_version_id && activeVersion.candidate.kind === "skill" && <>
+                {activeVersion.id !== selected.pinned_version_id && <KnowledgeVersionContent key={activeVersion.id} value={activeVersion} />}
+                {canWrite && detail.status === "active" && !activeVersion.revoked_at && activeVersion.candidate.files && (
+                  <details key={activeVersion.id + "-edit"}>
+                    <summary className="cursor-pointer">修订当前 Skill（任务固定版本保持不变）</summary>
+                    <SkillBundleEditor projectId={detail.project_id}
+                      current={{ id: detail.id, version: activeVersion.version, title: detail.title, files: activeVersion.candidate.files }}
+                      onSaved={result => {
+                        setEditNotice(`已生成当前版本 v${result.version}，任务固定版本保持不变`);
+                        setRefresh(v => v + 1);
+                      }} />
+                  </details>
+                )}
+              </>}
               {activeVersion && activeVersion.id !== selected.pinned_version_id && activeVersion.candidate.kind === "memory" && (
                 <div className="rounded-lg border border-[var(--line)] p-3">
                   <p className="mb-1 text-xs font-medium text-[var(--muted)]">当前生效版本（v{activeVersion.version}）正文</p>

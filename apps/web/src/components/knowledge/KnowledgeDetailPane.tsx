@@ -1,3 +1,4 @@
+import { SkillBundleEditor } from "./SkillBundleEditor";
 import {
   Archive,
   ArrowLeft,
@@ -467,7 +468,16 @@ export function KnowledgeDetailPane({
             </div>
           </article>
 
-          {version && <KnowledgeVersionContent value={version} />}
+          {version && <KnowledgeVersionContent key={version.id} value={version} />}
+          {canWrite && detail?.status === "active" && version && version.id === detail.active_version_id
+            && !version.revoked_at && version.candidate.kind === "skill" && version.candidate.files && (
+            <details className="ds-surface p-3" key={version.id + "-edit"}>
+              <summary className="cursor-pointer">修订 Skill（基于 v{version.version}）</summary>
+              <SkillBundleEditor projectId={detail.project_id}
+                current={{ id: detail.id, version: version.version, title: detail.title, files: version.candidate.files }}
+                onSaved={result => { onSelectVersion(result.version_ref); onRetry(); }} />
+            </details>
+          )}
 
           <section className="ds-surface">
             <KnowledgeHumanReviewDisclosure

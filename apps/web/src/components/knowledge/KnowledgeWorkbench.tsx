@@ -654,7 +654,18 @@ export function KnowledgeWorkbench({ scope, projectId }: KnowledgeWorkbenchProps
             scope={scope}
             boundProjectName={projectNameMap.get(actorProjectId || projectFilter) ?? shortRef(actorProjectId || projectFilter)}
             showProjectPicker={scope === "global" && !(actorProjectId || projectFilter)}
-            createProjectId={createProjectId}
+            createProjectId={effectiveCreateProject}
+            onSkillSaved={itemId => {
+              setCreateOpen(false);
+              setVersionId(null);
+              setParams(current => {
+                const next = new URLSearchParams(current);
+                if (scope === "global") next.set("project", effectiveCreateProject);
+                next.set("item", itemId);
+                return next;
+              });
+              setRefresh(v => v + 1);
+            }}
             projectOptions={projectOptions}
             onChangeCreateProject={(value) => { setCreateProjectId(value); setCreateFormError(null); }}
             draftTitle={draftTitle}
