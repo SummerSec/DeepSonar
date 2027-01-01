@@ -719,7 +719,7 @@ export function buildPlatformOpenApiDocument(input: {
           "422": { description: "Scheduler semantic validation rejected the operation", content: { "application/json": { schema: errorSchema() } } },
           "429": { description: "Scheduler semantic-event budget is temporarily exhausted", content: { "application/json": { schema: errorSchema() } } },
           "500": { description: "Runtime handler failed without a business rejection", content: { "application/json": { schema: errorSchema() } } },
-          "503": { description: "Runtime handler is not registered", content: { "application/json": { schema: errorSchema() } } },
+          "503": { description: "运行处理器未注册、服务暂不可用或回执待核实。DATABASE_CONFLICT_EXHAUSTED 表示本次事务已整体回滚（transient_retryable），可稍后用原 Idempotency-Key 和相同请求重试。其他错误按 retryable 和修复反馈处理。", content: { "application/json": { schema: errorSchema() } } },
         },
       },
     };

@@ -1,12 +1,13 @@
 import type { CapabilityPrincipal } from "./tokens.js";
 import { sql } from "../../db.js";
+import { findDatabaseConflictExhaustedError } from "../../db-conflict-retry.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
 import { inc } from "../../metrics.js";
 import { EventRateLimitError } from "../event-ingestion/rate-limit.js";
 import { activeInflightPendingEffectForJoinedAttemptSql } from "../job-attempt/active-inflight-effect.js";
 import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { PlatformRuntimeHandlerError, invokeRuntimeHandler } from "./registry.js";
-import { controlPlatformFailure, controlRuntimeRejection } from "./repair.js";
+import { controlDatabaseConflict, controlPlatformFailure, controlRuntimeRejection } from "./repair.js";
 import {
   recordCompletionProposal,
   readCompletionReceipt,
@@ -72,6 +73,8 @@ export async function invokeDurableCompletion(input: {
         const body = await invokeRuntimeHandler({ ...context, completionPhase: "prepare", completionAttemptId });
         return { statusCode: 200, body: body as Record<string, unknown> };
       } catch (error) {
+        const conflict = findDatabaseConflictExhaustedError(error);
+        if (conflict) return controlDatabaseConflict(conflict, context);
         if (error instanceof PlatformRuntimeHandlerError && error.rejection) {
           return { statusCode: error.rejection.statusCode, body: { ...controlRuntimeRejection({
             operation: "mark_job_done", code: error.rejection.errorCode, message: error.message,

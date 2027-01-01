@@ -51,6 +51,16 @@ export class DatabaseConflictExhaustedError extends Error {
   }
 }
 
+/** 只有安全事务边界抛出的耗尽异常能证明回滚；裸 SQLSTATE 和同名错误码都不授权重试。 */
+export function findDatabaseConflictExhaustedError(error: unknown): DatabaseConflictExhaustedError | undefined {
+  const seen = new Set<object>();
+  while (error && typeof error === "object" && !seen.has(error)) {
+    if (error instanceof DatabaseConflictExhaustedError) return error;
+    seen.add(error);
+    error = "cause" in error ? error.cause : undefined;
+  }
+}
+
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);

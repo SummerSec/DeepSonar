@@ -25,6 +25,7 @@ import {
 import { ControlInputError, controlInputRejectionFields } from "./control-input.js";
 import { expandModules } from "./skill-sources.js";
 import { platformToolGuide, PLATFORM_CONTROL_CALLING_RULES } from "./platform-tools.js";
+import { DatabaseConflictExhaustedError } from "./db-conflict-retry.js";
 import { createCompletionFailureDiagnostics, readCompletionFailureDiagnostic } from "./completion-failure-diagnostic.js";
 import { completionInputDigest, completionReceiptId } from "./domains/event-ingestion/completion-receipt.js";
 import { planSettlementDigest } from "./domains/event-ingestion/control-receipt.js";
@@ -119,6 +120,20 @@ test("completion diagnostic records persisted tool category and host rejection w
   assert.match(error.message, /Scheduler 未观察到已接受的完成提交/);
   assert.match(error.message, /检查原完成回执和 Job 证据/);
   assert.match(error.message, /不得更换 key 重放或重置额度/);
+});
+
+test("#2066 完成诊断保留数据库冲突，不记作未知效果或 handler 故障", async () => {
+  const rows: Record<string, unknown>[] = [];
+  const recorder = createCompletionFailureDiagnostics({ ...diagnosticInput, database: diagnosticDatabase().db,
+    writer: { async appendNormalized(row) { rows.push(row); return rows.length; } } });
+  const conflict = new DatabaseConflictExhaustedError(3, { code: "40001" });
+  const handler = recorder.wrapControlHandler(async () => { throw conflict; });
+  await assert.rejects(handler({ jobId: diagnosticInput.jobId, projectId: findingId, canvasId: null,
+    operationId: "submit_hub_decision", input: {}, eventId: diagnosticKey, tokenId: diagnosticKey, idempotencyKey: diagnosticKey }), error => error === conflict);
+  await recorder.capture({ phase: "completion_missing", host_done_observed: false });
+  assert.match(JSON.stringify(rows[0].last_host_rejection), /DATABASE_CONFLICT_EXHAUSTED/);
+  assert.equal(rows[0].platform_handler_failures, undefined);
+  assert.doesNotMatch(recorder.missingCompletionError().message, /HANDLER_FAILED|unknown_external_effect/);
 });
 
 test("completion diagnostic capture failure remains explicit and never authorizes replay", async () => {

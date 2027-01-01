@@ -13,7 +13,7 @@ if (!testDatabaseUrl) {
     skip: "TEST_DATABASE_URL 未设置",
   }, () => {});
 } else {
-  test("Job capability token 驱动 Platform API 完成闭环并保持幂等", async () => {
+  test("Job capability token 驱动 Platform API 完成闭环并保持幂等", async (t) => {
     const adminUrl = new URL(testDatabaseUrl);
     adminUrl.pathname = "/postgres";
     adminUrl.search = "";
@@ -120,6 +120,8 @@ if (!testDatabaseUrl) {
       const auditOpenApiBody = auditOpenApi.json();
       assert.equal(typeof auditOpenApiBody["x-deepsonar-note"], "string");
       assert.ok(auditOpenApiBody["x-deepsonar-note"].length > 0);
+      const factResponses = auditOpenApiBody.paths["/control/v1/jobs/{jobId}/operations/emit_fact"].post.responses;
+      assert.match(factResponses["503"].description, /DATABASE_CONFLICT_EXHAUSTED.*transient_retryable.*Idempotency-Key/);
       const auditDoneOpenApiSchema = auditOpenApiBody.paths["/control/v1/jobs/{jobId}/operations/mark_job_done"].post.requestBody.content["application/json"].schema;
       assert.deepEqual(Object.keys(auditDoneOpenApiSchema.properties), ["summary"]);
       assert.deepEqual(Object.keys(auditOpenApiBody.components.schemas.mark_job_done.properties), ["summary"]);
@@ -233,6 +235,95 @@ if (!testDatabaseUrl) {
         title: "控制 API 事实",
         description: "通过真实 Job token 和 HTTP 路由提交的集成测试事实。",
       };
+      const { DatabaseConflictExhaustedError } = await import("../../db-conflict-retry.js");
+      const { createEventIngestionApplication } = await import("../event-ingestion/application.js");
+      const { recordConsecutiveHandlerFailure } = await import("./registry.js");
+      const assertConflict = (response: InjectResponse, key: string) => {
+        assert.equal(response.statusCode, 503, response.payload);
+        const body = response.json();
+        assert.equal(body.error_code, "DATABASE_CONFLICT_EXHAUSTED");
+        assert.equal(body.accepted, false);
+        assert.equal(body.retryable, true);
+        assert.equal(body.repair.category, "transient_retryable");
+        assert.equal(body.repair.code, body.error_code);
+        assert.equal(body.repair.idempotency_key, key);
+        assert.match(body.error, /事务.*回滚.*未产生外部副作用/);
+        assert.match(body.repair.next_action, /原 Idempotency-Key.*重试/);
+        assert.equal(body.note, body.repair.next_action);
+        assert.doesNotMatch(response.payload, /unknown_external_effect|效果未知|private-conflict/);
+      };
+      for (const [operation, input] of [
+        ["emit_fact", fact],
+        ["submit_hub_decision", { complete: { from: [], description: "本次任务已完成全部检查。" } }],
+      ] as const) {
+        await t.test(`#2066 ${operation} 事务冲突不累计故障，同键重试成功后才缓存`, async () => {
+          const key = randomUUID();
+          let attempts = 0;
+          const ingestion = createEventIngestionApplication(sql, async () => {
+            // 事件与去重行已插入；在同一事务的副作用阶段模拟锁冲突。
+            if (attempts <= 3) throw Object.assign(new Error("private-conflict"), { code: "40P01" });
+          }, { conflictSleep: async () => {} });
+          registerRuntimeHandler(jobId, async ({ eventId }) => {
+            if (eventId !== key) {
+              const unknown = Object.assign(new Error("内部异常"), { code: "DATABASE_CONFLICT_EXHAUSTED" });
+              unknown.cause = unknown;
+              throw unknown;
+            }
+            attempts++;
+            if (operation === "emit_fact") {
+              await ingestion.ingestEvent(jobId, { v: 1, event_id: eventId, type: "fact", payload: { ...fact, intent_node_id: null } });
+            } else if (attempts <= 3) {
+              const conflict = new DatabaseConflictExhaustedError(3, { code: "55P03" });
+              throw new PlatformRuntimeHandlerError("HANDLER_FAILED", "private-conflict", undefined, {
+                cause: new Error("预检失败", { cause: conflict }),
+              });
+            }
+            return { accepted: true };
+          }, [operation]);
+          try {
+            for (let i = 0; i < 3; i++) assertConflict(await invoke(operation, key, input), key);
+            assert.equal(attempts, 3);
+            const pending = await sql`SELECT event_id FROM event_dedup WHERE job_id=${jobId} AND event_id=${key}`;
+            assert.equal(pending.length, 0);
+            const unknown = await invoke(operation, randomUUID(), input);
+            assert.equal(unknown.statusCode, 500, unknown.payload);
+            assert.equal(unknown.json().error_code, "HANDLER_FAILED");
+            assert.equal(unknown.json().repair.category, "unknown_external_effect");
+            assert.equal(unknown.json().retryable, false);
+            assert.equal(recordConsecutiveHandlerFailure(jobId, operation), 2, "仅未知异常计入一次，探针计入第二次");
+            for (let i = 0; i < 2; i++) {
+              const accepted = await invoke(operation, key, input);
+              assert.equal(accepted.statusCode, 200, accepted.payload);
+              assert.equal(accepted.json().accepted, true);
+            }
+            assert.equal(attempts, 4);
+            if (operation === "emit_fact") {
+              const events = await sql`SELECT id FROM events WHERE job_id=${jobId} AND event_id=${key}`;
+              assert.equal(events.length, 1);
+            }
+          } finally {
+            unregisterRuntimeHandler(jobId);
+            registerRuntimeHandler(jobId, handler, operations);
+          }
+        });
+      }
+      await t.test("#2066 完成预检冲突不占用幂等键或消耗提案版本", async () => {
+        const key = randomUUID();
+        registerRuntimeHandler(jobId, () => { throw new DatabaseConflictExhaustedError(3, { code: "40001" }); }, ["mark_job_done"]);
+        try {
+          const response = await app.inject({ method: "POST", url: `${base}/operations/mark_job_done`,
+            headers: { ...auth, "idempotency-key": key, "x-deepsonar-proposal-revision": String(completionRevision) },
+            payload: { summary: "完成提案冲突测试" } });
+          assertConflict(response, key);
+          // 完成提案同键重试不读进程缓存；用另一操作验证失败后确实释放了预留。
+          registerRuntimeHandler(jobId, () => ({ accepted: true }), ["emit_progress"]);
+          const progress = await invoke("emit_progress", key, { message: "检查幂等键预留" });
+          assert.equal(progress.statusCode, 200, progress.payload);
+        } finally {
+          unregisterRuntimeHandler(jobId);
+          registerRuntimeHandler(jobId, handler, operations);
+        }
+      });
       const factId = randomUUID();
       const evidenceId = randomUUID();
       await sql`INSERT INTO canvas_nodes(id,canvas_id,job_id,node_type,title,verification_status)
@@ -687,6 +778,52 @@ if (!testDatabaseUrl) {
       assert.equal(decisionExecutions, executionsBefore + 1);
       unregisterRuntimeHandler(hubJobId);
 
+      const planInput = {
+        plan_basis: {
+          v: 1,
+          plan_job_id: hubJobId,
+          plan_sha256: "a".repeat(64),
+          criterion_id: "completion",
+          expected_revision: "1",
+          expected_task_input_sha256: "a".repeat(64),
+          expected_projection_sha256: "a".repeat(64),
+          source_refs: [],
+          outcome: "complete",
+          rationale: "Validate-phase transient handler crash regression test.",
+        },
+        complete: { from: [], description: "All scoped checks completed cleanly." },
+      };
+      await t.test("#2066 Plan 和恢复决策在校验或确认撤销后可重试，撤销未确认时仍须对账", async () => {
+        const key = randomUUID();
+        const recoveryInput = { recovery: {
+          recovery_ref: randomUUID(), target_job_id: jobId, target_attempt_id: attemptId,
+          expected_recovery_revision: 1, expected_evidence_sha256: "a".repeat(64),
+          action: "reconcile_effects", reason: "核对目标任务的执行结果。",
+        } };
+        for (const phase of ["validate", "prepare"]) {
+          registerRuntimeHandler(hubJobId, ({ planPhase }) => {
+            if (planPhase === phase) throw new DatabaseConflictExhaustedError(3, { code: "40001" });
+            return {};
+          }, ["submit_hub_decision"]);
+          assertConflict(await hubPost(key, planInput), key);
+          if (phase === "validate") {
+            const recoveryKey = randomUUID();
+            assertConflict(await hubPost(recoveryKey, recoveryInput), recoveryKey);
+          }
+        }
+        registerRuntimeHandler(hubJobId, ({ planPhase }) => {
+          if (planPhase === "prepare") throw new DatabaseConflictExhaustedError(3, { code: "55P03" });
+          if (planPhase === "abort") throw new Error("撤销未确认");
+          return {};
+        }, ["submit_hub_decision"]);
+        const uncertain = await hubPost(key, planInput);
+        assert.equal(uncertain.statusCode, 503);
+        assert.equal(uncertain.json().error_code, "PLAN_RECEIPT_UNCERTAIN");
+        assert.equal(uncertain.json().retryable, false);
+        assert.equal(recordConsecutiveHandlerFailure(hubJobId, "submit_hub_decision"), 1);
+        unregisterRuntimeHandler(hubJobId);
+      });
+
       // #1938: plan_basis validate-phase unhandled crash returns 503 HANDLER_UNAVAILABLE (transient_retryable), not 500 unknown_external_effect.
       registerRuntimeHandler(hubJobId, async (context) => {
         if (context.planPhase === "validate" && context.operationId === "submit_hub_decision") {
@@ -704,21 +841,7 @@ if (!testDatabaseUrl) {
       };
       let validateCrashRes: InjectResponse;
       try {
-        validateCrashRes = await hubPost(randomUUID(), {
-          plan_basis: {
-            v: 1,
-            plan_job_id: hubJobId,
-            plan_sha256: "a".repeat(64),
-            criterion_id: "completion",
-            expected_revision: "1",
-            expected_task_input_sha256: "a".repeat(64),
-            expected_projection_sha256: "a".repeat(64),
-            source_refs: [],
-            outcome: "complete",
-            rationale: "Validate-phase transient handler crash regression test.",
-          },
-          complete: { from: [], description: "All scoped checks completed cleanly." },
-        });
+        validateCrashRes = await hubPost(randomUUID(), planInput);
       } finally {
         console.error = origValidateError;
       }

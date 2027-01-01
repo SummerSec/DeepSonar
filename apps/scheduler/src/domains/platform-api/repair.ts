@@ -1,3 +1,5 @@
+import type { DatabaseConflictExhaustedError } from "../../db-conflict-retry.js";
+import type { PlatformRuntimeHandlerContext } from "./registry.js";
 import type { CapabilityPrincipal } from "./tokens.js";
 import {
   type RepairFeedback,
@@ -136,6 +138,24 @@ export function controlRuntimeRejection(input: {
     repair.accepted_effects = [{ effect_id: terminal, status: "accepted" }];
   }
   return attachAllowlistedRejectionDetails(rejectionBody(repair, input.retryable), input.details);
+}
+
+export function controlDatabaseConflict(
+  conflict: DatabaseConflictExhaustedError,
+  context: Pick<PlatformRuntimeHandlerContext, "operationId" | "idempotencyKey">,
+) {
+  const statusCode = 503;
+  const body = controlRuntimeRejection({
+    operation: context.operationId,
+    code: conflict.code,
+    message: "数据库锁冲突重试耗尽，本次事务已整体回滚，未产生外部副作用。",
+    statusCode,
+    retryable: true,
+    category: "transient_retryable",
+    idempotencyKey: context.idempotencyKey,
+    next_action: "稍后使用原 Idempotency-Key、相同请求内容和提案版本重试。",
+  });
+  return { statusCode, body: { ...body } };
 }
 
 export function controlPlatformFailure(input: {
