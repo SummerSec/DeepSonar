@@ -70,6 +70,23 @@ if (!testDatabaseUrl) {
       assert.equal(summary.severity.find((item) => item.key === "high")?.count, 1);
       assert.equal(summary.canvases.find((item) => item.id === canvasB)?.count, 1);
 
+      // 技术状态相同，只有人工处置仍开放的记录进入待办。列表和汇总沿用同一筛选范围。
+      await sql`UPDATE findings SET verify_status='needs_human' WHERE project_id=${projectId}`;
+      for (const disposition of ["confirmed_vuln", "duplicate"]) {
+        await sql`UPDATE findings SET disposition=${disposition},
+          duplicate_of=${disposition === "duplicate" ? findingB : null} WHERE id=${findingA}`;
+        const stats = (await app.inject({ method: "GET", url: `/projects/${projectId}/findings/summary` })).json();
+        assert.equal(stats.open_needs_human_count, 1);
+        assert.equal(stats.verify_status.find((row: { key: string }) => row.key === "needs_human").count, 2);
+        const historical = (await app.inject({ method: "GET", url: `/projects/${projectId}/findings/summary?canvas_id=${canvasA}` })).json();
+        assert.equal(historical.open_needs_human_count, 0);
+        const open = await app.inject({ method: "GET",
+          url: `/findings?project_id=${projectId}&verify_status=needs_human&disposition=open,accepted,human_reproducing&limit=50` });
+        assert.deepEqual(open.json().items.map((row: { id: string }) => row.id), [findingB]);
+      }
+      await sql`UPDATE findings SET verify_status='pending', duplicate_of=NULL, disposition=CASE WHEN id=${findingA} THEN 'open' ELSE 'accepted' END
+        WHERE project_id=${projectId}`;
+
       // Both lists use creation time. Updating a finding must not move it to a later day.
       const window = "time_from=2026-12-31T16:00:00.000Z&time_before=2027-01-01T16:00:00.000Z";
       await sql`UPDATE canvases SET created_at = CASE WHEN id = ${canvasA} THEN '2026-12-31T16:00Z'::timestamptz

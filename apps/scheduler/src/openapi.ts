@@ -1315,7 +1315,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/projects/{id}/findings/summary",
     summary: "项目风险聚合（不受 Finding 列表窗口截断）",
-    description: "与 Finding 列表共用筛选与默认人类关注口径（按项目 minVerifySeverity 收敛并排除 refuted/false_positive/archived/rejected_fp；显式传 attention_scope、fingerprint、severity 或已驳回/归档筛选时按显式口径计算）。total 为当前筛选记录数；project_total 为活跃默认口径全量；project_all_total 为三互斥桶总和；below_threshold_count 为低于门槛原语数；excluded_or_archived_count 为已驳回/归档/确认误报数；min_verify_severity 为项目生效门槛；distinct_by_fingerprint / distinct_by_cluster 为去重口径的独立漏洞数（不合并记录）。聚合在同一数据库快照计算。",
+    description: "与 Finding 列表共用筛选与默认人类关注口径（按项目 minVerifySeverity 收敛并排除 refuted/false_positive/archived/rejected_fp；显式传 attention_scope、fingerprint、severity 或已驳回/归档筛选时按显式口径计算）。total 为当前筛选记录数；project_total 为活跃默认口径全量；project_all_total 为三互斥桶总和；below_threshold_count 为低于门槛原语数；excluded_or_archived_count 为已驳回/归档/确认误报数；min_verify_severity 为项目生效门槛；open_needs_human_count 仅计入验证状态为 needs_human 且人工处置仍开放的记录；distinct_by_fingerprint / distinct_by_cluster 为去重口径的独立漏洞数（不合并记录）。聚合在同一数据库快照计算。",
     scope: "findings:read",
     tags: ["Findings"],
     query: {

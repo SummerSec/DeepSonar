@@ -1,3 +1,4 @@
+import { OPEN_DISPOSITIONS } from "@deepsonar/shared-types";
 import { useEffect, useState } from "react";
 import { api, type CanvasFactsSummary, type ProjectFindingsSummary } from "../api";
 import { ApiRequestError } from "../login-error";
@@ -22,7 +23,8 @@ function isFactsSummaryPayload(value: unknown): value is CanvasFactsSummary {
 function isFindingsSummaryPayload(value: unknown): value is ProjectFindingsSummary {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
-  return validStatusCounts(record.verify_status);
+  const count = record.open_needs_human_count;
+  return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 && validStatusCounts(record.verify_status);
 }
 
 function isAuthError(error: unknown): boolean {
@@ -190,11 +192,11 @@ export function buildOverviewStatSearchParams(
 ): URLSearchParams {
   if (kind !== "needs_human") {
     const cleared = clearFindingQuery(writeTaskWorkbenchView(searchParams, "findings"));
-    return updateFindingQuery(
-      cleared,
-      "verify",
-      kind === "pending" ? [...PENDING_FINDING_STATUSES] : [kind === "human_findings" ? "needs_human" : "confirmed"],
-    );
+    if (kind === "human_findings") {
+      const pending = updateFindingQuery(cleared, "verify", ["needs_human"]);
+      return updateFindingQuery(pending, "disposition", OPEN_DISPOSITIONS);
+    }
+    return updateFindingQuery(cleared, "verify", kind === "pending" ? [...PENDING_FINDING_STATUSES] : ["confirmed"]);
   }
   let next = writeTaskWorkbenchView(searchParams, "facts");
   for (const key of FACT_FILTER_KEYS) {

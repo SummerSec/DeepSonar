@@ -35,7 +35,7 @@ test("task finding filters preserve every verification state and reset paginatio
     assert.equal(params.get("finding"), "selected");
     assert.deepEqual(taskFindingQueryFilters(new URLSearchParams(params), "task-a"), {
       canvas_id: "task-a", severity: "high", profile: "security.vulnerability",
-      verify_status: statuses.join(",") || undefined,
+      verify_status: statuses.join(",") || undefined, disposition: undefined,
     });
     params.set("cursor", "next");
   }

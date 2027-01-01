@@ -14,7 +14,7 @@ import { FINDING_VERIFY_LABELS, FINDING_VERIFY_OPTIONS } from "../finding-verifi
 import { HumanFactCard } from "../HumanFactCard";
 import { SearchableMultiSelect } from "../SearchableSelect";
 import { taskWorkbenchListPaneClass } from "../task-workbench-layers";
-import { DataTable, EmptyState, SeverityBadge, StatusBadge, formatTime, relativeTime, tdCls, thCls } from "../ui";
+import { DataTable, DISPOSITION_OPTIONS, EmptyState, SeverityBadge, StatusBadge, formatTime, relativeTime, tdCls, thCls } from "../ui";
 import { TaskFindingMobileCards } from "./TaskWorkbenchMobileCards";
 
 export interface TaskFindingsTabProps {
@@ -23,6 +23,7 @@ export interface TaskFindingsTabProps {
   profiles: string[];
   severities: string[];
   verifyStatuses: string[];
+  dispositions: string[];
   profileOptions: Array<{ value: string; label: string }>;
   visibleFindings: readonly FindingSummary[];
   humanFacts: readonly CanvasNode[];
@@ -30,7 +31,7 @@ export interface TaskFindingsTabProps {
   error: string | null;
   hasCursor: boolean;
   nextCursor: string | null;
-  onSetMultiQuery: (key: "profile" | "severity" | "verify", values: string[]) => void;
+  onSetMultiQuery: (key: "profile" | "severity" | "verify" | "disposition", values: string[]) => void;
   onClearFilters: () => void;
   onOpenFinding: (findingId: string) => void;
   onPageFirst: () => void;
@@ -49,6 +50,7 @@ export function TaskFindingsTab({
   profiles,
   severities,
   verifyStatuses,
+  dispositions,
   profileOptions,
   visibleFindings,
   humanFacts,
@@ -110,7 +112,7 @@ export function TaskFindingsTab({
       <FilterBar
         label="任务发现筛选"
         summary={!loading && !error && `当前页 ${visibleFindings.length} 条`}
-        onClear={profiles.length || severities.length || verifyStatuses.length ? onClearFilters : undefined}
+        onClear={profiles.length || severities.length || verifyStatuses.length || dispositions.length ? onClearFilters : undefined}
       >
         <SearchableMultiSelect
           label="审计方向"
@@ -132,6 +134,13 @@ export function TaskFindingsTab({
           onChange={(values) => onSetMultiQuery("verify", values)}
           placeholder="全部验证状态"
           options={FINDING_VERIFY_OPTIONS}
+        />
+        <SearchableMultiSelect
+          label="人工处置"
+          value={dispositions}
+          onChange={(values) => onSetMultiQuery("disposition", values)}
+          placeholder="全部处置"
+          options={DISPOSITION_OPTIONS}
         />
       </FilterBar>
 

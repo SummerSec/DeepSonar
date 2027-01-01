@@ -149,7 +149,7 @@ export function TaskCanvasPage() {
   const verifyStatuses = readMultiSearchParam(searchParams, "verify");
   const findingFilters = taskFindingQueryFilters(searchParams, canvasId);
   const findingCursor = searchParams.get("cursor");
-  const hasFindingQuery = Boolean(findingFilters.severity || findingFilters.profile || findingFilters.verify_status || findingCursor);
+  const hasFindingQuery = Boolean(findingFilters.severity || findingFilters.profile || findingFilters.verify_status || findingFilters.disposition || findingCursor);
   const findingHead = useFindingsQuery(
     "global", undefined, { canvas_id: canvasId }, null, Boolean(projectId && canvasId),
   );
@@ -816,7 +816,7 @@ export function TaskCanvasPage() {
     for (const key of keys) next.delete(key);
     setSearchParams(next, { replace: true });
   };
-  const setMultiQuery = (key: "severity" | "profile" | "verify", values: string[]) => {
+  const setMultiQuery = (key: "severity" | "profile" | "verify" | "disposition", values: string[]) => {
     setSearchParams(updateFindingQuery(searchParams, key, values), { replace: true });
   };
 
@@ -1372,6 +1372,7 @@ export function TaskCanvasPage() {
             profiles={profiles}
             severities={severities}
             verifyStatuses={verifyStatuses}
+            dispositions={readMultiSearchParam(searchParams, "disposition")}
             profileOptions={profileOptions}
             visibleFindings={visibleFindings}
             humanFacts={humanFacts}
@@ -1380,7 +1381,7 @@ export function TaskCanvasPage() {
             hasCursor={searchParams.has("cursor")}
             nextCursor={findingList.nextCursor}
             onSetMultiQuery={(key, values) => setMultiQuery(key, values)}
-            onClearFilters={() => clearFilters(["profile", "severity", "verify", "cursor"])}
+            onClearFilters={() => clearFilters(["profile", "severity", "verify", "disposition", "cursor"])}
             onOpenFinding={(id) => setQuery("finding", id)}
             onPageFirst={() => setSearchParams(updateFindingQuery(searchParams, "cursor", null))}
             onPageNext={(cursor) => setSearchParams(updateFindingQuery(searchParams, "cursor", cursor))}

@@ -1,3 +1,4 @@
+import { isOpenDisposition } from "@deepsonar/shared-types";
 import type { TaskLifecycleProjection } from "../task-lifecycle";
 import type {
   TaskCognitionStatus,
@@ -43,6 +44,7 @@ export type OutcomeReport = {
 };
 
 export type TaskFindingsSummaryInput = {
+  open_needs_human_count: number;
   verify_status: ReadonlyArray<{ key: string; count: number }>;
 };
 
@@ -261,11 +263,10 @@ export function projectTaskOutcomeSummary(input: TaskOutcomeInput): TaskOutcomeS
   const pendingCount = input.findingsSummary
     ? bucketCount(input.findingsSummary.verify_status, PENDING_VERIFY)
     : findings.filter((finding) => PENDING_VERIFY.has(findingVerifyStatus(finding))).length;
-  const loadedHumanFindings = findings.filter(finding => findingVerifyStatus(finding) === "needs_human").length;
+  const loadedHumanFindings = findings.filter(finding =>
+    findingVerifyStatus(finding) === "needs_human" && isOpenDisposition(finding.disposition ?? "open")).length;
   const loadedHumanFacts = facts.filter(fact => fact.verification_status === "needs_human").length;
-  const humanFindingsCount = input.findingsSummary
-    ? bucketCount(input.findingsSummary.verify_status, new Set(["needs_human"]))
-    : loadedHumanFindings;
+  const humanFindingsCount = input.findingsSummary?.open_needs_human_count ?? loadedHumanFindings;
   const humanFactsCount = input.factsSummary
     ? bucketCount(input.factsSummary.verification_status, new Set(["needs_human"]))
     : loadedHumanFacts;

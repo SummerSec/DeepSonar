@@ -8,6 +8,7 @@ import {
 
 test("project findings summary keeps a complete rollup even when the list window would truncate", () => {
   const summary = buildProjectFindingsSummary({
+    openNeedsHumanCount: 0,
     projectId: "project-1",
     total: FINDINGS_LIST_WINDOW + 12,
     severity: [{ key: "high", count: 400 }, { key: "medium", count: 112 }],
@@ -38,6 +39,7 @@ test("project findings summary keeps a complete rollup even when the list window
 
 test("empty project findings summary fills known buckets with zeros", () => {
   const summary = buildProjectFindingsSummary({
+    openNeedsHumanCount: 0,
     projectId: "empty",
     total: 0,
     severity: [],

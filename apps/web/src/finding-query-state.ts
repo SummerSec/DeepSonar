@@ -27,6 +27,7 @@ export function taskFindingQueryFilters(params: URLSearchParams, canvasId: strin
     severity: readMultiSearchParam(params, "severity").join(",") || undefined,
     profile: readMultiSearchParam(params, "profile").join(",") || undefined,
     verify_status: readMultiSearchParam(params, "verify").join(",") || undefined,
+    disposition: readMultiSearchParam(params, "disposition").join(",") || undefined,
   };
 }
 

@@ -1,3 +1,4 @@
+import { OPEN_DISPOSITIONS } from "../../finding-state-matrix.js";
 import { findingQueryPredicate, parseFindingQuery, type FindingQuery } from "./finding-query.js";
 import { rulesForProject, type SeverityRank } from "../../core.js";
 import { sql } from "../../db.js";
@@ -34,6 +35,7 @@ export interface ProjectFindingsSummary {
   project_id: string;
   total: number;
   project_total: number;
+  open_needs_human_count: number;
   project_all_total?: number;
   min_verify_severity?: SeverityRank;
   below_threshold_count?: number;
@@ -72,6 +74,7 @@ export function buildProjectFindingsSummary(input: {
   projectId: string;
   total: number;
   projectTotal?: number;
+  openNeedsHumanCount: number;
   projectAllTotal?: number;
   minVerifySeverity?: SeverityRank;
   belowThresholdCount?: number;
@@ -98,6 +101,7 @@ export function buildProjectFindingsSummary(input: {
     project_id: input.projectId,
     total,
     project_total: projectTotal,
+    open_needs_human_count: input.openNeedsHumanCount,
     project_all_total: projectAllTotal,
     ...(input.minVerifySeverity ? { min_verify_severity: input.minVerifySeverity } : {}),
     below_threshold_count: belowThresholdCount,
@@ -152,6 +156,8 @@ export async function loadProjectFindingsSummary(
     )
     SELECT 'severity' AS dimension, COALESCE(NULLIF(severity, ''), 'unset') AS key, '' AS title, COUNT(*)::int AS count FROM matching GROUP BY 2
     UNION ALL SELECT 'verify', verify_status, '', COUNT(*)::int FROM matching GROUP BY 2
+    UNION ALL SELECT 'open_needs_human', '', '', COUNT(*)::int FROM matching
+      WHERE verify_status = 'needs_human' AND disposition = ANY(${[...OPEN_DISPOSITIONS]}::text[])
     UNION ALL SELECT 'disposition', disposition, '', COUNT(*)::int FROM matching GROUP BY 2
     UNION ALL SELECT 'profile', profile, '', COUNT(*)::int FROM matching GROUP BY 2
     UNION ALL SELECT 'canvas', canvas_id, canvas_title, COUNT(*)::int FROM matching GROUP BY 2, 3
@@ -169,6 +175,7 @@ export async function loadProjectFindingsSummary(
   return buildProjectFindingsSummary({
     projectId,
     total: severity.reduce((sum, row) => sum + row.count, 0),
+    openNeedsHumanCount: buckets("open_needs_human")[0]!.count,
     projectTotal: buckets("project")[0]?.count ?? 0,
     projectAllTotal: buckets("project_all")[0]?.count ?? 0,
     minVerifySeverity: projectMinSeverity,

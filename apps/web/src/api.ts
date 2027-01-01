@@ -1272,6 +1272,7 @@ export interface FindingQueryFilters extends Partial<ListTimeRange> {
 }
 
 export interface ProjectFindingsSummary {
+  open_needs_human_count: number;
   project_id: string;
   total: number;
   project_total: number;
