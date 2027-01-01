@@ -17,7 +17,7 @@ import { BUILTIN_ROLE_INSTRUCTIONS } from "./domains/role-config/builtin-instruc
 import { SCHEMA_VERSION } from "./schema-version.js";
 
 test("schema baseline declares SCHEMA_VERSION and has no migration ledger", async () => {
-  const body = await readFile(SCHEMA_FILE, "utf8");
+  const body = (await readFile(SCHEMA_FILE, "utf8")).replaceAll("\r\n", "\n");
   const match = /INSERT\s+INTO\s+schema_meta\s*\(\s*id\s*,\s*version\s*\)\s*VALUES\s*\(\s*'global'\s*,\s*(\d+)\s*\)/i.exec(
     body,
   );
@@ -28,7 +28,7 @@ test("schema baseline declares SCHEMA_VERSION and has no migration ledger", asyn
   for (const definition of [
     "CREATE INDEX jobs_finding_idx ON jobs (finding_id) WHERE finding_id IS NOT NULL;",
     "CREATE INDEX findings_project_created_idx ON findings (project_id, created_at DESC, id DESC);",
-    "CREATE INDEX finding_dedupe_clusters_project_canonical_idx\n  ON finding_dedupe_clusters (project_id, canonical_finding_id);",
+    "CREATE UNIQUE INDEX finding_dedupe_clusters_canonical_uniq\n  ON finding_dedupe_clusters (project_id, canonical_finding_id);",
     "CREATE INDEX finding_research_project_canonical_idx\n  ON finding_research (project_id, is_canonical);",
     "CREATE INDEX project_finding_identity_source_revisions_root_cause_idx\n  ON project_finding_identity_source_revisions(project_id, (identity_fields_json ->> 'root_cause'), finding_id);",
     "CREATE INDEX project_finding_quality_work_pending_idx\n  ON project_finding_quality_work (updated_at, project_id, protocol_id)\n  WHERE status IN ('pending', 'running') AND processed_generation < generation;",
@@ -120,7 +120,7 @@ test("schema baseline declares SCHEMA_VERSION and has no migration ledger", asyn
 });
 
 test("rebuild baseline transaction rejects early publication and preserves the controlled body", async () => {
-  const body = await readFile(SCHEMA_FILE, "utf8");
+  const body = (await readFile(SCHEMA_FILE, "utf8")).replaceAll("\r\n", "\n");
   const transaction = baselineTransactionBody(body);
   assert.ok(transaction.includes("CREATE TABLE projects"));
   assert.ok(transaction.includes("INSERT INTO schema_meta"));
@@ -274,7 +274,7 @@ test("schema file with wrong version is rejected before apply", {
   const db = postgres(target.url, { max: 2 });
   const directory = await mkdtemp(path.join(os.tmpdir(), "deepsonar-schema-"));
   try {
-    const body = await readFile(SCHEMA_FILE, "utf8");
+    const body = (await readFile(SCHEMA_FILE, "utf8")).replaceAll("\r\n", "\n");
     const wrong = body.replace(
       `INSERT INTO schema_meta (id, version) VALUES ('global', ${SCHEMA_VERSION});`,
       `INSERT INTO schema_meta (id, version) VALUES ('global', ${SCHEMA_VERSION + 1});`,
