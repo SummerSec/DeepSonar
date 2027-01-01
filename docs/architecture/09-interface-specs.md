@@ -589,6 +589,8 @@ WS 使用一次性 ticket、项目/Job scope 与本地 Evidence catch-up。`stre
 
 transfer 域校验格式、hash、版本/计数、项目 scope、路径与 provenance。导入可保留历史 Job 终态、旧 Attempt/effect 与 provenance，但不能恢复历史 token、沙箱或 secret，也不直接授权新 active execution；重跑须按当前 admission 与 snapshot 重新治理，导入与导出均写审计。
 
+`POST /platform/exports` 在入队前[校验模块](../../apps/scheduler/src/transfer/export-request.ts)。`custom` 必须至少选一个有效模块；默认的 `platform_full` 允许附带列表，但不按列表缩小范围。两种预设遇到未知模块都返回 400 `UNKNOWN_EXPORT_MODULES`，用 `rejected` 列出拒绝项，不创建导出任务。`credentials.mode=excluded` 排除凭据元数据。平台按白名单顺序去重，将同一份模块清单写入任务和审计。[后台打包](../../apps/scheduler/src/transfer/platform.ts)只使用已记录的清单，空列表或非法模块会使任务失败，不重新展开预设。
+
 仅 `pending` 可认领导出。收集完再切换到 `packaging`。取消先完成时，即使文件已写完也不发布。导入预览和应用只能从 `uploaded`、`preview_ready` 或 `failed` 认领。项目导入成功后再次应用只读已有回执，平台导入拒绝重复应用。`POST /imports/:id/cancel` 也可取消 `applying`：取消先提交则业务写入回滚，应用先提交则取消返回 409。
 
 [迁移租约](../../apps/scheduler/src/transfer/lease.ts)以 `attempts` 区分认领批次。执行者定期续租，推进或写回结果时须仍持有本次有效租约。导入的业务写入与成功回执在同一事务提交。[后台任务](../../apps/scheduler/src/transfer/worker.ts)独立执行导出和租约回收，慢导出不阻塞下一轮回收。租约过期或缺失的 `collecting`、`packaging`、`validating`、`applying` 记录会被标为 `failed`（`LEASE_EXPIRED`），不自动重放。失败状态写回出错时记录告警，保留原始导入错误，由后续回收处理。

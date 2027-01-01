@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { ALL_SCOPES } from "./auth.js";
 import { config } from "./config.js";
 import { FINDING_DISPOSITIONS } from "./finding-disposition.js";
+import { PLATFORM_EXPORT_MODULES, PlatformExportPreset } from "./transfer/export-request.js";
 import { RUNTIME_IMAGE_REGISTRY_CHANNELS } from "./runtime-image-registry-contract.js";
 import { CanvasDetailResponseSchema, CanvasWaitAttributionSchema, LatestFinishedJobSchema, UnfinishedTaskDiagnosticSchema } from "./domains/canvas/openapi.js";
 import { retainedKinds } from "./domains/project-task/retry-retention.js";
@@ -4472,19 +4473,29 @@ const OPS: Op[] = [
     path: "/platform/exports",
     summary: "创建平台导出（跨项目配置）",
     description:
-      "preset=platform_full|custom。项目作用域的 token 返回 403 PROJECT_SCOPE_FORBIDDEN。凭据默认排除，仅可选 metadata 模式。",
+      "custom 必须选择至少一个模块。platform_full 按全量预设导出，显式传入的模块也须合法。模块按枚举顺序去重。选中 credentials 时默认只导出元数据，excluded 排除该模块。项目作用域的 token 返回 403 PROJECT_SCOPE_FORBIDDEN。",
     scope: "exports:write",
     tags: ["Transfer"],
     successStatus: "201",
     body: {
       type: "object",
       properties: {
-        preset: { type: "string", enum: ["platform_full", "custom"] },
-        modules: { type: "array", items: { type: "string" } },
-        credentials: {
-          type: "object",
-          properties: { mode: { type: "string", enum: ["excluded", "metadata"] } },
-        },
+        preset: { type: "string", enum: PlatformExportPreset.options, default: "platform_full" },
+        modules: { type: "array", items: { type: "string", enum: PLATFORM_EXPORT_MODULES } },
+        credentials: ProjectExportSchema.properties.credentials,
+      },
+      oneOf: [
+        { properties: { preset: { enum: ["platform_full"] } } },
+        { required: ["preset", "modules"], properties: { preset: { enum: ["custom"] }, modules: { minItems: 1 } } },
+      ],
+    },
+    responses: {
+      "400": {
+        description: "未知模块返回 UNKNOWN_EXPORT_MODULES，rejected 按首次出现顺序列出不接受的模块名。缺少必选模块或类型错误返回 invalid_payload。",
+        content: { "application/json": { schema: {
+          ...ErrorSchema,
+          properties: { ...ErrorSchema.properties, rejected: { type: "array", items: { type: "string" } } },
+        } } },
       },
     },
   },

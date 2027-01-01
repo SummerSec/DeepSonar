@@ -88,6 +88,23 @@ test("报告引用和迁移预览明确来源、原件范围及实际下载权�
   assert.equal(paths["/exports/{id}/download"].get.responses["200"].content["application/x-deepsonarpack"].schema.format, "binary");
 });
 
+test("平台导出声明模块白名单，只有自定义预设要求非空列表", () => {
+  const { paths } = buildOpenApiDocument();
+  assert.partialDeepStrictEqual(paths, { "/platform/exports": { post: {
+    requestBody: { content: { "application/json": { schema: {
+      properties: {
+        preset: { default: "platform_full" },
+        modules: { items: { enum: ["global_rules", "agent_roles", "global_role_configs", "skill_sources", "credentials"] } },
+      },
+      oneOf: [
+        { properties: { preset: { enum: ["platform_full"] } } },
+        { required: ["preset", "modules"], properties: { preset: { enum: ["custom"] }, modules: { minItems: 1 } } },
+      ],
+    } } } },
+    responses: { "400": { content: { "application/json": { schema: { properties: { rejected: { type: "array" } } } } } } },
+  } } });
+});
+
 test("消息附件契约要求双重读取权限，预览只含固定字段，下载返回文件", () => {
   const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
   const path = "/canvases/{id}/messages/{messageId}/attachments/{versionId}";

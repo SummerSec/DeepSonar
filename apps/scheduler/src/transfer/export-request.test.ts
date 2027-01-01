@@ -2,7 +2,33 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import Fastify from "fastify";
-import { parseProjectExportRequest } from "./export-request.js";
+import { parsePlatformExportRequest, parseProjectExportRequest } from "./export-request.js";
+import { resolvePlatformModules } from "./platform.js";
+
+test("自定义平台导出拒绝缺失、空列表和非法模块，不得回退全量", () => {
+  for (const modules of [undefined, [], ["bogus"], ["global_rules", "bogus"], ["constructor"], ["toString"], ["__proto__"], ["valueOf"]]) {
+    assert.throws(() => resolvePlatformModules("custom", modules), { name: "ZodError" });
+  }
+});
+
+test("平台导出按白名单顺序去重，全量预设校验显式模块但不按列表裁剪", () => {
+  const all = ["global_rules", "agent_roles", "global_role_configs", "skill_sources", "credentials"];
+  assert.deepEqual(resolvePlatformModules("custom", ["skill_sources", "global_rules", "skill_sources"]), ["global_rules", "skill_sources"]);
+  for (const modules of [undefined, [], ["global_rules"], all]) {
+    assert.deepEqual(resolvePlatformModules("platform_full", modules), all);
+  }
+  assert.throws(() => resolvePlatformModules("platform_full", ["bogus"]), { name: "ZodError" });
+});
+
+test("显式排除凭据后按实际导出范围记账，不能只剩空包", () => {
+  const credentials = { mode: "excluded" };
+  const full = parsePlatformExportRequest({ credentials });
+  assert.ok(full.ok);
+  assert.deepEqual(full.body.modules, ["global_rules", "agent_roles", "global_role_configs", "skill_sources"]);
+  const empty = parsePlatformExportRequest({ preset: "custom", modules: ["credentials"], credentials });
+  assert.equal(empty.ok, false);
+  assert.equal(empty.status, 400);
+});
 
 test("illegal and unknown export selectors return 400 with rejected values", async (t) => {
   const app = Fastify({ logger: false });
