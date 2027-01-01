@@ -110,10 +110,7 @@ test("#1997 plan-preflight reuses fresh prepared tasks with 0 tx-local prepares 
 
   const imgId = "11111111-1111-4111-8111-111111111111";
   const state = {
-    project_updated_at: "2026-12-30T00:00:00.000000Z",
-    roles_watermark: "10:aaa/10:bbb",
-    trusted_images_watermark: "1:2026-12-30T00:00:00.000000Z:ccc",
-    credentials_watermark: "1:1:ddd",
+    config_watermark: "aaa",
     trusted_selected_count: 1,
   };
   const ownerRow = { id: "owner-1", status: "running", agent_snapshot_json: { role_kind: "hub", v: 1 } };
@@ -121,7 +118,8 @@ test("#1997 plan-preflight reuses fresh prepared tasks with 0 tx-local prepares 
   const events: string[] = [];
   const makeDb = (tag: string) => (async (strings: TemplateStringsArray) => {
     const query = strings.join(" ");
-    if (query.includes("FROM projects WHERE id")) { events.push(`${tag}:watermark`); return [{ ...state }]; }
+    if (query.includes("AS config_watermark")) { events.push(`${tag}:watermark`); return [{ ...state }]; }
+    if (query.includes("project_knowledge_")) return []; // 嵌入水印的知识目录 SQL 片段。
     if (query.includes("FROM canvases WHERE id")) { events.push(`${tag}:canvas`); return [{ ...canvasRow }]; }
     if (query.includes("FROM jobs")) { events.push(`${tag}:owner`); return [{ ...ownerRow }]; }
     throw new Error(`Unexpected query: ${query}`);
@@ -150,8 +148,9 @@ test("#1997 plan-preflight reuses fresh prepared tasks with 0 tx-local prepares 
   let txPrepares = 0;
   const txDb = (async (strings: TemplateStringsArray) => {
     const query = strings.join(" ");
+    if (query.includes("AS config_watermark")) return [{ ...state }];
+    if (query.includes("project_knowledge_")) return [];
     if (query.includes("FROM jobs")) return [lockedOwner];
-    if (query.includes("FROM projects WHERE id")) return [{ ...state }];
     throw new Error(`Unexpected tx query: ${query}`);
   }) as never;
   const resolved = await resolvePreparedPlanTasks(txDb, {
@@ -176,6 +175,9 @@ test("#1997 plan-preflight reuses fresh prepared tasks with 0 tx-local prepares 
     canvas: canvasRow, owner: lockedOwner,
   }), false);
 
+  state.config_watermark = "bbb";
+  assert.equal(await isPreflightedPlanFresh(txDb, preflighted, { ...preflighted, canvas: canvasRow, owner: lockedOwner }), false);
+  state.config_watermark = "aaa";
   state.trusted_selected_count = 0;
   let fallbackPrepares = 0;
   const fallback = await resolvePreparedPlanTasks(txDb, {
