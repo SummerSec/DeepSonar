@@ -1,3 +1,4 @@
+import { ownsDrawerEscape } from "./drawer-escape";
 import { Check, CircleNotch } from "@phosphor-icons/react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
@@ -263,25 +264,7 @@ export function MotionDrawerShell({
   const dialogRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.key !== "Escape" ||
-        event.defaultPrevented ||
-        event.isComposing ||
-        event.keyCode === 229 ||
-        event.ctrlKey ||
-        event.metaKey ||
-        event.altKey ||
-        event.shiftKey
-      ) return;
-      // ConfirmDialog is portaled; let it handle Escape before closing this drawer.
-      if (document.querySelector('[role="alertdialog"]')) return;
-      const targetDialog = typeof Element !== "undefined" && event.target instanceof Element
-        ? event.target.closest('[role="dialog"][aria-modal="true"]')
-        : null;
-      if (targetDialog && dialogRef.current && targetDialog !== dialogRef.current) return;
-      const openDialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
-      const topmost = openDialogs[openDialogs.length - 1];
-      if (dialogRef.current && topmost && topmost !== dialogRef.current) return;
+      if (!ownsDrawerEscape(event, dialogRef.current)) return;
       event.preventDefault();
       onClose();
     };
@@ -291,7 +274,7 @@ export function MotionDrawerShell({
   if (!canAnimateInDom()) {
     return (
       <div
-        ref={dialogRef}
+        ref={dialogRef} data-motion-drawer=""
         className="theme-overlay fixed inset-0 z-50 flex justify-end backdrop-blur-[2px]"
         role="dialog"
         aria-modal="true"
@@ -306,7 +289,7 @@ export function MotionDrawerShell({
   }
   return (
     <motion.div
-      ref={dialogRef}
+      ref={dialogRef} data-motion-drawer=""
       initial={reduceMotion ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.16, ease: [0.2, 0.8, 0.2, 1] }}

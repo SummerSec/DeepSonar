@@ -185,8 +185,7 @@ test("job detail Escape closes the drawer via MotionDrawerShell and defers to a 
   const primitives = readFileSync(new URL("./components/interactions/ActionPrimitives.tsx", import.meta.url), "utf8");
   assert.match(panel, /<MotionDrawerShell[\s\S]*onClose=\{onClose\}/);
   assert.doesNotMatch(panel, /window\.addEventListener\("keydown", onKeyDown\)/);
-  assert.match(primitives, /event\.key !== "Escape" \|\|[\s\S]*event\.defaultPrevented/);
-  assert.match(primitives, /document\.querySelector\('\[role="alertdialog"\]'\)/);
+  assert.match(primitives, /ownsDrawerEscape\(event, dialogRef\.current\)/);
   assert.match(primitives, /window\.addEventListener\("keydown", onKeyDown\)/);
 });
 

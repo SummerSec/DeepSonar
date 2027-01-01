@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { consumeAppShellEscape } from "../../layout/AppShell";
 import test from "node:test";
 import { act, useRef, useState } from "react";
 import { JSDOM } from "jsdom";
@@ -444,12 +444,24 @@ test("closing FindingDetailPanel via Escape keeps underlying useCanvasSync selec
   }
 });
 
-test("SurfaceTreeView Escape listener yields to dialogs, alertdialogs, listboxes, IME, modifiers, and defaultPrevented", () => {
-  const source = readFileSync(new URL("../../canvas/SurfaceTreeView.tsx", import.meta.url), "utf8");
-  assert.match(source, /event\.defaultPrevented/);
-  assert.match(source, /event\.isComposing \|\|\s*event\.keyCode === 229/);
-  assert.match(source, /event\.ctrlKey \|\|\s*event\.metaKey \|\|\s*event\.altKey \|\|\s*event\.shiftKey/);
-  assert.match(source, /document\.querySelector\('\[role="dialog"\], \[role="alertdialog"\], \[role="listbox"\]'\)/);
+test("双抽屉焦点留在下层时只关闭顶层", async () => {
+  const env = setupDom();
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(env.dom.window.document.getElementById("root")!);
+  const closed: string[] = [];
+  try {
+    await act(async () => root.render(<>
+      <MotionDrawerShell aria-label="下层" onClose={() => closed.push("下层")}><button>下层</button></MotionDrawerShell>
+      <MotionDrawerShell aria-label="上层" onClose={() => closed.push("上层")}>详情</MotionDrawerShell>
+    </>));
+    const button = env.dom.window.document.querySelector("button")!;
+    button.focus();
+    await act(async () => { dispatchEscape(env.dom, button); });
+    assert.deepEqual(closed, ["上层"]);
+  } finally {
+    await act(async () => root.unmount());
+    env.restore();
+  }
 });
 
 test("Escape in HumanMessageComposer textarea closes composer first, then portaled MotionDrawerShell", async () => {
@@ -504,6 +516,25 @@ test("Escape in HumanMessageComposer textarea closes composer first, then portal
     });
     const textarea = env.dom.window.document.querySelector("textarea");
     assert.ok(textarea, "HumanMessageComposer should render a textarea");
+
+    const doc = env.dom.window.document;
+    const command = doc.createElement("section");
+    command.className = "command-panel";
+    command.setAttribute("role", "dialog");
+    command.setAttribute("aria-modal", "true");
+    const search = command.appendChild(doc.createElement("input"));
+    doc.getElementById("root")!.appendChild(command);
+    const onCommand = (event: KeyboardEvent) => {
+      consumeAppShellEscape(event, { commandOpen: true, menuOpen: false }, () => command.remove(), () => {});
+    };
+    env.dom.window.addEventListener("keydown", onCommand);
+    search.focus();
+    await act(async () => { dispatchEscape(env.dom, search); });
+    env.dom.window.removeEventListener("keydown", onCommand);
+    assert.equal(command.isConnected, false);
+    assert.equal(composerClosed, 0);
+    assert.equal(drawerClosed, 0);
+    assert.equal(textarea.isConnected, true);
 
     let firstEvent: KeyboardEvent | null = null;
     await act(async () => {
