@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { after } from "node:test";
 import { deleteProjectsLeavingAuditShells } from "../../test-project-teardown.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
@@ -203,5 +203,10 @@ if (!testDatabaseUrl) {
     const globalBody = globalRes.json<import("./summary-audit.js").DashboardSummaryAudit>();
     assert.equal(globalBody.integrity_scope, "all_sections");
     assert.equal(globalBody.totals.runs, 3);
+  });
+
+  after(async () => {
+    const { sql } = await import("../../db.js");
+    await sql.end({ timeout: 5 });
   });
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { after } from "node:test";
 import { ControlInputError } from "../../control-input.js";
 import { deleteProjectsLeavingAuditShells } from "../../test-project-teardown.js";
 
@@ -347,5 +347,10 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM runtime_images WHERE id = ${imageId}`;
       await deleteProjectsLeavingAuditShells(sql, [projectId]);
     }
+  });
+
+  after(async () => {
+    const { sql } = await import("../../db.js");
+    await sql.end({ timeout: 5 });
   });
 }

@@ -67,6 +67,7 @@ test("a killed Scheduler process leaves a replayable durable completion (#835)",
   await admin.unsafe(`CREATE DATABASE "${name}"`);
   const url = new URL(databaseUrl!); url.pathname = `/${name}`;
   const children: Child[] = [];
+  let endSql: (() => Promise<void>) | undefined;
   try {
     // The parent process must point at the isolated database *before* db.js is loaded,
     // otherwise the parent would write to the runner's default database while the children
@@ -76,6 +77,7 @@ test("a killed Scheduler process leaves a replayable durable completion (#835)",
       import("../../db.js"), import("./index.js"), import("../job-attempt/application.js"),
       import("../event-ingestion/completion-receipt.js"),
     ]);
+    endSql = () => sql.end({ timeout: 5 });
     await migrate();
     const projectId = randomUUID(), jobId = randomUUID();
     await sql`INSERT INTO projects(id,name) VALUES(${projectId},'crash test')`;
@@ -129,8 +131,16 @@ test("a killed Scheduler process leaves a replayable durable completion (#835)",
     assert.equal(Number(attempts[0]?.count), 1, "a restart must not mint a second attempt");
   } finally {
     for (const entry of children) entry.child.kill("SIGKILL");
-    process.env.DATABASE_URL = databaseUrl;
-    await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`).catch(() => {});
-    await admin.end({ timeout: 5 });
+    try {
+      // 先关闭父进程在临时库上的连接，再删除临时库。关池失败仍需回收管理连接。
+      await endSql?.();
+    } finally {
+      process.env.DATABASE_URL = databaseUrl;
+      try {
+        await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+      } finally {
+        await admin.end({ timeout: 5 });
+      }
+    }
   }
 });
