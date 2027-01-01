@@ -235,6 +235,7 @@ const ROUTE_SCOPES: Record<string, string> = {
   "POST /program-materials": "projects:write",
   "POST /program-materials/:id/revoke": "projects:write",
   "GET /projects/:id/findings/summary": "findings:read",
+  "POST /findings/:id/verification-metadata": "findings:write",
   "PATCH /findings/:id/verify-status": "findings:write",
   "POST /findings/:id/vulnology/override": "admin",
   "POST /findings/:id/verify": "jobs:control",

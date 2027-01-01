@@ -1,3 +1,4 @@
+import { VerificationEscalationRule } from "./verification-escalation-rule.js";
 import { FindingProtocolConfig } from "@deepsonar/shared-types";
 import { z } from "zod";
 import { isProviderKnown, UNKNOWN_PROVIDER_ERROR } from "./credentials.js";
@@ -40,6 +41,7 @@ export const SHARED_RULE_KEYS = new Set([
   "allowEgress",
 ]);
 export const GLOBAL_ONLY_RULE_KEYS = new Set([
+  "verification_escalation",
   "maxGlobalJobs",
   "maxJobsPerProject",
   "maxConcurrentProvisioning",
@@ -101,6 +103,9 @@ const RulesPatch = z.record(z.string(), z.unknown()).superRefine((rules, ctx) =>
         message: `${key} 必须是 ${bound.min}-${bound.max} 的整数${key === "jobTokenMaxRequests" || key === "stallSec" ? "（0 表示不限制）" : ""}`,
       });
     }
+  }
+  if (Object.hasOwn(rules, "verification_escalation") && !VerificationEscalationRule.safeParse(rules.verification_escalation).success) {
+    ctx.addIssue({ code: "custom", path: ["verification_escalation"], message: "验证升级阈值必须是 1 至 1000 的整数，版本仅支持 1" });
   }
   if (Object.hasOwn(rules, "maxVerificationRounds")) {
     const value = rules.maxVerificationRounds;

@@ -27,13 +27,14 @@ function row(kind: string, verification: Record<string, unknown> = {}, status = 
     } },
   };
 }
-function transaction(rows: ReturnType<typeof row>[], opts: { explicit?: boolean; attempt?: number; maxRounds?: number | null; priorRounds?: string[]; priorDecisionMissing?: string[][]; subject?: typeof finding } = {}) {
+function transaction(rows: ReturnType<typeof row>[], opts: { explicit?: boolean; attempt?: number; maxRounds?: number | null; priorRounds?: string[]; priorDecisionMissing?: string[][]; escalationCount?: number; subject?: typeof finding } = {}) {
   const subject = opts.subject ?? structuredClone(finding);
   const writes: Array<{ query: string; values: unknown[] }> = [];
   const round = { id: "round", finding_id: FINDING, status: opts.explicit ? "running" : "pending", attempt: opts.attempt ?? 1, verify_job_id: opts.explicit ? "verify-job" : null };
   const tx = (parts: TemplateStringsArray | unknown, ...values: unknown[]): any => {
     if (!Array.isArray(parts)) return parts;
     const query = parts.join("?").replace(/\s+/g, " ").trim();
+    if (query.startsWith("SELECT count(*)::int AS count FROM audit_logs")) return Promise.resolve([{ count: opts.escalationCount ?? 0 }]);
     if (query.startsWith("SELECT status FROM finding_verification_rounds")) return Promise.resolve((opts.priorRounds ?? []).slice(0, Number(values[2])).map(status => ({ status })));
     if (query.startsWith("SELECT n.id")) return Promise.resolve(rows);
     // #1133：历史轮次的「本次决策缺失集合」（由 finishRound 写入 decision_missing）。
@@ -279,4 +280,17 @@ test("#1133 门禁缺项连续不变时 closeVerifyRound 收口 needs_human（�
   const third = transaction(rows, { explicit: true, priorDecisionMissing: [["independent_review", "runtime_test"]] });
   const thirdResult = await closeVerifyRound(third.tx, "verify-job", { jobStatus: "succeeded", proposedVerdict: "confirmed" });
   assert.equal(thirdResult.outcome, "rework");
+});
+
+test("#2098 the fifth risk decision becomes a policy gap before round and Finding settlement", async () => {
+  for (const [prior, outcome] of [[3, "needs_human"], [4, "inconclusive"], [5, "inconclusive"]] as const) {
+    const { tx, writes } = transaction([row("review")], { explicit: true, escalationCount: prior });
+    const result = await closeVerifyRound(tx, "verify-job", {
+      jobStatus: "succeeded", proposedVerdict: "needs_human", category: "risk_acceptance", singleDecision: "是否接受剩余风险？",
+    });
+    assert.equal(result.outcome, outcome);
+    const settled = writes.find(w => w.query.includes("proposed_verdict ="));
+    assert.ok(settled?.values.includes(outcome));
+    assert.equal(settled?.values.includes("policy_gap:risk_acceptance"), prior >= 4);
+  }
 });

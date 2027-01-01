@@ -1,3 +1,4 @@
+import { VerificationMetadataChange } from "./verify-metadata.js";
 /**
  * DeepSonar HTTP API OpenAPI 3 文档（机器可读 schema）。
  * 端点：GET /openapi.json、GET /schema（同源）、GET /schema.md（人类可读摘要）。
@@ -1319,6 +1320,7 @@ const OPS: Op[] = [
     tags: ["Findings"],
     query: {
       ...listTimeQuery("首次发现时间"),
+      include_verification_escalations: { type: "boolean", description: "另附项目当日 UTC 分类计数、策略缺口数和最近五个样本 ID，不受列表筛选影响。" },
       canvas_id: { type: "string", description: "逗号分隔的来源画布 UUID，收窄聚合范围" },
       severity: { type: "string" },
       profile: { type: "string" },
@@ -2680,6 +2682,15 @@ const OPS: Op[] = [
     },
   },
   {
+    method: "post",
+    path: "/findings/{id}/verification-metadata",
+    summary: "依据同画布独立证据更正或撤销验证元数据",
+    description: "需 findings:read 与 findings:write。expected_change_id 与当前 verification_metadata.change_id 一致，首次更正为 null。只能提交与平台复算一致的修订、来源范围及证据锚点。归属或证据异常、过期或重复撤销返回 409。不会改变技术判定或人工处置。",
+    scope: "findings:write",
+    tags: ["Findings"],
+    body: z.toJSONSchema(VerificationMetadataChange, { target: "openapi-3.0", io: "input" }) as Record<string, unknown>,
+  },
+  {
     method: "patch",
     path: "/findings/{id}/verify-status",
     summary: "人工处理等待中的 Finding 技术验证",
@@ -3113,6 +3124,8 @@ const OPS: Op[] = [
           properties: {
             ...Object.fromEntries(["maxGlobalJobs", "maxJobsPerProject", "maxConcurrentProvisioning"]
               .map(key => [key, { type: ["integer", "null"], minimum: 1, maximum: 1000 }])),
+            verification_escalation: { type: "object", additionalProperties: false, required: ["policy_gap_promote_threshold"],
+              properties: { v: { type: "integer", enum: [1] }, policy_gap_promote_threshold: { type: "integer", minimum: 1, maximum: 1000, default: 5 } } },
             knowledge_retirement_enabled_at: { type: ["string", "null"], description: "知识闲置自动下架的全局启用时间（UTC ISO-8601，不得晚于当前时间）；null 表示回到 provisional 未核实" },
             knowledge_retirement_negative_tasks: { type: ["integer", "null"], minimum: 1, maximum: 1000, description: "知识按版本负评自动下架的独立根任务数阈值；null 回退默认 5" },
             knowledge_retirement_idle_days: { type: ["integer", "null"], minimum: 1, maximum: 3650, description: "知识闲置自动下架天数阈值；null 回退默认 365" },

@@ -1,3 +1,4 @@
+import { syncVerificationMetadata } from "./verify-metadata.js";
 /**
  * Finding 多轮 Verify：自动派生、证据硬门、统一收口、Hub 回弹与再验。
  * As-built 语义见根目录 DESIGN.md（Verify / 收敛 / minVerifySeverity）。
@@ -5,7 +6,8 @@
  * Core owns composition and supplies the transaction-aware convergence helpers.
  * The static imports make this dependency visible to the bounded-context map.
  */
-import { VerificationEvidence, type VerificationEvidence as VerificationEvidenceType } from "@deepsonar/shared-types";
+import { ensureHumanBlocker, insertEdgeIfAbsent } from "./verify-human-blocker.js";
+import { assessEscalation } from "./verify-escalation.js";
 import { insertAuditLog } from "./audit.js";
 import { sql } from "./db.js";
 import { withoutHumanEvidence } from "./finding-evidence.js";
@@ -53,7 +55,7 @@ import { VERIFY_NO_PROGRESS_REASON, shouldStopForNoProgress } from "./verify-no-
 export { evaluateConfirmGate };
 export type { ConfirmGateOptions, ConfirmGateResult } from "./verify-confirm-gate.js";
 import {
-  classifyVerifyTerminalReason, isVerifyPolicyGapReason, verificationFailureRetriesExhausted,
+  classifyVerifyTerminalReason, verificationFailureRetriesExhausted,
   isVerifyConvergedStatus,
   shouldCreateHumanBlocker,
   type VerifySettleTerminal,
@@ -522,6 +524,7 @@ export async function createVerifyRound(
   if (active.length > 0) return null;
 
   const evidence = await collectEvidenceSnapshot(tx, findingId, (opts.finding.job_id as string) ?? null, opts.canvasId);
+  await syncVerificationMetadata(tx, opts.finding, opts.canvasId, evidence);
   const signature = evidenceSignature(evidence);
   const existingRequirements = (openRound?.requirements_json ?? {}) as Record<string, unknown>;
   // Any open round without a runnable Job is scheduler-owned state that must
@@ -1047,6 +1050,7 @@ export async function closeVerifyRound(
 
   const originJobId = (finding.job_id as string) ?? null;
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId, (job.canvas_id as string | null) ?? null);
+  await syncVerificationMetadata(tx, finding, (job.canvas_id as string | null) ?? null, evidence);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (opts.jobStatus === "succeeded" && strategy.ok && String(opts.proposedVerdict ?? "").toLowerCase() === "confirmed") {
     await applyVulnologyInVerifyTx(tx, {
@@ -1070,16 +1074,19 @@ export async function closeVerifyRound(
     const retriesExhausted = opts.jobStatus !== "cancelled" && await verificationFailureRetriesExhausted(tx, findingId, attempt, rules.maxAutoRetries);
     if (atLimit || retriesExhausted || opts.jobStatus === "cancelled") {
       const reason = retriesExhausted ? "verify_failed_retry_exhausted" : opts.error ?? `verify_${opts.jobStatus}`;
-      const outcome: RoundOutcome = classifyVerifyTerminalReason(reason);
+      const classified = classifyVerifyTerminalReason(reason);
+      const gap = await assessEscalation(tx, { projectId: String(finding.project_id), findingId,
+        roundId: String(round.id), reason, status: classified });
+      const outcome = gap ? "inconclusive" : classified;
       await finishRound(tx, round.id as string, {
         status: "failed",
         proposed: null,
         final: outcome,
         evidence,
         summary: opts.summary ?? null,
-        error: reason,
+        error: gap && gap !== "policy_gap" ? "policy_gap:" + gap : reason,
       });
-      await settleFindingVerifyByReason(tx, findingId, reason, { skipRoundClose: true });
+      await settleFindingVerifyTerminal(tx, findingId, outcome, reason, { skipRoundClose: true });
       return { outcome, forceHub: false };
     }
     await finishRound(tx, round.id as string, {
@@ -1151,6 +1158,11 @@ export async function closeVerifyRound(
   // #1133：maxNoProgressRounds=0 关闭补证无进展刹车；正值仍按独立阈值 2 判断相同决策缺项。
   const noProgress = final === "rework" && rules.maxNoProgressRounds > 0 && await shouldStopForNoProgress(tx, findingId, round.id as string, missing);
   if (noProgress) final = "needs_human";
+  const gap = final === "needs_human" ? await assessEscalation(tx, {
+    projectId: String(finding.project_id), findingId, roundId: String(round.id),
+    reason: noProgress ? VERIFY_NO_PROGRESS_REASON : "verify_needs_human", status: final,
+  }) : null;
+  if (gap) final = "inconclusive";
 
   const roundStatus =
     final === "confirmed" ? "confirmed"
@@ -1165,7 +1177,7 @@ export async function closeVerifyRound(
     evidence,
     decisionMissing: missing,
     summary: opts.summary ?? null,
-    error: gateFailed ? gate.reasons.join(";") || evidence.reason || "fact_first_gate_failed" : (
+    error: gap ? "policy_gap:" + gap : gateFailed ? gate.reasons.join(";") || evidence.reason || "fact_first_gate_failed" : (
       noProgress ? VERIFY_NO_PROGRESS_REASON : (final === "inconclusive" ? "max_verification_rounds" : null)
     ),
   });
@@ -1202,7 +1214,7 @@ export async function closeVerifyRound(
   }
 
   if (final === "needs_human" || final === "refuted" || final === "inconclusive") {
-    const settleReason =
+    const settleReason = gap ? "policy_gap:" + gap :
       final === "needs_human"
         ? (noProgress ? VERIFY_NO_PROGRESS_REASON : (proposed === "needs_human" ? "verify_needs_human" : "verification_limit"))
         : final === "refuted"
@@ -1291,6 +1303,7 @@ export async function maybeReverifyAfterFollowup(
 
   const originJobId = (finding.job_id as string) ?? null;
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId, (job.canvas_id as string | null) ?? null);
+  await syncVerificationMetadata(tx, finding, (job.canvas_id as string | null) ?? null, evidence);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (strategy.ok) {
     await applyVulnologyInVerifyTx(tx, {
@@ -1664,21 +1677,6 @@ export async function evaluateAnalysisCompleteGate(
 
 // ---------- internals ----------
 
-async function insertEdgeIfAbsent(tx: Tx, canvasId: string, fromId: string, toId: string, edgeType: string) {
-  const existing = await tx`
-    SELECT 1 FROM canvas_edges
-    WHERE canvas_id = ${canvasId} AND from_node_id = ${fromId} AND to_node_id = ${toId} AND edge_type = ${edgeType}
-    LIMIT 1`;
-  if (existing.length > 0) return;
-  await tx`
-    INSERT INTO canvas_edges ${tx({
-      canvas_id: canvasId,
-      from_node_id: fromId,
-      to_node_id: toId,
-      edge_type: edgeType,
-    })}`;
-}
-
 async function finishRound(
   tx: Tx,
   roundId: string,
@@ -1765,6 +1763,14 @@ export async function settleFindingVerifyTerminal(
       LIMIT 1`;
     if (!waitingHub) return false;
   }
+  // closeVerifyRound already recorded the decision before finalizing its round.
+  if (!options.skipRoundClose && !options.requireWaitingHumanHub && status !== "refuted") {
+    const gap = await assessEscalation(tx, { projectId: String(finding.project_id), findingId, reason, status });
+    if (gap) {
+      status = "inconclusive";
+      reason = "policy_gap:" + gap;
+    }
+  }
   // 等待证据的轮次没有可收口 Job；终态接管 Finding 时显式关闭它，
   // 避免收敛门继续被该轮次阻塞。
   if (!options.skipRoundClose) {
@@ -1798,9 +1804,6 @@ export async function settleFindingVerifyByReason(
     extraBody?: Record<string, unknown>;
   } = {},
 ): Promise<boolean> {
-  // #890: an unrecognised reason is a missing policy, not a human task. Count it so a
-  // gap is visible instead of silently becoming (or silently not becoming) attention.
-  if (isVerifyPolicyGapReason(reason)) inc("deepsonar_verify_policy_gap_total");
   return settleFindingVerifyTerminal(
     tx,
     findingId,
@@ -1861,51 +1864,6 @@ async function markFindingBelowMinVerifySeverity(
     await tx`
       UPDATE canvas_nodes SET status = 'open', updated_at = now()
       WHERE id = ${finding.node_id as string}`;
-  }
-}
-
-async function ensureHumanBlocker(
-  tx: Tx,
-  canvasId: string,
-  findingId: string,
-  findingNodeId: string | null,
-  body: Record<string, unknown>,
-) {
-  const existing = await tx`
-    SELECT id FROM canvas_nodes
-    WHERE canvas_id = ${canvasId} AND node_type = 'human'
-      AND body_json->>'finding_id' = ${findingId}
-      AND body_json->>'kind' = 'verification_blocker'
-    LIMIT 1`;
-  if (existing.length > 0) return;
-
-  let x = 200;
-  let y = 400;
-  if (findingNodeId) {
-    const [n] = await tx`SELECT x, y FROM canvas_nodes WHERE id = ${findingNodeId}`;
-    if (n) {
-      x = (n.x as number) + 40;
-      y = (n.y as number) + 180;
-    }
-  }
-  const [human] = await tx`
-    INSERT INTO canvas_nodes ${tx({
-      canvas_id: canvasId,
-      job_id: null,
-      node_type: "human",
-      title: `验证阻塞：${String(body.single_decision ?? body.reason ?? "needs_human").slice(0, 80)}`,
-      body_json: {
-        kind: "verification_blocker",
-        finding_id: findingId,
-        ...body,
-      } as never,
-      x,
-      y,
-      status: "open",
-    })}
-    RETURNING id`;
-  if (findingNodeId) {
-    await insertEdgeIfAbsent(tx, canvasId, findingNodeId, human.id as string, "next");
   }
 }
 

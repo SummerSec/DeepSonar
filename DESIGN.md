@@ -231,6 +231,7 @@ Task Report / Finding Report / SARIF 导出 / 人工处置
   - Fact `verification_status`、Finding `verify_status` 与人工 `disposition` 相互独立；人工不可直接改 `confirmed` 或把 rejected Fact 升为 `verified`。人工 `disposition=duplicate` 须绑定同项目 `duplicate_of`，单列聚合不改写 `verify_status`（#1206）。
   - **人工确认漏洞存在（#1264）**：有 `findings:write` 的操作员可记录 `confirmed_vuln`，无需平台技术验证先通过，也不改写 `verify_status`。处置与追加证据同事务记入审计；有 `tasks:read` 的读者才能查看逐次处置与对应证据。[接口规格](docs/architecture/09-interface-specs.md#人工确认漏洞存在1264)。
   - 具有 `findings:write` 权限的操作者可对 `needs_human` 的 Finding 以 CAS 显式记录无定论技术收口（新增终结轮次并同事务写审计，见[人工结束技术验证](docs/architecture/09-interface-specs.md#人工结束技术验证1133)）；补证入口复用画布设备要求冻结，无进展刹车尊重配置开关（[运行时规则](docs/architecture/06-runtime-view.md#verify-补证无进展开关1133)）。
+  - 调度器可按一致证据更正验证修订说明、范围和锚点，保留审计并支持撤销，不能改写冻结事实或人工处置。按项目和类别统计自动升级，UTC 当日达到阈值后转为策略缺口，详见[验证升级](docs/architecture/09-interface-specs.md#人工投递与验证升级2098)。
   - Verify 的人工提案仅用于风险取舍，必须给出 `category=risk_acceptance` 和唯一决定项 `single_decision`。未开始投递的人工消息在 10 分钟后标记投递失败，已开始但结果未知的消息仍按原有效果对账，禁止自动重发。详见[接口规格](docs/architecture/09-interface-specs.md)。
   - Hub 证据唤醒按门禁指纹边沿触发（从未有过证据的 pending 必唤醒）；停滞未收口按原因分类收敛（#890）：预算/取消/停滞/陈旧/未知原因归 `inconclusive`（未知计入 `deepsonar_verify_policy_gap_total`），仅能力边界升级 `needs_human`，并写入 `paused_reason=verify_unclosed:…`，禁止静默停机。
 
