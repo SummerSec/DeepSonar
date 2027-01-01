@@ -1841,7 +1841,9 @@ test("#2019 summarizeTrafficSessionAlerts merges numeric shipper fallback messag
     const toggle = dom.window.document.querySelector<HTMLButtonElement>(".traffic-alert-toggle")!;
     await act(async () => { toggle.click(); });
     const details = dom.window.document.querySelector(".traffic-alert-list")?.textContent ?? "";
-    assert.doesNotMatch(details, /sidecar (?:shipper )?dropped/);
+    assert.doesNotMatch(details, /sidecar (?:shipper )?dropped|ended_at=|reconciled_at=|closed by reaper/);
+    assert.match(details, /结束时间来源：本次执行结束时间/);
+    assert.match(details, /补结时间：2026-12-30T04:00:00.000Z/);
     assert.match(details, /http_502/);
   } finally {
     await act(async () => root.unmount());

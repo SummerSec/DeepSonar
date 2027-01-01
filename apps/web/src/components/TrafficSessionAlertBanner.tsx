@@ -17,7 +17,13 @@ const ALERT_CODE_LABELS: Readonly<Record<string, string>> = {
   shipper_dropped: "采集传输丢弃记录",
 };
 
-const RECONCILE_SUFFIX_RE = /\s*\(ended_at=[^)]*\)\s*$/u;
+const RECONCILE_SUFFIX_RE = /\s*\(ended_at=([^;)]+)(?:;\s*reconciled_at=([^)]+))?\)\s*$/u;
+const END_SOURCES: Readonly<Record<string, string>> = {
+  session_existing: "会话原结束时间",
+  attempt_finished_at: "本次执行结束时间",
+  job_finished_at: "作业结束时间",
+  reconcile_time: "补结时间",
+};
 const SHIPPER_DROPPED_FALLBACK_RE = /^sidecar (?:dropped \d+ traffic|shipper dropped \d+) record\(s\)$/u;
 
 function resolveAlertGroupLabel(session: TrafficCaptureSessionItem): string {
@@ -41,6 +47,19 @@ function resolveAlertGroupLabel(session: TrafficCaptureSessionItem): string {
   }
   if (code && ALERT_CODE_LABELS[code]) return ALERT_CODE_LABELS[code]!;
   return code || session.status;
+}
+
+function alertDetail(session: TrafficCaptureSessionItem): string {
+  const message = session.alert_message?.trim() ?? "";
+  const suffix = RECONCILE_SUFFIX_RE.exec(message);
+  const reason = message.replace(RECONCILE_SUFFIX_RE, "").trim();
+  const label = reason && !SHIPPER_DROPPED_FALLBACK_RE.test(reason)
+    && reason !== "closed by reaper after job/attempt termination"
+    && reason !== "closed by boot reconcile after job/attempt termination"
+    ? reason : resolveAlertGroupLabel(session);
+  if (!suffix) return label;
+  const source = END_SOURCES[suffix[1]!] ?? "未知";
+  return [label, `结束时间来源：${source}`, suffix[2] && `补结时间：${suffix[2]}`].filter(Boolean).join(" · ");
 }
 
 export interface TrafficAlertSummary {
@@ -178,10 +197,7 @@ export function TrafficSessionAlertBanner({
         >
           <div role="list">
             {summary.alertedSessions.map((session) => {
-              const rawDetail = session.alert_message ?? session.alert_code ?? session.status;
-              const detailText = SHIPPER_DROPPED_FALLBACK_RE.test(rawDetail.trim())
-                ? ALERT_CODE_LABELS.shipper_dropped
-                : rawDetail;
+              const detailText = alertDetail(session);
               return (
                 <div key={session.id} role="listitem" className="traffic-alert-row">
                   <span className="traffic-alert-status">[{session.status}]</span>
