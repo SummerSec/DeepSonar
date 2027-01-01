@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import {
   MANIFEST_RELATIVE,
   MANIFEST_SCHEMA,
@@ -14,11 +15,13 @@ import {
   hasSourceExtension,
   isExcludedPath,
   loadManifest,
+  loadPreviousManifest,
   looksGenerated,
   repoRootFromModuleUrl,
   runRepoGate,
   updateManifestRatchet,
   type FileSizeManifest,
+  type GrandfatheredEntry,
 } from "./file-size-gate.js";
 
 const ROOT = repoRootFromModuleUrl();
@@ -220,89 +223,147 @@ test("helpers: classifyPath, hardLimitFor, countLines, looksGenerated", () => {
   assert.equal(hasSourceExtension("deploy/opensandbox/mitmproxy/traffic_audit_addon.py"), true);
 });
 
-test("T9: .py files are governed by logicHard, exact-line grandfathering passes without false raise, and slack ceilings fail", () => {
-  const pyPath = "deploy/opensandbox/mitmproxy/traffic_audit_addon.py";
+test("T9：所有已纳管扩展名都不得按实测行数新增例外，原有 Python 文件仍受限", () => {
+  const previous = manifest({ contractPaths: [] });
+  for (const ext of SOURCE_EXTENSIONS) {
+    const rel = `core${ext}`;
+    const sources = { extensions: SOURCE_EXTENSIONS, paths: new Set([rel]) };
+    const current = manifest({
+      contractPaths: [],
+      grandfathered: { [rel]: { class: "logic", maxLines: 2500, issue: "#544" } },
+    });
+    const result = evaluateGate({
+      manifest: current,
+      previous: { ...previous, sources },
+      files: [rel],
+      contentsByPath: { [rel]: linesOf(2500) },
+    });
+    assert.ok(result.findings.some((f) => f.kind === "error" && f.path === rel && /grandfathered/.test(f.message)), ext);
+  }
 
-  // 1. 未豁免的超大 .py 文件必须立即被 logicHard 拦截
-  const ungrandfathered = evaluateGate({
-    manifest: manifest({ contractPaths: [] }),
-    previous: null,
-    files: [pyPath],
-    contentsByPath: { [pyPath]: linesOf(2500) },
+  const rel = "core.py";
+  const input = { files: [rel], contentsByPath: { [rel]: linesOf(2501) } };
+  const fresh = evaluateGate({ ...input, manifest: previous, previous });
+  assert.ok(fresh.findings.some((f) => f.kind === "error" && /exceeds hard limit 2000/.test(f.message)));
+  const existing = manifest({
+    contractPaths: [],
+    grandfathered: { [rel]: { class: "logic", maxLines: 2500, issue: "#544" } },
   });
-  assert.ok(
-    ungrandfathered.findings.some(
-      (f) => f.kind === "error" && f.path === pyPath && /exceeds hard limit 2000/.test(f.message),
-    ),
-  );
+  const grown = evaluateGate({ ...input, manifest: existing, previous: existing });
+  assert.ok(grown.findings.some((f) => f.kind === "error" && /split the file/.test(f.message)));
+});
 
-  // 2. 新增纳入扩展名的存量 .py 文件按当前精确行数登记封顶时，对比无该条目的 previous 不误报 ratchet 抬升
-  const previous = manifest({
-    contractPaths: [],
-    grandfathered: {
-      "apps/scheduler/src/core.ts": { class: "logic", maxLines: 100, issue: "#544" },
-    },
-  });
-  const exactCurrent = manifest({
-    contractPaths: [],
-    grandfathered: {
-      "apps/scheduler/src/core.ts": { class: "logic", maxLines: 100, issue: "#544" },
-      [pyPath]: { class: "logic", maxLines: 3357, issue: "#544" },
-    },
-  });
-  const exactResult = evaluateGate({
-    manifest: exactCurrent,
+function baselineRepo(t: TestContext) {
+  const root = mkdtempSync(path.join(os.tmpdir(), "deepsonar-file-size-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main");
+  const file = path.join(root, MANIFEST_RELATIVE);
+  mkdirSync(path.dirname(file), { recursive: true });
+  // 模拟 #1794 之前的规则：已有 Python 文件，但扩展名只纳管了 TypeScript。
+  writeFileSync(path.join(path.dirname(file), "file-size-gate.ts"), 'const SOURCE_EXTENSIONS = new Set([".ts"]);\n');
+  writeFileSync(path.join(root, "old.py"), linesOf(2500));
+  writeFileSync(path.join(root, "old.ts"), linesOf(2500));
+  const commit = (raw?: string) => {
+    if (raw !== undefined) writeFileSync(file, raw);
+    git("add", ".");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "测试基线");
+    return git("rev-parse", "HEAD");
+  };
+  return { root, git, commit };
+}
+
+test("T10：首次纳管 Python 只允许基线已有路径按实测行数入表", (t) => {
+  const { root, commit } = baselineRepo(t);
+  const ref = commit(JSON.stringify(manifest({ contractPaths: [] })));
+  const previous = loadPreviousManifest(root, ref);
+  assert.ok(previous);
+  const check = (rel: string, maxLines: number) => evaluateGate({
     previous,
-    files: ["apps/scheduler/src/core.ts", pyPath],
-    contentsByPath: {
-      "apps/scheduler/src/core.ts": linesOf(100),
-      [pyPath]: linesOf(3357),
-    },
-  });
-  assert.deepEqual(
-    exactResult.findings.filter((f) => f.kind === "error"),
-    [],
-  );
+    manifest: manifest({
+      contractPaths: [],
+      grandfathered: { [rel]: { class: "logic", maxLines, issue: "#544" } },
+    }),
+    files: [rel],
+    contentsByPath: { [rel]: linesOf(2500) },
+  }).findings.filter((f) => f.kind === "error");
+  assert.deepEqual(check("old.py", 2500), []);
+  assert.match(check("old.py", 2501)[0].message, /exceeds current line count/);
+  assert.match(check("old.py", 2499)[0].message, /split the file/);
+  for (const rel of ["old.ts", "new.py", "new.ts", "new.txt"]) {
+    assert.ok(check(rel, 2500).some((f) => f.path === rel && /grandfathered/.test(f.message)), rel);
+  }
+});
 
-  // 3. 新增 grandfathered 条目若登记高于当前精确行数的松弛上限必须报错
-  const slackCurrent = manifest({
-    contractPaths: [],
-    grandfathered: {
-      "apps/scheduler/src/core.ts": { class: "logic", maxLines: 100, issue: "#544" },
-      [pyPath]: { class: "logic", maxLines: 3400, issue: "#544" },
-    },
-  });
-  const slackResult = evaluateGate({
-    manifest: slackCurrent,
+test("T11：limits 只能保持或降低，已有例外可以收紧或移除", () => {
+  const rel = "core.ts";
+  const prior = { class: "logic", maxLines: 100, issue: "#544" } satisfies GrandfatheredEntry;
+  const previous = manifest({ contractPaths: [], grandfathered: { [rel]: prior } });
+  const check = (current: FileSizeManifest) => evaluateGate({
+    previous, manifest: current, files: [rel], contentsByPath: { [rel]: linesOf(80) },
+  }).findings;
+  assert.deepEqual(check(previous), []);
+  assert.deepEqual(check(manifest({ contractPaths: [] })), []);
+  for (const [key, limit] of Object.entries(BASE_LIMITS)) {
+    assert.deepEqual(check({
+      ...previous,
+      limits: { ...BASE_LIMITS, [key]: limit - 1 },
+      grandfathered: { [rel]: { ...prior, maxLines: 80 } },
+    }), []);
+    const raised = check({ ...previous, limits: { ...BASE_LIMITS, [key]: limit + 1 } });
+    assert.ok(raised.some((f) => f.kind === "error" && f.message.includes(key)), key);
+  }
+});
+
+test("T12：已有契约无需标记，新增 contractPaths 必须有生成标记", () => {
+  const rel = "core.ts";
+  const previous = manifest();
+  const check = (head: string) => evaluateGate({
     previous,
-    files: ["apps/scheduler/src/core.ts", pyPath],
-    contentsByPath: {
-      "apps/scheduler/src/core.ts": linesOf(100),
-      [pyPath]: linesOf(3357),
-    },
-  });
-  assert.ok(
-    slackResult.findings.some(
-      (f) => f.kind === "error" && f.path === pyPath && /exceeds current line count/.test(f.message),
-    ),
-  );
+    manifest: manifest({ contractPaths: [...previous.contractPaths, rel] }),
+    files: ["database/schema.sql", rel],
+    contentsByPath: { "database/schema.sql": "-- schema\n", [rel]: head + linesOf(2500) },
+  }).findings;
+  for (const head of [
+    "export const x = 1;\n",
+    "export const generatedCount = 1;\n",
+    "// Reads generated data\n",
+    "export const x = 1;\n// DO NOT EDIT\n",
+  ]) {
+    assert.ok(check(head).some((f) => f.kind === "error" && f.path === rel && /contractPaths/.test(f.message)));
+  }
+  for (const head of ["// @generated\n", "// This file is auto-generated.\n", "/* DO NOT EDIT */\n", "// 自动生成\n"]) {
+    assert.deepEqual(check(head), []);
+  }
+});
 
-  // 4. 既有已登记文件（含 .py）一旦涨行或抬升 maxLines 依然严格报错
-  const existingPyPrev = manifest({
-    contractPaths: [],
-    grandfathered: {
-      [pyPath]: { class: "logic", maxLines: 3357, issue: "#544" },
-    },
+test("T13：CI 或指定 ref 时基线缺失、清单损坏均报错，不能改用本地 main", (t) => {
+  const { root, git, commit } = baselineRepo(t);
+  const env = process.env;
+  t.after(() => {
+    process.env = env;
   });
-  const grownPy = evaluateGate({
-    manifest: existingPyPrev,
-    previous: existingPyPrev,
-    files: [pyPath],
-    contentsByPath: { [pyPath]: linesOf(3358) },
-  });
-  assert.ok(
-    grownPy.findings.some(
-      (f) => f.kind === "error" && f.path === pyPath && /split the file/.test(f.message),
-    ),
-  );
+  process.env = { ...env };
+  delete process.env.CI;
+  delete process.env.FILE_SIZE_BASE_REF;
+  assert.equal(loadPreviousManifest(root), null);
+  const missingFile = commit();
+  const malformed = commit("{");
+  const incomplete = commit(JSON.stringify({ ...manifest(), limits: { ...BASE_LIMITS, logicHard: undefined } }));
+  const valid = commit(JSON.stringify(manifest()));
+  assert.ok(loadPreviousManifest(root));
+  for (const ref of ["missing", missingFile, malformed, incomplete]) {
+    assert.throws(() => loadPreviousManifest(root, ref), /file-size.*manifest/);
+  }
+  process.env.FILE_SIZE_BASE_REF = "missing";
+  assert.throws(() => loadPreviousManifest(root), /missing/);
+  delete process.env.FILE_SIZE_BASE_REF;
+  process.env.CI = "true";
+  assert.throws(() => loadPreviousManifest(root), /origin\/main/);
+  for (const ref of [missingFile, malformed, incomplete]) {
+    git("update-ref", "refs/remotes/origin/main", ref);
+    assert.throws(() => loadPreviousManifest(root), /origin\/main/);
+  }
+  git("update-ref", "refs/remotes/origin/main", valid);
+  assert.ok(loadPreviousManifest(root));
 });

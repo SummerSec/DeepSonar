@@ -1,7 +1,7 @@
 # 11. 工程规范
 
 > 状态：**as-built（#741 PR 5 回填）**。本文记录当前仓库开发、验证和文档治理必须遵守的工程规则；实现冲突时以代码、schema、OpenAPI 和测试为准。
-> 同步日期：2026-12-31
+> 同步日期：2027-01-01
 
 本文是 DeepSonar 的开发规范视图。它把可重复的工程约束、测试分层、文档保鲜和发布前核查集中在一个位置；新架构事实以 [`docs/architecture/README.md`](README.md)、相关架构视图、追溯矩阵和 ADR 为准，`DESIGN.md`、`docs/README.md` 与其他专题文档提供摘要或专题证据。
 
@@ -152,6 +152,14 @@ APT 快照预检遇到连接或请求超时时，在[同一固定地址](../../a
 | 文档与发布门 | 版本字面量、脚本和链接、已删机制、架构文档结构 | `pnpm ci:unit:docs-freshness`；CI 已在 `.github/workflows/ci.yml` 的 docs-freshness job 接线 |
 
 单元测试不替代 PostgreSQL 集成，typecheck 不替代行为测试，fake 模式冒烟不替代真实沙箱或多架构镜像证据。`ci:unit:ci-test-hook` 联合核对 `package.json`、`.github/workflows/*.{yml,yaml}`、`agent-harness/gate-shards.mjs` 与 `agent-harness/ci-run-plan.mjs` 中的活跃 CI 脚本调用并维护 `*.test.ts` 棘轮清单（[`ci-test-hook.manifest.json`](../../apps/scheduler/src/ci-test-hook.manifest.json)，#1794 / #1801）；静态与数据库可靠度门禁另含全仓 SQL Schema 静态校验（[`sql-schema-gate.ts`](../../apps/scheduler/src/sql-schema-gate.ts)）、真实 PostgreSQL `PREPARE` 扫雷集成门禁（[`sql-prepare-audit.integration.test.ts`](../../apps/scheduler/src/sql-prepare-audit.integration.test.ts)，#1803）、生产空 `catch` AST 守卫（[`silent-catch-gate.test.ts`](../../apps/scheduler/src/silent-catch-gate.test.ts)）与前端零 `.json() as` 响应校验守卫（[`api-response-guard.ts`](../../apps/web/src/api-response-guard.ts)，#1804）。测试数据库或真实沙箱不可用时保留跳过/未执行事实，不改写为成功。
+
+### 文件体量棘轮（#2060）
+
+`pnpm ci:unit:file-size` 比对[体量清单](../../apps/scheduler/src/file-size.manifest.json)和基线。CI 默认使用 `origin/main`。显式设置 `FILE_SIZE_BASE_REF` 时只读取指定引用。两种情况下，基线缺失、无法读取或解析时检查失败。仅本地未指定引用时，才在找不到 `origin/main` 后尝试 `main`；两者都不存在时只检查当前清单和文件。
+
+- `limits` 各项和已有例外的 `maxLines` 只能保持或降低。
+- [守卫](../../apps/scheduler/src/file-size-gate.ts)从同一基线提交读取 `SOURCE_EXTENSIONS` 和已跟踪路径。只有本次新纳管扩展名的存量文件可以首次写入 `grandfathered`，上限取当前实测行数。
+- 新增到 `contractPaths` 的文件必须在文件头注释中包含生成标记。基线已有的契约路径无需补标记。
 
 ### PowerShell 测试进程的启动缓存
 

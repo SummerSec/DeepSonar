@@ -8,27 +8,37 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import { z } from "zod";
 
-export type FileSizeClass = "logic" | "web" | "contract";
+export const MANIFEST_SCHEMA = "deepsonar.file-size/v1";
+export const MANIFEST_RELATIVE = "apps/scheduler/src/file-size.manifest.json";
 
-export type FileSizeLimits = {
-  logicSoft: number;
-  logicHard: number;
-  webComponentSoft: number;
-  contractHard: number;
-};
+const limitsSchema = z.strictObject({
+  logicSoft: z.int().positive(),
+  logicHard: z.int().positive(),
+  webComponentSoft: z.int().positive(),
+  contractHard: z.int().positive(),
+});
+const entrySchema = z.strictObject({
+  class: z.enum(["logic", "web", "contract"]),
+  maxLines: z.int().positive(),
+  issue: z.string({ error: "grandfathered entry missing issue" }).regex(/^#\d+$/),
+});
+const manifestSchema = z.strictObject({
+  schema: z.literal(MANIFEST_SCHEMA),
+  limits: limitsSchema,
+  contractPaths: z.array(z.string().min(1)),
+  grandfathered: z.record(z.string(), entrySchema),
+});
 
-export type GrandfatheredEntry = {
-  class: FileSizeClass;
-  maxLines: number;
-  issue: string;
-};
+export type FileSizeLimits = z.infer<typeof limitsSchema>;
+export type GrandfatheredEntry = z.infer<typeof entrySchema>;
+export type FileSizeClass = GrandfatheredEntry["class"];
+export type FileSizeManifest = z.infer<typeof manifestSchema>;
 
-export type FileSizeManifest = {
-  schema: string;
-  limits: FileSizeLimits;
-  contractPaths: string[];
-  grandfathered: Record<string, GrandfatheredEntry>;
+type FileSizeBaseline = FileSizeManifest & {
+  sources?: { extensions: ReadonlySet<string>; paths: ReadonlySet<string> };
 };
 
 export type GateFinding = {
@@ -42,11 +52,8 @@ export type GateResult = {
   measured: Record<string, number>;
 };
 
-export const MANIFEST_SCHEMA = "deepsonar.file-size/v1";
-export const MANIFEST_RELATIVE = "apps/scheduler/src/file-size.manifest.json";
-
 export const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".sql", ".py"]);
-const GENERATED_MARKERS = [/generated/i, /DO NOT EDIT/i, /自动生成/];
+const GENERATED_MARKER = /^(?:@|code |this file (?:is |was )?)?(?:auto[- ]?)?generated\b|\bDO NOT EDIT\b|自动生成/i;
 const EXCLUDED_DIR_SEGMENTS = new Set(["node_modules", "dist", "build"]);
 
 export function repoRootFromModuleUrl(moduleUrl: string = import.meta.url): string {
@@ -55,14 +62,7 @@ export function repoRootFromModuleUrl(moduleUrl: string = import.meta.url): stri
 }
 
 export function loadManifest(manifestPath: string): FileSizeManifest {
-  const raw = JSON.parse(readFileSync(manifestPath, "utf8")) as FileSizeManifest;
-  if (raw.schema !== MANIFEST_SCHEMA) {
-    throw new Error(`unsupported file-size manifest schema: ${String(raw?.schema)}`);
-  }
-  if (!raw.limits || !raw.grandfathered || !Array.isArray(raw.contractPaths)) {
-    throw new Error("file-size manifest missing limits, contractPaths, or grandfathered");
-  }
-  return raw;
+  return manifestSchema.parse(JSON.parse(readFileSync(manifestPath, "utf8")));
 }
 
 export function countLines(content: string): number {
@@ -98,17 +98,26 @@ export function hardLimitFor(fileClass: FileSizeClass, limits: FileSizeLimits): 
 }
 
 export function looksGenerated(content: string): boolean {
-  const head = content.slice(0, 4000);
-  return GENERATED_MARKERS.some((re) => re.test(head));
+  for (const line of content.slice(0, 4000).split("\n")) {
+    if (!line.trim()) continue;
+    const comment = line.match(/^\s*(?:\/\/+|\/\*+|\*+|#|--)\s*(.*)$/);
+    if (!comment) return false;
+    if (GENERATED_MARKER.test(comment[1])) return true;
+  }
+  return false;
 }
 
-export function listTrackedSourceFiles(root: string): string[] {
-  const out = execFileSync("git", ["ls-files", "-z"], {
+function git(root: string, ...args: string[]): string {
+  return execFileSync("git", args, {
     cwd: root,
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
   });
-  return out
+}
+
+export function listTrackedSourceFiles(root: string): string[] {
+  return git(root, "ls-files", "-z")
     .split("\0")
     .filter(Boolean)
     .filter((rel) => !isExcludedPath(rel))
@@ -116,52 +125,100 @@ export function listTrackedSourceFiles(root: string): string[] {
     .sort();
 }
 
-function parseManifestJson(raw: string, label: string): FileSizeManifest {
-  const parsed = JSON.parse(raw) as FileSizeManifest;
-  if (parsed.schema !== MANIFEST_SCHEMA) {
-    throw new Error(`unsupported ${label} file-size manifest schema: ${String(parsed?.schema)}`);
+// v1 清单没有扩展名字段。只读取基线守卫中的字面量，不执行基线代码，也不从例外反推纳管范围。
+function baselineExtensions(source: string): Set<string> {
+  const file = ts.createSourceFile("file-size-gate.ts", source, ts.ScriptTarget.Latest);
+  for (const statement of file.statements) {
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const { name, initializer } of statement.declarationList.declarations) {
+      if (!ts.isIdentifier(name) || name.text !== "SOURCE_EXTENSIONS") continue;
+      if (!initializer || !ts.isNewExpression(initializer) || initializer.expression.getText(file) !== "Set") break;
+      const list = initializer.arguments?.[0];
+      if (!list || !ts.isArrayLiteralExpression(list) || !list.elements.length) break;
+      const literals = list.elements.filter(ts.isStringLiteral);
+      if (literals.length === list.elements.length) return new Set(literals.map((item) => item.text));
+    }
   }
-  return parsed;
+  throw new Error("无法从基线 file-size-gate.ts 读取 SOURCE_EXTENSIONS");
 }
 
 export function loadPreviousManifest(
   root: string,
-  baseRef = process.env.FILE_SIZE_BASE_REF ?? "origin/main",
-): FileSizeManifest | null {
-  const refs = baseRef === "main" ? ["main"] : [baseRef, "main"];
+  baseRef = process.env.FILE_SIZE_BASE_REF,
+): FileSizeBaseline | null {
+  const required = baseRef !== undefined || Boolean(process.env.CI);
+  const refs = required ? [baseRef ?? "origin/main"] : ["origin/main", "main"];
   for (const ref of refs) {
+    let commit: string;
     try {
-      const raw = execFileSync("git", ["show", `${ref}:${MANIFEST_RELATIVE}`], {
-        cwd: root,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      return parseManifestJson(raw, "previous");
-    } catch {
-      /* try next ref */
+      commit = git(root, "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`).trim();
+    } catch (cause) {
+      if (!required) continue;
+      throw new Error(`无法解析 file-size 基线 manifest 的引用：${ref}:${MANIFEST_RELATIVE}`, { cause });
+    }
+    try {
+      const raw = git(root, "show", `${commit}:${MANIFEST_RELATIVE}`);
+      const manifest = manifestSchema.parse(JSON.parse(raw));
+      const source = git(root, "show", `${commit}:apps/scheduler/src/file-size-gate.ts`);
+      const paths = git(root, "ls-tree", "-r", "--name-only", "-z", commit).split("\0");
+      return { ...manifest, sources: { extensions: baselineExtensions(source), paths: new Set(paths) } };
+    } catch (cause) {
+      throw new Error(`无法读取或解析 file-size 基线 manifest：${ref}:${MANIFEST_RELATIVE}`, { cause });
     }
   }
   return null;
 }
 
 export function evaluateManifestShape(manifest: FileSizeManifest): GateFinding[] {
+  const result = manifestSchema.safeParse(manifest);
+  if (result.success) return [];
+  return result.error.issues.map(({ path, message }) => ({
+    path: path[0] === "grandfathered" ? String(path[1]) : MANIFEST_RELATIVE,
+    kind: "error",
+    message: `${path.join(".")}: ${message}`,
+  }));
+}
+
+function evaluateRatchet(
+  manifest: FileSizeManifest,
+  previous: FileSizeBaseline,
+  measured: Record<string, number>,
+): GateFinding[] {
   const findings: GateFinding[] = [];
+  for (const key of limitsSchema.keyof().options) {
+    if (manifest.limits[key] > previous.limits[key]) {
+      findings.push({
+        path: MANIFEST_RELATIVE,
+        kind: "error",
+        message: `limits.${key} 不得从 ${previous.limits[key]} 调高到 ${manifest.limits[key]}`,
+      });
+    }
+  }
   for (const [rel, entry] of Object.entries(manifest.grandfathered)) {
-    if (!entry || typeof entry !== "object") {
-      findings.push({ path: rel, kind: "error", message: "grandfathered entry must be an object" });
+    const prior = previous.grandfathered[rel];
+    if (prior) {
+      if (entry.maxLines > prior.maxLines) {
+        findings.push({
+          path: rel,
+          kind: "error",
+          message: `maxLines raised from ${prior.maxLines} to ${entry.maxLines}; split the file, or (not allowed) raise the ceiling; lower with --update`,
+        });
+      }
       continue;
     }
-    if (entry.class !== "logic" && entry.class !== "web" && entry.class !== "contract") {
-      findings.push({ path: rel, kind: "error", message: "grandfathered entry missing valid class" });
-    }
-    if (typeof entry.maxLines !== "number" || !Number.isInteger(entry.maxLines) || entry.maxLines < 1) {
-      findings.push({ path: rel, kind: "error", message: "grandfathered entry missing valid maxLines" });
-    }
-    if (typeof entry.issue !== "string" || !/^#\d+$/.test(entry.issue)) {
+    // 只有清单、没有基线源码和路径证据时，不能认定为首次纳管的存量文件。
+    const ext = path.posix.extname(rel);
+    if (!SOURCE_EXTENSIONS.has(ext) || !previous.sources?.paths.has(rel) || previous.sources.extensions.has(ext)) {
       findings.push({
         path: rel,
         kind: "error",
-        message: "grandfathered entry missing issue (expected form #123)",
+        message: "仅本次新增纳管扩展名的基线存量文件可以首次写入 grandfathered",
+      });
+    } else if (entry.maxLines > measured[rel]) {
+      findings.push({
+        path: rel,
+        kind: "error",
+        message: `new grandfathered maxLines (${entry.maxLines}) exceeds current line count (${measured[rel]}); record the exact current line count`,
       });
     }
   }
@@ -170,19 +227,21 @@ export function evaluateManifestShape(manifest: FileSizeManifest): GateFinding[]
 
 export function evaluateGate(options: {
   manifest: FileSizeManifest;
-  previous: FileSizeManifest | null;
+  previous: FileSizeBaseline | null;
   files: readonly string[];
   contentsByPath: Record<string, string>;
 }): GateResult {
   const { manifest, previous, files, contentsByPath } = options;
-  const findings: GateFinding[] = [];
+  const findings = evaluateManifestShape(manifest);
   const measured: Record<string, number> = {};
-
-  findings.push(...evaluateManifestShape(manifest));
+  if (findings.length) return { findings, measured };
 
   for (const rel of manifest.contractPaths) {
-    if (!(rel in contentsByPath)) {
+    const content = contentsByPath[rel];
+    if (content == null) {
       findings.push({ path: rel, kind: "error", message: "contractPaths entry is missing on disk" });
+    } else if (previous && !previous.contractPaths.includes(rel) && !looksGenerated(content)) {
+      findings.push({ path: rel, kind: "error", message: "新增 contractPaths 必须在文件头包含生成标记" });
     }
   }
 
@@ -200,35 +259,6 @@ export function evaluateGate(options: {
         message:
           "contract class requires a generated marker (generated / DO NOT EDIT / 自动生成) or an entry in contractPaths — do not reclassify logic files as contract to bypass the gate",
       });
-    }
-  }
-
-  if (previous) {
-    for (const [rel, entry] of Object.entries(manifest.grandfathered)) {
-      const prior = previous.grandfathered[rel];
-      if (prior) {
-        if (entry.maxLines > prior.maxLines) {
-          findings.push({
-            path: rel,
-            kind: "error",
-            message: `maxLines raised from ${prior.maxLines} to ${entry.maxLines}; split the file, or (not allowed) raise the ceiling; lower with --update`,
-          });
-        }
-        continue;
-      }
-      // 新增纳管扩展名的存量文件首次入表按当前精确行数封顶，不误报 ratchet 抬升；
-      // 但若登记的 maxLines 高于当前实测行数，则拒绝变相预留涨行空间。
-      const content = contentsByPath[rel];
-      if (content != null) {
-        const actualLines = countLines(content);
-        if (entry.maxLines > actualLines) {
-          findings.push({
-            path: rel,
-            kind: "error",
-            message: `new grandfathered maxLines (${entry.maxLines}) exceeds current line count (${actualLines}); record the exact current line count`,
-          });
-        }
-      }
     }
   }
 
@@ -280,6 +310,7 @@ export function evaluateGate(options: {
     }
   }
 
+  if (previous) findings.push(...evaluateRatchet(manifest, previous, measured));
   return { findings, measured };
 }
 
