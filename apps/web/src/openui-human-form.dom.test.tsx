@@ -726,7 +726,9 @@ test("TaskGroupChat 群聊 @ 回复此请求支持 OpenUI 表单、保留 @menti
   assert.ok(container.querySelector("textarea"));
 });
 
-test("TaskGroupChat 仅填写结构化表单时遇到请求版本变更会触发 GroupDraftRequestGuard 并保留表单值", async (t) => {
+for (const ended of [false, true]) test(ended
+  ? "#2089 群聊请求结束改作普通消息时保留结构化表单和原提及"
+  : "TaskGroupChat 仅填写结构化表单时遇到请求版本变更会触发 GroupDraftRequestGuard 并保留表单值", async (t) => {
   const { root, container } = await renderRichDom(t);
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const { TaskGroupChat } = await import("./task-workbench/TaskGroupChat.js");
@@ -828,6 +830,33 @@ test("TaskGroupChat 仅填写结构化表单时遇到请求版本变更会触发
   await act(async () => { decisionRadio.click(); });
   for (const cb of Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))) {
     if (!cb.checked) await act(async () => { cb.click(); });
+  }
+
+  if (ended) {
+    await act(async () => {
+      root.render(createElement(TaskGroupChat, {
+        canvasId: "canvas-1",
+        projectId: "proj-1",
+        jobs: jobs.map(job => ({ ...job, status: "running" })),
+        nodes: makeNodes("2026-12-27T00:05:00Z").map(node => ({
+          ...node, status: node.node_type === "human" ? "closed" : "running",
+        })),
+        onOpenJob: () => {},
+      }));
+    });
+    const confirm = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("确认改作普通消息"));
+    assert.ok(confirm);
+    await act(async () => { confirm.click(); });
+    assert.equal(sent.length, 0);
+    const draft = container.querySelector("textarea")?.value ?? "";
+    assert.match(draft, /^@explore-1 【结构化人工回复】/);
+    assert.match(draft, /选择下一步动作：只读确认连通性/);
+    const send = [...container.querySelectorAll("button")].find(b => b.textContent?.trim() === "发送");
+    assert.ok(send && !send.disabled);
+    await act(async () => { send.click(); });
+    assert.deepEqual(sent[0]?.payload.target, { kind: "job", node_id: "node-worker-1" });
+    assert.equal(sent[0]?.payload.body, draft.slice("@explore-1 ".length).trim());
+    return;
   }
 
   // 请求版本从 rev 3 变更到 rev 4

@@ -434,6 +434,13 @@ test("HumanMessageComposer binds durable request reference when targeting Hub in
     assert.match(container.textContent ?? "", /不再等待/);
     assert.equal(createMessage.mock.callCount(), 0);
 
+    const repurpose = [...container.querySelectorAll("button")].find(btn => btn.textContent?.includes("确认改作普通消息"));
+    assert.ok(repurpose);
+    await act(async () => { repurpose.click(); });
+    assert.equal(createMessage.mock.callCount(), 0);
+    assert.equal(container.querySelector("textarea")!.value, "管理员已核实效果，可以继续");
+    assert.equal(sendButton().disabled, false);
+
     // Restore waiting_human Hub with same revision and verify target carries request_id + expected_revision.
     hubJobPromise = Promise.resolve({
       job: { id: "hub-wait-1", canvas_id: "canvas-hub", status: "waiting_human" },
@@ -453,6 +460,22 @@ test("HumanMessageComposer binds durable request reference when targeting Hub in
     assert.deepEqual(createMessage.mock.calls[0]!.arguments[1].target, {
       kind: "request", request_id: "hub-req-1", expected_revision: 2,
     });
+
+    // #2089 未选过 Hub 的抽屉不能因为打开时 Hub 在等待而锁定普通消息。
+    const renderWithoutNode = (waiting: boolean) => root.render(createElement(HumanMessageComposer, {
+      key: "unselected", selectedNode: null, canvasId: "canvas-hub", projectId: "project-hub",
+      jobs: waiting ? jobs : jobs.map(j => ({ ...j, status: "running" })),
+      onClose: () => {}, onSent: () => {},
+    }));
+    await act(async () => { renderWithoutNode(true); });
+    type("这是新的普通消息");
+    await act(async () => { renderWithoutNode(false); });
+    await act(async () => { container.querySelector<HTMLInputElement>('input[type="radio"]')!.click(); });
+    assert.doesNotMatch(container.textContent ?? "", /不再等待/);
+    assert.equal(sendButton().disabled, false);
+    await act(async () => { sendButton().click(); });
+    assert.equal(createMessage.mock.callCount(), 2);
+    assert.deepEqual(createMessage.mock.calls[1]!.arguments[1].target, { kind: "hub" });
   } finally {
     act(() => root.unmount());
     createMessage.mock.restore();
