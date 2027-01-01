@@ -8,6 +8,7 @@ import { readCloseoutEvaluation } from "./closeout-evaluation-result.js";
 import { readKnowledgeBlob } from "./blobs.js";
 import { registerProjectKnowledgeRoutes } from "./routes.js";
 import { KNOWLEDGE_CASE_KINDS, type KnowledgeJobAssignment } from "@deepsonar/shared-types";
+import { PlatformRuntimeHandlerError } from "../platform-api/registry.js";
 import { createKnowledgeRuntime } from "./runtime.js";
 import { createKnowledgeWorkScheduler } from "./work.js";
 import { freezeProjectKnowledgeCatalog } from "./catalog-snapshot.js";
@@ -155,11 +156,19 @@ test(evaluationOnly ? `closeout ${kind} settles behavior and stays private witho
     }));
     const descriptor = (work!.input_manifest_json as Array<{ input_ref: string; content_hash: string }>).find(entry => entry.input_ref.startsWith("closeout-draft:"));
     const frozen = descriptor ? await readKnowledgeBlob(db, descriptor.content_hash) as { candidate: unknown } : undefined;
-    const proposed = await invoke(db, runtime, makerId, "propose_project_knowledge", {
+    const proposal = {
       work_ref: workId, action: "create", revision: 1, base_refs: [], source_refs: [ref], reason: "fixture grounded in registered source",
       candidate: frozen?.candidate ?? { kind, logical_key: "fixture/closed-loop", title: "Reusable knowledge",
         ...(kind === "memory" ? { content: "fixture guidance" } : { files: { "SKILL.md": "# Fixture guidance\nUse for the fixture task; keep unsupported inputs unknown." } }) }, evaluation_plan: plan,
-    });
+    };
+    if (evaluationOnly) {
+      const submit = (source_refs: typeof ref[]) => invoke(db, runtime, makerId, "propose_project_knowledge", { ...proposal, source_refs });
+      await assert.rejects(submit([{ ...ref, ref: randomUUID() }]), (error) => error instanceof PlatformRuntimeHandlerError
+        && error.rejection?.errorCode === "KNOWLEDGE_SOURCE_NOT_FROZEN" && error.rejection.path === "source_refs[0]");
+      await assert.rejects(submit([ref, ref]), (error) => error instanceof PlatformRuntimeHandlerError
+        && error.rejection?.errorCode === "KNOWLEDGE_CLOSEOUT_DRAFT_MISMATCH");
+    }
+    const proposed = await invoke(db, runtime, makerId, "propose_project_knowledge", proposal);
     await finish(db, runner, makerId);
     const results: Array<Record<string, unknown>> = [];
     let reviewerId = "";

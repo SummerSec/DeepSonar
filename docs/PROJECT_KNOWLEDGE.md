@@ -1,7 +1,7 @@
 # 项目 Memory 与 Skill
 
 > 状态：#752 生命周期、#1321 按版本评价及自动下架与 #1873 混合 Skill 路由已落地当前代码；项目采集/自动来源登记已于 #1219 第四阶段第 3 步退役。代码、[schema 基线](../database/schema.sql)、OpenAPI 与隔离测试是事实入口；模型效果不能由状态机夹具推定。
-> 同步日期：2026-12-31
+> 同步日期：2027-01-01
 
 项目知识分为 Memory（有来源的简短事实）和 Skill（触发条件、步骤、输入输出、不适用边界）。两者有稳定身份、不可变版本和 active 指针。草稿、候选和评测资料不进入普通 Job 目录。
 
@@ -85,6 +85,7 @@ project、Job、Attempt、actor 和 assignment 均由平台推导，不接受请
 知识领域拒绝沿 `KnowledgeOperationError` → `PlatformRuntimeHandlerError` → Control HTTP 的既有 `RepairFeedback` 返回；保留稳定 `code`、`category`、可选字段 `path` 和领域 `next_action`，不在 runtime/HTTP 边界仅按 422 重新推断为可修正。Agent 工具响应消费同一反馈，不建立平行错误协议。
 
 - 授权和执行状态仍有效时，输入错误保留 `model_correctable`，指向读取当前允许状态并修正输入。`retryable=false` 不妨碍按反馈提交合法修正，但不授权原样自动重放；幂等冲突按归属给出指引：仅已存在的 knowledge key/payload 冲突建议在有权限时读取原 knowledge 回执；Plan/control key 冲突停止并报告原请求归属；usage 身份或已接受 feedback 冲突停止且不覆盖原记录，不假定本次 key 存在回执，不能笼统换 key。`retryable=true` 只用于明确的 `transient_retryable`。
+- `propose_project_knowledge` 只认当前 Job 的 maker 分配清单。`kind`、`ref` 或 `content_hash` 与清单不符时，返回 `KNOWLEDGE_SOURCE_NOT_FROZEN`（`model_correctable`）。`path` 指向 `source_refs[i]` 或 `evaluation_plan[j].task_inputs[k]`。消息列出提交的引用和同类可用候选的 `input_ref`，最多 5 条，哈希只显示前 8 位（2027-01-01 核对）。同类候选为 0 时列出可用 `kind`。从清单复制对应的完整哈希，修正该项后用新的 `Idempotency-Key` 重提。收尾送评仍须与冻结草稿完全一致。
 - Job/Attempt 不再活动、operation/scope/assignment 无权限及版本/授权撤销属于 `permanent_failure`，`retryable=false`。行动指引要求停止该调用，由既有管理或恢复入口处理；改参数、换 key、重新启用源均不能复活旧执行权限。
 
 - 全局 Skill 目录的快照缺失、撤权或完整性失败继续 fail closed；治理冻结基线变化、已冻结知识正文/治理方法/建议候选的完整性失败也为 `permanent_failure`，与可修正的请求 hash 错误分开。

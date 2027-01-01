@@ -1,18 +1,39 @@
-import { KNOWLEDGE_LIMITS, type ProposeProjectKnowledgePayload } from "@deepsonar/shared-types";
+import { KNOWLEDGE_LIMITS, KnowledgeSourceRef, type KnowledgeInputManifestEntry, type ProposeProjectKnowledgePayload } from "@deepsonar/shared-types";
 import { requireKnowledgeCasePolicy } from "./case-policy.js";
 import type { KnowledgeActor } from "./inputs.js";
 import { registerKnowledgeBlob } from "./blobs.js";
-import { canonical, KnowledgeOperationError, reject, sha256, type KnowledgeDb } from "./types.js";
+import { canonical, KnowledgeOperationError, reject, sha256, type KnowledgeDb, type KnowledgeRow } from "./types.js";
 import { closeoutDraftRef, isCloseoutEvaluation } from "./closeout-evaluation-key.js";
 import { requiredArms } from "./evaluation.js";
 
 export interface PreparedCandidate { hash: string; bytes: number }
 
+function requireFrozenSource(manifest: KnowledgeInputManifestEntry[], projectId: string, source: KnowledgeSourceRef, path: string): void {
+  const inputRef = `${source.kind}:${source.ref}`;
+  const visible = (entry: KnowledgeInputManifestEntry) => entry.project_id === projectId && entry.audience.includes("maker");
+  const matches = manifest.filter(entry => entry.input_ref === inputRef && entry.kind === source.kind);
+  if (matches.some(entry => !visible(entry))) return reject("KNOWLEDGE_SCOPE_DENIED", "当前 maker 无权引用该来源", path);
+  if (matches.some(entry => entry.content_hash === source.content_hash)) return;
+
+  // 只提示可直接用作来源的条目，不回显草稿、评测输入或其他角色的材料。
+  const available = manifest.filter(entry => visible(entry) && entry.input_ref.startsWith(`${entry.kind}:`)
+    && KnowledgeSourceRef.safeParse({ kind: entry.kind, ref: entry.input_ref.slice(entry.kind.length + 1), content_hash: entry.content_hash }).success);
+  const candidates = available.filter(entry => entry.kind === source.kind)
+    // 哈希填错时，即使同类来源很多，也优先列出原引用。
+    .sort((a, b) => Number(b.input_ref === inputRef) - Number(a.input_ref === inputRef))
+    .slice(0, 5).map(entry => `${entry.input_ref} (content_hash 前缀 ${entry.content_hash.slice(0, 8)})`);
+  const hint = candidates.length ? `同类候选：${candidates.join("、")}`
+    : `同类候选 0 条，可用 kind：${[...new Set(available.map(entry => entry.kind))].join("、") || "无"}`;
+  return reject("KNOWLEDGE_SOURCE_NOT_FROZEN",
+    `${path} 的 kind=${source.kind}、ref=${source.ref}、content_hash 前缀 ${source.content_hash.slice(0, 8)} 与当前冻结清单不符。${hint}。`, path);
+}
+
 export async function proposeKnowledge(tx: KnowledgeDb, actor: KnowledgeActor, input: ProposeProjectKnowledgePayload,
   candidate: PreparedCandidate | undefined, governanceHash: string, idempotencyKey: string, requestDigest: string): Promise<Record<string, unknown>> {
   // #1130：读写两侧必须用同一份 manifest。读侧（read_knowledge_input / prompt）用的是随 Job 冻结的
   // assignment manifest，写侧此前误取 work 的 manifest（现场 18 vs 16 条），导致「读得到、引用不了」。
-  const [assignment] = await tx`SELECT a.work_id,a.stage,w.state,w.stage AS work_stage,w.active_job_id,w.governance_hash,a.input_manifest_json,w.revision_count,w.job_count,w.run_seconds,w.trigger_key
+  const [assignment] = await tx<Array<KnowledgeRow & { input_manifest_json: KnowledgeInputManifestEntry[] }>>`
+    SELECT a.work_id,a.stage,w.state,w.stage AS work_stage,w.active_job_id,w.governance_hash,a.input_manifest_json,w.revision_count,w.job_count,w.run_seconds,w.trigger_key
     FROM project_knowledge_job_assignments a JOIN project_knowledge_work w ON w.id=a.work_id AND w.project_id=a.project_id
     WHERE a.job_id=${actor.jobId} AND a.project_id=${actor.projectId} AND a.work_id=${input.work_ref} FOR UPDATE OF w`;
   if (!assignment || assignment.stage !== "maker" || assignment.state !== "running" || assignment.work_stage !== "maker" || assignment.active_job_id !== actor.jobId)
@@ -29,32 +50,27 @@ export async function proposeKnowledge(tx: KnowledgeDb, actor: KnowledgeActor, i
     if (Number(assignment.revision_count) >= 2) return reject("KNOWLEDGE_BUDGET_EXHAUSTED", "Maximum candidate revisions reached");
   } else if (input.parent_proposal_ref) return reject("KNOWLEDGE_BASE_CONFLICT", "Initial proposal cannot have a parent");
 
-  // 随 Job 冻结的 assignment manifest 是唯一真相；历史行没有该快照时才回退 work 总清单
-  //（历史冻结数据是不可变事实，不按新契约重写）。
-  // 唯一真相：随 Job 冻结的 assignment manifest（与 prompt/read_knowledge_input 同源）。
-  // 派发时 work.ts 必定写入该快照；不回退 work 清单，避免读写两侧各自承认不同来源集合。
-  const frozenManifest = assignment.input_manifest_json as
-    Array<{ input_ref: string; content_hash: string; blob_hash?: string }>;
-  const manifests = frozenManifest;
+  const frozenManifest = assignment.input_manifest_json;
+  // 先定位单项错误，再核对收尾草稿的完整来源集合。
+  for (const [i, source] of input.source_refs.entries()) {
+    requireFrozenSource(frozenManifest, actor.projectId, source, `source_refs[${i}]`);
+  }
   if (isCloseoutEvaluation(assignment.trigger_key)) {
     const action = input.base_refs.length ? "revise" : "create";
     const sourceRefs = input.source_refs.map(ref => `${ref.kind}:${ref.ref}:${ref.content_hash}`).sort();
-    const expected = manifests.filter(entry => /^(fact|evidence):/.test(entry.input_ref))
+    const expected = frozenManifest.filter(entry => /^(fact|evidence):/.test(entry.input_ref))
       .map(entry => `${entry.input_ref}:${entry.content_hash}`).sort();
     if (!candidate || input.action !== action || input.revision !== 1
-      || !manifests.some(entry => entry.input_ref === closeoutDraftRef(candidate.hash, input.base_refs))
+      || !frozenManifest.some(entry => entry.input_ref === closeoutDraftRef(candidate.hash, input.base_refs))
       || canonical(sourceRefs) !== canonical(expected))
       return reject("KNOWLEDGE_CLOSEOUT_DRAFT_MISMATCH", "Submit the exact candidate, base_refs, and source_refs from the frozen closeout draft");
   }
   if (["create", "revise", "merge"].includes(input.action) && input.source_refs.length === 0)
     return reject("KNOWLEDGE_SOURCE_REQUIRED", "Candidate requires at least one frozen source", "source_refs");
-  for (const source of input.source_refs) {
-    if (!manifests.some((entry) => entry.input_ref === `${source.kind}:${source.ref}` && entry.content_hash === source.content_hash))
-      return reject("KNOWLEDGE_SCOPE_DENIED", "Source was not frozen in this work", "source_refs");
-  }
-  for (const testCase of input.evaluation_plan) for (const ref of testCase.task_inputs) {
-    if (!manifests.some(entry => entry.input_ref === `${ref.kind}:${ref.ref}` && entry.content_hash === ref.content_hash))
-      return reject("KNOWLEDGE_SCOPE_DENIED", "Trial task input was not frozen in this work", "evaluation_plan.task_inputs");
+  for (const [j, testCase] of input.evaluation_plan.entries()) {
+    for (const [k, source] of testCase.task_inputs.entries()) {
+      requireFrozenSource(frozenManifest, actor.projectId, source, `evaluation_plan[${j}].task_inputs[${k}]`);
+    }
   }
   if (input.action !== "reuse") {
     requireKnowledgeCasePolicy(input.evaluation_plan);

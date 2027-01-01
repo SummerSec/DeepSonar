@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import postgres from "postgres";
+import { KNOWLEDGE_CASE_KINDS } from "@deepsonar/shared-types";
+import { KNOWLEDGE_FIXED_CASES } from "./case-policy.js";
 
 // The governed CLI uses HTTP directly (deepsonar-control); these are the actual
 // JSON tool responses, not a model-understanding or live-CLI acceptance test.
-test("Knowledge feedback survives domain, runtime registry and real Control HTTP responses", async () => {
+test("Knowledge feedback survives domain, runtime registry and real Control HTTP responses", async (t) => {
   const databaseUrl = process.env.TEST_DATABASE_URL;
   assert.ok(databaseUrl, "TEST_DATABASE_URL is required; refusing a business database");
   const url = new URL(databaseUrl); url.pathname = "/postgres";
@@ -66,6 +68,74 @@ test("Knowledge feedback survives domain, runtime registry and real Control HTTP
       assert.equal(body.repair.next_action, domain.next_action, "domain action must not be replaced by a generic HTTP hint");
       return body;
     };
+    for (const field of ["source_refs", "task_inputs"]) {
+      await t.test(`#2087 ${field} 仅回显同类冻结来源，修正后用新键提交成功`, async () => {
+        const operation = "propose_project_knowledge";
+        const maker = await support.seedKnowledgeJob(sql, undefined, [operation]);
+        const makerToken = await api.mintJobCapabilityToken(maker.jobId);
+        api.registerRuntimeHandler(maker.jobId, runtime, [operation]);
+        registered.push(maker.jobId);
+        const propose = (payload: unknown, key = randomUUID()) => app.inject({ method: "POST",
+          url: `/control/v1/jobs/${maker.jobId}/operations/${operation}`,
+          headers: { authorization: `Bearer ${makerToken.token}`, "idempotency-key": key, "content-type": "application/json" },
+          payload: JSON.stringify(payload),
+        });
+        const facts = Array.from({ length: 6 }, (_, i) => ({ kind: "fact", ref: randomUUID(), content_hash: types.sha256(String(i)) }));
+        const selected = field === "source_refs" ? facts[0]! : facts[5]!;
+        const evidence = { kind: "evidence", ref: randomUUID(), content_hash: types.sha256("evidence") };
+        const hidden = { kind: "fact", ref: randomUUID(), content_hash: types.sha256("hidden") };
+        const manifest = [evidence, ...facts].map(({ kind, ref, content_hash }) => ({ kind, input_ref: `${kind}:${ref}`,
+          content_hash, blob_hash: blob.hash, bytes: 1, project_id: maker.projectId, audience: ["maker"] }));
+        manifest.unshift({ ...manifest[1]!, input_ref: `fact:${hidden.ref}`, content_hash: hidden.content_hash,
+          ...(field === "source_refs" ? { project_id: owner.projectId } : { audience: ["reviewer"] }) });
+        const work = randomUUID();
+        await sql`INSERT INTO project_knowledge_work(id,project_id,origin_job_id,canvas_id,trigger_key,state,stage,active_job_id,governance_hash)
+          VALUES(${work},${maker.projectId},${maker.jobId},${maker.canvasId},${randomUUID()},'running','maker',${maker.jobId},${blob.hash})`;
+        const plan = (source: typeof evidence) => KNOWLEDGE_CASE_KINDS.map(kind => ({ id: kind, kind,
+          ...(kind === "target" ? { prompt: "使用任务材料", expected: "通过", task_inputs: [evidence, source] } : KNOWLEDGE_FIXED_CASES[kind]),
+        })).reverse();
+        const input = { work_ref: work, action: "create", revision: 1, base_refs: [], reason: "记录项目经验",
+          candidate: { kind: "memory", logical_key: "fixture/method", title: "方法", content: "使用已分配的输入" },
+          source_refs: [evidence, selected], evaluation_plan: plan(selected) };
+        const denied = check(await propose(input), "KNOWLEDGE_SCOPE_DENIED", operation);
+        assert.equal(denied.repair.category, "permanent_failure");
+        assert.ok(!denied.repair.message.includes(facts[0]!.ref));
+        await sql`INSERT INTO project_knowledge_job_assignments(job_id,project_id,work_id,stage,input_manifest_json)
+          VALUES(${maker.jobId},${maker.projectId},${work},'maker',${sql.json(manifest)})`;
+
+        const forbidden = check(await propose({ ...input, source_refs: [hidden] }), "KNOWLEDGE_SCOPE_DENIED", operation);
+        assert.equal(forbidden.repair.category, "permanent_failure");
+        assert.ok(!forbidden.repair.message.includes(selected.ref));
+        const missingKind = check(await propose({ ...input, source_refs: [{ ...evidence, kind: "asset" }] }),
+          "KNOWLEDGE_SOURCE_NOT_FROZEN", operation);
+        assert.equal(missingKind.repair.category, "model_correctable");
+        assert.match(missingKind.repair.message, /候选.*0.*kind.*evidence.*fact/);
+        assert.ok(!missingKind.repair.message.includes(facts[0]!.ref));
+        const bad = field === "source_refs" ? { ...selected, ref: randomUUID() } : { ...selected, content_hash: "f".repeat(64) };
+        const path = field === "source_refs" ? "source_refs[1]" : "evaluation_plan[5].task_inputs[1]";
+        const rejected = await propose(field === "source_refs" ? { ...input, source_refs: [evidence, bad] }
+          : { ...input, evaluation_plan: plan(bad) });
+        assert.equal(rejected.statusCode, 422, rejected.body);
+        const { repair } = check(rejected, "KNOWLEDGE_SOURCE_NOT_FROZEN", operation);
+        assert.equal(repair.category, "model_correctable");
+        assert.equal(repair.path, path);
+        assert.ok(repair.message.includes(path) && repair.message.includes(bad.ref) && repair.message.includes(bad.content_hash.slice(0, 8)));
+        assert.match(repair.next_action, /完整.*content_hash.*新.*Idempotency-Key/);
+        const omitted = field === "source_refs" ? facts[5]! : facts[4]!;
+        for (const fact of facts.filter(item => item !== omitted)) {
+          assert.ok(repair.message.includes(`fact:${fact.ref}`) && repair.message.includes(fact.content_hash.slice(0, 8)));
+        }
+        for (const secret of [omitted.ref, hidden.ref, hidden.content_hash.slice(0, 8), evidence.ref, blob.hash, bad.content_hash, ...facts.map(fact => fact.content_hash)]) {
+          assert.ok(!rejected.body.includes(secret), `拒绝反馈不应回显 ${secret}`);
+        }
+        const key = randomUUID();
+        const accepted = await propose(input, key);
+        assert.equal(accepted.statusCode, 200, accepted.body);
+        assert.equal(accepted.json().accepted, true);
+        const receipts = await sql`SELECT idempotency_key FROM project_knowledge_receipts WHERE job_id=${maker.jobId}`;
+        assert.deepEqual(receipts.map(row => row.idempotency_key), [key]);
+      });
+    }
     const cursor = await post("search_project_knowledge", { cursor: "invalid-cursor" });
     assert.equal(cursor.statusCode, 422, cursor.body);
     assert.equal(check(cursor, "KNOWLEDGE_CURSOR_INVALID", "search_project_knowledge").repair.category, "model_correctable");
