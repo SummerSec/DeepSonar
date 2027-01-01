@@ -248,7 +248,7 @@ export function RuntimeImageToolRequestsPanel({
     try {
       const result = await supporter(item.id, {});
       setNotice(
-        result.already_supported
+        result.action === "already_supported"
           ? `你已认同过「${item.tool_name}」，未重复计数。`
           : `已认同「${item.tool_name}」（当前人工认同 ${result.human_support_count}）。`,
       );

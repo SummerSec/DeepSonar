@@ -19,6 +19,7 @@ import {
   type RuntimeToolKind,
   type RuntimeToolRequestStatus,
   type SupportToolRequestBody,
+  type SupportToolRequestResponse,
 } from "@deepsonar/shared-types";
 import { audit, insertAuditLog } from "../../audit.js";
 import { CONTROL_INPUT_ERROR_CODES, ControlInputError } from "../../control-input.js";
@@ -31,7 +32,7 @@ const MAX_MERGE_HOPS = 5;
 
 export const RUNTIME_IMAGE_TOOL_REQUESTS_DATA_NOTES: readonly string[] = Object.freeze([
   "同镜像同名需求自动归并；Agent 按任务去重，维护者按账号去重。",
-  "已合并子需求的认同票汇总至规范记录；理由按项目权限隔离。",
+  "父需求汇总已合并子需求的认同；筛选已合并时只统计子需求自己的认同。理由按项目权限隔离。",
 ]);
 
 function toIso(value: string | Date | null | undefined): string {
@@ -446,7 +447,11 @@ export async function listRuntimeImageToolRequests(
       r.tool_name,
       r.normalized_tool_key,
       r.tool_kind,
-      r.suggested_source,
+      CASE WHEN ${effectiveProjectId}::uuid IS NULL THEN r.suggested_source ELSE (
+        SELECT v.suggested_source FROM runtime_image_tool_request_votes v
+        WHERE v.request_id = r.id AND v.project_id = ${effectiveProjectId}::uuid AND v.suggested_source IS NOT NULL
+        ORDER BY v.created_at, v.id LIMIT 1
+      ) END AS suggested_source,
       r.status,
       r.decision_reason,
       r.resolved_in_version,
@@ -456,7 +461,11 @@ export async function listRuntimeImageToolRequests(
       r.created_by_kind,
       r.created_at,
       r.updated_at,
-      (SELECT count(*)::int FROM runtime_image_tool_requests c WHERE c.merged_into_id = r.id) AS merged_children_count
+      (SELECT count(*)::int FROM runtime_image_tool_requests c
+       WHERE c.merged_into_id = r.id AND (${effectiveProjectId}::uuid IS NULL OR EXISTS (
+         SELECT 1 FROM runtime_image_tool_request_votes cv
+         WHERE cv.request_id = c.id AND cv.project_id = ${effectiveProjectId}::uuid
+       ))) AS merged_children_count
     FROM runtime_image_tool_requests r
     JOIN runtime_images ri ON ri.image_key = r.target_image_key
     WHERE (${filters.status ? filters.status : null}::text IS NULL AND r.status <> 'merged' OR r.status = ${filters.status ?? null}::text)
@@ -483,7 +492,8 @@ export async function listRuntimeImageToolRequests(
   if (requestIds.length > 0) {
     const voteRows = await db`
       SELECT
-        CASE WHEN r.status = 'merged' AND r.merged_into_id IS NOT NULL THEN r.merged_into_id ELSE r.id END AS canonical_id,
+        CASE WHEN ${filters.status === "merged"} THEN v.request_id
+             ELSE COALESCE(r.merged_into_id, v.request_id) END AS request_id,
         v.voter_kind,
         v.project_id,
         v.job_id,
@@ -501,7 +511,7 @@ export async function listRuntimeImageToolRequests(
       ORDER BY v.created_at DESC
     `;
     for (const v of voteRows) {
-      const key = String(v.canonical_id);
+      const key = String(v.request_id);
       let bucket = voteMap.get(key);
       if (!bucket) {
         bucket = {
@@ -696,7 +706,7 @@ export async function supportRuntimeImageToolRequest(
   req: FastifyRequest,
   requestId: string,
   body: SupportToolRequestBody,
-) {
+): Promise<SupportToolRequestResponse> {
   const actorId = req.actor?.name || "operator";
   const safeReason = sanitizeToolRequestText(body.reason, 500) ?? "维护者认同该工具需求";
   const safeSource = sanitizeToolRequestText(body.suggested_source, 256);

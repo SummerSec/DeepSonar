@@ -7,7 +7,11 @@ import { VerificationMetadataChange } from "./verify-metadata.js";
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
 import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetRetentionSweep, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
-import { DeviceLeaseReleaseResponse, HumanRequestGuidance, LLM_PROVIDER_PROTOCOLS, MAX_PROVIDER_CONCURRENCY, SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody } from "@deepsonar/shared-types";
+import {
+  DeviceLeaseReleaseResponse, HumanRequestGuidance, LLM_PROVIDER_PROTOCOLS, MAX_PROVIDER_CONCURRENCY,
+  SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody,
+  RuntimeToolRequestStatusSchema, SupportToolRequestBody, SupportToolRequestResponse,
+} from "@deepsonar/shared-types";
 import { PlanGoalReviewBinding } from "./domains/plan-protocol/criterion-model.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -3811,7 +3815,8 @@ const OPS: Op[] = [
     method: "get",
     path: "/runtime-images/tool-requests",
     summary: "查询镜像工具需求及去重认同数（#1957）",
-    description: "返回规范化工具需求、独立 Job 认同数、独立项目认同数与人类认同数；项目限定 actor 仅可见与本项目有关的认同理由与计数。",
+    description: "父需求汇总已合并子需求的认同，按任务、项目、维护者分别去重。status=merged 仅统计各子需求直接收到的认同和理由。项目视图仅展示本项目参与的需求和本项目的计数、理由、建议来源。",
+    query: { status: z.toJSONSchema(RuntimeToolRequestStatusSchema, { target: "openapi-3.0", io: "input" }) },
     scope: "images:read",
     tags: ["Runtime Images"],
   },
@@ -3838,16 +3843,11 @@ const OPS: Op[] = [
     method: "post",
     path: "/runtime-images/tool-requests/{id}/support",
     summary: "维护者认同（点赞）镜像工具需求（#1957）",
-    description: "按 (request_id, actor_id) 幂等去重；不自动安装或修改镜像。",
+    description: "按 (request_id, actor_id) 去重；首次返回 supported，重复返回 already_supported，不重复计数。不会自动安装或修改镜像。",
     scope: "images:manage",
     tags: ["Runtime Images"],
-    body: {
-      type: "object",
-      properties: {
-        reason: { type: "string" },
-        suggested_source: { type: "string" },
-      },
-    },
+    body: z.toJSONSchema(SupportToolRequestBody, { target: "openapi-3.0", io: "input" }),
+    responses: { "200": z.toJSONSchema(SupportToolRequestResponse, { target: "openapi-3.0" }) },
   },
   {
     method: "post",

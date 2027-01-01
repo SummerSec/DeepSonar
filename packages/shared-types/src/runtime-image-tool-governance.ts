@@ -112,6 +112,15 @@ export const SupportToolRequestBody = z.object({
 }).strict();
 export type SupportToolRequestBody = z.infer<typeof SupportToolRequestBody>;
 
+export const SupportToolRequestResponse = z.strictObject({
+  action: z.enum(["supported", "already_supported"]),
+  request_id: z.string().uuid(),
+  support_job_count: z.number().int().nonnegative(),
+  support_project_count: z.number().int().nonnegative(),
+  human_support_count: z.number().int().nonnegative(),
+});
+export type SupportToolRequestResponse = z.infer<typeof SupportToolRequestResponse>;
+
 /** 管理端人工审议载荷（仅记录决定，不修改任何镜像、角色或运行中任务）。 */
 export const ReviewToolRequestBody = z.object({
   status: z.enum(["open", "under_review", "planned", "implemented", "rejected", "merged"]),

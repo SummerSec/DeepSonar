@@ -1,3 +1,4 @@
+import { SupportToolRequestResponse } from "@deepsonar/shared-types";
 import type {
   CreateHumanToolRequestBody,
   ReviewToolRequestBody,
@@ -31,6 +32,7 @@ async function readJsonOrThrow<T extends object>(
   res: Response,
   path: string,
   fallbackMessage: string,
+  validate?: (value: Record<string, unknown>) => boolean,
 ): Promise<T> {
   if (!res.ok) {
     const body = await readOptionalJsonRecord(res);
@@ -41,7 +43,7 @@ async function readJsonOrThrow<T extends object>(
       detail.errorCode,
     );
   }
-  return parseValidatedJsonRecord<T>(res, path);
+  return parseValidatedJsonRecord<T>(res, path, validate);
 }
 
 export interface FetchRuntimeImageToolsObservabilityParams {
@@ -115,14 +117,16 @@ export async function createRuntimeImageToolRequest(
 export async function supportRuntimeImageToolRequest(
   id: string,
   body: SupportToolRequestBody = {},
-): Promise<{ ok: boolean; request_id: string; already_supported: boolean; human_support_count: number }> {
+): Promise<SupportToolRequestResponse> {
   const path = `/runtime-images/tool-requests/${encodeURIComponent(id)}/support`;
   const res = await authFetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  return readJsonOrThrow(res, path, `认同镜像工具需求失败（HTTP ${res.status}）`);
+  return readJsonOrThrow(res, path, `认同镜像工具需求失败（HTTP ${res.status}）`,
+    (value) => SupportToolRequestResponse.safeParse(value).success,
+  );
 }
 
 export async function reviewRuntimeImageToolRequest(
