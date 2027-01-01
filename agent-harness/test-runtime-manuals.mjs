@@ -191,6 +191,13 @@ function assertDockerfile(imageKey, entries) {
   const file = dockerfileFor(imageKey);
   if (!existsSync(file)) fail(`${imageKey} Dockerfile is missing`);
   const source = readFileSync(file, "utf8");
+  if (imageKey === "deepsonar-base") {
+    const fd = entries.find((entry) => entry.id === "fd");
+    if (!fd || fd.version !== source.match(/^ARG FD_VERSION=(\S+)$/m)?.[1] ||
+        !source.includes("/usr/local/bin/fd") || !source.includes("fd --no-require-git")) {
+      fail("基础镜像的 fd 手册、安装版本与冒烟检查必须一致");
+    }
+  }
   if (!source.includes("agent-harness/runtime-manuals")) fail(`${imageKey} Dockerfile does not copy canonical manuals`);
   if (!source.includes("materialize-runtime-manuals.mjs")) fail(`${imageKey} Dockerfile does not run materializer`);
   if (!source.includes("--tool-manifest") || !source.includes("--image-key")) fail(`${imageKey} Dockerfile materializer is not bound to final tool manifest`);
@@ -269,7 +276,14 @@ export function runStaticManualGate() {
       ...(Array.isArray(entry.covers) ? entry.covers.map(commandName) : []),
     ]).filter(Boolean));
     const missingInherited = [...inheritedCommands].filter((command) => !coveredCommands.has(command));
-    if (missingInherited.length > 0) fail(`${imageKey} omits inherited base commands: ${missingInherited.join(", ")}`);
+    // Kali 独立构建。与基础层相比必须且只能少 fd，不能用虚假手册补齐。
+    if (imageKey === "deepsonar-kali-minimal") {
+      if (missingInherited.length !== 1 || missingInherited[0] !== "fd" || seen.has("fd")) {
+        fail(`${imageKey} 与基础镜像的命令差集应仅为 fd，实际为：${missingInherited.join(", ")}`);
+      }
+    } else if (missingInherited.length > 0) {
+      fail(`${imageKey} omits inherited base commands: ${missingInherited.join(", ")}`);
+    }
     assertDockerfile(imageKey, entries);
     assertGeneratedManifestSource(imageKey, entries);
     assertFingerprint(imageKey);

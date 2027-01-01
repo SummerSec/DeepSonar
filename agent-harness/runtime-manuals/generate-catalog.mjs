@@ -217,7 +217,33 @@ const makeImage = (imageKey, sourceFiles, inheritedFrom, defs, sections) => {
   };
 };
 
-const commonBase = (imageKey) => [...makeBase(imageKey), ...addDshModules(imageKey)];
+const baseDockerfile = "deploy/Dockerfile.agent";
+const fdVersion = fs.readFileSync(path.resolve(here, "../..", baseDockerfile), "utf8").match(/^ARG FD_VERSION=(\S+)$/m)?.[1];
+if (!fdVersion) throw new Error(`${baseDockerfile} 未声明 FD_VERSION`);
+
+const systemTools = (imageKey, dockerfile) => [
+  def(imageKey, "sha256sum", "dpkg（coreutils，版本随镜像）", `${dockerfile}#BASE_IMAGE`, ["sha256sum"],
+    "计算文件摘要或核对校验清单。", "比较文件内容时使用，摘要不能证明文件来源可信。", "sha256sum artifact.bin", ["--check", "--strict", "--tag"],
+    { output_interpretation: "记录摘要和文件名。校验失败时区分内容不符、文件缺失和清单格式错误。" }),
+  def(imageKey, "timeout", "dpkg（coreutils，版本随镜像）", `${dockerfile}#BASE_IMAGE`, ["timeout"],
+    "限制已获准命令的运行时间。", "时间上限不得超出 Job 剩余预算。", "timeout --kill-after=5s 30s git status --short", ["--signal=TERM", "--kill-after=5s", "30s"],
+    { output_interpretation: "默认超时退出码为 124。超时的输出可能不完整，不能据此断言没有结果。" }),
+  def(imageKey, "tar", "dpkg（tar，版本随镜像）", `${dockerfile}#BASE_IMAGE`, ["tar"],
+    "列出或解包 tar 归档。", "先检查成员路径、链接和大小，再解压到工作区内的空目录。", "tar -tf sample.tar", ["-tf", "-xf", "-C"],
+    { output_interpretation: "清单只列出归档成员。检查退出码与错误输出，不能把部分解压当成成功。" }),
+  def(imageKey, "diff", "dpkg（diffutils，版本随镜像）", `${dockerfile}#BASE_IMAGE`, ["diff"],
+    "比较工作区内的文本文件。", "只读比较，不应用补丁。单独提供 diff 不会启用 patch.diff。", "diff -u before.txt after.txt", ["-u", "-r", "-N"],
+    { output_interpretation: "退出码 0 表示相同，1 表示存在差异，大于 1 表示比较出错。" }),
+];
+
+const commonBase = (imageKey) => [
+  ...makeBase(imageKey),
+  def(imageKey, "fd", fdVersion, `${baseDockerfile}#FD_VERSION`, ["fd"],
+    "按名称或路径查找工作区文件。", "按文件名筛选时用 fd，按文件内容搜索时用 rg。", "fd --type f --glob '*.ts' /workspace", ["--type", "--glob", "--hidden", "--max-depth", "--no-require-git"],
+    { output_interpretation: "每行是一条匹配路径。结果为空时先核对搜索目录、隐藏文件和忽略规则。" }),
+  ...systemTools(imageKey, baseDockerfile),
+  ...addDshModules(imageKey),
+];
 const baseSource = "agent-harness/runtime-images.json";
 
 const images = [];
@@ -250,6 +276,10 @@ const kaliCommon = [
 ];
 const makeKaliCommon = () => kaliCommon.map(([id, version, commands, usage, selection, invocation, params, implementationOnly]) => def("deepsonar-kali-minimal", id, version, "agent-harness/kali-minimal-runtime.json#" + (id === "rustc-cargo" ? "apt.rustc/cargo" : `apt.${id}`), commands, usage, selection, invocation, params, { implementation_only: Boolean(implementationOnly), agent_visible: !implementationOnly }));
 const kaliExtras = [
+  ...systemTools("deepsonar-kali-minimal", "deploy/Dockerfile.agent-kali-minimal"),
+  def("deepsonar-kali-minimal", "patch", "dpkg（patch，版本随镜像）", "deploy/Dockerfile.agent-kali-minimal#build-essential → dpkg-dev → patch", ["patch"],
+    "预检工作区补丁。", "仅在已获准的工作区内检查补丁能否应用。", "patch --dry-run -p1 < change.patch", ["--dry-run", "-p1"],
+    { output_interpretation: "预检不写入文件。核对拒绝的修改块和路径偏移，不能将预检成功视为已经应用。" }),
   def("deepsonar-kali-minimal", "node", "24.24.0", "agent-harness/kali-minimal-runtime.json#/downloads.node", ["node"], "Run JavaScript tooling and installed Agent package entrypoints.", "Use Node for JavaScript; do not download packages during a job.", "node --version", ["--version", "-e"]),
   def("deepsonar-kali-minimal", "npm", "24.24.0 bundled npm", "agent-harness/kali-minimal-runtime.json#/downloads.node", ["npm", "npx"], "Inspect or run already-installed JavaScript packages.", "Use only frozen package contents; npx must not fetch.", "npm --version", ["--version", "exec", "--no-install"]),
   def("deepsonar-kali-minimal", "pi-coding-agent", "1.12.0", "agent-harness/kali-minimal-runtime.json#/npm.@earendil-works/pi-coding-agent", ["pi"], "Run the declared Pi Agent runtime.", "Use the CLI selected in the frozen job snapshot.", "pi --version", ["--version"], { covers: ["@earendil-works/pi-coding-agent"] }),
@@ -443,7 +473,7 @@ for (const image of images) {
 
 const catalog = {
   schema: "deepsonar.runtime-manual-catalog/v1",
-  catalog_version: "2026-10-28",
+  catalog_version: "2027-01-01",
   generated_by: "agent-harness/runtime-manuals/generate-catalog.mjs",
   delivery_path: "/opt/deepsonar/manuals",
   failure_categories: Object.keys(FAILURE),

@@ -1,6 +1,6 @@
 {
   "schema": "deepsonar.runtime-manual-catalog/v1",
-  "catalog_version": "2026-10-28",
+  "catalog_version": "2027-01-01",
   "generated_by": "agent-harness/runtime-manuals/generate-catalog.mjs",
   "delivery_path": "/opt/deepsonar/manuals",
   "failure_categories": [
@@ -703,6 +703,223 @@
             "input and output hashes"
           ],
           "version_limits_side_effects_cleanup": "Not a direct Agent tool. Version is pinned for the corresponding runtime; do not mutate or replace package files in a job.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-base",
+          "id": "fd",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "10.5.2",
+          "version_source": "deploy/Dockerfile.agent#FD_VERSION",
+          "commands": [
+            "fd"
+          ],
+          "usage_scenario": "按名称或路径查找工作区文件。",
+          "selection_basis": "按文件名筛选时用 fd，按文件内容搜索时用 rg。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "fd --type f --glob '*.ts' /workspace",
+          "common_parameters": [
+            "--type",
+            "--glob",
+            "--hidden",
+            "--max-depth",
+            "--no-require-git"
+          ],
+          "output_interpretation": "每行是一条匹配路径。结果为空时先核对搜索目录、隐藏文件和忽略规则。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-base",
+          "id": "sha256sum",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "sha256sum"
+          ],
+          "usage_scenario": "计算文件摘要或核对校验清单。",
+          "selection_basis": "比较文件内容时使用，摘要不能证明文件来源可信。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "sha256sum artifact.bin",
+          "common_parameters": [
+            "--check",
+            "--strict",
+            "--tag"
+          ],
+          "output_interpretation": "记录摘要和文件名。校验失败时区分内容不符、文件缺失和清单格式错误。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-base",
+          "id": "timeout",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "timeout"
+          ],
+          "usage_scenario": "限制已获准命令的运行时间。",
+          "selection_basis": "时间上限不得超出 Job 剩余预算。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "timeout --kill-after=5s 30s git status --short",
+          "common_parameters": [
+            "--signal=TERM",
+            "--kill-after=5s",
+            "30s"
+          ],
+          "output_interpretation": "默认超时退出码为 124。超时的输出可能不完整，不能据此断言没有结果。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-base",
+          "id": "tar",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（tar，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "tar"
+          ],
+          "usage_scenario": "列出或解包 tar 归档。",
+          "selection_basis": "先检查成员路径、链接和大小，再解压到工作区内的空目录。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "tar -tf sample.tar",
+          "common_parameters": [
+            "-tf",
+            "-xf",
+            "-C"
+          ],
+          "output_interpretation": "清单只列出归档成员。检查退出码与错误输出，不能把部分解压当成成功。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-base",
+          "id": "diff",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（diffutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "diff"
+          ],
+          "usage_scenario": "比较工作区内的文本文件。",
+          "selection_basis": "只读比较，不应用补丁。单独提供 diff 不会启用 patch.diff。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "diff -u before.txt after.txt",
+          "common_parameters": [
+            "-u",
+            "-r",
+            "-N"
+          ],
+          "output_interpretation": "退出码 0 表示相同，1 表示存在差异，大于 1 表示比较出错。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         },
@@ -2154,8 +2371,8 @@
           ]
         }
       ],
-      "entry_count": 57,
-      "agent_visible_entry_count": 14,
+      "entry_count": 62,
+      "agent_visible_entry_count": 19,
       "implementation_only_entry_count": 43
     },
     {
@@ -2842,6 +3059,223 @@
             "input and output hashes"
           ],
           "version_limits_side_effects_cleanup": "Not a direct Agent tool. Version is pinned for the corresponding runtime; do not mutate or replace package files in a job.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-audit",
+          "id": "fd",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "10.5.2",
+          "version_source": "deploy/Dockerfile.agent#FD_VERSION",
+          "commands": [
+            "fd"
+          ],
+          "usage_scenario": "按名称或路径查找工作区文件。",
+          "selection_basis": "按文件名筛选时用 fd，按文件内容搜索时用 rg。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "fd --type f --glob '*.ts' /workspace",
+          "common_parameters": [
+            "--type",
+            "--glob",
+            "--hidden",
+            "--max-depth",
+            "--no-require-git"
+          ],
+          "output_interpretation": "每行是一条匹配路径。结果为空时先核对搜索目录、隐藏文件和忽略规则。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-audit",
+          "id": "sha256sum",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "sha256sum"
+          ],
+          "usage_scenario": "计算文件摘要或核对校验清单。",
+          "selection_basis": "比较文件内容时使用，摘要不能证明文件来源可信。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "sha256sum artifact.bin",
+          "common_parameters": [
+            "--check",
+            "--strict",
+            "--tag"
+          ],
+          "output_interpretation": "记录摘要和文件名。校验失败时区分内容不符、文件缺失和清单格式错误。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-audit",
+          "id": "timeout",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "timeout"
+          ],
+          "usage_scenario": "限制已获准命令的运行时间。",
+          "selection_basis": "时间上限不得超出 Job 剩余预算。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "timeout --kill-after=5s 30s git status --short",
+          "common_parameters": [
+            "--signal=TERM",
+            "--kill-after=5s",
+            "30s"
+          ],
+          "output_interpretation": "默认超时退出码为 124。超时的输出可能不完整，不能据此断言没有结果。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-audit",
+          "id": "tar",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（tar，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "tar"
+          ],
+          "usage_scenario": "列出或解包 tar 归档。",
+          "selection_basis": "先检查成员路径、链接和大小，再解压到工作区内的空目录。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "tar -tf sample.tar",
+          "common_parameters": [
+            "-tf",
+            "-xf",
+            "-C"
+          ],
+          "output_interpretation": "清单只列出归档成员。检查退出码与错误输出，不能把部分解压当成成功。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-audit",
+          "id": "diff",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（diffutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "diff"
+          ],
+          "usage_scenario": "比较工作区内的文本文件。",
+          "selection_basis": "只读比较，不应用补丁。单独提供 diff 不会启用 patch.diff。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "diff -u before.txt after.txt",
+          "common_parameters": [
+            "-u",
+            "-r",
+            "-N"
+          ],
+          "output_interpretation": "退出码 0 表示相同，1 表示存在差异，大于 1 表示比较出错。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         },
@@ -4392,8 +4826,8 @@
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         }
       ],
-      "entry_count": 59,
-      "agent_visible_entry_count": 16,
+      "entry_count": 64,
+      "agent_visible_entry_count": 21,
       "implementation_only_entry_count": 43
     },
     {
@@ -5370,6 +5804,220 @@
             ".schema"
           ],
           "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-kali-minimal",
+          "id": "sha256sum",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent-kali-minimal#BASE_IMAGE",
+          "commands": [
+            "sha256sum"
+          ],
+          "usage_scenario": "计算文件摘要或核对校验清单。",
+          "selection_basis": "比较文件内容时使用，摘要不能证明文件来源可信。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "sha256sum artifact.bin",
+          "common_parameters": [
+            "--check",
+            "--strict",
+            "--tag"
+          ],
+          "output_interpretation": "记录摘要和文件名。校验失败时区分内容不符、文件缺失和清单格式错误。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-kali-minimal",
+          "id": "timeout",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent-kali-minimal#BASE_IMAGE",
+          "commands": [
+            "timeout"
+          ],
+          "usage_scenario": "限制已获准命令的运行时间。",
+          "selection_basis": "时间上限不得超出 Job 剩余预算。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "timeout --kill-after=5s 30s git status --short",
+          "common_parameters": [
+            "--signal=TERM",
+            "--kill-after=5s",
+            "30s"
+          ],
+          "output_interpretation": "默认超时退出码为 124。超时的输出可能不完整，不能据此断言没有结果。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-kali-minimal",
+          "id": "tar",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（tar，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent-kali-minimal#BASE_IMAGE",
+          "commands": [
+            "tar"
+          ],
+          "usage_scenario": "列出或解包 tar 归档。",
+          "selection_basis": "先检查成员路径、链接和大小，再解压到工作区内的空目录。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "tar -tf sample.tar",
+          "common_parameters": [
+            "-tf",
+            "-xf",
+            "-C"
+          ],
+          "output_interpretation": "清单只列出归档成员。检查退出码与错误输出，不能把部分解压当成成功。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-kali-minimal",
+          "id": "diff",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（diffutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent-kali-minimal#BASE_IMAGE",
+          "commands": [
+            "diff"
+          ],
+          "usage_scenario": "比较工作区内的文本文件。",
+          "selection_basis": "只读比较，不应用补丁。单独提供 diff 不会启用 patch.diff。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "diff -u before.txt after.txt",
+          "common_parameters": [
+            "-u",
+            "-r",
+            "-N"
+          ],
+          "output_interpretation": "退出码 0 表示相同，1 表示存在差异，大于 1 表示比较出错。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-kali-minimal",
+          "id": "patch",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（patch，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent-kali-minimal#build-essential → dpkg-dev → patch",
+          "commands": [
+            "patch"
+          ],
+          "usage_scenario": "预检工作区补丁。",
+          "selection_basis": "仅在已获准的工作区内检查补丁能否应用。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "patch --dry-run -p1 < change.patch",
+          "common_parameters": [
+            "--dry-run",
+            "-p1"
+          ],
+          "output_interpretation": "预检不写入文件。核对拒绝的修改块和路径偏移，不能将预检成功视为已经应用。",
           "failure_handling": {
             "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
             "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
@@ -7503,8 +8151,8 @@
           "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
         }
       ],
-      "entry_count": 79,
-      "agent_visible_entry_count": 36,
+      "entry_count": 84,
+      "agent_visible_entry_count": 41,
       "implementation_only_entry_count": 43
     },
     {
@@ -8187,6 +8835,223 @@
             "input and output hashes"
           ],
           "version_limits_side_effects_cleanup": "Not a direct Agent tool. Version is pinned for the corresponding runtime; do not mutate or replace package files in a job.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-test",
+          "id": "fd",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "10.5.2",
+          "version_source": "deploy/Dockerfile.agent#FD_VERSION",
+          "commands": [
+            "fd"
+          ],
+          "usage_scenario": "按名称或路径查找工作区文件。",
+          "selection_basis": "按文件名筛选时用 fd，按文件内容搜索时用 rg。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "fd --type f --glob '*.ts' /workspace",
+          "common_parameters": [
+            "--type",
+            "--glob",
+            "--hidden",
+            "--max-depth",
+            "--no-require-git"
+          ],
+          "output_interpretation": "每行是一条匹配路径。结果为空时先核对搜索目录、隐藏文件和忽略规则。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-test",
+          "id": "sha256sum",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "sha256sum"
+          ],
+          "usage_scenario": "计算文件摘要或核对校验清单。",
+          "selection_basis": "比较文件内容时使用，摘要不能证明文件来源可信。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "sha256sum artifact.bin",
+          "common_parameters": [
+            "--check",
+            "--strict",
+            "--tag"
+          ],
+          "output_interpretation": "记录摘要和文件名。校验失败时区分内容不符、文件缺失和清单格式错误。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-test",
+          "id": "timeout",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "timeout"
+          ],
+          "usage_scenario": "限制已获准命令的运行时间。",
+          "selection_basis": "时间上限不得超出 Job 剩余预算。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "timeout --kill-after=5s 30s git status --short",
+          "common_parameters": [
+            "--signal=TERM",
+            "--kill-after=5s",
+            "30s"
+          ],
+          "output_interpretation": "默认超时退出码为 124。超时的输出可能不完整，不能据此断言没有结果。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-test",
+          "id": "tar",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（tar，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "tar"
+          ],
+          "usage_scenario": "列出或解包 tar 归档。",
+          "selection_basis": "先检查成员路径、链接和大小，再解压到工作区内的空目录。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "tar -tf sample.tar",
+          "common_parameters": [
+            "-tf",
+            "-xf",
+            "-C"
+          ],
+          "output_interpretation": "清单只列出归档成员。检查退出码与错误输出，不能把部分解压当成成功。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-test",
+          "id": "diff",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（diffutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "diff"
+          ],
+          "usage_scenario": "比较工作区内的文本文件。",
+          "selection_basis": "只读比较，不应用补丁。单独提供 diff 不会启用 patch.diff。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "diff -u before.txt after.txt",
+          "common_parameters": [
+            "-u",
+            "-r",
+            "-N"
+          ],
+          "output_interpretation": "退出码 0 表示相同，1 表示存在差异，大于 1 表示比较出错。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         },
@@ -9892,8 +10757,8 @@
           ]
         }
       ],
-      "entry_count": 63,
-      "agent_visible_entry_count": 19,
+      "entry_count": 68,
+      "agent_visible_entry_count": 24,
       "implementation_only_entry_count": 44
     },
     {
@@ -10573,6 +11438,223 @@
             "input and output hashes"
           ],
           "version_limits_side_effects_cleanup": "Not a direct Agent tool. Version is pinned for the corresponding runtime; do not mutate or replace package files in a job.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-audit",
+          "id": "fd",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "10.5.2",
+          "version_source": "deploy/Dockerfile.agent#FD_VERSION",
+          "commands": [
+            "fd"
+          ],
+          "usage_scenario": "按名称或路径查找工作区文件。",
+          "selection_basis": "按文件名筛选时用 fd，按文件内容搜索时用 rg。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "fd --type f --glob '*.ts' /workspace",
+          "common_parameters": [
+            "--type",
+            "--glob",
+            "--hidden",
+            "--max-depth",
+            "--no-require-git"
+          ],
+          "output_interpretation": "每行是一条匹配路径。结果为空时先核对搜索目录、隐藏文件和忽略规则。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-audit",
+          "id": "sha256sum",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "sha256sum"
+          ],
+          "usage_scenario": "计算文件摘要或核对校验清单。",
+          "selection_basis": "比较文件内容时使用，摘要不能证明文件来源可信。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "sha256sum artifact.bin",
+          "common_parameters": [
+            "--check",
+            "--strict",
+            "--tag"
+          ],
+          "output_interpretation": "记录摘要和文件名。校验失败时区分内容不符、文件缺失和清单格式错误。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-audit",
+          "id": "timeout",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "timeout"
+          ],
+          "usage_scenario": "限制已获准命令的运行时间。",
+          "selection_basis": "时间上限不得超出 Job 剩余预算。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "timeout --kill-after=5s 30s git status --short",
+          "common_parameters": [
+            "--signal=TERM",
+            "--kill-after=5s",
+            "30s"
+          ],
+          "output_interpretation": "默认超时退出码为 124。超时的输出可能不完整，不能据此断言没有结果。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-audit",
+          "id": "tar",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（tar，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "tar"
+          ],
+          "usage_scenario": "列出或解包 tar 归档。",
+          "selection_basis": "先检查成员路径、链接和大小，再解压到工作区内的空目录。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "tar -tf sample.tar",
+          "common_parameters": [
+            "-tf",
+            "-xf",
+            "-C"
+          ],
+          "output_interpretation": "清单只列出归档成员。检查退出码与错误输出，不能把部分解压当成成功。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-audit",
+          "id": "diff",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（diffutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "diff"
+          ],
+          "usage_scenario": "比较工作区内的文本文件。",
+          "selection_basis": "只读比较，不应用补丁。单独提供 diff 不会启用 patch.diff。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "diff -u before.txt after.txt",
+          "common_parameters": [
+            "-u",
+            "-r",
+            "-N"
+          ],
+          "output_interpretation": "退出码 0 表示相同，1 表示存在差异，大于 1 表示比较出错。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         },
@@ -12283,8 +13365,8 @@
           "verification_note": "Wrapper source was reviewed; no Docker image was built or executed by this catalog generation."
         }
       ],
-      "entry_count": 63,
-      "agent_visible_entry_count": 20,
+      "entry_count": 68,
+      "agent_visible_entry_count": 25,
       "implementation_only_entry_count": 43
     },
     {
@@ -12966,6 +14048,223 @@
             "input and output hashes"
           ],
           "version_limits_side_effects_cleanup": "Not a direct Agent tool. Version is pinned for the corresponding runtime; do not mutate or replace package files in a job.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "fd",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "10.5.2",
+          "version_source": "deploy/Dockerfile.agent#FD_VERSION",
+          "commands": [
+            "fd"
+          ],
+          "usage_scenario": "按名称或路径查找工作区文件。",
+          "selection_basis": "按文件名筛选时用 fd，按文件内容搜索时用 rg。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "fd --type f --glob '*.ts' /workspace",
+          "common_parameters": [
+            "--type",
+            "--glob",
+            "--hidden",
+            "--max-depth",
+            "--no-require-git"
+          ],
+          "output_interpretation": "每行是一条匹配路径。结果为空时先核对搜索目录、隐藏文件和忽略规则。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "sha256sum",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "sha256sum"
+          ],
+          "usage_scenario": "计算文件摘要或核对校验清单。",
+          "selection_basis": "比较文件内容时使用，摘要不能证明文件来源可信。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "sha256sum artifact.bin",
+          "common_parameters": [
+            "--check",
+            "--strict",
+            "--tag"
+          ],
+          "output_interpretation": "记录摘要和文件名。校验失败时区分内容不符、文件缺失和清单格式错误。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "timeout",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "timeout"
+          ],
+          "usage_scenario": "限制已获准命令的运行时间。",
+          "selection_basis": "时间上限不得超出 Job 剩余预算。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "timeout --kill-after=5s 30s git status --short",
+          "common_parameters": [
+            "--signal=TERM",
+            "--kill-after=5s",
+            "30s"
+          ],
+          "output_interpretation": "默认超时退出码为 124。超时的输出可能不完整，不能据此断言没有结果。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "tar",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（tar，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "tar"
+          ],
+          "usage_scenario": "列出或解包 tar 归档。",
+          "selection_basis": "先检查成员路径、链接和大小，再解压到工作区内的空目录。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "tar -tf sample.tar",
+          "common_parameters": [
+            "-tf",
+            "-xf",
+            "-C"
+          ],
+          "output_interpretation": "清单只列出归档成员。检查退出码与错误输出，不能把部分解压当成成功。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-asan",
+          "id": "diff",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（diffutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "diff"
+          ],
+          "usage_scenario": "比较工作区内的文本文件。",
+          "selection_basis": "只读比较，不应用补丁。单独提供 diff 不会启用 patch.diff。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "diff -u before.txt after.txt",
+          "common_parameters": [
+            "-u",
+            "-r",
+            "-N"
+          ],
+          "output_interpretation": "退出码 0 表示相同，1 表示存在差异，大于 1 表示比较出错。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         },
@@ -14633,8 +15932,8 @@
           "verification_note": "Wrapper source was reviewed; no Docker image was built or executed by this catalog generation."
         }
       ],
-      "entry_count": 62,
-      "agent_visible_entry_count": 19,
+      "entry_count": 67,
+      "agent_visible_entry_count": 24,
       "implementation_only_entry_count": 43
     },
     {
@@ -15317,6 +16616,223 @@
             "input and output hashes"
           ],
           "version_limits_side_effects_cleanup": "Not a direct Agent tool. Version is pinned for the corresponding runtime; do not mutate or replace package files in a job.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-fuzz",
+          "id": "fd",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "10.5.2",
+          "version_source": "deploy/Dockerfile.agent#FD_VERSION",
+          "commands": [
+            "fd"
+          ],
+          "usage_scenario": "按名称或路径查找工作区文件。",
+          "selection_basis": "按文件名筛选时用 fd，按文件内容搜索时用 rg。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "fd --type f --glob '*.ts' /workspace",
+          "common_parameters": [
+            "--type",
+            "--glob",
+            "--hidden",
+            "--max-depth",
+            "--no-require-git"
+          ],
+          "output_interpretation": "每行是一条匹配路径。结果为空时先核对搜索目录、隐藏文件和忽略规则。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-fuzz",
+          "id": "sha256sum",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "sha256sum"
+          ],
+          "usage_scenario": "计算文件摘要或核对校验清单。",
+          "selection_basis": "比较文件内容时使用，摘要不能证明文件来源可信。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "sha256sum artifact.bin",
+          "common_parameters": [
+            "--check",
+            "--strict",
+            "--tag"
+          ],
+          "output_interpretation": "记录摘要和文件名。校验失败时区分内容不符、文件缺失和清单格式错误。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-fuzz",
+          "id": "timeout",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "timeout"
+          ],
+          "usage_scenario": "限制已获准命令的运行时间。",
+          "selection_basis": "时间上限不得超出 Job 剩余预算。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "timeout --kill-after=5s 30s git status --short",
+          "common_parameters": [
+            "--signal=TERM",
+            "--kill-after=5s",
+            "30s"
+          ],
+          "output_interpretation": "默认超时退出码为 124。超时的输出可能不完整，不能据此断言没有结果。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-fuzz",
+          "id": "tar",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（tar，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "tar"
+          ],
+          "usage_scenario": "列出或解包 tar 归档。",
+          "selection_basis": "先检查成员路径、链接和大小，再解压到工作区内的空目录。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "tar -tf sample.tar",
+          "common_parameters": [
+            "-tf",
+            "-xf",
+            "-C"
+          ],
+          "output_interpretation": "清单只列出归档成员。检查退出码与错误输出，不能把部分解压当成成功。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-chrome-fuzz",
+          "id": "diff",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（diffutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "diff"
+          ],
+          "usage_scenario": "比较工作区内的文本文件。",
+          "selection_basis": "只读比较，不应用补丁。单独提供 diff 不会启用 patch.diff。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "diff -u before.txt after.txt",
+          "common_parameters": [
+            "-u",
+            "-r",
+            "-N"
+          ],
+          "output_interpretation": "退出码 0 表示相同，1 表示存在差异，大于 1 表示比较出错。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         },
@@ -17312,8 +18828,8 @@
           "verification_note": "Dockerfile uses it in the builder stage only."
         }
       ],
-      "entry_count": 70,
-      "agent_visible_entry_count": 25,
+      "entry_count": 75,
+      "agent_visible_entry_count": 30,
       "implementation_only_entry_count": 45
     },
     {
@@ -17996,6 +19512,223 @@
             "input and output hashes"
           ],
           "version_limits_side_effects_cleanup": "Not a direct Agent tool. Version is pinned for the corresponding runtime; do not mutate or replace package files in a job.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-test",
+          "id": "fd",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "10.5.2",
+          "version_source": "deploy/Dockerfile.agent#FD_VERSION",
+          "commands": [
+            "fd"
+          ],
+          "usage_scenario": "按名称或路径查找工作区文件。",
+          "selection_basis": "按文件名筛选时用 fd，按文件内容搜索时用 rg。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "fd --type f --glob '*.ts' /workspace",
+          "common_parameters": [
+            "--type",
+            "--glob",
+            "--hidden",
+            "--max-depth",
+            "--no-require-git"
+          ],
+          "output_interpretation": "每行是一条匹配路径。结果为空时先核对搜索目录、隐藏文件和忽略规则。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-test",
+          "id": "sha256sum",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "sha256sum"
+          ],
+          "usage_scenario": "计算文件摘要或核对校验清单。",
+          "selection_basis": "比较文件内容时使用，摘要不能证明文件来源可信。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "sha256sum artifact.bin",
+          "common_parameters": [
+            "--check",
+            "--strict",
+            "--tag"
+          ],
+          "output_interpretation": "记录摘要和文件名。校验失败时区分内容不符、文件缺失和清单格式错误。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-test",
+          "id": "timeout",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "timeout"
+          ],
+          "usage_scenario": "限制已获准命令的运行时间。",
+          "selection_basis": "时间上限不得超出 Job 剩余预算。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "timeout --kill-after=5s 30s git status --short",
+          "common_parameters": [
+            "--signal=TERM",
+            "--kill-after=5s",
+            "30s"
+          ],
+          "output_interpretation": "默认超时退出码为 124。超时的输出可能不完整，不能据此断言没有结果。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-test",
+          "id": "tar",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（tar，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "tar"
+          ],
+          "usage_scenario": "列出或解包 tar 归档。",
+          "selection_basis": "先检查成员路径、链接和大小，再解压到工作区内的空目录。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "tar -tf sample.tar",
+          "common_parameters": [
+            "-tf",
+            "-xf",
+            "-C"
+          ],
+          "output_interpretation": "清单只列出归档成员。检查退出码与错误输出，不能把部分解压当成成功。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-test",
+          "id": "diff",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（diffutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "diff"
+          ],
+          "usage_scenario": "比较工作区内的文本文件。",
+          "selection_basis": "只读比较，不应用补丁。单独提供 diff 不会启用 patch.diff。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "diff -u before.txt after.txt",
+          "common_parameters": [
+            "-u",
+            "-r",
+            "-N"
+          ],
+          "output_interpretation": "退出码 0 表示相同，1 表示存在差异，大于 1 表示比较出错。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         },
@@ -20069,8 +21802,8 @@
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         }
       ],
-      "entry_count": 71,
-      "agent_visible_entry_count": 28,
+      "entry_count": 76,
+      "agent_visible_entry_count": 33,
       "implementation_only_entry_count": 43
     },
     {
@@ -20753,6 +22486,223 @@
             "input and output hashes"
           ],
           "version_limits_side_effects_cleanup": "Not a direct Agent tool. Version is pinned for the corresponding runtime; do not mutate or replace package files in a job.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-audit",
+          "id": "fd",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "10.5.2",
+          "version_source": "deploy/Dockerfile.agent#FD_VERSION",
+          "commands": [
+            "fd"
+          ],
+          "usage_scenario": "按名称或路径查找工作区文件。",
+          "selection_basis": "按文件名筛选时用 fd，按文件内容搜索时用 rg。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "fd --type f --glob '*.ts' /workspace",
+          "common_parameters": [
+            "--type",
+            "--glob",
+            "--hidden",
+            "--max-depth",
+            "--no-require-git"
+          ],
+          "output_interpretation": "每行是一条匹配路径。结果为空时先核对搜索目录、隐藏文件和忽略规则。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-audit",
+          "id": "sha256sum",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "sha256sum"
+          ],
+          "usage_scenario": "计算文件摘要或核对校验清单。",
+          "selection_basis": "比较文件内容时使用，摘要不能证明文件来源可信。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "sha256sum artifact.bin",
+          "common_parameters": [
+            "--check",
+            "--strict",
+            "--tag"
+          ],
+          "output_interpretation": "记录摘要和文件名。校验失败时区分内容不符、文件缺失和清单格式错误。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-audit",
+          "id": "timeout",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "timeout"
+          ],
+          "usage_scenario": "限制已获准命令的运行时间。",
+          "selection_basis": "时间上限不得超出 Job 剩余预算。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "timeout --kill-after=5s 30s git status --short",
+          "common_parameters": [
+            "--signal=TERM",
+            "--kill-after=5s",
+            "30s"
+          ],
+          "output_interpretation": "默认超时退出码为 124。超时的输出可能不完整，不能据此断言没有结果。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-audit",
+          "id": "tar",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（tar，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "tar"
+          ],
+          "usage_scenario": "列出或解包 tar 归档。",
+          "selection_basis": "先检查成员路径、链接和大小，再解压到工作区内的空目录。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "tar -tf sample.tar",
+          "common_parameters": [
+            "-tf",
+            "-xf",
+            "-C"
+          ],
+          "output_interpretation": "清单只列出归档成员。检查退出码与错误输出，不能把部分解压当成成功。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-audit",
+          "id": "diff",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（diffutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "diff"
+          ],
+          "usage_scenario": "比较工作区内的文本文件。",
+          "selection_basis": "只读比较，不应用补丁。单独提供 diff 不会启用 patch.diff。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "diff -u before.txt after.txt",
+          "common_parameters": [
+            "-u",
+            "-r",
+            "-N"
+          ],
+          "output_interpretation": "退出码 0 表示相同，1 表示存在差异，大于 1 表示比较出错。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         },
@@ -23089,8 +25039,8 @@
           "verification_note": "Wrapper source was reviewed; no Docker image was built or executed by this catalog generation."
         }
       ],
-      "entry_count": 77,
-      "agent_visible_entry_count": 34,
+      "entry_count": 82,
+      "agent_visible_entry_count": 39,
       "implementation_only_entry_count": 43
     },
     {
@@ -23773,6 +25723,223 @@
             "input and output hashes"
           ],
           "version_limits_side_effects_cleanup": "Not a direct Agent tool. Version is pinned for the corresponding runtime; do not mutate or replace package files in a job.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-fuzz",
+          "id": "fd",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "10.5.2",
+          "version_source": "deploy/Dockerfile.agent#FD_VERSION",
+          "commands": [
+            "fd"
+          ],
+          "usage_scenario": "按名称或路径查找工作区文件。",
+          "selection_basis": "按文件名筛选时用 fd，按文件内容搜索时用 rg。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "fd --type f --glob '*.ts' /workspace",
+          "common_parameters": [
+            "--type",
+            "--glob",
+            "--hidden",
+            "--max-depth",
+            "--no-require-git"
+          ],
+          "output_interpretation": "每行是一条匹配路径。结果为空时先核对搜索目录、隐藏文件和忽略规则。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-fuzz",
+          "id": "sha256sum",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "sha256sum"
+          ],
+          "usage_scenario": "计算文件摘要或核对校验清单。",
+          "selection_basis": "比较文件内容时使用，摘要不能证明文件来源可信。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "sha256sum artifact.bin",
+          "common_parameters": [
+            "--check",
+            "--strict",
+            "--tag"
+          ],
+          "output_interpretation": "记录摘要和文件名。校验失败时区分内容不符、文件缺失和清单格式错误。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-fuzz",
+          "id": "timeout",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "timeout"
+          ],
+          "usage_scenario": "限制已获准命令的运行时间。",
+          "selection_basis": "时间上限不得超出 Job 剩余预算。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "timeout --kill-after=5s 30s git status --short",
+          "common_parameters": [
+            "--signal=TERM",
+            "--kill-after=5s",
+            "30s"
+          ],
+          "output_interpretation": "默认超时退出码为 124。超时的输出可能不完整，不能据此断言没有结果。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-fuzz",
+          "id": "tar",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（tar，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "tar"
+          ],
+          "usage_scenario": "列出或解包 tar 归档。",
+          "selection_basis": "先检查成员路径、链接和大小，再解压到工作区内的空目录。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "tar -tf sample.tar",
+          "common_parameters": [
+            "-tf",
+            "-xf",
+            "-C"
+          ],
+          "output_interpretation": "清单只列出归档成员。检查退出码与错误输出，不能把部分解压当成成功。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-openharmony-fuzz",
+          "id": "diff",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（diffutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "diff"
+          ],
+          "usage_scenario": "比较工作区内的文本文件。",
+          "selection_basis": "只读比较，不应用补丁。单独提供 diff 不会启用 patch.diff。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "diff -u before.txt after.txt",
+          "common_parameters": [
+            "-u",
+            "-r",
+            "-N"
+          ],
+          "output_interpretation": "退出码 0 表示相同，1 表示存在差异，大于 1 表示比较出错。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         },
@@ -26086,8 +28253,8 @@
           "verification_note": "Wrapper source was reviewed; no Docker image was built or executed by this catalog generation."
         }
       ],
-      "entry_count": 76,
-      "agent_visible_entry_count": 33,
+      "entry_count": 81,
+      "agent_visible_entry_count": 38,
       "implementation_only_entry_count": 43
     },
     {
@@ -26775,6 +28942,223 @@
             "input and output hashes"
           ],
           "version_limits_side_effects_cleanup": "Not a direct Agent tool. Version is pinned for the corresponding runtime; do not mutate or replace package files in a job.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-mobile",
+          "id": "fd",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "10.5.2",
+          "version_source": "deploy/Dockerfile.agent#FD_VERSION",
+          "commands": [
+            "fd"
+          ],
+          "usage_scenario": "按名称或路径查找工作区文件。",
+          "selection_basis": "按文件名筛选时用 fd，按文件内容搜索时用 rg。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "fd --type f --glob '*.ts' /workspace",
+          "common_parameters": [
+            "--type",
+            "--glob",
+            "--hidden",
+            "--max-depth",
+            "--no-require-git"
+          ],
+          "output_interpretation": "每行是一条匹配路径。结果为空时先核对搜索目录、隐藏文件和忽略规则。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-mobile",
+          "id": "sha256sum",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "sha256sum"
+          ],
+          "usage_scenario": "计算文件摘要或核对校验清单。",
+          "selection_basis": "比较文件内容时使用，摘要不能证明文件来源可信。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "sha256sum artifact.bin",
+          "common_parameters": [
+            "--check",
+            "--strict",
+            "--tag"
+          ],
+          "output_interpretation": "记录摘要和文件名。校验失败时区分内容不符、文件缺失和清单格式错误。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-mobile",
+          "id": "timeout",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "timeout"
+          ],
+          "usage_scenario": "限制已获准命令的运行时间。",
+          "selection_basis": "时间上限不得超出 Job 剩余预算。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "timeout --kill-after=5s 30s git status --short",
+          "common_parameters": [
+            "--signal=TERM",
+            "--kill-after=5s",
+            "30s"
+          ],
+          "output_interpretation": "默认超时退出码为 124。超时的输出可能不完整，不能据此断言没有结果。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-mobile",
+          "id": "tar",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（tar，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "tar"
+          ],
+          "usage_scenario": "列出或解包 tar 归档。",
+          "selection_basis": "先检查成员路径、链接和大小，再解压到工作区内的空目录。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "tar -tf sample.tar",
+          "common_parameters": [
+            "-tf",
+            "-xf",
+            "-C"
+          ],
+          "output_interpretation": "清单只列出归档成员。检查退出码与错误输出，不能把部分解压当成成功。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-mobile",
+          "id": "diff",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（diffutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "diff"
+          ],
+          "usage_scenario": "比较工作区内的文本文件。",
+          "selection_basis": "只读比较，不应用补丁。单独提供 diff 不会启用 patch.diff。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "diff -u before.txt after.txt",
+          "common_parameters": [
+            "-u",
+            "-r",
+            "-N"
+          ],
+          "output_interpretation": "退出码 0 表示相同，1 表示存在差异，大于 1 表示比较出错。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         },
@@ -29850,8 +32234,8 @@
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         }
       ],
-      "entry_count": 93,
-      "agent_visible_entry_count": 49,
+      "entry_count": 98,
+      "agent_visible_entry_count": 54,
       "implementation_only_entry_count": 44
     },
     {
@@ -30532,6 +32916,223 @@
             "input and output hashes"
           ],
           "version_limits_side_effects_cleanup": "Not a direct Agent tool. Version is pinned for the corresponding runtime; do not mutate or replace package files in a job.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-reverse",
+          "id": "fd",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "10.5.2",
+          "version_source": "deploy/Dockerfile.agent#FD_VERSION",
+          "commands": [
+            "fd"
+          ],
+          "usage_scenario": "按名称或路径查找工作区文件。",
+          "selection_basis": "按文件名筛选时用 fd，按文件内容搜索时用 rg。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "fd --type f --glob '*.ts' /workspace",
+          "common_parameters": [
+            "--type",
+            "--glob",
+            "--hidden",
+            "--max-depth",
+            "--no-require-git"
+          ],
+          "output_interpretation": "每行是一条匹配路径。结果为空时先核对搜索目录、隐藏文件和忽略规则。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-reverse",
+          "id": "sha256sum",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "sha256sum"
+          ],
+          "usage_scenario": "计算文件摘要或核对校验清单。",
+          "selection_basis": "比较文件内容时使用，摘要不能证明文件来源可信。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "sha256sum artifact.bin",
+          "common_parameters": [
+            "--check",
+            "--strict",
+            "--tag"
+          ],
+          "output_interpretation": "记录摘要和文件名。校验失败时区分内容不符、文件缺失和清单格式错误。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-reverse",
+          "id": "timeout",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（coreutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "timeout"
+          ],
+          "usage_scenario": "限制已获准命令的运行时间。",
+          "selection_basis": "时间上限不得超出 Job 剩余预算。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "timeout --kill-after=5s 30s git status --short",
+          "common_parameters": [
+            "--signal=TERM",
+            "--kill-after=5s",
+            "30s"
+          ],
+          "output_interpretation": "默认超时退出码为 124。超时的输出可能不完整，不能据此断言没有结果。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-reverse",
+          "id": "tar",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（tar，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "tar"
+          ],
+          "usage_scenario": "列出或解包 tar 归档。",
+          "selection_basis": "先检查成员路径、链接和大小，再解压到工作区内的空目录。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "tar -tf sample.tar",
+          "common_parameters": [
+            "-tf",
+            "-xf",
+            "-C"
+          ],
+          "output_interpretation": "清单只列出归档成员。检查退出码与错误输出，不能把部分解压当成成功。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-reverse",
+          "id": "diff",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg（diffutils，版本随镜像）",
+          "version_source": "deploy/Dockerfile.agent#BASE_IMAGE",
+          "commands": [
+            "diff"
+          ],
+          "usage_scenario": "比较工作区内的文本文件。",
+          "selection_basis": "只读比较，不应用补丁。单独提供 diff 不会启用 patch.diff。",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "diff -u before.txt after.txt",
+          "common_parameters": [
+            "-u",
+            "-r",
+            "-N"
+          ],
+          "output_interpretation": "退出码 0 表示相同，1 表示存在差异，大于 1 表示比较出错。",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         },
@@ -32163,15 +34764,15 @@
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         }
       ],
-      "entry_count": 61,
-      "agent_visible_entry_count": 18,
+      "entry_count": 66,
+      "agent_visible_entry_count": 23,
       "implementation_only_entry_count": 43
     }
   ],
   "totals": {
     "image_count": 12,
-    "entry_count": 831,
-    "agent_visible_entry_count": 311,
+    "entry_count": 891,
+    "agent_visible_entry_count": 371,
     "implementation_only_entry_count": 520
   }
 }
