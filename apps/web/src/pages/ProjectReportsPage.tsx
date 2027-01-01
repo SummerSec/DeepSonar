@@ -4,7 +4,7 @@ import { Link, useParams, useSearchParams } from "react-router-dom";
 import { api, type ProjectReportAggregation, type ListTimeRange } from "../api";
 import { ApiRequestError } from "../login-error";
 import { startSequentialPolling } from "../polling";
-import { ProjectDateFilter } from "../components/ProjectDateFilter";
+import { ClearDateFilter, ProjectDateFilter } from "../components/ProjectDateFilter";
 import { ReportAttentionToolbar, ReportFoldedBuckets } from "../components/ReportAttentionSummaryBar";
 import { ReportContent } from "../components/ReportContent";
 import { readDates, timeQuery } from "../project-dates";
@@ -109,7 +109,7 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
   const body = (
     <div className="rpt-page">
       {!embedded && <PageHeader title="项目报告" />}
-      <ReportResults key={projectId + ":" + dateValue} projectId={projectId} range={range} />
+      <ReportResults key={projectId} projectId={projectId} range={range} />
     </div>
   );
   return embedded ? body : <div className="page-scroll">{body}</div>;
@@ -130,10 +130,18 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
   const [searchParams, setSearchParams] = useSearchParams();
   const urlState = useMemo(() => readReportUrlState(searchParams), [searchParams]);
   const [readingId, setReadingId] = useState<string | null>(null);
-  const [data, setData] = useState<ProjectReportAggregation | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [accessDenied, setAccessDenied] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [result, setResult] = useState<{
+    range: ListTimeRange | undefined;
+  } & (
+    | { kind: "ready"; data: ProjectReportAggregation }
+    | { kind: "denied" | "failed"; error: string }
+  )>();
+  // 日期改变的首帧就隔离旧结果，保留搜索词和展开的报告 ID。
+  const current = result?.range === range ? result : undefined;
+  const data = current?.kind === "ready" ? current.data : null;
+  const error = current && current.kind !== "ready" ? current.error : null;
+  const accessDenied = current?.kind === "denied";
+  const loading = !current;
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [keyword, setKeyword] = useState("");
@@ -170,10 +178,7 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
     return api.projectReports(projectId, { range }, controller.signal)
       .then((next) => {
         if (controller.signal.aborted || seq !== seqRef.current) return;
-        setAccessDenied(false);
-        setData(next);
-        setError(null);
-        setLoading(false);
+        setResult({ range, kind: "ready", data: next });
       })
       .catch((e) => {
         if (controller.signal.aborted || seq !== seqRef.current) return;
@@ -181,17 +186,11 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
           stopPollingRef.current?.();
           stopPollingRef.current = null;
           seqRef.current += 1;
-          setData(null);
           setReadingId(null);
-          setAccessDenied(true);
-          setError("无权查看项目报告");
-          setLoading(false);
+          setResult({ range, kind: "denied", error: "无权查看项目报告" });
           return;
         }
-        setAccessDenied(false);
-        setError(String(e));
-        setData(null);
-        setLoading(false);
+        setResult({ range, kind: "failed", error: String(e) });
       });
   }, [projectId, range]);
 
@@ -213,6 +212,10 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
     },
     [data, projectId, range],
   );
+  useEffect(() => {
+    if (data && readingId && !deliverables.some(row => row.reportId === readingId)) setReadingId(null);
+  }, [data, deliverables, readingId]);
+
   const taskDispositionsByCanvas = useMemo(() => {
     const byCanvas = new Map<string, Map<string, string | null | undefined>>();
     for (const task of data?.tasks ?? []) {
@@ -473,7 +476,7 @@ function ReportResults({ projectId, range }: { projectId: string; range?: ListTi
       ) : accessDenied ? (
         <EmptyState title="无权查看项目报告" />
       ) : range && !error && !deliverables.length ? (
-        <EmptyState title="当前时间范围内没有生成的报告" hint="选择「全部时间」可查看所有生成状态。" />
+        <EmptyState title="当前时间范围内没有生成的报告" action={<ClearDateFilter dateKey="report_date" />} />
       ) : workbench === "no_tasks" ? (
         <EmptyState title={PROJECT_REPORTS_EMPTY.no_tasks.title} hint={PROJECT_REPORTS_EMPTY.no_tasks.hint} />
       ) : workbench === "no_confirmed_finding" ? (

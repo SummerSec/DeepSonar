@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { JSDOM } from "jsdom";
 import { act, Profiler } from "react";
-import { createRoot } from "react-dom/client";
 import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router-dom";
 import { api, type FindingDetail, type FindingSummary, type PageEnvelope, type ProjectFindingsSummary } from "./api";
 import { FindingDetailPanel } from "./FindingDetailPanel";
@@ -40,7 +39,7 @@ const summary: ProjectFindingsSummary = {
   verify_status: [{ key: "pending", count: 1 }], disposition: [{ key: "open", count: 1 }], canvases: [],
 };
 
-function setup() {
+async function setup() {
   const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1" });
   const globals = globalThis as unknown as Record<string, unknown>;
   const replacements: Record<string, unknown> = {
@@ -59,6 +58,8 @@ function setup() {
   };
   api.projectFindingsSummary = async () => summary;
   const container = dom.window.document.getElementById("root")!;
+  // 先安装 DOM，再让 React 检测输入事件支持。
+  const { createRoot } = await import("react-dom/client");
   const root = createRoot(container);
   let renders = 0;
   const onRender = () => {
@@ -81,7 +82,7 @@ function setup() {
 }
 
 test("finding drawer announces copy success and denial in the pre-mounted status region", async () => {
-  const env = setup();
+  const env = await setup();
   const originalFinding = api.finding;
   api.finding = () => deferred<FindingDetail>().promise;
   try {
@@ -106,7 +107,7 @@ test("finding drawer announces copy success and denial in the pre-mounted status
 });
 
 test("FindingsPage survives slow filter/page changes and ignores superseded responses", async () => {
-  const env = setup();
+  const env = await setup();
   const router = createMemoryRouter([{ path: "/projects/:projectId/findings", element: <FindingsPage scope="project" /> }], {
     initialEntries: ["/projects/project-a/findings?panel=risk"],
   });
@@ -149,7 +150,7 @@ test("FindingsPage survives slow filter/page changes and ignores superseded resp
 });
 
 test("risk dates keep other filters and reset the cursor even during a slow request", async () => {
-  const env = setup();
+  const env = await setup();
   const router = createMemoryRouter([{ path: "/projects/:projectId/findings", element: <FindingsPage scope="project" /> }], {
     initialEntries: ["/projects/project-a/findings?severity=high&cursor=two&q=query"],
   });
@@ -176,7 +177,7 @@ test("risk dates keep other filters and reset the cursor even during a slow requ
 });
 
 test("report generation filter ignores older replies and never invents an ungenerated task report", async () => {
-  const env = setup();
+  const env = await setup();
   const original = api.projectReports;
   const late = deferred<Awaited<ReturnType<typeof original>>>();
   api.projectReports = async (project_id, opts) => opts?.range ? {
@@ -206,7 +207,7 @@ test("report generation filter ignores older replies and never invents an ungene
 });
 
 test("useFindingsQuery keeps the pending rows identity stable across parent rerenders", async () => {
-  const env = setup();
+  const env = await setup();
   let latest: ReturnType<typeof useFindingsQuery> | undefined;
   function Probe({ severity }: { severity: string }) {
     latest = useFindingsQuery("project", "project-a", { project_id: "project-a", severity }, null);
@@ -232,7 +233,7 @@ test("useFindingsQuery keeps the pending rows identity stable across parent rere
 });
 
 test("task queries filter on the server, reset pages and ignore late responses after switching states", async () => {
-  const env = setup();
+  const env = await setup();
   let latest: ReturnType<typeof useFindingsQuery>;
   function Probe({ status, after = null, enabled = true, canvas = "task-a" }: {
     status?: string; after?: string | null; enabled?: boolean; canvas?: string;
@@ -282,7 +283,7 @@ test("task queries filter on the server, reset pages and ignore late responses a
 });
 
 test("copying a Finding location preserves all paths and reports clipboard denial", async () => {
-  const env = setup();
+  const env = await setup();
   const written: string[] = [];
   const location = "src/first.ts:18;\n  src/second.ts:24";
   try {
@@ -305,7 +306,7 @@ test("copying a Finding location preserves all paths and reports clipboard denia
 });
 
 test("manual confirmed_vuln stays available regardless of technical verify status", async () => {
-  const env = setup();
+  const env = await setup();
   const writes: string[] = [];
   try {
     for (const status of FINDING_VERIFY_OPTIONS) {
@@ -336,7 +337,7 @@ test("manual confirmed_vuln stays available regardless of technical verify statu
 });
 
 test("Finding detail keeps one candidate entry and its state across conditional sections and reloads", async () => {
-  const env = setup();
+  const env = await setup();
   const original = {
     finding: api.finding, findingSharedAssets: api.findingSharedAssets,
     findingCandidates: api.findingCandidates, setFindingDisposition: api.setFindingDisposition,
@@ -473,7 +474,7 @@ test("Finding detail keeps one candidate entry and its state across conditional 
 });
 
 test("FindingsPage resets INVALID_CURSOR to page 1 while preserving filters and ignores non-INVALID_CURSOR errors", async () => {
-  const env = setup();
+  const env = await setup();
   const router = createMemoryRouter([{ path: "/projects/:projectId/findings", element: <FindingsPage scope="project" /> }], {
     initialEntries: ["/projects/project-a/findings?panel=risk&severity=high&cursor=legacy-ms-cursor"],
   });
@@ -514,7 +515,7 @@ test("FindingsPage resets INVALID_CURSOR to page 1 while preserving filters and 
 });
 
 test("useFindingsQuery stops 5s polling on INVALID_CURSOR and ignores stale INVALID_CURSOR after filter switch", async () => {
-  const env = setup();
+  const env = await setup();
   const originalSetTimeout = globalThis.setTimeout;
   const scheduled: Array<number> = [];
   globalThis.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
@@ -615,7 +616,7 @@ test("FindingsPage defaults to 4 core columns, supports toggling source/location
       hasComposeCol: false,
     },
   ]) {
-    const env = setup();
+    const env = await setup();
     const originalProjects = api.projects;
     api.projects = async () => [];
     const router = createMemoryRouter(
@@ -697,7 +698,7 @@ test("FindingsPage defaults to 4 core columns, supports toggling source/location
     { name: "project empty state", scope: "project" as const, route: "/projects/:projectId/findings", entry: "/projects/project-a/findings", baseCols: 5 },
     { name: "global empty state", scope: "global" as const, route: "/findings", entry: "/findings", baseCols: 4 },
   ]) {
-    const env = setup();
+    const env = await setup();
     const originalProjects = api.projects;
     api.projects = async () => [];
     const router = createMemoryRouter(
@@ -724,7 +725,7 @@ test("FindingsPage defaults to 4 core columns, supports toggling source/location
 });
 
 test("#2011 secondary view tabs preserve canvas/date/q, clear conflicting filters, and keep compose enabled on below_threshold", async () => {
-  const env = setup();
+  const env = await setup();
   const router = createMemoryRouter(
     [{ path: "/projects/:projectId/findings", element: <FindingsPage scope="project" /> }],
     { initialEntries: ["/projects/project-a/findings?canvas=c1&q=sqli&severity=high&verify=confirmed&disposition=open&cursor=p2"] },
@@ -786,7 +787,7 @@ test("#2020 review: explicit filters crossing default active scope avoid fractio
 
   // 场景 1：显式 severity=medium，默认活跃 0 条，命中 3 条
   {
-    const env = setup();
+    const env = await setup();
     let currentSummary = makeSummary(3, 0);
     api.projectFindingsSummary = async () => currentSummary;
     const router = createMemoryRouter(
@@ -816,7 +817,7 @@ test("#2020 review: explicit filters crossing default active scope avoid fractio
 
   // 场景 2：显式 disposition=archived，默认活跃 0 条，命中 2 条
   {
-    const env = setup();
+    const env = await setup();
     api.projectFindingsSummary = async () => makeSummary(2, 0);
     const router = createMemoryRouter(
       [{ path: "/projects/:projectId/findings", element: <FindingsPage scope="project" /> }],
@@ -832,5 +833,66 @@ test("#2020 review: explicit filters crossing default active scope avoid fractio
       router.dispose();
       await env.cleanup();
     }
+  }
+});
+
+test("#2096 报告切换和清除时间都保留搜索词及报告类型", async () => {
+  const env = await setup();
+  const original = api.projectReports;
+  api.projectReports = async project_id => ({ project_id, tasks: [] });
+  const router = createMemoryRouter([{ path: "/projects/:projectId/reports", element: <ProjectReportsPage /> }], {
+    initialEntries: ["/projects/project-a/reports?report_kind=task_report"],
+  });
+  try {
+    await act(async () => env.root.render(<RouterProvider router={router} />));
+    const search = () => env.container.querySelector<HTMLInputElement>(".rpt-search input")!;
+    const input = search();
+    const win = input.ownerDocument.defaultView!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!.call(input, "回归");
+      input.dispatchEvent(new win.Event("input", { bubbles: true }));
+    });
+    const click = async (label: string) => {
+      const button = [...env.container.querySelectorAll("button")].find(b => b.textContent === label);
+      assert.ok(button, label);
+      await act(async () => { button.click(); });
+    };
+    assert.equal(search().value, "回归");
+    await click("今天");
+    assert.equal(search().value, "回归");
+    assert.match(router.state.location.search, /report_date=/);
+    await click("清除时间筛选");
+    assert.equal(search().value, "回归");
+    assert.equal(router.state.location.search, "?report_kind=task_report");
+  } finally {
+    api.projectReports = original;
+    router.dispose();
+    await env.cleanup();
+  }
+});
+
+for (const scope of ["project", "global"] as const) test(`#2096 ${scope} 发现页清除时间保留搜索词和严重度`, async () => {
+  const env = await setup();
+  const projects = api.projects;
+  api.projects = async () => [];
+  const path = scope === "project" ? "/projects/:projectId/findings" : "/findings";
+  const router = createMemoryRouter([{ path, element: <FindingsPage scope={scope} /> }], {
+    initialEntries: [path.replace(":projectId", "project-a") + "?severity=high&q=abc&risk_date=2026-01-01..2026-01-07"],
+  });
+  try {
+    await act(async () => env.root.render(<RouterProvider router={router} />));
+    assert.ok(env.requests[0].options?.time_from);
+    await act(async () => env.requests[0].pending.resolve({ ...page("empty"), items: [] }));
+    const buttons = [...env.container.querySelectorAll("button")].filter(b => b.textContent === "清除时间筛选");
+    assert.equal(buttons.length, 2);
+    await act(async () => { buttons[scope === "project" ? 0 : 1]!.click(); });
+    assert.equal(router.state.location.search, "?severity=high&q=abc");
+    assert.equal(env.requests.at(-1)?.options?.time_from, undefined);
+    assert.equal(env.requests.at(-1)?.options?.q, "abc");
+    assert.equal(env.requests.at(-1)?.options?.severity, "high");
+  } finally {
+    api.projects = projects;
+    router.dispose();
+    await env.cleanup();
   }
 });

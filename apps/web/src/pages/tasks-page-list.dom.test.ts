@@ -1506,3 +1506,20 @@ test("#2127 未收尾筛选命中阻断诊断与失败未收尾任务，排除�
     env.cleanup();
   }
 });
+
+test("#2096 时间空态清除日期后仍查询已归档任务", async () => {
+  const env = await mountTasksPage({ initialPath: "/projects/A/tasks?task_date=2026-12-14..2026-12-20" });
+  try {
+    await act(async () => env.request().resolve([]));
+    await env.select("已归档");
+    assert.ok(env.requests.at(-1)?.range?.time_from);
+    await act(async () => env.request().resolve([]));
+    await env.clickButton("清除时间筛选");
+    assert.equal(env.requests.at(-1)?.range, undefined);
+    assert.equal(env.requests.at(-1)?.status, "archived");
+    await act(async () => env.request().resolve([]));
+    assert.match(env.text(), /暂无已归档任务/);
+  } finally {
+    env.cleanup();
+  }
+});

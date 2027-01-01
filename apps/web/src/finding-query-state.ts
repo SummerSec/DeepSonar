@@ -36,7 +36,7 @@ export function findingQueryFilters(params: URLSearchParams, scope: "project" | 
   const view = readFindingView(params);
   const attentionScope = viewToAttentionScope(view);
   return {
-    ...(scope === "project" ? timeQuery(readDates(params.get("risk_date"))) : undefined),
+    ...timeQuery(readDates(params.get("risk_date"))),
     project_id: scope === "project" ? projectId : csv("project"),
     severity: csv("severity"),
     profile: csv("profile"),
