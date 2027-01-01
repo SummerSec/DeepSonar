@@ -17,6 +17,7 @@ import {
 } from "../components/interactions/ActionPrimitives";
 import {
   EMPTY_HUMAN_FORM_DRAFT,
+  ordinaryDraftBody,
   InlineOpenUIHumanFormSwitch,
   useInlineOpenUIHumanForm,
 } from "../components/openui-human/InlineOpenUIHumanFormSlot";
@@ -642,7 +643,8 @@ export function TaskGroupChat({
                   onRetry={requestGuard.bound.retry}
                   onConfirmChanged={requestGuard.confirmChanged}
                   onConfirmEnded={() => {
-                    preserveFormBody();
+                    const next = ordinaryDraftBody(mention.body, openuiForm.formDraft.formattedBody);
+                    if (next !== mention.body) setDraft(mention.mentionToken ? `${mention.mentionToken} ${next}` : next);
                     requestGuard.confirmEnded();
                     openuiForm.resetForm();
                   }}

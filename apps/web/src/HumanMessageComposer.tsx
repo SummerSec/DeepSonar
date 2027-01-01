@@ -7,6 +7,7 @@ import {
   OpenUIHumanFormRenderer,
   type HumanFormDraftState,
 } from "./components/openui-human/OpenUIHumanFormRenderer";
+import { EMPTY_HUMAN_FORM_DRAFT, ordinaryDraftBody } from "./components/openui-human/InlineOpenUIHumanFormSlot";
 import { HumanRequestDetails } from "./HumanRequestDetails";
 import { useHumanMessageRequest } from "./use-human-message-request";
 import {
@@ -133,8 +134,8 @@ export function HumanMessageComposer({
   const showCurrentRequest = activeWaiting;
   const confirmOrdinary = () => {
     if (!targetKind || activeWaiting || !activeReplyPurpose || busy) return;
-    if (!body.trim() && formDraft.formattedBody) setBody(formDraft.formattedBody);
-    setFormDraft({ formattedBody: "", missingRequired: [], hasInput: false });
+    setBody(ordinaryDraftBody(body, formDraft.formattedBody));
+    setFormDraft(EMPTY_HUMAN_FORM_DRAFT);
     setFormValues({});
     setShowFormValidation(false);
     setError("");

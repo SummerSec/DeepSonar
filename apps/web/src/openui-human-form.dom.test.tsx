@@ -249,7 +249,22 @@ test("HumanMessageComposer syncs OpenUI form draft and keeps version guards", as
   const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
   assert.ok(textarea);
   assert.match(textarea.value, /只读确认连通性（readonly_check）/);
-  void dom;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "额外说明");
+    textarea.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  await act(async () => {
+    root.render(createElement(HumanMessageComposer, {
+      canvasId: "canvas-1", projectId: "proj-1", selectedNode: { ...jobNode, status: "running" },
+      jobs: [{ id: "job-1", type: "verify", status: "running" }],
+      onClose: () => undefined, onSent: () => undefined,
+    }));
+  });
+  const repurpose = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("确认改作普通消息"));
+  assert.ok(repurpose);
+  await act(async () => { repurpose.click(); });
+  assert.match(container.querySelector("textarea")!.value, /^额外说明\n\n【结构化人工回复】/);
+  assert.match(container.querySelector("textarea")!.value, /只读确认连通性/);
 });
 
 test("HumanMessageComposer disables submit and avoids stale body when optional OpenUI form is cleared", async (t) => {
@@ -726,8 +741,8 @@ test("TaskGroupChat 群聊 @ 回复此请求支持 OpenUI 表单、保留 @menti
   assert.ok(container.querySelector("textarea"));
 });
 
-for (const ended of [false, true]) test(ended
-  ? "#2089 群聊请求结束改作普通消息时保留结构化表单和原提及"
+for (const ended of ["", "仅表单", "表单与文字", "已同步"] as const) test(ended
+  ? `#2089 群聊请求结束改作普通消息时保留结构化表单和原提及（${ended}）`
   : "TaskGroupChat 仅填写结构化表单时遇到请求版本变更会触发 GroupDraftRequestGuard 并保留表单值", async (t) => {
   const { root, container } = await renderRichDom(t);
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
@@ -833,6 +848,19 @@ for (const ended of [false, true]) test(ended
   }
 
   if (ended) {
+    if (ended !== "仅表单") {
+      const textTab = [...container.querySelectorAll("button")].find(b => b.textContent?.trim() === "自由文本");
+      assert.ok(textTab);
+      await act(async () => { textTab.click(); });
+      if (ended === "表单与文字") {
+        const input = container.querySelector("textarea")!;
+        const win = input.ownerDocument.defaultView!;
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, "value")!.set!.call(input, "@explore-1 补充说明");
+          input.dispatchEvent(new win.Event("input", { bubbles: true }));
+        });
+      }
+    }
     await act(async () => {
       root.render(createElement(TaskGroupChat, {
         canvasId: "canvas-1",
@@ -849,7 +877,8 @@ for (const ended of [false, true]) test(ended
     await act(async () => { confirm.click(); });
     assert.equal(sent.length, 0);
     const draft = container.querySelector("textarea")?.value ?? "";
-    assert.match(draft, /^@explore-1 【结构化人工回复】/);
+    assert.ok(draft.startsWith(ended === "表单与文字" ? "@explore-1 补充说明\n\n【结构化人工回复】" : "@explore-1 【结构化人工回复】"));
+    assert.equal(draft.split("【结构化人工回复】").length, 2);
     assert.match(draft, /选择下一步动作：只读确认连通性/);
     const send = [...container.querySelectorAll("button")].find(b => b.textContent?.trim() === "发送");
     assert.ok(send && !send.disabled);
