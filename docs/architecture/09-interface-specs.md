@@ -9,6 +9,7 @@
 
 Management API 面向用户、Web 与受信任自动化，覆盖项目/任务、Canvas、Job 控制、Finding/报告、设置、镜像、凭据、设备、Worker、导入导出、平台 claim、只读平台版本发现与审计等入口：
 
+- **请求格式校验（#2079）**：设置与就绪检查、角色基线确认与重置、镜像通道与拉取对账、平台领取暂停与恢复、流量策略与删除的格式错误，统一通过[校验错误映射](../../apps/scheduler/src/http-validation-error.ts)返回 `400 invalid_payload`。`issues` 每项只含点分隔的 `path` 和 `code`，不返回原始报错、正则或枚举。内部流量采集的接入与批量上报在认证通过后沿用此格式。缺少角色基线摘要或重置版本时仍返回 `EXPECTED_BUILTIN_SHA256_REQUIRED` 或 `EXPECTED_VERSION_REQUIRED`，版本冲突仍返回 `409`。
 - **启动期访问（#1892）**：普通重启完成数据库、运行身份和认证初始化后，按[路由清单](../../apps/scheduler/src/platform-maintenance.ts)放行会话登录、退出、改密、健康与历史查询，继续执行原鉴权和项目检查。其余操作暂返 `503 RUNTIME_WARMING_UP`。公开 `GET /health` 仅给出启动概况。具备 `tasks:read` 的控制台用户轮询 `GET /health/startup`，仅无项目限制且拥有 `images:read` 的主体能看到镜像名称、版本与失败分类。维护、数据库不可用或身份失配时仍仅允许维护健康探针，其他请求返回 `503 PLATFORM_MAINTENANCE`。
 - **全平台指标（#2061）**：`GET /metrics` 返回 Prometheus 文本（`text/plain; version=0.0.4`）。启用认证时，抓取端必须用 `Authorization: Bearer` 发送未绑定项目的 `admin` 凭据。缺少或无效的凭据返回 `401`；缺少 `admin` 返回 `403`；绑定项目的 `admin` 返回 `403 PROJECT_SCOPE_FORBIDDEN`。本地关闭认证时，无 Token 的请求沿用内部管理员身份；显式提供的有效 Token 仍受权限和项目限制。存活探针继续使用 `/health`。
 - **认证与脱敏边界**：管理 API token 以 hash/prefix 存储，明文只在创建或轮换时返回，token scope 与路径 project scope 同时校验。管理认证入口仅对健康检查、schema、bootstrap、Worker 注册与 WS ticket 保留明确例外；`/gateway` 与 `/control/v1/jobs` 使用独立 Job-scoped 凭据。认证失败与授权拒绝均写审计，但不记录 token、Provider 原文或内部堆栈；旧配置不通过兼容转换继续运行，不能借另一认证面绕过契约。

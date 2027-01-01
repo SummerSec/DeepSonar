@@ -6,6 +6,7 @@ import { config, managesHostDockerRuntime } from "../../config.js";
 import { isProjectScopedActor, PROJECT_SCOPE_FORBIDDEN } from "../../project-scope.js";
 import { projectCredentialMetadata } from "../../credentials.js";
 import { sql } from "../../db.js";
+import { sendValidationError } from "../../http-validation-error.js";
 import { createSqlJobLifecycleApplication } from "../job-lifecycle/index.js";
 import { runner } from "../../runtime.js";
 import { warnSwallowedError } from "../../safe-error-log.js";
@@ -216,13 +217,7 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
     );
     if (denied) return denied;
     const parsed = RuntimeImageRegistryChannelBody.safeParse(req.body);
-    if (!parsed.success) {
-      return reply.code(400).send({
-        error: "invalid runtime registry channel",
-        error_code: "RUNTIME_REGISTRY_CHANNEL_INVALID",
-        details: parsed.error.issues,
-      });
-    }
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
     try {
       const proposedChannel = parsed.data.channel as RuntimeImageRegistryChannel;
       const currentChannel = await readRuntimeRegistryChannel(sql);
@@ -367,9 +362,7 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
       });
       return reply.code(202).send({ task: toRuntimeImagePullStatusView(task) });
     } catch (error) {
-      if (error instanceof z.ZodError) {
-        return reply.code(400).send({ error: error.issues[0]?.message ?? "无效的拉取请求" });
-      }
+      if (error instanceof z.ZodError) return sendValidationError(reply, error);
       if (error instanceof RuntimeImageRetiredError) return denyRetiredRuntimeImage(reply, error.imageKey);
       const message = sanitizeRuntimeImageError(error) || "启动镜像拉取失败";
       if (error instanceof RuntimeImageChannelUnavailableError) {
@@ -419,9 +412,7 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
       });
       return reply.code(body.repair && result.repair_task ? 202 : 200).send(result);
     } catch (error) {
-      if (error instanceof z.ZodError) {
-        return reply.code(400).send({ error: error.issues[0]?.message ?? "无效的对账请求" });
-      }
+      if (error instanceof z.ZodError) return sendValidationError(reply, error);
       return reply.code(503).send({
         error: sanitizeRuntimeImageError(error) || "runtime image reconcile failed",
       });

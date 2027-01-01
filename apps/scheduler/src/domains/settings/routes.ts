@@ -1,6 +1,6 @@
 import { SettingsPatchBody, GlobalSettingsPatchBody } from "../../settings-validation.js";
 export { parseConcurrencyRulesPatch } from "../../settings-validation.js";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import { FindingProtocolConfig } from "@deepsonar/shared-types";
 import { z } from "zod";
 import { audit } from "../../audit.js";
@@ -18,6 +18,7 @@ import {
   resolveGlobalTrafficAuditRetentionDays,
 } from "../traffic-audit/contract.js";
 import { sql } from "../../db.js";
+import { sendValidationError } from "../../http-validation-error.js";
 import { lockCredentialProjectReferences } from "../../credential-project-references.js";
 import { loadReadiness, type ReadinessMaterialSource } from "../../readiness.js";
 import { resolveFindingProtocol } from "../../finding-protocol.js";
@@ -194,12 +195,9 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
   });
 
   app.patch("/global-settings", async (req, reply) => {
-    let body: z.infer<typeof GlobalSettingsPatchBody>;
-    try {
-      body = GlobalSettingsPatchBody.parse(req.body);
-    } catch (error) {
-      return reply.code(400).send({ error: "invalid global settings rules", details: error instanceof z.ZodError ? error.issues : undefined });
-    }
+    const parsed = GlobalSettingsPatchBody.safeParse(req.body);
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
+    const body = parsed.data;
     const [g] = await sql`SELECT rules_json FROM global_settings WHERE id = 'global'`;
     const current = ((g?.rules_json ?? {}) ?? {}) as Record<string, unknown>;
     const merged = body.rules ? mergeGlobalRulesPatch(current, body.rules) : { ...current };
@@ -254,22 +252,10 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
   // The projection reads only Scheduler-owned rows. Query values are a small
   // enum/boolean overlay for the task form; secrets, env names and OCI refs
   // are never accepted or returned here.
-  function parseReadinessQuery(req: { query?: unknown }, reply: { code: (status: number) => { send: (body: unknown) => unknown } }): z.infer<typeof ReadinessQuery> | null {
+  async function readinessResponse(req: { query?: unknown }, reply: FastifyReply, projectId?: string) {
     const parsed = ReadinessQuery.safeParse(req.query ?? {});
-    if (!parsed.success) {
-      reply.code(400).send({ error: "invalid readiness query", details: parsed.error.issues });
-      return null;
-    }
-    return parsed.data;
-  }
-
-  async function readinessResponse(
-    req: { query?: unknown },
-    reply: { code: (status: number) => { send: (body: unknown) => unknown } },
-    projectId?: string,
-  ) {
-    const query = parseReadinessQuery(req, reply);
-    if (!query) return;
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
+    const query = parsed.data;
     if (projectId && !z.string().uuid().safeParse(projectId).success) {
       return reply.code(400).send({ error: "invalid project id" });
     }
@@ -330,7 +316,6 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
 
   app.patch("/projects/:id/settings", async (req, reply) => {
     const { id } = req.params as { id: string };
-    let body: z.infer<typeof SettingsPatchBody>;
     // #674: 拒绝遗留镜像策略字段（若客户端仍发送）——在 DB/校验之前返回，便于无库冒烟。
     if (
       req.body
@@ -343,11 +328,9 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
         code: "project_image_policy_removed",
       });
     }
-    try {
-      body = SettingsPatchBody.parse(req.body);
-    } catch (error) {
-      return reply.code(400).send({ error: "invalid project settings rules", details: error instanceof z.ZodError ? error.issues : undefined });
-    }
+    const parsed = SettingsPatchBody.safeParse(req.body);
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
+    const body = parsed.data;
     let result;
     try {
       result = await sql.begin(async (txRaw) => {

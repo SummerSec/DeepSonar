@@ -71,7 +71,7 @@ test("运行时护栏 PATCH 拒绝非法值，项目不能写 provisionTimeoutSe
     payload: { rules: { provisionTimeoutSec: 400 } },
   });
   assert.equal(projectProvision.statusCode, 400);
-  assert.match(projectProvision.json<{ error: string }>().error, /invalid project settings rules/);
+  assert.equal(projectProvision.json().error_code, "invalid_payload");
 
   const noProgress = await app.inject({
     method: "PATCH",
@@ -113,7 +113,7 @@ test("全局规则 PATCH 拒绝把 finding_protocol 写进 rules", async () => {
     payload: { rules: { finding_protocol: { mode: "hybrid" } } },
   });
   assert.equal(nested.statusCode, 400);
-  assert.match(nested.json<{ error: string }>().error, /invalid global settings rules/);
+  assert.equal(nested.json().error_code, "invalid_payload");
 
   const leftoverMode = await app.inject({
     method: "PATCH",
@@ -134,7 +134,7 @@ test("全局规则 PATCH 拒绝已删除的验证别名", async () => {
     payload: { rules: { autoVerifySeverities: ["info"], minVerifySeverity: "high" } },
   });
   assert.equal(leftover.statusCode, 400);
-  assert.match(leftover.json<{ error: string }>().error, /invalid global settings rules/);
+  assert.equal(leftover.json().error_code, "invalid_payload");
   await app.close();
 });
 
@@ -154,7 +154,7 @@ test("全局三项并发拒绝零、小数和越界值并指出字段", async ()
       for (const value of [0, -1, 1.5, 1001, "3"]) {
         const response = await app.inject({ method: "PATCH", url: "/global-settings", payload: { rules: { [key]: value } } });
         assert.equal(response.statusCode, 400, response.body);
-        assert.ok(response.json().details.some((issue: { path: string[] }) => issue.path.includes(key)), response.body);
+        assert.deepEqual(response.json().issues, [{ path: `rules.${key}`, code: "custom" }], response.body);
       }
     }
   } finally { await app.close(); }

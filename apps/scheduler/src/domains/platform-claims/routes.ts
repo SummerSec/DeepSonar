@@ -1,11 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { z } from "zod";
 import { audit } from "../../audit.js";
 import { sql } from "../../db.js";
+import { sendValidationError } from "../../http-validation-error.js";
 import { notifyAllActiveAutopilotProjects } from "../project-goal-autopilot/store.js";
 import {
   PLATFORM_CLAIMS_ALREADY_PAUSED,
-  PLATFORM_CLAIMS_INVALID_BODY,
   PLATFORM_CLAIMS_PAUSE_REASON_MISMATCH,
   PLATFORM_CLAIMS_PROJECT_TOKEN_FORBIDDEN,
   PLATFORM_CLAIMS_STATE_MISSING,
@@ -29,14 +28,6 @@ async function currentStatus(db: Db) {
     loadPlatformClaimsWorkload(db),
   ]);
   return projectPlatformClaimsStatus(control, workload);
-}
-
-function invalidBody(reply: FastifyReply, error: unknown) {
-  return reply.code(400).send({
-    error: error instanceof z.ZodError ? (error.issues[0]?.message ?? "invalid body") : "invalid body",
-    error_code: PLATFORM_CLAIMS_INVALID_BODY,
-    details: error instanceof z.ZodError ? error.issues : undefined,
-  });
 }
 
 /** Platform-wide pause is never delegated to a project-scoped token, whatever its scopes. */
@@ -72,12 +63,9 @@ export function registerPlatformClaimsRoutes(app: FastifyInstance, db: Db = sql)
 
   app.post("/platform/claims/pause", async (req, reply) => {
     if (isProjectScopedActor(req)) return projectScopedForbidden(reply);
-    let body: z.infer<typeof PlatformClaimsPauseBody>;
-    try {
-      body = PlatformClaimsPauseBody.parse(req.body ?? {});
-    } catch (error) {
-      return invalidBody(reply, error);
-    }
+    const parsed = PlatformClaimsPauseBody.safeParse(req.body ?? {});
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
+    const body = parsed.data;
     const result = await pausePlatformClaims(db, {
       reason: body.reason,
       note: body.note ?? null,
@@ -106,12 +94,9 @@ export function registerPlatformClaimsRoutes(app: FastifyInstance, db: Db = sql)
 
   app.post("/platform/claims/resume", async (req, reply) => {
     if (isProjectScopedActor(req)) return projectScopedForbidden(reply);
-    let body: z.infer<typeof PlatformClaimsResumeBody>;
-    try {
-      body = PlatformClaimsResumeBody.parse(req.body ?? {});
-    } catch (error) {
-      return invalidBody(reply, error);
-    }
+    const parsed = PlatformClaimsResumeBody.safeParse(req.body ?? {});
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
+    const body = parsed.data;
     const result = await resumePlatformClaims(db, { reason: body.reason });
     if (result.kind === "missing") return stateMissing(reply);
     if (result.decision.kind === "mismatch") {

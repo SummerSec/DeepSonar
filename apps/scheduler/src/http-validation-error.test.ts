@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import Fastify from "fastify";
 import websocket from "@fastify/websocket";
 import { z } from "zod";
+import { issueTrafficAuditIngestToken, revokeTrafficAuditIngestToken } from "./domains/traffic-audit/ingest-auth.js";
 import { INVALID_PAYLOAD, isPostgresParameterError, validationHttpError } from "./http-validation-error.js";
 import { QueryParameterError } from "./pagination.js";
 import { registerRoutes } from "./routes.js";
@@ -59,6 +62,60 @@ test("ZodError maps to 400 invalid_payload without regex or enum leaks", () => {
   const issues = mapped.body.issues as Array<{ path: string; code: string }>;
   assert.deepEqual(new Set(issues.map((issue) => issue.path)), new Set(["name", "project_id", "mode"]));
   assert.ok(issues.every((issue) => issue.code && !("message" in issue) && !("expected" in issue)));
+});
+
+test("#2079 管理与审计路由不得直接返回原始校验问题", () => {
+  const domains = join(import.meta.dirname, "domains");
+  const violations: string[] = [];
+  for (const file of readdirSync(domains, { recursive: true, encoding: "utf8" })) {
+    // Control API 把原始问题交给 RepairFeedback 转换，不是管理接口的响应体。
+    if (!file.endsWith(".ts") || file.endsWith(".test.ts") || /^platform-api[/\\]/u.test(file)) continue;
+    const source = readFileSync(join(domains, file), "utf8");
+    if (/(?:\b(?:details|issues)["']?\s*:|\.send\s*\()[^,;{}]*?\.issues\b(?!\s*[.\[])/u.test(source)) violations.push(file);
+  }
+  assert.deepEqual(violations, []);
+});
+
+test("#2079 管理与审计接口只返回校验字段路径和错误码", async (t) => {
+  const app = Fastify({ logger: false });
+  t.after(() => app.close());
+  await app.register(websocket);
+  registerRoutes(app);
+  const id = FIXTURE_UUID;
+  const { token } = issueTrafficAuditIngestToken({
+    projectId: id, canvasId: "canvas-validation", jobId: id, attemptId: id, agentInstanceId: "audit:validation", agentRole: "audit",
+  });
+  t.after(() => { revokeTrafficAuditIngestToken(id); });
+  const internal = `/internal/traffic-audit/v1/attempts/${id}`;
+  const cases: Array<["GET" | "PATCH" | "POST" | "DELETE", string, Record<string, unknown> | undefined, string, string]> = [
+    ["PATCH", "/global-settings", { rules: { maxGlobalJobs: 0 } }, "rules.maxGlobalJobs", "custom"],
+    ["GET", "/readiness?allow_egress=bad", undefined, "allow_egress", "invalid_value"],
+    ["GET", `/projects/${id}/readiness?material_source=bad`, undefined, "material_source", "invalid_value"],
+    ["PATCH", `/projects/${id}/settings`, { rules: { maxConcurrentJobs: -1 } }, "rules.maxConcurrentJobs", "custom"],
+    ["POST", `/role-configs/${id}/acknowledge-builtin`, { expected_builtin_sha256: "bad" }, "expected_builtin_sha256", "invalid_format"],
+    ["POST", `/role-configs/${id}/reset-instructions`, { expected_version: 0 }, "expected_version", "too_small"],
+    ["PATCH", "/runtime-images/registry/channel", { channel: "bad" }, "channel", "invalid_value"],
+    ["POST", "/runtime-images/registry/pull", { image_keys: ["!"] }, "image_keys.0", "invalid_format"],
+    ["POST", "/runtime-images/registry/reconcile", { repair: 1 }, "repair", "invalid_type"],
+    ["POST", "/platform/claims/pause", { reason: "bad" }, "reason", "invalid_value"],
+    ["POST", "/platform/claims/resume", { reason: "bad" }, "reason", "invalid_value"],
+    ["PATCH", `/projects/${id}/traffic-audit-policy`, { retention_days: 0 }, "retention_days", "too_small"],
+    ["DELETE", `/traffic-audit/${id}`, { reason: " " }, "reason", "too_small"],
+    ["POST", `${internal}/attach`, { capture_mode: "bad" }, "capture_mode", "invalid_value"],
+    ["POST", `${internal}/ingest`, { session_status: "bad" }, "session_status", "invalid_value"],
+  ];
+  for (const [method, url, payload, path, code] of cases) {
+    await t.test(`${method} ${url}`, async () => {
+      const response = await app.inject({
+        method, url, payload,
+        headers: url.startsWith(internal) ? { authorization: `Bearer ${token}` } : {},
+      });
+      assert.equal(response.statusCode, 400, response.body);
+      assert.deepEqual(response.json(), {
+        error: "invalid request", error_code: "invalid_payload", issues: [{ path, code }],
+      });
+    });
+  }
 });
 
 test("non-validation errors are left unmapped", () => {

@@ -1,3 +1,4 @@
+import type { FastifyReply } from "fastify";
 import { z } from "zod";
 import { QueryParameterError } from "./pagination.js";
 
@@ -77,6 +78,12 @@ export function validationHttpError(
     };
   }
   return null;
+}
+
+export function sendValidationError(reply: FastifyReply, error: z.ZodError) {
+  const mapped = validationHttpError(error);
+  if (!mapped) throw error;
+  return reply.code(mapped.statusCode).send(mapped.body);
 }
 
 function sanitizeZodIssues(error: z.ZodError): ValidationIssue[] {
