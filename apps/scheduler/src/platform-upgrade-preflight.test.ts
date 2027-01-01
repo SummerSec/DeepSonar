@@ -533,6 +533,7 @@ test("preflight accepts all canonical global/project rules and stored project co
     knowledge_retirement_idle_days: 365,
     knowledge_retirement_grace_days: 30,
     traffic_audit_retention_days: 30,
+    verification_escalation: { v: 1, policy_gap_promote_threshold: 5 },
   };
   const validProjectRules: Record<string, unknown> = {
     minVerifySeverity: "medium",

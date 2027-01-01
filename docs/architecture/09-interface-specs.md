@@ -216,6 +216,28 @@ FR-CRED-003 / NFR-OBS-001 复用 `GET /dashboard/usage` 的项目权限、画布
 - **完整性标识**：按记录显式标记截断（获 `findings:read` 授权时的发现上限、以及画布/等待人工/消息/决策说明上限或运行时上下文截断）、遗漏（缺失摘要/请求输入/未上报/未知/缺少账本行）、陈旧（状态指纹或目标修订陈旧、状态变更）及获取或执行失败。按项目和北京时间日历日提供历史聚合视图。
 - **权限矩阵与内容脱敏**：响应不包含 `goal_text`、`dispatched_prompt`、消息正文、画布标题、Finding 标题或任何凭据。响应以 `integrity_scope`（`all_sections` / `visible_sections_only`）显式标明聚合截断与完整性计数的统计范围，仅由 `findings:read` 决定，不泄露受限分段状态。仅 `projects:read` 时返回聚合 `totals`/`series`/`projects`（不含发现截断计数），`run_details_visible=false` 且 `runs` 为空；另有 `tasks:read` 时返回单次运行元数据与非发现分段字节；另有 `findings:read` 时才返回 `findings_summary`/`recent_confirmed_findings` 分段（含字节与计数）及 `summary_findings_truncated` 标记与聚合截断计数。
 
+### 人工投递与验证升级（#2098）
+
+Verify 通过 `mark_job_done` 提交 `verdict=needs_human` 时必须同时给出 `category=risk_acceptance` 和一条非空、最多 500 字符的 `single_decision`。无明确取舍或非风险分类的请求被拒绝，当前会话按反馈修正。技术性证据缺口使用 `rework`。预算耗尽和未知失败原因收口为未得出结论。未知原因计入 `deepsonar_verify_policy_gap_total`。
+
+人工消息列表给出 `delivery_blocked_reason`。未找到活动执行、运行端未就绪和等待恢复分别计为 `no_active_attempt`、`runtime_unavailable` 和 `resume_pending`。投递成功清除原因。Reaper 每轮最多回收 200 条超过十分钟且从未开始投递的本地消息，记为 `failed` 和 `planned_timeout`，同时更新节点并告警。按原因累加 `deepsonar_human_delivery_blocked_total`，不重发已开始的投递，不改变任务终态。
+
+#### 证据绑定的元数据更正
+
+Scheduler 在评估、补证或关闭验证轮次时，按当前 Finding 的归属项目与画布读取已成功的独立复核和测试事实。两种来源须来自不同作业，排除原始作业，要求非空预期与实际结果、测试步骤、相同修订及一致结论。拒绝来源不符、不可读、冲突、超出核对上限或与已冻结修订不一致的材料。更正仅写入 `findings.raw_json.verification_metadata`，详情接口可读，不能用来跳过原有确认门禁。
+
+- `fields.subject_revision` 取一致的证据版本，`scope` 包含画布、来源作业与该作业冻结的资产版本 ID。范围仅描述来源，不表示全部资产均已验证。`anchors` 各绑定一条复核和测试事实，按创建时间、ID 选取。最多核对 100 条成功来源事实和 100 个资产版本。
+- `POST /findings/:id/verification-metadata` 要求同项目的 `findings:read` 和 `findings:write`。更正传 `action=correct`、当前 `expected_change_id`（首次为 null）和完整 `fields`，平台重新计算并逐项比对。额外字段返回 400，过期、证据不一致或重复撤销返回 409。
+- 撤销传 `action=revert` 和当前可撤销的 `expected_change_id`。核对原审计与当前值一致后恢复上一份字段，替换变更编号并暂停自动更正，直到操作者再次提交通过核验的更正。审计动作 `finding.verification_metadata.correct`、`finding.verification_metadata.revert` 与修改同事务，保留操作者、依据、前后值。只读原始证据、冻结修订和历史轮次，严重度、技术判定与人工处置不参与更正。
+
+#### 验证升级统计
+
+`PATCH /global-settings` 的 `rules.verification_escalation` 接受 `{"v":1,"policy_gap_promote_threshold":5}`，版本可省略，阈值为 1 到 1000 的整数，未配置默认 5。项目不能覆盖。按项目与类别在 UTC 自然日内独立计数，跨画布串行判定，变更阈值对下一次判定生效，不重置当日计数。
+
+以 `finding.verification_escalation` 审计为准。自动升级按轮次和类别去重，无轮次时按 Finding 和类别去重。风险取舍、能力不足、缺少外部输入、补证无进展分开记录。未知原因直接记为策略缺口。达到阈值的当次及之后，同类新增请求收口为 `inconclusive`，不再建人工阻塞节点，不改以前的人工节点、人工操作或业务处置。已有轮次的 `requirements_json` 保留类别与升级结果。
+
+`GET /projects/:id/findings/summary?include_verification_escalations=true` 附加 `verification_escalations`，给出整个项目的当日分类实例数、缺口数、最近五个样本 Finding ID。该部分不跟随列表筛选，不返回原始错误或人工问题。进程指标 `deepsonar_verify_policy_gap_by_category_total` 只使用固定类别。没有新增任务队列。
+
 ### 人工等待恢复、效果结清与运维接口
 
 #### 历史 failed 新 Job 与预算归属

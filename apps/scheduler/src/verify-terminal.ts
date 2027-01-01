@@ -68,7 +68,7 @@ export function isVerifySettleTerminal(status: string): status is VerifySettleTe
 
 /**
  * Map a durable verify reason / round error to the Scheduler-owned terminal.
- * Unknown or capability-boundary reasons stay needs_human.
+ * Unknown reasons settle as inconclusive. Human candidates still pass the project escalation threshold.
  */
 export function classifyVerifyTerminalReason(reason: string | null | undefined): VerifySettleTerminal {
   const value = String(reason ?? "").trim();

@@ -9,6 +9,11 @@ if (!testDatabaseUrl) {
     skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
   }, () => {});
 } else {
+  // The first retry helper imports metrics and can initialize the scheduler configuration.
+  // Bind the isolated test database before any scheduler import.
+  process.env.DATABASE_URL = testDatabaseUrl;
+  process.env.AGENT_MODE = "fake";
+
   /**
    * #945: 真实交叉更新必须由有界重试收敛，而不是把冲突抛给 Job 执行路径。
    *
@@ -58,8 +63,6 @@ if (!testDatabaseUrl) {
   });
 
   test("#945 Verify terminal recovery rolls back a late SQL conflict and closes exactly once", async () => {
-    process.env.DATABASE_URL = testDatabaseUrl;
-    process.env.AGENT_MODE = "fake";
     const { sql, migrate } = await import("./db.js");
     const { recoverVerifyJobTerminal } = await import("./core.js");
     await migrate();
@@ -84,13 +87,22 @@ if (!testDatabaseUrl) {
           RAISE EXCEPTION 'injected terminal serialization conflict' USING ERRCODE = '40001';
         END IF; RETURN NEW; END $$`);
       await sql.unsafe(`CREATE TRIGGER ${trigger} BEFORE UPDATE ON finding_verification_rounds FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
+      const { renderMetrics } = await import("./metrics.js");
+      const gaps = async () => Number((await renderMetrics()).match(/^deepsonar_verify_policy_gap_total (\d+)/m)?.[1] ?? 0);
+      const initialGaps = await gaps();
       await recoverVerifyJobTerminal(verifyId, "failed", "terminal fixture failure");
       assert.equal(Number((await sql.unsafe(`SELECT last_value FROM ${sequence}`))[0].last_value), 2);
       const before = [...await sql`SELECT * FROM finding_verification_rounds WHERE verify_job_id=${verifyId}`];
       assert.equal(before.length, 1);
       assert.equal(before[0].status, "failed");
+      assert.equal(before[0].requirements_json.escalation_category, "policy_gap");
+      assert.equal(before[0].requirements_json.escalation_outcome, "policy_gap");
       assert.ok(before[0].finished_at);
       await recoverVerifyJobTerminal(verifyId, "failed", "duplicate terminal callback");
+      assert.equal(await gaps(), initialGaps + 1, "rolled-back attempts and repeated callbacks do not increment policy gaps");
+      const [audit] = await sql`SELECT count(*)::int AS n FROM audit_logs WHERE project_id=${projectId}
+        AND resource_id=${findingId} AND action='finding.verification_escalation'`;
+      assert.equal(audit.n, 1);
       assert.deepEqual([...await sql`SELECT * FROM finding_verification_rounds WHERE verify_job_id=${verifyId}`], before);
       assert.equal((await sql`SELECT count(*)::int AS n FROM job_attempts WHERE job_id=${verifyId}`)[0].n, 0);
       assert.equal((await sql`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${verifyId}`)[0].n, 0);
@@ -110,8 +122,6 @@ if (!testDatabaseUrl) {
   });
 
   test("#1951 concurrent forwardCanvasEvent and progress canvas_nodes updates produce no 40P01", async () => {
-    process.env.DATABASE_URL = testDatabaseUrl;
-    process.env.AGENT_MODE = "fake";
     const { sql, migrate } = await import("./db.js");
     const { forwardCanvasEvent, subscribeCanvasUpdates } = await import("./canvas-updates.js");
     const { createEventIngestionApplication } = await import("./domains/event-ingestion/application.js");

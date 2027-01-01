@@ -165,6 +165,8 @@ if (!testDatabaseUrl) {
             eventId: verifyDoneEventId,
             summary: "Verify accepted the evidence for human review",
             verdict: "needs_human",
+            category: "risk_acceptance",
+            single_decision: "是否接受本次发布的残余风险？",
           },
           human: null,
         },
@@ -181,7 +183,13 @@ if (!testDatabaseUrl) {
         terminalOutcome: "success" as const,
       };
       assert.equal(executor.isFinalAgentRunnerError(staleProviderResult), false);
+      const invalid = { ...verifyEvents[0]!, event_id: randomUUID(),
+        payload: { summary: "missing decision item", verdict: "needs_human" } };
+      await assert.rejects(ingestEvent(verifyJobId, invalid as never));
       for (const event of verifyEvents) await ingestEvent(verifyJobId, event);
+      const [decision] = await sql`SELECT body_json FROM canvas_nodes WHERE canvas_id=${canvasId}
+        AND node_type='human' AND body_json->>'category'='risk_acceptance'`;
+      assert.equal(decision?.body_json.single_decision, "是否接受本次发布的残余风险？");
 
       const [verifyState] = await sql<{
         status: string;
@@ -402,6 +410,77 @@ if (!testDatabaseUrl) {
       const [failedRetry] = await sql<{ status: string; error: string | null }[]>`
         SELECT status, error FROM jobs WHERE id = ${failedJobId}`;
       assert.deepEqual(failedRetry, { status: "failed", error: lastFailure.error });
+
+      // #2098 取消时的未知原因也必须计入策略缺口，不能生成新的人工任务。
+      const gapId = randomUUID(), gapJob = randomUUID();
+      await sql`INSERT INTO findings(id,project_id,job_id,fingerprint,title,severity,verify_status)
+        VALUES(${gapId},${projectId},${sourceJobId},${gapId},'gap sample','low','verifying')`;
+      await sql`INSERT INTO jobs(id,project_id,canvas_id,finding_id,type,status,agent_snapshot_json)
+        VALUES(${gapJob},${projectId},${canvasId},${gapId},'verify_finding','cancelled',${sql.json(verifySnapshot)})`;
+      await sql`INSERT INTO finding_verification_rounds(finding_id,attempt,verify_job_id,status)
+        VALUES(${gapId},1,${gapJob},'running')`;
+      const { closeVerifyRound } = await import("./verify.js");
+      const { renderMetrics } = await import("./metrics.js");
+      const gaps = async () => Number((await renderMetrics()).match(/^deepsonar_verify_policy_gap_total (\d+)/m)?.[1] ?? 0);
+      const beforeGap = await gaps();
+      const result = await sql.begin(tx => closeVerifyRound(tx as unknown as typeof sql, gapJob, {
+        jobStatus: "cancelled", error: "synthetic_unknown_reason",
+      }));
+      assert.equal(result.outcome, "inconclusive");
+      assert.equal(await gaps(), beforeGap + 1);
+      const { readEscalations } = await import("./verify-escalation.js");
+      const { asSqlExecutor } = await import("./db-types.js");
+      const sample = async () => {
+        const id = randomUUID(), job = randomUUID();
+        await sql`INSERT INTO findings(id,project_id,job_id,fingerprint,title,severity,verify_status)
+          VALUES(${id},${projectId},${sourceJobId},${id},'risk decision','low','verifying')`;
+        await sql`INSERT INTO jobs(id,project_id,canvas_id,finding_id,type,status,agent_snapshot_json)
+          VALUES(${job},${projectId},${canvasId},${id},'verify_finding','succeeded',${sql.json(verifySnapshot)})`;
+        await sql`INSERT INTO finding_verification_rounds(finding_id,attempt,verify_job_id,status)
+          VALUES(${id},1,${job},'running')`;
+        return { id, job };
+      };
+      // Earlier UTC days must not consume today's threshold. Keep the historical record intact.
+      await sql`INSERT INTO audit_logs(at,actor_type,actor_id,action,project_id,resource_type,resource_id,after_json)
+        VALUES(date_trunc('day',now(),'UTC') - interval '1 second','system','scheduler','finding.verification_escalation',
+        ${projectId},'finding',${findingId},'{"category":"risk_acceptance","outcome":"policy_gap"}'::jsonb)`;
+      const second = await sample(), third = await sample();
+      await sql.begin(async raw => {
+        const tx = asSqlExecutor(raw);
+        const [config] = await tx`SELECT rules_json FROM global_settings WHERE id='global' FOR UPDATE`;
+        await tx`UPDATE global_settings SET rules_json=rules_json ||
+          '{"verification_escalation":{"v":1,"policy_gap_promote_threshold":3}}'::jsonb WHERE id='global'`;
+        const close = (job: string) => closeVerifyRound(tx, job, {
+          jobStatus: "succeeded", proposedVerdict: "needs_human", category: "risk_acceptance", singleDecision: "是否接受剩余风险？",
+        });
+        // The first risk decision above is already committed. Only the third distinct round is promoted.
+        assert.equal((await close(second.job)).outcome, "needs_human");
+        assert.equal((await close(second.job)).outcome, "skipped");
+        assert.equal((await close(third.job)).outcome, "inconclusive");
+        const [row] = await tx`SELECT f.verify_status,r.status,r.final_outcome,r.error,r.requirements_json
+          FROM findings f JOIN finding_verification_rounds r ON r.finding_id=f.id WHERE f.id=${third.id}`;
+        assert.equal(row.verify_status, "inconclusive");
+        assert.equal(row.status, row.verify_status);
+        assert.equal(row.final_outcome, row.verify_status);
+        assert.equal(row.error, "policy_gap:risk_acceptance");
+        assert.equal(row.requirements_json.escalation_outcome, "policy_gap");
+        const nodes = await tx`SELECT body_json->>'finding_id' AS id FROM canvas_nodes WHERE node_type='human'
+          AND canvas_id=${canvasId} AND body_json->>'finding_id' IN (${second.id},${third.id})`;
+        assert.deepEqual(nodes.map(n => n.id), [second.id]);
+        const report = await readEscalations(tx, projectId);
+        assert.equal(report.policy_gap_promote_threshold, 3);
+        const risk = report.categories.find(entry => entry.category === "risk_acceptance");
+        assert.equal(risk?.instances, 3);
+        assert.equal(risk?.policy_gaps, 1);
+        assert.equal(risk?.sample_finding_ids[0], third.id);
+        assert.equal(report.categories.find(entry => entry.category === "policy_gap")?.instances, 1);
+        assert.equal((await readEscalations(tx, randomUUID())).categories.length, 0);
+        await tx`UPDATE global_settings SET rules_json=${tx.json(config.rules_json)} WHERE id='global'`;
+      });
+      const report = await app.inject({ method: "GET", url: "/projects/" + projectId + "/findings/summary?include_verification_escalations=true" });
+      assert.equal(report.statusCode, 200, report.body);
+      assert.ok(report.json().verification_escalations.categories.some((entry: { policy_gaps: number }) => entry.policy_gaps === 1));
+      assert.equal((await sql`SELECT id FROM canvas_nodes WHERE body_json->>'finding_id'=${gapId} AND node_type='human'`).length, 0);
     } finally {
       if (app) await app.close();
       await sql`DELETE FROM canvas_edges WHERE canvas_id = ${canvasId}`;

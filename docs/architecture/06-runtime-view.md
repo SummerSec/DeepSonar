@@ -339,7 +339,7 @@ RPC 按[帧与保存预算](../../packages/runtime-sandbox/src/pi-rpc-output.ts)
 `closeVerifyRound` 复用 `rulesForProject` 的「项目 → 全局 → env」有效规则：
 
 - `maxNoProgressRounds=0` 关闭本入口的缺项重复刹车；
-- 正值沿用独立阈值 `VERIFY_NO_PROGRESS_LIMIT=2`，第二次连续相同 `decision_missing` 回弹时收口 `needs_human`；
+- 正值沿用独立阈值 `VERIFY_NO_PROGRESS_LIMIT=2`，第二次连续相同 `decision_missing` 回弹时进入[分类升级](09-interface-specs.md#人工投递与验证升级2098)，低于阈值收口 `needs_human`，达到阈值后收口 `inconclusive`；
 - 每轮决策缺项仍写入 round 快照，业务轮数上限、证据门与基础设施失败处理继续分别执行。
 
 PostgreSQL 生命周期夹具通过真实 `closeVerifyRound` 事务覆盖 0 下连续三轮保持 `rework` 且无人工 blocker，以及 1、5 下第二轮收口并记录 `verify_no_progress`。回归接入 `pnpm ci:integration:verify-eligibility`，规则分类见[用量说明](../USAGE_LIMITS.md)。

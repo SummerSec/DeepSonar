@@ -6,7 +6,7 @@ import { api, type CanvasHumanMessage, type CanvasNode } from "../api";
 import { broadcastStatusLabel } from "../canvas-broadcasts";
 import { InlineJobMessageComposer } from "../components/InlineJobMessageComposer";
 import { ActionButton, SemanticChip, SmoothCollapse } from "../components/interactions/ActionPrimitives";
-import { humanMessageStatusLabel } from "../human-messages";
+import { humanMessageDeliveryReason, humanMessageStatusLabel } from "../human-messages";
 import { LiveStream, StreamView } from "../LiveStream";
 import { describeProcessStreamPage, mergeStreamRecords, recordsToStreamBlocks } from "../live-stream-model";
 import { MarkdownView } from "../MarkdownView";
@@ -155,6 +155,13 @@ export function GroupTimelineCard({
 
   if (entry.kind === "human") {
     const msg = entry.message;
+    const label = humanMessageStatusLabel(msg.status);
+    const reason = humanMessageDeliveryReason(msg);
+    const badge = (
+      <span className={`ds-pi-delivery-badge is-${msg.status}`} title={reason ? `${label} · ${reason}` : label}>
+        {label}
+      </span>
+    );
     const stage = entry.targetStage;
     const stageToneClass = stage?.tone === "active"
       ? "text-emerald-400"
@@ -171,9 +178,14 @@ export function GroupTimelineCard({
             <span>{entry.sender}</span>
           </span>
           <span className="ds-chat-target-pill">→ {entry.targetLabel}</span>
-          <span className={`ds-pi-delivery-badge is-${msg.status}`} title="已写入会话，等待 Agent 确认">
-            {humanMessageStatusLabel(msg.status)}
-          </span>
+          {reason ? (
+            <details key={`${msg.id}:${msg.status}:${msg.delivery_blocked_reason}`} className="min-w-0 max-w-full">
+              <summary className="cursor-pointer rounded px-1 py-2 text-xs focus-visible:outline-2 focus-visible:outline-offset-2">
+                {badge} 投递原因
+              </summary>
+              <p className="pb-1 text-xs text-[var(--text)]">{reason}</p>
+            </details>
+          ) : badge}
           {stage && (
             <span className={`font-mono text-[10px] ${stageToneClass}`}>
               · {stage.label}
@@ -189,7 +201,7 @@ export function GroupTimelineCard({
               Agent 确认摘要：{msg.ack_summary}
             </div>
           )}
-          {msg.error && (
+          {msg.error && !reason && (
             <div className="mt-1.5 font-mono text-[10px] text-red-400">投递异常：{msg.error}</div>
           )}
           {entry.targetJobId && stage && (
@@ -233,7 +245,7 @@ export function GroupTimelineCard({
                 type="button"
                 onClick={() => onSelectMember(d.targetJobId)}
                 className="ds-chat-delivery-chip"
-                title="已写入会话，等待模型读取"
+                title={broadcastStatusLabel(d.status)}
               >
                 <span>→ {d.targetLabel}</span>
                 <span className="opacity-75">· {broadcastStatusLabel(d.status)}</span>

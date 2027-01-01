@@ -188,6 +188,65 @@ if (!testDatabaseUrl) {
         projectId, canvasId, finding: incompleteFinding as Record<string, unknown>,
         parentJobId: testJobId, followupDepth: 2, priorityBase: 0,
       }), null);
+      await t.test("#2098 independent facts bind observable metadata, preserve decisions and support audited rollback", async () => {
+        const { default: Fastify } = await import("fastify");
+        const { registerFindingVerificationRoutes } = await import("./domains/finding-verification/routes.js");
+        const app = Fastify();
+        let allowed = projectId;
+        app.addHook("onRequest", async request => {
+          request.actor = { type: "user", id: "reviewer", name: "reviewer", projectId: allowed,
+            scopes: ["findings:read", "findings:write"] };
+        });
+        registerFindingVerificationRoutes(app);
+        const read = async () => (await sql`SELECT severity, disposition, verify_status,
+          raw_json->'verification_metadata' AS metadata FROM findings WHERE id=${findingId}`)[0];
+        const post = (payload: Record<string, unknown>) => app.inject({
+          method: "POST", url: "/findings/" + findingId + "/verification-metadata", payload,
+        });
+        try {
+          const before = await read();
+          const fields = {
+            subject_revision: "integration-revision",
+            scope: { canvas_id: canvasId, source_job_id: originJobId, asset_version_ids: [] },
+            anchors: { review_fact_id: reviewNode.id, test_fact_id: testNode.id },
+          };
+          assert.deepEqual(before.metadata.fields, fields);
+          assert.equal(before.metadata.reversible, true);
+          const undo = { action: "revert", expected_change_id: before.metadata.change_id };
+          allowed = randomUUID();
+          assert.equal((await post(undo)).statusCode, 404);
+          allowed = projectId;
+          const reverted = await post(undo);
+          assert.equal(reverted.statusCode, 200, reverted.body);
+          assert.equal(reverted.json().fields, null);
+          assert.equal((await post(undo)).statusCode, 409);
+          const correct = { action: "correct", expected_change_id: reverted.json().change_id, fields };
+          for (const patch of [{ severity: "low" }, { disposition: "resolved" }]) {
+            assert.equal((await post({ ...correct, fields: { ...fields, ...patch } })).statusCode, 400);
+          }
+          for (const patch of [{ subject_revision: "other" }, { anchors: { ...fields.anchors, test_fact_id: randomUUID() } },
+            { scope: { ...fields.scope, source_job_id: randomUUID() } }]) {
+            assert.equal((await post({ ...correct, fields: { ...fields, ...patch } })).statusCode, 409);
+          }
+          await sql`UPDATE canvas_nodes SET body_json=jsonb_set(body_json,'{verification,outcome}','"refutes"') WHERE id=${reviewNode.id}`;
+          assert.equal((await post(correct)).statusCode, 409, "conflicting evidence must not authorize a correction");
+          await sql`UPDATE canvas_nodes SET body_json=jsonb_set(body_json,'{verification,outcome}','"supports"') WHERE id=${reviewNode.id}`;
+          assert.equal((await post(correct)).statusCode, 200);
+          assert.equal((await post(correct)).statusCode, 409, "old version cannot be replayed");
+          const after = await read();
+          assert.deepEqual(after.metadata.fields, fields);
+          assert.deepEqual([after.severity, after.disposition, after.verify_status],
+            [before.severity, before.disposition, before.verify_status]);
+          const history = await sql`SELECT actor_id,before_json,after_json FROM audit_logs WHERE project_id=${projectId}
+            AND resource_id=${findingId} AND action LIKE 'finding.verification_metadata.%' ORDER BY id`;
+          assert.equal(history.length, 3);
+          assert.equal(history[0].actor_id, "scheduler");
+          assert.deepEqual(history[0].after_json, history[1].before_json);
+          assert.equal(history[1].actor_id, "reviewer");
+          assert.deepEqual(history[1].after_json, history[2].before_json);
+          assert.deepEqual(history[2].after_json, after.metadata);
+        } finally { await app.close(); }
+      });
       const [incomplete] = await sql`
         SELECT status, verify_job_id, final_outcome, requirements_json, evidence_snapshot_json
         FROM finding_verification_rounds WHERE finding_id = ${findingId}`;

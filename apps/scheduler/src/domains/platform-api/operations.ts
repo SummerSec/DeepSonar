@@ -276,7 +276,7 @@ const MARK_JOB_DONE_NON_VERIFY_DESCRIPTION =
   `Submit the final Job summary (only summary is accepted for non-verify Jobs; do not provide verdict or missing_evidence) ${MARK_JOB_DONE_RECEIPT_GUIDANCE}`;
 
 const MARK_JOB_DONE_VERIFY_DESCRIPTION =
-  `Submit the final verification summary and required verdict (include non-empty missing_evidence only when verdict is "rework"; omit missing_evidence for other verdicts) ${MARK_JOB_DONE_RECEIPT_GUIDANCE}`;
+  `Submit the final verification summary and required verdict (include non-empty missing_evidence only when verdict is "rework"; omit missing_evidence for other verdicts). Only use needs_human for risk acceptance with category=risk_acceptance and one single_decision ${MARK_JOB_DONE_RECEIPT_GUIDANCE}`;
 
 export function isVerifyJobType(jobType?: string | null): boolean {
   return jobType === "verify_finding" || jobType === "verify";
@@ -316,6 +316,8 @@ function projectMarkJobDoneOperation(
   }
 
   delete properties.verdict;
+  delete properties.category;
+  delete properties.single_decision;
   delete properties.missing_evidence;
   inputSchema.properties = properties;
   inputSchema.required = rawRequired.filter((field) => field !== "verdict" && field !== "missing_evidence");

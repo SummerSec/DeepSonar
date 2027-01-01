@@ -145,6 +145,43 @@ async function attachFiles(dom: JSDOM, fileInput: HTMLInputElement, files: File[
   });
 }
 
+test("#2098 群聊投递原因按需展开，状态变更时移除旧说明", async (t) => {
+  const { container, root } = await setupDom(t);
+  const { GroupTimelineCard } = await import("./TaskGroupChatViews");
+  const render = async (status: CanvasHumanMessage["status"], reason?: CanvasHumanMessage["delivery_blocked_reason"]) => {
+    const at = "2026-12-14T10:10:00.000Z";
+    const message: CanvasHumanMessage = {
+      id: "m", canvas_id: "c", human_node_id: "n", target_kind: "hub", target_node_id: null,
+      target_job_id: "j", body: "补充任务说明", attachments: [], status, delivery_blocked_reason: reason,
+      planned_at: at, delivered_at: null, acknowledged_at: null, ack_summary: null, error: null,
+    };
+    await act(async () => root.render(createElement(GroupTimelineCard, {
+      entry: { kind: "human", id: "m", at, sender: "操作员", targetLabel: "Hub", targetJobId: "j", targetStage: null, message },
+      onMentionJob: () => {}, onSelectMember: () => {},
+    })));
+  };
+  await render("planned", "resume_pending");
+  const details = container.querySelector("details")!;
+  const summary = details.querySelector("summary")!;
+  assert.match(summary.textContent ?? "", /等待注入会话.*投递原因/);
+  assert.equal(details.open, false);
+  summary.click();
+  assert.equal(details.open, true);
+  assert.match(details.querySelector("p")?.textContent ?? "", /等待会话恢复/);
+  await render("failed", "planned_timeout");
+  const failed = container.querySelector("details")!;
+  assert.equal(failed.open, false);
+  failed.querySelector("summary")!.click();
+  assert.ok(failed.open);
+  assert.match(failed.textContent ?? "", /10 分钟内未能开始投递/);
+  assert.doesNotMatch(container.textContent ?? "", /等待会话恢复/);
+  for (const status of ["unknown", "injected", "acknowledged"] as const) {
+    await render(status, "planned_timeout");
+    assert.equal(container.querySelector("details"), null);
+    assert.doesNotMatch(container.textContent ?? "", /10 分钟内未能开始投递/);
+  }
+});
+
 test("#1633 暂停时给已有活跃成员和 Hub 发消息分别报告事实口径，且只触发单次消息后刷新", async (t) => {
   const { dom, container, root, TaskGroupChat } = await setupDom(t);
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
