@@ -1,3 +1,5 @@
+import { LLM_PROVIDER_PROTOCOLS, MAX_PROVIDER_CONCURRENCY, ProviderConcurrencyLimit, type LlmProvider } from "@deepsonar/shared-types";
+import { providerDisplayLabel } from "./provider-account-helpers";
 import { ProjectRuntimeImageAuthority } from "./components/ProjectRuntimeImageAuthority";
 import { FloppyDisk, Plus, X } from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -6,6 +8,7 @@ import {
   api,
   type EffectiveRules,
   type GlobalRoleConfigEntry,
+  type GlobalSettings,
   type ProjectRole,
   type ProjectRoleConfigEntry,
   type ProviderCredential,
@@ -67,6 +70,9 @@ export function nextEnabledRoleNames(roles: ProjectRole[], targetName: string): 
 const inputCls = "theme-input-surface ds-input ds-input-mono";
 const labelCls = "ds-field-label";
 
+const invalidProviderLimit = (limit: number | null | undefined) =>
+  limit != null && !ProviderConcurrencyLimit.safeParse(limit).success;
+
 const isAuthRevokedError = (error: unknown): boolean =>
   typeof error === "object" && error !== null && "status" in error && (error.status === 401 || error.status === 403);
 
@@ -94,6 +100,7 @@ export function SettingsPanel({
   const [findingProtocol, setFindingProtocol] = useState<FindingProtocolConfig | null>(null);
   const [effectiveFindingProtocol, setEffectiveFindingProtocol] = useState<EffectiveFindingProtocol | null>(null);
   const [rulesBusy, setRulesBusy] = useState(false);
+  const savingRules = useRef(false);
   const [rulesSaved, setRulesSaved] = useState(false);
   const [rulesFailed, setRulesFailed] = useState(false);
   const [configSaved, setConfigSaved] = useState(false);
@@ -102,6 +109,7 @@ export function SettingsPanel({
   const [removedConfigId, setRemovedConfigId] = useState<string | null>(null);
   const [cliActive, setCliActive] = useState<Record<string, number>>({});
   const [providerActive, setProviderActive] = useState<Record<string, number>>({});
+  const [providerPatch, setProviderPatch] = useState<Partial<Record<LlmProvider, number | null>>>({});
   const trafficRetention = useGlobalTrafficRetention();
   const [sources, setSources] = useState<SkillSource[]>([]);
   const [credentials, setCredentials] = useState<ProviderCredential[]>([]);
@@ -120,6 +128,17 @@ export function SettingsPanel({
   const feedbackScope = `${projectId ?? "global"}:${globalSection}`;
   const { message, kind, flash, clear } = useOperationFeedback(feedbackScope);
   const { message: agentLoadError, kind: loadKind, flash: flashLoadError, clear: clearLoadError } = useOperationFeedback(feedbackScope);
+
+  const syncGlobalSettings = (g: GlobalSettings) => {
+    setStoredGlobalRules(g.rules);
+    setRules(g.effective_rules);
+    setFindingProtocol(g.finding_protocol);
+    setEffectiveFindingProtocol(g.effective_finding_protocol);
+    setCliActive(g.active_by_agent_cli ?? {});
+    setProviderActive(g.active_by_provider ?? {});
+    setProviderPatch({});
+    trafficRetention.syncFromGlobalSettings(g);
+  };
 
   const reload = () => {
     const credentialRequest = ++credentialRequestId.current;
@@ -218,13 +237,7 @@ export function SettingsPanel({
     } else if (globalSection === "platform" && canLoadTab("rules")) {
       requests.push(api.globalSettings().then((g) => {
         if (credentialRequest !== credentialRequestId.current) return;
-        setStoredGlobalRules(g.rules);
-        setRules(g.effective_rules);
-        setFindingProtocol(g.finding_protocol);
-        setEffectiveFindingProtocol(g.effective_finding_protocol);
-        setCliActive(g.active_by_agent_cli ?? {});
-        setProviderActive(g.active_by_provider ?? {});
-        trafficRetention.syncFromGlobalSettings(g);
+        syncGlobalSettings(g);
       }).catch((error) => showAgentLoadError("平台调度设置", error)));
     }
     if (projectId && dataNeeds.providerCredentials && canLoadTab("roles")) {
@@ -280,8 +293,9 @@ export function SettingsPanel({
         : visibleGlobalTabs[0] ?? resolveSettingsSectionTab(globalSection, null));
   }, [globalSection, projectId, searchParams, visibleGlobalTabs]);
 
+  const providerInvalid = !projectId && Object.values(providerPatch).some(invalidProviderLimit);
   const saveRules = async () => {
-    if (!rules) return;
+    if (!rules || providerInvalid || savingRules.current) return;
     const ruleBody: Record<string, unknown> = {
       minVerifySeverity: rules.minVerifySeverity,
       maxFollowupsPerJob: rules.maxFollowupsPerJob,
@@ -302,7 +316,7 @@ export function SettingsPanel({
     if (!projectId) {
       ruleBody.provisionTimeoutSec = rules.provisionTimeoutSec;
       ruleBody.maxConcurrentByAgentCli = rules.maxConcurrentByAgentCli ?? {};
-      ruleBody.maxConcurrentByProvider = rules.maxConcurrentByProvider ?? {};
+      if (Object.keys(providerPatch).length) ruleBody.maxConcurrentByProvider = providerPatch;
       const retentionError = trafficRetention.applyToRuleBody(ruleBody);
       if (retentionError) {
         setRulesFailed(true);
@@ -311,24 +325,28 @@ export function SettingsPanel({
       }
     }
     // 项目调度配额由 ProjectJobQuotaSection 独立保存（#644），此处不捎带
+    savingRules.current = true;
     setRulesBusy(true);
     setRulesSaved(false);
     setRulesFailed(false);
     try {
       if (projectId) {
         await api.patchSettings(projectId, { rules: ruleBody, finding_protocol: findingProtocol });
+        reload();
       } else {
-        // 全局模式：写入 global_settings（项目未覆盖时的默认值）
-        await api.patchGlobalSettings({ rules: ruleBody, finding_protocol: findingProtocol });
+        const request = credentialRequestId.current;
+        const saved = await api.patchGlobalSettings({ rules: ruleBody, finding_protocol: findingProtocol });
+        if (request !== credentialRequestId.current) return;
+        syncGlobalSettings(saved);
       }
       flash("规则已保存（下一 job 生效）");
       setRulesSaved(true);
       window.setTimeout(() => setRulesSaved(false), 2000);
-      reload();
     } catch (e) {
       setRulesFailed(true);
       flash(`保存失败：${e instanceof Error ? e.message : e}`, "error");
     } finally {
+      savingRules.current = false;
       setRulesBusy(false);
     }
   };
@@ -419,14 +437,11 @@ export function SettingsPanel({
     });
   };
 
-  const setProviderLimit = (provider: "anthropic" | "openai", raw: string) => {
-    setRules((current) => {
-      if (!current) return current;
-      const next = { ...(current.maxConcurrentByProvider ?? {}) };
-      if (raw === "") delete next[provider];
-      else next[provider] = Math.max(0, Number(raw));
-      return { ...current, maxConcurrentByProvider: next };
-    });
+  const setProviderLimit = (provider: LlmProvider, input: HTMLInputElement) => {
+    // 浏览器也会把未输入完整的数字读成空串，不能把它当作取消上限。
+    const limit = input.value === "" && !input.validity.badInput ? null : input.valueAsNumber;
+    setRulesSaved(false);
+    setProviderPatch(current => ({ ...current, [provider]: limit }));
   };
 
   const shellCls =
@@ -604,23 +619,38 @@ export function SettingsPanel({
                       </HelpTip>
                     </h3>
                   </div>
-                  <div className="ds-grid-2">
-                    {(["anthropic", "openai"] as const).map((provider) => (
-                      <div key={provider} className="ds-field">
-                        <div className="ds-field-head">
-                          <label className="ds-field-label font-mono">{provider}</label>
-                          <span className="ds-field-meta">运行 {providerActive[provider] ?? 0}</span>
+                  <div className="ds-grid-3">
+                    {LLM_PROVIDER_PROTOCOLS.map((provider) => {
+                      const label = providerDisplayLabel({ provider, public_metadata_json: {} });
+                      const id = `provider-limit-${provider}`;
+                      const draft = providerPatch[provider];
+                      const limit = draft === undefined ? rules?.maxConcurrentByProvider?.[provider] : draft;
+                      const invalid = invalidProviderLimit(limit);
+                      return (
+                        <div key={provider} className="ds-field">
+                          <div className="ds-field-head">
+                            <label htmlFor={id} className="ds-field-label">{label}</label>
+                            <span id={`${id}-active`} className="ds-field-meta">运行 {providerActive[provider] ?? 0}</span>
+                          </div>
+                          <input
+                            id={id}
+                            name={provider}
+                            aria-label={`${label}并发上限`}
+                            aria-invalid={invalid}
+                            aria-describedby={invalid ? `${id}-active ${id}-error` : `${id}-active`}
+                            type="number"
+                            min={0}
+                            max={MAX_PROVIDER_CONCURRENCY}
+                            placeholder="不限"
+                            disabled={rulesBusy}
+                            value={Number.isNaN(limit) ? "" : limit ?? ""}
+                            onChange={(event) => setProviderLimit(provider, event.currentTarget)}
+                            className={inputCls}
+                          />
+                          {invalid && <p id={`${id}-error`} role="alert" className="ds-field-error">请输入 0–{MAX_PROVIDER_CONCURRENCY} 的整数，或留空表示不限。</p>}
                         </div>
-                        <input
-                          type="number"
-                          min={0}
-                          placeholder="不限"
-                          value={rules?.maxConcurrentByProvider?.[provider] ?? ""}
-                          onChange={(event) => setProviderLimit(provider, event.target.value)}
-                          className={inputCls}
-                        />
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </section>
               </div>
@@ -752,7 +782,7 @@ export function SettingsPanel({
               <span className="ds-surface-meta">下一 Job 生效，不影响运行中任务</span>
               <button
                 onClick={saveRules}
-                disabled={rulesBusy}
+                disabled={rulesBusy || providerInvalid}
                 className="ds-primary-btn"
               >
                 <FloppyDisk size={14} /> {rulesBusy ? "保存中…" : rulesSaved ? "已保存" : rulesFailed ? "保存失败" : "保存规则"}

@@ -6,6 +6,7 @@ import { act, createElement as h, Fragment, type ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { api, type CredentialImpact, type EffectiveRules, type GlobalSettings, type ProviderCredential, type PublicUser } from "./api";
 import { AuthProvider } from "./auth";
+import { PROVIDER_CATALOG, PROVIDER_ENV_MAP } from "../../scheduler/src/credentials.js";
 import { SettingsPanel } from "./SettingsPanel";
 import { TransferPanel } from "./TransferPanel";
 import { UsersPanel } from "./UsersPanel";
@@ -128,6 +129,59 @@ test("platform export rejects an English API reason as a persistent error and su
     await f.advance(3201);
     assert.equal(f.container.querySelectorAll(".app-feedback").length, 0);
     assert.equal(f.toasts().length, 0);
+  } finally { await f.close(); }
+});
+
+test("#2076 协议并发覆盖全部模型协议，统一网关可查看占用、设限和取消限制", async () => {
+  const f = await fixture();
+  const writes: unknown[] = [];
+  const limits = { anthropic: 3, openai: 0 };
+  f.settings.effective_rules.maxConcurrentByProvider = { ...limits, gateway: 5 };
+  f.settings.active_by_provider = { gateway: 2, anthropic: 1 };
+  api.patchGlobalSettings = async ({ rules }) => {
+    const patch = rules?.maxConcurrentByProvider;
+    writes.push(patch);
+    const updated = { ...f.settings.effective_rules.maxConcurrentByProvider };
+    if (patch && typeof patch === "object" && "gateway" in patch) {
+      if (patch.gateway === null) delete updated.gateway;
+      else if (typeof patch.gateway === "number") updated.gateway = patch.gateway;
+    }
+    return { ...f.settings, effective_rules: { ...f.settings.effective_rules, maxConcurrentByProvider: updated },
+      active_by_provider: { gateway: 4 } };
+  };
+  try {
+    await f.render(h(MemoryRouter, null, h(AuthProvider, null,
+      h(SettingsPanel, { projectId: null, globalSection: "platform", variant: "page" }))));
+    const section = Array.from(f.container.querySelectorAll("section")).find(item =>
+      item.querySelector("h3")?.textContent?.includes("Provider 协议全局并发"));
+    assert.ok(section);
+    const providers = PROVIDER_CATALOG.filter(item => item.kind === "llm_provider").map(item => item.provider).sort();
+    const nonLlm = new Set<string>(PROVIDER_CATALOG.filter(item => item.kind !== "llm_provider").map(item => item.provider));
+    assert.deepEqual(providers, Object.keys(PROVIDER_ENV_MAP).filter(key => !nonLlm.has(key)).sort());
+    assert.deepEqual(Array.from(section.querySelectorAll("input"), input => input.name).sort(), providers);
+    const gateway = section.querySelector<HTMLInputElement>('input[name="gateway"]');
+    assert.ok(gateway);
+    assert.equal(gateway.labels?.[0].textContent, "统一网关");
+    assert.equal(gateway.value, "5");
+    assert.match(gateway.closest(".ds-field")!.textContent!, /运行 2/);
+    for (const value of ["-1", "1.5", "1001"]) {
+      await f.fill("统一网关并发上限", value);
+      assert.ok(f.button("保存规则").disabled);
+      assert.equal(gateway.getAttribute("aria-invalid"), "true");
+    }
+    await f.fill("统一网关并发上限", "8");
+    const save = f.button("保存规则");
+    await act(async () => { save.click(); save.click(); });
+    assert.deepEqual(writes, [{ gateway: 8 }]);
+    assert.equal(gateway.value, "8");
+    assert.match(gateway.closest(".ds-field")!.textContent!, /运行 4/);
+    await f.fill("统一网关并发上限", "");
+    await f.click(f.button("保存规则"));
+    assert.deepEqual(writes, [{ gateway: 8 }, { gateway: null }]);
+    assert.equal(gateway.value, "");
+    assert.equal(gateway.placeholder, "不限");
+    assert.equal(section.querySelector<HTMLInputElement>('input[name="openai"]')?.value, "0");
+    assert.equal(section.querySelector<HTMLInputElement>('input[name="anthropic"]')?.value, "3");
   } finally { await f.close(); }
 });
 
