@@ -1,3 +1,4 @@
+import { PROVIDER_MODES, type ProviderMode } from "./CredentialConfigEditor";
 import { ProjectRuntimeImageAuthority } from "./components/ProjectRuntimeImageAuthority";
 import { FloppyDisk, Plus, X } from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -70,6 +71,14 @@ const labelCls = "ds-field-label";
 const isAuthRevokedError = (error: unknown): boolean =>
   typeof error === "object" && error !== null && "status" in error && (error.status === 401 || error.status === 403);
 
+function limitChanges(previous: Record<string, number> = {}, current: Record<string, number> = {}) {
+  const changed: Record<string, number | null> = {};
+  for (const key of new Set([...Object.keys(previous), ...Object.keys(current)])) {
+    if (previous[key] !== current[key]) changed[key] = current[key] ?? null;
+  }
+  return changed;
+}
+
 export function SettingsPanel({
   projectId,
   onClose,
@@ -101,6 +110,7 @@ export function SettingsPanel({
   const [revokedProjectId, setRevokedProjectId] = useState<string | null>(null);
   const [removedConfigId, setRemovedConfigId] = useState<string | null>(null);
   const [cliActive, setCliActive] = useState<Record<string, number>>({});
+  const loadedRules = useRef<EffectiveRules | null>(null);
   const [providerActive, setProviderActive] = useState<Record<string, number>>({});
   const trafficRetention = useGlobalTrafficRetention();
   const [sources, setSources] = useState<SkillSource[]>([]);
@@ -219,6 +229,7 @@ export function SettingsPanel({
       requests.push(api.globalSettings().then((g) => {
         if (credentialRequest !== credentialRequestId.current) return;
         setStoredGlobalRules(g.rules);
+        loadedRules.current = g.effective_rules;
         setRules(g.effective_rules);
         setFindingProtocol(g.finding_protocol);
         setEffectiveFindingProtocol(g.effective_finding_protocol);
@@ -301,8 +312,15 @@ export function SettingsPanel({
     // CLI / Provider 协议并发与流量审计默认保留天数仅全局可写
     if (!projectId) {
       ruleBody.provisionTimeoutSec = rules.provisionTimeoutSec;
-      ruleBody.maxConcurrentByAgentCli = rules.maxConcurrentByAgentCli ?? {};
-      ruleBody.maxConcurrentByProvider = rules.maxConcurrentByProvider ?? {};
+      for (const key of ["maxConcurrentByAgentCli", "maxConcurrentByProvider"] as const) {
+        const changes = limitChanges(loadedRules.current?.[key], rules[key]);
+        if (Object.values(changes).some(value => value !== null && (!Number.isInteger(value) || value < 0 || value > 1000))) {
+          setRulesFailed(true);
+          flash("协议和 CLI 并发上限请填写 0 到 1000 的整数，留空表示不限", "error");
+          return;
+        }
+        if (Object.keys(changes).length) ruleBody[key] = changes;
+      }
       const retentionError = trafficRetention.applyToRuleBody(ruleBody);
       if (retentionError) {
         setRulesFailed(true);
@@ -414,17 +432,17 @@ export function SettingsPanel({
       if (!current) return current;
       const next = { ...(current.maxConcurrentByAgentCli ?? {}) };
       if (raw === "") delete next[cli];
-      else next[cli] = Math.max(0, Number(raw));
+      else next[cli] = Number(raw);
       return { ...current, maxConcurrentByAgentCli: next };
     });
   };
 
-  const setProviderLimit = (provider: "anthropic" | "openai", raw: string) => {
+  const setProviderLimit = (provider: ProviderMode, raw: string) => {
     setRules((current) => {
       if (!current) return current;
       const next = { ...(current.maxConcurrentByProvider ?? {}) };
       if (raw === "") delete next[provider];
-      else next[provider] = Math.max(0, Number(raw));
+      else next[provider] = Number(raw);
       return { ...current, maxConcurrentByProvider: next };
     });
   };
@@ -585,6 +603,7 @@ export function SettingsPanel({
                         <input
                           type="number"
                           min={0}
+                          max={1000}
                           placeholder="不限"
                           value={rules?.maxConcurrentByAgentCli?.[cli] ?? ""}
                           onChange={(event) => setCliLimit(cli, event.target.value)}
@@ -604,16 +623,18 @@ export function SettingsPanel({
                       </HelpTip>
                     </h3>
                   </div>
-                  <div className="ds-grid-2">
-                    {(["anthropic", "openai"] as const).map((provider) => (
+                  <div className="ds-grid-3">
+                    {PROVIDER_MODES.map(({ value: provider, label }) => (
                       <div key={provider} className="ds-field">
                         <div className="ds-field-head">
-                          <label className="ds-field-label font-mono">{provider}</label>
+                          <label htmlFor={`provider-limit-${provider}`} className="ds-field-label">{label}</label>
                           <span className="ds-field-meta">运行 {providerActive[provider] ?? 0}</span>
                         </div>
                         <input
+                          id={`provider-limit-${provider}`}
                           type="number"
                           min={0}
+                          max={1000}
                           placeholder="不限"
                           value={rules?.maxConcurrentByProvider?.[provider] ?? ""}
                           onChange={(event) => setProviderLimit(provider, event.target.value)}

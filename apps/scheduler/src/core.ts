@@ -716,7 +716,11 @@ export function mergeGlobalRulesPatch(
     const previous = current[key];
     const previousMap =
       previous && typeof previous === "object" && !Array.isArray(previous) ? (previous as Record<string, unknown>) : {};
-    merged[key] = { ...previousMap, ...(incoming as Record<string, unknown>) };
+    const limits = { ...previousMap, ...incoming };
+    for (const [name, value] of Object.entries(incoming)) {
+      if (value === null) delete limits[name];
+    }
+    merged[key] = limits;
   }
   return scrubLeftoverRulesJson(merged).rules;
 }

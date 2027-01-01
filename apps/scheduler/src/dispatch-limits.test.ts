@@ -22,6 +22,7 @@ import {
 } from "./dispatcher.js";
 import { sql } from "./db.js";
 import { armedUntilForTests, bindScheduleWake, clearScheduleWake, noteClaimContentionWake, noteCredentialCapacityWake, noteScheduleWakeAt, refreshScheduleWakeFromDb, setKnowledgeWakeProbeForTests, unbindScheduleWake } from "./schedule-wake.js";
+import { GlobalRulesPatch, GlobalSettingsPatchBody } from "./settings-validation.js";
 import { parseConcurrencyRulesPatch } from "./domains/settings/routes.js";
 
 function emptyCounts(): DispatchCounts {
@@ -396,7 +397,23 @@ test("concurrency caps accept null and reject invalid finite values", () => {
   assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentByAgentCli: { "claude-code": null } }));
   assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentByAgentCli: { "claude-code": {} } }));
   assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentByProvider: { anthropic: true } }));
-  assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentByProvider: { anthropic: null } }));
+  for (const invalid of [null, { bogus: null }, { gateway: -1 }, { gateway: 1.5 }, { gateway: 1001 }]) {
+    assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentByProvider: invalid }));
+  }
+  const removals = { maxConcurrentByProvider: { gateway: null }, maxConcurrentByAgentCli: { pi: null } };
+  for (const [key, values] of Object.entries(removals)) {
+    assert.throws(() => GlobalRulesPatch.parse({ [key]: values }));
+    assert.throws(() => parseConcurrencyRulesPatch({ [key]: values }));
+  }
+  for (const invalid of [null, { git: null }, { fake: null }, { openai: -1 }, { gateway: 1.5 }]) {
+    assert.throws(() => GlobalSettingsPatchBody.parse({ rules: { maxConcurrentByProvider: invalid } }));
+  }
+  const cleared = mergeGlobalRulesPatch({
+    maxConcurrentByProvider: { gateway: 0, openai: 4 }, maxConcurrentByAgentCli: { pi: 2, dsh: 1 },
+  }, GlobalSettingsPatchBody.parse({ rules: removals }).rules!);
+  assert.doesNotThrow(() => GlobalRulesPatch.parse(cleared));
+  assert.deepEqual(cleared.maxConcurrentByProvider, { openai: 4 });
+  assert.deepEqual(cleared.maxConcurrentByAgentCli, { dsh: 1 });
   assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentByProvider: { anthropic: {} } }));
   assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentJobs: true }));
   assert.throws(() => parseConcurrencyRulesPatch({ maxConcurrentJobs: {} }));

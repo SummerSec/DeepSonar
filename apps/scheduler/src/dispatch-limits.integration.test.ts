@@ -39,6 +39,7 @@ if (!testDatabaseUrl) {
 
     const insertJob = async (projectId: ProjectId, options: {
       status?: string;
+      provider?: string;
       createdAt?: Date;
       priority?: number;
     } = {}): Promise<string> => {
@@ -48,7 +49,7 @@ if (!testDatabaseUrl) {
           id, project_id, canvas_id, type, status, priority, agent_snapshot_json, created_at
         ) VALUES (
           ${id}, ${projectId}, ${canvasIds[projectIds.indexOf(projectId)]}, 'audit',
-          ${options.status ?? "pending"}, ${options.priority ?? 0}, ${sql.json(snapshot as never)},
+          ${options.status ?? "pending"}, ${options.priority ?? 0}, ${sql.json({ ...snapshot, credential_provider: options.provider ?? snapshot.credential_provider } as never)},
           ${options.createdAt ?? new Date()}
         )`;
       jobIds.push(id);
@@ -222,6 +223,25 @@ if (!testDatabaseUrl) {
         }
         const read = await app.inject({ method: "GET", url: "/global-settings" });
         for (const key of Object.keys(unlimited)) assert.equal(read.json().rules[key], null);
+        // #2076 验证真实 HTTP 增量补丁、持久化、回读和认领，不能靠整包替换来模拟清空。
+        await patch("/global-settings", { maxConcurrentByProvider: { gateway: 2, openai: 4 } });
+        const gateRead = async () => {
+          const response = await app.inject({ method: "GET", url: "/global-settings" });
+          assert.equal(response.statusCode, 200, response.body);
+          return response.json();
+        };
+        assert.deepEqual((await gateRead()).effective_rules.maxConcurrentByProvider, { gateway: 2, openai: 4 });
+        await patch("/global-settings", { maxConcurrentByProvider: { gateway: 0 } });
+        assert.deepEqual((await gateRead()).rules.maxConcurrentByProvider, { gateway: 0, openai: 4 });
+        const gatewayJob = await insertJob(projectIds[0], { provider: "gateway" });
+        assert.equal((await claimPendingJobs()).some(job => job.id === gatewayJob), false);
+        const clearGateway = await patch("/global-settings", { maxConcurrentByProvider: { gateway: null } });
+        assert.deepEqual(clearGateway.rules.maxConcurrentByProvider, { openai: 4 });
+        assert.deepEqual((await gateRead()).effective_rules.maxConcurrentByProvider, { openai: 4 });
+        assert.ok((await claimPendingJobs()).some(job => job.id === gatewayJob));
+        await sql`DELETE FROM jobs WHERE id = ${gatewayJob}`;
+        await patch("/global-settings", { maxConcurrentByProvider: { openai: null } });
+
         await patch(`/projects/${projectIds[0]}/settings`, { maxConcurrentJobs: 3 });
         const ids = await Promise.all(Array.from({ length: 4 }, () => insertJob(projectIds[0])));
         const limited = await claimPendingJobs();

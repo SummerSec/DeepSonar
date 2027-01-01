@@ -175,6 +175,8 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 
 ### 默认不限的调度配额（#1123）
 
+统一网关、直连协议和 CLI 可以单独暂停或清除上限（#2076）。清空时删除指定键，后续领取仍需满足其他容量约束，不影响已运行的任务。见[配额接口](09-interface-specs.md#不限配额接口1123)。
+
 - **全局与项目并发配置**：三项全局规则 `maxGlobalJobs`、`maxJobsPerProject`、`maxConcurrentProvisioning` 接受 `null`（不限）或 `1–1000` 整数，拒绝 `0`。仅缺少持久键时读取显式环境变量：其中 `maxGlobalJobs` 与 `maxJobsPerProject` 缺省或空白环境变量即为 `null`（不限）；`maxConcurrentProvisioning` 缺省或空白环境变量默认 `2`（未落库覆盖的旧部署升级后同样按 `2` 生效；显式写入数据库 `null` 或 `PROVISION_CONCURRENCY=unlimited` 维持不限），用于避免大批 Job 并发冷启动同时冲击 OpenSandbox 与 Docker 宿主。已存数字与显式环境变量数字保留；非法显式值阻止启动或领取，升级预检报告字段名。
 - **继承与生效边界**：项目 `maxConcurrentJobs=null` 清除覆盖并继承全局（全局也不限时项目不限），`0` 暂停该项目后续领取；有限项目配额仍与有限全局上限取最小值。全局不限仅解除对应闸门，Canvas、暂停、图资格、Provider、账号、模型、CLI、lease、镜像与 provision 准入继续核验。计数口径仍为 `claimed` / `provisioning` / `running`，改配额不终止在途任务；仅内部剩余槽计算使用 `Infinity`，数据库与 JSON API 使用 `null`。
 - **设置页交互**：设置页全局配额独立保存并仅提交用户修改的字段，输入来自已存值、生效值单独读取，避免把环境变量或硬上限推导值固化为覆盖；清空保存写 `null`（其中 `maxConcurrentProvisioning` 仅在未落库覆盖且当前生效非 `null` 时展示「默认 N」占位，已存显式 `null`、环境变量 `unlimited` 或用户清空编辑时均展示「不限」，与「当前生效」保持一致），非法输入报错并禁用保存，项目设置与列表将 `null` 展示为「不限」。回归接入 `dispatch-limits`、升级预检、配置子进程与 Web DOM 测试，工程验收以最终 SHA 的 GitHub Actions 为准。

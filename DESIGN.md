@@ -257,6 +257,8 @@ pending → claimed → provisioning → running → succeeded
 
 ### 7.1 调度、认领与配额（#1118 / #1123 / #1180）
 
+- **协议与 CLI 并发（#2076）**：设置页按名称更新上限。填 0 暂停对应的新领取，清空只删除该项，其他协议、CLI 和全局限制继续生效。见[配额接口](docs/architecture/09-interface-specs.md#不限配额接口1123)。
+
 - **统一调度（删除项目任务队列，#1180）**：已彻底移除项目任务队列（schema 79，无兼容分支），所有任务统一受 Scheduler 与六档并发控制（全局/项目/Provider/凭据/模型/Agent CLI）。详见 [PROJECT_TASK_QUEUE.md](docs/PROJECT_TASK_QUEUE.md) 与 [ADR 0026](docs/architecture/adr/0026-remove-project-task-queue.md)。
 - **调度配额默认与跨项目公平领取（#1118 / #1123）**：全局 `maxGlobalJobs` / `maxJobsPerProject` 默认 `null`（不限），`maxConcurrentProvisioning` 默认 `2`（未落库覆盖的旧部署升级后同样按 `2` 生效；显式库值 `null` 或 `PROVISION_CONCURRENCY=unlimited` 维持不限），项目 `null` 继承、项目 `0` 暂停（显式正数与环境变量保留，见[调度配额](docs/architecture/06-runtime-view.md#默认不限的调度配额1123)）。跨项目采用项目服务序号与有界 keyset 候选页公平领取（[公平领取](docs/architecture/06-runtime-view.md#持久跨项目公平领取1118)），按 `advisory lock → 排序 Canvas → project → Job → Attempt` 取锁并重核暂停/scope/配额，忙锁候选不耗槽位。`pg_notify('deepsonar_jobs')` 为主唤醒，`SKIP LOCKED` 遇临时锁竞争时合并一次延后唤醒，不退化为轮询（[认领唤醒](docs/architecture/06-runtime-view.md#行锁竞争后的认领唤醒)）。
 

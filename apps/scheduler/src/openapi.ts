@@ -3113,6 +3113,11 @@ const OPS: Op[] = [
           properties: {
             ...Object.fromEntries(["maxGlobalJobs", "maxJobsPerProject", "maxConcurrentProvisioning"]
               .map(key => [key, { type: ["integer", "null"], minimum: 1, maximum: 1000 }])),
+            ...Object.fromEntries(["maxConcurrentByProvider", "maxConcurrentByAgentCli"].map(key => [key, {
+              type: "object",
+              description: "按已知名称增量修改，省略保留，0 暂停后续领取，null 删除该项上限。",
+              additionalProperties: { type: ["integer", "null"], minimum: 0, maximum: 1000 },
+            }])),
             knowledge_retirement_enabled_at: { type: ["string", "null"], description: "知识闲置自动下架的全局启用时间（UTC ISO-8601，不得晚于当前时间）；null 表示回到 provisional 未核实" },
             knowledge_retirement_negative_tasks: { type: ["integer", "null"], minimum: 1, maximum: 1000, description: "知识按版本负评自动下架的独立根任务数阈值；null 回退默认 5" },
             knowledge_retirement_idle_days: { type: ["integer", "null"], minimum: 1, maximum: 3650, description: "知识闲置自动下架天数阈值；null 回退默认 365" },
