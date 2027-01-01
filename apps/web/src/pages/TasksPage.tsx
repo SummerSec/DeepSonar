@@ -683,6 +683,7 @@ export function TasksPage() {
 
   const runningSummary = useMemo(() => summarizeRunningCanvases(canvases), [canvases]);
 
+  const tasksWithFindings = useMemo(() => canvases.filter(c => c.finding_count > 0), [canvases]);
   const filtered = useMemo(() => {
     if (filter === "active") return canvases.filter(c => deriveCanvasLifecycle(c, clock).isActive);
     if (filter === "unfinished") return canvases.filter((c) => {
@@ -705,9 +706,9 @@ export function TasksPage() {
       );
     });
     if (filter === "running") return filterActualRunningCanvases(canvases);
-    if (filter === "findings") return canvases.filter((c) => c.finding_count > 0);
+    if (filter === "findings") return tasksWithFindings;
     return canvases;
-  }, [canvases, filter, clock]);
+  }, [canvases, filter, clock, tasksWithFindings]);
   const attentionPartition = useMemo(() => partitionTasksByAttention(filtered, clock), [filtered, clock]);
   const {
     handleToggleExecution,
@@ -721,7 +722,6 @@ export function TasksPage() {
   } = useTaskListActions({ projectId, filter, setCanvases, flash });
   if (!projectId) return null;
   const activeCount = canvases.filter(c => deriveCanvasLifecycle(c, clock).isActive).length;
-  const findingCount = canvases.reduce((total, canvas) => total + canvas.finding_count, 0);
   const visibleCount = canvases.length;
   const isViewScopeFilter = filter === "" || filter === "unfinished" || filter === "knowledge_history" || filter === "archived";
 
@@ -772,7 +772,7 @@ export function TasksPage() {
           visibleCount={visibleCount}
           activeCount={activeCount}
           runningSummary={runningSummary}
-          findingCount={findingCount}
+          tasksWithFindingsCount={tasksWithFindings.length}
           onSelectFilter={setFilter}
         />
         <ProjectDateFilter dateKey="task_date" compact />
@@ -861,7 +861,7 @@ export function TasksPage() {
                         index={offset + index}
                         clock={clock}
                         onToggleExecution={(item, paused) => void handleToggleExecution(item, paused)}
-                        onCancelLastJob={(jobId) => void handleCancelLastJob(jobId)}
+                        onCancelLastJob={handleCancelLastJob}
                         onStartNow={(id) => void handleStartNow(id)}
                         onResume={(id) => void handleResume(id)}
                         onRetry={(item, isCompose) => void handleRetry(item, isCompose)}

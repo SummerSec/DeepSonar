@@ -59,7 +59,7 @@ export function TaskListCard({
   index: number;
   clock: number;
   onToggleExecution: (canvas: CanvasSummary, paused: boolean) => void;
-  onCancelLastJob: (jobId: string) => void;
+  onCancelLastJob: (canvas: CanvasSummary) => void;
   onStartNow: (canvasId: string) => void;
   onResume: (canvasId: string) => void;
   onRetry: (canvas: CanvasSummary, isCompose: boolean) => void;
@@ -388,10 +388,10 @@ export function TaskListCard({
                   size="xs"
                   data-tone="danger"
                   title="取消当前活动运行"
-                  onClick={() => onCancelLastJob(canvas.last_job_id!)}
+                  onClick={() => onCancelLastJob(canvas)}
                   icon={<Ban size={12} trigger="auto" aria-hidden="true" />}
                 >
-                  取消
+                  取消运行
                 </ActionButton>
               )}
               {canRecover && (

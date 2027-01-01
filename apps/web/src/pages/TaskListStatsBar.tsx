@@ -15,7 +15,7 @@ export interface TaskListStatsBarProps {
   visibleCount: number;
   activeCount: number;
   runningSummary: RunningCanvasSummary;
-  findingCount: number;
+  tasksWithFindingsCount: number;
   onSelectFilter: (next: TaskListFilter) => void;
 }
 
@@ -28,13 +28,13 @@ export function TaskListStatsBar({
   visibleCount,
   activeCount,
   runningSummary,
-  findingCount,
+  tasksWithFindingsCount,
   onSelectFilter,
 }: TaskListStatsBarProps) {
   if (loading) {
     const placeholderLabels = listStatus === "active"
-      ? [listLabel, "正在推进", "实际运行中", "风险发现"]
-      : [listLabel, "正在推进", "风险发现"];
+      ? [listLabel, "正在推进", "实际运行中", "有发现的任务"]
+      : [listLabel, "正在推进", "有发现的任务"];
     return (
       <div
         className="ds-task-stats-bar is-loading"
@@ -67,8 +67,8 @@ export function TaskListStatsBar({
         </span>
         <span className="ds-task-stat-chip is-finding-tone">
           <span className="ds-task-stat-dot is-finding" aria-hidden="true" />
-          <span className="ds-task-stat-label">风险发现</span>
-          <strong className="ds-task-stat-value">{findingCount}</strong>
+          <span className="ds-task-stat-label">有发现的任务</span>
+          <strong className="ds-task-stat-value">{tasksWithFindingsCount}</strong>
         </span>
       </div>
     );
@@ -137,8 +137,8 @@ export function TaskListStatsBar({
         onClick={() => onSelectFilter(filter === "findings" ? "" : "findings")}
       >
         <span className="ds-task-stat-dot is-finding" aria-hidden="true" />
-        <span className="ds-task-stat-label">风险发现</span>
-        <strong className="ds-task-stat-value">{findingCount}</strong>
+        <span className="ds-task-stat-label">有发现的任务</span>
+        <strong className="ds-task-stat-value">{tasksWithFindingsCount}</strong>
       </button>
     </div>
   );

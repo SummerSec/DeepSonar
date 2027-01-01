@@ -236,7 +236,7 @@ test("task lists and counters belong to the selected project and status through 
       canvas("常用任务 B", 0),
     ]));
     assert.match(env.text(), /常用任务 A/);
-    assert.deepEqual(env.counters(), ["2", "1", "1", "7"]);
+    assert.deepEqual(env.counters(), ["2", "1", "1", "1"]);
 
     await env.select("知识整理历史");
     assert.deepEqual([env.requests.at(-1)!.projectId, env.requests.at(-1)!.status], ["A", "knowledge_history"]);
@@ -251,7 +251,7 @@ test("task lists and counters belong to the selected project and status through 
     assert.match(env.text(), /知识历史 A/);
     assert.doesNotMatch(env.text(), /常用任务 A|历史暂不可用/);
     assert.doesNotMatch(env.statsGroup()?.textContent ?? "", /实际运行中/, "知识整理历史视图隐藏实际运行中指标");
-    assert.deepEqual(env.counters(), ["1", "0", "3"]);
+    assert.deepEqual(env.counters(), ["1", "0", "1"]);
 
     await env.poll();
     assert.match(env.text(), /知识历史 A/, "a refresh of the same filter keeps its last successful result");
@@ -262,7 +262,7 @@ test("task lists and counters belong to the selected project and status through 
     await act(async () => env.request().reject(new Error("刷新暂不可用")));
     assert.match(env.text(), /知识历史 A/);
     assert.match(env.container.querySelector('[role="alert"]')?.textContent ?? "", /刷新失败，显示上次结果.*上次成功时间.*刷新暂不可用/);
-    assert.deepEqual(env.counters(), ["1", "0", "3"]);
+    assert.deepEqual(env.counters(), ["1", "0", "1"]);
 
     await env.navigate("/projects/B/tasks");
     assert.deepEqual([env.requests.at(-1)!.projectId, env.requests.at(-1)!.status], ["B", "knowledge_history"]);
@@ -292,7 +292,7 @@ test("task lists and counters belong to the selected project and status through 
     await env.clickButton("全部时间");
     assert.equal(env.requests.at(-1)?.range, undefined);
     await act(async () => env.request().resolve([canvas("已归档的任务", 3)]));
-    assert.deepEqual(env.counters(), ["1", "0", "3"]);
+    assert.deepEqual(env.counters(), ["1", "0", "1"]);
     assert.equal(env.detailCalls(), 0);
   } finally {
     env.cleanup();
@@ -351,6 +351,35 @@ test("#1821 未收尾按最近结束的运行筛选，刷新后移除已恢复�
   }
 });
 
+test("#2081 取消运行需要明确确认，放弃时不发送请求，确认后只取消选中的运行", async () => {
+  const env = await mountTasksPage();
+  const calls: string[] = [];
+  const cancel = mock.method(api, "cancelJob", async (id: string) => { calls.push(id); });
+  const choose = async (label: string) => {
+    const dialog = env.dom.window.document.querySelector('[role="alertdialog"]');
+    assert.ok(dialog);
+    assert.match(dialog.textContent ?? "", /支付任务.*中断.*保留/);
+    const button = [...dialog.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+    assert.ok(button);
+    await act(async () => button.click());
+  };
+  try {
+    await act(async () => env.request().resolve([canvas("支付任务", 0, {
+      job_count: 1, active_count: 1, has_running_job: true, last_job_id: "run-1", last_job_status: "running",
+    })]));
+    await env.clickButton("取消运行");
+    assert.deepEqual(calls, []);
+    await choose("保留运行");
+    assert.deepEqual(calls, []);
+    await env.clickButton("取消运行");
+    await choose("确认取消运行");
+    assert.deepEqual(calls, ["run-1"]);
+  } finally {
+    cancel.mock.restore();
+    env.cleanup();
+  }
+});
+
 test("#1761 五画布样例：统计栏顺序、点击与下拉等价筛选、基数稳定、刷新同步与口径边界", async () => {
   const env = await mountTasksPage();
   const fiveCanvases: CanvasSummary[] = [
@@ -384,10 +413,10 @@ test("#1761 五画布样例：统计栏顺序、点击与下拉等价筛选、�
   try {
     await act(async () => env.request().resolve(fiveCanvases));
 
-    // 顺序与数值：全部任务 5、正在推进 5、实际运行中 2、风险发现 3
+    // 顺序与数值：全部任务 5、正在推进 5、实际运行中 2、有发现的任务 2
     const statsText = env.statsGroup()?.textContent ?? "";
-    assert.match(statsText, /全部任务5.*正在推进5.*实际运行中2.*风险发现3/);
-    assert.deepEqual(env.counters(), ["5", "5", "2", "3"]);
+    assert.match(statsText, /全部任务5.*正在推进5.*实际运行中2.*有发现的任务2/);
+    assert.deepEqual(env.counters(), ["5", "5", "2", "2"]);
     assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B", "画布 C", "画布 D", "画布 E"]);
 
     // 点击「实际运行中」统计按钮：仅显示 A、B，保留 B 原暂停进度提示，且统计基数保持稳定
@@ -395,7 +424,7 @@ test("#1761 五画布样例：统计栏顺序、点击与下拉等价筛选、�
     assert.equal(runningBtn.getAttribute("aria-pressed"), "true");
     assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B"]);
     assert.match(env.text(), /暂停中 · 2 个收尾/);
-    assert.deepEqual(env.counters(), ["5", "5", "2", "3"], "切换本地筛选时统计基数保持稳定");
+    assert.deepEqual(env.counters(), ["5", "5", "2", "2"], "切换本地筛选时统计基数保持稳定");
     assert.equal(env.requests.length, 1, "本地筛选复用同一批列表数据，不发新请求");
 
     // 点击「清除筛选」恢复全部 5 项
@@ -422,13 +451,13 @@ test("#1761 五画布样例：统计栏顺序、点击与下拉等价筛选、�
     await env.clickButton(/^全部任务5$/);
     assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B", "画布 C", "画布 D", "画布 E"]);
 
-    // 既有「正在推进」「风险发现」统计栏筛选回归通过且基数不变
+    // 既有「正在推进」「有发现的任务」统计栏筛选回归通过且基数不变
     await env.clickButton(/^正在推进5$/);
     assert.deepEqual(env.cardTitles(), ["画布 A", "画布 B", "画布 C", "画布 D", "画布 E"]);
-    assert.deepEqual(env.counters(), ["5", "5", "2", "3"]);
-    await env.clickButton(/^风险发现3$/);
+    assert.deepEqual(env.counters(), ["5", "5", "2", "2"]);
+    await env.clickButton(/^有发现的任务2$/);
     assert.deepEqual(env.cardTitles(), ["画布 A", "画布 C"]);
-    assert.deepEqual(env.counters(), ["5", "5", "2", "3"]);
+    assert.deepEqual(env.counters(), ["5", "5", "2", "2"]);
 
     // 切回「实际运行中」，并在下一次定时刷新中让 B 结束执行 -> 数字与明细同批更新
     await env.clickButton(/^实际运行中2$/);
@@ -443,7 +472,7 @@ test("#1761 五画布样例：统计栏顺序、点击与下拉等价筛选、�
       }),
       ...fiveCanvases.slice(2),
     ]));
-    assert.deepEqual(env.counters(), ["5", "4", "1", "3"]);
+    assert.deepEqual(env.counters(), ["5", "4", "1", "2"]);
     assert.deepEqual(env.cardTitles(), ["画布 A"]);
 
     // 键盘聚焦查看指标说明并按 Escape 关闭
@@ -702,7 +731,7 @@ test("#1747 切换日期首次请求返回 500 时不沿用上周任务和统计
       canvas("上周运行任务", 4, { job_count: 1, active_count: 1, execution_active_count: 1, has_running_job: true }),
       canvas("上周历史任务", 2, { job_count: 1, active_count: 0, execution_active_count: 0, has_running_job: false }),
     ]));
-    assert.deepEqual(env.counters(), ["2", "1", "1", "6"]);
+    assert.deepEqual(env.counters(), ["2", "1", "1", "2"]);
     assert.deepEqual(env.cardTitles(), ["上周运行任务", "上周历史任务"]);
 
     // 2) 切换到「今天」，首次请求返回 500：不得沿用上周的任务卡片或统计数字

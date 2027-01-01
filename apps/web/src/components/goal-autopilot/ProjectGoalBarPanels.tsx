@@ -239,14 +239,6 @@ export function GoalStatusStrips({
   const round = data.current_round;
   const inFlightPhase = inFlightJob ? (IN_FLIGHT_PHASE_META[inFlightJob.status] ?? IN_FLIGHT_PHASE_META.running) : null;
   const latestDecisionForOpenUI = currentRoundLatestDecision;
-  const evalOpenUI = useMemo(
-    () => (latestDecisionForOpenUI ? buildGoalEvaluationOpenUI(data, latestDecisionForOpenUI) : null),
-    [data, latestDecisionForOpenUI],
-  );
-  const evalMarkdown = useMemo(
-    () => (latestDecisionForOpenUI ? buildGoalEvaluationMarkdown(data, latestDecisionForOpenUI) : null),
-    [data, latestDecisionForOpenUI],
-  );
   const decisionJobIds = useMemo(
     () =>
       new Set(
@@ -268,6 +260,14 @@ export function GoalStatusStrips({
   const evalExpanded = evalToggleState?.key === evalDecisionKey
     ? evalToggleState.expanded
     : defaultEvalExpanded;
+  const evalOpenUI = useMemo(
+    () => (evalExpanded && latestDecisionForOpenUI ? buildGoalEvaluationOpenUI(data, latestDecisionForOpenUI) : null),
+    [evalExpanded, data, latestDecisionForOpenUI],
+  );
+  const evalMarkdown = useMemo(
+    () => (evalExpanded && latestDecisionForOpenUI ? buildGoalEvaluationMarkdown(data, latestDecisionForOpenUI) : null),
+    [evalExpanded, data, latestDecisionForOpenUI],
+  );
   const toggleEvalExpanded = () => {
     setEvalToggleState({ key: evalDecisionKey, expanded: !evalExpanded });
   };
@@ -408,7 +408,7 @@ export function GoalStatusStrips({
                 )}
               </div>
               <div className="ds-goal-strip-actions">
-                {evalOpenUI && (
+                {latestDecisionForOpenUI && (
                   <button
                     type="button"
                     className="ds-goal-btn ds-goal-btn-sm"
@@ -505,7 +505,7 @@ export function GoalStatusStrips({
                 )}
               </div>
               <div className="ds-goal-strip-actions">
-                {evalOpenUI && (
+                {latestDecisionForOpenUI && (
                   <button
                     type="button"
                     className="ds-goal-btn ds-goal-btn-sm"

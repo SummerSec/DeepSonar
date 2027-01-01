@@ -1275,9 +1275,13 @@ test("#2002 项目目标条：普通评估默认收起可展开且无重复条�
     reason_code: "no_new_surface",
     reason_detail: "当前暂无新增高价值攻击面。",
   });
+  // 两种详情生成器均读取 findings_summary，折叠时连输入也不应读取。
+  let reads = 0;
+  let loads = 0;
   const mocks = [
-    mock.method(goalAutopilotApi, "get", async () =>
-      makeResponse({
+    mock.method(goalAutopilotApi, "get", async () => {
+      loads++;
+      const response = makeResponse({
         ui_mode: "active",
         current_round: makeRound({ status: "active" }),
         in_flight_decision_job: {
@@ -1298,21 +1302,28 @@ test("#2002 项目目标条：普通评估默认收起可展开且无重复条�
         },
         latest_decision: decision,
         decisions: [decision],
-      }),
-    ),
+      });
+      return Object.defineProperty(response, "findings_summary", {
+        get() { reads++; return undefined; },
+      });
+    }),
   ];
 
   try {
-    await act(async () => {
+    const refresh = (refreshKey: number) => act(async () => {
       env.root.render(
         createElement(
           MemoryRouter,
           { initialEntries: [`/projects/${PROJECT_ID}/tasks`] },
-          createElement(ProjectGoalBar, { projectId: PROJECT_ID, projectActive: true }),
+          createElement(ProjectGoalBar, { projectId: PROJECT_ID, projectActive: true, refreshKey }),
         ),
       );
     });
 
+    await refresh(0);
+    await refresh(1);
+    assert.ok(loads >= 2);
+    assert.equal(reads, 0);
     const runningStrip = env.container.querySelector(".ds-goal-strip.is-running");
     assert.ok(runningStrip, "应渲染运行中条");
     assert.doesNotMatch(runningStrip.textContent ?? "", /pi \/ gpt-5\.4/);
@@ -1329,12 +1340,18 @@ test("#2002 项目目标条：普通评估默认收起可展开且无重复条�
     assert.ok(env.container.querySelector(".ds-goal-openui-surface"), "点击后应挂载 OpenUI");
     assert.equal(expandBtn.getAttribute("aria-expanded"), "true");
     assert.match(expandBtn.textContent ?? "", /收起评估详情/);
+    assert.ok(reads > 0);
 
     const evalHead = env.container.querySelector(".ds-goal-strip:not(.is-running) .ds-goal-strip-head");
     assert.doesNotMatch(evalHead?.textContent ?? "", /触发：/);
 
     await act(async () => { expandBtn.click(); });
     assert.equal(env.container.querySelector(".ds-goal-openui-surface"), null, "再次点击后应收起 OpenUI");
+    const before = loads;
+    reads = 0;
+    await refresh(2);
+    assert.ok(loads > before);
+    assert.equal(reads, 0);
   } finally {
     for (const m of mocks.reverse()) m.mock.restore();
     await env.cleanup();
