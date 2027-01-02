@@ -521,7 +521,7 @@ export async function createVerifyRound(
   if (active.length > 0) return null;
 
   const evidence = await collectEvidenceSnapshot(tx, findingId, (opts.finding.job_id as string) ?? null, opts.canvasId);
-  await syncVerificationMetadata(tx, opts.finding, opts.canvasId, evidence);
+  await syncVerificationMetadata(tx, opts.finding, opts.canvasId, evidence, opts.parentJobId);
   const signature = evidenceSignature(evidence);
   const existingRequirements = (openRound?.requirements_json ?? {}) as Record<string, unknown>;
   // Any open round without a runnable Job is scheduler-owned state that must
@@ -1049,7 +1049,7 @@ export async function closeVerifyRound(
 
   const originJobId = (finding.job_id as string) ?? null;
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId, (job.canvas_id as string | null) ?? null);
-  await syncVerificationMetadata(tx, finding, (job.canvas_id as string | null) ?? null, evidence);
+  await syncVerificationMetadata(tx, finding, (job.canvas_id as string | null) ?? null, evidence, jobId);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (opts.jobStatus === "succeeded" && strategy.ok && String(opts.proposedVerdict ?? "").toLowerCase() === "confirmed") {
     await applyVulnologyInVerifyTx(tx, {
@@ -1309,7 +1309,7 @@ export async function maybeReverifyAfterFollowup(
 
   const originJobId = (finding.job_id as string) ?? null;
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId, (job.canvas_id as string | null) ?? null);
-  await syncVerificationMetadata(tx, finding, (job.canvas_id as string | null) ?? null, evidence);
+  await syncVerificationMetadata(tx, finding, (job.canvas_id as string | null) ?? null, evidence, selfJobId);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (strategy.ok) {
     await applyVulnologyInVerifyTx(tx, {

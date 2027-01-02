@@ -263,7 +263,8 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 - `failExecution`、`finalizeJob` 和 Reaper 同事务提交任务、执行记录、快照和实际撤权。模型主执行、观测记忆和控制授权的撤销时间、原因保存在各自授权表。撤权失败、强制审计拒绝、连接、权限或结构错误都向上传播。事务回滚时已追加的审计也回滚。
 - 对终态转换、终态批量撤销和验证门禁的审计副本（`job.status_transition`、`job_token.revoke`、`finding.verify_gate`）用保存点隔离 [INSERT 的特定存储及锁错误](../../apps/scheduler/src/domains/job-lifecycle/transition-audit.ts)。沿用追加权限，临时锁超时不延长更短的外层设置，退出保存点时恢复。失败按 Job、资源 ID、动作和 SQLSTATE 告警并累计 `deepsonar_job_transition_audit_failures_total`；可按告警中的 ID 核对授权表，不伪造审计成功或重放撤权。主动撤销、定向撤销和其他强制审计不适用。
 - 启动对账把中断的运行任务和外部效果未确认的准备任务标为孤儿时，也隔离状态审计副本。重排为待执行、人工取消仍要求写入审计，失败则整笔回滚。
-- [验证轮次](../../apps/scheduler/src/verify.ts)创建、完成、补证和终态恢复共用门禁审计。隔离范围仅限旁证写入，证据读取和业务判定不变。[验证升级](../../apps/scheduler/src/verify-escalation.ts)依据 `finding.verification_escalation` 去重并计算 UTC 日额度，必须读写成功；缺失计数不能按零处理，读写失败时回滚本次决策。
+- [验证轮次](../../apps/scheduler/src/verify.ts)创建、完成、补证和终态恢复共用门禁审计。门禁只隔离旁证写入，证据读取和业务判定不变。[验证升级](../../apps/scheduler/src/verify-escalation.ts)依据 `finding.verification_escalation` 去重并计算 UTC 日额度，必须读写成功；缺失计数不能按零处理，读写失败时回滚本次决策。
+- [验证描述自动同步](../../apps/scheduler/src/verify-metadata.ts)依赖两份独立事实。[人工回退](09-interface-specs.md#证据绑定的元数据更正)需要原审计，因此描述更新与 `finding.verification_metadata.correct` 共用保存点。只有审计插入临时缩短锁等待。遇到上述可隔离的存储或锁错误时，两项写入一起回滚，保留原描述并按任务和记录 ID 告警，主终态与轮次继续提交。描述更新失败、审计缺少写入凭证、权限或结构错误仍回滚外层事务。人工修改和回退始终要求修改与审计一起提交。
 - Dispatcher 只对明确的数据库冲突和 `XX000` 有界重试结算事务，不重放执行器或销毁请求。未确认提交时告警并停止续租，保留资源等 Reaper 接管。已观测执行在失败事务内登记待收尾凭证，提交后按原归属清理，再推进计划和画布。进程中断后由 Reaper 接续。
 - 超时与租约扫描保持独立。执行截止已过时，普通停滞、在途工具停滞和租约扫描均让给超时扫描，即使租约仍有效。按 `started_at + timeout_sec` 推算截止、批次降级逐行处理或暂时跳过锁行时沿用同一判据。某个工具停滞任务结算失败后，本轮普通停滞扫描不会再次领取它。同一调度进程共享原 Job、Attempt 和沙箱的在途销毁；Reaper 在凭证中记录已成功的外部清理，重试画布收尾时跳过该步骤。
 

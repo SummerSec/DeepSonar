@@ -2,6 +2,7 @@ import type postgres from "postgres";
 import { insertAuditLog, type InsertAuditLogEntry } from "../../audit.js";
 import { inc } from "../../metrics.js";
 import type { sql } from "../../db.js";
+import type { SqlExecutor } from "../../db-types.js";
 
 export type JobStatusTransitionTrigger =
   | "finalize"
@@ -62,19 +63,26 @@ export async function recordJobStatusTransitionAudit(
   });
 }
 
-/** 仅隔离状态、撤权及验证门禁的审计副本。参与升级决策和额度计数的记录必须在外层事务写入。 */
+/** 自动描述更新依赖审计才能撤销，必须与审计共用保存点。其他业务写入不在这里降级。 */
 export async function insertTerminalAudit(
-  tx: typeof sql & Partial<Pick<postgres.TransactionSql, "savepoint">>,
-  entry: InsertAuditLogEntry & { action: "job.status_transition" | "job_token.revoke" | "finding.verify_gate" },
-  context: { jobId: string; trigger: JobStatusTransitionTrigger | "token_revoke" | "verify_gate"; attemptId?: string | null; from?: string; to?: string },
-): Promise<void> {
+  tx: SqlExecutor & Partial<Pick<postgres.TransactionSql, "savepoint">>,
+  entry: InsertAuditLogEntry & (
+    | { action: "job.status_transition" | "job_token.revoke" | "finding.verify_gate" }
+    | { action: "finding.verification_metadata.correct"; updateMetadata: (tx: SqlExecutor) => Promise<void> }
+  ),
+  context:
+    | { jobId: string; trigger: JobStatusTransitionTrigger | "token_revoke" | "verify_gate"; attemptId?: string | null; from?: string; to?: string }
+    | { jobId: string; trigger: "verify_metadata"; findingId: string },
+): Promise<boolean> {
   if (!tx.savepoint) {
+    if (entry.action === "finding.verification_metadata.correct") throw new Error("自动同步验证描述需要事务保存点");
     await insertAuditLog(tx, entry);
-    return;
+    return true;
   }
   let insertError: unknown;
   try {
     await tx.savepoint(async sp => {
+      if (entry.action === "finding.verification_metadata.correct") await entry.updateMetadata(sp);
       // 成功释放保存点不会恢复 SET LOCAL；失败回滚则由 PostgreSQL 自动恢复。
       const [timeout] = await sp<{ ms: number }[]>`SELECT setting::int AS ms FROM pg_settings WHERE name='lock_timeout'`;
       const shorten = timeout.ms === 0 || timeout.ms > 50;
@@ -83,6 +91,7 @@ export async function insertTerminalAudit(
       if (!written.id) throw new Error("终态审计未返回写入凭证");
       if (shorten) await sp`SELECT set_config('lock_timeout', ${`${timeout.ms}ms`}, true)`;
     });
+    return true;
   } catch (error) {
     const code = error instanceof Error && "code" in error ? error.code : null;
     // 只处理审计 INSERT 的存储异常或锁等待；保存点、连接、权限、结构与业务拒绝均向上传播。
@@ -91,5 +100,6 @@ export async function insertTerminalAudit(
     console.error("[scheduler] 终态审计写入失败", {
       ...context, action: entry.action, resourceId: entry.resourceId, projectId: entry.projectId, code,
     });
+    return false;
   }
 }

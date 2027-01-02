@@ -13,6 +13,7 @@ test("#2200 终态提交、审计隔离与沙箱清理", { skip: !databaseUrl },
   url.pathname = `/${name}`;
   process.env.DATABASE_URL = url.toString();
   process.env.AGENT_MODE = "fake";
+  process.env.DEEPSONAR_VULNOLOGY_ENABLED = "false"; // 只测本地数据库，不启动外部验证。
   const { asSqlExecutor } = await import("./db-types.js");
   const { recordJobStatusTransitionAudit } = await import("./domains/job-lifecycle/transition-audit.js");
   const { migrate, sql } = await import("./db.js");
@@ -203,8 +204,167 @@ test("#2200 终态提交、审计隔离与沙箱清理", { skip: !databaseUrl },
     const rounds = () => sql`SELECT r.status, r.finished_at, r.requirements_json->>'eligibility' AS eligibility,
         f.verify_status, (SELECT count(*)::int FROM audit_logs WHERE resource_id=f.id::text AND action='finding.verify_gate') AS audits
       FROM finding_verification_rounds r JOIN findings f ON f.id=r.finding_id WHERE f.id=${finding}`;
-    return { id, finding, complete, rounds };
+    return { id, origin, finding, complete, rounds };
   }
+
+  async function pairedFacts(followup = false) {
+    const { id, origin, finding, rounds } = await verification(followup);
+    const [{ canvas_id }] = await sql`SELECT canvas_id FROM jobs WHERE id=${id}`;
+    if (followup) await sql`INSERT INTO finding_verification_rounds(finding_id,attempt,status,requirements_json)
+      VALUES(${finding},1,'pending','{"eligibility":"waiting_evidence"}')`;
+    const anchors = { review_fact_id: randomUUID(), test_fact_id: randomUUID() };
+    const fields = { subject_revision: "revision-2", scope: { canvas_id, source_job_id: origin, asset_version_ids: [] }, anchors };
+    const original = { change_id: randomUUID(), reversible: true, fields: { ...fields, subject_revision: "revision-1" } };
+    await sql`UPDATE findings SET profile='quality.bug',raw_json=${sql.json({ verification_metadata: original })} WHERE id=${finding}`;
+    for (const kind of ["review", "test"] as const) {
+      const source = randomUUID();
+      await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
+        VALUES(${source},${projectId},${canvas_id},${kind},'succeeded','{}')`;
+      await sql`INSERT INTO canvas_nodes(id,canvas_id,job_id,node_type,title,status,body_json,verification_status)
+        VALUES(${anchors[`${kind}_fact_id`]},${canvas_id},${source},'fact','合成记录','succeeded',${sql.json({ verification: {
+          finding_id: finding, evidence_kind: kind, subject_revision: fields.subject_revision, outcome: "supports",
+          expected: "合计为三", actual: "合计为四", steps: ["合并两条样例记录"],
+        } })},'unverified')`;
+    }
+    const event_id = randomUUID(), owner = (await state(id)).attempt_id;
+    const finish = () => ingestEvent(id, { v: 1, type: "done", event_id,
+      payload: { summary: "合成记录已处理完毕。", ...(followup ? {} : { verdict: "confirmed" }) } }, owner);
+    const read = async () => {
+      const [row] = await sql`SELECT raw_json->'verification_metadata' AS metadata FROM findings WHERE id=${finding}`;
+      const audits = await sql`SELECT action,before_json,after_json FROM audit_logs WHERE resource_id=${finding}
+        AND action IN ('finding.verification_metadata.correct','finding.verification_metadata.revert') ORDER BY id`;
+      return { metadata: row.metadata, audits: [...audits] };
+    };
+    return { id, finding, rounds, finish, original, fields, read };
+  }
+
+  for (const fault of ["正常", "XX000", "维护锁"] as const) {
+    for (const route of ["验证完成", "补证完成", "超时恢复"] as const) {
+      await t.test(`双事实描述同步：${route} / ${fault}`, async ctx => {
+        const errors = ctx.mock.method(console, "error", () => {});
+        const { id, finding, rounds, finish, original, fields, read } = await pairedFacts(route === "补证完成");
+        const recover = route === "超时恢复";
+        if (recover) await expire(id, true);
+        const close = async () => {
+          if (recover) assert.deepEqual((await tick()).failedSteps, []);
+          else await finish();
+        };
+        if (fault === "正常") await close();
+        else await withAuditFault(fault, close);
+        const status = recover ? "timeout" : "succeeded";
+        await check(id, status, Number(fault === "正常"));
+        const result = await read();
+        if (fault === "正常") {
+          assert.deepEqual(result.metadata.fields, fields);
+          assert.equal(result.metadata.reversible, true);
+          assert.notEqual(result.metadata.change_id, original.change_id);
+          assert.deepEqual(result.audits, [{ action: "finding.verification_metadata.correct", before_json: original, after_json: result.metadata }]);
+        } else {
+          assert.deepEqual(result, { metadata: original, audits: [] });
+          assert.ok(errors.mock.calls.some(({ arguments: [, entry] }) => entry?.action === "finding.verification_metadata.correct"
+            && entry.findingId === finding && entry.jobId === id && entry.code === (fault === "XX000" ? fault : "55P03")));
+        }
+        const before = await rounds();
+        assert.equal(before.length, 1);
+        assert.ok(before[0].finished_at);
+        assert.equal(before[0].status, recover ? "failed" : "confirmed");
+        assert.equal(before[0].verify_status, recover ? "pending" : "confirmed");
+        if (recover) {
+          assert.equal((await state(id)).closeout, "completed");
+          await recoverVerifyJobTerminal(id, "timeout");
+        }
+        await close();
+        await check(id, status, Number(fault === "正常"));
+        assert.deepEqual(await read(), result);
+        assert.deepEqual([...await rounds()], [...before]);
+        if (recover) assert.equal(destroyed.filter(x => x === id).length, 1);
+      });
+    }
+  }
+  await t.test("自动描述的业务写入、权限、连接和结构错误均须回滚主事务", async () => {
+    const { id, read, finish, original, rounds } = await pairedFacts();
+    for (const [table, code] of [
+      ["findings", "XX000"], ["findings", "55P03"], ["audit_logs", "42501"], ["audit_logs", "42P01"],
+      ["audit_logs", "08006"], ["audit_logs", "57P01"], ["audit_logs", "23514"],
+    ] as const) {
+      const change = table === "findings" ? "UPDATE OF raw_json" : "INSERT";
+      const condition = table === "findings" ? "OLD.raw_json->'verification_metadata' IS DISTINCT FROM NEW.raw_json->'verification_metadata'"
+        : "NEW.action='finding.verification_metadata.correct'";
+      await sql.unsafe(`CREATE TRIGGER reject_metadata BEFORE ${change} ON ${table} FOR EACH ROW WHEN (${condition}) EXECUTE FUNCTION reject_audit('${code}')`);
+      try {
+        if (code === "55P03") {
+          await assert.rejects(finish(), error => error instanceof Error && "code" in error && error.code === "DATABASE_CONFLICT_EXHAUSTED"
+            && error.cause instanceof Error && "code" in error.cause && error.cause.code === code);
+        } else await assert.rejects(finish(), { code });
+        await check(id, "running", 0);
+        assert.deepEqual(await read(), { metadata: original, audits: [] });
+        assert.equal((await rounds())[0].status, "running");
+      } finally { await sql`DROP TRIGGER reject_metadata ON ${sql(table)}`; }
+    }
+    await sql`CREATE FUNCTION omit_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$`;
+    await sql`CREATE TRIGGER omit_metadata BEFORE INSERT ON audit_logs FOR EACH ROW
+      WHEN (NEW.action='finding.verification_metadata.correct') EXECUTE FUNCTION omit_audit()`;
+    try {
+      await assert.rejects(finish(), /终态审计未返回写入凭证/);
+      await check(id, "running", 0);
+      assert.deepEqual(await read(), { metadata: original, audits: [] });
+    } finally { await sql`DROP TRIGGER omit_metadata ON audit_logs`; }
+    await finish();
+    await check(id, "succeeded", 1);
+  });
+  await t.test("描述沿用外层锁等待，仅审计插入临时缩短，成功和回滚后都恢复", async () => {
+    const { changeVerificationMetadata } = await import("./verify-metadata.js");
+    const { lockCanvasForConvergence } = await import("./core.js");
+    const { id, finding, fields, original, read } = await pairedFacts();
+    const source = { projectId, findingId: finding, canvasId: fields.scope.canvas_id };
+    await sql`CREATE FUNCTION check_projection_timeout() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF current_setting('lock_timeout') <> '317ms' THEN RAISE EXCEPTION '描述更新错误地使用了审计超时'; END IF;
+      RETURN NEW; END $$`;
+    await sql`CREATE TRIGGER check_timeout BEFORE UPDATE OF raw_json ON findings FOR EACH ROW EXECUTE FUNCTION check_projection_timeout()`;
+    try {
+      for (const fault of ["53100", "58030", null]) {
+        await sql.begin(async tx => {
+          await tx`SET LOCAL lock_timeout='317ms'`;
+          if (fault) await tx.unsafe(`CREATE TRIGGER reject_projection_audit BEFORE INSERT ON audit_logs FOR EACH ROW
+            WHEN (NEW.action='finding.verification_metadata.correct') EXECUTE FUNCTION reject_audit('${fault}')`);
+          assert.ok(await lockCanvasForConvergence(asSqlExecutor(tx), source.canvasId));
+          const changed = await changeVerificationMetadata(tx, source, { jobId: id });
+          assert.equal(Boolean(changed), !fault);
+          assert.equal((await tx`SHOW lock_timeout`)[0].lock_timeout, "317ms");
+          if (fault) await tx`DROP TRIGGER reject_projection_audit ON audit_logs`;
+        });
+        const result = await read();
+        if (fault) assert.deepEqual(result, { metadata: original, audits: [] });
+        else {
+          assert.deepEqual(result.metadata.fields, fields);
+          assert.equal(result.audits.length, 1);
+        }
+      }
+    } finally { await sql`DROP TRIGGER check_timeout ON findings`; }
+  });
+  await t.test("人工修改和回退均要求对应审计成功", async ctx => {
+    const { default: Fastify } = await import("fastify");
+    const { registerFindingVerificationRoutes } = await import("./domains/finding-verification/routes.js");
+    const { finding, fields, original, read } = await pairedFacts();
+    const app = Fastify();
+    ctx.after(() => app.close());
+    app.addHook("onRequest", async request => {
+      request.actor = { type: "user", id: "fixture", name: "fixture", projectId, scopes: ["findings:read", "findings:write"] };
+    });
+    registerFindingVerificationRoutes(app);
+    for (const action of ["correct", "revert"]) {
+      const before = await read();
+      const post = () => app.inject({ method: "POST", url: `/findings/${finding}/verification-metadata`,
+        payload: { action, expected_change_id: before.metadata.change_id, ...(action === "correct" ? { fields } : {}) } });
+      await withAuditFault("XX000", async () => { assert.equal((await post()).statusCode, 500); });
+      assert.deepEqual(await read(), before);
+      assert.equal((await post()).statusCode, 200);
+      const after = await read();
+      assert.equal(after.audits.length, before.audits.length + 1);
+      assert.deepEqual(after.metadata.fields, action === "correct" ? fields : original.fields);
+      assert.equal(after.metadata.reversible, action === "correct");
+    }
+  });
   await t.test("升级决策读取审计受阻时，不把未知日计数当成零", async () => {
     const { assessEscalation } = await import("./verify-escalation.js");
     await sql.begin(async blocker => {
