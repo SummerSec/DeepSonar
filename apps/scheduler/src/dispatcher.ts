@@ -204,7 +204,7 @@ import { canvasScheduleBlocksDispatch } from "./task-schedule.js";
 import { canvasExecutionIsPaused } from "./task-execution-control.js";
 import { readPlatformClaimsControl } from "./domains/platform-claims/store.js";
 import { hostDiskAllowsDispatch, refreshHostDiskPressure } from "./host-disk.js";
-import { openSandboxAllowsDispatch, refreshOpenSandboxServerStatus } from "./opensandbox-health.js";
+import { openSandboxAllowsDispatch, recordOpenSandboxClaimGate, refreshOpenSandboxServerStatus, resetOpenSandboxClaimGate } from "./opensandbox-health.js";
 import {
   OPENSANDBOX_CREATE_CIRCUIT_OPEN,
   openSandboxCreateCircuitAllowsClaim,
@@ -364,6 +364,7 @@ function scheduleCreateCircuitCooldownWake(): void {
 }
 
 export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateCircuitProbe | null })[]> {
+  const generation = dispatcherGeneration;
   let createProbe: CreateCircuitProbe | null = null; // claim-time half-open probe identity
   let uploadTrialAttemptId: string | undefined;
   if (managesHostDockerRuntime()) {
@@ -381,12 +382,13 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
   }
   if (config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
     const server = await refreshOpenSandboxServerStatus();
+    // 停机前发出的探测不能在新一轮启动后重新挂定时器或放行领取。
+    if (generation !== dispatcherGeneration) return [];
     if (!openSandboxAllowsDispatch(server)) {
-      console.error(
-        `[dispatcher] OPENSANDBOX_SERVER ${server.level} at ${server.domain}: new claims paused`,
-      );
+      recordOpenSandboxClaimGate(server.error ?? server.level, server.checkedAt);
       return [];
     }
+    recordOpenSandboxClaimGate(null, server.checkedAt);
     const upload = await probeOpenSandboxUploadBeforeDispatch();
     if (!upload.ok) {
       const { state, lastTripReason } = openSandboxUploadCircuitStatus();
@@ -1941,6 +1943,7 @@ export function kickDispatcher() {
 export function startDispatcher() {
   dispatcherStopped = false;
   dispatcherGeneration++;
+  resetOpenSandboxClaimGate();
   let stopped = false;
   // Wire schedule wake before any kick so future start_at can re-arm safely.
   bindScheduleWake(() => { if (!stopped) kickDispatcher(); });
@@ -1960,6 +1963,7 @@ export function startDispatcher() {
     dispatcherGeneration++;
     kickAgain = false;
     unbindScheduleWake();
+    resetOpenSandboxClaimGate();
     if (timer) clearInterval(timer);
     stopWorkerHealthLoop();
     void stopListening();
