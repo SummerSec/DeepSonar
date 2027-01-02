@@ -75,7 +75,12 @@ function SidebarField({ label, children }: { label: string; children: ReactNode 
   );
 }
 
-type DispositionDraft = { projectId: string; note?: string; picker?: DuplicateDraft };
+type FindingDraft = {
+  projectId: string;
+  note?: string;
+  picker?: DuplicateDraft;
+  comment?: { text: string; sending: boolean };
+};
 
 export function FindingDetailPanel({ findingId, onClose }: { findingId: string; onClose: () => void }) {
   const { me, permissionRevision, loading, statusError, refresh } = useAuth();
@@ -86,7 +91,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   const forbidden = isAccessDeniedError(statusError) || denied?.scope === scope || (!checking && !canAccessAnyScope(me, ["findings:read"]));
   const unavailable = Boolean(statusError) && !isAccessDeniedError(statusError);
   // 仅在当前抽屉内暂存用户输入。短暂断网时卸载私有内容，切换范围或撤权则丢弃输入。
-  const [draft, setDraft] = useState<DispositionDraft>();
+  const [draft, setDraft] = useState<FindingDraft>();
   useEffect(() => setDraft(undefined), [scope, forbidden]);
   const drawer = (
     <MotionDrawerShell aria-label="Finding 详情" maxWidthClass="max-w-[1040px]" onClose={onClose}>
@@ -98,7 +103,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
           <button type="button" autoFocus className="secondary-button" onClick={onClose}>关闭</button>
         </div>
       ) : <FindingDetailContent key={permissionRevision} findingId={findingId} onClose={onClose} onReadDenied={onReadDenied}
-        draft={draft} setDraft={setDraft} canDispose={canAccessAnyScope(me, ["findings:write"])} />}
+        draft={draft} setDraft={setDraft} canWrite={canAccessAnyScope(me, ["findings:write"])} />}
     </MotionDrawerShell>
   );
   return typeof document !== "undefined" ? createPortal(drawer, document.body) : drawer;
@@ -123,13 +128,13 @@ function dispositionError(error: unknown): string {
 
 type ReadReason = "read" | "saved" | "checkAccess";
 
-function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose, draft, setDraft }: {
-  draft: DispositionDraft | undefined;
-  setDraft: React.Dispatch<React.SetStateAction<DispositionDraft | undefined>>;
+function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draft, setDraft }: {
+  draft: FindingDraft | undefined;
+  setDraft: React.Dispatch<React.SetStateAction<FindingDraft | undefined>>;
   findingId: string;
   onClose: () => void;
   onReadDenied: (saved?: boolean) => void;
-  canDispose: boolean;
+  canWrite: boolean;
 }) {
   const confirm = useConfirmDialog();
   const detailSignal = useRef<AbortSignal | null>(null);
@@ -139,13 +144,15 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose, dr
   const [loaded, setDetail] = useState<FindingDetail | null>(null);
   const detail = loaded?.finding.id.toLowerCase() === findingId.toLowerCase() ? loaded : null;
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [working, setBusy] = useState(false);
   const [verificationAction, setVerificationAction] = useState<"needs_human" | "verify" | "review" | "test" | null>(null);
   const { message, flash, clear } = useFlashMessage(2800);
   const currentDraft = draft?.projectId === detail?.finding.project_id ? draft : undefined;
   const note = currentDraft?.note ?? detail?.finding.disposition_note ?? "";
   const [verifyReason, setVerifyReason] = useState("");
-  const [comment, setComment] = useState("");
+  const comment = currentDraft?.comment?.text ?? "";
+  const busy = working || Boolean(currentDraft?.comment?.sending);
+  const posting = useRef<AbortSignal | null>(null);
   const [linkUrl, setLinkUrl] = useState("");
   const [linkTitle, setLinkTitle] = useState("");
   const [linkType, setLinkType] = useState<FindingLink["link_type"]>("related");
@@ -230,7 +237,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose, dr
 
   const setDisposition = async (change: FindingDispositionChange) => {
     const signal = detailSignal.current;
-    if (!canDispose || busy || !signal || signal.aborted) return "暂时无法保存处置";
+    if (!canWrite || busy || !signal || signal.aborted) return "暂时无法保存处置";
     setBusy(true);
     setError(null);
     clear();
@@ -240,7 +247,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose, dr
         note: note.trim() || undefined,
       });
       if (signal.aborted) return null;
-      setDraft(undefined);
+      setDraft(previous => previous?.comment ? { projectId: previous.projectId, comment: previous.comment } : undefined);
       setDetail(current => current && { ...current, finding: { ...current.finding, ...saved } });
       if (await reload("saved")) flash("状态已更新");
       return null;
@@ -318,11 +325,22 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose, dr
   };
 
   const submitComment = async () => {
-    if (!comment.trim()) return;
+    const signal = detailSignal.current;
+    if (!canWrite || !f || !comment.trim() || busy || !signal || signal.aborted || posting.current === signal) return;
+    posting.current = signal;
     setBusy(true);
+    const pending = { text: comment, sending: true };
+    setDraft({ ...currentDraft, projectId: f.project_id, comment: pending });
+    // 临时鉴权失败可能卸载正文，回包只结算原草稿，不能覆盖新记录或同文的新输入。
+    const settle = (saved: boolean) => setDraft(previous => previous?.comment === pending
+      ? { ...previous, comment: saved ? undefined : { text: comment, sending: false } }
+      : previous);
+    setError(null);
+    clear();
     try {
       const r = await api.addFindingComment(findingId, comment.trim(), true);
-      setComment("");
+      settle(true);
+      if (signal.aborted) return;
       if (r.hub?.hub_queued) {
         flash("评论已发布，已唤醒 Hub");
       } else if (isConfirmed && r.hub?.reason === "hub_paused") {
@@ -334,9 +352,14 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose, dr
       }
       await reload();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      settle(false);
+      if (signal.aborted) return;
+      const denied = isAccessDeniedError(e);
+      if (denied) await reload("checkAccess");
+      if (!signal.aborted) setError(denied ? "当前无权发表评论" : "未能确认评论提交结果，请刷新后核对");
     } finally {
-      setBusy(false);
+      if (posting.current === signal) posting.current = null;
+      if (!signal.aborted) setBusy(false);
     }
   };
 
@@ -640,7 +663,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose, dr
                     </h2>
                   </div>
 
-                  {isConfirmed && (
+                  {canWrite && isConfirmed && (
                     <p className="mb-3 rounded-lg bg-acc-500/[.06] px-3 py-2 text-[11px] leading-5 text-zinc-500 ring-1 ring-acc-400/15">
                       评论将同步至画布并唤醒 Hub
                     </p>
@@ -671,7 +694,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose, dr
                             <span className="font-mono text-[10px] text-zinc-600">
                               {formatTime(c.created_at)}
                             </span>
-                            <button
+                            {canWrite && <button
                               type="button"
                               className="ml-auto rounded p-1 text-zinc-600 hover:text-red-300"
                               disabled={busy}
@@ -687,7 +710,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose, dr
                               }}
                             >
                               <Trash size={12} />
-                            </button>
+                            </button>}
                           </div>
                           <div className="px-3 py-3">
                             <MarkdownView markdown={c.body} scrollable={false} />
@@ -697,8 +720,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose, dr
                     ))}
                   </div>
 
-                  {/* New comment */}
-                  <div className="mt-2 flex gap-3">
+                  {canWrite && <div className="mt-2 flex gap-3">
                     <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-acc-500/15 font-mono text-[10px] text-acc-300 ring-1 ring-acc-400/20">
                       me
                     </span>
@@ -707,8 +729,12 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose, dr
                         写评论
                       </div>
                       <textarea
+                        aria-label="写评论"
+                        aria-busy={currentDraft?.comment?.sending}
+                        readOnly={currentDraft?.comment?.sending}
                         value={comment}
-                        onChange={(e) => setComment(e.target.value)}
+                        onChange={event => setDraft({ ...currentDraft, projectId: f.project_id,
+                          comment: { text: event.target.value, sending: false } })}
                         placeholder="讨论处置、复现、修复方案… 支持 Markdown"
                         rows={4}
                         className="w-full resize-y bg-transparent px-3 py-3 text-[13px] leading-6 text-zinc-200 outline-none placeholder:text-zinc-600"
@@ -724,7 +750,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose, dr
                         </button>
                       </div>
                     </div>
-                  </div>
+                  </div>}
                 </section>
 
                 {/* Collapsed technical */}
@@ -800,7 +826,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canDispose, dr
               {/* ── Sidebar: like GH issue meta ── */}
               <aside className="min-w-0 px-5 py-5 sm:px-6 lg:px-4">
                 <SidebarField label="状态">
-                  {canDispose ? <FindingDispositionEditor key={f.id} finding={f} busy={busy}
+                  {canWrite ? <FindingDispositionEditor key={f.id} finding={f} busy={busy}
                     note={note} onNoteChange={value => setDraft({ ...currentDraft, projectId: f.project_id, note: value })}
                     picker={currentDraft?.picker} onPickerChange={picker => setDraft({ ...currentDraft, projectId: f.project_id, picker })}
                     onChange={setDisposition} onReadDenied={onReadDenied} />

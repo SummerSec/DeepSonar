@@ -450,6 +450,17 @@ test("#2102 真实登录区分权限核实、授权和拒绝，切号或切换�
   }
 });
 
+const commentField = () => document.querySelector<HTMLTextAreaElement>('textarea[placeholder^="讨论处置"]');
+
+async function writeComment(value: string) {
+  const field = commentField();
+  assert.ok(field);
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(field, value);
+    field.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+}
+
 test("#2102 同范围复核不重挂，临时失败先隐藏，权限恢复后续编，变更范围清除草稿", async (t) => {
   const env = await setup();
   const status = await api.authStatus();
@@ -469,6 +480,7 @@ test("#2102 同范围复核不重挂，临时失败先隐藏，权限恢复后�
     return { ...detail, finding: { ...detail.finding, project_id: actor.project_id } };
   });
   const candidates = t.mock.method(api, "findingDuplicates", async () => ({ items: [{ ...target, project_id: actor.project_id }] }));
+  const comments = t.mock.method(api, "addFindingComment", async () => assert.fail("恢复草稿不得发布评论"));
   let session!: ReturnType<typeof useAuth>;
   function Probe({ id }: { id: string }) {
     session = useAuth();
@@ -481,6 +493,7 @@ test("#2102 同范围复核不重挂，临时失败先隐藏，权限恢复后�
   const picker = () => document.querySelector<HTMLButtonElement>('[aria-label="关联原记录"]');
   const refresh = () => act(async () => session.refresh());
   const edit = async () => {
+    await writeComment("私有评论草稿");
     await act(async () => dispositionButton("重复（已提交）").click());
     await act(async () => picker()!.click());
     await act(async () => document.querySelector<HTMLButtonElement>('[role="option"]')!.click());
@@ -490,10 +503,12 @@ test("#2102 同范围复核不重挂，临时失败先隐藏，权限恢复后�
     });
   };
   const checkDraft = () => {
+    assert.equal(commentField()?.value, "私有评论草稿", "权限恢复后保留尚未提交的普通评论");
     assert.equal(note()?.value, "私有草稿");
     assert.match(picker()?.textContent ?? "", /原始记录/);
   };
   const checkCleared = () => {
+    assert.equal(commentField()?.value, "");
     assert.equal(note()?.value, "同一问题");
     assert.equal(picker(), null);
   };
@@ -512,6 +527,13 @@ test("#2102 同范围复核不重挂，临时失败先隐藏，权限恢复后�
     assert.ok(document.activeElement === textarea);
     assert.deepEqual([textarea.selectionStart, textarea.selectionEnd], [1, 3]);
     checkDraft();
+    const comment = commentField()!;
+    comment.focus();
+    comment.setSelectionRange(2, 5);
+    await refresh();
+    assert.ok(document.activeElement === comment);
+    assert.deepEqual([comment.selectionStart, comment.selectionEnd], [2, 5]);
+    checkDraft();
     for (const kind of ["me", "status"] as const) {
       failure = kind;
       await refresh();
@@ -519,7 +541,8 @@ test("#2102 同范围复核不重挂，临时失败先隐藏，权限恢复后�
       assert.doesNotMatch(document.body.textContent ?? "", /私有|原始记录|不可回显/);
       assert.equal(note(), null);
       assert.equal(picker(), null);
-      assert.doesNotMatch(JSON.stringify([localStorage, window.sessionStorage]), /私有草稿|target-a/);
+      assert.equal(commentField(), null);
+      assert.doesNotMatch(JSON.stringify([localStorage, window.sessionStorage]), /私有草稿|私有评论草稿|target-a/);
       failure = null;
       await act(async () => dispositionButton("重新确认").click());
       checkDraft();
@@ -527,6 +550,7 @@ test("#2102 同范围复核不重挂，临时失败先隐藏，权限恢复后�
     actor.scopes = ["findings:read"];
     await refresh();
     assert.equal(note(), null);
+    assert.equal(commentField(), null);
     assert.equal(picker(), null);
     actor.scopes.push("findings:write");
     await refresh();
@@ -554,6 +578,88 @@ test("#2102 同范围复核不重挂，临时失败先隐藏，权限恢复后�
     await act(async () => session.setToken(""));
     await act(async () => session.setToken(crypto.randomUUID()));
     checkCleared();
+    assert.equal(comments.mock.callCount(), 0);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("#2102 普通评论独立于处置草稿，重试、刷新和迟到回包不重复发布或误清新输入", async (t) => {
+  const env = await setup();
+  const status = await api.authStatus();
+  let unavailable = false;
+  api.authStatus = async () => {
+    if (unavailable) throw Object.assign(new Error("临时不可用"), { status: 503 });
+    return status;
+  };
+  const reads = t.mock.method(api, "finding", async (id: string) => dispositionDetail(id, false));
+  t.mock.method(api, "findingDuplicates", async () => ({ items: [target] }));
+  t.mock.method(api, "setFindingDisposition", async (id: string) => finding(id));
+  const posted = { id: "comment", finding_id: "记录甲", body: "合成评论", author_type: "user",
+    author_id: "user-a", author_name: "经办人", created_at: "2027-01-01T00:00:00Z" };
+  let request = deferred<typeof posted>();
+  const send = t.mock.method(api, "addFindingComment", () => request.promise);
+  let session!: ReturnType<typeof useAuth>;
+  function Probe({ id }: { id: string }) {
+    session = useAuth();
+    return id ? <FindingDetailPanel findingId={id} onClose={() => {}} /> : null;
+  }
+  const render = (id: string) => act(async () => env.root.render(<MemoryRouter><AuthProvider><ConfirmDialogProvider>
+    <Probe id={id} />
+  </ConfirmDialogProvider></AuthProvider></MemoryRouter>));
+  const click = (text: string) => act(async () => dispositionButton(text).click());
+  const note = () => document.querySelector<HTMLTextAreaElement>('textarea[placeholder^="状态备注"]')!;
+  try {
+    await render("记录甲");
+    await writeComment("未提交评论");
+    await render("");
+    await render("记录甲");
+    assert.equal(commentField()?.value, "");
+    await writeComment(" 合成评论 ");
+    await click("接受");
+    assert.equal(commentField()?.value, " 合成评论 ", "处置成功不得清空评论");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(note(), "未保存处置");
+      note().dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("重复（已提交）");
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关联原记录"]')!.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="option"]')!.click());
+    const publish = dispositionButton("发表评论");
+    await act(async () => { publish.click(); publish.click(); });
+    assert.equal(send.mock.callCount(), 1);
+    assert.deepEqual(send.mock.calls[0].arguments, ["记录甲", "合成评论", true]);
+    await act(async () => request.reject(Object.assign(new Error("不可回显"), { status: 403 })));
+    assert.equal(commentField()?.value, " 合成评论 ");
+    assert.match(document.body.textContent ?? "", /无权发表评论/);
+    assert.doesNotMatch(document.body.textContent ?? "", /不可回显/);
+    request = deferred<typeof posted>();
+    await click("发表评论");
+    unavailable = true;
+    await act(async () => session.refresh());
+    assert.equal(commentField(), null);
+    unavailable = false;
+    await click("重新确认");
+    assert.ok(dispositionButton("发表评论").disabled, "仍在提交的评论不能再次提交");
+    await act(async () => request.resolve(posted));
+    assert.equal(commentField()?.value, "");
+    assert.equal(note().value, "未保存处置");
+    assert.match(document.querySelector('[aria-label="关联原记录"]')?.textContent ?? "", /原始记录/);
+    assert.equal(send.mock.callCount(), 2);
+    request = deferred<typeof posted>();
+    await writeComment("合成评论");
+    await click("发表评论");
+    await render("记录乙");
+    await writeComment("合成评论");
+    const count = reads.mock.callCount();
+    await act(async () => request.resolve(posted));
+    assert.equal(reads.mock.callCount(), count, "迟到结果不得刷新新记录");
+    assert.equal(commentField()?.value, "合成评论");
+    assert.doesNotMatch(document.body.textContent ?? "", /评论已发布/);
+    await click("发表评论");
+    assert.equal(send.mock.callCount(), 4);
+    assert.equal(commentField()?.value, "");
+    assert.match(document.body.textContent ?? "", /评论已发布/);
   } finally {
     await env.cleanup();
   }
