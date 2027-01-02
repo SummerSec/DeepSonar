@@ -35,6 +35,7 @@ import { assertPiSnapshotLaunchSelection } from "./provider-settings.js";
 import { sql } from "./db.js";
 import { asJsonRecord } from "./json-record.js";
 import {
+  DockerCommandTimeoutError,
   SHARED_ASSETS_PUBLISHED_SUBDIR,
   computeSharedAssetsCasScopeHash,
   isSharedAssetsCasVolumeName,
@@ -172,12 +173,44 @@ function dispatcherFailureDetails(error: unknown): { message: string; pgInput: b
   return { message: nonEmptyDispatcherFailureMessage(error, composed), pgInput: objects.some(isPgInputErrorMessage) };
 }
 
+/** Bounded backoff (1–2s) before retrying a cleaned-up shared-asset docker cp timeout. */
+export const DOCKER_COMMAND_TIMEOUT_RETRY_BACKOFF_MS = 1_500;
+
+/**
+ * Bare DockerCommandTimeoutError from volume preparation guarantees helper/volume/staging
+ * cleanup already succeeded; AggregateError (cleanup also failed) must fail closed.
+ */
+export function isDockerCommandTimeoutError(error: unknown): boolean {
+  return error instanceof DockerCommandTimeoutError;
+}
+
+function containsDockerCommandTimeoutError(error: unknown): boolean {
+  if (error instanceof DockerCommandTimeoutError) return true;
+  if (error instanceof AggregateError) {
+    return error.errors.some((item) => item instanceof DockerCommandTimeoutError);
+  }
+  return false;
+}
+
+/** Attach host-disk warning watermark context when a docker cp timeout occurs under warning pressure. */
+export function appendHostDiskWarningToCopyTimeout(
+  message: string,
+  error: unknown,
+  disk: HostDiskPressureStatus,
+): string {
+  if (!containsDockerCommandTimeoutError(error) || disk.level !== "warning") return message;
+  if (message.includes("host-disk warning:")) return message;
+  const used = disk.usedPercent !== null ? `${disk.usedPercent.toFixed(1)}%` : "unknown";
+  return `${message} (host-disk warning: ${used} >= ${disk.warningPercent}%, path=${disk.path})`;
+}
+
 /** Transient OpenSandbox provision failures (startup, hostfwd/proxy upload) eligible for one automatic retry. */
 export function isRetryableProvisionFailure(error: unknown): boolean {
   if (error instanceof RuntimeImageNotReadyError) return false;
   // 设备未授权不可重试；设备/ broker 暂不可用可以再试一次（设备租约已在失败路径释放）。
   if (error instanceof DeviceNotAuthorizedError) return false;
   if (error instanceof DeviceNotAvailableError) return true;
+  if (isDockerCommandTimeoutError(error)) return true;
   const text = formatDispatcherFailureMessage(error);
   return isOpenSandboxTransientProvisionFailure(text);
 }
@@ -203,7 +236,7 @@ import { bindScheduleWake, unbindScheduleWake, listenForJobSchedules, noteClaimC
 import { canvasScheduleBlocksDispatch } from "./task-schedule.js";
 import { canvasExecutionIsPaused } from "./task-execution-control.js";
 import { readPlatformClaimsControl } from "./domains/platform-claims/store.js";
-import { hostDiskAllowsDispatch, refreshHostDiskPressure } from "./host-disk.js";
+import { hostDiskAllowsDispatch, hostDiskPressureStatus, refreshHostDiskPressure, type HostDiskPressureStatus } from "./host-disk.js";
 import { openSandboxAllowsDispatch, recordOpenSandboxClaimGate, refreshOpenSandboxServerStatus, resetOpenSandboxClaimGate } from "./opensandbox-health.js";
 import {
   OPENSANDBOX_CREATE_CIRCUIT_OPEN,
@@ -1308,6 +1341,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     let msg = formatted.trim() || DISPATCHER_EXCEPTION_FALLBACK;
     // #1314：数据库冲突的原文含 PID/事务号，终态错误只保留稳定类别（不承诺无外部效果、不承诺可重试）。
     msg = sanitizeTerminalMessage(msg, e);
+    msg = appendHostDiskWarningToCopyTimeout(msg, e, hostDiskPressureStatus());
     // #1032 P1-3：终态失败以平台稳定错误码开头，不再以 CLI 进程退出文案收尾。
     if (classified.reason === CREDENTIAL_IN_BUSINESS_DATA_REASON) msg = classified.message;
     if (classified.reason === EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON) msg = classified.message;
@@ -1316,6 +1350,9 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       const reason = (e instanceof OpenSandboxCreateAdmissionExpiredError || isWorkerPlaneNoCapacityError(e))
         ? "provision_admission_deferred"
         : "provision_retry";
+      if (isDockerCommandTimeoutError(e)) {
+        await new Promise((resolve) => setTimeout(resolve, DOCKER_COMMAND_TIMEOUT_RETRY_BACKOFF_MS));
+      }
       const retried = await retryProvisioningJob(jobId, activeAttempt, msg, reason).catch((retryError) => {
         console.error(`[dispatcher] provision retry scheduling failed for ${jobId}:`, retryError);
         return false;

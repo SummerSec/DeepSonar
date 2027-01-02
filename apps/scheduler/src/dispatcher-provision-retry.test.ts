@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { classifyDispatcherFailure, formatDispatcherFailureMessage, isRetryableProvisionFailure } from "./dispatcher.js";
+import { DockerCommandTimeoutError } from "@deepsonar/runtime-sandbox";
+import {
+  DOCKER_COMMAND_TIMEOUT_RETRY_BACKOFF_MS,
+  appendHostDiskWarningToCopyTimeout,
+  classifyDispatcherFailure,
+  formatDispatcherFailureMessage,
+  isDockerCommandTimeoutError,
+  isRetryableProvisionFailure,
+} from "./dispatcher.js";
 import { countConsumedProvisionRetries, planAutomaticProvisionRetry } from "./provision-retry-budget.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
 import { classifyProvisionAdoption } from "./provision-adoption.js";
@@ -317,4 +325,71 @@ test("noteWorkerCapacityWake coalesces waits and unbindScheduleWake cancels pend
   } finally {
     unbindScheduleWake();
   }
+});
+
+test("#2121 DockerCommandTimeoutError allows one bounded retry only when cleanup succeeded", () => {
+  const timeoutError = new DockerCommandTimeoutError(["cp", "/tmp/assets/.", "cid:/assets"], 300_000);
+  assert.equal(isDockerCommandTimeoutError(timeoutError), true);
+  assert.equal(isRetryableProvisionFailure(timeoutError), true);
+  assert.ok(DOCKER_COMMAND_TIMEOUT_RETRY_BACKOFF_MS >= 1_000 && DOCKER_COMMAND_TIMEOUT_RETRY_BACKOFF_MS <= 2_000);
+
+  // 第一次超时允许重试一次，第二次超时达到上限必须终态失败。
+  assert.equal(planAutomaticProvisionRetry(countConsumedProvisionRetries([])).retry, true);
+  const consumedAfterOne = countConsumedProvisionRetries([
+    { status: "failed", outcome_json: { reason: "provision_retry" }, state_json: null },
+  ]);
+  assert.equal(planAutomaticProvisionRetry(consumedAfterOne).retry, false);
+
+  // 若清理同时失败（AggregateError），不得重试以免残留孤儿 helper/卷。
+  const cleanupFailure = new Error("volume remove failed");
+  const aggregate = new AggregateError([timeoutError, cleanupFailure], "shared assets preparation and cleanup failed");
+  assert.equal(isDockerCommandTimeoutError(aggregate), false);
+  assert.equal(isRetryableProvisionFailure(aggregate), false);
+});
+
+test("#2121 appendHostDiskWarningToCopyTimeout correlates warning watermark on copy timeout failures", () => {
+  const timeoutError = new DockerCommandTimeoutError(["cp", "/tmp/assets/.", "cid:/assets"], 300_000);
+  const warningDisk = {
+    level: "warning" as const,
+    path: "/var/lib/docker",
+    usedPercent: 87.34,
+    warningPercent: 85,
+    errorPercent: 95,
+    checkedAt: "2027-01-02T00:00:00.000Z",
+    error: null,
+  };
+
+  const decorated = appendHostDiskWarningToCopyTimeout("docker cp timed out", timeoutError, warningDisk);
+  assert.equal(
+    decorated,
+    "docker cp timed out (host-disk warning: 87.3% >= 85%, path=/var/lib/docker)",
+  );
+  // 幂等：重复调用不会拼接两次。
+  assert.equal(appendHostDiskWarningToCopyTimeout(decorated, timeoutError, warningDisk), decorated);
+
+  // 清理同时失败的 AggregateError 也保留宿主机磁盘 warning 诊断。
+  const aggregate = new AggregateError([timeoutError, new Error("cleanup failed")], "prep failed");
+  assert.match(
+    appendHostDiskWarningToCopyTimeout("prep failed", aggregate, warningDisk),
+    /host-disk warning: 87\.3% >= 85%, path=\/var\/lib\/docker/,
+  );
+
+  // 非 warning 水位或非拷贝超时不附加磁盘 warning。
+  assert.equal(
+    appendHostDiskWarningToCopyTimeout("docker cp timed out", timeoutError, { ...warningDisk, level: "ok", usedPercent: 42 }),
+    "docker cp timed out",
+  );
+  assert.equal(
+    appendHostDiskWarningToCopyTimeout("docker cp timed out", timeoutError, { ...warningDisk, level: "error", usedPercent: 96 }),
+    "docker cp timed out",
+  );
+  assert.equal(
+    appendHostDiskWarningToCopyTimeout("other failure", new Error("other failure"), warningDisk),
+    "other failure",
+  );
+
+  // 源码守卫：dispatcher.ts 必须附加磁盘 warning 且在重试前等待退避窗口。
+  const source = readFileSync(new URL("./dispatcher.ts", import.meta.url), "utf8");
+  assert.match(source, /msg = appendHostDiskWarningToCopyTimeout\(msg, e, hostDiskPressureStatus\(\)\);/);
+  assert.match(source, /if \(isDockerCommandTimeoutError\(e\)\) \{\s*await new Promise\(\(resolve\) => setTimeout\(resolve, DOCKER_COMMAND_TIMEOUT_RETRY_BACKOFF_MS\)\);/);
 });
