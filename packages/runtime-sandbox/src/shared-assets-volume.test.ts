@@ -1612,3 +1612,229 @@ test("#1773 无 volumeRootResolver 时经单卷隔离 helper 容器执行按需�
     await rm(sourceDir, { recursive: true, force: true });
   }
 });
+
+test("#2121 每作业卷 prepare() docker cp 超时 1 次有界重试、租约中止与负向禁止重试", async () => {
+  const sourceDir = await mkdtemp(path.join(os.tmpdir(), "deepsonar-job-vol-retry-"));
+  const sourcePath = path.join(sourceDir, "note.txt");
+  const payload = Buffer.from("per-job volume retry payload", "utf8");
+  await writeFile(sourcePath, payload);
+  const sha = createHash("sha256").update(payload).digest("hex");
+
+  const makeHarness = (opts: {
+    failCpAttempts?: number[];
+    failRm?: boolean;
+    failRmWithTimeout?: boolean;
+  } = {}) => {
+    const volumes = new Map<string, Record<string, unknown>>();
+    const containers = new Map<string, { id: string; name: string; labels: Record<string, string> }>();
+    let cpCalls = 0;
+    let createCalls = 0;
+    let allocateCalls = 0;
+    const sleeps: number[] = [];
+    const progress: string[] = [];
+
+    const executeDocker = async (...args: string[]): Promise<string> => {
+      if (args[0] === "image" && args[1] === "inspect") return "{}";
+      if (args[0] === "volume" && args[1] === "create") {
+        const name = args[args.length - 1]!;
+        const labels: Record<string, string> = {};
+        for (let i = 0; i < args.length - 1; i += 1) {
+          if (args[i] === "--label") {
+            const [k, v] = args[i + 1]!.split("=");
+            labels[k!] = v ?? "";
+          }
+        }
+        volumes.set(name, { Name: name, Driver: "local", Scope: "local", Labels: labels });
+        return `${name}\n`;
+      }
+      if (args[0] === "volume" && args[1] === "inspect") {
+        const name = args[2]!;
+        const vol = volumes.get(name);
+        if (!vol) throw new Error(`Error: No such volume: ${name}`);
+        return args.includes("--format") ? JSON.stringify(vol) : JSON.stringify([vol]);
+      }
+      if (args[0] === "volume" && args[1] === "rm") {
+        const name = args[args.length - 1]!;
+        if (opts.failRm) throw new Error("volume remove failed");
+        volumes.delete(name);
+        return `${name}\n`;
+      }
+      if (args[0] === "create") {
+        createCalls += 1;
+        const nameIdx = args.indexOf("--name");
+        const name = args[nameIdx + 1]!;
+        const labels: Record<string, string> = {};
+        for (let i = 0; i < args.length - 1; i += 1) {
+          if (args[i] === "--label") {
+            const [k, v] = args[i + 1]!.split("=");
+            labels[k!] = v ?? "";
+          }
+        }
+        const id = createHash("sha256").update(`${name}-${createCalls}`).digest("hex");
+        containers.set(name, { id, name, labels });
+        return `${id}\n`;
+      }
+      if (args[0] === "ps") {
+        return [...containers.values()].map((c) => c.id).join("\n");
+      }
+      if ((args[0] === "container" && args[1] === "inspect") || args[0] === "inspect") {
+        const target = args[0] === "container" ? args[2]! : args[1]!;
+        const hit = [...containers.values()].find((c) => c.id === target || c.name === target);
+        if (!hit) throw new Error(`No such container: ${target}`);
+        const obj = {
+          Id: hit.id,
+          Name: `/${hit.name}`,
+          Config: { Labels: hit.labels },
+          HostConfig: { ReadonlyRootfs: true, NetworkMode: "none" },
+          State: { Running: false },
+          Mounts: [],
+        };
+        return args.includes("--format") ? JSON.stringify(obj) : JSON.stringify([obj]);
+      }
+      if (args[0] === "rm") {
+        if (opts.failRmWithTimeout) throw new DockerCommandTimeoutError(args, 60_000);
+        const target = args[args.length - 1]!;
+        for (const [k, v] of containers) {
+          if (k === target || v.id === target) containers.delete(k);
+        }
+        return `${target}\n`;
+      }
+      throw new Error(`unexpected docker command: ${args.join(" ")}`);
+    };
+
+    const executeCopy = async (...args: string[]): Promise<string> => {
+      cpCalls += 1;
+      if (opts.failCpAttempts?.includes(cpCalls)) {
+        throw new DockerCommandTimeoutError(args, 300_000);
+      }
+      return "";
+    };
+
+    const manager = new DockerSharedAssetsVolumeManager(
+      DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+      executeDocker,
+      async (ms) => { sleeps.push(ms); },
+      executeCopy,
+    );
+
+    const baseInput = {
+      jobId: randomUUID(),
+      attemptId: randomUUID(),
+      onDemandEnabled: true,
+      candidateCount: 1,
+      files: [{
+        sourcePath,
+        relativePath: "project/note.txt",
+        versionId: randomUUID(),
+        sha256: sha,
+        byteLength: payload.byteLength,
+      }],
+      catalog: { rev: 1 },
+      allocateVolume: async () => {
+        allocateCalls += 1;
+        return String(100 + allocateCalls);
+      },
+      onProgress: (phase: "copy_started" | "copy_completed") => { progress.push(phase); },
+    };
+
+    return {
+      manager,
+      baseInput,
+      volumes,
+      containers,
+      sleeps,
+      progress,
+      executeDocker,
+      executeCopy,
+      stats: () => ({ cpCalls, createCalls, allocateCalls }),
+    };
+  };
+
+  try {
+    // 1) 首次 cp 超时 -> 清理 -> 退避 1.5s -> 第二次成功
+    const h1 = makeHarness({ failCpAttempts: [1] });
+    const volumeName = await h1.manager.prepare(h1.baseInput);
+    assert.ok(volumeName);
+    assert.equal(h1.stats().cpCalls, 2);
+    assert.equal(h1.stats().allocateCalls, 1, "重试不得重复调用 allocateVolume");
+    assert.deepEqual(h1.sleeps, [1_500]);
+    assert.deepEqual(h1.progress, ["copy_started", "copy_started", "copy_completed"]);
+    assert.equal(h1.containers.size, 0, "不得遗留 helper 容器");
+    assert.equal(h1.volumes.size, 1, "仅保留最终 1 个卷");
+
+    // 2) 连续 2 次 cp 超时 -> 终态抛 DockerCommandTimeoutError，0 孤儿 helper / 0 残留卷
+    const h2 = makeHarness({ failCpAttempts: [1, 2] });
+    await assert.rejects(
+      h2.manager.prepare(h2.baseInput),
+      (err: unknown) => err instanceof DockerCommandTimeoutError && err.subcommand === "cp",
+    );
+    assert.equal(h2.stats().cpCalls, 2);
+    assert.deepEqual(h2.sleeps, [1_500]);
+    assert.equal(h2.containers.size, 0);
+    assert.equal(h2.volumes.size, 0);
+
+    // 3) 退避前 assertCurrent 抛错 -> 立即中止，不得启动第二次 prepareOnce
+    const h3 = makeHarness({ failCpAttempts: [1] });
+    let failPermitAfterCopy = false;
+    await assert.rejects(
+      h3.manager.prepare({
+        ...h3.baseInput,
+        onProgress: (phase) => {
+          h3.progress.push(phase);
+          if (phase === "copy_started") failPermitAfterCopy = true;
+        },
+        assertCurrent: async () => {
+          if (failPermitAfterCopy) throw new Error("lease_lost_before_retry");
+        },
+      }),
+      (err: unknown) => err instanceof AggregateError
+        && err.errors.some((item) => item instanceof Error && /lease_lost_before_retry/.test(item.message)),
+    );
+    assert.equal(h3.stats().cpCalls, 1);
+    assert.deepEqual(h3.sleeps, []);
+
+    // 4) 退避后 assertCurrent 抛错 -> 不得启动第二次 prepareOnce
+    const h4 = makeHarness({ failCpAttempts: [1] });
+    let slept = false;
+    const h4Manager = new DockerSharedAssetsVolumeManager(
+      DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+      h4.executeDocker,
+      async (ms) => {
+        h4.sleeps.push(ms);
+        slept = true;
+      },
+      h4.executeCopy,
+    );
+    await assert.rejects(
+      h4Manager.prepare({
+        ...h4.baseInput,
+        assertCurrent: async () => {
+          if (slept) throw new Error("lease_lost_after_backoff");
+        },
+      }),
+      /lease_lost_after_backoff/,
+    );
+    assert.equal(h4.stats().cpCalls, 1);
+    assert.deepEqual(h4.sleeps, [1_500]);
+
+    // 5) 清理同时失败（AggregateError）-> 严禁重试
+    const h5 = makeHarness({ failCpAttempts: [1], failRm: true });
+    await assert.rejects(
+      h5.manager.prepare(h5.baseInput),
+      AggregateError,
+    );
+    assert.equal(h5.stats().cpCalls, 1);
+    assert.equal(h5.sleeps.includes(1_500), false, "清理同时失败时不得进入 cp 重试退避");
+
+    // 6) removeWriterHelper 的 rm 超时 -> 严禁重试
+    const h6 = makeHarness({ failRmWithTimeout: true });
+    await assert.rejects(
+      h6.manager.prepare(h6.baseInput),
+      (err: unknown) => err instanceof DockerCommandTimeoutError && err.subcommand === "rm",
+    );
+    assert.equal(h6.stats().cpCalls, 1);
+    assert.deepEqual(h6.sleeps, []);
+  } finally {
+    await rm(sourceDir, { recursive: true, force: true });
+  }
+});

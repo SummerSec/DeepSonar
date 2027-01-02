@@ -390,20 +390,60 @@ test("#2121 appendHostDiskPressureToCopyTimeout and decorateCopyTimeoutWithHostD
     "other failure",
   );
 
-  // decorateCopyTimeoutWithHostDisk 仅在 cp 超时时按需刷新磁盘状态。
-  let refreshes = 0;
-  const refreshed = await decorateCopyTimeoutWithHostDisk("docker cp timed out", cpTimeout, async () => {
-    refreshes += 1;
-    return errorDisk;
+  // decorateCopyTimeoutWithHostDisk 仅在 cp 超时且 managesHostDockerRuntime 为真时按需只读探测；
+  // 探测失败或返回 unknown 时保留已有 warning/error 缓存。
+  let probes = 0;
+  const refreshed = await decorateCopyTimeoutWithHostDisk("docker cp timed out", cpTimeout, {
+    isHostDockerRuntime: true,
+    getCachedStatus: () => warningDisk,
+    probe: async () => {
+      probes += 1;
+      return errorDisk;
+    },
   });
-  assert.equal(refreshes, 1);
+  assert.equal(probes, 1);
   assert.match(refreshed, /host-disk error: 96\.2% >= 95%/);
 
-  await decorateCopyTimeoutWithHostDisk("other failure", new Error("other failure"), async () => {
-    refreshes += 1;
-    return errorDisk;
+  const fallbackOnNull = await decorateCopyTimeoutWithHostDisk("docker cp timed out", cpTimeout, {
+    isHostDockerRuntime: true,
+    getCachedStatus: () => warningDisk,
+    probe: async () => {
+      probes += 1;
+      return null;
+    },
   });
-  assert.equal(refreshes, 1);
+  assert.equal(probes, 2);
+  assert.match(fallbackOnNull, /host-disk warning: 87\.3% >= 85%/);
+
+  const fallbackOnUnknown = await decorateCopyTimeoutWithHostDisk("docker cp timed out", cpTimeout, {
+    isHostDockerRuntime: true,
+    getCachedStatus: () => warningDisk,
+    probe: async () => ({ ...warningDisk, level: "unknown" as const, usedPercent: null }),
+  });
+  assert.match(fallbackOnUnknown, /host-disk warning: 87\.3% >= 85%/);
+
+  // 非宿主 Docker 环境不执行探测，直接沿用缓存水位。
+  const nonHost = await decorateCopyTimeoutWithHostDisk("docker cp timed out", cpTimeout, {
+    isHostDockerRuntime: false,
+    getCachedStatus: () => warningDisk,
+    probe: async () => {
+      probes += 1;
+      return errorDisk;
+    },
+  });
+  assert.equal(probes, 2);
+  assert.match(nonHost, /host-disk warning: 87\.3% >= 85%/);
+
+  // 非 cp 超时不执行探测。
+  await decorateCopyTimeoutWithHostDisk("other failure", new Error("other failure"), {
+    isHostDockerRuntime: true,
+    getCachedStatus: () => errorDisk,
+    probe: async () => {
+      probes += 1;
+      return errorDisk;
+    },
+  });
+  assert.equal(probes, 2);
 
   const source = readFileSync(new URL("./dispatcher.ts", import.meta.url), "utf8");
   assert.match(source, /msg = await decorateCopyTimeoutWithHostDisk\(msg, e\);/);

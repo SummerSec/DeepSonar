@@ -887,6 +887,52 @@ test("#2121 CAS docker cp 首次超时清理并退避 1.5s 后重试成功；连
     assert.deepEqual(sleeps2, [1_500]);
     assert.equal(docker2.containers.size, 0, "连续两次超时后不得遗留 writer 容器");
     assert.equal(docker2.volumes.size, 0, "连续两次超时后不得遗留临时 CAS 卷");
+
+    // 3) 清理同时失败（AggregateError）-> 严禁重试
+    const docker3 = createFakeDockerHarness();
+    const sleeps3: number[] = [];
+    let cpAttempts3 = 0;
+    const manager3 = new DockerSharedAssetsCasVolumeManager(
+      DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+      async (...args) => {
+        if (args[0] === "volume" && args[1] === "rm") throw new Error("cas volume rm failed");
+        return docker3.executeDocker(...args);
+      },
+      async (ms) => { sleeps3.push(ms); },
+      async (...args) => {
+        cpAttempts3 += 1;
+        throw new DockerCommandTimeoutError(args, 300_000);
+      },
+    );
+    await assert.rejects(
+      manager3.ensure({ scopeKey: "project:cp-retry-agg", files: [fileInput], catalog: { rev: "r3" } }),
+      AggregateError,
+    );
+    assert.equal(cpAttempts3, 1, "清理同时失败时严禁重试");
+    assert.equal(sleeps3.includes(1_500), false, "清理同时失败时不得进入 cp 重试退避");
+
+    // 4) rm 清理超时 -> 严禁重试
+    const docker4 = createFakeDockerHarness();
+    const sleeps4: number[] = [];
+    let cpAttempts4 = 0;
+    const manager4 = new DockerSharedAssetsCasVolumeManager(
+      DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+      async (...args) => {
+        if (args[0] === "rm") throw new DockerCommandTimeoutError(args, 60_000);
+        return docker4.executeDocker(...args);
+      },
+      async (ms) => { sleeps4.push(ms); },
+      async (...args) => {
+        cpAttempts4 += 1;
+        return docker4.executeCopy(...args);
+      },
+    );
+    await assert.rejects(
+      manager4.ensure({ scopeKey: "project:cp-retry-rm", files: [fileInput], catalog: { rev: "r4" } }),
+      (error: unknown) => error instanceof DockerCommandTimeoutError && error.subcommand === "rm",
+    );
+    assert.equal(cpAttempts4, 1, "rm 清理超时不得触发 cp 重试");
+    assert.deepEqual(sleeps4, []);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
