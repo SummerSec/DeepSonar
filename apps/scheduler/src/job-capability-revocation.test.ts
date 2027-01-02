@@ -71,6 +71,7 @@ async function terminalOwner(ports: Record<string, unknown>) {
   const core=await source("./core.ts");
   const files=[[core,["sameTerminalCanvasNodes","finalizeJob"]],
     [await source("./audit-write.ts"),["assertAuditJsonObject","encodeAuditJson","insertAuditLog"]],
+    [await source("./domains/job-lifecycle/transition-audit.ts"),["insertTerminalAudit"]],
     [await source("./gateway-token-revocation.ts"),["revokeJobTokensInTransaction"]],
     [await source("./domains/platform-api/tokens.ts"),["revokeJobCapabilityTokens"]]] as const;
   const declarations: string[]=[];
@@ -94,13 +95,14 @@ function terminalTransaction(failTable?:"job_tokens"|"job_capability_tokens") {
     if(query.startsWith("SELECT canvas_id FROM jobs")) return [{canvas_id:null}];
     if(query.startsWith("SELECT id, canvas_id FROM canvas_nodes")) return [];
     if(query.startsWith("SELECT id, canvas_id FROM jobs")) return [{id:"job-fixture",canvas_id:null}];
-    if(query.startsWith("SELECT id FROM jobs")) return [{id:"job-fixture"}];
+    if(query.startsWith("SELECT id, status FROM jobs")) return [{id:"job-fixture",status:"failed"}];
     if(query.startsWith("UPDATE jobs SET")) {if(!running)return [];running=false;return [{id:"job-fixture",canvas_id:null}];}
     if(query.startsWith("UPDATE canvas_nodes SET")) return [];
     if(query.startsWith("UPDATE job_tokens SET")) {
       assert.match(query,/status = 'active'/u);assert.equal(values[1],"job-fixture");
       if(failTable==="job_tokens")throw failure;if(!gatewayActive)return [];gatewayActive=false;
-      writes.push({table:"job_tokens",reason:values[0]});return [{id:"gateway-fixture",project_id:"project-fixture"}];
+      writes.push({table:"job_tokens",reason:values[0]});return [{id:"gateway-fixture",project_id:"project-fixture",
+        status:"revoked",revoked_at:new Date(),revoke_reason:values[0]}];
     }
     if(query.startsWith("UPDATE job_capability_tokens")) {
       assert.match(query,/revoked_at IS NULL/u);assert.equal(values[1],"job-fixture");

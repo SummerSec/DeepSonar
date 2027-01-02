@@ -330,14 +330,15 @@ test("#1143 host observation → terminal finally → exact destroy → HTTP evi
         await singleConnPool.end({ timeout: 2 });
       }
     });
-    await t.test("撤销凭据的强制审计失败时整笔终态回滚", async () => {
+    await t.test("撤销审计被强制拒绝（P0001）时整笔终态回滚，不当作存储故障", async () => {
       const { createSqlJobLifecycleApplication } = await import("./domains/job-lifecycle/application.js");
       const owner = await fixture(false, false);
       await sql`CREATE FUNCTION reject_revocation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '撤销审计失败'; END $$`;
       await sql`CREATE TRIGGER reject_revocation BEFORE INSERT ON audit_logs FOR EACH ROW
         WHEN (NEW.action='job_token.revoke') EXECUTE FUNCTION reject_revocation()`;
       try {
-        await assert.rejects(createSqlJobLifecycleApplication().failExecution(owner.jobId, owner.attemptId, "失败", { reason: "exception" }), /撤销审计失败/);
+        await assert.rejects(createSqlJobLifecycleApplication().failExecution(owner.jobId, owner.attemptId, "失败", { reason: "exception" }),
+          { code: "P0001", message: "撤销审计失败" });
         const [row] = await sql`SELECT j.status, a.status AS attempt, t.status AS token,
           (SELECT count(*)::int FROM audit_logs WHERE action='job.status_transition' AND resource_id=j.id::text) AS transitions
           FROM jobs j JOIN job_attempts a ON j.id=a.job_id JOIN job_tokens t ON j.id=t.job_id WHERE j.id=${owner.jobId}`;
