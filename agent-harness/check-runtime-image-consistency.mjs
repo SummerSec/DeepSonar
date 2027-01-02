@@ -646,14 +646,15 @@ expect(chromeSources.chromium_asan?.md5_base64 === "wTdzQ1i/s0Zm2W89UCfryw==", "
 expectDockerfileParse(chromeAsanDockerfile, "Dockerfile.agent-chrome-asan");
 expect(chromeAsanDockerfile.includes('"$TARGETARCH" != "amd64"'), "Dockerfile.agent-chrome-asan must fail closed on non-amd64 builds");
 expect(chromeAsanDockerfile.includes("llvm-symbolizer"), "Dockerfile.agent-chrome-asan must bundle llvm-symbolizer");
+expect(Boolean(chromeAsanConfig.apt?.gdb) && /\bgdb\b/.test(chromeAsanDockerfile), "deepsonar-chrome-asan must declare and install gdb");
 expect(chromeAsanDockerfile.includes("1739884") && chromeAsanDockerfile.includes("1794273021936579") && chromeAsanDockerfile.includes("3240291455") && chromeAsanDockerfile.includes("wTdzQ1i/s0Zm2W89UCfryw=="), "Dockerfile.agent-chrome-asan must match pinned chrome-runtime-sources.json metadata");
 expect(chromeAsanDockerfile.includes("USER deepsonar"), "Dockerfile.agent-chrome-asan must run as non-root");
 expect(chromeAsanDockerfile.includes("/opt/deepsonar/tool-manifest.json"), "Dockerfile.agent-chrome-asan must generate tool-manifest.json");
 expect(chromeAsanDockerfile.includes("io.deepsonar.contract") && chromeAsanDockerfile.includes("org.opencontainers.image.description"), "Dockerfile.agent-chrome-asan OCI metadata missing");
 expect(chromeAsanDockerfile.includes("/opt/deepsonar/bin/chromium-asan"), "Dockerfile.agent-chrome-asan must install /opt/deepsonar/bin/chromium-asan");
 expect(chromeAsanSh.includes("--no-sandbox") && chromeAsanSh.includes("--headless=new") && chromeAsanSh.includes("ASAN_SYMBOLIZER_PATH"), "chrome-asan.sh must enforce headless no-sandbox and symbolizer defaults");
-expect(chromeAsanEnv.includes("deepsonar-chrome-asan") && chromeAsanEnv.includes("llvm-symbolizer") && chromeAsanEnv.includes("1739884"), "chrome-asan-env.sh must validate ASAN manifest invariants");
-expect(chromeAsanSmoke.includes("heap-use-after-free") && chromeAsanSmoke.includes("/opt/deepsonar/bin/chromium-asan"), "chrome-asan-smoke.sh must verify headless launch and symbolized ASAN trace");
+expect(chromeAsanEnv.includes("deepsonar-chrome-asan") && chromeAsanEnv.includes("llvm-symbolizer") && chromeAsanEnv.includes("gdb") && chromeAsanEnv.includes("1739884"), "chrome-asan-env.sh must validate ASAN manifest invariants");
+expect(chromeAsanSmoke.includes("heap-use-after-free") && chromeAsanSmoke.includes("gdb --version") && chromeAsanSmoke.includes("/opt/deepsonar/bin/chromium-asan"), "chrome-asan-smoke.sh must verify headless launch, gdb, and symbolized ASAN trace");
 expect(PRESETS["deepsonar-chrome-asan"]?.platforms === "linux/amd64" && PRESETS["deepsonar-chrome-asan"]?.paths?.includes("deploy/chrome-asan.sh"), "deepsonar-chrome-asan fingerprint preset must target linux/amd64 and include deploy/chrome-asan.sh");
 expect(chromeWorkflow.includes("chrome-asan") && chromeWorkflow.includes("Dockerfile.agent-chrome-asan"), "chrome-runtime.yml must include deepsonar-chrome-asan");
 expect(releaseWorkflow.includes("name: chrome-asan") && releaseWorkflow.includes("Dockerfile.agent-chrome-asan") && /name:\s*chrome-asan[\s\S]*?platforms:\s*linux\/amd64/.test(releaseWorkflow), "release.yml must include amd64-only chrome-asan");

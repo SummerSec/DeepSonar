@@ -12,6 +12,9 @@ test -n "$version_output"
 echo "[chrome-asan-smoke] llvm-symbolizer --version"
 llvm-symbolizer --version
 
+echo "[chrome-asan-smoke] gdb --version"
+gdb --version
+
 echo "[chrome-asan-smoke] headless dump-dom about:blank"
 dump_output="$(/opt/deepsonar/bin/chromium-asan --dump-dom about:blank)"
 grep -q '<html' <<<"$dump_output"

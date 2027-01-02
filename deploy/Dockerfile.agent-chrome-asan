@@ -27,7 +27,7 @@ RUN set -eux; \
       node /opt/deepsonar/base-apt-inputs.mjs /opt/deepsonar/base-apt-runtime.json verify-lists; \
       if apt-get install -y --no-install-recommends \
         ca-certificates curl file jq openssl unzip \
-        clang llvm lld libclang-rt-dev libc6-dev libatomic1 \
+        clang llvm lld libclang-rt-dev libc6-dev libatomic1 gdb \
         fonts-liberation \
         libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 \
         libcairo2 libcups2 libdbus-1-3 libdrm2 libexpat1 \
@@ -120,7 +120,7 @@ RUN set -eux; \
   rm -f /tmp/chrome-asan.sh /tmp/chrome-asan-env.sh /tmp/chrome-asan-smoke.sh; \
   if ! getent group deepsonar >/dev/null; then groupadd --gid 1001 deepsonar; fi; \
   if ! id deepsonar >/dev/null 2>&1; then useradd --uid 1001 --gid deepsonar --create-home --shell /bin/bash deepsonar; fi; \
-  node -e 'const fs=require("node:fs"); const version=fs.readFileSync("/opt/deepsonar/chromium-asan-version.txt","utf8").trim(); const m={contract:"deepsonar.runtime.contract/v1",toolset:"chrome-asan",imageKey:"deepsonar-chrome-asan",project_opt_in:true,tools:["chromium-asan@1739884","headless-browser","asan-symbolizer","llvm-symbolizer","clang","node","pi"],browser:{binary:"/opt/chromium-asan/chrome",version,protocol:"headless",wrapper:"/opt/deepsonar/bin/chromium-asan",requiredFlags:["--no-sandbox","--headless=new","--disable-gpu","--disable-dev-shm-usage"],symbolizer:"/usr/bin/llvm-symbolizer",recommendedAsanOptions:"detect_leaks=0:abort_on_error=1:symbolize=1",minMemoryMiB:4096,pinnedPosition:"1739884",pinnedCommitPosition:"refs/heads/main@{#1739884}",pinnedGitCommit:"8e89dff635983241aa63b9522f95245e85f3164",archiveGeneration:"1794273021936579",archiveSizeBytes:3240291455,archiveMd5Base64:"wTdzQ1i/s0Zm2W89UCfryw=="},entrypoints:{check:"/opt/deepsonar/bin/chrome-asan-env.sh",launch:"/opt/deepsonar/bin/chromium-asan",smoke:"/opt/deepsonar/bin/chrome-asan-smoke.sh"}}; fs.writeFileSync("/opt/deepsonar/tool-manifest.json",JSON.stringify(m,null,2)+"\n")'; \
+  node -e 'const fs=require("node:fs"); const version=fs.readFileSync("/opt/deepsonar/chromium-asan-version.txt","utf8").trim(); const m={contract:"deepsonar.runtime.contract/v1",toolset:"chrome-asan",imageKey:"deepsonar-chrome-asan",project_opt_in:true,tools:["chromium-asan@1739884","headless-browser","asan-symbolizer","llvm-symbolizer","clang","gdb","node","pi"],browser:{binary:"/opt/chromium-asan/chrome",version,protocol:"headless",wrapper:"/opt/deepsonar/bin/chromium-asan",requiredFlags:["--no-sandbox","--headless=new","--disable-gpu","--disable-dev-shm-usage"],symbolizer:"/usr/bin/llvm-symbolizer",recommendedAsanOptions:"detect_leaks=0:abort_on_error=1:symbolize=1",minMemoryMiB:4096,pinnedPosition:"1739884",pinnedCommitPosition:"refs/heads/main@{#1739884}",pinnedGitCommit:"8e89dff635983241aa63b9522f95245e85f3164",archiveGeneration:"1794273021936579",archiveSizeBytes:3240291455,archiveMd5Base64:"wTdzQ1i/s0Zm2W89UCfryw=="},entrypoints:{check:"/opt/deepsonar/bin/chrome-asan-env.sh",launch:"/opt/deepsonar/bin/chromium-asan",smoke:"/opt/deepsonar/bin/chrome-asan-smoke.sh"}}; fs.writeFileSync("/opt/deepsonar/tool-manifest.json",JSON.stringify(m,null,2)+"\n")'; \
   chown -R deepsonar:deepsonar /opt/deepsonar /workspace
 
 COPY agent-harness/runtime-manuals /opt/deepsonar/runtime-manuals

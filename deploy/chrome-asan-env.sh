@@ -6,7 +6,7 @@ if [[ "${1:-}" != "--check" || $# -ne 1 ]]; then
   exit 2
 fi
 
-for command_name in /opt/chromium-asan/chrome llvm-symbolizer clang node jq pi; do
+for command_name in /opt/chromium-asan/chrome llvm-symbolizer clang gdb node jq pi; do
   if [[ "$command_name" == /* ]]; then
     [[ -x "$command_name" ]] || {
       printf 'Chrome ASAN 环境检查失败：缺少可执行文件 %s\n' "$command_name" >&2
@@ -27,8 +27,10 @@ jq -e '
   and .browser.symbolizer == "/usr/bin/llvm-symbolizer"
   and .browser.pinnedPosition == "1739884"
   and .browser.minMemoryMiB >= 4096
+  and (.tools | index("gdb") != null)
 ' /opt/deepsonar/tool-manifest.json >/dev/null
 
 /opt/chromium-asan/chrome --version >/dev/null
 llvm-symbolizer --version >/dev/null
-printf 'Chrome ASAN 环境检查通过：Chromium ASAN + llvm-symbolizer 已就绪\n'
+gdb --version >/dev/null
+printf 'Chrome ASAN 环境检查通过：Chromium ASAN + llvm-symbolizer + gdb 已就绪\n'
