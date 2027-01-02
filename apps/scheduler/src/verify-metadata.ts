@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { SqlExecutor } from "./db-types.js";
 import { insertAuditLog } from "./audit-write.js";
+import { insertTerminalAudit } from "./domains/job-lifecycle/transition-audit.js";
 import type { EvidenceSnapshot } from "./verify-evidence-state.js";
 
 const id = z.string().uuid();
@@ -73,7 +74,7 @@ async function derive(tx: SqlExecutor, source: Source, origin: string, frozen: s
 
 // Caller owns the canvas convergence lock. Only the live descriptive projection
 // changes. Never rewrite a verification gate, prior verdict, submitted evidence or disposition.
-export async function changeVerificationMetadata(tx: SqlExecutor, source: Source, operator?: Operator) {
+export async function changeVerificationMetadata(tx: SqlExecutor, source: Source, request: Operator | { jobId: string }) {
   const { projectId, canvasId, findingId } = source;
   const [finding] = await tx`SELECT f.job_id, f.raw_json->'verification_metadata' AS current,
       f.raw_json->'verification_state'->>'subject_revision' AS frozen
@@ -83,7 +84,7 @@ export async function changeVerificationMetadata(tx: SqlExecutor, source: Source
   const parsed = stored.nullable().safeParse(finding.current);
   if (!parsed.success) return null;
   const before = parsed.data;
-  const command = operator?.mutation;
+  const command = "mutation" in request ? request.mutation : undefined;
   if (command && command.expected_change_id !== (before?.change_id ?? null)) return null;
   let next: z.infer<typeof fields> | null;
   if (command?.action === "revert") {
@@ -104,17 +105,28 @@ export async function changeVerificationMetadata(tx: SqlExecutor, source: Source
     if (before?.reversible && isDeepStrictEqual(before.fields, next)) return before;
   }
   const after = { change_id: randomUUID(), reversible: command?.action !== "revert", fields: next };
-  await tx`UPDATE findings SET raw_json=jsonb_set(raw_json, '{verification_metadata}', ${tx.json(after)}),
-    updated_at=now() WHERE id=${findingId} AND project_id=${projectId}`;
-  await insertAuditLog(tx, {
-    actorType: operator?.actorType ?? "system", actorId: operator?.actorId ?? "scheduler",
-    requestId: operator?.requestId, action: after.reversible ? correction : "finding.verification_metadata.revert",
-    projectId, resourceType: "finding", resourceId: findingId, before, after,
-  });
-  return after;
+  const updateMetadata = async (db: SqlExecutor) => {
+    const [updated] = await db`UPDATE findings SET raw_json=jsonb_set(raw_json, '{verification_metadata}', ${db.json(after)}),
+      updated_at=now() WHERE id=${findingId} AND project_id=${projectId} RETURNING id`;
+    if (!updated) throw new Error("验证描述未写入");
+  };
+  const entry = { projectId, resourceType: "finding", resourceId: findingId, before, after };
+  if ("mutation" in request) {
+    await updateMetadata(tx);
+    const audit = await insertAuditLog(tx, {
+      ...entry, actorType: request.actorType, actorId: request.actorId, requestId: request.requestId,
+      action: after.reversible ? correction : "finding.verification_metadata.revert",
+    });
+    if (!audit.id) throw new Error("人工验证描述变更缺少审计记录");
+    return after;
+  }
+  const recorded = await insertTerminalAudit(tx, {
+    ...entry, actorType: "system", actorId: "scheduler", action: correction, updateMetadata,
+  }, { jobId: request.jobId, findingId, trigger: "verify_metadata" });
+  return recorded ? after : null;
 }
 
-export async function syncVerificationMetadata(tx: SqlExecutor, finding: Record<string, unknown>, canvasId: string | null, evidence: EvidenceSnapshot) {
+export async function syncVerificationMetadata(tx: SqlExecutor, finding: Record<string, unknown>, canvasId: string | null, evidence: EvidenceSnapshot, jobId: string) {
   if (!canvasId || !evidence.review.length || !evidence.test.length) return;
-  await changeVerificationMetadata(tx, { projectId: String(finding.project_id), canvasId, findingId: String(finding.id) });
+  await changeVerificationMetadata(tx, { projectId: String(finding.project_id), canvasId, findingId: String(finding.id) }, { jobId });
 }

@@ -17,12 +17,15 @@ export async function cleanupDispatcherSandbox(
   const [job] = await db`SELECT status,EXISTS(SELECT 1 FROM job_attempt_effects e
     WHERE e.job_id=jobs.id AND e.attempt_id=${input.attemptId ?? null}::uuid
       AND e.effect_kind='agent_run' AND jsonb_array_length(COALESCE(e.intent_json->'host_process_audits','[]'::jsonb))>0) AS observed,
+    (sandbox_id=${input.sandboxId} AND status=payload_json->'reaper_terminal_closeout'->>'terminal_status'
+      AND EXTRACT(EPOCH FROM finished_at)::text=payload_json->'reaper_terminal_closeout'->>'terminal_at') AS reaper_owned,
     (EXISTS(SELECT 1 FROM events e WHERE e.job_id=jobs.id AND e.attempt_id=${input.attemptId ?? null}::uuid
       AND e.type='control_receipt' AND e.payload_json->>'authority'='scheduler'
       AND e.payload_json->>'subtype'='completion_recovery' AND e.payload_json->>'kind'='handoff')
       AND NOT EXISTS(SELECT 1 FROM events e WHERE e.job_id=jobs.id AND e.attempt_id=${input.attemptId ?? null}::uuid
         AND e.type='human')) AS completion_recovery_handoff
     FROM jobs WHERE id=${input.jobId}`;
+  if (job?.reaper_owned) return;
   if (job?.status === "waiting_human") {
     if (input.attemptId) {
       if (job.completion_recovery_handoff === true) {

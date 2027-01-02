@@ -211,6 +211,7 @@ const LABELED_GAUGES: Record<string, LabeledGauge> = {
 const HELP: Record<string, string> = {
   deepsonar_jobs_created_total: "Jobs created",
   deepsonar_jobs_failed_total: "Jobs reaching failed/timeout terminal states, by reason",
+  deepsonar_job_transition_audit_failures_total: "按触发方统计终态、授权撤销、验证门禁和自动描述同步的审计写入失败次数",
   deepsonar_jobs_orphan_total: "Jobs marked orphan",
   deepsonar_job_duration_seconds_sum: "Sum of finished job durations (succeeded/failed)",
   deepsonar_job_duration_seconds_count: "Count of finished jobs with duration",

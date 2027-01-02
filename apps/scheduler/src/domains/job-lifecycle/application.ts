@@ -202,6 +202,11 @@ function classifyRowLockError(error: unknown): "lock_timeout" | "statement_timeo
   return "error";
 }
 
+// 同一条截止判据同时用于超时领取和其他扫描的排除条件，批次降级到逐行时也不改变优先级。
+function executionTimeoutDue(tx: JobLifecycleDatabase) {
+  return tx`(started_at IS NOT NULL AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now())`;
+}
+
 async function applyReaperLockTimeout(tx: JobLifecycleDatabase, timeoutMs: number | undefined): Promise<void> {
   if (timeoutMs === undefined) return;
   const clamped = Math.max(50, Math.min(60_000, Math.trunc(timeoutMs)));
@@ -649,15 +654,15 @@ export function createSqlJobLifecycleApplication(
         await applyReaperLockTimeout(tx, reaperLockTimeoutMs);
         // 正在进行受治理 completion_recovery（最新 state 尚未 closed）的 Job 由恢复泵按
         // platform_recovery_deadline / platform_recovery_stop 权威收口，普通超时扫描不得抢先改写。
+        const timeoutDue = executionTimeoutDue(tx);
         const result = await executeIsolatedReapBatch(
           tx,
           "execution_timeout",
-          async (batchTx) => (await batchTx`
+          async (batchTx) => batchTx<Record<string, unknown>[]>`
             WITH due(due_id, prev_status) AS (
               SELECT id, status FROM jobs
               WHERE status IN ('claimed','provisioning','running')
-                AND started_at IS NOT NULL
-                AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
+                AND ${timeoutDue}
                 AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
                 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
                 AND NOT EXISTS (
@@ -688,15 +693,14 @@ export function createSqlJobLifecycleApplication(
               AND COALESCE(jobs.execution_deadline_at,jobs.started_at+jobs.timeout_sec*interval '1 second') < now()
               AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
-            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, due.prev_status, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
+            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, due.prev_status, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`,
           async (rowTx, id) => {
             const [row] = await rowTx`
               WITH due(due_id, prev_status) AS (
                 SELECT id, status FROM jobs
                 WHERE id = ${id}
                   AND status IN ('claimed','provisioning','running')
-                  AND started_at IS NOT NULL
-                  AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
+                  AND ${timeoutDue}
                   AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
                   AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
                   AND NOT EXISTS (
@@ -877,13 +881,16 @@ export function createSqlJobLifecycleApplication(
     async reapLeaseOrphans() {
       return atomically(async (tx) => {
         await applyReaperLockTimeout(tx, reaperLockTimeoutMs);
+        // 超时优先。即使另一条扫描尚未拿锁、跳过锁行或本批已满，租约扫描也不能抢走过期任务。
+        const beforeDeadline = tx`NOT ${executionTimeoutDue(tx)}`;
         const result = await executeIsolatedReapBatch(
           tx,
           "lease_orphans",
-          async (batchTx) => (await batchTx`
+          async (batchTx) => batchTx<Record<string, unknown>[]>`
             WITH due(due_id) AS (
               SELECT id FROM jobs
               WHERE status = 'running'
+                AND ${beforeDeadline}
                 AND lease_expires_at IS NOT NULL
                 AND lease_expires_at < now()
                 AND COALESCE(heartbeat_at, '-infinity'::timestamptz) < lease_expires_at
@@ -903,6 +910,7 @@ export function createSqlJobLifecycleApplication(
             FROM due
             WHERE jobs.id = due.due_id
               AND jobs.status = 'running'
+              AND ${beforeDeadline}
               AND jobs.lease_expires_at IS NOT NULL
               AND jobs.lease_expires_at < now()
               AND COALESCE(jobs.heartbeat_at, '-infinity'::timestamptz) < jobs.lease_expires_at
@@ -912,13 +920,14 @@ export function createSqlJobLifecycleApplication(
               ) < jobs.lease_expires_at
               AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
-            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
+            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`,
           async (rowTx, id) => {
             const [row] = await rowTx`
               WITH due(due_id) AS (
                 SELECT id FROM jobs
                 WHERE id = ${id}
                   AND status = 'running'
+                  AND ${beforeDeadline}
                   AND lease_expires_at IS NOT NULL
                   AND lease_expires_at < now()
                   AND COALESCE(heartbeat_at, '-infinity'::timestamptz) < lease_expires_at
@@ -936,6 +945,7 @@ export function createSqlJobLifecycleApplication(
               FROM due
               WHERE jobs.id = due.due_id
                 AND jobs.status = 'running'
+                AND ${beforeDeadline}
                 AND jobs.lease_expires_at IS NOT NULL
                 AND jobs.lease_expires_at < now()
                 AND COALESCE(jobs.heartbeat_at, '-infinity'::timestamptz) < jobs.lease_expires_at
@@ -1020,6 +1030,7 @@ export function createSqlJobLifecycleApplication(
               started_at,
               COALESCE((SELECT max(e.created_at) FROM events e WHERE e.job_id = jobs.id), started_at)
             )`;
+        const beforeDeadline = tx`NOT ${executionTimeoutDue(tx)}`;
         const leaseLive = tx`(
               lease_expires_at IS NOT NULL
               AND lease_expires_at > now()
@@ -1065,30 +1076,25 @@ export function createSqlJobLifecycleApplication(
                 AND ${trustedMarkerAt} IS NOT NULL
                 AND ${trustedMarkerAt} + ${inflightBudget} > now()
               )`;
-        // 先收口挂死工具（独立稳定原因），再走普通停滞判定；已 failed 的行不会在
-        // 第二条 UPDATE 里再次匹配 status='running'。
-        // #1304 跟进：判据从「信号未过预算」改成「信号存在」。信号过期或不可信只说明
-        // 我们不知道它何时停止，仍然是「工具有始无终」，不能被记成普通停滞。
+        // 工具标记和最近活动都超预算，才按在途停滞处理。回滚后仍由该分支接管，普通停滞不能二次结算。
+        const inflightDue = tx`(
+                ${leaseLive} AND ${inflightSignal} AND ${trustedMarkerAt} IS NOT NULL
+                AND ${trustedMarkerAt} + ${inflightBudget} < now()
+                AND ${lastActivity} + ${inflightBudget} < now()
+              )`;
         const inflightStalled = await executeIsolatedReapBatch(
           tx,
           "stalled_execution",
-          async (batchTx) => (await batchTx`
+          async (batchTx) => batchTx<Record<string, unknown>[]>`
             WITH due(due_id) AS (
               SELECT id FROM jobs
               WHERE status = 'running'
                 AND started_at IS NOT NULL
                 AND ${configuredSec}::int > 0
-                AND ${leaseLive}
-                AND ${inflightSignal}
+                AND ${beforeDeadline}
+                AND ${inflightDue}
                 AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
                 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
-                -- 「能否确认是工具超时」必须由可信标记时间证明；坏值/缺时间不得写成
-                -- 「已确认工具超时」（#1306 评审）。
-                AND ${trustedMarkerAt} IS NOT NULL
-                -- 刚写入的标记不能立刻算成「工具超时」：标记自身也要超过预算，
-                -- 否则一次心跳/新工具启动就会被误记成确认超时（评审 r6）。
-                AND ${trustedMarkerAt} + ${inflightBudget} < now()
-                AND ${lastActivity} + ${inflightBudget} < now()
               ORDER BY started_at ASC, id ASC
               LIMIT ${REAPER_BATCH_LIMIT}
               FOR UPDATE OF jobs SKIP LOCKED
@@ -1103,10 +1109,11 @@ export function createSqlJobLifecycleApplication(
             FROM due
             WHERE jobs.id = due.due_id
               AND jobs.status = 'running'
+              AND ${beforeDeadline}
               AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
             RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at, ${trustedMarkerAt} AS signal_at, ${lastActivity} AS last_activity_at,
-              EXTRACT(EPOCH FROM ${inflightBudget})::int AS budget_sec`) as unknown as Record<string, unknown>[],
+              EXTRACT(EPOCH FROM ${inflightBudget})::int AS budget_sec`,
           async (rowTx, id) => {
             const [row] = await rowTx`
               WITH due(due_id) AS (
@@ -1115,13 +1122,10 @@ export function createSqlJobLifecycleApplication(
                   AND status = 'running'
                   AND started_at IS NOT NULL
                   AND ${configuredSec}::int > 0
-                  AND ${leaseLive}
-                  AND ${inflightSignal}
+                  AND ${beforeDeadline}
+                  AND ${inflightDue}
                   AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
                   AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
-                  AND ${trustedMarkerAt} IS NOT NULL
-                  AND ${trustedMarkerAt} + ${inflightBudget} < now()
-                  AND ${lastActivity} + ${inflightBudget} < now()
                 FOR UPDATE OF jobs SKIP LOCKED
               )
               UPDATE jobs SET status = 'failed', finished_at = now(),
@@ -1134,6 +1138,7 @@ export function createSqlJobLifecycleApplication(
               FROM due
               WHERE jobs.id = due.due_id
                 AND jobs.status = 'running'
+                AND ${beforeDeadline}
                 AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
                 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
               RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at, ${trustedMarkerAt} AS signal_at, ${lastActivity} AS last_activity_at,
@@ -1165,18 +1170,20 @@ export function createSqlJobLifecycleApplication(
         const result = await executeIsolatedReapBatch(
           tx,
           "stalled_execution",
-          async (batchTx) => (await batchTx`
+          async (batchTx) => batchTx<Record<string, unknown>[]>`
             WITH due(due_id) AS (
               SELECT id FROM jobs
               WHERE status = 'running'
                 AND started_at IS NOT NULL
                 AND ${configuredSec}::int > 0
+                AND ${beforeDeadline}
                 AND ${lastActivity} + ${floorSec}::int * interval '1 second' < now()
                 AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
                 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
                 -- #1304 评审：清理资格与原因归类分开。有效租约 + 有工具信号的行属于「工具在飞」：
                 -- 未超预算由上面的分支继续等，超预算由上一段记成工具超时；租约过期/为空但留下
                 -- 旧信号的行没有 owner 可等，必须由普通停滞兜底，否则永远没人清理。
+                AND NOT ${inflightDue}
                 AND NOT (${leaseLive} AND ${inflightSignalFresh})
               ORDER BY started_at ASC, id ASC
               LIMIT ${REAPER_BATCH_LIMIT}
@@ -1190,9 +1197,10 @@ export function createSqlJobLifecycleApplication(
             FROM due
             WHERE jobs.id = due.due_id
               AND jobs.status = 'running'
+              AND ${beforeDeadline}
               AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
-            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
+            RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`,
           async (rowTx, id) => {
             const [row] = await rowTx`
               WITH due(due_id) AS (
@@ -1201,9 +1209,11 @@ export function createSqlJobLifecycleApplication(
                   AND status = 'running'
                   AND started_at IS NOT NULL
                   AND ${configuredSec}::int > 0
+                  AND ${beforeDeadline}
                   AND ${lastActivity} + ${floorSec}::int * interval '1 second' < now()
                   AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
                   AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
+                  AND NOT ${inflightDue}
                   AND NOT (${leaseLive} AND ${inflightSignalFresh})
                 FOR UPDATE OF jobs SKIP LOCKED
               )
@@ -1215,6 +1225,7 @@ export function createSqlJobLifecycleApplication(
               FROM due
               WHERE jobs.id = due.due_id
                 AND jobs.status = 'running'
+                AND ${beforeDeadline}
                 AND NOT EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = jobs.id AND a.status = 'succeeded')
                 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = jobs.id AND e.type = 'done')
               RETURNING jobs.id, jobs.sandbox_id, jobs.project_id, EXTRACT(EPOCH FROM jobs.finished_at)::text AS terminal_at`;
