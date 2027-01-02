@@ -261,7 +261,9 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 ### 终态提交与回收（#2200）
 
 - `failExecution`、`finalizeJob` 和 Reaper 同事务提交任务、执行记录、快照和实际撤权。模型主执行、观测记忆和控制授权的撤销时间、原因保存在各自授权表。撤权失败、强制审计拒绝、连接、权限或结构错误都向上传播。事务回滚时已追加的审计也回滚。
-- 仅对终态状态转换和终态批量撤销的审计副本（`job.status_transition`、`job_token.revoke`）用保存点隔离 [INSERT 的特定存储及锁错误](../../apps/scheduler/src/domains/job-lifecycle/transition-audit.ts)。沿用追加权限，临时锁超时不延长更短的外层设置，退出保存点时恢复。失败按 Job、资源 ID、动作和 SQLSTATE 告警并累计 `deepsonar_job_transition_audit_failures_total`；可按告警中的 ID 核对授权表，不伪造审计成功或重放撤权。主动撤销、定向撤销和其他强制审计不适用。
+- 对终态转换、终态批量撤销和验证门禁的审计副本（`job.status_transition`、`job_token.revoke`、`finding.verify_gate`）用保存点隔离 [INSERT 的特定存储及锁错误](../../apps/scheduler/src/domains/job-lifecycle/transition-audit.ts)。沿用追加权限，临时锁超时不延长更短的外层设置，退出保存点时恢复。失败按 Job、资源 ID、动作和 SQLSTATE 告警并累计 `deepsonar_job_transition_audit_failures_total`；可按告警中的 ID 核对授权表，不伪造审计成功或重放撤权。主动撤销、定向撤销和其他强制审计不适用。
+- 启动对账把中断的运行任务和外部效果未确认的准备任务标为孤儿时，也隔离状态审计副本。重排为待执行、人工取消仍要求写入审计，失败则整笔回滚。
+- [验证轮次](../../apps/scheduler/src/verify.ts)创建、完成、补证和终态恢复共用门禁审计。隔离范围仅限旁证写入，证据读取和业务判定不变。[验证升级](../../apps/scheduler/src/verify-escalation.ts)依据 `finding.verification_escalation` 去重并计算 UTC 日额度，必须读写成功；缺失计数不能按零处理，读写失败时回滚本次决策。
 - Dispatcher 只对明确的数据库冲突和 `XX000` 有界重试结算事务，不重放执行器或销毁请求。未确认提交时告警并停止续租，保留资源等 Reaper 接管。已观测执行在失败事务内登记待收尾凭证，提交后按原归属清理，再推进计划和画布。进程中断后由 Reaper 接续。
 - 超时与租约扫描保持独立。执行截止已过时，普通停滞、在途工具停滞和租约扫描均让给超时扫描，即使租约仍有效。按 `started_at + timeout_sec` 推算截止、批次降级逐行处理或暂时跳过锁行时沿用同一判据。某个工具停滞任务结算失败后，本轮普通停滞扫描不会再次领取它。同一调度进程共享原 Job、Attempt 和沙箱的在途销毁；Reaper 在凭证中记录已成功的外部清理，重试画布收尾时跳过该步骤。
 

@@ -241,7 +241,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **决策来源**：启动恢复必须先处理上一进程的外部遗留，再开放新的领取，避免重复资源和半终态。
 - **实现状态**：as-built；启动顺序与准备阶段条件分开实现，unknown 不回到 pending。
 - **代码入口**：[reconcile](../../apps/scheduler/src/reconcile.ts)、[Scheduler 启动](../../apps/scheduler/src/index.ts)、[Job lifecycle](../../apps/scheduler/src/domains/job-lifecycle/application.ts)。
-- **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:integration:recovery`；人工核对 dispatcher/reaper 只在 reconcile 完成后启动。
+- **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:integration:recovery`、`pnpm ci:integration:job-lifecycle`（[启动对账审计故障与撤权回滚](../../apps/scheduler/src/terminal-settlement.integration.test.ts)）；人工核对 dispatcher/reaper 只在 reconcile 完成后启动。
 
 ### FR-JOB-008 Reaper 与终态幂等
 
@@ -643,7 +643,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **决策来源**：终态决定 Hub、Report 和人工动作，错误映射会产生虚假确认或无限循环。
 - **实现状态**：as-built；无进展护栏与默认值见[配置](../../apps/scheduler/src/config.ts)中的 `DEEPSONAR_MAX_NO_PROGRESS_ROUNDS`。#1133 后，Verify 补证回弹另有独立刹车：有效项目规则 `maxNoProgressRounds=0` 时关闭，正值仍按独立 `VERIFY_NO_PROGRESS_LIMIT`（2）判断，连续回弹的缺失证据集合完全相同时进入升级判定，未达项目分类阈值按 `verify_no_progress` 收口为 `needs_human`，达到阈值则转为策略缺口。项目 → 全局 → env 的规则解析复用现有入口；真实 SQL 回归及待验边界见[运行时规则](06-runtime-view.md#verify-补证无进展开关1133)。
 - **代码入口**：[Fact-first follow-up](../../apps/scheduler/src/verify-fact-gate.ts)、[Finding state matrix](../../apps/scheduler/src/finding-state-matrix.ts)、[Verify terminal](../../apps/scheduler/src/verify-terminal.ts)。
-- **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:convergence-recovery`。
+- **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:convergence-recovery`、`pnpm ci:integration:job-lifecycle`（[轮次收口、审计故障与升级计数](../../apps/scheduler/src/terminal-settlement.integration.test.ts)）。
 
 ### FR-VERIFY-007 DeepSonar-Vulnology 形式化验证门禁与只读投影（#1553 / #1581 / #1809）
 
