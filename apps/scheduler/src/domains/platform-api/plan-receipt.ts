@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 import { ControlInputError } from '../../control-input.js';
 import { findDatabaseConflictExhaustedError } from '../../db-conflict-retry.js';
 import { sql } from '../../db.js';
+import { asSqlExecutor } from '../../db-types.js';
 import { warnSwallowedError } from '../../safe-error-log.js';
 import { completionInputDigest } from '../event-ingestion/completion-receipt.js';
-import { readControlReceiptByKey, planSettlementDigest } from '../event-ingestion/control-receipt.js';
+import { hubDecisionInvalidated, readControlReceiptByKey, planSettlementDigest } from '../event-ingestion/control-receipt.js';
 import { controlDatabaseConflict, controlRuntimeRejection } from './repair.js';
 import { logPlatformHandlerFailure } from './handler-failure-log.js';
 import { consumeEventRateLimit, EventRateLimitError } from '../event-ingestion/rate-limit.js';
@@ -106,8 +107,8 @@ export async function invokeDurablePlanDecision(input: {
   let receipt:PlanReceipt|undefined;
   let result:Result;
   try {
-    result=await db.begin(async raw=>{
-      const tx=raw as unknown as typeof sql;
+    result=await db.begin(async (raw): Promise<Result> => {
+      const tx=asSqlExecutor(raw);
       if(!principal.canvasId) return reject('PLAN_RECEIPT_SCOPE_INVALID','Plan receipt requires the current Canvas');
       await tx`SELECT id FROM canvases WHERE id=${principal.canvasId} AND project_id=${principal.projectId} FOR UPDATE`;
       const [job]=await tx`SELECT * FROM jobs WHERE id=${principal.jobId} FOR UPDATE`;
@@ -117,14 +118,18 @@ export async function invokeDurablePlanDecision(input: {
       if(prior) {
         const saved=await readPlanReceipt(tx,principal.jobId,key);
         if(!saved || !matches(saved)) return reject('IDEMPOTENCY_KEY_CONFLICT','Key belongs to a different operation, input or snapshot');
-        receipt=saved;return saved.result;
+        if(operation !== 'submit_hub_decision' || !await hubDecisionInvalidated(tx,principal.jobId,key)) receipt=saved;
+        return saved.result;
       }
       const [knowledge]=await tx`SELECT id FROM project_knowledge_receipts WHERE job_id=${principal.jobId} AND idempotency_key=${key}`;
       const [used]=await tx`SELECT event_id FROM event_dedup WHERE job_id=${principal.jobId} AND event_id=${key}`;
       if(knowledge || used) return reject('IDEMPOTENCY_KEY_CONFLICT','Key already belongs to another committed operation');
-      const [previous]=await tx`SELECT id FROM events WHERE job_id=${principal.jobId} AND type='control_receipt'
-        AND payload_json->>'operation'=${operation} AND payload_json->>'status'='persisted_deferred' LIMIT 1`;
-      if(previous) return reject('PLAN_DECISION_ALREADY_ACCEPTED','Read the original receipt; this Job already accepted this Plan operation');
+      const [previous]=await tx`SELECT payload_json->>'event_id' AS event_id FROM events WHERE job_id=${principal.jobId} AND type='control_receipt'
+        AND payload_json->>'operation'=${operation} AND payload_json->>'status'='persisted_deferred' ORDER BY job_seq DESC LIMIT 1`;
+      if(previous && (operation !== 'submit_hub_decision' || !previous.event_id
+        || !await hubDecisionInvalidated(tx,principal.jobId,previous.event_id))) {
+        return reject('PLAN_DECISION_ALREADY_ACCEPTED','Read the original receipt; this Job already accepted this Plan operation');
+      }
       const [attempt]=await tx`SELECT id FROM job_attempts WHERE job_id=${principal.jobId} AND status='active' AND NOT cancel_requested FOR UPDATE`;
       if(!attempt || !await canRestore(tx,principal.jobId,String(attempt.id),false)) return reject('PLAN_RECEIPT_INACTIVE','Plan acceptance requires an active leased Attempt without unknown effects');
       if (recovery) recoveryGrant = (await validateCompletionRecoveryDecision(tx, job, recovery,
@@ -142,13 +147,13 @@ export async function invokeDurablePlanDecision(input: {
       await tx`INSERT INTO events(job_id,event_id,job_seq,attempt_id,type,payload_json)
         VALUES(${principal.jobId},${ref},${next},${preparedAttempt},'control_receipt',${tx.json(receipt as never)})`;
       return response;
-    }) as unknown as Result;
+    });
   } catch(error) {
     // Resolve an uncertain commit before releasing the local reservation. No effect replay is authorized here.
     let abortConfirmed = !preparedAttempt;
     try {
       const saved=await db.begin(async raw=>{
-        const tx=raw as unknown as typeof sql;
+        const tx=asSqlExecutor(raw);
         await tx`SELECT id FROM jobs WHERE id=${principal.jobId} FOR UPDATE`;
         const prior=await readPlanReceipt(tx,principal.jobId,key);
         if(!prior && preparedAttempt) {

@@ -3,6 +3,7 @@ import { adoptUnknownProvisionSandbox } from "./provision-adoption.js";
 import { runPendingWorkerHealthChecks, startWorkerHealthCheckLoop } from "./domains/worker-nodes/health.js";
 import { isRealType, readWorkerAdmission, type WorkerJob } from "./dispatch-worker-capacity.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
+import { CONTROL_INPUT_ERROR_CODES, ControlInputError } from "./control-input.js";
 import { databaseConflictSummary, sanitizeTerminalMessage } from "./db-conflict-retry.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
 import { destroyObservedRuntimeBeforeFail, finishObservedRuntimeCleanupInTx } from "./runtime-process-cleanup.js";
@@ -103,6 +104,9 @@ function nonEmptyDispatcherFailureMessage(error: unknown, composed: string): str
 }
 
 export function classifyDispatcherFailure(error: unknown): { reason: string; message: string } {
+  if (error instanceof ControlInputError && error.code === CONTROL_INPUT_ERROR_CODES.hubDecisionRevisionConflict) {
+    return { reason: error.code, message: error.message };
+  }
   if (error instanceof TaskContractBlockedError) return { reason: error.code, message: error.message };
   if (error instanceof RuntimeImageNotReadyError) return { reason: "runtime_image_not_ready", message: `runtime_image_not_ready: ${error.imageRef}` };
   if (error instanceof DeviceNotAuthorizedError) return { reason: "device_not_authorized", message: `device_not_authorized: ${error.message}` };
