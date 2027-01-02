@@ -83,3 +83,10 @@ export function isPiObservationalMemoryExpectedWorkerFailure(value: unknown): bo
   if (candidates.some((candidate) => OM_HARD_FAILURE_RE.test(candidate))) return false;
   return candidates.some((candidate) => OM_EXPECTED_WORKER_RE.test(candidate));
 }
+
+export function piOmWorkerStatus(message: unknown): "degraded" | "invalid" | undefined {
+  if (!isRecord(message) || message.role !== "custom" || message.customType !== "deepsonar.om.status") return undefined;
+  const { details } = message;
+  return isRecord(details) && details.fallback === "native_compaction" && isPiObservationalMemoryExpectedWorkerFailure(details)
+    ? "degraded" : "invalid";
+}

@@ -6,7 +6,7 @@ import { preferInnerJsonErrorMessage } from "./embedded-error-message.js";
 import type { RuntimeHost, RuntimeProcess } from "./runtime-host.js";
 import { PI_MEMORY_IMAGE_GUARD_SOURCE } from "./pi-memory-image-guard.js";
 import { isPiObservationalMemoryCustomType, redactPiObservationalMemoryText } from "@deepsonar/shared-types";
-import { isPiObservationalMemoryExpectedWorkerFailure } from "./pi-observational-memory.js";
+import { piOmWorkerStatus } from "./pi-observational-memory.js";
 import { isCorrectablePiCompactionError } from "./pi-length-recovery.js";
 import {
   COMPLETION_ALREADY_ACCEPTED_CODE,
@@ -624,13 +624,11 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
     const message = line.message && typeof line.message === "object" && !Array.isArray(line.message)
       ? line.message as Record<string, unknown>
       : undefined;
-    if (message?.role === "custom" && message.customType === "deepsonar.om.status") {
-      const details = message.details as Record<string, unknown> | undefined;
-      if (details?.fallback === "native_compaction" && isPiObservationalMemoryExpectedWorkerFailure(details)) {
-        return [{ type: "runtime.diagnostic", code: "pi_om_worker_degraded",
-          failure_class: "expected_worker", fallback: "native_compaction" }];
-      }
-      return fail("PI_OM_PROTOCOL_STATUS_INVALID");
+    const omStatus = piOmWorkerStatus(message);
+    if (omStatus === "invalid") return fail("PI_OM_PROTOCOL_STATUS_INVALID");
+    if (omStatus === "degraded") {
+      return [{ type: "runtime.diagnostic", code: "pi_om_worker_degraded",
+        failure_class: "expected_worker", fallback: "native_compaction" }];
     }
     if (message?.role && message.role !== "assistant") return [];
     // Error updates recurse here; repeated error message_end must keep the original baseline.

@@ -17,10 +17,11 @@ export class RpcClient {
     const framer = new Framer();
     this.child.stdout.on("data", (chunk) => {
       try {
-        for (const line of framer.push(chunk)) {
+        for (const { line, bytes, originalBytes } of framer.frames(chunk)) {
           const wire = JSON.parse(line);
           if (wire.type === "tool_execution_end" && wire.toolName === "recall") this.wireRecalls.push(wire);
-          const record = parse(line);
+          const record = parse(line, originalBytes ?? bytes);
+          framer.observeRecord(wire);
           this.records.push(record);
           if (record.type === "response") {
             const pending = this.pending.get(record.id);

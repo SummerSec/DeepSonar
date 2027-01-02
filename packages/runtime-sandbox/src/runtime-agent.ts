@@ -1496,6 +1496,11 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               record = reassembled;
               recordBytes = Buffer.byteLength(JSON.stringify(record), "utf8");
             }
+            piFramer?.observeRecord(record);
+            if ("originalBytes" in frame) {
+              spec.onEvent?.({ type: "runtime.diagnostic", code: "pi_rpc_agent_end_deduplicated",
+                original_bytes: frame.originalBytes, retained_bytes: frame.bytes });
+            }
             if (spec.readOnlyConversation && runtimeOutputShowsToolActivity(record)) {
               checkpointBlocked = true;
               throw new Error("READ_ONLY_CONVERSATION_TOOL_OUTPUT");
