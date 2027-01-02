@@ -124,6 +124,8 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
         ["not_applying", "本次运行的角色不在设备需求范围内。", "reaper_inflight_tool_stalled", "unknown", "工具执行长时间没有进展", "恢复方式未确认"],
         ["attempted_no_lease", "还没有租约记录，申请进度未确认。", "provision_admission_deferred", "auto_provision_retry", "沙箱创建暂缓", "自动重试"],
         ["lease_recorded_unverified", "有一条租约，尚无连接结果。", "pi_stream_truncated", "auto_retry", "模型响应中断", "自动重试"],
+        ["lease_unrecorded", "未记录租约。", "deterministic_verify_fallback", "auto_retry", "自动验证未得出结论", "自动转为常规验证"],
+        ["lease_unrecorded", "未记录租约。", "deterministic_verify_fallback", "unknown", "自动验证未得出结论", "恢复方式未确认"],
       ] as const;
       const record: JobDetail = { ...detail, device_binding: {
         state: "acquire_failed", reason: rows[0][1], snapshot_requirement: { transport: "hdc" }, canvas_requirement: null,
@@ -143,6 +145,7 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
         assert.equal(item.querySelector("p")?.textContent, reason, state);
         assert.ok(item.textContent?.includes(`失败原因：${failure} · ${recovery}`), state);
         if (state !== "acquire_failed") assert.doesNotMatch(item.textContent!, /租约申请失败/);
+        if (recovery === "恢复方式未确认") assert.doesNotMatch(item.textContent!, /转为常规验证/);
       });
       assert.doesNotMatch(devices.innerHTML, /PRIVATE_|device_not_available|retry_scheduled|连接失败|连接成功/);
     });

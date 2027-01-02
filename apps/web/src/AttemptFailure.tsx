@@ -32,7 +32,7 @@ const reasons: Record<AttemptFailureCode, string> = {
   completion_repair_exhausted: "完成修正次数已用完",
   repair_token_exhausted: "修正用量已耗尽",
   repair_deadline_exhausted: "修正时间已用完",
-  deterministic_verify_fallback: "自动验证未得出结论，转为常规验证",
+  deterministic_verify_fallback: "自动验证未得出结论",
   lease_expired: "执行租约过期",
   scheduler_restart: "调度器重启，执行中断",
   exception: "执行异常",
@@ -71,5 +71,7 @@ export function AttemptFailureList({ attempts }: { attempts: JobAttemptSummary[]
 
 export function AttemptFailure({ attempt }: { attempt: AttemptDiagnostic }) {
   if (!attempt.recovery) return null;
-  return <span className="text-[var(--text)]">失败原因：{failureReasonLabel(attempt.failure_reason)} · {recoveryLabels[attempt.recovery]}</span>;
+  const recovery = attempt.failure_reason === "deterministic_verify_fallback" && attempt.recovery === "auto_retry"
+    ? "自动转为常规验证" : recoveryLabels[attempt.recovery];
+  return <span className="text-[var(--text)]">失败原因：{failureReasonLabel(attempt.failure_reason)} · {recovery}</span>;
 }
