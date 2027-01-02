@@ -37,9 +37,9 @@ import {
 
 const AttemptDiagnosticProperties = {
   failure_reason: { type: "string", nullable: true, enum: [...AttemptFailureCode.options, null],
-    description: "单次执行的结构化失败分类，无法识别时为 other，非失败执行为 null。" },
+    description: "单次执行的结构化失败分类。other 表示现有记录未确认具体原因，非失败执行为 null。" },
   recovery: { type: "string", nullable: true, enum: [...AttemptRecovery.options, null],
-    description: "重试方式，不表示重试成功。人工重跑必须有指向本次失败与直接后继的审计。无后继为 none，有后继但无来源为 unknown，非失败执行为 null。" },
+    description: "重试方式，不表示重试成功。人工重跑必须有指向本次失败与直接后继的审计。尚未记录到后续执行为 none，有后续执行但来源未确认为 unknown，非失败执行为 null。" },
 };
 
 const TaskContractFeedbackSchema = {
@@ -1190,8 +1190,8 @@ const OPS: Op[] = [
                       type: "object", required: ["manual_rerun", "recovered", "ratio"],
                       properties: {
                         manual_rerun: { type: "integer", minimum: 0, description: "人工重跑且直接后继成功的失败执行数" },
-                        recovered: { type: "integer", minimum: 0, description: "人工重跑或自动准备重试且直接后继成功的失败执行数" },
-                        ratio: { type: "number", nullable: true, description: "manual_rerun / recovered，分母为零时为 null" },
+                        recovered: { type: "integer", minimum: 0, description: "仅计来源可确认为人工重跑或自动准备重试，且直接后继成功的失败执行数" },
+                        ratio: { type: "number", nullable: true, description: "manual_rerun / recovered，无符合条件的样本时为 null，不能按 0% 展示" },
                       },
                     },
                   },

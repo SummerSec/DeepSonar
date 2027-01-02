@@ -160,9 +160,9 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 #### 按执行归因与恢复统计（#2092）
 
 - `POST /jobs/:id/rerun` 和 `/resume` 使用冻结快照，`/rerun-current` 按当前配置重新冻结。三者都要求 `jobs:control`，沿用项目、终态、快照、断点、预算与权限检查。只有最新执行与作业同为对应失败终态时，入队事务才在操作审计中记录 `source_attempt_id` 和 `target_attempt_no`。审计失败回滚入队。内部自动续做不写人工来源，重跑不授予外部效果重放许可。
-- `GET /jobs/:id` 的 `attempts[]` 和 `device_binding.attempts[]` 按执行返回 `failure_reason`、`recovery`。仅统计失败、超时、失联。失败码取调度器写入的 `outcome_json.reason`，按[有限枚举](../../packages/shared-types/src/index.ts)归类；缺失或无法识别时，超时、失联按终态分类，其余归入 `other`。不从错误文本提取标签。
-- 平台的 `provision_retry` 优先标为 `auto_provision_retry`。人工重跑须有成功审计，且同项目、同作业的来源 ID 和实际紧接的执行序号都匹配，才标为 `manual_rerun`。入队后尚无后继为 `none`；有后继但来源不明为 `unknown`。重复审计只计一次。非失败执行两字段均为 `null`。
-- `GET /dashboard/ops` 按项目权限统计近七个上海日历日结束的失败执行（基线 2027-01-02）。`jobs.failure_reasons[].key` 为失败码，`count` 为次数；作业后来成功也保留先前失败。`jobs.manual_recovery.ratio` 的分子 `manual_rerun` 只计人工重跑且直接后继成功的次数；分母 `recovered` 只计人工重跑或自动准备重试且直接后继成功的次数。分母为零返回 `null`。这项比例描述实际恢复路径，不推断自动恢复是否可能。
+- `GET /jobs/:id` 的 `attempts[]` 和 `device_binding.attempts[]` 按执行返回 `failure_reason`、`recovery`。仅统计失败、超时、失联。失败码取调度器写入的 `outcome_json.reason`，按[有限枚举](../../packages/shared-types/src/index.ts)归类；缺失或无法识别时，超时、失联按终态分类，其余归入 `other`，界面显示「现有记录未确认具体原因」。仅展示分类，不回显错误原文。
+- 平台的 `provision_retry` 优先标为 `auto_provision_retry`。人工重跑须有成功审计，且同项目、同作业的来源 ID 和实际紧接的执行序号都匹配，才标为 `manual_rerun`。尚未记录到后续执行为 `none`，不能据此断言没有重跑操作；有后续执行但来源未确认为 `unknown`。重复审计只计一次。非失败执行两字段均为 `null`。
+- `GET /dashboard/ops` 按项目权限统计近七个上海日历日结束的失败执行（基线 2027-01-02）。`jobs.failure_reasons[].key` 为失败码，`count` 为次数；作业后来成功也保留先前失败。`jobs.manual_recovery.ratio` 的分子 `manual_rerun` 只计人工重跑且直接后继成功的次数；分母 `recovered` 仅计重试来源可确认为人工重跑或自动准备重试，且直接后继成功的记录。来源不明、直接后继失败或结果未确认时，即使更晚的执行成功也不计入。分母为零时返回 `null`，看板显示「未记录」；仅当分母大于零且分子为零时显示 0%。统计只读，不触发重试。
 - 全平台管理员抓取 `deepsonar_job_attempt_failures_7d`（Gauge），按 `failure_code`、`recovery`、`recovered` 分组，复用[同一聚合](../../apps/scheduler/src/attempt-failures.ts)。只汇总 `recovered="true"` 样本即得分母，再限定 `recovery="manual_rerun"` 即得分子。无分子样本按零计，无分母样本不显示比例。
 
 #### Job provision 诊断读回（#1002 P2-10）
