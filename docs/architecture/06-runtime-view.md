@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -401,6 +401,7 @@ PostgreSQL 生命周期夹具通过真实 `closeVerifyRound` 事务覆盖 0 下�
 | --- | --- | --- |
 | 无效 token、Job 不属于项目、operation 不在 allowlist、不可见节点或坏 schema | 所有 operation 先做 token/operation/schema 检查；mutating operation 在 event-ingestion 事务内再次锁 Job 并核验 scope、引用与语义状态，失败回滚整笔副作用；按类别返回 401/403/409/422，模型可修正项带 RepairFeedback | 不提交部分事实或外部效果；永久越权不可重试修复 |
 | 同一 `Idempotency-Key` 重复且输入相同 | 所有 operation POST 均要求 UUID key；只读 operation 走接口层缓存/冲突检查，mutating operation 另由事件/effect durable dedup 保护 | 调用方安全读取结果；同 key 异 operation/input 返回冲突 |
+| Hub 决策版本冲突（#2197） | `mark_job_done` 接收前复查版本。退出后在画布锁内再次校验，决策、子任务和 `done` 同事务提交。晚到的冲突整包回滚，原 Job 与 Attempt 记为失败 | [Hub 编排](../../apps/scheduler/src/domains/hub-orchestration/application.ts) 按源 Job 的唯一入队键至多新派一轮（2027-01-02 核对），重新读图，不重放旧决策。沿用暂停、目标、授权、预算和空闲门；定向恢复 Hub 或仍有未结算效果时不派。新一轮再冲突则记录停止原因 `hub_decision_revision_conflict`。 |
 | 事件窗口或图查询预算耗尽 | 返回 429 或预算错误，反馈当前状态与剩余预算 | 用新的有界查询或延迟重试修复；不扩大 Job scope |
 | OpenSandbox provision 拒绝或传输失败 | Adapter 在正常清理前提供固定诊断，首次 Job/Attempt 关联审计及来源引用同事务发布，原 Job GET 有界读回并重核归属/来源（重复保首份）；只追加诊断，不改 lifecycle/effect/预算，不存 SDK body/堆栈/env 或留失败容器 | 原错误、取消、迟到清理与 effect fencing 不变；未观察句柄不等于未启动，审计写失败不阻断清理；见[诊断边界](../OPENSANDBOX_1_2_UPGRADE.md#provision-失败诊断1002) |
 | main 模型调用在连接/准入前失败且内核有持久 no-start 证明 | Pi 扩展与 DSH 治理包装层在同存活 Job/Attempt/Session 中重新生成关联请求；Gateway 在原 Job admission 锁内核验 owner/期限/预算/原回执并跨 token/Attempt 消费冻结恢复许可；空失败不留双 start，关闭 SDK 内部重试 | 不重启 Agent、不重放工具或未知效果、不退请求额度；收到部分输出、缺 no-start 证明、额度拒绝、Job 到期或退避不足时停止；见[同 Job 模型恢复](../MODEL_GATEWAY_TRANSPARENCY.md#job-scoped-model-recovery-1002-p1-9) |
@@ -461,5 +462,5 @@ Management API 的[单条效果结清接口](../../deploy/README.md#管理-api-�
 ### 覆盖前沿收口与乐观锁联动（#1579）
 
 - **行锁状态迁移与跨画布校验**：工作角色通过受治理 Control API `upsert_coverage_items` 在当前 Canvas 登记与推进暴露面分母；Scheduler 按排序后的 `item_key` 逐条 `SELECT ... FOR UPDATE` 校验合法状态迁移并核对 `evidence_fact_id` 属于当前 Canvas 的 Fact 节点，同事务记录 `coverage` 语义事件。`verify` / `report` 系统角色禁止写入覆盖前沿。
-- **收口门与乐观锁**：仅当用户 CAS 锁定的 `PlanObjective.completion.convergence_mode === "coverage"` 且预算未耗尽时，`evaluateAnalysisCompleteGate` 在存在 `untested` / `in_progress` 条目时附加 `coverage_frontier_incomplete` 阻断并向 Hub 返回有界五态汇总 `RepairFeedback`；`reachability`（默认）不触发覆盖门阻断。`canvas_coverage_items` 关键列纳入 `hub_decision_revision` 摘要。覆盖前沿仅作辅助规划与收口视图，绝不替代 `goal_review` 与独立 `Verify` 硬门。
+- **收口门与乐观锁**：仅当用户 CAS 锁定的 `PlanObjective.completion.convergence_mode === "coverage"` 且预算未耗尽时，`evaluateAnalysisCompleteGate` 在存在 `untested` / `in_progress` 条目时附加 `coverage_frontier_incomplete` 阻断并向 Hub 返回有界五态汇总 `RepairFeedback`；`reachability`（默认）不触发覆盖门阻断。`canvas_coverage_items` 关键列纳入 `hub_decision_revision` 摘要。当前任务接手其他来源的条目时，`coverage` 事件保留改写前的版本字段。当前任务的版本仍以最近一次外部写入为准。覆盖前沿仅作辅助规划与收口视图，绝不替代 `goal_review` 与独立 `Verify` 硬门。
 - **重置与历史保留边界**：`canvas_coverage_items` 属于当前画布运行态视图，不纳入不可删治理留存；`POST /tasks/:canvasId/retry` 与硬删除调用 `wipeCanvasRuntimeData` 时在删除节点与 Job 前同事务清空本画布 `canvas_coverage_items`，防止断开 `evidence_fact_id`/`source_job_id`/`last_job_id` 引用的旧状态残留在新轮次视图中。重试前置拒绝或事务失败回滚时，旧覆盖条目及其节点/Job 引用保持完整。

@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 
 管理接口的路由和字段见 [`openapi.ts`](../../apps/scheduler/src/openapi.ts)，Job Control API 的动态 OpenAPI 见 [`operations.ts`](../../apps/scheduler/src/domains/platform-api/operations.ts)。路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -592,7 +592,8 @@ Control `graph_query` 支持分页只读 `plan_gap`，`submit_hub_decision` / `r
 - **覆盖缺口与修复纪律**：当前仅部分 Control schema/语义校验路径构造完整 envelope，auth、allowlist、部分状态错误及 Hub/Verify/Completion Gate 尚未完全统一（登记于 [D-03 实现债务](12-risks-and-tech-debt.md#2-当前实现债务)，不反向缩小规范）。模型可修正错误须重读当前状态并换新 proposal revision 与 `Idempotency-Key`；瞬态错误遵守 retry delay；未知效果禁止自动重放。
 - **本地缺 done 诊断（#951 / #1624）**：`executeReal` 运行结束后本地未观察到 done 时使用 `AGENT_COMPLETION_UNOBSERVED`，原 runner 或语义错误保留原分类。诊断写入现有 Job Evidence stream 并按项目/Job 权限读取，不新增公开 transcript 或恢复接口；原控制回执经 Job/Attempt/snapshot/receipt identity 校验后只投影元数据，结束前最近一次宿主控制面拒绝仅以脱敏操作名、错误码及白名单 `analysis_complete_gate` 阻塞键透传至用户可见消息，不透传自由文本；接纳或 done 事件不代表 Job 最终成功，读取不可用不代表零用量或可重放。终态 token 失效后由有权用户经 Job 详情/证据排查，见[完成失败诊断](../AGENT_REPAIR_LIFECYCLE.md#完成失败诊断候选951)。
 - **领域反馈与幂等**：Knowledge/Skill runtime 拒绝保留领域分类与 `next_action`，生命周期失效与权限/撤销拒绝不得降级为可修正（见[知识拒绝反馈](../PROJECT_KNOWLEDGE.md#knowledgeskill-拒绝反馈903-切片)）。Control handler 返回稳定 code 与人类可读消息，不透传下游原文；限流与未建结果瞬态失败不缓存虚假成功，无跨重启通用 receipt 查询 API。
-- **状态引用与完成门反馈**：`submit_hub_decision` 的可修正 `invalid_node_ref` 仅在 Canvas 存在且 token 允许 `graph_query` 时返回当前 Job principal 的 `current_state_ref`（GET 只读 schema，需按 `next_action` POST 有界查询，不授新权限或图版本锁，见 [C0 边界](../REPAIR_FEEDBACK_DONE_REPAIR.md)）。`graph_query` 额外返回按 Hub 决策态事实计算的语义版本 `hub_decision_revision`（`hrev:<16-hex>`，排除常规进度日志、节点坐标与当前执行 Hub 自身，见 [`decision-revision.ts`](../../apps/scheduler/src/domains/hub-orchestration/decision-revision.ts)）；`submit_hub_decision` 可选携带 `expected_revision`，在 `preflight` 与最终 `apply` 事务中冲突时返回 `hub_decision_revision_conflict`（`model_correctable`、附带 `current_revision` 与受限于既有 `graph_query` 权限的 `current_state_ref`，#1543）。Hub `complete` 被完成门拒绝时保 `invalid_payload` / `complete` 路径并通过 `repair.expected` 返回有界缺失项（含 `active_work`、`active_attempt`、`unsettled_effect`、`no_role_work`、Finding 收敛与未闭环验证轮次计数，不含自由文本或内部错误，见 [C1 边界](../REPAIR_FEEDBACK_DONE_REPAIR.md) 与 [`close-gate.ts`](../../apps/scheduler/src/domains/hub-orchestration/close-gate.ts)）。
+- **状态引用与完成门反馈**：`submit_hub_decision` 的可修正 `invalid_node_ref` 仅在 Canvas 存在且 token 允许 `graph_query` 时返回当前 Job principal 的 `current_state_ref`（GET 只读 schema，需按 `next_action` POST 有界查询，不授新权限或图版本锁，见 [C0 边界](../REPAIR_FEEDBACK_DONE_REPAIR.md)）。`graph_query` 返回决策态版本 `hub_decision_revision`（`hrev:<16-hex>`），排除进度、坐标和当前任务自写。其他任务、无归属记录、人工消息到达及后续验证、处置和撤销仍影响版本，见 [`decision-revision.ts`](../../apps/scheduler/src/domains/hub-orchestration/decision-revision.ts)。
+- **决策版本冲突（#1543、#2197）**：携带 `expected_revision` 时，`submit_hub_decision` 预检与 `mark_job_done` 接收前均检查版本。冲突返回 `hub_decision_revision_conflict`、`model_correctable` 和 `current_revision`。完成提案被拒绝后，仅对应的旧决策失效，历史回执不可恢复该决策。授权允许时按 `current_state_ref` 调用 `graph_query`，重新评估并携带新版本重提决策，再按反馈递增完成提案版本。每份新提案使用新的幂等键。退出后仍可能发生[最终事务冲突](06-runtime-view.md#非正常路径)。Hub `complete` 被完成门拒绝时保 `invalid_payload` / `complete` 路径并通过 `repair.expected` 返回有界缺失项（含 `active_work`、`active_attempt`、`unsettled_effect`、`no_role_work`、Finding 收敛与未闭环验证轮次计数，不含自由文本或内部错误，见 [C1 边界](../REPAIR_FEEDBACK_DONE_REPAIR.md) 与 [`close-gate.ts`](../../apps/scheduler/src/domains/hub-orchestration/close-gate.ts)）。
 
 ## Gateway、流和导入接口
 
