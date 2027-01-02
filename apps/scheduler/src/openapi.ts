@@ -1,4 +1,5 @@
 import { VerificationMetadataChange } from "./verify-metadata.js";
+import { ProjectKnowledgeRetirementPatch } from "./settings-validation.js";
 /**
  * DeepSonar HTTP API OpenAPI 3 文档（机器可读 schema）。
  * 端点：GET /openapi.json、GET /schema（同源）、GET /schema.md（人类可读摘要）。
@@ -704,6 +705,19 @@ function listTimeQuery(field: string) {
 }
 
 const FINDING_REPORT_DOWNLOAD_SCOPE = "单项报告需要 findings:read。若该 Finding 有人工引用，且该版冻结输入含这些引用或无法核实，还需 tasks:read，否则返回 403。";
+
+const ProjectRetirementSchema = z.toJSONSchema(ProjectKnowledgeRetirementPatch, { target: "openapi-3.0", io: "input" });
+const ProjectSettingsResponses = {
+  "200": {
+    type: "object", required: ["knowledge_retirement"], additionalProperties: true,
+    properties: {
+      knowledge_retirement: {
+        ...ProjectRetirementSchema,
+        description: "仅返回项目显式覆盖的字段；没有覆盖时为 null。未覆盖的字段沿用全局规则。",
+      },
+    },
+  },
+};
 
 const OPS: Op[] = [
   ...PROGRAM_ELIGIBILITY_OPERATIONS,
@@ -3162,7 +3176,7 @@ const OPS: Op[] = [
             knowledge_retirement_grace_days: { type: ["integer", "null"], minimum: 1, maximum: 365, description: "知识自动下架后的保护/可恢复宽限期（天）；null 回退默认 30" },
             traffic_audit_retention_days: { type: ["integer", "null"], minimum: 1, maximum: 3650, description: "流量审计全局默认保留天数（1–3650）；null 回退默认 30 天，保留期内不设大小上限，仅影响新采集记录" },
           },
-          description: "全局规则。maxGlobalJobs / maxJobsPerProject 缺省为 null（不限），maxConcurrentProvisioning 缺省为 2（未存覆盖的旧部署升级后亦按 2 生效；显式 null 或 PROVISION_CONCURRENCY=unlimited 为不限），三项均接受 null（不限）或 1–1000 整数、拒绝 0；knowledge_retirement_* 与 traffic_audit_retention_days 仅限全局配置，项目设置拒绝；stallSec / jobTokenMaxRequests 为 0–上限（0=不限制）；shellCommandTimeoutSec 为 10–10800 秒单条 Shell 命令超时（仅作用于受治理 CLI 的 bash/shell 命令，不覆盖文件读写、MCP 或子代理调用）；auditTimeoutSec / verifyTimeoutSec / provisionTimeoutSec 为配置中心第一批；maxConcurrentJobs 只能写在项目设置。",
+          description: "全局规则。maxGlobalJobs / maxJobsPerProject 缺省为 null（不限），maxConcurrentProvisioning 缺省为 2（未存覆盖的旧部署升级后亦按 2 生效；显式 null 或 PROVISION_CONCURRENCY=unlimited 为不限），三项均接受 null（不限）或 1–1000 整数、拒绝 0；knowledge_retirement_grace_days 与 traffic_audit_retention_days 仅限全局配置；其余知识下架字段可在项目设置顶层 knowledge_retirement 中按短名覆盖；stallSec / jobTokenMaxRequests 为 0–上限（0=不限制）；shellCommandTimeoutSec 为 10–10800 秒单条 Shell 命令超时（仅作用于受治理 CLI 的 bash/shell 命令，不覆盖文件读写、MCP 或子代理调用）；auditTimeoutSec / verifyTimeoutSec / provisionTimeoutSec 为配置中心第一批；maxConcurrentJobs 只能写在项目设置。",
         },
       },
     },
@@ -3227,7 +3241,7 @@ const OPS: Op[] = [
       "409": { description: "暂停原因不一致，未解除", content: { "application/json": { schema: ErrorSchema } } },
     },
   },
-  { method: "get", path: "/projects/{id}/settings", summary: "项目规则与 Agent 配置", description: "credential_ids_configured 表示 enabled_credential_ids 是否显式收紧；false 时数组为空但范围动态继承项目可访问凭据，读取不写入配置。", scope: "agents:read", tags: ["Settings"] },
+  { method: "get", path: "/projects/{id}/settings", summary: "项目规则与 Agent 配置", description: "credential_ids_configured 表示 enabled_credential_ids 是否显式收紧；false 时数组为空但范围动态继承项目可访问凭据，读取不写入配置。", scope: "agents:read", tags: ["Settings"], responses: ProjectSettingsResponses },
   {
     method: "get",
     path: "/readiness",
@@ -3261,9 +3275,14 @@ const OPS: Op[] = [
     description: "在同一事务中锁项目行及被引用凭据，校验保留和新增账号引用均存在、active 且对项目可见；省略模型字段也不能绕过。失效引用返回 400 provider_credential_allowlist_stale，配置不变。缺键不收紧，显式 [] 禁止所有凭据；不自动删除白名单键。缺省/回退模型须与缺省账号配置自洽。",
     scope: "agents:write",
     tags: ["Settings"],
+    responses: ProjectSettingsResponses,
     body: {
       type: "object",
       properties: {
+        knowledge_retirement: {
+          ...ProjectRetirementSchema,
+          description: "项目知识自动下架覆盖。idle_days 为闲置天数，negative_tasks 为确认采用后给出负评的独立根任务数，enabled_at 为不晚于当前时间的 UTC 启用时间（YYYY-MM-DDTHH:mm:ss.sssZ）。省略保留原值，字段传 null 继承全局，整个对象传 null 清空全部覆盖。宽限期 grace_days 仅限全局。",
+        },
         enabled_agent_clis: { type: "array", minItems: 1, items: { type: "string", enum: ["pi", "dsh"] } },
         enabled_credential_ids: { type: "array", items: { type: "string", format: "uuid" }, description: "显式收紧凭据范围；省略不改变，空数组禁止所有凭据。" },
         default_agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "仅跨CLI候选的明确偏好；null清除" },

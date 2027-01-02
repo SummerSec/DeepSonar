@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import Fastify from "fastify";
+import { SettingsPatchBody, StoredProjectConfig } from "../../settings-validation.js";
 import { projectJobQuotaPatchExceedsGlobal, registerSettingsRoutes } from "./routes.js";
 
 test("#674 项目镜像策略 PATCH 被拒绝", async () => {
@@ -160,7 +161,47 @@ test("全局三项并发拒绝零、小数和越界值并指出字段", async ()
   } finally { await app.close(); }
 });
 
-test("#1321 知识淘汰阈值仅允许全局配置，项目设置拒绝且非法值被拦截", async () => {
+test("#2086 项目知识下架覆盖区分缺省、清空与阈值边界", () => {
+  assert.deepEqual(SettingsPatchBody.parse({}), {});
+  const stored = { knowledge_retirement: { knowledge_retirement_idle_days: 10 } };
+  assert.deepEqual(StoredProjectConfig.parse(stored), stored);
+  assert.equal(SettingsPatchBody.safeParse(stored).success, false, "受管入口只接受短名");
+  for (const knowledge_retirement of [
+    null, {}, { idle_days: null, negative_tasks: null, enabled_at: null },
+    { idle_days: 1, negative_tasks: 1000 },
+    { idle_days: 3650, negative_tasks: 1, enabled_at: "2026-01-01T00:00:00.000Z" },
+  ]) {
+    const body = { knowledge_retirement };
+    assert.deepEqual(SettingsPatchBody.parse(body), body);
+    assert.equal(StoredProjectConfig.safeParse(body).success, knowledge_retirement !== null);
+  }
+});
+
+test("#2086 项目设置拒绝非法知识下架覆盖和错放在 rules 的覆盖", async () => {
+  const app = Fastify({ logger: false });
+  registerSettingsRoutes(app);
+  try {
+    const invalid = [
+      [], false, "30", { idle_days: 0 }, { idle_days: 3651 }, { idle_days: 1.5 }, { idle_days: "30" },
+      { negative_tasks: 0 }, { negative_tasks: 1001 }, { negative_tasks: 2.5 },
+      { enabled_at: "2026-02-30T00:00:00.000Z" }, { enabled_at: "2099-01-01T00:00:00.000Z" },
+      { grace_days: null }, { knowledge_retirement_grace_days: 1 }, { idle_days: 1, extra: true },
+    ];
+    for (const payload of [
+      ...invalid.map((knowledge_retirement) => ({ knowledge_retirement })),
+      { rules: { knowledge_retirement: { idle_days: 1 } } },
+    ]) {
+      const res = await app.inject({
+        method: "PATCH", url: "/projects/11111111-1111-4111-8111-111111111111/settings", payload,
+      });
+      assert.equal(res.statusCode, 400, JSON.stringify(payload));
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test("#1321 项目 rules 拒绝全局知识下架键，全局设置拒绝非法阈值", async () => {
   const app = Fastify({ logger: false });
   registerSettingsRoutes(app);
   try {
@@ -176,7 +217,7 @@ test("#1321 知识淘汰阈值仅允许全局配置，项目设置拒绝且非�
         url: "/projects/11111111-1111-4111-8111-111111111111/settings",
         payload: { rules: { [key]: value } },
       });
-      assert.equal(proj.statusCode, 400, `${key} 禁止写在项目设置: ${proj.body}`);
+      assert.equal(proj.statusCode, 400, `${key} 禁止写在项目 rules: ${proj.body}`);
     }
     for (const bad of [
       { knowledge_retirement_enabled_at: "not-a-date" },

@@ -226,6 +226,9 @@ const GlobalRules = BaseRules.superRefine((rules, ctx) => {
 });
 export const GlobalRulesPatch = GlobalRules.superRefine(validateProviderLimits);
 export const ProjectRulesPatch = RulesPatch.superRefine((rules, ctx) => {
+  if (Object.hasOwn(rules, "knowledge_retirement")) {
+    ctx.addIssue({ code: "custom", path: ["knowledge_retirement"], message: "请使用项目设置顶层的 knowledge_retirement" });
+  }
   for (const key of GLOBAL_ONLY_RULE_KEYS) {
     if (Object.hasOwn(rules, key)) {
       ctx.addIssue({ code: "custom", path: [key], message: `${key} 属于全局调度上限，不能在项目设置中修改` });
@@ -262,8 +265,14 @@ export const ProjectKnowledgeRetirementOverrideBody = z.object({
   knowledge_retirement_enabled_at: knowledgeRetireEnabledAt,
 }).strict();
 
+// 受管入口只写短名，存量配置的完整键仍由读侧和升级预检校验。
+export const ProjectKnowledgeRetirementPatch = ProjectKnowledgeRetirementOverrideBody.pick({
+  idle_days: true, negative_tasks: true, enabled_at: true,
+}).nullable();
+
 export const SettingsPatchBody = z.object({
   rules: ProjectRulesPatch.optional(),
+  knowledge_retirement: ProjectKnowledgeRetirementPatch.optional(),
   finding_protocol: FindingProtocolConfig.nullable().optional(),
   /** 真实设备接入（#495）项目级 opt-in；null = 清除（默认关）。 */
   device_access_enabled: z.boolean().nullable().optional(),

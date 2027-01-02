@@ -1,4 +1,4 @@
-import { SettingsPatchBody, GlobalSettingsPatchBody } from "../../settings-validation.js";
+import { GlobalSettingsPatchBody, ProjectKnowledgeRetirementPatch, SettingsPatchBody } from "../../settings-validation.js";
 export { parseConcurrencyRulesPatch } from "../../settings-validation.js";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { FindingProtocolConfig } from "@deepsonar/shared-types";
@@ -12,6 +12,7 @@ import {
   scrubLeftoverRulesJson,
   stripFindingProtocolFromRules,
 } from "../../core.js";
+import { mergeRetirementRules } from "../project-knowledge/eligibility.js";
 import { PLATFORM_DEFAULT_AGENT_CLI } from "../role-runtime-snapshot/index.js";
 import {
   DEFAULT_RETENTION_DAYS,
@@ -45,6 +46,18 @@ export function projectJobQuotaPatchExceedsGlobal(
 }
 
 
+
+function projectRetirementOverride(cfg: Record<string, unknown>, patch?: z.infer<typeof ProjectKnowledgeRetirementPatch>) {
+  if (patch === null) return null;
+  // 复用扫描器的白名单和同名键优先级，不把继承来的全局值写回项目。
+  const overrides = Object.fromEntries(Object.entries(mergeRetirementRules(null, cfg))
+    .map(([key, value]) => [key.slice("knowledge_retirement_".length), value]));
+  for (const [key, value] of Object.entries(patch ?? {})) {
+    if (value === null) delete overrides[key];
+    else overrides[key] = value;
+  }
+  return Object.keys(overrides).length ? overrides : null;
+}
 
 function projectAllowlistResponse(cfg: Record<string, unknown>) {
   const allowlist = parseProjectAgentAllowlist(cfg);
@@ -308,6 +321,7 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
       effective_rules: await rulesForProject(sql, id),
       finding_protocol: projectProtocol ?? null,
       effective_finding_protocol: resolveFindingProtocol(globalProtocol, projectProtocol),
+      knowledge_retirement: projectRetirementOverride(cfg),
       device_access_enabled: cfg.device_access_enabled === true,
       ...projectAllowlistResponse(cfg),
       active_jobs: Number(activeRow?.count ?? 0),
@@ -365,6 +379,11 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
         if (body.finding_protocol !== undefined) {
           if (body.finding_protocol === null) delete cfg.finding_protocol;
           else cfg.finding_protocol = body.finding_protocol;
+        }
+        if (body.knowledge_retirement !== undefined) {
+          const next = projectRetirementOverride(cfg, body.knowledge_retirement);
+          if (next) cfg.knowledge_retirement = next;
+          else delete cfg.knowledge_retirement;
         }
         if (body.device_access_enabled !== undefined) {
           // 默认关：null 清除。设备租约的发放前置就是这里的 opt-in。
@@ -459,6 +478,7 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
       effective_rules: await rulesForProject(sql, id),
       finding_protocol: projectProtocol ?? null,
       effective_finding_protocol: effectiveFindingProtocol,
+      knowledge_retirement: projectRetirementOverride(cfg),
       device_access_enabled: cfg.device_access_enabled === true,
       ...projectAllowlistResponse(cfg),
       active_jobs: Number(activeRow?.count ?? 0),

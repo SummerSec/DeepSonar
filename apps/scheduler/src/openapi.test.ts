@@ -206,6 +206,24 @@ test("credential OpenAPI exposes safe metadata, health and impact/model APIs", (
   });
 });
 
+test("#2086 项目设置 GET 和 PATCH 声明可清空的知识下架覆盖", () => {
+  const { paths } = buildOpenApiDocument();
+  const knowledge_retirement = {
+    type: "object", nullable: true, additionalProperties: false,
+    properties: {
+      idle_days: { type: "integer", nullable: true, minimum: 1, maximum: 3650 },
+      negative_tasks: { type: "integer", nullable: true, minimum: 1, maximum: 1000 },
+      enabled_at: { type: "string", nullable: true },
+    },
+  };
+  const content = { "application/json": { schema: { properties: { knowledge_retirement } } } };
+  const responses = { "200": { content } };
+  assert.partialDeepStrictEqual(paths, { "/projects/{id}/settings": {
+    get: { "x-deepsonar-scope": "agents:read", responses },
+    patch: { "x-deepsonar-scope": "agents:write", requestBody: { content }, responses },
+  } });
+});
+
 test("credential project-reference OpenAPI documents scoped impact and global rejection", () => {
   const document = buildOpenApiDocument();
   const paths = document.paths as Record<string, Record<string, any>>;
