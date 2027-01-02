@@ -74,7 +74,7 @@ pwsh -NoProfile -File .\deploy\deploy.ps1                  # 等价于 up real p
 3. **拉取 Silo 镜像**：优先拉取同 registry、带 `DEEPSONAR_VERSION` 标签的 `deepsonar-silo`，将 RepoDigest（或 tag）写入 `SILO_IMAGE`；标签不存在时回退 `docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z`。若用户已覆盖为其它镜像，脚本不改写。
 4. **拉取共享资产 helper（仅 real）**：优先拉取同 registry、`DEEPSONAR_VERSION` 标签的 `deepsonar-assets-helper`，将 RepoDigest 写入 `DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE`；标签不存在时回退 busybox pin。用户覆盖值必须是不可变 `sha256` digest，拉取失败即停止部署。
 5. **启动 Compose 服务**：启动控制面栈，`real` 模式自动叠加 `docker-compose.real.yml`。
-6. **就绪与后台预热**：Scheduler 先监听 `/health`（liveness，含 `runtime_images` 与 `dispatcher.enabled`），再后台准备当前通道的官方默认 digest（Base / Audit / Kali）；`project_opt_in` 专项镜像不阻塞 Dispatcher。`ready=false` 时不启用 Dispatcher，失败时保持服务存活并退避重试；`real` 模式在启用 Dispatcher 前预热受管网关（managed gateway）。
+6. **就绪与后台预热**：Scheduler 先监听 `/health`（liveness，含 `runtime_images` 与 `dispatcher.enabled`），再后台准备当前通道的官方默认 digest（Base / Audit / Kali）；`project_opt_in` 专项镜像不阻塞 Dispatcher。预热未完成时不启用 Dispatcher，失败时保持服务存活并退避重试；`real` 模式在启用 Dispatcher 前预热受管网关（managed gateway）。运行中若 OpenSandbox 管理面不可用，Dispatcher 暂停领取新任务，进程保持存活。
 
 就绪后访问：**http://127.0.0.1:8080**
 
@@ -113,6 +113,13 @@ Docker 默认、本地 real 和 Worker 的 [Server 启动入口](../deploy/opens
 - **回归范围**：`pnpm ci:unit:deploy-ps1` 覆盖 `deploy.sh` 行为回归及 PowerShell 函数与原生命令超时回归（CI 环境须具备 PowerShell）；测试夹具不替代 Docker / Podman 真机部署验收。
 
 #### OpenSandbox 管理接口就绪（#1046 / #1119 / #1176）
+
+Scheduler 的 `/health` 返回 HTTP 200 只表示进程存活。普通运行时，生产与 host 两种 Compose 都要求 `ok` 和 `ready` 为真。若 `opensandbox.ready=false`，先看 `opensandbox.checkedAt` 和 `opensandbox.error`：
+
+- `OPENSANDBOX_MANAGEMENT_TIMEOUT`：核对 OpenSandbox 的 List 耗时和宿主 Docker / Podman 列表请求是否阻塞。引擎能响应 ping，也可能无法列出容器。不要用重启 Scheduler 代替排查。
+- `OPENSANDBOX_MANAGEMENT_HTTP_<状态码>`：按状态码核对管理面鉴权或服务状态。`OPENSANDBOX_MANAGEMENT_INVALID_RESPONSE` 表示返回内容不符合 List 契约。
+- `OPENSANDBOX_MANAGEMENT_KEY_MISSING` 表示未配置管理密钥。`OPENSANDBOX_MANAGEMENT_UNAVAILABLE` 表示连接等其他错误。检查网络及服务端日志，不要输出密钥。
+- 若 `error` 为 `null`，检查 `opensandbox.create_circuit` 和 `opensandbox.upload_circuit`。管理接口正常时，创建或上传熔断仍可暂停领取。
 
 生产 overlay、远程 Worker 与外置 Kubernetes overlay 的 healthcheck 共用 `deploy/opensandbox/management-health.py`，使用容器内 API key 请求 `/v1/sandboxes?page=1&pageSize=1`，校验响应体积、JSON 结构与 `items` 字段。
 

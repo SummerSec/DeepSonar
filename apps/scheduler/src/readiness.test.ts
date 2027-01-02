@@ -206,14 +206,14 @@ test("OpenSandbox server probe fails readiness when unreachable or unconfigured"
     },
   }));
   assert.equal(ready.ready, true);
-  assert.ok(ready.checks.some((check) => check.code === "OPENSANDBOX_SERVER_READY"));
+  assert.ok(ready.checks.some((check) => check.code === "OPENSANDBOX_SERVER_READY" && !check.message.includes("127.0.0.1:8080")));
 
   const unconfigured = evaluateReadiness(baseInput({
     openSandboxServer: {
       level: "unconfigured",
       domain: "127.0.0.1:8080",
       checkedAt: "2026-08-04T00:00:00.000Z",
-      error: "OPEN_SANDBOX_API_KEY missing",
+      error: "OPENSANDBOX_MANAGEMENT_KEY_MISSING",
     },
   }));
   assert.equal(unconfigured.ready, false);
@@ -225,12 +225,13 @@ test("OpenSandbox server probe fails readiness when unreachable or unconfigured"
       level: "error",
       domain: "127.0.0.1:8080",
       checkedAt: "2026-08-04T00:00:00.000Z",
-      error: "opensandbox health timed out",
+      error: "OPENSANDBOX_MANAGEMENT_TIMEOUT",
     },
   }));
   assert.equal(unavailable.ready, false);
   assert.ok(unavailable.checks.some((check) =>
-    check.code === "OPENSANDBOX_SERVER_UNAVAILABLE" && check.message.includes("opensandbox health timed out")));
+    check.code === "OPENSANDBOX_SERVER_UNAVAILABLE" && check.message.includes("OPENSANDBOX_MANAGEMENT_TIMEOUT")
+    && !check.message.includes("127.0.0.1:8080")));
   assert.equal(JSON.stringify(unavailable).includes("OPEN_SANDBOX_API_KEY="), false);
 });
 

@@ -1,8 +1,10 @@
 import { leaseStateLabel } from "./devices";
+import { AttemptFailure } from "./AttemptFailure";
+import type { AttemptDiagnostic } from "./api";
 
 const labels = {
   not_declared: "未绑定设备（未声明需求）",
-  not_attempted: "尚未申请租约",
+  not_attempted: "尚未记录到租约申请",
   not_applying: "当前角色无需设备",
   attempted_no_lease: "本次执行暂无租约记录",
   acquire_failed: "设备租约申请失败",
@@ -16,7 +18,7 @@ export interface DeviceBinding extends Verdict {
   canvas_requirement: { transport: string } | null;
   snapshot_requirement: { transport: string } | null;
   role_matched: boolean;
-  attempts: Array<Verdict & { attempt_id: string; attempt_no: number | null }>;
+  attempts: Array<Verdict & AttemptDiagnostic & { attempt_id: string; attempt_no: number | null }>;
   attempts_truncated: boolean;
   leases: Lease[];
   leases_truncated: boolean;
@@ -43,6 +45,7 @@ export function DeviceBindingView({ binding }: { binding?: DeviceBinding }) {
           <li key={row.attempt_id} className="break-words">
             <strong>第 {row.attempt_no ?? "?"} 次执行 · {bindingLabel(row.state, binding)}</strong>
             <p>{row.reason}</p>
+            {row.recovery && <p><AttemptFailure attempt={row} /></p>}
           </li>
         ))}
       </ol>

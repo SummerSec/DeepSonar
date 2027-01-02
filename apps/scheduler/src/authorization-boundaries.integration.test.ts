@@ -280,7 +280,9 @@ if (!testDatabaseUrl) {
                (${otherCanvasId}, ${otherProjectId}, 'other canvas', '{}'::jsonb)`;
       const ownJobId = randomUUID();
       const otherJobId = randomUUID();
-      const snapshot = { runtime_image: { runtime_image_version_id: versionId } };
+      const { freezeRuntimeKnobs, resolveRuntimeKnobs, frozenRuntimeKnobsFromSnapshot, frozenPiRpcLimits } = await import("./runtime-knobs.js");
+      const snapshot = { runtime_image: { runtime_image_version_id: versionId },
+        runtime_knobs: freezeRuntimeKnobs(resolveRuntimeKnobs({ jobType: "explore" }), { env: {} }) };
       await sql`
         INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
         VALUES
@@ -349,6 +351,27 @@ if (!testDatabaseUrl) {
         assert.equal(missingScope.statusCode, 403, missingScope.payload);
         const noToken = await inject("GET", url, {});
         assert.equal(noToken.statusCode, 401, noToken.payload);
+        await t.test("#2107 真实 Pi 分片、归档与授权回读 80 MiB", async () => {
+          const { captureLargePiEvent, checkLargePiValue } = await import("./pi-rpc-large.fixture.js");
+          const [job] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id=${ownJobId}`;
+          const knobs = frozenRuntimeKnobsFromSnapshot(job.agent_snapshot_json);
+          assert.ok(knobs);
+          const limits = frozenPiRpcLimits(knobs);
+          assert.ok(limits?.rpc_chunking);
+          assert.equal(limits.rpc_max_event_bytes, 8 * 1024 * 1024);
+          const ref = await captureLargePiEvent(writer, limits);
+          const params = new URLSearchParams({ ...ref, attempt_id: "authz-rpc" });
+          const read = (headers: Record<string, string>) => inject("GET", `/jobs/${ownJobId}/evidence/runtime?${params}`, headers);
+          assert.equal((await read(otherProjectTok.headers)).statusCode, 403);
+          const full = await read(projectTok.headers);
+          assert.equal(full.statusCode, 200);
+          checkLargePiValue(JSON.parse(full.payload).value);
+          params.delete("bytes");
+          params.set("pointer", "/partialResult/details/marker");
+          const marker = await read(projectTok.headers);
+          assert.equal(marker.statusCode, 200);
+          assert.equal(JSON.parse(marker.payload).value, "[REDACTED]");
+        });
         await writer.finalize();
       }
 

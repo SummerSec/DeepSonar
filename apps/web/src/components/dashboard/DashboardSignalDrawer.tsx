@@ -1,5 +1,5 @@
 import { X } from "@phosphor-icons/react";
-import { ArrowUpRight, TriangleAlert } from "kubai-icons-react";
+import { ArrowUpRight } from "kubai-icons-react";
 import { Link } from "react-router-dom";
 import type { DashboardOpsHighRiskItem, FindingSummary, JobSummary } from "../../api";
 import { formatDurationMs } from "../../dashboard-overview";
@@ -214,18 +214,6 @@ export function DashboardSignalDrawer({
       </header>
 
       <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4 text-[13px]">
-        {job.error && (
-          <section className="rounded-xl border border-[var(--badge-failed)]/40 bg-[var(--badge-failed)]/10 p-3.5" role="alert">
-            <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--badge-failed)]">
-              <TriangleAlert size={14} trigger="none" />
-              <span>异常信息</span>
-            </div>
-            <p className="mt-1.5 whitespace-pre-wrap font-mono text-[11.5px] leading-relaxed text-[var(--text-strong)]">
-              {job.error}
-            </p>
-          </section>
-        )}
-
         <dl className="grid grid-cols-2 gap-3 rounded-xl border border-[var(--line)] bg-[var(--panel-raised)] p-3.5 text-[12px]">
           <div>
             <dt className="text-[11px] text-[var(--text-muted)]">所属项目</dt>

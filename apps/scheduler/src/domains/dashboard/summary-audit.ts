@@ -1,6 +1,6 @@
 import { sql } from "../../db.js";
 import { stableJsonStringify } from "../../prompt-prefix-stability.js";
-import { dayKey, DASHBOARD_CALENDAR_TIMEZONE } from "./overview.js";
+import { dayKey, DASHBOARD_CALENDAR_TIMEZONE } from "./calendar.js";
 import type { UsagePeriod, UsageWindow } from "./usage.js";
 
 export const SUMMARY_AUDIT_MAX_RUNS = 100;

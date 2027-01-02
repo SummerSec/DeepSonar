@@ -203,6 +203,7 @@ const ROUTE_SCOPES: Record<string, string> = {
   "POST /canvases/:id/jobs/cancel-active": "jobs:control",
   "POST /jobs/:id/continuations": "jobs:control",
   "POST /jobs/:id/resume": "jobs:control",
+  "POST /jobs/:id/rerun": "jobs:control",
   "POST /jobs/:id/rerun-current": "jobs:control",
   "GET /findings": "findings:read",
   "GET /findings/:id": "findings:read",

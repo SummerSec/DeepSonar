@@ -1,7 +1,7 @@
 import { validateOpenUIReportSource } from "@deepsonar/shared-types";
 import { Renderer, type OpenUIError } from "@openuidev/react-lang";
 import { TriangleAlert } from "kubai-icons-react";
-import { Component, useCallback, useMemo, useState, type ReactNode } from "react";
+import { Component, useCallback, useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { writeClipboard } from "../../clipboard";
 import { MarkdownView } from "../../MarkdownView";
 import { openuiReportWebLibrary } from "./library";
@@ -31,7 +31,7 @@ class OpenUIRenderBoundary extends Component<
           <div className="ds-attachment-alert flex items-start gap-2" role="alert">
             <TriangleAlert size={15} trigger="none" className="mt-0.5 shrink-0" />
             <span className="break-words">
-              交互报告渲染异常，已自动回退显示 Markdown 原文。
+              交互报告渲染异常，已切换到 Markdown 正文。
               {this.state.message ? `（${this.state.message}）` : ""}
             </span>
           </div>
@@ -45,7 +45,8 @@ class OpenUIRenderBoundary extends Component<
 
 export interface OpenUIReportRendererProps {
   source: string;
-  fallbackMarkdown?: string | null;
+  fallbackMarkdown?: string | ReactElement | null;
+  header?: ReactNode;
   onOpenFinding?: (findingId: string) => void;
   onOpenFact?: (factId: string) => void;
 }
@@ -54,11 +55,12 @@ export interface OpenUIReportRendererProps {
  * 安全渲染 OpenUI 声明式报告：
  * - 先经共享 validator 校验组件白名单与根节点；
  * - 动作严格限制为只读导航/复制（open_finding / open_fact / copy_text）；
- * - 任意校验失败、解析错误或运行时异常均自动降级为 Markdown 原文，严禁白屏。
+ * - 任意校验失败、解析错误或运行时异常均自动降级为 Markdown 正文，严禁白屏。
  */
 export function OpenUIReportRenderer({
   source,
   fallbackMarkdown,
+  header,
   onOpenFinding,
   onOpenFact,
 }: OpenUIReportRendererProps) {
@@ -91,9 +93,9 @@ export function OpenUIReportRenderer({
     [onOpenFinding, onOpenFact],
   );
 
-  const fallbackNode = fallbackMarkdown ? (
+  const fallbackNode = typeof fallbackMarkdown === "string" && fallbackMarkdown ? (
     <MarkdownView markdown={fallbackMarkdown} scrollable={false} />
-  ) : (
+  ) : fallbackMarkdown || (
     <p className="ds-field-hint">当前未获取到可回退的 Markdown 原文，请切换到「Markdown 原文」重试。</p>
   );
 
@@ -104,7 +106,7 @@ export function OpenUIReportRenderer({
         <div className="ds-attachment-alert flex items-start gap-2" role="alert">
           <TriangleAlert size={15} trigger="none" className="mt-0.5 shrink-0" />
           <span className="break-words">
-            交互报告格式校验未通过，已回退显示 Markdown 原文。{detail ? `（${detail}）` : ""}
+            交互报告格式校验未通过，已切换到 Markdown 正文。{detail ? `（${detail}）` : ""}
           </span>
         </div>
         {fallbackNode}
@@ -117,7 +119,7 @@ export function OpenUIReportRenderer({
       <div className="flex min-w-0 flex-col gap-3">
         <div className="ds-attachment-alert flex items-start gap-2" role="alert">
           <TriangleAlert size={15} trigger="none" className="mt-0.5 shrink-0" />
-          <span className="break-words">交互报告解析失败，已回退显示 Markdown 原文。（{fatalError}）</span>
+          <span className="break-words">交互报告解析失败，已切换到 Markdown 正文。（{fatalError}）</span>
         </div>
         {fallbackNode}
       </div>
@@ -126,6 +128,7 @@ export function OpenUIReportRenderer({
 
   return (
     <OpenUIRenderBoundary key={source.slice(0, 64) + source.length} fallback={fallbackNode}>
+      {header}
       <Renderer
         response={source}
         library={openuiReportWebLibrary}

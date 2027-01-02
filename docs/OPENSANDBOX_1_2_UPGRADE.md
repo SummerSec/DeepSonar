@@ -107,7 +107,7 @@
 
 四组均用隔离 Docker Compose、自有 HTTP 服务和合成域名，验证鉴权 List、创建与就绪、空 TTL、普通命令退出、PTY 正常退出与 Ctrl-C、2 MiB 文件往返、DNS 策略拒绝和销毁无残留。两版镜像均通过 Docker 与 Kubernetes 配置解析，但未运行 Kubernetes/Kata 集群。DNS 模式验收不证明 IP 层过滤。未验证 Windows、Podman、生产部署、真实模型、DNS sidecar 就绪超时边界及非空 SQLite 原地降级。
 
-实际收益是 [SDK #2914](https://github.com/opensandbox-group/OpenSandbox/pull/2914)：合成服务只返回部分输出且无终态时，1.2.0 的前台调用误报成功，1.3.0 拒绝。两版各只发送一次命令；合成未确认创建请求也各发送一次。调度器仍不自动重做未知创建结果。默认部署没有启用 secure-access 签名、Fast Sandbox 或流量录制。#1309、#1432、#1473 的缺口仍未解决。
+实际收益是 [SDK #2914](https://github.com/opensandbox-group/OpenSandbox/pull/2914)：合成服务只返回部分输出且无终态时，1.2.0 的前台调用误报成功，1.3.0 拒绝。两版各只发送一次命令；合成未确认创建请求也各发送一次。调度器仍不自动重做未知创建结果。默认部署没有启用 secure-access 签名、Fast Sandbox 或流量录制。#1309、#1432 的缺口仍未解决。#1473 的失败分类、重跑来源和恢复比例见[逐次诊断](architecture/09-interface-specs.md#按执行归因与恢复统计2092)；本项不改变既有安装的端口范围。
 
 1.3.0 的上游默认值会让 execd 成为 init。三个部署配置显式设为 `execd_run_as_init = false`，保持原进程行为。现有 direct ingress、DNS egress、权限与历史 Job 快照不改写。
 

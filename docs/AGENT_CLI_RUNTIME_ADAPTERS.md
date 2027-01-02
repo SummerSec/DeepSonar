@@ -2,7 +2,7 @@
 
 > **实现状态：已落地（Issue #100、Pi #140、DSH 0.2.1-rc.2 迁移）。**
 > CLI 版本固定在 `agent-harness/runtime-images.json` 和 `packages/runtime-sandbox/src/runtime-adapters.ts`。接入新 CLI 时，还必须实现 Session 归档和 Web 会话查看器（见下文）。索引：[`README.md`](README.md)。
-> 同步日期：2026-12-25；#1819 落地沙箱受治理控制面 HTTP 包装命令 `deepsonar-ctl`（只读会话禁止物化，不构成第二通道），并为 Pi 单条 Shell 超时接入 `DEEPSONAR_JOB_DEADLINE_AT` 动态封顶与超时自愈提示。2026-12-21 #1740 将完成拒绝码收敛到 `packages/runtime-sandbox/src/completion-refusal.ts` 单一真相源，并为 `RealAgentResult` 增加结构化 `runnerErrorCode` 覆盖 Pi 自动压缩包装。2026-12-19 #1695 收紧 Pi 主回复和自动压缩断流处理。2026-12-14 停用 `claude-code` 运行时，默认 CLI 收敛为 `pi`（仅保留 `pi` / `dsh`），新增跨 CLI 平台统一单条 Shell 命令超时契约（`shellCommandTimeoutSec`）。
+> 同步日期：2027-01-02；#2200 调整失败终态提交与清理顺序。2026-12-25 #1819 落地沙箱受治理控制面 HTTP 包装命令 `deepsonar-ctl`（只读会话禁止物化，不构成第二通道），并为 Pi 单条 Shell 超时接入 `DEEPSONAR_JOB_DEADLINE_AT` 动态封顶与超时自愈提示。2026-12-21 #1740 将完成拒绝码收敛到 `packages/runtime-sandbox/src/completion-refusal.ts` 单一真相源，并为 `RealAgentResult` 增加结构化 `runnerErrorCode` 覆盖 Pi 自动压缩包装。2026-12-19 #1695 收紧 Pi 主回复和自动压缩断流处理。2026-12-14 停用 `claude-code` 运行时，默认 CLI 收敛为 `pi`（仅保留 `pi` / `dsh`），新增跨 CLI 平台统一单条 Shell 命令超时契约（`shellCommandTimeoutSec`）。
 
 Issue #100 划分了 Scheduler 执行策略与各 Provider 的 CLI 协议之间的职责。
 
@@ -201,7 +201,7 @@ execd DELETE 分别记录成功、HTTP 拒绝、传输失败及一秒超时。�
 
 Scheduler 的宿主专用回调把 Job、Attempt、Sandbox、Process、时间和原 agent_run 绑定到追加系统审计，并在 effect 中保存精确引用。GET Job 详情和现有执行账本折叠区读取最多 64 条，通过项目、Job、Attempt、effect、sandbox 及 process 引用重新校验。持久投影只含固定类型、状态、HTTP 状态码和受管身份，不保存命令、URL、Provider 原文、错误正文或秘密。
 
-正常 finally 与现有对账 tick 仅处理具有这类新宿主观察的终态原 owner。首事务按 Canvas→Job→Attempt→effect→worker lease 核对当前身份，撤销旧 Control/Gateway grant 并提交带唯一 `prepare_id` 的 pending 清理围栏；随后在事务外最多等待销毁 25 秒（释放数据库连接与行锁，避免 worker-plane 查询租约与回收时在共享连接池上重入自锁，并防止阻塞无关 Canvas/Gateway 流量）；第二事务以相同锁序重核原 owner、同一份 pending 清理围栏与最新观测审计未变更后结清终态 marker，围栏缺失、被替换或出现更新观测时拒绝用旧返回值收口并保留未确认状态。Dispatcher 失败路径在标终态前先对已观测活跃沙箱执行同样围栏与事务外销毁，并在 `failExecution` 同事务内、推进 Plan 前完成 `agent_run` 结算，避免将已确认清理的失败误判为 `unknown_external_effect`。Worker plane 必须在持久指定 worker 上确认资源消失，缺 key、owner 冲突和不可达都拒绝。失败/超时或最终提交失败保留旧 grant 撤销、清理记录与 worker 归属，恢复准入继续阻塞。晚完成的销毁仍指向原 sandbox，不能据此在事务外补写成功。
+正常 finally 与现有对账 tick 仅处理具有这类新宿主观察的终态原 owner。首事务按 Canvas→Job→Attempt→effect→worker lease 核对当前身份，撤销旧 Control/Gateway grant 并提交带唯一 `prepare_id` 的 pending 清理围栏；随后在事务外最多等待销毁 25 秒（释放数据库连接与行锁，避免 worker-plane 查询租约与回收时在共享连接池上重入自锁，并防止阻塞无关 Canvas/Gateway 流量）；第二事务以相同锁序重核原 owner、同一份 pending 清理围栏与最新观测审计未变更后结清终态 marker，围栏缺失、被替换或出现更新观测时拒绝用旧返回值收口并保留未确认状态。Dispatcher 失败时先提交终态与待收尾凭证，再清理已观测沙箱。计划在清理结果明确后推进：已确认销毁的执行按 `task_failed` 处理，未确认的保留 `unknown_external_effect`。详见[终态提交与回收](architecture/06-runtime-view.md#终态提交与回收2200)。Worker plane 必须在持久指定 worker 上确认资源消失，缺 key、owner 冲突和不可达都拒绝。失败/超时或最终提交失败保留旧 grant 撤销、清理记录与 worker 归属，恢复准入继续阻塞。晚完成的销毁仍指向原 sandbox，不能据此在事务外补写成功。
 
 只有原终态收口生成、内容精确等于该 Attempt 状态的 unknown marker 可在确认销毁后结清。独立 unknown、其他效果和没有新宿主观察的历史 run 继续等待原有单条对账。通用对账不再把终态 Attempt 当作进程退出证明。清理成功仅确认资源收回，PTY 中断后的受治理自动恢复不在清理范围内，由后续增强 [#1181](https://github.com/SummerSec/DeepSonar/issues/1181) 跟踪。历史失败原因不回填，旧 #1147 的 settled 后自动重派不采用；#1159 原 owner 晚 usage 结算组合另做有限集成，不涉及跨 Job 预算修改。
 
@@ -416,9 +416,9 @@ Pi 1.6.0 对 `assistant` / `user` / `toolResult` 都发顶层 `message_start`（
 
 ### Pi 大输出与证据（#765）
 
-Framer 按 LF 逐帧累计字节，惰性消费每帧；单次 SDK chunk 再大也只按 16Ki 字符/字节切片扫描。
-帧默认上限、硬上限和分片开关以 [Pi RPC 专题](PI_RPC_PAYLOAD_LIMITS.md#1-帧层上限与分片)及对应代码常量为准；parser 使用同一实例上限。
-缓冲只保留一帧，JSON 解析和保存时会有有界副本（硬上限不是进程 RSS 承诺）。SDK 已分配的输入 chunk 不计入 framer 缓冲。
+Job 创建时冻结 Pi 传输配置；启动和恢复都在沙箱内用[发送进程](../packages/runtime-sandbox/src/pi-rpc-chunking.ts)包装固定 CLI，显式关闭时直接启动 Pi。分片前后只传输原始事件字节，不改模型请求或工具结果。
+宿主按 LF 逐帧累计字节，惰性消费每帧。帧解析器与重组器分别限额，片长计入 base64 与包装开销。重组后重新校验 UTF-8、JSON 和事件白名单；嵌套分片、缺片和异常片均拒绝。具体配置见 [Pi RPC 专题](PI_RPC_PAYLOAD_LIMITS.md#1-帧层上限与分片)。
+单次 SDK chunk 再大也只按 16Ki 字符/字节切片扫描。SDK 输入、重组、JSON 解析和保存会占用额外内存，硬上限不是进程 RSS 承诺。
 不根据前缀、正则或嵌套 `type` 猜类型，不丢弃合法控制事件。
 超出单事件上限时，仅对[整帧核验一致的重复尾帧](PI_RPC_PAYLOAD_LIMITS.md#重复尾帧2198)省去 `agent_end.messages`，不重复归档。它不能代替 `agent_settled` 或完成回执。
 
@@ -517,6 +517,8 @@ Pi 的普通摘要或回合前缀摘要流损坏时，宿主记录 `PI_AUTO_COMP
 即使复用不可变的 `src-*` 镜像，基础镜像 CI 也始终运行官方 DSH SDK profile 冒烟测试。Docker 使用 `--network none`。容器内仅监听回环地址的模拟 Gateway 验证原生 bash、PTC、原生子代理的路由、token 和推理配置继承、同进程 follow-up、v4 持久化、拒绝跨进程恢复和有界关闭。测试不使用真实模型端点或凭据。
 
 CI 失败注释最多保留冒烟测试 stderr 的最后 8 KiB。运行时 CLI 的 stderr 单独处理：精确脱敏密钥后，按 `runtime.stderr` 分块写入归一化证据，总上限为 1 MiB，截断时明确记录。Job 错误只保留简短的尾部摘要。
+
+[Pi 分片发送错误](PI_RPC_PAYLOAD_LIMITS.md#发送侧与冻结依据)的判定独立于证据留存和尾部摘要。恢复进程重新识别错误标记，不继承上一进程的错误码或半行；脱敏证据预算仍由全程共享。
 
 完整模型回合的 OpenSandbox 厂商端到端测试（E2E）仍需对应的 Provider 凭据。凭据不可用必须与适配器或解析器失败分开报告。模拟 LLM 不能替代该验证。
 

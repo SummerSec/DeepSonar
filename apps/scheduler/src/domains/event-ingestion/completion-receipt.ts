@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { DonePayload, projectCompletionRecovery, type RepairFeedback } from "@deepsonar/shared-types";
 import { sql } from "../../db.js";
 import { ControlInputError } from "../../control-input.js";
+import { computeHubDecisionRevision, hubDecisionRevisionConflict } from "../hub-orchestration/decision-revision.js";
 import { resolveReportCitations } from "../../report-citations.js";
 import { resolveReportOpenUI } from "../../report-openui.js";
 import { consumeEventRateLimit } from "./rate-limit.js";
@@ -26,6 +27,7 @@ export type CompletionReceipt = {
   /** Live evidence distinguishes legitimate identical done after reconciliation from no-progress repair. */
   evidence_sha256?: string;
   recovery_ref?: string;
+  invalidated_hub_event_id?: string;
 };
 
 /** 同一 Job 的回执和完成事件使用不同的事件 ID，重放时各自保持稳定。 */
@@ -82,6 +84,7 @@ export async function recordCompletionProposal(input: {
   db?: typeof sql; jobId: string; projectId: string; snapshotDigest: string;
   key: string; revision: number; rawInput: unknown; schemaFailure?: CompletionResult;
   prepare: (attemptId: string) => Promise<CompletionResult>;
+  allowedOperations?: readonly string[];
 }): Promise<CompletionResult & { receipt?: CompletionReceipt }> {
   const db = input.db ?? sql;
   const digest = completionInputDigest(input.rawInput);
@@ -154,8 +157,11 @@ export async function recordCompletionProposal(input: {
       operation:'mark_job_done',code:'HUMAN_REPLY_ACK_REQUIRED',message:'先读取并处理对应人工消息，再调用 ack_human_message；当前未确认处理，不可完成。',
       category:'model_correctable',retryable:true,idempotencyKey:input.key,next_action:'处理 inbox 消息并 ACK 后，以累计下一 revision 提交完成。',
     })}}:undefined;
-    // An unchanged valid done becomes legitimate after authoritative evidence changes.
-    if (history.filter(row => row.payload_json.input_digest === digest && row.payload_json.evidence_sha256 === evidence.sha256).length >= 2) {
+    // 画布发生变化时，即使摘要未改，修正后的决策也有新依据。修正次数和无进展上限保持不变。
+    const hubRevision = job.canvas_id && job.agent_snapshot_json?.role_kind === "hub"
+      ? await computeHubDecisionRevision(tx, job.canvas_id, input.jobId) : null;
+    const proposalEvidence = hubRevision ? controlInputDigest({ execution: evidence.sha256, hubRevision }) : evidence.sha256;
+    if (history.filter(row => row.payload_json.input_digest === digest && row.payload_json.evidence_sha256 === proposalEvidence).length >= 2) {
       return reject("COMPLETION_NO_PROGRESS", "Repeated unchanged invalid completion and evidence; stop repair");
     }
     const onlyInflightGatewayPending =
@@ -223,6 +229,20 @@ export async function recordCompletionProposal(input: {
       }),
     } } : input.schemaFailure ?? replyFailure ?? citationFailure ?? await input.prepare(String(attempt.id));
     if (result.statusCode >= 500 || result.statusCode === 429) return result;
+    // 版本只取宿主待结算决策，不信任完成提案载荷。退出后仍在画布锁内复查。
+    let invalidatedHubEventId: string | undefined;
+    const { hub_event_id, expected_revision } = result.body;
+    if (result.statusCode === 200 && result.body.completion_prepared === true && hubRevision
+      && typeof hub_event_id === "string" && typeof expected_revision === "string") {
+      const conflict = hubDecisionRevisionConflict(expected_revision, hubRevision);
+      if (conflict) {
+        invalidatedHubEventId = hub_event_id;
+        result = { statusCode: 409, body: { ...controlRuntimeRejection({
+          operation: "mark_job_done", code: conflict.code, message: conflict.message, path: conflict.path,
+          details: conflict.details, category: "model_correctable", retryable: true, statusCode: 409, idempotencyKey: input.key,
+        }) } };
+      }
+    }
     const accepted = result.statusCode === 200 && result.body.completion_prepared === true;
     if (result.statusCode === 200 && !accepted) return reject("COMPLETION_PREPARE_UNSUPPORTED", "Runtime does not support durable completion preparation");
     if (accepted) {
@@ -234,16 +254,25 @@ export async function recordCompletionProposal(input: {
       const repair = result.body.repair as RepairFeedback;
       const remainingTokens = tokenBudget ? tokenBudget.remaining_tokens : configuredRepairTokenLimit();
       let nextAction = repair.next_action;
+      let currentStateRef = `/control/v1/jobs/${input.jobId}/operations/mark_job_done`;
       if (repair.category === "model_correctable") {
-        nextAction = history.length + 1 >= COMPLETION_REPAIR_LIMIT
-          ? "修正预算耗尽；停止提交并请求人工处理。"
-          : `读取当前回执；修正语义后用新的 Idempotency-Key 和 X-DeepSonar-Proposal-Revision: ${input.revision + 1} 提交。传输重试保持原 key/revision/payload。`;
+        nextAction = `读取当前回执；修正语义后用新的 Idempotency-Key 和 X-DeepSonar-Proposal-Revision: ${input.revision + 1} 提交。传输重试保持原 key/revision/payload。`;
+        if (history.length + 1 >= COMPLETION_REPAIR_LIMIT) {
+          nextAction = "修正预算耗尽；停止提交并请求人工处理。";
+        } else if (invalidatedHubEventId) {
+          if (input.allowedOperations?.includes("graph_query") && input.allowedOperations.includes("submit_hub_decision")) {
+            currentStateRef = `/control/v1/jobs/${input.jobId}/operations/graph_query`;
+            nextAction = `旧决策已失效。用 graph_query({"kind":"overview"}) 重读画布，重新评估后将 hub_decision_revision 填入 expected_revision，重提 submit_hub_decision，再用 X-DeepSonar-Proposal-Revision: ${input.revision + 1} 提交 mark_job_done。每次新提案用新的 Idempotency-Key。`;
+          } else {
+            nextAction = "旧决策已失效，当前授权不足以重读并重提；停止猜测版本，不得扩大授权。";
+          }
+        }
       }
       result = { ...result, body: { ...result.body, repair: { ...repair,
         proposal_revision: input.revision, repair_attempt: history.length + 1,
         remaining_budget: { attempts: COMPLETION_REPAIR_LIMIT - history.length - 1,
           ...(remainingTokens !== null && remainingTokens > 0 ? { tokens: remainingTokens } : {}) },
-        current_state_ref: `/control/v1/jobs/${input.jobId}/operations/mark_job_done`,
+        current_state_ref: currentStateRef,
         next_action: nextAction,
       } } };
     }
@@ -265,12 +294,13 @@ export async function recordCompletionProposal(input: {
     };
     const receipt: CompletionReceipt = { v: 1, operation: "mark_job_done", idempotency_key: input.key,
       input_digest: digest, proposal_revision: input.revision, attempt_id: String(attempt.id),
+      ...(invalidatedHubEventId ? { invalidated_hub_event_id: invalidatedHubEventId } : {}),
       ...(accepted ? { settlement_digest: completionSettlementDigest(input.rawInput) } : {}),
       snapshot_digest: input.snapshotDigest, status: accepted ? "persisted_deferred" : "rejected", result,
       repair_token_limit: tokenBudget ? tokenBudget.limit_tokens : configuredRepairTokenLimit(),
       execution_deadline: tokenBudget?.deadline ?? (job.execution_deadline_at ? new Date(job.execution_deadline_at).toISOString()
         : new Date(new Date(job.started_at).getTime() + Number(job.timeout_sec) * 1000).toISOString()),
-      evidence_sha256: evidence.sha256, ...(recoveryState ? { recovery_ref: recoveryState.recovery_ref } : {}) };
+      evidence_sha256: proposalEvidence, ...(recoveryState ? { recovery_ref: recoveryState.recovery_ref } : {}) };
     // Accepted completion must remain available when ordinary semantic output exhausts its bucket.
     // Rejected proposals stay bounded by the standard bucket and persistent repair limit.
     await consumeEventRateLimit(tx, input.jobId, accepted ? "done" : "control_receipt", new Date());

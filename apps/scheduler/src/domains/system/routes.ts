@@ -9,10 +9,11 @@ import { resolveGitRevision, resolveProductVersion } from "../../product-version
 import {
   openSandboxAllowsDispatch,
   refreshOpenSandboxServerStatus,
+  sanitizeOpenSandboxHealthError,
   type OpenSandboxServerStatus,
 } from "../../opensandbox-health.js";
 import { openSandboxCreateCircuitStatus } from "../../opensandbox-create-circuit.js";
-import { openSandboxUploadCircuitStatus } from "../../opensandbox-upload-circuit.js";
+import { openSandboxUploadCircuitAllowsDispatch, openSandboxUploadCircuitStatus } from "../../opensandbox-upload-circuit.js";
 import { runtimeImageWarmupStatus } from "../../runtime-image-warmup.js";
 import { globalRules } from "../../core.js";
 import { sql } from "../../db.js";
@@ -126,9 +127,13 @@ export function registerSystemRoutes(
       };
     });
     const concurrencyLimits = await loadLimits().catch(() => null);
+    // 只读状态，健康请求不能替调度器触发半开探测或占用试派名额。
+    const createCircuit = openSandboxCreateCircuitStatus();
+    const sandboxReady = openSandbox.level === "skipped" || (openSandboxAllowsDispatch(openSandbox)
+      && createCircuit.state !== "open" && openSandboxUploadCircuitAllowsDispatch());
     return {
       ok: true,
-      ready: runtimeImages.ready && dispatcher.enabled && openSandboxAllowsDispatch(openSandbox),
+      ready: runtimeImages.ready && dispatcher.enabled && sandboxReady,
       version: resolveProductVersion(),
       git_revision: resolveGitRevision(),
       runtime_images: {
@@ -160,11 +165,12 @@ export function registerSystemRoutes(
       })(),
       opensandbox: {
         level: openSandbox.level,
-        domain: openSandbox.domain,
-        ready: openSandboxAllowsDispatch(openSandbox),
+        ready: sandboxReady,
+        error: openSandbox.error === null ? null : sanitizeOpenSandboxHealthError(openSandbox.error),
+        checkedAt: openSandbox.checkedAt,
         upload_circuit: openSandboxUploadCircuitStatus(),
         // #1119 方案 A 的可观测面：create 熔断状态（state/episode/openedAt/lastTripReason/recentFailures）
-        create_circuit: openSandboxCreateCircuitStatus(),
+        create_circuit: createCircuit,
       },
       ts: Date.now(),
     };
