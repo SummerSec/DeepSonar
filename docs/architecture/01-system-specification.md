@@ -259,7 +259,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：可重试的 provision、stream 传输中断或上下文超限在需要重新执行时，必须以有界策略将 Job 重新排队并创建新 Attempt；不得复用已结束的 Attempt 或把未知 Effect 当成安全重试。模型输出 `stopReason=length` 不等于传输中断：已绑定且仍活动的同 Session 可在原权限、完成门、deadline 和预算内有界修正，不重放原输入或未知工具效果。
 - **决策来源**：一次 Attempt 的资源和证据必须可独立结算，重试需要新的身份和审计链。
-- **人工重跑归因（#2092）**：必须按来源执行和直接后继绑定人工操作。失败次数按执行保留。人工重跑与平台自动重试只在来源明确、直接后继成功时计入恢复，设备分档原因与失败分类独立保留。诊断与统计见[接口约定](09-interface-specs.md#按执行归因与恢复统计2092)。
+- **人工重跑归因（#2092）**：必须按来源执行和直接后继绑定人工操作。失败次数按执行保留。人工重跑与平台自动恢复（含验证交接和原生只读摘要续做）只在来源明确、直接后继成功时计入恢复，设备分档原因与失败分类独立保留。诊断与统计见[接口约定](09-interface-specs.md#按执行归因与恢复统计2092)。
 - **Pi 回复断流（#1684、#1695）**：原生重试结束后仍有 SSE 解析错误时，宿主按失败收口，不追加新一轮指令，不以网关流诊断作为自动重放或继续调用工具的授权。
 - **实现状态**：as-built；Job/Attempt 重试分别计数，外部效果按 replay policy 判定。#958 的 Pi length 走同 Session 状态查询/必要 compact/短反馈，有界计数跨进程恢复不重置，压缩无进展或权限/生命周期停止保留具体原因；[专题](../PI_MODEL_BUDGET_RECOVERY.md)列出源码与回归。
 - **代码入口**：[Attempt application](../../apps/scheduler/src/domains/job-attempt/application.ts)、[Job control rerun](../../apps/scheduler/src/domains/job-control/rerun.ts)、[重试测试](../../apps/scheduler/src/dispatcher-provision-retry.test.ts)。

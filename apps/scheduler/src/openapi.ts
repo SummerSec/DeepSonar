@@ -39,7 +39,7 @@ const AttemptDiagnosticProperties = {
   failure_reason: { type: "string", nullable: true, enum: [...AttemptFailureCode.options, null],
     description: "单次执行的结构化失败分类。other 表示现有记录未确认具体原因，非失败执行为 null。" },
   recovery: { type: "string", nullable: true, enum: [...AttemptRecovery.options, null],
-    description: "重试方式与执行结果分别记录。准备重试和准入延期为 auto_provision_retry，其他有平台调度证据的重试为 auto_retry。人工重跑必须有指向本次失败与直接后继的审计。尚未记录到后续执行为 none，有后续执行但来源未确认为 unknown，非失败执行为 null。" },
+    description: "重试方式与执行结果分别记录。准备重试和准入延期为 auto_provision_retry，auto_retry 包括有调度证据的重试、布尔交接标记与同次原因一致的验证回落，以及有调度器成功审计且精确绑定直接后继的原生只读摘要续做。交接证据冲突或缺失时不推断已交接。人工重跑必须有指向本次失败与直接后继的审计。尚未记录到后续执行为 none，有后续执行但来源未确认为 unknown，非失败执行为 null。" },
 };
 
 const TaskContractFeedbackSchema = {
@@ -1190,7 +1190,7 @@ const OPS: Op[] = [
                       type: "object", required: ["manual_rerun", "recovered", "ratio"],
                       properties: {
                         manual_rerun: { type: "integer", minimum: 0, description: "人工重跑且直接后继成功的失败执行数" },
-                        recovered: { type: "integer", minimum: 0, description: "仅计来源可确认为人工重跑或平台自动重试，且直接后继成功的失败执行数" },
+                        recovered: { type: "integer", minimum: 0, description: "仅计人工重跑或平台自动恢复（含验证交接及原生只读摘要续做）来源明确且直接后继成功的失败执行数" },
                         ratio: { type: "number", nullable: true, description: "manual_rerun / recovered，无符合条件的样本时为 null，不能按 0% 展示" },
                       },
                     },
