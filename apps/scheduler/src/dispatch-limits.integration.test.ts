@@ -579,6 +579,15 @@ if (!testDatabaseUrl) {
       await runDispatchFairnessFixture(sql, claimPendingJobs, credentialId);
 
       await setRules({ maxGlobalJobs: null, maxJobsPerProject: null, maxConcurrentProvisioning: null });
+      await t.test("#2236 管理面持续不可用时暂停领取，探针、部署检查与恢复认领一致", async (context) => {
+        const { checkManagementClaimGate } = await import("./dispatch-opensandbox-health.fixture.js");
+        const id = await insertJob(projectIds[0]);
+        try {
+          await checkManagementClaimGate(context, id);
+        } finally {
+          await sql`DELETE FROM jobs WHERE id=${id}`;
+        }
+      });
       await t.test("#2032 上传熔断冷却后单次探测，失败重新冷却，成功恢复真实认领", async () => {
         const { config } = await import("./config.js");
         const { refreshOpenSandboxServerStatus, resetOpenSandboxServerStatusForTests } = await import("./opensandbox-health.js");
