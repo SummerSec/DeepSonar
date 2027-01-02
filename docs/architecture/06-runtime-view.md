@@ -109,7 +109,7 @@ Hub/Report follow-on admission 在 savepoint 内处理该拒绝：回滚本批�
 
 离线/隔离 PostgreSQL 夹具覆盖 CAS、依赖、留存字节、停止与历史拒绝；v2 replay 分项结果与 dirty provenance 限制见[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)（不视作 `5619154f` 精确最终验收，也不是 17 个独立测试），不等同于真实模型、生产部署或独立人工质量集验收。
 
-2026-10-31 的 terminal/bootstrap 回归已验证 `finalizeJob` core 终态事务将 Job/model token、Control token、audit 与终态收口原子提交，终态后实际 HTTP 请求返回 401，`gateway-token-revocation.ts` 复用调用方 Job 锁且不吞失败（仅覆盖该路径，不推断所有 drain/Reaper 清理路径）。schema rebuild/restore 夹具证据同见[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)。
+2026-10-31 的 terminal/bootstrap 回归已验证 `finalizeJob` core 终态事务将 Job/model token、Control token、audit 与终态收口原子提交，终态后实际 HTTP 请求返回 401，`gateway-token-revocation.ts` 复用调用方 Job 锁且不吞撤销失败（仅覆盖该路径，不推断所有 drain/Reaper 清理路径）。schema rebuild/restore 夹具证据同见[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)。
 
 #### Plan v1 历史只读边界（#775 B / v1）
 
@@ -260,9 +260,10 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 
 ### 终态提交与回收（#2200）
 
-- `failExecution`、`finalizeJob` 和 Reaper 用 PostgreSQL 保存点隔离 `job.status_transition`。审计表维护锁不排队，写失败按 Job、触发方和 SQLSTATE 告警，并累计 `deepsonar_job_transition_audit_failures_total`。外层回滚时审计一起撤销。执行记录、快照、凭据撤销及其强制审计仍与终态一起提交或回滚。
+- `failExecution`、`finalizeJob` 和 Reaper 同事务提交任务、执行记录、快照和实际撤权。模型主执行、观测记忆和控制授权的撤销时间、原因保存在各自授权表。撤权失败、强制审计拒绝、连接、权限或结构错误都向上传播。事务回滚时已追加的审计也回滚。
+- 仅对终态状态转换和终态批量撤销的审计副本（`job.status_transition`、`job_token.revoke`）用保存点隔离 [INSERT 的特定存储及锁错误](../../apps/scheduler/src/domains/job-lifecycle/transition-audit.ts)。沿用追加权限，临时锁超时不延长更短的外层设置，退出保存点时恢复。失败按 Job、资源 ID、动作和 SQLSTATE 告警并累计 `deepsonar_job_transition_audit_failures_total`；可按告警中的 ID 核对授权表，不伪造审计成功或重放撤权。主动撤销、定向撤销和其他强制审计不适用。
 - Dispatcher 只对明确的数据库冲突和 `XX000` 有界重试结算事务，不重放执行器或销毁请求。未确认提交时告警并停止续租，保留资源等 Reaper 接管。已观测执行在失败事务内登记待收尾凭证，提交后按原归属清理，再推进计划和画布。进程中断后由 Reaper 接续。
-- 超时与租约扫描保持独立。执行截止和租约同时过期时，租约和普通停滞扫描让给超时扫描，包括使用 `started_at + timeout_sec` 推算截止、批次降级逐行处理或暂时跳过锁行的情况。同一调度进程共享原 Job、Attempt 和沙箱的在途销毁；Reaper 在凭证中记录已成功的外部清理，重试画布收尾时跳过该步骤。
+- 超时与租约扫描保持独立。执行截止已过时，普通停滞、在途工具停滞和租约扫描均让给超时扫描，即使租约仍有效。按 `started_at + timeout_sec` 推算截止、批次降级逐行处理或暂时跳过锁行时沿用同一判据。某个工具停滞任务结算失败后，本轮普通停滞扫描不会再次领取它。同一调度进程共享原 Job、Attempt 和沙箱的在途销毁；Reaper 在凭证中记录已成功的外部清理，重试画布收尾时跳过该步骤。
 
 ### PTY 清理事实与精确对账（#1143）
 

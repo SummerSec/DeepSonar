@@ -249,7 +249,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：Reaper 必须由 Scheduler 判定 timeout、stall、orphan 与人工响应阈值，不得信任 Agent 自报。stall 的在飞 `tool.call` 豁免不是无上限：豁免仅持续到同一 per-image floor 派生的 in-flight 预算（`max(floor×2, 3600)`，#1086；数值入口仍为 [stall policy](../../apps/scheduler/src/domains/job-lifecycle/stall-policy.ts)），超龄按稳定原因 `reaper_inflight_tool_stalled` 收口；在严格低于硬预算的软预警窗口 `[toolQuietAlertSec, inflightToolBudgetSec)` 内允许记录一次性只读 `tool_quiet` 预警（仅落 `payload_json.runtime_activity`，不写 `events`、不刷新活动时钟、不终止 Job 且不唤醒 Hub，#1543）。#1074 的响应超时仅标 overdue，等待保留、执行资源有界回收；晚回复必须通过可验证断点、累计预算与当前授权准入。业务文件清单 v2 必填最小权限 mode（0600/0700），仅保留源所有者执行位，安全恢复失败阻断启动；旧清单不改写且拒绝恢复。取消、超时、迟到回调、创建与销毁必须幂等，不得复活终态 Job。
 - **决策来源**：运维判定和外部清理是平台责任，迟到回调不能重新取得执行权。
-- **实现状态**：as-built；Reaper 和状态条件更新复用 Job/Attempt effect identity。终态 model token 与 Control token 撤销在同一 Job 终态事务内完成，不另取 Job lock，也不吞掉撤销异常；回滚夹具保持 Job/model token/Control token/audit 原子性，终态后的真实 HTTP 请求返回 401。
+- **实现状态**：as-built；Reaper 和状态条件更新复用 Job/Attempt effect identity。终态 model token 与 Control token 撤销在同一 Job 终态事务内完成，不另取 Job lock，也不吞掉撤销异常；撤权失败会连同 Job、Attempt、快照和已写审计一起回滚。执行到期优先于租约、普通停滞与在途停滞回收。终态后的真实 HTTP 请求返回 401。
 - **代码入口**：[Dispatcher/Reaper](../../apps/scheduler/src/dispatcher.ts)、[Job lifecycle](../../apps/scheduler/src/domains/job-lifecycle/application.ts)、[token revocation](../../apps/scheduler/src/gateway-token-revocation.ts)、[配置](../../apps/scheduler/src/config.ts)。
 - **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:unit:runtime-cleanup`；`terminal-bootstrap-regression.log` 记录 12 pass/0 skip，覆盖 bootstrap、ordinary Hub 无 v1 audit、依赖执行和 terminal rollback；人工重复取消/迟到回调核对稳定结果。#946 的未知/未结清效果不能被记为人的超时，active/inactive Attempt 与 planned/pending/unknown、多 tick 和正常到期回归接 `pnpm ci:integration:job-lifecycle`；真实通知投递计时仍未实现。
 
@@ -816,7 +816,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：Job Gateway token 和 Control capability token 必须具有独立身份、有效期、请求/Token额度和撤销原因；Job 进入任何终态后必须撤销，不得跨 Job 复用。
 - **决策来源**：不同调用面需要不同最小权限，终态后继续访问会形成迟到写入和费用泄露。
-- **实现状态**：as-built；`job_tokens` 与 `job_capability_tokens` 分表维护，Gateway token 以 workload 区分主执行/观测记忆。有限总额跨轮换/撤销 token 聚合，后台 pending/unknown 保守阻断，所有 Job 终态撤销两类 workload token；已有用量与未知效果不因撤销被抹去。终态 model token、Control token、Job 状态和 audit 在同一事务中提交，不另取 Job lock，也不以 best-effort 吞异常。#1002 P1-7A 删除凭据保留全部历史 Gateway token 及累计用量/有限上限，只撤销并脱离秘密凭据，不删除账本引用或恢复已用额度；HTTP/PG 与重建回归须分别核验。
+- **实现状态**：as-built；`job_tokens` 与 `job_capability_tokens` 分表维护，Gateway token 以 workload 区分主执行/观测记忆。有限总额跨轮换/撤销 token 聚合，后台 pending/unknown 保守阻断，所有 Job 终态撤销两类 workload token；已有用量与未知效果不因撤销被抹去。两类授权的撤销时间、原因与 Job 终态必须在同一事务中提交，不另取 Job lock，不吞撤销异常。审计正常时同事务追加撤销记录；仅[终态旁证写入遇到特定存储或锁故障](06-runtime-view.md#终态提交与回收2200)时保留原表撤销证据并告警，强制审计拒绝仍回滚。#1002 P1-7A 删除凭据保留全部历史 Gateway token 及累计用量/有限上限，只撤销并脱离秘密凭据，不删除账本引用或恢复已用额度；HTTP/PG 与重建回归须分别核验。
 - **代码入口**：[Gateway token lifecycle](../../apps/scheduler/src/gateway.ts)、[token revocation transaction](../../apps/scheduler/src/gateway-token-revocation.ts)、[platform token store](../../apps/scheduler/src/domains/platform-api/tokens.ts)、[schema](../../database/schema.sql)。
 - **验证证据**：`pnpm ci:unit:executor-real`、`pnpm ci:unit:capability-pack`、`pnpm ci:unit:job-lifecycle`；terminal bootstrap/revocation fixture 12 pass/0 skip，回滚与终态后的实际 HTTP 401 已核验。
 

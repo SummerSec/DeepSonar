@@ -1,7 +1,7 @@
 # 08 数据架构与真相流
 
 > 状态：**as-built**（#741）。说明 schema 基线、核心实体、三类真相流和状态机；列定义以 `database/schema.sql` 与代码为准。
-> 同步日期：2026-12-31
+> 同步日期：2027-01-02
 
 先查数据库基线和实体关系，再按状态机定位写入方。运行过程、审计记录和原始证据的用途见[三类真相流](#三类真相流)。
 
@@ -199,7 +199,7 @@ stateDiagram-v2
 
 Job 的 `succeeded` 和 `cancelled` 是终态；`failed/timeout/orphan → pending` 必须服从 reconcile、retry 和未知效果规则。Attempt 还记录 `preparing`、`effect_pending`、`provisioned`、`agent.ready`、`settling`、`terminal`、`interrupted`、`unknown` 等 phase；`job_attempt_effects` 分 `planned/effect_pending/settled/unknown`，其 replay policy 不能由模型决定。
 
-已核验的 core `finalizeJob` 终态事务同时收口 Job/model token、Control token、audit 与终态，终态后实际 HTTP 请求断言 401；该证据只覆盖 finalizeJob 路径，不外推所有 drain/Reaper 清理路径。bootstrap/terminal 及完整 rebuild 日志见[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)。
+`job_tokens` 与 `job_capability_tokens` 的 `revoked_at`、`revoke_reason` 是撤权证据，与终态一起提交。正常写入的 `job_token.revoke` 同事务追加；[审计表的特定写故障](06-runtime-view.md#终态提交与回收2200)不撤回已执行的撤权。已核验的 core `finalizeJob` 终态后实际 HTTP 请求断言 401；该证据只覆盖 finalizeJob 路径，不外推所有 drain/Reaper 清理路径。bootstrap/terminal 及完整 rebuild 日志见[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)。
 
 Verify round 有 pending/running/rework/confirmed/needs_human/failed/refuted/inconclusive，Finding 还独立保存 verify status 和 disposition。Research run 有 pending/running/succeeded/failed；Task/Finding report 有 pending/generating/succeeded/failed，并以输入 hash 区分版本。这些状态由各 bounded context 拥有，跨域事件只能通过拥有者入口推进。
 
