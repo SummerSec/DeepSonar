@@ -7,7 +7,7 @@ import { loadAttemptFailures } from "./attempt-failures.js";
 import {
   PRIVATE_JOB_FILES_FAILURE_OPERATIONS,
   PRIVATE_JOB_FILES_FAILURE_REASONS,
-} from "@deepsonar/runtime-sandbox";
+} from "@deepsonar/runtime-sandbox/private-job-files-contract";
 
 const counters = new Map<string, number>();
 const processGauges = new Map<string, number>();

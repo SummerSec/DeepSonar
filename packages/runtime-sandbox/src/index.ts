@@ -669,12 +669,3 @@ export {
   type UploadWorkspaceFilesViaTarResult,
   type WorkspaceTarUploadEntry,
 } from "./runtime-tar-upload.js";
-export {
-  PRIVATE_JOB_FILES_FAILURE_OPERATIONS,
-  PRIVATE_JOB_FILES_FAILURE_REASONS,
-  parsePrivateJobFilesRejection,
-  type MaterializePrivateJobFilesOptions,
-  type PrivateJobFilesFailureEvent,
-  type PrivateJobFilesFailureOperation,
-  type PrivateJobFilesFailureReason,
-} from "./private-job-files.js";

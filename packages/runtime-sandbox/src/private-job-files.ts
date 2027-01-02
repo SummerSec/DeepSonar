@@ -178,24 +178,11 @@ export function privateCredentialEnvironment(
   return result;
 }
 
-export const PRIVATE_JOB_FILES_FAILURE_OPERATIONS = ["create", "check", "cleanup", "pi-auth"] as const;
-export type PrivateJobFilesFailureOperation = (typeof PRIVATE_JOB_FILES_FAILURE_OPERATIONS)[number];
-
-export const PRIVATE_JOB_FILES_FAILURE_REASONS = [
-  "exit_nonzero",
-  "stdout_too_long",
-  "protocol_unexpected",
-  "transport_unreachable",
-  "host_unavailable",
-  "timeout",
-  "invalid_names",
-] as const;
-export type PrivateJobFilesFailureReason = (typeof PRIVATE_JOB_FILES_FAILURE_REASONS)[number];
-
-export interface PrivateJobFilesFailureEvent {
-  operation: PrivateJobFilesFailureOperation;
-  reason: PrivateJobFilesFailureReason;
-}
+import {
+  type PrivateJobFilesFailureEvent,
+  type PrivateJobFilesFailureOperation,
+  type PrivateJobFilesFailureReason,
+} from "./private-job-files-contract.js";
 
 export interface MaterializePrivateJobFilesOptions {
   onFailure?: (event: PrivateJobFilesFailureEvent) => void;
@@ -250,7 +237,7 @@ const START_RETRY_BACKOFF_MS = [50, 100, 200, 400, 800] as const;
 
 async function runPrivateFileProtocol(
   host: RuntimeHost,
-  operation: "create" | "check" | "cleanup" | "pi-auth",
+  operation: PrivateJobFilesFailureOperation,
   identity: string,
   files: Record<string, string>,
 ): Promise<void> {

@@ -1139,4 +1139,22 @@ test("#2122 onFailure reports fixed { operation, reason } for create/check/clean
   });
   assert.equal(startAttempts, 2);
   assert.deepEqual(recoveryObserved, []);
+
+  // waitForSandboxReady transient probe failure recovery (with host.run) must emit 0 onFailure events.
+  const probeRecoveryObserved: Array<{ operation: string; reason: string }> = [];
+  let probeAttempts = 0;
+  const probeRecoveringHost = {
+    run: async () => {
+      probeAttempts += 1;
+      if (probeAttempts === 1) throw new Error("ECONNREFUSED during probe");
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    runAsync: async (command: string) =>
+      fakeHost([{ type: "stdout", chunk: "ok\n" }, { type: "exit", exitCode: 0 }]).runAsync(command),
+  } as unknown as RuntimeHost;
+  await materializePrivateJobFiles(probeRecoveringHost, { "control-token": "synthetic" }, {
+    onFailure: (event) => { probeRecoveryObserved.push(event); },
+  });
+  assert.equal(probeAttempts, 2);
+  assert.deepEqual(probeRecoveryObserved, []);
 });

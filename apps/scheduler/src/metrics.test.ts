@@ -217,4 +217,11 @@ test("#2122 Prometheus exports deepsonar_private_job_files_failures_total with s
   assert.match(output, /^deepsonar_private_job_files_failures_total\{operation="pi-auth",reason="protocol_unexpected"\} 1$/mu);
   assert.match(output, /^deepsonar_private_job_files_failures_total\{operation="unknown",reason="unknown"\} 1$/mu);
   assert.doesNotMatch(output, /secret-file\.json|sk-synthetic-secret|stderr=boom/u);
+
+  const { readFileSync } = await import("node:fs");
+  const metricsSrc = readFileSync(new URL("./metrics.ts", import.meta.url), "utf8");
+  assert.match(metricsSrc, /@deepsonar\/runtime-sandbox\/private-job-files-contract/);
+  assert.doesNotMatch(metricsSrc, /from "@deepsonar\/runtime-sandbox"/);
+  const nativeSummarySrc = readFileSync(new URL("./executor-native-status-summary.ts", import.meta.url), "utf8");
+  assert.match(nativeSummarySrc, /onPrivateJobFilesFailure:\s*\(\{\s*operation,\s*reason\s*\}\)\s*=>\s*\{\s*recordPrivateJobFilesFailure\(operation,\s*reason\);\s*\}/);
 });
