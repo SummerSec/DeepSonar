@@ -117,6 +117,35 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       assert.match(recoverySummary(), /出站端口冲突/);
       assert.doesNotMatch(recoverySummary(), /不足以确认具体原因/);
     });
+    await context.test("每次执行同时保留设备分档证据和恢复方式，没有租约不推断申请失败", async t => {
+      const rows = [
+        ["acquire_failed", "设备服务暂不可用，未取得租约。", "device_not_available", "manual_rerun", "设备暂不可用", "人工重跑"],
+        ["lease_unrecorded", "缺少租约记录，无法确认是否申请。", "task_contract_blocked", "none", "任务条件未满足", "尚未记录到后续执行"],
+        ["not_applying", "本次运行的角色不在设备需求范围内。", "reaper_inflight_tool_stalled", "unknown", "工具执行长时间没有进展", "恢复方式未确认"],
+        ["attempted_no_lease", "还没有租约记录，申请进度未确认。", "provision_admission_deferred", "auto_provision_retry", "沙箱创建暂缓", "自动重试"],
+        ["lease_recorded_unverified", "有一条租约，尚无连接结果。", "pi_stream_truncated", "auto_retry", "模型响应中断", "自动重试"],
+      ] as const;
+      const record: JobDetail = { ...detail, device_binding: {
+        state: "acquire_failed", reason: rows[0][1], snapshot_requirement: { transport: "hdc" }, canvas_requirement: null,
+        role_matched: true, leases: [], lease_count: 0, leases_truncated: false, attempts_truncated: false,
+        attempts: rows.map(([state, reason, failure_reason, recovery], index) => ({
+          state, reason, failure_reason, recovery, attempt_id: String(index), attempt_no: rows.length - index, error: "PRIVATE_DEVICE_ERROR",
+        })),
+      } };
+      t.mock.method(api, "job", async () => record);
+      await mount();
+      const devices = [...dom.window.document.querySelectorAll("details")].find(node => node.querySelector("summary")?.textContent?.startsWith("设备绑定"));
+      assert.ok(devices);
+      const items = devices.querySelectorAll("li");
+      assert.equal(items.length, rows.length);
+      rows.forEach(([state, reason, , , failure, recovery], index) => {
+        const item = items[index]!;
+        assert.equal(item.querySelector("p")?.textContent, reason, state);
+        assert.ok(item.textContent?.includes(`失败原因：${failure} · ${recovery}`), state);
+        if (state !== "acquire_failed") assert.doesNotMatch(item.textContent!, /租约申请失败/);
+      });
+      assert.doesNotMatch(devices.innerHTML, /PRIVATE_|device_not_available|retry_scheduled|连接失败|连接成功/);
+    });
     await context.test("an allowed recovery remains available even without a diagnostic signal", async () => {
       detail.job.execution_state!.allowed_actions = ["request_recovery"];
       await mount();

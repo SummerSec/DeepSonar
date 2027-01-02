@@ -54,7 +54,7 @@ test("#1211 有 Attempt 但无租约时区分「未申请」与「已记录的�
     attempts: [{ attempt_id: "attempt-1", attempt_no: 1, status: "active", error: null, failure_reason: null }],
   });
   assert.equal(alive.state, "attempted_no_lease");
-  assert.match(alive.reason, /还没有租约行：申请可能仍在进行/);
+  assert.match(alive.reason, /还没有租约记录，申请进度未确认/);
 
   const failed = deriveDeviceBinding({
     snapshot: snapshotWith(requirement),
@@ -63,11 +63,11 @@ test("#1211 有 Attempt 但无租约时区分「未申请」与「已记录的�
     attempts: [{ attempt_id: "attempt-2", attempt_no: 2, status: "failed", error: "device broker 租约失败（rig rig-a，HTTP 503）", failure_reason: "device_not_available" }],
   });
   assert.equal(failed.state, "acquire_failed");
-  assert.match(failed.reason, /终态原因是设备失败码 device_not_available/);
-  assert.doesNotMatch(failed.reason, /拒绝/); // 原因不在诊断里复读，只指向 attempts[].error
+  assert.match(failed.reason, /设备或设备服务暂不可用，未取得租约/);
+  assert.doesNotMatch(failed.reason, /拒绝/);
 });
 
-test("#1211 快照声明但整 Job 还没有 Attempt 时为 not_attempted（申请未发生）", () => {
+test("#1211 快照声明但尚无执行记录时为 not_attempted，不能推断申请结果", () => {
   const result = deriveDeviceBinding({
     snapshot: snapshotWith(requirement),
     canvasTarget: {},
@@ -75,7 +75,8 @@ test("#1211 快照声明但整 Job 还没有 Attempt 时为 not_attempted（申�
     leases: [],
   });
   assert.equal(result.state, "not_attempted");
-  assert.match(result.reason, /租约申请未发生/);
+  assert.match(result.reason, /未记录到租约申请/);
+  assert.doesNotMatch(result.reason, /申请未发生|申请失败/);
 });
 
 test("#1211 有租约记录但无连接结果时只报未验证", () => {
@@ -100,7 +101,8 @@ test("#1211 有租约记录但无连接结果时只报未验证", () => {
   });
   assert.equal(result.state, "lease_recorded_unverified");
   assert.equal(result.connection_result_recorded, false);
-  assert.match(result.reason, /沙箱内探测失败不能证明宿主机设备不可用/);
+  assert.match(result.reason, /尚未记录本次设备连接结果/);
+  assert.doesNotMatch(result.reason, /连接失败|连接成功|设备不可用/);
   assert.deepEqual(result.attempts.map((a) => a.state), ["lease_recorded_unverified"]);
 });
 
@@ -252,8 +254,8 @@ test("#1211 非设备 provision 失败不冒充租约申请失败", () => {
   });
   assert.equal(result.state, "lease_unrecorded");
   assert.doesNotMatch(result.reason, /acquire_failed|租约申请失败/);
-  assert.match(result.reason, /无法判断它是否走到租约申请/);
-  assert.match(result.reason, /共享资产\/卷\/凭据准备失败/);
+  assert.match(result.reason, /无法确认是否申请/);
+  assert.match(result.reason, /共享资产、卷或凭据准备失败/);
 });
 
 test("#1211 设备未授权与不可用都归入 acquire_failed，其它终态原因不归", () => {
@@ -266,7 +268,7 @@ test("#1211 设备未授权与不可用都归入 acquire_failed，其它终态�
     ],
   });
   assert.equal(unauthorized.state, "acquire_failed");
-  assert.match(unauthorized.reason, /device_not_authorized/);
+  assert.match(unauthorized.reason, /设备未授权，租约申请被拒绝/);
   const other = deriveDeviceBinding({
     snapshot: snapshotWith(requirement),
     canvasTarget: {},
@@ -289,7 +291,9 @@ test("#1211 终态边界：schema 中除 active 外全部状态都不冒充「�
       attempts: [{ attempt_id: "attempt-1", attempt_no: 1, status, error: null, failure_reason: null }],
     });
     assert.equal(result.state, "lease_unrecorded", status);
-    assert.match(result.reason, new RegExp(`status=${status}`));
+    assert.equal(result.attempts[0]?.status, status);
+    assert.match(result.reason, /无法确认是否申请/);
+    assert.doesNotMatch(result.reason, /status=|attempts\[\]/);
     assert.doesNotMatch(result.reason, /租约申请失败/);
   }
   const active = deriveDeviceBinding({
@@ -318,7 +322,7 @@ test("#1211 终态原因与错误原文不进入诊断文案（单独锁定）",
   });
   assert.equal(result.state, "lease_unrecorded");
   assert.doesNotMatch(result.reason, /materializeSharedAssetBlob|synthetic-secret-value|exception/);
-  assert.match(result.reason, /终态原因不在此复读/);
+  assert.match(result.reason, /缺少租约记录，无法确认是否申请/);
 });
 
 test("#1211 设备失败码只按 allowlist 给固定描述，其它码不回显", () => {
@@ -330,5 +334,7 @@ test("#1211 设备失败码只按 allowlist 给固定描述，其它码不回显
       { attempt_id: "a", attempt_no: 1, status: "failed", error: "x", failure_reason: "device_not_authorized" },
     ],
   });
-  assert.match(known.reason, /device_not_authorized（未授权，不可重试）/);
+  assert.equal(known.attempts[0]?.failure_reason, "device_not_authorized");
+  assert.match(known.reason, /设备未授权，租约申请被拒绝/);
+  assert.doesNotMatch(known.reason, /device_not_authorized|attempts\[\]/);
 });

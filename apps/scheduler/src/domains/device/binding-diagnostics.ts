@@ -42,7 +42,7 @@ export function isTerminalAttemptStatus(status: string): boolean {
 export type DeviceBindingState =
   /** 快照与画布都没有声明设备需求：调度器不会为本 Job 申请租约。 */
   | "not_declared"
-  /** 已声明需求，但 Job 还没有任何 Attempt：领取/准备尚未开始，租约申请未发生。 */
+  /** 已声明需求，尚无执行记录。 */
   | "not_attempted"
   /** 已声明需求但该 Attempt 的角色不命中 `roles`，不会为它申请租约。 */
   | "not_applying"
@@ -116,7 +116,7 @@ export interface DeviceBindingAttemptRow {
   attempt_no: number | null;
   status: string;
   error: string | null;
-  /** job_attempts.outcome_json.reason：调度器分类后的终态原因，设备失败码才代表真的调用过 broker。 */
+  /** 同次执行的终态分类；没有设备失败码时不能推断申请失败。 */
   failure_reason: string | null;
   /** #1473：这次失败后来是自动重试、人工 rerun 还是没人接手；非失败 Attempt 为 null。 */
   recovery?: AttemptRecovery | null;
@@ -130,9 +130,9 @@ function readCanvasRequirement(target: unknown): DeviceRequirement | null {
 
 /** 只对 allowlist 内的设备失败码给固定描述，其余字段不进入文案。 */
 function describeDeviceFailure(code: string): string {
-  if (code === DEVICE_LEASE_ERROR_CODES.notAvailable) return "device_not_available（设备或 broker 暂不可用）";
-  if (code === DEVICE_LEASE_ERROR_CODES.notAuthorized) return "device_not_authorized（未授权，不可重试）";
-  return code;
+  return code === DEVICE_LEASE_ERROR_CODES.notAuthorized
+    ? "设备未授权，租约申请被拒绝。"
+    : "设备或设备服务暂不可用，未取得租约。";
 }
 
 function describeRequirement(requirement: DeviceRequirement) {
@@ -178,7 +178,7 @@ function classifyAttempt(
   displayLeases: readonly DeviceBindingLease[],
 ): { state: DeviceBindingState; reason: string } {
   if (!facts.snapshotRequirement) {
-    return { state: "not_declared", reason: "Job 快照没有冻结设备需求，调度器不会申请租约。" };
+    return { state: "not_declared", reason: "运行配置未声明设备需求。" };
   }
   if (!facts.roleMatched) {
     return {
@@ -190,17 +190,13 @@ function classifyAttempt(
     const latest = displayLeases[0];
     return {
       state: "lease_recorded_unverified",
-      reason:
-        `已记录 ${leaseCount} 条设备租约${latest?.device_key ? `，最新设备 ${latest.device_key}` : ""}` +
-        `，租约状态 ${latest?.state ?? "未知"}；平台没有这个 Attempt 的设备连接结果，沙箱内探测失败不能证明宿主机设备不可用。`,
+      reason: `已记录 ${leaseCount} 条设备租约${latest?.device_key ? `，最新设备 ${latest.device_key}` : ""}。尚未记录本次设备连接结果。`,
     };
   }
   if (attempt && attempt.failure_reason && DEVICE_FAILURE_REASONS.has(attempt.failure_reason)) {
     return {
       state: "acquire_failed",
-      reason:
-        `该 Attempt 的终态原因是设备失败码 ${describeDeviceFailure(attempt.failure_reason)}，且没有租约行：` +
-        "这是平台上已记录的租约申请失败；错误原文见本请求 attempts[].error，不在诊断里复读。",
+      reason: describeDeviceFailure(attempt.failure_reason),
     };
   }
   if (attempt && (attempt.error !== null || isTerminalAttemptStatus(attempt.status))) {
@@ -208,21 +204,18 @@ function classifyAttempt(
     // 终态覆盖 failed/timeout/orphan/cancelled/interrupted/unknown，避免只有 failed 与 timeout 才收口。
     return {
       state: "lease_unrecorded",
-      reason:
-        `该 Attempt 已结束（status=${attempt.status}）但没有租约行，平台也没有设备失败码；` +
-        "无法判断它是否走到租约申请，provision 的共享资产/卷/凭据准备失败同样会停在这里。" +
-        "终态原因不在此复读，原文见本请求 attempts[].error / 调度器分类记录。",
+      reason: "缺少租约记录，无法确认是否申请。共享资产、卷或凭据准备失败时也可能没有记录。",
     };
   }
   if (attempt) {
     return {
       state: "attempted_no_lease",
-      reason: "该 Attempt 已存在但还没有租约行：申请可能仍在进行、刚被取消，或 Attempt 记录与租约写入不在同一步。",
+      reason: "还没有租约记录，申请进度未确认。",
     };
   }
   return {
     state: "not_attempted",
-    reason: "还没有 Attempt 记录：领取/准备尚未开始，租约申请未发生。",
+    reason: "尚无执行记录，未记录到租约申请。",
   };
 }
 
@@ -248,7 +241,7 @@ function topLevelVerdict(input: {
     return {
       state: "not_attempted",
       reason: input.facts.roleMatched
-        ? "快照已声明设备需求，但还没有 Attempt：领取/准备尚未开始，租约申请未发生。"
+        ? "运行配置已声明设备需求，尚无执行记录，未记录到租约申请。"
         : `快照已声明设备需求，但角色 ${input.roleName} 不在 ${input.facts.snapshotRequirement.roles.join("/")} 内，调度器不会申请租约。`,
     };
   }

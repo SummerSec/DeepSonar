@@ -4,7 +4,7 @@ import type { AttemptDiagnostic } from "./api";
 
 const labels = {
   not_declared: "未绑定设备（未声明需求）",
-  not_attempted: "尚未申请租约",
+  not_attempted: "尚未记录到租约申请",
   not_applying: "当前角色无需设备",
   attempted_no_lease: "本次执行暂无租约记录",
   acquire_failed: "设备租约申请失败",
@@ -44,7 +44,7 @@ export function DeviceBindingView({ binding }: { binding?: DeviceBinding }) {
         {binding.attempts.map(row => (
           <li key={row.attempt_id} className="break-words">
             <strong>第 {row.attempt_no ?? "?"} 次执行 · {bindingLabel(row.state, binding)}</strong>
-            {(!row.recovery || row.state === "lease_recorded_unverified") && <p>{row.reason}</p>}
+            <p>{row.reason}</p>
             {row.recovery && <p><AttemptFailure attempt={row} /></p>}
           </li>
         ))}
