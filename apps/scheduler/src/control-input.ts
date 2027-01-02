@@ -276,6 +276,15 @@ export function invalidCredential(path = "provider", allowed?: readonly string[]
   );
 }
 
+// Plan 任务只能指定角色和镜像，不能提示 Hub 提交不存在的 model_ref 字段。
+export function planModelUnavailable(taskPath: string): ControlInputError {
+  return new ControlInputError(CONTROL_INPUT_ERROR_CODES.invalidModel,
+    "所选角色的模型正在冷却，没有可用的同池账号。", `${taskPath}.role`,
+    { expected: { kind: "available_provider_model", cause_code: "provider_credential_health_unavailable" } },
+    { repairCategory: "model_correctable", retryable: true,
+      nextAction: "请改用有可用模型的已授权角色，或等待冷却结束后用新的幂等键重新提交计划。" });
+}
+
 export function invalidModel(path = "model_ref", allowed?: readonly string[]): ControlInputError {
   const hint = allowed && allowed.length > 0
     ? ` 可选模型：${allowed.slice(0, 30).join(", ")}${allowed.length > 30 ? "…" : ""}。`
@@ -448,6 +457,9 @@ export function classifyHubSnapshotControlError(
       if ((name === "ProviderCredentialResolveError" || name === "ModelCoolingDownError") && errCode && repair) {
         const category = safeRepairCategory(repair.category);
         const repairPath = typeof repair.path === "string" ? repair.path : "";
+        if (repairPath === "model_ref" && errCode === "provider_credential_health_unavailable" && prefix.startsWith("plan.tasks")) {
+          return planModelUnavailable(prefix);
+        }
         const target = repairPath === "model_ref"
           ? { code: CONTROL_INPUT_ERROR_CODES.invalidModel, path: `${prefix}.model_ref` }
           : repairPath === "agent_cli"

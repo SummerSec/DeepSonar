@@ -1898,6 +1898,7 @@ export async function resolveAgentSnapshotForJob(
     agentCli?: string | null;
     provider?: string | null;
     modelRef?: string | null;
+    preflightModel?: string | null;
     modelRequirements?: Record<string, unknown> | null;
     runtimeProfile?: import("@deepsonar/shared-types").RuntimeProfileOverridePayload | null;
     taskPromptOverride?: string | null;

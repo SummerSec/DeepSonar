@@ -48,7 +48,7 @@ import {
   roleNameForJobType,
   type AgentRuntimeSnapshot,
 } from "../role-runtime-snapshot/index.js";
-import { resolvePreparedPlanTasks, runPlanPreflight, type PreflightedPlan } from "./plan-preflight.js";
+import { planModelCoolingDown, resolvePreparedPlanTasks, runPlanPreflight, type PreflightedPlan } from "./plan-preflight.js";
 import type { EventIngestionTransaction } from "./application.js";
 import {
   assertHubDecisionCanvasReferences,
@@ -65,7 +65,7 @@ import {
   invalidRuntimeImage,
   invalidAgentCli,
   invalidCredential,
-  invalidModel,
+  invalidModel, planModelUnavailable,
   invalidVerification,
   isHubRuntimeImageResolutionError,
 } from "../../control-input.js";
@@ -233,6 +233,7 @@ export interface EventIngestionSideEffectPorts {
       agentCli?: string | null;
       provider?: string | null;
       modelRef?: string | null;
+      preflightModel?: string | null;
       modelRequirements?: Record<string, unknown> | null;
       taskPromptOverride?: string | null;
       roleDefinition?: HubRoleDefinitionPayload | null;
@@ -946,6 +947,7 @@ export function createEventIngestionSideEffectApplication(
 
   type PreparedHubIntent = {
     it: HubIntent;
+    intentPathPrefix: string;
     role: string;
     title: string;
     snapshot: AgentRuntimeSnapshot;
@@ -964,7 +966,7 @@ export function createEventIngestionSideEffectApplication(
     intent: HubIntent,
     services: EventSideEffectServices,
     duplicateMode: "skip" | "reject" | "allow",
-    options: { intentPathPrefix?: string; persistFrozenCatalog?: boolean } = {},
+    options: { intentPathPrefix?: string; persistFrozenCatalog?: boolean; preflightModel?: string | null } = {},
   ): Promise<PreparedHubIntent | null> {
     const intentPathPrefix = options.intentPathPrefix ?? "intents";
     const {
@@ -1067,7 +1069,7 @@ export function createEventIngestionSideEffectApplication(
             runtimeImageKey: intent.runtime_image_key ?? null,
             agentCli: intent.agent_cli ?? null,
             provider: intent.provider ?? null,
-            modelRef: intent.model_ref ?? null,
+            modelRef: intent.model_ref ?? null, preflightModel: options.preflightModel,
             modelRequirements: intent.model_requirements ?? null,
             taskPromptOverride: intent.role_prompt ?? null,
             roleDefinition: intent.role_definition ?? null,
@@ -1137,7 +1139,7 @@ export function createEventIngestionSideEffectApplication(
       }
     }
     return {
-      it: intent,
+      it: intent, intentPathPrefix,
       role: baseRole,
       title,
       snapshot,
@@ -1209,9 +1211,9 @@ export function createEventIngestionSideEffectApplication(
     if (extras.planTask) {
       payload.plan_context = extras.planTask.taskContext;
     }
-    if (deferredCatalog) {
-      await upsertSharedAssetFrozenCatalog(tx as unknown as typeof sql, job.project_id as string, deferredCatalog.revision, deferredCatalog.assets);
-    }
+    if (deferredCatalog) await upsertSharedAssetFrozenCatalog(tx as unknown as typeof sql,
+      job.project_id as string, deferredCatalog.revision, deferredCatalog.assets);
+    if (extras.planTask && planModelCoolingDown(snapshot)) throw planModelUnavailable(prepared.intentPathPrefix);
     const [roleJob] = await tx`
       INSERT INTO jobs ${tx({
         project_id: job.project_id as string,
@@ -1291,7 +1293,7 @@ export function createEventIngestionSideEffectApplication(
   async function preparePlanTask(
     tx: EventIngestionTransaction,
     input: PlanTaskMaterializationInput,
-    options: { lockOwner?: boolean; intentPathPrefix?: string; persistFrozenCatalog?: boolean } = {},
+    options: { lockOwner?: boolean; intentPathPrefix?: string; persistFrozenCatalog?: boolean; preflightModel?: string | null } = {},
   ) {
     const intentPathPrefix = options.intentPathPrefix ?? "plan.tasks";
     if (PLAN_FORBIDDEN_WORKER_ROLES.has(input.task.role.trim().toLowerCase())) {
@@ -1312,7 +1314,7 @@ export function createEventIngestionSideEffectApplication(
       { eventId: input.dispatchEventId ?? undefined }, "apply", decision, { skipPlanContext: true });
     if (!validation) throw new ControlInputError("invalid_payload", "Plan v2 Intent 缺少 Canvas 准入上下文。", intentPathPrefix);
     const prepared = await prepareHubIntent(tx, owner as Record<string, unknown>, validation, intent,
-      { eventId: input.dispatchEventId ?? undefined }, "allow", { intentPathPrefix, persistFrozenCatalog: options.persistFrozenCatalog });
+      { eventId: input.dispatchEventId ?? undefined }, "allow", { ...options, intentPathPrefix });
     if (!prepared) throw new ControlInputError("plan_stale_revision", "Plan v2 Intent 未能进入统一准入路径。", intentPathPrefix);
     if (prepared.snapshot.role_kind !== "role") {
       throw new ControlInputError("tool_not_allowed", "Plan task 的冻结运行时必须是普通 Worker role。", `${intentPathPrefix}.role`);
@@ -1478,10 +1480,10 @@ export function createEventIngestionSideEffectApplication(
           objectiveId: objective.objective_id, objectiveRevision: objective.revision,
           tasks: rawPlan.tasks, canvas,
           preflightedPlan: services.preflightedPlan as PreflightedPlan<PreparedPlanTask> | undefined,
-          prepareTask: (i) => preparePlanTask(tx, {
+          prepareTask: (i, preflightModel) => preparePlanTask(tx, {
             canvasId, projectId, parentJobId: planJobId, plan: rawPlan, objective, task: rawPlan.tasks[i]!,
             taskContext: {}, dependencyOutputs: [], dispatchEventId: services.eventId ?? null,
-          }, { intentPathPrefix: `plan.tasks.${i}` }),
+          }, { intentPathPrefix: `plan.tasks.${i}`, preflightModel }),
         });
         await drivePlanExecution(tx, {
           canvasId, projectId, planJobId, plan: rawPlan, objective, eventId: services.eventId ?? null,

@@ -325,7 +325,7 @@ async function resolveAgentSnapshotForJobUnchecked(
   db: RoleRuntimeSnapshotTransaction,
   projectId: string,
   jobType: string,
-  options?: { existingCredentialId?: string | null; existingJobId?: string | null; runtimeImageKey?: string | null; agentCli?: string | null; provider?: string | null; modelRef?: string | null; modelRequirements?: Record<string, unknown> | null; runtimeProfile?: import("@deepsonar/shared-types").RuntimeProfileOverridePayload | null; taskPromptOverride?: string | null; roleDefinition?: import("@deepsonar/shared-types").HubRoleDefinitionPayload | null; baseRoleName?: string | null; cliCapabilityIds?: readonly string[] | null; piExtensionIds?: readonly string[] | null },
+  options?: Parameters<RoleRuntimeSnapshotApplication["resolveAgentSnapshotForJob"]>[3],
 ): Promise<RoleRuntimeSnapshotResult> {
   const roleName = roleNameForJobType(jobType);
   const [role] = (await db`SELECT id, name, description, kind, builtin, ui_color, project_id
@@ -417,10 +417,11 @@ async function resolveAgentSnapshotForJobUnchecked(
   const modelRef = requestedModelRef ?? configuredDefaultModel ?? identity.model;
   const llm = await resolveProviderCredentialForJob({
     db, projectId, agentCli: hubCli, preferredAgentCli, allowlist: agentAllowlist, provider: hubProvider,
-    modelRef, allowPassthrough: allowPassthroughForResolve,
+    modelRef: modelRef ?? options?.preflightModel, allowPassthrough: allowPassthroughForResolve,
     existingCredentialId: options?.existingCredentialId, existingJobId: options?.existingJobId, allowCapacityWait: true,
     selectModel: credential => selectCredentialSnapshotModel({
       credential, modelRef, explicitModelRef: requestedModelRef, fallbackModelRefs: agentAllowlist.fallback_model_refs,
+      preflightModel: options?.preflightModel,
       modelRequirements: options?.modelRequirements, allowPassthrough: allowPassthroughForResolve,
       contextWindowTokens: options?.runtimeProfile?.context_window_tokens ?? cfg?.context_window_tokens,
       contextSource: options?.runtimeProfile?.context_window_tokens != null ? "job" : "role_config",
@@ -762,7 +763,7 @@ export async function resolveAgentSnapshotForJob(
   db: RoleRuntimeSnapshotTransaction = DEFAULT_SNAPSHOT_DB,
   projectId: string,
   jobType: string,
-  options?: { existingCredentialId?: string | null; existingJobId?: string | null; runtimeImageKey?: string | null; agentCli?: string | null; provider?: string | null; modelRef?: string | null; modelRequirements?: Record<string, unknown> | null; runtimeProfile?: import("@deepsonar/shared-types").RuntimeProfileOverridePayload | null; taskPromptOverride?: string | null; roleDefinition?: import("@deepsonar/shared-types").HubRoleDefinitionPayload | null; baseRoleName?: string | null; cliCapabilityIds?: readonly string[] | null; piExtensionIds?: readonly string[] | null },
+  options?: Parameters<RoleRuntimeSnapshotApplication["resolveAgentSnapshotForJob"]>[3],
 ): Promise<RoleRuntimeSnapshotResult> {
   try {
     return await resolveAgentSnapshotForJobUnchecked(db, projectId, jobType, options);

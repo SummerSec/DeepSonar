@@ -51,6 +51,7 @@ export function selectCredentialSnapshotModel(input: {
   modelRef?: string | null;
   explicitModelRef?: string | null;
   fallbackModelRefs?: readonly string[];
+  preflightModel?: string | null;
   modelRequirements?: Record<string, unknown> | null;
   allowPassthrough?: boolean;
   contextWindowTokens?: unknown;
@@ -76,6 +77,10 @@ export function selectCredentialSnapshotModel(input: {
     if (configuredModelIds.includes(trimmed)) return trimmed;
     return resolveCredentialModelRef(settingsConfig, agentCli, trimmed);
   };
+  if (!selectedModel && input.preflightModel) {
+    // 计划重验只能选原上游模型。原生备选引用仍须保留路由，不能把同名模型交给 CLI 猜测。
+    selectedModel = input.fallbackModelRefs?.find(ref => normalizeRef(ref) === input.preflightModel) ?? input.preflightModel;
+  }
   const resolvedSelection = selectedModel ? normalizeRef(selectedModel) : null;
   // 已冷却的显式模型无需解析预算；同名 Pi 路由可能尚不能唯一确定。
   if (requestedModelRef && resolvedSelection && modelCoolingDown(credential.id, resolvedSelection)) {

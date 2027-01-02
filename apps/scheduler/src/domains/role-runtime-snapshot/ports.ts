@@ -145,6 +145,8 @@ export interface RoleRuntimeSnapshotApplication {
       provider?: string | null;
       /** Hub/Task model proposal; resolved against the selected Provider catalog. */
       modelRef?: string | null;
+      /** 计划重验只约束原本未指定模型的自动选模，不覆盖项目与角色绑定。 */
+      preflightModel?: string | null;
       /** Hub task-level business-instruction override; frozen into this Job only. */
       taskPromptOverride?: string | null;
       /** Hub-composed role profile identity/instructions; permissions still come from the base role. */

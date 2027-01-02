@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto";
+import { planModelUnavailable } from "../../control-input.js";
+import { snapshotUpstreamModel } from "../../provider-effective-model.js";
+import { modelCoolingDown } from "../provider-adapter/model-catalog-health.js";
+import type { AgentRuntimeSnapshot } from "../role-runtime-snapshot/index.js";
 import { projectKnowledgeCatalogRows } from "../project-knowledge/catalog-snapshot.js";
 import { extractCanvasExplicitSharedAssetInputs } from "../shared-assets/job-selection.js";
 import type { EventIngestionDatabase, EventIngestionTransaction } from "./application.js";
@@ -33,7 +37,17 @@ export interface PlanPreflightStamp {
   configWatermark: string;
 }
 
-export interface PreflightedPlan<TPrepared = unknown> {
+type PlanModel = Pick<AgentRuntimeSnapshot, "credential_id" | "credential_provider" | "agent_cli" | "pi_provider"
+  | "model" | "upstream_model" | "credential_selection">;
+
+type PreparedEntry = { owner: unknown; prepared: { snapshot: PlanModel } };
+
+export function planModelCoolingDown(snapshot: PlanModel): boolean {
+  const model = snapshotUpstreamModel(snapshot);
+  return Boolean(snapshot.credential_id && model && modelCoolingDown(snapshot.credential_id, model));
+}
+
+export interface PreflightedPlan<TPrepared extends PreparedEntry = PreparedEntry> {
   eventId: string;
   jobId: string;
   canvasId: string;
@@ -187,7 +201,7 @@ function sameTaskIds(left: readonly string[], right: readonly string[]): boolean
  */
 export async function isPreflightedPlanFresh(
   tx: EventIngestionTransaction,
-  preflighted: PreflightedPlan<unknown>,
+  preflighted: PreflightedPlan,
   current: {
     eventId?: string;
     jobId: string;
@@ -226,12 +240,16 @@ export async function isPreflightedPlanFresh(
     return false;
   }
   const watermarks = await readConfigWatermarks(tx, current, current.canvas.target_json, preflighted.runtimeImageVersionIds);
-  if (!watermarks) return false;
-  return watermarks.config_watermark === stamp.configWatermark
-    && watermarks.trusted_selected_count === preflighted.runtimeImageVersionIds.length;
+  if (!watermarks || watermarks.config_watermark !== stamp.configWatermark
+    || watermarks.trusted_selected_count !== preflighted.runtimeImageVersionIds.length) return false;
+  // 网关冷却只在进程内生效。每次写事务重试都要在水印查询之后复查本批实际选中的模型。
+  for (const { prepared } of preflighted.preparedByTaskId.values()) {
+    if (planModelCoolingDown(prepared.snapshot)) return false;
+  }
+  return true;
 }
 
-export async function runPlanPreflight<TPrepared>(
+export async function runPlanPreflight<TPrepared extends PreparedEntry>(
   db: EventIngestionDatabase,
   params: {
     eventId: string;
@@ -277,7 +295,16 @@ export async function runPlanPreflight<TPrepared>(
   };
 }
 
-export async function resolvePreparedPlanTasks<TPrepared extends { owner: unknown }>(
+// 只承认原同模型池中本轮重新通过授权和容量检查的账号，不能借冷却切换路由或模型。
+function admittedPeer(prior: PlanModel, next: PlanModel): boolean {
+  const peer = prior.credential_selection?.candidates.find(c => c.credential_id === next.credential_id);
+  return peer !== undefined && (peer.skipped === null || peer.skipped === "at_capacity")
+    && next.credential_selection?.error_code === null && !planModelCoolingDown(next)
+    && next.credential_provider === prior.credential_provider && next.agent_cli === prior.agent_cli
+    && next.pi_provider === prior.pi_provider && snapshotUpstreamModel(next) === snapshotUpstreamModel(prior);
+}
+
+export async function resolvePreparedPlanTasks<TPrepared extends PreparedEntry>(
   tx: EventIngestionTransaction,
   params: {
     eventId?: string;
@@ -290,7 +317,7 @@ export async function resolvePreparedPlanTasks<TPrepared extends { owner: unknow
     tasks: readonly { id: string }[];
     canvas: { target_json: unknown; change_revision: unknown; status: unknown } | undefined;
     preflightedPlan?: PreflightedPlan<TPrepared>;
-    prepareTask: (index: number) => Promise<TPrepared>;
+    prepareTask: (index: number, preflightModel?: string | null) => Promise<TPrepared>;
   },
 ): Promise<Map<string, TPrepared>> {
   const candidate = params.preflightedPlan;
@@ -321,7 +348,14 @@ export async function resolvePreparedPlanTasks<TPrepared extends { owner: unknow
   }
   const preparedByTaskId = new Map<string, TPrepared>();
   for (let i = 0; i < params.tasks.length; i += 1) {
-    preparedByTaskId.set(params.tasks[i]!.id, await params.prepareTask(i));
+    const taskId = params.tasks[i]!.id;
+    const prior = candidate?.preparedByTaskId.get(taskId)?.prepared.snapshot;
+    const cooled = prior && planModelCoolingDown(prior);
+    const entry = await params.prepareTask(i, cooled ? snapshotUpstreamModel(prior) : undefined);
+    if (prior && (cooled || planModelCoolingDown(prior)) && !admittedPeer(prior, entry.prepared.snapshot)) {
+      throw planModelUnavailable(`plan.tasks.${i}`);
+    }
+    preparedByTaskId.set(taskId, entry);
   }
   return preparedByTaskId;
 }
