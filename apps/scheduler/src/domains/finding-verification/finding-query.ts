@@ -29,7 +29,7 @@ export type FindingQuery = Record<FilterKey, string[] | null> & {
 };
 
 /** OR within a dimension, AND across dimensions. Search is a literal substring. */
-export function parseFindingQuery(query: Record<string, unknown>): FindingQuery {
+export function parseFindingQuery(query: Record<string, unknown>, endpoint: "list" | "summary" = "summary"): FindingQuery {
   const result = {} as FindingQuery;
   for (const key of FILTER_KEYS) {
     const raw = query[key];
@@ -44,8 +44,8 @@ export function parseFindingQuery(query: Record<string, unknown>): FindingQuery 
   const text = typeof query.q === "string" ? query.q.trim() : "";
   result.q = text ? `%${text.replace(/[\\%_]/g, "\\$&")}%` : null;
   result.range = parseListTimeRange(query);
-  if (query.group !== undefined) {
-    if (query.group !== "fingerprint") throw new QueryParameterError("group");
+  if (query.group !== undefined && query.group !== null && query.group !== "") {
+    if (endpoint !== "list" || query.group !== "fingerprint") throw new QueryParameterError("group");
     result.group = query.group;
   }
   const rawScope = query.attention_scope;

@@ -104,6 +104,7 @@ if (!testDatabaseUrl) {
         return response.json();
       };
       const grouped = "/findings?group=fingerprint";
+      const pageWithoutCounts = (value: unknown) => z.object({ items: z.array(z.object({ id: z.string() })) }).parse(value).items.map(item => item.id);
       const groups = z.array(z.object({ id: z.string(), fingerprint: z.string(), group_count: z.number().int() }));
       const page = z.object({ items: groups, has_more: z.boolean(), next_cursor: z.string().nullable() });
       const first = page.parse(await read(`${grouped}&limit=1`));
@@ -123,6 +124,12 @@ if (!testDatabaseUrl) {
         assert.equal((await fetch(`${origin}${grouped}&${filter}`, { headers })).status, 403);
       }
       assert.equal((await fetch(`${origin}/findings?group=title`, { headers })).status, 400);
+      const summaryPath = `/projects/${projectId}/findings/summary`;
+      assert.equal((await fetch(`${origin}${summaryPath}?group=fingerprint`, { headers })).status, 400);
+      assert.deepEqual(await read("/findings?group="), await read("/findings"));
+      assert.deepEqual(await read(`${summaryPath}?group=`), await read(summaryPath));
+      const search = pageWithoutCounts(await read(`/findings?project_id=${projectId}&attention_scope=all&q=安装期&limit=1`));
+      assert.deepEqual(search, [f3]);
       const reader = generateToken();
       await sql`INSERT INTO api_tokens (name, token_prefix, token_hash, scopes)
         VALUES ('全局只读', ${reader.prefix}, ${reader.hash}, ${["findings:read"]})`;
@@ -176,6 +183,15 @@ if (!testDatabaseUrl) {
       const audit = await sql`SELECT after_json FROM audit_logs WHERE action = 'finding.disposition' AND resource_id = ${f2}`;
       assert.equal(audit.length, 1);
       assert.equal(audit[0]?.after_json.duplicate_of, f1);
+      assert.ok(saved && typeof saved === "object" && !("disposition_history" in saved));
+      const historyToken = generateToken();
+      await sql`INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+        VALUES ('本项目带历史只读', ${projectId}, ${historyToken.prefix}, ${historyToken.hash}, ${["findings:read", "tasks:read"]})`;
+      const history = async () => z.object({ disposition_history: z.array(z.object({ duplicate_of: z.string().nullable() })) })
+        .parse(await read(`/findings/${f2}`, `Bearer ${historyToken.plaintext}`)).disposition_history;
+      assert.deepEqual(await history(), [{ duplicate_of: f1 }]);
+      await dispose(f2, { disposition: "duplicate", duplicate_of: f3 }, 200);
+      assert.deepEqual(await history(), [{ duplicate_of: f3 }, { duplicate_of: f1 }]);
 
       // 数据库约束兜底：duplicate 与 duplicate_of 必须成对
       await assert.rejects(

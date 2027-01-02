@@ -89,7 +89,7 @@ async function resumeWaitingHumanHub(tx: typeof sql, canvasId: string, notificat
 export function registerFindingVerificationRoutes(app: FastifyInstance): void {
   app.get("/findings", async (req, reply) => {
     const q = req.query as Record<string, string | undefined>;
-    const filters = parseFindingQuery({ ...q, project_id: q.project_id || req.actor?.projectId });
+    const filters = parseFindingQuery({ ...q, project_id: q.project_id || req.actor?.projectId }, "list");
     const after = q.cursor ?? q.after ?? null;
     const paginated = Boolean(filters.canvas_id || after || q.limit || q.cursor);
     const cursor = after ? decodeCursor(after, "findings") : null;
@@ -896,6 +896,7 @@ interface FindingEvidenceTarget {
 
 interface DispositionHistoryEntry {
   disposition: string;
+  duplicate_of: string | null;
   by: string;
   at: string;
   note: string | null;
@@ -918,14 +919,20 @@ async function readHumanDispositionHistory(
     actor_id: string;
     at: Date;
     disposition: string | null;
+    duplicate_of: string | null;
     note: string | null;
     evidence_refs: unknown;
   }[]>`
-    SELECT actor_id, at, after_json->>'disposition' AS disposition,
-           after_json->>'note' AS note, after_json->'evidence_refs' AS evidence_refs
-    FROM audit_logs
-    WHERE action = 'finding.disposition' AND lower(resource_id) = ${findingId} AND project_id = ${projectId}
-    ORDER BY id DESC LIMIT 10`;
+    SELECT a.actor_id, a.at, a.after_json->>'disposition' AS disposition,
+           a.after_json->>'note' AS note, a.after_json->'evidence_refs' AS evidence_refs,
+           target.id AS duplicate_of
+    FROM audit_logs a
+    LEFT JOIN findings target ON target.project_id = a.project_id AND target.id <> ${findingId}
+      AND a.after_json->>'disposition' = 'duplicate'
+      AND target.id = CASE WHEN a.after_json->>'duplicate_of' ~* ${EVIDENCE_LINK_ID.source}
+                           THEN (a.after_json->>'duplicate_of')::uuid END
+    WHERE a.action = 'finding.disposition' AND lower(a.resource_id) = ${findingId} AND a.project_id = ${projectId}
+    ORDER BY a.id DESC LIMIT 10`;
   if (!decisions.length) return null;
   const humanRefs = new Set(decisions.flatMap((decision) => stringList(decision.evidence_refs)));
   const wanted = [...humanRefs].filter((ref) => EVIDENCE_LINK_ID.test(ref)).slice(0, 50);
@@ -951,6 +958,7 @@ async function readHumanDispositionHistory(
   }
   return decisions.map((decision) => ({
     disposition: String(decision.disposition ?? ""),
+    duplicate_of: decision.duplicate_of,
     by: decision.actor_id,
     at: decision.at.toISOString(),
     note: decision.note,
