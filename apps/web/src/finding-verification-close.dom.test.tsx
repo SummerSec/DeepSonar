@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { act } from "react";
+import { act, useState } from "react";
 import { JSDOM } from "jsdom";
 import { api, type AuthMe } from "./api";
 import { ApiRequestError } from "./login-error";
-import { FindingVerificationClose } from "./FindingVerificationClose";
+import { FindingVerificationClose, type VerificationDraft } from "./FindingVerificationClose";
 import { ConfirmDialogProvider } from "./components/ConfirmDialog";
 
 test("人工无定论按钮按权限、原因和真实确认发送 CAS，409 刷新且不重发", async () => {
@@ -32,9 +32,13 @@ test("人工无定论按钮按权限、原因和真实确认发送 CAS，409 刷
     throw new ApiRequestError({ method: "PATCH", path: "/findings/finding-a/verify-status", status: 409,
       errorCode: "FINDING_VERIFICATION_STALE", serverMessage: "验证轮次已变化，请刷新后决定" });
   };
-  const render = (key: string) => act(async () => root.render(<ConfirmDialogProvider>
-    <FindingVerificationClose key={key} findingId={findingId} control={hasControl ? { ...control, verify_status: status } : null} onChanged={async () => { changed++; }} />
-  </ConfirmDialogProvider>));
+  const onChanged = async () => { changed++; };
+  function Drawer() {
+    const [draft, setDraft] = useState<VerificationDraft>();
+    return <FindingVerificationClose findingId={findingId} control={hasControl ? { ...control, verify_status: status } : null}
+      draft={draft} onDraftChange={setDraft} onChanged={onChanged} />;
+  }
+  const render = (key: string) => act(async () => root.render(<ConfirmDialogProvider><Drawer key={key} /></ConfirmDialogProvider>));
   try {
     await render("readonly");
     assert.equal(dom.window.document.querySelector("button"), null, "jobs:control 不授予 findings:write");

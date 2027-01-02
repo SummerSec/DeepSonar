@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { JSDOM } from "jsdom";
 import { act, Profiler } from "react";
 import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router-dom";
@@ -458,14 +458,14 @@ test("#2102 真实登录区分权限核实、授权和拒绝，切号或切换�
 
 const commentField = () => document.querySelector<HTMLTextAreaElement>('textarea[placeholder^="讨论处置"]');
 
-async function writeComment(value: string) {
-  const field = commentField();
+async function writeField(field: HTMLTextAreaElement | HTMLInputElement | null, value: string) {
   assert.ok(field);
   await act(async () => {
-    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(field, value);
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, value);
     field.dispatchEvent(new window.Event("input", { bubbles: true }));
   });
 }
+const writeComment = (value: string) => writeField(commentField(), value);
 
 test("#2102 同范围复核不重挂，临时失败先隐藏，权限恢复后续编，变更范围清除草稿", async (t) => {
   const env = await setup();
@@ -498,7 +498,17 @@ test("#2102 同范围复核不重挂，临时失败先隐藏，权限恢复后�
   const note = () => document.querySelector<HTMLTextAreaElement>('textarea[placeholder^="状态备注"]');
   const picker = () => document.querySelector<HTMLButtonElement>('[aria-label="关联原记录"]');
   const refresh = () => act(async () => session.refresh());
+  const verify = () => document.querySelector<HTMLTextAreaElement>('textarea[placeholder^="强制验证"]');
+  const url = () => document.querySelector<HTMLInputElement>('input[placeholder^="https://"]');
+  const title = () => document.querySelector<HTMLInputElement>('input[placeholder="标题（可选）"]');
+  const linkType = () => document.querySelector<HTMLButtonElement>('[aria-label="链接类型"]');
   const edit = async () => {
+    await writeField(verify(), "私有验证原因");
+    await act(async () => dispositionButton("+ 添加链接").click());
+    await writeField(url(), "http://127.0.0.1/私有链接");
+    await writeField(title(), "私有标题");
+    await act(async () => linkType()!.click());
+    await act(async () => dispositionButton("工单").click());
     await writeComment("私有评论草稿");
     await act(async () => dispositionButton("重复（已提交）").click());
     await act(async () => picker()!.click());
@@ -509,11 +519,17 @@ test("#2102 同范围复核不重挂，临时失败先隐藏，权限恢复后�
     });
   };
   const checkDraft = () => {
+    assert.equal(verify()?.value, "私有验证原因");
+    assert.equal(url()?.value, "http://127.0.0.1/私有链接");
+    assert.equal(title()?.value, "私有标题");
+    assert.equal(linkType()?.textContent, "工单");
     assert.equal(commentField()?.value, "私有评论草稿", "权限恢复后保留尚未提交的普通评论");
     assert.equal(note()?.value, "私有草稿");
     assert.match(picker()?.textContent ?? "", /原始记录/);
   };
   const checkCleared = () => {
+    assert.equal(verify()?.value, "");
+    assert.equal(url(), null);
     assert.equal(commentField()?.value, "");
     assert.equal(note()?.value, "同一问题");
     assert.equal(picker(), null);
@@ -548,7 +564,9 @@ test("#2102 同范围复核不重挂，临时失败先隐藏，权限恢复后�
       assert.equal(note(), null);
       assert.equal(picker(), null);
       assert.equal(commentField(), null);
-      assert.doesNotMatch(JSON.stringify([localStorage, window.sessionStorage]), /私有草稿|私有评论草稿|target-a/);
+      assert.equal(verify(), null);
+      assert.equal(url(), null);
+      assert.doesNotMatch(JSON.stringify([localStorage, window.sessionStorage]), /私有|target-a/);
       failure = null;
       await act(async () => dispositionButton("重新确认").click());
       checkDraft();
@@ -598,7 +616,9 @@ test("#2102 普通评论独立于处置草稿，重试、刷新和迟到回包�
     if (unavailable) throw Object.assign(new Error("临时不可用"), { status: 503 });
     return status;
   };
-  const reads = t.mock.method(api, "finding", async (id: string) => dispositionDetail(id, false));
+  const readBack = deferred<FindingDetail>();
+  let delayRead = false;
+  const reads = t.mock.method(api, "finding", async (id: string) => delayRead ? readBack.promise : dispositionDetail(id, false));
   t.mock.method(api, "findingDuplicates", async () => ({ items: [target] }));
   t.mock.method(api, "setFindingDisposition", async (id: string) => finding(id));
   const posted = { id: "comment", finding_id: "记录甲", body: "合成评论", author_type: "user",
@@ -632,7 +652,9 @@ test("#2102 普通评论独立于处置草稿，重试、刷新和迟到回包�
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关联原记录"]')!.click());
     await act(async () => document.querySelector<HTMLButtonElement>('[role="option"]')!.click());
     const publish = dispositionButton("发表评论");
+    publish.focus();
     await act(async () => { publish.click(); publish.click(); });
+    assert.ok(document.activeElement === commentField(), "提交按钮禁用后焦点应留在评论框");
     assert.equal(send.mock.callCount(), 1);
     assert.deepEqual(send.mock.calls[0].arguments, ["记录甲", "合成评论", true]);
     await act(async () => request.reject(Object.assign(new Error("不可回显"), { status: 403 })));
@@ -647,8 +669,20 @@ test("#2102 普通评论独立于处置草稿，重试、刷新和迟到回包�
     unavailable = false;
     await click("重新确认");
     assert.ok(dispositionButton("发表评论").disabled, "仍在提交的评论不能再次提交");
+    await click("发表评论");
+    const before = reads.mock.callCount();
+    assert.equal(document.querySelector('[title="删除评论"]'), null);
+    delayRead = true;
     await act(async () => request.resolve(posted));
+    assert.equal(reads.mock.callCount(), before + 1, "重挂后必须读回新评论");
     assert.equal(commentField()?.value, "");
+    assert.equal(commentField()?.readOnly, false);
+    await writeComment("下一条评论");
+    delayRead = false;
+    await act(async () => readBack.resolve({ ...dispositionDetail("记录甲", false), comments: [posted] }));
+    assert.equal(document.querySelectorAll('[title="删除评论"]').length, 1);
+    assert.match(document.querySelector('header [role="status"]')?.textContent ?? "", /评论已发布/);
+    assert.equal(commentField()?.value, "下一条评论", "延迟读回不能覆盖新输入");
     assert.equal(note().value, "未保存处置");
     assert.match(document.querySelector('[aria-label="关联原记录"]')?.textContent ?? "", /原始记录/);
     assert.equal(send.mock.callCount(), 2);
@@ -668,6 +702,211 @@ test("#2102 普通评论独立于处置草稿，重试、刷新和迟到回包�
     assert.match(document.body.textContent ?? "", /评论已发布/);
   } finally {
     await env.cleanup();
+  }
+});
+
+async function openDrawer(t: TestContext) {
+  const env = await setup();
+  t.after(env.cleanup);
+  const status = await api.authStatus();
+  let unavailable = false;
+  api.authStatus = async () => {
+    if (unavailable) throw Object.assign(new Error(), { status: 503 });
+    return { ...status, auth_required: true };
+  };
+  const actor = { type: "api_token", name: "合成经办人", role: null, scopes: ["findings:read", "findings:write"] };
+  t.mock.method(api, "authMe", async () => ({ authenticated: true, auth_required: true, actor: structuredClone(actor), user: null }));
+  let session!: ReturnType<typeof useAuth>;
+  function Probe({ id }: { id: string }) {
+    session = useAuth();
+    return session.me?.authenticated && id ? <FindingDetailPanel findingId={id} onClose={() => {}} /> : null;
+  }
+  const render = (id: string) => act(async () => env.root.render(<MemoryRouter><AuthProvider><ConfirmDialogProvider>
+    <Probe id={id} />
+  </ConfirmDialogProvider></AuthProvider></MemoryRouter>));
+  const click = (label: string) => act(async () => dispositionButton(label).click());
+  const refresh = () => act(async () => session.refresh());
+  const setToken = (value: string) => act(async () => session.setToken(value));
+  await render("记录甲");
+  await setToken(crypto.randomUUID());
+  const reconnect = async (whileHidden?: () => Promise<void>) => {
+    unavailable = true;
+    await refresh();
+    assert.equal(document.querySelector("textarea"), null);
+    await whileHidden?.();
+    unavailable = false;
+    await click("重新确认");
+  };
+  return { actor, click, render, refresh, reconnect, setToken };
+}
+
+for (const denied of [false, true]) test(`#2102 跨临时鉴权故障的重复处置保持单次写入，${denied ? "拒绝后复核读权限" : "成功后更新状态和历史"}`, async (t) => {
+  let saved = false;
+  const reads = t.mock.method(api, "finding", async (id: string) => dispositionDetail(id, saved));
+  t.mock.method(api, "findingDuplicates", async () => ({ items: [target] }));
+  const patch = deferred<FindingSummary>();
+  const writes = t.mock.method(api, "setFindingDisposition", () => patch.promise);
+  const { click, reconnect } = await openDrawer(t);
+  const note = () => document.querySelector<HTMLTextAreaElement>('textarea[placeholder^="状态备注"]');
+  await writeField(note(), "处置草稿");
+  await click("重复（已提交）");
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="关联原记录"]')!.click());
+  await act(async () => document.querySelector<HTMLButtonElement>('[role="option"]')!.click());
+  const submit = dispositionButton("确认标记重复");
+  await act(async () => { submit.click(); submit.click(); });
+  await reconnect();
+  assert.ok(dispositionButton("接受").disabled);
+  assert.ok(dispositionButton("正在保存…").disabled);
+  await click("正在保存…");
+  assert.equal(reads.mock.callCount(), 2);
+  await writeComment("新评论");
+  if (denied) {
+    await act(async () => patch.reject(Object.assign(new Error("不可回显"), { status: 403 })));
+    assert.match(document.body.textContent ?? "", /当前无权修改处置/);
+    assert.equal(note()?.value, "处置草稿");
+    assert.equal(dispositionButton("确认标记重复").disabled, false);
+  } else {
+    saved = true;
+    await act(async () => patch.resolve(dispositionDetail("记录甲", true).finding));
+    assert.match(document.body.textContent ?? "", /状态已更新/);
+    assert.equal(dispositionButton("重复（已提交）").getAttribute("aria-pressed"), "true");
+    assert.ok(document.querySelector('[aria-label="人工处置审计时间轴"] a[href$="finding=original-b"]'));
+    assert.equal(document.querySelector('[aria-label="关联原记录"]'), null);
+    assert.equal(note()?.value, "同一问题");
+  }
+  assert.equal(commentField()?.value, "新评论");
+  assert.equal(reads.mock.callCount(), 3);
+  assert.equal(writes.mock.callCount(), 1);
+});
+
+test("#2102 处置在途时撤权再恢复，原回包不能清空新输入或刷新", async (t) => {
+  const reads = t.mock.method(api, "finding", async (id: string) => dispositionDetail(id, false));
+  const patch = deferred<FindingSummary>();
+  t.mock.method(api, "setFindingDisposition", () => patch.promise);
+  const { actor, click, refresh } = await openDrawer(t);
+  await click("接受");
+  actor.scopes = ["findings:read"];
+  await refresh();
+  assert.equal(commentField(), null);
+  actor.scopes.push("findings:write");
+  await refresh();
+  const note = document.querySelector<HTMLTextAreaElement>('textarea[placeholder^="状态备注"]');
+  await writeField(note, "新身份的备注");
+  const before = reads.mock.callCount();
+  await act(async () => patch.resolve(dispositionDetail("记录甲", true).finding));
+  assert.equal(reads.mock.callCount(), before);
+  assert.equal(note?.value, "新身份的备注");
+  assert.equal(dispositionButton("接受").disabled, false);
+  assert.doesNotMatch(document.querySelector("header")?.textContent ?? "", /状态已更新|原记录/);
+});
+
+for (const cases of [
+  [[403, "无权发表评论"], [401, "无权发表评论"]],
+  [[400, "评论未发布"], [404, "记录不存在"], [429, "操作过于频繁"]],
+  [[503, "未能确认评论提交结果"], [408, "未能确认评论提交结果"], [0, "未能确认评论提交结果"]],
+] as const) test(`#2102 评论提交：${cases[0][1]}，仅权限错误重新核实读取`, async (t) => {
+  const reads = t.mock.method(api, "finding", async (id: string) => dispositionDetail(id, false));
+  let request = deferred<never>();
+  const writes = t.mock.method(api, "addFindingComment", () => request.promise);
+  const { click, reconnect } = await openDrawer(t);
+  await writeComment("保留原文");
+  for (const [status, message] of cases) {
+    request = deferred<never>();
+    await click("发表评论");
+    if (status === 403 || status === 503) await reconnect();
+    const before = reads.mock.callCount();
+    await act(async () => request.reject(status ? new ApiRequestError({ status, method: "POST", path: "/comments", serverMessage: "不可回显" }) : new Error("不可回显")));
+    assert.equal(reads.mock.callCount(), before + Number(status === 401 || status === 403));
+    const alert = document.querySelector('header [role="alert"]')?.textContent ?? "";
+    assert.ok(alert.includes(message), `${status}: ${document.querySelector("header")?.textContent}`);
+    assert.doesNotMatch(document.body.textContent ?? "", /不可回显|评论已发布/);
+    assert.equal(commentField()?.value, "保留原文");
+    assert.equal(dispositionButton("发表评论").disabled, false);
+  }
+  assert.equal(writes.mock.callCount(), cases.length);
+});
+
+for (const status of [503, 403]) test(`#2102 评论已发布但刷新返回 ${status}，只允许重新读取`, async (t) => {
+  let failure = 0;
+  const reads = t.mock.method(api, "finding", async (id: string) => {
+    if (failure) throw Object.assign(new Error(), { status: failure });
+    return dispositionDetail(id, false);
+  });
+  const request = deferred<{ id: string }>();
+  const writes = t.mock.method(api, "addFindingComment", () => request.promise);
+  const { click, reconnect } = await openDrawer(t);
+  await writeComment("只发一次");
+  await click("发表评论");
+  await reconnect(async () => {
+    failure = status;
+    await act(async () => request.resolve({ id: "合成评论" }));
+    assert.equal(reads.mock.callCount(), 1, "权限未恢复时不可刷新");
+  });
+  assert.match(document.querySelector('[role="alert"]')?.textContent ?? "", status === 403 ? /评论已发布，当前无权查看/ : /评论已发布，详情刷新失败/);
+  assert.equal(reads.mock.callCount(), 2);
+  if (status === 503) {
+    failure = 0;
+    await click("重新读取");
+    assert.equal(commentField()?.value, "");
+    assert.equal(reads.mock.callCount(), 3);
+  } else assert.equal(commentField(), null);
+  assert.equal(writes.mock.callCount(), 1);
+});
+
+test("#2102 无定论在同范围恢复原决定，人工重试复用编号，切换或撤权后清空", async (t) => {
+  const control = { verify_status: "needs_human", subject_revision: "版本甲", latest_round_id: crypto.randomUUID() };
+  t.mock.method(api, "finding", async (id: string) => {
+    const detail = dispositionDetail(id, false);
+    return { ...detail, verification_control: { ...control }, finding: { ...detail.finding, verify_status: control.verify_status } };
+  });
+  const writes: Parameters<typeof api.closeFindingInconclusive>[1][] = [];
+  const decisions = new Set<string>();
+  const first = deferred<never>();
+  t.mock.method(api, "closeFindingInconclusive", async (_id: string, body: typeof writes[number]) => {
+    writes.push(body);
+    decisions.add(body.mutation_id);
+    if (writes.length === 1) return first.promise;
+    throw new Error("传输中断");
+  });
+  const { actor, click, refresh, reconnect, render, setToken } = await openDrawer(t);
+  const reason = () => document.querySelector<HTMLTextAreaElement>('[aria-label="人工结束技术验证"] textarea');
+  const submit = async () => {
+    await click("以无定论结束");
+    await act(async () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button'))
+      .find(button => button.textContent === "以无定论结束")!.click());
+  };
+  await writeField(reason(), "原始决定");
+  await reconnect();
+  assert.equal(reason()?.value, "原始决定");
+  await submit();
+  await reconnect();
+  assert.ok(dispositionButton("保存中…").disabled);
+  await act(async () => first.reject(new Error("传输中断")));
+  assert.match(document.querySelector('[aria-label="人工结束技术验证"]')?.textContent ?? "", /传输中断/);
+  await reconnect();
+  assert.equal(reason()?.disabled, true);
+  assert.equal(writes.length, 1);
+  const storage = JSON.stringify([localStorage, window.sessionStorage]);
+  assert.ok(!storage.includes(writes[0].mutation_id) && !storage.includes("原始决定"));
+  await submit();
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[1], writes[0]);
+  assert.equal(decisions.size, 1);
+  for (const reset of [
+    async () => { control.latest_round_id = crypto.randomUUID(); await reconnect(); },
+    async () => { actor.scopes = ["findings:read"]; await refresh(); assert.equal(reason(), null); actor.scopes.push("findings:write"); await refresh(); },
+    async () => { actor.name = "其他经办人"; await refresh(); },
+    async () => { await render("记录乙"); await render("记录甲"); },
+    async () => { await render(""); await render("记录甲"); },
+    async () => { await setToken(""); await setToken(crypto.randomUUID()); },
+  ]) {
+    const previous = writes.at(-1)!;
+    await reset();
+    assert.equal(reason()?.value, "");
+    assert.equal(reason()?.disabled, false);
+    await writeField(reason(), "新决定");
+    await submit();
+    assert.notEqual(writes.at(-1)?.mutation_id, previous.mutation_id);
   }
 });
 

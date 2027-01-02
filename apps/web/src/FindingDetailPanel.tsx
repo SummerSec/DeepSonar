@@ -14,7 +14,7 @@ import { FindingLocation } from "./FindingLocation";
 import { MarkdownView } from "./MarkdownView";
 import { ReportContent, ReportDownloads } from "./components/ReportContent";
 import { FindingTraceSection } from "./FindingTraceSection";
-import { FindingVerificationClose } from "./FindingVerificationClose";
+import { FindingVerificationClose, type VerificationDraft } from "./FindingVerificationClose";
 import { FindingDispositionEditor, type DuplicateDraft } from "./FindingDispositionEditor";
 import { FINDING_VERIFY_LABELS } from "./finding-verification";
 import { useFlashMessage } from "./use-flash-message";
@@ -75,22 +75,34 @@ function SidebarField({ label, children }: { label: string; children: ReactNode 
   );
 }
 
+type WriteResult =
+  | { kind: "posted"; message: string }
+  | { kind: "saved"; finding: Awaited<ReturnType<typeof api.setFindingDisposition>> }
+  | { kind: "failed"; message: string; checkAccess: boolean; inline?: AbortSignal };
+
+type ReadReason = "read" | "saved" | "posted" | "checkAccess";
+
 type FindingDraft = {
+  scope: { findingId: string; permissionRevision: number | null };
   projectId: string;
   note?: string;
   picker?: DuplicateDraft;
-  comment?: { text: string; sending: boolean };
+  comment?: string;
+  verifyReason?: string;
+  link?: { open: boolean; url: string; title: string; type: FindingLink["link_type"] };
+  verification?: VerificationDraft;
+  write?: { kind: "comment" | "disposition"; result?: WriteResult };
 };
 
 export function FindingDetailPanel({ findingId, onClose }: { findingId: string; onClose: () => void }) {
   const { me, permissionRevision, loading, statusError, refresh } = useAuth();
   const scope = useMemo(() => ({ findingId, permissionRevision }), [findingId, permissionRevision]);
-  const [denied, setDenied] = useState<{ scope: typeof scope; saved: boolean } | null>(null);
-  const onReadDenied = useCallback((saved = false) => setDenied({ scope, saved }), [scope]);
+  const [denied, setDenied] = useState<{ scope: typeof scope; reason: ReadReason } | null>(null);
+  const onReadDenied = useCallback((reason: ReadReason = "read") => setDenied({ scope, reason }), [scope]);
   const checking = loading || (permissionRevision === null && me?.authenticated);
   const forbidden = isAccessDeniedError(statusError) || denied?.scope === scope || (!checking && !canAccessAnyScope(me, ["findings:read"]));
   const unavailable = Boolean(statusError) && !isAccessDeniedError(statusError);
-  // 仅在当前抽屉内暂存用户输入。短暂断网时卸载私有内容，切换范围或撤权则丢弃输入。
+  // 仅在当前抽屉内暂存输入和提交结果。短暂断网时卸载私有内容，切换范围或撤权则丢弃输入。
   const [draft, setDraft] = useState<FindingDraft>();
   useEffect(() => setDraft(undefined), [scope, forbidden]);
   const drawer = (
@@ -98,15 +110,29 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
       {checking || forbidden || unavailable ? (
         <div className="flex flex-wrap items-center justify-between gap-3 p-5">
           {unavailable ? <p role="alert">暂时无法确认查看权限 <button type="button" className="underline" onClick={() => void refresh()}>重新确认</button></p>
-            : forbidden ? <p role="alert">{denied?.scope === scope && denied.saved ? "处置已保存，当前无权查看此记录" : "当前无权查看此记录"}</p>
+            : forbidden ? <p role="alert">{denied?.scope === scope && savedPrefix(denied.reason)}当前无权查看此记录</p>
             : <p role="status">正在确认查看权限…</p>}
           <button type="button" autoFocus className="secondary-button" onClick={onClose}>关闭</button>
         </div>
-      ) : <FindingDetailContent key={permissionRevision} findingId={findingId} onClose={onClose} onReadDenied={onReadDenied}
-        draft={draft} setDraft={setDraft} canWrite={canAccessAnyScope(me, ["findings:write"])} />}
+      ) : <FindingDetailContent key={permissionRevision} scope={scope} onClose={onClose} onReadDenied={onReadDenied}
+        draft={draft?.scope === scope ? draft : undefined} setDraft={setDraft} canWrite={canAccessAnyScope(me, ["findings:write"])} />}
     </MotionDrawerShell>
   );
   return typeof document !== "undefined" ? createPortal(drawer, document.body) : drawer;
+}
+
+function savedPrefix(reason: ReadReason | null) {
+  return reason === "saved" ? "处置已保存，" : reason === "posted" ? "评论已发布，" : "";
+}
+
+function commentError(error: unknown) {
+  if (isAccessDeniedError(error)) return "当前无权发表评论";
+  if (error instanceof ApiRequestError && error.status >= 400 && error.status < 500 && error.status !== 408) {
+    if (error.status === 404) return "评论未发布，记录不存在，请刷新列表";
+    if (error.status === 429) return "评论未发布，操作过于频繁，请稍后重试";
+    return "评论未发布，请检查内容和长度后重试";
+  }
+  return "未能确认评论提交结果，请刷新后核对";
 }
 
 function dispositionError(error: unknown): string {
@@ -126,20 +152,20 @@ function dispositionError(error: unknown): string {
   return "未能保存处置，请检查输入后重试";
 }
 
-type ReadReason = "read" | "saved" | "checkAccess";
-
-function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draft, setDraft }: {
+function FindingDetailContent({ scope, onClose, onReadDenied, canWrite, draft, setDraft }: {
   draft: FindingDraft | undefined;
   setDraft: React.Dispatch<React.SetStateAction<FindingDraft | undefined>>;
-  findingId: string;
+  scope: FindingDraft["scope"];
   onClose: () => void;
-  onReadDenied: (saved?: boolean) => void;
+  onReadDenied: (reason?: ReadReason) => void;
   canWrite: boolean;
 }) {
+  const { findingId } = scope;
   const confirm = useConfirmDialog();
   const detailSignal = useRef<AbortSignal | null>(null);
   const readSequence = useRef(0);
   const titleRef = useRef<HTMLHeadingElement>(null);
+  const commentRef = useRef<HTMLTextAreaElement>(null);
   const [readFailure, setReadFailure] = useState<ReadReason | null>(null);
   const [loaded, setDetail] = useState<FindingDetail | null>(null);
   const detail = loaded?.finding.id.toLowerCase() === findingId.toLowerCase() ? loaded : null;
@@ -149,14 +175,17 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draf
   const { message, flash, clear } = useFlashMessage(2800);
   const currentDraft = draft?.projectId === detail?.finding.project_id ? draft : undefined;
   const note = currentDraft?.note ?? detail?.finding.disposition_note ?? "";
-  const [verifyReason, setVerifyReason] = useState("");
-  const comment = currentDraft?.comment?.text ?? "";
-  const busy = working || Boolean(currentDraft?.comment?.sending);
+  const verifyReason = currentDraft?.verifyReason ?? "";
+  const comment = currentDraft?.comment ?? "";
+  const busy = working || Boolean(currentDraft?.write);
   const posting = useRef<AbortSignal | null>(null);
-  const [linkUrl, setLinkUrl] = useState("");
-  const [linkTitle, setLinkTitle] = useState("");
-  const [linkType, setLinkType] = useState<FindingLink["link_type"]>("related");
-  const [showLinkForm, setShowLinkForm] = useState(false);
+  const link = currentDraft?.link ?? { open: false, url: "", title: "", type: "related" };
+  const updateDraft = (patch: Partial<FindingDraft>) => {
+    setDraft(previous => previous && { ...previous, ...patch });
+  };
+  const updateVerification = useCallback((verification: VerificationDraft | undefined) => {
+    setDraft(previous => previous && { ...previous, verification });
+  }, [setDraft]);
   const [reportVersions, setReportVersions] = useState<Awaited<ReturnType<typeof api.findingReports>> | null>(null);
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
   const reportActionScopeRef = useRef({ busy: false });
@@ -177,16 +206,17 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draf
     try {
       const value = await api.finding(findingId, signal);
       if (signal.aborted || sequence !== readSequence.current) return false;
-      setDraft(previous => previous?.projectId === value.finding.project_id ? previous : undefined);
+      const projectId = value.finding.project_id;
+      setDraft(previous => previous?.scope === scope && previous.projectId === projectId ? previous : { scope, projectId });
       setDetail(value);
-      return true;
+      return projectId;
     } catch (error) {
       if (isAbortError(error, signal)) return false;
-      if (isAccessDeniedError(error)) onReadDenied(reason === "saved");
+      if (isAccessDeniedError(error)) onReadDenied(reason);
       else if (sequence === readSequence.current) setReadFailure(reason);
       return false;
     }
-  }, [findingId, onReadDenied, setDraft]);
+  }, [scope, findingId, onReadDenied, setDraft]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -195,9 +225,38 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draf
     setDetail(null);
     setBusy(false);
     setHandoffFallback(null);
-    void reload();
+    clear();
+    readSequence.current = 0;
     return () => controller.abort();
-  }, [reload]);
+  }, [reload, clear]);
+
+  // 写入归抽屉所有。只有当前获准展示的正文能读回结果，重挂时复用首次读取。
+  const result = draft?.write?.result;
+  useEffect(() => {
+    const signal = detailSignal.current;
+    if (!signal || signal.aborted) return;
+    const initial = readSequence.current === 0;
+    if (!result) {
+      if (initial) void reload();
+      return;
+    }
+    const settle = async () => {
+      if (result.kind === "failed") {
+        if (initial || result.checkAccess) await reload("checkAccess");
+        if (!signal.aborted && result.inline !== signal) setError(result.message);
+      } else {
+        if (result.kind === "saved") {
+          setDetail(current => current && { ...current, finding: { ...current.finding, ...result.finding } });
+        }
+        const project = await reload(result.kind);
+        if (!signal.aborted && project === draft?.projectId) {
+          flash(result.kind === "posted" ? result.message : "状态已更新");
+        }
+      }
+      if (!signal.aborted) setDraft(previous => previous?.write?.result === result ? { ...previous, write: undefined } : previous);
+    };
+    void settle();
+  }, [result, draft?.projectId, reload, flash, setDraft]);
 
   const reportEligible = detail?.finding.id === findingId && detail.finding.verify_status === "confirmed";
   const isActiveFindingReportStatus = (status: string) =>
@@ -235,31 +294,38 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draf
   const isConfirmed =
     f?.verify_status === "confirmed" || f?.disposition === "confirmed_vuln";
 
-  const setDisposition = async (change: FindingDispositionChange) => {
+  const beginWrite = (kind: "comment" | "disposition") => {
     const signal = detailSignal.current;
-    if (!canWrite || busy || !signal || signal.aborted) return "暂时无法保存处置";
-    setBusy(true);
+    if (!canWrite || !currentDraft || busy || !signal || signal.aborted || posting.current === signal) return;
+    posting.current = signal;
+    const pending = { kind };
+    updateDraft({ write: pending });
     setError(null);
     clear();
-    try {
-      const saved = await api.setFindingDisposition(findingId, {
-        ...change,
-        note: note.trim() || undefined,
+    return (result: WriteResult) => {
+      if (posting.current === signal) posting.current = null;
+      setDraft(previous => {
+        if (previous?.write !== pending) return previous;
+        const cleared = result.kind === "posted" ? { comment: undefined }
+          : result.kind === "saved" ? { note: undefined, picker: undefined } : {};
+        return { ...previous, ...cleared, write: { kind, result } };
       });
-      if (signal.aborted) return null;
-      setDraft(previous => previous?.comment ? { projectId: previous.projectId, comment: previous.comment } : undefined);
-      setDetail(current => current && { ...current, finding: { ...current.finding, ...saved } });
-      if (await reload("saved")) flash("状态已更新");
+    };
+  };
+
+  const setDisposition = async (change: FindingDispositionChange) => {
+    const finish = beginWrite("disposition");
+    if (!finish) return "暂时无法保存处置";
+    try {
+      const finding = await api.setFindingDisposition(findingId, { ...change, note: note.trim() || undefined });
+      finish({ kind: "saved", finding });
       return null;
     } catch (e) {
-      if (signal.aborted) return null;
-      // 写权限与读权限独立，核实读取权限时不能覆盖未保存的备注。
-      if (isAccessDeniedError(e)) await reload("checkAccess");
       const message = dispositionError(e);
-      if (change.disposition !== "duplicate") setError(message);
+      // 原选择器仍在时就地报错，重挂后改由当前正文提示。
+      const inline = change.disposition === "duplicate" ? detailSignal.current ?? undefined : undefined;
+      finish({ kind: "failed", message, checkAccess: isAccessDeniedError(e), inline });
       return message;
-    } finally {
-      if (!signal.aborted) setBusy(false);
     }
   };
 
@@ -325,56 +391,33 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draf
   };
 
   const submitComment = async () => {
-    const signal = detailSignal.current;
-    if (!canWrite || !f || !comment.trim() || busy || !signal || signal.aborted || posting.current === signal) return;
-    posting.current = signal;
-    setBusy(true);
-    const pending = { text: comment, sending: true };
-    setDraft({ ...currentDraft, projectId: f.project_id, comment: pending });
-    // 临时鉴权失败可能卸载正文，回包只结算原草稿，不能覆盖新记录或同文的新输入。
-    const settle = (saved: boolean) => setDraft(previous => previous?.comment === pending
-      ? { ...previous, comment: saved ? undefined : { text: comment, sending: false } }
-      : previous);
-    setError(null);
-    clear();
+    if (!comment.trim()) return;
+    const finish = beginWrite("comment");
+    if (!finish) return;
+    commentRef.current?.focus({ preventScroll: true });
     try {
-      const r = await api.addFindingComment(findingId, comment.trim(), true);
-      settle(true);
-      if (signal.aborted) return;
-      if (r.hub?.hub_queued) {
-        flash("评论已发布，已唤醒 Hub");
-      } else if (isConfirmed && r.hub?.reason === "hub_paused") {
-        flash("评论已发布；画布已暂停，Hub 未启动");
-      } else if (isConfirmed) {
-        flash(`评论已发布；Hub 未入队（${r.hub?.reason ?? "unknown"}）`);
-      } else {
-        flash("评论已发布");
-      }
-      await reload();
+      const { hub } = await api.addFindingComment(findingId, comment.trim(), true);
+      let message = "评论已发布";
+      if (hub?.hub_queued) message += "，已唤醒 Hub";
+      else if (isConfirmed && hub?.reason === "hub_paused") message += "；画布已暂停，Hub 未启动";
+      else if (isConfirmed) message += `；Hub 未入队（${hub?.reason ?? "unknown"}）`;
+      finish({ kind: "posted", message });
     } catch (e) {
-      settle(false);
-      if (signal.aborted) return;
-      const denied = isAccessDeniedError(e);
-      if (denied) await reload("checkAccess");
-      if (!signal.aborted) setError(denied ? "当前无权发表评论" : "未能确认评论提交结果，请刷新后核对");
-    } finally {
-      if (posting.current === signal) posting.current = null;
-      if (!signal.aborted) setBusy(false);
+      finish({ kind: "failed", message: commentError(e), checkAccess: isAccessDeniedError(e) });
     }
   };
 
   const submitLink = async () => {
-    if (!linkUrl.trim()) return;
+    if (!link.url.trim()) return;
     setBusy(true);
     try {
       await api.addFindingLink(findingId, {
-        url: linkUrl.trim(),
-        title: linkTitle.trim() || undefined,
-        link_type: linkType,
+        url: link.url.trim(),
+        title: link.title.trim() || undefined,
+        link_type: link.type,
       });
-      setLinkUrl("");
-      setLinkTitle("");
-      setShowLinkForm(false);
+      setDraft(previous => previous?.link === link ? { ...previous, link: undefined } : previous);
+      if (detailSignal.current?.aborted) return;
       flash("链接已关联");
       await reload();
     } catch (e) {
@@ -474,7 +517,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draf
           )}
           {readFailure && (
             <div role="alert" className="mt-3 flex flex-wrap items-center gap-2 text-sm">
-              {readFailure === "saved" ? "处置已保存，详情刷新失败" : "暂时无法读取详情"}
+              {savedPrefix(readFailure) ? `${savedPrefix(readFailure)}详情刷新失败` : "暂时无法读取详情"}
               <button type="button" className="underline" onClick={() => {
                 titleRef.current?.focus({ preventScroll: true });
                 void reload(readFailure);
@@ -482,7 +525,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draf
             </div>
           )}
           {error && (
-            <div className="mt-3 break-words rounded-xl bg-red-950/30 px-4 py-2.5 text-sm text-red-300 ring-1 ring-red-400/20">
+            <div role="alert" className="mt-3 break-words rounded-xl bg-red-950/30 px-4 py-2.5 text-sm text-red-300 ring-1 ring-red-400/20">
               {error}
             </div>
           )}
@@ -729,12 +772,12 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draf
                         写评论
                       </div>
                       <textarea
+                        ref={commentRef}
                         aria-label="写评论"
-                        aria-busy={currentDraft?.comment?.sending}
-                        readOnly={currentDraft?.comment?.sending}
+                        aria-busy={currentDraft?.write?.kind === "comment"}
+                        readOnly={currentDraft?.write?.kind === "comment" && !result}
                         value={comment}
-                        onChange={event => setDraft({ ...currentDraft, projectId: f.project_id,
-                          comment: { text: event.target.value, sending: false } })}
+                        onChange={event => updateDraft({ comment: event.target.value })}
                         placeholder="讨论处置、复现、修复方案… 支持 Markdown"
                         rows={4}
                         className="w-full resize-y bg-transparent px-3 py-3 text-[13px] leading-6 text-zinc-200 outline-none placeholder:text-zinc-600"
@@ -827,8 +870,8 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draf
               <aside className="min-w-0 px-5 py-5 sm:px-6 lg:px-4">
                 <SidebarField label="状态">
                   {canWrite ? <FindingDispositionEditor key={f.id} finding={f} busy={busy}
-                    note={note} onNoteChange={value => setDraft({ ...currentDraft, projectId: f.project_id, note: value })}
-                    picker={currentDraft?.picker} onPickerChange={picker => setDraft({ ...currentDraft, projectId: f.project_id, picker })}
+                    note={note} onNoteChange={note => updateDraft({ note })}
+                    picker={currentDraft?.picker} onPickerChange={picker => updateDraft({ picker })}
                     onChange={setDisposition} onReadDenied={onReadDenied} />
                     : <StatusBadge status={f.disposition ?? "open"} />}
                   {/* #1264：只有 confirmed_vuln 才是「人工确认」，其余处置只是最近一次人工处置；
@@ -853,12 +896,13 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draf
 
                 <SidebarField label="技术验证">
                   <StatusBadge status={f.verify_status} label={FINDING_VERIFY_LABELS[f.verify_status]} />
-                  <FindingVerificationClose key={findingId} findingId={findingId} control={detail.verification_control} onChanged={reload} />
+                  {canWrite && <FindingVerificationClose findingId={findingId} control={detail.verification_control} onChanged={reload}
+                    draft={currentDraft?.verification} onDraftChange={updateVerification} />}
                   {f.verify_status !== "confirmed" && f.verify_status !== "needs_human" && f.verify_status !== "refuted" && f.verify_status !== "inconclusive" && (
                     <div className="mt-3 space-y-2">
                       <textarea
                         value={verifyReason}
-                        onChange={(e) => setVerifyReason(e.target.value)}
+                        onChange={(e) => updateDraft({ verifyReason: e.target.value })}
                         placeholder="强制验证 / 人工收口原因（可选）"
                         rows={2}
                         maxLength={2000}
@@ -1012,10 +1056,10 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draf
                         </button>
                       </div>
                     ))}
-                    {!showLinkForm ? (
+                    {!link.open ? (
                       <button
                         type="button"
-                        onClick={() => setShowLinkForm(true)}
+                        onClick={() => updateDraft({ link: { ...link, open: true } })}
                         className="text-[12px] text-zinc-500 hover:text-zinc-300"
                       >
                         + 添加链接
@@ -1023,20 +1067,20 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draf
                     ) : (
                       <div className="theme-input-surface space-y-1.5 rounded-lg border p-2">
                         <input
-                          value={linkUrl}
-                          onChange={(e) => setLinkUrl(e.target.value)}
+                          value={link.url}
+                          onChange={e => updateDraft({ link: { ...link, url: e.target.value } })}
                           placeholder="https://…"
                           className="theme-input-surface w-full rounded-md border px-2 py-1.5 font-mono text-[11px] outline-none focus:border-acc-500"
                         />
                         <input
-                          value={linkTitle}
-                          onChange={(e) => setLinkTitle(e.target.value)}
+                          value={link.title}
+                          onChange={e => updateDraft({ link: { ...link, title: e.target.value } })}
                           placeholder="标题（可选）"
                           className="theme-input-surface w-full rounded-md border px-2 py-1.5 text-[11px] outline-none focus:border-acc-500"
                         />
                         <SearchableSelect
-                          value={linkType}
-                          onChange={(next) => setLinkType(next as FindingLink["link_type"])}
+                          value={link.type}
+                          onChange={type => updateDraft({ link: { ...link, type } })}
                           options={LINK_TYPES}
                           placeholder="选择链接类型…"
                           ariaLabel="链接类型"
@@ -1046,7 +1090,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draf
                         <div className="flex gap-1.5">
                           <button
                             type="button"
-                            disabled={busy || !linkUrl.trim()}
+                            disabled={busy || !link.url.trim()}
                             onClick={submitLink}
                             className="rounded-md bg-acc-500 px-2.5 py-1 text-[11px] font-medium text-ink-950 disabled:opacity-40"
                           >
@@ -1054,7 +1098,7 @@ function FindingDetailContent({ findingId, onClose, onReadDenied, canWrite, draf
                           </button>
                           <button
                             type="button"
-                            onClick={() => setShowLinkForm(false)}
+                            onClick={() => updateDraft({ link: { ...link, open: false } })}
                             className="rounded-md px-2.5 py-1 text-[11px] text-zinc-500 hover:text-zinc-300"
                           >
                             取消
