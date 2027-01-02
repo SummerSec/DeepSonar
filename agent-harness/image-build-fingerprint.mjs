@@ -183,7 +183,6 @@ export const PRESETS = {
       "deploy/openharmony-init.sh",
       "deploy/openharmony-build.sh",
       "deploy/openharmony-audit-env.sh",
-      "deploy/openharmony-audit-scan.sh",
       "agent-harness/runtime-manuals",
       "agent-harness/materialize-runtime-manuals.mjs",
     ],

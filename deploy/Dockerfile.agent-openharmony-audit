@@ -29,21 +29,19 @@ COPY deploy/openharmony-env.sh /tmp/openharmony-env.sh
 COPY deploy/openharmony-init.sh /tmp/openharmony-init.sh
 COPY deploy/openharmony-build.sh /tmp/openharmony-build.sh
 COPY deploy/openharmony-audit-env.sh /tmp/openharmony-audit-env.sh
-COPY deploy/openharmony-audit-scan.sh /tmp/openharmony-audit-scan.sh
 RUN install -m 0755 /tmp/openharmony-env.sh /opt/deepsonar/bin/openharmony-env.sh \
   && install -m 0755 /tmp/openharmony-init.sh /opt/deepsonar/bin/openharmony-init.sh \
   && install -m 0755 /tmp/openharmony-build.sh /opt/deepsonar/bin/openharmony-build.sh \
   && install -m 0755 /tmp/openharmony-audit-env.sh /opt/deepsonar/bin/openharmony-audit-env.sh \
-  && install -m 0755 /tmp/openharmony-audit-scan.sh /opt/deepsonar/bin/openharmony-audit-scan.sh \
   && rm -f /tmp/openharmony-env.sh /tmp/openharmony-init.sh /tmp/openharmony-build.sh \
-    /tmp/openharmony-audit-env.sh /tmp/openharmony-audit-scan.sh \
+    /tmp/openharmony-audit-env.sh \
   && if ! getent group deepsonar >/dev/null; then groupadd --gid 1001 deepsonar; fi \
   && if ! id deepsonar >/dev/null 2>&1; then useradd --uid 1001 --gid deepsonar --create-home --shell /bin/bash deepsonar; fi \
   && chown -R deepsonar:deepsonar /opt/deepsonar /workspace
 
 RUN /opt/deepsonar/bin/openharmony-env.sh --check \
   && /opt/deepsonar/bin/openharmony-audit-env.sh --check \
-  && node -e 'const fs=require("node:fs"); const m={"contract":"deepsonar.runtime.contract/v1","toolset":"openharmony-audit","imageKey":"deepsonar-openharmony-audit","tools":["git","git-lfs","repo","python3","build-essential","ccache","cmake","ninja","clang","clang-tidy","scan-build","llvm-symbolizer","compiler-rt","gdb","objdump","addr2line","sparse","cppcheck","bear","libasan","libubsan","node","pi"],"focus":["oob","uaf","integer-overflow","privilege-escalation","memory-safety"],"source":{"manifest":"https://gitcode.com/openharmony/manifest.git","branch":"master"},"entrypoints":{"check":"/opt/deepsonar/bin/openharmony-audit-env.sh","init":"/opt/deepsonar/bin/openharmony-init.sh","build":"/opt/deepsonar/bin/openharmony-build.sh","scan":"/opt/deepsonar/bin/openharmony-audit-scan.sh"}}; fs.writeFileSync("/opt/deepsonar/tool-manifest.json", JSON.stringify(m,null,2)+"\n")'
+  && node -e 'const fs=require("node:fs"); const m={"contract":"deepsonar.runtime.contract/v1","toolset":"openharmony-audit","imageKey":"deepsonar-openharmony-audit","tools":["git","git-lfs","repo","python3","build-essential","ccache","cmake","ninja","clang","clang-tidy","scan-build","llvm-symbolizer","compiler-rt","gdb","objdump","addr2line","sparse","cppcheck","bear","libasan","libubsan","node","pi"],"focus":["oob","uaf","integer-overflow","privilege-escalation","memory-safety"],"source":{"manifest":"https://gitcode.com/openharmony/manifest.git","branch":"master"},"entrypoints":{"check":"/opt/deepsonar/bin/openharmony-audit-env.sh","init":"/opt/deepsonar/bin/openharmony-init.sh","build":"/opt/deepsonar/bin/openharmony-build.sh"}}; fs.writeFileSync("/opt/deepsonar/tool-manifest.json", JSON.stringify(m,null,2)+"\n")'
 
 COPY agent-harness/runtime-manuals /opt/deepsonar/runtime-manuals
 COPY agent-harness/materialize-runtime-manuals.mjs /opt/deepsonar/materialize-runtime-manuals.mjs

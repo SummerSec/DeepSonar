@@ -74,7 +74,6 @@ const openHarmonyHdcSmoke = readFileSync(new URL("./test-openharmony-hdc.mjs", i
 const openHarmonyInit = readFileSync(new URL("../deploy/openharmony-init.sh", import.meta.url), "utf8");
 const openHarmonyBuild = readFileSync(new URL("../deploy/openharmony-build.sh", import.meta.url), "utf8");
 const openHarmonyAuditEnv = readFileSync(new URL("../deploy/openharmony-audit-env.sh", import.meta.url), "utf8");
-const openHarmonyAuditScan = readFileSync(new URL("../deploy/openharmony-audit-scan.sh", import.meta.url), "utf8");
 const openHarmonyFuzzEnv = readFileSync(new URL("../deploy/openharmony-fuzz-env.sh", import.meta.url), "utf8");
 const openHarmonyFuzzBuild = readFileSync(new URL("../deploy/openharmony-fuzz-build.sh", import.meta.url), "utf8");
 const openHarmonyFuzzRuntime = readFileSync(new URL("./test-openharmony-fuzz-runtime.mjs", import.meta.url), "utf8");
@@ -954,7 +953,6 @@ for (const [file, content] of [
   ["openharmony-init.sh", openHarmonyInit],
   ["openharmony-build.sh", openHarmonyBuild],
   ["openharmony-audit-env.sh", openHarmonyAuditEnv],
-  ["openharmony-audit-scan.sh", openHarmonyAuditScan],
   ["openharmony-fuzz-env.sh", openHarmonyFuzzEnv],
   ["openharmony-fuzz-build.sh", openHarmonyFuzzBuild],
   ["mobile-env.sh", mobileEnv],
@@ -1057,6 +1055,8 @@ expect(openHarmonyFuzzDockerfile.includes("ARG TARGETARCH") && openHarmonyFuzzDo
 expect(openHarmonyWorkflow.includes("ubuntu-24.04-arm") && openHarmonyWorkflow.includes("matrix.check_args") && !openHarmonyWorkflow.includes("check_args: --check --static"), "OpenHarmony Fuzz CI must dynamically check both native architectures");
 expect(openHarmonyDockerfile.includes("openharmony-env.sh --check --hdc"), "OpenHarmony Test 必须在构建时执行含 hdc version 的环境 smoke check");
 expect(openHarmonyAuditDockerfile.includes("openharmony-audit-env.sh --check"), "OpenHarmony Audit 必须在构建时执行环境 smoke check");
+expect(!existsSync(new URL("../deploy/openharmony-audit-scan.sh", import.meta.url)), "OpenHarmony Audit 不得提供平台固定扫描入口");
+expect(!openHarmonyAuditDockerfile.includes("openharmony-audit-scan.sh") && !openHarmonyAuditEnv.includes("openharmony-audit-scan.sh"), "OpenHarmony Audit 不得安装固定扫描脚本");
 expect(openHarmonyFuzzDockerfile.includes("openharmony-fuzz-env.sh --check"), "OpenHarmony Fuzz 必须在构建时执行环境 smoke check");
 const decisionScanners = ["semgrep", "gitleaks", "shellcheck"];
 const officialRuntimeSources = [
@@ -1093,7 +1093,7 @@ expect(chromeAuditEnv.includes("for command_name in semgrep gitleaks shellcheck"
 expect(!chromeAuditEnv.includes("semgrep --version") && !chromeAuditEnv.includes("semgrep --config"), "Chrome Audit env check must not run semgrep");
 expect(openHarmonyInit.includes("[[ \"$manifest\" == https://* ]]"), "OpenHarmony manifest 必须限制为 HTTPS");
 expect(!openHarmonyInit.includes("eval ") && !openHarmonyBuild.includes("eval "), "OpenHarmony 入口不得使用 eval");
-expect(!openHarmonyAuditScan.includes("eval ") && !openHarmonyFuzzBuild.includes("eval "), "OpenHarmony audit/fuzz 入口不得使用 eval");
+expect(!openHarmonyAuditEnv.includes("eval ") && !openHarmonyFuzzBuild.includes("eval "), "OpenHarmony audit/fuzz 入口不得使用 eval");
 expect(openHarmonyBuild.includes('exec ./build.sh --product-name "$product_name" "${build_args[@]}"'), "OpenHarmony 构建参数必须严格传递");
 expect(prepareScript.includes("deepsonar-openharmony-test"), "prepare 脚本必须接入 OpenHarmony Test 镜像");
 expect(prepareScript.includes("deepsonar-openharmony-audit"), "prepare 脚本必须接入 OpenHarmony Audit 镜像");

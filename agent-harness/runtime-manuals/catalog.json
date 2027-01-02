@@ -21817,7 +21817,6 @@
         "agent-harness/openharmony-audit-runtime.json",
         "deploy/Dockerfile.agent-openharmony-audit",
         "deploy/openharmony-audit-env.sh",
-        "deploy/openharmony-audit-scan.sh",
         "deploy/openharmony-init.sh",
         "deploy/openharmony-build.sh"
       ],
@@ -24905,53 +24904,6 @@
         },
         {
           "image_key": "deepsonar-openharmony-audit",
-          "id": "openharmony-source-audit",
-          "kind": "capability",
-          "agent_visible": true,
-          "implementation_only": false,
-          "version": "image toolchain snapshot",
-          "version_source": "deploy/Dockerfile.agent-openharmony-audit#inline manifest",
-          "commands": [
-            "openharmony-audit-scan.sh"
-          ],
-          "usage_scenario": "Run the declared tidy, cppcheck, sparse, or combined source audit modes.",
-          "selection_basis": "Select a mode based on available compile context and the claim being tested; keep independent tool results separate.",
-          "prerequisites": [
-            "Source tree",
-            "Optional compile_commands.json/build directory for compiler-aware modes",
-            "Writable /workspace/oh-audit-out"
-          ],
-          "minimal_invocation": "openharmony-audit-scan.sh --source-dir /workspace/oh --mode all --jobs 4",
-          "common_parameters": [
-            "--source-dir",
-            "--path",
-            "--build-dir",
-            "--mode",
-            "--jobs"
-          ],
-          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
-          "failure_handling": {
-            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
-            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
-            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
-            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
-            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
-          },
-          "composition_flow": "source/build context -> selected static tools -> per-tool logs in /workspace/oh-audit-out -> normalized evidence.",
-          "evidence_retention": [
-            "Exact command and arguments",
-            "image key and digest",
-            "tool version",
-            "stdout/stderr",
-            "exit code",
-            "input and output hashes"
-          ],
-          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
-          "verification_status": "source_declared_unexecuted",
-          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
-        },
-        {
-          "image_key": "deepsonar-openharmony-audit",
           "id": "openharmony-audit-env.sh",
           "kind": "wrapper",
           "agent_visible": true,
@@ -24991,56 +24943,10 @@
           "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_reviewed_unexecuted",
           "verification_note": "Wrapper source was reviewed; no Docker image was built or executed by this catalog generation."
-        },
-        {
-          "image_key": "deepsonar-openharmony-audit",
-          "id": "openharmony-audit-scan.sh",
-          "kind": "wrapper",
-          "agent_visible": true,
-          "implementation_only": false,
-          "version": "image wrapper",
-          "version_source": "deploy/openharmony-audit-scan.sh",
-          "commands": [
-            "/opt/deepsonar/bin/openharmony-audit-scan.sh"
-          ],
-          "usage_scenario": "Run bounded OpenHarmony static audit modes and write separate logs.",
-          "selection_basis": "Use the wrapper to keep output paths and mode selection explicit.",
-          "prerequisites": [
-            "The corresponding runtime image",
-            "A job workspace and explicit input/output paths"
-          ],
-          "minimal_invocation": "/opt/deepsonar/bin/openharmony-audit-scan.sh --source-dir /workspace/oh --mode tidy --jobs 4",
-          "common_parameters": [
-            "--path",
-            "--source-dir",
-            "--build-dir",
-            "--mode",
-            "--jobs"
-          ],
-          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
-          "failure_handling": {
-            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
-            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
-            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
-            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
-            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
-          },
-          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
-          "evidence_retention": [
-            "Exact command and arguments",
-            "image key and digest",
-            "tool version",
-            "stdout/stderr",
-            "exit code",
-            "input and output hashes"
-          ],
-          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
-          "verification_status": "source_reviewed_unexecuted",
-          "verification_note": "Wrapper source was reviewed; no Docker image was built or executed by this catalog generation."
         }
       ],
-      "entry_count": 82,
-      "agent_visible_entry_count": 39,
+      "entry_count": 80,
+      "agent_visible_entry_count": 37,
       "implementation_only_entry_count": 43
     },
     {
@@ -34771,8 +34677,8 @@
   ],
   "totals": {
     "image_count": 12,
-    "entry_count": 891,
-    "agent_visible_entry_count": 371,
+    "entry_count": 889,
+    "agent_visible_entry_count": 369,
     "implementation_only_entry_count": 520
   }
 }
