@@ -798,6 +798,12 @@ test("真实 git 提交下 AGENTS.md/ADR/specs 走文档快车道，docs/DEPRECA
   }
 });
 
+function readWorkflowPushPaths(workflow) {
+  const pushSection = workflow.match(/^  push:\n([\s\S]*?)(?=^  \S|(?![\s\S]))/mu)?.[1] ?? "";
+  const pathsBlock = pushSection.match(/^    paths:\n((?:      - .*\n?)*)/mu)?.[1] ?? "";
+  return [...pathsBlock.matchAll(/^      - ["']?([^"'\n]+)["']?$/gmu)].map((match) => match[1].trim());
+}
+
 test("#2094 Chrome runtime matrix scopes single/multi-image PRs and fails closed on shared or unknown inputs", () => {
   const allToolsets = CHROME_RUNTIME_TARGETS.map((target) => target.toolset);
   const prTiered = { eventName: "pull_request", base: "a".repeat(40), head: "b".repeat(40), draft: false, ciPrMode: "tiered", suitePaths: SUITE_PATHS };
@@ -807,6 +813,7 @@ test("#2094 Chrome runtime matrix scopes single/multi-image PRs and fails closed
     ["deploy/chrome-audit-env.sh", ["chrome-audit"]],
     ["agent-harness/chrome-audit-runtime.json", ["chrome-audit"]],
     ["deploy/Dockerfile.agent-chrome-test", ["chrome-test"]],
+    ["deploy/chrome-headless.sh", ["chrome-test"]],
     ["agent-harness/chrome-test-smoke.mjs", ["chrome-test"]],
     ["deploy/chrome-fuzz-toolchain-preflight.sh", ["chrome-fuzz"]],
     ["deploy/Dockerfile.agent-chrome-fuzz", ["chrome-fuzz"]],
@@ -818,16 +825,55 @@ test("#2094 Chrome runtime matrix scopes single/multi-image PRs and fails closed
     assert.ok(plan.reasons.includes("chrome_matrix_scoped"), path);
   }
 
+  // Executable regular file mode 100755 must still scope non-doc Chrome scripts cleanly.
+  const execScript = planChromeMatrix({
+    status: PLAN_STATUSES.OK,
+    mode: RUN_MODES.READY_FULL,
+    tiered: true,
+    eventName: "pull_request",
+    records: [{ status: "M", oldMode: "100755", newMode: "100755", paths: ["deploy/chrome-fuzz-toolchain-preflight.sh"] }],
+    paths: ["deploy/chrome-fuzz-toolchain-preflight.sh"],
+  });
+  assert.deepEqual(execScript.include.map((entry) => entry.toolset), ["chrome-fuzz"]);
+  assert.equal(execScript.reason, "chrome_matrix_scoped");
+
   const mixed = buildRunPlan({ ...prTiered, diffBytes: diff(change("deploy/chrome-audit-env.sh"), change("deploy/chrome-fuzz-env.sh")) });
   assert.deepEqual(mixed.chromeMatrix.map((entry) => entry.toolset), ["chrome-audit", "chrome-fuzz"]);
   const summary = explainRunPlan(mixed);
   assert.match(summary, /\| Chrome 矩阵 \| `chrome-audit`、`chrome-fuzz` \|/u);
   assert.match(summary, /\*\*Chrome 矩阵跳过\*\*：`chrome-test`、`chrome-asan`/u);
 
+  // Mixed diff: single target + shared/unknown must fail closed to all 4 targets.
+  const mixedWithShared = buildRunPlan({
+    ...prTiered,
+    diffBytes: diff(change("deploy/chrome-fuzz-env.sh"), change("deploy/chrome-runtime-sources.json")),
+  });
+  assert.deepEqual(mixedWithShared.chromeMatrix.map((entry) => entry.toolset), allToolsets);
+  assert.ok(mixedWithShared.reasons.includes("chrome_matrix_shared_or_unknown_fail_closed"));
+
+  // Mixed diff: single target + docs/non-image code still scopes to the single target.
+  const mixedWithNonImage = buildRunPlan({
+    ...prTiered,
+    diffBytes: diff(
+      change("deploy/chrome-fuzz-toolchain-preflight.sh"),
+      change("docs/README.md"),
+      change("apps/web/src/App.tsx"),
+    ),
+  });
+  assert.deepEqual(mixedWithNonImage.chromeMatrix.map((entry) => entry.toolset), ["chrome-fuzz"]);
+  assert.ok(mixedWithNonImage.reasons.includes("chrome_matrix_scoped"));
+
+  // Non-image code only triggers chrome_matrix_no_specific_target_fail_closed.
+  const nonImageOnly = buildRunPlan({ ...prTiered, diffBytes: diff(change("apps/web/src/App.tsx")) });
+  assert.deepEqual(nonImageOnly.chromeMatrix.map((entry) => entry.toolset), allToolsets);
+  assert.ok(nonImageOnly.reasons.includes("chrome_matrix_no_specific_target_fail_closed"));
+
   for (const path of [
-    "deploy/chrome-headless.sh",
     "deploy/chrome-runtime-sources.json",
     "agent-harness/test-chrome-runtime.mjs",
+    "agent-harness/ci-run-plan.mjs",
+    "agent-harness/classify-ci-changes.mjs",
+    "agent-harness/path-match.mjs",
     ".github/workflows/chrome-runtime.yml",
     ".dockerignore",
     "agent-harness/image-build-fingerprint.mjs",
@@ -838,7 +884,7 @@ test("#2094 Chrome runtime matrix scopes single/multi-image PRs and fails closed
     assert.deepEqual(plan.chromeMatrix.map((entry) => entry.toolset), allToolsets, `must fail closed for ${path}`);
   }
 
-  // Unsafe statuses (delete/rename/copy) and non-regular file modes must fail closed.
+  // Unsafe statuses (delete/rename/copy), empty records, missing modes, and non-regular modes must fail closed.
   for (const record of [
     ["D", "deploy/chrome-fuzz-env.sh"],
     ["R100", "deploy/chrome-fuzz-env.sh", "deploy/chrome-fuzz-env-v2.sh"],
@@ -848,16 +894,34 @@ test("#2094 Chrome runtime matrix scopes single/multi-image PRs and fails closed
     assert.deepEqual(plan.chromeMatrix.map((entry) => entry.toolset), allToolsets, `must fail closed for ${record.join(" ")}`);
     assert.ok(plan.reasons.includes("chrome_matrix_unsafe_change_status"), record.join(" "));
   }
-  for (const badMode of ["120000", "160000"]) {
+  const emptyRecords = planChromeMatrix({
+    status: PLAN_STATUSES.OK,
+    mode: RUN_MODES.READY_FULL,
+    tiered: true,
+    eventName: "pull_request",
+    records: [],
+    paths: ["deploy/chrome-fuzz-env.sh"],
+  });
+  assert.deepEqual(emptyRecords.include.map((entry) => entry.toolset), allToolsets);
+  assert.equal(emptyRecords.reason, "chrome_matrix_unsafe_file_mode");
+
+  for (const badRecord of [
+    { status: "M", oldMode: undefined, newMode: "100644", paths: ["deploy/chrome-fuzz-env.sh"] },
+    { status: "M", oldMode: "100644", newMode: undefined, paths: ["deploy/chrome-fuzz-env.sh"] },
+    { status: "A", oldMode: "100644", newMode: "100644", paths: ["deploy/chrome-fuzz-env.sh"] },
+    { status: "M", oldMode: "100644", newMode: "100755", paths: ["docs/README.md"] },
+    { status: "M", oldMode: "100644", newMode: "120000", paths: ["deploy/chrome-fuzz-env.sh"] },
+    { status: "M", oldMode: "100644", newMode: "160000", paths: ["deploy/chrome-fuzz-env.sh"] },
+  ]) {
     const plan = planChromeMatrix({
       status: PLAN_STATUSES.OK,
       mode: RUN_MODES.READY_FULL,
       tiered: true,
       eventName: "pull_request",
-      records: [{ status: "M", oldMode: "100644", newMode: badMode, paths: ["deploy/chrome-fuzz-env.sh"] }],
-      paths: ["deploy/chrome-fuzz-env.sh"],
+      records: [badRecord],
+      paths: badRecord.paths,
     });
-    assert.deepEqual(plan.include.map((entry) => entry.toolset), allToolsets, badMode);
+    assert.deepEqual(plan.include.map((entry) => entry.toolset), allToolsets, JSON.stringify(badRecord));
     assert.equal(plan.reason, "chrome_matrix_unsafe_file_mode");
   }
 
@@ -890,19 +954,104 @@ test("#2094 Chrome runtime matrix scopes single/multi-image PRs and fails closed
   const workflow = readFileSync(join(ROOT, ".github/workflows/chrome-runtime.yml"), "utf8");
   assert.match(workflow, /chrome_matrix:\s*\$\{\{\s*steps\.plan\.outputs\.chrome_matrix\s*\}\}/u);
   assert.match(workflow, /matrix:\s*\$\{\{\s*fromJson\(needs\.plan\.outputs\.chrome_matrix\)\s*\}\}/u);
-  const triggerPaths = readWorkflowPullRequestPaths(workflow);
-  for (const required of [
-    "agent-harness/ci-run-plan.mjs",
-    "agent-harness/classify-ci-changes.mjs",
-    "agent-harness/path-match.mjs",
-  ]) {
-    assert.ok(triggerPaths.includes(required), `chrome-runtime.yml pull_request.paths missing ${required}`);
+  const prPaths = readWorkflowPullRequestPaths(workflow);
+  const pushPaths = readWorkflowPushPaths(workflow);
+  assert.ok(pushPaths.length > 0, "chrome-runtime.yml push.paths must be non-empty");
+  for (const [label, triggerPaths] of [["pull_request.paths", prPaths], ["push.paths", pushPaths]]) {
+    for (const required of [
+      "agent-harness/ci-run-plan.mjs",
+      "agent-harness/classify-ci-changes.mjs",
+      "agent-harness/path-match.mjs",
+    ]) {
+      assert.ok(triggerPaths.includes(required), `chrome-runtime.yml ${label} missing ${required}`);
+    }
+    for (const target of CHROME_RUNTIME_TARGETS) {
+      for (const pattern of target.patterns) {
+        const sample = pattern.replace(/\*\.mjs$/u, "sample.mjs").replace(/\*$/u, "sample.sh");
+        assert.ok(
+          triggerPaths.some((p) => matchesPathPattern(p, sample)),
+          `chrome-runtime.yml ${label} must cover ${target.toolset} pattern ${pattern} (sample ${sample})`,
+        );
+      }
+    }
   }
-  for (const target of CHROME_RUNTIME_TARGETS) {
-    assert.ok(
-      triggerPaths.some((p) => matchesPathPattern(p, target.dockerfile))
-      && triggerPaths.some((p) => matchesPathPattern(p, target.config)),
-      `chrome-runtime.yml pull_request.paths must cover ${target.toolset}`,
-    );
+});
+
+test("#2094 real git CLI run scopes 0o755 deploy/chrome-fuzz-toolchain-preflight.sh and writes parseable GITHUB_OUTPUT", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ds-chrome-matrix-git-"));
+  const git = (...args) => {
+    const run = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout.trim();
+  };
+  try {
+    git("init", "-q");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    mkdirSync(join(dir, "deploy"), { recursive: true });
+    mkdirSync(join(dir, "docs"), { recursive: true });
+    writeFileSync(join(dir, "deploy/chrome-fuzz-toolchain-preflight.sh"), "#!/bin/sh\necho v1\n", { mode: 0o755 });
+    writeFileSync(join(dir, "docs/README.md"), "# docs\n");
+    git("add", ".");
+    git("commit", "-qm", "base");
+    const base = git("rev-parse", "HEAD");
+
+    writeFileSync(join(dir, "deploy/chrome-fuzz-toolchain-preflight.sh"), "#!/bin/sh\necho v2\n", { mode: 0o755 });
+    git("add", "deploy/chrome-fuzz-toolchain-preflight.sh");
+    git("commit", "-qm", "modify executable script");
+    const head = git("rev-parse", "HEAD");
+
+    const outPath = join(dir, "github-output.txt");
+    const res = spawnSync(process.execPath, [
+      join(ROOT, "agent-harness/ci-run-plan.mjs"),
+      "--event-name", "pull_request",
+      "--base", base,
+      "--head", head,
+      "--draft", "false",
+      "--ci-pr-mode", "tiered",
+      "--root", ROOT,
+    ], { cwd: dir, env: { ...process.env, GITHUB_OUTPUT: outPath }, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+    const outText = readFileSync(outPath, "utf8");
+    const line = outText.split(/\r?\n/u).find((entry) => entry.startsWith("chrome_matrix="));
+    assert.ok(line, outText);
+    const parsed = JSON.parse(line.slice("chrome_matrix=".length));
+    assert.deepEqual(parsed.include.map((entry) => entry.toolset), ["chrome-fuzz"]);
+
+    // draft-fast emits empty matrix
+    const draftOut = join(dir, "draft-output.txt");
+    const draftRes = spawnSync(process.execPath, [
+      join(ROOT, "agent-harness/ci-run-plan.mjs"),
+      "--event-name", "pull_request",
+      "--base", base,
+      "--head", head,
+      "--draft", "true",
+      "--ci-pr-mode", "tiered",
+      "--root", ROOT,
+    ], { cwd: dir, env: { ...process.env, GITHUB_OUTPUT: draftOut }, encoding: "utf8" });
+    assert.equal(draftRes.status, 0, draftRes.stderr);
+    const draftLine = readFileSync(draftOut, "utf8").split(/\r?\n/u).find((entry) => entry.startsWith("chrome_matrix="));
+    assert.deepEqual(JSON.parse(draftLine.slice("chrome_matrix=".length)).include, []);
+
+    // docs-only commit emits empty matrix
+    writeFileSync(join(dir, "docs/README.md"), "# docs v2\n");
+    git("add", "docs/README.md");
+    git("commit", "-qm", "docs");
+    const docsHead = git("rev-parse", "HEAD");
+    const docsOut = join(dir, "docs-output.txt");
+    const docsRes = spawnSync(process.execPath, [
+      join(ROOT, "agent-harness/ci-run-plan.mjs"),
+      "--event-name", "pull_request",
+      "--base", head,
+      "--head", docsHead,
+      "--draft", "false",
+      "--ci-pr-mode", "tiered",
+      "--root", ROOT,
+    ], { cwd: dir, env: { ...process.env, GITHUB_OUTPUT: docsOut }, encoding: "utf8" });
+    assert.equal(docsRes.status, 0, docsRes.stderr);
+    const docsLine = readFileSync(docsOut, "utf8").split(/\r?\n/u).find((entry) => entry.startsWith("chrome_matrix="));
+    assert.deepEqual(JSON.parse(docsLine.slice("chrome_matrix=".length)).include, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -199,7 +199,8 @@ export const CHROME_RUNTIME_TARGETS = Object.freeze([
     patterns: Object.freeze([
       "deploy/Dockerfile.agent-chrome-audit",
       "deploy/chrome-audit-*",
-      "agent-harness/chrome-audit-*",
+      "agent-harness/chrome-audit-runtime.json",
+      "agent-harness/chrome-audit-*.mjs",
     ]),
   }),
   Object.freeze({
@@ -208,8 +209,10 @@ export const CHROME_RUNTIME_TARGETS = Object.freeze([
     config: "agent-harness/chrome-test-runtime.json",
     patterns: Object.freeze([
       "deploy/Dockerfile.agent-chrome-test",
+      "deploy/chrome-headless.sh",
       "deploy/chrome-test-*",
-      "agent-harness/chrome-test-*",
+      "agent-harness/chrome-test-runtime.json",
+      "agent-harness/chrome-test-*.mjs",
     ]),
   }),
   Object.freeze({
@@ -219,7 +222,8 @@ export const CHROME_RUNTIME_TARGETS = Object.freeze([
     patterns: Object.freeze([
       "deploy/Dockerfile.agent-chrome-fuzz",
       "deploy/chrome-fuzz-*",
-      "agent-harness/chrome-fuzz-*",
+      "agent-harness/chrome-fuzz-runtime.json",
+      "agent-harness/chrome-fuzz-*.mjs",
     ]),
   }),
   Object.freeze({
@@ -230,12 +234,11 @@ export const CHROME_RUNTIME_TARGETS = Object.freeze([
       "deploy/Dockerfile.agent-chrome-asan",
       "deploy/chrome-asan.sh",
       "deploy/chrome-asan-*",
-      "agent-harness/chrome-asan-*",
+      "agent-harness/chrome-asan-runtime.json",
+      "agent-harness/chrome-asan-*.mjs",
     ]),
   }),
 ]);
-// Note: deploy/chrome-headless.sh is intentionally excluded from single-target
-// patterns because it is a shared helper and must fail closed to all 4 targets.
 
 const allChromeMatrixEntries = () => CHROME_RUNTIME_TARGETS.map(({ toolset, dockerfile, config }) => ({
   toolset, dockerfile, config,
@@ -270,15 +273,24 @@ export function planChromeMatrix({
   if (paths.length === 0) {
     return { include: allChromeMatrixEntries(), reason: "chrome_matrix_empty_diff_fail_closed" };
   }
+  if (!Array.isArray(records) || records.length === 0) {
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_unsafe_file_mode" };
+  }
   for (const record of records) {
-    const code = String(record?.status ?? "")[0];
-    if (code !== "A" && code !== "M") {
+    const statusText = String(record?.status ?? "");
+    if ((statusText !== "A" && statusText !== "M")
+      || !Array.isArray(record?.paths)
+      || record.paths.length !== 1) {
       return { include: allChromeMatrixEntries(), reason: "chrome_matrix_unsafe_change_status" };
     }
+    const targetPath = record.paths[0];
+    const isRegularMode = (value) => (isDocsOnlyPath(targetPath)
+      ? value === "100644"
+      : (value === "100644" || value === "100755"));
     const oldMode = record?.oldMode;
     const newMode = record?.newMode;
-    if ((oldMode !== undefined && oldMode !== "000000" && oldMode !== "100644")
-      || (newMode !== undefined && newMode !== "100644")) {
+    const oldValid = statusText === "A" ? oldMode === "000000" : isRegularMode(oldMode);
+    if (!oldValid || !isRegularMode(newMode)) {
       return { include: allChromeMatrixEntries(), reason: "chrome_matrix_unsafe_file_mode" };
     }
   }
