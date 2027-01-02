@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import postgres from "postgres";
 import type { SharedAssetLifecycleSession } from "./shared-asset-lifecycle.js";
+import type { SharedAssetSelection } from "./domains/shared-assets/index.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -1268,6 +1269,299 @@ if (!testDatabaseUrl) {
           assert.deepEqual(volumes, inventory.slice(2));
           assert.equal(await countConflicts(), before + cycle * 2);
           assert.equal(remove.mock.callCount(), 2);
+        }
+      });
+
+      await t.test("#2121 real PostgreSQL: single runWithCopyMarkers retry preserves copy marker, settles shared_asset_deliver, and persists host-disk warning/error diagnostics", async () => {
+        const { createHash } = await import("node:crypto");
+        const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
+        const os = await import("node:os");
+        const path = await import("node:path");
+        const {
+          DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+          DockerCommandTimeoutError,
+          DockerSharedAssetsVolumeManager,
+        } = await import("@deepsonar/runtime-sandbox");
+        const { runWithCopyMarkers } = await import("./copy-progress-wiring.js");
+        const { noteCopyMarker } = await import("./copy-progress-marker.js");
+        const { decorateCopyTimeoutWithHostDisk } = await import("./shared-assets-copy-diagnostic.js");
+        const { hostDiskPressureStatus, setHostDiskPressureStatusForTests } = await import("./host-disk.js");
+        const { createSqlJobLifecycleApplication } = await import("./domains/job-lifecycle/application.js");
+        const {
+          settleInitialSharedAssetDeliveries,
+          sharedAssetDeliveryEffectId,
+        } = await import("./domains/shared-assets/index.js");
+        const { settleFailedInitialSharedAssetsPreparation } = await import("./shared-asset-request-control.js");
+
+        const tmpDir = await mkdtemp(path.join(os.tmpdir(), "deepsonar-2121-int-"));
+        const sourcePath = path.join(tmpDir, "asset.txt");
+        const payload = Buffer.from("integration shared asset payload", "utf8");
+        await writeFile(sourcePath, payload);
+        const sha256 = createHash("sha256").update(payload).digest("hex");
+
+        const prevDisk = hostDiskPressureStatus();
+        const makeDocker = (failCpAttempts: number[], onSleep?: (ms: number) => Promise<void>) => {
+          const volumes = new Map<string, Record<string, unknown>>();
+          const containers = new Map<string, { id: string; name: string; labels: Record<string, string> }>();
+          let cpCalls = 0;
+          let seq = 0;
+          const sleeps: number[] = [];
+          const executeDocker = async (...args: string[]): Promise<string> => {
+            if (args[0] === "image" && args[1] === "inspect") return "{}";
+            if (args[0] === "volume" && args[1] === "create") {
+              const name = args[args.length - 1]!;
+              const labels: Record<string, string> = {};
+              for (let i = 0; i < args.length - 1; i += 1) {
+                if (args[i] === "--label") {
+                  const [k, v] = args[i + 1]!.split("=");
+                  labels[k!] = v ?? "";
+                }
+              }
+              volumes.set(name, { Name: name, Driver: "local", Scope: "local", Labels: labels });
+              return `${name}\n`;
+            }
+            if (args[0] === "volume" && args[1] === "inspect") {
+              const name = args[2]!;
+              const vol = volumes.get(name);
+              if (!vol) throw new Error(`Error: No such volume: ${name}`);
+              return args.includes("--format") ? JSON.stringify(vol) : JSON.stringify([vol]);
+            }
+            if (args[0] === "volume" && args[1] === "rm") {
+              volumes.delete(args[args.length - 1]!);
+              return "\n";
+            }
+            if (args[0] === "create") {
+              seq += 1;
+              const name = args[args.indexOf("--name") + 1]!;
+              const labels: Record<string, string> = {};
+              for (let i = 0; i < args.length - 1; i += 1) {
+                if (args[i] === "--label") {
+                  const [k, v] = args[i + 1]!.split("=");
+                  labels[k!] = v ?? "";
+                }
+              }
+              const id = createHash("sha256").update(`${name}-${seq}`).digest("hex");
+              containers.set(name, { id, name, labels });
+              return `${id}\n`;
+            }
+            if (args[0] === "ps") return [...containers.values()].map((c) => c.id).join("\n");
+            if ((args[0] === "container" && args[1] === "inspect") || args[0] === "inspect") {
+              const target = args[0] === "container" ? args[2]! : args[1]!;
+              const hit = [...containers.values()].find((c) => c.id === target || c.name === target);
+              if (!hit) throw new Error(`No such container: ${target}`);
+              const obj = {
+                Id: hit.id,
+                Name: `/${hit.name}`,
+                Config: { Labels: hit.labels },
+                HostConfig: { ReadonlyRootfs: true, NetworkMode: "none" },
+                State: { Running: false },
+                Mounts: [],
+              };
+              return args.includes("--format") ? JSON.stringify(obj) : JSON.stringify([obj]);
+            }
+            if (args[0] === "rm") {
+              const target = args[args.length - 1]!;
+              for (const [k, v] of containers) {
+                if (k === target || v.id === target) containers.delete(k);
+              }
+              return "\n";
+            }
+            throw new Error(`unexpected docker command: ${args.join(" ")}`);
+          };
+          const executeCopy = async (...args: string[]): Promise<string> => {
+            cpCalls += 1;
+            if (failCpAttempts.includes(cpCalls)) {
+              throw new DockerCommandTimeoutError(args, 300_000);
+            }
+            return "";
+          };
+          const manager = new DockerSharedAssetsVolumeManager(
+            DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+            executeDocker,
+            async (ms) => {
+              sleeps.push(ms);
+              await onSleep?.(ms);
+            },
+            executeCopy,
+          );
+          return { manager, volumes, containers, sleeps, cpCalls: () => cpCalls };
+        };
+
+        const makeSelection = async (label: string): Promise<{
+          asset: SharedAssetSelection;
+          relativePath: string;
+          effectId: string;
+          blobUri: string;
+        }> => {
+          const assetId = randomUUID();
+          const versionId = randomUUID();
+          const key = `asset-${label}`;
+          const relativePath = `project/${label}.txt`;
+          const blobUri = `file://${sourcePath}`;
+          await sql`
+            INSERT INTO shared_asset_blobs (content_sha256, bytes, content_type, blob_uri)
+            VALUES (${sha256}, ${payload.byteLength}, 'text/plain', ${blobUri})
+            ON CONFLICT (content_sha256) DO NOTHING`;
+          await sql`
+            INSERT INTO shared_assets (id, scope_type, project_id, logical_key, origin, created_by)
+            VALUES (${assetId}, 'project', ${projectId}, ${key}, 'human', 'test')`;
+          await sql`
+            INSERT INTO shared_asset_versions (id, asset_id, version, content_sha256, bytes, content_type, origin, created_by)
+            VALUES (${versionId}, ${assetId}, 1, ${sha256}, ${payload.byteLength}, 'text/plain', 'human', 'test')`;
+          const asset: SharedAssetSelection = {
+            asset_id: assetId,
+            version_id: versionId,
+            version: 1,
+            scope: "project",
+            project_id: projectId,
+            finding_id: null,
+            key,
+            sha256,
+            bytes: payload.byteLength,
+            content_type: "text/plain",
+            origin: "human",
+            labels: {},
+            mount_path: `/assets/${relativePath}`,
+            classification: { kinds: ["document"], platforms: [], source: "auto", revision: 1 },
+            classification_revision: 1,
+            initial_delivery: true,
+            delivery_mode: "delivered",
+            selection_reason: "contract_required",
+            selection_basis: ["contract_required"],
+          };
+          return {
+            asset,
+            relativePath,
+            effectId: sharedAssetDeliveryEffectId(versionId),
+            blobUri,
+          };
+        };
+
+        try {
+          // 1) 首次 docker cp 超时 -> 单次 runWithCopyMarkers 内退避重试成功 -> delivered + 0 孤儿
+          const scope1 = await fixture();
+          const item1 = await makeSelection("retry-ok");
+          const gen1 = randomUUID();
+          await sql.begin(async (txRaw) => {
+            const tx = txRaw as unknown as typeof sql;
+            await beginEffect(tx, scope1.newAttempt, {
+              effectId: item1.effectId,
+              kind: "shared_asset_deliver",
+              intent: { volume_generation: gen1, version_id: item1.asset.version_id },
+            });
+          });
+          let markerActiveDuringSleep: unknown = null;
+          const d1 = makeDocker([1], async () => {
+            const [att] = await sql<{ state_json: Record<string, unknown> }[]>`
+              SELECT state_json FROM job_attempts WHERE id = ${scope1.newAttempt}`;
+            markerActiveDuringSleep = att?.state_json?.provision_copy_active_at ?? null;
+          });
+          await runWithCopyMarkers({
+            note: (phase) => noteCopyMarker(sql, { jobId: scope1.jobId, attemptId: scope1.newAttempt, phase }),
+            run: (onProgress) => d1.manager.prepare({
+              ...jobVolumeAllocation(scope1.jobId, scope1.newAttempt, gen1),
+              onDemandEnabled: true,
+              candidateCount: 1,
+              files: [{ sourcePath, relativePath: item1.relativePath, versionId: item1.asset.version_id, sha256, byteLength: payload.byteLength }],
+              catalog: { rev: 1 },
+              onProgress,
+            }),
+          });
+          assert.equal(d1.cpCalls(), 2);
+          assert.deepEqual(d1.sleeps, [1_500]);
+          assert.equal(d1.containers.size, 0);
+          assert.equal(d1.volumes.size, 1);
+          assert.equal(typeof markerActiveDuringSleep, "string", "1.5s 退避期间 provision_copy_active_at 必须保持非空");
+          await settleInitialSharedAssetDeliveries({
+            db: sql, jobId: scope1.jobId, attemptId: scope1.newAttempt, volumeGeneration: gen1, items: [item1], outcome: "delivered",
+          });
+          const [eff1] = await sql<{ status: string; settlement_json: Record<string, unknown> }[]>`
+            SELECT status, settlement_json FROM job_attempt_effects
+            WHERE attempt_id = ${scope1.newAttempt} AND effect_kind = 'shared_asset_deliver'`;
+          assert.equal(eff1?.status, "settled");
+          assert.equal(eff1?.settlement_json?.outcome, "delivered");
+
+          // 2) 连续 2 次 docker cp 超时 + host-disk warning 水位 -> failed + not_delivered + 持久化磁盘诊断
+          const scope2 = await fixture();
+          const item2 = await makeSelection("retry-fail");
+          const gen2 = randomUUID();
+          const vol2 = jobVolumeAllocation(scope2.jobId, scope2.newAttempt, gen2);
+          await sql.begin(async (txRaw) => {
+            const tx = txRaw as unknown as typeof sql;
+            await beginEffect(tx, scope2.newAttempt, {
+              effectId: item2.effectId,
+              kind: "shared_asset_deliver",
+              intent: { volume_generation: gen2, version_id: item2.asset.version_id },
+            });
+          });
+          const d2 = makeDocker([1, 2]);
+          setHostDiskPressureStatusForTests({
+            level: "warning",
+            path: "/var/lib/docker",
+            usedPercent: 87.3,
+            warningPercent: 85,
+            errorPercent: 95,
+            checkedAt: new Date().toISOString(),
+            error: null,
+          });
+          let caught: unknown;
+          try {
+            await runWithCopyMarkers({
+              note: (phase) => noteCopyMarker(sql, { jobId: scope2.jobId, attemptId: scope2.newAttempt, phase }),
+              run: (onProgress) => d2.manager.prepare({
+                ...vol2,
+                onDemandEnabled: true,
+                candidateCount: 1,
+                files: [{ sourcePath, relativePath: item2.relativePath, versionId: item2.asset.version_id, sha256, byteLength: payload.byteLength }],
+                catalog: { rev: 1 },
+                onProgress,
+              }),
+            });
+          } catch (error) {
+            caught = error;
+          }
+          assert.ok(caught instanceof DockerCommandTimeoutError && caught.subcommand === "cp");
+          assert.equal(d2.cpCalls(), 2);
+          assert.deepEqual(d2.sleeps, [1_500]);
+          assert.equal(d2.containers.size, 0);
+          assert.equal(d2.volumes.size, 0);
+
+          await settleFailedInitialSharedAssetsPreparation({
+            db: sql,
+            jobId: scope2.jobId,
+            attemptId: scope2.newAttempt,
+            volumeGeneration: gen2,
+            casPreparation: false,
+            allocationReceipt: vol2.allocationReceipt,
+            items: [item2],
+            copyStarted: true,
+            prepareError: caught,
+            volumeManager: d2.manager,
+          });
+          const formatted = await decorateCopyTimeoutWithHostDisk(
+            (caught as Error).message,
+            caught,
+            { isHostDockerRuntime: false },
+          );
+          assert.match(formatted, /host-disk warning: 87\.3% >= 85%, path=\/var\/lib\/docker/);
+          await createSqlJobLifecycleApplication().failExecution(
+            scope2.jobId,
+            scope2.newAttempt,
+            formatted,
+            { reason: "docker_command_timeout" },
+          );
+          const [job2] = await sql<{ status: string; error: string }[]>`
+            SELECT status, error FROM jobs WHERE id = ${scope2.jobId}`;
+          assert.equal(job2?.status, "failed");
+          assert.match(job2?.error ?? "", /host-disk warning: 87\.3% >= 85%, path=\/var\/lib\/docker/);
+          const [eff2] = await sql<{ status: string; settlement_json: Record<string, unknown> }[]>`
+            SELECT status, settlement_json FROM job_attempt_effects
+            WHERE attempt_id = ${scope2.newAttempt} AND effect_kind = 'shared_asset_deliver'`;
+          assert.equal(eff2?.status, "settled");
+          assert.equal(eff2?.settlement_json?.outcome, "not_delivered");
+        } finally {
+          setHostDiskPressureStatusForTests(prevDisk);
+          await rm(tmpDir, { recursive: true, force: true });
         }
       });
     } catch (error) {

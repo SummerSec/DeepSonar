@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import {
+  DockerCommandTimeoutError,
+  SHARED_ASSETS_COPY_RETRY_BACKOFF_MS,
+  isRetryableCopyTimeoutError,
+} from "@deepsonar/runtime-sandbox";
 import { classifyDispatcherFailure, formatDispatcherFailureMessage, isRetryableProvisionFailure } from "./dispatcher.js";
+import {
+  appendHostDiskPressureToCopyTimeout,
+  containsCopyTimeoutError,
+  decorateCopyTimeoutWithHostDisk,
+} from "./shared-assets-copy-diagnostic.js";
 import { countConsumedProvisionRetries, planAutomaticProvisionRetry } from "./provision-retry-budget.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
 import { classifyProvisionAdoption } from "./provision-adoption.js";
@@ -309,4 +319,124 @@ test("noteWorkerCapacityWake coalesces waits and unbindScheduleWake cancels pend
   } finally {
     unbindScheduleWake();
   }
+});
+
+test("#2121 isRetryableCopyTimeoutError matches only bare docker cp timeouts", () => {
+  const cpTimeout = new DockerCommandTimeoutError(["cp", "/tmp/assets/.", "cid:/assets"], 300_000);
+  const rmTimeout = new DockerCommandTimeoutError(["rm", "-f", "helper"], 60_000);
+  const runTimeout = new DockerCommandTimeoutError(["run", "--rm"], 60_000);
+  const aggregate = new AggregateError([cpTimeout, new Error("volume remove failed")], "cleanup failed");
+
+  assert.ok(SHARED_ASSETS_COPY_RETRY_BACKOFF_MS >= 1_000 && SHARED_ASSETS_COPY_RETRY_BACKOFF_MS <= 2_000);
+  assert.equal(isRetryableCopyTimeoutError(cpTimeout), true);
+  assert.equal(isRetryableCopyTimeoutError(rmTimeout), false);
+  assert.equal(isRetryableCopyTimeoutError(runTimeout), false);
+  assert.equal(isRetryableCopyTimeoutError(aggregate), false);
+
+  // dispatcher 层不再通过 retryProvisioningJob 重试共享资产拷贝超时（避免吃光全局重试预算与 Reaper 竞态）。
+  assert.equal(isRetryableProvisionFailure(cpTimeout), false);
+
+  // containsCopyTimeoutError 在 AggregateError 包裹 cp 超时时仍返回 true，供磁盘诊断关联使用。
+  assert.equal(containsCopyTimeoutError(cpTimeout), true);
+  assert.equal(containsCopyTimeoutError(aggregate), true);
+  assert.equal(containsCopyTimeoutError(rmTimeout), false);
+  assert.equal(containsCopyTimeoutError(runTimeout), false);
+});
+
+test("#2121 appendHostDiskPressureToCopyTimeout and decorateCopyTimeoutWithHostDisk correlate warning and error watermarks", async () => {
+  const cpTimeout = new DockerCommandTimeoutError(["cp", "/tmp/assets/.", "cid:/assets"], 300_000);
+  const warningDisk = {
+    level: "warning" as const,
+    path: "/var/lib/docker",
+    usedPercent: 87.34,
+    warningPercent: 85,
+    errorPercent: 95,
+    checkedAt: "2027-01-02T00:00:00.000Z",
+    error: null,
+  };
+  const errorDisk = { ...warningDisk, level: "error" as const, usedPercent: 96.2 };
+
+  const warningDecorated = appendHostDiskPressureToCopyTimeout("docker cp timed out", cpTimeout, warningDisk);
+  assert.equal(warningDecorated, "docker cp timed out (host-disk warning: 87.3% >= 85%, path=/var/lib/docker)");
+  assert.equal(appendHostDiskPressureToCopyTimeout(warningDecorated, cpTimeout, warningDisk), warningDecorated);
+
+  // 磁盘水位从 warning 升级到 error 时同样附加诊断。
+  const errorDecorated = appendHostDiskPressureToCopyTimeout("docker cp timed out", cpTimeout, errorDisk);
+  assert.equal(errorDecorated, "docker cp timed out (host-disk error: 96.2% >= 95%, path=/var/lib/docker)");
+  assert.equal(appendHostDiskPressureToCopyTimeout(errorDecorated, cpTimeout, errorDisk), errorDecorated);
+
+  // 清理同时失败的 AggregateError 也保留磁盘诊断。
+  const aggregate = new AggregateError([cpTimeout, new Error("cleanup failed")], "prep failed");
+  assert.match(
+    appendHostDiskPressureToCopyTimeout("prep failed", aggregate, warningDisk),
+    /host-disk warning: 87\.3% >= 85%, path=\/var\/lib\/docker/,
+  );
+
+  // ok 或非 cp 超时不附加磁盘诊断。
+  assert.equal(
+    appendHostDiskPressureToCopyTimeout("docker cp timed out", cpTimeout, { ...warningDisk, level: "ok", usedPercent: 42 }),
+    "docker cp timed out",
+  );
+  assert.equal(
+    appendHostDiskPressureToCopyTimeout("other failure", new Error("other failure"), errorDisk),
+    "other failure",
+  );
+
+  // decorateCopyTimeoutWithHostDisk 仅在 cp 超时且 managesHostDockerRuntime 为真时按需只读探测；
+  // 探测失败或返回 unknown 时保留已有 warning/error 缓存。
+  let probes = 0;
+  const refreshed = await decorateCopyTimeoutWithHostDisk("docker cp timed out", cpTimeout, {
+    isHostDockerRuntime: true,
+    getCachedStatus: () => warningDisk,
+    probe: async () => {
+      probes += 1;
+      return errorDisk;
+    },
+  });
+  assert.equal(probes, 1);
+  assert.match(refreshed, /host-disk error: 96\.2% >= 95%/);
+
+  const fallbackOnNull = await decorateCopyTimeoutWithHostDisk("docker cp timed out", cpTimeout, {
+    isHostDockerRuntime: true,
+    getCachedStatus: () => warningDisk,
+    probe: async () => {
+      probes += 1;
+      return null;
+    },
+  });
+  assert.equal(probes, 2);
+  assert.match(fallbackOnNull, /host-disk warning: 87\.3% >= 85%/);
+
+  const fallbackOnUnknown = await decorateCopyTimeoutWithHostDisk("docker cp timed out", cpTimeout, {
+    isHostDockerRuntime: true,
+    getCachedStatus: () => warningDisk,
+    probe: async () => ({ ...warningDisk, level: "unknown" as const, usedPercent: null }),
+  });
+  assert.match(fallbackOnUnknown, /host-disk warning: 87\.3% >= 85%/);
+
+  // 非宿主 Docker 环境不执行探测，直接沿用缓存水位。
+  const nonHost = await decorateCopyTimeoutWithHostDisk("docker cp timed out", cpTimeout, {
+    isHostDockerRuntime: false,
+    getCachedStatus: () => warningDisk,
+    probe: async () => {
+      probes += 1;
+      return errorDisk;
+    },
+  });
+  assert.equal(probes, 2);
+  assert.match(nonHost, /host-disk warning: 87\.3% >= 85%/);
+
+  // 非 cp 超时不执行探测。
+  await decorateCopyTimeoutWithHostDisk("other failure", new Error("other failure"), {
+    isHostDockerRuntime: true,
+    getCachedStatus: () => errorDisk,
+    probe: async () => {
+      probes += 1;
+      return errorDisk;
+    },
+  });
+  assert.equal(probes, 2);
+
+  const source = readFileSync(new URL("./dispatcher.ts", import.meta.url), "utf8");
+  assert.match(source, /msg = await decorateCopyTimeoutWithHostDisk\(msg, e\);/);
 });

@@ -373,7 +373,7 @@ export {
 } from "./runtime-agent.js";
 export type { DeepSonarContainer } from "./runtime-docker.js";
 export type { CompletionNudgeDecision, RealAgentResult, RealAgentSpec, ReasoningEffort, RuntimeErrorDetails, SemanticToolState } from "./runtime-agent.js";
-export { DEFAULT_SHARED_ASSETS_HELPER_IMAGE, DockerSharedAssetsVolumeManager, NoopSharedAssetsVolumeManager, assertSharedAssetManifestPaths, isMissingResourceError, managedSharedAssetsVolumeName } from "./shared-assets-volume.js";
+export { DEFAULT_SHARED_ASSETS_HELPER_IMAGE, DockerCommandTimeoutError, DockerSharedAssetsVolumeManager, NoopSharedAssetsVolumeManager, SHARED_ASSETS_COPY_RETRY_BACKOFF_MS, assertSharedAssetManifestPaths, isMissingResourceError, isRetryableCopyTimeoutError, managedSharedAssetsVolumeName } from "./shared-assets-volume.js";
 export type {
   ManagedSharedAssetVolume,
   PreparationInput,

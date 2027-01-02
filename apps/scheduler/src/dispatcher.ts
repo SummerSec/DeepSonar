@@ -201,6 +201,7 @@ import { canvasScheduleBlocksDispatch } from "./task-schedule.js";
 import { canvasExecutionIsPaused } from "./task-execution-control.js";
 import { readPlatformClaimsControl } from "./domains/platform-claims/store.js";
 import { hostDiskAllowsDispatch, refreshHostDiskPressure } from "./host-disk.js";
+import { decorateCopyTimeoutWithHostDisk } from "./shared-assets-copy-diagnostic.js";
 import { openSandboxAllowsDispatch, recordOpenSandboxClaimGate, refreshOpenSandboxServerStatus, resetOpenSandboxClaimGate } from "./opensandbox-health.js";
 import {
   OPENSANDBOX_CREATE_CIRCUIT_OPEN,
@@ -1324,6 +1325,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     let msg = formatted.trim() || DISPATCHER_EXCEPTION_FALLBACK;
     // #1314：数据库冲突的原文含 PID/事务号，终态错误只保留稳定类别（不承诺无外部效果、不承诺可重试）。
     msg = sanitizeTerminalMessage(msg, e);
+    msg = await decorateCopyTimeoutWithHostDisk(msg, e);
     // #1032 P1-3：终态失败以平台稳定错误码开头，不再以 CLI 进程退出文案收尾。
     if (classified.reason === CREDENTIAL_IN_BUSINESS_DATA_REASON) msg = classified.message;
     if (classified.reason === EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON) msg = classified.message;
