@@ -160,9 +160,9 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 #### 按执行归因与恢复统计（#2092）
 
 - `POST /jobs/:id/rerun` 和 `/resume` 使用冻结快照，`/rerun-current` 按当前配置重新冻结。三者都要求 `jobs:control`，沿用项目、终态、快照、断点、预算与权限检查。只有最新执行与作业同为对应失败终态时，入队事务才在操作审计中记录 `source_attempt_id` 和 `target_attempt_no`。审计失败回滚入队。内部自动续做不写人工来源，重跑不授予外部效果重放许可。
-- `GET /jobs/:id` 的 `attempts[]` 和 `device_binding.attempts[]` 按执行返回 `failure_reason`、`recovery`。仅统计失败、超时、失联。失败码取调度器写入的 `outcome_json.reason`，按[有限枚举](../../packages/shared-types/src/index.ts)归类；缺失或无法识别时，超时、失联按终态分类，其余归入 `other`，界面显示「现有记录未确认具体原因」。仅展示分类，不回显错误原文。
-- 平台的 `provision_retry` 优先标为 `auto_provision_retry`。人工重跑须有成功审计，且同项目、同作业的来源 ID 和实际紧接的执行序号都匹配，才标为 `manual_rerun`。尚未记录到后续执行为 `none`，不能据此断言没有重跑操作；有后续执行但来源未确认为 `unknown`。重复审计只计一次。非失败执行两字段均为 `null`。
-- `GET /dashboard/ops` 按项目权限统计近七个上海日历日结束的失败执行（基线 2027-01-02）。`jobs.failure_reasons[].key` 为失败码，`count` 为次数；作业后来成功也保留先前失败。`jobs.manual_recovery.ratio` 的分子 `manual_rerun` 只计人工重跑且直接后继成功的次数；分母 `recovered` 仅计重试来源可确认为人工重跑或自动准备重试，且直接后继成功的记录。来源不明、直接后继失败或结果未确认时，即使更晚的执行成功也不计入。分母为零时返回 `null`，看板显示「未记录」；仅当分母大于零且分子为零时显示 0%。统计只读，不触发重试。
+- `GET /jobs/:id` 的 `attempts[]` 和 `device_binding.attempts[]` 按执行返回 `failure_reason`、`recovery`。仅统计失败、超时、失联。失败码取调度器写入的 `outcome_json.reason`，去除首尾空白后为空或缺失时读同次 `state_json.outcome.reason`，按[有限枚举](../../packages/shared-types/src/index.ts)归类；缺失或无法识别时，超时、失联按终态分类，其余归入 `other`，界面显示「现有记录未确认具体原因」。仅展示分类，不回显错误原文。
+- 只有同一作业的下一序号执行存在时，才判断重试来源。`provision_retry` 和 `provision_admission_deferred` 标为 `auto_provision_retry`；其他执行（如模型断流、上下文超限）必须有布尔值 `retry_scheduled=true` 才标为 `auto_retry`。优先取终态记录，标记缺失且原因不冲突时才取同次状态记录。仅 `provision_retry` 消耗自动准备重试预算。人工重跑须有成功审计，且同项目、同作业的来源 ID 和实际紧接的执行序号都匹配，才标为 `manual_rerun`。尚未记录到后续执行为 `none`，不能据此断言没有重跑操作；有后续执行但来源未确认为 `unknown`。重复审计只计一次。非失败执行两字段均为 `null`。
+- `GET /dashboard/ops` 按项目权限统计近七个上海日历日结束的失败执行（基线 2027-01-02）。`jobs.failure_reasons[].key` 为失败码，`count` 为次数；作业后来成功也保留先前失败。`jobs.manual_recovery.ratio` 的分子 `manual_rerun` 只计人工重跑且直接后继成功的次数；分母 `recovered` 仅计重试来源可确认为人工重跑或平台自动重试，且直接后继成功的记录。来源不明、直接后继失败或结果未确认时，即使更晚的执行成功也不计入。分母为零时返回 `null`，看板显示「未记录」；仅当分母大于零且分子为零时显示 0%。统计只读，不触发重试。
 - 全平台管理员抓取 `deepsonar_job_attempt_failures_7d`（Gauge），按 `failure_code`、`recovery`、`recovered` 分组，复用[同一聚合](../../apps/scheduler/src/attempt-failures.ts)。只汇总 `recovered="true"` 样本即得分母，再限定 `recovery="manual_rerun"` 即得分子。无分子样本按零计，无分母样本不显示比例。
 
 #### Job provision 诊断读回（#1002 P2-10）
@@ -180,15 +180,15 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 | 分档 | 含义与判定依据 |
 | --- | --- |
 | `not_declared` | 任务与画布均未声明设备需求，调度器不申请租约 |
-| `not_attempted` | 已声明但尚无 Attempt，领取/准备未开始，与申请失败严格区分 |
+| `not_attempted` | 已声明需求但尚无执行记录，不能判定申请失败 |
 | `not_applying` | Attempt 角色不在 `roles` 范围内 |
-| `attempted_no_lease` | Attempt 存在但租约申请仍在进行或未写入结果 |
-| `acquire_failed` | 仅当 `job_attempts.outcome_json.reason` 为 `device_not_available` / `device_not_authorized` 且无租约行（不从普通失败反推调用过 broker；原文指向同请求 `attempts[].error`） |
+| `attempted_no_lease` | 有执行记录但尚无租约，申请进度未确认 |
+| `acquire_failed` | 仅当同次执行的结构化原因是 `device_not_available` / `device_not_authorized` 且无租约记录，不从普通失败反推申请失败 |
 | `lease_unrecorded` | Attempt 已处于 `job_attempts_status_check` 中除 `active` 外的任意终态（`succeeded`/`failed`/`timeout`/`orphan`/`cancelled`/`interrupted`/`unknown`）且非设备失败码，平台未记录是否走到租约申请 |
 | `lease_recorded_unverified` | 已有租约记录但尚无受治理连接结果 |
 
 - **窗口上限与独立判定**：分档按 Attempt 独立给出（`attempts` 最多 20 条，按 `attempt_no` 倒序），判定依据该 Attempt 全量租约计数而非 32 条显示窗口；顶层 `state` 跟随最新 Attempt，避免重试被历史掩盖。租约列表最多 32 条并携带 `attempt_id`，截断时 `lease_count` 保留真实总数且 `leases_truncated` / `attempts_truncated` 为 `true`。
-- **连接与恢复口径**：`connection_result_recorded` 当前恒为 `false`（尚无受治理连接结果写入口），不把沙箱内 `127.0.0.1:5555` 探测失败表述为「设备不可用」或「连接失败」。`device_binding.attempts[].recovery` 记录失败轮次恢复来源（已有后续轮次但缺按次证据为 `unknown`，未观察到后续轮次为 `none`，非失败轮次为 `null`，完整枚举见 OpenAPI）。投影不申请/释放租约、不改调度资格、不读 broker 凭据；回归见 [binding-diagnostics.test.ts](../../apps/scheduler/src/domains/device/binding-diagnostics.test.ts)（已接 `pnpm ci:unit:device-lease`）。
+- **连接与恢复口径**：`connection_result_recorded` 当前恒为 `false`（尚无受治理连接结果写入口），不把沙箱内 `127.0.0.1:5555` 探测失败表述为「设备不可用」或「连接失败」。设备分档说明与本次失败原因和重试方式同时展示，不用一种诊断覆盖另一种。`device_binding.attempts[].recovery` 记录失败轮次恢复来源（已有后续轮次但缺按次证据为 `unknown`，未观察到后续轮次为 `none`，非失败轮次为 `null`，完整枚举见 OpenAPI）。投影不申请/释放租约、不改调度资格、不读 broker 凭据；回归见 [binding-diagnostics.test.ts](../../apps/scheduler/src/domains/device/binding-diagnostics.test.ts)（已接 `pnpm ci:unit:device-lease`）。
 
 #### PTY 清理证据详情（#1143）
 
