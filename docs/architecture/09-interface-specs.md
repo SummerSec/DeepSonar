@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 
 管理接口的路由和字段见 [`openapi.ts`](../../apps/scheduler/src/openapi.ts)，Job Control API 的动态 OpenAPI 见 [`operations.ts`](../../apps/scheduler/src/domains/platform-api/operations.ts)。路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -156,6 +156,14 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 - 管理员调用 `POST /device-leases/:id/release` 释放对应 Job 的在途租约。`released` 是平台结束的租约数。`rig_pushes` 是准入清单推送结果数组，每项包含 `rig`、`devices`、`ok`，成功附 `revision`、`mode`，失败附 `reason`。未配置时返回空数组。推送失败不回滚释放。
 
 ### Job 诊断、设备绑定与 PTY 续做许可
+
+#### 按执行归因与恢复统计（#2092）
+
+- `POST /jobs/:id/rerun` 和 `/resume` 使用冻结快照，`/rerun-current` 按当前配置重新冻结。三者都要求 `jobs:control`，沿用项目、终态、快照、断点、预算与权限检查。只有最新执行与作业同为对应失败终态时，入队事务才在操作审计中记录 `source_attempt_id` 和 `target_attempt_no`。审计失败回滚入队。内部自动续做不写人工来源，重跑不授予外部效果重放许可。
+- `GET /jobs/:id` 的 `attempts[]` 和 `device_binding.attempts[]` 按执行返回 `failure_reason`、`recovery`。仅统计失败、超时、失联。失败码取调度器写入的 `outcome_json.reason`，按[有限枚举](../../packages/shared-types/src/index.ts)归类；缺失或无法识别时，超时、失联按终态分类，其余归入 `other`。不从错误文本提取标签。
+- 平台的 `provision_retry` 优先标为 `auto_provision_retry`。人工重跑须有成功审计，且同项目、同作业的来源 ID 和实际紧接的执行序号都匹配，才标为 `manual_rerun`。入队后尚无后继为 `none`；有后继但来源不明为 `unknown`。重复审计只计一次。非失败执行两字段均为 `null`。
+- `GET /dashboard/ops` 按项目权限统计近七个上海日历日结束的失败执行（基线 2027-01-02）。`jobs.failure_reasons[].key` 为失败码，`count` 为次数；作业后来成功也保留先前失败。`jobs.manual_recovery.ratio` 的分子 `manual_rerun` 只计人工重跑且直接后继成功的次数；分母 `recovered` 只计人工重跑或自动准备重试且直接后继成功的次数。分母为零返回 `null`。这项比例描述实际恢复路径，不推断自动恢复是否可能。
+- 全平台管理员抓取 `deepsonar_job_attempt_failures_7d`（Gauge），按 `failure_code`、`recovery`、`recovered` 分组，复用[同一聚合](../../apps/scheduler/src/attempt-failures.ts)。只汇总 `recovered="true"` 样本即得分母，再限定 `recovery="manual_rerun"` 即得分子。无分子样本按零计，无分母样本不显示比例。
 
 #### Job provision 诊断读回（#1002 P2-10）
 
