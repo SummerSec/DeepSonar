@@ -88,6 +88,7 @@ export function MarkdownView({
   rows = 12,
   scrollable = true,
   headingAnchorPrefix,
+  headingSlots,
 }: {
   markdown: string;
   controls?: boolean;
@@ -101,6 +102,8 @@ export function MarkdownView({
   scrollable?: boolean;
   /** 为 # ~ ### 标题生成稳定锚点 id，配合 ScrollSpyToc 联动高亮。 */
   headingAnchorPrefix?: string;
+  /** 按原位行号替换标题内容，保留目录锚点。 */
+  headingSlots?: ReadonlyMap<number, ReactNode>;
 }) {
   const [mode, setMode] = useState<"rendered" | "source">(editable ? "source" : "rendered");
   const lines = markdown.split(/\r?\n/);
@@ -137,9 +140,10 @@ export function MarkdownView({
     if (h) {
       const level = h[1].length;
       const anchorId = headingAnchorPrefix && level <= 3 ? `${headingAnchorPrefix}-${headingIdx++}` : undefined;
+      const slot = headingSlots?.get(i);
       blocks.push(
-        <div key={key++} id={anchorId} className={`${HEADING_CLS[level]} scroll-mt-4`}>
-          {renderInline(h[2])}
+        <div key={key++} id={anchorId} className={`${slot ? "my-2" : HEADING_CLS[level]} scroll-mt-4`}>
+          {slot ?? renderInline(h[2])}
         </div>,
       );
       i++;

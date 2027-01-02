@@ -4,7 +4,10 @@ import { JSDOM } from "jsdom";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { api } from "../api";
-import { ReportContent } from "./ReportContent";
+import { ReportContent, ReportDownloads } from "./ReportContent";
+import { finalizeTaskReportMarkdown, type ReportInput } from "../../../scheduler/src/report.js";
+import { projectTaskOutcomeReport } from "../../../scheduler/src/task-outcome-report.js";
+import { projectPlanGaps } from "../../../scheduler/src/domains/plan-protocol/gap-projection.js";
 
 function setupDom() {
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://127.0.0.1/" });
@@ -27,6 +30,76 @@ function setupDom() {
 function findButton(container: HTMLElement, text: string): HTMLButtonElement | undefined {
   return [...container.querySelectorAll("button")].find((btn) => btn.textContent?.includes(text));
 }
+
+test("#2097 任务报告原位展开两类数据，完整原文与下载字节不变", async (t) => {
+  const task = { canvas_id: "c", project_id: "p", title: "技术证据保留在正文", goal: "核对结果", kind: "standard", effective_finding_protocol: null } as const;
+  const input: ReportInput = {
+    task,
+    task_outcome: projectTaskOutcomeReport({
+      projectId: task.project_id, canvasId: task.canvas_id, canvasExists: true, canvasContract: null, findings: [], availableEvidenceRefs: [],
+    }),
+    plan_gaps: { v: 1, scope: "canvas_plan_audits", entries: [projectPlanGaps("job-2097-```-<img>", {})], truncated: false, limit: 32 },
+    statistics: { findings_total: 0, confirmed_count: 0, needs_human_count: 0, refuted_count: 0, inconclusive_count: 0, excluded_count: 0, confirmed_by_severity: {} },
+    findings: [], confirmed_findings: [], needs_human_findings: [], refuted_findings: [], inconclusive_findings: [], excluded_findings: [],
+    seed_findings: [], scope_and_coverage: {}, evidence: [],
+  };
+  const { markdown } = finalizeTaskReportMarkdown(input, "");
+  const tail = "首段风险仍在。\n\n### 计划审计详情\n\n正文同名标题\n\n```json\n未闭合";
+  const auditOnly = finalizeTaskReportMarkdown({ ...input, task_outcome: undefined }, tail).markdown;
+  const { rootEl, cleanup } = setupDom();
+  const root = createRoot(rootEl);
+  const reads: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url.endsWith("/citations")) return Response.json({ recorded: true, items: [] });
+    reads.push(url);
+    return new Response(url.includes("/audit/") ? auditOnly : markdown, { headers: { "Content-Type": "text/markdown" } });
+  });
+  const createURL = t.mock.method(URL, "createObjectURL");
+  const click = t.mock.method(window.HTMLAnchorElement.prototype, "click", () => {});
+  try {
+    await act(async () => {
+      root.render(<><ReportContent reportId="r2097" reportKind="task_report" /><ReportDownloads reportId="r2097" /></>);
+    });
+    assert.equal(findButton(rootEl, "聚焦正文")?.getAttribute("aria-pressed"), "true");
+    assert.match(rootEl.textContent!, /目标评审[\s\S]*下一步[\s\S]*技术证据保留在正文[\s\S]*目标与缺口/);
+    assert.doesNotMatch(rootEl.textContent!, /goal_assessment|canvas_plan_audits|\b(?:satisfied|confirmed|eligible)\b/);
+    for (const [label, data] of [["评审状态", input.task_outcome], ["计划审计", input.plan_gaps]] as const) {
+      const button = findButton(rootEl, label);
+      assert.ok(button);
+      const json = JSON.stringify(data, null, 2);
+      button.focus();
+      for (const open of [true, false, true, false]) {
+        assert.equal(button.getAttribute("aria-expanded"), String(!open));
+        await act(async () => button.click());
+        assert.equal(document.activeElement, button);
+        assert.equal(button.getAttribute("aria-expanded"), String(open));
+        assert.equal([...rootEl.querySelectorAll("pre")].some((el) => el.textContent === json), open);
+        if (open && label === "评审状态") assert.match(rootEl.textContent!, /判据是否满足以有效评审为准/);
+        assert.equal(rootEl.querySelector("img"), null);
+      }
+    }
+    await act(async () => findButton(rootEl, "下载 Markdown")!.click());
+    assert.deepEqual(reads, ["/api/reports/r2097/markdown", "/api/reports/r2097/markdown"]);
+    assert.equal(click.mock.callCount(), 1);
+    const [blob] = createURL.mock.calls[0].arguments;
+    assert.ok(blob instanceof Blob);
+    assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), new TextEncoder().encode(markdown));
+    await act(async () => findButton(rootEl, "完整原文")!.click());
+    assert.equal(findButton(rootEl, "评审状态"), undefined);
+    assert.match(rootEl.textContent!, /goal_assessment[\s\S]*canvas_plan_audits/);
+    await act(async () => findButton(rootEl.querySelector<HTMLElement>(".markdown-view")!, "原文")!.click());
+    assert.equal(rootEl.querySelector("pre")?.textContent, markdown);
+
+    await act(async () => root.render(<ReportContent reportId="audit" reportKind="task_report" scrollContainer={null} />));
+    const body = rootEl.querySelector(".markdown-view-body")!;
+    assert.equal(body.querySelectorAll(".attn-bucket-toggle").length, 1);
+    assert.doesNotMatch(body.textContent!, /canvas_plan_audits|\bconfirmed\b/);
+    assert.match(body.textContent!, /结论[\s\S]*下一步[\s\S]*计划审计详情[\s\S]*首段风险仍在[\s\S]*正文同名标题[\s\S]*未闭合/);
+  } finally {
+    await act(async () => root.unmount());
+    cleanup();
+  }
+});
 
 const SAMPLE_MD = `# 任务总报告
 

@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 
 管理接口的路由和字段见 [`openapi.ts`](../../apps/scheduler/src/openapi.ts)，Job Control API 的动态 OpenAPI 见 [`operations.ts`](../../apps/scheduler/src/domains/platform-api/operations.ts)。路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -403,7 +403,9 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 ### 任务总报告的读者口径（#1250、#1251，2026-11-24）
 
-任务总报告同时承载结果、可信度与下一步，正文顺序固定为：**平台结果摘要 → 审计摘要 → 原始投影 → 不可信正文**（页面渲染与「下载 Markdown」共用同一份正文）。
+任务总报告先给出平台结果与下一步。评审状态投影紧随结果摘要，计划审计投影紧随审计摘要。调度器将这些可信区块全部放在不可信正文之前。
+
+**聚焦正文（#2097）**：Web 默认在原位收起评审状态和计划审计的 JSON。两处可以分别展开。摘要、截断提示和技术证据继续显示。仅凭同名标题不折叠，围栏未闭合或数据结构不匹配时保留原文。「完整原文」与「下载 Markdown」仍读取同一份冻结正文。
 
 | 区块 | 内容 | 约束 |
 | --- | --- | --- |

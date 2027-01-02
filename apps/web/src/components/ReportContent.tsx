@@ -6,6 +6,7 @@ import {
   disposedFindingLabel,
   formatCurrentDispositionLabel,
   projectTaskReportBody,
+  type ReportDetail,
 } from "../report-body-attention";
 import { formatTime } from "../ui";
 import { CopyMorphButton } from "./interactions/CopyMorphButton";
@@ -129,6 +130,25 @@ function ReportCitations({ reportId }: { reportId: string }) {
   );
 }
 
+function ReportDetailToggle({ title, note, json }: ReportDetail) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="attn-bucket">
+      <button type="button" className="attn-bucket-toggle min-h-11 !-outline-offset-4" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? <ChevronDown size={14} trigger="none" /> : <ChevronRight size={14} trigger="none" />}
+        <span className="attn-bucket-title">{title}</span>
+        <span className="attn-bucket-hint">原始 JSON</span>
+      </button>
+      {open && (
+        <div className="attn-bucket-body">
+          {note && <p className="mb-2 text-[13px]">{note}</p>}
+          <pre tabIndex={0} aria-label={`${title}原始 JSON`} className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words font-mono text-[13px] leading-relaxed">{json}</pre>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ReportBody({
   reportId,
   scrollContainer,
@@ -196,6 +216,9 @@ function ReportBody({
   const canFocusMarkdown = Boolean(projection?.hasFoldedContent);
   const isFocused = canFocusMarkdown && attnMode === "focus";
   const displayedMarkdown = isFocused ? projection!.primaryMarkdown : (markdown ?? "");
+  const headingSlots = isFocused && projection
+    ? new Map(projection.details.map((detail) => [detail.line, <ReportDetailToggle key={detail.title} {...detail} />]))
+    : undefined;
 
   const renderMarkdownAttentionBar = () => {
     if (!canFocusMarkdown || !projection) return null;
@@ -232,9 +255,8 @@ function ReportBody({
         </div>
         <div className="rpt-body-attn-summary">
           <span>
-            {snapshotAt
-              ? `正文为 ${formatTime(snapshotAt)} 冻结的历史快照；当前人工处置状态按最新记录折叠，原始 Markdown 与导出不变。`
-              : "正文为冻结的历史快照；当前人工处置状态按最新记录折叠，原始 Markdown 与导出不变。"}
+            正文为{snapshotAt ? ` ${formatTime(snapshotAt)} ` : ""}冻结的历史快照。
+            {projection.disposedFindings.length > 0 && "当前人工处置状态按最新记录折叠。"}
           </span>
           {isFocused && foldedParts.length > 0 && (
             <span className="rpt-body-attn-muted">默认已收起：{foldedParts.join(" · ")}</span>
@@ -329,7 +351,7 @@ function ReportBody({
       return (
         <div className="flex min-w-0 flex-col gap-3">
           {renderMarkdownAttentionBar()}
-          <MarkdownView markdown={displayedMarkdown} scrollable={false} />
+          <MarkdownView markdown={displayedMarkdown} scrollable={false} headingSlots={headingSlots} />
           {renderFoldedBodyBuckets()}
         </div>
       );
@@ -342,7 +364,7 @@ function ReportBody({
         <div className="flex min-w-0 flex-col gap-5 lg:flex-row lg:items-start">
           <div className="openui-report-card min-w-0 flex-1 rounded-[24px] border px-5 py-5 sm:px-8 sm:py-7">
             <div className="lg:hidden">{toc}</div>
-            <MarkdownView markdown={displayedMarkdown} scrollable={false} headingAnchorPrefix={anchorPrefix} />
+            <MarkdownView markdown={displayedMarkdown} scrollable={false} headingAnchorPrefix={anchorPrefix} headingSlots={headingSlots} />
           </div>
           {toc}
         </div>
