@@ -2617,6 +2617,10 @@ const OPS: Op[] = [
       verify_status: { type: "string" },
       disposition: { type: "string", description: `逗号分隔的处置状态：${FINDING_DISPOSITIONS.join(", ")}` },
       fingerprint: { type: "string", description: "逗号分隔的 fingerprint 精确匹配（跨 Job 身份查询，不合并记录）" },
+      group: {
+        type: "string", enum: ["fingerprint"],
+        description: "按授权范围和筛选条件选取记录，再按项目和指纹分组。每组返回 created_at、id 降序的首条 Finding，附加整数 group_count。按代表记录排序、截取窗口或游标分页。省略时逐条返回，不含 group_count。",
+      },
       attention_scope: {
         type: "string",
         enum: ["default", "below_threshold", "excluded_or_archived", "all"],

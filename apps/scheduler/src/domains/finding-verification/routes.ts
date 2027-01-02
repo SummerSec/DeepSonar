@@ -98,8 +98,11 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
     }
     const limit = paginated ? pageLimit(q.limit) : FINDINGS_LIST_WINDOW;
     const globalMinSeverity = await effectiveGlobalMinVerifySeverity(sql);
-    const rows = await sql`
-      SELECT f.id, f.project_id, f.job_id, f.node_id, f.fingerprint, f.title, f.severity,
+    const grouped = filters.group === "fingerprint";
+    const matches = sql`
+      SELECT ${grouped ? sql`DISTINCT ON (f.project_id, f.fingerprint)
+             (count(*) OVER (PARTITION BY f.project_id, f.fingerprint))::int AS group_count,` : sql``}
+             f.id, f.project_id, f.job_id, f.node_id, f.fingerprint, f.title, f.severity,
              f.profile, f.category, f.tags_json, f.evidence_refs_json, f.scoring_json,
              to_char(f.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
              f.location, f.summary, f.verify_status, f.disposition, f.duplicate_of, f.disposition_note,
@@ -120,7 +123,11 @@ export function registerFindingVerificationRoutes(app: FastifyInstance): void {
       JOIN canvases c ON c.id = j.canvas_id AND c.project_id = f.project_id
       LEFT JOIN finding_research r ON r.finding_id = f.id
       WHERE ${findingQueryPredicate(filters, { globalMinSeverity })}
-        AND (${cursor?.created_at ?? null}::text::timestamptz IS NULL
+      ${grouped ? sql`ORDER BY f.project_id, f.fingerprint, f.created_at DESC, f.id DESC` : sql``}`;
+    // 游标只截取代表记录，不能让上一页的组以旧成员再次出现。
+    const rows = await sql`
+      SELECT * FROM (${matches}) f
+      WHERE (${cursor?.created_at ?? null}::text::timestamptz IS NULL
           OR f.created_at < ${cursor?.created_at ?? null}::text::timestamptz
           OR (f.created_at = ${cursor?.created_at ?? null}::text::timestamptz AND f.id < ${cursor?.id ?? null}::uuid))
       ORDER BY f.created_at DESC, f.id DESC
