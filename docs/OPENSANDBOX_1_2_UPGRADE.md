@@ -225,11 +225,11 @@ P1-3 要求的 OpenSandbox/execd 上游现场原始日志仍待外部提供，�
    对于未初始化的 ConnectionConfig，`withTransportIfMissing()` 会克隆配置并持有各操作的传输层。对于调用方已初始化的配置，SDK 只借用，所有权仍归调用方。客户端单例保持未初始化状态。
 
    回收上传连接时，先关闭原本地传输层，再向 `Sandbox.connect` 提供全新且未初始化的 ConnectionConfig。这样既保留上述连接策略，又不会终止或重建远端沙箱，也不会盲目调用 `withFreshTransport()` 预初始化。
-6. **PTY 与主机名绑定**。2026-11-01 检查已安装 SDK 的公开声明时，未发现直接提供的 PTY 或 extraHosts/hostAliases API。[execd WebSocket PTY 映射](../packages/runtime-sandbox/src/opensandbox-pty.ts)和 [hosts 绑定](../packages/runtime-sandbox/src/opensandbox.ts)仍由 DeepSonar 负责。帧格式、端点与请求头、Docker Engine 注入和沙箱内的 USER 均不变。仅 Kubernetes/Kata 创建请求包含 `bootstrap.execd.isolation=enable`。上游可给主沙箱容器授予 `CAP_SYS_ADMIN` 并设置 `seccomp/apparmor=unconfined`。两条路径都要在交付前核对[宿主生效配置](architecture/10-security-and-trust-boundaries.md#沙箱主容器权限核验2069)，缺证即拒绝（#2069）。
+6. **PTY 与主机名绑定**。2026-11-01 检查已安装 SDK 的公开声明时，未发现直接提供的 PTY 或 extraHosts/hostAliases API。[execd WebSocket PTY 映射](../packages/runtime-sandbox/src/opensandbox-pty.ts)和 [hosts 绑定](../packages/runtime-sandbox/src/opensandbox.ts)仍由 DeepSonar 负责。帧格式、端点与请求头、Docker Engine 注入和沙箱内的 USER 均不变。仅 Kubernetes/Kata 创建请求包含 `bootstrap.execd.isolation=enable`。上游可给主沙箱容器授予 `CAP_SYS_ADMIN` 并设置 `seccomp/apparmor=unconfined`。两条路径都要在交付前核对[宿主生效配置](architecture/10-security-and-trust-boundaries.md#沙箱主容器权限核验2069)，缺证即拒绝（#2069）。固定版 Kubernetes 安装器请求的特权不在授权内，当前不能交付。
 
 ## Provision 失败诊断（#1002）
 
-[OpenSandbox adapter](../packages/runtime-sandbox/src/opensandbox.ts) 在正常失败清理前提供宿主 callback，阶段为 create、runtime contract、shared assets、runtime manual 或 gateway；[Dispatcher](../apps/scheduler/src/dispatcher.ts) 通过现有 [audit sink](../apps/scheduler/src/audit.ts) 追加 `job.provision_failed`，使用 `deepsonar.provision-failure/v1` 关联当前 Job/Attempt。只保存是否观察到会话、是否取消、合法 HTTP 状态及 execd distribution、broken pipe、connection reset、timeout 的固定布尔信号；不保存任意 provider code/message、响应 body、堆栈、Job env 或 capability token。
+[OpenSandbox adapter](../packages/runtime-sandbox/src/opensandbox.ts) 在正常失败清理前提供宿主 callback，阶段为 create、runtime contract、shared assets、runtime manual 或 gateway；[Dispatcher](../apps/scheduler/src/dispatcher.ts) 和[托管确定性建箱](../apps/scheduler/src/verify-deterministic.ts) 通过现有 [audit sink](../apps/scheduler/src/audit.ts) 追加 `job.provision_failed`，使用 `deepsonar.provision-failure/v1` 关联当前 Job/Attempt。只保存是否观察到会话、是否取消、合法 HTTP 状态及 execd distribution、broken pipe、connection reset、timeout 的固定布尔信号；不保存任意 provider code/message、响应 body、堆栈、Job env 或 capability token。
 
 议题 #1002 P2-10 补清理前诊断的 Job 读面：在原 Job → Attempt 锁内，首次 `job.provision_failed` append-only 审计与 `state_json.provision_failure_audit_id` 引用同事务发布；重复 callback 保留第一份证据，不修改状态、phase、effect、快照、预算或 replay policy。
 

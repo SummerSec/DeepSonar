@@ -1245,7 +1245,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：Scheduler 必须通过受治理 OpenSandbox/Worker Node adapter 创建、监视、取消和清理 Sandbox；交付前必须按宿主生效配置核验主容器最小权限，越界或缺证时拒绝交付并仅定向回收本次可确认归属的资源（#2069）。节点注册、heartbeat、endpoint、capacity 和 sandbox lease 必须写入 Worker registry，Scheduler 不得把 Worker 当作第二状态真相。PTY 探针创建确定未受理时可判不健康；结果未知或发出后未写回时禁止自动重建。仅未绑定项目的已认证平台管理员可在核对宿主后按原轮次解锁，解锁与审计必须同时成功（#2052）。
 - **决策来源**：执行资源可能远程、多副本或短暂不可用，控制面需要可替换 adapter 和持久节点目录。
-- **实现状态**：as-built；[主容器权限核验](10-security-and-trust-boundaries.md#沙箱主容器权限核验2069)覆盖冷创建、预热入池与移交，远端 Worker 当前缺宿主回执，不计入可派容量。节点 catalog 在 Postgres，OpenSandbox key 仅驻留 Scheduler 内存并持久化 fingerprint。受管 Docker/Worker 新增相同 Engine 的 init 声明预检（#1002 P2-11）；普通依赖启动 fail closed，不改变注册/Job 控制边界，不认证外部节点逐容器限额。
+- **实现状态**：as-built；[主容器权限核验](10-security-and-trust-boundaries.md#沙箱主容器权限核验2069)覆盖冷创建、预热入池与移交。当前远端 Worker 缺宿主回执，不计入可派容量；固定版 Kubernetes 初始化容器超出最小权限，拒绝交付（D-12 / D-13）。节点 catalog 在 Postgres，OpenSandbox key 仅驻留 Scheduler 内存并持久化 fingerprint。受管 Docker/Worker 新增相同 Engine 的 init 声明预检（#1002 P2-11）；普通依赖启动 fail closed，不改变注册/Job 控制边界，不认证外部节点逐容器限额。
 - **代码入口**：[Worker registry](../../apps/scheduler/src/domains/worker-nodes/registry.ts)、[OpenSandbox adapter](../../packages/runtime-sandbox/src/opensandbox.ts)、[worker routes](../../apps/scheduler/src/domains/worker-nodes/routes.ts)、[PTY 健康检查](../../apps/scheduler/src/domains/worker-nodes/health.ts)。
 - **验证证据**：`pnpm ci:unit:runtime-cleanup`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:unit:authz`、`pnpm ci:integration:device-lease`。
 

@@ -31,6 +31,7 @@
 | D-10 | 高 | #1002 P2-11 的[受管 Docker init](../OPENSANDBOX_1_2_UPGRADE.md#managed-docker-resource-preflight-1002-p2-11)拒绝 Engine 声明 unsupported/unknown，但当前快照/资源参数不认证逐容器控制器是否实际执行；复用 init、服务重启、`--no-deps`、外部 OpenSandbox 与 Kubernetes 不由此持续守卫。 | rootless/cgroup 或远端配置变化仍可能使声明的限额不强制；CI 的 Engine 声明读取不能冒充生产多租户隔离。 | 保留 ceiling、capDropAll/noNewPrivileges、失败关闭和未知效果边界；后续须由实际执行端证明有效控制器/逐容器限制，不能由 Scheduler 本机 inspect、Agent 自报或提高额度替代。 |
 | D-11 | 中 | #2056 生产托管确定性执行器（[`deterministic-verify-executor.ts`](../../apps/scheduler/src/deterministic-verify-executor.ts)）尚未采集 `oast_receipt`、HTTP `status_code`（`differential_response`）、`log_pattern` 的 `logcat`/`trace_file` 流、注入 `replay_command.env_keys`，以及挂载 `workspace_snapshots` / `shared_assets` 初始交付卷。 | 包含上述子预言机、环境变量注入或只读卷依赖的确定性 PoC 规范无法在托管快速路径直接结算。 | [`deterministic-verify-executor.ts`](../../apps/scheduler/src/deterministic-verify-executor.ts) 与 [`verify-deterministic.ts`](../../apps/scheduler/src/verify-deterministic.ts) 执行前置能力与只读卷检查并返回 `fallback`（`executor_unavailable`），回落常规 `verify_finding` 沙箱验证，绝不伪造观测或误判 `refutes`。 |
 | D-12 | 高 | #2069 的[主容器权限核验](10-security-and-trust-boundaries.md#沙箱主容器权限核验2069)需要创建宿主回执，当前远端 Worker SDK 不提供。 | 远端槽位不计入可交付容量，断网任务也不外派。本机容量不足时保持排队。 | 恢复远端交付须先取得与创建节点和沙箱身份绑定的可信生效配置，不能用来宾自报或本机同名资源替代。 |
+| D-13 | 高 | #2069：固定版 BatchSandbox 在当前出网配置下生成特权 `execd-installer`，见[回执与上游依据](10-security-and-trust-boundaries.md#沙箱主容器权限核验2069)。 | 该初始化容器超出授权，Kubernetes/Kata 沙箱不能交付。事后拒绝不能撤销初始化阶段的风险。 | 需上游在保留网络隔离的前提下提供可验证的非特权安装器，再按官方成组版本核实。不得按名称、镜像或运行时类别豁免。 |
 
 ### Skill 源修复与剩余证据边界（#960）
 
