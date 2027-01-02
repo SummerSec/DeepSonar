@@ -22,8 +22,10 @@
 
 ### 目录有效期与模型冷却（#2199）
 
-- 只有连接正常且最近一次成功发现仍在有效期内，目录才标为 `verified`。到期即标为 `stale`，Hub 默认不能据此指定模型。项目授权、账号启用子集和原生配置仍独立校验。有效期由 [Scheduler 配置](../apps/scheduler/src/config.ts) 的 `DEEPSONAR_MODEL_CATALOG_TTL_SEC` 控制。
-- Hub 列举或校验可用来源时，平台对已授权、连接正常且有发现时间的过期目录发起[后台发现](../apps/scheduler/src/domains/credential/catalog-refresh.ts)。同账号只保留一次在途请求，完成后短时去重。只读管理接口不触发探测。失败、空响应或凭据在探测期间变化时保留原数据，不延长有效期，也不修改连接健康。
+- **区分账号配置与发现结果。** 连接正常时，Hub、提案预检和新快照按账号选模规则识别显式默认模型、启用子集和原生配置模型。它们不依赖发现时间，但仍受项目授权、CLI、连接故障、绑定和冷却限制。仅靠发现的模型必须在有效期内才能标为 `verified`。到期即为 `stale`。有效期见 [Scheduler 配置](../apps/scheduler/src/config.ts) 的 `DEEPSONAR_MODEL_CATALOG_TTL_SEC`；小幅时钟领先按[时钟容差](../apps/scheduler/src/domains/provider-adapter/model-catalog-health.ts)处理，异常未来时间不可信。
+- **按需刷新。** Hub 列举或校验可用来源时，平台对已授权且连接正常的过期目录发起[后台发现](../apps/scheduler/src/domains/credential/catalog-refresh.ts)。非空目录缺少发现时间时也刷新。同账号只保留一次在途请求，完成后短时去重。只读管理接口不触发探测。
+- **就绪证据。** 目录更新与 `credential.models_discover` 成功审计在同一事务提交，`model_count` 取实际写入的模型数。后台请求失败、空响应或并发改写导致的冲突另记 `credential.models_refresh`，不覆盖既有发现证据，不延长有效期，也不修改连接健康。
+- **选择顺序。** 未指定模型时，按配置顺序跳过冷却中的候选，显式选模和原绑定账号不能借此换模型或越权。冷却按账号和实际请求的模型 ID 记录。只解析 Pi 原生路由前缀，保留模型 ID 自身的斜杠。
 - Gateway 只对完整推理响应中明确指向当前模型的 `404` 启动[冷却](../apps/scheduler/src/domains/provider-adapter/model-catalog-health.ts)，并触发同一刷新流程。冷却期间从 Hub 候选中移除该账号的对应模型；目录仍列出它、允许未验证模型或开启透传都不能解除冷却。到期后重新按当前目录和授权选择。去重与冷却保存在 Scheduler 进程内，重启后只保留数据库中的目录。
 
 ## 账号与角色的关系

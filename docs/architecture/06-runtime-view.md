@@ -194,7 +194,7 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 
 ### 凭据与 CLI 解析（#757）
 
-**目录与推理反馈（#2199）**：Hub 查询和提案共享[授权目录](../../apps/scheduler/src/domains/project-agent-allowlist/catalog.ts)，不等待上游探测。过期目录由 Scheduler 独立刷新，失败保留上次成功的快照。Gateway 确认模型不存在后，后续 Job 只能在原授权范围、同一模型和已有身份约束内选可用账号。冷却和刷新去重只在当前 Scheduler 进程生效，细则见[模型目录健康态](../PROVIDER_ADAPTER_MODEL_DESCRIPTOR.md#健康态)。
+**目录与推理反馈（#2199）**：Hub 查询和提案共享[授权目录](../../apps/scheduler/src/domains/project-agent-allowlist/catalog.ts)，不等待上游探测。Scheduler 独立刷新过期目录和缺少发现时间的非空目录。目录与就绪检查使用的模型数同事务提交，失败或并发冲突另记审计。Gateway 确认模型不存在后，自动选模跳过该账号的冷却项；显式指定的模型和已绑定账号不得静默切换。冷却和刷新去重只在当前 Scheduler 进程生效，细则见[模型目录健康态](../PROVIDER_ADAPTER_MODEL_DESCRIPTOR.md#健康态)。
 
 `resolveProviderCredentialForJob` 是 readiness 与 Job 创建共用的解析入口，对应需求 [FR-CRED-002](01-system-specification.md#fr-cred-002-providermodel-catalog-与兼容性)。解析先限定在本项目或全局的 active Provider 账号及独立的项目 CLI/凭据白名单内，再校验 Provider 协议与模型要求，不能先用系统 CLI 种子筛掉唯一有效账号。实现入口见[凭据解析](../../apps/scheduler/src/domains/provider-adapter/resolve-credential.ts)、[快照组装](../../apps/scheduler/src/domains/role-runtime-snapshot/application.ts)与 [readiness](../../apps/scheduler/src/readiness.ts)。
 
