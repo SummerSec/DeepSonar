@@ -173,7 +173,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setToken = useCallback((t: string) => {
-    setLocalToken(t);
+    if (!t || t !== getLocalToken()) setLocalToken(t);
     const next = getLocalToken();
     setTokenState(next);
     if (next) return;
