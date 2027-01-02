@@ -288,6 +288,7 @@ POST /jobs/:id/cancel
 POST /jobs/:id/continuations
 POST /jobs/:id/effects/:effectId/settlement
 POST /jobs/:id/resume
+POST /jobs/:id/rerun
 POST /jobs/:id/rerun-current
 POST /platform/claims/pause
 POST /platform/claims/resume
@@ -617,6 +618,7 @@ POST /jobs
 POST /jobs/{id}/cancel
 POST /jobs/{id}/continuations
 POST /jobs/{id}/effects/{effectId}/settlement
+POST /jobs/{id}/rerun
 POST /jobs/{id}/rerun-current
 POST /jobs/{id}/resume
 POST /platform/claims/pause

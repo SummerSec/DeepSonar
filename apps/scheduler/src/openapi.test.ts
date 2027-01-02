@@ -151,7 +151,7 @@ test("Job detail declares the nullable per-attempt recovery values returned by t
   const detail = paths["/jobs/{id}"].get.responses["200"].content["application/json"].schema;
   const recovery = detail.properties.device_binding.properties.attempts.items.properties.recovery;
   assert.equal(recovery.nullable, true);
-  assert.deepEqual(recovery.enum, ["auto_provision_retry", "manual_rerun", "none", "unknown", null]);
+  assert.deepEqual(recovery.enum, ["auto_provision_retry", "auto_retry", "manual_rerun", "none", "unknown", null]);
 });
 
 test("强制释放租约要求平台释放数与逐 rig 推送数组", () => {

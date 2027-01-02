@@ -1,4 +1,5 @@
-import { insertAuditLog } from "../../audit.js";
+import { insertAuditLog, type AuditEntry } from "../../audit.js";
+import { FAILURE_STATUSES } from "../../attempt-failures.js";
 import { lockContinuationBudget } from "./continuation-budget.js";
 import { readRecoveryFacts, recoveryAdmission, RECOVERY_RESUMED_ACTION } from "../job-lifecycle/auto-recovery.js";
 import { revokePtyContinuationConsent } from "../job-lifecycle/pty-continuation-consent.js";
@@ -436,11 +437,19 @@ export async function closeAbandonedCheckpoint(tx: typeof sql, requestId: string
     WHERE id=${requestId} AND status IN ('open','answered') AND resumed_at IS NULL`;
 }
 
+interface RequeueOptions {
+  abandonCheckpoint?: boolean;
+  manual?: {
+    action: "job.rerun" | "job.resume" | "job.rerun_current";
+    record: (tx: typeof sql, entry: AuditEntry) => Promise<void>;
+  };
+}
+
 export async function requeueJob(
   jobId: string,
   mode: "resume-frozen" | "rerun-current",
   humanRequestId?: string,
-  options?: { abandonCheckpoint?: boolean },
+  options?: RequeueOptions,
 ): Promise<RequeueJobResult> {
   return requeueJobInternal(sql, jobId, mode, humanRequestId, options);
 }
@@ -456,7 +465,7 @@ async function requeueJobInternal(
   jobId: string,
   mode: "resume-frozen" | "rerun-current",
   humanRequestId?: string,
-  options?: { abandonCheckpoint?: boolean; recoveryAttemptId?: string },
+  options?: RequeueOptions & { recoveryAttemptId?: string },
 ): Promise<RequeueJobResult> {
   const result = await db.begin(async (rawTx) => {
     // SAFETY: postgres.js hands the transaction handle the same tagged-template
@@ -681,7 +690,7 @@ async function requeueJobInternal(
     }
     // A stopped ordinary run may have lost its finally hook. Carry its elapsed
     // time conservatively; never transfer an active clock to another owner.
-    const [previous] = await tx`SELECT id FROM job_attempts WHERE job_id=${jobId} ORDER BY attempt_no DESC LIMIT 1`;
+    const [previous] = await tx`SELECT id, status, attempt_no FROM job_attempts WHERE job_id=${jobId} ORDER BY attempt_no DESC LIMIT 1`;
     if (previous) await pauseHumanExecutionClock(tx,jobId,String(previous.id));
 
     // waiting_human may still own the previous active Attempt. Close it as an
@@ -748,6 +757,22 @@ async function requeueJobInternal(
     await tx`
       UPDATE canvas_nodes SET status = 'pending', updated_at = now()
       WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})`;
+    if (options?.manual) {
+      // 入队和审计同事务。不能跳过最新执行，向前搜索另一条失败记录。
+      const bind = previous?.status === status && FAILURE_STATUSES.some(value => value === status);
+      await options.manual.record(tx, {
+        action: options.manual.action,
+        projectId: String(job.project_id), resourceType: "job", resourceId: String(job.id),
+        before: { status },
+        after: {
+          status: "pending",
+          execution: mode === "rerun-current" ? "current_snapshot" : "frozen_snapshot",
+          snapshot_refreshed: mode === "rerun-current",
+          ...(abandonRequestId ? { abandoned_checkpoint: true } : {}),
+          ...(bind ? { source_attempt_id: previous.id, target_attempt_no: previous.attempt_no + 1 } : {}),
+        },
+      });
+    }
     if (recoveryAttemptId) {
       // This audit, the checkpoint generation, and pending become visible in
       // the same commit. A lost COMMIT response cannot create a second run.

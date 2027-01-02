@@ -9,7 +9,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
 import { assetCorrection, assetDelete, assetDetails, assetDirectory, assetPolicyResponses, assetRetentionSweep, assetUpdate, assetUpload, assetVersion } from "./domains/shared-assets/management-contract.js";
 import {
-  DeviceLeaseReleaseResponse, HumanRequestGuidance, LLM_PROVIDER_PROTOCOLS, MAX_PROVIDER_CONCURRENCY,
+  AttemptFailureCode, AttemptRecovery, DeviceLeaseReleaseResponse, HumanRequestGuidance, LLM_PROVIDER_PROTOCOLS, MAX_PROVIDER_CONCURRENCY,
   SharedAssetInputsList, TaskContract, TaskGoalReviewRequest, FindingVerifyStatusBody, VulnologyOverrideBody,
   RuntimeToolRequestStatusSchema, SupportToolRequestBody, SupportToolRequestResponse,
 } from "@deepsonar/shared-types";
@@ -35,6 +35,13 @@ import {
   WAITING_CATEGORIES,
   WAITING_CLASSIFICATION_STATUSES,
 } from "./domains/job-control/recovery-diagnostics.js";
+
+const AttemptDiagnosticProperties = {
+  failure_reason: { type: "string", nullable: true, enum: [...AttemptFailureCode.options, null],
+    description: "单次执行的结构化失败分类。other 表示现有记录未确认具体原因，非失败执行为 null。" },
+  recovery: { type: "string", nullable: true, enum: [...AttemptRecovery.options, null],
+    description: "重试方式与执行结果分别记录。准备重试和准入延期为 auto_provision_retry，auto_retry 包括有调度证据的重试、布尔交接标记与同次原因一致的验证回落，以及有调度器成功审计且精确绑定直接后继的原生只读摘要续做。交接证据冲突或缺失时不推断已交接。人工重跑必须有指向本次失败与直接后继的审计。尚未记录到后续执行为 none，有后续执行但来源未确认为 unknown，非失败执行为 null。" },
+};
 
 const TaskContractFeedbackSchema = {
   type: "object",
@@ -1221,7 +1228,25 @@ const OPS: Op[] = [
                   },
                 },
                 findings: { type: "object" },
-                jobs: { type: "object" },
+                jobs: {
+                  type: "object",
+                  properties: {
+                    failure_reasons: {
+                      type: "array", description: "近七个上海日历日结束的失败执行，按结构化失败码统计。",
+                      items: { type: "object", properties: {
+                        key: { type: "string", enum: AttemptFailureCode.options }, count: { type: "integer", minimum: 0 },
+                      } },
+                    },
+                    manual_recovery: {
+                      type: "object", required: ["manual_rerun", "recovered", "ratio"],
+                      properties: {
+                        manual_rerun: { type: "integer", minimum: 0, description: "人工重跑且直接后继成功的失败执行数" },
+                        recovered: { type: "integer", minimum: 0, description: "仅计人工重跑或平台自动恢复（含验证交接及原生只读摘要续做）来源明确且直接后继成功的失败执行数" },
+                        ratio: { type: "number", nullable: true, description: "manual_rerun / recovered，无符合条件的样本时为 null，不能按 0% 展示" },
+                      },
+                    },
+                  },
+                },
               },
             },
           },
@@ -2317,6 +2342,12 @@ const OPS: Op[] = [
         type: "object",
         required: ["human_request", "human_continuation"],
         properties: {
+          attempts: {
+            type: "array", description: "按执行序号倒序排列，诊断与设备绑定使用同一来源。",
+            items: { type: "object", properties: {
+              id: { type: "string", format: "uuid" }, attempt_no: { type: "integer" }, ...AttemptDiagnosticProperties,
+            } },
+          },
           gateway_stream_diagnostic: {
             type: "object", nullable: true,
             description: "同一次执行末次主请求的只读观测。仅跳过已确认的观察记忆请求，身份不明或审计无法唯一匹配时返回未知。HTTP 为网关所见，可能已由适配器转换。排队信号不能证明请求受理、执行、计费或允许重试。",
@@ -2329,7 +2360,7 @@ const OPS: Op[] = [
           },
           device_binding: {
             type: "object",
-            description: "#1211 设备绑定诊断：区分未声明需求、申请未发生、角色无需设备、已申请但未记录租约、设备失败码导致的申请失败、非设备 provision 失败的可疑未记录、有租约但无连接结果，并按 Attempt 分档（最多 20 个 Attempt、32 条租约，超出显式截断）。acquire_failed 只认 job_attempts.outcome_json.reason 里的设备失败码，不从「Attempt 失败」反推调用过 broker；lease_unrecorded 覆盖 job_attempts.status 中除 active 外的全部终态（succeeded/failed/timeout/orphan/cancelled/interrupted/unknown）与带错误记录的无租约情形，终态原因不复读原文。只读投影，不申请租约、不改调度判断；connection_result_recorded 为 false 时不得解释为连接失败。",
+            description: "#1211 设备绑定诊断：区分未声明需求、尚无执行记录、角色无需设备、申请进度未确认、设备申请失败、申请结果未记录及有租约但无连接结果，并按 Attempt 分档（最多 20 个 Attempt、32 条租约，超出显式截断）。acquire_failed 只认同次执行的结构化设备失败码（优先 outcome_json.reason，缺失时读取 state_json.outcome.reason），不从「Attempt 失败」反推调用过 broker；lease_unrecorded 覆盖 job_attempts.status 中除 active 外的全部终态（succeeded/failed/timeout/orphan/cancelled/interrupted/unknown）与带错误记录的无租约情形，终态原因不复读原文。只读投影，不申请租约、不改调度判断；connection_result_recorded 为 false 时不得解释为连接失败。",
             properties: {
               state: { type: "string", enum: ["not_declared", "not_attempted", "not_applying", "attempted_no_lease", "acquire_failed", "lease_unrecorded", "lease_recorded_unverified"] },
               reason: { type: "string" },
@@ -2341,12 +2372,11 @@ const OPS: Op[] = [
               leases_truncated: { type: "boolean" },
               attempts: {
                 type: "array", maxItems: 20,
-                description: "最近 20 个 Attempt 的独立分档（按 attempt_no 倒序）：顶层 state 跟随最新 Attempt；分档判定用全量租约计数，不依赖 32 条显示窗口。error 不在同一处复读，失败原因跟随本请求 attempts[].error。",
+                description: "最近 20 个 Attempt 的独立分档（按 attempt_no 倒序）：顶层 state 跟随最新 Attempt；分档判定用全量租约计数，不依赖 32 条显示窗口。不复读错误原文。",
                 items: { type: "object", properties: {
                   attempt_id: { type: "string", format: "uuid" },
                   attempt_no: { type: "integer", nullable: true },
-                  recovery: { type: "string", nullable: true, enum: ["auto_provision_retry", "manual_rerun", "none", "unknown", null],
-                    description: "失败轮次的恢复来源。后续已有轮次但缺少按次证据时为 unknown，非失败轮次为 null。" },
+                  ...AttemptDiagnosticProperties,
                   state: { type: "string", enum: ["not_declared", "not_attempted", "not_applying", "attempted_no_lease", "acquire_failed", "lease_unrecorded", "lease_recorded_unverified"] },
                   reason: { type: "string" },
                   leases: { type: "array", maxItems: 32, items: { type: "object" } },
@@ -2637,6 +2667,14 @@ const OPS: Op[] = [
     summary: "使用旧冻结快照重新执行（同 Job、新 Attempt）",
     description:
       "仅 failed/timeout/orphan/waiting_human。导入时由活动状态归档的 cancelled Job 返回 409 JOB_IMPORTED_READONLY，不可续跑。可恢复的导入 Job 仍须过当前治理 admission；身份漂移或当前配置无法解析时返回 409 SNAPSHOT_STALE，并提示调用 rerun-current。成功时保留画布和旧 Attempt/effect，清理执行元数据并原子转 pending。响应含 provenance。",
+    scope: "jobs:control",
+    tags: ["Jobs"],
+  },
+  {
+    method: "post",
+    path: "/jobs/{id}/rerun",
+    summary: "按创建时的冻结快照人工重跑",
+    description: "与 resume 共用快照、终态、预算和权限校验。成功入队时审计绑定最新失败执行与预期后继序号。保留历史执行和外部效果。",
     scope: "jobs:control",
     tags: ["Jobs"],
   },

@@ -2,7 +2,7 @@ import { sql } from "../../db.js";
 import { asJsonRecord } from "../../json-record.js";
 import { FINDING_DISPOSITIONS } from "../../finding-disposition.js";
 import { FINDING_VERIFY_KEYS, fillCountBuckets, type CountBucket } from "../finding-verification/project-findings-summary.js";
-import { DASHBOARD_CALENDAR_TIMEZONE } from "./overview.js";
+import { DASHBOARD_CALENDAR_TIMEZONE } from "./calendar.js";
 
 export const QUALITY_FINDING_COST_LIMIT = 50;
 export const QUALITY_SLICE_LIMIT = 16;

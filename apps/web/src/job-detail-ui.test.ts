@@ -30,7 +30,7 @@ test("未绑定、未领取、角色不适用与缺失诊断分别呈现", () =>
   assert.match(render(declared), /运行快照未包含画布需求/);
   const frozen = { ...declared, snapshot_requirement: declared.canvas_requirement };
   assert.match(render(frozen), /当前角色无需设备/);
-  assert.match(render({ ...frozen, role_matched: true }), /尚未申请租约/);
+  assert.match(render({ ...frozen, role_matched: true }), /尚未记录到租约申请/);
   assert.match(render({ ...frozen, state: "not_applying" }), /当前角色无需设备/);
 });
 
@@ -39,10 +39,10 @@ test("设备诊断只展示分类原因，截断的租约列表不改变历史�
     ...unbound, snapshot_requirement: { transport: "hdc" }, role_matched: true,
     state: "attempted_no_lease", attempts_truncated: true, leases_truncated: true, lease_count: 33,
     attempts: [
-      { attempt_id: "d", attempt_no: 4, state: "attempted_no_lease", reason: "尚无记录" },
-      { attempt_id: "c", attempt_no: 3, state: "lease_unrecorded", reason: "没有设备失败码" },
-      { attempt_id: "b", attempt_no: 2, state: "acquire_failed", reason: "申请被拒" },
-      { attempt_id: "a", attempt_no: 1, state: "lease_recorded_unverified", reason: "已记录租约" },
+      { attempt_id: "d", attempt_no: 4, state: "attempted_no_lease", reason: "尚无记录", failure_reason: null, recovery: null },
+      { attempt_id: "c", attempt_no: 3, state: "lease_unrecorded", reason: "无法确认是否申请", failure_reason: "task_contract_blocked", recovery: "unknown" },
+      { attempt_id: "b", attempt_no: 2, state: "acquire_failed", reason: "申请被拒", failure_reason: "device_not_authorized", recovery: "manual_rerun" },
+      { attempt_id: "a", attempt_no: 1, state: "lease_recorded_unverified", reason: "已记录租约", failure_reason: "context_window_exceeded", recovery: "auto_retry" },
     ],
     leases: [{ attempt_id: null, device_key: "emulator", rig_id: "lab", state: "released" }],
   };
@@ -52,10 +52,18 @@ test("设备诊断只展示分类原因，截断的租约列表不改变历史�
   ] };
   const html = renderToStaticMarkup(createElement(DeviceBindingView, props));
   assert.match(html, /<summary[^>]*>设备绑定 · 本次执行暂无租约记录/);
-  assert.match(html, /第 3 次执行 · 未记录租约申请结果/);
+  assert.match(html, /第 3 次执行 · 未记录租约申请结果.*?无法确认是否申请.*?任务条件未满足 · 恢复方式未确认/);
+  assert.match(html, /申请被拒.*?设备未授权 · 人工重跑/);
   assert.match(html, /第 2 次执行 · 设备租约申请失败<\/strong><p>申请被拒<\/p>/);
   assert.doesNotMatch(html, /资产准备错误|DatabaseError|INTERNAL_DB_DIAGNOSTIC/);
-  assert.match(html, /第 1 次执行 · 已记录租约，连接未验证/);
+  assert.match(html, /第 1 次执行 · 已记录租约，连接未验证.*?模型上下文超出上限 · 自动重试/);
+  const unmatched = renderToStaticMarkup(createElement(DeviceBindingView, { binding: {
+    ...binding, role_matched: false, state: "not_applying", leases: [], lease_count: 0,
+    attempts: [{ attempt_id: "e", attempt_no: 1, state: "not_applying", reason: "角色不在设备需求范围内",
+      failure_reason: "reaper_inflight_tool_stalled", recovery: "none" }],
+  } }));
+  assert.match(unmatched, /角色不在设备需求范围内.*?工具执行长时间没有进展 · 尚未记录到后续执行/);
+  assert.doesNotMatch(unmatched, /租约申请失败|连接失败/);
   assert.match(html, /执行归属未知 · lab \/ emulator · 已释放/);
   assert.match(html, /最近 4 次执行/);
   assert.match(html, /共 33 条租约，仅显示最近 1 条/);

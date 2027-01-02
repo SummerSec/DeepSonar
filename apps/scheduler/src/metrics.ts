@@ -3,6 +3,7 @@
  * Level A 单节点设计：无外部依赖；多实例时需换 pushgateway/OTel。
  */
 import { sql } from "./db.js";
+import { loadAttemptFailures } from "./attempt-failures.js";
 
 const counters = new Map<string, number>();
 const processGauges = new Map<string, number>();
@@ -187,6 +188,13 @@ const GAUGES: Record<string, Gauge> = {
 
 /** 带标签的抓取期 gauge（#954）：低基数标签（源名）按行展开，缺省无样本即不输出。 */
 const LABELED_GAUGES: Record<string, LabeledGauge> = {
+  deepsonar_job_attempt_failures_7d: {
+    help: "近七个上海日历日内的失败执行数；仅来源明确且紧接的执行成功时 recovered 为 true",
+    query: async () => (await loadAttemptFailures(null)).map(({ failure_code, recovery, recovered, count }) => ({
+      labels: { failure_code, recovered: String(recovered), recovery },
+      value: count,
+    })),
+  },
   deepsonar_skill_source_age_seconds: {
     help: "Seconds since the last successful verification of the approved trusted+enabled Skill source; +Inf when never verified",
     query: async () => (await sql<Array<{ name: string; age: number | string | null }>>`

@@ -2,6 +2,7 @@ import { useStreamScope } from "./use-stream-scope";
 import { RuntimeProcessEvidenceView } from "./RuntimeProcessEvidence";
 import { GatewayStreamDiagnosticView } from "./GatewayStreamDiagnosticView";
 import { DeviceBindingView } from "./DeviceBindingView";
+import { AttemptFailureList } from "./AttemptFailure";
 import { CliBadge } from "./components/CliBadge";
 import { useJobRerun, CredentialRepairNotice } from "./useJobRerun";
 import { ArrowClockwise, PaperPlaneTilt, Stop, X } from "@phosphor-icons/react";
@@ -151,6 +152,7 @@ function ExecutionLedgerView({ detail, canAdminSettle = false, onSettled }: { de
         <ConfigField label="外部效果" value={effectSummary} />
         <ConfigField label="用量记录" value={detail.usage.length ? `最近 ${detail.usage.length} 条` : "—"} />
       </div>
+      <AttemptFailureList attempts={detail.attempts} />
       <JobUsageLedgerView usage={detail.usage} />
       <div className="font-mono text-[11px] text-zinc-400">
         <span className="text-zinc-600">增量投递：</span>
