@@ -445,7 +445,7 @@ export function classifyHubSnapshotControlError(
         );
       }
 
-      if (name === "ProviderCredentialResolveError" && errCode && repair) {
+      if ((name === "ProviderCredentialResolveError" || name === "ModelCoolingDownError") && errCode && repair) {
         const category = safeRepairCategory(repair.category);
         const repairPath = typeof repair.path === "string" ? repair.path : "";
         const target = repairPath === "model_ref"

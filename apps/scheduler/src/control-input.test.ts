@@ -4,6 +4,7 @@ import { HubDecisionPayload, RepairFeedback, buildRepairFeedback } from "@deepso
 import { UnsupportedAgentRuntimeProfileError } from "./agent-runtime-profile.js";
 import { controlSchemaRejection } from "./domains/platform-api/repair.js";
 import { ProviderCredentialResolveError } from "./domains/provider-adapter/resolve-credential.js";
+import { ModelCoolingDownError } from "./domains/provider-adapter/model-catalog-health.js";
 import {
   CHROME_RUNTIME_IMAGE_KEYS,
   ChromeRuntimeEgressRequiredError,
@@ -67,6 +68,22 @@ test("#1946 classifyHubSnapshotControlError converts ModelCatalogMismatchError w
     cause_code: "model_not_in_catalog",
     allowed: ["gpt-5", "claude-sonnet-4"],
   });
+});
+
+test("#2199 冻结时模型冷却，管理端与 Hub 均获得可修正的选模反馈", () => {
+  const wrapped = new SnapshotUnresolvableError(new ModelCoolingDownError("private-route/model"));
+  const classified = classifyHubSnapshotControlError(wrapped, { intentPathPrefix: "intents.1" });
+  assert.ok(classified);
+  assert.equal(wrapped.repair?.category, "model_correctable");
+  assert.equal(wrapped.repair?.path, "model_ref");
+  const fields = controlInputRejectionFields(classified);
+  assert.equal(fields.statusCode, 422);
+  assert.equal(fields.errorCode, "invalid_model");
+  assert.equal(fields.path, "intents.1.model_ref");
+  assert.equal(fields.retryable, true);
+  assert.equal(fields.category, "model_correctable");
+  assert.equal(fields.next_action, "list_available_providers_and_resubmit");
+  assert.doesNotMatch(JSON.stringify([wrapped.repair, fields]), /private-route/);
 });
 
 test("#1946 classifyHubSnapshotControlError preserves ProviderCredentialResolveError categories and paths", () => {

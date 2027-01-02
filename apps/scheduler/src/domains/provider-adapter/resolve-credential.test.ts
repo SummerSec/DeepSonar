@@ -113,6 +113,27 @@ test("#2199 显式 Pi 路由命中上游模型冷却时，不借候选模型或�
   }
 });
 
+test("#2199 负载读取后复查已选身份，同时保留 Pi 路由和用于容量检查的上游 ID", async () => {
+  const rows = [CRED_A, CRED_B].map(id => ({ ...baseRow(id), settings_config_json: {
+    providers: { selected: { models: [{ id: "group/load" }] }, other: { models: [{ id: "group/load" }] } },
+  } }));
+  const db = dbWith(rows);
+  const modelRef = "selected/group/load";
+  const input = { projectId: "project", agentCli: "pi", modelRef, allowlist: allowlist({ default_credential_id: CRED_A }) };
+  const selected = await resolveProviderCredentialForJob({ ...input, db,
+    selectModel: credential => selectCredentialSnapshotModel({ credential, modelRef, explicitModelRef: modelRef }) });
+  assert.equal(selected?.resolved_upstream_model, "group/load");
+  assert.equal(selected?.selected_model_ref, modelRef);
+  await assert.rejects(resolveProviderCredentialForJob({ ...input, selectModel: () => modelRef,
+    db: async strings => {
+      const result = await db(strings);
+      if (strings.join("").includes("AS assigned_jobs")) coolDownModel(CRED_A, "group/load");
+      return result;
+    },
+  }), error => error instanceof ProviderCredentialResolveError && error.repair.category === "model_correctable"
+    && error.repair.path === "model_ref" && error.repair.next_action === "list_available_providers_and_resubmit");
+});
+
 test("#2199 默认账号所有候选冷却，不能绕过默认身份选异构账号", async () => {
   const source = { ...baseRow(CRED_A), settings_config_json: { models: [{ id: "cold" }] } };
   coolDownModel(source.id, "cold");

@@ -10,7 +10,7 @@ import type { ProjectAgentAllowlist } from "../project-agent-allowlist/policy.js
 import { readCredentialCapacities, type CredentialCapacity } from "./credential-capacity.js";
 import type { RoleRuntimeSnapshotTransaction } from "../role-runtime-snapshot/ports.js";
 import { bareUpstreamModelId, ModelCatalogMismatchError } from "../../provider-effective-model.js";
-import { modelCoolingDown, ModelCoolingDownError } from "./model-catalog-health.js";
+import { modelCoolingDown, modelCoolingDownRepair, ModelCoolingDownError } from "./model-catalog-health.js";
 import { hasNativeDialectForCli, resolveCredentialSelectableModels } from "./unified-gateway.js";
 
 export type ResolveProviderCredentialInput = {
@@ -55,7 +55,8 @@ export type ResolvedProviderCredential = {
   selection?: CredentialSelection;
   /** Resolved concrete Agent CLI for this Job (from credential pin or project/Hub preference). */
   resolved_agent_cli?: CurrentAgentCli;
-  /** 与本次账号准入、冷却及容量核对使用同一个上游模型。 */
+  /** 原生路由引用用于构造 CLI 配置，上游 ID 用于容量和冷却核对。 */
+  selected_model_ref?: string | null;
   resolved_upstream_model?: string | null;
   id: string;
   name: string;
@@ -490,14 +491,15 @@ export async function resolveProviderCredentialForJob(
     if (model && modelCoolingDown(row.id, model)) cooling.add(row.id);
   }
   selectable = selectable.filter(row => !cooling.has(row.id));
-  if (!selectable.length) throwResolve("provider_credential_health_unavailable", {
-    message: "上游已明确拒绝该模型。请重新查询可用模型后再提交，或等待冷却结束。",
-    path: "model_ref", expected: { kind: "available_provider_model" }, observed: { unavailable_count: cooling.size },
-    next_action: "list_available_providers_and_resubmit", category: "model_correctable",
-  });
+  const rejectCooling = (count: number): never => {
+    const repair = modelCoolingDownRepair(count);
+    throw new ProviderCredentialResolveError(repair.code, repair);
+  };
+  if (!selectable.length) rejectCooling(cooling.size);
   const select = (row: ResolvedProviderCredential, reason: CredentialSelection["reason"]): ResolvedProviderCredential => ({
     ...row,
     resolved_agent_cli: resolveCliForRow(row) ?? undefined,
+    selected_model_ref: input.selectModel ? selectedModels.get(row.id) : modelNeed,
     resolved_upstream_model: models.get(row.id) ?? null,
     selection: { schema: "deepsonar.credential-selection/v1", observed_at: new Date().toISOString(),
       selected_credential_id: row.id, reason,
@@ -538,7 +540,13 @@ export async function resolveProviderCredentialForJob(
     || (counts.get(a.id)?.assigned ?? 0) - (counts.get(b.id)?.assigned ?? 0)
     || Number(b.id === defaultId) - Number(a.id === defaultId)
     || a.id.localeCompare(b.id));
-  if (ranked[0]) return select(ranked[0], ranked[0].id === defaultId ? "default" : "capacity");
+  const chosen = ranked[0];
+  if (chosen) {
+    // 负载查询期间可能进入冷却，不得改选未经本次容量核对的模型。
+    const model = models.get(chosen.id);
+    if (model && modelCoolingDown(chosen.id, model)) rejectCooling(1);
+    return select(chosen, chosen.id === defaultId ? "default" : "capacity");
+  }
   if (input.allowCapacityWait) {
     // A zero quota cannot clear by releasing occupancy. Prefer a temporarily
     // full peer for a new Job, without rotating frozen or heterogeneous identities.
