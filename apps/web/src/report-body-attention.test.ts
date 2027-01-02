@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { projectPlanGaps, withPlanGapReport, type PlanGapReport } from "../../scheduler/src/domains/plan-protocol/gap-projection.js";
-import { goalReportMarkdown } from "../../scheduler/src/report-outcome-projection.js";
+import { goalReportMarkdown, outcomeSarifProperties } from "../../scheduler/src/report-outcome-projection.js";
 import { projectTaskOutcomeReport } from "../../scheduler/src/task-outcome-report.js";
 import {
   disposedFindingLabel,
@@ -21,19 +21,21 @@ const plan: PlanGapReport = {
 };
 const review = goalReportMarkdown(outcome, [], { risk: "技术证据必须可读" });
 const conclusion = "## 结论\n\n保留结论与下一步。";
+const nativeReport = {
+  id: "r2097", status: "succeeded", input_uri: "reports/c/v1/report-input.json", report_job_id: "job",
+  summary_json: { generated_at: "2027-01-01T00:00:00Z", asset_citations_recorded: true, task_outcome: outcomeSarifProperties(outcome) },
+} as const;
+const noReview = { ...nativeReport, summary_json: { ...nativeReport.summary_json, task_outcome: outcomeSarifProperties(undefined) } };
 
-for (const [name, trusted, audit, expected] of [
-  ["计划审计", conclusion, plan, [plan]],
-  ["目标评审", review, undefined, [outcome]],
-  ["评审和审计", review, plan, [outcome, plan]],
+for (const [name, audit, expected] of [
+  ["目标评审", undefined, [outcome]],
+  ["评审和审计", plan, [outcome, plan]],
 ] as const) {
-  test(`#2097 ${name}：只收起完整的系统 JSON，保留风险、截断提示和未闭合尾部`, () => {
-    const untrusted = "正文第一段没有标题。\n\n### 待人工确认\n\n保留风险。\n\n````json\n未闭合的原文";
-    const markdown = withPlanGapReport({ trusted, untrusted }, audit);
-    const result = projectTaskReportBody(markdown);
+  test(`#2097 ${name}：只收起完整的系统 JSON，保留风险、截断提示和技术证据`, () => {
+    const markdown = withPlanGapReport({ trusted: review }, audit);
+    const result = projectTaskReportBody(markdown, undefined, nativeReport);
     assert.equal(result.hasFoldedContent, true);
     assert.equal(result.rawMarkdown, markdown);
-    assert.ok(result.primaryMarkdown.endsWith(untrusted));
     assert.match(result.primaryMarkdown, /下一步/);
     assert.doesNotMatch(result.primaryMarkdown, /canvas_plan_audits|goal_assessment|satisfied|confirmed|eligible/);
     if (audit) {
@@ -42,10 +44,20 @@ for (const [name, trusted, audit, expected] of [
       assert.match(result.primaryMarkdown, /原文保留 submit_plan/);
       assert.doesNotMatch(result.primaryMarkdown, /unknown|done\/complete/);
     }
-    if (trusted === review) assert.match(result.primaryMarkdown, /技术证据必须可读/);
+    assert.match(result.primaryMarkdown, /技术证据必须可读/);
     assert.deepEqual(result.details.map((item) => item.json), expected.map((data) => JSON.stringify(data, null, 2)));
   });
 }
+
+test("#2097 已核实的空计划只保留中文说明，不生成空详情", () => {
+  const markdown = withPlanGapReport({ trusted: review }, { ...plan, entries: [] });
+  const result = projectTaskReportBody(markdown, undefined, nativeReport);
+  assert.deepEqual(result.details.map(detail => detail.id), ["review"]);
+  assert.match(result.primaryMarkdown, /没有可用的计划审计记录/);
+  assert.doesNotMatch(result.primaryMarkdown, /unknown|done\/complete/);
+  assert.equal(result.rawMarkdown, markdown);
+  assert.equal(projectTaskReportBody(markdown).primaryMarkdown, markdown);
+});
 
 test("#2097 普通报告、正文同名标题、围栏内示例和残缺数据不折叠", () => {
   const generated = withPlanGapReport({ trusted: conclusion }, plan);
@@ -61,9 +73,45 @@ test("#2097 普通报告、正文同名标题、围栏内示例和残缺数据�
     assert.equal(result.primaryMarkdown, markdown);
   }
   const tail = `${sameTitle}\n\n${generated}\n\n结尾风险`;
-  const result = projectTaskReportBody(`${generated}\n\n${tail}`);
-  assert.equal(result.details.length, 1);
-  assert.ok(result.primaryMarkdown.endsWith(tail));
+  const body = `${generated}\n\n${tail}`;
+  assert.equal(projectTaskReportBody(body, undefined, noReview).primaryMarkdown, body);
+});
+
+test("#2097 没有来源、历史导入及未绑定的报告，即使全文相同也保留数据", () => {
+  const markdown = withPlanGapReport({ trusted: review }, plan);
+  for (const report of [undefined, noReview, { ...nativeReport, report_job_id: null },
+    { ...nativeReport, input_uri: "archive:sha256:history", summary_json: { ...nativeReport.summary_json, import_origin: {} } },
+    { ...nativeReport, summary_json: { ...nativeReport.summary_json, asset_citations_recorded: false } },
+  ]) {
+    const result = projectTaskReportBody(markdown, undefined, report);
+    assert.equal(result.details.length, 0);
+    assert.equal(result.primaryMarkdown, markdown);
+  }
+});
+
+test("#2097 审计条目、必填字段、枚举或围栏不完整时保留原文", () => {
+  const markdown = withPlanGapReport({ trusted: review }, plan);
+  const entry = plan.entries[0];
+  for (const data of [
+    { ...plan, entries: [{}] }, { ...plan, entries: [{ ...entry, job_id: "" }] },
+    { ...plan, entries: [{ ...entry, availability: "other" }] }, { ...plan, entries: [{ ...entry, audit: {} }] },
+    { ...plan, truncated: undefined }, { ...plan, limit: undefined },
+  ]) {
+    const text = markdown.replace(JSON.stringify(plan, null, 2), JSON.stringify(data, null, 2));
+    const result = projectTaskReportBody(text, undefined, nativeReport);
+    assert.equal(result.details.length, 1);
+    assert.ok(result.primaryMarkdown.includes(JSON.stringify(data, null, 2)));
+  }
+  for (const data of [{ ...outcome, goal_assessment: "done" }, { ...outcome, mode: "invalid-mode" },
+    { ...outcome, submission_eligibility: "yes" }, { ...outcome, findings: [{}] }, { ...outcome, truncated: undefined },
+    { ...outcome, criteria: [{ id: "c", assessment: "done" }] }, { ...outcome, contract_basis: undefined },
+  ]) {
+    const text = review.replace(JSON.stringify(outcome, null, 2), JSON.stringify(data, null, 2));
+    assert.equal(projectTaskReportBody(text, undefined, nativeReport).primaryMarkdown, text);
+  }
+  for (const text of [markdown.slice(0, -1), markdown + "json", markdown.replace('"v": 1', '"v":')]) {
+    assert.match(projectTaskReportBody(text, undefined, nativeReport).primaryMarkdown, /canvas_plan_audits/);
+  }
 });
 
 const SAMPLE_REPORT = `# 安全评估报告

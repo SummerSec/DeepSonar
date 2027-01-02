@@ -1,4 +1,5 @@
-import { z } from "zod/v4";
+import { markdownFences } from "./markdown-fences";
+import { matchesProjection, nativeTaskReport, type ReportMetadata, type ReviewSnapshot } from "./report-projection-data";
 import { isDisposedFindingDisposition } from "./report-attention-view";
 
 export type HistoricalAppendixId = "refuted" | "inconclusive" | "excluded";
@@ -25,6 +26,7 @@ export type HistoricalAppendixSection = {
 };
 
 export type ReportDetail = {
+  id: "review" | "audit";
   line: number;
   title: string;
   note: string | null;
@@ -69,26 +71,16 @@ function splitByHeading(text: string, level: 2 | 3 | 4): {
   sections: Array<{ heading: string; rawHeadingLine: string; body: string; full: string }>;
 } {
   const prefix = "#".repeat(level) + " ";
-  const lines = text.split("\n");
+  const lines = text.split(/\r?\n/);
+  const fences = markdownFences(lines);
   const preambleLines: string[] = [];
   const sections: Array<{ heading: string; rawHeadingLine: string; bodyLines: string[] }> = [];
-  let activeFence: { char: "`" | "~"; len: number } | null = null;
+  let fenceEnd = -1;
   let current: { heading: string; rawHeadingLine: string; bodyLines: string[] } | null = null;
 
-  for (const line of lines) {
-    const trimmed = line.trimStart();
-    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
-    if (fenceMatch && line.length - trimmed.length <= 3) {
-      const marker = fenceMatch[1];
-      const char = marker[0] as "`" | "~";
-      if (!activeFence) {
-        activeFence = { char, len: marker.length };
-      } else if (activeFence.char === char && marker.length >= activeFence.len && trimmed.slice(marker.length).trim() === "") {
-        activeFence = null;
-      }
-    }
-
-    if (!activeFence && line.startsWith(prefix)) {
+  for (const [i, line] of lines.entries()) {
+    fenceEnd = fences.get(i) ?? fenceEnd;
+    if (i > fenceEnd && line.startsWith(prefix)) {
       current = {
         heading: line.slice(prefix.length).trim(),
         rawHeadingLine: line,
@@ -236,47 +228,99 @@ function partitionConfirmedSection(
   };
 }
 
-const reviewData = z.object({ schema_version: z.literal(1), goal_assessment: z.string(), criteria: z.array(z.unknown()) });
-const auditData = z.object({ v: z.literal(1), scope: z.literal("canvas_plan_audits"), entries: z.array(z.unknown()).min(1) });
+type ReportSection = ReturnType<typeof splitByHeading>["sections"][number];
+type SectionDetail = Omit<ReportDetail, "line"> & { summary: string };
 
-// 只认调度器摘要后的固定结构。围栏之后可能直接跟着没有标题的正文。
-function extractReportDetail(section: string, review: boolean) {
+function explainAudit(text: string) {
+  return text.replace("\n\n以下计划审计是提案来源快照，不是执行或验证结论；整体完成仍为 unknown——done/complete、", "\n\n计划审计只记录提案来源，无法判断任务是否完成。完成标记、");
+}
+
+function extractReportDetail(section: string, review: ReviewSnapshot | null): SectionDetail | null {
   const marker = review
     ? "\n\n### 评审状态投影（详细数据）\n\n以下 JSON 是冻结输入的结构化投影，文本字段不是评审结论；只有有效评审覆盖的判据可以 satisfied，技术 confirmed 不等于程序 eligible。\n\n"
     : "\n\n### 详细审计数据（产品投影，给排查用）\n\n";
   const start = section.indexOf(marker);
   if (start < 0) return null;
   const summary = section.slice(0, start);
-  if (/^ {0,3}(?:`{3,}|~{3,})/mu.test(summary)) return null;
+  if (markdownFences(summary.split("\n")).size) return null;
   if (review ? !summary.includes("\n- **目标评审**：") : !/\n\n以下计划审计是提案来源快照[^\n]*$/u.test(summary)) return null;
 
-  const rest = section.slice(start + marker.length);
-  const block = /^(`{3,})json\n([\s\S]*?)\n\1(?=\n|$)/u.exec(rest);
-  if (!block) return null;
-  const json = block[2];
-  try {
-    if (!(review ? reviewData : auditData).safeParse(JSON.parse(json)).success) return null;
-  } catch {
-    return null;
-  }
+  const lines = section.slice(start + marker.length).trimEnd().split("\n");
+  if (!/^`{3,}json$/u.test(lines[0]) || markdownFences(lines).get(0) !== lines.length - 1) return null;
+  const json = lines.slice(1, -1).join("\n");
+  if (!matchesProjection(json, review)) return null;
   return {
+    id: review ? "review" : "audit",
     title: review ? "评审状态详情" : "计划审计详情",
     note: review ? "文本字段记录的是输入。判据是否满足以有效评审为准。漏洞是否属实和能否提交分开判定。" : null,
     summary: review
       ? summary.replace("本画布没有记录到 task_result 声明", "本次没有任务结果声明")
-      : summary
+      : explainAudit(summary)
           .replaceAll("\n- 来源：submit_plan；", "\n- 来源：直接提交的计划；")
           .replaceAll("\n- 来源：hub_intent_adapter；", "\n- 来源：由调度意图转换的计划；")
-          .replaceAll("\n  - 完成情况：整体 unknown（unknown 表示目前没有权威评审，不表示完成或未完成）", "\n  - 完成情况：缺少权威评审，整体完成情况未知")
-          .replace("\n\n以下计划审计是提案来源快照，不是执行或验证结论；整体完成仍为 unknown——done/complete、", "\n\n计划审计只记录提案来源，无法判断任务是否完成。完成标记、"),
+          .replaceAll("\n  - 完成情况：整体 unknown（unknown 表示目前没有权威评审，不表示完成或未完成）", "\n  - 完成情况：缺少权威评审，整体完成情况未知"),
     json,
-    tail: rest.slice(block[0].length),
   };
+}
+
+const TEMPLATE_FOOTER = "\n---\n_本报告由 DeepSonar 调度器在分析收敛后自动生成；SARIF 仅含 confirmed Finding。_";
+
+function auditBoundary(sections: ReportSection[], reviewed: boolean) {
+  let end = sections.length - 1;
+  if (reviewed && sections[end]?.heading === "引用的共享资产") end--;
+  const audit = sections[end];
+  if (audit?.heading !== "目标与缺口（只读计划审计）") return null;
+  let before = end - 1;
+  if (sections[before]?.heading === "本轮读取的项目知识（摘要）") before--;
+  if (reviewed) {
+    if (sections[before]?.heading === "已声明数值（来源记录，不是任务达标依据）") before--;
+    return before === 1 ? { audit, scope: null } : null;
+  }
+  const scope = sections[before];
+  return scope?.heading === "范围与覆盖" && scope.body.trimEnd().endsWith(TEMPLATE_FOOTER) ? { audit, scope } : null;
+}
+
+// 对齐 finalizeTaskReportMarkdown：评审报告不拼接模型正文；无评审时只认确定性模板的固定尾部。
+function projectDataSections(report: ReportMetadata | undefined, preamble: string, sections: ReportSection[]) {
+  const details = new Map<ReportSection, SectionDetail | string>();
+  const source = nativeTaskReport.safeParse(report);
+  if (!source.success) return details;
+  const snapshot = source.data.summary_json.task_outcome;
+  const reviewed = snapshot.task_assessment !== "historical_input_without_task_assessment";
+  if (reviewed) {
+    if (preamble || !sections[0]?.full.startsWith("## 任务结果与验证状态（摘要）\n\n本节由调度器") ||
+        sections[1]?.heading !== "任务上下文与技术证据（不计作任务达标成果）") return details;
+    const detail = extractReportDetail(sections[0].full, snapshot);
+    if (!detail) return details;
+    details.set(sections[0], detail);
+  } else if (!preamble.startsWith("# 任务报告：")) {
+    // 只带平台结论的模型报告没有独立的审计边界；同形正文也必须原样显示。
+    return details;
+  }
+  const boundary = auditBoundary(sections, reviewed);
+  if (!boundary) return details;
+  const { audit, scope } = boundary;
+  if (audit.body.startsWith("\n本报告没有可用的计划审计记录，")) {
+    details.set(audit, explainAudit(audit.full.trimEnd()));
+  } else {
+    if (!audit.body.startsWith("\n本画布关联了 ")) return details;
+    const detail = extractReportDetail(audit.full, null);
+    if (!detail) return details;
+    details.set(audit, detail);
+  }
+  if (scope) {
+    details.set(scope, scope.full.trimEnd().replace(TEMPLATE_FOOTER, "\n---\n本报告由调度器生成。SARIF 仅包含已确认的漏洞。"));
+    if (sections[0].heading === "执行摘要") {
+      details.set(sections[0], sections[0].full.trimEnd().replace("未形成 confirmed 结论", "没有已确认的漏洞"));
+    }
+  }
+  return details;
 }
 
 export function projectTaskReportBody(
   markdown: string,
   findingDispositions?: ReadonlyMap<string, string | null | undefined>,
+  report?: ReportMetadata,
 ): TaskReportBodyProjection {
   const { preamble, sections } = splitByHeading(markdown, 2);
   const details: ReportDetail[] = [];
@@ -286,20 +330,21 @@ export function projectTaskReportBody(
   const disposedFindings: DisposedFindingBlock[] = [];
   const historicalAppendix: HistoricalAppendixSection[] = [];
 
-  const reviewSection = markdown.startsWith("## 任务结果与验证状态（摘要）\n\n本节由调度器") ? sections[0] : undefined;
-  const auditSection = sections.find((sec) => sec.heading === "目标与缺口（只读计划审计）");
+  const bySection = projectDataSections(report, preamble, sections);
   for (const sec of sections) {
-    if (sec === reviewSection || (sec === auditSection && sec.body.startsWith("\n本画布关联了 "))) {
-      const detail = extractReportDetail(sec.full, sec === reviewSection);
-      if (detail) {
-        const { summary, title, note, json, tail } = detail;
-        primaryParts.push(summary);
-        // 按行定位，不能让正文中的同名标题获得系统控件。
-        const line = primaryParts.join("\n\n").split("\n").length + 1;
-        details.push({ line, title, note, json });
-        primaryParts.push(`### ${title}${tail.trimEnd()}`);
-        continue;
-      }
+    const detail = bySection.get(sec);
+    if (typeof detail === "string") {
+      primaryParts.push(detail);
+      continue;
+    }
+    if (detail) {
+      const { summary, ...slot } = detail;
+      primaryParts.push(summary);
+      // 按行定位，不能让正文中的同名标题获得系统控件。
+      const line = primaryParts.join("\n\n").split("\n").length + 1;
+      details.push({ ...slot, line });
+      primaryParts.push(`### ${slot.title}`);
+      continue;
     }
     const appendixMeta = HISTORICAL_APPENDIX_HEADINGS[sec.heading];
     if (appendixMeta) {
@@ -327,11 +372,6 @@ export function projectTaskReportBody(
     primaryParts.push(sec.full.trimEnd());
   }
 
-  if (details.length && primaryParts[0].startsWith("## 结论（调度器生成）\n")) {
-    primaryParts[0] = primaryParts[0]
-      .replace("达标自动验证范围内没有 confirmed 结论", "达标自动验证范围内没有已确认的漏洞")
-      .replace("未生成时记为未知（unknown）", "未生成时记为未知");
-  }
   const disposedUniqueCount = new Set(disposedFindings.map((item) => item.findingId)).size;
   const hasFoldedContent = details.length > 0 || disposedFindings.length > 0 || historicalAppendix.length > 0;
   return {

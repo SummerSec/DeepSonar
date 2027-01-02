@@ -7,7 +7,9 @@ import { api } from "../api";
 import { ReportContent, ReportDownloads } from "./ReportContent";
 import { finalizeTaskReportMarkdown, type ReportInput } from "../../../scheduler/src/report.js";
 import { projectTaskOutcomeReport } from "../../../scheduler/src/task-outcome-report.js";
-import { projectPlanGaps } from "../../../scheduler/src/domains/plan-protocol/gap-projection.js";
+import { projectPlanGaps, withPlanGapReport } from "../../../scheduler/src/domains/plan-protocol/gap-projection.js";
+import { outcomeSarifProperties } from "../../../scheduler/src/report-outcome-projection.js";
+import { extractMarkdownHeadings } from "./interactions/ScrollSpyToc";
 
 function setupDom() {
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://127.0.0.1/" });
@@ -31,9 +33,9 @@ function findButton(container: HTMLElement, text: string): HTMLButtonElement | u
   return [...container.querySelectorAll("button")].find((btn) => btn.textContent?.includes(text));
 }
 
-test("#2097 任务报告原位展开两类数据，完整原文与下载字节不变", async (t) => {
+function reportInput(): ReportInput {
   const task = { canvas_id: "c", project_id: "p", title: "技术证据保留在正文", goal: "核对结果", kind: "standard", effective_finding_protocol: null } as const;
-  const input: ReportInput = {
+  return {
     task,
     task_outcome: projectTaskOutcomeReport({
       projectId: task.project_id, canvasId: task.canvas_id, canvasExists: true, canvasContract: null, findings: [], availableEvidenceRefs: [],
@@ -43,24 +45,39 @@ test("#2097 任务报告原位展开两类数据，完整原文与下载字节�
     findings: [], confirmed_findings: [], needs_human_findings: [], refuted_findings: [], inconclusive_findings: [], excluded_findings: [],
     seed_findings: [], scope_and_coverage: {}, evidence: [],
   };
+}
+
+const interactiveReport = 'root = ReportDocument("快照交互报告", "本次报告", "high", "需要核对记录。", [metrics])\nmetrics = MetricGrid([{label: "待核对记录", value: "1", tone: "neutral"}])';
+
+function metadata(input: ReportInput) {
+  return {
+    id: "r2097", status: "succeeded", report_job_id: "job", input_uri: "reports/c/v1/report-input.json",
+    summary_json: { generated_at: "2027-01-01T00:00:00Z", asset_citations_recorded: true, task_outcome: outcomeSarifProperties(input.task_outcome) },
+  } as const;
+}
+
+test("#2097 任务报告原位展开两类数据，完整原文与下载字节不变", async (t) => {
+  const input = reportInput();
   const { markdown } = finalizeTaskReportMarkdown(input, "");
-  const tail = "首段风险仍在。\n\n### 计划审计详情\n\n正文同名标题\n\n```json\n未闭合";
-  const auditOnly = finalizeTaskReportMarkdown({ ...input, task_outcome: undefined }, tail).markdown;
   const { rootEl, cleanup } = setupDom();
   const root = createRoot(rootEl);
   const reads: string[] = [];
   t.mock.method(globalThis, "fetch", async (url: string) => {
     if (url.endsWith("/citations")) return Response.json({ recorded: true, items: [] });
     reads.push(url);
-    return new Response(url.includes("/audit/") ? auditOnly : markdown, { headers: { "Content-Type": "text/markdown" } });
+    return new Response(markdown, { headers: { "Content-Type": "text/markdown" } });
   });
   const createURL = t.mock.method(URL, "createObjectURL");
   const click = t.mock.method(window.HTMLAnchorElement.prototype, "click", () => {});
   try {
     await act(async () => {
-      root.render(<><ReportContent reportId="r2097" reportKind="task_report" /><ReportDownloads reportId="r2097" /></>);
+      root.render(<><ReportContent reportId="r2097" reportKind="task_report" taskReport={metadata(input)} /><ReportDownloads reportId="r2097" /></>);
     });
     assert.equal(findButton(rootEl, "聚焦正文")?.getAttribute("aria-pressed"), "true");
+    const view = rootEl.querySelector<HTMLElement>(".markdown-view")!;
+    await act(async () => findButton(view, "原文")!.click());
+    assert.ok(view.querySelector("pre")?.textContent === markdown);
+    await act(async () => findButton(view, "渲染")!.click());
     assert.match(rootEl.textContent!, /目标评审[\s\S]*下一步[\s\S]*技术证据保留在正文[\s\S]*目标与缺口/);
     assert.doesNotMatch(rootEl.textContent!, /goal_assessment|canvas_plan_audits|\b(?:satisfied|confirmed|eligible)\b/);
     for (const [label, data] of [["评审状态", input.task_outcome], ["计划审计", input.plan_gaps]] as const) {
@@ -89,17 +106,142 @@ test("#2097 任务报告原位展开两类数据，完整原文与下载字节�
     assert.match(rootEl.textContent!, /goal_assessment[\s\S]*canvas_plan_audits/);
     await act(async () => findButton(rootEl.querySelector<HTMLElement>(".markdown-view")!, "原文")!.click());
     assert.equal(rootEl.querySelector("pre")?.textContent, markdown);
-
-    await act(async () => root.render(<ReportContent reportId="audit" reportKind="task_report" scrollContainer={null} />));
-    const body = rootEl.querySelector(".markdown-view-body")!;
-    assert.equal(body.querySelectorAll(".attn-bucket-toggle").length, 1);
-    assert.doesNotMatch(body.textContent!, /canvas_plan_audits|\bconfirmed\b/);
-    assert.match(body.textContent!, /结论[\s\S]*下一步[\s\S]*计划审计详情[\s\S]*首段风险仍在[\s\S]*正文同名标题[\s\S]*未闭合/);
   } finally {
     await act(async () => root.unmount());
     cleanup();
   }
 });
+
+test("#2097 默认聚焦时原文和复制直接读取冻结正文，摘要包含两种详情", async (t) => {
+  const input = reportInput();
+  const { markdown } = finalizeTaskReportMarkdown(input, "");
+  const { rootEl, cleanup } = setupDom();
+  const root = createRoot(rootEl);
+  t.mock.method(api, "reportCitations", async () => ({ recorded: true, items: [] }));
+  t.mock.method(api, "reportMarkdown", async () => markdown);
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  let copied = "";
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { copied = text; } } });
+  try {
+    const taskReport = metadata(input);
+    await act(async () => root.render(<ReportContent reportId="other" reportKind="task_report" taskReport={taskReport} />));
+    assert.ok(!rootEl.querySelector(".attn-bucket-toggle"));
+    assert.match(rootEl.textContent!, /goal_assessment[\s\S]*canvas_plan_audits/);
+    t.mock.method(api, "reportOpenUI", async () => interactiveReport);
+    await act(async () => root.render(<ReportContent reportId="r2097" reportKind="task_report" taskReport={taskReport} hasOpenUI />));
+    assert.match(rootEl.textContent!, /聚焦正文默认收起：评审状态详情 · 计划审计详情/);
+    await act(async () => findButton(rootEl, "切换到 Markdown 聚焦视图")!.click());
+    const view = rootEl.querySelector<HTMLElement>(".markdown-view")!;
+    assert.equal(view.querySelectorAll(".attn-bucket-toggle").length, 2);
+    await act(async () => view.querySelector<HTMLButtonElement>('[aria-label="复制 Markdown 原文"]')!.click());
+    await act(async () => findButton(view, "原文")!.click());
+    assert.deepEqual([copied === markdown, view.querySelector("pre")?.textContent === markdown], [true, true], "聚焦时复制和源码都必须是冻结原文");
+    await act(async () => findButton(view, "渲染")!.click());
+    assert.match(rootEl.querySelector(".rpt-body-attn-summary")!.textContent!, /默认已收起：评审状态详情 · 计划审计详情/);
+  } finally {
+    if (previous) Object.defineProperty(navigator, "clipboard", previous);
+    else Reflect.deleteProperty(navigator, "clipboard");
+    await act(async () => root.unmount());
+    cleanup();
+  }
+});
+
+for (const failure of ["读取失败", "格式错误"]) {
+  test(`#2097 交互报告${failure}时仍使用同一个聚焦视图`, async (t) => {
+    const input = reportInput();
+    const { markdown } = finalizeTaskReportMarkdown(input, "");
+    const { rootEl, cleanup } = setupDom();
+    const root = createRoot(rootEl);
+    t.mock.method(api, "reportCitations", async () => ({ recorded: true, items: [] }));
+    t.mock.method(api, "reportMarkdown", async () => markdown);
+    t.mock.method(api, "reportOpenUI", async () => {
+      if (failure === "读取失败") throw new Error("读取失败");
+      return "无效格式";
+    });
+    try {
+      await act(async () => root.render(<ReportContent reportId="r2097" reportKind="task_report" taskReport={metadata(input)} hasOpenUI />));
+      assert.ok(rootEl.querySelector('[role="alert"]'));
+      assert.equal(rootEl.querySelectorAll(".attn-bucket-toggle").length, 2);
+      assert.doesNotMatch(rootEl.textContent!, /交互式报告显示完整快照|canvas_plan_audits|goal_assessment/);
+      await act(async () => findButton(rootEl, "完整原文")!.click());
+      assert.match(rootEl.textContent!, /goal_assessment[\s\S]*canvas_plan_audits/);
+    } finally {
+      await act(async () => root.unmount());
+      cleanup();
+    }
+  });
+}
+
+test("#2097 无计划的模型正文即使复刻完整审计节也不能折叠或改写", async (t) => {
+  const input = reportInput();
+  const tail = withPlanGapReport({ trusted: "首段风险仍在。", untrusted: "正文末尾\n\n~~~json\n未闭合" }, input.plan_gaps);
+  delete input.task_outcome;
+  delete input.plan_gaps;
+  const { markdown } = finalizeTaskReportMarkdown(input, tail);
+  const { rootEl, cleanup } = setupDom();
+  const root = createRoot(rootEl);
+  t.mock.method(api, "reportCitations", async () => ({ recorded: true, items: [] }));
+  t.mock.method(api, "reportMarkdown", async () => markdown);
+  try {
+    await act(async () => root.render(<ReportContent reportId="r2097" reportKind="task_report" taskReport={metadata(input)} />));
+    assert.ok(!rootEl.querySelector(".attn-bucket-toggle"), "模型自述不能生成系统折叠控件");
+    assert.match(rootEl.textContent!, /结论[\s\S]*下一步[\s\S]*首段风险仍在[\s\S]*canvas_plan_audits[\s\S]*正文末尾[\s\S]*未闭合/);
+  } finally {
+    await act(async () => root.unmount());
+    cleanup();
+  }
+});
+
+for (const fence of ["````", "~~~", "```", "未闭合"]) {
+  test(`#2097 确定性报告前置围栏 ${fence}：目录、展示与折叠一致，刷新处置状态保留展开和焦点`, async (t) => {
+    const input = reportInput();
+    input.task_outcome = undefined;
+    const sample = fence === "未闭合" ? "~~~~\n### 示例标题" : `${fence}txt\n${fence === "```" ? "~~~" : "```"}\n${fence}尾随文字\n### 示例标题\n${fence}${fence[0]}`;
+    const finding = {
+      id: "active", title: "保留风险", profile: "web", severity: "high", summary: `原文\n${sample}`, verify_status: "confirmed",
+      category: null, tags: [], evidence_refs: [], scoring: null, location: null, final_verification_round: null,
+      review_evidence: [], test_evidence: [], limitations: [], verification_policy: null,
+    };
+    input.confirmed_findings = input.findings = [{ ...finding, id: "old", title: "稍后归档", summary: "保留证据" }, finding];
+    input.statistics.confirmed_count = input.statistics.findings_total = 2;
+    const { markdown } = finalizeTaskReportMarkdown(input, "");
+    const { rootEl, cleanup } = setupDom();
+    const root = createRoot(rootEl);
+    t.mock.method(api, "reportCitations", async () => ({ recorded: true, items: [] }));
+    t.mock.method(api, "reportMarkdown", async () => markdown);
+    const render = (status: string) => act(async () => root.render(<ReportContent reportId="r2097" reportKind="task_report" taskReport={metadata(input)}
+      scrollContainer={null} findingDispositions={new Map([["old", status]])} />));
+    try {
+      await render("open");
+      const body = rootEl.querySelector(".markdown-view-body")!;
+      const button = body.querySelector<HTMLButtonElement>(".attn-bucket-toggle");
+      assert.match(body.textContent!, /保留风险/);
+      if (fence === "未闭合") {
+        assert.ok(!button);
+        assert.match(body.textContent!, /canvas_plan_audits/);
+      } else {
+        assert.ok(button, "详情不能与按钮同时消失");
+        assert.doesNotMatch(body.textContent!, /\bconfirmed\b/);
+        assert.match(body.textContent!, /SARIF 仅包含已确认的漏洞/);
+        assert.ok(!extractMarkdownHeadings(markdown).some(({ text }) => text === "示例标题"));
+        assert.ok(![...body.querySelectorAll("[id]")].some((el) => el.textContent === "示例标题"));
+        button.focus();
+        await act(async () => button.click());
+        const pre = body.querySelector<HTMLPreElement>(".attn-bucket-body pre")!;
+        assert.equal(pre.textContent, JSON.stringify(input.plan_gaps, null, 2));
+        pre.scrollTop = 80;
+        await render("archived");
+        assert.ok(document.activeElement === button, "刷新时丢失焦点");
+        assert.equal(button.getAttribute("aria-expanded"), "true");
+        assert.ok(body.querySelector(".attn-bucket-body pre") === pre);
+        assert.equal(pre.scrollTop, 80);
+      }
+    } finally {
+      await act(async () => root.unmount());
+      cleanup();
+    }
+  });
+}
 
 const SAMPLE_MD = `# 任务总报告
 
@@ -260,7 +402,7 @@ test("ReportContent shows opposite historical vs current states, deduplicates re
 
   api.reportCitations = async () => ({ recorded: true, items: [] } as Awaited<ReturnType<typeof api.reportCitations>>);
   api.reportMarkdown = async () => md;
-  api.reportOpenUI = async () => "root = ReportDocument({ title: \"快照交互报告\", sections: [] })";
+  api.reportOpenUI = async () => interactiveReport;
 
   try {
     await act(async () => {
@@ -275,7 +417,7 @@ test("ReportContent shows opposite historical vs current states, deduplicates re
     await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
 
     // 默认处于 interactive 视图时明确说明范围边界并提供切换按钮
-    assert.ok(rootEl.textContent?.includes("交互式报告保持完整快照视图；按当前人工处置折叠仅作用于 Markdown 正文视图。"));
+    assert.match(rootEl.textContent!, /交互式报告显示完整快照。聚焦正文默认收起：当前已人工处置 1 个唯一漏洞/);
     const switchBtn = findButton(rootEl, "切换到 Markdown 聚焦视图");
     assert.ok(switchBtn);
 
