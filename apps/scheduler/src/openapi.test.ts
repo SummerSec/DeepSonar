@@ -288,6 +288,30 @@ test("/health OpenAPI includes deploy version", () => {
   assert.deepEqual(schema.properties.concurrency_limits.properties.maxGlobalJobs.type, ["integer", "null"]);
 });
 
+test("#2090 镜像工具认同响应区分首次与重复认同，列表支持已合并筛选", () => {
+  const { paths } = buildOpenApiDocument();
+  assert.ok(paths && typeof paths === "object");
+  const routes = new Map(Object.entries(paths));
+  const count = { type: "integer", minimum: 0 };
+  const schema = {
+    type: "object", additionalProperties: false,
+    required: ["action", "request_id", "support_job_count", "support_project_count", "human_support_count"],
+    properties: {
+      action: { enum: ["supported", "already_supported"] }, request_id: { format: "uuid" },
+      support_job_count: count, support_project_count: count, human_support_count: count,
+    },
+  };
+  assert.partialDeepStrictEqual(routes.get("/runtime-images/tool-requests/{id}/support"), {
+    post: {
+      "x-deepsonar-scope": "images:manage",
+      responses: { "200": { content: { "application/json": { schema } } } },
+    },
+  });
+  assert.partialDeepStrictEqual(routes.get("/runtime-images/tool-requests"), {
+    get: { parameters: [{ in: "query", name: "status", schema: { enum: ["merged"] } }] },
+  });
+});
+
 test("runtime registry channel OpenAPI is strict and project-scope aware", () => {
   const document = buildOpenApiDocument();
   const paths = document.paths as Record<string, Record<string, any>>;

@@ -70,10 +70,10 @@ Dashboard 汇总 `totals` 契约区分（#1995 / #2011 阶段 1）：`GET /dashb
 - **Control API（非阻塞）**：`submit_runtime_tool_request` 允许业务与协调角色提交镜像工具需求（`tool_name`、`tool_kind`、可选 `target_image_key`、`reason`、可选 `suggested_source`）。参数可修正错误返回 `ControlInputError` / `RepairFeedback`，单次拒绝不中断主任务；按 `(target_image_key, normalized_tool_key)` 自动归并，按 `(request_id, job_id)` 去重认同。
 - **管理端查询（`images:read`，项目级 token 强制隔离本项目）**：
   - `GET /runtime-images/tools/observability`：支持 `project_id`、`image_key`、`version_id`、`status`、`search`、`include_historical`；默认严格仅返回当前最新可信版本，查询历史非当前可信版本需显式传 `include_historical=true` 或指定 `version_id`（#2008）；返回五态观测状态，`uncollected` 与 `no_runs` 的统计值为 `null`。
-  - `GET /runtime-images/tool-requests`：支持 `project_id`、`target_image_key`、`status`、`tool_kind`、`search`、`sort`（`jobs` / `projects` / `newest`）；跨项目私有理由、`job_id` 与 `project_id` 对项目级主体不可见。
+  - `GET /runtime-images/tool-requests`：支持 `project_id`、`target_image_key`、`status`、`tool_kind`、`search`、`sort`（`jobs` / `projects` / `newest`）。默认和其他状态下，父需求汇总并去重子需求的认同。`status=merged` 只统计各子需求直接收到的认同和理由。项目视图只列本项目参与的需求，子需求数也只统计本项目参与的条目。展示和搜索建议来源时只使用本项目提交的来源。父需求优先取直接收到的来源，缺少时取已合并子需求中最早的来源。已合并视图只取各子需求自身的来源。不返回其他项目的理由、`job_id` 或 `project_id`。
 - **管理端写入（拒绝项目级 token）**：
   - `POST /runtime-images/tool-requests`（`images:manage`）：维护者提报或自动归并工具需求。
-  - `POST /runtime-images/tool-requests/:id/support`（`images:manage`）：维护者认同（按 `(request_id, actor_id)` 去重）。
+  - `POST /runtime-images/tool-requests/:id/support`（`images:manage`）：维护者首次认同返回 `action: "supported"`。同一维护者已认同父需求或任一已合并子需求时，从父、子入口再次认同都返回 `action: "already_supported"`，不新增投票、认同审计或刷新更新时间。两者均返回 `request_id`、`support_job_count`、`support_project_count` 和 `human_support_count`，见[共享契约](../../packages/shared-types/src/runtime-image-tool-governance.ts)。
   - `POST /runtime-images/tool-requests/:id/review`（`images:approve`）：维护者更新审议状态（`open` / `under_review` / `planned` / `implemented` / `rejected` / `merged`）并写 `audit_logs`；绝不自动安装、删除或修改镜像、授权、角色或运行中任务。
 
 ### 管理 Skill 的当前契约（#996）

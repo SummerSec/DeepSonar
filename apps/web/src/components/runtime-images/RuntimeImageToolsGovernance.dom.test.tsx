@@ -5,8 +5,10 @@ import { JSDOM } from "jsdom";
 import type {
   RuntimeImageToolRequestsResponse,
   RuntimeImageToolsObservabilityResponse,
+  SupportToolRequestResponse,
 } from "@deepsonar/shared-types";
-import { RuntimeImageToolsHttpError } from "./runtime-image-tools-api";
+import { ApiResponseFormatError } from "../../api-response-guard";
+import { RuntimeImageToolsHttpError, supportRuntimeImageToolRequest } from "./runtime-image-tools-api";
 import { RuntimeImageToolsObservabilityPanel } from "./RuntimeImageToolsObservabilityPanel";
 import { RuntimeImageToolRequestsPanel } from "./RuntimeImageToolRequestsPanel";
 
@@ -250,16 +252,11 @@ test("observability panel distinguishes 403 and 503 without filling zero", async
 });
 
 test("requests panel shows independent support counts, expands reasons, and guards review disclaimer", async () => {
-  let supportedCalled = 0;
   const mounted = await mount(
     createElement(RuntimeImageToolRequestsPanel, {
       canManage: true,
       canApprove: true,
       fetcher: async () => REQ_FIXTURE,
-      supporter: async () => {
-        supportedCalled += 1;
-        return { ok: true, request_id: REQ_FIXTURE.items[0]!.id, already_supported: false, human_support_count: 2 };
-      },
     }),
   );
   try {
@@ -284,16 +281,6 @@ test("requests panel shows independent support counts, expands reasons, and guar
     });
     assert.match(mounted.container.textContent ?? "", /需要解析 docx 报告证据/);
 
-    const supportBtn = [...mounted.container.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("+1 认同"),
-    );
-    assert.ok(supportBtn);
-    await act(async () => {
-      supportBtn.click();
-      await Promise.resolve();
-    });
-    assert.equal(supportedCalled, 1);
-
     const reviewBtn = [...mounted.container.querySelectorAll("button")].find((b) =>
       b.textContent?.includes("人工审议"),
     );
@@ -303,6 +290,65 @@ test("requests panel shows independent support counts, expands reasons, and guar
     });
     assert.match(mounted.container.textContent ?? "", /仅记录审议决定/);
     assert.match(mounted.container.textContent ?? "", /审议状态/);
+  } finally {
+    await mounted.unmount();
+  }
+});
+
+for (const [action, count, notice] of [
+  ["supported", 2, "已认同「python-docx」（当前人工认同 2）。"],
+  ["already_supported", 1, "你已认同过「python-docx」，未重复计数。"],
+] as const) {
+  test(`#2090 ${action}：${notice}`, async (t) => {
+    const item = REQ_FIXTURE.items[0]!;
+    const response = {
+      action, request_id: item.id, support_job_count: item.support_job_count,
+      support_project_count: item.support_project_count, human_support_count: count,
+    } satisfies SupportToolRequestResponse;
+    const post = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(url, `/api/runtime-images/tool-requests/${item.id}/support`);
+      assert.equal(init.method, "POST");
+      return Response.json(response);
+    });
+    const mounted = await mount(createElement(RuntimeImageToolRequestsPanel, {
+      canManage: true,
+      canApprove: false,
+      fetcher: async () => post.mock.callCount() === 0 ? REQ_FIXTURE : {
+        ...REQ_FIXTURE,
+        items: [{ ...item, human_support_count: count, total_support_count: item.support_job_count + count, current_actor_supported: true }],
+      },
+    }));
+    try {
+      const button = [...mounted.container.querySelectorAll("button")].find((b) => b.textContent?.includes("+1 认同"));
+      assert.ok(button);
+      assert.match(mounted.container.textContent ?? "", /人工认同1/);
+      await act(async () => { button.click(); });
+      assert.equal(post.mock.callCount(), 1);
+      assert.ok(mounted.container.textContent?.includes(notice));
+      assert.ok(mounted.container.textContent?.includes(`人工认同${count}`));
+      assert.equal(mounted.container.querySelector("article button:disabled span")?.textContent, "已认同");
+    } finally {
+      await mounted.unmount();
+    }
+  });
+}
+
+test("#2090 响应缺少认同结果时拒绝报成功", async (t) => {
+  const id = REQ_FIXTURE.items[0]!.id;
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    request_id: id, support_job_count: 3, support_project_count: 2, human_support_count: 1,
+  }));
+  await assert.rejects(supportRuntimeImageToolRequest(id), ApiResponseFormatError);
+  const mounted = await mount(createElement(RuntimeImageToolRequestsPanel, {
+    canManage: true, canApprove: false, fetcher: async () => REQ_FIXTURE,
+  }));
+  try {
+    const button = [...mounted.container.querySelectorAll("button")].find((b) => b.textContent?.includes("+1 认同"));
+    assert.ok(button);
+    await act(async () => { button.click(); });
+    assert.match(mounted.container.querySelector('[role="alert"]')?.textContent ?? "", /异常响应结构/);
+    assert.doesNotMatch(mounted.container.textContent ?? "", /已认同/);
+    assert.equal(button.disabled, false);
   } finally {
     await mounted.unmount();
   }

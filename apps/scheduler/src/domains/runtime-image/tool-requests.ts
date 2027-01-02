@@ -4,10 +4,11 @@
  * 硬边界：
  * - 任何反馈数量或审议状态都不会自动安装、删除或修改镜像、授权、角色配置或运行中任务；
  * - Agent 提报非阻塞：可修正参数错误返回 ControlInputError / RepairFeedback，单次失败不中断主任务；
- * - Agent 认同按 `(request_id, job_id)` 去重防刷票；人类认同按 `(request_id, actor_id)` 去重；
+ * - Agent 认同按 `(request_id, job_id)` 去重防刷票；维护者认同时同查父需求和已合并子需求的历史票；
  * - 项目级 token 严禁查看其他项目的私有 `reason`、`job_id` 或 `project_id`。
  */
 import type { FastifyRequest } from "fastify";
+import type { TransactionSql } from "postgres";
 import {
   normalizeRuntimeToolRequestKey,
   SubmitRuntimeToolRequestPayload,
@@ -19,6 +20,7 @@ import {
   type RuntimeToolKind,
   type RuntimeToolRequestStatus,
   type SupportToolRequestBody,
+  type SupportToolRequestResponse,
 } from "@deepsonar/shared-types";
 import { audit, insertAuditLog } from "../../audit.js";
 import { CONTROL_INPUT_ERROR_CODES, ControlInputError } from "../../control-input.js";
@@ -31,7 +33,7 @@ const MAX_MERGE_HOPS = 5;
 
 export const RUNTIME_IMAGE_TOOL_REQUESTS_DATA_NOTES: readonly string[] = Object.freeze([
   "同镜像同名需求自动归并；Agent 按任务去重，维护者按账号去重。",
-  "已合并子需求的认同票汇总至规范记录；理由按项目权限隔离。",
+  "父需求汇总已合并子需求的认同；筛选已合并时只统计子需求自己的认同。理由按项目权限隔离。",
 ]);
 
 function toIso(value: string | Date | null | undefined): string {
@@ -97,8 +99,9 @@ export function validateReviewDecision(
 
 /** 沿着 merged_into_id 查找根规范需求，并检测环路。 */
 async function resolveCanonicalRequestId(
-  db: typeof DbClient,
+  db: TransactionSql,
   startId: string,
+  mode: "read" | "lock" = "read",
 ): Promise<{ id: string; status: RuntimeToolRequestStatus; target_image_key: string; tool_name: string; normalized_tool_key: string; resolved_in_version: string | null; decision_reason: string | null }> {
   let currentId = startId;
   const visited = new Set<string>();
@@ -107,14 +110,17 @@ async function resolveCanonicalRequestId(
       throw new ToolGovernanceHttpError(409, "MERGE_CYCLE_DETECTED", "工具需求合并链存在环路，无法归并。");
     }
     visited.add(currentId);
-    const rows = await db`
+    const lookup = db`
       SELECT id, status, target_image_key, tool_name, normalized_tool_key,
              resolved_in_version, decision_reason, merged_into_id
       FROM runtime_image_tool_requests
       WHERE id = ${currentId}
-      LIMIT 1
     `;
-    const row = rows[0];
+    let [row] = await db`${lookup}`;
+    // 只锁候选父需求。等待期间若它也被合并，按加锁后读到的归属继续查找。
+    if (mode === "lock" && row && row.status !== "merged") {
+      [row] = await db`${lookup} FOR UPDATE`;
+    }
     if (!row) {
       throw new ToolGovernanceHttpError(404, "TOOL_REQUEST_NOT_FOUND", "工具需求不存在。");
     }
@@ -136,7 +142,7 @@ async function resolveCanonicalRequestId(
 }
 
 async function upsertCanonicalRequest(
-  tx: typeof DbClient,
+  tx: TransactionSql,
   input: {
     targetImageKey: string;
     toolName: string;
@@ -207,7 +213,7 @@ async function upsertCanonicalRequest(
 }
 
 async function countRequestSupport(
-  db: typeof DbClient,
+  db: TransactionSql,
   canonicalId: string,
 ): Promise<{ supportJobCount: number; supportProjectCount: number; humanSupportCount: number }> {
   const rows = await db`
@@ -337,8 +343,7 @@ export async function executeAgentSubmitRuntimeToolRequest(
   const safeReason = sanitizeToolRequestText(input.reason, 500) ?? "Agent 提报工具需求";
   const safeSource = sanitizeToolRequestText(input.suggested_source, 256);
 
-  const txResult = await db.begin(async (txRaw) => {
-    const tx = txRaw as unknown as typeof DbClient;
+  const txResult = await db.begin(async (tx) => {
     const { canonical, createdRequest } = await upsertCanonicalRequest(tx, {
       targetImageKey,
       toolName: input.tool_name.trim(),
@@ -435,6 +440,7 @@ export async function listRuntimeImageToolRequests(
   const actorId = actor.name ?? null;
   const targetImageKey = filters.targetImageKey?.trim() || null;
   const searchLower = filters.search?.trim().toLowerCase() || null;
+  const mergedOnly = filters.status === "merged";
 
   const requestRows = await db`
     SELECT
@@ -446,7 +452,13 @@ export async function listRuntimeImageToolRequests(
       r.tool_name,
       r.normalized_tool_key,
       r.tool_kind,
-      r.suggested_source,
+      CASE WHEN ${effectiveProjectId}::uuid IS NULL THEN r.suggested_source ELSE (
+        SELECT v.suggested_source FROM runtime_image_tool_request_votes v
+        JOIN runtime_image_tool_requests vr ON vr.id = v.request_id
+        WHERE ${mergedOnly ? db`v.request_id = r.id` : db`(vr.id = r.id OR vr.merged_into_id = r.id)`}
+          AND v.project_id = ${effectiveProjectId}::uuid AND v.suggested_source IS NOT NULL
+        ORDER BY (vr.id = r.id) DESC, v.created_at, v.id LIMIT 1
+      ) END AS suggested_source,
       r.status,
       r.decision_reason,
       r.resolved_in_version,
@@ -456,7 +468,11 @@ export async function listRuntimeImageToolRequests(
       r.created_by_kind,
       r.created_at,
       r.updated_at,
-      (SELECT count(*)::int FROM runtime_image_tool_requests c WHERE c.merged_into_id = r.id) AS merged_children_count
+      (SELECT count(*)::int FROM runtime_image_tool_requests c
+       WHERE c.merged_into_id = r.id AND (${effectiveProjectId}::uuid IS NULL OR EXISTS (
+         SELECT 1 FROM runtime_image_tool_request_votes cv
+         WHERE cv.request_id = c.id AND cv.project_id = ${effectiveProjectId}::uuid
+       ))) AS merged_children_count
     FROM runtime_image_tool_requests r
     JOIN runtime_images ri ON ri.image_key = r.target_image_key
     WHERE (${filters.status ? filters.status : null}::text IS NULL AND r.status <> 'merged' OR r.status = ${filters.status ?? null}::text)
@@ -483,7 +499,8 @@ export async function listRuntimeImageToolRequests(
   if (requestIds.length > 0) {
     const voteRows = await db`
       SELECT
-        CASE WHEN r.status = 'merged' AND r.merged_into_id IS NOT NULL THEN r.merged_into_id ELSE r.id END AS canonical_id,
+        CASE WHEN ${mergedOnly} THEN v.request_id
+             ELSE COALESCE(r.merged_into_id, v.request_id) END AS request_id,
         v.voter_kind,
         v.project_id,
         v.job_id,
@@ -493,7 +510,8 @@ export async function listRuntimeImageToolRequests(
         v.created_at
       FROM runtime_image_tool_request_votes v
       JOIN runtime_image_tool_requests r ON r.id = v.request_id
-      WHERE (r.id = ANY(${requestIds}::uuid[]) OR r.merged_into_id = ANY(${requestIds}::uuid[]))
+      WHERE (r.id = ANY(${requestIds}::uuid[])
+        ${mergedOnly ? db`` : db`OR r.merged_into_id = ANY(${requestIds}::uuid[])`})
         AND (
           ${effectiveProjectId}::uuid IS NULL
           OR v.project_id = ${effectiveProjectId}::uuid
@@ -501,7 +519,7 @@ export async function listRuntimeImageToolRequests(
       ORDER BY v.created_at DESC
     `;
     for (const v of voteRows) {
-      const key = String(v.canonical_id);
+      const key = String(v.request_id);
       let bucket = voteMap.get(key);
       if (!bucket) {
         bucket = {
@@ -641,8 +659,7 @@ export async function createHumanRuntimeImageToolRequest(
   const safeReason = sanitizeToolRequestText(body.reason, 500) ?? "维护者提交工具需求";
   const safeSource = sanitizeToolRequestText(body.suggested_source, 256);
 
-  const result = await db.begin(async (txRaw) => {
-    const tx = txRaw as unknown as typeof DbClient;
+  const result = await db.begin(async (tx) => {
     const { canonical, createdRequest } = await upsertCanonicalRequest(tx, {
       targetImageKey: body.target_image_key,
       toolName: body.tool_name.trim(),
@@ -696,46 +713,49 @@ export async function supportRuntimeImageToolRequest(
   req: FastifyRequest,
   requestId: string,
   body: SupportToolRequestBody,
-) {
+): Promise<SupportToolRequestResponse> {
   const actorId = req.actor?.name || "operator";
   const safeReason = sanitizeToolRequestText(body.reason, 500) ?? "维护者认同该工具需求";
   const safeSource = sanitizeToolRequestText(body.suggested_source, 256);
 
-  const result = await db.begin(async (txRaw) => {
-    const tx = txRaw as unknown as typeof DbClient;
-    const canonical = await resolveCanonicalRequestId(tx, requestId);
-    const voteRows = await tx`
+  const result = await db.begin(async (tx): Promise<SupportToolRequestResponse> => {
+    const canonical = await resolveCanonicalRequestId(tx, requestId, "lock");
+    const [vote] = await tx`
       INSERT INTO runtime_image_tool_request_votes (
         request_id, voter_kind, actor_id, reason, suggested_source
-      ) VALUES (
-        ${canonical.id}, 'human', ${actorId}, ${safeReason}, ${safeSource}
+      )
+      SELECT ${canonical.id}, 'human', ${actorId}, ${safeReason}, ${safeSource}
+      WHERE NOT EXISTS (
+        SELECT 1 FROM runtime_image_tool_request_votes v
+        JOIN runtime_image_tool_requests r ON r.id = v.request_id
+        WHERE (r.id = ${canonical.id} OR r.merged_into_id = ${canonical.id})
+          AND v.voter_kind = 'human' AND v.actor_id = ${actorId}
       )
       ON CONFLICT (request_id, actor_id) WHERE voter_kind = 'human' AND actor_id IS NOT NULL DO NOTHING
       RETURNING id
     `;
-    await tx`UPDATE runtime_image_tool_requests SET updated_at = now() WHERE id = ${canonical.id}`;
+    if (vote) {
+      await tx`UPDATE runtime_image_tool_requests SET updated_at = now() WHERE id = ${canonical.id}`;
+    }
     const counts = await countRequestSupport(tx, canonical.id);
     return {
-      canonical,
-      action: voteRows[0] ? ("supported" as const) : ("already_supported" as const),
-      counts,
+      action: vote ? "supported" : "already_supported",
+      request_id: canonical.id,
+      support_job_count: counts.supportJobCount,
+      support_project_count: counts.supportProjectCount,
+      human_support_count: counts.humanSupportCount,
     };
   });
 
-  await audit(req, {
-    action: "runtime_image.tool_request_supported",
-    resourceType: "runtime_image_tool_request",
-    resourceId: result.canonical.id,
-    after: { action: result.action },
-  });
-
-  return {
-    action: result.action,
-    request_id: result.canonical.id,
-    support_job_count: result.counts.supportJobCount,
-    support_project_count: result.counts.supportProjectCount,
-    human_support_count: result.counts.humanSupportCount,
-  };
+  if (result.action === "supported") {
+    await audit(req, {
+      action: "runtime_image.tool_request_supported",
+      resourceType: "runtime_image_tool_request",
+      resourceId: result.request_id,
+      after: { action: result.action },
+    });
+  }
+  return result;
 }
 
 export async function reviewRuntimeImageToolRequest(
@@ -747,8 +767,7 @@ export async function reviewRuntimeImageToolRequest(
   const reviewer = req.actor?.name || "operator";
   const validated = validateReviewDecision(requestId, body);
 
-  const updated = await db.begin(async (txRaw) => {
-    const tx = txRaw as unknown as typeof DbClient;
+  const updated = await db.begin(async (tx) => {
     const [before] = await tx`
       SELECT id, status, target_image_key, tool_name, normalized_tool_key,
              decision_reason, resolved_in_version, merged_into_id

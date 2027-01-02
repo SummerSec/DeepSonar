@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test, { after } from "node:test";
+import { SupportToolRequestResponse, type RuntimeImageToolRequestsResponse } from "@deepsonar/shared-types";
 import { ControlInputError } from "../../control-input.js";
 import { deleteProjectsLeavingAuditShells } from "../../test-project-teardown.js";
 
@@ -11,6 +12,181 @@ if (!testDatabaseUrl) {
     skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
   }, () => {});
 } else {
+  test("#2090 HTTP 认同幂等，已合并需求按原票归属统计，项目令牌仅见本项目参与的条目", async (t) => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    process.env.AGENT_MODE = "fake";
+    process.env.DEEPSONAR_AUTH_REQUIRED = "true";
+    const { migrate, sql } = await import("../../db.js");
+    const { default: Fastify } = await import("fastify");
+    const { authHook, generateToken } = await import("../../auth.js");
+    const { registerRuntimeImageToolGovernanceRoutes } = await import("./tool-governance-routes.js");
+    const { executeAgentSubmitRuntimeToolRequest } = await import("./tool-requests.js");
+    await migrate();
+    const app = Fastify();
+    app.addHook("onRequest", authHook);
+    registerRuntimeImageToolGovernanceRoutes(app);
+
+    const projectA = randomUUID(), projectB = randomUUID();
+    const jobA = randomUUID(), jobA2 = randomUUID(), jobB = randomUUID();
+    const imageKey = `deepsonar-tools-${randomUUID()}`;
+    const platformToken = generateToken(), projectToken = generateToken();
+    const headers = { authorization: `Bearer ${platformToken.plaintext}` };
+    const projectHeaders = { authorization: `Bearer ${projectToken.plaintext}` };
+    const base = "/runtime-images/tool-requests";
+    const list = async (auth: typeof headers, status?: "merged" | "open", search?: string) => {
+      const query = new URLSearchParams({ target_image_key: imageKey });
+      if (status) query.set("status", status);
+      if (search) query.set("search", search);
+      const res = await app.inject({ method: "GET", headers: auth, url: `${base}?${query}` });
+      assert.equal(res.statusCode, 200, res.payload);
+      return res.json<RuntimeImageToolRequestsResponse>();
+    };
+    const support = async (id: string) => {
+      const res = await app.inject({ method: "POST", headers, url: `${base}/${id}/support`, payload: { reason: "人工理由" } });
+      assert.equal(res.statusCode, 200, res.payload);
+      return SupportToolRequestResponse.parse(res.json());
+    };
+    const merge = async (id: string, parentId: string) => {
+      const res = await app.inject({
+        method: "POST", headers, url: `${base}/${id}/review`, payload: { status: "merged", merged_into_id: parentId },
+      });
+      assert.equal(res.statusCode, 200, res.payload);
+    };
+    const submit = (projectId: string, jobId: string, toolName: string, reason: string, source = `来源-${projectId}`) =>
+      executeAgentSubmitRuntimeToolRequest(sql, {
+        projectId, jobId, attemptId: null, frozenImageKey: imageKey, frozenImageVersionId: null,
+        idempotencyKey: randomUUID(), rawInput: { tool_name: toolName, reason, suggested_source: source },
+      });
+    try {
+      await sql`INSERT INTO projects (id, name) VALUES (${projectA}, '项目 A'), (${projectB}, '项目 B')`;
+      await sql`INSERT INTO jobs (id, project_id, type, status, agent_snapshot_json) VALUES
+        (${jobA}, ${projectA}, 'explore', 'succeeded', '{}'), (${jobA2}, ${projectA}, 'explore', 'succeeded', '{}'),
+        (${jobB}, ${projectB}, 'explore', 'succeeded', '{}')`;
+      await sql`INSERT INTO runtime_images (image_key, name, publisher, source_kind, official, enabled)
+        VALUES (${imageKey}, '测试镜像', 'SummerSec', 'official', true, true)`;
+      await sql`INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes) VALUES
+        ('维护者', NULL, ${platformToken.prefix}, ${platformToken.hash}, ARRAY['images:read', 'images:manage', 'images:approve']),
+        ('项目 A', ${projectA}, ${projectToken.prefix}, ${projectToken.hash}, ARRAY['images:read'])`;
+      const parent = await submit(projectA, jobA2, "parent", "父需求理由");
+      const shared = await submit(projectB, jobB, "shared", "项目 B 的理由");
+      await submit(projectA, jobA, "shared", "项目 A 的理由");
+      const other = await submit(projectB, jobB, "only-b", "项目 B 独有");
+
+      const original = await support(shared.request_id);
+      assert.deepEqual(original, {
+        action: "supported", request_id: shared.request_id, support_job_count: 2, support_project_count: 2, human_support_count: 1,
+      });
+      await t.test("合并前重复认同不改变更新时间", async () => {
+        const updated = async () => {
+          const [row] = await sql`SELECT updated_at::text FROM runtime_image_tool_requests WHERE id = ${shared.request_id}`;
+          return row.updated_at;
+        };
+        const before = await updated();
+        assert.deepEqual(await support(shared.request_id), { ...original, action: "already_supported" });
+        assert.equal(await updated(), before);
+      });
+      for (const child of [shared, other]) await merge(child.request_id, parent.request_id);
+
+      const merged = await list(headers, "merged");
+      assert.equal(merged.scope, "global");
+      assert.equal(merged.items.length, 2);
+      const first = merged.items.find((item) => item.id === shared.request_id);
+      const second = merged.items.find((item) => item.id === other.request_id);
+      assert.ok(first && second);
+      assert.partialDeepStrictEqual(first, {
+        merged_into_id: parent.request_id, support_job_count: 2, support_project_count: 2, human_support_count: 1,
+        total_support_count: 3, current_actor_supported: true,
+      });
+      assert.equal(first.suggested_source, `来源-${projectB}`);
+      assert.deepEqual(first.recent_reasons.map((r) => r.reason).sort(), ["人工理由", "项目 A 的理由", "项目 B 的理由"]);
+      assert.equal(second.total_support_count, 1);
+      assert.deepEqual(second.recent_reasons.map((r) => r.reason), ["项目 B 独有"]);
+
+      const scopedMerged = await list(projectHeaders, "merged");
+      assert.equal(scopedMerged.project_id, projectA);
+      assert.equal(scopedMerged.summary.total_count, 1);
+      assert.deepEqual(scopedMerged.items.map((item) => item.id), [shared.request_id]);
+      assert.partialDeepStrictEqual(scopedMerged.items[0], {
+        support_job_count: 1, support_project_count: 1, human_support_count: 0, total_support_count: 1,
+      });
+      assert.equal(scopedMerged.items[0].suggested_source, `来源-${projectA}`);
+      assert.deepEqual(scopedMerged.items[0].recent_reasons.map((r) => r.reason), ["项目 A 的理由"]);
+      for (const hidden of [projectB, jobB, other.request_id, "only-b", "项目 B", "人工理由"]) {
+        assert.ok(!JSON.stringify(scopedMerged).includes(hidden));
+      }
+      assert.deepEqual((await list(projectHeaders, "merged", projectB)).items, []);
+
+      // 同一任务认同两个子需求，父需求只计一次，但保留两条理由。
+      const all = await list(headers);
+      assert.equal(all.items.length, 1);
+      assert.partialDeepStrictEqual(all.items[0], {
+        id: parent.request_id, merged_children_count: 2, support_job_count: 3, support_project_count: 2,
+        human_support_count: 1, total_support_count: 4,
+      });
+      assert.equal(all.items[0].recent_reasons.length, 5);
+      const own = await list(projectHeaders, "open");
+      assert.partialDeepStrictEqual(own.items[0], {
+        id: parent.request_id, merged_children_count: 1, support_job_count: 2, support_project_count: 1, human_support_count: 0,
+      });
+      assert.deepEqual(own.items[0].recent_reasons.map((r) => r.reason).sort(), ["父需求理由", "项目 A 的理由"]);
+
+      await t.test("子需求已有认同时，父、子入口均不重复写票、理由或新增认同审计", async () => {
+        for (const id of [parent.request_id, shared.request_id]) {
+          assert.deepEqual(await support(id), {
+            action: "already_supported", request_id: parent.request_id, support_job_count: 3, support_project_count: 2, human_support_count: 1,
+          });
+        }
+        const votes = await sql`SELECT v.request_id FROM runtime_image_tool_request_votes v
+          JOIN runtime_image_tool_requests r ON r.id = v.request_id
+          WHERE r.target_image_key = ${imageKey} AND v.voter_kind = 'human'`;
+        assert.deepEqual(votes.map((v) => v.request_id), [shared.request_id]);
+        const audits = await sql`SELECT resource_id, after_json->>'action' AS outcome FROM audit_logs
+          WHERE action = 'runtime_image.tool_request_supported' AND resource_id IN (${shared.request_id}, ${parent.request_id})`;
+        assert.deepEqual([...audits], [{ resource_id: shared.request_id, outcome: "supported" }]);
+        assert.deepEqual((await list(headers)).items, all.items);
+      });
+
+      await t.test("只认同子需求的项目可从父需求查看和搜索本项目来源，父需求直接来源优先", async () => {
+        const target = await submit(projectB, jobB, "source-parent", "项目 B 创建父需求", "乙的私有来源");
+        const child = await submit(projectA, jobA, "source-child", "项目 A 提交子需求", "甲的子来源");
+        await merge(child.request_id, target.request_id);
+        for (const status of [undefined, "open"] as const) {
+          const visible = (await list(projectHeaders, status)).items.find((item) => item.id === target.request_id);
+          assert.equal(visible?.suggested_source, "甲的子来源");
+          assert.deepEqual((await list(projectHeaders, status, "甲的子来源")).items, [visible]);
+          assert.deepEqual((await list(projectHeaders, status, "乙的私有来源")).items, []);
+        }
+        await submit(projectA, jobA2, "source-parent", "项目 A 认同父需求", "甲的父来源");
+        assert.equal((await list(projectHeaders, "open", "甲的父来源")).items[0]?.id, target.request_id);
+        assert.equal((await list(projectHeaders, "merged", "甲的子来源")).items[0]?.id, child.request_id);
+      });
+
+      await t.test("等待认同行锁期间发生合并，重新锁定父需求并识别已有的认同", async () => {
+        const pending = await submit(projectA, jobA, "locking-child", "等待合并的需求");
+        const { response } = await sql.begin(async (tx) => {
+          await tx`UPDATE runtime_image_tool_requests SET status = 'merged', merged_into_id = ${parent.request_id}
+            WHERE id = ${pending.request_id}`;
+          const response = support(pending.request_id);
+          const deadline = Date.now() + 5_000;
+          for (;;) {
+            const blocked = await tx`SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`;
+            if (blocked.length) return { response };
+            assert.ok(Date.now() < deadline, "认同请求未等待正在合并的需求行");
+          }
+        });
+        assert.deepEqual(await response, {
+          action: "already_supported", request_id: parent.request_id, support_job_count: 3, support_project_count: 2, human_support_count: 1,
+        });
+      });
+    } finally {
+      await app.close();
+      await sql`DELETE FROM api_tokens WHERE token_prefix IN (${platformToken.prefix}, ${projectToken.prefix})`;
+      await sql`DELETE FROM runtime_images WHERE image_key = ${imageKey}`;
+      await sql`DELETE FROM jobs WHERE id IN (${jobA}, ${jobA2}, ${jobB})`;
+      await deleteProjectsLeavingAuditShells(sql, [projectA, projectB]);
+    }
+  });
+
   test("observability 5 states, RepairFeedback loop, upvote dedup, privacy isolation and non-mutating review", async () => {
     process.env.DATABASE_URL = testDatabaseUrl;
     process.env.AGENT_MODE = "fake";
