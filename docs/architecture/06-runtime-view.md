@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -180,6 +180,7 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 - **继承与生效边界**：项目 `maxConcurrentJobs=null` 清除覆盖并继承全局（全局也不限时项目不限），`0` 暂停该项目后续领取；有限项目配额仍与有限全局上限取最小值。全局不限仅解除对应闸门，Canvas、暂停、图资格、Provider、账号、模型、CLI、lease、镜像与 provision 准入继续核验。计数口径仍为 `claimed` / `provisioning` / `running`，改配额不终止在途任务；仅内部剩余槽计算使用 `Infinity`，数据库与 JSON API 使用 `null`。
 - **设置页交互**：设置页全局配额独立保存并仅提交用户修改的字段，输入来自已存值、生效值单独读取，避免把环境变量或硬上限推导值固化为覆盖；清空保存写 `null`（其中 `maxConcurrentProvisioning` 仅在未落库覆盖且当前生效非 `null` 时展示「默认 N」占位，已存显式 `null`、环境变量 `unlimited` 或用户清空编辑时均展示「不限」，与「当前生效」保持一致），非法输入报错并禁用保存，项目设置与列表将 `null` 展示为「不限」。回归接入 `dispatch-limits`、升级预检、配置子进程与 Web DOM 测试，工程验收以最终 SHA 的 GitHub Actions 为准。
 - **OpenSandbox 创建熔断与管理探测（#1119 / #1046）**：[创建故障与管理探测](../OPENSANDBOX_1_2_UPGRADE.md#创建熔断与鉴权管理探测1119--1046)将服务故障计数与重放准入分离。真实 create 阶段 5xx 和目录创建 500 计入进程内熔断，未知效果仍拒绝重放；Scheduler 以带 `OPEN-SANDBOX-API-KEY` 的只读 List 探测管理面，List 成功与实际创建成功分别观测。
+- **管理面故障（#2236）**：[探针](../../apps/scheduler/src/opensandbox-health.ts)合并并发检查，短暂缓存结果。List 的请求、读响应和重试共用截止时间。失败时 [Dispatcher](../../apps/scheduler/src/dispatcher.ts) 不领取新任务。每个进程仅在该门禁切换时记录 `opensandbox.management.claims_paused` 或 `opensandbox.management.claims_resumed`，并更新 `deepsonar_opensandbox_management_claims_paused` 和 `deepsonar_opensandbox_management_claim_transitions_total`。持续失败时健康接口更新原因，恢复事件保留最后一次阻塞原因。该门禁恢复后仍须检查上传、创建熔断和其他领取条件。
 - **上传熔断恢复（#2032）**：[上传熔断器](../../apps/scheduler/src/opensandbox-upload-circuit.ts)在冷却结束时独立唤醒调度器。冷却期间拒绝认领；到期后只允许当前半开探针的结果判定恢复。旧任务成功只能清除自身作用域的失败计数，不能关闭熔断。
   - 未配置探针镜像时，调度器在认领锁内把进程内的唯一试派租约绑定到实际领取的 Attempt。租约覆盖 `claimed`、`provisioning` 和 `running`，只有持有者可以进入创建阶段。只有该 Job 和 Attempt 都成功且未请求取消，才恢复正常派发。探针失败或试派上传失败均从本次失败重新冷却。
   - 空扫描不占租约；事务回滚、取消、Attempt 失效、等待人工或其他未确认恢复的退出只释放本次租约，保留半开状态并唤醒下一次试派。行为回归见 `pnpm ci:integration:dispatch-limits` 和 `pnpm ci:unit:runtime-cleanup`。
