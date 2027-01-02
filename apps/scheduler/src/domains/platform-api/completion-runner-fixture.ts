@@ -7,13 +7,14 @@ type CompletionCli = typeof COMPLETION_TEST_CLIS[number];
 
 /** Synthetic protocol records, NOT captured CLI/model output. The callback drives
  * real Control HTTP requests; runRealAgent uses the unmodified adapter/framer. */
-class CompletionProcess implements RuntimeProcess {
+export class CompletionProcess implements RuntimeProcess {
   queue: RuntimeProcessChunk[] = [];
   commands: string[] = [];
   ended = false;
   stdinClosed = false;
   prompts = 0;
   exitCode = 0;
+  piMessages: Record<string, unknown>[] = [{ role: "assistant", content: [{ type: "text", text: "completion submitted" }] }];
   wake?: () => void;
   constructor(readonly cli: CompletionCli, readonly sessionId: string, private readonly act: () => Promise<void>, private readonly exitAfterAct?: string) {}
   emit(record: Record<string, unknown>) {
@@ -59,8 +60,8 @@ class CompletionProcess implements RuntimeProcess {
       this.exitCode = 17; this.ended = true; this.wake?.(); return;
     }
     if (this.cli === "pi") {
-      this.emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "completion submitted" }] } });
-      this.emit({ type: "agent_end" });
+      for (const message of this.piMessages) this.emit({ type: "message_end", message });
+      this.emit({ type: "agent_end", messages: this.piMessages, willRetry: false });
       this.emit({ type: "agent_settled", aborted: false });
     } else {
       this.emit({ jsonrpc: "2.0", method: "session.event", params: { sessionId: this.sessionId,

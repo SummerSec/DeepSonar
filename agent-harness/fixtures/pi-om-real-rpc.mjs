@@ -454,10 +454,9 @@ export async function runGrowthProbe({ rounds = 4, resumeRounds = 3 } = {}) {
       "-e", paths.extension, ...(sessionFile ? ["--session", sessionFile] : [])], {
       cwd: paths.workspace, env: { ...process.env, ...paths.credentialEnv, HOME: paths.home, USERPROFILE: paths.home,
         PI_CODING_AGENT_DIR: paths.home, PI_OBSERVATIONAL_MEMORY_PASSIVE: "1", TEMP: scenarioRoot, TMPDIR: scenarioRoot },
-    }, boundary.PiJsonlFramer, (line) => {
-      // Frame size is the number of bytes that actually crossed the pipe, not the
-      // length of a re-serialised object (UTF-16 characters, different escaping).
-      largestFrameBytes = Math.max(largestFrameBytes, Buffer.byteLength(line, "utf8"));
+    }, boundary.PiJsonlFramer, (line, wireBytes) => {
+      // 统计管道中的原始帧，不能用去重后交给解析器的行长代替。
+      largestFrameBytes = Math.max(largestFrameBytes, wireBytes);
       return boundary.parsePiJsonlRecord(line, 8 * 1024 * 1024);
     });
     const samples = [];

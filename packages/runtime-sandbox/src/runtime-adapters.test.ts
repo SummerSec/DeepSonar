@@ -1348,6 +1348,60 @@ test("#765 bounded no-LF accumulation, CRLF boundary and UTF-16 split", () => {
   assert.deepEqual(unicode.push("\ude00\n"), ["😀"]);
 });
 
+const piHistory = Array.from({ length: 5 }, (_, i) => ({
+  role: "toolResult", toolCallId: `id-${i}`, content: [{ type: "text", text: `中文😀\r\n\\\"}],\"type\":\"error\" ${i}` }],
+}));
+const piEnd = JSON.stringify({ type: "agent_end", messages: piHistory, willRetry: false });
+
+function historyFramer() {
+  const framer = new PiJsonlFramer(160);
+  const records = [{ type: "agent_start" }, ...piHistory.map(message => ({ type: "message_end", message }))];
+  for (const record of records) {
+    const [line] = framer.push(JSON.stringify(record) + "\n");
+    framer.observeRecord(parsePiJsonlRecord(line, framer.limit));
+  }
+  return framer;
+}
+
+test("#2198 仅精简与本轮原消息完全一致的 Pi 尾帧，任意分块后仍能读取下一帧", () => {
+  const settled = JSON.stringify({ type: "agent_settled", aborted: false });
+  for (const willRetry of [false, true]) {
+    const end = JSON.stringify({ type: "agent_end", messages: piHistory, willRetry });
+    const input = Buffer.from(`${end}\r\n${settled}\n`);
+    for (const step of [1, 3, 159, 160, 161, input.length]) {
+      const f = historyFramer();
+      const frames = [];
+      for (let i = 0; i < input.length; i += step) frames.push(...f.frames(input.subarray(i, i + step)));
+      const line = JSON.stringify({ type: "agent_end", willRetry });
+      assert.deepEqual(frames, [{ line, bytes: Buffer.byteLength(line), originalBytes: Buffer.byteLength(end) },
+        { line: settled, bytes: Buffer.byteLength(settled) }]);
+      assert.deepEqual(f.finish(), []);
+    }
+  }
+});
+
+test("#2198 冒充尾帧、消息不匹配、非法帧或重复尾帧不能绕过上限", () => {
+  for (const line of [
+    piEnd.replace("agent_end", "message_end"), piEnd.replace("id-0", "id-9"), piEnd.replace("false", "null"),
+    piEnd.replace("[", "[null,"), piEnd.slice(0, -1), `${piEnd.slice(0, -1)},\"type\":\"response\"}`,
+    `${piEnd.slice(0, -1)},\"error\":true}`, `${piEnd} {}`, JSON.stringify({ type: "response", nested: JSON.parse(piEnd) }),
+  ]) {
+    const f = historyFramer();
+    assert.throws(() => f.push(line + "\n"), /PI_RPC_MESSAGE_TOO_LARGE/);
+    assert.throws(() => f.push(piEnd + "\n"), /PI_RPC_FRAMER_ENDED/);
+  }
+  assert.throws(() => new PiJsonlFramer(160).push(piEnd + "\n"), /PI_RPC_MESSAGE_TOO_LARGE/);
+  const repeated = historyFramer();
+  repeated.push(piEnd + "\n");
+  assert.throws(() => repeated.push(piEnd + "\n"), /PI_RPC_MESSAGE_TOO_LARGE/);
+  const truncated = historyFramer();
+  assert.deepEqual(truncated.push(piEnd), []);
+  assert.throws(() => truncated.finish(), /PI_RPC_TRUNCATED_FRAME/);
+  const invalid = historyFramer();
+  invalid.push(piEnd.slice(0, -2));
+  assert.throws(() => invalid.push(Uint8Array.of(0xff, 10)), /PI_RPC_INVALID_UTF8/);
+});
+
 test("#765 default 8MiB framing is invariant for batched 5MiB records and control prefixes", () => {
   const first = JSON.stringify({ type: "agent_start" });
   const large = JSON.stringify({ type: "message_update", text: "x".repeat(5 * 1024 * 1024) });

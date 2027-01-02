@@ -420,6 +420,7 @@ Framer 按 LF 逐帧累计字节，惰性消费每帧；单次 SDK chunk 再大�
 帧默认上限、硬上限和分片开关以 [Pi RPC 专题](PI_RPC_PAYLOAD_LIMITS.md#1-帧层上限与分片)及对应代码常量为准；parser 使用同一实例上限。
 缓冲只保留一帧，JSON 解析和保存时会有有界副本（硬上限不是进程 RSS 承诺）。SDK 已分配的输入 chunk 不计入 framer 缓冲。
 不根据前缀、正则或嵌套 `type` 猜类型，不丢弃合法控制事件。
+超出单事件上限时，仅对[整帧核验一致的重复尾帧](PI_RPC_PAYLOAD_LIMITS.md#重复尾帧2198)省去 `agent_end.messages`，不重复归档。它不能代替 `agent_settled` 或完成回执。
 
 超过 1MiB 且在硬上限内的完整帧先通过 JSON/事件类型校验，保存完整**脱敏后的 JSON 事件**到
 `/workspace/.deepsonar-rpc-output/pi-rpc-<run UUID>-<sequence>.json`，同时在 Scheduler 写入

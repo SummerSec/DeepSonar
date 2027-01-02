@@ -1,7 +1,7 @@
 # Pi RPC 大载荷链路（#944 / #990）
 
 > 状态：接收侧已交付；#990 完整归档关联、持久索引与按指针回读已接线。发送侧分片、冻结 knobs 与真实 80 MiB E2E 未交付。
-> 核对基线：2026-12-26（`pi-rpc-chunking.ts`、`pi-jsonl-framer.ts`、`pi-rpc-output.ts`、Scheduler `evidence.ts` / `runtime-evidence.ts`）。
+> 核对基线：2027-01-02（`pi-rpc-chunking.ts`、`pi-jsonl-framer.ts`、`pi-rpc-output.ts`、Scheduler `evidence.ts` / `runtime-evidence.ts`）。
 >
 > 本文出现的阈值（分片大小、单事件上限、硬上限、超时、预览上限、重试次数、有界预览条数）都是代码常量取值；常量变化时**以代码为准**并同步本文，不把这里的数字当作独立事实来源。
 
@@ -24,7 +24,15 @@
 - 该 30s 是**真实定时器**，不依赖下一条帧：流保持打开但不再输出时，`onExpire` 会终止进程并把 `PI_RPC_CHUNK_INCOMPLETE` 记进 Attempt 的失败原因。注入自定义 `now()` 时（单测手动推进时钟）默认不启动定时器，改由 `sweep()` 驱动。
 - 边界保护：单组最大 256 MiB、最多 8 个并发未完成分组、最多 4096 片；重复片若字节相同则忽略，字节不同报 `PI_RPC_CHUNK_DUPLICATE_CONFLICT`；`total` 前后不一致报 `PI_RPC_CHUNK_TOTAL_MISMATCH`。
 
-灰度：分片重组由 `DEEPSONAR_PI_RPC_CHUNKING` 控制，**默认关闭**。关闭时线上帧格式与行为完全不变。
+灰度：分片重组由 `DEEPSONAR_PI_RPC_CHUNKING` 控制，**默认关闭**。重复尾帧核验不依赖分片开关。
+
+### 重复尾帧（#2198）
+
+Pi 1.12.0 在 `agent_start` 后逐条发送 `message_end.message`，再将本轮消息按原顺序放入 `agent_end.messages`。宿主在投影前用已解析的消息累计预期帧的 SHA-256。单行超出事件上限后，宿主释放原文，只流式计算摘要；硬上限和 UTF-8、换行检查仍生效。
+
+只有整行字节数和摘要都匹配 `{"type":"agent_end","messages":[…],"willRetry":布尔值}` 时，才省去重复数组并保留 `type`、`willRetry`。`pi_rpc_agent_end_deduplicated` 只记录原始和保留字节数。无可核对的消息、顺序或内容不符、额外字段、非法帧和其他超限事件仍被拒绝。未超限帧的归档不变。
+
+`agent_end` 仍只标记本轮结束。`agent_settled`、真实退出结果和已受理的 `mark_job_done` 继续按[原结算规则](AGENT_CLI_RUNTIME_ADAPTERS.md)处理；去重不产生成功回执，也不屏蔽进程失败。
 
 ## 2. 大结构改为字段级指针
 
@@ -62,7 +70,7 @@ Management API `GET /jobs/:id/evidence/runtime` 沿用 `tasks:read` 和现有项
 
 ## 未交付 / 边界
 
-- **分片的产出方是外部 Pi CLI**。本仓库交付的是接收侧能力与灰度开关；在 CLI 开始发送 `chunk` 帧之前，`>8 MiB` 的单事件仍需靠提高 `DEEPSONAR_PI_RPC_MAX_EVENT_BYTES` 规避。
+- **分片的产出方是外部 Pi CLI**。除上述可核对的重复尾帧外，未分片的超限事件仍会失败。发送侧分片与冻结配置由 #2107 跟踪。
 - 未做 80 MiB 端到端集成样本与「生产两周归零」观测；issue 的验收要求真实运行数据，本次不宣称。
 - 分片重组会额外占用内存（上限受 256 MiB 硬顶约束），大载荷仍需结合 `runtime_knobs` 的实际取值观察。
 - 分片开关和分片字节数仍未进入 Job 冻结 knobs；此处不改变快照、CLI 版本、发送协议或分片开关。
