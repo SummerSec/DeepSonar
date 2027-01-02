@@ -3869,7 +3869,7 @@ export const api = {
     dispatcher: { enabled: boolean; started_at: string | null };
     /** null object means unavailable; null individual limits mean unlimited. */
     concurrency_limits?: Pick<EffectiveRules, "maxGlobalJobs" | "maxJobsPerProject" | "maxConcurrentProvisioning"> | null;
-    opensandbox: { level: "ok" | "error" | "unconfigured" | "skipped"; domain: string; ready: boolean };
+    opensandbox: import("./health-status").HealthOpenSandbox & { error: string | null; checkedAt: string | null };
     ts: number;
   }>(withStartup ? "/health/startup" : "/health", { cache: "no-store", signal }),
   /** API schema 文档（OpenAPI 3 JSON；调度器豁免鉴权） */

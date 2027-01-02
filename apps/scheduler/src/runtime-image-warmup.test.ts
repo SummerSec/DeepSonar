@@ -122,7 +122,7 @@ test("/health ready fails closed when OpenSandbox server is down", async () => {
   assert.equal(body.ok, true);
   assert.equal(body.ready, false);
   assert.equal(body.opensandbox.level, "error");
-  assert.equal(body.opensandbox.domain, "<redacted>");
+  assert.equal("domain" in body.opensandbox, false);
   assert.equal(body.opensandbox.error, "OPENSANDBOX_MANAGEMENT_UNAVAILABLE");
   assert.equal(body.opensandbox.checkedAt, "2026-01-01T00:00:00.000Z");
   assert.equal(body.opensandbox.ready, false);
@@ -624,7 +624,8 @@ test("startup health limits image details to unscoped image readers and never ca
       retry_at: null, progress }),
     concurrencyLimits: async () => null,
     officialImageWarnings: () => [],
-    openSandboxStatus: () => ({ level: "skipped", domain: "", checkedAt: null, error: null }),
+    openSandboxStatus: () => ({ level: "error", domain: "127.0.0.1:8080", checkedAt: "2027-01-02T00:00:00.000Z",
+      error: "OPENSANDBOX_MANAGEMENT_HTTP_502" }),
   });
   try {
     assert.equal((await app.inject("/health/startup")).statusCode, 401);
@@ -634,6 +635,9 @@ test("startup health limits image details to unscoped image readers and never ca
     assert.doesNotMatch(publicHealth.payload, /internal-v3|private-base|disk_full/);
     const authorized = await app.inject("/health/startup");
     assert.deepEqual(authorized.json().runtime_images.progress, progress);
+    assert.deepEqual(authorized.json().opensandbox, publicHealth.json().opensandbox);
+    assert.equal(authorized.json().opensandbox.error, "OPENSANDBOX_MANAGEMENT_HTTP_502");
+    assert.doesNotMatch(authorized.payload, /127\.0\.0\.1|redacted|"domain"/);
     assert.match(String(authorized.headers["cache-control"]), /no-store/);
     for (const access of [{ projectId: "limited", scopes: ["admin"] }, { projectId: null, scopes: ["tasks:read"] }]) {
       actor = { ...actor, ...access };

@@ -282,7 +282,8 @@ test("/health OpenAPI includes deploy version", () => {
   ]);
   assert.deepEqual(schema.properties.maintenance.enum, [true]);
   assert.equal(schema.properties.git_revision.type, "string");
-  assert.deepEqual(schema.properties.opensandbox.required, ["level", "domain", "ready", "error", "checkedAt"]);
+  assert.deepEqual(schema.properties.opensandbox.required, ["level", "ready", "error", "checkedAt"]);
+  assert.equal("domain" in schema.properties.opensandbox.properties, false);
   assert.deepEqual(schema.properties.opensandbox.properties.error.type, ["string", "null"]);
   assert.equal(schema.properties.opensandbox.properties.checkedAt.format, "date-time");
   assert.equal(schema.properties.version.type, "string");

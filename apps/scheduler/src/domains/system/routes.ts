@@ -165,7 +165,6 @@ export function registerSystemRoutes(
       })(),
       opensandbox: {
         level: openSandbox.level,
-        domain: openSandbox.domain ? "<redacted>" : "",
         ready: sandboxReady,
         error: openSandbox.error === null ? null : sanitizeOpenSandboxHealthError(openSandbox.error),
         checkedAt: openSandbox.checkedAt,

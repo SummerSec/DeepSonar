@@ -768,10 +768,9 @@ const OPS: Op[] = [
           opensandbox: {
             type: "object",
             additionalProperties: false,
-            required: ["level", "domain", "ready", "error", "checkedAt"],
+            required: ["level", "ready", "error", "checkedAt"],
             properties: {
               level: { type: "string", enum: ["ok", "error", "unconfigured", "skipped"] },
-              domain: { type: "string", description: "仅显示脱敏标记或空串，不公开管理地址。" },
               ready: { type: "boolean", description: "管理面可用且创建和上传熔断未阻止试派。跳过 OpenSandbox 时为真。" },
               error: { type: ["string", "null"], description: "管理面探针的固定失败码，区分超时、HTTP 状态码、响应格式、配置和连接失败。" },
               checkedAt: { type: ["string", "null"], format: "date-time", description: "最近一次检查完成时间。未检查时为 null。" },
