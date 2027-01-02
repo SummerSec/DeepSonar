@@ -1976,6 +1976,86 @@ class _SchedulerIngestShipper:
             pass
 
 
+class _EgressTraceTailer:
+    """Tail an OpenSandbox `egress-trace -no-color` log file and forward lines to a callback."""
+
+    def __init__(
+        self,
+        log_path: str | Path,
+        on_line: Any,
+        *,
+        poll_interval_s: float = 0.2,
+    ) -> None:
+        self._path = Path(log_path)
+        self._on_line = on_line
+        self._poll_interval_s = max(0.02, float(poll_interval_s))
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="deepsonar-egress-trace-tailer",
+            daemon=True,
+        )
+        self._offset = 0
+        self._inode: int | None = None
+        self._partial = ""
+        self._started = False
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        self._thread.start()
+
+    def close(self, timeout_s: float = 2.0) -> None:
+        self._stop.set()
+        with self._lock:
+            started = self._started
+        if started and self._thread is not threading.current_thread():
+            self._thread.join(timeout=timeout_s)
+        self._drain_once()
+
+    def _drain_once(self) -> None:
+        try:
+            st = self._path.stat()
+        except OSError:
+            return
+        inode = int(getattr(st, "st_ino", 0))
+        size = int(st.st_size)
+        if self._inode is not None and (inode != self._inode or size < self._offset):
+            # Log rotated or truncated; restart from beginning without losing partial prefix from old file.
+            self._offset = 0
+            self._partial = ""
+        self._inode = inode
+        if size <= self._offset:
+            return
+        try:
+            with self._path.open("r", encoding="utf-8", errors="replace") as handle:
+                handle.seek(self._offset)
+                chunk = handle.read()
+                self._offset = handle.tell()
+        except OSError:
+            return
+        if not chunk:
+            return
+        combined = self._partial + chunk
+        lines = combined.split("\n")
+        self._partial = lines.pop()
+        for line in lines:
+            if line.strip():
+                try:
+                    self._on_line(line)
+                except Exception:
+                    pass
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._drain_once()
+            self._stop.wait(self._poll_interval_s)
+        self._drain_once()
+
+
 class DeepSonarTrafficAuditAddon:
     def __init__(
         self,
@@ -2005,6 +2085,7 @@ class DeepSonarTrafficAuditAddon:
         ws_segment_frames: int | None = None,
         ws_segment_bytes: int | None = None,
         blob_spill_threshold_bytes: int | None = None,
+        egress_trace_log_path: str | None = None,
     ) -> None:
         self._response_factory = response_factory
         self._async_session_factory = async_session_factory
@@ -2110,6 +2191,12 @@ class DeepSonarTrafficAuditAddon:
                 _SHIPPER_MAX_QUEUE_BYTES,
             )
         )
+        self._egress_trace_log_path: str | None = (
+            str(egress_trace_log_path).strip()
+            if egress_trace_log_path is not None and str(egress_trace_log_path).strip()
+            else (os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_EGRESS_TRACE_LOG") or "").strip() or None
+        )
+        self._egress_trace_tailer: _EgressTraceTailer | None = None
         self._shipper: _SchedulerIngestShipper | None = None
         if (self._capture_enabled or self._impersonation_enabled) and (resolved_ingest_url or resolved_cfg_path):
             self._shipper = _SchedulerIngestShipper(
@@ -2153,6 +2240,7 @@ class DeepSonarTrafficAuditAddon:
                 self._spill_dir.mkdir(parents=True, exist_ok=True)
             except Exception:
                 pass
+            self._ensure_egress_trace_tailer()
         if cfg.get("job_id"):
             self.job_id = str(cfg["job_id"])
         if cfg.get("attempt_id"):
@@ -2783,9 +2871,28 @@ class DeepSonarTrafficAuditAddon:
         })
         return self._append_record(rec, raw_payload=shipper_payload if shipper_payload is not None else payload)
 
+    def _ensure_egress_trace_tailer(self) -> None:
+        if not self._capture_enabled or not self._egress_trace_log_path:
+            return
+        if self._egress_trace_tailer is not None:
+            return
+        tailer = _EgressTraceTailer(
+            self._egress_trace_log_path,
+            self.record_egress_trace_line,
+        )
+        self._egress_trace_tailer = tailer
+        tailer.start()
+
+    def _close_egress_trace_tailer(self) -> None:
+        tailer = self._egress_trace_tailer
+        self._egress_trace_tailer = None
+        if tailer is not None:
+            tailer.close()
+
     def running(self) -> None:
         if not (self._capture_enabled or self._impersonation_enabled):
             return
+        self._ensure_egress_trace_tailer()
         try:
             options = getattr(__import__("mitmproxy"), "ctx").options
         except Exception:
@@ -2985,12 +3092,14 @@ class DeepSonarTrafficAuditAddon:
                 await _close_async_session(bucket[0])
 
     async def aclose(self) -> None:
+        self._close_egress_trace_tailer()
         await self._close_impersonate_sessions()
         await self._stream_bridge.aclose()
         if self._shipper is not None:
             self._shipper.close()
 
     def done(self) -> None:
+        self._close_egress_trace_tailer()
         if self._shipper is not None:
             self._shipper.close()
         try:

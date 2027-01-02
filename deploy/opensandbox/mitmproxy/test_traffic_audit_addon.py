@@ -2934,6 +2934,143 @@ class MemoryCapAndQueueBoundsTests(unittest.TestCase):
             finally:
                 addon.done()
 
+    def test_egress_trace_tailer_consumes_log_and_drains_on_done(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        import time
+
+        shipped: list[dict[str, object]] = []
+        lock = threading.Lock()
+        token = "ds_ta_trace_tailer_token_123456"
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return None
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                with lock:
+                    if self.path.endswith("/ingest"):
+                        shipped.extend(body.get("records", []))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true,"skipped":0}')
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                trace_log = Path(tmp) / "egress-trace.log"
+                addon = DeepSonarTrafficAuditAddon(
+                    output_dir=tmp,
+                    job_id="11111111-1111-4111-8111-111111111111",
+                    attempt_id="22222222-2222-4222-8222-222222222222",
+                    ingest_url=f"http://127.0.0.1:{port}/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222/ingest",
+                    ingest_token=token,
+                    shipper_poll_interval_s=0.05,
+                    egress_trace_log_path=str(trace_log),
+                )
+                addon.running()
+                # File does not exist yet; tailer must wait cleanly and read once created.
+                with trace_log.open("w", encoding="utf-8") as fh:
+                    fh.write("12:00:00 LEASE+ api.target.local\n")
+                    fh.write("12:00:01 FLOW 203.0.113.10:5432 open bytes=12\n")
+                    fh.write("12:00:02 FLOW 203.0.113.11:")
+                    fh.flush()
+                time.sleep(0.3)
+                with trace_log.open("a", encoding="utf-8") as fh:
+                    fh.write("853 open dot\n")
+                    fh.write("12:00:03 DENY 198.51.100.9:22 blocked\n")
+                    fh.flush()
+                time.sleep(0.3)
+                # Truncate to simulate log rotation.
+                with trace_log.open("w", encoding="utf-8") as fh:
+                    fh.write("12:00:04 FLOW [2001:db8::5]:9000 closed ok\n")
+                    fh.flush()
+                addon.done()
+
+                self.assertEqual(len(shipped), 3, shipped)
+                self.assertEqual([r["protocol"] for r in shipped], ["tcp", "doh_dot", "tcp"])
+                self.assertEqual(
+                    [r["target_host"] for r in shipped],
+                    ["203.0.113.10", "203.0.113.11", "2001:db8::5"],
+                )
+                self.assertEqual([r["target_port"] for r in shipped], [5432, 853, 9000])
+                self.assertEqual(shipped[1]["traffic_class"], "dns")
+                self.assertTrue(all(r["observed_proxy_entry"] == "opensandbox:egress-trace" for r in shipped))
+                self.assertTrue(all(r["visibility_reason"] == "egress_trace_metadata_only" for r in shipped))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_egress_trace_tailer_stays_stopped_when_capture_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_log = Path(tmp) / "egress-trace.log"
+            trace_log.write_text("12:00:01 FLOW 203.0.113.10:5432 open\n", encoding="utf-8")
+            old_env = {
+                k: os.environ.pop(k, None)
+                for k in (
+                    "DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR",
+                    "DEEPSONAR_TRAFFIC_AUDIT_INGEST_URL",
+                    "DEEPSONAR_TRAFFIC_AUDIT_CONFIG_PATH",
+                    "OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT",
+                    "DEEPSONAR_TRAFFIC_AUDIT_EGRESS_TRACE_LOG",
+                )
+            }
+            try:
+                addon = DeepSonarTrafficAuditAddon(egress_trace_log_path=str(trace_log))
+                addon.running()
+                addon.done()
+                self.assertFalse(addon._capture_enabled)
+                self.assertIsNone(addon._egress_trace_tailer)
+                self.assertEqual(addon.seq, 0)
+            finally:
+                for k, v in old_env.items():
+                    if v is not None:
+                        os.environ[k] = v
+
+    def test_entrypoint_forwards_dns_mode_and_creates_egress_trace_dir(self) -> None:
+        import subprocess
+
+        entrypoint = Path(__file__).resolve().with_name("deepsonar-egress-entrypoint.sh")
+        syntax = subprocess.run(["sh", "-n", str(entrypoint)], capture_output=True, text=True, check=False)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "mitmdump-real"
+            fake_bin.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            fake_addon = Path(tmp) / "addon.py"
+            fake_addon.write_text("", encoding="utf-8")
+            wrapper = Path(tmp) / "entrypoint.sh"
+            script = entrypoint.read_text(encoding="utf-8")
+            script = script.replace("/var/egress/mitmscripts/deepsonar_traffic_audit_addon.py", str(fake_addon))
+            script = script.replace("/usr/local/bin/mitmdump-real", str(fake_bin))
+            wrapper.write_text(script, encoding="utf-8")
+            wrapper.chmod(0o755)
+
+            trace_log = Path(tmp) / "nested" / "trace" / "egress-trace.log"
+            env_with_dns = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT": "true",
+                "DEEPSONAR_TRAFFIC_AUDIT_DNS_MODE": "dns@127.0.0.1:5353",
+                "DEEPSONAR_TRAFFIC_AUDIT_EGRESS_TRACE_LOG": str(trace_log),
+            }
+            res_on = subprocess.run(["sh", str(wrapper), "-p", "8080"], env=env_with_dns, capture_output=True, text=True, check=True)
+            lines_on = res_on.stdout.splitlines()
+            self.assertIn("--mode", lines_on)
+            self.assertIn("dns@127.0.0.1:5353", lines_on)
+            self.assertTrue(trace_log.parent.is_dir())
+
+            env_default = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT": "true",
+            }
+            res_off = subprocess.run(["sh", str(wrapper), "-p", "8080"], env=env_default, capture_output=True, text=True, check=True)
+            self.assertNotIn("--mode", res_off.stdout.splitlines())
+
 
 if __name__ == "__main__":
     unittest.main()

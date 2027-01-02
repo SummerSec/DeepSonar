@@ -11,5 +11,11 @@ if [ -f "$addon" ] && {
   [ "${OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT:-}" = "true" ];
 }; then
   set -- "$@" --set "stream_large_bodies=${DEEPSONAR_TRAFFIC_AUDIT_STREAM_LARGE_BODIES:-16m}" -s "$addon"
+  if [ -n "${DEEPSONAR_TRAFFIC_AUDIT_DNS_MODE:-}" ]; then
+    set -- "$@" --mode "${DEEPSONAR_TRAFFIC_AUDIT_DNS_MODE}"
+  fi
+  if [ -n "${DEEPSONAR_TRAFFIC_AUDIT_EGRESS_TRACE_LOG:-}" ]; then
+    mkdir -p "$(dirname "${DEEPSONAR_TRAFFIC_AUDIT_EGRESS_TRACE_LOG}")"
+  fi
 fi
 exec /usr/local/bin/mitmdump-real "$@"
