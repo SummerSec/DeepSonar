@@ -26,13 +26,14 @@
     "libclang-rt-dev": { "version": "snapshot", "capabilities": ["sanitizer-runtime"] },
     "libc6-dev": { "version": "snapshot", "capabilities": ["libc-headers"] },
     "libatomic1": { "version": "snapshot", "capabilities": ["runtime-lib"] },
+    "gdb": { "version": "snapshot", "capabilities": ["debugger", "breakpoint", "core-dump"] },
     "unzip": { "version": "snapshot", "capabilities": ["archive"] },
     "openssl": { "version": "snapshot", "capabilities": ["digest-verification"] }
   },
   "toolsets": {
     "chrome-asan": {
       "imageKey": "deepsonar-chrome-asan",
-      "description": "Project-opt-in pinned Chromium ASAN (linux/amd64) runtime with llvm-symbolizer",
+      "description": "Project-opt-in pinned Chromium ASAN (linux/amd64) runtime with llvm-symbolizer and gdb",
       "maxSizeMiB": 7500,
       "job_resource_recommendation": {
         "memory_mib": 4096,

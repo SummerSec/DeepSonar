@@ -55,6 +55,7 @@ This Job uses deepsonar-chrome-asan (linux/amd64). Dynamic memory-safety evidenc
 
 - Read /opt/deepsonar/manuals/INDEX.md for tool usage manuals (when/how/failure/evidence), then /opt/deepsonar/tool-manifest.json and confirm browser.binary, browser.symbolizer, and browser.pinnedPosition. Launch via /opt/deepsonar/bin/chromium-asan.sh (required flags include --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage).
 - Recommended ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:symbolize=1 with ASAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer. Sandbox memory should be at least 4096 MiB (4096-8192 MiB recommended).
+- gdb is preinstalled for offline binary/symbol/core-dump inspection (non-ASAN crashes such as SIGSEGV/SIGTRAP/DCHECK/CHECK) and breakpoint debugging. Under the default sandbox (drop_capabilities=["ALL"], no_new_privileges=true), live ptrace launch/attach is blocked by default; use offline core-dump analysis or an explicitly permitted environment when live ptrace is needed.
 - Do not download latest/floating Chromium ASAN builds at runtime. Do not substitute non-ASAN Chromium output as a symbolized ASAN report.
 - Missing binary, symbolizer failure, or OOM under insufficient memory → report the blocker using the role-scoped runtime evidence policy below. Never invent symbolized ASAN stacks.`;
 

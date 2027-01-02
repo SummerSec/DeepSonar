@@ -12,6 +12,9 @@ test -n "$version_output"
 echo "[chrome-asan-smoke] llvm-symbolizer --version"
 llvm-symbolizer --version
 
+echo "[chrome-asan-smoke] gdb --version"
+gdb --version
+
 echo "[chrome-asan-smoke] headless dump-dom about:blank"
 dump_output="$(/opt/deepsonar/bin/chromium-asan --dump-dom about:blank)"
 grep -q '<html' <<<"$dump_output"
@@ -43,5 +46,10 @@ echo "$asan_output"
 test "$asan_status" -ne 0
 grep -q 'ERROR: AddressSanitizer: heap-use-after-free' <<<"$asan_output"
 grep -Eq 'trigger_uaf .*uaf\.c:[0-9]+' <<<"$asan_output"
+
+echo "[chrome-asan-smoke] offline gdb symbol check (no ptrace required)"
+gdb_output="$(gdb -q --batch -ex 'info functions trigger_uaf' "${tmpdir}/uaf")"
+echo "$gdb_output"
+grep -q 'trigger_uaf' <<<"$gdb_output"
 
 echo "[chrome-asan-smoke] PASS"

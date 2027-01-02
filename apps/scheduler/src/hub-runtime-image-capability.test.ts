@@ -36,6 +36,10 @@ test("Hub catalog capability fields cover official specialty keys Hub must match
   const chromeAudit = hubRuntimeImageCapability("deepsonar-chrome-audit");
   assert.equal(chromeAudit.capabilities.includes("language-server.clangd"), false);
   assert.equal(chromeAudit.selection_hints.some((hint) => hint.includes("language-server.clangd")), false);
+  const chromeAsan = hubRuntimeImageCapability("deepsonar-chrome-asan");
+  assert.ok(chromeAsan.capabilities.includes("gdb"), "deepsonar-chrome-asan must declare gdb capability");
+  assert.match(chromeAsan.tool_summary, /\bgdb\b/);
+  assert.match(chromeAsan.selection_hints.join(" "), /drop_capabilities.*no_new_privileges.*ptrace/s);
 });
 
 test("unknown image keys still expose fail-closed capability boundaries for Hub", () => {

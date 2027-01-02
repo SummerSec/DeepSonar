@@ -185,7 +185,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 
 ### 4.4 Chrome / V8 审计、测试与 Fuzz 运行时（`deepsonar-chrome-*`）
 
-来源：[`agent-harness/chrome-audit-runtime.json`](agent-harness/chrome-audit-runtime.json)、[`agent-harness/chrome-test-runtime.json`](agent-harness/chrome-test-runtime.json)、[`agent-harness/chrome-fuzz-runtime.json`](agent-harness/chrome-fuzz-runtime.json)、[`deploy/chrome-runtime-sources.json`](deploy/chrome-runtime-sources.json)。
+来源：[`agent-harness/chrome-audit-runtime.json`](agent-harness/chrome-audit-runtime.json)、[`agent-harness/chrome-test-runtime.json`](agent-harness/chrome-test-runtime.json)、[`agent-harness/chrome-fuzz-runtime.json`](agent-harness/chrome-fuzz-runtime.json)、[`agent-harness/chrome-asan-runtime.json`](agent-harness/chrome-asan-runtime.json)、[`deploy/chrome-runtime-sources.json`](deploy/chrome-runtime-sources.json)。
 
 | 组件 / 工具 | 上游仓库或来源 | 钉选版本 / 提交 | 用途 | 许可证 |
 | --- | --- | --- | --- | --- |
@@ -195,6 +195,7 @@ DeepSonar 的专有许可声明（见 [LICENSE](LICENSE)）仅适用于本仓库
 | **Playwright Core** | https://github.com/microsoft/playwright | `1.66.1` | CDP 浏览器自动化客户端 | `Apache-2.0` |
 | **LLVM / Clang / LLD / compiler-rt / libFuzzer** | https://github.com/llvm/llvm-project | Debian `16.0.6` 与 `compiler-rt` commit `53d18800eda3` | C/C++ 静态分析、Sanitizer 与 libFuzzer 编译工具链 | `Apache-2.0 WITH LLVM-exception` |
 | **AFL++** | https://github.com/AFLplusplus/AFLplusplus | Debian snapshot `afl++` | 覆盖率引导模糊测试工具链 | `AGPL-3.0-or-later`（部分文件 `Apache-2.0`） |
+| **GDB** | https://sourceware.org/gdb/ | Debian snapshot `gdb` | Chrome ASAN 镜像离线符号 / core dump 与调试器支持（默认沙箱 `ptrace` 受限） | `GPL-3.0-or-later` |
 
 ### 4.5 OpenHarmony 审计、测试与 Fuzz 运行时（`deepsonar-openharmony-*`）
 

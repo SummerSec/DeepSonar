@@ -276,7 +276,7 @@ the consistency gate:
 
 - `deepsonar-chrome-asan`（`project_opt_in`，仅 `linux/amd64`，#1937）用于内存安全漏洞动态复现：
   - 固定预编译压缩包 `asan-brp-v2-linux-release-1739884.zip`（position `1739884`、`refs/heads/main@{#1739884}`、git commit `8e89dff635983241aa63b9522f95245e85f3164`、generation `1794273021936579`、大小 `3240291455` 字节、MD5 base64 `wTdzQ1i/s0Zm2W89UCfryw==`，来源基线 2026-12-28 核对 `deploy/chrome-runtime-sources.json`）。升级须更新固定元数据并发布新的不可变镜像 digest，禁止运行时下载或浮动 `latest` 标签。
-  - 预装 `llvm-symbolizer` 与 `clang`/`llvm`/`lld`，推荐环境变量 `ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:symbolize=1` 与 `ASAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer`。
+  - 预装 `llvm-symbolizer`、`gdb` 与 `clang`/`llvm`/`lld`，推荐环境变量 `ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:symbolize=1` 与 `ASAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer`。默认沙箱（`drop_capabilities=["ALL"]` + `no_new_privileges=true`）下 `gdb` 支持离线二进制/符号/core dump 排查；在线 `ptrace` 启动/附加默认受限，须显式放开权限或仅在允许环境中执行。
   - 容器运行限制：沙箱内存至少 `4096 MiB`（推荐 `4096–8192 MiB`），通过包装脚本 `/opt/deepsonar/bin/chromium-asan` 启动时默认附加 `--headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage`。
   - 平台限制：当前上游预编译归档与 Dockerfile 仅支持 `linux/amd64`；`arm64` 构建会 fail closed。
   - 压缩包预算常量定义见 `agent-harness/chrome-asan-runtime.json`。

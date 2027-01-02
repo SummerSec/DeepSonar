@@ -23,8 +23,8 @@ const OFFICIAL_RUNTIME_IMAGE_BOUNDARIES: Readonly<Record<string, RuntimeImageBou
     not_included: "toy d8、完整 Chrome 浏览器",
   },
   "deepsonar-chrome-asan": {
-    toolset: "钉死预编译 Chromium ASAN（linux/amd64）+ llvm-symbolizer（建议 ≥4096 MiB 内存）",
-    not_included: "arm64、运行时下载浮动版本、V8 d8 fuzz 矩阵、桌面 GUI",
+    toolset: "钉死预编译 Chromium ASAN（linux/amd64）+ llvm-symbolizer + gdb（默认仅离线符号/core dump，建议 ≥4096 MiB 内存）",
+    not_included: "arm64、运行时下载浮动版本、V8 d8 fuzz 矩阵、桌面 GUI、默认在线 ptrace 附加",
   },
   "deepsonar-openharmony-test": {
     toolset: "源码同步/构建 + 官方 hdc",
