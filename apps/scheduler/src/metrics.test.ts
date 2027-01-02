@@ -14,7 +14,7 @@ mock.module(new URL("./db.js", import.meta.url), {
     return [{ n: 0, paused: false }];
   } },
 });
-const { inc, observe, observeQuantileBucketSeconds, observeThresholdCounts, renderMetrics } = await import("./metrics.js");
+const { inc, observe, observeQuantileBucketSeconds, observeThresholdCounts, recordPrivateJobFilesFailure, renderMetrics } = await import("./metrics.js");
 
 test("Prometheus exports gateway database conflict counts with workload and SQLSTATE labels", async () => {
   const name = "deepsonar_gateway_db_conflict_retries_total";
@@ -192,4 +192,29 @@ test("Prometheus exports sub-second sandbox startup stage histogram and warm poo
   );
   assert.match(output, /^deepsonar_sandbox_warm_pool_events_total\{result="hit"\} 2$/mu);
   assert.match(output, /^deepsonar_sandbox_warm_pool_events_total\{result="bypass"\} 1$/mu);
+});
+
+test("#2122 Prometheus exports deepsonar_private_job_files_failures_total with strict low-cardinality enums", async () => {
+  recordPrivateJobFilesFailure("create", "invalid_names");
+  recordPrivateJobFilesFailure("create", "timeout");
+  recordPrivateJobFilesFailure("create", "transport_unreachable");
+  recordPrivateJobFilesFailure("create", "host_unavailable");
+  recordPrivateJobFilesFailure("check", "exit_nonzero");
+  recordPrivateJobFilesFailure("cleanup", "stdout_too_long");
+  recordPrivateJobFilesFailure("pi-auth", "protocol_unexpected");
+  // Any unexpected value (stderr, filename, secret) must collapse to "unknown".
+  recordPrivateJobFilesFailure("secret-file.json", "Bearer sk-synthetic-secret stderr=boom");
+
+  const output = await renderMetrics();
+  assert.match(output, /^# HELP deepsonar_private_job_files_failures_total .+$/mu);
+  assert.match(output, /^# TYPE deepsonar_private_job_files_failures_total counter$/mu);
+  assert.match(output, /^deepsonar_private_job_files_failures_total\{operation="create",reason="invalid_names"\} 1$/mu);
+  assert.match(output, /^deepsonar_private_job_files_failures_total\{operation="create",reason="timeout"\} 1$/mu);
+  assert.match(output, /^deepsonar_private_job_files_failures_total\{operation="create",reason="transport_unreachable"\} 1$/mu);
+  assert.match(output, /^deepsonar_private_job_files_failures_total\{operation="create",reason="host_unavailable"\} 1$/mu);
+  assert.match(output, /^deepsonar_private_job_files_failures_total\{operation="check",reason="exit_nonzero"\} 1$/mu);
+  assert.match(output, /^deepsonar_private_job_files_failures_total\{operation="cleanup",reason="stdout_too_long"\} 1$/mu);
+  assert.match(output, /^deepsonar_private_job_files_failures_total\{operation="pi-auth",reason="protocol_unexpected"\} 1$/mu);
+  assert.match(output, /^deepsonar_private_job_files_failures_total\{operation="unknown",reason="unknown"\} 1$/mu);
+  assert.doesNotMatch(output, /secret-file\.json|sk-synthetic-secret|stderr=boom/u);
 });

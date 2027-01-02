@@ -1002,3 +1002,55 @@ test("#2085 冷态 materializePrivateJobFiles：持续 502 超过 15s 预算后�
   assert.equal(clock.elapsed(), 15_000);
   assert.equal(seenTimeoutMs.at(-1), 2_250, "第 10 次探测（t=12750ms）传入 host.run 的 timeoutMs 必须收紧至剩余预算 2250ms");
 });
+
+test("#2122 onFailure reports fixed { operation, reason } for create/check/cleanup/pi-auth and ignores spoofed errors", async () => {
+  const { parsePrivateJobFilesRejection } = await import("./private-job-files.js");
+  const observed: Array<{ operation: string; reason: string }> = [];
+
+  // Spoofed error with matching message text must NOT be parsed as a protocol rejection.
+  assert.equal(
+    parsePrivateJobFilesRejection(new Error("PRIVATE_JOB_FILES_REJECTED reason=exit_nonzero operation=create detail=exit=1")),
+    null,
+  );
+
+  // invalid_names triggers onFailure once even when callback throws.
+  await assert.rejects(
+    materializePrivateJobFiles(
+      fakeHost([]),
+      { "bad-name-secret": "value" },
+      {
+        onFailure: (event) => {
+          observed.push(event);
+          throw new Error("callback failure must not override rejection");
+        },
+      },
+    ),
+    /^Error: PRIVATE_JOB_FILES_REJECTED reason=invalid_names operation=create detail=count=1$/u,
+  );
+
+  // check / cleanup / pi-auth failures each report their exact operation & reason.
+  let callIndex = 0;
+  const host = {
+    runAsync: async (command: string) => {
+      callIndex += 1;
+      if (callIndex === 1) return fakeHost([{ type: "stdout", chunk: "ok\n" }, { type: "exit", exitCode: 0 }]).runAsync(command);
+      return fakeHost([
+        { type: "stderr", chunk: "sensitive-stderr-text" },
+        { type: "exit", exitCode: 3 },
+      ]).runAsync(command);
+    },
+  } as unknown as RuntimeHost;
+  const files = await materializePrivateJobFiles(host, { "control-token": "synthetic" }, {
+    onFailure: (event) => { observed.push(event); },
+  });
+  await assert.rejects(files.check(), /reason=exit_nonzero operation=check/u);
+  await assert.rejects(files.cleanup(), /reason=exit_nonzero operation=cleanup/u);
+  await assert.rejects(files.installPiAuth(), /reason=exit_nonzero operation=pi-auth/u);
+
+  assert.deepEqual(observed, [
+    { operation: "create", reason: "invalid_names" },
+    { operation: "check", reason: "exit_nonzero" },
+    { operation: "cleanup", reason: "exit_nonzero" },
+    { operation: "pi-auth", reason: "exit_nonzero" },
+  ]);
+});
