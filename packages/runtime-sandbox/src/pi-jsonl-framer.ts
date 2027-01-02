@@ -54,6 +54,20 @@ export class PiJsonlFramer {
     }
   }
 
+  /** 重组不重新序列化。重复尾帧仍须逐字节匹配原始消息，不能按事件名跳过。 */
+  reassembled(payload: Buffer): PiJsonlFrame {
+    if (payload.length > PI_RPC_HARD_MAX_BYTES) this.fail("PI_RPC_MESSAGE_TOO_LARGE");
+    if (payload.includes(10) || payload.includes(13)) this.fail("PI_RPC_CHUNK_INVALID_JSON");
+    const bytes = payload.length;
+    if (bytes > this.limit && payload.subarray(0, AGENT_END_PREFIX.length).equals(Buffer.from(AGENT_END_PREFIX))) {
+      this.overflow = createHash("sha256").update(payload);
+      return this.takeFrame(bytes);
+    }
+    try {
+      return { line: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(payload), bytes };
+    } catch { this.fail("PI_RPC_INVALID_UTF8"); }
+  }
+
   push(chunk: string | Uint8Array): string[] {
     return [...this.frames(chunk)].map((frame) => frame.line);
   }

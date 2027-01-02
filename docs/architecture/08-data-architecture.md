@@ -1,7 +1,7 @@
 # 08 数据架构与真相流
 
 > 状态：**as-built**（#741）。说明 schema 基线、核心实体、三类真相流和状态机；列定义以 `database/schema.sql` 与代码为准。
-> 同步日期：2026-12-31
+> 同步日期：2027-01-02
 
 先查数据库基线和实体关系，再按状态机定位写入方。运行过程、审计记录和原始证据的用途见[三类真相流](#三类真相流)。
 
@@ -133,6 +133,8 @@ Session observation/reflection、fold/recall 正文只用于上下文；新归�
 实际本地构建镜像的 RPC、独立生产 guard 及封装/版本准入回归也已通过，集中见 [RPC 边界](../PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)；Gateway 已知请求前失败须持久结算零用量/effect `never_started` 才能降级，详情见 [Gateway 专题](../PI_OBSERVATIONAL_MEMORY_GATEWAY.md)。最终组合 CI 与发布证据仍另验，不推导质量或成本收益。
 
 ### Pi RPC 归档索引与读取（#990 切片）
+
+#2107 在 `jobs.agent_snapshot_json.runtime_knobs` 内整组冻结 `rpc_chunking`、`rpc_chunk_bytes` 和 `rpc_max_event_bytes`。历史快照不回写，缺少整组字段时不开启分片。分片仅用于传输，不进事件表、证据索引或会话。
 
 大事件的完整脱敏 JSON 仍保存在 `attempts/<attempt>/runtime/`，但文件落盘后立即原子发布到现有 Job evidence manifest，索引确认先于引用返回；不新增 schema 或独立账本。重建 writer 从该 Attempt 的持久文件元数据计算已用额度，已有归档不覆盖，未登记文件不会被读取入口当作可信引用。新回读在返回值前校验源长度与 SHA，`source` 元数据保持不可变，RFC 6901 选择和 OM 脱敏后的返回值字节/hash 单独报告；不存在或不可见的本地字节明确拒绝，不跨副本补造。契约及回归范围见 [Pi RPC 专题](../PI_RPC_PAYLOAD_LIMITS.md)。
 

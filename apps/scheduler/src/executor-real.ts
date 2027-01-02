@@ -23,7 +23,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { MODEL_REQUEST_POLICY_BASE_URL, contextIdentity, matchesProcessInnerCompletionRefusal, matchesStructuredCompletionRefusal, normalizeRuntimeErrorDetails, requireAgentCliRuntimeAdapter, runRealAgent, type ContextState, type RealAgentResult } from "@deepsonar/runtime-sandbox";
 import { ControlEventEnvelope, EmitFactDirectPayload, EventEnvelope, type EventEnvelopeInput, FindingPayload, HumanPayload, ProgressPayload, AckHumanMessagePayload, allowedPlatformTools, CAPABILITY_DISCOVERY_TOOLS_LIST, type PlatformToolName, type VerifyVerdict, type ReportCitations, TASK_KNOWLEDGE_SUGGESTION_OPERATION, rejectNonCurrentAgentCli } from "@deepsonar/shared-types";
 import { config } from "./config.js";
-import { resolveSandboxModelRetryMaxAttempts } from "./runtime-knobs.js";
+import { frozenPiRpcLimits, resolveSandboxModelRetryMaxAttempts } from "./runtime-knobs.js";
 import { compactPromptForContextWindowRetry, readContextWindowCompactRetryMarker } from "./context-window-exceeded.js";
 import { runner, sharedAssetsVolumeManager } from "./runtime.js";
 import {
@@ -1799,7 +1799,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
       runtimeImageKey: snapshot.runtime_image.image_key,
       model: runtimeModel,
       ...(piLaunch ? { modelProvider: piLaunch.provider } : {}),
-      ...(provider === "pi" ? { modelBudget: snapshot.model_budget,
+      ...(provider === "pi" ? { modelBudget: snapshot.model_budget, piRpc: frozenPiRpcLimits(frozenKnobs),
         recoveryGuard: createPiRuntimeRecoveryGuard(sql, jobId, attemptId ?? "", localTerminal) } : {}),
       reasoning,
       dshProvider,

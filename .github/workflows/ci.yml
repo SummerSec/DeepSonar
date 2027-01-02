@@ -850,6 +850,9 @@ jobs:
             -e TEST_DATABASE_URL=postgres://deepsonar@official-skill-db/postgres \
             scheduler-official-skill-test node --test --test-name-pattern='断网空库首条' \
             apps/scheduler/dist/official-skill-catalog.integration.test.js
+      - name: 按运行镜像锁文件安装离线回归使用的 Pi CLI
+        working-directory: agent-harness/base-cli-runtime
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
       - name: Token, job, image, and transfer authorization Postgres integration
         env:
           TEST_DATABASE_URL: ${{ env.DATABASE_URL }}

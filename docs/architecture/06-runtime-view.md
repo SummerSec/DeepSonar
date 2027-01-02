@@ -312,6 +312,8 @@ Pi 请求包装层保留有界、允许名单化的错误来源与阶段，区�
 
 #### Pi 大输出捕获（#765 / #990）
 
+#2107 在[创建 Job](../../apps/scheduler/src/job-runtime-freeze.ts)时冻结分片开关、片长和单帧上限。普通恢复保留原快照；只有显式[按当前配置重跑](../../apps/scheduler/src/domains/job-control/rerun.ts)通过准入后，才写入重新冻结的传输设置。默认由[沙箱内的发送进程](../../packages/runtime-sandbox/src/pi-rpc-chunking.ts)包装固定 Pi CLI。宿主先核对片长、分组总量与期限，再按重组前的原始字节验证事件。分片不绕过重复尾帧核验或完成门，也不改变读取权限。
+
 RPC 按[帧与保存预算](../../packages/runtime-sandbox/src/pi-rpc-output.ts)有界扫描；受支持大事件先在 workspace 与 Attempt evidence 保存完整脱敏 JSON，再生成文本预览。控制字段保持完整，错误响应不得转为成功；恢复进程共享运行级保存预算，写盘、超额或损坏明确失败并记 `capture_complete=false`。元数据与 hash 范围见[CLI 契约](../AGENT_CLI_RUNTIME_ADAPTERS.md#pi-大输出与证据765)。
 
 大事件预览（#990）保留 `$piArchive` 完整关联，叶子 `$piRef` 指向持久 Attempt evidence 路径，文本与数组前缀不冒充完整内容。Scheduler 串行提交文件与 manifest 索引后再发布引用，同 Attempt 已用额度从持久索引恢复且不覆盖旧文件；显式只读回读不触发模型请求或状态转换。协议、读取预算与未交付边界见[Pi RPC 专题](../PI_RPC_PAYLOAD_LIMITS.md)。
