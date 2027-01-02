@@ -230,9 +230,9 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET | /findings | findings:read | Finding 列表；`?project_id=` / `?canvas_id=`；未分页窗口 500 条 |
-| GET | /projects/:id/findings/summary | findings:read | 加 `include_verification_escalations=true` 可另查项目 UTC 当日升级类别、缺口数和最近五个样本，不受列表筛选影响。项目风险聚合（严重度 / verify_status / disposition / 来源任务），默认按项目 `minVerifySeverity` 收敛并排除驳回/归档/确认误报，另返 `project_all_total`/`min_verify_severity`/`below_threshold_count`/`excluded_or_archived_count`；可选 `?canvas_id=` 与 `?attention_scope=default\|below_threshold\|excluded_or_archived\|all` |
-| GET | /findings/:id | findings:read | Finding 详情、验证 Jobs、来源事件、评论、链接、验证轮次和 trace；可选 `?view=full\|trace`（缺省或 `full` 返回完整详情；`trace` 仅返回 `{ trace }` 且不加载其余详情字段；非法值返回 400 `INVALID_FINDING_VIEW`） |
+| GET | /findings | findings:read | `project_id` / `canvas_id` 限定范围，`fingerprint` 精确筛选。`?group=fingerprint` 先授权并筛选，再按项目和指纹计数。每组返回 `created_at DESC, id DESC` 首条记录及整数 `group_count`，按代表记录同序分页。省略或留空 `group` 时逐条返回，无 `group_count`。未分页窗口 500 条（2027-01-02） |
+| GET | /projects/:id/findings/summary | findings:read | 非空 `group` 返回 400。加 `include_verification_escalations=true` 可另查项目 UTC 当日升级类别、缺口数和最近五个样本，不受列表筛选影响。项目风险聚合（严重度 / verify_status / disposition / 来源任务），默认按项目 `minVerifySeverity` 收敛并排除驳回/归档/确认误报，另返 `project_all_total`/`min_verify_severity`/`below_threshold_count`/`excluded_or_archived_count`；可选 `?canvas_id=` 与 `?attention_scope=default\|below_threshold\|excluded_or_archived\|all` |
+| GET | /findings/:id | findings:read | 仅有 `tasks:read` 时返回 `disposition_history`，各次 `duplicate_of` 仅指向当时关联且仍在同项目的原记录，否则为 `null`。Finding 详情、验证 Jobs、来源事件、评论、链接、验证轮次和 trace；可选 `?view=full\|trace`（缺省或 `full` 返回完整详情；`trace` 仅返回 `{ trace }` 且不加载其余详情字段；非法值返回 400 `INVALID_FINDING_VIEW`） |
 | GET | /findings/:id/duplicates | findings:read | 同项目跨 canvas 重复候选（fingerprint 精确 / location 双向前缀 / 同 canvas cluster），逐条 `match_reason`；`limit` 1–200；显式跨项目 `project_id` 返回 403 `CROSS_PROJECT_DUPLICATE_QUERY` |
 | POST | /findings/:id/verification-metadata | findings:write | 同时要求同项目 `findings:read`。更正提交 `{action:"correct",expected_change_id,fields:{subject_revision,scope,anchors}}`，范围含 `canvas_id`、`source_job_id`、`asset_version_ids`，锚点含 `review_fact_id`、`test_fact_id`，必须与平台独立证据复算一致。首次变更编号为 null，后续取详情 `raw_json.verification_metadata.change_id`。撤销提交 `{action:"revert",expected_change_id}`。版本或证据冲突返回 409，保留审计，不改变人工处置或技术结论 |
 | POST | /findings/:id/verify | jobs:control | 人工强制创建下一轮 Scheduler Verify；可选 `{reason?}`，仍受活动任务、轮次和深度护栏约束 |

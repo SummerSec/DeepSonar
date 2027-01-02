@@ -589,7 +589,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：系统必须提供按 project、profile、severity、verify_status、disposition 查询 Finding、证据链和项目汇总的管理 API；查询结果不得把 Research priority 或 Fact verification 状态混写成 Finding 技术状态。
 - **决策来源**：管理面需要可筛选的风险对象，维度独立才能正确解释结果。
-- **实现状态**：as-built；Finding、Fact、Research 各自投影字段。列表支持[项目内按指纹分组](09-interface-specs.md#finding-重复候选与重复处置1206)。Web 可按重复状态筛选，人工选定原记录并确认后才写入处置（#2102）。 #770 切片 B 在现有项目页接通游标分页与服务端多选/字面文本查询，列表和汇总共用筛选口径；来源声明特征、词法检索与持久弱候选已交付。跨任务强关系（同问题 / 同根因不同实例）不属于本需求，2026-10-31 拆出 #819；其操作员见证身份/版本映射、关系判定及 schema67 质量工程已随 #831 验收，见 FR-FIND-007/009。外部真实性、独立质量、Host 证书/CAS 晋升和公开强关系仍[暂缓](12-risks-and-tech-debt.md)，不把工程闭环写成质量通过。
+- **实现状态**：as-built；Finding、Fact、Research 各自投影字段。列表支持[项目内按指纹分组](09-interface-specs.md#finding-重复候选与重复处置1206)。仅列表支持分组，汇总拒绝非空 `group`。Web 可按重复状态筛选，经权限确认后可在同项目分页查找原记录，人工选定并确认后才写入处置。历史仅链接当次关联且仍在同项目的记录（#2102）。#770 切片 B 在现有项目页接通游标分页与服务端多选/字面文本查询，列表和汇总共用筛选口径；来源声明特征、词法检索与持久弱候选已交付。跨任务强关系（同问题 / 同根因不同实例）不属于本需求，2026-10-31 拆出 #819；其操作员见证身份/版本映射、关系判定及 schema67 质量工程已随 #831 验收，见 FR-FIND-007/009。外部真实性、独立质量、Host 证书/CAS 晋升和公开强关系仍[暂缓](12-risks-and-tech-debt.md)，不把工程闭环写成质量通过。
 - **代码入口**：[OpenAPI Finding operations](../../apps/scheduler/src/openapi.ts)、[Finding summary](../../apps/scheduler/src/domains/finding-verification/project-findings-summary.ts)、[数据库索引](../../database/schema.sql)。
 - **验证证据**：`pnpm ci:unit:finding-protocol`、`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:verify-eligibility`、`pnpm ci:unit:web-facts`。
 
