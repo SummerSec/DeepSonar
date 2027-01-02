@@ -17,7 +17,6 @@
     "deploy/Dockerfile.agent*",
     "deploy/*-env.sh",
     "deploy/*-build.sh",
-    "deploy/*-scan.sh",
     "deploy/*-smoke.sh"
   ],
   "images": [

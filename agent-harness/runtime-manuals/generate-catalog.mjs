@@ -475,7 +475,7 @@ const catalog = {
   generated_by: "agent-harness/runtime-manuals/generate-catalog.mjs",
   delivery_path: "/opt/deepsonar/manuals",
   failure_categories: Object.keys(FAILURE),
-  source_contracts: ["deploy/runtime-image-registry.json", "agent-harness/runtime-images.json", "agent-harness/*-runtime.json", "deploy/Dockerfile.agent*", "deploy/*-env.sh", "deploy/*-build.sh", "deploy/*-scan.sh", "deploy/*-smoke.sh"],
+  source_contracts: ["deploy/runtime-image-registry.json", "agent-harness/runtime-images.json", "agent-harness/*-runtime.json", "deploy/Dockerfile.agent*", "deploy/*-env.sh", "deploy/*-build.sh", "deploy/*-smoke.sh"],
   images,
   totals: {
     image_count: images.length,
