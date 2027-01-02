@@ -823,3 +823,71 @@ test("assertInspectedSharedAssetsVolume 校验 CAS 卷作用域哈希并在缺�
     /shared_assets_cas_scope_mismatch/,
   );
 });
+
+test("#2121 CAS docker cp 首次超时清理并退避 1.5s 后重试成功；连续两次超时终态失败且无孤儿残留", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "deepsonar-cas-cp-retry-"));
+  try {
+    const content = Buffer.from("cas copy retry payload", "utf8");
+    const sourcePath = path.join(tmp, "asset.txt");
+    await writeFile(sourcePath, content);
+    const fileInput = {
+      sourcePath,
+      relativePath: "project/asset.txt",
+      sha256: sha256(content),
+      byteLength: content.length,
+    };
+
+    // 1) 首次 cp 超时，第二次 cp 成功
+    const docker1 = createFakeDockerHarness();
+    const sleeps1: number[] = [];
+    let cpAttempts1 = 0;
+    const manager1 = new DockerSharedAssetsCasVolumeManager(
+      DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+      docker1.executeDocker,
+      async (ms) => { sleeps1.push(ms); },
+      async (...args) => {
+        cpAttempts1 += 1;
+        if (cpAttempts1 === 1) throw new DockerCommandTimeoutError(args, 300_000);
+        return docker1.executeCopy(...args);
+      },
+    );
+    const ensured = await manager1.ensure({
+      scopeKey: "project:cp-retry-ok",
+      files: [fileInput],
+      catalog: { rev: "r1" },
+    });
+    assert.equal(cpAttempts1, 2);
+    assert.deepEqual(sleeps1, [1_500]);
+    assert.equal(ensured.reused, false);
+    assert.equal(docker1.containers.size, 0, "重试成功后不得遗留 writer 容器");
+    assert.equal(docker1.volumes.size, 1, "重试成功后仅保留 1 个完整 CAS 卷");
+
+    // 2) 连续两次 cp 超时 -> 终态抛出 DockerCommandTimeoutError，且无孤儿 writer/卷
+    const docker2 = createFakeDockerHarness();
+    const sleeps2: number[] = [];
+    let cpAttempts2 = 0;
+    const manager2 = new DockerSharedAssetsCasVolumeManager(
+      DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+      docker2.executeDocker,
+      async (ms) => { sleeps2.push(ms); },
+      async (...args) => {
+        cpAttempts2 += 1;
+        throw new DockerCommandTimeoutError(args, 300_000);
+      },
+    );
+    await assert.rejects(
+      manager2.ensure({
+        scopeKey: "project:cp-retry-fail",
+        files: [fileInput],
+        catalog: { rev: "r2" },
+      }),
+      (error: unknown) => error instanceof DockerCommandTimeoutError && error.subcommand === "cp",
+    );
+    assert.equal(cpAttempts2, 2, "最多重试 1 次（总计 2 次拷贝）");
+    assert.deepEqual(sleeps2, [1_500]);
+    assert.equal(docker2.containers.size, 0, "连续两次超时后不得遗留 writer 容器");
+    assert.equal(docker2.volumes.size, 0, "连续两次超时后不得遗留临时 CAS 卷");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

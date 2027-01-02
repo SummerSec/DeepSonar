@@ -73,6 +73,17 @@ export class DockerCommandTimeoutError extends Error {
   }
 }
 
+/** Bounded backoff (1–2s) between cleaned-up shared-asset docker cp timeout attempts. */
+export const SHARED_ASSETS_COPY_RETRY_BACKOFF_MS = 1_500;
+
+/**
+ * Strictly matches a bare `docker cp` timeout (never `rm` cleanup timeouts, CAS `run`
+ * verification timeouts, or `AggregateError` when cleanup also failed).
+ */
+export function isRetryableCopyTimeoutError(error: unknown): boolean {
+  return error instanceof DockerCommandTimeoutError && error.subcommand === "cp";
+}
+
 /** 输出超过上限：保留旧 execFile 的「超限即失败」语义，绝不返回部分结果。 */
 export class DockerCommandOutputLimitError extends Error {
   readonly code = "DOCKER_COMMAND_OUTPUT_LIMIT";
@@ -496,11 +507,30 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
       return ensured.volumeName;
     }
     const generation = (input.generation ?? randomUUID()).toLowerCase();
-    const name = onDemandSharedAssetsVolumeName(generation);
     const canonicalJobId = input.jobId.toLowerCase();
     const attemptId = input.attemptId?.trim() || undefined;
     const receipt = input.allocationReceipt ?? await input.allocateVolume?.();
     if (receipt !== undefined) assertValidAllocationReceipt(receipt);
+    const permit = input.assertCurrent;
+    try {
+      return await this.prepareOnce(input, canonicalJobId, generation, attemptId, receipt);
+    } catch (error) {
+      if (!isRetryableCopyTimeoutError(error)) throw error;
+      await permit?.();
+      await this.wait(SHARED_ASSETS_COPY_RETRY_BACKOFF_MS);
+      await permit?.();
+      return this.prepareOnce(input, canonicalJobId, generation, attemptId, receipt);
+    }
+  }
+
+  private async prepareOnce(
+    input: PreparationInput,
+    canonicalJobId: string,
+    generation: string,
+    attemptId: string | undefined,
+    receipt: string | undefined,
+  ): Promise<string> {
+    const name = onDemandSharedAssetsVolumeName(generation);
     const helper = helperName(generation);
     const permit = input.assertCurrent;
     await this.executeDocker("image", "inspect", this.helperImage);

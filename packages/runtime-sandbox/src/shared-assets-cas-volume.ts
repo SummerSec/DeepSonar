@@ -10,12 +10,14 @@ import {
 } from "./shared-assets-on-demand-volume.js";
 import {
   DEFAULT_SHARED_ASSETS_COPY_TIMEOUT_MS,
+  SHARED_ASSETS_COPY_RETRY_BACKOFF_MS,
   SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS,
   assertSharedAssetManifestPaths,
   execDockerWithBudget,
   isDockerCommandTimeout,
   isExternalSignalTermination,
   isMissingResourceError,
+  isRetryableCopyTimeoutError,
   sharedAssetsCopyTimeoutMs,
   type SharedAssetVolumeFile,
 } from "./shared-assets-volume.js";
@@ -678,6 +680,19 @@ export class DockerSharedAssetsCasVolumeManager implements SharedAssetsCasVolume
   }
 
   private async materializeVolume(
+    spec: SharedAssetsCasDigestResult,
+    onProgress?: (phase: "copy_started" | "copy_completed") => void,
+  ): Promise<void> {
+    try {
+      await this.materializeVolumeOnce(spec, onProgress);
+    } catch (error) {
+      if (!isRetryableCopyTimeoutError(error)) throw error;
+      await this.wait(SHARED_ASSETS_COPY_RETRY_BACKOFF_MS);
+      await this.materializeVolumeOnce(spec, onProgress);
+    }
+  }
+
+  private async materializeVolumeOnce(
     spec: SharedAssetsCasDigestResult,
     onProgress?: (phase: "copy_started" | "copy_completed") => void,
   ): Promise<void> {
