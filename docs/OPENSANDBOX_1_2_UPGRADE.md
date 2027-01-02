@@ -3,7 +3,7 @@
 # OpenSandbox 升级与恢复边界
 
 > 状态：**源码已升级，受管资源声明预检、provision 失败诊断与 CI 日志分类已接入。当前全部 OpenSandbox 上游组件已成组同步至 `1.3.2`，见 [全组件 1.3.2 成组同步升级与验收](#全组件-132-成组同步升级与验收1693)；历史记录见 [1.3.1 升级与端口冲突验收](#server-131-升级与-linux-宿主端口冲突验收1645) 与 [1.3.0 兼容性验收](#正式版-130-兼容性验收1485)。** 历史验收、逐容器执行、远端、在线服务和原生平台的证据分别记录，不能据此推断现场故障原因。
-> 同步日期：2026-12-30
+> 同步日期：2027-01-02
 
 **验证基线**：2026-11-01 的集成工作树（历史段），`1.3.2` 成组同步升级记录见下文（`2026-12-30`），不代表已发布或已在原生平台验证的部署。升级涉及 [IR-001](architecture/01-system-specification.md#ir-001-scheduler-runtime-adapter-与-model-gateway) 和 [IR-003](architecture/01-system-specification.md#ir-003-opensandbox-与-worker-node)，不改变 Scheduler 的恢复职责或执行权限。参见[运行时视图](architecture/06-runtime-view.md)、[部署视图](architecture/07-deployment-view.md)和[安全视图](architecture/10-security-and-trust-boundaries.md)。
 
@@ -225,7 +225,7 @@ P1-3 要求的 OpenSandbox/execd 上游现场原始日志仍待外部提供，�
    对于未初始化的 ConnectionConfig，`withTransportIfMissing()` 会克隆配置并持有各操作的传输层。对于调用方已初始化的配置，SDK 只借用，所有权仍归调用方。客户端单例保持未初始化状态。
 
    回收上传连接时，先关闭原本地传输层，再向 `Sandbox.connect` 提供全新且未初始化的 ConnectionConfig。这样既保留上述连接策略，又不会终止或重建远端沙箱，也不会盲目调用 `withFreshTransport()` 预初始化。
-6. **PTY 与主机名绑定**。2026-11-01 检查已安装 SDK 的公开声明时，未发现直接提供的 PTY 或 extraHosts/hostAliases API。[execd WebSocket PTY 映射](../packages/runtime-sandbox/src/opensandbox-pty.ts)和 [hosts 绑定](../packages/runtime-sandbox/src/opensandbox.ts)仍由 DeepSonar 负责。帧格式、端点与请求头、Docker Engine 注入、Kubernetes 仅在创建时实施的隔离以及沙箱内的 USER 均不变。
+6. **PTY 与主机名绑定**。2026-11-01 检查已安装 SDK 的公开声明时，未发现直接提供的 PTY 或 extraHosts/hostAliases API。[execd WebSocket PTY 映射](../packages/runtime-sandbox/src/opensandbox-pty.ts)和 [hosts 绑定](../packages/runtime-sandbox/src/opensandbox.ts)仍由 DeepSonar 负责。帧格式、端点与请求头、Docker Engine 注入和沙箱内的 USER 均不变。仅 Kubernetes/Kata 创建请求包含 `bootstrap.execd.isolation=enable`。上游可给主沙箱容器授予 `CAP_SYS_ADMIN` 并设置 `seccomp/apparmor=unconfined`。两条路径都要在交付前核对[宿主生效配置](architecture/10-security-and-trust-boundaries.md#沙箱主容器权限核验2069)，缺证即拒绝（#2069）。
 
 ## Provision 失败诊断（#1002）
 

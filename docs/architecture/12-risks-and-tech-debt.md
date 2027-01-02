@@ -1,7 +1,7 @@
 # 12. 风险与技术债
 
 > 状态：**as-built（风险登记，#741 PR 5 回填）**。本文只登记当前实现仍有证据支持的缺口、风险和有意暂缓项；已完成的历史决策不重复列为待办。
-> 同步日期：2026-12-26
+> 同步日期：2027-01-02
 > **历史验收范围（v0.6.3，2026-11-01）**：当时暂缓的独立人工标注、隔离调参与留出验证、宿主外部证据认证、当前证书、CAS 晋升和强关系发布，不构成后续版本的豁免。质量保持 `unknown` / `not_evaluated`，强关系保持 `published=false`。工程检查不能代替独立质量验收。见[验收边界](../../AGENTS.md#豁免范围)。
 
 风险登记以当前代码、schema、OpenAPI、测试和已维护专题为证据。issue 只作为来源或后续协调入口；本次回填没有核实历史讨论的原始日期，也不把计划文本写成已实现能力。
@@ -30,6 +30,7 @@
 | D-09 | 中 | 2026-11-05 本机 Pi 任务的完成修正提案已获 `persisted_deferred` 接纳，随后 Gateway 拒绝续发模型请求，运行器以最终失败收口，缓冲的 Hub decision 未落地。见 [#913](https://github.com/SummerSec/DeepSonar/issues/913)、[`executor-real.ts`](../../apps/scheduler/src/executor-real.ts) 与 [`repair-token-budget.ts`](../../apps/scheduler/src/domains/event-ingestion/repair-token-budget.ts)。 | 对应 Hub 任务无法创建 Worker；启动成功或重新入队不能证明恢复闭环通过。 | #919 已修复宿主接受完成后的结构化 Gateway 拒绝处理，#930 已合入显式修复代际；工程验收基线见[发布记录](../RELEASE_RUNTIME_IMAGES.md#v0615-集成证据与升级边界)。剩余边界是未知效果对账、当前 Attempt/合法退出及最终完成门，不能由入队或 accepted-terminal 窄修复推定所有恢复场景成功；不得跳过权限、预算、取消、租约或未知效果边界。 |
 | D-10 | 高 | #1002 P2-11 的[受管 Docker init](../OPENSANDBOX_1_2_UPGRADE.md#managed-docker-resource-preflight-1002-p2-11)拒绝 Engine 声明 unsupported/unknown，但当前快照/资源参数不认证逐容器控制器是否实际执行；复用 init、服务重启、`--no-deps`、外部 OpenSandbox 与 Kubernetes 不由此持续守卫。 | rootless/cgroup 或远端配置变化仍可能使声明的限额不强制；CI 的 Engine 声明读取不能冒充生产多租户隔离。 | 保留 ceiling、capDropAll/noNewPrivileges、失败关闭和未知效果边界；后续须由实际执行端证明有效控制器/逐容器限制，不能由 Scheduler 本机 inspect、Agent 自报或提高额度替代。 |
 | D-11 | 中 | #2056 生产托管确定性执行器（[`deterministic-verify-executor.ts`](../../apps/scheduler/src/deterministic-verify-executor.ts)）尚未采集 `oast_receipt`、HTTP `status_code`（`differential_response`）、`log_pattern` 的 `logcat`/`trace_file` 流、注入 `replay_command.env_keys`，以及挂载 `workspace_snapshots` / `shared_assets` 初始交付卷。 | 包含上述子预言机、环境变量注入或只读卷依赖的确定性 PoC 规范无法在托管快速路径直接结算。 | [`deterministic-verify-executor.ts`](../../apps/scheduler/src/deterministic-verify-executor.ts) 与 [`verify-deterministic.ts`](../../apps/scheduler/src/verify-deterministic.ts) 执行前置能力与只读卷检查并返回 `fallback`（`executor_unavailable`），回落常规 `verify_finding` 沙箱验证，绝不伪造观测或误判 `refutes`。 |
+| D-12 | 高 | #2069 的[主容器权限核验](10-security-and-trust-boundaries.md#沙箱主容器权限核验2069)需要创建宿主回执，当前远端 Worker SDK 不提供。 | 选到远端的业务沙箱会在交付前被拒绝，远端槽位不能作为可交付容量。 | 恢复远端交付须先取得与创建节点和沙箱身份绑定的可信生效配置，不能用来宾自报或本机同名资源替代。 |
 
 ### Skill 源修复与剩余证据边界（#960）
 

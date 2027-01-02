@@ -1,7 +1,7 @@
 # 10 安全与信任边界
 
 > 状态：**as-built**（#741；#767/#775/#1768/#1873 同步）。标出用户、模型、执行环境、镜像、导入包和设备之间的信任边界及跨界校验点。
-> 同步日期：2026-12-31
+> 同步日期：2027-01-02
 
 DeepSonar 把用户输入、模型输出、第三方镜像、导入包、设备和外部 Provider 都当作不可信或可能失效的边界对象。Scheduler 是可信执行内核，持有最小必要的控制权；PostgreSQL、Canvas、Evidence 和 Sandbox 各自保存不同真相。安全设计事实见 [DESIGN.md](../../DESIGN.md)、[DEVICE_ACCESS.md](../DEVICE_ACCESS.md) 和 [AI_NATIVE_TRUSTED_KERNEL.md](../AI_NATIVE_TRUSTED_KERNEL.md)。
 
@@ -103,6 +103,16 @@ accepted human/完成与人工等待不替换，Agent 的 platform_blocker/busin
 ## 远端网关授权（IR-003 / #2036）
 
 Worker 自报地址不能指定控制面请求目标。调度器只接受与该节点配置完全相符的私网 IPv4，沿用代次、心跳、密钥与停派检查。来宾先解析固定代理名，去重后必须只有获准地址。检查通过后才直接探测该 IP，不再解析域名，不携带令牌。地址不一致、解析不唯一或探测失败时终止准备并清理，不改走本机 Docker、直连 Scheduler 或放宽网络。共享卷、工作区快照及需要宿主侧车注入的流量审计不外派。
+
+## 沙箱主容器权限核验（#2069）
+
+[运行时适配器](../../packages/runtime-sandbox/src/opensandbox.ts)在冷创建后、[预热入池与移交](../../packages/runtime-sandbox/src/sandbox-pool.ts)时分别核验[宿主生效配置](../../packages/runtime-sandbox/src/opensandbox-security.ts)。请求参数、模板、来宾自述和 Engine 资源预检都不能代替这份回执。
+
+- **本机 Docker**：按创建句柄读取运行中的 `sandbox-<id>`。要求 `Privileged=false`、`CapDrop=["ALL"]`、`CapAdd` 为空数组或 Docker 明示的 `null`。仅允许启用 `no-new-privileges`，拒绝任何额外安全选项，包括 `seccomp=unconfined`、`apparmor=unconfined`。AppArmor 只接受引擎默认值（空串或 `docker-default`）。Docker 通过引擎写 hosts，不请求隔离扩展，也不授予 `CAP_SYS_ADMIN`。
+- **Kubernetes/Kata**：由命名空间和 `opensandbox.io/id` 定位唯一 Pod，在准入后的 Pod 中核对唯一运行中的非 egress 主容器。沿用[模板](../../deploy/opensandbox/batchsandbox-template.yaml)的丢弃全部能力、禁止特权容器和 `allowPrivilegeEscalation=false`。仅此后端为 execd 指定 uid/gid 写 hosts 请求 `bootstrap.execd.isolation=enable`。按上游隔离契约，授权对象是**主沙箱容器**，不只限于 execd：可增加 `CAP_SYS_ADMIN`，并设 `seccomp/apparmor=unconfined`。因此只允许增加 `SYS_ADMIN`，容器或继承的 Pod 配置只接受默认值或 `Unconfined`。这是权限上限，不要求主动放宽更严配置。管理能力扩大内核攻击面，不能据模板推断与 Docker 具有相同的隔离强度。
+- **远端 Docker**：当前 [Worker 连接](../../apps/scheduler/src/domains/worker-nodes/multiplex-client.ts)没有远端 Engine 回执。SDK 的状态、网关可达性和调度机的同名容器均不能证明远端配置，故拒绝交付。
+
+身份不唯一、配置缺失、回执读取失败或越界时，记录 `runtime_contract` 诊断，拒绝注册和交付。仅按本次创建或独占移交的句柄清理，不按标签批量删除。错误只标明后端、检查项和清理失败标记，不回显命令、配置或凭据。清理未确认时不得据此推断资源已消失或重放创建。此检查覆盖交付时的后端配置，不证明内核策略持续执行，也不替代 D-10 的资源限额验证。
 
 ## OpenSandbox SDK replay boundary (IR-001/003)
 
