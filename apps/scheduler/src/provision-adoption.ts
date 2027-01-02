@@ -5,7 +5,7 @@
  * 查到多个只上报重复、查不到保持未知。不重试创建、不销毁任何沙箱、不恢复任务执行，
  * 也不改变 provision 效果的 unknown 结算。
  */
-import type { RuntimeResource, SandboxRunner } from "@deepsonar/runtime-sandbox";
+import { validSandboxId, type RuntimeResource, type SandboxRunner } from "@deepsonar/runtime-sandbox";
 import { recordDurableSystemAudit } from "./audit.js";
 import { sql } from "./db.js";
 import { inc } from "./metrics.js";
@@ -27,6 +27,7 @@ export type LateOrphanAdoptionOutcome =
 const TERMINAL_ADOPTION_ATTEMPT_STATUSES = ["failed", "timeout", "orphan", "cancelled"] as const;
 
 export type ProvisionAdoptionVerdict =
+  | { outcome: "unconfirmed"; resourceId: null; matched: number }
   | { outcome: "absent"; resourceId: null; matched: 0 }
   | { outcome: "duplicate"; resourceId: null; matched: number }
   | { outcome: "adopted"; resourceId: string; matched: 1 };
@@ -39,6 +40,7 @@ export function classifyProvisionAdoption(
 ): ProvisionAdoptionVerdict {
   const matched = resources.filter((resource) => resource.jobId === jobId && resource.attemptId === attemptId);
   if (matched.length === 0) return { outcome: "absent", resourceId: null, matched: 0 };
+  if (matched.some(resource => !validSandboxId(resource.resourceId))) return { outcome: "unconfirmed", resourceId: null, matched: matched.length };
   if (matched.length > 1) return { outcome: "duplicate", resourceId: null, matched: matched.length };
   return { outcome: "adopted", resourceId: matched[0]!.resourceId, matched: 1 };
 }
@@ -84,7 +86,12 @@ export async function adoptUnknownProvisionSandbox(input: {
     }, db).catch((error) => console.error(`[provision-adoption] duplicate audit failed ${input.jobId}:`, error));
     return "duplicate";
   }
-  if (verdict.outcome === "absent") return "absent";
+  if (verdict.outcome === "absent" || verdict.outcome === "unconfirmed") return verdict.outcome;
+
+  // 先在原宿主复核租约，不能持有 Job/Attempt 锁等待外部查询。
+  if (input.runner.recordAdoptedLease && !await input.runner.recordAdoptedLease({
+    sandboxId: verdict.resourceId, jobId: input.jobId, attemptId: input.attemptId,
+  }).catch(() => false)) return "unconfirmed";
 
   // 只把 ID 记回这次 Attempt。锁序与生命周期一致（先 Job 再 Attempt），并且先核对
   // 「仍是同一活动轮次、未取消、两边都还没有沙箱」；任何一项不成立就两边都不动，
@@ -123,16 +130,7 @@ export async function adoptUnknownProvisionSandbox(input: {
     await auditDecision(tx, "adopted", "recorded");
     return { recorded: true as const, reason: "recorded" };
   });
-  if (recorded.recorded) {
-    if (input.runner.recordAdoptedLease) {
-      await input.runner.recordAdoptedLease({
-        sandboxId: verdict.resourceId,
-        jobId: input.jobId,
-        attemptId: input.attemptId,
-      }).catch((error) => console.error(`[provision-adoption] lease record failed ${input.jobId}:`, error));
-    }
-    return "adopted";
-  }
+  if (recorded.recorded) return "adopted";
   await auditDecision(db, "not_recorded", recorded.reason)
     .catch((error) => console.error(`[provision-adoption] audit failed ${input.jobId}:`, error));
   return "not_recorded";
@@ -156,7 +154,7 @@ export async function adoptLateOrphanProvisionSandbox(input: {
   db?: typeof sql;
 }): Promise<LateOrphanAdoptionOutcome> {
   const resourceId = input.resourceId;
-  if (!resourceId || !resourceId.trim() || resourceId.length > 255) return "not_applicable";
+  if (!validSandboxId(resourceId)) return "unconfirmed";
   if (!isCanonicalSharedAssetId(input.jobId) || !isCanonicalSharedAssetId(input.attemptId)) {
     return "not_applicable";
   }
@@ -200,13 +198,9 @@ export async function adoptLateOrphanProvisionSandbox(input: {
   }
   if (!candidate.has_unknown_provision) return "not_applicable";
   if (candidate.attempt_sandbox_id === resourceId) {
-    if (input.runner.recordAdoptedLease) {
-      await input.runner.recordAdoptedLease({
-        sandboxId: resourceId,
-        jobId,
-        attemptId,
-      }).catch((error) => console.error(`[provision-adoption] late lease refresh failed ${jobId}:`, error));
-    }
+    if (input.runner.recordAdoptedLease && !await input.runner.recordAdoptedLease({
+      sandboxId: resourceId, jobId, attemptId,
+    }).catch(() => false)) return "unconfirmed";
     return "already_bound";
   }
   if (candidate.attempt_sandbox_id !== null) return "not_applicable";
@@ -235,6 +229,7 @@ export async function adoptLateOrphanProvisionSandbox(input: {
     }, db).catch((error) => console.error(`[provision-adoption] late duplicate audit failed ${jobId}:`, error));
     return "duplicate";
   }
+  if (verdict.outcome === "unconfirmed") return "unconfirmed";
   if (verdict.outcome === "absent" || verdict.resourceId !== resourceId) return "absent";
 
   // 先在原创建宿主补齐 worker 平面租约；租约失败或原创建宿主未知时 fail closed，绝不先写库再悬空。

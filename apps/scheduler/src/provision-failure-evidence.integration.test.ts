@@ -267,6 +267,18 @@ test("provision diagnostics commit before cleanup and read back only through the
       await sql`ALTER TABLE audit_logs DROP CONSTRAINT test_reject_adoption`;
     }
 
+    const deniedOwner = await adoptJob();
+    assert.equal(await adoption.adoptUnknownProvisionSandbox({
+      runner: {
+        listOnCreateHost: async () => [{ resourceId: "sbx-conflict", ...deniedOwner }],
+        recordAdoptedLease: async () => false,
+      },
+      ...deniedOwner, projectId: adoptionProject,
+    }), "unconfirmed");
+    const [deniedBinding] = await sql`SELECT j.sandbox_id AS job_sandbox, a.sandbox_id AS attempt_sandbox
+      FROM jobs j JOIN job_attempts a ON a.job_id = j.id WHERE j.id = ${deniedOwner.jobId}`;
+    assert.deepEqual({ ...deniedBinding }, { job_sandbox: null, attempt_sandbox: null });
+
     const uniqueJob = await adoptJob();
     assert.equal(await adoption.adoptUnknownProvisionSandbox({
       runner: adoptionRunner([{ resourceId: "sbx-a", ...uniqueJob }]),

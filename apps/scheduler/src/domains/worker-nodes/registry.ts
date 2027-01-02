@@ -479,10 +479,11 @@ export async function recordSandboxLease(input: {
   jobId?: string;
   attemptId?: string;
 }): Promise<void> {
-  await sql`
+  const rows = await sql`
     INSERT INTO worker_sandbox_leases (sandbox_id, worker_id, job_id, attempt_id)
     VALUES (${input.sandboxId}, ${input.workerId}, ${input.jobId ?? null}, ${input.attemptId ?? null})
-    ON CONFLICT (sandbox_id) DO UPDATE SET worker_id = excluded.worker_id`;
+    ON CONFLICT (sandbox_id) DO NOTHING RETURNING sandbox_id`;
+  if (!rows.length) throw new Error("WORKER_PLANE_LEASE_CONFLICT");
 }
 
 export async function finalizeSandboxLease(input: {
@@ -502,6 +503,16 @@ export async function finalizeSandboxLease(input: {
   if (rows.length === 0) {
     throw new Error(`WORKER_PLANE_LEASE_MISSING: ${input.reservationId}`);
   }
+}
+
+/** 进程重启后只认同一轮唯一落库的实际句柄；预留号不是沙箱。 */
+export async function lookupProvisionLease(input: { jobId: string; attemptId: string }) {
+  const rows = await sql<{ workerId: string; sandboxId: string }[]>`
+    SELECT worker_id AS "workerId", sandbox_id AS "sandboxId" FROM worker_sandbox_leases
+    WHERE job_id=${input.jobId} AND attempt_id=${input.attemptId} AND sandbox_id NOT LIKE 'reserve:%'
+    LIMIT 2`;
+  // null 表示冲突，不能把它当成尚未取得创建句柄。
+  return rows.length > 1 ? null : rows.at(0);
 }
 
 export async function lookupSandboxLease(sandboxId: string): Promise<string | null> {
@@ -818,11 +829,7 @@ export async function releaseWorkerHealthProbe(workerId: string, round: WorkerHe
   return rows.length > 0;
 }
 
-/**
- * Drop leases whose Job is gone or no longer holding a sandbox.
- * Desired state is the jobs table; leftover rows after a successful destroy
- * (or a pre-#431 leak) permanently pin worker capacity.
- */
+/** 未结算的建箱效果、已落库的预热句柄由原宿主确认回收，不能仅因任务终态或进程重启释放。 */
 export async function releaseOrphanSandboxLeases(): Promise<number> {
   const protectedWarm = warmPoolLeaseProtectionProvider();
   const liveWarmIds = [...protectedWarm.sandboxIds];
@@ -834,10 +841,17 @@ export async function releaseOrphanSandboxLeases(): Promise<number> {
          AND e.attempt_id::text=l.attempt_id AND e.job_id::text=l.job_id
          AND jsonb_array_length(COALESCE(e.intent_json->'host_process_audits','[]'::jsonb))>0
          AND COALESCE(e.intent_json->'host_cleanup'->>'state','pending')='pending')
+     AND NOT EXISTS (
+       SELECT 1 FROM job_attempt_effects e
+       WHERE e.job_id::text=l.job_id AND e.attempt_id::text=l.attempt_id AND e.effect_kind='provision'
+         AND (e.status IN ('unknown','effect_pending')
+           OR (e.status='settled' AND e.settlement_json->>'result'='unknown_effect'))
+     )
      AND NOT (
        l.job_id = 'warm-pool'
        AND (
-         l.sandbox_id = ANY(${liveWarmIds})
+         l.sandbox_id NOT LIKE 'reserve:%'
+         OR l.sandbox_id = ANY(${liveWarmIds})
          OR (l.attempt_id IS NOT NULL AND l.attempt_id = ANY(${inflightWarmAttemptIds}))
        )
      )

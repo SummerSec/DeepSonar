@@ -257,6 +257,104 @@ if (testDatabaseUrl) test("#2036 真实领单与 Worker 租约按同一网络和
     const clearPool = () => registry.registerWarmPoolLeaseProtectionProvider(() => ({
       sandboxIds: [], idleSandboxIds: [], inflightAttemptIds: [],
     }));
+    for (const scenario of ["冷建", "预热移交", "补池"]) {
+      await t.test(`#2069 ${scenario}拒绝后跨清理周期和重启保留归属与容量，确认回收后才释放`, async () => {
+        const warm = scenario !== "冷建";
+        const { createAttempt, beginEffect } = await import("../job-attempt/index.js");
+        const { asSqlExecutor } = await import("../../db-types.js");
+        const jobId = await enqueue(5);
+        await sql`UPDATE jobs SET status='provisioning' WHERE id=${jobId}`;
+        const attempt = await sql.begin(tx => createAttempt(asSqlExecutor(tx), jobId));
+        assert.ok(typeof attempt.id === "string");
+        const attemptId = attempt.id;
+        const input = provision(jobId, attemptId, "none");
+        const created: OpenSandboxCreateInput[] = [];
+        const commands: string[] = [];
+        const transport = sandboxTransport(process.env.OPEN_SANDBOX_DOMAIN!, created, commands);
+        const create = transport.create.bind(transport);
+        const destroy = transport.destroy!;
+        let sandboxId = "";
+        let mayDestroy = false;
+        let deny = scenario !== "预热移交";
+        let confirmed = 0;
+        transport.create = async request => {
+          const session = await create(request);
+          sandboxId = session.id;
+          session.inspectSecurity = async () => deny ? undefined : inspectDockerSecurity.call(session);
+          session.kill = async () => { throw new Error("未确认"); };
+          return session;
+        };
+        transport.destroy = async id => {
+          if (!mayDestroy) throw new Error("未确认");
+          assert.equal(id, sandboxId);
+          await destroy(id);
+          confirmed++;
+        };
+        const plane = () => createWorkerPlaneOpenSandboxClient({
+          createClient: connection => connection.domain === process.env.OPEN_SANDBOX_DOMAIN
+            ? transport : sandboxTransport(connection.domain, [], []),
+        });
+        const original = plane();
+        const pool = new CleanSandboxPool(original, { maxSizePerBucket: 1, sweepIntervalMs: 0 });
+        protectPool(pool);
+        try {
+          if (warm) {
+            await sql`UPDATE jobs SET status='pending' WHERE id=${jobId}`;
+            assert.equal(await pool.warm(input), deny ? 0 : 1);
+            await sql`UPDATE jobs SET status='provisioning' WHERE id=${jobId}`;
+            deny = true;
+          }
+          await sql.begin(tx => beginEffect(asSqlExecutor(tx), attemptId, {
+            effectId: "provision:1", kind: "provision", step: 1, replayPolicy: "never",
+            resourceIdentity: { job_id: jobId, attempt_id: attemptId },
+          }));
+          const failed = new OpenSandboxRunner(original, undefined, warm ? { warmPool: pool } : {});
+          if (scenario !== "补池") await assert.rejects(failed.provision(input), /cleanup_failed/);
+          assert.deepEqual(commands, []);
+          assert.equal(created.length, 1);
+          await sql`UPDATE jobs SET status='failed',finished_at=now() WHERE id=${jobId}`;
+          await sql`UPDATE job_attempts SET status='failed',finished_at=now() WHERE id=${attemptId}`;
+          await registry.releaseOrphanSandboxLeases();
+          assert.equal(await registry.lookupSandboxLease(sandboxId), local);
+          if (warm) assert.ok(pool.listProtectedLeaseHandles().sandboxIds.includes(sandboxId));
+          await pool.close();
+          clearPool();
+          await sql`UPDATE job_attempt_effects SET status='unknown' WHERE attempt_id=${attemptId}`;
+          await registry.releaseOrphanSandboxLeases();
+          assert.equal(await registry.lookupSandboxLease(sandboxId), local);
+          assert.equal(await registry.claimWorkerForDispatch({ placement: "isolated" }), null);
+          const restarted = new OpenSandboxRunner(plane());
+          mayDestroy = true;
+          if (warm) {
+            assert.deepEqual(await restarted.cleanupWarmPoolOrphans(), { removed: 1, failed: 0 });
+            assert.deepEqual(await restarted.cleanupWarmPoolOrphans(), { removed: 0, failed: 0 });
+          } else {
+            const { adoptLateOrphanProvisionSandbox } = await import("../../provision-adoption.js");
+            const resource = { jobId, attemptId, resourceId: sandboxId };
+            const other = randomUUID();
+            await registry.recordSandboxLease({ sandboxId: other, workerId: local, jobId, attemptId });
+            try {
+              assert.equal(await failed.listOnCreateHost(resource), null, "进程内记录不能覆盖冲突租约");
+              assert.equal(await restarted.listOnCreateHost(resource), null);
+              assert.equal(await restarted.recordAdoptedLease({ jobId, attemptId, sandboxId }), false);
+              assert.equal(confirmed, 0);
+            } finally {
+              await registry.releaseSandboxLease(other);
+            }
+            assert.equal(await adoptLateOrphanProvisionSandbox({ runner: restarted, ...resource }), "adopted");
+            assert.equal(await adoptLateOrphanProvisionSandbox({ runner: restarted, ...resource }), "already_bound");
+            await restarted.destroyResource(resource);
+          }
+          assert.equal(confirmed, 1);
+          assert.equal(await registry.lookupSandboxLease(sandboxId), null);
+        } finally {
+          await pool.close();
+          clearPool();
+          await sql`DELETE FROM worker_sandbox_leases WHERE sandbox_id=${sandboxId}`;
+          await sql`DELETE FROM jobs WHERE id=${jobId}`;
+        }
+      });
+    }
     await t.test("过期预热占满本机唯一槽时，人工续做等待慢销毁释放租约后冷创建", async () => {
       let now = Date.now();
       const slow = createWorkerPlaneOpenSandboxClient({

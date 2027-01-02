@@ -443,6 +443,35 @@ test("warm-pool 租约保护覆盖补池在途 attempt_id 与移交在途 sandbo
   assert.equal(await invalidateWarmPoolImageRef("sha256:" + "a".repeat(64)), 0);
 });
 
+test("#2069 采纳须核对整个宿主回执，不能按列表长度或错误标识绑定", async () => {
+  const input = emptyCreate();
+  const filter = { jobId: input.metadata["deepsonar.job"], attemptId: input.metadata["deepsonar.attempt"] };
+  const local = worker("local");
+  const exact = { ...filter, resourceId: "owned" };
+  const unrelated = { ...filter, jobId: "unrelated", resourceId: "other" };
+  const foreign = { ...filter, resourceId: "other" };
+  let items = [unrelated, foreign];
+  const plane = createWorkerPlaneOpenSandboxClient({
+    createClient: () => ({ create: async () => fakeSession("owned"), list: async () => items, connect: async () => undefined }),
+    claimWorker: async () => ({ ...local, reservationId: "reserve-test" }),
+    finalizeLease: async () => {}, lookupLease: async () => local.id, apiKeyOf: () => "unit",
+    lookupProvisionLease: async () => ({ workerId: local.id, sandboxId: exact.resourceId }),
+    listWorkers: async () => [local],
+  });
+  await plane.create(input);
+  for (const receipt of [[unrelated, foreign], [foreign, exact], [{ ...exact, resourceId: "bad/id" }], [exact, exact], [exact, { ...unrelated, resourceId: exact.resourceId }]]) {
+    items = receipt;
+    assert.equal(await plane.listOnCreateHost!(filter), null);
+    assert.equal(await plane.recordAdoptedLease!({ ...filter, sandboxId: "owned" }), false);
+  }
+  items = [unrelated];
+  assert.deepEqual(await plane.listOnCreateHost!(filter), []);
+  assert.equal(await plane.recordAdoptedLease!({ ...filter, sandboxId: "owned" }), false);
+  items = [unrelated, exact];
+  assert.deepEqual(await plane.listOnCreateHost!(filter), [exact]);
+  assert.equal(await plane.recordAdoptedLease!({ ...filter, sandboxId: "owned" }), true);
+});
+
 test("#1838 worker-plane verifyAbsent preserves create-host mapping for late orphan adoption and recordAdoptedLease enables destroy", async () => {
   const jobId = "11111111-1111-4111-8111-111111111111";
   const attemptId = "22222222-2222-4222-8222-222222222222";
@@ -479,6 +508,8 @@ test("#1838 worker-plane verifyAbsent preserves create-host mapping for late orp
     finalizeLease: async () => {},
     recordLease: async ({ sandboxId, workerId }) => { leases.set(sandboxId, workerId); },
     lookupLease: async (sandboxId) => leases.get(sandboxId) ?? null,
+    lookupProvisionLease: async () => leases.has("sbx-late-orphan")
+      ? { workerId: "w1", sandboxId: "sbx-late-orphan" } : undefined,
     releaseLease: async (sandboxId) => { leases.delete(sandboxId); },
     apiKeyOf: (id) => `${id}-key`,
   });
@@ -503,6 +534,14 @@ test("#1838 worker-plane verifyAbsent preserves create-host mapping for late orp
   assert.equal(await plane.recordAdoptedLease!({ sandboxId: "sbx-owned-by-w2", jobId, attemptId }), false);
   assert.equal(leases.get("sbx-owned-by-w2"), "w2");
   leases.delete("sbx-owned-by-w2");
+
+  // 即便同一节点已有句柄，也不能把另一轮的租约移到当前任务。
+  const existing = { resourceId: "different-job", jobId, attemptId, state: "Running" };
+  const original = w1Sandboxes.splice(0, 1, existing);
+  leases.set(existing.resourceId, "w1");
+  assert.equal(await plane.recordAdoptedLease!({ sandboxId: existing.resourceId, jobId, attemptId }), false);
+  leases.delete(existing.resourceId);
+  w1Sandboxes.splice(0, 1, ...original);
 
   // Recording adopted lease binds w1 so destroy() succeeds instead of throwing WORKER_PLANE_SANDBOX_OWNER_UNKNOWN
   assert.equal(await plane.recordAdoptedLease!({ sandboxId: "sbx-late-orphan", jobId, attemptId }), true);

@@ -204,6 +204,7 @@ test("#1309 边界回归：本地 not_applied、错误文本与当日 host 实�
 test("#1309 adopt only exact Job/Attempt ownership, and never guess on duplicates", () => {
   const job = "job-1", attempt = "attempt-1";
   assert.deepEqual(classifyProvisionAdoption([], job, attempt), { outcome: "absent", resourceId: null, matched: 0 });
+  assert.equal(classifyProvisionAdoption([{ resourceId: "bad/id", jobId: job, attemptId: attempt }], job, attempt).outcome, "unconfirmed");
   assert.deepEqual(
     classifyProvisionAdoption([{ resourceId: "sbx-1", jobId: job, attemptId: attempt }], job, attempt),
     { outcome: "adopted", resourceId: "sbx-1", matched: 1 },

@@ -1,5 +1,6 @@
 import {
   WARM_POOL_JOB_META,
+  validSandboxId,
   WorkerPlaneNoCapacityError,
   type OpenSandboxClient,
   type OpenSandboxConnection,
@@ -13,6 +14,7 @@ import {
   finalizeSandboxLease,
   listWorkerNodes,
   lookupSandboxLease,
+  lookupProvisionLease,
   rebindSandboxLease,
   recordSandboxLease,
   releaseSandboxLease,
@@ -39,6 +41,7 @@ export type WorkerPlaneDeps = {
   }) => Promise<void>;
   recordLease?: (input: { sandboxId: string; workerId: string; jobId?: string; attemptId?: string }) => Promise<void>;
   lookupLease?: (sandboxId: string) => Promise<string | null>;
+  lookupProvisionLease?: typeof lookupProvisionLease;
   rebindLease?: (input: { sandboxId: string; jobId: string; attemptId: string }) => Promise<void>;
   releaseLease?: (sandboxId: string) => Promise<void>;
   apiKeyOf?: (workerId: string) => string | undefined;
@@ -59,6 +62,14 @@ function connectionOf(
   };
 }
 
+async function matchingReceipts(client: OpenSandboxClient, filter: { jobId: string; attemptId: string }) {
+  const listed = await client.list(filter);
+  const matches = listed.filter(item => item.jobId === filter.jobId && item.attemptId === filter.attemptId);
+  if (matches.some(item => !validSandboxId(item.resourceId))) return null;
+  if (matches.length === 1 && listed.filter(item => item.resourceId === matches[0].resourceId).length !== 1) return null;
+  return matches;
+}
+
 export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): OpenSandboxClient {
   const clients = new Map<string, { connection: OpenSandboxConnection; client: OpenSandboxClient }>();
   // #1309：记录单次 create 尝试命中的精确 worker，供 verifyAbsent 直接查询该 worker（绝不跨节点漏查）。
@@ -71,6 +82,16 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
   const rebindLease = options.rebindLease ?? rebindSandboxLease;
   const releaseLease = options.releaseLease ?? releaseSandboxLease;
   const apiKeyOf = options.apiKeyOf ?? workerApiKey;
+
+  async function createOwner(filter: { jobId: string; attemptId: string }) {
+    const attempted = attemptedCreateWorkers.get(`${filter.jobId}:${filter.attemptId}`);
+    const lease = await (options.lookupProvisionLease ?? lookupProvisionLease)(filter);
+    if (lease === null) return undefined;
+    if (!lease) return attempted?.sandboxId === undefined ? attempted : undefined;
+    if (!validSandboxId(lease.sandboxId) || (attempted && lease.workerId !== attempted.workerId)
+      || (attempted?.sandboxId !== undefined && lease.sandboxId !== attempted.sandboxId)) return undefined;
+    return lease;
+  }
 
   function clientFor(node: DispatchableWorker): OpenSandboxClient | null {
     const connection = connectionOf(node, apiKeyOf);
@@ -128,7 +149,9 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
           };
           reserved = undefined;
         } catch (error) {
-          await session.kill().catch((err) => warnSwallowedError("worker-nodes-multiplex", "rollback_session_kill", err, { workerId: claimed.id }));
+          if (validSandboxId(session.id)) {
+            await session.kill().catch((err) => warnSwallowedError("worker-nodes-multiplex", "rollback_session_kill", err, { workerId: claimed.id }));
+          }
           await session.close().catch((err) => warnSwallowedError("worker-nodes-multiplex", "rollback_session_close", err, { workerId: claimed.id }));
           throw error;
         }
@@ -176,7 +199,8 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
       }
       return undefined;
     },
-    async destroy(id) {
+    async destroy(id, expected) {
+      if (!validSandboxId(id)) throw new Error("WORKER_PLANE_INVALID_SANDBOX_ID");
       const workerId = await lookupLease(id);
       if (!workerId) throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNKNOWN");
       const node = (await listWorkers()).find(item => item.id === workerId);
@@ -184,6 +208,12 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
       const client = clientFor(node);
       if (!client) throw new Error("WORKER_PLANE_API_KEY_MISSING");
       if (!client.destroy) throw new Error("WORKER_PLANE_DESTROY_UNSUPPORTED");
+      if (expected) {
+        const lease = await (options.lookupProvisionLease ?? lookupProvisionLease)(expected);
+        if (lease?.workerId !== workerId || lease.sandboxId !== id) throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNKNOWN");
+        const matches = await matchingReceipts(client, expected);
+        if (matches?.length !== 1 || matches[0].resourceId !== id) throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNKNOWN");
+      }
       await client.destroy(id);
       // Only this persisted owner is authoritative. A partial multi-worker list
       // (especially before remote keys return after restart) cannot prove exit.
@@ -211,27 +241,31 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
      * 缺 API key）一律返回 null，调用方不得据此在任何其它宿主上采纳匹配。
      */
     async listOnCreateHost(filter) {
-      const owner = attemptedCreateWorkers.get(`${filter.jobId}:${filter.attemptId}`);
+      const owner = await createOwner(filter);
       if (!owner) return null;
-      const node = (await listWorkers()).find((item) => item.id === owner.workerId);
-      if (!node) return null;
-      const client = clientFor(node);
+      const node = (await listWorkers()).find(item => item.id === owner.workerId);
+      const client = node && clientFor(node);
       if (!client) return null;
-      const items = await client.list(filter);
-      if (owner.sandboxId !== undefined && items.length === 1 && items[0]?.resourceId !== owner.sandboxId) return null;
-      return items;
+      const matches = await matchingReceipts(client, filter);
+      if (!matches) return null;
+      if (owner.sandboxId !== undefined && (matches.length > 1
+        || matches.some(item => item.resourceId !== owner.sandboxId))) return null;
+      return matches;
     },
     /**
      * #1838：为经原创建宿主单宿主核验采纳的沙箱补齐 worker_sandbox_leases 租约，
      * 使受管清理可通过权威租约定向销毁。原创建宿主未知或已下线时一律 fail closed 返回 false。
      */
     async recordAdoptedLease(input) {
-      const owner = attemptedCreateWorkers.get(`${input.jobId}:${input.attemptId}`);
+      if (!validSandboxId(input.sandboxId)) return false;
+      const owner = await createOwner(input);
       if (!owner || (owner.sandboxId !== undefined && input.sandboxId !== owner.sandboxId)) return false;
+      const scoped = await this.listOnCreateHost?.({ jobId: input.jobId, attemptId: input.attemptId });
+      if (scoped?.length !== 1 || scoped[0]?.resourceId !== input.sandboxId) return false;
       const node = (await listWorkers()).find((item) => item.id === owner.workerId);
       if (!node) return false;
       const existingWorkerId = await lookupLease(input.sandboxId);
-      if (existingWorkerId) return existingWorkerId === node.id;
+      if (existingWorkerId) return existingWorkerId === node.id && owner.sandboxId === input.sandboxId;
       await recordLease({
         sandboxId: input.sandboxId,
         workerId: node.id,
