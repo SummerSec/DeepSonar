@@ -152,6 +152,27 @@ function canvasWaitingCountsJoin(db: typeof sql) {
   ) wait_counts ON true`;
 }
 
+// Resolve only the links included in this L0 response, under the same canvas revision lock.
+// Never copy an arbitrary finding_id from the node payload.
+async function attachFindingLinks(tx: ReturnType<typeof asSqlExecutor>, canvasId: string, nodes: Record<string, unknown>[]) {
+  const targets = nodes.filter(node => node.node_type === "finding");
+  if (!targets.length) return;
+  const ids = targets.map(node => String(node.id));
+  const links = await tx`
+    SELECT f.node_id, min(f.id::text) AS finding_id
+    FROM findings f
+    JOIN jobs j ON j.id=f.job_id AND j.project_id=f.project_id
+    JOIN canvases c ON c.id=j.canvas_id AND c.project_id=f.project_id
+    JOIN canvas_nodes n ON n.id=f.node_id AND n.canvas_id=j.canvas_id AND n.job_id=j.id
+    WHERE j.canvas_id=${canvasId} AND n.node_type='finding' AND f.node_id=ANY(${ids}::uuid[])
+    GROUP BY f.node_id HAVING count(*)=1`;
+  const byNode = new Map(links.map(link => [link.node_id, link.finding_id]));
+  for (const node of targets) {
+    const findingId = byNode.get(node.id);
+    if (findingId) node.body_json = { ...(node.body_json as Record<string, unknown>), finding_id: findingId };
+  }
+}
+
 export function registerCanvasRoutes(app: FastifyInstance): void {
   registerCanvasFactRoutes(app);
   registerCanvasCoverageRoutes(app);
@@ -499,6 +520,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           SELECT id, from_node_id, to_node_id, edge_type
           FROM canvas_edges WHERE canvas_id = ${id} ORDER BY created_at, id`,
       ]);
+      if (req.actor && actorHasScope(req.actor, "findings:read")) await attachFindingLinks(tx, id, nodes);
       return { canvas, nodes, edges };
     });
     if (!result) return reply.code(404).send({ error: "canvas not found", error_code: "CANVAS_NOT_FOUND" });
@@ -770,6 +792,8 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
             AND revision > ${since.toString()}::bigint
             AND revision <= ${upper.toString()}::bigint
           ORDER BY revision ASC`;
+        const delta = buildCanvasDelta(id, since, upper, floor, rows as never);
+        if (req.actor && actorHasScope(req.actor, "findings:read")) await attachFindingLinks(tx, id, delta.upsert_nodes);
         return {
           kind: "ok" as const,
           upper,
@@ -789,7 +813,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           report_status: canvas.report_status,
           last_terminal_job_id: canvas.last_terminal_job_id,
           last_terminal_job_status: canvas.last_terminal_job_status,
-          delta: buildCanvasDelta(id, since, upper, floor, rows as never),
+          delta,
         };
       });
       if (!result) return reply.code(404).send({ error: "canvas not found", error_code: "CANVAS_NOT_FOUND" });

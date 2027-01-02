@@ -34,7 +34,7 @@ function page(id: string, next: string | null = null): PageEnvelope<FindingSumma
   return { items: [finding(id)], after: null, next_cursor: next, has_more: Boolean(next), watermark: "now", live: false };
 }
 const summary: ProjectFindingsSummary = {
-  project_id: "project-a", total: 1, project_total: 1, list_window: 500, truncated: false,
+  project_id: "project-a", total: 1, project_total: 1, open_needs_human_count: 0, list_window: 500, truncated: false,
   profiles: [{ key: "security.vulnerability", count: 1 }], severity: [{ key: "high", count: 1 }],
   verify_status: [{ key: "pending", count: 1 }], disposition: [{ key: "open", count: 1 }], canvases: [],
 };
@@ -776,7 +776,7 @@ test("#2020 review: explicit filters crossing default active scope avoid fractio
   const makeSummary = (total: number, projectTotal: number): ProjectFindingsSummary => ({
     project_id: "project-a",
     total,
-    project_total: projectTotal,
+    project_total: projectTotal, open_needs_human_count: 0,
     project_all_total: total + projectTotal,
     min_verify_severity: "high",
     below_threshold_count: total,

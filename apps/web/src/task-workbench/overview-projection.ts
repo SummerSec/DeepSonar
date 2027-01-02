@@ -1,3 +1,4 @@
+import { OPEN_DISPOSITIONS } from "@deepsonar/shared-types";
 import { useEffect, useState } from "react";
 import { api, type CanvasFactsSummary, type ProjectFindingsSummary } from "../api";
 import { ApiRequestError } from "../login-error";
@@ -8,16 +9,22 @@ import { PENDING_FINDING_STATUSES } from "./task-outcome";
 import { writeTaskWorkbenchView } from "./task-workbench-tabs";
 import type { OverviewStatKind } from "./TaskOverview";
 
+function validStatusCounts(value: unknown) {
+  return Array.isArray(value) && value.every(bucket =>
+    typeof bucket?.key === "string" && Number.isSafeInteger(bucket.count) && bucket.count >= 0);
+}
+
 function isFactsSummaryPayload(value: unknown): value is CanvasFactsSummary {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
-  return Array.isArray(record.verification_status) && typeof record.conflict_count === "number";
+  return validStatusCounts(record.verification_status) && typeof record.conflict_count === "number";
 }
 
 function isFindingsSummaryPayload(value: unknown): value is ProjectFindingsSummary {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
-  return Array.isArray(record.verify_status);
+  const count = record.open_needs_human_count;
+  return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 && validStatusCounts(record.verify_status);
 }
 
 function isAuthError(error: unknown): boolean {
@@ -34,10 +41,13 @@ function isAuthError(error: unknown): boolean {
  * 任务总览独立聚合刷新（服务端统计，不受 50 条分页或列表筛选影响）。
  * 查询失败、无权或响应结构畸形时返回 error 且置空旧统计（仅瞬时非鉴权错误保留既有有效统计），由总览卡片显示「暂不可用」而非假 0 或崩溃。
  */
-export function useTaskOverviewStats(projectId: string | undefined, canvasId: string | undefined) {
-  const scope = `${projectId ?? ""}:${canvasId ?? ""}`;
+export function useTaskOverviewStats(projectId: string | undefined, canvasId: string | undefined, identity = "") {
+  const scope = JSON.stringify([projectId, canvasId, identity]);
   const [state, setState] = useState<{
     scope: string;
+    factsRefreshFailed?: boolean;
+    findingsRefreshFailed?: boolean;
+    findingsAccessDenied?: boolean;
     factsSummary: CanvasFactsSummary | null;
     findingsSummary: ProjectFindingsSummary | null;
     factsSummaryError: string | null;
@@ -81,6 +91,7 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
           ...(prev.scope === scope ? prev : { scope, findingsSummary: null, findingsSummaryError: null }),
           scope,
           factsSummary: summary,
+          factsRefreshFailed: false,
           factsSummaryError: null,
         }));
       } catch (e) {
@@ -102,6 +113,8 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
             scope,
             factsSummaryError: message,
           }));
+        } else {
+          setState(prev => prev.scope === scope ? { ...prev, factsRefreshFailed: true } : prev);
         }
       }
     };
@@ -124,6 +137,8 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
           ...(prev.scope === scope ? prev : { scope, factsSummary: null, factsSummaryError: null }),
           scope,
           findingsSummary: summary,
+          findingsRefreshFailed: false,
+          findingsAccessDenied: false,
           findingsSummaryError: null,
         }));
       } catch (e) {
@@ -135,6 +150,7 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
             ...(prev.scope === scope ? prev : { scope, factsSummary: null, factsSummaryError: null }),
             scope,
             findingsSummary: null,
+            findingsAccessDenied: true,
             findingsSummaryError: message,
           }));
           return;
@@ -145,6 +161,8 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
             scope,
             findingsSummaryError: message,
           }));
+        } else {
+          setState(prev => prev.scope === scope ? { ...prev, findingsRefreshFailed: true } : prev);
         }
       }
     };
@@ -168,6 +186,8 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
     };
   }
   return {
+    findingsAccessDenied: state.findingsAccessDenied,
+    statsRefreshFailed: Boolean(state.factsRefreshFailed || state.findingsRefreshFailed),
     factsSummary: state.factsSummary,
     findingsSummary: state.findingsSummary,
     factsSummaryError: state.factsSummaryError,
@@ -183,13 +203,13 @@ export function buildOverviewStatSearchParams(
   searchParams: URLSearchParams,
   kind: OverviewStatKind,
 ): URLSearchParams {
-  if (kind === "confirmed" || kind === "pending") {
+  if (kind !== "needs_human") {
     const cleared = clearFindingQuery(writeTaskWorkbenchView(searchParams, "findings"));
-    return updateFindingQuery(
-      cleared,
-      "verify",
-      kind === "confirmed" ? ["confirmed"] : [...PENDING_FINDING_STATUSES],
-    );
+    if (kind === "human_findings") {
+      const pending = updateFindingQuery(cleared, "verify", ["needs_human"]);
+      return updateFindingQuery(pending, "disposition", OPEN_DISPOSITIONS);
+    }
+    return updateFindingQuery(cleared, "verify", kind === "pending" ? [...PENDING_FINDING_STATUSES] : ["confirmed"]);
   }
   let next = writeTaskWorkbenchView(searchParams, "facts");
   for (const key of FACT_FILTER_KEYS) {

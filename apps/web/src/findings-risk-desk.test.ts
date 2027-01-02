@@ -35,7 +35,7 @@ test("task finding filters preserve every verification state and reset paginatio
     assert.equal(params.get("finding"), "selected");
     assert.deepEqual(taskFindingQueryFilters(new URLSearchParams(params), "task-a"), {
       canvas_id: "task-a", severity: "high", profile: "security.vulnerability",
-      verify_status: statuses.join(",") || undefined,
+      verify_status: statuses.join(",") || undefined, disposition: undefined,
     });
     params.set("cursor", "next");
   }
@@ -52,7 +52,8 @@ test("task finding page wires translated states to scoped server queries and URL
   assert.match(source, /updateFindingQuery\(searchParams, key, values\)/);
   assert.match(tabSource, /label="验证状态"[\s\S]*?options=\{FINDING_VERIFY_OPTIONS\}/);
   assert.match(tabSource, /FINDING_VERIFY_LABELS\[f\.verify_status\]/);
-  assert.match(source, /\.\.\.findingIndex, \.\.\.findings, \.\.\.visibleFindings/);
+  assert.match(source, /\.\.\.findings, \.\.\.visibleFindings/);
+  assert.doesNotMatch(source, /loadFindingIndex|findingIndexError/);
   assert.match(tabSource, /aria-label="任务发现分页"/);
   assert.match(source, /findingList\.error/);
   assert.doesNotMatch(source, /const visibleFindings = findings\.filter/);

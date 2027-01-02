@@ -1,3 +1,5 @@
+import { useOptionalAuth } from "../auth";
+import { getAuthGeneration } from "../auth-session";
 import { useJobRerun, CredentialRepairNotice } from "../useJobRerun";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -57,11 +59,47 @@ function isJobsAccessDenied(err: unknown): boolean {
 }
 
 export function JobsPage() {
+  const [params] = useSearchParams();
+  const filters = new URLSearchParams();
+  for (const key of ["status", "project", "canvas", "type", "cli", "model"]) {
+    writeMultiSearchParam(filters, key, readMultiSearchParam(params, key));
+  }
+  const actor = useOptionalAuth()?.me?.actor;
+  const scope = [getAuthGeneration(), actor?.type, actor?.name, actor?.role, actor?.project_id, actor?.scopes];
+  return <JobDirectory key={JSON.stringify(scope)} queryKey={filters.toString()} />;
+}
+
+type OptionRow = Pick<JobSummary, "id" | "project_id" | "project_name" | "canvas_id" | "canvas_title" | "type" | "agent_cli" | "model">;
+
+function JobDirectory({ queryKey }: { queryKey: string }) {
+  const [directory, setDirectory] = useState<{ scope?: string | null; choices: OptionRow[] }>({ choices: [] });
+  const remember = useCallback((items: JobSummary[] | null, scope?: string | null) => {
+    setDirectory(before => {
+      if (!items) return { choices: [] };
+      const retained = scope !== undefined && before.scope === scope ? before.choices : [];
+      const byId = new Map(retained.map(row => [row.id, row]));
+      for (const { id, project_id, project_name, canvas_id, canvas_title, type, agent_cli, model } of items) {
+        byId.delete(id);
+        byId.set(id, { id, project_id, project_name, canvas_id, canvas_title, type, agent_cli, model });
+      }
+      return { scope, choices: [...byId.values()].slice(-4000) };
+    });
+  }, []);
+  return <JobQueue queryKey={queryKey} choices={directory.choices} projectScope={directory.scope} remember={remember} />;
+}
+
+function JobQueue({ queryKey, choices: allChoices, projectScope, remember }: {
+  queryKey: string;
+  choices: OptionRow[];
+  projectScope?: string | null;
+  remember: (rows: JobSummary[] | null, scope?: string | null) => void;
+}) {
   const confirm = useConfirmDialog();
   const [searchParams, setSearchParams] = useSearchParams();
   const statusFilter = readMultiSearchParam(searchParams, "status");
   const typeFilter = readMultiSearchParam(searchParams, "type");
   const projectFilter = readMultiSearchParam(searchParams, "project");
+  const choices = projectFilter.length ? allChoices.filter(row => projectFilter.includes(row.project_id)) : allChoices;
   const canvasFilter = readMultiSearchParam(searchParams, "canvas");
   const cliFilter = readMultiSearchParam(searchParams, "cli");
   const modelFilter = readMultiSearchParam(searchParams, "model");
@@ -72,29 +110,63 @@ export function JobsPage() {
   const [accessDenied, setAccessDenied] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [visibleLimit, setVisibleLimit] = useState(JOBS_PAGE_SIZE);
-  const rerunAction = useJobRerun(searchParams.toString());
+  const [history, setHistory] = useState<string[]>([]);
+  const rerunAction = useJobRerun(JSON.stringify([queryKey, history.at(-1)]));
   const [loading, setLoading] = useState(true);
   const jobsRequestSeqRef = useRef(0);
   const jobsControllerRef = useRef<AbortController | null>(null);
   const stopPollingRef = useRef<(() => void) | null>(null);
 
-  const filterKey = JSON.stringify([statusFilter, typeFilter, projectFilter, canvasFilter, cliFilter, modelFilter]);
-  useEffect(() => {
+  const [next, setNext] = useState<string | null>(null);
+  // Reset the page before rendering a different filter, without remounting the selectors or detail panel.
+  const [currentFilters, setCurrentFilters] = useState(queryKey);
+  if (currentFilters !== queryKey) {
+    setCurrentFilters(queryKey);
+    setAccessDenied(false);
+    setHistory([]);
+    setRows([]);
     setVisibleLimit(JOBS_PAGE_SIZE);
-  }, [filterKey]);
+    setNext(null);
+    setLoading(true);
+    setError(null);
+  }
+  const query = useMemo(() => {
+    const filters = new URLSearchParams(queryKey);
+    const join = (key: string) => readMultiSearchParam(filters, key).join(",") || undefined;
+    const projects = readMultiSearchParam(filters, "project");
+    const canvases = readMultiSearchParam(filters, "canvas");
+    return {
+      project_id: projects.length === 1 ? projects[0] : undefined,
+      project_ids: projects.length > 1 ? projects.join(",") : undefined,
+      canvas_id: canvases.length === 1 ? canvases[0] : undefined,
+      canvas_ids: canvases.length > 1 ? canvases.join(",") : undefined,
+      status: join("status"), type: join("type"), agent_cli: join("cli"), model: join("model"),
+      after: history.at(-1), limit: 50,
+    };
+  }, [queryKey, history]);
+  const changePage = (cursors: string[]) => {
+    jobsControllerRef.current?.abort();
+    setHistory(cursors);
+    setRows([]);
+    setVisibleLimit(JOBS_PAGE_SIZE);
+    setNext(null);
+    setLoading(true);
+    setError(null);
+  };
 
-  // 拉全量队列，筛选在前端做，才能同时展示「筛选后 / 全量」；单调序号 + AbortController 防止慢轮询回写旧状态
   const reload = useCallback(() => {
     jobsControllerRef.current?.abort();
     const controller = new AbortController();
     jobsControllerRef.current = controller;
     const seq = ++jobsRequestSeqRef.current;
     return api
-      .jobs({}, controller.signal)
-      .then((list) => {
+      .jobsPage(query, controller.signal)
+      .then((page) => {
         if (controller.signal.aborted || seq !== jobsRequestSeqRef.current) return;
         setAccessDenied(false);
-        setRows(list);
+        remember(page.items, page.actor_project_id);
+        setRows(page.items);
+        setNext(page.has_more ? page.next_cursor : null);
         setError(null);
         setLoading(false);
       })
@@ -105,6 +177,8 @@ export function JobsPage() {
           stopPollingRef.current = null;
           jobsRequestSeqRef.current += 1;
           setRows([]);
+          setNext(null);
+          remember(null);
           setAccessDenied(true);
           setError("无权查看调度队列");
           setLoading(false);
@@ -114,7 +188,7 @@ export function JobsPage() {
         setError(String(e));
         setLoading(false);
       });
-  }, []);
+  }, [query, remember]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -147,43 +221,43 @@ export function JobsPage() {
   };
 
   const typeOptions = useMemo(() => {
-    const set = new Set<string>();
-    for (const j of rows) if (j.type) set.add(j.type);
+    const set = new Set<string>(typeFilter);
+    for (const j of choices) if (j.type) set.add(j.type);
     return [...set].sort((a, b) => a.localeCompare(b));
-  }, [rows]);
+  }, [choices, typeFilter]);
 
   const cliOptions = useMemo(() => {
-    const set = new Set<string>();
-    for (const j of rows) if (j.agent_cli) set.add(j.agent_cli);
+    const set = new Set<string>(cliFilter);
+    for (const j of choices) if (j.agent_cli) set.add(j.agent_cli);
     return [...set].sort((a, b) => a.localeCompare(b));
-  }, [rows]);
+  }, [choices, cliFilter]);
 
   const cliFilterOptions = cliOptions.map(value => ({ value, label: cliLabel(value), hint: value }));
 
   const modelOptions = useMemo(() => {
-    const set = new Set<string>();
-    for (const j of rows) if (j.model) set.add(j.model);
+    const set = new Set<string>(modelFilter);
+    for (const j of choices) if (j.model) set.add(j.model);
     return [...set].sort((a, b) => a.localeCompare(b));
-  }, [rows]);
+  }, [choices, modelFilter]);
 
   const projectOptions = useMemo(() => {
-    if (projects.length) {
-      return projects
+    if (projects.length && projectScope !== undefined) {
+      return projects.filter(p => projectScope === null || p.id === projectScope)
         .map((p) => ({ id: p.id, name: p.name }))
         .sort((a, b) => a.name.localeCompare(b.name, "zh"));
     }
-    const map = new Map<string, string>();
-    for (const j of rows) {
+    const map = new Map(projectFilter.map(id => [id, id]));
+    for (const j of allChoices) {
       if (j.project_id) map.set(j.project_id, j.project_name ?? j.project_id.slice(0, 8));
     }
     return [...map.entries()]
       .map(([id, name]) => ({ id, name }))
       .sort((a, b) => a.name.localeCompare(b.name, "zh"));
-  }, [projects, rows]);
+  }, [projects, allChoices, projectFilter, projectScope]);
 
   const canvasOptions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const j of rows) {
+    const map = new Map(canvasFilter.map(id => [id, id]));
+    for (const j of choices) {
       if (!j.canvas_id) continue;
       if (projectFilter.length && !projectFilter.includes(j.project_id)) continue;
       map.set(j.canvas_id, j.canvas_title ?? j.canvas_id.slice(0, 8));
@@ -191,26 +265,13 @@ export function JobsPage() {
     return [...map.entries()]
       .map(([id, title]) => ({ id, title }))
       .sort((a, b) => a.title.localeCompare(b.title, "zh"));
-  }, [rows, projectFilter]);
-
-  const visible = useMemo(() => {
-    return rows.filter((j) => {
-      if (statusFilter.length && !statusFilter.includes(j.status)) return false;
-      if (typeFilter.length && !typeFilter.includes(j.type)) return false;
-      if (projectFilter.length && !projectFilter.includes(j.project_id)) return false;
-      if (canvasFilter.length && !canvasFilter.includes(j.canvas_id ?? "")) return false;
-      if (cliFilter.length && !cliFilter.includes(j.agent_cli ?? "")) return false;
-      if (modelFilter.length && !modelFilter.includes(j.model ?? "")) return false;
-      return true;
-    });
-  }, [rows, statusFilter, typeFilter, projectFilter, canvasFilter, cliFilter, modelFilter]);
+  }, [choices, projectFilter, canvasFilter]);
 
   const filterActive = Boolean(
     statusFilter.length || typeFilter.length || projectFilter.length || canvasFilter.length || cliFilter.length || modelFilter.length,
   );
-  const totalCount = rows.length;
-  const filteredCount = visible.length;
-  const displayedJobs = useMemo(() => visible.slice(0, visibleLimit), [visible, visibleLimit]);
+  const filteredCount = rows.length;
+  const displayedJobs = rows.slice(0, visibleLimit);
   const hasMoreJobs = filteredCount > visibleLimit;
 
   const clearFilters = () => {
@@ -269,8 +330,7 @@ export function JobsPage() {
       if (!job || busy) return;
       return rerunAction.run({ jobId: id, projectId: job.project_id, mode: kind === "resume" ? "resume" : "current",
         onSuccess: async (isCurrent) => {
-          const list = await api.jobs({});
-          if (isCurrent()) { setRows(list); setError(null); }
+          if (isCurrent()) await reload();
         },
       });
     }
@@ -307,9 +367,7 @@ export function JobsPage() {
               ? "正在加载运行记录…"
               : error
                 ? "读取失败"
-                : filterActive
-                  ? `显示 ${filteredCount} / ${totalCount} 条运行`
-                  : `共 ${totalCount} 条运行`
+                : `第 ${history.length + 1} 页 · 本页 ${filteredCount} 条运行`
         }
         onClear={filterActive ? clearFilters : undefined}
       >
@@ -328,6 +386,7 @@ export function JobsPage() {
           options={typeOptions.map((value) => ({ value, label: value }))}
           placeholder="全部类型"
           ariaLabel="按类型筛选"
+          emptyText={loading ? "正在读取候选项…" : "已浏览的运行中无匹配，可清除筛选后翻页补充"}
         />
         <SearchableMultiSelect
           label="CLI 工具"
@@ -336,6 +395,7 @@ export function JobsPage() {
           options={cliFilterOptions}
           placeholder="全部 CLI"
           ariaLabel="按 CLI 工具筛选"
+          emptyText={loading ? "正在读取候选项…" : "已浏览的运行中无匹配，可清除筛选后翻页补充"}
           optionIcon={value => <CliIcon cli={value} />}
         />
         <SearchableMultiSelect
@@ -345,6 +405,7 @@ export function JobsPage() {
           options={modelOptions.map((value) => ({ value, label: value }))}
           placeholder="全部模型"
           ariaLabel="按模型筛选"
+          emptyText={loading ? "正在读取候选项…" : "已浏览的运行中无匹配，可清除筛选后翻页补充"}
         />
         <SearchableMultiSelect
           label="项目"
@@ -361,6 +422,7 @@ export function JobsPage() {
           options={canvasOptions.map((canvas) => ({ value: canvas.id, label: canvas.title }))}
           placeholder="全部画布"
           ariaLabel="按任务画布筛选"
+          emptyText={loading ? "正在读取候选项…" : "已浏览的运行中无匹配，可清除筛选后翻页补充"}
         />
       </FilterBar>
 
@@ -390,7 +452,7 @@ export function JobsPage() {
               </tr>
             </thead>
             <tbody>
-              {visible.length === 0 ? (
+              {rows.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="px-4 py-12 text-center text-[13px] text-zinc-600">
                     {accessDenied
@@ -399,8 +461,8 @@ export function JobsPage() {
                         ? "正在加载运行记录…"
                         : error && rows.length === 0
                           ? "运行记录读取失败"
-                          : rows.length
-                            ? `没有匹配当前筛选的运行（0 / 全量 ${totalCount}），可调整或清空上方条件`
+                          : filterActive || history.length
+                            ? "当前页没有匹配的运行"
                             : "队列为空 · 没有匹配的 Job"}
                   </td>
                 </tr>
@@ -504,7 +566,7 @@ export function JobsPage() {
 
       {/* 移动端：单列卡片，避免 grid auto-column 撑宽视口 */}
       <div className="md:hidden">
-        {visible.length === 0 ? (
+        {rows.length === 0 ? (
           accessDenied ? (
             <EmptyState title="无权查看调度队列" />
           ) : loading && rows.length === 0 ? (
@@ -513,8 +575,8 @@ export function JobsPage() {
             <EmptyState title="运行记录读取失败" />
           ) : (
             <EmptyState
-              title={rows.length ? `没有匹配当前筛选的运行（0 / 全量 ${totalCount}）` : "队列为空"}
-              hint={rows.length ? "调整上方筛选条件，或清除筛选查看全量" : "没有 Job"}
+              title={filterActive || history.length ? "当前页没有匹配的运行" : "队列为空"}
+              hint={filterActive ? "调整上方筛选条件，或清除筛选查看全量" : "没有 Job"}
             />
           )
         ) : (
@@ -585,11 +647,18 @@ export function JobsPage() {
             className="secondary-button px-3 py-1.5 text-[12px]"
             onClick={() => setVisibleLimit(filteredCount)}
           >
-            显示全部 {filteredCount} 条
+            显示本页全部 {filteredCount} 条
           </button>
         </div>
       )}
 
+      {!accessDenied && (history.length > 0 || next) && (
+        <nav aria-label="运行记录翻页" className="mt-4 flex items-center gap-3">
+          <button className="secondary-button" disabled={!history.length} onClick={() => changePage(history.slice(0, -1))}>上一页</button>
+          <span>第 {history.length + 1} 页</span>
+          <button className="secondary-button" disabled={!next} onClick={() => next && changePage([...history, next])}>下一页</button>
+        </nav>
+      )}
       {selectedJob && <JobDetailPanel jobId={selectedJob} onClose={() => openJob(null)} />}
     </div>
   );

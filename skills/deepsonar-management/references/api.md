@@ -99,8 +99,8 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | POST | /projects/:id/events | tasks:write | 外部事件 `{source, event_id, event_type, title?, content?, data?}`，`source+event_id` 幂等 |
 | GET | /projects/:id/canvases | tasks:read | 画布列表（一次任务 = 一个画布）。默认及 `status=active` 跳过已收口的知识整理，`status=knowledge_history` 单独查看这批历史，`archived` 和 `all` 沿用画布状态。投影 `execution_state=pausing\|paused\|running`、`execution_active_count`、`pending_count` 与只读布尔 `has_running_job`（仅当存在 `jobs.status='running'` 时为 `true`） |
 | GET | /canvases/:id | tasks:read | 画布节点/边。`canvas` 含任务执行控制投影与 `has_running_job`。列表、详情、摘要和增量均返回最近结束的 `last_terminal_job_id` 与 `last_terminal_job_status`，无记录时均为空。勿用最近创建的 Job 推断中断或授权重试 |
-| GET | /canvases/:id/summary | tasks:read | 画布摘要 |
-| GET | /canvases/:id/delta | tasks:read | `?since=` 增量图数据 |
+| GET | /canvases/:id/summary | tasks:read | 画布摘要，有 `findings:read` 时为唯一关联的发现节点附带 `body_json.finding_id` |
+| GET | /canvases/:id/delta | tasks:read | `?since=` 增量图数据，新增与更新节点的发现链接与摘要同口径 |
 | GET | /projects/:id/coverage | tasks:read | 分页查询项目级只读共享覆盖前沿条目、五态汇总统计与跨画布去重提示 `dedupe_hints`（`status`/`surface_kind`/`canvas_id`/`exclude_canvas_id`/`q`/`limit`/`offset`，`limit` 默认 50 上限 200）；强制 `projectScopeAllows` 隔离（跨项目返回 403 `PROJECT_MISMATCH`），仅作只读覆盖视图，不替代 Verify 与 goal_review |
 | GET | /canvases/:id/coverage | tasks:read | 分页查询画布覆盖前沿定列条目与五态统计（`status`/`surface_kind`/`limit`/`offset`）；仅作覆盖视图，不替代 Verify 与 goal_review |
 | GET | /canvases/:id/nodes/:nodeId | tasks:read | 节点详情 |
@@ -190,8 +190,8 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | --- | --- | --- | --- |
 | POST | /jobs | tasks:write | 直接建公共角色 job `{project_id, type, title?, payload?, shared_asset_inputs?, priority?, timeout_sec?}`；`shared_asset_inputs` 为可选精确版本引用数组，越权拒绝不披露存在性、升版冲突返回 `409 shared_asset_input_superseded`；`type` 必须是当前角色名；公共入口对 `hub_reason` / `verify_finding` / `report` 返回 409；leftover `audit_module` / `hub` 不再映射为当前身份；`verify` 仅为 runtime-image smoke 兼容别名，不能伪造 scheduling purpose；系统 Job 由 Scheduler 创建 |
 | — | `POST /jobs` 的 `payload.goal_review` | tasks:write | 可选严格评审请求 `{schema_version:1, finding_id? , fact_id?, candidate_artifact_id, task_contract_sha256, criterion_ids}`，`finding_id` 与 `fact_id` 必须恰好提供一个；前者为研究候选，后者为 `emit_fact.artifact.task_result` 生成的 delivery/negative_result Fact（blocked/not_executed 不可评为成果），对应 Artifact 必须一致。复用当前项目候选所属 Canvas 并冻结来源；非法结构 400、来源不可用 404、版本/前置条件不符 409，拒绝不创建新 Canvas。普通 Job 与 Hub 共用冻结规则，不能用请求自授权；详见[任务判据评审](../../../docs/TASK_GOAL_REVIEW.md)。 |
-| GET | /jobs | tasks:read | 列表；`?project_id=` 可选 |
-| GET | /jobs/:id | tasks:read | 详情（含事件）；`query_plane=current`，含导入 `provenance`；`human_request` 独立有界读取最近持久人工请求（无事件为 null），返回事件/Attempt 引用、时间、current 与原因/subject/guidance；不受首批 50 条事件影响。终态保留接受历史但不建议继续等待人工，历史读取不授权恢复 |
+| GET | /jobs | tasks:read | `project_id` / `project_ids` 与 `canvas_id` / `canvas_ids` 各自单选、多选互斥。多选及 `status`、`type`、`agent_cli`、`model` 按逗号分隔，每字段最多 100 项、4000 字符。非法参数返回 400，任一项目或画布超出授权范围或归属冲突返回 403，画布不存在返回 404。传 `canvas_id`、`canvas_ids`、`limit`、`after` 或 `cursor` 时每页最多 50 条，返回 `items`、`after`、`next_cursor`、`has_more`、`watermark`、`live` 与授权项目 `actor_project_id`（不限项目时为 null）。其余请求返回最多 200 条的数组。 |
+| GET | /jobs/:id | tasks:read | 详情（含事件）；`job.target_node_id` 为可用的活动 Worker 消息目标，无目标时为 null；`query_plane=current`，含导入 `provenance`；`human_request` 独立有界读取最近持久人工请求（无事件为 null），返回事件/Attempt 引用、时间、current 与原因/subject/guidance；不受首批 50 条事件影响。终态保留接受历史但不建议继续等待人工，历史读取不授权恢复 |
 | GET | /jobs/:id/events | tasks:read | 语义事件分页（`cursor/limit`）；`query_plane=history`，含 `attempt_id` |
 | GET | /jobs/:id/evidence | tasks:read | 运行证据 manifest 与 transcript URI；finalized manifest 缺失但 `attempts/*/stream.ndjson` 存在时返回有界 synthetic/inflight manifest；已销毁容器中的 Session 不伪造，以 `capture_error` 明示 |
 | GET | /jobs/:id/evidence/runtime | tasks:read | #990 完整 Pi RPC 回读：必填 `path/attempt_id/sha256`，可选 RFC 6901 `pointer`（空串选根）及选中值 `bytes` 断言；只读本 Job manifest 已索引的所选 Attempt 归档，先核验实际源 hash/长度，再 OM 脱敏、返回完整 typed `value`。`source` 为不可变归档元数据，返回 `bytes/sha256` 为实际值；缺损、越界、字段/指针非法、hash/长度不符或超读取预算明确拒绝。不触发 Agent 输入，预算/详细协议见 [Pi RPC 专题](../../../docs/PI_RPC_PAYLOAD_LIMITS.md) 与 `apps/scheduler/src/runtime-evidence.ts`（核对 2026-11-08；最终 Actions 待验收） |
@@ -231,7 +231,7 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
 | GET | /findings | findings:read | Finding 列表；`?project_id=` / `?canvas_id=`；未分页窗口 500 条 |
-| GET | /projects/:id/findings/summary | findings:read | 加 `include_verification_escalations=true` 可另查项目 UTC 当日升级类别、缺口数和最近五个样本，不受列表筛选影响。项目风险聚合（严重度 / verify_status / disposition / 来源任务），默认按项目 `minVerifySeverity` 收敛并排除驳回/归档/确认误报，另返 `project_all_total`/`min_verify_severity`/`below_threshold_count`/`excluded_or_archived_count`；可选 `?canvas_id=` 与 `?attention_scope=default\|below_threshold\|excluded_or_archived\|all` |
+| GET | /projects/:id/findings/summary | findings:read | `open_needs_human_count` 统计筛选范围内技术状态为 `needs_human` 且处置为 `open`、`accepted` 或 `human_reproducing` 的记录，`latest_updated_at` 是同一范围最近的发现更新时间，空集为 null。加 `include_verification_escalations=true` 可另查项目 UTC 当日升级类别、缺口数和最近五个样本，不受列表筛选影响。项目风险聚合（严重度 / verify_status / disposition / 来源任务），默认按项目 `minVerifySeverity` 收敛并排除驳回/归档/确认误报，另返 `project_all_total`/`min_verify_severity`/`below_threshold_count`/`excluded_or_archived_count`；可选 `?canvas_id=` 与 `?attention_scope=default\|below_threshold\|excluded_or_archived\|all` |
 | GET | /findings/:id | findings:read | Finding 详情、验证 Jobs、来源事件、评论、链接、验证轮次和 trace；可选 `?view=full\|trace`（缺省或 `full` 返回完整详情；`trace` 仅返回 `{ trace }` 且不加载其余详情字段；非法值返回 400 `INVALID_FINDING_VIEW`） |
 | GET | /findings/:id/duplicates | findings:read | 同项目跨 canvas 重复候选（fingerprint 精确 / location 双向前缀 / 同 canvas cluster），逐条 `match_reason`；`limit` 1–200；显式跨项目 `project_id` 返回 403 `CROSS_PROJECT_DUPLICATE_QUERY` |
 | POST | /findings/:id/verification-metadata | findings:write | 同时要求同项目 `findings:read`。更正提交 `{action:"correct",expected_change_id,fields:{subject_revision,scope,anchors}}`，范围含 `canvas_id`、`source_job_id`、`asset_version_ids`，锚点含 `review_fact_id`、`test_fact_id`，必须与平台独立证据复算一致。首次变更编号为 null，后续取详情 `raw_json.verification_metadata.change_id`。撤销提交 `{action:"revert",expected_change_id}`。版本或证据冲突返回 409，保留审计，不改变人工处置或技术结论 |

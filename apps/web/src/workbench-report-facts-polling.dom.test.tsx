@@ -176,7 +176,7 @@ export function CanvasView({ canvasId, onData }) {
     factsPage: async () => ({ items: [], after: null, next_cursor: null, has_more: false, watermark: "now", live: false }),
     factsSummary: async () => ({ canvas_id: "task-a", total: 0, verification_status: [], conflict_count: 0, latest_updated_at: null }),
     projectFindingsSummary: async () => ({
-      project_id: "project-a", total: 0, project_total: 0, list_window: 500, truncated: false,
+      project_id: "project-a", total: 0, project_total: 0, open_needs_human_count: 0, list_window: 500, truncated: false,
       profiles: [], severity: [], verify_status: [], disposition: [], canvases: [],
     }),
     projectReports: async () => ({ project_id: "project-a", tasks: [] }),

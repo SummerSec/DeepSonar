@@ -314,6 +314,16 @@ test("GroupDraftRecipientLock blocks silent rebinding when pagination shifts num
   }
 });
 
+test("#2068 未翻页时群聊可用摘要中的发现链接，事实节点不继承该入口", () => {
+  const nodes = ["finding", "fact"].map((node_type, i) => makeNode({
+    id: "later-" + i, node_type: node_type as "finding" | "fact", title: "第 51 条",
+    body_json: { finding_id: "51f07274-e9bb-4e8b-a7bc-6ce3e32b6092" },
+  }));
+  const entries = buildGroupChatTimeline({ messages: [], broadcasts: [], nodes, members: [] });
+  const links = entries.flatMap(entry => entry.kind === "milestone" && entry.findingId ? [entry.findingId] : []);
+  assert.deepEqual(links, ["51f07274-e9bb-4e8b-a7bc-6ce3e32b6092"]);
+});
+
 test("buildGroupChatTimeline aggregates human messages, grouped broadcasts, interventions, and milestones in order", () => {
   const members = buildGroupChatMembers(
     [

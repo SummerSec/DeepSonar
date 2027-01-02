@@ -66,18 +66,24 @@ export async function projectScopeHook(req: FastifyRequest, reply: FastifyReply)
   if (routeUrl.startsWith("/traffic-audit/:id") && !isUuid(params.id)) {
     return reply.code(400).send({ error: "invalid traffic evidence id", error_code: "INVALID_ID" });
   }
-  const query = (req.query ?? {}) as { project_id?: string; canvas_id?: string };
-  // Finding multi-select filters are authorized as a set before query/count.
-  if (routeUrl === "/findings") {
+  const query = (req.query ?? {}) as { project_id?: string; canvas_id?: string; project_ids?: string; canvas_ids?: string };
+  // Authorize every selected project and canvas before reading any list or count.
+  const jobList = routeUrl === "/jobs" && (req.method === "GET" || req.method === "HEAD");
+  if (routeUrl === "/findings" || jobList) {
+    if (jobList && ((query.project_id !== undefined && (!isUuid(query.project_id) || query.project_ids !== undefined))
+      || (query.canvas_id !== undefined && (!isUuid(query.canvas_id) || query.canvas_ids !== undefined))
+      || query.project_ids === "" || query.canvas_ids === "")) {
+      return reply.code(400).send({ error: "invalid job filter id", error_code: "INVALID_ID" });
+    }
     const splitIds = (raw: unknown): string[] | null => {
       if (raw === undefined || raw === "") return [];
       if (typeof raw !== "string" || raw.length > 4000) return null;
       const ids = raw.split(",").map((id) => id.trim());
       return ids.length <= 100 && ids.every(isUuid) ? ids : null;
     };
-    const projectIds = splitIds(query.project_id);
-    const canvasIds = splitIds(query.canvas_id);
-    if (!projectIds || !canvasIds) return reply.code(400).send({ error: "invalid finding filter id", error_code: "INVALID_ID" });
+    const projectIds = splitIds(jobList ? query.project_ids ?? query.project_id : query.project_id);
+    const canvasIds = splitIds(jobList ? query.canvas_ids ?? query.canvas_id : query.canvas_id);
+    if (!projectIds || !canvasIds) return reply.code(400).send({ error: "invalid filter id", error_code: "INVALID_ID" });
     const actorProjectId = req.actor?.projectId;
     if (projectIds.some((id) => !projectScopeAllows(actorProjectId, id))) {
       return reply.code(403).send({ error: "project mismatch", error_code: PROJECT_MISMATCH });

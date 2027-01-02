@@ -1,3 +1,4 @@
+import { linkedFindingId } from "./finding-query-state";
 import { useStreamScope } from "./use-stream-scope";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -318,6 +319,7 @@ function ScopedCanvasView({
     () => deriveCanvasBroadcasts(broadcastPage?.items ?? [], data?.nodes ?? []),
     [broadcastPage?.items, data?.nodes],
   );
+  const selectedFindingId = selected ? linkedFindingId(selected, findingIdByNodeId) : null;
   const selectedBroadcastOverlayNodeId = broadcastProjection.overlayEdges.length > 0 ? selected?.id : undefined;
   const broadcasts = useMemo(
     () =>
@@ -728,8 +730,8 @@ function ScopedCanvasView({
             projectId={data?.canvas?.project_id}
             onClose={clearSelected}
             onTraceFinding={
-              selected.node_type === "finding" && findingIdByNodeId?.get(selected.id) && onTraceFinding
-                ? () => onTraceFinding(findingIdByNodeId.get(selected.id) as string)
+              selectedFindingId && onTraceFinding
+                ? () => onTraceFinding(selectedFindingId)
                 : undefined
             }
             messages={messagesForCanvasNode(messagePage?.items ?? [], selected.id)}

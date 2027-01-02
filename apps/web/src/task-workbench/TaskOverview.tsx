@@ -36,7 +36,7 @@ const TRACE_STATUS_LABEL: Record<string, string> = {
   draft: "草稿",
 };
 
-export type OverviewStatKind = "confirmed" | "pending" | "needs_human";
+export type OverviewStatKind = "confirmed" | "pending" | "needs_human" | "human_findings";
 
 function traceStatusLabel(status: string): string {
   return TRACE_STATUS_LABEL[status.toLowerCase()] ?? status;
@@ -87,7 +87,9 @@ function reportSummaryText(outcome: TaskOutcomeSummary): { heading: string; deta
     heading,
     detail: outcome.report_stale
       ? "已有新证据产出，当前版本已标记为过时。"
-      : "当前版本已与已汇总证据同步。",
+      : outcome.report_freshness_unknown
+        ? "已保留当前报告，暂时无法核实最新证据。"
+        : "当前版本已与已汇总证据同步。",
   };
 }
 
@@ -98,6 +100,7 @@ function reportStatusBadge(outcome: TaskOutcomeSummary): { label: string; tone: 
   if (status === "pending" || status === "generating" || status === "running") return { label: "生成中", tone: "running" };
   if (status && status !== "succeeded") return { label: traceStatusLabel(status), tone: "warn" };
   if (outcome.report_stale) return { label: "已过时", tone: "warn" };
+  if (outcome.report_freshness_unknown) return { label: "时效暂未核实", tone: "neutral" };
   return { label: "已同步", tone: "success" };
 }
 
@@ -176,6 +179,13 @@ export function TaskOverview({
   const reportPlaceholder = reportLoading ? "加载中" : reportUnavailable ? "暂不可用" : null;
   const reportCopy = reportSummaryText(outcome);
   const reportBadge = reportStatusBadge(outcome);
+  const shownConfirmed = Math.min(8, confirmedFindings.length);
+  const confirmedTotal = outcome.findings_stats_unavailable ? null : outcome.confirmed_count;
+  const missingFindings = outcome.unloaded_human_findings ?? 0;
+  const missingFacts = outcome.unloaded_human_facts ?? 0;
+  const partialFindings = outcome.findings_stats_unavailable || missingFindings > 0;
+  const partialFacts = outcome.facts_stats_unavailable || missingFacts > 0;
+  const partial = partialFindings || partialFacts;
   const humanActionCount = actions.filter((item) => item.kind === "human_decision").length;
   const blockerActionCount = actions.filter((item) => item.kind === "platform_blocker" || item.kind === "unknown_effect").length;
   const heroSubtitle = outcome.lifecycle === "unfinished" && unfinishedDiagnostic?.stop_reason
@@ -235,13 +245,26 @@ export function TaskOverview({
             </div>
           ) : null}
           action={
-            actions.length > 0 && onOpenView ? (
+            (actions.length > 0 || (partial && !showUnfinishedDiagnostic)) && onOpenView ? (
               <ViewLink onClick={() => onOpenView("jobs")}>查看任务运行</ViewLink>
             ) : null
           }
           compact={actions.length === 0}
           frameless={actions.length > 0}
         >
+          {partial && (
+            <div role="status" className="flex flex-wrap items-center gap-2 text-xs text-[var(--text)]">
+              <span>待办仅显示部分结果。</span>
+              {partialFindings && <>
+                <span>{outcome.findings_stats_unavailable ? "待人工发现数量暂不可用。" : `还有 ${missingFindings} 条待人工发现未显示。`}</span>
+                {onOpenStat && <ViewLink onClick={() => onOpenStat("human_findings")}>查看待人工发现</ViewLink>}
+              </>}
+              {partialFacts && <>
+                <span>{outcome.facts_stats_unavailable ? "待人工事实数量暂不可用。" : `还有 ${missingFacts} 条待人工事实未显示。`}</span>
+                {onOpenStat && <ViewLink onClick={() => onOpenStat("needs_human")}>查看待人工事实</ViewLink>}
+              </>}
+            </div>
+          )}
           {actions.length === 0 ? (
             showUnfinishedDiagnostic ? (
               <div
@@ -259,7 +282,7 @@ export function TaskOverview({
                 </span>
                 {onOpenView && <ViewLink onClick={() => onOpenView("jobs")}>查看任务运行</ViewLink>}
               </div>
-            ) : (
+            ) : partial ? null : (
               <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] leading-5">
                 <span className="inline-flex items-center gap-2 text-[var(--text-muted)]">
                   <CheckCircle size={15} className="shrink-0 text-[var(--live)]" />
@@ -286,7 +309,7 @@ export function TaskOverview({
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] text-[var(--text-muted)]">
                     {showAllActions
-                      ? `已按优先级展示全部 ${actions.length} 项待处理。`
+                      ? `已按优先级展示${partial ? "已加载的" : "全部"} ${actions.length} 项待处理。`
                       : `按优先级显示前 ${DEFAULT_VISIBLE_ACTIONS} 项，另有 ${actions.length - DEFAULT_VISIBLE_ACTIONS} 项待处理。`}
                   </span>
                   <ActionButton
@@ -337,17 +360,20 @@ export function TaskOverview({
         <div className="grid gap-4 lg:grid-cols-2">
           <OverviewBlock
             title="得到了什么"
-            badge={confirmedFindings.length > 0 ? (
-              <SemanticChip tone="success" dot compact value={`${confirmedFindings.length} 条已确认`} />
-            ) : null}
-            action={onOpenView ? <ViewLink onClick={() => onOpenView("findings")}>全部发现</ViewLink> : null}
+            badge={confirmedTotal === null || confirmedTotal < shownConfirmed
+              ? <SemanticChip tone="neutral" compact value="已确认总数暂不可用" />
+              : confirmedTotal > 0 && <SemanticChip tone="success" dot compact
+                value={shownConfirmed < confirmedTotal ? `已展示 ${shownConfirmed} / ${confirmedTotal} 条已确认` : `${confirmedTotal} 条已确认`} />}
+            action={onOpenStat && confirmedTotal !== 0
+              ? <ViewLink onClick={() => onOpenStat("confirmed")}>查看已确认发现</ViewLink>
+              : onOpenView ? <ViewLink onClick={() => onOpenView("findings")}>全部发现</ViewLink> : null}
           >
             {confirmedFindings.length === 0 ? (
               <div className="task-overview-empty">
-                <div className="text-[13px] font-medium text-[var(--text-strong)]">还没有已确认结论</div>
-                <p className="mt-1 text-[12px] leading-5 text-[var(--text-muted)]">
-                  待验证或冲突项会出现在右侧证据缺口里，验证通过后会汇总到此。
-                </p>
+                <div className="text-[13px] font-medium text-[var(--text-strong)]">
+                  {confirmedTotal === null ? "暂时无法确认是否已有结论" : confirmedTotal > 0
+                    ? "已确认的发现不在当前加载的记录中" : "还没有已确认结论"}
+                </div>
               </div>
             ) : (
               <ul className="ds-overview-list">

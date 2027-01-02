@@ -486,15 +486,6 @@ test("#1633 TaskCanvasPage 群聊发消息仅触发单次 jobs 刷新，且早�
   Object.assign(api, {
     authStatus: async () => ({ auth_required: false }),
     projects: async () => [{ id: "proj-1", name: "测试项目", created_at: "2026-12-14T09:00:00.000Z" }],
-    canvas: async () => ({
-      id: "canvas-1",
-      project_id: "proj-1",
-      title: "联调任务",
-      status: "active",
-      execution_state: "running",
-      created_at: "2026-12-14T09:00:00.000Z",
-      target_json: {},
-    }),
     canvasGraph: async () => ({ nodes: [], edges: [] }),
     canvasJobs: async () => [archivedHub],
     jobsPage: async () => {

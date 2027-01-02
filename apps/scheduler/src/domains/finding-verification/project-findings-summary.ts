@@ -1,3 +1,4 @@
+import { OPEN_DISPOSITIONS } from "../../finding-state-matrix.js";
 import { findingQueryPredicate, parseFindingQuery, type FindingQuery } from "./finding-query.js";
 import { rulesForProject, type SeverityRank } from "../../core.js";
 import { sql } from "../../db.js";
@@ -34,6 +35,8 @@ export interface ProjectFindingsSummary {
   project_id: string;
   total: number;
   project_total: number;
+  open_needs_human_count: number;
+  latest_updated_at: string | null;
   project_all_total?: number;
   min_verify_severity?: SeverityRank;
   below_threshold_count?: number;
@@ -72,6 +75,8 @@ export function buildProjectFindingsSummary(input: {
   projectId: string;
   total: number;
   projectTotal?: number;
+  openNeedsHumanCount: number;
+  latestUpdatedAt?: string | null;
   projectAllTotal?: number;
   minVerifySeverity?: SeverityRank;
   belowThresholdCount?: number;
@@ -98,6 +103,8 @@ export function buildProjectFindingsSummary(input: {
     project_id: input.projectId,
     total,
     project_total: projectTotal,
+    open_needs_human_count: input.openNeedsHumanCount,
+    latest_updated_at: input.latestUpdatedAt ?? null,
     project_all_total: projectAllTotal,
     ...(input.minVerifySeverity ? { min_verify_severity: input.minVerifySeverity } : {}),
     below_threshold_count: belowThresholdCount,
@@ -136,7 +143,7 @@ export async function loadProjectFindingsSummary(
   // project_all keeps whole-project totals independent from canvas/time filters.
   const rows = await sql`
     WITH matching AS MATERIALIZED (
-      SELECT f.severity, f.verify_status, f.disposition, f.profile, f.fingerprint,
+      SELECT f.severity, f.verify_status, f.disposition, f.profile, f.fingerprint, f.updated_at,
              j.canvas_id, c.title AS canvas_title, r.dedupe_cluster_id
       FROM findings f
       JOIN jobs j ON j.id = f.job_id AND j.project_id = f.project_id
@@ -152,6 +159,9 @@ export async function loadProjectFindingsSummary(
     )
     SELECT 'severity' AS dimension, COALESCE(NULLIF(severity, ''), 'unset') AS key, '' AS title, COUNT(*)::int AS count FROM matching GROUP BY 2
     UNION ALL SELECT 'verify', verify_status, '', COUNT(*)::int FROM matching GROUP BY 2
+    UNION ALL SELECT 'open_needs_human', '', MAX(updated_at)::text,
+      COUNT(*) FILTER (WHERE verify_status = 'needs_human' AND disposition = ANY(${[...OPEN_DISPOSITIONS]}::text[]))::int
+      FROM matching
     UNION ALL SELECT 'disposition', disposition, '', COUNT(*)::int FROM matching GROUP BY 2
     UNION ALL SELECT 'profile', profile, '', COUNT(*)::int FROM matching GROUP BY 2
     UNION ALL SELECT 'canvas', canvas_id, canvas_title, COUNT(*)::int FROM matching GROUP BY 2, 3
@@ -166,9 +176,12 @@ export async function loadProjectFindingsSummary(
   const buckets = (dimension: string) => rows.filter((row) => row.dimension === dimension)
     .map((row) => ({ key: asText(row.key), count: asCount(row.count) }));
   const severity = buckets("severity");
+  const attention = rows.find(row => row.dimension === "open_needs_human")!;
   return buildProjectFindingsSummary({
     projectId,
     total: severity.reduce((sum, row) => sum + row.count, 0),
+    openNeedsHumanCount: asCount(attention.count),
+    latestUpdatedAt: attention.title ? new Date(String(attention.title)).toISOString() : null,
     projectTotal: buckets("project")[0]?.count ?? 0,
     projectAllTotal: buckets("project_all")[0]?.count ?? 0,
     minVerifySeverity: projectMinSeverity,

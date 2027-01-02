@@ -143,7 +143,9 @@ export function TaskWorkbenchHeader({
     ? "报告未生成"
     : outcome.report_stale
       ? `报告 v${outcome.current_report_version}（已过时）`
-      : `报告 v${outcome.current_report_version}`;
+      : outcome.report_freshness_unknown
+        ? `报告 v${outcome.current_report_version}（时效暂未核实）`
+        : `报告 v${outcome.current_report_version}`;
 
   return (
     <div className={`task-workbench-header mx-3 mt-3 flex shrink-0 flex-wrap items-start gap-2 rounded-[20px] bg-white/[.03] px-3 ring-1 ring-white/[.06] sm:items-center sm:gap-3 ${collapsed ? "is-collapsed py-1.5" : "min-h-14 py-2.5"}`}>

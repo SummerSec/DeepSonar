@@ -1,3 +1,4 @@
+import { linkedFindingId } from "../finding-query-state";
 import type { CanvasBroadcastItem, CanvasHubResumeInfo, CanvasHumanMessage, CanvasNode, CreateCanvasHumanMessage, JobSummary } from "../api";
 import { HUMAN_MESSAGE_ACTIVE_STATUSES, isPendingHumanIntervention } from "../human-messages";
 
@@ -701,7 +702,7 @@ export function buildGroupChatTimeline(input: {
         status: node.node_type === "finding"
           ? String(node.body_json?.verify_status ?? node.status ?? "")
           : (node.verification_status ?? node.status ?? null),
-        findingId: input.findingIdByNodeId?.get(node.id) ?? null,
+        findingId: linkedFindingId(node, input.findingIdByNodeId),
       });
     }
   }

@@ -1182,6 +1182,7 @@ export interface JobDetail {
   job: {
     execution_state?: JobExecutionState | null;
     id: string;
+    target_node_id?: string | null;
     /** Returned by the Job detail API; older projections may omit it. */
     project_id?: string;
     canvas_id?: string | null;
@@ -1272,6 +1273,8 @@ export interface FindingQueryFilters extends Partial<ListTimeRange> {
 }
 
 export interface ProjectFindingsSummary {
+  open_needs_human_count: number;
+  latest_updated_at?: string | null;
   project_id: string;
   total: number;
   project_total: number;
@@ -3117,7 +3120,6 @@ export const api = {
       `/projects/${projectId}/canvases${qs({ status: opts?.status, ...opts?.range })}`,
       signal,
     ),
-  canvas: (canvasId: string) => get<CanvasData>(`/canvases/${canvasId}`),
   /** L0 graph projection; node body_json is a bounded summary. */
   canvasSummary: (canvasId: string, signal?: AbortSignal) => get<CanvasData & { projection?: "L0"; watermark?: string; live?: boolean }>(`/canvases/${canvasId}/summary`, signal),
   canvasDelta: (canvasId: string, since: string, signal?: AbortSignal) =>
@@ -3258,8 +3260,8 @@ export const api = {
       safeDownloadFilename(opts?.filename ?? `${jobId}.jsonl`, "session.jsonl"),
     );
   },
-  jobsPage: (opts?: { project_id?: string; canvas_id?: string; status?: string; after?: string | null; limit?: number }, signal?: AbortSignal) =>
-    get<PageEnvelope<JobSummary>>(`/jobs${qs({ project_id: opts?.project_id, canvas_id: opts?.canvas_id, status: opts?.status, after: opts?.after, limit: opts?.limit ? String(opts.limit) : undefined })}`, signal),
+  jobsPage: (opts?: { project_id?: string; project_ids?: string; canvas_id?: string; canvas_ids?: string; status?: string; type?: string; agent_cli?: string; model?: string; after?: string | null; limit?: number }, signal?: AbortSignal) =>
+    get<PageEnvelope<JobSummary> & { actor_project_id?: string | null }>(`/jobs${qs({ ...opts, limit: opts?.limit ? String(opts.limit) : undefined })}`, signal),
   jobs: async (opts?: { project_id?: string; canvas_id?: string; status?: string }, signal?: AbortSignal) =>
     unwrapPage(await get<JobSummary[] | PageEnvelope<JobSummary>>(`/jobs${qs({ project_id: opts?.project_id, canvas_id: opts?.canvas_id, status: opts?.status })}`, signal), "/jobs"),
   findingsPage: (opts?: FindingQueryFilters & {

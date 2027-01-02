@@ -157,6 +157,12 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 
 ### Job 诊断、设备绑定与 PTY 续做许可
 
+#### 调度队列分页筛选与工作台按需加载（#2068）
+
+`project_id` / `project_ids` 与 `canvas_id` / `canvas_ids` 各自单选、多选互斥。多选及 `status`、`type`、`agent_cli`、`model` 按逗号分隔，每字段最多 100 项、4000 字符。非法参数返回 400，任一项目或画布超出授权范围或归属冲突返回 403，画布不存在返回 404。传 `canvas_id`、`canvas_ids`、`limit`、`after` 或 `cursor` 时每页最多 50 条，返回 `items`、`after`、`next_cursor`、`has_more`、`watermark`、`live` 与授权项目 `actor_project_id`（不限项目时为 null）。其余请求返回最多 200 条的数组。
+
+调度队列（#2068）请求 `GET /jobs` 时传 `limit=50`，用 `after` 翻页，仅轮询当前页。单项目和单画布沿用 `project_id` 和 `canvas_id`，多选用 `project_ids` 和 `canvas_ids`。状态、类型、CLI、模型分别用 `status`、`type`、`agent_cli`、`model`。同一字段逗号分隔取并集，不同字段取交集。项目权限先限制范围，筛选在游标截断前生效。页面计数只表示本页。候选项来自已选值和本项目范围最近浏览的 4000 条运行，翻页补充，切换项目时按所选项目收窄，切换会话、分页回传的 actor_project_id 授权范围变化或访问被拒时清空。瞬时读取失败保留最后一次有效候选。未知范围不复用历史候选。筛选查询覆盖完整历史。任务工作台通过摘要取得总数，消息目标优先使用调用方提供的节点或 `GET /jobs/:id` 的 `job.target_node_id`，缺失时只读 L0 画布摘要，发送时仍需校验。总览对照任务级汇总与已加载的待人工发现、事实。`GET /projects/:id/findings/summary` 的 `open_needs_human_count` 在同一快照内统计 `verify_status=needs_human` 且处置为 `open`、`accepted`、`human_reproducing` 的发现，查看入口使用相同筛选，历史技术状态不代表新的人工待办。未显示的记录按类别提示并可直接查看对应筛选结果，汇总不可用时保留入口，不显示零待办，也不自动遍历后续页。已确认结论按任务总数和当前展示数提示，报告时效使用相同筛选下全部发现的最近更新时间 `latest_updated_at`。证据已能证明报告过时时优先标记过时。汇总刷新失败、非空结果缺少有效时间或报告生成时间不可用时显示时效暂未核实，瞬时错误保留上次可读数据。
+
 #### Job provision 诊断读回（#1002 P2-10）
 
 `GET /jobs/:id` 的 `provision_diagnostics` 沿用 `tasks:read` 与项目/Job scope：仅查询原 Attempt 首次 immutable audit 引用，以数据库规范 Job ID 比较文本归属（UUID 大小写不影响结果），复核 `system/scheduler`、项目/Job/Attempt、版本与固定字段，不赋予 audit 管理权限。
@@ -271,9 +277,9 @@ FR-JOB-008 的手动恢复接口在人工等待期间优先返回当前请求准
 
 ### 任务发现的状态显示与筛选（#1199）
 
-任务发现、项目发现和 Finding 详情复用[技术验证中文标签](../../apps/web/src/finding-verification.ts)，覆盖当前状态及历史可读的 `false_positive`。任务列表经既有 `GET /findings` 携带路由画布范围及 severity/profile/`verify_status` 筛选并在服务端过滤分页：同维度多选按 OR，跨维度按 AND；筛选与 cursor 写入 URL，改筛选清 cursor，翻页保留浏览器历史。切换筛选或画布后旧响应不覆盖当前结果，带筛选/游标查询离开发现视图后停用，加载失败显式报错并清空旧结果。
+任务发现、项目发现和 Finding 详情复用[技术验证中文标签](../../apps/web/src/finding-verification.ts)，覆盖当前状态及历史可读的 `false_positive`。任务列表经既有 `GET /findings` 携带路由画布范围及 severity/profile/`verify_status`/`disposition` 筛选并在服务端过滤分页：同维度多选按 OR，跨维度按 AND；筛选与 cursor 写入 URL，改筛选清 cursor，翻页保留浏览器历史。切换筛选或画布后旧响应不覆盖当前结果，带筛选/游标查询离开发现视图后停用，加载失败显式报错并清空旧结果。
 
-任务页未筛选首页由单份持续查询维护（供默认列表、页签计数与工作台投影复用），有筛选或游标时才启独立可见列表查询；关系索引进入任务时有界读取并合并刷新已见发现，Job 与发现刷新隔离并独立呈现失败。详情中人工处置与技术验证各自独立，`confirmed_vuln` 不再要求 `verify_status=confirmed`（#1264）。回归接入 `pnpm ci:unit:web-facts`（`findings-risk-desk.test.ts`、`findings-query-dom.test.tsx`、`task-finding-polling.dom.test.tsx`）；中文标签、禁用原因与分页重置降低状态对照与游标管理负担（收益未实测）。
+任务页未筛选首页由单份持续查询维护（供默认列表、页签计数与工作台投影复用），有筛选或游标时才启独立可见列表查询；审计方向来自任务授权汇总，关联发现标签只合并用户已浏览的分页，临时请求失败保留标签并显示错误，切换身份、任务或失去读取权限时清空。具备 `findings:read` 时，画布 L0 摘要和增量按同一项目、画布、运行与发现节点的唯一关联附带 `body_json.finding_id`，供群聊和画布跳转，不需预拉后续页。Job 与发现刷新隔离并独立呈现失败。详情中人工处置与技术验证各自独立，`confirmed_vuln` 不再要求 `verify_status=confirmed`（#1264）。回归接入 `pnpm ci:unit:web-facts`（`findings-risk-desk.test.ts`、`findings-query-dom.test.tsx`、`task-finding-polling.dom.test.tsx`）；中文标签、禁用原因与分页重置降低状态对照与游标管理负担（收益未实测）。
 
 ### 项目列表日期筛选（#1747）
 

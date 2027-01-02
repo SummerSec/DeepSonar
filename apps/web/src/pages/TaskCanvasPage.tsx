@@ -124,21 +124,6 @@ function parseConvergenceFromTarget(target: Record<string, unknown> | undefined)
   };
 }
 
-async function loadFindingIndex(canvasId: string): Promise<FindingSummary[]> {
-  const rows: FindingSummary[] = [];
-  const seenCursors = new Set<string>();
-  let after: string | null = null;
-  for (let pageNumber = 0; pageNumber < 80; pageNumber += 1) {
-    const page = await api.findingsPage({ canvas_id: canvasId, after, limit: 50 });
-    rows.push(...page.items);
-    if (!page.has_more || !page.next_cursor) return rows;
-    if (seenCursors.has(page.next_cursor)) throw new Error("Finding 索引游标没有前进");
-    seenCursors.add(page.next_cursor);
-    after = page.next_cursor;
-  }
-  throw new Error("Finding 索引超过 4000 条安全上限");
-}
-
 /** 任务详情：只展示本任务范围 / 本任务发现 / 本任务过程画布（不混其它任务） */
 export function TaskCanvasPage() {
   const confirm = useConfirmDialog();
@@ -164,14 +149,17 @@ export function TaskCanvasPage() {
   const verifyStatuses = readMultiSearchParam(searchParams, "verify");
   const findingFilters = taskFindingQueryFilters(searchParams, canvasId);
   const findingCursor = searchParams.get("cursor");
-  const hasFindingQuery = Boolean(findingFilters.severity || findingFilters.profile || findingFilters.verify_status || findingCursor);
+  const hasFindingQuery = Boolean(findingFilters.severity || findingFilters.profile || findingFilters.verify_status || findingFilters.disposition || findingCursor);
+  const findingIdentity = JSON.stringify([projectId, canvasId, humanInterventionUiPrefUserKey(me), getAuthGeneration(),
+    me?.actor?.type, me?.actor?.project_id, me?.actor?.role, me?.actor?.scopes]);
   const findingHead = useFindingsQuery(
-    "global", undefined, { canvas_id: canvasId }, null, Boolean(projectId && canvasId),
+    "global", undefined, { canvas_id: canvasId }, null, Boolean(projectId && canvasId), undefined, findingIdentity,
   );
   const filteredFindings = useFindingsQuery(
     "global", undefined, findingFilters, findingCursor,
     Boolean(projectId && canvasId && tab === "findings" && hasFindingQuery),
     () => setSearchParams((prev) => updateFindingQuery(prev, "cursor", null), { replace: true }),
+    findingIdentity,
   );
   const findingList = hasFindingQuery ? filteredFindings : findingHead;
   const findings = findingHead.rows;
@@ -195,10 +183,8 @@ export function TaskCanvasPage() {
   const [loadedNodes, setNodes] = useState<CanvasNode[]>([]);
   const [nodesCanvasId, setNodesCanvasId] = useState<string | null>(null);
   const [facts, setFacts] = useState<FactSummary[]>([]);
-  const { factsSummary, findingsSummary, factsSummaryError, findingsSummaryError } = useTaskOverviewStats(projectId, canvasId);
-  const [findingIndex, setFindingIndex] = useState<FindingSummary[]>([]);
+  const { factsSummary, findingsSummary, factsSummaryError, findingsSummaryError, statsRefreshFailed, findingsAccessDenied } = useTaskOverviewStats(projectId, canvasId, findingIdentity);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
-  const [findingIndexError, setFindingIndexError] = useState<string | null>(null);
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [jobsCursor, setJobsCursor] = useState<string | null>(null);
   const [jobsHasMore, setJobsHasMore] = useState(false);
@@ -282,8 +268,6 @@ export function TaskCanvasPage() {
   useEffect(() => {
     if (!canvasId || !projectId) return;
     let stop = false;
-    setFindingIndex([]);
-    setFindingIndexError(null);
     setJobsError(null);
     setJobsPageError(null);
     setJobs([]);
@@ -303,9 +287,6 @@ export function TaskCanvasPage() {
     setIgnoreBusyId(null);
     awaitingIgnoredSnapshot.current.clear();
     setInterventionPrefs(readHumanInterventionPrefs(prefUserKey, canvasId));
-    loadFindingIndex(canvasId)
-      .then((rows) => { if (!stop) setFindingIndex((before) => mergeRefreshedPage(before, rows)); })
-      .catch((e) => { if (!stop) setFindingIndexError(String(e)); });
     const jobsPoller = startSequentialPolling(async (signal) => {
       try {
         const js = await api.jobsPage({ canvas_id: canvasId, limit: 50 }, signal);
@@ -325,11 +306,6 @@ export function TaskCanvasPage() {
     return () => { stop = true; refreshJobsRef.current = () => {}; jobsPoller.stop(); };
   }, [canvasId, projectId, prefUserKey]);
 
-  useEffect(() => {
-    if (findingHead.rows.length) {
-      setFindingIndex((before) => mergeRefreshedPage(findingHead.rows, before));
-    }
-  }, [findingHead.rows]);
 
   useEffect(() => {
     if (!projectId || !canvasId) return;
@@ -751,7 +727,7 @@ export function TaskCanvasPage() {
   /** 决策态文案：并入副标题，不用彩色 badge */
   const decisionLabel = useMemo(() => formatHubDecisionLabel(convergence), [convergence]);
 
-  const findingsForProjection = findingIndex.length ? findingIndex : findings;
+  const findingsForProjection = findings;
   const factsForProjection = factFilterKey === "|||" ? facts : [];
   const outcome = useMemo(() => projectTaskOutcomeSummary({
     objective: taskIntentContentFromTarget(meta?.target_json) || meta?.title || "",
@@ -761,6 +737,7 @@ export function TaskCanvasPage() {
     findingsSummary,
     factsSummary,
     findingsStatsUnavailable: Boolean(findingsSummaryError),
+    freshnessCheckFailed: Boolean(statsRefreshFailed || taskReportError),
     factsStatsUnavailable: Boolean(factsSummaryError),
     report: taskReport
       ? {
@@ -772,7 +749,7 @@ export function TaskCanvasPage() {
       }
       : null,
     canvasUpdatedAt: meta?.created_at ?? null,
-  }), [factsForProjection, factsSummary, factsSummaryError, findingsForProjection, findingsSummary, findingsSummaryError, meta?.created_at, meta?.target_json, meta?.title, taskLifecycle, taskReport]);
+  }), [factsForProjection, factsSummary, factsSummaryError, findingsForProjection, findingsSummary, findingsSummaryError, meta?.created_at, meta?.target_json, meta?.title, taskLifecycle, taskReport, statsRefreshFailed, taskReportError]);
   const statusLines = useMemo(() => {
     const refutedSet = new Set<string>(REFUTED_FINDING_STATUSES);
     const refutedCount = findingsSummary
@@ -789,7 +766,7 @@ export function TaskCanvasPage() {
         conflict_count: outcome.conflict_count,
         refuted_count: refutedCount,
       }),
-      projectDeliveryStatus(taskReport, outcome.report_stale),
+      projectDeliveryStatus(taskReport, outcome.report_stale, outcome.report_freshness_unknown),
     );
   }, [findingsForProjection, findingsSummary, outcome, taskLifecycle, taskReport]);
   const pendingActions = useMemo(() => projectTaskActions({
@@ -843,7 +820,7 @@ export function TaskCanvasPage() {
     for (const key of keys) next.delete(key);
     setSearchParams(next, { replace: true });
   };
-  const setMultiQuery = (key: "severity" | "profile" | "verify", values: string[]) => {
+  const setMultiQuery = (key: "severity" | "profile" | "verify" | "disposition", values: string[]) => {
     setSearchParams(updateFindingQuery(searchParams, key, values), { replace: true });
   };
 
@@ -931,28 +908,43 @@ export function TaskCanvasPage() {
     }
   };
   const visibleFindings = findingList.rows;
-  const pageError = [error, findingIndexError, jobsError, tab === "findings" ? null : findingHead.error].filter(Boolean).join("\n");
+  // Keep only the labels already seen in this task. Never fetch extra pages on mount.
+  const scopeKey = findingIdentity;
+  type LinkTarget = Pick<FindingSummary, "id" | "title" | "node_id" | "profile">;
+  const [seen, setSeen] = useState<{ scope: string; rows: LinkTarget[] }>({ scope: scopeKey, rows: [] });
+  const unavailable = Boolean(findingHead.accessDenied || findingList.accessDenied || findingsAccessDenied);
+  useEffect(() => {
+    const labels = [...findings, ...visibleFindings].map(({ id, title, node_id, profile }) => ({ id, title, node_id, profile }));
+    setSeen(before => ({
+      scope: scopeKey,
+      rows: unavailable ? [] : mergeRefreshedPage([...new Map(labels.map(row => [row.id, row])).values()],
+        before.scope === scopeKey ? before.rows : []).slice(0, 4000),
+    }));
+  }, [scopeKey, findings, visibleFindings, unavailable]);
+  const targets = seen.scope === scopeKey && !unavailable ? seen.rows : [];
+  const pageError = [error, jobsError, tab === "findings" ? null : findingHead.error].filter(Boolean).join("\n");
   const profileOptions = Array.from(new Set([
     ...profiles,
-    ...[...findingIndex, ...findings, ...visibleFindings].map(finding => finding.profile),
+    ...(!unavailable && Array.isArray(findingsSummary?.profiles) ? findingsSummary.profiles.map(bucket => bucket.key) : []),
+    ...targets.map(finding => finding.profile),
   ])).sort().map(value => ({ value, label: value }));
   const findingProtocol = (meta?.target_json?.effective_finding_protocol ?? null) as EffectiveFindingProtocol | null;
   const findingIdByNodeId = useMemo(
     () => new Map(
-      [...findingIndex, ...findings]
+      targets
         .filter((finding) => finding.node_id)
         .map((finding) => [finding.node_id as string, finding.id]),
     ),
-    [findingIndex, findings],
+    [targets],
   );
   const factFindingFilterOptions = useMemo(
     () => Array.from(new Map(
-      [...findingIndex, ...findings].map((finding) => [
+      targets.map((finding) => [
         finding.id,
         { value: finding.id, label: `${finding.title} · ${finding.id.slice(0, 8)}` },
       ]),
     ).values()),
-    [findingIndex, findings],
+    [targets],
   );
   const factJobFilterOptions = useMemo(
     () => jobs.map((job) => ({ value: job.id, label: `${job.role_name ?? job.type} · ${job.id.slice(0, 8)}` })),
@@ -1348,7 +1340,7 @@ export function TaskCanvasPage() {
               onClear={FACT_FILTER_KEYS.some(key => factFilters[key].length) ? () => clearFilters(FACT_FILTER_KEYS) : undefined}>
               <SearchableMultiSelect label="人工信任状态" value={factFilters.verification_status} onChange={(values) => setFactQuery("verification_status", values)} placeholder="全部状态" options={["unverified", "verifying", "verified", "rejected", "needs_human"].map((value) => ({ value, label: VERIFICATION_META[value].label }))} />
               <SearchableMultiSelect label="证据类型" value={factFilters.evidence_kind} onChange={(values) => setFactQuery("evidence_kind", values)} placeholder="全部类型" options={[{ value: "review", label: "独立复核" }, { value: "test", label: "运行测试" }]} />
-              <SearchableMultiSelect label="关联 Finding" value={factFilters.finding_id} onChange={(values) => setFactQuery("finding_id", values)} placeholder="全部 Finding" options={factFindingFilterOptions} />
+              <SearchableMultiSelect label="关联 Finding" value={factFilters.finding_id} onChange={(values) => setFactQuery("finding_id", values)} placeholder="不限 Finding" emptyText="已加载的发现中没有匹配项，可到任务发现翻页补充" options={factFindingFilterOptions} />
               <SearchableMultiSelect label="产出 Job" value={factFilters.job_id} onChange={(values) => setFactQuery("job_id", values)} placeholder="全部 Job" options={factJobFilterOptions} />
             </FilterBar>
 
@@ -1385,6 +1377,7 @@ export function TaskCanvasPage() {
             profiles={profiles}
             severities={severities}
             verifyStatuses={verifyStatuses}
+            dispositions={readMultiSearchParam(searchParams, "disposition")}
             profileOptions={profileOptions}
             visibleFindings={visibleFindings}
             humanFacts={humanFacts}
@@ -1393,7 +1386,7 @@ export function TaskCanvasPage() {
             hasCursor={searchParams.has("cursor")}
             nextCursor={findingList.nextCursor}
             onSetMultiQuery={(key, values) => setMultiQuery(key, values)}
-            onClearFilters={() => clearFilters(["profile", "severity", "verify", "cursor"])}
+            onClearFilters={() => clearFilters(["profile", "severity", "verify", "disposition", "cursor"])}
             onOpenFinding={(id) => setQuery("finding", id)}
             onPageFirst={() => setSearchParams(updateFindingQuery(searchParams, "cursor", null))}
             onPageNext={(cursor) => setSearchParams(updateFindingQuery(searchParams, "cursor", cursor))}
