@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2027-01-02
+> 同步日期：2027-01-03
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -99,7 +99,7 @@ Hub/Report follow-on admission 在 savepoint 内处理该拒绝：回滚本批�
 
 - **目标与路线 CAS**：授权用户通过 `POST /projects/{id}/tasks` 或 `PATCH /tasks/{canvasId}` 提交 `plan_objective.expected_revision` CAS（含可选 `require_operator_attestation`，默认 `true`），也可接管 `scheduler_default` 目标升级为 `origin=user`。Scheduler 在 Canvas 行锁内保存目标 ID/revision、`origin`、`require_operator_attestation`、完整 CompletionPolicy、生命周期预算、输入 SHA 与状态。模型只能提交与当前目标逐字节恒等的 v2 Plan，`submit_plan` 必须带 `execution_route` CAS，校验目标 revision、路线 revision、Plan SHA 及已派发 task 字节身份。
 - **预算与事件水位去重**：用户目标修订、路线重提或新 `Idempotency-Key` 均不重置已消耗的 lifetime task/round/no-progress 预算，也不让旧目标 Job/Attempt 输出成为新目标依赖。已消费的 continue 结果以同 owner/Canvas/项目及 Plan 身份的持久 semantic event 水位去重，活动/ready 工作延后评估；相同事件在回调与进程重建中不重计，新事件即使正文相同仍可计入下一轮，缺失或不一致来源 fail closed。详见 [Plan 专题](../PLAN_GAP_PROJECTION.md#多轮推进重启与停止)。
-- **预检复用（#1997 / #2106）**：`submit_plan` 在事务外准备首个任务前记录[依赖水印](../../apps/scheduler/src/domains/event-ingestion/plan-preflight.ts)。写事务仍执行目标、路线、预算、来源和未结算效果检查。复用前核对画布、Hub、最新目标授权、全局与项目规则、角色及文件、镜像及通道、Skill 源、凭据与负载、Finding、共享资产和可见知识目录。写事务以只读查询核对水印，按 `READ COMMITTED` 读取复核语句开始前已提交的变更，不额外锁定项目行或全局配置表。每次写事务尝试都在查完水印后逐项复查进程内的账号与上游模型冷却状态。水印不符或已选模型冷却时，整批任务在事务内重新准入；仅无关账号或其他模型冷却时仍复用原快照。因冷却替换账号必须保留原模型、CLI、协议与路由，且替代账号必须来自原同模型池并通过当前容量和授权检查。写入每个 Worker 前再次核对冷却，拒绝时整批回滚。
+- **预检复用（#1997 / #2106）**：`submit_plan` 在事务外准备首个任务前记录[依赖水印](../../apps/scheduler/src/domains/event-ingestion/plan-preflight.ts)。写事务仍执行目标、路线、预算、来源和未结算效果检查。复用前核对画布、Hub、最新目标授权、全局与项目规则、角色及文件、镜像及通道、Skill 源、凭据与负载、Finding、共享资产和可见知识目录。写事务以只读查询核对水印，按 `READ COMMITTED` 读取复核语句开始前已提交的变更，不额外锁定项目行或全局配置表。预检身份、画布、Hub 或水印不符时，丢弃整批预检结果，按当前配置重新准入，不沿用旧模型或候选账号限制。版本一致时，每次写事务尝试都在水印查询后复查已选账号与上游模型的进程内冷却状态。仅无关账号或其他模型冷却时仍复用原快照。仅因所选模型冷却而整批重算时，替代账号必须来自原同模型池，保留原模型、CLI、协议与路由，并通过当前容量和授权检查。写入每个 Worker 前再次核对冷却，拒绝时整批回滚。
 - **统一准入与物化**：Scheduler 先对完整路线做 Hub Intent admission，再在同一 event-ingestion 事务中调用现有 Hub Intent materializer。任一延迟 task 越权或快照、镜像、CLI、Provider、model、Finding、Verify、网络、共享资产检查失败，整条提案拒绝且不留部分 child Job。Plan v2 不设专属队列或第二执行通道。
 - **依赖释放条件**：`depends_on` 仅在前置 Job 与最新 Attempt 成功、当前目标 revision/task SHA 匹配、submitted 且未 superseded 的 Artifact/Finding/Fact 有效，且 Artifact 与对应 semantic event 的严格 `plan.output` 绑定覆盖全部 `expected_outputs` 时才释放。每项输出还须经当前 Attempt 留存 Evidence 的路径、finalized manifest、长度与 SHA 校验；这仅是工程留存关联，不是语义完成 authority，单独的 done、PlanResult 或 Artifact 绑定不能释放依赖。
 - **停止与收敛**：Scheduler 将取消、超时、失败、缺失输出、无进展、预算耗尽与 unknown external effect 持久写入停止状态，未知效果 fail closed。普通 Hub 的自动、idle 与非人工 force 唤醒在 Canvas 锁内检查当前 objective，`status=stopped` 时不创建后继 Hub、不改写停止原因或累计预算；显式人工与受治理 completion recovery 仍走原准入，不自动关闭已接受的人工等待。
@@ -194,7 +194,7 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 
 ### 凭据与 CLI 解析（#757）
 
-**目录与推理反馈（#2199）**：Hub 查询和提案共享[授权目录](../../apps/scheduler/src/domains/project-agent-allowlist/catalog.ts)，不等待上游探测。Scheduler 独立刷新过期目录和缺少发现时间的非空目录。目录与就绪检查使用的模型数同事务提交，失败或并发冲突另记审计。Gateway 确认模型不存在后，自动选模跳过该账号的冷却项；显式指定的模型和已绑定账号不得静默切换。常规 Job 和 Hub Worker 直接复用账号解析器选定的原生引用，在负载查询后及冻结前复查上游模型。若此时进入冷却，管理端返回带修正反馈的 `409`，Hub 返回可重提的 `422 invalid_model`，不提交新任务。冷却和刷新去重只在当前 Scheduler 进程生效，细则见[模型目录健康态](../PROVIDER_ADAPTER_MODEL_DESCRIPTOR.md#健康态)。
+**目录与推理反馈（#2199）**：Hub 查询和提案共享[授权目录](../../apps/scheduler/src/domains/project-agent-allowlist/catalog.ts)，不等待上游探测。Scheduler 独立刷新过期目录和缺少发现时间的非空目录。目录与就绪检查使用的模型数同事务提交，失败或并发冲突另记审计。Gateway 确认模型不存在后，自动选模跳过该账号的冷却项；显式指定的模型和已绑定账号不得静默切换。常规 Job 和 Hub Worker 直接复用账号解析器选定的原生引用，在负载查询后及冻结前复查上游模型。若此时进入冷却，管理端返回带修正反馈的 `409`，Hub 返回可重提的 `422 invalid_model`，不提交新任务。`submit_hub_decision` 在写入每个 Worker 前再复查冻结快照中的账号与上游模型。命中冷却时整批回滚，反馈指向 `intents.<序号>.model_ref`。冷却和刷新去重只在当前 Scheduler 进程生效，细则见[模型目录健康态](../PROVIDER_ADAPTER_MODEL_DESCRIPTOR.md#健康态)。
 
 `resolveProviderCredentialForJob` 是 readiness 与 Job 创建共用的解析入口，对应需求 [FR-CRED-002](01-system-specification.md#fr-cred-002-providermodel-catalog-与兼容性)。解析先限定在本项目或全局的 active Provider 账号及独立的项目 CLI/凭据白名单内，再校验 Provider 协议与模型要求，不能先用系统 CLI 种子筛掉唯一有效账号。实现入口见[凭据解析](../../apps/scheduler/src/domains/provider-adapter/resolve-credential.ts)、[快照组装](../../apps/scheduler/src/domains/role-runtime-snapshot/application.ts)与 [readiness](../../apps/scheduler/src/readiness.ts)。
 
