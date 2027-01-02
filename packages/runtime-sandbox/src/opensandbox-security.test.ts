@@ -69,6 +69,11 @@ test("#2069 通过受控 CLI 读取并解析 Docker、Kubernetes 主容器的合
     const binary = backend === "docker" ? "docker" : "kubectl";
     const args = backend === "docker"
       ? `assert.deepEqual(args.slice(0, 3), ["container", "inspect", "--format"]);
+         if (args[3] === "{{.Id}}") {
+           assert.deepEqual(args.slice(4), ["sandbox-egress-${id}"]);
+           process.stdout.write("a".repeat(64));
+           process.exit(0);
+         }
          assert.match(args[3], /HostConfig/); assert.deepEqual(args.slice(4), ["sandbox-${id}"]);`
       : `assert.deepEqual(args, ["get", "pods", "-n", "fixture", "-l", "opensandbox.io/id=${id}", "-o", "json"]);`;
     await writeFile(join(dir, binary), `#!${process.execPath}\nconst assert = require("node:assert/strict");
@@ -86,6 +91,18 @@ test("#2069 通过受控 CLI 读取并解析 Docker、Kubernetes 主容器的合
       client.session.inspectSecurity = (chosen, signal) => readOpenSandboxSecurity(id, chosen, signal);
       const runner = new OpenSandboxRunner(client, undefined, { kubernetesResources: backend === "kubernetes" });
       assert.deepEqual(await runner.provision(securityInput), { sandboxId: id });
+    }
+    if (backend === "docker") {
+      for (const peer of ["a", "b"]) {
+        const docker = dockerSecurity(id);
+        docker.HostConfig.NetworkMode = `container:${peer.repeat(64)}`;
+        process.env.TEST_RECEIPT = JSON.stringify(docker);
+        const client = fakeClient();
+        client.session.inspectSecurity = chosen => readOpenSandboxSecurity(id, chosen);
+        const attempt = new OpenSandboxRunner(client).provision(securityInput);
+        if (peer === "a") assert.deepEqual(await attempt, { sandboxId: id });
+        else await assert.rejects(attempt, /docker NetworkMode/);
+      }
     }
     await assert.rejects(readOpenSandboxSecurity(id, backend, AbortSignal.abort()));
     process.env.TEST_RECEIPT = "invalid-json";
@@ -131,6 +148,28 @@ test("#2069 创建句柄身份不可用时只关闭连接，不用模糊标识�
   assert.equal(client.listed, 0);
 });
 
+test("#2069 标签核对只处理唯一且有效的本轮句柄，其他任务、空集和歧义均不删除", async () => {
+  const exact = { jobId: securityInput.jobId, attemptId: securityInput.attemptId, resourceId: "owned" };
+  const foreign = { ...exact, jobId: "other", resourceId: "foreign" };
+  for (const items of [[], [foreign], [{ ...exact, resourceId: "bad/id" }],
+    [exact, { ...exact, resourceId: "other" }], [exact, exact], [exact, { ...foreign, resourceId: exact.resourceId }], [foreign, exact]]) {
+    const client = fakeClient();
+    const destroyed: string[] = [];
+    client.list = async () => items;
+    client.destroy = async id => { destroyed.push(id); };
+    await new OpenSandboxRunner(client).cancelProvision(securityInput);
+    assert.deepEqual(destroyed, items.length === 2 && items[0] === foreign ? ["owned"] : []);
+  }
+});
+
+test("#2069 网络共享只接受本次沙箱对应的 egress 侧车", async () => {
+  const client = fakeClient();
+  const receipt = dockerSecurity(client.session.id);
+  receipt.HostConfig.NetworkMode = `container:sandbox-egress-${client.session.id}`;
+  client.session.inspectSecurity = async () => receipt;
+  assert.deepEqual(await new OpenSandboxRunner(client).provision(securityInput), { sandboxId: client.session.id });
+});
+
 test("#2069 Docker 实际权限越界或缺证即拒绝，只销毁本次会话且不扫描同标签资源", async () => {
   const good = dockerSecurity("sbx-1");
   const host = (override: object) => ({ ...good, HostConfig: { ...good.HostConfig, ...override } });
@@ -139,6 +178,8 @@ test("#2069 Docker 实际权限越界或缺证即拒绝，只销毁本次会话�
     ["CapDrop", host({ CapDrop: ["ALL", null] })], ["CapDrop", host({ CapDrop: ["ALL", ""] })],
     ["CapDrop", host({ CapDrop: ["ALL", "bad name"] })], ["CapDrop", host({ CapDrop: ["NET_ADMIN", "NET_RAW"] })],
     ["MaskedPaths", host({ MaskedPaths: [] })], ["ReadonlyPaths", host({ ReadonlyPaths: [] })],
+    ["PidMode", host({ PidMode: "container:other" })], ["IpcMode", host({ IpcMode: "container:other" })],
+    ["IpcMode", host({ IpcMode: "shareable" })], ["NetworkMode", host({ NetworkMode: "container:other" })],
     ["NetworkMode", host({ NetworkMode: "host" })], ["PidMode", host({ PidMode: "host" })], ["IpcMode", host({ IpcMode: "host" })],
     ["CapAdd", host({ CapDrop: ["ALL", "NET_ADMIN"], CapAdd: ["NET_ADMIN"] })],
     ["CapAdd", host({ CapAdd: ["CAP_SYS_ADMIN"] })], ["CapAdd", host({ CapAdd: ["NET_RAW"] })],
@@ -169,6 +210,37 @@ test("#2069 Docker 实际权限越界或缺证即拒绝，只销毁本次会话�
     assert.deepEqual(cleanup, ["runtime_contract:true", "kill", "close", session.id]);
     assert.equal(runner.hostOf({ sandboxId: session.id }), undefined);
     assert.deepEqual(session.commands, []);
+  }
+});
+
+test("#2069 冷创建尚未返回时并发取消，拒绝回执只触发一次定向清理", async () => {
+  const client = fakeClient();
+  let release!: () => void;
+  const created = new Promise<void>(resolve => { release = resolve; });
+  client.create = async () => { await created; return client.session; };
+  client.session.inspectSecurity = async () => undefined;
+  const destroyed: string[] = [];
+  client.destroy = async id => { destroyed.push(id); };
+  const runner = new OpenSandboxRunner(client);
+  const provisioning = runner.provision(securityInput);
+  const cancellation = runner.cancelProvision(securityInput);
+  release();
+  await Promise.all([cancellation, assert.rejects(provisioning, /SECURITY_REJECTED/)]);
+  assert.deepEqual(destroyed, [client.session.id]);
+  assert.equal(client.listed, 0);
+});
+
+test("#2069 预热未命中返回前取消，不转冷创建也不按标签扫描", async () => {
+  const client = fakeClient();
+  const pool = new CleanSandboxPool(client, { maxSizePerBucket: 1 });
+  try {
+    const runner = new OpenSandboxRunner(client, undefined, { warmPool: pool });
+    const provisioning = runner.provision(securityInput);
+    await Promise.all([runner.cancelProvision(securityInput), assert.rejects(provisioning, /取消/)]);
+    assert.equal(client.created.length, 0);
+    assert.equal(client.listed, 0);
+  } finally {
+    await pool.close();
   }
 });
 
@@ -217,6 +289,23 @@ test("#2069 无宿主回执且清理失败时保留拒绝原因，不泄露后�
   assert.equal(client.listed, 0);
 });
 
+test("#2069 固定安装器也不能越权、缺证、换镜像或额外挂载", async () => {
+  const [pod] = kubernetesSecurity("sbx-1").items;
+  const [init] = pod.spec.initContainers;
+  for (const initContainers of [
+    [{ ...init, securityContext: { privileged: true } }],
+    [{ ...init, securityContext: undefined }],
+    undefined, [], [init, init], [{ ...init, image: "other" }], [{ ...init, name: "other" }],
+    [{ ...init, volumeMounts: [...init.volumeMounts, { name: "other", mountPath: "/extra" }] }],
+  ]) {
+    const client = fakeClient();
+    client.session.inspectSecurity = async () => ({ items: [{ ...pod, spec: { ...pod.spec, initContainers } }] });
+    const runner = new OpenSandboxRunner(client, undefined, { kubernetesResources: true });
+    await assert.rejects(runner.provision(securityInput), /kubernetes initContainers/);
+    assert.deepEqual(client.session.commands, []);
+  }
+});
+
 test("#2069 Kubernetes 只接受唯一在运行的主容器和声明的隔离例外", async () => {
   const [pod] = kubernetesSecurity("sbx-1").items;
   assert.ok(pod);
@@ -227,7 +316,7 @@ test("#2069 Kubernetes 只接受唯一在运行的主容器和声明的隔离例
     { items: [{ ...pod, spec: { ...pod.spec, runtimeClassName: undefined } }] },
     { items: [{ ...pod, spec: { ...pod.spec, runtimeClassName: "other" } }] },
     kubernetesSecurity("sbx-1", { procMount: "Unmasked" }),
-    ...["hostNetwork", "hostPID", "hostIPC"].map(key => ({ items: [{ ...pod, spec: { ...pod.spec, [key]: true } }] })),
+    ...["hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace"].map(key => ({ items: [{ ...pod, spec: { ...pod.spec, [key]: true } }] })),
     { items: [{ ...pod, spec: { ...pod.spec, ephemeralContainers: [{ name: "extra" }] } }] },
     { items: [{ ...pod, metadata: { ...pod.metadata, annotations: {
       "container.apparmor.security.beta.kubernetes.io/sandbox": "localhost/not-approved",
@@ -261,6 +350,7 @@ test("#2069 补池拒绝且回收失败只记一次脱敏告警", async () => {
   try {
     assert.equal(await pool.warm({ ...securityInput, network: "egress" }), 0);
     assert.deepEqual(failures, ["sbx-1: Error: OPENSANDBOX_SECURITY_REJECTED: docker inspect; cleanup_failed"]);
+    assert.deepEqual(pool.listProtectedLeaseHandles().sandboxIds, [client.session.id]);
   } finally {
     await pool.close();
   }

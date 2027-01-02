@@ -5,6 +5,7 @@ import {
   type OpenSandboxRunOptions,
   type OpenSandboxSession,
 } from "./opensandbox.js";
+import { OPENSANDBOX_EXECD_IMAGE } from "./opensandbox-version.js";
 
 export function dockerSecurity(id: string) {
   return {
@@ -16,7 +17,15 @@ export function dockerSecurity(id: string) {
 export function kubernetesSecurity(id: string, overrides: object = {}) {
   return { items: [{
     metadata: { labels: { "opensandbox.io/id": id } },
-    spec: { runtimeClassName: "kata-qemu", containers: [
+    // 合规样本表达宿主要求；固定上游生成的特权配置另作拒绝反例。
+    spec: { runtimeClassName: "kata-qemu",
+      volumes: [{ name: "opensandbox-bin", emptyDir: {} }],
+      initContainers: [{
+        name: "execd-installer", image: OPENSANDBOX_EXECD_IMAGE,
+        volumeMounts: [{ name: "opensandbox-bin", mountPath: "/opt/opensandbox" }],
+        securityContext: { privileged: false, allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } },
+      }],
+      containers: [
       { name: "egress" },
       { name: "sandbox", securityContext: {
         allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"], add: ["SYS_ADMIN"] },

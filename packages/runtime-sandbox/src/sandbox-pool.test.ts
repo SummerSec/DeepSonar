@@ -174,7 +174,7 @@ test("CleanSandboxPool 严格一次性消费且绝不复用，命中后异步补
   }
 });
 
-test("移交复核失败时等待销毁，取消后不冷创建且异常不泄漏移交保护", async () => {
+test("移交复核失败时等待销毁，未确认前保护租约，取消后不冷创建", async () => {
   const fixture = createFakePoolClient();
   const abort = new AbortController();
   const client: OpenSandboxClient = {
@@ -196,6 +196,10 @@ test("移交复核失败时等待销毁，取消后不冷创建且异常不泄�
     const runner = new OpenSandboxRunner(client, undefined, { warmPool: pool });
     await assert.rejects(runner.provision(input), /取消/);
     assert.deepEqual(errors, ["warm-sbx-1"]);
+    assert.deepEqual(pool.listProtectedLeaseHandles().sandboxIds, ["warm-sbx-1"]);
+    assert.deepEqual(pool.listIdleSandboxIds(), []);
+    client.destroy = fixture.destroy;
+    assert.deepEqual(await pool.cleanupOrphans(), { removed: 1, failed: 0 });
     assert.deepEqual(pool.listProtectedLeaseHandles().sandboxIds, []);
     assert.equal(fixture.created.length, 1);
   } finally {
@@ -379,7 +383,7 @@ test("缺陷 1：补池在途唯一 attempt_id 与移交保护集防止孤儿租
   }
 });
 
-test("缺陷 1/2：cancelProvision 覆盖预热移交在途，warmPoolSize=0 仍清理无主 warm-pool 且 connect+kill 兜底不吞错", async () => {
+test("缺陷 1/2：cancelProvision 覆盖预热移交在途，warmPoolSize=0 按确认归属回收，属主不明时不跨宿主重连", async () => {
   let killed = 0;
   let releaseRebind!: () => void;
   const warmSession: OpenSandboxSession = {
@@ -416,42 +420,33 @@ test("缺陷 1/2：cancelProvision 覆盖预热移交在途，warmPoolSize=0 仍
   }
 
   // warmPool 未启用（warmPoolSize === 0）时，OpenSandboxRunner.cleanupWarmPoolOrphans 仍清理遗留孤儿：
-  // - 无租约孤儿走 connect + kill 兜底成功计 removed；
+  // - 无租约或无效句柄不跨节点重连，只有属主确认销毁才计入 removed；
   // - 真正销毁失败计 failed 且不谎报 removed；
   // - waiting_human / host_cleanup 受保护沙箱绝不被误删。
   const listed = [
+    { resourceId: "orphan-confirmed", jobId: WARM_POOL_JOB_META, attemptId: "old-0" },
     { resourceId: "orphan-no-lease", jobId: WARM_POOL_JOB_META, attemptId: "old-1" },
+    { resourceId: "bad/id", jobId: WARM_POOL_JOB_META, attemptId: "old-4" },
+    { resourceId: "ambiguous", jobId: WARM_POOL_JOB_META, attemptId: "old-5" },
+    { resourceId: "ambiguous", jobId: WARM_POOL_JOB_META, attemptId: "old-6" },
     { resourceId: "orphan-broken", jobId: WARM_POOL_JOB_META, attemptId: "old-2" },
     { resourceId: "waiting-human-sbx", jobId: WARM_POOL_JOB_META, attemptId: "old-3" },
   ];
-  let fallbackKilled = 0;
+  const attempted: string[] = [];
   const zeroPoolClient: OpenSandboxClient = {
     async create() { throw new Error("unused"); },
     async list() { return [...listed]; },
     async destroy(id) {
-      if (id === "orphan-no-lease") {
-        if (fallbackKilled > 0) {
-          const idx = listed.findIndex((i) => i.resourceId === id);
-          if (idx >= 0) listed.splice(idx, 1);
-          return;
-        }
-        throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNKNOWN");
-      }
-      throw new Error("daemon offline");
+      attempted.push(id);
+      if (id === "orphan-confirmed") return;
+      throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNKNOWN");
     },
-    async connect(id) {
-      if (id !== "orphan-no-lease") return undefined;
-      return {
-        ...warmSession,
-        id,
-        async kill() { fallbackKilled += 1; },
-      };
-    },
+    async connect() { attempted.push("connect"); return undefined; },
   };
   const zeroPoolRunner = new OpenSandboxRunner(zeroPoolClient);
   const cleanupResult = await zeroPoolRunner.cleanupWarmPoolOrphans(new Set(["waiting-human-sbx"]));
-  assert.deepEqual(cleanupResult, { removed: 1, failed: 1 });
-  assert.equal(fallbackKilled, 1);
+  assert.deepEqual(cleanupResult, { removed: 1, failed: 2 });
+  assert.deepEqual(attempted, ["orphan-confirmed", "orphan-no-lease", "orphan-broken"]);
   assert.ok(listed.some((item) => item.resourceId === "waiting-human-sbx"), "waiting_human 沙箱绝不可被误杀");
 });
 

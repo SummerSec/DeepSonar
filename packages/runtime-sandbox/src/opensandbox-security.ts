@@ -1,6 +1,8 @@
 import { defaultKubectl, kubernetesGatewayNamespace, kubernetesKubeconfig } from "./kubernetes-gateway.js";
 import type { OpenSandboxSession } from "./opensandbox.js";
 import { dockerTimed } from "./runtime-docker.js";
+import { OPENSANDBOX_EXECD_IMAGE } from "./opensandbox-version.js";
+import { openSandboxEgressDockerContainerName } from "./traffic-audit-sidecar.js";
 
 export type SecurityBackend = "docker" | "kubernetes";
 
@@ -26,7 +28,15 @@ export async function readOpenSandboxSecurity(id: string, backend: SecurityBacke
     : await defaultKubectl(kubernetesKubeconfig(), signal)([
       "get", "pods", "-n", kubernetesGatewayNamespace(), "-l", `opensandbox.io/id=${id}`, "-o", "json",
     ]);
-  return JSON.parse(raw);
+  const data: unknown = JSON.parse(raw);
+  if (backend === "docker" && record(data) && record(data.HostConfig)) {
+    // Docker 可能把共享网络的侧车名称规范化为完整容器 ID，只信同一引擎对本次侧车的解析。
+    const mode = data.HostConfig.NetworkMode;
+    if (typeof mode === "string" && /^container:[0-9a-f]{64}$/.test(mode)) {
+      data.egressId = await dockerTimed(15_000, ["container", "inspect", "--format", "{{.Id}}", openSandboxEgressDockerContainerName(id)], signal);
+    }
+  }
+  return data;
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -45,9 +55,12 @@ function dockerViolation(data: Record<string, unknown>, id: string): string | un
   const host = data.HostConfig;
   if (!record(host)) return "HostConfig";
   if (host.Privileged !== false) return "Privileged";
-  for (const key of ["NetworkMode", "PidMode", "IpcMode"]) {
-    if (typeof host[key] !== "string" || host[key] === "host") return key;
-  }
+  if (host.PidMode !== "") return "PidMode";
+  if (host.IpcMode !== "" && host.IpcMode !== "private" && host.IpcMode !== "none") return "IpcMode";
+  const mode = host.NetworkMode;
+  if (typeof mode !== "string" || !mode || mode === "host") return "NetworkMode";
+  if (mode.startsWith("container:") && mode !== `container:${openSandboxEgressDockerContainerName(id)}`
+    && !(typeof data.egressId === "string" && /^[0-9a-f]{64}$/.test(data.egressId) && mode === `container:${data.egressId}`)) return "NetworkMode";
   for (const key of ["MaskedPaths", "ReadonlyPaths"]) {
     // null 表示引擎默认保护；显式空数组会清空这组保护。
     const paths = host[key];
@@ -72,7 +85,7 @@ function kubernetesViolation(data: Record<string, unknown>, id: string): string 
     || pod.metadata.labels["opensandbox.io/id"] !== id || !record(pod.spec) || !Array.isArray(pod.spec.containers)
     || !record(pod.status) || !Array.isArray(pod.status.containerStatuses)) return "identity";
   if (pod.spec.runtimeClassName !== "kata-qemu") return "runtimeClassName";
-  for (const key of ["hostNetwork", "hostPID", "hostIPC"]) {
+  for (const key of ["hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace"]) {
     if (pod.spec[key] !== undefined && pod.spec[key] !== false) return key;
   }
   const ephemeral = pod.spec.ephemeralContainers;
@@ -84,10 +97,14 @@ function kubernetesViolation(data: Record<string, unknown>, id: string): string 
     || !pod.status.containerStatuses.some((s: unknown) => record(s) && s.name === container.name
       && record(s.state) && record(s.state.running))) return "identity";
   const { spec, metadata } = pod;
-  const init = spec.initContainers;
-  if (init !== undefined && (!Array.isArray(init) || init.some((item: unknown) =>
-    !record(item) || typeof item.name !== "string" || !item.name || item.name === "sandbox"
-    || containerViolation(item, spec, metadata, false)))) return "initContainers";
+  // 名称和镜像只能标识安装器，不能豁免它的权限核验。
+  const init: unknown = Array.isArray(spec.initContainers) && spec.initContainers.length === 1 ? spec.initContainers[0] : undefined;
+  if (!record(init) || init.name !== "execd-installer" || init.image !== OPENSANDBOX_EXECD_IMAGE
+    || containerViolation(init, spec, metadata, false)) return "initContainers";
+  const mount: unknown = Array.isArray(init.volumeMounts) && init.volumeMounts.length === 1 ? init.volumeMounts[0] : undefined;
+  const volumes = Array.isArray(spec.volumes) ? spec.volumes.filter((v: unknown) => record(v) && v.name === "opensandbox-bin") : [];
+  if (!record(mount) || mount.name !== "opensandbox-bin" || mount.mountPath !== "/opt/opensandbox"
+    || volumes.length !== 1 || !record(volumes[0]?.emptyDir) || volumes[0].hostPath !== undefined) return "initContainers";
   return containerViolation(container, spec, metadata, true);
 }
 

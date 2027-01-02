@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ProvisionInput } from "./index.js";
-import { hostSecurityBackend } from "./opensandbox-security.js";
+import type { RuntimeResource } from "./runtime-host.js";
+import { hostSecurityBackend, validSandboxId } from "./opensandbox-security.js";
 import {
   admitOpenSandboxSession,
   mapOpenSandboxCreateInput,
@@ -135,68 +136,20 @@ export function resolveWarmPoolMaxTotalSize(input: {
   return Math.min(perBucket * 2, allowedTotal);
 }
 
-/**
- * 清理单个无主 warm-pool 容器：
- * - 优先走 client.destroy（连同 worker 租约一并校验释放）；
- * - 若因租约已缺失等原因失败，则回退 connect + kill + close（并在可重建租约时补调 destroy）；
- * - 任一步无法证实已销毁一律抛出错误，绝不静默吞错或谎报成功。
- */
+/** 有属主销毁接口时只采信该接口；不能在拒绝后换宿主重连删除。 */
 async function destroyOrphanWarmPoolResource(
   client: OpenSandboxClient,
-  resourceId: string,
+  resource: RuntimeResource,
 ): Promise<void> {
-  if (client.destroy) {
-    try {
-      await client.destroy(resourceId);
-      return;
-    } catch (destroyError) {
-      let connected: OpenSandboxSession | undefined;
-      try {
-        connected = await client.connect(resourceId);
-      } catch {
-        throw destroyError;
-      }
-      if (!connected) {
-        const remaining = await client.list({ jobId: WARM_POOL_JOB_META }).catch(() => null);
-        if (remaining && !remaining.some((item) => item.resourceId === resourceId)) {
-          return;
-        }
-        throw destroyError;
-      }
-      let killError: unknown;
-      try {
-        await connected.kill();
-      } catch (error) {
-        killError = error;
-      }
-      await connected.close().catch((error) => {
-        console.warn(`[sandbox-pool] 关闭孤儿预热容器连接失败 sandbox=${resourceId}:`, error instanceof Error ? error.message : error);
-      });
-      if (killError) throw killError;
-      try {
-        await client.destroy(resourceId);
-        return;
-      } catch (retryDestroyError) {
-        const remaining = await client.list({ jobId: WARM_POOL_JOB_META }).catch(() => null);
-        if (remaining && !remaining.some((item) => item.resourceId === resourceId)) {
-          return;
-        }
-        throw retryDestroyError;
-      }
-    }
+  if (client.destroy) return client.destroy(resource.resourceId, resource);
+  const session = await client.connect(resource.resourceId);
+  if (!session) throw new Error("WARM_POOL_ORPHAN_UNREACHABLE");
+  try {
+    if (session.id !== resource.resourceId) throw new Error("WARM_POOL_ORPHAN_OWNER_MISMATCH");
+    await session.kill();
+  } finally {
+    await session.close();
   }
-  const session = await client.connect(resourceId);
-  if (!session) {
-    const remaining = await client.list({ jobId: WARM_POOL_JOB_META }).catch(() => null);
-    if (remaining && !remaining.some((item) => item.resourceId === resourceId)) {
-      return;
-    }
-    throw new Error(`WARM_POOL_ORPHAN_UNREACHABLE: ${resourceId}`);
-  }
-  await session.kill();
-  await session.close().catch((error) => {
-    console.warn(`[sandbox-pool] 关闭孤儿预热容器连接失败 sandbox=${resourceId}:`, error instanceof Error ? error.message : error);
-  });
 }
 
 /**
@@ -208,20 +161,29 @@ export async function cleanupWarmPoolOrphansWithClient(
   options: {
     protectedSandboxIds?: ReadonlySet<string>;
     protectedAttemptIds?: ReadonlySet<string>;
+    onRemoved?: (id: string) => void;
     onCleanupFailure?: (sandboxId: string, error: unknown) => void;
   } = {},
 ): Promise<WarmPoolOrphanCleanupResult> {
   const protectedIds = options.protectedSandboxIds ?? new Set<string>();
   const protectedAttempts = options.protectedAttemptIds ?? new Set<string>();
   const listed = await client.list({ jobId: WARM_POOL_JOB_META });
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const { resourceId } of listed) {
+    if (seen.has(resourceId)) duplicates.add(resourceId);
+    seen.add(resourceId);
+  }
   let removed = 0;
   let failed = 0;
   for (const resource of listed) {
-    if (resource.jobId !== WARM_POOL_JOB_META) continue;
+    if (resource.jobId !== WARM_POOL_JOB_META || !resource.attemptId
+      || !validSandboxId(resource.resourceId) || duplicates.has(resource.resourceId)) continue;
     if (protectedIds.has(resource.resourceId)) continue;
     if (resource.attemptId && protectedAttempts.has(resource.attemptId)) continue;
     try {
-      await destroyOrphanWarmPoolResource(client, resource.resourceId);
+      await destroyOrphanWarmPoolResource(client, resource);
+      options.onRemoved?.(resource.resourceId);
       removed += 1;
     } catch (error) {
       failed += 1;
@@ -307,6 +269,7 @@ export class CleanSandboxPool {
   private readonly inflightByBucket = new Map<string, Set<Promise<void>>>();
   private readonly inflightAttemptIds = new Set<string>();
   private readonly handingOffIds = new Set<string>();
+  private readonly unconfirmedIds = new Set<string>();
   private readonly imageInvalidationEpoch = new Map<string, number>();
   private refillSeq = 0;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -326,7 +289,10 @@ export class CleanSandboxPool {
     this.idleTtlMs = Math.max(1_000, Math.trunc(options.idleTtlMs ?? DEFAULT_WARM_POOL_IDLE_TTL_MS));
     this.now = options.now ?? (() => Date.now());
     this.onEvent = options.onEvent;
-    this.onCleanupFailure = options.onCleanupFailure;
+    this.onCleanupFailure = (id, error) => {
+      if (validSandboxId(id)) this.unconfirmedIds.add(id);
+      options.onCleanupFailure?.(id, error);
+    };
 
     const sweepMs = options.sweepIntervalMs ?? Math.min(30_000, Math.max(1_000, Math.floor(this.idleTtlMs / 4)));
     if (this.maxSizePerBucket > 0 && sweepMs > 0) {
@@ -361,12 +327,13 @@ export class CleanSandboxPool {
 
   /**
    * 返回当前所有需要保护免受孤儿租约清理的预热池句柄：
-   * - sandboxIds：空闲桶容器 + 移交/销毁在途容器；
+   * - sandboxIds：空闲桶容器 + 移交/销毁在途容器 + 未确认回收的容器；
    * - inflightAttemptIds：补池创建与落桶前在途 reservation / 刚 finalize 租约。
    */
   listProtectedLeaseHandles(): WarmPoolLeaseProtection {
     const sandboxIds = new Set<string>(this.listIdleSandboxIds());
     for (const id of this.handingOffIds) sandboxIds.add(id);
+    for (const id of this.unconfirmedIds) sandboxIds.add(id);
     return {
       sandboxIds: [...sandboxIds],
       inflightAttemptIds: [...this.inflightAttemptIds],
@@ -527,13 +494,11 @@ export class CleanSandboxPool {
    * 清理遗留的无主 warm-pool 容器（仅销毁不属于当前空闲池、移交中、在途补池且不被受保护 Job 引用的资源）。
    */
   async cleanupOrphans(activeSandboxIds: ReadonlySet<string> = new Set()): Promise<WarmPoolOrphanCleanupResult> {
-    const live = this.listProtectedLeaseHandles();
-    const protectedIds = new Set<string>(activeSandboxIds);
-    for (const id of live.sandboxIds) protectedIds.add(id);
-    const protectedAttempts = new Set<string>(live.inflightAttemptIds);
+    // 未确认项仍占租约，但不属于活池，可按持久属主进行清理对账。
     return cleanupWarmPoolOrphansWithClient(this.client, {
-      protectedSandboxIds: protectedIds,
-      protectedAttemptIds: protectedAttempts,
+      protectedSandboxIds: new Set([...activeSandboxIds, ...this.listIdleSandboxIds(), ...this.handingOffIds]),
+      protectedAttemptIds: this.inflightAttemptIds,
+      onRemoved: id => this.unconfirmedIds.delete(id),
     });
   }
 
