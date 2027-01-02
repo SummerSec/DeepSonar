@@ -95,7 +95,7 @@ test("canvas side effects connect fact, human, and fallback intent nodes with ed
 test("#1997 plan-preflight reuses fresh prepared tasks with 0 tx-local prepares and falls back on drift", async () => {
   const {
     capturePlanPreflightStamp,
-    isPreflightedPlanFresh,
+    planPreflightStatus,
     normalizeRuntimeImageVersionIds,
     resolvePreparedPlanTasks,
     runPlanPreflight,
@@ -166,19 +166,19 @@ test("#1997 plan-preflight reuses fresh prepared tasks with 0 tx-local prepares 
   assert.equal(resolved.get("t3")?.idx, 2);
 
   // Every drift dimension invalidates reuse and falls back to tx-local prepare.
-  assert.equal(await isPreflightedPlanFresh(txDb, preflighted, {
+  assert.equal(await planPreflightStatus(txDb, preflighted, {
     eventId: "ev-1", jobId: "owner-1", canvasId: "c1", projectId: "p1", planJobId: "owner-1",
     objectiveId: "obj-1", objectiveRevision: "1", taskIds: ["t1", "t2", "t3"],
     canvas: { ...canvasRow, change_revision: "4" }, owner: lockedOwner,
-  }), false);
-  assert.equal(await isPreflightedPlanFresh(txDb, preflighted, {
+  }), "stale");
+  assert.equal(await planPreflightStatus(txDb, preflighted, {
     eventId: "ev-1", jobId: "owner-1", canvasId: "c1", projectId: "p1", planJobId: "owner-1",
     objectiveId: "obj-1", objectiveRevision: "1", taskIds: ["t1", "t2", "t4"],
     canvas: canvasRow, owner: lockedOwner,
-  }), false);
+  }), "stale");
 
   state.config_watermark = "bbb";
-  assert.equal(await isPreflightedPlanFresh(txDb, preflighted, { ...preflighted, canvas: canvasRow, owner: lockedOwner }), false);
+  assert.equal(await planPreflightStatus(txDb, preflighted, { ...preflighted, canvas: canvasRow, owner: lockedOwner }), "stale");
   state.config_watermark = "aaa";
   state.trusted_selected_count = 0;
   const fallback = await resolvePreparedPlanTasks(txDb, {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import type { TransactionSql } from "postgres";
 import { createPlanExecutionFixture, executionObjective } from "../../plan-execution-test-fixture.js";
 
 test(
@@ -42,13 +43,16 @@ test(
       const insideTxCalls: string[] = [];
       let inTx = false;
       let afterWorkerInsert: (() => void) | undefined;
+      let duringRecheck: (() => void) | undefined;
       const sideEffects: ReturnType<typeof createEventIngestionSideEffectApplication> = createEventIngestionSideEffectApplication({
         findingVerification,
         rulesForProject: (tx, pid) => core.rulesForProject(tx as never, pid),
         rolesForProject: (tx, pid) => core.rolesForProject(tx as never, pid),
         resolveAgentSnapshotForJob: async (tx, pid, type, findingIds, opts) => {
           (inTx ? insideTxCalls : outsideCalls).push(type);
-          return core.resolveAgentSnapshotForJob(tx as never, pid, type, findingIds, opts);
+          const snapshot = await core.resolveAgentSnapshotForJob(tx as never, pid, type, findingIds, opts);
+          if (inTx) duringRecheck?.();
+          return snapshot;
         },
         recordJobSharedAssets: async (tx, jid, assets, opts) => {
           await recordJobSharedAssets(tx as never, jid, assets, opts);
@@ -62,7 +66,7 @@ test(
         planExecution: { materializePlanTask: (tx, input) => sideEffects.materializePlanTask(tx, input) },
       });
 
-      let afterPreflight: (() => void) | undefined;
+      let afterPreflight: (() => void | Promise<void>) | undefined;
       let onConflict: (() => void) | undefined;
       const app = createEventIngestionApplication(
         sql,
@@ -82,7 +86,7 @@ test(
           conflictSleep: async () => { onConflict?.(); onConflict = undefined; },
           preflightPlan: async (db, jid, envelope) => {
             const plan = await sideEffects.preflightPlanSideEffects(db, jid, envelope.payload, { eventId: envelope.event_id });
-            if (plan) afterPreflight?.();
+            if (plan) await afterPreflight?.();
             return plan;
           },
         },
@@ -273,25 +277,80 @@ test(
           assert.equal((await sql`SELECT 1 FROM canvas_nodes WHERE canvas_id=${fx.canvas} AND node_type<>'root'`).length, 0);
         });
 
-        for (const bindModel of [true, false]) await t.test(bindModel ? "指定模型无合规账号" : "不得直接改选其他模型", async (t) => {
-          const fx = await setup(false, bindModel);
-          const key = randomUUID();
-          const before = await h.state(fx.canvas);
-          // 仅锁定当前画布行。等真实写事务在预检后等待该行，再触发进程内冷却。
+        const waitForWrite = (tx: TransactionSql, statement: RegExp) => t.waitFor(async () => {
+          await tx`SELECT pg_stat_clear_snapshot()`;
+          const locks = await tx`SELECT query FROM pg_stat_activity WHERE datname=current_database()
+            AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`;
+          assert.ok(locks.length);
+          assert.match(String(locks[0].query), statement);
+        }, { timeout: 5000 });
+        const submitAfterPreflight = async (fx: Awaited<ReturnType<typeof setup>>, key: ReturnType<typeof randomUUID>,
+          change: (tx: TransactionSql) => void | Promise<void>) => {
           const { pending } = await sql.begin(async tx => {
             await tx`SELECT id FROM canvases WHERE id=${fx.canvas} FOR SHARE`;
             const pending = Promise.resolve(h.invoke(fx.hub, "submit_plan", fx.payload, key));
-            await t.waitFor(async () => {
-              await tx`SELECT pg_stat_clear_snapshot()`;
-              const locks = await tx`SELECT query FROM pg_stat_activity WHERE datname=current_database()
-                AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`;
-              assert.ok(locks.length);
-              assert.match(String(locks[0].query), /FROM canvases WHERE id.*FOR NO KEY UPDATE/);
-            }, { timeout: 5000 });
-            coolDownModel(fx.first, model);
+            await waitForWrite(tx, /FROM canvases WHERE id.*FOR NO KEY UPDATE/);
+            await change(tx);
             return { pending };
           });
-          const rejected = await pending;
+          return pending;
+        };
+        for (const change of ["切换默认模型", "仅保留新备选模型", "启用同池账号", "恢复故障账号"] as const) await t.test(change, async () => {
+          const fx = await setup(change === "恢复故障账号");
+          const switchModel = change === "切换默认模型" || change === "仅保留新备选模型";
+          if (change === "恢复故障账号") {
+            await sql`UPDATE credentials SET health_status='error', health_error_category='network' WHERE id=${fx.peer}`;
+          }
+          const accepted = await submitAfterPreflight(fx, randomUUID(), async tx => {
+            coolDownModel(fx.first, model);
+            if (change === "恢复故障账号") {
+              await tx`UPDATE credentials SET health_status='ok', health_error_category=NULL WHERE id=${fx.peer}`;
+            } else {
+              const policy = change === "切换默认模型" ? { default_model_ref: "route/other" }
+                : change === "仅保留新备选模型" ? { fallback_model_refs: ["route/other"] }
+                : { default_model_ref: `route/${model}`, enabled_credential_ids: [fx.first, fx.peer] };
+              await tx`UPDATE projects SET config_json=(config_json - 'default_model_ref') || ${tx.json(policy)} WHERE id=${fx.project}`;
+            }
+          });
+          assert.equal(accepted.statusCode, 200, accepted.payload);
+          const children = await h.children(fx.hub);
+          assert.equal(children.length, 1);
+          const frozen = children[0].agent_snapshot_json;
+          assert.equal(frozen.credential_id, switchModel ? fx.first : fx.peer);
+          assert.equal(frozen.upstream_model, switchModel ? "other" : model);
+          assert.equal(frozen.pi_provider, "route");
+        });
+
+        await t.test("配置更新后不得使用已撤回授权的同池账号", async () => {
+          const fx = await setup(true);
+          const rejected = await submitAfterPreflight(fx, randomUUID(), async tx => {
+            await tx`UPDATE projects SET config_json=config_json || ${tx.json({ enabled_credential_ids: [fx.first] })} WHERE id=${fx.project}`;
+            coolDownModel(fx.first, model);
+          });
+          assert.equal(rejected.statusCode, 422, rejected.payload);
+          assert.equal(rejected.json().error_code, "invalid_model");
+          assert.equal((await h.children(fx.hub)).length, 0);
+        });
+
+        await t.test("配置变化后整批重算，期间旧模型冷却不影响新模型", async (t) => {
+          const fx = await setup(false);
+          afterPreflight = async () => {
+            await sql`UPDATE projects SET config_json=config_json || ${sql.json({ default_model_ref: "route/other" })} WHERE id=${fx.project}`;
+          };
+          duringRecheck = () => coolDownModel(fx.first, model);
+          t.after(() => { afterPreflight = duringRecheck = undefined; });
+          await app.ingestEvent(fx.hub, { v: 1, event_id: randomUUID(), type: "plan", payload: fx.payload });
+          assert.equal(outsideCalls.length, fx.payload.plan.tasks.length);
+          assert.equal(insideTxCalls.length, fx.payload.plan.tasks.length);
+          const [child] = await h.children(fx.hub);
+          assert.equal(child.agent_snapshot_json.upstream_model, "other");
+        });
+
+        for (const bindModel of [true, false]) await t.test(bindModel ? "指定模型无合规账号" : "不得直接改选其他模型", async () => {
+          const fx = await setup(false, bindModel);
+          const key = randomUUID();
+          const before = await h.state(fx.canvas);
+          const rejected = await submitAfterPreflight(fx, key, () => coolDownModel(fx.first, model));
           assert.equal(rejected.statusCode, 422, rejected.payload);
           assert.equal(rejected.json().error_code, "invalid_model");
           assert.equal(rejected.json().repair.category, "model_correctable");

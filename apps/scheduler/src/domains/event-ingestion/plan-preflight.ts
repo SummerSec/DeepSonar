@@ -199,7 +199,7 @@ function sameTaskIds(left: readonly string[], right: readonly string[]): boolean
  * lightweight aggregate SQL query plus in-memory comparisons against already
  * locked `canvas` and `owner` rows.
  */
-export async function isPreflightedPlanFresh(
+export async function planPreflightStatus(
   tx: EventIngestionTransaction,
   preflighted: PreflightedPlan,
   current: {
@@ -214,7 +214,7 @@ export async function isPreflightedPlanFresh(
     canvas: { target_json: unknown; change_revision: unknown; status: unknown };
     owner: { status: unknown; agent_snapshot_json: unknown };
   },
-): Promise<boolean> {
+): Promise<"fresh" | "cooled" | "stale"> {
   if (
     !current.eventId
     || preflighted.eventId !== current.eventId
@@ -227,7 +227,7 @@ export async function isPreflightedPlanFresh(
     || !sameTaskIds(preflighted.taskIds, current.taskIds)
     || preflighted.preparedByTaskId.size !== current.taskIds.length
   ) {
-    return false;
+    return "stale";
   }
   const { stamp } = preflighted;
   if (
@@ -237,16 +237,16 @@ export async function isPreflightedPlanFresh(
     || String(current.owner.status) !== stamp.ownerStatus
     || sha256CanonicalJson(current.owner.agent_snapshot_json) !== stamp.ownerSnapshotSha256
   ) {
-    return false;
+    return "stale";
   }
   const watermarks = await readConfigWatermarks(tx, current, current.canvas.target_json, preflighted.runtimeImageVersionIds);
   if (!watermarks || watermarks.config_watermark !== stamp.configWatermark
-    || watermarks.trusted_selected_count !== preflighted.runtimeImageVersionIds.length) return false;
+    || watermarks.trusted_selected_count !== preflighted.runtimeImageVersionIds.length) return "stale";
   // 网关冷却只在进程内生效。每次写事务重试都要在水印查询之后复查本批实际选中的模型。
   for (const { prepared } of preflighted.preparedByTaskId.values()) {
-    if (planModelCoolingDown(prepared.snapshot)) return false;
+    if (planModelCoolingDown(prepared.snapshot)) return "cooled";
   }
-  return true;
+  return "fresh";
 }
 
 export async function runPlanPreflight<TPrepared extends PreparedEntry>(
@@ -321,13 +321,14 @@ export async function resolvePreparedPlanTasks<TPrepared extends PreparedEntry>(
   },
 ): Promise<Map<string, TPrepared>> {
   const candidate = params.preflightedPlan;
+  let cooledTasks: ReadonlyMap<string, TPrepared> | undefined;
   if (candidate && params.canvas) {
     const [owner] = await tx<{ status: unknown; agent_snapshot_json: unknown }[]>`
       SELECT * FROM jobs
       WHERE id = ${params.planJobId} AND project_id = ${params.projectId} AND canvas_id = ${params.canvasId}
         AND type = 'hub_reason' AND agent_snapshot_json->>'role_kind' = 'hub'
       FOR SHARE`;
-    if (owner && await isPreflightedPlanFresh(tx, candidate, {
+    const status = owner ? await planPreflightStatus(tx, candidate, {
       eventId: params.eventId,
       jobId: params.jobId,
       canvasId: params.canvasId,
@@ -338,20 +339,23 @@ export async function resolvePreparedPlanTasks<TPrepared extends PreparedEntry>(
       taskIds: params.tasks.map((task) => task.id),
       canvas: params.canvas,
       owner,
-    })) {
+    }) : "stale";
+    if (status === "fresh") {
       const reused = new Map<string, TPrepared>();
       for (const [taskId, entry] of candidate.preparedByTaskId) {
         reused.set(taskId, { ...entry, owner });
       }
       return reused;
     }
+    // 版本失效时，旧模型和候选账号都不能约束本次准入。
+    if (status === "cooled") cooledTasks = candidate.preparedByTaskId;
   }
   const preparedByTaskId = new Map<string, TPrepared>();
   for (let i = 0; i < params.tasks.length; i += 1) {
     const taskId = params.tasks[i]!.id;
-    const prior = candidate?.preparedByTaskId.get(taskId)?.prepared.snapshot;
+    const prior = cooledTasks?.get(taskId)?.prepared.snapshot;
     const cooled = prior && planModelCoolingDown(prior);
-    const entry = await params.prepareTask(i, cooled ? snapshotUpstreamModel(prior) : undefined);
+    const entry = cooled ? await params.prepareTask(i, snapshotUpstreamModel(prior)) : await params.prepareTask(i);
     if (prior && (cooled || planModelCoolingDown(prior)) && !admittedPeer(prior, entry.prepared.snapshot)) {
       throw planModelUnavailable(`plan.tasks.${i}`);
     }
