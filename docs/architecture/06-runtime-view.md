@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -311,6 +311,8 @@ Pi 请求包装层保留有界、允许名单化的错误来源与阶段，区�
 每次查询、压缩或续写前，[恢复守卫](../../apps/scheduler/src/pi-runtime-recovery-guard.ts)复用既有完成状态（活动 Attempt、原 lease/deadline/预算、预留或已接受终态及未知效果），异步返回后再核本地终态；取消、人工等待或超时不新增恢复请求，最终仍经 Gateway/Control 重验。摘要观测不等于上下文缩小，start/end 或 reasoning-only 不证明压缩有效，无完整上下文身份/digest 保持 `unknown`；耗尽保留 `length`/预算/次数与具体原因，已接受完成按原协议结算，不覆盖真实进程失败。详见[预算与截断恢复专题](../PI_MODEL_BUDGET_RECOVERY.md)。
 
 #### Pi 大输出捕获（#765 / #990）
+
+#2107 在[创建 Job](../../apps/scheduler/src/job-runtime-freeze.ts)时冻结分片开关、片长和单帧上限，恢复和同一 Job 重跑不读取新环境。默认由[沙箱内的发送进程](../../packages/runtime-sandbox/src/pi-rpc-chunking.ts)包装固定 Pi CLI。宿主先核对片长、分组总量与期限，再按重组前的原始字节验证事件。分片不绕过重复尾帧核验或完成门，也不改变读取权限。
 
 RPC 按[帧与保存预算](../../packages/runtime-sandbox/src/pi-rpc-output.ts)有界扫描；受支持大事件先在 workspace 与 Attempt evidence 保存完整脱敏 JSON，再生成文本预览。控制字段保持完整，错误响应不得转为成功；恢复进程共享运行级保存预算，写盘、超额或损坏明确失败并记 `capture_complete=false`。元数据与 hash 范围见[CLI 契约](../AGENT_CLI_RUNTIME_ADAPTERS.md#pi-大输出与证据765)。
 

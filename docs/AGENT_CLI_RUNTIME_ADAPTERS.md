@@ -416,9 +416,9 @@ Pi 1.6.0 对 `assistant` / `user` / `toolResult` 都发顶层 `message_start`（
 
 ### Pi 大输出与证据（#765）
 
-Framer 按 LF 逐帧累计字节，惰性消费每帧；单次 SDK chunk 再大也只按 16Ki 字符/字节切片扫描。
-帧默认上限、硬上限和分片开关以 [Pi RPC 专题](PI_RPC_PAYLOAD_LIMITS.md#1-帧层上限与分片)及对应代码常量为准；parser 使用同一实例上限。
-缓冲只保留一帧，JSON 解析和保存时会有有界副本（硬上限不是进程 RSS 承诺）。SDK 已分配的输入 chunk 不计入 framer 缓冲。
+Job 创建时冻结 Pi 传输配置；启动和恢复都在沙箱内用[发送进程](../packages/runtime-sandbox/src/pi-rpc-chunking.ts)包装固定 CLI，显式关闭时直接启动 Pi。分片前后只传输原始事件字节，不改模型请求或工具结果。
+宿主按 LF 逐帧累计字节，惰性消费每帧。帧解析器与重组器分别限额，片长计入 base64 与包装开销。重组后重新校验 UTF-8、JSON 和事件白名单；嵌套分片、缺片和异常片均拒绝。具体配置见 [Pi RPC 专题](PI_RPC_PAYLOAD_LIMITS.md#1-帧层上限与分片)。
+单次 SDK chunk 再大也只按 16Ki 字符/字节切片扫描。SDK 输入、重组、JSON 解析和保存会占用额外内存，硬上限不是进程 RSS 承诺。
 不根据前缀、正则或嵌套 `type` 猜类型，不丢弃合法控制事件。
 超出单事件上限时，仅对[整帧核验一致的重复尾帧](PI_RPC_PAYLOAD_LIMITS.md#重复尾帧2198)省去 `agent_end.messages`，不重复归档。它不能代替 `agent_settled` 或完成回执。
 

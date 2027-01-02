@@ -187,8 +187,8 @@ C 片已由 Scheduler 从 Job 快照生成 `.pi/agent/settings.json` 的 `observ
 
 ### 6.1 现状事实（严格白名单）
 
-- 每行 stdout 必须是 JSON 对象，`type` 必须命中 `PI_RPC_EVENT_TYPES` 白名单，否则抛 `PI_RPC_UNEXPECTED_EVENT`（[runtime-adapters.ts:228-243](../packages/runtime-sandbox/src/runtime-adapters.ts)）。
-- 单帧上限默认 8 MiB，可由 `DEEPSONAR_PI_RPC_MAX_EVENT_BYTES` 在 1–64 MiB 调整（[runtime-adapters.ts:174-187](../packages/runtime-sandbox/src/runtime-adapters.ts)）。
+- 宿主仅在 Job 冻结配置开启分片时接收 `chunk`。普通事件和重组后的原始事件必须是 JSON 对象，`type` 必须命中 `PI_RPC_EVENT_TYPES`；未知事件报 `PI_RPC_UNEXPECTED_EVENT`（[解析器](../packages/runtime-sandbox/src/runtime-adapters.ts)）。
+- 单帧上限、分片字节数和重组总量见 [Pi RPC 分片与冻结契约](PI_RPC_PAYLOAD_LIMITS.md#1-帧层上限与分片)。
 - `error` 与 **`extension_error` 都会 `failRuntime("Pi runtime failed")`**（[runtime-adapters.ts:580-582](../packages/runtime-sandbox/src/runtime-adapters.ts)）→ **扩展内部错误 = 整个 Job 失败**。
 - `compaction_end` 且 `result === null` 也直接失败（[runtime-adapters.ts:532-533](../packages/runtime-sandbox/src/runtime-adapters.ts)）。
 - 白名单里没有观测内存相关事件类型；om 的 `om:status` / `om:view` 是 TUI 命令，`showWorkerNotifications` 默认 true。
