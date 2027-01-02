@@ -1,7 +1,7 @@
 # DeepSonar Management API 契约
 
 > 状态：当前集成分支 API 参考；字段与授权以运行时 schema 和宿主实现为准，未验收范围明确保留。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 
 > **权威机器可读 schema（运行时）**：调度器提供以下豁免鉴权端点，优先以此为准。
 > - `GET /openapi.json` — OpenAPI 3.0.3 完整 JSON
@@ -336,8 +336,8 @@ Scheduler 普通有限 tick 只追加一个 heldout subject 的实际当前 SQL 
 | POST | /platform/claims/pause | admin | `{reason: platform_upgrade\|maintenance, note?}`（strict，note ≤500）。持久化、跨副本生效、重启保持；只阻止新领取，不取消在途 Job。同原因幂等 `changed=false`；其他原因已暂停 409 `PLATFORM_CLAIMS_ALREADY_PAUSED`。审计 `platform.claims_pause` |
 | POST | /platform/claims/resume | admin | `{reason?}`：带 reason 时仅当前原因一致才解除，否则 409 `PLATFORM_CLAIMS_PAUSE_REASON_MISMATCH`；未暂停幂等。`pg_notify` 唤醒调度，审计 `platform.claims_resume` |
 | PATCH | /global-settings | agents:write | `rules.verification_escalation.policy_gap_promote_threshold` 仅允许全局配置，整数 1 至 1000，默认 5，当天同项目同类别达到阈值时停止新增人工任务。`{rules: {...}, finding_protocol?}` 合并；`finding_protocol` 只走顶层。claim 读 effective 并由 `pg_notify` 唤醒；库 `rules_json` 优先，并发默认以 [config](../../../apps/scheduler/src/config.ts)为准，Finding 协议版本/模式以运行时 OpenAPI 为准 |
-| GET | /projects/:id/settings | agents:read | 项目规则、Finding 协议、设备接入、CLI/Provider 白名单及显式默认值、effective 设置与 `active_jobs`；`credential_ids_configured` 区分未配置和显式空名单 |
-| PATCH | /projects/:id/settings | agents:write | 支持 `rules`、`finding_protocol`、`device_access_enabled` 与项目 Agent 授权字段，完整形状和配额边界见 [SettingsPatchBody](../../../apps/scheduler/src/settings-validation.ts)；省略字段保持原值，`rules.maxConcurrentJobs: null` 清除项目覆盖 |
+| GET | /projects/:id/settings | agents:read | 项目规则、知识下架覆盖 `knowledge_retirement`（无覆盖时为 `null`，仅含存量空值或异常项时为 `{}`）及 `effective_knowledge_retirement`（逐项返回 `value` 和 `source`）。仅存量损坏时附 `knowledge_retirement_issue.problems` 和 `repair`，不阻断其他设置读取。另返回 Finding 协议、设备接入、CLI/Provider 白名单及显式默认值、effective 设置与 `active_jobs`；`credential_ids_configured` 区分未配置和显式空名单 |
+| PATCH | /projects/:id/settings | agents:write | 支持 `rules`、`finding_protocol`、`device_access_enabled` 与项目 Agent 授权字段，完整形状和配额边界见 [SettingsPatchBody](../../../apps/scheduler/src/settings-validation.ts)；省略字段保持原值，`rules.maxConcurrentJobs: null` 清除项目覆盖；顶层 `knowledge_retirement` 可分别修改 `idle_days`、`negative_tasks`、`enabled_at`，显式传 `null` 清除单项或全部覆盖并继承全局。省略策略或传 `{}` 保留原状。非空策略更新须一次修正所有非法字段，并会移除所有未知键；非对象只能整项清空。不完整修正返回 `400`，见[下架设置](../../../docs/PROJECT_KNOWLEDGE.md#按版本评价与自动下架13212026-12-02)。宽限期仅限全局 |
 
 项目不再提供角色启用开关；角色由 Hub/Job 在平台角色及本项目自有角色中选择。CLI 的旧 `project-settings update --roles` 会在发送请求前报错，不应把服务端剥离未知 `roles` 字段后的响应当成设置成功。项目授权并未取消：`enabled_agent_clis`、`enabled_credential_ids` 收窄 CLI/Provider 候选；显式空凭据名单禁止所有账号，未配置则动态继承项目可访问账号。`default_agent_cli`、`default_credential_id`、`default_model_ref` 与 `fallback_model_refs` 是范围内的软缺省，不扩大白名单；无效或不可访问引用必须修复，不能自动换账号。
 

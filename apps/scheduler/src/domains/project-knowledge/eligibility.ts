@@ -90,8 +90,8 @@ export function mergeRetirementRules(
     && !Array.isArray(config.knowledge_retirement)
     ? config.knowledge_retirement as Record<string, unknown> : {};
   // #1321 评审 r6：全局 rules 用扁平带前缀的键（knowledge_retirement_idle_days 等），
-  // 项目侧允许写短名（idle_days / negative_tasks / grace_days / enabled_at），这里统一映射成前缀键，
-  // 否则项目覆盖会被解析器忽略（曾导致 40 天没用的条目在 30 天阈值下不下架）。
+  // 项目短名（idle_days / negative_tasks / enabled_at）统一映射成前缀键。
+  // 存量 null 仍遮蔽全局值，由解析器取系统默认；只有受管 PATCH 明确清空时才删除键。
   const PREFIX = "knowledge_retirement_";
   // 只允许这些键按项目覆盖（短名与全名共用同一允许列表，#1321 评审 r9）：
   // 宽限期始终全局，因此 grace_days 及 knowledge_retirement_grace_days 都不在列表里，

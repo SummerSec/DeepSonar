@@ -1,7 +1,7 @@
 # DeepSonar Design
 
 > 状态：**当前主线 as-built 执行摘要与演进边界**。实现、工程验收与独立质量分开记录。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 > **事实入口**：本文为架构执行摘要；详细规格与专题按 [架构归属表](docs/architecture/README.md) 定位，专题状态见 [`docs/README.md`](docs/README.md)，长期 AI-native 演进方案见 [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)。实现事实以代码、[`database/schema.sql`](database/schema.sql)、OpenAPI 和测试为准；规范违约记录为缺陷，不改写规范迎合 bug。
 >
 > **质量验收与历史范围边界**：常规开发按 [`AGENTS.md#豁免范围`](AGENTS.md#豁免范围)不要求生产部署与真实模型试验，但非模型质量验收原则上不豁免。2026-11-01/02 的独立标注、留出集、后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系暂缓决定仅限 **v0.6.3 / v0.6.4** 历史发布窗口，不作为后续 PR/发布的长期豁免。工程验收以最终 SHA 在 GitHub Actions 的全部适用检查实际全绿为准；质量效果如实保持 `unknown` / `not_evaluated`，强关系保持 `published=false`，**工程完成不等于质量通过**。
@@ -145,7 +145,7 @@ Project 1 ── * finding dedupe clusters
   - **显式沉淀与采集退役（#1197 / #1219）**：`submit_task_knowledge_suggestion` 对普通业务角色默认启用（可通过全局/项目 `platform_tools` 收紧关闭，`hub`/`system` 角色不可用），授权业务 Agent 在[任务收尾](docs/PROJECT_KNOWLEDGE.md#任务会话收尾1197)提交有证据的建议。Memory 直接入库；Skill 留在任务候选中，由有权限的操作员选送独立评测。业务 Job 不再自动登记来源，旧批量整理、领取与唤醒链已删除。`GET /projects/:id/knowledge/backfill` 只读历史记录，不判定资格、不触发整理。
   - **人类维护与卡片（#1256）**：持 `projects:write` 的操作员可直接新建、修订、下架与恢复符合条件的条目。版本记录真实作者和修订原因，不伪造 Job/Attempt。卡片接口投影版本摘要、反馈与资格，详见[维护入口](docs/PROJECT_KNOWLEDGE.md#人类维护入口12562026-11-26)与[卡片投影](docs/PROJECT_KNOWLEDGE.md#项目知识卡片投影12562026-11-24)。
   - **环境与用后必评（#1308 / #1321）**：按 Job 冻结的目标软件与版本检索。明确不适用的条目不返回；无法确认时标 `applicability: unknown`，不当作通用知识。`record_knowledge_feedback` 仅登记精确版本的反馈回执，不启动整理。卡片、版本列表与版本详情的接口区分阅读和有证据的显式采纳；统计不可用时不报零。
-  - **可恢复自动下架（#1321）**：Scheduler 按全局阈值处理闲置或有证据的已采纳负评。仅阅读或建议下架不触发负评门。下架停止新任务推荐，保留历史和审计；符合条件的条目可在宽限期恢复。详见[按版本评价与自动下架](docs/PROJECT_KNOWLEDGE.md#按版本评价与自动下架13212026-12-02)。
+  - **可恢复自动下架（#1321 / #2086）**：Scheduler 按项目生效阈值处理闲置或有证据的已采纳负评。项目未覆盖的字段继承全局设置，恢复宽限期始终全局统一。仅阅读或建议下架不触发负评门。下架停止新任务推荐，保留历史和审计；符合条件的条目可在宽限期恢复。详见[按版本评价与自动下架](docs/PROJECT_KNOWLEDGE.md#按版本评价与自动下架13212026-12-02)。
   - **条件建议与离线工具**：`suggest_project_skills` / `record_skill_choice` 对普通业务角色默认启用（全局或项目角色配置可显式设为 `false` 收紧，`verify` / `report` 系统角色不可用），提供当前项目 Skill 精确版本条件匹配与选择声明（[Skill 建议专题](docs/SKILL_SUGGESTIONS.md)）；离线能力证据审计见 [`agent-harness/capability-evidence/README.md`](agent-harness/capability-evidence/README.md)，离线适用 preflight 见 [`agent-harness/capability-applicability/README.md`](agent-harness/capability-applicability/README.md)，独立研究协议见 [`agent-harness/knowledge-live/STUDY.md`](agent-harness/knowledge-live/STUDY.md)。
 
     真实模型知识收益仍为 `unknown` / 未实测。详见 [PROJECT_KNOWLEDGE.md](docs/PROJECT_KNOWLEDGE.md)（含 [拒绝反馈切片](docs/PROJECT_KNOWLEDGE.md#knowledgeskill-拒绝反馈903-切片)）。

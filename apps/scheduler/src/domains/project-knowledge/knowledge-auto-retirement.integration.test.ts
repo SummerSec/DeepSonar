@@ -777,7 +777,7 @@ test("#1321 有界周期扫描推进分页游标，前 50 条不达标不饿死�
   }
 });
 
-test("#1321 项目可覆盖默认阈值；「需要修订」也算近期用过，不按闲置下架", {
+test("#1321 未配置项目覆盖时沿用全局阈值；已确认采用的「需要修订」算近期用过", {
   skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL",
 }, async () => {
   process.env.AGENT_MODE = "fake";
@@ -797,9 +797,6 @@ test("#1321 项目可覆盖默认阈值；「需要修订」也算近期用过�
         knowledge_retirement_enabled_at: new Date(Date.now() - 500 * DAY_MS).toISOString(),
       });
       await db`UPDATE global_settings SET rules_json=${db.json(rules as never)} WHERE id='global'`;
-      // 项目把 idle_days 覆盖成 30 天。
-      await db`UPDATE projects SET config_json = COALESCE(config_json,'{}'::jsonb)
-        || ${db.json({ knowledge_retirement: { idle_days: 30 } } as never)} WHERE id=${seed.projectId}`;
 
       const seedItem = async (key: string, title: string, versionDaysAgo: number) => {
         const itemId = randomUUID();
@@ -822,8 +819,8 @@ test("#1321 项目可覆盖默认阈值；「需要修订」也算近期用过�
             now() - (${daysAgo}::int * interval '1 day'))`;
       };
 
-      // A. 项目阈值 30 天覆盖全局 365 天：40 天没用的条目必须下架（全局阈值下不会）。
-      const a = await seedItem("override-threshold", "项目阈值覆盖", 40);
+      // A. 未配置项目覆盖，40 天未用仍然保留；受管设置覆盖见 knowledge-retirement-settings.integration.test.ts。
+      const a = await seedItem("global-threshold", "全局阈值对照", 40);
       await seedSuccessUsage(a.itemId, a.versionId, 40);
 
       // B. 400 天前成功用过，但昨天有一次「需要修订」反馈：算最近用过，不得按闲置下架。
@@ -863,13 +860,12 @@ test("#1321 项目可覆盖默认阈值；「需要修订」也算近期用过�
         SELECT id, status, retired_reason FROM project_knowledge_items
         WHERE id IN (${a.itemId},${b.itemId},${c.itemId},${d.itemId})`;
       const byId = new Map(rows.map(row => [String(row.id), row]));
-      assert.equal(byId.get(a.itemId)!.status, "retired", "项目覆盖 30 天后 40 天没用必须下架");
-      assert.equal(byId.get(a.itemId)!.retired_reason, AUTO_RETIRED_IDLE_REASON);
+      assert.equal(byId.get(a.itemId)!.status, "active", "全局阈值下 40 天未用仍然保留");
       assert.equal(byId.get(b.itemId)!.status, "active", "最近一次反馈是需要修订也不能按闲置下架");
       assert.equal(byId.get(d.itemId)!.status, "retired", "未确认采用的修订不算最近用过，仍按闲置下架");
       assert.equal(byId.get(d.itemId)!.retired_reason, AUTO_RETIRED_IDLE_REASON);
       assert.equal(byId.get(c.itemId)!.status, "retired", "没有近期反馈的对照必须按闲置下架");
-      assert.ok(sweep.retired_idle >= 3, "A、C、D 都应计入闲置下架");
+      assert.equal(sweep.retired_idle, 2, "只有 C、D 计入闲置下架");
     });
   } finally {
     setSharedAssetBlobStoreForTests(null);

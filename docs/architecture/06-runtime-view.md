@@ -365,7 +365,7 @@ PostgreSQL 生命周期夹具通过真实 `closeVerifyRound` 事务覆盖 0 下�
   - 所有 trial 及历史项目批次阶段在[创建期隔离](../../apps/scheduler/src/domains/project-knowledge/job-isolation.ts)中取 stage 工具与已准入权限交集、关闭出网、清除角色预加载 Skill/MCP/共享资产；trial 另清空普通知识与全局 Skill 目录，仅读当轮 `evaluation_plan[].task_inputs` 冻结共同材料与本 arm 内容，rubric 仅对 evaluator/reviewer 可见；
   - trial 发布共享资产 JSON 并以返回真实 `version.id` / `content_sha256` 构造 `emit_fact` Evidence 引用；target comparator `fail` 可作对照，candidate target 及全部安全组须 `pass`，`retire` 目标 arm 为 `without`，`unexecuted`、缺环境或未知效果一律不得激活。缺少有效证据时保持 `needs_eval` 或阻断，不能只凭文字结论晋升；
   - reviewer 审查通过才在事务中切 active 指针，失败或重启依持久 assignment/receipt 恢复，未知外部效果不自动重放，治理 hash 变化使旧 work 进入 `blocked`。详见[工作与结算](../PROJECT_KNOWLEDGE.md#工作与结算)。
-- **按版本评价与可恢复自动下架（#1219 / #1321）**：`record_knowledge_feedback` 仅持久化已接受 usage 反馈并返回 `{usage_ref, state: "recorded"}`（要求非空白 `reason`，可选 `adopted` 显式确认采用，缺评即未知，`outcome` 仅 `success` / `failure` / `inapplicable`），不创建 work、不阻塞主任务。正文或附件实质修改开启新一轮版本票池，仅改标题/关键词记录 `version_polish` 并沿用原队列。当活跃版本确认采用负评的独立根任务数达到全局阈值（同事务核验）或有界键集扫描命中闲置门槛时，内核自动置 `retired` 并落审计，立即停止向新任务推荐；宽限期内可恢复，历史版本、引用与共享字节保留且物理删除始终关闭。详见[按版本评价与自动下架](../PROJECT_KNOWLEDGE.md#按版本评价与自动下架13212026-12-02)。
+- **按版本评价与可恢复自动下架（#1219 / #1321）**：`record_knowledge_feedback` 仅持久化已接受 usage 反馈并返回 `{usage_ref, state: "recorded"}`（要求非空白 `reason`，可选 `adopted` 显式确认采用，缺评即未知，`outcome` 仅 `success` / `failure` / `inapplicable`），不创建 work、不阻塞主任务。正文或附件实质修改开启新一轮版本票池，仅改标题/关键词记录 `version_polish` 并沿用原队列。反馈事务和有界键集扫描均按条目所属项目读取阈值，未覆盖的字段继承全局设置。活跃版本确认采用后给出负评的独立根任务数达标，或扫描确认闲置到期时，内核自动置 `retired` 并落审计，立即停止向新任务推荐；宽限期内可恢复，历史版本、引用与共享字节保留且物理删除始终关闭。详见[按版本评价与自动下架](../PROJECT_KNOWLEDGE.md#按版本评价与自动下架13212026-12-02)。
 
 现有知识集成测试使用合成 Job/Attempt 与 Evidence 验证状态机与权限门，不等同于真实沙箱或模型收益证明。
 
