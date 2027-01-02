@@ -51,7 +51,8 @@ export async function recordJobStatusTransitionAudit(
     errorCode: null,
   } as const;
   const terminal = input.trigger === "finalize" || input.trigger === "reaper"
-    || (input.trigger === "dispatcher" && input.toStatus === "failed");
+    || (input.trigger === "dispatcher" && input.toStatus === "failed")
+    || (input.trigger === "reconcile" && input.toStatus === "orphan");
   if (!terminal) {
     await insertAuditLog(tx, entry);
     return;
@@ -61,11 +62,11 @@ export async function recordJobStatusTransitionAudit(
   });
 }
 
-/** 仅隔离已经有同事务持久记录的终态旁证，不隔离状态、撤权或其他强制审计。 */
+/** 仅隔离状态、撤权及验证门禁的审计副本。参与升级决策和额度计数的记录必须在外层事务写入。 */
 export async function insertTerminalAudit(
   tx: typeof sql & Partial<Pick<postgres.TransactionSql, "savepoint">>,
-  entry: InsertAuditLogEntry & { action: "job.status_transition" | "job_token.revoke" },
-  context: { jobId: string; trigger: JobStatusTransitionTrigger | "token_revoke"; attemptId?: string | null; from?: string; to?: string },
+  entry: InsertAuditLogEntry & { action: "job.status_transition" | "job_token.revoke" | "finding.verify_gate" },
+  context: { jobId: string; trigger: JobStatusTransitionTrigger | "token_revoke" | "verify_gate"; attemptId?: string | null; from?: string; to?: string },
 ): Promise<void> {
   if (!tx.savepoint) {
     await insertAuditLog(tx, entry);

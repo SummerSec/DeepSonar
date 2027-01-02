@@ -24,7 +24,8 @@ test("#2200 终态提交、审计隔离与沙箱清理", { skip: !databaseUrl },
   await migrate();
   const { createSqlJobLifecycleApplication } = await import("./domains/job-lifecycle/application.js");
   const { createAttempt, updateAttemptResource } = await import("./domains/job-attempt/index.js");
-  const { ingestEvent, resolveAgentSnapshotForJob } = await import("./core.js");
+  const { ingestEvent, recoverVerifyJobTerminal, resolveAgentSnapshotForJob } = await import("./core.js");
+  const { reconcileOnBoot } = await import("./reconcile.js");
   const { freezeAgentSnapshotNetworkPolicy } = await import("./domains/role-runtime-snapshot/index.js");
   const { freezeJobRuntimeConfiguration } = await import("./job-runtime-freeze.js");
   const { dispatchOnce, drainInFlight } = await import("./dispatcher.js");
@@ -52,20 +53,20 @@ test("#2200 终态提交、审计隔离与沙箱清理", { skip: !databaseUrl },
     });
     assert.equal(destroyed.filter(x => x === id).length, 1);
   }
-  async function insertJob(status: "running" | "pending" = "running") {
+  async function insertJob(status: "running" | "pending" = "running", type: "audit" | "verify_finding" | "review" = "audit") {
     const jobId = randomUUID(), canvasId = randomUUID();
     await sql`INSERT INTO canvases(id,project_id,title,target_json)
       VALUES(${canvasId},${projectId},'终态测试',${sql.json({ network_policy: { allow_egress: false } })})`;
-    const resolved = await freezeAgentSnapshotNetworkPolicy(sql, canvasId, await resolveAgentSnapshotForJob(sql, projectId, "audit"));
-    const { snapshotWithKnobs } = await freezeJobRuntimeConfiguration(sql, { projectId, type: "audit", timeoutSec: 3600 }, resolved);
+    const resolved = await freezeAgentSnapshotNetworkPolicy(sql, canvasId, await resolveAgentSnapshotForJob(sql, projectId, type));
+    const { snapshotWithKnobs } = await freezeJobRuntimeConfiguration(sql, { projectId, type, timeoutSec: 3600 }, resolved);
     await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json,timeout_sec)
-      VALUES(${jobId},${projectId},${canvasId},'audit',${status},${sql.json(snapshotWithKnobs as never)},3600)`;
+      VALUES(${jobId},${projectId},${canvasId},${type},${status},${sql.json(snapshotWithKnobs as never)},3600)`;
     await sql`INSERT INTO job_tokens(job_id,project_id,credential_id,token_prefix,token_hash,max_requests,expires_at,
         workload,expected_provider,expected_model,expected_route)
       SELECT ${jobId},${projectId},${credentialId},gen_random_uuid()::text,'invalid',1,now()+interval '1 hour',
         w,'fixture','fixture','v1/responses' FROM unnest(ARRAY['main','observational_memory']) w`;
     await sql`INSERT INTO job_capability_tokens(job_id,project_id,canvas_id,role_name,snapshot_sha256,token_prefix,token_hash,operation_ids,expires_at)
-      VALUES(${jobId},${projectId},${canvasId},'audit','invalid',${randomUUID()},'invalid',ARRAY['mark_job_done'],now()+interval '1 hour')`;
+      VALUES(${jobId},${projectId},${canvasId},${type === "verify_finding" ? "verify" : type},'invalid',${randomUUID()},'invalid',ARRAY['mark_job_done'],now()+interval '1 hour')`;
     if (status === "running") {
       await sql`UPDATE jobs SET sandbox_id=${jobId},started_at=now(),lease_expires_at=now()+interval '1 hour' WHERE id=${jobId}`;
       const attempt = await createAttempt(sql, jobId);
@@ -87,10 +88,10 @@ test("#2200 终态提交、审计隔离与沙箱清理", { skip: !databaseUrl },
   }
   async function check(id: string, status: string, audits: number, revocations = audits * 2) {
     const row = await state(id);
+    const terminal = status !== "running" && status !== "provisioning";
     assert.deepEqual([row.status, row.attempt, row.done, row.audits, row.snapshots],
-      [status, status === "running" ? "active" : status, Number(status === "succeeded"), audits, Number(status !== "running")],
+      [status, terminal ? status : "active", Number(status === "succeeded"), audits, Number(terminal)],
       JSON.stringify(row));
-    const terminal = status !== "running";
     const grants = await sql`SELECT m.workload, m.status, m.revoked_at, m.revoke_reason,
         c.revoked_at AS control_at, c.revoke_reason AS control_reason,
         (SELECT count(*)::int FROM audit_logs l WHERE l.action='job_token.revoke' AND l.resource_id=m.id::text
@@ -112,6 +113,161 @@ test("#2200 终态提交、审计隔离与沙箱清理", { skip: !databaseUrl },
   }
   await sql`CREATE FUNCTION reject_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
     RAISE EXCEPTION '受控审计写失败' USING ERRCODE=TG_ARGV[0]; END $$`;
+  async function withAuditFault(fault: "XX000" | "维护锁", work: () => Promise<void>) {
+    if (fault === "XX000") {
+      await sql`CREATE TRIGGER reject_writes BEFORE INSERT ON audit_logs FOR EACH ROW EXECUTE FUNCTION reject_audit('XX000')`;
+      try { await work(); } finally { await sql`DROP TRIGGER reject_writes ON audit_logs`; }
+      return;
+    }
+    let running: Promise<void> | undefined;
+    try {
+      await sql.begin(async blocker => {
+        await blocker`LOCK TABLE audit_logs IN SHARE MODE`;
+        running = work();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([running, new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("终态仍在等待审计表维护锁")), 2_000);
+          })]);
+        } finally { clearTimeout(timer); }
+      });
+    } finally {
+      // 失败也要先释放维护锁、等本次操作结束，不能把启动对账带进下一条用例。
+      if (running) await Promise.allSettled([running]);
+    }
+  }
+  for (const fault of ["XX000", "维护锁"] as const) {
+    await t.test(`启动对账在${fault}下将运行中和已绑定沙箱的准备任务一次性收为孤儿`, async ctx => {
+      const running = await insertJob(), provisioning = await insertJob();
+      await sql`UPDATE jobs SET status='provisioning',started_at=NULL WHERE id=${provisioning}`;
+      const removed: string[] = [];
+      ctx.mock.method(runner, "destroyResource", async ({ resourceId }: { resourceId: string }) => { removed.push(resourceId); });
+      await withAuditFault(fault, reconcileOnBoot);
+      await reconcileOnBoot();
+      for (const id of [running, provisioning]) {
+        await check(id, "orphan", 0);
+        assert.equal(removed.filter(value => value === id).length, 1);
+      }
+    });
+  }
+  await t.test("启动对账发生真实撤权或审计权限错误时两条孤儿路径均回滚", async () => {
+    const running = await insertJob(), provisioning = await insertJob();
+    await sql`UPDATE jobs SET status='provisioning',started_at=NULL WHERE id=${provisioning}`;
+    for (const [table, code] of [["job_capability_tokens", "XX000"], ["audit_logs", "42501"]] as const) {
+      const operation = table === "audit_logs" ? "INSERT" : "UPDATE";
+      await sql.unsafe(`CREATE TRIGGER reject_boot BEFORE ${operation} ON ${table} FOR EACH ROW EXECUTE FUNCTION reject_audit('${code}')`);
+      try {
+        await assert.rejects(lifecycle.reconcileProvisioning(), { code });
+        await assert.rejects(lifecycle.reconcileRunning(), { code });
+        await check(provisioning, "provisioning", 0);
+        await check(running, "running", 0);
+      } finally { await sql`DROP TRIGGER reject_boot ON ${sql(table)}`; }
+    }
+    await reconcileOnBoot();
+    for (const id of [running, provisioning]) await check(id, "orphan", 1);
+  });
+  await t.test("启动重排和人工取消的强制审计仍失败关闭", async () => {
+    const pending = await insertJob("pending"), running = await insertJob();
+    await sql`UPDATE jobs SET status='provisioning',claimed_at=now() WHERE id=${pending}`;
+    await createAttempt(sql, pending);
+    await withAuditFault("XX000", async () => {
+      await assert.rejects(lifecycle.reconcileProvisioning(), { code: "XX000" });
+      await assert.rejects(lifecycle.cancelJob(running, "受控取消"), { code: "XX000" });
+    });
+    const before = await state(pending);
+    assert.deepEqual([before.status, before.attempt, before.snapshots], ["provisioning", "active", 0]);
+    await check(running, "running", 0);
+    assert.equal((await lifecycle.reconcileProvisioning()).requeued.some(job => job.id === pending), true);
+    assert.ok(await lifecycle.cancelJob(running, "受控取消"));
+  });
+
+  async function verification(followup: boolean) {
+    const id = await insertJob("running", followup ? "review" : "verify_finding");
+    const origin = randomUUID(), finding = randomUUID();
+    await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
+      SELECT ${origin},project_id,canvas_id,'audit','succeeded','{}' FROM jobs WHERE id=${id}`;
+    await sql`INSERT INTO findings(id,project_id,job_id,fingerprint,title,severity,verify_status,raw_json)
+      VALUES(${finding},${projectId},${origin},${finding},'合成记录','high','pending','{}')`;
+    if (followup) {
+      await sql`UPDATE jobs SET payload_json=${sql.json({ verification_followup: { finding_id: finding, scheduler_owned: true } })} WHERE id=${id}`;
+    } else {
+      await sql`UPDATE jobs SET finding_id=${finding} WHERE id=${id}`;
+      await sql`INSERT INTO finding_verification_rounds(finding_id,attempt,verify_job_id,status)
+        VALUES(${finding},1,${id},'running')`;
+    }
+    const eventId = randomUUID(), attempt = (await state(id)).attempt_id;
+    const complete = (escalate = false) => ingestEvent(id, { v: 1, type: "done", event_id: eventId,
+      payload: { summary: "受控处理结束，等待补齐材料。", ...(followup ? {} : escalate
+        ? { verdict: "needs_human", category: "risk_acceptance", single_decision: "是否接受当前结果？" }
+        : { verdict: "rework", missing_evidence: ["review"] }) } }, attempt);
+    const rounds = () => sql`SELECT r.status, r.finished_at, r.requirements_json->>'eligibility' AS eligibility,
+        f.verify_status, (SELECT count(*)::int FROM audit_logs WHERE resource_id=f.id::text AND action='finding.verify_gate') AS audits
+      FROM finding_verification_rounds r JOIN findings f ON f.id=r.finding_id WHERE f.id=${finding}`;
+    return { id, finding, complete, rounds };
+  }
+  await t.test("升级决策读取审计受阻时，不把未知日计数当成零", async () => {
+    const { assessEscalation } = await import("./verify-escalation.js");
+    await sql.begin(async blocker => {
+      await blocker`LOCK TABLE audit_logs IN ACCESS EXCLUSIVE MODE`;
+      await assert.rejects(sql.begin(async tx => {
+        await tx`SET LOCAL lock_timeout='100ms'`;
+        await assessEscalation(tx, { projectId, findingId: randomUUID(), reason: "verify_needs_human", status: "needs_human" });
+      }), { code: "55P03" });
+    });
+  });
+  await t.test("验证门禁结构或连接异常必须回滚；升级日计数写入同样失败关闭", async () => {
+    const { id, complete, rounds, finding } = await verification(false);
+    for (const [action, code] of [["finding.verify_gate", "42P01"], ["finding.verify_gate", "08006"], ["finding.verification_escalation", "XX000"]]) {
+      await sql.unsafe(`CREATE TRIGGER reject_one_audit BEFORE INSERT ON audit_logs FOR EACH ROW
+        WHEN (NEW.action='${action}') EXECUTE FUNCTION reject_audit('${code}')`);
+      try {
+        await assert.rejects(complete(action === "finding.verification_escalation"), { code });
+        await check(id, "running", 0);
+        const [round] = await rounds();
+        assert.deepEqual([round.status, round.finished_at, round.audits], ["running", null, 0]);
+      } finally { await sql`DROP TRIGGER reject_one_audit ON audit_logs`; }
+    }
+    await complete(true);
+    await complete(true);
+    await check(id, "succeeded", 1);
+    const [round] = await rounds();
+    assert.equal(round.audits, 1);
+    assert.ok(round.finished_at);
+    const [{ n }] = await sql`SELECT count(*)::int AS n FROM audit_logs WHERE resource_id=${finding} AND action='finding.verification_escalation'`;
+    assert.equal(n, 1);
+  });
+  for (const fault of ["XX000", "维护锁"] as const) {
+    for (const route of ["验证完成", "补证完成", "超时恢复"] as const) {
+      await t.test(`${route}在${fault}下提交终态、撤权和轮次，不重复收口`, async ctx => {
+        const errors = ctx.mock.method(console, "error", () => {});
+        const { id, finding, complete, rounds } = await verification(route === "补证完成");
+        const recover = route === "超时恢复";
+        if (recover) await expire(id, true);
+        await withAuditFault(fault, async () => {
+          if (recover) assert.deepEqual((await tick()).failedSteps, []);
+          else await complete();
+        });
+        await check(id, recover ? "timeout" : "succeeded", 0);
+        const before = await rounds();
+        assert.equal(before.length, 1);
+        assert.equal(before[0].status, recover ? "failed" : route === "验证完成" ? "rework" : "pending");
+        assert.equal(before[0].verify_status, "pending");
+        assert.equal(before[0].audits, 0);
+        assert.ok(errors.mock.calls.some(({ arguments: [, fields] }) => fields?.action === "finding.verify_gate"
+          && fields.resourceId === finding && fields.jobId === id && fields.code === (fault === "XX000" ? fault : "55P03")));
+        if (route === "补证完成") assert.equal(before[0].eligibility, "waiting_evidence");
+        else assert.ok(before[0].finished_at);
+        if (recover) {
+          assert.equal((await state(id)).closeout, "completed");
+          await recoverVerifyJobTerminal(id, "timeout");
+          await tick();
+          assert.equal(destroyed.filter(x => x === id).length, 1);
+        } else await complete();
+        await check(id, recover ? "timeout" : "succeeded", 0);
+        assert.deepEqual([...await rounds()], [...before]);
+      });
+    }
+  }
   await sql`CREATE TRIGGER reject_all_audit BEFORE INSERT ON audit_logs FOR EACH ROW EXECUTE FUNCTION reject_audit('XX000')`;
   await t.test("提交完成事件不受状态审计异常影响，重复摄入不增加终态", async () => {
     const done = await insertJob();
@@ -178,21 +334,13 @@ test("#2200 终态提交、审计隔离与沙箱清理", { skip: !databaseUrl },
     const [done, failed, timeout, orphan] = await Promise.all(Array.from({ length: 4 }, () => insertJob()));
     await expire(timeout, true);
     await expire(orphan, false);
-    await sql.begin(async blocker => {
-      await blocker`LOCK TABLE audit_logs IN SHARE MODE`;
-      const work = Promise.all([
+    await withAuditFault("维护锁", async () => {
+      const [, , reaped] = await Promise.all([
         ingestEvent(done, { v: 1, type: "done", event_id: randomUUID(), payload: { summary: "维护期间已经完成本轮检查。" } }, (await state(done)).attempt_id),
         lifecycle.failExecution(failed, (await state(failed)).attempt_id, "锁测试", { reason: "exception" }),
         tick(),
       ]);
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const result = await Promise.race([work, new Promise<null>(resolve => {
-          timer = setTimeout(() => resolve(null), 2_000);
-        })]);
-        assert.ok(result, "审计写入仍在等待维护锁");
-        assert.deepEqual(result[2].failedSteps, []);
-      } finally { clearTimeout(timer); }
+      assert.deepEqual(reaped.failedSteps, []);
     });
     for (const [id, status, cleanups] of [[done, "succeeded", 0], [failed, "failed", 0], [timeout, "timeout", 1], [orphan, "orphan", 1]] as const) {
       await check(id, status, 0);
