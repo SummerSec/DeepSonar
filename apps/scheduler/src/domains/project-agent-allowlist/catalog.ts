@@ -1,5 +1,6 @@
 import type { SqlExecutor } from "../../db-types.js";
 import { needsCatalogRefresh, refreshModelCatalog } from "../credential/catalog-refresh.js";
+import { resolveCredentialModelRef } from "../provider-adapter/resolve-credential.js";
 import type { RoleRuntimeSnapshotTransaction } from "../role-runtime-snapshot/ports.js";
 import {
   parseProjectAgentAllowlist,
@@ -33,13 +34,17 @@ export async function listHubAgentCliCatalog(
   return toHubAgentCliCatalog(allowlist);
 }
 
+type ProviderCandidate = HubProviderCatalogEntry & {
+  resolveModelRef: (ref: string, cli?: string) => string;
+};
+
 export async function listHubProviderCatalog(
   db: SqlLike,
   projectId: string,
-): Promise<HubProviderCatalogEntry[]> {
+): Promise<ProviderCandidate[]> {
   const { allowlist } = await ensureProjectAgentAllowlist(db, projectId);
   const rows = await db`
-    SELECT id, name, provider, status, agent_cli, public_metadata_json, model_catalog_json,
+    SELECT id, name, provider, status, agent_cli, public_metadata_json, settings_config_json, model_catalog_json,
            model_catalog_fetched_at, health_status, project_id, kind
     FROM credentials
     WHERE kind = 'llm_provider'
@@ -52,17 +57,21 @@ export async function listHubProviderCatalog(
     status: string;
     agent_cli: string | null;
     public_metadata_json: unknown;
+    settings_config_json: unknown;
     model_catalog_json: unknown;
     model_catalog_fetched_at: unknown;
     health_status: string | null;
     project_id: string | null;
     kind: string;
   }>;
-  const entries: HubProviderCatalogEntry[] = [];
+  const entries: ProviderCandidate[] = [];
   for (const row of rows) {
     const entry = toHubProviderCatalogEntry(row, allowlist);
     if (!entry) continue;
-    entries.push(entry);
+    entries.push({ ...entry, resolveModelRef: (ref, cli) => {
+      if ((cli && cli !== "pi") || !entry.compatible_agent_clis.includes("pi")) return ref;
+      return resolveCredentialModelRef(row.settings_config_json, "pi", ref) ?? ref;
+    } });
     if (needsCatalogRefresh(row)) void refreshModelCatalog(row.id, projectId, "stale");
   }
   return entries;

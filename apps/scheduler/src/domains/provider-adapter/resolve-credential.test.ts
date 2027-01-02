@@ -4,6 +4,7 @@ import {
   ProviderCredentialResolveError,
   resolveProviderCredentialForJob,
 } from "./resolve-credential.js";
+import { coolDownModel } from "./model-catalog-health.js";
 import { selectCredentialSnapshotModel } from "../role-runtime-snapshot/credential-model.js";
 import { parseProjectAgentAllowlist } from "../project-agent-allowlist/policy.js";
 
@@ -67,6 +68,50 @@ test("#2199 过期发现结果不能为显式选模背书，也不能改写账�
   assert.throws(() => selectCredentialSnapshotModel(selection), { name: "ModelCatalogMismatchError" });
   assert.equal(selectCredentialSnapshotModel({ ...selection, modelRequirements: { allow_unverified: true } }), "group/retired");
   assert.equal(selectCredentialSnapshotModel({ credential, modelRef: "pinned" }), "pinned");
+  assert.equal(selectCredentialSnapshotModel({ credential, fallbackModelRefs: ["group/retired", "pinned"] }), "pinned");
+});
+
+test("#2199 候选与默认顺序跳过冷却项，不把真实斜杠模型误作路由", () => {
+  const credential = { ...baseRow("cooldown-pi", "openai"), settings_config_json: {
+    providers: { route: { models: [{ id: "retired" }, { id: "healthy" }, { id: "group/retired" }] } },
+  } };
+  coolDownModel(credential.id, "retired");
+  for (const fallbackModelRefs of [["retired", "healthy"], ["route/retired", "route/healthy"], []]) {
+    assert.equal(selectCredentialSnapshotModel({ credential, fallbackModelRefs }), fallbackModelRefs[1] ?? "healthy");
+  }
+  assert.equal(selectCredentialSnapshotModel({ credential, fallbackModelRefs: ["group/retired"] }), "group/retired");
+  const gateway = { ...credential, provider: "gateway", settings_config_json: {},
+    public_metadata_json: { model_selection_mode: "allowlist", enabled_models: ["group/retired", "healthy"] } };
+  assert.equal(selectCredentialSnapshotModel({ credential: gateway }), "group/retired");
+  coolDownModel(credential.id, "group/retired");
+  assert.equal(selectCredentialSnapshotModel({ credential: gateway }), "healthy");
+  coolDownModel(credential.id, "healthy");
+  assert.throws(() => selectCredentialSnapshotModel({ credential: gateway }), { name: "ModelCoolingDownError" });
+});
+
+test("#2199 显式 Pi 路由命中上游模型冷却时，不借候选模型或异构账号绕过绑定", async () => {
+  const source = { ...baseRow(CRED_A, "openai"), settings_config_json: {
+    providers: { route: { models: [{ id: "blocked" }, { id: "alternative" }] } },
+  } };
+  const other = { ...baseRow(CRED_B, "gateway"), settings_config_json: {}, model_catalog_json: ["route/blocked"] };
+  coolDownModel(CRED_A, "blocked");
+  assert.throws(() => selectCredentialSnapshotModel({ credential: source, modelRef: "route/blocked",
+    explicitModelRef: "route/blocked", fallbackModelRefs: ["alternative"] }), { name: "ModelCoolingDownError" });
+  for (const existingCredentialId of [CRED_A, undefined]) for (const allowPassthrough of [false, true]) {
+    await assert.rejects(resolveProviderCredentialForJob({ db: dbWith([source, other]), projectId: "project", agentCli: "pi",
+      allowlist: allowlist({ default_credential_id: CRED_A }), modelRef: "route/blocked", existingCredentialId, allowPassthrough,
+      selectModel: credential => selectCredentialSnapshotModel({ credential, modelRef: "route/blocked",
+        explicitModelRef: "route/blocked", fallbackModelRefs: ["alternative"], allowPassthrough }),
+    }), { code: "provider_credential_health_unavailable" });
+  }
+});
+
+test("#2199 默认账号所有候选冷却，不能绕过默认身份选异构账号", async () => {
+  const source = { ...baseRow(CRED_A), settings_config_json: { models: [{ id: "cold" }] } };
+  coolDownModel(source.id, "cold");
+  await assert.rejects(resolveProviderCredentialForJob({ db: dbWith([source, baseRow(CRED_B)]), projectId: "project", agentCli: "pi",
+    allowlist: allowlist({ default_credential_id: CRED_A }), selectModel: credential => selectCredentialSnapshotModel({ credential }),
+  }), { code: "provider_credential_health_unavailable" });
 });
 
 test("#2199 刷新后已绑定账号不再提供原模型，恢复不得转到另一个账号", async () => {

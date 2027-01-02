@@ -1578,8 +1578,8 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
       return { accepted: true, operation, agent_clis, pi_extensions };
     }
     if (operation === "list_available_providers") {
-      const providers = (await listHubProviderCatalog(sql as never, job.project_id as string)).map((entry) => {
-        const { credential_id: _credentialId, ...hubSafe } = entry;
+      const providers = (await listHubProviderCatalog(sql, job.project_id as string)).map((entry) => {
+        const { credential_id: _credentialId, resolveModelRef: _resolveModelRef, ...hubSafe } = entry;
         return hubSafe;
       });
       return { accepted: true, operation, providers };

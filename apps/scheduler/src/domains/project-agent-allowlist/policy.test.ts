@@ -189,6 +189,36 @@ test("#2199 目录在有效期边界降为 stale，连接成功不能续期", (t
   assert.equal(toHubProviderCatalogEntry({ ...row, health_status: "error", model_catalog_fetched_at: new Date(boundary) }, policy)?.models[0].health_status, "probe_failed");
 });
 
+test("#2199 目录容忍一分钟内的时钟领先，异常未来时间不得通过", (t) => {
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const policy = parseProjectAgentAllowlist({});
+  for (const [ahead, expected] of [[1, "verified"], [60_000, "verified"], [60_001, "stale"]] as const) {
+    const entry = toHubProviderCatalogEntry({ id: "clock", name: "时钟", provider: "gateway", status: "active",
+      health_status: "ok", model_catalog_json: ["test"], model_catalog_fetched_at: new Date(now + ahead) }, policy);
+    assert.equal(entry?.models[0].health_status, expected, String(ahead));
+  }
+});
+
+test("#2199 账号声明不随目录过期，仍服从启用子集、授权和连接健康", () => {
+  const row = { id: "configured", name: "合成账号", provider: "gateway", agent_cli: "pi", status: "active",
+    health_status: "ok", model_catalog_json: ["pinned", "discovered"], model_catalog_fetched_at: new Date(0) };
+  const policy = parseProjectAgentAllowlist({});
+  const enabled = { ...row, public_metadata_json: { model_selection_mode: "allowlist", enabled_models: ["pinned"] } };
+  const mixed = { ...row, public_metadata_json: { model_selection_mode: "all_discovered", default_model: "pinned" } };
+  const health = (account: typeof row, modelId: string) => toHubProviderCatalogEntry(account, policy)?.models
+    .find(model => model.model_id === modelId)?.health_status;
+  assert.equal(health(mixed, "pinned"), "verified");
+  assert.equal(health(mixed, "discovered"), "stale");
+  assert.deepEqual(toHubProviderCatalogEntry(enabled, policy)?.models.map(model => model.health_status), ["verified"]);
+  assert.equal(toHubProviderCatalogEntry(enabled, parseProjectAgentAllowlist({ enabled_credential_ids: [] })), null);
+  const native = { ...row, settings_config_json: { providers: { route: { models: [{ id: "pinned" }] } } } };
+  assert.equal(health(native, "pinned"), "verified");
+  for (const source of [enabled, mixed, native]) {
+    assert.equal(health({ ...source, health_status: "error" }, "pinned"), "probe_failed");
+  }
+});
+
 test("provider catalog keeps multi-CLI protocol capability without leaking onto credential pin", () => {
   assert.deepEqual(compatibleAgentClisForProvider("anthropic"), ["pi", "dsh"]);
   assert.ok(compatibleAgentClisForProvider("anthropic").includes("pi"));

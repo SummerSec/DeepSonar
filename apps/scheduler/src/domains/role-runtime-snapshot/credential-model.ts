@@ -5,7 +5,7 @@ import { resolveCredentialModelRef, type ResolvedProviderCredential } from "../p
 import { descriptorsWithClientBudgets, resolveModelTokenBudget } from "../provider-adapter/model-budget.js";
 import { resolveModelDescriptorCatalog, selectModelsForRequirements } from "../provider-adapter/descriptors.js";
 import { admitModelAgainstCatalog } from "../provider-adapter/model-catalog-admit.js";
-import { catalogHealth, modelCoolingDown } from "../provider-adapter/model-catalog-health.js";
+import { catalogHealth, modelCoolingDown, ModelCoolingDownError } from "../provider-adapter/model-catalog-health.js";
 import { resolveCredentialSelectableModels } from "../provider-adapter/unified-gateway.js";
 
 /** Structured fail-closed when model is outside eligible catalog SSOT (#632). */
@@ -71,13 +71,10 @@ export function selectCredentialSnapshotModel(input: {
     settingsConfig,
   };
   const configuredModelIds = resolveCredentialSelectableModels({ ...account, modelCatalog: credential.model_catalog_json });
-  const hasNativeSettings = settingsConfig && typeof settingsConfig === "object" && !Array.isArray(settingsConfig)
-    && Object.keys(settingsConfig as Record<string, unknown>).length > 0;
   const normalizeRef = (ref: string): string | null => {
     const trimmed = ref.trim();
-    if (!trimmed) return null;
     if (configuredModelIds.includes(trimmed)) return trimmed;
-    return hasNativeSettings ? resolveCredentialModelRef(settingsConfig, agentCli, trimmed) : trimmed;
+    return resolveCredentialModelRef(settingsConfig, agentCli, trimmed);
   };
   const resolvedSelection = selectedModel ? normalizeRef(selectedModel) : null;
   const budgetInputs: { roleContextWindowTokens: unknown; contextSource: "job" | "role_config" } = {
@@ -130,14 +127,14 @@ export function selectCredentialSnapshotModel(input: {
   } as never;
   // 账号显式配置独立于发现缓存。只有依赖发现结果的模型才受其新鲜度限制。
   const health = catalogHealth(credential.health_status, credential.model_catalog_fetched_at);
-  if (health !== "verified" && (requestedModelRef || requirements)) {
+  if (health !== "verified") {
     const declared = new Set(resolveCredentialSelectableModels(account));
     for (const model of catalog) {
       if (!declared.has(model.model_id)) model.health_status = health;
     }
   }
-  const eligible = selectModelsForRequirements(catalog, normalizedRequirements)
-    .filter(model => !modelCoolingDown(credential.id, model.model_id));
+  const available = catalog.filter(model => !modelCoolingDown(credential.id, model.model_id));
+  const eligible = selectModelsForRequirements(available, normalizedRequirements);
   const eligibleIds = new Set(eligible.map((row) => row.model_id));
   const isEligibleModelRef = (ref: string) => {
     const id = normalizeRef(ref);
@@ -147,26 +144,34 @@ export function selectCredentialSnapshotModel(input: {
       credentialProvider: String(credential.provider), catalogJson: credential.model_catalog_json, ...budgetInputs });
     return selectModelsForRequirements(descriptorsWithClientBudgets({ descriptors: [descriptor], budgetForModel: () => budget }), normalizedRequirements).length > 0;
   };
-  const fallbackModelRef = () => (input.fallbackModelRefs ?? []).find(isEligibleModelRef);
+  const fallbackModelRef = () => (input.fallbackModelRefs ?? []).find(ref => {
+    const id = normalizeRef(ref);
+    return id && !modelCoolingDown(credential.id, id) && isEligibleModelRef(ref);
+  });
+  const firstAvailable = configuredModelIds.find(id => !modelCoolingDown(credential.id, id));
   if (!selectedModel) selectedModel = fallbackModelRef() ?? null;
   if (!selectedModel && requirements && eligible.length > 0) selectedModel = eligible[0]!.model_id;
   // Prefer first account-configured model when RoleConfig/project default is empty (#679).
-  if (!selectedModel && configuredModelIds.length > 0) selectedModel = configuredModelIds[0]!;
+  if (!selectedModel && configuredModelIds.length > 0) {
+    if (!firstAvailable) throw new ModelCoolingDownError(configuredModelIds[0]!);
+    selectedModel = firstAvailable;
+  }
   if (selectedModel && catalog.length > 0 && !allowPassthrough && !isEligibleModelRef(selectedModel)) {
     if (requestedModelRef) {
       throwModelCapabilityMismatch(selectedModel, [...eligibleIds]);
     }
     const fallback = fallbackModelRef();
     if (fallback) selectedModel = fallback;
-    else if (configuredModelIds.includes(selectedModel)) {
-      // selectedModel is an account-configured id; capability filter may have excluded it —
-      // keep it when no fallback exists (admit gate below still validates catalog membership).
-    } else if (configuredModelIds.length > 0 && !requestedModelRef) {
-      selectedModel = configuredModelIds[0]!;
+    // 只在引用未配置时采用账号缺省。原生路由的能力不满足时，不能静默改成其他模型。
+    else if (firstAvailable && (!resolvedSelection || !configuredModelIds.includes(resolvedSelection))) {
+      selectedModel = firstAvailable;
     }
   }
   if (requirements && selectedModel && !allowPassthrough && !isEligibleModelRef(selectedModel)) {
     throwModelCapabilityMismatch(selectedModel, [...eligibleIds]);
+  }
+  if (selectedModel && modelCoolingDown(credential.id, normalizeRef(selectedModel) ?? selectedModel)) {
+    throw new ModelCoolingDownError(selectedModel);
   }
   return selectedModel;
 }

@@ -774,15 +774,16 @@ export function createEventIngestionSideEffectApplication(
           allow_unverified: requirements.allow_unverified === true,
         };
         const eligible = new Set<string>();
-        let passthrough = false;
+        let accepted = false;
         for (const provider of providerEntries) {
           if (intentCli && !provider.compatible_agent_clis.some(cli => cli === intentCli)) continue;
-          if (provider.passthrough_allowed && (!intent.model_ref || !modelCoolingDown(provider.credential_id, intent.model_ref))) {
-            passthrough = true;
-          }
-          for (const model of selectModelsForRequirements(provider.models, normalizedRequirements)) eligible.add(model.model_id);
+          const requested = intent.model_ref && provider.resolveModelRef(intent.model_ref, intentCli ?? undefined);
+          const matches = selectModelsForRequirements(provider.models, normalizedRequirements);
+          for (const model of matches) eligible.add(model.model_id);
+          if (requested && modelCoolingDown(provider.credential_id, requested)) continue;
+          if (provider.passthrough_allowed || matches.some(model => !requested || model.model_id === requested)) accepted = true;
         }
-        if (!passthrough && !(intent.model_ref ? eligible.has(intent.model_ref) : eligible.size)) {
+        if (!accepted) {
           throw invalidModel(`intents.${index}.model_ref`, [...eligible]);
         }
       }

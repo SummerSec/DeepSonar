@@ -66,7 +66,7 @@ export function freezeProviderModelSnapshot(input: {
         catalogJson: [upstream],
         catalogRevision: revision,
         compatibleAgentClis: input.compatibleAgentClis,
-        healthStatus: passthrough ? "passthrough_allowed" : "unsupported",
+        healthStatus: passthrough ? "passthrough_allowed" : input.healthStatus ?? "unsupported",
         contextWindow: input.modelBudget?.context_window_tokens.effective ?? input.contextWindow ?? null,
       })[0] ?? null,
     );

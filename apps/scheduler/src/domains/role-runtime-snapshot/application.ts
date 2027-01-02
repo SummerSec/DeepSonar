@@ -12,6 +12,7 @@ import {
   type FrozenCliCapabilityPack,
   type FrozenMaterializationPack,
   type FrozenProviderModelSnapshot,
+  type ModelCatalogHealthStatus,
   type PlatformToolConfig,
   type ReasoningValue,
 } from "@deepsonar/shared-types";
@@ -505,6 +506,7 @@ async function resolveAgentSnapshotForJobUnchecked(
   });
   const snapshotSettingsConfig = providerSnapshot.settings_config_json;
   const contextWindowTokens = providerSnapshot.context_window_tokens;
+  let modelHealth: ModelCatalogHealthStatus = "unsupported";
   if (llm) {
     // #697: RoleConfig column ignored; env OR admin project allowlist only.
     const allowPassthrough = config.allowModelCatalogPassthrough
@@ -517,16 +519,20 @@ async function resolveAgentSnapshotForJobUnchecked(
       agentCli,
       settingsConfig: rawSettingsConfig,
     });
-    const selectableModels = resolveCredentialSelectableModels({
+    const account = {
       provider: String(llm.provider ?? ""),
       agentCli: typeof llm.agent_cli === "string" ? llm.agent_cli : null,
       effectiveAgentCli: isCurrentAgentCli(agentCli) ? agentCli : null,
       publicMetadata: llm.public_metadata_json,
       settingsConfig: rawSettingsConfig,
-      modelCatalog: llm.model_catalog_json,
-    });
+    };
+    const resolvedModel = snapshotUpstreamModel(providerSnapshot) ?? providerSnapshot.model;
+    const selectableModels = resolveCredentialSelectableModels({ ...account, modelCatalog: llm.model_catalog_json });
+    if (resolvedModel && selectableModels.includes(resolvedModel)) {
+      modelHealth = catalogHealth(llm.health_status, llm.model_catalog_fetched_at, resolveCredentialSelectableModels(account).includes(resolvedModel));
+    }
     assertResolvedModelInCredentialCatalog({
-      resolvedModel: snapshotUpstreamModel(providerSnapshot) ?? providerSnapshot.model,
+      resolvedModel,
       catalogJson: selectableModels,
       allowPassthrough,
       modelSource,
@@ -706,7 +712,7 @@ async function resolveAgentSnapshotForJobUnchecked(
       upstreamModelId: snapshotUpstreamModel(providerSnapshot) ?? providerSnapshot.upstream_model,
       catalogJson: llm.model_catalog_json,
       catalogRevision: `credential:${String(llm.id)}`,
-      healthStatus: catalogHealth(llm.health_status, llm.model_catalog_fetched_at),
+      healthStatus: modelHealth,
       contextWindow: providerSnapshot.context_window_tokens,
       modelBudget: providerSnapshot.model_budget,
       compatibleAgentClis: agentCli === "pi" || agentCli === "dsh"

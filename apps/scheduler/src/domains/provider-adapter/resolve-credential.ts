@@ -10,8 +10,8 @@ import type { ProjectAgentAllowlist } from "../project-agent-allowlist/policy.js
 import { readCredentialCapacities, type CredentialCapacity } from "./credential-capacity.js";
 import type { RoleRuntimeSnapshotTransaction } from "../role-runtime-snapshot/ports.js";
 import { bareUpstreamModelId, ModelCatalogMismatchError } from "../../provider-effective-model.js";
-import { modelCoolingDown } from "./model-catalog-health.js";
-import { resolveCredentialSelectableModels } from "./unified-gateway.js";
+import { modelCoolingDown, ModelCoolingDownError } from "./model-catalog-health.js";
+import { hasNativeDialectForCli, resolveCredentialSelectableModels } from "./unified-gateway.js";
 
 export type ResolveProviderCredentialInput = {
   db: RoleRuntimeSnapshotTransaction;
@@ -118,6 +118,8 @@ export function resolveCredentialModelRef(
   modelRef: string,
 ): string | null {
   if (agentCli === "pi") {
+    // 非原生账号的斜杠是上游模型名的一部分，不是 Pi 路由。
+    if (!hasNativeDialectForCli("pi", settings)) return modelRef.trim() || null;
     try {
       return resolvePiCliModelSelection({ model: modelRef, settingsConfig: settings }).cliModel;
     } catch {
@@ -392,6 +394,7 @@ export async function resolveProviderCredentialForJob(
     observed: { unavailable_count: beforeHealth.filter(credentialHealthUnavailable).length }, next_action: "check_provider_health_and_retry",
     category: "transient_retryable",
   });
+  const cooling = new Set<string>();
   const selectedModels = new Map<string, string | null>();
   const modelErrors = new Map<string, ModelCatalogMismatchError>();
   if (input.selectModel) {
@@ -402,13 +405,19 @@ export async function resolveProviderCredentialForJob(
       for (const cli of candidateClis) {
         try {
           selectedModels.set(row.id, input.selectModel({ ...row, resolved_agent_cli: cli }));
-          chosenCliByRow.set(row.id, cli);
-          matched = true;
-          break;
         } catch (error) {
-          if (!(error instanceof ModelCatalogMismatchError)) throw error;
-          if (!firstError) firstError = error;
+          if (error instanceof ModelCatalogMismatchError) {
+            firstError ??= error;
+            continue;
+          }
+          if (!(error instanceof ModelCoolingDownError)) throw error;
+          // 保留被拒的身份参与同模型池判断，不能提前丢掉它而误选异构账号。
+          cooling.add(row.id);
+          selectedModels.set(row.id, error.modelRef);
         }
+        chosenCliByRow.set(row.id, cli);
+        matched = true;
+        break;
       }
       if (!matched && firstError) modelErrors.set(row.id, firstError);
     }
@@ -432,8 +441,7 @@ export async function resolveProviderCredentialForJob(
     const selectedModel = input.selectModel ? selectedModels.get(row.id) : modelNeed;
     const requested = resolveRequestedModel({ roleModel: selectedModel, agentCli: effectiveCli,
       settingsConfig: row.settings_config_json, includeCliDefault: true });
-    const cliModel = requested && effectiveCli === "pi" && Object.keys((row.settings_config_json ?? {}) as Record<string, unknown>).length > 0
-      ? resolveCredentialModelRef(row.settings_config_json, effectiveCli, requested) : requested;
+    const cliModel = requested && resolveCredentialModelRef(row.settings_config_json, effectiveCli, requested);
     return [row.id, cliModel ? bareUpstreamModelId(resolveEffectiveModel({
       roleModel: cliModel, agentCli: effectiveCli, settingsConfig: row.settings_config_json,
     })) : null];
@@ -474,10 +482,10 @@ export async function resolveProviderCredentialForJob(
   if (existing) selectable = [existing];
   else if (!homogeneous && preferred) selectable = [preferred];
   // 先限定冻结身份和同模型授权池，再排除冷却项。不得借冷却切换模型或越过强绑定。
-  const cooling = new Set(selectable.filter(row => {
+  for (const row of selectable) {
     const model = models.get(row.id);
-    return model && modelCoolingDown(row.id, model);
-  }).map(row => row.id));
+    if (model && modelCoolingDown(row.id, model)) cooling.add(row.id);
+  }
   selectable = selectable.filter(row => !cooling.has(row.id));
   if (!selectable.length) throwResolve("provider_credential_health_unavailable", {
     message: "上游已明确拒绝该模型。请重新查询可用模型后再提交，或等待冷却结束。",
