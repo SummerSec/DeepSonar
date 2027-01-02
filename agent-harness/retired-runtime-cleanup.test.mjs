@@ -35,6 +35,17 @@ test("retirement instructions use actual table contracts and exact keys", () => 
   assert.match(cleanup, /\bCOMMIT\s*;/i);
 });
 
+test("deploy build scripts do not reference retired ClickHouse images or Dockerfiles", () => {
+  for (const relPath of ["deploy/prepare-runtime-images.ps1", "deploy/prepare-runtime-images.sh"]) {
+    const content = readFileSync(new URL(relPath, root), "utf8");
+    for (const key of retired) {
+      assert.ok(!content.includes(key), `${relPath} must not reference retired image ${key}`);
+    }
+    assert.doesNotMatch(content, /deepsonar-clickhouse-\*/, `${relPath} must not match retired deepsonar-clickhouse-* prefix`);
+    assert.doesNotMatch(content, /Dockerfile\.agent-clickhouse-/i, `${relPath} must not reference deleted ClickHouse Dockerfiles`);
+  }
+});
+
 const databaseUrl = process.env.TEST_DATABASE_URL?.trim();
 test("documented SQL preserves mixed batches and history, rejects references, and is idempotent", {
   skip: databaseUrl ? false : "TEST_DATABASE_URL is not set; refusing the default database",
