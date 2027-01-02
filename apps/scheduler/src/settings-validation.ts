@@ -148,8 +148,13 @@ const BaseRules = z.record(z.string(), z.unknown()).superRefine((rules, ctx) => 
       ctx.addIssue({ code: "custom", path: ["maxConcurrentByAgentCli"], message: "Agent CLI 并发必须是对象" });
     } else {
       for (const [cli, value] of Object.entries(cliRules as Record<string, unknown>)) {
-        if (!CLI_CONCURRENCY_KEYS.has(cli) || typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 1000) {
-          ctx.addIssue({ code: "custom", path: ["maxConcurrentByAgentCli", cli], message: `${cli} 必须是 0-1000 的整数` });
+        const knownCli = CLI_CONCURRENCY_KEYS.has(cli);
+        if (!knownCli || typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 1000) {
+          ctx.addIssue({
+            code: "custom",
+            path: knownCli ? ["maxConcurrentByAgentCli", cli] : ["maxConcurrentByAgentCli"],
+            message: knownCli ? `${cli} 必须是 0-1000 的整数` : "未知的 Agent CLI",
+          });
         }
       }
     }

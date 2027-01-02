@@ -410,7 +410,10 @@ if (!testDatabaseUrl) {
       // acknowledge-builtin 绑定 expected_builtin_sha256 / expected_version；不匹配时 409 拒绝
       const ackMissingBody = await inject("POST", `/role-configs/${builtinGlobalConfigId}/acknowledge-builtin`, {}, adminHeaders);
       assert.equal(ackMissingBody.statusCode, 400, ackMissingBody.payload);
-      assert.equal(JSON.parse(ackMissingBody.payload).error_code, "EXPECTED_BUILTIN_SHA256_REQUIRED");
+      assert.deepEqual(JSON.parse(ackMissingBody.payload), {
+        error: "请先读取最新角色配置，再传入 expected_builtin_sha256 确认基线。",
+        error_code: "EXPECTED_BUILTIN_SHA256_REQUIRED",
+      });
 
       const ackWrongSha = await inject("POST", `/role-configs/${builtinGlobalConfigId}/acknowledge-builtin`, {
         expected_builtin_sha256: "0".repeat(64),
@@ -452,7 +455,10 @@ if (!testDatabaseUrl) {
       // reset-instructions 必须绑定 expected_version；过时版本 409 拒绝且保留最新保存的用户正文
       const resetMissingBody = await inject("POST", `/role-configs/${builtinGlobalConfigId}/reset-instructions`, {}, adminHeaders);
       assert.equal(resetMissingBody.statusCode, 400, resetMissingBody.payload);
-      assert.equal(JSON.parse(resetMissingBody.payload).error_code, "EXPECTED_VERSION_REQUIRED");
+      assert.deepEqual(JSON.parse(resetMissingBody.payload), {
+        error: "请先读取最新角色配置，再传入 expected_version 重置提示词。",
+        error_code: "EXPECTED_VERSION_REQUIRED",
+      });
 
       const resetStaleVersion = await inject("POST", `/role-configs/${builtinGlobalConfigId}/reset-instructions`, {
         expected_version: ackView.version,

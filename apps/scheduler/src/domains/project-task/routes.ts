@@ -23,6 +23,7 @@ import {
   resolveAgentSnapshotForJob,
 } from "../../core.js";
 import { sql } from "../../db.js";
+import { sendValidationError } from "../../http-validation-error.js";
 import { asSqlExecutor, type SqlExecutor } from "../../db-types.js";
 import { ControlInputError } from "../../control-input.js";
 import { runner, workspaceSnapshotVolumeManager } from "../../runtime.js";
@@ -834,18 +835,9 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
    */
   app.patch("/tasks/:canvasId", async (req, reply) => {
     const { canvasId } = req.params as { canvasId: string };
-    let body;
-    try {
-      body = PatchTaskIntentBody.parse(req.body);
-    } catch (error) {
-      if (error instanceof z.ZodError) {
-        return reply.code(400).send({
-          error: error.issues[0]?.message ?? "invalid body",
-          error_code: "INVALID_TASK_INTENT",
-        });
-      }
-      throw error;
-    }
+    const parsed = PatchTaskIntentBody.safeParse(req.body);
+    if (!parsed.success) return sendValidationError(reply, parsed.error, "INVALID_TASK_INTENT");
+    const body = parsed.data;
     let result;
     try {
       result = await sql.begin(async (tx) => {

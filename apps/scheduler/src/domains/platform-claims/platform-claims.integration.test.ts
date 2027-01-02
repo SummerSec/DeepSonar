@@ -148,7 +148,7 @@ if (!testDatabaseUrl) {
       for (const payload of [{}, { reason: "nope" }, { reason: "maintenance", extra: true }, { reason: "maintenance", note: "" }]) {
         const invalid = await pause(payload);
         assert.equal(invalid.statusCode, 400, JSON.stringify(payload));
-        assert.equal(invalid.json().error_code, "PLATFORM_CLAIMS_INVALID_BODY");
+        assert.equal(invalid.json().error_code, "invalid_payload");
       }
 
       // Ordinary global rules writes must not clear the pause.

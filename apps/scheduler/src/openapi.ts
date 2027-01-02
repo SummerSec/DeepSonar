@@ -17,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ALL_SCOPES } from "./auth.js";
 import { config } from "./config.js";
+import { INVALID_PAYLOAD, MAX_ISSUE_PATH_LENGTH } from "./http-validation-error.js";
 import { FINDING_DISPOSITIONS } from "./finding-disposition.js";
 import { PLATFORM_EXPORT_MODULES, PlatformExportPreset } from "./transfer/export-request.js";
 import { RUNTIME_IMAGE_REGISTRY_CHANNELS } from "./runtime-image-registry-contract.js";
@@ -88,6 +89,25 @@ const ErrorSchema = {
     error_code: { type: "string", description: "稳定机器可读错误代码（若该错误提供）" },
   },
   required: ["error"],
+};
+
+const InvalidPayloadResponse = {
+  description: "请求格式无效，只返回出错字段的路径和校验码。",
+  content: { "application/json": { schema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["error", "error_code", "issues"],
+    properties: {
+      error: { type: "string", enum: ["invalid request"] },
+      error_code: { type: "string", enum: [INVALID_PAYLOAD] },
+      issues: { type: "array", items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["path", "code"],
+        properties: { path: { type: "string", maxLength: MAX_ISSUE_PATH_LENGTH }, code: { type: "string" } },
+      } },
+    },
+  } } },
 };
 
 const SnapshotConflictProperties = {
@@ -656,9 +676,8 @@ const RuntimeRegistryChannelErrorSchema = {
     error: { type: "string", minLength: 1 },
     error_code: {
       type: "string",
-      enum: ["RUNTIME_REGISTRY_CHANNEL_INVALID", "RUNTIME_REGISTRY_CHANNEL_UPDATE_FAILED", "PROJECT_SCOPE_FORBIDDEN"],
+      enum: ["RUNTIME_REGISTRY_CHANNEL_UPDATE_FAILED", "PROJECT_SCOPE_FORBIDDEN"],
     },
-    details: { type: "array", items: { type: "object", additionalProperties: true } },
   },
 };
 
@@ -3184,6 +3203,7 @@ const OPS: Op[] = [
     },
     responses: {
       "200": PlatformClaimsStatusSchema,
+      "400": InvalidPayloadResponse,
       "409": { description: "已因其他原因暂停", content: { "application/json": { schema: ErrorSchema } } },
     },
   },
@@ -3203,6 +3223,7 @@ const OPS: Op[] = [
     },
     responses: {
       "200": PlatformClaimsStatusSchema,
+      "400": InvalidPayloadResponse,
       "409": { description: "暂停原因不一致，未解除", content: { "application/json": { schema: ErrorSchema } } },
     },
   },
@@ -3367,7 +3388,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/role-configs/{id}/acknowledge-builtin",
     summary: "确认已知悉内置角色提示词基线更新（不改写用户自定义层）",
-    description: "{id} 是 role_configs.id UUID。仅内置角色支持；非内置角色返回 400 BUILTIN_BASELINE_NOT_FOUND。须传入 expected_builtin_sha256（可选 expected_version）绑定界面所见基线；基线或版本不一致返回 409（BUILTIN_BASELINE_CHANGED / ROLE_CONFIG_VERSION_CONFLICT），不覆盖最新记录。",
+    description: "{id} 是 role_configs.id UUID。仅内置角色支持；非内置角色返回 400 BUILTIN_BASELINE_NOT_FOUND。须传入 expected_builtin_sha256（可选 expected_version）绑定界面所见基线。缺少摘要返回 400 EXPECTED_BUILTIN_SHA256_REQUIRED，格式错误返回 400 invalid_payload。基线或版本不一致返回 409（BUILTIN_BASELINE_CHANGED / ROLE_CONFIG_VERSION_CONFLICT），不覆盖最新记录。",
     scope: "agents:write",
     tags: ["RoleConfig"],
     body: {
@@ -3384,7 +3405,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/role-configs/{id}/reset-instructions",
     summary: "重置内置角色提示词层为默认（append + NULL）",
-    description: "{id} 是 role_configs.id UUID。仅内置角色支持；非内置角色返回 400 BUILTIN_BASELINE_NOT_FOUND。须传入 expected_version 绑定用户确认重置时所见版本；若已被并发修改返回 409 ROLE_CONFIG_VERSION_CONFLICT 并保留最新内容。",
+    description: "{id} 是 role_configs.id UUID。仅内置角色支持；非内置角色返回 400 BUILTIN_BASELINE_NOT_FOUND。须传入 expected_version 绑定用户确认重置时所见版本。缺少版本返回 400 EXPECTED_VERSION_REQUIRED，格式错误返回 400 invalid_payload。若已被并发修改返回 409 ROLE_CONFIG_VERSION_CONFLICT 并保留最新内容。",
     scope: "agents:write",
     tags: ["RoleConfig"],
     body: {
@@ -3593,7 +3614,7 @@ const OPS: Op[] = [
           },
         },
       },
-      "400": { description: "通道请求体无效", content: { "application/json": { schema: RuntimeRegistryChannelErrorSchema } } },
+      "400": InvalidPayloadResponse,
       "403": { description: "项目限定 token 不得修改全局通道", content: { "application/json": { schema: RuntimeRegistryChannelErrorSchema } } },
       "500": { description: "全局通道更新失败", content: { "application/json": { schema: RuntimeRegistryChannelErrorSchema } } },
     },
@@ -3614,6 +3635,7 @@ const OPS: Op[] = [
     scope: "images:manage",
     tags: ["Runtime Images"],
     responses: {
+      "400": InvalidPayloadResponse,
       "409": {
         description: "所选官方镜像通道没有可用的可信不可变引用",
         content: { "application/json": { schema: RuntimeImageChannelUnavailableSchema } },
@@ -3627,6 +3649,7 @@ const OPS: Op[] = [
     description: "默认只读：从受信 Worker registry 枚举远端节点（含离线/过期节点），本地节点检查平台当前所需的不可变 digest；远端尚无镜像 inspect 平面，明确返回 unsupported，不用 Scheduler 宿主结果冒充。请求体 `repair: true` 仅对本地缺失 digest 发起受治理的定向拉取（digest 不变，返回 202 与拉取任务）；远端检查与修复尚未实现。仅 unscoped/admin actor；项目限定 token 返回 403 PROJECT_SCOPE_FORBIDDEN。",
     scope: "images:manage",
     tags: ["Runtime Images"],
+    responses: { "400": InvalidPayloadResponse },
   },
   {
     method: "get",

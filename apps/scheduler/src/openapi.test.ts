@@ -336,6 +336,13 @@ test("runtime registry channel OpenAPI is strict and project-scope aware", () =>
   assert.match(String(channel.description), /github.*dockerhub.*aliyun-acr/);
   assert.match(String(channel.description), /in-flight|pull-status|runtime_image_preparation_busy/);
   assert.equal(channel.responses["202"].content["application/json"].schema.properties.saved.enum[0], false);
+  const invalid = channel.responses["400"].content["application/json"].schema;
+  assert.deepEqual(invalid.properties.error_code.enum, ["invalid_payload"]);
+  assert.deepEqual(invalid.required, ["error", "error_code", "issues"]);
+  assert.equal(invalid.additionalProperties, false);
+  assert.deepEqual(invalid.properties.issues.items.required, ["path", "code"]);
+  assert.equal(invalid.properties.issues.items.properties.path.maxLength, 256);
+  assert.equal(invalid.properties.issues.items.additionalProperties, false);
   assert.match(String(channel.responses["403"].content["application/json"].schema.properties.error_code.enum), /PROJECT_SCOPE_FORBIDDEN/);
   assert.match(String(channel.responses["500"].content["application/json"].schema.properties.error_code.enum), /RUNTIME_REGISTRY_CHANNEL_UPDATE_FAILED/);
   assert.match(String(pull.description), /PROJECT_SCOPE_FORBIDDEN/);

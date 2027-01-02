@@ -11,6 +11,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { actorHasScope } from "../../auth.js";
 import { sql } from "../../db.js";
+import { sendValidationError } from "../../http-validation-error.js";
 import { PROJECT_MISMATCH, projectScopeAllows } from "../../project-scope.js";
 import {
   readRecoveryDiagnostics,
@@ -46,9 +47,9 @@ export function registerRecoveryDiagnosticsRoutes(app: FastifyInstance): void {
       return fail(reply, 403, "WAITING_CLASSIFICATION_FORBIDDEN", "waiting inventory requires admin");
     }
     const raw = WaitingQuery.safeParse(req.query);
-    if (!raw.success) return fail(reply, 400, "WAITING_CLASSIFICATION_INVALID", hq(raw.error));
+    if (!raw.success) return sendValidationError(reply, raw.error, "WAITING_CLASSIFICATION_INVALID");
     const parsed = WaitingQueryInput.safeParse(raw.data);
-    if (!parsed.success) return fail(reply, 400, "WAITING_CLASSIFICATION_INVALID", "query fields are invalid");
+    if (!parsed.success) return sendValidationError(reply, parsed.error, "WAITING_CLASSIFICATION_INVALID");
     const statuses = (parsed.data.status ?? []).filter((value: string) =>
       (WAITING_CLASSIFICATION_STATUSES as readonly string[]).includes(value)) as
       (typeof WAITING_CLASSIFICATION_STATUSES)[number][];
@@ -90,10 +91,4 @@ export function registerRecoveryDiagnosticsRoutes(app: FastifyInstance): void {
     }
     return diagnostics;
   });
-}
-
-/** 与 route-surface 表一致：管理面 query 校验失败固定 400 + 稳定 error_code。 */
-function hq(error: z.ZodError): string {
-  const first = error.issues[0];
-  return first ? `${first.path.join(".") || "query"}: ${first.message}` : "query fields are invalid";
 }

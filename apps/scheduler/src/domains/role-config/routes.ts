@@ -16,6 +16,7 @@ import {
   rolesForProject,
 } from "../../core.js";
 import { sql } from "../../db.js";
+import { sendValidationError } from "../../http-validation-error.js";
 import { allocateRoleUiColor } from "../../role-colors.js";
 import { parseContextWindowTokens } from "../../provider-settings.js";
 import {
@@ -727,14 +728,15 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
   app.post("/role-configs/:id/acknowledge-builtin", async (req, reply) => {
     const { id } = req.params as { id: string };
     if (rejectUnlessUuid(reply, id, INVALID_ROLE_CONFIG_ID)) return;
-    const parsed = AcknowledgeBuiltinBody.safeParse(req.body ?? {});
-    if (!parsed.success) {
+    const input = req.body ?? {};
+    if (typeof input === "object" && !Array.isArray(input) && !Object.hasOwn(input, "expected_builtin_sha256")) {
       return reply.code(400).send({
-        error: "必须传入有效的 expected_builtin_sha256（64 位小写十六进制），可选传入 expected_version（正整数）。请先读取最新 RoleConfig 后再提交确认。",
+        error: "请先读取最新角色配置，再传入 expected_builtin_sha256 确认基线。",
         error_code: "EXPECTED_BUILTIN_SHA256_REQUIRED",
-        issues: parsed.error.issues,
       });
     }
+    const parsed = AcknowledgeBuiltinBody.safeParse(input);
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
     const body = parsed.data;
     const actorProjectId = req.actor?.projectId ?? null;
     const [row] = await sql`
@@ -821,14 +823,15 @@ export function registerRoleConfigRoutes(app: FastifyInstance): void {
   app.post("/role-configs/:id/reset-instructions", async (req, reply) => {
     const { id } = req.params as { id: string };
     if (rejectUnlessUuid(reply, id, INVALID_ROLE_CONFIG_ID)) return;
-    const parsed = ResetInstructionsBody.safeParse(req.body ?? {});
-    if (!parsed.success) {
+    const input = req.body ?? {};
+    if (typeof input === "object" && !Array.isArray(input) && !Object.hasOwn(input, "expected_version")) {
       return reply.code(400).send({
-        error: "必须传入当前看到的 expected_version（正整数），防止并发保存时误清空最新提示词。请先读取最新 RoleConfig 后重试。",
+        error: "请先读取最新角色配置，再传入 expected_version 重置提示词。",
         error_code: "EXPECTED_VERSION_REQUIRED",
-        issues: parsed.error.issues,
       });
     }
+    const parsed = ResetInstructionsBody.safeParse(input);
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
     const body = parsed.data;
     const actorProjectId = req.actor?.projectId ?? null;
     const [row] = await sql`

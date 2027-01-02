@@ -2,6 +2,7 @@ import { Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import rateLimit from "@fastify/rate-limit";
 import { sql } from "../../db.js";
+import { sendValidationError } from "../../http-validation-error.js";
 import { DatabaseConflictExhaustedError } from "../../db-conflict-retry.js";
 import { isUuid, PROJECT_MISMATCH, projectScopeAllows } from "../../project-scope.js";
 import {
@@ -362,13 +363,7 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
   app.patch("/projects/:id/traffic-audit-policy", async (req, reply) => {
     const { id } = req.params as { id: string };
     const parsed = TrafficAuditPolicyPatchSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return reply.code(400).send({
-        error: "invalid traffic audit policy",
-        error_code: "INVALID_INPUT",
-        details: parsed.error.issues,
-      });
-    }
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
     try {
       const updated = await upsertProjectTrafficAuditPolicy(
         id,
@@ -599,9 +594,7 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
     const { id } = req.params as { id: string };
     if (!isUuid(id)) return reply.code(400).send({ error: "invalid traffic evidence id", error_code: "INVALID_ID" });
     const parsed = TrafficDeleteBodySchema.safeParse(req.body);
-    if (!parsed.success) {
-      return reply.code(400).send({ error: "deletion reason required", error_code: "INVALID_INPUT", details: parsed.error.issues });
-    }
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
     const result = await deleteTrafficEvidence(id, req.actor?.projectId, req.actor?.name ?? "anonymous", parsed.data.reason, { req });
     if (result.status !== "ok") {
       if (result.status === "not_found") return reply.code(404).send({ error: "traffic evidence not found", error_code: "NOT_FOUND" });
@@ -644,13 +637,7 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
       return reply.code(401).send({ error: "invalid or expired traffic audit ingest token", error_code: "INVALID_INGEST_TOKEN" });
     }
     const parsed = TrafficAuditAttachBodySchema.safeParse(req.body ?? {});
-    if (!parsed.success) {
-      return reply.code(400).send({
-        error: "invalid attach payload",
-        error_code: "INVALID_INPUT",
-        details: parsed.error.issues,
-      });
-    }
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
     const updated = markTrafficAuditAttemptAttached(attemptId);
     return {
       ok: true,
@@ -746,13 +733,7 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
       return reply.code(401).send({ error: "invalid or expired traffic audit ingest token", error_code: "INVALID_INGEST_TOKEN" });
     }
     const parsed = TrafficAuditIngestBatchBodySchema.safeParse(req.body ?? {});
-    if (!parsed.success) {
-      return reply.code(400).send({
-        error: "invalid ingest payload",
-        error_code: "INVALID_INPUT",
-        details: parsed.error.issues,
-      });
-    }
+    if (!parsed.success) return sendValidationError(reply, parsed.error);
     const endInFlight = beginTrafficAuditIngestRequest(attemptId);
     try {
       const scope = {

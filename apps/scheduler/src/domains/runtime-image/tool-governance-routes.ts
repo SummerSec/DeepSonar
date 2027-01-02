@@ -16,6 +16,7 @@ import {
 } from "@deepsonar/shared-types";
 import { z } from "zod";
 import { sql } from "../../db.js";
+import { sendValidationError } from "../../http-validation-error.js";
 import { isProjectScopedActor, PROJECT_SCOPE_FORBIDDEN } from "../../project-scope.js";
 import {
   queryRuntimeImageToolsObservability,
@@ -59,13 +60,7 @@ function handleGovernanceError(reply: FastifyReply, error: unknown) {
   if (error instanceof ToolGovernanceHttpError) {
     return reply.code(error.statusCode).send({ error: error.message, error_code: error.errorCode });
   }
-  if (error instanceof z.ZodError) {
-    const first = error.issues[0];
-    return reply.code(400).send({
-      error: first ? `${first.path.join(".") || "input"}: ${first.message}` : "请求参数不合法",
-      error_code: "INVALID_REQUEST",
-    });
-  }
+  if (error instanceof z.ZodError) return sendValidationError(reply, error, "INVALID_REQUEST");
   const pgCode = (error as { code?: string })?.code;
   if (pgCode === "23505") {
     return reply.code(409).send({ error: "存在冲突的工具需求记录，请刷新后重试。", error_code: "TOOL_REQUEST_CONFLICT" });

@@ -1,9 +1,11 @@
+import type { FastifyReply } from "fastify";
 import { z } from "zod";
 import { QueryParameterError } from "./pagination.js";
 
 export const INVALID_PAYLOAD = "invalid_payload";
 
 const MAX_ISSUES = 20;
+export const MAX_ISSUE_PATH_LENGTH = 256;
 
 /** Postgres parameter/data errors that mean "the caller sent a value the column
  * type cannot represent" (e.g. a non-UUID id reaching a uuid parameter). These
@@ -72,18 +74,42 @@ export function validationHttpError(
       body: {
         error: "invalid request",
         error_code: INVALID_PAYLOAD,
-        issues: [{ path: error.path, code: "invalid_query" }],
+        issues: [{ path: safeIssuePath([error.path]), code: "invalid_query" }],
       },
     };
   }
   return null;
 }
 
+export function sendValidationError(reply: FastifyReply, error: z.ZodError, errorCode?: string) {
+  const mapped = validationHttpError(error);
+  if (!mapped) throw error;
+  if (errorCode) mapped.body.error_code = errorCode;
+  return reply.code(mapped.statusCode).send(mapped.body);
+}
+
+// 动态键由各自的协议白名单判断；路径遇到非法段或超长段时只保留完整父路径。
+function safeIssuePath(parts: readonly PropertyKey[]): string {
+  let path = "";
+  for (const part of parts) {
+    const segment = String(part);
+    if (!/^(?:[a-zA-Z_][\w-]{0,63}|\d{1,10})$/u.test(segment)) break;
+    const next = path ? `${path}.${segment}` : segment;
+    if (next.length > MAX_ISSUE_PATH_LENGTH) break;
+    path = next;
+  }
+  return path;
+}
+
 function sanitizeZodIssues(error: z.ZodError): ValidationIssue[] {
-  return error.issues.slice(0, MAX_ISSUES).map((issue) => ({
-    path: issue.path.map(String).join("."),
-    code: String(issue.code),
-  }));
+  const issues: ValidationIssue[] = [];
+  for (const issue of error.issues.slice(0, MAX_ISSUES)) {
+    const path = safeIssuePath(issue.path);
+    if (!issues.some((item) => item.path === path && item.code === issue.code)) {
+      issues.push({ path, code: issue.code });
+    }
+  }
+  return issues;
 }
 
 function isFastifyValidationError(error: unknown): boolean {
