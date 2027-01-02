@@ -4,6 +4,7 @@ import { CHROME_JOB_STALL_SEC } from "./domains/job-lifecycle/stall-policy.js";
 import {
   envRuntimeKnobDefaults,
   freezeRuntimeKnobs,
+  frozenPiRpcLimits,
   frozenRuntimeKnobsFromSnapshot,
   missingFrozenKnobFields,
   jobTokenQuotaExhausted,
@@ -22,6 +23,50 @@ const env = {
   provisionTimeoutSec: 300,
   shellCommandTimeoutSec: 300,
 };
+
+test("#2107 新 Job 默认分片，环境变化不影响快照和显式关闭选择", () => {
+  const resolved = resolveRuntimeKnobs({ jobType: "audit", env });
+  const settings: NodeJS.ProcessEnv = {};
+  const first = freezeRuntimeKnobs(resolved, { env: settings });
+  settings.DEEPSONAR_PI_RPC_CHUNKING = "off";
+  settings.DEEPSONAR_PI_RPC_CHUNK_BYTES = "65536";
+  settings.DEEPSONAR_PI_RPC_MAX_EVENT_BYTES = "1048576";
+  const second = freezeRuntimeKnobs(resolved, { env: settings });
+  settings.DEEPSONAR_PI_RPC_CHUNKING = "on";
+  const third = freezeRuntimeKnobs(resolved, { env: settings });
+  const rerun = freezeRuntimeKnobs(resolved, { env: settings, existing: { snapshot: { runtime_knobs: second } } });
+  assert.deepEqual(rerun, second);
+  assert.equal(third.rpc_chunking, true);
+  const stored = frozenRuntimeKnobsFromSnapshot({ runtime_knobs: first });
+  assert.ok(stored);
+  assert.deepEqual(frozenPiRpcLimits(stored), { rpc_chunking: true, rpc_chunk_bytes: 4194304, rpc_max_event_bytes: 8388608 });
+  assert.deepEqual(frozenPiRpcLimits(second), { rpc_chunking: false, rpc_chunk_bytes: 65536, rpc_max_event_bytes: 1048576 });
+  const { rpc_chunk_bytes, rpc_chunking, rpc_max_event_bytes, ...historical } = first;
+  assert.equal(frozenPiRpcLimits(historical), undefined);
+  assert.deepEqual(frozenRuntimeKnobsFromSnapshot({ runtime_knobs: historical }), historical);
+});
+
+test("#2107 分片配置缺项、越界或非整数均拒绝，指出快照字段", () => {
+  const resolved = resolveRuntimeKnobs({ jobType: "audit", env });
+  const frozen = freezeRuntimeKnobs(resolved, { env: {} });
+  for (const [field, invalid] of Object.entries({
+    rpc_chunking: [undefined, null, "true", 1],
+    rpc_chunk_bytes: [undefined, null, "65536", 0, 65535, 65536.5, 4194305],
+    rpc_max_event_bytes: [undefined, 0, 1048575, 268435457],
+  })) {
+    for (const value of invalid) {
+      const knobs = { ...frozen, [field]: value };
+      if (value === undefined) Reflect.deleteProperty(knobs, field);
+      assert.equal(frozenRuntimeKnobsFromSnapshot({ runtime_knobs: knobs }), null);
+      assert.deepEqual(missingFrozenKnobFields({ runtime_knobs: knobs }), [`agent_snapshot_json.runtime_knobs.${field}`]);
+      assert.throws(() => frozenPiRpcLimits(knobs), /PI_RPC_FROZEN_LIMITS_INVALID/);
+    }
+  }
+  assert.throws(() => freezeRuntimeKnobs(resolved, { env: { DEEPSONAR_PI_RPC_CHUNKING: "perhaps" } }), /PI_RPC_CHUNKING_INVALID/);
+  for (const bytes of ["-1", "0", "1e6", "65536.5", "4194305"]) {
+    assert.throws(() => freezeRuntimeKnobs(resolved, { env: { DEEPSONAR_PI_RPC_CHUNK_BYTES: bytes } }), /PI_RPC_CHUNK_SIZE_INVALID/);
+  }
+});
 
 test("runtime knobs follow job > role > project > platform > env with role/project tighten-only (#697)", () => {
   const resolved = resolveRuntimeKnobs({

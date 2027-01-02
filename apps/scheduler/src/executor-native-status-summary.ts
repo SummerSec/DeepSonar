@@ -4,6 +4,7 @@ import {
 import { sql } from "./db.js";
 import { asSqlExecutor } from "./db-types.js";
 import { config } from "./config.js";
+import { frozenPiRpcLimits } from "./runtime-knobs.js";
 import { registerJobEvidenceSecrets } from "./evidence.js";
 import { mintJobToken } from "./gateway.js";
 import { recordDurableSystemAudit } from "./audit.js";
@@ -85,7 +86,7 @@ export async function executeNativeStatusSummary(job: Record<string, unknown>, a
   await persistJobRuntimeContext(sql, jobId, runtimeContext);
   if (!await canStartNativeStatusSummary(sql, jobId, attemptId, resume)) throw new Error("PTY_RECOVERY_EXECUTION_UNAUTHORIZED");
   const result = await runRealAgent(host, {
-    provider, model, modelProvider: provider === "pi" ? "anthropic" : undefined,
+    provider, piRpc: frozenPiRpcLimits(snapshot.runtime_knobs), model, modelProvider: provider === "pi" ? "anthropic" : undefined,
     runtimeImageKey: snapshot.runtime_image.image_key, adapter: snapshot.agent_runtime,
     contextIdentity: contextIdentity(runtimeContext), input, env, workspaceFiles, readOnlyConversation: true,
     privateCredentials: { gatewayToken: token.plaintext }, secretValues: [token.plaintext],

@@ -58,7 +58,7 @@ export async function freezeJobRuntimeConfiguration(tx: typeof sql,
     pi_extensions: quotaFrozenPiExtensions,
     runtime_profile: runtimeProfile,
     agent_runtime_launch: agentRuntimeLaunch,
-    runtime_knobs: freezeRuntimeKnobs(knobs),
+    runtime_knobs: freezeRuntimeKnobs(knobs, { existing }),
   };
   return { snapshotWithKnobs, knobs };
 }
