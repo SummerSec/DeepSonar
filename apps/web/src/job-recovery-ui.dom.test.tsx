@@ -64,6 +64,91 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       assert.equal(recoveryButtons().length, 0);
       assert.equal(dom.window.document.querySelector('[aria-label="待办动作"]'), null);
     });
+    await context.test("执行账本和设备诊断逐次显示失败原因和重跑方式，不复读原文或把成功当失败", async t => {
+      const attempts = [
+        { attempt_no: 5, failure_reason: null, recovery: null },
+        { attempt_no: 4, failure_reason: "egress_port_conflict", recovery: "manual_rerun" },
+        { attempt_no: 3, failure_reason: "sandbox_start_failed", recovery: "unknown" },
+        { attempt_no: 2, failure_reason: "provision_retry", recovery: "auto_provision_retry" },
+        { attempt_no: 1, failure_reason: "other", recovery: "none" },
+      ] as const;
+      const record: JobDetail = {
+        ...detail, job: { ...detail.job },
+        attempts: attempts.map(row => ({ ...row, id: String(row.attempt_no), status: row.recovery ? "failed" : "succeeded",
+          phase: "terminal", replay_policy: "never", cancel_requested: false, sandbox_id: null, session_id: null,
+          error: "PRIVATE_DETAIL", started_at: null, finished_at: null, created_at: "", updated_at: "" })),
+        device_binding: {
+          state: "not_declared", reason: "未声明设备需求", role_matched: false, canvas_requirement: null, snapshot_requirement: null,
+          attempts: attempts.map(row => ({ ...row, attempt_id: String(row.attempt_no), state: "not_declared", reason: "未声明设备需求" })),
+          leases: [], lease_count: 0, leases_truncated: false, attempts_truncated: false,
+        },
+      };
+      t.mock.method(api, "job", async () => record);
+      await mount();
+      const document = dom.window.document;
+      const ledger = document.querySelector('[aria-label="失败执行记录"]');
+      const devices = [...document.querySelectorAll("details")].find(element => element.querySelector("summary")?.textContent?.startsWith("设备绑定"));
+      assert.ok(ledger && devices);
+      for (const section of [ledger, devices]) {
+        const rows = [...section.querySelectorAll("li")].map(row => row.textContent).filter(text => text?.includes("失败原因"));
+        assert.equal(rows.length, 4);
+        assert.match(rows[0]!, /第 4 次执行.*出站端口冲突.*人工重跑/);
+        assert.match(rows[1]!, /第 3 次执行.*沙箱启动失败.*恢复方式未确认/);
+        assert.match(rows[2]!, /第 2 次执行.*运行环境准备失败.*自动重试/);
+        assert.match(rows[3]!, /第 1 次执行.*现有记录未确认具体原因.*尚未记录到后续执行/);
+        assert.doesNotMatch(section.textContent!, /其他原因|尚未重试|PRIVATE_DETAIL|egress_port_conflict|manual_rerun/);
+      }
+      // 历史响应可能没有分类，或携带当前版本不认识的分类。两者都不能显示原文。
+      for (const failure_reason of [null, "PRIVATE_LEGACY_CODE"]) {
+        Object.assign(record.attempts[4], { failure_reason });
+        Object.assign(record.device_binding!.attempts[4], { failure_reason });
+        await mount();
+        const missing = [...document.querySelectorAll("li")].filter(row => row.textContent?.includes("第 1 次执行"));
+        assert.equal(missing.length, 2);
+        for (const row of missing) {
+          assert.match(row.textContent!, /现有记录未确认具体原因.*尚未记录到后续执行/);
+          assert.doesNotMatch(row.innerHTML, /PRIVATE_|人工重跑|自动重试/);
+        }
+      }
+      record.job.status = "failed";
+      record.attempts.shift();
+      record.attempts[0].recovery = "none";
+      await mount();
+      assert.match(recoverySummary(), /出站端口冲突/);
+      assert.doesNotMatch(recoverySummary(), /不足以确认具体原因/);
+    });
+    await context.test("每次执行同时保留设备分档证据和恢复方式，没有租约不推断申请失败", async t => {
+      const rows = [
+        ["acquire_failed", "设备服务暂不可用，未取得租约。", "device_not_available", "manual_rerun", "设备暂不可用", "人工重跑"],
+        ["lease_unrecorded", "缺少租约记录，无法确认是否申请。", "task_contract_blocked", "none", "任务条件未满足", "尚未记录到后续执行"],
+        ["not_applying", "本次运行的角色不在设备需求范围内。", "reaper_inflight_tool_stalled", "unknown", "工具执行长时间没有进展", "恢复方式未确认"],
+        ["attempted_no_lease", "还没有租约记录，申请进度未确认。", "provision_admission_deferred", "auto_provision_retry", "沙箱创建暂缓", "自动重试"],
+        ["lease_recorded_unverified", "有一条租约，尚无连接结果。", "pi_stream_truncated", "auto_retry", "模型响应中断", "自动重试"],
+        ["lease_unrecorded", "未记录租约。", "deterministic_verify_fallback", "auto_retry", "自动验证未得出结论", "自动转为常规验证"],
+        ["lease_unrecorded", "未记录租约。", "deterministic_verify_fallback", "unknown", "自动验证未得出结论", "恢复方式未确认"],
+      ] as const;
+      const record: JobDetail = { ...detail, device_binding: {
+        state: "acquire_failed", reason: rows[0][1], snapshot_requirement: { transport: "hdc" }, canvas_requirement: null,
+        role_matched: true, leases: [], lease_count: 0, leases_truncated: false, attempts_truncated: false,
+        attempts: rows.map(([state, reason, failure_reason, recovery], index) => ({
+          state, reason, failure_reason, recovery, attempt_id: String(index), attempt_no: rows.length - index, error: "PRIVATE_DEVICE_ERROR",
+        })),
+      } };
+      t.mock.method(api, "job", async () => record);
+      await mount();
+      const devices = [...dom.window.document.querySelectorAll("details")].find(node => node.querySelector("summary")?.textContent?.startsWith("设备绑定"));
+      assert.ok(devices);
+      const items = devices.querySelectorAll("li");
+      assert.equal(items.length, rows.length);
+      rows.forEach(([state, reason, , , failure, recovery], index) => {
+        const item = items[index]!;
+        assert.equal(item.querySelector("p")?.textContent, reason, state);
+        assert.ok(item.textContent?.includes(`失败原因：${failure} · ${recovery}`), state);
+        if (state !== "acquire_failed") assert.doesNotMatch(item.textContent!, /租约申请失败/);
+        if (recovery === "恢复方式未确认") assert.doesNotMatch(item.textContent!, /转为常规验证/);
+      });
+      assert.doesNotMatch(devices.innerHTML, /PRIVATE_|device_not_available|retry_scheduled|连接失败|连接成功/);
+    });
     await context.test("an allowed recovery remains available even without a diagnostic signal", async () => {
       detail.job.execution_state!.allowed_actions = ["request_recovery"];
       await mount();
@@ -200,7 +285,7 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
         } },
         attempts: [{ id: "att", attempt_no: 1, status: "active", phase: "provision.effect_pending", cancel_requested: false,
           replay_policy: "never", sandbox_id: null, session_id: null, started_at: null, finished_at: null,
-          created_at: now, updated_at: now, error: null }],
+          created_at: now, updated_at: now, error: null, failure_reason: null, recovery: null }],
         effects: ["provision", "shared_asset_deliver"].map(kind => ({
           id: kind, attempt_id: "att", effect_id: `${kind}:1`, effect_kind: kind, status: "effect_pending",
           effect_started_at: now, settled_at: null, error: null,

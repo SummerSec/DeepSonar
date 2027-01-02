@@ -4,17 +4,26 @@ import { warmupNotice, type WarmupHealth, formatHealthOpenSandbox, healthOpenSan
 
 test("OpenSandbox health copy stays hidden when the probe is skipped", () => {
   assert.equal(formatHealthOpenSandbox(undefined), null);
-  assert.equal(formatHealthOpenSandbox({ level: "skipped", domain: "127.0.0.1:8080", ready: true }), null);
+  assert.equal(formatHealthOpenSandbox({ level: "skipped", ready: true }), null);
   assert.equal(healthOpenSandboxDegraded({ level: "skipped", ready: true }), false);
 });
 
 test("OpenSandbox health copy reports ready and fail-closed states without probe text", () => {
-  assert.equal(formatHealthOpenSandbox({ level: "ok", domain: "127.0.0.1:8080", ready: true }), "OpenSandbox 就绪");
-  assert.equal(formatHealthOpenSandbox({ level: "error", domain: "127.0.0.1:8080", ready: false }), "OpenSandbox 不可达");
-  assert.equal(formatHealthOpenSandbox({ level: "unconfigured", domain: "", ready: false }), "OpenSandbox 未配置");
+  assert.equal(formatHealthOpenSandbox({ level: "ok", ready: true }), "OpenSandbox 就绪");
+  assert.equal(formatHealthOpenSandbox({ level: "error", ready: false }), "OpenSandbox 不可达");
+  assert.equal(formatHealthOpenSandbox({ level: "unconfigured", ready: false }), "OpenSandbox 未配置");
   assert.equal(healthOpenSandboxDegraded({ level: "ok", ready: true }), false);
   assert.equal(healthOpenSandboxDegraded({ level: "error", ready: false }), true);
   assert.equal(healthOpenSandboxDegraded({ level: "unconfigured", ready: false }), true);
+});
+
+test("#2236 管理面可达但熔断时显示暂停，恢复后才显示就绪", () => {
+  const blocked = { level: "ok", ready: false, error: null, domain: "<redacted>" } as const;
+  assert.equal(formatHealthOpenSandbox(blocked), "OpenSandbox 暂停领取");
+  assert.equal(healthOpenSandboxDegraded(blocked), true);
+  const healthy = { ...blocked, ready: true };
+  assert.equal(formatHealthOpenSandbox(healthy), "OpenSandbox 就绪");
+  assert.equal(healthOpenSandboxDegraded(healthy), false);
 });
 
 test("startup notice uses only measured bytes and hides itself when ready", () => {

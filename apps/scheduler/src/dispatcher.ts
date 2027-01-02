@@ -3,6 +3,7 @@ import { adoptUnknownProvisionSandbox } from "./provision-adoption.js";
 import { runPendingWorkerHealthChecks, startWorkerHealthCheckLoop } from "./domains/worker-nodes/health.js";
 import { isRealType, readWorkerAdmission, type WorkerJob } from "./dispatch-worker-capacity.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
+import { CONTROL_INPUT_ERROR_CODES, ControlInputError } from "./control-input.js";
 import { DB_CONFLICT_BACKOFF_MS, DB_CONFLICT_MAX_ATTEMPTS, databaseConflictSummary, isRetryableDatabaseConflict, sanitizeTerminalMessage } from "./db-conflict-retry.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
 import { destroyObservedRuntime } from "./runtime-process-cleanup.js";
@@ -29,7 +30,6 @@ import { randomUUID } from "node:crypto";
 import { attemptSnapshotIdentity } from "./domains/job-attempt/snapshot-identity.js";
 import { config, managesHostDockerRuntime } from "./config.js";
 import { advanceCanvasAfterTerminalJob, advancePlanTaskAfterTerminalJob, DISPATCH_CLAIM_ADVISORY_KEY, globalRules, rulesForProject, ingestEvent, lockCanvasForConvergence, projectJobQuotaFromConfig, recoverVerifyJobTerminal, rolesForProject } from "./core.js";
-import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
 import { accumulateDispatchCounts, dispatchSkipReason, type DispatchCandidate, type ActiveDispatchRow } from "./dispatch-active-concurrency.js";
 import { assertPiSnapshotLaunchSelection } from "./provider-settings.js";
 import { sql } from "./db.js";
@@ -104,6 +104,9 @@ function nonEmptyDispatcherFailureMessage(error: unknown, composed: string): str
 }
 
 export function classifyDispatcherFailure(error: unknown): { reason: string; message: string } {
+  if (error instanceof ControlInputError && error.code === CONTROL_INPUT_ERROR_CODES.hubDecisionRevisionConflict) {
+    return { reason: error.code, message: error.message };
+  }
   if (error instanceof TaskContractBlockedError) return { reason: error.code, message: error.message };
   if (error instanceof RuntimeImageNotReadyError) return { reason: "runtime_image_not_ready", message: `runtime_image_not_ready: ${error.imageRef}` };
   if (error instanceof DeviceNotAuthorizedError) return { reason: "device_not_authorized", message: `device_not_authorized: ${error.message}` };
@@ -192,16 +195,13 @@ import { finalizeReportJob } from "./report.js";
 import { buildEvidenceSnapshot, canvasFindingsConverged, collectEvidenceSnapshot } from "./verify.js";
 import { fakeFindingPayload, fakeVerificationFact, fakeVerifyDone } from "./fake-agent-evidence.js";
 import { jobSkillCatalogStaleNotice, type FrozenJobSkillCatalog } from "./job-skill-catalog.js";
-import {
-  assertChromeRuntimeEgressAllowed,
-  requireFrozenSnapshotAllowEgress,
-} from "./domains/role-runtime-snapshot/index.js";
+import { assertChromeRuntimeEgressAllowed, requireFrozenSnapshotAllowEgress, type AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
 import { bindScheduleWake, unbindScheduleWake, listenForJobSchedules, noteClaimContentionWake, noteCredentialCapacityWake, noteCreateCircuitCooldownWake, noteWorkerCapacityWake } from "./schedule-wake.js";
 import { canvasScheduleBlocksDispatch } from "./task-schedule.js";
 import { canvasExecutionIsPaused } from "./task-execution-control.js";
 import { readPlatformClaimsControl } from "./domains/platform-claims/store.js";
 import { hostDiskAllowsDispatch, refreshHostDiskPressure } from "./host-disk.js";
-import { openSandboxAllowsDispatch, refreshOpenSandboxServerStatus } from "./opensandbox-health.js";
+import { openSandboxAllowsDispatch, recordOpenSandboxClaimGate, refreshOpenSandboxServerStatus, resetOpenSandboxClaimGate } from "./opensandbox-health.js";
 import {
   OPENSANDBOX_CREATE_CIRCUIT_OPEN,
   openSandboxCreateCircuitAllowsClaim,
@@ -361,6 +361,7 @@ function scheduleCreateCircuitCooldownWake(): void {
 }
 
 export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateCircuitProbe | null })[]> {
+  const generation = dispatcherGeneration;
   let createProbe: CreateCircuitProbe | null = null; // claim-time half-open probe identity
   let uploadTrialAttemptId: string | undefined;
   if (managesHostDockerRuntime()) {
@@ -378,12 +379,13 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
   }
   if (config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
     const server = await refreshOpenSandboxServerStatus();
+    // 停机前发出的探测不能在新一轮启动后重新挂定时器或放行领取。
+    if (generation !== dispatcherGeneration) return [];
     if (!openSandboxAllowsDispatch(server)) {
-      console.error(
-        `[dispatcher] OPENSANDBOX_SERVER ${server.level} at ${server.domain}: new claims paused`,
-      );
+      recordOpenSandboxClaimGate(server.error ?? server.level, server.checkedAt);
       return [];
     }
+    recordOpenSandboxClaimGate(null, server.checkedAt);
     const upload = await probeOpenSandboxUploadBeforeDispatch();
     if (!upload.ok) {
       const { state, lastTripReason } = openSandboxUploadCircuitStatus();
@@ -1970,6 +1972,7 @@ export function kickDispatcher() {
 export function startDispatcher() {
   dispatcherStopped = false;
   dispatcherGeneration++;
+  resetOpenSandboxClaimGate();
   let stopped = false;
   // Wire schedule wake before any kick so future start_at can re-arm safely.
   bindScheduleWake(() => { if (!stopped) kickDispatcher(); });
@@ -1989,6 +1992,7 @@ export function startDispatcher() {
     dispatcherGeneration++;
     kickAgain = false;
     unbindScheduleWake();
+    resetOpenSandboxClaimGate();
     if (timer) clearInterval(timer);
     stopWorkerHealthLoop();
     void stopListening();

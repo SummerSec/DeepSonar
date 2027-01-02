@@ -180,7 +180,15 @@ services:
       silo-init:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          fetch('http://127.0.0.1:'+process.env.SCHEDULER_PORT+'/health',{redirect:'error'})
+          .then(r=>r.ok && r.json())
+          .then(h=>{if(h.ok!==true || (h.maintenance===true ? h.maintenance_ready : h.ready)!==true) process.exit(1)})
+          .catch(()=>process.exit(1))
       interval: 10s
       timeout: 5s
       retries: 20
@@ -230,7 +238,8 @@ services:
       - "${DEEPSONAR_WEB_PORT:-8080}:8080"
     depends_on:
       scheduler:
-        condition: service_healthy
+        # 预热和依赖故障期间保留控制台入口，部署成功仍须通过 /api/health 就绪检查。
+        condition: service_started
     logging: *default-logging
     networks: [deepsonar]
 

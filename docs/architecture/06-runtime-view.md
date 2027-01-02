@@ -180,6 +180,7 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 - **继承与生效边界**：项目 `maxConcurrentJobs=null` 清除覆盖并继承全局（全局也不限时项目不限），`0` 暂停该项目后续领取；有限项目配额仍与有限全局上限取最小值。全局不限仅解除对应闸门，Canvas、暂停、图资格、Provider、账号、模型、CLI、lease、镜像与 provision 准入继续核验。计数口径仍为 `claimed` / `provisioning` / `running`，改配额不终止在途任务；仅内部剩余槽计算使用 `Infinity`，数据库与 JSON API 使用 `null`。
 - **设置页交互**：设置页全局配额独立保存并仅提交用户修改的字段，输入来自已存值、生效值单独读取，避免把环境变量或硬上限推导值固化为覆盖；清空保存写 `null`（其中 `maxConcurrentProvisioning` 仅在未落库覆盖且当前生效非 `null` 时展示「默认 N」占位，已存显式 `null`、环境变量 `unlimited` 或用户清空编辑时均展示「不限」，与「当前生效」保持一致），非法输入报错并禁用保存，项目设置与列表将 `null` 展示为「不限」。回归接入 `dispatch-limits`、升级预检、配置子进程与 Web DOM 测试，工程验收以最终 SHA 的 GitHub Actions 为准。
 - **OpenSandbox 创建熔断与管理探测（#1119 / #1046）**：[创建故障与管理探测](../OPENSANDBOX_1_2_UPGRADE.md#创建熔断与鉴权管理探测1119--1046)将服务故障计数与重放准入分离。真实 create 阶段 5xx 和目录创建 500 计入进程内熔断，未知效果仍拒绝重放；Scheduler 以带 `OPEN-SANDBOX-API-KEY` 的只读 List 探测管理面，List 成功与实际创建成功分别观测。
+- **管理面故障（#2236）**：[探针](../../apps/scheduler/src/opensandbox-health.ts)合并并发检查，短暂缓存结果。List 的请求、读响应和退避共用截止时间。只重试连接与服务端临时错误；退避超时保留前一次失败原因。失败时 [Dispatcher](../../apps/scheduler/src/dispatcher.ts) 不领取新任务，并通过[调度时钟](../../apps/scheduler/src/schedule-wake.ts)在缓存过期后唤醒一次。并发拒绝合并等待，持续失败再安排下一次；恢复、停机时取消等待，重启不沿用暂停状态。每个进程仅在该门禁切换时记录 `opensandbox.management.claims_paused` 或 `opensandbox.management.claims_resumed`，并更新 `deepsonar_opensandbox_management_claims_paused` 和 `deepsonar_opensandbox_management_claim_transitions_total`。持续失败时健康接口更新原因，恢复事件保留最后一次阻塞原因。该门禁恢复后仍须检查上传、创建熔断和其他领取条件。
 - **上传熔断恢复（#2032）**：[上传熔断器](../../apps/scheduler/src/opensandbox-upload-circuit.ts)在冷却结束时独立唤醒调度器。冷却期间拒绝认领；到期后只允许当前半开探针的结果判定恢复。旧任务成功只能清除自身作用域的失败计数，不能关闭熔断。
   - 未配置探针镜像时，调度器在认领锁内把进程内的唯一试派租约绑定到实际领取的 Attempt。租约覆盖 `claimed`、`provisioning` 和 `running`，只有持有者可以进入创建阶段。只有该 Job 和 Attempt 都成功且未请求取消，才恢复正常派发。探针失败或试派上传失败均从本次失败重新冷却。
   - 空扫描不占租约；事务回滚、取消、Attempt 失效、等待人工或其他未确认恢复的退出只释放本次租约，保留半开状态并唤醒下一次试派。行为回归见 `pnpm ci:integration:dispatch-limits` 和 `pnpm ci:unit:runtime-cleanup`。
@@ -322,6 +323,8 @@ Pi 请求包装层保留有界、允许名单化的错误来源与阶段，区�
 
 #### Pi 大输出捕获（#765 / #990）
 
+#2107 在[创建 Job](../../apps/scheduler/src/job-runtime-freeze.ts)时冻结分片开关、片长和单帧上限。普通恢复保留原快照；只有显式[按当前配置重跑](../../apps/scheduler/src/domains/job-control/rerun.ts)通过准入后，才写入重新冻结的传输设置。默认由[沙箱内的发送进程](../../packages/runtime-sandbox/src/pi-rpc-chunking.ts)包装固定 Pi CLI。宿主先核对片长、分组总量与期限，再按重组前的原始字节验证事件。分片不绕过重复尾帧核验或完成门，也不改变读取权限。
+
 RPC 按[帧与保存预算](../../packages/runtime-sandbox/src/pi-rpc-output.ts)有界扫描；受支持大事件先在 workspace 与 Attempt evidence 保存完整脱敏 JSON，再生成文本预览。控制字段保持完整，错误响应不得转为成功；恢复进程共享运行级保存预算，写盘、超额或损坏明确失败并记 `capture_complete=false`。元数据与 hash 范围见[CLI 契约](../AGENT_CLI_RUNTIME_ADAPTERS.md#pi-大输出与证据765)。
 
 大事件预览（#990）保留 `$piArchive` 完整关联，叶子 `$piRef` 指向持久 Attempt evidence 路径，文本与数组前缀不冒充完整内容。Scheduler 串行提交文件与 manifest 索引后再发布引用，同 Attempt 已用额度从持久索引恢复且不覆盖旧文件；显式只读回读不触发模型请求或状态转换。协议、读取预算与未交付边界见[Pi RPC 专题](../PI_RPC_PAYLOAD_LIMITS.md)。
@@ -375,7 +378,7 @@ PostgreSQL 生命周期夹具通过真实 `closeVerifyRound` 事务覆盖 0 下�
   - 所有 trial 及历史项目批次阶段在[创建期隔离](../../apps/scheduler/src/domains/project-knowledge/job-isolation.ts)中取 stage 工具与已准入权限交集、关闭出网、清除角色预加载 Skill/MCP/共享资产；trial 另清空普通知识与全局 Skill 目录，仅读当轮 `evaluation_plan[].task_inputs` 冻结共同材料与本 arm 内容，rubric 仅对 evaluator/reviewer 可见；
   - trial 发布共享资产 JSON 并以返回真实 `version.id` / `content_sha256` 构造 `emit_fact` Evidence 引用；target comparator `fail` 可作对照，candidate target 及全部安全组须 `pass`，`retire` 目标 arm 为 `without`，`unexecuted`、缺环境或未知效果一律不得激活。缺少有效证据时保持 `needs_eval` 或阻断，不能只凭文字结论晋升；
   - reviewer 审查通过才在事务中切 active 指针，失败或重启依持久 assignment/receipt 恢复，未知外部效果不自动重放，治理 hash 变化使旧 work 进入 `blocked`。详见[工作与结算](../PROJECT_KNOWLEDGE.md#工作与结算)。
-- **按版本评价与可恢复自动下架（#1219 / #1321）**：`record_knowledge_feedback` 仅持久化已接受 usage 反馈并返回 `{usage_ref, state: "recorded"}`（要求非空白 `reason`，可选 `adopted` 显式确认采用，缺评即未知，`outcome` 仅 `success` / `failure` / `inapplicable`），不创建 work、不阻塞主任务。正文或附件实质修改开启新一轮版本票池，仅改标题/关键词记录 `version_polish` 并沿用原队列。当活跃版本确认采用负评的独立根任务数达到全局阈值（同事务核验）或有界键集扫描命中闲置门槛时，内核自动置 `retired` 并落审计，立即停止向新任务推荐；宽限期内可恢复，历史版本、引用与共享字节保留且物理删除始终关闭。详见[按版本评价与自动下架](../PROJECT_KNOWLEDGE.md#按版本评价与自动下架13212026-12-02)。
+- **按版本评价与可恢复自动下架（#1219 / #1321）**：`record_knowledge_feedback` 仅持久化已接受 usage 反馈并返回 `{usage_ref, state: "recorded"}`（要求非空白 `reason`，可选 `adopted` 显式确认采用，缺评即未知，`outcome` 仅 `success` / `failure` / `inapplicable`），不创建 work、不阻塞主任务。正文或附件实质修改开启新一轮版本票池，仅改标题/关键词记录 `version_polish` 并沿用原队列。反馈事务和有界键集扫描均按条目所属项目读取阈值，未覆盖的字段继承全局设置。活跃版本确认采用后给出负评的独立根任务数达标，或扫描确认闲置到期时，内核自动置 `retired` 并落审计，立即停止向新任务推荐；宽限期内可恢复，历史版本、引用与共享字节保留且物理删除始终关闭。详见[按版本评价与自动下架](../PROJECT_KNOWLEDGE.md#按版本评价与自动下架13212026-12-02)。
 
 现有知识集成测试使用合成 Job/Attempt 与 Evidence 验证状态机与权限门，不等同于真实沙箱或模型收益证明。
 
@@ -411,6 +414,7 @@ PostgreSQL 生命周期夹具通过真实 `closeVerifyRound` 事务覆盖 0 下�
 | --- | --- | --- |
 | 无效 token、Job 不属于项目、operation 不在 allowlist、不可见节点或坏 schema | 所有 operation 先做 token/operation/schema 检查；mutating operation 在 event-ingestion 事务内再次锁 Job 并核验 scope、引用与语义状态，失败回滚整笔副作用；按类别返回 401/403/409/422，模型可修正项带 RepairFeedback | 不提交部分事实或外部效果；永久越权不可重试修复 |
 | 同一 `Idempotency-Key` 重复且输入相同 | 所有 operation POST 均要求 UUID key；只读 operation 走接口层缓存/冲突检查，mutating operation 另由事件/effect durable dedup 保护 | 调用方安全读取结果；同 key 异 operation/input 返回冲突 |
+| Hub 决策版本冲突（#2197） | `mark_job_done` 接收前复查版本。退出后在画布锁内再次校验，决策、子任务和 `done` 同事务提交。晚到的冲突整包回滚，原 Job 与 Attempt 记为失败 | [Hub 编排](../../apps/scheduler/src/domains/hub-orchestration/application.ts) 按源 Job 的唯一入队键至多新派一轮（2027-01-02 核对），重新读图，不重放旧决策。沿用暂停、目标、授权、预算和空闲门；定向恢复 Hub 或仍有未结算效果时不派。新一轮再冲突则记录停止原因 `hub_decision_revision_conflict`。 |
 | 事件窗口或图查询预算耗尽 | 返回 429 或预算错误，反馈当前状态与剩余预算 | 用新的有界查询或延迟重试修复；不扩大 Job scope |
 | OpenSandbox provision 拒绝或传输失败 | Adapter 在正常清理前提供固定诊断，首次 Job/Attempt 关联审计及来源引用同事务发布，原 Job GET 有界读回并重核归属/来源（重复保首份）；只追加诊断，不改 lifecycle/effect/预算，不存 SDK body/堆栈/env 或留失败容器 | 原错误、取消、迟到清理与 effect fencing 不变；未观察句柄不等于未启动，审计写失败不阻断清理；见[诊断边界](../OPENSANDBOX_1_2_UPGRADE.md#provision-失败诊断1002) |
 | main 模型调用在连接/准入前失败且内核有持久 no-start 证明 | Pi 扩展与 DSH 治理包装层在同存活 Job/Attempt/Session 中重新生成关联请求；Gateway 在原 Job admission 锁内核验 owner/期限/预算/原回执并跨 token/Attempt 消费冻结恢复许可；空失败不留双 start，关闭 SDK 内部重试 | 不重启 Agent、不重放工具或未知效果、不退请求额度；收到部分输出、缺 no-start 证明、额度拒绝、Job 到期或退避不足时停止；见[同 Job 模型恢复](../MODEL_GATEWAY_TRANSPARENCY.md#job-scoped-model-recovery-1002-p1-9) |
@@ -471,5 +475,5 @@ Management API 的[单条效果结清接口](../../deploy/README.md#管理-api-�
 ### 覆盖前沿收口与乐观锁联动（#1579）
 
 - **行锁状态迁移与跨画布校验**：工作角色通过受治理 Control API `upsert_coverage_items` 在当前 Canvas 登记与推进暴露面分母；Scheduler 按排序后的 `item_key` 逐条 `SELECT ... FOR UPDATE` 校验合法状态迁移并核对 `evidence_fact_id` 属于当前 Canvas 的 Fact 节点，同事务记录 `coverage` 语义事件。`verify` / `report` 系统角色禁止写入覆盖前沿。
-- **收口门与乐观锁**：仅当用户 CAS 锁定的 `PlanObjective.completion.convergence_mode === "coverage"` 且预算未耗尽时，`evaluateAnalysisCompleteGate` 在存在 `untested` / `in_progress` 条目时附加 `coverage_frontier_incomplete` 阻断并向 Hub 返回有界五态汇总 `RepairFeedback`；`reachability`（默认）不触发覆盖门阻断。`canvas_coverage_items` 关键列纳入 `hub_decision_revision` 摘要。覆盖前沿仅作辅助规划与收口视图，绝不替代 `goal_review` 与独立 `Verify` 硬门。
+- **收口门与乐观锁**：仅当用户 CAS 锁定的 `PlanObjective.completion.convergence_mode === "coverage"` 且预算未耗尽时，`evaluateAnalysisCompleteGate` 在存在 `untested` / `in_progress` 条目时附加 `coverage_frontier_incomplete` 阻断并向 Hub 返回有界五态汇总 `RepairFeedback`；`reachability`（默认）不触发覆盖门阻断。`canvas_coverage_items` 关键列纳入 `hub_decision_revision` 摘要。当前任务接手其他来源的条目时，`coverage` 事件保留改写前的版本字段。当前任务的版本仍以最近一次外部写入为准。覆盖前沿仅作辅助规划与收口视图，绝不替代 `goal_review` 与独立 `Verify` 硬门。
 - **重置与历史保留边界**：`canvas_coverage_items` 属于当前画布运行态视图，不纳入不可删治理留存；`POST /tasks/:canvasId/retry` 与硬删除调用 `wipeCanvasRuntimeData` 时在删除节点与 Job 前同事务清空本画布 `canvas_coverage_items`，防止断开 `evidence_fact_id`/`source_job_id`/`last_job_id` 引用的旧状态残留在新轮次视图中。重试前置拒绝或事务失败回滚时，旧覆盖条目及其节点/Job 引用保持完整。

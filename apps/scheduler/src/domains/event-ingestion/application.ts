@@ -1,5 +1,5 @@
 import { lockContinuationBudget } from "../job-control/continuation-budget.js";
-import { readControlReceiptByKey, planSettlementDigest, controlInputDigest } from "./control-receipt.js";
+import { hubDecisionInvalidated, readControlReceiptByKey, planSettlementDigest, controlInputDigest } from "./control-receipt.js";
 import { assertPayloadNulPolicy, storedEvent } from "./pg-text-safety.js";
 import { hasPrepaidCompletion } from "./completion-receipt.js";
 import type { PreflightedPlan } from "./plan-preflight.js";
@@ -359,6 +359,9 @@ async function appendAndApplyBundle(
       if (envelope.type === "plan" && envelope.payload.revision) {
         const [knowledge] = await tx`SELECT id FROM project_knowledge_receipts WHERE job_id=${jobId} AND idempotency_key=${envelope.event_id}`;
         if (knowledge) throw new ControlInputError("invalid_payload", "Plan event key belongs to a knowledge receipt");
+      }
+      if (envelope.type === "hub_decision" && await hubDecisionInvalidated(tx, jobId, envelope.event_id)) {
+        throw new ControlInputError("invalid_payload", "该决策因版本冲突已失效，不得重放旧事件。", "event_id");
       }
       const receipt=await readControlReceiptByKey(tx,jobId,envelope.event_id);
       if(receipt) {

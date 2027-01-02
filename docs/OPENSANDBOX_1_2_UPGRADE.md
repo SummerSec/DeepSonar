@@ -3,7 +3,7 @@
 # OpenSandbox 升级与恢复边界
 
 > 状态：**源码已升级，受管资源声明预检、provision 失败诊断与 CI 日志分类已接入。当前全部 OpenSandbox 上游组件已成组同步至 `1.3.2`，见 [全组件 1.3.2 成组同步升级与验收](#全组件-132-成组同步升级与验收1693)；历史记录见 [1.3.1 升级与端口冲突验收](#server-131-升级与-linux-宿主端口冲突验收1645) 与 [1.3.0 兼容性验收](#正式版-130-兼容性验收1485)。** 历史验收、逐容器执行、远端、在线服务和原生平台的证据分别记录，不能据此推断现场故障原因。
-> 同步日期：2026-12-30
+> 同步日期：2027-01-02
 
 **验证基线**：2026-11-01 的集成工作树（历史段），`1.3.2` 成组同步升级记录见下文（`2026-12-30`），不代表已发布或已在原生平台验证的部署。升级涉及 [IR-001](architecture/01-system-specification.md#ir-001-scheduler-runtime-adapter-与-model-gateway) 和 [IR-003](architecture/01-system-specification.md#ir-003-opensandbox-与-worker-node)，不改变 Scheduler 的恢复职责或执行权限。参见[运行时视图](architecture/06-runtime-view.md)、[部署视图](architecture/07-deployment-view.md)和[安全视图](architecture/10-security-and-trust-boundaries.md)。
 
@@ -107,7 +107,7 @@
 
 四组均用隔离 Docker Compose、自有 HTTP 服务和合成域名，验证鉴权 List、创建与就绪、空 TTL、普通命令退出、PTY 正常退出与 Ctrl-C、2 MiB 文件往返、DNS 策略拒绝和销毁无残留。两版镜像均通过 Docker 与 Kubernetes 配置解析，但未运行 Kubernetes/Kata 集群。DNS 模式验收不证明 IP 层过滤。未验证 Windows、Podman、生产部署、真实模型、DNS sidecar 就绪超时边界及非空 SQLite 原地降级。
 
-实际收益是 [SDK #2914](https://github.com/opensandbox-group/OpenSandbox/pull/2914)：合成服务只返回部分输出且无终态时，1.2.0 的前台调用误报成功，1.3.0 拒绝。两版各只发送一次命令；合成未确认创建请求也各发送一次。调度器仍不自动重做未知创建结果。默认部署没有启用 secure-access 签名、Fast Sandbox 或流量录制。#1309、#1432、#1473 的缺口仍未解决。
+实际收益是 [SDK #2914](https://github.com/opensandbox-group/OpenSandbox/pull/2914)：合成服务只返回部分输出且无终态时，1.2.0 的前台调用误报成功，1.3.0 拒绝。两版各只发送一次命令；合成未确认创建请求也各发送一次。调度器仍不自动重做未知创建结果。默认部署没有启用 secure-access 签名、Fast Sandbox 或流量录制。#1309、#1432 的缺口仍未解决。#1473 的失败分类、重跑来源和恢复比例见[逐次诊断](architecture/09-interface-specs.md#按执行归因与恢复统计2092)；本项不改变既有安装的端口范围。
 
 1.3.0 的上游默认值会让 execd 成为 init。三个部署配置显式设为 `execd_run_as_init = false`，保持原进程行为。现有 direct ingress、DNS egress、权限与历史 Job 快照不改写。
 

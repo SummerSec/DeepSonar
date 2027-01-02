@@ -1,5 +1,6 @@
 import { ListBullets } from "@phosphor-icons/react";
 import { useEffect, useMemo, useState } from "react";
+import { markdownFences } from "../../markdown-fences";
 
 export interface TocHeading {
   id: string;
@@ -11,15 +12,15 @@ export interface TocHeading {
 export function extractMarkdownHeadings(markdown: string, prefix = "md-h"): TocHeading[] {
   const out: TocHeading[] = [];
   const lines = markdown.split(/\r?\n/);
-  let inCode = false;
+  const fences = markdownFences(lines);
   let index = 0;
-  for (const line of lines) {
-    if (line.trimStart().startsWith("```")) {
-      inCode = !inCode;
+  for (let i = 0; i < lines.length; i++) {
+    const end = fences.get(i);
+    if (end !== undefined) {
+      i = end;
       continue;
     }
-    if (inCode) continue;
-    const match = /^(#{1,3})\s+(.*)$/.exec(line);
+    const match = /^(#{1,3})\s+(.*)$/.exec(lines[i]);
     if (!match) continue;
     const level = match[1].length as 1 | 2 | 3;
     const text = match[2].replace(/\*\*|`|~~/g, "").trim();

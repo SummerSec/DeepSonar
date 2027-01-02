@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 
 管理接口的路由和字段见 [`openapi.ts`](../../apps/scheduler/src/openapi.ts)，Job Control API 的动态 OpenAPI 见 [`operations.ts`](../../apps/scheduler/src/domains/platform-api/operations.ts)。路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -11,6 +11,7 @@ Management API 面向用户、Web 与受信任自动化，覆盖项目/任务、
 
 - **请求格式校验（#2079）**：设置与就绪检查、角色基线确认与重置、镜像通道与拉取对账、平台领取暂停与恢复、流量策略与删除的格式错误，统一通过[校验错误映射](../../apps/scheduler/src/http-validation-error.ts)返回 `400 invalid_payload`。`issues` 每项只含点分隔的 `path` 和 `code`，不返回原始报错、正则或枚举。路径保留固定字段和数组下标。并发字典的未知键只定位到父字段；路径段非法或超长时止于上一完整字段，长度上限见[校验错误映射](../../apps/scheduler/src/http-validation-error.ts)。相同路径与校验码只返回一次。内部流量采集的接入与批量上报在认证通过后沿用此格式。缺少角色基线摘要或重置版本时仍返回 `EXPECTED_BUILTIN_SHA256_REQUIRED` 或 `EXPECTED_VERSION_REQUIRED`，版本冲突仍返回 `409`。镜像工具治理、等待分类查询和任务意图编辑的格式错误沿用同一脱敏结构，分别保留 `INVALID_REQUEST`、`WAITING_CLASSIFICATION_INVALID` 和 `INVALID_TASK_INTENT`。
 - **启动期访问（#1892）**：普通重启完成数据库、运行身份和认证初始化后，按[路由清单](../../apps/scheduler/src/platform-maintenance.ts)放行会话登录、退出、改密、健康与历史查询，继续执行原鉴权和项目检查。其余操作暂返 `503 RUNTIME_WARMING_UP`。公开 `GET /health` 仅给出启动概况。具备 `tasks:read` 的控制台用户轮询 `GET /health/startup`，仅无项目限制且拥有 `images:read` 的主体能看到镜像名称、版本与失败分类。维护、数据库不可用或身份失配时仍仅允许维护健康探针，其他请求返回 `503 PLATFORM_MAINTENANCE`。
+- **管理面健康（#2236）**：`GET /health` 的 HTTP 200 表示存活，顶层 `ready` 汇总镜像准备、Dispatcher 启用和 OpenSandbox 就绪状态。`opensandbox.ready` 同时检查管理面和创建、上传熔断，不触发试派。在普通响应中，`opensandbox.error` 仅返回固定原因码，`checkedAt` 为最近一次检查的时间，未检查时为 `null`。`GET /health` 与 `GET /health/startup` 都不返回管理地址。控制台按 `opensandbox.ready` 显示就绪状态，管理面可达但熔断时显示暂停领取。详见 [OpenAPI](../../apps/scheduler/src/openapi.ts)。
 - **全平台指标（#2061）**：`GET /metrics` 返回 Prometheus 文本（`text/plain; version=0.0.4`）。启用认证时，抓取端必须用 `Authorization: Bearer` 发送未绑定项目的 `admin` 凭据。缺少或无效的凭据返回 `401`；缺少 `admin` 返回 `403`；绑定项目的 `admin` 返回 `403 PROJECT_SCOPE_FORBIDDEN`。本地关闭认证时，无 Token 的请求沿用内部管理员身份；显式提供的有效 Token 仍受权限和项目限制。存活探针继续使用 `/health`。
 - **认证与脱敏边界**：管理 API token 以 hash/prefix 存储，明文只在创建或轮换时返回，token scope 与路径 project scope 同时校验。管理认证入口仅对健康检查、schema、bootstrap、Worker 注册与 WS ticket 保留明确例外；`/gateway` 与 `/control/v1/jobs` 使用独立 Job-scoped 凭据。认证失败与授权拒绝均写审计，但不记录 token、Provider 原文或内部堆栈；旧配置不通过兼容转换继续运行，不能借另一认证面绕过契约。
 - **凭据投影与项目角色约束**：Provider credential 与平台 API token 分离，密文以 nonce/auth tag 存储，常规 credential projection 不含 ciphertext；特定 `settings_config` 字段仍受管理 scope、审计与脱敏约束，Job snapshot 投影不携带长期 secret。项目 RoleConfig 写入拒绝 `agent_cli` / `model` 且读取不暴露，导出不含这两项、导入含这两项（即使为 `NULL`）亦拒绝；全局 CLI 接受 `NULL` 表示未指定偏好。项目 Agent 设置分别表达 CLI 与凭据白名单是否显式收紧，`credential_ids_configured` 区分未配置与空名单，读取不持久化凭据 ID。readiness 检查项携带与 Job 解析同源的 RepairFeedback，悬空或停用白名单须管理员修复（#757）。
@@ -157,6 +158,17 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 
 ### Job 诊断、设备绑定与 PTY 续做许可
 
+#### 按执行归因与恢复统计（#2092）
+
+- `POST /jobs/:id/rerun` 和 `/resume` 使用冻结快照，`/rerun-current` 按当前配置重新冻结。三者都要求 `jobs:control`，沿用项目、终态、快照、断点、预算与权限检查。只有最新执行与作业同为对应失败终态时，入队事务才在操作审计中记录 `source_attempt_id` 和 `target_attempt_no`。审计失败回滚入队。内部自动续做不写人工来源，重跑不授予外部效果重放许可。
+- `GET /jobs/:id` 的 `attempts[]` 和 `device_binding.attempts[]` 按执行返回 `failure_reason`、`recovery`。仅统计失败、超时、失联。失败码取调度器写入的 `outcome_json.reason`，去除首尾空白后为空或缺失时读同次 `state_json.outcome.reason`，按[有限枚举](../../packages/shared-types/src/index.ts)归类；缺失或无法识别时，超时、失联按终态分类，其余归入 `other`，界面显示「现有记录未确认具体原因」。仅展示分类，不回显错误原文。
+- 只有同一作业的下一序号执行存在时，才判断重试来源。`provision_retry` 和 `provision_admission_deferred` 标为 `auto_provision_retry`，仅前者消耗自动准备重试预算。模型断流、上下文超限等须有布尔值 `retry_scheduled=true` 才标为 `auto_retry`。优先取终态记录，标记缺失且原因不冲突时才取同次状态记录。
+- **验证交接**：同一失败执行的终态或状态记录须同时包含 `reason=deterministic_verify_fallback` 和布尔值 `handoff_to_llm_verify=true`，且两份记录的原因与交接标记均无冲突，才标为 `auto_retry`。仅有原因、通用调度标记或下一次执行都不能证明交接。
+- **原生只读摘要续做**：首次执行失败后，只认调度器的成功系统审计 `job.recovery_resumed`。按 `deepsonar.pty-recovery/v1` 核对项目、作业资源与载荷中的作业 ID、原执行 ID 和实际直接后继序号。匹配时标为 `auto_retry`，重复审计只计一次。仅有声明或释放记录不计入。统计不授权执行。
+- 人工重跑须有成功审计，且同项目、同作业的来源 ID 和实际紧接的执行序号都匹配，才标为 `manual_rerun`。尚未记录到后续执行为 `none`，不能据此断言没有重跑操作；有后续执行但来源未确认为 `unknown`。重复审计只计一次。非失败执行两字段均为 `null`。
+- `GET /dashboard/ops` 按项目权限统计近七个上海日历日结束的失败执行（基线 2027-01-02）。`jobs.failure_reasons[].key` 为失败码，`count` 为次数；作业后来成功也保留先前失败。`jobs.manual_recovery.ratio` 的分子 `manual_rerun` 只计人工重跑且直接后继成功的次数；分母 `recovered` 仅计来源可确认为人工重跑或平台自动恢复（含验证交接和原生只读摘要续做），且直接后继成功的记录。来源不明、直接后继失败或结果未确认时，即使更晚的执行成功也不计入。分母为零时返回 `null`，看板显示「未记录」；仅当分母大于零且分子为零时显示 0%。统计只读，不触发重试。
+- 全平台管理员抓取 `deepsonar_job_attempt_failures_7d`（Gauge），按 `failure_code`、`recovery`、`recovered` 分组，复用[同一聚合](../../apps/scheduler/src/attempt-failures.ts)。只汇总 `recovered="true"` 样本即得分母，再限定 `recovery="manual_rerun"` 即得分子。无分子样本按零计，无分母样本不显示比例。
+
 #### Job provision 诊断读回（#1002 P2-10）
 
 `GET /jobs/:id` 的 `provision_diagnostics` 沿用 `tasks:read` 与项目/Job scope：仅查询原 Attempt 首次 immutable audit 引用，以数据库规范 Job ID 比较文本归属（UUID 大小写不影响结果），复核 `system/scheduler`、项目/Job/Attempt、版本与固定字段，不赋予 audit 管理权限。
@@ -172,15 +184,15 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 | 分档 | 含义与判定依据 |
 | --- | --- |
 | `not_declared` | 任务与画布均未声明设备需求，调度器不申请租约 |
-| `not_attempted` | 已声明但尚无 Attempt，领取/准备未开始，与申请失败严格区分 |
+| `not_attempted` | 已声明需求但尚无执行记录，不能判定申请失败 |
 | `not_applying` | Attempt 角色不在 `roles` 范围内 |
-| `attempted_no_lease` | Attempt 存在但租约申请仍在进行或未写入结果 |
-| `acquire_failed` | 仅当 `job_attempts.outcome_json.reason` 为 `device_not_available` / `device_not_authorized` 且无租约行（不从普通失败反推调用过 broker；原文指向同请求 `attempts[].error`） |
+| `attempted_no_lease` | 有执行记录但尚无租约，申请进度未确认 |
+| `acquire_failed` | 仅当同次执行的结构化原因是 `device_not_available` / `device_not_authorized` 且无租约记录，不从普通失败反推申请失败 |
 | `lease_unrecorded` | Attempt 已处于 `job_attempts_status_check` 中除 `active` 外的任意终态（`succeeded`/`failed`/`timeout`/`orphan`/`cancelled`/`interrupted`/`unknown`）且非设备失败码，平台未记录是否走到租约申请 |
 | `lease_recorded_unverified` | 已有租约记录但尚无受治理连接结果 |
 
 - **窗口上限与独立判定**：分档按 Attempt 独立给出（`attempts` 最多 20 条，按 `attempt_no` 倒序），判定依据该 Attempt 全量租约计数而非 32 条显示窗口；顶层 `state` 跟随最新 Attempt，避免重试被历史掩盖。租约列表最多 32 条并携带 `attempt_id`，截断时 `lease_count` 保留真实总数且 `leases_truncated` / `attempts_truncated` 为 `true`。
-- **连接与恢复口径**：`connection_result_recorded` 当前恒为 `false`（尚无受治理连接结果写入口），不把沙箱内 `127.0.0.1:5555` 探测失败表述为「设备不可用」或「连接失败」。`device_binding.attempts[].recovery` 记录失败轮次恢复来源（已有后续轮次但缺按次证据为 `unknown`，未观察到后续轮次为 `none`，非失败轮次为 `null`，完整枚举见 OpenAPI）。投影不申请/释放租约、不改调度资格、不读 broker 凭据；回归见 [binding-diagnostics.test.ts](../../apps/scheduler/src/domains/device/binding-diagnostics.test.ts)（已接 `pnpm ci:unit:device-lease`）。
+- **连接与恢复口径**：`connection_result_recorded` 当前恒为 `false`（尚无受治理连接结果写入口），不把沙箱内 `127.0.0.1:5555` 探测失败表述为「设备不可用」或「连接失败」。设备分档说明与本次失败原因和重试方式同时展示，不用一种诊断覆盖另一种。`device_binding.attempts[].recovery` 记录失败轮次恢复来源（已有后续轮次但缺按次证据为 `unknown`，未观察到后续轮次为 `none`，非失败轮次为 `null`，完整枚举见 OpenAPI）。投影不申请/释放租约、不改调度资格、不读 broker 凭据；回归见 [binding-diagnostics.test.ts](../../apps/scheduler/src/domains/device/binding-diagnostics.test.ts)（已接 `pnpm ci:unit:device-lease`）。
 
 #### PTY 清理证据详情（#1143）
 
@@ -403,7 +415,13 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 ### 任务总报告的读者口径（#1250、#1251，2026-11-24）
 
-任务总报告同时承载结果、可信度与下一步，正文顺序固定为：**平台结果摘要 → 审计摘要 → 原始投影 → 不可信正文**（页面渲染与「下载 Markdown」共用同一份正文）。
+任务总报告先给出平台结果与下一步。评审状态投影紧随结果摘要，计划审计投影紧随审计摘要。调度器将这些可信区块全部放在不可信正文之前。
+
+**聚焦正文（#2097）**：任务报告页和项目报告列表只在渲染时收起评审状态与计划审计的 JSON。摘要、截断提示和技术证据继续显示。两处详情可以分别展开。空审计只显示说明。交互报告读取或渲染失败时，沿用同一套 Markdown 视图。「原文」「复制 Markdown 原文」「完整原文」和下载都使用冻结正文。
+
+- **识别范围**：Web 核对所选版本的本地报告 Job、输入位置、定稿时的引用记录标记和评审摘要。评审报告只识别开头与摘要一致的评审数据，以及技术证据、数值与项目知识之后、共享资产引用之前的审计数据。无评审的确定性模板只识别「范围与覆盖」固定结尾和可选知识摘要之后的末尾审计数据。
+- **摘要格式**：任务契约摘要使用 `sha256:` 前缀，计划与审计来源摘要使用不带前缀的十六进制。Web 分别复用[任务契约引用](../../packages/shared-types/src/task-outcome.ts)与[计划判定依据](../../packages/shared-types/src/plan.ts)的校验规则。空审计没有可折叠内容时，中文说明仍生效。
+- **无法确认时保留**：导入报告、缺少定稿元数据的旧报告、带模型正文但无独立审计边界的报告均不收起这两类数据。目录、渲染和折叠共用围栏规则。围栏未闭合、来源不明或结构不匹配时，保留对应原文。
 
 | 区块 | 内容 | 约束 |
 | --- | --- | --- |
@@ -419,6 +437,8 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 ## 项目知识与历史工作台接口
 
 ### 项目知识接口（#752 与项目批次）
+
+- **自动下架设置（#2086）**：`GET /projects/:id/settings`（`agents:read`）和 `PATCH /projects/:id/settings`（`agents:write`）返回 `knowledge_retirement`（项目覆盖，无覆盖时为 `null`）及 `effective_knowledge_retirement`（各项生效值和来源）。子字段只返回具体值。仅含存量空值时返回 `{}`，生效来源 `project_null` 表示沿用系统默认。存量损坏时仍返回其他设置，`knowledge_retirement_issue` 仅列安全问题标记和修正方法。省略策略或传 `{}` 保留原记录。非空策略更新会移除未知键，未修正所有非法字段则返回 `400` 并拒绝整次更新；非对象只能整项传 `null` 清空。沿用项目范围校验；策略前后值及清空项随 `settings.project_update` 在同一事务写入，不记录整份配置。项目不得覆盖宽限期。字段与判定见[按版本评价与自动下架](../PROJECT_KNOWLEDGE.md#按版本评价与自动下架13212026-12-02)。
 
 - **知识文件包维护（#2120）**：全局、项目与任务的新建知识表单可切换到 Skill。可输入 SKILL.md、选择文本附件或导入目录，沿用共享文件包限制与既有人工写入接口。仅能基于当前生效版本修订，版本冲突保留本次草稿供对照。任务固定和当前内容按对应版本独立展示，不改变历史固定引用。
 - **Management 与 Control 职责**：Management API 的 `/projects/:id/knowledge` 提供按项目授权的目录、版本、work、评测、usage/feedback、receipt 查询、来源项目管理者的精确 Skill 授权与不可逆撤销（grant 校验版本已审批，不能以授权激活 candidate），以及人工点赞/踩/评语接口（`GET /projects/:id/knowledge/:itemId/human-reviews`、`PUT /projects/:id/knowledge/:itemId/human-review`、`DELETE /projects/:id/knowledge/:itemId/human-review`；写操作要求 `projects:write` 且非 `viewer`，每条目每操作者一票并写审计，与 `project_knowledge_usages` 及自动淘汰完全隔离）；`GET /knowledge` 提供按当前身份项目作用域与版本来源可见性在分页前过滤的跨项目知识目录；两类目录接口均支持分页前 `sort=helpful|updated|human_up|human_down|adoptions|hits|reads|inapplicable|failure|unrated` 与 `order=desc|asc`（默认 `sort=helpful`、`order=desc` 按 Agent 有用评价倒序，可选按更新时间、人工赞踩或当前可见生效版本的采纳/命中/读取/不适用/无用/未评价计数升降序，同分按 `updated_at DESC, id DESC` 兜底）及 `keywords_json` 标签检索。Job-scoped Control 提供搜索/读取、请求整理、提案、评测、审查与反馈；平台推导 project/Job/Attempt/stage，只读输入受冻结 manifest、audience 与当前权限约束。
@@ -592,7 +612,8 @@ Control `graph_query` 支持分页只读 `plan_gap`，`submit_hub_decision` / `r
 - **覆盖缺口与修复纪律**：当前仅部分 Control schema/语义校验路径构造完整 envelope，auth、allowlist、部分状态错误及 Hub/Verify/Completion Gate 尚未完全统一（登记于 [D-03 实现债务](12-risks-and-tech-debt.md#2-当前实现债务)，不反向缩小规范）。模型可修正错误须重读当前状态并换新 proposal revision 与 `Idempotency-Key`；瞬态错误遵守 retry delay；未知效果禁止自动重放。
 - **本地缺 done 诊断（#951 / #1624）**：`executeReal` 运行结束后本地未观察到 done 时使用 `AGENT_COMPLETION_UNOBSERVED`，原 runner 或语义错误保留原分类。诊断写入现有 Job Evidence stream 并按项目/Job 权限读取，不新增公开 transcript 或恢复接口；原控制回执经 Job/Attempt/snapshot/receipt identity 校验后只投影元数据，结束前最近一次宿主控制面拒绝仅以脱敏操作名、错误码及白名单 `analysis_complete_gate` 阻塞键透传至用户可见消息，不透传自由文本；接纳或 done 事件不代表 Job 最终成功，读取不可用不代表零用量或可重放。终态 token 失效后由有权用户经 Job 详情/证据排查，见[完成失败诊断](../AGENT_REPAIR_LIFECYCLE.md#完成失败诊断候选951)。
 - **领域反馈与幂等**：Knowledge/Skill runtime 拒绝保留领域分类与 `next_action`，生命周期失效与权限/撤销拒绝不得降级为可修正（见[知识拒绝反馈](../PROJECT_KNOWLEDGE.md#knowledgeskill-拒绝反馈903-切片)）。Control handler 返回稳定 code 与人类可读消息，不透传下游原文；限流与未建结果瞬态失败不缓存虚假成功，无跨重启通用 receipt 查询 API。
-- **状态引用与完成门反馈**：`submit_hub_decision` 的可修正 `invalid_node_ref` 仅在 Canvas 存在且 token 允许 `graph_query` 时返回当前 Job principal 的 `current_state_ref`（GET 只读 schema，需按 `next_action` POST 有界查询，不授新权限或图版本锁，见 [C0 边界](../REPAIR_FEEDBACK_DONE_REPAIR.md)）。`graph_query` 额外返回按 Hub 决策态事实计算的语义版本 `hub_decision_revision`（`hrev:<16-hex>`，排除常规进度日志、节点坐标与当前执行 Hub 自身，见 [`decision-revision.ts`](../../apps/scheduler/src/domains/hub-orchestration/decision-revision.ts)）；`submit_hub_decision` 可选携带 `expected_revision`，在 `preflight` 与最终 `apply` 事务中冲突时返回 `hub_decision_revision_conflict`（`model_correctable`、附带 `current_revision` 与受限于既有 `graph_query` 权限的 `current_state_ref`，#1543）。Hub `complete` 被完成门拒绝时保 `invalid_payload` / `complete` 路径并通过 `repair.expected` 返回有界缺失项（含 `active_work`、`active_attempt`、`unsettled_effect`、`no_role_work`、Finding 收敛与未闭环验证轮次计数，不含自由文本或内部错误，见 [C1 边界](../REPAIR_FEEDBACK_DONE_REPAIR.md) 与 [`close-gate.ts`](../../apps/scheduler/src/domains/hub-orchestration/close-gate.ts)）。
+- **状态引用与完成门反馈**：`submit_hub_decision` 的可修正 `invalid_node_ref` 仅在 Canvas 存在且 token 允许 `graph_query` 时返回当前 Job principal 的 `current_state_ref`（GET 只读 schema，需按 `next_action` POST 有界查询，不授新权限或图版本锁，见 [C0 边界](../REPAIR_FEEDBACK_DONE_REPAIR.md)）。`graph_query` 返回决策态版本 `hub_decision_revision`（`hrev:<16-hex>`），排除进度、坐标和当前任务自写。其他任务、无归属记录、人工消息到达及后续验证、处置和撤销仍影响版本，见 [`decision-revision.ts`](../../apps/scheduler/src/domains/hub-orchestration/decision-revision.ts)。
+- **决策版本冲突（#1543、#2197）**：携带 `expected_revision` 时，`submit_hub_decision` 预检与 `mark_job_done` 接收前均检查版本。冲突返回 `hub_decision_revision_conflict`、`model_correctable` 和 `current_revision`。完成提案被拒绝后，仅对应的旧决策失效，历史回执不可恢复该决策。授权允许时按 `current_state_ref` 调用 `graph_query`，重新评估并携带新版本重提决策，再按反馈递增完成提案版本。每份新提案使用新的幂等键。退出后仍可能发生[最终事务冲突](06-runtime-view.md#非正常路径)。Hub `complete` 被完成门拒绝时保 `invalid_payload` / `complete` 路径并通过 `repair.expected` 返回有界缺失项（含 `active_work`、`active_attempt`、`unsettled_effect`、`no_role_work`、Finding 收敛与未闭环验证轮次计数，不含自由文本或内部错误，见 [C1 边界](../REPAIR_FEEDBACK_DONE_REPAIR.md) 与 [`close-gate.ts`](../../apps/scheduler/src/domains/hub-orchestration/close-gate.ts)）。
 
 ## Gateway、流和导入接口
 

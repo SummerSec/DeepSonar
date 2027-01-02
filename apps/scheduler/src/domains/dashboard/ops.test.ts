@@ -42,7 +42,6 @@ function ops(overrides: Partial<Parameters<typeof buildDashboardOps>[0]> = {}) {
         status: "failed",
         started_at: "2026-08-18T02:00:00.000Z",
         finished_at: "2026-08-18T02:05:00.000Z",
-        error: "provision exploded",
       },
       {
         type: "review",
@@ -57,6 +56,7 @@ function ops(overrides: Partial<Parameters<typeof buildDashboardOps>[0]> = {}) {
         finished_at: "2026-08-18T04:00:00.000Z",
       },
     ],
+    attemptFailures: [],
     waitingHuman: 1,
     globalCap: 4,
     ...overrides,
@@ -149,8 +149,25 @@ test("duration ignores Jobs that never started, and confirmed_vuln is not open h
   assert.equal(body.jobs.duration.count, 3);
   assert.equal(body.jobs.duration.avg_ms, Math.round((600_000 + 300_000 + 60_000) / 3));
   assert.deepEqual(body.findings.open_high_risk.items, []);
-  assert.ok(body.jobs.failure_reasons.some((item) => item.key === "timeout"));
-  assert.ok(body.jobs.failure_reasons.some((item) => item.key === "cancelled"));
+  assert.deepEqual(body.jobs.failure_reasons, [], "作业错误原文和取消状态不作为失败执行的原因");
+  assert.deepEqual(body.jobs.manual_recovery, { manual_rerun: 0, recovered: 0, ratio: null });
+});
+
+test("人工恢复比例只统计来源明确且下一次执行成功的失败记录", () => {
+  const { jobs } = ops({ attemptFailures: [
+    { failure_code: "sandbox_start_failed", recovery: "manual_rerun", recovered: true, count: 1 },
+    { failure_code: "sandbox_start_failed", recovery: "manual_rerun", recovered: false, count: 2 },
+    { failure_code: "provision_retry", recovery: "auto_provision_retry", recovered: true, count: 3 },
+    { failure_code: "pi_stream_truncated", recovery: "auto_retry", recovered: true, count: 1 },
+    { failure_code: "pi_stream_truncated", recovery: "auto_retry", recovered: false, count: 1 },
+    { failure_code: "egress_port_conflict", recovery: "unknown", recovered: false, count: 1 },
+    { failure_code: "timeout", recovery: "none", recovered: false, count: 1 },
+  ] });
+  assert.deepEqual(jobs.manual_recovery, { manual_rerun: 1, recovered: 5, ratio: 0.2 });
+  assert.deepEqual(jobs.failure_reasons, [
+    { key: "provision_retry", count: 3 }, { key: "sandbox_start_failed", count: 3 },
+    { key: "pi_stream_truncated", count: 2 }, { key: "egress_port_conflict", count: 1 }, { key: "timeout", count: 1 },
+  ]);
 });
 
 test("unlimited global quota has no utilization denominator", () => {

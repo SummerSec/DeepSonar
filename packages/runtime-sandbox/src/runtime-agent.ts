@@ -17,7 +17,7 @@ import type {
 import {
   applyRuntimeOutput,
   parsePiJsonlRecord,
-  piRpcMaxEventBytes,
+  PI_RPC_HARD_MAX_BYTES,
   PiJsonlFramer,
   requireAgentCliRuntimeAdapter,
   type AgentCliRuntimeSnapshot,
@@ -29,7 +29,7 @@ import { StdinClosedBeforeWriteError, assertWorkspaceWritePath, shellQuote, type
 import { PiRpcDriver } from "./pi-rpc-driver.js";
 import { PiLengthRecovery, PI_LENGTH_RECOVERY_MESSAGE, PI_LENGTH_COMPACTION_INSTRUCTIONS,
   piRecoveryGuardReason, type PiRecoveryAction, type RuntimeModelBudget } from "./pi-length-recovery.js";
-import { PiRpcChunkAssembler, isPiRpcChunkFrame, piRpcChunkingEnabled, type PiRpcChunkFrame } from "./pi-rpc-chunking.js";
+import { PI_RPC_SENDER_PATH, PiRpcChunkAssembler, PiRpcSenderErrors, isPiRpcChunkFrame, piRpcSenderSource, piRpcSliceBytes, type PiRpcLimits } from "./pi-rpc-chunking.js";
 import { createStdinCloseKiller } from "./runtime-stdin-close.js";
 import { PiObservationalMemoryTextRedactor } from "./pi-observational-memory.js";
 import { redactPiObservationalMemory, redactPiObservationalMemoryText } from "@deepsonar/shared-types";
@@ -131,6 +131,8 @@ export interface RealAgentSpec {
   subAgents?: AgentSubAgentConfig[];
   /** Pi 仅显式加载由 Scheduler 冻结的 Extension，项目 .pi 不参与自动发现。 */
   piExtensions?: readonly string[];
+  /** 同一 Job 的启动和恢复共用这份冻结值，不再查询执行机环境。 */
+  piRpc?: PiRpcLimits;
   /** 平台冻结的单条 Shell 命令超时（秒），跨受治理 CLI 统一生效（仅限 bash/shell 命令）。 */
   shellCommandTimeoutSec?: number;
   /** 本 Job 动态工作区：指令文件、Provider 配置等；只允许 /workspace 下的绝对路径。 */
@@ -1149,6 +1151,8 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   if (controlCliEnabled) cliEnv[DEEPSONAR_CONTROL_CLI_ENV] = DEEPSONAR_CONTROL_CLI_PATH;
   const piMainBudgetEnabled = spec.provider === "pi" && Boolean(cliEnv.DEEPSONAR_REQUEST_POLICY_UPSTREAM);
   const runtimeSupportFiles: Array<[string, string]> = [];
+  const piRpc = spec.provider === "pi" ? spec.piRpc : undefined;
+  if (piRpc?.rpc_chunking) runtimeSupportFiles.push([PI_RPC_SENDER_PATH, piRpcSenderSource(piRpc)]);
   if (cliEnv.DEEPSONAR_REQUEST_POLICY_UPSTREAM) {
     if (!cliEnv.DEEPSONAR_GATEWAY_TOKEN_FILE) throw new Error("MODEL_REQUEST_POLICY_TOKEN_MISSING");
     runtimeSupportFiles.push([MODEL_REQUEST_POLICY_PATH, MODEL_REQUEST_POLICY_SOURCE]);
@@ -1209,6 +1213,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     }
   };
   const adapterContext = {
+    piRpc,
     host: observeRuntimeProcesses(host, secretValues, spec.onEvent, spec.onProcessDiagnostic),
     cwd: "/workspace",
     env: cliEnv,
@@ -1425,20 +1430,21 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
       let resumedInput: string | undefined;
       let processError: unknown;
       let extensionLoadTail = "";
-      const piFramer = spec.provider === "pi" ? new PiJsonlFramer(piRpcMaxEventBytes()) : undefined;
-      // #944: opt-in reassembly; its deadline timer also fails a silent stream.
-      const piChunks = spec.provider === "pi" && piRpcChunkingEnabled()
-        ? new PiRpcChunkAssembler({ onExpire: () => {
+      const piFramer = spec.provider === "pi" ? new PiJsonlFramer(piRpc?.rpc_max_event_bytes) : undefined;
+      const piChunks = piRpc?.rpc_chunking
+        ? new PiRpcChunkAssembler({ chunkBytes: piRpcSliceBytes(piRpc), onExpire: () => {
             processError ??= new Error("PI_RPC_CHUNK_INCOMPLETE");
             fatalOutputError ??= "PI_RPC_CHUNK_INCOMPLETE";
             void exec.kill("output_capture_failure").catch((err) => warnSwallowedError("runtime-agent", "kill_on_chunk_timeout", err));
           } })
         : undefined;
+      const senderErrors = piChunks ? new PiRpcSenderErrors() : undefined;
       try {
         for await (const chunk of exec) {
           await streamCheckpoint();
           if (chunk.type === "stderr") {
             const stderrChunk = chunk.chunk ?? "";
+            senderErrors?.push(stderrChunk);
             attemptStderrTail = (attemptStderrTail + stderrEvidence.push(stderrChunk)).slice(-2000);
             if (omEnabled || piMainBudgetEnabled) {
               extensionLoadTail += stderrChunk;
@@ -1489,12 +1495,20 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               continue; // CLI 的非 JSON 噪音行；后续合法行继续处理
             }
             let record = parsedLine.parsed;
-            let recordBytes = frame.bytes;
-            if (piChunks && isPiRpcChunkFrame(record)) {
-              const reassembled = piChunks.accept(record as unknown as PiRpcChunkFrame);
-              if (!reassembled) continue; // still buffering this record
-              record = reassembled;
-              recordBytes = Buffer.byteLength(JSON.stringify(record), "utf8");
+            let eventFrame = frame;
+            if (piFramer && isPiRpcChunkFrame(record)) {
+              if (!piChunks) throw new Error("PI_RPC_CHUNK_DISABLED");
+              const payload = piChunks.accept(record);
+              if (!payload) continue;
+              eventFrame = piFramer.reassembled(payload);
+              record = parsePiJsonlRecord(eventFrame.line, PI_RPC_HARD_MAX_BYTES, true);
+              if (record.type === "agent_end" && eventFrame.bytes > piFramer.limit) throw new Error("PI_RPC_MESSAGE_TOO_LARGE");
+            }
+            const recordBytes = eventFrame.bytes;
+            piFramer?.observeRecord(record);
+            if ("originalBytes" in eventFrame) {
+              spec.onEvent?.({ type: "runtime.diagnostic", code: "pi_rpc_agent_end_deduplicated",
+                original_bytes: eventFrame.originalBytes, retained_bytes: recordBytes });
             }
             if (spec.readOnlyConversation && runtimeOutputShowsToolActivity(record)) {
               checkpointBlocked = true;
@@ -1741,6 +1755,8 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
         piChunks?.dispose();
       }
       attemptStderrTail = (attemptStderrTail + stderrEvidence.flushPending()).slice(-2000);
+      // 只在发送进程异常退出时采信本轮标记，独立于跨轮共享的脱敏证据预算。
+      if (attemptExitCode !== 0) fatalOutputError ??= senderErrors?.last;
       if (adapter.outputMode === "plain-final" && !processError) {
         const plainResult = normalizePlainFinalOutput(
           stdoutBuffer,
@@ -1784,7 +1800,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
           : attemptOutcome.runnerErrorSource;
         runnerErrorCode = adapter.outputMode === "plain-final" ? undefined : attemptOutcome.runnerErrorCode;
       }
-      if (!spec.readOnlyConversation && !resumedExec && !semanticError && !piRecoveryStopped && attemptOutcome.error) {
+      if (!spec.readOnlyConversation && !resumedExec && !semanticError && !fatalOutputError && !piRecoveryStopped && attemptOutcome.error) {
         const reason = classifyCliSessionResumeError(attemptOutcome.error);
         if (reason === "context_window_exceeded") {
           const notice = "context_window_exceeded:compaction_required";

@@ -6,7 +6,7 @@ import { preferInnerJsonErrorMessage } from "./embedded-error-message.js";
 import type { RuntimeHost, RuntimeProcess } from "./runtime-host.js";
 import { PI_MEMORY_IMAGE_GUARD_SOURCE } from "./pi-memory-image-guard.js";
 import { isPiObservationalMemoryCustomType, redactPiObservationalMemoryText } from "@deepsonar/shared-types";
-import { isPiObservationalMemoryExpectedWorkerFailure } from "./pi-observational-memory.js";
+import { piOmWorkerStatus } from "./pi-observational-memory.js";
 import { isCorrectablePiCompactionError } from "./pi-length-recovery.js";
 import {
   COMPLETION_ALREADY_ACCEPTED_CODE,
@@ -16,6 +16,7 @@ import {
   isPiMessageCompletionRefusal,
 } from "./completion-refusal.js";
 import { PI_MAIN_REQUEST_BUDGET_PATH } from "./pi-main-request-budget.js";
+import { PI_RPC_SENDER_PATH, type PiRpcLimits } from "./pi-rpc-chunking.js";
 import { modelRequestPolicyCommand } from "./model-request-policy.js";
 import { prependControlCliPath } from "./control-cli.js";
 import { DSH_REQUEST_BUDGET_IMAGE_GUARD_SOURCE } from "./dsh-runtime-image-guard.js";
@@ -116,6 +117,7 @@ export interface AdapterStartContext {
   contextIdentity?: ContextIdentity;
   /** 仅允许加载已由 Scheduler 冻结的 Pi Extension 绝对路径。 */
   piExtensions?: readonly string[];
+  piRpc?: PiRpcLimits;
   /** 平台冻结的单条 Shell 命令超时（秒）；所有受治理 CLI 适配器必须消费此契约（仅限 bash/shell 命令）。 */
   shellCommandTimeoutSec?: number;
 }
@@ -205,7 +207,7 @@ export const CONTROL_RUNTIME_CAPABILITIES: readonly (keyof AgentCliCapabilities)
  *
  * 1MB 的旧上限会让 `cat large.js` / `curl` 整页 / `rg` 全仓这类大输出把 Job 直接判失败
  * （`PI_RPC_MESSAGE_TOO_LARGE`），而这正是审计最需要证据的维度。默认放宽到 8MB，
- * 并允许 `DEEPSONAR_PI_RPC_MAX_EVENT_BYTES` 在 1MB–64MB 之间覆盖。
+ * 并允许 `DEEPSONAR_PI_RPC_MAX_EVENT_BYTES` 在 1 MiB–256 MiB 之间覆盖。
  */
 export const PI_RPC_MAX_EVENT_BYTES_DEFAULT = 8 * 1024 * 1024;
 /** #944: operators may raise the per-event bound up to the 256 MiB hard cap. */
@@ -263,20 +265,20 @@ const PI_RPC_EVENT_TYPES = new Set([
   "follow_up",
 ]);
 
-export function parsePiJsonlRecord(line: string, maxBytes = piRpcMaxEventBytes()): Record<string, unknown> {
+export function parsePiJsonlRecord(line: string, maxBytes = piRpcMaxEventBytes(), reassembled = false): Record<string, unknown> {
   if (Buffer.byteLength(line, "utf8") > maxBytes) throw new Error("PI_RPC_MESSAGE_TOO_LARGE");
   if (!line) throw new Error("PI_RPC_EMPTY_FRAME");
   let value: unknown;
   try {
     value = JSON.parse(line);
   } catch {
-    throw new Error("PI_RPC_INVALID_JSON");
+    throw new Error(reassembled ? "PI_RPC_CHUNK_INVALID_JSON" : "PI_RPC_INVALID_JSON");
   }
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("PI_RPC_RECORD_NOT_OBJECT");
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(reassembled ? "PI_RPC_CHUNK_RECORD_NOT_OBJECT" : "PI_RPC_RECORD_NOT_OBJECT");
+  }
   const record = value as Record<string, unknown>;
-  // #944: chunk frames are validated (id/seq/total/base64/size) by the assembler,
-  // not by the event allowlist, so they pass through here untouched.
-  if (record.type === "chunk") return record;
+  if (!reassembled && record.type === "chunk") return record;
   if (typeof record.type !== "string" || !PI_RPC_EVENT_TYPES.has(record.type)) {
     throw new Error("PI_RPC_UNEXPECTED_EVENT");
   }
@@ -624,13 +626,11 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
     const message = line.message && typeof line.message === "object" && !Array.isArray(line.message)
       ? line.message as Record<string, unknown>
       : undefined;
-    if (message?.role === "custom" && message.customType === "deepsonar.om.status") {
-      const details = message.details as Record<string, unknown> | undefined;
-      if (details?.fallback === "native_compaction" && isPiObservationalMemoryExpectedWorkerFailure(details)) {
-        return [{ type: "runtime.diagnostic", code: "pi_om_worker_degraded",
-          failure_class: "expected_worker", fallback: "native_compaction" }];
-      }
-      return fail("PI_OM_PROTOCOL_STATUS_INVALID");
+    const omStatus = piOmWorkerStatus(message);
+    if (omStatus === "invalid") return fail("PI_OM_PROTOCOL_STATUS_INVALID");
+    if (omStatus === "degraded") {
+      return [{ type: "runtime.diagnostic", code: "pi_om_worker_degraded",
+        failure_class: "expected_worker", fallback: "native_compaction" }];
     }
     if (message?.role && message.role !== "assistant") return [];
     // Error updates recurse here; repeated error message_end must keep the original baseline.
@@ -742,6 +742,7 @@ async function sandboxPi(host: RuntimeHost, context: AdapterStartContext, sessio
   if (launch.provider) command += ` --provider ${shellQuote(launch.provider)}`;
   if (context.reasoning) command += ` --thinking ${shellQuote(context.reasoning)}`;
   if (context.systemPromptPath) command += ` --append-system-prompt \"$(cat ${shellQuote(context.systemPromptPath)})\"`;
+  if (context.piRpc?.rpc_chunking) command = `node ${shellQuote(PI_RPC_SENDER_PATH)} ${command}`;
   const launched = prependControlCliPath(command, context.env);
   return host.runAsync(modelRequestPolicyCommand(launched, context.env), { cwd: context.cwd, env: context.env });
 }

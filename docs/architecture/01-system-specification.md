@@ -126,9 +126,9 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：Hub 必须在角色 Job 终态后按事件触发下一轮或 Report；Verify 等待证据时必须按证据签名/门禁指纹唤醒，重复无进展达到配置上限时必须记录停止原因并可请求人工，不得静默空转。
 - **决策来源**：事件驱动避免定时轮询，证据未变化时需要明确阻塞而不是无限派发。
-- **实现状态**：as-built；无进展上限见[配置](../../apps/scheduler/src/config.ts)，预算和暂停原因均持久化。#1002 P0-3 普通自动/idle/非人工 force 唤醒在 Canvas 锁内拒绝已停止 objective 的后继 Hub；不改写历史人工等待或 unknown effect，显式 run-hub-now 与 completion recovery 仍由原准入约束；Finding 评论 request_hub 在已停止 objective 下先返回 plan_objective_stopped，保留评论但不写人工节点或清除暂停原因。
+- **实现状态**：as-built；无进展上限见[配置](../../apps/scheduler/src/config.ts)，预算和暂停原因均持久化。#2197 的[决策版本冲突](09-interface-specs.md#稳定错误和-repairfeedback)优先在原会话修正，最终事务冲突按[非正常路径](06-runtime-view.md#非正常路径)有界唤醒。#1002 P0-3 普通自动/idle/非人工 force 唤醒在 Canvas 锁内拒绝已停止 objective 的后继 Hub；不改写历史人工等待或 unknown effect，显式 run-hub-now 与 completion recovery 仍由原准入约束；Finding 评论 request_hub 在已停止 objective 下先返回 plan_objective_stopped，保留评论但不写人工节点或清除暂停原因。
 - **代码入口**：[Hub 编排](../../apps/scheduler/src/domains/hub-orchestration/application.ts)、[Hub 策略](../../apps/scheduler/src/domains/hub-orchestration/policy.ts)、[配置](../../apps/scheduler/src/config.ts)、[Reaper Kernel 门禁停止](../../apps/scheduler/src/domains/job-lifecycle/hub-platform-stop.ts)。
-- **验证证据**：`pnpm ci:unit:bounded-contexts`、`pnpm ci:integration:convergence-recovery`、`pnpm ci:smoke:convergence`；#1002 P0-3 的现有 Hub characterization 与 `plan-execution-stops.integration.test.ts` 已接 `ci:unit:bounded-contexts` / `ci:integration:plan-protocol`。
+- **验证证据**：[#2197 决策版本回归](../../apps/scheduler/src/hub-completion-receipt.integration.test.ts) 接 `pnpm ci:integration:platform-api`。`pnpm ci:unit:bounded-contexts`、`pnpm ci:integration:convergence-recovery`、`pnpm ci:smoke:convergence`；#1002 P0-3 的现有 Hub characterization 与 `plan-execution-stops.integration.test.ts` 已接 `ci:unit:bounded-contexts` / `ci:integration:plan-protocol`。
 
   本分支另接 `ci:integration:completion-recovery` 的真实 Reaper/SQL/Control 拒绝与隔离历史回归，验证当前内核 objective/修正次数/已知 token/原期限证明后的本 Hub 非成功出口；accepted human/完成和人工等待不改、directed grant 的 target 不操作。
 
@@ -259,6 +259,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：可重试的 provision、stream 传输中断或上下文超限在需要重新执行时，必须以有界策略将 Job 重新排队并创建新 Attempt；不得复用已结束的 Attempt 或把未知 Effect 当成安全重试。模型输出 `stopReason=length` 不等于传输中断：已绑定且仍活动的同 Session 可在原权限、完成门、deadline 和预算内有界修正，不重放原输入或未知工具效果。
 - **决策来源**：一次 Attempt 的资源和证据必须可独立结算，重试需要新的身份和审计链。
+- **人工重跑归因（#2092）**：必须按来源执行和直接后继绑定人工操作。失败次数按执行保留。人工重跑与平台自动恢复（含验证交接和原生只读摘要续做）只在来源明确、直接后继成功时计入恢复，设备分档原因与失败分类独立保留。诊断与统计见[接口约定](09-interface-specs.md#按执行归因与恢复统计2092)。
 - **Pi 回复断流（#1684、#1695）**：原生重试结束后仍有 SSE 解析错误时，宿主按失败收口，不追加新一轮指令，不以网关流诊断作为自动重放或继续调用工具的授权。
 - **实现状态**：as-built；Job/Attempt 重试分别计数，外部效果按 replay policy 判定。#958 的 Pi length 走同 Session 状态查询/必要 compact/短反馈，有界计数跨进程恢复不重置，压缩无进展或权限/生命周期停止保留具体原因；[专题](../PI_MODEL_BUDGET_RECOVERY.md)列出源码与回归。
 - **代码入口**：[Attempt application](../../apps/scheduler/src/domains/job-attempt/application.ts)、[Job control rerun](../../apps/scheduler/src/domains/job-control/rerun.ts)、[重试测试](../../apps/scheduler/src/dispatcher-provision-retry.test.ts)。
@@ -439,6 +440,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **规范要求**：项目 Memory 和 Skill 必须保持稳定身份和不可变版本。草稿、候选和评测输入不得进入普通 Job 目录。读取时必须同时满足 Job 冻结权限与当前授权，不得复活原 Job 的 token。
   - **任务关联知识（#2053）**：按任务固定版本授权。生效版不可见时保留可读历史，不返回或检索受限元数据。固定原文不可用时明确标记，不以当前标题代替。两版详情分别加载，任一版读取失败不影响另一版。切换任务或无法重新确认权限时隐藏原有详情。
   - **任务收尾**：`submit_task_knowledge_suggestion` 对普通业务角色默认启用（可通过全局/项目 `platform_tools` 收紧关闭，`hub`/`system` 角色不可用），获授权的业务 Job 可以在原会话中提交有证据的建议。任务成功后在原画布汇总。符合条件的 Memory 直接入库，Skill 保留为候选。操作员可以单独送评，评测结果不自动发布。见[现行契约](../PROJECT_KNOWLEDGE.md)。
+  - **自动下架（#2086）**：项目管理者可通过[项目设置](09-interface-specs.md#项目知识接口752-与项目批次)覆盖闲置天数、确认采用后的负评任务数和闲置启用时间。项目未设置或明确清空的字段继承全局策略。项目存量空值仍按系统默认判定，管理接口必须区分实际值及来源。存量异常不能阻断其他设置读写。管理接口只标明受影响的白名单字段或异常类别，告知人工修正方式。修改时记录脱敏前后值及实际清空范围。恢复宽限期仅限全局配置。
   - **显式整理**：`request_project_knowledge` 仍须校验来源、版本摘要、权限、预算、幂等和未决效果。不得通过反馈绕过准入。
   - **用后评价与下一步指引（#1774）**：实际使用后必须评价所用版本，修订不替代评价。`read_project_knowledge`（含迁移窗口只读别名 `read_project_memory`）与 `pull_skill` 在当前 Job 已授权 `record_knowledge_feedback` 时，在 `usage_ref` 旁附带非阻塞 `feedback_hint`（未授权省略，不扩权）；同时全部 Job Control API 接口（`/capabilities`、`/agent/capabilities_list`、`GET/POST /operations/:operationId` 与 4xx/5xx 拒绝响应，以及 `/openapi.json` 的 `x-deepsonar-note`）统一返回顶层 `note` 告知下一步动作（仅作操作指引，不扩权、不代替门禁，4xx/5xx 含 `repair.next_action` 时保持一致）。`record_knowledge_feedback` 仅记录反馈，返回 `{usage_ref,state:"recorded"}`，不返回 `work_ref`，不创建整理工作。缺评不阻止业务完成；仅拉取不能证明采纳或收益。
   - **独立评测**：需要治理的非复用提案须经过 maker、六类场景各两个独立试验组、evaluator 和 reviewer，才可原子激活。共同材料须显式选择并冻结 `task_inputs`。试验不能读取评分规则或另一组输入；快照收紧工具、网络和角色预加载权限。
@@ -1182,8 +1184,9 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **规范要求**：Scheduler 必须区分 liveness、readiness 和 runtime-image warmup；镜像/依赖未准备好时服务可保持 live 但不得启用 Dispatcher，错误必须可查询并有界退避。
 - **决策来源**：容器存活不等于可安全执行，错误就绪会把资源问题扩大为 Job 失败。
 - **实现状态**：as-built；启动 gate、健康端点和 image readiness 分层。#1892 普通重启期间按原权限开放登录及历史查询，镜像和网关准备好才恢复调度。控制台自动更新进度，下载总量未知时隐藏百分比。#1119/#1046 的创建熔断独立计入真实 create 阶段服务故障与目录创建 500，半开失败冷却指数递增至有界上限，策略经环境正整数校验，计数不授权重放。配置与真实 Dispatcher/受控 runner 到 PG 暂停认领组合回归已接现有 Actions。生产、Worker、外置 Kubernetes 共用鉴权 List 探针并核验端口，Scheduler 使用同一管理接口契约；试运行包与隔离 smoke 携带所需脚本。List 成功与 create 成功分别观测，见 [OpenSandbox 专题](../OPENSANDBOX_1_2_UPGRADE.md#创建熔断与鉴权管理探测1119--1046)。
-- **代码入口**：[readiness](../../apps/scheduler/src/readiness.ts)、[image warmup](../../apps/scheduler/src/runtime-image-warmup.ts)、[readiness tests](../../apps/scheduler/src/readiness.test.ts)。
-- **验证证据**：`pnpm ci:unit:startup-gate`、`pnpm ci:unit:runtime-cleanup`。
+- **管理面故障（#2236）**：Scheduler 存活时仍报告真实就绪状态。OpenSandbox 管理探测失败时，暂停领取新任务并报告脱敏原因和检查时间。调度器合并重探，在暂停、恢复时各记录一次状态变化。即使未启用轮询、没有新任务通知，依赖恢复后也会自动重新检查排队任务。
+- **代码入口**：[readiness](../../apps/scheduler/src/readiness.ts)、[image warmup](../../apps/scheduler/src/runtime-image-warmup.ts)、[管理探针](../../apps/scheduler/src/opensandbox-health.ts)、[readiness tests](../../apps/scheduler/src/readiness.test.ts)。
+- **验证证据**：`pnpm ci:unit:startup-gate`、`pnpm ci:unit:runtime-cleanup`、`pnpm ci:integration:dispatch-limits`。
 
 ### NFR-OPS-002 Reaper 与运行时超时配置
 

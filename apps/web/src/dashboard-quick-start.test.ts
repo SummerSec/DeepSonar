@@ -377,7 +377,7 @@ test("#969 real quick-start preflight shows safe model conflicts without creatin
     ok: true, ready: true, version: "fixture", ts: 0,
     runtime_images: { status: "ready", required: 0, attempt: 1, error: null, retry_at: null },
     dispatcher: { enabled: true, started_at: null },
-    opensandbox: { level: "skipped", domain: "", ready: true },
+    opensandbox: { level: "skipped", ready: true, error: null, checkedAt: null },
   });
   api.readiness = async (projectId) => {
     assert.equal(projectId, project.id, "both submitted preflights belong to project A");

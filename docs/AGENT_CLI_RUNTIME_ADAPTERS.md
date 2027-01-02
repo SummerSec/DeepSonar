@@ -416,10 +416,11 @@ Pi 1.6.0 对 `assistant` / `user` / `toolResult` 都发顶层 `message_start`（
 
 ### Pi 大输出与证据（#765）
 
-Framer 按 LF 逐帧累计字节，惰性消费每帧；单次 SDK chunk 再大也只按 16Ki 字符/字节切片扫描。
-帧默认上限、硬上限和分片开关以 [Pi RPC 专题](PI_RPC_PAYLOAD_LIMITS.md#1-帧层上限与分片)及对应代码常量为准；parser 使用同一实例上限。
-缓冲只保留一帧，JSON 解析和保存时会有有界副本（硬上限不是进程 RSS 承诺）。SDK 已分配的输入 chunk 不计入 framer 缓冲。
+Job 创建时冻结 Pi 传输配置；启动和恢复都在沙箱内用[发送进程](../packages/runtime-sandbox/src/pi-rpc-chunking.ts)包装固定 CLI，显式关闭时直接启动 Pi。分片前后只传输原始事件字节，不改模型请求或工具结果。
+宿主按 LF 逐帧累计字节，惰性消费每帧。帧解析器与重组器分别限额，片长计入 base64 与包装开销。重组后重新校验 UTF-8、JSON 和事件白名单；嵌套分片、缺片和异常片均拒绝。具体配置见 [Pi RPC 专题](PI_RPC_PAYLOAD_LIMITS.md#1-帧层上限与分片)。
+单次 SDK chunk 再大也只按 16Ki 字符/字节切片扫描。SDK 输入、重组、JSON 解析和保存会占用额外内存，硬上限不是进程 RSS 承诺。
 不根据前缀、正则或嵌套 `type` 猜类型，不丢弃合法控制事件。
+超出单事件上限时，仅对[整帧核验一致的重复尾帧](PI_RPC_PAYLOAD_LIMITS.md#重复尾帧2198)省去 `agent_end.messages`，不重复归档。它不能代替 `agent_settled` 或完成回执。
 
 超过 1MiB 且在硬上限内的完整帧先通过 JSON/事件类型校验，保存完整**脱敏后的 JSON 事件**到
 `/workspace/.deepsonar-rpc-output/pi-rpc-<run UUID>-<sequence>.json`，同时在 Scheduler 写入
@@ -516,6 +517,8 @@ Pi 的普通摘要或回合前缀摘要流损坏时，宿主记录 `PI_AUTO_COMP
 即使复用不可变的 `src-*` 镜像，基础镜像 CI 也始终运行官方 DSH SDK profile 冒烟测试。Docker 使用 `--network none`。容器内仅监听回环地址的模拟 Gateway 验证原生 bash、PTC、原生子代理的路由、token 和推理配置继承、同进程 follow-up、v4 持久化、拒绝跨进程恢复和有界关闭。测试不使用真实模型端点或凭据。
 
 CI 失败注释最多保留冒烟测试 stderr 的最后 8 KiB。运行时 CLI 的 stderr 单独处理：精确脱敏密钥后，按 `runtime.stderr` 分块写入归一化证据，总上限为 1 MiB，截断时明确记录。Job 错误只保留简短的尾部摘要。
+
+[Pi 分片发送错误](PI_RPC_PAYLOAD_LIMITS.md#发送侧与冻结依据)的判定独立于证据留存和尾部摘要。恢复进程重新识别错误标记，不继承上一进程的错误码或半行；脱敏证据预算仍由全程共享。
 
 完整模型回合的 OpenSandbox 厂商端到端测试（E2E）仍需对应的 Provider 凭据。凭据不可用必须与适配器或解析器失败分开报告。模拟 LLM 不能替代该验证。
 

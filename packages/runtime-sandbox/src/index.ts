@@ -464,7 +464,10 @@ export type {
 export {
   AGENT_CLI_RUNTIME_ADAPTERS,
   CONTROL_RUNTIME_CAPABILITIES,
+  PI_RPC_HARD_MAX_BYTES,
+  PI_RPC_MAX_EVENT_BYTES_DEFAULT,
   PiJsonlFramer,
+  piRpcMaxEventBytes,
   agentCliIdsCompatibleWithImage,
   applyRuntimeOutput,
   applyRuntimeOutputText,
@@ -484,11 +487,10 @@ export {
   PI_RPC_CHUNK_MAX_PENDING,
   PI_RPC_CHUNK_TIMEOUT_MS,
   PI_RPC_CHUNK_TYPE,
-  PI_RPC_CHUNKING_ENV,
+  PI_RPC_CHUNK_MIN_BYTES,
   PiRpcChunkAssembler,
-  chunkPiRpcRecord,
   isPiRpcChunkFrame,
-  piRpcChunkingEnabled,
+  type PiRpcLimits,
   type PiRpcChunkFrame,
 } from "./pi-rpc-chunking.js";
 export { ACK_MEMORY, MAX_ACK_RETRIES, RETRYABLE_COMMANDS } from "./pi-rpc-driver.js";

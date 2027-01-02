@@ -198,6 +198,11 @@ mock.module(new URL("./runtime.js", import.meta.url), { namedExports: { ...runti
   runner: { ensureHost: async () => host },
 } });
 const core = await import("./core.js");
+let ingestion: Pick<typeof core, "preflightDeferredSemanticEvent" | "ingestEvent" | "ingestEventBundle"> | undefined;
+export function usePostgresIngestion(application: NonNullable<typeof ingestion>) {
+  ingestion = application;
+  operations.push("graph_query", "emit_fact");
+}
 mock.module(new URL("./core.js", import.meta.url), { namedExports: { ...core,
   rolesForProject: async () => [{ name: "audit", title: "Audit", description: "Offline role" }],
   rulesForProject: async () => ({ minVerifySeverity: "low", maxIntentsPerDecision: 8 }),
@@ -205,12 +210,19 @@ mock.module(new URL("./core.js", import.meta.url), { namedExports: { ...core,
     assert.equal(actualJob, jobId); assert.equal(sandboxId, "offline-sandbox");
     if (publication.current === false) throw new Error("shared_asset_publish_job_not_running");
   },
-  preflightDeferredSemanticEvent: async (_job: string, type: string) => {
+  preflightDeferredSemanticEvent: async (id: string, type: "human" | "hub_decision", payload: unknown) => {
+    if (ingestion) return ingestion.preflightDeferredSemanticEvent(id, type, payload);
     assert.ok(type === "human" || type === "hub_decision");
     await preflight(type);
   },
-  ingestEvent: async (_job: string, event: EventEnvelopeInput) => { events.push(event); },
-  ingestEventBundle: async (_job: string, bundle: EventEnvelopeInput[]) => { bundleCalls++; events.push(...bundle); },
+  ingestEvent: async (id: string, event: EventEnvelopeInput) => {
+    if (ingestion) return ingestion.ingestEvent(id, event);
+    events.push(event);
+  },
+  ingestEventBundle: async (id: string, bundle: EventEnvelopeInput[]) => {
+    bundleCalls++; events.push(...bundle);
+    if (ingestion) return ingestion.ingestEventBundle(id, bundle);
+  },
 } });
 const sharedAssets = await import("./domains/shared-assets/index.js");
 mock.module(new URL("./domains/shared-assets/index.js", import.meta.url), { namedExports: { ...sharedAssets,
@@ -375,7 +387,7 @@ export async function runExecutor(act: (runnerOptions: Parameters<typeof runtime
   publication = {}; publishedInputs = []; workspaceReads = 0; handoffCalls = [];
   events = []; diagnosticRows = []; runnerCalls = 0; bundleCalls = 0; preflight = async () => {}; gate = undefined; scenario = act;
   const token = "offline-capability";
-  try { await executeReal(jobId, "audit", { jobId, token, operationIds: operations, env: {
+  try { await executeReal(jobId, ingestion ? "hub_reason" : "audit", { jobId, token, operationIds: operations, env: {
     DEEPSONAR_JOB_ID: jobId, DEEPSONAR_API_TOKEN: token,
     DEEPSONAR_API_BASE_URL: `${config.platformApi.sandboxUrl.replace(/\/$/, "")}/jobs/${jobId}`,
   } } as Parameters<typeof executeReal>[2]);

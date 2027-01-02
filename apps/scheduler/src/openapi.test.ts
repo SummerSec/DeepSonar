@@ -151,7 +151,7 @@ test("Job detail declares the nullable per-attempt recovery values returned by t
   const detail = paths["/jobs/{id}"].get.responses["200"].content["application/json"].schema;
   const recovery = detail.properties.device_binding.properties.attempts.items.properties.recovery;
   assert.equal(recovery.nullable, true);
-  assert.deepEqual(recovery.enum, ["auto_provision_retry", "manual_rerun", "none", "unknown", null]);
+  assert.deepEqual(recovery.enum, ["auto_provision_retry", "auto_retry", "manual_rerun", "none", "unknown", null]);
 });
 
 test("强制释放租约要求平台释放数与逐 rig 推送数组", () => {
@@ -204,6 +204,59 @@ test("credential OpenAPI exposes safe metadata, health and impact/model APIs", (
     type: "string",
     enum: ["unknown", "ok", "error"],
   });
+});
+
+test("#2086 项目知识下架设置的 PATCH 输入可清空，GET 和 PATCH 响应子字段非空且标明来源", () => {
+  const { paths } = buildOpenApiDocument();
+  const knowledge_retirement = {
+    type: "object", nullable: true, additionalProperties: false,
+    properties: {
+      idle_days: { type: "integer", nullable: true, minimum: 1, maximum: 3650 },
+      negative_tasks: { type: "integer", nullable: true, minimum: 1, maximum: 1000 },
+      enabled_at: { type: "string", nullable: true },
+    },
+  };
+  const source = { enum: ["project", "project_null", "project_invalid", "global", "system_default"] };
+  const knowledge_retirement_issue = {
+    readOnly: true, additionalProperties: false, required: ["status", "problems", "repair"],
+    properties: {
+      status: { enum: ["needs_repair"] },
+      problems: { items: { enum: ["idle_days", "negative_tasks", "enabled_at", "unknown_keys", "invalid_structure"] } },
+      repair: { type: "string" },
+    },
+  };
+  const threshold = { properties: { value: { type: "integer" }, source } };
+  const effective_knowledge_retirement = {
+    readOnly: true, additionalProperties: false, required: ["idle_days", "negative_tasks", "enabled_at"],
+    properties: {
+      idle_days: threshold, negative_tasks: threshold,
+      enabled_at: { properties: { value: { format: "date-time" }, source, provisional: { type: "boolean" } } },
+    },
+  };
+  const content = { "application/json": { schema: { properties: { knowledge_retirement } } } };
+  const responseFields = {
+    idle_days: { type: "integer", minimum: 1, maximum: 3650 },
+    negative_tasks: { type: "integer", minimum: 1, maximum: 1000 },
+    enabled_at: { type: "string" },
+  };
+  const responses = { "200": { content: { "application/json": { schema: {
+    required: ["knowledge_retirement", "effective_knowledge_retirement"],
+    properties: { knowledge_retirement: { ...knowledge_retirement, properties: responseFields }, effective_knowledge_retirement, knowledge_retirement_issue },
+  } } } } };
+  const badRequest = { content: { "application/json": { schema: { required: ["error"] } } } };
+  const badPatch = { content: { "application/json": { schema: {
+    required: ["error"], properties: { knowledge_retirement_issue, issues: { type: "array" }, error_code: { type: "string" } },
+  } } } };
+  const expected = { "/projects/{id}/settings": {
+    get: { "x-deepsonar-scope": "agents:read", responses: { ...responses, "400": badRequest } },
+    patch: { "x-deepsonar-scope": "agents:write", requestBody: { content }, responses: { ...responses, "400": badPatch } },
+  } };
+  assert.partialDeepStrictEqual(paths, expected);
+  const settings = (paths as typeof expected)["/projects/{id}/settings"];
+  for (const operation of [settings.get, settings.patch]) {
+    const schema = operation.responses["200"].content["application/json"].schema;
+    assert.deepEqual(schema.properties.knowledge_retirement.properties, responseFields);
+  }
 });
 
 test("credential project-reference OpenAPI documents scoped impact and global rejection", () => {
@@ -282,7 +335,10 @@ test("/health OpenAPI includes deploy version", () => {
   ]);
   assert.deepEqual(schema.properties.maintenance.enum, [true]);
   assert.equal(schema.properties.git_revision.type, "string");
-  assert.deepEqual(schema.properties.opensandbox.required, ["level", "domain", "ready"]);
+  assert.deepEqual(schema.properties.opensandbox.required, ["level", "ready", "error", "checkedAt"]);
+  assert.equal("domain" in schema.properties.opensandbox.properties, false);
+  assert.deepEqual(schema.properties.opensandbox.properties.error.type, ["string", "null"]);
+  assert.equal(schema.properties.opensandbox.properties.checkedAt.format, "date-time");
   assert.equal(schema.properties.version.type, "string");
   assert.deepEqual(schema.properties.concurrency_limits.type, ["object", "null"]);
   assert.deepEqual(schema.properties.concurrency_limits.properties.maxGlobalJobs.type, ["integer", "null"]);

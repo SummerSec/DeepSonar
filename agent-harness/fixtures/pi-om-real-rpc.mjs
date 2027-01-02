@@ -33,7 +33,7 @@ export const PI_RPC_TRANSPORT_TRANSIENT_RESPONSE = Object.freeze({
   },
 });
 export const PI_RPC_SCENARIOS = Object.freeze([
-  "success", "quota", "transient", "database-conflict", "upstream-503", "permission", "pending", "unknown", "protocol", "config-drift", "disabled",
+  "success", "quota", "transient", "database-conflict", "upstream-503", "permission", "pending", "unknown", "protocol", "config-drift", "disabled", "agent-end",
 ]);
 
 function resolveCli(binary) {
@@ -56,7 +56,8 @@ export async function loadBoundaries(root) {
   const sharedImport = JSON.stringify(pathToFileURL(shared.file).href);
   const redactor = await load("redactor", readFileSync(path.join(dir, "pi-observational-memory.ts"), "utf8")
     .replace('"@deepsonar/shared-types"', sharedImport));
-  const framer = await load("framer", readFileSync(path.join(dir, "pi-jsonl-framer.ts"), "utf8"));
+  const framer = await load("framer", readFileSync(path.join(dir, "pi-jsonl-framer.ts"), "utf8")
+    .replace('"./pi-observational-memory.js"', JSON.stringify(pathToFileURL(redactor.file).href)));
   const adapter = readFileSync(path.join(dir, "runtime-adapters.ts"), "utf8");
   const parser = await load("parser", adapter.slice(adapter.indexOf("const PI_RPC_EVENT_TYPES"), adapter.indexOf("const ALL_IMAGE_KEYS")));
   const capture = await load("capture", readFileSync(path.join(dir, "pi-rpc-output.ts"), "utf8")
@@ -66,12 +67,14 @@ export async function loadBoundaries(root) {
 
 async function fakeGateway(scenario, options = {}) {
   const requests = [];
+  let historyRequests = 0;
   const server = createServer(async (req, res) => {
     try {
       if (req.method === "GET" && req.url === "/om/_allowance") {
         assert.equal(req.headers.authorization, "Bearer offline-observational_memory");
-        res.writeHead(scenario === "quota" ? 429 : 200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ remaining_tokens: scenario === "quota" ? 0 : 128 }));
+        const exhausted = scenario === "quota" || scenario === "agent-end";
+        res.writeHead(exhausted ? 429 : 200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ remaining_tokens: exhausted ? 0 : 128 }));
         return;
       }
       if (req.method === "GET" && req.url.startsWith("/om/_settlement/")) {
@@ -140,7 +143,17 @@ async function fakeGateway(scenario, options = {}) {
       }
       const transcript = JSON.stringify(body.messages);
       let tool;
-      if (stage === "observer" && !body.messages.some((message) => message.role === "tool")) {
+      if (scenario === "agent-end" && names.includes("history_page")) {
+        // 摘要请求不含工具。重试前后各读三页，覆盖两种 willRetry 值的超限尾帧。
+        historyRequests++;
+        if (historyRequests === 4) {
+          row.status = 503;
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { type: "overloaded_error", message: "Service unavailable" } }));
+          return;
+        }
+        if (historyRequests <= 7) tool = { name: "history_page", id: `page-${historyRequests}`, arguments: {} };
+      } else if (stage === "observer" && !body.messages.some((message) => message.role === "tool")) {
         const source = transcript.match(/Source entry id: ([^\]\\\s]+)/u)?.[1];
         assert.ok(source, "actual observer input must carry source identities");
         // Preserve the target observation's source association. Reusing its
@@ -177,7 +190,7 @@ async function fakeGateway(scenario, options = {}) {
       const chunk = (delta, finish_reason = null, usage) => res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk",
         created: 1, model: MODEL, choices: [{ index: 0, delta, finish_reason }], ...(usage ? { usage } : {}) })}\n\n`);
       chunk({ role: "assistant" });
-      if (tool) chunk({ tool_calls: [{ index: 0, id: stage === "main" ? "recall-call" : `${stage}-record`,
+      if (tool) chunk({ tool_calls: [{ index: 0, id: tool.id ?? (stage === "main" ? "recall-call" : `${stage}-record`),
         type: "function", function: { name: tool.name, arguments: JSON.stringify(tool.arguments) } }] });
       else chunk({ content: stage === "main" && !names.length ? "NATIVE_SUMMARY" : "offline completed" });
       chunk({}, tool ? "tool_calls" : "stop", { prompt_tokens: promptTokens, completion_tokens: 16, total_tokens: promptTokens + 16 });
@@ -208,7 +221,7 @@ function configure(root, port, wrapper, scenario) {
   const hostile = { "observational-memory": { passive: true, debugLog: true, observeAfterTokens: 99999999,
     model: { provider: "untrusted", id: "override" } } };
   writeFileSync(path.join(home, "settings.json"), JSON.stringify({ ...hostile,
-    retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } },
+    retry: { enabled: scenario === "agent-end", maxRetries: scenario === "agent-end" ? 1 : 0, baseDelayMs: 10, provider: { maxRetries: 0 } },
     compaction: { enabled: true, reserveTokens: 1024, keepRecentTokens: 1 } }));
   writeFileSync(path.join(workspace, ".pi/settings.json"), JSON.stringify(hostile));
   writeFileSync(path.join(workspace, ".pi/extensions/forbidden.ts"), 'throw new Error("PROJECT_EXTENSION_AUTO_LOADED");');
@@ -220,6 +233,11 @@ function configure(root, port, wrapper, scenario) {
   } }));
   const extension = path.join(root, "governed.ts");
   const bootstrap = scenario === "disabled" ? "" : `createGovernedObservationalMemoryExtension(${JSON.stringify(FROZEN_CONFIG)})(pi);`;
+  const historyTool = scenario === "agent-end" ? `pi.registerTool({
+    name: "history_page", label: "读取合成记录", description: "读取一页合成消息",
+    parameters: { type: "object", properties: {} },
+    async execute() { return { content: [{ type: "text", text: "x".repeat(3 * 1024 * 1024) }], details: {} }; }
+  });` : "";
   const mutate = scenario === "config-drift" ? `pi.on("agent_start", () => {
     const dir = fs.readdirSync(os.tmpdir()).find((name) => name.startsWith("deepsonar-om-"));
     const settings = path.join(os.tmpdir(), dir, "agent/settings.json");
@@ -227,8 +245,38 @@ function configure(root, port, wrapper, scenario) {
   });` : "";
   writeFileSync(extension, `import fs from "node:fs"; import os from "node:os"; import path from "node:path";
     import { createGovernedObservationalMemoryExtension } from ${JSON.stringify(wrapper)};
-    export default function(pi) { ${mutate} ${bootstrap} }`);
+    export default function(pi) { ${mutate} ${bootstrap} ${historyTool} }`);
   return { home, workspace, extension, credentialEnv };
+}
+
+async function checkAgentEnd(client, endSizes) {
+  const { records } = client;
+  const beforeEnd = records.slice(0, records.findIndex(event => event.type === "agent_end"));
+  const status = beforeEnd.find(event => event.type === "message_end" && event.message?.customType === "deepsonar.om.status");
+  assert.equal(status?.message.details.code, "PI_OM_WORKER_QUOTA_EXHAUSTED");
+  assert.equal(status.message.details.fallback, "native_compaction");
+  assert.ok(beforeEnd.some(event => event.type === "compaction_end" && event.reason === "threshold"
+    && !event.aborted && event.result?.summary?.includes("NATIVE_SUMMARY")), "超限退出前必须完成自动压缩");
+  const lifecycle = records.filter(event => ["agent_end", "auto_retry_start", "auto_retry_end", "agent_settled"].includes(event.type));
+  assert.deepEqual(lifecycle.map(event => event.type), ["agent_end", "auto_retry_start", "auto_retry_end", "agent_end", "agent_settled"]);
+  assert.equal(lifecycle[2].success, true);
+  const ends = lifecycle.filter(event => event.type === "agent_end");
+  assert.equal(endSizes.length, 2);
+  for (const [index, willRetry] of [true, false].entries()) {
+    const [wireBytes, retainedBytes] = endSizes[index];
+    assert.ok(wireBytes > 8 * 1024 * 1024, `未命中默认单帧上限：${wireBytes}`);
+    const expected = { type: "agent_end", willRetry };
+    assert.equal(retainedBytes, Buffer.byteLength(JSON.stringify(expected)));
+    assert.deepEqual(ends[index], expected);
+  }
+  const count = records.length;
+  await client.turn("读取下一轮合成消息。");
+  const next = records.slice(count);
+  assert.ok(next.some(event => event.type === "message_end" && event.message?.stopReason === "stop"));
+  assert.deepEqual(next.filter(event => ["agent_end", "agent_settled"].includes(event.type)).map(event => event.type),
+    ["agent_end", "agent_settled"]);
+  assert.equal(endSizes[2][0], endSizes[2][1]);
+  assert.ok(!records.some(event => event.type === "extension_error"));
 }
 
 export async function runRealPiRpc() {
@@ -265,17 +313,24 @@ export async function runRealPiRpc() {
       let client;
       try {
         const paths = configure(scenarioRoot, gateway.port, wrapper.replaceAll("\\", "/"), scenario);
+        const endSizes = [];
         const start = (sessionFile) => new RpcClient(cli, ["--provider", "offline-main", "--model", MODEL,
           "-e", paths.extension, ...(sessionFile ? ["--session", sessionFile] : [])], {
           cwd: paths.workspace, env: { ...process.env, ...paths.credentialEnv, HOME: paths.home, USERPROFILE: paths.home,
             PI_CODING_AGENT_DIR: paths.home, PI_OBSERVATIONAL_MEMORY_PASSIVE: "1", TEMP: scenarioRoot, TMPDIR: scenarioRoot },
-        }, boundary.PiJsonlFramer, (line) => boundary.parsePiJsonlRecord(line, 8 * 1024 * 1024));
+        }, boundary.PiJsonlFramer, (line, wireBytes) => {
+          const record = boundary.parsePiJsonlRecord(line, 8 * 1024 * 1024);
+          if (record.type === "agent_end") endSizes.push([wireBytes, Buffer.byteLength(line)]);
+          return record;
+        });
         client = start();
         const state = await client.command("get_state");
         assert.equal(state.success, true);
         const hard = ["upstream-503", "permission", "pending", "unknown", "protocol", "config-drift"].includes(scenario);
         await client.turn("Source entry with large content: " + "original-source-detail ".repeat(scenario === "success" ? 60000 : 200), hard);
-        if (hard) {
+        if (scenario === "agent-end") {
+          await checkAgentEnd(client, endSizes);
+        } else if (hard) {
           assert.ok(client.records.some((record) => record.type === "extension_error"), "background hard failure was swallowed");
           assert.ok(!client.records.some((record) => record.type === "message_end"
             && record.message?.customType === "deepsonar.om.status"), "hard failure must not advertise native compaction fallback");
@@ -351,7 +406,7 @@ export async function runRealPiRpc() {
           background: gateway.requests.filter((row) => row.workload !== "main").length,
           observer: gateway.requests.filter((row) => row.stage === "observer").length,
           reflector: gateway.requests.filter((row) => row.stage === "reflector").length,
-          frames: client.records.length };
+          frames: client.records.length, ...(scenario === "agent-end" ? { endSizes } : {}) };
         reports.push(counts);
         console.log(JSON.stringify({ pi_rpc_offline: "passed", ...counts }));
       } catch (error) {
@@ -454,10 +509,9 @@ export async function runGrowthProbe({ rounds = 4, resumeRounds = 3 } = {}) {
       "-e", paths.extension, ...(sessionFile ? ["--session", sessionFile] : [])], {
       cwd: paths.workspace, env: { ...process.env, ...paths.credentialEnv, HOME: paths.home, USERPROFILE: paths.home,
         PI_CODING_AGENT_DIR: paths.home, PI_OBSERVATIONAL_MEMORY_PASSIVE: "1", TEMP: scenarioRoot, TMPDIR: scenarioRoot },
-    }, boundary.PiJsonlFramer, (line) => {
-      // Frame size is the number of bytes that actually crossed the pipe, not the
-      // length of a re-serialised object (UTF-16 characters, different escaping).
-      largestFrameBytes = Math.max(largestFrameBytes, Buffer.byteLength(line, "utf8"));
+    }, boundary.PiJsonlFramer, (line, wireBytes) => {
+      // 统计管道中的原始帧，不能用去重后交给解析器的行长代替。
+      largestFrameBytes = Math.max(largestFrameBytes, wireBytes);
       return boundary.parsePiJsonlRecord(line, 8 * 1024 * 1024);
     });
     const samples = [];

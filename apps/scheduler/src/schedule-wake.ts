@@ -23,7 +23,8 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 let claimContentionTimer: ReturnType<typeof setTimeout> | null = null;
 let credentialCapacityTimer: ReturnType<typeof setTimeout> | null = null;
 let workerCapacityTimer: ReturnType<typeof setTimeout> | null = null;
-const circuitTimers = new Map<"create" | "upload", { timer: ReturnType<typeof setTimeout>; wakeAt: number }>();
+type CircuitKind = "create" | "upload" | "management";
+const circuitTimers = new Map<CircuitKind, { timer: ReturnType<typeof setTimeout>; wakeAt: number }>();
 let armedUntilMs: number | null = null;
 let refreshRequestsDueKick = false;
 let dispatcherEpoch = 0;
@@ -145,8 +146,8 @@ export function noteWorkerCapacityWake(): void {
   workerCapacityTimer.unref?.();
 }
 
-/** 两种熔断各自合并重复唤醒，先到的截止时间不能吞掉另一种熔断的重试。 */
-function noteCircuitCooldownWake(kind: "create" | "upload", delayMs: number): void {
+/** 各门禁分别合并重复唤醒，先到的截止时间不能吞掉其他门禁的重试。 */
+function noteCircuitCooldownWake(kind: CircuitKind, delayMs: number): void {
   if (!kick || !Number.isFinite(delayMs)) return;
   const waitMs = Math.min(Math.max(Math.ceil(delayMs) + WAKE_SLACK_MS, 1), MAX_TIMER_MS);
   const wakeAt = Date.now() + waitMs;
@@ -159,6 +160,13 @@ function noteCircuitCooldownWake(kind: "create" | "upload", delayMs: number): vo
   }, waitMs);
   timer.unref?.();
   circuitTimers.set(kind, { timer, wakeAt });
+}
+
+export function setManagementRetryWake(delayMs: number | null): void {
+  if (delayMs !== null) return noteCircuitCooldownWake("management", delayMs);
+  const pending = circuitTimers.get("management");
+  if (pending) clearTimeout(pending.timer);
+  circuitTimers.delete("management");
 }
 
 export function noteCreateCircuitCooldownWake(delayMs: number): void {

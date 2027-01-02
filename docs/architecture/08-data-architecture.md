@@ -134,6 +134,8 @@ Session observation/reflection、fold/recall 正文只用于上下文；新归�
 
 ### Pi RPC 归档索引与读取（#990 切片）
 
+#2107 在 `jobs.agent_snapshot_json.runtime_knobs` 内整组冻结 `rpc_chunking`、`rpc_chunk_bytes` 和 `rpc_max_event_bytes`。历史快照不回写，缺少整组字段时不开启分片。分片仅用于传输，不进事件表、证据索引或会话。
+
 大事件的完整脱敏 JSON 仍保存在 `attempts/<attempt>/runtime/`，但文件落盘后立即原子发布到现有 Job evidence manifest，索引确认先于引用返回；不新增 schema 或独立账本。重建 writer 从该 Attempt 的持久文件元数据计算已用额度，已有归档不覆盖，未登记文件不会被读取入口当作可信引用。新回读在返回值前校验源长度与 SHA，`source` 元数据保持不可变，RFC 6901 选择和 OM 脱敏后的返回值字节/hash 单独报告；不存在或不可见的本地字节明确拒绝，不跨副本补造。契约及回归范围见 [Pi RPC 专题](../PI_RPC_PAYLOAD_LIMITS.md)。
 
 ## 运行身份与可选白名单（#757）
