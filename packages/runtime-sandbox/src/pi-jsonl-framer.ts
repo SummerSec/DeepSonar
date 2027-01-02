@@ -1,4 +1,5 @@
 import { createHash, type Hash } from "node:crypto";
+import { piOmWorkerStatus } from "./pi-observational-memory.js";
 
 /** #944 的绝对上限也适用于已验证的重复尾帧。 */
 export const PI_RPC_HARD_MAX_BYTES = 256 * 1024 * 1024;
@@ -38,6 +39,8 @@ export class PiJsonlFramer {
         this.history = undefined;
         return;
       }
+      // AgentSession 单独投递的 OM 降级通知仍由适配器处理，但不属于本轮 newMessages。
+      if (piOmWorkerStatus(message) === "degraded") return;
       let json: string;
       try { json = JSON.stringify(message); } catch {
         // 嵌套过深无法重新序列化时，仍按原上限处理，不影响正常帧。

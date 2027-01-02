@@ -1380,6 +1380,29 @@ test("#2198 仅精简与本轮原消息完全一致的 Pi 尾帧，任意分块�
   }
 });
 
+test("#2198 只有单独投递的 OM 降级状态不计入 Pi 尾帧，原状态仍交给适配器", () => {
+  const status = { role: "custom", customType: "deepsonar.om.status",
+    details: { code: "PI_OM_WORKER_QUOTA_EXHAUSTED", fallback: "native_compaction" } };
+  const framer = historyFramer();
+  const record = { type: "message_end", message: status };
+  framer.observeRecord(record);
+  assert.equal(AGENT_CLI_RUNTIME_ADAPTERS.pi.decodeOutput(record, {})[0]?.code, "pi_om_worker_degraded");
+  assert.deepEqual(framer.push(piEnd + "\n"), [JSON.stringify({ type: "agent_end", willRetry: false })]);
+  const invalid = { ...status, details: { ...status.details, code: "PI_OM_PERMISSION_DENIED" } };
+  const state = {};
+  const adapter = AGENT_CLI_RUNTIME_ADAPTERS.pi;
+  assert.equal(adapter.decodeOutput({ type: "message_end", message: invalid }, state)[0]?.result, "PI_OM_PROTOCOL_STATUS_INVALID");
+  assert.equal(adapter.decodeOutput({ type: "agent_settled" }, state)[0]?.is_error, true);
+  for (const message of [
+    { ...status, customType: "other" }, { ...status, role: "toolResult" }, invalid,
+    { ...status, details: { ...status.details, fallback: "other" } },
+  ]) {
+    const mismatch = historyFramer();
+    mismatch.observeRecord({ type: "message_end", message });
+    assert.throws(() => mismatch.push(piEnd + "\n"), /PI_RPC_MESSAGE_TOO_LARGE/);
+  }
+});
+
 test("#2198 冒充尾帧、消息不匹配、非法帧或重复尾帧不能绕过上限", () => {
   for (const line of [
     piEnd.replace("agent_end", "message_end"), piEnd.replace("id-0", "id-9"), piEnd.replace("false", "null"),

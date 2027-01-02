@@ -15,6 +15,7 @@ export class CompletionProcess implements RuntimeProcess {
   prompts = 0;
   exitCode = 0;
   piMessages: Record<string, unknown>[] = [{ role: "assistant", content: [{ type: "text", text: "completion submitted" }] }];
+  piEndMessages?: Record<string, unknown>[];
   wake?: () => void;
   constructor(readonly cli: CompletionCli, readonly sessionId: string, private readonly act: () => Promise<void>, private readonly exitAfterAct?: string) {}
   emit(record: Record<string, unknown>) {
@@ -61,7 +62,7 @@ export class CompletionProcess implements RuntimeProcess {
     }
     if (this.cli === "pi") {
       for (const message of this.piMessages) this.emit({ type: "message_end", message });
-      this.emit({ type: "agent_end", messages: this.piMessages, willRetry: false });
+      this.emit({ type: "agent_end", messages: this.piEndMessages ?? this.piMessages, willRetry: false });
       this.emit({ type: "agent_settled", aborted: false });
     } else {
       this.emit({ jsonrpc: "2.0", method: "session.event", params: { sessionId: this.sessionId,

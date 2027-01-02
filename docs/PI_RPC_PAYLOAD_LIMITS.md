@@ -11,7 +11,7 @@
 
 | 错误码 | 触发位置 | 修复 |
 | --- | --- | --- |
-| `PI_RPC_MESSAGE_TOO_LARGE` | `pi-jsonl-framer.ts`（单行超 `limit`）与 `runtime-adapters.ts` 的 `parsePiJsonlRecord` | 硬上限抬到 256 MiB；新增分片重组路径 |
+| `PI_RPC_MESSAGE_TOO_LARGE` | `pi-jsonl-framer.ts`（单行超 `limit`）与 `runtime-adapters.ts` 的 `parsePiJsonlRecord` | 接收侧可重组分片；仅对整帧核验一致的重复 `agent_end` 流式去重（#2198），其余超限帧仍拒绝 |
 | `PI_RPC_UNSUPPORTED_LARGE_STRUCTURE` | `pi-rpc-output.ts`（投影后仍超内联上限） | 保留事件与控制字段，仅把超大子树换成 `$piRef` 指针；无法保留时仍 fail closed |
 | `PI_RPC_INPUT_UNACKNOWLEDGED` | `pi-rpc-driver.ts`（首次未 ACK 即终止） | 只读命令同字节重传 3 次；`prompt` 保持首次超时即终止 |
 
@@ -28,11 +28,15 @@
 
 ### 重复尾帧（#2198）
 
-Pi 1.12.0 在 `agent_start` 后逐条发送 `message_end.message`，再将本轮消息按原顺序放入 `agent_end.messages`。宿主在投影前用已解析的消息累计预期帧的 SHA-256。单行超出事件上限后，宿主释放原文，只流式计算摘要；硬上限和 UTF-8、换行检查仍生效。
+Pi 1.12.0 在 `agent_start` 后逐条发送 `message_end.message`，再将本轮消息按原顺序放入 `agent_end.messages`。自动压缩会缩短后续模型请求，但不裁剪这组消息。OM 通过 `triggerTurn: false` 单独投递的 `deepsonar.om.status` 不在数组中。只有适配器确认为可降级的状态才从摘要中排除；状态消息仍单独处理，非法状态仍报错。
+
+宿主在投影前用已解析的消息累计预期帧的 SHA-256。单行超出事件上限后，宿主释放原文，只流式计算摘要；硬上限和 UTF-8、换行检查仍生效。每次 `agent_start` 都重新计算，原生重试不沿用上一轮摘要。
 
 只有整行字节数和摘要都匹配 `{"type":"agent_end","messages":[…],"willRetry":布尔值}` 时，才省去重复数组并保留 `type`、`willRetry`。`pi_rpc_agent_end_deduplicated` 只记录原始和保留字节数。无可核对的消息、顺序或内容不符、额外字段、非法帧和其他超限事件仍被拒绝。未超限帧的归档不变。
 
-`agent_end` 仍只标记本轮结束。`agent_settled`、真实退出结果和已受理的 `mark_job_done` 继续按[原结算规则](AGENT_CLI_RUNTIME_ADAPTERS.md)处理；去重不产生成功回执，也不屏蔽进程失败。
+`agent_end` 仍只标记本轮结束。`agent_settled`、真实退出结果和已受理的 `mark_job_done` 继续按[原结算规则](AGENT_CLI_RUNTIME_ADAPTERS.md)处理。保留默认单帧上限，避免为重复消息扩大所有帧的内存预算。不能按错误码豁免进程失败，因为消息不一致、控制事件超限也会触发同一错误。
+
+离线回归由 [`test-pi-rpc.mjs`](../agent-harness/test-pi-rpc.mjs) 的 `agent-end` 场景执行，使用真实 Pi CLI、本地模拟模型和合成工具输出，检查自动压缩、OM 降级、原生重试前后两次超限去重、静止事件和下一轮。
 
 ## 2. 大结构改为字段级指针
 

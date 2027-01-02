@@ -106,10 +106,11 @@ test("HTTP 完成回执与真实执行器结算", { skip: !process.env.TEST_DATA
       { label: "未受理，完成门拒绝", accepted: false, tail: "refusal", exit: 0, failure: /Pi message ended: error: COMPLETION_ALREADY_ACCEPTED/ },
       { label: "已受理，进程被信号终止", accepted: true, tail: "refusal", exit: 137, failure: /退出码 137/ },
       { label: "已受理，非结束事件超限", accepted: true, tail: "oversize", exit: 0, failure: /PI_RPC_MESSAGE_TOO_LARGE/ },
+      { label: "已受理，完成门拒绝后超限尾帧与原消息不符", accepted: true, tail: "mismatch", exit: 0, failure: /PI_RPC_MESSAGE_TOO_LARGE/ },
       { label: "已受理，非法结束帧", accepted: true, tail: "invalid", exit: 0, failure: /PI_RPC_INVALID_JSON/ },
     ]) await t.test(`#2198 Pi 结算：${label}`, async () => {
-      const refusal = tail === "refusal";
-      const transportError = tail === "oversize" || tail === "invalid";
+      const refusal = tail === "refusal" || tail === "mismatch";
+      const transportError = tail === "oversize" || tail === "invalid" || tail === "mismatch";
       const status = failure ? "failed" : "succeeded";
       const post = await prepareJob("role");
       const key = randomUUID();
@@ -128,6 +129,13 @@ test("HTTP 完成回执与真实执行器结算", { skip: !process.env.TEST_DATA
       proc.piMessages.push(refusal
         ? { role: "assistant", stopReason: "error", errorMessage: "COMPLETION_ALREADY_ACCEPTED", content: [] }
         : { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "已完成" }] });
+      if (tail === "mismatch") {
+        // 只改一个等长字符，确保拒绝依据是完整内容而非长度。
+        proc.piEndMessages = [{ ...proc.piMessages[0], toolCallId: "call-x" }, ...proc.piMessages.slice(1)];
+        const bytes = Buffer.byteLength(JSON.stringify(proc.piEndMessages));
+        assert.ok(bytes > 8 * 1024 * 1024);
+        assert.equal(bytes, Buffer.byteLength(JSON.stringify(proc.piMessages)));
+      }
       const terminal: string[] = [];
       const deduplicated: unknown[] = [];
       try {
@@ -142,7 +150,7 @@ test("HTTP 完成回执与真实执行器结算", { skip: !process.env.TEST_DATA
             } });
           assert.equal(result.terminalOutcome, refusal || transportError ? "failure" : "success", result.error);
           assert.equal(result.runnerErrorSource, exit || transportError ? "process" : refusal ? "structured_terminal" : undefined, result.error);
-          assert.equal(result.runnerErrorCode, refusal && !exit ? "COMPLETION_ALREADY_ACCEPTED" : undefined);
+          assert.equal(result.runnerErrorCode, tail === "refusal" && !exit ? "COMPLETION_ALREADY_ACCEPTED" : undefined);
           return result;
         });
         if (!failure) {
