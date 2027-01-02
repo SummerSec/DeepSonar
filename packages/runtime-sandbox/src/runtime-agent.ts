@@ -192,6 +192,7 @@ export interface RealAgentSpec {
   onRuntimeArtifact?: RuntimeArtifactWriter;
   /** 非语义运行流告警；告警不会进入控制事件或写库。 */
   onWarning?: (warning: RuntimeWarning) => void;
+  onPrivateJobFilesFailure?: (event: import("./private-job-files-contract.js").PrivateJobFilesFailureEvent) => void;
   /**
    * closeStdin("terminal_result") 后若 CLI 仍驻留等 stdin，有界等待再 kill。
    * 仅测试注入短超时；默认约 8s。initial_input 不会触发。
@@ -1071,7 +1072,9 @@ export async function runRealAgent(host: RuntimeHost, spec: RealAgentSpec): Prom
     }
   }
   if (!Object.keys(files).length) return runAgentWithPrivateFiles(host, spec);
-  const privateFiles = await materializePrivateJobFiles(host, files);
+  const privateFiles = await materializePrivateJobFiles(host, files, {
+    onFailure: spec.onPrivateJobFilesFailure,
+  });
   try {
     await ensureRuntimeHomeOnce(host, ensureRuntimeHome);
     if (files["pi-auth.json"]) await privateFiles.installPiAuth();

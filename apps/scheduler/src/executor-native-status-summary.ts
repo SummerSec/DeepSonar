@@ -10,6 +10,7 @@ import { mintJobToken } from "./gateway.js";
 import { recordDurableSystemAudit } from "./audit.js";
 import { runner } from "./runtime.js";
 import { recordRuntimeProcessEvidence } from "./runtime-process-evidence.js";
+import { recordPrivateJobFilesFailure } from "./metrics.js";
 import { materializeProviderSettings, routeMaterializedProviderFilesThroughGateway } from "./provider-settings.js";
 import { createJobRuntimeContext, persistJobRuntimeContext } from "./domains/context/index.js";
 import { updateAttemptSession, settleAttemptTerminal } from "./domains/job-attempt/application.js";
@@ -98,6 +99,7 @@ export async function executeNativeStatusSummary(job: Record<string, unknown>, a
     }),
     onSessionIdentity: async identity => { await updateAttemptSession(sql, attemptId, identity); },
     onProcessDiagnostic: observation => recordRuntimeProcessEvidence(sql, { jobId, attemptId, sandboxId }, observation).then(() => {}),
+    onPrivateJobFilesFailure: ({ operation, reason }) => { recordPrivateJobFilesFailure(operation, reason); },
     onPtyCheckpoint: resume ? undefined : async ({ sessionId, readSession }) => {
       await sealPtyCheckpoint(sql, { jobId, attemptId, sandboxId, sessionId, host, readSession,
         processBaseline, excludedPaths: Object.keys(workspaceFiles), secrets: [token.plaintext] });

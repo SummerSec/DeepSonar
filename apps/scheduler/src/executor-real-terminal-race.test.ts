@@ -1068,6 +1068,55 @@ test("#2054 Hub 普通和计划预检遇到嵌套 PG 拒绝时返回 422，修�
   assert.deepEqual(terminals.map(event => event.type), ["hub_decision", "done"]);
 });
 
+test("#2122 executeReal + runRealAgent end-to-end records private job files failure without leaking stderr", async () => {
+  const { renderMetrics } = await import("./metrics.js");
+  const sensitiveStderr = "Bearer sk-synthetic-private-files-secret";
+  await assert.rejects(
+    runExecutor(async (options) => {
+      const failingHost: RuntimeHost = {
+        run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+        runAsync: async (command: string) => {
+          if (command === "true") {
+            return {
+              stdinClosed: false,
+              write: async () => {},
+              closeStdin: async () => {},
+              kill: async () => {},
+              async *[Symbol.asyncIterator]() {
+                yield { type: "exit" as const, exitCode: 0 };
+              },
+            };
+          }
+          if (command.startsWith("python3 -c ")) {
+            return {
+              stdinClosed: false,
+              write: async () => {},
+              closeStdin: async () => {},
+              kill: async () => {},
+              async *[Symbol.asyncIterator]() {
+                yield { type: "stderr" as const, chunk: sensitiveStderr };
+                yield { type: "exit" as const, exitCode: 3 };
+              },
+            };
+          }
+          throw new Error(`unexpected command: ${command}`);
+        },
+      } as unknown as RuntimeHost;
+      return runProductionRealAgent(failingHost, {
+        provider: "pi",
+        env: {},
+        input: "synthetic-2122",
+        privateCredentials: { controlToken: "synthetic-control-token" },
+        onPrivateJobFilesFailure: options.onPrivateJobFilesFailure,
+      });
+    }),
+    /PRIVATE_JOB_FILES_REJECTED reason=exit_nonzero operation=create/u,
+  );
+  const metrics = await renderMetrics();
+  assert.match(metrics, /^deepsonar_private_job_files_failures_total\{operation="create",reason="exit_nonzero"\} 1$/mu);
+  assert.doesNotMatch(metrics, /sk-synthetic-private-files-secret/u);
+});
+
 test("#2152 ack_human_message 遇到 PostgreSQL 空字符拒绝时经 pgInputRejection 脱敏返回 422，非 U+0000 数据库错误直接透传，修正后可重提成功", async () => {
   await runExecutor(async () => {
     const messageId = randomUUID();

@@ -178,21 +178,24 @@ export function privateCredentialEnvironment(
   return result;
 }
 
+import {
+  type PrivateJobFilesFailureEvent,
+  type PrivateJobFilesFailureOperation,
+  type PrivateJobFilesFailureReason,
+} from "./private-job-files-contract.js";
+
+export interface MaterializePrivateJobFilesOptions {
+  onFailure?: (event: PrivateJobFilesFailureEvent) => void;
+}
+
 /**
  * 私有文件协议的稳定错误码；后缀只放代码定义的 reason / operation 与数字或布尔量
  * （退出码、长度、是否收到 stderr），绝不写原始 stderr、异常文本或文件名（#1311 评审）：
  * 按完整文件值替换挡不住片段化或结构化凭据，截断也不是脱敏。
  */
 function privateFilesRejected(
-  reason:
-    | "exit_nonzero"
-    | "stdout_too_long"
-    | "protocol_unexpected"
-    | "transport_unreachable"
-    | "host_unavailable"
-    | "timeout"
-    | "invalid_names",
-  operation: "create" | "check" | "cleanup" | "pi-auth",
+  reason: PrivateJobFilesFailureReason,
+  operation: PrivateJobFilesFailureOperation,
   detail?: { exit?: number | null; length?: number; exited?: boolean; stderr_present?: boolean; timeout_ms?: number; count?: number },
 ): Error {
   const parts = Object.entries(detail ?? {})
@@ -200,7 +203,7 @@ function privateFilesRejected(
     .map(([key, value]) => `${key}=${String(value)}`);
   const error = new Error(`PRIVATE_JOB_FILES_REJECTED reason=${reason} operation=${operation}`
     + (parts.length ? ` detail=${parts.join(",")}` : ""));
-  rejectedByProtocol.add(error);
+  rejectionMeta.set(error, { operation, reason });
   return error;
 }
 
@@ -208,7 +211,20 @@ function privateFilesRejected(
  * 结构化标记：只有本模块自己产出的错误才按分支归因上抛。
  * 用消息前缀判断会把「别人恰好以同样文字开头」的异常当成自己的，评审 r3 要求改成标记。
  */
-const rejectedByProtocol = new WeakSet<Error>();
+const rejectionMeta = new WeakMap<Error, PrivateJobFilesFailureEvent>();
+
+/** 从本模块产出的协议拒绝错误提取低基数 { operation, reason }；忽略非本模块错误，绝不回传原文（#2122）。 */
+export function parsePrivateJobFilesRejection(error: unknown): PrivateJobFilesFailureEvent | null {
+  if (!(error instanceof Error)) return null;
+  return rejectionMeta.get(error) ?? null;
+}
+
+function reportPrivateJobFilesFailure(error: unknown, onFailure?: (event: PrivateJobFilesFailureEvent) => void): void {
+  const event = parsePrivateJobFilesRejection(error);
+  if (!event || !onFailure) return;
+  try { onFailure(event); }
+  catch { /* A diagnostic callback has no authority over protocol rejections or Job outcomes. */ }
+}
 
 /** 协议截止时间默认 15s；环境变量只能**收紧**到 100ms..15s，不能放宽（#1311 评审 r4）。 */
 export function privateFilesDeadlineMs(env: Record<string, string | undefined> = process.env): number {
@@ -221,7 +237,7 @@ const START_RETRY_BACKOFF_MS = [50, 100, 200, 400, 800] as const;
 
 async function runPrivateFileProtocol(
   host: RuntimeHost,
-  operation: "create" | "check" | "cleanup" | "pi-auth",
+  operation: PrivateJobFilesFailureOperation,
   identity: string,
   files: Record<string, string>,
 ): Promise<void> {
@@ -275,7 +291,7 @@ async function runPrivateFileProtocol(
         });
       } catch (error) {
         if (settled) throw privateFilesRejected("timeout", operation, { timeout_ms: deadlineMs });
-        if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
+        if (error instanceof Error && rejectionMeta.has(error)) throw error;
         // 仅在尚未调用 process.write 发送任何凭据字节前重试握手/建连（零副作用）。
         if (attempt >= START_RETRY_BACKOFF_MS.length || Date.now() >= deadlineAt) throw error;
       }
@@ -329,7 +345,7 @@ async function runPrivateFileProtocol(
     // 失败要尽快返回：清理不阻塞错误上抛（评审 r3 的旧意见）。
     void killOnce();
     // 已带结构化标记的直接上抛（保留分支归因），其余一律兜底为协议异常。
-    if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
+    if (error instanceof Error && rejectionMeta.has(error)) throw error;
     // 宿主启动失败、写入失败、读写流中断都在这里：同属传输类，不再冒充协议不符。
     throw privateFilesRejected("transport_unreachable", operation,
       { exited: false, stderr_present: stderrSeen });
@@ -441,32 +457,46 @@ export async function waitForSandboxReady(
     } catch (error) {
       // 预算内的传输失败只说明还没就绪，继续退避；超期与自有错误直接上抛。
       if (Date.now() >= deadlineAt) throw unavailable(attempts);
-      if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
+      if (error instanceof Error && rejectionMeta.has(error)) throw error;
     }
     if (ready) return attempts;
   }
 }
 
-export async function materializePrivateJobFiles(host: RuntimeHost, files: Record<string, string>): Promise<PrivateJobFiles> {
+export async function materializePrivateJobFiles(
+  host: RuntimeHost,
+  files: Record<string, string>,
+  options?: MaterializePrivateJobFilesOptions,
+): Promise<PrivateJobFiles> {
+  const onFailure = options?.onFailure;
+  const runObserved = async (fn: () => Promise<void>): Promise<void> => {
+    try { await fn(); }
+    catch (error) {
+      reportPrivateJobFilesFailure(error, onFailure);
+      throw error;
+    }
+  };
   const names = Object.keys(files);
   if (!names.length || names.some(name => !PRIVATE_FILE_NAMES.has(name))) {
     // 只报个数：文件名本身可能携带信息，不进错误文本（#1311）。
-    throw privateFilesRejected("invalid_names", "create", { count: names.length });
+    const error = privateFilesRejected("invalid_names", "create", { count: names.length });
+    reportPrivateJobFilesFailure(error, onFailure);
+    throw error;
   }
   const identity = randomUUID();
   const directory = `/workspace/.deepsonar-credentials-${identity}`;
   // #1394：先等宿主真正可用（只读探活，不写文件），再写凭据；探活失败属预算内不可用，
   // 与「写入结果未知」不同，不涉及重复写入。
-  await waitForSandboxReady(host);
+  await runObserved(() => waitForSandboxReady(host).then(() => undefined));
   // #1394：缺 exit 帧只证明没收到结束通知，不能证明宿主未执行/未落盘；
   // create 在成功回执前已写凭据，因此不在未知写入结果后自动重试，只保留脱敏归因。
-  await runPrivateFileProtocol(host, "create", identity, files);
+  await runObserved(() => runPrivateFileProtocol(host, "create", identity, files));
   const entries = Object.fromEntries(names.map(name => [name, ""]));
   return {
     directory,
     paths: Object.fromEntries(names.map(name => [name, `${directory}/${name}`])),
-    check: () => runPrivateFileProtocol(host, "check", identity, entries),
-    cleanup: () => runPrivateFileProtocol(host, "cleanup", identity, entries),
-    installPiAuth: () => runPrivateFileProtocol(host, "pi-auth", identity, entries),
+    check: () => runObserved(() => runPrivateFileProtocol(host, "check", identity, entries)),
+    cleanup: () => runObserved(() => runPrivateFileProtocol(host, "cleanup", identity, entries)),
+    installPiAuth: () => runObserved(() => runPrivateFileProtocol(host, "pi-auth", identity, entries)),
   };
 }

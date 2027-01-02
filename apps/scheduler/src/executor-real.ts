@@ -99,7 +99,7 @@ import {
   type PlatformRuntimeHandlerContext,
 } from "./domains/platform-api/registry.js";
 import { mintJobCapabilityToken } from "./domains/platform-api/tokens.js";
-import { inc } from "./metrics.js";
+import { inc, recordPrivateJobFilesFailure } from "./metrics.js";
 import { acknowledgeHumanMessage, registerHumanMessageRuntime } from "./domains/canvas/human-messages.js";
 import { evaluateHumanMessageHubDoneWithoutDecision, humanMessageHubPromptSuffix, persistHubResumeEvidence, prepareHubResumeContext } from "./domains/hub-orchestration/index.js";
 import { loadHubProjectReuseBaselinePrompt } from "./hub-project-reuse-baseline.js";
@@ -1894,6 +1894,9 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
       onWarning: (warning) => {
         inc("deepsonar_control_input_warnings_total", { reason: warning.code }, warning.occurrences ?? 1);
         console.warn(`[real-agent] ${warning.code} in job ${jobId}: ${warning.detail ?? ""}`);
+      },
+      onPrivateJobFilesFailure: ({ operation, reason }) => {
+        recordPrivateJobFilesFailure(operation, reason);
       },
       onRuntimeArtifact: (artifact) => evidenceWriter.appendRuntimeArtifact(artifact),
       onEvent: emitNormalizedStreamEvent,

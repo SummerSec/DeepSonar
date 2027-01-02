@@ -1002,3 +1002,159 @@ test("#2085 冷态 materializePrivateJobFiles：持续 502 超过 15s 预算后�
   assert.equal(clock.elapsed(), 15_000);
   assert.equal(seenTimeoutMs.at(-1), 2_250, "第 10 次探测（t=12750ms）传入 host.run 的 timeoutMs 必须收紧至剩余预算 2250ms");
 });
+
+test("#2122 onFailure reports fixed { operation, reason } for create/check/cleanup/pi-auth and ignores spoofed errors", async () => {
+  const { parsePrivateJobFilesRejection } = await import("./private-job-files.js");
+  const observed: Array<{ operation: string; reason: string }> = [];
+
+  // Spoofed error with matching message text must NOT be parsed as a protocol rejection.
+  assert.equal(
+    parsePrivateJobFilesRejection(new Error("PRIVATE_JOB_FILES_REJECTED reason=exit_nonzero operation=create detail=exit=1")),
+    null,
+  );
+
+  // invalid_names triggers onFailure once even when callback throws.
+  await assert.rejects(
+    materializePrivateJobFiles(
+      fakeHost([]),
+      { "bad-name-secret": "value" },
+      {
+        onFailure: (event) => {
+          observed.push(event);
+          throw new Error("callback failure must not override rejection");
+        },
+      },
+    ),
+    /^Error: PRIVATE_JOB_FILES_REJECTED reason=invalid_names operation=create detail=count=1$/u,
+  );
+
+  // check / cleanup / pi-auth failures each report their exact operation & reason.
+  let callIndex = 0;
+  const host = {
+    runAsync: async (command: string) => {
+      callIndex += 1;
+      if (callIndex === 1) return fakeHost([{ type: "stdout", chunk: "ok\n" }, { type: "exit", exitCode: 0 }]).runAsync(command);
+      return fakeHost([
+        { type: "stderr", chunk: "sensitive-stderr-text" },
+        { type: "exit", exitCode: 3 },
+      ]).runAsync(command);
+    },
+  } as unknown as RuntimeHost;
+  const files = await materializePrivateJobFiles(host, { "control-token": "synthetic" }, {
+    onFailure: (event) => { observed.push(event); },
+  });
+  await assert.rejects(files.check(), /reason=exit_nonzero operation=check/u);
+  await assert.rejects(files.cleanup(), /reason=exit_nonzero operation=cleanup/u);
+  await assert.rejects(files.installPiAuth(), /reason=exit_nonzero operation=pi-auth/u);
+
+  assert.deepEqual(observed, [
+    { operation: "create", reason: "invalid_names" },
+    { operation: "check", reason: "exit_nonzero" },
+    { operation: "cleanup", reason: "exit_nonzero" },
+    { operation: "pi-auth", reason: "exit_nonzero" },
+  ]);
+
+  // Remaining 5 fixed reasons via real protocol failure paths.
+  const remainingObserved: Array<{ operation: string; reason: string }> = [];
+  const onFailure = (event: { operation: string; reason: string }) => { remainingObserved.push(event); };
+
+  // stdout_too_long
+  await assert.rejects(
+    materializePrivateJobFiles(
+      fakeHost([{ type: "stdout", chunk: "x".repeat(129) }, { type: "exit", exitCode: 0 }]),
+      { "control-token": "synthetic" },
+      { onFailure },
+    ),
+    /reason=stdout_too_long operation=create/u,
+  );
+  // protocol_unexpected
+  await assert.rejects(
+    materializePrivateJobFiles(
+      fakeHost([{ type: "stdout", chunk: "bad\n" }, { type: "exit", exitCode: 0 }]),
+      { "control-token": "synthetic" },
+      { onFailure },
+    ),
+    /reason=protocol_unexpected operation=create/u,
+  );
+  // transport_unreachable (no exit frame after write) + zero post-write retries
+  let writeDisconnectCalls = 0;
+  const writeDisconnectHost = {
+    runAsync: async (command: string) => {
+      if (command.includes("python3 -c ")) writeDisconnectCalls += 1;
+      const proc = fakeHost([]).runAsync(command);
+      return proc;
+    },
+  } as unknown as RuntimeHost;
+  await assert.rejects(
+    materializePrivateJobFiles(writeDisconnectHost, { "control-token": "synthetic" }, { onFailure }),
+    /reason=transport_unreachable operation=create/u,
+  );
+  assert.equal(writeDisconnectCalls, 1, "write 后断连不得自动重试 create");
+  // host_unavailable (waitForSandboxReady exhausted)
+  const prevTimeout = process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS;
+  process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = "100";
+  try {
+    await assert.rejects(
+      materializePrivateJobFiles(
+        { run: async () => { throw new Error("ECONNREFUSED"); } } as unknown as RuntimeHost,
+        { "control-token": "synthetic" },
+        { onFailure },
+      ),
+      /reason=host_unavailable operation=create/u,
+    );
+    // timeout (hung runAsync)
+    await assert.rejects(
+      materializePrivateJobFiles(
+        { runAsync: () => new Promise<never>(() => {}) } as unknown as RuntimeHost,
+        { "control-token": "synthetic" },
+        { onFailure },
+      ),
+      /reason=timeout operation=create/u,
+    );
+  } finally {
+    if (prevTimeout === undefined) delete process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS;
+    else process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = prevTimeout;
+  }
+
+  assert.deepEqual(remainingObserved, [
+    { operation: "create", reason: "stdout_too_long" },
+    { operation: "create", reason: "protocol_unexpected" },
+    { operation: "create", reason: "transport_unreachable" },
+    { operation: "create", reason: "host_unavailable" },
+    { operation: "create", reason: "timeout" },
+  ]);
+
+  // Pre-write transient handshake retry that succeeds must emit 0 onFailure events.
+  const recoveryObserved: Array<{ operation: string; reason: string }> = [];
+  let startAttempts = 0;
+  const recoveringHost = {
+    runAsync: async (command: string) => {
+      startAttempts += 1;
+      if (startAttempts === 1) throw new Error("ECONNRESET before write");
+      return fakeHost([{ type: "stdout", chunk: "ok\n" }, { type: "exit", exitCode: 0 }]).runAsync(command);
+    },
+  } as unknown as RuntimeHost;
+  await materializePrivateJobFiles(recoveringHost, { "control-token": "synthetic" }, {
+    onFailure: (event) => { recoveryObserved.push(event); },
+  });
+  assert.equal(startAttempts, 2);
+  assert.deepEqual(recoveryObserved, []);
+
+  // waitForSandboxReady transient probe failure recovery (with host.run) must emit 0 onFailure events.
+  const probeRecoveryObserved: Array<{ operation: string; reason: string }> = [];
+  let probeAttempts = 0;
+  const probeRecoveringHost = {
+    run: async () => {
+      probeAttempts += 1;
+      if (probeAttempts === 1) throw new Error("ECONNREFUSED during probe");
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    runAsync: async (command: string) =>
+      fakeHost([{ type: "stdout", chunk: "ok\n" }, { type: "exit", exitCode: 0 }]).runAsync(command),
+  } as unknown as RuntimeHost;
+  await materializePrivateJobFiles(probeRecoveringHost, { "control-token": "synthetic" }, {
+    onFailure: (event) => { probeRecoveryObserved.push(event); },
+  });
+  assert.equal(probeAttempts, 2);
+  assert.deepEqual(probeRecoveryObserved, []);
+});

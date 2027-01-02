@@ -29,6 +29,10 @@
     "./safe-error-log": {
       "types": "./src/safe-error-log.ts",
       "default": "./dist/safe-error-log.js"
+    },
+    "./private-job-files-contract": {
+      "types": "./src/private-job-files-contract.ts",
+      "default": "./dist/private-job-files-contract.js"
     }
   }
 }

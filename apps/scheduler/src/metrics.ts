@@ -4,6 +4,10 @@
  */
 import { sql } from "./db.js";
 import { loadAttemptFailures } from "./attempt-failures.js";
+import {
+  PRIVATE_JOB_FILES_FAILURE_OPERATIONS,
+  PRIVATE_JOB_FILES_FAILURE_REASONS,
+} from "@deepsonar/runtime-sandbox/private-job-files-contract";
 
 const counters = new Map<string, number>();
 const processGauges = new Map<string, number>();
@@ -293,7 +297,18 @@ const HELP: Record<string, string> = {
   deepsonar_completion_commit_deferred_total: "Durable mark_job_done commit deliveries deferred by gate or runtime handler failure, by low-cardinality reason (#1753)",
   deepsonar_platform_api_handler_failed_total: "Platform Control API unhandled runtime handler failures (HTTP 500 HANDLER_FAILED), by operation and error_name (#1938)",
   deepsonar_platform_api_handler_repeated_failed_total: "Repeated consecutive HANDLER_FAILED occurrences for the same Job and operation (#1938)",
+  deepsonar_private_job_files_failures_total: "Private credential file protocol failures by fixed operation and reason (#2122)",
 };
+
+const PRIVATE_JOB_FILES_OPERATIONS = new Set<string>(PRIVATE_JOB_FILES_FAILURE_OPERATIONS);
+const PRIVATE_JOB_FILES_REASONS = new Set<string>(PRIVATE_JOB_FILES_FAILURE_REASONS);
+
+/** 记录私有凭据文件协议失败（严格限定低基数枚举标签，绝不写入 stderr/文件名/凭据原文，#2122）。 */
+export function recordPrivateJobFilesFailure(operation: string, reason: string): void {
+  const safeOp = PRIVATE_JOB_FILES_OPERATIONS.has(operation) ? operation : "unknown";
+  const safeReason = PRIVATE_JOB_FILES_REASONS.has(reason) ? reason : "unknown";
+  inc("deepsonar_private_job_files_failures_total", { operation: safeOp, reason: safeReason });
+}
 
 const OBSERVE_HELP: Record<string, string> = {
   deepsonar_gateway_allowance_duration_seconds: "Advisory /gateway/_allowance 咨询耗时分布，按 ok/denied/error 区分；allowance 只是咨询，真正扣减在 admission 的 Job 锁内（#1260）",

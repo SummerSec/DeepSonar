@@ -333,6 +333,7 @@ test("只读会话拒绝部分工具输出，不发布完成结果", async () =>
 for (const outcome of ["success", "failure", "startup"] as const) {
   test(`#1032 credential cleanup failure preserves the original ${outcome} outcome`, async () => {
     const warnings: RuntimeWarning[] = [];
+    const privateFailures: Array<{ operation: string; reason: string }> = [];
     const fake = host(() => new PiProcess((command, process) => {
       if (command.type === "get_state") state(process, command);
       else if (command.type === "prompt") turn(process, command, outcome === "failure" ? "permanent fixture failure" : undefined);
@@ -355,7 +356,8 @@ for (const outcome of ["success", "failure", "startup"] as const) {
     };
     const run = () => runRealAgent(fake.runtime, { provider: "pi", env: {}, input: "fixture",
       privateCredentials: { controlToken: "synthetic-control-token" }, completionGate: () => true,
-      onWarning: warning => { warnings.push(warning); throw new Error("diagnostic observer failure"); } });
+      onWarning: warning => { warnings.push(warning); throw new Error("diagnostic observer failure"); },
+      onPrivateJobFilesFailure: event => { privateFailures.push(event); } });
     if (outcome === "startup") await assert.rejects(run(), /original startup failure/u);
     else {
       const result = await run();
@@ -365,8 +367,55 @@ for (const outcome of ["success", "failure", "startup"] as const) {
       assert.equal(fake.processes.length, 1, "cleanup must not cause a new CLI attempt");
     }
     assert.ok(warnings.some(warning => warning.code === "private_credentials_cleanup_failed"));
+    assert.deepEqual(privateFailures, [{ operation: "cleanup", reason: "exit_nonzero" }]);
   });
 }
+
+test("#2122 runRealAgent forwards create, pi-auth, and check protocol failures to onPrivateJobFilesFailure", async () => {
+  for (const failOp of ["create", "pi-auth", "check"] as const) {
+    const privateFailures: Array<{ operation: string; reason: string }> = [];
+    const fake = host(() => new PiProcess((command, process) => {
+      if (command.type === "get_state") state(process, command);
+      else if (command.type === "prompt") turn(process, command);
+    }));
+    fake.runtime.runAsync = async (command) => {
+      if (command === "true") return {
+        stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
+        async *[Symbol.asyncIterator]() { yield { type: "exit" as const, exitCode: 0 }; },
+      };
+      if (command.startsWith("python3 -c ")) {
+        const isFailed = command.includes(` ${failOp} `);
+        return {
+          stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
+          async *[Symbol.asyncIterator]() {
+            if (isFailed) yield { type: "stderr" as const, chunk: "synthetic-sensitive-stderr" };
+            else yield { type: "stdout" as const, chunk: "ok\n" };
+            yield { type: "exit" as const, exitCode: isFailed ? 2 : 0 };
+          },
+        };
+      }
+      return {
+        stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
+        async *[Symbol.asyncIterator]() { yield { type: "exit" as const, exitCode: 0 }; },
+      };
+    };
+    await assert.rejects(
+      runRealAgent(fake.runtime, {
+        provider: "pi",
+        env: {},
+        input: "fixture",
+        privateCredentials: { controlToken: "synthetic-control-token" },
+        workspaceFiles: failOp === "pi-auth" ? { "/workspace/.pi/agent/auth.json": "{}" } : undefined,
+        onPrivateJobFilesFailure: event => { privateFailures.push(event); },
+      }),
+      new RegExp(`PRIVATE_JOB_FILES_REJECTED reason=exit_nonzero operation=${failOp}`, "u"),
+    );
+    assert.deepEqual(
+      privateFailures.slice(0, 1),
+      [{ operation: failOp, reason: "exit_nonzero" }],
+    );
+  }
+});
 
 test("#1083 request-wrapper diagnostic survives the Pi runner without process resume or tool replay", async () => {
   // Fixed output contract of the generated request wrapper, not arbitrary SDK prose.
