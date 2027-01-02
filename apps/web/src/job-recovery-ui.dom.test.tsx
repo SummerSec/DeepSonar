@@ -95,8 +95,20 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
         assert.match(rows[0]!, /第 4 次执行.*出站端口冲突.*人工重跑/);
         assert.match(rows[1]!, /第 3 次执行.*沙箱启动失败.*恢复方式未确认/);
         assert.match(rows[2]!, /第 2 次执行.*运行环境准备失败.*自动重试/);
-        assert.match(rows[3]!, /第 1 次执行.*其他原因.*尚未重试/);
-        assert.doesNotMatch(section.textContent!, /PRIVATE_DETAIL|egress_port_conflict|manual_rerun/);
+        assert.match(rows[3]!, /第 1 次执行.*现有记录未确认具体原因.*尚未记录到后续执行/);
+        assert.doesNotMatch(section.textContent!, /其他原因|尚未重试|PRIVATE_DETAIL|egress_port_conflict|manual_rerun/);
+      }
+      // 历史响应可能没有分类，或携带当前版本不认识的分类。两者都不能显示原文。
+      for (const failure_reason of [null, "PRIVATE_LEGACY_CODE"]) {
+        Object.assign(record.attempts[4], { failure_reason });
+        Object.assign(record.device_binding!.attempts[4], { failure_reason });
+        await mount();
+        const missing = [...document.querySelectorAll("li")].filter(row => row.textContent?.includes("第 1 次执行"));
+        assert.equal(missing.length, 2);
+        for (const row of missing) {
+          assert.match(row.textContent!, /现有记录未确认具体原因.*尚未记录到后续执行/);
+          assert.doesNotMatch(row.innerHTML, /PRIVATE_|人工重跑|自动重试/);
+        }
       }
       record.job.status = "failed";
       record.attempts.shift();

@@ -1696,7 +1696,6 @@ html[data-color-scheme="light"] .ds-sb-seg-tab[aria-pressed="true"] {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.ds-sb-qmeta.is-err { color: var(--badge-failed); }
 .ds-sb-qtags {
   display: flex;
   align-items: center;

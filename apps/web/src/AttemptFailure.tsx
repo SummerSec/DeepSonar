@@ -23,14 +23,14 @@ const reasons: Record<AttemptFailureCode, string> = {
   exception: "执行异常",
   timeout: "执行超时",
   orphan: "执行失联",
-  other: "其他原因",
+  other: "现有记录未确认具体原因",
 };
 
 const recoveryLabels: Record<AttemptRecovery, string> = {
   auto_provision_retry: "自动重试",
   manual_rerun: "人工重跑",
   unknown: "恢复方式未确认",
-  none: "尚未重试",
+  none: "尚未记录到后续执行",
 };
 
 export function failureReasonLabel(code: string | null) {

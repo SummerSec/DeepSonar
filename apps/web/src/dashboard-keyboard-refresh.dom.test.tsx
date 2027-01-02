@@ -315,7 +315,7 @@ test("DashboardKeySignals tablist supports roving tabIndex, Arrow/Home/End keys,
   }
 });
 
-test("DashboardPage keyboard activation from KPI jumps into queue tablist and switches dimensions with Arrow keys", async () => {
+test("DashboardPage keyboard activation from KPI jumps into queue tablist and switches dimensions with Arrow keys", async t => {
   const env = installDom();
   const { createRoot } = await import("react-dom/client");
   const { MemoryRouter } = await import("react-router-dom");
@@ -496,6 +496,36 @@ test("DashboardPage keyboard activation from KPI jumps into queue tablist and sw
     assert.equal(controlledPanel?.getAttribute("role"), "tabpanel");
     assert.equal(controlledPanel?.getAttribute("aria-labelledby"), nextTab?.id);
     assert.equal(controlledPanel?.hidden, false);
+
+    await t.test("人工恢复占比区分未记录和真实的零，不显示原始错误或未知分类", async () => {
+      const { DashboardKeySignals } = await import("./components/dashboard/DashboardKeySignals");
+      const { DashboardSignalDrawer } = await import("./components/dashboard/DashboardSignalDrawer");
+      const { summarizeDashboardMetrics } = await import("./dashboard-overview");
+      const failed = makeJob(2, { status: "failed", error: "PRIVATE_JOB_ERROR" });
+      const windowSummary = summarizeDashboardMetrics({ overview, ops, jobs: [failed], findings: [], loadedFocusCount: 0 });
+      const show = async (manual_recovery: DashboardOps["jobs"]["manual_recovery"]) => {
+        const failure_reasons = [{ key: "PRIVATE_LEGACY_CODE", count: 1 }, { key: "sandbox_start_failed", count: 3 }];
+        await act(async () => root.render(createElement(MemoryRouter, null,
+          createElement(DashboardKeySignals, {
+            activeTab: "jobs", onSelectTab: () => {}, focusItems: [], jobs: [failed], findings: [], projects: [], recentActivity: [],
+            ops: { ...ops, jobs: { ...ops.jobs, failure_reasons, manual_recovery } }, windowSummary,
+            sliceFilter: null, onClearSliceFilter: () => {}, inspected: null, onInspect: () => {},
+          }),
+          createElement(DashboardSignalDrawer, { inspected: { kind: "job", item: failed }, onClose: () => {} }),
+        )));
+        const summary = doc.querySelector('[aria-label="人工恢复占比"]');
+        assert.ok(summary);
+        assert.match(summary.textContent!, /仅计来源明确且下一次执行成功的重试/);
+        assert.match(doc.body.textContent!, /现有记录未确认具体原因.*沙箱启动失败/);
+        assert.doesNotMatch(doc.body.innerHTML, /PRIVATE_|sandbox_start_failed/);
+        return summary.textContent!;
+      };
+      const empty = await show({ manual_rerun: 0, recovered: 0, ratio: null });
+      assert.match(empty, /未记录/);
+      assert.doesNotMatch(empty, /0%|0\s*\/\s*0/);
+      assert.match(await show({ manual_rerun: 0, recovered: 4, ratio: 0 }), /0%.*0\s*\/\s*4/);
+      assert.match(await show({ manual_rerun: 1, recovered: 4, ratio: 0.25 }), /25%.*1\s*\/\s*4/);
+    });
   } finally {
     await act(async () => root.unmount());
     Object.assign(api, origApi);

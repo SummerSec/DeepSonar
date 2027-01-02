@@ -26,6 +26,7 @@ import {
   activityHref,
   activityKindLabel,
   formatDurationMs,
+  formatSharePercent,
   type DashboardSignalTab,
   type DashboardWindowSummary,
 } from "../../dashboard-overview";
@@ -246,6 +247,7 @@ export function DashboardKeySignals({
   const stableFindings = useStableHoverOrder(visibleFindings);
   const stableJobs = useStableHoverOrder(notableJobs);
 
+  const recovery = ops?.jobs.manual_recovery;
   const activeHoverPending = activeTab === "attention"
     ? stableFocus.pendingNewCount
     : activeTab === "high_risk"
@@ -607,6 +609,16 @@ export function DashboardKeySignals({
       </SignalTabPanel>
 
       <SignalTabPanel active={activeTab === "jobs"} id={panelId("jobs")} labelledBy={tabId("jobs")} className="space-y-2.5">
+          {recovery && (
+            <p aria-label="人工恢复占比" className="flex flex-wrap items-baseline gap-x-2 text-[12px] text-[var(--muted)]">
+              <strong className="tabular-nums text-[var(--text)]">
+                近 7 天人工恢复占比：{recovery.ratio === null || recovery.recovered === 0
+                  ? "未记录"
+                  : `${formatSharePercent(recovery.ratio * 100)}（${recovery.manual_rerun} / ${recovery.recovered}）`}
+              </strong>
+              <span>仅计来源明确且下一次执行成功的重试</span>
+            </p>
+          )}
           {ops && ops.jobs.failure_reasons.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5" aria-label="高频失败原因">
               {ops.jobs.failure_reasons.slice(0, 4).map((reason) => (
@@ -642,7 +654,6 @@ export function DashboardKeySignals({
                     <button
                       type="button"
                       className="ds-sb-qrow-hit"
-                      title={job.error ?? undefined}
                       onClick={() => onInspect({ kind: "job", item: job })}
                     >
                       <span className={`ds-sb-qico is-${tone}`} aria-hidden="true">
@@ -650,9 +661,7 @@ export function DashboardKeySignals({
                       </span>
                       <span className="ds-sb-qmain">
                         <span className="ds-sb-qtitle">{job.canvas_title || `#${job.id.slice(0, 8)}`}</span>
-                        <span className={`ds-sb-qmeta${job.error ? " is-err" : ""}`}>
-                          {job.error ? `${metaLine} · ${job.error}` : metaLine}
-                        </span>
+                        <span className="ds-sb-qmeta">{metaLine}</span>
                       </span>
                     </button>
                     <span className="ds-sb-qtags">
