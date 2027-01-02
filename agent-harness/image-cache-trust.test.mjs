@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { CHROME_RUNTIME_TARGETS } from "./ci-run-plan.mjs";
 import { computeFingerprint } from "./image-build-fingerprint.mjs";
 import { KALI_GHA_MODES, runtimeImageCachePolicy } from "./runtime-image-cache-policy.mjs";
 
@@ -200,7 +201,11 @@ function cacheWrites(workflow) {
       assert.doesNotMatch(step.run ?? "", /--cache-to\b/u, `${name} 必须使用可静态检查的 with.cache-to`);
       const input = step.with?.["cache-to"];
       if (input === undefined) continue;
-      const rows = job.strategy?.matrix ? job.strategy.matrix.include : [{}];
+      const rows = !job.strategy?.matrix
+        ? [{}]
+        : job.strategy.matrix === "${{ fromJson(needs.plan.outputs.chrome_matrix) }}"
+          ? CHROME_RUNTIME_TARGETS.map(({ toolset, dockerfile, config }) => ({ toolset, dockerfile, config }))
+          : job.strategy.matrix.include;
       assert.ok(rows?.length, `${name} 的缓存矩阵无法展开`);
       for (const matrix of rows) {
         for (const line of expandCacheTo(input, matrix, job.steps).split("\n").filter(Boolean)) {
@@ -296,4 +301,47 @@ test("the runtime-only inputs stay out of the compile stage inputs", () => {
   );
   assert.ok(!builderStage.includes("chrome-fuzz-runtime.json"), "runtime config must not gate the V8 build");
   assert.ok(!builderStage.includes("runtime-manuals"), "manuals must not gate the V8 build");
+});
+
+test("#2094 v8-builder splits depot_tools, V8 sync, compiler-rt, and sysroot before preflight COPY and compile", () => {
+  const dockerfile = read("deploy/Dockerfile.agent-chrome-fuzz");
+  const v8Builder = dockerfile.slice(
+    dockerfile.indexOf("FROM v8-build-rootfs AS v8-builder"),
+    dockerfile.indexOf("FROM runtime-rootfs AS runtime-final"),
+  );
+  const depotIdx = v8Builder.indexOf("ensure_bootstrap");
+  const gclientIdx = v8Builder.indexOf("gclient sync");
+  const compilerRtIdx = v8Builder.indexOf("deepsonar-compiler-rt");
+  const sysrootIdx = v8Builder.indexOf("install-sysroot.py --arch=arm64");
+  const copyPreflightIdx = v8Builder.indexOf("COPY deploy/chrome-fuzz-toolchain-preflight.sh");
+  const buildGnIdx = v8Builder.indexOf(">> BUILD.gn");
+  const gnGenIdx = v8Builder.indexOf("gn gen out/release");
+  const runPreflightIdx = v8Builder.indexOf('/usr/local/bin/chrome-fuzz-toolchain-preflight.sh "$TARGETARCH" out/release');
+  const ninjaIdx = v8Builder.indexOf("autoninja -C out/release");
+
+  for (const [label, idx] of [
+    ["ensure_bootstrap", depotIdx],
+    ["gclient sync", gclientIdx],
+    ["compiler-rt", compilerRtIdx],
+    ["sysroot", sysrootIdx],
+    ["COPY preflight", copyPreflightIdx],
+    ["BUILD.gn", buildGnIdx],
+    ["gn gen", gnGenIdx],
+    ["run preflight", runPreflightIdx],
+    ["autoninja", ninjaIdx],
+  ]) {
+    assert.ok(idx >= 0, `missing ${label} in v8-builder`);
+  }
+
+  assert.ok(depotIdx < gclientIdx, "depot_tools layer must precede gclient sync");
+  assert.ok(gclientIdx < compilerRtIdx, "gclient sync layer must precede compiler-rt");
+  assert.ok(compilerRtIdx < sysrootIdx, "compiler-rt layer must precede sysroot download");
+  assert.ok(sysrootIdx < copyPreflightIdx, "COPY chrome-fuzz-toolchain-preflight.sh must follow source/sysroot layers");
+  assert.ok(copyPreflightIdx < buildGnIdx, "BUILD.gn generation must follow preflight COPY");
+  assert.ok(buildGnIdx < gnGenIdx, "gn gen must follow BUILD.gn generation");
+  assert.ok(gnGenIdx < runPreflightIdx, "preflight execution must follow gn gen");
+  assert.ok(runPreflightIdx < ninjaIdx, "autoninja must follow preflight execution");
+
+  const runCountBeforePreflight = (v8Builder.slice(0, copyPreflightIdx).match(/^RUN /gm) ?? []).length;
+  assert.equal(runCountBeforePreflight, 4, "depot_tools, gclient sync, compiler-rt, and sysroot must be 4 separate RUN layers");
 });

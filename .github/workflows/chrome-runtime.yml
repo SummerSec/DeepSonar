@@ -55,6 +55,7 @@ jobs:
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
       reasons: ${{ steps.plan.outputs.reasons }}
+      chrome_matrix: ${{ steps.plan.outputs.chrome_matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -91,20 +92,7 @@ jobs:
       packages: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - toolset: chrome-audit
-            dockerfile: deploy/Dockerfile.agent-chrome-audit
-            config: agent-harness/chrome-audit-runtime.json
-          - toolset: chrome-test
-            dockerfile: deploy/Dockerfile.agent-chrome-test
-            config: agent-harness/chrome-test-runtime.json
-          - toolset: chrome-fuzz
-            dockerfile: deploy/Dockerfile.agent-chrome-fuzz
-            config: agent-harness/chrome-fuzz-runtime.json
-          - toolset: chrome-asan
-            dockerfile: deploy/Dockerfile.agent-chrome-asan
-            config: agent-harness/chrome-asan-runtime.json
+      matrix: ${{ fromJson(needs.plan.outputs.chrome_matrix) }}
     steps:
       - uses: actions/checkout@v4
       - id: ns

@@ -187,6 +187,103 @@ export function chromeFuzzArmRequirement({
   return { required: false, reason: "chrome_fuzz_inputs_unchanged" };
 }
 
+/**
+ * #2094: reviewed per-image Chrome runtime targets and their exclusive path patterns.
+ * Any shared, unknown, base, workflow, or unparseable path fails closed to all 4 targets.
+ */
+export const CHROME_RUNTIME_TARGETS = Object.freeze([
+  Object.freeze({
+    toolset: "chrome-audit",
+    dockerfile: "deploy/Dockerfile.agent-chrome-audit",
+    config: "agent-harness/chrome-audit-runtime.json",
+    patterns: Object.freeze([
+      "deploy/Dockerfile.agent-chrome-audit",
+      "deploy/chrome-audit-*",
+      "agent-harness/chrome-audit-*",
+    ]),
+  }),
+  Object.freeze({
+    toolset: "chrome-test",
+    dockerfile: "deploy/Dockerfile.agent-chrome-test",
+    config: "agent-harness/chrome-test-runtime.json",
+    patterns: Object.freeze([
+      "deploy/Dockerfile.agent-chrome-test",
+      "deploy/chrome-test-*",
+      "agent-harness/chrome-test-*",
+    ]),
+  }),
+  Object.freeze({
+    toolset: "chrome-fuzz",
+    dockerfile: "deploy/Dockerfile.agent-chrome-fuzz",
+    config: "agent-harness/chrome-fuzz-runtime.json",
+    patterns: Object.freeze([
+      "deploy/Dockerfile.agent-chrome-fuzz",
+      "deploy/chrome-fuzz-*",
+      "agent-harness/chrome-fuzz-*",
+    ]),
+  }),
+  Object.freeze({
+    toolset: "chrome-asan",
+    dockerfile: "deploy/Dockerfile.agent-chrome-asan",
+    config: "agent-harness/chrome-asan-runtime.json",
+    patterns: Object.freeze([
+      "deploy/Dockerfile.agent-chrome-asan",
+      "deploy/chrome-asan-*",
+      "agent-harness/chrome-asan-*",
+    ]),
+  }),
+]);
+
+const allChromeMatrixEntries = () => CHROME_RUNTIME_TARGETS.map(({ toolset, dockerfile, config }) => ({
+  toolset, dockerfile, config,
+}));
+
+export function planChromeMatrix({
+  status,
+  mode,
+  tiered = false,
+  eventName,
+  paths = [],
+} = {}) {
+  if (status !== PLAN_STATUSES.OK) {
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_plan_failed_fail_closed" };
+  }
+  if (eventName !== "pull_request") {
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_full_non_pull_request" };
+  }
+  if (!tiered) {
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_full_mode" };
+  }
+  if (mode !== RUN_MODES.READY_FULL) {
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_full_default" };
+  }
+  if (paths.length === 0) {
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_empty_diff_fail_closed" };
+  }
+  const selected = new Set();
+  for (const path of paths) {
+    const matchedTargets = CHROME_RUNTIME_TARGETS.filter((target) => matchesAnyPath(target.patterns, path));
+    if (matchedTargets.length > 0) {
+      for (const target of matchedTargets) selected.add(target.toolset);
+      continue;
+    }
+    if (isDocsOnlyPath(path) || matchesAnyPath(CHROME_FUZZ_ARM_NON_IMAGE_INPUTS, path)) {
+      continue;
+    }
+    // Shared Chrome input, base image input, workflow, routing, or unknown path: fail closed.
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_shared_or_unknown_fail_closed" };
+  }
+  if (selected.size === 0) {
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_no_specific_target_fail_closed" };
+  }
+  return {
+    include: CHROME_RUNTIME_TARGETS
+      .filter((target) => selected.has(target.toolset))
+      .map(({ toolset, dockerfile, config }) => ({ toolset, dockerfile, config })),
+    reason: "chrome_matrix_scoped",
+  };
+}
+
 /** Only `tiered` enables the Draft split; unset, invalid or `full` restore full PR runs. */
 export const isTiered = (ciPrMode) => String(ciPrMode ?? "").trim() === TIERED_MODE;
 
@@ -219,6 +316,8 @@ export function buildRunPlan({
     fastSuites: [],
     // #961: 默认必须跑 ARM 门禁；只有明确判定「与 Chrome 构建输入无关」的分支才置 false。
     chromeFuzzArm: true,
+    // #2094: per-image Chrome runtime matrix (defaults to all 4 targets).
+    chromeMatrix: allChromeMatrixEntries(),
     // #976: Reverse/Pi-OM/Claude sub-suites this run must execute. Default is
     // the full set; only an evidence-backed branch narrows it.
     reverseSuites: [],
@@ -253,6 +352,15 @@ export function buildRunPlan({
     });
     candidate.reverseSuites = reverse.suites;
     candidate.reasons.push(...reverse.reasons.map((reason) => `reverse:${reason}`));
+    const chromeMatrix = planChromeMatrix({
+      status: candidate.status,
+      mode: candidate.mode,
+      tiered: candidate.tiered,
+      eventName,
+      paths: diffPaths,
+    });
+    candidate.chromeMatrix = chromeMatrix.include;
+    candidate.reasons.push(chromeMatrix.reason);
     return candidate;
   };
 
@@ -412,6 +520,14 @@ const REASON_TEXT = Object.freeze({
   chrome_fuzz_inputs_changed: "命中 Chrome 专项或 ARM 固定输入：必跑",
   chrome_fuzz_unknown_input_fail_closed: "存在既非文档也非已知非镜像输入的路径：fail closed 必跑",
   chrome_fuzz_inputs_unchanged: "改动都不影响 ARM 镜像与冒烟：跳过",
+  chrome_matrix_plan_failed_fail_closed: "运行计划未成功：Chrome 矩阵 fail closed 全跑",
+  chrome_matrix_full_non_pull_request: "非 PR 事件：Chrome 矩阵保留全量",
+  chrome_matrix_full_mode: "未启用 tiered：Chrome 矩阵保留全量",
+  chrome_matrix_full_default: "非 ready-full 模式：Chrome 矩阵默认保留全量",
+  chrome_matrix_empty_diff_fail_closed: "diff 为空：Chrome 矩阵 fail closed 全跑",
+  chrome_matrix_shared_or_unknown_fail_closed: "命中共享/基础/路由或未知路径：Chrome 矩阵 fail closed 全跑",
+  chrome_matrix_no_specific_target_fail_closed: "未命中特定 Chrome 子镜像独占路径：Chrome 矩阵 fail closed 全跑",
+  chrome_matrix_scoped: "仅命中特定 Chrome 子镜像独占路径：Chrome 矩阵按需构建",
   // Reverse 判定：planReverseSuites 在 reason 前统一加 `reverse_`，
   // buildRunPlan 再加 `reverse:`，所以真实 token 形如
   // `reverse:reverse_package_json_package_json_field_changed:dependencies`。
@@ -553,6 +669,7 @@ function writeGitHubOutput(plan) {
     `required_suites=${plan.requiredSuites.join(",")}`,
     `fast_suites=${plan.fastSuites.join(",")}`,
     `chrome_fuzz_arm=${plan.chromeFuzzArm ? "required" : "skipped"}`,
+    `chrome_matrix=${JSON.stringify({ include: plan.chromeMatrix })}`,
     `reverse_suites=${plan.reverseSuites.join(",")}`,
     `reasons=${plan.reasons.join(",")}`,
     `base=${plan.base}`,

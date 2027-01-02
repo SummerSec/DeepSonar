@@ -1,4 +1,5 @@
 import { hasChromeArm64Gate } from "./ci-chrome-arm64-gate.mjs";
+import { CHROME_RUNTIME_TARGETS } from "./ci-run-plan.mjs";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync as fsStatSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -655,7 +656,11 @@ expect(chromeAsanSh.includes("--no-sandbox") && chromeAsanSh.includes("--headles
 expect(chromeAsanEnv.includes("deepsonar-chrome-asan") && chromeAsanEnv.includes("llvm-symbolizer") && chromeAsanEnv.includes("1739884"), "chrome-asan-env.sh must validate ASAN manifest invariants");
 expect(chromeAsanSmoke.includes("heap-use-after-free") && chromeAsanSmoke.includes("/opt/deepsonar/bin/chromium-asan"), "chrome-asan-smoke.sh must verify headless launch and symbolized ASAN trace");
 expect(PRESETS["deepsonar-chrome-asan"]?.platforms === "linux/amd64" && PRESETS["deepsonar-chrome-asan"]?.paths?.includes("deploy/chrome-asan.sh"), "deepsonar-chrome-asan fingerprint preset must target linux/amd64 and include deploy/chrome-asan.sh");
-expect(chromeWorkflow.includes("chrome-asan") && chromeWorkflow.includes("Dockerfile.agent-chrome-asan"), "chrome-runtime.yml must include deepsonar-chrome-asan");
+expect(
+  chromeWorkflow.includes("fromJson(needs.plan.outputs.chrome_matrix)")
+  && CHROME_RUNTIME_TARGETS.some((entry) => entry.toolset === "chrome-asan" && entry.dockerfile === "deploy/Dockerfile.agent-chrome-asan"),
+  "chrome-runtime.yml must include deepsonar-chrome-asan",
+);
 expect(releaseWorkflow.includes("name: chrome-asan") && releaseWorkflow.includes("Dockerfile.agent-chrome-asan") && /name:\s*chrome-asan[\s\S]*?platforms:\s*linux\/amd64/.test(releaseWorkflow), "release.yml must include amd64-only chrome-asan");
 const mobileImage = openHarmonyRegistry.images?.find((entry) => entry.image_key === "deepsonar-mobile");
 expect(mobileImage, "registry 缺少 deepsonar-mobile");
