@@ -102,7 +102,7 @@ export function MarkdownView({
   scrollable?: boolean;
   /** 为 # ~ ### 标题生成稳定锚点 id，配合 ScrollSpyToc 联动高亮。 */
   headingAnchorPrefix?: string;
-  /** 按原位行号替换标题内容，保留目录锚点。 */
+  /** 标题行号从 0 开始，替换内容时保留目录锚点 */
   headingSlots?: ReadonlyMap<number, ReactNode>;
 }) {
   const [mode, setMode] = useState<"rendered" | "source">(editable ? "source" : "rendered");
