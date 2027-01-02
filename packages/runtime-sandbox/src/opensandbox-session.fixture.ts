@@ -5,6 +5,36 @@ import {
   type OpenSandboxRunOptions,
   type OpenSandboxSession,
 } from "./opensandbox.js";
+import { OPENSANDBOX_EXECD_IMAGE } from "./opensandbox-version.js";
+
+export function dockerSecurity(id: string) {
+  return {
+    Name: `/sandbox-${id}`, State: { Running: true }, AppArmorProfile: "docker-default",
+    HostConfig: { Privileged: false, NetworkMode: "none", PidMode: "", IpcMode: "private", CapDrop: ["ALL"], CapAdd: null, SecurityOpt: ["no-new-privileges"] },
+  };
+}
+
+export function kubernetesSecurity(id: string, overrides: object = {}) {
+  return { items: [{
+    metadata: { labels: { "opensandbox.io/id": id } },
+    // 合规样本表达宿主要求；固定上游生成的特权配置另作拒绝反例。
+    spec: { runtimeClassName: "kata-qemu",
+      volumes: [{ name: "opensandbox-bin", emptyDir: {} }],
+      initContainers: [{
+        name: "execd-installer", image: OPENSANDBOX_EXECD_IMAGE,
+        volumeMounts: [{ name: "opensandbox-bin", mountPath: "/opt/opensandbox" }],
+        securityContext: { privileged: false, allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } },
+      }],
+      containers: [
+      { name: "egress" },
+      { name: "sandbox", securityContext: {
+        allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"], add: ["SYS_ADMIN"] },
+        seccompProfile: { type: "Unconfined" }, appArmorProfile: { type: "Unconfined" }, ...overrides,
+      } },
+    ] },
+    status: { containerStatuses: [{ name: "sandbox", state: { running: {} } }] },
+  }] };
+}
 
 export function fakeSession(id = "sbx-1"): OpenSandboxSession & {
   commands: string[];
@@ -19,6 +49,9 @@ export function fakeSession(id = "sbx-1"): OpenSandboxSession & {
     commands,
     runs,
     files,
+    async inspectSecurity(backend) {
+      return backend === "kubernetes" ? kubernetesSecurity(id) : dockerSecurity(id);
+    },
     async run(command, options) {
       commands.push(command);
       runs.push({ command, options });

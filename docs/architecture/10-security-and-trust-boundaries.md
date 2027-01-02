@@ -1,7 +1,7 @@
 # 10 安全与信任边界
 
 > 状态：**as-built**（#741；#767/#775/#1768/#1873 同步）。标出用户、模型、执行环境、镜像、导入包和设备之间的信任边界及跨界校验点。
-> 同步日期：2026-12-31
+> 同步日期：2027-01-02
 
 DeepSonar 把用户输入、模型输出、第三方镜像、导入包、设备和外部 Provider 都当作不可信或可能失效的边界对象。Scheduler 是可信执行内核，持有最小必要的控制权；PostgreSQL、Canvas、Evidence 和 Sandbox 各自保存不同真相。安全设计事实见 [DESIGN.md](../../DESIGN.md)、[DEVICE_ACCESS.md](../DEVICE_ACCESS.md) 和 [AI_NATIVE_TRUSTED_KERNEL.md](../AI_NATIVE_TRUSTED_KERNEL.md)。
 
@@ -103,6 +103,19 @@ accepted human/完成与人工等待不替换，Agent 的 platform_blocker/busin
 ## 远端网关授权（IR-003 / #2036）
 
 Worker 自报地址不能指定控制面请求目标。调度器只接受与该节点配置完全相符的私网 IPv4，沿用代次、心跳、密钥与停派检查。来宾先解析固定代理名，去重后必须只有获准地址。检查通过后才直接探测该 IP，不再解析域名，不携带令牌。地址不一致、解析不唯一或探测失败时终止准备并清理，不改走本机 Docker、直连 Scheduler 或放宽网络。共享卷、工作区快照及需要宿主侧车注入的流量审计不外派。
+
+## 沙箱主容器权限核验（#2069）
+
+[运行时适配器](../../packages/runtime-sandbox/src/opensandbox.ts)在冷创建后、[预热入池与移交](../../packages/runtime-sandbox/src/sandbox-pool.ts)时分别核验[宿主生效配置](../../packages/runtime-sandbox/src/opensandbox-security.ts)。请求参数、模板、来宾自述和 Engine 资源预检都不能代替这份回执。核验随任务取消而中止。预热池和运行器都以宿主固定的后端为准，单次请求不得切换。上传和 PTY 探针也要先取得合规回执，缺证时不得写文件或以 PTY 往返恢复派发。
+
+两种后端的丢弃集合都必须包含 `ALL`。固定版本的 OpenSandbox 会合并网络策略追加的 `NET_ADMIN`、`NET_RAW`，Docker 还可能以 `CAP_` 前缀返回。只允许这些额外丢弃项，顺序不限。丢弃与新增能力分别核验，不得相互抵消。禁止共享宿主网络、PID 或 IPC 命名空间。Docker 仅允许空 PID 模式和空、私有或禁用的 IPC 模式；共享网络必须指向本次沙箱的 egress 侧车，完整容器 ID 由同一引擎核实。Kubernetes 禁止容器间共享进程命名空间。
+
+- **本机 Docker**：按创建句柄读取运行中的 `sandbox-<id>`。Docker 与 Podman 的名称只允许相差一个前导斜杠。要求 `Privileged=false`、`CapAdd` 为空数组或 Docker 明示的 `null`。必须启用 `no-new-privileges`。除显式的 SELinux 默认受限类型 `label=type:container_t` 外拒绝其他选项，包括 `label=disable`、 `seccomp=unconfined`、`apparmor=unconfined`。AppArmor 只接受引擎默认值（空串或 `docker-default`）。`MaskedPaths`、`ReadonlyPaths` 可以使用引擎默认保护，不得显式清空。未经核实的自定义策略不能仅凭名称推断比默认策略更严。Docker 通过引擎写 hosts，不请求隔离扩展，也不授予 `CAP_SYS_ADMIN`。
+- **Kubernetes/Kata**：由命名空间和 `opensandbox.io/id` 定位唯一 Pod，要求 `runtimeClassName=kata-qemu`，不得取消 `/proc` 遮蔽。在准入后的 Pod 中核对唯一运行中的 `sandbox` 主容器和旧版 AppArmor 注解，拒绝临时容器。初始化容器也要显式丢弃全部能力、禁用提权，且不能使用主容器的隔离例外。沿用[模板](../../deploy/opensandbox/batchsandbox-template.yaml)的丢弃全部能力、禁止特权容器和 `allowPrivilegeEscalation=false`。仅此后端为 execd 指定 uid/gid 写 hosts 请求 `bootstrap.execd.isolation=enable`。按上游隔离契约，授权对象是**主沙箱容器**，不只限于 execd：可增加 `CAP_SYS_ADMIN`，并设 `seccomp/apparmor=unconfined`。因此只允许增加 `SYS_ADMIN`，容器或继承的 Pod 配置只接受默认值或 `Unconfined`。这是权限上限，不要求主动放宽更严配置。管理能力扩大内核攻击面，不能据模板推断与 Docker 具有相同的隔离强度。
+- **初始化容器阻塞（D-13）**：按 2027-01-02 核对的 [OpenSandbox 1.3.2](../../packages/runtime-sandbox/src/opensandbox-version.ts)，[BatchSandbox](https://github.com/opensandbox-group/OpenSandbox/blob/54b110fa0ae7c1238b56579f8d58422d0d616690/server/opensandbox_server/services/k8s/batchsandbox_provider.py#L536-L543) 单独生成 [execd-installer](https://github.com/opensandbox-group/OpenSandbox/blob/54b110fa0ae7c1238b56579f8d58422d0d616690/server/opensandbox_server/services/k8s/provider_common.py#L143-L167)。[集群内](../../deploy/opensandbox/config.k8s.toml)与[集群外](../../deploy/opensandbox/config.k8s.external.toml)配置均启用 DNS 出网策略并禁用 IPv6，导致[上游设置特权](https://github.com/opensandbox-group/OpenSandbox/blob/54b110fa0ae7c1238b56579f8d58422d0d616690/server/opensandbox_server/services/k8s/egress_helper.py#L91-L108)。主容器模板不约束此安装器。只接受唯一安装器、固定 execd 镜像与挂在 `/opt/opensandbox` 的 `opensandbox-bin` 临时卷，并逐项检查权限。当前上游的特权回执拒绝交付，缺少安全上下文也拒绝。此检查发生在创建之后，不能阻止上游此前运行初始化容器。
+- **远端 Docker**：当前 [Worker 连接](../../apps/scheduler/src/domains/worker-nodes/multiplex-client.ts)没有远端 Engine 回执。SDK 的状态、网关可达性和调度机的同名容器均不能证明远端配置。领取、预留、补池和移交均排除这类节点，出站创建前再次检查。历史租约仍由原宿主结算。
+
+身份不唯一、配置缺失、回执读取失败或越界时，常规与托管确定性建箱都在回收前按同一 `runtime_contract` 契约记录脱敏诊断，拒绝注册和交付。PTY 探针读回超时仅判无法验证，不据此停派或恢复；确认权限越界才判不健康。探针句柄无效时只关闭连接，保留清理未确认状态。仅按本次创建或独占移交的句柄清理，不按标签批量删除。错误只标明后端、检查项和清理失败标记，不回显命令、配置或凭据。有属主销毁接口时以该接口的确认为准，否则以句柄终止回执为准。清理未确认时保留未知效果，冷创建仍按原宿主与已知句柄对账，禁止自动重放。此检查覆盖交付时的后端配置，不证明内核策略持续执行，也不替代 D-10 的资源限额验证。
 
 ## OpenSandbox SDK replay boundary (IR-001/003)
 

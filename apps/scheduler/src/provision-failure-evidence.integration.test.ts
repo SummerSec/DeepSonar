@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import postgres from "postgres";
+import { inspectDockerSecurity } from "./opensandbox-security.fixture.js";
 import { OpenSandboxRunner, type OpenSandboxClient } from "@deepsonar/runtime-sandbox";
 
 const databaseUrl = process.env.TEST_DATABASE_URL?.trim();
@@ -53,7 +54,7 @@ test("provision diagnostics commit before cleanup and read back only through the
     let alive = true, destroys = 0, observedBeforeDestroy = false;
     let diagnosticFailure: unknown, cleanupReadFailure: unknown;
     const client = {
-      create: async () => ({ id: "fixture-provision-sandbox", run: async () => ({ exitCode: 1, stdout: "", stderr: "synthetic-secret" }),
+      create: async () => ({ id: "fixture-provision-sandbox", inspectSecurity: inspectDockerSecurity, run: async () => ({ exitCode: 1, stdout: "", stderr: "synthetic-secret" }),
         runAsync: async () => { throw new Error("not used"); }, writeFile: async () => {}, readFile: async () => Buffer.alloc(0),
         getState: async () => "Running", kill: async () => {}, close: async () => {} }),
       connect: async () => undefined,
@@ -265,6 +266,18 @@ test("provision diagnostics commit before cleanup and read back only through the
     } finally {
       await sql`ALTER TABLE audit_logs DROP CONSTRAINT test_reject_adoption`;
     }
+
+    const deniedOwner = await adoptJob();
+    assert.equal(await adoption.adoptUnknownProvisionSandbox({
+      runner: {
+        listOnCreateHost: async () => [{ resourceId: "sbx-conflict", ...deniedOwner }],
+        recordAdoptedLease: async () => false,
+      },
+      ...deniedOwner, projectId: adoptionProject,
+    }), "unconfirmed");
+    const [deniedBinding] = await sql`SELECT j.sandbox_id AS job_sandbox, a.sandbox_id AS attempt_sandbox
+      FROM jobs j JOIN job_attempts a ON a.job_id = j.id WHERE j.id = ${deniedOwner.jobId}`;
+    assert.deepEqual({ ...deniedBinding }, { job_sandbox: null, attempt_sandbox: null });
 
     const uniqueJob = await adoptJob();
     assert.equal(await adoption.adoptUnknownProvisionSandbox({

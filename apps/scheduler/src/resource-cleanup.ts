@@ -114,12 +114,13 @@ function defaultDependencies(volumeManager: SharedAssetsVolumeManager): DesiredS
     // verify single-host ownership + unknown_effect DB evidence first so the
     // standard DB-bound cleanup fence can safely destroy them.
     removeContainer: async (containerId, jobId, attemptId) => {
-      await adoptLateOrphanProvisionSandbox({
+      const adoption = await adoptLateOrphanProvisionSandbox({
         runner,
         resourceId: containerId,
         jobId,
         attemptId,
       });
+      if (adoption !== "not_applicable" && adoption !== "adopted" && adoption !== "already_bound") return false;
       return cleanupSandboxResourceForJob({ jobId, attemptId, resourceId: containerId },
         async (assertCurrent) => {
           await assertCurrent();

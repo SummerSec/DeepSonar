@@ -3,7 +3,7 @@ import { DEEPSONAR_GATEWAY_PROXY_HOST, OPENSANDBOX_TRAFFIC_AUDIT_META, type Open
 import { config } from "../../config.js";
 import type { WorkerNodeRecord } from "./model.js";
 
-// 断网任务可用任意节点；有网关的节点还可运行标准网络策略；宿主资源只在本机。
+// 网络和挂载条件独立于宿主权限回执，派发必须同时满足两者。
 export type WorkerPlacement = "isolated" | "gateway" | "local";
 
 export function sandboxPlacement(input: {
@@ -28,6 +28,11 @@ export function createPlacement(input: Pick<OpenSandboxCreateInput, "volumes" | 
 }
 
 type WorkerHost = Pick<WorkerNodeRecord, "id" | "kind" | "labels">;
+
+/** 只有本机能读取创建引擎的安全配置，远端网关与节点自报不能替代回执。 */
+export function workerSecurityBackend(node: Pick<WorkerNodeRecord, "kind">) {
+  return node.kind === "local" ? "docker" : undefined;
+}
 
 /** 节点只能报告可达性；网关地址必须与控制面为该节点固定的私网地址一致。 */
 export function remoteGatewayIp(node: WorkerHost): string | undefined {

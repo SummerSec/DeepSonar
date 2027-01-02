@@ -8,6 +8,7 @@ import {
   type OpenSandboxCreateInput,
   type OpenSandboxSession,
 } from "@deepsonar/runtime-sandbox";
+import { inspectDockerSecurity } from "../../opensandbox-security.fixture.js";
 import { createPlacement } from "./placement.js";
 import { createWorkerPlaneOpenSandboxClient } from "./multiplex-client.js";
 import {
@@ -80,13 +81,26 @@ test("只允许标准策略使用远端网关；卷、宿主审计和自定义�
   assert.equal(createPlacement(input), "local");
 });
 
-test("worker plane round-robins remote nodes and pins sandbox traffic to server-proxy", async () => {
-  const nodes = [worker("w1", { lastDispatchAt: 20 }), worker("w2", { lastDispatchAt: 10 })];
+test("#2069 远端缺宿主回执时释放预留，不越过出站创建围栏", async () => {
+  const calls: string[] = [];
+  const client = createWorkerPlaneOpenSandboxClient({
+    claimWorker: async () => ({ ...worker("w1"), reservationId: "reserve-w1" }),
+    createClient() { calls.push("client"); throw new Error("不得出站"); },
+    apiKeyOf: () => "unit-key",
+    releaseLease: async id => { calls.push(id); },
+  });
+  await assert.rejects(client.create({ ...emptyCreate(), onBeforeOutboundCreate: () => calls.push("fence") }), WorkerPlaneNoCapacityError);
+  assert.deepEqual(calls, ["reserve-w1"]);
+});
+
+test("worker plane round-robins eligible nodes and pins sandbox traffic to server-proxy", async () => {
+  const nodes = [worker("w1", { kind: "local", lastDispatchAt: 20 }), worker("w2", { kind: "local", lastDispatchAt: 10 })];
   const seen: string[] = [];
   const leases = new Map<string, string>();
   const client: OpenSandboxClient = createWorkerPlaneOpenSandboxClient({
     createClient(connection) {
       assert.equal(connection.useServerProxy, true);
+      assert.equal(connection.securityBackend, "docker");
       seen.push(connection.domain);
       return {
         create: async () => fakeSession(`sb-${connection.domain}`),
@@ -121,6 +135,7 @@ test("single local worker remains the only dispatch target", async () => {
   const client = createWorkerPlaneOpenSandboxClient({
     createClient(connection) {
       assert.equal(connection.domain, "local.example:8080");
+      assert.equal(connection.securityBackend, "docker");
       assert.equal(connection.useServerProxy, true);
       return {
         create: async () => fakeSession("local-sb"),
@@ -167,10 +182,10 @@ test("create failure releases the claim reservation and does not fall back to a 
         list: async () => [],
       };
     },
-    listWorkers: async () => [worker("w1")],
+    listWorkers: async () => [worker("w1", { kind: "local" })],
     claimWorker: async () => {
       claims += 1;
-      return { ...worker("w1"), reservationId: "reserve-w1" };
+      return { ...worker("w1", { kind: "local" }), reservationId: "reserve-w1" };
     },
     finalizeLease: async () => { throw new Error("must not finalize"); },
     recordLease: async () => { throw new Error("must not record"); },
@@ -260,6 +275,7 @@ test("destroy refreshes cached clients when the owner endpoint or key changes", 
 function contractSession(id: string): OpenSandboxSession {
   return {
     ...fakeSession(id),
+    inspectSecurity: inspectDockerSecurity,
     async run(command) {
       if (command.includes("tool-manifest.json") && command.includes("cat ")) {
         return { exitCode: 0, stdout: JSON.stringify({ contract: "deepsonar.runtime/v1" }), stderr: "" };
@@ -329,7 +345,7 @@ test("OpenSandboxRunner provision then destroy returns worker-plane lease count 
 test("#1309 worker-plane verifyAbsent queries ONLY the exact attempted worker and fails closed when unavailable", async () => {
   const jobId = "11111111-1111-4111-8111-111111111111";
   const attemptId = "22222222-2222-4222-8222-222222222222";
-  const w1 = worker("w1");
+  const w1 = worker("w1", { kind: "local" });
   const w2 = worker("w2");
   let w1HasLeftover = false;
   let w1Key: string | undefined = "w1-key";
@@ -427,10 +443,39 @@ test("warm-pool 租约保护覆盖补池在途 attempt_id 与移交在途 sandbo
   assert.equal(await invalidateWarmPoolImageRef("sha256:" + "a".repeat(64)), 0);
 });
 
+test("#2069 采纳须核对整个宿主回执，不能按列表长度或错误标识绑定", async () => {
+  const input = emptyCreate();
+  const filter = { jobId: input.metadata["deepsonar.job"], attemptId: input.metadata["deepsonar.attempt"] };
+  const local = worker("local");
+  const exact = { ...filter, resourceId: "owned" };
+  const unrelated = { ...filter, jobId: "unrelated", resourceId: "other" };
+  const foreign = { ...filter, resourceId: "other" };
+  let items = [unrelated, foreign];
+  const plane = createWorkerPlaneOpenSandboxClient({
+    createClient: () => ({ create: async () => fakeSession("owned"), list: async () => items, connect: async () => undefined }),
+    claimWorker: async () => ({ ...local, reservationId: "reserve-test" }),
+    finalizeLease: async () => {}, lookupLease: async () => local.id, apiKeyOf: () => "unit",
+    lookupProvisionLease: async () => ({ workerId: local.id, sandboxId: exact.resourceId }),
+    listWorkers: async () => [local],
+  });
+  await plane.create(input);
+  for (const receipt of [[unrelated, foreign], [foreign, exact], [{ ...exact, resourceId: "bad/id" }], [exact, exact], [exact, { ...unrelated, resourceId: exact.resourceId }]]) {
+    items = receipt;
+    assert.equal(await plane.listOnCreateHost!(filter), null);
+    assert.equal(await plane.recordAdoptedLease!({ ...filter, sandboxId: "owned" }), false);
+  }
+  items = [unrelated];
+  assert.deepEqual(await plane.listOnCreateHost!(filter), []);
+  assert.equal(await plane.recordAdoptedLease!({ ...filter, sandboxId: "owned" }), false);
+  items = [unrelated, exact];
+  assert.deepEqual(await plane.listOnCreateHost!(filter), [exact]);
+  assert.equal(await plane.recordAdoptedLease!({ ...filter, sandboxId: "owned" }), true);
+});
+
 test("#1838 worker-plane verifyAbsent preserves create-host mapping for late orphan adoption and recordAdoptedLease enables destroy", async () => {
   const jobId = "11111111-1111-4111-8111-111111111111";
   const attemptId = "22222222-2222-4222-8222-222222222222";
-  const w1 = worker("w1");
+  const w1 = worker("w1", { kind: "local" });
   const w2 = worker("w2");
   const leases = new Map<string, string>();
   const w1Sandboxes: Array<{ resourceId: string; jobId: string; attemptId: string; state: string }> = [];
@@ -463,6 +508,8 @@ test("#1838 worker-plane verifyAbsent preserves create-host mapping for late orp
     finalizeLease: async () => {},
     recordLease: async ({ sandboxId, workerId }) => { leases.set(sandboxId, workerId); },
     lookupLease: async (sandboxId) => leases.get(sandboxId) ?? null,
+    lookupProvisionLease: async () => leases.has("sbx-late-orphan")
+      ? { workerId: "w1", sandboxId: "sbx-late-orphan" } : undefined,
     releaseLease: async (sandboxId) => { leases.delete(sandboxId); },
     apiKeyOf: (id) => `${id}-key`,
   });
@@ -487,6 +534,14 @@ test("#1838 worker-plane verifyAbsent preserves create-host mapping for late orp
   assert.equal(await plane.recordAdoptedLease!({ sandboxId: "sbx-owned-by-w2", jobId, attemptId }), false);
   assert.equal(leases.get("sbx-owned-by-w2"), "w2");
   leases.delete("sbx-owned-by-w2");
+
+  // 即便同一节点已有句柄，也不能把另一轮的租约移到当前任务。
+  const existing = { resourceId: "different-job", jobId, attemptId, state: "Running" };
+  const original = w1Sandboxes.splice(0, 1, existing);
+  leases.set(existing.resourceId, "w1");
+  assert.equal(await plane.recordAdoptedLease!({ sandboxId: existing.resourceId, jobId, attemptId }), false);
+  leases.delete(existing.resourceId);
+  w1Sandboxes.splice(0, 1, ...original);
 
   // Recording adopted lease binds w1 so destroy() succeeds instead of throwing WORKER_PLANE_SANDBOX_OWNER_UNKNOWN
   assert.equal(await plane.recordAdoptedLease!({ sandboxId: "sbx-late-orphan", jobId, attemptId }), true);

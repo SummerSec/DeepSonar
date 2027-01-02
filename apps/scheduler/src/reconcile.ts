@@ -3,7 +3,7 @@ import {
   type ManagedSharedAssetVolume,
   type WarmPoolOrphanCleanupResult,
 } from "@deepsonar/runtime-sandbox";
-import { sharedAssetsVolumeManager, runner } from "./runtime.js";
+import { releaseOrphanSandboxLeases, sharedAssetsVolumeManager, runner } from "./runtime.js";
 import { sql } from "./db.js";
 import { withOperationConflictRetry } from "./db-conflict-retry.js";
 import { inc, setGauge } from "./metrics.js";
@@ -25,7 +25,6 @@ import {
   isCanonicalSharedAssetId,
   verifyRecordedVolumeAllocation,
 } from "./shared-asset-lifecycle.js";
-import { releaseOrphanSandboxLeases } from "./domains/worker-nodes/registry.js";
 import { recoverPlatformStatusSummaries } from "./domains/job-lifecycle/platform-status-summary.js";
 import { recoverNativeStatusSummaries } from "./domains/job-lifecycle/native-status-recovery.js";
 import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./domains/job-lifecycle/replay-licence.js";

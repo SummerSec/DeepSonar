@@ -50,6 +50,19 @@ test("OpenSandbox SDK connections disable implicit wake retry on create and reco
   }
 });
 
+test("#2069 SDK 不借用本机引擎为远端或不匹配的后端出具回执", async t => {
+  t.mock.method(Sandbox, "create", async () => ({ id: "unit-sandbox" }));
+  for (const securityBackend of [undefined, "kubernetes"] as const) {
+    const client = createSdkOpenSandboxClient({ domain: "127.0.0.1:1", apiKey: "", securityBackend });
+    const session = await client.create({
+      image: `img@sha256:${"a".repeat(64)}`, env: {}, metadata: {}, resource: { cpu: "1", memory: "128Mi" },
+      timeoutSeconds: null, networkPolicy: { defaultAction: "deny", egress: [] }, volumes: [],
+    });
+    assert.ok(session.inspectSecurity);
+    assert.equal(await session.inspectSecurity("docker"), undefined);
+  }
+});
+
 test("OpenSandbox destroy treats already-gone sandboxes as success", () => {
   assert.equal(isOpenSandboxGoneError({ statusCode: 404, message: "gone" }), true);
   assert.equal(isOpenSandboxGoneError({ error: { code: "DOCKER::SANDBOX_NOT_FOUND" } }), true);

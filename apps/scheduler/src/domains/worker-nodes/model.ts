@@ -1,4 +1,4 @@
-import { supportsPlacement, workerRank, type WorkerPlacement } from "./placement.js";
+import { supportsPlacement, workerRank, workerSecurityBackend, type WorkerPlacement } from "./placement.js";
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 
 const API_KEY_FINGERPRINT_SALT = "deepsonar-worker-api-key-fingerprint-v1";
@@ -172,7 +172,7 @@ export function workerIsDispatchable(
   staleAfterMs: number,
   placement: WorkerPlacement,
 ): boolean {
-  if (!supportsPlacement(node, placement)) return false;
+  if (!workerSecurityBackend(node) || !supportsPlacement(node, placement)) return false;
   if (!node.hasApiKey) return false;
   if (effectiveWorkerStatus(node, now, staleAfterMs) !== "online") return false;
   return node.activeSandboxes < node.capacity.maxSandboxes;

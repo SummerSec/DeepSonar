@@ -110,9 +110,11 @@ OpenHarmony Fuzz 的工具链与发布检查（核对 2026-11-01）见[发布契
 
 ## 远端 Worker 网关（IR-003 / #2036）
 
-执行面不共享 Docker 引擎。控制面用 `DEEPSONAR_WORKER_GATEWAYS` 绑定节点 ID 和私网 IPv4；远端 `worker-join` 用 `DEEPSONAR_WORKER_GATEWAY_IPV4` 探测该地址。默认不授予远端网关能力。远端沙箱通过受管 DNS 访问预先部署的路径过滤代理，来宾复核解析与健康状态。控制面的 Docker 网关绑定仅用于本机。接入与撤回见[一键部署](../ONE_CLICK_DEPLOYMENT.md#40-远程执行面-worker-join415-p0)。
+执行面不共享 Docker 引擎。当前远端 SDK 不提供容器权限回执，即使网关检查通过也不计入[业务沙箱可用容量](10-security-and-trust-boundaries.md#沙箱主容器权限核验2069)。不要把调度机的 Docker 套接字开放给远端。控制面用 `DEEPSONAR_WORKER_GATEWAYS` 绑定节点 ID 和私网 IPv4；远端 `worker-join` 用 `DEEPSONAR_WORKER_GATEWAY_IPV4` 探测该地址。默认不授予远端网关能力。远端沙箱通过受管 DNS 访问预先部署的路径过滤代理，来宾复核解析与健康状态。控制面的 Docker 网关绑定仅用于本机。接入与撤回见[一键部署](../ONE_CLICK_DEPLOYMENT.md#40-远程执行面-worker-join415-p0)。
 
 ## OpenSandbox 升级部署基线（IR-001 / IR-003）
+
+**Kubernetes/Kata 交付阻塞（#2069）**：当前两份 Kubernetes 配置下，固定版会生成特权初始化容器，超出[宿主权限上限](10-security-and-trust-boundaries.md#沙箱主容器权限核验2069)。静态配置检查通过不能证明可交付。不得放行特权容器、关闭网络隔离或跳过安装器核验。
 
 - **OpenSandbox 1.3.2 全组件成组同步升级（#1693）**：SDK（`@alibaba-group/opensandbox@1.3.2`）、Docker 与外置 Kubernetes Server、`execd` 及定制 `deepsonar-egress` 基底已按官方 `release-1.3.2` BOM 全部成组同步至不可变多架构摘要，并移除 `#1645` 冻结的过渡分裂基线；`opensandbox-version.ts` 通过 `RETIRED_UPSTREAM_DIGESTS` 拦截旧 `1.3.0` / `1.3.1` 摘要。`ipv6_support.py` 仍保留 `#1833` / `#1994` 兼容垫片与纯 IPv4 校验，`redirect.py` 仍保护纯 IPv4 重定向跳过逻辑。摘要、Egress 构建证据及未验证边界见 [全组件 1.3.2 升级与验收](../OPENSANDBOX_1_2_UPGRADE.md#全组件-132-成组同步升级与验收1693)；历史记录见 [1.3.1 升级验收](../OPENSANDBOX_1_2_UPGRADE.md#server-131-升级与-linux-宿主端口冲突验收1645) 与 [1.3.0 正式版验收](../OPENSANDBOX_1_2_UPGRADE.md#正式版-130-兼容性验收1485)。
 - **维护升级自动同步 OpenSandbox Server、`execd` 与 Egress**：[维护升级控制器](../../deploy/platform-upgrade-opensandbox.mjs) 在执行 `upgrade apply` / `upgrade auto` 时，从目标 `DEEPSONAR_SCHEDULER_IMAGE` 读取固定官方 `OPENSANDBOX_SERVER_IMAGE`、`OPENSANDBOX_EXECD_IMAGE` 与 `OPENSANDBOX_EGRESS_IMAGE` 摘要并同步本地 Docker Compose（`.env` 与挂载的 `config.toml`）及受管远程 Worker（镜像与只读 `opensandbox-config.toml` overlay）的 `opensandbox` 服务（不改 `deepsonar.registry/v2` 目录结构，跳过 `fake` 模式与 `OPEN_SANDBOX_KUBERNETES=1` 外置 K8s）；维护主机在暂停领取前对 Server、`execd` 与 Egress 全部三类受管镜像检查本机缓存并补齐缺失预拉（#1838 / #1841），在创建超时或中断后执行晚到孤儿沙箱受控采纳与清理（租约记录失败时 fail closed 为 `unconfirmed`），在停服后核验无活动沙箱并按变更面停机打包校验 `/var/lib/opensandbox` 与备份 `config.toml`（仅 `execd` / Egress 变更时跳过 SQLite 打包），切换时执行 `opensandbox-resource-preflight`、`management-health.py` 与容器内实时 `/etc/opensandbox/config.toml` 校验，回滚时恢复已校验备份并将 `.env` 与 `config.toml` 写回原摘要。详见[维护升级自动同步边界](../OPENSANDBOX_1_2_UPGRADE.md#维护升级中的-opensandbox-server-自动同步与回滚)。

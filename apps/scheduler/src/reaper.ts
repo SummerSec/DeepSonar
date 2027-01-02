@@ -3,7 +3,7 @@ import { globalRules } from "./core.js";
 import { sql } from "./db.js";
 import { asSqlExecutor } from "./db-types.js";
 import { inc, setGauge } from "./metrics.js";
-import { runner, sharedAssetsVolumeManager } from "./runtime.js";
+import { releaseOrphanSandboxLeases, runner, sharedAssetsVolumeManager } from "./runtime.js";
 import {
   createSqlJobLifecycleApplication,
   listPendingTerminalCloseouts,
@@ -23,7 +23,6 @@ import {
 import { finalizeReportJob } from "./report.js";
 import { cleanupManagedResourcesOnce, shouldCleanupManagedResources } from "./resource-cleanup.js";
 import { destroyObservedRuntime } from "./runtime-process-cleanup.js";
-import { releaseOrphanSandboxLeases } from "./domains/worker-nodes/registry.js";
 import { reapExpiredDeviceLeases } from "./domains/device/index.js";
 import { expireDanglingHumanNodes, reapExpiredHumanNodes } from "./domains/canvas/human-node-expire.js";
 import { recoverTaskKnowledgeCloseouts } from "./domains/canvas/task-knowledge-closeout.js";

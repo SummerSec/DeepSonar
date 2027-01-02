@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { OpenSandboxRunner, OPENSANDBOX_JOB_META } from "@deepsonar/runtime-sandbox";
+import { CleanSandboxPool, OpenSandboxRunner, OPENSANDBOX_JOB_META, type OpenSandboxClient } from "@deepsonar/runtime-sandbox";
+import { inspectDockerSecurity } from "./opensandbox-security.fixture.js";
 import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
 import type { sql } from "./db.js";
 import { config } from "./config.js";
@@ -195,6 +196,51 @@ export async function runCreateFailureDispatchFixture(
     }
     assert.equal((await db`SELECT count(*)::int AS n FROM jobs WHERE id=ANY(${ids}::uuid[])
       AND status='pending' AND claimed_at IS NULL`)[0]!.n, 1);
+
+    // 用最后一个待派 Job 验证预热移交：已看见会话但回收未确认，不能结算为从未启动。
+    resetOpenSandboxCreateCircuitForTests(() => now);
+    let inspected = 0;
+    let cleanupFailures = 0;
+    const client: OpenSandboxClient = {
+      async create() {
+        return {
+          id: "warm-security",
+          async inspectSecurity(this: { id: string }) { return ++inspected === 1 ? inspectDockerSecurity.call(this) : undefined; },
+          async getState() { return "Running"; },
+          async kill() { throw new Error("回收未确认"); },
+          async close() {},
+          async run() { throw new Error("拒绝前不得执行"); },
+          async runAsync() { throw new Error("拒绝前不得执行"); },
+          async readFile() { throw new Error("拒绝前不得读取"); },
+          async writeFile() { throw new Error("拒绝前不得写入"); },
+        };
+      },
+      connect: async () => undefined,
+      list: async () => [],
+    };
+    const pool = new CleanSandboxPool(client, { maxSizePerBucket: 1, onCleanupFailure: () => { cleanupFailures++; } });
+    const guarded = new OpenSandboxRunner(client, undefined, { warmPool: pool });
+    const fence = Object.getOwnPropertyDescriptor(runner, "supportsExternalCreateFence");
+    try {
+      Object.defineProperty(runner, "supportsExternalCreateFence", { configurable: true, value: guarded.supportsExternalCreateFence });
+      runner.provision = async input => {
+        assert.equal(await pool.warm(input), 1);
+        return guarded.provision(input);
+      };
+      assert.equal(await dispatch(), 1);
+      assert.equal(inspected, 2);
+      assert.equal(cleanupFailures, 1);
+      const [effect] = await db`SELECT status,replay_policy,settlement_json FROM job_attempt_effects
+        WHERE job_id=${ids.find(id => !called.includes(id))!} AND effect_kind='provision'`;
+      assert.equal(effect?.status, "unknown");
+      assert.equal(effect.replay_policy, "never");
+      assert.notEqual(effect.settlement_json?.result, "never_started");
+      assert.equal(await dispatch(), 0, "权限拒绝且回收未确认时不得自动重放");
+    } finally {
+      if (fence) Object.defineProperty(runner, "supportsExternalCreateFence", fence);
+      else Reflect.deleteProperty(runner, "supportsExternalCreateFence");
+      await pool.close();
+    }
   } catch (error) {
     failed = true;
     failure = error;

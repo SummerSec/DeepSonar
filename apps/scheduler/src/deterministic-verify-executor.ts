@@ -378,6 +378,7 @@ export function createSandboxManagedDeterministicExecutor(
               : {}),
             ...(trafficAudit ? { trafficAudit } : {}),
             signal: abortController.signal,
+            onFailure: validContext.onProvisionDiagnostic,
             limits: checkedLimits.limits,
           }),
           provisionTimeoutMs,

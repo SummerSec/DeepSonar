@@ -9,7 +9,9 @@
  * 判定只看 PTY 进程是否正常退出（或前置只读检查命中明确不可达错误）；轮次/连续通过次数、
  * 停派状态与未知状态都在库里（见 registry），迟到的旧结果不能改写新一轮的隔离状态。
  */
-import { OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, createSdkOpenSandboxClient } from "@deepsonar/runtime-sandbox";
+import { OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, createSdkOpenSandboxClient, openSandboxSecurityViolation, validSandboxId } from "@deepsonar/runtime-sandbox";
+import { workerSecurityBackend } from "./placement.js";
+import type { WorkerNodeRecord } from "./model.js";
 import { config } from "../../config.js";
 import { isJsonRecord } from "../../json-record.js";
 import { inc } from "../../metrics.js";
@@ -139,7 +141,7 @@ export async function probeWorkerHealth(
   timeoutMs = WORKER_HEALTH_TIMEOUT_MS,
   deps: {
     createClient?: typeof createSdkOpenSandboxClient;
-    findWorker?: (workerId: string) => Promise<{ id: string; endpoint: string; protocol: "http" | "https" } | undefined>;
+    findWorker?: (workerId: string) => Promise<Pick<WorkerNodeRecord, "id" | "endpoint" | "protocol" | "kind"> | undefined>;
     apiKey?: (workerId: string) => string | undefined;
     probeImage?: string;
     beforeCreate?: () => Promise<boolean>;
@@ -154,7 +156,10 @@ export async function probeWorkerHealth(
   if (!image) {
     return { healthy: false, verifiable: false, reason: "DEEPSONAR_OPENSANDBOX_PTY_PROBE_IMAGE 为空，无法验证 PTY 通路" };
   }
+  const securityBackend = workerSecurityBackend(node);
+  if (!securityBackend) return { healthy: false, verifiable: false, reason: "无法读取远端宿主安全配置" };
   const client = (deps.createClient ?? createSdkOpenSandboxClient)({
+    securityBackend,
     domain: node.endpoint,
     apiKey,
     protocol: node.protocol,
@@ -261,12 +266,22 @@ export async function probeWorkerHealth(
         reason: `宿主上出现 ${overlappingProbes} 个探针沙箱：有更早的请求迟到了，本轮不据此判定`,
       };
     } else {
-      const handle = await withTimeout(session.runAsync("true", { pty: true }), timeoutMs, "WORKER_HEALTH_PTY");
-      await withTimeout(drainPty(handle), timeoutMs, "WORKER_HEALTH_PTY");
-      const termination = handle.getTerminationDiagnostic?.()?.termination;
-      outcome = termination !== "process_exit"
-        ? { healthy: false, verifiable: true, reason: `pty terminated by ${termination ?? "unknown"}` }
-        : { healthy: true, verifiable: true, reason: `pty probe ok on ${workerId}` };
+      const reason = await withTimeout(
+        openSandboxSecurityViolation(session, securityBackend, AbortSignal.timeout(timeoutMs)), timeoutMs, "WORKER_HEALTH_INSPECT",
+      ).catch(() => "inspect");
+      if (reason) {
+        outcome = {
+          healthy: false, verifiable: reason !== "inspect" && reason !== "identity",
+          reason: `OPENSANDBOX_SECURITY_REJECTED: ${securityBackend} ${reason}`,
+        };
+      } else {
+        const handle = await withTimeout(session.runAsync("true", { pty: true }), timeoutMs, "WORKER_HEALTH_PTY");
+        await withTimeout(drainPty(handle), timeoutMs, "WORKER_HEALTH_PTY");
+        const termination = handle.getTerminationDiagnostic?.()?.termination;
+        outcome = termination !== "process_exit"
+          ? { healthy: false, verifiable: true, reason: `pty terminated by ${termination ?? "unknown"}` }
+          : { healthy: true, verifiable: true, reason: `pty probe ok on ${workerId}` };
+      }
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -281,12 +296,9 @@ export async function probeWorkerHealth(
     if (session) {
       // 无论成功、失败还是超时都销毁探测沙箱，避免探针自己制造残留。
       // 清理失败或超时时不回写健康/停派：记为结果未知，阻断自动重试直到人工核对。
-      cleanupFailed = await withTimeout(session.kill(), timeoutMs, "WORKER_HEALTH_KILL").then(() => false, () => true);
-      if (!cleanupFailed) {
-        cleanupFailed = await withTimeout(session.close(), timeoutMs, "WORKER_HEALTH_CLOSE").then(() => false, () => true);
-      } else {
-        await withTimeout(session.close(), timeoutMs, "WORKER_HEALTH_CLOSE").catch(() => undefined);
-      }
+      cleanupFailed = !validSandboxId(session.id)
+        || await withTimeout(session.kill(), timeoutMs, "WORKER_HEALTH_KILL").then(() => false, () => true);
+      await withTimeout(session.close(), timeoutMs, "WORKER_HEALTH_CLOSE").catch(() => { cleanupFailed = true; });
     }
   }
   // 探针沙箱没清掉时不能回写正常结论：由外层落库未知状态，避免在残留沙箱旁边再建一个。

@@ -14,7 +14,6 @@ import {
   createSdkOpenSandboxClient,
   readOpenSandboxPin,
   resolveWarmPoolMaxTotalSize,
-  type OpenSandboxClient,
   type SandboxRunner,
   type SharedAssetsCasVolumeManager,
   type SharedAssetsVolumeManager,
@@ -25,6 +24,7 @@ import {
   createWorkerPlaneOpenSandboxClient,
   registerWarmPoolImageInvalidator,
   registerWarmPoolLeaseProtectionProvider,
+  releaseOrphanSandboxLeases as releaseWorkerLeases,
 } from "./domains/worker-nodes/index.js";
 import { inc } from "./metrics.js";
 import { registerSharedAssetDeliveryRuntime } from "./domains/platform-api/registry.js";
@@ -42,7 +42,7 @@ function kubernetesSharedAssetsManager(): SharedAssetsVolumeManager {
   });
 }
 
-async function createRealRunner(): Promise<SandboxRunner> {
+function createRealRunner() {
   if (config.runtime.provider !== "opensandbox") {
     throw new Error(`SANDBOX_PROVIDER=${config.runtime.provider} 已移除；real 只支持 opensandbox`);
   }
@@ -52,21 +52,17 @@ async function createRealRunner(): Promise<SandboxRunner> {
     execdImage: config.runtime.openSandbox.execdImage || undefined,
     egressImage: config.runtime.openSandbox.egressImage || undefined,
   });
-  const client: OpenSandboxClient = config.runtime.openSandbox.kubernetes
-    ? createSdkOpenSandboxClient({
-      domain: config.runtime.openSandbox.domain,
-      apiKey: config.runtime.openSandbox.apiKey,
-      protocol: config.runtime.openSandbox.protocol,
-      useServerProxy: true,
-      pin,
-    })
-    : createWorkerPlaneOpenSandboxClient({
-      createClient: (connection) => createSdkOpenSandboxClient({
-        ...connection,
-        useServerProxy: true,
-        pin,
-      }),
-    });
+  const workerPlane = config.runtime.openSandbox.kubernetes ? undefined : createWorkerPlaneOpenSandboxClient({
+    createClient: (connection) => createSdkOpenSandboxClient({ ...connection, useServerProxy: true, pin }),
+  });
+  const client = workerPlane ?? createSdkOpenSandboxClient({
+    domain: config.runtime.openSandbox.domain,
+    securityBackend: "kubernetes",
+    apiKey: config.runtime.openSandbox.apiKey,
+    protocol: config.runtime.openSandbox.protocol,
+    useServerProxy: true,
+    pin,
+  });
   const maxTotalWarm = config.runtime.openSandbox.kubernetes
     ? config.runtime.openSandbox.warmPoolSize * 2
     : resolveWarmPoolMaxTotalSize({
@@ -79,6 +75,7 @@ async function createRealRunner(): Promise<SandboxRunner> {
   };
   const warmPool = config.runtime.openSandbox.warmPoolSize > 0 && maxTotalWarm > 0
     ? new CleanSandboxPool(client, {
+      kubernetesResources: config.runtime.openSandbox.kubernetes,
       maxSizePerBucket: Math.min(config.runtime.openSandbox.warmPoolSize, maxTotalWarm),
       maxTotalSize: maxTotalWarm,
       idleTtlMs: config.runtime.openSandbox.warmPoolIdleTtlSec * 1000,
@@ -88,7 +85,8 @@ async function createRealRunner(): Promise<SandboxRunner> {
     : undefined;
   if (warmPool) {
     registerWarmPoolLeaseProtectionProvider(() => ({
-      ...warmPool.listProtectedLeaseHandles(), idleSandboxIds: warmPool.listIdleSandboxIds(),
+      ...warmPool.listProtectedLeaseHandles("active"), idleSandboxIds: warmPool.listIdleSandboxIds(),
+      onReleased: id => warmPool.confirmRemoval(id),
     }));
   }
   const realRunner = new OpenSandboxRunner(client, {
@@ -100,15 +98,13 @@ async function createRealRunner(): Promise<SandboxRunner> {
     ...(warmPool ? { warmPool } : {}),
   });
   registerWarmPoolImageInvalidator((imageRef) => realRunner.invalidateWarmPoolImage(imageRef));
-  return realRunner;
+  return { runner: realRunner, workerPlane };
 }
 
-/**
- * 全局唯一 runner 实例（dispatcher 与 reaper 共享——沙箱注册表在实例内，
- * reaper 回收必须打到同一个实例上）
- */
-export const runner: SandboxRunner =
-  config.runtime.agentMode === "real" ? await createRealRunner() : new NoopRunner();
+// 领取、重启对账和定期回收共用同一个执行面，不能用聚合列表推断原宿主缺席。
+const runtime = config.runtime.agentMode === "real" ? createRealRunner() : { runner: new NoopRunner(), workerPlane: undefined };
+export const runner: SandboxRunner = runtime.runner;
+export const releaseOrphanSandboxLeases = () => releaseWorkerLeases(runtime.workerPlane);
 
 export const sharedAssetsCasVolumeManager: SharedAssetsCasVolumeManager =
   config.runtime.agentMode === "real" && !config.runtime.openSandbox.kubernetes

@@ -234,6 +234,7 @@ export type {
   AgentSkillConfig,
   AgentSubAgentConfig,
 } from "./runtime-agent-config.js";
+export { securityViolation as openSandboxSecurityViolation, validSandboxId } from "./opensandbox-security.js";
 export {
   DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS,
   GATEWAY_HOSTS_ROOT_GID,

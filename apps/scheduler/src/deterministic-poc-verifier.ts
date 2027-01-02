@@ -109,6 +109,7 @@ export interface ManagedDeterministicExecutionContext {
   prepareTrafficAudit?: () => Promise<TrafficAuditProvisionConfig | undefined>;
   signal?: AbortSignal;
   beforeProvision?: () => Promise<boolean> | boolean;
+  onProvisionDiagnostic?: ProvisionInput["onFailure"];
   onProvisionFailed?: (error: unknown) => Promise<void> | void;
   onProvisioned?: (handle: Awaited<ReturnType<SandboxRunner["provision"]>>) => Promise<void> | void;
   onDestroyed?: (handle: Awaited<ReturnType<SandboxRunner["provision"]>>) => Promise<void> | void;

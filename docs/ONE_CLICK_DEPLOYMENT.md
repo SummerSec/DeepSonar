@@ -1,7 +1,7 @@
 # DeepSonar 一键部署
 
 > **状态：运维 as-built**。索引：[`README.md`](README.md)。
-> 同步日期：2026-12-31
+> 同步日期：2027-01-02
 
 本文件与代码及 `deploy/deploy.sh`、`deploy/deploy.ps1` 对齐，作为生产与单机部署的操作手册；根目录 `README.md` 为快速入口，细节以本文件与部署脚本为准。
 
@@ -188,7 +188,7 @@ CLI、模型与长期密钥**不在**部署环境变量中选择，而是由 Cre
 
 ### 4.0 远程执行面 worker-join（#415 P0）
 
-单机 `up real` 行为不变：Scheduler 启动时自动将 `OPEN_SANDBOX_DOMAIN` 注册为 `local` worker。在独立宿主机扩展执行容量时按以下步骤接入：
+单机 `up real` 行为不变：Scheduler 启动时自动将 `OPEN_SANDBOX_DOMAIN` 注册为 `local` worker。远端 Worker 仍可注册、上报心跳和清理原有租约。当前远端 SDK 不提供[宿主权限回执](architecture/10-security-and-trust-boundaries.md#沙箱主容器权限核验2069)，接入远端不会增加业务可用槽位。
 
 1. 在控制面 `deploy/.env` 中取出 `DEEPSONAR_WORKER_BOOTSTRAP_TOKEN`（`up real` 自动生成）。
 2. 在 worker 宿主机配置同一 token，并设置控制面可直达该节点 OpenSandbox 的 `host:port`。
@@ -205,8 +205,8 @@ CLI、模型与长期密钥**不在**部署环境变量中选择，而是由 Cre
   任何 gateway 变更均须单独完成嵌套 `[ingress.gateway]` 地址与 `[ingress.gateway.route]` 模式预检，以及钉死版本服务端/后端/路由的独立验证，不从旧 1.1 声明推断 1.2 后端能力（详见 [升级记录](OPENSANDBOX_1_2_UPGRADE.md)）。
 
   #548 引入的 Scheduler 侧 upload 重试、provision 分类与 NUL 清洗在 `direct` 模式下持续生效。
-- **派发与容错**：未获网关授权的远端只能运行无挂载的断网沙箱。领取前按任务需求核算可用槽位；创建时选节点与占位在同一事务内完成，创建失败释放占位。心跳超时停止新派发，不重放在途任务。
-- **远端承接真实任务（#2036）**：须预先准备受管的路径过滤代理。以下为接入步骤（核对基线 2026-12-31），不是 OpenSandbox Ingress Gateway 配置。
+- **派发与容错**：业务派发和预热只选能核验实际权限的宿主。没有本机容量时任务继续排队。领取前按任务需求核算可用槽位；创建时选节点与占位在同一事务内完成，创建失败释放占位。心跳超时停止新派发，不重放在途任务。
+- **远端网关配置（#2036）**：网关只解决网络可达性，不能替代权限核验。以下为接入步骤（核对基线 2026-12-31），不是 OpenSandbox Ingress Gateway 配置。
   1. 在远端受信私网部署本版 [`GATEWAY_PROXY_SCRIPT`](../packages/runtime-sandbox/src/runtime-gateway.ts)，将 `DEEPSONAR_GATEWAY_UPSTREAM` 固定到本控制面的受保护 `/gateway` 上游。仅允许 Worker 及其沙箱网段访问代理。不得用暴露管理 API 的通用反向代理替代。
   2. 配置受管 DNS，使沙箱内 `deepsonar-gateway-proxy` 只解析到该代理的一个 RFC1918 IPv4。确认 Worker 与受限、出网两类沙箱都能访问代理的 `3100/_deepsonar_health` 并返回 `ok`。保留默认来宾 Gateway 与 Control 地址。不要把控制面的 Docker socket 挂入远端。
   3. 控制面设置 `DEEPSONAR_WORKER_GATEWAYS=worker-a=10.0.0.9`，多个映射用逗号分隔。远端设置 `DEEPSONAR_WORKER_NODE_ID=worker-a` 和 `DEEPSONAR_WORKER_GATEWAY_IPV4=10.0.0.9`。按各自部署流程应用配置。登记和每次心跳都重验代理，执行前来宾再次核对 DNS 与健康状态。

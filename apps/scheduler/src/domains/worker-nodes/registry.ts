@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { validSandboxId, type RuntimeResource } from "@deepsonar/runtime-sandbox";
 import { resolveProductVersion } from "../../product-version.js";
 import { workerAdmissionMatches, workerGenerationTokenMatches, WORKER_PROTOCOL_VERSION, type WorkerAdmission, type WorkerUpgradeState } from "./admission.js";
 import { config } from "../../config.js";
@@ -479,10 +480,11 @@ export async function recordSandboxLease(input: {
   jobId?: string;
   attemptId?: string;
 }): Promise<void> {
-  await sql`
+  const rows = await sql`
     INSERT INTO worker_sandbox_leases (sandbox_id, worker_id, job_id, attempt_id)
     VALUES (${input.sandboxId}, ${input.workerId}, ${input.jobId ?? null}, ${input.attemptId ?? null})
-    ON CONFLICT (sandbox_id) DO UPDATE SET worker_id = excluded.worker_id`;
+    ON CONFLICT (sandbox_id) DO NOTHING RETURNING sandbox_id`;
+  if (!rows.length) throw new Error("WORKER_PLANE_LEASE_CONFLICT");
 }
 
 export async function finalizeSandboxLease(input: {
@@ -502,6 +504,16 @@ export async function finalizeSandboxLease(input: {
   if (rows.length === 0) {
     throw new Error(`WORKER_PLANE_LEASE_MISSING: ${input.reservationId}`);
   }
+}
+
+/** 进程重启后只认同一轮唯一落库的实际句柄；预留号不是沙箱。 */
+export async function lookupProvisionLease(input: { jobId: string; attemptId: string }) {
+  const rows = await sql<{ workerId: string; sandboxId: string }[]>`
+    SELECT worker_id AS "workerId", sandbox_id AS "sandboxId" FROM worker_sandbox_leases
+    WHERE job_id=${input.jobId} AND attempt_id=${input.attemptId} AND sandbox_id NOT LIKE 'reserve:%'
+    LIMIT 2`;
+  // null 表示冲突，不能把它当成尚未取得创建句柄。
+  return rows.length > 1 ? null : rows.at(0);
 }
 
 export async function lookupSandboxLease(sandboxId: string): Promise<string | null> {
@@ -531,6 +543,7 @@ export interface WarmPoolProtectedLeaseState {
   readonly idleSandboxIds: readonly string[];
   readonly sandboxIds: readonly string[];
   readonly inflightAttemptIds: readonly string[];
+  readonly onReleased?: (sandboxId: string) => void;
 }
 
 let warmPoolLeaseProtectionProvider: () => WarmPoolProtectedLeaseState = () => ({
@@ -573,12 +586,16 @@ export function isWarmPoolLeaseProtected(
   return false;
 }
 
-export async function releaseSandboxLease(sandboxId: string): Promise<void> {
+export async function releaseSandboxLease(
+  sandboxId: string, owner?: { workerId: string; expected?: Pick<RuntimeResource, "jobId" | "attemptId"> },
+): Promise<void> {
   // Retain the exact owner across destroy -> failed run-settlement commit. A
   // restarted Scheduler must never infer disappearance from a missing API key.
   // Boot may destroy before the explicit cleanup intent is prepared. New host
   // observations already require this owner to survive that release attempt.
   const rows = await sql<{ worker_id: string }[]>`DELETE FROM worker_sandbox_leases l WHERE l.sandbox_id = ${sandboxId}
+    ${owner ? sql`AND l.worker_id=${owner.workerId}` : sql``}
+    ${owner?.expected ? sql`AND l.job_id=${owner.expected.jobId} AND l.attempt_id=${owner.expected.attemptId}` : sql``}
     AND NOT EXISTS (SELECT 1 FROM jobs j JOIN job_attempt_effects e ON e.job_id=j.id
       WHERE ((j.status='waiting_human' AND e.status<>'settled')
           OR (e.intent_json->'host_cleanup'->>'schema'='deepsonar.runtime-cleanup/v1'
@@ -818,38 +835,67 @@ export async function releaseWorkerHealthProbe(workerId: string, round: WorkerHe
   return rows.length > 0;
 }
 
-/**
- * Drop leases whose Job is gone or no longer holding a sandbox.
- * Desired state is the jobs table; leftover rows after a successful destroy
- * (or a pre-#431 leak) permanently pin worker capacity.
- */
-export async function releaseOrphanSandboxLeases(): Promise<number> {
-  const protectedWarm = warmPoolLeaseProtectionProvider();
-  const liveWarmIds = [...protectedWarm.sandboxIds];
-  const inflightWarmAttemptIds = [...protectedWarm.inflightAttemptIds];
-  const rows = await sql<{ sandbox_id: string; worker_id: string }[]>`
-    DELETE FROM worker_sandbox_leases l
-     WHERE NOT EXISTS (SELECT 1 FROM job_attempt_effects e
+export interface WorkerLeaseSource {
+  readonly inflightReservations: ReadonlySet<string>;
+  listOnWorker(workerId: string): Promise<RuntimeResource[] | null>;
+}
+
+/** 预留号不是沙箱。真实的预热或未知句柄则必须由持久化的原宿主证明缺席。 */
+export async function releaseOrphanSandboxLeases(source?: WorkerLeaseSource): Promise<number> {
+  const orphan = sql`NOT EXISTS (SELECT 1 FROM job_attempt_effects e
        WHERE e.effect_kind='agent_run' AND e.resource_identity_json->>'sandbox_id'=l.sandbox_id
          AND e.attempt_id::text=l.attempt_id AND e.job_id::text=l.job_id
          AND jsonb_array_length(COALESCE(e.intent_json->'host_process_audits','[]'::jsonb))>0
          AND COALESCE(e.intent_json->'host_cleanup'->>'state','pending')='pending')
-     AND NOT (
-       l.job_id = 'warm-pool'
-       AND (
-         l.sandbox_id = ANY(${liveWarmIds})
-         OR (l.attempt_id IS NOT NULL AND l.attempt_id = ANY(${inflightWarmAttemptIds}))
-       )
-     )
      AND NOT EXISTS (
        SELECT 1 FROM jobs j
-        WHERE j.status = ANY(${SANDBOX_LEASE_HOLDING_JOB_STATUSES as unknown as string[]})
-          AND (
-            (l.job_id IS NOT NULL AND j.id::text = l.job_id)
-            OR (j.sandbox_id IS NOT NULL AND j.sandbox_id = l.sandbox_id)
-          )
+        WHERE j.status = ANY(${[...SANDBOX_LEASE_HOLDING_JOB_STATUSES]})
+          AND (j.id::text = l.job_id OR j.sandbox_id = l.sandbox_id)
      )
-    RETURNING sandbox_id, worker_id`;
+     AND (l.sandbox_id LIKE 'reserve:%' OR NOT EXISTS (
+       SELECT 1 FROM worker_sandbox_leases other
+        WHERE other.job_id=l.job_id AND other.attempt_id=l.attempt_id
+          AND other.sandbox_id<>l.sandbox_id AND other.sandbox_id NOT LIKE 'reserve:%'
+     ))`;
+  const needsHost = sql`l.sandbox_id NOT LIKE 'reserve:%' AND (l.job_id IS NULL OR l.job_id='warm-pool' OR EXISTS (
+       SELECT 1 FROM job_attempt_effects e
+       WHERE e.job_id::text=l.job_id AND e.attempt_id::text=l.attempt_id AND e.effect_kind='provision'
+         AND (e.status IN ('unknown','effect_pending')
+           OR (e.status='settled' AND e.settlement_json->>'result'='unknown_effect'))
+     ))`;
+  const candidates = await sql<{
+    sandboxId: string; workerId: string; jobId: string | null; attemptId: string | null; version: string; needsHost: boolean;
+  }[]>`SELECT l.sandbox_id AS "sandboxId", l.worker_id AS "workerId", l.job_id AS "jobId", l.attempt_id AS "attemptId",
+      l.xmin::text AS version, (${needsHost}) AS "needsHost" FROM worker_sandbox_leases l WHERE ${orphan}`;
+  const warm = warmPoolLeaseProtectionProvider();
+  const lists = new Map<string, RuntimeResource[] | null>();
+  const releasable = [];
+  for (const lease of candidates) {
+    const { sandboxId, workerId, jobId, attemptId, version, needsHost } = lease;
+    if (source?.inflightReservations.has(sandboxId) || isWarmPoolLeaseProtected(lease, warm)) continue;
+    if (needsHost) {
+      if (!source || !jobId || !attemptId || !validSandboxId(sandboxId)) continue;
+      let resources = lists.get(workerId);
+      if (resources === undefined) {
+        resources = await source.listOnWorker(workerId).catch(error => {
+          warnSwallowedError("worker-nodes", "list_lease_owner", error, { workerId });
+          return null;
+        });
+        lists.set(workerId, resources);
+      }
+      if (!resources || resources.some(item => item.resourceId === sandboxId
+        || (item.jobId === jobId && item.attemptId === attemptId))) continue;
+    }
+    releasable.push({ id: sandboxId, version, confirmed: needsHost });
+  }
+  if (!releasable.length) return 0;
+  // 查宿主期间不持有数据库锁。删除前复查任务、冲突和行版本，防止误删改绑或重建的租约。
+  const rows = await sql<{ sandbox_id: string }[]>`
+    DELETE FROM worker_sandbox_leases l
+    USING jsonb_to_recordset(${sql.json(releasable)}) AS r(id text, version text, confirmed boolean)
+    WHERE l.sandbox_id=r.id AND l.xmin::text=r.version AND ${orphan} AND (r.confirmed OR NOT (${needsHost}))
+    RETURNING l.sandbox_id`;
   if (rows.length > 0) await notifyWorkerCapacityAvailable();
+  for (const row of rows) warm.onReleased?.(row.sandbox_id);
   return rows.length;
 }

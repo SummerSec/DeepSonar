@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { dockerSecurity } from "./opensandbox-session.fixture.js";
 import type { ProvisionInput } from "./index.js";
 import {
   OpenSandboxRunner,
@@ -67,6 +68,11 @@ function createFakePoolClient(options?: {
       });
       const session: OpenSandboxSession = {
         id,
+        async inspectSecurity() {
+          const receipt = dockerSecurity(id);
+          receipt.State.Running = options?.healthyOf?.(id) ?? true;
+          return receipt;
+        },
         async run(command) {
           if (command.includes("tool-manifest.json")) return { exitCode: 0, stdout: '{"contract":"deepsonar.runtime/v1"}', stderr: "" };
           if (command === "true") {
@@ -168,7 +174,7 @@ test("CleanSandboxPool 严格一次性消费且绝不复用，命中后异步补
   }
 });
 
-test("移交复核失败时等待销毁，取消后不冷创建且异常不泄漏移交保护", async () => {
+test("移交复核失败时等待销毁，未确认前保护租约，取消后不冷创建", async () => {
   const fixture = createFakePoolClient();
   const abort = new AbortController();
   const client: OpenSandboxClient = {
@@ -190,8 +196,46 @@ test("移交复核失败时等待销毁，取消后不冷创建且异常不泄�
     const runner = new OpenSandboxRunner(client, undefined, { warmPool: pool });
     await assert.rejects(runner.provision(input), /取消/);
     assert.deepEqual(errors, ["warm-sbx-1"]);
+    assert.deepEqual(pool.listProtectedLeaseHandles().sandboxIds, ["warm-sbx-1"]);
+    assert.deepEqual(pool.listIdleSandboxIds(), []);
+    client.destroy = fixture.destroy;
+    assert.deepEqual(await pool.cleanupOrphans(), { removed: 1, failed: 0 });
     assert.deepEqual(pool.listProtectedLeaseHandles().sandboxIds, []);
     assert.equal(fixture.created.length, 1);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("#2069 先驱逐撤权槽位，再核验可复用槽位，越界不得执行探活或冷创建", async () => {
+  const fixture = createFakePoolClient();
+  const steps: string[] = [];
+  let handoff = false;
+  const client: OpenSandboxClient = {
+    ...fixture,
+    async create(input) {
+      const session = await fixture.create(input);
+      const { id } = session;
+      session.inspectSecurity = async () => {
+        const data = dockerSecurity(id);
+        if (!handoff) return data;
+        steps.push(`inspect:${id}`);
+        return { ...data, HostConfig: { ...data.HostConfig, CapAdd: ["NET_ADMIN"] } };
+      };
+      session.run = async () => { steps.push("guest"); throw new Error("不得执行"); };
+      return session;
+    },
+    async canReuse(session) { steps.push(`reuse:${session.id}`); return session.id !== "warm-sbx-1"; },
+  };
+  const pool = new CleanSandboxPool(client, { maxSizePerBucket: 2, maxTotalSize: 2 });
+  try {
+    assert.equal(await pool.warm(baseInput(), 2), 2);
+    handoff = true;
+    await assert.rejects(new OpenSandboxRunner(client, undefined, { warmPool: pool }).provision(baseInput()), /docker CapAdd/);
+    assert.deepEqual(steps, ["reuse:warm-sbx-1", "reuse:warm-sbx-2", "inspect:warm-sbx-2"]);
+    assert.deepEqual(fixture.destroyed, ["warm-sbx-1", "warm-sbx-2"]);
+    assert.equal(fixture.created.length, 2);
+    assert.deepEqual(pool.listProtectedLeaseHandles().sandboxIds, []);
   } finally {
     await pool.close();
   }
@@ -286,9 +330,9 @@ test("缺陷 1：补池在途唯一 attempt_id 与移交保护集防止孤儿租
     assert.deepEqual(pool.listProtectedLeaseHandles().inflightAttemptIds, []);
     assert.deepEqual(pool.listProtectedLeaseHandles().sandboxIds, ["warm-sbx-1"]);
 
-    // 模拟移交期间 rebindLease 报 WORKER_PLANE_LEASE_MISSING 且 client.destroy 报 OWNER_UNKNOWN：
-    // OpenSandboxRunner 必须已将 warmSession 写入 sessions 缓存并直接调用 kill()，绝不泄漏活容器。
+    // 改绑失败且属主未确认回收，即使本地 kill 成功也必须保留租约保护。
     let killed = 0;
+    const unconfirmed: string[] = [];
     const origRun = client.create;
     void origRun;
     let releaseRebind!: (err: Error) => void;
@@ -313,7 +357,9 @@ test("缺陷 1：补池在途唯一 attempt_id 与移交保护集防止孤儿租
         await new Promise<void>((_resolve, reject) => { releaseRebind = reject; });
       },
     };
-    const handoffPool = new CleanSandboxPool(handoffClient, { maxSizePerBucket: 1, sweepIntervalMs: 0 });
+    const handoffPool = new CleanSandboxPool(handoffClient, {
+      maxSizePerBucket: 1, sweepIntervalMs: 0, onCleanupFailure: id => unconfirmed.push(id),
+    });
     const runner = new OpenSandboxRunner(handoffClient, undefined, { warmPool: handoffPool });
     try {
       await handoffPool.warm(baseInput(), 1);
@@ -327,10 +373,8 @@ test("缺陷 1：补池在途唯一 attempt_id 与移交保护集防止孤儿租
       releaseRebind(new Error("WORKER_PLANE_LEASE_MISSING"));
       await assert.rejects(provisionPromise, /WORKER_PLANE_LEASE_MISSING/);
       assert.equal(killed, 1, "rebindLease 失败即使 client.destroy 缺租约报错，也必须通过 sessions.kill() 终止容器");
-      assert.ok(
-        !handoffPool.listProtectedLeaseHandles().sandboxIds.includes(id),
-        "失败销毁结束后必须释放移交保护标记",
-      );
+      assert.deepEqual(unconfirmed, [id]);
+      assert.ok(handoffPool.listProtectedLeaseHandles().sandboxIds.includes(id));
     } finally {
       await runner.close();
     }
@@ -339,11 +383,14 @@ test("缺陷 1：补池在途唯一 attempt_id 与移交保护集防止孤儿租
   }
 });
 
-test("缺陷 1/2：cancelProvision 覆盖预热移交在途，warmPoolSize=0 仍清理无主 warm-pool 且 connect+kill 兜底不吞错", async () => {
+test("缺陷 1/2：cancelProvision 覆盖预热移交在途，warmPoolSize=0 按确认归属回收，属主不明时不跨宿主重连", async () => {
   let killed = 0;
   let releaseRebind!: () => void;
+  let startRebind!: () => void;
+  const rebinding = new Promise<void>(resolve => { startRebind = resolve; });
   const warmSession: OpenSandboxSession = {
     id: "warm-cancel-1",
+    async inspectSecurity() { return dockerSecurity(this.id); },
     async run() { return { exitCode: 0, stdout: JSON.stringify({ contract: "deepsonar.runtime/v1" }), stderr: "" }; },
     async runAsync() { throw new Error("unused"); },
     async writeFile() {},
@@ -357,60 +404,55 @@ test("缺陷 1/2：cancelProvision 覆盖预热移交在途，warmPoolSize=0 仍
     async connect() { return undefined; },
     async list() { return []; },
     async destroy() {},
-    async rebindLease() { await new Promise<void>((resolve) => { releaseRebind = resolve; }); },
+    async rebindLease() { startRebind(); await new Promise<void>((resolve) => { releaseRebind = resolve; }); },
   };
   const pool = new CleanSandboxPool(client, { maxSizePerBucket: 1, sweepIntervalMs: 0 });
   const runner = new OpenSandboxRunner(client, undefined, { warmPool: pool });
   try {
     await pool.warm(baseInput(), 1);
     const req = baseInput();
-    const prov = runner.provision(req);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    await runner.cancelProvision({ jobId: req.jobId, attemptId: req.attemptId });
-    assert.ok(killed >= 1, "cancelProvision 必须能终止预热移交在途容器");
+    const rejected = assert.rejects(runner.provision(req), /取消/);
+    await rebinding;
+    let returned = false;
+    const cancel = runner.cancelProvision(req).then(() => { returned = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(returned, false, "租约改绑尚未结束");
+    assert.equal(killed, 0, "不能在改绑期间销毁");
     releaseRebind();
-    await prov.catch(() => {});
+    await Promise.all([cancel, rejected]);
+    assert.equal(killed, 1);
   } finally {
     await runner.close();
   }
 
   // warmPool 未启用（warmPoolSize === 0）时，OpenSandboxRunner.cleanupWarmPoolOrphans 仍清理遗留孤儿：
-  // - 无租约孤儿走 connect + kill 兜底成功计 removed；
+  // - 无租约或无效句柄不跨节点重连，只有属主确认销毁才计入 removed；
   // - 真正销毁失败计 failed 且不谎报 removed；
   // - waiting_human / host_cleanup 受保护沙箱绝不被误删。
   const listed = [
+    { resourceId: "orphan-confirmed", jobId: WARM_POOL_JOB_META, attemptId: "old-0" },
     { resourceId: "orphan-no-lease", jobId: WARM_POOL_JOB_META, attemptId: "old-1" },
+    { resourceId: "bad/id", jobId: WARM_POOL_JOB_META, attemptId: "old-4" },
+    { resourceId: "ambiguous", jobId: WARM_POOL_JOB_META, attemptId: "old-5" },
+    { resourceId: "ambiguous", jobId: WARM_POOL_JOB_META, attemptId: "old-6" },
     { resourceId: "orphan-broken", jobId: WARM_POOL_JOB_META, attemptId: "old-2" },
     { resourceId: "waiting-human-sbx", jobId: WARM_POOL_JOB_META, attemptId: "old-3" },
   ];
-  let fallbackKilled = 0;
+  const attempted: string[] = [];
   const zeroPoolClient: OpenSandboxClient = {
     async create() { throw new Error("unused"); },
     async list() { return [...listed]; },
     async destroy(id) {
-      if (id === "orphan-no-lease") {
-        if (fallbackKilled > 0) {
-          const idx = listed.findIndex((i) => i.resourceId === id);
-          if (idx >= 0) listed.splice(idx, 1);
-          return;
-        }
-        throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNKNOWN");
-      }
-      throw new Error("daemon offline");
+      attempted.push(id);
+      if (id === "orphan-confirmed") return;
+      throw new Error("WORKER_PLANE_SANDBOX_OWNER_UNKNOWN");
     },
-    async connect(id) {
-      if (id !== "orphan-no-lease") return undefined;
-      return {
-        ...warmSession,
-        id,
-        async kill() { fallbackKilled += 1; },
-      };
-    },
+    async connect() { attempted.push("connect"); return undefined; },
   };
   const zeroPoolRunner = new OpenSandboxRunner(zeroPoolClient);
   const cleanupResult = await zeroPoolRunner.cleanupWarmPoolOrphans(new Set(["waiting-human-sbx"]));
-  assert.deepEqual(cleanupResult, { removed: 1, failed: 1 });
-  assert.equal(fallbackKilled, 1);
+  assert.deepEqual(cleanupResult, { removed: 1, failed: 2 });
+  assert.deepEqual(attempted, ["orphan-confirmed", "orphan-no-lease", "orphan-broken"]);
   assert.ok(listed.some((item) => item.resourceId === "waiting-human-sbx"), "waiting_human 沙箱绝不可被误杀");
 });
 
@@ -553,6 +595,7 @@ test("缺陷 3：按 workerMaxSandboxes 限顶预热池总容量，满容 LRU �
       activeLeases.add(id);
       return {
         id,
+        inspectSecurity: async () => dockerSecurity(id),
         async run(cmd) {
           if (cmd.includes("tool-manifest.json") && cmd.includes("cat ")) {
             return { exitCode: 0, stdout: manifestBody, stderr: "" };
@@ -639,6 +682,7 @@ test("WorkerPlaneNoCapacityError 与 onExternalCreateStart 围栏在冷创建、
   const manifestBody = JSON.stringify({ contract: "deepsonar.runtime/v1" });
   const makeSession = (id: string): OpenSandboxSession => ({
     id,
+    inspectSecurity: async () => dockerSecurity(id),
     async run(cmd) {
       if (cmd.includes("tool-manifest.json") && cmd.includes("cat ")) {
         return { exitCode: 0, stdout: manifestBody, stderr: "" };

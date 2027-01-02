@@ -24,6 +24,7 @@ import { config } from "./config.js";
 import { finalizeJob, lockCanvasForConvergence } from "./core.js";
 import { sql } from "./db.js";
 import { asSqlExecutor } from "./db-types.js";
+import { recordProvisionFailureEvidence } from "./provision-failure-evidence.js";
 import {
   evaluateDeterministicOracle,
   isQualifiedPlatformVerifierFact,
@@ -730,6 +731,9 @@ export async function executeDeterministicVerifyJob(
               });
               if (admitted) enteredProvisioning = true;
               return admitted;
+            },
+            onProvisionDiagnostic: async diagnostic => {
+              await recordProvisionFailureEvidence(sql, { jobId, projectId, attemptId, diagnostic });
             },
             onProvisionFailed: async (error) => {
               if (!enteredProvisioning || provisionSettled) return;
