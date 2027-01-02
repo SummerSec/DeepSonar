@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { config } from "../../config.js";
+import { selectModelsForRequirements } from "../provider-adapter/descriptors.js";
 import {
   applyProjectAgentAllowlistPatch,
   assertAgentCliAllowlisted,
@@ -163,6 +165,59 @@ test("Hub catalog: CLI 与 Provider 条目含缺省标记与并发摘要", () =>
   );
 });
 
+
+test("#2199 目录在有效期边界降为 stale，连接成功不能续期", (t) => {
+  const now = Date.parse("2026-12-31T12:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  const boundary = now - config.modelCatalogTtlMs;
+  const row = {
+    id: "source", name: "合成账号", provider: "gateway", status: "active", health_status: "ok",
+    model_catalog_json: ["group/sample"],
+  };
+  const policy = parseProjectAgentAllowlist({});
+  const fresh = toHubProviderCatalogEntry({ ...row, model_catalog_fetched_at: new Date(boundary + 1) }, policy)!;
+  assert.equal(fresh.models[0].health_status, "verified");
+  const restricted = toHubProviderCatalogEntry({ ...row, model_catalog_fetched_at: new Date(now),
+    public_metadata_json: { model_selection_mode: "allowlist", enabled_models: ["permitted"] },
+    model_catalog_json: ["group/sample", "permitted"] }, policy);
+  assert.deepEqual(restricted?.models.map(model => model.model_id), ["permitted"]);
+  for (const stamp of [new Date(boundary), new Date(boundary - 1).toISOString(), null, "invalid"]) {
+    const entry = toHubProviderCatalogEntry({ ...row, model_catalog_json: fresh.models, model_catalog_fetched_at: stamp }, policy)!;
+    assert.equal(entry.models[0].health_status, "stale");
+    assert.deepEqual(selectModelsForRequirements(entry.models, {}), []);
+  }
+  assert.equal(toHubProviderCatalogEntry({ ...row, health_status: "error", model_catalog_fetched_at: new Date(boundary) }, policy)?.models[0].health_status, "probe_failed");
+});
+
+test("#2199 目录容忍一分钟内的时钟领先，异常未来时间不得通过", (t) => {
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const policy = parseProjectAgentAllowlist({});
+  for (const [ahead, expected] of [[1, "verified"], [60_000, "verified"], [60_001, "stale"]] as const) {
+    const entry = toHubProviderCatalogEntry({ id: "clock", name: "时钟", provider: "gateway", status: "active",
+      health_status: "ok", model_catalog_json: ["test"], model_catalog_fetched_at: new Date(now + ahead) }, policy);
+    assert.equal(entry?.models[0].health_status, expected, String(ahead));
+  }
+});
+
+test("#2199 账号声明不随目录过期，仍服从启用子集、授权和连接健康", () => {
+  const row = { id: "configured", name: "合成账号", provider: "gateway", agent_cli: "pi", status: "active",
+    health_status: "ok", model_catalog_json: ["pinned", "discovered"], model_catalog_fetched_at: new Date(0) };
+  const policy = parseProjectAgentAllowlist({});
+  const enabled = { ...row, public_metadata_json: { model_selection_mode: "allowlist", enabled_models: ["pinned"] } };
+  const mixed = { ...row, public_metadata_json: { model_selection_mode: "all_discovered", default_model: "pinned" } };
+  const health = (account: typeof row, modelId: string) => toHubProviderCatalogEntry(account, policy)?.models
+    .find(model => model.model_id === modelId)?.health_status;
+  assert.equal(health(mixed, "pinned"), "verified");
+  assert.equal(health(mixed, "discovered"), "stale");
+  assert.deepEqual(toHubProviderCatalogEntry(enabled, policy)?.models.map(model => model.health_status), ["verified"]);
+  assert.equal(toHubProviderCatalogEntry(enabled, parseProjectAgentAllowlist({ enabled_credential_ids: [] })), null);
+  const native = { ...row, settings_config_json: { providers: { route: { models: [{ id: "pinned" }] } } } };
+  assert.equal(health(native, "pinned"), "verified");
+  for (const source of [enabled, mixed, native]) {
+    assert.equal(health({ ...source, health_status: "error" }, "pinned"), "probe_failed");
+  }
+});
 
 test("provider catalog keeps multi-CLI protocol capability without leaking onto credential pin", () => {
   assert.deepEqual(compatibleAgentClisForProvider("anthropic"), ["pi", "dsh"]);

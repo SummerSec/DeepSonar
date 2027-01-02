@@ -231,11 +231,12 @@ if (!testDatabaseUrl) {
       const encrypted = encryptSecret("fixture-dsh-secret");
       const settings = legacySettingsConfig({ provider: "openai", secret: "fixture-dsh-secret",
         agentCli: "dsh", model: "grok-4.6", metadata: { base_url: "http://127.0.0.1:9" } });
+      const dshSettings = sql.json(settings as never);
       await sql`INSERT INTO credentials (id, name, kind, provider, project_id,
         ciphertext, nonce, auth_tag, fingerprint, last4, status, agent_cli, settings_config_json)
         VALUES (${credentialId}, 'hub image dsh fixture', 'llm_provider', 'openai', ${projectId},
         ${encrypted.ciphertext}, ${encrypted.nonce}, ${encrypted.auth_tag}, ${credentialId}, 'fake',
-        'active', 'dsh', ${sql.json(settings as never)})`;
+        'active', 'dsh', ${dshSettings})`;
       await sql`
         UPDATE projects SET config_json = config_json || ${sql.json({
           enabled_agent_clis: ["pi", "dsh"],
@@ -267,6 +268,45 @@ if (!testDatabaseUrl) {
         SELECT COUNT(*)::int AS count FROM jobs
         WHERE canvas_id = ${canvasId} AND type = 'review' AND parent_job_id = ${hubCli}`;
       assert.equal(cliJob?.count, 0, "CLI-incompatible image proposal must not create a Worker Job");
+
+      // #2199：同一个 Hub 先收到可修正的拒绝，更新选模后再提交。透传也不能绕过已知下线。
+      const { coolDownModel } = await import("../provider-adapter/model-catalog-health.js");
+      const hubModel = await makeHubJob();
+      const proposal = (model_ref: string) => ({ intents: [{ ...intent("核对当前凭据的可用模型", "deepsonar-base", "dsh"),
+        provider: "openai", model_ref }] });
+      const rejected = (error: unknown) => error instanceof ControlInputError && error.code === "invalid_model" && error.retryable;
+      await sql`UPDATE credentials SET model_catalog_json='["retired","grok-4.6"]',health_status='ok',
+        model_catalog_fetched_at=now()-interval '2 days', public_metadata_json='{"base_url":"http://127.0.0.1:9"}' WHERE id=${credentialId}`;
+      await assert.rejects(preflightDeferredSemanticEvent(hubModel, "hub_decision", proposal("retired")), rejected);
+      for (const metadata of [{}, { model_selection_mode: "all_discovered", default_model: "grok-4.6" },
+        { model_selection_mode: "allowlist", enabled_models: ["grok-4.6"] }]) {
+        await sql`UPDATE credentials SET public_metadata_json=${sql.json({ base_url: "http://127.0.0.1:9", ...metadata })}
+          WHERE id=${credentialId}`;
+        await preflightDeferredSemanticEvent(hubModel, "hub_decision", proposal("grok-4.6"));
+        await assert.rejects(preflightDeferredSemanticEvent(hubModel, "hub_decision", proposal("retired")), rejected);
+      }
+      await sql`UPDATE credentials SET health_status='error',health_error_category='authentication' WHERE id=${credentialId}`;
+      await assert.rejects(preflightDeferredSemanticEvent(hubModel, "hub_decision", proposal("grok-4.6")), rejected);
+      const pi = { providers: { route: { api: "openai-completions", baseUrl: "http://127.0.0.1:9",
+        models: [{ id: "retired" }, { id: "group/retired" }] } } };
+      await sql`UPDATE credentials SET agent_cli='pi',settings_config_json=${sql.json(pi)},health_status='ok',
+        health_error_category=NULL,public_metadata_json='{"base_url":"http://127.0.0.1:9"}' WHERE id=${credentialId}`;
+      const piProposal = (model_ref: string) => ({ intents: [{ ...proposal(model_ref).intents[0], agent_cli: "pi" }] });
+      await preflightDeferredSemanticEvent(hubModel, "hub_decision", piProposal("route/retired"));
+      await sql`UPDATE projects SET config_json=config_json || '{"allow_model_catalog_passthrough":true}' WHERE id=${projectId}`;
+      coolDownModel(credentialId, "retired");
+      await assert.rejects(preflightDeferredSemanticEvent(hubModel, "hub_decision", piProposal("route/retired")), rejected);
+      await preflightDeferredSemanticEvent(hubModel, "hub_decision", piProposal("group/retired"));
+      await sql`UPDATE credentials SET agent_cli='dsh',settings_config_json=${dshSettings},
+        model_catalog_json='["retired"]' WHERE id=${credentialId}`;
+      await assert.rejects(preflightDeferredSemanticEvent(hubModel, "hub_decision", proposal("retired")), rejected);
+      await sql`UPDATE projects SET config_json=config_json - 'allow_model_catalog_passthrough' WHERE id=${projectId}`;
+      await preflightDeferredSemanticEvent(hubModel, "hub_decision", proposal("grok-4.6"));
+      await ingestEvent(hubModel, { v: 1, event_id: randomUUID(), type: "hub_decision", payload: proposal("grok-4.6") });
+      const [worker] = await sql`SELECT agent_snapshot_json->>'model' AS model,
+        agent_snapshot_json->'provider_model'->'model_descriptor'->>'health_status' AS health FROM jobs WHERE parent_job_id=${hubModel}`;
+      assert.equal(worker.model, "grok-4.6");
+      assert.equal(worker.health, "verified");
     } finally {
       // The gate runs every Postgres integration step against one shared DB, and
       // dispatcher claims are global: 5 'running' hub Jobs left behind would

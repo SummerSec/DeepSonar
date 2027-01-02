@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto";
+import { planModelUnavailable } from "../../control-input.js";
+import { snapshotUpstreamModel } from "../../provider-effective-model.js";
+import { modelCoolingDown } from "../provider-adapter/model-catalog-health.js";
+import type { AgentRuntimeSnapshot } from "../role-runtime-snapshot/index.js";
 import { projectKnowledgeCatalogRows } from "../project-knowledge/catalog-snapshot.js";
 import { extractCanvasExplicitSharedAssetInputs } from "../shared-assets/job-selection.js";
 import type { EventIngestionDatabase, EventIngestionTransaction } from "./application.js";
@@ -33,7 +37,17 @@ export interface PlanPreflightStamp {
   configWatermark: string;
 }
 
-export interface PreflightedPlan<TPrepared = unknown> {
+type PlanModel = Pick<AgentRuntimeSnapshot, "credential_id" | "credential_provider" | "agent_cli" | "pi_provider"
+  | "model" | "upstream_model" | "credential_selection">;
+
+type PreparedEntry = { owner: unknown; prepared: { snapshot: PlanModel } };
+
+export function coolingSnapshotModel(snapshot: PlanModel): string | null {
+  const model = snapshotUpstreamModel(snapshot);
+  return snapshot.credential_id && model && modelCoolingDown(snapshot.credential_id, model) ? model : null;
+}
+
+export interface PreflightedPlan<TPrepared extends PreparedEntry = PreparedEntry> {
   eventId: string;
   jobId: string;
   canvasId: string;
@@ -185,9 +199,9 @@ function sameTaskIds(left: readonly string[], right: readonly string[]): boolean
  * lightweight aggregate SQL query plus in-memory comparisons against already
  * locked `canvas` and `owner` rows.
  */
-export async function isPreflightedPlanFresh(
+export async function planPreflightStatus(
   tx: EventIngestionTransaction,
-  preflighted: PreflightedPlan<unknown>,
+  preflighted: PreflightedPlan,
   current: {
     eventId?: string;
     jobId: string;
@@ -200,7 +214,7 @@ export async function isPreflightedPlanFresh(
     canvas: { target_json: unknown; change_revision: unknown; status: unknown };
     owner: { status: unknown; agent_snapshot_json: unknown };
   },
-): Promise<boolean> {
+): Promise<"fresh" | "cooled" | "stale"> {
   if (
     !current.eventId
     || preflighted.eventId !== current.eventId
@@ -213,7 +227,7 @@ export async function isPreflightedPlanFresh(
     || !sameTaskIds(preflighted.taskIds, current.taskIds)
     || preflighted.preparedByTaskId.size !== current.taskIds.length
   ) {
-    return false;
+    return "stale";
   }
   const { stamp } = preflighted;
   if (
@@ -223,15 +237,19 @@ export async function isPreflightedPlanFresh(
     || String(current.owner.status) !== stamp.ownerStatus
     || sha256CanonicalJson(current.owner.agent_snapshot_json) !== stamp.ownerSnapshotSha256
   ) {
-    return false;
+    return "stale";
   }
   const watermarks = await readConfigWatermarks(tx, current, current.canvas.target_json, preflighted.runtimeImageVersionIds);
-  if (!watermarks) return false;
-  return watermarks.config_watermark === stamp.configWatermark
-    && watermarks.trusted_selected_count === preflighted.runtimeImageVersionIds.length;
+  if (!watermarks || watermarks.config_watermark !== stamp.configWatermark
+    || watermarks.trusted_selected_count !== preflighted.runtimeImageVersionIds.length) return "stale";
+  // 网关冷却只在进程内生效。每次写事务重试都要在水印查询之后复查本批实际选中的模型。
+  for (const { prepared } of preflighted.preparedByTaskId.values()) {
+    if (coolingSnapshotModel(prepared.snapshot)) return "cooled";
+  }
+  return "fresh";
 }
 
-export async function runPlanPreflight<TPrepared>(
+export async function runPlanPreflight<TPrepared extends PreparedEntry>(
   db: EventIngestionDatabase,
   params: {
     eventId: string;
@@ -277,7 +295,16 @@ export async function runPlanPreflight<TPrepared>(
   };
 }
 
-export async function resolvePreparedPlanTasks<TPrepared extends { owner: unknown }>(
+// 只承认原同模型池中本轮重新通过授权和容量检查的账号，不能借冷却切换路由或模型。
+function admittedPeer(prior: PlanModel, next: PlanModel): boolean {
+  const peer = prior.credential_selection?.candidates.find(c => c.credential_id === next.credential_id);
+  return peer !== undefined && (peer.skipped === null || peer.skipped === "at_capacity")
+    && next.credential_selection?.error_code === null && !coolingSnapshotModel(next)
+    && next.credential_provider === prior.credential_provider && next.agent_cli === prior.agent_cli
+    && next.pi_provider === prior.pi_provider && snapshotUpstreamModel(next) === snapshotUpstreamModel(prior);
+}
+
+export async function resolvePreparedPlanTasks<TPrepared extends PreparedEntry>(
   tx: EventIngestionTransaction,
   params: {
     eventId?: string;
@@ -290,17 +317,18 @@ export async function resolvePreparedPlanTasks<TPrepared extends { owner: unknow
     tasks: readonly { id: string }[];
     canvas: { target_json: unknown; change_revision: unknown; status: unknown } | undefined;
     preflightedPlan?: PreflightedPlan<TPrepared>;
-    prepareTask: (index: number) => Promise<TPrepared>;
+    prepareTask: (index: number, preflightModel?: string | null) => Promise<TPrepared>;
   },
 ): Promise<Map<string, TPrepared>> {
   const candidate = params.preflightedPlan;
+  let cooledTasks: ReadonlyMap<string, TPrepared> | undefined;
   if (candidate && params.canvas) {
     const [owner] = await tx<{ status: unknown; agent_snapshot_json: unknown }[]>`
       SELECT * FROM jobs
       WHERE id = ${params.planJobId} AND project_id = ${params.projectId} AND canvas_id = ${params.canvasId}
         AND type = 'hub_reason' AND agent_snapshot_json->>'role_kind' = 'hub'
       FOR SHARE`;
-    if (owner && await isPreflightedPlanFresh(tx, candidate, {
+    const status = owner ? await planPreflightStatus(tx, candidate, {
       eventId: params.eventId,
       jobId: params.jobId,
       canvasId: params.canvasId,
@@ -311,17 +339,27 @@ export async function resolvePreparedPlanTasks<TPrepared extends { owner: unknow
       taskIds: params.tasks.map((task) => task.id),
       canvas: params.canvas,
       owner,
-    })) {
+    }) : "stale";
+    if (status === "fresh") {
       const reused = new Map<string, TPrepared>();
       for (const [taskId, entry] of candidate.preparedByTaskId) {
         reused.set(taskId, { ...entry, owner });
       }
       return reused;
     }
+    // 版本失效时，旧模型和候选账号都不能约束本次准入。
+    if (status === "cooled") cooledTasks = candidate.preparedByTaskId;
   }
   const preparedByTaskId = new Map<string, TPrepared>();
   for (let i = 0; i < params.tasks.length; i += 1) {
-    preparedByTaskId.set(params.tasks[i]!.id, await params.prepareTask(i));
+    const taskId = params.tasks[i]!.id;
+    const prior = cooledTasks?.get(taskId)?.prepared.snapshot;
+    const cooledModel = prior && coolingSnapshotModel(prior);
+    const entry = cooledModel ? await params.prepareTask(i, cooledModel) : await params.prepareTask(i);
+    if (prior && (cooledModel || coolingSnapshotModel(prior)) && !admittedPeer(prior, entry.prepared.snapshot)) {
+      throw planModelUnavailable(`plan.tasks.${i}`);
+    }
+    preparedByTaskId.set(taskId, entry);
   }
   return preparedByTaskId;
 }

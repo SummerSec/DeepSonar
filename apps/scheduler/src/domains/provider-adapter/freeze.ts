@@ -2,6 +2,7 @@ import {
   FROZEN_PROVIDER_MODEL_SNAPSHOT_SCHEMA,
   FrozenProviderModelSnapshot,
   type FrozenModelDescriptor,
+  type ModelCatalogHealthStatus,
   type ModelTokenBudget,
   type FrozenProviderModelSnapshot as FrozenSnap,
 } from "@deepsonar/shared-types";
@@ -20,6 +21,7 @@ export function freezeProviderModelSnapshot(input: {
   catalogJson?: unknown;
   descriptorsJson?: unknown;
   catalogRevision?: string | null;
+  healthStatus?: ModelCatalogHealthStatus;
   contextWindow?: number | null;
   modelBudget?: ModelTokenBudget;
   compatibleAgentClis?: Array<"pi" | "dsh">;
@@ -44,7 +46,7 @@ export function freezeProviderModelSnapshot(input: {
     descriptorsJson: input.descriptorsJson,
     catalogRevision: revision,
     compatibleAgentClis: input.compatibleAgentClis,
-    healthStatus: passthrough ? "passthrough_allowed" : "verified",
+    healthStatus: passthrough ? "passthrough_allowed" : input.healthStatus,
     contextWindow: input.contextWindow ?? null,
   });
 
@@ -64,7 +66,7 @@ export function freezeProviderModelSnapshot(input: {
         catalogJson: [upstream],
         catalogRevision: revision,
         compatibleAgentClis: input.compatibleAgentClis,
-        healthStatus: passthrough ? "passthrough_allowed" : "unsupported",
+        healthStatus: passthrough ? "passthrough_allowed" : input.healthStatus ?? "unsupported",
         contextWindow: input.modelBudget?.context_window_tokens.effective ?? input.contextWindow ?? null,
       })[0] ?? null,
     );

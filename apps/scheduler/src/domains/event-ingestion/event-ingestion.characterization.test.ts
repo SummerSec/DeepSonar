@@ -95,7 +95,7 @@ test("canvas side effects connect fact, human, and fallback intent nodes with ed
 test("#1997 plan-preflight reuses fresh prepared tasks with 0 tx-local prepares and falls back on drift", async () => {
   const {
     capturePlanPreflightStamp,
-    isPreflightedPlanFresh,
+    planPreflightStatus,
     normalizeRuntimeImageVersionIds,
     resolvePreparedPlanTasks,
     runPlanPreflight,
@@ -131,12 +131,14 @@ test("#1997 plan-preflight reuses fresh prepared tasks with 0 tx-local prepares 
 
   events.length = 0;
   const tasks = [{ id: "t1" }, { id: "t2" }, { id: "t3" }];
-  const preflighted = await runPlanPreflight<{ owner: Record<string, unknown>; idx: number }>(makeDb("pre"), {
+  const prepared = { snapshot: { credential_id: null, credential_provider: null, agent_cli: "pi", pi_provider: null,
+    model: null, upstream_model: null } };
+  const preflighted = await runPlanPreflight<{ owner: Record<string, unknown>; prepared: typeof prepared; idx: number }>(makeDb("pre"), {
     eventId: "ev-1", jobId: "owner-1", canvasId: "c1", projectId: "p1", planJobId: "owner-1",
     objectiveId: "obj-1", objectiveRevision: "1", tasks, canvas: canvasRow,
     prepareTask: async (i) => {
       events.push(`prepare:${i}`);
-      return { entry: { owner: { stale: true }, idx: i }, runtimeImageVersionId: imgId };
+      return { entry: { owner: { stale: true }, prepared, idx: i }, runtimeImageVersionId: imgId };
     },
   });
   assert.ok(preflighted);
@@ -153,39 +155,37 @@ test("#1997 plan-preflight reuses fresh prepared tasks with 0 tx-local prepares 
     if (query.includes("FROM jobs")) return [lockedOwner];
     throw new Error(`Unexpected tx query: ${query}`);
   }) as never;
+  const prepareTask = async (i: number) => { txPrepares += 1; return { owner: lockedOwner, prepared, idx: i + 100 }; };
   const resolved = await resolvePreparedPlanTasks(txDb, {
     eventId: "ev-1", jobId: "owner-1", canvasId: "c1", projectId: "p1", planJobId: "owner-1",
     objectiveId: "obj-1", objectiveRevision: "1", tasks, canvas: canvasRow,
-    preflightedPlan: preflighted,
-    prepareTask: async (i) => { txPrepares += 1; return { owner: lockedOwner, idx: i + 100 }; },
+    preflightedPlan: preflighted, prepareTask,
   });
   assert.equal(txPrepares, 0);
   assert.equal(resolved.get("t1")?.owner, lockedOwner);
   assert.equal(resolved.get("t3")?.idx, 2);
 
   // Every drift dimension invalidates reuse and falls back to tx-local prepare.
-  assert.equal(await isPreflightedPlanFresh(txDb, preflighted, {
+  assert.equal(await planPreflightStatus(txDb, preflighted, {
     eventId: "ev-1", jobId: "owner-1", canvasId: "c1", projectId: "p1", planJobId: "owner-1",
     objectiveId: "obj-1", objectiveRevision: "1", taskIds: ["t1", "t2", "t3"],
     canvas: { ...canvasRow, change_revision: "4" }, owner: lockedOwner,
-  }), false);
-  assert.equal(await isPreflightedPlanFresh(txDb, preflighted, {
+  }), "stale");
+  assert.equal(await planPreflightStatus(txDb, preflighted, {
     eventId: "ev-1", jobId: "owner-1", canvasId: "c1", projectId: "p1", planJobId: "owner-1",
     objectiveId: "obj-1", objectiveRevision: "1", taskIds: ["t1", "t2", "t4"],
     canvas: canvasRow, owner: lockedOwner,
-  }), false);
+  }), "stale");
 
   state.config_watermark = "bbb";
-  assert.equal(await isPreflightedPlanFresh(txDb, preflighted, { ...preflighted, canvas: canvasRow, owner: lockedOwner }), false);
+  assert.equal(await planPreflightStatus(txDb, preflighted, { ...preflighted, canvas: canvasRow, owner: lockedOwner }), "stale");
   state.config_watermark = "aaa";
   state.trusted_selected_count = 0;
-  let fallbackPrepares = 0;
   const fallback = await resolvePreparedPlanTasks(txDb, {
     eventId: "ev-1", jobId: "owner-1", canvasId: "c1", projectId: "p1", planJobId: "owner-1",
     objectiveId: "obj-1", objectiveRevision: "1", tasks, canvas: canvasRow,
-    preflightedPlan: preflighted,
-    prepareTask: async (i) => { fallbackPrepares += 1; return { owner: lockedOwner, idx: i + 100 }; },
+    preflightedPlan: preflighted, prepareTask,
   });
-  assert.equal(fallbackPrepares, 3);
+  assert.equal(txPrepares, 3);
   assert.equal(fallback.get("t1")?.idx, 100);
 });

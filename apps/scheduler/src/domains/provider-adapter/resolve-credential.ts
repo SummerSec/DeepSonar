@@ -10,7 +10,8 @@ import type { ProjectAgentAllowlist } from "../project-agent-allowlist/policy.js
 import { readCredentialCapacities, type CredentialCapacity } from "./credential-capacity.js";
 import type { RoleRuntimeSnapshotTransaction } from "../role-runtime-snapshot/ports.js";
 import { bareUpstreamModelId, ModelCatalogMismatchError } from "../../provider-effective-model.js";
-import { resolveCredentialSelectableModels } from "./unified-gateway.js";
+import { modelCoolingDown, modelCoolingDownRepair, ModelCoolingDownError } from "./model-catalog-health.js";
+import { hasNativeDialectForCli, resolveCredentialSelectableModels } from "./unified-gateway.js";
 
 export type ResolveProviderCredentialInput = {
   db: RoleRuntimeSnapshotTransaction;
@@ -54,6 +55,9 @@ export type ResolvedProviderCredential = {
   selection?: CredentialSelection;
   /** Resolved concrete Agent CLI for this Job (from credential pin or project/Hub preference). */
   resolved_agent_cli?: CurrentAgentCli;
+  /** 原生路由引用用于构造 CLI 配置，上游 ID 用于容量和冷却核对。 */
+  selected_model_ref?: string | null;
+  resolved_upstream_model?: string | null;
   id: string;
   name: string;
   provider: string;
@@ -116,7 +120,10 @@ export function resolveCredentialModelRef(
   agentCli: string,
   modelRef: string,
 ): string | null {
+  if (!modelRef.trim()) return null;
   if (agentCli === "pi") {
+    // 非原生账号的斜杠是上游模型名的一部分，不是 Pi 路由。
+    if (!hasNativeDialectForCli("pi", settings)) return modelRef.trim() || null;
     try {
       return resolvePiCliModelSelection({ model: modelRef, settingsConfig: settings }).cliModel;
     } catch {
@@ -329,14 +336,16 @@ export async function resolveProviderCredentialForJob(
     }
     return false;
   });
-  if (pool.length === 0) {
+  const bound = protocolCompatible.find(row => row.id === input.existingCredentialId);
+  const lostBoundModel = modelNeed && bound && !pool.includes(bound);
+  if (pool.length === 0 || lostBoundModel) {
     throwResolve("provider_credential_no_match", {
-      message: "项目授权目录内没有满足模型要求的 Provider 凭据",
+      message: lostBoundModel ? "原绑定账号不再提供该模型，请修正模型选择" : "项目授权目录内没有满足模型要求的 Provider 凭据",
       path: "model_ref",
       expected: {
         kind: "project_authorized_model",
         model_ref: modelNeed,
-        sample: [...new Set(protocolCompatible.flatMap((row) => {
+        sample: [...new Set((bound ? [bound] : protocolCompatible).flatMap((row) => {
           const sampleClis = explicitCli
             ? (isCurrentAgentCli(explicitCli) ? [explicitCli] : [])
             : enabledCompatibleClisForRow(row);
@@ -389,6 +398,7 @@ export async function resolveProviderCredentialForJob(
     observed: { unavailable_count: beforeHealth.filter(credentialHealthUnavailable).length }, next_action: "check_provider_health_and_retry",
     category: "transient_retryable",
   });
+  const cooling = new Set<string>();
   const selectedModels = new Map<string, string | null>();
   const modelErrors = new Map<string, ModelCatalogMismatchError>();
   if (input.selectModel) {
@@ -399,13 +409,19 @@ export async function resolveProviderCredentialForJob(
       for (const cli of candidateClis) {
         try {
           selectedModels.set(row.id, input.selectModel({ ...row, resolved_agent_cli: cli }));
-          chosenCliByRow.set(row.id, cli);
-          matched = true;
-          break;
         } catch (error) {
-          if (!(error instanceof ModelCatalogMismatchError)) throw error;
-          if (!firstError) firstError = error;
+          if (error instanceof ModelCatalogMismatchError) {
+            firstError ??= error;
+            continue;
+          }
+          if (!(error instanceof ModelCoolingDownError)) throw error;
+          // 保留被拒的身份参与同模型池判断，不能提前丢掉它而误选异构账号。
+          cooling.add(row.id);
+          selectedModels.set(row.id, error.modelRef);
         }
+        chosenCliByRow.set(row.id, cli);
+        matched = true;
+        break;
       }
       if (!matched && firstError) modelErrors.set(row.id, firstError);
     }
@@ -429,8 +445,7 @@ export async function resolveProviderCredentialForJob(
     const selectedModel = input.selectModel ? selectedModels.get(row.id) : modelNeed;
     const requested = resolveRequestedModel({ roleModel: selectedModel, agentCli: effectiveCli,
       settingsConfig: row.settings_config_json, includeCliDefault: true });
-    const cliModel = requested && effectiveCli === "pi" && Object.keys((row.settings_config_json ?? {}) as Record<string, unknown>).length > 0
-      ? resolveCredentialModelRef(row.settings_config_json, effectiveCli, requested) : requested;
+    const cliModel = requested && resolveCredentialModelRef(row.settings_config_json, effectiveCli, requested);
     return [row.id, cliModel ? bareUpstreamModelId(resolveEffectiveModel({
       roleModel: cliModel, agentCli: effectiveCli, settingsConfig: row.settings_config_json,
     })) : null];
@@ -470,16 +485,29 @@ export async function resolveProviderCredentialForJob(
   let selectable = pool;
   if (existing) selectable = [existing];
   else if (!homogeneous && preferred) selectable = [preferred];
+  // 先限定冻结身份和同模型授权池，再排除冷却项。不得借冷却切换模型或越过强绑定。
+  for (const row of selectable) {
+    const model = models.get(row.id);
+    if (model && modelCoolingDown(row.id, model)) cooling.add(row.id);
+  }
+  selectable = selectable.filter(row => !cooling.has(row.id));
+  const rejectCooling = (count: number): never => {
+    const repair = modelCoolingDownRepair(count);
+    throw new ProviderCredentialResolveError(repair.code, repair);
+  };
+  if (!selectable.length) rejectCooling(cooling.size);
   const select = (row: ResolvedProviderCredential, reason: CredentialSelection["reason"]): ResolvedProviderCredential => ({
     ...row,
     resolved_agent_cli: resolveCliForRow(row) ?? undefined,
+    selected_model_ref: input.selectModel ? selectedModels.get(row.id) : modelNeed,
+    resolved_upstream_model: models.get(row.id) ?? null,
     selection: { schema: "deepsonar.credential-selection/v1", observed_at: new Date().toISOString(),
       selected_credential_id: row.id, reason,
       error_code: reason === "capacity_wait" ? "provider_credential_all_at_capacity" : null,
       candidates: beforeHealth.map(candidate => ({ credential_id: candidate.id, health: candidate.health_status,
         health_error_category: candidate.health_error_category ?? null,
         skipped: credentialHealthUnavailable(candidate) ? "health_error"
-          : modelErrors.has(candidate.id) ? "model_incompatible"
+          : modelErrors.has(candidate.id) || cooling.has(candidate.id) ? "model_incompatible"
           : !selectable.some(allowed => allowed.id === candidate.id) ? "identity_not_selected"
           : capacities.get(candidate.id)?.blocked_by.length ? "at_capacity" : null,
         capacity: capacities.get(candidate.id) ?? null })),
@@ -512,7 +540,13 @@ export async function resolveProviderCredentialForJob(
     || (counts.get(a.id)?.assigned ?? 0) - (counts.get(b.id)?.assigned ?? 0)
     || Number(b.id === defaultId) - Number(a.id === defaultId)
     || a.id.localeCompare(b.id));
-  if (ranked[0]) return select(ranked[0], ranked[0].id === defaultId ? "default" : "capacity");
+  const chosen = ranked[0];
+  if (chosen) {
+    // 负载查询期间可能进入冷却，不得改选未经本次容量核对的模型。
+    const model = models.get(chosen.id);
+    if (model && modelCoolingDown(chosen.id, model)) rejectCooling(1);
+    return select(chosen, chosen.id === defaultId ? "default" : "capacity");
+  }
   if (input.allowCapacityWait) {
     // A zero quota cannot clear by releasing occupancy. Prefer a temporarily
     // full peer for a new Job, without rotating frozen or heterogeneous identities.

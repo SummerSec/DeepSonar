@@ -12,6 +12,7 @@ import {
   type FrozenCliCapabilityPack,
   type FrozenMaterializationPack,
   type FrozenProviderModelSnapshot,
+  type ModelCatalogHealthStatus,
   type PlatformToolConfig,
   type ReasoningValue,
 } from "@deepsonar/shared-types";
@@ -47,10 +48,9 @@ import {
   resolveWireProtocolForJob,
   synthesizeCliSettingsForCredential,
   wireProtocolToRouteStyle,
-  ProviderCredentialResolveError,
 } from "../provider-adapter/index.js";
+import { catalogHealth, modelCoolingDown, ModelCoolingDownError } from "../provider-adapter/model-catalog-health.js";
 import { selectCredentialSnapshotModel } from "./credential-model.js";
-import type { ResolvedProviderCredential } from "../provider-adapter/resolve-credential.js";
 import { expandModules, resolveEffectiveModuleSelectors, type MissingModule } from "../../skill-sources.js";
 import { freezeJobSkillCatalog } from "../../job-skill-catalog.js";
 import { normalizeRoleUiColor } from "../../role-colors.js";
@@ -325,7 +325,7 @@ async function resolveAgentSnapshotForJobUnchecked(
   db: RoleRuntimeSnapshotTransaction,
   projectId: string,
   jobType: string,
-  options?: { existingCredentialId?: string | null; existingJobId?: string | null; runtimeImageKey?: string | null; agentCli?: string | null; provider?: string | null; modelRef?: string | null; modelRequirements?: Record<string, unknown> | null; runtimeProfile?: import("@deepsonar/shared-types").RuntimeProfileOverridePayload | null; taskPromptOverride?: string | null; roleDefinition?: import("@deepsonar/shared-types").HubRoleDefinitionPayload | null; baseRoleName?: string | null; cliCapabilityIds?: readonly string[] | null; piExtensionIds?: readonly string[] | null },
+  options?: Parameters<RoleRuntimeSnapshotApplication["resolveAgentSnapshotForJob"]>[3],
 ): Promise<RoleRuntimeSnapshotResult> {
   const roleName = roleNameForJobType(jobType);
   const [role] = (await db`SELECT id, name, description, kind, builtin, ui_color, project_id
@@ -406,79 +406,39 @@ async function resolveAgentSnapshotForJobUnchecked(
   const hubProvider = typeof options?.provider === "string" && options.provider.trim()
     ? options.provider.trim()
     : null;
-  const earlyModelRef = typeof options?.runtimeProfile?.model_ref === "string" && options.runtimeProfile.model_ref.trim()
+  const requestedModelRef = typeof options?.runtimeProfile?.model_ref === "string" && options.runtimeProfile.model_ref.trim()
     ? options.runtimeProfile.model_ref.trim()
     : typeof options?.modelRef === "string" && options.modelRef.trim()
       ? options.modelRef.trim()
       : null;
   const allowPassthroughForResolve = config.allowModelCatalogPassthrough
     || agentAllowlist.allow_model_catalog_passthrough;
-  const selectModel = (credential: ResolvedProviderCredential) => selectCredentialSnapshotModel({
-    credential, modelRef: earlyModelRef ?? agentAllowlist.default_model_ref ?? identity.model,
-    explicitModelRef: earlyModelRef, fallbackModelRefs: agentAllowlist.fallback_model_refs,
-    modelRequirements: options?.modelRequirements, allowPassthrough: allowPassthroughForResolve,
-    contextWindowTokens: options?.runtimeProfile?.context_window_tokens ?? cfg?.context_window_tokens,
-    contextSource: options?.runtimeProfile?.context_window_tokens != null ? "job" : "role_config",
+  const configuredDefaultModel = agentAllowlist.default_model_ref;
+  const modelRef = requestedModelRef ?? configuredDefaultModel ?? identity.model;
+  const llm = await resolveProviderCredentialForJob({
+    db, projectId, agentCli: hubCli, preferredAgentCli, allowlist: agentAllowlist, provider: hubProvider,
+    modelRef: modelRef ?? options?.preflightModel, allowPassthrough: allowPassthroughForResolve,
+    existingCredentialId: options?.existingCredentialId, existingJobId: options?.existingJobId, allowCapacityWait: true,
+    selectModel: credential => selectCredentialSnapshotModel({
+      credential, modelRef, explicitModelRef: requestedModelRef, fallbackModelRefs: agentAllowlist.fallback_model_refs,
+      preflightModel: options?.preflightModel,
+      modelRequirements: options?.modelRequirements, allowPassthrough: allowPassthroughForResolve,
+      contextWindowTokens: options?.runtimeProfile?.context_window_tokens ?? cfg?.context_window_tokens,
+      contextSource: options?.runtimeProfile?.context_window_tokens != null ? "job" : "role_config",
+    }),
   });
-  let credentialSelection: import("../provider-adapter/resolve-credential.js").CredentialSelection | undefined;
-  let llm: Record<string, unknown> | undefined;
-  let selectedCredentialModel: string | null = null;
-  try {
-    const resolved = await resolveProviderCredentialForJob({
-      db,
-      projectId,
-      agentCli: hubCli,
-      preferredAgentCli,
-      allowlist: agentAllowlist,
-      provider: hubProvider,
-      modelRef: earlyModelRef ?? agentAllowlist.default_model_ref ?? identity.model,
-      allowPassthrough: allowPassthroughForResolve,
-      existingCredentialId: options?.existingCredentialId,
-      existingJobId: options?.existingJobId,
-      allowCapacityWait: true,
-      selectModel,
-    });
-    if (resolved) {
-      credentialSelection = resolved.selection;
-      selectedCredentialModel = selectModel(resolved);
-      agentCli = resolved.resolved_agent_cli ?? resolved.agent_cli ?? agentCli;
-      llm = {
-        id: resolved.id,
-        name: resolved.name,
-        provider: resolved.provider,
-        status: resolved.status,
-        cred_project_id: resolved.project_id,
-        public_metadata_json: resolved.public_metadata_json,
-        agent_cli: resolved.agent_cli,
-        settings_config_json: resolved.settings_config_json,
-        meta_json: resolved.meta_json,
-        model_catalog_json: resolved.model_catalog_json,
-        model_catalog_fetched_at: resolved.model_catalog_fetched_at,
-        health_status: resolved.health_status,
-      };
-    }
-  } catch (error) {
-    if (error instanceof ProviderCredentialResolveError) {
-      throw error;
-    }
-    throw error;
-  }
+  agentCli = llm?.resolved_agent_cli ?? llm?.agent_cli ?? agentCli;
   assertAgentCliAllowlisted(agentAllowlist, agentCli);
   const leftoverCli = rejectNonCurrentAgentCli(agentCli);
   if (leftoverCli) throw new Error(leftoverCli);
-  assertCredentialAllowlisted(agentAllowlist, llm?.id as string | undefined);
+  assertCredentialAllowlisted(agentAllowlist, llm?.id);
   const rawSettingsConfig = llm?.settings_config_json ?? {};
   const manualConfigFiles = cfg
     ? await db`SELECT path, content, content_sha256 FROM role_config_files WHERE role_config_id = ${cfg.id as string} ORDER BY path`
     : [];
-  const requestedModelRef = typeof options?.runtimeProfile?.model_ref === "string" && options.runtimeProfile.model_ref.trim()
-    ? options.runtimeProfile.model_ref.trim()
-    : typeof options?.modelRef === "string" && options.modelRef.trim()
-      ? options.modelRef.trim()
-    : null;
-  const configuredDefaultModel = agentAllowlist.default_model_ref;
   if (requestedModelRef && !llm) throw new Error(`模型 ${requestedModelRef} 需要可用的 LLM Provider`);
-  const selectedModel = llm ? selectedCredentialModel : requestedModelRef ?? configuredDefaultModel ?? identity.model;
+  // 容量按已选上游模型核对。保留对应的原生路由引用，不因异步等待重新选模。
+  const selectedModel = llm ? llm.selected_model_ref ?? null : modelRef;
   const settingsConfig = llm && (agentCli === "pi" || agentCli === "dsh")
     ? synthesizeCliSettingsForCredential({
       provider: String(llm.provider ?? ""),
@@ -504,6 +464,7 @@ async function resolveAgentSnapshotForJobUnchecked(
   });
   const snapshotSettingsConfig = providerSnapshot.settings_config_json;
   const contextWindowTokens = providerSnapshot.context_window_tokens;
+  let modelHealth: ModelCatalogHealthStatus = "unsupported";
   if (llm) {
     // #697: RoleConfig column ignored; env OR admin project allowlist only.
     const allowPassthrough = config.allowModelCatalogPassthrough
@@ -516,16 +477,20 @@ async function resolveAgentSnapshotForJobUnchecked(
       agentCli,
       settingsConfig: rawSettingsConfig,
     });
-    const selectableModels = resolveCredentialSelectableModels({
+    const account = {
       provider: String(llm.provider ?? ""),
       agentCli: typeof llm.agent_cli === "string" ? llm.agent_cli : null,
       effectiveAgentCli: isCurrentAgentCli(agentCli) ? agentCli : null,
       publicMetadata: llm.public_metadata_json,
       settingsConfig: rawSettingsConfig,
-      modelCatalog: llm.model_catalog_json,
-    });
+    };
+    const resolvedModel = snapshotUpstreamModel(providerSnapshot) ?? providerSnapshot.model;
+    const selectableModels = resolveCredentialSelectableModels({ ...account, modelCatalog: llm.model_catalog_json });
+    if (resolvedModel && selectableModels.includes(resolvedModel)) {
+      modelHealth = catalogHealth(llm.health_status, llm.model_catalog_fetched_at, resolveCredentialSelectableModels(account).includes(resolvedModel));
+    }
     assertResolvedModelInCredentialCatalog({
-      resolvedModel: snapshotUpstreamModel(providerSnapshot) ?? providerSnapshot.model,
+      resolvedModel,
       catalogJson: selectableModels,
       allowPassthrough,
       modelSource,
@@ -540,7 +505,7 @@ async function resolveAgentSnapshotForJobUnchecked(
       typeof llm.agent_cli === "string" ? llm.agent_cli : null,
     );
     if (exclusiveError) throw new Error(exclusiveError);
-    const credProject = (llm.cred_project_id as string | null) ?? null;
+    const credProject = llm.project_id;
     // #690: resolved credentials are already scoped to project|global; reject cross-project.
     if (credProject && credProject !== projectId) {
       throw new Error(`Credential ${llm.id} 属于其他项目，不能用于本项目 Job`);
@@ -705,6 +670,7 @@ async function resolveAgentSnapshotForJobUnchecked(
       upstreamModelId: snapshotUpstreamModel(providerSnapshot) ?? providerSnapshot.upstream_model,
       catalogJson: llm.model_catalog_json,
       catalogRevision: `credential:${String(llm.id)}`,
+      healthStatus: modelHealth,
       contextWindow: providerSnapshot.context_window_tokens,
       modelBudget: providerSnapshot.model_budget,
       compatibleAgentClis: agentCli === "pi" || agentCli === "dsh"
@@ -717,6 +683,8 @@ async function resolveAgentSnapshotForJobUnchecked(
   }
 
   const jobSkillCatalog = await freezeJobSkillCatalog(db, projectId);
+  const admittedModel = llm?.resolved_upstream_model ?? snapshotUpstreamModel(providerSnapshot);
+  if (llm && admittedModel && modelCoolingDown(llm.id, admittedModel)) throw new ModelCoolingDownError(admittedModel);
   return {
     name: roleName,
     role_kind: roleKind,
@@ -730,10 +698,10 @@ async function resolveAgentSnapshotForJobUnchecked(
     reasoning: options?.runtimeProfile?.reasoning_effort ?? providerSnapshot.reasoning,
     env_vars: cfg?.env_vars_json && typeof cfg.env_vars_json === "object" ? cfg.env_vars_json as Record<string, string> : {},
     env_keys: (cfg?.env_keys as string[]) ?? [],
-    credential_id: (llm?.id as string) ?? null,
-    ...(credentialSelection ? { credential_selection: credentialSelection } : {}),
-    credential_name: (llm?.name as string) ?? null,
-    credential_provider: (llm?.provider as string) ?? null,
+    credential_id: llm?.id ?? null,
+    ...(llm?.selection ? { credential_selection: llm.selection } : {}),
+    credential_name: llm?.name ?? null,
+    credential_provider: llm?.provider ?? null,
     ...(llm ? { gateway_provider_binding: freezeGatewayProviderBinding({
       id: llm.id, provider: llm.provider, agent_cli: llm.agent_cli,
       settings_config_json: llm.settings_config_json, public_metadata_json: llm.public_metadata_json,
@@ -795,7 +763,7 @@ export async function resolveAgentSnapshotForJob(
   db: RoleRuntimeSnapshotTransaction = DEFAULT_SNAPSHOT_DB,
   projectId: string,
   jobType: string,
-  options?: { existingCredentialId?: string | null; existingJobId?: string | null; runtimeImageKey?: string | null; agentCli?: string | null; provider?: string | null; modelRef?: string | null; modelRequirements?: Record<string, unknown> | null; runtimeProfile?: import("@deepsonar/shared-types").RuntimeProfileOverridePayload | null; taskPromptOverride?: string | null; roleDefinition?: import("@deepsonar/shared-types").HubRoleDefinitionPayload | null; baseRoleName?: string | null; cliCapabilityIds?: readonly string[] | null; piExtensionIds?: readonly string[] | null },
+  options?: Parameters<RoleRuntimeSnapshotApplication["resolveAgentSnapshotForJob"]>[3],
 ): Promise<RoleRuntimeSnapshotResult> {
   try {
     return await resolveAgentSnapshotForJobUnchecked(db, projectId, jobType, options);

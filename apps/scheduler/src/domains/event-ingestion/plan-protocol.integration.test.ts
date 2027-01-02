@@ -41,7 +41,7 @@ test("ingestion retains the exact current route/result, refuses worker ownership
     const { sql, core } = h;
     const { createEventIngestionApplication } = await import("./application.js");
     const { createEventIngestionSideEffectApplication } = await import("./side-effects.js");
-    const { isPreflightedPlanFresh } = await import("./plan-preflight.js");
+    const { planPreflightStatus } = await import("./plan-preflight.js");
     const { recordJobSharedAssets, recordSnapshotSharedAssets } = await import("../shared-assets/index.js");
     const { ControlInputError } = await import("../../control-input.js");
     let prepares = 0;
@@ -72,10 +72,10 @@ test("ingestion retains the exact current route/result, refuses worker ownership
         assert.ok(plan, "必须先成功预检，不能靠跳过预检命中重算路径");
         // 写事务已打开；用池内另一条连接提交变更，再让真实准入路径消费预检结果。
         await change?.();
-        type Current = Parameters<typeof isPreflightedPlanFresh>[2];
+        type Current = Parameters<typeof planPreflightStatus>[2];
         const [canvas] = await tx<Current["canvas"][]>`SELECT target_json, change_revision, status FROM canvases WHERE id=${fx.canvas}`;
         const [owner] = await tx<Current["owner"][]>`SELECT status, agent_snapshot_json FROM jobs WHERE id=${fx.hub}`;
-        assert.equal(await isPreflightedPlanFresh(tx, plan, { ...plan, canvas, owner }), !change);
+        assert.equal(await planPreflightStatus(tx, plan, { ...plan, canvas, owner }), change ? "stale" : "fresh");
         checked = true;
         await effects.applySideEffects(tx, job, envelope.type, envelope.payload, { ...ingest, eventId: envelope.event_id });
         if (!change) {

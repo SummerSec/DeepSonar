@@ -141,7 +141,7 @@ export function resolveEffectiveAgentCliForCredential(input: {
   return compatible[0] ?? null;
 }
 
-function hasNativeDialectForCli(agentCli: CurrentAgentCli, settingsConfig: unknown): boolean {
+export function hasNativeDialectForCli(agentCli: CurrentAgentCli, settingsConfig: unknown): boolean {
   const settings = asRecord(settingsConfig);
   if (Object.keys(settings).length === 0) return false;
   if (agentCli === "pi") {

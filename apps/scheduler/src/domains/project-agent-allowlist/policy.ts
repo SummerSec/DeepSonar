@@ -5,7 +5,8 @@ import {
   type ModelDescriptor,
 } from "@deepsonar/shared-types";
 import { PROVIDER_CATALOG, compatibleAgentClisForCredential, credentialConcurrencyPolicy } from "../../credentials.js";
-import { resolvePersistedModelDescriptorCatalog } from "../provider-adapter/index.js";
+import { resolveCredentialSelectableModels, resolvePersistedModelDescriptorCatalog } from "../provider-adapter/index.js";
+import { catalogHealth, modelCoolingDown } from "../provider-adapter/model-catalog-health.js";
 
 export interface ProjectAgentAllowlist {
   /** Whether either optional allowlist has been explicitly configured. */
@@ -275,6 +276,7 @@ export function toHubProviderCatalogEntry(
     status: string;
     agent_cli?: string | null;
     public_metadata_json?: unknown;
+    settings_config_json?: unknown;
     model_catalog_json?: unknown;
     model_catalog_fetched_at?: unknown;
     health_status?: string | null;
@@ -290,15 +292,25 @@ export function toHubProviderCatalogEntry(
   if (compatible.length === 0) return null;
   if (row.status !== "active") return null;
   const policy = credentialConcurrencyPolicy(row.public_metadata_json);
-  const models = resolvePersistedModelDescriptorCatalog({
+  const declared = new Set(resolveCredentialSelectableModels({
+    provider: row.provider, agentCli: row.agent_cli, publicMetadata: row.public_metadata_json, settingsConfig: row.settings_config_json,
+  }));
+  const restricted = asRecord(row.public_metadata_json).model_selection_mode === "allowlist";
+  const descriptorSource = {
     provider: row.provider,
-    catalogJson: row.model_catalog_json,
-    catalogRevision: typeof row.model_catalog_fetched_at === "string"
-      ? row.model_catalog_fetched_at
-      : `credential:${row.id}`,
+    catalogRevision: typeof row.model_catalog_fetched_at === "string" ? row.model_catalog_fetched_at : `credential:${row.id}`,
     compatibleAgentClis: compatible,
-    healthStatus: row.health_status === "ok" ? "verified" : row.health_status === "error" ? "probe_failed" : undefined,
-  });
+  };
+  const discovered = resolvePersistedModelDescriptorCatalog({ ...descriptorSource, catalogJson: row.model_catalog_json });
+  if (row.health_status === "ok") {
+    const present = new Set(discovered.map(model => model.model_id));
+    const missing = [...declared].filter(id => !present.has(id));
+    discovered.push(...resolvePersistedModelDescriptorCatalog({ ...descriptorSource, catalogJson: missing }));
+  }
+  const models = discovered.filter(model => (!restricted || declared.has(model.model_id)) && !modelCoolingDown(row.id, model.model_id));
+  for (const model of models) {
+    model.health_status = catalogHealth(row.health_status, row.model_catalog_fetched_at, declared.has(model.model_id));
+  }
   const revision = typeof row.model_catalog_fetched_at === "string"
     ? row.model_catalog_fetched_at
     : models[0]?.catalog_revision ?? null;
