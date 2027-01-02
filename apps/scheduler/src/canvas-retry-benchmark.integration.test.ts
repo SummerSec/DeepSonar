@@ -7,7 +7,7 @@ import { runCanvasRetryDeleteBenchmark } from "./canvas-retry-benchmark.js";
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
 test(
-  "#2105 B: large-canvas retry DELETE EXPLAIN (ANALYZE, BUFFERS) uses FK indexes and avoids full Seq Scan",
+  "#2105 B: large-canvas retry DELETE EXPLAIN (ANALYZE, BUFFERS) uses FK indexes, reports Triggers, and measures real lock wait",
   { skip: !testDatabaseUrl ? "TEST_DATABASE_URL is not set" : false },
   async () => {
     const adminUrl = new URL(testDatabaseUrl!);
@@ -26,17 +26,25 @@ test(
       endSql = () => sql.end({ timeout: 5 });
       await migrate();
 
-      const result = await runCanvasRetryDeleteBenchmark(sql, { unrelatedRowsPerTable: 10_000 });
+      const result = await runCanvasRetryDeleteBenchmark(sql, { unrelatedRowsPerTable: 10_000, lockHoldMs: 80 });
+      console.log("[canvas-retry-benchmark]", JSON.stringify(result));
       assert.equal(result.unrelated_rows_per_table, 10_000);
-      assert.equal(result.indexed.uses_index, true, "indexed DELETE must use an index scan");
-      assert.equal(result.indexed.has_seq_scan, false, "indexed DELETE must not fall back to Seq Scan");
+      assert.ok(result.indexed.index_names.includes("canvas_edges_from_node_idx"),
+        `expected canvas_edges_from_node_idx in ${JSON.stringify(result.indexed.index_names)}`);
+      assert.equal(result.indexed.has_seq_scan, false, "indexed FK check must not fall back to Seq Scan");
       assert.equal(result.unindexed.has_seq_scan, true, "unindexed baseline must confirm Seq Scan");
+      assert.ok(result.indexed.trigger_count > 0, "DELETE FROM canvas_nodes must record FK Triggers in EXPLAIN output");
       assert.ok(
         result.indexed.shared_hit_blocks + result.indexed.shared_read_blocks
           < result.unindexed.shared_hit_blocks + result.unindexed.shared_read_blocks,
-        "indexed DELETE must touch strictly fewer buffer blocks than unindexed DELETE",
+        "indexed path must touch strictly fewer buffer blocks than unindexed path",
       );
-      assert.ok(Number.isFinite(result.indexed.lock_wait_ms) && result.indexed.lock_wait_ms >= 0);
+      assert.ok(
+        result.lock_wait_contended_ms > result.lock_wait_unlocked_ms,
+        `expected real 2-connection lock wait (${result.lock_wait_contended_ms}ms) > unlocked (${result.lock_wait_unlocked_ms}ms)`,
+      );
+      const [leftover] = await sql`SELECT count(*)::int AS n FROM projects WHERE name IN ('bench-canvas-retry', 'bench-lock-project')`;
+      assert.equal(leftover.n, 0, "benchmark must leave zero orphan rows behind");
     } finally {
       if (endSql) await endSql().catch(() => undefined);
       await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => undefined);
