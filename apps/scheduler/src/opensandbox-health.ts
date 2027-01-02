@@ -1,7 +1,10 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { config } from "./config.js";
 import { workerIsDispatchable } from "./domains/worker-nodes/model.js";
 import { listWorkerNodes, workerStaleAfterMs } from "./domains/worker-nodes/registry.js";
+import { inc, setGauge } from "./metrics.js";
+import { setManagementRetryWake } from "./schedule-wake.js";
 
 export type OpenSandboxServerLevel = "ok" | "error" | "unconfigured" | "skipped";
 
@@ -43,7 +46,30 @@ export function openSandboxAllowsDispatch(status: OpenSandboxServerStatus = curr
   return status.level === "ok" || status.level === "skipped";
 }
 
+let pauseReason: string | null = null;
+
+export function resetOpenSandboxClaimGate(): void {
+  setManagementRetryWake(null);
+  pauseReason = null;
+  setGauge("deepsonar_opensandbox_management_claims_paused", 0);
+}
+
+// 只有领取入口能改变暂停状态。每次未通过都续一次唤醒，避免依赖新任务的通知。
+export function recordOpenSandboxClaimGate(reason: string | null, checkedAt: string | null): void {
+  const previous = pauseReason;
+  pauseReason = reason;
+  setManagementRetryWake(reason === null ? null : CACHE_MS);
+  if ((previous === null) === (reason === null)) return;
+  const state = reason === null ? "resumed" : "paused";
+  setGauge("deepsonar_opensandbox_management_claims_paused", reason === null ? 0 : 1);
+  inc("deepsonar_opensandbox_management_claim_transitions_total", { state });
+  const event = JSON.stringify({ ops_event: `opensandbox.management.claims_${state}`, checkedAt, reason: reason ?? previous });
+  if (reason === null) console.info(event);
+  else console.error(event);
+}
+
 export function resetOpenSandboxServerStatusForTests(): void {
+  resetOpenSandboxClaimGate();
   current = { level: "skipped", domain: "", checkedAt: null, error: null };
   checkedAtMs = 0;
   refreshRunning = null;
@@ -111,27 +137,26 @@ async function defaultProbe(signal: AbortSignal): Promise<void> {
 export type OpenSandboxHealthRefreshOptions = {
   /** Delays between retries after a failed probe; empty = single attempt. */
   retryDelaysMs?: readonly number[];
-  sleep?: (ms: number) => Promise<void>;
 };
-
-async function sleepMs(ms: number): Promise<void> {
-  await new Promise<void>((resolve) => setTimeout(resolve, ms));
-}
 
 async function probeWithBoundedRetries(
   probe: typeof defaultProbe,
   options: OpenSandboxHealthRefreshOptions = {},
 ): Promise<void> {
   const delays = options.retryDelaysMs ?? DEFAULT_PROBE_RETRY_DELAYS_MS;
-  const sleep = options.sleep ?? sleepMs;
   const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
   for (let attempt = 0; ; attempt++) {
     try {
       await probe(signal);
       return;
     } catch (error) {
-      if (signal.aborted || attempt >= delays.length) throw error;
-      await sleep(delays[attempt]!);
+      const reason = sanitizeOpenSandboxHealthError(error);
+      const retryable = reason === "OPENSANDBOX_MANAGEMENT_UNAVAILABLE" || reason.startsWith("OPENSANDBOX_MANAGEMENT_HTTP_5");
+      const wait = delays[attempt];
+      if (!retryable || signal.aborted || wait === undefined) throw error;
+      // 退避耗尽预算时保留上一次实际结果，不向已取消的信号再发请求。
+      await delay(wait, undefined, { signal }).catch(() => { throw error; });
+      if (signal.aborted) throw error;
     }
   }
 }

@@ -43,7 +43,7 @@ import { reserveInitialSharedAssetDeliveries, settleInitialSharedAssetDeliveries
 import { materializeReservedInitialAssets, planAttemptSharedAssetsPreparation, settleFailedInitialSharedAssetsPreparation } from "./shared-asset-request-control.js";
 import { prepareWorkspaceSnapshotMountsForJob } from "./domains/workspace-snapshots/index.js";
 import { executeReal, preparePlatformCapability, type PreparedPlatformCapability } from "./executor-real.js";
-import { inc, observe, setGauge } from "./metrics.js";
+import { inc, observe } from "./metrics.js";
 import { runner, sharedAssetsVolumeManager, workspaceSnapshotVolumeManager } from "./runtime.js";
 import {
   acquireSharedAssetPreparation, cleanupSharedAssetsForJob, recordDockerVolumeAllocation, SharedAssetLifecycleConflictError,
@@ -200,7 +200,7 @@ import { canvasScheduleBlocksDispatch } from "./task-schedule.js";
 import { canvasExecutionIsPaused } from "./task-execution-control.js";
 import { readPlatformClaimsControl } from "./domains/platform-claims/store.js";
 import { hostDiskAllowsDispatch, refreshHostDiskPressure } from "./host-disk.js";
-import { openSandboxAllowsDispatch, refreshOpenSandboxServerStatus } from "./opensandbox-health.js";
+import { openSandboxAllowsDispatch, recordOpenSandboxClaimGate, refreshOpenSandboxServerStatus, resetOpenSandboxClaimGate } from "./opensandbox-health.js";
 import {
   OPENSANDBOX_CREATE_CIRCUIT_OPEN,
   openSandboxCreateCircuitAllowsClaim,
@@ -333,20 +333,6 @@ export async function drainInFlight(timeoutMs = 15_000): Promise<void> {
 }
 
 let platformClaimsPauseLogged: string | null = null;
-let openSandboxPauseReason: string | null = null;
-
-// 仅记录管理面门禁的变化。持续失败时保留最新原因，恢复后仍须检查其他门禁。
-function recordOpenSandboxClaimGate(reason: string | null, checkedAt: string | null): void {
-  const previous = openSandboxPauseReason;
-  openSandboxPauseReason = reason;
-  if ((previous === null) === (reason === null)) return;
-  const state = reason === null ? "resumed" : "paused";
-  setGauge("deepsonar_opensandbox_management_claims_paused", reason === null ? 0 : 1);
-  inc("deepsonar_opensandbox_management_claim_transitions_total", { state });
-  const event = JSON.stringify({ ops_event: `opensandbox.management.claims_${state}`, checkedAt, reason: reason ?? previous });
-  if (reason === null) console.info(event);
-  else console.error(event);
-}
 
 /** Log the platform claim pause once per reason instead of on every dispatch wake-up. */
 function logPlatformClaimsPaused(reason: string | null): void {
@@ -374,6 +360,7 @@ function scheduleCreateCircuitCooldownWake(): void {
 }
 
 export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateCircuitProbe | null })[]> {
+  const generation = dispatcherGeneration;
   let createProbe: CreateCircuitProbe | null = null; // claim-time half-open probe identity
   let uploadTrialAttemptId: string | undefined;
   if (managesHostDockerRuntime()) {
@@ -391,6 +378,8 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
   }
   if (config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
     const server = await refreshOpenSandboxServerStatus();
+    // 停机前发出的探测不能在新一轮启动后重新挂定时器或放行领取。
+    if (generation !== dispatcherGeneration) return [];
     if (!openSandboxAllowsDispatch(server)) {
       recordOpenSandboxClaimGate(server.error ?? server.level, server.checkedAt);
       return [];
@@ -1950,6 +1939,7 @@ export function kickDispatcher() {
 export function startDispatcher() {
   dispatcherStopped = false;
   dispatcherGeneration++;
+  resetOpenSandboxClaimGate();
   let stopped = false;
   // Wire schedule wake before any kick so future start_at can re-arm safely.
   bindScheduleWake(() => { if (!stopped) kickDispatcher(); });
@@ -1969,6 +1959,7 @@ export function startDispatcher() {
     dispatcherGeneration++;
     kickAgain = false;
     unbindScheduleWake();
+    resetOpenSandboxClaimGate();
     if (timer) clearInterval(timer);
     stopWorkerHealthLoop();
     void stopListening();
