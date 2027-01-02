@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { NoopRunner, type ProvisionInput, type RuntimeHost, type SandboxLimits, type SandboxRunner } from "@deepsonar/runtime-sandbox";
+import { NoopRunner, OpenSandboxRunner, type ProvisionInput, type RuntimeHost, type SandboxLimits, type SandboxRunner } from "@deepsonar/runtime-sandbox";
 import type { DeterministicPocSpec } from "@deepsonar/shared-types";
 import postgres from "postgres";
 
@@ -475,6 +475,42 @@ if (!testDatabaseUrl) {
       const attempts = await sql`SELECT id, attempt_no FROM job_attempts WHERE job_id = ${verifyJobId}`;
       assert.deepEqual(attempts.map(a => a.attempt_no), [1]);
       assert.deepEqual(regular.mock.calls.map(call => call.arguments[0].attemptId), [attempts[0].id]);
+    });
+
+    await suite.test("#2069 托管建箱权限拒绝在清理前记录一次脱敏诊断，不执行命令", async t => {
+      const { verifyJobId, projectId } = await enqueueVerify(t);
+      const { readProvisionFailureEvidence } = await import("./provision-failure-evidence.js");
+      const audit = async () => readProvisionFailureEvidence(sql, verifyJobId, projectId,
+        [...await sql`SELECT id,state_json FROM job_attempts WHERE job_id=${verifyJobId}`]);
+      const calls: string[] = [];
+      const refused = new OpenSandboxRunner({
+        async create() {
+          return {
+            id: "synthetic-rejected",
+            async inspectSecurity() { throw new Error("private-inspect-data"); },
+            async run() { assert.fail("不得运行来宾命令"); },
+            async runAsync() { assert.fail("不得打开终端"); },
+            async readFile() { assert.fail(); },
+            async writeFile() { assert.fail(); },
+            async getState() { return "Running"; },
+            async kill() { calls.push(`kill:${(await audit()).length}`); },
+            async close() { calls.push("close"); },
+          };
+        },
+        async list() { assert.fail("不得按标签清理"); },
+        async connect() { assert.fail(); },
+      });
+      registerProductionDeterministicVerifyExecutor({ agentMode: "real", runner: refused });
+      const regular = t.mock.method(runner, "provision");
+      const job = await dispatch(verifyJobId);
+      assert.equal(job.sandbox_id, null);
+      assert.equal(regular.mock.callCount(), 0);
+      assert.deepEqual(calls, ["kill:1", "close"]);
+      const evidence = await audit();
+      assert.equal(evidence.length, 1);
+      assert.equal(evidence[0]?.stage, "runtime_contract");
+      assert.equal(evidence[0]?.session_observed, true);
+      assert.doesNotMatch(JSON.stringify(evidence), /private-inspect-data/);
     });
 
     for (const reason of ["取消请求", "效果归属丢失"] as const) {

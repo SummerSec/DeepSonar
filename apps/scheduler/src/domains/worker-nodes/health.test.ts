@@ -44,6 +44,30 @@ function fakeClient(overrides: {
   return { client: client as never, created, destroyed };
 }
 
+test("#2069 权限探测超时不改变派发状态，越权才判不健康，无效句柄只关闭", async () => {
+  for (const mode of ["timeout", "unavailable", "violation", "invalid"] as const) {
+    const calls: string[] = [];
+    const fake = fakeClient({ create: async () => ({
+      id: mode === "invalid" ? "bad/id" : "probe",
+      async inspectSecurity() {
+        if (mode === "timeout") await new Promise(resolve => setTimeout(resolve, 150));
+        if (mode === "unavailable") throw new Error("inspect unavailable private-data");
+        const receipt = await inspectDockerSecurity.call({ id: "probe" });
+        receipt.HostConfig.Privileged = true;
+        return receipt;
+      },
+      runAsync: async () => { calls.push("run"); return ptyHandle("process_exit"); },
+      kill: async () => { calls.push("kill"); }, close: async () => { calls.push("close"); },
+    }) });
+    const result = await probeWorkerHealth(worker.id, 100, { ...baseDeps, createClient: () => fake.client });
+    assert.equal(result.healthy, false);
+    assert.equal(result.verifiable, mode === "violation");
+    assert.equal(Boolean(result.outcomeUnknown), mode === "invalid");
+    assert.deepEqual(calls, mode === "invalid" ? ["close"] : ["kill", "close"]);
+    assert.doesNotMatch(result.reason, /private-data/);
+  }
+});
+
 test("#2069 PTY 探针缺证时回收本次句柄，不执行命令或恢复节点", async () => {
   const actions: string[] = [];
   const fake = fakeClient({ create: async () => ({
@@ -506,6 +530,7 @@ test("#1339 建完之后发现多个探针沙箱：有更早请求迟到，跳�
       return calls === 1 ? [] : [{ resourceId: "a" }, { resourceId: "b" }];
     },
     create: async () => ({
+      id: "probe",
       runAsync: async () => { ranPty += 1; return ptyHandle("process_exit"); },
       kill: async () => { killed += 1; },
       close: async () => undefined,
@@ -530,6 +555,7 @@ test("#1339 建完后的复查失败按结果未知处理，跳过 PTY 不当成
       throw new Error("list unavailable after create");
     },
     create: async () => ({
+      id: "probe",
       runAsync: async () => { ranPty += 1; return ptyHandle("process_exit"); },
       kill: async () => { killed += 1; },
       close: async () => undefined,

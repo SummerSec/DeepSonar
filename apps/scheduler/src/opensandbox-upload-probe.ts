@@ -11,6 +11,7 @@ import {
   OPENSANDBOX_JOB_META,
   createSdkOpenSandboxClient,
   openSandboxSecurityViolation,
+  validSandboxId,
   readOpenSandboxPin,
   type OpenSandboxClient,
   type OpenSandboxConnection,
@@ -68,6 +69,7 @@ export async function defaultOpenSandboxUploadProbe(
   const attemptId = randomUUID();
   async function cleanup(session: OpenSandboxSession): Promise<void> {
     try {
+      if (!validSandboxId(session.id)) return;
       await session.kill();
     } catch (error) {
       warnSwallowedError("opensandbox-upload-probe", "kill", error);
@@ -110,7 +112,10 @@ export async function defaultOpenSandboxUploadProbe(
       try {
         if (!controller.signal.aborted) {
           const reason = await openSandboxSecurityViolation(session, securityBackend, controller.signal);
-          if (reason) throw new Error(`OPENSANDBOX_SECURITY_REJECTED: ${securityBackend} ${reason}`);
+          if (reason) {
+            const cleanup = validSandboxId(session.id) ? "" : "; cleanup_failed";
+            throw new Error(`OPENSANDBOX_SECURITY_REJECTED: ${securityBackend} ${reason}${cleanup}`);
+          }
           if (!controller.signal.aborted) await Promise.race([session.writeFile("/tmp/deepsonar-upload-probe.bin", PROBE_PAYLOAD), timeout]);
         }
       } finally {

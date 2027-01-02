@@ -25,6 +25,16 @@ function probeSession(calls: string[]): OpenSandboxSession {
   };
 }
 
+test("#2069 上传探针无效句柄既不写入也不销毁或登记补偿", async () => {
+  const calls: string[] = [];
+  const session = probeSession(calls);
+  session.id = "bad/id";
+  await assert.rejects(defaultOpenSandboxUploadProbe(() => ({
+    create: async () => session, destroy: async () => { calls.push("destroy"); },
+  })), /OPENSANDBOX_SECURITY_REJECTED.*cleanup_failed/);
+  assert.deepEqual(calls, ["close"]);
+});
+
 test("#2069 上传探针未获权限回执时不写文件并回收本次句柄", async () => {
   const calls: string[] = [];
   const session = probeSession(calls);
