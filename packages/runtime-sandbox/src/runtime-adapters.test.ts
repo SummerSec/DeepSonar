@@ -1383,7 +1383,8 @@ test("#2198 仅精简与本轮原消息完全一致的 Pi 尾帧，任意分块�
 test("#2198 冒充尾帧、消息不匹配、非法帧或重复尾帧不能绕过上限", () => {
   for (const line of [
     piEnd.replace("agent_end", "message_end"), piEnd.replace("id-0", "id-9"), piEnd.replace("false", "null"),
-    piEnd.replace("[", "[null,"), piEnd.slice(0, -1), `${piEnd.slice(0, -1)},\"type\":\"response\"}`,
+    JSON.stringify({ type: "agent_end", messages: [null, ...piHistory], willRetry: false }),
+    piEnd.slice(0, -1), `${piEnd.slice(0, -1)},\"type\":\"response\"}`,
     `${piEnd.slice(0, -1)},\"error\":true}`, `${piEnd} {}`, JSON.stringify({ type: "response", nested: JSON.parse(piEnd) }),
   ]) {
     const f = historyFramer();
