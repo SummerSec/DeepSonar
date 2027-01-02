@@ -9,14 +9,14 @@ import {
 export function dockerSecurity(id: string) {
   return {
     Name: `/sandbox-${id}`, State: { Running: true }, AppArmorProfile: "docker-default",
-    HostConfig: { Privileged: false, CapDrop: ["ALL"], CapAdd: null, SecurityOpt: ["no-new-privileges"] },
+    HostConfig: { Privileged: false, NetworkMode: "none", PidMode: "", IpcMode: "private", CapDrop: ["ALL"], CapAdd: null, SecurityOpt: ["no-new-privileges"] },
   };
 }
 
 export function kubernetesSecurity(id: string, overrides: object = {}) {
   return { items: [{
     metadata: { labels: { "opensandbox.io/id": id } },
-    spec: { containers: [
+    spec: { runtimeClassName: "kata-qemu", containers: [
       { name: "egress" },
       { name: "sandbox", securityContext: {
         allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"], add: ["SYS_ADMIN"] },

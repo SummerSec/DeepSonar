@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ProvisionInput } from "./index.js";
+import { hostSecurityBackend } from "./opensandbox-security.js";
 import {
   admitOpenSandboxSession,
   mapOpenSandboxCreateInput,
@@ -51,6 +52,7 @@ export interface WarmPoolOrphanCleanupResult {
 }
 
 export interface CleanSandboxPoolOptions {
+  kubernetesResources?: boolean;
   /** 每个桶保留的最大空闲洁净容器数（0 表示禁用，范围 0..8）。 */
   maxSizePerBucket: number;
   /** 全部桶合计保留的最大空闲容器数（默认 maxSizePerBucket * 2，防止多镜像内存膨胀）。 */
@@ -293,6 +295,7 @@ export function resolveCleanPoolBucket(input: ProvisionInput): PoolBucketSpec | 
  * - 每次取出后立即移出池并移交单次 Job，绝不回收复用，用完即销毁。
  */
 export class CleanSandboxPool {
+  private readonly kubernetes: boolean;
   private readonly maxSizePerBucket: number;
   private readonly maxTotalSize: number;
   private readonly idleTtlMs: number;
@@ -313,6 +316,7 @@ export class CleanSandboxPool {
     private readonly client: OpenSandboxClient,
     options: CleanSandboxPoolOptions,
   ) {
+    this.kubernetes = options.kubernetesResources ?? false;
     const requestedPerBucket = Math.max(0, Math.min(MAX_WARM_POOL_SIZE_PER_BUCKET, Math.trunc(options.maxSizePerBucket)));
     const resolvedTotal = options.maxTotalSize !== undefined
       ? Math.max(0, Math.trunc(options.maxTotalSize))
@@ -380,6 +384,8 @@ export class CleanSandboxPool {
    * 取出后该容器 ID 留在 handingOffIds 直至调用方执行 completeHandoff(session.id)。
    */
   async acquire(input: ProvisionInput, options?: { refillOnMiss?: boolean }): Promise<OpenSandboxSession | undefined> {
+    const backend = hostSecurityBackend(this.kubernetes, input.kubernetesResources);
+    input = { ...input, kubernetesResources: this.kubernetes };
     if (this.closed || this.maxSizePerBucket <= 0 || input.signal?.aborted) {
       this.onEvent?.("bypass");
       return undefined;
@@ -398,16 +404,21 @@ export class CleanSandboxPool {
       queue.shift();
       if (queue.length === 0) this.buckets.delete(spec.bucketKey);
 
-      const eligible = !input.signal?.aborted && !this.closed && head.expiresAt > this.now();
+      const eligible = !input.signal?.aborted && !this.closed && head.expiresAt > this.now()
+        && await this.canReuseRunningSession(head.session, input);
       if (eligible) {
         try {
-          await admitOpenSandboxSession(this.client, head.session, input);
+          await admitOpenSandboxSession(this.client, head.session, input, backend, {
+            onReject: input.onExternalCreateStart, onCleanupFailure: this.onCleanupFailure,
+          });
         } catch (error) {
           this.completeHandoff(head.session.id);
           throw error;
         }
       }
-      const reusable = eligible && await this.probeHealthy(head.session, input);
+      const reusable = eligible && !input.signal?.aborted && !this.closed
+        && await head.session.run("true", { timeoutMs: LIVENESS_PROBE_TIMEOUT_MS })
+          .then(probe => probe.exitCode === 0, () => false);
       if (!reusable || input.signal?.aborted || this.closed) {
         this.onEvent?.("evict");
         // 领取时已将该槽计作可用，冷创建前必须等销毁及租约释放结束。
@@ -428,8 +439,9 @@ export class CleanSandboxPool {
 
   /** 主动预热指定规格的一个或多个洁净容器（用于测试或启动预热）。 */
   async warm(input: ProvisionInput, count = 1): Promise<number> {
+    hostSecurityBackend(this.kubernetes, input.kubernetesResources);
     if (this.closed || this.maxSizePerBucket <= 0) return 0;
-    const spec = resolveCleanPoolBucket(input);
+    const spec = resolveCleanPoolBucket({ ...input, kubernetesResources: this.kubernetes });
     if (!spec) return 0;
     const desired = Math.max(0, Math.min(this.maxSizePerBucket, Math.trunc(count)));
     const created: Promise<void>[] = [];
@@ -655,7 +667,9 @@ export class CleanSandboxPool {
           return;
         }
         const created = await this.client.create(createInput);
-        await admitOpenSandboxSession(this.client, created, spec.createTemplate);
+        await admitOpenSandboxSession(this.client, created, spec.createTemplate, hostSecurityBackend(this.kubernetes), {
+          onCleanupFailure: this.onCleanupFailure,
+        });
         session = created;
         const currentBucket = this.buckets.get(spec.bucketKey) ?? [];
         if (
@@ -693,13 +707,10 @@ export class CleanSandboxPool {
     return task;
   }
 
-  private async probeHealthy(session: OpenSandboxSession, input: ProvisionInput): Promise<boolean> {
+  private async canReuseRunningSession(session: OpenSandboxSession, input: ProvisionInput): Promise<boolean> {
     try {
       if (this.client.canReuse && !await this.client.canReuse(session, mapOpenSandboxCreateInput(input))) return false;
-      const state = await session.getState();
-      if (!/^running$/i.test(state)) return false;
-      const probe = await session.run("true", { timeoutMs: LIVENESS_PROBE_TIMEOUT_MS });
-      return probe.exitCode === 0;
+      return /^running$/i.test(await session.getState());
     } catch {
       return false;
     }

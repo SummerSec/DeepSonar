@@ -316,9 +316,9 @@ function wrapSandbox(sandbox: Sandbox, connection: OpenSandboxConnection): OpenS
 
   return {
     id: sandbox.id,
-    async inspectSecurity(backend) {
+    async inspectSecurity(backend, signal) {
       if (connection.securityBackend !== backend) return undefined;
-      return readOpenSandboxSecurity(sandbox.id, backend);
+      return readOpenSandboxSecurity(sandbox.id, backend, signal);
     },
     async run(command, options) {
       let cmd = command;

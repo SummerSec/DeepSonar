@@ -2,6 +2,6 @@
 export async function inspectDockerSecurity(this: { id: string }) {
   return {
     Name: `/sandbox-${this.id}`, State: { Running: true }, AppArmorProfile: "docker-default",
-    HostConfig: { Privileged: false, CapDrop: ["ALL"], CapAdd: [], SecurityOpt: ["no-new-privileges:true"] },
+    HostConfig: { Privileged: false, NetworkMode: "none", PidMode: "", IpcMode: "private", CapDrop: ["ALL", "CAP_NET_ADMIN"], CapAdd: [], SecurityOpt: ["no-new-privileges:true"] },
   };
 }

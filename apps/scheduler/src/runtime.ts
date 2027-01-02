@@ -80,6 +80,7 @@ async function createRealRunner(): Promise<SandboxRunner> {
   };
   const warmPool = config.runtime.openSandbox.warmPoolSize > 0 && maxTotalWarm > 0
     ? new CleanSandboxPool(client, {
+      kubernetesResources: config.runtime.openSandbox.kubernetes,
       maxSizePerBucket: Math.min(config.runtime.openSandbox.warmPoolSize, maxTotalWarm),
       maxTotalSize: maxTotalWarm,
       idleTtlMs: config.runtime.openSandbox.warmPoolIdleTtlSec * 1000,

@@ -68,7 +68,11 @@ function createFakePoolClient(options?: {
       });
       const session: OpenSandboxSession = {
         id,
-        inspectSecurity: async () => dockerSecurity(id),
+        async inspectSecurity() {
+          const receipt = dockerSecurity(id);
+          receipt.State.Running = options?.healthyOf?.(id) ?? true;
+          return receipt;
+        },
         async run(command) {
           if (command.includes("tool-manifest.json")) return { exitCode: 0, stdout: '{"contract":"deepsonar.runtime/v1"}', stderr: "" };
           if (command === "true") {
@@ -194,6 +198,40 @@ test("移交复核失败时等待销毁，取消后不冷创建且异常不泄�
     assert.deepEqual(errors, ["warm-sbx-1"]);
     assert.deepEqual(pool.listProtectedLeaseHandles().sandboxIds, []);
     assert.equal(fixture.created.length, 1);
+  } finally {
+    await pool.close();
+  }
+});
+
+test("#2069 先驱逐撤权槽位，再核验可复用槽位，越界不得执行探活或冷创建", async () => {
+  const fixture = createFakePoolClient();
+  const steps: string[] = [];
+  let handoff = false;
+  const client: OpenSandboxClient = {
+    ...fixture,
+    async create(input) {
+      const session = await fixture.create(input);
+      const { id } = session;
+      session.inspectSecurity = async () => {
+        const data = dockerSecurity(id);
+        if (!handoff) return data;
+        steps.push(`inspect:${id}`);
+        return { ...data, HostConfig: { ...data.HostConfig, CapAdd: ["NET_ADMIN"] } };
+      };
+      session.run = async () => { steps.push("guest"); throw new Error("不得执行"); };
+      return session;
+    },
+    async canReuse(session) { steps.push(`reuse:${session.id}`); return session.id !== "warm-sbx-1"; },
+  };
+  const pool = new CleanSandboxPool(client, { maxSizePerBucket: 2, maxTotalSize: 2 });
+  try {
+    assert.equal(await pool.warm(baseInput(), 2), 2);
+    handoff = true;
+    await assert.rejects(new OpenSandboxRunner(client, undefined, { warmPool: pool }).provision(baseInput()), /docker CapAdd/);
+    assert.deepEqual(steps, ["reuse:warm-sbx-1", "reuse:warm-sbx-2", "inspect:warm-sbx-2"]);
+    assert.deepEqual(fixture.destroyed, ["warm-sbx-1", "warm-sbx-2"]);
+    assert.equal(fixture.created.length, 2);
+    assert.deepEqual(pool.listProtectedLeaseHandles().sandboxIds, []);
   } finally {
     await pool.close();
   }

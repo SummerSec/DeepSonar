@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { readOpenSandboxSecurity } from "./opensandbox-security.js";
 import { OpenSandboxRunner } from "./opensandbox.js";
 import { dockerSecurity, fakeClient, fakeSession, kubernetesSecurity } from "./opensandbox-session.fixture.js";
 import { CleanSandboxPool } from "./sandbox-pool.js";
@@ -17,6 +21,23 @@ test("#2069 Docker 的请求不能切换到 Kubernetes 隔离例外", async () =
   assert.equal(client.created.length, 0);
 });
 
+test("#2069 直接操作预热池不能指定其他后端或申请错误的隔离扩展", async () => {
+  for (const kubernetesResources of [false, true]) {
+    const client = fakeClient();
+    const pool = new CleanSandboxPool(client, { maxSizePerBucket: 1, kubernetesResources });
+    const mismatch = { ...securityInput, kubernetesResources: !kubernetesResources };
+    try {
+      await assert.rejects(pool.warm(mismatch), /OPENSANDBOX_BACKEND_MISMATCH/);
+      await assert.rejects(pool.acquire(mismatch), /OPENSANDBOX_BACKEND_MISMATCH/);
+      assert.equal(client.created.length, 0);
+      assert.equal(await pool.warm(securityInput), 1);
+      assert.equal(client.created[0]?.extensions?.["bootstrap.execd.isolation"], kubernetesResources ? "enable" : undefined);
+    } finally {
+      await pool.close();
+    }
+  }
+});
+
 test("#2069 创建后先读受管主容器配置，再交付冷沙箱", async () => {
   for (const kubernetesResources of [false, true]) {
     const client = fakeClient();
@@ -32,6 +53,59 @@ test("#2069 创建后先读受管主容器配置，再交付冷沙箱", async ()
     assert.deepEqual(await runner.provision(securityInput), { sandboxId: session.id });
     assert.equal(inspections, 1);
   }
+});
+
+test("#2069 通过受控 CLI 读取并解析 Docker、Kubernetes 主容器的合并丢弃集合", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "sandbox-inspect-"));
+  const overrides = { PATH: dir, OPEN_SANDBOX_K8S_NAMESPACE: "fixture", OPEN_SANDBOX_KUBECONFIG: join(dir, "config"), TEST_RECEIPT: "" };
+  for (const [key, value] of Object.entries(overrides)) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    process.env[key] = value;
+  }
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const id = "sbx-1";
+  for (const backend of ["docker", "kubernetes"] as const) {
+    const binary = backend === "docker" ? "docker" : "kubectl";
+    const args = backend === "docker"
+      ? `assert.deepEqual(args.slice(0, 3), ["container", "inspect", "--format"]);
+         assert.match(args[3], /HostConfig/); assert.deepEqual(args.slice(4), ["sandbox-${id}"]);`
+      : `assert.deepEqual(args, ["get", "pods", "-n", "fixture", "-l", "opensandbox.io/id=${id}", "-o", "json"]);`;
+    await writeFile(join(dir, binary), `#!${process.execPath}\nconst assert = require("node:assert/strict");
+      const args = process.argv.slice(2); ${args}
+      process.stdout.write(process.env.TEST_RECEIPT);`, { mode: 0o700 });
+    for (const drop of [["ALL", "NET_ADMIN"], ["NET_ADMIN", "ALL"], ["ALL", "NET_ADMIN", "NET_RAW"],
+      ...(backend === "docker" ? [["ALL", "CAP_NET_ADMIN"], ["CAP_NET_RAW", "ALL", "CAP_NET_ADMIN"]] : [])]) {
+      const docker = dockerSecurity(id);
+      docker.HostConfig.CapDrop = drop;
+      docker.HostConfig.SecurityOpt = ["no-new-privileges=true"];
+      docker.AppArmorProfile = "";
+      const receipt = backend === "docker" ? docker : kubernetesSecurity(id, { capabilities: { drop } });
+      process.env.TEST_RECEIPT = JSON.stringify(receipt);
+      const client = fakeClient();
+      client.session.inspectSecurity = (chosen, signal) => readOpenSandboxSecurity(id, chosen, signal);
+      const runner = new OpenSandboxRunner(client, undefined, { kubernetesResources: backend === "kubernetes" });
+      assert.deepEqual(await runner.provision(securityInput), { sandboxId: id });
+    }
+    await assert.rejects(readOpenSandboxSecurity(id, backend, AbortSignal.abort()));
+    process.env.TEST_RECEIPT = "invalid-json";
+    await assert.rejects(readOpenSandboxSecurity(id, backend), SyntaxError);
+  }
+});
+
+test("#2069 取消信号随宿主核验传递，取消时不交付或执行来宾命令", async () => {
+  const client = fakeClient();
+  const abort = new AbortController();
+  let received: AbortSignal | undefined;
+  client.session.inspectSecurity = async (_backend, signal) => {
+    received = signal;
+    abort.abort();
+    throw new Error("private-data");
+  };
+  await assert.rejects(new OpenSandboxRunner(client).provision({ ...securityInput, signal: abort.signal }), /OPENSANDBOX_SECURITY_REJECTED/);
+  assert.equal(received, abort.signal);
+  assert.deepEqual(client.session.commands, []);
+  assert.equal(client.listed, 0);
 });
 
 test("#2069 允许更严的 Kubernetes 配置，不要求增加管理能力", async () => {
@@ -62,11 +136,19 @@ test("#2069 Docker 实际权限越界或缺证即拒绝，只销毁本次会话�
   const host = (override: object) => ({ ...good, HostConfig: { ...good.HostConfig, ...override } });
   for (const [field, receipt] of [
     ["CapDrop", host({ CapDrop: [] })], ["CapDrop", host({ CapDrop: ["CHOWN"] })],
+    ["CapDrop", host({ CapDrop: ["ALL", null] })], ["CapDrop", host({ CapDrop: ["ALL", ""] })],
+    ["CapDrop", host({ CapDrop: ["ALL", "bad name"] })], ["CapDrop", host({ CapDrop: ["NET_ADMIN", "NET_RAW"] })],
+    ["MaskedPaths", host({ MaskedPaths: [] })], ["ReadonlyPaths", host({ ReadonlyPaths: [] })],
+    ["NetworkMode", host({ NetworkMode: "host" })], ["PidMode", host({ PidMode: "host" })], ["IpcMode", host({ IpcMode: "host" })],
+    ["CapAdd", host({ CapDrop: ["ALL", "NET_ADMIN"], CapAdd: ["NET_ADMIN"] })],
     ["CapAdd", host({ CapAdd: ["CAP_SYS_ADMIN"] })], ["CapAdd", host({ CapAdd: ["NET_RAW"] })],
     ["CapAdd", host({ CapAdd: undefined })], ["Privileged", host({ Privileged: true })],
     ["SecurityOpt", host({ SecurityOpt: ["no-new-privileges", "seccomp=unconfined"] })],
     ["SecurityOpt", host({ SecurityOpt: ["no-new-privileges:true", "apparmor:unconfined"] })],
     ["SecurityOpt", host({ SecurityOpt: ["no-new-privileges=false"] })],
+    ["SecurityOpt", host({ SecurityOpt: ["no-new-privileges", "label=disable"] })],
+    ["SecurityOpt", host({ SecurityOpt: ["no-new-privileges", "label=type:spc_t"] })],
+    ["SecurityOpt", host({ SecurityOpt: ["label=type:container_t"] })],
     ["SecurityOpt", host({ SecurityOpt: ["no-new-privileges", "unknown=private-data"] })],
     ["SecurityOpt", host({ SecurityOpt: null })], ["AppArmorProfile", { ...good, AppArmorProfile: "unconfined" }],
     ["identity", { ...good, Name: "/sandbox-other" }], ["identity", { ...good, State: { Running: false } }],
@@ -90,6 +172,37 @@ test("#2069 Docker 实际权限越界或缺证即拒绝，只销毁本次会话�
   }
 });
 
+test("#2069 安全核验途中并发取消不按标签删除，属主确认销毁优先于断连", async () => {
+  const client = fakeClient();
+  let started!: () => void;
+  let finish!: () => void;
+  const probing = new Promise<void>(resolve => { started = resolve; });
+  const receipt = new Promise<void>(resolve => { finish = resolve; });
+  client.session.inspectSecurity = () => { started(); return receipt; };
+  const cleanup: string[] = [];
+  client.session.kill = async () => { throw new Error("gone"); };
+  client.session.close = async () => { throw new Error("closed"); };
+  client.destroy = async id => { cleanup.push(id); };
+  const runner = new OpenSandboxRunner(client);
+  const provision = runner.provision(securityInput);
+  await probing;
+  const cancelled = runner.cancelProvision(securityInput);
+  finish();
+  await assert.rejects(provision, { message: "OPENSANDBOX_SECURITY_REJECTED: docker inspect" });
+  await cancelled;
+  assert.deepEqual(cleanup, [client.session.id]);
+  assert.equal(client.listed, 0);
+});
+
+test("#2069 Podman 名称与默认受限 SELinux 类型不改变最小权限要求", async () => {
+  const client = fakeClient();
+  const data = dockerSecurity(client.session.id);
+  data.Name = data.Name.slice(1);
+  data.HostConfig.SecurityOpt.push("label=type:container_t");
+  client.session.inspectSecurity = async () => data;
+  assert.deepEqual(await new OpenSandboxRunner(client).provision(securityInput), { sandboxId: client.session.id });
+});
+
 test("#2069 无宿主回执且清理失败时保留拒绝原因，不泄露后端原文", async () => {
   const client = fakeClient();
   delete client.session.inspectSecurity;
@@ -109,6 +222,18 @@ test("#2069 Kubernetes 只接受唯一在运行的主容器和声明的隔离例
   assert.ok(pod);
   for (const receipt of [
     kubernetesSecurity("other"), { items: [pod, pod] }, { items: [{ ...pod, status: {} }] },
+    ...[{ privileged: true }, { capabilities: { add: ["SYS_ADMIN"] } }, { allowPrivilegeEscalation: true }]
+      .map(securityContext => ({ items: [{ ...pod, spec: { ...pod.spec, initContainers: [{ name: "init", securityContext }] } }] })),
+    { items: [{ ...pod, spec: { ...pod.spec, runtimeClassName: undefined } }] },
+    { items: [{ ...pod, spec: { ...pod.spec, runtimeClassName: "other" } }] },
+    kubernetesSecurity("sbx-1", { procMount: "Unmasked" }),
+    ...["hostNetwork", "hostPID", "hostIPC"].map(key => ({ items: [{ ...pod, spec: { ...pod.spec, [key]: true } }] })),
+    { items: [{ ...pod, spec: { ...pod.spec, ephemeralContainers: [{ name: "extra" }] } }] },
+    { items: [{ ...pod, metadata: { ...pod.metadata, annotations: {
+      "container.apparmor.security.beta.kubernetes.io/sandbox": "localhost/not-approved",
+    } } }] },
+    kubernetesSecurity("sbx-1", { capabilities: { drop: ["ALL", 0] } }),
+    kubernetesSecurity("sbx-1", { capabilities: { drop: ["NET_ADMIN"] } }),
     kubernetesSecurity("sbx-1", { capabilities: { drop: ["ALL"], add: ["SYS_ADMIN", "NET_ADMIN"] } }),
     kubernetesSecurity("sbx-1", { capabilities: {} }), kubernetesSecurity("sbx-1", { privileged: true }),
     kubernetesSecurity("sbx-1", { allowPrivilegeEscalation: true }),
@@ -122,6 +247,22 @@ test("#2069 Kubernetes 只接受唯一在运行的主容器和声明的隔离例
     await assert.rejects(runner.provision(securityInput), /OPENSANDBOX_SECURITY_REJECTED: kubernetes/);
     assert.equal(killed, 1);
     assert.deepEqual(client.session.commands, []);
+  }
+});
+
+test("#2069 补池拒绝且回收失败只记一次脱敏告警", async () => {
+  const client = fakeClient();
+  client.session.inspectSecurity = async () => undefined;
+  client.destroy = async () => { throw new Error("private-data"); };
+  const failures: string[] = [];
+  const pool = new CleanSandboxPool(client, {
+    maxSizePerBucket: 1, onCleanupFailure: (id, error) => failures.push(`${id}: ${String(error)}`),
+  });
+  try {
+    assert.equal(await pool.warm({ ...securityInput, network: "egress" }), 0);
+    assert.deepEqual(failures, ["sbx-1: Error: OPENSANDBOX_SECURITY_REJECTED: docker inspect; cleanup_failed"]);
+  } finally {
+    await pool.close();
   }
 });
 
