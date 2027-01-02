@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2027-01-01
+> 同步日期：2027-01-02
 
 管理接口的路由和字段见 [`openapi.ts`](../../apps/scheduler/src/openapi.ts)，Job Control API 的动态 OpenAPI 见 [`operations.ts`](../../apps/scheduler/src/domains/platform-api/operations.ts)。路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -419,6 +419,8 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 ## 项目知识与历史工作台接口
 
 ### 项目知识接口（#752 与项目批次）
+
+- **自动下架设置（#2086）**：`GET /projects/:id/settings`（`agents:read`）和 `PATCH /projects/:id/settings`（`agents:write`）返回项目显式覆盖的 `knowledge_retirement`，未配置时为 `null`。写入沿用项目范围校验和设置事务；省略保留，单字段或整个对象传 `null` 恢复继承。项目不得覆盖宽限期。字段与判定见[按版本评价与自动下架](../PROJECT_KNOWLEDGE.md#按版本评价与自动下架13212026-12-02)。
 
 - **知识文件包维护（#2120）**：全局、项目与任务的新建知识表单可切换到 Skill。可输入 SKILL.md、选择文本附件或导入目录，沿用共享文件包限制与既有人工写入接口。仅能基于当前生效版本修订，版本冲突保留本次草稿供对照。任务固定和当前内容按对应版本独立展示，不改变历史固定引用。
 - **Management 与 Control 职责**：Management API 的 `/projects/:id/knowledge` 提供按项目授权的目录、版本、work、评测、usage/feedback、receipt 查询、来源项目管理者的精确 Skill 授权与不可逆撤销（grant 校验版本已审批，不能以授权激活 candidate），以及人工点赞/踩/评语接口（`GET /projects/:id/knowledge/:itemId/human-reviews`、`PUT /projects/:id/knowledge/:itemId/human-review`、`DELETE /projects/:id/knowledge/:itemId/human-review`；写操作要求 `projects:write` 且非 `viewer`，每条目每操作者一票并写审计，与 `project_knowledge_usages` 及自动淘汰完全隔离）；`GET /knowledge` 提供按当前身份项目作用域与版本来源可见性在分页前过滤的跨项目知识目录；两类目录接口均支持分页前 `sort=helpful|updated|human_up|human_down|adoptions|hits|reads|inapplicable|failure|unrated` 与 `order=desc|asc`（默认 `sort=helpful`、`order=desc` 按 Agent 有用评价倒序，可选按更新时间、人工赞踩或当前可见生效版本的采纳/命中/读取/不适用/无用/未评价计数升降序，同分按 `updated_at DESC, id DESC` 兜底）及 `keywords_json` 标签检索。Job-scoped Control 提供搜索/读取、请求整理、提案、评测、审查与反馈；平台推导 project/Job/Attempt/stage，只读输入受冻结 manifest、audience 与当前权限约束。
