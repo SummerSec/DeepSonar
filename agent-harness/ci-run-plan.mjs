@@ -187,6 +187,137 @@ export function chromeFuzzArmRequirement({
   return { required: false, reason: "chrome_fuzz_inputs_unchanged" };
 }
 
+/**
+ * #2094: reviewed per-image Chrome runtime targets and their exclusive path patterns.
+ * Any shared, unknown, base, workflow, or unparseable path fails closed to all 4 targets.
+ */
+export const CHROME_RUNTIME_TARGETS = Object.freeze([
+  Object.freeze({
+    toolset: "chrome-audit",
+    dockerfile: "deploy/Dockerfile.agent-chrome-audit",
+    config: "agent-harness/chrome-audit-runtime.json",
+    patterns: Object.freeze([
+      "deploy/Dockerfile.agent-chrome-audit",
+      "deploy/chrome-audit-*",
+      "agent-harness/chrome-audit-runtime.json",
+      "agent-harness/chrome-audit-*.mjs",
+    ]),
+  }),
+  Object.freeze({
+    toolset: "chrome-test",
+    dockerfile: "deploy/Dockerfile.agent-chrome-test",
+    config: "agent-harness/chrome-test-runtime.json",
+    patterns: Object.freeze([
+      "deploy/Dockerfile.agent-chrome-test",
+      "deploy/chrome-headless.sh",
+      "deploy/chrome-test-*",
+      "agent-harness/chrome-test-runtime.json",
+      "agent-harness/chrome-test-*.mjs",
+    ]),
+  }),
+  Object.freeze({
+    toolset: "chrome-fuzz",
+    dockerfile: "deploy/Dockerfile.agent-chrome-fuzz",
+    config: "agent-harness/chrome-fuzz-runtime.json",
+    patterns: Object.freeze([
+      "deploy/Dockerfile.agent-chrome-fuzz",
+      "deploy/chrome-fuzz-*",
+      "agent-harness/chrome-fuzz-runtime.json",
+      "agent-harness/chrome-fuzz-*.mjs",
+    ]),
+  }),
+  Object.freeze({
+    toolset: "chrome-asan",
+    dockerfile: "deploy/Dockerfile.agent-chrome-asan",
+    config: "agent-harness/chrome-asan-runtime.json",
+    patterns: Object.freeze([
+      "deploy/Dockerfile.agent-chrome-asan",
+      "deploy/chrome-asan.sh",
+      "deploy/chrome-asan-*",
+      "agent-harness/chrome-asan-runtime.json",
+      "agent-harness/chrome-asan-*.mjs",
+    ]),
+  }),
+]);
+
+const allChromeMatrixEntries = () => CHROME_RUNTIME_TARGETS.map(({ toolset, dockerfile, config }) => ({
+  toolset, dockerfile, config,
+}));
+
+export function planChromeMatrix({
+  status,
+  mode,
+  tiered = false,
+  eventName,
+  records = [],
+  paths = [],
+} = {}) {
+  if (status !== PLAN_STATUSES.OK) {
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_plan_failed_fail_closed" };
+  }
+  if (eventName !== "pull_request") {
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_full_non_pull_request" };
+  }
+  if (mode === RUN_MODES.DOCS) {
+    return { include: [], reason: "chrome_matrix_docs_only" };
+  }
+  if (mode === RUN_MODES.DRAFT_FAST) {
+    return { include: [], reason: "chrome_matrix_draft_fast_path" };
+  }
+  if (!tiered) {
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_full_mode" };
+  }
+  if (mode !== RUN_MODES.READY_FULL) {
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_full_default" };
+  }
+  if (paths.length === 0) {
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_empty_diff_fail_closed" };
+  }
+  if (!Array.isArray(records) || records.length === 0) {
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_unsafe_file_mode" };
+  }
+  for (const record of records) {
+    const statusText = String(record?.status ?? "");
+    if ((statusText !== "A" && statusText !== "M")
+      || !Array.isArray(record?.paths)
+      || record.paths.length !== 1) {
+      return { include: allChromeMatrixEntries(), reason: "chrome_matrix_unsafe_change_status" };
+    }
+    const targetPath = record.paths[0];
+    const isRegularMode = (value) => (isDocsOnlyPath(targetPath)
+      ? value === "100644"
+      : (value === "100644" || value === "100755"));
+    const oldMode = record?.oldMode;
+    const newMode = record?.newMode;
+    const oldValid = statusText === "A" ? oldMode === "000000" : isRegularMode(oldMode);
+    if (!oldValid || !isRegularMode(newMode)) {
+      return { include: allChromeMatrixEntries(), reason: "chrome_matrix_unsafe_file_mode" };
+    }
+  }
+  const selected = new Set();
+  for (const path of paths) {
+    const matchedTargets = CHROME_RUNTIME_TARGETS.filter((target) => matchesAnyPath(target.patterns, path));
+    if (matchedTargets.length > 0) {
+      for (const target of matchedTargets) selected.add(target.toolset);
+      continue;
+    }
+    if (isDocsOnlyPath(path) || matchesAnyPath(CHROME_FUZZ_ARM_NON_IMAGE_INPUTS, path)) {
+      continue;
+    }
+    // Shared Chrome input, base image input, workflow, routing, or unknown path: fail closed.
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_shared_or_unknown_fail_closed" };
+  }
+  if (selected.size === 0) {
+    return { include: allChromeMatrixEntries(), reason: "chrome_matrix_no_specific_target_fail_closed" };
+  }
+  return {
+    include: CHROME_RUNTIME_TARGETS
+      .filter((target) => selected.has(target.toolset))
+      .map(({ toolset, dockerfile, config }) => ({ toolset, dockerfile, config })),
+    reason: "chrome_matrix_scoped",
+  };
+}
+
 /** Only `tiered` enables the Draft split; unset, invalid or `full` restore full PR runs. */
 export const isTiered = (ciPrMode) => String(ciPrMode ?? "").trim() === TIERED_MODE;
 
@@ -219,6 +350,8 @@ export function buildRunPlan({
     fastSuites: [],
     // #961: 默认必须跑 ARM 门禁；只有明确判定「与 Chrome 构建输入无关」的分支才置 false。
     chromeFuzzArm: true,
+    // #2094: per-image Chrome runtime matrix (defaults to all 4 targets).
+    chromeMatrix: allChromeMatrixEntries(),
     // #976: Reverse/Pi-OM/Claude sub-suites this run must execute. Default is
     // the full set; only an evidence-backed branch narrows it.
     reverseSuites: [],
@@ -253,6 +386,16 @@ export function buildRunPlan({
     });
     candidate.reverseSuites = reverse.suites;
     candidate.reasons.push(...reverse.reasons.map((reason) => `reverse:${reason}`));
+    const chromeMatrix = planChromeMatrix({
+      status: candidate.status,
+      mode: candidate.mode,
+      tiered: candidate.tiered,
+      eventName,
+      records: diffRecords,
+      paths: diffPaths,
+    });
+    candidate.chromeMatrix = chromeMatrix.include;
+    candidate.reasons.push(chromeMatrix.reason);
     return candidate;
   };
 
@@ -412,6 +555,18 @@ const REASON_TEXT = Object.freeze({
   chrome_fuzz_inputs_changed: "命中 Chrome 专项或 ARM 固定输入：必跑",
   chrome_fuzz_unknown_input_fail_closed: "存在既非文档也非已知非镜像输入的路径：fail closed 必跑",
   chrome_fuzz_inputs_unchanged: "改动都不影响 ARM 镜像与冒烟：跳过",
+  chrome_matrix_plan_failed_fail_closed: "运行计划未成功：Chrome 矩阵 fail closed 全跑",
+  chrome_matrix_full_non_pull_request: "非 PR 事件：Chrome 矩阵保留全量",
+  chrome_matrix_docs_only: "纯文档变更：Chrome 矩阵跳过",
+  chrome_matrix_draft_fast_path: "Draft PR：Chrome 矩阵跳过",
+  chrome_matrix_full_mode: "未启用 tiered：Chrome 矩阵保留全量",
+  chrome_matrix_full_default: "未知或非 ready-full 模式：Chrome 矩阵 fail closed 全跑",
+  chrome_matrix_empty_diff_fail_closed: "diff 为空：Chrome 矩阵 fail closed 全跑",
+  chrome_matrix_unsafe_change_status: "存在删除/改名/复制：Chrome 矩阵 fail closed 全跑",
+  chrome_matrix_unsafe_file_mode: "存在非普通文件模式：Chrome 矩阵 fail closed 全跑",
+  chrome_matrix_shared_or_unknown_fail_closed: "命中共享/基础/路由或未知路径：Chrome 矩阵 fail closed 全跑",
+  chrome_matrix_no_specific_target_fail_closed: "未命中特定 Chrome 子镜像独占路径：Chrome 矩阵 fail closed 全跑",
+  chrome_matrix_scoped: "仅命中特定 Chrome 子镜像独占路径：Chrome 矩阵按需构建",
   // Reverse 判定：planReverseSuites 在 reason 前统一加 `reverse_`，
   // buildRunPlan 再加 `reverse:`，所以真实 token 形如
   // `reverse:reverse_package_json_package_json_field_changed:dependencies`。
@@ -506,6 +661,8 @@ export function explainRunPlan(plan = {}) {
   const fast = Array.isArray(plan.fastSuites) ? plan.fastSuites : [];
   const reverse = Array.isArray(plan.reverseSuites) ? plan.reverseSuites : [];
   const skippedReverse = ["reverse", "pi-om"].filter((suite) => !reverse.includes(suite));
+  const chromeMatrix = Array.isArray(plan.chromeMatrix) ? plan.chromeMatrix.map((entry) => entry.toolset) : [];
+  const skippedChrome = CHROME_RUNTIME_TARGETS.map((target) => target.toolset).filter((toolset) => !chromeMatrix.includes(toolset));
   const lines = [
     "### CI 运行计划（#992）",
     "",
@@ -519,6 +676,7 @@ export function explainRunPlan(plan = {}) {
     `| 核心必需专项 | ${required.length ? required.map((name) => `\`${name}\``).join("、") : "无"} |`,
     `| 快速套件 | ${fast.length ? fast.map((name) => `\`${name}\``).join("、") : "无"} |`,
     `| Chrome Fuzz ARM | ${plan.chromeFuzzArm ? "必跑" : "跳过"} |`,
+    `| Chrome 矩阵 | ${chromeMatrix.length ? chromeMatrix.map((name) => `\`${name}\``).join("、") : "全部跳过"} |`,
     "",
     "**判定依据**",
     "",
@@ -526,6 +684,10 @@ export function explainRunPlan(plan = {}) {
   if (reasons.length === 0) lines.push("- 无（计划未记录原因，按 fail closed 处理）");
   for (const reason of reasons) lines.push(`- \`${reason}\`：${explainReason(reason)}`);
   lines.push("");
+  if (skippedChrome.length) {
+    lines.push(`**Chrome 矩阵跳过**：${skippedChrome.map((name) => `\`${name}\``).join("、")}`);
+    lines.push("");
+  }
   lines.push(`**Reverse 子套件**：${reverse.length ? reverse.map((name) => `\`${name}\``).join("、") : "全部跳过"}`);
   if (skippedReverse.length) {
     lines.push("");
@@ -553,6 +715,7 @@ function writeGitHubOutput(plan) {
     `required_suites=${plan.requiredSuites.join(",")}`,
     `fast_suites=${plan.fastSuites.join(",")}`,
     `chrome_fuzz_arm=${plan.chromeFuzzArm ? "required" : "skipped"}`,
+    `chrome_matrix=${JSON.stringify({ include: plan.chromeMatrix })}`,
     `reverse_suites=${plan.reverseSuites.join(",")}`,
     `reasons=${plan.reasons.join(",")}`,
     `base=${plan.base}`,

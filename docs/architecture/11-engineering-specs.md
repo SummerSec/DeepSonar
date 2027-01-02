@@ -171,7 +171,7 @@ APT 快照预检遇到连接或请求超时时，在[同一固定地址](../../a
 
 当前 CI 在单 workflow 内分类 PR：只有新增/修改且位于 [明确文件白名单](../../agent-harness/classify-ci-changes.mjs) 内的纯文本文件可跳过核心重活；不按 Markdown 后缀或 docs/skills 目录前缀放行。运行时手册、Skill、提示、配置、未知路径、混合改动、删除及重命名不能获得 docs-only。分类器使用 NUL 分隔的 Git diff 保留文件名身份。文档保鲜与 `pnpm ci:unit:ci-routing` 始终执行，ci-summary 验证分类结果、文档与每个应运行 job，失败、取消或意外跳过不能通过。分类失败/缺失输出不允许走文档路径；已触发的 push 与 workflow_dispatch 强制 full。
 
-议题 #961 的 Chrome Fuzz ARM build/native smoke 使用同一[运行计划](../../agent-harness/ci-run-plan.mjs)：tiered Ready PR 只有全部路径属于已核对的非镜像业务输入或原文档白名单时才可跳过 ARM 两项，其他核心检查照常运行。Chrome 专项、base 构建输入、路由自身、未知路径、空 diff、缺失专项路径与分析失败均保守必跑；改名同时核对源和目标。`ci-summary` 只接受计划 `required` 对应两项 success、或计划 `skipped` 对应两项 skipped，缺失/非法输出及失败/取消都拒绝。main push、手动运行和 `CI_PR_MODE=full` 保留完整 ARM 验收；V8 分层缓存与可比性能样本仍在 #961 跟踪，不能以路由接线宣称已提速。
+议题 #961 / #2094 的 Chrome Fuzz ARM build/native smoke 与 `chrome-runtime.yml` 矩阵使用同一[运行计划](../../agent-harness/ci-run-plan.mjs)：tiered Ready PR 只有全部路径属于已核对的非镜像业务输入或原文档白名单时才可跳过 ARM 两项，`chrome-runtime.yml` 按子镜像（`chrome-audit` / `chrome-test` / `chrome-fuzz` / `chrome-asan`）独占路径收缩构建矩阵，共享或未知路径保守 fail closed 为全跑。Chrome 专项、base 构建输入、路由自身、未知路径、空 diff、缺失专项路径与分析失败均保守必跑；改名同时核对源和目标。`ci-summary` 只接受计划 `required` 对应两项 success、或计划 `skipped` 对应两项 skipped，缺失/非法输出及失败/取消都拒绝。main push、手动运行和 `CI_PR_MODE=full` 保留完整验收；`Dockerfile.agent-chrome-fuzz` 的 `v8-builder` 已按 #2094 拆分为独立源码/sysroot 获取层与编译层，可比构建耗时收益仍为 `unknown`（待真实 CI 样本确认，不能以分层或路由接线宣称已提速）。
 
 议题 #825 的 Web 构建使用[独立 build 配置](../../apps/web/tsconfig.build.json)隔离测试文件，入口见 [package.json](../../apps/web/package.json)；测试仍由各自 CI suite 执行，不能把排除测试编译解释为行为测试通过。Management Skill API 等代码或技能修改不因 Markdown 后缀自动获得 docs-only 分类。
 

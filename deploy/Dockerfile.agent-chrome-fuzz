@@ -86,15 +86,9 @@ RUN set -eux; \
 # V8 flags with an older system Clang. The runtime image still exposes Debian
 # LLVM 16 as a user tool, but its libFuzzer archive is never linked into V8.
 FROM v8-build-rootfs AS v8-builder
-ARG TARGETARCH
-ARG V8_REPOSITORY
-ARG V8_COMMIT
-ARG V8_VERSION
+# Layer 1: pinned depot_tools checkout and bootstrap (arch-independent).
 ARG DEPOT_TOOLS_REPOSITORY
 ARG DEPOT_TOOLS_COMMIT
-ARG COMPILER_RT_REPOSITORY
-ARG COMPILER_RT_COMMIT
-COPY deploy/chrome-fuzz-toolchain-preflight.sh /usr/local/bin/chrome-fuzz-toolchain-preflight.sh
 RUN set -eux; \
   git init /opt/depot_tools; \
   git -C /opt/depot_tools remote add origin "$DEPOT_TOOLS_REPOSITORY"; \
@@ -103,18 +97,46 @@ RUN set -eux; \
   export DEPOT_TOOLS_UPDATE=0; \
   export PATH="/usr/bin:/opt/depot_tools:$PATH"; \
   /opt/depot_tools/ensure_bootstrap; \
-  test -f /opt/depot_tools/python3_bin_reldir.txt; \
+  test -f /opt/depot_tools/python3_bin_reldir.txt
+# Layer 2: pinned V8 source checkout via gclient sync (arch-independent).
+ARG V8_REPOSITORY
+ARG V8_COMMIT
+RUN set -eux; \
+  export DEPOT_TOOLS_UPDATE=0; \
+  export PATH="/usr/bin:/opt/depot_tools:$PATH"; \
   mkdir -p /tmp/v8-checkout; \
   cd /tmp/v8-checkout; \
   gclient config --name src "$V8_REPOSITORY"; \
-  gclient sync --revision "src@$V8_COMMIT" --no-history --shallow; \
-  cd src; \
+  gclient sync --revision "src@$V8_COMMIT" --no-history --shallow
+# Layer 3: pinned compiler-rt libFuzzer sparse checkout (arch-independent).
+ARG COMPILER_RT_REPOSITORY
+ARG COMPILER_RT_COMMIT
+RUN set -eux; \
+  cd /tmp/v8-checkout/src; \
   git init third_party/deepsonar-compiler-rt; \
   git -C third_party/deepsonar-compiler-rt remote add origin "$COMPILER_RT_REPOSITORY"; \
   git -C third_party/deepsonar-compiler-rt sparse-checkout init --cone; \
   git -C third_party/deepsonar-compiler-rt sparse-checkout set compiler-rt/lib/fuzzer; \
   git -C third_party/deepsonar-compiler-rt fetch --depth 1 --filter=blob:none origin "$COMPILER_RT_COMMIT"; \
-  git -C third_party/deepsonar-compiler-rt checkout --detach FETCH_HEAD; \
+  git -C third_party/deepsonar-compiler-rt checkout --detach FETCH_HEAD
+# Layer 4: target-specific arm64 sysroot download (amd64 is a validated no-op).
+ARG TARGETARCH
+RUN set -eux; \
+  cd /tmp/v8-checkout/src; \
+  case "$TARGETARCH" in \
+    amd64) ;; \
+    arm64) \
+      python3 build/linux/sysroot_scripts/install-sysroot.py --arch=arm64; \
+      test -d build/linux/debian_bullseye_arm64-sysroot \
+      ;; \
+    *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+  esac
+# Layer 5: mutable preflight script, GN target/args generation, preflight, and compile.
+COPY deploy/chrome-fuzz-toolchain-preflight.sh /usr/local/bin/chrome-fuzz-toolchain-preflight.sh
+RUN set -eux; \
+  export DEPOT_TOOLS_UPDATE=0; \
+  export PATH="/usr/bin:/opt/depot_tools:$PATH"; \
+  cd /tmp/v8-checkout/src; \
   printf '%s\n' \
     'v8_source_set("deepsonar_libfuzzer") {' \
     '  testonly = true' \
@@ -162,11 +184,7 @@ RUN set -eux; \
     '}' >> BUILD.gn; \
   case "$TARGETARCH" in \
     amd64) target_cpu=x64 ;; \
-    arm64) \
-      target_cpu=arm64; \
-      python3 build/linux/sysroot_scripts/install-sysroot.py --arch=arm64; \
-      test -d build/linux/debian_bullseye_arm64-sysroot \
-      ;; \
+    arm64) target_cpu=arm64 ;; \
     *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
   esac; \
   gn_args="is_debug=false is_component_build=false is_clang=true is_asan=true use_libfuzzer=true v8_enable_fuzztest=false target_cpu=\"$target_cpu\" v8_enable_i18n_support=false v8_use_external_startup_data=false v8_enable_pointer_compression=true"; \
