@@ -18,7 +18,8 @@ import { persistNativeStatusSummary } from "../job-lifecycle/native-status-recov
 import { PTY_CONSENT_MODE, ptyConsentActorId, PtyContinuationConsentError } from "../job-lifecycle/pty-continuation-consent.js";
 import { NATIVE_PLATFORM_STATUS_SUMMARY } from "../job-lifecycle/replay-licence.js";
 import { parseProjectAgentAllowlist } from "../project-agent-allowlist/index.js";
-import { ProviderCredentialResolveError, resolveCredentialModelRef, resolveProviderCredentialForJob } from "../provider-adapter/resolve-credential.js";
+import { modelCoolingDown, ModelCoolingDownError } from "../provider-adapter/model-catalog-health.js";
+import { ProviderCredentialResolveError, resolveProviderCredentialForJob } from "../provider-adapter/resolve-credential.js";
 import { selectCredentialSnapshotModel } from "../role-runtime-snapshot/credential-model.js";
 import type { AgentRuntimeSnapshot } from "../role-runtime-snapshot/index.js";
 import type { RoleRuntimeSnapshotTransaction } from "../role-runtime-snapshot/ports.js";
@@ -43,17 +44,20 @@ async function freezeSnapshot(tx: typeof sql, projectId: string): Promise<AgentR
   const snapshotDb = tx as unknown as RoleRuntimeSnapshotTransaction;
   const credential = await resolveProviderCredentialForJob({
     db: snapshotDb, projectId, allowlist, provider: "anthropic", allowCapacityWait: true, modelRef: allowlist.default_model_ref,
+    selectModel: credential => selectCredentialSnapshotModel({
+      credential, modelRef: allowlist.default_model_ref, explicitModelRef: allowlist.default_model_ref,
+      fallbackModelRefs: allowlist.fallback_model_refs,
+    }),
   });
   const cli = credential?.agent_cli;
   if (!credential || cli !== "pi") return null;
-  const selected = selectCredentialSnapshotModel({
-    credential, modelRef: allowlist.default_model_ref, explicitModelRef: allowlist.default_model_ref,
-    fallbackModelRefs: allowlist.fallback_model_refs,
-  });
-  const model = selected && resolveCredentialModelRef(credential.settings_config_json, cli, selected);
+  const model = credential.resolved_upstream_model;
   if (!model || !extractModelsFromSettings(credential.settings_config_json, cli).includes(model)) return null;
 
   const image = await resolveRuntimeImageForJob(tx, projectId, type, "deepsonar-base");
+  const job_skill_catalog = await freezeJobSkillCatalog(snapshotDb, projectId);
+  // 读取镜像与技能期间可能收到上游下线信号。只复查已选模型，不重新选派。
+  if (modelCoolingDown(credential.id, model)) throw new ModelCoolingDownError(model);
   const profile = freezeAgentRuntimeProfile({
     schema: "deepsonar.agent-runtime-profile/v1", profile_version: 1, agent_cli: cli,
     provider_ref: { credential_id: credential.id, provider: credential.provider }, model_ref: model,
@@ -74,7 +78,7 @@ async function freezeSnapshot(tx: typeof sql, projectId: string): Promise<AgentR
     gateway_provider_binding: freezeGatewayProviderBinding(credential),
     ...(credential.selection ? { credential_selection: credential.selection } : {}),
     env_vars: {}, env_keys: [], modules: [], module_selectors: [], expanded_modules: [], missing_modules: [],
-    module_content_hash: "", skill_revisions: [], job_skill_catalog: await freezeJobSkillCatalog(snapshotDb, projectId),
+    module_content_hash: "", skill_revisions: [], job_skill_catalog,
     skills: [], commands: [], mcps: [], subagents: [], role_description: "内部只读状态摘要", instructions_markdown: null,
     platform_tools: [], context_window_tokens: null, settings_config_json: {}, config_files: [], pi_extensions: [],
     role_config_id: null, role_config_version: null, runtime_image_key: image.image_key, runtime_image: image,
@@ -116,7 +120,7 @@ export async function createNativeStatusSummary(req: FastifyRequest, reply: Fast
     if (error instanceof PtyContinuationConsentError) return reply.code(409).send({
       error: "创建期续做许可无法确认，任务未创建", error_code: error.message,
     });
-    if (!(error instanceof ProviderCredentialResolveError || error instanceof ModelCatalogMismatchError)) throw error;
+    if (!(error instanceof ProviderCredentialResolveError || error instanceof ModelCatalogMismatchError || error instanceof ModelCoolingDownError)) throw error;
   }
   return reply.code(409).send({
     error: "固定只读摘要要求启用的项目与已准入的 Pi Anthropic 模型",

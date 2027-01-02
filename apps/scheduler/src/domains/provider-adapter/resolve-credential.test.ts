@@ -71,6 +71,13 @@ test("#2199 过期发现结果不能为显式选模背书，也不能改写账�
   assert.equal(selectCredentialSnapshotModel({ credential, fallbackModelRefs: ["group/retired", "pinned"] }), "pinned");
 });
 
+test("#2199 DSH 空白引用不能解析为账号默认模型", () => {
+  const credential = { ...baseRow("blank-dsh"), agent_cli: "dsh", settings_config_json: dshSettings("configured") };
+  assert.throws(() => selectCredentialSnapshotModel({ credential, modelRef: "  ", explicitModelRef: "  " }),
+    { name: "ModelCatalogMismatchError" });
+  assert.equal(selectCredentialSnapshotModel({ credential, fallbackModelRefs: ["  ", "configured"] }), "configured");
+});
+
 test("#2199 候选与默认顺序跳过冷却项，不把真实斜杠模型误作路由", () => {
   const credential = { ...baseRow("cooldown-pi", "openai"), settings_config_json: {
     providers: { route: { models: [{ id: "retired" }, { id: "healthy" }, { id: "group/retired" }] } },

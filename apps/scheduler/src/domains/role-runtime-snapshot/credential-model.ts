@@ -77,6 +77,10 @@ export function selectCredentialSnapshotModel(input: {
     return resolveCredentialModelRef(settingsConfig, agentCli, trimmed);
   };
   const resolvedSelection = selectedModel ? normalizeRef(selectedModel) : null;
+  // 已冷却的显式模型无需解析预算；同名 Pi 路由可能尚不能唯一确定。
+  if (requestedModelRef && resolvedSelection && modelCoolingDown(credential.id, resolvedSelection)) {
+    throw new ModelCoolingDownError(requestedModelRef);
+  }
   const budgetInputs: { roleContextWindowTokens: unknown; contextSource: "job" | "role_config" } = {
     roleContextWindowTokens: input.contextWindowTokens,
     contextSource: input.contextSource ?? "role_config",

@@ -55,6 +55,8 @@ export type ResolvedProviderCredential = {
   selection?: CredentialSelection;
   /** Resolved concrete Agent CLI for this Job (from credential pin or project/Hub preference). */
   resolved_agent_cli?: CurrentAgentCli;
+  /** 与本次账号准入、冷却及容量核对使用同一个上游模型。 */
+  resolved_upstream_model?: string | null;
   id: string;
   name: string;
   provider: string;
@@ -117,6 +119,7 @@ export function resolveCredentialModelRef(
   agentCli: string,
   modelRef: string,
 ): string | null {
+  if (!modelRef.trim()) return null;
   if (agentCli === "pi") {
     // 非原生账号的斜杠是上游模型名的一部分，不是 Pi 路由。
     if (!hasNativeDialectForCli("pi", settings)) return modelRef.trim() || null;
@@ -495,6 +498,7 @@ export async function resolveProviderCredentialForJob(
   const select = (row: ResolvedProviderCredential, reason: CredentialSelection["reason"]): ResolvedProviderCredential => ({
     ...row,
     resolved_agent_cli: resolveCliForRow(row) ?? undefined,
+    resolved_upstream_model: models.get(row.id) ?? null,
     selection: { schema: "deepsonar.credential-selection/v1", observed_at: new Date().toISOString(),
       selected_credential_id: row.id, reason,
       error_code: reason === "capacity_wait" ? "provider_credential_all_at_capacity" : null,

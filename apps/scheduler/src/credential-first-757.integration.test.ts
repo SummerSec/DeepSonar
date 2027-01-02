@@ -469,6 +469,109 @@ if (!testDatabaseUrl) {
           await sql`UPDATE global_settings SET rules_json=${sql.json(beforeRules.rules_json)} WHERE id='global'`;
         }
       });
+      await t.test("#2199 管理入口创建原生摘要时按账号冷却选模，拒绝不落库", async (t) => {
+        const { config } = await import("./config.js");
+        const { createUser, issueUserSession } = await import("./users.js");
+        const { coolDownModel } = await import("./domains/provider-adapter/model-catalog-health.js");
+        const { NATIVE_PLATFORM_STATUS_SUMMARY: type } = await import("./domains/job-lifecycle/replay-licence.js");
+        const admin = await createUser({ username: "summary-admin", password: randomUUID(), role: "admin" });
+        const { token } = await issueUserSession(admin.id);
+        const id = await insertCredential("pi", projectId, "cold");
+        const foreign = await insertCredential("pi", otherProjectId, "cold");
+        const policy = { enabled_agent_clis: ["pi"], enabled_credential_ids: [id] };
+        const request = async (authorized = true) => app.inject({ method: "POST", url: "/jobs",
+          headers: authorized ? { authorization: `Bearer ${token}` } : {},
+          payload: { project_id: projectId, type, pty_continuation: "checkpoint_once" } });
+        const counts = async () => (await sql`SELECT
+          (SELECT count(*) FROM jobs WHERE project_id=${projectId}) AS jobs,
+          (SELECT count(*) FROM canvases WHERE project_id=${projectId}) AS canvases,
+          (SELECT count(*) FROM audit_logs WHERE project_id=${projectId}
+            AND action IN ('job.pty_continuation_consent','job.native_status_summary_registered')) AS permits`)[0];
+        const unavailable = async () => {
+          const before = await counts();
+          const response = await request();
+          assert.equal(response.statusCode, 409, response.payload);
+          assert.equal(response.json().error_code, "NATIVE_STATUS_SUMMARY_UNAVAILABLE");
+          assert.deepEqual(await counts(), before);
+        };
+        // 只运行创建事务，不启动 Dispatcher、沙箱或模型调用。
+        const previousMode = config.runtime.agentMode;
+        Object.assign(config.runtime, { agentMode: "real" });
+        t.after(() => { Object.assign(config.runtime, { agentMode: previousMode }); });
+        const digest = `sha256:${"a".repeat(64)}`;
+        const ref = `127.0.0.1/base@${digest}`;
+        const manual = { contract: "deepsonar.runtime.manuals/v1", path: "/opt/deepsonar/manuals/index.json",
+          version: "2199.0.0", sha256: "a".repeat(64), count: 1 };
+        const [version] = await sql`INSERT INTO runtime_image_versions(runtime_image_id,version,image_ref,resolved_ref,digest,platforms_json,trust_status,promoted_at,scan_summary_json)
+          SELECT id,'2199.0.0',${ref},${ref},${digest},'["linux/arm64","linux/amd64"]','trusted',now(),${sql.json({ manual })}
+          FROM runtime_images WHERE image_key='deepsonar-base' RETURNING id`;
+        await sql`INSERT INTO runtime_image_version_refs(version_id,channel,image_ref,resolved_ref,digest)
+          VALUES(${version.id},'aliyun-acr',${ref},${ref},${digest})`;
+        await setConfig(policy);
+        assert.equal((await request(false)).statusCode, 403);
+        coolDownModel(id, "cold");
+        const cold = { models: [{ id: "cold" }] };
+        const healthy = { providers: { anthropic: { models: [{ id: "cold" }, { id: "group/cold" }] } } };
+        await t.test("仅元数据声明的模型冷却", async () => {
+          await sql`UPDATE credentials SET settings_config_json='{}',public_metadata_json='{"default_model":"cold","base_url":"http://127.0.0.1:9"}' WHERE id=${id}`;
+          await unavailable();
+        });
+        await t.test("同名多路由全部冷却", async () => {
+          await sql`UPDATE credentials SET public_metadata_json='{"base_url":"http://127.0.0.1:9"}',
+            settings_config_json=${sql.json({ providers: { anthropic: cold, other: cold } })} WHERE id=${id}`;
+          await unavailable();
+        });
+        await t.test("显式指定同名多路由冷却模型", async () => {
+          await setConfig({ ...policy, default_credential_id: id, default_model_ref: "cold" });
+          await unavailable();
+        });
+        await sql`UPDATE credentials SET settings_config_json=${sql.json(healthy)} WHERE id=${id}`;
+        await t.test("不绕过显式模型、白名单和项目边界", async () => {
+          await setConfig({ ...policy, default_credential_id: id, default_model_ref: "anthropic/cold" });
+          await unavailable();
+          await setConfig({ ...policy, enabled_credential_ids: [] });
+          await unavailable();
+          await setConfig({ ...policy, enabled_credential_ids: [foreign] });
+          await unavailable();
+        });
+        await setConfig(policy);
+        await t.test("无指定模型时跳过冷却项，保留斜杠模型名", async () => {
+          const result = await request();
+          assert.equal(result.statusCode, 201, result.payload);
+          const [job] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id=${result.json().id}`;
+          assert.equal(job.agent_snapshot_json.credential_id, id);
+          assert.equal(job.agent_snapshot_json.model, "group/cold");
+          assert.equal(job.agent_snapshot_json.runtime_profile.model_ref, "group/cold");
+        });
+        await t.test("存储故障仍返回 500 并回滚画布、任务和许可", async () => {
+          await sql`CREATE FUNCTION fail_summary_clock() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'synthetic storage failure'; END $$`;
+          await sql`CREATE TRIGGER fail_summary_clock BEFORE INSERT ON job_execution_clocks FOR EACH ROW EXECUTE FUNCTION fail_summary_clock()`;
+          const before = await counts();
+          try {
+            assert.equal((await request()).statusCode, 500);
+            assert.deepEqual(await counts(), before);
+          } finally { await sql`DROP TRIGGER fail_summary_clock ON job_execution_clocks`; }
+        });
+        await t.test("解析后、冻结前进入冷却，拒绝而不换模型", async (t) => {
+          await sql`UPDATE credentials SET settings_config_json=${sql.json({ models: [{ id: "late" }, { id: "other" }] })} WHERE id=${id}`;
+          const before = await counts();
+          const { pending } = await sql.begin(async tx => {
+            await tx`LOCK TABLE runtime_images IN ACCESS EXCLUSIVE MODE`;
+            const response = request();
+            await t.waitFor(async () => {
+              const locks = await tx`SELECT 1 FROM pg_locks WHERE relation='runtime_images'::regclass AND NOT granted`;
+              assert.ok(locks.length);
+            });
+            coolDownModel(id, "late");
+            return { pending: response };
+          });
+          const response = await pending;
+          assert.equal(response.statusCode, 409, response.payload);
+          assert.equal(response.json().error_code, "NATIVE_STATUS_SUMMARY_UNAVAILABLE");
+          assert.deepEqual(await counts(), before);
+        });
+      });
       const { HubIntentPayload } = await import("@deepsonar/shared-types");
       const intent = { from: [], role: "audit", description: "Inspect the test fixture", prompt: "Inspect this isolated test fixture and record structured evidence." };
       assert.equal(HubIntentPayload.safeParse(intent).success, true);
