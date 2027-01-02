@@ -216,7 +216,6 @@ function privateFilesRejected(
     .map(([key, value]) => `${key}=${String(value)}`);
   const error = new Error(`PRIVATE_JOB_FILES_REJECTED reason=${reason} operation=${operation}`
     + (parts.length ? ` detail=${parts.join(",")}` : ""));
-  rejectedByProtocol.add(error);
   rejectionMeta.set(error, { operation, reason });
   return error;
 }
@@ -225,7 +224,6 @@ function privateFilesRejected(
  * 结构化标记：只有本模块自己产出的错误才按分支归因上抛。
  * 用消息前缀判断会把「别人恰好以同样文字开头」的异常当成自己的，评审 r3 要求改成标记。
  */
-const rejectedByProtocol = new WeakSet<Error>();
 const rejectionMeta = new WeakMap<Error, PrivateJobFilesFailureEvent>();
 
 /** 从本模块产出的协议拒绝错误提取低基数 { operation, reason }；忽略非本模块错误，绝不回传原文（#2122）。 */
@@ -306,7 +304,7 @@ async function runPrivateFileProtocol(
         });
       } catch (error) {
         if (settled) throw privateFilesRejected("timeout", operation, { timeout_ms: deadlineMs });
-        if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
+        if (error instanceof Error && rejectionMeta.has(error)) throw error;
         // 仅在尚未调用 process.write 发送任何凭据字节前重试握手/建连（零副作用）。
         if (attempt >= START_RETRY_BACKOFF_MS.length || Date.now() >= deadlineAt) throw error;
       }
@@ -360,7 +358,7 @@ async function runPrivateFileProtocol(
     // 失败要尽快返回：清理不阻塞错误上抛（评审 r3 的旧意见）。
     void killOnce();
     // 已带结构化标记的直接上抛（保留分支归因），其余一律兜底为协议异常。
-    if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
+    if (error instanceof Error && rejectionMeta.has(error)) throw error;
     // 宿主启动失败、写入失败、读写流中断都在这里：同属传输类，不再冒充协议不符。
     throw privateFilesRejected("transport_unreachable", operation,
       { exited: false, stderr_present: stderrSeen });
@@ -472,7 +470,7 @@ export async function waitForSandboxReady(
     } catch (error) {
       // 预算内的传输失败只说明还没就绪，继续退避；超期与自有错误直接上抛。
       if (Date.now() >= deadlineAt) throw unavailable(attempts);
-      if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
+      if (error instanceof Error && rejectionMeta.has(error)) throw error;
     }
     if (ready) return attempts;
   }

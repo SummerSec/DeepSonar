@@ -4,6 +4,10 @@
  */
 import { sql } from "./db.js";
 import { loadAttemptFailures } from "./attempt-failures.js";
+import {
+  PRIVATE_JOB_FILES_FAILURE_OPERATIONS,
+  PRIVATE_JOB_FILES_FAILURE_REASONS,
+} from "@deepsonar/runtime-sandbox";
 
 const counters = new Map<string, number>();
 const processGauges = new Map<string, number>();
@@ -295,16 +299,8 @@ const HELP: Record<string, string> = {
   deepsonar_private_job_files_failures_total: "Private credential file protocol failures by fixed operation and reason (#2122)",
 };
 
-const PRIVATE_JOB_FILES_OPERATIONS = new Set(["create", "check", "cleanup", "pi-auth"]);
-const PRIVATE_JOB_FILES_REASONS = new Set([
-  "exit_nonzero",
-  "stdout_too_long",
-  "protocol_unexpected",
-  "transport_unreachable",
-  "host_unavailable",
-  "timeout",
-  "invalid_names",
-]);
+const PRIVATE_JOB_FILES_OPERATIONS = new Set<string>(PRIVATE_JOB_FILES_FAILURE_OPERATIONS);
+const PRIVATE_JOB_FILES_REASONS = new Set<string>(PRIVATE_JOB_FILES_FAILURE_REASONS);
 
 /** 记录私有凭据文件协议失败（严格限定低基数枚举标签，绝不写入 stderr/文件名/凭据原文，#2122）。 */
 export function recordPrivateJobFilesFailure(operation: string, reason: string): void {

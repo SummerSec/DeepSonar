@@ -1068,6 +1068,17 @@ test("#2054 Hub 普通和计划预检遇到嵌套 PG 拒绝时返回 422，修�
   assert.deepEqual(terminals.map(event => event.type), ["hub_decision", "done"]);
 });
 
+test("#2122 executeReal wires onPrivateJobFilesFailure into deepsonar_private_job_files_failures_total", async () => {
+  const { renderMetrics } = await import("./metrics.js");
+  await runExecutor(async (options) => {
+    assert.equal(typeof options.onPrivateJobFilesFailure, "function");
+    options.onPrivateJobFilesFailure!({ operation: "cleanup", reason: "exit_nonzero" });
+    await call("mark_job_done", done);
+  });
+  const metrics = await renderMetrics();
+  assert.match(metrics, /^deepsonar_private_job_files_failures_total\{operation="cleanup",reason="exit_nonzero"\} 1$/mu);
+});
+
 test("#2152 ack_human_message 遇到 PostgreSQL 空字符拒绝时经 pgInputRejection 脱敏返回 422，非 U+0000 数据库错误直接透传，修正后可重提成功", async () => {
   await runExecutor(async () => {
     const messageId = randomUUID();
