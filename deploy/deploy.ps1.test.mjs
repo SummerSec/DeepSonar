@@ -109,6 +109,35 @@ test("pwsh parser accepts deploy.ps1 when a PowerShell host is installed", (t) =
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
+test("pwsh parser accepts prepare-runtime-images.ps1 and DryRun Build covers official keys without retired ClickHouse images", (t) => {
+  const cmd = firstPwsh();
+  if (!cmd) {
+    t.skip("pwsh/powershell is not installed on this runner");
+    return;
+  }
+  const prepareScriptPath = path.join(path.dirname(scriptPath), "prepare-runtime-images.ps1");
+  const parse = `
+    $errs = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile(${JSON.stringify(prepareScriptPath)}, [ref]$null, [ref]$errs)
+    if ($errs -and $errs.Count -gt 0) {
+      $errs | ForEach-Object { $_.ToString() }
+      exit 1
+    }
+    exit 0
+  `;
+  const parsed = spawnSync(cmd, ["-NoProfile", "-Command", parse], { encoding: "utf8" });
+  assert.equal(parsed.status, 0, parsed.stdout + parsed.stderr);
+
+  const dryRun = spawnSync(cmd, ["-NoProfile", "-File", prepareScriptPath, "-Build", "-DryRun"], {
+    encoding: "utf8",
+  });
+  assert.equal(dryRun.status, 0, dryRun.stdout + dryRun.stderr);
+  const combined = dryRun.stdout + dryRun.stderr;
+  assert.doesNotMatch(combined, /deepsonar-clickhouse-/i);
+  assert.match(combined, /deepsonar-mobile/);
+  assert.match(combined, /deepsonar-reverse/);
+});
+
 function runFunctions(t, script, options = {}) {
   const cmd = firstPwsh();
   if (!cmd) {

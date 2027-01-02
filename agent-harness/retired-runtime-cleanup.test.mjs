@@ -35,14 +35,49 @@ test("retirement instructions use actual table contracts and exact keys", () => 
   assert.match(cleanup, /\bCOMMIT\s*;/i);
 });
 
-test("deploy build scripts do not reference retired ClickHouse images or Dockerfiles", () => {
-  for (const relPath of ["deploy/prepare-runtime-images.ps1", "deploy/prepare-runtime-images.sh"]) {
+test("deploy build scripts do not reference retired ClickHouse images or Dockerfiles and match official image keys", () => {
+  const retirementSource = readFileSync(new URL("packages/shared-types/src/runtime-image-retirement.ts", root), "utf8");
+  const arrayMatch = retirementSource.match(/RETIRED_RUNTIME_IMAGE_KEYS\s*=\s*Object\.freeze\(\[([\s\S]*?)\]\s+as const\)/);
+  assert.ok(arrayMatch, "missing RETIRED_RUNTIME_IMAGE_KEYS source of truth");
+  const sourceRetired = [...arrayMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual([...sourceRetired].sort(), [...retired].sort(), "local retired list must match RETIRED_RUNTIME_IMAGE_KEYS");
+
+  for (const relPath of [
+    "deploy/prepare-runtime-images.ps1",
+    "deploy/prepare-runtime-images.sh",
+    "deploy/pull-runtime-images.sh",
+    "deploy/deploy.sh",
+    "deploy/deploy.ps1",
+  ]) {
     const content = readFileSync(new URL(relPath, root), "utf8");
-    for (const key of retired) {
-      assert.ok(!content.includes(key), `${relPath} must not reference retired image ${key}`);
+    const lower = content.toLowerCase();
+    for (const key of sourceRetired) {
+      assert.ok(!lower.includes(key.toLowerCase()), `${relPath} must not reference retired image ${key}`);
     }
-    assert.doesNotMatch(content, /deepsonar-clickhouse-\*/, `${relPath} must not match retired deepsonar-clickhouse-* prefix`);
+    assert.doesNotMatch(content, /deepsonar-clickhouse-/i, `${relPath} must not reference retired deepsonar-clickhouse-* keys`);
     assert.doesNotMatch(content, /Dockerfile\.agent-clickhouse-/i, `${relPath} must not reference deleted ClickHouse Dockerfiles`);
+  }
+
+  const registry = JSON.parse(readFileSync(new URL("deploy/runtime-image-registry.json", root), "utf8"));
+  const registryKeys = registry.images.map((img) => img.image_key).sort();
+  const shContent = readFileSync(new URL("deploy/prepare-runtime-images.sh", root), "utf8");
+  const shKeys = [...shContent.matchAll(/^prepare_builtin\s+"[^"]+"\s+"(deepsonar-[^"]+)"/gm)].map((m) => m[1]).sort();
+  const ps1Content = readFileSync(new URL("deploy/prepare-runtime-images.ps1", root), "utf8");
+  const imageMapBlock = ps1Content.match(/function Get-ImageMap[\s\S]*?\$map = @\{(\s*"deepsonar-[\s\S]*?)\}/)?.[1] ?? "";
+  const ps1MapKeys = [...imageMapBlock.matchAll(/"(deepsonar-[^"]+)"\s*=/g)].map((m) => m[1]).sort();
+  const dockerfilesBlock = ps1Content.match(/\$dockerfiles = @\{([\s\S]*?)\}/)?.[1] ?? "";
+  const ps1DockerfileKeys = [...dockerfilesBlock.matchAll(/"(deepsonar-[^"]+)"\s*=/g)].map((m) => m[1]).sort();
+  const buildOrderBlock = ps1Content.match(/\$buildOrder = @\(([\s\S]*?)\)/)?.[1] ?? "";
+  const ps1BuildOrderKeys = [...buildOrderBlock.matchAll(/"(deepsonar-[^"]+)"/g)].map((m) => m[1]).sort();
+
+  assert.deepEqual(shKeys, registryKeys, "prepare-runtime-images.sh must match runtime-image-registry.json");
+  assert.deepEqual(ps1MapKeys, registryKeys, "prepare-runtime-images.ps1 Get-ImageMap must match runtime-image-registry.json");
+  assert.deepEqual(ps1DockerfileKeys, registryKeys, "prepare-runtime-images.ps1 $dockerfiles must match runtime-image-registry.json");
+  assert.deepEqual(ps1BuildOrderKeys, registryKeys, "prepare-runtime-images.ps1 $buildOrder must match runtime-image-registry.json");
+
+  const baseArgCond = ps1Content.match(/if \(([^)]+)\)\s*\{\s*\r?\n\s*\$baseRef =/)?.[1] ?? "";
+  for (const pattern of ["deepsonar-openharmony-*", "deepsonar-chrome-*", "deepsonar-mobile", "deepsonar-reverse"]) {
+    assert.ok(baseArgCond.includes(pattern), `prepare-runtime-images.ps1 BASE_IMAGE condition must include ${pattern}`);
   }
 });
 

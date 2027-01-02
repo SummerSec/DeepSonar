@@ -171,6 +171,8 @@ function Get-ImageMap {
       "deepsonar-chrome-test" = "deepsonar-chrome-test:local";
       "deepsonar-chrome-fuzz" = "deepsonar-chrome-fuzz:local";
       "deepsonar-chrome-asan" = "deepsonar-chrome-asan:local";
+      "deepsonar-mobile" = "deepsonar-mobile:local";
+      "deepsonar-reverse" = "deepsonar-reverse:local";
     }
   }
   foreach ($spec in $LocalImage) {
@@ -218,6 +220,8 @@ function Build-LocalImages {
     "deepsonar-chrome-test" = "deploy/Dockerfile.agent-chrome-test";
     "deepsonar-chrome-fuzz" = "deploy/Dockerfile.agent-chrome-fuzz";
     "deepsonar-chrome-asan" = "deploy/Dockerfile.agent-chrome-asan";
+    "deepsonar-mobile" = "deploy/Dockerfile.agent-mobile";
+    "deepsonar-reverse" = "deploy/Dockerfile.agent-reverse";
   }
   $buildOrder = @(
     "deepsonar-base",
@@ -229,7 +233,9 @@ function Build-LocalImages {
     "deepsonar-chrome-audit",
     "deepsonar-chrome-test",
     "deepsonar-chrome-fuzz",
-    "deepsonar-chrome-asan"
+    "deepsonar-chrome-asan",
+    "deepsonar-mobile",
+    "deepsonar-reverse"
   )
   foreach ($key in $buildOrder) {
     if (-not $ImageMap.ContainsKey($key)) { continue }
@@ -239,7 +245,7 @@ function Build-LocalImages {
     $args = @("build", "--file", $file, "--tag", [string]$ImageMap[$key])
     if ($key -eq "deepsonar-base") { $args += @("--build-arg", "TOOLSET=base") }
     if ($key -eq "deepsonar-audit") { $args += @("--build-arg", "TOOLSET=audit") }
-    if ($key -like "deepsonar-openharmony-*" -or $key -like "deepsonar-chrome-*") {
+    if ($key -like "deepsonar-openharmony-*" -or $key -like "deepsonar-chrome-*" -or $key -eq "deepsonar-mobile" -or $key -eq "deepsonar-reverse") {
       $baseRef = if ($ImageMap.ContainsKey("deepsonar-base")) { [string]$ImageMap["deepsonar-base"] } else { "deepsonar-base:local" }
       $args += @("--build-arg", "BASE_IMAGE=$baseRef")
     }
