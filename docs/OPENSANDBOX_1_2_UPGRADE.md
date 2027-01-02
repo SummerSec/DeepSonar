@@ -184,7 +184,7 @@ P1-3 要求的 OpenSandbox/execd 上游现场原始日志仍待外部提供，�
 
 仓库提供的[开发](../deploy/docker-compose.opensandbox.yml)、[生产](../deploy/docker-compose.opensandbox.prod.yml)和 [Worker](../deploy/docker-compose.worker.yml) Compose 文件都将 `opensandbox-resource-preflight` 设为初始化依赖。预检与 OpenSandbox 服务使用同一不可变 server 镜像和同一 Engine 套接字来源，不使用 Scheduler 的本地 Docker 客户端，也不推测远端地址。
 
-[专用读取脚本](../deploy/opensandbox/resource-preflight.py)只发起有超时和响应大小限制的 `GET /info` 请求。它不创建或删除容器，不更改控制器，也不输出 Engine 响应内容或驱动错误。预检容器不接收 Provider 或 Job 凭据，不使用网络，移除所有 Linux capabilities，并以只读方式挂载脚本和套接字。只读挂载套接字不能限制 HTTP 权限，实际限制来自脚本只执行固定操作。
+[专用读取脚本](../deploy/opensandbox/resource-preflight.py)默认只发起有超时和响应大小限制的 `GET /info` 请求；显式传入 `OPENSANDBOX_CHECK_CONTAINER` 时另通过 `docker` SDK 读取目标容器 `HostConfig` 限额（`Memory`/`MemorySwap`/`PidsLimit`/`NanoCpus` 或 `CpuQuota`+`CpuPeriod`，可配合 `OPENSANDBOX_EXPECTED_*` 上限环境变量 fail closed）。它不创建或删除容器，不更改控制器，也不输出 Engine 响应内容或驱动错误。预检容器不接收 Provider 或 Job 凭据，不使用网络，移除所有 Linux capabilities，并以只读方式挂载脚本和套接字。只读挂载套接字不能限制 HTTP 权限，实际限制来自脚本只执行固定操作。
 
 预检区分两类失败：
 
@@ -199,7 +199,7 @@ P1-3 要求的 OpenSandbox/execd 上游现场原始日志仍待外部提供，�
 
 **注意力成本**：沿用现有部署失败提示，显示固定原因和针对 Engine 或控制器的具体处理措施。不增加定期通知、设置项或逐个 Job 的模型提示。资源限制和读取预算以代码为准，不在此重复列出运维默认值。
 
-现有[运行时测试套件](../packages/runtime-sandbox/src/opensandbox-config-schema-gate.test.ts)在固定版本 server 镜像的实际 Python 环境中调用 6 项基于标准库的拒绝、传输和脱敏测试，另在托管环境读取真实 Engine，并验证缺少套接字时会拒绝启动。[Compose 回归测试](../packages/runtime-sandbox/src/opensandbox-deploy.test.ts)检查镜像和套接字来源是否一致，以及初始化依赖是否强制生效。
+现有[运行时测试套件](../packages/runtime-sandbox/src/opensandbox-config-schema-gate.test.ts)在固定版本 server 镜像的实际 Python 环境中调用 9 项拒绝、传输、脱敏与逐容器 `HostConfig` 校验测试，另在托管环境读取真实 Engine，并验证缺少套接字时会拒绝启动。[Compose 回归测试](../packages/runtime-sandbox/src/opensandbox-deploy.test.ts)检查镜像和套接字来源是否一致，以及初始化依赖是否强制生效。
 
 核心 CI 调用 `pnpm ci:unit:runtime-sandbox`。独立的 `load_config` 隔离解析器仍不使用套接字。预检源码和测试已编写，不能据此认定最终 SHA 的 Actions、原生平台或逐容器验证已通过。
 

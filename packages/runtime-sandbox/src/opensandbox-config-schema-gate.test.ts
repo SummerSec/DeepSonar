@@ -52,7 +52,7 @@ test("managed resource preflight rejects unsupported/unknown Engine limits in th
   if (!runDockerSchemaGate) return;
   const result = runPinnedResourceProbe("resource-preflight.test.py");
   assert.equal(result.status, 0, redactOpenSandboxSchemaError(result.stderr + result.stdout));
-  assert.match(result.stderr, /Ran 7 tests/);
+  assert.match(result.stderr, /Ran 9 tests/);
   assert.match(result.stderr, /OK/);
 });
 

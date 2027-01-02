@@ -21,6 +21,8 @@ import {
   projectionVisibleUnsettledEffectConditionSql,
 } from "../job-attempt/effect-status-predicates.js";
 import { completionRecoveryIdentity } from "../job-attempt/recovery.js";
+import { asSqlExecutor } from "../../db-types.js";
+import { createSqlJobLifecycleApplication } from "../job-lifecycle/application.js";
 
 type Database = typeof sql;
 
@@ -404,6 +406,8 @@ const OPERATOR_NOTE_SETTLED_USAGE_UNKNOWN =
 const OPERATOR_NOTE_AWAITING_USAGE =
   "该网关模型请求仅用量待核实（不阻塞业务收口），原效果与用量账本保持 unknown 且不得重放；请平台管理员核对上游账单/网关账本，无需对此条执行人工结清";
 const OPERATOR_NOTE_JOB = "Job 行包含 attempt/session/用量与错误摘要；原文/会话走 evidence 端点，不在本诊断复述";
+const OPERATOR_NOTE_CANCEL_DEAD_END =
+  "已确认的平台死路且无未决外部效果：可通过受治理取消接口进行非成功收口（写入审计，不改写未知效果边界）";
 
 /** 单 Job 诊断（#1036 D item3）：人工结清后 usage 仍未知等场景的可查询下一步。 */
 export async function readRecoveryDiagnostics(db0: Database, jobId: string): Promise<RecoveryDiagnostics | null> {
@@ -478,6 +482,19 @@ export async function readRecoveryDiagnostics(db0: Database, jobId: string): Pro
       method: "POST",
       path: `/jobs/${jobId}/effects/${row.effect_id}/settlement`,
       note: OPERATOR_NOTE_SETTLE,
+    });
+  }
+  if (
+    String(job.status) === "waiting_human"
+    && entry?.category === "confirmed_platform_dead_end"
+    && unresolved.length === 0
+    && !entry.signals.completion_accepted
+  ) {
+    next_actions.push({
+      action: "close_dead_end_job",
+      method: "POST",
+      path: `/jobs/${jobId}/dead-end-closeout`,
+      note: OPERATOR_NOTE_CANCEL_DEAD_END,
     });
   }
   if (usageAwaiting.length > 0) {
@@ -724,4 +741,90 @@ async function readWaitingClassificationRowsForJob(db: Database, jobId: string, 
   const first = rows[0];
   if (!first) return [];
   return [{ ...first, objective_stopped: first.objective_raw_status === "stopped" }];
+}
+
+export type CloseDeadEndWaitingResult =
+  | { closed: true; job: Record<string, unknown> }
+  | {
+    closed: false;
+    reason:
+      | "job_not_found"
+      | "canvas_changed"
+      | "not_waiting_human"
+      | "accepted_completion_present"
+      | "unresolved_effects_present"
+      | "not_platform_dead_end"
+      | "cancel_rejected";
+    category?: string;
+  };
+
+/**
+ * #2105 A2: Governed non-success closeout for historical `waiting_human` Jobs
+ * classified by kernel facts as `confirmed_platform_dead_end`.
+ *
+ * Lives inside `job-control` (allowed dependency direction: `job-control -> job-lifecycle`).
+ * Enforces `canvases -> jobs` lock order with post-lock `canvas_id` verification,
+ * verifies kernel identity on the latest `mark_job_done` receipt, and updates
+ * `canvas_nodes` inside the same transaction.
+ */
+export async function closeConfirmedPlatformDeadEndWaitingJob(input: {
+  db?: Database;
+  jobId: string;
+  reason?: string;
+}): Promise<CloseDeadEndWaitingResult> {
+  const db = input.db ?? sql;
+  const closeReason = input.reason?.trim() || "confirmed_platform_dead_end_closed";
+  return await db.begin(async (raw) => {
+    const tx = asSqlExecutor(raw);
+    const [ref] = await tx`SELECT canvas_id FROM jobs WHERE id=${input.jobId}`;
+    if (!ref) return { closed: false, reason: "job_not_found" } as const;
+    if (ref.canvas_id) {
+      await tx`SELECT id FROM canvases WHERE id=${ref.canvas_id} FOR UPDATE`;
+    }
+    const [job] = await tx`SELECT id, canvas_id, project_id, status FROM jobs WHERE id=${input.jobId} FOR UPDATE`;
+    if (!job) return { closed: false, reason: "job_not_found" } as const;
+    if ((job.canvas_id ?? null) !== (ref.canvas_id ?? null)) {
+      return { closed: false, reason: "canvas_changed" } as const;
+    }
+    if (String(job.status) !== "waiting_human") return { closed: false, reason: "not_waiting_human" } as const;
+    const [latestReceipt] = await tx`
+      SELECT e.event_id, e.attempt_id, e.payload_json, a.job_id AS attempt_job_id, d.job_id AS dedup_job_id
+      FROM events e
+      LEFT JOIN job_attempts a ON a.id = e.attempt_id
+      LEFT JOIN event_dedup d ON d.job_id = e.job_id AND d.event_id = e.event_id
+      WHERE e.job_id = ${input.jobId} AND e.type = 'control_receipt'
+        AND e.payload_json->>'operation' = 'mark_job_done'
+      ORDER BY e.job_seq DESC LIMIT 1`;
+    if (latestReceipt?.payload_json?.status === "persisted_deferred") {
+      const payload = latestReceipt.payload_json;
+      const validIdentity = typeof payload.idempotency_key === "string"
+        && payload.idempotency_key.length > 0
+        && latestReceipt.event_id === completionReceiptId(input.jobId, payload.idempotency_key)
+        && latestReceipt.attempt_job_id === input.jobId
+        && latestReceipt.dedup_job_id === input.jobId;
+      if (validIdentity) {
+        return { closed: false, reason: "accepted_completion_present" } as const;
+      }
+    }
+    const diag = await readRecoveryDiagnostics(tx, input.jobId);
+    if (!diag) return { closed: false, reason: "job_not_found" } as const;
+    if (diag.unresolved_effects.length > 0) {
+      return { closed: false, reason: "unresolved_effects_present", category: diag.classification.category } as const;
+    }
+    if (diag.classification.signals.completion_accepted) {
+      return { closed: false, reason: "accepted_completion_present", category: diag.classification.category } as const;
+    }
+    if (diag.classification.category !== "confirmed_platform_dead_end") {
+      return { closed: false, reason: "not_platform_dead_end", category: diag.classification.category } as const;
+    }
+    const cancelled = await createSqlJobLifecycleApplication(tx).cancelJob(input.jobId, closeReason);
+    if (!cancelled) return { closed: false, reason: "cancel_rejected", category: diag.classification.category } as const;
+    if (job.canvas_id) {
+      await tx`
+        UPDATE canvas_nodes SET status = 'cancelled', updated_at = now()
+        WHERE canvas_id = ${job.canvas_id} AND job_id = ${input.jobId}
+          AND node_type = ANY(${["job", "intent", "report"]})`;
+    }
+    return { closed: true, job: cancelled } as const;
+  });
 }

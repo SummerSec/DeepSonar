@@ -13,7 +13,9 @@ import { actorHasScope } from "../../auth.js";
 import { sql } from "../../db.js";
 import { sendValidationError } from "../../http-validation-error.js";
 import { PROJECT_MISMATCH, projectScopeAllows } from "../../project-scope.js";
+import { audit } from "../../audit.js";
 import {
+  closeConfirmedPlatformDeadEndWaitingJob,
   readRecoveryDiagnostics,
   readWaitingClassification,
   WAITING_CLASSIFICATION_MAX_LIMIT,
@@ -37,6 +39,9 @@ const WaitingQueryInput = z.object({
   limit: z.number().int().min(1).max(WAITING_CLASSIFICATION_MAX_LIMIT),
 });
 const Params = z.object({ id: z.string().uuid().toLowerCase() });
+const DeadEndCloseoutBody = z.object({
+  reason: z.string().trim().max(500).optional(),
+}).strict();
 const fail = (reply: FastifyReply, status: number, code: string, error: string) => reply.code(status).send({ error, error_code: code });
 
 export function registerRecoveryDiagnosticsRoutes(app: FastifyInstance): void {
@@ -90,5 +95,43 @@ export function registerRecoveryDiagnosticsRoutes(app: FastifyInstance): void {
       return fail(reply, 403, PROJECT_MISMATCH, "project mismatch");
     }
     return diagnostics;
+  });
+
+  app.post("/jobs/:id/dead-end-closeout", async (req: FastifyRequest, reply: FastifyReply) => {
+    const actor = req.actor;
+    if (!actor) return fail(reply, 401, "AUTH_REQUIRED", "authentication required");
+    if (!actorHasScope(actor, "admin")) {
+      return fail(reply, 403, "DEAD_END_CLOSEOUT_FORBIDDEN", "dead-end closeout requires admin");
+    }
+    const params = Params.safeParse(req.params);
+    if (!params.success) return fail(reply, 400, "DEAD_END_CLOSEOUT_INVALID", "invalid job id");
+    const body = DeadEndCloseoutBody.safeParse(req.body ?? {});
+    if (!body.success) return sendValidationError(reply, body.error, "DEAD_END_CLOSEOUT_INVALID");
+    const [existing] = await sql`SELECT project_id::text AS project_id FROM jobs WHERE id=${params.data.id}`;
+    if (!existing) return fail(reply, 404, "JOB_NOT_FOUND", "job not found");
+    if (!projectScopeAllows(actor.projectId, String(existing.project_id))) {
+      return fail(reply, 403, PROJECT_MISMATCH, "project mismatch");
+    }
+    const result = await closeConfirmedPlatformDeadEndWaitingJob({
+      db: sql,
+      jobId: params.data.id,
+      reason: body.data.reason,
+    });
+    if (!result.closed) {
+      if (result.reason === "job_not_found") return fail(reply, 404, "JOB_NOT_FOUND", "job not found");
+      return reply.code(409).send({
+        error: `dead-end closeout refused: ${result.reason}`,
+        error_code: result.reason.toUpperCase(),
+        category: result.category ?? null,
+      });
+    }
+    await audit(req, {
+      action: "job.dead_end_closeout",
+      resourceType: "job",
+      resourceId: params.data.id,
+      projectId: String(existing.project_id),
+      after: { status: "cancelled", reason: body.data.reason || "confirmed_platform_dead_end_closed" },
+    });
+    return { closed: true, job_id: params.data.id, status: "cancelled" };
   });
 }

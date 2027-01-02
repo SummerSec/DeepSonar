@@ -2633,8 +2633,16 @@ const OPS: Op[] = [
   {
     method: "get", path: "/jobs/{id}/recovery-diagnostics",
     summary: "读取单 Job 的未结清效果、修正预算与下一步诊断", scope: "admin", tags: ["Jobs"],
-    description: "只读管理面：按 NFR-REL-009 分列该 Job 的阻塞外部效果（unresolved_effects，含账本结算态与用量是否已知，不含 effect error 原文）与待核实用量的网关请求（usage_awaiting_verification，不阻塞业务收口且不推荐管理员结清），并输出与 /jobs/waiting-classification 同源的 classification（回执身份核对不等于平台死路归因已确认）、修正预算状态与既有动作入口引用，不执行任何动作。settled_usage_unknown 另列已人工结清但用量账本仍缺失/未知的效果，只给读取入口（不重复建议结清、不补零、不放宽预算）；人工看原文走 /jobs/{id}/evidence*。项目限定 admin 仍受资源归属约束。",
+    description: "只读管理面：按 NFR-REL-009 分列该 Job 的阻塞外部效果（unresolved_effects，含账本结算态与用量是否已知，不含 effect error 原文）与待核实用量的网关请求（usage_awaiting_verification，不阻塞业务收口且不推荐管理员结清），并输出与 /jobs/waiting-classification 同源的 classification（回执身份核对不等于平台死路归因已确认）、修正预算状态与既有动作入口引用，不执行任何动作。当 status=waiting_human、category=confirmed_platform_dead_end、无未决外部效果且 completion_accepted=false 时，next_actions 会映射受治理非成功收口动作 close_dead_end_job（POST /jobs/{id}/dead-end-closeout）。settled_usage_unknown 另列已人工结清但用量账本仍缺失/未知的效果，只给读取入口（不重复建议结清、不补零、不放宽预算）；人工看原文走 /jobs/{id}/evidence*。项目限定 admin 仍受资源归属约束。",
     responses: { "200": RecoveryDiagnosticsResponseSchema },
+  },
+  {
+    method: "post", path: "/jobs/{id}/dead-end-closeout",
+    summary: "由管理员受治理收口已确认平台死路的历史 waiting_human Job", scope: "admin", tags: ["Jobs"],
+    description: "仅在 status=waiting_human、classification=confirmed_platform_dead_end、unresolved_effects 为空且最新内核核验 mark_job_done 回执不为 persisted_deferred 时将 Job 置为 cancelled 并同步 canvas_nodes；写入审计。违反任一硬门返回 409。",
+    body: { type: "object", additionalProperties: false, properties: {
+      reason: { type: "string", maxLength: 500 },
+    } },
   },
   {
     method: "get", path: "/jobs/waiting-classification",
